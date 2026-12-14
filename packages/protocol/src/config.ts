@@ -54,6 +54,10 @@ export const CollaborationSchema = z.discriminatedUnion('mode', [
 export const ProjectConfigSchema = z.object({
   collaboration: CollaborationSchema.optional(),
   rootDir: z.string().min(1).optional(),
+  focusPaths: z.array(z.string().trim().min(1).max(512).refine(path =>
+    !/[\x00-\x1f\\]|^[A-Za-z]:/.test(path) &&
+    path.split('/').every(part => !!part && !['.', '..', '.git'].includes(part)),
+    'Use paths relative to the repository root')).max(100).optional(),
   name: z.string().min(1).optional(),
   pm: AgentTemplateConfigSchema.optional(),
   worker: AgentTemplateConfigSchema.optional(),

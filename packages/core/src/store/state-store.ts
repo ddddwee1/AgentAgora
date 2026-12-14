@@ -42,6 +42,7 @@ import type {
   WorktreeRecord,
   WorktreeStatus,
 } from '@agora/protocol';
+import type { AutomaticTree } from '../worktree/parallel-worktrees.js';
 import { type Clock, SystemClock } from '../clock.js';
 import { EntityNotFoundError, IdempotencyConflictError } from '../errors.js';
 
@@ -629,6 +630,7 @@ export class WorkspaceStateStore {
   // ---- Tasks ----
 
   createTask(params: {
+    readonly readOnly?: boolean;
     readonly taskId?: string;
     readonly waveId: string;
     readonly projectId: string;
@@ -663,7 +665,10 @@ export class WorkspaceStateStore {
         now,
         now,
       );
+    const readOnly = params.readOnly || this.getSetting<boolean>('readOnly.wave:' + params.waveId);
+    if (readOnly) this.setSetting('readOnly.task:' + taskId, true);
     this.appendEvent('task.created', {
+      readOnly: !!readOnly,
       taskId,
       waveId: params.waveId,
       projectId: params.projectId,
@@ -2851,7 +2856,12 @@ export class WorkspaceStateStore {
         capturedAt: this.clock.now(),
         scheduler,
         waves: this.listWaves().map(({ activeIntervalStartedAt: _a, cancelledByUser: _c, ...w }) => w),
-        tasks: this.listTasks().map(({ prePauseStatus: _p, pausedAt: _pa, targetDir: _td, ...t }) => t),
+        tasks: this.listTasks().map(({ prePauseStatus: _p, pausedAt: _pa, targetDir: _td, ...task }): Task => {
+          const data = this.getSetting<AutomaticTree>('autoTree:' + task.taskId);
+          if (!data) return task;
+          return { ...task, worktree: { id: data.id, issue: data.issue,
+            phase: data.approved ? 'approved' : data.verify ? 'verifying' : data.prepared ? 'writing' : 'preparing' } };
+        }),
         waitGroups: this.listWaitGroups(),
         dependencies: this.listDependencies().map(({ targetTaskId: _tt, summary: _s, ...d }) => d),
         externalDependencies: this.listExternalDependencies(),
@@ -3358,6 +3368,7 @@ export class WorkspaceStateStore {
 
   private mapTaskRow(r: Record<string, unknown>): StoredTask {
     return {
+      ...(this.getSetting<boolean>('readOnly.task:' + r.task_id) ? { readOnly: true } : {}),
       taskId: String(r.task_id),
       waveId: String(r.wave_id),
       workspaceId: String(r.workspace_id),

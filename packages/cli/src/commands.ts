@@ -34,7 +34,7 @@ function parseFlags(argv: readonly string[]): { positionals: string[]; flags: Re
     const token = argv[i]!;
     if (token.startsWith('--')) {
       const key = token.slice(2);
-      if (['help', 'json', 'no-mouse', 'self-dev', 'background', 'dry-run', 'apply', 'follow', 'no-probe', 'drop-deltas', 'worktrees', 'force', 'approve-plan', 'global'].includes(key)) {
+      if (['help', 'json', 'no-mouse', 'self-dev', 'background', 'dry-run', 'read-only', 'apply', 'follow', 'no-probe', 'drop-deltas', 'worktrees', 'force', 'approve-plan', 'global'].includes(key)) {
         flags[key] = true;
         continue;
       }

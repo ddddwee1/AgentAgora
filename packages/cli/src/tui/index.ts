@@ -91,7 +91,7 @@ export async function startOrgTreeTui(options: StartOrgTreeTuiOptions): Promise<
     pageSize: 8,
     onEvent: (ev) => {
       store?.ingestPersistentEvent(ev);
-      if (ev.eventType.startsWith('upgrade.') || ev.eventType.startsWith('org.') || ev.eventType.startsWith('model.') ||
+      if (ev.eventType.startsWith('worktree.') || ev.eventType.startsWith('upgrade.') || ev.eventType.startsWith('org.') || ev.eventType.startsWith('model.') ||
         ev.eventType === 'task.created' || ev.eventType === 'task.updated' || ev.eventType === 'turn.terminal') {
         scheduleSnapshotRefresh();
       } else if (

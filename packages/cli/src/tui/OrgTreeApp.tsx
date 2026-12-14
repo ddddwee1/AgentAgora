@@ -37,6 +37,7 @@ const helpRows = [
   'v  切换鼠标接管。关闭后可用终端原生方式复制。',
   '自开发模式  /upgrade  测试当前源码并重启',
   'R  打开远程分享面板      p  编辑引擎与角色预设',
+  '/run --read-only  只读分析，不创建工作副本',
   'q  退出界面并断开分享，后台任务继续运行。',
 ];
 
@@ -149,6 +150,11 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     '退出 TUI 即断开。按 R 确认，Esc 返回。',
   ] : task ? [
     task.title, '执行人  ' + task.assignee + ' · ' + taskLabels[task.status],
+    ...(task.readOnly ? ['只读任务'] : []),
+    ...(task.worktree ? [task.worktree.id + ' · ' + {
+      preparing: '准备依赖', writing: '独立副本', approved: '待合并', verifying: '验证合并版本',
+    }[task.worktree.phase]] : []),
+    ...(task.worktree?.issue ? [task.worktree.issue] : []),
     '验收人  ' + task.acceptor, '验收要求  ' + (task.acceptanceCriteria || '未指定'),
     '任务  ' + task.taskId, '目标  ' + task.waveId,
   ] : panel === 'task' ? ['任务已移除'] : panel === 'request' ? [alert ?? '请求已处理'] : panel === 'help' ? helpRows : [];

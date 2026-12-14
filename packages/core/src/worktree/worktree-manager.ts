@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
+import type { AutomaticTree } from './parallel-worktrees.js';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import {
   type AgentPrincipal,
@@ -32,7 +33,7 @@ const GIT_ENV: NodeJS.ProcessEnv = {
   GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL ?? 'agora@local',
 };
 
-function runGit(cwd: string, args: readonly string[]): string {
+export function runGit(cwd: string, args: readonly string[]): string {
   return execFileSync('git', [...args], {
     cwd,
     env: GIT_ENV,
@@ -71,7 +72,7 @@ export class WorktreeManager {
    * Rejects detached HEAD (`WORKTREE_HEAD_UNBOUND`) and switched branches (`WORKTREE_BRANCH_CHANGED`)
    * so merge never silently merges a stale branch ref and non-force cleanup never drops detached commits.
    */
-  private assertWorktreeBranch(wt: WorktreeRecord): void {
+  assertWorktreeBranch(wt: WorktreeRecord): void {
     let current: string;
     try {
       current = runGit(wt.worktreePath, ['symbolic-ref', '--quiet', 'HEAD']);
@@ -176,8 +177,9 @@ export class WorktreeManager {
     if (!candidateRoot || !existsSync(candidateRoot)) {
       throw new EntityNotFoundError('ProjectRepoRoot', projectId);
     }
+    let root: string;
     try {
-      return runGit(candidateRoot, ['rev-parse', '--show-toplevel']);
+      root = runGit(candidateRoot, ['rev-parse', '--show-toplevel']);
     } catch {
       throw new AgoraCoreError(
         'NOT_A_GIT_REPOSITORY',
@@ -185,9 +187,13 @@ export class WorktreeManager {
         `Project "${projectId}" root "${candidateRoot}" is not a Git repository`,
       );
     }
+    if (proj && realpathSync(proj.rootDir) !== realpathSync(root)) {
+      throw new PolicyForbiddenError('Worktree requires the registered repository root. Use focusPaths for module ownership.');
+    }
+    return root;
   }
 
-  /** Allocates an isolated Git worktree for a Worker task and binds `task.targetDir` + worker `writableRoots`. */
+  /** Allocates an isolated Git worktree for a PM or Worker task and binds `task.targetDir` + worker `writableRoots`. */
   createWorktree(
     caller: AgentPrincipal,
     commandId: string,
@@ -213,6 +219,9 @@ export class WorktreeManager {
           throw new EntityNotFoundError('Task', input.taskId);
         }
         const worker = this.store.getPrincipal(input.agentId);
+        if (task.readOnly || task.assignee !== input.agentId || task.status === 'running' || task.status === 'needs_reconciliation') {
+          throw new PolicyForbiddenError('Worktree requires an idle writable task owned by this member');
+        }
         if (!worker || !worker.active || worker.projectId !== input.projectId) {
           throw new PolicyForbiddenError(
             `Agent "${input.agentId}" is not an active member of project "${input.projectId}"`,
@@ -220,6 +229,9 @@ export class WorktreeManager {
         }
 
         const repoRoot = this.resolveProjectRepoRoot(input.projectId, input.repoRoot);
+        if (this.store.getSetting('root') && !worker.fileScope.writableRoots.some(dir => realpathSync(dir) === repoRoot)) {
+          throw new PolicyForbiddenError('Member does not have repository write access');
+        }
         const baseRef = input.baseRef ?? 'HEAD';
         const baseCommitSha = runGit(repoRoot, ['rev-parse', baseRef]);
 
@@ -233,6 +245,14 @@ export class WorktreeManager {
 
         runGit(repoRoot, ['worktree', 'add', '-b', branchName, worktreePath, baseCommitSha]);
 
+        this.store.onRollback(() => {
+          // Only remove a branch we just created if it is still clean and unchanged.
+          try {
+            if (runGit(worktreePath, ['rev-parse', 'HEAD']) !== baseCommitSha) return;
+            runGit(repoRoot, ['worktree', 'remove', worktreePath]);
+            runGit(repoRoot, ['branch', '-d', branchName]);
+          } catch { /* Preserve any changed checkout for inspection. */ }
+        });
         const record = this.store.createWorktreeRecord({
           worktreeId,
           projectId: input.projectId,
@@ -511,10 +531,12 @@ export class WorktreeManager {
           if (!waveIsTerminal) {
             // Find the merged task PLUS any previously merged worktree tasks in the same (waveId, projectId)
             // whose accepted/latest artifact predates the combined `mergedCommitSha`!
-            const projectWorktrees = this.store.listWorktreeRecords({ projectId: wt.projectId });
+            const automatic = this.store.getSetting<AutomaticTree>('autoTree:' + wt.taskId)?.id === wt.worktreeId;
+            const projectWorktrees = this.store.listWorktreeRecords(automatic ? {} : { projectId: wt.projectId });
             const affectedTaskIds = new Set<string>([primaryTask.taskId]);
             for (const otherWt of projectWorktrees) {
-              if (otherWt.status !== 'merged') continue;
+              if (otherWt.status !== 'merged' || otherWt.repoRoot !== wt.repoRoot) continue;
+              if (automatic && this.store.getSetting<AutomaticTree>('autoTree:' + otherWt.taskId)?.id !== otherWt.worktreeId) continue;
               const otherTask = this.store.getTask(otherWt.taskId);
               if (
                 otherTask &&
@@ -529,6 +551,17 @@ export class WorktreeManager {
             for (const tid of affectedTaskIds) {
               const targetTask = this.store.getTask(tid);
               if (!targetTask) continue;
+              const auto = this.store.getSetting<AutomaticTree>('autoTree:' + tid);
+              if (auto) {
+                // Verify the actual combined revision in the assignee's sandbox before independent review.
+                // Never replace a pending fix, paused writer, or unresolved execution with a validation turn.
+                if (tid !== wt.taskId && !auto.verify && targetTask.status !== 'succeeded') continue;
+                if (!['pending', 'ready', 'awaiting_review', 'succeeded'].includes(targetTask.status)) continue;
+                this.store.updateTask(tid, { status: 'ready', bumpRevision: true });
+                this.store.setSetting('autoTree:' + tid, { ...auto, approved: undefined, issue: undefined, verify: mergedCommitSha });
+                this.store.appendEvent('worktree.validation_required', { taskId: tid, worktreeId: auto.id, version: mergedCommitSha });
+                continue;
+              }
               const latestArt = this.store.listArtifacts(tid).at(-1);
               if (latestArt && latestArt.versionRef === mergedCommitSha && latestArt.verdict === 'accepted') {
                 continue;
@@ -751,6 +784,9 @@ export class WorktreeManager {
           );
         }
 
+        if (this.store.getSetting<AutomaticTree>('autoTree:' + wt.taskId)?.id === wt.worktreeId) {
+          this.store.setSetting('autoTree:' + wt.taskId, undefined);
+        }
         const updated = this.store.updateWorktreeRecord(wt.worktreeId, { status: 'removed' });
         this.store.appendEvent('worktree.removed', {
           worktreeId: updated.worktreeId,

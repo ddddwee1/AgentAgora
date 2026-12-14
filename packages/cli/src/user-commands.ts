@@ -11,7 +11,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   setup ["team requirements"] [--dry-run]   Ask Chief to configure this workspace
   setup --apply                 Apply the exact preview without a new model call
   chat "message"                Discuss with Chief
-  run "goal" [--project <id>] [--create-workers <id1,id2,...>]
+  run "goal" [--project <id>] [--read-only] [--create-workers <id1,id2,...>]
   run --wave <id>               Continue a wave
   model list | model set <agent> <adapter> <model> [--effort <level>]
   model default [codex|gemini <model> --effort <level>]
@@ -79,13 +79,14 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
           },
         });
       }
+      if (flags['read-only'] && (name !== 'run' || flags.wave)) throw new Error('Use --read-only with a new run goal');
       if (name === 'run' && typeof flags.wave === 'string') {
         if (action) throw new Error('Provide a goal or --wave, not both');
         return output('wave.run', { waveId: flags.wave, projectId, requestedWorkerIds });
       }
       if (!action) throw new Error('Enter a message or run --wave <id>');
       if (name === 'chat' && (projectId || workers)) throw new Error('Use run to submit project tasks');
-      return output('workspace.submit', { mode: name, text: args.slice(1).join(' '), projectId, requestedWorkerIds });
+      return output('workspace.submit', { mode: name, text: args.slice(1).join(' '), projectId, requestedWorkerIds, readOnly: flags['read-only'] === true });
     }
     case 'model': {
       if (!action || action === 'list') return output('model.list');

@@ -170,6 +170,8 @@ export class CollaborationPresetService {
               acceptor: pm.agentId,
               acceptanceCriteria: criteria,
             });
+            // Competing proposals are alternatives, not independent contributions.
+            this.store.setSetting('compare:' + branchTask.taskId, true);
             workerTasks.push(branchTask);
             if (input.useWorktrees) {
               const wtRes = this.worktreeManager.createWorktree(verified, `${commandId}:wt:${wid}`, {
@@ -246,6 +248,7 @@ export class CollaborationPresetService {
             waveId: wave.waveId,
             projectId: input.projectId,
             title: `[/review independent review] Review ${authorTask.taskId}: ${input.goal}`,
+            readOnly: true,
             assignee: input.reviewerWorkerId,
             acceptor: pm.agentId,
             acceptanceCriteria: `Independent review of ${authorTask.taskId} by ${input.reviewerWorkerId}`,
@@ -294,6 +297,7 @@ export class CollaborationPresetService {
           waveId: wave.waveId,
           projectId: input.projectId,
           title: `[/plan-exec plan] Design implementation plan: ${input.goal}`,
+          readOnly: true,
           assignee: plannerId,
           acceptor: planner.role === 'pm'
             ? this.policyGate.validatePmTask(planner, { projectId: input.projectId })

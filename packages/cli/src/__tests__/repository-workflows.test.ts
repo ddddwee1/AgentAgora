@@ -1,0 +1,311 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
+import { GlobalDirectoryLockCoordinator, openWorkspace, UserWorkspace } from '@agora/core';
+import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+
+function git(cwd: string, ...args: string[]) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function fixture(workspaceId = 'demo') {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-projects-')));
+  const root = join(dir, 'source');
+  const file = (path: string, body: string) => writeFileSync(join(root, path), body);
+  for (const d of ['packages/cli', 'packages/core', 'tests']) mkdirSync(join(root, d), { recursive: true });
+  file('agora.config.yaml', [
+    'projects:', '  core:', '    rootDir: .', '    focusPaths: [packages/core]',
+    '  cli:', '    rootDir: .', '    focusPaths: [packages/cli]', '    workers:', '      a: { adapter: codex-app-server }',
+  ].join('\n'));
+  file('package.json', JSON.stringify({ name: 'demo', private: true, scripts: { test: 'node tests/check.mjs' } }));
+  file('pnpm-workspace.yaml', 'packages: ["packages/*"]\n');
+  file('packages/core/package.json', '{"name":"@demo/core","version":"1.0.0"}');
+  file('packages/cli/package.json', '{"name":"@demo/cli","dependencies":{"@demo/core":"workspace:*"}}');
+  file('tests/check.mjs', "import { existsSync } from 'node:fs'; if (!existsSync('packages/cli/node_modules/@demo/core')) process.exit(1);");
+  file('.gitignore', 'node_modules/\ndist/\n');
+  git(root, 'init', '-b', 'dev');
+  git(root, 'config', 'user.email', 'test@example.invalid');
+  git(root, 'config', 'user.name', 'Test');
+  git(root, 'add', '.');
+  git(root, 'commit', '-m', 'initial');
+  const turns = vi.fn<ScriptedTurnHandler>(async () => {});
+  const mock = new ScriptedMockAdapter({ onTurn: turns });
+  const opens = vi.spyOn(mock, 'openSession');
+  const open = () => openWorkspace({ workspaceId, dbPath: join(dir, 'state.sqlite'), rootDir: root,
+    providers: { 'codex-app-server': mock, 'agy-acp': mock } });
+  let org = open();
+  onTestFinished(async () => { await org.shutdown(); rmSync(dir, { recursive: true, force: true }); });
+  const auth = new AgentTokenAuthority('repository-workflow-fixture');
+  const handoff = (id: string, args: Record<string, unknown>) =>
+    new RoleScopedMcpRouter(org, auth).callTool(auth.issue(org.store.getPrincipal(id)!), 'agora_handoff', args);
+  const wave = () => org.store.createWave({ goal: 'two independent changes', budget: org.config.runtime.waveBudget });
+  function task(waveId: string, id: string, readOnly = false) {
+    const projectId = id.split('/')[0]!;
+    return org.store.createTask({ projectId, waveId, assignee: id, title: 'test ' + id, readOnly,
+      acceptor: id.endsWith('/pm') ? 'chief' : projectId + '/pm', acceptanceCriteria: 'checked' });
+  }
+  const opened = (agent: string) => opens.mock.calls.map(c => c[0]).reverse().find(o => o.principal.agentId === agent)!;
+  return { root, dir, file, turns, opens, opened, wave, task, handoff, get org() { return org; },
+    async restart() { await org.shutdown(); org = open(); } };
+}
+
+describe('repository-aware workspaces', () => {
+  it('reports package edges and independent Git roots, persists ownership and rejects escaped focus paths', async () => {
+    const a = fixture();
+    mkdirSync(join(a.root, 'other'));
+    git(join(a.root, 'other'), 'init');
+    symlinkSync(a.dir, join(a.root, 'outside'));
+    const { team, store } = a.org;
+    const chief = store.getPrincipal('chief')!;
+    const info = team.inspect();
+    expect(info.repositories.map(r => r.rootDir)).toEqual(['.', 'other']);
+    expect(info.repositories[0]).toMatchObject({ monorepo: true, pnpm: true, git: true });
+    expect(info.repositories[0]?.modules.find(m => m.path === 'packages/cli')?.dependsOn).toEqual(['@demo/core']);
+    for (const focus of ['../dir', 'outside', 'other', '/absolute', '.git']) {
+      expect(() => team.configure(chief, 'bad', JSON.stringify({ projects: { core: { focusPaths: [focus] } } }), true)).toThrow();
+    }
+    const preview = team.configure(chief, 'preview', 'projects: { core: { focusPaths: [packages/core, tests] } }', true);
+    expect(preview.yaml).toContain('focusPaths');
+    expect(team.routing().find(p => p.projectId === 'core')?.focusPaths).toEqual(['packages/core']);
+    team.applyPreview(chief, 'apply');
+    await a.restart();
+    expect(a.org.team.routing().find(p => p.projectId === 'core')?.focusPaths).toEqual(['packages/core', 'tests']);
+  });
+
+  it('locks ancestors and descendants including aliases, wakes on the last conflicting release', async () => {
+    const a = fixture();
+    const { lockManager: locks } = a.org;
+    const acquire = (targetDir: string) => locks.acquire({ targetDir, intentId: targetDir, taskId: 't', attemptId: 'a', holderAgentId: 'a' });
+    const parent = join(a.root, 'packages');
+    const one = join(parent, 'core');
+    const two = join(parent, 'cli');
+    symlinkSync(parent, join(a.dir, 'alias'));
+    for (const global of [false, true]) {
+      if (global) locks.attachGlobalCoordinator(new GlobalDirectoryLockCoordinator());
+      const x = acquire(one), y = acquire(two);
+      expect(() => acquire(parent)).toThrow();
+      expect(() => acquire(join(a.dir, 'alias/core/new'))).toThrow();
+      const woke = vi.fn();
+      const promise = locks.waitForUnlock(parent, 'b', 'b').then(woke);
+      locks.release(one, x.writeGeneration);
+      await Promise.resolve();
+      expect(woke).not.toHaveBeenCalled();
+      locks.release(two, y.writeGeneration);
+      await promise;
+      const z = acquire(parent);
+      expect(() => acquire(one)).toThrow();
+      expect(locks.inspect(join(a.root, 'packages-2'))).toBeNull();
+      locks.release(parent, z.writeGeneration);
+    }
+  });
+
+  it('uses the full repository directly for a single writer and reopens read-only sessions without locks', async () => {
+    const a = fixture();
+    const user = new UserWorkspace(a.org);
+    const seen: Array<[string, number]> = [];
+    a.turns.mockImplementation(async ctx => {
+      const id = ctx.hostSessionId.split(':')[1]!;
+      if (ctx.prompt.startsWith('[TASK')) {
+        seen.push([a.opened(id).permissionMode, a.org.store.listDirectoryLocks().length]);
+        if (seen.length === 1) a.file('packages/cli/shared.txt', 'related change');
+        a.handoff(id, { action: 'submit_artifact', kind: 'report', versionRef: 'one', checksPassed: true });
+      } else a.handoff(id, { action: 'review_artifact', artifactId: /artifactId=(\S+)/.exec(ctx.prompt)![1], verdict: 'accepted' });
+    });
+    for (const readOnly of [false, true, false]) {
+      await user.submit('user:test', 'run-' + seen.length, { mode: 'run', projectId: 'core', text: 'Inspect', readOnly });
+    }
+    expect(seen).toEqual([['yolo', 1], ['plan', 0], ['yolo', 1]]);
+    expect(a.org.store.listWorktreeRecords()).toEqual([]);
+    expect(a.opened('core/pm').cwd).toBe(a.root);
+    expect(a.turns.mock.calls[0]![0].prompt).toContain('packages/core');
+    expect(a.turns.mock.calls[1]![0].prompt).toContain('packages/cli/shared.txt');
+    expect(a.turns.mock.calls[1]![0].prompt).toContain('cli/pm');
+  });
+
+  it.each(['cli/a', 'cli/pm'])('runs a PM and %s concurrently, prepares dependencies and validates one combined commit', async partner => {
+    const a = fixture();
+    execFileSync('pnpm', ['install', '--ignore-scripts', '--offline', '--lockfile-only'], { cwd: a.root, stdio: 'pipe' });
+    git(a.root, 'add', 'pnpm-lock.yaml');
+    git(a.root, 'commit', '-m', 'lock dependencies');
+    const { waveId } = a.wave();
+    a.task(waveId, 'core/pm');
+    a.task(waveId, partner);
+    const roots = new Set<string>();
+    const verified = new Set<string>();
+    let concurrent = 0;
+    const errors: string[] = [];
+    a.turns.mockImplementation(async ctx => {
+      const id = ctx.hostSessionId.split(':')[1]!;
+      try {
+        if (ctx.prompt.startsWith('[TASK')) {
+          const { cwd, principal } = a.opened(id);
+          expect(cwd).not.toBe(a.root);
+          expect(principal.fileScope.writableRoots).toEqual([cwd]);
+          expect(principal.fileScope.projectRoots).toEqual([cwd]);
+          const verify = ctx.prompt.includes('[VERIFY_MERGE]');
+          if (verify) {
+            execFileSync('pnpm', ['run', 'test'], { cwd, stdio: 'pipe' });
+            verified.add(git(cwd, 'rev-parse', 'HEAD'));
+          } else {
+            roots.add(cwd);
+            await delay(35);
+            concurrent = Math.max(concurrent, a.org.store.listDirectoryLocks().length);
+            const path = id === 'core/pm' ? 'tests/core.txt' : 'packages/cli/about.txt';
+            writeFileSync(join(cwd, path), id);
+            a.org.commitCurrentTask(principal, [path], 'Deliver ' + id);
+          }
+          a.handoff(id, { action: 'submit_artifact', kind: 'git_commit', versionRef: git(cwd, 'rev-parse', 'HEAD'),
+            checksPassed: true, evidence: verify ? 'pnpm run test passed' : 'changed files' });
+        } else {
+          a.handoff(id, { action: 'review_artifact', artifactId: /artifactId=(\S+)/.exec(ctx.prompt)![1], verdict: 'accepted' });
+        }
+      } catch (e) { errors.push(String(e)); throw e; }
+    });
+    const summary = await a.org.runWave(waveId, { maxTicks: 25 });
+    const tasks = a.org.store.listTasks({ waveId });
+    expect(errors).toEqual([]);
+    expect(tasks.map(t => a.org.parallel.state(t.taskId)?.issue)).toEqual([undefined, undefined]);
+    expect(summary.status).toBe('succeeded');
+    expect(concurrent).toBe(2);
+    expect(roots.size).toBe(2);
+    const version = git(a.root, 'rev-parse', 'HEAD');
+    expect([...verified]).toEqual([version]);
+    expect(readFileSync(join(a.root, 'tests/core.txt'), 'utf8')).toBe('core/pm');
+    expect(readFileSync(join(a.root, 'packages/cli/about.txt'), 'utf8')).toBe(partner);
+    for (const task of tasks) {
+      const artifacts = a.org.store.listArtifacts(task.taskId);
+      expect(artifacts.at(-1)).toMatchObject({ verdict: 'accepted', versionRef: version, checksPassed: true });
+      expect(artifacts.length).toBeGreaterThanOrEqual(2);
+    }
+    expect(a.org.store.listArtifacts(tasks[0]!.taskId)[0]?.evidence).toContain('tests/core.txt');
+    expect(a.org.store.listDirectoryLocks()).toEqual([]);
+    expect(a.org.store.listWorktreeRecords().every(w => w.status === 'removed')).toBe(true);
+    expect(git(a.root, 'worktree', 'list', '--porcelain').split('worktree ')).toHaveLength(2);
+  });
+
+  it('retains dirty user checkouts, restores prepared tasks, and stops at merge conflicts', async () => {
+    const a = fixture();
+    const wave = a.wave();
+    const first = a.task(wave.waveId, 'cli/pm');
+    const second = a.task(wave.waveId, 'core/pm');
+    a.file('notes', 'local work');
+    await a.org.parallel.advance(wave);
+    expect(a.org.store.listWorktreeRecords()).toHaveLength(0);
+    git(a.root, 'add', 'notes');
+    git(a.root, 'commit', '-m', 'preserve notes');
+    await a.org.parallel.advance(wave);
+    const initial = a.org.store.listWorktreeRecords().map(w => w.worktreeId);
+    expect(initial).toHaveLength(2);
+    await a.restart();
+    await a.org.parallel.advance(wave);
+    expect(a.org.store.listWorktreeRecords().map(w => w.worktreeId)).toEqual(initial);
+    for (const task of [first, second]) {
+      const cwd = a.org.store.getTask(task.taskId)!.targetDir!;
+      writeFileSync(join(cwd, 'shared'), task.assignee);
+      git(cwd, 'add', 'shared');
+      git(cwd, 'commit', '-m', 'independent change');
+      const data = a.org.parallel.state(task.taskId)!;
+      a.org.store.setSetting('autoTree:' + task.taskId, { ...data, approved: git(cwd, 'rev-parse', 'HEAD') });
+      a.org.store.updateTask(task.taskId, { status: 'pending' });
+    }
+    await a.org.parallel.advance(wave);
+    expect(a.org.store.getTask(second.taskId)?.status).toBe('paused');
+    expect(a.org.parallel.state(second.taskId)?.issue).toContain('shared');
+    expect(readFileSync(join(a.root, 'notes'), 'utf8')).toBe('local work');
+    expect(readFileSync(join(a.root, 'shared'), 'utf8')).toBe(first.assignee);
+    expect(git(a.root, 'status', '--porcelain')).toBe('');
+    expect(a.org.store.listDirectoryLocks()).toEqual([]);
+  });
+  it('keeps comparison candidates separate from automatic integrations', async () => {
+    const a = fixture();
+    const pm = a.org.store.getPrincipal('cli/pm')!;
+    a.org.topologyManager.createWorker(pm, 'add', { agentId: 'cli/b' });
+    const wave = a.wave();
+    a.org.presetService.launch(pm, 'compare', { kind: 'compare', projectId: 'cli', waveId: wave.waveId,
+      workerIds: ['cli/a', 'cli/b'], goal: 'pick one solution', useWorktrees: true });
+    await a.org.parallel.advance(wave);
+    const records = a.org.store.listWorktreeRecords();
+    expect(records).toHaveLength(2);
+    for (const wt of records) expect(a.org.parallel.state(wt.taskId)).toBeUndefined();
+    const other = a.task(wave.waveId, 'cli/a');
+    a.org.store.updateTaskTargetDir(other.taskId, records[0]!.worktreePath);
+    await expect(a.org.dispatchTaskAttempt(other.taskId, { prompt: 'wrong checkout' })).rejects.toThrow();
+  });
+
+  it('does not unlock an overlapping tree belonging to a different workspace', () => {
+    const a = fixture();
+    const b = fixture('second');
+    const coordinator = new GlobalDirectoryLockCoordinator();
+    a.org.lockManager.attachGlobalCoordinator(coordinator);
+    b.org.lockManager.attachGlobalCoordinator(coordinator);
+    const acquire = (org: typeof a.org, targetDir: string) => org.lockManager.acquire({
+      targetDir, taskId: 't', attemptId: 'a', intentId: targetDir, holderAgentId: 'cli/pm',
+    });
+    const cli = join(a.root, 'packages/cli');
+    const core = join(a.root, 'packages/core');
+    const lock = acquire(a.org, cli);
+    acquire(b.org, core);
+    a.org.lockManager.markReconciliationProtected(cli, lock.writeGeneration);
+    expect(b.org.lockManager.inspect(a.root)?.status).toBe('reconciliation_protected');
+    expect(() => acquire(b.org, a.root)).toThrow();
+    expect(b.org.lockManager.release(cli, lock.writeGeneration)).toBe(false);
+    expect(b.org.lockManager.inspect(cli)?.status).toBe('reconciliation_protected');
+  });
+
+  it('never launches a writer when the dependency lock is inconsistent', async () => {
+    const a = fixture();
+    a.file('pnpm-lock.yaml', 'lockfileVersion: junk');
+    git(a.root, 'add', 'pnpm-lock.yaml');
+    git(a.root, 'commit', '-m', 'bad lock');
+    const wave = a.wave();
+    a.task(wave.waveId, 'cli/pm');
+    a.task(wave.waveId, 'core/pm');
+    const result = await a.org.runWave(wave.waveId);
+    expect(result.status).toBe('paused');
+    expect(a.turns).not.toHaveBeenCalled();
+    expect(a.org.buildWorkspaceSnapshot().tasks.every(t => t.worktree?.issue?.includes('依赖准备失败'))).toBe(true);
+    expect(a.org.store.listDirectoryLocks()).toEqual([]);
+  });
+  it('holds a failed integration, rolls back premature acceptance and preserves the reviewed commits on cancel', async () => {
+    const a = fixture();
+    const wave = a.wave();
+    const task = a.task(wave.waveId, 'core/pm');
+    const other = a.task(wave.waveId, 'cli/pm');
+    await a.org.parallel.advance(wave);
+    a.org.cancelTask('user:test', 'stop-other', other.taskId);
+    const { store } = a.org;
+    const dir = store.getTask(task.taskId)!.targetDir!;
+    writeFileSync(join(dir, 'pending.txt'), 'candidate');
+    git(dir, 'add', 'pending.txt');
+    git(dir, 'commit', '-m', 'candidate');
+    const version = git(dir, 'rev-parse', 'HEAD');
+    const pm = store.getPrincipal(task.assignee)!;
+    const chief = store.getPrincipal('chief')!;
+    const attempt = await a.org.dispatchTaskAttempt(task.taskId, { prompt: 'deliver' });
+    const payload = { taskId: task.taskId, attemptId: attempt.attempt.attemptId, versionRef: version,
+      kind: 'git_commit' as const, checksPassed: true };
+    expect(() => a.org.submitArtifact(pm, 'stale', { ...payload, versionRef: 'old' })).toThrow();
+    const { artifact } = a.org.submitArtifact(pm, 'first', payload);
+    expect(a.org.reviewArtifact(chief, 'accept-branch', { artifactId: artifact.artifactId, verdict: 'accepted' }).taskStatus).toBe('pending');
+    await a.restart();
+    await a.org.parallel.advance(wave);
+    const integrated = git(a.root, 'rev-parse', 'HEAD');
+    expect(integrated).not.toEqual(version);
+    const verify = await a.org.dispatchTaskAttempt(task.taskId, { prompt: 'check' });
+    const check = { ...payload, versionRef: integrated, attemptId: verify.attempt.attemptId };
+    expect(() => a.org.submitArtifact(pm, 'missing', check)).toThrow();
+    const failed = a.org.submitArtifact(pm, 'failed', { ...check, evidence: 'pnpm test failed', checksPassed: false }).artifact;
+    expect(() => a.org.reviewArtifact(chief, 'bad-verdict', { artifactId: failed.artifactId, verdict: 'accepted' })).toThrow();
+    expect(a.org.store.getArtifact(failed.artifactId)?.verdict).toBe('pending');
+    a.org.reviewArtifact(chief, 'reject', { artifactId: failed.artifactId, verdict: 'rejected' });
+    expect(a.org.store.getTask(task.taskId)?.status).toBe('ready');
+    a.org.cancelWave('user:test', 'stop-all', wave.waveId);
+    expect((await a.org.runWave(wave.waveId)).status).toBe('cancelled');
+    expect(git(dir, 'rev-parse', 'HEAD')).toBe(integrated);
+    expect(a.org.store.listDirectoryLocks()).toEqual([]);
+  });
+});

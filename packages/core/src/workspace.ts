@@ -7,6 +7,7 @@ import { AgoraOrchestrator } from './orchestrator.js';
 import { AgoraCoreError, EntityNotFoundError } from './errors.js';
 
 export { validName } from './org/team.js';
+import { validateFocus } from './org/repositories.js';
 import { workspaceModels } from './org/models.js';
 import { readConfig, validName, validateReviewPair } from './org/team.js';
 
@@ -44,8 +45,9 @@ export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: str
         for (const [projectId, spec] of entries) {
           validName(projectId, 'project ID');
           validateReviewPair(projectId, spec);
-          const rootDir = realpathSync(resolve(dirname(file), spec.rootDir ?? projectId));
+          const rootDir = realpathSync(resolve(dirname(file), spec.rootDir ?? (spec.focusPaths?.length ? '.' : projectId)));
           if (!statSync(rootDir).isDirectory()) throw new Error('Expected a project directory ' + rootDir);
+          validateFocus(rootDir, spec);
           const { pmPrincipal } = topologyManager.createProject(chief, 'init:' + projectId, {
             projectId, name: spec.name ?? projectId, rootDir,
           });
@@ -85,6 +87,7 @@ export interface Submission {
   text: string;
   mode: 'chat' | 'run' | 'auto' | 'setup';
   dryRun?: boolean;
+  readOnly?: boolean;
   applyPreview?: boolean;
   projectId?: string;
   requestedWorkerIds?: string[];
@@ -131,11 +134,12 @@ export class UserWorkspace {
         const wave = store.createWave({ goal: text, budget: org.config.runtime.waveBudget });
         store.appendChannelMessage({ scopeId: 'root', fromActor: actor, toActor: formatAgentActorKey(chief.agentId),
           body: text, metadata: { waveId: wave.waveId } });
+        if (input.readOnly) store.setSetting('readOnly.wave:' + wave.waveId, true);
         if (input.projectId) {
           // A named project is already an unambiguous routing decision.
           const pm = org.policyGate.resolveProjectPm(input.projectId);
           if (input.requestedWorkerIds) org.ensureRequestedWorkers(wave.waveId, pm, input.requestedWorkerIds);
-          if (!org.team.launchReview(chief, commandId, input.projectId, wave.waveId, text, text)) {
+          if (input.readOnly || !org.team.launchReview(chief, commandId, input.projectId, wave.waveId, text, text)) {
             store.createTask({ waveId: wave.waveId, projectId: input.projectId, title: text, assignee: pm.agentId,
               acceptor: chief.agentId, acceptanceCriteria: text });
           }
@@ -170,8 +174,9 @@ export class UserWorkspace {
       if (!store.listTasks({ waveId }).length) {
         if (org.isAgentBusy(chief.agentId)) throw new AgoraCoreError('SESSION_BUSY', 409, 'Chief busy. Resume --wave ' + waveId);
         const prompt = [
-          '[LAUNCH] waveId=' + waveId + ' Projects=' + JSON.stringify(store.listProjects()),
+          '[LAUNCH] waveId=' + waveId + ' Projects=' + JSON.stringify(org.team.routing()),
           '请立即用 agora_handoff(action="delegate") 在此 waveId 创建至少一项任务，写明验收标准。将任务交给对应项目的 PM。按用户要求设置成员和模型。无需等待结果，交由 Daemon 调度。',
+          store.getSetting('readOnly.wave:' + waveId) ? '只读分析，不修改文件。' : '',
           wave.goal,
         ].join('\n');
         try {
@@ -191,6 +196,7 @@ export class UserWorkspace {
       const a = store.listArtifacts(t.taskId).at(-1);
       return { taskId: t.taskId, title: t.title, assignee: t.assignee, status: t.status,
         version: a?.versionRef, evidence: a?.evidence, verdict: a?.verdict, review: a?.verdictNote,
+        worktreeIssue: org.parallel.state(t.taskId)?.issue,
         worktrees: store.listWorktreeRecords({ taskId: t.taskId }).map(w => ({ id: w.worktreeId, status: w.status })) };
     });
     return { ...summary, deliveries };

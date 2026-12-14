@@ -1,16 +1,25 @@
 import { realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { type Clock, SystemClock } from '../clock.js';
 import { DirectoryLockError } from '../errors.js';
 import type { DirectoryLockRecord, WorkspaceStateStore } from '../store/state-store.js';
 
 function canonicalizeDir(targetDir: string): string {
-  const resolved = resolve(targetDir);
-  try {
-    return realpathSync(resolved);
-  } catch {
-    return resolved;
+  let path = resolve(targetDir);
+  const suffix: string[] = [];
+  // A not-yet-created child can still be under a symlinked, locked parent.
+  for (;;) {
+    try { return join(realpathSync(path), ...suffix); }
+    catch {
+      if (dirname(path) === path) return resolve(targetDir);
+      suffix.unshift(basename(path));
+      path = dirname(path);
+    }
   }
+}
+
+function overlaps(a: string, b: string) {
+  return a === b || a.startsWith(b.endsWith(sep) ? b : b + sep) || b.startsWith(a.endsWith(sep) ? a : a + sep);
 }
 
 /**
@@ -28,12 +37,16 @@ export class GlobalDirectoryLockCoordinator {
   }
 
   inspect(targetDir: string): DirectoryLockRecord | null {
-    const bucket = this.holders.get(canonicalizeDir(targetDir));
-    if (!bucket || bucket.size === 0) return null;
-    for (const lock of bucket.values()) {
-      if (lock.status === 'reconciliation_protected') return lock;
+    const dir = canonicalizeDir(targetDir);
+    let match: DirectoryLockRecord | null = null;
+    for (const [root, bucket] of this.holders) {
+      if (!overlaps(dir, root)) continue;
+      for (const lock of bucket.values()) {
+        if (lock.status === 'reconciliation_protected') return lock;
+        match ??= lock;
+      }
     }
-    return bucket.values().next().value ?? null;
+    return match;
   }
 
   registerRecoveredLock(lock: DirectoryLockRecord): void {
@@ -177,9 +190,7 @@ export class DirectoryWriteLockManager {
       coordinator.registerRecoveredLock(lock);
     }
     this.detachGlobalListener = coordinator.onUnlocked((canonicalDir) => {
-      if (!this.inspect(canonicalDir)) {
-        this.notifyNextWaiter(canonicalDir);
-      }
+      this.notifyUnlockedWaiters(canonicalDir);
       this.emitUnlocked(canonicalDir);
     });
   }
@@ -294,7 +305,7 @@ export class DirectoryWriteLockManager {
   acquire(input: AcquireLockInput): DirectoryLockRecord {
     const normalized = resolve(input.targetDir);
     return this.store.transaction(() => {
-      const existing = this.store.getDirectoryLock(normalized) ?? this.globalCoordinator?.inspect(normalized) ?? null;
+      const existing = this.inspect(normalized);
       if (existing) {
         if (existing.status === 'reconciliation_protected') {
           throw new DirectoryLockError(
@@ -353,8 +364,12 @@ export class DirectoryWriteLockManager {
 
   /** Non-throwing availability check (local + Daemon-wide physical directory) used by scheduler before acquiring resources. */
   inspect(targetDir: string): DirectoryLockRecord | null {
-    const normalized = resolve(targetDir);
-    return this.store.getDirectoryLock(normalized) ?? this.globalCoordinator?.inspect(normalized) ?? null;
+    if (this.globalCoordinator) return this.globalCoordinator.inspect(targetDir);
+    const locks = this.store.listDirectoryLocks();
+    if (!locks.length) return null;
+    const dir = canonicalizeDir(targetDir);
+    const matches = locks.filter(lock => overlaps(dir, canonicalizeDir(lock.targetDir)));
+    return matches.find(lock => lock.status === 'reconciliation_protected') ?? matches[0] ?? null;
   }
 
   /** Upgrades a held lock to `reconciliation_protected` when stop state is unknown or partial writes exist. */
@@ -389,9 +404,7 @@ export class DirectoryWriteLockManager {
         );
         if (!releasedGlobally) {
           const canonical = canonicalizeDir(normalized);
-          if (!this.inspect(canonical)) {
-            this.notifyNextWaiter(canonical);
-          }
+          this.notifyUnlockedWaiters(canonical);
           this.emitUnlocked(canonical);
         }
       });
@@ -417,6 +430,12 @@ export class DirectoryWriteLockManager {
     let total = 0;
     for (const list of this.waiters.values()) total += list.length;
     return total;
+  }
+
+  private notifyUnlockedWaiters(dir: string): void {
+    for (const key of [...this.waiters.keys()]) {
+      if (overlaps(dir, key) && !this.inspect(key)) this.notifyNextWaiter(key);
+    }
   }
 
   private notifyNextWaiter(canonicalDir: string): void {

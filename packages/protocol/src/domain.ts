@@ -69,6 +69,10 @@ export const TaskContractAdoptionSchema = z.object({
 export type TaskContractAdoption = z.infer<typeof TaskContractAdoptionSchema>;
 
 export const TaskSchema = z.object({
+  readOnly: z.boolean().optional(),
+  worktree: z.object({
+    id: z.string(), phase: z.enum(['preparing', 'writing', 'approved', 'verifying']), issue: z.string().optional(),
+  }).optional(),
   taskId: z.string().min(1),
   waveId: z.string().min(1),
   workspaceId: z.string().min(1),

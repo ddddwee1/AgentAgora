@@ -43,7 +43,7 @@ export interface ToolServiceOptions {
   readonly clock?: Clock;
   readonly getCommonsCoordinator: () => CommonsCoordinator | null;
   readonly getCallerPermissionMode?: (agentId: string) => PermissionMode | undefined;
-  readonly getPmExecutionRoot?: (agentId: string) => string | null;
+  readonly getExecutionRoot?: (agentId: string) => string | null;
 }
 
 export interface ActiveToolExecutionRecord {
@@ -78,7 +78,7 @@ export class ToolService {
   private readonly clock: Clock;
   private readonly getCommonsCoordinator: () => CommonsCoordinator | null;
   private readonly getCallerPermissionMode?: (agentId: string) => PermissionMode | undefined;
-  private readonly getPmExecutionRoot?: ToolServiceOptions['getPmExecutionRoot'];
+  private readonly getExecutionRoot?: ToolServiceOptions['getExecutionRoot'];
   private readonly activeExecutions = new Map<string, ActiveToolExecutionRecord>();
 
   constructor(options: ToolServiceOptions) {
@@ -92,7 +92,7 @@ export class ToolService {
     this.clock = options.clock ?? SystemClock;
     this.getCommonsCoordinator = options.getCommonsCoordinator;
     this.getCallerPermissionMode = options.getCallerPermissionMode;
-    this.getPmExecutionRoot = options.getPmExecutionRoot;
+    this.getExecutionRoot = options.getExecutionRoot;
   }
 
   private requireCommons(): CommonsCoordinator {
@@ -934,8 +934,8 @@ export class ToolService {
     }
 
     let writableRoots = verified.fileScope.writableRoots;
-    if (verified.role === 'pm') {
-      const executionRoot = this.getPmExecutionRoot?.(verified.agentId);
+    const executionRoot = this.getExecutionRoot?.(verified.agentId);
+    if (verified.role === 'pm' || executionRoot || this.store.getSetting('root')) {
       writableRoots = writableRoots.filter((dir) => dir === executionRoot);
     }
     const callerPerms = this.deriveCallerPermissions(verified, writableRoots);
@@ -968,13 +968,13 @@ export class ToolService {
       permCheck.effective.filesystem === 'workspace-write'
         ? writableRoots
         : permCheck.effective.filesystem === 'read-only'
-          ? [...verified.fileScope.projectRoots, ...verified.fileScope.sharedReadOnlyDeps]
+          ? [executionRoot ?? verified.fileScope.projectRoots[0]!, ...verified.fileScope.sharedReadOnlyDeps]
           : [];
     const workingDir =
       permCheck.effective.filesystem === 'workspace-write'
         ? writableRoots[0]
         : permCheck.effective.filesystem === 'read-only'
-          ? verified.fileScope.projectRoots[0]
+          ? executionRoot ?? verified.fileScope.projectRoots[0]
           : undefined;
 
     try {

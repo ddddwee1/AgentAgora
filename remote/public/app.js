@@ -566,6 +566,11 @@ function taskCard(task) {
     'tile',
     div('cardHead', el('span', 'tag ' + statusTone(task.status), labels[task.status]), el('b', '', task.title)),
     el('p', '', task.assignee + '  →  ' + task.acceptor),
+    task.readOnly && el('span', 'tag', '只读任务'),
+    task.worktree && el('p', '', task.worktree.id + ' · ' + {
+      preparing: '准备依赖', writing: '独立副本', approved: '待合并', verifying: '验证合并版本',
+    }[task.worktree.phase]),
+    task.worktree?.issue && el('p', 'warn', task.worktree.issue),
     el('p', '', '验收要求  ' + (task.acceptanceCriteria || '未指定')),
     el('small', '', task.taskId + ' · ' + task.waveId),
     actions,
@@ -1011,6 +1016,7 @@ $('latest').onclick = () => {
 const hints = {
   auto: '与 Chief 讨论，或描述你想完成的工作…',
   run: '输入执行目标和验收要求…',
+  inspect: '描述需要分析或审核的内容，不修改文件…',
   message: '给选中的成员补充指令…',
   setup: '描述团队分工，留空让 Chief 分析目录…',
   command: '输入工作区命令，例如 /model list',
@@ -1073,6 +1079,7 @@ function submit() {
       : mode === 'setup'
         ? ['setup', '--dry-run', text]
         : [mode, text];
+  if (mode === 'inspect') args = ['run', '--read-only', text];
   if (mode === 'command' || (mode === 'auto' && text.startsWith('/'))) {
     args =
       text

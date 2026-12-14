@@ -102,6 +102,7 @@ const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
         },
         acceptanceCriteria: { type: 'string' },
         required: { type: 'boolean' },
+        readOnly: { type: 'boolean', description: 'For analysis and review. No write lock or worktree.' },
         targetDir: { type: 'string' },
         taskId: { type: 'string' },
         attemptId: { type: 'string' },
@@ -558,7 +559,8 @@ export class RoleScopedMcpRouter {
                 }));
                 this.orchestrator.ensureRequestedWorkers(waveId, targetPrincipal, args.requestedWorkerIds, overrides);
               }
-              if (principal.role === 'chief' && targetPrincipal.role === 'pm') {
+              const readOnly = args.readOnly === true || this.orchestrator.store.getSetting<boolean>('readOnly.wave:' + waveId);
+              if (!readOnly && principal.role === 'chief' && targetPrincipal.role === 'pm') {
                 const review = this.orchestrator.team.launchReview(principal, commandId, projectId, waveId, String(args.title),
                   String(args.acceptanceCriteria ?? args.title), targetDir ?? undefined);
                 if (review) return review.createdTasks[0]!;
@@ -567,6 +569,7 @@ export class RoleScopedMcpRouter {
                 waveId,
                 projectId,
                 title: String(args.title),
+                readOnly,
                 required: args.required !== false,
                 assignee,
                 acceptor,
@@ -804,7 +807,7 @@ export class RoleScopedMcpRouter {
           return { scopeId, messages: this.orchestrator.store.listChannelMessages(scopeId) };
         }
         if (action === 'list') {
-          return { projects: this.orchestrator.store.listProjects() };
+          return { projects: this.orchestrator.team.routing() };
         }
         if (action === 'create') {
           return this.orchestrator.topologyManager.createProject(principal, commandId, {

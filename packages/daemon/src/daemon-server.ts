@@ -432,7 +432,7 @@ export class AgoraDaemonServer {
           ws.models.refresh();
           const result = await userWorkspace.submit(actorKey, commandId, {
             text: String(p.text ?? ''), mode: p.mode === 'chat' || p.mode === 'auto' || p.mode === 'setup' ? p.mode : 'run',
-            dryRun: p.dryRun === true, applyPreview: p.applyPreview === true,
+            readOnly: p.readOnly === true, dryRun: p.dryRun === true, applyPreview: p.applyPreview === true,
             projectId: typeof p.projectId === 'string' ? p.projectId : undefined,
             requestedWorkerIds: p.requestedWorkerIds as string[] | undefined,
           });

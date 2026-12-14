@@ -7,7 +7,7 @@ export const taskLabels: Record<TaskStatus, string> = {
   cancelled: '已取消', superseded_by_quorum: '已收束',
 };
 
-type Delivery = { title: string; assignee: string; status: TaskStatus; version?: string; review?: string };
+type Delivery = { title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
 
 const waveLabels: Record<string, string> = {
   ...taskLabels, partial_success: '部分完成', awaiting_human: '等待处理',
@@ -34,6 +34,7 @@ export function commandReceipt(args: string[], output: string): string {
     const lines = [(waveLabels[result.status] ?? result.status) + ' · ' + result.waveId];
     for (const d of (result.deliveries ?? []) as Delivery[]) {
       lines.push([taskLabels[d.status], d.assignee, d.title, d.version].filter(Boolean).join(' · '));
+      if (d.worktreeIssue) lines.push('  工作副本  ' + d.worktreeIssue);
       if (d.review) lines.push('  验收意见  ' + d.review);
     }
     if (result.exitCode === 2) lines.push('处理后继续  /run --wave ' + result.waveId);

@@ -53,6 +53,7 @@ import { ThreePoolScheduler } from './scheduler/three-pool-scheduler.js';
 import { WaveBudgetTracker } from './scheduler/wave-budget.js';
 import { type StoredTask, type StoredWave, WorkspaceStateStore } from './store/state-store.js';
 import { WaitGroupEngine } from './waitgroup/waitgroup-engine.js';
+import { ParallelWorktrees } from './worktree/parallel-worktrees.js';
 import { WorktreeManager } from './worktree/worktree-manager.js';
 
 export type SimulatedCrashPoint =
@@ -127,9 +128,10 @@ function taskPool(role: AgentPrincipal['role']): AgentPrincipal['role'] {
 function roleInstructions(principal: AgentPrincipal, custom?: string): string {
   const base = (custom ?? `Role: ${principal.role} (${principal.agentId})`) +
     '\n仅操作已授权的项目。保留用户改动。允许用 agora_commit 创建本地提交、合并到当前工作分支。推送、创建 PR、覆盖或丢弃改动须用户明确授权。未经要求不切换成员模型。';
-  const review = '收到 [COORD:REVIEW_ARTIFACT] 时，根据验收标准检查指定版本，用 agora_handoff(review_artifact) 接受或退回并说明原因。';
+  const review = '收到 [COORD:REVIEW_ARTIFACT] 时，根据验收标准检查指定版本，用 agora_handoff(review_artifact) 接受或退回并说明原因。检查跨模块影响，必要时请对应 PM 审核。验证失败须退回。';
   if (principal.role === 'chief') {
     return [base,
+      '按 focusPaths 和职责分工。同一仓库的跨包改动优先交给一位主责 PM 一并实现并测试，无需为配套修改拆单。独立需求可一次派给多个 PM，调度器负责并行隔离。纯分析或检查使用 readOnly=true。',
       '将项目任务交给 PM，简单任务可以由 PM 直接执行，由你独立验收。',
       '用户要求你配置工作区、配置文件、模块分工、持久团队或交叉审核时，用 agora_configure 的 inspect 查看目录和配置规则，再用 apply 提交配置。只要求建议或预览时用 preview。不要直接改配置文件，也不要让用户手写 YAML。配置本身不派单。已配置 cross-review 的项目正常 delegate 给 PM，系统负责建立审核任务。',
       '项目和 PM 用 agora_manage_project 管理，用户指定的 Worker 型号通过 handoff 的 workerModels 按成员 ID 设置。未指定模型时省略 engineKind、model、effort，沿用工作区配置。',
@@ -151,7 +153,7 @@ function roleInstructions(principal: AgentPrincipal, custom?: string): string {
 
 interface BoundSessionRecord {
   readonly binding: AgentRuntimeBinding;
-  readonly pmExecuting: boolean;
+  readonly readOnlySession: boolean;
   readonly setupOnly: boolean;
   readonly hostSessionId: string;
   readonly provider: AgentSessionProvider;
@@ -169,6 +171,7 @@ function canonicalCwd(dir: string): string {
 }
 
 interface ActiveTaskExecution {
+  readonly baseCommit?: string;
   readonly initialChanges?: Set<string> | null;
   readonly targetDir: string | null;
   readonly attemptId: string;
@@ -251,6 +254,7 @@ export class AgoraOrchestrator {
   readonly knowledgeService: KnowledgeService;
   readonly toolService: ToolService;
   readonly worktreeManager: WorktreeManager;
+  readonly parallel: ParallelWorktrees;
   readonly presetService: CollaborationPresetService;
 
   private readonly providers = new Map<EngineKind, AgentSessionProvider>();
@@ -406,7 +410,7 @@ export class AgoraOrchestrator {
       clock: this.clock,
       getCommonsCoordinator: () => this.commonsCoordinator,
       getCallerPermissionMode: (agentId) => this.agentBindings.get(agentId)?.permissionMode ?? this.config.runtime.defaultPermissionMode,
-      getPmExecutionRoot: (agentId) => {
+      getExecutionRoot: (agentId) => {
         for (const exec of this.activeTaskExecutions.values()) {
           if (exec.agentId === agentId && exec.turnDispatched) return exec.targetDir;
         }
@@ -422,6 +426,7 @@ export class AgoraOrchestrator {
       clock: this.clock,
     });
 
+    this.parallel = new ParallelWorktrees(this);
     this.presetService = new CollaborationPresetService({
       store: this.store,
       policyGate: this.policyGate,
@@ -656,7 +661,7 @@ export class AgoraOrchestrator {
   async converse(agentId: string, goal: string, interactive: boolean) {
     if (this.conversation || this.isAgentBusy(agentId)) throw new AgoraCoreError('SESSION_BUSY', 409, 'Chief is busy');
     const waveId = 'wave-' + randomUUID().slice(0, 8);
-    const projects = this.store.listProjects();
+    const projects = this.team.routing();
     const action = interactive
       ? '讨论时直接回答。仅当用户要求实际执行时，用 agora_handoff(delegate) 派给项目 PM，使用 waveId=' + waveId + '。'
       : '仅讨论或配置，不派发执行任务。';
@@ -882,7 +887,10 @@ export class AgoraOrchestrator {
     }
     // A Chief turn already in flight can hand off a new Wave during the drain.
     this.draining?.add(waveId);
-    const promise = this.runWaveInternal(waveId, options).finally(() => {
+    const promise = this.runWaveInternal(waveId, options).then(summary => {
+      if (summary.status === 'succeeded' || summary.status === 'partial_success') this.parallel.cleanup(waveId);
+      return summary;
+    }).finally(() => {
       if (this.activeWaveRuns.get(waveId) === promise) {
         this.activeWaveRuns.delete(waveId);
       }
@@ -974,6 +982,10 @@ export class AgoraOrchestrator {
 
       let dispatchedThisTick = 0;
       let hadTempResourceContention = false;
+      if (this.store.getSetting('root') && !inFlight.size && !this.hasLiveExecutionsForWave(waveId)) {
+        hadTempResourceContention = await this.parallel.advance(wave, options.signal);
+        if (this.draining || options.signal?.aborted || this.store.getWave(waveId)?.cancelledByUser) break;
+      }
       const waveTasks = this.store.listTasks({ waveId });
       const waveTaskIds = new Set(waveTasks.map((t) => t.taskId));
 
@@ -1281,6 +1293,12 @@ export class AgoraOrchestrator {
 
     const hostSessionId = `${this.workspaceId}:${principal.agentId}`;
     const targetDir = this.resolveEffectiveTargetDir(taskBefore, principal);
+    if (targetDir && this.store.getSetting('root')) {
+      if (!principal.fileScope.writableRoots.includes(targetDir)) {
+        throw new PolicyForbiddenError('Task target is not an authorized write root');
+      }
+      this.parallel.assertBound(taskBefore, targetDir);
+    }
 
     // 0. Prevent reusing a live host connection currently tainted by an unconfirmed reconciliation or closing!
     if (this.isHostSessionTaintedByReconciliation(hostSessionId)) {
@@ -1491,6 +1509,7 @@ export class AgoraOrchestrator {
       markSettled = r;
     });
     const activeExec: ActiveTaskExecution = {
+      baseCommit: this.parallel.baseline(taskBefore, targetDir),
       initialChanges: targetDir && this.store.getSetting('root') ? this.worktreeManager.dirtyPaths(targetDir) : null,
       targetDir,
       attemptId: attempt.attemptId,
@@ -1530,7 +1549,7 @@ export class AgoraOrchestrator {
         hostSessionId,
         releaseResidentReservation,
         attemptAbort.signal,
-        principal.role === 'pm' ? activeExec : taskBefore,
+        activeExec,
       );
       releaseResidentReservation = null;
 
@@ -2077,6 +2096,9 @@ export class AgoraOrchestrator {
         hostSessionId,
         releaseResidentReservation,
         coordAbort.signal,
+        undefined,
+        input.prompt.startsWith('[COORD:REVIEW_ARTIFACT]') ||
+          !!(input.waveId && this.store.getSetting('readOnly.wave:' + input.waveId)),
       );
       releaseResidentReservation = null;
 
@@ -2302,7 +2324,8 @@ export class AgoraOrchestrator {
         if (!input.versionRef.trim() || (input.evidence?.length ?? 0) > 8000) {
           throw new AgoraCoreError('INVALID_DELIVERY', 400, 'A version and at most 8000 characters of evidence are required');
         }
-        const artifact = this.store.createArtifact(input);
+        const evidence = this.parallel.evidence(task, input, this.activeTaskExecutions.get(input.attemptId));
+        const artifact = this.store.createArtifact({ ...input, evidence });
         if (task.status !== 'succeeded' && task.status !== 'cancelled' && attempt.status === 'succeeded') {
           this.store.updateTask(task.taskId, { status: 'awaiting_review' });
         }
@@ -2360,6 +2383,11 @@ export class AgoraOrchestrator {
           throw new AlreadyDecidedError('Artifact', art.artifactId, updated.verdict);
         }
 
+        if (this.parallel.review(task, updated)) {
+          // Approval of a branch does not satisfy a dependency on the integrated result.
+          this.store.updateTask(task.taskId, { status: 'pending' });
+          return { artifact: updated, taskStatus: 'pending' };
+        }
         const nextTask =
           updated.verdict === 'accepted'
             ? this.store.updateTask(task.taskId, { status: 'succeeded' })
@@ -2778,7 +2806,13 @@ export class AgoraOrchestrator {
     );
   }
 
+  isReadOnlyTask(task: StoredTask) {
+    return !!task.readOnly || (this.agentBindings.get(task.assignee)?.permissionMode ??
+      this.config.runtime.defaultPermissionMode) === 'plan';
+  }
+
   private resolveEffectiveTargetDir(task: StoredTask, principal?: AgentPrincipal | null): string | null {
+    if (this.isReadOnlyTask(task)) return null;
     if (task.targetDir) return task.targetDir;
     const resolvedPrincipal = principal ?? this.store.getPrincipal(task.assignee);
     return resolvedPrincipal?.fileScope.writableRoots[0] ?? null;
@@ -3032,6 +3066,13 @@ export class AgoraOrchestrator {
       .map((a) => `${a.contractId}@rev${a.adoptedContractRevision}`)
       .join(', ');
     let prompt = `[TASK:${task.taskId} attemptId=${ctx.attemptId} turnId=${ctx.turnId} rev=${ctx.taskRevision} mode=${mode}] ${task.title} | criteria: ${task.acceptanceCriteria}`;
+    if (this.isReadOnlyTask(task)) prompt += ' | 只读任务。不要修改文件或执行写入构建，提交分析或审核报告。';
+    const focusPaths = this.config.projects[task.projectId]?.focusPaths;
+    if (!this.isReadOnlyTask(task) && focusPaths?.length) {
+      prompt += ' | focusPaths=' + JSON.stringify(focusPaths) +
+        ' 这是主要职责，允许在本仓库内修改必要的关联包、测试和配置。交付时列出跨模块变动、相关负责人和验证结果。';
+    }
+    prompt += this.parallel.instructions(task);
     const prior = this.store.listArtifacts(task.taskId).at(-1);
     if (prior?.verdict === 'rejected') {
       prompt += ' | previousReview=' + JSON.stringify({ version: prior.versionRef, note: prior.verdictNote });
@@ -3155,21 +3196,23 @@ export class AgoraOrchestrator {
     releaseReservation: () => void,
     signal?: AbortSignal,
     contextTask?: Pick<StoredTask, 'taskId' | 'targetDir'>,
+    reviewing = false,
   ): Promise<BoundSessionRecord> {
     const freshPrincipal = this.store.getPrincipal(principal.agentId) ?? principal;
     const contextTaskId = contextTask?.taskId;
     const setupOnly = principal.role === 'chief' && this.team.setupOnly;
-    const pmExecuting = principal.role === 'pm' && contextTask !== undefined;
     const { fileScope } = freshPrincipal;
     const taskDir = contextTask?.targetDir;
     const writeDir = taskDir && fileScope.writableRoots.includes(taskDir) ? taskDir : null;
+    const readOnlySession = setupOnly || reviewing || (!writeDir && (principal.role !== 'chief' || !!contextTask));
+    const checkpointTask = setupOnly ? '__setup__' : reviewing ? '__review__' : contextTaskId ?? null;
     const desiredCwd = writeDir ?? fileScope.projectRoots[0]!;
 
     const existing = this.boundSessions.get(hostSessionId);
     let closedForCwdChange = false;
     let activeRelease = releaseReservation;
     if (existing) {
-      if (existing.setupOnly === setupOnly && existing.binding === binding && existing.pmExecuting === pmExecuting && canonicalCwd(existing.cwd) === canonicalCwd(desiredCwd)) {
+      if (existing.setupOnly === setupOnly && existing.binding === binding && existing.readOnlySession === readOnlySession && canonicalCwd(existing.cwd) === canonicalCwd(desiredCwd)) {
         // Mark active turn BEFORE releasing pin so concurrent idle-hibernation sweeps NEVER see an unpinned gap (R3b)!
         this.scheduler.touchResidentSession(hostSessionId, { hasActiveTurn: true });
         activeRelease();
@@ -3179,13 +3222,13 @@ export class AgoraOrchestrator {
           engineKind: binding.engineKind,
           nativeSessionId: existing.openResult.nativeSessionId,
           principalGeneration: principal.generation,
-          lastTaskId: setupOnly ? '__setup__' : contextTaskId ?? null,
+          lastTaskId: checkpointTask,
           cwd: existing.cwd,
         });
         return existing;
       }
 
-      // A PM switching between coordination and execution also needs a new session scope.
+      // A change between review and execution also needs a new native session scope.
       // Confirm old session teardown cleanly AND atomically convert its resident entry into a
       // pending reservation (zero capacity dip!) BEFORE reopening in the aligned locked directory.
       this.closingHostSessions.add(hostSessionId);
@@ -3224,8 +3267,7 @@ export class AgoraOrchestrator {
         checkpointCwdMatches &&
         checkpoint.engineKind === binding.engineKind &&
         checkpoint.principalGeneration === principal.generation &&
-        ((contextTaskId !== undefined && checkpoint.lastTaskId === contextTaskId) ||
-          (contextTaskId === undefined && checkpoint.lastTaskId === null))
+        checkpoint.lastTaskId === checkpointTask
       ) {
         const tainted = this.store
           .listExecutionIntents()
@@ -3239,9 +3281,10 @@ export class AgoraOrchestrator {
         }
       }
 
-      const sessionPrincipal = freshPrincipal.role === 'pm'
-        ? { ...freshPrincipal, fileScope: { ...fileScope, writableRoots: writeDir ? [writeDir] : [] } }
-        : freshPrincipal;
+      // A worktree is an exclusive execution scope, never a second writable root beside the checkout.
+      const sessionPrincipal = { ...freshPrincipal, fileScope: {
+        ...fileScope, projectRoots: [cwd], writableRoots: writeDir ? [writeDir] : [],
+      } };
       const resolvedMcpServers = setupOnly ? [] :
         binding.mcpServers && binding.mcpServers.length > 0
           ? binding.mcpServers
@@ -3254,7 +3297,7 @@ export class AgoraOrchestrator {
         requestedIsolationMode: binding.isolationMode ?? this.config.runtime.fileIsolationMode,
         ...(binding.model ? { model: binding.model } : {}),
         ...(binding.effort ? { effort: binding.effort } : {}),
-        permissionMode: setupOnly || (principal.role === 'pm' && !writeDir)
+        permissionMode: readOnlySession
           ? 'plan' as const
           : binding.permissionMode ?? this.config.runtime.defaultPermissionMode,
         systemPrompt: setupOnly ? teamInstructions : roleInstructions(freshPrincipal, binding.systemPrompt),
@@ -3282,7 +3325,7 @@ export class AgoraOrchestrator {
         openResult = await provider.openSession(openBase, signal);
       }
 
-      const record: BoundSessionRecord = { hostSessionId, provider, openResult, cwd, pmExecuting, binding, setupOnly };
+      const record: BoundSessionRecord = { hostSessionId, provider, openResult, cwd, readOnlySession, binding, setupOnly };
       this.boundSessions.set(hostSessionId, record);
       this.store.upsertSessionCheckpoint({
         hostSessionId,
@@ -3290,7 +3333,7 @@ export class AgoraOrchestrator {
         engineKind: binding.engineKind,
         nativeSessionId: openResult.nativeSessionId,
         principalGeneration: principal.generation,
-        lastTaskId: setupOnly ? '__setup__' : contextTaskId ?? null,
+        lastTaskId: checkpointTask,
         cwd,
       });
       this.scheduler.registerResidentSession({
