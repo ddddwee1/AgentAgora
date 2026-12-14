@@ -1,0 +1,25 @@
+{
+  "name": "@agora/daemon",
+  "version": "0.1.0",
+  "private": true,
+  "files": ["dist"],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit"
+  },
+  "dependencies": {
+    "@agora/core": "workspace:*",
+    "@agora/mcp-server": "workspace:*",
+    "@agora/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@agora/adapters": "workspace:*"
+  }
+}

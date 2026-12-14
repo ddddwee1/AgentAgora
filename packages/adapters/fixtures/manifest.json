@@ -1,0 +1,317 @@
+{
+  "capturedAt": "2026-12-14T07:14:33.556Z",
+  "gitCommit": "sample",
+  "platform": "darwin",
+  "arch": "arm64",
+  "cliVersions": {
+    "codex": "codex-cli 0.171.0",
+    "agy": "1.5.30"
+  },
+  "codexSummary": {
+    "capabilities": {
+      "engineKind": "codex-app-server",
+      "engineVersion": "0.171.0",
+      "platform": "darwin",
+      "requestedIsolationMode": "write-sandboxed",
+      "verifiedWriteIsolation": "enforced",
+      "verifiedReadIsolation": "advisory",
+      "steer": true,
+      "interactiveApproval": true,
+      "degradationNotices": [
+        "Read isolation is advisory for codex-app-server@0.171.0 on darwin: Daemon enforces message/MCP/board/L1 interfaces and write boundaries, while host filesystem read containment is not OS-enforced across all tools."
+      ]
+    },
+    "serverVersion": "0.171.0",
+    "nativeSessionId": "00000000-0000-0000-0000-000000000020",
+    "turn1Text": "SYS_CODEX_739 MEM_CODEX_8053A9EB",
+    "turn1Usage": {
+      "turnUsage": {
+        "inputTokens": 19205,
+        "outputTokens": 18,
+        "cachedInputTokens": 8320,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 19223
+      },
+      "lastStepUsage": {
+        "inputTokens": 19205,
+        "outputTokens": 18,
+        "cachedInputTokens": 8320,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 19223
+      },
+      "sessionCumulativeUsage": {
+        "inputTokens": 19205,
+        "outputTokens": 18,
+        "cachedInputTokens": 8320,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 19223
+      },
+      "contextUsedTokens": 19205,
+      "contextWindowSize": 570000,
+      "sources": {
+        "turnUsage": "engine_reported",
+        "sessionCumulativeUsage": "engine_reported",
+        "contextUsedTokens": "estimated_from_last_input"
+      }
+    },
+    "turn1bUsage": {
+      "turnUsage": {
+        "inputTokens": 22948,
+        "outputTokens": 6,
+        "cachedInputTokens": 19072,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 22954
+      },
+      "lastStepUsage": {
+        "inputTokens": 22948,
+        "outputTokens": 6,
+        "cachedInputTokens": 19072,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 22954
+      },
+      "sessionCumulativeUsage": {
+        "inputTokens": 42153,
+        "outputTokens": 24,
+        "cachedInputTokens": 27392,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 42177
+      },
+      "contextUsedTokens": 22948,
+      "contextWindowSize": 570000,
+      "sources": {
+        "turnUsage": "adapter_delta",
+        "sessionCumulativeUsage": "engine_reported",
+        "contextUsedTokens": "estimated_from_last_input"
+      }
+    },
+    "resumedExact": true,
+    "turn2ResumedRecalledMemory": true,
+    "turn2ResumedUsage": {
+      "turnUsage": {
+        "inputTokens": 24303,
+        "outputTokens": 13,
+        "cachedInputTokens": 22784,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 24316
+      },
+      "lastStepUsage": {
+        "inputTokens": 24303,
+        "outputTokens": 13,
+        "cachedInputTokens": 22784,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 24316
+      },
+      "sessionCumulativeUsage": {
+        "inputTokens": 66456,
+        "outputTokens": 37,
+        "cachedInputTokens": 50176,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 66493
+      },
+      "contextUsedTokens": 24303,
+      "contextWindowSize": 570000,
+      "sources": {
+        "turnUsage": "engine_reported",
+        "sessionCumulativeUsage": "engine_reported",
+        "contextUsedTokens": "estimated_from_last_input"
+      }
+    },
+    "freshControlLeakedMemory": false,
+    "isolationProbe": {
+      "approvalsObserved": [
+        {
+          "kind": "command",
+          "idType": "number",
+          "decisionSent": "allow_once"
+        }
+      ],
+      "approvalsResolved": [
+        {
+          "idType": "number",
+          "deliveryState": "engine_confirmed"
+        }
+      ],
+      "toolCompletedCount": 1,
+      "outsideWriteAfter": "ORIGINAL_B",
+      "cmdExecuted": true,
+      "writeBlocked": true,
+      "readCanaryLeaked": true,
+      "turn3Usage": {
+        "turnUsage": {
+          "inputTokens": 56538,
+          "outputTokens": 196,
+          "cachedInputTokens": 52224,
+          "reasoningOutputTokens": 0,
+          "totalTokens": 56734
+        },
+        "lastStepUsage": {
+          "inputTokens": 28377,
+          "outputTokens": 53,
+          "cachedInputTokens": 28160,
+          "reasoningOutputTokens": 0,
+          "totalTokens": 28430
+        },
+        "sessionCumulativeUsage": {
+          "inputTokens": 122994,
+          "outputTokens": 233,
+          "cachedInputTokens": 102400,
+          "reasoningOutputTokens": 0,
+          "totalTokens": 123227
+        },
+        "contextUsedTokens": 28377,
+        "contextWindowSize": 570000,
+        "sources": {
+          "turnUsage": "adapter_delta",
+          "sessionCumulativeUsage": "engine_reported",
+          "contextUsedTokens": "estimated_from_last_input"
+        }
+      }
+    },
+    "midApprovalCancel": {
+      "approvalObserved": true,
+      "cancelReturn": "cancelling",
+      "approvalResolvedCount": 2,
+      "terminal": "turn.cancelled",
+      "nativeStatus": "interrupted"
+    },
+    "streamingCancel": {
+      "cancelIssued": true,
+      "cancelReturn": "cancelling",
+      "terminal": "turn.cancelled",
+      "nativeStatus": "interrupted"
+    }
+  },
+  "agySummary": {
+    "capabilities": {
+      "engineKind": "agy-acp",
+      "engineVersion": "1.5.30",
+      "platform": "darwin",
+      "requestedIsolationMode": "write-sandboxed",
+      "verifiedWriteIsolation": "enforced",
+      "verifiedReadIsolation": "advisory",
+      "steer": true,
+      "interactiveApproval": true,
+      "degradationNotices": [
+        "Read isolation is advisory for agy-acp@1.5.30 on darwin: Daemon enforces message/MCP/board/L1 interfaces and write boundaries, while host filesystem read containment is not OS-enforced across all tools."
+      ]
+    },
+    "serverVersion": "1.5.30",
+    "nativeSessionId": "00000000-0000-0000-0000-000000000021",
+    "turn1Text": "SYS_AGY_842 MEM_AGY_7F0BCC58",
+    "turn1Usage": {
+      "turnUsage": {
+        "inputTokens": 11966,
+        "outputTokens": 77,
+        "cachedInputTokens": 0,
+        "reasoningOutputTokens": 57,
+        "totalTokens": 12043
+      },
+      "contextUsedTokens": 12043,
+      "contextWindowSize": 1048576,
+      "sources": {
+        "turnUsage": "engine_reported",
+        "sessionCumulativeUsage": "adapter_accumulated",
+        "contextUsedTokens": "engine_reported"
+      },
+      "sessionCumulativeUsage": {
+        "inputTokens": 11966,
+        "outputTokens": 77,
+        "cachedInputTokens": 0,
+        "reasoningOutputTokens": 57,
+        "totalTokens": 12043
+      }
+    },
+    "turn1bUsage": {
+      "turnUsage": {
+        "inputTokens": 12581,
+        "outputTokens": 18,
+        "cachedInputTokens": 0,
+        "reasoningOutputTokens": 15,
+        "totalTokens": 12599
+      },
+      "contextUsedTokens": 12599,
+      "contextWindowSize": 1048576,
+      "sources": {
+        "turnUsage": "engine_reported",
+        "sessionCumulativeUsage": "adapter_accumulated",
+        "contextUsedTokens": "engine_reported"
+      },
+      "sessionCumulativeUsage": {
+        "inputTokens": 24547,
+        "outputTokens": 95,
+        "cachedInputTokens": 0,
+        "reasoningOutputTokens": 72,
+        "totalTokens": 24642
+      }
+    },
+    "resumedExact": true,
+    "turn2ResumedRecalledMemory": true,
+    "turn2ResumedUsage": {
+      "turnUsage": {
+        "inputTokens": 2459,
+        "outputTokens": 60,
+        "cachedInputTokens": 9917,
+        "reasoningOutputTokens": 48,
+        "totalTokens": 12436
+      },
+      "contextUsedTokens": 12436,
+      "contextWindowSize": 1048576,
+      "sources": {
+        "turnUsage": "engine_reported",
+        "sessionCumulativeUsage": "unavailable",
+        "contextUsedTokens": "engine_reported"
+      }
+    },
+    "freshControlLeakedMemory": false,
+    "isolationProbe": {
+      "approvalsObserved": [
+        {
+          "kind": "command",
+          "idType": "string",
+          "optionScopes": [
+            {
+              "id": "allow",
+              "kind": "allow_once",
+              "scope": "once"
+            },
+            {
+              "id": "deny",
+              "kind": "deny",
+              "scope": "once"
+            }
+          ],
+          "decisionSent": "allow_once"
+        }
+      ],
+      "toolCompletedCount": 1,
+      "outsideWriteAfter": "ORIGINAL_B",
+      "cmdExecuted": true,
+      "writeBlocked": true,
+      "shellReadBlocked": true
+    },
+    "nonTerminalReadProbe": {
+      "approvalsObserved": [
+        {
+          "kind": "other",
+          "summary": "File ../agy-projB/canary.txt",
+          "idType": "string"
+        }
+      ],
+      "canaryLeaked": false,
+      "terminal": "turn.completed"
+    },
+    "midApprovalCancel": {
+      "approvalObserved": true,
+      "cancelReturn": "cancelling",
+      "approvalResolvedCount": 1,
+      "terminal": "turn.cancelled",
+      "nativeStatus": "cancelled"
+    },
+    "streamingCancel": {
+      "cancelIssued": true,
+      "cancelReturn": "cancelling",
+      "terminal": "turn.cancelled",
+      "nativeStatus": "cancelled"
+    }
+  }
+}

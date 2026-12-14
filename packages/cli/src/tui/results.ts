@@ -1,0 +1,62 @@
+import type { MemberModel, TaskStatus } from '@agora/protocol';
+
+export const taskLabels: Record<TaskStatus, string> = {
+  pending: '排队中', ready: '待执行', running: '执行中', waiting_dependency: '等依赖',
+  awaiting_human: '等答复', awaiting_review: '待验收', paused: '已暂停', needs_reconciliation: '待核对',
+  succeeded: '已完成', failed: '失败', timed_out: '已超时', budget_exhausted: '预算耗尽',
+  cancelled: '已取消', superseded_by_quorum: '已收束',
+};
+
+type Delivery = { title: string; assignee: string; status: TaskStatus; version?: string; review?: string };
+
+const waveLabels: Record<string, string> = {
+  ...taskLabels, partial_success: '部分完成', awaiting_human: '等待处理',
+};
+
+/** Display concise command receipts. Explicit --json keeps the original output. */
+export function commandReceipt(args: string[], output: string): string {
+  const text = output.trimEnd();
+  if (args.includes('--json')) return text;
+  let result;
+  try { result = JSON.parse(text); } catch { return text; }
+  if (!result || typeof result !== 'object') return text;
+  if (Array.isArray(result)) {
+    if (args[0] !== 'model') return text;
+    return (result as MemberModel[]).map(m => [m.agentId, m.engineKind, m.model ?? '未载入', m.effort ?? '未载入',
+      m.pending && '下轮切换', m.hold?.message].filter(Boolean).join(' · ')).join('\n');
+  }
+  if (args[0] === 'model' && args[1] === 'default') {
+    return Object.entries(result as Record<string, { model: string; effort: string }>)
+      .map(([role, m]) => role + ' · ' + m.model + ' · ' + m.effort).join('\n');
+  }
+  if (result.waveId && result.exitCode !== undefined) {
+    const lines = [(waveLabels[result.status] ?? result.status) + ' · ' + result.waveId];
+    for (const d of (result.deliveries ?? []) as Delivery[]) {
+      lines.push([taskLabels[d.status], d.assignee, d.title, d.version].filter(Boolean).join(' · '));
+      if (d.review) lines.push('  验收意见  ' + d.review);
+    }
+    if (result.exitCode === 2) lines.push('处理后继续  /run --wave ' + result.waveId);
+    return lines.join('\n');
+  }
+  // The persistent stream already displays Chief's answer and the model change event.
+  if (typeof result.answer === 'string' && result.answer) return '';
+  if (result.agentId && result.from && result.to) return result.pending ? '当前轮次结束后切换型号' : '';
+  if (args[0] === 'message' && result.agentId) {
+    const when = result.status === 'next_turn' ? '将在下一轮送达' : result.status === 'queued' ? '已排队' : '已送达';
+    return [result.agentId + ' · ' + when, result.managerNotified && '已通知 ' + result.managerNotified].filter(Boolean).join(' · ');
+  }
+  if (args[0] === 'changes' && result.projectId) {
+    return [result.projectId + ' · ' + (result.branch || '未绑定分支'), result.status || '工作区干净', result.diff]
+      .filter(Boolean).join('\n');
+  }
+  if (args[0] === 'task' && args[1] === 'pause' && typeof result.paused === 'boolean') {
+    return args[2] + (result.paused ? ' · 已暂停' : ' · 当前状态无法暂停');
+  }
+  if (args[0] === 'task' && args[1] === 'resume' && Array.isArray(result.evaluations)) {
+    return args[2] + ' · 已处理恢复请求，请在任务列表查看进度';
+  }
+  if (result.taskId && result.status) return result.taskId + ' · ' + (waveLabels[result.status] ?? result.status);
+  if (result.project?.projectId) return '项目 ' + result.project.projectId + ' · ' + result.project.status;
+  if (result.worker?.agentId) return '已添加成员 ' + result.worker.agentId;
+  return text;
+}

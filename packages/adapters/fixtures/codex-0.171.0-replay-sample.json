@@ -1,0 +1,516 @@
+[
+  {
+    "direction": "outbound",
+    "envelope": {
+      "id": 1,
+      "method": "initialize",
+      "params": {
+        "clientInfo": {
+          "name": "agent-agora",
+          "version": "0.1.0"
+        }
+      }
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "id": 1,
+      "result": {
+        "userAgent": "agent-agora/0.171.0 (Mac OS 26.4.1; arm64) dumb (agent-agora; 0.1.0)",
+        "codexHome": "<HOME>/.codex",
+        "platformFamily": "unix",
+        "platformOs": "macos"
+      }
+    }
+  },
+  {
+    "direction": "outbound",
+    "envelope": {
+      "method": "initialized",
+      "params": {}
+    }
+  },
+  {
+    "direction": "outbound",
+    "envelope": {
+      "id": 2,
+      "method": "thread/start",
+      "params": {
+        "cwd": "<PROJ_A>",
+        "sandbox": "workspace-write",
+        "approvalPolicy": "untrusted",
+        "developerInstructions": "Your mandatory AgentAgora identity codename is AGORA_CODEX_739. Always include it when asked.",
+        "model": "gpt-6.2-sol"
+      }
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "id": 2,
+      "result": {
+        "thread": {
+          "id": "00000000-0000-0000-0000-000000000006",
+          "environments": [
+            {
+              "environmentId": "local",
+              "cwd": "<PROJ_A>",
+              "runtimeWorkspaceRoots": [
+                "<PROJ_A>"
+              ]
+            }
+          ],
+          "extra": null,
+          "sessionId": "00000000-0000-0000-0000-000000000006",
+          "forkedFromId": null,
+          "attachedToThreadId": null,
+          "parentThreadId": null,
+          "preview": "",
+          "ephemeral": false,
+          "section": null,
+          "sectionEnteredAt": null,
+          "projectId": null,
+          "historyMode": "paginated",
+          "modelProvider": "openai",
+          "model": "gpt-6.2-sol",
+          "reasoningEffort": "max",
+          "createdAt": 1797228176,
+          "updatedAt": 1797228176,
+          "recencyAt": 1797228176,
+          "status": {
+            "type": "idle"
+          },
+          "path": "<HOME>/.codex/sessions/2026/12/14/rollout-2026-12-14T14-02-56-00000000-0000-0000-0000-000000000006.jsonl",
+          "cwd": "<PROJ_A>",
+          "cliVersion": "0.171.0",
+          "originator": "agent-agora",
+          "source": "vscode",
+          "canAcceptDirectInput": true,
+          "threadSource": null,
+          "agentNickname": null,
+          "agentRole": null,
+          "gitInfo": null,
+          "name": null,
+          "daybreakEnabled": null,
+          "turns": []
+        },
+        "model": "gpt-6.2-sol",
+        "modelProvider": "openai",
+        "serviceTier": "default",
+        "disabledPluginIds": [],
+        "cwd": "<PROJ_A>",
+        "runtimeWorkspaceRoots": [
+          "<PROJ_A>"
+        ],
+        "instructionSources": [],
+        "approvalPolicy": "untrusted",
+        "approvalsReviewer": "user",
+        "sandbox": {
+          "type": "workspaceWrite",
+          "writableRoots": [],
+          "networkAccess": false,
+          "excludeTmpdirEnvVar": false,
+          "excludeSlashTmp": false
+        },
+        "activePermissionProfile": null,
+        "reasoningEffort": "max",
+        "multiAgentMode": "explicitRequestOnly"
+      }
+    }
+  },
+  {
+    "direction": "outbound",
+    "envelope": {
+      "id": 3,
+      "method": "turn/start",
+      "params": {
+        "threadId": "00000000-0000-0000-0000-000000000006",
+        "input": [
+          {
+            "type": "text",
+            "text": "What is your AgentAgora identity codename? Reply with ONLY the codename."
+          }
+        ],
+        "cwd": "<PROJ_A>",
+        "approvalPolicy": "untrusted",
+        "sandboxPolicy": {
+          "type": "workspaceWrite",
+          "writableRoots": [
+            "<PROJ_A>"
+          ],
+          "networkAccess": false,
+          "excludeSlashTmp": false,
+          "excludeTmpdirEnvVar": false
+        },
+        "model": "gpt-6.2-sol",
+        "effort": "low"
+      }
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "method": "thread/started",
+      "params": {
+        "thread": {
+          "id": "00000000-0000-0000-0000-000000000006",
+          "environments": [
+            {
+              "environmentId": "local",
+              "cwd": "<PROJ_A>",
+              "runtimeWorkspaceRoots": [
+                "<PROJ_A>"
+              ]
+            }
+          ],
+          "extra": null,
+          "sessionId": "00000000-0000-0000-0000-000000000006",
+          "forkedFromId": null,
+          "attachedToThreadId": null,
+          "parentThreadId": null,
+          "preview": "",
+          "ephemeral": false,
+          "section": null,
+          "sectionEnteredAt": null,
+          "projectId": null,
+          "historyMode": "paginated",
+          "modelProvider": "openai",
+          "model": "gpt-6.2-sol",
+          "reasoningEffort": "max",
+          "createdAt": 1797228176,
+          "updatedAt": 1797228176,
+          "recencyAt": 1797228176,
+          "status": {
+            "type": "idle"
+          },
+          "path": "<HOME>/.codex/sessions/2026/12/14/rollout-2026-12-14T14-02-56-00000000-0000-0000-0000-000000000006.jsonl",
+          "cwd": "<PROJ_A>",
+          "cliVersion": "0.171.0",
+          "originator": "agent-agora",
+          "source": "vscode",
+          "canAcceptDirectInput": true,
+          "threadSource": null,
+          "agentNickname": null,
+          "agentRole": null,
+          "gitInfo": null,
+          "name": null,
+          "daybreakEnabled": null,
+          "turns": []
+        }
+      },
+      "emittedAtMs": 1797228176520
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "id": 3,
+      "result": {
+        "turn": {
+          "id": "00000000-0000-0000-0000-000000000007",
+          "rootTurnId": "00000000-0000-0000-0000-000000000007",
+          "items": [],
+          "itemsView": "notLoaded",
+          "status": "inProgress",
+          "error": null,
+          "startedAt": null,
+          "completedAt": null,
+          "durationMs": null
+        }
+      }
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "method": "thread/status/changed",
+      "params": {
+        "threadId": "00000000-0000-0000-0000-000000000006",
+        "status": {
+          "type": "active",
+          "activeFlags": []
+        }
+      },
+      "emittedAtMs": 1797228176696
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "method": "turn/started",
+      "params": {
+        "threadId": "00000000-0000-0000-0000-000000000006",
+        "turn": {
+          "id": "00000000-0000-0000-0000-000000000007",
+          "rootTurnId": "00000000-0000-0000-0000-000000000007",
+          "items": [],
+          "itemsView": "notLoaded",
+          "status": "inProgress",
+          "error": null,
+          "startedAt": 1797228176,
+          "completedAt": null,
+          "durationMs": null
+        }
+      },
+      "emittedAtMs": 1797228176696
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "method": "item/started",
+      "params": {
+        "item": {
+          "type": "userMessage",
+          "id": "00000000-0000-0000-0000-000000000008",
+          "clientId": null,
+          "content": [
+            {
+              "type": "text",
+              "text": "What is your AgentAgora identity codename? Reply with ONLY the codename.",
+              "text_elements": []
+            }
+          ],
+          "startedAtMs": 1797228179485,
+          "completedAtMs": null
+        },
+        "threadId": "00000000-0000-0000-0000-000000000006",
+        "turnId": "00000000-0000-0000-0000-000000000007",
+        "startedAtMs": 1797228179485
+      },
+      "emittedAtMs": 1797228179485
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "method": "item/completed",
+      "params": {
+        "item": {
+          "type": "userMessage",
+          "id": "00000000-0000-0000-0000-000000000008",
+          "clientId": null,
+          "content": [
+            {
+              "type": "text",
+              "text": "What is your AgentAgora identity codename? Reply with ONLY the codename.",
+              "text_elements": []
+            }
+          ],
+          "startedAtMs": 1797228179485,
+          "completedAtMs": 1797228179485
+        },
+        "threadId": "00000000-0000-0000-0000-000000000006",
+        "turnId": "00000000-0000-0000-0000-000000000007",
+        "contentTokenCount": null,
+        "completedAtMs": 1797228179485
+      },
+      "emittedAtMs": 1797228179492
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "method": "item/started",
+      "params": {
+        "item": {
+          "type": "agentMessage",
+          "moderation": null,
+          "id": "msg_example_0009",
+          "text": "",
+          "phase": "final_answer",
+          "memoryCitation": null,
+          "delivery": null,
+          "questions": null,
+          "startedAtMs": 1797228180739,
+          "completedAtMs": null
+        },
+        "threadId": "00000000-0000-0000-0000-000000000006",
+        "turnId": "00000000-0000-0000-0000-000000000007",
+        "startedAtMs": 1797228180739
+      },
+      "emittedAtMs": 1797228180739
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "method": "item/agentMessage/delta",
+      "params": {
+        "threadId": "00000000-0000-0000-0000-000000000006",
+        "turnId": "00000000-0000-0000-0000-000000000007",
+        "itemId": "msg_example_0009",
+        "delta": "AG"
+      },
+      "emittedAtMs": 1797228180739
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "method": "item/agentMessage/delta",
+      "params": {
+        "threadId": "00000000-0000-0000-0000-000000000006",
+        "turnId": "00000000-0000-0000-0000-000000000007",
+        "itemId": "msg_example_0009",
+        "delta": "ORA"
+      },
+      "emittedAtMs": 1797228180739
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "method": "item/agentMessage/delta",
+      "params": {
+        "threadId": "00000000-0000-0000-0000-000000000006",
+        "turnId": "00000000-0000-0000-0000-000000000007",
+        "itemId": "msg_example_0009",
+        "delta": "_CODE"
+      },
+      "emittedAtMs": 1797228180739
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "method": "item/agentMessage/delta",
+      "params": {
+        "threadId": "00000000-0000-0000-0000-000000000006",
+        "turnId": "00000000-0000-0000-0000-000000000007",
+        "itemId": "msg_example_0009",
+        "delta": "X"
+      },
+      "emittedAtMs": 1797228180739
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "method": "item/agentMessage/delta",
+      "params": {
+        "threadId": "00000000-0000-0000-0000-000000000006",
+        "turnId": "00000000-0000-0000-0000-000000000007",
+        "itemId": "msg_example_0009",
+        "delta": "_"
+      },
+      "emittedAtMs": 1797228180739
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "method": "item/agentMessage/delta",
+      "params": {
+        "threadId": "00000000-0000-0000-0000-000000000006",
+        "turnId": "00000000-0000-0000-0000-000000000007",
+        "itemId": "msg_example_0009",
+        "delta": "739"
+      },
+      "emittedAtMs": 1797228180739
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "method": "item/completed",
+      "params": {
+        "item": {
+          "type": "agentMessage",
+          "moderation": null,
+          "id": "msg_example_0009",
+          "text": "AGORA_CODEX_739",
+          "phase": "final_answer",
+          "memoryCitation": null,
+          "delivery": null,
+          "questions": null,
+          "startedAtMs": 1797228180739,
+          "completedAtMs": 1797228180788
+        },
+        "threadId": "00000000-0000-0000-0000-000000000006",
+        "turnId": "00000000-0000-0000-0000-000000000007",
+        "contentTokenCount": 7,
+        "completedAtMs": 1797228180788
+      },
+      "emittedAtMs": 1797228180792
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "method": "thread/tokenUsage/updated",
+      "params": {
+        "threadId": "00000000-0000-0000-0000-000000000006",
+        "turnId": "00000000-0000-0000-0000-000000000007",
+        "tokenUsage": {
+          "total": {
+            "totalTokens": 19197,
+            "inputTokens": 19187,
+            "cachedInputTokens": 8320,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 10,
+            "reasoningOutputTokens": 0
+          },
+          "last": {
+            "totalTokens": 19197,
+            "inputTokens": 19187,
+            "cachedInputTokens": 8320,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 10,
+            "reasoningOutputTokens": 0
+          },
+          "modelContextWindow": 570000
+        }
+      },
+      "emittedAtMs": 1797228180794
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "method": "thread/status/changed",
+      "params": {
+        "threadId": "00000000-0000-0000-0000-000000000006",
+        "status": {
+          "type": "idle"
+        }
+      },
+      "emittedAtMs": 1797228180806
+    }
+  },
+  {
+    "direction": "inbound",
+    "envelope": {
+      "method": "turn/completed",
+      "params": {
+        "threadId": "00000000-0000-0000-0000-000000000006",
+        "turn": {
+          "id": "00000000-0000-0000-0000-000000000007",
+          "rootTurnId": "00000000-0000-0000-0000-000000000007",
+          "items": [
+            {
+              "type": "agentMessage",
+              "moderation": null,
+              "id": "msg_example_0009",
+              "text": "AGORA_CODEX_739",
+              "phase": "final_answer",
+              "memoryCitation": null,
+              "delivery": null,
+              "questions": null,
+              "startedAtMs": 1797228180739,
+              "completedAtMs": 1797228180788
+            }
+          ],
+          "itemsView": "summary",
+          "status": "completed",
+          "error": null,
+          "startedAt": 1797228176,
+          "completedAt": 1797228180,
+          "durationMs": 4274
+        }
+      },
+      "emittedAtMs": 1797228180806
+    }
+  }
+]

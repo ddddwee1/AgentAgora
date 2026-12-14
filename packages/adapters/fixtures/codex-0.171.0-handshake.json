@@ -1,0 +1,9 @@
+{
+  "id": 1,
+  "result": {
+    "userAgent": "agent-agora/0.171.0 (Mac OS 26.4.1; arm64) dumb (agent-agora; 0.1.0)",
+    "codexHome": "<HOME>/.codex",
+    "platformFamily": "unix",
+    "platformOs": "macos"
+  }
+}

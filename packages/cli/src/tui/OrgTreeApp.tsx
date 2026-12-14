@@ -1,0 +1,462 @@
+import React, { useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
+import { Box, Text, useApp, useInput, usePaste, useWindowSize } from 'ink';
+import { remoteLabels, type RemoteSession } from './remote.js';
+import { taskLabels } from './results.js';
+import type { OrgTreeNode, TuiStreamStore, TuiViewState } from './stream-store.js';
+import { displayWidth, truncateToDisplayWidth as fit, wrapRows } from './text-width.js';
+import { draftLine, useComposer, type Intent } from './composer.js';
+import { useMouse, type BindMouse } from './mouse.js';
+
+export interface OrgTreeAppProps {
+  readonly store: TuiStreamStore;
+  readonly mouse?: boolean;
+  readonly remote?: RemoteSession;
+  readonly refreshModels?: () => void;
+  readonly onLine?: (text: string, focused: string | null) => Promise<boolean | void>;
+  readonly onDecideApproval?: (approvalId: string, decision: 'allow_once' | 'allow_session' | 'deny') => void;
+  readonly onLoadHistoryPage?: (agentId: string) => void;
+  readonly onRenderCommit?: (state: TuiViewState) => void;
+  readonly onExit?: () => void;
+}
+
+type Panel = 'chat' | 'tasks' | 'task' | 'model' | 'help' | 'members' | 'request' | 'remote' | 'profiles';
+
+const helpRows = [
+  '快速键与鼠标操作',
+  '点击左侧成员，滚轮切换成员。右侧滚轮浏览记录。',
+  'Enter / i  对话      r  执行任务      m  给选中成员发消息',
+  't  预览团队配置      /  命令          ?  切换帮助',
+  '1  对话      2  任务      3  模型      Tab  切换视图',
+  '↑ ↓ / k j  切换成员       PgUp / PgDn  滚动',
+  'h  加载历史记录      End  回到最新      b  答复问题',
+  'a  允许一次       s  本会话允许       d  拒绝',
+  '编辑时可点击定位，用 ← →、Home、End 移动光标。',
+  'Enter  发送       Ctrl+U  清空       Esc  取消编辑',
+  'v  切换鼠标接管。关闭后可用终端原生方式复制。',
+  'R  打开远程分享面板      p  编辑引擎与角色预设',
+  'q  退出界面并断开分享，后台任务继续运行。',
+];
+
+interface ButtonProps {
+  bind: BindMouse;
+  label: string;
+  click: () => void;
+  confirmId?: string;
+  tone?: string;
+  selected?: boolean;
+}
+
+function Button({ bind, label, click, confirmId, tone = 'cyan', selected = false }: ButtonProps) {
+  return (
+    <Box height={1} flexShrink={0} ref={bind({ click, confirmId })}>
+      <Text bold={selected} color={selected ? 'black' : tone} backgroundColor={selected ? tone : undefined}>
+        {selected ? ' ' + label + ' ' : '[' + label + ']'}
+      </Text>
+    </Box>
+  );
+}
+
+function memberStatus(node: OrgTreeNode) {
+  return !node.active ? '停用' : node.running ? '运行' : node.resident ? '空闲' : '休眠';
+}
+
+function Roster({ bind, state, width, height, select }: {
+  bind: BindMouse; state: TuiViewState; width: number; height: number; select: (id: string) => void;
+}) {
+  const start = Math.max(0, Math.min(state.focusedIndex - Math.floor(height / 2), state.orgNodes.length - height));
+  return <>
+    {state.orgNodes.slice(start, start + height).map(node => {
+      const selected = node.agentId === state.focusedAgentId;
+      const lead = (selected ? '▶ ' : '  ') + (node.depth === 2 ? '  ' : '');
+      const name = fit(lead + (node.role === 'chief' && node.agentId === 'chief' ? 'Chief' : node.agentId), width - 5);
+      const gap = ' '.repeat(Math.max(1, width - displayWidth(name) - 4));
+      return (
+        <Box key={node.agentId} height={1} width={width} ref={bind({ click: () => select(node.agentId) })}>
+          <Text bold={selected} color={selected ? 'black' : node.running ? 'green' : undefined}
+            dimColor={!node.active && !selected} backgroundColor={selected ? 'cyan' : undefined}>
+            {name + gap + memberStatus(node)}
+          </Text>
+        </Box>
+      );
+    })}
+    {!state.orgNodes.length && <Text dimColor>暂无成员</Text>}
+  </>;
+}
+
+function Transcript({ lines }: { lines: readonly string[] }) {
+  return <>{lines.map((line, index) => {
+    if (line.startsWith('── turn.started')) return <Text key={index} color="cyan">● 开始处理</Text>;
+    if (line.startsWith('── turn.completed')) return <Text key={index} dimColor>✓ 本轮结束</Text>;
+    if (line.startsWith('── turn.failed')) return <Text key={index} color="red">× 本轮失败</Text>;
+    if (line.startsWith('── turn.cancelled')) return <Text key={index} color="yellow">已取消</Text>;
+    const own = line.startsWith('› ');
+    return <Text key={index} color={own ? 'cyan' : undefined} dimColor={line.startsWith('[HIST ')}
+      wrap="truncate-end">{line.replace(/^\[FINAL[^\]]*\] /, '').replace(/^› \[human_override\] /, '› ') || ' '}</Text>;
+  })}</>;
+}
+
+export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
+  store, mouse = false, remote, refreshModels, onLine, onDecideApproval, onLoadHistoryPage, onRenderCommit, onExit,
+}) => {
+  const { exit } = useApp();
+  const { columns: cols, rows } = useWindowSize();
+  const state = useSyncExternalStore(cb => store.subscribe(cb), () => store.getViewState());
+  const [enabled, setEnabled] = useState(mouse);
+  const remoteStatus = useSyncExternalStore(remote?.subscribe ?? (() => () => {}), remote?.snapshot ?? (() => 'off' as const));
+  const sharing = ['online', 'connecting', 'retrying'].includes(remoteStatus);
+  const [panel, setPanel] = useState<Panel>('chat');
+  const [taskId, setTaskId] = useState('');
+  const [page, setPage] = useState(0);
+  const [preview, setPreview] = useState(false);
+  const [notice, setNotice] = useState('');
+  const focus = state.focusedAgentId ?? 'chief';
+  const chief = state.orgNodes.find(n => n.role === 'chief')?.agentId ?? 'chief';
+  const member = state.models?.find(m => m.agentId === focus);
+  const hold = state.models?.find(m => m.hold)?.hold;
+  const selected = state.orgNodes[state.focusedIndex];
+  const tasks = state.tasks ?? [];
+  const activeTask = tasks.find(t => t.assignee === focus && t.status === 'running');
+  const task = panel === 'task' ? tasks.find(t => t.taskId === taskId) : undefined;
+  const approval = state.pendingApprovals[0];
+  const question = state.pendingUserInputs[0];
+  const alert = approval ? approval.summary || '请确认操作' : question ? question.summary || '请答复问题' : hold?.message;
+  const small = cols < 62;
+  const tooSmall = cols < 40 || rows < 13;
+  const compact = cols < 88;
+  const tall = rows >= 18;
+  const headerHeight = tall ? 2 : 1;
+  const dockHeight = alert ? (tall ? 3 : 2) : 0;
+  const panelHeight = Math.max(5, rows - headerHeight - dockHeight - (tall ? 5 : 4));
+  const rosterWidth = small ? 0 : Math.max(21, Math.min(36, Math.floor(cols * 0.29)));
+  const width = Math.max(10, cols - rosterWidth - 4);
+  const height = panelHeight - 4;
+  const visibleTasks = panel === 'tasks' ? [...tasks].reverse() : [];
+  const info = [focus, member?.engineKind === 'agy-acp' ? 'AGY' : member?.engineKind === 'codex-app-server' ? 'Codex' : member?.engineKind,
+    member && (member.model ?? '未载入'), member?.effort, member?.pending && '下轮切换', activeTask?.title].filter(Boolean).join(' · ');
+  const presets = panel === 'profiles' ? Object.entries(state.profiles ?? {}) : [];
+  const detail = panel === 'remote' && remote ? [
+    'Remote · ' + remoteLabels[remoteStatus] + ' · ' + remote.endpoint,
+    '分享范围  ' + state.workspaceId,
+    !sharing && (remoteStatus === 'unpaired' || remoteStatus === 'refused') ? '请检查本机 remote.key 配对文件和服务地址。' :
+      '网页登录后可查看对话、操作任务、改模型并审批。仅向可信用户分享。',
+    '退出 TUI 即断开。按 R 确认，Esc 返回。',
+  ] : task ? [
+    task.title, '执行人  ' + task.assignee + ' · ' + taskLabels[task.status],
+    '验收人  ' + task.acceptor, '验收要求  ' + (task.acceptanceCriteria || '未指定'),
+    '任务  ' + task.taskId, '目标  ' + task.waveId,
+  ] : panel === 'task' ? ['任务已移除'] : panel === 'request' ? [alert ?? '请求已处理'] : panel === 'help' ? helpRows : [];
+  const detailRows = detail.flatMap(line => wrapRows(line, width));
+  const modelRows = panel === 'model' && member ? [
+    '成员    ' + focus,
+    '引擎    ' + member.engineKind,
+    '型号    ' + (member.model ?? '未载入'),
+    '推理    ' + (member.effort ?? '未载入') + (member.pending ? ' · 下轮生效' : ''),
+  ].flatMap(line => wrapRows(line, width)) : [];
+  const hasActions = task || panel === 'remote';
+  const totalRows = panel === 'profiles' ? presets.length : panel === 'tasks' ? visibleTasks.length : panel === 'model' && member
+    ? modelRows.length + member.fallbacks.length + 1 : detailRows.length + (hasActions ? 1 : 0);
+  const maxPage = Math.max(0, totalRows - height);
+  const offset = Math.min(maxPage, page);
+  const open = (next: Panel) => {
+    if (next === 'profiles' || (next === 'model' && panel !== 'model')) refreshModels?.();
+    setPanel(next); setPage(0); setNotice('');
+  };
+  const select = (id: string) => { store.selectAgent(id); open(panel === 'model' ? 'model' : 'chat'); };
+  const move = (delta: number) => { store.moveFocus(delta); setPage(0); };
+  const scroll = (delta: number) => {
+    if (panel === 'chat') store.scrollViewport(delta);
+    else if (panel === 'members') move(-Math.sign(delta));
+    else setPage(n => Math.max(0, Math.min(maxPage, Math.min(n, maxPage) - delta)));
+  };
+  const latest = () => { open('chat'); store.scrollViewport(-Infinity); };
+  const history = () => { open('chat'); onLoadHistoryPage?.(focus); };
+  const quit = () => { onExit?.(); exit(); };
+  const back = () => open(panel === 'task' ? 'tasks' : panel === 'profiles' ? 'model' : 'chat');
+  const toggleRemote = () => {
+    if (!remote) return;
+    if (panel !== 'remote') { open('remote'); return; }
+    if (sharing) remote.disable();
+    else remote.enable();
+  };
+  const toggleHelp = () => open(panel === 'help' ? 'chat' : 'help');
+  const toggleMouse = () => { if (mouse) setEnabled(m => !m); };
+
+  const submit = (line: string, recipient: string) => {
+    if (!onLine) return;
+    select(recipient);
+    latest();
+    setNotice('正在处理…');
+    void onLine(line, recipient).then(success => {
+      if (success !== false && line.startsWith('/setup')) setPreview(line.includes('--dry-run'));
+      setNotice(success === false ? '操作未完成，请查看输出' : '');
+    }).catch(error => {
+      store.note(recipient, String(error));
+      setNotice('操作未完成，请查看输出');
+    });
+  };
+  const editor = useComposer(submit, chief, focus, question?.inputId);
+  const { draft } = editor;
+  const begin = (intent: Intent, initial?: string) => {
+    if (!onLine) return;
+    setNotice('');
+    editor.begin(intent, initial);
+  };
+  const decide = (choice: 'allow_once' | 'allow_session' | 'deny') => {
+    if (approval && store.getViewState().pendingApprovals[0]?.approvalId === approval.approvalId) {
+      onDecideApproval?.(approval.approvalId, choice);
+    }
+  };
+
+  useEffect(() => { onRenderCommit?.(state); }, [state, onRenderCommit]);
+  useLayoutEffect(() => { store.setViewport(width, height); }, [store, width, height]);
+  useInput((input, key) => {
+    if (key.eventType === 'release') return;
+    if (tooSmall) {
+      if (input === 'q' || (key.ctrl && input === 'c')) quit();
+      return;
+    }
+    if (key.pageUp || key.pageDown) { scroll((key.pageUp ? 1 : -1) * Math.max(1, height - 1)); return; }
+    if (draft) { editor.keypress(input, key); return; }
+    if (key.escape && panel !== 'chat') { back(); return; }
+    if (input === 'q' || (key.ctrl && input === 'c')) { quit(); return; }
+    if (key.upArrow || input === 'k') move(-1);
+    else if (key.downArrow || input === 'j') move(1);
+    else if (key.home) scroll(Infinity);
+    else if (key.end) latest();
+    else if (key.tab) open(panel === 'chat' ? 'tasks' : panel === 'tasks' ? 'model' : 'chat');
+    else if (input === '1') open('chat');
+    else if (input === '2') open('tasks');
+    else if (input === '3') open('model');
+    else if (input === '?') toggleHelp();
+    else if (input === 'v') toggleMouse();
+    else if (input === 'R' && key.eventType !== 'repeat') toggleRemote();
+    else if (input === 'p') open('profiles');
+    else if (input === 'h') history();
+    else if (input === 'f' && alert) open('request');
+    else if (input === 'a') decide('allow_once');
+    else if (input === 's') decide('allow_session');
+    else if (input === 'd') decide('deny');
+    else if (input === 'b' && question) begin('answer');
+    else if (key.return || input === 'i') begin('chat');
+    else if (input === '/') begin('command', '/');
+    else if (input === 'r') begin('run');
+    else if (input === 'm') begin('message');
+    else if (input === 't') begin('setup');
+  });
+  usePaste(text => { if (onLine && !tooSmall) editor.paste(text); });
+  const bind = useMouse(enabled);
+
+  if (tooSmall) {
+    return <Text>{fit('请放大终端至 40×13 以上 · q 退出', cols)}</Text>;
+  }
+  const button = (label: string, click: () => void, options: Partial<ButtonProps> = {}) =>
+    <Button bind={bind} label={label} click={click} {...options} />;
+  const tab = (name: Panel, label: string) => button(label, () => open(name), { selected: panel === name });
+  const action = (name: Intent, label: string) => button(label, () => begin(name), { selected: draft?.intent === name });
+  const wheel = (direction: number) => scroll(direction * 3);
+  const content = () => {
+    if (panel === 'members') return <Roster {...{ bind, state, width, height, select }} />;
+    if (panel === 'profiles') {
+      if (!presets.length) return <Text>请重启旧的后台服务以载入预设。</Text>;
+      return presets.slice(offset, offset + height).map(([key, m]) => {
+        const engine = key === 'codex' || key === 'gemini';
+        const prefix = '/model default ' + key + ' ' + (engine ? '' : m.adapter + ' ');
+        const line = prefix + m.model + ' --effort ' + m.effort;
+        return <Box key={key} height={1}>{button(fit(key + ' · ' + m.model + ' · ' + m.effort, width - 2),
+          () => begin('command', line))}</Box>;
+      });
+    }
+    if (detailRows.length) {
+      return <>
+        {detailRows.slice(offset, offset + height - (hasActions ? 1 : 0)).map((row, i) =>
+          <Text key={i} wrap="truncate-end" bold={offset + i === 0}>{row || ' '}</Text>)}
+        {panel === 'remote' && <Box height={1} columnGap={1}>
+          {button(sharing ? 'R 关闭分享' : 'R 开启分享', toggleRemote, {
+            confirmId: 'remote-' + sharing, tone: sharing ? 'red' : 'green',
+          })}
+        </Box>}
+        {task && <Box height={1} columnGap={1}>
+          {button('查看执行人', () => select(task.assignee))}
+          {task.status === 'paused' && button('恢复任务', () => begin('command', '/task resume ' + task.taskId))}
+          {['pending', 'ready', 'running', 'waiting_dependency', 'awaiting_human', 'awaiting_review'].includes(task.status) &&
+            button('暂停任务', () => begin('command', '/task pause ' + task.taskId))}
+        </Box>}
+      </>;
+    }
+    if (panel === 'tasks') {
+      if (!visibleTasks.length) return <Text dimColor>暂无任务。按 r 下达第一个目标。</Text>;
+      return visibleTasks.slice(offset, offset + height).map(t => {
+        const tone = t.status === 'succeeded' ? 'green' : t.status === 'running' ? 'cyan' :
+          t.status === 'failed' || t.status === 'needs_reconciliation' ? 'red' : 'yellow';
+        return (
+          <Box key={t.taskId} height={1} ref={bind({ click: () => { setTaskId(t.taskId); open('task'); } })}>
+            <Text wrap="truncate-end"><Text color={tone}>{taskLabels[t.status]} </Text>
+              {fit(t.assignee + '  ' + t.title, width - 7)}</Text>
+          </Box>
+        );
+      });
+    }
+    if (panel === 'model') {
+      if (!member) return <Text dimColor>暂无模型信息</Text>;
+      const end = offset + height - 1;
+      const firstChoice = Math.max(0, offset - modelRows.length);
+      const lastChoice = Math.max(0, end - modelRows.length);
+      return <>
+        {modelRows.slice(offset, end).map((line, i) => <Text key={i}>{line}</Text>)}
+        {member.fallbacks.slice(firstChoice, lastChoice).map((m, i) => {
+          const number = firstChoice + i + 1;
+          const label = '备用 ' + number + ' · ' + m.adapter + '/' + (m.model ?? '未载入') + (m.effort ? ' · ' + m.effort : '');
+          return <Box key={number} height={1}>{button(fit(label, width - 2),
+            () => begin('command', '/model backup ' + focus + ' ' + number))}</Box>;
+        })}
+        <Box height={1} columnGap={1}>
+          {button('更换型号', () => begin('command', '/model set ' + focus + ' ' + member.engineKind + ' ' +
+            (member.model ?? '') + (member.effort ? ' --effort ' + member.effort : '')))}
+          {button('跟随预设', () => begin('command', '/model inherit ' + focus))}
+          {width >= 44 && button('全部模型', () => submit('/model list', focus))}
+          {button('p 预设', () => open('profiles'))}
+        </Box>
+      </>;
+    }
+    if (state.focusedLines.length) return <Transcript lines={state.focusedLines.slice(-height)} />;
+    if (selected?.running) return <Text color="cyan">● 正在处理，等待输出…</Text>;
+    if (focus !== chief) return (
+      <Box flexDirection="column" marginTop={height > 5 ? 1 : 0}>
+        <Text bold>{fit(focus + ' · ' + (selected ? memberStatus(selected) : '空闲'), width)}</Text>
+        {height >= 3 && <Text dimColor>{fit('暂无对话，使用消息向这位成员补充要求。', width)}</Text>}
+        {height >= 2 && <Box height={1} columnGap={1} marginTop={height > 5 ? 1 : 0}>
+          {action('message', 'm 发消息')}{button('查看模型', () => open('model'))}
+        </Box>}
+      </Box>
+    );
+    return (
+      <Box flexDirection="column" marginTop={height > 8 ? 1 : 0} paddingX={width > 44 ? 1 : 0}>
+        <Text bold>{fit('今天想完成什么？', width - 2)}</Text>
+        {height >= 5 && <Text dimColor>{fit('与 Chief 讨论方案，或直接下达任务。', width - 2)}</Text>}
+        {height >= 2 && <Box height={1} marginTop={height > 6 ? 1 : 0}>{action('chat', 'i 对话')}
+          <Text>{fit('  先聊一聊项目设计', width - 10)}</Text>
+        </Box>}
+        {height >= 3 && <Box height={1}>{action('run', 'r 执行')}
+          <Text>{fit('  提交目标，交给团队执行', width - 10)}</Text>
+        </Box>}
+        {height >= 4 && <Box height={1}>{action('setup', 't 配置')}
+          <Text>{fit('  让 Chief 分析目录、建议分工', width - 10)}</Text>
+        </Box>}
+      </Box>
+    );
+  };
+
+  const scheduler = state.scheduler;
+  const pool = (key: 'chief' | 'pm' | 'worker') => scheduler[key].active + '/' + scheduler[key].limit;
+  const busy = scheduler.chief.active + scheduler.pm.active + scheduler.worker.active;
+  const workspace = fit(state.workspaceId, Math.max(5, cols - (small ? 32 : 56)));
+  const controlsWidth = draft ? (small ? 14 : 18) : 0;
+  const fieldWidth = cols - 4 - controlsWidth;
+  const field = draft && draftLine(draft, fieldWidth);
+  const requestTitle = approval ? '[APPROVAL ' + state.pendingApprovals.length + '] ' + approval.approvalId :
+    question ? '待答复 · ' + question.inputId : '等待选择模型';
+  const status = notice || (draft ? 'Enter 发送 · Esc 取消 · Ctrl+U 清空 · ← → 移动光标' :
+    panel === 'tasks' ? '点击任务查看成员和验收要求' :
+    panel === 'help' || panel === 'request' || panel === 'task' ? '滚轮浏览 · Esc 返回' :
+    panel === 'profiles' ? '点击预设后编辑并发送 · 角色仅填引擎名可恢复继承' :
+    panel === 'remote' ? '按 R 切换分享状态，Esc 返回' :
+    panel === 'model' ? '选择成员查看型号 · 确认发送后才切换' :
+    enabled ? '点击成员切换 · 滚轮浏览 · v 关闭鼠标以复制文字' : '↑ ↓ 选择成员 · PgUp PgDn 滚动 · Enter 输入');
+
+  return (
+    <Box flexDirection="column" width={cols} height={rows}>
+      <Box height={1} columnGap={1}>
+        <Text backgroundColor="cyan" color="black" bold> AGORA </Text>
+        <Box flexGrow={1}><Text bold wrap="truncate-end">{workspace}</Text></Box>
+        {remote && button((small ? 'R ' : 'R Remote ') + remoteLabels[remoteStatus], () => open('remote'),
+          { tone: remoteStatus === 'online' ? 'green' : remoteStatus === 'off' ? 'cyan' : 'yellow' })}
+        {mouse && button(small ? 'v' : enabled ? 'v 鼠标开' : 'v 鼠标关', toggleMouse, { tone: enabled ? 'green' : 'gray' })}
+        {button(small ? '?' : '? 帮助', toggleHelp, { selected: panel === 'help' })}
+        {button(small ? 'q' : 'q 退出', quit, { tone: 'gray', confirmId: 'quit' })}
+      </Box>
+      {tall && <Box height={1} paddingX={1}>
+        <Text color={busy ? 'green' : 'gray'}>{busy ? '● 运行中' : '○ 就绪'}  </Text>
+        <Text wrap="truncate-end">{fit('Chief ' + pool('chief') + ' · PM ' + pool('pm') + ' · 执行 ' + pool('worker') +
+          '    等依赖 ' + scheduler.waitingDependency + ' · 待审批 ' + scheduler.pendingApprovals +
+          ' · 待核对 ' + scheduler.needsReconciliation + (scheduler.quotaWaiting ? ' · 配额 ' + scheduler.quotaWaiting : ''), cols - 12)}</Text>
+      </Box>}
+
+      <Box height={panelHeight}>
+        {!small && (
+          <Box flexDirection="column" width={rosterWidth} borderStyle="round" borderColor="gray"
+            paddingX={1} ref={bind({ wheel: d => move(-d) })}>
+            <Box height={1} justifyContent="space-between">
+              <Text bold>团队成员</Text><Text dimColor>{state.orgNodes.length ? state.focusedIndex + 1 : 0}/{state.orgNodes.length}</Text>
+            </Box>
+            <Roster {...{ bind, state, select }} width={rosterWidth - 4} height={panelHeight - 3} />
+          </Box>
+        )}
+        <Box flexDirection="column" width={cols - rosterWidth} borderStyle="round" borderColor="cyan"
+          paddingX={1} overflow="hidden" ref={bind({ wheel })}>
+          <Box height={1} columnGap={width > 49 ? 1 : 0}>
+            {small && tab('members', '成员')}
+            {tab('chat', width < 48 ? '对话' : '1 对话')}
+            {tab('tasks', width < 48 ? '任务' : '2 任务')}
+            {tab('model', width < 48 ? '模型' : '3 模型')}
+            <Box flexGrow={1} />
+            {panel === 'chat' && onLoadHistoryPage && button(width < 50 ? '历史' : 'h 历史', history)}
+            {panel === 'chat' && state.scrollOffset > 0 && button('最新', latest, { tone: 'green' })}
+            {offset > 0 && button('↑', () => scroll(Math.max(1, height - 1)))}
+            {offset < maxPage && button('↓', () => scroll(-Math.max(1, height - 1)))}
+            {(detailRows.length > 0 || panel === 'profiles') && button('返回', back)}
+          </Box>
+          <Text dimColor wrap="truncate-end">{fit(panel === 'tasks' ? '全部任务 · ' + tasks.length + ' 项   点击查看' :
+            panel === 'members' ? '点击选择成员' : panel === 'request' ? requestTitle : panel === 'task' ? '任务详情' :
+            panel === 'remote' ? '远程分享' : panel === 'profiles' ? '型号与思考强度 · 点击编辑' :
+            panel === 'help' ? 'AgentAgora · 使用帮助' : info, width)}</Text>
+          <Box flexDirection="column" height={height} overflow="hidden">{content()}</Box>
+        </Box>
+      </Box>
+      {alert && (
+        <Box flexDirection="column" height={dockHeight} paddingX={1}>
+          <Box height={1} ref={bind({ click: () => open('request') })}>
+            <Text color="yellow" bold>{fit(requestTitle + (tall ? '  ·  点击查看详情' : ' ' + alert), cols - 2)}</Text>
+          </Box>
+          {tall && <Box height={1} ref={bind({ click: () => open('request') })}>
+            <Text>{fit(alert, cols - 2)}</Text>
+          </Box>}
+          <Box height={1} columnGap={1}>
+            {approval ? <>
+              {button('a 允许一次', () => decide('allow_once'), { tone: 'green', confirmId: 'once:' + approval.approvalId })}
+              {button(small ? 's 会话' : 's 本会话允许', () => decide('allow_session'), { tone: 'yellow', confirmId: 'session:' + approval.approvalId })}
+              {button('d 拒绝', () => decide('deny'), { tone: 'red', confirmId: 'deny:' + approval.approvalId })}
+            </> : question ? button('b 回答问题', () => begin('answer')) :
+              hold && button('选择模型', () => { store.selectAgent(hold.agentId); open('model'); })}
+            {!small && button('f 详情', () => open('request'))}
+          </Box>
+        </Box>
+      )}
+      <Box height={1} columnGap={small ? 0 : 1} paddingX={1}>
+        {action('chat', small ? '对话' : 'i 对话')}
+        {action('run', small ? '执行' : 'r 任务')}
+        {action('message', small ? '消息' : 'm 消息')}
+        {action('setup', small ? '配置' : 't 配置')}
+        {button(small ? '/' : '/ 命令', () => begin('command', '/'))}
+        {preview && button('应用配置', () => begin('command', '/setup --apply'), { tone: 'yellow' })}
+      </Box>
+      <Box borderStyle="round" borderColor={draft ? 'green' : 'gray'} height={3} paddingX={1}>
+        <Box width={fieldWidth} height={1} ref={bind({ click: x => field ? editor.move(field.cursorAt(x)) : begin('chat') })}>
+          {field ? <Text wrap="truncate-end">
+            <Text bold color="green">{field.prefix}</Text>{field.before}<Text color="green">▏</Text>
+            <Text dimColor={!!field.hint}>{field.hint || field.after}</Text>
+          </Text> : <Text dimColor>{fit('› 点击输入或按 Enter，与 Chief 对话…', fieldWidth)}</Text>}
+        </Box>
+        {draft && <Box width={controlsWidth} height={1} justifyContent="flex-end">
+          {button('取消', editor.cancel, { tone: 'gray' })}
+          {button(draft.intent === 'setup' ? '预览' : '发送', editor.send, {
+            selected: true, tone: 'green', confirmId: 'send:' + draft.intent + ':' + draft.target + ':' + draft.text,
+          })}
+        </Box>}
+      </Box>
+      {tall && <Box height={1} paddingX={1} justifyContent="space-between">
+        <Text dimColor>{fit(status, cols - (compact ? 3 : 21))}</Text>
+        {!compact && <Text dimColor>序号 {state.lastSeq} · 丢帧 {state.metrics.droppedTransientDeltas}</Text>}
+      </Box>}
+    </Box>
+  );
+};

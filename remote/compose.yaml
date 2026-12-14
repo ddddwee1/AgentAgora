@@ -1,0 +1,25 @@
+services:
+  remote:
+    build: .
+    image: agent-agora-remote:0.1.0
+    restart: unless-stopped
+    init: true
+    ports:
+      - "127.0.0.1:12212:12212"
+    environment:
+      AGORA_ORIGIN: ${AGORA_ORIGIN:-https://agora.ddwe.net}
+      AGORA_AUTH: /run/secrets/agora.json
+      AGORA_BIND: 0.0.0.0
+    volumes:
+      - ${AGORA_AUTH_FILE:?Set AGORA_AUTH_FILE to the credentials file outside the repository}:/run/secrets/agora.json:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 384m
+    pids_limit: 80
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:12212/health').then(r=>process.exit(+!r.ok))"]
+      interval: 20s
+      timeout: 4s
+      retries: 3
+      start_period: 5s

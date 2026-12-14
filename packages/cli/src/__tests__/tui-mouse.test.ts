@@ -1,0 +1,235 @@
+import { PassThrough } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
+import React from 'react';
+import { render } from 'ink';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { AgoraOrchestrator } from '@agora/core';
+import { OrgTreeApp, TuiStreamStore, displayWidth, wrapRows } from '../tui/index.js';
+import { mouseDecoder } from '../tui/mouse.js';
+import { commandReceipt } from '../tui/results.js';
+
+const mouse = (x: number, y: number, button = 0, up = false) =>
+  '\x1b[<' + button + ';' + x + ';' + y + (up ? 'm' : 'M');
+
+async function terminal(enabled = true) {
+  const org = new AgoraOrchestrator({ workspaceId: 'demo', dbPath: ':memory:', providers: {} });
+  const binding = { engineKind: 'scripted-mock', model: 'demo-model' } as const;
+  for (const id of ['chief', 'api/pm', 'api/tester', 'web/pm']) {
+    org.registerAgent({
+      agentId: id, role: id === 'chief' ? 'chief' : id.endsWith('/pm') ? 'pm' : 'worker',
+      workspaceId: 'demo', projectId: id === 'chief' ? null : id.split('/')[0]!, generation: 1,
+      allowedScopes: ['council'], fileScope: { projectRoots: [process.cwd()], writableRoots: [], runtimeReadOnlyDirs: [], sharedReadOnlyDeps: [] },
+    }, binding);
+  }
+  const snapshot = org.buildWorkspaceSnapshot();
+  const store = new TuiStreamStore(snapshot);
+  const stdin = new PassThrough() as unknown as NodeJS.ReadStream & PassThrough;
+  Object.assign(stdin, { isTTY: true, setRawMode: () => stdin, ref: () => stdin, unref: () => stdin });
+  const stdout = new PassThrough() as unknown as NodeJS.WriteStream & PassThrough;
+  Object.assign(stdout, { columns: 80, rows: 24, isTTY: true });
+  let raw = '';
+  stdout.on('data', chunk => { raw += chunk; });
+  const frame = () => {
+    const clean = raw.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\r/g, '');
+    return clean.slice(clean.lastIndexOf(' AGORA ')).split('\n');
+  };
+  function at(label: string) {
+    const rows = frame();
+    const row = rows.findIndex(line => line.includes(label));
+    if (row < 0) throw new Error('Missing ' + label + '\n' + rows.join('\n'));
+    return { x: displayWidth(rows[row]!.split(label)[0]!) + 1, y: row + 1 };
+  }
+  const type = async (input: string) => {
+    stdin.write(input);
+    await delay(32);
+  };
+  const click = async (label: string) => {
+    const { x, y } = at(label);
+    await type(mouse(x, y) + mouse(x, y, 0, true));
+  };
+  let seq = 0;
+  const event = async (eventType: string, payload: Record<string, unknown>) => {
+    store.ingestPersistentEvent({ workspaceSeq: ++seq, eventType, payload, daemonEpoch: 1, workspaceId: 'demo', createdAt: Date.now() });
+    await delay(32);
+  };
+  const decide = vi.fn();
+  const send = vi.fn(async (_line: string, _agent: string | null) => true);
+  const history = vi.fn();
+  const app = render(React.createElement(OrgTreeApp, { store, mouse: enabled, onLine: send, onDecideApproval: decide, onLoadHistoryPage: history }), {
+    stdin, stdout, stderr: stdout, exitOnCtrlC: false, alternateScreen: true, interactive: true, patchConsole: false, maxFps: 60,
+  });
+  onTestFinished(async () => {
+    app.unmount();
+    await app.waitUntilExit();
+    await org.shutdown();
+  });
+  await delay(50);
+  return { store, snapshot, get raw() { return raw; }, stdin, stdout, app, click, at, frame, type, event, decide, send, history };
+}
+
+describe('terminal pointer and keyboard', () => {
+  it('handles fragmented and batched reports and ignores motion, modified buttons and pasted clicks', () => {
+    const events: unknown[] = [];
+    const observe = mouseDecoder(e => events.push(e));
+    const packet = mouse(65, 9);
+    observe(packet.slice(0, 5));
+    observe(packet.slice(5) + mouse(65, 9, 0, true) + mouse(20, 7, 64));
+    observe(mouse(2, 3, 32) + mouse(4, 5, 2) + mouse(3, 4, 4) + mouse(0, 5));
+    observe('\x1b[20');
+    observe('0~' + packet + '\x1b[201~' + mouse(9, 1, 65));
+    expect(events).toEqual([
+      { x: 64, y: 8, kind: 'down' }, { x: 64, y: 8, kind: 'up' },
+      { x: 19, y: 6, kind: 'scrollUp' }, { x: 8, y: 0, kind: 'scrollDown' },
+    ]);
+  });
+
+  it('uses actual layout positions, scrolls each pane independently and recalculates after resize', async () => {
+    const t = await terminal();
+    expect(t.raw).toContain('\x1b[?1006h');
+    await t.click('api/pm');
+    expect(t.store.getFocusedAgentId()).toBe('api/pm');
+    await t.type(mouse(5, 6, 65));
+    expect(t.store.getFocusedAgentId()).toBe('api/tester');
+    t.store.note('api/tester', Array.from({ length: 50 }, (_, i) => '内容 ' + i).join('\n'));
+    await t.type(mouse(45, 8, 64));
+    expect(t.store.getViewState().scrollOffset).toBe(3);
+    expect(t.store.getFocusedAgentId()).toBe('api/tester');
+    await t.click('最新');
+    expect(t.store.getViewState().scrollOffset).toBe(0);
+    await t.click('历史');
+    expect(t.history).toHaveBeenCalledWith('api/tester');
+    await t.click('3 模型');
+    expect(t.frame().join('')).toContain('更换型号');
+    t.stdout.columns = 49;
+    t.stdout.rows = 15;
+    t.stdout.emit('resize');
+    await delay(70);
+    await t.click('[成员]');
+    await t.click('web/pm');
+    expect(t.store.getFocusedAgentId()).toBe('web/pm');
+    await t.click('[?]');
+    expect(t.frame().join('')).toContain('使用帮助');
+    await t.click('[返回]');
+    await t.click('[q]');
+    await t.app.waitUntilExit();
+    expect(t.raw).toContain('\x1b[?1000l\x1b[?1006l');
+    expect(t.raw).toContain('\x1b[?1049l');
+  });
+
+  it('edits at wide character boundaries and keeps the recipient pinned while browsing', async () => {
+    const t = await terminal();
+    await t.click('api/pm');
+    await t.click('m 消息');
+    await t.type('先测试');
+    await t.click('测试');
+    await t.type('做');
+    await t.click('web/pm');
+    await t.click('发送');
+    expect(t.send).toHaveBeenCalledWith('/message api/pm 先做测试', 'api/pm');
+    await t.click('点击输入');
+    await t.type('内容');
+    await t.type('\x1b[D');
+    await t.type('字');
+    await t.type('\r');
+    expect(t.send).toHaveBeenLastCalledWith('内字容', 'chief');
+    await t.click('t 配置');
+    await t.click('预览');
+    expect(t.send.mock.calls.at(-1)?.[0].trim()).toBe('/setup --dry-run');
+    await t.click('应用配置');
+    expect(t.send).toHaveBeenCalledTimes(3);
+    await t.click('发送');
+    expect(t.send).toHaveBeenLastCalledWith('/setup --apply', 'chief');
+  });
+
+  it('never approves a different request on release or when the user drags away', async () => {
+    const t = await terminal();
+    await t.event('approval.requested', { approvalId: 'first', summary: '核对操作' });
+    const p = t.at('允许一次');
+    await t.type(mouse(p.x, p.y));
+    await t.event('approval.decided', { approvalId: 'first' });
+    await t.event('approval.requested', { approvalId: 'next', summary: '第二项操作' });
+    await t.type(mouse(p.x, p.y, 0, true));
+    await t.type(mouse(p.x, p.y) + mouse(p.x + 40, p.y, 0, true));
+    expect(t.decide).not.toHaveBeenCalled();
+    await t.click('允许一次');
+    expect(t.decide).toHaveBeenCalledWith('next', 'allow_once');
+    await t.event('approval.decided', { approvalId: 'next' });
+    await t.event('user_input.requested', { inputId: 'input-1', taskId: 'task', isBlocking: true, summary: '答复' });
+    await t.click('回答问题');
+    await t.type('选一');
+    await t.click('发送');
+    expect(t.send).toHaveBeenCalledWith('/answer input-1 选一', 'chief');
+  });
+
+  it('opens task details without adding chat noise and requires confirmation to pause', async () => {
+    const t = await terminal();
+    t.store.mergeAuthoritativeSnapshot({ ...t.snapshot, tasks: [{
+      taskId: 't1', waveId: 'w1', projectId: 'api', workspaceId: 'demo', title: '添加单测', required: true,
+      assignee: 'api/tester', acceptor: 'api/pm', status: 'running', acceptanceCriteria: '用例通过',
+      revision: 1, createdAt: 1, updatedAt: 1,
+    }] });
+    await t.click('2 任务');
+    await t.click('添加单测');
+    expect(t.frame().join('')).toContain('用例通过');
+    await t.click('查看执行人');
+    expect(t.store.getFocusedAgentId()).toBe('api/tester');
+    expect(t.store.getViewState().focusedLines).toHaveLength(0);
+    await t.click('2 任务');
+    await t.click('添加单测');
+    await t.click('暂停任务');
+    expect(t.send).not.toHaveBeenCalled();
+    await t.click('发送');
+    expect(t.send).toHaveBeenCalledWith('/task pause t1', 'api/tester');
+  });
+
+  it('keeps backup numbering when scrolling through a small model panel', async () => {
+    const t = await terminal();
+    t.store.mergeAuthoritativeSnapshot({ ...t.snapshot, models: [{
+      agentId: 'chief', engineKind: 'agy-acp', model: 'primary', pending: false,
+      fallbacks: Array.from({ length: 9 }, (_, i) => ({ adapter: 'agy-acp', model: 'model-' + (i + 1) })),
+    }] });
+    t.stdout.columns = 40;
+    t.stdout.rows = 13;
+    t.stdout.emit('resize');
+    await delay(65);
+    await t.click('[模型]');
+    for (let i = 0; i < 4; i++) await t.type(mouse(16, 6, 65));
+    await t.click('model-9');
+    expect(t.send).not.toHaveBeenCalled();
+    await t.click('发送');
+    expect(t.send).toHaveBeenCalledWith('/model backup chief 9', 'chief');
+  });
+
+  it('disables mouse reporting, does not interpret paste as commands, and preserves navigation', async () => {
+    const t = await terminal();
+    await t.type('v');
+    expect(t.raw).toContain('\x1b[?1000l');
+    await t.click('web/pm');
+    expect(t.store.getFocusedAgentId()).toBe('chief');
+    await t.type('j');
+    expect(t.store.getFocusedAgentId()).toBe('api/pm');
+    await t.type('v');
+    await t.type('\x1b[200~' + mouse(10, 9) + 'q\r\nhello\x1b[201~');
+    expect(t.store.getFocusedAgentId()).toBe('api/pm');
+    expect(t.send).not.toHaveBeenCalled();
+    await t.click('取消');
+    await t.click('web/pm');
+    expect(t.store.getFocusedAgentId()).toBe('web/pm');
+  });
+
+  it('supports a completely keyboard-only session', async () => {
+    const t = await terminal(false);
+    expect(t.raw).not.toContain('\x1b[?1000h');
+    await t.type('j');
+    await t.type('m');
+    await t.type('hi');
+    await t.type('\r');
+    expect(t.send).toHaveBeenCalledWith('/message api/pm hi', 'api/pm');
+  });
+
+  it('wraps CJK logs and turns machine receipts into readable messages', () => {
+    expect(wrapRows('AB中文C', 4)).toEqual(['AB中', '文C']);
+    expect(commandReceipt(['message'], '{"agentId":"pm","status":"next_turn"}')).toContain('下一轮');
+    expect(commandReceipt(['run'], '{"waveId":"w","exitCode":0,"status":"succeeded"}')).toContain('已完成');
+  });
+});

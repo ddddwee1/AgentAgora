@@ -1,0 +1,139 @@
+import { realpathSync } from 'node:fs';
+import type { AgoraDaemonClient } from '@agora/daemon';
+import type { ModelHold } from '@agora/protocol';
+import type { CliIo } from './commands.js';
+
+export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [--socket <socket>]
+  agora [--no-mouse]            Open interactive workspace (mouse enabled by default)
+  init | workspace list | daemon start|stop
+  setup ["team requirements"] [--dry-run]   Ask Chief to configure this workspace
+  setup --apply                 Apply the exact preview without a new model call
+  chat "message"                Discuss with Chief
+  run "goal" [--project <id>] [--create-workers <id1,id2,...>]
+  run --wave <id>               Continue a wave
+  model list | model set <agent> <adapter> <model> [--effort <level>]
+  model default [codex|gemini <model> --effort <level>]
+  model default <chief|pm|worker> <adapter> [model] [--effort <level>]
+  model inherit <agent> | model backup <agent> <number>
+  project add <project> <path> | project pause|resume|archive <project>
+  worker add|pause|resume|retire <project> <agent>
+  message <agent> "instruction" | task pause|resume|retry|cancel <task>
+  cancel <wave> | answer <input> "reply" | approve|deny <approval>
+  changes [--project <id>] | commit <file>... --message "summary" [--project <id>]
+  status | attach | reconcile | tui | doctor | commons | worktree | preset | /compare | /review | /plan-exec
+`;
+
+type Result = { file?: string; preview?: boolean; yaml?: string; missingDeliveries?: string[]; exitCode?: number; modelRequests?: ModelHold[]; waveId?: string; answer?: string; reason?: string };
+export function showResult(io: CliIo, result: Result, json: boolean) {
+  if (result.yaml && !json) {
+    io.stdout((result.preview ? '配置预览，尚未写入 ' : '配置已保存并应用 ') + result.file + '\n' + result.yaml);
+    if (result.preview) io.stdout('\n确认后可运行 agora setup --apply\n');
+    return 0;
+  }
+  for (const taskId of result.missingDeliveries ?? []) {
+    io.stderr('缺少交付物。核对工作区改动后可执行 agora task retry ' + taskId + '，然后 agora run --wave ' + result.waveId + '\n');
+  }
+  for (const hold of result.modelRequests ?? []) {
+    io.stderr(hold.message + '\n' + 'agora model set ' + hold.agentId + ' <adapter> <model>' +
+      (hold.waveId ? '  →  agora run --wave ' + hold.waveId : '') + '\n');
+  }
+  if (result.reason === 'no_tasks') io.stderr('Chief 未派发任何任务，本次执行未完成。\n');
+  io.stdout(!json && result.answer ? result.answer + '\n' : JSON.stringify(result, null, 2) + '\n');
+  return result.exitCode ?? 0;
+}
+
+export async function userCommand(client: AgoraDaemonClient, workspaceId: string | undefined, args: string[],
+  flags: Record<string, string | boolean>, io: CliIo): Promise<number | undefined> {
+  const [name, action, id, value] = args;
+  const request = (method: string, params: Record<string, unknown> = {}) =>
+    client.request<Result>(method, { workspaceId, ...params, commandId: flags['command-id'] });
+  const projectId = typeof flags.project === 'string' ? flags.project : undefined;
+  const output = async (method: string, params?: Record<string, unknown>) => showResult(io, await request(method, params), flags.json === true);
+  switch (name) {
+    case 'setup':
+      if (flags.apply && (action || flags['dry-run'])) throw new Error('Use setup --apply without other setup arguments');
+      if (flags.apply) return output('workspace.submit', { mode: 'setup', applyPreview: true });
+      return output('workspace.submit', {
+        mode: name, dryRun: flags['dry-run'] === true,
+        text: args.slice(1).join(' ') || '请根据当前目录结构配置合适的团队。保留已有设置。独立模块各由一位 PM 负责，简单或空项目用 main，不必创建 Worker。',
+      });
+    case 'auto':
+    case 'chat':
+    case 'run': {
+      const workers = flags['create-workers'];
+      if (workers !== undefined && (!projectId || typeof workers !== 'string')) {
+        throw new Error('Expected --project <projectId> --create-workers <id1,id2,...>');
+      }
+      const requestedWorkerIds = typeof workers === 'string' ? workers.split(',').map(x => x.trim()) : undefined;
+      if (!flags.socket) {
+        await client.attach({ workspaceId, includeTransientDeltas: false }, {
+          onPersistentEvent: event => {
+            if (event.eventType === 'approval.requested') {
+              const id = String(event.payload.approvalId);
+              io.stderr(String(event.payload.summary) + '\n→ agora approve ' + id + ' --workspace ' + workspaceId +
+                '  |  agora deny ' + id + ' --workspace ' + workspaceId + '\n');
+            }
+            if (event.eventType === 'wave.created') io.stderr('Wave ' + event.payload.waveId + '\n');
+          },
+        });
+      }
+      if (name === 'run' && typeof flags.wave === 'string') {
+        if (action) throw new Error('Provide a goal or --wave, not both');
+        return output('wave.run', { waveId: flags.wave, projectId, requestedWorkerIds });
+      }
+      if (!action) throw new Error('Enter a message or run --wave <id>');
+      if (name === 'chat' && (projectId || workers)) throw new Error('Use run to submit project tasks');
+      return output('workspace.submit', { mode: name, text: args.slice(1).join(' '), projectId, requestedWorkerIds });
+    }
+    case 'model': {
+      if (!action || action === 'list') return output('model.list');
+      if (action === 'default') {
+        if (!id) return output('model.default');
+        const engine = id === 'codex' || id === 'gemini';
+        const adapter = engine ? (id === 'codex' ? 'codex-app-server' : 'agy-acp') : value;
+        if (!value) throw new Error('model default <scope> <adapter or model> [model] [--effort <level>]');
+        return output('model.default', { scope: id, adapter, model: engine ? value : args[4], effort: flags.effort });
+      }
+      if (action === 'inherit' && id && !value) return output('model.set', { agentId: id, inherit: true });
+      if (!id || !value) throw new Error('model set <agent> <adapter> <model> or model backup <agent> <number>');
+      if (action === 'backup') {
+        const member = (await client.getSnapshot(workspaceId)).models?.find(m => m.agentId === id);
+        const choice = member?.fallbacks[Number(value) - 1];
+        if (!member || !choice) throw new Error('Choose a backup number from model list, starting at 1');
+        io.stderr(id + ' · 已选择备用模型 ' + member.engineKind + '/' + (member.model ?? 'default') + ' → ' +
+          choice.adapter + '/' + choice.model + ' · ' + (member.hold?.reason ?? 'user') + '\n');
+        return output('model.set', { agentId: id, backup: Number(value) });
+      }
+      if (action !== 'set' || !args[4]) throw new Error('model set <agent> <adapter> <model>');
+      return output('model.set', { agentId: id, adapter: value, model: args[4], effort: flags.effort });
+    }
+    case 'project':
+      if (action === 'add' && id && value) return output('org.create_project', { projectId: id, rootDir: realpathSync(value) });
+      if (action && ['pause', 'resume', 'archive'].includes(action) && id) {
+        return output('org.update_project', { projectId: id, status: action === 'resume' ? 'active' : action === 'pause' ? 'paused' : 'archived' });
+      }
+      throw new Error('project add <id> <directory> or project pause|resume|archive <id>');
+    case 'worker':
+      if (!action || !['add', 'pause', 'resume', 'retire'].includes(action) || !id || !value) throw new Error('worker add|pause|resume|retire <project> <agent>');
+      return output(action === 'add' ? 'org.create_worker' : 'org.update_worker', { projectId: id, agentId: value, active: action === 'resume' });
+    case 'task':
+      if (!action || !['pause', 'resume', 'retry', 'cancel'].includes(action) || !id) throw new Error('task pause|resume|retry|cancel <id>');
+      return output('task.' + (action === 'resume' ? 'unpause' : action), { taskId: id });
+    case 'cancel': return output('wave.cancel', { waveId: action });
+    case 'message': return output('workspace.message', { agentId: action, text: args.slice(2).join(' ') });
+    case 'approve':
+    case 'deny': return output('approval.decide', { approvalId: action, decision: name === 'approve' ? 'allow_once' : 'deny' });
+    case 'answer': {
+      const record = (await client.getSnapshot(workspaceId)).userInputs.find(input => input.inputId === action);
+      if (!record || !id) throw new Error('answer <inputId> "reply" or answer <inputId> <json>');
+      const questions = record.questions as { id: string }[];
+      const answers = id.startsWith('{') ? JSON.parse(args.slice(2).join(' ')) :
+        questions.length === 1 ? { [questions[0]!.id]: [args.slice(2).join(' ')] } : undefined;
+      if (!answers) throw new Error('Multiple questions require a JSON map of question IDs to answer arrays');
+      return output('user_input.answer', { inputId: action, answers });
+    }
+    case 'changes': return output('delivery.changes', { projectId: projectId ?? 'main' });
+    case 'commit': return output('delivery.commit', { projectId: projectId ?? 'main', files: args.slice(1), message: flags.message });
+    default: return;
+  }
+}

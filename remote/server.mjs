@@ -1,0 +1,217 @@
+import { createServer } from 'node:http';
+import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import { WebSocketServer, WebSocket } from 'ws';
+import { auth } from './auth.mjs';
+
+const assets = {
+  '/': ['index.html', 'text/html'],
+  '/app.js': ['app.js', 'text/javascript'],
+  '/style.css': ['style.css', 'text/css'],
+  '/mark.svg': ['mark.svg', 'image/svg+xml'],
+};
+const send = (socket, object) => {
+  if (socket.readyState !== WebSocket.OPEN) return;
+  if (socket.bufferedAmount > 2 ** 20) return socket.close(1013, 'Slow connection');
+  socket.send(JSON.stringify(object));
+};
+
+export function createRelay({ origin, config }) {
+  const site = new URL(origin);
+  if (
+    site.origin !== origin ||
+    (site.protocol !== 'https:' && !/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(origin))
+  ) {
+    throw new Error('AGORA_ORIGIN must be an HTTPS origin (or a loopback test server)');
+  }
+  const users = auth(config, site.protocol === 'https:');
+  // No transcripts, pending command queues, shell, or daemon ports on the relay.
+  const hosts = new Map();
+  const viewers = new Map();
+  const publicFiles = new Map(
+    Object.entries(assets).map(([route, [name, type]]) => [
+      route,
+      { type, body: readFileSync(new URL('public/' + name, import.meta.url)) },
+    ]),
+  );
+  const revoke = () => {
+    for (const viewer of viewers.values())
+      if (!users.valid(viewer.session)) viewer.ws.close(4001, 'Sign in again');
+  };
+  const server = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, async (req, res) => {
+    const reply = (status) => {
+      res.writeHead(status);
+      res.end();
+    };
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; connect-src 'self' " +
+        origin.replace(/^http/, 'ws') +
+        "; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'",
+    );
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    if (req.url === '/health') return reply(204);
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      if (req.url === '/api/session') return reply(users.valid(users.session(req)) ? 204 : 401);
+      const file = publicFiles.get(req.url);
+      if (!file) return reply(404);
+      res.setHeader('Content-Type', file.type + '; charset=utf-8');
+      return res.end(file.body);
+    }
+    if (
+      req.method !== 'POST' ||
+      req.headers.origin !== origin ||
+      req.headers['content-type'] !== 'application/json'
+    )
+      return reply(403);
+    if (req.url === '/api/logout') {
+      users.logout(req, res);
+      revoke();
+      return reply(204);
+    }
+    if (req.url !== '/api/login') return reply(404);
+    try {
+      let data = '';
+      req.setEncoding('utf8');
+      for await (const part of req) {
+        data += part;
+        if (data.length > 4096) return reply(413);
+      }
+      const status = await users.login(req, res, JSON.parse(data));
+      revoke();
+      reply(status);
+    } catch {
+      reply(400);
+    }
+  });
+  const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024, perMessageDeflate: false });
+  const announce = () => {
+    const list = Array.from(hosts, ([id, h]) => ({ id, workspace: h.workspace, since: h.since }));
+    for (const view of viewers.values()) send(view.ws, { type: 'sessions', list });
+  };
+  function disconnectView(view) {
+    const host = hosts.get(view.host);
+    if (host) send(host.ws, { type: 'leave', viewer: view.id });
+    view.host = null;
+  }
+  server.on('upgrade', (req, socket, head) => {
+    const device = req.url === '/agent';
+    const session = users.session(req);
+    if (
+      sockets.clients.size >= 96 ||
+      (device
+        ? req.headers.origin !== undefined
+        : req.url !== '/ui' || req.headers.origin !== origin || !users.valid(session))
+    ) {
+      socket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
+    sockets.handleUpgrade(req, socket, head, (ws) => {
+      const id = randomUUID();
+      const view = { id, session, ws, host: null };
+      let count = 0,
+        start = Date.now();
+      const timer = device ? setTimeout(() => ws.close(4003), 6000) : undefined;
+      ws.alive = true;
+      ws.on('error', () => ws.terminate());
+      ws.on('pong', () => {
+        ws.alive = true;
+      });
+      ws.on('close', () => {
+        clearTimeout(timer);
+        if (device) {
+          if (hosts.delete(id)) {
+            for (const v of viewers.values()) if (v.host === id) v.host = null;
+            announce();
+          }
+        } else {
+          disconnectView(view);
+          viewers.delete(id);
+        }
+      });
+      ws.on('message', (data, binary) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (binary || (!device && data.length > 32768)) return ws.close(1009);
+        if (Date.now() - start > 1000) {
+          count = 0;
+          start = Date.now();
+        }
+        if (++count > (device ? 250 : 32)) return ws.close(1008);
+        let msg;
+        try {
+          msg = JSON.parse(data.toString());
+        } catch {
+          return ws.close(1007);
+        }
+        if (typeof msg?.type !== 'string') return ws.close(1008);
+        if (device) {
+          if (!hosts.has(id)) {
+            if (
+              msg.type !== 'pair' ||
+              !users.device(msg.key) ||
+              typeof msg.workspace !== 'string' ||
+              !msg.workspace ||
+              msg.workspace.length > 180
+            )
+              return ws.close(4003, 'Pairing refused');
+            clearTimeout(timer);
+            hosts.set(id, { ws, workspace: msg.workspace, since: Date.now() });
+            send(ws, { type: 'ready' });
+            announce();
+          } else if (msg.type === 'state' || msg.type === 'result' || msg.type === 'history') {
+            const target = viewers.get(msg.viewer);
+            if (target?.host === id && users.valid(target.session)) {
+              send(target.ws, { type: msg.type, host: id, body: msg.body });
+            }
+          }
+          return;
+        }
+        if (!users.valid(session)) return ws.close(4001);
+        if (msg.type === 'watch') {
+          disconnectView(view);
+          if (hosts.has(msg.host)) view.host = msg.host;
+        }
+        const host = hosts.get(view.host);
+        if (!host || msg.host !== view.host || !['watch', 'action', 'history'].includes(msg.type)) return;
+        send(host.ws, { type: msg.type, viewer: id, body: msg.body });
+      });
+      if (!device) {
+        viewers.set(id, view);
+        announce();
+      }
+    });
+  });
+  const ping = setInterval(() => {
+    revoke();
+    for (const ws of sockets.clients) {
+      if (!ws.alive) {
+        ws.terminate();
+        continue;
+      }
+      ws.alive = false;
+      if (ws.readyState === WebSocket.OPEN) ws.ping();
+    }
+  }, 15000);
+  ping.unref();
+  server.on('close', () => clearInterval(ping));
+  return {
+    server,
+    stop() {
+      clearInterval(ping);
+      for (const ws of sockets.clients) ws.terminate();
+      server.closeAllConnections();
+      server.close();
+    },
+  };
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const config = JSON.parse(readFileSync(process.env.AGORA_AUTH, 'utf8'));
+  const origin = process.env.AGORA_ORIGIN;
+  const relay = createRelay({ origin, config });
+  relay.server.listen(Number(process.env.PORT || 12212), process.env.AGORA_BIND || '127.0.0.1');
+  process.once('SIGTERM', relay.stop);
+  process.once('SIGINT', relay.stop);
+}

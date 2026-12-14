@@ -1,0 +1,39 @@
+# AgentAgora default configuration
+version: 1
+
+runtime:
+  concurrency:
+    chief: 1                              # Locked v1 default: 1 / 2 / 4 (expandable; low-quota preset: 1 / 1 / 2)
+    pm: 2
+    worker: 4
+  maxResidentProcesses: 10
+  maxPendingWaitGroups: 64
+  idleHibernateSec: 300
+  maxProjectHops: 6
+  maxCouncilHops: 4
+  waveBudget:
+    maxTotalTurns: 40
+    maxDurationMin: 30                    # Converted once at config load to maxDurationMs = 1800000
+    maxParallelBranches: 4                # Counts active business execution branches only
+  defaultPermissionMode: ask              # plan | ask | auto-edit | yolo
+  fileIsolationMode: write-sandboxed      # Locked v1 default: write-sandboxed (optional: strict)
+
+commons:
+  dir: ~/.agora/commons                   # Overridable via AGORA_COMMONS_DIR
+  gitRemote: ""                           # Optional private Git remote for cross-machine sync
+  autoPullOnStart: true
+  kbPromotionPolicy: chief-review         # chief-review | require-approval
+  toolPromotionPolicy: require-approval   # require-approval (default) | auto-approve (none/read-only & no-net only)
+
+engines:
+  codex: { model: gpt-6.2-sol, effort: max }
+  gemini: { model: gemini-4-neon-xhigh, effort: xhigh }
+
+# Each role inherits its engine's model and effort unless specified here.
+chief: { adapter: agy-acp }
+defaults:
+  pm: { adapter: agy-acp }
+  worker:
+    default: { adapter: codex-app-server }
+
+projects: {}

@@ -1,0 +1,271 @@
+import { dirname } from 'node:path';
+import { unlinkSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
+import YAML from 'yaml';
+import { readConfig, replaceConfig } from './team.js';
+import {
+  AgentTemplateConfigSchema, EngineKindSchema, EnginesSchema, ModelScopeSchema, parseAgoraConfig,
+  type AgoraConfigInput, type ModelScope, type AgentPrincipal, type AgentTemplateConfig,
+  type EngineKind, type MemberModel, type ModelChoice, type ModelHold, type ResolvedAgoraConfig,
+} from '@agora/protocol';
+import type { AgentRuntimeBinding, AgoraOrchestrator } from '../orchestrator.js';
+import { AgoraCoreError, EntityNotFoundError, PolicyForbiddenError } from '../errors.js';
+
+export type ModelInput = Partial<Pick<AgentRuntimeBinding, 'engineKind' | 'model' | 'effort' | 'fallbacks'>>;
+
+export function workspaceModels(source: unknown, engines: readonly EngineKind[]) {
+  const config = parseAgoraConfig(source);
+  const raw = source as AgoraConfigInput;
+  // Choose an installed provider only for roles left unspecified by the user.
+  if (!raw?.chief && !engines.includes('agy-acp')) config.chief.adapter = 'codex-app-server';
+  if (!raw?.defaults?.pm && !engines.includes('agy-acp')) config.defaults.pm.adapter = 'codex-app-server';
+  if (!raw?.defaults?.worker && !engines.includes('codex-app-server')) config.defaults.worker.default!.adapter = 'agy-acp';
+  return config;
+}
+
+function concrete(config: ResolvedAgoraConfig, choice: ModelChoice) {
+  const engines = config.engines ?? EnginesSchema.parse({});
+  const base = engines[choice.adapter === 'agy-acp' ? 'gemini' : 'codex'];
+  let model = choice.model ?? base.model;
+  const gemini = choice.adapter === 'agy-acp' && /^gemini-4-(neon|carbon|hydrogen)(?:-(low|medium|high|xhigh|max))?$/.exec(model);
+  const suffix = gemini && choice.model ? gemini[2] as ModelChoice['effort'] : undefined;
+  const effort = choice.effort ?? suffix ?? base.effort;
+  if (gemini) model = 'gemini-4-' + gemini[1] + '-' + effort;
+  return { adapter: choice.adapter, model, effort };
+}
+
+export function resolveModel(config: ResolvedAgoraConfig, available: readonly EngineKind[],
+  member: AgentPrincipal, input: ModelInput = {}): AgentRuntimeBinding {
+  const project = member.projectId ? config.projects[member.projectId] : undefined;
+  const id = member.agentId;
+  const localId = member.projectId && id.startsWith(member.projectId + '/') ? id.slice(member.projectId.length + 1) : id;
+  const specific = member.role === 'pm' ? project?.pm : project?.workers?.[id] ?? project?.workers?.[localId];
+  const projectDefault = member.role === 'worker' ? project?.worker : undefined;
+  const workers = Object.values(config.defaults.worker);
+  const global = member.role === 'chief' ? config.chief : member.role === 'pm' ? config.defaults.pm
+    : config.defaults.worker.default ?? workers.find(t => available.includes(t.adapter)) ?? workers[0];
+  const engineKind = EngineKindSchema.parse(input.engineKind ?? specific?.adapter ?? projectDefault?.adapter ??
+    (available.length === 1 && available[0] === 'scripted-mock' ? available[0] : global?.adapter ?? available[0]));
+  if (engineKind === 'scripted-mock') {
+    if (!available.includes(engineKind)) throw new EntityNotFoundError('Provider', engineKind);
+    return { engineKind, model: input.model, effort: input.effort, fallbacks: input.fallbacks };
+  }
+  // Never transfer a model name to a different engine.
+  const layers = [specific, projectDefault, global, ...(member.role === 'worker' ? workers : [])]
+    .filter((m): m is AgentTemplateConfig => m?.adapter === engineKind);
+  const selected = AgentTemplateConfigSchema.parse({
+    adapter: engineKind,
+    model: input.model ?? layers.find(t => t.model)?.model,
+    effort: input.effort ?? layers.find(t => t.effort)?.effort,
+    fallbacks: input.fallbacks ?? layers.find(t => t.fallbacks)?.fallbacks,
+  });
+  const { model, effort } = concrete(config, selected);
+  const modelInput = input.engineKind || input.model || input.effort || input.fallbacks
+    ? { engineKind: input.engineKind, model: input.model, effort: input.effort, fallbacks: input.fallbacks } : undefined;
+  return { engineKind, model, effort, modelInput, fallbacks: selected.fallbacks?.map(f => concrete(config, f)) };
+}
+
+export function modelFailure(error: unknown): ModelHold['reason'] | undefined {
+  if (!error || typeof error !== 'object') return;
+  const { code, message, statusCode } = error as { code?: string; message?: string; statusCode?: number };
+  const text = [code, message].join(' ');
+  if (statusCode === 429 || /\b429\b|quota|usage.?limit|rate.?limit|resource.?exhausted|too many requests|配额|额度用尽/i.test(text)) return 'quota';
+  if (/model.{0,90}(unavailable|not.?found|not.?supported|does not|invalid|unknown|not available|不可用)|(?:unknown|unsupported|invalid|no such) model|does not offer/i.test(text)) return 'unavailable';
+}
+
+export class MemberModels {
+  constructor(private readonly org: AgoraOrchestrator, private readonly bindings: Map<string, AgentRuntimeBinding>) {}
+
+  profiles(): Record<ModelScope, ModelChoice> {
+    const c = this.org.config;
+    const workers = Object.values(c.defaults.worker);
+    return {
+      codex: concrete(c, { adapter: 'codex-app-server' }),
+      gemini: concrete(c, { adapter: 'agy-acp' }),
+      chief: concrete(c, c.chief),
+      pm: concrete(c, c.defaults.pm),
+      worker: concrete(c, c.defaults.worker.default ?? workers.find(t => this.org.hasProvider(t.adapter)) ??
+        workers[0] ?? { adapter: 'codex-app-server' }),
+    };
+  }
+
+  /** Read only model fields. Changing defaults never rewrites the project topology or runtime policy. */
+  refresh(update?: { scope: unknown; choice: unknown }) {
+    const { org } = this;
+    const { store, config } = org;
+    const file = store.getSetting<string>('configFile');
+    if (!file) {
+      if (update) throw new Error('No workspace configuration');
+      return;
+    }
+    const original = readConfig(file);
+    const doc = original?.trim() ? YAML.parseDocument(original) : new YAML.Document({ version: 1 });
+    if (doc.errors.length) {
+      if (update) throw doc.errors[0];
+      return; // An already-open workspace keeps its last complete configuration during a partial edit.
+    }
+    if (update) {
+      const scope = ModelScopeSchema.parse(update.scope);
+      const choice = AgentTemplateConfigSchema.parse(update.choice);
+      const engine = scope === 'gemini' || scope === 'codex';
+      if (engine && choice.adapter !== (scope === 'gemini' ? 'agy-acp' : 'codex-app-server')) {
+        throw new Error('引擎和预设不匹配');
+      }
+      if (engine && !choice.model) throw new Error('请指定引擎的默认型号');
+      const path = engine ? ['engines', scope] : scope === 'chief' ? ['chief'] :
+        scope === 'pm' ? ['defaults', 'pm'] : ['defaults', 'worker', 'default'];
+      const { model, effort } = concrete(config, choice);
+      const previous = doc.getIn(path, true);
+      const fallbacks = YAML.isMap(previous) ? previous.get('fallbacks') : undefined;
+      doc.setIn(path, engine ? { model, effort } : { ...choice, ...(fallbacks ? { fallbacks } : {}) });
+    }
+    const parsed = workspaceModels(doc.toJS({ maxAliasCount: 100 }) ?? {},
+      (['agy-acp', 'codex-app-server'] as const).filter(e => org.hasProvider(e)));
+    const projects = { ...config.projects };
+    for (const [key, existing] of Object.entries(projects)) {
+      const source = parsed.projects[key];
+      if (!source) continue;
+      const { pm, worker, workers, ...project } = existing;
+      projects[key] = { ...project, ...(source.pm && { pm: source.pm }), ...(source.worker && { worker: source.worker }),
+        ...(source.workers && { workers: source.workers }) };
+    }
+    const next = { ...config, chief: parsed.chief, defaults: parsed.defaults, engines: parsed.engines, projects };
+    if (!update && isDeepStrictEqual(config, next) &&
+        !this.list().some(m => m.engineKind !== 'scripted-mock' && (!m.model || !m.effort))) return;
+    store.transaction(() => {
+      if (update) {
+        if (org.lockManager.inspect(dirname(file))) throw new Error('配置目录正在写入，请稍后重试');
+        if (readConfig(file) !== original) throw new Error('配置文件已经发生变化，请重试');
+        replaceConfig(file, doc.toString());
+        store.onRollback(() => original === undefined ? unlinkSync(file) : replaceConfig(file, original));
+        store.setSetting('team.preview', undefined);
+      }
+      org.installTeam(next, false);
+      for (const [id, old] of this.bindings) {
+        const principal = store.getPrincipal(id);
+        if (!principal?.active || old.engineKind === 'scripted-mock' || this.holds.some(h => h.agentId === id)) continue;
+        const proposed = old.userSelected ? org.resolveMemberModel(principal, old) :
+          org.resolveMemberModel(principal, old.modelInput);
+        if (old.engineKind === proposed.engineKind && old.model === proposed.model && old.effort === proposed.effort &&
+            isDeepStrictEqual(old.fallbacks, proposed.fallbacks)) continue;
+        store.clearSessionCheckpoint(org.workspaceId + ':' + id);
+        org.registerAgent(principal, { ...old, ...proposed });
+        store.appendEvent('model.changed', { agentId: id, from: old.model ?? old.engineKind,
+          to: proposed.model + ' · ' + proposed.effort, reason: '配置更新' });
+        store.onAfterCommit(() => org.closeStaleModelSession(id));
+      }
+      if (update) store.appendEvent('model.defaults_changed', { scope: update.scope });
+    });
+    return this.profiles();
+  }
+
+  get holds(): ModelHold[] {
+    return this.org.store.getSetting<ModelHold[]>('model.holds') ?? [];
+  }
+
+  list(): MemberModel[] {
+    const holds = this.holds;
+    return Array.from(this.bindings, ([agentId, b]) => ({
+      agentId, engineKind: b.engineKind, model: b.model, effort: b.effort, fallbacks: b.fallbacks ?? [],
+      pending: this.org.isModelPending(agentId),
+      hold: holds.find(h => h.agentId === agentId),
+    })).sort((a, b) => a.agentId.localeCompare(b.agentId));
+  }
+
+  block(agentId: string, waveId: string | undefined, reason: ModelHold['reason'], failed?: AgentRuntimeBinding): void {
+    const binding = this.bindings.get(agentId);
+    if (!binding || (failed && binding !== failed)) return;
+    const current = binding.engineKind + '/' + (binding.model ?? 'default');
+    const fallbacks = binding.fallbacks ?? [];
+    const why = reason === 'quota' ? '配额耗尽' : '模型不可用';
+    const message = agentId + ' · ' + current + ' ' + why + '，请重新选择模型。' +
+      (fallbacks.length ? '可选备用模型（按顺序）' + fallbacks.map((f, i) => (i + 1) + '. ' + f.adapter + '/' + f.model).join('、') : '');
+    const hold = { agentId, waveId: waveId ?? null, current, fallbacks, reason, message };
+    const store = this.org.store;
+    store.transaction(() => {
+      const holds = this.holds;
+      if (holds.some(h => h.agentId === agentId && h.waveId === hold.waveId)) return;
+      store.setSetting('model.holds', [...holds, hold]);
+      store.appendEvent('model.selection_required', hold);
+      if (reason === 'quota') store.onAfterCommit(() => this.org.scheduler.setQuotaWaiting(agentId, true));
+    });
+  }
+
+  requireReady(agentId: string, waveId?: string): void {
+    const binding = this.bindings.get(agentId);
+    if (binding && this.org.store.getSetting('root') && !this.org.hasProvider(binding.engineKind)) {
+      this.block(agentId, waveId, 'unavailable');
+    }
+    const hold = this.holds.find(h => h.agentId === agentId);
+    if (!hold) return;
+    this.block(agentId, waveId, hold.reason);
+    throw new AgoraCoreError('MODEL_SELECTION_REQUIRED', 409, hold.message);
+  }
+
+  assertConfigurable(agentId: string, template: AgentTemplateConfig) {
+    const old = this.bindings.get(agentId);
+    if (!old) return;
+    if (this.holds.some(h => h.agentId === agentId) || (old.userSelected &&
+        (old.engineKind !== template.adapter || (template.model && old.model !== template.model) ||
+          (template.effort && old.effort !== template.effort)))) {
+      throw new PolicyForbiddenError('请使用 agora model set 明确调整已锁定或待重选的成员 ' + agentId);
+    }
+  }
+
+  applyTemplate(agentId: string, template: AgentTemplateConfig) {
+    const old = this.bindings.get(agentId);
+    if (!old || old.userSelected) return;
+    const target = this.org.store.getPrincipal(agentId)!;
+    const binding = { ...old, ...this.org.resolveMemberModel(target) };
+    if (binding.engineKind === old.engineKind && binding.model === old.model && binding.effort === old.effort &&
+        JSON.stringify(old.fallbacks) === JSON.stringify(template.fallbacks)) return;
+    this.org.store.clearSessionCheckpoint(this.org.workspaceId + ':' + agentId);
+    this.org.registerAgent(target, binding);
+    this.org.store.appendEvent('model.changed', { agentId, reason: 'setup', from: old.model ?? old.engineKind, to: binding.model ?? binding.engineKind });
+    this.org.store.onAfterCommit(() => this.org.closeStaleModelSession(agentId));
+  }
+
+  select(agentId: string, requested: ModelChoice | number | 'inherit', actor?: AgentPrincipal) {
+    const store = this.org.store;
+    const target = store.getPrincipal(agentId);
+    const old = this.bindings.get(agentId);
+    if (!target?.active || !old) throw new EntityNotFoundError('Agent', agentId);
+    const holds = this.holds;
+    const hold = holds.find(h => h.agentId === agentId);
+    if (actor) {
+      const caller = this.org.policyGate.assertPrincipalActive(actor);
+      const allowed = (caller.role === 'chief' && target.role === 'pm') ||
+        (caller.role === 'pm' && target.role === 'worker' && caller.projectId === target.projectId);
+      if (!allowed || hold || old.userSelected) throw new PolicyForbiddenError('A user model selection is required');
+    }
+    const fallback = typeof requested === 'number';
+    if (fallback && (!Number.isInteger(requested) || !old.fallbacks?.[requested - 1])) {
+      throw new AgoraCoreError('INVALID_BACKUP', 400, 'Choose a backup number shown by model list, starting at 1');
+    }
+    const inherited = requested === 'inherit' ? this.org.resolveMemberModel(target) : undefined;
+    const choice = AgentTemplateConfigSchema.parse(inherited ? { ...inherited, adapter: inherited.engineKind } :
+      fallback ? old.fallbacks?.[requested - 1] : requested);
+    if (!choice.model) throw new AgoraCoreError('MODEL_REQUIRED', 400, 'Specify the model ID');
+    this.org.getProvider(choice.adapter);
+    const resolved = concrete(this.org.config, choice);
+    const binding = { ...old, engineKind: choice.adapter, model: resolved.model, effort: resolved.effort,
+      modelInput: inherited ? undefined : { engineKind: choice.adapter, model: resolved.model, effort: resolved.effort },
+      userSelected: !actor && !inherited, fallbacks: inherited ? inherited.fallbacks : old.fallbacks };
+    const result = {
+      agentId, from: old.engineKind + '/' + (old.model ?? 'default'), to: choice.adapter + '/' + resolved.model, effort: resolved.effort,
+      reason: hold?.reason ?? (inherited ? 'inherit' : 'selection'), fallback, pending: this.org.isAgentBusy(agentId),
+      resumeWaves: holds.filter(h => h.agentId === agentId && h.waveId).map(h => h.waveId!),
+    };
+    store.transaction(() => {
+      store.setSetting('model.holds', holds.filter(h => h.agentId !== agentId));
+      store.clearSessionCheckpoint(this.org.workspaceId + ':' + agentId);
+      this.org.registerAgent(target, binding);
+      store.appendEvent('model.changed', { ...result, actor: actor?.agentId ?? 'user' });
+      store.onAfterCommit(() => {
+        this.org.scheduler.setQuotaWaiting(agentId, false);
+        this.org.closeStaleModelSession(agentId);
+      });
+    });
+    return result;
+  }
+}
