@@ -374,7 +374,7 @@ test('36 审批到期无需手动调用 sweepTimeouts，等待中的唯一 Worke
   const pending = Promise.withResolvers();
   let decision = null;
   const a = env.app({
-    clock: SystemClock, options: { approvalTimeoutMs: 30 },
+    clock: SystemClock, runtime: { defaultPermissionMode: 'ask' }, options: { approvalTimeoutMs: 30 },
     onTurn: async ctx => {
       const p = ctx.waitForApproval(1, 'test approval');
       pending.resolve();

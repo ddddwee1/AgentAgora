@@ -225,7 +225,7 @@ describe('PM execution and explicit Worker requests', () => {
     expect(result.terminalEvent.type).toBe('turn.completed');
     await a.orch.dispatchCoordinationTurn(a.pm.agentId, { prompt });
     const opens = a.sessions.mock.calls.map(([s]) => s).filter(s => s.principal.agentId === a.pm.agentId);
-    expect(opens.map(s => s.permissionMode)).toEqual(['plan', 'ask', 'plan']);
+    expect(opens.map(s => s.permissionMode)).toEqual(['plan', 'yolo', 'plan']);
     expect(opens.map(s => s.principal.fileScope.writableRoots)).toEqual([[], [a.rootDir], []]);
     expect(a.store.listExecutionIntents()).toHaveLength(1);
     expect(a.stats()).toMatchObject({ pm: { active: 0 }, worker: { active: 0 } });

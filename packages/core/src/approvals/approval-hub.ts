@@ -6,6 +6,7 @@ import type {
   NativeApprovalRef,
   UserInputRecord,
 } from '@agora/protocol';
+import { nativeAllowOptions } from '@agora/protocol';
 import type { ApprovalDeliveryResult } from '@agora/adapters';
 import { type Clock, SystemClock } from '../clock.js';
 import { AgoraCoreError, AlreadyDecidedError, EntityNotFoundError } from '../errors.js';
@@ -107,6 +108,13 @@ export class ApprovalHub {
           this.store.decideApprovalAtomic(current.approvalId, 'expired', null, null);
           throw new AlreadyDecidedError('Approval', current.approvalId, 'expired');
         }
+        if (current.targetKind === 'native_tool' && (input.decision === 'allow_session' || input.decision === 'allow_once')) {
+          const choices = nativeAllowOptions(current.options);
+          if (choices && !choices.includes(input.decision)) {
+            throw new AgoraCoreError('UNMATCHED_APPROVAL_OPTION', 400,
+              '引擎未提供该授权选项，审批仍待处理。' + (choices.includes('allow_once') ? '请选择允许一次。' : ''));
+          }
+        }
         // Validate explicit `{ optionId }` against declared options BEFORE locking decisionState='decided'!
         if (typeof input.decision === 'object' && input.decision !== null && current.options.length > 0) {
           const validIds = new Set(
@@ -160,6 +168,10 @@ export class ApprovalHub {
         this.store.updateApprovalDeliveryState(input.approvalId, mappedState);
       } catch {
         this.store.updateApprovalDeliveryState(input.approvalId, 'closed_unknown');
+      }
+      // The adapter explicitly left the request open. Never retry an uncertain delivery.
+      if (deliveryResult === 'unmatched_option' && this.store.reopenUnsentApproval(input.approvalId)) {
+        throw new AgoraCoreError('UNMATCHED_APPROVAL_OPTION', 400, '授权选项未被引擎接受，请重新选择。');
       }
     }
 

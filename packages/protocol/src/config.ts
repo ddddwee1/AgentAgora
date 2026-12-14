@@ -87,7 +87,7 @@ export const AgoraConfigInputSchema = z.object({
         maxDurationMin: 30,
         maxParallelBranches: 4,
       }),
-      defaultPermissionMode: PermissionModeSchema.default('ask'),
+      defaultPermissionMode: PermissionModeSchema.default('yolo'),
       fileIsolationMode: IsolationModeSchema.default('write-sandboxed'),
     })
     .default({}),

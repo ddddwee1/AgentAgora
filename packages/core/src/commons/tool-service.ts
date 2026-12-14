@@ -87,7 +87,7 @@ export class ToolService {
     this.approvalHub = options.approvalHub;
     this.l1ToolVault = options.l1ToolVault;
     this.toolPromotionPolicy = options.toolPromotionPolicy;
-    this.defaultPermissionMode = options.defaultPermissionMode ?? 'ask';
+    this.defaultPermissionMode = options.defaultPermissionMode ?? 'yolo';
     this.approvalTimeoutMs = options.approvalTimeoutMs ?? null;
     this.clock = options.clock ?? SystemClock;
     this.getCommonsCoordinator = options.getCommonsCoordinator;

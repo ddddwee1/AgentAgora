@@ -485,3 +485,36 @@ it('finishes the current turn, restores its active wave once and leaves unrelate
   expect(a.org.store.listAttempts(a.org.store.listTasks({ waveId })[0]!.taskId)).toHaveLength(1);
   await expect(a.rpc('daemon.upgrade', {action:'activate', id})).rejects.toThrow();
 });
+
+it('auto-answers native tool requests in both coordination and execution without a permanent engine grant', async () => {
+  const a = await setup();
+  const results: unknown[] = [];
+  a.turns.mockImplementationOnce(async ctx => {
+    results.push(await ctx.waitForApproval('dir', 'ls -la'));
+    results.push(await ctx.waitForApproval('read', 'read project'));
+  });
+  expect((await a.cli('chat', 'inspect this project')).code).toBe(0);
+  a.turns.mockImplementationOnce(async ctx => {
+    results.push(await ctx.waitForApproval('build', 'build project'));
+    a.handoff('p/pm', { action: 'submit_artifact', kind: 'report', versionRef: 'checked', checksPassed: true });
+  });
+  expect((await a.cli('run', 'build', '--project', 'p')).code).toBe(0);
+  expect(results).toEqual(['allow_once','allow_once','allow_once']);
+  expect(a.org.store.listApprovals()).toHaveLength(3);
+  for (const ap of a.org.store.listApprovals()) {
+    expect(ap).toMatchObject({ decisionState: 'decided', deliveryState: 'engine_confirmed', decidedBy: 'user:auto' });
+  }
+  expect(a.org.buildWorkspaceSnapshot().scheduler.pendingApprovals).toBe(0);
+});
+
+it('picks up an explicit tool permission mode on restart without resetting projects', async () => {
+  const a = await setup(true);
+  const initial = a.org.store.listProjects();
+  writeFileSync(a.configFile, 'runtime: {defaultPermissionMode: ask}\n');
+  await a.restart();
+  expect(a.org.config.runtime.defaultPermissionMode).toBe('ask');
+  writeFileSync(a.configFile, 'runtime: {defaultPermissionMode: yolo}\n');
+  await a.restart();
+  expect(a.org.config.runtime.defaultPermissionMode).toBe('yolo');
+  expect(a.org.store.listProjects()).toEqual(initial);
+});

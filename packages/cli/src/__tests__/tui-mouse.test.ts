@@ -141,6 +141,16 @@ describe('terminal pointer and keyboard', () => {
     expect(t.send).toHaveBeenLastCalledWith('/setup --apply', 'chief');
   });
 
+  it('exposes only the scopes offered by an engine and ignores invalid approval shortcuts', async () => {
+    const t = await terminal();
+    await t.event('approval.requested', { approvalId: 'dir', summary: 'ls -la', allowOptions: ['allow_once'] });
+    expect(t.frame().join('')).not.toContain('本会话允许');
+    await t.type('s');
+    expect(t.decide).not.toHaveBeenCalled();
+    await t.click('允许一次');
+    expect(t.decide).toHaveBeenCalledWith('dir', 'allow_once');
+  });
+
   it('never approves a different request on release or when the user drags away', async () => {
     const t = await terminal();
     await t.event('approval.requested', { approvalId: 'first', summary: '核对操作' });

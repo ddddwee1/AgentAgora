@@ -1,14 +1,14 @@
 import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import YAML from 'yaml';
-import { formatAgentActorKey, type AgentPrincipal, type ActorKey } from '@agora/protocol';
+import { formatAgentActorKey, PermissionModeSchema, type AgentPrincipal, type ActorKey } from '@agora/protocol';
 import type { AgoraOrchestratorOptions } from './orchestrator.js';
 import { AgoraOrchestrator } from './orchestrator.js';
 import { AgoraCoreError, EntityNotFoundError } from './errors.js';
 
 export { validName } from './org/team.js';
 import { workspaceModels } from './org/models.js';
-import { validName, validateReviewPair } from './org/team.js';
+import { readConfig, validName, validateReviewPair } from './org/team.js';
 
 export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: string; configFile?: string }): AgoraOrchestrator {
   const { dbPath, workspaceId, providers } = options;
@@ -56,6 +56,20 @@ export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: str
           }
         }
       });
+    } else if (!options.config) {
+      // A workspace is restored from SQLite, often before its first client reconnects.
+      // Only an explicit, valid mode in its registered YAML replaces the persisted policy.
+      const registered = store.getSetting<string>('configFile');
+      if (registered) {
+        const doc = YAML.parseDocument(readConfig(registered) ?? '');
+        const mode = PermissionModeSchema.safeParse(doc.getIn(['runtime', 'defaultPermissionMode']));
+        if (!doc.errors.length && mode.success && mode.data !== effective.runtime.defaultPermissionMode) {
+          store.transaction(() => {
+            org.installTeam({ ...effective, runtime: { ...effective.runtime, defaultPermissionMode: mode.data } }, false);
+            for (const p of store.listPrincipals()) store.clearSessionCheckpoint(workspaceId + ':' + p.agentId);
+          });
+        }
+      }
     }
     org.boot();
     return org;

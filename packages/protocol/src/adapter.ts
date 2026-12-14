@@ -88,6 +88,16 @@ export const ApprovalOptionPreviewSchema = z.object({
 });
 export type ApprovalOptionPreview = z.infer<typeof ApprovalOptionPreviewSchema>;
 
+export const NativeAllowSchema = z.enum(['allow_once', 'allow_session']);
+export type NativeAllow = z.infer<typeof NativeAllowSchema>;
+
+/** Missing options mean the provider does not advertise a fixed choice set. */
+export function nativeAllowOptions(options: readonly unknown[]): NativeAllow[] | undefined {
+  if (!options.length) return undefined;
+  return NativeAllowSchema.options.filter(kind => options.some(option =>
+    typeof option === 'object' && option !== null && 'kind' in option && option.kind === kind));
+}
+
 export const UserInputQuestionSchema = z.object({
   id: z.string().min(1),
   header: z.string().optional(),

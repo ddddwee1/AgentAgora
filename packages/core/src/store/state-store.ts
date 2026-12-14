@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { nativeAllowOptions } from '@agora/protocol';
 import type {
   ActorKey,
   AgentPrincipal,
@@ -1671,6 +1672,7 @@ export class WorkspaceStateStore {
       approvalId,
       targetKind: params.targetKind,
       attemptId: params.attemptId ?? null,
+      allowOptions: nativeAllowOptions(params.options ?? []),
       summary: params.summary,
       expiresAt: params.expiresAt,
     });
@@ -1695,6 +1697,21 @@ export class WorkspaceStateStore {
           .prepare(`SELECT * FROM approvals WHERE workspace_id = ? ORDER BY created_at ASC, rowid ASC`)
           .all(this.workspaceId) as Array<Record<string, unknown>>);
     return rows.map((r) => this.mapApprovalRow(r));
+  }
+
+  /** Only a confirmed option mismatch may restore a still-live, unsent request. */
+  reopenUnsentApproval(approvalId: string): boolean {
+    return this.transaction(() => {
+      const row = this.getApproval(approvalId);
+      if (!row || row.targetKind !== 'native_tool' || row.decisionState !== 'decided' || row.deliveryState !== 'not_sent') return false;
+      this.db.prepare(`UPDATE approvals SET decision_state = 'pending', decision_json = NULL,
+        decided_by = NULL, updated_at = ? WHERE workspace_id = ? AND approval_id = ?`)
+        .run(this.clock.now(), this.workspaceId, approvalId);
+      this.appendEvent('approval.requested', { approvalId, targetKind: row.targetKind,
+        attemptId: row.attemptId, summary: row.summary, expiresAt: row.expiresAt,
+        allowOptions: nativeAllowOptions(row.options) });
+      return true;
+    });
   }
 
   /** Atomic first-win approval decision transition. */
@@ -2839,7 +2856,8 @@ export class WorkspaceStateStore {
         dependencies: this.listDependencies().map(({ targetTaskId: _tt, summary: _s, ...d }) => d),
         externalDependencies: this.listExternalDependencies(),
         artifacts: this.listArtifacts(),
-        approvals: this.listApprovals().map(({ hostSessionId: _h, options: _o, ...a }) => a),
+        approvals: this.listApprovals().map(({ hostSessionId: _h, options, ...a }) =>
+          ({ ...a, allowOptions: nativeAllowOptions(options) })),
         userInputs: this.listUserInputs(),
         executionIntents: this.listExecutionIntents(),
         contracts: this.listContracts(),

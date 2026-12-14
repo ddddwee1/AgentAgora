@@ -22,6 +22,7 @@ export interface DockApprovalItem {
   readonly approvalId: string;
   readonly summary: string;
   readonly targetKind: string;
+  readonly allowOptions?: readonly string[];
   readonly receivedAtMs: number;
 }
 
@@ -196,6 +197,7 @@ export class TuiStreamStore {
           approvalId: apr.approvalId,
           summary: apr.summary,
           targetKind: apr.targetKind,
+          allowOptions: apr.allowOptions,
           receivedAtMs: performance.now(),
         });
       }
@@ -248,6 +250,7 @@ export class TuiStreamStore {
           approvalId: apr.approvalId,
           summary: apr.summary,
           targetKind: apr.targetKind,
+          allowOptions: apr.allowOptions,
           receivedAtMs: performance.now(),
         });
       }
@@ -360,6 +363,7 @@ export class TuiStreamStore {
         approvalId,
         summary: String(p.summary ?? 'Approval required'),
         targetKind: String(p.targetKind ?? 'native_tool'),
+        allowOptions: Array.isArray(p.allowOptions) ? p.allowOptions.map(String) : undefined,
         receivedAtMs: performance.now(),
       });
       this.scheduler = { ...this.scheduler, pendingApprovals: this.pendingApprovals.size };

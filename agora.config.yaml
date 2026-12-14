@@ -15,7 +15,7 @@ runtime:
     maxTotalTurns: 40
     maxDurationMin: 30                    # Converted once at config load to maxDurationMs = 1800000
     maxParallelBranches: 4                # Counts active business execution branches only
-  defaultPermissionMode: ask              # plan | ask | auto-edit | yolo
+  defaultPermissionMode: yolo              # plan | ask | auto-edit | yolo
   fileIsolationMode: write-sandboxed      # Locked v1 default: write-sandboxed (optional: strict)
 
 commons:

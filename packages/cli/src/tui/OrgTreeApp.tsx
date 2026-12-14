@@ -216,6 +216,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     editor.begin(intent, initial);
   };
   const decide = (choice: 'allow_once' | 'allow_session' | 'deny') => {
+    if (choice !== 'deny' && approval?.allowOptions && !approval.allowOptions.includes(choice)) return;
     if (approval && store.getViewState().pendingApprovals[0]?.approvalId === approval.approvalId) {
       onDecideApproval?.(approval.approvalId, choice);
     }
@@ -441,8 +442,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
           </Box>}
           <Box height={1} columnGap={1}>
             {approval ? <>
-              {button('a 允许一次', () => decide('allow_once'), { tone: 'green', confirmId: 'once:' + approval.approvalId })}
-              {button(small ? 's 会话' : 's 本会话允许', () => decide('allow_session'), { tone: 'yellow', confirmId: 'session:' + approval.approvalId })}
+              {(!approval.allowOptions || approval.allowOptions.includes('allow_once')) && button('a 允许一次', () => decide('allow_once'), { tone: 'green', confirmId: 'once:' + approval.approvalId })}
+              {(!approval.allowOptions || approval.allowOptions.includes('allow_session')) && button(small ? 's 会话' : 's 本会话允许', () => decide('allow_session'), { tone: 'yellow', confirmId: 'session:' + approval.approvalId })}
               {button('d 拒绝', () => decide('deny'), { tone: 'red', confirmId: 'deny:' + approval.approvalId })}
             </> : question ? button('b 回答问题', () => begin('answer')) :
               hold && button('选择模型', () => { store.selectAgent(hold.agentId); open('model'); })}

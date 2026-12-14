@@ -131,7 +131,7 @@ describe('Phase 3 Org-Tree Ink TUI & Bounded Backpressure', () => {
       workspaceId: 'ws-tui',
       dbPath: join(tempDir, 'tui.sqlite'),
       clock: SystemClock,
-      config: parseAgoraConfig({ runtime: { concurrency: { chief: 1, pm: 2, worker: 4 } } }),
+      config: parseAgoraConfig({ runtime: { defaultPermissionMode: 'ask', concurrency: { chief: 1, pm: 2, worker: 4 } } }),
       providers: { 'scripted-mock': mock },
     });
     const chief = makePrincipal('ws-tui', 'chief', 'chief', null, tempDir);

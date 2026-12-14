@@ -386,6 +386,7 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       clock,
       providers: { 'scripted-mock': mock },
       approvalTimeoutMs: 10_000,
+      config: parseAgoraConfig({ runtime: { defaultPermissionMode: 'ask' } }),
     });
     const pm1 = makePrincipal('ws-apr', 'p1/pm', 'pm', 'p1', projADir);
     const w1 = makePrincipal('ws-apr', 'p1/w1', 'worker', 'p1', projADir);
@@ -427,6 +428,20 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       }),
     ).rejects.toThrow(AgoraCoreError);
     expect(orch.store.getApproval(pendingApr!.approvalId)?.decisionState).toBe('pending');
+
+    // AGY can offer only allow_once/reject_once for a command. Never consume a session vote.
+    await expect(orch.decideApproval(formatUserActorKey('term-A'), 'unsupported-session', {
+      approvalId: pendingApr!.approvalId, decision: 'allow_session',
+    })).rejects.toMatchObject({ code: 'UNMATCHED_APPROVAL_OPTION' });
+    expect(orch.store.getApproval(pendingApr!.approvalId)).toMatchObject({ decisionState: 'pending', deliveryState: 'not_sent' });
+    expect(orch.buildWorkspaceSnapshot().approvals.find(a => a.approvalId === pendingApr!.approvalId)?.allowOptions)
+      .toEqual(['allow_once']);
+
+    // A changed provider option set can still reject delivery after preview.
+    await expect(orch.approvalHub.decideApproval(formatUserActorKey('term-A'), 'option-changed', {
+      approvalId: pendingApr!.approvalId, decision: 'allow_once',
+    }, async () => 'unmatched_option')).rejects.toMatchObject({ code: 'UNMATCHED_APPROVAL_OPTION' });
+    expect(orch.store.getApproval(pendingApr!.approvalId)).toMatchObject({ decisionState: 'pending', deliveryState: 'not_sent' });
 
     // 2. Multi-terminal first-win: Terminal A wins; Terminal A replay returns replayed=true; Terminal B gets 409 AlreadyDecidedError!
     const win = await orch.decideApproval(formatUserActorKey('term-A'), 'cmd-allow-1', {
@@ -825,6 +840,7 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
 
     const orch = new AgoraOrchestrator({
       workspaceId: 'ws-p2r-edge',
+      config: parseAgoraConfig({ runtime: { defaultPermissionMode: 'ask' } }),
       dbPath,
       clock,
       providers: { 'scripted-mock': mock },

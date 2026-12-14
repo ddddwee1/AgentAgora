@@ -724,8 +724,8 @@ function requests() {
         el('p', '', a.summary),
         div(
           'actions',
-          decide('允许一次', 'allow_once', 'good'),
-          decide('本会话允许', 'allow_session', 'warn'),
+          (!a.allowOptions || a.allowOptions.includes('allow_once')) && decide('允许一次', 'allow_once', 'good'),
+          (!a.allowOptions || a.allowOptions.includes('allow_session')) && decide('本会话允许', 'allow_session', 'warn'),
           decide('拒绝', 'deny', 'danger'),
         ),
       ),

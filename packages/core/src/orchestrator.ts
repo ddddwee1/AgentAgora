@@ -26,7 +26,7 @@ import type {
   WaveRunSummary,
   WorkspaceSnapshot,
 } from '@agora/protocol';
-import { formatAgentActorKey, parseAgoraConfig } from '@agora/protocol';
+import { formatAgentActorKey, formatUserActorKey, nativeAllowOptions, parseAgoraConfig } from '@agora/protocol';
 import { ApprovalHub, type UserInputPolicy } from './approvals/approval-hub.js';
 import { type Clock, SystemClock } from './clock.js';
 import type { CommonsCoordinator } from './commons/commons-coordinator.js';
@@ -405,7 +405,7 @@ export class AgoraOrchestrator {
       approvalTimeoutMs: this.approvalTimeoutMs,
       clock: this.clock,
       getCommonsCoordinator: () => this.commonsCoordinator,
-      getCallerPermissionMode: (agentId) => this.agentBindings.get(agentId)?.permissionMode,
+      getCallerPermissionMode: (agentId) => this.agentBindings.get(agentId)?.permissionMode ?? this.config.runtime.defaultPermissionMode,
       getPmExecutionRoot: (agentId) => {
         for (const exec of this.activeTaskExecutions.values()) {
           if (exec.agentId === agentId && exec.turnDispatched) return exec.targetDir;
@@ -1667,15 +1667,7 @@ export class AgoraOrchestrator {
             scheduler: this.scheduler.getStatusSnapshot(this.store),
           });
         } else if (ev.type === 'approval.requested') {
-          this.scheduler.touchResidentSession(hostSessionId, { hasPendingApproval: true });
-          this.approvalHub.recordNativeToolApproval({
-            attemptId: attempt.attemptId,
-            hostSessionId,
-            nativeRef: ev.ref,
-            summary: ev.summary,
-            options: ev.options,
-            timeoutMs: this.approvalTimeoutMs,
-          });
+          await this.handleToolApproval(hostSessionId, attempt.attemptId, binding, ev);
         } else if (ev.type === 'approval.resolved') {
           this.approvalHub.recordNativeApprovalResolution(ev.ref, ev.deliveryState);
           const stillPending = this.store
@@ -2144,15 +2136,7 @@ export class AgoraOrchestrator {
             scheduler: this.scheduler.getStatusSnapshot(this.store),
           });
         } else if (ev.type === 'approval.requested') {
-          this.scheduler.touchResidentSession(hostSessionId, { hasPendingApproval: true });
-          this.approvalHub.recordNativeToolApproval({
-            attemptId: coordAttemptId,
-            hostSessionId,
-            nativeRef: ev.ref,
-            summary: ev.summary,
-            options: ev.options,
-            timeoutMs: this.approvalTimeoutMs,
-          });
+          await this.handleToolApproval(hostSessionId, coordAttemptId, binding, ev);
         } else if (ev.type === 'approval.resolved') {
           this.approvalHub.recordNativeApprovalResolution(ev.ref, ev.deliveryState);
           const stillPending = this.store
@@ -2389,6 +2373,30 @@ export class AgoraOrchestrator {
     return { replayed, ...result };
   }
 
+  private async handleToolApproval(
+    hostSessionId: string, attemptId: string, binding: AgentRuntimeBinding,
+    event: Extract<AgoraEvent, { type: 'approval.requested' }>,
+  ) {
+    this.scheduler.touchResidentSession(hostSessionId, { hasPendingApproval: true });
+    const approval = this.approvalHub.recordNativeToolApproval({
+      attemptId, hostSessionId, nativeRef: event.ref, summary: event.summary,
+      options: event.options, timeoutMs: this.approvalTimeoutMs,
+    });
+    if ((binding.permissionMode ?? this.config.runtime.defaultPermissionMode) !== 'yolo') return;
+    // Prefer per-operation consent. Do not persist a grant into the engine's personal profile.
+    const decision = (nativeAllowOptions(event.options) ?? ['allow_once'] as const)[0];
+    if (!decision) return;
+    try {
+      await this.decideApproval(formatUserActorKey('auto'), 'auto-' + approval.approvalId, {
+        approvalId: approval.approvalId, decision,
+      });
+    } catch (err) {
+      // A concurrent human decision wins. A rejected option remains available to the user.
+      if (!(err instanceof AgoraCoreError) ||
+          (err.code !== 'UNMATCHED_APPROVAL_OPTION' && this.store.getApproval(approval.approvalId)?.decisionState === 'pending')) throw err;
+    }
+  }
+
   async decideApproval(
     actorKey: ActorKey,
     commandId: string,
@@ -2399,6 +2407,12 @@ export class AgoraOrchestrator {
       if (!bound) return 'stale';
       return bound.provider.respondApproval(hostSessionId, ref, decision);
     });
+    if (res.approval.targetKind === 'native_tool') {
+      const host = this.store.getApproval(input.approvalId)?.hostSessionId;
+      if (host) this.scheduler.touchResidentSession(host, {
+        hasPendingApproval: this.store.listApprovals({ decisionState: 'pending' }).some(a => a.hostSessionId === host),
+      });
+    }
     if (res.approval.targetKind === 'asset_promotion' && res.approval.assetRef) {
       const effectiveDecision = res.approval.decision ?? input.decision;
       if (res.approval.assetRef.assetId.startsWith('plan-gate:')) {
