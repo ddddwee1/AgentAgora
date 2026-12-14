@@ -55,6 +55,12 @@ test('authenticated viewers follow only shared sessions, including after a relay
       headers: { origin, 'content-type': 'application/json', cookie },
       body: JSON.stringify(data),
     });
+  for (const file of ['/app.js', '/markdown.js', '/marked.js']) {
+    const asset = await fetch('http://' + base + file);
+    assert.equal(asset.status, 200);
+    assert.match(asset.headers.get('content-type'), /javascript/);
+    assert.ok((await asset.text()).length > 0);
+  }
   const login = await post('login', { username, password });
   assert.equal(login.status, 204);
   assert.match(login.headers.get('set-cookie'), /HttpOnly; SameSite=Strict;.*Secure/);

@@ -1,0 +1,54 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { lexer } from 'marked';
+import { createMarkdown } from '../public/markdown.js';
+
+function el(tag, cls, ...children) {
+  return {
+    tag, cls, children,
+    append(...items) { children.push(...items); },
+    get text() { return children.map(c => typeof c === 'string' ? c : c.text).join(''); },
+  };
+}
+const markdown = createMarkdown(lexer, el);
+function find(node, tag) {
+  if (typeof node === 'string') return [];
+  return [...(node.tag === tag ? [node] : []), ...node.children.flatMap(c => find(c, tag))];
+}
+
+test('formats Markdown, keeping list structure, headings, explicit breaks and table alignment', () => {
+  const node = markdown([
+    '## **发布** 计划', '', '> 第一行', '> 下一行', '', '3. *测试*', '   - [x] 执行',
+    '', '| 类型 | 结果 |', '|:--|--:|', '| TUI | ~~待测~~ 通过 |',
+  ].join('\n'));
+  assert.equal(find(node, 'h2')[0].text, '发布 计划');
+  assert.equal(find(node, 'strong')[0].text, '发布');
+  assert.equal(find(find(node, 'blockquote')[0], 'br').length, 1);
+  assert.equal(find(node, 'ol')[0].start, 3);
+  assert.equal(find(node, 'li')[1].text, '☑ 执行');
+  assert.equal(find(node, 'em')[0].text, '测试');
+  assert.equal(find(node, 'th').length, 2);
+  assert.equal(find(node, 'td')[1].cls, 'right');
+  assert.equal(find(node, 'del')[0].text, '待测');
+});
+
+test('shows unfinished code fences literally while streaming and offers a copy button', () => {
+  const text = '  **code** <b>plain text</b>\n    2 + 3';
+  const node = markdown('~~~ts\n' + text);
+  assert.equal(find(node, 'code')[0].text, text);
+  assert.equal(find(node, 'button')[0].text, '复制');
+  assert.equal(find(node, 'strong').length, 0);
+});
+
+test('HTML is text, images never load automatically and links require HTTP(S)', () => {
+  const node = markdown([
+    '<b>原文</b>', '', '[本机](file:///tmp/sample) [站点](https://example.test/docs)',
+    '', '![说明](https://example.test/diagram.svg)',
+  ].join('\n'));
+  assert.ok(node.text.includes('<b>原文</b>'));
+  assert.equal(find(node, 'b').length, 0);
+  assert.equal(find(node, 'img').length, 0);
+  const links = find(node, 'a');
+  assert.deepEqual(links.map(l => l.href), ['https://example.test/docs', 'https://example.test/diagram.svg']);
+  assert.ok(links.every(l => l.rel === 'noopener noreferrer'));
+});

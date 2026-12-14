@@ -86,16 +86,12 @@ function Roster({ bind, state, width, height, select }: {
   </>;
 }
 
-function Transcript({ lines }: { lines: readonly string[] }) {
-  return <>{lines.map((line, index) => {
-    if (line.startsWith('── turn.started')) return <Text key={index} color="cyan">● 开始处理</Text>;
-    if (line.startsWith('── turn.completed')) return <Text key={index} dimColor>✓ 本轮结束</Text>;
-    if (line.startsWith('── turn.failed')) return <Text key={index} color="red">× 本轮失败</Text>;
-    if (line.startsWith('── turn.cancelled')) return <Text key={index} color="yellow">已取消</Text>;
-    const own = line.startsWith('› ');
-    return <Text key={index} color={own ? 'cyan' : undefined} dimColor={line.startsWith('[HIST ')}
-      wrap="truncate-end">{line.replace(/^\[FINAL[^\]]*\] /, '').replace(/^› \[human_override\] /, '› ') || ' '}</Text>;
-  })}</>;
+function Transcript({ rows }: { rows: TuiViewState['focusedRows'] }) {
+  return <>{rows.map((row, index) => (
+    <Text key={index} wrap="truncate-end">
+      {row.length ? row.map(({ text, ...style }, i) => <Text key={i} {...style}>{text}</Text>) : ' '}
+    </Text>
+  ))}</>;
 }
 
 export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
@@ -334,7 +330,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
         </Box>
       </>;
     }
-    if (state.focusedLines.length) return <Transcript lines={state.focusedLines.slice(-height)} />;
+    if (state.focusedRows.length) return <Transcript rows={state.focusedRows.slice(-height)} />;
     if (selected?.running) return <Text color="cyan">● 正在处理，等待输出…</Text>;
     if (focus !== chief) return (
       <Box flexDirection="column" marginTop={height > 5 ? 1 : 0}>

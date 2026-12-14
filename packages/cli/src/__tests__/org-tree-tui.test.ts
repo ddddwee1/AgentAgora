@@ -6,7 +6,7 @@ import { ScriptedMockAdapter } from '@agora/adapters/testing';
 import { AgoraOrchestrator, SystemClock } from '@agora/core';
 import { AgoraDaemonClient, AgoraDaemonServer } from '@agora/daemon';
 import { parseAgoraConfig, type AgentPrincipal, type PersistentWorkspaceEvent } from '@agora/protocol';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { startOrgTreeTui, truncateToDisplayWidth } from '../tui/index.js';
 
 function makePrincipal(
@@ -145,6 +145,9 @@ describe('Phase 3 Org-Tree Ink TUI & Bounded Backpressure', () => {
     daemon.registerWorkspace(orch);
     await daemon.start();
 
+    // Headless upgrade checks may inherit TERM=dumb. This fixture models an interactive terminal.
+    vi.stubEnv('TERM', 'xterm-256color');
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     const { stdin, stdout, stderr } = makeFakeTtyStreams(110, 30);
     let renderedChunks = '';
     stdout.on('data', (chunk) => {

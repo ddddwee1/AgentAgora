@@ -8,6 +8,8 @@ import { auth } from './auth.mjs';
 const assets = {
   '/': ['index.html', 'text/html'],
   '/app.js': ['app.js', 'text/javascript'],
+  '/markdown.js': ['markdown.js', 'text/javascript'],
+  '/marked.js': [import.meta.resolve('marked'), 'text/javascript'],
   '/style.css': ['style.css', 'text/css'],
   '/mark.svg': ['mark.svg', 'image/svg+xml'],
 };
@@ -32,7 +34,7 @@ export function createRelay({ origin, config }) {
   const publicFiles = new Map(
     Object.entries(assets).map(([route, [name, type]]) => [
       route,
-      { type, body: readFileSync(new URL('public/' + name, import.meta.url)) },
+      { type, body: readFileSync(new URL(name, new URL('./public/', import.meta.url))) },
     ]),
   );
   const revoke = () => {

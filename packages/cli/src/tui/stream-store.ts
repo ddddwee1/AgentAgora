@@ -4,7 +4,14 @@ import type {
   TransientStreamDelta,
   WorkspaceSnapshot,
 } from '@agora/protocol';
-import { wrapRows } from './text-width.js';
+import { rowText, transcriptRows, type TranscriptRow } from './markdown.js';
+
+interface Fragment {
+  text: string;
+  // A missing separator starts a message. Internal storage cuts must not add Markdown line breaks.
+  join?: '' | '\n';
+  streaming: boolean;
+}
 
 export interface OrgTreeNode {
   readonly id: string;
@@ -57,6 +64,7 @@ export interface TuiViewState {
   readonly focusedIndex: number;
   readonly scrollOffset: number;
   readonly focusedLines: readonly string[];
+  readonly focusedRows: readonly TranscriptRow[];
   readonly totalFocusedLines: number;
   readonly pendingApprovals: readonly DockApprovalItem[];
   readonly pendingUserInputs: readonly DockUserInputItem[];
@@ -105,13 +113,13 @@ export class TuiStreamStore {
   private readonly lastFinal = new Map<string, { turnId: string; text: string }>();
 
   /** Bounded per-agent live line buffer (oldest lines evicted past `maxLinesPerSession`). */
-  private readonly sessionLines = new Map<string, string[]>();
+  private readonly sessionLines = new Map<string, Fragment[]>();
+  /** Only keep parsed blocks still present in the current member's viewport buffer. */
+  private layoutCache = new Map<string, TranscriptRow[]>();
   /** Bounded per-agent historical pages loaded via `workspace.events_page` (preserved while browsing history). */
   private readonly sessionHistoryLines = new Map<string, string[]>();
   /** Deduplication set of already-loaded historical `workspaceSeq` per agent. */
   private readonly loadedHistorySeqs = new Map<string, Set<number>>();
-  /** Partial in-progress line accumulator per agent for coalesced streaming deltas. */
-  private readonly partialLine = new Map<string, string>();
   /** Bounded transient delta queue flushed on 33ms timer. */
   private readonly pendingDeltas: TransientStreamDelta[] = [];
 
@@ -306,7 +314,8 @@ export class TuiStreamStore {
       return;
     }
     if (ev.eventType === 'channel.message' && String(p.fromActor).startsWith('user:')) {
-      this.note(String(p.toActor ?? 'agent:chief').replace(/^agent:/, ''), '› ' + String(p.body));
+      this.appendLines(String(p.toActor ?? 'agent:chief').replace(/^agent:/, ''), '› ' + String(p.body));
+      this.emitPriority();
       return;
     }
     if (ev.eventType === 'org.project_created') {
@@ -429,7 +438,7 @@ export class TuiStreamStore {
     if (ev.eventType === 'turn.message_final' || ev.eventType === 'turn.terminal') {
       const agentId = String(p.agentId ?? '');
       if (agentId) {
-        this.flushPartialLine(agentId);
+        this.flushTransientDeltas();
         const text = ev.eventType === 'turn.message_final' ? String(p.text ?? '') : String(p.finalText ?? '');
         const previous = this.lastFinal.get(agentId);
         const turnId = String(p.turnId ?? '');
@@ -528,7 +537,7 @@ export class TuiStreamStore {
         this.ensureNodeForAgent(agentId);
         treeChanged = true;
       }
-      this.appendDeltaText(agentId, chunks.join(''));
+      this.appendLines(agentId, chunks.join(''), true);
       if (agentId === focusedId) {
         focusedTouched = true;
       }
@@ -560,13 +569,14 @@ export class TuiStreamStore {
       if (seen.has(ev.workspaceSeq)) continue;
       const p = ev.payload;
       if (typeof p.agentId === 'string' && p.agentId !== agentId) continue;
+      if (ev.eventType === 'channel.message' && p.toActor !== 'agent:' + agentId) continue;
       seen.add(ev.workspaceSeq);
       const detail =
         typeof p.text === 'string' && p.text.length > 0
           ? p.text
           : typeof p.finalText === 'string' && p.finalText.length > 0
             ? p.finalText
-            : ev.eventType;
+            : typeof p.body === 'string' ? p.body : ev.eventType;
       const raw = `[HIST #${ev.workspaceSeq}] ${detail}`;
       histLines.push(raw.length > this.maxCharsPerLine ? raw.slice(0, this.maxCharsPerLine) : raw);
     }
@@ -601,19 +611,27 @@ export class TuiStreamStore {
   }
 
   note(agentId: string, text: string): void {
-    this.appendLines(agentId, text);
+    this.appendLines(agentId, '[NOTE] ' + text);
     this.emitPriority();
   }
 
+  private messages(agentId: string, limit: number): string[] {
+    const lines = this.sessionLines.get(agentId) ?? [];
+    const messages: string[] = [];
+    for (const part of lines.slice(-limit)) {
+      if (part.join === undefined || !messages.length) messages.push(part.text);
+      else messages[messages.length - 1] += part.join + part.text;
+    }
+    return messages;
+  }
+
   remoteLines(agentId: string): string[] {
-    const lines = (this.sessionLines.get(agentId) ?? []).slice(-160);
-    const partial = this.partialLine.get(agentId);
-    if (partial) lines.push(partial);
-    return lines;
+    return this.messages(agentId, 160);
   }
 
   setViewport(columns: number, rows: number): void {
     if (this.viewportWidth === columns && this.viewportHeight === rows) return;
+    if (columns !== this.viewportWidth) this.layoutCache.clear();
     this.viewportWidth = Math.max(1, columns);
     this.viewportHeight = Math.max(1, rows);
     this.emitPriority();
@@ -641,7 +659,7 @@ export class TuiStreamStore {
     this.scrollOffset = Math.min(this.scrollOffset, Math.max(0, combined.length - this.viewportHeight));
     const endIdx = Math.max(0, combined.length - this.scrollOffset);
     const startIdx = Math.max(0, endIdx - this.maxLinesPerSession);
-    const focusedLines = combined.slice(startIdx, endIdx);
+    const focusedRows = combined.slice(startIdx, endIdx);
 
     this.cachedViewState = {
       workspaceId: this.workspaceId,
@@ -655,7 +673,8 @@ export class TuiStreamStore {
       focusedAgentId,
       focusedIndex: this.focusedIndex,
       scrollOffset: this.scrollOffset,
-      focusedLines,
+      focusedLines: focusedRows.map(rowText),
+      focusedRows,
       totalFocusedLines: combined.length,
       pendingApprovals: [...this.pendingApprovals.values()],
       pendingUserInputs: [...this.pendingUserInputs.values()],
@@ -665,13 +684,18 @@ export class TuiStreamStore {
     return this.cachedViewState;
   }
 
-  private getCombinedLinesForAgent(agentId: string): string[] {
-    const hist = this.sessionHistoryLines.get(agentId) ?? [];
-    const live = this.sessionLines.get(agentId) ?? [];
-    const partial = this.partialLine.get(agentId) ?? '';
-    const out = [...hist, ...live];
-    if (partial) out.push(partial);
-    return this.viewportWidth ? out.flatMap(line => wrapRows(line, this.viewportWidth)) : out;
+  private getCombinedLinesForAgent(agentId: string): TranscriptRow[] {
+    const history = this.sessionHistoryLines.get(agentId) ?? [];
+    const live = this.messages(agentId, this.maxLinesPerSession);
+    const next = new Map<string, TranscriptRow[]>();
+    const rows = [...history, ...live].flatMap(message => {
+      const result = this.layoutCache.get(message) ?? next.get(message) ??
+        transcriptRows(message, this.viewportWidth || this.maxCharsPerLine);
+      next.set(message, result);
+      return result;
+    });
+    this.layoutCache = next;
+    return rows;
   }
 
   private upsertPrincipalRecord(principal: WorkspaceSnapshot['principals'][number]): void {
@@ -781,48 +805,32 @@ export class TuiStreamStore {
     }
   }
 
-  private appendDeltaText(agentId: string, chunk: string): void {
-    const combined = (this.partialLine.get(agentId) ?? '') + chunk;
-    const parts = combined.split('\n');
-    const tail = parts.pop() ?? '';
-    for (const line of parts) {
-      this.pushBoundedLine(agentId, line);
-    }
-    const split = Math.floor(Math.max(0, tail.length - 1) / this.maxCharsPerLine) * this.maxCharsPerLine;
-    if (split) this.pushBoundedLine(agentId, tail.slice(0, split));
-    this.partialLine.set(agentId, tail.slice(split));
-  }
-
-  private flushPartialLine(agentId: string): void {
-    const partial = this.partialLine.get(agentId);
-    if (partial) {
-      this.pushBoundedLine(agentId, partial);
-      this.partialLine.delete(agentId);
-    }
-  }
-
-  private appendLines(agentId: string, text: string): void {
-    for (const line of text.split('\n')) {
-      this.pushBoundedLine(agentId, line);
-    }
-  }
-
-  private pushBoundedLine(agentId: string, line: string): void {
-    let lines = this.sessionLines.get(agentId);
-    if (!lines) {
-      lines = [];
-      this.sessionLines.set(agentId, lines);
-    }
+  private appendLines(agentId: string, text: string, streaming = false): void {
+    const lines = this.sessionLines.get(agentId) ?? [];
     const limit = this.maxCharsPerLine;
-    for (let start = 0; start < Math.max(1, line.length); start += limit) {
-      const part = line.slice(start, start + limit);
-      lines.push(part);
-      if (this.scrollOffset && this.getFocusedAgentId() === agentId) {
-        this.scrollOffset += this.viewportWidth ? wrapRows(part, this.viewportWidth).length : 1;
-      }
+    const browsing = this.scrollOffset > 0 && this.getFocusedAgentId() === agentId;
+    const before = browsing && streaming ? this.getCombinedLinesForAgent(agentId).length : 0;
+    let join: Fragment['join'];
+    // Complete the last physical line of a streamed message without losing its block boundaries.
+    if (streaming && lines.at(-1)?.streaming) {
+      const tail = lines.pop()!;
+      text = tail.text + text;
+      join = tail.join;
     }
-    if (lines.length > this.maxLinesPerSession) {
-      lines.splice(0, lines.length - this.maxLinesPerSession);
+    for (const line of text.split('\n')) {
+      for (let start = 0; start < Math.max(1, line.length); start += limit) {
+        lines.push({ text: line.slice(start, start + limit), join, streaming });
+        join = '';
+      }
+      join = '\n';
+    }
+    if (lines.length > this.maxLinesPerSession) lines.splice(0, lines.length - this.maxLinesPerSession);
+    this.sessionLines.set(agentId, lines);
+    if (browsing) {
+      // An incoming delta may extend an existing row or close a fence without adding a row.
+      const added = streaming ? this.getCombinedLinesForAgent(agentId).length - before
+        : transcriptRows(text, this.viewportWidth || limit).length;
+      this.scrollOffset = Math.max(0, this.scrollOffset + added);
     }
   }
 }

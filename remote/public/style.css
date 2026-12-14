@@ -364,6 +364,12 @@ header {
   border-bottom: 1px solid var(--line);
   min-width: 0;
 }
+#controls {
+  display: contents;
+}
+#mobileOverview {
+  display: none;
+}
 header .brand {
   width: 208px;
 }
@@ -623,7 +629,8 @@ main {
   min-width: 0;
   min-height: 0;
   display: grid;
-  grid-template-rows: auto auto 1fr auto;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
   background: radial-gradient(ellipse at 62% -30%, #19223a88, transparent 68%);
 }
 #toolbar {
@@ -763,11 +770,10 @@ main {
 }
 .bubble {
   min-width: 0;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-size: 14px;
 }
-.bubble strong {
+.bubble > strong {
   display: block;
   font-weight: 600;
   color: #a4b4c9;
@@ -1211,30 +1217,113 @@ dialog pre {
     width: min(286px, 90vw);
     z-index: 4;
   }
+  #workspace:has(> header[hidden]) {
+    grid-template-rows: minmax(0, 1fr);
+  }
   #toolbar {
-    min-height: 70px;
+    min-height: calc(52px + env(safe-area-inset-top));
+    padding: env(safe-area-inset-top) 6px 0;
     gap: 6px;
-    flex-wrap: wrap;
-    padding: 12px;
+    background: var(--surface);
+  }
+  #menu, #details, #closeRight, #mobileOverview button {
+    min-width: 40px;
+    min-height: 40px;
+    padding: 6px;
   }
   #identity {
     flex: 1;
   }
-  #identity .avatar {
+  #identity .avatar, #identity small, #toolbar > .spacer {
     display: none;
   }
   #identity b {
     font-size: 14px;
   }
-  .tabs button {
-    padding: 4px 9px;
-    font-size: 12px;
-  }
   .tabs {
     gap: 1px;
+    padding: 2px;
   }
-  #details {
-    padding: 3px;
+  .tabs button {
+    padding: 5px clamp(7px, 2.4vw, 13px);
+    font-size: 13px;
+    min-height: 32px;
+  }
+  #right, #left {
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: max(18px, env(safe-area-inset-bottom));
+    overscroll-behavior: contain;
+  }
+  #mobileOverview {
+    display: grid;
+    gap: 12px;
+    margin-bottom: 16px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--line);
+  }
+  #mobileMember, #mobileOverview #controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  #mobileMember .stack > * {
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  #mobileOverview #controls {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  #mobileOverview .switcher {
+    width: 100%;
+    padding: 2px 8px;
+    margin-bottom: 6px;
+    background: var(--hi);
+    border-radius: 10px;
+  }
+  #mobileOverview .switcher select {
+    flex: 1;
+    height: 38px;
+    max-width: 100%;
+    font-size: 16px;
+  }
+  #mobileOverview #network {
+    order: -1;
+    width: 100%;
+    padding: 0;
+    margin: 0 0 6px;
+  }
+  #mobileOverview #connection {
+    display: inline;
+  }
+  #mobileOverview #upgrade {
+    order: 0;
+    margin-right: auto;
+  }
+  #mobileOverview .spacer {
+    display: none;
+  }
+  #mobileOverview #guide {
+    margin-left: auto;
+  }
+  .message {
+    padding: 10px 0;
+    gap: 8px;
+  }
+  .message .avatar {
+    width: 24px;
+    height: 24px;
+  }
+  .message .avatar svg {
+    width: 15px;
+  }
+  .mine .bubble {
+    max-width: 92%;
+    padding: 8px 12px;
+  }
+  main > div:has(> #request) {
+    max-height: 35dvh;
+    overflow-y: auto;
   }
   #content {
     padding: 10px 12px;
@@ -1291,28 +1380,6 @@ dialog pre {
   white-space: normal;
   overflow-wrap: anywhere;
   line-height: 1.4;
-}
-@media (max-width: 760px) {
-  #toolbar {
-    gap: 8px;
-  }
-  #identity {
-    flex-basis: 100%;
-  }
-  #identity .stack {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px 12px;
-  }
-  #identity .stack b {
-    max-width: 100%;
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-  #details {
-    margin-left: auto;
-  }
 }
 @media (max-width: 440px) {
   .hero .brand small {
@@ -1380,10 +1447,160 @@ dialog pre {
   accent-color: var(--mint);
 }
 @media (max-width: 760px) {
-  header:has(#upgrade:not([hidden])) .switcher select {
-    max-width: 32vw;
-  }
   #upgradeProgress {
     margin: 8px 10px 0;
   }
+}
+
+.literal {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 13px/1.65 var(--mono);
+}
+.markdown {
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+.markdown :is(p, ul, ol, blockquote, h1, h2, h3, h4, h5, h6, hr, .codeBlock, .tableScroll) {
+  margin: 0.75em 0;
+}
+.markdown :is(h1, h2, h3, h4, h5, h6) {
+  line-height: 1.4;
+  margin-top: 1.2em;
+  font-size: 1.06em;
+}
+.markdown h1 {
+  font-size: 1.45em;
+}
+.markdown h2 {
+  font-size: 1.25em;
+}
+.markdown h3 {
+  font-size: 1.12em;
+}
+.markdown :is(p, strong) {
+  color: inherit;
+  font-size: inherit;
+  white-space: normal;
+}
+.markdown strong {
+  font-weight: 700;
+}
+.markdown a {
+  color: var(--mint);
+  text-decoration-color: #65e2cd77;
+  text-underline-offset: 3px;
+}
+.markdown a:hover {
+  text-decoration-color: currentColor;
+}
+.markdown :is(ul, ol) {
+  padding-left: 1.6em;
+}
+.markdown li + li {
+  margin-top: 0.22em;
+}
+.markdown li :is(ul, ol, p) {
+  margin: 0.25em 0;
+}
+.markdown li::marker, .markdown .done {
+  color: var(--mint);
+}
+.markdown .checkItem {
+  list-style: none;
+}
+.markdown .check {
+  margin-left: -1.35em;
+  display: inline-block;
+  width: 1.35em;
+}
+.markdown blockquote {
+  padding-left: 1em;
+  border-left: 3px solid #6c78ac;
+  color: #b2c1da;
+}
+.markdown hr {
+  border: 0;
+  border-top: 1px solid #344157;
+}
+.markdown > :first-child {
+  margin-top: 0;
+}
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+.codeBlock, .tableScroll {
+  border: 1px solid #2b364a;
+  border-radius: 12px;
+  background: #0a101b;
+  overflow: hidden;
+}
+.codeHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px 0 14px;
+  color: #a9b8ce;
+  background: #182130;
+  font: 12px var(--mono);
+}
+.codeHead span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.codeHead button {
+  font: 12px system-ui;
+  flex: none;
+  color: var(--mint);
+}
+.markdown pre {
+  margin: 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  white-space: pre;
+  tab-size: 2;
+}
+.markdown pre code {
+  padding: 0;
+  color: #d6e2f4;
+  background: transparent;
+  font: 13px/1.65 var(--mono);
+}
+.tableScroll {
+  overflow-x: auto;
+}
+.markdown table {
+  width: 100%;
+  text-align: left;
+  border-spacing: 0;
+  font-size: 13px;
+}
+.markdown :is(td, th) {
+  padding: 8px 12px;
+  min-width: 5em;
+  overflow-wrap: normal;
+  word-break: normal;
+  border-bottom: 1px solid var(--line);
+}
+.markdown tbody tr:last-child td {
+  border: 0;
+}
+.markdown th {
+  background: #1c283b;
+  color: #dae6fa;
+  white-space: nowrap;
+}
+.markdown tr:nth-child(even) {
+  background: #101824;
+}
+.markdown .right {
+  text-align: right;
+}
+.markdown .center {
+  text-align: center;
+}
+.historyItem {
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
 }

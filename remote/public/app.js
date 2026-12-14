@@ -1,4 +1,7 @@
-'use strict';
+import { lexer } from './marked.js';
+import { createMarkdown } from './markdown.js';
+
+const markdown = createMarkdown(lexer, el);
 const $ = (id) => document.getElementById(id);
 const icons = {
   eye: 'M2 12 Q12 -4 22 12 Q12 28 2 12Z M15 12a3 3 0 1 0-6 0 3 3 0 1 0 6 0',
@@ -281,6 +284,7 @@ function reset() {
     'summary',
     'recent',
     'identity',
+    'mobileMember',
     'context',
     'request',
     'pending',
@@ -294,6 +298,7 @@ function reset() {
   $('notice').textContent = '';
   $('layout').hidden = true;
   $('waiting').hidden = false;
+  layoutControls();
 }
 function net(text, offline) {
   $('connection').textContent = text;
@@ -351,6 +356,7 @@ function connect() {
       renderUpgrade();
       $('layout').hidden = false;
       $('waiting').hidden = true;
+      layoutControls();
       render();
     }
     if (msg.type === 'result') {
@@ -364,7 +370,10 @@ function connect() {
       older = b.before;
       modal(
         '历史记录 · ' + name(agent),
-        el('pre', '', b.entries.join('\n\n') || '这一页没有该成员的对话'),
+        ...(b.entries.length ? b.entries.map((entry) => {
+          const seq = entry.match(/^#\d+  /)?.[0] || '';
+          return div('historyItem', el('small', 'muted', seq.trim()), markdown(entry.slice(seq.length)));
+        }) : [el('p', '', '这一页没有该成员的对话')]),
         older ? button('更早记录', historyPage, 'secondary', 'clock') : el('p', '', '已经到达开头'),
       );
     }
@@ -455,13 +464,43 @@ function confirmAction(title, description, callback, label = '确认执行') {
     ),
   );
 }
+const mobile = matchMedia('(max-width:760px)');
+const overlay = matchMedia('(max-width:1100px)');
+function panelState() {
+  const list = $('layout').classList;
+  $('menu').setAttribute('aria-expanded', String(list.contains('showLeft')));
+  $('details').setAttribute('aria-expanded', String(
+    overlay.matches ? list.contains('showRight') : !list.contains('hideRight'),
+  ));
+}
 function closePanels() {
   $('layout').classList.remove('showRight', 'showLeft');
+  panelState();
 }
+function layoutControls() {
+  const compact = mobile.matches && !$('layout').hidden;
+  const header = document.querySelector('#workspace > header');
+  const target = compact ? $('mobileOverview') : header;
+  if ($('controls').parentElement !== target) target.append($('controls'));
+  header.hidden = compact;
+  panelState();
+}
+for (const media of [mobile, overlay]) media.addEventListener('change', () => {
+  closePanels();
+  layoutControls();
+});
 $('mask').onclick = closePanels;
-$('menu').onclick = () => $('layout').classList.toggle('showLeft');
+$('menu').onclick = () => {
+  $('layout').classList.toggle('showLeft');
+  panelState();
+};
 function toggleRight() {
-  $('layout').classList.toggle(matchMedia('(max-width:1100px)').matches ? 'showRight' : 'hideRight');
+  const opened = $('layout').classList.toggle(overlay.matches ? 'showRight' : 'hideRight');
+  panelState();
+  if (overlay.matches) {
+    if (opened) $('right').scrollTop = 0;
+    $(opened ? 'closeRight' : 'details').focus();
+  }
 }
 $('details').onclick = $('closeRight').onclick = toggleRight;
 $('query').oninput = () => renderRoster();
@@ -807,9 +846,15 @@ function chat(n) {
     ];
   }
   const rows = [];
-  let block;
+  let block, parts = [];
+  function flush() {
+    if (block) block.append(markdown(parts.join('\n')));
+    block = null;
+    parts = [];
+  }
   for (const line of state.lines) {
     if (line.startsWith('── turn.')) {
+      flush();
       const end = line.match(/turn\.(\w+)/)?.[1];
       rows.push(
         div(
@@ -818,20 +863,26 @@ function chat(n) {
             '处理结束',
         ),
       );
-      block = null;
       continue;
     }
     if (line.startsWith('› ')) {
-      rows.push(div('message mine', div('bubble', line.replace(/^› (\[human_override\] )?/, ''))));
-      block = null;
+      flush();
+      rows.push(div('message mine', div('bubble', markdown(line.replace(/^› (\[human_override\] )?/, '')))));
+      continue;
+    }
+    if (line.startsWith('[NOTE] ')) {
+      flush();
+      rows.push(div('message', div('literal', line.slice(7))));
       continue;
     }
     if (!block || line.startsWith('[FINAL')) {
+      flush();
       block = div('bubble', el('strong', '', name(agent)));
       rows.push(div('message', avatar(n), block));
     }
-    block.append(line.replace(/^\[FINAL[^\]]*\] /, '') + '\n');
+    parts.push(line.replace(/^\[FINAL[^\]]*\] /, ''));
   }
+  flush();
   if (n.running) rows.push(div('event good', '正在处理…'));
   return rows;
 }
@@ -905,6 +956,7 @@ function render() {
       div('stack', el('b', '', name(agent)), el('small', '', modelLabel(m))),
     );
     $('identity').title = modelLabel(m);
+    $('mobileMember').replaceChildren(avatar(n), div('stack', el('b', '', name(agent)), el('small', '', modelLabel(m))));
     oldIdentity = identity;
   }
   for (const t of document.querySelectorAll('[data-tab]')) t.classList.toggle('active', t.dataset.tab === tab);
@@ -1123,7 +1175,7 @@ $('guide').onclick = () =>
     el(
       'p',
       '',
-      '\n顶部切换在线会话，左侧切换成员。对话和执行目标交给 Chief，给特定成员补充指令请使用「发消息」。',
+      '\n在顶部切换在线会话，手机上点右上角的概览切换会话。左侧切换成员。对话和执行目标交给 Chief，给特定成员补充指令请使用「发消息」。',
     ),
     el('p', '', '\nEnter 发送，Shift + Enter 换行。模型和审批操作会直接影响本地任务。使用结束后请退出登录。'),
   );

@@ -83,6 +83,57 @@ describe('terminal pointer and keyboard', () => {
     ]);
   });
 
+  it('renders Markdown in Ink and sends the original logical messages to Remote', async () => {
+    const t = await terminal();
+    const body = '## 计划\n\n- **第一步**\n- 第二步';
+    await t.event('channel.message', { fromActor: 'user:local', toActor: 'agent:chief', body });
+    const source = '## 回复\n\n~~~text\n› literal\n[FINAL] marker\n~~~\n\n**完成**';
+    await t.event('turn.message_final', { agentId: 'chief', turnId: 'demo', text: source });
+    const screen = t.frame().join('\n');
+    expect(screen).toContain('▌ 计划');
+    expect(screen).toContain('• 第一步');
+    expect(screen).toContain('▌ 回复');
+    expect(screen).toContain('│ › literal');
+    expect(screen).toContain('│ [FINAL] marker');
+    expect(screen).not.toContain('**完成**');
+    expect(t.store.remoteLines('chief')).toEqual(['› ' + body, '[FINAL] ' + source]);
+  });
+
+  it('reassembles split fences, tracks rendered rows through scroll and reflows on resize', async () => {
+    const t = await terminal();
+    const store = new TuiStreamStore(t.snapshot, { maxCharsPerLine: 18 });
+    const push = (delta: string) => {
+      store.ingestTransientDelta({
+        daemonEpoch: 1, workspaceId: 'demo', hostSessionId: 'demo:chief', turnId: 'turn',
+        deltaType: 'message.delta', delta, timestamp: Date.now(),
+      });
+      store.flushTransientDeltas();
+    };
+    store.setViewport(20, 3);
+    const prefix = '## 标题\n\n~~~ts\n  **literal** very long line with no Markdown breaks';
+    push(prefix.slice(0, 9));
+    push(prefix.slice(9));
+    expect(store.remoteLines('chief')).toEqual([prefix]);
+    expect(store.getViewState().focusedLines.join('')).toContain('│   **literal**');
+    push('\n~~~\n\n**final**');
+    store.scrollViewport(2);
+    const before = store.getViewState().focusedLines.slice(-3);
+    push('!');
+    expect(store.getViewState().focusedLines.slice(-3)).toEqual(before);
+    push('\nmore');
+    expect(store.getViewState().focusedLines.slice(-3)).toEqual(before);
+    store.setViewport(12, 5);
+    store.scrollViewport(-Infinity);
+    expect(store.getViewState().focusedLines.every(line => displayWidth(line) <= 12)).toBe(true);
+    expect(store.getViewState().focusedLines.slice(-2)).toEqual(['final!', 'more']);
+    store.prependHistoryEvents('chief', [{
+      workspaceSeq: 1, eventType: 'turn.message_final', workspaceId: 'demo', daemonEpoch: 1,
+      createdAt: 1, payload: { agentId: 'chief', text: '## 记录' },
+    }]);
+    expect(store.getViewState().focusedLines).toContain('▌ 记录');
+    expect(store.remoteLines('chief')).toHaveLength(1);
+  });
+
   it('uses actual layout positions, scrolls each pane independently and recalculates after resize', async () => {
     const t = await terminal();
     expect(t.raw).toContain('\x1b[?1006h');

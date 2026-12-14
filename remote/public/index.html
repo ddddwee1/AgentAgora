@@ -7,7 +7,7 @@
     <title>Agora · Remote</title>
     <link rel="icon" href="/mark.svg" />
     <link rel="stylesheet" href="/style.css" />
-    <script defer src="/app.js"></script>
+    <script type="module" src="/app.js"></script>
   </head>
   <body>
     <section id="entry" hidden>
@@ -47,17 +47,18 @@
     </section>
     <div id="workspace" hidden>
       <header>
-        <button id="menu" data-icon="menu" aria-label="成员列表"></button>
         <div class="brand"><img src="/mark.svg" alt="" />Agora <small>REMOTE</small></div>
-        <div class="switcher">
-          <i data-icon="layers"></i
-          ><select id="sessions" aria-label="选择会话"></select>
+        <div id="controls">
+          <div class="switcher">
+            <i data-icon="layers"></i
+            ><select id="sessions" aria-label="选择会话"></select>
+          </div>
+          <span class="spacer"></span>
+          <button id="upgrade" hidden>测试并升级</button>
+          <div id="network"><span class="dot"></span><span id="connection">连接中</span></div>
+          <button id="guide" title="使用帮助" aria-label="使用帮助" data-icon="help"></button>
+          <button id="logout" aria-label="退出登录" title="退出登录" data-icon="logout"></button>
         </div>
-        <span class="spacer"></span>
-        <button id="upgrade" hidden>测试并升级</button>
-        <div id="network"><span class="dot"></span><span id="connection">连接中</span></div>
-        <button id="guide" title="使用帮助" aria-label="使用帮助" data-icon="help"></button>
-        <button id="logout" aria-label="退出登录" title="退出登录" data-icon="logout"></button>
       </header>
       <div id="waiting" hidden>
         <div class="radar"><img src="/mark.svg" alt="" /></div>
@@ -84,13 +85,14 @@
         </aside>
         <main>
           <div id="toolbar">
+            <button id="menu" data-icon="menu" aria-label="成员列表" aria-controls="left" aria-expanded="false"></button>
             <div id="identity"></div>
             <span class="spacer"></span>
             <div class="tabs" role="group" aria-label="工作区视图">
               <button data-tab="chat">对话</button><button data-tab="tasks">任务</button
               ><button data-tab="models">模型</button>
             </div>
-            <button id="details" title="工作区概览" data-icon="panel" aria-label="工作区概览"></button>
+            <button id="details" aria-controls="right" title="工作区概览" data-icon="panel" aria-label="工作区概览"></button>
           </div>
           <div>
             <div id="upgradeProgress" role="status" hidden></div>
@@ -134,6 +136,9 @@
           <div class="sectionTitle">
             工作区概览<span class="spacer"></span
             ><button id="closeRight" aria-label="隐藏概览" data-icon="close"></button>
+          </div>
+          <div id="mobileOverview">
+            <div id="mobileMember"></div>
           </div>
           <div id="summary"></div>
           <div class="sectionTitle">快捷操作</div>

@@ -23,6 +23,7 @@
     "@agora/daemon": "workspace:*",
     "@agora/protocol": "workspace:*",
     "ink": "^8.0.0",
+    "marked": "18.4.1",
     "react": "^19.3.1"
   },
   "devDependencies": {
