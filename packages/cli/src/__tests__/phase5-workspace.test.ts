@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
 import { type AgoraOrchestrator, ManualClock, openWorkspace } from '@agora/core';
-import { AgoraDaemonServer } from '@agora/daemon';
+import { AgoraDaemonClient, AgoraDaemonServer } from '@agora/daemon';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
 import { runCli } from '../commands.js';
 
@@ -60,10 +60,10 @@ projects:
     }
   };
   turns.mockImplementation(complete);
-  async function start() {
+  async function start(upgradeId?: string) {
     org = openWorkspace({ workspaceId, dbPath: join(root, 'state.sqlite'), rootDir: root, configFile: blank ? undefined : configFile,
       providers: { 'codex-app-server': mock, 'agy-acp': mock }, clock });
-    daemon = new AgoraDaemonServer({ socketPath, enableRoleMcp: false });
+    daemon = new AgoraDaemonServer({ socketPath, enableRoleMcp: false, upgradeId, onStop: () => {} });
     daemon.registerWorkspace(org);
     await daemon.start();
   }
@@ -88,7 +88,11 @@ projects:
       finalText: text, timestamp: clock.now() });
   });
   return { cli, repo, socketPath, configFile, propose, get org() { return org; }, open, turns, handoff,
-    async restart() { await stop(); if (!blank) writeFileSync(configFile, 'invalid: ['); await start(); } };
+    async rpc(method: string, params: Record<string, unknown>) {
+      const client = new AgoraDaemonClient(socketPath);
+      try { return await client.request(method, params); } finally { client.close(); }
+    },
+    async restart(upgradeId?: string) { await stop(); if (!blank) writeFileSync(configFile, 'invalid: ['); await start(upgradeId); } };
 }
 
 const teamPlan = JSON.stringify({
@@ -444,4 +448,40 @@ it('keeps explicit member and project choices over role presets across restarts'
     expect.objectContaining({ agentId: 'p/pm', model: 'lead', effort: 'high' }),
     expect.objectContaining({ agentId: 'p/named', model: 'specialist', effort: 'max' }),
   ]));
+});
+
+it('finishes the current turn, restores its active wave once and leaves unrelated work untouched', async () => {
+  const a = await setup();
+  const manual = a.org.store.createWave({ goal: 'not started', budget: a.org.config.runtime.waveBudget });
+  a.org.store.createTask({ waveId: manual.waveId, projectId: 'p', assignee: 'p/pm',
+    acceptor: 'chief', title: 'unrelated', acceptanceCriteria: 'untouched' });
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  a.turns.mockImplementationOnce(async () => {
+    await gate;
+    a.handoff('p/pm', { action: 'submit_artifact', kind: 'report', versionRef: 'before-upgrade', checksPassed: true });
+  });
+  const running = a.cli('run', 'work in progress', '--project', 'p');
+  await vi.waitFor(() => expect(a.turns).toHaveBeenCalledTimes(1));
+  const id = 'transaction-1';
+  try {
+    expect(await a.rpc('daemon.upgrade', { action: 'drain', id })).toMatchObject({ ready: false });
+    await expect(a.rpc('daemon.stop', {upgradeId: id})).rejects.toThrow();
+    expect((await a.cli('run', 'do not start')).code).toBe(1);
+  } finally { finish(); }
+  const result = await running;
+  const waveId = result.data.waveId;
+  expect(a.turns).toHaveBeenCalledTimes(1);
+  expect(a.org.store.listTasks({ waveId })[0]?.status).toBe('awaiting_review');
+  expect(await a.rpc('daemon.upgrade', { action: 'drain', id })).toMatchObject({ ready: true });
+  await a.rpc('daemon.stop', { upgradeId: id });
+  await a.restart(id);
+  expect((await a.cli('run', '--wave', waveId)).code).toBe(1);
+  await expect(a.rpc('daemon.upgrade', { action: 'activate', id:'wrong' })).rejects.toThrow();
+  expect(await a.rpc('daemon.upgrade', { action:'activate', id })).toEqual({ resumed: 1 });
+  await vi.waitFor(() => expect(a.org.store.getWave(waveId)?.status).toBe('succeeded'));
+  expect(a.turns).toHaveBeenCalledTimes(2);
+  expect(a.org.store.listTasks({ waveId: manual.waveId })[0]?.status).toBe('ready');
+  expect(a.org.store.listAttempts(a.org.store.listTasks({ waveId })[0]!.taskId)).toHaveLength(1);
+  await expect(a.rpc('daemon.upgrade', {action:'activate', id})).rejects.toThrow();
 });

@@ -49,8 +49,11 @@ export class AgoraDaemonClient {
       sock.once('error', reject);
       sock.once('connect', () => {
         sock.off('error', reject);
+        // A controlled daemon replacement may reset an idle attach socket.
+        sock.on('error', () => sock.destroy());
         this.socket = sock;
         this.rl = createInterface({ input: sock, crlfDelay: Infinity });
+        this.rl.on('error', () => sock.destroy());
         this.rl.on('line', (line) => this.handleLine(line));
         sock.on('close', () => {
           for (const p of this.pending.values()) {

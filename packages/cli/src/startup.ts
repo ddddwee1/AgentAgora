@@ -1,14 +1,14 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readFileSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { homePath, readProgress, switching } from './upgrade/state.js';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
 import { AgoraDaemonClient } from '@agora/daemon';
 
 export function agoraHome() {
-  return resolve(process.env.AGORA_HOME ?? join(homedir(), '.agora'));
+  return homePath();
 }
 
 export function defaultWorkspace(cwd: string) {
@@ -17,7 +17,7 @@ export function defaultWorkspace(cwd: string) {
   return label + '-' + createHash('sha256').update(root).digest('hex').slice(0, 10);
 }
 
-function daemonOwner() {
+export function daemonOwner() {
   try { return readFileSync(join(agoraHome(), 'daemon.pid'), 'utf8'); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -26,9 +26,9 @@ function daemonOwner() {
 }
 
 /** The socket closes before native session teardown. Wait for the owning process to release its workspace. */
-export async function stopLocalDaemon(client: AgoraDaemonClient) {
+export async function stopLocalDaemon(client: AgoraDaemonClient, upgradeId?: string) {
   const owner = daemonOwner();
-  await client.request('daemon.stop');
+  await client.request('daemon.stop', { upgradeId });
   if (owner) {
     const deadline = Date.now() + 30_000;
     while (daemonOwner() === owner) {
@@ -39,7 +39,7 @@ export async function stopLocalDaemon(client: AgoraDaemonClient) {
   return { stopped: true };
 }
 
-export async function startLocalDaemon(socketPath: string) {
+export async function startLocalDaemon(socketPath: string, stage?: { id: string; root: string }) {
   const probe = new AgoraDaemonClient(socketPath);
   try {
     await probe.connect();
@@ -47,20 +47,30 @@ export async function startLocalDaemon(socketPath: string) {
   } catch (error) {
     if (!['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
   } finally { probe.close(); }
+  if (!stage && switching(readProgress())) throw new Error('正在切换版本，请稍后重试');
   const home = agoraHome();
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const log = join(home, 'daemon.log');
   const fd = openSync(log, 'a', 0o600);
   try {
-    const child = spawn(process.execPath, [fileURLToPath(new URL('./local-daemon.js', import.meta.url)), home], {
+    const entry = stage ? join(stage.root, 'dist/local-daemon.js') : fileURLToPath(new URL('./local-daemon.js', import.meta.url));
+    const child = spawn(process.execPath, [entry, home, ...(stage ? [stage.id] : [])], {
       cwd: home, detached: true, stdio: ['ignore', fd, fd],
     });
+    let failure: Error | undefined;
+    child.once('error', error => { failure = error; });
     child.unref();
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < (stage ? 300 : 100); i++) {
       await wait(50);
       const test = new AgoraDaemonClient(socketPath);
-      try { await test.connect(); return; } catch { if (child.exitCode) break; } finally { test.close(); }
+      try { await test.connect(); return; } catch { if (failure || child.exitCode !== null || child.signalCode) break; } finally { test.close(); }
     }
-    throw new Error('Daemon did not start. Check ' + log);
+    if (stage && child.exitCode === null && !failure) {
+      child.kill('SIGTERM');
+      // No turns can be admitted by an unverified candidate.
+      for (let i = 0; i < 50 && child.exitCode === null && !child.signalCode; i++) await wait(50);
+      if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL');
+    }
+    throw failure ?? new Error('Daemon did not start. Check ' + log);
   } finally { closeSync(fd); }
 }

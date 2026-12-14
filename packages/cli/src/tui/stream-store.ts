@@ -291,6 +291,12 @@ export class TuiStreamStore {
       this.scheduler = p.scheduler as PoolStatusSnapshot;
     }
 
+    if (ev.eventType.startsWith('upgrade.')) {
+      const info = ev.eventType === 'upgrade.resuming' ? '升级后继续执行' :
+        ev.eventType === 'upgrade.settled' ? '续跑结果 · ' + String(p.status) : '续跑失败 · ' + String(p.message);
+      this.note('chief', info + ' · ' + String(p.waveId));
+      return;
+    }
     if (ev.eventType === 'model.selection_required' || ev.eventType === 'model.changed') {
       const summary = p.message ?? (String(p.from) + ' → ' + String(p.to) + ' · ' + String(p.reason));
       this.note(String(p.agentId), String(summary));

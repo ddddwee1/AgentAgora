@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { Box, Text, useApp, useInput, usePaste, useWindowSize } from 'ink';
+import { inProgress, type Handoff } from '../upgrade/state.js';
 import { remoteLabels, type RemoteSession } from './remote.js';
 import { taskLabels } from './results.js';
 import type { OrgTreeNode, TuiStreamStore, TuiViewState } from './stream-store.js';
@@ -11,6 +12,7 @@ export interface OrgTreeAppProps {
   readonly store: TuiStreamStore;
   readonly mouse?: boolean;
   readonly remote?: RemoteSession;
+  readonly ui?: Partial<Handoff>;
   readonly refreshModels?: () => void;
   readonly onLine?: (text: string, focused: string | null) => Promise<boolean | void>;
   readonly onDecideApproval?: (approvalId: string, decision: 'allow_once' | 'allow_session' | 'deny') => void;
@@ -33,6 +35,7 @@ const helpRows = [
   '编辑时可点击定位，用 ← →、Home、End 移动光标。',
   'Enter  发送       Ctrl+U  清空       Esc  取消编辑',
   'v  切换鼠标接管。关闭后可用终端原生方式复制。',
+  '自开发模式  /upgrade  测试当前源码并重启',
   'R  打开远程分享面板      p  编辑引擎与角色预设',
   'q  退出界面并断开分享，后台任务继续运行。',
 ];
@@ -96,12 +99,20 @@ function Transcript({ lines }: { lines: readonly string[] }) {
 }
 
 export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
-  store, mouse = false, remote, refreshModels, onLine, onDecideApproval, onLoadHistoryPage, onRenderCommit, onExit,
+  store, mouse = false, remote, ui, refreshModels, onLine, onDecideApproval, onLoadHistoryPage, onRenderCommit, onExit,
 }) => {
   const { exit } = useApp();
   const { columns: cols, rows } = useWindowSize();
   const state = useSyncExternalStore(cb => store.subscribe(cb), () => store.getViewState());
-  const [enabled, setEnabled] = useState(mouse);
+  const [enabled, setEnabled] = useState(mouse && ui?.mouse !== false);
+  const progress = useSyncExternalStore(remote?.subscribe ?? (() => () => {}), remote?.progressSnapshot ?? (() => undefined));
+  const [dismissed, setDismissed] = useState('');
+  useEffect(() => {
+    if (!progress || inProgress(progress)) return;
+    const timeout = setTimeout(() => setDismissed(progress.id), 15000);
+    return () => clearTimeout(timeout);
+  }, [progress]);
+  const upgradeNotice = progress && progress.id !== dismissed ? progress : undefined;
   const remoteStatus = useSyncExternalStore(remote?.subscribe ?? (() => () => {}), remote?.snapshot ?? (() => 'off' as const));
   const sharing = ['online', 'connecting', 'retrying'].includes(remoteStatus);
   const [panel, setPanel] = useState<Panel>('chat');
@@ -194,8 +205,11 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       setNotice('操作未完成，请查看输出');
     });
   };
-  const editor = useComposer(submit, chief, focus, question?.inputId);
+  const editor = useComposer(submit, chief, focus, question?.inputId, ui?.draft);
   const { draft } = editor;
+  useLayoutEffect(() => {
+    if (ui) { ui.draft = draft ?? undefined; ui.mouse = enabled; }
+  }, [ui, draft, enabled]);
   const begin = (intent: Intent, initial?: string) => {
     if (!onLine) return;
     setNotice('');
@@ -274,6 +288,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
           {button(sharing ? 'R 关闭分享' : 'R 开启分享', toggleRemote, {
             confirmId: 'remote-' + sharing, tone: sharing ? 'red' : 'green',
           })}
+          {remote?.canUpgrade && !inProgress(progress) && button('测试并升级', () => begin('command', '/upgrade'))}
         </Box>}
         {task && <Box height={1} columnGap={1}>
           {button('查看执行人', () => select(task.assignee))}
@@ -367,14 +382,18 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     <Box flexDirection="column" width={cols} height={rows}>
       <Box height={1} columnGap={1}>
         <Text backgroundColor="cyan" color="black" bold> AGORA </Text>
-        <Box flexGrow={1}><Text bold wrap="truncate-end">{workspace}</Text></Box>
+        <Box flexGrow={1}><Text bold wrap="truncate-end">{!tall && upgradeNotice ? upgradeNotice.message : workspace}</Text></Box>
         {remote && button((small ? 'R ' : 'R Remote ') + remoteLabels[remoteStatus], () => open('remote'),
           { tone: remoteStatus === 'online' ? 'green' : remoteStatus === 'off' ? 'cyan' : 'yellow' })}
         {mouse && button(small ? 'v' : enabled ? 'v 鼠标开' : 'v 鼠标关', toggleMouse, { tone: enabled ? 'green' : 'gray' })}
         {button(small ? '?' : '? 帮助', toggleHelp, { selected: panel === 'help' })}
         {button(small ? 'q' : 'q 退出', quit, { tone: 'gray', confirmId: 'quit' })}
       </Box>
-      {tall && <Box height={1} paddingX={1}>
+      {tall && upgradeNotice && <Box height={1} paddingX={1}>
+        <Text bold color={upgradeNotice.phase === 'failed' ? 'yellow' : 'cyan'}>{fit(
+          '升级 · ' + upgradeNotice.message, cols - 2)}</Text>
+      </Box>}
+      {tall && !upgradeNotice && <Box height={1} paddingX={1}>
         <Text color={busy ? 'green' : 'gray'}>{busy ? '● 运行中' : '○ 就绪'}  </Text>
         <Text wrap="truncate-end">{fit('Chief ' + pool('chief') + ' · PM ' + pool('pm') + ' · 执行 ' + pool('worker') +
           '    等依赖 ' + scheduler.waitingDependency + ' · 待审批 ' + scheduler.pendingApprovals +

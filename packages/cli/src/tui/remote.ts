@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import { launchUpgrade } from '../upgrade/control.js';
+import { inProgress, switching, versionOf, type UpgradeProgress } from '../upgrade/state.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AgoraDaemonClient } from '@agora/daemon';
@@ -20,6 +23,7 @@ type Action = {
   before?: number;
   approvalId?: string;
   decision?: string;
+  upgradeAfter?: boolean;
 };
 type View = { agent: string; previous?: string };
 type Execute = (args: string[], agent: string) => Promise<boolean>;
@@ -97,6 +101,28 @@ export function remoteArgs(input: unknown): string[] {
 /** Owned by exactly one foreground TUI. No credential read, networking or retry before enable(). */
 export class RemoteSession {
   private status: RemoteStatus = 'off';
+  private readonly version = versionOf();
+  private share?: string;
+  private progress?: UpgradeProgress;
+  get canUpgrade() {
+    return !!this.source;
+  }
+  progressSnapshot = () => this.progress;
+  setProgress(progress: UpgradeProgress) {
+    this.progress = progress;
+    for (const listener of this.listeners) listener();
+    this.publish();
+  }
+  async upgrade() {
+    if (!this.source) throw new Error('请在本机用 agora --self-dev 开启源码升级');
+    if (inProgress(this.progress)) throw new Error('已有升级在运行');
+    await launchUpgrade({ source: this.source });
+  }
+  handoff() {
+    if (!['online', 'retrying', 'connecting'].includes(this.status)) return;
+    if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify({ type: 'restarting' }));
+    return this.share;
+  }
   private socket?: WebSocket;
   private timer?: ReturnType<typeof setTimeout>;
   private stream?: ReturnType<typeof setInterval>;
@@ -110,6 +136,7 @@ export class RemoteSession {
     private readonly client: AgoraDaemonClient,
     private readonly execute: Execute,
     private readonly url = process.env.AGORA_REMOTE_URL || 'wss://agora.ddwe.net/agent',
+    private readonly source?: string,
   ) {}
 
   get endpoint() {
@@ -139,12 +166,14 @@ export class RemoteSession {
     if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
   }
   disable() {
+    this.share = undefined;
     this.clear();
     this.attempts = 0;
     this.update('off');
   }
-  enable() {
+  enable(resume?: string) {
     if (this.socket) return;
+    this.share ??= resume ?? randomUUID();
     clearTimeout(this.timer);
     let key: string;
     try {
@@ -180,7 +209,14 @@ export class RemoteSession {
     this.timer = setTimeout(disconnected, 12000);
     ws.onopen = () => {
       if (this.socket === ws)
-        ws.send(JSON.stringify({ type: 'pair', workspace: this.store.getViewState().workspaceId, key }));
+        ws.send(
+          JSON.stringify({
+            type: 'pair',
+            workspace: this.store.getViewState().workspaceId,
+            share: this.share,
+            key,
+          }),
+        );
     };
     ws.onmessage = (event) => {
       if (ws !== this.socket || typeof event.data !== 'string' || event.data.length > 65536) return;
@@ -223,6 +259,9 @@ export class RemoteSession {
     for (const [viewer, view] of this.viewers) {
       if (!orgNodes.some((n) => n.agentId === view.agent)) view.agent = orgNodes[0]?.agentId ?? 'chief';
       const body = {
+        version: this.version,
+        canUpgrade: this.canUpgrade,
+        upgrade: this.progress,
         lastSeq,
         scheduler,
         models,
@@ -257,6 +296,7 @@ export class RemoteSession {
     this.seen.add(id);
     this.pending++;
     try {
+      if (switching(this.progress)) throw new Error('正在切换版本，请稍后重试');
       if (this.pending > 16) throw new Error('请等待其他操作完成');
       if (type === 'history') {
         const upToSeq = Math.max(0, Math.min(state.lastSeq, Number(body.before) || state.lastSeq));
@@ -273,6 +313,7 @@ export class RemoteSession {
         return;
       }
       let ok = true;
+      let upgrading = false;
       if (approvalId) {
         if (
           !state.pendingApprovals.some((a) => a.approvalId === approvalId) ||
@@ -283,9 +324,25 @@ export class RemoteSession {
         await this.client.decideApproval({ workspaceId, approvalId, decision });
       } else {
         const target = state.orgNodes.find((n) => n.agentId === body.agent)?.agentId ?? view.agent;
-        ok = await this.execute(remoteArgs(body.args), target);
+        if (Array.isArray(body.args) && body.args.length === 1 && body.args[0] === 'upgrade') {
+          await this.upgrade();
+          upgrading = true;
+        } else {
+          const args = remoteArgs(body.args);
+          if (body.upgradeAfter && (!this.canUpgrade || args[0] !== 'run')) throw new Error('未开启交付后升级');
+          const originalShare = this.share;
+          ok = await this.execute(args, target);
+          if (ok && body.upgradeAfter && originalShare && originalShare === this.share) {
+            await this.upgrade();
+            upgrading = true;
+          }
+        }
       }
-      this.reply(ws, viewer, 'result', { id, ok, message: ok ? '已完成' : '请查看会话中的提示' });
+      this.reply(ws, viewer, 'result', {
+        id,
+        ok,
+        message: upgrading ? '已提交升级请求' : ok ? '已完成' : '请查看会话中的提示',
+      });
     } catch (e) {
       this.reply(ws, viewer, 'result', { id, ok: false, message: e instanceof Error ? e.message : '操作失败' });
     } finally {

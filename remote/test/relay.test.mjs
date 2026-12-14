@@ -66,9 +66,15 @@ test('authenticated viewers follow only shared sessions, including after a relay
   await waitFor(sessions);
   assert.equal(sessions().length, 0);
   const actions = [];
+  let upgrades = 0;
   for (const workspaceId of ['one', 'two']) {
     const store = {
-      getViewState: () => ({ workspaceId, orgNodes: [{ agentId: 'chief' }], lastSeq: 1, pendingApprovals: [] }),
+      getViewState: () => ({
+        workspaceId,
+        orgNodes: [{ agentId: 'chief' }, { agentId: 'web/pm' }],
+        lastSeq: 1,
+        pendingApprovals: [],
+      }),
       remoteLines: () => [workspaceId],
     };
     const host = new RemoteSession(
@@ -76,10 +82,15 @@ test('authenticated viewers follow only shared sessions, including after a relay
       {},
       async (args) => {
         actions.push([workspaceId, args]);
-        return true;
+        return args[1] !== 'failed-task';
       },
       'ws://' + base + '/agent',
+      workspaceId === 'two' ? home : undefined,
     );
+    if (workspaceId === 'two')
+      host.upgrade = async () => {
+        upgrades++;
+      };
     assert.equal(host.snapshot(), 'off');
     hosts.push(host);
   }
@@ -91,16 +102,38 @@ test('authenticated viewers follow only shared sessions, including after a relay
   const first = sessions().find((v) => v.workspace === 'one').id;
   const second = sessions().find((v) => v.workspace === 'two').id;
   const send = (type, host, body) => viewer.send(JSON.stringify({ type, host, body }));
-  send('watch', first, { agent: 'chief' });
+  send('watch', first, { agent: 'web/pm' });
   const s = await waitFor(() => events.find((e) => e.type === 'state'));
   assert.deepEqual(s.body.lines, ['one']);
   send('action', second, { id: 'wrong', args: ['model', 'list'] });
   for (let n = 0; n < 2; n++) send('action', first, { id: 'a', args: ['model', 'list'] });
   await waitFor(() => events.find((e) => e.type === 'result'));
   assert.deepEqual(actions, [['one', ['model', 'list']]]);
+  send('action', first, { id: 'local-only', args: ['upgrade'] });
+  const refused = await waitFor(() => events.find((e) => e.type === 'result' && e.body.id === 'local-only'));
+  assert.equal(refused.body.ok, false);
+  const resume = hosts[0].handoff();
   hosts[0].disable();
+  await waitFor(() => sessions().find((s) => s.id === first)?.restarting);
+  send('action', first, { id: 'stale', args: ['run', 'must not be replayed'] });
+  await waitFor(() => events.find((e) => e.type === 'result' && e.body.id === 'stale'));
+  hosts[0].enable(resume);
+  await waitFor(() => events.filter((e) => e.type === 'state').length > 1);
+  const restored = events.filter((e) => e.type === 'state').at(-1);
+  assert.equal(restored.host, first);
+  assert.equal(restored.body.agent, 'web/pm');
+  assert.equal(actions.length, 1);
+  assert.equal(sessions().length, 2);
+  hosts[0].disable();
+  assert.equal(hosts[0].handoff(), undefined);
   await waitFor(() => sessions().length === 1);
   assert.equal(sessions()[0].id, second);
+  send('watch', second, { agent: 'chief' });
+  for (const goal of ['failed-task', 'successful-task']) {
+    send('action', second, { id: goal, args: ['run', goal], upgradeAfter: true });
+    await waitFor(() => events.find((e) => e.type === 'result' && e.body.id === goal));
+    assert.equal(upgrades, goal === 'failed-task' ? 0 : 1);
+  }
   const closed = once(viewer, 'close');
   assert.equal((await post('logout', {}, cookie)).status, 204);
   assert.equal((await closed)[0], 4001);

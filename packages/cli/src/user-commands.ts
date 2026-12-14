@@ -4,7 +4,9 @@ import type { ModelHold } from '@agora/protocol';
 import type { CliIo } from './commands.js';
 
 export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [--socket <socket>]
-  agora [--no-mouse]            Open interactive workspace (mouse enabled by default)
+  agora [--no-mouse] [--self-dev]  Open TUI, optionally allow upgrades of this Agora checkout
+  upgrade [status | --package <archive>] [--background]   Test, switch and resume
+  --version                    Active local release
   init | workspace list | daemon start|stop
   setup ["team requirements"] [--dry-run]   Ask Chief to configure this workspace
   setup --apply                 Apply the exact preview without a new model call

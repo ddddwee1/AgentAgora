@@ -1,5 +1,15 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import {
+  chmodSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 
@@ -11,8 +21,16 @@ const temp = mkdtempSync(join(output, 'release-'));
 const target = join(temp, name);
 try {
   // The workspace uses pnpm's shared lockfile and linked local packages.
-  execFileSync('pnpm', ['--filter', '@agora/cli', 'deploy', '--prod', '--legacy', '--ignore-scripts', target],
-    { stdio: 'inherit' });
+  execFileSync('pnpm', ['--filter', '@agora/cli', 'deploy', '--prod', '--legacy', '--ignore-scripts', target], {
+    stdio: 'inherit',
+  });
+  // The repository version is the release version, including when only the root was bumped.
+  const packageFile = join(target, 'package.json');
+  const pkg = JSON.parse(readFileSync(packageFile, 'utf8'));
+  if (pkg.version !== version) {
+    rmSync(packageFile);
+    writeFileSync(packageFile, JSON.stringify({ ...pkg, version }, null, 2) + '\n');
+  }
   copyFileSync('README.md', join(target, 'README.md'));
   mkdirSync(join(target, 'docs'));
   copyFileSync('docs/ARCHITECTURE.md', join(target, 'docs/ARCHITECTURE.md'));
@@ -21,7 +39,34 @@ try {
   mkdirSync(bin);
   chmodSync(join(target, 'dist/bin.js'), 0o755);
   symlinkSync('../dist/bin.js', join(bin, 'agora'));
-  execFileSync(join(bin, 'agora'), ['help'], { cwd: target });
+  const hash = createHash('sha256');
+  for (const file of [
+    'package.json',
+    'pnpm-lock.yaml',
+    ...readdirSync('packages')
+      .sort()
+      .flatMap((name) => {
+        const dir = join('packages', name, 'dist');
+        return readdirSync(dir, { recursive: true })
+          .filter((f) => f.endsWith('.js'))
+          .sort()
+          .map((f) => join(dir, f));
+      }),
+  ])
+    hash.update(file).update(readFileSync(file));
+  writeFileSync(
+    join(target, 'agora-release.json'),
+    JSON.stringify({
+      version,
+      platform: process.platform,
+      arch: process.arch,
+      build: hash.digest('hex'),
+    }),
+  );
+  execFileSync(join(bin, 'agora'), ['help'], {
+    cwd: target,
+    env: { ...process.env, AGORA_HOME: join(temp, 'check') },
+  });
   const file = join(output, name + '.tar.gz');
   execFileSync('tar', ['-czf', file, '-C', temp, name], { env: { ...process.env, COPYFILE_DISABLE: '1' } });
   console.log(file);

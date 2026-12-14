@@ -263,6 +263,7 @@ export class AgoraOrchestrator {
   private readonly runningAttempts = new Map<string, { hostSessionId: string; turnId: string; provider: AgentSessionProvider }>();
   private readonly activeTaskExecutions = new Map<string, ActiveTaskExecution>();
   private readonly activeCoordinationExecutions = new Map<string, ActiveCoordinationExecution>();
+  private draining?: Set<string>;
   private readonly activeWaveRuns = new Map<string, Promise<WaveRunSummary>>();
   private readonly waveWakeupResolvers = new Set<() => void>();
   private readonly cancellingWaves = new Set<string>();
@@ -844,11 +845,43 @@ export class AgoraOrchestrator {
    *  - Continuously consumes queued `resume_intents`, `ready` tasks, pending PM/Chief coordination items, and timeouts.
    *  - Respects host-session exclusivity, local+global resident caps, directory locks, and Wave budgets with zero wasted Attempts.
    */
+  /** Freeze dispatch at a turn boundary. Existing attempts retain their locks and finish normally. */
+  beginUpgrade() {
+    this.draining ??= new Set(this.activeWaveRuns.keys());
+    this.notifyWaveWakeups();
+  }
+
+  get upgradeBusy() {
+    return this.busyHostSessions.size > 0 || this.activeWaveRuns.size > 0 || this.closingHostSessions.size > 0;
+  }
+
+  collectUpgradeWaves() {
+    return [...(this.draining ?? [])].filter(id => this.canResumeAfterUpgrade(id));
+  }
+
+  cancelUpgrade() {
+    const interrupted = this.collectUpgradeWaves();
+    this.draining = undefined;
+    this.notifyWaveWakeups();
+    return interrupted;
+  }
+
+  canResumeAfterUpgrade(waveId: string) {
+    const wave = this.store.getWave(waveId);
+    if (!wave || wave.cancelledByUser || wave.status !== 'running') return false;
+    if (this.models.holds.some(h => h.waveId === waveId)) return false;
+    const tasks = this.store.listTasks({ waveId });
+    if (tasks.some(t => ['needs_reconciliation', 'awaiting_human'].includes(t.status))) return false;
+    return this.budgetTracker.evaluateWaveSummary(waveId).status === 'running';
+  }
+
   runWave(waveId: string, options: RunWaveOptions = {}): Promise<WaveRunSummary> {
     const existing = this.activeWaveRuns.get(waveId);
     if (existing) {
       return existing;
     }
+    // A Chief turn already in flight can hand off a new Wave during the drain.
+    this.draining?.add(waveId);
     const promise = this.runWaveInternal(waveId, options).finally(() => {
       if (this.activeWaveRuns.get(waveId) === promise) {
         this.activeWaveRuns.delete(waveId);
@@ -914,9 +947,10 @@ export class AgoraOrchestrator {
     };
 
     for (let tick = 0; tick < maxTicks; tick++) {
-      if (options.signal?.aborted) break;
+      if (options.signal?.aborted || this.draining) break;
 
       await this.sweepTimeouts();
+      if (this.draining) break;
       this.budgetTracker.enforceBudgetExhaustion(waveId);
 
       const summaryNow = this.budgetTracker.evaluateWaveSummary(waveId);
@@ -1176,6 +1210,7 @@ export class AgoraOrchestrator {
   }> {
     if (!this.booted) this.boot();
 
+    if (this.draining) throw new AgoraCoreError('UPGRADING', 409, '升级期间暂停新轮次');
     const taskBefore = this.store.getTask(taskId);
     if (!taskBefore) throw new EntityNotFoundError('Task', taskId);
     if (
@@ -1893,6 +1928,7 @@ export class AgoraOrchestrator {
     input: { readonly waveId?: string; readonly prompt: string; readonly signal?: AbortSignal },
   ): Promise<{ readonly turnId: string; readonly terminalEvent: AgoraEvent }> {
     if (!this.booted) this.boot();
+    if (this.draining) throw new AgoraCoreError('UPGRADING', 409, '升级期间暂停新轮次');
     const principal = this.store.getPrincipal(agentId);
     if (!principal || !principal.active || principal.role === 'worker') {
       throw new PolicyForbiddenError(`Agent "${agentId}" is not an active Chief or PM coordinator`);

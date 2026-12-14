@@ -25,6 +25,9 @@ import { AgentTokenAuthority, createStdioMcpServerSpec, RoleScopedMcpRouter } fr
 export interface AgoraDaemonServerOptions {
   readonly openWorkspace?: (id: string, root: string, configFile?: string) => AgoraOrchestrator;
   readonly onStop?: () => void;
+  /** A replacement daemon serves health probes only until the supervisor commits. */
+  readonly upgradeId?: string;
+  readonly release?: string;
   readonly socketPath: string;
   /** Optional explicit Daemon-wide role concurrency caps shared across all registered workspaces. */
   readonly globalConcurrency?: ConcurrencyConfig;
@@ -65,6 +68,11 @@ export class AgoraDaemonServer {
   private readonly slowClientCatchupHighWaterBytes: number;
   private server: Server | null = null;
   private readonly activeSockets = new Set<Socket>();
+  private drainId?: string;
+  private staged?: string;
+  private stopping = false;
+  private requests = 0;
+  private lease?: NodeJS.Timeout;
   private droppedTransientDeltas = 0;
   private degradedCatchupEvents = 0;
   private catchupNotificationsSent = 0;
@@ -73,6 +81,7 @@ export class AgoraDaemonServer {
   constructor(options: AgoraDaemonServerOptions) {
     this.socketPath = options.socketPath;
     this.options = options;
+    this.staged = options.upgradeId;
     this.tokenAuthority = new AgentTokenAuthority(options.mcpTokenSecret ?? randomBytes(32).toString('hex'));
     this.slowClientHighWaterBytes = options.slowClientDeltaDropHighWaterBytes ?? 64 * 1024;
     this.slowClientCatchupHighWaterBytes = Math.max(
@@ -177,6 +186,7 @@ export class AgoraDaemonServer {
   }
 
   async stop(): Promise<void> {
+    clearTimeout(this.lease);
     for (const socket of this.activeSockets) {
       socket.destroy();
     }
@@ -292,11 +302,62 @@ export class AgoraDaemonServer {
     socket.on('error', cleanup);
   }
 
+  private busy() {
+    return this.requests > 0 || [...this.workspaces.values()].some(ws => ws.upgradeBusy);
+  }
+
+  private resume(ws: AgoraOrchestrator, waves: string[]) {
+    for (const waveId of waves) {
+      if (!ws.canResumeAfterUpgrade(waveId)) continue;
+      ws.store.appendEvent('upgrade.resuming', { waveId });
+      void this.users.get(ws.workspaceId)!.run(waveId).then(() => {
+        ws.store.appendEvent('upgrade.settled', { waveId, status: ws.store.getWave(waveId)?.status });
+      }, error => {
+        ws.store.appendEvent('upgrade.resume_failed', { waveId, message: String(error) });
+      });
+    }
+  }
+
+  private releaseDrain() {
+    clearTimeout(this.lease);
+    this.drainId = undefined;
+    for (const ws of this.workspaces.values()) this.resume(ws, ws.cancelUpgrade());
+  }
+
+  private upgrade(action: unknown, id: unknown) {
+    if (!this.options.onStop || typeof id !== 'string' || !id) throw new Error('Expected a managed upgrade');
+    if (action === 'activate' && this.staged === id) {
+      const plans = [...this.workspaces.values()].map(ws => {
+        const plan = ws.store.getSetting<{ id: string; waves: string[] }>('upgrade.resume');
+        return { ws, waves: plan?.id === id ? plan.waves : [] };
+      });
+      this.staged = undefined;
+      for (const { ws, waves } of plans) {
+        ws.store.setSetting('upgrade.resume', undefined);
+        this.resume(ws, waves);
+      }
+      return { resumed: plans.reduce((n, p) => n + p.waves.length, 0) };
+    }
+    if (this.staged || (this.drainId && this.drainId !== id)) throw new Error('Another upgrade owns this daemon');
+    if (action === 'abort') {
+      if (this.drainId === id) this.releaseDrain();
+      return { aborted: true };
+    }
+    if (action !== 'drain') throw new Error('Unknown upgrade action');
+    this.drainId = id;
+    for (const ws of this.workspaces.values()) ws.beginUpgrade();
+    clearTimeout(this.lease);
+    this.lease = setTimeout(() => this.releaseDrain(), 30_000);
+    this.lease.unref();
+    return { ready: !this.busy(), workspaces: [...this.workspaces.keys()] };
+  }
+
   private async handleLine(
     line: string,
     sendFrame: (frame: Record<string, unknown>) => void,
     setAttachCleanup: (fn: () => void) => void,
   ): Promise<void> {
+    let counted = false;
     let reqId: string | number = 0;
     try {
       const raw = JSON.parse(line);
@@ -304,10 +365,17 @@ export class AgoraDaemonServer {
       reqId = req.id;
       const p = req.params;
 
+      if (this.stopping) throw new Error('Daemon is stopping');
+      if (req.method === 'daemon.upgrade') {
+        sendFrame({ id: reqId, result: this.upgrade(p.action, p.id) });
+        return;
+      }
       if (req.method === 'daemon.ping') {
         sendFrame({
           id: reqId,
-          result: { ok: true, workspaces: [...this.workspaces.keys()] },
+          result: { ok: true, workspaces: [...this.workspaces.keys()], ...(this.options.release && {
+            release: this.options.release, pid: process.pid, staged: this.staged,
+          }) },
         });
         return;
       }
@@ -318,10 +386,27 @@ export class AgoraDaemonServer {
         if ([...this.workspaces.values()].some(w => w.store.listPrincipals().some(a => w.isAgentBusy(a.agentId)))) {
           throw new Error('Daemon has active turns. Cancel or wait for them to finish.');
         }
+        if (this.staged || this.drainId || p.upgradeId) {
+          if (p.upgradeId !== (this.drainId ?? this.staged) || this.busy()) throw new Error('Upgrade not ready');
+          if (this.drainId) {
+            for (const ws of this.workspaces.values()) {
+              ws.store.setSetting('upgrade.resume', { id: this.drainId, waves: ws.collectUpgradeWaves() });
+            }
+          }
+        }
+        this.stopping = true;
+        clearTimeout(this.lease);
         sendFrame({ id: reqId, result: { stopping: true } });
         setImmediate(this.options.onStop);
         return;
       }
+      if (this.staged && req.method !== 'workspace.snapshot') throw new Error('新版本正在自检，请稍后重试');
+      if (this.drainId && !['workspace.snapshot','workspace.attach','workspace.status','workspace.events_page',
+        'wave.summary','wave.cancel','task.cancel','approval.decide','user_input.answer','mcp.tools_call','mcp.tools_list'].includes(req.method)) {
+        throw new Error('正在升级，暂停接收新任务。仍可处理当前轮次的审批。');
+      }
+      counted = true;
+      this.requests++;
       if (req.method === 'workspace.open') {
         if (!this.workspaces.has(workspaceId)) {
           if (!this.options.openWorkspace) throw new EntityNotFoundError('Workspace', workspaceId);
@@ -866,6 +951,8 @@ export class AgoraDaemonServer {
           message: error instanceof Error ? error.message : String(error),
         },
       });
+    } finally {
+      if (counted) this.requests--;
     }
   }
 }

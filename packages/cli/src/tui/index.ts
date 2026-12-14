@@ -2,6 +2,7 @@ import React from 'react';
 import { render, type Instance } from 'ink';
 import { AgoraDaemonClient } from '@agora/daemon';
 import { runCli } from '../commands.js';
+import { inProgress, readProgress, switching, type TerminalControl, type Handoff } from '../upgrade/state.js';
 import { RemoteSession } from './remote.js';
 import { commandReceipt } from './results.js';
 import { OrgTreeApp } from './OrgTreeApp.js';
@@ -14,6 +15,8 @@ export * from './OrgTreeApp.js';
 export interface StartOrgTreeTuiOptions {
   readonly socketPath: string;
   readonly mouse?: boolean;
+  readonly control?: TerminalControl;
+  readonly selfDevRoot?: string;
   readonly workspaceId?: string;
   readonly fromSeq?: number;
   readonly storeOptions?: TuiStreamStoreOptions;
@@ -37,6 +40,12 @@ export interface RunningOrgTreeTui {
  * Uses bounded 2-lane backpressure (priority lane for approvals/keys/terminals + 30 fps coalesced transient deltas).
  */
 export async function startOrgTreeTui(options: StartOrgTreeTuiOptions): Promise<RunningOrgTreeTui> {
+  const { control } = options;
+  const previous = control?.previous;
+  const initial = control && readProgress();
+  const observed = inProgress(initial) ? undefined : initial?.id;
+  const ui: Partial<Handoff> = { draft: previous?.draft, mouse: previous?.mouse };
+  let timer: NodeJS.Timeout | undefined;
   const client = new AgoraDaemonClient(options.socketPath);
   await client.connect();
 
@@ -82,7 +91,7 @@ export async function startOrgTreeTui(options: StartOrgTreeTuiOptions): Promise<
     pageSize: 8,
     onEvent: (ev) => {
       store?.ingestPersistentEvent(ev);
-      if (ev.eventType.startsWith('org.') || ev.eventType.startsWith('model.') ||
+      if (ev.eventType.startsWith('upgrade.') || ev.eventType.startsWith('org.') || ev.eventType.startsWith('model.') ||
         ev.eventType === 'task.created' || ev.eventType === 'task.updated' || ev.eventType === 'turn.terminal') {
         scheduleSnapshotRefresh();
       } else if (
@@ -158,6 +167,7 @@ export async function startOrgTreeTui(options: StartOrgTreeTuiOptions): Promise<
   const cleanup = () => {
     if (closed) return;
     closed = true;
+    clearInterval(timer);
     remote.disable();
     foreground.abort();
     if (statusRefreshTimer) {
@@ -187,6 +197,12 @@ export async function startOrgTreeTui(options: StartOrgTreeTuiOptions): Promise<
   };
   const execute = async (args: string[], target: string) => {
     if (!store || closed) return false;
+    if (args[0] === 'upgrade') {
+      if (args.length !== 1) throw new Error('终端中请直接使用 /upgrade');
+      await remote.upgrade();
+      return true;
+    }
+    if (switching(remote.progressSnapshot())) throw new Error('正在切换版本，请稍后重试');
     const output = (value: string) => { if (!closed) store?.note(target, value.trimEnd()); };
     const auto = args[0] === 'auto' || args[0] === 'chat';
     const code = await runCli([...args, ...(auto ? ['--json'] : []), '--socket', options.socketPath,
@@ -202,13 +218,17 @@ export async function startOrgTreeTui(options: StartOrgTreeTuiOptions): Promise<
     return code === 0;
   };
 
-  const remote = new RemoteSession(store, client, execute);
+  const remote = new RemoteSession(store, client, execute, undefined, options.selfDevRoot);
+  if (previous?.agent) store.selectAgent(previous.agent);
+  if (initial && (inProgress(initial) || previous?.upgrade === initial.id)) remote.setProgress(initial);
+  if (previous?.share) remote.enable(previous.share);
   const terminal = !!(options.stdin ?? process.stdin).isTTY && !!(options.stdout ?? process.stdout).isTTY &&
     process.env.TERM !== 'dumb';
   const ink = render(
     React.createElement(OrgTreeApp, {
       store,
       remote,
+      ui,
       refreshModels: () => {
         void client.request('model.list', { workspaceId: store?.getViewState().workspaceId })
           .then(scheduleSnapshotRefresh)
@@ -231,6 +251,23 @@ export async function startOrgTreeTui(options: StartOrgTreeTuiOptions): Promise<
       interactive: terminal || undefined,
     },
   );
+
+  if (control) {
+    timer = setInterval(() => {
+      if (closed) return;
+      const state = readProgress();
+      if (!state || state.id === observed) return;
+      const old = remote.progressSnapshot();
+      if (old?.id === state.id && old.phase === state.phase && old.message === state.message) return;
+      remote.setProgress(state);
+      if (state.reload && !inProgress(state)) {
+        control.handoff({ ...ui, agent: store?.getFocusedAgentId() ?? undefined, share: remote.handoff(), upgrade: state.id });
+        cleanup();
+        ink.unmount();
+      }
+    }, 250);
+    timer.unref();
+  }
 
   return {
     store,

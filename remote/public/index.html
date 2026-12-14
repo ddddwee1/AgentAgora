@@ -54,6 +54,7 @@
           ><select id="sessions" aria-label="选择会话"></select>
         </div>
         <span class="spacer"></span>
+        <button id="upgrade" hidden>测试并升级</button>
         <div id="network"><span class="dot"></span><span id="connection">连接中</span></div>
         <button id="guide" title="使用帮助" aria-label="使用帮助" data-icon="help"></button>
         <button id="logout" aria-label="退出登录" title="退出登录" data-icon="logout"></button>
@@ -91,13 +92,20 @@
             </div>
             <button id="details" title="工作区概览" data-icon="panel" aria-label="工作区概览"></button>
           </div>
-          <div id="request"></div>
+          <div>
+            <div id="upgradeProgress" role="status" hidden></div>
+            <div id="request"></div>
+          </div>
           <div id="content" tabindex="0" role="region" aria-label="会话内容"></div>
           <div class="dock">
             <button id="latest" class="secondary" hidden>回到最新 ↓</button>
             <div id="pending"></div>
             <div class="composer">
-              <div id="context"></div>
+              <div class="row">
+                <div id="context"></div>
+                <span class="spacer"></span>
+                <label id="afterTask" hidden><input type="checkbox" id="upgradeAfter" /> 交付成功后升级</label>
+              </div>
               <textarea
                 rows="2"
                 maxlength="24000"

@@ -1,4 +1,5 @@
 import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { versionOf } from './upgrade/state.js';
 import { delimiter, join } from 'node:path';
 import { AgoraDaemonServer } from '@agora/daemon';
 import { AgyAcpAdapter, CodexAppServerAdapter } from '@agora/adapters';
@@ -50,6 +51,7 @@ function load(workspaceId: string, rootDir: string, configFile?: string) {
 
 let stopping = false;
 const daemon = new AgoraDaemonServer({
+  upgradeId: process.argv[3], release: versionOf(),
   socketPath: join(home, 'daemon.sock'), openWorkspace: load, onStop: () => void shutdown(),
   commonsDir: process.env.AGORA_COMMONS_DIR ?? join(home, 'commons'),
 });

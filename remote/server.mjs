@@ -89,7 +89,12 @@ export function createRelay({ origin, config }) {
   });
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024, perMessageDeflate: false });
   const announce = () => {
-    const list = Array.from(hosts, ([id, h]) => ({ id, workspace: h.workspace, since: h.since }));
+    const list = Array.from(hosts, ([id, h]) => ({
+      id,
+      workspace: h.workspace,
+      since: h.since,
+      restarting: !!h.restarting,
+    }));
     for (const view of viewers.values()) send(view.ws, { type: 'sessions', list });
   };
   function disconnectView(view) {
@@ -110,7 +115,7 @@ export function createRelay({ origin, config }) {
       return;
     }
     sockets.handleUpgrade(req, socket, head, (ws) => {
-      const id = randomUUID();
+      let id = randomUUID();
       const view = { id, session, ws, host: null };
       let count = 0,
         start = Date.now();
@@ -123,10 +128,17 @@ export function createRelay({ origin, config }) {
       ws.on('close', () => {
         clearTimeout(timer);
         if (device) {
-          if (hosts.delete(id)) {
+          const host = hosts.get(id);
+          if (host?.ws !== ws) return;
+          const expire = () => {
+            if (hosts.get(id) !== host) return;
+            hosts.delete(id);
             for (const v of viewers.values()) if (v.host === id) v.host = null;
             announce();
-          }
+          };
+          // Only an explicit handoff can hold the slot. Never queue browser commands.
+          if (host.restarting) host.timer = setTimeout(expire, 45000).unref();
+          else expire();
         } else {
           disconnectView(view);
           viewers.delete(id);
@@ -158,8 +170,27 @@ export function createRelay({ origin, config }) {
             )
               return ws.close(4003, 'Pairing refused');
             clearTimeout(timer);
-            hosts.set(id, { ws, workspace: msg.workspace, since: Date.now() });
+            if (msg.share !== undefined) {
+              if (typeof msg.share !== 'string' || !/^[0-9a-f-]{36}$/.test(msg.share)) return ws.close(4003);
+              const prior = hosts.get(msg.share);
+              if (prior && prior.workspace !== msg.workspace) return ws.close(4003);
+              if (prior && !prior.restarting) return ws.close(1013, 'Previous connection still active');
+              clearTimeout(prior?.timer);
+              id = msg.share;
+            }
+            const since = hosts.get(id)?.since ?? Date.now();
+            hosts.set(id, { ws, workspace: msg.workspace, since });
             send(ws, { type: 'ready' });
+            for (const v of viewers.values()) {
+              if (v.host === id && users.valid(v.session)) {
+                send(ws, { type: 'watch', viewer: v.id, body: { agent: v.agent } });
+              }
+            }
+            announce();
+          } else if (hosts.get(id).ws !== ws) {
+            return;
+          } else if (msg.type === 'restarting') {
+            hosts.get(id).restarting = true;
             announce();
           } else if (msg.type === 'state' || msg.type === 'result' || msg.type === 'history') {
             const target = viewers.get(msg.viewer);
@@ -172,10 +203,26 @@ export function createRelay({ origin, config }) {
         if (!users.valid(session)) return ws.close(4001);
         if (msg.type === 'watch') {
           disconnectView(view);
-          if (hosts.has(msg.host)) view.host = msg.host;
+          if (hosts.has(msg.host)) {
+            view.host = msg.host;
+            view.agent = typeof msg.body?.agent === 'string' ? msg.body.agent : undefined;
+          }
         }
         const host = hosts.get(view.host);
         if (!host || msg.host !== view.host || !['watch', 'action', 'history'].includes(msg.type)) return;
+        if (host.restarting) {
+          if (msg.type === 'action')
+            send(ws, {
+              type: 'result',
+              host: view.host,
+              body: {
+                id: msg.body?.id,
+                ok: false,
+                message: '正在重启，操作未发送',
+              },
+            });
+          return;
+        }
         send(host.ws, { type: msg.type, viewer: id, body: msg.body });
       });
       if (!device) {
@@ -201,6 +248,7 @@ export function createRelay({ origin, config }) {
     server,
     stop() {
       clearInterval(ping);
+      for (const host of hosts.values()) clearTimeout(host.timer);
       for (const ws of sockets.clients) ws.terminate();
       server.closeAllConnections();
       server.close();

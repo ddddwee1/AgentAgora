@@ -1,4 +1,8 @@
 import { join, resolve } from 'node:path';
+import { existsSync, realpathSync, writeFileSync } from 'node:fs';
+import { followUpgrade, launchUpgrade } from './upgrade/control.js';
+import { isAgoraSource } from './upgrade/prepare.js';
+import { liveUpgrade, readProgress, versionOf, type TerminalControl } from './upgrade/state.js';
 import { agoraHome, defaultWorkspace, startLocalDaemon, stopLocalDaemon } from './startup.js';
 import { userCommand, help, showResult } from './user-commands.js';
 import type { ExecutionStopEvidence, IsolationMode, PoolStatusSnapshot, ReconcileAction } from '@agora/protocol';
@@ -30,7 +34,7 @@ function parseFlags(argv: readonly string[]): { positionals: string[]; flags: Re
     const token = argv[i]!;
     if (token.startsWith('--')) {
       const key = token.slice(2);
-      if (['help', 'json', 'no-mouse', 'dry-run', 'apply', 'follow', 'no-probe', 'drop-deltas', 'worktrees', 'force', 'approve-plan', 'global'].includes(key)) {
+      if (['help', 'json', 'no-mouse', 'self-dev', 'background', 'dry-run', 'apply', 'follow', 'no-probe', 'drop-deltas', 'worktrees', 'force', 'approve-plan', 'global'].includes(key)) {
         flags[key] = true;
         continue;
       }
@@ -56,14 +60,43 @@ function parseFlags(argv: readonly string[]): { positionals: string[]; flags: Re
 export async function runCli(
   argv: readonly string[],
   io: CliIo = { stdout: (t) => process.stdout.write(t), stderr: (t) => process.stderr.write(t) },
+  control?: TerminalControl,
 ): Promise<number> {
   const { positionals, flags } = parseFlags(argv);
   const subcommand = positionals[0] ?? 'tui';
   const managed = typeof flags.socket !== 'string';
   const socketPath = typeof flags.socket === 'string' ? flags.socket : join(agoraHome(), 'daemon.sock');
   const rootDir = typeof flags.root === 'string' ? resolve(flags.root) : process.cwd();
-  const workspaceId = typeof flags.workspace === 'string' ? flags.workspace : managed ? defaultWorkspace(rootDir) : undefined;
+  const workspaceId = typeof flags.workspace === 'string' ? flags.workspace :
+    managed ? (flags['self-dev'] ? 'agora-dev' : defaultWorkspace(rootDir)) : undefined;
   const asJson = flags.json === true;
+  if (argv.length === 1 && argv[0] === '--version') { io.stdout(versionOf() + '\n'); return 0; }
+  if (subcommand === 'upgrade' && !flags.help) {
+    if (!managed) { io.stderr('升级仅适用于本机托管的服务\n'); return 1; }
+    if (positionals[1] === 'status') {
+      const state = readProgress();
+      io.stdout((asJson ? JSON.stringify(state ?? null) : state?.message ?? '暂无升级记录') + '\n');
+      return 0;
+    }
+    if (positionals.length !== 1 || (flags.package !== undefined && typeof flags.package !== 'string')) {
+      io.stderr('agora upgrade [status | --package <archive>]\n');
+      return 1;
+    }
+    try {
+      const id = await launchUpgrade(typeof flags.package === 'string' ?
+        { archive: realpathSync(flags.package) } : { source: realpathSync(rootDir) });
+      if (flags.background) {
+        io.stdout('升级已提交，可通过 agora upgrade status 查看进度。\n');
+        return 0;
+      }
+      return await followUpgrade(id, io.stdout);
+    } catch (error) { io.stderr((error as Error).message + '\n'); return 1; }
+  }
+  if (managed && existsSync(join(agoraHome(), 'upgrade-transaction.json')) &&
+    !liveUpgrade()) {
+    io.stderr('之前的升级中断，请先运行 agora upgrade 完成恢复\n');
+    return 1;
+  }
   if (flags.help || subcommand === 'help' || (!positionals.length && !process.stdin.isTTY)) {
     io.stdout(help);
     return 0;
@@ -155,6 +188,17 @@ export async function runCli(
   const client = new AgoraDaemonClient(socketPath);
   const disconnect = () => client.close();
   try {
+    let configFile = typeof flags.config === 'string' ? resolve(flags.config) : undefined;
+    if (flags['self-dev']) {
+      if (!managed || !isAgoraSource(rootDir) || !['init', 'tui', 'attach'].includes(subcommand)) {
+        throw new Error('--self-dev 只能在本机 AgentAgora 源码根目录中使用');
+      }
+      const devFile = join(rootDir, 'agora.dev.yaml');
+      configFile ??= devFile;
+      if (configFile === devFile && !existsSync(devFile)) {
+        writeFileSync(devFile, 'version: 1\n', { flag: 'wx', mode: 0o600 });
+      }
+    }
     if (managed && !(subcommand === 'daemon' && positionals[1] === 'stop')) await startLocalDaemon(socketPath);
     await client.connect();
     if (io.signal?.aborted) return 130;
@@ -168,9 +212,16 @@ export async function runCli(
       io.stdout(JSON.stringify(result, null, 2) + '\n');
       return 0;
     }
+    let selfDevRoot: string | undefined;
     if (managed || subcommand === 'init') {
-      const opened = await client.request('workspace.open', { workspaceId, rootDir,
-        configFile: typeof flags.config === 'string' ? resolve(flags.config) : undefined });
+      const opened = await client.request<{ rootDir: string }>('workspace.open', { workspaceId, rootDir,
+        configFile });
+      if (flags['self-dev']) {
+        if (realpathSync(rootDir) !== realpathSync(opened.rootDir)) {
+          throw new Error('--self-dev 需要在当前工作区的 AgentAgora 源码根目录启动');
+        }
+        selfDevRoot = realpathSync(rootDir);
+      }
       if (subcommand === 'init') {
         io.stdout(JSON.stringify(opened, null, 2) + '\n');
         return 0;
@@ -180,6 +231,7 @@ export async function runCli(
       client.close();
       const running = await startOrgTreeTui({
         socketPath, workspaceId, mouse: flags['no-mouse'] !== true,
+        control: managed ? control : undefined, selfDevRoot,
         fromSeq: typeof flags['from-seq'] === 'string' ? Number(flags['from-seq']) : undefined,
       });
       await running.waitUntilExit();

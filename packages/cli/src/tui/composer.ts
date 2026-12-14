@@ -62,8 +62,9 @@ export function useComposer(
   chief: string,
   focused: string,
   question?: string,
+  previous?: Draft,
 ) {
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(previous ?? null);
   const begin = (intent: Intent, initial?: string) => {
     setDraft(old => {
       const text = initial ?? (old?.intent === 'command' ? '' : old?.text ?? '');

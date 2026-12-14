@@ -30,6 +30,7 @@ export function commandReceipt(args: string[], output: string): string {
       .map(([role, m]) => role + ' · ' + m.model + ' · ' + m.effort).join('\n');
   }
   if (result.waveId && result.exitCode !== undefined) {
+    if (result.status === 'running' && result.reason === 'in_progress') return '待继续执行 · ' + result.waveId;
     const lines = [(waveLabels[result.status] ?? result.status) + ' · ' + result.waveId];
     for (const d of (result.deliveries ?? []) as Delivery[]) {
       lines.push([taskLabels[d.status], d.assignee, d.title, d.version].filter(Boolean).join(' · '));

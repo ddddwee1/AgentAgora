@@ -262,7 +262,12 @@ const modelLabel = (m) =>
 const nodeFor = (id) => state.orgNodes.find((m) => m.agentId === id);
 const statusText = (n) => (!n.active ? '停用' : n.running ? '执行中' : n.resident ? '空闲' : '休眠');
 let receiver, oldContent, oldRoster, oldRequest, oldSummary, oldIdentity;
+let handoff = false;
+let dismissedUpgrade;
 function reset() {
+  handoff = false;
+  $('upgrade').hidden = $('upgradeProgress').hidden = true;
+  $('upgradeAfter').checked = false;
   host = state = agent = older = receiver = undefined;
   oldContent = oldRoster = oldRequest = oldSummary = oldIdentity = undefined;
   awaiting.clear();
@@ -326,6 +331,13 @@ function connect() {
       }
       if (!msg.list.some((s) => s.id === host)) selectSession(msg.list[0].id);
       else $('sessions').value = host;
+      const selected = msg.list.find((s) => s.id === host);
+      if (selected?.restarting) {
+        handoff = true;
+        closeModal();
+        awaiting.clear();
+        renderUpgrade();
+      }
       return;
     }
     if (!msg.host || msg.host !== host) return;
@@ -334,7 +346,9 @@ function connect() {
       if (!b.orgNodes.length) return;
       if (agent && b.agent !== agent && b.orgNodes.some((n) => n.agentId === agent)) return;
       state = b;
+      handoff = false;
       agent = b.agent;
+      renderUpgrade();
       $('layout').hidden = false;
       $('waiting').hidden = true;
       render();
@@ -375,6 +389,10 @@ function connect() {
   };
 }
 function send(type, body) {
+  if (handoff && type !== 'watch') {
+    notify('正在重启，操作未发送', true);
+    return false;
+  }
   if (!host || socket?.readyState !== WebSocket.OPEN) {
     notify('连接中断，操作未发送', true);
     return false;
@@ -602,10 +620,17 @@ function modelForm(id, profile = false) {
   const bar = div('actions');
   if (profile && !engine) bar.append(button('跟随引擎', () => save(true), 'secondary'));
   if (!profile) {
-    bar.append(button('跟随预设', () => {
-      confirmAction('跟随预设', '取消 ' + name(id) + ' 的单独选择，改用工作区模型配置。', () =>
-        action(['model', 'inherit', id], id));
-    }, 'secondary'));
+    bar.append(
+      button(
+        '跟随预设',
+        () => {
+          confirmAction('跟随预设', '取消 ' + name(id) + ' 的单独选择，改用工作区模型配置。', () =>
+            action(['model', 'inherit', id], id),
+          );
+        },
+        'secondary',
+      ),
+    );
   }
   bar.append(
     gap(),
@@ -810,6 +835,62 @@ function chat(n) {
   if (n.running) rows.push(div('event good', '正在处理…'));
   return rows;
 }
+function renderUpgrade() {
+  const p = state?.upgrade;
+  const busy = p && !['failed', 'done'].includes(p.phase);
+  const unavailable = handoff || (p && ['switch', 'check', 'rollback'].includes(p.phase));
+  $('send').disabled = !!unavailable;
+  $('upgrade').hidden = !state?.canUpgrade;
+  $('upgrade').textContent = busy || handoff ? '升级中' : '测试并升级';
+  $('upgrade').disabled = !!(busy || handoff);
+  $('upgrade').title = '当前版本 ' + (state?.version || '');
+  const strip = $('upgradeProgress');
+  strip.hidden = !handoff && (!p || dismissedUpgrade === p.id);
+  if (strip.hidden) return;
+  const stageNames = {
+    build: '构建',
+    test: '测试',
+    package: '打包',
+    drain: '等待轮次结束',
+    switch: '重启',
+    check: '验证',
+    rollback: '回滚',
+    done: '完成',
+    failed: '升级未生效',
+  };
+  const title = handoff ? '重新连接' : stageNames[p.phase];
+  const subtitle = handoff ? '正在恢复当前会话和成员，请保持页面打开。' : p.message;
+  const version = p?.to && p.to !== p.from ? p.from + ' → ' + p.to : state?.version;
+  strip.replaceChildren(
+    div(
+      'row',
+      el('b', p?.phase === 'failed' ? 'warn' : 'good', title),
+      el('small', '', version),
+      gap(),
+      !busy &&
+        !handoff &&
+        button('关闭', () => {
+          dismissedUpgrade = p.id;
+          strip.hidden = true;
+        }),
+    ),
+    el('p', '', subtitle),
+  );
+  if (busy || handoff) {
+    const bar = el('progress');
+    bar.max = 7;
+    if (!handoff && p.phase !== 'rollback') bar.value = Object.keys(stageNames).indexOf(p.phase) + 1;
+    strip.append(bar);
+  }
+}
+$('upgrade').onclick = () =>
+  confirmAction(
+    '测试并升级本机 Agora',
+    '将执行本机当前源码的构建和测试。通过后等待同一后台的所有工作区结束当前轮次，重启并续跑。失败时保留或恢复上一版本。',
+    () => action(['upgrade']),
+    '开始升级',
+  );
+
 function render() {
   const n = nodeFor(agent);
   if (!n) return;
@@ -885,6 +966,8 @@ const hints = {
 function refreshComposer() {
   if (!state) return;
   const mode = $('mode').value;
+  $('afterTask').hidden = mode !== 'run' || !state.canUpgrade || handoff;
+  if ($('afterTask').hidden) $('upgradeAfter').checked = false;
   $('draft').placeholder = hints[mode];
   const target = mode === 'message' ? receiver || agent : mode === 'command' ? agent : 'chief';
   $('context').textContent =
@@ -927,7 +1010,7 @@ $('draft').oninput = () => {
   refreshComposer();
 };
 function submit() {
-  if (!state || state.agent !== agent) return;
+  if (!state || state.agent !== agent || $('send').disabled) return;
   const mode = $('mode').value;
   const text = $('draft').value.trim();
   if (!text && mode !== 'setup') return;
@@ -948,16 +1031,26 @@ function submit() {
     if (args[0] === 'message') target = args[1];
   }
   if (!nodeFor(target)) return notify('收件人已离开该工作区', true);
+  const upgradeAfter = mode === 'run' && $('upgradeAfter').checked && state.canUpgrade;
   const execute = () => {
     if (args[0] === 'setup') preview = false;
-    if (!action(args, target)) return;
+    if (!action(args, target, { upgradeAfter })) return;
+    $('upgradeAfter').checked = false;
     $('draft').value = '';
     $('draft').style.height = '';
     $('mode').value = args[0] === 'message' ? 'message' : 'auto';
     receiver = undefined;
     selectAgent(target);
   };
-  if (mode === 'command' || text.startsWith('/')) confirmAction('执行工作区命令', text, execute);
+  if (upgradeAfter)
+    confirmAction(
+      '交付成功后升级',
+      '本次任务成功后，自动测试并升级本机 Agora。所有共享此后台的工作区都将短暂重启。',
+      execute,
+      '提交任务',
+    );
+  else if (args[0] === 'upgrade') $('upgrade').click();
+  else if (mode === 'command' || text.startsWith('/')) confirmAction('执行工作区命令', text, execute);
   else execute();
 }
 $('send').onclick = submit;
