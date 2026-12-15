@@ -11,7 +11,7 @@ import { commandReceipt } from '../tui/results.js';
 const mouse = (x: number, y: number, button = 0, up = false) =>
   '\x1b[<' + button + ';' + x + ';' + y + (up ? 'm' : 'M');
 
-async function terminal(enabled = true) {
+async function terminal(enabled = true, readCatalog?: import('../tui/ModelPicker.js').CatalogReader) {
   const org = new AgoraOrchestrator({ workspaceId: 'demo', dbPath: ':memory:', providers: {} });
   const binding = { engineKind: 'scripted-mock', model: 'demo-model' } as const;
   for (const id of ['chief', 'api/pm', 'api/tester', 'web/pm']) {
@@ -55,7 +55,7 @@ async function terminal(enabled = true) {
   const decide = vi.fn();
   const send = vi.fn(async (_line: string, _agent: string | null) => true);
   const history = vi.fn();
-  const app = render(React.createElement(OrgTreeApp, { store, mouse: enabled, onLine: send, onDecideApproval: decide, onLoadHistoryPage: history }), {
+  const app = render(React.createElement(OrgTreeApp, { store, readCatalog, mouse: enabled, onLine: send, onDecideApproval: decide, onLoadHistoryPage: history }), {
     stdin, stdout, stderr: stdout, exitOnCtrlC: false, alternateScreen: true, interactive: true, patchConsole: false, maxFps: 60,
   });
   onTestFinished(async () => {
@@ -322,4 +322,54 @@ it('keeps only real messages through interleaved tools, corrected streams, termi
   await t.event('turn.terminal', { agentId: 'chief', turnId: 'other', finalText: 'the answer', terminalType: 'turn.completed' });
   expect(store.remoteLines('chief').filter(l => l.includes('the answer'))).toHaveLength(2);
   expect(store.getViewState().focusedLines.join('')).not.toMatch(/draft|private|noisy|late/);
+});
+
+describe('interactive model selection', () => {
+  const read: import('../tui/ModelPicker.js').CatalogReader = async adapter => ({
+    adapter, status: 'ready', models: adapter === 'codex-app-server' ? [
+      { id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', efforts: ['high','xhigh','ultra'] },
+      { id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', efforts: ['high','max'] },
+    ] : [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['high','xhigh'],
+      variants: { high: 'gemini-4-neon-high', xhigh: 'gemini-4-neon-xhigh' } }],
+  });
+  it('searches and saves an exact member choice with a mouse, without submitting a draft', async () => {
+    const t = await terminal(true, read);
+    t.store.mergeAuthoritativeSnapshot({ ...t.snapshot, models: [
+      { agentId: 'chief', engineKind: 'codex-app-server', model: 'gpt-6.2-sol', effort: 'max', pending: false, fallbacks: [] },
+    ] });
+    await t.type('3');
+    await t.click('更换型号');
+    await t.type('astra');
+    await t.click('[xhigh]');
+    expect(t.frame().join('\n')).toContain('选定 · gpt-6.3-astra · xhigh');
+    expect(t.send).not.toHaveBeenCalled();
+    await t.click('[保存设置]');
+    expect(t.send).toHaveBeenCalledWith('/model set chief codex-app-server gpt-6.3-astra --effort xhigh', 'chief');
+  });
+  it('prepares a one-off review with the selected model without changing a preset', async () => {
+    const t = await terminal(true, read);
+    await t.type('c');
+    await t.type('astra');
+    await t.click('[xhigh]');
+    await t.click('写审阅要求');
+    expect(t.send).not.toHaveBeenCalled();
+    await t.type('check');
+    await t.type('\r');
+    expect(t.send).toHaveBeenCalledWith('/consult api --adapter codex-app-server --model gpt-6.3-astra --effort xhigh check', 'chief');
+  });
+  it('selects an engine preset by keyboard, maps its native variant, and cancels without changing it', async () => {
+    const t = await terminal(false, read);
+    await t.type('p');
+    await t.type('2');
+    await t.type('neon');
+    await t.type('\x1b[D');
+    await t.type('\r');
+    expect(t.send).toHaveBeenCalledWith('/model default gemini gemini-4-neon-high --effort high', 'chief');
+    await t.type('p');
+    await t.type('1');
+    await t.type('astra');
+    await t.type('\x1b');
+    await delay(100);
+    expect(t.send).toHaveBeenCalledTimes(1);
+  });
 });

@@ -48,7 +48,21 @@ export function applyWaveLimits(base: ResolvedAgoraConfig['runtime']['waveBudget
   };
 }
 
-export const EffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
+export const EffortSchema = z.enum(['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+export type ReasoningEffort = z.infer<typeof EffortSchema>;
+export interface CatalogEntry {
+  id: string;
+  label: string;
+  efforts: ReasoningEffort[];
+  defaultEffort?: ReasoningEffort;
+  variants?: Partial<Record<ReasoningEffort, string>>;
+}
+export interface ModelCatalog {
+  adapter: z.infer<typeof ProductionEngineKindSchema>;
+  status: 'ready' | 'stale' | 'unavailable' | 'missing';
+  models: CatalogEntry[];
+}
+
 export const EnginesSchema = z.object({
   codex: z.object({
     model: z.string().trim().min(1).default('gpt-6.2-sol'),

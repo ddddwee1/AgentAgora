@@ -1,3 +1,4 @@
+import { cliModelCatalog } from '../model-catalog.js';
 import { resolve } from 'node:path';
 import type {
   AgoraEvent,
@@ -64,7 +65,7 @@ interface ActiveCodexTurn extends StdioActiveTurn {
 interface CodexSessionState extends StdioSessionState<ActiveCodexTurn, PendingCodexRequest> {
   readonly permissionMode: PermissionMode;
   readonly writableRoots: readonly string[];
-  readonly effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  readonly effort?: import('@agora/protocol').ReasoningEffort;
   readonly model?: string;
   readonly completedNativeTurnIds: Set<string>;
   lastTrustedCumulativeTotal?: TokenUsageBreakdown;
@@ -176,6 +177,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
   PendingCodexRequest
 > {
   readonly kind = 'codex-app-server' as const;
+  readonly modelCatalog = cliModelCatalog(this.kind, this.options.command);
   protected readonly processExitCode = 'CODEX_PROCESS_EXITED';
   protected readonly processDisplayName = 'Codex app-server';
   protected override readonly includeUsageOnProcessExit = true;

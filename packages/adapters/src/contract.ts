@@ -16,7 +16,7 @@ export interface OpenSessionInput {
   readonly cwd: string;
   readonly requestedIsolationMode: IsolationMode;
   readonly model?: string;
-  readonly effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  readonly effort?: import('@agora/protocol').ReasoningEffort;
   readonly permissionMode: PermissionMode;
   readonly systemPrompt: string;
   readonly mcpServers: readonly McpServerSpec[];
@@ -50,6 +50,7 @@ export type ApprovalDeliveryResult = 'sent_unconfirmed' | 'engine_confirmed' | '
  * opens never orphan child processes.
  */
 export interface AgentSessionProvider {
+  modelCatalog?(refresh?: boolean): Promise<import('@agora/protocol').ModelCatalog>;
   readonly kind: EngineKind;
   openSession(input: OpenSessionInput, signal?: AbortSignal): Promise<OpenSessionResult>;
   startTurn(hostSessionId: string, input: StartTurnInput, signal?: AbortSignal): AsyncIterable<AgoraEvent>;

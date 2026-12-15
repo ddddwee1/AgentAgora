@@ -1,3 +1,4 @@
+import { ModelPicker, type PickerTarget, type CatalogReader } from './ModelPicker.js';
 import React, { useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { Box, Text, useApp, useInput, usePaste, useWindowSize } from 'ink';
 import { inProgress, type Handoff } from '../upgrade/state.js';
@@ -13,6 +14,7 @@ export interface OrgTreeAppProps {
   readonly mouse?: boolean;
   readonly remote?: RemoteSession;
   readonly ui?: Partial<Handoff>;
+  readonly readCatalog?: CatalogReader;
   readonly refreshModels?: () => void;
   readonly onLine?: (text: string, focused: string | null) => Promise<boolean | void>;
   readonly onDecideApproval?: (approvalId: string, decision: 'allow_once' | 'allow_session' | 'deny') => void;
@@ -35,7 +37,7 @@ const helpRows = [
   '编辑时可点击定位，用 ← →、Home、End 移动光标。',
   'Enter  发送       Ctrl+U  清空       Esc  取消编辑',
   'v  切换鼠标接管。关闭后可用终端原生方式复制。',
-  '/consult 项目 审阅要求 --model 型号 --effort 强度  直接审阅',
+  'c  邀请只读审阅者 · 选择型号后输入审阅要求',
   '自开发模式  /upgrade local 本机 · remote 远端 · full 完整升级',
   '/upgrade auto on 或 off  交付成功后自动发布并升级',
   'R  打开远程分享面板      p  编辑引擎与角色预设',
@@ -98,7 +100,7 @@ function Transcript({ rows }: { rows: TuiViewState['focusedRows'] }) {
 }
 
 export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
-  store, mouse = false, remote, ui, refreshModels, onLine, onDecideApproval, onLoadHistoryPage, onRenderCommit, onExit,
+  store, mouse = false, remote, ui, readCatalog, refreshModels, onLine, onDecideApproval, onLoadHistoryPage, onRenderCommit, onExit,
 }) => {
   const { exit } = useApp();
   const { columns: cols, rows } = useWindowSize();
@@ -115,6 +117,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const remoteStatus = useSyncExternalStore(remote?.subscribe ?? (() => () => {}), remote?.snapshot ?? (() => 'off' as const));
   const automatic = useSyncExternalStore(remote?.subscribe ?? (() => () => {}), remote?.automatic ?? (() => false));
   const sharing = ['online', 'connecting', 'retrying'].includes(remoteStatus);
+  const [picker, setPicker] = useState<PickerTarget>();
   const [panel, setPanel] = useState<Panel>('chat');
   const [taskId, setTaskId] = useState('');
   const [page, setPage] = useState(0);
@@ -146,6 +149,10 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const info = [focus, member?.engineKind === 'agy-acp' ? 'AGY' : member?.engineKind === 'codex-app-server' ? 'Codex' : member?.engineKind,
     member && (member.model ?? '未载入'), member?.effort, member?.pending && '下轮切换', activeTask?.title].filter(Boolean).join(' · ');
   const presets = panel === 'profiles' ? Object.entries(state.profiles ?? {}) : [];
+  const pickMember = () => {
+    if (member && member.engineKind !== 'scripted-mock') setPicker({ id: focus, profile: false,
+      current: { adapter: member.engineKind, model: member.model, effort: member.effort as PickerTarget['current']['effort'] } });
+  };
   const detail = panel === 'remote' && remote ? [
     'Remote · ' + remoteLabels[remoteStatus] + ' · ' + remote.endpoint,
     '分享范围  ' + state.workspaceId,
@@ -236,13 +243,19 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   useEffect(() => { onRenderCommit?.(state); }, [state, onRenderCommit]);
   useLayoutEffect(() => { store.setViewport(width, height); }, [store, width, height]);
   useInput((input, key) => {
-    if (key.eventType === 'release') return;
+    if (picker || key.eventType === 'release') return;
     if (tooSmall) {
       if (input === 'q' || (key.ctrl && input === 'c')) quit();
       return;
     }
     if (key.pageUp || key.pageDown) { scroll((key.pageUp ? 1 : -1) * Math.max(1, height - 1)); return; }
     if (draft) { editor.keypress(input, key); return; }
+    if (panel === 'model' && member && key.return) { pickMember(); return; }
+    if (panel === 'profiles' && /^[1-5]$/.test(input)) {
+      const preset = presets[Number(input) - 1];
+      if (preset) setPicker({ id: preset[0], profile: true, current: preset[1] });
+      return;
+    }
     if (key.escape && panel !== 'chat') { back(); return; }
     if (input === 'q' || (key.ctrl && input === 'c')) { quit(); return; }
     if (key.upArrow || input === 'k') move(-1);
@@ -257,6 +270,11 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     else if (input === 'v') toggleMouse();
     else if (input === 'R' && key.eventType !== 'repeat') toggleRemote();
     else if (input === 'p') open('profiles');
+    else if (input === 'c' && state.profiles?.worker) {
+      const id = selected?.projectId ?? state.orgNodes.find(n => n.role === 'pm' && n.active)?.projectId;
+      if (id) setPicker({ id, profile: false, consult: true, current: state.profiles.worker });
+      else setNotice('请先配置活跃的项目');
+    }
     else if (input === 'h') history();
     else if (input === 'f' && alert) open('request');
     else if (input === 'a') decide('allow_once');
@@ -269,12 +287,19 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     else if (input === 'm') begin('message');
     else if (input === 't') begin('setup');
   });
-  usePaste(text => { if (onLine && !tooSmall) editor.paste(text); });
+  usePaste(text => { if (!picker && onLine && !tooSmall) editor.paste(text); });
   const bind = useMouse(enabled);
 
   if (tooSmall) {
     return <Text>{fit('请放大终端至 40×13 以上 · q 退出', cols)}</Text>;
   }
+  if (picker) return <ModelPicker target={picker} profiles={state.profiles} cols={cols} rows={rows}
+    bind={bind} read={readCatalog ?? remote?.loadCatalog} close={() => setPicker(undefined)}
+    apply={(line, edit) => {
+      setPicker(undefined);
+      if (edit) begin('command', line);
+      else submit(line, picker.profile ? chief : picker.id);
+    }} />;
   const button = (label: string, click: () => void, options: Partial<ButtonProps> = {}) =>
     <Button bind={bind} label={label} click={click} {...options} />;
   const tab = (name: Panel, label: string) => button(label, () => open(name), { selected: panel === name });
@@ -284,13 +309,9 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     if (panel === 'members') return <Roster {...{ bind, state, width, height, select }} />;
     if (panel === 'profiles') {
       if (!presets.length) return <Text>请重启旧的后台服务以载入预设。</Text>;
-      return presets.slice(offset, offset + height).map(([key, m]) => {
-        const engine = key === 'codex' || key === 'gemini';
-        const prefix = '/model default ' + key + ' ' + (engine ? '' : m.adapter + ' ');
-        const line = prefix + m.model + ' --effort ' + m.effort;
-        return <Box key={key} height={1}>{button(fit(key + ' · ' + m.model + ' · ' + m.effort, width - 2),
-          () => begin('command', line))}</Box>;
-      });
+      return presets.slice(offset, offset + height).map(([key, m], i) =>
+        <Box key={key} height={1}>{button(fit((offset + i + 1) + ' ' + key + ' · ' + m.model + ' · ' + m.effort, width - 2),
+          () => setPicker({ id: key, profile: true, current: m }))}</Box>);
     }
     if (detailRows.length) {
       return <>
@@ -344,8 +365,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
             () => begin('command', '/model backup ' + focus + ' ' + number))}</Box>;
         })}
         <Box height={1} columnGap={1}>
-          {button('更换型号', () => begin('command', '/model set ' + focus + ' ' + member.engineKind + ' ' +
-            (member.model ?? '') + (member.effort ? ' --effort ' + member.effort : '')))}
+          {button('更换型号', pickMember)}
           {button('跟随预设', () => begin('command', '/model inherit ' + focus))}
           {width >= 44 && button('全部模型', () => submit('/model list', focus))}
           {button('p 预设', () => open('profiles'))}
@@ -392,9 +412,9 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const status = notice || (draft ? 'Enter 发送 · Esc 取消 · Ctrl+U 清空 · ← → 移动光标' :
     panel === 'tasks' ? '点击任务查看成员和验收要求' :
     panel === 'help' || panel === 'request' || panel === 'task' ? '滚轮浏览 · Esc 返回' :
-    panel === 'profiles' ? '点击预设后编辑并发送 · 角色仅填引擎名可恢复继承' :
+    panel === 'profiles' ? '点击预设或按数字选择 · Esc 返回' :
     panel === 'remote' ? '按 R 切换分享状态，Esc 返回' :
-    panel === 'model' ? '选择成员查看型号 · 确认发送后才切换' :
+    panel === 'model' ? 'Enter 选择型号 · p 引擎和角色预设' :
     enabled ? '点击成员切换 · 滚轮浏览 · v 关闭鼠标以复制文字' : '↑ ↓ 选择成员 · PgUp PgDn 滚动 · Enter 输入');
 
   return (

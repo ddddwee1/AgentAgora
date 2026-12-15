@@ -1,3 +1,4 @@
+import { cliModelCatalog } from '../model-catalog.js';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -97,6 +98,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
   PendingAcpPermission
 > {
   readonly kind = 'agy-acp' as const;
+  readonly modelCatalog = cliModelCatalog(this.kind, this.options.command);
   protected readonly processExitCode = 'AGY_PROCESS_EXITED';
   protected readonly processDisplayName = 'AGY ACP server';
 

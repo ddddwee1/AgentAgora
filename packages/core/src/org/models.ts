@@ -58,7 +58,7 @@ function concrete(config: ResolvedAgoraConfig, choice: ModelChoice) {
   const engines = config.engines ?? EnginesSchema.parse({});
   const base = engines[choice.adapter === 'agy-acp' ? 'gemini' : 'codex'];
   let model = choice.model ?? base.model;
-  const gemini = choice.adapter === 'agy-acp' && /^gemini-4-(neon|carbon|hydrogen)(?:-(low|medium|high|xhigh|max))?$/.exec(model);
+  const gemini = choice.adapter === 'agy-acp' && /^gemini-4-(neon|carbon|hydrogen)(?:-(none|low|medium|high|xhigh|max|ultra))?$/.exec(model);
   const suffix = gemini && choice.model ? gemini[2] as ModelChoice['effort'] : undefined;
   const effort = choice.effort ?? suffix ?? base.effort;
   if (gemini) model = 'gemini-4-' + gemini[1] + '-' + effort;

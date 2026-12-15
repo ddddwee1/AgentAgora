@@ -22,6 +22,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   run "goal" [--project <id>] [--read-only] [--create-workers <id1,id2,...>]
   consult <project> "review instructions" [--model <id> --effort <level>] [--item <council item>] [--worker <id>]
   run --wave <id>               Continue a wave
+  model catalog [--refresh]     Discover models and reasoning levels on this machine
   model list | model set <agent> <adapter> <model> [--effort <level>]
   model default [codex|gemini <model> --effort <level>]
   model default <chief|pm|worker> <adapter> [model] [--effort <level>]
@@ -108,6 +109,7 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
     }
     case 'model': {
       if (!action || action === 'list') return output('model.list');
+      if (action === 'catalog') return output('model.catalog', { refresh: flags.refresh === true });
       if (action === 'default') {
         if (!id) return output('model.default');
         const engine = id === 'codex' || id === 'gemini';

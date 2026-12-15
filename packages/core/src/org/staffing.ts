@@ -7,7 +7,7 @@ import { validName } from './team.js';
 
 // A single named reviewer is a hard constraint. Never guess a mapping for multiple models.
 export function requestedModel(goal: string): ModelInput | undefined {
-  const matches = [...goal.matchAll(/(?:gpt[\s-]*(\d+\.\d+)[\s-]+(astra|sol)|gemini[\s-]*(\d+)[\s-]+(neon|carbon|hydrogen))(?:[\s、,，-]+(?:with\s+)?(xhigh|max|high|medium|low))?(?![\w-])/gi)];
+  const matches = [...goal.matchAll(/(?:gpt[\s-]*(\d+\.\d+)[\s-]+(astra|sol)|gemini[\s-]*(\d+)[\s-]+(neon|carbon|hydrogen))(?:[\s、,，-]+(?:with\s+)?(ultra|xhigh|max|high|medium|low|none))?(?![\w-])/gi)];
   if (matches.length !== 1 || !/拉起|使用|创建|指派|安排|请用|指定|reviewer|审核|评审|审查|审阅|互审|worker|\b(use|spawn|ask|review)\b/i.test(goal)) return;
   const [, gpt, variant, gemini, family, effort] = matches[0]!;
   return { engineKind: gpt ? 'codex-app-server' : 'agy-acp',

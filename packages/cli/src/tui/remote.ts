@@ -1,3 +1,4 @@
+import type { ModelCatalog, ProductionEngineKind } from '@agora/protocol';
 import { conversationPage } from './history.js';
 import { randomUUID } from 'node:crypto';
 import { snapshot } from '../upgrade/prepare.js';
@@ -27,6 +28,8 @@ type Action = {
   before?: number;
   approvalId?: string;
   decision?: string;
+  catalog?: ProductionEngineKind;
+  refresh?: boolean;
   upgradeAfter?: boolean;
 };
 type View = { agent: string; previous?: string };
@@ -126,6 +129,11 @@ export class RemoteSession {
     this.publish();
   }
   private get workspace() { return this.store.getViewState().workspaceId; }
+  loadCatalog = async (adapter: ProductionEngineKind, refresh = false) => {
+    const [catalog] = await this.client.request<ModelCatalog[]>('model.catalog', { workspaceId: this.workspace, adapter, refresh });
+    if (!catalog || catalog.adapter !== adapter) throw new Error('模型目录不可用');
+    return catalog;
+  };
   settings() {
     const { enabled, automatic, destination, site, problem } = preferences(this.source, this.workspace);
     return { enabled, automatic, destination, site, problem };
@@ -382,6 +390,12 @@ export class RemoteSession {
         const page = await this.client.getEventsPage({ workspaceId, upToSeq, afterSeq, limit: 100 });
         const entries = conversationPage(view.agent, page.events).map(({ seq, text }) => '#' + seq + '  ' + text.slice(0, 1800));
         this.reply(ws, viewer, 'history', { id, agent: view.agent, before: afterSeq, entries });
+        return;
+      }
+      if (body.catalog !== undefined) {
+        if (body.catalog !== 'agy-acp' && body.catalog !== 'codex-app-server') throw new Error('未知引擎');
+        const catalog = await this.loadCatalog(body.catalog, body.refresh === true);
+        this.reply(ws, viewer, 'result', { id, ok: true, catalog });
         return;
       }
       let ok = true;

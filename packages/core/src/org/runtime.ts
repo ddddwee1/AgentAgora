@@ -10,7 +10,7 @@ export interface AgentRuntimeBinding {
   readonly modelInput?: ModelInput;
   readonly engineKind: EngineKind;
   readonly model?: string;
-  readonly effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  readonly effort?: import('@agora/protocol').ReasoningEffort;
   readonly permissionMode?: PermissionMode;
   readonly isolationMode?: IsolationMode;
   readonly systemPrompt?: string;

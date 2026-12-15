@@ -1,7 +1,7 @@
 import type {
   ActorKey, DaemonRpcRequest, ApprovalDecision, ExecutionStopEvidence, ReconcileAction, PersistentWorkspaceEvent, TransientStreamDelta,
 } from '@agora/protocol';
-import { ModelChoiceSchema } from '@agora/protocol';
+import { ModelChoiceSchema, ProductionEngineKindSchema } from '@agora/protocol';
 import { randomUUID } from 'node:crypto';
 import { consult, type AgoraOrchestrator, UserWorkspace, validName, CommonsCoordinator, EntityNotFoundError } from '@agora/core';
 import { RoleScopedMcpRouter } from '@agora/mcp-server';
@@ -107,6 +107,14 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         const choice = ModelChoiceSchema.parse(p);
         return ws.models.refresh({ scope: p.scope, choice });
       }
+    }
+    case 'model.catalog': {
+      const adapters = p.adapter === undefined ? ProductionEngineKindSchema.options : [ProductionEngineKindSchema.parse(p.adapter)];
+      return Promise.all(adapters.map(async adapter => {
+        if (!ws.hasProvider(adapter)) return { adapter, status: 'missing', models: [] };
+        const provider = ws.getProvider(adapter);
+        return provider.modelCatalog?.(p.refresh === true) ?? { adapter, status: 'unavailable', models: [] };
+      }));
     }
     case 'model.list': {
       ws.models.refresh();

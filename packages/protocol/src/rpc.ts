@@ -156,7 +156,7 @@ export const DaemonRpcRequestSchema = z.object({
   method: z.enum([
     ...methods('daemon', 'ping', 'stop', 'upgrade'),
     ...methods('workspace', 'open', 'consult', 'submit', 'message'),
-    ...methods('model', 'list', 'default', 'set'),
+    ...methods('model', 'list', 'catalog', 'default', 'set'),
     ...methods('delivery', 'changes', 'commit'),
     ...methods('workspace', 'status', 'snapshot', 'events_page', 'attach'),
     ...methods('wave', 'run', 'summary', 'cancel'),

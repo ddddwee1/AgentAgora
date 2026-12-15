@@ -109,7 +109,11 @@ test('authenticated viewers follow only shared sessions, including after a relay
     };
     const host = new RemoteSession(
       store,
-      {},
+      { request: async (method, params) => {
+        assert.equal(method, 'model.catalog');
+        assert.deepEqual(params, { workspaceId, adapter: 'codex-app-server', refresh: true });
+        return [{ adapter: params.adapter, models: [{ id: 'demo-model', label: 'Demo', efforts: ['high'] }], status: 'ready' }];
+      } },
       async (args) => {
         actions.push([workspaceId, args]);
         if (args[1] === 'successful-task') writeFileSync(join(source, 'README.md'), 'changes');
@@ -140,6 +144,11 @@ test('authenticated viewers follow only shared sessions, including after a relay
   for (let n = 0; n < 2; n++) send('action', first, { id: 'a', args: ['model', 'list'] });
   await waitFor(() => events.find((e) => e.type === 'result'));
   assert.deepEqual(actions, [['one', ['model', 'list']]]);
+  send('action', first, { id: 'catalog', catalog: 'codex-app-server', refresh: true, workspaceId: 'other' });
+  const list = await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'catalog'));
+  assert.equal(list.body.catalog.models[0].id, 'demo-model');
+  send('action', first, { id: 'unknown', catalog: 'unsupported' });
+  assert.equal((await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'unknown'))).body.ok, false);
   send('action', first, { id: 'local-only', args: ['upgrade'] });
   const refused = await waitFor(() => events.find((e) => e.type === 'result' && e.body.id === 'local-only'));
   assert.equal(refused.body.ok, false);

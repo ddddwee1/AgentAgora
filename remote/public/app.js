@@ -251,6 +251,7 @@ function updateRelease(next) {
 }
 
 function reset() {
+  catalogRequest = undefined;
   handoff = preview = false;
   host = state = agent = older = receiver = undefined;
   tab = 'chat';
@@ -322,6 +323,8 @@ const WS_HANDLERS = {
     render();
   },
   result(b) {
+    if (catalogRequest && b.id === catalogRequest.id) return catalogRequest.done(b.catalog);
+    if (b.catalog) return;
     const req = awaiting.get(b.id);
     if (req?.[0] === 'setup' && b.ok) preview = req.includes('--dry-run');
     awaiting.delete(b.id);
@@ -534,43 +537,180 @@ function renderSummary() {
       )
     : [p('新任务将在这里显示。')]));
 }
-function modelForm(id, profile = false) {
-  const current = profile ? state.profiles[id] : modelFor(id);
+let catalogRequest;
+$('modal').addEventListener('close', () => { catalogRequest = undefined; });
+function inviteReviewer(choice) {
+  const projects = state.orgNodes.filter(n => n.role === 'pm' && n.active).map(n => [n.projectId, n.projectId]);
+  if (!projects.length) return modal('邀请审阅者', p('请先配置活跃的项目。'));
+  const project = select(projects, currentProject());
+  if (!project.value) project.selectedIndex = 0;
+  const item = Object.assign(el('input'), { placeholder: '例如 design-plan', maxLength: 200 });
+  const instructions = Object.assign(el('textarea'), { rows: 4, maxLength: 8000, placeholder: '请检查方案的风险并给出改进建议…' });
+  const launch = () => {
+    const text = instructions.value.trim();
+    if (!text) return instructions.focus();
+    const args = ['consult', project.value, text];
+    if (choice) args.push('--adapter', choice.adapter, '--model', choice.model, '--effort', choice.effort);
+    if (item.value.trim()) args.push('--item', item.value.trim());
+    if (action(args, 'chief')) { closeModal(); selectAgent('chief'); }
+  };
+  modal('邀请审阅者', p('本次只读审阅直接交给 Chief 验收。', 'muted'),
+    div('modelPreview', el('code', '', choice?.model ?? '沿用项目预设'), choice && tag(choice.effort, 'good')),
+    field('项目', project), field('审阅要求', instructions), field('联席看板条目 ID（可选）', item),
+    div('actions', gap(), button('取消', closeModal, 'secondary'), button('开始审阅', launch, 'primary')));
+}
+
+function modelForm(id, profile = false, consult = false) {
+  const current = consult ? state.profiles.worker : profile ? state.profiles[id] : modelFor(id);
   const engine = profile && (id === 'codex' || id === 'gemini');
   const adapter = select([['Gemini · AGY', 'agy-acp'], ['Codex', 'codex-app-server']], current.adapter ?? current.engineKind, { disabled: engine });
-  const model = Object.assign(el('input'), { value: current.model || '', maxLength: 140 });
-  const effort = select(['low', 'medium', 'high', 'xhigh', 'max'].map((lv) => [lv, lv]), current.effort || 'high');
-  adapter.onchange = () => {
-    const base = state.profiles?.[adapter.value === 'agy-acp' ? 'gemini' : 'codex'];
-    if (base) {
-      model.value = base.model;
-      effort.value = base.effort;
+  const model = select([], '');
+  model.setAttribute('aria-label', '模型');
+  const effort = select([], '');
+  const custom = Object.assign(el('input'), { placeholder: '输入模型 ID', maxLength: 140, spellcheck: false, autocapitalize: 'none' });
+  custom.setAttribute('aria-label', '自定义模型 ID');
+  const search = Object.assign(el('input'), { type: 'search', placeholder: '搜索名称或型号', maxLength: 100, hidden: true });
+  search.setAttribute('aria-label', '搜索模型');
+  const status = el('small', 'muted');
+  status.setAttribute('role', 'status');
+  const preview = div('modelPreview');
+  const saveButton = button(consult ? '下一步' : '保存设置', () => save(false), 'primary');
+  const refresh = button('刷新', () => load(true), 'secondary');
+  const filter = button('搜索', () => {
+    search.hidden = !search.hidden;
+    if (search.hidden) { search.value = ''; renderOptions(); }
+    else search.focus();
+  }, 'secondary', 'search');
+  const manual = button('', () => {
+    if (custom.hidden) custom.value = exactId();
+    setManual(custom.hidden);
+    if (!custom.hidden) custom.focus();
+  }, 'secondary');
+  let rows = [], selected = '', preferred, message = '', loading = false;
+  const active = () => rows.find(row => row.id === selected);
+  const exactId = () => custom.hidden ? active()?.variants?.[effort.value] ?? selected : custom.value.trim();
+
+  function update() {
+    const value = exactId();
+    const valid = !!value && !/\s/.test(value) && !value.startsWith('--') && !!effort.value;
+    saveButton.disabled = !valid || (custom.hidden && (!model.value || loading));
+    preview.replaceChildren(el('span', 'muted', '生效型号'), el('code', '', value || '请选择模型'), tag(effort.value || '—', 'good'));
+  }
+  function renderEfforts() {
+    const row = custom.hidden && active();
+    const levels = row?.efforts?.length ? row.efforts : adapter.value === 'agy-acp'
+      ? ['none', 'low', 'medium', 'high', 'xhigh', 'max'] : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+    effort.replaceChildren(...levels.map(v => new Option(v, v)));
+    if (row?.efforts.length && preferred && !levels.includes(preferred)) {
+      effort.prepend(new Option('请选择强度（不支持 ' + preferred + '）', ''));
+      effort.value = '';
+    } else effort.value = levels.includes(preferred) ? preferred : row?.defaultEffort ?? levels[0];
+    update();
+  }
+  function setManual(enable) {
+    custom.hidden = !enable;
+    model.hidden = enable;
+    filter.hidden = enable;
+    manual.textContent = enable ? '从列表选择' : '手动输入';
+    if (enable) { search.value = ''; search.hidden = true; }
+    renderOptions();
+    renderEfforts();
+  }
+  function renderOptions() {
+    const query = search.value.trim().toLowerCase();
+    const hits = rows.filter(row => (row.label + ' ' + row.id).toLowerCase().includes(query));
+    const options = hits.map(row => new Option(row.label, row.id));
+    const known = active();
+    if (selected && !known && !query) options.unshift(new Option(selected + ' · 已配置', selected));
+    if (!options.some(o => o.value === selected) || !selected) {
+      options.unshift(new Option(loading ? '读取中…' : options.length ? '请选择模型' : '没有匹配的模型', ''));
     }
+    model.replaceChildren(...options);
+    model.value = options.some(o => o.value === selected) ? selected : '';
+    model.disabled = loading || !rows.length;
+    filter.disabled = !rows.length;
+    status.textContent = message || (query ? '匹配 ' + hits.length + ' 个型号' :
+      !custom.hidden ? '手动输入会使用指定的模型 ID' :
+      selected && !known ? '当前型号未在目录中列出，已保留原配置' :
+      known && !known.efforts.length ? '引擎未列出此型号的强度，实际支持情况由引擎决定' :
+      '本机引擎 · ' + rows.length + ' 个型号');
+    update();
+  }
+  function load(force = false) {
+    const requestId = crypto.randomUUID();
+    const original = exactId();
+    loading = refresh.disabled = true;
+    message = '正在读取本机模型目录…';
+    renderOptions();
+    const done = (catalog) => {
+      if (catalogRequest?.id !== requestId || !model.isConnected) return;
+      catalogRequest = undefined;
+      loading = refresh.disabled = false;
+      rows = catalog?.models ?? [];
+      message = catalog?.status === 'missing' ? '本机未安装此引擎，可先填写预设' :
+        catalog?.status === 'stale' ? '刷新失败，暂时使用上次的模型目录' :
+        !rows.length ? '暂时无法读取目录，可手动输入或重试' : '';
+      const match = rows.find(row => row.id === original || Object.values(row.variants ?? {}).includes(original));
+      selected = match?.id ?? original;
+      if (!rows.length && custom.hidden) { custom.value = original; setManual(true); }
+      else { renderOptions(); renderEfforts(); }
+    };
+    catalogRequest = { id: requestId, done };
+    if (!send('action', { id: requestId, catalog: adapter.value, refresh: force })) done();
+    else setTimeout(() => { if (catalogRequest?.id === requestId) done(); }, 12000);
+  }
+  function resetModel(base) {
+    preferred = base?.effort || 'high';
+    rows = [];
+    selected = base?.model || '';
+    search.value = '';
+    search.hidden = true;
+    custom.value = selected;
+    setManual(false);
+    load();
+  }
+  adapter.onchange = () => resetModel(state.profiles?.[adapter.value === 'agy-acp' ? 'gemini' : 'codex']);
+  search.oninput = renderOptions;
+  model.onchange = () => {
+    selected = model.value;
+    search.value = '';
+    renderOptions();
+    renderEfforts();
+  };
+  custom.oninput = () => {
+    if (adapter.value === 'agy-acp') {
+      const level = custom.value.trim().match(/-(none|low|medium|high|xhigh|max)$/)?.[1];
+      if (level) preferred = effort.value = level;
+    }
+    update();
   };
   effort.onchange = () => {
-    if (adapter.value === 'agy-acp' && /^gemini-4-(neon|hydrogen|carbon)-/.test(model.value)) {
-      model.value = model.value.replace(/-(xhigh|max|high|medium|low)$/, '-' + effort.value);
-    }
+    preferred = effort.value;
+    if (!custom.hidden && adapter.value === 'agy-acp')
+      custom.value = custom.value.replace(/-(none|xhigh|max|high|medium|low)$/, '-' + preferred);
+    update();
   };
-  const save = (shouldInherit) => {
-    const value = model.value.trim();
-    if (!shouldInherit && (!value || /\s/.test(value) || value.startsWith('--'))) return model.focus();
+  function save(inherit) {
+    if (!inherit && saveButton.disabled) return;
+    if (consult) return inviteReviewer(inherit ? undefined : { adapter: adapter.value, model: exactId(), effort: effort.value });
     const args = ['model', profile ? 'default' : 'set', id];
     if (!engine) args.push(adapter.value);
-    if (!shouldInherit) args.push(value, '--effort', effort.value);
+    if (!inherit) args.push(exactId(), '--effort', effort.value);
     if (action(args, profile ? 'chief' : id)) closeModal();
-  };
+  }
   modal(
-    (profile ? '编辑预设 · ' : '更换型号 · ') + name(id),
-    p(profile ? '预设会写入工作区配置。成员独立设置优先。' : '保存后对下一轮生效，当前执行不会中断。'),
-    field('引擎', adapter), field('模型 ID', model), field('思考强度', effort),
-    div(
-      'actions',
+    consult ? '选择审阅模型' : (profile ? '编辑预设 · ' + ROLE_NAME[id] : '更换型号 · ' + name(id)),
+    p(consult ? '只用于本次审阅，团队预设保持不变。' : profile ? '预设会写入工作区配置。成员独立设置优先。' : '保存后对下一轮生效，当前执行不会中断。', 'muted'),
+    field('引擎', adapter),
+    div('modelChoices', div('row', el('b', '', '模型'), gap(), filter, manual, refresh), search, model, custom, status),
+    field('思考强度', effort), preview,
+    div('actions modelActions',
       profile && !engine && button('跟随引擎', () => save(true), 'secondary'),
-      !profile && confirmBtn('跟随预设', '跟随预设', `取消 ${name(id)} 的单独选择，改用工作区模型配置。`, () => action(['model', 'inherit', id], id), 'secondary'),
-      gap(), button('取消', closeModal), button('保存设置', () => save(false), 'primary'),
-    ),
+      consult && button('沿用项目预设', () => save(true), 'secondary'),
+      !consult && !profile && confirmBtn('跟随预设', '跟随预设', `取消 ${name(id)} 的单独选择，改用工作区模型配置。`, () => action(['model', 'inherit', id], id), 'secondary'),
+      gap(), button('取消', closeModal), saveButton),
   );
+  resetModel(current);
 }
 function profiles() {
   if (!state.profiles) return notify('请在本机更新 Agora 后台服务', true);
@@ -833,12 +973,13 @@ function submit() {
 function picker() {
   const options = [
     ['工作区状态', '/status'], ['列出所有模型', '/model list'], ['工作副本', '/worktree list'],
-    ['直接邀请审阅者', '/consult ' + currentProject() + ' '],
     ['查看项目改动', '/changes --project ' + currentProject()], ['继续目标', '/run --wave '],
     ['创建 Worker', '/worker add '], ['暂停项目', '/project pause '], ['恢复项目', '/project resume '],
     ['重试缺少交付物的任务', '/task retry '], ['输入命令', '/'],
   ];
-  modal('常用命令', ...options.map(([title, cmd]) => listButton(title, cmd, () => compose('command', cmd), 'command')));
+  modal('常用命令', listButton('直接邀请审阅者', '选择本次模型和思考强度', () =>
+    state.profiles?.worker ? modelForm('worker', false, true) : inviteReviewer(), 'sliders'),
+    ...options.map(([title, cmd]) => listButton(title, cmd, () => compose('command', cmd), 'command')));
 }
 
 // ── Event Bindings & Bootstrap ───────────────────────────────────────────────

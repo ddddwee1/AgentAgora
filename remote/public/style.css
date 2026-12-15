@@ -1235,3 +1235,50 @@ dialog::backdrop {
 .pastMembers summary {
   cursor: pointer;
 }
+
+.modelChoices {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.modelChoices .row {
+  gap: 6px;
+}
+.modelChoices .row button {
+  padding: 5px 9px;
+  font-size: 12px;
+  min-height: 32px;
+}
+.modelChoices :is(input, select) {
+  min-width: 0;
+  width: 100%;
+  padding: 11px 12px;
+  font-size: 16px;
+}
+.modelChoices small {
+  line-height: 1.4;
+}
+.modelPreview {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 9px;
+  background: var(--field);
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  margin-bottom: 18px;
+  font-size: 12px;
+}
+.modelPreview code {
+  flex: 1;
+  overflow-wrap: anywhere;
+  color: var(--mint);
+}
+.modelActions {
+  flex-wrap: wrap;
+}
+@media (max-width: 410px) {
+  .modelChoices .row { gap: 4px; }
+  .modelChoices .row button, .modelActions button { padding-inline: 7px; }
+}
