@@ -4,6 +4,7 @@ import {
 } from '@agora/protocol';
 import { type Clock, SystemClock } from '../clock.js';
 import { BudgetExhaustedError } from '../errors.js';
+import { verifyPlanGateApproval } from '../presets/plan-approval-gate.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
 
 const TERMINAL_TASK_STATUSES = new Set<TaskStatus>([
@@ -243,16 +244,7 @@ export class WaveBudgetTracker {
       if (!hasRunnableOrReviewableTask && !hasQueuedResume) {
         const pendingPlanGateApprovals = this.store
           .listApprovals({ decisionState: 'pending' })
-          .filter((a) => {
-            if (a.targetKind !== 'asset_promotion' || !a.assetRef?.assetId.startsWith('plan-gate:')) {
-              return false;
-            }
-            const reqId = a.assetRef.assetId.slice('plan-gate:'.length);
-            const dep = this.store.getDependency(reqId);
-            if (!dep || dep.stage !== 'requested') return false;
-            const reqTask = this.store.getTask(dep.requesterTaskId);
-            return Boolean(reqTask && reqTask.waveId === waveId && reqTask.status === 'waiting_dependency');
-          })
+          .filter((a) => verifyPlanGateApproval(this.store, a, waveId).valid)
           .map((a) => a.approvalId);
 
         if (pendingPlanGateApprovals.length > 0) {

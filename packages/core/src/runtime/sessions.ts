@@ -1,4 +1,5 @@
 import { fields } from '../support.js';
+import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { AdapterCapabilityError, type AgentSessionProvider, type OpenSessionResult } from '@agora/adapters';
@@ -39,11 +40,29 @@ function roleInstructions(principal: AgentPrincipal, custom?: string): string {
   ].join('\n');
 }
 
+export type SessionProfile =
+  | 'setup'
+  | 'consult'
+  | 'task_exec'
+  | 'task_readonly'
+  | 'review'
+  | 'org_allocate'
+  | 'org_offboard'
+  | 'coord_readonly'
+  | 'coord';
+
+export interface SessionIsolationContext {
+  readonly profile: SessionProfile;
+  readonly scopeId: string;
+}
+
 export interface BoundSessionRecord {
   readonly principalGeneration: number;
   readonly binding: AgentRuntimeBinding;
   readonly readOnlySession: boolean;
   readonly setupOnly: boolean;
+  readonly isolationKey: string;
+  readonly sessionProfile: SessionProfile;
   readonly hostSessionId: string;
   readonly provider: AgentSessionProvider;
   readonly openResult: OpenSessionResult;
@@ -249,6 +268,7 @@ export class SessionRegistry {
     signal?: AbortSignal,
     contextTask?: Pick<StoredTask, 'taskId' | 'targetDir'>,
     reviewing = false,
+    isolationContext?: SessionIsolationContext,
   ): Promise<BoundSessionRecord> {
     const freshPrincipal = this.host.store.getPrincipal(principal.agentId) ?? principal;
     const contextTaskId = contextTask?.taskId;
@@ -256,20 +276,117 @@ export class SessionRegistry {
     const { fileScope } = freshPrincipal;
     const taskDir = contextTask?.targetDir;
     const writeDir = taskDir && fileScope.writableRoots.includes(taskDir) ? taskDir : null;
-    const readOnlySession = setupOnly || reviewing || (!writeDir && (principal.role !== 'chief' || !!contextTask));
-    const checkpointTask = setupOnly ? '__setup__' : reviewing ? '__review__' : contextTaskId ?? null;
+    const isConsultTask = Boolean(contextTaskId && this.host.store.getSetting('consult:' + contextTaskId));
+    const isFrozen = Boolean(
+      freshPrincipal.projectId &&
+      this.host.store.getSetting<string[]>('org.frozen')?.includes(freshPrincipal.projectId),
+    );
+    const readOnlySession =
+      setupOnly ||
+      reviewing ||
+      isConsultTask ||
+      isolationContext?.profile === 'review' ||
+      isolationContext?.profile === 'org_allocate' ||
+      isolationContext?.profile === 'org_offboard' ||
+      isolationContext?.profile === 'coord_readonly' ||
+      (!writeDir && (principal.role !== 'chief' || !!contextTask));
     const desiredCwd = writeDir ?? fileScope.projectRoots[0]!;
+    const canonicalDesiredCwd = canonicalCwd(desiredCwd);
+
+    const sessionProfile: SessionProfile = setupOnly
+      ? 'setup'
+      : isolationContext
+        ? isolationContext.profile
+        : contextTaskId
+          ? (isConsultTask ? 'consult' : readOnlySession ? 'task_readonly' : 'task_exec')
+          : reviewing
+            ? 'review'
+            : readOnlySession
+              ? 'coord_readonly'
+              : 'coord';
+    const isolationScope = setupOnly
+      ? 'setup'
+      : isolationContext
+        ? isolationContext.scopeId
+        : contextTaskId
+          ? (isConsultTask ? 'consult:' + contextTaskId : 'task:' + contextTaskId)
+          : reviewing
+            ? 'review:ephemeral:' + randomUUID()
+            : 'coord:direct';
+
+    const effectivePermissionMode = readOnlySession
+      ? ('plan' as const)
+      : (binding.permissionMode ?? this.host.config.runtime.defaultPermissionMode);
+    const effectiveIsolationMode = binding.isolationMode ?? this.host.config.runtime.fileIsolationMode;
+    const effectiveSystemPrompt = setupOnly ? teamInstructions : roleInstructions(freshPrincipal, binding.systemPrompt);
+
+    // A worktree is an exclusive execution scope, never a second writable root beside the checkout.
+    const sessionPrincipal = {
+      ...freshPrincipal,
+      fileScope: {
+        ...fileScope,
+        projectRoots: [desiredCwd],
+        writableRoots: writeDir ? [writeDir] : [],
+      },
+    };
+    const resolvedMcpServers = setupOnly
+      ? []
+      : binding.mcpServers && binding.mcpServers.length > 0
+        ? binding.mcpServers
+        : (this.defaultMcpServersFactory?.(sessionPrincipal, binding.engineKind) ?? []);
+
+    const mcpSignature = resolvedMcpServers.map((s) => ({
+      name: s.name,
+      transport: s.transport,
+      command: 'command' in s ? s.command : undefined,
+      args: 'args' in s ? s.args : undefined,
+      url: 'url' in s ? s.url : undefined,
+      envKeys: 'env' in s && s.env ? Object.keys(s.env).sort() : [],
+    }));
+    const policyDigest = createHash('sha256')
+      .update(JSON.stringify({
+        profile: sessionProfile,
+        scopeId: isolationScope,
+        agentId: freshPrincipal.agentId,
+        role: freshPrincipal.role,
+        generation: freshPrincipal.generation,
+        projectId: freshPrincipal.projectId,
+        projectEpoch: freshPrincipal.projectEpoch ?? 1,
+        allowedScopes: [...freshPrincipal.allowedScopes].sort(),
+        readOnlySession,
+        setupOnly,
+        cwd: canonicalDesiredCwd,
+        writableRoots: writeDir ? [canonicalCwd(writeDir)] : [],
+        permissionMode: effectivePermissionMode,
+        isolationMode: effectiveIsolationMode,
+        engineKind: binding.engineKind,
+        model: binding.model ?? null,
+        effort: binding.effort ?? null,
+        frozen: isFrozen,
+        consultTask: isConsultTask,
+        systemPromptHash: createHash('sha256').update(effectiveSystemPrompt).digest('hex'),
+        mcpSignature,
+      }))
+      .digest('hex')
+      .slice(0, 24);
+    const isolationKey = `iso:v1:${sessionProfile}:${isolationScope}:${policyDigest}`;
 
     const checkpointSession = ({ cwd, openResult }: BoundSessionRecord) => this.host.store.upsertSessionCheckpoint({
-      hostSessionId, agentId: principal.agentId, engineKind: binding.engineKind, nativeSessionId: openResult.nativeSessionId,
-      principalGeneration: principal.generation, lastTaskId: checkpointTask, cwd,
+      hostSessionId, agentId: freshPrincipal.agentId, engineKind: binding.engineKind, nativeSessionId: openResult.nativeSessionId,
+      principalGeneration: freshPrincipal.generation, lastTaskId: isolationKey, cwd,
     });
     const existing = this.boundSessions.get(hostSessionId);
-    let closedForCwdChange = false;
+    let closedForIsolationChange = false;
     let activeRelease = releaseReservation;
     if (existing) {
-      if (existing.principalGeneration === principal.generation && existing.setupOnly === setupOnly && existing.binding === binding &&
-          existing.readOnlySession === readOnlySession && canonicalCwd(existing.cwd) === canonicalCwd(desiredCwd)) {
+      if (
+        existing.isolationKey === isolationKey &&
+        existing.principalGeneration === freshPrincipal.generation &&
+        existing.setupOnly === setupOnly &&
+        existing.binding === binding &&
+        existing.readOnlySession === readOnlySession &&
+        canonicalCwd(existing.cwd) === canonicalDesiredCwd
+      ) {
         // Mark active turn BEFORE releasing pin so concurrent idle-hibernation sweeps NEVER see an unpinned gap (R3b)!
         this.host.scheduler.touchResidentSession(hostSessionId, { hasActiveTurn: true });
         activeRelease();
@@ -277,9 +394,9 @@ export class SessionRegistry {
         return existing;
       }
 
-      // A change between review and execution also needs a new native session scope.
-      // Confirm old session teardown cleanly AND atomically convert its resident entry into a
-      // pending reservation (zero capacity dip!) BEFORE reopening in the aligned locked directory.
+      // Any change in task/review scope, session profile, policy/scope, cwd, generation, or model binding
+      // MUST cleanly tear down the old live session and open an isolated fresh session.
+      // Atomically convert its resident entry into a pending reservation (zero capacity dip!).
       this.closingHostSessions.add(hostSessionId);
       try {
         await existing.provider.closeSession(hostSessionId);
@@ -291,7 +408,7 @@ export class SessionRegistry {
           pendingRelease();
           releaseReservation();
         };
-        closedForCwdChange = true;
+        closedForIsolationChange = true;
       } catch (err) {
         releaseReservation();
         throw err;
@@ -304,21 +421,20 @@ export class SessionRegistry {
       const connectionGeneration = this.host.store.allocateConnectionGeneration(hostSessionId);
       const cwd = desiredCwd;
 
-      // Native session resume (R3c): resume persisted checkpoint when continuing the same task (or coordinator session),
-      // same engine & generation, same cwd (never resume across a cwd/Worktree switch, even after hibernation!), and never if tainted!
+      // Native session resume (R3c): cold-resume persisted checkpoint ONLY when the FULL isolation key
+      // (task/review scope + session profile + scope/policy digest), engine, generation, and cwd match exactly,
+      // and never if tainted or legacy ambiguous (e.g. deprecated '__review__').
       const checkpoint = this.host.store.getSessionCheckpoint(hostSessionId);
       const checkpointCwdMatches =
-        !checkpoint?.cwd || canonicalCwd(checkpoint.cwd) === canonicalCwd(cwd);
+        Boolean(checkpoint?.cwd) && canonicalCwd(checkpoint!.cwd!) === canonicalDesiredCwd;
       let requestedResumeId: string | undefined;
       if (
-        !setupOnly && !closedForCwdChange &&
+        !setupOnly && !closedForIsolationChange &&
         checkpoint &&
         checkpointCwdMatches &&
         checkpoint.engineKind === binding.engineKind &&
-        checkpoint.principalGeneration === principal.generation &&
-        (checkpoint.lastTaskId === checkpointTask ||
-          (principal.role === 'pm' && readOnlySession && !!principal.projectId &&
-            this.host.store.getSetting<string[]>('org.frozen')?.includes(principal.projectId)))
+        checkpoint.principalGeneration === freshPrincipal.generation &&
+        checkpoint.lastTaskId === isolationKey
       ) {
         const tainted = this.host.store
           .listExecutionIntents()
@@ -332,26 +448,15 @@ export class SessionRegistry {
         }
       }
 
-      // A worktree is an exclusive execution scope, never a second writable root beside the checkout.
-      const sessionPrincipal = { ...freshPrincipal, fileScope: {
-        ...fileScope, projectRoots: [cwd], writableRoots: writeDir ? [writeDir] : [],
-      } };
-      const resolvedMcpServers = setupOnly ? [] :
-        binding.mcpServers && binding.mcpServers.length > 0
-          ? binding.mcpServers
-          : (this.defaultMcpServersFactory?.(sessionPrincipal, binding.engineKind) ?? []);
-
       const openBase = {
         hostSessionId,
         principal: sessionPrincipal,
         cwd,
-        requestedIsolationMode: binding.isolationMode ?? this.host.config.runtime.fileIsolationMode,
+        requestedIsolationMode: effectiveIsolationMode,
         ...(binding.model ? { model: binding.model } : {}),
         ...(binding.effort ? { effort: binding.effort } : {}),
-        permissionMode: readOnlySession
-          ? 'plan' as const
-          : binding.permissionMode ?? this.host.config.runtime.defaultPermissionMode,
-        systemPrompt: setupOnly ? teamInstructions : roleInstructions(freshPrincipal, binding.systemPrompt),
+        permissionMode: effectivePermissionMode,
+        systemPrompt: effectiveSystemPrompt,
         mcpServers: resolvedMcpServers,
         autoApproveDelivery: !setupOnly && !binding.mcpServers?.length &&
           (binding.permissionMode ?? this.host.config.runtime.defaultPermissionMode) === 'yolo',
@@ -378,7 +483,18 @@ export class SessionRegistry {
         openResult = await provider.openSession(openBase, signal);
       }
 
-      const record: BoundSessionRecord = { principalGeneration: freshPrincipal.generation, hostSessionId, provider, openResult, cwd, readOnlySession, binding, setupOnly };
+      const record: BoundSessionRecord = {
+        principalGeneration: freshPrincipal.generation,
+        hostSessionId,
+        provider,
+        openResult,
+        cwd,
+        readOnlySession,
+        binding,
+        setupOnly,
+        isolationKey,
+        sessionProfile,
+      };
       this.boundSessions.set(hostSessionId, record);
       checkpointSession(record);
       this.host.scheduler.registerResidentSession({

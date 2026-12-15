@@ -51,9 +51,29 @@ export class RoleScopedMcpRouter {
     const action = String(args.action ?? fallback);
     const frozen = store.getSetting<string[]>('org.frozen');
     const execution = org.getActiveExecutionContextForAgent(principal.agentId);
-    if (execution && store.getSetting('consult:' + execution.taskId) &&
-        !(toolName === 'agora_handoff' && action === 'submit_artifact') && toolName !== 'agora_context')
+    const activeConsultTaskId = execution && store.getSetting('consult:' + execution.taskId) ? execution.taskId : null;
+    const idleConsultTasks = !execution && principal.role === 'worker' && principal.projectId
+      ? (() => {
+          const assigned = store.listTasks({ projectId: principal.projectId })
+            .filter(t => t.projectEpoch === (principal.projectEpoch ?? 1) && t.assignee === principal.agentId);
+          return assigned.length > 0 && assigned.every(t => Boolean(store.getSetting('consult:' + t.taskId))) ? assigned : null;
+        })()
+      : null;
+    if (activeConsultTaskId) {
+      const allowedSubmit = toolName === 'agora_handoff' && action === 'submit_artifact';
+      if (!allowedSubmit && toolName !== 'agora_context') {
+        throw new PolicyForbiddenError('直接审阅只可读取指定材料并向 Chief 提交报告');
+      }
+      if (allowedSubmit) {
+        const reqTaskId = text('taskId');
+        const reqAttemptId = text('attemptId');
+        if ((reqTaskId && reqTaskId !== activeConsultTaskId) || (reqAttemptId && reqAttemptId !== execution!.attemptId)) {
+          throw new PolicyForbiddenError('直接审阅只可向当前审阅任务提交报告');
+        }
+      }
+    } else if (idleConsultTasks && toolName !== 'agora_context') {
       throw new PolicyForbiddenError('直接审阅只可读取指定材料并向 Chief 提交报告');
+    }
     if (principal.projectId && frozen?.includes(principal.projectId) &&
         !['agora_context','agora_roster','agora_read_channel'].includes(toolName) &&
         !(['agora_board','agora_kb','agora_tool'].includes(toolName) && ['read','search','list','inspect','skill_load'].includes(action)))
@@ -78,11 +98,21 @@ export class RoleScopedMcpRouter {
       case 'agora_context': {
         const activeExecution = org.getActiveExecutionContextForAgent(principal.agentId);
         const chief = principal.role === 'chief';
-        const tasks = store.listTasks(chief ? undefined : { projectId: principal.projectId! })
-          .filter(t => chief || t.projectEpoch === (principal.projectEpoch ?? 1))
-          .map(({ taskId, waveId, projectId, status, revision, title, assignee, acceptor }) => ({
-            taskId, waveId, projectId, ...(chief ? {} : { title, assignee, acceptor }), status, revision,
-          }));
+        const mapTask = ({ taskId, waveId, projectId, status, revision, title, assignee, acceptor }: ReturnType<typeof store.listTasks>[number]) => ({
+          taskId, waveId, projectId, ...(chief ? {} : { title, assignee, acceptor }), status, revision,
+        });
+        let tasks;
+        if (activeConsultTaskId) {
+          // Consult reviewers MUST only see their currently executing review task — never sibling project task metadata.
+          const currentTask = store.getTask(activeConsultTaskId);
+          tasks = currentTask ? [mapTask(currentTask)] : [];
+        } else if (idleConsultTasks) {
+          tasks = idleConsultTasks.map(mapTask);
+        } else {
+          tasks = store.listTasks(chief ? undefined : { projectId: principal.projectId! })
+            .filter(t => chief || t.projectEpoch === (principal.projectEpoch ?? 1))
+            .map(mapTask);
+        }
         return {
           principal: {
             workspaceId: principal.workspaceId,
@@ -230,6 +260,9 @@ export class RoleScopedMcpRouter {
                     projectId, targetDir, acceptor: requestedAcceptor ?? (principal.role === 'chief' ? principal.agentId : undefined),
                   })
                 : requestedAcceptor ?? principal.agentId;
+              if (acceptor === assignee) {
+                throw new PolicyForbiddenError(`Task acceptor "${acceptor}" must be independent from assignee "${assignee}"`);
+              }
               if (args.requestedWorkerIds !== undefined) {
                 const overrides = workerSelections(args.requestedWorkerIds, args.workerModels, store.getWave(waveId)?.goal ?? '');
                 org.ensureRequestedWorkers(waveId, targetPrincipal, args.requestedWorkerIds, overrides);
@@ -382,8 +415,12 @@ export class RoleScopedMcpRouter {
         }
 
         if (action === 'resolve_internal') {
+          const requestId = String(args.requestId);
+          if (store.getDependency(requestId)?.contractId === 'human-plan-approval') {
+            throw new PolicyForbiddenError('Human plan approval gates can only be settled via human approval decision');
+          }
           return waitGroupEngine.resolveInternalDependency(actorKey, commandId, {
-            requestId: String(args.requestId),
+            requestId,
             stage: args.stage as 'adopted' | 'rejected' | 'cancelled' | 'timed_out',
             ...(typeof args.adoptedRevision === 'number' ? { adoptedRevision: args.adoptedRevision } : {}),
           });

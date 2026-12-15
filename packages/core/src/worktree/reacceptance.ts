@@ -40,7 +40,7 @@ export function requireReacceptance(store: WorkspaceStateStore, wt: WorktreeReco
     if (latest?.versionRef === mergedCommitSha && latest.verdict === 'accepted') continue;
     const bumped = store.updateTask(taskId, { status: 'awaiting_review', bumpRevision: true });
     const { attemptId } = store.createAttempt({
-      taskId, taskRevision: bumped.revision, executorAgentId,
+      taskId, taskRevision: bumped.revision, executorAgentId: task.assignee,
       turnId: `merge-turn-${wt.worktreeId}-${randomUUID().slice(0, 6)}`,
       retryReason: 'worktree_merge_reacceptance:' + wt.worktreeId,
     });

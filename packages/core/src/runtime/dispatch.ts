@@ -18,7 +18,7 @@ import { WaitGroupEngine } from '../waitgroup/waitgroup-engine.js';
 import { ParallelWorktrees } from '../worktree/parallel-worktrees.js';
 import { WorktreeManager } from '../worktree/worktree-manager.js';
 import type { AgentRuntimeBinding } from '../org/runtime.js';
-import { SessionRegistry, startExecution } from './sessions.js';
+import { SessionRegistry, startExecution, type SessionIsolationContext } from './sessions.js';
 import {
   consumeTurn, turnRecord, cancelled, formatHumanAnswersSuffix, type OrchestratorSubscriber,
 } from './turn-stream.js';
@@ -555,10 +555,42 @@ export class TurnDispatcher {
     let externallyDispatched = false;
 
     try {
-      const reviewing = input.prompt.startsWith('[COORD:ORG_ALLOCATE]') || input.prompt.startsWith('[COORD:REVIEW_ARTIFACT]') ||
-        !!(input.waveId && store.getSetting('readOnly.wave:' + input.waveId));
+      const isReview = input.prompt.startsWith('[COORD:REVIEW_ARTIFACT]');
+      const isOrgAllocate = input.prompt.startsWith('[COORD:ORG_ALLOCATE]');
+      const isOrgOffboard = input.prompt.startsWith('[COORD:ORG_OFFBOARD]');
+      const isReadOnlyWave = Boolean(input.waveId && store.getSetting('readOnly.wave:' + input.waveId));
+      const reviewing = isOrgAllocate || isReview || isReadOnlyWave;
+      let isolationContext: SessionIsolationContext;
+      if (isReview) {
+        const artifactIds = [...new Set([...input.prompt.matchAll(/\bartifactId=([^\s|]+)/g)].map((m) => m[1]!))].sort();
+        isolationContext = {
+          profile: 'review',
+          scopeId: artifactIds.length > 0 ? 'artifact:' + artifactIds.join(',') : 'turn:' + turnId,
+        };
+      } else if (isOrgAllocate) {
+        const reorgId = /\breorgId=([^\s|]+)/.exec(input.prompt)?.[1];
+        isolationContext = {
+          profile: 'org_allocate',
+          scopeId: reorgId ? 'reorg:' + reorgId : 'turn:' + turnId,
+        };
+      } else if (isOrgOffboard) {
+        isolationContext = {
+          profile: 'org_offboard',
+          scopeId: 'offboard:' + (principal.projectId ?? principal.agentId) + ':' + turnId,
+        };
+      } else if (isReadOnlyWave) {
+        isolationContext = {
+          profile: 'coord_readonly',
+          scopeId: 'wave:' + input.waveId!,
+        };
+      } else {
+        isolationContext = {
+          profile: 'coord',
+          scopeId: input.waveId ? 'wave:' + input.waveId : 'direct',
+        };
+      }
       const bound = await sessions.ensureSessionOpenWithReservedSlot(principal, binding, provider,
-        hostSessionId, releaseResidentReservation, activeCoord.abortController.signal, undefined, reviewing);
+        hostSessionId, releaseResidentReservation, activeCoord.abortController.signal, undefined, reviewing, isolationContext);
       releaseResidentReservation = null;
 
       if (

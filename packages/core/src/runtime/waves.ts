@@ -40,6 +40,40 @@ export interface WaveHost {
   }): Promise<unknown>;
 }
 
+export function getArtifactSelfReviewReason(
+  store: WorkspaceStateStore,
+  art: Artifact,
+  task: StoredTask,
+  reviewerAgentId: string,
+  producingAttempt?: Attempt | null,
+): string | null {
+  if (reviewerAgentId === task.assignee) {
+    return `Agent "${reviewerAgentId}" cannot review their own deliverable for task "${task.taskId}" (assignee/author)`;
+  }
+  const attempt = producingAttempt === undefined ? store.getAttempt(art.attemptId) : producingAttempt;
+  if (attempt && reviewerAgentId === attempt.executorAgentId) {
+    return `Agent "${reviewerAgentId}" cannot review their own deliverable for task "${task.taskId}" (executor of attempt "${attempt.attemptId}")`;
+  }
+  const submittedBy = store.getSetting<string>('artifact.submitter:' + art.artifactId);
+  if (submittedBy && reviewerAgentId === submittedBy) {
+    return `Agent "${reviewerAgentId}" cannot review their own deliverable for task "${task.taskId}" (submitter of artifact "${art.artifactId}")`;
+  }
+  return null;
+}
+
+export function assertArtifactReviewerIndependent(
+  store: WorkspaceStateStore,
+  art: Artifact,
+  task: StoredTask,
+  reviewerAgentId: string,
+  producingAttempt?: Attempt | null,
+): void {
+  const reason = getArtifactSelfReviewReason(store, art, task, reviewerAgentId, producingAttempt);
+  if (reason) {
+    throw new PolicyForbiddenError(reason);
+  }
+}
+
 export function checkArtifactReviewEligibility(store: WorkspaceStateStore,
   art: Artifact,
   task: StoredTask,
@@ -390,7 +424,11 @@ export class WaveDriver {
       if (art.verdict !== 'pending' || !waveTaskIds.has(art.taskId)) continue;
       const task = waveTasks.find((t) => t.taskId === art.taskId);
       if (!task) continue;
-      if (!checkArtifactReviewEligibility(this.context.host.store, art, task).eligible) continue;
+      const eligibility = checkArtifactReviewEligibility(this.context.host.store, art, task);
+      if (!eligibility.eligible) continue;
+      if (getArtifactSelfReviewReason(this.context.host.store, art, task, task.acceptor, eligibility.producingAttempt)) {
+        continue;
+      }
       jobs.push({
         agentId: task.acceptor,
         fingerprint: `review:${art.artifactId}`,

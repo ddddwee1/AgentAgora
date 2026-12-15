@@ -282,7 +282,8 @@ it('defers model changes until the active execution finishes and forwards manual
   expect((await a.cli('message', 'p/named', '保留测试')).data.managerNotified).toBe('p/pm');
   expect((await a.cli('run', 'next', '--project', 'p')).code).toBe(0);
   expect(a.turns.mock.calls[2]![0].prompt).toContain('保留测试');
-  expect(a.open.mock.calls.map(([s]) => s.model)).toEqual(['lead', 'boss', 'later']);
+  // Each independent artifact review opens an isolated review session (lead -> boss review #1 -> later -> boss review #2).
+  expect(a.open.mock.calls.map(([s]) => s.model)).toEqual(['lead', 'boss', 'later', 'boss']);
 });
 
 it('gives reviewers explicit evidence and delivers their feedback on the next revision', async () => {

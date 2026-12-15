@@ -11,6 +11,7 @@ import type { WaveBudgetTracker } from '../scheduler/wave-budget.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
 import type { WaitGroupEngine, InternalDependencyRequestItem } from '../waitgroup/waitgroup-engine.js';
 import type { WorktreeManager } from '../worktree/worktree-manager.js';
+import { registerPlanApprovalGate } from './plan-approval-gate.js';
 
 export interface CollaborationPresetOptions {
   readonly store: WorkspaceStateStore;
@@ -83,7 +84,7 @@ export class CollaborationPresetService {
     commandId: string,
     input: CollaborationPresetInput,
   ): CollaborationPresetResult {
-    const { store, policyGate, budgetTracker, worktreeManager, waitGroupEngine, approvalHub } = this.services;
+    const { store, policyGate, budgetTracker, worktreeManager, waitGroupEngine } = this.services;
     const verified = policyGate.assertPrincipalActive(caller);
     if (verified.role === 'worker') deny('Only project PM or Chief may launch collaboration presets');
     if (verified.role === 'pm' && verified.projectId !== input.projectId)
@@ -114,14 +115,20 @@ export class CollaborationPresetService {
         store.updateTask(waiting.taskId, { status: 'waiting_dependency' });
         waitGroupEngine.markOriginTurnEnded(originTurnId);
         const gate = kind === 'plan-exec' && input.requireHumanPlanApproval;
-        const approval = gate ? approvalHub.recordAssetPromotionApproval({
-          assetRef: {
-            assetType: 'knowledge', assetId: 'plan-gate:' + dependencies[1]!.requestId,
-            candidateSnapshotHash: tasks[0]!.taskId, targetScope: 'project:' + projectId,
-          },
-          summary: `Approve /plan-exec execution gate for "${goal}" (wave=${wave.waveId}, planTask=${tasks[0]!.taskId}, execTask=${waiting.taskId})`,
+        // Defer plan-gate approval creation until the plan artifact passes independent acceptance.
+        // Reserve initialApprovalId for the first accepted revision; never bind taskId as snapshot hash!
+        const registeredGate = gate ? registerPlanApprovalGate(store, {
+          planTaskId: tasks[0]!.taskId,
+          execTaskId: waiting.taskId,
+          plannerAgentId: tasks[0]!.assignee,
+          handlerAgentId: pm.agentId,
+          waveId: wave.waveId,
+          projectId,
+          goal,
+          waitGroupId: waitGroup.waitGroupId,
+          gateRequestId: dependencies[1]!.requestId,
         }) : null;
-        const receipt = approval?.approvalId ? { approvalId: approval.approvalId } : {};
+        const receipt = registeredGate ? { approvalId: registeredGate.initialApprovalId } : {};
         store.appendEvent('preset.launched', {
           ...context, taskIds: tasks.map(t => t.taskId), waitGroupId: waitGroup.waitGroupId, ...receipt,
           ...(kind === 'compare' ? { worktreeIds: worktrees.map(w => w.worktreeId) } : {}),

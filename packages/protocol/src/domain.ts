@@ -198,6 +198,10 @@ export type ReconcileAction = z.infer<typeof ReconcileActionSchema>;
 export const AssetApprovalRefSchema = z.object({
   assetType: z.enum(['knowledge', 'tool', 'skill']),
   ...nonempty('assetId', 'candidateSnapshotHash', 'targetScope'),
+  artifactId: z.string().min(1).optional(),
+  revision: z.number().int().positive().optional(),
+  versionRef: z.string().min(1).optional(),
+  contentHash: z.string().min(1).optional(),
 });
 export type AssetApprovalRef = z.infer<typeof AssetApprovalRefSchema>;
 

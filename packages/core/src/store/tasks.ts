@@ -3,6 +3,8 @@ import type { TaskContractAdoption, TaskStatus, WaveBudget } from '@agora/protoc
 import { EntityNotFoundError } from '../errors.js';
 import type { StoredTask, StoredWave } from './records.js';
 import { randomUUID } from 'node:crypto';
+import { invalidatePlanApprovalGateOnPlanRevision } from '../presets/plan-approval-gate.js';
+import type { WorkspaceStateStore } from './state-store.js';
 import { SqlStore, type Input, type Patch } from './sql-store.js';
 
 export abstract class TasksStore extends SqlStore {
@@ -80,6 +82,11 @@ export abstract class TasksStore extends SqlStore {
       this.change(`UPDATE resume_intents SET status = 'cancelled', updated_at = ?
         WHERE workspace_id = ? AND task_id = ? AND status = 'queued' AND task_revision < ?`,
         now, this.workspaceId, taskId, revision);
+      invalidatePlanApprovalGateOnPlanRevision(
+        this as unknown as WorkspaceStateStore,
+        taskId,
+        'plan_revision_bumped',
+      );
     }
     if (status !== current.status || revision !== current.revision) {
       this.appendEvent('task.updated', {

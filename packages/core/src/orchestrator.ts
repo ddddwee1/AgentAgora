@@ -27,6 +27,13 @@ import { MemberModels, resolveModel, type ModelInput } from './org/models.js';
 import { TopologyManager } from './org/topology-manager.js';
 import { PolicyGate } from './policy/policy-gate.js';
 import { CollaborationPresetService } from './presets/collaboration-presets.js';
+import {
+  activatePlanApprovalGate,
+  getPlanApprovalGate,
+  invalidatePlanApprovalGateOnPlanRevision,
+  recordPlanGateDecision,
+  verifyPlanGateApproval,
+} from './presets/plan-approval-gate.js';
 import { ReconciliationManager } from './reconcile/reconciliation-manager.js';
 import { ThreePoolScheduler } from './scheduler/three-pool-scheduler.js';
 import { WaveBudgetTracker } from './scheduler/wave-budget.js';
@@ -37,7 +44,7 @@ import { WorktreeManager } from './worktree/worktree-manager.js';
 import type { AgentRuntimeBinding } from './org/runtime.js';
 import { SessionRegistry, type ActiveTaskExecution } from './runtime/sessions.js';
 import type { OrchestratorSubscriber } from './runtime/turn-stream.js';
-import { WaveDriver, checkArtifactReviewEligibility } from './runtime/waves.js';
+import { WaveDriver, assertArtifactReviewerIndependent, checkArtifactReviewEligibility } from './runtime/waves.js';
 import { TurnDispatcher } from './runtime/dispatch.js';
 import type { RunWaveOptions } from './runtime/contracts.js';
 
@@ -785,6 +792,11 @@ export class AgoraOrchestrator {
         invalid('INVALID_DELIVERY', 'A version and at most 8000 characters of evidence are required');
       const evidence = this.parallel.evidence(task, input, this.sessions.activeTaskExecutions.get(input.attemptId));
       const artifact = this.store.createArtifact({ ...input, evidence });
+      this.store.setSetting('artifact.submitter:' + artifact.artifactId, verified.agentId);
+      const planGate = getPlanApprovalGate(this.store, task.taskId);
+      if (planGate?.boundVersion && planGate.boundVersion.artifactId !== artifact.artifactId) {
+        invalidatePlanApprovalGateOnPlanRevision(this.store, task.taskId, 'new_plan_artifact_submitted');
+      }
       if (task.status !== 'succeeded' && task.status !== 'cancelled' && attempt.status === 'succeeded') {
         this.store.updateTask(task.taskId, { status: 'awaiting_review' });
       }
@@ -804,9 +816,11 @@ export class AgoraOrchestrator {
     const { replayed, result } = command(this.store, actorKey, commandId, 'artifact.review', input, () => {
       const art = required(this.store.getArtifact(input.artifactId), 'Artifact', input.artifactId);
       const task = required(this.store.getTask(art.taskId), 'Task', art.taskId);
-      if (verified.role === 'pm' && verified.agentId === task.assignee)
-        deny('A PM cannot review their own deliverable');
-      if (task.acceptor !== verified.agentId && verified.role !== 'chief')
+      // CE2: Unconditionally forbid self-review across ALL roles (author/assignee, actual executor, submitter),
+      // and forbid ANY role (including Chief) from bypassing the designated acceptor.
+      const producingAttempt = this.store.getAttempt(art.attemptId);
+      assertArtifactReviewerIndependent(this.store, art, task, verified.agentId, producingAttempt);
+      if (task.acceptor !== verified.agentId)
         deny(`Agent "${verified.agentId}" is not the designated acceptor "${task.acceptor}" for task "${task.taskId}"`);
 
       // Unified final-acceptance eligibility gate (shared with collectPendingCoordinationJobs, re-checked atomically here!)
@@ -814,6 +828,7 @@ export class AgoraOrchestrator {
       if (!eligibility.eligible) {
         throw eligibility.error;
       }
+      assertArtifactReviewerIndependent(this.store, art, task, verified.agentId, eligibility.producingAttempt);
 
       const { changed, artifact: updated } = this.store.recordArtifactVerdict(
         art.artifactId,
@@ -835,6 +850,7 @@ export class AgoraOrchestrator {
           ? this.store.updateTask(task.taskId, { status: 'succeeded' })
           : this.store.updateTask(task.taskId, { status: 'ready', bumpRevision: true });
       if (updated.verdict === 'accepted') {
+        activatePlanApprovalGate(this.store, this.approvalHub, nextTask, updated, eligibility.producingAttempt);
         this.waitGroupEngine.onTargetTaskSucceeded(task.taskId);
       }
       return { artifact: updated, taskStatus: nextTask.status };
@@ -871,11 +887,24 @@ export class AgoraOrchestrator {
     commandId: string,
     input: { readonly approvalId: string; readonly decision: Parameters<ApprovalHub['decideApproval']>[2]['decision'] },
   ) {
-    const res = await this.approvalHub.decideApproval(actorKey, commandId, input, async (hostSessionId, ref, decision) => {
-      const bound = this.sessions.boundSessions.get(hostSessionId);
-      if (!bound) return 'stale';
-      return bound.provider.respondApproval(hostSessionId, ref, decision);
-    });
+    const res = await this.approvalHub.decideApproval(
+      actorKey,
+      commandId,
+      input,
+      async (hostSessionId, ref, decision) => {
+        const bound = this.sessions.boundSessions.get(hostSessionId);
+        if (!bound) return 'stale';
+        return bound.provider.respondApproval(hostSessionId, ref, decision);
+      },
+      (current) => {
+        if (current.targetKind === 'asset_promotion' && current.assetRef?.assetId.startsWith('plan-gate:')) {
+          const check = verifyPlanGateApproval(this.store, current);
+          if (!check.valid) {
+            conflict('STALE_PLAN_APPROVAL', `Plan approval "${current.approvalId}" is no longer valid: ${check.reason}`);
+          }
+        }
+      },
+    );
     if (res.approval.targetKind === 'native_tool') {
       const host = this.store.getApproval(input.approvalId)?.hostSessionId;
       if (host) this.scheduler.touchResidentSession(host, {
@@ -886,6 +915,7 @@ export class AgoraOrchestrator {
       const effectiveDecision = res.approval.decision ?? input.decision;
       if (res.approval.assetRef.assetId.startsWith('plan-gate:')) {
         const requestId = res.approval.assetRef.assetId.slice('plan-gate:'.length);
+        recordPlanGateDecision(this.store, res.approval.approvalId, effectiveDecision === 'deny' ? 'rejected' : 'approved');
         this.waitGroupEngine.resolveInternalDependency(actorKey, `${commandId}:plan-gate`, {
           requestId,
           stage: effectiveDecision === 'deny' ? 'rejected' : 'adopted',
@@ -945,6 +975,18 @@ export class AgoraOrchestrator {
           status: 'rejected',
           reviewNote: 'Approval expired',
         });
+      }
+      const expiredApr = this.store.getApproval(aprId);
+      if (expiredApr?.targetKind === 'asset_promotion' && expiredApr.assetRef?.assetId.startsWith('plan-gate:')) {
+        recordPlanGateDecision(this.store, aprId, 'rejected');
+        const requestId = expiredApr.assetRef.assetId.slice('plan-gate:'.length);
+        const dep = this.store.getDependency(requestId);
+        if (dep && dep.stage === 'requested') {
+          this.waitGroupEngine.resolveInternalDependency(formatUserActorKey('system'), `expire-${aprId}`, {
+            requestId,
+            stage: 'timed_out',
+          });
+        }
       }
     }
     const expiredUserInputs = this.approvalHub.sweepExpiredUserInputs(now);

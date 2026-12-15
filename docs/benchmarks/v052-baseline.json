@@ -1,0 +1,651 @@
+{
+  "schemaVersion": 1,
+  "benchmarkName": "agent-agora-architecture-baseline",
+  "git": {
+    "commit": "2b907918b08c26678d8dfadb52f7c4bc7d870b33",
+    "shortCommit": "2b90791",
+    "dirty": true
+  },
+  "runtime": {
+    "nodeVersion": "v22.22.2",
+    "platform": "darwin",
+    "arch": "arm64"
+  },
+  "capturedAt": "2026-12-15T18:39:05.795Z",
+  "datasetSpec": {
+    "projects": 3,
+    "workersPerProject": 4,
+    "waves": 10,
+    "tasksPerWave": 25,
+    "totalTasks": 250,
+    "readOnlyTaskModulo": 2,
+    "autoTreeTasks": 60,
+    "waitGroups": 50,
+    "dependenciesPerWaitGroup": 2,
+    "externalDependencies": 20,
+    "executionIntents": 25,
+    "approvals": 10,
+    "userInputs": 10,
+    "contracts": 10,
+    "channelMessages": 300,
+    "extraTurnOutputEvents": 1200,
+    "pagingPageSize100Iterations": 200,
+    "pagingPageSize500Iterations": 100,
+    "pagingWarmupIterations": 20
+  },
+  "tableRowCounts": {
+    "agent_runtime_bindings": 16,
+    "approvals": 10,
+    "artifacts": 245,
+    "attempts": 250,
+    "board_items": 0,
+    "channel_messages": 300,
+    "contract_owners": 0,
+    "contracts": 10,
+    "dependencies": 100,
+    "directory_locks": 0,
+    "directory_write_generations": 0,
+    "events": 2878,
+    "execution_intents": 25,
+    "external_dependencies": 20,
+    "idempotency_keys": 15,
+    "kb_promotions": 0,
+    "l1_tool_candidates": 0,
+    "meta": 1,
+    "org_reorgs": 0,
+    "principals": 16,
+    "projects": 3,
+    "resume_intents": 0,
+    "session_checkpoints": 0,
+    "session_generations": 0,
+    "task_contract_adoptions": 0,
+    "tasks": 250,
+    "tool_promotions": 0,
+    "turns": 0,
+    "user_inputs": 10,
+    "wait_groups": 50,
+    "waves": 10,
+    "workspace_settings": 186,
+    "workspace_tool_assets": 0,
+    "worktrees": 0
+  },
+  "metrics": {
+    "sql": {
+      "buildWorkspaceSnapshot": {
+        "durationMs": 6.2512,
+        "sqlCount": 773,
+        "rowsReturned": 2015,
+        "estimatedRowsVisited": 2496,
+        "fullTableScans": 0,
+        "workspaceWideScans": 18,
+        "byTable": {
+          "tasks": {
+            "sqlCount": 2,
+            "fullScans": 0,
+            "workspaceWideScans": 2,
+            "rowsVisited": 500,
+            "rowsReturned": 500
+          },
+          "workspace_settings": {
+            "sqlCount": 751,
+            "fullScans": 0,
+            "workspaceWideScans": 0,
+            "rowsVisited": 751,
+            "rowsReturned": 310
+          },
+          "approvals": {
+            "sqlCount": 2,
+            "fullScans": 0,
+            "workspaceWideScans": 2,
+            "rowsVisited": 20,
+            "rowsReturned": 13
+          },
+          "user_inputs": {
+            "sqlCount": 2,
+            "fullScans": 0,
+            "workspaceWideScans": 2,
+            "rowsVisited": 20,
+            "rowsReturned": 12
+          },
+          "execution_intents": {
+            "sqlCount": 2,
+            "fullScans": 0,
+            "workspaceWideScans": 2,
+            "rowsVisited": 50,
+            "rowsReturned": 25
+          },
+          "events": {
+            "sqlCount": 2,
+            "fullScans": 0,
+            "workspaceWideScans": 0,
+            "rowsVisited": 401,
+            "rowsReturned": 401
+          },
+          "waves": {
+            "sqlCount": 1,
+            "fullScans": 0,
+            "workspaceWideScans": 1,
+            "rowsVisited": 10,
+            "rowsReturned": 10
+          },
+          "wait_groups": {
+            "sqlCount": 1,
+            "fullScans": 0,
+            "workspaceWideScans": 1,
+            "rowsVisited": 50,
+            "rowsReturned": 50
+          },
+          "dependencies": {
+            "sqlCount": 1,
+            "fullScans": 0,
+            "workspaceWideScans": 1,
+            "rowsVisited": 100,
+            "rowsReturned": 100
+          },
+          "external_dependencies": {
+            "sqlCount": 1,
+            "fullScans": 0,
+            "workspaceWideScans": 1,
+            "rowsVisited": 20,
+            "rowsReturned": 20
+          },
+          "artifacts": {
+            "sqlCount": 1,
+            "fullScans": 0,
+            "workspaceWideScans": 1,
+            "rowsVisited": 245,
+            "rowsReturned": 245
+          },
+          "contracts": {
+            "sqlCount": 1,
+            "fullScans": 0,
+            "workspaceWideScans": 1,
+            "rowsVisited": 10,
+            "rowsReturned": 10
+          },
+          "channel_messages": {
+            "sqlCount": 1,
+            "fullScans": 0,
+            "workspaceWideScans": 1,
+            "rowsVisited": 300,
+            "rowsReturned": 300
+          },
+          "principals": {
+            "sqlCount": 1,
+            "fullScans": 0,
+            "workspaceWideScans": 1,
+            "rowsVisited": 16,
+            "rowsReturned": 16
+          },
+          "projects": {
+            "sqlCount": 1,
+            "fullScans": 0,
+            "workspaceWideScans": 1,
+            "rowsVisited": 3,
+            "rowsReturned": 3
+          },
+          "org_reorgs": {
+            "sqlCount": 1,
+            "fullScans": 0,
+            "workspaceWideScans": 1,
+            "rowsVisited": 0,
+            "rowsReturned": 0
+          }
+        }
+      },
+      "evaluateWaveSummary": {
+        "durationMs": 0.7229,
+        "sqlCount": 34,
+        "rowsReturned": 316,
+        "estimatedRowsVisited": 364,
+        "fullTableScans": 0,
+        "workspaceWideScans": 4,
+        "byTable": {
+          "waves": {
+            "sqlCount": 2,
+            "fullScans": 0,
+            "workspaceWideScans": 0,
+            "rowsVisited": 2,
+            "rowsReturned": 2
+          },
+          "tasks": {
+            "sqlCount": 1,
+            "fullScans": 0,
+            "workspaceWideScans": 0,
+            "rowsVisited": 25,
+            "rowsReturned": 25
+          },
+          "workspace_settings": {
+            "sqlCount": 27,
+            "fullScans": 0,
+            "workspaceWideScans": 0,
+            "rowsVisited": 27,
+            "rowsReturned": 12
+          },
+          "execution_intents": {
+            "sqlCount": 2,
+            "fullScans": 0,
+            "workspaceWideScans": 2,
+            "rowsVisited": 50,
+            "rowsReturned": 25
+          },
+          "user_inputs": {
+            "sqlCount": 1,
+            "fullScans": 0,
+            "workspaceWideScans": 1,
+            "rowsVisited": 10,
+            "rowsReturned": 2
+          },
+          "attempts": {
+            "sqlCount": 1,
+            "fullScans": 0,
+            "workspaceWideScans": 1,
+            "rowsVisited": 250,
+            "rowsReturned": 250
+          }
+        }
+      },
+      "listWaveTasks": {
+        "durationMs": 0.1458,
+        "sqlCount": 26,
+        "rowsReturned": 37,
+        "estimatedRowsVisited": 50,
+        "fullTableScans": 0,
+        "workspaceWideScans": 0,
+        "byTable": {
+          "tasks": {
+            "sqlCount": 1,
+            "fullScans": 0,
+            "workspaceWideScans": 0,
+            "rowsVisited": 25,
+            "rowsReturned": 25
+          },
+          "workspace_settings": {
+            "sqlCount": 25,
+            "fullScans": 0,
+            "workspaceWideScans": 0,
+            "rowsVisited": 25,
+            "rowsReturned": 12
+          }
+        }
+      },
+      "waveSchedulingReadCycle": {
+        "durationMs": 5.8863,
+        "sqlCount": 114,
+        "rowsReturned": 750,
+        "estimatedRowsVisited": 6339,
+        "fullTableScans": 0,
+        "workspaceWideScans": 48,
+        "byTable": {
+          "waves": {
+            "sqlCount": 2,
+            "fullScans": 0,
+            "workspaceWideScans": 0,
+            "rowsVisited": 2,
+            "rowsReturned": 2
+          },
+          "tasks": {
+            "sqlCount": 2,
+            "fullScans": 0,
+            "workspaceWideScans": 0,
+            "rowsVisited": 50,
+            "rowsReturned": 50
+          },
+          "workspace_settings": {
+            "sqlCount": 52,
+            "fullScans": 0,
+            "workspaceWideScans": 0,
+            "rowsVisited": 52,
+            "rowsReturned": 24
+          },
+          "execution_intents": {
+            "sqlCount": 2,
+            "fullScans": 0,
+            "workspaceWideScans": 2,
+            "rowsVisited": 50,
+            "rowsReturned": 25
+          },
+          "user_inputs": {
+            "sqlCount": 11,
+            "fullScans": 0,
+            "workspaceWideScans": 11,
+            "rowsVisited": 110,
+            "rowsReturned": 2
+          },
+          "attempts": {
+            "sqlCount": 21,
+            "fullScans": 0,
+            "workspaceWideScans": 11,
+            "rowsVisited": 2760,
+            "rowsReturned": 270
+          },
+          "resume_intents": {
+            "sqlCount": 1,
+            "fullScans": 0,
+            "workspaceWideScans": 1,
+            "rowsVisited": 0,
+            "rowsReturned": 0
+          },
+          "artifacts": {
+            "sqlCount": 11,
+            "fullScans": 0,
+            "workspaceWideScans": 11,
+            "rowsVisited": 2695,
+            "rowsReturned": 255
+          },
+          "wait_groups": {
+            "sqlCount": 10,
+            "fullScans": 0,
+            "workspaceWideScans": 10,
+            "rowsVisited": 500,
+            "rowsReturned": 2
+          },
+          "dependencies": {
+            "sqlCount": 1,
+            "fullScans": 0,
+            "workspaceWideScans": 1,
+            "rowsVisited": 100,
+            "rowsReturned": 100
+          },
+          "external_dependencies": {
+            "sqlCount": 1,
+            "fullScans": 0,
+            "workspaceWideScans": 1,
+            "rowsVisited": 20,
+            "rowsReturned": 20
+          }
+        }
+      }
+    },
+    "snapshot": {
+      "workspaceSnapshotBytes": 480159,
+      "workspaceSnapshotKiB": 468.91,
+      "workspaceSnapshotBySectionBytes": {
+        "workspaceId": 10,
+        "daemonEpoch": 1,
+        "snapshotSeq": 4,
+        "capturedAt": 13,
+        "scheduler": 246,
+        "waves": 2989,
+        "tasks": 92085,
+        "waitGroups": 17006,
+        "dependencies": 37186,
+        "externalDependencies": 8294,
+        "artifacts": 122291,
+        "approvals": 4413,
+        "userInputs": 5373,
+        "executionIntents": 10508,
+        "contracts": 2854,
+        "messages": 98221,
+        "recentTurnOutputs": 68801,
+        "principals": 6987,
+        "projects": 892,
+        "residentAgentIds": 2,
+        "models": 1281,
+        "profiles": 383
+      },
+      "remoteStateFrameBytes": 81210,
+      "remoteStateFrameKiB": 79.31,
+      "remoteHeavyFrameBytes": 159018,
+      "remoteHeavyFrameKiB": 155.29,
+      "remoteFrameLimitBytes": 990000,
+      "exceedsRemoteFrameLimit": false,
+      "heavyExceedsRemoteFrameLimit": false
+    },
+    "paging": {
+      "totalEvents": 2878,
+      "latestSeq": 2878,
+      "eventsPage100": {
+        "pageSize": 100,
+        "iterations": 200,
+        "minMs": 0.0783,
+        "meanMs": 0.0877,
+        "p50Ms": 0.0837,
+        "p95Ms": 0.0948,
+        "p99Ms": 0.123,
+        "maxMs": 0.4517,
+        "avgEventsPerPage": 100,
+        "sqlPerPage": 1,
+        "rowsVisitedPerPage": 100
+      },
+      "remoteHistoryPage100": {
+        "pageSize": 100,
+        "iterations": 200,
+        "minMs": 0.0808,
+        "meanMs": 0.092,
+        "p50Ms": 0.0886,
+        "p95Ms": 0.1007,
+        "p99Ms": 0.1275,
+        "maxMs": 0.4531,
+        "avgSerializedPageBytes": 834.16
+      },
+      "eventsPage500": {
+        "pageSize": 500,
+        "iterations": 100,
+        "minMs": 0.3488,
+        "meanMs": 0.3736,
+        "p50Ms": 0.3682,
+        "p95Ms": 0.397,
+        "p99Ms": 0.5367,
+        "maxMs": 0.592,
+        "sqlPerPage": 1,
+        "rowsVisitedPerPage": 500
+      }
+    },
+    "mcpSchema": {
+      "tokenFormula": {
+        "bytesDiv4": "Math.ceil(Buffer.byteLength(JSON.stringify(tools), \"utf8\") / 4)",
+        "wordPunct": "(JSON.stringify(tools).match(/[A-Za-z0-9_]+|[^\\sA-Za-z0-9_]/g) ?? []).length"
+      },
+      "weightedPerTurnAvgTokensBytesDiv4": 2154,
+      "weightedPerTurnAvgTokensWordPunct": 3209.5,
+      "profiles": {
+        "chief_normal": {
+          "toolCount": 13,
+          "totalPropertyCount": 125,
+          "handoffPropertyCount": 32,
+          "schemaBytes": 9516,
+          "schemaChars": 9516,
+          "estimatedTokensBytesDiv4": 2379,
+          "estimatedTokensWordPunct": 3514
+        },
+        "pm_normal": {
+          "toolCount": 12,
+          "totalPropertyCount": 125,
+          "handoffPropertyCount": 32,
+          "schemaBytes": 8932,
+          "schemaChars": 8932,
+          "estimatedTokensBytesDiv4": 2233,
+          "estimatedTokensWordPunct": 3358
+        },
+        "worker_normal": {
+          "toolCount": 11,
+          "totalPropertyCount": 111,
+          "handoffPropertyCount": 32,
+          "schemaBytes": 8005,
+          "schemaChars": 8005,
+          "estimatedTokensBytesDiv4": 2002,
+          "estimatedTokensWordPunct": 2983
+        },
+        "worker_consult_active": {
+          "toolCount": 11,
+          "totalPropertyCount": 111,
+          "handoffPropertyCount": 32,
+          "schemaBytes": 8005,
+          "schemaChars": 8005,
+          "estimatedTokensBytesDiv4": 2002,
+          "estimatedTokensWordPunct": 2983
+        },
+        "chief_setup_only": {
+          "toolCount": 0,
+          "totalPropertyCount": 0,
+          "handoffPropertyCount": 0,
+          "schemaBytes": 2,
+          "schemaChars": 2,
+          "estimatedTokensBytesDiv4": 1,
+          "estimatedTokensWordPunct": 2,
+          "note": "setupOnly sessions inject 0 MCP servers"
+        }
+      }
+    },
+    "misinvocationAndRetry": {
+      "consultCatalogExposureMisalignment": {
+        "advertisedTools": 11,
+        "allowedTools": 2,
+        "forbiddenAdvertisedTools": 9,
+        "advertisedHandoffActions": 5,
+        "forbiddenAdvertisedHandoffActions": 4,
+        "forbiddenAdvertisedToolRate": 0.8182,
+        "forbiddenAdvertisedHandoffActionRate": 0.8
+      },
+      "scriptedProbeSuite": {
+        "totalCalls": 23,
+        "rejectedCalls": 18,
+        "misinvocationRate": 0.7826,
+        "retriedCalls": 18,
+        "retryRate": 0.7826,
+        "silentRerouteCount": 1,
+        "breakdown": [
+          {
+            "label": "consult_advertised:agora_roster",
+            "ok": false,
+            "retried": true,
+            "errorCode": "POLICY_FORBIDDEN"
+          },
+          {
+            "label": "consult_advertised:agora_context",
+            "ok": true,
+            "retried": false,
+            "resultSummary": "object"
+          },
+          {
+            "label": "consult_advertised:agora_read_channel",
+            "ok": false,
+            "retried": true,
+            "errorCode": "POLICY_FORBIDDEN"
+          },
+          {
+            "label": "consult_advertised:agora_board",
+            "ok": false,
+            "retried": true,
+            "errorCode": "POLICY_FORBIDDEN"
+          },
+          {
+            "label": "consult_advertised:agora_send",
+            "ok": false,
+            "retried": true,
+            "errorCode": "POLICY_FORBIDDEN"
+          },
+          {
+            "label": "consult_advertised:agora_handoff",
+            "ok": true,
+            "retried": false,
+            "resultSummary": "object"
+          },
+          {
+            "label": "consult_advertised:agora_dependency",
+            "ok": false,
+            "retried": true,
+            "errorCode": "POLICY_FORBIDDEN"
+          },
+          {
+            "label": "consult_advertised:agora_ask_parallel",
+            "ok": false,
+            "retried": true,
+            "errorCode": "POLICY_FORBIDDEN"
+          },
+          {
+            "label": "consult_advertised:agora_commit",
+            "ok": false,
+            "retried": true,
+            "errorCode": "POLICY_FORBIDDEN"
+          },
+          {
+            "label": "consult_advertised:agora_kb",
+            "ok": false,
+            "retried": true,
+            "errorCode": "POLICY_FORBIDDEN"
+          },
+          {
+            "label": "consult_advertised:agora_tool",
+            "ok": false,
+            "retried": true,
+            "errorCode": "POLICY_FORBIDDEN"
+          },
+          {
+            "label": "consult_handoff_action:consult",
+            "ok": false,
+            "retried": true,
+            "errorCode": "POLICY_FORBIDDEN"
+          },
+          {
+            "label": "consult_handoff_action:delegate",
+            "ok": false,
+            "retried": true,
+            "errorCode": "POLICY_FORBIDDEN"
+          },
+          {
+            "label": "consult_handoff_action:review_artifact",
+            "ok": false,
+            "retried": true,
+            "errorCode": "POLICY_FORBIDDEN"
+          },
+          {
+            "label": "consult_handoff_action:launch_preset",
+            "ok": false,
+            "retried": true,
+            "errorCode": "POLICY_FORBIDDEN"
+          },
+          {
+            "label": "worker_handoff_delegate",
+            "ok": false,
+            "retried": true,
+            "errorCode": "POLICY_FORBIDDEN"
+          },
+          {
+            "label": "worker_handoff_consult",
+            "ok": false,
+            "retried": true,
+            "errorCode": "CHIEF_ONLY"
+          },
+          {
+            "label": "worker_handoff_launch_preset",
+            "ok": false,
+            "retried": true,
+            "errorCode": "POLICY_FORBIDDEN"
+          },
+          {
+            "label": "chief_consult_flat_model_field",
+            "ok": false,
+            "retried": true,
+            "errorCode": "Error"
+          },
+          {
+            "label": "chief_delegate_workerModels_without_ids",
+            "ok": false,
+            "retried": true,
+            "errorCode": "Error"
+          },
+          {
+            "label": "pm_roster_control",
+            "ok": true,
+            "retried": false,
+            "resultSummary": "object"
+          },
+          {
+            "label": "chief_context_control",
+            "ok": true,
+            "retried": false,
+            "resultSummary": "object"
+          },
+          {
+            "label": "worker_context_control",
+            "ok": true,
+            "retried": false,
+            "resultSummary": "object"
+          }
+        ]
+      }
+    }
+  }
+}
