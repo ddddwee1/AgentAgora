@@ -8,10 +8,19 @@ import { isDeepStrictEqual } from 'node:util';
 import YAML from 'yaml';
 import {
   type AgentPrincipal, type AgentTemplateConfig, type ProjectConfig, type ResolvedAgoraConfig,
-  TeamPatchSchema, AgentTemplateConfigSchema, parseAgoraConfig, formatAgentActorKey,
+  ProjectConfigSchema, TeamPatchSchema, AgentTemplateConfigSchema, parseAgoraConfig, formatAgentActorKey,
 } from '@agora/protocol';
 import { AgoraCoreError, PolicyForbiddenError } from '../errors.js';
 import { repositories, validateFocus } from './repositories.js';
+import {
+  MAX_YAML_ALIAS_COUNT,
+  assertNonTargetFieldsUnchanged,
+  createYamlIsolationState,
+  isPlainRecord,
+  readOwnRecord,
+  readOwnValue,
+  setYamlPathIsolated,
+} from './yaml-config.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 
 export function validName(value: string, label: string): string {
@@ -97,6 +106,23 @@ function formatWaveBudget(budget: ResolvedAgoraConfig['runtime']['waveBudget']) 
     maxDurationMin: budget.maxDurationMs / 60_000,
     maxParallelBranches: budget.maxParallelBranches,
   };
+}
+
+function parseExistingProjects(raw: unknown): {
+  projects: Record<string, ProjectConfig>;
+  projectIds: Set<string>;
+} {
+  const projects: Record<string, ProjectConfig> = {};
+  const projectIds = new Set<string>();
+  if (!isPlainRecord(raw)) return { projects, projectIds };
+  const rawProjects = readOwnRecord(raw, 'projects');
+  if (!rawProjects) return { projects, projectIds };
+  for (const [id, entry] of Object.entries(rawProjects)) {
+    projectIds.add(id);
+    const parsed = ProjectConfigSchema.safeParse(entry);
+    if (parsed.success) projects[id] = parsed.data;
+  }
+  return { projects, projectIds };
 }
 
 export const teamInstructions = [
@@ -203,7 +229,11 @@ export class TeamConfiguration {
     const original = readConfig(file);
     const doc = original?.trim() ? YAML.parseDocument(original) : new YAML.Document({ version: 1 });
     if (doc.errors.length) throw doc.errors[0];
-    const existing = parseAgoraConfig(doc.toJS({ maxAliasCount: 100 }) ?? {});
+    const beforeRaw = doc.toJS({ maxAliasCount: MAX_YAML_ALIAS_COUNT });
+    if (beforeRaw !== null && beforeRaw !== undefined && !isPlainRecord(beforeRaw)) {
+      throw new Error('配置文件根节点必须是 YAML 映射');
+    }
+    const { projects: existingProjects, projectIds: existingProjectIds } = parseExistingProjects(beforeRaw);
     const nextWaveBudget = budgetPatch ? {
       maxTotalTurns: budgetPatch.maxTotalTurns ?? org.config.runtime.waveBudget.maxTotalTurns,
       maxDurationMs: budgetPatch.maxDurationMin !== undefined
@@ -227,15 +257,29 @@ export class TeamConfiguration {
       templates.set(agent, template);
       org.models.assertConfigurable(agent, template);
     };
+    const isolationState = createYamlIsolationState();
+    const allowedPaths: string[][] = [];
+    const replaceableContainers: string[][] = [];
     if (patch.chief) {
       remember(chief.agentId, patch.chief);
-      doc.set('chief', patch.chief);
+      allowedPaths.push(['chief']);
+      setYamlPathIsolated(doc, ['chief'], patch.chief, { state: isolationState });
     }
     if (budgetPatch) {
+      replaceableContainers.push(['runtime', 'waveBudget']);
+      const beforeRuntime = isPlainRecord(beforeRaw) ? readOwnRecord(beforeRaw, 'runtime') : undefined;
+      const beforeBudget = readOwnRecord(beforeRuntime, 'waveBudget');
+      const beforeBudgetIsRecord = beforeBudget !== undefined;
       for (const field of ['maxTotalTurns', 'maxDurationMin', 'maxParallelBranches'] as const) {
         const value = budgetPatch[field];
-        if (value !== undefined && doc.getIn(['runtime', 'waveBudget', field]) !== value) {
-          doc.setIn(['runtime', 'waveBudget', field], value);
+        if (value === undefined) continue;
+        allowedPaths.push(['runtime', 'waveBudget', field]);
+        const currentValue = beforeBudgetIsRecord ? readOwnValue(beforeBudget, field) : undefined;
+        if (!beforeBudgetIsRecord || currentValue !== value) {
+          setYamlPathIsolated(doc, ['runtime', 'waveBudget', field], value, {
+            replaceableInvalidContainers: replaceableContainers,
+            state: isolationState,
+          });
         }
       }
     }
@@ -248,7 +292,7 @@ export class TeamConfiguration {
       const path = input.rootDir ?? live?.rootDir ?? (input.focusPaths?.length ? '.' : id);
       const target = live && resolve(root, path) === live.rootDir ? live.rootDir : projectPath(root, path);
       if (live && live.rootDir !== target) throw new Error('禁止重绑定已有项目目录 ' + id);
-      if (existing.projects[id] && !live) throw new Error('配置文件含工作区外的同名项目 ' + id);
+      if (existingProjectIds.has(id) && !live) throw new Error('配置文件含工作区外的同名项目 ' + id);
       targets.set(id, target);
       const pm = live?.pmAgentId ?? id + '/pm';
       const workers: Record<string, AgentTemplateConfig> = {};
@@ -287,20 +331,26 @@ export class TeamConfiguration {
       const base = ['projects', id];
       for (const field of ['name', 'rootDir', 'focusPaths', 'pm', 'worker', 'collaboration'] as const) {
         const value = spec[field];
-        if (value !== undefined && (input[field] !== undefined || existing.projects[id]?.[field] === undefined)
-            && !isDeepStrictEqual(existing.projects[id]?.[field], value)) {
-          doc.setIn([...base, field], value);
+        if (value !== undefined && (input[field] !== undefined || existingProjects[id]?.[field] === undefined)
+            && !isDeepStrictEqual(existingProjects[id]?.[field], value)) {
+          allowedPaths.push([...base, field]);
+          setYamlPathIsolated(doc, [...base, field], value, { state: isolationState });
         }
       }
       for (const [name, template] of Object.entries(workers)) {
-        const names = existing.projects[id]?.workers ?? {};
+        const names = existingProjects[id]?.workers ?? {};
         const key = Object.hasOwn(names, id + '/' + name) ? id + '/' + name : name;
-        if (seen.has(name) || !names[key]) doc.setIn([...base, 'workers', key], template);
+        if (seen.has(name) || !names[key]) {
+          allowedPaths.push([...base, 'workers', key]);
+          setYamlPathIsolated(doc, [...base, 'workers', key], template, { state: isolationState });
+        }
       }
     }
     const content = doc.toString({ lineWidth: 0 });
-    parseAgoraConfig(YAML.parse(content));
-    const removeMain = ids.length > 0 && !ids.includes('main') && !existing.projects.main && org.pristineMain();
+    const afterRaw = YAML.parse(content, { maxAliasCount: MAX_YAML_ALIAS_COUNT });
+    assertNonTargetFieldsUnchanged(beforeRaw, afterRaw, allowedPaths, replaceableContainers);
+    parseAgoraConfig(afterRaw === null || afterRaw === undefined ? {} : afterRaw);
+    const removeMain = ids.length > 0 && !ids.includes('main') && !existingProjectIds.has('main') && org.pristineMain();
     const result = {
       file, preview, yaml: content, projects: ids, members: [...templates.keys()], replacedDefault: removeMain,
       ...(budgetPatch ? { waveBudget: formatWaveBudget(nextWaveBudget) } : {}),
@@ -340,7 +390,7 @@ export class TeamConfiguration {
             const agentId = id + '/' + name;
             if (!store.getPrincipal(agentId)) org.topologyManager.createWorker(pm, 'setup:' + randomUUID(), { agentId });
           }
-          if (!isDeepStrictEqual(spec.collaboration, existing.projects[id]?.collaboration)) {
+          if (!isDeepStrictEqual(spec.collaboration, existingProjects[id]?.collaboration)) {
             store.setSetting('review.next:' + id, undefined);
           }
         }

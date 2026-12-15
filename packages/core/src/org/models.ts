@@ -4,6 +4,14 @@ import { isDeepStrictEqual } from 'node:util';
 import YAML from 'yaml';
 import { readConfig, replaceConfig } from './team.js';
 import {
+  MAX_YAML_ALIAS_COUNT,
+  assertNonTargetFieldsUnchanged,
+  getResolvedPath,
+  isPlainRecord,
+  readOwnRecord,
+  setYamlPathIsolated,
+} from './yaml-config.js';
+import {
   AgentTemplateConfigSchema, EngineKindSchema, EnginesSchema, ModelScopeSchema, parseAgoraConfig,
   type AgoraConfigInput, type ModelScope, type AgentPrincipal, type AgentTemplateConfig,
   type EngineKind, type MemberModel, type ModelChoice, type ModelHold, type ResolvedAgoraConfig,
@@ -21,6 +29,29 @@ export function workspaceModels(source: unknown, engines: readonly EngineKind[])
   if (!raw?.defaults?.pm && !engines.includes('agy-acp')) config.defaults.pm.adapter = 'codex-app-server';
   if (!raw?.defaults?.worker && !engines.includes('codex-app-server')) config.defaults.worker.default!.adapter = 'agy-acp';
   return config;
+}
+
+function extractModelConfigSource(raw: unknown, projectIds: readonly string[]): Record<string, unknown> {
+  if (!isPlainRecord(raw)) return {};
+  const source: Record<string, unknown> = {};
+  if (Object.hasOwn(raw, 'engines') && raw.engines !== undefined) source.engines = raw.engines;
+  if (Object.hasOwn(raw, 'chief') && raw.chief !== undefined) source.chief = raw.chief;
+  if (Object.hasOwn(raw, 'defaults') && raw.defaults !== undefined) source.defaults = raw.defaults;
+  const rawProjects = readOwnRecord(raw, 'projects');
+  if (rawProjects) {
+    const projects: Record<string, Record<string, unknown>> = {};
+    for (const key of projectIds) {
+      const entry = readOwnRecord(rawProjects, key);
+      if (!entry) continue;
+      const picked: Record<string, unknown> = {};
+      if (Object.hasOwn(entry, 'pm') && entry.pm !== undefined) picked.pm = entry.pm;
+      if (Object.hasOwn(entry, 'worker') && entry.worker !== undefined) picked.worker = entry.worker;
+      if (Object.hasOwn(entry, 'workers') && entry.workers !== undefined) picked.workers = entry.workers;
+      projects[key] = picked;
+    }
+    if (Object.keys(projects).length) source.projects = projects;
+  }
+  return source;
 }
 
 function concrete(config: ResolvedAgoraConfig, choice: ModelChoice) {
@@ -104,6 +135,19 @@ export class MemberModels {
       if (update) throw doc.errors[0];
       return; // An already-open workspace keeps its last complete configuration during a partial edit.
     }
+    let beforeRaw: unknown;
+    try {
+      beforeRaw = doc.toJS({ maxAliasCount: MAX_YAML_ALIAS_COUNT });
+    } catch (error) {
+      if (update) throw error;
+      return;
+    }
+    if (beforeRaw !== null && beforeRaw !== undefined && !isPlainRecord(beforeRaw)) {
+      if (update) throw new Error('配置文件根节点必须是 YAML 映射');
+      return;
+    }
+    let updatedContent: string | undefined;
+    let effectiveRaw: unknown = beforeRaw;
     if (update) {
       const scope = ModelScopeSchema.parse(update.scope);
       const choice = AgentTemplateConfigSchema.parse(update.choice);
@@ -115,12 +159,16 @@ export class MemberModels {
       const path = engine ? ['engines', scope] : scope === 'chief' ? ['chief'] :
         scope === 'pm' ? ['defaults', 'pm'] : ['defaults', 'worker', 'default'];
       const { model, effort } = concrete(config, choice);
-      const previous = doc.getIn(path, true);
-      const fallbacks = YAML.isMap(previous) ? previous.get('fallbacks') : undefined;
-      doc.setIn(path, engine ? { model, effort } : { ...choice, ...(fallbacks ? { fallbacks } : {}) });
+      const fallbacks = getResolvedPath(beforeRaw, [...path, 'fallbacks']);
+      setYamlPathIsolated(doc, path, engine ? { model, effort } : { ...choice, ...(fallbacks !== undefined ? { fallbacks } : {}) });
+      updatedContent = doc.toString();
+      effectiveRaw = YAML.parse(updatedContent, { maxAliasCount: MAX_YAML_ALIAS_COUNT });
+      assertNonTargetFieldsUnchanged(beforeRaw, effectiveRaw, [path]);
     }
-    const parsed = workspaceModels(doc.toJS({ maxAliasCount: 100 }) ?? {},
-      (['agy-acp', 'codex-app-server'] as const).filter(e => org.hasProvider(e)));
+    const parsed = workspaceModels(
+      extractModelConfigSource(effectiveRaw, Object.keys(config.projects)),
+      (['agy-acp', 'codex-app-server'] as const).filter(e => org.hasProvider(e)),
+    );
     const projects = { ...config.projects };
     for (const [key, existing] of Object.entries(projects)) {
       const source = parsed.projects[key];
@@ -136,7 +184,7 @@ export class MemberModels {
       if (update) {
         if (org.lockManager.inspect(dirname(file))) throw new Error('配置目录正在写入，请稍后重试');
         if (readConfig(file) !== original) throw new Error('配置文件已经发生变化，请重试');
-        replaceConfig(file, doc.toString());
+        replaceConfig(file, updatedContent!);
         store.onRollback(() => original === undefined ? unlinkSync(file) : replaceConfig(file, original));
         store.setSetting('team.preview', undefined);
       }

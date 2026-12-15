@@ -16,6 +16,7 @@ export { validName } from './org/team.js';
 import { validateFocus } from './org/repositories.js';
 import { workspaceModels } from './org/models.js';
 import { readConfig, validName, validateReviewPair } from './org/team.js';
+import { MAX_YAML_ALIAS_COUNT, isPlainRecord, readOwnRecord, readOwnValue } from './org/yaml-config.js';
 
 export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: string; configFile?: string }): AgoraOrchestrator {
   const { dbPath, workspaceId, providers } = options;
@@ -27,7 +28,7 @@ export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: str
   let config = options.config;
   if (firstOpen && !config) {
     const supplied = options.configFile || existsSync(file);
-    const raw = supplied ? YAML.parse(readFileSync(file, 'utf8')) : {};
+    const raw = supplied ? YAML.parse(readFileSync(file, 'utf8'), { maxAliasCount: MAX_YAML_ALIAS_COUNT }) : {};
     config = workspaceModels(raw, (['agy-acp', 'codex-app-server'] as const).filter(e => providers[e]));
   }
   const org = new AgoraOrchestrator({ ...options, config });
@@ -69,38 +70,51 @@ export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: str
       // Only explicit, valid runtime policy or waveBudget fields in its registered YAML replace persisted values.
       const registered = store.getSetting<string>('configFile');
       if (registered) {
-        const doc = YAML.parseDocument(readConfig(registered) ?? '');
-        if (!doc.errors.length) {
-          const mode = PermissionModeSchema.safeParse(doc.getIn(['runtime', 'defaultPermissionMode']));
-          const modeChanged = mode.success && mode.data !== effective.runtime.defaultPermissionMode;
-          const turns = WaveBudgetFieldSchemas.maxTotalTurns.safeParse(doc.getIn(['runtime', 'waveBudget', 'maxTotalTurns']));
-          const durationMin = WaveBudgetFieldSchemas.maxDurationMin.safeParse(doc.getIn(['runtime', 'waveBudget', 'maxDurationMin']));
-          const parallel = WaveBudgetFieldSchemas.maxParallelBranches.safeParse(doc.getIn(['runtime', 'waveBudget', 'maxParallelBranches']));
-          const nextWaveBudget = {
-            maxTotalTurns: turns.success ? turns.data : effective.runtime.waveBudget.maxTotalTurns,
-            maxDurationMs: durationMin.success
-              ? Math.round(durationMin.data * 60_000)
-              : effective.runtime.waveBudget.maxDurationMs,
-            maxParallelBranches: parallel.success ? parallel.data : effective.runtime.waveBudget.maxParallelBranches,
-          };
-          const budgetChanged =
-            nextWaveBudget.maxTotalTurns !== effective.runtime.waveBudget.maxTotalTurns ||
-            nextWaveBudget.maxDurationMs !== effective.runtime.waveBudget.maxDurationMs ||
-            nextWaveBudget.maxParallelBranches !== effective.runtime.waveBudget.maxParallelBranches;
-          if (modeChanged || budgetChanged) {
-            store.transaction(() => {
-              org.installTeam({
-                ...effective,
-                runtime: {
-                  ...effective.runtime,
-                  ...(modeChanged ? { defaultPermissionMode: mode.data } : {}),
-                  ...(budgetChanged ? { waveBudget: nextWaveBudget } : {}),
-                },
-              }, false);
-              if (modeChanged) {
-                for (const p of store.listPrincipals()) store.clearSessionCheckpoint(workspaceId + ':' + p.agentId);
-              }
-            });
+        const rawText = readConfig(registered);
+        if (rawText?.trim()) {
+          const doc = YAML.parseDocument(rawText);
+          let parsed: unknown;
+          if (!doc.errors.length) {
+            try {
+              parsed = doc.toJS({ maxAliasCount: MAX_YAML_ALIAS_COUNT });
+            } catch {
+              // Keep persisted runtime policy and waveBudget on unresolved or excessive YAML aliases.
+            }
+          }
+          const runtimeObj = isPlainRecord(parsed) ? readOwnRecord(parsed, 'runtime') : undefined;
+          if (runtimeObj) {
+            const budgetObj = readOwnRecord(runtimeObj, 'waveBudget');
+            const mode = PermissionModeSchema.safeParse(readOwnValue(runtimeObj, 'defaultPermissionMode'));
+            const modeChanged = mode.success && mode.data !== effective.runtime.defaultPermissionMode;
+            const turns = WaveBudgetFieldSchemas.maxTotalTurns.safeParse(readOwnValue(budgetObj, 'maxTotalTurns'));
+            const durationMin = WaveBudgetFieldSchemas.maxDurationMin.safeParse(readOwnValue(budgetObj, 'maxDurationMin'));
+            const parallel = WaveBudgetFieldSchemas.maxParallelBranches.safeParse(readOwnValue(budgetObj, 'maxParallelBranches'));
+            const nextWaveBudget = {
+              maxTotalTurns: turns.success ? turns.data : effective.runtime.waveBudget.maxTotalTurns,
+              maxDurationMs: durationMin.success
+                ? Math.round(durationMin.data * 60_000)
+                : effective.runtime.waveBudget.maxDurationMs,
+              maxParallelBranches: parallel.success ? parallel.data : effective.runtime.waveBudget.maxParallelBranches,
+            };
+            const budgetChanged =
+              nextWaveBudget.maxTotalTurns !== effective.runtime.waveBudget.maxTotalTurns ||
+              nextWaveBudget.maxDurationMs !== effective.runtime.waveBudget.maxDurationMs ||
+              nextWaveBudget.maxParallelBranches !== effective.runtime.waveBudget.maxParallelBranches;
+            if (modeChanged || budgetChanged) {
+              store.transaction(() => {
+                org.installTeam({
+                  ...effective,
+                  runtime: {
+                    ...effective.runtime,
+                    ...(modeChanged ? { defaultPermissionMode: mode.data } : {}),
+                    ...(budgetChanged ? { waveBudget: nextWaveBudget } : {}),
+                  },
+                }, false);
+                if (modeChanged) {
+                  for (const p of store.listPrincipals()) store.clearSessionCheckpoint(workspaceId + ':' + p.agentId);
+                }
+              });
+            }
           }
         }
       }
