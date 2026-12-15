@@ -1,0 +1,419 @@
+import { fields } from '../support.js';
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { AdapterCapabilityError, type AgentSessionProvider, type OpenSessionResult } from '@agora/adapters';
+import type {
+  AgentPrincipal, EngineKind, ExecutionIntent, ExecutionStopEvidence, McpServerSpec, ResolvedAgoraConfig,
+} from '@agora/protocol';
+import { TeamConfiguration, teamInstructions } from '../org/team.js';
+import { modelFailure } from '../org/models.js';
+import { ThreePoolScheduler } from '../scheduler/three-pool-scheduler.js';
+import { type StoredTask, WorkspaceStateStore } from '../store/state-store.js';
+import type { AgentRuntimeBinding } from '../org/runtime.js';
+
+function roleInstructions(principal: AgentPrincipal, custom?: string): string {
+  const base = (custom ?? `Role: ${principal.role} (${principal.agentId})`) +
+    '\n仅操作已授权的项目。保留用户改动。允许用 agora_commit 创建本地提交、合并到当前工作分支。推送、创建 PR、覆盖或丢弃改动须用户明确授权。未经要求不切换成员模型。';
+  const review = '收到 [COORD:REVIEW_ARTIFACT] 时，根据验收标准检查指定版本，用 agora_handoff(review_artifact) 接受或退回并说明原因。检查跨模块影响，必要时请对应 PM 审核。验证失败须退回。';
+  if (principal.role === 'chief') {
+    return [base,
+      '按 focusPaths 和职责分工。同一仓库的跨包改动优先交给一位主责 PM 一并实现并测试，无需为配套修改拆单。独立需求可一次派给多个 PM，调度器负责并行隔离。纯分析或检查使用 readOnly=true。',
+      '将项目任务交给 PM，简单任务可以由 PM 直接执行，由你独立验收。',
+      '用户要求你配置工作区、配置文件、Wave 预算、模块分工、持久团队或交叉审核时，用 agora_configure 的 inspect 查看目录和配置规则，再用 apply 提交配置。只要求建议或预览时用 preview。不要直接改配置文件，也不要让用户手写 YAML。配置本身不派单。已配置 cross-review 的项目正常 delegate 给 PM，系统负责建立审核任务。',
+      '项目和 PM 用 agora_manage_project 管理，用户指定的 Worker 型号通过 handoff 的 workerModels 按成员 ID 设置。未指定模型时省略 engineKind、model、effort，沿用工作区配置。',
+      '用户明确要求创建 Worker 时，必须保留指定的人数、分工和名称。用 agora_handoff(delegate) 将任务交给 PM 时，传入 requestedWorkerIds，未指定名称时为每位新成员选择不同的项目内新 ID。把具体分工写入任务。',
+      review,
+    ].join('\n');
+  }
+  if (principal.role === 'worker') {
+    return custom ? base : `${base}\n完成本项目任务后用 agora_handoff(submit_artifact) 提交固定版本和检查结果，交由 PM 验收。`;
+  }
+  return [base,
+    '用户明确要求创建 Worker 时必须创建，即使任务很简单。先用 agora_manage_worker(list) 核对已按要求创建的成员，缺少的用 agora_manage_worker(create) 补齐，按用户要求分工。不得用自己执行代替明确的建员要求。',
+    '没有明确建员要求时，能独立高效完成的任务默认亲自执行。仅在并行、专业分工、上下文隔离或独立审查有实际收益时按需创建 Worker。可用 agora_handoff(delegate) 委派。',
+    '在 [TASK] 轮次执行本项目任务、测试并用 agora_handoff(submit_artifact) 提交固定版本，交由独立验收人评审。协调轮次只做协调和验收，不修改项目文件。',
+    '如需等待委派结果，用 agora_dependency(request) 绑定子任务的 targetTaskId 和 handlerAgentId，多项用一次 agora_ask_parallel。登记后结束本轮，待子任务验收后再继续。',
+    review,
+  ].join('\n');
+}
+
+export interface BoundSessionRecord {
+  readonly binding: AgentRuntimeBinding;
+  readonly readOnlySession: boolean;
+  readonly setupOnly: boolean;
+  readonly hostSessionId: string;
+  readonly provider: AgentSessionProvider;
+  readonly openResult: OpenSessionResult;
+  readonly cwd: string;
+}
+
+function canonicalCwd(dir: string): string {
+  const abs = resolve(dir);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+export interface ActiveCoordinationExecution {
+  readonly turnId: string;
+  readonly waveId?: string;
+  readonly agentId: string;
+  readonly hostSessionId: string;
+  readonly provider: AgentSessionProvider;
+  readonly abortController: AbortController;
+  turnDispatched: boolean;
+  readonly settledPromise: Promise<void>;
+  readonly markSettled: () => void;
+}
+
+export interface ActiveTaskExecution extends ActiveCoordinationExecution {
+  readonly baseCommit?: string;
+  readonly initialChanges?: Set<string> | null;
+  readonly targetDir: string | null;
+  readonly attemptId: string;
+  readonly taskId: string;
+  readonly waveId: string;
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'EPERM';
+  }
+}
+
+
+export function startExecution(agentId: string, hostSessionId: string, turnId: string,
+  provider: AgentSessionProvider, signal?: AbortSignal) {
+  const abortController = new AbortController();
+  const abort = () => abortController.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener('abort', abort, { once: true });
+  let settle!: () => void;
+  const settledPromise = new Promise<void>(resolve => { settle = resolve; });
+  return {
+    agentId, hostSessionId, turnId, provider, abortController, turnDispatched: false, settledPromise,
+    detach: () => signal?.removeEventListener('abort', abort), markSettled: settle,
+  };
+}
+
+interface SessionHost {
+  readonly config: ResolvedAgoraConfig;
+  readonly team: Pick<TeamConfiguration, 'setupOnly'>;
+  readonly workspaceId: string;
+  readonly store: WorkspaceStateStore;
+  readonly scheduler: ThreePoolScheduler;
+}
+
+export class SessionRegistry {
+  readonly boundSessions = new Map<string, BoundSessionRecord>();
+  readonly busyHostSessions = new Set<string>();
+  readonly closingHostSessions = new Set<string>();
+  readonly runningAttempts = new Map<string, { hostSessionId: string; turnId: string; provider: AgentSessionProvider }>();
+  readonly activeTaskExecutions = new Map<string, ActiveTaskExecution>();
+  readonly activeCoordinationExecutions = new Map<string, ActiveCoordinationExecution>();
+  defaultMcpServersFactory:
+    | ((principal: AgentPrincipal, engineKind: EngineKind) => readonly McpServerSpec[])
+    | null = null;
+
+  constructor(private readonly host: SessionHost, private readonly notifyWaveWakeups: () => void) {}
+
+  executions(waveId: string) {
+    return [...this.activeTaskExecutions.values(), ...this.activeCoordinationExecutions.values()]
+      .filter(exec => exec.waveId === waveId);
+  }
+
+  cancel(id: string, cancelling: Set<string>, executions: ActiveCoordinationExecution[]) {
+    this.notifyWaveWakeups();
+    if (!executions.length) return;
+    cancelling.add(id);
+    for (const exec of executions) {
+      exec.abortController.abort();
+      if (exec.turnDispatched) void exec.provider.cancelTurn(exec.hostSessionId, exec.turnId).catch(() => {});
+    }
+    void Promise.allSettled(executions.map(e => e.settledPromise)).finally(() => cancelling.delete(id));
+  }
+
+  private findOwnedBoundSession(intent: ExecutionIntent): BoundSessionRecord | null {
+    if (!intent.hostSessionId) return null;
+    const bound = this.boundSessions.get(intent.hostSessionId);
+    if (
+      bound &&
+      intent.connectionInstanceId &&
+      intent.connectionGeneration !== null &&
+      intent.connectionGeneration !== undefined &&
+      intent.nativeSessionId &&
+      bound.openResult.connectionInstanceId === intent.connectionInstanceId &&
+      bound.openResult.connectionGeneration === intent.connectionGeneration &&
+      bound.openResult.nativeSessionId === intent.nativeSessionId
+    ) {
+      return bound;
+    }
+    return null;
+  }
+
+  isHostSessionTaintedByReconciliation(hostSessionId: string): boolean {
+    if (this.closingHostSessions.has(hostSessionId)) return true;
+    const bound = this.boundSessions.get(hostSessionId);
+    if (!bound) return false;
+    return this.host.store
+      .listExecutionIntents({ status: 'needs_reconciliation' })
+      .some(
+        (intent) =>
+          (intent.stopEvidence === 'unknown' || intent.stopEvidence === 'running') &&
+          this.findOwnedBoundSession(intent) === bound,
+      );
+  }
+
+  // ---- Honest Reconciliation Probe & Async Teardown (Rule C2) ----
+
+  probeIntentStopEvidence(intent: ExecutionIntent): ExecutionStopEvidence | null {
+    if (this.runningAttempts.has(intent.attemptId) || this.activeTaskExecutions.has(intent.attemptId)) {
+      return 'running';
+    }
+    if (intent.pid !== null && intent.pid !== undefined) {
+      return isPidAlive(intent.pid) ? 'running' : 'stopped_partial';
+    }
+    return null;
+  }
+
+  async requestIntentStopAsync(intent: ExecutionIntent): Promise<ExecutionStopEvidence | null> {
+    const active = this.activeTaskExecutions.get(intent.attemptId);
+    if (active) {
+      active.abortController.abort();
+      if (active.turnDispatched) {
+        await active.provider.cancelTurn(active.hostSessionId, active.turnId).catch(() => {});
+      }
+      await active.settledPromise;
+    }
+
+    if (intent.pid !== null && intent.pid !== undefined) {
+      if (isPidAlive(intent.pid)) {
+        try {
+          process.kill(intent.pid, 'SIGTERM');
+        } catch {
+          // ignore ESRCH
+        }
+        await new Promise<void>((r) => setTimeout(r, 25));
+      }
+      return isPidAlive(intent.pid) ? 'running' : 'stopped_partial';
+    }
+
+    const bound = this.findOwnedBoundSession(intent);
+    if (bound && intent.hostSessionId) {
+      // Never close a session currently running a DIFFERENT task attempt or coordination turn!
+      const hasOtherActiveTurnOnHost =
+        [...this.activeTaskExecutions.values()].some(
+          (e) => e.hostSessionId === intent.hostSessionId && e.attemptId !== intent.attemptId,
+        ) ||
+        [...this.activeCoordinationExecutions.values()].some((c) => c.hostSessionId === intent.hostSessionId);
+      if (hasOtherActiveTurnOnHost) {
+        return null;
+      }
+
+      // Await REAL adapter closeSession completion before returning confirmed stop evidence,
+      // blocking any concurrent dispatch onto this host session while teardown is in progress!
+      this.closingHostSessions.add(intent.hostSessionId);
+      try {
+        await bound.provider.closeSession(intent.hostSessionId);
+        if (this.boundSessions.get(intent.hostSessionId) === bound) {
+          this.boundSessions.delete(intent.hostSessionId);
+          this.host.scheduler.unregisterResidentSession(intent.hostSessionId);
+        }
+        return 'stopped_partial';
+      } finally {
+        this.closingHostSessions.delete(intent.hostSessionId);
+        this.notifyWaveWakeups();
+      }
+    }
+
+    // No observable live attempt, no PID, and no owned bound session (e.g. dead-epoch crash after restart):
+    // `request-stop` ALONE MUST NOT fabricate stop evidence! Keep `unknown` until confirmed externally!
+    return null;
+  }
+
+  async ensureSessionOpenWithReservedSlot(
+    principal: AgentPrincipal,
+    binding: AgentRuntimeBinding,
+    provider: AgentSessionProvider,
+    hostSessionId: string,
+    releaseReservation: () => void,
+    signal?: AbortSignal,
+    contextTask?: Pick<StoredTask, 'taskId' | 'targetDir'>,
+    reviewing = false,
+  ): Promise<BoundSessionRecord> {
+    const freshPrincipal = this.host.store.getPrincipal(principal.agentId) ?? principal;
+    const contextTaskId = contextTask?.taskId;
+    const setupOnly = principal.role === 'chief' && this.host.team.setupOnly;
+    const { fileScope } = freshPrincipal;
+    const taskDir = contextTask?.targetDir;
+    const writeDir = taskDir && fileScope.writableRoots.includes(taskDir) ? taskDir : null;
+    const readOnlySession = setupOnly || reviewing || (!writeDir && (principal.role !== 'chief' || !!contextTask));
+    const checkpointTask = setupOnly ? '__setup__' : reviewing ? '__review__' : contextTaskId ?? null;
+    const desiredCwd = writeDir ?? fileScope.projectRoots[0]!;
+
+    const checkpointSession = ({ cwd, openResult }: BoundSessionRecord) => this.host.store.upsertSessionCheckpoint({
+      hostSessionId, agentId: principal.agentId, engineKind: binding.engineKind, nativeSessionId: openResult.nativeSessionId,
+      principalGeneration: principal.generation, lastTaskId: checkpointTask, cwd,
+    });
+    const existing = this.boundSessions.get(hostSessionId);
+    let closedForCwdChange = false;
+    let activeRelease = releaseReservation;
+    if (existing) {
+      if (existing.setupOnly === setupOnly && existing.binding === binding &&
+          existing.readOnlySession === readOnlySession && canonicalCwd(existing.cwd) === canonicalCwd(desiredCwd)) {
+        // Mark active turn BEFORE releasing pin so concurrent idle-hibernation sweeps NEVER see an unpinned gap (R3b)!
+        this.host.scheduler.touchResidentSession(hostSessionId, { hasActiveTurn: true });
+        activeRelease();
+        checkpointSession(existing);
+        return existing;
+      }
+
+      // A change between review and execution also needs a new native session scope.
+      // Confirm old session teardown cleanly AND atomically convert its resident entry into a
+      // pending reservation (zero capacity dip!) BEFORE reopening in the aligned locked directory.
+      this.closingHostSessions.add(hostSessionId);
+      try {
+        await existing.provider.closeSession(hostSessionId);
+        if (this.boundSessions.get(hostSessionId) === existing) {
+          this.boundSessions.delete(hostSessionId);
+        }
+        const pendingRelease = this.host.scheduler.transitionResidentToPendingReservation(hostSessionId);
+        activeRelease = () => {
+          pendingRelease();
+          releaseReservation();
+        };
+        closedForCwdChange = true;
+      } catch (err) {
+        releaseReservation();
+        throw err;
+      } finally {
+        this.closingHostSessions.delete(hostSessionId);
+      }
+    }
+
+    try {
+      const connectionGeneration = this.host.store.allocateConnectionGeneration(hostSessionId);
+      const cwd = desiredCwd;
+
+      // Native session resume (R3c): resume persisted checkpoint when continuing the same task (or coordinator session),
+      // same engine & generation, same cwd (never resume across a cwd/Worktree switch, even after hibernation!), and never if tainted!
+      const checkpoint = this.host.store.getSessionCheckpoint(hostSessionId);
+      const checkpointCwdMatches =
+        !checkpoint?.cwd || canonicalCwd(checkpoint.cwd) === canonicalCwd(cwd);
+      let requestedResumeId: string | undefined;
+      if (
+        !setupOnly && !closedForCwdChange &&
+        checkpoint &&
+        checkpointCwdMatches &&
+        checkpoint.engineKind === binding.engineKind &&
+        checkpoint.principalGeneration === principal.generation &&
+        checkpoint.lastTaskId === checkpointTask
+      ) {
+        const tainted = this.host.store
+          .listExecutionIntents()
+          .some(
+            (i) =>
+              i.nativeSessionId === checkpoint.nativeSessionId &&
+              (i.status === 'needs_reconciliation' || i.status === 'reconciled'),
+          );
+        if (!tainted) {
+          requestedResumeId = checkpoint.nativeSessionId;
+        }
+      }
+
+      // A worktree is an exclusive execution scope, never a second writable root beside the checkout.
+      const sessionPrincipal = { ...freshPrincipal, fileScope: {
+        ...fileScope, projectRoots: [cwd], writableRoots: writeDir ? [writeDir] : [],
+      } };
+      const resolvedMcpServers = setupOnly ? [] :
+        binding.mcpServers && binding.mcpServers.length > 0
+          ? binding.mcpServers
+          : (this.defaultMcpServersFactory?.(sessionPrincipal, binding.engineKind) ?? []);
+
+      const openBase = {
+        hostSessionId,
+        principal: sessionPrincipal,
+        cwd,
+        requestedIsolationMode: binding.isolationMode ?? this.host.config.runtime.fileIsolationMode,
+        ...(binding.model ? { model: binding.model } : {}),
+        ...(binding.effort ? { effort: binding.effort } : {}),
+        permissionMode: readOnlySession
+          ? 'plan' as const
+          : binding.permissionMode ?? this.host.config.runtime.defaultPermissionMode,
+        systemPrompt: setupOnly ? teamInstructions : roleInstructions(freshPrincipal, binding.systemPrompt),
+        mcpServers: resolvedMcpServers,
+        connectionGeneration,
+      };
+
+      let openResult: OpenSessionResult;
+      let resumeFallbackReason: string | null = null;
+      if (requestedResumeId) {
+        try {
+          openResult = await provider.openSession({ ...openBase, resumeNativeSessionId: requestedResumeId }, signal);
+          if (!openResult.resumed) {
+            resumeFallbackReason = 'adapter_opened_fresh_session';
+          }
+        } catch (error) {
+          if (signal?.aborted || error instanceof AdapterCapabilityError || modelFailure(error)) {
+            throw error;
+          }
+          resumeFallbackReason = error instanceof Error ? error.message : String(error);
+          const fallbackGen = this.host.store.allocateConnectionGeneration(hostSessionId);
+          openResult = await provider.openSession({ ...openBase, connectionGeneration: fallbackGen }, signal);
+        }
+      } else {
+        openResult = await provider.openSession(openBase, signal);
+      }
+
+      const record: BoundSessionRecord = { hostSessionId, provider, openResult, cwd, readOnlySession, binding, setupOnly };
+      this.boundSessions.set(hostSessionId, record);
+      checkpointSession(record);
+      this.host.scheduler.registerResidentSession({
+        hostSessionId,
+        workspaceId: this.host.workspaceId,
+        agentId: principal.agentId,
+        role: principal.role,
+        hasActiveTurn: true,
+        hasPendingApproval: false,
+        close: async () => {
+          // Confirm adapter teardown BEFORE dropping boundSessions so failed closes retain true accounting!
+          await provider.closeSession(hostSessionId);
+          if (this.boundSessions.get(hostSessionId)?.openResult.connectionInstanceId === openResult.connectionInstanceId) {
+            this.boundSessions.delete(hostSessionId);
+          }
+        },
+      });
+
+      if (requestedResumeId && resumeFallbackReason) {
+        this.host.store.appendEvent('session.resume_fallback', {
+          hostSessionId,
+          agentId: principal.agentId,
+          previousNativeSessionId: requestedResumeId,
+          newNativeSessionId: openResult.nativeSessionId,
+          reason: resumeFallbackReason,
+        });
+      }
+
+      this.host.store.appendEvent('session.opened', {
+        hostSessionId,
+        agentId: principal.agentId,
+        role: principal.role,
+        nativeSessionId: openResult.nativeSessionId,
+        resumed: openResult.resumed,
+        ...(requestedResumeId && resumeFallbackReason ? { resumeFallbackFrom: requestedResumeId } : {}),
+        ...fields(openResult, 'connectionInstanceId', 'connectionGeneration', 'capabilities'),
+        scheduler: this.host.scheduler.getStatusSnapshot(this.host.store),
+      });
+
+      return record;
+    } finally {
+      activeRelease();
+    }
+  }
+}

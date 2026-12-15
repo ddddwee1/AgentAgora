@@ -1,18 +1,15 @@
+import { invalid, conflict, fail, fields } from '../support.js';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
 import type { ToolManifest, ToolPermissions, ToolSelfTestReport } from '@agora/protocol';
-import { AgoraCoreError } from '../errors.js';
 import { assertSafeRelativePath, computeDirectorySnapshotHash } from './tool-snapshot.js';
 
 const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024;
 const SELF_TEST_MAX_OUTPUT_BYTES = 64 * 1024;
 
-/**
- * Validates tool input arguments against a JSON Schema subset (`type`, `required`, `properties`,
- * `additionalProperties`, `enum`, `items`, `minLength`, `maxLength`, `minimum`, `maximum`).
- */
+/** Validate the supported JSON Schema subset before spawning the tool. */
 export function validateToolInputAgainstSchema(
   value: unknown,
   schema: Record<string, unknown>,
@@ -22,13 +19,8 @@ export function validateToolInputAgainstSchema(
 
   if (Array.isArray(schema.enum)) {
     const matched = schema.enum.some((opt) => Object.is(opt, value));
-    if (!matched) {
-      throw new AgoraCoreError(
-        'INVALID_TOOL_INPUT',
-        400,
-        `Tool input at "${path}" must be one of ${JSON.stringify(schema.enum)}`,
-      );
-    }
+    if (!matched)
+      invalid('INVALID_TOOL_INPUT', `Tool input at "${path}" must be one of ${JSON.stringify(schema.enum)}`);
   }
 
   const expectedType = schema.type;
@@ -41,39 +33,22 @@ export function validateToolInputAgainstSchema(
       (expectedType === 'integer' && typeof value === 'number' && Number.isInteger(value)) ||
       (expectedType === 'array' && Array.isArray(value)) ||
       (expectedType === 'object' && typeof value === 'object' && value !== null && !Array.isArray(value));
-    if (!ok) {
-      throw new AgoraCoreError(
-        'INVALID_TOOL_INPUT',
-        400,
-        `Tool input at "${path}" expected type "${expectedType}", received ${value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value}`,
-      );
-    }
+    if (!ok) invalid('INVALID_TOOL_INPUT',
+      `Tool input at "${path}" expected type "${expectedType}", received ${value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value}`);
   }
 
   if (typeof value === 'string') {
-    if (typeof schema.minLength === 'number' && value.length < schema.minLength) {
-      throw new AgoraCoreError(
-        'INVALID_TOOL_INPUT',
-        400,
-        `Tool input at "${path}" length ${value.length} < minLength ${schema.minLength}`,
-      );
-    }
-    if (typeof schema.maxLength === 'number' && value.length > schema.maxLength) {
-      throw new AgoraCoreError(
-        'INVALID_TOOL_INPUT',
-        400,
-        `Tool input at "${path}" length ${value.length} > maxLength ${schema.maxLength}`,
-      );
-    }
+    if (typeof schema.minLength === 'number' && value.length < schema.minLength)
+      invalid('INVALID_TOOL_INPUT', `Tool input at "${path}" length ${value.length} < minLength ${schema.minLength}`);
+    if (typeof schema.maxLength === 'number' && value.length > schema.maxLength)
+      invalid('INVALID_TOOL_INPUT', `Tool input at "${path}" length ${value.length} > maxLength ${schema.maxLength}`);
   }
 
   if (typeof value === 'number') {
-    if (typeof schema.minimum === 'number' && value < schema.minimum) {
-      throw new AgoraCoreError('INVALID_TOOL_INPUT', 400, `Tool input at "${path}" value ${value} < minimum ${schema.minimum}`);
-    }
-    if (typeof schema.maximum === 'number' && value > schema.maximum) {
-      throw new AgoraCoreError('INVALID_TOOL_INPUT', 400, `Tool input at "${path}" value ${value} > maximum ${schema.maximum}`);
-    }
+    if (typeof schema.minimum === 'number' && value < schema.minimum)
+      invalid('INVALID_TOOL_INPUT', `Tool input at "${path}" value ${value} < minimum ${schema.minimum}`);
+    if (typeof schema.maximum === 'number' && value > schema.maximum)
+      invalid('INVALID_TOOL_INPUT', `Tool input at "${path}" value ${value} > maximum ${schema.maximum}`);
   }
 
   if (Array.isArray(value) && schema.items && typeof schema.items === 'object' && !Array.isArray(schema.items)) {
@@ -86,13 +61,8 @@ export function validateToolInputAgainstSchema(
     const obj = value as Record<string, unknown>;
     if (Array.isArray(schema.required)) {
       for (const reqKey of schema.required) {
-        if (typeof reqKey === 'string' && !(reqKey in obj)) {
-          throw new AgoraCoreError(
-            'INVALID_TOOL_INPUT',
-            400,
-            `Tool input missing required field "${path === '$' ? reqKey : `${path}.${reqKey}`}"`,
-          );
-        }
+        if (typeof reqKey === 'string' && !(reqKey in obj))
+          invalid('INVALID_TOOL_INPUT', `Tool input missing required field "${path === '$' ? reqKey : `${path}.${reqKey}`}"`);
       }
     }
     const props =
@@ -108,61 +78,44 @@ export function validateToolInputAgainstSchema(
     }
     if (schema.additionalProperties === false && props) {
       for (const k of Object.keys(obj)) {
-        if (!(k in props)) {
-          throw new AgoraCoreError(
-            'INVALID_TOOL_INPUT',
-            400,
-            `Tool input contains disallowed additional property "${path}.${k}"`,
-          );
-        }
+        if (!(k in props))
+          invalid('INVALID_TOOL_INPUT', `Tool input contains disallowed additional property "${path}.${k}"`);
       }
     }
   }
 }
 
-function buildRuntimeCommand(
-  runtime: ToolManifest['runtime'],
-  entryAbsPath: string,
-): { readonly command: string; readonly args: string[] } {
-  const ext = extname(entryAbsPath).toLowerCase();
+function buildRuntimeCommand(runtime: ToolManifest['runtime'], entry: string) {
   if (runtime === 'node') {
-    if (ext === '.ts' || ext === '.mts') {
-      return { command: process.execPath, args: ['--experimental-strip-types', entryAbsPath] };
-    }
-    return { command: process.execPath, args: [entryAbsPath] };
+    const strip = ['.ts', '.mts'].includes(extname(entry).toLowerCase());
+    return { command: process.execPath, args: strip ? ['--experimental-strip-types', entry] : [entry] };
   }
-  if (runtime === 'python3') {
-    return { command: 'python3', args: [entryAbsPath] };
-  }
-  if (runtime === 'bash') {
-    return { command: '/bin/bash', args: ['-euo', 'pipefail', entryAbsPath] };
-  }
-  return { command: entryAbsPath, args: [] };
+  if (runtime === 'python3') return { command: runtime, args: [entry] };
+  if (runtime === 'bash') return { command: '/bin/bash', args: ['-euo', 'pipefail', entry] };
+  return { command: entry, args: [] };
 }
 
-function buildSanitizedEnv(params: {
-  readonly sandboxTempDir: string;
-  readonly toolName: string;
-  readonly toolVersion: string;
-  readonly snapshotHash: string;
+interface PinnedTool {
+  readonly manifest: ToolManifest;
   readonly snapshotDir: string;
-  readonly permissions: ToolPermissions;
-  readonly allowedRoots: readonly string[];
-}): NodeJS.ProcessEnv {
+  readonly expectedSnapshotHash: string;
+}
+
+function buildSanitizedEnv(tool: PinnedTool, home: string, permissions: ToolPermissions, roots: readonly string[]) {
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
     LANG: process.env.LANG ?? 'en_US.UTF-8',
-    HOME: params.sandboxTempDir,
-    TMPDIR: params.sandboxTempDir,
-    AGORA_TOOL_NAME: params.toolName,
-    AGORA_TOOL_VERSION: params.toolVersion,
-    AGORA_TOOL_SNAPSHOT_HASH: params.snapshotHash,
-    AGORA_TOOL_SNAPSHOT_DIR: params.snapshotDir,
-    AGORA_TOOL_FS_MODE: params.permissions.filesystem,
-    AGORA_TOOL_NETWORK: params.permissions.network ? '1' : '0',
-    AGORA_TOOL_ALLOWED_ROOTS: JSON.stringify(params.allowedRoots),
+    HOME: home,
+    TMPDIR: home,
+    AGORA_TOOL_NAME: tool.manifest.name,
+    AGORA_TOOL_VERSION: tool.manifest.version,
+    AGORA_TOOL_SNAPSHOT_HASH: tool.expectedSnapshotHash,
+    AGORA_TOOL_SNAPSHOT_DIR: tool.snapshotDir,
+    AGORA_TOOL_FS_MODE: permissions.filesystem,
+    AGORA_TOOL_NETWORK: permissions.network ? '1' : '0',
+    AGORA_TOOL_ALLOWED_ROOTS: JSON.stringify(roots),
   };
-  if (!params.permissions.network) {
+  if (!permissions.network) {
     env.AGORA_NO_NETWORK = '1';
   }
   return env;
@@ -177,10 +130,7 @@ interface SpawnCapturedResult {
   readonly outputTruncated: boolean;
 }
 
-/**
- * Spawns a tool or test process with `shell: false`, JSON `stdin`, strict timeout, and bounded stdout/stderr.
- * NEVER interpolates arguments into a shell command string (Rev 2.3 §6.2 #4)!
- */
+/** Pass JSON on stdin without a shell and bound time and output independently. */
 async function spawnSandboxedProcess(params: {
   readonly command: string;
   readonly args: readonly string[];
@@ -193,8 +143,6 @@ async function spawnSandboxedProcess(params: {
 }): Promise<SpawnCapturedResult> {
   const startedAt = Date.now();
   return new Promise<SpawnCapturedResult>((resolvePromise, rejectPromise) => {
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let outputTruncated = false;
@@ -244,29 +192,18 @@ async function spawnSandboxedProcess(params: {
     }, params.timeoutMs);
     timeoutTimer.unref();
 
-    child.stdout.on('data', (chunk: Buffer) => {
-      if (stdoutBytes >= params.maxOutputBytes) {
-        outputTruncated = true;
-        return;
-      }
-      const remaining = params.maxOutputBytes - stdoutBytes;
-      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
-      if (slice.length < chunk.length) outputTruncated = true;
-      stdoutBytes += slice.length;
-      stdoutChunks.push(slice);
-    });
-
-    child.stderr.on('data', (chunk: Buffer) => {
-      if (stderrBytes >= params.maxOutputBytes) {
-        outputTruncated = true;
-        return;
-      }
-      const remaining = params.maxOutputBytes - stderrBytes;
-      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
-      if (slice.length < chunk.length) outputTruncated = true;
-      stderrBytes += slice.length;
-      stderrChunks.push(slice);
-    });
+    const capture = (chunks: Buffer[]) => {
+      let remaining = params.maxOutputBytes;
+      return (chunk: Buffer) => {
+        if (chunk.length > remaining || remaining <= 0) outputTruncated = true;
+        if (remaining <= 0) return;
+        const slice = chunk.subarray(0, remaining);
+        remaining -= slice.length;
+        chunks.push(slice);
+      };
+    };
+    child.stdout.on('data', capture(stdoutChunks));
+    child.stderr.on('data', capture(stderrChunks));
 
     child.on('error', (err) => {
       if (settled) return;
@@ -287,160 +224,67 @@ async function spawnSandboxedProcess(params: {
   });
 }
 
-/**
- * Runs a candidate tool's mandatory `testEntry` inside an isolated ephemeral temp directory
- * with bounded timeout & output caps, verifying exact pinned `snapshotHash` before execution (Rev 2.3 §6.2 #2).
- */
-export async function runSandboxedToolSelfTest(params: {
-  readonly manifest: ToolManifest;
-  readonly snapshotDir: string;
-  readonly expectedSnapshotHash: string;
-  readonly now?: number;
-}): Promise<ToolSelfTestReport> {
-  const actualHash = computeDirectorySnapshotHash(params.snapshotDir);
-  if (actualHash !== params.expectedSnapshotHash) {
-    throw new AgoraCoreError(
-      'TOOL_SNAPSHOT_TAMPERED',
-      409,
-      `Tool snapshot "${params.manifest.name}@${params.manifest.version}" hash mismatch before self-test`,
-    );
-  }
-  const safeTestEntry = assertSafeRelativePath(params.manifest.testEntry);
-  const testAbsPath = resolve(params.snapshotDir, safeTestEntry);
-  if (!existsSync(testAbsPath)) {
-    throw new AgoraCoreError('MISSING_TOOL_TEST', 400, `Test entry "${safeTestEntry}" missing`);
-  }
-
-  const sandboxDir = mkdtempSync(join(tmpdir(), `agora-tool-selftest-${params.manifest.name}-`));
-  try {
-    const { command, args } = buildRuntimeCommand(params.manifest.runtime, testAbsPath);
-    const env = buildSanitizedEnv({
-      sandboxTempDir: sandboxDir,
-      toolName: params.manifest.name,
-      toolVersion: params.manifest.version,
-      snapshotHash: actualHash,
-      snapshotDir: params.snapshotDir,
-      permissions: { filesystem: 'none', network: false },
-      allowedRoots: [sandboxDir],
-    });
-    const res = await spawnSandboxedProcess({
-      command,
-      args,
-      cwd: sandboxDir,
-      env,
-      stdinPayload: JSON.stringify({ selfTest: true, toolEntry: resolve(params.snapshotDir, assertSafeRelativePath(params.manifest.entry)) }),
-      timeoutMs: Math.min(params.manifest.timeoutSec, 60) * 1000,
-      maxOutputBytes: SELF_TEST_MAX_OUTPUT_BYTES,
-    });
-    return {
-      passed: !res.timedOut && res.exitCode === 0,
-      exitCode: res.exitCode,
-      durationMs: res.durationMs,
-      snapshotHash: actualHash,
-      stdout: res.stdout,
-      stderr: res.stderr,
-      timedOut: res.timedOut,
-      testedAt: new Date(params.now ?? Date.now()).toISOString(),
-    };
-  } finally {
-    rmSync(sandboxDir, { recursive: true, force: true });
-  }
-}
-
-/**
- * Executes a pinned tool snapshot via JSON `stdin` (`shell: false`), verifying snapshot integrity
- * and applying the exact effective permission intersection `tool ∩ caller ∩ localPolicy`.
- */
-export async function executeSandboxedTool(params: {
-  readonly manifest: ToolManifest;
-  readonly snapshotDir: string;
-  readonly expectedSnapshotHash: string;
+interface Invocation extends PinnedTool {
   readonly effectivePermissions: ToolPermissions;
   readonly allowedRoots: readonly string[];
   readonly workingDir?: string;
   readonly input: unknown;
   readonly onSpawned?: (pid: number | undefined) => void;
-}): Promise<{
-  readonly ok: boolean;
-  readonly exitCode: number | null;
-  readonly output: unknown;
-  readonly stderr: string;
-  readonly durationMs: number;
-  readonly timedOut: boolean;
-}> {
-  const actualHash = computeDirectorySnapshotHash(params.snapshotDir);
-  if (actualHash !== params.expectedSnapshotHash) {
-    throw new AgoraCoreError(
-      'TOOL_SNAPSHOT_TAMPERED',
-      409,
-      `Tool snapshot "${params.manifest.name}@${params.manifest.version}" hash mismatch before execution`,
-    );
-  }
-  validateToolInputAgainstSchema(params.input, params.manifest.inputSchema);
+}
 
-  const safeEntry = assertSafeRelativePath(params.manifest.entry);
-  const entryAbsPath = resolve(params.snapshotDir, safeEntry);
-  if (!existsSync(entryAbsPath)) {
-    throw new AgoraCoreError('MISSING_TOOL_ENTRY', 400, `Tool entry "${safeEntry}" missing`);
+// Pin, validate and stage both execution modes identically. Self-tests have their
+// own root, no network, a shorter timeout and a smaller output allowance.
+async function invoke(tool: PinnedTool, run?: Invocation) {
+  const { manifest, snapshotDir, expectedSnapshotHash } = tool;
+  const { name, version, runtime, timeoutSec } = manifest;
+  if (computeDirectorySnapshotHash(snapshotDir) !== expectedSnapshotHash) {
+    conflict('TOOL_SNAPSHOT_TAMPERED', `Tool snapshot "${name}@${version}" hash mismatch before ${run ? 'execution' : 'self-test'}`);
+  }
+  if (run) validateToolInputAgainstSchema(run.input, manifest.inputSchema);
+  const entry = assertSafeRelativePath(run ? manifest.entry : manifest.testEntry);
+  const path = resolve(snapshotDir, entry);
+  if (!existsSync(path)) {
+    if (run) invalid('MISSING_TOOL_ENTRY', `Tool entry "${entry}" missing`);
+    invalid('MISSING_TOOL_TEST', `Test entry "${entry}" missing`);
   }
 
-  const sandboxTempDir = mkdtempSync(join(tmpdir(), `agora-tool-run-${params.manifest.name}-`));
+  const home = mkdtempSync(join(tmpdir(), `agora-tool-${run ? 'run' : 'selftest'}-${name}-`));
   try {
-    const effectiveCwd =
-      params.effectivePermissions.filesystem === 'none'
-        ? sandboxTempDir
-        : (params.workingDir && existsSync(params.workingDir) ? params.workingDir : sandboxTempDir);
-    const scopedRoots =
-      params.effectivePermissions.filesystem === 'none' ? [] : [...params.allowedRoots];
-
-    const { command, args } = buildRuntimeCommand(params.manifest.runtime, entryAbsPath);
-    const env = buildSanitizedEnv({
-      sandboxTempDir,
-      toolName: params.manifest.name,
-      toolVersion: params.manifest.version,
-      snapshotHash: actualHash,
-      snapshotDir: params.snapshotDir,
-      permissions: params.effectivePermissions,
-      allowedRoots: scopedRoots,
-    });
-
-    const res = await spawnSandboxedProcess({
-      command,
-      args,
-      cwd: effectiveCwd,
-      env,
-      stdinPayload: JSON.stringify(params.input ?? {}),
-      timeoutMs: params.manifest.timeoutSec * 1000,
-      maxOutputBytes: DEFAULT_MAX_OUTPUT_BYTES,
-      ...(params.onSpawned ? { onSpawned: params.onSpawned } : {}),
-    });
-
-    if (res.timedOut) {
-      throw new AgoraCoreError(
-        'TOOL_EXECUTION_TIMEOUT',
-        408,
-        `Tool "${params.manifest.name}@${params.manifest.version}" timed out after ${params.manifest.timeoutSec}s`,
-      );
-    }
-
-    let parsedOutput: unknown = res.stdout.trim();
-    if (res.stdout.trim().length > 0) {
-      try {
-        parsedOutput = JSON.parse(res.stdout.trim());
-      } catch {
-        parsedOutput = res.stdout.trim();
-      }
-    }
-
-    return {
-      ok: res.exitCode === 0,
-      exitCode: res.exitCode,
-      output: parsedOutput,
-      stderr: res.stderr,
-      durationMs: res.durationMs,
-      timedOut: false,
+    const permissions = run?.effectivePermissions ?? { filesystem: 'none', network: false };
+    const scoped = permissions.filesystem !== 'none';
+    const cwd = scoped && run?.workingDir && existsSync(run.workingDir) ? run.workingDir : home;
+    const roots = !run ? [home] : scoped ? [...run.allowedRoots] : [];
+    const request = run ? run.input ?? {} : {
+      selfTest: true, toolEntry: resolve(snapshotDir, assertSafeRelativePath(manifest.entry)),
     };
+    return await spawnSandboxedProcess({
+      ...buildRuntimeCommand(runtime, path), cwd, env: buildSanitizedEnv(tool, home, permissions, roots),
+      stdinPayload: JSON.stringify(request), timeoutMs: (run ? timeoutSec : Math.min(timeoutSec, 60)) * 1000,
+      maxOutputBytes: run ? DEFAULT_MAX_OUTPUT_BYTES : SELF_TEST_MAX_OUTPUT_BYTES, onSpawned: run?.onSpawned,
+    });
   } finally {
-    rmSync(sandboxTempDir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   }
+}
+
+export async function runSandboxedToolSelfTest(params: PinnedTool & { readonly now?: number }): Promise<ToolSelfTestReport> {
+  const result = await invoke(params);
+  return {
+    passed: !result.timedOut && result.exitCode === 0, snapshotHash: params.expectedSnapshotHash,
+    ...fields(result, 'exitCode', 'durationMs', 'stdout', 'stderr', 'timedOut'),
+    testedAt: new Date(params.now ?? Date.now()).toISOString(),
+  };
+}
+
+export async function executeSandboxedTool(params: Invocation): Promise<Pick<SpawnCapturedResult,
+  'exitCode' | 'stderr' | 'durationMs' | 'timedOut'> & { readonly ok: boolean; readonly output: unknown }> {
+  const result = await invoke(params, params);
+  const { name, version, timeoutSec } = params.manifest;
+  if (result.timedOut) fail('TOOL_EXECUTION_TIMEOUT', 408, `Tool "${name}@${version}" timed out after ${timeoutSec}s`);
+  const text = result.stdout.trim();
+  let output: unknown = text;
+  if (text) {
+    try { output = JSON.parse(text); } catch { /* Preserve non-JSON stdout. */ }
+  }
+  return { ok: result.exitCode === 0, output, ...fields(result, 'exitCode', 'stderr', 'durationMs', 'timedOut') };
 }

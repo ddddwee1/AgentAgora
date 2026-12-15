@@ -11,7 +11,7 @@ export * from './scheduler/three-pool-scheduler.js';
 export * from './org/topology-manager.js';
 export * from './org/models.js';
 export * from './commons/knowledge-markdown.js';
-export * from './commons/l1-vault.js';
+export { ProjectKnowledgeVault, type L1VaultEntryDocument } from './commons/l1-vault.js';
 export * from './commons/tool-snapshot.js';
 export * from './commons/l1-tool-vault.js';
 export * from './commons/tool-sandbox.js';

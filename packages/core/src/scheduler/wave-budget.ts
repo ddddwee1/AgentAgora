@@ -1,12 +1,9 @@
+import { required } from '../support.js';
 import {
-  HEADLESS_EXIT_CODES,
-  type TaskStatus,
-  type ModelHold,
-  type WaveRunSummary,
-  type WaveStatus,
+  HEADLESS_EXIT_CODES, type TaskStatus, type ModelHold, type WaveRunSummary, type WaveStatus,
 } from '@agora/protocol';
 import { type Clock, SystemClock } from '../clock.js';
-import { BudgetExhaustedError, EntityNotFoundError } from '../errors.js';
+import { BudgetExhaustedError } from '../errors.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
 
 const TERMINAL_TASK_STATUSES = new Set<TaskStatus>([
@@ -20,28 +17,16 @@ const TERMINAL_TASK_STATUSES = new Set<TaskStatus>([
 
 const FAILURE_TASK_STATUSES = new Set<TaskStatus>(['failed', 'timed_out', 'budget_exhausted', 'cancelled']);
 
-/**
- * WaveBudgetTracker — Implements Rev 2.2 / Rev 2.3 Rule D:
- *  - Union of Active Intervals duration accounting (4 parallel Workers for 1 min = 1 min; pauses only when 0 active branches)
- *  - Persists activeDurationMs + totalTurnsUsed across Daemon restarts
- *  - Computes authoritative Wave status & Headless CLI exit codes (0 / 1 / 2 / 3 / 130):
- *      - Unresolved `needs_reconciliation` or `awaiting_human` ALWAYS returns exit code 2 even alongside known failure
- *      - Required succeeded while optional still running keeps Wave `running` (never premature `partial_success`)
- *      - `superseded_by_quorum` never degrades `succeeded`
- */
+/** Count the union of active worker intervals. Human input and reconciliation take precedence over failure. */
 export class WaveBudgetTracker {
-  private readonly store: WorkspaceStateStore;
-  private readonly clock: Clock;
   private readonly activeBranchesByWave = new Map<string, number>();
   private hasLiveWaveExecution?: (waveId: string) => boolean;
 
   constructor(
-    store: WorkspaceStateStore,
-    clock: Clock = SystemClock,
+    private readonly store: WorkspaceStateStore,
+    private readonly clock: Clock = SystemClock,
     options?: { readonly hasLiveWaveExecution?: (waveId: string) => boolean },
   ) {
-    this.store = store;
-    this.clock = clock;
     this.hasLiveWaveExecution = options?.hasLiveWaveExecution;
   }
 
@@ -97,24 +82,21 @@ export class WaveBudgetTracker {
   }
 
   getEffectiveActiveDurationMs(waveId: string): number {
-    const wave = this.store.getWave(waveId);
-    if (!wave) throw new EntityNotFoundError('Wave', waveId);
+    const wave = required(this.store.getWave(waveId), 'Wave', waveId);
     const live =
       wave.activeIntervalStartedAt !== null ? Math.max(0, this.clock.now() - wave.activeIntervalStartedAt) : 0;
     return wave.activeDurationMs + live;
   }
 
   recordTurnStarted(waveId: string): number {
-    const wave = this.store.getWave(waveId);
-    if (!wave) throw new EntityNotFoundError('Wave', waveId);
+    const wave = required(this.store.getWave(waveId), 'Wave', waveId);
     const next = wave.totalTurnsUsed + 1;
     this.store.updateWave(waveId, { totalTurnsUsed: next });
     return next;
   }
 
   checkBudget(waveId: string): { readonly exhausted: boolean; readonly reason?: 'max_turns' | 'max_duration' } {
-    const wave = this.store.getWave(waveId);
-    if (!wave) throw new EntityNotFoundError('Wave', waveId);
+    const wave = required(this.store.getWave(waveId), 'Wave', waveId);
     if (wave.totalTurnsUsed >= wave.budget.maxTotalTurns) {
       return { exhausted: true, reason: 'max_turns' };
     }
@@ -134,18 +116,12 @@ export class WaveBudgetTracker {
   /** Atomically checks Wave budget AND consumes 1 turn inside a single SQLite transaction (prevents parallel turn overrun). */
   consumeTurnOrThrow(waveId: string): number {
     return this.store.transaction(() => {
-      const check = this.checkBudget(waveId);
-      if (check.exhausted) {
-        throw new BudgetExhaustedError(waveId, check.reason ?? 'budget_limit');
-      }
+      this.assertCanSpawnNewWork(waveId);
       return this.recordTurnStarted(waveId);
     });
   }
 
-  /**
-   * When a Wave's budget is exhausted, marks unstarted/waiting tasks (and unreviewable `awaiting_review` tasks
-   * once no in-flight executions remain!) as `budget_exhausted`, while preserving all submitted artifacts.
-   */
+  /** Stop queued work on exhaustion but preserve submitted artifacts and in-flight turns. */
   enforceBudgetExhaustion(waveId: string): string[] {
     const check = this.checkBudget(waveId);
     if (!check.exhausted) return [];
@@ -180,12 +156,9 @@ export class WaveBudgetTracker {
     return exhaustedTaskIds;
   }
 
-  /**
-   * Evaluates authoritative Wave status and Headless CLI exit code (Rev 2.3 §4.1 & §8.1).
-   */
+  /** Compute and persist the authoritative status and headless exit code. */
   evaluateWaveSummary(waveId: string): WaveRunSummary {
-    const wave = this.store.getWave(waveId);
-    if (!wave) throw new EntityNotFoundError('Wave', waveId);
+    const wave = required(this.store.getWave(waveId), 'Wave', waveId);
 
     const tasks = this.store.listTasks({ waveId });
     const taskIds = new Set(tasks.map((t) => t.taskId));
@@ -213,43 +186,28 @@ export class WaveBudgetTracker {
       .some((i) => taskIds.has(i.taskId) && (i.status === 'pending_dispatch' || i.status === 'dispatched'));
     const hasLiveExec = Boolean(hasInFlightAttempt || hasInFlightIntent || this.hasLiveWaveExecution?.(waveId));
 
+    const exit = HEADLESS_EXIT_CODES;
+    const finish = (status: WaveStatus, reason: WaveRunSummary['reason'], exitCode: WaveRunSummary['exitCode'],
+      details: Partial<Pick<WaveRunSummary, 'modelRequests' | 'missingDeliveries' | 'pendingHumanInputs'>> = {}): WaveRunSummary => {
+      this.syncWaveStatus(waveId, wave.status, status);
+      return {
+        waveId, workspaceId: wave.workspaceId, status, reason, exitCode, pendingHumanInputs, pendingReconciliations,
+        totalTurnsUsed: wave.totalTurnsUsed, activeDurationMs, ...details,
+      };
+    };
+
     // Rule D: Failure + needs_reconciliation / awaiting_human ALWAYS returns exit code 2 until reconciled!
     if (pendingReconciliations.length > 0 || hasNeedsReconcileTask) {
-      this.syncWaveStatus(wave.waveId, wave.status, 'awaiting_human');
-      return {
-        waveId: wave.waveId,
-        workspaceId: wave.workspaceId,
-        status: 'awaiting_human',
-        exitCode: HEADLESS_EXIT_CODES.AWAITING_HUMAN,
-        reason: 'needs_reconciliation',
-        pendingHumanInputs,
-        pendingReconciliations,
-        totalTurnsUsed: wave.totalTurnsUsed,
-        activeDurationMs,
-      };
+      return finish('awaiting_human', 'needs_reconciliation', exit.AWAITING_HUMAN);
     }
 
     const modelRequests = (this.store.getSetting<ModelHold[]>('model.holds') ?? []).filter(h => h.waveId === waveId);
     if (!wave.cancelledByUser && modelRequests.length) {
-      this.syncWaveStatus(waveId, wave.status, 'awaiting_human');
-      return { waveId, workspaceId: wave.workspaceId, status: 'awaiting_human', reason: 'model_selection',
-        exitCode: HEADLESS_EXIT_CODES.AWAITING_HUMAN, modelRequests, pendingHumanInputs, pendingReconciliations,
-        totalTurnsUsed: wave.totalTurnsUsed, activeDurationMs };
+      return finish('awaiting_human', 'model_selection', exit.AWAITING_HUMAN, { modelRequests });
     }
 
     if (pendingHumanInputs.length > 0 || hasAwaitingHumanTask) {
-      this.syncWaveStatus(wave.waveId, wave.status, 'awaiting_human');
-      return {
-        waveId: wave.waveId,
-        workspaceId: wave.workspaceId,
-        status: 'awaiting_human',
-        exitCode: HEADLESS_EXIT_CODES.AWAITING_HUMAN,
-        reason: 'user_input',
-        pendingHumanInputs,
-        pendingReconciliations: [],
-        totalTurnsUsed: wave.totalTurnsUsed,
-        activeDurationMs,
-      };
+      return finish('awaiting_human', 'user_input', exit.AWAITING_HUMAN);
     }
 
     if (!hasLiveExec && !wave.cancelledByUser && this.store.getSetting('root')) {
@@ -257,10 +215,7 @@ export class WaveBudgetTracker {
         !this.store.listArtifacts(task.taskId).some(a => a.verdict === 'pending' &&
           this.store.getAttempt(a.attemptId)?.taskRevision === task.revision)).map(t => t.taskId);
       if (missingDeliveries.length) {
-        this.syncWaveStatus(waveId, wave.status, 'awaiting_human');
-        return { waveId, workspaceId: wave.workspaceId, status: 'awaiting_human', reason: 'missing_delivery',
-          exitCode: HEADLESS_EXIT_CODES.AWAITING_HUMAN, missingDeliveries, pendingHumanInputs, pendingReconciliations,
-          totalTurnsUsed: wave.totalTurnsUsed, activeDurationMs };
+        return finish('awaiting_human', 'missing_delivery', exit.AWAITING_HUMAN, { missingDeliveries });
       }
     }
 
@@ -269,34 +224,12 @@ export class WaveBudgetTracker {
     // NEVER report terminal `succeeded` or `cancelled` while ANY attempt / executionIntent / coordination turn is still in flight!
     const planning = this.store.getSetting<boolean>('planning:' + waveId);
     if (hasLiveExec || (planning && !wave.cancelledByUser)) {
-      this.syncWaveStatus(wave.waveId, wave.status, 'running');
-      return {
-        waveId: wave.waveId,
-        workspaceId: wave.workspaceId,
-        status: 'running',
-        exitCode: HEADLESS_EXIT_CODES.FAILED,
-        reason: 'in_progress',
-        pendingHumanInputs: [],
-        pendingReconciliations: [],
-        totalTurnsUsed: wave.totalTurnsUsed,
-        activeDurationMs,
-      };
+      return finish('running', 'in_progress', exit.FAILED);
     }
 
     // User-cancelled Wave once all tasks stopped
     if (wave.cancelledByUser && nonTerminalTasks.length === 0) {
-      this.syncWaveStatus(wave.waveId, wave.status, 'cancelled');
-      return {
-        waveId: wave.waveId,
-        workspaceId: wave.workspaceId,
-        status: 'cancelled',
-        exitCode: HEADLESS_EXIT_CODES.CANCELLED,
-        reason: 'cancelled',
-        pendingHumanInputs: [],
-        pendingReconciliations: [],
-        totalTurnsUsed: wave.totalTurnsUsed,
-        activeDurationMs,
-      };
+      return finish('cancelled', 'cancelled', exit.CANCELLED);
     }
 
     // Rule D: MUST NOT report succeeded/completed while ANY task (required OR optional) is still non-terminal!
@@ -323,89 +256,29 @@ export class WaveBudgetTracker {
           .map((a) => a.approvalId);
 
         if (pendingPlanGateApprovals.length > 0) {
-          this.syncWaveStatus(wave.waveId, wave.status, 'awaiting_human');
-          return {
-            waveId: wave.waveId,
-            workspaceId: wave.workspaceId,
-            status: 'awaiting_human',
-            exitCode: HEADLESS_EXIT_CODES.AWAITING_HUMAN,
-            reason: 'user_input',
-            pendingHumanInputs: pendingPlanGateApprovals,
-            pendingReconciliations: [],
-            totalTurnsUsed: wave.totalTurnsUsed,
-            activeDurationMs,
-          };
+          return finish('awaiting_human', 'user_input', exit.AWAITING_HUMAN, { pendingHumanInputs: pendingPlanGateApprovals });
         }
       }
 
       const allPaused = nonTerminalTasks.every((t) => t.status === 'paused');
       const liveStatus: WaveStatus = allPaused ? 'paused' : 'running';
-      this.syncWaveStatus(wave.waveId, wave.status, liveStatus);
-      return {
-        waveId: wave.waveId,
-        workspaceId: wave.workspaceId,
-        status: liveStatus,
-        exitCode: allPaused ? HEADLESS_EXIT_CODES.AWAITING_HUMAN : HEADLESS_EXIT_CODES.FAILED,
-        reason: allPaused ? 'paused' : 'in_progress',
-        pendingHumanInputs: [],
-        pendingReconciliations: [],
-        totalTurnsUsed: wave.totalTurnsUsed,
-        activeDurationMs,
-      };
+      return finish(liveStatus, allPaused ? 'paused' : 'in_progress', allPaused ? exit.AWAITING_HUMAN : exit.FAILED);
     }
 
     if (!tasks.length) {
-      this.syncWaveStatus(waveId, wave.status, 'failed');
-      return { waveId, workspaceId: wave.workspaceId, status: 'failed', reason: 'no_tasks',
-        exitCode: HEADLESS_EXIT_CODES.FAILED, pendingHumanInputs, pendingReconciliations,
-        totalTurnsUsed: wave.totalTurnsUsed, activeDurationMs };
+      return finish('failed', 'no_tasks', exit.FAILED);
     }
 
     // All tasks are settled! Compute terminal verdict (superseded_by_quorum does NOT count as failure).
     const requiredFailed = tasks.some((t) => t.required && FAILURE_TASK_STATUSES.has(t.status));
-    if (requiredFailed) {
-      this.syncWaveStatus(wave.waveId, wave.status, 'failed');
-      return {
-        waveId: wave.waveId,
-        workspaceId: wave.workspaceId,
-        status: 'failed',
-        exitCode: HEADLESS_EXIT_CODES.FAILED,
-        reason: 'required_failed',
-        pendingHumanInputs: [],
-        pendingReconciliations: [],
-        totalTurnsUsed: wave.totalTurnsUsed,
-        activeDurationMs,
-      };
-    }
+    if (requiredFailed) return finish('failed', 'required_failed', exit.FAILED);
 
     const optionalFailed = tasks.some((t) => !t.required && FAILURE_TASK_STATUSES.has(t.status));
     if (optionalFailed) {
-      this.syncWaveStatus(wave.waveId, wave.status, 'partial_success');
-      return {
-        waveId: wave.waveId,
-        workspaceId: wave.workspaceId,
-        status: 'partial_success',
-        exitCode: HEADLESS_EXIT_CODES.PARTIAL_SUCCESS,
-        reason: 'optional_failed',
-        pendingHumanInputs: [],
-        pendingReconciliations: [],
-        totalTurnsUsed: wave.totalTurnsUsed,
-        activeDurationMs,
-      };
+      return finish('partial_success', 'optional_failed', exit.PARTIAL_SUCCESS);
     }
 
-    this.syncWaveStatus(wave.waveId, wave.status, 'succeeded');
-    return {
-      waveId: wave.waveId,
-      workspaceId: wave.workspaceId,
-      status: 'succeeded',
-      exitCode: HEADLESS_EXIT_CODES.SUCCEEDED,
-      reason: 'completed',
-      pendingHumanInputs: [],
-      pendingReconciliations: [],
-      totalTurnsUsed: wave.totalTurnsUsed,
-      activeDurationMs,
-    };
+    return finish('succeeded', 'completed', exit.SUCCEEDED);
   }
 
   private syncWaveStatus(waveId: string, current: WaveStatus, next: WaveStatus): void {

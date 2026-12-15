@@ -55,74 +55,42 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
   const nodeMajor = Number(nodeVersion.replace(/^v/, '').split('.')[0] ?? 0);
   const requestedIsolationMode: IsolationMode = options.requestedIsolationMode ?? 'write-sandboxed';
 
-  // 1. Node.js version check (>= 22)
-  checks.push({
-    name: 'node.runtime',
-    status: nodeMajor >= 22 ? 'ok' : 'error',
-    detail:
-      nodeMajor >= 22
-        ? `Node.js ${nodeVersion} on ${platform}/${process.arch}`
-        : `Node.js ${nodeVersion} is below required v22+`,
-  });
+  const check = (name: string, status: DoctorCheckItem['status'], detail: string, metadata?: Record<string, unknown>) =>
+    checks.push({ name, status, detail, ...(metadata ? { metadata } : {}) });
+  check('node.runtime', nodeMajor >= 22 ? 'ok' : 'error', nodeMajor >= 22
+    ? `Node.js ${nodeVersion} on ${platform}/${process.arch}` : `Node.js ${nodeVersion} is below required v22+`);
+  const git = probeBinaryVersion('git');
+  check('git.binary', git ? 'ok' : 'error', git ? `git ${git} available` : 'git executable not found on PATH');
 
-  // 2. Git availability check (required for L2 Commons sync & Phase 4 multi-writer worktrees)
-  const gitVersion = probeBinaryVersion('git', ['--version']);
-  checks.push({
-    name: 'git.binary',
-    status: gitVersion ? 'ok' : 'error',
-    detail: gitVersion ? `git ${gitVersion} available` : 'git executable not found on PATH',
-  });
-
-  // 3. Dual-engine binaries & exact empirical isolation verification (Rev 2.3 §3.4 / §7.1)
   if (options.probeBinaries !== false) {
-    const engines: Array<{
-      readonly bin: string;
-      readonly kind: 'codex-app-server' | 'agy-acp';
-      readonly label: string;
-    }> = [
+    const engines = [
       { bin: 'codex', kind: 'codex-app-server', label: 'Codex app-server' },
       { bin: 'agy', kind: 'agy-acp', label: 'AGY ACP' },
-    ];
-
-    for (const eng of engines) {
-      const detected = probeBinaryVersion(eng.bin, ['--version']);
-      const verifiedVersions = [...(VERIFIED_ISOLATION_MATRIX[eng.kind][platform] ?? [])];
+    ] as const;
+    for (const { bin, kind, label } of engines) {
+      const name = 'engine.' + kind;
+      const detected = probeBinaryVersion(bin);
+      const verifiedVersions = [...(VERIFIED_ISOLATION_MATRIX[kind][platform] ?? [])];
+      const versions = verifiedVersions.join(', ') || 'none';
       if (!detected) {
-        checks.push({
-          name: `engine.${eng.kind}`,
-          status: 'warn',
-          detail: `${eng.label} CLI ("${eng.bin}") not found on PATH (verified on ${platform}: ${verifiedVersions.join(', ') || 'none'})`,
-          metadata: { detected: null, verifiedVersions },
-        });
+        check(name, 'warn', `${label} CLI ("${bin}") not found on PATH (verified on ${platform}: ${versions})`,
+          { detected: null, verifiedVersions });
         continue;
       }
       const exactVerified = verifiedVersions.includes(detected);
-      if (requestedIsolationMode === 'strict') {
-        checks.push({
-          name: `engine.${eng.kind}`,
-          status: 'error',
-          detail: `${eng.label}@${detected}: strict mode requires OS-enforced read isolation, currently verified as advisory on ${platform}`,
-          metadata: { detected, exactVerified, verifiedWriteIsolation: exactVerified ? 'enforced' : 'unknown', verifiedReadIsolation: 'advisory' },
-        });
-      } else if (exactVerified) {
-        checks.push({
-          name: `engine.${eng.kind}`,
-          status: 'ok',
-          detail: `${eng.label}@${detected}: write-sandboxed verified (write=enforced, read=advisory — explicit notice per Rev 2.3 §3.4)`,
-          metadata: { detected, exactVerified: true, verifiedWriteIsolation: 'enforced', verifiedReadIsolation: 'advisory' },
-        });
-      } else {
-        checks.push({
-          name: `engine.${eng.kind}`,
-          status: 'warn',
-          detail: `${eng.label}@${detected}: unverified version for ${platform} (verified: ${verifiedVersions.join(', ') || 'none'}); openSession will fail closed until live probes verify`,
-          metadata: { detected, exactVerified: false, verifiedWriteIsolation: 'unknown', verifiedReadIsolation: 'unknown' },
-        });
-      }
+      const strict = requestedIsolationMode === 'strict';
+      const detail = strict
+        ? `strict mode requires OS-enforced read isolation, currently verified as advisory on ${platform}`
+        : exactVerified ? 'write-sandboxed verified (write=enforced, read=advisory — explicit notice per Rev 2.3 §3.4)'
+          : `unverified version for ${platform} (verified: ${versions}); openSession will fail closed until live probes verify`;
+      check(name, strict ? 'error' : exactVerified ? 'ok' : 'warn', `${label}@${detected}: ${detail}`, {
+        detected, exactVerified, verifiedWriteIsolation: exactVerified ? 'enforced' : 'unknown',
+        verifiedReadIsolation: strict || exactVerified ? 'advisory' : 'unknown',
+      });
     }
   }
 
-  // 4. L2 Commons health (.gitignore integrity, derived index, divergences, pending local enablement, tombstones)
+  // Check derived files and pending publications independently of the daemon.
   const commonsDir = resolve(
     options.commonsDir ?? process.env.AGORA_COMMONS_DIR?.trim() ?? join(homedir(), '.agora', 'commons'),
   );
@@ -155,21 +123,15 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
         coordinator.close();
       }
     } catch (error) {
-      checks.push({
-        name: 'commons.health',
-        status: 'error',
-        detail: `Failed to open CommonsCoordinator: ${error instanceof Error ? error.message : String(error)}`,
-      });
+      check('commons.health', 'error',
+        `Failed to open CommonsCoordinator: ${error instanceof Error ? error.message : String(error)}`);
     }
   } else {
-    checks.push({
-      name: 'commons.health',
-      status: 'warn',
-      detail: `Commons directory "${commonsDir}" not initialized yet (will initialize on first Daemon start or commons sync)`,
-    });
+    check('commons.health', 'warn',
+        `Commons directory "${commonsDir}" not initialized yet (will initialize on first Daemon start or commons sync)`);
   }
 
-  // 5. Optional Daemon connectivity check
+  // The socket is optional.
   const socketPath = options.socketPath;
   if (socketPath && existsSync(socketPath)) {
     const client = new AgoraDaemonClient(socketPath);
@@ -185,20 +147,14 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
         metadata: { workspaceId: status.workspaceId, daemonEpoch: status.daemonEpoch, status: status.status },
       });
     } catch (error) {
-      checks.push({
-        name: 'daemon.connection',
-        status: 'warn',
-        detail: `Daemon socket "${socketPath}" unreachable: ${error instanceof Error ? error.message : String(error)}`,
-      });
+      check('daemon.connection', 'warn',
+        `Daemon socket "${socketPath}" unreachable: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       client.close();
     }
   } else if (socketPath) {
-    checks.push({
-      name: 'daemon.connection',
-      status: 'warn',
-      detail: `Daemon socket "${socketPath}" does not exist (daemon not currently running)`,
-    });
+    check('daemon.connection', 'warn',
+        `Daemon socket "${socketPath}" does not exist (daemon not currently running)`);
   }
 
   const healthy = checks.every((c) => c.status !== 'error');

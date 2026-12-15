@@ -1,3 +1,4 @@
+import { timestamps, nonempty, properties } from './shape.js';
 import { z } from 'zod';
 import {
   ApprovalDecisionSchema,
@@ -22,22 +23,17 @@ export const WaveStatusSchema = z.enum([
 export type WaveStatus = z.infer<typeof WaveStatusSchema>;
 
 export const WaveBudgetSchema = z.object({
-  maxTotalTurns: z.number().int().positive(),
-  maxDurationMs: z.number().int().positive(),
-  maxParallelBranches: z.number().int().positive(),
+  ...properties(() => z.number().int().positive(), 'maxTotalTurns', 'maxDurationMs', 'maxParallelBranches'),
 });
 export type WaveBudget = z.infer<typeof WaveBudgetSchema>;
 
 export const WaveSchema = z.object({
-  waveId: z.string().min(1),
-  workspaceId: z.string().min(1),
-  goal: z.string().min(1),
+  ...nonempty('waveId', 'workspaceId', 'goal'),
   status: WaveStatusSchema,
   budget: WaveBudgetSchema,
   activeDurationMs: z.number().int().nonnegative().default(0),
   totalTurnsUsed: z.number().int().nonnegative().default(0),
-  createdAt: z.number().int().nonnegative(),
-  updatedAt: z.number().int().nonnegative(),
+  ...timestamps,
 });
 export type Wave = z.infer<typeof WaveSchema>;
 
@@ -60,8 +56,7 @@ export const TaskStatusSchema = z.enum([
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;
 
 export const TaskContractAdoptionSchema = z.object({
-  taskId: z.string().min(1),
-  contractId: z.string().min(1),
+  ...nonempty('taskId', 'contractId'),
   offeredRevision: z.number().int().positive().nullable(),
   adoptedContractRevision: z.number().int().positive().nullable(),
   updatedAt: z.number().int().nonnegative(),
@@ -73,19 +68,13 @@ export const TaskSchema = z.object({
   worktree: z.object({
     id: z.string(), phase: z.enum(['preparing', 'writing', 'approved', 'verifying']), issue: z.string().optional(),
   }).optional(),
-  taskId: z.string().min(1),
-  waveId: z.string().min(1),
-  workspaceId: z.string().min(1),
-  projectId: z.string().min(1),
-  title: z.string().min(1),
+  ...nonempty('taskId', 'waveId', 'workspaceId', 'projectId', 'title'),
   required: z.boolean().default(true),
-  assignee: z.string().min(1),
-  acceptor: z.string().min(1),
+  ...nonempty('assignee', 'acceptor'),
   acceptanceCriteria: z.string(),
   status: TaskStatusSchema,
   revision: z.number().int().positive(),
-  createdAt: z.number().int().nonnegative(),
-  updatedAt: z.number().int().nonnegative(),
+  ...timestamps,
 });
 export type Task = z.infer<typeof TaskSchema>;
 
@@ -103,9 +92,7 @@ export const WaitGroupUnreachableReasonSchema = z.enum(['branch_failed', 'timed_
 export type WaitGroupUnreachableReason = z.infer<typeof WaitGroupUnreachableReasonSchema>;
 
 export const WaitGroupSchema = z.object({
-  waitGroupId: z.string().min(1),
-  workspaceId: z.string().min(1),
-  taskId: z.string().min(1),
+  ...nonempty('waitGroupId', 'workspaceId', 'taskId'),
   taskRevision: z.number().int().positive(),
   originTurnId: z.string().min(1),
   originTurnEnded: z.boolean().default(false),
@@ -115,8 +102,7 @@ export const WaitGroupSchema = z.object({
   partialPolicy: z.enum(['fail', 'use_partial']).default('fail'),
   status: WaitGroupStatusSchema,
   unreachableReason: WaitGroupUnreachableReasonSchema.nullable().optional(),
-  createdAt: z.number().int().nonnegative(),
-  updatedAt: z.number().int().nonnegative(),
+  ...timestamps,
 });
 export type WaitGroup = z.infer<typeof WaitGroupSchema>;
 
@@ -124,12 +110,7 @@ export const DependencyStageSchema = z.enum(['requested', 'offered', 'adopted', 
 export type DependencyStage = z.infer<typeof DependencyStageSchema>;
 
 export const DependencySchema = z.object({
-  requestId: z.string().min(1),
-  waitGroupId: z.string().min(1),
-  workspaceId: z.string().min(1),
-  requesterTaskId: z.string().min(1),
-  requesterAgentId: z.string().min(1),
-  handlerAgentId: z.string().min(1),
+  ...nonempty('requestId', 'waitGroupId', 'workspaceId', 'requesterTaskId', 'requesterAgentId', 'handlerAgentId'),
   externalRequestId: z.string().min(1).nullable().optional(),
   contractId: z.string().min(1).nullable().optional(),
   versionConstraint: z.string().nullable().optional(),
@@ -137,16 +118,12 @@ export const DependencySchema = z.object({
   adoptedContractRevision: z.number().int().positive().nullable().optional(),
   stage: DependencyStageSchema,
   deadlineAt: z.number().int().nonnegative().nullable(),
-  createdAt: z.number().int().nonnegative(),
-  updatedAt: z.number().int().nonnegative(),
+  ...timestamps,
 });
 export type Dependency = z.infer<typeof DependencySchema>;
 
 export const ResumeIntentSchema = z.object({
-  intentId: z.string().min(1),
-  workspaceId: z.string().min(1),
-  taskId: z.string().min(1),
-  waitGroupId: z.string().min(1),
+  ...nonempty('intentId', 'workspaceId', 'taskId', 'waitGroupId'),
   taskRevision: z.number().int().positive(),
   status: z.enum(['queued', 'claimed', 'cancelled']),
   createdAt: z.number().int().nonnegative(),
@@ -154,12 +131,9 @@ export const ResumeIntentSchema = z.object({
 export type ResumeIntent = z.infer<typeof ResumeIntentSchema>;
 
 export const AttemptSchema = z.object({
-  attemptId: z.string().min(1),
-  workspaceId: z.string().min(1),
-  taskId: z.string().min(1),
+  ...nonempty('attemptId', 'workspaceId', 'taskId'),
   taskRevision: z.number().int().positive(),
-  executorAgentId: z.string().min(1),
-  turnId: z.string().min(1),
+  ...nonempty('executorAgentId', 'turnId'),
   status: z.enum(['running', 'cancelling', 'succeeded', 'failed', 'cancelled', 'needs_reconciliation']),
   retryReason: z.string().nullable().optional(),
   startedAt: z.number().int().nonnegative(),
@@ -168,9 +142,7 @@ export const AttemptSchema = z.object({
 export type Attempt = z.infer<typeof AttemptSchema>;
 
 export const TurnRecordSchema = z.object({
-  turnId: z.string().min(1),
-  workspaceId: z.string().min(1),
-  hostSessionId: z.string().min(1),
+  ...nonempty('turnId', 'workspaceId', 'hostSessionId'),
   connectionGeneration: z.number().int().nonnegative(),
   nativeSessionId: z.string().min(1),
   nativeTurnOrRpcId: NativeRequestIdSchema.nullable().optional(),
@@ -182,10 +154,7 @@ export const TurnRecordSchema = z.object({
 export type TurnRecord = z.infer<typeof TurnRecordSchema>;
 
 export const ArtifactSchema = z.object({
-  artifactId: z.string().min(1),
-  workspaceId: z.string().min(1),
-  taskId: z.string().min(1),
-  attemptId: z.string().min(1),
+  ...nonempty('artifactId', 'workspaceId', 'taskId', 'attemptId'),
   kind: z.enum(['git_commit', 'diff', 'file_snapshot', 'contract', 'report']),
   versionRef: z.string().min(1),
   evidence: z.string().max(8000).optional(),
@@ -207,10 +176,7 @@ export const ExecutionStopEvidenceSchema = z.enum([
 export type ExecutionStopEvidence = z.infer<typeof ExecutionStopEvidenceSchema>;
 
 export const ExecutionIntentSchema = z.object({
-  intentId: z.string().min(1),
-  workspaceId: z.string().min(1),
-  taskId: z.string().min(1),
-  attemptId: z.string().min(1),
+  ...nonempty('intentId', 'workspaceId', 'taskId', 'attemptId'),
   targetDir: z.string().min(1).nullable(),
   writeGeneration: z.number().int().nonnegative(),
   pid: z.number().int().positive().nullable().optional(),
@@ -221,8 +187,7 @@ export const ExecutionIntentSchema = z.object({
   status: z.enum(['pending_dispatch', 'dispatched', 'completed', 'needs_reconciliation', 'reconciled']),
   stopEvidence: ExecutionStopEvidenceSchema.default('unknown'),
   workspaceDigestBefore: z.string().nullable().optional(),
-  createdAt: z.number().int().nonnegative(),
-  updatedAt: z.number().int().nonnegative(),
+  ...timestamps,
 });
 export type ExecutionIntent = z.infer<typeof ExecutionIntentSchema>;
 
@@ -231,15 +196,12 @@ export type ReconcileAction = z.infer<typeof ReconcileActionSchema>;
 
 export const AssetApprovalRefSchema = z.object({
   assetType: z.enum(['knowledge', 'tool', 'skill']),
-  assetId: z.string().min(1),
-  candidateSnapshotHash: z.string().min(1),
-  targetScope: z.string().min(1),
+  ...nonempty('assetId', 'candidateSnapshotHash', 'targetScope'),
 });
 export type AssetApprovalRef = z.infer<typeof AssetApprovalRefSchema>;
 
 export const ApprovalRecordSchema = z.object({
-  approvalId: z.string().min(1),
-  workspaceId: z.string().min(1),
+  ...nonempty('approvalId', 'workspaceId'),
   targetKind: z.enum(['native_tool', 'asset_promotion']),
   attemptId: z.string().min(1).nullable().optional(),
   nativeRef: NativeApprovalRefSchema.nullable().optional(),
@@ -251,20 +213,14 @@ export const ApprovalRecordSchema = z.object({
   decidedBy: ActorKeySchema.nullable().optional(),
   deliveryState: ApprovalDeliveryStateSchema,
   expiresAt: z.number().int().nonnegative().nullable(),
-  createdAt: z.number().int().nonnegative(),
-  updatedAt: z.number().int().nonnegative(),
+  ...timestamps,
 });
 export type ApprovalRecord = z.infer<typeof ApprovalRecordSchema>;
 
 export const ExternalDependencyRecordSchema = z.object({
-  externalRequestId: z.string().min(1),
-  workspaceId: z.string().min(1),
+  ...nonempty('externalRequestId', 'workspaceId'),
   internalRequestId: z.string().min(1).nullable().optional(),
-  fromProjectId: z.string().min(1),
-  toProjectId: z.string().min(1),
-  fromPmId: z.string().min(1),
-  toPmId: z.string().min(1),
-  contractId: z.string().min(1),
+  ...nonempty('fromProjectId', 'toProjectId', 'fromPmId', 'toPmId', 'contractId'),
   versionConstraint: z.string().nullable().optional(),
   summary: z.string(),
   offeredRevision: z.number().int().positive().nullable().optional(),
@@ -272,18 +228,14 @@ export const ExternalDependencyRecordSchema = z.object({
   rejectedRevisions: z.array(z.number().int().positive()).default([]),
   stage: DependencyStageSchema,
   deadlineAt: z.number().int().nonnegative().nullable(),
-  createdAt: z.number().int().nonnegative(),
-  updatedAt: z.number().int().nonnegative(),
+  ...timestamps,
 });
 export type ExternalDependencyRecord = z.infer<typeof ExternalDependencyRecordSchema>;
 
 export const UserInputRecordSchema = z.object({
-  inputId: z.string().min(1),
-  workspaceId: z.string().min(1),
+  ...nonempty('inputId', 'workspaceId'),
   waveId: z.string().min(1).nullable().optional(),
-  taskId: z.string().min(1),
-  attemptId: z.string().min(1),
-  hostSessionId: z.string().min(1),
+  ...nonempty('taskId', 'attemptId', 'hostSessionId'),
   nativeRef: NativeApprovalRefSchema,
   isBlocking: z.boolean(),
   questions: z.array(z.unknown()),
@@ -293,15 +245,12 @@ export const UserInputRecordSchema = z.object({
   consumed: z.boolean().default(false),
   deliveredAttemptId: z.string().min(1).nullable().optional(),
   expiresAt: z.number().int().nonnegative().nullable(),
-  createdAt: z.number().int().nonnegative(),
-  updatedAt: z.number().int().nonnegative(),
+  ...timestamps,
 });
 export type UserInputRecord = z.infer<typeof UserInputRecordSchema>;
 
 export const ChannelMessageSchema = z.object({
-  messageId: z.string().min(1),
-  workspaceId: z.string().min(1),
-  scopeId: z.string().min(1),
+  ...nonempty('messageId', 'workspaceId', 'scopeId'),
   fromActor: ActorKeySchema,
   toActor: ActorKeySchema.nullable().optional(),
   body: z.string(),
@@ -312,12 +261,9 @@ export const ChannelMessageSchema = z.object({
 export type ChannelMessage = z.infer<typeof ChannelMessageSchema>;
 
 export const ContractRecordSchema = z.object({
-  contractId: z.string().min(1),
-  workspaceId: z.string().min(1),
+  ...nonempty('contractId', 'workspaceId'),
   revision: z.number().int().positive(),
-  publisherProjectId: z.string().min(1),
-  publishedByAgentId: z.string().min(1),
-  schemaPayload: z.string().min(1),
+  ...nonempty('publisherProjectId', 'publishedByAgentId', 'schemaPayload'),
   changelog: z.string().default(''),
   createdAt: z.number().int().nonnegative(),
 });
@@ -327,14 +273,9 @@ export const ProjectStatusSchema = z.enum(['active', 'paused', 'archived']);
 export type ProjectStatus = z.infer<typeof ProjectStatusSchema>;
 
 export const ProjectRecordSchema = z.object({
-  projectId: z.string().min(1),
-  workspaceId: z.string().min(1),
-  name: z.string().min(1),
-  rootDir: z.string().min(1),
-  pmAgentId: z.string().min(1),
+  ...nonempty('projectId', 'workspaceId', 'name', 'rootDir', 'pmAgentId'),
   status: ProjectStatusSchema,
-  createdAt: z.number().int().nonnegative(),
-  updatedAt: z.number().int().nonnegative(),
+  ...timestamps,
 });
 export type ProjectRecord = z.infer<typeof ProjectRecordSchema>;
 
@@ -355,8 +296,7 @@ export const WorktreeRecordSchema = z.object({
   mergedIntoCommitSha: z.string().min(1).nullable().optional(),
   conflictedFiles: z.array(z.string()).default([]),
   status: WorktreeStatusSchema,
-  createdAt: z.number().int().nonnegative(),
-  updatedAt: z.number().int().nonnegative(),
+  ...timestamps,
 });
 export type WorktreeRecord = z.infer<typeof WorktreeRecordSchema>;
 

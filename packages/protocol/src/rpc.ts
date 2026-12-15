@@ -1,3 +1,4 @@
+import { nonempty, properties } from './shape.js';
 import { z } from 'zod';
 import {
   ApprovalRecordSchema,
@@ -50,8 +51,7 @@ export type HeadlessExitCode = (typeof HEADLESS_EXIT_CODES)[keyof typeof HEADLES
 export const PersistentWorkspaceEventSchema = z.object({
   workspaceSeq: z.number().int().positive(),
   daemonEpoch: z.number().int().positive(),
-  workspaceId: z.string().min(1),
-  eventType: z.string().min(1),
+  ...nonempty('workspaceId', 'eventType'),
   payload: z.record(z.string(), z.unknown()),
   createdAt: z.number().int().nonnegative(),
 });
@@ -59,9 +59,7 @@ export type PersistentWorkspaceEvent = z.infer<typeof PersistentWorkspaceEventSc
 
 export const TransientStreamDeltaSchema = z.object({
   daemonEpoch: z.number().int().positive(),
-  workspaceId: z.string().min(1),
-  hostSessionId: z.string().min(1),
-  turnId: z.string().min(1),
+  ...nonempty('workspaceId', 'hostSessionId', 'turnId'),
   deltaType: z.enum(['message.delta', 'thinking.delta', 'tool.progress']),
   delta: z.string(),
   toolCallId: z.string().optional(),
@@ -70,9 +68,9 @@ export const TransientStreamDeltaSchema = z.object({
 export type TransientStreamDelta = z.infer<typeof TransientStreamDeltaSchema>;
 
 export const PoolStatusSnapshotSchema = z.object({
-  chief: z.object({ active: z.number().int().nonnegative(), limit: z.number().int().positive() }),
-  pm: z.object({ active: z.number().int().nonnegative(), limit: z.number().int().positive() }),
-  worker: z.object({ active: z.number().int().nonnegative(), limit: z.number().int().positive() }),
+  ...properties(() => z.object({
+    active: z.number().int().nonnegative(), limit: z.number().int().positive(),
+  }), 'chief', 'pm', 'worker'),
   residentProcesses: z.number().int().nonnegative(),
   maxResidentProcesses: z.number().int().positive(),
   waitingDependency: z.number().int().nonnegative(),
@@ -122,8 +120,7 @@ export const WorkspaceSnapshotSchema = z.object({
 export type WorkspaceSnapshot = z.infer<typeof WorkspaceSnapshotSchema>;
 
 export const WaveRunSummarySchema = z.object({
-  waveId: z.string().min(1),
-  workspaceId: z.string().min(1),
+  ...nonempty('waveId', 'workspaceId'),
   status: WaveSchema.shape.status,
   exitCode: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3), z.literal(130)]),
   reason: z.enum([
@@ -148,58 +145,32 @@ export const WaveRunSummarySchema = z.object({
 });
 export type WaveRunSummary = z.infer<typeof WaveRunSummarySchema>;
 
+function methods<N extends string, const A extends string[]>(namespace: N, ...actions: A) {
+  return actions.map(action => namespace + '.' + action) as { [K in keyof A]: `${N}.${A[K]}` };
+}
+
 export const DaemonRpcRequestSchema = z.object({
   id: z.union([z.string().min(1), z.number().int()]),
   method: z.enum([
-    'daemon.ping',
-    'daemon.stop',
-    'daemon.upgrade',
-    'workspace.open',
-    'workspace.submit',
-    'workspace.message',
-    'model.list',
-    'model.default',
-    'model.set',
-    'delivery.changes',
-    'delivery.commit',
-    'workspace.status',
-    'workspace.snapshot',
-    'workspace.events_page',
-    'workspace.attach',
-    'wave.run',
-    'wave.summary',
-    'wave.cancel',
-    'task.retry',
-    'task.pause',
-    'task.unpause',
-    'task.cancel',
+    ...methods('daemon', 'ping', 'stop', 'upgrade'),
+    ...methods('workspace', 'open', 'submit', 'message'),
+    ...methods('model', 'list', 'default', 'set'),
+    ...methods('delivery', 'changes', 'commit'),
+    ...methods('workspace', 'status', 'snapshot', 'events_page', 'attach'),
+    ...methods('wave', 'run', 'summary', 'cancel'),
+    ...methods('task', 'retry', 'pause', 'unpause', 'cancel'),
     'approval.decide',
     'user_input.answer',
     'reconcile.execute',
-    'org.create_project',
-    'org.update_project',
-    'org.create_worker',
-    'org.update_worker',
+    ...methods('org', 'create_project', 'update_project', 'create_worker', 'update_worker'),
     'runtime.hibernate_idle',
-    'commons.status',
-    'commons.reindex',
-    'commons.sync',
-    'commons.kb_search',
-    'commons.kb_read',
-    'commons.tools_list',
-    'commons.tool_enable',
-    'commons.tool_rollback',
-    'commons.tool_revoke',
-    'commons.skills_list',
-    'commons.skill_enable',
-    'commons.skill_revoke',
-    'worktree.create',
-    'worktree.list',
-    'worktree.merge',
-    'worktree.cleanup',
+    ...methods('commons',
+      'status', 'reindex', 'sync', 'kb_search', 'kb_read', 'tools_list', 'tool_enable', 'tool_rollback',
+      'tool_revoke', 'skills_list', 'skill_enable', 'skill_revoke',
+    ),
+    ...methods('worktree', 'create', 'list', 'merge', 'cleanup'),
     'preset.run',
-    'mcp.tools_list',
-    'mcp.tools_call',
+    ...methods('mcp', 'tools_list', 'tools_call'),
   ]),
   params: z.record(z.string(), z.unknown()).default({}),
 });
