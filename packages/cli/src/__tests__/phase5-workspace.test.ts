@@ -518,3 +518,145 @@ it('picks up an explicit tool permission mode on restart without resetting proje
   expect(a.org.config.runtime.defaultPermissionMode).toBe('yolo');
   expect(a.org.store.listProjects()).toEqual(initial);
 });
+
+it('updates runtime.waveBudget via agora_configure without chief/projects, preserves YAML comments, and applies to new waves', async () => {
+  const a = await setup();
+  const baseYaml = readFileSync(a.configFile, 'utf8');
+  writeFileSync(a.configFile, [
+    '# keep workspace comment',
+    'runtime:',
+    '  # keep runtime comment',
+    '  defaultPermissionMode: yolo',
+    '  maxResidentProcesses: 10',
+    '  waveBudget:',
+    '    # keep budget comment',
+    '    maxTotalTurns: 40',
+    '    maxDurationMin: 30',
+    baseYaml,
+  ].join('\n'));
+  const auth = new AgentTokenAuthority('test-wave-budget-configure');
+  const router = new RoleScopedMcpRouter(a.org, auth);
+  const invoke = (args: Record<string, unknown>) =>
+    router.callTool(auth.issue(a.org.store.getPrincipal('chief')!), 'agora_configure', args);
+
+  a.turns.mockImplementationOnce(async () => {
+    const inspected = invoke({ action: 'inspect' }) as {
+      waveBudget: { maxTotalTurns: number; maxDurationMin: number; maxParallelBranches: number };
+      instructions: string;
+    };
+    expect(inspected.waveBudget).toEqual({ maxTotalTurns: 40, maxDurationMin: 30, maxParallelBranches: 4 });
+    expect(inspected.instructions).toContain('runtime.waveBudget');
+
+    expect(() => invoke({ action: 'apply', yaml: 'runtime: { defaultPermissionMode: ask, waveBudget: { maxTotalTurns: 80 } }' })).toThrow();
+    expect(() => invoke({ action: 'apply', yaml: 'runtime: { waveBudget: {} }' })).toThrow();
+
+    const preview = invoke({
+      action: 'preview',
+      yaml: 'runtime:\n  waveBudget:\n    maxTotalTurns: 75\n    maxDurationMin: 1.5\n',
+    });
+    expect(preview).toMatchObject({
+      preview: true,
+      projects: [],
+      members: [],
+      replacedDefault: false,
+      waveBudget: { maxTotalTurns: 75, maxDurationMin: 1.5, maxParallelBranches: 4 },
+    });
+    expect(a.org.config.runtime.waveBudget).toEqual({ maxTotalTurns: 40, maxDurationMs: 1_800_000, maxParallelBranches: 4 });
+
+    const applied = invoke({
+      action: 'apply',
+      yaml: 'runtime:\n  waveBudget:\n    maxTotalTurns: 75\n    maxDurationMin: 1.5\n',
+    });
+    expect(applied).toMatchObject({
+      preview: false,
+      projects: [],
+      members: [],
+      replacedDefault: false,
+      waveBudget: { maxTotalTurns: 75, maxDurationMin: 1.5, maxParallelBranches: 4 },
+    });
+
+    const second = invoke({
+      action: 'apply',
+      yaml: 'runtime: { waveBudget: { maxParallelBranches: 6 } }',
+    });
+    expect(second).toMatchObject({
+      preview: false,
+      projects: [],
+      waveBudget: { maxTotalTurns: 75, maxDurationMin: 1.5, maxParallelBranches: 6 },
+    });
+
+    expect((invoke({ action: 'inspect' }) as { waveBudget: unknown }).waveBudget).toEqual({
+      maxTotalTurns: 75,
+      maxDurationMin: 1.5,
+      maxParallelBranches: 6,
+    });
+  });
+
+  expect((await a.cli('chat', 'adjust wave budget')).code).toBe(0);
+
+  const expectedBudget = { maxTotalTurns: 75, maxDurationMs: 90_000, maxParallelBranches: 6 };
+  expect(a.org.config.runtime.waveBudget).toEqual(expectedBudget);
+  expect((a.org.store.getSetting<{ runtime: { waveBudget: unknown } }>('config'))?.runtime.waveBudget).toEqual(expectedBudget);
+
+  const written = readFileSync(a.configFile, 'utf8');
+  expect(written).toContain('# keep workspace comment');
+  expect(written).toContain('# keep runtime comment');
+  expect(written).toContain('# keep budget comment');
+  expect(written).toContain('defaultPermissionMode: yolo');
+  expect(written).toContain('maxResidentProcesses: 10');
+  expect(written).toContain('maxTotalTurns: 75');
+  expect(written).toContain('maxDurationMin: 1.5');
+  expect(written).toContain('maxParallelBranches: 6');
+
+  const run = await a.cli('run', 'verify updated budget', '--project', 'p');
+  expect(run.code, run.err).toBe(0);
+  expect(a.org.store.getWave(run.data.waveId)?.budget).toEqual(expectedBudget);
+});
+
+it('syncs explicit valid runtime.waveBudget on openWorkspace restore without clearing checkpoints', async () => {
+  const a = await setup(true);
+  expect((await a.cli('chat', 'warm session')).code).toBe(0);
+  const checkpoint = a.org.store.getSessionCheckpoint('test:chief');
+  expect(checkpoint).toBeTruthy();
+
+  writeFileSync(a.configFile, 'runtime:\n  waveBudget:\n    maxTotalTurns: 90\n    maxDurationMin: 45\n');
+  await a.restart();
+  expect(a.org.config.runtime.waveBudget).toEqual({
+    maxTotalTurns: 90,
+    maxDurationMs: 2_700_000,
+    maxParallelBranches: 4,
+  });
+  expect((a.org.store.getSetting<{ runtime: { waveBudget: unknown } }>('config'))?.runtime.waveBudget).toEqual({
+    maxTotalTurns: 90,
+    maxDurationMs: 2_700_000,
+    maxParallelBranches: 4,
+  });
+  expect(a.org.store.getSessionCheckpoint('test:chief')).toEqual(checkpoint);
+
+  writeFileSync(a.configFile, 'runtime:\n  waveBudget:\n    maxParallelBranches: 8\n    maxTotalTurns: 0\n    maxDurationMin: -5\n');
+  await a.restart();
+  expect(a.org.config.runtime.waveBudget).toEqual({
+    maxTotalTurns: 90,
+    maxDurationMs: 2_700_000,
+    maxParallelBranches: 8,
+  });
+  expect(a.org.store.getSessionCheckpoint('test:chief')).toEqual(checkpoint);
+
+  writeFileSync(a.configFile, 'runtime:\n  defaultPermissionMode: ask\n  waveBudget:\n    maxTotalTurns: 120\n');
+  await a.restart();
+  expect(a.org.config.runtime.defaultPermissionMode).toBe('ask');
+  expect(a.org.config.runtime.waveBudget).toEqual({
+    maxTotalTurns: 120,
+    maxDurationMs: 2_700_000,
+    maxParallelBranches: 8,
+  });
+  expect(a.org.store.getSessionCheckpoint('test:chief')).toBeNull();
+
+  const run = await a.cli('run', 'after restore', '--project', 'main');
+  expect(run.code, run.err).toBe(0);
+  expect(a.org.store.getWave(run.data.waveId)?.budget).toEqual({
+    maxTotalTurns: 120,
+    maxDurationMs: 2_700_000,
+    maxParallelBranches: 8,
+  });
+});

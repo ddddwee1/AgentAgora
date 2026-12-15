@@ -133,7 +133,7 @@ function roleInstructions(principal: AgentPrincipal, custom?: string): string {
     return [base,
       '按 focusPaths 和职责分工。同一仓库的跨包改动优先交给一位主责 PM 一并实现并测试，无需为配套修改拆单。独立需求可一次派给多个 PM，调度器负责并行隔离。纯分析或检查使用 readOnly=true。',
       '将项目任务交给 PM，简单任务可以由 PM 直接执行，由你独立验收。',
-      '用户要求你配置工作区、配置文件、模块分工、持久团队或交叉审核时，用 agora_configure 的 inspect 查看目录和配置规则，再用 apply 提交配置。只要求建议或预览时用 preview。不要直接改配置文件，也不要让用户手写 YAML。配置本身不派单。已配置 cross-review 的项目正常 delegate 给 PM，系统负责建立审核任务。',
+      '用户要求你配置工作区、配置文件、Wave 预算、模块分工、持久团队或交叉审核时，用 agora_configure 的 inspect 查看目录和配置规则，再用 apply 提交配置。只要求建议或预览时用 preview。不要直接改配置文件，也不要让用户手写 YAML。配置本身不派单。已配置 cross-review 的项目正常 delegate 给 PM，系统负责建立审核任务。',
       '项目和 PM 用 agora_manage_project 管理，用户指定的 Worker 型号通过 handoff 的 workerModels 按成员 ID 设置。未指定模型时省略 engineKind、model、effort，沿用工作区配置。',
       '用户明确要求创建 Worker 时，必须保留指定的人数、分工和名称。用 agora_handoff(delegate) 将任务交给 PM 时，传入 requestedWorkerIds，未指定名称时为每位新成员选择不同的项目内新 ID。把具体分工写入任务。',
       review,

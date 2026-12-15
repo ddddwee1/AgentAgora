@@ -1,7 +1,13 @@
 import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import YAML from 'yaml';
-import { formatAgentActorKey, PermissionModeSchema, type AgentPrincipal, type ActorKey } from '@agora/protocol';
+import {
+  formatAgentActorKey,
+  PermissionModeSchema,
+  WaveBudgetFieldSchemas,
+  type AgentPrincipal,
+  type ActorKey,
+} from '@agora/protocol';
 import type { AgoraOrchestratorOptions } from './orchestrator.js';
 import { AgoraOrchestrator } from './orchestrator.js';
 import { AgoraCoreError, EntityNotFoundError } from './errors.js';
@@ -60,16 +66,42 @@ export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: str
       });
     } else if (!options.config) {
       // A workspace is restored from SQLite, often before its first client reconnects.
-      // Only an explicit, valid mode in its registered YAML replaces the persisted policy.
+      // Only explicit, valid runtime policy or waveBudget fields in its registered YAML replace persisted values.
       const registered = store.getSetting<string>('configFile');
       if (registered) {
         const doc = YAML.parseDocument(readConfig(registered) ?? '');
-        const mode = PermissionModeSchema.safeParse(doc.getIn(['runtime', 'defaultPermissionMode']));
-        if (!doc.errors.length && mode.success && mode.data !== effective.runtime.defaultPermissionMode) {
-          store.transaction(() => {
-            org.installTeam({ ...effective, runtime: { ...effective.runtime, defaultPermissionMode: mode.data } }, false);
-            for (const p of store.listPrincipals()) store.clearSessionCheckpoint(workspaceId + ':' + p.agentId);
-          });
+        if (!doc.errors.length) {
+          const mode = PermissionModeSchema.safeParse(doc.getIn(['runtime', 'defaultPermissionMode']));
+          const modeChanged = mode.success && mode.data !== effective.runtime.defaultPermissionMode;
+          const turns = WaveBudgetFieldSchemas.maxTotalTurns.safeParse(doc.getIn(['runtime', 'waveBudget', 'maxTotalTurns']));
+          const durationMin = WaveBudgetFieldSchemas.maxDurationMin.safeParse(doc.getIn(['runtime', 'waveBudget', 'maxDurationMin']));
+          const parallel = WaveBudgetFieldSchemas.maxParallelBranches.safeParse(doc.getIn(['runtime', 'waveBudget', 'maxParallelBranches']));
+          const nextWaveBudget = {
+            maxTotalTurns: turns.success ? turns.data : effective.runtime.waveBudget.maxTotalTurns,
+            maxDurationMs: durationMin.success
+              ? Math.round(durationMin.data * 60_000)
+              : effective.runtime.waveBudget.maxDurationMs,
+            maxParallelBranches: parallel.success ? parallel.data : effective.runtime.waveBudget.maxParallelBranches,
+          };
+          const budgetChanged =
+            nextWaveBudget.maxTotalTurns !== effective.runtime.waveBudget.maxTotalTurns ||
+            nextWaveBudget.maxDurationMs !== effective.runtime.waveBudget.maxDurationMs ||
+            nextWaveBudget.maxParallelBranches !== effective.runtime.waveBudget.maxParallelBranches;
+          if (modeChanged || budgetChanged) {
+            store.transaction(() => {
+              org.installTeam({
+                ...effective,
+                runtime: {
+                  ...effective.runtime,
+                  ...(modeChanged ? { defaultPermissionMode: mode.data } : {}),
+                  ...(budgetChanged ? { waveBudget: nextWaveBudget } : {}),
+                },
+              }, false);
+              if (modeChanged) {
+                for (const p of store.listPrincipals()) store.clearSessionCheckpoint(workspaceId + ':' + p.agentId);
+              }
+            });
+          }
         }
       }
     }

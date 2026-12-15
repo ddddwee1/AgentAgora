@@ -200,13 +200,13 @@ const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
   },
   {
     name: 'agora_configure',
-    description: 'Chief only in direct user conversation. Inspect workspace directories, then preview or apply a team YAML patch. Creates project PMs and their Workers and syncs agora.config.yaml. No wave.',
+    description: 'Chief only in direct user conversation. Inspect workspace directories and wave budget, then preview or apply a team/budget YAML patch. Creates project PMs and their Workers and syncs agora.config.yaml. No wave.',
     allowedRoles: ['chief'],
     inputSchema: {
       type: 'object', required: ['action'],
       properties: {
         action: { type: 'string', enum: ['inspect', 'preview', 'apply'] },
-        yaml: { type: 'string', description: 'YAML or JSON object with projects and optionally chief. Follow the format from inspect.' },
+        yaml: { type: 'string', description: 'YAML or JSON object with projects, chief, and/or runtime.waveBudget. Follow the format from inspect.' },
         commandId: { type: 'string' },
       },
     },

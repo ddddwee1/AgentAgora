@@ -10,11 +10,35 @@ export const ConcurrencyConfigSchema = z.object({
 });
 export type ConcurrencyConfig = z.infer<typeof ConcurrencyConfigSchema>;
 
+const WaveDurationMinSchema = z.number().finite().positive().refine(
+  minutes => {
+    const ms = Math.round(minutes * 60_000);
+    return Number.isSafeInteger(ms) && ms > 0;
+  },
+  'maxDurationMin must resolve to a positive integer number of milliseconds',
+);
+
+export const WaveBudgetFieldSchemas = {
+  maxTotalTurns: z.number().int().positive(),
+  maxDurationMin: WaveDurationMinSchema,
+  maxParallelBranches: z.number().int().positive(),
+} as const;
+
 const WaveBudgetConfigInputSchema = z.object({
-  maxTotalTurns: z.number().int().positive().default(40),
-  maxDurationMin: z.number().positive().default(30),
-  maxParallelBranches: z.number().int().positive().default(4),
+  maxTotalTurns: WaveBudgetFieldSchemas.maxTotalTurns.default(40),
+  maxDurationMin: WaveBudgetFieldSchemas.maxDurationMin.default(30),
+  maxParallelBranches: WaveBudgetFieldSchemas.maxParallelBranches.default(4),
 });
+
+export const WaveBudgetPatchSchema = z.object({
+  maxTotalTurns: WaveBudgetFieldSchemas.maxTotalTurns.optional(),
+  maxDurationMin: WaveBudgetFieldSchemas.maxDurationMin.optional(),
+  maxParallelBranches: WaveBudgetFieldSchemas.maxParallelBranches.optional(),
+}).strict().refine(
+  budget => budget.maxTotalTurns !== undefined || budget.maxDurationMin !== undefined || budget.maxParallelBranches !== undefined,
+  'Specify at least one waveBudget field',
+);
+export type WaveBudgetPatch = z.infer<typeof WaveBudgetPatchSchema>;
 
 export const EffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
 export const EnginesSchema = z.object({
@@ -67,8 +91,12 @@ export type ProjectConfig = z.infer<typeof ProjectConfigSchema>;
 
 // A team change cannot change approval policy, filesystem isolation, or global storage.
 const TeamAgentSchema = AgentTemplateConfigSchema.strict();
+const TeamRuntimePatchSchema = z.object({
+  waveBudget: WaveBudgetPatchSchema,
+}).strict();
 export const TeamPatchSchema = z.object({
   chief: TeamAgentSchema.optional(),
+  runtime: TeamRuntimePatchSchema.optional(),
   projects: z.record(z.string(), ProjectConfigSchema.extend({
     pm: TeamAgentSchema.optional(),
     worker: TeamAgentSchema.optional(),
