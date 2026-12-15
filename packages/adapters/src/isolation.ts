@@ -16,7 +16,8 @@ export const VERIFIED_ISOLATION_MATRIX: Readonly<
 > = {
   'codex-app-server': { darwin: new Set(['0.171.0']) },
   // Only server handshake versions (`agentInfo.version`) with direct empirical probe evidence.
-  'agy-acp': { darwin: new Set(['1.5.30']) },
+  // AGY 1.5.31 verified with the real ACP adapter on macOS arm64, 2026-12-15.
+  'agy-acp': { darwin: new Set(['1.5.30', '1.5.31']) },
 };
 
 export interface EvaluateIsolationInput {
@@ -127,6 +128,14 @@ export function evaluateIsolationCapabilities(input: EvaluateIsolationInput): Ef
 
   const notices = [...resolved.notices];
   if (resolved.verifiedWriteIsolation !== 'enforced') {
+    if (resolved.verifiedWriteIsolation === 'unknown' && input.engineKind !== 'scripted-mock' &&
+        input.settingsProfileIsolated !== false && input.sandboxRequested !== false &&
+        !VERIFIED_ISOLATION_MATRIX[input.engineKind][platform]?.has(input.engineVersion)) {
+      refuse(
+        `Agora 尚未验证 ${input.engineKind} ${input.engineVersion} 在 ${platform} 上的写入隔离，会话未启动。` +
+        '请运行 agora doctor 核对版本，更新 Agora 或选择已验证的引擎。无需修改项目目录权限。',
+      );
+    }
     refuse(
       `Engine ${input.engineKind}@${input.engineVersion} on ${platform} does not have verified file write isolation (state=${resolved.verifiedWriteIsolation})${notices.length > 0 ? `: ${notices.join(' ')}` : ''}`,
     );

@@ -515,6 +515,25 @@ describe('Phase 1 review contract edge cases', () => {
     await agy.closeSession('u-resumed');
   });
 
+  it('accepts only verified macOS AGY handshakes with sandbox and isolated settings', () => {
+    const input = {
+      engineKind: 'agy-acp', engineVersion: '1.5.31', platform: 'darwin',
+      cwd: '/opt/proj-a', fileScope: makePrincipal('/opt/proj-a').fileScope,
+      requestedIsolationMode: 'write-sandboxed', sandboxRequested: true, settingsProfileIsolated: true,
+      steer: true, interactiveApproval: true,
+    } as const;
+    for (const engineVersion of ['1.5.30', '1.5.31']) {
+      expect(evaluateIsolationCapabilities({ ...input, engineVersion })).toMatchObject({
+        verifiedWriteIsolation: 'enforced', verifiedReadIsolation: 'advisory',
+      });
+    }
+    expect(() => evaluateIsolationCapabilities({ ...input, engineVersion: '1.5.9999' })).toThrow(/agora doctor/);
+    expect(() => evaluateIsolationCapabilities({ ...input, platform: 'linux' })).toThrow(IsolationRequirementError);
+    expect(() => evaluateIsolationCapabilities({ ...input, sandboxRequested: false })).toThrow(IsolationRequirementError);
+    expect(() => evaluateIsolationCapabilities({ ...input, settingsProfileIsolated: false })).toThrow(IsolationRequirementError);
+    expect(() => evaluateIsolationCapabilities({ ...input, requestedIsolationMode: 'strict' })).toThrow(IsolationRequirementError);
+  });
+
   it('refuses unverified (platform, version, unisolated-settings) combinations with unknown isolation state', () => {
     const unknownPlatform = resolveVerifiedIsolation({
       engineKind: 'codex-app-server',
