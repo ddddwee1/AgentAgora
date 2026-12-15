@@ -1,3 +1,4 @@
+import { conversationPage } from './history.js';
 import { orgTree, type OrgTreeNode } from './org-tree.js';
 export type { OrgTreeNode } from './org-tree.js';
 import type {
@@ -12,7 +13,8 @@ interface Fragment {
   text: string;
   // A missing separator starts a message. Internal storage cuts must not add Markdown line breaks.
   join?: '' | '\n';
-  streaming: boolean;
+  streaming?: string;
+  seq?: number;
 }
 
 export interface DockApprovalItem {
@@ -96,6 +98,7 @@ export class TuiStreamStore {
   private principals: WorkspaceSnapshot['principals'] = [];
   private residentSet = new Set<string>();
   private runningAgents = new Set<string>();
+  private readonly closedTurns = new Map<string, string>();
   private readonly lastFinal = new Map<string, { turnId: string; text: string }>();
 
   /** Bounded per-agent live line buffer (oldest lines evicted past `maxLinesPerSession`). */
@@ -197,7 +200,9 @@ export class TuiStreamStore {
     this.syncSnapshot(snapshot, false);
     for (const out of snapshot.recentTurnOutputs ?? []) {
       const agentId = out.agentId ?? 'system';
-      this.appendLines(agentId, `[FINAL ${out.turnId}] ${out.text}`);
+      if (!this.sessionLines.get(agentId)?.some(line => line.seq === out.workspaceSeq)) {
+        this.appendLines(agentId, '[FINAL ' + out.turnId + '] ' + out.text, undefined, out.workspaceSeq);
+      }
     }
 
     this.rebuildOrgTree();
@@ -247,7 +252,7 @@ export class TuiStreamStore {
       return;
     }
     if (ev.eventType === 'channel.message' && String(p.fromActor).startsWith('user:')) {
-      this.appendLines(String(p.toActor ?? 'agent:chief').replace(/^agent:/, ''), '› ' + String(p.body));
+      this.appendLines(String(p.toActor ?? 'agent:chief').replace(/^agent:/, ''), '› ' + String(p.body), undefined, ev.workspaceSeq);
       return this.emitPriority();
     }
     if (ev.eventType === 'org.project_created' || ev.eventType === 'org.worker_created') {
@@ -337,12 +342,20 @@ export class TuiStreamStore {
         const text = ev.eventType === 'turn.message_final' ? String(p.text ?? '') : String(p.finalText ?? '');
         const previous = this.lastFinal.get(agentId);
         const turnId = String(p.turnId ?? '');
-        if (text && (!turnId || previous?.turnId !== turnId || previous.text !== text)) {
-          this.appendLines(agentId, `[FINAL] ${text}`);
-          if (ev.eventType === 'turn.message_final') this.lastFinal.set(agentId, { turnId, text });
+        if (text) {
+          // The final may correct or complete a truncated stream. Replace that
+          // draft only, leaving earlier Codex commentary items and user notes intact.
+          const lines = this.sessionLines.get(agentId);
+          if (lines?.some(part => part.streaming === turnId)) {
+            this.sessionLines.set(agentId, lines.filter(part => part.streaming !== turnId));
+          }
+          if (!turnId || previous?.turnId !== turnId || previous.text !== text) {
+            this.appendLines(agentId, '[FINAL] ' + text, undefined, ev.workspaceSeq);
+          }
+          this.lastFinal.set(agentId, { turnId, text });
         }
         if (ev.eventType === 'turn.terminal') {
-          this.lastFinal.delete(agentId);
+          this.closedTurns.set(agentId, turnId);
           this.runningAgents.delete(agentId);
           this.appendLines(agentId, `── ${String(p.terminalType ?? 'turn.terminal')} ──`);
           const node = this.orgNodes.find((n) => n.agentId === agentId);
@@ -376,6 +389,8 @@ export class TuiStreamStore {
   /** Bounded Transient Lane ingestion: coalesced at 30 fps; drops oldest transient delta on overflow. */
   ingestTransientDelta(delta: TransientStreamDelta): void {
     this.metrics.receivedTransientDeltas++;
+    if (delta.deltaType !== 'message.delta' ||
+        this.closedTurns.get(agentIdFromHostSession(delta.hostSessionId)) === delta.turnId) return;
     if (this.pendingDeltas.length >= this.maxPendingDeltas) {
       this.pendingDeltas.shift();
       this.metrics.droppedTransientDeltas++;
@@ -394,28 +409,29 @@ export class TuiStreamStore {
     const focusedId = this.getFocusedAgentId();
     let treeChanged = false;
 
-    // Coalesce contiguous deltas per agent to minimize string churn
-    const byAgent = new Map<string, string[]>();
+    const byTurn = new Map<string, { agentId: string; chunks: string[] }>();
+    let focused = false;
     for (const d of batch) {
       const agentId = agentIdFromHostSession(d.hostSessionId);
-      const chunks = byAgent.get(agentId) ?? [];
-      chunks.push(d.delta);
-      byAgent.set(agentId, chunks);
+      const entry = byTurn.get(d.turnId) ?? { agentId, chunks: [] };
+      entry.chunks.push(d.delta);
+      byTurn.set(d.turnId, entry);
     }
 
-    for (const [agentId, chunks] of byAgent.entries()) {
-      if (!this.sessionLines.has(agentId) && !this.orgNodes.some((n) => n.agentId === agentId)) {
+    for (const [turnId, { agentId, chunks }] of byTurn) {
+      if (!this.sessionLines.has(agentId) && !this.orgNodes.some(n => n.agentId === agentId)) {
         this.ensureNodeForAgent(agentId);
         treeChanged = true;
       }
-      this.appendLines(agentId, chunks.join(''), true);
+      this.appendLines(agentId, chunks.join(''), turnId);
+      focused ||= agentId === focusedId;
     }
 
     if (treeChanged) {
       this.rebuildOrgTree();
     }
 
-    if (treeChanged || (focusedId !== null && byAgent.has(focusedId))) {
+    if (treeChanged || focused) {
       this.metrics.coalescedFlushes++;
       this.notifyListeners();
       return true;
@@ -428,20 +444,11 @@ export class TuiStreamStore {
     const seen = this.loadedHistorySeqs.get(agentId) ?? new Set<number>();
     this.loadedHistorySeqs.set(agentId, seen);
     const histLines: string[] = [];
-    for (const ev of events) {
-      if (seen.has(ev.workspaceSeq)) continue;
-      const p = ev.payload;
-      if (typeof p.agentId === 'string' && p.agentId !== agentId) continue;
-      if (ev.eventType === 'channel.message' && p.toActor !== 'agent:' + agentId) continue;
-      seen.add(ev.workspaceSeq);
-      const detail =
-        typeof p.text === 'string' && p.text.length > 0
-          ? p.text
-          : typeof p.finalText === 'string' && p.finalText.length > 0
-            ? p.finalText
-            : typeof p.body === 'string' ? p.body : ev.eventType;
-      const raw = `[HIST #${ev.workspaceSeq}] ${detail}`;
-      histLines.push(raw.length > this.maxCharsPerLine ? raw.slice(0, this.maxCharsPerLine) : raw);
+    const live = new Set(this.sessionLines.get(agentId)?.map(line => line.seq));
+    for (const { seq, text } of conversationPage(agentId, events)) {
+      if (seen.has(seq) || live.has(seq)) continue;
+      seen.add(seq);
+      histLines.push(('[HIST #' + seq + '] ' + text).slice(0, this.maxCharsPerLine));
     }
     if (histLines.length === 0) return;
     const existingHistory = this.sessionHistoryLines.get(agentId) ?? [];
@@ -603,21 +610,21 @@ export class TuiStreamStore {
     this.focusedIndex = previous && index >= 0 ? index : Math.min(this.focusedIndex, Math.max(0, this.orgNodes.length - 1));
   }
 
-  private appendLines(agentId: string, text: string, streaming = false): void {
+  private appendLines(agentId: string, text: string, streaming?: string, seq?: number): void {
     const lines = this.sessionLines.get(agentId) ?? [];
     const limit = this.maxCharsPerLine;
     const browsing = this.scrollOffset > 0 && this.getFocusedAgentId() === agentId;
     const before = browsing && streaming ? this.getCombinedLinesForAgent(agentId).length : 0;
     let join: Fragment['join'];
     // Complete the last physical line of a streamed message without losing its block boundaries.
-    if (streaming && lines.at(-1)?.streaming) {
+    if (streaming && lines.at(-1)?.streaming === streaming) {
       const tail = lines.pop()!;
       text = tail.text + text;
       join = tail.join;
     }
     for (const line of text.split('\n')) {
       for (let start = 0; start < Math.max(1, line.length); start += limit) {
-        lines.push({ text: line.slice(start, start + limit), join, streaming });
+        lines.push({ text: line.slice(start, start + limit), join, streaming, seq });
         join = '';
       }
       join = '\n';

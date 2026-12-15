@@ -12,8 +12,8 @@ runtime:
   maxProjectHops: 6
   maxCouncilHops: 4
   waveBudget:
-    maxTotalTurns: 40
-    maxDurationMin: 30                    # Converted once at config load to maxDurationMs = 1800000
+    maxTotalTurns: null                   # No turn limit unless explicitly set
+    maxDurationMin: null                 # No active-time limit unless explicitly set
     maxParallelBranches: 4                # Counts active business execution branches only
   defaultPermissionMode: yolo              # plan | ask | auto-edit | yolo
   fileIsolationMode: write-sandboxed      # Locked v1 default: write-sandboxed (optional: strict)

@@ -7,14 +7,9 @@ import type {
 } from '@agora/protocol';
 
 export class DaemonClientError extends Error {
-  readonly code: string;
-  readonly statusCode: number;
-
-  constructor(code: string, statusCode: number, message: string) {
+  constructor(readonly code: string, readonly statusCode: number, message: string) {
     super(message);
     this.name = 'DaemonClientError';
-    this.code = code;
-    this.statusCode = statusCode;
   }
 }
 
@@ -336,11 +331,7 @@ export class AgoraDaemonClient {
   }
 
   syncCommons(params?: { workspaceId?: string; remote?: string; branch?: string }): Promise<unknown> {
-    return this.request('commons.sync', {
-      ...(params?.workspaceId ? { workspaceId: params.workspaceId } : {}),
-      ...(params?.remote ? { remote: params.remote } : {}),
-      ...(params?.branch ? { branch: params.branch } : {}),
-    });
+    return this.request('commons.sync', { workspaceId: params?.workspaceId || undefined, remote: params?.remote || undefined, branch: params?.branch || undefined });
   }
 
   searchCommonsKb(query: string, workspaceId?: string): Promise<unknown> {
@@ -348,11 +339,8 @@ export class AgoraDaemonClient {
   }
 
   private listAssets(method: string, params?: ListAssets) {
-    return this.request(method, {
-      ...(params?.workspaceId ? { workspaceId: params.workspaceId } : {}),
-      ...(params?.name ? { name: params.name } : {}),
-      ...(params?.onlyEnabled !== undefined ? { onlyEnabled: params.onlyEnabled } : {}),
-    });
+    return this.request(method, { workspaceId: params?.workspaceId || undefined,
+      name: params?.name || undefined, onlyEnabled: params?.onlyEnabled });
   }
 
   listCommonsTools(params?: ListAssets): Promise<unknown> {
@@ -384,11 +372,7 @@ export class AgoraDaemonClient {
   }
 
   listWorktrees(params?: { workspaceId?: string; projectId?: string; taskId?: string }): Promise<unknown> {
-    return this.request('worktree.list', {
-      ...(params?.workspaceId ? { workspaceId: params.workspaceId } : {}),
-      ...(params?.projectId ? { projectId: params.projectId } : {}),
-      ...(params?.taskId ? { taskId: params.taskId } : {}),
-    });
+    return this.request('worktree.list', { workspaceId: params?.workspaceId || undefined, projectId: params?.projectId || undefined, taskId: params?.taskId || undefined });
   }
 
   createWorktree(params: WorktreeCommand & {

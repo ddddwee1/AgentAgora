@@ -97,10 +97,10 @@ export class WaveBudgetTracker {
 
   checkBudget(waveId: string): { readonly exhausted: boolean; readonly reason?: 'max_turns' | 'max_duration' } {
     const wave = required(this.store.getWave(waveId), 'Wave', waveId);
-    if (wave.totalTurnsUsed >= wave.budget.maxTotalTurns) {
+    if (wave.budget.maxTotalTurns != null && wave.totalTurnsUsed >= wave.budget.maxTotalTurns) {
       return { exhausted: true, reason: 'max_turns' };
     }
-    if (this.getEffectiveActiveDurationMs(waveId) >= wave.budget.maxDurationMs) {
+    if (wave.budget.maxDurationMs != null && this.getEffectiveActiveDurationMs(waveId) >= wave.budget.maxDurationMs) {
       return { exhausted: true, reason: 'max_duration' };
     }
     return { exhausted: false };

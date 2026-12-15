@@ -44,25 +44,14 @@ export function workspaceModels(source: unknown, engines: readonly EngineKind[])
 
 function extractModelConfigSource(raw: unknown, projectIds: readonly string[]): Record<string, unknown> {
   if (!isPlainRecord(raw)) return {};
-  const source: Record<string, unknown> = {};
-  if (Object.hasOwn(raw, 'engines') && raw.engines !== undefined) source.engines = raw.engines;
-  if (Object.hasOwn(raw, 'chief') && raw.chief !== undefined) source.chief = raw.chief;
-  if (Object.hasOwn(raw, 'defaults') && raw.defaults !== undefined) source.defaults = raw.defaults;
-  const rawProjects = readOwnRecord(raw, 'projects');
-  if (rawProjects) {
-    const projects: Record<string, Record<string, unknown>> = {};
-    for (const key of projectIds) {
-      const entry = readOwnRecord(rawProjects, key);
-      if (!entry) continue;
-      const picked: Record<string, unknown> = {};
-      if (Object.hasOwn(entry, 'pm') && entry.pm !== undefined) picked.pm = entry.pm;
-      if (Object.hasOwn(entry, 'worker') && entry.worker !== undefined) picked.worker = entry.worker;
-      if (Object.hasOwn(entry, 'workers') && entry.workers !== undefined) picked.workers = entry.workers;
-      projects[key] = picked;
-    }
-    if (Object.keys(projects).length) source.projects = projects;
-  }
-  return source;
+  const pick = (row: Record<string, unknown>, fields: string[]) =>
+    Object.fromEntries(Object.entries(row).filter(([key, value]) => fields.includes(key) && value !== undefined));
+  const entries = readOwnRecord(raw, 'projects');
+  const projects = Object.fromEntries(projectIds.flatMap(id => {
+    const row = readOwnRecord(entries, id);
+    return row ? [[id, pick(row, ['pm', 'worker', 'workers'])]] : [];
+  }));
+  return { ...pick(raw, ['engines', 'chief', 'defaults']), projects };
 }
 
 function concrete(config: ResolvedAgoraConfig, choice: ModelChoice) {

@@ -23,6 +23,16 @@ function overlaps(a: string, b: string) {
   return a === b || a.startsWith(b.endsWith(sep) ? b : b + sep) || b.startsWith(a.endsWith(sep) ? a : a + sep);
 }
 
+function assertAvailable(dir: string, holder: DirectoryLockRecord | null) {
+  if (!holder) return;
+  const { workspaceId, intentId, writeGeneration, taskId } = holder;
+  const protectedLock = holder.status === 'reconciliation_protected';
+  const reason = protectedLock ? 'protected by unresolved reconciliation intent "' + intentId + '"' :
+    'currently held by task "' + taskId + '" (intent=' + intentId + ')';
+  throw new DirectoryLockError(protectedLock ? 'RECONCILIATION_PROTECTED' : 'LOCK_HELD', dir,
+    'Directory "' + dir + '" is ' + reason + ' in workspace "' + workspaceId + '" (writeGeneration=' + writeGeneration + ')');
+}
+
 /** Index every recovered holder by physical directory. Protected locks take priority across workspaces. */
 export class GlobalDirectoryLockCoordinator {
   private readonly holders = new Map<string, Map<string, DirectoryLockRecord>>();
@@ -58,21 +68,7 @@ export class GlobalDirectoryLockCoordinator {
 
   tryAcquire(lock: DirectoryLockRecord): void {
     const canonical = canonicalizeDir(lock.targetDir);
-    const existing = this.inspect(canonical);
-    if (existing) {
-      if (existing.status === 'reconciliation_protected') {
-        throw new DirectoryLockError(
-          'RECONCILIATION_PROTECTED',
-          canonical,
-          `Directory "${canonical}" is protected by unresolved reconciliation intent "${existing.intentId}" in workspace "${existing.workspaceId}" (writeGeneration=${existing.writeGeneration})`,
-        );
-      }
-      throw new DirectoryLockError(
-        'LOCK_HELD',
-        canonical,
-        `Directory "${canonical}" is currently held by task "${existing.taskId}" in workspace "${existing.workspaceId}" (intent=${existing.intentId}, writeGeneration=${existing.writeGeneration})`,
-      );
-    }
+    assertAvailable(canonical, this.inspect(canonical));
     this.record(canonical, lock);
   }
 
@@ -106,9 +102,7 @@ export class GlobalDirectoryLockCoordinator {
 
   onUnlocked(cb: (canonicalDir: string) => void): () => void {
     this.unlockListeners.add(cb);
-    return () => {
-      this.unlockListeners.delete(cb);
-    };
+    return () => this.unlockListeners.delete(cb);
   }
 }
 
@@ -147,15 +141,11 @@ export class DirectoryWriteLockManager {
 
   onUnlocked(cb: (dir: string) => void): () => void {
     this.unlockListeners.add(cb);
-    return () => {
-      this.unlockListeners.delete(cb);
-    };
+    return () => this.unlockListeners.delete(cb);
   }
 
   private emitUnlocked(dir: string): void {
-    for (const cb of [...this.unlockListeners]) {
-      cb(dir);
-    }
+    for (const cb of [...this.unlockListeners]) cb(dir);
   }
 
   /** Reclaim confirmed stops and rebuild missing locks. Orphans and uncertain outcomes remain protected. */
@@ -236,22 +226,7 @@ export class DirectoryWriteLockManager {
   acquire(input: AcquireLockInput): DirectoryLockRecord {
     const normalized = resolve(input.targetDir);
     return this.store.transaction(() => {
-      const existing = this.inspect(normalized);
-      if (existing) {
-        if (existing.status === 'reconciliation_protected') {
-          throw new DirectoryLockError(
-            'RECONCILIATION_PROTECTED',
-            normalized,
-            `Directory "${normalized}" is protected by unresolved reconciliation intent "${existing.intentId}" (writeGeneration=${existing.writeGeneration})`,
-          );
-        }
-        throw new DirectoryLockError(
-          'LOCK_HELD',
-          normalized,
-          `Directory "${normalized}" is currently held by task "${existing.taskId}" (intent=${existing.intentId}, writeGeneration=${existing.writeGeneration})`,
-        );
-      }
-
+      if (!this.globalCoordinator) assertAvailable(normalized, this.inspect(normalized));
       const writeGeneration = this.store.nextDirectoryWriteGeneration(normalized);
       const now = this.clock.now();
       const record: DirectoryLockRecord = {
@@ -269,20 +244,8 @@ export class DirectoryWriteLockManager {
           this.globalCoordinator?.release(normalized, this.store.workspaceId, writeGeneration, input.intentId);
         });
       }
-      this.store.insertDirectoryLock({
-        targetDir: normalized,
-        writeGeneration,
-        ...fields(input, 'intentId', 'attemptId', 'taskId', 'holderAgentId'),
-        status: 'held',
-        acquiredAt: now,
-        updatedAt: now,
-      });
-      this.store.appendEvent('directory_lock.acquired', {
-        targetDir: normalized,
-        writeGeneration,
-        intentId: input.intentId,
-        taskId: input.taskId,
-      });
+      this.store.insertDirectoryLock(record);
+      this.store.appendEvent('directory_lock.acquired', fields(record, 'targetDir', 'writeGeneration', 'intentId', 'taskId'));
       return this.store.getDirectoryLock(normalized)!;
     });
   }
@@ -346,25 +309,15 @@ export class DirectoryWriteLockManager {
   }
 
   getWaiterCount(targetDir?: string): number {
-    if (targetDir) {
-      return this.waiters.get(canonicalizeDir(targetDir))?.length ?? 0;
-    }
-    let total = 0;
-    for (const list of this.waiters.values()) total += list.length;
-    return total;
+    if (targetDir) return this.waiters.get(canonicalizeDir(targetDir))?.length ?? 0;
+    return Array.from(this.waiters.values()).reduce((total, queue) => total + queue.length, 0);
   }
 
   private notifyUnlockedWaiters(dir: string): void {
-    for (const key of [...this.waiters.keys()]) {
-      if (overlaps(dir, key) && !this.inspect(key)) this.notifyNextWaiter(key);
+    for (const [key, queue] of this.waiters) {
+      if (!overlaps(dir, key) || this.inspect(key)) continue;
+      queue.shift()?.resolve();
+      if (!queue.length) this.waiters.delete(key);
     }
-  }
-
-  private notifyNextWaiter(canonicalDir: string): void {
-    const list = this.waiters.get(canonicalDir);
-    if (!list || list.length === 0) return;
-    const next = list.shift();
-    if (list.length === 0) this.waiters.delete(canonicalDir);
-    next?.resolve();
   }
 }

@@ -1,3 +1,4 @@
+import { conversationPage } from './history.js';
 import { randomUUID } from 'node:crypto';
 import { launchUpgrade } from '../upgrade/control.js';
 import { inProgress, switching, versionOf, type UpgradeProgress } from '../upgrade/state.js';
@@ -303,13 +304,7 @@ export class RemoteSession {
         const upToSeq = Math.max(0, Math.min(state.lastSeq, Number(body.before) || state.lastSeq));
         const afterSeq = Math.max(0, upToSeq - 100);
         const page = await this.client.getEventsPage({ workspaceId, upToSeq, afterSeq, limit: 100 });
-        const entries: string[] = [];
-        for (const e of page.events) {
-          const p = e.payload;
-          if (p.agentId !== view.agent && p.toActor !== 'agent:' + view.agent) continue;
-          const line = p.finalText ?? p.text ?? p.body ?? p.summary;
-          if (typeof line === 'string') entries.push('#' + e.workspaceSeq + '  ' + line.slice(0, 1800));
-        }
+        const entries = conversationPage(view.agent, page.events).map(({ seq, text }) => '#' + seq + '  ' + text.slice(0, 1800));
         this.reply(ws, viewer, 'history', { id, agent: view.agent, before: afterSeq, entries });
         return;
       }

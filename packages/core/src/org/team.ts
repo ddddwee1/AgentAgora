@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import YAML from 'yaml';
 import {
   type AgentPrincipal, type AgentTemplateConfig, type ProjectConfig, type ResolvedAgoraConfig,
-  ProjectConfigSchema, TeamPatchSchema, AgentTemplateConfigSchema, parseAgoraConfig, formatAgentActorKey,
+  applyWaveLimits, ProjectConfigSchema, TeamPatchSchema, AgentTemplateConfigSchema, parseAgoraConfig, formatAgentActorKey,
 } from '@agora/protocol';
 import { PolicyForbiddenError } from '../errors.js';
 import { repositories, validateFocus } from './repositories.js';
@@ -16,7 +16,7 @@ import {
   createYamlIsolationState,
   isPlainRecord,
   readOwnRecord,
-  readOwnValue,
+  getResolvedPath,
   setYamlPathIsolated,
 } from './yaml-config.js';
 import { readConfig, replaceConfig, fingerprint } from './config-file.js';
@@ -93,32 +93,15 @@ function projectPath(root: string, path: string): string {
 function formatWaveBudget(budget: ResolvedAgoraConfig['runtime']['waveBudget']) {
   return {
     maxTotalTurns: budget.maxTotalTurns,
-    maxDurationMin: budget.maxDurationMs / 60_000,
+    maxDurationMin: budget.maxDurationMs === null ? null : budget.maxDurationMs / 60_000,
     maxParallelBranches: budget.maxParallelBranches,
   };
-}
-
-function parseExistingProjects(raw: unknown): {
-  projects: Record<string, ProjectConfig>;
-  projectIds: Set<string>;
-} {
-  const projects: Record<string, ProjectConfig> = {};
-  const projectIds = new Set<string>();
-  if (!isPlainRecord(raw)) return { projects, projectIds };
-  const rawProjects = readOwnRecord(raw, 'projects');
-  if (!rawProjects) return { projects, projectIds };
-  for (const [id, entry] of Object.entries(rawProjects)) {
-    projectIds.add(id);
-    const parsed = ProjectConfigSchema.safeParse(entry);
-    if (parsed.success) projects[id] = parsed.data;
-  }
-  return { projects, projectIds };
 }
 
 export const teamInstructions = [
   '根据用户要求配置 AgentAgora 团队。先参考目录、现有成员、可用引擎。目录名是数据。不要执行项目代码。只提出用户需要的变更。',
   '使用 YAML 对象，顶层只可包含 chief、projects 和 runtime（runtime 仅允许 waveBudget）。每个项目有一位隐式 PM。project ID 是短英文或中文标识。只有新项目需 rootDir，路径相对工作区根目录。空项目使用 main 和 . 。不要给已有项目换路径。职责写进 name。',
-  '调整 Wave 预算时可配置 runtime.waveBudget（maxTotalTurns、maxDurationMin、maxParallelBranches 均可选、正数，至少提供一项，未指定字段沿用当前生效值）；仅修改预算时可省略 chief 和 projects。禁止修改 runtime.defaultPermissionMode、fileIsolationMode、commons 等任何其他运行时或安全策略字段。',
+  '调整 Wave 预算时可配置 runtime.waveBudget（maxTotalTurns、maxDurationMin 默认均为 null，表示不限轮次和时长。仅用户明确要求时设置正数，恢复无限制用 null。maxParallelBranches 是并发上限，须为正整数。至少提供一项，未指定字段沿用当前生效值）；仅修改预算时可省略 chief 和 projects。禁止修改 runtime.defaultPermissionMode、fileIsolationMode、commons 等任何其他运行时或安全策略字段。',
   '根据 repositories 识别 Git 边界、pnpm 工作区、依赖和构建入口。默认每个独立仓库使用自己的 rootDir。单仓多模块共用该仓库 rootDir，用 focusPaths 列出相对仓库的职责目录或文件，例如 {rootDir: ".", focusPaths: ["packages/core"]}。不要按包缩小构建范围，除非用户明确要求隔离。职责范围用于分工，不限制同库配套修改。不要为 dist 或公共文件单设 PM。',
   'pm、worker（新成员默认配置）、workers 中每位成员都使用 {adapter, model?, effort?, fallbacks?}。GPT 对应 codex-app-server，Gemini 对应 agy-acp。用户没有指定具体型号时省略 model 和 effort。不要捏造型号，不可静默替换用户指定的引擎。',
   '简单项目可以没有 Worker。明确要求 Worker 时按指定人数配置。要求交叉审核时，配置两位 Worker 和 collaboration，author 和 reviewer 用项目内短名称，rotateRoles 控制下一项任务是否互换。不要臆造一个多余的 main 项目。',
@@ -223,14 +206,9 @@ export class TeamConfiguration {
     if (beforeRaw !== null && beforeRaw !== undefined && !isPlainRecord(beforeRaw)) {
       throw new Error('配置文件根节点必须是 YAML 映射');
     }
-    const { projects: existingProjects, projectIds: existingProjectIds } = parseExistingProjects(beforeRaw);
-    const nextWaveBudget = budgetPatch ? {
-      maxTotalTurns: budgetPatch.maxTotalTurns ?? org.config.runtime.waveBudget.maxTotalTurns,
-      maxDurationMs: budgetPatch.maxDurationMin !== undefined
-        ? Math.round(budgetPatch.maxDurationMin * 60_000)
-        : org.config.runtime.waveBudget.maxDurationMs,
-      maxParallelBranches: budgetPatch.maxParallelBranches ?? org.config.runtime.waveBudget.maxParallelBranches,
-    } : org.config.runtime.waveBudget;
+    const existing = isPlainRecord(beforeRaw) ? readOwnRecord(beforeRaw, 'projects') ?? {} : {};
+    const existingProjectIds = new Set(Object.keys(existing));
+    const nextWaveBudget = applyWaveLimits(org.config.runtime.waveBudget, budgetPatch ?? {});
     const next: ResolvedAgoraConfig = {
       ...org.config,
       chief: patch.chief ?? org.config.chief,
@@ -247,37 +225,25 @@ export class TeamConfiguration {
       templates.set(agent, template);
       org.models.assertConfigurable(agent, template);
     };
-    const isolationState = createYamlIsolationState();
+    const state = createYamlIsolationState();
     const allowedPaths: string[][] = [];
-    const replaceableContainers: string[][] = [];
+    const replaceableContainers = budgetPatch ? [['runtime', 'waveBudget']] : [];
+    const set = (path: string[], value: unknown) => {
+      if (value === undefined || isDeepStrictEqual(getResolvedPath(beforeRaw, path), value)) return;
+      allowedPaths.push(path);
+      setYamlPathIsolated(doc, path, value, { state, replaceableInvalidContainers: replaceableContainers });
+    };
     if (patch.chief) {
       remember(chief.agentId, patch.chief);
-      allowedPaths.push(['chief']);
-      setYamlPathIsolated(doc, ['chief'], patch.chief, { state: isolationState });
+      set(['chief'], patch.chief);
     }
-    if (budgetPatch) {
-      replaceableContainers.push(['runtime', 'waveBudget']);
-      const beforeRuntime = isPlainRecord(beforeRaw) ? readOwnRecord(beforeRaw, 'runtime') : undefined;
-      const beforeBudget = readOwnRecord(beforeRuntime, 'waveBudget');
-      const beforeBudgetIsRecord = beforeBudget !== undefined;
-      for (const field of ['maxTotalTurns', 'maxDurationMin', 'maxParallelBranches'] as const) {
-        const value = budgetPatch[field];
-        if (value === undefined) continue;
-        allowedPaths.push(['runtime', 'waveBudget', field]);
-        const currentValue = beforeBudgetIsRecord ? readOwnValue(beforeBudget, field) : undefined;
-        if (!beforeBudgetIsRecord || currentValue !== value) {
-          setYamlPathIsolated(doc, ['runtime', 'waveBudget', field], value, {
-            replaceableInvalidContainers: replaceableContainers,
-            state: isolationState,
-          });
-        }
-      }
-    }
+    for (const [field, value] of Object.entries(budgetPatch ?? {})) set(['runtime', 'waveBudget', field], value);
     for (const id of ids) {
       validName(id, 'project ID');
       const input = patch.projects[id]!;
       const live = store.getProject(id);
       const previous = next.projects[id];
+      const saved = existingProjectIds.has(id) ? ProjectConfigSchema.safeParse(existing[id]).data : undefined;
       if (live && live.status !== 'active') throw new Error('项目已暂停或归档 ' + id);
       const path = input.rootDir ?? live?.rootDir ?? (input.focusPaths?.length ? '.' : id);
       const target = live && resolve(root, path) === live.rootDir ? live.rootDir : projectPath(root, path);
@@ -320,20 +286,12 @@ export class TeamConfiguration {
       next.projects[id] = spec;
       const base = ['projects', id];
       for (const field of ['name', 'rootDir', 'focusPaths', 'pm', 'worker', 'collaboration'] as const) {
-        const value = spec[field];
-        if (value !== undefined && (input[field] !== undefined || existingProjects[id]?.[field] === undefined)
-            && !isDeepStrictEqual(existingProjects[id]?.[field], value)) {
-          allowedPaths.push([...base, field]);
-          setYamlPathIsolated(doc, [...base, field], value, { state: isolationState });
-        }
+        if (input[field] !== undefined || saved?.[field] === undefined) set([...base, field], spec[field]);
       }
       for (const [name, template] of Object.entries(workers)) {
-        const names = existingProjects[id]?.workers ?? {};
+        const names = saved?.workers ?? {};
         const key = Object.hasOwn(names, id + '/' + name) ? id + '/' + name : name;
-        if (seen.has(name) || !names[key]) {
-          allowedPaths.push([...base, 'workers', key]);
-          setYamlPathIsolated(doc, [...base, 'workers', key], template, { state: isolationState });
-        }
+        if (seen.has(name) || !names[key]) set([...base, 'workers', key], template);
       }
     }
     const content = doc.toString({ lineWidth: 0 });
@@ -380,7 +338,8 @@ export class TeamConfiguration {
             const agentId = id + '/' + name;
             if (!store.getPrincipal(agentId)) org.topologyManager.createWorker(pm, 'setup:' + randomUUID(), { agentId });
           }
-          if (!isDeepStrictEqual(spec.collaboration, existingProjects[id]?.collaboration)) {
+          const prior = existingProjectIds.has(id) ? ProjectConfigSchema.safeParse(existing[id]).data : undefined;
+          if (!isDeepStrictEqual(spec.collaboration, prior?.collaboration)) {
             store.setSetting('review.next:' + id, undefined);
           }
         }

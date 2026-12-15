@@ -207,7 +207,10 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
       extractCodexVersionFromUserAgent(asRecord(initRaw)?.userAgent),
     );
     const { sandbox, approvalPolicy } = CODEX_PERMISSION_POLICIES[input.permissionMode];
-    const mcpConfig = mapMcpServersToCodexConfig(input.mcpServers);
+    const delivery = input.autoApproveDelivery
+      ? input.permissionMode === 'yolo' ? 'write' : input.permissionMode === 'plan' ? 'report' : undefined
+      : undefined;
+    const mcpConfig = mapMcpServersToCodexConfig(input.mcpServers, delivery);
     const threadMethod = input.resumeNativeSessionId ? 'thread/resume' : 'thread/start';
     const threadResp = await transport.request<JsonObject>(
       threadMethod,

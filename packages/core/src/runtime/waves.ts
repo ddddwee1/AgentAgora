@@ -44,53 +44,35 @@ export function checkArtifactReviewEligibility(store: WorkspaceStateStore,
   art: Artifact,
   task: StoredTask,
 ): { readonly eligible: true; readonly producingAttempt: Attempt } | { readonly eligible: false; readonly error: Error } {
-  const conflict = (code: string, message: string) => ({ eligible: false as const, error: new AgoraCoreError(code, 409, message) });
-  if (art.verdict !== 'pending') {
-    return { eligible: false, error: new AlreadyDecidedError('Artifact', art.artifactId, art.verdict) };
-  }
-  const producingAttempt = store.getAttempt(art.attemptId);
-  if (!producingAttempt) {
-    return { eligible: false, error: new EntityNotFoundError('Attempt', art.attemptId) };
-  }
-  if (producingAttempt.status === 'running' || producingAttempt.status === 'cancelling') {
-    return conflict('ATTEMPT_STILL_RUNNING',
-      `Cannot review artifact "${art.artifactId}" while attempt "${art.attemptId}" is still "${producingAttempt.status}"`);
-  }
-  if (producingAttempt.status !== 'succeeded') {
-    return conflict('STALE_ARTIFACT_ATTEMPT',
-      `Cannot review artifact "${art.artifactId}" produced by non-succeeded attempt "${art.attemptId}" (status="${producingAttempt.status}")`);
-  }
-  if (producingAttempt.taskRevision !== task.revision) {
-    return conflict('STALE_ARTIFACT_REVISION',
-      `Cannot review artifact "${art.artifactId}" from task revision ${producingAttempt.taskRevision} (current revision is ${task.revision})`);
-  }
-  const latestAttempt = store.listAttempts(task.taskId).at(-1);
-  if (latestAttempt && latestAttempt.attemptId !== producingAttempt.attemptId) {
-    return conflict('STALE_ARTIFACT_ATTEMPT',
-      `Artifact "${art.artifactId}" from superseded attempt "${art.attemptId}" cannot finalize task "${task.taskId}"`);
-  }
-  const taskWaitGroups = store.listWaitGroups({ taskId: task.taskId });
-  const hasOpenWaitGroup = taskWaitGroups.some((wg) => wg.status === 'collecting' && wg.taskRevision === task.revision);
-  const producedDuringDependencyTurn = taskWaitGroups.some((wg) => wg.originTurnId === producingAttempt.turnId);
-  const hasPendingResume = store
-    .listResumeIntents('queued')
-    .some((ri) => ri.taskId === task.taskId && ri.taskRevision === task.revision);
-  const hasPendingBlockingHuman = store
-    .listUserInputs({ taskId: task.taskId, status: 'pending' })
-    .some((ui) => ui.isBlocking);
-  if (hasOpenWaitGroup || producedDuringDependencyTurn || hasPendingResume || hasPendingBlockingHuman) {
-    return conflict('TASK_BLOCKED_ON_DEPENDENCY',
-      `Cannot finalize artifact "${art.artifactId}" while task "${task.taskId}" has unresolved blocking dependencies, human inputs, or pending resume`);
-  }
-  if (task.status !== 'awaiting_review') {
-    return conflict('TASK_NOT_AWAITING_REVIEW',
-      `Cannot review artifact "${art.artifactId}" while task "${task.taskId}" is in status "${task.status}"`);
-  }
-  const latestArt = store.listArtifacts(task.taskId).at(-1);
-  if (latestArt && latestArt.artifactId !== art.artifactId) {
-    return conflict('STALE_ARTIFACT_CANDIDATE',
-      `Artifact "${art.artifactId}" has been superseded by newer artifact "${latestArt.artifactId}"`);
-  }
+  const { taskId, revision } = task;
+  const { artifactId, attemptId } = art;
+  const fail = (error: Error) => ({ eligible: false as const, error });
+  const conflict = (code: string, reason: string) =>
+    fail(new AgoraCoreError(code, 409, 'Cannot review artifact "' + artifactId + '" ' + reason));
+  if (art.verdict !== 'pending') return fail(new AlreadyDecidedError('Artifact', artifactId, art.verdict));
+  const producingAttempt = store.getAttempt(attemptId);
+  if (!producingAttempt) return fail(new EntityNotFoundError('Attempt', attemptId));
+  const { status, taskRevision, turnId } = producingAttempt;
+  if (status === 'running' || status === 'cancelling')
+    return conflict('ATTEMPT_STILL_RUNNING', 'while attempt ' + attemptId + ' is ' + status);
+  if (status !== 'succeeded')
+    return conflict('STALE_ARTIFACT_ATTEMPT', 'from unsuccessful attempt ' + attemptId);
+  if (taskRevision !== revision)
+    return conflict('STALE_ARTIFACT_REVISION', 'from revision ' + taskRevision + ', current revision is ' + revision);
+  const latest = store.listAttempts(taskId).at(-1);
+  if (latest && latest.attemptId !== attemptId)
+    return conflict('STALE_ARTIFACT_ATTEMPT', 'from superseded attempt ' + attemptId);
+
+  const waiting = store.listWaitGroups({ taskId }).some(group => group.originTurnId === turnId ||
+    (group.status === 'collecting' && group.taskRevision === revision));
+  if (waiting || store.listResumeIntents('queued').some(r => r.taskId === taskId && r.taskRevision === revision) ||
+      store.listUserInputs({ taskId, status: 'pending' }).some(input => input.isBlocking))
+    return conflict('TASK_BLOCKED_ON_DEPENDENCY', 'while task ' + taskId + ' has unresolved dependencies, human inputs or pending resume');
+  if (task.status !== 'awaiting_review')
+    return conflict('TASK_NOT_AWAITING_REVIEW', 'while task ' + taskId + ' is ' + task.status);
+  const candidate = store.listArtifacts(taskId).at(-1);
+  if (candidate && candidate.artifactId !== artifactId)
+    return conflict('STALE_ARTIFACT_CANDIDATE', 'superseded by newer artifact ' + candidate.artifactId);
   return { eligible: true, producingAttempt };
 }
 
@@ -116,7 +98,7 @@ export class WaveDriver {
     const { store, budgetTracker } = this.context.host;
     required(store.getWave(waveId), 'Wave', waveId);
 
-    const maxTicks = options.maxTicks ?? 500;
+    const maxTicks = options.maxTicks ?? Infinity;
     const inFlight = new Set<Promise<void>>();
     const activeTaskIds = new Set<string>();
     const activeCoordAgents = new Set<string>();
@@ -250,13 +232,20 @@ export class WaveDriver {
           break;
         }
 
+        // A reviewer can decide several ready artifacts in one turn. Mark only
+        // the primary item as dispatched so unanswered siblings remain eligible.
+        const related = job.fingerprint.startsWith('review:') ? coordJobs.filter(other =>
+          other.agentId === job.agentId && other !== job && other.fingerprint.startsWith('review:') &&
+          !processedCoordFingerprints.has(other.fingerprint)).slice(0, 3) : [];
+        const prompt = related.length ? [job.prompt, ...related.map(other => other.prompt),
+          '以上交付物已就绪。逐项独立评估，在本轮按各自 artifactId 分别调用 review_artifact。'].join('\n\n') : job.prompt;
         processedCoordFingerprints.add(job.fingerprint);
         activeCoordAgents.add(job.agentId);
         dispatchedThisTick++;
         track(
           this.context.host.dispatchCoordinationTurn(job.agentId, {
             waveId,
-            prompt: job.prompt,
+            prompt,
             ...(options.signal ? { signal: options.signal } : {}),
           })
             .then(() => undefined)

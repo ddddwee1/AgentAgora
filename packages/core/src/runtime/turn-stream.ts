@@ -65,6 +65,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
   const context = { ...ids, turnId, agentId };
   const execution = task ? { ...context, pool: task.pool } : context;
   let terminal: AgoraEvent | undefined;
+  let lastMessage: string | undefined;
   for await (const ev of stream) {
     if (ev.type === 'message.delta' || ev.type === 'thinking.delta' || ev.type === 'tool.progress') {
       const delta = {
@@ -89,6 +90,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       });
       if (ev.isBlocking && policy === 'suspend_for_new_attempt') void provider.cancelTurn(hostSessionId, turnId);
     } else if (ev.type === 'message.final') {
+      lastMessage = ev.text;
       store.appendEvent('turn.message_final', { ...context, text: ev.text });
     } else if (ev.type === 'tool.completed') {
       const { toolCallId, toolName, status } = ev;
@@ -109,6 +111,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     store.upsertTurnRecord({ ...record, terminalStatus, endedAt: clock.now(),
       ...('usage' in finalEv && finalEv.usage ? { usage: finalEv.usage } : {}) });
     store.appendEvent('turn.terminal', { ...execution, terminalType: finalEv.type,
+      ...(lastMessage && 'finalText' in finalEv && lastMessage === finalEv.finalText ? { mirrorsMessage: true } : {}),
       finalText: 'finalText' in finalEv ? finalEv.finalText ?? '' : '', outcomeUnknown });
   }
   return { finalEv, outcomeUnknown, persist };

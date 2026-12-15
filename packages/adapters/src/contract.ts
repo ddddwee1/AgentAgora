@@ -20,6 +20,8 @@ export interface OpenSessionInput {
   readonly permissionMode: PermissionMode;
   readonly systemPrompt: string;
   readonly mcpServers: readonly McpServerSpec[];
+  /** Set only for the daemon's role-checked stdio bridge, never for a supplied MCP configuration. */
+  readonly autoApproveDelivery?: boolean;
   readonly resumeNativeSessionId?: string;
   /** Optional Daemon-persisted monotonic generation to guarantee uniqueness across process restarts. */
   readonly connectionGeneration?: number;

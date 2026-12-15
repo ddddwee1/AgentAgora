@@ -294,3 +294,32 @@ describe('terminal pointer and keyboard', () => {
     expect(commandReceipt(['run'], '{"waveId":"w","exitCode":0,"status":"succeeded"}')).toContain('已完成');
   });
 });
+
+it('keeps only real messages through interleaved tools, corrected streams, terminals and overlapping history', async () => {
+  const t = await terminal();
+  const { store } = t;
+  const base = { daemonEpoch: 1, workspaceId: 'demo', hostSessionId: 'demo:chief', turnId: 'first', timestamp: 1 };
+  await t.event('turn.started', { agentId: 'chief', turnId: 'first' });
+  store.ingestTransientDelta({ ...base, deltaType: 'message.delta', delta: 'draft' });
+  for (let i = 0; i < 500; i++) {
+    store.ingestTransientDelta({ ...base, deltaType: 'tool.progress', delta: 'noisy', toolCallId: String(i) });
+    store.ingestTransientDelta({ ...base, deltaType: 'thinking.delta', delta: 'private' });
+  }
+  store.flushTransientDeltas();
+  expect(store.remoteLines('chief').slice(-1)).toEqual(['draft']);
+  await t.event('turn.message_final', { agentId: 'chief', turnId: 'first', text: 'progress' });
+  store.ingestTransientDelta({ ...base, deltaType: 'message.delta', delta: 'the answer' });
+  store.note('chief', 'notice');
+  await t.event('turn.message_final', { agentId: 'chief', turnId: 'first', text: 'the answer' });
+  await t.event('turn.terminal', { agentId: 'chief', turnId: 'first', finalText: 'the answer', terminalType: 'turn.completed' });
+  store.ingestTransientDelta({ ...base, deltaType: 'message.delta', delta: 'late' });
+  store.flushTransientDeltas();
+  expect(store.remoteLines('chief').slice(1)).toEqual([
+    '[FINAL] progress', '[NOTE] notice', '[FINAL] the answer', '── turn.completed ──',
+  ]);
+  await t.event('turn.started', { agentId: 'chief', turnId: 'other' });
+  store.ingestTransientDelta({ ...base, turnId: 'other', deltaType: 'message.delta', delta: 'second draft' });
+  await t.event('turn.terminal', { agentId: 'chief', turnId: 'other', finalText: 'the answer', terminalType: 'turn.completed' });
+  expect(store.remoteLines('chief').filter(l => l.includes('the answer'))).toHaveLength(2);
+  expect(store.getViewState().focusedLines.join('')).not.toMatch(/draft|private|noisy|late/);
+});

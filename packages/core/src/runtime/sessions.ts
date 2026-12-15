@@ -13,7 +13,7 @@ import type { AgentRuntimeBinding } from '../org/runtime.js';
 
 function roleInstructions(principal: AgentPrincipal, custom?: string): string {
   const base = (custom ?? `Role: ${principal.role} (${principal.agentId})`) +
-    '\n仅操作已授权的项目。保留用户改动。允许用 agora_commit 创建本地提交、合并到当前工作分支。推送、创建 PR、覆盖或丢弃改动须用户明确授权。未经要求不切换成员模型。';
+    '\n仅操作已授权的项目。保留用户改动。遇到环境限制（例如 listen EPERM）时，记录被挡住的具体检查，继续其他可执行的检查并如实交付，禁止修改测试以掩盖失败。允许用 agora_commit 创建本地提交、合并到当前工作分支。推送、创建 PR、覆盖或丢弃改动须用户明确授权。未经要求不切换成员模型。';
   const review = '收到 [COORD:REVIEW_ARTIFACT] 时，根据验收标准检查指定版本，用 agora_handoff(review_artifact) 接受或退回并说明原因。检查跨模块影响，必要时请对应 PM 审核。验证失败须退回。';
   if (principal.role === 'chief') {
     return [base,
@@ -348,6 +348,8 @@ export class SessionRegistry {
           : binding.permissionMode ?? this.host.config.runtime.defaultPermissionMode,
         systemPrompt: setupOnly ? teamInstructions : roleInstructions(freshPrincipal, binding.systemPrompt),
         mcpServers: resolvedMcpServers,
+        autoApproveDelivery: !setupOnly && !binding.mcpServers?.length &&
+          (binding.permissionMode ?? this.host.config.runtime.defaultPermissionMode) === 'yolo',
         connectionGeneration,
       };
 

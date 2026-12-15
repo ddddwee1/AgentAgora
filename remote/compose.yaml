@@ -1,7 +1,7 @@
 services:
   remote:
     build: .
-    image: agent-agora-remote:0.3.0
+    image: agent-agora-remote:0.3.1
     restart: unless-stopped
     init: true
     ports:

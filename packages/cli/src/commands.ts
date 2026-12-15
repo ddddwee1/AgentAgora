@@ -5,7 +5,7 @@ import { isAgoraSource } from './upgrade/prepare.js';
 import { liveUpgrade, readProgress, versionOf, type TerminalControl } from './upgrade/state.js';
 import { agoraHome, defaultWorkspace, startLocalDaemon, stopLocalDaemon } from './startup.js';
 import { userCommand, help, showResult, type CliIo } from './user-commands.js';
-import type { ExecutionStopEvidence, IsolationMode, PoolStatusSnapshot, ReconcileAction } from '@agora/protocol';
+import type { PoolStatusSnapshot, ReconcileAction } from '@agora/protocol';
 import { CommonsCoordinator } from '@agora/core';
 import { AgoraDaemonClient } from '@agora/daemon';
 import { formatDoctorReport, runDoctor } from './doctor.js';
@@ -21,27 +21,25 @@ export function formatStatusLine(status: PoolStatusSnapshot): string {
   );
 }
 
-function parseFlags(argv: readonly string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
+const switches = new Set([
+  'help', 'json', 'no-mouse', 'self-dev', 'background', 'dry-run', 'read-only', 'apply',
+  'follow', 'no-probe', 'drop-deltas', 'worktrees', 'force', 'approve-plan', 'global',
+]);
+
+function parseFlags(argv: readonly string[]) {
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]!;
-    if (token.startsWith('--')) {
-      const key = token.slice(2);
-      if (['help', 'json', 'no-mouse', 'self-dev', 'background', 'dry-run', 'read-only', 'apply', 'follow', 'no-probe', 'drop-deltas', 'worktrees', 'force', 'approve-plan', 'global'].includes(key)) {
-        flags[key] = true;
-        continue;
-      }
-      const next = argv[i + 1];
-      if (next && !next.startsWith('--')) {
-        flags[key] = next;
-        i++;
-      } else {
-        flags[key] = true;
-      }
-    } else {
+    if (!token.startsWith('--')) {
       positionals.push(token);
+      continue;
     }
+    const key = token.slice(2);
+    const next = argv[i + 1];
+    const hasValue = !switches.has(key) && next && !next.startsWith('--');
+    flags[key] = hasValue ? next : true;
+    if (hasValue) i++;
   }
   return { positionals, flags };
 }
@@ -59,6 +57,11 @@ export async function runCli(
   const rootDir = typeof flags.root === 'string' ? resolve(flags.root) : process.cwd();
   const workspaceId = typeof flags.workspace === 'string' ? flags.workspace :
     managed ? (flags['self-dev'] ? 'agora-dev' : defaultWorkspace(rootDir)) : undefined;
+  const flag = (name: string) => typeof flags[name] === 'string' ? flags[name] : undefined;
+  const print = (value: unknown, code = 0) => {
+    io.stdout(JSON.stringify(value, null, 2) + '\n');
+    return code;
+  };
   const asJson = flags.json === true;
   if (argv.length === 1 && argv[0] === '--version') { io.stdout(versionOf() + '\n'); return 0; }
   if (subcommand === 'upgrade' && !flags.help) {
@@ -93,79 +96,37 @@ export async function runCli(
   }
 
   if (subcommand === 'doctor') {
-    const isolationFlag = flags.isolation === 'strict' ? ('strict' as IsolationMode) : ('write-sandboxed' as IsolationMode);
     const report = await runDoctor({
-      commonsDir: typeof flags['commons-dir'] === 'string' ? flags['commons-dir'] : process.env.AGORA_COMMONS_DIR ?? join(agoraHome(), 'commons'),
-      ...(typeof flags.socket === 'string' ? { socketPath: flags.socket } : {}),
-      ...(workspaceId ? { workspaceId } : {}),
-      requestedIsolationMode: isolationFlag,
-      ...(flags['no-probe'] === true ? { probeBinaries: false } : {}),
+      commonsDir: flag('commons-dir') ?? process.env.AGORA_COMMONS_DIR ?? join(agoraHome(), 'commons'),
+      socketPath: flag('socket'), workspaceId, probeBinaries: !flags['no-probe'],
+      requestedIsolationMode: flags.isolation === 'strict' ? 'strict' : 'write-sandboxed',
     });
-    if (asJson) {
-      io.stdout(`${JSON.stringify(report, null, 2)}\n`);
-    } else {
-      io.stdout(formatDoctorReport(report));
-    }
+    io.stdout((asJson ? JSON.stringify(report, null, 2) : formatDoctorReport(report)) + '\n');
     return report.healthy ? 0 : 1;
   }
 
   // Offline `--commons-dir` shortcut for `agora commons sync|status|tools|enable-tool|rollback-tool|revoke-tool` without a running daemon
   if (subcommand === 'commons' && typeof flags['commons-dir'] === 'string' && typeof flags.socket !== 'string') {
-    const action = positionals[1] ?? 'status';
-    const coordinator = new CommonsCoordinator({
-      commonsDir: flags['commons-dir'],
-      ...(typeof flags.remote === 'string' ? { gitRemote: flags.remote } : {}),
-    });
+    const [, action = 'status', name = '', version = ''] = positionals;
+    const git = { remote: flag('remote'), branch: flag('branch') };
+    const coordinator = new CommonsCoordinator({ commonsDir: flags['commons-dir'], gitRemote: git.remote });
     try {
-      if (action === 'status') {
-        io.stdout(`${JSON.stringify(coordinator.getStatus(), null, 2)}\n`);
-        return 0;
-      }
-      if (action === 'sync') {
-        const res = await coordinator.sync({
-          ...(typeof flags.remote === 'string' ? { remote: flags.remote } : {}),
-          ...(typeof flags.branch === 'string' ? { branch: flags.branch } : {}),
-        });
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-        return res.synced ? 0 : 1;
-      }
-      if (action === 'reindex') {
-        io.stdout(`${JSON.stringify(coordinator.rebuildDerivedIndex(), null, 2)}\n`);
-        return 0;
-      }
-      if (action === 'tools') {
-        io.stdout(`${JSON.stringify({ tools: coordinator.listL2Tools(), localPolicy: coordinator.getLocalPolicy() }, null, 2)}\n`);
-        return 0;
-      }
-      if (action === 'enable-tool') {
-        const policy = await coordinator.enableLocalTool(positionals[2] ?? '', positionals[3] ?? '');
-        io.stdout(`${JSON.stringify({ policy }, null, 2)}\n`);
-        return 0;
-      }
-      if (action === 'rollback-tool') {
-        const res = await coordinator.rollbackLocalTool(positionals[2] ?? '');
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      if (action === 'revoke-tool') {
-        const name = positionals[2] ?? '';
-        const version = positionals[3] ?? '';
-        const reason = typeof flags.reason === 'string' ? flags.reason : 'Revoked via CLI';
-        if (flags.global === true) {
-          const res = await coordinator.revokeGlobalTool({
-            name,
-            version,
-            revokedBy: 'user:cli',
-            reason,
-            ...(typeof flags.remote === 'string' ? { remote: flags.remote } : {}),
-            ...(typeof flags.branch === 'string' ? { branch: flags.branch } : {}),
-          });
-          io.stdout(`${JSON.stringify({ scope: 'global', ...res }, null, 2)}\n`);
-        } else {
-          const policy = await coordinator.revokeLocalTool(name, version, reason);
-          io.stdout(`${JSON.stringify({ scope: 'local', policy }, null, 2)}\n`);
+      switch (action) {
+        case 'status': return print(coordinator.getStatus());
+        case 'reindex': return print(coordinator.rebuildDerivedIndex());
+        case 'tools': return print({ tools: coordinator.listL2Tools(), localPolicy: coordinator.getLocalPolicy() });
+        case 'enable-tool': return print({ policy: await coordinator.enableLocalTool(name, version) });
+        case 'rollback-tool': return print(await coordinator.rollbackLocalTool(name));
+        case 'sync': {
+          const result = await coordinator.sync(git);
+          return print(result, result.synced ? 0 : 1);
         }
-        return 0;
+        case 'revoke-tool': {
+          const reason = flag('reason') ?? 'Revoked via CLI';
+          if (flags.global !== true) return print({ scope: 'local', policy: await coordinator.revokeLocalTool(name, version, reason) });
+          const result = await coordinator.revokeGlobalTool({ name, version, revokedBy: 'user:cli', reason, ...git });
+          return print({ scope: 'global', ...result });
+        }
       }
     } catch (error) {
       io.stderr(`${error instanceof Error ? error.message : String(error)}\n`);
@@ -231,52 +192,32 @@ export async function runCli(
     if (handled !== undefined) return handled;
 
     if (subcommand === 'status') {
-      const waveId = typeof flags.wave === 'string' ? flags.wave : undefined;
-      if (waveId) {
-        const summary = await client.getWaveSummary(waveId, workspaceId);
-        showResult(io, summary, asJson);
-        return 0;
-      }
-      const res = await client.getStatus(workspaceId);
-      if (asJson) {
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-      } else {
-        io.stdout(`[${res.workspaceId} epoch=${res.daemonEpoch}] ${formatStatusLine(res.status)}\n`);
+      const waveId = flag('wave');
+      if (waveId) showResult(io, await client.getWaveSummary(waveId, workspaceId), asJson);
+      else {
+        const res = await client.getStatus(workspaceId);
+        if (asJson) return print(res);
+        io.stdout('[' + res.workspaceId + ' epoch=' + res.daemonEpoch + '] ' + formatStatusLine(res.status) + '\n');
       }
       return 0;
     }
 
     if (subcommand === 'attach') {
-      const fromSeq = typeof flags['from-seq'] === 'string' ? Number(flags['from-seq']) : undefined;
+      const fromSeq = Number(flag('from-seq'));
       const includeTransientDeltas = flags['drop-deltas'] !== true;
-      const follow = flags.follow === true;
-      const params = {
-        ...(workspaceId ? { workspaceId } : {}),
-        ...(fromSeq !== undefined && Number.isFinite(fromSeq) ? { fromSeq } : {}),
-        includeTransientDeltas,
-      };
-      if (!follow) {
-        const attached = await client.attach({ ...params, subscribe: false });
-        io.stdout(`${JSON.stringify(attached, null, 2)}\n`);
-        return 0;
-      }
+      const params = { workspaceId, fromSeq: Number.isFinite(fromSeq) ? fromSeq : undefined, includeTransientDeltas };
+      if (!flags.follow) return print(await client.attach({ ...params, subscribe: false }));
 
+      const line = (data: unknown) => io.stdout(JSON.stringify(data) + '\n');
       const orderedStream = client.createOrderedEventStream({
-        ...(workspaceId ? { workspaceId } : {}),
-        pageSize: 8,
-        onEvent: (event) => io.stdout(`${JSON.stringify({ kind: 'event', event })}\n`),
+        workspaceId, pageSize: 8, onEvent: event => line({ kind: 'event', event }),
       });
-
-      const attached = await client.attach(params,
-        {
-          onPersistentEvent: (event) => orderedStream.onLiveEvent(event),
-          ...(includeTransientDeltas
-            ? { onTransientDelta: (delta) => io.stdout(`${JSON.stringify({ kind: 'delta', delta })}\n`) }
-            : {}),
-          onCatchupRequired: (info) => orderedStream.onCatchupRequired(info),
-        },
-      );
-      io.stdout(`${JSON.stringify({ kind: 'snapshot', ...attached })}\n`);
+      const attached = await client.attach(params, {
+        onPersistentEvent: event => orderedStream.onLiveEvent(event),
+        onTransientDelta: includeTransientDeltas ? delta => line({ kind: 'delta', delta }) : undefined,
+        onCatchupRequired: info => orderedStream.onCatchupRequired(info),
+      });
+      line({ kind: 'snapshot', ...attached });
       orderedStream.initialize(attached.snapshot.snapshotSeq);
       await new Promise<void>((resolve) => {
         const stop = () => {
@@ -299,31 +240,15 @@ export async function runCli(
         io.stderr('Usage: agora reconcile <intentId> --action <observe|request-stop|accept|abort|retry-clean>\n');
         return 1;
       }
-      const expectedWriteGeneration =
-        typeof flags['write-gen'] === 'string' ? Number(flags['write-gen']) : undefined;
-      const commandId = typeof flags['command-id'] === 'string' ? flags['command-id'] : undefined;
-      const confirmedRaw = typeof flags['confirmed-stop'] === 'string' ? flags['confirmed-stop'] : undefined;
-      const confirmedStopEvidence =
-        confirmedRaw === 'stopped_clean' || confirmedRaw === 'stopped_partial' || confirmedRaw === 'stopped_complete'
-          ? (confirmedRaw as Exclude<ExecutionStopEvidence, 'running' | 'unknown'>)
-          : undefined;
-      const res = await client.reconcile({
-        intentId,
-        action,
-        ...(expectedWriteGeneration !== undefined ? { expectedWriteGeneration } : {}),
-        ...(confirmedStopEvidence ? { confirmedStopEvidence } : {}),
-        ...(commandId ? { commandId } : {}),
-        ...(workspaceId ? { workspaceId } : {}),
-      });
-      io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-      return 0;
+      const evidence = flag('confirmed-stop');
+      return print(await client.reconcile({
+        workspaceId, intentId, action, commandId: flag('command-id') || undefined,
+        expectedWriteGeneration: flag('write-gen') === undefined ? undefined : Number(flags['write-gen']),
+        confirmedStopEvidence: evidence === 'stopped_clean' || evidence === 'stopped_partial' || evidence === 'stopped_complete'
+          ? evidence : undefined,
+      }));
     }
 
-    const flag = (name: string) => typeof flags[name] === 'string' ? flags[name] : undefined;
-    const print = (value: unknown, code = 0) => {
-      io.stdout(JSON.stringify(value, null, 2) + '\n');
-      return code;
-    };
     const scope = workspaceId ? { workspaceId } : {};
     if (subcommand === 'commons') {
       const [, action = 'status', asset, revision] = positionals;
@@ -375,23 +300,13 @@ export async function runCli(
     if (subcommand === 'preset' || subcommand === '/compare' || subcommand === '/review' || subcommand === '/plan-exec') {
       const kind = subcommand === 'preset' ? String(positionals[1] ?? '').replace(/^\//, '') : subcommand.slice(1);
       const workerList = typeof flags.workers === 'string' ? flags.workers.split(',').map((s) => s.trim()).filter(Boolean) : [];
-      const res = await client.runPreset({
-        kind,
-        waveId: String(flags.wave ?? ''),
-        projectId: String(flags.project ?? ''),
-        goal: String(flags.goal ?? ''),
-        ...(workerList.length > 0 ? { workerIds: workerList } : {}),
-        ...(flags.worktrees === true ? { useWorktrees: true } : {}),
-        ...(typeof flags.author === 'string' ? { authorWorkerId: flags.author } : {}),
-        ...(typeof flags.reviewer === 'string' ? { reviewerWorkerId: flags.reviewer } : {}),
-        ...(typeof flags.planner === 'string' ? { plannerAgentId: flags.planner } : {}),
-        ...(typeof flags.executor === 'string' ? { executorWorkerId: flags.executor } : {}),
-        ...(flags['approve-plan'] === true ? { requireHumanPlanApproval: true } : {}),
-        ...(typeof flags.caller === 'string' ? { callerAgentId: flags.caller } : {}),
-        ...(workspaceId ? { workspaceId } : {}),
-      });
-      io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-      return 0;
+      return print(await client.runPreset({
+        ...scope, kind, waveId: String(flags.wave ?? ''), projectId: String(flags.project ?? ''), goal: String(flags.goal ?? ''),
+        workerIds: workerList.length ? workerList : undefined, useWorktrees: flags.worktrees === true || undefined,
+        authorWorkerId: flag('author'), reviewerWorkerId: flag('reviewer'),
+        plannerAgentId: flag('planner'), executorWorkerId: flag('executor'),
+        requireHumanPlanApproval: flags['approve-plan'] === true || undefined, callerAgentId: flag('caller'),
+      }));
     }
 
     io.stderr(`Unknown command: ${subcommand}\n`);

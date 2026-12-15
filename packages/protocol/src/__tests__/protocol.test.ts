@@ -17,7 +17,7 @@ describe('@agora/protocol', () => {
     expect(cfg.runtime.fileIsolationMode).toBe('write-sandboxed');
     expect(cfg.runtime.defaultPermissionMode).toBe('yolo');
     expect(parseAgoraConfig({ runtime: { defaultPermissionMode: 'ask' } }).runtime.defaultPermissionMode).toBe('ask');
-    expect(cfg.runtime.waveBudget.maxDurationMs).toBe(1_800_000);
+    expect(cfg.runtime.waveBudget).toEqual({ maxTotalTurns: null, maxDurationMs: null, maxParallelBranches: 4 });
     expect(cfg.commons.dir).toBe('~/.agora/commons');
     expect(cfg.commons.toolPromotionPolicy).toBe('require-approval');
   });

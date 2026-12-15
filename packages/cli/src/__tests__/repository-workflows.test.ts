@@ -309,3 +309,41 @@ describe('repository-aware workspaces', () => {
     expect(a.org.store.listDirectoryLocks()).toEqual([]);
   });
 });
+
+it('allows long waves, preserves usage metrics, and can clear an explicit cap through team configuration', async () => {
+  const a = fixture();
+  const { store, team, budgetTracker } = a.org;
+  const chief = store.getPrincipal('chief')!;
+  const long = a.wave();
+  store.updateWave(long.waveId, { totalTurnsUsed: 600, activeDurationMs: 48 * 3600000 });
+  expect(budgetTracker.consumeTurnOrThrow(long.waveId)).toBe(601);
+  expect(budgetTracker.checkBudget(long.waveId).exhausted).toBe(false);
+  const set = (command: string, fields: string) =>
+    team.configure(chief, command, 'runtime: { waveBudget: { ' + fields + ' } }', false);
+  set('limit', 'maxTotalTurns: 2, maxDurationMin: 1');
+  const limited = a.wave();
+  set('reset', 'maxTotalTurns: null, maxDurationMin: null');
+  expect(a.wave().budget).toMatchObject({ maxTotalTurns: null, maxDurationMs: null });
+  expect(store.getWave(limited.waveId)?.budget).toMatchObject({ maxTotalTurns: 2, maxDurationMs: 60000 });
+  await a.restart();
+  expect(a.wave().budget.maxDurationMs).toBeNull();
+});
+
+it('lets one reviewer review multiple ready artifacts in one call without copying the verdict', async () => {
+  const a = fixture();
+  const { waveId } = a.wave();
+  const tasks = [a.task(waveId, 'core/pm', true), a.task(waveId, 'cli/pm', true)];
+  for (const task of tasks) {
+    const { attempt } = await a.org.dispatchTaskAttempt(task.taskId, { prompt: 'Inspect' });
+    a.org.submitArtifact(a.org.store.getPrincipal(task.assignee)!, task.taskId, { taskId: task.taskId,
+      attemptId: attempt.attemptId, kind: 'report', versionRef: task.taskId, checksPassed: true });
+  }
+  a.turns.mockClear();
+  a.turns.mockImplementation(async ({ prompt }) => {
+    const ids = [...prompt.matchAll(/artifactId=(\S+)/g)];
+    for (const [, artifactId] of ids) a.handoff('chief', { action: 'review_artifact', artifactId, verdict: 'accepted' });
+  });
+  expect((await a.org.runWave(waveId)).status).toBe('succeeded');
+  expect(a.turns).toHaveBeenCalledTimes(1);
+  expect(a.org.store.listArtifacts().map(a => a.verdict)).toEqual(['accepted', 'accepted']);
+});

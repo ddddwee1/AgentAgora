@@ -31,7 +31,7 @@ export function extractCodexVersionFromUserAgent(userAgent: unknown): string {
 }
 
 /** Maps provider-neutral McpServerSpec[] into Codex config.mcp_servers format. */
-export function mapMcpServersToCodexConfig(servers: readonly McpServerSpec[]): JsonObject | undefined {
+export function mapMcpServersToCodexConfig(servers: readonly McpServerSpec[], delivery?: 'report' | 'write'): JsonObject | undefined {
   if (servers.length === 0) return undefined;
   const mcpServers: JsonObject = {};
   for (const server of servers) {
@@ -40,6 +40,10 @@ export function mapMcpServersToCodexConfig(servers: readonly McpServerSpec[]): J
         ? {
             command: server.command,
             args: [...server.args],
+            ...(delivery && server.name === 'agora' ? { tools: {
+              agora_handoff: { approval_mode: 'approve' },
+              ...(delivery === 'write' ? { agora_commit: { approval_mode: 'approve' } } : {}),
+            } } : {}),
             ...(Object.keys(server.env).length > 0 ? { env: { ...server.env } } : {}),
           }
         : {

@@ -404,54 +404,26 @@ export class ThreePoolScheduler {
   }
 
   private async evictSessionStrict(candidate: ResidentSessionEntry): Promise<void> {
-    // Mark `closingSessions` synchronously BEFORE invoking `candidate.close()` so concurrent
-    // reservations / scans immediately see the session as closing!
-    let resolveClose!: () => void;
-    let rejectClose!: (err: unknown) => void;
-    const closePromise = new Promise<void>((res, rej) => {
-      resolveClose = res;
-      rejectClose = rej;
+    // Publish the reservation before close starts, including for synchronous failure.
+    const id = candidate.hostSessionId;
+    const close = Promise.resolve().then(() => candidate.close()).then(() => {
+      if (this.residentSessions.get(id) === candidate) this.residentSessions.delete(id);
     });
-    this.closingSessions.set(candidate.hostSessionId, closePromise);
-
-    void (async () => {
-      try {
-        // Confirm close BEFORE removing from residentSessions!
-        await candidate.close();
-        if (this.residentSessions.get(candidate.hostSessionId) === candidate) {
-          this.residentSessions.delete(candidate.hostSessionId);
-        }
-        resolveClose();
-      } catch (err) {
-        rejectClose(err);
-      }
-    })();
-
+    this.closingSessions.set(id, close);
     try {
-      await closePromise;
+      await close;
     } catch (error) {
       fail('RESIDENT_EVICTION_FAILED', 503,
-        `Unconfirmed close while hibernating idle session "${candidate.hostSessionId}": ${error instanceof Error ? error.message : String(error)}`);
+        'Unconfirmed close while hibernating idle session "' + id + '": ' + (error instanceof Error ? error.message : String(error)));
     } finally {
-      if (this.closingSessions.get(candidate.hostSessionId) === closePromise) {
-        this.closingSessions.delete(candidate.hostSessionId);
-      }
+      if (this.closingSessions.get(id) === close) this.closingSessions.delete(id);
     }
   }
 
   private countResidentsForWorkspace(workspaceId: string): number {
-    let count = 0;
-    for (const s of this.residentSessions.values()) {
-      if (!workspaceId || inferWorkspaceId(s.hostSessionId, s.workspaceId) === workspaceId) {
-        count++;
-      }
-    }
-    for (const ws of this.pendingResidentReservations.values()) {
-      if (!workspaceId || ws === workspaceId) {
-        count++;
-      }
-    }
-    return count;
+    if (!workspaceId) return this.residentSessions.size + this.pendingResidentReservations.size;
+    const live = Array.from(this.residentSessions.values()).filter(s => inferWorkspaceId(s.hostSessionId, s.workspaceId) === workspaceId);
+    return live.length + Array.from(this.pendingResidentReservations.values()).filter(ws => ws === workspaceId).length;
   }
 
   private countNeededManagementHeadroom(limits: ConcurrencyConfig, workspaceId?: string): number {

@@ -413,3 +413,38 @@ describe('CodexAppServerAdapter contract tests', () => {
     await adapter.closeSession('h-mcp');
   });
 });
+
+describe('Codex delivery permissions', () => {
+  it.each([
+    ['yolo', true, ['agora_commit', 'agora_handoff']],
+    ['plan', true, ['agora_handoff']],
+    ['ask', true, []],
+    ['yolo', false, []],
+  ] as const)('maps %s on the trusted bridge (%s) without broadening other servers', async (permissionMode, autoApproveDelivery, expected) => {
+    const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
+      if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
+      if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'trusted-test' } } });
+    });
+    const adapter = new CodexAppServerAdapter({ spawnFn });
+    const cwd = '/tmp/proj-a';
+    await adapter.openSession({
+      hostSessionId: 'delivery', principal: makePrincipal(cwd), cwd, requestedIsolationMode: 'write-sandboxed',
+      autoApproveDelivery, permissionMode, systemPrompt: 'test', mcpServers: ['agora', 'custom'].map(name => ({
+        name, transport: 'stdio' as const, command: 'node', args: ['fixture.js'], env: {},
+      })),
+    });
+    try {
+      const params = connections[0]!.received.find(m => m.method === 'thread/start')!.params as {
+        config: { mcp_servers: Record<string, { tools?: Record<string, { approval_mode: string }> }> };
+        sandbox: string;
+      };
+      const { agora, custom } = params.config.mcp_servers;
+      expect(Object.keys(agora?.tools ?? {}).sort()).toEqual(expected);
+      expect(Object.values(agora?.tools ?? {}).every(v => v.approval_mode === 'approve')).toBe(true);
+      expect(custom?.tools).toBeUndefined();
+      expect(params.sandbox).toBe(permissionMode === 'plan' ? 'read-only' : 'workspace-write');
+    } finally {
+      await adapter.closeSession('delivery');
+    }
+  });
+});

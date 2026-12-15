@@ -541,10 +541,10 @@ it('updates runtime.waveBudget via agora_configure without chief/projects, prese
 
   a.turns.mockImplementationOnce(async () => {
     const inspected = invoke({ action: 'inspect' }) as {
-      waveBudget: { maxTotalTurns: number; maxDurationMin: number; maxParallelBranches: number };
+      waveBudget: { maxTotalTurns: number | null; maxDurationMin: number | null; maxParallelBranches: number };
       instructions: string;
     };
-    expect(inspected.waveBudget).toEqual({ maxTotalTurns: 40, maxDurationMin: 30, maxParallelBranches: 4 });
+    expect(inspected.waveBudget).toEqual({ maxTotalTurns: null, maxDurationMin: null, maxParallelBranches: 4 });
     expect(inspected.instructions).toContain('runtime.waveBudget');
 
     expect(() => invoke({ action: 'apply', yaml: 'runtime: { defaultPermissionMode: ask, waveBudget: { maxTotalTurns: 80 } }' })).toThrow();
@@ -561,7 +561,7 @@ it('updates runtime.waveBudget via agora_configure without chief/projects, prese
       replacedDefault: false,
       waveBudget: { maxTotalTurns: 75, maxDurationMin: 1.5, maxParallelBranches: 4 },
     });
-    expect(a.org.config.runtime.waveBudget).toEqual({ maxTotalTurns: 40, maxDurationMs: 1_800_000, maxParallelBranches: 4 });
+    expect(a.org.config.runtime.waveBudget).toEqual({ maxTotalTurns: null, maxDurationMs: null, maxParallelBranches: 4 });
 
     const applied = invoke({
       action: 'apply',
@@ -852,17 +852,17 @@ it('isolates bidirectional YAML scalar anchors/aliases and mapping aliases acros
   await a.restart();
   expect(a.org.config.runtime.waveBudget).toEqual({
     maxTotalTurns: 55,
-    maxDurationMs: 1_800_000,
+    maxDurationMs: null,
     maxParallelBranches: 6,
   });
   expect(a.org.store.getSessionCheckpoint('test:chief')).toEqual(checkpoint);
 
   a.turns.mockImplementationOnce(async () => {
     const preview = invoke({ action: 'preview', yaml: 'runtime: { waveBudget: { maxParallelBranches: 9 } }' });
-    expect(preview).toMatchObject({ preview: true, waveBudget: { maxTotalTurns: 55, maxDurationMin: 30, maxParallelBranches: 9 } });
+    expect(preview).toMatchObject({ preview: true, waveBudget: { maxTotalTurns: 55, maxDurationMin: null, maxParallelBranches: 9 } });
     expect(readFileSync(a.configFile, 'utf8')).toBe(sourceConcurrencyYaml);
     const applied = invoke({ action: 'apply', yaml: 'runtime: { waveBudget: { maxParallelBranches: 9 } }' });
-    expect(applied).toMatchObject({ preview: false, waveBudget: { maxTotalTurns: 55, maxDurationMin: 30, maxParallelBranches: 9 } });
+    expect(applied).toMatchObject({ preview: false, waveBudget: { maxTotalTurns: 55, maxDurationMin: null, maxParallelBranches: 9 } });
   });
   expect((await a.cli('chat', 'update scalar alias target')).code).toBe(0);
 
@@ -870,13 +870,13 @@ it('isolates bidirectional YAML scalar anchors/aliases and mapping aliases acros
   expect(parsedAfter1.runtime.concurrency.worker).toBe(6);
   expect(parsedAfter1.runtime.waveBudget).toEqual({
     maxTotalTurns: 55,
-    maxDurationMs: 1_800_000,
+    maxDurationMs: null,
     maxParallelBranches: 9,
   });
   await a.restart();
   expect(a.org.config.runtime.waveBudget).toEqual({
     maxTotalTurns: 55,
-    maxDurationMs: 1_800_000,
+    maxDurationMs: null,
     maxParallelBranches: 9,
   });
   expect(a.org.store.getSessionCheckpoint('test:chief')).toEqual(checkpoint);
@@ -894,17 +894,17 @@ it('isolates bidirectional YAML scalar anchors/aliases and mapping aliases acros
   await a.restart();
   expect(a.org.config.runtime.waveBudget).toEqual({
     maxTotalTurns: 65,
-    maxDurationMs: 1_800_000,
+    maxDurationMs: null,
     maxParallelBranches: 4,
   });
   expect(a.org.store.getSessionCheckpoint('test:chief')).toEqual(checkpoint);
 
   a.turns.mockImplementationOnce(async () => {
     const preview = invoke({ action: 'preview', yaml: 'runtime: { waveBudget: { maxParallelBranches: 7 } }' });
-    expect(preview).toMatchObject({ preview: true, waveBudget: { maxTotalTurns: 65, maxDurationMin: 30, maxParallelBranches: 7 } });
+    expect(preview).toMatchObject({ preview: true, waveBudget: { maxTotalTurns: 65, maxDurationMin: null, maxParallelBranches: 7 } });
     expect(readFileSync(a.configFile, 'utf8')).toBe(sourceBudgetYaml);
     const applied = invoke({ action: 'apply', yaml: 'runtime: { waveBudget: { maxParallelBranches: 7 } }' });
-    expect(applied).toMatchObject({ preview: false, waveBudget: { maxTotalTurns: 65, maxDurationMin: 30, maxParallelBranches: 7 } });
+    expect(applied).toMatchObject({ preview: false, waveBudget: { maxTotalTurns: 65, maxDurationMin: null, maxParallelBranches: 7 } });
   });
   expect((await a.cli('chat', 'update anchored scalar in waveBudget')).code).toBe(0);
 
@@ -912,13 +912,13 @@ it('isolates bidirectional YAML scalar anchors/aliases and mapping aliases acros
   expect(parsedAfter2.runtime.concurrency.worker).toBe(4);
   expect(parsedAfter2.runtime.waveBudget).toEqual({
     maxTotalTurns: 65,
-    maxDurationMs: 1_800_000,
+    maxDurationMs: null,
     maxParallelBranches: 7,
   });
   await a.restart();
   expect(a.org.config.runtime.waveBudget).toEqual({
     maxTotalTurns: 65,
-    maxDurationMs: 1_800_000,
+    maxDurationMs: null,
     maxParallelBranches: 7,
   });
   expect(a.org.store.getSessionCheckpoint('test:chief')).toEqual(checkpoint);

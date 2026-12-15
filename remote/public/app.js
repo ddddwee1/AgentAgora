@@ -1,3 +1,4 @@
+import { enterAction } from './composer.js';
 import { lexer } from './marked.js';
 import { createMarkdown } from './markdown.js';
 
@@ -807,10 +808,14 @@ $('draft').oninput = () => {
 };
 $('send').onclick = submit;
 $('draft').onkeydown = (e) => {
-  if (e.key === 'Enter' && !e.isComposing && !e.shiftKey && e.keyCode !== 229) {
-    e.preventDefault();
-    submit();
-  }
+  const action = enterAction(e, mobile.matches, matchMedia('(pointer: coarse)').matches);
+  if (!action || !e.cancelable) return;
+  e.preventDefault();
+  if (action === 'send') return submit();
+  const field = e.currentTarget;
+  if (field.value.length - (field.selectionEnd - field.selectionStart) >= field.maxLength) return;
+  field.setRangeText('\n', field.selectionStart, field.selectionEnd, 'end');
+  field.dispatchEvent(new Event('input', { bubbles: true }));
 };
 $('upgrade').onclick = () => confirmAction(
   '测试并升级本机 Agora',
@@ -822,7 +827,7 @@ $('guide').onclick = () => modal(
   '使用帮助',
   p('在本地 TUI 中点击 Remote，再选择「开启分享」。每个 TUI 只分享它所在的工作区。关闭分享或退出 TUI 后，浏览器会断开连接，后台任务继续。'),
   p('\n在顶部切换在线会话，手机上点右上角的概览切换会话。左侧切换成员。对话和执行目标交给 Chief，给特定成员补充指令请使用「发消息」。'),
-  p('\nEnter 发送，Shift + Enter 换行。模型和审批操作会直接影响本地任务。使用结束后请退出登录。'),
+  p('\n手机回车换行，点发送按钮提交。桌面端 Enter 发送，Shift + Enter 换行。模型和审批操作会直接影响本地任务。使用结束后请退出登录。'),
 );
 
 for (const t of document.querySelectorAll('[data-tab]')) t.onclick = () => setTab(t.dataset.tab);

@@ -23,7 +23,8 @@ export const WaveStatusSchema = z.enum([
 export type WaveStatus = z.infer<typeof WaveStatusSchema>;
 
 export const WaveBudgetSchema = z.object({
-  ...properties(() => z.number().int().positive(), 'maxTotalTurns', 'maxDurationMs', 'maxParallelBranches'),
+  ...properties(() => z.number().int().positive().nullable(), 'maxTotalTurns', 'maxDurationMs'),
+  maxParallelBranches: z.number().int().positive(),
 });
 export type WaveBudget = z.infer<typeof WaveBudgetSchema>;
 

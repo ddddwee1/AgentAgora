@@ -10,6 +10,10 @@ export const ConcurrencyConfigSchema = z.object({
 });
 export type ConcurrencyConfig = z.infer<typeof ConcurrencyConfigSchema>;
 
+function minutesToMs(minutes: number | null) {
+  return minutes === null ? null : Math.round(minutes * 60_000);
+}
+
 const WaveDurationMinSchema = z.number().finite().positive().refine(
   minutes => {
     const ms = Math.round(minutes * 60_000);
@@ -19,26 +23,30 @@ const WaveDurationMinSchema = z.number().finite().positive().refine(
 );
 
 export const WaveBudgetFieldSchemas = {
-  maxTotalTurns: z.number().int().positive(),
-  maxDurationMin: WaveDurationMinSchema,
+  maxTotalTurns: z.number().int().positive().nullable(),
+  maxDurationMin: WaveDurationMinSchema.nullable(),
   maxParallelBranches: z.number().int().positive(),
 } as const;
 
 const WaveBudgetConfigInputSchema = z.object({
-  maxTotalTurns: WaveBudgetFieldSchemas.maxTotalTurns.default(40),
-  maxDurationMin: WaveBudgetFieldSchemas.maxDurationMin.default(30),
+  maxTotalTurns: WaveBudgetFieldSchemas.maxTotalTurns.default(null),
+  maxDurationMin: WaveBudgetFieldSchemas.maxDurationMin.default(null),
   maxParallelBranches: WaveBudgetFieldSchemas.maxParallelBranches.default(4),
 });
 
-export const WaveBudgetPatchSchema = z.object({
-  maxTotalTurns: WaveBudgetFieldSchemas.maxTotalTurns.optional(),
-  maxDurationMin: WaveBudgetFieldSchemas.maxDurationMin.optional(),
-  maxParallelBranches: WaveBudgetFieldSchemas.maxParallelBranches.optional(),
-}).strict().refine(
-  budget => budget.maxTotalTurns !== undefined || budget.maxDurationMin !== undefined || budget.maxParallelBranches !== undefined,
+export const WaveBudgetPatchSchema = z.object(WaveBudgetFieldSchemas).partial().strict().refine(
+  budget => Object.values(budget).some(value => value !== undefined),
   'Specify at least one waveBudget field',
 );
 export type WaveBudgetPatch = z.infer<typeof WaveBudgetPatchSchema>;
+
+export function applyWaveLimits(base: ResolvedAgoraConfig['runtime']['waveBudget'], patch: WaveBudgetPatch) {
+  return {
+    maxTotalTurns: patch.maxTotalTurns === undefined ? base.maxTotalTurns : patch.maxTotalTurns,
+    maxDurationMs: patch.maxDurationMin === undefined ? base.maxDurationMs : minutesToMs(patch.maxDurationMin),
+    maxParallelBranches: patch.maxParallelBranches ?? base.maxParallelBranches,
+  };
+}
 
 export const EffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
 export const EnginesSchema = z.object({
@@ -115,8 +123,8 @@ export const AgoraConfigInputSchema = z.object({
       maxProjectHops: z.number().int().positive().default(6),
       maxCouncilHops: z.number().int().positive().default(4),
       waveBudget: WaveBudgetConfigInputSchema.default({
-        maxTotalTurns: 40,
-        maxDurationMin: 30,
+        maxTotalTurns: null,
+        maxDurationMin: null,
         maxParallelBranches: 4,
       }),
       defaultPermissionMode: PermissionModeSchema.default('yolo'),
@@ -159,9 +167,9 @@ export interface ResolvedAgoraConfig {
     readonly maxProjectHops: number;
     readonly maxCouncilHops: number;
     readonly waveBudget: {
-      readonly maxTotalTurns: number;
+      readonly maxTotalTurns: number | null;
       /** Converted once from maxDurationMin at config load time. */
-      readonly maxDurationMs: number;
+      readonly maxDurationMs: number | null;
       readonly maxParallelBranches: number;
     };
     readonly defaultPermissionMode: z.infer<typeof PermissionModeSchema>;
@@ -198,7 +206,7 @@ export function parseAgoraConfig(input: unknown, env: NodeJS.ProcessEnv = proces
       maxCouncilHops: parsed.runtime.maxCouncilHops,
       waveBudget: {
         maxTotalTurns: parsed.runtime.waveBudget.maxTotalTurns,
-        maxDurationMs: Math.round(parsed.runtime.waveBudget.maxDurationMin * 60_000),
+        maxDurationMs: minutesToMs(parsed.runtime.waveBudget.maxDurationMin),
         maxParallelBranches: parsed.runtime.waveBudget.maxParallelBranches,
       },
       defaultPermissionMode: parsed.runtime.defaultPermissionMode,

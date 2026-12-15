@@ -25,47 +25,29 @@ export class WorkspaceStateStore extends SqlStore {
   buildSnapshot(scheduler: PoolStatusSnapshot, residentAgentIds: readonly string[] = []): WorkspaceSnapshot {
     return this.transaction(() => {
       const snapshotSeq = this.getLatestWorkspaceSeq();
-      const outputRows = this.db
-        .prepare(
-          `SELECT workspace_seq, event_type, payload_json, created_at
-           FROM events
-           WHERE workspace_id = ? AND workspace_seq <= ? AND event_type IN ('turn.message_final', 'turn.terminal')
-           ORDER BY workspace_seq DESC
-           LIMIT 400`,
-        )
-        .all(this.workspaceId, snapshotSeq) as Array<{
-        workspace_seq: number;
-        event_type: string;
-        payload_json: string;
-        created_at: number;
-      }>;
+      const outputRows = this.db.prepare(
+        "SELECT workspace_seq, event_type, payload_json, created_at FROM events " +
+        "WHERE workspace_id = ? AND workspace_seq <= ? AND event_type IN ('turn.message_final', 'turn.terminal') " +
+        "ORDER BY workspace_seq DESC LIMIT 400").all(this.workspaceId, snapshotSeq);
 
-      // Deduplicate per turnId: prefer explicit `turn.message_final.text`, fall back to non-empty `turn.terminal.finalText`
-      const byTurn = new Map<string, TurnFinalOutputSummary & { fromMessageFinal: boolean }>();
-      for (const r of outputRows.reverse()) {
-        const p = JSON.parse(r.payload_json) as Record<string, unknown>;
+      // Replay in order so the latest explicit message replaces preliminary progress.
+      const byTurn = new Map<string, TurnFinalOutputSummary>();
+      for (const row of outputRows.reverse()) {
+        const p = JSON.parse(String(row.payload_json)) as Record<string, unknown>;
         const turnId = String(p.turnId ?? '');
-        const isMsgFinal = r.event_type === 'turn.message_final';
-        const text = isMsgFinal ? String(p.text ?? '') : String(p.finalText ?? '');
-        if (!text) continue;
-        const key = turnId || `seq:${r.workspace_seq}`;
-        const existing = byTurn.get(key);
-        if (!existing || (isMsgFinal && !existing.fromMessageFinal)) {
-          byTurn.set(key, {
-            workspaceSeq: Number(r.workspace_seq),
-            turnId,
-            taskId: typeof p.taskId === 'string' ? p.taskId : null,
-            agentId: typeof p.agentId === 'string' ? p.agentId : null,
-            text,
-            createdAt: Number(r.created_at),
-            fromMessageFinal: isMsgFinal,
-          });
-        }
+        const key = turnId || 'seq:' + row.workspace_seq;
+        const explicit = row.event_type === 'turn.message_final';
+        const text = String((explicit ? p.text : p.finalText) ?? '');
+        if (!text || (!explicit && byTurn.has(key))) continue;
+        byTurn.set(key, {
+          workspaceSeq: Number(row.workspace_seq), turnId, text, createdAt: Number(row.created_at),
+          taskId: typeof p.taskId === 'string' ? p.taskId : null,
+          agentId: typeof p.agentId === 'string' ? p.agentId : null,
+        });
       }
       const recentTurnOutputs = [...byTurn.values()]
         .sort((a, b) => a.workspaceSeq - b.workspaceSeq)
-        .slice(-200)
-        .map(({ fromMessageFinal: _f, ...rest }) => rest);
+        .slice(-200);
 
       return {
         workspaceId: this.workspaceId,
