@@ -5,70 +5,167 @@ import { pathToFileURL } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { auth } from './auth.mjs';
 
-const assets = {
-  '/': ['index.html', 'text/html'],
-  '/app.js': ['app.js', 'text/javascript'],
-  '/markdown.js': ['markdown.js', 'text/javascript'],
-  '/marked.js': [import.meta.resolve('marked'), 'text/javascript'],
-  '/style.css': ['style.css', 'text/css'],
-  '/mark.svg': ['mark.svg', 'image/svg+xml'],
-};
-const send = (socket, object) => {
+const ASSETS = [
+  ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'],
+  ['/markdown.js', 'markdown.js', 'text/javascript'], ['/marked.js', import.meta.resolve('marked'), 'text/javascript'],
+  ['/style.css', 'style.css', 'text/css'], ['/mark.svg', 'mark.svg', 'image/svg+xml'],
+];
+const HOST_EVENTS = new Set(['state', 'result', 'history']);
+const VIEWER_EVENTS = new Set(['watch', 'action', 'history']);
+
+function send(socket, object) {
   if (socket.readyState !== WebSocket.OPEN) return;
   if (socket.bufferedAmount > 2 ** 20) return socket.close(1013, 'Slow connection');
   socket.send(JSON.stringify(object));
-};
+}
 
 export function createRelay({ origin, config }) {
   const site = new URL(origin);
-  if (
-    site.origin !== origin ||
-    (site.protocol !== 'https:' && !/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(origin))
-  ) {
+  if (site.origin !== origin || (site.protocol !== 'https:' && !/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(origin))) {
     throw new Error('AGORA_ORIGIN must be an HTTPS origin (or a loopback test server)');
   }
   const users = auth(config, site.protocol === 'https:');
   // No transcripts, pending command queues, shell, or daemon ports on the relay.
-  const hosts = new Map();
-  const viewers = new Map();
-  const publicFiles = new Map(
-    Object.entries(assets).map(([route, [name, type]]) => [
-      route,
-      { type, body: readFileSync(new URL(name, new URL('./public/', import.meta.url))) },
-    ]),
-  );
+  const hosts = new Map(), viewers = new Map();
+  const base = new URL('./public/', import.meta.url);
+  const publicFiles = new Map(ASSETS.map(([route, name, type]) => [route, { type: type + '; charset=utf-8', body: readFileSync(new URL(name, base)) }]));
+  const securityHeaders = [
+    ['Cache-Control', 'no-store'],
+    ['X-Content-Type-Options', 'nosniff'],
+    ['Content-Security-Policy', `default-src 'self'; connect-src 'self' ${origin.replace(/^http/, 'ws')}; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'`],
+    ['Referrer-Policy', 'no-referrer'],
+  ];
   const revoke = () => {
-    for (const viewer of viewers.values())
-      if (!users.valid(viewer.session)) viewer.ws.close(4001, 'Sign in again');
+    for (const viewer of viewers.values()) if (!users.valid(viewer.session)) viewer.ws.close(4001, 'Sign in again');
   };
+  const announce = () => {
+    const list = Array.from(hosts, ([id, h]) => ({ id, workspace: h.workspace, since: h.since, restarting: !!h.restarting }));
+    for (const view of viewers.values()) send(view.ws, { type: 'sessions', list });
+  };
+  const disconnectView = (view) => {
+    const host = hosts.get(view.host);
+    if (host) send(host.ws, { type: 'leave', viewer: view.id });
+    view.host = null;
+  };
+  function wireSocket(ws, { maxRate, maxBytes, onMessage, onClose }) {
+    let count = 0, start = Date.now();
+    ws.alive = true;
+    ws.on('error', () => ws.terminate());
+    ws.on('pong', () => (ws.alive = true));
+    ws.on('close', onClose);
+    ws.on('message', (data, binary) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (binary || (maxBytes && data.length > maxBytes)) return ws.close(1009);
+      const now = Date.now();
+      if (now - start > 1000) {
+        count = 0;
+        start = now;
+      }
+      if (++count > maxRate) return ws.close(1008);
+      let msg;
+      try {
+        msg = JSON.parse(data.toString());
+      } catch {
+        return ws.close(1007);
+      }
+      if (typeof msg?.type !== 'string') return ws.close(1008);
+      onMessage(msg);
+    });
+  }
+  function attachDevice(ws) {
+    let id = randomUUID();
+    const timer = setTimeout(() => ws.close(4003), 6000);
+    wireSocket(ws, {
+      maxRate: 250,
+      onClose() {
+        clearTimeout(timer);
+        const host = hosts.get(id);
+        if (host?.ws !== ws) return;
+        const expire = () => {
+          if (hosts.get(id) !== host) return;
+          hosts.delete(id);
+          for (const v of viewers.values()) if (v.host === id) v.host = null;
+          announce();
+        };
+        // Only an explicit handoff can hold the slot. Never queue browser commands.
+        if (host.restarting) host.timer = setTimeout(expire, 45000).unref();
+        else expire();
+      },
+      onMessage(msg) {
+        const host = hosts.get(id);
+        if (host) {
+          if (host.ws !== ws) return;
+          if (msg.type === 'restarting') {
+            host.restarting = true;
+            announce();
+          } else if (HOST_EVENTS.has(msg.type)) {
+            const target = viewers.get(msg.viewer);
+            if (target?.host === id && users.valid(target.session)) send(target.ws, { type: msg.type, host: id, body: msg.body });
+          }
+          return;
+        }
+        if (msg.type !== 'pair' || !users.device(msg.key) || typeof msg.workspace !== 'string' || !msg.workspace || msg.workspace.length > 180) {
+          return ws.close(4003, 'Pairing refused');
+        }
+        clearTimeout(timer);
+        if (msg.share !== undefined) {
+          const prior = hosts.get(msg.share);
+          if (typeof msg.share !== 'string' || !/^[0-9a-f-]{36}$/.test(msg.share) || (prior && prior.workspace !== msg.workspace)) return ws.close(4003);
+          if (prior && !prior.restarting) return ws.close(1013, 'Previous connection still active');
+          clearTimeout(prior?.timer);
+          id = msg.share;
+        }
+        hosts.set(id, { ws, workspace: msg.workspace, since: hosts.get(id)?.since ?? Date.now() });
+        send(ws, { type: 'ready' });
+        for (const v of viewers.values()) {
+          if (v.host === id && users.valid(v.session)) send(ws, { type: 'watch', viewer: v.id, body: { agent: v.agent } });
+        }
+        announce();
+      },
+    });
+  }
+  function attachViewer(ws, session) {
+    const id = randomUUID(), view = { id, session, ws, host: null };
+    wireSocket(ws, {
+      maxRate: 32, maxBytes: 32768,
+      onClose() {
+        disconnectView(view);
+        viewers.delete(id);
+      },
+      onMessage(msg) {
+        if (!users.valid(session)) return ws.close(4001);
+        if (msg.type === 'watch') {
+          disconnectView(view);
+          if (hosts.has(msg.host)) {
+            view.host = msg.host;
+            view.agent = typeof msg.body?.agent === 'string' ? msg.body.agent : undefined;
+          }
+        }
+        const host = hosts.get(view.host);
+        if (!host || msg.host !== view.host || !VIEWER_EVENTS.has(msg.type)) return;
+        if (host.restarting) {
+          if (msg.type === 'action') send(ws, { type: 'result', host: view.host, body: { id: msg.body?.id, ok: false, message: '正在重启，操作未发送' } });
+          return;
+        }
+        send(host.ws, { type: msg.type, viewer: id, body: msg.body });
+      },
+    });
+    viewers.set(id, view);
+    announce();
+  }
+
   const server = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, async (req, res) => {
-    const reply = (status) => {
-      res.writeHead(status);
-      res.end();
-    };
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader(
-      'Content-Security-Policy',
-      "default-src 'self'; connect-src 'self' " +
-        origin.replace(/^http/, 'ws') +
-        "; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'",
-    );
-    res.setHeader('Referrer-Policy', 'no-referrer');
+    const reply = (status) => res.writeHead(status).end();
+    for (const [k, v] of securityHeaders) res.setHeader(k, v);
     if (req.url === '/health') return reply(204);
     if (req.method === 'GET' || req.method === 'HEAD') {
       if (req.url === '/api/session') return reply(users.valid(users.session(req)) ? 204 : 401);
       const file = publicFiles.get(req.url);
       if (!file) return reply(404);
-      res.setHeader('Content-Type', file.type + '; charset=utf-8');
+      res.setHeader('Content-Type', file.type);
       return res.end(file.body);
     }
-    if (
-      req.method !== 'POST' ||
-      req.headers.origin !== origin ||
-      req.headers['content-type'] !== 'application/json'
-    )
-      return reply(403);
+    if (req.method !== 'POST' || req.headers.origin !== origin || req.headers['content-type'] !== 'application/json') return reply(403);
     if (req.url === '/api/logout') {
       users.logout(req, res);
       revoke();
@@ -90,161 +187,23 @@ export function createRelay({ origin, config }) {
     }
   });
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024, perMessageDeflate: false });
-  const announce = () => {
-    const list = Array.from(hosts, ([id, h]) => ({
-      id,
-      workspace: h.workspace,
-      since: h.since,
-      restarting: !!h.restarting,
-    }));
-    for (const view of viewers.values()) send(view.ws, { type: 'sessions', list });
-  };
-  function disconnectView(view) {
-    const host = hosts.get(view.host);
-    if (host) send(host.ws, { type: 'leave', viewer: view.id });
-    view.host = null;
-  }
   server.on('upgrade', (req, socket, head) => {
-    const device = req.url === '/agent';
-    const session = users.session(req);
-    if (
-      sockets.clients.size >= 96 ||
-      (device
-        ? req.headers.origin !== undefined
-        : req.url !== '/ui' || req.headers.origin !== origin || !users.valid(session))
-    ) {
-      socket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n');
-      return;
-    }
-    sockets.handleUpgrade(req, socket, head, (ws) => {
-      let id = randomUUID();
-      const view = { id, session, ws, host: null };
-      let count = 0,
-        start = Date.now();
-      const timer = device ? setTimeout(() => ws.close(4003), 6000) : undefined;
-      ws.alive = true;
-      ws.on('error', () => ws.terminate());
-      ws.on('pong', () => {
-        ws.alive = true;
-      });
-      ws.on('close', () => {
-        clearTimeout(timer);
-        if (device) {
-          const host = hosts.get(id);
-          if (host?.ws !== ws) return;
-          const expire = () => {
-            if (hosts.get(id) !== host) return;
-            hosts.delete(id);
-            for (const v of viewers.values()) if (v.host === id) v.host = null;
-            announce();
-          };
-          // Only an explicit handoff can hold the slot. Never queue browser commands.
-          if (host.restarting) host.timer = setTimeout(expire, 45000).unref();
-          else expire();
-        } else {
-          disconnectView(view);
-          viewers.delete(id);
-        }
-      });
-      ws.on('message', (data, binary) => {
-        if (ws.readyState !== WebSocket.OPEN) return;
-        if (binary || (!device && data.length > 32768)) return ws.close(1009);
-        if (Date.now() - start > 1000) {
-          count = 0;
-          start = Date.now();
-        }
-        if (++count > (device ? 250 : 32)) return ws.close(1008);
-        let msg;
-        try {
-          msg = JSON.parse(data.toString());
-        } catch {
-          return ws.close(1007);
-        }
-        if (typeof msg?.type !== 'string') return ws.close(1008);
-        if (device) {
-          if (!hosts.has(id)) {
-            if (
-              msg.type !== 'pair' ||
-              !users.device(msg.key) ||
-              typeof msg.workspace !== 'string' ||
-              !msg.workspace ||
-              msg.workspace.length > 180
-            )
-              return ws.close(4003, 'Pairing refused');
-            clearTimeout(timer);
-            if (msg.share !== undefined) {
-              if (typeof msg.share !== 'string' || !/^[0-9a-f-]{36}$/.test(msg.share)) return ws.close(4003);
-              const prior = hosts.get(msg.share);
-              if (prior && prior.workspace !== msg.workspace) return ws.close(4003);
-              if (prior && !prior.restarting) return ws.close(1013, 'Previous connection still active');
-              clearTimeout(prior?.timer);
-              id = msg.share;
-            }
-            const since = hosts.get(id)?.since ?? Date.now();
-            hosts.set(id, { ws, workspace: msg.workspace, since });
-            send(ws, { type: 'ready' });
-            for (const v of viewers.values()) {
-              if (v.host === id && users.valid(v.session)) {
-                send(ws, { type: 'watch', viewer: v.id, body: { agent: v.agent } });
-              }
-            }
-            announce();
-          } else if (hosts.get(id).ws !== ws) {
-            return;
-          } else if (msg.type === 'restarting') {
-            hosts.get(id).restarting = true;
-            announce();
-          } else if (msg.type === 'state' || msg.type === 'result' || msg.type === 'history') {
-            const target = viewers.get(msg.viewer);
-            if (target?.host === id && users.valid(target.session)) {
-              send(target.ws, { type: msg.type, host: id, body: msg.body });
-            }
-          }
-          return;
-        }
-        if (!users.valid(session)) return ws.close(4001);
-        if (msg.type === 'watch') {
-          disconnectView(view);
-          if (hosts.has(msg.host)) {
-            view.host = msg.host;
-            view.agent = typeof msg.body?.agent === 'string' ? msg.body.agent : undefined;
-          }
-        }
-        const host = hosts.get(view.host);
-        if (!host || msg.host !== view.host || !['watch', 'action', 'history'].includes(msg.type)) return;
-        if (host.restarting) {
-          if (msg.type === 'action')
-            send(ws, {
-              type: 'result',
-              host: view.host,
-              body: {
-                id: msg.body?.id,
-                ok: false,
-                message: '正在重启，操作未发送',
-              },
-            });
-          return;
-        }
-        send(host.ws, { type: msg.type, viewer: id, body: msg.body });
-      });
-      if (!device) {
-        viewers.set(id, view);
-        announce();
-      }
-    });
+    const device = req.url === '/agent', session = users.session(req);
+    const blocked = sockets.clients.size >= 96 ||
+      (device ? req.headers.origin !== undefined : req.url !== '/ui' || req.headers.origin !== origin || !users.valid(session));
+    if (blocked) return socket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n');
+    sockets.handleUpgrade(req, socket, head, (ws) => (device ? attachDevice(ws) : attachViewer(ws, session)));
   });
   const ping = setInterval(() => {
     revoke();
     for (const ws of sockets.clients) {
-      if (!ws.alive) {
-        ws.terminate();
-        continue;
+      if (!ws.alive) ws.terminate();
+      else {
+        ws.alive = false;
+        if (ws.readyState === WebSocket.OPEN) ws.ping();
       }
-      ws.alive = false;
-      if (ws.readyState === WebSocket.OPEN) ws.ping();
     }
-  }, 15000);
-  ping.unref();
+  }, 15000).unref();
   server.on('close', () => clearInterval(ping));
   return {
     server,
@@ -257,10 +216,9 @@ export function createRelay({ origin, config }) {
     },
   };
 }
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const config = JSON.parse(readFileSync(process.env.AGORA_AUTH, 'utf8'));
-  const origin = process.env.AGORA_ORIGIN;
-  const relay = createRelay({ origin, config });
+  const relay = createRelay({ origin: process.env.AGORA_ORIGIN, config: JSON.parse(readFileSync(process.env.AGORA_AUTH, 'utf8')) });
   relay.server.listen(Number(process.env.PORT || 12212), process.env.AGORA_BIND || '127.0.0.1');
   process.once('SIGTERM', relay.stop);
   process.once('SIGINT', relay.stop);
