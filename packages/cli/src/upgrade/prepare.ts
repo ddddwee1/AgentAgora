@@ -1,3 +1,6 @@
+import type { Deployment, UpgradeMode } from './targets.js';
+import type { Baseline } from './publish.js';
+import { bundleRemote, type RelayBundle } from './relay.js';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -14,12 +17,21 @@ import {
   renameSync,
   rmSync,
 } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { homePath, releaseRoot, versionOf, type UpgradeProgress } from './state.js';
 
 export type Report = (phase: UpgradeProgress['phase'], message: string, to?: string) => void;
-export type UpgradeInput = { source: string } | { archive: string };
+export type UpgradeInput = {
+  source: string;
+  mode?: UpgradeMode;
+  baseline?: Baseline;
+  automatic?: boolean;
+  expected?: string;
+  workspace?: string;
+  targetKey?: string;
+} | { archive: string };
 
 export function isAgoraSource(root: string): boolean {
   try {
@@ -35,7 +47,7 @@ export function isAgoraSource(root: string): boolean {
 
 // Build the user's current edits, including new files. Never modify the checkout
 // whose tasks we will resume, or include its ignored local configuration.
-function snapshot(source: string, target?: string) {
+export function snapshot(source: string, target?: string) {
   if (!isAgoraSource(source)) throw new Error('请在 AgentAgora 源码根目录发起升级');
   const files = execFileSync('git', ['ls-files', '-c', '-o', '--exclude-standard', '-z'], {
     cwd: source,
@@ -60,7 +72,8 @@ function snapshot(source: string, target?: string) {
     hash
       .update(file)
       .update('\0')
-      .update(readFileSync(dest || from))
+      .update(String(lstatSync(from).mode & 0o111))
+      .update(createHash('sha256').update(readFileSync(dest || from)).digest())
       .update('\0');
   }
   return hash.digest('hex');
@@ -83,7 +96,7 @@ function manifest(root: string) {
   return meta as { version: string; build: string };
 }
 
-export function prepare(input: UpgradeInput, report: Report) {
+export function prepare(input: UpgradeInput, report: Report, deployment?: Deployment) {
   const versions = join(homePath(), 'versions');
   mkdirSync(versions, { recursive: true, mode: 0o700 });
   const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'agora-build-')));
@@ -108,24 +121,33 @@ export function prepare(input: UpgradeInput, report: Report) {
   };
   try {
     let archive: string;
+    let bundle: RelayBundle | undefined;
     let verify = () => {};
     if ('source' in input) {
       const root = join(scratch, 'source');
       const fingerprint = snapshot(input.source, root);
+      if (input.expected && fingerprint !== input.expected) throw new Error('任务交付后源码已改变，请重新核对');
+      if (deployment) bundle = bundleRemote(root, deployment);
       verify = () => {
         if (snapshot(input.source) !== fingerprint)
           throw new Error('测试期间源码发生变化，请基于最新修改重新升级');
       };
       const version = versionOf(root);
+      if (bundle && input.mode === 'full' && bundle.version !== version) throw new Error('本机和 Remote 的源码版本号不一致');
       report('build', '正在独立目录安装依赖并构建', version);
       const pnpm = (...args: string[]) => run('pnpm', '--dir', root, ...args);
       pnpm('install', '--frozen-lockfile');
       run('npm', '--prefix', join(root, 'remote'), 'ci', '--ignore-scripts', '--no-audit', '--no-fund');
+      if (bundle) {
+        const marked = createRequire(join(root, 'remote/package.json')).resolve('marked');
+        bundle.assets['marked.js'] = createHash('sha256').update(readFileSync(marked)).digest('hex');
+      }
       pnpm('typecheck');
       report('test', '正在运行单元测试、回归测试和远程联调测试');
       pnpm('test');
       pnpm('test:regression');
       run('npm', '--prefix', join(root, 'remote'), 'test');
+      if (input.mode === 'remote') return { root: releaseRoot, version, verify, bundle, local: false };
       report('package', '测试通过，正在生成发布包');
       pnpm('release:local');
       archive = join(
@@ -143,10 +165,10 @@ export function prepare(input: UpgradeInput, report: Report) {
     report('package', '正在检查启动器和运行依赖', version);
     run(process.execPath, join(root, 'dist/bin.js'), 'help');
     const same = existsSync(join(releaseRoot, 'agora-release.json')) && manifest(releaseRoot).build === build;
-    if (same) return;
+    if (same) return { root: releaseRoot, version, verify, bundle, local: false };
     const dest = join(versions, version + '-' + build.slice(0, 12) + '-' + Date.now());
     renameSync(root, dest);
-    return { root: dest, version, verify };
+    return { root: dest, version, verify, bundle, local: true };
   } finally {
     closeSync(log);
     rmSync(scratch, { recursive: true, force: true });

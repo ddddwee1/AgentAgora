@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
@@ -36,8 +37,16 @@ test('authenticated viewers follow only shared sessions, including after a relay
     password = randomKey();
   const config = await credentials(username, password, device);
   const origin = 'https://example.test';
+  const sessionFile = join(home, 'sessions.json');
+  const source = join(home, 'src');
+  mkdirSync(join(source, 'packages/cli/src'), { recursive: true });
+  mkdirSync(join(source, 'scripts'));
+  writeFileSync(join(source, 'package.json'), '{"name":"agent-agora"}');
+  writeFileSync(join(source, 'packages/cli/src/bin.ts'), '');
+  writeFileSync(join(source, 'scripts/release.mjs'), '');
+  execFileSync('git', ['init', '-q'], { cwd: source });
   const hosts = [];
-  let relay = createRelay({ origin, config });
+  let relay = createRelay({ origin, config, sessionFile });
   t.after(() => {
     hosts.forEach((h) => h.disable());
     relay.stop();
@@ -47,8 +56,8 @@ test('authenticated viewers follow only shared sessions, including after a relay
   });
   relay.server.listen(0, '127.0.0.1');
   await once(relay.server, 'listening');
-  const port = relay.server.address().port;
-  const base = '127.0.0.1:' + port;
+  let port = relay.server.address().port;
+  let base = '127.0.0.1:' + port;
   const post = (path, data, cookie = '') =>
     fetch('http://' + base + '/api/' + path, {
       method: 'POST',
@@ -65,6 +74,21 @@ test('authenticated viewers follow only shared sessions, including after a relay
   assert.equal(login.status, 204);
   assert.match(login.headers.get('set-cookie'), /HttpOnly; SameSite=Strict;.*Secure/);
   const cookie = login.headers.get('set-cookie').split(';')[0];
+  const saved = readFileSync(sessionFile, 'utf8');
+  for (const secret of [cookie.split('=')[1], username, password, device]) assert.equal(saved.includes(secret), false);
+  const release = await (await fetch('http://' + base + '/api/version')).json();
+  assert.match(release.web, /^[a-f0-9]{64}$/);
+  assert.ok((await (await fetch('http://' + base)).text()).includes(release.web));
+  const stopped = once(relay.server, 'close');
+  relay.stop();
+  await stopped;
+  relay = createRelay({ origin, config, sessionFile });
+  relay.server.listen(0, '127.0.0.1');
+  await once(relay.server, 'listening');
+  port = relay.server.address().port;
+  base = '127.0.0.1:' + port;
+  const session = () => fetch('http://' + base + '/api/session', { headers: { cookie } });
+  assert.equal((await session()).status, 204);
   const viewer = new WebSocket('ws://' + base + '/ui', { origin, headers: { cookie } });
   const events = [];
   viewer.on('message', (data) => events.push(JSON.parse(data.toString())));
@@ -88,10 +112,11 @@ test('authenticated viewers follow only shared sessions, including after a relay
       {},
       async (args) => {
         actions.push([workspaceId, args]);
-        return args[1] !== 'failed-task';
+        if (args[1] === 'successful-task') writeFileSync(join(source, 'README.md'), 'changes');
+        return { ok: args[1] !== 'failed-task', delivered: args[0] === 'run' };
       },
       'ws://' + base + '/agent',
-      workspaceId === 'two' ? home : undefined,
+      workspaceId === 'two' ? source : undefined,
     );
     if (workspaceId === 'two')
       host.upgrade = async () => {
@@ -135,10 +160,12 @@ test('authenticated viewers follow only shared sessions, including after a relay
   await waitFor(() => sessions().length === 1);
   assert.equal(sessions()[0].id, second);
   send('watch', second, { agent: 'chief' });
-  for (const goal of ['failed-task', 'successful-task']) {
+  send('action', second, { id: 'bad-mode', args: ['upgrade', '--package', '/tmp/file'] });
+  assert.equal((await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'bad-mode'))).body.ok, false);
+  for (const goal of ['failed-task', 'no-edit', 'successful-task']) {
     send('action', second, { id: goal, args: ['run', goal], upgradeAfter: true });
     await waitFor(() => events.find((e) => e.type === 'result' && e.body.id === goal));
-    assert.equal(upgrades, goal === 'failed-task' ? 0 : 1);
+    assert.equal(upgrades, goal === 'successful-task' ? 1 : 0);
   }
   const closed = once(viewer, 'close');
   assert.equal((await post('logout', {}, cookie)).status, 204);
@@ -146,8 +173,9 @@ test('authenticated viewers follow only shared sessions, including after a relay
   relay.stop();
   await waitFor(() => hosts[1].snapshot() === 'retrying');
   await delay(1450);
-  relay = createRelay({ origin, config });
+  relay = createRelay({ origin, config, sessionFile });
   relay.server.listen(port, '127.0.0.1');
   await waitFor(() => hosts[1].snapshot() === 'online');
+  assert.equal((await session()).status, 401);
   assert.equal(hosts[0].snapshot(), 'off');
 });

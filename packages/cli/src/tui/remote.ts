@@ -1,5 +1,8 @@
 import { conversationPage } from './history.js';
 import { randomUUID } from 'node:crypto';
+import { snapshot } from '../upgrade/prepare.js';
+import { baseline, type Baseline } from '../upgrade/publish.js';
+import { preferences, setAutomatic, upgradeMode, type UpgradeMode } from '../upgrade/targets.js';
 import { launchUpgrade } from '../upgrade/control.js';
 import { inProgress, switching, versionOf, type UpgradeProgress } from '../upgrade/state.js';
 import { readFileSync } from 'node:fs';
@@ -27,7 +30,7 @@ type Action = {
   upgradeAfter?: boolean;
 };
 type View = { agent: string; previous?: string };
-type Execute = (args: string[], agent: string) => Promise<boolean>;
+type Execute = (args: string[], agent: string) => Promise<{ ok: boolean; delivered?: boolean; message?: string }>;
 const verbs = new Set([
   'auto',
   'chat',
@@ -115,10 +118,74 @@ export class RemoteSession {
     for (const listener of this.listeners) listener();
     this.publish();
   }
-  async upgrade() {
+  private get workspace() { return this.store.getViewState().workspaceId; }
+  settings() {
+    const { enabled, automatic, destination, site, problem } = preferences(this.source, this.workspace);
+    return { enabled, automatic, destination, site, problem };
+  }
+  automatic = () => this.settings().automatic;
+  async upgrade(mode: UpgradeMode, task?: { baseline: Baseline; expected: string; key: string; automatic: boolean }) {
     if (!this.source) throw new Error('请在本机用 agora --self-dev 开启源码升级');
     if (inProgress(this.progress)) throw new Error('已有升级在运行');
-    await launchUpgrade({ source: this.source });
+    const config = preferences(this.source, this.workspace);
+    if (mode !== 'local' && !config.enabled) throw new Error(config.problem ?? '请先在本机配置部署目标');
+    if (task && (task.key !== config.key || (task.automatic && !config.automatic))) throw new Error('升级设置已更改');
+    await launchUpgrade({
+      source: this.source, workspace: this.workspace, mode, targetKey: config.key,
+      baseline: task?.baseline, expected: task?.expected, automatic: task?.automatic,
+    });
+  }
+
+  private running = 0;
+  private generation = 0;
+  // Both entry points use the same delivery receipt and the same machine-local target.
+  async perform(args: string[], agent: string, once = false, remote = false) {
+    if (switching(this.progress)) throw new Error('正在切换版本，请稍后重试');
+    const config = preferences(this.source, this.workspace);
+    const mode = config.enabled ? 'full' : 'local';
+    if (args[0] === 'upgrade') {
+      if (!this.source) throw new Error('请在本机用 agora --self-dev 开启源码升级');
+      if (args.length === 3 && args[1] === 'auto' && (args[2] === 'on' || args[2] === 'off')) {
+        setAutomatic(this.source, this.workspace, args[2] === 'on');
+        this.generation++;
+        for (const listener of this.listeners) listener();
+        this.publish();
+        return { ok: true, message: '交付后自动完整升级已' + (args[2] === 'on' ? '开启' : '关闭') };
+      }
+      if (args.length > 2) throw new Error('仅支持 /upgrade full、local、remote 或 auto on/off');
+      await this.upgrade(args.length === 1 ? mode : upgradeMode(args[1]));
+      return { ok: true, message: '已提交升级请求' };
+    }
+    const writable = ['run', 'auto'].includes(args[0]!) && !args.some(a => ['--wave', '--read-only', '--dry-run'].includes(a));
+    if (once && (!this.source || !writable || args[0] !== 'run')) throw new Error('此操作不支持交付后升级');
+    if (!writable) return this.execute(args, agent);
+    const generation = ++this.generation;
+    const concurrent = this.running++ > 0;
+    const share = this.share;
+    try {
+      let start: Baseline | undefined, before: string | undefined, issue: string | undefined;
+      if (this.source && (config.automatic || once) && !concurrent) {
+        try {
+          if (mode === 'full') start = baseline(this.source, true);
+          before = snapshot(this.source);
+        } catch (e) { issue = (e as Error).message; }
+      }
+      const result = await this.execute(args, agent);
+      if (!this.source || !(config.automatic || once) || !result.ok || !result.delivered) return result;
+      if (remote && (!share || share !== this.share)) return result;
+      try {
+        if (concurrent || generation !== this.generation) throw new Error('存在并行任务或升级设置已更改');
+        if (issue) throw new Error(issue);
+        const expected = snapshot(this.source);
+        if (expected === before) return { ok: true, message: '任务完成，源码未变化，跳过升级' };
+        await this.upgrade(mode, start ? { baseline: start, expected, key: config.key!, automatic: !once } : undefined);
+        return { ok: true, message: '任务交付成功，已提交升级请求' };
+      } catch (e) {
+        const message = '任务已完成，未升级 · ' + (e as Error).message;
+        this.store.note(agent, message);
+        return { ok: true, message };
+      }
+    } finally { this.running--; }
   }
   handoff() {
     if (!['online', 'retrying', 'connecting'].includes(this.status)) return;
@@ -258,11 +325,13 @@ export class RemoteSession {
     if (!this.viewers.size || socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 512000) return;
     const { lastSeq, scheduler, models, profiles, orgNodes, tasks, pendingApprovals, pendingUserInputs } =
       this.store.getViewState();
+    const deployment = this.settings();
     for (const [viewer, view] of this.viewers) {
       if (!orgNodes.some((n) => n.agentId === view.agent)) view.agent = orgNodes[0]?.agentId ?? 'chief';
       const body = {
         version: this.version,
         canUpgrade: this.canUpgrade,
+        deployment,
         upgrade: this.progress,
         lastSeq,
         scheduler,
@@ -309,7 +378,7 @@ export class RemoteSession {
         return;
       }
       let ok = true;
-      let upgrading = false;
+      let message: string | undefined;
       if (approvalId) {
         if (
           !state.pendingApprovals.some((a) => a.approvalId === approvalId) ||
@@ -320,24 +389,13 @@ export class RemoteSession {
         await this.client.decideApproval({ workspaceId, approvalId, decision });
       } else {
         const target = state.orgNodes.find((n) => n.agentId === body.agent)?.agentId ?? view.agent;
-        if (Array.isArray(body.args) && body.args.length === 1 && body.args[0] === 'upgrade') {
-          await this.upgrade();
-          upgrading = true;
-        } else {
-          const args = remoteArgs(body.args);
-          if (body.upgradeAfter && (!this.canUpgrade || args[0] !== 'run')) throw new Error('未开启交付后升级');
-          const originalShare = this.share;
-          ok = await this.execute(args, target);
-          if (ok && body.upgradeAfter && originalShare && originalShare === this.share) {
-            await this.upgrade();
-            upgrading = true;
-          }
-        }
+        const args = Array.isArray(body.args) && body.args[0] === 'upgrade' ? body.args : remoteArgs(body.args);
+        ({ ok, message } = await this.perform(args, target, body.upgradeAfter === true, true));
       }
       this.reply(ws, viewer, 'result', {
         id,
         ok,
-        message: upgrading ? '已提交升级请求' : ok ? '已完成' : '请查看会话中的提示',
+        message: message ?? (ok ? '已完成' : '请查看会话中的提示'),
       });
     } catch (e) {
       this.reply(ws, viewer, 'result', { id, ok: false, message: e instanceof Error ? e.message : '操作失败' });

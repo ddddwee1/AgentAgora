@@ -167,29 +167,33 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
       store.note(target, '请输入 /help 查看工作区命令');
       return false;
     }
-    return execute(args, target);
+    const result = await remote.perform(args, target);
+    if (result.message && !result.message.startsWith('任务已完成，未升级')) store.note(target, result.message);
+    return result.ok;
   };
   const execute = async (args: string[], target: string) => {
-    if (!store || closed) return false;
-    if (args[0] === 'upgrade') {
-      if (args.length !== 1) throw new Error('终端中请直接使用 /upgrade');
-      await remote.upgrade();
-      return true;
-    }
-    if (switching(remote.progressSnapshot())) throw new Error('正在切换版本，请稍后重试');
+    if (!store || closed) return { ok: false };
+    let delivered = false;
     const output = (value: string) => { if (!closed) store?.note(target, value.trimEnd()); };
     const auto = args[0] === 'auto' || args[0] === 'chat';
     const code = await runCli([...args, ...(auto ? ['--json'] : []), '--socket', options.socketPath,
       '--workspace', store.getViewState().workspaceId], {
       signal: foreground.signal,
       stdout: value => {
+        if (['run', 'auto'].includes(args[0]!)) {
+          try {
+            const summary = JSON.parse(value);
+            delivered = !!summary.waveId && summary.status === 'succeeded' && summary.exitCode === 0 &&
+              summary.reason === 'completed' && summary.deliveries?.some((d: {status: string}) => d.status === 'succeeded');
+          } catch { /* no successful wave receipt */ }
+        }
         const receipt = commandReceipt(args, value);
         if (receipt) output(receipt);
       },
       stderr: output,
     });
     scheduleSnapshotRefresh();
-    return code === 0;
+    return { ok: code === 0, delivered };
   };
 
   const remote = new RemoteSession(store, client, execute, undefined, options.selfDevRoot);

@@ -91,8 +91,9 @@ const ACTIVE_STATUSES = new Set(['running', 'awaiting_human', 'ready', 'pending'
 const WORKTREE_PHASES = { preparing: '准备依赖', writing: '独立副本', approved: '待合并', verifying: '验证合并版本' };
 const TURN_EVENTS = { started: '开始处理', completed: '本轮结束', failed: '本轮失败', cancelled: '已取消' };
 const STAGE_NAMES = {
-  build: '构建', test: '测试', package: '打包', drain: '等待轮次结束',
-  switch: '重启', check: '验证', rollback: '回滚', done: '完成', failed: '升级未生效',
+  build: '构建', test: '测试', package: '打包', stage: '验证镜像', publish: '发布代码', drain: '等待轮次结束',
+  switch: '重启', check: '验证本机', deploy: '切换远端', verify: '核验公网版本',
+  rollback: '回滚', done: '完成', failed: '升级未完成',
 };
 const ROLE_NAME = { chief: 'Chief', pm: 'PM', worker: 'Worker', codex: 'Codex', gemini: 'Gemini' };
 const HINTS = {
@@ -215,6 +216,40 @@ const awaiting = new Map();
 let socket, reconnect, host, state, agent, receiver, older, dismissedUpgrade;
 let active = false, tab = 'chat', preview = false, handoff = false;
 
+// A refresh may restore the editor and its recipient, never an action or a pending request.
+let release, resume, reloaded;
+const viewKey = 'agora.view';
+try {
+  const saved = JSON.parse(sessionStorage.getItem(viewKey));
+  sessionStorage.removeItem(viewKey);
+  if (saved?.until > Date.now()) {
+    resume = saved.view;
+    reloaded = saved.web;
+  }
+} catch {}
+function remember() {
+  if (!host) return;
+  resume = { host, agent, receiver, tab, mode: $('mode').value, draft: $('draft').value };
+}
+function updateRelease(next) {
+  release = next;
+  const web = next?.web;
+  if (!web || web === document.documentElement.dataset.web) return false;
+  if (web === reloaded) {
+    notify('网页版本尚未同步，请稍后刷新', true);
+    return false;
+  }
+  remember();
+  try {
+    sessionStorage.setItem(viewKey, JSON.stringify({ web, view: resume, until: Date.now() + 120000 }));
+  } catch {
+    notify('浏览器未允许保存草稿，请手动刷新加载新版', true);
+    return false;
+  }
+  location.reload();
+  return true;
+}
+
 function reset() {
   handoff = preview = false;
   host = state = agent = older = receiver = undefined;
@@ -232,6 +267,7 @@ function reset() {
   layoutControls();
 }
 function signIn() {
+  resume = undefined;
   active = false;
   clearTimeout(reconnect);
   socket?.close();
@@ -246,7 +282,9 @@ function net(text, offline) {
   $('connection').textContent = text;
   $('network').classList.toggle('wait', offline);
 }
-function onSessions(list) {
+function onSessions(list, next) {
+  if (updateRelease(next)) return;
+  if (host && !list.some(s => s.id === host)) { remember(); reset(); }
   const fmt = (t) => new Date(t).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
   $('sessions').replaceChildren(...list.map((s) => new Option(`${s.workspace}  ·  ${fmt(s.since)}`, s.id)));
   net('已连接', false);
@@ -255,7 +293,12 @@ function onSessions(list) {
     $('sessions').append(new Option('暂无在线会话', ''));
     return reset();
   }
-  if (!list.some((s) => s.id === host)) selectSession(list[0].id);
+  if (resume && !list.some(s => s.id === resume.host)) {
+    $('waitingTitle').textContent = '等待原会话重连';
+    $('sessions').prepend(new Option('等待原会话重连', '', true, true));
+    return;
+  }
+  if (!host) selectSession(resume?.host || list[0].id);
   else $('sessions').value = host;
   if (list.find((s) => s.id === host)?.restarting) {
     handoff = true;
@@ -309,11 +352,12 @@ function connect() {
   ws.onmessage = (e) => {
     if (ws !== socket || !active) return;
     const msg = JSON.parse(e.data);
-    if (msg.type === 'sessions') return onSessions(msg.list);
+    if (msg.type === 'sessions') return onSessions(msg.list, msg.release);
     if (msg.host && msg.host === host) WS_HANDLERS[msg.type]?.(msg.body);
   };
   ws.onclose = async (e) => {
     if (socket !== ws || !active) return;
+    remember();
     reset();
     $('sessions').replaceChildren();
     net('重新连接中', true);
@@ -338,7 +382,15 @@ function selectSession(id) {
   reset();
   host = id;
   $('sessions').value = id;
-  send('watch', {});
+  if (id === resume?.host) {
+    ({ agent, receiver } = resume);
+    tab = Object.hasOwn(TAB_VIEWS, resume.tab) ? resume.tab : 'chat';
+    $('mode').value = resume.mode;
+    $('draft').value = resume.draft;
+    $('draft').dispatchEvent(new Event('input'));
+  }
+  resume = undefined;
+  send('watch', { agent });
 }
 function selectAgent(id, destination = 'chat') {
   if (!nodeFor(id)) return;
@@ -616,10 +668,10 @@ function renderChat(n) {
 function renderUpgrade() {
   const up = state?.upgrade;
   const busy = up && up.phase !== 'failed' && up.phase !== 'done';
-  $('send').disabled = !!(handoff || (up && ['switch', 'check', 'rollback'].includes(up.phase)));
+  $('send').disabled = !!(handoff || (up && ['switch', 'check', 'deploy', 'verify', 'rollback'].includes(up.phase)));
   Object.assign($('upgrade'), {
     hidden: !state?.canUpgrade,
-    textContent: busy || handoff ? '升级中' : '测试并升级',
+    textContent: busy || handoff ? '升级中' : state?.deployment?.automatic ? '升级 · 自动' : '升级',
     disabled: !!(busy || handoff),
     title: '当前版本 ' + (state?.version || ''),
   });
@@ -635,8 +687,9 @@ function renderUpgrade() {
     div('row', el('b', up?.phase === 'failed' ? 'warn' : 'good', handoff ? '重新连接' : STAGE_NAMES[up.phase]), el('small', '', version), gap(), dismiss),
     p(handoff ? '正在恢复当前会话和成员，请保持页面打开。' : up.message),
   );
+  if (up?.commit) strip.append(el('small', 'muted', 'GitHub · ' + up.commit.slice(0, 9)));
   if (busy || handoff) {
-    const bar = Object.assign(el('progress'), { max: 7 });
+    const bar = Object.assign(el('progress'), { max: Object.keys(STAGE_NAMES).indexOf('rollback') + 1 });
     if (!handoff && up.phase !== 'rollback') bar.value = Object.keys(STAGE_NAMES).indexOf(up.phase) + 1;
     strip.append(bar);
   }
@@ -691,7 +744,7 @@ const showLatest = () => ($('latest').hidden = tab !== 'chat' || nearBottom($('c
 function refreshComposer() {
   if (!state) return;
   const mode = $('mode').value;
-  $('afterTask').hidden = mode !== 'run' || !state.canUpgrade || handoff;
+  $('afterTask').hidden = mode !== 'run' || !state.canUpgrade || handoff || !!state.deployment?.automatic;
   if ($('afterTask').hidden) $('upgradeAfter').checked = false;
   $('draft').placeholder = HINTS[mode];
   const target = mode === 'message' ? receiver || agent : mode === 'command' ? agent : 'chief';
@@ -699,6 +752,7 @@ function refreshComposer() {
     mode === 'setup' ? '配置预览 · 确认后才写入' : (mode === 'command' ? '工作区命令  ·  ' : '发送给  ') + name(target);
   $('send').title = mode === 'setup' ? '预览配置' : '发送';
   $('pending').replaceChildren(...[
+    state.deployment?.automatic && ['auto', 'run'].includes(mode) && el('span', 'good', '已开启自动完整升级'),
     awaiting.size && el('span', '', awaiting.size + ' 项操作处理中…'),
     preview && confirmBtn('应用已预览的配置', '应用配置', '将最近预览的团队配置写入当前工作区。', () => {
       action(['setup', '--apply'], 'chief');
@@ -742,8 +796,19 @@ function submit() {
     selectAgent(target);
   };
   if (upgradeAfter) {
-    confirmAction('交付成功后升级', '本次任务成功后，自动测试并升级本机 Agora。所有共享此后台的工作区都将短暂重启。', execute, '提交任务');
-  } else if (args[0] === 'upgrade') $('upgrade').click();
+    confirmAction('交付成功后升级', state.deployment?.enabled
+      ? '仅本次任务成功后，自动测试、提交并推送到 ' + state.deployment.destination + '，然后部署远端并更新本机。'
+      : '本次任务成功后，自动测试并升级本机 Agora。所有共享此后台的工作区都将短暂重启。', execute, '提交任务');
+  } else if (args[0] === 'upgrade') {
+    if (args[1] === 'auto' && ['on', 'off'].includes(args[2]) && args.length === 3) {
+      const config = state.deployment;
+      if (!config?.enabled) return notify('请先在本机配置部署目标', true);
+      confirmAction('自动完整升级', args[2] === 'on' ? '后续任务成功交付后将持续自动推送到 ' + config.destination +
+        ' 并更新远端和本机。' : '关闭当前工作区的自动完整升级。', execute);
+    } else if (args.length === 1 || (args.length === 2 && ['local', 'full', 'remote'].includes(args[1]))) {
+      upgradePanel(args[1]);
+    } else notify('请使用升级面板选择操作', true);
+  }
   else if (mode === 'command' || text.startsWith('/')) confirmAction('执行工作区命令', text, execute);
   else execute();
 }
@@ -817,12 +882,51 @@ $('draft').onkeydown = (e) => {
   field.setRangeText('\n', field.selectionStart, field.selectionEnd, 'end');
   field.dispatchEvent(new Event('input', { bubbles: true }));
 };
-$('upgrade').onclick = () => confirmAction(
-  '测试并升级本机 Agora',
-  '将执行本机当前源码的构建和测试。通过后等待同一后台的所有工作区结束当前轮次，重启并续跑。失败时保留或恢复上一版本。',
-  () => action(['upgrade']),
-  '开始升级',
-);
+function upgradePanel(initial) {
+  const config = state?.deployment ?? {};
+  closePanels();
+  const modes = [
+    ['full', '完整升级', '测试通过后提交并推送 GitHub，部署远端，再切换本机。'],
+    ['local', '仅升级本机', '测试、安装并恢复本机工作区。保留当前网页和 Git 历史。'],
+    ['remote', '仅部署远端', '更新 Remote 服务和网页。本机继续执行，保留 Git 历史。'],
+  ];
+  let selected = modes.some(([key]) => key === initial) && config.enabled ? initial : config.enabled ? 'full' : 'local';
+  const start = button('', () => {
+    closeModal();
+    action(['upgrade', selected]);
+  }, 'primary');
+  const summary = p('', 'releaseNote');
+  const choices = div('releaseChoices');
+  function selectMode(value) {
+    selected = value;
+    for (const child of choices.children) child.setAttribute('aria-pressed', String(child.dataset.mode === value));
+    start.textContent = '开始' + modes.find(([key]) => key === value)[1].replace('仅', '');
+    summary.textContent = value === 'full' ? config.destination + ' · 运行版本回滚后，GitHub 提交仍会保留。'
+      : value === 'local' ? '等待所有工作区结束当前轮次，再重启并续跑。' : '部署到 ' + config.site + '，网页会自动重连。';
+  }
+  for (const [key, title, text] of modes) {
+    const item = listButton(title, text, () => selectMode(key), { full: 'layers', local: 'command', remote: 'globe' }[key]);
+    item.dataset.mode = key;
+    item.disabled = !config.enabled && key !== 'local';
+    choices.append(item);
+  }
+  selectMode(selected);
+  const toggle = button(config.automatic ? '关闭' : '开启', () => {
+    const set = () => action(['upgrade', 'auto', config.automatic ? 'off' : 'on']);
+    if (config.automatic) { closeModal(); set(); }
+    else confirmAction('开启自动完整升级', '在此自开发工作区中，每次成功交付源码修改后都将自动测试、提交并推送到 ' +
+      config.destination + '，部署到 ' + config.site + ' 并更新本机。设置将持续生效，直到你关闭它。', set, '确认开启');
+  }, 'secondary');
+  modal('升级 Agora',
+    div('row releaseInfo', tag('本机 ' + state.version), tag('Remote ' + (release?.version || '未知')),
+      release?.web && tag('网页 ' + release.web.slice(0, 7))),
+    choices,
+    summary,
+    config.enabled ? div('releaseAuto', stack('交付成功后自动完整升级', config.automatic ? '已开启 · 仅此工作区' : '已关闭 · 开启后持续生效'), toggle)
+      : p(config.problem || '如需完整升级或远端部署，请先在本机配置 deploy.json。', 'muted'),
+    div('actions', gap(), button('取消', closeModal, 'secondary'), start));
+}
+$('upgrade').onclick = () => upgradePanel();
 $('guide').onclick = () => modal(
   '使用帮助',
   p('在本地 TUI 中点击 Remote，再选择「开启分享」。每个 TUI 只分享它所在的工作区。关闭分享或退出 TUI 后，浏览器会断开连接，后台任务继续。'),

@@ -1,7 +1,7 @@
 services:
   remote:
     build: .
-    image: agent-agora-remote:0.3.1
+    image: agent-agora-remote:${AGORA_IMAGE_TAG:-0.4.0}
     restart: unless-stopped
     init: true
     ports:
@@ -9,8 +9,11 @@ services:
     environment:
       AGORA_ORIGIN: ${AGORA_ORIGIN:-https://agora.ddwe.net}
       AGORA_AUTH: /run/secrets/agora.json
+      AGORA_SESSIONS: /var/lib/agora/sessions.json
+      AGORA_RELEASE_ID: ${AGORA_RELEASE_ID:-}
       AGORA_BIND: 0.0.0.0
     volumes:
+      - login-state:/var/lib/agora
       - ${AGORA_AUTH_FILE:?Set AGORA_AUTH_FILE to the credentials file outside the repository}:/run/secrets/agora.json:ro
     read_only: true
     cap_drop: [ALL]
@@ -23,3 +26,6 @@ services:
       timeout: 4s
       retries: 3
       start_period: 5s
+
+volumes:
+  login-state:

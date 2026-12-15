@@ -1,6 +1,7 @@
 import { join, resolve } from 'node:path';
 import { existsSync, realpathSync, writeFileSync } from 'node:fs';
 import { followUpgrade, launchUpgrade } from './upgrade/control.js';
+import { modes, preferences, setAutomatic } from './upgrade/targets.js';
 import { isAgoraSource } from './upgrade/prepare.js';
 import { liveUpgrade, readProgress, versionOf, type TerminalControl } from './upgrade/state.js';
 import { agoraHome, defaultWorkspace, startLocalDaemon, stopLocalDaemon } from './startup.js';
@@ -71,13 +72,29 @@ export async function runCli(
       io.stdout((asJson ? JSON.stringify(state ?? null) : state?.message ?? '暂无升级记录') + '\n');
       return 0;
     }
-    if (positionals.length !== 1 || (flags.package !== undefined && typeof flags.package !== 'string')) {
-      io.stderr('agora upgrade [status | --package <archive>]\n');
+    const scopes = modes.filter(m => flags[m] !== undefined);
+    if (positionals[1] === 'auto' && positionals.length === 3 && !scopes.length && !flags.package) {
+      try {
+        const workspace = flag('workspace') ?? 'agora-dev';
+        const value = positionals[2];
+        if (value === 'on' || value === 'off') setAutomatic(rootDir, workspace, value === 'on');
+        else if (value !== 'status') throw new Error('请指定 on、off 或 status');
+        const { enabled, automatic, destination, site, problem } = preferences(rootDir, workspace);
+        if (asJson) return print({ workspace, enabled, automatic, destination, site, problem });
+        io.stdout((problem ?? (enabled ? workspace + ' · 交付后自动完整升级' + (automatic ? '已开启' : '已关闭') +
+          ' · ' + destination : '本机未配置部署目标')) + '\n');
+        return 0;
+      } catch (error) { io.stderr((error as Error).message + '\n'); return 1; }
+    }
+    const mode = scopes[0] ?? 'local';
+    if (positionals.length !== 1 || scopes.length > 1 || scopes.some(m => flags[m] !== true) ||
+        (flags.package !== undefined && (typeof flags.package !== 'string' || mode !== 'local'))) {
+      io.stderr('agora upgrade [status | auto on|off|status | --local | --full | --remote | --package <archive>]\n');
       return 1;
     }
     try {
       const id = await launchUpgrade(typeof flags.package === 'string' ?
-        { archive: realpathSync(flags.package) } : { source: realpathSync(rootDir) });
+        { archive: realpathSync(flags.package) } : { source: realpathSync(rootDir), mode });
       if (flags.background) {
         io.stdout('升级已提交，可通过 agora upgrade status 查看进度。\n');
         return 0;

@@ -1,3 +1,4 @@
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 
@@ -18,7 +19,7 @@ export async function credentials(username, password, deviceKey) {
   };
 }
 
-export function auth(config, secure) {
+export function auth(config, secure, sessionFile, origin = '') {
   const { username, salt, verifier, deviceHash } = config;
   if (!username || !salt || !/^[a-f0-9]{128}$/.test(verifier) || !/^[a-f0-9]{64}$/.test(deviceHash)) {
     throw new Error('Invalid credentials file');
@@ -26,17 +27,43 @@ export function auth(config, secure) {
   const verifierBuf = Buffer.from(verifier, 'hex'), deviceBuf = Buffer.from(deviceHash, 'hex'), userDigest = digest(username);
   const sessions = new Map(), recent = new Map();
   const cookie = secure ? '__Host-agora' : 'agora-test', lifetime = 8 * 3600;
+  // Only hashes and expirations survive a container swap. A change to the
+  // account, deployment origin or pairing configuration invalidates the file.
+  const scope = digest(JSON.stringify([origin, secure, username, salt, verifier, deviceHash])).toString('hex');
+  const sessionHash = (token) => token && digest(token).toString('hex');
+  if (sessionFile) {
+    try {
+      const saved = JSON.parse(readFileSync(sessionFile, 'utf8'));
+      if (saved.scope === scope && Array.isArray(saved.sessions)) {
+        for (const [hash, until] of saved.sessions.slice(-32)) {
+          if (/^[a-f0-9]{64}$/.test(hash) && Number.isSafeInteger(until) &&
+              until > Date.now() && until <= Date.now() + lifetime * 1000) sessions.set(hash, until);
+        }
+      }
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw new Error('Cannot load Remote login state');
+    }
+  }
+  function save() {
+    if (!sessionFile) return;
+    const tmp = sessionFile + '.tmp';
+    writeFileSync(tmp, JSON.stringify({ scope, sessions: [...sessions] }), { mode: 0o600 });
+    renameSync(tmp, sessionFile);
+  }
+  // A candidate with an unwritable login volume must fail before becoming healthy.
+  if (sessionFile) save();
   let checking = 0;
   const key = (req) =>
     (req.headers.cookie || '').split(';').map((s) => s.trim()).find((s) => s.startsWith(cookie + '='))?.slice(cookie.length + 1);
   const cookieHeader = (session, seconds) =>
     `${cookie}=${session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${seconds}${secure ? '; Secure' : ''}`;
   return {
-    valid: (session) => (sessions.get(session) || 0) > Date.now(),
+    valid: (session) => (sessions.get(sessionHash(session)) || 0) > Date.now(),
     session: key,
     device: (token) => typeof token === 'string' && timingSafeEqual(digest(token), deviceBuf),
     logout(req, res) {
-      sessions.delete(key(req));
+      sessions.delete(sessionHash(key(req)));
+      save();
       res.setHeader('Set-Cookie', cookieHeader('', 0));
     },
     async login(req, res, body) {
@@ -55,9 +82,10 @@ export function auth(config, secure) {
       }
       recent.delete(address);
       const token = randomKey();
-      sessions.delete(key(req));
+      sessions.delete(sessionHash(key(req)));
       if (sessions.size >= 32) sessions.delete(sessions.keys().next().value);
-      sessions.set(token, Date.now() + lifetime * 1000);
+      sessions.set(sessionHash(token), Date.now() + lifetime * 1000);
+      save();
       res.setHeader('Set-Cookie', cookieHeader(token, lifetime));
       return 204;
     },

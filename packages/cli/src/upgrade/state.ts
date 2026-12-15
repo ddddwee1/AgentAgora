@@ -1,3 +1,4 @@
+import type { UpgradeMode } from './targets.js';
 import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -12,7 +13,10 @@ export const versionOf = (root = releaseRoot): string =>
 
 export interface UpgradeProgress {
   id: string;
-  phase: 'build' | 'test' | 'package' | 'drain' | 'switch' | 'check' | 'rollback' | 'done' | 'failed';
+  mode?: UpgradeMode;
+  commit?: string;
+  remoteVersion?: string;
+  phase: 'stage' | 'publish' | 'deploy' | 'verify' | 'build' | 'test' | 'package' | 'drain' | 'switch' | 'check' | 'rollback' | 'done' | 'failed';
   message: string;
   from: string;
   to?: string;
@@ -20,7 +24,7 @@ export interface UpgradeProgress {
   started: number;
 }
 export const inProgress = (p?: UpgradeProgress) => !!p && p.phase !== 'failed' && p.phase !== 'done';
-export const switching = (p?: UpgradeProgress) => !!p && ['switch', 'check', 'rollback'].includes(p.phase);
+export const switching = (p?: UpgradeProgress) => !!p && ['switch', 'check', 'deploy', 'verify', 'rollback'].includes(p.phase);
 export const lockPath = () => join(homePath(), 'upgrade.lock');
 export function liveUpgrade(): boolean {
   try {

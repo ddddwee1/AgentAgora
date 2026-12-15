@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { auth } from './auth.mjs';
@@ -20,16 +20,23 @@ function send(socket, object) {
   socket.send(JSON.stringify(object));
 }
 
-export function createRelay({ origin, config }) {
+export function createRelay({ origin, config, sessionFile, releaseId }) {
   const site = new URL(origin);
   if (site.origin !== origin || (site.protocol !== 'https:' && !/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(origin))) {
     throw new Error('AGORA_ORIGIN must be an HTTPS origin (or a loopback test server)');
   }
-  const users = auth(config, site.protocol === 'https:');
+  const users = auth(config, site.protocol === 'https:', sessionFile, origin);
   // No transcripts, pending command queues, shell, or daemon ports on the relay.
   const hosts = new Map(), viewers = new Map();
   const base = new URL('./public/', import.meta.url);
   const publicFiles = new Map(ASSETS.map(([route, name, type]) => [route, { type: type + '; charset=utf-8', body: readFileSync(new URL(name, base)) }]));
+  const version = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
+  const fingerprint = createHash('sha256');
+  for (const file of publicFiles.values()) fingerprint.update(file.body);
+  const web = fingerprint.digest('hex');
+  const release = { version, web, build: releaseId || web };
+  const index = publicFiles.get('/');
+  index.body = Buffer.from(index.body.toString().replace('__AGORA_WEB__', web));
   const securityHeaders = [
     ['Cache-Control', 'no-store'],
     ['X-Content-Type-Options', 'nosniff'],
@@ -41,7 +48,7 @@ export function createRelay({ origin, config }) {
   };
   const announce = () => {
     const list = Array.from(hosts, ([id, h]) => ({ id, workspace: h.workspace, since: h.since, restarting: !!h.restarting }));
-    for (const view of viewers.values()) send(view.ws, { type: 'sessions', list });
+    for (const view of viewers.values()) send(view.ws, { type: 'sessions', list, release });
   };
   const disconnectView = (view) => {
     const host = hosts.get(view.host);
@@ -160,6 +167,10 @@ export function createRelay({ origin, config }) {
     for (const [k, v] of securityHeaders) res.setHeader(k, v);
     if (req.url === '/health') return reply(204);
     if (req.method === 'GET' || req.method === 'HEAD') {
+      if (req.url === '/api/version') {
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        return res.end(JSON.stringify(release));
+      }
       if (req.url === '/api/session') return reply(users.valid(users.session(req)) ? 204 : 401);
       const file = publicFiles.get(req.url);
       if (!file) return reply(404);
@@ -168,7 +179,7 @@ export function createRelay({ origin, config }) {
     }
     if (req.method !== 'POST' || req.headers.origin !== origin || req.headers['content-type'] !== 'application/json') return reply(403);
     if (req.url === '/api/logout') {
-      users.logout(req, res);
+      try { users.logout(req, res); } catch { return reply(503); }
       revoke();
       return reply(204);
     }
@@ -219,7 +230,10 @@ export function createRelay({ origin, config }) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const relay = createRelay({ origin: process.env.AGORA_ORIGIN, config: JSON.parse(readFileSync(process.env.AGORA_AUTH, 'utf8')) });
+  const relay = createRelay({
+    origin: process.env.AGORA_ORIGIN, config: JSON.parse(readFileSync(process.env.AGORA_AUTH, 'utf8')),
+    sessionFile: process.env.AGORA_SESSIONS, releaseId: process.env.AGORA_RELEASE_ID,
+  });
   relay.server.listen(Number(process.env.PORT || 12212), process.env.AGORA_BIND || '127.0.0.1');
   process.once('SIGTERM', relay.stop);
   process.once('SIGINT', relay.stop);

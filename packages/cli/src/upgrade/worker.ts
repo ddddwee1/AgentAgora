@@ -17,6 +17,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { AgoraDaemonClient } from '@agora/daemon';
 import { daemonOwner, startLocalDaemon, stopLocalDaemon } from '../startup.js';
 import { acquireLock } from './control.js';
+import { baseline, publish } from './publish.js';
+import { deployment, preferences, targetKey, upgradeMode, type Deployment } from './targets.js';
+import { stageRelay, switchRelay, verifyRelay, rollbackRelay, type RelayBundle } from './relay.js';
 import { prepare, type Report, type UpgradeInput } from './prepare.js';
 import {
   activeRoot,
@@ -32,10 +35,12 @@ import {
 const home = homePath();
 const socket = join(home, 'daemon.sock');
 const journal = join(home, 'upgrade-transaction.json');
+const relayJournal = join(home, 'relay-transaction.json');
 const id = process.argv[2]!;
 const input: UpgradeInput = JSON.parse(process.argv[3]!);
 const progress: UpgradeProgress = {
   id,
+  mode: 'source' in input ? input.mode ?? 'local' : 'local',
   phase: 'build',
   message: '准备升级',
   from: versionOf(),
@@ -53,6 +58,7 @@ type Transaction = {
   from: string;
   to: string;
   workspaces: string[];
+  commit?: string;
   phase: 'drained' | 'saved' | 'committed' | 'restored';
 };
 async function withClient<T>(fn: (client: AgoraDaemonClient) => Promise<T>, timeout = 25000) {
@@ -144,6 +150,7 @@ async function activate(tx: Transaction, rollback: boolean) {
   // An interrupted acknowledgment after this point must never restore a stale DB over new work.
   tx.phase = rollback ? 'restored' : 'committed';
   atomicFile(journal, tx);
+  if (!rollback && existsSync(relayJournal)) unlinkSync(relayJournal);
   await finish(tx);
 }
 
@@ -191,21 +198,90 @@ async function recover(tx: Transaction) {
   await activate(tx, true);
 }
 
+type PendingRelay = { id: string; source: string; key: string; commit?: string };
+
+function undoRelay(committed?: string) {
+  if (!existsSync(relayJournal)) return;
+  const pending: PendingRelay = JSON.parse(readFileSync(relayJournal, 'utf8'));
+  progress.commit ??= pending.commit;
+  if (pending.id !== committed) {
+    report('rollback', '正在恢复原 Remote 镜像和网页');
+    const dest = deployment(pending.source);
+    if (!dest || targetKey(dest, '') !== pending.key) throw new Error('恢复目标已改变，请核对本机 deploy.json');
+    rollbackRelay(dest, pending.id);
+  }
+  unlinkSync(relayJournal);
+}
+
+async function deploy(dest: Deployment, bundle: RelayBundle) {
+  report('deploy', '正在切换 Remote 容器，网页将自动重连');
+  atomicFile(relayJournal, { id, source: dest.source, key: targetKey(dest, ''), commit: progress.commit });
+  switchRelay(dest, id);
+  report('verify', '正在从公网核验服务版本、网页和静态资源');
+  await verifyRelay(dest, bundle);
+  progress.remoteVersion = bundle.version;
+}
+
+async function restore(tx?: Transaction, cause?: unknown) {
+  progress.commit ??= tx?.commit;
+  let remoteFailure = false;
+  try { undoRelay(tx?.phase === 'committed' ? tx.id : undefined); }
+  catch { remoteFailure = true; }
+  if (tx) await recover(tx);
+  if (tx && cause && progress.phase === 'failed') report('failed', describe(cause) + ' · ' + progress.message);
+  if (remoteFailure) throw new Error('远端回滚未确认，已保留恢复记录');
+  if (!tx) report('failed', (cause ? describe(cause) : '检测到中断的部署') + '，已恢复原 Remote');
+}
+
 async function upgrade() {
-  if (existsSync(journal)) {
-    const tx: Transaction = JSON.parse(readFileSync(journal, 'utf8'));
-    await recover(tx);
+  if (existsSync(journal) || existsSync(relayJournal)) {
+    const tx: Transaction | undefined = existsSync(journal) ? JSON.parse(readFileSync(journal, 'utf8')) : undefined;
+    await restore(tx);
     return;
   }
   if (activeRoot() !== releaseRoot) throw new Error('终端版本已改变，请重新发起升级');
-  const target = prepare(input, report);
-  if (!target) {
-    report('done', '当前版本已包含全部变更');
+  const mode = upgradeMode(progress.mode);
+  const dest = 'source' in input && mode !== 'local' ? deployment(input.source) : undefined;
+  if (mode !== 'local' && !dest) throw new Error('请先在本机配置当前仓库的 deploy.json');
+  const start = dest && mode === 'full' ? baseline(dest.source) : undefined;
+  const target = prepare(input, report, dest);
+  target.verify();
+  let authorized = target.verify;
+  if (dest && target.bundle && 'source' in input) {
+    authorized = () => {
+      const current = preferences(input.source, input.workspace);
+      if (!current.enabled || current.key !== (input.targetKey ?? targetKey(dest, input.workspace ?? '')) ||
+          (input.automatic && !current.automatic)) throw new Error('部署设置已更改，本次未继续发布');
+      target.verify();
+    };
+    authorized();
+    report('stage', '正在构建远端候选镜像并独立检查');
+    stageRelay(dest, id, target.bundle);
+    authorized();
+    if (start) {
+      report('publish', '正在检查待发布文件、提交并推送 GitHub');
+      progress.commit = publish(dest, start, authorized, target.version, input.baseline);
+    }
+  }
+  if (!target.local) {
+    if (!dest || !target.bundle) {
+      report('done', '当前版本已包含全部变更');
+      return;
+    }
+    try {
+      authorized();
+      await deploy(dest, target.bundle);
+      unlinkSync(relayJournal);
+      report('done', (mode === 'full' ? '完整升级完成，本机已是当前版本' : '远端部署完成，本机未重启') + '，Remote ' + target.bundle.version);
+    } catch (error) {
+      if (!existsSync(relayJournal)) throw error;
+      await restore(undefined, error);
+    }
     return;
   }
   await startLocalDaemon(socket);
   report('drain', '等待所有工作区的当前轮次结束，仍可审批');
-  const tx: Transaction = { id, from: releaseRoot, to: target.root, workspaces: [], phase: 'drained' };
+  const tx: Transaction = { id, from: releaseRoot, to: target.root, workspaces: [], phase: 'drained', commit: progress.commit };
   await withClient(async (client) => {
     const info = await client.request<Ping>('daemon.ping');
     if (info.release !== versionOf()) throw new Error('后台版本与当前终端不匹配，请先重启空闲服务');
@@ -221,7 +297,7 @@ async function upgrade() {
         }
         await sleep(300);
       }
-      target.verify();
+      authorized();
       report('switch', '正在保存检查点并重启本机服务');
       atomicFile(journal, tx);
       await stopLocalDaemon(client, id);
@@ -241,6 +317,10 @@ async function upgrade() {
     atomicFile(journal, tx);
     report('check', '正在验证新版服务、数据库和终端界面');
     await check(target.root, tx);
+    if (dest && target.bundle) {
+      authorized();
+      await deploy(dest, target.bundle);
+    }
     await activate(tx, false);
   } catch (error) {
     const log = openSync(join(home, 'upgrade.log'), 'a', 0o600);
@@ -249,7 +329,7 @@ async function upgrade() {
     } finally {
       closeSync(log);
     }
-    await recover(tx);
+    await restore(tx, error);
   }
 }
 
@@ -271,7 +351,7 @@ if (!process.exitCode) {
     }
     await upgrade();
   } catch (err) {
-    report('failed', '升级未完成 · ' + describe(err) + (existsSync(journal) ? '。请运行 agora upgrade 恢复' : ''));
+    report('failed', '升级未完成 · ' + describe(err) + (existsSync(journal) || existsSync(relayJournal) ? '。请运行 agora upgrade 恢复' : ''));
     process.exitCode = 1;
   } finally {
     unlinkSync(lockPath());

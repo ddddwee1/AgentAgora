@@ -1182,3 +1182,47 @@ dialog::backdrop {
     transition: none !important;
   }
 }
+
+/* Upgrade controls */
+.releaseInfo, .releaseChoices, .releaseAuto {
+  margin: 12px 0;
+}
+.releaseInfo {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.releaseChoices {
+  display: grid;
+  gap: 8px;
+}
+.releaseChoices .listBtn {
+  text-align: left;
+  border: 1px solid var(--line);
+  white-space: normal;
+}
+.releaseChoices .listBtn[aria-pressed="true"] {
+  color: var(--mint);
+  border-color: var(--mint);
+  background: #163033;
+}
+#modalBody .releaseChoices .stack small {
+  white-space: normal;
+  color: #b1bfd2;
+  line-height: 1.55;
+}
+.releaseNote {
+  font-size: 12px;
+  color: var(--amber);
+  overflow-wrap: anywhere;
+}
+.releaseAuto {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 14px 0;
+  border-block: 1px solid var(--line);
+}
+.releaseAuto button {
+  flex-shrink: 0;
+}

@@ -35,7 +35,8 @@ const helpRows = [
   '编辑时可点击定位，用 ← →、Home、End 移动光标。',
   'Enter  发送       Ctrl+U  清空       Esc  取消编辑',
   'v  切换鼠标接管。关闭后可用终端原生方式复制。',
-  '自开发模式  /upgrade  测试当前源码并重启',
+  '自开发模式  /upgrade local 本机 · remote 远端 · full 完整升级',
+  '/upgrade auto on 或 off  交付成功后自动发布并升级',
   'R  打开远程分享面板      p  编辑引擎与角色预设',
   '/run --read-only  只读分析，不创建工作副本',
   'q  退出界面并断开分享，后台任务继续运行。',
@@ -111,6 +112,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   }, [progress]);
   const upgradeNotice = progress && progress.id !== dismissed ? progress : undefined;
   const remoteStatus = useSyncExternalStore(remote?.subscribe ?? (() => () => {}), remote?.snapshot ?? (() => 'off' as const));
+  const automatic = useSyncExternalStore(remote?.subscribe ?? (() => () => {}), remote?.automatic ?? (() => false));
   const sharing = ['online', 'connecting', 'retrying'].includes(remoteStatus);
   const [panel, setPanel] = useState<Panel>('chat');
   const [taskId, setTaskId] = useState('');
@@ -147,6 +149,10 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     '分享范围  ' + state.workspaceId,
     !sharing && (remoteStatus === 'unpaired' || remoteStatus === 'refused') ? '请检查本机 remote.key 配对文件和服务地址。' :
       '网页登录后可查看对话、操作任务、改模型并审批。仅向可信用户分享。',
+    ...(remote.canUpgrade && remote.settings().enabled ? [
+      '完整升级将推送至 ' + remote.settings().destination,
+      '交付后自动完整升级 · ' + (automatic ? '开' : '关') + '  /upgrade auto on|off',
+    ] : []),
     '退出 TUI 即断开。按 R 确认，Esc 返回。',
   ] : task ? [
     task.title, '执行人  ' + task.assignee + ' · ' + taskLabels[task.status],
@@ -291,7 +297,14 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
           {button(sharing ? 'R 关闭分享' : 'R 开启分享', toggleRemote, {
             confirmId: 'remote-' + sharing, tone: sharing ? 'red' : 'green',
           })}
-          {remote?.canUpgrade && !inProgress(progress) && button('测试并升级', () => begin('command', '/upgrade'))}
+          {remote?.canUpgrade && !inProgress(progress) && <>
+            {button('本机', () => begin('command', '/upgrade local'))}
+            {remote.settings().enabled && <>
+              {button('远端', () => begin('command', '/upgrade remote'))}
+              {button('完整升级', () => begin('command', '/upgrade full'))}
+              {button(automatic ? '关闭自动' : '开启自动', () => begin('command', '/upgrade auto ' + (automatic ? 'off' : 'on')))}
+            </>}
+          </>}
         </Box>}
         {task && <Box height={1} columnGap={1}>
           {button('查看执行人', () => select(task.assignee))}
