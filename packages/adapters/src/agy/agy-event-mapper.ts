@@ -8,18 +8,16 @@ import type {
   UsageSnapshot,
 } from '@agora/protocol';
 import type { JsonObject } from '../json-rpc-stdio.js';
-
-function asRecord(value: unknown): JsonObject | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as JsonObject) : null;
-}
-
-function asString(value: unknown): string | undefined {
-  return typeof value === 'string' ? value : undefined;
-}
-
-function asNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
-}
+import {
+  asNumber,
+  asRecord,
+  asRecords,
+  asString,
+  makeApprovalRef,
+  mapPlanEntries,
+  parseTokenBreakdown,
+  type TokenFieldAliases,
+} from '../protocol-utils.js';
 
 export interface AcpPermissionOption {
   readonly optionId: string;
@@ -33,105 +31,63 @@ export interface AgyUpdateTracker {
 }
 
 export function createAgyUpdateTracker(): AgyUpdateTracker {
-  return {
-    startedToolCalls: new Map(),
-    completedToolCalls: new Set(),
-  };
+  return { startedToolCalls: new Map(), completedToolCalls: new Set() };
 }
 
 /** Maps provider-neutral McpServerSpec[] into standard ACP v1 mcpServers array. */
 export function mapMcpServersToAcp(servers: readonly McpServerSpec[]): JsonObject[] {
-  return servers.map((server) => {
-    if (server.transport === 'stdio') {
-      return {
-        name: server.name,
-        command: server.command,
-        args: [...server.args],
-        env: Object.entries(server.env).map(([name, value]) => ({ name, value })),
-      };
-    }
-    return {
-      type: server.transport,
-      name: server.name,
-      url: server.url,
-      headers: Object.entries(server.headers).map(([name, value]) => ({ name, value })),
-    };
-  });
+  const toPairs = (record: Readonly<Record<string, string>>) =>
+    Object.entries(record).map(([name, value]) => ({ name, value }));
+  return servers.map((server) =>
+    server.transport === 'stdio'
+      ? { name: server.name, command: server.command, args: [...server.args], env: toPairs(server.env) }
+      : { type: server.transport, name: server.name, url: server.url, headers: toPairs(server.headers) },
+  );
 }
 
 function extractTextFromAcpContent(value: unknown): string {
   if (typeof value === 'string') return value;
-  if (Array.isArray(value)) {
-    return value.map(extractTextFromAcpContent).filter(Boolean).join('\n');
-  }
+  if (Array.isArray(value)) return value.map(extractTextFromAcpContent).filter(Boolean).join('\n');
   const rec = asRecord(value);
   if (!rec) return '';
   if (typeof rec.text === 'string') return rec.text;
-  if (rec.content !== undefined) return extractTextFromAcpContent(rec.content);
-  return '';
+  return rec.content !== undefined ? extractTextFromAcpContent(rec.content) : '';
 }
 
+const ACP_TURN_USAGE_ALIASES: TokenFieldAliases = {
+  inputTokens: ['inputTokens', 'input_tokens'],
+  outputTokens: ['outputTokens', 'output_tokens'],
+  cachedInputTokens: ['cachedInputTokens', 'cachedReadTokens', 'cache_read_tokens'],
+  reasoningOutputTokens: ['reasoningOutputTokens', 'thoughtTokens', 'reasoning_output_tokens'],
+  totalTokens: ['totalTokens', 'total_tokens'],
+};
+
+const ACP_CUMULATIVE_USAGE_ALIASES: TokenFieldAliases = {
+  inputTokens: ['inputTokens', 'input_tokens'],
+  outputTokens: ['outputTokens', 'output_tokens'],
+  cachedInputTokens: ['cachedInputTokens', 'cache_read_tokens'],
+  totalTokens: ['totalTokens', 'total_tokens'],
+};
+
 export function mapAcpTurnUsageBucket(raw: unknown): NonNullable<UsageSnapshot['turnUsage']> | undefined {
-  const rec = asRecord(raw);
-  if (!rec) return undefined;
-  const inputTokens = asNumber(rec.inputTokens) ?? asNumber(rec.input_tokens);
-  const outputTokens = asNumber(rec.outputTokens) ?? asNumber(rec.output_tokens);
-  const cachedInputTokens =
-    asNumber(rec.cachedInputTokens) ?? asNumber(rec.cachedReadTokens) ?? asNumber(rec.cache_read_tokens);
-  const reasoningOutputTokens =
-    asNumber(rec.reasoningOutputTokens) ?? asNumber(rec.thoughtTokens) ?? asNumber(rec.reasoning_output_tokens);
-  const totalTokens = asNumber(rec.totalTokens) ?? asNumber(rec.total_tokens);
-  if (
-    inputTokens === undefined &&
-    outputTokens === undefined &&
-    cachedInputTokens === undefined &&
-    reasoningOutputTokens === undefined &&
-    totalTokens === undefined
-  ) {
-    return undefined;
-  }
-  return {
-    ...(inputTokens !== undefined ? { inputTokens: Math.trunc(inputTokens) } : {}),
-    ...(outputTokens !== undefined ? { outputTokens: Math.trunc(outputTokens) } : {}),
-    ...(cachedInputTokens !== undefined ? { cachedInputTokens: Math.trunc(cachedInputTokens) } : {}),
-    ...(reasoningOutputTokens !== undefined ? { reasoningOutputTokens: Math.trunc(reasoningOutputTokens) } : {}),
-    ...(totalTokens !== undefined ? { totalTokens: Math.trunc(totalTokens) } : {}),
-  };
+  return parseTokenBreakdown(raw, ACP_TURN_USAGE_ALIASES);
 }
 
 function mapAcpUsageUpdate(inner: JsonObject): UsageSnapshot | null {
   const used = asNumber(inner.used);
   const size = asNumber(inner.size);
-  const inputTokens = asNumber(inner.inputTokens) ?? asNumber(inner.input_tokens);
-  const outputTokens = asNumber(inner.outputTokens) ?? asNumber(inner.output_tokens);
-  const totalTokens = asNumber(inner.totalTokens) ?? asNumber(inner.total_tokens);
-  const cachedInputTokens = asNumber(inner.cachedInputTokens) ?? asNumber(inner.cache_read_tokens);
-
-  const meta = asRecord(inner._meta);
-  const antigravityMeta = asRecord(meta?.antigravity);
-  const turnUsage = mapAcpTurnUsageBucket(antigravityMeta?.turnUsage);
-
-  const hasCumulative =
-    inputTokens !== undefined || outputTokens !== undefined || totalTokens !== undefined || cachedInputTokens !== undefined;
-  if (!hasCumulative && !turnUsage && used === undefined && size === undefined) return null;
+  const sessionCumulativeUsage = parseTokenBreakdown(inner, ACP_CUMULATIVE_USAGE_ALIASES);
+  const turnUsage = mapAcpTurnUsageBucket(asRecord(asRecord(inner._meta)?.antigravity)?.turnUsage);
+  if (!sessionCumulativeUsage && !turnUsage && used === undefined && size === undefined) return null;
 
   return {
     ...(turnUsage ? { turnUsage } : {}),
-    ...(hasCumulative
-      ? {
-          sessionCumulativeUsage: {
-            ...(inputTokens !== undefined ? { inputTokens: Math.trunc(inputTokens) } : {}),
-            ...(outputTokens !== undefined ? { outputTokens: Math.trunc(outputTokens) } : {}),
-            ...(cachedInputTokens !== undefined ? { cachedInputTokens: Math.trunc(cachedInputTokens) } : {}),
-            ...(totalTokens !== undefined ? { totalTokens: Math.trunc(totalTokens) } : {}),
-          },
-        }
-      : {}),
+    ...(sessionCumulativeUsage ? { sessionCumulativeUsage } : {}),
     ...(used !== undefined ? { contextUsedTokens: Math.trunc(used) } : {}),
     ...(size !== undefined ? { contextWindowSize: Math.trunc(size) } : {}),
     sources: {
       turnUsage: turnUsage ? 'engine_reported' : 'unavailable',
-      sessionCumulativeUsage: hasCumulative ? 'engine_reported' : 'unavailable',
+      sessionCumulativeUsage: sessionCumulativeUsage ? 'engine_reported' : 'unavailable',
       contextUsedTokens: used !== undefined ? 'engine_reported' : 'unavailable',
     },
   };
@@ -149,155 +105,79 @@ export function mapAcpSessionUpdateToEvents(
   const inner = asRecord(params.update) ?? params;
   const updateType = asString(inner.sessionUpdate);
   if (!updateType) return [];
-  const timestamp = (ctx.now ?? Date.now)();
+  const base = { hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, timestamp: (ctx.now ?? Date.now)() };
 
   switch (updateType) {
-    case 'agent_message_chunk': {
-      const content = asRecord(inner.content);
-      const delta = asString(content?.text) ?? asString(inner.text);
-      if (delta === undefined) return [];
-      return [
-        {
-          type: 'message.delta',
-          hostSessionId: ctx.hostSessionId,
-          turnId: ctx.turnId,
-          delta,
-          timestamp,
-        },
-      ];
-    }
-
+    case 'agent_message_chunk':
     case 'agent_thought_chunk': {
-      const content = asRecord(inner.content);
-      const delta = asString(content?.text) ?? asString(inner.text);
-      if (delta === undefined) return [];
-      return [
-        {
-          type: 'thinking.delta',
-          hostSessionId: ctx.hostSessionId,
-          turnId: ctx.turnId,
-          delta,
-          timestamp,
-        },
-      ];
+      const delta = asString(asRecord(inner.content)?.text) ?? asString(inner.text);
+      return delta !== undefined
+        ? [{ ...base, type: updateType === 'agent_message_chunk' ? 'message.delta' : 'thinking.delta', delta }]
+        : [];
     }
-
     case 'tool_call':
     case 'tool_call_update': {
       const toolCallId = asString(inner.toolCallId);
       if (!toolCallId) return [];
 
-      const meta = asRecord(inner._meta);
       const prev = ctx.tracker.startedToolCalls.get(toolCallId);
       const toolName =
         asString(inner.title) ?? asString(inner.name) ?? asString(inner.kind) ?? prev?.name ?? 'unknown_tool';
       const source: 'native' | 'mcp' | 'unknown' =
-        prev?.source ?? (meta?.is_mcp_tool_call === true ? 'mcp' : 'native');
+        prev?.source ?? (asRecord(inner._meta)?.is_mcp_tool_call === true ? 'mcp' : 'native');
       const statusRaw = asString(inner.status);
 
       const events: AgoraEvent[] = [];
       if (!prev) {
         ctx.tracker.startedToolCalls.set(toolCallId, { name: toolName, source });
         events.push({
+          ...base,
           type: 'tool.started',
-          hostSessionId: ctx.hostSessionId,
-          turnId: ctx.turnId,
           toolCallId,
           toolName,
           source,
           ...(inner.rawInput !== undefined ? { input: inner.rawInput } : {}),
-          timestamp,
         });
       }
 
       if (statusRaw === 'completed' || statusRaw === 'failed' || statusRaw === 'cancelled') {
         if (!ctx.tracker.completedToolCalls.has(toolCallId)) {
           ctx.tracker.completedToolCalls.add(toolCallId);
-          const outputText = extractTextFromAcpContent(inner.content);
-          const output = outputText || inner.rawOutput;
+          const output = extractTextFromAcpContent(inner.content) || inner.rawOutput;
           events.push({
+            ...base,
             type: 'tool.completed',
-            hostSessionId: ctx.hostSessionId,
-            turnId: ctx.turnId,
             toolCallId,
             toolName: prev?.name ?? toolName,
             source,
             status: statusRaw === 'completed' ? 'ok' : statusRaw === 'cancelled' ? 'cancelled' : 'error',
             ...(output !== undefined ? { output } : {}),
-            timestamp,
           });
         }
       } else {
         const progressText = extractTextFromAcpContent(inner.content);
-        if (progressText) {
-          events.push({
-            type: 'tool.progress',
-            hostSessionId: ctx.hostSessionId,
-            turnId: ctx.turnId,
-            toolCallId,
-            outputDelta: progressText,
-            timestamp,
-          });
-        }
+        if (progressText) events.push({ ...base, type: 'tool.progress', toolCallId, outputDelta: progressText });
       }
-
       return events;
     }
-
     case 'plan': {
-      const rawEntries = Array.isArray(inner.entries) ? inner.entries : [];
-      const entries = rawEntries
-        .map((e) => asRecord(e))
-        .filter((e): e is JsonObject => e !== null)
-        .map((e) => ({
-          step: asString(e.content) ?? asString(e.step) ?? '',
-          status: asString(e.status) ?? 'pending',
-        }))
-        .filter((e) => e.step.length > 0);
-      if (entries.length === 0) return [];
-      return [
-        {
-          type: 'plan.updated',
-          hostSessionId: ctx.hostSessionId,
-          turnId: ctx.turnId,
-          entries,
-          timestamp,
-        },
-      ];
+      const entries = mapPlanEntries(inner.entries, true);
+      return entries.length > 0 ? [{ ...base, type: 'plan.updated', entries }] : [];
     }
-
     case 'usage_update': {
       const usage = mapAcpUsageUpdate(inner);
-      if (!usage) return [];
-      return [
-        {
-          type: 'usage.updated',
-          hostSessionId: ctx.hostSessionId,
-          turnId: ctx.turnId,
-          usage,
-          timestamp,
-        },
-      ];
+      return usage ? [{ ...base, type: 'usage.updated', usage }] : [];
     }
-
     default:
       return [];
   }
 }
 
 export function parseAcpPermissionOptions(rawOptions: unknown): AcpPermissionOption[] {
-  if (!Array.isArray(rawOptions)) return [];
   const options: AcpPermissionOption[] = [];
-  for (const entry of rawOptions) {
-    const rec = asRecord(entry);
-    if (!rec) continue;
+  for (const rec of asRecords(rawOptions)) {
     const optionId = asString(rec.optionId);
-    if (!optionId) continue;
-    options.push({
-      optionId,
-      kind: asString(rec.kind) ?? 'other',
-      name: asString(rec.name) ?? optionId,
-    });
+    if (optionId) options.push({ optionId, kind: asString(rec.kind) ?? 'other', name: asString(rec.name) ?? optionId });
   }
   return options;
 }
@@ -306,40 +186,25 @@ export type AcpPermissionOutcomePayload =
   | { outcome: { outcome: 'selected'; optionId: string } }
   | { outcome: { outcome: 'cancelled' } };
 
+const CANCELLED_OUTCOME: AcpPermissionOutcomePayload = { outcome: { outcome: 'cancelled' } };
+
 /**
  * Resolves a user approval decision onto ACP permission options WITHOUT ever widening consent scope:
- *   - `{ optionId }` requires an exact optionId match.
- *   - `allow_once` matches ONLY `kind === 'allow_once'` (NEVER falls back to `allow_always`).
- *   - `allow_session` matches ONLY an explicit `kind === 'allow_session'` (NEVER widens to engine-managed `allow_always`).
- *   - `deny` matches `reject_once`, or safely cancels the single request (`outcome: 'cancelled'`) without selecting `reject_always`.
+ * `{ optionId }` requires exact match; `allow_once`/`allow_session` never widen to `allow_always`;
+ * `deny` matches `reject_once` or safely cancels without selecting `reject_always`.
  */
 export function resolveAcpPermissionOption(
   options: readonly AcpPermissionOption[],
   decision: ApprovalDecision,
 ): { matched: boolean; payload: AcpPermissionOutcomePayload } {
-  if (typeof decision === 'object') {
-    const exact = options.find((o) => o.optionId === decision.optionId);
-    return exact
-      ? { matched: true, payload: { outcome: { outcome: 'selected', optionId: exact.optionId } } }
-      : { matched: false, payload: { outcome: { outcome: 'cancelled' } } };
-  }
-  if (decision === 'allow_once') {
-    const chosen = options.find((o) => o.kind === 'allow_once');
-    return chosen
-      ? { matched: true, payload: { outcome: { outcome: 'selected', optionId: chosen.optionId } } }
-      : { matched: false, payload: { outcome: { outcome: 'cancelled' } } };
-  }
-  if (decision === 'allow_session') {
-    // ACP allow_always has engine-managed lifetime that may outlive a single session; never silently upgrade to it.
-    const chosen = options.find((o) => o.kind === 'allow_session');
-    return chosen
-      ? { matched: true, payload: { outcome: { outcome: 'selected', optionId: chosen.optionId } } }
-      : { matched: false, payload: { outcome: { outcome: 'cancelled' } } };
-  }
-  const denyOnce = options.find((o) => o.kind === 'reject_once');
-  return denyOnce
-    ? { matched: true, payload: { outcome: { outcome: 'selected', optionId: denyOnce.optionId } } }
-    : { matched: true, payload: { outcome: { outcome: 'cancelled' } } };
+  const chosen =
+    typeof decision === 'object'
+      ? options.find((o) => o.optionId === decision.optionId)
+      : options.find((o) => o.kind === (decision === 'deny' ? 'reject_once' : decision));
+
+  return chosen
+    ? { matched: true, payload: { outcome: { outcome: 'selected', optionId: chosen.optionId } } }
+    : { matched: decision === 'deny', payload: CANCELLED_OUTCOME };
 }
 
 export function selectAcpPermissionOption(
@@ -348,6 +213,22 @@ export function selectAcpPermissionOption(
 ): AcpPermissionOutcomePayload {
   return resolveAcpPermissionOption(options, decision).payload;
 }
+
+const ACP_APPROVAL_KIND_MAP: Record<string, ApprovalKind> = {
+  execute: 'command',
+  command: 'command',
+  edit: 'file_change',
+  delete: 'file_change',
+  move: 'file_change',
+};
+
+const ACP_OPTION_META: Record<string, readonly [ApprovalOptionPreview['kind'], ApprovalOptionPreview['scope']]> = {
+  allow_once: ['allow_once', 'once'],
+  allow_session: ['allow_session', 'session'],
+  allow_always: ['allow_always', 'engine_managed'],
+  reject_once: ['deny', 'once'],
+  reject_always: ['deny', 'engine_managed'],
+};
 
 export function mapAcpPermissionRequestToEvent(
   id: NativeRequestId,
@@ -360,42 +241,8 @@ export function mapAcpPermissionRequestToEvent(
     readonly now?: () => number;
   },
 ): { event: AgoraEvent; options: AcpPermissionOption[] } {
-  const timestamp = (ctx.now ?? Date.now)();
   const acpOptions = parseAcpPermissionOptions(params.options);
   const toolCall = asRecord(params.toolCall);
-  const title = asString(toolCall?.title) ?? asString(params.title) ?? 'Approve tool call';
-  const kindRaw = asString(toolCall?.kind) ?? '';
-  const kind: ApprovalKind =
-    kindRaw === 'execute' || kindRaw === 'command'
-      ? 'command'
-      : kindRaw === 'edit' || kindRaw === 'delete' || kindRaw === 'move'
-        ? 'file_change'
-        : 'other';
-
-  const mappedOptions: ApprovalOptionPreview[] = acpOptions.map((o) => ({
-    id: o.optionId,
-    kind:
-      o.kind === 'allow_once'
-        ? 'allow_once'
-        : o.kind === 'allow_session'
-          ? 'allow_session'
-          : o.kind === 'allow_always'
-            ? 'allow_always'
-            : o.kind === 'reject_once' || o.kind === 'reject_always'
-              ? 'deny'
-              : 'other',
-    nativeKind: o.kind,
-    scope:
-      o.kind === 'allow_once' || o.kind === 'reject_once'
-        ? 'once'
-        : o.kind === 'allow_session'
-          ? 'session'
-          : o.kind === 'allow_always' || o.kind === 'reject_always'
-            ? 'engine_managed'
-            : 'unknown',
-    label: o.name,
-  }));
-
   const rawInput = asRecord(toolCall?.rawInput);
   const command = asString(rawInput?.CommandLine) ?? asString(rawInput?.command);
 
@@ -405,18 +252,16 @@ export function mapAcpPermissionRequestToEvent(
       type: 'approval.requested',
       hostSessionId: ctx.hostSessionId,
       turnId: ctx.turnId,
-      ref: {
-        connectionInstanceId: ctx.connectionInstanceId,
-        connectionGeneration: ctx.connectionGeneration,
-        turnId: ctx.turnId,
-        nativeRequestId: id,
-      },
-      kind,
-      summary: title,
+      ref: makeApprovalRef(ctx, ctx.turnId, id),
+      kind: ACP_APPROVAL_KIND_MAP[asString(toolCall?.kind) ?? ''] ?? 'other',
+      summary: asString(toolCall?.title) ?? asString(params.title) ?? 'Approve tool call',
       ...(command ? { command } : {}),
-      options: mappedOptions,
+      options: acpOptions.map((o) => {
+        const [kind, scope] = ACP_OPTION_META[o.kind] ?? (['other', 'unknown'] as const);
+        return { id: o.optionId, kind, nativeKind: o.kind, scope, label: o.name };
+      }),
       rawParams: params,
-      timestamp,
+      timestamp: (ctx.now ?? Date.now)(),
     },
   };
 }

@@ -3,6 +3,7 @@ import { createInterface, type Interface as ReadlineInterface } from 'node:readl
 import type { Readable, Writable } from 'node:stream';
 import type { NativeRequestId } from '@agora/protocol';
 import { AdapterRpcError } from './contract.js';
+import { asRecord, isNativeRequestId, requestKey, toErrorMessage } from './protocol-utils.js';
 
 export type JsonObject = Record<string, unknown>;
 
@@ -40,19 +41,10 @@ interface PendingRpc {
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: Error) => void;
   readonly onResultSync?: (value: unknown) => void;
-  readonly timer?: ReturnType<typeof setTimeout>;
 }
 
 const MAX_STDERR_TAIL = 8_192;
 const CLOSE_GRACE_MS = 1_500;
-
-function isRecord(value: unknown): value is JsonObject {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isNativeRequestId(value: unknown): value is NativeRequestId {
-  return (typeof value === 'number' && Number.isInteger(value)) || (typeof value === 'string' && value.length > 0);
-}
 
 /**
  * Bidirectional NDJSON JSON-RPC 2.0 transport over stdio.
@@ -62,30 +54,14 @@ export class JsonRpcStdioTransport {
   private readonly child: SpawnedProcessLike;
   private readonly readline: ReadlineInterface;
   private readonly pending = new Map<string, PendingRpc>();
-  private readonly includeJsonRpcVersionField: boolean;
-  private readonly idStyle: 'number' | 'string';
-  private readonly defaultTimeoutMs: number;
-  private readonly onNotification?: (method: string, params: JsonObject) => void;
-  private readonly onServerRequest?: (id: NativeRequestId, method: string, params: JsonObject) => void;
-  private readonly onEnvelope?: (direction: 'inbound' | 'outbound', envelope: JsonObject) => void;
-  private readonly onExit?: (info: { code: number | null; signal: NodeJS.Signals | null; stderrTail: string }) => void;
-
+  private readonly exitPromise: Promise<void>;
+  private exitPromiseResolve?: () => void;
   private nextId = 1;
   private stderrTail = '';
   private closed = false;
   private exited = false;
-  private exitPromiseResolve?: () => void;
-  private readonly exitPromise: Promise<void>;
 
-  constructor(options: JsonRpcTransportOptions) {
-    this.includeJsonRpcVersionField = options.includeJsonRpcVersionField ?? true;
-    this.idStyle = options.idStyle ?? 'number';
-    this.defaultTimeoutMs = options.defaultRequestTimeoutMs ?? 120_000;
-    this.onNotification = options.onNotification;
-    this.onServerRequest = options.onServerRequest;
-    this.onEnvelope = options.onEnvelope;
-    this.onExit = options.onExit;
-
+  constructor(private readonly options: JsonRpcTransportOptions) {
     const spawnFn: SpawnFunction =
       options.spawnFn ??
       ((command, args, spawnOpts) => nodeSpawn(command, args, spawnOpts) as unknown as ChildProcess);
@@ -95,7 +71,6 @@ export class JsonRpcStdioTransport {
       env: options.env ?? process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-
     if (!this.child.stdin || !this.child.stdout) {
       throw new Error(`Failed to open stdio pipes for command "${options.command}"`);
     }
@@ -112,8 +87,7 @@ export class JsonRpcStdioTransport {
     this.readline = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
     this.readline.on('line', (line) => {
       const trimmed = line.trim();
-      if (!trimmed) return;
-      this.handleInboundLine(trimmed);
+      if (trimmed) this.handleInboundLine(trimmed);
     });
 
     this.child.on('error', (error) => {
@@ -129,7 +103,7 @@ export class JsonRpcStdioTransport {
       this.rejectAllPending(
         new Error(`Transport process exited (code=${String(code)}, signal=${String(signal)})${suffix}`),
       );
-      this.onExit?.({ code, signal, stderrTail: tail });
+      this.options.onExit?.({ code, signal, stderrTail: tail });
       this.exitPromiseResolve?.();
     });
   }
@@ -168,38 +142,29 @@ export class JsonRpcStdioTransport {
       preWrite?: (id: NativeRequestId) => void;
     },
   ): { id: NativeRequestId; promise: Promise<T> } {
+    const id = this.allocateId();
     if (this.closed || !this.child.stdin) {
-      const id = this.allocateId();
       return { id, promise: Promise.reject(new Error(`Cannot send "${method}": transport is closed`)) };
     }
 
-    const id = this.allocateId();
-    const key = this.idKey(id);
-    const timeoutMs = options?.timeoutMs ?? this.defaultTimeoutMs;
+    const key = requestKey(id);
+    const timeoutMs = options?.timeoutMs ?? this.options.defaultRequestTimeoutMs ?? 120_000;
 
     const promise = new Promise<T>((resolve, reject) => {
       let settled = false;
-      const cleanup = () => {
+      const settle = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
         if (timer) clearTimeout(timer);
         options?.signal?.removeEventListener('abort', onAbort);
         this.pending.delete(key);
+        fn();
       };
 
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error(`RPC "${method}" aborted by caller signal`));
-      };
-
+      const onAbort = () => settle(() => reject(new Error(`RPC "${method}" aborted by caller signal`)));
       const timer =
         timeoutMs > 0
-          ? setTimeout(() => {
-              if (settled) return;
-              settled = true;
-              cleanup();
-              reject(new Error(`RPC "${method}" timed out after ${timeoutMs}ms`));
-            }, timeoutMs)
+          ? setTimeout(() => settle(() => reject(new Error(`RPC "${method}" timed out after ${timeoutMs}ms`))), timeoutMs)
           : undefined;
 
       if (options?.signal) {
@@ -212,41 +177,17 @@ export class JsonRpcStdioTransport {
 
       this.pending.set(key, {
         method,
-        resolve: (value) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          resolve(value as T);
-        },
-        reject: (error) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          reject(error);
-        },
+        resolve: (value) => settle(() => resolve(value as T)),
+        reject: (error) => settle(() => reject(error)),
         ...(options?.onResultSync ? { onResultSync: (value) => options.onResultSync?.(value as T) } : {}),
-        timer,
       });
 
-      const payload: JsonObject = {
-        ...(this.includeJsonRpcVersionField ? { jsonrpc: '2.0' } : {}),
-        id,
-        method,
-        params,
-      };
-
       try {
-        // Allows callers (e.g. ACP session/prompt) to publish turn.started with the minted ID
-        // BEFORE the request hits stdin so synchronous mock replies never arrive out of order.
+        // Invoke preWrite BEFORE stdin write so synchronous replies never precede turn.started.
         options?.preWrite?.(id);
-        this.writeEnvelope(payload);
+        this.writeEnvelope(this.buildEnvelope({ id, method, params }));
       } catch (error) {
-        const err = error instanceof Error ? error : new Error(String(error));
-        if (!settled) {
-          settled = true;
-          cleanup();
-          reject(err);
-        }
+        settle(() => reject(error instanceof Error ? error : new Error(toErrorMessage(error))));
       }
     });
 
@@ -262,92 +203,66 @@ export class JsonRpcStdioTransport {
   }
 
   notify(method: string, params?: JsonObject): void {
-    if (this.closed || !this.child.stdin) {
-      throw new Error(`Cannot send notification "${method}": transport is closed`);
-    }
-    const payload: JsonObject = {
-      ...(this.includeJsonRpcVersionField ? { jsonrpc: '2.0' } : {}),
-      method,
-      ...(params !== undefined ? { params } : {}),
-    };
-    this.writeEnvelope(payload);
+    this.sendMessage({ method, ...(params !== undefined ? { params } : {}) }, `send notification "${method}"`);
   }
 
   /** Responds to an incoming server-initiated request preserving exact string/number ID type. */
   respondResult(id: NativeRequestId, result: JsonObject): void {
-    if (this.closed || !this.child.stdin) {
-      throw new Error(`Cannot respond to request ${String(id)}: transport is closed`);
-    }
-    const payload: JsonObject = {
-      ...(this.includeJsonRpcVersionField ? { jsonrpc: '2.0' } : {}),
-      id,
-      result,
-    };
-    this.writeEnvelope(payload);
+    this.sendMessage({ id, result }, `respond to request ${String(id)}`);
   }
 
   respondError(id: NativeRequestId, code: number, message: string, data?: unknown): void {
     if (this.closed || !this.child.stdin) return;
-    const payload: JsonObject = {
-      ...(this.includeJsonRpcVersionField ? { jsonrpc: '2.0' } : {}),
-      id,
-      error: { code, message, ...(data !== undefined ? { data } : {}) },
-    };
-    this.writeEnvelope(payload);
+    this.writeEnvelope(this.buildEnvelope({ id, error: { code, message, ...(data !== undefined ? { data } : {}) } }));
   }
 
   /**
    * Attempts graceful SIGTERM -> SIGKILL shutdown and waits up to the close grace window.
-   * Returns `true` ONLY when child exit has actually been observed; returns `false` if the
-   * subprocess is still alive when the timeout elapses (callers must block reuse until waitForExit()).
+   * Returns `true` ONLY when child exit has actually been observed.
    */
   async close(): Promise<boolean> {
     if (this.exited) return true;
     this.closed = true;
-    try {
-      this.child.stdin?.end();
-    } catch {
-      // ignore broken pipe on close
-    }
-    try {
-      this.child.kill('SIGTERM');
-    } catch {
-      // ignore if already exited
-    }
+    const ignore = (fn: () => void) => {
+      try {
+        fn();
+      } catch {
+        // ignore broken pipe or already-exited subprocess
+      }
+    };
+    ignore(() => this.child.stdin?.end());
+    ignore(() => this.child.kill('SIGTERM'));
 
     const graceTimer = setTimeout(() => {
-      if (!this.exited) {
-        try {
-          this.child.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-      }
+      if (!this.exited) ignore(() => this.child.kill('SIGKILL'));
     }, CLOSE_GRACE_MS);
 
     try {
       await Promise.race([this.exitPromise, new Promise<void>((r) => setTimeout(r, CLOSE_GRACE_MS + 500))]);
     } finally {
       clearTimeout(graceTimer);
-      if (this.exited) {
-        this.readline.close();
-      }
+      if (this.exited) this.readline.close();
     }
     return this.exited;
   }
 
   private allocateId(): NativeRequestId {
     const seq = this.nextId++;
-    return this.idStyle === 'string' ? `req-${seq}` : seq;
+    return this.options.idStyle === 'string' ? `req-${seq}` : seq;
   }
 
-  private idKey(id: NativeRequestId): string {
-    return `${typeof id}:${String(id)}`;
+  private buildEnvelope(body: JsonObject): JsonObject {
+    return this.options.includeJsonRpcVersionField === false ? body : { jsonrpc: '2.0', ...body };
+  }
+
+  private sendMessage(body: JsonObject, action: string): void {
+    if (this.closed || !this.child.stdin) throw new Error(`Cannot ${action}: transport is closed`);
+    this.writeEnvelope(this.buildEnvelope(body));
   }
 
   private writeEnvelope(envelope: JsonObject): void {
     if (!this.child.stdin) throw new Error('Transport stdin is unavailable');
-    this.onEnvelope?.('outbound', envelope);
+    this.options.onEnvelope?.('outbound', envelope);
     this.child.stdin.write(`${JSON.stringify(envelope)}\n`);
   }
 
@@ -358,49 +273,37 @@ export class JsonRpcStdioTransport {
     } catch {
       return;
     }
-    if (!isRecord(parsed)) return;
-    this.onEnvelope?.('inbound', parsed);
+    const envelope = asRecord(parsed);
+    if (!envelope) return;
+    this.options.onEnvelope?.('inbound', envelope);
 
-    const hasMethod = typeof parsed.method === 'string';
-    const hasId = isNativeRequestId(parsed.id);
-
-    if (hasMethod && hasId) {
-      // Incoming server-initiated request
-      const params = isRecord(parsed.params) ? parsed.params : {};
-      this.onServerRequest?.(parsed.id as NativeRequestId, parsed.method as string, params);
+    const hasMethod = typeof envelope.method === 'string';
+    const hasId = isNativeRequestId(envelope.id);
+    if (hasMethod) {
+      const params = asRecord(envelope.params) ?? {};
+      if (hasId) this.options.onServerRequest?.(envelope.id as NativeRequestId, envelope.method as string, params);
+      else this.options.onNotification?.(envelope.method as string, params);
       return;
     }
+    if (!hasId) return;
 
-    if (hasMethod && !hasId) {
-      // Incoming notification
-      const params = isRecord(parsed.params) ? parsed.params : {};
-      this.onNotification?.(parsed.method as string, params);
-      return;
-    }
+    const pending = this.pending.get(requestKey(envelope.id as NativeRequestId));
+    if (!pending) return;
 
-    if (!hasMethod && hasId) {
-      // Response to one of our outgoing requests
-      const key = this.idKey(parsed.id as NativeRequestId);
-      const pending = this.pending.get(key);
-      if (!pending) return;
-
-      if (isRecord(parsed.error)) {
-        const code = typeof parsed.error.code === 'number' ? parsed.error.code : -32000;
-        const message = typeof parsed.error.message === 'string' ? parsed.error.message : 'Unknown RPC error';
-        pending.reject(new AdapterRpcError(pending.method, code, message, parsed.error.data));
-      } else {
-        // Invoke synchronous wire-order hook BEFORE resolving microtask promise so
-        // batched follow-up notifications see the bound response state immediately.
-        pending.onResultSync?.(parsed.result);
-        pending.resolve(parsed.result);
-      }
+    const err = asRecord(envelope.error);
+    if (err) {
+      const code = typeof err.code === 'number' ? err.code : -32000;
+      const message = typeof err.message === 'string' ? err.message : 'Unknown RPC error';
+      pending.reject(new AdapterRpcError(pending.method, code, message, err.data));
+    } else {
+      // Invoke synchronous wire-order hook BEFORE resolving microtask promise.
+      pending.onResultSync?.(envelope.result);
+      pending.resolve(envelope.result);
     }
   }
 
   private rejectAllPending(error: Error): void {
-    for (const pending of [...this.pending.values()]) {
-      pending.reject(error);
-    }
+    for (const pending of [...this.pending.values()]) pending.reject(error);
     this.pending.clear();
   }
 }

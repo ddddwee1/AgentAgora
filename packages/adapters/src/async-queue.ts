@@ -11,11 +11,8 @@ export class AsyncPushQueue<T> implements AsyncIterable<T> {
   push(item: T): void {
     if (this.ended) return;
     const waiter = this.waiters.shift();
-    if (waiter) {
-      waiter.resolve({ value: item, done: false });
-    } else {
-      this.items.push(item);
-    }
+    if (waiter) waiter.resolve({ value: item, done: false });
+    else this.items.push(item);
   }
 
   finish(): void {
@@ -30,9 +27,7 @@ export class AsyncPushQueue<T> implements AsyncIterable<T> {
     if (this.ended) return;
     this.ended = true;
     this.failure = error;
-    for (const waiter of this.waiters.splice(0)) {
-      waiter.reject(error);
-    }
+    for (const waiter of this.waiters.splice(0)) waiter.reject(error);
   }
 
   get isEnded(): boolean {
@@ -42,15 +37,9 @@ export class AsyncPushQueue<T> implements AsyncIterable<T> {
   [Symbol.asyncIterator](): AsyncIterator<T> {
     return {
       next: (): Promise<IteratorResult<T>> => {
-        if (this.items.length > 0) {
-          return Promise.resolve({ value: this.items.shift()!, done: false });
-        }
-        if (this.failure) {
-          return Promise.reject(this.failure);
-        }
-        if (this.ended) {
-          return Promise.resolve({ value: undefined as unknown as T, done: true });
-        }
+        if (this.items.length > 0) return Promise.resolve({ value: this.items.shift()!, done: false });
+        if (this.failure) return Promise.reject(this.failure);
+        if (this.ended) return Promise.resolve({ value: undefined as unknown as T, done: true });
         return new Promise<IteratorResult<T>>((resolve, reject) => {
           this.waiters.push({ resolve, reject });
         });

@@ -1,34 +1,30 @@
-import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import type {
   AgoraEvent,
   ApprovalDecision,
-  EffectiveSessionCapabilities,
   NativeApprovalRef,
   NativeRequestId,
   PermissionMode,
   TokenUsageBreakdown,
-  UsageSnapshot,
 } from '@agora/protocol';
-import { AsyncPushQueue } from '../async-queue.js';
 import {
   AdapterRpcError,
-  type AgentSessionProvider,
   type ApprovalDeliveryResult,
   type CancelTurnResult,
   type OpenSessionInput,
-  type OpenSessionResult,
-  SessionCloseTimeoutError,
-  SessionNotFoundError,
   type StartTurnInput,
   type SteerTurnResult,
 } from '../contract.js';
+import type { JsonObject, JsonRpcStdioTransport } from '../json-rpc-stdio.js';
+import { asNonEmptyString, asRecord, isNativeRequestId, requestKey, toErrorMessage } from '../protocol-utils.js';
 import {
-  evaluateIsolationCapabilities,
-  type VerifiedReadIsolation,
-  type VerifiedWriteIsolation,
-} from '../isolation.js';
-import { type JsonObject, JsonRpcStdioTransport, type SpawnFunction } from '../json-rpc-stdio.js';
+  type PendingApprovalBase,
+  type StdioActiveTurn,
+  type StdioAdapterBaseOptions,
+  StdioSessionProviderBase,
+  type StdioSessionState,
+  type StdioSpawnConfig,
+} from '../session-provider-base.js';
 import {
   type CodexItemTracker,
   type CodexTurnUsageState,
@@ -40,24 +36,11 @@ import {
   mapMcpServersToCodexConfig,
 } from './codex-event-mapper.js';
 
-export interface CodexAdapterOptions {
-  readonly command?: string;
-  readonly extraArgs?: readonly string[];
-  readonly clientName?: string;
-  readonly clientVersion?: string;
-  readonly requestTimeoutMs?: number;
-  readonly verifiedWriteIsolationOverride?: VerifiedWriteIsolation;
-  readonly verifiedReadIsolationOverride?: VerifiedReadIsolation;
-  readonly spawnFn?: SpawnFunction;
-  readonly onEnvelope?: (hostSessionId: string, direction: 'inbound' | 'outbound', envelope: JsonObject) => void;
-}
+export interface CodexAdapterOptions extends StdioAdapterBaseOptions {}
 
-interface PendingCodexRequest {
-  readonly id: NativeRequestId;
+interface PendingCodexRequest extends PendingApprovalBase {
   readonly method: string;
   readonly params: JsonObject;
-  readonly turnId: string;
-  responded: boolean;
   cancelledByHost?: boolean;
 }
 
@@ -65,463 +48,281 @@ type BufferedCodexInbound =
   | { readonly kind: 'notification'; readonly method: string; readonly params: JsonObject }
   | { readonly kind: 'server_request'; readonly id: NativeRequestId; readonly method: string; readonly params: JsonObject };
 
-interface ActiveCodexTurn {
-  readonly turnId: string;
+interface ActiveCodexTurn extends StdioActiveTurn {
   nativeTurnId?: string;
-  state: 'starting' | 'running' | 'cancelling' | 'ended';
   startedEmitted: boolean;
-  cancelRequested: boolean;
   pendingInterrupt: boolean;
   interruptSent: boolean;
   readonly pendingSteers: string[];
   readonly bufferedInbound: BufferedCodexInbound[];
   readonly usageState: CodexTurnUsageState;
   receivedCumulativeSnapshot: boolean;
-  readonly queue: AsyncPushQueue<AgoraEvent>;
   readonly tracker: CodexItemTracker;
-  accumulatedText: string;
   authoritativeFinalText?: string;
-  latestUsage?: UsageSnapshot;
-  cleanupAbort?: () => void;
 }
 
-interface CodexSessionState {
-  readonly hostSessionId: string;
-  readonly nativeSessionId: string;
-  readonly connectionInstanceId: string;
-  readonly connectionGeneration: number;
-  readonly cwd: string;
+interface CodexSessionState extends StdioSessionState<ActiveCodexTurn, PendingCodexRequest> {
   readonly permissionMode: PermissionMode;
   readonly writableRoots: readonly string[];
   readonly effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   readonly model?: string;
-  readonly capabilities: EffectiveSessionCapabilities;
-  readonly transport: JsonRpcStdioTransport;
-  readonly pendingRequests: Map<string, PendingCodexRequest>;
   readonly completedNativeTurnIds: Set<string>;
   lastTrustedCumulativeTotal?: TokenUsageBreakdown;
   baselineBrokenByGap: boolean;
-  closing: boolean;
-  reconciliationRequired: boolean;
-  activeTurn: ActiveCodexTurn | null;
 }
 
 const MAX_BUFFERED_EARLY_INBOUND = 256;
 
-function requestKey(id: NativeRequestId): string {
-  return `${typeof id}:${String(id)}`;
-}
+const CODEX_PERMISSION_POLICIES: Record<
+  PermissionMode,
+  { readonly sandbox: 'read-only' | 'workspace-write'; readonly approvalPolicy: 'untrusted' | 'on-request' | 'never' }
+> = {
+  plan: { sandbox: 'read-only', approvalPolicy: 'on-request' },
+  ask: { sandbox: 'workspace-write', approvalPolicy: 'untrusted' },
+  'auto-edit': { sandbox: 'workspace-write', approvalPolicy: 'on-request' },
+  yolo: { sandbox: 'workspace-write', approvalPolicy: 'never' },
+};
 
-function asRecord(value: unknown): JsonObject | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as JsonObject) : null;
-}
-
-function asString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
-
-function mapPermissionToCodexPolicy(mode: PermissionMode): {
-  sandbox: 'read-only' | 'workspace-write';
-  approvalPolicy: 'untrusted' | 'on-request' | 'never';
-} {
-  switch (mode) {
-    case 'plan':
-      return { sandbox: 'read-only', approvalPolicy: 'on-request' };
-    case 'ask':
-      return { sandbox: 'workspace-write', approvalPolicy: 'untrusted' };
-    case 'auto-edit':
-      return { sandbox: 'workspace-write', approvalPolicy: 'on-request' };
-    case 'yolo':
-      return { sandbox: 'workspace-write', approvalPolicy: 'never' };
-  }
-}
+const LEGACY_DECISION_MAP: Record<string, string> = {
+  accept: 'approved',
+  acceptForSession: 'approved_for_session',
+  decline: 'denied',
+  approved: 'approved',
+  approved_for_session: 'approved_for_session',
+  denied: 'denied',
+};
 
 function buildCodexSandboxPolicy(mode: PermissionMode, writableRoots: readonly string[]): JsonObject {
-  if (mode === 'plan') {
-    return { type: 'readOnly', networkAccess: false };
-  }
-  return {
-    type: 'workspaceWrite',
-    writableRoots: [...writableRoots],
-    networkAccess: false,
-    excludeSlashTmp: false,
-    excludeTmpdirEnvVar: false,
-  };
+  return mode === 'plan'
+    ? { type: 'readOnly', networkAccess: false }
+    : {
+        type: 'workspaceWrite',
+        writableRoots: [...writableRoots],
+        networkAccess: false,
+        excludeSlashTmp: false,
+        excludeTmpdirEnvVar: false,
+      };
 }
 
+function buildCodexDeclineResponse(method: string, cancelTurn: boolean): JsonObject | null {
+  switch (method) {
+    case 'item/commandExecution/requestApproval':
+    case 'item/fileChange/requestApproval':
+      return { decision: cancelTurn ? 'cancel' : 'decline' };
+    case 'execCommandApproval':
+    case 'applyPatchApproval':
+      return { decision: 'denied' };
+    case 'item/permissions/requestApproval':
+      return { permissions: {}, scope: 'turn' };
+    case 'item/tool/requestUserInput':
+      return { answers: {} };
+    case 'mcpServer/elicitation/request':
+      return { action: cancelTurn ? 'cancel' : 'decline', content: null, _meta: null };
+    default:
+      return null;
+  }
+}
+
+function buildCodexApprovalResponse(pending: PendingCodexRequest, decision: ApprovalDecision): JsonObject | null {
+  const isExplicit = typeof decision === 'object';
+  const optId = isExplicit
+    ? decision.optionId
+    : decision === 'allow_once'
+      ? 'accept'
+      : decision === 'allow_session'
+        ? 'acceptForSession'
+        : 'decline';
+
+  switch (pending.method) {
+    case 'item/commandExecution/requestApproval':
+    case 'item/fileChange/requestApproval':
+      return optId === 'accept' || optId === 'acceptForSession' || optId === 'decline' || optId === 'cancel'
+        ? { decision: optId }
+        : null;
+    case 'execCommandApproval':
+    case 'applyPatchApproval':
+      return LEGACY_DECISION_MAP[optId] ? { decision: LEGACY_DECISION_MAP[optId] } : null;
+    case 'item/permissions/requestApproval':
+      if (optId === 'decline') return { permissions: {}, scope: 'turn' };
+      if (optId === 'accept' || optId === 'acceptForSession') {
+        return {
+          permissions: asRecord(pending.params.permissions) ?? {},
+          scope: optId === 'acceptForSession' ? 'session' : 'turn',
+        };
+      }
+      return null;
+    case 'mcpServer/elicitation/request': {
+      const action = !isExplicit && decision === 'allow_session' ? 'accept' : optId;
+      if (action === 'accept') return { action: 'accept', content: {}, _meta: null };
+      return action === 'decline' || action === 'cancel' ? { action, content: null, _meta: null } : null;
+    }
+    default:
+      return isExplicit ? null : { decision: 'decline' };
+  }
+}
+
+const extractTurnId = (p: JsonObject) => asNonEmptyString(p.turnId) ?? asNonEmptyString(asRecord(p.turn)?.id);
+const extractThreadId = (p: JsonObject) => asNonEmptyString(p.threadId) ?? asNonEmptyString(asRecord(p.turn)?.threadId);
+
 /**
- * CodexAppServerAdapter — Phase 1 per-session isolated `codex app-server --listen stdio://` adapter.
- * Implements per-hostSessionId open/close serialization, lossless NativeRequestId + cross-process
- * connectionInstanceId correlation, synchronous native turn binding & unified inbound buffering
- * (both notifications and server requests), accurate multi-step turnUsage deltas, pre-ack cancel safety,
- * queued steer flushing, race-safe terminal outcome preservation, and close-after-exit guarantees.
+ * CodexAppServerAdapter — per-session isolated `codex app-server --listen stdio://` adapter.
+ * Implements synchronous native turn binding, unified inbound buffering, multi-step turnUsage
+ * deltas, pre-ack cancel safety, queued steer flushing, and race-safe outcome preservation.
  */
-export class CodexAppServerAdapter implements AgentSessionProvider {
+export class CodexAppServerAdapter extends StdioSessionProviderBase<
+  CodexAdapterOptions,
+  CodexSessionState,
+  ActiveCodexTurn,
+  PendingCodexRequest
+> {
   readonly kind = 'codex-app-server' as const;
-  private readonly options: CodexAdapterOptions;
-  private readonly sessions = new Map<string, CodexSessionState>();
-  private readonly pendingShutdowns = new Map<
-    string,
-    { readonly connectionInstanceId: string; readonly transport: JsonRpcStdioTransport }
-  >();
-  private readonly sessionOpChains = new Map<string, Promise<void>>();
-  private nextConnectionGeneration = 1;
+  protected readonly processExitCode = 'CODEX_PROCESS_EXITED';
+  protected readonly processDisplayName = 'Codex app-server';
+  protected override readonly includeUsageOnProcessExit = true;
 
   constructor(options: CodexAdapterOptions = {}) {
-    this.options = options;
+    super(options);
   }
 
-  openSession(input: OpenSessionInput, signal?: AbortSignal): Promise<OpenSessionResult> {
-    return this.runSessionOp(input.hostSessionId, () => this.openSessionUnlocked(input, signal));
-  }
-
-  closeSession(hostSessionId: string): Promise<void> {
-    return this.runSessionOp(hostSessionId, () => this.closeSessionUnlocked(hostSessionId));
-  }
-
-  private runSessionOp<T>(hostSessionId: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.sessionOpChains.get(hostSessionId) ?? Promise.resolve();
-    const next = prev.catch(() => {}).then(fn);
-    const tail = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.sessionOpChains.set(hostSessionId, tail);
-    void tail.finally(() => {
-      if (this.sessionOpChains.get(hostSessionId) === tail) {
-        this.sessionOpChains.delete(hostSessionId);
-      }
-    });
-    return next;
-  }
-
-  private async openSessionUnlocked(input: OpenSessionInput, signal?: AbortSignal): Promise<OpenSessionResult> {
-    const pendingShutdown = this.pendingShutdowns.get(input.hostSessionId);
-    if (pendingShutdown) {
-      if (pendingShutdown.transport.exitConfirmed) {
-        this.pendingShutdowns.delete(input.hostSessionId);
-      } else {
-        throw new SessionCloseTimeoutError(input.hostSessionId, pendingShutdown.connectionInstanceId);
-      }
-    }
-
-    if (this.sessions.has(input.hostSessionId)) {
-      await this.closeSessionUnlocked(input.hostSessionId);
-    }
-
-    const connectionGeneration =
-      input.connectionGeneration !== undefined ? input.connectionGeneration : this.nextConnectionGeneration++;
-    this.nextConnectionGeneration = Math.max(this.nextConnectionGeneration, connectionGeneration + 1);
-    const connectionInstanceId = randomUUID();
-
-    const cwd = resolve(input.cwd);
-    const writableRoots =
-      input.principal.fileScope.writableRoots.length > 0
-        ? input.principal.fileScope.writableRoots.map((r) => resolve(r))
-        : [cwd];
-
-    const args = ['app-server', '--listen', 'stdio://', ...(this.options.extraArgs ?? [])];
-    let sessionRef: CodexSessionState | null = null;
-
-    const transport = new JsonRpcStdioTransport({
+  protected override buildSpawnConfig(): StdioSpawnConfig {
+    return {
       command: this.options.command ?? 'codex',
-      args,
-      cwd,
+      args: ['app-server', '--listen', 'stdio://', ...(this.options.extraArgs ?? [])],
       includeJsonRpcVersionField: false,
-      idStyle: 'number',
-      defaultRequestTimeoutMs: this.options.requestTimeoutMs ?? 120_000,
-      spawnFn: this.options.spawnFn,
-      onEnvelope: (direction, envelope) => this.options.onEnvelope?.(input.hostSessionId, direction, envelope),
-      onNotification: (method, params) => {
-        if (sessionRef) this.handleNotification(sessionRef, method, params);
-      },
-      onServerRequest: (id, method, params) => {
-        if (sessionRef) this.handleServerRequest(sessionRef, id, method, params);
-      },
-      onExit: ({ code, signal: exitSignal, stderrTail }) => {
-        if (sessionRef) this.handleTransportExit(sessionRef, code, exitSignal, stderrTail);
-      },
-    });
+    };
+  }
 
-    try {
-      const initRaw = await transport.request<JsonObject>(
-        'initialize',
-        {
-          clientInfo: {
-            name: this.options.clientName ?? 'agent-agora',
-            version: this.options.clientVersion ?? '0.1.0',
-          },
-        },
-        { signal },
-      );
-      transport.notify('initialized', {});
+  protected override async initializeSession(
+    input: OpenSessionInput,
+    cwd: string,
+    transport: JsonRpcStdioTransport,
+    signal?: AbortSignal,
+  ) {
+    const initRaw = await transport.request<JsonObject>('initialize', { clientInfo: this.clientInfo() }, { signal });
+    transport.notify('initialized', {});
 
-      const engineVersion = extractCodexVersionFromUserAgent(asRecord(initRaw)?.userAgent);
-      const capabilities = evaluateIsolationCapabilities({
-        engineKind: this.kind,
-        engineVersion,
-        cwd,
-        requestedIsolationMode: input.requestedIsolationMode,
-        fileScope: input.principal.fileScope,
-        sandboxRequested: true,
-        ...(this.options.verifiedWriteIsolationOverride !== undefined
-          ? { verifiedWriteIsolation: this.options.verifiedWriteIsolationOverride }
-          : {}),
-        ...(this.options.verifiedReadIsolationOverride !== undefined
-          ? { verifiedReadIsolation: this.options.verifiedReadIsolationOverride }
-          : {}),
-        steer: true,
-        interactiveApproval: true,
-      });
-
-      const { sandbox, approvalPolicy } = mapPermissionToCodexPolicy(input.permissionMode);
-      const mcpConfig = mapMcpServersToCodexConfig(input.mcpServers);
-      const commonThreadParams: JsonObject = {
+    const capabilities = this.evaluateStdioIsolation(
+      input,
+      cwd,
+      extractCodexVersionFromUserAgent(asRecord(initRaw)?.userAgent),
+    );
+    const { sandbox, approvalPolicy } = CODEX_PERMISSION_POLICIES[input.permissionMode];
+    const mcpConfig = mapMcpServersToCodexConfig(input.mcpServers);
+    const threadMethod = input.resumeNativeSessionId ? 'thread/resume' : 'thread/start';
+    const threadResp = await transport.request<JsonObject>(
+      threadMethod,
+      {
         cwd,
         sandbox,
         approvalPolicy,
         developerInstructions: input.systemPrompt,
         ...(input.model ? { model: input.model } : {}),
         ...(mcpConfig ? { config: mcpConfig } : {}),
-      };
+        ...(input.resumeNativeSessionId ? { threadId: input.resumeNativeSessionId } : {}),
+      },
+      { signal },
+    );
 
-      const verifyModel = (response: JsonObject) => {
-        if (input.model && typeof response.model === 'string' && response.model !== input.model) {
-          throw new Error('Model unavailable. Requested ' + input.model + ', engine returned ' + response.model);
-        }
-      };
-      let nativeSessionId: string;
-      let resumed = false;
+    if (input.model && typeof threadResp.model === 'string' && threadResp.model !== input.model) {
+      throw new Error(`Model unavailable. Requested ${input.model}, engine returned ${threadResp.model}`);
+    }
+    const returnedId = asNonEmptyString(asRecord(asRecord(threadResp)?.thread)?.id);
+    if (!returnedId) throw new Error(`Codex ${threadMethod} response did not return thread.id`);
 
-      if (input.resumeNativeSessionId) {
-        const resumeResp = await transport.request<JsonObject>(
-          'thread/resume',
-          {
-            ...commonThreadParams,
-            threadId: input.resumeNativeSessionId,
-          },
-          { signal },
-        );
-        verifyModel(resumeResp);
-        const thread = asRecord(asRecord(resumeResp)?.thread);
-        const returnedId = typeof thread?.id === 'string' ? thread.id : '';
-        if (!returnedId) {
-          throw new Error('Codex thread/resume response did not return thread.id');
-        }
-        nativeSessionId = returnedId;
-        resumed = returnedId === input.resumeNativeSessionId;
-      } else {
-        const startResp = await transport.request<JsonObject>('thread/start', commonThreadParams, { signal });
-        verifyModel(startResp);
-        const thread = asRecord(asRecord(startResp)?.thread);
-        const returnedId = typeof thread?.id === 'string' ? thread.id : '';
-        if (!returnedId) {
-          throw new Error('Codex thread/start response did not return thread.id');
-        }
-        nativeSessionId = returnedId;
-        resumed = false;
-      }
+    const writableRoots =
+      input.principal.fileScope.writableRoots.length > 0
+        ? input.principal.fileScope.writableRoots.map((r) => resolve(r))
+        : [cwd];
 
-      const session: CodexSessionState = {
-        hostSessionId: input.hostSessionId,
-        nativeSessionId,
-        connectionInstanceId,
-        connectionGeneration,
-        cwd,
+    return {
+      resumed: Boolean(input.resumeNativeSessionId && returnedId === input.resumeNativeSessionId),
+      session: {
+        nativeSessionId: returnedId,
+        capabilities,
         permissionMode: input.permissionMode,
         writableRoots,
         ...(input.effort ? { effort: input.effort } : {}),
         ...(input.model ? { model: input.model } : {}),
-        capabilities,
-        transport,
-        pendingRequests: new Map(),
-        completedNativeTurnIds: new Set(),
+        completedNativeTurnIds: new Set<string>(),
         baselineBrokenByGap: false,
-        closing: false,
         reconciliationRequired: false,
-        activeTurn: null,
-      };
-      sessionRef = session;
-      this.sessions.set(input.hostSessionId, session);
-
-      return {
-        nativeSessionId,
-        connectionInstanceId,
-        connectionGeneration,
-        resumed,
-        capabilities,
-      };
-    } catch (error) {
-      const exited = await transport.close();
-      if (!exited) {
-        this.registerPendingShutdown(input.hostSessionId, connectionInstanceId, transport);
-      }
-      throw error;
-    }
+      },
+    };
   }
 
   startTurn(hostSessionId: string, input: StartTurnInput, signal?: AbortSignal): AsyncIterable<AgoraEvent> {
-    const session = this.sessions.get(hostSessionId);
-    if (!session) {
-      throw new SessionNotFoundError(hostSessionId);
-    }
-    if (session.closing) {
-      throw new Error(`Session ${hostSessionId} is closing`);
-    }
-    if (session.reconciliationRequired) {
-      throw new Error(
-        `Session ${hostSessionId} has an unknown prior turn outcome and requires reconciliation / closeSession before reuse`,
-      );
-    }
-    if (session.activeTurn && session.activeTurn.state !== 'ended') {
-      throw new Error(`Session ${hostSessionId} already has an active turn (${session.activeTurn.turnId})`);
-    }
-
-    const queue = new AsyncPushQueue<AgoraEvent>();
-
-    // Separate pre-send abort from post-send cancellation so we never write turn/start when already aborted.
-    if (signal?.aborted) {
-      queue.push({
-        type: 'turn.cancelled',
-        hostSessionId,
-        turnId: input.turnId,
-        reason: 'aborted_before_start',
-        nativeStatus: 'not_started',
-        cancelRequested: true,
-        timestamp: Date.now(),
-      });
-      queue.finish();
-      return queue;
-    }
-
-    const activeTurn: ActiveCodexTurn = {
-      turnId: input.turnId,
-      state: 'starting',
-      startedEmitted: false,
-      cancelRequested: false,
-      pendingInterrupt: false,
-      interruptSent: false,
-      pendingSteers: [],
-      bufferedInbound: [],
-      usageState: {
-        ...(session.lastTrustedCumulativeTotal ? { baselineTotal: session.lastTrustedCumulativeTotal } : {}),
-        ...(session.baselineBrokenByGap ? { baselineBrokenByGap: true } : {}),
-      },
-      receivedCumulativeSnapshot: false,
-      queue,
-      tracker: createCodexItemTracker(),
-      accumulatedText: '',
-    };
-    session.activeTurn = activeTurn;
-
-    const onAbort = () => {
-      void this.cancelTurn(hostSessionId, input.turnId);
-    };
-    if (signal) {
-      signal.addEventListener('abort', onAbort, { once: true });
-      activeTurn.cleanupAbort = () => signal.removeEventListener('abort', onAbort);
-    }
-
-    const { approvalPolicy } = mapPermissionToCodexPolicy(session.permissionMode);
-    const sandboxPolicy = buildCodexSandboxPolicy(session.permissionMode, session.writableRoots);
-
-    // IMPORTANT: Do NOT pass `signal` to transport.request('turn/start')!
-    // Once turn/start is written to stdin, we MUST preserve the pending RPC entry so a delayed
-    // ack still binds nativeTurnId and triggers turn/interrupt instead of being silently dropped.
-    void session.transport
-      .request<JsonObject>(
-        'turn/start',
-        {
-          threadId: session.nativeSessionId,
-          input: [{ type: 'text', text: input.prompt }],
-          cwd: session.cwd,
-          approvalPolicy,
-          sandboxPolicy,
-          ...(session.model ? { model: session.model } : {}),
-          ...(session.effort ? { effort: session.effort } : {}),
+    return this.runTurn(
+      hostSessionId,
+      input,
+      signal,
+      (session, base) => ({
+        ...base,
+        state: 'starting',
+        startedEmitted: false,
+        pendingInterrupt: false,
+        interruptSent: false,
+        pendingSteers: [],
+        bufferedInbound: [],
+        usageState: {
+          ...(session.lastTrustedCumulativeTotal ? { baselineTotal: session.lastTrustedCumulativeTotal } : {}),
+          ...(session.baselineBrokenByGap ? { baselineBrokenByGap: true } : {}),
         },
-        {
-          onResultSync: (resp) => {
-            this.handleTurnStartAck(session, activeTurn, resp);
-          },
-        },
-      )
-      .then((resp) => {
-        // Idempotent safeguard in case transport resolved without invoking sync hook.
-        this.handleTurnStartAck(session, activeTurn, resp);
-      })
-      .catch((error) => {
-        if (session.activeTurn !== activeTurn || activeTurn.state === 'ended') return;
-        this.declineBufferedServerRequests(session, activeTurn);
-        this.finalizeTurnUsageBaseline(session, activeTurn);
-        activeTurn.cleanupAbort?.();
-        activeTurn.state = 'ended';
-
-        if (error instanceof AdapterRpcError) {
-          queue.push({
-            type: 'turn.failed',
-            hostSessionId,
-            turnId: input.turnId,
-            code: 'CODEX_TURN_START_REJECTED',
-            message: error.message,
-            retriable: false,
-            nativeStatus: 'rejected',
-            ...(activeTurn.cancelRequested ? { cancelRequested: true } : {}),
-            timestamp: Date.now(),
-          });
-          queue.finish();
-          return;
-        }
-
-        // Transport closed or timed out AFTER turn/start was written without native confirmation:
-        // block session reuse and flag executionOutcomeUnknown for Rev 2.3 §4.3 reconciliation.
-        session.reconciliationRequired = true;
-        queue.push({
-          type: 'turn.failed',
-          hostSessionId,
-          turnId: input.turnId,
-          code: 'CODEX_TURN_START_OUTCOME_UNKNOWN',
-          message: error instanceof Error ? error.message : String(error),
-          retriable: false,
-          nativeStatus: 'unknown',
-          executionOutcomeUnknown: true,
-          ...(activeTurn.cancelRequested ? { cancelRequested: true } : {}),
-          timestamp: Date.now(),
-        });
-        queue.finish();
-      });
-
-    return {
-      [Symbol.asyncIterator]: () => {
-        const inner = queue[Symbol.asyncIterator]();
-        return {
-          async next() {
-            const res = await inner.next();
-            if (res.done) activeTurn.cleanupAbort?.();
-            return res;
-          },
+        receivedCumulativeSnapshot: false,
+        tracker: createCodexItemTracker(),
+        accumulatedText: '',
+      }),
+      (session, activeTurn) => {
+        const { approvalPolicy } = CODEX_PERMISSION_POLICIES[session.permissionMode];
+        const onAck = (resp: JsonObject) => {
+          if (session.activeTurn === activeTurn && !activeTurn.queue.isEnded) {
+            this.bindNativeTurn(session, activeTurn, asNonEmptyString(asRecord(asRecord(resp)?.turn)?.id));
+          }
         };
+        // IMPORTANT: Do NOT pass `signal` to turn/start so a delayed ack still binds nativeTurnId for turn/interrupt.
+        void session.transport
+          .request<JsonObject>(
+            'turn/start',
+            {
+              threadId: session.nativeSessionId,
+              input: [{ type: 'text', text: input.prompt }],
+              cwd: session.cwd,
+              approvalPolicy,
+              sandboxPolicy: buildCodexSandboxPolicy(session.permissionMode, session.writableRoots),
+              ...(session.model ? { model: session.model } : {}),
+              ...(session.effort ? { effort: session.effort } : {}),
+            },
+            { onResultSync: onAck },
+          )
+          .then(onAck)
+          .catch((error) => {
+            if (session.activeTurn !== activeTurn || activeTurn.queue.isEnded) return;
+            this.declineBufferedServerRequests(session, activeTurn);
+            this.finalizeTurnUsageBaseline(session, activeTurn);
+            const isRpc = error instanceof AdapterRpcError;
+            if (!isRpc) session.reconciliationRequired = true;
+            this.finishWith(hostSessionId, activeTurn, 'turn.failed', {
+              code: isRpc ? 'CODEX_TURN_START_REJECTED' : 'CODEX_TURN_START_OUTCOME_UNKNOWN',
+              message: toErrorMessage(error),
+              retriable: false,
+              nativeStatus: isRpc ? 'rejected' : 'unknown',
+              ...(isRpc ? {} : { executionOutcomeUnknown: true }),
+              ...(activeTurn.cancelRequested ? { cancelRequested: true } : {}),
+            });
+          });
       },
-    };
+    );
   }
 
   async steerTurn(hostSessionId: string, turnId: string, text: string): Promise<SteerTurnResult> {
-    const session = this.sessions.get(hostSessionId);
-    if (!session) throw new SessionNotFoundError(hostSessionId);
+    const session = this.requireSession(hostSessionId);
     const active = session.activeTurn;
-    if (!active || active.turnId !== turnId || active.state === 'ended' || active.state === 'cancelling') {
-      return 'stale';
-    }
+    if (!active || active.turnId !== turnId || active.state === 'ended' || active.state === 'cancelling') return 'stale';
     if (active.state === 'starting' || !active.nativeTurnId) {
       active.pendingSteers.push(text);
       return 'queued';
     }
     try {
-      await session.transport.request('turn/steer', {
-        threadId: session.nativeSessionId,
-        expectedTurnId: active.nativeTurnId,
-        input: [{ type: 'text', text }],
-      });
+      await this.sendSteerRequest(session, active.nativeTurnId, text);
       return 'accepted';
     } catch {
       return 'rejected';
@@ -529,62 +330,25 @@ export class CodexAppServerAdapter implements AgentSessionProvider {
   }
 
   async cancelTurn(hostSessionId: string, turnId: string): Promise<CancelTurnResult> {
-    const session = this.sessions.get(hostSessionId);
-    if (!session) throw new SessionNotFoundError(hostSessionId);
-    const active = session.activeTurn;
-    if (!active || active.turnId !== turnId || active.state === 'ended') {
-      return 'already_ended';
-    }
-    if (active.state === 'cancelling') {
-      return 'cancelling';
-    }
-    active.state = 'cancelling';
-    active.cancelRequested = true;
+    const cancel = this.beginCancelTurn(hostSessionId, turnId);
+    if (!cancel) return 'already_ended';
+    if (cancel.alreadyCancelling) return 'cancelling';
+    const { session, active } = cancel;
+
     active.pendingSteers.length = 0;
-
-    // Decline any pre-bind buffered server requests cleanly.
     this.declineBufferedServerRequests(session, active);
-
-    // Fail-closed decline any open approval requests so the turn can unwind cleanly.
-    // Keep the entry marked `cancelledByHost` so a follow-up `serverRequest/resolved`
-    // is still correlated to this turn and reported as `closed_unknown` (Rev 2.3 P0-4).
-    for (const pending of session.pendingRequests.values()) {
-      if (pending.turnId === turnId && !pending.responded) {
-        pending.responded = true;
+    // Keep entries marked `cancelledByHost` so follow-up `serverRequest/resolved` reports `closed_unknown` (Rev 2.3 P0-4).
+    this.declinePendingApprovals(
+      session,
+      (pending) => {
         pending.cancelledByHost = true;
-        try {
-          this.sendDeclineForPending(session, pending, true);
-        } catch {
-          // ignore if transport already closed
-        }
-        active.queue.push({
-          type: 'approval.resolved',
-          hostSessionId,
-          turnId,
-          ref: this.makeApprovalRef(session, turnId, pending.id),
-          deliveryState: 'sent_unconfirmed',
-          reason: 'turn_cancelled',
-          timestamp: Date.now(),
-        });
-      }
-    }
+        this.declineMethod(session, pending.id, pending.method, true);
+      },
+      { turn: active, reason: 'turn_cancelled' },
+    );
 
-    if (active.nativeTurnId) {
-      if (!active.interruptSent) {
-        active.interruptSent = true;
-        try {
-          await session.transport.request('turn/interrupt', {
-            threadId: session.nativeSessionId,
-            turnId: active.nativeTurnId,
-          });
-        } catch {
-          // Terminal completion or process exit will finalize the cancelling turn.
-        }
-      }
-    } else {
-      active.pendingInterrupt = true;
-    }
-
+    if (active.nativeTurnId) await this.sendInterruptIfNeeded(session, active);
+    else active.pendingInterrupt = true;
     return 'cancelling';
   }
 
@@ -593,37 +357,10 @@ export class CodexAppServerAdapter implements AgentSessionProvider {
     ref: NativeApprovalRef,
     decision: ApprovalDecision,
   ): Promise<ApprovalDeliveryResult> {
-    const session = this.sessions.get(hostSessionId);
-    if (!session) throw new SessionNotFoundError(hostSessionId);
-    if (
-      ref.connectionInstanceId !== session.connectionInstanceId ||
-      ref.connectionGeneration !== session.connectionGeneration
-    ) {
-      return 'stale';
-    }
-    const active = session.activeTurn;
-    if (!active || active.state === 'ended' || active.turnId !== ref.turnId) {
-      return 'stale';
-    }
-    const key = requestKey(ref.nativeRequestId);
-    const pending = session.pendingRequests.get(key);
-    if (!pending || pending.responded || pending.turnId !== ref.turnId) {
-      return 'stale';
-    }
-
-    const result = this.buildCodexApprovalResponse(pending, decision);
-    if (!result) {
-      return 'unmatched_option';
-    }
-
-    pending.responded = true;
-    try {
-      session.transport.respondResult(pending.id, result);
-      return 'sent_unconfirmed';
-    } catch {
-      session.pendingRequests.delete(key);
-      return 'stale';
-    }
+    const found = this.lookupPendingApproval(hostSessionId, ref);
+    if (!found) return 'stale';
+    const result = buildCodexApprovalResponse(found.pending, decision);
+    return result ? this.respondPendingApproval(found.session, found.key, found.pending, result) : 'unmatched_option';
   }
 
   async respondUserInput(
@@ -631,289 +368,115 @@ export class CodexAppServerAdapter implements AgentSessionProvider {
     ref: NativeApprovalRef,
     answers: Record<string, string[]>,
   ): Promise<ApprovalDeliveryResult> {
-    const session = this.sessions.get(hostSessionId);
-    if (!session) throw new SessionNotFoundError(hostSessionId);
-    if (
-      ref.connectionInstanceId !== session.connectionInstanceId ||
-      ref.connectionGeneration !== session.connectionGeneration
-    ) {
-      return 'stale';
-    }
-    const active = session.activeTurn;
-    if (!active || active.state === 'ended' || active.turnId !== ref.turnId) {
-      return 'stale';
-    }
-    const key = requestKey(ref.nativeRequestId);
-    const pending = session.pendingRequests.get(key);
-    if (!pending || pending.responded || pending.turnId !== ref.turnId || pending.method !== 'item/tool/requestUserInput') {
-      return 'stale';
-    }
-
-    pending.responded = true;
+    const found = this.lookupPendingApproval(hostSessionId, ref);
+    if (!found || found.pending.method !== 'item/tool/requestUserInput') return 'stale';
     const formatted: JsonObject = {};
-    for (const [questionId, values] of Object.entries(answers)) {
-      formatted[questionId] = { answers: [...values] };
-    }
-    try {
-      session.transport.respondResult(pending.id, { answers: formatted });
-      return 'sent_unconfirmed';
-    } catch {
-      session.pendingRequests.delete(key);
-      return 'stale';
-    }
+    for (const [qId, vals] of Object.entries(answers)) formatted[qId] = { answers: [...vals] };
+    return this.respondPendingApproval(found.session, found.key, found.pending, { answers: formatted });
   }
 
-  private async closeSessionUnlocked(hostSessionId: string): Promise<void> {
-    const pendingShutdown = this.pendingShutdowns.get(hostSessionId);
-    if (pendingShutdown) {
-      if (pendingShutdown.transport.exitConfirmed) {
-        this.pendingShutdowns.delete(hostSessionId);
-      } else {
-        const exited = await pendingShutdown.transport.close();
-        if (!exited) {
-          throw new SessionCloseTimeoutError(hostSessionId, pendingShutdown.connectionInstanceId);
-        }
-        if (this.pendingShutdowns.get(hostSessionId)?.connectionInstanceId === pendingShutdown.connectionInstanceId) {
-          this.pendingShutdowns.delete(hostSessionId);
-        }
-      }
-    }
-
-    const session = this.sessions.get(hostSessionId);
-    if (!session) return;
-    session.closing = true;
-    this.sessions.delete(hostSessionId);
-
-    if (session.activeTurn) {
-      this.declineBufferedServerRequests(session, session.activeTurn);
-    }
-
-    for (const pending of session.pendingRequests.values()) {
-      if (!pending.responded) {
-        pending.responded = true;
-        try {
-          this.sendDeclineForPending(session, pending, true);
-        } catch {
-          // ignore if transport already closed
-        }
-      }
-    }
-    session.pendingRequests.clear();
-
-    // IMPORTANT: Wait for confirmed OS subprocess exit BEFORE emitting turn.cancelled or allowing reopen.
-    // If close times out while the child is still alive, keep the turn open until real exit arrives,
-    // record a pendingShutdown guard to block overlapping openSession, and reject with SessionCloseTimeoutError.
-    const exited = await session.transport.close();
-    if (!exited) {
-      this.registerPendingShutdown(hostSessionId, session.connectionInstanceId, session.transport);
-      throw new SessionCloseTimeoutError(hostSessionId, session.connectionInstanceId);
-    }
-
-    const active = session.activeTurn;
-    if (active && active.state !== 'ended') {
-      active.cleanupAbort?.();
-      active.state = 'ended';
-      active.queue.push({
-        type: 'turn.cancelled',
-        hostSessionId,
-        turnId: active.turnId,
-        reason: 'session_closed',
-        nativeStatus: 'process_terminated',
-        cancelRequested: true,
-        executionOutcomeUnknown: true,
-        ...(active.latestUsage ? { usage: active.latestUsage } : {}),
-        timestamp: Date.now(),
-      });
-      active.queue.finish();
-    }
+  protected override beforeCloseTransport(session: CodexSessionState): void {
+    if (session.activeTurn) this.declineBufferedServerRequests(session, session.activeTurn);
+    this.declinePendingApprovals(session, (pending) => this.declineMethod(session, pending.id, pending.method, true));
   }
 
-  private registerPendingShutdown(
-    hostSessionId: string,
-    connectionInstanceId: string,
-    transport: JsonRpcStdioTransport,
-  ): void {
-    this.pendingShutdowns.set(hostSessionId, { connectionInstanceId, transport });
-    void transport.waitForExit().finally(() => {
-      if (this.pendingShutdowns.get(hostSessionId)?.connectionInstanceId === connectionInstanceId) {
-        this.pendingShutdowns.delete(hostSessionId);
-      }
+  protected override onBeforeTransportExit(_session: CodexSessionState, active: ActiveCodexTurn): void {
+    active.bufferedInbound.length = 0;
+  }
+
+  private sendSteerRequest(session: CodexSessionState, nativeTurnId: string, text: string): Promise<unknown> {
+    return session.transport.request('turn/steer', {
+      threadId: session.nativeSessionId,
+      expectedTurnId: nativeTurnId,
+      input: [{ type: 'text', text }],
     });
   }
 
-  private finalizeTurnUsageBaseline(session: CodexSessionState, active: ActiveCodexTurn): void {
-    if (active.receivedCumulativeSnapshot) {
-      session.baselineBrokenByGap = false;
-    } else {
-      session.lastTrustedCumulativeTotal = undefined;
-      session.baselineBrokenByGap = true;
+  private async sendInterruptIfNeeded(session: CodexSessionState, active: ActiveCodexTurn): Promise<void> {
+    if (!active.nativeTurnId || active.interruptSent) return;
+    active.interruptSent = true;
+    try {
+      await session.transport.request('turn/interrupt', {
+        threadId: session.nativeSessionId,
+        turnId: active.nativeTurnId,
+      });
+    } catch {
+      // Terminal completion or process exit will finalize the cancelling turn.
     }
+  }
+
+  private finalizeTurnUsageBaseline(session: CodexSessionState, active: ActiveCodexTurn): void {
+    session.baselineBrokenByGap = !active.receivedCumulativeSnapshot;
+    if (!active.receivedCumulativeSnapshot) session.lastTrustedCumulativeTotal = undefined;
   }
 
   private declineBufferedServerRequests(session: CodexSessionState, activeTurn: ActiveCodexTurn): void {
-    const remaining = activeTurn.bufferedInbound.splice(0, activeTurn.bufferedInbound.length);
-    for (const item of remaining) {
-      if (item.kind === 'server_request') {
-        try {
-          this.sendDeclineForMethod(session, item.id, item.method, true);
-        } catch {
-          // ignore if transport already closed
-        }
-      }
+    for (const item of activeTurn.bufferedInbound.splice(0)) {
+      if (item.kind === 'server_request') this.declineMethod(session, item.id, item.method, true, true);
     }
-  }
-
-  private makeApprovalRef(session: CodexSessionState, turnId: string, id: NativeRequestId): NativeApprovalRef {
-    return {
-      connectionInstanceId: session.connectionInstanceId,
-      connectionGeneration: session.connectionGeneration,
-      turnId,
-      nativeRequestId: id,
-    };
-  }
-
-  private handleTurnStartAck(session: CodexSessionState, activeTurn: ActiveCodexTurn, resp: JsonObject): void {
-    if (session.activeTurn !== activeTurn || activeTurn.state === 'ended') return;
-    const turn = asRecord(asRecord(resp)?.turn);
-    const nativeTurnId = asString(turn?.id);
-    this.bindNativeTurn(session, activeTurn, nativeTurnId);
   }
 
   private bindNativeTurn(session: CodexSessionState, activeTurn: ActiveCodexTurn, nativeTurnId?: string): void {
-    if (session.activeTurn !== activeTurn || activeTurn.state === 'ended') return;
-
-    if (nativeTurnId && !activeTurn.nativeTurnId) {
-      activeTurn.nativeTurnId = nativeTurnId;
-    }
+    if (session.activeTurn !== activeTurn || activeTurn.queue.isEnded) return;
+    if (nativeTurnId && !activeTurn.nativeTurnId) activeTurn.nativeTurnId = nativeTurnId;
 
     if (!activeTurn.startedEmitted) {
       activeTurn.startedEmitted = true;
-      if (activeTurn.state === 'starting') {
-        activeTurn.state = 'running';
-      }
-      activeTurn.queue.push({
-        type: 'turn.started',
-        hostSessionId: session.hostSessionId,
-        turnId: activeTurn.turnId,
-        ...(activeTurn.nativeTurnId ? { nativeTurnOrRpcId: activeTurn.nativeTurnId } : {}),
-        timestamp: Date.now(),
-      });
+      if (activeTurn.state === 'starting') activeTurn.state = 'running';
+      this.emitTurnStarted(session.hostSessionId, activeTurn, activeTurn.nativeTurnId);
     }
 
-    // Flush any early notifications AND server requests in exact arrival order AFTER turn.started.
+    // Flush early notifications & server requests in exact arrival order AFTER turn.started.
     if (activeTurn.nativeTurnId && activeTurn.bufferedInbound.length > 0) {
-      const buffered = activeTurn.bufferedInbound.splice(0, activeTurn.bufferedInbound.length);
-      for (const item of buffered) {
-        if (this.isTurnEnded(activeTurn)) {
-          if (item.kind === 'server_request') {
-            try {
-              this.sendDeclineForMethod(session, item.id, item.method, true);
-            } catch {
-              // ignore
-            }
-          }
+      for (const item of activeTurn.bufferedInbound.splice(0)) {
+        if (activeTurn.queue.isEnded) {
+          if (item.kind === 'server_request') this.declineMethod(session, item.id, item.method, true, true);
           continue;
         }
-        if (item.kind === 'notification') {
-          this.processBoundNotification(session, activeTurn, item.method, item.params);
-        } else {
-          this.processBoundServerRequest(session, activeTurn, item.id, item.method, item.params);
-        }
+        if (item.kind === 'notification') this.processBoundNotification(session, activeTurn, item.method, item.params);
+        else this.processBoundServerRequest(session, activeTurn, item.id, item.method, item.params);
       }
     }
 
-    if (this.isTurnEnded(activeTurn)) return;
-
-    // Trigger deferred interrupt once nativeTurnId is known.
+    if (activeTurn.queue.isEnded || !activeTurn.nativeTurnId) return;
     if (activeTurn.pendingInterrupt || activeTurn.cancelRequested) {
       activeTurn.pendingSteers.length = 0;
-      if (activeTurn.nativeTurnId && !activeTurn.interruptSent) {
-        activeTurn.interruptSent = true;
-        activeTurn.state = 'cancelling';
-        void session.transport
-          .request('turn/interrupt', {
-            threadId: session.nativeSessionId,
-            turnId: activeTurn.nativeTurnId,
-          })
-          .catch(() => {});
-      }
+      activeTurn.state = 'cancelling';
+      void this.sendInterruptIfNeeded(session, activeTurn);
       return;
     }
-
-    // Flush queued steers in FIFO order once nativeTurnId is known.
-    if (activeTurn.nativeTurnId && activeTurn.pendingSteers.length > 0) {
-      const steers = activeTurn.pendingSteers.splice(0, activeTurn.pendingSteers.length);
-      for (const text of steers) {
-        void session.transport
-          .request('turn/steer', {
-            threadId: session.nativeSessionId,
-            expectedTurnId: activeTurn.nativeTurnId,
-            input: [{ type: 'text', text }],
-          })
-          .catch(() => {});
-      }
+    for (const text of activeTurn.pendingSteers.splice(0)) {
+      void this.sendSteerRequest(session, activeTurn.nativeTurnId, text).catch(() => {});
     }
   }
 
-  private isTurnEnded(turn: ActiveCodexTurn): boolean {
-    return turn.state === 'ended';
-  }
-
-  private extractTurnId(params: JsonObject): string | undefined {
-    return asString(params.turnId) ?? asString(asRecord(params.turn)?.id);
-  }
-
-  private extractThreadId(params: JsonObject): string | undefined {
-    return asString(params.threadId) ?? asString(asRecord(params.turn)?.threadId);
-  }
-
-  private handleNotification(session: CodexSessionState, method: string, params: JsonObject): void {
+  protected override handleNotification(session: CodexSessionState, method: string, params: JsonObject): void {
     const active = session.activeTurn;
     if (!active || active.state === 'ended') return;
+    const msgThreadId = extractThreadId(params);
+    if (msgThreadId && msgThreadId !== session.nativeSessionId) return;
 
-    const msgThreadId = this.extractThreadId(params);
-    if (msgThreadId && msgThreadId !== session.nativeSessionId) {
-      return;
-    }
-
-    // serverRequest/resolved is correlated by native requestId rather than turnId.
     if (method === 'serverRequest/resolved') {
       const rawReqId = params.requestId;
-      if (typeof rawReqId === 'string' || (typeof rawReqId === 'number' && Number.isInteger(rawReqId))) {
-        const key = requestKey(rawReqId);
-        const pending = session.pendingRequests.get(key);
-        if (!pending || pending.turnId !== active.turnId) return;
-        session.pendingRequests.delete(key);
-        // Rev 2.3 P0-4: serverRequest/resolved alone cannot prove adoption when raced with cancel/interrupt.
-        const deliveryState =
-          pending.responded === true &&
-          !pending.cancelledByHost &&
-          !active.cancelRequested &&
-          active.state !== 'cancelling'
-            ? 'engine_confirmed'
-            : 'closed_unknown';
-        active.queue.push({
-          type: 'approval.resolved',
-          hostSessionId: session.hostSessionId,
-          turnId: active.turnId,
-          ref: this.makeApprovalRef(session, active.turnId, rawReqId),
-          deliveryState,
-          timestamp: Date.now(),
-        });
-      }
+      if (!isNativeRequestId(rawReqId)) return;
+      const key = requestKey(rawReqId);
+      const pending = session.pendingApprovals.get(key);
+      if (!pending || pending.turnId !== active.turnId) return;
+      session.pendingApprovals.delete(key);
+      // Rev 2.3 P0-4: serverRequest/resolved alone cannot prove adoption when raced with cancel/interrupt.
+      const deliveryState =
+        pending.responded && !pending.cancelledByHost && !active.cancelRequested && active.state !== 'cancelling'
+          ? 'engine_confirmed'
+          : 'closed_unknown';
+      this.emitApprovalResolved(session, active, rawReqId, deliveryState);
       return;
     }
 
-    const msgTurnId = this.extractTurnId(params);
-    if (msgTurnId && session.completedNativeTurnIds.has(msgTurnId)) {
-      return;
-    }
+    const msgTurnId = extractTurnId(params);
+    if (msgTurnId && session.completedNativeTurnIds.has(msgTurnId)) return;
 
     if (method === 'turn/started') {
-      if (active.nativeTurnId && msgTurnId && active.nativeTurnId !== msgTurnId) {
-        return;
-      }
-      if (msgTurnId) {
+      if (msgTurnId && (!active.nativeTurnId || active.nativeTurnId === msgTurnId)) {
         this.bindNativeTurn(session, active, msgTurnId);
       }
       return;
@@ -925,11 +488,7 @@ export class CodexAppServerAdapter implements AgentSessionProvider {
       }
       return;
     }
-
-    if (msgTurnId && msgTurnId !== active.nativeTurnId) {
-      return;
-    }
-
+    if (msgTurnId && msgTurnId !== active.nativeTurnId) return;
     this.processBoundNotification(session, active, method, params);
   }
 
@@ -940,27 +499,24 @@ export class CodexAppServerAdapter implements AgentSessionProvider {
     params: JsonObject,
   ): void {
     if (active.state === 'ended') return;
-    const msgTurnId = this.extractTurnId(params);
-    if (msgTurnId && active.nativeTurnId && msgTurnId !== active.nativeTurnId) {
-      return;
-    }
+    const msgTurnId = extractTurnId(params);
+    if (msgTurnId && active.nativeTurnId && msgTurnId !== active.nativeTurnId) return;
 
     if (method === 'thread/tokenUsage/updated') {
       const usage = mapCodexTokenUsage(params, active.usageState);
-      if (usage) {
-        if (usage.sessionCumulativeUsage) {
-          active.receivedCumulativeSnapshot = true;
-          session.lastTrustedCumulativeTotal = usage.sessionCumulativeUsage;
-        }
-        active.latestUsage = usage;
-        active.queue.push({
-          type: 'usage.updated',
-          hostSessionId: session.hostSessionId,
-          turnId: active.turnId,
-          usage,
-          timestamp: Date.now(),
-        });
+      if (!usage) return;
+      if (usage.sessionCumulativeUsage) {
+        active.receivedCumulativeSnapshot = true;
+        session.lastTrustedCumulativeTotal = usage.sessionCumulativeUsage;
       }
+      active.latestUsage = usage;
+      active.queue.push({
+        type: 'usage.updated',
+        hostSessionId: session.hostSessionId,
+        turnId: active.turnId,
+        usage,
+        timestamp: Date.now(),
+      });
       return;
     }
 
@@ -971,94 +527,63 @@ export class CodexAppServerAdapter implements AgentSessionProvider {
       if (msgTurnId) session.completedNativeTurnIds.add(msgTurnId);
 
       this.finalizeTurnUsageBaseline(session, active);
-      active.cleanupAbort?.();
-      active.state = 'ended';
-
-      // Clear any pending requests still unresolved at turn end.
-      for (const [key, pending] of session.pendingRequests.entries()) {
-        if (pending.turnId === active.turnId) {
-          session.pendingRequests.delete(key);
-          active.queue.push({
-            type: 'approval.resolved',
-            hostSessionId: session.hostSessionId,
-            turnId: active.turnId,
-            ref: this.makeApprovalRef(session, active.turnId, pending.id),
-            deliveryState: 'closed_unknown',
-            reason: 'turn_ended',
-            timestamp: Date.now(),
-          });
-        }
-      }
+      this.closeLeftoverPendingApprovals(session, active);
 
       const finalText = active.authoritativeFinalText ?? active.accumulatedText;
+      const usageField = active.latestUsage ? { usage: active.latestUsage } : {};
+      const cancelFlag = active.cancelRequested ? { cancelRequested: true } : {};
 
-      // Preserve the engine's authoritative native outcome even when cancelTurn raced with natural completion/failure.
       if (status === 'interrupted' || status === 'cancelled') {
-        active.queue.push({
-          type: 'turn.cancelled',
-          hostSessionId: session.hostSessionId,
-          turnId: active.turnId,
+        this.finishWith(session.hostSessionId, active, 'turn.cancelled', {
           reason: status,
           nativeStatus: status,
           cancelRequested: active.cancelRequested,
           ...(finalText ? { finalText } : {}),
-          ...(active.latestUsage ? { usage: active.latestUsage } : {}),
-          timestamp: Date.now(),
+          ...usageField,
         });
       } else if (status === 'failed') {
         const err = asRecord(turn?.error);
-        active.queue.push({
-          type: 'turn.failed',
-          hostSessionId: session.hostSessionId,
-          turnId: active.turnId,
+        this.finishWith(session.hostSessionId, active, 'turn.failed', {
           code: 'CODEX_TURN_FAILED',
           message: typeof err?.message === 'string' ? err.message : 'Codex turn failed',
           retriable: false,
           nativeStatus: status,
-          ...(active.cancelRequested ? { cancelRequested: true } : {}),
-          timestamp: Date.now(),
+          ...cancelFlag,
         });
       } else {
-        active.queue.push({
-          type: 'turn.completed',
-          hostSessionId: session.hostSessionId,
-          turnId: active.turnId,
+        this.finishWith(session.hostSessionId, active, 'turn.completed', {
           finalText,
           stopReason: status,
           nativeStatus: status,
-          ...(active.cancelRequested ? { cancelRequested: true } : {}),
-          ...(active.latestUsage ? { usage: active.latestUsage } : {}),
-          timestamp: Date.now(),
+          ...cancelFlag,
+          ...usageField,
         });
       }
-      active.queue.finish();
       return;
     }
 
-    const mapped = mapCodexNotificationToEvents(method, params, {
-      hostSessionId: session.hostSessionId,
-      turnId: active.turnId,
-      tracker: active.tracker,
-    });
-    for (const ev of mapped) {
-      if (ev.type === 'message.delta') {
-        active.accumulatedText += ev.delta;
-      } else if (ev.type === 'message.final') {
-        active.authoritativeFinalText = ev.text;
-      }
-      active.queue.push(ev);
-    }
+    this.pushMappedEvents(
+      active,
+      mapCodexNotificationToEvents(method, params, {
+        hostSessionId: session.hostSessionId,
+        turnId: active.turnId,
+        tracker: active.tracker,
+      }),
+      (ev) => {
+        if (ev.type === 'message.final') active.authoritativeFinalText = ev.text;
+      },
+    );
   }
 
-  private handleServerRequest(
+  protected override handleServerRequest(
     session: CodexSessionState,
     id: NativeRequestId,
     method: string,
     params: JsonObject,
   ): void {
     const active = session.activeTurn;
-    const msgThreadId = this.extractThreadId(params);
-    const msgTurnId = this.extractTurnId(params);
+    const msgThreadId = extractThreadId(params);
+    const msgTurnId = extractTurnId(params);
 
     if (
       !active ||
@@ -1067,21 +592,18 @@ export class CodexAppServerAdapter implements AgentSessionProvider {
       (msgThreadId && msgThreadId !== session.nativeSessionId) ||
       (msgTurnId && session.completedNativeTurnIds.has(msgTurnId))
     ) {
-      this.sendDeclineForMethod(session, id, method, true);
+      this.declineMethod(session, id, method, true);
       return;
     }
 
-    // If nativeTurnId is not bound yet, buffer the server request alongside notifications so it
-    // is verified and emitted strictly AFTER turn.started (preventing out-of-order business events).
     if (!active.nativeTurnId) {
       if (active.bufferedInbound.length < MAX_BUFFERED_EARLY_INBOUND) {
         active.bufferedInbound.push({ kind: 'server_request', id, method, params });
       } else {
-        this.sendDeclineForMethod(session, id, method, true);
+        this.declineMethod(session, id, method, true);
       }
       return;
     }
-
     this.processBoundServerRequest(session, active, id, method, params);
   }
 
@@ -1092,13 +614,13 @@ export class CodexAppServerAdapter implements AgentSessionProvider {
     method: string,
     params: JsonObject,
   ): void {
-    const msgTurnId = this.extractTurnId(params);
+    const msgTurnId = extractTurnId(params);
     if (
       active.state === 'ended' ||
       active.state === 'cancelling' ||
       (msgTurnId && active.nativeTurnId && msgTurnId !== active.nativeTurnId)
     ) {
-      this.sendDeclineForMethod(session, id, method, true);
+      this.declineMethod(session, id, method, true);
       return;
     }
 
@@ -1108,168 +630,28 @@ export class CodexAppServerAdapter implements AgentSessionProvider {
       connectionInstanceId: session.connectionInstanceId,
       connectionGeneration: session.connectionGeneration,
     });
-
     if (!ev) {
       session.transport.respondError(id, -32601, `Unsupported server request method: ${method}`);
       return;
     }
 
-    session.pendingRequests.set(requestKey(id), {
-      id,
-      method,
-      params,
-      turnId: active.turnId,
-      responded: false,
-    });
+    session.pendingApprovals.set(requestKey(id), { id, method, params, turnId: active.turnId, responded: false });
     active.queue.push(ev);
   }
 
-  private handleTransportExit(
-    session: CodexSessionState,
-    code: number | null,
-    signal: NodeJS.Signals | null,
-    stderrTail: string,
-  ): void {
-    const active = session.activeTurn;
-    if (!active || active.state === 'ended') return;
-    active.bufferedInbound.length = 0;
-    const wasCancelling = active.state === 'cancelling' || active.cancelRequested;
-    active.cleanupAbort?.();
-    active.state = 'ended';
-
-    if (session.closing) {
-      active.queue.push({
-        type: 'turn.cancelled',
-        hostSessionId: session.hostSessionId,
-        turnId: active.turnId,
-        reason: 'session_closed',
-        nativeStatus: 'process_terminated',
-        cancelRequested: true,
-        executionOutcomeUnknown: true,
-        ...(active.latestUsage ? { usage: active.latestUsage } : {}),
-        timestamp: Date.now(),
-      });
-    } else if (wasCancelling) {
-      active.queue.push({
-        type: 'turn.cancelled',
-        hostSessionId: session.hostSessionId,
-        turnId: active.turnId,
-        reason: `process_exited_during_cancel(code=${String(code)},signal=${String(signal)})`,
-        nativeStatus: 'disconnected_unknown',
-        cancelRequested: true,
-        executionOutcomeUnknown: true,
-        ...(active.latestUsage ? { usage: active.latestUsage } : {}),
-        timestamp: Date.now(),
-      });
-    } else {
-      active.queue.push({
-        type: 'turn.failed',
-        hostSessionId: session.hostSessionId,
-        turnId: active.turnId,
-        code: 'CODEX_PROCESS_EXITED',
-        message: `Codex app-server exited unexpectedly (code=${String(code)}, signal=${String(signal)})${stderrTail ? `: ${stderrTail.slice(-300)}` : ''}`,
-        retriable: true,
-        nativeStatus: 'process_exited',
-        executionOutcomeUnknown: true,
-        timestamp: Date.now(),
-      });
-    }
-    active.queue.finish();
-  }
-
-  private buildCodexApprovalResponse(pending: PendingCodexRequest, decision: ApprovalDecision): JsonObject | null {
-    if (typeof decision === 'object') {
-      const optId = decision.optionId;
-      if (pending.method === 'item/commandExecution/requestApproval' || pending.method === 'item/fileChange/requestApproval') {
-        if (optId === 'accept' || optId === 'acceptForSession' || optId === 'decline' || optId === 'cancel') {
-          return { decision: optId };
-        }
-        return null;
-      }
-      if (pending.method === 'execCommandApproval' || pending.method === 'applyPatchApproval') {
-        if (optId === 'approved' || optId === 'approved_for_session' || optId === 'denied') {
-          return { decision: optId };
-        }
-        if (optId === 'accept') return { decision: 'approved' };
-        if (optId === 'acceptForSession') return { decision: 'approved_for_session' };
-        if (optId === 'decline') return { decision: 'denied' };
-        return null;
-      }
-      if (pending.method === 'item/permissions/requestApproval') {
-        if (optId === 'decline') return { permissions: {}, scope: 'turn' };
-        if (optId === 'accept') return { permissions: asRecord(pending.params.permissions) ?? {}, scope: 'turn' };
-        if (optId === 'acceptForSession') {
-          return { permissions: asRecord(pending.params.permissions) ?? {}, scope: 'session' };
-        }
-        return null;
-      }
-      if (pending.method === 'mcpServer/elicitation/request') {
-        if (optId === 'accept') return { action: 'accept', content: {}, _meta: null };
-        if (optId === 'decline') return { action: 'decline', content: null, _meta: null };
-        if (optId === 'cancel') return { action: 'cancel', content: null, _meta: null };
-        return null;
-      }
-      return null;
-    }
-
-    if (pending.method === 'item/commandExecution/requestApproval' || pending.method === 'item/fileChange/requestApproval') {
-      return {
-        decision: decision === 'allow_once' ? 'accept' : decision === 'allow_session' ? 'acceptForSession' : 'decline',
-      };
-    }
-    if (pending.method === 'execCommandApproval' || pending.method === 'applyPatchApproval') {
-      return {
-        decision: decision === 'allow_once' ? 'approved' : decision === 'allow_session' ? 'approved_for_session' : 'denied',
-      };
-    }
-    if (pending.method === 'item/permissions/requestApproval') {
-      if (decision === 'deny') {
-        return { permissions: {}, scope: 'turn' };
-      }
-      return {
-        permissions: asRecord(pending.params.permissions) ?? {},
-        scope: decision === 'allow_session' ? 'session' : 'turn',
-      };
-    }
-    if (pending.method === 'mcpServer/elicitation/request') {
-      if (decision === 'deny') {
-        return { action: 'decline', content: null, _meta: null };
-      }
-      return { action: 'accept', content: {}, _meta: null };
-    }
-    return { decision: 'decline' };
-  }
-
-  private sendDeclineForPending(session: CodexSessionState, pending: PendingCodexRequest, cancelTurn: boolean): void {
-    this.sendDeclineForMethod(session, pending.id, pending.method, cancelTurn);
-  }
-
-  private sendDeclineForMethod(
+  private declineMethod(
     session: CodexSessionState,
     id: NativeRequestId,
     method: string,
     cancelTurn: boolean,
+    ignoreErrors = false,
   ): void {
-    if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
-      session.transport.respondResult(id, { decision: cancelTurn ? 'cancel' : 'decline' });
-      return;
+    try {
+      const payload = buildCodexDeclineResponse(method, cancelTurn);
+      if (payload) session.transport.respondResult(id, payload);
+      else session.transport.respondError(id, -32601, `Declined unsupported method: ${method}`);
+    } catch (error) {
+      if (!ignoreErrors) throw error;
     }
-    if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
-      session.transport.respondResult(id, { decision: 'denied' });
-      return;
-    }
-    if (method === 'item/permissions/requestApproval') {
-      session.transport.respondResult(id, { permissions: {}, scope: 'turn' });
-      return;
-    }
-    if (method === 'item/tool/requestUserInput') {
-      session.transport.respondResult(id, { answers: {} });
-      return;
-    }
-    if (method === 'mcpServer/elicitation/request') {
-      session.transport.respondResult(id, { action: cancelTurn ? 'cancel' : 'decline', content: null, _meta: null });
-      return;
-    }
-    session.transport.respondError(id, -32601, `Declined unsupported method: ${method}`);
   }
 }
