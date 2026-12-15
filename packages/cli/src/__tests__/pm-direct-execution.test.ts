@@ -122,7 +122,10 @@ describe('PM execution and explicit Worker requests', () => {
     expect(await a.run('--project', 'other', '--create-workers', 'p/w3')).toBe(1);
     expect(a.onTurn).not.toHaveBeenCalled();
     expect(await a.run('--project', 'p', '--create-workers', 'p/w2,p/w3')).toBe(0);
-    expect(a.workers().map(p => [p.agentId, p.generation]).sort()).toEqual([['p/w1', 1], ['p/w2', 1], ['p/w3', 1]]);
+    expect(a.workers().map(p => [p.agentId, p.generation, p.active]).sort()).toEqual([
+      ['p/w1', 2, false], ['p/w2', 2, false], ['p/w3', 2, false],
+    ]);
+    expect(a.workers().every(p => p.tenure === 'ephemeral' && p.ownerWaveId === 'w')).toBe(true);
     expect(a.store.listTasks()).toHaveLength(1);
   });
 

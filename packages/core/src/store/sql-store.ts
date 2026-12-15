@@ -68,7 +68,7 @@ function decode<K extends keyof Rows>(table: K, row: Record<string, unknown>): R
     return { ...rest, quorum: { mode, threshold: mode === 'any' ? 1 : quorumThreshold } } as Rows[K];
   }
   if (table === 'kb_promotions') Object.assign(fields, { assetId: fields.entryId, assetType: 'knowledge' });
-  if (table === 'kb_promotions' || table === 'tool_promotions') fields.targetScope = 'global';
+  if (table === 'kb_promotions' || table === 'tool_promotions') fields.targetScope ??= 'global';
   if (table === 'artifacts' && !fields.evidence) delete fields.evidence;
   if (table === 'task_contract_adoptions') delete fields.workspaceId;
   if (table === 'resume_intents') {
@@ -131,6 +131,23 @@ export abstract class SqlStore {
     this.db = new DatabaseSync(options.dbPath);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
     this.db.exec(ddl);
+    // Released workspace databases predate the identity and topology fields.
+    this.transaction(() => {
+      for (const table of ['projects', 'principals', 'tasks'] as const) {
+        const present = new Set(this.db.prepare('PRAGMA table_info(' + table + ')').all().map(row => row.name));
+        for (const column of schema[table].columns) {
+          if (!present.has(column.name)) this.db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + column.name + ' ' + column.type);
+        }
+      }
+      if (!this.getSetting('org.epochs')) {
+        const config = this.getSetting<{ projects?: Record<string, { focusPaths?: string[] }> }>('config');
+        for (const [id, spec] of Object.entries(config?.projects ?? {})) {
+          this.db.prepare('UPDATE projects SET focus_paths_json=? WHERE workspace_id=? AND project_id=?')
+            .run(JSON.stringify(spec.focusPaths ?? []), this.workspaceId, id);
+        }
+        this.setSetting('org.epochs', true);
+      }
+    });
     this.daemonEpoch = this.bumpDaemonEpoch();
   }
 

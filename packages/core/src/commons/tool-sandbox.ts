@@ -1,6 +1,6 @@
 import { invalid, conflict, fail, fields } from '../support.js';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { realpathSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
 import type { ToolManifest, ToolPermissions, ToolSelfTestReport } from '@agora/protocol';
@@ -95,7 +95,35 @@ function buildRuntimeCommand(runtime: ToolManifest['runtime'], entry: string) {
   return { command: entry, args: [] };
 }
 
+// Workspace-wide executable assets are shared across project boundaries.
+// Enforce the intersection in the OS for both self-test and use. Fail closed
+// if this host has no supported isolation provider.
+function confined(cmd: ReturnType<typeof buildRuntimeCommand>, dir: string, home: string, permissions: ToolPermissions, roots: string[]) {
+  const read = [dir, ...roots].map(p => realpathSync(p));
+  const write = [realpathSync(home), ...(permissions.filesystem === 'workspace-write' ? roots.map(p => realpathSync(p)) : [])];
+  if (process.platform === 'darwin' && existsSync('/usr/bin/sandbox-exec')) {
+    const paths = (dirs: string[]) => dirs.map(path => '(subpath ' + JSON.stringify(path) + ')').join(' ');
+    const profile = [
+      '(version 1)(deny default)',
+      '(allow process* sysctl-read mach-lookup file-read-metadata)',
+      '(allow file-read* (literal "/") ' + paths([...read, ...write, '/System', '/usr', '/bin', '/sbin', '/Library/Apple', '/private/etc', '/dev',
+        realpathSync(process.execPath), '/opt/homebrew']) + ')',
+      '(allow file-write* ' + paths(write) + ' (literal "/dev/null"))',
+      permissions.network ? '(allow network*)' : '',
+    ].join('\n');
+    return { command: '/usr/bin/sandbox-exec', args: ['-p', profile, cmd.command, ...cmd.args] };
+  }
+  if (process.platform === 'linux' && existsSync('/usr/bin/bwrap')) {
+    const system = ['/usr', '/lib', '/lib64', '/bin', '/etc', process.execPath].filter(p => existsSync(p));
+    return { command: '/usr/bin/bwrap', args: ['--die-with-parent', '--unshare-all', ...(permissions.network ? ['--share-net'] : []),
+      '--dev', '/dev', '--proc', '/proc', ...[...system, ...read].flatMap(path => ['--ro-bind', path, path]),
+      ...write.flatMap(path => ['--bind', path, path]), '--', cmd.command, ...cmd.args] };
+  }
+  throw new Error('工作区工具需要可用的系统隔离执行环境');
+}
+
 interface PinnedTool {
+  readonly isolate?: boolean;
   readonly manifest: ToolManifest;
   readonly snapshotDir: string;
   readonly expectedSnapshotHash: string;
@@ -257,8 +285,9 @@ async function invoke(tool: PinnedTool, run?: Invocation) {
     const request = run ? run.input ?? {} : {
       selfTest: true, toolEntry: resolve(snapshotDir, assertSafeRelativePath(manifest.entry)),
     };
+    const cmd = buildRuntimeCommand(runtime, path);
     return await spawnSandboxedProcess({
-      ...buildRuntimeCommand(runtime, path), cwd, env: buildSanitizedEnv(tool, home, permissions, roots),
+      ...(tool.isolate ? confined(cmd, snapshotDir, home, permissions, roots) : cmd), cwd, env: buildSanitizedEnv(tool, home, permissions, roots),
       stdinPayload: JSON.stringify(request), timeoutMs: (run ? timeoutSec : Math.min(timeoutSec, 60)) * 1000,
       maxOutputBytes: run ? DEFAULT_MAX_OUTPUT_BYTES : SELF_TEST_MAX_OUTPUT_BYTES, onSpawned: run?.onSpawned,
     });

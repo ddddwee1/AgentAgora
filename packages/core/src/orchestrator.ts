@@ -13,12 +13,15 @@ import { formatAgentActorKey, formatUserActorKey, nativeAllowOptions, parseAgora
 import { ApprovalHub, type UserInputPolicy } from './approvals/approval-hub.js';
 import { type Clock, SystemClock } from './clock.js';
 import type { CommonsCoordinator } from './commons/commons-coordinator.js';
+import { WorkspaceLibrary } from './commons/workspace-library.js';
 import { KnowledgeService } from './commons/knowledge-service.js';
 import { ProjectToolVault } from './commons/l1-tool-vault.js';
 import { ProjectKnowledgeVault } from './commons/l1-vault.js';
 import { ToolService } from './commons/tool-service.js';
 import { AgoraCoreError, AlreadyDecidedError, EntityNotFoundError, PolicyForbiddenError } from './errors.js';
 import { DirectoryWriteLockManager } from './locks/directory-write-lock.js';
+import { requireModel, requestedModel } from './org/staffing.js';
+import { OrgEvolutionService } from './org/evolution.js';
 import { TeamConfiguration } from './org/team.js';
 import { MemberModels, resolveModel, type ModelInput } from './org/models.js';
 import { TopologyManager } from './org/topology-manager.js';
@@ -64,6 +67,8 @@ export class AgoraOrchestrator {
   readonly workspaceId: string;
   private effectiveConfig: ResolvedAgoraConfig;
   get config() { return this.effectiveConfig; }
+  readonly evolution = new OrgEvolutionService(this);
+  readonly library = new WorkspaceLibrary(this);
   readonly team = new TeamConfiguration(this);
   private talkingToUser = false;
   readonly clock: Clock;
@@ -119,6 +124,8 @@ export class AgoraOrchestrator {
         for (const sub of this.subscribers) {
           sub.onPersistentEvent?.(ev);
         }
+        if (['worktree.removed','worktree.abandoned','worktree.merged','reconciliation.resolved'].includes(ev.eventType))
+          queueMicrotask(() => { if (!this.shuttingDown) this.retireTemporary(); });
         if (
           ev.eventType === 'approval.requested' ||
           ev.eventType === 'approval.decided' ||
@@ -192,6 +199,7 @@ export class AgoraOrchestrator {
           this.scheduler.unregisterResidentSession(hostSessionId);
         }
       },
+      projectChanged: id => { if (this.booted) this.team.projectChanged(id); },
       onProjectStatusChanged: () => {
         this.notifyWaveWakeups();
       },
@@ -275,7 +283,7 @@ export class AgoraOrchestrator {
       .filter((s) => !s.workspaceId || s.workspaceId === this.workspaceId)
       .map((s) => s.agentId);
     const scheduler = this.scheduler.getStatusSnapshot(this.store);
-    return { ...this.store.buildSnapshot(scheduler, residentAgentIds), models: this.models.list(), profiles: this.models.profiles() };
+    return { ...this.store.buildSnapshot(scheduler, residentAgentIds), activeReorg: this.evolution.summary(), models: this.models.list(), profiles: this.models.profiles() };
   }
 
   /** Hibernates idle Worker sessions past `idleHibernateSec` (or custom threshold); woken transparently on next turn/resume. */
@@ -297,6 +305,7 @@ export class AgoraOrchestrator {
     readonly recoveredReconciliations: string[];
     readonly queuedResumeIntents: number;
   } {
+    this.evolution.recover();
     // 0. Reconstruct persisted dynamic agent runtime bindings BEFORE opening scheduler for dispatch (R1)!
     for (const saved of this.store.listAgentRuntimeBindings()) {
       if (!this.agentBindings.has(saved.agentId)) {
@@ -304,6 +313,7 @@ export class AgoraOrchestrator {
       }
     }
 
+    this.retireTemporary();
     for (const hold of this.models.holds) {
       if (hold.reason === 'quota') this.scheduler.setQuotaWaiting(hold.agentId, true);
     }
@@ -416,23 +426,66 @@ export class AgoraOrchestrator {
     if (this.isProjectPausedOrArchived(owner.projectId))
       conflict('PROJECT_PAUSED', 'Cannot create workers in an inactive project');
     // Validate the entire list before creating any member. Repeating the same IDs never rotates a live generation.
+    const wave = required(this.store.getWave(waveId), 'Wave', waveId);
+    const choice = (id: string) => models[id] ?? (workerIds.length === 1 ? requestedModel(wave.goal) : undefined);
     const missing = workerIds.filter(id => {
       const current = this.store.getPrincipal(id);
-      if (!current) return true;
+      if (!current || (!current.active && current.tenure === 'ephemeral' && current.projectId === owner.projectId)) return true;
+      if (current.tenure === 'ephemeral' && current.ownerWaveId !== waveId)
+        conflict('WORKER_BUSY', '临时成员已绑定其他目标 ' + id);
+      if (choice(id)) requireModel(this, current, choice(id));
       if (current.role !== 'worker' || current.projectId !== owner.projectId || !current.active)
         conflict('WORKER_ID_CONFLICT', `Worker ID "${id}" is already in use or retired`);
       return false;
     });
     if (!missing.length) return;
-    const wave = required(this.store.getWave(waveId), 'Wave', waveId);
     if (wave.status !== 'running' || wave.cancelledByUser || this.cancellingWaves.has(waveId))
       conflict('WAVE_INACTIVE', 'Worker creation requires a running wave');
     this.budgetTracker.assertCanSpawnNewWork(waveId);
     this.store.transaction(() => {
       for (const agentId of missing) {
-        this.topologyManager.createWorker(owner, `requested-worker:${randomUUID()}`, { ...models[agentId], agentId });
+        this.topologyManager.createWorker(owner, `requested-worker:${randomUUID()}`, { ...choice(agentId), agentId, ownerWaveId: waveId });
       }
     });
+  }
+
+  retireTemporary(waveId?: string) {
+    const { store } = this;
+    for (const member of store.listPrincipals()) {
+      const owner = member.ownerWaveId;
+      if (!member.active || member.tenure !== 'ephemeral' || !owner || (waveId && owner !== waveId)) continue;
+      if (!['succeeded', 'partial_success', 'failed', 'cancelled'].includes(store.getWave(owner)?.status ?? '') ||
+          this.isAgentBusy(member.agentId) || this.hasLiveExecutionsForWave(owner)) continue;
+      const tasks = new Set(store.listTasks({ waveId: owner }).map(t => t.taskId));
+      if (store.listExecutionIntents().some(i => tasks.has(i.taskId) && ['needs_reconciliation', 'pending_dispatch', 'dispatched'].includes(i.status)) ||
+          store.listWorktreeRecords().some(w => tasks.has(w.taskId) && ['active', 'conflict'].includes(w.status))) continue;
+      store.transaction(() => {
+        store.upsertPrincipal({ ...member, generation: member.generation + 1 }, false);
+        store.clearSessionCheckpoint(this.workspaceId + ':' + member.agentId);
+        store.setSetting('inbox:' + member.agentId, undefined);
+        store.appendEvent('org.worker_auto_retired', { agentId: member.agentId, ownerWaveId: owner });
+        store.onAfterCommit(() => { void this.closeMember(member.agentId).catch(() => {}); });
+      });
+    }
+  }
+
+  async closeMember(agentId: string) {
+    const host = this.workspaceId + ':' + agentId;
+    const { sessions } = this;
+    if (this.isAgentBusy(agentId) || sessions.closingHostSessions.has(host)) throw new Error('成员仍在执行 ' + agentId);
+    const bound = sessions.boundSessions.get(host);
+    if (!bound) return;
+    sessions.closingHostSessions.add(host);
+    try {
+      await bound.provider.closeSession(host);
+      if (sessions.boundSessions.get(host) === bound) {
+        sessions.boundSessions.delete(host);
+        this.scheduler.unregisterResidentSession(host);
+      }
+    } finally {
+      sessions.closingHostSessions.delete(host);
+      this.notifyWaveWakeups();
+    }
   }
 
   pristineMain(): boolean {
@@ -456,6 +509,15 @@ export class AgoraOrchestrator {
     if (replaceDefault || next.projects.main) this.store.setSetting('implicitMain', false);
   }
 
+  delegationGoal(id: unknown) {
+    return this.conversation?.goal ?? this.store.getWave(String(id))?.goal ?? '';
+  }
+
+  memberWave(agentId: string) {
+    return this.getActiveExecutionContextForAgent(agentId)?.waveId ??
+      [...this.sessions.activeCoordinationExecutions.values()].find(e => e.agentId === agentId)?.waveId;
+  }
+
   get userConversationActive() { return this.talkingToUser; }
 
   async converse(agentId: string, goal: string, interactive: boolean) {
@@ -463,7 +525,7 @@ export class AgoraOrchestrator {
     const waveId = 'wave-' + randomUUID().slice(0, 8);
     const projects = this.team.routing();
     const action = interactive
-      ? '讨论时直接回答。仅当用户要求实际执行时，用 agora_handoff(delegate) 派给项目 PM，使用 waveId=' + waveId + '。'
+      ? '讨论时直接回答。用户要求单独审查、互审或第二意见时优先直接用 agora_handoff(consult) 邀请审阅者，项目开发用 delegate，使用 waveId=' + waveId + '。'
       : '仅讨论或配置，不派发执行任务。';
     this.talkingToUser = true;
     if (interactive) this.conversation = { agentId, goal, waveId };
@@ -635,7 +697,7 @@ export class AgoraOrchestrator {
   }
 
   get upgradeBusy() {
-    return this.sessions.busyHostSessions.size > 0 || this.activeWaveRuns.size > 0 || this.sessions.closingHostSessions.size > 0;
+    return this.evolution.busy || this.sessions.busyHostSessions.size > 0 || this.activeWaveRuns.size > 0 || this.sessions.closingHostSessions.size > 0;
   }
 
   collectUpgradeWaves() {
@@ -667,6 +729,7 @@ export class AgoraOrchestrator {
     this.draining?.add(waveId);
     const promise = this.runWaveInternal(waveId, options).then(summary => {
       if (summary.status === 'succeeded' || summary.status === 'partial_success') this.parallel.cleanup(waveId);
+      this.retireTemporary(waveId);
       return summary;
     }).finally(() => {
       if (this.activeWaveRuns.get(waveId) === promise) {
@@ -948,17 +1011,21 @@ export class AgoraOrchestrator {
       return this.budgetTracker.evaluateWaveSummary(waveId);
     });
     if (!replayed) this.sessions.cancel(waveId, this.cancellingWaves, executions);
+    this.retireTemporary(waveId);
     return { replayed, summary: result };
   }
 
   async waitForWaveCancellation(waveId: string): Promise<WaveRunSummary> {
     const pending = this.getLiveExecutionPromisesForWave(waveId);
     if (pending.length) await Promise.allSettled(pending);
-    return this.budgetTracker.evaluateWaveSummary(waveId);
+    const summary = this.budgetTracker.evaluateWaveSummary(waveId);
+    this.retireTemporary(waveId);
+    return summary;
   }
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    this.evolution.stop();
     for (const { timer } of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     this.notifyWaveWakeups();

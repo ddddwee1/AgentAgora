@@ -1226,3 +1226,12 @@ dialog::backdrop {
 .releaseAuto button {
   flex-shrink: 0;
 }
+.pastMembers {
+  color: var(--muted);
+  padding: 12px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.pastMembers summary {
+  cursor: pointer;
+}

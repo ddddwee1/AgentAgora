@@ -119,6 +119,7 @@ export abstract class PromotionService<P extends Proposal> {
       payload: { proposalId, verdict, note },
       handler: () => {
         const p = this.get(proposalId);
+        if (p.targetScope !== 'global') conflict('WRONG_SCOPE', '请使用工作区审批');
         if (p.status !== 'pending_chief') conflict('PROPOSAL_ALREADY_DECIDED',
           `${tool ? 'Tool promotion' : 'Promotion'} proposal "${proposalId}" is already in status "${p.status}"`);
         const floor = tool ? { escalatedBySafetyFloor: false } : {};

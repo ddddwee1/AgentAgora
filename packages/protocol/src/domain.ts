@@ -270,12 +270,19 @@ export const ContractRecordSchema = z.object({
 });
 export type ContractRecord = z.infer<typeof ContractRecordSchema>;
 
-export const ProjectStatusSchema = z.enum(['active', 'paused', 'archived']);
+export const ProjectStatusSchema = z.enum(['active', 'paused', 'draining', 'archived']);
 export type ProjectStatus = z.infer<typeof ProjectStatusSchema>;
 
 export const ProjectRecordSchema = z.object({
   ...nonempty('projectId', 'workspaceId', 'name', 'rootDir', 'pmAgentId'),
   status: ProjectStatusSchema,
+  epoch: z.number().int().positive().optional(),
+  epochStartedSeq: z.number().int().nonnegative().optional(),
+  focusPaths: z.array(z.string()).optional(),
+  lineage: z.object({
+    kind: z.string(), reorgId: z.string(), at: z.number(),
+    from: z.array(z.object({ projectId: z.string(), epoch: z.number() })),
+  }).nullable().optional(),
   ...timestamps,
 });
 export type ProjectRecord = z.infer<typeof ProjectRecordSchema>;

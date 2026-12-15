@@ -34,6 +34,7 @@ type Execute = (args: string[], agent: string) => Promise<{ ok: boolean; deliver
 const verbs = new Set([
   'auto',
   'chat',
+  'consult',
   'run',
   'message',
   'answer',
@@ -42,6 +43,7 @@ const verbs = new Set([
   'task',
   'project',
   'worker',
+  'reorg',
   'changes',
   'status',
   'cancel',
@@ -64,6 +66,9 @@ const flags = new Set([
   '--wave',
   '--create-workers',
   '--effort',
+  '--model',
+  '--adapter',
+  '--item',
   '--message',
   '--json',
   '--worker',
@@ -98,6 +103,8 @@ export function remoteArgs(input: unknown): string[] {
     )
   )
     throw new Error('请使用当前工作区的交互命令');
+  if (input[0] === 'reorg' && (!['status', 'start', 'cancel', 'commit'].includes(input[1]) || input.length > 3))
+    throw new Error('请由 Chief 预览或分配重组计划');
   if (input[0] === 'project' && !['pause', 'resume', 'archive'].includes(input[1]))
     throw new Error('请在本机登记目录，或使用团队预览');
   return input;
@@ -323,7 +330,7 @@ export class RemoteSession {
   private publish() {
     const socket = this.socket;
     if (!this.viewers.size || socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 512000) return;
-    const { lastSeq, scheduler, models, profiles, orgNodes, tasks, pendingApprovals, pendingUserInputs } =
+    const { lastSeq, scheduler, models, profiles, activeReorg, retired, orgNodes, tasks, pendingApprovals, pendingUserInputs } =
       this.store.getViewState();
     const deployment = this.settings();
     for (const [viewer, view] of this.viewers) {
@@ -337,7 +344,7 @@ export class RemoteSession {
         scheduler,
         models,
         profiles,
-        orgNodes,
+        orgNodes, activeReorg, retired,
         tasks: tasks?.slice(-200),
         pendingApprovals,
         pendingUserInputs,

@@ -1,4 +1,5 @@
-import { descriptor, resolveExecutable } from './tool-resolution.js';
+import { parseSkillSnapshotDir } from './tool-snapshot.js';
+import { sharedDescriptor, descriptor, resolveExecutable } from './tool-resolution.js';
 import { command } from '../store/command.js';
 import { deny, conflict, fail, invalid, fields } from '../support.js';
 import { PromotionService, type PromotionOptions, type PromotionReview } from './promotion.js';
@@ -28,7 +29,7 @@ export interface ActiveToolExecutionRecord {
   readonly executionId: string;
   readonly toolName: string;
   readonly version: string;
-  readonly layer: 'L1' | 'L2';
+  readonly layer: 'L1' | 'L1.5' | 'L2';
   readonly snapshotHash: string;
   readonly callerAgentId: string;
   readonly startedAt: number;
@@ -94,7 +95,9 @@ export class ToolService extends PromotionService<StoredToolPromotionProposal> {
     const out = commons && (all || scope === 'global' || scope === 'L2') ? commons.listL2Tools({
       ...(input.name ? { name: input.name } : {}), onlyEnabled: !input.includeUnenabled && verified.role === 'worker',
     }) : [];
-    if (all && verified.role !== 'chief' && verified.projectId) out.push(...local(verified.projectId));
+    if (all || scope === 'workspace' || scope === 'L1.5')
+      out.unshift(...this.store.workspaceAssets('tool', input.name).filter(a => a.status === 'active' || input.includeUnenabled).map(sharedDescriptor));
+    if ((all || scope === 'L1') && verified.role !== 'chief' && verified.projectId) out.unshift(...local(verified.projectId));
     return out;
   }
 
@@ -115,8 +118,17 @@ export class ToolService extends PromotionService<StoredToolPromotionProposal> {
       this.policyGate.assertCanAccessProjectL1(verified, id, 'read');
       return local(id);
     }
+    const all = !scope || scope === 'all';
+    if ((all || scope === 'L1') && verified.role !== 'chief' && verified.projectId) {
+      const hit = local(verified.projectId);
+      if (hit?.enabled || !all) return hit;
+    }
+    if (all || scope === 'workspace' || scope === 'L1.5') {
+      const asset = this.store.workspaceAssets('tool', name, version)[0];
+      if (asset) return { ...sharedDescriptor(asset), selfTestReport: asset.selfTestReport };
+    }
     const commons = this.getCommonsCoordinator();
-    if (commons && (!scope || scope === 'global' || scope === 'L2')) {
+    if (commons && (all || scope === 'global' || scope === 'L2')) {
       const l2 = version ? commons.listL2Tools({ name }).find(t => t.version === version)
         : commons.resolveL2Tool(name) ?? commons.listL2Tools({ name })[0];
       if (l2) return l2;
@@ -293,6 +305,16 @@ export class ToolService extends PromotionService<StoredToolPromotionProposal> {
 
     const resolved = resolveExecutable(this.store, this.policyGate, commons, verified, input);
 
+    const revoked = () => {
+      // Publication rewrites manifest scope, so include the source digest from the approved proposal.
+      const published = this.store.listToolPromotionProposals('published').some(p => p.targetScope === 'global' &&
+        p.assetType === 'tool' && p.toolName === resolved.name && p.version === resolved.version && p.snapshotHash === resolved.snapshotHash);
+      const global = commons?.listL2Tools({ name: resolved.name }).find(t => t.version === resolved.version && (published || t.snapshotHash === resolved.snapshotHash));
+      return global?.localPolicyState === 'revoked_global' || global?.localPolicyState === 'revoked_local' ||
+        this.store.workspaceAssets('tool', resolved.name, resolved.version).some(a => a.snapshotHash === resolved.snapshotHash && a.status === 'revoked');
+    };
+    if (revoked()) fail('TOOL_VERSION_REVOKED', 403, 'Tool snapshot revoked');
+
     // Re-parse manifest from pinned directory & verify against authoritative pinned hash
     // (L1: state.sqlite candidate hash; L2: `~/.agora/local-policy.json` enabled version hash!)
     const parsedSnapshot = parseToolSnapshotDir(resolved.snapshotDir);
@@ -339,7 +361,7 @@ export class ToolService extends PromotionService<StoredToolPromotionProposal> {
     try {
       const execRes = await executeSandboxedTool({
         manifest: parsedSnapshot.manifest,
-        snapshotDir: resolved.snapshotDir,
+        snapshotDir: resolved.snapshotDir, isolate: resolved.layer === 'L1.5',
         expectedSnapshotHash: resolved.snapshotHash,
         effectivePermissions: permCheck.effective,
         allowedRoots,
@@ -349,12 +371,10 @@ export class ToolService extends PromotionService<StoredToolPromotionProposal> {
       });
 
       // Check whether this pinned version was revoked while this execution was already in flight!
-      const state = resolved.layer === 'L2' && commons
-        ? commons.listL2Tools({ name: resolved.name }).find(t => t.version === resolved.version)?.localPolicyState : null;
       const audit = {
         executionId, toolName: resolved.name, ...fields(resolved, 'version', 'layer', 'snapshotHash'),
         effectivePermissions: permCheck.effective, ...fields(execRes, 'ok', 'exitCode', 'durationMs'),
-        revokedWhileInFlight: state === 'revoked_global' || state === 'revoked_local',
+        revokedWhileInFlight: revoked(),
       };
       this.store.appendEvent('tool.executed', { ...audit, callerAgentId: verified.agentId });
       return { ...audit, output: execRes.output, stderr: execRes.stderr };
@@ -427,11 +447,27 @@ export class ToolService extends PromotionService<StoredToolPromotionProposal> {
   ): {
     readonly name: string;
     readonly version: string;
-    readonly layer: 'L1' | 'L2';
+    readonly layer: 'L1' | 'L1.5' | 'L2';
     readonly snapshotHash: string;
     readonly skillMarkdown: string;
   } {
     const verified = this.policyGate.assertPrincipalActive(caller);
+    const any = !input.scope || input.scope === 'all';
+    if ((any || input.scope === 'L1') && verified.projectId && input.version) {
+      const entry = this.l1ToolVault.readSkillSnapshot(verified.projectId, input.name, input.version);
+      if (entry) return { ...fields(entry.manifest, 'name', 'version'), layer: 'L1', snapshotHash: entry.snapshotHash, skillMarkdown: entry.skillMarkdown };
+    }
+    if (input.scope === 'L1') throw new EntityNotFoundError('L1Skill', input.name);
+    if (any || input.scope === 'workspace' || input.scope === 'L1.5') {
+      const record = this.store.workspaceAssets('skill', input.name, input.version)[0];
+      if (record) {
+        if (record.status !== 'active') deny('工作区技能已撤回');
+        const snap = parseSkillSnapshotDir(record.snapshotDir);
+        if (snap.snapshotHash !== record.snapshotHash) deny('工作区技能快照已变化');
+        return { ...fields(record, 'name', 'version', 'snapshotHash'), layer: 'L1.5', skillMarkdown: snap.skillMarkdown };
+      }
+      if (!any) throw new EntityNotFoundError('WorkspaceSkill', input.name);
+    }
     if (input.scope?.startsWith('project:')) {
       const targetProject = input.scope.slice('project:'.length);
       this.policyGate.assertCanAccessProjectL1(verified, targetProject, 'read');

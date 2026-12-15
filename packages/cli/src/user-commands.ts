@@ -20,13 +20,16 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   setup --apply                 Apply the exact preview without a new model call
   chat "message"                Discuss with Chief
   run "goal" [--project <id>] [--read-only] [--create-workers <id1,id2,...>]
+  consult <project> "review instructions" [--model <id> --effort <level>] [--item <council item>] [--worker <id>]
   run --wave <id>               Continue a wave
   model list | model set <agent> <adapter> <model> [--effort <level>]
   model default [codex|gemini <model> --effort <level>]
   model default <chief|pm|worker> <adapter> [model] [--effort <level>]
   model inherit <agent> | model backup <agent> <number>
+  reorg preview '<JSON>' | status [id] | start|inspect_assets|commit|cancel <id>
+  reorg submit_allocation <id> '<JSON>'
   project add <project> <path> | project pause|resume|archive <project>
-  worker add|pause|resume|retire <project> <agent>
+  worker add|pause|resume|retire|promote <project> <agent>
   message <agent> "instruction" | task pause|resume|retry|cancel <task>
   cancel <wave> | answer <input> "reply" | approve|deny <approval>
   changes [--project <id>] | commit <file>... --message "summary" [--project <id>]
@@ -35,6 +38,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
 
 type Result = { file?: string; preview?: boolean; yaml?: string; missingDeliveries?: string[]; exitCode?: number; modelRequests?: ModelHold[]; waveId?: string; answer?: string; reason?: string };
 export function showResult(io: CliIo, result: Result, json: boolean) {
+  if (!result) { io.stdout('null\n'); return 0; }
   if (result.yaml && !json) {
     io.stdout((result.preview ? '配置预览，尚未写入 ' : '配置已保存并应用 ') + result.file + '\n' + result.yaml);
     if (result.preview) io.stdout('\n确认后可运行 agora setup --apply\n');
@@ -67,6 +71,12 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
         mode: name, dryRun: flags['dry-run'] === true,
         text: args.slice(1).join(' ') || '请根据当前目录结构配置合适的团队。保留已有设置。独立模块各由一位 PM 负责，简单或空项目用 main，不必创建 Worker。',
       });
+    case 'consult': {
+      if (!action || !id || ['worker','effort','model','item','adapter'].some(key => flags[key] === true) ||
+          (!flags.model && (flags.effort || flags.adapter))) throw new Error('consult <项目> "审阅要求" [--model 型号 --effort 强度] [--item 看板条目]');
+      return output('workspace.consult', { projectId: action, text: args.slice(2).join(' '), model: flags.model,
+        itemId: flags.item, worker: flags.worker, effort: flags.effort, adapter: flags.adapter });
+    }
     case 'auto':
     case 'chat':
     case 'run': {
@@ -118,6 +128,14 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
       if (action !== 'set' || !args[4]) throw new Error('model set <agent> <adapter> <model>');
       return output('model.set', { agentId: id, adapter: value, model: args[4], effort: flags.effort });
     }
+    case 'reorg': {
+      if (action === 'preview' && id) return output('org.reorg', { action, plan: JSON.parse(args.slice(2).join(' ')) });
+      if (action === 'submit_allocation' && id && value)
+        return output('org.reorg', { action, reorgId: id, allocation: JSON.parse(args.slice(3).join(' ')) });
+      if (action === 'status' || (id && ['start','cancel','commit','inspect_assets'].includes(action!)))
+        return output('org.reorg', { action, reorgId: id });
+      throw new Error('reorg preview <JSON> | status | start|cancel|commit|inspect_assets <id> | submit_allocation <id> <JSON>');
+    }
     case 'project':
       if (action === 'add' && id && value) return output('org.create_project', { projectId: id, rootDir: realpathSync(value) });
       if (action && ['pause', 'resume', 'archive'].includes(action) && id) {
@@ -125,8 +143,8 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
       }
       throw new Error('project add <id> <directory> or project pause|resume|archive <id>');
     case 'worker':
-      if (!action || !['add', 'pause', 'resume', 'retire'].includes(action) || !id || !value) throw new Error('worker add|pause|resume|retire <project> <agent>');
-      return output(action === 'add' ? 'org.create_worker' : 'org.update_worker', { projectId: id, agentId: value, active: action === 'resume' });
+      if (!action || !['add', 'pause', 'resume', 'retire', 'promote'].includes(action) || !id || !value) throw new Error('worker add|pause|resume|retire|promote <project> <agent>');
+      return output(action === 'add' ? 'org.create_worker' : 'org.update_worker', { projectId: id, agentId: value, active: action === 'resume', retire: action === 'retire', promote: action === 'promote' });
     case 'task':
       if (!action || !['pause', 'resume', 'retry', 'cancel'].includes(action) || !id) throw new Error('task pause|resume|retry|cancel <id>');
       return output('task.' + (action === 'resume' ? 'unpause' : action), { taskId: id });

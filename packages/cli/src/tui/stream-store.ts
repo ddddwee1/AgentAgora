@@ -44,6 +44,8 @@ export interface TuiBackpressureMetrics {
 }
 
 export interface TuiViewState {
+  readonly activeReorg?: WorkspaceSnapshot['activeReorg'];
+  readonly retired?: readonly string[];
   readonly profiles?: WorkspaceSnapshot['profiles'];
   readonly models?: WorkspaceSnapshot['models'];
   readonly tasks?: WorkspaceSnapshot['tasks'];
@@ -92,7 +94,7 @@ export class TuiStreamStore {
   private readonly maxCharsPerLine: number;
   private readonly flushIntervalMs: number;
 
-  private snapshot: Pick<WorkspaceSnapshot, 'workspaceId' | 'daemonEpoch' | 'profiles' | 'models' | 'tasks'>;
+  private snapshot: Pick<WorkspaceSnapshot, 'workspaceId' | 'daemonEpoch' | 'profiles' | 'models' | 'tasks' | 'activeReorg'>;
   private lastSeq: number;
   private scheduler: PoolStatusSnapshot;
   private principals: WorkspaceSnapshot['principals'] = [];
@@ -176,8 +178,8 @@ export class TuiStreamStore {
   }
 
   private syncSnapshot(snapshot: WorkspaceSnapshot, merge: boolean) {
-    const { workspaceId, daemonEpoch, profiles, models, tasks } = snapshot;
-    this.snapshot = { workspaceId, daemonEpoch, profiles, models, tasks };
+    const { workspaceId, daemonEpoch, profiles, models, tasks, activeReorg } = snapshot;
+    this.snapshot = { workspaceId, daemonEpoch, profiles, models, tasks, activeReorg };
     this.lastSeq = Math.max(this.lastSeq, snapshot.snapshotSeq);
     this.scheduler = snapshot.scheduler;
     this.principals = snapshot.principals ?? (merge ? this.principals : []);
@@ -250,6 +252,11 @@ export class TuiStreamStore {
       const summary = p.message ?? (String(p.from) + ' → ' + String(p.to) + ' · ' + String(p.reason));
       this.note(String(p.agentId), String(summary));
       return;
+    }
+    if (ev.eventType === 'channel.message' && String(p.body).startsWith('[ORG_REORG') && String(p.scopeId).startsWith('project:')) {
+      for (const member of this.principals.filter(m => 'project:' + m.projectId === p.scopeId))
+        this.appendLines(member.agentId, String(p.body), undefined, ev.workspaceSeq);
+      this.emitPriority();
     }
     if (ev.eventType === 'channel.message' && String(p.fromActor).startsWith('user:')) {
       this.appendLines(String(p.toActor ?? 'agent:chief').replace(/^agent:/, ''), '› ' + String(p.body), undefined, ev.workspaceSeq);
@@ -528,10 +535,11 @@ export class TuiStreamStore {
     const startIdx = Math.max(0, endIdx - this.maxLinesPerSession);
     const focusedRows = combined.slice(startIdx, endIdx);
 
-    const { workspaceId, daemonEpoch, profiles, models, tasks } = this.snapshot;
+    const { workspaceId, daemonEpoch, profiles, models, tasks, activeReorg } = this.snapshot;
     this.cachedViewState = {
-      workspaceId, daemonEpoch, profiles, models, tasks, lastSeq: this.lastSeq, scheduler: this.scheduler,
+      workspaceId, daemonEpoch, profiles, models, tasks, activeReorg, lastSeq: this.lastSeq, scheduler: this.scheduler,
       orgNodes: this.orgNodes,
+      retired: this.principals.filter(p => !p.active && p.role === 'worker').map(p => p.agentId),
       focusedAgentId,
       focusedIndex: this.focusedIndex,
       scrollOffset: this.scrollOffset,

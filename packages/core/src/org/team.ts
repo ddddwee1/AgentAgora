@@ -31,6 +31,7 @@ interface TeamRuntime extends MemberRuntime {
   readonly models: Pick<MemberModels, 'holds' | 'list' | 'assertConfigurable' | 'applyTemplate'>;
   readonly topologyManager: Pick<TopologyManager, 'createProject' | 'createWorker'>;
   readonly presetService: Pick<CollaborationPresetService, 'launch'>;
+  closeMember(id: string): Promise<void>;
   pristineMain(): boolean;
   dispatchCoordinationTurn(agentId: string, input: { prompt: string }): Promise<{ terminalEvent: AgoraEvent }>;
 }
@@ -80,7 +81,7 @@ function within(root: string, path: string): boolean {
   return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
 }
 
-function projectPath(root: string, path: string): string {
+export function projectPath(root: string, path: string): string {
   const full = resolve(root, path);
   let parent = full;
   while (!existsSync(parent)) parent = dirname(parent);
@@ -104,6 +105,7 @@ export const teamInstructions = [
   '调整 Wave 预算时可配置 runtime.waveBudget（maxTotalTurns、maxDurationMin 默认均为 null，表示不限轮次和时长。仅用户明确要求时设置正数，恢复无限制用 null。maxParallelBranches 是并发上限，须为正整数。至少提供一项，未指定字段沿用当前生效值）；仅修改预算时可省略 chief 和 projects。禁止修改 runtime.defaultPermissionMode、fileIsolationMode、commons 等任何其他运行时或安全策略字段。',
   '根据 repositories 识别 Git 边界、pnpm 工作区、依赖和构建入口。默认每个独立仓库使用自己的 rootDir。单仓多模块共用该仓库 rootDir，用 focusPaths 列出相对仓库的职责目录或文件，例如 {rootDir: ".", focusPaths: ["packages/core"]}。不要按包缩小构建范围，除非用户明确要求隔离。职责范围用于分工，不限制同库配套修改。不要为 dist 或公共文件单设 PM。',
   'pm、worker（新成员默认配置）、workers 中每位成员都使用 {adapter, model?, effort?, fallbacks?}。GPT 对应 codex-app-server，Gemini 对应 agy-acp。用户没有指定具体型号时省略 model 和 effort。不要捏造型号，不可静默替换用户指定的引擎。',
+  'workers 默认增量合并。显式删除用 removeWorkers 列出短名，完整替换用 replaceWorkers=true。把临时成员列入 workers 即可转为常驻。拆分或迁移需先预览重组。',
   '简单项目可以没有 Worker。明确要求 Worker 时按指定人数配置。要求交叉审核时，配置两位 Worker 和 collaboration，author 和 reviewer 用项目内短名称，rotateRoles 控制下一项任务是否互换。不要臆造一个多余的 main 项目。',
   '交叉审核示例（JSON 也是有效 YAML）：{"projects":{"web":{"rootDir":"frontend","name":"前端","pm":{"adapter":"agy-acp"},"workers":{"gpt":{"adapter":"codex-app-server"},"gemini":{"adapter":"agy-acp"}},"collaboration":{"mode":"cross-review","author":"gpt","reviewer":"gemini","rotateRoles":true}}}}',
 ].join('\n');
@@ -172,6 +174,62 @@ export class TeamConfiguration {
     }
   }
 
+  // Persist operator-driven topology changes as a single, isolated YAML projection.
+  projectChanged(id: string) {
+    const { org } = this;
+    const { store } = org;
+    if (!store.getSetting('root')) return;
+    if (store.getSetting('org.active')) throw new Error('重组期间不能修改编制');
+    const { file } = this.paths();
+    if (org.lockManager.inspect(dirname(file))) throw new Error('配置目录正在写入');
+    const original = readConfig(file);
+    const doc = original?.trim() ? YAML.parseDocument(original) : new YAML.Document({ version: 1 });
+    if (doc.errors.length) throw doc.errors[0];
+    const before = doc.toJS({ maxAliasCount: MAX_YAML_ALIAS_COUNT }) ?? {};
+    const rows = { ...before.projects };
+    const next = { ...org.config, projects: { ...org.config.projects } };
+    const project = store.getProject(id)!;
+    if (project.status === 'archived') {
+      delete rows[id];
+      delete next.projects[id];
+    } else {
+      const prev = org.config.projects[id];
+      const spec: ProjectConfig = { ...prev, name: project.name, rootDir: relative(dirname(file), project.rootDir) || '.', workers: {} };
+      for (const p of store.listPrincipals().filter(p => p.projectId === id && p.active && p.tenure !== 'ephemeral')) {
+        const b = store.listAgentRuntimeBindings().find(b => b.agentId === p.agentId)?.binding;
+        if (!b || b.engineKind === 'scripted-mock') continue;
+        if (p.role === 'pm' && !b.modelInput) continue;
+        const explicit = b.userSelected ? b : (b.modelInput ?? {}) as Record<string, unknown>;
+        const template = AgentTemplateConfigSchema.parse({ adapter: b.engineKind, model: explicit.model, effort: explicit.effort, fallbacks: explicit.fallbacks });
+        if (p.role === 'pm') spec.pm = template;
+        else spec.workers![localId(id, p.agentId)] = prev?.workers?.[localId(id, p.agentId)] ?? template;
+      }
+      validateReviewPair(id, spec);
+      next.projects[id] = rows[id] = spec;
+    }
+    doc.set('projects', rows);
+    const content = doc.toString({ lineWidth: 0 });
+    parseAgoraConfig(YAML.parse(content));
+    if (readConfig(file) !== original) throw new Error('配置已被其他进程修改');
+    replaceConfig(file, content);
+    store.onRollback(() => original === undefined ? unlinkSync(file) : replaceConfig(file, original));
+    org.installTeam(next, false);
+    store.setSetting('team.preview', undefined);
+  }
+
+  promote(caller: AgentPrincipal, agentId: string) {
+    const { store, policyGate } = this.org;
+    if (policyGate.assertPrincipalActive(caller).role !== 'chief') throw new PolicyForbiddenError('只有 Chief 可以转正成员');
+    return store.transaction(() => {
+      const member = store.getPrincipal(agentId);
+      if (!member?.active || member.tenure !== 'ephemeral' || !member.projectId) throw new Error('请选择活跃的临时成员');
+      store.upsertPrincipal({ ...member, tenure: 'persistent', ownerWaveId: null });
+      this.projectChanged(member.projectId);
+      store.appendEvent('org.worker_promoted', { agentId });
+      return store.getPrincipal(agentId);
+    });
+  }
+
   launchReview(caller: AgentPrincipal, commandId: string, projectId: string, waveId: string,
     goal: string, acceptanceCriteria: string, targetDir?: string) {
     const rule = this.org.config.projects[projectId]?.collaboration;
@@ -193,6 +251,7 @@ export class TeamConfiguration {
     const { store } = org;
     const chief = org.policyGate.assertPrincipalActive(caller);
     if (chief.role !== 'chief') throw new PolicyForbiddenError('Only Chief can configure a workspace');
+    if (store.getSetting('org.active')) throw new Error('重组期间不能另行配置团队');
     const { root, file } = this.paths();
     const yaml = proposed.trim().replace(/^```(?:yaml|yml|json)?\s*\n([\s\S]*?)\n```$/i, '$1');
     const patch = TeamPatchSchema.parse(YAML.parse(yaml, { maxAliasCount: 0 }));
@@ -216,6 +275,7 @@ export class TeamConfiguration {
       projects: { ...org.config.projects },
     };
     const targets = new Map<string, string>();
+    const removals = new Set<string>();
     const members = org.models.list();
     const merge = (previous: AgentTemplateConfig | undefined, change: AgentTemplateConfig) =>
       previous?.adapter === change.adapter ? { ...previous, ...change } : change;
@@ -240,13 +300,14 @@ export class TeamConfiguration {
     for (const [field, value] of Object.entries(budgetPatch ?? {})) set(['runtime', 'waveBudget', field], value);
     for (const id of ids) {
       validName(id, 'project ID');
-      const input = patch.projects[id]!;
+      const { removeWorkers, replaceWorkers, ...input } = patch.projects[id]!;
       const live = store.getProject(id);
       const previous = next.projects[id];
       const saved = existingProjectIds.has(id) ? ProjectConfigSchema.safeParse(existing[id]).data : undefined;
       if (live && live.status !== 'active') throw new Error('项目已暂停或归档 ' + id);
       const path = input.rootDir ?? live?.rootDir ?? (input.focusPaths?.length ? '.' : id);
       const target = live && resolve(root, path) === live.rootDir ? live.rootDir : projectPath(root, path);
+      if (relative(root, target).split(sep).includes('.git')) throw new Error('项目目录不能位于 .git');
       if (live && live.rootDir !== target) throw new Error('禁止重绑定已有项目目录 ' + id);
       if (existingProjectIds.has(id) && !live) throw new Error('配置文件含工作区外的同名项目 ' + id);
       targets.set(id, target);
@@ -255,11 +316,9 @@ export class TeamConfiguration {
       for (const [name, template] of Object.entries(previous?.workers ?? {})) workers[localId(id, name)] = template;
       for (const m of members) {
         const p = store.getPrincipal(m.agentId);
-        if (p?.active && p.role === 'worker' && p.projectId === id && m.agentId.startsWith(id + '/') && m.engineKind !== 'scripted-mock') {
-          workers[localId(id, m.agentId)] = AgentTemplateConfigSchema.parse({
-            adapter: m.engineKind, model: m.model, effort: m.effort,
-            fallbacks: m.fallbacks.length ? m.fallbacks : undefined,
-          });
+        if (p?.active && p.tenure !== 'ephemeral' && p.role === 'worker' && p.projectId === id && m.agentId.startsWith(id + '/') && m.engineKind !== 'scripted-mock') {
+          const name = localId(id, m.agentId);
+          workers[name] ??= AgentTemplateConfigSchema.parse({ adapter: m.engineKind });
         }
       }
       const seen = new Set<string>();
@@ -273,6 +332,18 @@ export class TeamConfiguration {
         seen.add(key);
         workers[key] = merge(workers[key], template);
         remember(agentId, workers[key]!);
+      }
+      const removed = new Set((removeWorkers ?? []).map(name => localId(id, name)));
+      if (replaceWorkers) for (const key of Object.keys(workers)) if (!seen.has(key)) removed.add(key);
+      for (const key of removed) {
+        const agentId = id + '/' + key;
+        if (!workers[key] || seen.has(key)) throw new Error('请核对移除成员 ' + agentId);
+        if (org.isAgentBusy(agentId) || store.listTasks().some(t => (t.assignee === agentId || t.acceptor === agentId) &&
+            !['cancelled','failed','succeeded','superseded_by_quorum','timed_out','budget_exhausted'].includes(t.status)) ||
+            store.listWorktreeRecords().some(w => w.agentId === agentId && ['active','conflict'].includes(w.status)))
+          throw new Error('成员仍有未结任务 ' + agentId);
+        delete workers[key];
+        removals.add(agentId);
       }
       if (input.pm) {
         input.pm = merge(previous?.pm, input.pm);
@@ -288,6 +359,7 @@ export class TeamConfiguration {
       for (const field of ['name', 'rootDir', 'focusPaths', 'pm', 'worker', 'collaboration'] as const) {
         if (input[field] !== undefined || saved?.[field] === undefined) set([...base, field], spec[field]);
       }
+      if (removed.size) { set([...base, 'workers'], workers); continue; }
       for (const [name, template] of Object.entries(workers)) {
         const names = saved?.workers ?? {};
         const key = Object.hasOwn(names, id + '/' + name) ? id + '/' + name : name;
@@ -300,7 +372,7 @@ export class TeamConfiguration {
     parseAgoraConfig(afterRaw === null || afterRaw === undefined ? {} : afterRaw);
     const removeMain = ids.length > 0 && !ids.includes('main') && !existingProjectIds.has('main') && org.pristineMain();
     const result = {
-      file, preview, yaml: content, projects: ids, members: [...templates.keys()], replacedDefault: removeMain,
+      file, preview, yaml: content, projects: ids, removed: [...removals], members: [...templates.keys()], replacedDefault: removeMain,
       ...(budgetPatch ? { waveBudget: formatWaveBudget(nextWaveBudget) } : {}),
     };
     const output = fingerprint(content)!;
@@ -317,6 +389,15 @@ export class TeamConfiguration {
         if (org.lockManager.inspect(dirname(file))) throw new Error('配置目录正在写入，请稍后重试');
         store.setSetting('team.preview', undefined);
         org.installTeam(next, removeMain);
+        for (const agentId of removals) {
+          const p = store.getPrincipal(agentId);
+          if (!p) continue;
+          store.upsertPrincipal({ ...p, generation: p.generation + 1 }, false);
+          store.clearSessionCheckpoint(store.workspaceId + ':' + agentId);
+          store.setSetting('inbox:' + agentId, undefined);
+          store.onAfterCommit(() => { void org.closeMember(agentId).catch(() => {}); });
+          store.appendEvent('org.worker_updated', { agentId, active: false });
+        }
         for (const [id, target] of targets) {
           const spec = next.projects[id]!;
           const project = store.getProject(id);
@@ -330,13 +411,18 @@ export class TeamConfiguration {
             org.topologyManager.createProject(chief, 'setup:' + randomUUID(), {
               projectId: id, name: spec.name!, rootDir: target,
             });
-          } else if (project.name !== spec.name) {
-            store.upsertProject({ ...project, name: spec.name! });
+          } else if (project.name !== spec.name || !isDeepStrictEqual(project.focusPaths, spec.focusPaths ?? [])) {
+            store.upsertProject({ ...project, name: spec.name!, focusPaths: spec.focusPaths ?? [] });
           }
           const pm = org.policyGate.resolveProjectPm(id);
           for (const name of Object.keys(spec.workers ?? {})) {
             const agentId = id + '/' + name;
-            if (!store.getPrincipal(agentId)) org.topologyManager.createWorker(pm, 'setup:' + randomUUID(), { agentId });
+            const priorWorker = store.getPrincipal(agentId);
+            if (priorWorker?.tenure === 'ephemeral') {
+              store.upsertPrincipal({ ...priorWorker, tenure: 'persistent', ownerWaveId: null });
+              store.appendEvent('org.worker_promoted', { agentId });
+            }
+            if (!priorWorker) org.topologyManager.createWorker(pm, 'setup:' + randomUUID(), { agentId });
           }
           const prior = existingProjectIds.has(id) ? ProjectConfigSchema.safeParse(existing[id]).data : undefined;
           if (!isDeepStrictEqual(spec.collaboration, prior?.collaboration)) {

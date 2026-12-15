@@ -3,6 +3,7 @@ import type {
 } from '@agora/protocol';
 
 export interface StoredTask extends Task {
+  readonly projectEpoch?: number;
   readonly prePauseStatus: TaskStatus | null;
   readonly pausedAt: number | null;
   readonly targetDir: string | null;

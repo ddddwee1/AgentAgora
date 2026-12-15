@@ -28,13 +28,14 @@ export const schema = {
   principals: table('agent_id', {
     workspace_id: text, agent_id: text, role: text, project_id: optionalText, generation: integer,
     allowed_scopes_json: text, file_scope_json: text, active: one,
+    tenure: text + " DEFAULT 'persistent'", owner_wave_id: optionalText, project_epoch: one,
   }),
   waves: table('wave_id', {
     wave_id: text, workspace_id: text, goal: text, status: text, budget_json: text, active_duration_ms: zero,
     active_interval_started_at: optionalInt, total_turns_used: zero, cancelled_by_user: zero, ...timestamps,
   }),
   tasks: table('task_id', {
-    task_id: text, wave_id: text, workspace_id: text, project_id: text, title: text, required: one,
+    task_id: text, wave_id: text, workspace_id: text, project_id: text, project_epoch: one, title: text, required: one,
     assignee: text, acceptor: text, acceptance_criteria: text, status: text, pre_pause_status: optionalText,
     paused_at: optionalInt, revision: one, target_dir: optionalText, ...timestamps,
   }),
@@ -106,6 +107,15 @@ export const schema = {
     answers_json: optionalText, answered_by: optionalText, consumed: zero, delivered_attempt_id: optionalText,
     expires_at: optionalInt, ...timestamps,
   }),
+  contract_owners: table('contract_id', {
+    workspace_id: text, contract_id: text, owner_project_id: optionalText, owner_epoch: optionalInt, transferred_at: integer, reorg_id: text,
+  }),
+  org_reorgs: table('reorg_id', {
+    workspace_id: text, reorg_id: text, phase: text, record_json: text, ...timestamps,
+  }),
+  workspace_tool_assets: table('asset_type, name, version', {
+    workspace_id: text, asset_type: text, name: text, version: text, status: text, record_json: text, ...timestamps,
+  }),
   contracts: table('contract_id, revision', {
     workspace_id: text, contract_id: text, revision: integer, publisher_project_id: text,
     published_by_agent_id: text, schema_payload: text, changelog: "TEXT NOT NULL DEFAULT ''",
@@ -129,6 +139,7 @@ export const schema = {
   }),
   projects: table('project_id', {
     workspace_id: text, project_id: text, name: text, root_dir: text, pm_agent_id: text, status: text,
+    epoch: one, epoch_started_seq: zero, focus_paths_json: emptyList, lineage_json: optionalText,
     ...timestamps,
   }),
   kb_promotions: table('proposal_id', {

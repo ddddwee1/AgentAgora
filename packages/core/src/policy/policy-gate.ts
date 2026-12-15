@@ -107,7 +107,14 @@ export class PolicyGate {
   }
 
   /** Enforces channel / agent-to-agent send permissions per Rev 2.3 §3.3 matrix. */
+  channelStart(scopeId: string) {
+    const ids = parsePmDmProjects(scopeId) ?? (scopeId.startsWith('project:') ? [scopeId.slice(8)] : []);
+    return Math.max(0, ...ids.map(id => this.store.getProject(id)?.epochStartedSeq ?? 0));
+  }
+
   assertCanSendMessage(caller: AgentPrincipal, scopeId: string, recipientAgentId?: string): void {
+    if (parsePmDmProjects(scopeId)?.some(id => this.store.getProject(id)?.status === 'archived'))
+      deny('归档项目的私聊仅供查阅');
     const verified = this.assertPrincipalActive(caller);
 
     if (verified.role === 'chief') {

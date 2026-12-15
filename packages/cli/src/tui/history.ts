@@ -11,6 +11,8 @@ export function conversationPage(agentId: string, events: readonly PersistentWor
       result.push({ seq, text: '› ' + p.body });
       continue;
     }
+    if (eventType === 'channel.message' && p.scopeId === 'project:' + agentId.split('/')[0] &&
+        String(p.body).startsWith('[ORG_REORG')) result.push({ seq, text: String(p.body) });
     if (p.agentId !== agentId) continue;
     const text = eventType === 'turn.message_final' ? p.text :
       eventType === 'turn.terminal' && !p.mirrorsMessage ? p.finalText : undefined;

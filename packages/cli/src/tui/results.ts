@@ -7,7 +7,7 @@ export const taskLabels: Record<TaskStatus, string> = {
   cancelled: '已取消', superseded_by_quorum: '已收束',
 };
 
-type Delivery = { title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
+type Delivery = { evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
 
 const waveLabels: Record<string, string> = {
   ...taskLabels, partial_success: '部分完成', awaiting_human: '等待处理',
@@ -20,6 +20,12 @@ export function commandReceipt(args: string[], output: string): string {
   let result;
   try { result = JSON.parse(text); } catch { return text; }
   if (!result || typeof result !== 'object') return text;
+  if (result.reviewer?.agentId) {
+    const r = result.reviewer;
+    return ['直接审阅 · ' + r.agentId + ' · ' + [r.model, r.effort].filter(Boolean).join(' · '),
+      waveLabels[result.status] ?? result.status, ...((result.deliveries ?? []) as Delivery[]).map(d =>
+        [d.evidence, d.review].filter(Boolean).join('\n'))].filter(Boolean).join('\n');
+  }
   if (Array.isArray(result)) {
     if (args[0] !== 'model') return text;
     return (result as MemberModel[]).map(m => [m.agentId, m.engineKind, m.model ?? '未载入', m.effort ?? '未载入',

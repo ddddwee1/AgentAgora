@@ -111,7 +111,7 @@ export class ParallelWorktrees {
           this.store.listAttempts(task.taskId).length) continue;
       const project = this.store.getProject(task.projectId);
       const member = this.store.getPrincipal(task.assignee);
-      if (!project || project.status !== 'active' || !member?.active ||
+      if (!project || !['active', 'draining'].includes(project.status) || !member?.active ||
           !member.fileScope.writableRoots.includes(project.rootDir) ||
           (task.targetDir && task.targetDir !== project.rootDir)) continue;
       if (!existsSync(project.rootDir)) continue;
@@ -177,7 +177,7 @@ export class ParallelWorktrees {
     let waiting = false;
     for (const task of tasks) {
       const data = this.state(task.taskId);
-      if (!data?.approved || task.status !== 'pending' || this.store.getProject(task.projectId)?.status !== 'active') continue;
+      if (!data?.approved || task.status !== 'pending' || !['active', 'draining'].includes(this.store.getProject(task.projectId)?.status ?? '')) continue;
       try {
         const wt = this.checkout(task, data);
         if (awaitingReview.has(wt.repoRoot)) continue;

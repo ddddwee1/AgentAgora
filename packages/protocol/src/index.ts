@@ -4,3 +4,4 @@ export * from './domain.js';
 export * from './commons.js';
 export * from './config.js';
 export * from './rpc.js';
+export * from './evolution.js';

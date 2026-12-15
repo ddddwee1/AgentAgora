@@ -204,7 +204,7 @@ export class UserWorkspace {
         if (org.isAgentBusy(chief.agentId)) conflict('SESSION_BUSY', 'Chief busy. Resume --wave ' + waveId);
         const prompt = [
           '[LAUNCH] waveId=' + waveId + ' Projects=' + JSON.stringify(org.team.routing()),
-          '请立即用 agora_handoff(action="delegate") 在此 waveId 创建至少一项任务，写明验收标准。将任务交给对应项目的 PM。按用户要求设置成员和模型。无需等待结果，交由 Daemon 调度。',
+          '请立即在此 waveId 用 agora_handoff 创建任务，写明验收标准。审阅、互审或第二意见用 action="consult" 直接邀请只读成员，无需 PM 中转。项目实施用 delegate 交给对应 PM。按用户要求设置成员和模型。无需等待结果，交由 Daemon 调度。',
           store.getSetting('readOnly.wave:' + waveId) ? '只读分析，不修改文件。' : '',
           wave.goal,
         ].join('\n');

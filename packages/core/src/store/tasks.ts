@@ -37,13 +37,18 @@ export abstract class TasksStore extends SqlStore {
     'waveId' | 'projectId' | 'title' | 'assignee' | 'acceptor' | 'acceptanceCriteria',
     'readOnly' | 'taskId' | 'required' | 'status' | 'targetDir'>): StoredTask {
     const now = this.clock.now();
+    if (this.one('projects', { projectId: params.projectId })?.status === 'draining')
+      throw new Error('项目正在重组，暂不接受新任务');
+    const assignee = this.one('principals', { agentId: params.assignee });
+    if (assignee?.tenure === 'ephemeral' && assignee.ownerWaveId !== params.waveId)
+      throw new Error('临时成员仅可参与所属目标');
     const taskId = params.taskId ?? `task-${randomUUID().slice(0, 8)}`;
     const status = params.status ?? 'ready';
     const task = {
       taskId, ...fields(params, 'waveId', 'projectId', 'assignee', 'acceptor'), required: params.required !== false, status,
     };
     this.insert('tasks', {
-      ...task, title: params.title, acceptanceCriteria: params.acceptanceCriteria, prePauseStatus: null, pausedAt: null,
+      ...task, projectEpoch: this.one('projects', { projectId: params.projectId })?.epoch ?? 1, title: params.title, acceptanceCriteria: params.acceptanceCriteria, prePauseStatus: null, pausedAt: null,
       revision: 1, targetDir: params.targetDir ?? null, createdAt: now, updatedAt: now,
     });
     const readOnly = params.readOnly || this.getSetting<boolean>('readOnly.wave:' + params.waveId);
@@ -64,6 +69,8 @@ export abstract class TasksStore extends SqlStore {
     'status' | 'prePauseStatus' | 'pausedAt' | 'assignee' | 'targetDir'> & { bumpRevision?: boolean }): StoredTask {
     const current = required(this.getTask(taskId), 'Task', taskId);
     const now = this.clock.now();
+    if (patch.status && current.projectEpoch !== (this.one('projects', { projectId: current.projectId })?.epoch ?? 1))
+      throw new Error('历史任务不能在新一代项目中重新执行');
     const status = patch.status ?? current.status;
     const assignee = patch.assignee ?? current.assignee;
     const revision = current.revision + (patch.bumpRevision ? 1 : 0);

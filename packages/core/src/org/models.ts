@@ -129,6 +129,10 @@ export class MemberModels {
       if (update) throw new Error('No workspace configuration');
       return;
     }
+    if (store.getSetting('org.active')) {
+      if (update) throw new Error('重组期间不能更新模型配置文件');
+      return;
+    }
     const original = readConfig(file);
     const doc = original?.trim() ? YAML.parseDocument(original) : new YAML.Document({ version: 1 });
     if (doc.errors.length) {
@@ -171,8 +175,7 @@ export class MemberModels {
     );
     const projects = { ...config.projects };
     for (const [key, existing] of Object.entries(projects)) {
-      const source = parsed.projects[key];
-      if (!source) continue;
+      const source = parsed.projects[key] ?? {};
       const { pm, worker, workers, ...project } = existing;
       projects[key] = { ...project, ...(source.pm && { pm: source.pm }), ...(source.worker && { worker: source.worker }),
         ...(source.workers && { workers: source.workers }) };

@@ -16,7 +16,7 @@ export interface KnowledgeServiceOptions extends PromotionOptions {
   readonly kbPromotionPolicy: 'chief-review' | 'require-approval';
 }
 
-/** Workers propose L1 entries, project PMs verify and nominate them, and the Chief reviews only L2 proposals. */
+/** Workers propose L1 entries, project PMs verify and nominate them, and the Chief reviews nominated snapshots. */
 export class KnowledgeService extends PromotionService<StoredKbPromotionProposal> {
   private readonly l1Vault: ProjectKnowledgeVault;
 
@@ -45,18 +45,22 @@ export class KnowledgeService extends PromotionService<StoredKbPromotionProposal
     const verified = this.policyGate.assertPrincipalActive(caller);
     const { query = '', scope, kind, limit = 20, includeSuperseded, includeDrafts } = input;
     const { projectId, role } = verified;
+    if (scope && !scope.startsWith('project:') && !['all','workspace','global','L1','L1.5','L2'].includes(scope))
+      throw new Error('未知的知识范围');
     if (scope?.startsWith('project:')) {
       const project = scope.slice('project:'.length);
       this.policyGate.assertCanAccessProjectL1(verified, project, 'read');
       return this.l1Vault.searchEntries(project, query, { kind, limit, includeDrafts });
     }
 
-    const commons = this.getCommonsCoordinator();
-    const hits = commons && (!scope || scope === 'global' || scope === 'L2')
-      ? commons.searchKnowledge(query, { kind, limit, includeSuperseded }) : [];
-    if ((!scope || scope === 'all') && role !== 'chief' && projectId) {
+    const all = !scope || scope === 'all';
+    const hits: KnowledgeSearchHit[] = [];
+    if ((all || scope === 'L1') && role !== 'chief' && projectId)
       hits.push(...this.l1Vault.searchEntries(projectId, query, { kind, limit, includeDrafts: includeDrafts ?? role === 'pm' }));
-    }
+    if (all || scope === 'workspace' || scope === 'L1.5')
+      hits.push(...this.l1Vault.searchEntries('@workspace', query, { kind, limit }).filter(h => h.status === 'verified' || includeSuperseded));
+    if (all || scope === 'global' || scope === 'L2')
+      hits.push(...this.getCommonsCoordinator()?.searchKnowledge(query, { kind, limit, includeSuperseded }) ?? []);
     return hits.slice(0, limit);
   }
 
@@ -73,11 +77,17 @@ export class KnowledgeService extends PromotionService<StoredKbPromotionProposal
       return doc ? this.l1DocToHit(doc) : null;
     }
 
-    if (!input.scope && verified.role !== 'chief' && verified.projectId) {
+    if ((!input.scope || input.scope === 'all' || input.scope === 'L1') && verified.role !== 'chief' && verified.projectId) {
       const localDoc = this.l1Vault.readEntry(verified.projectId, input.entryId);
       if (localDoc) return this.l1DocToHit(localDoc);
     }
 
+    if (input.scope === 'L1') return null;
+    if (!input.scope || ['all', 'L1.5', 'workspace'].includes(input.scope)) {
+      const doc = this.l1Vault.readEntry('@workspace', input.entryId);
+      if (doc) return this.l1DocToHit(doc);
+      if (input.scope && input.scope !== 'all') return null;
+    }
     return this.getCommonsCoordinator()?.readKnowledge(input.entryId) ?? null;
   }
 

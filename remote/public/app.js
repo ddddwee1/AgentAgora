@@ -1,4 +1,4 @@
-import { enterAction } from './composer.js';
+import { bindEditor } from './composer.js';
 import { lexer } from './marked.js';
 import { createMarkdown } from './markdown.js';
 
@@ -67,7 +67,7 @@ function notify(text, failure = false) {
 }
 function modal(title, ...body) {
   $('modalTitle').textContent = title;
-  $('modalBody').replaceChildren(...body);
+  $('modalBody').replaceChildren(...body.filter(node => node != null && node !== false));
   if (!$('modal').open) $('modal').showModal();
 }
 const closeModal = () => $('modal').close();
@@ -471,21 +471,24 @@ const setTab = (next) => {
 function renderRoster() {
   const query = $('query').value.trim().toLowerCase();
   const list = state.orgNodes.filter((n) => (n.agentId + ' ' + modelLabel(modelFor(n.agentId))).toLowerCase().includes(query));
-  if (!dirty('roster', [agent, list, state.models])) return;
+  if (!dirty('roster', [agent, list, state.models, state.retired])) return;
   $('teamSize').textContent = state.orgNodes.length;
   const rows = [];
   let project;
   for (const n of list) {
     if (n.projectId && project !== n.projectId) {
       project = n.projectId;
-      rows.push(div('group', icon('folder'), project));
+      rows.push(div('group', icon('folder'), project, n.epoch > 1 && tag('第 ' + n.epoch + ' 代')));
     }
     const m = modelFor(n.agentId);
     const node = button('', () => selectAgent(n.agentId, tab === 'models' ? 'models' : 'chat'), 'person' + (agent === n.agentId ? ' active' : ''));
     node.title = `${name(n.agentId)} · ${statusText(n)} · ${modelLabel(m)}`;
     node.append(...memberView(n, m));
+    if (n.temporary) node.append(tag('临时', 'good'));
     rows.push(node);
   }
+  if (state.retired?.length && !query) rows.push(el('details', 'pastMembers',
+    el('summary', '', '已归档或暂停成员 · ' + state.retired.length), ...state.retired.map(id => p(id, 'muted'))));
   $('roster').replaceChildren(...(rows.length ? rows : [div('muted', '没有匹配的成员')]));
 }
 function taskCard(task) {
@@ -593,7 +596,8 @@ function modelCard(m) {
 }
 function renderRequests() {
   const a = state.pendingApprovals[0], q = state.pendingUserInputs[0], hold = state.models?.find((m) => m.hold);
-  if (!dirty('request', [a, q, hold])) return;
+  const r = state.activeReorg;
+  if (!dirty('request', [a, q, hold, r])) return;
   const callout = (...nodes) => $('request').replaceChildren(div('callout', ...nodes));
   if (a) {
     const allowed = (opt) => !a.allowOptions || a.allowOptions.includes(opt);
@@ -617,6 +621,20 @@ function renderRequests() {
     callout(el('b', '', '需要你的答复'), p(q.summary), button('回答问题', openReply));
   } else if (hold) {
     callout(p(hold.hold.message), button('选择模型', () => selectAgent(hold.agentId, 'models')));
+  } else if (r) {
+    const phases = { previewed: '待确认', draining: '等待任务结束', offboarding: '结项中', coordinating: '交接中', committing: '切换中' };
+    const title = r.sources.join('、') + ' → ' + (r.targets.join('、') || '归档');
+    const execute = (verb) => { closeModal(); action(['reorg', verb, r.reorgId], 'chief'); };
+    const inspect = () => modal('团队重组 · ' + phases[r.phase], p(title),
+      r.error && p(r.error, 'warn'),
+      p('已结项 ' + r.offboarded + ' / ' + r.sources.length + ' · 阻塞 ' + r.blockers.length),
+      ...[...r.warnings, ...r.blockers].map(text => p(text, 'muted')),
+      r.details && markdown(r.details),
+      div('actions', gap(), r.phase !== 'committing' && button('取消重组', () => execute('cancel'), 'secondary'),
+        r.phase === 'previewed' && button('确认开始', () => execute('start'), 'primary'),
+        r.phase === 'coordinating' && r.allocated && button('确认切换团队', () => execute('commit'), 'primary')));
+    callout(stack('团队重组 · ' + (phases[r.phase] || r.phase), title + ' · 阻塞 ' + r.blockers.length + ' · 结项 ' + r.offboarded),
+      button('查看', inspect));
   } else {
     $('request').replaceChildren();
   }
@@ -746,7 +764,7 @@ function refreshComposer() {
   const mode = $('mode').value;
   $('afterTask').hidden = mode !== 'run' || !state.canUpgrade || handoff || !!state.deployment?.automatic;
   if ($('afterTask').hidden) $('upgradeAfter').checked = false;
-  $('draft').placeholder = HINTS[mode];
+  if ($('draft').placeholder !== HINTS[mode]) $('draft').placeholder = HINTS[mode];
   const target = mode === 'message' ? receiver || agent : mode === 'command' ? agent : 'chief';
   $('context').textContent =
     mode === 'setup' ? '配置预览 · 确认后才写入' : (mode === 'command' ? '工作区命令  ·  ' : '发送给  ') + name(target);
@@ -815,6 +833,7 @@ function submit() {
 function picker() {
   const options = [
     ['工作区状态', '/status'], ['列出所有模型', '/model list'], ['工作副本', '/worktree list'],
+    ['直接邀请审阅者', '/consult ' + currentProject() + ' '],
     ['查看项目改动', '/changes --project ' + currentProject()], ['继续目标', '/run --wave '],
     ['创建 Worker', '/worker add '], ['暂停项目', '/project pause '], ['恢复项目', '/project resume '],
     ['重试缺少交付物的任务', '/task retry '], ['输入命令', '/'],
@@ -872,16 +891,8 @@ $('draft').oninput = () => {
   refreshComposer();
 };
 $('send').onclick = submit;
-$('draft').onkeydown = (e) => {
-  const action = enterAction(e, mobile.matches, matchMedia('(pointer: coarse)').matches);
-  if (!action || !e.cancelable) return;
-  e.preventDefault();
-  if (action === 'send') return submit();
-  const field = e.currentTarget;
-  if (field.value.length - (field.selectionEnd - field.selectionStart) >= field.maxLength) return;
-  field.setRangeText('\n', field.selectionStart, field.selectionEnd, 'end');
-  field.dispatchEvent(new Event('input', { bubbles: true }));
-};
+bindEditor($('draft'), submit, closePanels, () =>
+  mobile.matches || navigator.maxTouchPoints > 0 || matchMedia('(any-pointer: coarse), (hover: none)').matches);
 function upgradePanel(initial) {
   const config = state?.deployment ?? {};
   closePanels();
@@ -946,5 +957,4 @@ for (const b of document.querySelectorAll('[data-action]')) {
     (QUICK_ACTIONS[b.dataset.action] || (() => compose(b.dataset.action)))();
   };
 }
-document.onkeydown = (e) => e.key === 'Escape' && closePanels();
 fetch('/api/session').then((r) => (r.ok ? connect() : signIn())).catch(signIn);

@@ -15,6 +15,14 @@ export abstract class CollaborationStore extends SqlStore {
         )
         .get(this.workspaceId, params.contractId) as { rev: number };
       const revision = Number(row.rev) + 1;
+      const registered = this.db.prepare('SELECT owner_project_id,owner_epoch FROM contract_owners WHERE workspace_id=? AND contract_id=?')
+        .get(this.workspaceId, params.contractId);
+      const id = params.publisherProjectId;
+      const project = this.one('projects', { projectId: id });
+      if (registered ? registered.owner_project_id !== id || registered.owner_epoch !== project?.epoch :
+          revision > 1 && this.getContract(params.contractId)?.publisherProjectId !== id)
+        throw new Error('契约已停用或归其他项目维护');
+      if (project?.status === 'archived') throw new Error('归档项目不能发布契约');
       const now = this.clock.now();
       this.insert('contracts', {
         contractId: params.contractId, revision, publisherProjectId: params.publisherProjectId,
@@ -54,8 +62,10 @@ export abstract class CollaborationStore extends SqlStore {
     });
   }
 
-  listChannelMessages(scopeId?: string, limit = 200): ChannelMessage[] {
-    return this.select('channel_messages', scopeId ? { scopeId } : {}, 'workspace_seq', limit);
+  listChannelMessages(scopeId?: string, limit = 200, minSeq = 0): ChannelMessage[] {
+    if (!scopeId) return this.select('channel_messages', {}, 'workspace_seq DESC', limit).reverse();
+    const recent = this.select('channel_messages', { scopeId }, 'workspace_seq DESC', limit);
+    return recent.filter(m => m.workspaceSeq >= minSeq).reverse();
   }
 
   upsertBoardItem(params: {

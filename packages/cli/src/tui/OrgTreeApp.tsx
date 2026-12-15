@@ -35,6 +35,7 @@ const helpRows = [
   '编辑时可点击定位，用 ← →、Home、End 移动光标。',
   'Enter  发送       Ctrl+U  清空       Esc  取消编辑',
   'v  切换鼠标接管。关闭后可用终端原生方式复制。',
+  '/consult 项目 审阅要求 --model 型号 --effort 强度  直接审阅',
   '自开发模式  /upgrade local 本机 · remote 远端 · full 完整升级',
   '/upgrade auto on 或 off  交付成功后自动发布并升级',
   'R  打开远程分享面板      p  编辑引擎与角色预设',
@@ -73,7 +74,7 @@ function Roster({ bind, state, width, height, select }: {
     {state.orgNodes.slice(start, start + height).map(node => {
       const selected = node.agentId === state.focusedAgentId;
       const lead = (selected ? '▶ ' : '  ') + (node.depth === 2 ? '  ' : '');
-      const name = fit(lead + (node.role === 'chief' && node.agentId === 'chief' ? 'Chief' : node.agentId), width - 5);
+      const name = fit(lead + (node.temporary ? '临时 ' : (node.epoch ?? 1) > 1 ? '第' + node.epoch + '代 ' : '') + (node.role === 'chief' && node.agentId === 'chief' ? 'Chief' : node.agentId), width - 5);
       const gap = ' '.repeat(Math.max(1, width - displayWidth(name) - 4));
       return (
         <Box key={node.agentId} height={1} width={width} ref={bind({ click: () => select(node.agentId) })}>
@@ -134,7 +135,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const tooSmall = cols < 40 || rows < 13;
   const compact = cols < 88;
   const tall = rows >= 18;
-  const headerHeight = tall ? 2 : 1;
+  const reorg = state.activeReorg;
+  const headerHeight = (tall ? 2 : 1) + (reorg ? 1 : 0);
   const dockHeight = alert ? (tall ? 3 : 2) : 0;
   const panelHeight = Math.max(5, rows - headerHeight - dockHeight - (tall ? 5 : 4));
   const rosterWidth = small ? 0 : Math.max(21, Math.min(36, Math.floor(cols * 0.29)));
@@ -153,6 +155,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       '完整升级将推送至 ' + remote.settings().destination,
       '交付后自动完整升级 · ' + (automatic ? '开' : '关') + '  /upgrade auto on|off',
     ] : []),
+    ...(state.retired?.length ? ['已归档或暂停成员  ' + state.retired.length + ' · ' + state.retired.slice(-4).join('、')] : []),
     '退出 TUI 即断开。按 R 确认，Esc 返回。',
   ] : task ? [
     task.title, '执行人  ' + task.assignee + ' · ' + taskLabels[task.status],
@@ -416,6 +419,14 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
           ' · 待核对 ' + scheduler.needsReconciliation + (scheduler.quotaWaiting ? ' · 配额 ' + scheduler.quotaWaiting : ''), cols - 12)}</Text>
       </Box>}
 
+      {reorg && <Box height={1} columnGap={1}>
+        <Box flexGrow={1}><Text color="yellow" wrap="truncate-end">{'重组 ' + reorg.sources.join('、') + ' → ' +
+          (reorg.targets.join('、') || '归档') + ' · ' + reorg.phase + ' · 阻塞 ' + reorg.blockers.length + ' · 结项 ' + reorg.offboarded}</Text></Box>
+        {button('详情', () => begin('command', '/reorg status ' + reorg.reorgId))}
+        {reorg.phase === 'previewed' && button('开始', () => { void onLine?.('/reorg start ' + reorg.reorgId, chief); }, { confirmId: 'start-' + reorg.reorgId })}
+        {reorg.allocated && reorg.phase === 'coordinating' && button('切换', () => { void onLine?.('/reorg commit ' + reorg.reorgId, chief); }, { confirmId: 'commit-' + reorg.reorgId })}
+        {reorg.phase !== 'committing' && button('取消', () => { void onLine?.('/reorg cancel ' + reorg.reorgId, chief); })}
+      </Box>}
       <Box height={panelHeight}>
         {!small && (
           <Box flexDirection="column" width={rosterWidth} borderStyle="round" borderColor="gray"

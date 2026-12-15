@@ -42,14 +42,14 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       scopeId: 'string', toAgentId: 'string', body: 'string',
     }),
   tool('agora_handoff',
-    'Delegate tasks, submit/review artifacts, or launch presets. A PM may execute directly with independent review. For an explicit user request to create Workers, delegate to the PM with requestedWorkerIds.',
+    'For independent review use consult (Chief only): projectId, title, optional council itemId, reviewerWorkerId and workerModels. Returns the actual reviewer model. No PM relay. For implementation delegate to a PM, optionally requesting Workers.',
     ['action'], {
-      action: choices('delegate', 'submit_artifact', 'review_artifact', 'launch_preset'),
+      itemId: 'string', action: choices('consult', 'delegate', 'submit_artifact', 'review_artifact', 'launch_preset'),
       commandId: 'string', waveId: 'string', projectId: 'string', title: 'string', assignee: 'string',
       acceptor: 'string',
       workerModels: {
         type: 'object',
-        description: 'Optional per-Worker overrides keyed by requestedWorkerIds, each {adapter, model, effort?}.'
+        description: 'Per-member overrides keyed by reviewerWorkerId or requestedWorkerIds, each {adapter, model, effort?}. Required for explicit model instructions.'
       },
       requestedWorkerIds: {
         type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1, uniqueItems: true,
@@ -94,7 +94,7 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
   tool('agora_configure',
     'Chief only in direct user conversation. Inspect workspace directories and wave budget, then preview or apply a team/budget YAML patch. Creates project PMs and their Workers and syncs agora.config.yaml. No wave.',
     ['action'], {
-      action: choices('inspect', 'preview', 'apply'),
+      action: choices('inspect', 'preview', 'apply', 'promote'), agentId: 'string',
       yaml: {
         type: 'string',
         description: 'YAML or JSON object with projects, chief, and/or runtime.waveBudget. Follow the format from inspect.'
@@ -110,6 +110,10 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       commandId: 'string', projectId: 'string', name: 'string', rootDir: 'string', pmAgentId: 'string',
       engineKind: 'string', model: 'string', effort: choices('low', 'medium', 'high', 'xhigh', 'max'),
     }, ['chief']),
+  tool('agora_reorg',
+    'Chief only. For split, merge, relocate, rescope or archive: preview {plan:{kind,sources,targets,offboarding?}}, then wait for user start. inspect_assets returns verified handover material. submit_allocation {allocation:{onboardingBriefs,knowledgeOps,toolOps,skillOps,contractTransfers,boardCarryovers}} then commit. Use status or cancel with reorgId.',
+    ['action'], { action: choices('preview','start','status','inspect_assets','submit_allocation','commit','cancel'),
+      reorgId: 'string', plan: 'object', allocation: 'object' }, ['chief']),
   tool('agora_manage_worker',
     'PM-only own-project team & worktree management (create/pause/resume/retire/bump_generation/list workers; create/list/merge/cleanup worktrees).',
     ['action'], {
@@ -123,10 +127,11 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       postMergeChecksPassed: 'boolean', force: 'boolean',
     }, ['pm']),
   tool('agora_kb',
-    'Role-scoped L1/L2 Shared Knowledge Base (search/read/list, L1 propose/review, L2 nominate/promote, divergence resolution).',
+    'Role-scoped L1/workspace/L2 Shared Knowledge Base (search/read/list, L1 propose/review, L2 nominate/promote, divergence resolution).',
     ['action'], {
       action: choices(
         'search', 'read', 'list', 'propose_l1', 'review_l1', 'nominate_l2', 'promote_l2',
+        'write_workspace', 'deprecate_workspace', 'nominate_workspace', 'review_workspace_promotion',
         'list_promotions', 'list_divergences', 'resolve_divergence',
       ),
       commandId: 'string', query: 'string', scope: 'string', entryId: 'string', proposalId: 'string',
@@ -135,15 +140,15 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       verdict: 'string', note: 'string', competingIds: strings(),
     }),
   tool('agora_tool',
-    'Role-scoped L1/L2 Shared Tool & Skill Ecosystem (list/inspect/run hot-invoke, L1 register/self_test/review, L2 nominate/promote/revoke_global, skills).',
+    'Role-scoped L1/workspace/L2 Shared Tool & Skill Ecosystem (list/inspect/run hot-invoke, L1 register/self_test/review, L2 nominate/promote/revoke_global, skills).',
     ['action'], {
       action: choices(
         'list', 'inspect', 'run', 'register_l1', 'self_test_l1', 'review_l1', 'nominate_l2',
         'list_promotions', 'promote_l2', 'revoke_global', 'skill_register_l1', 'skill_nominate_l2',
-        'skill_list', 'skill_load',
+        'nominate_workspace', 'review_workspace_promotion', 'revoke_workspace', 'skill_list', 'skill_load',
       ),
       commandId: 'string', name: 'string', version: 'string', scope: 'string', includeUnenabled: 'boolean',
-      input: {}, manifest: 'object', files: 'object', runSelfTest: 'boolean', verdict: 'string',
+      assetType: choices('tool', 'skill'), input: {}, manifest: 'object', files: 'object', runSelfTest: 'boolean', verdict: 'string',
       note: 'string', proposalId: 'string', reason: 'string', skillMarkdown: 'string',
     }),
 ];

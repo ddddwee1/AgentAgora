@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { AgentPrincipal, EngineKind, KnowledgeKind, WaitGroupQuorum } from '@agora/protocol';
 import { formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, teamInstructions, formatPmDmScope, PolicyForbiddenError, RevisionConflictError,
+  type AgoraOrchestrator, consult, workerSelections, requireModel, teamInstructions, formatPmDmScope, PolicyForbiddenError, RevisionConflictError,
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
 
@@ -49,7 +49,21 @@ export class RoleScopedMcpRouter {
     });
     const fallback = toolName === 'agora_dependency' ? 'list' : toolName === 'agora_board' ? 'read' : '';
     const action = String(args.action ?? fallback);
+    const frozen = store.getSetting<string[]>('org.frozen');
+    const execution = org.getActiveExecutionContextForAgent(principal.agentId);
+    if (execution && store.getSetting('consult:' + execution.taskId) &&
+        !(toolName === 'agora_handoff' && action === 'submit_artifact') && toolName !== 'agora_context')
+      throw new PolicyForbiddenError('直接审阅只可读取指定材料并向 Chief 提交报告');
+    if (principal.projectId && frozen?.includes(principal.projectId) &&
+        !['agora_context','agora_roster','agora_read_channel'].includes(toolName) &&
+        !(['agora_board','agora_kb','agora_tool'].includes(toolName) && ['read','search','list','inspect','skill_load'].includes(action)))
+      throw new PolicyForbiddenError('结项期间只允许读取资料');
+    if (toolName === 'agora_reorg') return org.evolution.handle(action, args);
     if (toolName === 'agora_kb' || toolName === 'agora_tool') {
+      if (['write_workspace', 'deprecate_workspace', 'nominate_workspace', 'review_workspace_promotion', 'revoke_workspace'].includes(action)
+        || (action === 'nominate_l2' && args.scope === 'workspace')) {
+        return org.library.manage(principal, commandId, toolName === 'agora_kb' ? 'knowledge' : args.assetType === 'skill' ? 'skill' : 'tool', args);
+      }
       const service = toolName === 'agora_kb' ? knowledgeService : toolService;
       if (action === 'list_promotions') return { proposals: service.listPendingPromotions(principal) };
       if (action === 'promote_l2') return service.reviewL2Promotion(principal, commandId, {
@@ -65,6 +79,7 @@ export class RoleScopedMcpRouter {
         const activeExecution = org.getActiveExecutionContextForAgent(principal.agentId);
         const chief = principal.role === 'chief';
         const tasks = store.listTasks(chief ? undefined : { projectId: principal.projectId! })
+          .filter(t => chief || t.projectEpoch === (principal.projectEpoch ?? 1))
           .map(({ taskId, waveId, projectId, status, revision, title, assignee, acceptor }) => ({
             taskId, waveId, projectId, ...(chief ? {} : { title, assignee, acceptor }), status, revision,
           }));
@@ -85,7 +100,7 @@ export class RoleScopedMcpRouter {
         const audit = args.audit === true;
         policyGate.assertCanReadChannel(principal, scopeId, { audit });
         const limit = typeof args.limit === 'number' ? args.limit : 100;
-        return { scopeId, messages: store.listChannelMessages(scopeId, limit) };
+        return { scopeId, messages: store.listChannelMessages(scopeId, limit, principal.role === 'chief' && audit ? 0 : policyGate.channelStart(scopeId)) };
       }
 
       case 'agora_send': {
@@ -158,6 +173,14 @@ export class RoleScopedMcpRouter {
       }
 
       case 'agora_handoff': {
+        const direct = (input: Record<string, unknown>) => {
+          const { replayed, result } = store.executeIdempotentCommand({
+            actorKey, commandId, commandType: 'handoff.consult', payload: input,
+            handler: () => consult(org, principal, input),
+          });
+          return { replayed, ...result };
+        };
+        if (action === 'consult') return direct(args);
         if (action === 'delegate') {
           if (principal.role === 'worker') {
             throw new PolicyForbiddenError('Workers cannot delegate new tasks via agora_handoff(delegate)');
@@ -168,6 +191,20 @@ export class RoleScopedMcpRouter {
           }
           const assignee = String(args.assignee);
           const targetPrincipal = store.getPrincipal(assignee);
+          const goal = org.delegationGoal(args.waveId);
+          const namedReview = /(?:互审|审阅|审核|评审|审查|review)/i.test(goal) && /(?:计划|方案|plan|proposal)/i.test(goal) &&
+            !/(?:实施|实现|落地|编码|改代码|implement)/i.test(goal);
+          if (principal.role === 'chief' && (args.readOnly === true || namedReview)) {
+            if (targetPrincipal?.role === 'worker' && targetPrincipal.projectId === projectId) {
+              return direct({ ...args, reviewerWorkerId: assignee });
+            }
+            if (targetPrincipal?.role === 'pm' && targetPrincipal.projectId === projectId &&
+                Array.isArray(args.requestedWorkerIds) && args.requestedWorkerIds.length === 1 &&
+                (namedReview || /审[查核阅]|评审|互审|review/i.test(String(args.title)))) {
+              return direct({ ...args, readOnly: true, reviewerWorkerId: args.requestedWorkerIds[0] });
+            }
+          }
+          if (args.workerModels && !args.requestedWorkerIds) throw new Error('workerModels 必须对应 requestedWorkerIds');
           if (!targetPrincipal || !targetPrincipal.active) {
             throw new PolicyForbiddenError(`Assignee "${assignee}" is not active`);
           }
@@ -194,10 +231,7 @@ export class RoleScopedMcpRouter {
                   })
                 : requestedAcceptor ?? principal.agentId;
               if (args.requestedWorkerIds !== undefined) {
-                const overrides = Object.fromEntries(Object.entries(args.workerModels ?? {}).map(([id, row]) => {
-                  const { adapter, model, effort } = ModelChoiceSchema.parse(row);
-                  return [id, { engineKind: adapter, model, effort }];
-                }));
+                const overrides = workerSelections(args.requestedWorkerIds, args.workerModels, store.getWave(waveId)?.goal ?? '');
                 org.ensureRequestedWorkers(waveId, targetPrincipal, args.requestedWorkerIds, overrides);
               }
               const readOnly = args.readOnly === true || store.getSetting<boolean>('readOnly.wave:' + waveId);
@@ -219,7 +253,9 @@ export class RoleScopedMcpRouter {
               });
             },
           });
-          return { replayed, task: result };
+          const workers = Array.isArray(args.requestedWorkerIds)
+            ? args.requestedWorkerIds.map(id => requireModel(org, store.getPrincipal(id)!)) : undefined;
+          return { replayed, task: result, ...(workers && { workers }) };
         }
 
         if (action === 'submit_artifact') {
@@ -375,6 +411,7 @@ export class RoleScopedMcpRouter {
       }
       case 'agora_configure': {
         if (!org.userConversationActive) throw new PolicyForbiddenError('Configuration requires a direct conversation with Chief');
+        if (args.action === 'promote') return org.team.promote(principal, String(args.agentId));
         if (args.action === 'inspect') return { ...org.team.inspect(), instructions: teamInstructions };
         if (args.action !== 'preview' && args.action !== 'apply') throw new Error('Expected inspect, preview or apply');
         const { yaml: _document, ...receipt } = org.team.configure(principal, commandId,
@@ -421,16 +458,21 @@ export class RoleScopedMcpRouter {
           };
         }
         if (action === 'create') {
+          const ownerWaveId = org.memberWave(principal.agentId);
+          if (!ownerWaveId && store.getSetting('root')) throw new Error('仅可在当前目标中创建临时成员，常驻成员由 Chief 配置');
+          const id = String(args.agentId);
+          const specific = memberModel();
+          const overrides = specific.engineKind ? { [id]: { adapter: specific.engineKind, model: args.model, effort: args.effort } } : undefined;
+          const selection = ownerWaveId ? workerSelections([id], overrides, store.getWave(ownerWaveId)!.goal)[id] : undefined;
           return topologyManager.createWorker(principal, commandId, {
-            agentId: String(args.agentId),
-            ...memberModel(),
+            agentId: id, ownerWaveId, ...specific, ...selection,
             ...(Array.isArray(args.writableRoots) ? { writableRoots: args.writableRoots.map(String) } : {}),
           });
         }
         if (action === 'pause' || action === 'retire' || action === 'resume') {
           return topologyManager.setWorkerActive(principal, commandId, {
             agentId: String(args.agentId),
-            active: action === 'resume',
+            active: action === 'resume', retire: action === 'retire',
           });
         }
         if (action === 'bump_generation') {
@@ -569,13 +611,16 @@ export class RoleScopedMcpRouter {
         if (action === 'skill_nominate_l2') return toolService.nominateSkillL2(principal, commandId, versioned());
         if (action === 'skill_list') {
           const commons = org.getCommonsCoordinator();
+          const shared = store.workspaceAssets('skill', text('name')).filter(a => a.status === 'active' || args.includeUnenabled === true)
+            .map(({ name, version, status, snapshotHash }) => ({ name, version, status, snapshotHash, layer: 'L1.5' }));
+          if (['workspace','L1.5'].includes(String(args.scope))) return { skills: shared };
           return {
-            skills: commons
+            skills: [...(!args.scope || args.scope === 'all' ? shared : []), ...(commons
               ? commons.listL2Skills({
                   ...optional('name'),
                   onlyEnabled: args.includeUnenabled !== true && principal.role === 'worker',
                 })
-              : [],
+              : [])],
           };
         }
         throw new PolicyForbiddenError(`Unsupported agora_tool action "${action}"`);

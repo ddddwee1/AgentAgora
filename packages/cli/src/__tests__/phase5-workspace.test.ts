@@ -992,3 +992,100 @@ it('isolates bidirectional YAML scalar anchors/aliases and mapping aliases acros
   expect((await a.cli('chat', 'reject cyclic anchor')).code).toBe(0);
   expect(readFileSync(a.configFile, 'utf8')).toBe(cyclicYaml);
 });
+
+it('passes an explicitly named Astra reviewer a frozen plan, returns directly to Chief and retires it', async () => {
+  const a = await setup();
+  const { store } = a.org;
+  const goal = '请拉起一个gpt 6.3 astra xhigh跟你互相审核计划';
+  store.upsertBoardItem({ scopeId: 'council', itemId: 'plan', content: { plan: 'revision-one' }, updatedBy: 'agent:chief' });
+  store.upsertBoardItem({ scopeId: 'council', itemId: 'other', content: { plan: 'private-other-item' }, updatedBy: 'agent:chief' });
+  a.turns.mockImplementationOnce(async () => {
+    const args = { action: 'consult', projectId: 'p', title: '独立审核', reviewerWorkerId: 'critic', itemId: 'plan' };
+    expect(() => a.handoff('chief', { ...args, workerModels: { typo: { adapter: 'codex-app-server' } } })).toThrow();
+    expect(() => a.handoff('chief', { ...args, workerModels: { critic: { adapter: 'codex-app-server', model: 'gpt-6.2-sol' } } })).toThrow();
+    expect(a.handoff('chief', args)).toMatchObject({
+      reviewer: { agentId: 'p/critic', model: 'gpt-6.3-astra', effort: 'xhigh' },
+      task: { readOnly: true, acceptor: 'chief', assignee: 'p/critic' },
+    });
+    store.upsertBoardItem({ scopeId: 'council', itemId: 'plan', content: { plan: 'revision-two' }, updatedBy: 'agent:chief' });
+  });
+  const result = await a.cli('auto', goal);
+  expect(result.code, result.err).toBe(0);
+  expect(store.listTasks()).toHaveLength(1);
+  const sessions = a.open.mock.calls.map(([v]) => v);
+  expect(sessions.map(s => s.principal.agentId)).not.toContain('p/pm');
+  expect(sessions.find(s => s.principal.agentId === 'p/critic')).toMatchObject({ model: 'gpt-6.3-astra', effort: 'xhigh', permissionMode: 'plan' });
+  expect(a.turns.mock.calls[1]![0].prompt).toContain('revision-one');
+  expect(a.turns.mock.calls[1]![0].prompt).not.toContain('private-other-item');
+  expect(store.getPrincipal('p/critic')).toMatchObject({ active: false, generation: 2, tenure: 'ephemeral' });
+  expect(readFileSync(a.configFile, 'utf8')).not.toContain('critic');
+});
+
+it('pins a model by local member name and honors a single explicit model on a legacy PM request', async () => {
+  const a = await setup();
+  const { store } = a.org;
+  a.turns.mockImplementationOnce(async () => {
+    a.handoff('chief', { action: 'delegate', projectId: 'p', assignee: 'p/pm', title: '互审计划',
+      readOnly: true, requestedWorkerIds: ['p/reviewer'], workerModels: { reviewer: { adapter: 'codex-app-server' } } });
+  });
+  const out = await a.cli('auto', '使用 gpt-6.3-astra xhigh 审核');
+  expect(out.code, out.err).toBe(0);
+  expect(store.listTasks().map(t => t.assignee)).toEqual(['p/reviewer']);
+  expect(a.org.models.list().find(m => m.agentId === 'p/reviewer')).toMatchObject({ model: 'gpt-6.3-astra', effort: 'xhigh' });
+});
+
+it('projects permanent staffing changes to YAML without saving temporary hires', async () => {
+  const a = await setup();
+  const { store, team } = a.org;
+  const chief = store.getPrincipal('chief')!;
+  const wave = store.createWave({ goal: 'help', budget: a.org.config.runtime.waveBudget });
+  const pm = store.getPrincipal('p/pm')!;
+  a.org.ensureRequestedWorkers(wave.waveId, pm, ['p/helper', 'p/short']);
+  team.configure(chief, 'add', 'projects: {p: {name: Updated}}', false);
+  expect(readFileSync(a.configFile, 'utf8')).not.toContain('helper');
+  expect(team.promote(chief, 'p/helper')).toMatchObject({ tenure: 'persistent', ownerWaveId: null });
+  const file = readFileSync(a.configFile, 'utf8');
+  expect(file).toContain('helper');
+  expect(file).not.toContain('short');
+  team.configure(chief, 'remove', 'projects: {p: {removeWorkers: [helper]}}', false);
+  expect(store.getPrincipal('p/helper')?.active).toBe(false);
+  expect(readFileSync(a.configFile, 'utf8')).not.toContain('helper');
+});
+
+it('surfaces a reorg over CLI and lets Chief return an allocation for the user to confirm', async () => {
+  const a = await setup();
+  const result = await a.cli('reorg', 'preview', JSON.stringify({ kind: 'rescope', sources: ['p'], offboarding: 'skip',
+    targets: [{ projectId: 'p', rootDir: 'app', focusPaths: ['docs'] }] }));
+  expect(result.code, result.err).toBe(0);
+  const { reorgId } = result.data;
+  const authority = new AgentTokenAuthority(crypto.randomUUID());
+  const router = new RoleScopedMcpRouter(a.org, authority);
+  const call = (agent: string, action: string, allocation?: object) =>
+    router.callTool(authority.issue(a.org.store.getPrincipal(agent)!), 'agora_reorg', { action, reorgId, allocation });
+  expect(() => call('p/pm', 'status')).toThrow();
+  await expect(call('chief', 'start')).rejects.toThrow(/确认/);
+  a.turns.mockImplementationOnce(async ctx => {
+    expect(ctx.prompt).toContain('ORG_ALLOCATE');
+    await call('chief', 'submit_allocation', { onboardingBriefs: { p: 'Docs' } });
+  });
+  const started = await a.cli('reorg', 'start', reorgId);
+  expect(started.code, started.err).toBe(0);
+  expect(a.org.buildWorkspaceSnapshot().activeReorg).toMatchObject({ reorgId, allocated: true });
+  expect((await a.cli('reorg', 'commit', reorgId)).code).toBe(0);
+  expect(a.org.store.getProject('p')).toMatchObject({ epoch: 2, focusPaths: ['docs'] });
+});
+
+it('routes /consult straight to the requested model even on a cross-review project', async () => {
+  const a = await setup(true);
+  a.propose(teamPlan);
+  await a.cli('setup', 'team', '--json');
+  const out = await a.cli('consult', 'web', '独立评审', '--model', 'gpt-6.3-astra', '--effort', 'xhigh');
+  expect(out.code, out.err).toBe(0);
+  expect(out.data.reviewer).toMatchObject({ model: 'gpt-6.3-astra', effort: 'xhigh' });
+  expect(out.data.deliveries).toHaveLength(1);
+  expect(out.data.deliveries[0].assignee).toBe(out.data.reviewer.agentId);
+  expect(a.org.store.listTasks()[0]).toMatchObject({ readOnly: true, acceptor: 'chief' });
+  expect(a.org.store.listWorktreeRecords()).toHaveLength(0);
+  expect((await a.cli('consult', 'web', '审查', '--model', 'gpt-6.3-astra', '--item', 'missing')).code).toBe(1);
+  expect(a.org.store.listWaves()).toHaveLength(1);
+});

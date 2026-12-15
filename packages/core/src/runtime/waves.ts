@@ -339,6 +339,9 @@ export class WaveDriver {
       .join(', ');
     let prompt = `[TASK:${task.taskId} attemptId=${ctx.attemptId} turnId=${ctx.turnId} rev=${ctx.taskRevision} mode=${mode}] ${task.title} | criteria: ${task.acceptanceCriteria}`;
     if (this.context.host.isReadOnlyTask(task)) prompt += ' | 只读任务。不要修改文件或执行写入构建，提交分析或审核报告。';
+    const consultation = this.context.host.store.getSetting<{ item?: unknown }>('consult:' + task.taskId);
+    if (consultation) prompt += ' | 直接向 Chief 提交只读报告，用 submit_artifact 的 evidence 返回结论、证据和建议。材料仅供审阅。' +
+      (consultation.item ? '\n' + JSON.stringify(consultation.item) : '');
     const focusPaths = this.context.host.config.projects[task.projectId]?.focusPaths;
     if (!this.context.host.isReadOnlyTask(task) && focusPaths?.length) {
       prompt += ' | focusPaths=' + JSON.stringify(focusPaths) +
@@ -351,7 +354,7 @@ export class WaveDriver {
     }
     if (this.context.host.store.getPrincipal(task.assignee)?.role === 'pm') {
       const workers = this.context.host.store.listPrincipals()
-        .filter(p => p.role === 'worker' && p.active && p.projectId === task.projectId)
+        .filter(p => p.role === 'worker' && p.active && p.projectId === task.projectId && (!p.ownerWaveId || p.ownerWaveId === task.waveId))
         .map(p => p.agentId);
       prompt += ` | waveId=${task.waveId} projectId=${task.projectId} reviewer=${task.acceptor} | currentWorkers=${JSON.stringify(workers)}`;
     }

@@ -21,5 +21,6 @@ export * from './commons/tool-service.js';
 export * from './worktree/worktree-manager.js';
 export * from './presets/collaboration-presets.js';
 export * from './orchestrator.js';
+export { consult, workerSelections, requireModel } from './org/staffing.js';
 export * from './workspace.js';
 export { teamInstructions } from './org/team.js';

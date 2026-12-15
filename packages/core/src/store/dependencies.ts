@@ -92,6 +92,8 @@ export abstract class DependenciesStore extends SqlStore {
     'fromProjectId' | 'toProjectId' | 'fromPmId' | 'toPmId' | 'contractId' | 'summary' | 'deadlineAt',
     'externalRequestId' | 'internalRequestId' | 'versionConstraint'>): ExternalDependencyRecord {
     const now = this.clock.now();
+    if ([params.fromProjectId, params.toProjectId].some(id => this.one('projects', { projectId: id })?.status === 'draining'))
+      throw new Error('重组期间不接收新的跨项目依赖');
     const externalRequestId = params.externalRequestId ?? `ext-${randomUUID().slice(0, 8)}`;
     this.insert('external_dependencies', {
       externalRequestId, internalRequestId: params.internalRequestId ?? null,

@@ -555,7 +555,7 @@ export class TurnDispatcher {
     let externallyDispatched = false;
 
     try {
-      const reviewing = input.prompt.startsWith('[COORD:REVIEW_ARTIFACT]') ||
+      const reviewing = input.prompt.startsWith('[COORD:ORG_ALLOCATE]') || input.prompt.startsWith('[COORD:REVIEW_ARTIFACT]') ||
         !!(input.waveId && store.getSetting('readOnly.wave:' + input.waveId));
       const bound = await sessions.ensureSessionOpenWithReservedSlot(principal, binding, provider,
         hostSessionId, releaseResidentReservation, activeCoord.abortController.signal, undefined, reviewing);

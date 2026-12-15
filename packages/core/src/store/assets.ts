@@ -10,11 +10,11 @@ type ReviewPatch = Readonly<Patch<PromotionProposal, 'status' | 'approvalId' | '
 export abstract class AssetsStore extends SqlStore {
   createKbPromotionProposal(input: Input<StoredKbPromotionProposal,
     'entryId' | 'sourceScope' | 'snapshotHash' | 'nominatedBy' | 'markdownContent',
-    'proposalId' | 'status'>): StoredKbPromotionProposal {
+    'proposalId' | 'targetScope' | 'status'>): StoredKbPromotionProposal {
     const proposalId = input.proposalId ?? `kbp-${randomUUID().slice(0, 8)}`;
     const now = this.clock.now();
     this.insert('kb_promotions', {
-      proposalId, entryId: input.entryId, sourceScope: input.sourceScope, targetScope: 'global',
+      proposalId, entryId: input.entryId, sourceScope: input.sourceScope, targetScope: input.targetScope ?? 'global',
       ...fields(input, 'snapshotHash', 'nominatedBy', 'markdownContent'), status: input.status ?? 'pending_chief', approvalId: null,
       reviewedBy: null, reviewNote: null, createdAt: now, updatedAt: now,
     });
@@ -66,13 +66,13 @@ export abstract class AssetsStore extends SqlStore {
 
   createToolPromotionProposal(input: Input<StoredToolPromotionProposal,
     'toolName' | 'version' | 'sourceScope' | 'snapshotHash' | 'snapshotDir' | 'nominatedBy',
-    'proposalId' | 'manifest' | 'selfTestReport' | 'status'> &
+    'proposalId' | 'targetScope' | 'manifest' | 'selfTestReport' | 'status'> &
     { readonly assetType: 'tool' | 'skill' }): StoredToolPromotionProposal {
     const proposalId = input.proposalId ?? `tprop-${randomUUID().slice(0, 10)}`;
     const now = this.clock.now();
     const assetId = `${input.toolName}@${input.version}`;
     this.insert('tool_promotions', {
-      proposalId, assetId, targetScope: 'global', ...fields(input, 'assetType', 'toolName', 'version', 'sourceScope'),
+      proposalId, assetId, targetScope: input.targetScope ?? 'global', ...fields(input, 'assetType', 'toolName', 'version', 'sourceScope'),
       ...fields(input, 'snapshotHash', 'snapshotDir', 'manifest', 'selfTestReport'),
       nominatedBy: input.nominatedBy, status: input.status ?? 'pending_chief', approvalId: null,
       reviewedBy: null, reviewNote: null, createdAt: now, updatedAt: now,

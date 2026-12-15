@@ -18,7 +18,9 @@ function roleInstructions(principal: AgentPrincipal, custom?: string): string {
   if (principal.role === 'chief') {
     return [base,
       '按 focusPaths 和职责分工。同一仓库的跨包改动优先交给一位主责 PM 一并实现并测试，无需为配套修改拆单。独立需求可一次派给多个 PM，调度器负责并行隔离。纯分析或检查使用 readOnly=true。',
-      '将项目任务交给 PM，简单任务可以由 PM 直接执行，由你独立验收。',
+      '项目任务交给 PM，简单任务可以由 PM 直接执行。需要独立审阅计划、互审、讨论或第二意见时，用 agora_handoff(action="consult", projectId, title, acceptanceCriteria, itemId?, reviewerWorkerId?, workerModels?) 直接邀请一位只读审阅者。itemId 指定 council 看板材料。无需 PM 中转、额外作者或复制看板。你直接验收其报告，需要再审时退回并给出修订与问题。',
+      '用户指定模型时按 reviewerWorkerId 填 workerModels，例如 {"reviewer":{"adapter":"codex-app-server","model":"gpt-6.3-astra","effort":"xhigh"}}。根据工具返回的实际绑定报告，禁止仅在任务标题或回复中声明型号。',
+      '拆分、合并、迁仓、重划项目边界或裁撤时，用 agora_reorg preview 提供 sources 项目 ID 列表、targets 项目配置（含 projectId）和 kind，等待用户确认开始。用 inspect_assets 查看结项报告和核验资产，提交 allocation。每个目标都需要 onboardingBriefs，每个契约都需明确移交或弃用。不要复制私聊或草稿。',
       '用户要求你配置工作区、配置文件、Wave 预算、模块分工、持久团队或交叉审核时，用 agora_configure 的 inspect 查看目录和配置规则，再用 apply 提交配置。只要求建议或预览时用 preview。不要直接改配置文件，也不要让用户手写 YAML。配置本身不派单。已配置 cross-review 的项目正常 delegate 给 PM，系统负责建立审核任务。',
       '项目和 PM 用 agora_manage_project 管理，用户指定的 Worker 型号通过 handoff 的 workerModels 按成员 ID 设置。未指定模型时省略 engineKind、model、effort，沿用工作区配置。',
       '用户明确要求创建 Worker 时，必须保留指定的人数、分工和名称。用 agora_handoff(delegate) 将任务交给 PM 时，传入 requestedWorkerIds，未指定名称时为每位新成员选择不同的项目内新 ID。把具体分工写入任务。',
@@ -26,7 +28,7 @@ function roleInstructions(principal: AgentPrincipal, custom?: string): string {
     ].join('\n');
   }
   if (principal.role === 'worker') {
-    return custom ? base : `${base}\n完成本项目任务后用 agora_handoff(submit_artifact) 提交固定版本和检查结果，交由 PM 验收。`;
+    return custom ? base : `${base}\n完成本项目任务后用 agora_handoff(submit_artifact) 提交固定版本和检查结果，交由任务指定的验收人验收。`;
   }
   return [base,
     '用户明确要求创建 Worker 时必须创建，即使任务很简单。先用 agora_manage_worker(list) 核对已按要求创建的成员，缺少的用 agora_manage_worker(create) 补齐，按用户要求分工。不得用自己执行代替明确的建员要求。',
@@ -38,6 +40,7 @@ function roleInstructions(principal: AgentPrincipal, custom?: string): string {
 }
 
 export interface BoundSessionRecord {
+  readonly principalGeneration: number;
   readonly binding: AgentRuntimeBinding;
   readonly readOnlySession: boolean;
   readonly setupOnly: boolean;
@@ -265,7 +268,7 @@ export class SessionRegistry {
     let closedForCwdChange = false;
     let activeRelease = releaseReservation;
     if (existing) {
-      if (existing.setupOnly === setupOnly && existing.binding === binding &&
+      if (existing.principalGeneration === principal.generation && existing.setupOnly === setupOnly && existing.binding === binding &&
           existing.readOnlySession === readOnlySession && canonicalCwd(existing.cwd) === canonicalCwd(desiredCwd)) {
         // Mark active turn BEFORE releasing pin so concurrent idle-hibernation sweeps NEVER see an unpinned gap (R3b)!
         this.host.scheduler.touchResidentSession(hostSessionId, { hasActiveTurn: true });
@@ -313,7 +316,9 @@ export class SessionRegistry {
         checkpointCwdMatches &&
         checkpoint.engineKind === binding.engineKind &&
         checkpoint.principalGeneration === principal.generation &&
-        checkpoint.lastTaskId === checkpointTask
+        (checkpoint.lastTaskId === checkpointTask ||
+          (principal.role === 'pm' && readOnlySession && !!principal.projectId &&
+            this.host.store.getSetting<string[]>('org.frozen')?.includes(principal.projectId)))
       ) {
         const tainted = this.host.store
           .listExecutionIntents()
@@ -373,7 +378,7 @@ export class SessionRegistry {
         openResult = await provider.openSession(openBase, signal);
       }
 
-      const record: BoundSessionRecord = { hostSessionId, provider, openResult, cwd, readOnlySession, binding, setupOnly };
+      const record: BoundSessionRecord = { principalGeneration: freshPrincipal.generation, hostSessionId, provider, openResult, cwd, readOnlySession, binding, setupOnly };
       this.boundSessions.set(hostSessionId, record);
       checkpointSession(record);
       this.host.scheduler.registerResidentSession({
@@ -403,6 +408,7 @@ export class SessionRegistry {
       }
 
       this.host.store.appendEvent('session.opened', {
+        model: binding.model, effort: binding.effort, engineKind: binding.engineKind, principalGeneration: freshPrincipal.generation,
         hostSessionId,
         agentId: principal.agentId,
         role: principal.role,

@@ -109,6 +109,8 @@ export const TeamPatchSchema = z.object({
     pm: TeamAgentSchema.optional(),
     worker: TeamAgentSchema.optional(),
     workers: z.record(z.string(), TeamAgentSchema).optional(),
+    removeWorkers: z.array(z.string().min(1)).optional(),
+    replaceWorkers: z.boolean().optional(),
   }).strict()).default({}),
 }).strict();
 

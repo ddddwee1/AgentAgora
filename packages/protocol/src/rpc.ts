@@ -91,7 +91,9 @@ export const TurnFinalOutputSummarySchema = z.object({
 });
 export type TurnFinalOutputSummary = z.infer<typeof TurnFinalOutputSummarySchema>;
 
+import { ReorgSummarySchema } from './evolution.js';
 export const WorkspaceSnapshotSchema = z.object({
+  activeReorg: ReorgSummarySchema.optional(),
   workspaceId: z.string().min(1),
   daemonEpoch: z.number().int().positive(),
   snapshotSeq: z.number().int().nonnegative(),
@@ -153,7 +155,7 @@ export const DaemonRpcRequestSchema = z.object({
   id: z.union([z.string().min(1), z.number().int()]),
   method: z.enum([
     ...methods('daemon', 'ping', 'stop', 'upgrade'),
-    ...methods('workspace', 'open', 'submit', 'message'),
+    ...methods('workspace', 'open', 'consult', 'submit', 'message'),
     ...methods('model', 'list', 'default', 'set'),
     ...methods('delivery', 'changes', 'commit'),
     ...methods('workspace', 'status', 'snapshot', 'events_page', 'attach'),
@@ -162,7 +164,7 @@ export const DaemonRpcRequestSchema = z.object({
     'approval.decide',
     'user_input.answer',
     'reconcile.execute',
-    ...methods('org', 'create_project', 'update_project', 'create_worker', 'update_worker'),
+    ...methods('org', 'reorg', 'create_project', 'update_project', 'create_worker', 'update_worker'),
     'runtime.hibernate_idle',
     ...methods('commons',
       'status', 'reindex', 'sync', 'kb_search', 'kb_read', 'tools_list', 'tool_enable', 'tool_rollback',

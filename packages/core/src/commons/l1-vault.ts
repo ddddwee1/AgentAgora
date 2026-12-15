@@ -16,7 +16,7 @@ export function localHit(doc: L1VaultEntryDocument, backlinks: string[] = []): K
   const { entry, filePath, snapshotHash, body, extractedLinks } = doc;
   return {
     ...fields(entry, 'id', 'title', 'kind', 'scope', 'status', 'tags', 'supersedes', 'author', 'updatedAt'),
-    layer: 'L1', effectiveStatus: entry.status, reviewedBy: entry.reviewedBy ?? null,
+    layer: entry.scope === 'workspace' ? 'L1.5' : 'L1', effectiveStatus: entry.status, reviewedBy: entry.reviewedBy ?? null,
     links: [...extractedLinks], backlinks, divergedWith: [], snippet: body.slice(0, 200), filePath, snapshotHash,
   };
 }
@@ -30,6 +30,7 @@ export class ProjectKnowledgeVault {
   }
 
   private getProjectKnowledgeDir(projectId: string): string {
+    if (projectId === '@workspace') return join(this.baseDir, 'commons', 'knowledge');
     return join(this.baseDir, 'projects', projectId, 'vault', 'knowledge');
   }
 
@@ -64,7 +65,7 @@ export class ProjectKnowledgeVault {
       id,
       title: input.title,
       kind: input.kind,
-      scope: `project:${input.projectId}`,
+      scope: input.projectId === '@workspace' ? 'workspace' : `project:${input.projectId}`,
       status: input.initialStatus ?? 'draft',
       supersedes: [...(input.supersedes ?? [])],
       tags: [...(input.tags ?? [])],

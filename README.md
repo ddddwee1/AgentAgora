@@ -54,6 +54,42 @@ agora setup "frontend 和 backend 分别建 web、api 项目，各配 gpt 和 ge
 - `agora setup` 通过只读规划轮次生成团队配置。Daemon 校验配置并写文件，Chief 可以按要求调整新目标的预算，不能通过团队配置更改审批和隔离策略。手动锁定的型号和配额耗尽时的重选仍由用户控制。
 - `cross-review` 会在普通项目派单时自动创建开发和独立审核两项任务，复用现有 `review` 预设。PM 验收作者的固定版本后，审核人收到版本和核验说明并提交独立报告，PM 再验收报告。开启轮换后，每次新派单互换角色，重试同一任务不会换人。也可让 Chief 把协作模式改回 `direct`。独立审核以只读方式进行。审核报告和 Git 合并分别记录。
 
+## 直接邀请审阅者
+
+计划评审、设计讨论和第二意见可以由 Chief 直接邀请一名只读审阅者。审阅者读指定材料，向 Chief 提交带证据的报告。需要复审时，Chief 可以给出修订内容并退回同一项任务。项目 PM 无需中转，开启了 `cross-review` 的项目同样支持这条路径。
+
+例如，在对话中说「请直接邀请一位 GPT 6.3 Astra、xhigh 的审阅者，审核 core 的方案，必要时根据反馈再审一轮」。想精确指定材料和型号，可在 TUI 或网页输入以下命令。
+
+```text
+/consult core "核对这份方案的并发与恢复设计，列出代码证据和建议" --item design-plan --model gpt-6.3-astra --effort xhigh
+```
+
+- `core` 是审阅的项目。把 `design-plan` 换成 council 看板中已有的条目 ID，或省略 `--item`，直接在审阅要求里给出材料或文件路径。
+- 不指定成员时创建任务期审阅者，占用一个执行名额。用 `--worker core/gpt` 可以邀请已有成员。指定成员和型号不一致时会提示你调整。省略型号则按成员和项目配置解析。
+- 命令行使用 `agora consult core "审阅要求" --model gpt-6.3-astra --effort xhigh`。审阅不创建写锁或 Git 工作副本，也不触发交付后自动发布。
+- 如果要两名成员分别开发和审核，仍然使用 `cross-review`。简单实现交给 PM 直接处理即可。
+
+## 团队拆分、合并与交接
+
+项目边界变动时，可以直接请 Chief 预览，例如「将 core 的文档工作拆给 docs，两个项目共用仓库根目录，保留 core 名称。先列出受影响的任务、共享知识和契约。」
+
+1. 在 TUI 或网页查看重组预览，确认源项目和目标配置后开始。系统暂停向受影响的项目派新任务，等待已有工作、核对、工作副本和跨项目依赖结清。
+2. 旧 PM 有历史时默认总结一轮。Chief 根据已核验的资料和结项建议安排交接，包括知识、工具、技能、看板、契约和各目标的入职简报。模型暂不可用时可继续与 Chief 讨论并补交方案。
+3. 检查交接方案后确认切换。原 ID 可以继续使用，成员和会话按新代次启动。未分配的项目资料留在历史归档中。切换前可取消并恢复源项目原状态。
+4. 日常增员仍用 `agora setup`。团队配置中的 `workers` 默认增量更新，明确移除用 `removeWorkers: [helper]`，完整替换用 `replaceWorkers: true` 配合新的 `workers`。临时成员通常在目标结束且无未决事项后退休。保留某人可在任务期间执行 `agora worker promote core core/helper`。
+
+本机命令也可以操作同一份预览。将下例的 `ID` 替换成预览返回的 `reorgId`。
+
+```sh
+agora reorg preview '{"kind":"split","sources":["core"],"targets":[{"projectId":"core","rootDir":".","focusPaths":["src"]},{"projectId":"docs","rootDir":".","focusPaths":["docs"]}]}'
+agora reorg start ID
+agora reorg status
+agora reorg inspect_assets ID
+agora reorg commit ID
+```
+
+需要取消时在切换前执行 `agora reorg cancel ID`。支持的类型为 `split`、`merge`、`rescope`、`relocate`、`reconfigure` 和 `archive`。目标项目使用完整成员模板。只想调整型号或增减成员时请直接使用团队配置。
+
 ## 一个仓库，多个 PM
 
 在 Monorepo 中，先让 Chief 预览分工。它会查看 Git 根目录、pnpm 工作区、包清单、内部依赖和常用构建脚本。独立 Git 仓库各用自己的根目录。下面是一份单仓配置，可由 Chief 生成。

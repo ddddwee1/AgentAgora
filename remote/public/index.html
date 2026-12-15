@@ -87,7 +87,7 @@
                 <span class="spacer"></span>
                 <label id="afterTask" hidden><input type="checkbox" id="upgradeAfter" /> 交付成功后升级</label>
               </div>
-              <textarea rows="2" maxlength="24000" id="draft" aria-label="输入消息" placeholder="与 Chief 讨论，或描述你想完成的工作…"></textarea>
+              <textarea enterkeyhint="enter" inputmode="text" rows="2" maxlength="24000" id="draft" aria-label="输入消息" placeholder="与 Chief 讨论，或描述你想完成的工作…"></textarea>
               <div class="tools">
                 <select id="mode" aria-label="发送方式">
                   <option value="auto">对话</option>
@@ -101,7 +101,7 @@
                 <button data-action="history" data-icon="clock" title="查看历史" aria-label="查看历史"></button>
                 <span class="spacer"></span>
                 <span class="kbd">Shift + Enter 换行</span>
-                <button id="send" class="primary" aria-label="发送"><i data-icon="send"></i></button>
+                <button type="button" id="send" class="primary" aria-label="发送"><i data-icon="send"></i></button>
               </div>
             </div>
           </div>
