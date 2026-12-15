@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { serve } from './stdio-rpc.js';
 import { existsSync } from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
 import { dirname, resolve } from 'node:path';
@@ -104,115 +105,13 @@ function runBridgeProcess(): void {
     });
   };
 
-  const writeStdout = (msg: Record<string, unknown>) => {
-    process.stdout.write(`${JSON.stringify(msg)}\n`);
-  };
-
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  let lineQueue: Promise<void> = Promise.resolve();
-
-  rl.on('line', (line) => {
-    lineQueue = lineQueue.then(async () => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      let req: Record<string, unknown>;
-      try {
-        req = JSON.parse(trimmed) as Record<string, unknown>;
-      } catch {
-        return;
-      }
-      const id = req.id;
-      const method = typeof req.method === 'string' ? req.method : '';
-      const reqParams = (typeof req.params === 'object' && req.params !== null ? req.params : {}) as Record<
-        string,
-        unknown
-      >;
-      if (id === undefined) return; // Notification
-
-      try {
-        if (method === 'initialize') {
-          const protocolVersion =
-            typeof reqParams.protocolVersion === 'string' && reqParams.protocolVersion.length > 0
-              ? reqParams.protocolVersion
-              : '2024-11-05';
-          writeStdout({
-            jsonrpc: '2.0',
-            id,
-            result: {
-              protocolVersion,
-              capabilities: { tools: {} },
-              serverInfo: { name: 'agora-mcp-bridge', version: '0.1.0' },
-            },
-          });
-          return;
-        }
-
-        if (method === 'ping') {
-          writeStdout({ jsonrpc: '2.0', id, result: {} });
-          return;
-        }
-
-        if (method === 'tools/list') {
-          const res = await rpc<{ tools: unknown[] }>('mcp.tools_list', { workspaceId, token });
-          writeStdout({ jsonrpc: '2.0', id, result: { tools: res.tools } });
-          return;
-        }
-
-        if (method === 'tools/call') {
-          const name = String(reqParams.name ?? '');
-          const args = (typeof reqParams.arguments === 'object' && reqParams.arguments !== null
-            ? reqParams.arguments
-            : {}) as Record<string, unknown>;
-          const res = await rpc<{ result: unknown }>('mcp.tools_call', {
-            workspaceId,
-            token,
-            name,
-            arguments: args,
-          });
-          writeStdout({
-            jsonrpc: '2.0',
-            id,
-            result: {
-              content: [{ type: 'text', text: JSON.stringify(res.result) }],
-              isError: false,
-            },
-          });
-          return;
-        }
-
-        writeStdout({
-          jsonrpc: '2.0',
-          id,
-          error: { code: -32601, message: `Unknown MCP method: ${method}` },
-        });
-      } catch (error) {
-        const statusCode =
-          typeof error === 'object' && error !== null && 'statusCode' in error
-            ? Number((error as { statusCode: number }).statusCode)
-            : 500;
-        const code =
-          typeof error === 'object' && error !== null && 'code' in error
-            ? String((error as { code: string }).code)
-            : 'INTERNAL_ERROR';
-        writeStdout({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify({
-                  error: code,
-                  statusCode,
-                  message: error instanceof Error ? error.message : String(error),
-                }),
-              },
-            ],
-            isError: true,
-          },
-        });
-      }
-    });
+  const rl = serve(process.stdin, process.stdout, {
+    bridge: true,
+    list: async () => (await rpc<{ tools: unknown[] }>('mcp.tools_list', { workspaceId, token })).tools,
+    call: async (name, args) => {
+      const response = await rpc<{ result: unknown }>('mcp.tools_call', { workspaceId, token, name, arguments: args });
+      return response.result;
+    },
   });
 
   rl.on('close', () => {

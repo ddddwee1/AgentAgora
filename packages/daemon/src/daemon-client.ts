@@ -2,13 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { createConnection, type Socket } from 'node:net';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
 import type {
-  ExecutionStopEvidence,
-  PersistentWorkspaceEvent,
-  PoolStatusSnapshot,
-  ReconcileAction,
-  TransientStreamDelta,
-  WaveRunSummary,
-  WorkspaceSnapshot,
+  ExecutionStopEvidence, PersistentWorkspaceEvent, PoolStatusSnapshot, ReconcileAction,
+  TransientStreamDelta, WaveRunSummary, WorkspaceSnapshot,
 } from '@agora/protocol';
 
 export class DaemonClientError extends Error {
@@ -30,17 +25,27 @@ export interface AttachStreamHandlers {
 }
 
 /** NDJSON client over local AgentAgora Unix Domain Socket. */
+type Command = { commandId?: string; workspaceId?: string }
+type WorktreeCommand = Command & { callerAgentId?: string }
+interface ListAssets { workspaceId?: string; name?: string; onlyEnabled?: boolean }
+type RevokeAsset = {
+  name: string;
+  version: string;
+  global?: boolean;
+  reason?: string;
+  remote?: string;
+  branch?: string;
+  workspaceId?: string;
+}
+
 export class AgoraDaemonClient {
-  private readonly socketPath: string;
   private socket: Socket | null = null;
   private rl: ReadlineInterface | null = null;
   private nextId = 1;
   private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private streamHandlers: AttachStreamHandlers = {};
 
-  constructor(socketPath: string) {
-    this.socketPath = socketPath;
-  }
+  constructor(private readonly socketPath: string) {}
 
   async connect(): Promise<void> {
     if (this.socket && !this.socket.destroyed) return;
@@ -119,11 +124,7 @@ export class AgoraDaemonClient {
     return this.request('workspace.events_page', params);
   }
 
-  /**
-   * Shared bounded paginated catch-up (Rev 2.3 §8.1 / S1):
-   * Fetches missed persistent events in small pages via `workspace.events_page` over the active socket
-   * WITHOUT replacing live stream handlers or building an unbounded single-frame payload!
-   */
+  /** Replay bounded event pages without replacing the live subscription. */
   async catchUpMissedEvents(params: {
     readonly workspaceId?: string;
     readonly fromSeq: number;
@@ -153,16 +154,7 @@ export class AgoraDaemonClient {
     return { lastSeq: cursor, count };
   }
 
-  /**
-   * Creates a strict `workspaceSeq`-ordered event stream controller shared by Ink TUI and `agora attach --follow` (T1 / S1):
-   *  - During normal flow, delivers live events immediately in ascending `workspaceSeq` order.
-   *  - Upon `workspace.catchup_required`, pauses direct live delivery (recording ONLY the highest seen live `targetSeq`
-   *    without buffering payloads in memory), sequentially drains bounded `workspace.events_page` chunks until
-   *    `appliedSeq >= targetSeq` with no new gaps, and only then resumes direct live delivery!
-   *  - If a page request fails transiently (Phase 3 4th-review maintenance item), NEVER exits `catchingUp` and NEVER
-   *    allows subsequent live events to advance `appliedSeq` over the gap: preserves the last contiguous `appliedSeq`,
-   *    notifies `onCatchupError`, and retries automatically (or on the next `onCatchupRequired` / `retryCatchup()`).
-   */
+  /** Pause live delivery on gaps. Retain only the highest target sequence and retry from the last contiguous event. */
   createOrderedEventStream(options: {
     readonly workspaceId?: string;
     readonly pageSize?: number;
@@ -220,19 +212,10 @@ export class AgoraDaemonClient {
             });
             if (closed) break;
             hasError = false;
-            if (!catchupDirty && appliedSeq >= targetSeq) {
-              catchingUp = false;
-              break;
-            }
-            // Safety: if DB has no newer events for this workspace past `appliedSeq`, avoid spinning
-            if (!catchupDirty && res.count === 0) {
-              catchingUp = false;
-              break;
-            }
+            // Empty pages can occur when other workspaces advance the sequence.
+            if (!catchupDirty && (appliedSeq >= targetSeq || res.count === 0)) catchingUp = false;
           }
-          if (!closed && !catchingUp) {
-            options.onCatchupSettled?.();
-          }
+          if (!closed && !catchingUp) options.onCatchupSettled?.();
         } catch (error) {
           // Keep `catchingUp = true` and preserve `appliedSeq` so future live events CANNOT skip over the gap!
           failed = true;
@@ -243,73 +226,50 @@ export class AgoraDaemonClient {
           }
         } finally {
           activeLoop = null;
-          if (!closed && catchingUp) {
-            if (failed) {
-              if (retryDelayMs > 0) {
-                retryTimer = setTimeout(() => {
-                  retryTimer = null;
-                  if (!closed && catchingUp) {
-                    ensureCatchupLoop();
-                  }
-                }, retryDelayMs);
-                retryTimer.unref();
-              }
-            } else {
-              ensureCatchupLoop();
-            }
+          if (!closed && catchingUp && !failed) ensureCatchupLoop();
+          if (!closed && catchingUp && failed && retryDelayMs > 0) {
+            retryTimer = setTimeout(() => {
+              retryTimer = null;
+              if (!closed && catchingUp) ensureCatchupLoop();
+            }, retryDelayMs);
+            retryTimer.unref();
           }
         }
       })();
     };
 
+    const advanceTarget = (seq: number) => {
+      targetSeq = Math.max(seq, targetSeq);
+      catchupDirty = true;
+    };
+    const live = (ev: PersistentWorkspaceEvent) => {
+      if (catchingUp) advanceTarget(ev.workspaceSeq);
+      else deliverStrictlyOrdered(ev);
+    };
+    const catchUp = (seq: number) => {
+      if (closed) return;
+      advanceTarget(seq);
+      catchingUp = true;
+      ensureCatchupLoop();
+    };
+
     return {
       initialize: (snapshotSeq, missedEvents = []) => {
         if (closed) return;
-        for (const ev of missedEvents) {
-          deliverStrictlyOrdered(ev);
-        }
-        if (snapshotSeq > appliedSeq) {
-          appliedSeq = snapshotSeq;
-        }
+        for (const ev of missedEvents) deliverStrictlyOrdered(ev);
+        appliedSeq = Math.max(snapshotSeq, appliedSeq);
         initialized = true;
-        const buffered = preInitQueue.splice(0, preInitQueue.length);
-        for (const ev of buffered) {
-          if (catchingUp) {
-            if (ev.workspaceSeq > targetSeq) targetSeq = ev.workspaceSeq;
-            catchupDirty = true;
-          } else {
-            deliverStrictlyOrdered(ev);
-          }
-        }
-        if (catchingUp) {
-          ensureCatchupLoop();
-        }
+        for (const ev of preInitQueue.splice(0)) live(ev);
+        if (catchingUp) ensureCatchupLoop();
       },
-      onLiveEvent: (ev) => {
+      onLiveEvent: ev => {
         if (closed) return;
-        if (!initialized) {
-          preInitQueue.push(ev);
-          return;
-        }
-        if (ev.workspaceSeq <= appliedSeq) return;
-        if (catchingUp) {
-          if (ev.workspaceSeq > targetSeq) targetSeq = ev.workspaceSeq;
-          catchupDirty = true;
-          return;
-        }
-        deliverStrictlyOrdered(ev);
+        if (!initialized) preInitQueue.push(ev);
+        else if (ev.workspaceSeq > appliedSeq) live(ev);
       },
-      onCatchupRequired: ({ fromSeq }) => {
-        if (closed) return;
-        if (fromSeq > targetSeq) targetSeq = fromSeq;
-        catchingUp = true;
-        catchupDirty = true;
-        ensureCatchupLoop();
-      },
+      onCatchupRequired: ({ fromSeq }) => catchUp(fromSeq),
       retryCatchup: () => {
-        if (closed || !catchingUp) return;
-        catchupDirty = true;
-        ensureCatchupLoop();
+        if (catchingUp) catchUp(targetSeq);
       },
       getState: () => ({ appliedSeq, targetSeq, catchingUp, hasError }),
       waitIdle: async () => {
@@ -338,44 +298,33 @@ export class AgoraDaemonClient {
     return this.request('wave.run', { waveId, ...(workspaceId ? { workspaceId } : {}), ...staffing });
   }
 
-  reconcile(params: {
+  private command(method: string, params: Command & Record<string, unknown>) {
+    return this.request(method, { ...params, commandId: params.commandId ?? 'cmd-' + randomUUID() });
+  }
+
+  reconcile(params: Command & {
     intentId: string;
     action: ReconcileAction;
     expectedWriteGeneration?: number;
     confirmedStopEvidence?: Exclude<ExecutionStopEvidence, 'running' | 'unknown'>;
-    commandId?: string;
-    workspaceId?: string;
     operatorId?: string;
     note?: string;
   }): Promise<unknown> {
-    return this.request('reconcile.execute', {
-      ...params,
-      commandId: params.commandId ?? `cmd-${randomUUID()}`,
-    });
+    return this.command('reconcile.execute', params);
   }
 
-  decideApproval(params: {
+  decideApproval(params: Command & {
     approvalId: string;
     decision: 'allow_once' | 'allow_session' | 'deny' | { optionId: string };
-    commandId?: string;
-    workspaceId?: string;
   }): Promise<unknown> {
-    return this.request('approval.decide', {
-      ...params,
-      commandId: params.commandId ?? `cmd-${randomUUID()}`,
-    });
+    return this.command('approval.decide', params);
   }
 
-  answerUserInput(params: {
+  answerUserInput(params: Command & {
     inputId: string;
     answers: Record<string, string[]>;
-    commandId?: string;
-    workspaceId?: string;
   }): Promise<unknown> {
-    return this.request('user_input.answer', {
-      ...params,
-      commandId: params.commandId ?? `cmd-${randomUUID()}`,
-    });
+    return this.command('user_input.answer', params);
   }
 
   getCommonsStatus(workspaceId?: string): Promise<unknown> {
@@ -398,12 +347,16 @@ export class AgoraDaemonClient {
     return this.request('commons.kb_search', { query, ...(workspaceId ? { workspaceId } : {}) });
   }
 
-  listCommonsTools(params?: { workspaceId?: string; name?: string; onlyEnabled?: boolean }): Promise<unknown> {
-    return this.request('commons.tools_list', {
+  private listAssets(method: string, params?: ListAssets) {
+    return this.request(method, {
       ...(params?.workspaceId ? { workspaceId: params.workspaceId } : {}),
       ...(params?.name ? { name: params.name } : {}),
       ...(params?.onlyEnabled !== undefined ? { onlyEnabled: params.onlyEnabled } : {}),
     });
+  }
+
+  listCommonsTools(params?: ListAssets): Promise<unknown> {
+    return this.listAssets('commons.tools_list', params);
   }
 
   enableCommonsTool(params: { name: string; version: string; workspaceId?: string }): Promise<unknown> {
@@ -414,39 +367,19 @@ export class AgoraDaemonClient {
     return this.request('commons.tool_rollback', params);
   }
 
-  revokeCommonsTool(params: {
-    name: string;
-    version: string;
-    global?: boolean;
-    reason?: string;
-    remote?: string;
-    branch?: string;
-    workspaceId?: string;
-  }): Promise<unknown> {
+  revokeCommonsTool(params: RevokeAsset): Promise<unknown> {
     return this.request('commons.tool_revoke', params);
   }
 
-  listCommonsSkills(params?: { workspaceId?: string; name?: string; onlyEnabled?: boolean }): Promise<unknown> {
-    return this.request('commons.skills_list', {
-      ...(params?.workspaceId ? { workspaceId: params.workspaceId } : {}),
-      ...(params?.name ? { name: params.name } : {}),
-      ...(params?.onlyEnabled !== undefined ? { onlyEnabled: params.onlyEnabled } : {}),
-    });
+  listCommonsSkills(params?: ListAssets): Promise<unknown> {
+    return this.listAssets('commons.skills_list', params);
   }
 
   enableCommonsSkill(params: { name: string; version: string; workspaceId?: string }): Promise<unknown> {
     return this.request('commons.skill_enable', params);
   }
 
-  revokeCommonsSkill(params: {
-    name: string;
-    version: string;
-    global?: boolean;
-    reason?: string;
-    remote?: string;
-    branch?: string;
-    workspaceId?: string;
-  }): Promise<unknown> {
+  revokeCommonsSkill(params: RevokeAsset): Promise<unknown> {
     return this.request('commons.skill_revoke', params);
   }
 
@@ -458,47 +391,29 @@ export class AgoraDaemonClient {
     });
   }
 
-  createWorktree(params: {
+  createWorktree(params: WorktreeCommand & {
     projectId: string;
     taskId: string;
     agentId: string;
     baseRef?: string;
-    callerAgentId?: string;
-    workspaceId?: string;
-    commandId?: string;
   }): Promise<unknown> {
-    return this.request('worktree.create', {
-      ...params,
-      commandId: params.commandId ?? `cmd-${randomUUID()}`,
-    });
+    return this.command('worktree.create', params);
   }
 
-  mergeWorktree(params: {
+  mergeWorktree(params: WorktreeCommand & {
     worktreeId: string;
     autoCommitMessage?: string;
     resolvedFiles?: Record<string, string>;
     postMergeChecksPassed?: boolean;
-    callerAgentId?: string;
-    workspaceId?: string;
-    commandId?: string;
   }): Promise<unknown> {
-    return this.request('worktree.merge', {
-      ...params,
-      commandId: params.commandId ?? `cmd-${randomUUID()}`,
-    });
+    return this.command('worktree.merge', params);
   }
 
-  cleanupWorktree(params: {
+  cleanupWorktree(params: WorktreeCommand & {
     worktreeId: string;
     force?: boolean;
-    callerAgentId?: string;
-    workspaceId?: string;
-    commandId?: string;
   }): Promise<unknown> {
-    return this.request('worktree.cleanup', {
-      ...params,
-      commandId: params.commandId ?? `cmd-${randomUUID()}`,
-    });
+    return this.command('worktree.cleanup', params);
   }
 
   runPreset(params: Record<string, unknown>): Promise<unknown> {

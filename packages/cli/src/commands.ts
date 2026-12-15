@@ -4,12 +4,13 @@ import { followUpgrade, launchUpgrade } from './upgrade/control.js';
 import { isAgoraSource } from './upgrade/prepare.js';
 import { liveUpgrade, readProgress, versionOf, type TerminalControl } from './upgrade/state.js';
 import { agoraHome, defaultWorkspace, startLocalDaemon, stopLocalDaemon } from './startup.js';
-import { userCommand, help, showResult } from './user-commands.js';
+import { userCommand, help, showResult, type CliIo } from './user-commands.js';
 import type { ExecutionStopEvidence, IsolationMode, PoolStatusSnapshot, ReconcileAction } from '@agora/protocol';
 import { CommonsCoordinator } from '@agora/core';
 import { AgoraDaemonClient } from '@agora/daemon';
 import { formatDoctorReport, runDoctor } from './doctor.js';
-import { startOrgTreeTui } from './tui/index.js';
+import { launchTui } from './tui/launcher.js';
+export type { CliIo } from './user-commands.js';
 
 export function formatStatusLine(status: PoolStatusSnapshot): string {
   return (
@@ -18,13 +19,6 @@ export function formatStatusLine(status: PoolStatusSnapshot): string {
     ` · Worker ${status.worker.active}/${status.worker.limit}` +
     ` | wait: ${status.waitingDependency} dep · ${status.pendingApprovals} approval · ${status.quotaWaiting} quota · ${status.needsReconciliation} reconcile`
   );
-}
-
-export interface CliIo {
-  stdout(text: string): void;
-  stderr(text: string): void;
-  /** Detach a foreground client when its terminal closes. Daemon tasks keep running. */
-  signal?: AbortSignal;
 }
 
 function parseFlags(argv: readonly string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
@@ -52,11 +46,7 @@ function parseFlags(argv: readonly string[]): { positionals: string[]; flags: Re
   return { positionals, flags };
 }
 
-/**
- * Phase 2 Headless CLI entrypoint (`agora run / attach / status / reconcile`).
- * Returns exact Rev 2.3 §8.1 exit codes: 0 (succeeded), 1 (failed), 2 (awaiting_human / reconcile),
- * 3 (partial_success), 130 (cancelled).
- */
+/** Route headless commands and interactive attachment through the same workspace client. */
 export async function runCli(
   argv: readonly string[],
   io: CliIo = { stdout: (t) => process.stdout.write(t), stderr: (t) => process.stderr.write(t) },
@@ -229,11 +219,11 @@ export async function runCli(
     }
     if (subcommand === 'tui' || (subcommand === 'attach' && process.stdin.isTTY && !flags.follow && !asJson && managed)) {
       client.close();
-      const running = await startOrgTreeTui({
+      const running = await launchTui({
         socketPath, workspaceId, mouse: flags['no-mouse'] !== true,
         control: managed ? control : undefined, selfDevRoot,
         fromSeq: typeof flags['from-seq'] === 'string' ? Number(flags['from-seq']) : undefined,
-      });
+      }, runCli);
       await running.waitUntilExit();
       return 0;
     }
@@ -260,13 +250,13 @@ export async function runCli(
       const fromSeq = typeof flags['from-seq'] === 'string' ? Number(flags['from-seq']) : undefined;
       const includeTransientDeltas = flags['drop-deltas'] !== true;
       const follow = flags.follow === true;
+      const params = {
+        ...(workspaceId ? { workspaceId } : {}),
+        ...(fromSeq !== undefined && Number.isFinite(fromSeq) ? { fromSeq } : {}),
+        includeTransientDeltas,
+      };
       if (!follow) {
-        const attached = await client.attach({
-          ...(workspaceId ? { workspaceId } : {}),
-          ...(fromSeq !== undefined && Number.isFinite(fromSeq) ? { fromSeq } : {}),
-          includeTransientDeltas,
-          subscribe: false,
-        });
+        const attached = await client.attach({ ...params, subscribe: false });
         io.stdout(`${JSON.stringify(attached, null, 2)}\n`);
         return 0;
       }
@@ -277,12 +267,7 @@ export async function runCli(
         onEvent: (event) => io.stdout(`${JSON.stringify({ kind: 'event', event })}\n`),
       });
 
-      const attached = await client.attach(
-        {
-          ...(workspaceId ? { workspaceId } : {}),
-          ...(fromSeq !== undefined && Number.isFinite(fromSeq) ? { fromSeq } : {}),
-          includeTransientDeltas,
-        },
+      const attached = await client.attach(params,
         {
           onPersistentEvent: (event) => orderedStream.onLiveEvent(event),
           ...(includeTransientDeltas
@@ -334,99 +319,37 @@ export async function runCli(
       return 0;
     }
 
+    const flag = (name: string) => typeof flags[name] === 'string' ? flags[name] : undefined;
+    const print = (value: unknown, code = 0) => {
+      io.stdout(JSON.stringify(value, null, 2) + '\n');
+      return code;
+    };
+    const scope = workspaceId ? { workspaceId } : {};
     if (subcommand === 'commons') {
-      const action = positionals[1] ?? 'status';
-      if (action === 'status') {
-        const res = await client.getCommonsStatus(workspaceId);
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      if (action === 'reindex') {
-        const res = await client.reindexCommons(workspaceId);
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      if (action === 'sync') {
-        const res = (await client.syncCommons({
-          ...(workspaceId ? { workspaceId } : {}),
-          ...(typeof flags.remote === 'string' ? { remote: flags.remote } : {}),
-          ...(typeof flags.branch === 'string' ? { branch: flags.branch } : {}),
-        })) as { synced?: boolean };
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-        return res.synced === false ? 1 : 0;
-      }
-      if (action === 'search') {
-        const query = typeof flags.query === 'string' ? flags.query : (positionals[2] ?? '');
-        const res = await client.searchCommonsKb(query, workspaceId);
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      if (action === 'tools') {
-        const res = await client.listCommonsTools({
-          ...(workspaceId ? { workspaceId } : {}),
-          ...(typeof flags.name === 'string' ? { name: flags.name } : {}),
-          ...(flags.enabled === true ? { onlyEnabled: true } : {}),
-        });
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      if (action === 'enable-tool') {
-        const name = positionals[2] ?? (typeof flags.name === 'string' ? flags.name : '');
-        const version = positionals[3] ?? (typeof flags.version === 'string' ? flags.version : '');
-        const res = await client.enableCommonsTool({ name, version, ...(workspaceId ? { workspaceId } : {}) });
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      if (action === 'rollback-tool') {
-        const name = positionals[2] ?? (typeof flags.name === 'string' ? flags.name : '');
-        const res = await client.rollbackCommonsTool({ name, ...(workspaceId ? { workspaceId } : {}) });
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      if (action === 'revoke-tool') {
-        const name = positionals[2] ?? (typeof flags.name === 'string' ? flags.name : '');
-        const version = positionals[3] ?? (typeof flags.version === 'string' ? flags.version : '');
-        const res = await client.revokeCommonsTool({
-          name,
-          version,
-          global: flags.global === true,
-          ...(typeof flags.reason === 'string' ? { reason: flags.reason } : {}),
-          ...(typeof flags.remote === 'string' ? { remote: flags.remote } : {}),
-          ...(typeof flags.branch === 'string' ? { branch: flags.branch } : {}),
-          ...(workspaceId ? { workspaceId } : {}),
-        });
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      if (action === 'skills') {
-        const res = await client.listCommonsSkills({
-          ...(workspaceId ? { workspaceId } : {}),
-          ...(typeof flags.name === 'string' ? { name: flags.name } : {}),
-        });
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      if (action === 'enable-skill') {
-        const name = positionals[2] ?? (typeof flags.name === 'string' ? flags.name : '');
-        const version = positionals[3] ?? (typeof flags.version === 'string' ? flags.version : '');
-        const res = await client.enableCommonsSkill({ name, version, ...(workspaceId ? { workspaceId } : {}) });
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      if (action === 'revoke-skill') {
-        const name = positionals[2] ?? (typeof flags.name === 'string' ? flags.name : '');
-        const version = positionals[3] ?? (typeof flags.version === 'string' ? flags.version : '');
-        const res = await client.revokeCommonsSkill({
-          name,
-          version,
-          global: flags.global === true,
-          ...(typeof flags.reason === 'string' ? { reason: flags.reason } : {}),
-          ...(typeof flags.remote === 'string' ? { remote: flags.remote } : {}),
-          ...(typeof flags.branch === 'string' ? { branch: flags.branch } : {}),
-          ...(workspaceId ? { workspaceId } : {}),
-        });
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
+      const [, action = 'status', asset, revision] = positionals;
+      const name = asset ?? flag('name') ?? '';
+      const version = revision ?? flag('version') ?? '';
+      const git = { ...scope, remote: flag('remote'), branch: flag('branch') };
+      switch (action) {
+        case 'status': return print(await client.getCommonsStatus(workspaceId));
+        case 'reindex': return print(await client.reindexCommons(workspaceId));
+        case 'sync': {
+          const result = await client.syncCommons(git) as { synced?: boolean };
+          return print(result, result.synced === false ? 1 : 0);
+        }
+        case 'search': return print(await client.searchCommonsKb(flag('query') ?? asset ?? '', workspaceId));
+        case 'tools': return print(await client.listCommonsTools({
+          ...scope, name: flag('name'), onlyEnabled: flags.enabled === true || undefined,
+        }));
+        case 'skills': return print(await client.listCommonsSkills({ ...scope, name: flag('name') }));
+        case 'enable-tool': return print(await client.enableCommonsTool({ ...scope, name, version }));
+        case 'enable-skill': return print(await client.enableCommonsSkill({ ...scope, name, version }));
+        case 'rollback-tool': return print(await client.rollbackCommonsTool({ ...scope, name }));
+        case 'revoke-tool':
+        case 'revoke-skill': {
+          const revoke = action === 'revoke-tool' ? 'revokeCommonsTool' : 'revokeCommonsSkill';
+          return print(await client[revoke]({ ...git, name, version, global: flags.global === true, reason: flag('reason') }));
+        }
       }
       io.stderr(`Unknown commons subcommand: ${action}\n`);
       return 1;
@@ -434,48 +357,16 @@ export async function runCli(
 
     if (subcommand === 'worktree') {
       const action = positionals[1] ?? 'list';
-      if (action === 'list') {
-        const res = await client.listWorktrees({
-          ...(workspaceId ? { workspaceId } : {}),
-          ...(typeof flags.project === 'string' ? { projectId: flags.project } : {}),
-          ...(typeof flags.task === 'string' ? { taskId: flags.task } : {}),
-        });
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      if (action === 'create') {
-        const res = await client.createWorktree({
-          projectId: String(flags.project ?? ''),
-          taskId: String(flags.task ?? ''),
-          agentId: String(flags.agent ?? ''),
-          ...(typeof flags.base === 'string' ? { baseRef: flags.base } : {}),
-          ...(typeof flags.caller === 'string' ? { callerAgentId: flags.caller } : {}),
-          ...(workspaceId ? { workspaceId } : {}),
-        });
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      if (action === 'merge') {
-        const worktreeId = positionals[2] ?? String(flags.id ?? '');
-        const res = await client.mergeWorktree({
-          worktreeId,
-          ...(typeof flags.commit === 'string' ? { autoCommitMessage: flags.commit } : {}),
-          ...(typeof flags.caller === 'string' ? { callerAgentId: flags.caller } : {}),
-          ...(workspaceId ? { workspaceId } : {}),
-        });
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      if (action === 'cleanup') {
-        const worktreeId = positionals[2] ?? String(flags.id ?? '');
-        const res = await client.cleanupWorktree({
-          worktreeId,
-          ...(flags.force === true ? { force: true } : {}),
-          ...(typeof flags.caller === 'string' ? { callerAgentId: flags.caller } : {}),
-          ...(workspaceId ? { workspaceId } : {}),
-        });
-        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
+      const caller = { ...scope, callerAgentId: flag('caller') };
+      const worktreeId = positionals[2] ?? String(flags.id ?? '');
+      switch (action) {
+        case 'list': return print(await client.listWorktrees({ ...scope, projectId: flag('project'), taskId: flag('task') }));
+        case 'create': return print(await client.createWorktree({
+          ...caller, projectId: String(flags.project ?? ''), taskId: String(flags.task ?? ''),
+          agentId: String(flags.agent ?? ''), baseRef: flag('base'),
+        }));
+        case 'merge': return print(await client.mergeWorktree({ ...caller, worktreeId, autoCommitMessage: flag('commit') }));
+        case 'cleanup': return print(await client.cleanupWorktree({ ...caller, worktreeId, force: flags.force === true || undefined }));
       }
       io.stderr(`Unknown worktree subcommand: ${action}\n`);
       return 1;

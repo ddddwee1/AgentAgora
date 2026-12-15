@@ -1,3 +1,4 @@
+import { nonempty, properties } from './shape.js';
 import { z } from 'zod';
 import { IsolationModeSchema } from './identity.js';
 
@@ -11,33 +12,30 @@ export type EngineKind = z.infer<typeof EngineKindSchema>;
 export const NativeRequestIdSchema = z.union([z.string().min(1), z.number().int()]);
 export type NativeRequestId = z.infer<typeof NativeRequestIdSchema>;
 
+function networkServer<T extends 'http' | 'sse'>(transport: T) {
+  return z.object({
+    transport: z.literal(transport),
+    name: z.string().min(1),
+    url: z.string().url(),
+    headers: z.record(z.string(), z.string()).default({}),
+  });
+}
+
 export const McpServerSpecSchema = z.discriminatedUnion('transport', [
   z.object({
     transport: z.literal('stdio'),
-    name: z.string().min(1),
-    command: z.string().min(1),
+    ...nonempty('name', 'command'),
     args: z.array(z.string()).default([]),
     env: z.record(z.string(), z.string()).default({}),
   }),
-  z.object({
-    transport: z.literal('http'),
-    name: z.string().min(1),
-    url: z.string().url(),
-    headers: z.record(z.string(), z.string()).default({}),
-  }),
-  z.object({
-    transport: z.literal('sse'),
-    name: z.string().min(1),
-    url: z.string().url(),
-    headers: z.record(z.string(), z.string()).default({}),
-  }),
+  networkServer('http'),
+  networkServer('sse'),
 ]);
 export type McpServerSpec = z.infer<typeof McpServerSpecSchema>;
 
 export const EffectiveSessionCapabilitiesSchema = z.object({
   engineKind: EngineKindSchema,
-  engineVersion: z.string().min(1),
-  platform: z.string().min(1),
+  ...nonempty('engineVersion', 'platform'),
   requestedIsolationMode: IsolationModeSchema,
   verifiedWriteIsolation: z.enum(['enforced', 'unknown', 'unavailable']),
   verifiedReadIsolation: z.enum(['enforced', 'advisory', 'unknown']),
@@ -155,47 +153,32 @@ const BaseEventFields = {
   timestamp: z.number().int().nonnegative(),
 };
 
+function turnEvent<T extends string, P extends z.ZodRawShape>(type: T, payload: P) {
+  return z.object({ ...BaseEventFields, type: z.literal(type), turnId: z.string().min(1), ...payload });
+}
+
+const terminalFields = () => ({ nativeStatus: z.string().optional(), cancelRequested: z.boolean().optional() });
+const deltaFields = () => ({ itemId: z.string().optional(), delta: z.string() });
+
 export const AgoraEventSchema = z.discriminatedUnion('type', [
   z.object({
     ...BaseEventFields,
     type: z.literal('session.bound'),
-    nativeSessionId: z.string().min(1),
-    connectionInstanceId: z.string().min(1),
+    ...nonempty('nativeSessionId', 'connectionInstanceId'),
     connectionGeneration: z.number().int().nonnegative(),
     resumed: z.boolean(),
     capabilities: EffectiveSessionCapabilitiesSchema,
   }),
-  z.object({
-    ...BaseEventFields,
-    type: z.literal('turn.started'),
-    turnId: z.string().min(1),
+  turnEvent('turn.started', {
     nativeTurnOrRpcId: NativeRequestIdSchema.optional(),
   }),
-  z.object({
-    ...BaseEventFields,
-    type: z.literal('message.delta'),
-    turnId: z.string().min(1),
-    itemId: z.string().optional(),
-    delta: z.string(),
-  }),
-  z.object({
-    ...BaseEventFields,
-    type: z.literal('message.final'),
-    turnId: z.string().min(1),
+  turnEvent('message.delta', deltaFields()),
+  turnEvent('message.final', {
     itemId: z.string().optional(),
     text: z.string(),
   }),
-  z.object({
-    ...BaseEventFields,
-    type: z.literal('thinking.delta'),
-    turnId: z.string().min(1),
-    itemId: z.string().optional(),
-    delta: z.string(),
-  }),
-  z.object({
-    ...BaseEventFields,
-    type: z.literal('plan.updated'),
-    turnId: z.string().min(1),
+  turnEvent('thinking.delta', deltaFields()),
+  turnEvent('plan.updated', {
     explanation: z.string().optional(),
     entries: z.array(
       z.object({
@@ -204,50 +187,31 @@ export const AgoraEventSchema = z.discriminatedUnion('type', [
       }),
     ),
   }),
-  z.object({
-    ...BaseEventFields,
-    type: z.literal('diff.updated'),
-    turnId: z.string().min(1),
+  turnEvent('diff.updated', {
     diff: z.string(),
   }),
-  z.object({
-    ...BaseEventFields,
-    type: z.literal('tool.started'),
-    turnId: z.string().min(1),
-    toolCallId: z.string().min(1),
-    toolName: z.string().min(1),
+  turnEvent('tool.started', {
+    ...nonempty('toolCallId', 'toolName'),
     source: z.enum(['native', 'mcp', 'unknown']),
     input: z.unknown().optional(),
   }),
-  z.object({
-    ...BaseEventFields,
-    type: z.literal('tool.progress'),
-    turnId: z.string().min(1),
+  turnEvent('tool.progress', {
     toolCallId: z.string().min(1),
     outputDelta: z.string(),
   }),
-  z.object({
-    ...BaseEventFields,
-    type: z.literal('tool.completed'),
-    turnId: z.string().min(1),
-    toolCallId: z.string().min(1),
-    toolName: z.string().min(1),
+  turnEvent('tool.completed', {
+    ...nonempty('toolCallId', 'toolName'),
     source: z.enum(['native', 'mcp', 'unknown']),
     status: z.enum(['ok', 'error', 'cancelled', 'unknown']),
     output: z.unknown().optional(),
     exitCode: z.number().int().optional(),
     errorMessage: z.string().optional(),
   }),
-  z.object({
-    ...BaseEventFields,
-    type: z.literal('approval.requested'),
-    turnId: z.string().min(1),
+  turnEvent('approval.requested', {
     ref: NativeApprovalRefSchema,
     kind: ApprovalKindSchema,
     summary: z.string(),
-    command: z.string().optional(),
-    cwd: z.string().optional(),
-    reason: z.string().optional(),
+    ...properties(() => z.string().optional(), 'command', 'cwd', 'reason'),
     options: z.array(ApprovalOptionPreviewSchema).default([]),
     rawParams: z.unknown().optional(),
   }),
@@ -259,10 +223,7 @@ export const AgoraEventSchema = z.discriminatedUnion('type', [
     deliveryState: ApprovalDeliveryStateSchema,
     reason: z.string().optional(),
   }),
-  z.object({
-    ...BaseEventFields,
-    type: z.literal('user_input.requested'),
-    turnId: z.string().min(1),
+  turnEvent('user_input.requested', {
     ref: NativeApprovalRefSchema,
     isBlocking: z.boolean(),
     questions: z.array(UserInputQuestionSchema),
@@ -274,36 +235,24 @@ export const AgoraEventSchema = z.discriminatedUnion('type', [
     turnId: z.string().min(1).optional(),
     usage: UsageSnapshotSchema,
   }),
-  z.object({
-    ...BaseEventFields,
-    type: z.literal('turn.completed'),
-    turnId: z.string().min(1),
+  turnEvent('turn.completed', {
     finalText: z.string(),
     stopReason: z.string().optional(),
-    nativeStatus: z.string().optional(),
-    cancelRequested: z.boolean().optional(),
+    ...terminalFields(),
     usage: UsageSnapshotSchema.optional(),
   }),
-  z.object({
-    ...BaseEventFields,
-    type: z.literal('turn.cancelled'),
-    turnId: z.string().min(1),
+  turnEvent('turn.cancelled', {
     reason: z.string().optional(),
-    nativeStatus: z.string().optional(),
-    cancelRequested: z.boolean().optional(),
+    ...terminalFields(),
     executionOutcomeUnknown: z.boolean().optional(),
     finalText: z.string().optional(),
     usage: UsageSnapshotSchema.optional(),
   }),
-  z.object({
-    ...BaseEventFields,
-    type: z.literal('turn.failed'),
-    turnId: z.string().min(1),
+  turnEvent('turn.failed', {
     code: z.string().min(1),
     message: z.string(),
     retriable: z.boolean().default(false),
-    nativeStatus: z.string().optional(),
-    cancelRequested: z.boolean().optional(),
+    ...terminalFields(),
     executionOutcomeUnknown: z.boolean().optional(),
   }),
   z.object({

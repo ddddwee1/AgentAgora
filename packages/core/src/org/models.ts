@@ -1,17 +1,28 @@
+import { conflict, invalid, fields } from '../support.js';
 import { dirname } from 'node:path';
 import { unlinkSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import YAML from 'yaml';
-import { readConfig, replaceConfig } from './team.js';
+import { readConfig, replaceConfig } from './config-file.js';
 import {
   AgentTemplateConfigSchema, EngineKindSchema, EnginesSchema, ModelScopeSchema, parseAgoraConfig,
-  type AgoraConfigInput, type ModelScope, type AgentPrincipal, type AgentTemplateConfig,
-  type EngineKind, type MemberModel, type ModelChoice, type ModelHold, type ResolvedAgoraConfig,
+  type AgoraConfigInput, type ModelScope, type AgentPrincipal, type AgentTemplateConfig, type EngineKind,
+  type MemberModel, type ModelChoice, type ModelHold, type ResolvedAgoraConfig,
 } from '@agora/protocol';
-import type { AgentRuntimeBinding, AgoraOrchestrator } from '../orchestrator.js';
-import { AgoraCoreError, EntityNotFoundError, PolicyForbiddenError } from '../errors.js';
+import type { AgentRuntimeBinding, MemberRuntime, ModelInput } from './runtime.js';
+import type { ThreePoolScheduler } from '../scheduler/three-pool-scheduler.js';
+export type { ModelInput } from './runtime.js';
+import { EntityNotFoundError, PolicyForbiddenError } from '../errors.js';
 
-export type ModelInput = Partial<Pick<AgentRuntimeBinding, 'engineKind' | 'model' | 'effort' | 'fallbacks'>>;
+interface ModelRuntime extends MemberRuntime {
+  readonly workspaceId: string;
+  readonly scheduler: Pick<ThreePoolScheduler, 'setQuotaWaiting'>;
+  getProvider(kind: EngineKind): unknown;
+  isModelPending(agentId: string): boolean;
+  closeStaleModelSession(agentId: string): void;
+  resolveMemberModel(principal: AgentPrincipal, input?: ModelInput): AgentRuntimeBinding;
+  registerAgent(principal: AgentPrincipal, binding: AgentRuntimeBinding): void;
+}
 
 export function workspaceModels(source: unknown, engines: readonly EngineKind[]) {
   const config = parseAgoraConfig(source);
@@ -74,7 +85,7 @@ export function modelFailure(error: unknown): ModelHold['reason'] | undefined {
 }
 
 export class MemberModels {
-  constructor(private readonly org: AgoraOrchestrator, private readonly bindings: Map<string, AgentRuntimeBinding>) {}
+  constructor(private readonly org: ModelRuntime, private readonly bindings: Map<string, AgentRuntimeBinding>) {}
 
   profiles(): Record<ModelScope, ModelChoice> {
     const c = this.org.config;
@@ -166,7 +177,7 @@ export class MemberModels {
   list(): MemberModel[] {
     const holds = this.holds;
     return Array.from(this.bindings, ([agentId, b]) => ({
-      agentId, engineKind: b.engineKind, model: b.model, effort: b.effort, fallbacks: b.fallbacks ?? [],
+      agentId, ...fields(b, 'engineKind', 'model', 'effort'), fallbacks: b.fallbacks ?? [],
       pending: this.org.isModelPending(agentId),
       hold: holds.find(h => h.agentId === agentId),
     })).sort((a, b) => a.agentId.localeCompare(b.agentId));
@@ -199,7 +210,7 @@ export class MemberModels {
     const hold = this.holds.find(h => h.agentId === agentId);
     if (!hold) return;
     this.block(agentId, waveId, hold.reason);
-    throw new AgoraCoreError('MODEL_SELECTION_REQUIRED', 409, hold.message);
+    conflict('MODEL_SELECTION_REQUIRED', hold.message);
   }
 
   assertConfigurable(agentId: string, template: AgentTemplateConfig) {
@@ -239,13 +250,12 @@ export class MemberModels {
       if (!allowed || hold || old.userSelected) throw new PolicyForbiddenError('A user model selection is required');
     }
     const fallback = typeof requested === 'number';
-    if (fallback && (!Number.isInteger(requested) || !old.fallbacks?.[requested - 1])) {
-      throw new AgoraCoreError('INVALID_BACKUP', 400, 'Choose a backup number shown by model list, starting at 1');
-    }
+    if (fallback && (!Number.isInteger(requested) || !old.fallbacks?.[requested - 1]))
+      invalid('INVALID_BACKUP', 'Choose a backup number shown by model list, starting at 1');
     const inherited = requested === 'inherit' ? this.org.resolveMemberModel(target) : undefined;
     const choice = AgentTemplateConfigSchema.parse(inherited ? { ...inherited, adapter: inherited.engineKind } :
       fallback ? old.fallbacks?.[requested - 1] : requested);
-    if (!choice.model) throw new AgoraCoreError('MODEL_REQUIRED', 400, 'Specify the model ID');
+    if (!choice.model) invalid('MODEL_REQUIRED', 'Specify the model ID');
     this.org.getProvider(choice.adapter);
     const resolved = concrete(this.org.config, choice);
     const binding = { ...old, engineKind: choice.adapter, model: resolved.model, effort: resolved.effort,

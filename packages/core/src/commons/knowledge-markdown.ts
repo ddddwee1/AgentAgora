@@ -1,3 +1,4 @@
+import { fields } from '../support.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { type KnowledgeEntry, KnowledgeEntrySchema } from '@agora/protocol';
 import YAML from 'yaml';
@@ -44,16 +45,7 @@ export function extractWikiLinks(body: string): string[] {
 export function serializeKnowledgeMarkdown(entry: KnowledgeEntry, body: string): string {
   const validated = KnowledgeEntrySchema.parse(entry);
   const frontmatterObj: Record<string, unknown> = {
-    id: validated.id,
-    title: validated.title,
-    kind: validated.kind,
-    scope: validated.scope,
-    status: validated.status,
-    supersedes: validated.supersedes,
-    tags: validated.tags,
-    links: validated.links,
-    evidence: validated.evidence,
-    author: validated.author,
+    ...fields(validated, 'id', 'title', 'kind', 'scope', 'status', 'supersedes', 'tags', 'links', 'evidence', 'author'),
     reviewedBy: validated.reviewedBy ?? null,
     updatedAt: validated.updatedAt,
   };

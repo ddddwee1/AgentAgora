@@ -1,15 +1,12 @@
+import { command } from '../store/command.js';
+import { required, invalid, fields } from '../support.js';
 import type {
-  ActorKey,
-  ApprovalDecision,
-  ApprovalDeliveryState,
-  ApprovalRecord,
-  NativeApprovalRef,
-  UserInputRecord,
+  ActorKey, ApprovalDecision, ApprovalDeliveryState, ApprovalRecord, NativeApprovalRef, UserInputRecord,
 } from '@agora/protocol';
 import { nativeAllowOptions } from '@agora/protocol';
 import type { ApprovalDeliveryResult } from '@agora/adapters';
 import { type Clock, SystemClock } from '../clock.js';
-import { AgoraCoreError, AlreadyDecidedError, EntityNotFoundError } from '../errors.js';
+import { AlreadyDecidedError } from '../errors.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
 
 export type DeliverApprovalFn = (
@@ -26,24 +23,13 @@ export type DeliverUserInputFn = (
 
 export type UserInputPolicy = 'in_turn' | 'suspend_for_new_attempt';
 
-/**
- * ApprovalHub — Implements Rev 2.2 / Rev 2.3 P0-4 & Rule C1:
- *  - Atomic first-win multi-terminal approval decisions (same commandId replays receipt; second terminal gets 409)
- *  - Separated `decisionState` vs `deliveryState` (`sent_unconfirmed`, `engine_confirmed`, `closed_unknown`, `stale_rejected`)
- *  - Unmatched ACP option handling (never locks decision as delivered when engine option doesn't match)
- *  - `awaiting_human` strictly decoupled from native execution (Rule C1):
- *      - Non-blocking `user_input` records without releasing slots
- *      - Blocking `user_input` under suspend policy NEVER launches a duplicate attempt before origin turn confirms ended
- *        AND NEVER delivers to a dying turn if user answers early; answer is consumed EXACTLY ONCE
- *  - Unattended / deadline expiry sweeps for all 3 categories (native_tool fail-closed deny, user_input awaiting_human, asset_promotion no-publish)
- */
+/** Keep first-writer decisions separate from adapter delivery. A suspended turn must end before a replacement can run. */
 export class ApprovalHub {
-  private readonly store: WorkspaceStateStore;
-  private readonly clock: Clock;
 
-  constructor(store: WorkspaceStateStore, clock: Clock = SystemClock) {
-    this.store = store;
-    this.clock = clock;
+  constructor(private readonly store: WorkspaceStateStore, private readonly clock: Clock = SystemClock) {}
+
+  private deadline(timeout?: number | null) {
+    return timeout == null ? null : this.clock.now() + timeout;
   }
 
   recordNativeToolApproval(params: {
@@ -54,14 +40,10 @@ export class ApprovalHub {
     readonly options?: unknown[];
     readonly timeoutMs?: number | null;
   }): ApprovalRecord {
-    const expiresAt =
-      params.timeoutMs !== undefined && params.timeoutMs !== null ? this.clock.now() + params.timeoutMs : null;
+    const expiresAt = this.deadline(params.timeoutMs);
     return this.store.createApproval({
       targetKind: 'native_tool',
-      attemptId: params.attemptId,
-      hostSessionId: params.hostSessionId,
-      nativeRef: params.nativeRef,
-      summary: params.summary,
+      ...fields(params, 'attemptId', 'hostSessionId', 'nativeRef', 'summary'),
       options: params.options ?? [],
       expiresAt,
     });
@@ -72,8 +54,7 @@ export class ApprovalHub {
     readonly summary: string;
     readonly timeoutMs?: number | null;
   }): ApprovalRecord {
-    const expiresAt =
-      params.timeoutMs !== undefined && params.timeoutMs !== null ? this.clock.now() + params.timeoutMs : null;
+    const expiresAt = this.deadline(params.timeoutMs);
     return this.store.createApproval({
       targetKind: 'asset_promotion',
       assetRef: params.assetRef,
@@ -82,10 +63,7 @@ export class ApprovalHub {
     });
   }
 
-  /**
-   * Multi-terminal first-win approval decision with strict idempotency.
-   * For `native_tool`, delivers via `deliverFn` and persists exact `deliveryState`.
-   */
+  /** Persist the decision once, then deliver it to the owning connection. */
   async decideApproval(
     actorKey: ActorKey,
     commandId: string,
@@ -96,52 +74,33 @@ export class ApprovalHub {
     readonly approval: ApprovalRecord;
     readonly deliveryResult?: ApprovalDeliveryResult;
   }> {
-    const decisionPhase = this.store.executeIdempotentCommand({
-      actorKey,
-      commandId,
-      commandType: 'approval.decide',
-      payload: input,
-      handler: () => {
-        const current = this.store.getApproval(input.approvalId);
-        if (!current) throw new EntityNotFoundError('Approval', input.approvalId);
-        if (current.expiresAt !== null && this.clock.now() > current.expiresAt && current.decisionState === 'pending') {
-          this.store.decideApprovalAtomic(current.approvalId, 'expired', null, null);
-          throw new AlreadyDecidedError('Approval', current.approvalId, 'expired');
-        }
-        if (current.targetKind === 'native_tool' && (input.decision === 'allow_session' || input.decision === 'allow_once')) {
-          const choices = nativeAllowOptions(current.options);
-          if (choices && !choices.includes(input.decision)) {
-            throw new AgoraCoreError('UNMATCHED_APPROVAL_OPTION', 400,
-              '引擎未提供该授权选项，审批仍待处理。' + (choices.includes('allow_once') ? '请选择允许一次。' : ''));
-          }
-        }
-        // Validate explicit `{ optionId }` against declared options BEFORE locking decisionState='decided'!
-        if (typeof input.decision === 'object' && input.decision !== null && current.options.length > 0) {
-          const validIds = new Set(
-            current.options
-              .filter((o): o is Record<string, unknown> => typeof o === 'object' && o !== null && 'id' in o)
-              .map((o) => String(o.id)),
-          );
-          if (validIds.size > 0 && !validIds.has(input.decision.optionId)) {
-            throw new AgoraCoreError(
-              'UNMATCHED_APPROVAL_OPTION',
-              400,
-              `Option "${input.decision.optionId}" is not among valid options for approval "${current.approvalId}"`,
-            );
-          }
-        }
-        const won = this.store.decideApprovalAtomic(current.approvalId, 'decided', input.decision, actorKey);
-        if (!won) {
-          const latest = this.store.getApproval(current.approvalId)!;
-          throw new AlreadyDecidedError('Approval', current.approvalId, latest.decisionState);
-        }
-        return {
-          approvalId: current.approvalId,
-          targetKind: current.targetKind,
-          hostSessionId: current.hostSessionId,
-          nativeRef: current.nativeRef,
-        };
-      },
+    const decisionPhase = command(this.store, actorKey, commandId, 'approval.decide', input, () => {
+      const current = required(this.store.getApproval(input.approvalId), 'Approval', input.approvalId);
+      if (current.expiresAt !== null && this.clock.now() > current.expiresAt && current.decisionState === 'pending') {
+        this.store.decideApprovalAtomic(current.approvalId, 'expired', null, null);
+        throw new AlreadyDecidedError('Approval', current.approvalId, 'expired');
+      }
+      if (current.targetKind === 'native_tool' && (input.decision === 'allow_session' || input.decision === 'allow_once')) {
+        const choices = nativeAllowOptions(current.options);
+        if (choices && !choices.includes(input.decision))
+          invalid('UNMATCHED_APPROVAL_OPTION', '引擎未提供该授权选项，审批仍待处理。' + (choices.includes('allow_once') ? '请选择允许一次。' : ''));
+      }
+      // Validate explicit `{ optionId }` against declared options BEFORE locking decisionState='decided'!
+      if (typeof input.decision === 'object' && input.decision !== null && current.options.length > 0) {
+        const validIds = new Set(
+          current.options
+            .filter((o): o is Record<string, unknown> => typeof o === 'object' && o !== null && 'id' in o)
+            .map((o) => String(o.id)),
+        );
+        if (validIds.size > 0 && !validIds.has(input.decision.optionId)) invalid('UNMATCHED_APPROVAL_OPTION',
+          `Option "${input.decision.optionId}" is not among valid options for approval "${current.approvalId}"`);
+      }
+      const won = this.store.decideApprovalAtomic(current.approvalId, 'decided', input.decision, actorKey);
+      if (!won) {
+        const latest = this.store.getApproval(current.approvalId)!;
+        throw new AlreadyDecidedError('Approval', current.approvalId, latest.decisionState);
+      }
+      return fields(current, 'approvalId', 'targetKind', 'hostSessionId', 'nativeRef');
     });
 
     if (decisionPhase.replayed) {
@@ -171,7 +130,7 @@ export class ApprovalHub {
       }
       // The adapter explicitly left the request open. Never retry an uncertain delivery.
       if (deliveryResult === 'unmatched_option' && this.store.reopenUnsentApproval(input.approvalId)) {
-        throw new AgoraCoreError('UNMATCHED_APPROVAL_OPTION', 400, '授权选项未被引擎接受，请重新选择。');
+        invalid('UNMATCHED_APPROVAL_OPTION', '授权选项未被引擎接受，请重新选择。');
       }
     }
 
@@ -198,11 +157,7 @@ export class ApprovalHub {
     }
   }
 
-  /**
-   * Unattended / timeout sweep across all pending approvals (Rev 2.3 §7.2 table):
-   *  - `native_tool`: fail-closed deny to engine + mark `expired`
-   *  - `asset_promotion`: mark `expired`, never publish candidate snapshot
-   */
+  /** Expire unattended approvals without granting permission or publishing assets. */
   async sweepExpiredApprovals(now = this.clock.now(), deliverFn?: DeliverApprovalFn): Promise<string[]> {
     const expiredIds: string[] = [];
     const pending = this.store.listApprovals({ decisionState: 'pending' });
@@ -226,45 +181,28 @@ export class ApprovalHub {
     return expiredIds;
   }
 
-  /**
-   * Unattended / timeout sweep across pending `user_input` records (Rev 2.3 §7.2):
-   * marks overdue pending requests `expired` so late answers are deterministically rejected,
-   * and transitions blocked `awaiting_human` tasks with no remaining pending input to `timed_out`
-   * so they never dead-end in `exitCode=2` with an empty `pendingHumanInputs` list.
-   */
+  /** Expire pending inputs without unblocking a task that still has a blocking question. */
   sweepExpiredUserInputs(now = this.clock.now()): string[] {
     return this.store.transaction(() => {
       const expiredIds: string[] = [];
       for (const rec of this.store.listUserInputs({ status: 'pending' })) {
         if (rec.expiresAt === null || rec.expiresAt > now) continue;
-        if (this.store.expireOrCancelUserInput(rec.inputId, 'expired')) {
-          expiredIds.push(rec.inputId);
-          if (rec.isBlocking) {
-            const task = this.store.getTask(rec.taskId);
-            if (
-              task &&
-              (task.status === 'awaiting_human' ||
-                (task.status === 'paused' && task.prePauseStatus === 'awaiting_human'))
-            ) {
-              const otherPending = this.store
-                .listUserInputs({ taskId: rec.taskId, status: 'pending' })
-                .some((u) => u.isBlocking);
-              if (!otherPending) {
-                if (task.status === 'awaiting_human') {
-                  this.store.updateTask(task.taskId, { status: 'timed_out' });
-                } else {
-                  this.store.updateTask(task.taskId, { prePauseStatus: 'timed_out' });
-                }
-              }
-            }
-          }
-        }
+        if (!this.store.expireOrCancelUserInput(rec.inputId, 'expired')) continue;
+        expiredIds.push(rec.inputId);
+        if (rec.isBlocking) this.resolveHumanWait(rec.taskId, 'timed_out');
       }
       return expiredIds;
     });
   }
 
-  // ---- User Input & Rule C1 (`awaiting_human` decoupled from native execution) ----
+  private resolveHumanWait(taskId: string, next: 'ready' | 'timed_out') {
+    const task = this.store.getTask(taskId);
+    if (!task) return;
+    const paused = task.status === 'paused';
+    if ((paused ? task.prePauseStatus : task.status) !== 'awaiting_human') return;
+    if ((paused || next === 'timed_out') && this.store.listUserInputs({ taskId, status: 'pending' }).some(u => u.isBlocking)) return;
+    this.store.updateTask(taskId, paused ? { prePauseStatus: next } : { status: next });
+  }
 
   recordUserInputRequest(params: {
     readonly waveId?: string | null;
@@ -276,21 +214,14 @@ export class ApprovalHub {
     readonly questions: unknown[];
     readonly timeoutMs?: number | null;
   }): UserInputRecord {
-    const expiresAt =
-      params.timeoutMs !== undefined && params.timeoutMs !== null ? this.clock.now() + params.timeoutMs : null;
+    const expiresAt = this.deadline(params.timeoutMs);
     return this.store.createUserInput({
       ...params,
       expiresAt,
     });
   }
 
-  /**
-   * Submits human answer to a pending `user_input` request under strict Rule C1 single-path semantics:
-   *  - If policy is `in_turn` and origin attempt is still running -> delivers in-turn and marks `consumed = true`.
-   *  - If policy is `suspend_for_new_attempt` and origin attempt is still running -> ONLY persists answer (`consumed = false`)
-   *    without replying to dying turn or starting a duplicate attempt!
-   *  - If origin attempt has ALREADY confirmed ended -> atomically consumes answer ONCE (`trigger_single_resume`).
-   */
+  /** Deliver in-turn or buffer for the next attempt. Never send an answer to a turn being suspended. */
   async submitUserInputAnswer(
     actorKey: ActorKey,
     commandId: string,
@@ -313,112 +244,48 @@ export class ApprovalHub {
       | 'trigger_single_resume'
       | 'already_consumed';
   }> {
-    const saved = this.store.executeIdempotentCommand({
-      actorKey,
-      commandId,
-      commandType: 'user_input.answer',
-      payload: input,
-      handler: () => {
-        const rec = this.store.getUserInput(input.inputId);
-        if (!rec) throw new EntityNotFoundError('UserInput', input.inputId);
-        if (rec.expiresAt !== null && this.clock.now() > rec.expiresAt && rec.status === 'pending') {
-          this.store.expireOrCancelUserInput(rec.inputId, 'expired');
-          throw new AlreadyDecidedError('UserInput', rec.inputId, 'expired');
-        }
-        const won = this.store.answerUserInputAtomic(rec.inputId, input.answers, actorKey);
-        if (!won) {
-          const latest = this.store.getUserInput(rec.inputId)!;
-          throw new AlreadyDecidedError('UserInput', rec.inputId, latest.status);
-        }
-        return this.store.getUserInput(rec.inputId)!;
-      },
+    const saved = command(this.store, actorKey, commandId, 'user_input.answer', input, () => {
+      const rec = required(this.store.getUserInput(input.inputId), 'UserInput', input.inputId);
+      if (rec.expiresAt !== null && this.clock.now() > rec.expiresAt && rec.status === 'pending') {
+        this.store.expireOrCancelUserInput(rec.inputId, 'expired');
+        throw new AlreadyDecidedError('UserInput', rec.inputId, 'expired');
+      }
+      const won = this.store.answerUserInputAtomic(rec.inputId, input.answers, actorKey);
+      if (!won) {
+        const latest = this.store.getUserInput(rec.inputId)!;
+        throw new AlreadyDecidedError('UserInput', rec.inputId, latest.status);
+      }
+      return this.store.getUserInput(rec.inputId)!;
     });
 
-    if (saved.replayed) {
-      return {
-        replayed: true,
-        record: this.store.getUserInput(input.inputId)!,
-        action: 'already_consumed',
-      };
+    const receipt = <A extends string>(action: A) => ({
+      replayed: saved.replayed, record: this.store.getUserInput(input.inputId)!, action,
+    });
+    if (saved.replayed) return receipt('already_consumed');
+    const { inputId, taskId, attemptId, hostSessionId, nativeRef } = saved.result;
+    const live = options.isOriginTurnStillRunning(attemptId);
+    const deliver = options.policy === 'in_turn' ? options.deliverInTurn : undefined;
+    if (live && !deliver) return receipt('buffered_until_origin_turn_ends');
+    if (!this.store.markUserInputConsumed(inputId)) return receipt('already_consumed');
+    if (!live) {
+      this.resolveHumanWait(taskId, 'ready');
+      return receipt('trigger_single_resume');
     }
 
-    const rec = saved.result;
-    const stillRunning = options.isOriginTurnStillRunning(rec.attemptId);
-
-    if (stillRunning) {
-      if (options.policy === 'in_turn' && options.deliverInTurn) {
-        const consumed = this.store.markUserInputConsumed(rec.inputId);
-        if (consumed) {
-          // Mark ONLY this input delivered before awaiting deliverInTurn (prevents race with immediate rework),
-          // and roll back ONLY this single input if delivery fails or is stale (never wiping earlier confirmed answers)!
-          this.store.markUserInputsDelivered([rec.inputId], rec.attemptId);
-          let deliveryRes: ApprovalDeliveryResult;
-          try {
-            deliveryRes = await options.deliverInTurn(rec.hostSessionId, rec.nativeRef, input.answers);
-          } catch (error) {
-            this.store.clearUserInputDelivered(rec.inputId);
-            throw error;
-          }
-          if (deliveryRes === 'stale') {
-            this.store.clearUserInputDelivered(rec.inputId);
-            return {
-              replayed: false,
-              record: this.store.getUserInput(rec.inputId)!,
-              action: 'delivery_stale',
-            };
-          }
-          return {
-            replayed: false,
-            record: this.store.getUserInput(rec.inputId)!,
-            action: 'delivered_in_turn',
-          };
-        }
-        return { replayed: false, record: this.store.getUserInput(rec.inputId)!, action: 'already_consumed' };
-      }
-      // Rule C1: under suspend policy, NEVER reply to the dying turn and NEVER launch a second turn early!
-      return {
-        replayed: false,
-        record: this.store.getUserInput(rec.inputId)!,
-        action: 'buffered_until_origin_turn_ends',
-      };
+    // Mark before awaiting the adapter. Roll back only this answer, preserving earlier deliveries.
+    this.store.markUserInputsDelivered([inputId], attemptId);
+    let result: ApprovalDeliveryResult;
+    try {
+      result = await deliver!(hostSessionId, nativeRef, input.answers);
+    } catch (error) {
+      this.store.clearUserInputDelivered(inputId);
+      throw error;
     }
-
-    // Origin turn has already confirmed ended -> consume ONCE and trigger single resume!
-    const consumed = this.store.markUserInputConsumed(rec.inputId);
-    if (consumed) {
-      const task = this.store.getTask(rec.taskId);
-      if (task) {
-        if (task.status === 'awaiting_human') {
-          this.store.updateTask(task.taskId, { status: 'ready' });
-        } else if (task.status === 'paused' && task.prePauseStatus === 'awaiting_human') {
-          const otherPending = this.store
-            .listUserInputs({ taskId: task.taskId, status: 'pending' })
-            .some((u) => u.isBlocking);
-          if (!otherPending) {
-            this.store.updateTask(task.taskId, { prePauseStatus: 'ready' });
-          }
-        }
-      }
-      return {
-        replayed: false,
-        record: this.store.getUserInput(rec.inputId)!,
-        action: 'trigger_single_resume',
-      };
-    }
-
-    return {
-      replayed: false,
-      record: this.store.getUserInput(rec.inputId)!,
-      action: 'already_consumed',
-    };
+    if (result === 'stale') this.store.clearUserInputDelivered(inputId);
+    return receipt(result === 'stale' ? 'delivery_stale' : 'delivered_in_turn');
   }
 
-  /**
-   * Rule C1 hook invoked ONLY AFTER an attempt's native turn has confirmed ended and released slots/locks.
-   * Handles both arrival orders identically:
-   *  - Answer arrived BEFORE turn ended -> consumes answer ONCE now and triggers single resume.
-   *  - Turn ended BEFORE answer arrived -> marks task `awaiting_human`.
-   */
+  /** After confirmed turn end, consume a buffered answer once or enter the human wait state. */
   onOriginTurnConfirmedEnded(
     taskId: string,
     attemptId: string,

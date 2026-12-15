@@ -1,15 +1,17 @@
+import { required, invalid, conflict, fields } from './support.js';
 import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import YAML from 'yaml';
 import { formatAgentActorKey, PermissionModeSchema, type AgentPrincipal, type ActorKey } from '@agora/protocol';
 import type { AgoraOrchestratorOptions } from './orchestrator.js';
 import { AgoraOrchestrator } from './orchestrator.js';
-import { AgoraCoreError, EntityNotFoundError } from './errors.js';
+import { EntityNotFoundError } from './errors.js';
 
 export { validName } from './org/team.js';
 import { validateFocus } from './org/repositories.js';
 import { workspaceModels } from './org/models.js';
-import { readConfig, validName, validateReviewPair } from './org/team.js';
+import { readConfig } from './org/config-file.js';
+import { validName, validateReviewPair } from './org/team.js';
 
 export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: string; configFile?: string }): AgoraOrchestrator {
   const { dbPath, workspaceId, providers } = options;
@@ -95,7 +97,9 @@ export interface Submission {
 
 export class UserWorkspace {
   private readonly launches = new Map<string, Promise<unknown>>();
-  constructor(private readonly org: AgoraOrchestrator) {}
+  constructor(private readonly org: Pick<AgoraOrchestrator,
+    'store' | 'workspaceId' | 'team' | 'models' | 'converse' | 'config' | 'policyGate' | 'ensureRequestedWorkers' |
+    'budgetTracker' | 'isAgentBusy' | 'dispatchCoordinationTurn' | 'runWave' | 'parallel'>) {}
 
   private chief() {
     const chief = this.org.store.listPrincipals().find(p => p.active && p.role === 'chief');
@@ -109,7 +113,7 @@ export class UserWorkspace {
     const chief = this.chief();
     if (input.mode === 'setup' && input.applyPreview) return org.team.applyPreview(chief, commandId);
     const text = input.text.trim();
-    if (!text) throw new AgoraCoreError('EMPTY_GOAL', 400, 'Enter a goal or message');
+    if (!text) invalid('EMPTY_GOAL', 'Enter a goal or message');
     if (input.mode !== 'run') {
       const blocked = org.models.holds.find(h => h.agentId === chief.agentId);
       if (blocked) return { modelRequests: [blocked], exitCode: 2 };
@@ -165,14 +169,13 @@ export class UserWorkspace {
     const { org } = this;
     const { store } = org;
     const key = 'planning:' + waveId;
-    const wave = store.getWave(waveId);
-    if (!wave) throw new EntityNotFoundError('Wave', waveId);
+    const wave = required(store.getWave(waveId), 'Wave', waveId);
     if (store.getSetting(key) && !wave.cancelledByUser) {
       if (org.models.holds.some(h => h.waveId === waveId)) return org.budgetTracker.evaluateWaveSummary(waveId);
       org.budgetTracker.evaluateWaveSummary(waveId);
       const chief = this.chief();
       if (!store.listTasks({ waveId }).length) {
-        if (org.isAgentBusy(chief.agentId)) throw new AgoraCoreError('SESSION_BUSY', 409, 'Chief busy. Resume --wave ' + waveId);
+        if (org.isAgentBusy(chief.agentId)) conflict('SESSION_BUSY', 'Chief busy. Resume --wave ' + waveId);
         const prompt = [
           '[LAUNCH] waveId=' + waveId + ' Projects=' + JSON.stringify(org.team.routing()),
           '请立即用 agora_handoff(action="delegate") 在此 waveId 创建至少一项任务，写明验收标准。将任务交给对应项目的 PM。按用户要求设置成员和模型。无需等待结果，交由 Daemon 调度。',
@@ -194,7 +197,7 @@ export class UserWorkspace {
     const tasks = store.listTasks({ waveId });
     const deliveries = tasks.map(t => {
       const a = store.listArtifacts(t.taskId).at(-1);
-      return { taskId: t.taskId, title: t.title, assignee: t.assignee, status: t.status,
+      return { ...fields(t, 'taskId', 'title', 'assignee', 'status'),
         version: a?.versionRef, evidence: a?.evidence, verdict: a?.verdict, review: a?.verdictNote,
         worktreeIssue: org.parallel.state(t.taskId)?.issue,
         worktrees: store.listWorktreeRecords({ taskId: t.taskId }).map(w => ({ id: w.worktreeId, status: w.status })) };

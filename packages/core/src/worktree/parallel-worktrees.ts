@@ -1,25 +1,28 @@
+import { conflict } from '../support.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import type { Artifact } from '@agora/protocol';
-import type { AgoraOrchestrator } from '../orchestrator.js';
+import type { AutomaticTree } from './automatic-tree.js';
+export type { AutomaticTree } from './automatic-tree.js';
+import type { WorktreeManager } from './worktree-manager.js';
+import type { MemberRuntime } from '../org/runtime.js';
+import type { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
+
+interface TreeRuntime extends Pick<MemberRuntime, 'config' | 'store'> {
+  readonly policyGate: Pick<MemberRuntime['policyGate'], 'resolveProjectPm'>;
+  readonly worktreeManager: Pick<WorktreeManager,
+    'assertWorktreeBranch' | 'createWorktree' | 'mergeWorktree' | 'cleanupWorktree' | 'dirtyPaths'>;
+  readonly lockManager: Pick<DirectoryWriteLockManager, 'inspect' | 'acquire' | 'release'>;
+  isReadOnlyTask(task: StoredTask): boolean;
+}
 import type { StoredTask, StoredWave } from '../store/state-store.js';
 import { AgoraCoreError } from '../errors.js';
-import { runGit } from './worktree-manager.js';
+import { runGit } from './git.js';
 
 const exec = promisify(execFile);
-
-// Stored alongside task state. A restart must never turn a partially prepared checkout into a writer.
-export interface AutomaticTree {
-  id: string;
-  branch: string;
-  prepared?: string;
-  approved?: string;
-  verify?: string;
-  issue?: string;
-}
 
 function head(dir: string) { return runGit(dir, ['rev-parse', 'HEAD']); }
 function branch(dir: string) { return runGit(dir, ['symbolic-ref', '--quiet', 'HEAD']); }
@@ -58,7 +61,7 @@ function checks(root: string) {
 }
 
 export class ParallelWorktrees {
-  constructor(private readonly org: AgoraOrchestrator) {}
+  constructor(private readonly org: TreeRuntime) {}
   private get store() { return this.org.store; }
 
   state(id: string) { return this.store.getSetting<AutomaticTree>('autoTree:' + id); }
@@ -90,7 +93,7 @@ export class ParallelWorktrees {
     if (auto) {
       const wt = this.checkout(task, auto);
       if (!auto.prepared || wt.worktreePath !== root || (auto.verify && auto.prepared !== auto.verify)) {
-        throw new AgoraCoreError('WORKTREE_NOT_PREPARED', 409, '工作副本尚未完成初始化');
+        conflict('WORKTREE_NOT_PREPARED', '工作副本尚未完成初始化');
       }
     }
     const assigned = this.store.listWorktreeRecords({ projectId: task.projectId })
@@ -216,7 +219,7 @@ export class ParallelWorktrees {
     const wt = this.checkout(task, data);
     const sha = head(wt.worktreePath);
     if (dirty(wt.worktreePath) || (sha !== wt.baseCommitSha && sha !== ref) || (data.verify && sha !== data.verify)) {
-      throw new AgoraCoreError('WORKTREE_VERSION_CHANGED', 409, '请先提交副本修改并以实际完整 HEAD 交付；待验证的合并版本不得修改');
+      conflict('WORKTREE_VERSION_CHANGED', '请先提交副本修改并以实际完整 HEAD 交付；待验证的合并版本不得修改');
     }
     return { wt, sha };
   }
@@ -253,9 +256,8 @@ export class ParallelWorktrees {
       } catch { return artifact.evidence; }
     }
     const { wt, sha } = this.checkedHead(task, data, artifact.versionRef);
-    if (data.verify && (artifact.checksPassed == null || !artifact.evidence?.trim())) {
-      throw new AgoraCoreError('CHECKS_REQUIRED', 409, '请提供合并版本的实际检查结果和证据');
-    }
+    if (data.verify && (artifact.checksPassed == null || !artifact.evidence?.trim()))
+      conflict('CHECKS_REQUIRED', '请提供合并版本的实际检查结果和证据');
     const changed = runGit(wt.worktreePath, ['diff', '--name-only', '-z', wt.baseCommitSha, sha]).split('\0').filter(Boolean);
     return [artifact.evidence, '副本 ' + data.id + ' · ' + sha, this.ownership(task, changed)].filter(Boolean).join('\n');
   }
@@ -268,13 +270,11 @@ export class ParallelWorktrees {
       return false;
     }
     const { wt, sha } = this.checkedHead(task, data, artifact.versionRef);
-    if (artifact.checksPassed === false || (data.verify && artifact.checksPassed !== true)) {
-      throw new AgoraCoreError('CHECKS_REQUIRED', 409, '验证未通过，需退回修复');
-    }
+    if (artifact.checksPassed === false || (data.verify && artifact.checksPassed !== true))
+      conflict('CHECKS_REQUIRED', '验证未通过，需退回修复');
     if (data.verify) {
-      if (branch(wt.repoRoot) !== data.branch || head(wt.repoRoot) !== data.verify) {
-        throw new AgoraCoreError('STALE_MERGE', 409, '目标版本已经改变，不能沿用原验证结果');
-      }
+      if (branch(wt.repoRoot) !== data.branch || head(wt.repoRoot) !== data.verify)
+        conflict('STALE_MERGE', '目标版本已经改变，不能沿用原验证结果');
       return false;
     }
     if (sha === wt.baseCommitSha) return false;

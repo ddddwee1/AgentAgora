@@ -1,0 +1,149 @@
+import type { AgentRole } from '@agora/protocol';
+
+export interface McpToolDescriptor {
+  readonly name: string;
+  readonly description: string;
+  readonly allowedRoles: readonly AgentRole[];
+  readonly inputSchema: Record<string, unknown>;
+}
+
+type Property = string | Record<string, unknown>;
+const choices = (...values: string[]) => ({ type: 'string', enum: values });
+const strings = () => ({ type: 'array', items: { type: 'string' } });
+
+function tool(name: string, description: string, required: string[] = [], fields: Record<string, Property> = {},
+  allowedRoles: AgentRole[] = ['chief', 'pm', 'worker']): McpToolDescriptor {
+  const properties = Object.fromEntries(Object.entries(fields).map(([key, field]) =>
+    [key, typeof field === 'string' ? { type: field } : field]));
+  const inputSchema = { type: 'object', ...(required.length ? { required } : {}), properties };
+  return { name, description, allowedRoles, inputSchema };
+}
+
+export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
+  tool('agora_roster',
+    'List active agents visible to your role and project scope.'),
+  tool('agora_context',
+    'Read host-bound execution context (active taskId, attemptId, turnId, and role-scoped tasks).'),
+  tool('agora_read_channel',
+    'Read messages from an authorized scoped channel (root, council, pm-dm, or project:<id>).',
+    ['scopeId'], {
+      scopeId: 'string', audit: 'boolean', limit: 'number',
+    }),
+  tool('agora_board',
+    'Read/write authorized task board items or publish cross-project contracts to council.',
+    ['action'], {
+      action: choices('read', 'write', 'list_contracts', 'publish_contract'), scopeId: 'string',
+      itemId: 'string', content: 'object', expectedRevision: 'number', contractId: 'string',
+      schemaPayload: 'string', changelog: 'string', commandId: 'string',
+    }),
+  tool('agora_send',
+    'Send a scoped message to an authorized channel/recipient without transferring task ownership.',
+    ['scopeId', 'body'], {
+      scopeId: 'string', toAgentId: 'string', body: 'string',
+    }),
+  tool('agora_handoff',
+    'Delegate tasks, submit/review artifacts, or launch presets. A PM may execute directly with independent review. For an explicit user request to create Workers, delegate to the PM with requestedWorkerIds.',
+    ['action'], {
+      action: choices('delegate', 'submit_artifact', 'review_artifact', 'launch_preset'),
+      commandId: 'string', waveId: 'string', projectId: 'string', title: 'string', assignee: 'string',
+      acceptor: 'string',
+      workerModels: {
+        type: 'object',
+        description: 'Optional per-Worker overrides keyed by requestedWorkerIds, each {adapter, model, effort?}.'
+      },
+      requestedWorkerIds: {
+        type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1, uniqueItems: true,
+        description: 'Explicit user request only. Choose distinct new IDs for the requested headcount. The receiving PM creates these Workers before starting the task.'
+      },
+      acceptanceCriteria: 'string', required: 'boolean',
+      readOnly: { type: 'boolean', description: 'For analysis and review. No write lock or worktree.' },
+      targetDir: 'string', taskId: 'string', attemptId: 'string', kind: 'string', versionRef: 'string',
+      evidence: {
+        type: 'string', maxLength: 8000,
+        description: 'Shareable report text or verification details for the designated reviewer. Do not include private logs.'
+      },
+      checksPassed: 'boolean', artifactId: 'string', verdict: choices('accepted', 'rejected'),
+      note: 'string', presetKind: choices('compare', 'review', 'plan-exec'), goal: 'string',
+      workerIds: strings(), useWorktrees: 'boolean', authorWorkerId: 'string', reviewerWorkerId: 'string',
+      plannerAgentId: 'string', executorWorkerId: 'string', requireHumanPlanApproval: 'boolean',
+    }),
+  tool('agora_dependency',
+    'Manage internal/cross-project dependencies with strict offered vs adopted separation. Actions: request (Worker or executing PM registers a dependency, use targetTaskId for delegated work, taskId/originTurnId auto-bound), request_external (PM derives sanitized EXT request to another project PM), offer (downstream PM offers published contract revision), reject_offer (upstream PM rejects offered revision), adopt (upstream PM validates & adopts contract revision into project board), resolve_internal (resolve internal dependency), list.',
+    ['action'], {
+      action: choices(
+        'request', 'request_external', 'offer', 'adopt', 'reject_offer', 'resolve_internal', 'list',
+      ),
+      commandId: 'string', taskId: 'string', originTurnId: 'string', handlerAgentId: 'string',
+      targetTaskId: 'string', internalRequestId: 'string', externalRequestId: 'string', requestId: 'string',
+      toProjectId: 'string', toPmId: 'string', contractId: 'string', versionConstraint: 'string',
+      summary: 'string', offeredRevision: 'number', offeredPayload: 'string', adoptedRevision: 'number',
+      boardItemId: 'string', expectedBoardRevision: 'number', reason: 'string',
+      stage: choices('adopted', 'rejected', 'cancelled', 'timed_out'), deadlineMs: 'number',
+    }),
+  tool('agora_ask_parallel',
+    'Register a multi-branch parallel WaitGroup with quorum (all / any / count) and deadline.',
+    ['taskId', 'originTurnId', 'quorum', 'items'], {
+      commandId: 'string', taskId: 'string', originTurnId: 'string', quorum: 'object', deadlineMs: 'number',
+      partialPolicy: choices('fail', 'use_partial'), items: 'array',
+    }),
+  tool('agora_commit',
+    'Create a local Git commit for specified files in the current locked task. Preserve pre-existing changes. No push.',
+    ['files', 'message'], {
+      files: { type: 'array', minItems: 1, items: { type: 'string' } }, message: 'string', commandId: 'string',
+    }, ['pm', 'worker']),
+  tool('agora_configure',
+    'Chief only in direct user conversation. Inspect workspace directories, then preview or apply a team YAML patch. Creates project PMs and their Workers and syncs agora.config.yaml. No wave.',
+    ['action'], {
+      action: choices('inspect', 'preview', 'apply'),
+      yaml: {
+        type: 'string',
+        description: 'YAML or JSON object with projects and optionally chief. Follow the format from inspect.'
+      },
+      commandId: 'string',
+    }, ['chief']),
+  tool('agora_manage_project',
+    'Chief-only dynamic project orchestration (create/pause/resume/archive/list projects & audit PM DMs).',
+    ['action'], {
+      action: choices(
+        'create', 'set_model', 'pause', 'resume', 'archive', 'list', 'audit_dm',
+      ),
+      commandId: 'string', projectId: 'string', name: 'string', rootDir: 'string', pmAgentId: 'string',
+      engineKind: 'string', model: 'string', effort: choices('low', 'medium', 'high', 'xhigh', 'max'),
+    }, ['chief']),
+  tool('agora_manage_worker',
+    'PM-only own-project team & worktree management (create/pause/resume/retire/bump_generation/list workers; create/list/merge/cleanup worktrees).',
+    ['action'], {
+      action: choices(
+        'create', 'pause', 'resume', 'retire', 'bump_generation', 'set_model', 'list', 'create_worktree',
+        'list_worktrees', 'merge_worktree', 'cleanup_worktree',
+      ),
+      commandId: 'string', agentId: 'string', engineKind: 'string', model: 'string',
+      effort: choices('low', 'medium', 'high', 'xhigh', 'max'), writableRoots: strings(), taskId: 'string',
+      worktreeId: 'string', baseRef: 'string', autoCommitMessage: 'string', resolvedFiles: 'object',
+      postMergeChecksPassed: 'boolean', force: 'boolean',
+    }, ['pm']),
+  tool('agora_kb',
+    'Role-scoped L1/L2 Shared Knowledge Base (search/read/list, L1 propose/review, L2 nominate/promote, divergence resolution).',
+    ['action'], {
+      action: choices(
+        'search', 'read', 'list', 'propose_l1', 'review_l1', 'nominate_l2', 'promote_l2',
+        'list_promotions', 'list_divergences', 'resolve_divergence',
+      ),
+      commandId: 'string', query: 'string', scope: 'string', entryId: 'string', proposalId: 'string',
+      title: 'string', kind: choices('finding', 'pattern', 'playbook', 'decision', 'concept'),
+      body: 'string', tags: strings(), links: strings(), supersedes: strings(), evidence: strings(),
+      verdict: 'string', note: 'string', competingIds: strings(),
+    }),
+  tool('agora_tool',
+    'Role-scoped L1/L2 Shared Tool & Skill Ecosystem (list/inspect/run hot-invoke, L1 register/self_test/review, L2 nominate/promote/revoke_global, skills).',
+    ['action'], {
+      action: choices(
+        'list', 'inspect', 'run', 'register_l1', 'self_test_l1', 'review_l1', 'nominate_l2',
+        'list_promotions', 'promote_l2', 'revoke_global', 'skill_register_l1', 'skill_nominate_l2',
+        'skill_list', 'skill_load',
+      ),
+      commandId: 'string', name: 'string', version: 'string', scope: 'string', includeUnenabled: 'boolean',
+      input: {}, manifest: 'object', files: 'object', runSelfTest: 'boolean', verdict: 'string',
+      note: 'string', proposalId: 'string', reason: 'string', skillMarkdown: 'string',
+    }),
+];

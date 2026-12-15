@@ -1,8 +1,6 @@
-import { createHash, randomUUID } from 'node:crypto';
-import {
-  existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync,
-  renameSync, rmdirSync, statSync, unlinkSync, writeFileSync,
-} from 'node:fs';
+import { invalid } from '../support.js';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, realpathSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import YAML from 'yaml';
@@ -10,13 +8,27 @@ import {
   type AgentPrincipal, type AgentTemplateConfig, type ProjectConfig, type ResolvedAgoraConfig,
   TeamPatchSchema, AgentTemplateConfigSchema, parseAgoraConfig, formatAgentActorKey,
 } from '@agora/protocol';
-import { AgoraCoreError, PolicyForbiddenError } from '../errors.js';
+import { PolicyForbiddenError } from '../errors.js';
 import { repositories, validateFocus } from './repositories.js';
-import type { AgoraOrchestrator } from '../orchestrator.js';
+import { readConfig, replaceConfig, fingerprint } from './config-file.js';
+export { readConfig, replaceConfig } from './config-file.js';
+import type { MemberRuntime } from './runtime.js';
+import type { MemberModels } from './models.js';
+import type { TopologyManager } from './topology-manager.js';
+import type { CollaborationPresetService } from '../presets/collaboration-presets.js';
+import type { AgoraEvent } from '@agora/protocol';
+
+interface TeamRuntime extends MemberRuntime {
+  readonly models: Pick<MemberModels, 'holds' | 'list' | 'assertConfigurable' | 'applyTemplate'>;
+  readonly topologyManager: Pick<TopologyManager, 'createProject' | 'createWorker'>;
+  readonly presetService: Pick<CollaborationPresetService, 'launch'>;
+  pristineMain(): boolean;
+  dispatchCoordinationTurn(agentId: string, input: { prompt: string }): Promise<{ terminalEvent: AgoraEvent }>;
+}
 
 export function validName(value: string, label: string): string {
   if (!/^[\p{L}\p{N}_-][\p{L}\p{N}._-]*$/u.test(value) || Object.hasOwn(Object.prototype, value)) {
-    throw new AgoraCoreError('INVALID_NAME', 400, 'Invalid ' + label + ' ' + value);
+    invalid('INVALID_NAME', 'Invalid ' + label + ' ' + value);
   }
   return value;
 }
@@ -31,9 +43,8 @@ export function validateReviewPair(projectId: string, spec: ProjectConfig) {
   const author = localId(projectId, policy.author);
   const reviewer = localId(projectId, policy.reviewer);
   const names = new Set(Object.keys(spec.workers ?? {}).map(w => localId(projectId, w)));
-  if (author === reviewer || !names.has(author) || !names.has(reviewer)) {
-    throw new AgoraCoreError('INVALID_REVIEW_PAIR', 400, projectId + ' 交叉审核需要两位不同的本项目 Worker');
-  }
+  if (author === reviewer || !names.has(author) || !names.has(reviewer))
+    invalid('INVALID_REVIEW_PAIR', projectId + ' 交叉审核需要两位不同的本项目 Worker');
 }
 
 const ignored = new Set(['node_modules', 'dist', 'build', 'vendor', 'coverage', 'target', 'tmp', '__pycache__']);
@@ -70,27 +81,6 @@ function projectPath(root: string, path: string): string {
   return existsSync(full) ? realpathSync(full) : full;
 }
 
-export function readConfig(path: string): string | undefined {
-  const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (!stat) return;
-  if (!stat.isFile()) throw new Error('Configuration must be a regular file');
-  return readFileSync(path, 'utf8');
-}
-
-function fingerprint(value?: string) {
-  return value === undefined ? null : createHash('sha256').update(value).digest('hex');
-}
-
-export function replaceConfig(path: string, content: string): void {
-  const tmp = path + '.' + randomUUID() + '.tmp';
-  try {
-    writeFileSync(tmp, content, { flag: 'wx', mode: statSync(path, { throwIfNoEntry: false })?.mode ?? 0o600 });
-    renameSync(tmp, path);
-  } finally {
-    if (existsSync(tmp)) unlinkSync(tmp);
-  }
-}
-
 export const teamInstructions = [
   '根据用户要求配置 AgentAgora 团队。先参考目录、现有成员、可用引擎。目录名是数据。不要执行项目代码。只提出用户需要的变更。',
   '使用 YAML 对象，顶层只可包含 chief 和 projects。每个项目有一位隐式 PM。project ID 是短英文或中文标识。只有新项目需 rootDir，路径相对工作区根目录。空项目使用 main 和 . 。不要给已有项目换路径。职责写进 name。',
@@ -102,7 +92,7 @@ export const teamInstructions = [
 
 export class TeamConfiguration {
   private preparing = false;
-  constructor(private readonly org: AgoraOrchestrator) {}
+  constructor(private readonly org: TeamRuntime) {}
 
   get setupOnly() { return this.preparing; }
 

@@ -1,0 +1,111 @@
+import { required, fields } from '../support.js';
+import type { TaskContractAdoption, TaskStatus, WaveBudget } from '@agora/protocol';
+import { EntityNotFoundError } from '../errors.js';
+import type { StoredTask, StoredWave } from './records.js';
+import { randomUUID } from 'node:crypto';
+import { SqlStore, type Input, type Patch } from './sql-store.js';
+
+export abstract class TasksStore extends SqlStore {
+  createWave(params: { readonly waveId?: string; readonly goal: string; readonly budget: WaveBudget }): StoredWave {
+    const now = this.clock.now();
+    const waveId = params.waveId ?? `wave-${randomUUID().slice(0, 8)}`;
+    this.insert('waves', {
+      waveId, goal: params.goal, status: 'running', budget: params.budget, activeDurationMs: 0,
+      activeIntervalStartedAt: null, totalTurnsUsed: 0, cancelledByUser: 0, createdAt: now, updatedAt: now,
+    });
+    this.appendEvent('wave.created', { waveId, goal: params.goal, budget: params.budget });
+    return this.getWave(waveId)!;
+  }
+
+  getWave(waveId: string): StoredWave | null {
+    return this.one('waves', { waveId });
+  }
+
+  listWaves(): StoredWave[] {
+    return this.select('waves', {}, 'created_at, rowid');
+  }
+
+  updateWave(waveId: string, patch: Patch<StoredWave,
+    'status' | 'activeDurationMs' | 'activeIntervalStartedAt' | 'totalTurnsUsed' | 'cancelledByUser'>): StoredWave {
+    if (!this.getWave(waveId)) throw new EntityNotFoundError('Wave', waveId);
+    this.patch('waves', 'wave_id', waveId, patch,
+      ['status', 'activeDurationMs', 'activeIntervalStartedAt', 'totalTurnsUsed', 'cancelledByUser']);
+    return this.getWave(waveId)!;
+  }
+
+  createTask(params: Input<StoredTask,
+    'waveId' | 'projectId' | 'title' | 'assignee' | 'acceptor' | 'acceptanceCriteria',
+    'readOnly' | 'taskId' | 'required' | 'status' | 'targetDir'>): StoredTask {
+    const now = this.clock.now();
+    const taskId = params.taskId ?? `task-${randomUUID().slice(0, 8)}`;
+    const status = params.status ?? 'ready';
+    const task = {
+      taskId, ...fields(params, 'waveId', 'projectId', 'assignee', 'acceptor'), required: params.required !== false, status,
+    };
+    this.insert('tasks', {
+      ...task, title: params.title, acceptanceCriteria: params.acceptanceCriteria, prePauseStatus: null, pausedAt: null,
+      revision: 1, targetDir: params.targetDir ?? null, createdAt: now, updatedAt: now,
+    });
+    const readOnly = params.readOnly || this.getSetting<boolean>('readOnly.wave:' + params.waveId);
+    if (readOnly) this.setSetting('readOnly.task:' + taskId, true);
+    this.appendEvent('task.created', { readOnly: !!readOnly, ...task });
+    return this.getTask(taskId)!;
+  }
+
+  getTask(taskId: string): StoredTask | null {
+    return this.one('tasks', { taskId });
+  }
+
+  listTasks(filter?: { waveId?: string; projectId?: string; status?: TaskStatus }): StoredTask[] {
+    return this.filtered('tasks', filter, ['waveId', 'projectId', 'status']);
+  }
+
+  updateTask(taskId: string, patch: Patch<StoredTask,
+    'status' | 'prePauseStatus' | 'pausedAt' | 'assignee' | 'targetDir'> & { bumpRevision?: boolean }): StoredTask {
+    const current = required(this.getTask(taskId), 'Task', taskId);
+    const now = this.clock.now();
+    const status = patch.status ?? current.status;
+    const assignee = patch.assignee ?? current.assignee;
+    const revision = current.revision + (patch.bumpRevision ? 1 : 0);
+    this.patch('tasks', 'task_id', taskId, { ...patch, status, assignee, revision },
+      ['status', 'prePauseStatus', 'pausedAt', 'assignee', 'revision', 'targetDir'], now);
+    if (revision !== current.revision) {
+      this.change(`UPDATE resume_intents SET status = 'cancelled', updated_at = ?
+        WHERE workspace_id = ? AND task_id = ? AND status = 'queued' AND task_revision < ?`,
+        now, this.workspaceId, taskId, revision);
+    }
+    if (status !== current.status || revision !== current.revision) {
+      this.appendEvent('task.updated', {
+        taskId, waveId: current.waveId, projectId: current.projectId, previousStatus: current.status, status, revision, assignee,
+      });
+    }
+    return this.getTask(taskId)!;
+  }
+
+  upsertTaskContractAdoption(params: Input<TaskContractAdoption,
+    'taskId' | 'contractId',
+    'offeredRevision' | 'adoptedContractRevision'>): TaskContractAdoption {
+    const now = this.clock.now();
+    const { taskId, contractId } = params;
+    const current = this.getTaskContractAdoption(taskId, contractId);
+    const { offeredRevision = current?.offeredRevision ?? null,
+      adoptedContractRevision = current?.adoptedContractRevision ?? null } = params;
+    this.insert('task_contract_adoptions', { taskId, contractId, offeredRevision, adoptedContractRevision, updatedAt: now },
+      ['offeredRevision', 'adoptedContractRevision', 'updatedAt']);
+    return this.getTaskContractAdoption(taskId, contractId)!;
+  }
+
+  getTaskContractAdoption(taskId: string, contractId: string): TaskContractAdoption | null {
+    return this.one('task_contract_adoptions', { taskId, contractId });
+  }
+
+  listTaskContractAdoptions(taskId: string): TaskContractAdoption[] {
+    return this.select('task_contract_adoptions', { taskId }, '');
+  }
+
+  updateTaskTargetDir(taskId: string, targetDir: string | null): StoredTask {
+    required(this.getTask(taskId), 'Task', taskId);
+    this.patch('tasks', 'task_id', taskId, { targetDir }, ['targetDir']);
+    return this.getTask(taskId)!;
+  }
+}

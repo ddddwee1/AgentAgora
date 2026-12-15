@@ -1,18 +1,15 @@
+import { command } from '../store/command.js';
+import { required, deny, invalid } from '../support.js';
 import { randomUUID } from 'node:crypto';
 import {
-  type AgentPrincipal,
-  type CollaborationPresetKind,
-  formatAgentActorKey,
-  type Task,
-  type WaitGroup,
+  type AgentPrincipal, type CollaborationPresetKind, formatAgentActorKey, type Task, type WaitGroup,
   type WorktreeRecord,
 } from '@agora/protocol';
 import type { ApprovalHub } from '../approvals/approval-hub.js';
-import { AgoraCoreError, EntityNotFoundError, PolicyForbiddenError } from '../errors.js';
 import type { PolicyGate } from '../policy/policy-gate.js';
 import type { WaveBudgetTracker } from '../scheduler/wave-budget.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
-import type { WaitGroupEngine } from '../waitgroup/waitgroup-engine.js';
+import type { WaitGroupEngine, InternalDependencyRequestItem } from '../waitgroup/waitgroup-engine.js';
 import type { WorktreeManager } from '../worktree/worktree-manager.js';
 
 export interface CollaborationPresetOptions {
@@ -24,37 +21,32 @@ export interface CollaborationPresetOptions {
   readonly worktreeManager: WorktreeManager;
 }
 
-export interface ComparePresetInput {
-  readonly kind: 'compare';
+interface Preset {
   readonly waveId: string;
   readonly projectId: string;
   readonly goal: string;
-  readonly workerIds: readonly string[];
   readonly acceptanceCriteria?: string;
+}
+
+export interface ComparePresetInput extends Preset {
+  readonly kind: 'compare';
+  readonly workerIds: readonly string[];
   readonly useWorktrees?: boolean;
   readonly quorumMode?: 'all' | 'any' | 'count';
   readonly quorumThreshold?: number;
 }
 
-export interface ReviewPresetInput {
+export interface ReviewPresetInput extends Preset {
   readonly kind: 'review';
-  readonly waveId: string;
-  readonly projectId: string;
-  readonly goal: string;
   readonly authorWorkerId: string;
   readonly reviewerWorkerId: string;
-  readonly acceptanceCriteria?: string;
   readonly targetDir?: string;
 }
 
-export interface PlanExecPresetInput {
+export interface PlanExecPresetInput extends Preset {
   readonly kind: 'plan-exec';
-  readonly waveId: string;
-  readonly projectId: string;
-  readonly goal: string;
   readonly plannerAgentId?: string;
   readonly executorWorkerId: string;
-  readonly acceptanceCriteria?: string;
   readonly targetDir?: string;
   readonly requireHumanPlanApproval?: boolean;
 }
@@ -72,41 +64,17 @@ export interface CollaborationPresetResult {
   readonly approvalId?: string;
 }
 
-/**
- * In-Project Collaboration Presets (`/compare`, `/review`, `/plan-exec`, Rev 2.3 §9.1):
- * Strictly scoped to a SINGLE project (rejects any cross-project worker with 403),
- * built entirely on top of first-class Wave / Task / WaitGroup / Worktree / ApprovalHub primitives.
- */
+/** Build each preset with project-local tasks and the same dependency, worktree and approval rules as manual work. */
 export class CollaborationPresetService {
-  private readonly store: WorkspaceStateStore;
-  private readonly policyGate: PolicyGate;
-  private readonly budgetTracker: WaveBudgetTracker;
-  private readonly waitGroupEngine: WaitGroupEngine;
-  private readonly approvalHub: ApprovalHub;
-  private readonly worktreeManager: WorktreeManager;
-
-  constructor(options: CollaborationPresetOptions) {
-    this.store = options.store;
-    this.policyGate = options.policyGate;
-    this.budgetTracker = options.budgetTracker;
-    this.waitGroupEngine = options.waitGroupEngine;
-    this.approvalHub = options.approvalHub;
-    this.worktreeManager = options.worktreeManager;
-  }
+  constructor(private readonly services: CollaborationPresetOptions) {}
 
   private assertProjectMember(agentId: string, projectId: string, requiredRole?: 'pm' | 'worker'): AgentPrincipal {
-    const p = this.store.getPrincipal(agentId);
-    if (!p || !p.active) {
-      throw new PolicyForbiddenError(`Agent "${agentId}" is not an active principal`);
-    }
-    if (p.projectId !== projectId) {
-      throw new PolicyForbiddenError(
-        `In-project preset forbids cross-project agent "${agentId}" (project="${p.projectId}" != "${projectId}")`,
-      );
-    }
-    if (requiredRole && p.role !== requiredRole) {
-      throw new PolicyForbiddenError(`Agent "${agentId}" must have role "${requiredRole}", got "${p.role}"`);
-    }
+    const p = this.services.store.getPrincipal(agentId);
+    if (!p || !p.active) deny(`Agent "${agentId}" is not an active principal`);
+    if (p.projectId !== projectId)
+      deny(`In-project preset forbids cross-project agent "${agentId}" (project="${p.projectId}" != "${projectId}")`);
+    if (requiredRole && p.role !== requiredRole)
+      deny(`Agent "${agentId}" must have role "${requiredRole}", got "${p.role}"`);
     return p;
   }
 
@@ -115,266 +83,109 @@ export class CollaborationPresetService {
     commandId: string,
     input: CollaborationPresetInput,
   ): CollaborationPresetResult {
-    const verified = this.policyGate.assertPrincipalActive(caller);
-    if (verified.role === 'worker') {
-      throw new PolicyForbiddenError('Only project PM or Chief may launch collaboration presets');
-    }
-    if (verified.role === 'pm' && verified.projectId !== input.projectId) {
-      throw new PolicyForbiddenError(
-        `PM "${verified.agentId}" cannot launch preset in cross-project "${input.projectId}"`,
-      );
-    }
+    const { store, policyGate, budgetTracker, worktreeManager, waitGroupEngine, approvalHub } = this.services;
+    const verified = policyGate.assertPrincipalActive(caller);
+    if (verified.role === 'worker') deny('Only project PM or Chief may launch collaboration presets');
+    if (verified.role === 'pm' && verified.projectId !== input.projectId)
+      deny(`PM "${verified.agentId}" cannot launch preset in cross-project "${input.projectId}"`);
     const actorKey = formatAgentActorKey(verified.agentId);
 
-    const { replayed, result } = this.store.executeIdempotentCommand({
-      actorKey,
-      commandId,
-      commandType: `preset.${input.kind}`,
-      payload: input,
-      handler: () => {
-        const wave = this.store.getWave(input.waveId);
-        if (!wave) throw new EntityNotFoundError('Wave', input.waveId);
-        this.budgetTracker.assertCanSpawnNewWork(wave.waveId);
+    const { replayed, result } = command(store, actorKey, commandId, `preset.${input.kind}`, input, () => {
+      const wave = required(store.getWave(input.waveId), 'Wave', input.waveId);
+      budgetTracker.assertCanSpawnNewWork(wave.waveId);
 
-        const pm = this.policyGate.resolveProjectPm(input.projectId);
-        const criteria = input.acceptanceCriteria ?? `Complete /${input.kind}: ${input.goal}`;
+      const pm = policyGate.resolveProjectPm(input.projectId);
+      const criteria = input.acceptanceCriteria ?? `Complete /${input.kind}: ${input.goal}`;
 
-        if (input.kind === 'compare') {
-          const uniqueWorkers = [...new Set(input.workerIds)];
-          if (uniqueWorkers.length < 2) {
-            throw new AgoraCoreError('INVALID_COMPARE_PRESET', 400, '/compare requires at least 2 distinct project workers');
-          }
-          for (const wid of uniqueWorkers) {
-            this.assertProjectMember(wid, input.projectId, 'worker');
-          }
-
-          // Coordinator synthesis task (waits on parallel worker candidate tasks via WaitGroup)
-          const synthTask = this.store.createTask({
-            waveId: wave.waveId,
-            projectId: input.projectId,
-            title: `[/compare] Synthesize & select best solution: ${input.goal}`,
-            assignee: pm.agentId,
-            acceptor: this.policyGate.validatePmTask(pm, { projectId: input.projectId }),
-            acceptanceCriteria: criteria,
-          });
-
-          const workerTasks: Task[] = [];
-          const worktrees: WorktreeRecord[] = [];
-          for (let i = 0; i < uniqueWorkers.length; i++) {
-            const wid = uniqueWorkers[i]!;
-            const branchTask = this.store.createTask({
-              waveId: wave.waveId,
-              projectId: input.projectId,
-              title: `[/compare candidate #${i + 1}] ${input.goal}`,
-              assignee: wid,
-              acceptor: pm.agentId,
-              acceptanceCriteria: criteria,
-            });
-            // Competing proposals are alternatives, not independent contributions.
-            this.store.setSetting('compare:' + branchTask.taskId, true);
-            workerTasks.push(branchTask);
-            if (input.useWorktrees) {
-              const wtRes = this.worktreeManager.createWorktree(verified, `${commandId}:wt:${wid}`, {
-                projectId: input.projectId,
-                taskId: branchTask.taskId,
-                agentId: wid,
-              });
-              worktrees.push(wtRes.worktree);
-            }
-          }
-
-          const quorum =
-            input.quorumMode === 'any'
-              ? ({ mode: 'any', threshold: 1 } as const)
-              : input.quorumMode === 'count'
-                ? ({ mode: 'count', threshold: Math.max(1, Math.min(input.quorumThreshold ?? 2, workerTasks.length)) } as const)
-                : ({ mode: 'all', threshold: workerTasks.length } as const);
-
-          const originTurnId = `preset-compare-${randomUUID().slice(0, 8)}`;
-          const wgRes = this.waitGroupEngine.requestInternalDependencies(pm, `${commandId}:wg`, {
-            taskId: synthTask.taskId,
-            originTurnId,
-            quorum,
-            items: workerTasks.map((bt) => ({
-              handlerAgentId: bt.assignee,
-              targetTaskId: bt.taskId,
-              summary: `Candidate solution from ${bt.assignee}`,
-            })),
-          });
-          this.store.updateTask(synthTask.taskId, { status: 'waiting_dependency' });
-          this.waitGroupEngine.markOriginTurnEnded(originTurnId);
-
-          this.store.appendEvent('preset.launched', {
-            kind: 'compare',
-            waveId: wave.waveId,
-            projectId: input.projectId,
-            taskIds: [synthTask.taskId, ...workerTasks.map((t) => t.taskId)],
-            waitGroupId: wgRes.waitGroup.waitGroupId,
-            worktreeIds: worktrees.map((w) => w.worktreeId),
-          });
-
-          return {
-            kind: 'compare' as const,
-            waveId: wave.waveId,
-            projectId: input.projectId,
-            createdTasks: [synthTask, ...workerTasks],
-            waitGroup: this.store.getWaitGroup(wgRes.waitGroup.waitGroupId)!,
-            worktrees,
-          };
-        }
-
-        if (input.kind === 'review') {
-          if (input.authorWorkerId === input.reviewerWorkerId) {
-            throw new AgoraCoreError(
-              'INVALID_REVIEW_PRESET',
-              400,
-              '/review requires distinct authorWorkerId and reviewerWorkerId',
-            );
-          }
-          this.assertProjectMember(input.authorWorkerId, input.projectId, 'worker');
-          this.assertProjectMember(input.reviewerWorkerId, input.projectId, 'worker');
-
-          const authorTask = this.store.createTask({
-            waveId: wave.waveId,
-            projectId: input.projectId,
-            title: `[/review author] ${input.goal}`,
-            assignee: input.authorWorkerId,
-            acceptor: pm.agentId,
-            acceptanceCriteria: criteria,
-            ...(input.targetDir ? { targetDir: input.targetDir } : {}),
-          });
-
-          const reviewTask = this.store.createTask({
-            waveId: wave.waveId,
-            projectId: input.projectId,
-            title: `[/review independent review] Review ${authorTask.taskId}: ${input.goal}`,
-            readOnly: true,
-            assignee: input.reviewerWorkerId,
-            acceptor: pm.agentId,
-            acceptanceCriteria: `Independent review of ${authorTask.taskId} by ${input.reviewerWorkerId}`,
-          });
-
-          const originTurnId = `preset-review-${randomUUID().slice(0, 8)}`;
-          const wgRes = this.waitGroupEngine.requestInternalDependencies(pm, `${commandId}:wg`, {
-            taskId: reviewTask.taskId,
-            originTurnId,
-            quorum: { mode: 'all', threshold: 1 },
-            items: [
-              {
-                handlerAgentId: input.authorWorkerId,
-                targetTaskId: authorTask.taskId,
-                summary: `Await author artifact from ${authorTask.taskId} before independent review`,
-              },
-            ],
-          });
-          this.store.updateTask(reviewTask.taskId, { status: 'waiting_dependency' });
-          this.waitGroupEngine.markOriginTurnEnded(originTurnId);
-
-          this.store.appendEvent('preset.launched', {
-            kind: 'review',
-            waveId: wave.waveId,
-            projectId: input.projectId,
-            taskIds: [authorTask.taskId, reviewTask.taskId],
-            waitGroupId: wgRes.waitGroup.waitGroupId,
-          });
-
-          return {
-            kind: 'review' as const,
-            waveId: wave.waveId,
-            projectId: input.projectId,
-            createdTasks: [authorTask, reviewTask],
-            waitGroup: this.store.getWaitGroup(wgRes.waitGroup.waitGroupId)!,
-            worktrees: [] as WorktreeRecord[],
-          };
-        }
-
-        // `/plan-exec`
-        const plannerId = input.plannerAgentId ?? pm.agentId;
-        const planner = this.assertProjectMember(plannerId, input.projectId);
-        this.assertProjectMember(input.executorWorkerId, input.projectId, 'worker');
-
-        const planTask = this.store.createTask({
-          waveId: wave.waveId,
-          projectId: input.projectId,
-          title: `[/plan-exec plan] Design implementation plan: ${input.goal}`,
-          readOnly: true,
-          assignee: plannerId,
-          acceptor: planner.role === 'pm'
-            ? this.policyGate.validatePmTask(planner, { projectId: input.projectId })
-            : pm.agentId,
-          acceptanceCriteria: `Produce explicit implementation plan for: ${input.goal}`,
+      const { kind, projectId, goal } = input;
+      const context = { kind, projectId, waveId: wave.waveId };
+      const create = (assignee: string, title: string, options: {
+        acceptor?: string; acceptanceCriteria?: string; targetDir?: string; readOnly?: boolean;
+      } = {}) => store.createTask({
+        waveId: wave.waveId, projectId, assignee, title, acceptor: pm.agentId, acceptanceCriteria: criteria, ...options,
+      });
+      const worktrees: WorktreeRecord[] = [];
+      const launch = (tasks: Task[], waiting: Task, items: InternalDependencyRequestItem[],
+        quorum: WaitGroup['quorum'] = { mode: 'all', threshold: items.length }) => {
+        const originTurnId = `preset-${kind.replace('-', '')}-${randomUUID().slice(0, 8)}`;
+        const { waitGroup, dependencies } = waitGroupEngine.requestInternalDependencies(pm, commandId + ':wg', {
+          taskId: waiting.taskId, originTurnId, quorum, items,
         });
-
-        const execTask = this.store.createTask({
-          waveId: wave.waveId,
-          projectId: input.projectId,
-          title: `[/plan-exec execute] Execute approved plan: ${input.goal}`,
-          assignee: input.executorWorkerId,
-          acceptor: pm.agentId,
-          acceptanceCriteria: criteria,
-          ...(input.targetDir ? { targetDir: input.targetDir } : {}),
-        });
-
-        const originTurnId = `preset-planexec-${randomUUID().slice(0, 8)}`;
-        const items: Array<{ handlerAgentId: string; targetTaskId?: string | null; contractId?: string | null; summary: string }> = [
-          {
-            handlerAgentId: plannerId,
-            targetTaskId: planTask.taskId,
-            summary: `Await accepted plan from ${planTask.taskId} before executing`,
+        store.updateTask(waiting.taskId, { status: 'waiting_dependency' });
+        waitGroupEngine.markOriginTurnEnded(originTurnId);
+        const gate = kind === 'plan-exec' && input.requireHumanPlanApproval;
+        const approval = gate ? approvalHub.recordAssetPromotionApproval({
+          assetRef: {
+            assetType: 'knowledge', assetId: 'plan-gate:' + dependencies[1]!.requestId,
+            candidateSnapshotHash: tasks[0]!.taskId, targetScope: 'project:' + projectId,
           },
-        ];
-        if (input.requireHumanPlanApproval) {
-          items.push({
-            handlerAgentId: pm.agentId,
-            contractId: 'human-plan-approval',
-            summary: `Human plan approval gate for ${planTask.taskId}`,
-          });
-        }
-        const wgRes = this.waitGroupEngine.requestInternalDependencies(pm, `${commandId}:wg`, {
-          taskId: execTask.taskId,
-          originTurnId,
-          quorum: { mode: 'all', threshold: items.length },
-          items,
+          summary: `Approve /plan-exec execution gate for "${goal}" (wave=${wave.waveId}, planTask=${tasks[0]!.taskId}, execTask=${waiting.taskId})`,
+        }) : null;
+        const receipt = approval?.approvalId ? { approvalId: approval.approvalId } : {};
+        store.appendEvent('preset.launched', {
+          ...context, taskIds: tasks.map(t => t.taskId), waitGroupId: waitGroup.waitGroupId, ...receipt,
+          ...(kind === 'compare' ? { worktreeIds: worktrees.map(w => w.worktreeId) } : {}),
         });
-        this.store.updateTask(execTask.taskId, { status: 'waiting_dependency' });
-        this.waitGroupEngine.markOriginTurnEnded(originTurnId);
+        return { ...context, createdTasks: tasks, waitGroup: store.getWaitGroup(waitGroup.waitGroupId)!, worktrees, ...receipt };
+      };
 
-        let approvalId: string | undefined;
-        if (input.requireHumanPlanApproval) {
-          const gateDep = wgRes.dependencies[1]!;
-          const apr = this.approvalHub.recordAssetPromotionApproval({
-            assetRef: {
-              assetType: 'knowledge',
-              assetId: `plan-gate:${gateDep.requestId}`,
-              candidateSnapshotHash: planTask.taskId,
-              targetScope: `project:${input.projectId}`,
-            },
-            summary: `Approve /plan-exec execution gate for "${input.goal}" (wave=${wave.waveId}, planTask=${planTask.taskId}, execTask=${execTask.taskId})`,
-          });
-          approvalId = apr.approvalId;
-        }
-
-        this.store.appendEvent('preset.launched', {
-          kind: 'plan-exec',
-          waveId: wave.waveId,
-          projectId: input.projectId,
-          taskIds: [planTask.taskId, execTask.taskId],
-          waitGroupId: wgRes.waitGroup.waitGroupId,
-          ...(approvalId ? { approvalId } : {}),
+      if (kind === 'compare') {
+        const workers = [...new Set(input.workerIds)];
+        if (workers.length < 2) invalid('INVALID_COMPARE_PRESET', '/compare requires at least 2 distinct project workers');
+        for (const id of workers) this.assertProjectMember(id, projectId, 'worker');
+        const synthesis = create(pm.agentId, '[/compare] Synthesize & select best solution: ' + goal, {
+          acceptor: policyGate.validatePmTask(pm, { projectId }),
         });
+        const branches = workers.map((agentId, i) => {
+          const task = create(agentId, `[/compare candidate #${i + 1}] ${goal}`);
+          store.setSetting('compare:' + task.taskId, true);
+          if (input.useWorktrees) {
+            const options = { projectId, taskId: task.taskId, agentId };
+            worktrees.push(worktreeManager.createWorktree(verified, commandId + ':wt:' + agentId, options).worktree);
+          }
+          return task;
+        });
+        const count = Math.max(1, Math.min(input.quorumThreshold ?? 2, workers.length));
+        const quorum: WaitGroup['quorum'] = input.quorumMode === 'any' ? { mode: 'any', threshold: 1 }
+          : input.quorumMode === 'count' ? { mode: 'count', threshold: count } : { mode: 'all', threshold: workers.length };
+        return launch([synthesis, ...branches], synthesis, branches.map(({ assignee, taskId }) => ({
+          handlerAgentId: assignee, targetTaskId: taskId, summary: 'Candidate solution from ' + assignee,
+        })), quorum);
+      }
 
-        return {
-          kind: 'plan-exec' as const,
-          waveId: wave.waveId,
-          projectId: input.projectId,
-          createdTasks: [planTask, execTask],
-          waitGroup: this.store.getWaitGroup(wgRes.waitGroup.waitGroupId)!,
-          worktrees: [] as WorktreeRecord[],
-          ...(approvalId ? { approvalId } : {}),
-        };
-      },
+      const target = input.targetDir ? { targetDir: input.targetDir } : {};
+      if (kind === 'review') {
+        const { authorWorkerId, reviewerWorkerId } = input;
+        if (authorWorkerId === reviewerWorkerId)
+          invalid('INVALID_REVIEW_PRESET', '/review requires distinct authorWorkerId and reviewerWorkerId');
+        this.assertProjectMember(authorWorkerId, projectId, 'worker');
+        this.assertProjectMember(reviewerWorkerId, projectId, 'worker');
+        const author = create(authorWorkerId, '[/review author] ' + goal, target);
+        const reviewer = create(reviewerWorkerId, `[/review independent review] Review ${author.taskId}: ${goal}`, {
+          readOnly: true, acceptanceCriteria: `Independent review of ${author.taskId} by ${reviewerWorkerId}`,
+        });
+        return launch([author, reviewer], reviewer, [{
+          handlerAgentId: authorWorkerId, targetTaskId: author.taskId,
+          summary: `Await author artifact from ${author.taskId} before independent review`,
+        }]);
+      }
+
+      const plannerId = input.plannerAgentId ?? pm.agentId;
+      const planner = this.assertProjectMember(plannerId, projectId);
+      this.assertProjectMember(input.executorWorkerId, projectId, 'worker');
+      const plan = create(plannerId, '[/plan-exec plan] Design implementation plan: ' + goal, {
+        readOnly: true, acceptor: planner.role === 'pm' ? policyGate.validatePmTask(planner, { projectId }) : pm.agentId,
+        acceptanceCriteria: 'Produce explicit implementation plan for: ' + goal,
+      });
+      const execution = create(input.executorWorkerId, '[/plan-exec execute] Execute approved plan: ' + goal, target);
+      const items: InternalDependencyRequestItem[] = [{
+        handlerAgentId: plannerId, targetTaskId: plan.taskId, summary: `Await accepted plan from ${plan.taskId} before executing`,
+      }];
+      if (input.requireHumanPlanApproval) items.push({
+        handlerAgentId: pm.agentId, contractId: 'human-plan-approval', summary: 'Human plan approval gate for ' + plan.taskId,
+      });
+      return launch([plan, execution], execution, items);
     });
-
     return { replayed, ...result };
   }
 }

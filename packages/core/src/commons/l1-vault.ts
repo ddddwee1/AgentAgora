@@ -1,12 +1,10 @@
+import { fields } from '../support.js';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { KnowledgeEntry, KnowledgeKind, KnowledgeSearchHit } from '@agora/protocol';
 import { EntityNotFoundError } from '../errors.js';
 import {
-  generateKnowledgeId,
-  parseKnowledgeMarkdown,
-  type ParsedKnowledgeDocument,
-  serializeKnowledgeMarkdown,
+  generateKnowledgeId, parseKnowledgeMarkdown, type ParsedKnowledgeDocument, serializeKnowledgeMarkdown,
 } from './knowledge-markdown.js';
 
 export interface L1VaultEntryDocument extends ParsedKnowledgeDocument {
@@ -14,10 +12,16 @@ export interface L1VaultEntryDocument extends ParsedKnowledgeDocument {
   readonly filePath: string;
 }
 
-/**
- * Project-scoped L1 private Knowledge Vault (`projects/<projectId>/vault/knowledge/`).
- * Workers propose L1 drafts, Project PMs verify/deprecate L1 entries and nominate immutable snapshots for L2.
- */
+export function localHit(doc: L1VaultEntryDocument, backlinks: string[] = []): KnowledgeSearchHit {
+  const { entry, filePath, snapshotHash, body, extractedLinks } = doc;
+  return {
+    ...fields(entry, 'id', 'title', 'kind', 'scope', 'status', 'tags', 'supersedes', 'author', 'updatedAt'),
+    layer: 'L1', effectiveStatus: entry.status, reviewedBy: entry.reviewedBy ?? null,
+    links: [...extractedLinks], backlinks, divergedWith: [], snippet: body.slice(0, 200), filePath, snapshotHash,
+  };
+}
+
+/** Project-private Markdown snapshots shared with authorized L1 readers. */
 export class ProjectKnowledgeVault {
   readonly baseDir: string;
 
@@ -70,14 +74,13 @@ export class ProjectKnowledgeVault {
       reviewedBy: input.reviewedBy ?? null,
       updatedAt: new Date(now).toISOString(),
     };
-    const markdown = serializeKnowledgeMarkdown(entry, input.body);
-    const filePath = this.getEntryPath(input.projectId, id);
+    return this.write(input.projectId, this.getEntryPath(input.projectId, id), entry, input.body);
+  }
+
+  private write(projectId: string, filePath: string, entry: KnowledgeEntry, body: string) {
+    const markdown = serializeKnowledgeMarkdown(entry, body);
     writeFileSync(filePath, markdown, 'utf8');
-    return {
-      ...parseKnowledgeMarkdown(markdown),
-      projectId: input.projectId,
-      filePath,
-    };
+    return { ...parseKnowledgeMarkdown(markdown), projectId, filePath };
   }
 
   reviewEntry(input: {
@@ -96,13 +99,7 @@ export class ProjectKnowledgeVault {
       reviewedBy: input.reviewedBy,
       updatedAt: new Date(now).toISOString(),
     };
-    const markdown = serializeKnowledgeMarkdown(updated, existing.body);
-    writeFileSync(existing.filePath, markdown, 'utf8');
-    return {
-      ...parseKnowledgeMarkdown(markdown),
-      projectId: input.projectId,
-      filePath: existing.filePath,
-    };
+    return this.write(input.projectId, existing.filePath, updated, existing.body);
   }
 
   readEntry(projectId: string, entryId: string): L1VaultEntryDocument | null {
@@ -166,38 +163,13 @@ export class ProjectKnowledgeVault {
       const hayTitle = d.entry.title.toLowerCase();
       const hayTags = d.entry.tags.join(' ').toLowerCase();
       const hayBody = d.body.toLowerCase();
-      let score = 0;
-      if (terms.length === 0) {
-        score = 1;
-      } else {
-        for (const term of terms) {
-          if (hayTitle.includes(term)) score += 3;
-          if (hayTags.includes(term)) score += 2;
-          if (hayBody.includes(term)) score += 1;
-        }
+      let score = terms.length ? 0 : 1;
+      for (const term of terms) {
+        if (hayTitle.includes(term)) score += 3;
+        if (hayTags.includes(term)) score += 2;
+        if (hayBody.includes(term)) score += 1;
       }
-      if (score <= 0) continue;
-      hits.push({
-        id: d.entry.id,
-        title: d.entry.title,
-        kind: d.entry.kind,
-        scope: d.entry.scope,
-        layer: 'L1',
-        status: d.entry.status,
-        effectiveStatus: d.entry.status,
-        tags: d.entry.tags,
-        links: [...d.extractedLinks],
-        backlinks: [...(backlinksById.get(d.entry.id) ?? [])].sort(),
-        supersedes: d.entry.supersedes,
-        divergedWith: [],
-        author: d.entry.author,
-        reviewedBy: d.entry.reviewedBy ?? null,
-        updatedAt: d.entry.updatedAt,
-        score,
-        snippet: d.body.slice(0, 200),
-        filePath: d.filePath,
-        snapshotHash: d.snapshotHash,
-      });
+      if (score > 0) hits.push({ ...localHit(d, [...(backlinksById.get(d.entry.id) ?? [])].sort()), score });
     }
     hits.sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || b.updatedAt.localeCompare(a.updatedAt));
     return hits.slice(0, options?.limit ?? 20);

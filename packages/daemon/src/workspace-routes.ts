@@ -1,0 +1,325 @@
+import type {
+  ActorKey, DaemonRpcRequest, ApprovalDecision, ExecutionStopEvidence, ReconcileAction, PersistentWorkspaceEvent, TransientStreamDelta,
+} from '@agora/protocol';
+import { ModelChoiceSchema } from '@agora/protocol';
+import { type AgoraOrchestrator, UserWorkspace, validName, CommonsCoordinator, EntityNotFoundError } from '@agora/core';
+import { RoleScopedMcpRouter } from '@agora/mcp-server';
+
+type Params = Record<string, unknown>;
+
+function commonsRoute(method: string, p: Params, actor: ActorKey, commons: CommonsCoordinator | null) {
+  if (method === 'commons.status') return commons?.getStatus() ?? null;
+  if (!commons) throw new EntityNotFoundError('CommonsCoordinator', 'global');
+  const git = {
+    ...(typeof p.remote === 'string' ? { remote: p.remote } : {}),
+    ...(typeof p.branch === 'string' ? { branch: p.branch } : {}),
+  };
+  const filter = {
+    ...(typeof p.name === 'string' ? { name: p.name } : {}),
+    ...(typeof p.onlyEnabled === 'boolean' ? { onlyEnabled: p.onlyEnabled } : {}),
+  };
+  switch (method) {
+    case 'commons.reindex': return commons.rebuildDerivedIndex();
+    case 'commons.sync': return commons.sync(git);
+    case 'commons.kb_read': return { entry: commons.readKnowledge(String(p.entryId)) };
+    case 'commons.kb_search':
+      return { entries: commons.searchKnowledge(String(p.query ?? ''), {
+        ...(typeof p.includeSuperseded === 'boolean' ? { includeSuperseded: p.includeSuperseded } : {}),
+        ...(typeof p.limit === 'number' ? { limit: p.limit } : {}),
+      }) };
+    case 'commons.tools_list': return { tools: commons.listL2Tools(filter), localPolicy: commons.getLocalPolicy() };
+    case 'commons.skills_list': return { skills: commons.listL2Skills(filter) };
+    case 'commons.tool_rollback': return commons.rollbackLocalTool(String(p.name));
+    case 'commons.tool_enable':
+    case 'commons.skill_enable': {
+      const enable = method === 'commons.tool_enable' ? 'enableLocalTool' : 'enableLocalSkill';
+      return commons[enable](String(p.name), String(p.version)).then(policy => ({ policy }));
+    }
+    case 'commons.tool_revoke':
+    case 'commons.skill_revoke': {
+      const tool = method === 'commons.tool_revoke';
+      const name = String(p.name);
+      const version = String(p.version);
+      const reason = typeof p.reason === 'string' && p.reason ? p.reason : 'Revoked by operator';
+      if (p.global === true) {
+        const revoke = tool ? 'revokeGlobalTool' : 'revokeGlobalSkill';
+        return commons[revoke]({ name, version, reason, revokedBy: actor, ...git }).then(res => ({ scope: 'global', ...res }));
+      }
+      const revoke = tool ? 'revokeLocalTool' : 'revokeLocalSkill';
+      return commons[revoke](name, version, reason).then(policy => ({ scope: 'local', policy }));
+    }
+  }
+}
+
+export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, userWorkspace: UserWorkspace,
+  actorKey: ActorKey, commandId: string, fallback: CommonsCoordinator | null, router: RoleScopedMcpRouter | undefined,
+  sendFrame: (frame: Params) => void, setAttachCleanup: (unsubscribe: () => void) => void): unknown {
+  const { params: p, method } = req;
+  const { workspaceId, store } = ws;
+  if (method.startsWith('commons.')) return commonsRoute(method, p, actorKey, ws.getCommonsCoordinator() ?? fallback);
+  const operator = () => {
+    const id = typeof p.callerAgentId === 'string' ? p.callerAgentId : 'chief';
+    const caller = store.getPrincipal(id) ?? store.listPrincipals().find(a => a.active && (a.role === 'chief' || a.role === 'pm'));
+    if (!caller) throw new EntityNotFoundError('Principal', id);
+    return caller;
+  };
+  switch (method) {
+    case 'workspace.submit': {
+      ws.models.refresh();
+      return userWorkspace.submit(actorKey, commandId, {
+        text: String(p.text ?? ''), mode: p.mode === 'chat' || p.mode === 'auto' || p.mode === 'setup' ? p.mode : 'run',
+        readOnly: p.readOnly === true, dryRun: p.dryRun === true, applyPreview: p.applyPreview === true,
+        projectId: typeof p.projectId === 'string' ? p.projectId : undefined,
+        requestedWorkerIds: p.requestedWorkerIds as string[] | undefined,
+      });
+    }
+    case 'workspace.message':
+      return ws.intervene(actorKey, String(p.agentId), String(p.text ?? ''));
+    case 'model.default': {
+      if (p.scope === undefined) {
+        ws.models.refresh();
+        return ws.models.profiles();
+      } else {
+        const choice = ModelChoiceSchema.parse(p);
+        return ws.models.refresh({ scope: p.scope, choice });
+      }
+    }
+    case 'model.list': {
+      ws.models.refresh();
+      return ws.models.list();
+    }
+    case 'model.set': {
+      const agentId = String(p.agentId);
+      if (p.inherit === true) ws.models.refresh();
+      const requested = p.inherit === true ? 'inherit' : typeof p.backup === 'number' ? p.backup : ModelChoiceSchema.parse(p);
+      const { result } = store.executeIdempotentCommand({
+        actorKey, commandId, commandType: 'model.set', payload: { agentId, requested },
+        handler: () => ws.models.select(agentId, requested),
+      });
+      return result;
+    }
+    case 'org.create_project':
+    case 'org.update_project':
+    case 'org.create_worker':
+    case 'org.update_worker': {
+      const projectId = validName(String(p.projectId ?? ''), 'project');
+      const agentId = String(p.agentId ?? '');
+      const chief = store.listPrincipals().find(a => a.active && a.role === 'chief');
+      if (!chief) throw new EntityNotFoundError('Chief', workspaceId);
+      const org = ws.topologyManager;
+      const { result } = store.executeIdempotentCommand({ actorKey, commandId, commandType: method, payload: p,
+        handler: () => {
+          if (method === 'org.create_project') {
+            if (!p.rootDir) throw new Error('Missing project directory');
+            return org.createProject(chief, commandId, { projectId, rootDir: String(p.rootDir), name: String(p.name ?? projectId) });
+          }
+          if (method === 'org.update_project') {
+            const status = p.status;
+            if (status !== 'active' && status !== 'archived' && status !== 'paused') throw new Error('Invalid project status');
+            return org.setProjectStatus(chief, commandId, { projectId, status });
+          }
+          const pm = ws.policyGate.resolveProjectPm(projectId);
+          if (method === 'org.create_worker') {
+            if (!agentId || /\s/.test(agentId) || store.getPrincipal(agentId)) throw new Error('Choose a distinct Worker ID without spaces');
+            return org.createWorker(pm, commandId, { agentId });
+          }
+          return org.setWorkerActive(pm, commandId, { agentId, active: p.active === true });
+        },
+      });
+      return result;
+    }
+    case 'delivery.changes':
+      return ws.worktreeManager.changes(String(p.projectId));
+    case 'delivery.commit': {
+      return ws.worktreeManager.commit(String(p.projectId), Array.isArray(p.files) ? p.files : [],
+        String(p.message ?? ''), actorKey);
+    }
+    case 'workspace.status': {
+      const status = ws.scheduler.getStatusSnapshot(store);
+      return { workspaceId, daemonEpoch: store.daemonEpoch, status };
+    }
+
+    case 'workspace.snapshot':
+      return ws.buildWorkspaceSnapshot();
+
+    case 'workspace.events_page': {
+      const afterSeq = typeof p.afterSeq === 'number' ? p.afterSeq : 0;
+      const upToSeq = typeof p.upToSeq === 'number' ? p.upToSeq : store.getLatestWorkspaceSeq();
+      const limit = typeof p.limit === 'number' ? p.limit : 500;
+      return store.listEventsPage(afterSeq, upToSeq, limit);
+    }
+
+    case 'workspace.attach': {
+      const fromSeq = typeof p.fromSeq === 'number' ? p.fromSeq : undefined;
+      const handlers = p.subscribe === false ? undefined : {
+        onPersistentEvent: (event: PersistentWorkspaceEvent) => sendFrame({ notification: 'workspace.event', event }),
+        ...(p.includeTransientDeltas !== false && {
+          onTransientDelta: (delta: TransientStreamDelta) => sendFrame({ notification: 'workspace.delta', delta }),
+        }),
+      };
+      const { snapshot, missedEvents, unsubscribe } = ws.attach(fromSeq, handlers);
+      if (handlers) setAttachCleanup(unsubscribe);
+      return { snapshot, missedEvents };
+    }
+
+    case 'wave.summary': {
+      const waveId = String(p.waveId);
+      return ws.budgetTracker.evaluateWaveSummary(waveId);
+    }
+
+    case 'wave.run': {
+      const waveId = String(p.waveId);
+      if (p.requestedWorkerIds !== undefined) {
+        const projectId = String(p.projectId ?? '');
+        if (!projectId || !store.listTasks({ waveId, projectId }).length) {
+          throw new EntityNotFoundError('WaveProject', projectId);
+        }
+        ws.ensureRequestedWorkers(waveId, ws.policyGate.resolveProjectPm(projectId), p.requestedWorkerIds);
+      }
+      return userWorkspace.run(waveId);
+    }
+
+    case 'wave.cancel': {
+      const waveId = String(p.waveId);
+      const res = ws.cancelWave(actorKey, commandId, waveId);
+      if (p.wait === false) return res;
+      return ws.waitForWaveCancellation(waveId).then(summary => ({ replayed: res.replayed, summary }));
+    }
+
+    case 'task.retry': {
+      const taskId = String(p.taskId);
+      const receipt = store.executeIdempotentCommand({
+        actorKey, commandId, commandType: 'task.retry', payload: { taskId },
+        handler: () => {
+          const task = store.getTask(taskId);
+          if (!task || !ws.budgetTracker.evaluateWaveSummary(task.waveId).missingDeliveries?.includes(taskId)) {
+            throw new Error('Only a finished attempt with a missing deliverable may be retried here');
+          }
+          ws.budgetTracker.assertCanSpawnNewWork(task.waveId);
+          return store.updateTask(taskId, { status: 'ready', bumpRevision: true });
+        },
+      });
+      return receipt.result;
+    }
+    case 'task.pause':
+      return ws.waitGroupEngine.pauseTask(actorKey, commandId, String(p.taskId));
+
+    case 'task.unpause':
+      return ws.waitGroupEngine.unpauseTask(actorKey, commandId, String(p.taskId));
+
+    case 'task.cancel':
+      return ws.cancelTask(actorKey, commandId, String(p.taskId));
+
+    case 'approval.decide': {
+      return ws.decideApproval(actorKey, commandId, {
+        approvalId: String(p.approvalId),
+        decision: p.decision as ApprovalDecision,
+      });
+    }
+
+    case 'user_input.answer': {
+      return ws.answerUserInput(actorKey, commandId, {
+        inputId: String(p.inputId),
+        answers: (p.answers as Record<string, string[]>) ?? {},
+      });
+    }
+
+    case 'reconcile.execute': {
+      const confirmed =
+        p.confirmedStopEvidence === 'stopped_clean' ||
+        p.confirmedStopEvidence === 'stopped_partial' ||
+        p.confirmedStopEvidence === 'stopped_complete'
+          ? (p.confirmedStopEvidence as Exclude<ExecutionStopEvidence, 'running' | 'unknown'>)
+          : undefined;
+      return ws.reconciliationManager.reconcileAsync(actorKey, commandId, {
+        intentId: String(p.intentId),
+        action: p.action as ReconcileAction,
+        ...(typeof p.expectedWriteGeneration === 'number'
+          ? { expectedWriteGeneration: p.expectedWriteGeneration }
+          : {}),
+        ...(confirmed ? { confirmedStopEvidence: confirmed } : {}),
+        ...(typeof p.note === 'string' ? { note: p.note } : {}),
+      });
+    }
+
+    case 'runtime.hibernate_idle': {
+      const thresholdMs = typeof p.idleThresholdMs === 'number' ? p.idleThresholdMs : undefined;
+      return ws.hibernateIdleWorkers(ws.clock.now(), thresholdMs).then(hibernated => ({ hibernated }));
+    }
+
+    case 'worktree.list': {
+      const worktrees = store.listWorktreeRecords({
+        ...(typeof p.projectId === 'string' ? { projectId: p.projectId } : {}),
+        ...(typeof p.taskId === 'string' ? { taskId: p.taskId } : {}),
+      });
+      return { worktrees };
+    }
+
+    case 'worktree.create': {
+      const caller = operator();
+      return ws.worktreeManager.createWorktree(caller, commandId, {
+        projectId: String(p.projectId),
+        taskId: String(p.taskId),
+        agentId: String(p.agentId),
+        ...(typeof p.baseRef === 'string' ? { baseRef: p.baseRef } : {}),
+      });
+    }
+
+    case 'worktree.merge': {
+      const caller = operator();
+      return ws.worktreeManager.mergeWorktree(caller, commandId, {
+        worktreeId: String(p.worktreeId),
+        ...(typeof p.autoCommitMessage === 'string' ? { autoCommitMessage: p.autoCommitMessage } : {}),
+        ...(typeof p.resolvedFiles === 'object' && p.resolvedFiles !== null
+          ? { resolvedFiles: p.resolvedFiles as Record<string, string> }
+          : {}),
+        ...(typeof p.postMergeChecksPassed === 'boolean'
+          ? { postMergeChecksPassed: p.postMergeChecksPassed }
+          : {}),
+      });
+    }
+
+    case 'worktree.cleanup': {
+      const caller = operator();
+      return ws.worktreeManager.cleanupWorktree(caller, commandId, {
+        worktreeId: String(p.worktreeId),
+        ...(p.force === true ? { force: true } : {}),
+      });
+    }
+
+    case 'preset.run': {
+      const caller = operator();
+      const kind = String(p.kind ?? '').replace(/^\//, '');
+      const base = {
+        waveId: String(p.waveId), projectId: String(p.projectId), goal: String(p.goal ?? ''),
+        ...(typeof p.acceptanceCriteria === 'string' ? { acceptanceCriteria: p.acceptanceCriteria } : {}),
+      };
+      if (kind === 'compare') return ws.presetService.launch(caller, commandId, {
+        ...base, kind, workerIds: Array.isArray(p.workerIds) ? p.workerIds.map(String) : [],
+        ...(typeof p.useWorktrees === 'boolean' ? { useWorktrees: p.useWorktrees } : {}),
+      });
+      const target = typeof p.targetDir === 'string' ? { targetDir: p.targetDir } : {};
+      if (kind === 'review') return ws.presetService.launch(caller, commandId, {
+        ...base, ...target, kind, authorWorkerId: String(p.authorWorkerId ?? ''), reviewerWorkerId: String(p.reviewerWorkerId ?? ''),
+      });
+      if (kind === 'plan-exec') return ws.presetService.launch(caller, commandId, {
+        ...base, ...target, kind, executorWorkerId: String(p.executorWorkerId ?? ''),
+        ...(typeof p.plannerAgentId === 'string' ? { plannerAgentId: p.plannerAgentId } : {}),
+        ...(typeof p.requireHumanPlanApproval === 'boolean' ? { requireHumanPlanApproval: p.requireHumanPlanApproval } : {}),
+      });
+      throw new Error(`Unsupported preset kind "${kind}"`);
+    }
+
+    case 'mcp.tools_list':
+    case 'mcp.tools_call': {
+      if (!router) throw new EntityNotFoundError('McpRouter', workspaceId);
+      const token = String(p.token ?? '');
+      if (method === 'mcp.tools_list') {
+        const tools = router.listToolsForToken(token).map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+        return { tools };
+      }
+      const args = typeof p.arguments === 'object' && p.arguments !== null ? p.arguments as Params : {};
+      return Promise.resolve(router.callTool(token, String(p.name ?? ''), args)).then(result => ({ result }));
+    }
+  }
+}

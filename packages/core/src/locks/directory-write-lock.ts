@@ -1,3 +1,4 @@
+import { fields } from '../support.js';
 import { realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { type Clock, SystemClock } from '../clock.js';
@@ -22,12 +23,7 @@ function overlaps(a: string, b: string) {
   return a === b || a.startsWith(b.endsWith(sep) ? b : b + sep) || b.startsWith(a.endsWith(sep) ? a : a + sep);
 }
 
-/**
- * Daemon-wide physical-directory single-writer coordinator (Rev 2.3 §5.1).
- * Prevents two workspaces registered under the same Daemon from concurrently writing
- * to the same canonical directory, aggregates recovered `reconciliation_protected` locks
- * across all workspaces on boot, and wakes waiting waves across workspaces when released.
- */
+/** Index every recovered holder by physical directory. Protected locks take priority across workspaces. */
 export class GlobalDirectoryLockCoordinator {
   private readonly holders = new Map<string, Map<string, DirectoryLockRecord>>();
   private readonly unlockListeners = new Set<(canonicalDir: string) => void>();
@@ -51,13 +47,13 @@ export class GlobalDirectoryLockCoordinator {
 
   registerRecoveredLock(lock: DirectoryLockRecord): void {
     const canonical = canonicalizeDir(lock.targetDir);
-    let bucket = this.holders.get(canonical);
-    if (!bucket) {
-      bucket = new Map();
-      this.holders.set(canonical, bucket);
-    }
-    // Deduplicate identical (workspaceId, intentId, writeGeneration) while preserving ALL distinct unresolved holders!
+    this.record(canonical, lock);
+  }
+
+  private record(dir: string, lock: DirectoryLockRecord) {
+    const bucket = this.holders.get(dir) ?? new Map<string, DirectoryLockRecord>();
     bucket.set(this.holderKey(lock), lock);
+    this.holders.set(dir, bucket);
   }
 
   tryAcquire(lock: DirectoryLockRecord): void {
@@ -77,64 +73,34 @@ export class GlobalDirectoryLockCoordinator {
         `Directory "${canonical}" is currently held by task "${existing.taskId}" in workspace "${existing.workspaceId}" (intent=${existing.intentId}, writeGeneration=${existing.writeGeneration})`,
       );
     }
-    let bucket = this.holders.get(canonical);
-    if (!bucket) {
-      bucket = new Map();
-      this.holders.set(canonical, bucket);
-    }
-    bucket.set(this.holderKey(lock), lock);
+    this.record(canonical, lock);
   }
 
-  updateStatus(
-    targetDir: string,
-    workspaceId: string,
-    writeGeneration: number,
-    status: DirectoryLockRecord['status'],
-    intentId?: string,
-  ): void {
-    const canonical = canonicalizeDir(targetDir);
-    const bucket = this.holders.get(canonical);
-    if (!bucket) return;
-    let changed = false;
-    for (const [key, entry] of bucket.entries()) {
-      if (
-        entry.workspaceId === workspaceId &&
-        entry.writeGeneration === writeGeneration &&
-        (intentId === undefined || entry.intentId === intentId)
-      ) {
-        bucket.set(key, { ...entry, status });
-        changed = true;
-      }
-    }
-    if (changed) {
-      for (const cb of [...this.unlockListeners]) {
-        cb(canonical);
-      }
-    }
+  updateStatus(targetDir: string, workspaceId: string, writeGeneration: number,
+    status: DirectoryLockRecord['status'], intentId?: string): void {
+    this.mutate(targetDir, workspaceId, writeGeneration, intentId, status);
   }
 
   release(targetDir: string, workspaceId: string, writeGeneration: number, intentId?: string): boolean {
-    const canonical = canonicalizeDir(targetDir);
-    const bucket = this.holders.get(canonical);
+    return this.mutate(targetDir, workspaceId, writeGeneration, intentId);
+  }
+
+  private mutate(targetDir: string, workspaceId: string, generation: number, intentId?: string,
+    status?: DirectoryLockRecord['status']): boolean {
+    const dir = canonicalizeDir(targetDir);
+    const bucket = this.holders.get(dir);
     if (!bucket) return false;
-    let removed = false;
-    for (const [key, entry] of [...bucket.entries()]) {
-      if (
-        entry.workspaceId === workspaceId &&
-        entry.writeGeneration === writeGeneration &&
-        (intentId === undefined || entry.intentId === intentId)
-      ) {
-        bucket.delete(key);
-        removed = true;
-      }
+    let changed = false;
+    for (const [key, entry] of bucket) {
+      if (entry.workspaceId !== workspaceId || entry.writeGeneration !== generation) continue;
+      if (intentId !== undefined && entry.intentId !== intentId) continue;
+      if (status === undefined) bucket.delete(key);
+      else bucket.set(key, { ...entry, status });
+      changed = true;
     }
-    if (!removed) return false;
-    if (bucket.size === 0) {
-      this.holders.delete(canonical);
-    }
-    for (const cb of [...this.unlockListeners]) {
-      cb(canonical);
-    }
+    if (!changed) return false;
+    if (!bucket.size) this.holders.delete(dir);
+    for (const cb of [...this.unlockListeners]) cb(dir);
     return true;
   }
 
@@ -146,13 +112,8 @@ export class GlobalDirectoryLockCoordinator {
   }
 }
 
-export interface AcquireLockInput {
-  readonly targetDir: string;
-  readonly intentId: string;
-  readonly attemptId: string;
-  readonly taskId: string;
-  readonly holderAgentId: string;
-}
+export interface AcquireLockInput extends Pick<DirectoryLockRecord,
+  'targetDir' | 'intentId' | 'attemptId' | 'taskId' | 'holderAgentId'> {}
 
 export interface LockWaiter {
   readonly targetDir: string;
@@ -161,25 +122,14 @@ export interface LockWaiter {
   readonly resolve: () => void;
 }
 
-/**
- * Persisted Single-Writer Directory Write Lock Manager (Rev 2.3 §4.3 / §5.1).
- *  - Backed by `state.sqlite` `directory_locks` so Daemon crash-restart rebuilds locks BEFORE scheduling
- *  - Monotonic `writeGeneration` per directory prevents stale-generation reconcile/release from unlocking a newer writer
- *  - Distinguishes normal `held` locks from `reconciliation_protected` locks (which forbid any new writer until reconciled)
- *  - Maintains a conflict waiter queue notifying queued tasks when a directory unlocks
- */
+/** Fence persistent write locks by generation and notify local and global waiters only after commit. */
 export class DirectoryWriteLockManager {
-  private readonly store: WorkspaceStateStore;
-  private readonly clock: Clock;
   private readonly waiters = new Map<string, LockWaiter[]>();
   private readonly unlockListeners = new Set<(dir: string) => void>();
   private globalCoordinator: GlobalDirectoryLockCoordinator | null = null;
   private detachGlobalListener: (() => void) | null = null;
 
-  constructor(store: WorkspaceStateStore, clock: Clock = SystemClock) {
-    this.store = store;
-    this.clock = clock;
-  }
+  constructor(private readonly store: WorkspaceStateStore, private readonly clock: Clock = SystemClock) {}
 
   /** Attaches a Daemon-wide coordinator so physical directories are mutually exclusive across all workspaces. */
   attachGlobalCoordinator(coordinator: GlobalDirectoryLockCoordinator): void {
@@ -208,16 +158,7 @@ export class DirectoryWriteLockManager {
     }
   }
 
-  /**
-   * Daemon startup recovery (Rev 2.3 §4.3):
-   *  1. Reconciles EVERY persisted row in `directory_locks` against its `execution_intent` by `(intentId, writeGeneration)`:
-   *     - If the referenced intent is already terminal (`completed` / `reconciled`) with confirmed stop evidence
-   *       (`stopped_complete` / `stopped_clean` / `stopped_partial`), reclaims the post-commit orphan lock by exact generation.
-   *     - If the referenced intent is missing or its stop evidence is `running`/`unknown`, preserves it as `reconciliation_protected`.
-   *     - NEVER unlocks by timeout!
-   *  2. Scans ALL non-terminal `execution_intents` (`pending_dispatch`, `dispatched`, `needs_reconciliation`)
-   *     and guarantees every protected targetDir has its persisted write lock intact BEFORE the scheduler accepts new dispatches.
-   */
+  /** Reclaim confirmed stops and rebuild missing locks. Orphans and uncertain outcomes remain protected. */
   rebuildLocksFromPendingIntents(): DirectoryLockRecord[] {
     return this.store.transaction(() => {
       const confirmedStopped = new Set(['stopped_complete', 'stopped_clean', 'stopped_partial']);
@@ -239,11 +180,7 @@ export class DirectoryWriteLockManager {
               existingLock.intentId,
             );
           });
-          this.store.appendEvent('directory_lock.reclaimed_completed', {
-            targetDir: existingLock.targetDir,
-            intentId: existingLock.intentId,
-            writeGeneration: existingLock.writeGeneration,
-          });
+          this.store.appendEvent('directory_lock.reclaimed_completed', fields(existingLock, 'targetDir', 'intentId', 'writeGeneration'));
           continue;
         }
         // Orphaned lock with missing intent or non-confirmed stop evidence stays reconciliation_protected
@@ -274,10 +211,7 @@ export class DirectoryWriteLockManager {
           const attempt = this.store.getAttempt(intent.attemptId);
           this.store.insertDirectoryLock({
             targetDir: normalized,
-            writeGeneration: intent.writeGeneration,
-            intentId: intent.intentId,
-            attemptId: intent.attemptId,
-            taskId: intent.taskId,
+            ...fields(intent, 'writeGeneration', 'intentId', 'attemptId', 'taskId'),
             holderAgentId: attempt?.executorAgentId ?? 'unknown',
             status: targetStatus,
             acquiredAt: intent.createdAt,
@@ -298,10 +232,7 @@ export class DirectoryWriteLockManager {
     });
   }
 
-  /**
-   * Attempts atomic single-writer lock acquisition inside the current or a new transaction.
-   * Enforces BOTH local SQLite persistence AND Daemon-wide physical-directory exclusivity across workspaces.
-   */
+  /** Acquire local and daemon-wide ownership atomically. */
   acquire(input: AcquireLockInput): DirectoryLockRecord {
     const normalized = resolve(input.targetDir);
     return this.store.transaction(() => {
@@ -327,10 +258,7 @@ export class DirectoryWriteLockManager {
         workspaceId: this.store.workspaceId,
         targetDir: normalized,
         writeGeneration,
-        intentId: input.intentId,
-        attemptId: input.attemptId,
-        taskId: input.taskId,
-        holderAgentId: input.holderAgentId,
+        ...fields(input, 'intentId', 'attemptId', 'taskId', 'holderAgentId'),
         status: 'held',
         acquiredAt: now,
         updatedAt: now,
@@ -344,10 +272,7 @@ export class DirectoryWriteLockManager {
       this.store.insertDirectoryLock({
         targetDir: normalized,
         writeGeneration,
-        intentId: input.intentId,
-        attemptId: input.attemptId,
-        taskId: input.taskId,
-        holderAgentId: input.holderAgentId,
+        ...fields(input, 'intentId', 'attemptId', 'taskId', 'holderAgentId'),
         status: 'held',
         acquiredAt: now,
         updatedAt: now,
@@ -385,10 +310,7 @@ export class DirectoryWriteLockManager {
     return updated;
   }
 
-  /**
-   * Generation-fenced lock release: ONLY succeeds when `writeGeneration` matches the current holder!
-   * In-memory waiters & cross-workspace listeners are notified strictly AFTER SQLite COMMIT succeeds via `store.onAfterCommit`.
-   */
+  /** A stale generation cannot release a newer writer. Notify waiters only after SQLite commit. */
   release(targetDir: string, writeGeneration: number): boolean {
     const normalized = resolve(targetDir);
     const existing = this.store.getDirectoryLock(normalized);

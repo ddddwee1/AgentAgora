@@ -1,7 +1,13 @@
 import { realpathSync } from 'node:fs';
 import type { AgoraDaemonClient } from '@agora/daemon';
 import type { ModelHold } from '@agora/protocol';
-import type { CliIo } from './commands.js';
+
+export interface CliIo {
+  stdout(text: string): void;
+  stderr(text: string): void;
+  /** Detach a foreground client when its terminal closes. Daemon tasks keep running. */
+  signal?: AbortSignal;
+}
 
 export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [--socket <socket>]
   agora [--no-mouse] [--self-dev]  Open TUI, optionally allow upgrades of this Agora checkout

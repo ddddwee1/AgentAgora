@@ -1,3 +1,5 @@
+import { orgTree, type OrgTreeNode } from './org-tree.js';
+export type { OrgTreeNode } from './org-tree.js';
 import type {
   PersistentWorkspaceEvent,
   PoolStatusSnapshot,
@@ -11,18 +13,6 @@ interface Fragment {
   // A missing separator starts a message. Internal storage cuts must not add Markdown line breaks.
   join?: '' | '\n';
   streaming: boolean;
-}
-
-export interface OrgTreeNode {
-  readonly id: string;
-  readonly agentId: string;
-  readonly role: 'chief' | 'pm' | 'worker';
-  readonly projectId: string | null;
-  readonly label: string;
-  readonly depth: number;
-  readonly active: boolean;
-  readonly resident: boolean;
-  readonly running: boolean;
 }
 
 export interface DockApprovalItem {
@@ -83,30 +73,26 @@ export interface TuiStreamStoreOptions {
   readonly flushIntervalMs?: number;
 }
 
+function firstQuestion(questions: unknown): unknown {
+  const first: unknown = Array.isArray(questions) ? questions[0] : null;
+  return first && typeof first === 'object' && 'question' in first ? first.question : undefined;
+}
+
 function agentIdFromHostSession(hostSessionId: string): string {
   const idx = hostSessionId.indexOf(':');
   return idx >= 0 ? hostSessionId.slice(idx + 1) : hostSessionId;
 }
 
-/**
- * Bounded two-lane stream state store for the Org-Tree Ink TUI (Rev 2.3 §8.1):
- *  - Priority Lane: keyboard navigation, approvals, user inputs, errors, and terminal outputs flush IMMEDIATELY.
- *  - Transient Lane: `message.delta`, `thinking.delta`, and `tool.progress` coalesce at ~30 fps inside a bounded
- *    ring buffer; overflow drops ONLY oldest transient deltas while guaranteeing 0 lost approvals/terminals and bounded RSS.
- */
+/** Flush priority events immediately. Coalesce only transient deltas and evict the oldest on overflow. */
 export class TuiStreamStore {
   private readonly maxPendingDeltas: number;
   private readonly maxLinesPerSession: number;
   private readonly maxCharsPerLine: number;
   private readonly flushIntervalMs: number;
 
-  private workspaceId: string;
-  private daemonEpoch: number;
+  private snapshot: Pick<WorkspaceSnapshot, 'workspaceId' | 'daemonEpoch' | 'profiles' | 'models' | 'tasks'>;
   private lastSeq: number;
   private scheduler: PoolStatusSnapshot;
-  private profiles: WorkspaceSnapshot['profiles'];
-  private models: WorkspaceSnapshot['models'];
-  private tasks: WorkspaceSnapshot['tasks'] = [];
   private principals: WorkspaceSnapshot['principals'] = [];
   private residentSet = new Set<string>();
   private runningAgents = new Set<string>();
@@ -156,8 +142,7 @@ export class TuiStreamStore {
       coalescedFlushes: 0,
     };
 
-    this.workspaceId = initialSnapshot.workspaceId;
-    this.daemonEpoch = initialSnapshot.daemonEpoch;
+    this.snapshot = initialSnapshot;
     this.lastSeq = initialSnapshot.snapshotSeq;
     this.scheduler = initialSnapshot.scheduler;
     this.applySnapshot(initialSnapshot, false);
@@ -187,45 +172,29 @@ export class TuiStreamStore {
     };
   }
 
-  applySnapshot(snapshot: WorkspaceSnapshot, emit = true): void {
-    this.workspaceId = snapshot.workspaceId;
-    this.daemonEpoch = snapshot.daemonEpoch;
+  private syncSnapshot(snapshot: WorkspaceSnapshot, merge: boolean) {
+    const { workspaceId, daemonEpoch, profiles, models, tasks } = snapshot;
+    this.snapshot = { workspaceId, daemonEpoch, profiles, models, tasks };
     this.lastSeq = Math.max(this.lastSeq, snapshot.snapshotSeq);
     this.scheduler = snapshot.scheduler;
-    this.profiles = snapshot.profiles;
-    this.models = snapshot.models;
-    this.tasks = snapshot.tasks;
-    this.principals = snapshot.principals ?? [];
+    this.principals = snapshot.principals ?? (merge ? this.principals : []);
     this.residentSet = new Set(snapshot.residentAgentIds ?? []);
 
     this.pendingApprovals.clear();
-    for (const apr of snapshot.approvals) {
-      if (apr.decisionState === 'pending') {
-        this.pendingApprovals.set(apr.approvalId, {
-          approvalId: apr.approvalId,
-          summary: apr.summary,
-          targetKind: apr.targetKind,
-          allowOptions: apr.allowOptions,
-          receivedAtMs: performance.now(),
-        });
-      }
+    for (const { approvalId, summary, targetKind, allowOptions, decisionState } of snapshot.approvals) {
+      if (decisionState !== 'pending') continue;
+      this.pendingApprovals.set(approvalId, { approvalId, summary, targetKind, allowOptions, receivedAtMs: performance.now() });
     }
-
     this.pendingUserInputs.clear();
-    for (const ui of snapshot.userInputs) {
-      if (ui.status === 'pending' && ui.isBlocking) {
-        const q = Array.isArray(ui.questions) && ui.questions[0] && typeof ui.questions[0] === 'object'
-          ? String((ui.questions[0] as { question?: string }).question ?? ui.inputId)
-          : ui.inputId;
-        this.pendingUserInputs.set(ui.inputId, {
-          inputId: ui.inputId,
-          taskId: ui.taskId,
-          summary: q,
-          receivedAtMs: performance.now(),
-        });
-      }
+    for (const { inputId, taskId, status, isBlocking, questions } of snapshot.userInputs) {
+      if (status !== 'pending' || !isBlocking) continue;
+      const summary = String(firstQuestion(questions) ?? inputId);
+      this.pendingUserInputs.set(inputId, { inputId, taskId, summary, receivedAtMs: performance.now() });
     }
+  }
 
+  applySnapshot(snapshot: WorkspaceSnapshot, emit = true): void {
+    this.syncSnapshot(snapshot, false);
     for (const out of snapshot.recentTurnOutputs ?? []) {
       const agentId = out.agentId ?? 'system';
       this.appendLines(agentId, `[FINAL ${out.turnId}] ${out.text}`);
@@ -241,45 +210,7 @@ export class TuiStreamStore {
 
   /** Refreshes authoritative scheduler/org/approval/input snapshot without duplicating already-buffered terminal outputs. */
   mergeAuthoritativeSnapshot(snapshot: WorkspaceSnapshot): void {
-    this.workspaceId = snapshot.workspaceId;
-    this.daemonEpoch = snapshot.daemonEpoch;
-    this.lastSeq = Math.max(this.lastSeq, snapshot.snapshotSeq);
-    this.scheduler = snapshot.scheduler;
-    this.profiles = snapshot.profiles;
-    this.models = snapshot.models;
-    this.tasks = snapshot.tasks;
-    this.principals = snapshot.principals ?? this.principals;
-    this.residentSet = new Set(snapshot.residentAgentIds ?? []);
-
-    this.pendingApprovals.clear();
-    for (const apr of snapshot.approvals) {
-      if (apr.decisionState === 'pending') {
-        this.pendingApprovals.set(apr.approvalId, {
-          approvalId: apr.approvalId,
-          summary: apr.summary,
-          targetKind: apr.targetKind,
-          allowOptions: apr.allowOptions,
-          receivedAtMs: performance.now(),
-        });
-      }
-    }
-
-    this.pendingUserInputs.clear();
-    for (const ui of snapshot.userInputs) {
-      if (ui.status === 'pending' && ui.isBlocking) {
-        const q =
-          Array.isArray(ui.questions) && ui.questions[0] && typeof ui.questions[0] === 'object'
-            ? String((ui.questions[0] as { question?: string }).question ?? ui.inputId)
-            : ui.inputId;
-        this.pendingUserInputs.set(ui.inputId, {
-          inputId: ui.inputId,
-          taskId: ui.taskId,
-          summary: q,
-          receivedAtMs: performance.now(),
-        });
-      }
-    }
-
+    this.syncSnapshot(snapshot, true);
     this.rebuildOrgTree();
     this.emitPriority();
   }
@@ -293,9 +224,7 @@ export class TuiStreamStore {
   /** Priority Lane ingestion: approvals, errors, terminals, and org updates flush IMMEDIATELY! */
   ingestPersistentEvent(ev: PersistentWorkspaceEvent): void {
     this.metrics.receivedPersistentEvents++;
-    if (ev.workspaceSeq > this.lastSeq) {
-      this.lastSeq = ev.workspaceSeq;
-    }
+    this.lastSeq = Math.max(this.lastSeq, ev.workspaceSeq);
 
     const p = ev.payload;
     if (p.scheduler && typeof p.scheduler === 'object') {
@@ -319,23 +248,13 @@ export class TuiStreamStore {
     }
     if (ev.eventType === 'channel.message' && String(p.fromActor).startsWith('user:')) {
       this.appendLines(String(p.toActor ?? 'agent:chief').replace(/^agent:/, ''), '› ' + String(p.body));
-      this.emitPriority();
-      return;
+      return this.emitPriority();
     }
-    if (ev.eventType === 'org.project_created') {
-      const pm = p.pmPrincipal as WorkspaceSnapshot['principals'][number] | undefined;
-      if (pm && typeof pm.agentId === 'string') {
-        this.upsertPrincipalRecord(pm);
-        this.rebuildOrgTree();
-        this.emitPriority();
-      }
-      return;
-    }
-
-    if (ev.eventType === 'org.worker_created') {
-      const w = p.principal as WorkspaceSnapshot['principals'][number] | undefined;
-      if (w && typeof w.agentId === 'string') {
-        this.upsertPrincipalRecord(w);
+    if (ev.eventType === 'org.project_created' || ev.eventType === 'org.worker_created') {
+      const member = (ev.eventType === 'org.project_created' ? p.pmPrincipal : p.principal) as
+        WorkspaceSnapshot['principals'][number] | undefined;
+      if (member && typeof member.agentId === 'string') {
+        this.upsertPrincipalRecord(member);
         this.rebuildOrgTree();
         this.emitPriority();
       }
@@ -370,73 +289,45 @@ export class TuiStreamStore {
       return;
     }
 
-    if (ev.eventType === 'approval.requested') {
-      const approvalId = String(p.approvalId ?? `apr-${ev.workspaceSeq}`);
-      this.pendingApprovals.set(approvalId, {
-        approvalId,
-        summary: String(p.summary ?? 'Approval required'),
-        targetKind: String(p.targetKind ?? 'native_tool'),
-        allowOptions: Array.isArray(p.allowOptions) ? p.allowOptions.map(String) : undefined,
-        receivedAtMs: performance.now(),
-      });
+    const { eventType, workspaceSeq } = ev;
+    const agentId = String(p.agentId ?? '');
+    if (eventType === 'approval.requested' || eventType === 'approval.decided' || eventType === 'approval.expired') {
+      if (eventType === 'approval.requested') {
+        const approvalId = String(p.approvalId ?? `apr-${workspaceSeq}`);
+        this.pendingApprovals.set(approvalId, {
+          approvalId, summary: String(p.summary ?? 'Approval required'), targetKind: String(p.targetKind ?? 'native_tool'),
+          allowOptions: Array.isArray(p.allowOptions) ? p.allowOptions.map(String) : undefined, receivedAtMs: performance.now(),
+        });
+      } else if (String(p.approvalId ?? '')) this.pendingApprovals.delete(String(p.approvalId));
       this.scheduler = { ...this.scheduler, pendingApprovals: this.pendingApprovals.size };
-      this.emitPriority();
-      return;
+      return this.emitPriority();
     }
 
-    if (ev.eventType === 'approval.decided' || ev.eventType === 'approval.expired') {
-      const approvalId = String(p.approvalId ?? '');
-      if (approvalId) this.pendingApprovals.delete(approvalId);
-      this.scheduler = { ...this.scheduler, pendingApprovals: this.pendingApprovals.size };
-      this.emitPriority();
-      return;
-    }
-
-    if (ev.eventType === 'user_input.requested') {
-      if (p.isBlocking === false) return;
-      const inputId = String(p.inputId ?? `ui-${ev.workspaceSeq}`);
-      const firstQuestion =
-        Array.isArray(p.questions) &&
-        p.questions[0] &&
-        typeof p.questions[0] === 'object' &&
-        typeof (p.questions[0] as { question?: unknown }).question === 'string'
-          ? (p.questions[0] as { question: string }).question
-          : null;
-      const summary =
-        typeof p.summary === 'string' && p.summary.trim().length > 0
-          ? p.summary
-          : firstQuestion ?? 'Human input required';
-      this.pendingUserInputs.set(inputId, {
-        inputId,
-        taskId: String(p.taskId ?? ''),
-        summary,
-        receivedAtMs: performance.now(),
-      });
+    if (eventType === 'user_input.requested' || eventType === 'user_input.answered' || eventType === 'user_input.expired') {
+      if (eventType === 'user_input.requested') {
+        if (p.isBlocking === false) return;
+        const inputId = String(p.inputId ?? `ui-${workspaceSeq}`);
+        const question = firstQuestion(p.questions);
+        const summary = typeof p.summary === 'string' && p.summary.trim() ? p.summary
+          : typeof question === 'string' ? question : 'Human input required';
+        this.pendingUserInputs.set(inputId, { inputId, taskId: String(p.taskId ?? ''), summary, receivedAtMs: performance.now() });
+      } else if (String(p.inputId ?? '')) this.pendingUserInputs.delete(String(p.inputId));
       this.scheduler = { ...this.scheduler, pendingUserInputs: this.pendingUserInputs.size };
-      this.emitPriority();
-      return;
+      return this.emitPriority();
     }
 
-    if (ev.eventType === 'user_input.answered' || ev.eventType === 'user_input.expired') {
-      const inputId = String(p.inputId ?? '');
-      if (inputId) this.pendingUserInputs.delete(inputId);
-      this.scheduler = { ...this.scheduler, pendingUserInputs: this.pendingUserInputs.size };
-      this.emitPriority();
-      return;
-    }
-
-    if (ev.eventType === 'turn.started') {
-      const agentId = String(p.agentId ?? '');
+    if (eventType === 'turn.started' || eventType === 'session.opened') {
       if (agentId) {
-        this.runningAgents.add(agentId);
-        this.lastFinal.delete(agentId);
         this.residentSet.add(agentId);
         this.ensureNodeForAgent(agentId);
-        this.appendLines(agentId, `── turn.started (${String(p.turnId ?? '')}) ──`);
+        if (eventType === 'turn.started') {
+          this.runningAgents.add(agentId);
+          this.lastFinal.delete(agentId);
+          this.appendLines(agentId, `── turn.started (${String(p.turnId ?? '')}) ──`);
+        }
         this.rebuildOrgTree();
       }
-      this.emitPriority();
-      return;
+      return this.emitPriority();
     }
 
     if (ev.eventType === 'turn.message_final' || ev.eventType === 'turn.terminal') {
@@ -458,30 +349,13 @@ export class TuiStreamStore {
           const heldForReconciliation = p.pool === 'worker' && p.outcomeUnknown === true;
           if (node && !p.scheduler && !heldForReconciliation) {
             const roleKey = p.pool === 'worker' ? 'worker' : node.role;
-            this.scheduler = {
-              ...this.scheduler,
-              [roleKey]: {
-                ...this.scheduler[roleKey],
-                active: Math.max(0, this.scheduler[roleKey].active - 1),
-              },
-            };
+            const pool = this.scheduler[roleKey];
+            this.scheduler = { ...this.scheduler, [roleKey]: { ...pool, active: Math.max(0, pool.active - 1) } };
           }
           this.rebuildOrgTree();
         }
       }
-      this.emitPriority();
-      return;
-    }
-
-    if (ev.eventType === 'session.opened') {
-      const agentId = String(p.agentId ?? '');
-      if (agentId) {
-        this.residentSet.add(agentId);
-        this.ensureNodeForAgent(agentId);
-        this.rebuildOrgTree();
-      }
-      this.emitPriority();
-      return;
+      return this.emitPriority();
     }
 
     if (ev.eventType === 'session.hibernated') {
@@ -489,8 +363,7 @@ export class TuiStreamStore {
       const agentId = agentIdFromHostSession(hostSessionId);
       this.residentSet.delete(agentId);
       this.rebuildOrgTree();
-      this.emitPriority();
-      return;
+      return this.emitPriority();
     }
 
     // Other persistent events (errors, reconciliation, org updates)
@@ -508,9 +381,7 @@ export class TuiStreamStore {
       this.metrics.droppedTransientDeltas++;
     }
     this.pendingDeltas.push(delta);
-    if (this.pendingDeltas.length > this.metrics.queuePeak) {
-      this.metrics.queuePeak = this.pendingDeltas.length;
-    }
+    this.metrics.queuePeak = Math.max(this.metrics.queuePeak, this.pendingDeltas.length);
     this.transientDirty = true;
   }
 
@@ -521,19 +392,15 @@ export class TuiStreamStore {
     this.transientDirty = false;
 
     const focusedId = this.getFocusedAgentId();
-    let focusedTouched = false;
     let treeChanged = false;
 
     // Coalesce contiguous deltas per agent to minimize string churn
     const byAgent = new Map<string, string[]>();
     for (const d of batch) {
       const agentId = agentIdFromHostSession(d.hostSessionId);
-      let chunks = byAgent.get(agentId);
-      if (!chunks) {
-        chunks = [];
-        byAgent.set(agentId, chunks);
-      }
+      const chunks = byAgent.get(agentId) ?? [];
       chunks.push(d.delta);
+      byAgent.set(agentId, chunks);
     }
 
     for (const [agentId, chunks] of byAgent.entries()) {
@@ -542,19 +409,14 @@ export class TuiStreamStore {
         treeChanged = true;
       }
       this.appendLines(agentId, chunks.join(''), true);
-      if (agentId === focusedId) {
-        focusedTouched = true;
-      }
     }
 
     if (treeChanged) {
       this.rebuildOrgTree();
     }
 
-    if (focusedTouched || treeChanged) {
+    if (treeChanged || (focusedId !== null && byAgent.has(focusedId))) {
       this.metrics.coalescedFlushes++;
-      this.renderVersion++;
-      this.cachedViewState = null;
       this.notifyListeners();
       return true;
     }
@@ -563,11 +425,8 @@ export class TuiStreamStore {
 
   /** Prepend paginated historical events fetched via `workspace.events_page` into a dedicated bounded history page cache. */
   prependHistoryEvents(agentId: string, events: readonly PersistentWorkspaceEvent[]): void {
-    let seen = this.loadedHistorySeqs.get(agentId);
-    if (!seen) {
-      seen = new Set<number>();
-      this.loadedHistorySeqs.set(agentId, seen);
-    }
+    const seen = this.loadedHistorySeqs.get(agentId) ?? new Set<number>();
+    this.loadedHistorySeqs.set(agentId, seen);
     const histLines: string[] = [];
     for (const ev of events) {
       if (seen.has(ev.workspaceSeq)) continue;
@@ -597,21 +456,18 @@ export class TuiStreamStore {
 
   moveFocus(delta: number): void {
     if (this.orgNodes.length === 0) return;
-    const next = Math.max(0, Math.min(this.orgNodes.length - 1, this.focusedIndex + delta));
-    if (next !== this.focusedIndex) {
-      this.focusedIndex = next;
-      this.scrollOffset = 0;
-      this.emitPriority();
-    }
+    this.focus(Math.max(0, Math.min(this.orgNodes.length - 1, this.focusedIndex + delta)));
   }
 
   selectAgent(agentId: string): void {
-    const idx = this.orgNodes.findIndex((n) => n.agentId === agentId);
-    if (idx >= 0 && idx !== this.focusedIndex) {
-      this.focusedIndex = idx;
-      this.scrollOffset = 0;
-      this.emitPriority();
-    }
+    this.focus(this.orgNodes.findIndex(n => n.agentId === agentId));
+  }
+
+  private focus(index: number) {
+    if (index < 0 || index === this.focusedIndex) return;
+    this.focusedIndex = index;
+    this.scrollOffset = 0;
+    this.emitPriority();
   }
 
   note(agentId: string, text: string): void {
@@ -665,14 +521,9 @@ export class TuiStreamStore {
     const startIdx = Math.max(0, endIdx - this.maxLinesPerSession);
     const focusedRows = combined.slice(startIdx, endIdx);
 
+    const { workspaceId, daemonEpoch, profiles, models, tasks } = this.snapshot;
     this.cachedViewState = {
-      workspaceId: this.workspaceId,
-      daemonEpoch: this.daemonEpoch,
-      lastSeq: this.lastSeq,
-      scheduler: this.scheduler,
-      profiles: this.profiles,
-      models: this.models,
-      tasks: this.tasks,
+      workspaceId, daemonEpoch, profiles, models, tasks, lastSeq: this.lastSeq, scheduler: this.scheduler,
       orgNodes: this.orgNodes,
       focusedAgentId,
       focusedIndex: this.focusedIndex,
@@ -713,12 +564,12 @@ export class TuiStreamStore {
 
   private emitPriority(): void {
     this.metrics.priorityFlushes++;
-    this.renderVersion++;
-    this.cachedViewState = null;
     this.notifyListeners();
   }
 
   private notifyListeners(): void {
+    this.renderVersion++;
+    this.cachedViewState = null;
     for (const listener of [...this.listeners]) {
       listener();
     }
@@ -733,7 +584,7 @@ export class TuiStreamStore {
     this.principals = [
       ...this.principals,
       {
-        workspaceId: this.workspaceId,
+        workspaceId: this.snapshot.workspaceId,
         agentId,
         role,
         projectId,
@@ -746,67 +597,10 @@ export class TuiStreamStore {
   }
 
   private rebuildOrgTree(): void {
-    const prevFocused = this.getFocusedAgentId();
-    const nodes: OrgTreeNode[] = [];
-
-    const chiefs = this.principals.filter((p) => p.role === 'chief');
-    for (const c of chiefs) {
-      nodes.push({
-        id: c.agentId,
-        agentId: c.agentId,
-        role: 'chief',
-        projectId: null,
-        label: `Chief (${c.agentId})`,
-        depth: 0,
-        active: c.active,
-        resident: this.residentSet.has(c.agentId),
-        running: this.runningAgents.has(c.agentId),
-      });
-    }
-
-    const projectIds = [...new Set(this.principals.map((p) => p.projectId).filter((id): id is string => Boolean(id)))].sort();
-    for (const projectId of projectIds) {
-      const pms = this.principals.filter((p) => p.projectId === projectId && p.role === 'pm');
-      const workers = this.principals.filter((p) => p.projectId === projectId && p.role === 'worker');
-      for (const pm of pms) {
-        nodes.push({
-          id: pm.agentId,
-          agentId: pm.agentId,
-          role: 'pm',
-          projectId,
-          label: `[${projectId}] PM ${pm.agentId}`,
-          depth: 1,
-          active: pm.active,
-          resident: this.residentSet.has(pm.agentId),
-          running: this.runningAgents.has(pm.agentId),
-        });
-      }
-      for (const w of workers) {
-        nodes.push({
-          id: w.agentId,
-          agentId: w.agentId,
-          role: 'worker',
-          projectId,
-          label: w.agentId,
-          depth: 2,
-          active: w.active,
-          resident: this.residentSet.has(w.agentId),
-          running: this.runningAgents.has(w.agentId),
-        });
-      }
-    }
-
-    this.orgNodes = nodes;
-    if (prevFocused) {
-      const idx = nodes.findIndex((n) => n.agentId === prevFocused);
-      if (idx >= 0) {
-        this.focusedIndex = idx;
-      } else {
-        this.focusedIndex = Math.min(this.focusedIndex, Math.max(0, nodes.length - 1));
-      }
-    } else if (this.focusedIndex >= nodes.length) {
-      this.focusedIndex = Math.max(0, nodes.length - 1);
-    }
+    const previous = this.getFocusedAgentId();
+    this.orgNodes = orgTree(this.principals, this.residentSet, this.runningAgents);
+    const index = this.orgNodes.findIndex(node => node.agentId === previous);
+    this.focusedIndex = previous && index >= 0 ? index : Math.min(this.focusedIndex, Math.max(0, this.orgNodes.length - 1));
   }
 
   private appendLines(agentId: string, text: string, streaming = false): void {
