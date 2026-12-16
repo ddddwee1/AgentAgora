@@ -1277,7 +1277,7 @@ export class AgoraOrchestrator {
 
   /** Submits a fixed-version Artifact candidate for independent review (Rev 2.2 Rule D). */
   submitArtifact(caller: AgentPrincipal, commandId: string,
-    input: Omit<Parameters<WorkspaceStateStore['createArtifact']>[0], 'artifactId'>,
+    input: Omit<Parameters<WorkspaceStateStore['createArtifact']>[0], 'artifactId'> & { reviewVerdict?: 'accepted' | 'rejected' },
   ): { readonly replayed: boolean; readonly artifact: Artifact } {
     const verified = this.policyGate.assertPrincipalActive(caller);
     const actorKey = formatAgentActorKey(verified.agentId);
@@ -1308,6 +1308,7 @@ export class AgoraOrchestrator {
         invalid('INVALID_DELIVERY', 'A version and at most 8000 characters of evidence are required');
       const evidence = this.parallel.evidence(task, input, this.sessions.activeTaskExecutions.get(input.attemptId));
       const artifact = this.store.createArtifact({ ...input, evidence });
+      this.presetService.bindReviewResult(artifact, input.reviewVerdict);
       this.store.setSetting('artifact.submitter:' + artifact.artifactId, verified.agentId);
       const planGate = getPlanApprovalGate(this.store, task.taskId);
       if (planGate?.boundVersion && planGate.boundVersion.artifactId !== artifact.artifactId) {
@@ -1365,6 +1366,9 @@ export class AgoraOrchestrator {
       );
       if (!changed) {
         throw new AlreadyDecidedError('Artifact', art.artifactId, updated.verdict);
+      }
+      if (updated.verdict === 'accepted' && this.presetService.applyReviewResult(verified, updated)) {
+        return { artifact: updated, taskStatus: 'waiting_dependency' };
       }
       const parallelPendingIntegration = this.parallel.review(task, updated);
       if (updated.verdict === 'accepted' && !parallelPendingIntegration) {

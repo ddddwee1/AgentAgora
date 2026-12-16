@@ -20,7 +20,7 @@ function tool(name: string, description: string, required: string[] = [], fields
 }
 
 // Keep narrow sessions discoverable without advertising actions they cannot use.
-export function workerHandoff(profile: 'consult' | 'peer' | 'task'): McpToolDescriptor {
+export function workerHandoff(profile: 'consult' | 'peer' | 'task' | 'formal'): McpToolDescriptor {
   const submit = {
     taskId: 'string', attemptId: 'string', kind: 'string', versionRef: 'string',
     evidence: { type: 'string', maxLength: 8000 }, checksPassed: 'boolean',
@@ -28,6 +28,9 @@ export function workerHandoff(profile: 'consult' | 'peer' | 'task'): McpToolDesc
   const review = { artifactId: 'string', verdict: choices('accepted', 'rejected'), note: 'string' };
   if (profile === 'peer') return tool('agora_handoff', 'Decide only the assigned version. Explain blockers in note.',
     ['action', 'artifactId', 'verdict'], { action: choices('review_artifact'), commandId: 'string', ...review }, ['worker']);
+  if (profile === 'formal') return tool('agora_handoff', 'Submit an independent report with a verdict on the reviewed version.',
+    ['action', 'versionRef', 'verdict', 'evidence'], { action: choices('submit_artifact'), commandId: 'string', ...submit,
+      verdict: choices('accepted', 'rejected') }, ['worker']);
   return tool('agora_handoff', 'Submit your fixed version with concise evidence. Current task and attempt are inferred.',
     ['action', 'versionRef'], { action: choices('submit_artifact'), commandId: 'string', ...submit }, ['worker']);
 }
@@ -77,7 +80,7 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
         description: 'Shareable report text or verification details for the designated reviewer. Do not include private logs.'
       },
       checksPassed: 'boolean', artifactId: 'string', verdict: choices('accepted', 'rejected'),
-      note: 'string', presetKind: choices('compare', 'review', 'plan-exec'), goal: 'string',
+      note: 'string', presetKind: choices('compare', 'peer', 'review', 'plan-exec'), goal: 'string',
       workerIds: strings(), useWorktrees: 'boolean', authorWorkerId: 'string', reviewerWorkerId: 'string',
       plannerAgentId: 'string', executorWorkerId: 'string', requireHumanPlanApproval: 'boolean',
     }),

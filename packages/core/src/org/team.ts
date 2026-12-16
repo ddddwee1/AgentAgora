@@ -85,7 +85,7 @@ function localId(project: string, worker: string) {
 
 export function validateReviewPair(projectId: string, spec: ProjectConfig) {
   const policy = spec.collaboration;
-  if (policy?.mode !== 'cross-review') return;
+  if (!policy || policy.mode === 'direct') return;
   const author = localId(projectId, policy.author);
   const reviewer = localId(projectId, policy.reviewer);
   const names = new Set(Object.keys(spec.workers ?? {}).map(w => localId(projectId, w)));
@@ -142,8 +142,8 @@ export const teamInstructions = [
   '根据 repositories 识别 Git 边界、pnpm 工作区、依赖和构建入口。默认每个独立仓库使用自己的 rootDir。单仓多模块共用该仓库 rootDir，用 focusPaths 列出相对仓库的职责目录或文件，例如 {rootDir: ".", focusPaths: ["packages/core"]}。不要按包缩小构建范围，除非用户明确要求隔离。职责范围用于分工，不限制同库配套修改。不要为 dist 或公共文件单设 PM。',
   'pm、worker（新成员默认配置）、workers 中每位成员都使用 {adapter, model?, effort?, fallbacks?}。GPT 对应 codex-app-server，Gemini 对应 agy-acp。用户没有指定具体型号时省略 model 和 effort。不要捏造型号，不可静默替换用户指定的引擎。',
   'workers 默认增量合并。显式删除用 removeWorkers 列出短名，完整替换用 replaceWorkers=true。把临时成员列入 workers 即可转为常驻。拆分或迁移需先预览重组。',
-  '简单项目可以没有 Worker。明确要求 Worker 时按指定人数配置。要求交叉审核时，配置两位 Worker 和 collaboration，author 和 reviewer 用项目内短名称，rotateRoles 控制下一项任务是否互换。不要臆造一个多余的 main 项目。',
-  '交叉审核示例（JSON 也是有效 YAML）：{"projects":{"web":{"rootDir":"frontend","name":"前端","pm":{"adapter":"agy-acp"},"workers":{"gpt":{"adapter":"codex-app-server"},"gemini":{"adapter":"agy-acp"}},"collaboration":{"mode":"cross-review","author":"gpt","reviewer":"gemini","rotateRoles":true}}}}',
+  '简单项目可以没有 Worker。明确要求 Worker 时按指定人数配置。双模型开发互审优先配置 collaboration.mode=peer，只在要求独立审核报告时用 cross-review。配置两位 Worker，author 和 reviewer 用项目内短名称，rotateRoles 控制下一项任务是否互换。不要臆造一个多余的 main 项目。',
+  '交叉审核示例（JSON 也是有效 YAML）：{"projects":{"web":{"rootDir":"frontend","name":"前端","pm":{"adapter":"agy-acp"},"workers":{"gpt":{"adapter":"codex-app-server"},"gemini":{"adapter":"agy-acp"}},"collaboration":{"mode":"peer","author":"gpt","reviewer":"gemini","rotateRoles":true}}}}',
 ].join('\n');
 
 export class TeamConfiguration {
@@ -160,7 +160,7 @@ export class TeamConfiguration {
 
   routing() {
     return this.org.store.listProjects().map(p => ({
-      ...p, focusPaths: this.org.config.projects[p.projectId]?.focusPaths ?? [],
+      ...p, focusPaths: this.org.config.projects[p.projectId]?.focusPaths ?? [], collaboration: this.org.config.projects[p.projectId]?.collaboration,
     }));
   }
 
@@ -345,12 +345,12 @@ export class TeamConfiguration {
   launchReview(caller: AgentPrincipal, commandId: string, projectId: string, waveId: string,
     goal: string, acceptanceCriteria: string, targetDir?: string) {
     const rule = this.org.config.projects[projectId]?.collaboration;
-    if (rule?.mode !== 'cross-review') return;
+    if (!rule || rule.mode === 'direct') return;
     const key = 'review.next:' + projectId;
     const swap = rule.rotateRoles && this.org.store.getSetting<boolean>(key);
     const worker = (id: string) => projectId + '/' + localId(projectId, id);
     const result = this.org.presetService.launch(caller, commandId + ':cross-review', {
-      kind: 'review', projectId, waveId, goal, acceptanceCriteria, targetDir,
+      kind: rule.mode === 'peer' ? 'peer' : 'review', projectId, waveId, goal, acceptanceCriteria, targetDir,
       authorWorkerId: worker(swap ? rule.reviewer : rule.author),
       reviewerWorkerId: worker(swap ? rule.author : rule.reviewer),
     });

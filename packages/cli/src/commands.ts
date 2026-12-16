@@ -381,7 +381,7 @@ export async function runCli(
       return 1;
     }
 
-    if (subcommand === 'preset' || subcommand === '/compare' || subcommand === '/review' || subcommand === '/plan-exec') {
+    if (subcommand === 'preset' || subcommand === '/compare' || subcommand === '/peer' || subcommand === '/review' || subcommand === '/plan-exec') {
       const kind = subcommand === 'preset' ? String(positionals[1] ?? '').replace(/^\//, '') : subcommand.slice(1);
       const workerList = typeof flags.workers === 'string' ? flags.workers.split(',').map((s) => s.trim()).filter(Boolean) : [];
       return print(await client.runPreset({

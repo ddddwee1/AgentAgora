@@ -2,7 +2,7 @@ import { command } from '../store/command.js';
 import { required, deny, invalid } from '../support.js';
 import { randomUUID } from 'node:crypto';
 import {
-  type AgentPrincipal, type CollaborationPresetKind, formatAgentActorKey, type Task, type WaitGroup,
+  type AgentPrincipal, type Artifact, type CollaborationPresetKind, formatAgentActorKey, type Task, type WaitGroup,
   type WorktreeRecord,
 } from '@agora/protocol';
 import type { ApprovalHub } from '../approvals/approval-hub.js';
@@ -37,8 +37,7 @@ export interface ComparePresetInput extends Preset {
   readonly quorumThreshold?: number;
 }
 
-export interface ReviewPresetInput extends Preset {
-  readonly kind: 'review';
+export type ReviewPresetInput = Preset & ({ kind: 'review' } | { kind: 'peer' }) & {
   readonly authorWorkerId: string;
   readonly reviewerWorkerId: string;
   readonly targetDir?: string;
@@ -68,6 +67,52 @@ export interface CollaborationPresetResult {
 /** Build each preset with project-local tasks and the same dependency, worktree and approval rules as manual work. */
 export class CollaborationPresetService {
   constructor(private readonly services: CollaborationPresetOptions) {}
+
+  // Accepting a report certifies its delivery. Its subject has a separate outcome.
+  bindReviewResult(report: Artifact, verdict?: 'accepted' | 'rejected') {
+    const { store } = this.services;
+    const author = store.getSetting<string>('formalReview:' + report.taskId);
+    if (!author) return;
+    const candidate = store.listArtifacts(author).at(-1);
+    if (!candidate || candidate.verdict !== 'accepted' || store.getTask(author)?.status !== 'succeeded')
+      invalid('REVIEW_TARGET_CHANGED', '审核对象已变更，请重新取证');
+    if (!['accepted', 'rejected'].includes(verdict ?? '') || !report.evidence?.trim() ||
+        (verdict === 'accepted' && report.checksPassed === false))
+      invalid('REVIEW_VERDICT_REQUIRED', '正式审核需提交原交付的 verdict 和 evidence，检查失败不得通过');
+    store.setSetting('reviewResult:' + report.artifactId, { target: candidate.artifactId, verdict });
+  }
+
+  applyReviewResult(manager: AgentPrincipal, report: Artifact) {
+    const { store, waitGroupEngine } = this.services;
+    const id = store.getSetting<string>('formalReview:' + report.taskId);
+    if (!id) return false;
+    const result = store.getSetting<{target: string; verdict: 'accepted' | 'rejected'}>('reviewResult:' + report.artifactId);
+    const author = required(store.getTask(id), 'Task', id);
+    const candidate = store.listArtifacts(id).at(-1);
+    if (!result || !candidate || candidate.artifactId !== result.target || candidate.verdict !== 'accepted' ||
+        author.status !== 'succeeded') invalid('REVIEW_TARGET_CHANGED', '审核报告与当前交付版本不匹配');
+    if (result.verdict === 'accepted') return false;
+
+    const last = store.getSetting<{target: string}>('revisionFeedback:' + id);
+    const prior = last && store.getArtifact(last.target);
+    const repeated = prior && prior.versionRef === candidate.versionRef && prior.evidence === candidate.evidence &&
+      prior.kind === candidate.kind && prior.checksPassed === candidate.checksPassed;
+    store.setSetting('revisionFeedback:' + id, { target: result.target, version: candidate.versionRef, note: report.evidence });
+    store.updateTask(id, { status: 'ready', bumpRevision: true });
+    store.updateTask(report.taskId, { status: 'waiting_dependency', bumpRevision: true });
+    const originTurnId = 'review:' + report.artifactId;
+    waitGroupEngine.requestInternalDependencies(manager, originTurnId, {
+      taskId: report.taskId, originTurnId, quorum: { mode: 'all', threshold: 1 },
+      items: [{ targetTaskId: id, handlerAgentId: author.assignee }],
+    });
+    waitGroupEngine.markOriginTurnEnded(originTurnId);
+    store.appendEvent('review.rework_requested', { taskId: id, waveId: author.waveId, reportId: report.artifactId, ...result });
+    if (repeated) {
+      waitGroupEngine.pauseTask(formatAgentActorKey(manager.agentId), 'hold:' + report.artifactId, id);
+      store.setSetting('reviewHold:' + id, '相同版本与证据再次被退回，请补充方向后恢复。');
+    }
+    return true;
+  }
 
   private assertProjectMember(agentId: string, projectId: string, requiredRole?: 'pm' | 'worker'): AgentPrincipal {
     const p = this.services.store.getPrincipal(agentId);
@@ -161,16 +206,26 @@ export class CollaborationPresetService {
       }
 
       const target = input.targetDir ? { targetDir: input.targetDir } : {};
-      if (kind === 'review') {
+      if (kind === 'review' || kind === 'peer') {
         const { authorWorkerId, reviewerWorkerId } = input;
         if (authorWorkerId === reviewerWorkerId)
           invalid('INVALID_REVIEW_PRESET', '/review requires distinct authorWorkerId and reviewerWorkerId');
         this.assertProjectMember(authorWorkerId, projectId, 'worker');
         this.assertProjectMember(reviewerWorkerId, projectId, 'worker');
+        for (const id of [authorWorkerId, reviewerWorkerId]) {
+          const owner = store.getPrincipal(id)?.ownerWaveId;
+          if (owner && owner !== wave.waveId) deny('Cannot reuse a temporary Worker from a different wave');
+        }
+        if (kind === 'peer') {
+          const task = create(authorWorkerId, goal, { ...target, acceptor: reviewerWorkerId });
+          store.appendEvent('preset.launched', { ...context, taskIds: [task.taskId] });
+          return { ...context, createdTasks: [task], waitGroup: null, worktrees };
+        }
         const author = create(authorWorkerId, '[/review author] ' + goal, target);
         const reviewer = create(reviewerWorkerId, `[/review independent review] Review ${author.taskId}: ${goal}`, {
           readOnly: true, acceptanceCriteria: `Independent review of ${author.taskId} by ${reviewerWorkerId}`,
         });
+        store.setSetting('formalReview:' + reviewer.taskId, author.taskId);
         return launch([author, reviewer], reviewer, [{
           handlerAgentId: authorWorkerId, targetTaskId: author.taskId,
           summary: `Await author artifact from ${author.taskId} before independent review`,

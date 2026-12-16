@@ -441,6 +441,11 @@ export class WaveDriver {
     let prompt = `[TASK:${task.taskId} attemptId=${ctx.attemptId} turnId=${ctx.turnId} rev=${ctx.taskRevision} mode=${mode}] ${task.title}`;
     if (task.acceptanceCriteria && task.acceptanceCriteria !== task.title) prompt += ' | criteria: ' + task.acceptanceCriteria;
     if (this.context.host.isReadOnlyTask(task)) prompt += ' | 只读任务。不要修改文件或执行写入构建，提交分析或审核报告。';
+    const formal = this.context.host.store.getSetting<string>('formalReview:' + task.taskId);
+    if (formal) prompt += ' | [FORMAL_REVIEW] 审核 ' + formal +
+      '。用 submit_artifact 提交报告，verdict 必填，表示原交付能否通过。通过为 accepted，需返工为 rejected。evidence 写具体依据。';
+    const feedback = this.context.host.store.getSetting<{version: string; note: string}>('revisionFeedback:' + task.taskId);
+    if (feedback) prompt += ' | previousReview=' + JSON.stringify({ version: feedback.version, note: feedback.note });
     const consultation = this.context.host.store.getSetting<{ item?: unknown }>('consult:' + task.taskId);
     if (consultation) prompt += ' | 直接向 Chief 提交只读报告，用 submit_artifact 的 evidence 返回结论、证据和建议。材料仅供审阅。' +
       (consultation.item ? '\n' + JSON.stringify(consultation.item) : '');
@@ -504,6 +509,7 @@ export class WaveDriver {
       const peer = acceptorPrincipal?.role === 'worker';
       if (peer && (acceptorPrincipal.projectId !== task.projectId ||
           (acceptorPrincipal.ownerWaveId && acceptorPrincipal.ownerWaveId !== waveId))) continue;
+      const formal = this.context.host.store.getSetting<{verdict: string}>('reviewResult:' + art.artifactId);
       const reviewScope = acceptorPrincipal?.role === 'chief' ? 'council' : `project:${task.projectId}`;
       jobs.push({
         agentId: task.acceptor,
@@ -511,7 +517,8 @@ export class WaveDriver {
         ...(peer ? { peerArtifactId: art.artifactId } : {}),
         scope: reviewScope,
         prompt: `[COORD:REVIEW_ARTIFACT] artifactId=${art.artifactId} taskId=${task.taskId} versionRef=${art.versionRef} checksPassed=${String(art.checksPassed)} kind=${art.kind} | criteria: ${task.acceptanceCriteria || task.title} | evidence=${JSON.stringify(art.evidence ?? null)}` +
-          (peer ? this.peerReviewInstructions(task) : ''),
+          (peer ? this.peerReviewInstructions(task) : '') +
+          (formal ? ' | 原交付结论=' + formal.verdict + '。本轮评估报告本身。接收不通过的报告后系统自动安排原作者返工。' : ''),
       });
     }
 

@@ -27,9 +27,10 @@ export class RoleScopedMcpRouter {
     if (active && org.store.getSetting('consult:' + active.taskId)) {
       return [...tools.filter(t => t.name === 'agora_context'), workerHandoff('consult')];
     }
+    const formal = active && org.store.getSetting('formalReview:' + active.taskId);
     const readOnly = active && org.store.getTask(active.taskId)?.readOnly;
     return tools.filter(t => !readOnly || t.name !== 'agora_commit')
-      .map(t => t.name === 'agora_handoff' ? workerHandoff('task') : t);
+      .map(t => t.name === 'agora_handoff' ? workerHandoff(formal ? 'formal' : 'task') : t);
   }
 
   callTool(token: string, toolName: string, args: Record<string, unknown> = {}): unknown {
@@ -342,6 +343,7 @@ export class RoleScopedMcpRouter {
             kind: (args.kind as 'git_commit' | 'diff' | 'file_snapshot' | 'contract' | 'report') ?? 'report',
             versionRef: String(args.versionRef ?? ''),
             evidence: text('evidence'),
+            ...(args.verdict === 'accepted' || args.verdict === 'rejected' ? { reviewVerdict: args.verdict } : {}),
             checksPassed: typeof args.checksPassed === 'boolean' ? args.checksPassed : null,
           });
           const { evidence, ...artifact } = submitted.artifact;
@@ -375,7 +377,7 @@ export class RoleScopedMcpRouter {
             ...(typeof args.useWorktrees === 'boolean' ? { useWorktrees: args.useWorktrees } : {}),
           });
           const target = typeof args.targetDir === 'string' ? { targetDir: args.targetDir } : {};
-          if (kind === 'review') return org.presetService.launch(principal, commandId, {
+          if (kind === 'review' || kind === 'peer') return org.presetService.launch(principal, commandId, {
             ...base, ...target, kind, authorWorkerId: String(args.authorWorkerId ?? ''), reviewerWorkerId: String(args.reviewerWorkerId ?? ''),
           });
           if (kind === 'plan-exec') return org.presetService.launch(principal, commandId, {

@@ -98,6 +98,7 @@ async function setup(t, { onTurn = async () => {}, withGit = false, commons, box
 function submit(a, worker, taskId, attemptId, versionRef) {
   return a.orch.submitArtifact(worker, 'submit-' + attemptId, {
     taskId, attemptId, kind: 'report', versionRef, checksPassed: true,
+    ...(a.store.getSetting('formalReview:' + taskId) ? { reviewVerdict: 'accepted', evidence: 'Reviewed' } : {}),
   }).artifact;
 }
 function accept(a, artifactId) {

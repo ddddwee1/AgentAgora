@@ -313,5 +313,5 @@ export const WorktreeRecordSchema = z.object({
 });
 export type WorktreeRecord = z.infer<typeof WorktreeRecordSchema>;
 
-export const CollaborationPresetKindSchema = z.enum(['compare', 'review', 'plan-exec']);
+export const CollaborationPresetKindSchema = z.enum(['compare', 'peer', 'review', 'plan-exec']);
 export type CollaborationPresetKind = z.infer<typeof CollaborationPresetKindSchema>;

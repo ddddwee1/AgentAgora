@@ -36,7 +36,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   cancel <wave> | answer <input> "reply" | approve|deny <approval>
   changes [--project <id>] | commit <file>... --message "summary" [--project <id>]
   worktree list|create|merge|cleanup|operations|reconcile <intentId> --action <observe|confirm_completed|confirm_aborted> [--write-gen <n>] [--confirmed-stopped]  (--write-gen required for confirm_completed|confirm_aborted)
-  status | attach | reconcile | tui | doctor | commons | preset | /compare | /review | /plan-exec
+  status | attach | reconcile | tui | doctor | commons | preset | /compare | /peer | /review | /plan-exec
 `;
 
 type Result = { file?: string; preview?: boolean; yaml?: string; missingDeliveries?: string[]; exitCode?: number; modelRequests?: ModelHold[]; waveId?: string; answer?: string; reason?: string };

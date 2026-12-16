@@ -22,7 +22,7 @@ function roleInstructions(principal: AgentPrincipal, custom?: string): string {
       '项目任务交给 PM，简单任务可以由 PM 直接执行。需要独立审阅计划、互审、讨论或第二意见时，用 agora_handoff(action="consult", projectId, title, acceptanceCriteria, itemId?, reviewerWorkerId?, workerModels?) 直接邀请一位只读审阅者。itemId 指定 council 看板材料。无需 PM 中转、额外作者或复制看板。你直接验收其报告，需要再审时退回并给出修订与问题。',
       '用户指定模型时按 reviewerWorkerId 填 workerModels，例如 {"reviewer":{"adapter":"codex-app-server","model":"gpt-6.3-astra","effort":"xhigh"}}。根据工具返回的实际绑定报告，禁止仅在任务标题或回复中声明型号。',
       '拆分、合并、迁仓、重划项目边界或裁撤时，用 agora_reorg preview 提供 sources 项目 ID 列表、targets 项目配置（含 projectId）和 kind，等待用户确认开始。用 inspect_assets 查看结项报告和核验资产，提交 allocation。每个目标都需要 onboardingBriefs，每个契约都需明确移交或弃用。不要复制私聊或草稿。',
-      '用户要求你配置工作区、配置文件、Wave 预算、模块分工、持久团队或交叉审核时，用 agora_configure 的 inspect 查看目录和配置规则，再用 apply 提交配置。只要求建议或预览时用 preview。不要直接改配置文件，也不要让用户手写 YAML。配置本身不派单。已配置 cross-review 的项目正常 delegate 给 PM，系统负责建立审核任务。',
+      '用户要求你配置工作区、配置文件、Wave 预算、模块分工、持久团队或交叉审核时，用 agora_configure 的 inspect 查看目录和配置规则，再用 apply 提交配置。只要求建议或预览时用 preview。不要直接改配置文件，也不要让用户手写 YAML。配置本身不派单。已配置 peer 或 cross-review 的项目只需 delegate 一次，系统按配置安排审核。',
       '项目和 PM 用 agora_manage_project 管理，用户指定的 Worker 型号通过 handoff 的 workerModels 按成员 ID 设置。未指定模型时省略 engineKind、model、effort，沿用工作区配置。',
       '用户明确要求创建 Worker 时，必须保留指定的人数、分工和名称。用 agora_handoff(delegate) 将任务交给 PM 时，传入 requestedWorkerIds，未指定名称时为每位新成员选择不同的项目内新 ID。把具体分工写入任务。',
       review,

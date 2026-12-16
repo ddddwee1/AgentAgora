@@ -54,7 +54,8 @@ projects:
       handoff(agent, { action: 'delegate', waveId: /waveId=(\S+)/.exec(ctx.prompt)![1], projectId: 'p',
         title: 'change', assignee: 'p/pm', acceptanceCriteria: 'done' });
     } else if (ctx.prompt.startsWith('[TASK')) {
-      handoff(agent, { action: 'submit_artifact', kind: 'report', versionRef: 'ok', checksPassed: true });
+      handoff(agent, { action: 'submit_artifact', kind: 'report', versionRef: 'ok', checksPassed: true,
+        ...(ctx.prompt.includes('[FORMAL_REVIEW]') ? { verdict: 'accepted', evidence: 'Verified the supplied version' } : {}) });
     } else if (ctx.prompt.startsWith('[COORD:REVIEW_ARTIFACT]')) {
       handoff(agent, { action: 'review_artifact', artifactId: /artifactId=(\S+)/.exec(ctx.prompt)![1], verdict: 'accepted' });
     }
@@ -1089,4 +1090,47 @@ it('routes /consult straight to the requested model even on a cross-review proje
   expect(a.org.store.listWorktreeRecords()).toHaveLength(0);
   expect((await a.cli('consult', 'web', '审查', '--model', 'gpt-6.3-astra', '--item', 'missing')).code).toBe(1);
   expect(a.org.store.listWaves()).toHaveLength(1);
+});
+
+it('runs a configured peer pair in two turns with no PM relay and rotates on a new goal', async () => {
+  const a = await setup(true);
+  a.propose(teamPlan.replace('cross-review', 'peer'));
+  expect((await a.cli('setup', 'paired','--json')).code).toBe(0);
+  a.turns.mockClear();
+  for (const [goal, author, reviewer] of [['first', 'web/gpt', 'web/gemini'], ['second', 'web/gemini', 'web/gpt']] as const) {
+    const result = await a.cli('run', goal, '--project', 'web');
+    expect(result.code, result.err).toBe(0);
+    expect(result.data.deliveries).toHaveLength(1);
+    expect(a.turns.mock.calls.map(([ctx]) => ctx.hostSessionId)).toEqual(['test:' + author, 'test:' + reviewer]);
+    a.turns.mockClear();
+  }
+});
+
+it('returns a negative formal report to the same author and rechecks the corrected version', async () => {
+  const a = await setup(true);
+  a.propose(teamPlan);
+  expect((await a.cli('setup', 'report','--json')).code).toBe(0);
+  const sequence: string[] = [];
+  let pass = 0;
+  a.turns.mockImplementation(async ctx => {
+    const member = ctx.hostSessionId.split(':')[1]!;
+    sequence.push(member);
+    if (ctx.prompt.startsWith('[COORD:REVIEW_ARTIFACT]')) {
+      a.handoff(member, { action: 'review_artifact', verdict: 'accepted', artifactId: /artifactId=(\S+)/.exec(ctx.prompt)![1] });
+    } else if (member === 'web/gpt') {
+      pass++;
+      a.handoff(member, { action: 'submit_artifact', kind: 'diff', versionRef: 'candidate-' + pass, checksPassed: true });
+    } else {
+      const report = { action: 'submit_artifact', kind: 'report', versionRef: 'report-' + pass, checksPassed: true };
+      expect(() => a.handoff(member, { ...report, evidence: 'NO-GO' })).toThrow(/verdict/);
+      a.handoff(member, { ...report, verdict: pass === 1 ? 'rejected' : 'accepted', evidence: pass === 1 ? 'fix issue 3' : 'verified' });
+    }
+  });
+  const result = await a.cli('run', 'formal', '--project', 'web');
+  expect(result.code, result.err).toBe(0);
+  expect(sequence).toHaveLength(8);
+  expect(a.org.store.listTasks()).toHaveLength(2);
+  const authors = a.turns.mock.calls.filter(([c]) => c.hostSessionId === 'test:web/gpt');
+  expect(authors[1]?.[0].prompt).toContain('fix issue 3');
+  expect(a.turns.mock.calls.filter(([c]) => c.hostSessionId === 'test:web/gemini').at(-1)?.[0].prompt).toContain('candidate-2');
 });

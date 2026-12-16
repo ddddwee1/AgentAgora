@@ -93,7 +93,7 @@ export type ProjectWorkerConfig = z.infer<typeof ProjectWorkerConfigSchema>;
 export const CollaborationSchema = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('direct') }).strict(),
   z.object({
-    mode: z.literal('cross-review'),
+    mode: z.enum(['peer', 'cross-review']),
     author: z.string().min(1),
     reviewer: z.string().min(1),
     rotateRoles: z.boolean().default(true),

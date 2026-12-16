@@ -367,7 +367,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         ...(typeof p.useWorktrees === 'boolean' ? { useWorktrees: p.useWorktrees } : {}),
       });
       const target = typeof p.targetDir === 'string' ? { targetDir: p.targetDir } : {};
-      if (kind === 'review') return ws.presetService.launch(caller, commandId, {
+      if (kind === 'review' || kind === 'peer') return ws.presetService.launch(caller, commandId, {
         ...base, ...target, kind, authorWorkerId: String(p.authorWorkerId ?? ''), reviewerWorkerId: String(p.reviewerWorkerId ?? ''),
       });
       if (kind === 'plan-exec') return ws.presetService.launch(caller, commandId, {
