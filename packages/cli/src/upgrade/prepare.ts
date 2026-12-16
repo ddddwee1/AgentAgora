@@ -142,14 +142,11 @@ export function prepare(input: UpgradeInput, report: Report, deployment?: Deploy
         const marked = createRequire(join(root, 'remote/package.json')).resolve('marked');
         bundle.assets['marked.js'] = createHash('sha256').update(readFileSync(marked)).digest('hex');
       }
-      pnpm('typecheck');
-      report('test', '正在运行单元测试、回归测试和远程联调测试');
-      pnpm('test');
-      pnpm('test:regression');
-      run('npm', '--prefix', join(root, 'remote'), 'test');
+      report('test', '正在检查类型、构建并运行单元测试、回归测试和远程联调测试');
+      pnpm('verify');
       if (input.mode === 'remote') return { root: releaseRoot, version, verify, bundle, local: false };
       report('package', '测试通过，正在生成发布包');
-      pnpm('release:local');
+      pnpm('exec', 'node', 'scripts/release.mjs');
       archive = join(
         root,
         'dist',

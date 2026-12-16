@@ -11,6 +11,8 @@
     "build": "pnpm -r build",
     "release:local": "pnpm build && node scripts/release.mjs",
     "typecheck": "pnpm -r typecheck",
+    "verify": "node scripts/verify.mjs",
+    "verify:worker": "node scripts/verify.mjs --worker",
     "test": "pnpm build && vitest run",
     "test:remote": "pnpm build && npm --prefix remote test",
     "test:regression": "pnpm build && node --import tsx --test --test-concurrency=2 --test-timeout=25000 tests/*.mjs",

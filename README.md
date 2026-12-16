@@ -150,7 +150,20 @@ runtime:
     maxParallelBranches: 4
 ~~~
 
-前两项填正数即可限额，填 `null` 表示不限制。普通任务用 `direct`，PM 可亲自完成，交由 Chief 验收。需要不同模型独立检查时选择 `cross-review`。多份交付可以在同一轮交给同一位验收人检查，每份都有独立结论。自动合并仍需验证合并后的版本。
+前两项填正数即可限额，填 `null` 表示不限制。按需要选择协作方式。
+
+| 需求 | 推荐方式 |
+|---|---|
+| 一个人就能完成 | 使用 `direct`。PM 自己做，Chief 验收。 |
+| 只审核计划或方案 | 用 `/consult`，由 Chief 直接邀请审阅者。 |
+| 一人实现，另一人给出通过或退回的决定 | 在 `direct` 项目中，让 PM 指定两名已有 Worker 分别开发和验收，同一任务上完成返工。 |
+| 需要单独交付审计报告 | 用 `cross-review` 或 `review` 预设，PM 分别验收作者交付与审核报告。 |
+
+例如，项目中已有 `main/gemini` 和 `main/gpt` 时，可以对 Chief 说下面这段话。
+
+> 让 main 的 PM 用同一项任务安排 gemini 实现、gpt 只读验收。只需要验收结论。复查聚焦上次阻塞项和新改动，最终版本跑一次完整验证。
+
+直接互审中，PM 用 `agora_handoff(action="delegate", assignee="main/gemini", reviewerWorkerId="main/gpt", …)` 派单。验收人直接退回原作者，意见进入下一轮。若相同版本、交付类型、证据和检查结果连续两次被退回，任务自动暂停。补充方向后在任务卡中恢复，或执行 `agora task resume <taskId>`。交付变化后仍可继续迭代。自动合并仍需验证合并后的版本。
 
 在 `yolo` 下，Codex 只为内置 Agora 桥接服务设置交付和提交工具的自动授权。只读轮次仅允许自动交付。提交仍需持有该任务的目录写锁。受限环境中的 Unix 套接字测试若报 `listen EPERM`，应记录受限项并在本机复验，不能把它算作通过。发布前可用自开发模式的「升级」在独立目录跑完整测试。
 
@@ -404,12 +417,13 @@ agora upgrade status --json
 
 ### 单独测试开发版
 
+改动期间先跑相关测试，例如 `pnpm exec vitest run packages/mcp-server/src/__tests__/peer-review.test.ts`。工作区依赖已安装时，可让受限 Worker 跑 `pnpm verify:worker`。它会临时隔离测试配置，完成类型检查、构建和可移植的单元测试，并列出仍需宿主机运行的部分。输出中的 `PARTIAL` 只说明局部验证通过。
+
+最终版本在宿主机执行以下命令。完整验证共用一次构建，覆盖类型检查、全部离线单元测试、回归和 Remote。升级流程在独立目录执行同一组检查。需要真实模型调用的在线探测保持单独启用。
+
 ```sh
-pnpm typecheck
-pnpm test
-pnpm test:regression
 npm --prefix remote ci --ignore-scripts
-pnpm test:remote
+pnpm verify
 ```
 
 测试开发版时给它独立的数据目录和临时项目。这样正在管理开发的稳定版与被测试的版本各自使用自己的 Daemon 和 SQLite。
