@@ -1,8 +1,8 @@
 import type { AgentPrincipal, AgoraEvent } from '@agora/protocol';
 import { describe, expect, it, vi } from 'vitest';
 import { CodexAppServerAdapter } from '../codex/codex-adapter.js';
-import { IsolationRequirementError } from '../contract.js';
-import { createFakeSpawn } from './fake-stdio-process.js';
+import { AdapterCapabilityError, IsolationRequirementError } from '../contract.js';
+import { createFakeSpawn, threadReply } from './fake-stdio-process.js';
 
 function makePrincipal(cwd = '/tmp/proj-a'): AgentPrincipal {
   return {
@@ -22,6 +22,56 @@ function makePrincipal(cwd = '/tmp/proj-a'): AgentPrincipal {
 }
 
 describe('CodexAppServerAdapter contract tests', () => {
+  it.each([['client/8.0.0-rc.1', '8.0.0-rc.1'], ['custom build', 'unknown']])(
+    'uses the negotiated policy on start and resume for %s', async (userAgent, version) => {
+      const { spawnFn } = createFakeSpawn((conn, msg) => {
+        if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent } });
+        if (msg.method === 'thread/start' || msg.method === 'thread/resume')
+          conn.send({ id: msg.id, result: threadReply(msg, 'thread') });
+      });
+      const adapter = new CodexAppServerAdapter({ spawnFn });
+      for (const resumeNativeSessionId of [undefined, 'thread']) {
+        const opened = await adapter.openSession({
+          hostSessionId: 'future', principal: makePrincipal(), cwd: '/tmp/proj-a', permissionMode: 'plan',
+          requestedIsolationMode: 'write-sandboxed', systemPrompt: '', mcpServers: [], resumeNativeSessionId,
+        });
+        expect(opened.capabilities).toMatchObject({ engineVersion: version, verifiedWriteIsolation: 'configured' });
+        expect(opened.resumed).toBe(!!resumeNativeSessionId);
+        await adapter.closeSession('future');
+      }
+    },
+  );
+
+  it.each([
+    ['missing', undefined],
+    ['wrong policy', { type: 'dangerFullAccess' }],
+    ['unexpected network', { type: 'workspaceWrite', networkAccess: true }],
+    ['extra directory', { type: 'workspaceWrite', writableRoots: ['/outside'], networkAccess: false }],
+  ] as const)('rejects a Codex sandbox mismatch before turn/start (%s)', async (_, sandbox) => {
+    const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
+      if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'client/0.171.0' } });
+      if (msg.method === 'thread/resume') conn.send({ id: msg.id, result: { thread: { id: 'thread' }, sandbox } });
+    });
+    const adapter = new CodexAppServerAdapter({ spawnFn });
+    await expect(adapter.openSession({
+      hostSessionId: 'deny', principal: makePrincipal(), cwd: '/tmp/proj-a', permissionMode: 'ask',
+      requestedIsolationMode: 'write-sandboxed', systemPrompt: '', mcpServers: [], resumeNativeSessionId: 'thread',
+    })).rejects.toThrow(IsolationRequirementError);
+    expect(connections[0]!.received.some(m => m.method === 'turn/start')).toBe(false);
+  });
+
+  it('refuses an unexpected change to approval policy', async () => {
+    const { spawnFn } = createFakeSpawn((conn, msg) => {
+      if (msg.method === 'initialize') conn.send({ id: msg.id, result: {} });
+      if (msg.method === 'thread/start')
+        conn.send({ id: msg.id, result: { ...threadReply(msg, 'thread'), approvalPolicy: 'never' } });
+    });
+    await expect(new CodexAppServerAdapter({ spawnFn }).openSession({
+      hostSessionId: 'deny', principal: makePrincipal(), cwd: '/tmp/proj-a', permissionMode: 'ask',
+      requestedIsolationMode: 'write-sandboxed', systemPrompt: '', mcpServers: [],
+    })).rejects.toThrow(AdapterCapabilityError);
+  });
+
   it('completes handshake, maps MCP config, enforces write-sandboxed and fails closed on strict', async () => {
     const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
       if (msg.method === 'initialize') {
@@ -34,7 +84,7 @@ describe('CodexAppServerAdapter contract tests', () => {
           },
         });
       } else if (msg.method === 'thread/start') {
-        conn.send({ id: msg.id, result: { thread: { id: 'thr-1' } } });
+        conn.send({ id: msg.id, result: threadReply(msg, 'thr-1') });
       }
     });
 
@@ -77,7 +127,7 @@ describe('CodexAppServerAdapter contract tests', () => {
     expect(opened.nativeSessionId).toBe('thr-1');
     expect(opened.resumed).toBe(false);
     expect(opened.capabilities.engineVersion).toBe('0.171.0');
-    expect(opened.capabilities.verifiedWriteIsolation).toBe('enforced');
+    expect(opened.capabilities.verifiedWriteIsolation).toBe('configured');
     expect(opened.capabilities.verifiedReadIsolation).toBe('advisory');
     expect(opened.capabilities.degradationNotices.length).toBeGreaterThan(0);
 
@@ -104,7 +154,7 @@ describe('CodexAppServerAdapter contract tests', () => {
       if (msg.method === 'initialize') {
         conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
       } else if (msg.method === 'thread/start') {
-        conn.send({ id: msg.id, result: { thread: { id: 'thr-stream' } } });
+        conn.send({ id: msg.id, result: threadReply(msg, 'thr-stream') });
       } else if (msg.method === 'turn/start') {
         conn.send({ id: msg.id, result: { turn: { id: 'codex-turn-1' } } });
         conn.send({ method: 'turn/started', params: { threadId: 'thr-stream', turn: { id: 'codex-turn-1' } } });
@@ -285,7 +335,7 @@ describe('CodexAppServerAdapter contract tests', () => {
       if (msg.method === 'initialize') {
         conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
       } else if (msg.method === 'thread/start') {
-        conn.send({ id: msg.id, result: { thread: { id: 'thr-cancel' } } });
+        conn.send({ id: msg.id, result: threadReply(msg, 'thr-cancel') });
       } else if (msg.method === 'turn/start') {
         conn.send({ id: msg.id, result: { turn: { id: 'codex-turn-c' } } });
         conn.send({
@@ -335,7 +385,7 @@ describe('CodexAppServerAdapter contract tests', () => {
         conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
       } else if (msg.method === 'thread/resume') {
         const params = msg.params as Record<string, unknown>;
-        conn.send({ id: msg.id, result: { thread: { id: params.threadId } } });
+        conn.send({ id: msg.id, result: threadReply(msg, params.threadId) });
       }
     });
 
@@ -362,7 +412,7 @@ describe('CodexAppServerAdapter contract tests', () => {
       if (msg.method === 'initialize') {
         conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
       } else if (msg.method === 'thread/start') {
-        conn.send({ id: msg.id, result: { thread: { id: 'thr-mcp' } } });
+        conn.send({ id: msg.id, result: threadReply(msg, 'thr-mcp') });
       } else if (msg.method === 'turn/start') {
         conn.send({ id: msg.id, result: { turn: { id: 'codex-turn-mcp' } } });
         conn.send({
@@ -423,7 +473,7 @@ describe('CodexAppServerAdapter contract tests', () => {
       const steerCalls: unknown[] = [];
       const { spawnFn } = createFakeSpawn((conn, msg) => {
         if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
-        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'thr-preack-ok' } } });
+        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: threadReply(msg, 'thr-preack-ok') });
         else if (msg.method === 'turn/start') {
           void startAckGate.then(() => {
             conn.send({ id: msg.id, result: { turn: { id: 'codex-preack-1' } } });
@@ -494,7 +544,7 @@ describe('CodexAppServerAdapter contract tests', () => {
       const steerCalls: unknown[] = [];
       const { spawnFn } = createFakeSpawn((conn, msg) => {
         if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
-        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'thr-buf-end' } } });
+        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: threadReply(msg, 'thr-buf-end') });
         else if (msg.method === 'turn/start') {
           // Send turn/completed BEFORE turn/start ack so it buffers in bufferedInbound!
           conn.send({
@@ -547,7 +597,7 @@ describe('CodexAppServerAdapter contract tests', () => {
       });
       const { spawnFn } = createFakeSpawn((conn, msg) => {
         if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
-        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'thr-steer-rej' } } });
+        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: threadReply(msg, 'thr-steer-rej') });
         else if (msg.method === 'turn/start') {
           void startAckGate.then(() => {
             conn.send({ id: msg.id, result: { turn: { id: 'codex-rej-1' } } });
@@ -595,7 +645,7 @@ describe('CodexAppServerAdapter contract tests', () => {
       });
       const { spawnFn } = createFakeSpawn((conn, msg) => {
         if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
-        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'thr-steer-drop' } } });
+        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: threadReply(msg, 'thr-steer-drop') });
         else if (msg.method === 'turn/start') {
           void startAckGate.then(() => {
             conn.send({ id: msg.id, result: { turn: { id: 'codex-drop-1' } } });
@@ -640,7 +690,7 @@ describe('CodexAppServerAdapter contract tests', () => {
       });
       const { spawnFn } = createFakeSpawn((conn, msg) => {
         if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
-        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'thr-steer-empty' } } });
+        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: threadReply(msg, 'thr-steer-empty') });
         else if (msg.method === 'turn/start') {
           conn.send({ id: msg.id, result: { turn: { id: 'codex-empty-1' } } });
           void turnEndGate.then(() => {
@@ -687,7 +737,7 @@ describe('CodexAppServerAdapter contract tests', () => {
       });
       const { spawnFn } = createFakeSpawn((conn, msg) => {
         if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
-        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'thr-steer-wrong-turn' } } });
+        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: threadReply(msg, 'thr-steer-wrong-turn') });
         else if (msg.method === 'turn/start') {
           conn.send({ id: msg.id, result: { turn: { id: 'codex-target-turn-1' } } });
           void turnEndGate.then(() => {
@@ -746,7 +796,7 @@ describe('CodexAppServerAdapter contract tests', () => {
       const turnId = `t-${label}`;
       const { spawnFn } = createFakeSpawn((conn, msg) => {
         if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
-        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: `thr-${label}` } } });
+        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: threadReply(msg, `thr-${label}`) });
         else if (msg.method === 'turn/start') {
           conn.send({ id: msg.id, result: { turn: { id: `codex-${label}-1` } } });
           void turnEndGate.then(() => {
@@ -814,7 +864,7 @@ describe('CodexAppServerAdapter contract tests', () => {
       const nativeTurnId = `codex-${label}-1`;
       const { spawnFn } = createFakeSpawn((conn, msg) => {
         if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
-        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: thrId } } });
+        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: threadReply(msg, thrId) });
         else if (msg.method === 'turn/start') {
           conn.send({ id: msg.id, result: { turn: { id: nativeTurnId } } });
           void turnEndGate.then(() => {
@@ -865,7 +915,7 @@ describe('Codex delivery permissions', () => {
   ] as const)('maps %s on the trusted bridge (%s) without broadening other servers', async (permissionMode, autoApproveDelivery, expected) => {
     const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
       if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
-      if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'trusted-test' } } });
+      if (msg.method === 'thread/start') conn.send({ id: msg.id, result: threadReply(msg, 'trusted-test') });
     });
     const adapter = new CodexAppServerAdapter({ spawnFn });
     const cwd = '/tmp/proj-a';

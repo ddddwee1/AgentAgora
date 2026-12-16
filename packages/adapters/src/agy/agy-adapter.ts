@@ -145,11 +145,13 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
 
     const initRec = asRecord(initResult);
     const engineVersion = asNonEmptyString(asRecord(initRec?.agentInfo)?.version) ?? 'unknown';
-    const agentCaps = asRecord(initRec?.agentCapabilities);
+    if (initRec?.protocolVersion !== 1)
+      throw new AdapterCapabilityError(this.kind, 'AGY did not negotiate the requested ACP protocol.');
+    const agentCaps = asRecord(initRec.agentCapabilities);
     if (asRecord(asRecord(asRecord(agentCaps?._meta)?.antigravity)?.systemPrompt)?.append !== true) {
       throw new AdapterCapabilityError(
         this.kind,
-        `AGY ACP server (${engineVersion}) does not advertise _meta.antigravity.systemPrompt.append === true. Upgrade agy to >= 1.5.`,
+        'AGY ACP server does not advertise _meta.antigravity.systemPrompt.append === true.',
       );
     }
 
@@ -183,7 +185,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     } else {
       sessionResp = await transport.request<JsonObject>('session/new', sessionParams, { signal });
       const returnedId = asNonEmptyString(asRecord(sessionResp)?.sessionId);
-      if (!returnedId) throw new Error('ACP session/new response did not return sessionId');
+      if (!returnedId) throw new AdapterCapabilityError(this.kind, 'ACP session/new response did not return sessionId');
       nativeSessionId = returnedId;
     }
 
@@ -431,6 +433,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     const setConfig = async (configId: string, desired: string, strict: boolean) => {
       const opt = configOptions.find((o) => o.id === configId || o.category === configId);
       if (!opt) {
+        if (configId === 'mode') throw new AdapterCapabilityError(this.kind, 'AGY cannot select the requested permission mode.');
         if (strict) throw new AdapterCapabilityError(this.kind, 'Model unavailable. AGY did not advertise a model selection option');
         return;
       }
@@ -438,6 +441,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
       const values = pickStrings(opt.options, 'value');
       const matched = values.find((v) => v.toLowerCase() === desired.toLowerCase());
       if (!matched) {
+        if (configId === 'mode') throw new AdapterCapabilityError(this.kind, 'AGY lacks the requested permission mode.');
         if (strict) {
           throw new AdapterCapabilityError(
             this.kind,
@@ -448,6 +452,8 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
       }
       const response = await transport.request<JsonObject>('session/set_config_option', { sessionId, configId: String(opt.id), value: matched }, { signal });
       const reported = asRecords(asRecord(response)?.configOptions).find(o => o.id === opt.id)?.currentValue;
+      if (configId === 'mode' && reported !== undefined && reported !== matched)
+        throw new AdapterCapabilityError(this.kind, 'AGY confirmed a different permission mode.');
       if (strict && typeof reported === 'string' && reported !== matched)
         throw new AdapterCapabilityError(this.kind, 'Model unavailable. Engine confirmed a different selection');
     };
@@ -471,9 +477,13 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     const desiredMode = AGY_PERMISSION_MODES[input.permissionMode];
     const modesObj = asRecord(sessionResp.modes);
     const availableModes = pickStrings(modesObj?.availableModes, 'id');
-    if (availableModes.includes(desiredMode) && modesObj?.currentModeId !== desiredMode) {
-      await transport.request('session/set_mode', { sessionId, modeId: desiredMode }, { signal });
-    } else if (configOptions.some((o) => o.id === 'mode')) {
+    if (modesObj?.currentModeId === desiredMode) return;
+    if (availableModes.includes(desiredMode)) {
+      const response = await transport.request<JsonObject>('session/set_mode', { sessionId, modeId: desiredMode }, { signal });
+      const reported = asRecord(response)?.currentModeId;
+      if (reported !== undefined && reported !== desiredMode)
+        throw new AdapterCapabilityError(this.kind, 'AGY confirmed a different permission mode.');
+    } else if (desiredMode !== 'default' || modesObj || configOptions.some(o => o.id === 'mode' || o.category === 'mode')) {
       await setConfig('mode', desiredMode, false);
     }
   }

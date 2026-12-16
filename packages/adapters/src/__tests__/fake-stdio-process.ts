@@ -43,6 +43,15 @@ class FakeChildProcess extends EventEmitter implements SpawnedProcessLike {
   }
 }
 
+// Minimal success reply for a session with the requested sandbox and approval policy.
+export function threadReply(request: JsonObject, id: unknown) {
+  const params = request.params as JsonObject;
+  return {
+    thread: { id }, approvalPolicy: params.approvalPolicy,
+    sandbox: { type: params.sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite', writableRoots: [], networkAccess: false },
+  };
+}
+
 export function createFakeSpawn(
   onMessage: (conn: FakeServerConnection, msg: JsonObject) => void,
 ): { spawnFn: SpawnFunction; connections: FakeServerConnection[] } {

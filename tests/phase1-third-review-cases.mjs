@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { setImmediate as flush } from 'node:timers/promises'
 import { AgyAcpAdapter, CodexAppServerAdapter } from '../packages/adapters/src/index.ts'
-import { createFakeSpawn } from '../packages/adapters/src/__tests__/fake-stdio-process.ts'
+import { createFakeSpawn, threadReply } from '../packages/adapters/src/__tests__/fake-stdio-process.ts'
 
 const host = 'round-three'
 const cwd = process.cwd()
@@ -30,7 +30,7 @@ async function checkReopen(Provider, delayed) {
   const init = inbound((isAgy ? agyTrace : codexTrace).resumeAndApproval)[0].result
   const fake = createFakeSpawn((c,m) => {
     if (m.method === 'initialize') reply(c,m,init)
-    if (m.method === 'thread/start') reply(c,m,{ thread: { id: 'thread' } })
+    if (m.method === 'thread/start') reply(c,m,threadReply(m, 'thread'))
     if (m.method === 'turn/start') reply(c,m,{ turn: { id: 'n1', status: 'inProgress' } })
     if (m.method === 'session/new') reply(c,m,{ sessionId: 'session' })
     if (m.method === 'session/close') reply(c,m,{})

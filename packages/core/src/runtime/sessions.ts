@@ -3,7 +3,7 @@ import { fields } from '../support.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { AdapterCapabilityError, type AgentSessionProvider, type OpenSessionResult } from '@agora/adapters';
+import { AdapterCapabilityError, IsolationRequirementError, type AgentSessionProvider, type OpenSessionResult } from '@agora/adapters';
 import type {
   AgentPrincipal, EngineKind, ExecutionIntent, ExecutionStopEvidence, McpServerSpec, ResolvedAgoraConfig,
 } from '@agora/protocol';
@@ -520,7 +520,7 @@ export class SessionRegistry {
             resumeFallbackReason = 'adapter_opened_fresh_session';
           }
         } catch (error) {
-          if (signal?.aborted || error instanceof AdapterCapabilityError || modelFailure(error)) {
+          if (signal?.aborted || error instanceof AdapterCapabilityError || error instanceof IsolationRequirementError || modelFailure(error)) {
             throw error;
           }
           resumeFallbackReason = error instanceof Error ? error.message : String(error);

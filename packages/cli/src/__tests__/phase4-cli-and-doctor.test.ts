@@ -7,7 +7,7 @@ import { AgoraOrchestrator, CommonsCoordinator } from '@agora/core';
 import { AgoraDaemonServer } from '@agora/daemon';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
 import { parseAgoraConfig, type AgentPrincipal } from '@agora/protocol';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runCli, runDoctor } from '../index.js';
 
 const GIT_ENV: NodeJS.ProcessEnv = {
@@ -57,6 +57,23 @@ describe('Phase 4 CLI (`doctor`, `commons sync/tools`, `worktree`, `preset`) & `
 
   afterEach(() => {
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('treats both CLI versions as diagnostics and leaves capability negotiation to session startup', async () => {
+    for (const name of ['agy', 'codex']) {
+      writeFileSync(join(tempDir, name), '#!/bin/sh\necho "test 47.0.999"\n', {mode: 0o700});
+    }
+    vi.stubEnv('PATH', tempDir + ':' + process.env.PATH);
+    try {
+      const { checks } = await runDoctor({ commonsDir: join(tempDir, 'commons') });
+      const engines = checks.filter(c => c.name.startsWith('engine.'));
+      expect(engines).toHaveLength(2);
+      for (const engine of engines) {
+        expect(engine.metadata).toMatchObject({ detected: '47.0.999', isolationCheck: 'session' });
+        expect(engine.status).toBe(process.platform === 'darwin' ? 'ok' : 'error');
+        expect(engine.metadata).not.toHaveProperty('exactVerified');
+      }
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it('runs `agora doctor`, `agora commons sync/tools/enable/revoke`, `agora /compare`, `agora worktree`, and MCP `agora_tool` end-to-end', async () => {

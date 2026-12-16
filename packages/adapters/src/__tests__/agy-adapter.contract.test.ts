@@ -35,6 +35,40 @@ const VALID_AGY_INIT = {
 };
 
 describe('AgyAcpAdapter contract tests', () => {
+  it.each(['8.1.0-preview', undefined])('opens and resumes a compatible AGY session with version %s', async version => {
+    const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
+      const send = (result: object) => conn.send({ jsonrpc: '2.0', id: msg.id, result });
+      if (msg.method === 'initialize') send({ ...VALID_AGY_INIT, agentInfo: { version } });
+      if (msg.method === 'session/new' || msg.method === 'session/resume')
+        send({sessionId: 'session', modes: { currentModeId: 'plan' }});
+      if (msg.method === 'session/close') send({});
+    });
+    const adapter = new AgyAcpAdapter({spawnFn});
+    for (const resumeNativeSessionId of [undefined, 'session']) {
+      const opened = await adapter.openSession({
+        hostSessionId: 'future', principal: makePrincipal(), cwd: '/tmp/proj-b', permissionMode: 'plan',
+        requestedIsolationMode: 'write-sandboxed', systemPrompt: '', mcpServers: [], resumeNativeSessionId,
+      });
+      expect(opened.capabilities).toMatchObject({ engineVersion: version ?? 'unknown', verifiedWriteIsolation: 'configured' });
+      expect(opened.resumed).toBe(!!resumeNativeSessionId);
+      expect(connections.at(-1)!.args).toContain('--sandbox');
+      await adapter.closeSession('future');
+    }
+  });
+
+  it.each([1, 2])('refuses a missing plan mode or an incompatible ACP protocol (%i)', async protocolVersion => {
+    const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
+      if (msg.method === 'initialize') conn.send({ id: msg.id, result: { ...VALID_AGY_INIT, protocolVersion } });
+      if (msg.method === 'session/new') conn.send({ id: msg.id, result: { sessionId: 's', modes: { currentModeId: 'auto' } } });
+    });
+    await expect(new AgyAcpAdapter({spawnFn}).openSession({
+      hostSessionId: 'deny', principal: makePrincipal(), cwd: '/tmp/proj-b', permissionMode: 'plan',
+      requestedIsolationMode: 'write-sandboxed', systemPrompt: '', mcpServers: [],
+    })).rejects.toThrow(AdapterCapabilityError);
+    expect(connections[0]!.received.some(m => m.method === 'session/prompt')).toBe(false);
+    expect(connections[0]!.received.some(m => m.method === 'session/new')).toBe(protocolVersion === 1);
+  });
+
   it('fails fast when AGY ACP server does not advertise _meta.antigravity.systemPrompt.append === true', async () => {
     const { spawnFn } = createFakeSpawn((conn, msg) => {
       if (msg.method === 'initialize') {
@@ -137,7 +171,7 @@ describe('AgyAcpAdapter contract tests', () => {
 
     expect(opened.nativeSessionId).toBe('acp-sess-1');
     expect(opened.capabilities.engineVersion).toBe('1.5.30');
-    expect(opened.capabilities.verifiedWriteIsolation).toBe('enforced');
+    expect(opened.capabilities.verifiedWriteIsolation).toBe('configured');
     expect(opened.capabilities.verifiedReadIsolation).toBe('advisory');
 
     const conn = connections[1]!;

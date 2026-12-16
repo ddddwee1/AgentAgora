@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { VERIFIED_ISOLATION_MATRIX } from '@agora/adapters';
+import { supportsNativeSandbox } from '@agora/adapters';
 import { CommonsCoordinator } from '@agora/core';
 import { AgoraDaemonClient } from '@agora/daemon';
 import type { IsolationMode } from '@agora/protocol';
@@ -46,7 +46,7 @@ function probeBinaryVersion(bin: string, args: readonly string[] = ['--version']
 }
 
 /**
- * `agora doctor` — Environment, Isolation Matrix, L2 Commons & Daemon Diagnostics (Rev 2.3 §3.4, §6.2, §9.1).
+ * `agora doctor` — Environment, native sandboxes, L2 Commons & Daemon Diagnostics (Rev 2.3 §3.4, §6.2, §9.1).
  */
 export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorReport> {
   const checks: DoctorCheckItem[] = [];
@@ -70,22 +70,17 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     for (const { bin, kind, label } of engines) {
       const name = 'engine.' + kind;
       const detected = probeBinaryVersion(bin);
-      const verifiedVersions = [...(VERIFIED_ISOLATION_MATRIX[kind][platform] ?? [])];
-      const versions = verifiedVersions.join(', ') || 'none';
       if (!detected) {
-        check(name, 'warn', `${label} CLI ("${bin}") not found on PATH (verified on ${platform}: ${versions})`,
-          { detected: null, verifiedVersions });
+        check(name, 'warn', `${label} CLI ("${bin}") not found on PATH`, { detected: null });
         continue;
       }
-      const exactVerified = verifiedVersions.includes(detected);
+      const supported = supportsNativeSandbox(platform);
       const strict = requestedIsolationMode === 'strict';
-      const detail = strict
-        ? `strict mode requires OS-enforced read isolation, currently verified as advisory on ${platform}`
-        : exactVerified ? 'write-sandboxed verified (write=enforced, read=advisory — explicit notice per Rev 2.3 §3.4)'
-          : `当前版本在 ${platform} 上未验证，无法启动会话。已验证版本 ${versions}。请更新 Agora 或选择已验证的引擎。`;
-      check(name, strict ? 'error' : exactVerified ? 'ok' : 'warn', `${label}@${detected}: ${detail}`, {
-        detected, exactVerified, verifiedWriteIsolation: exactVerified ? 'enforced' : 'unknown',
-        verifiedReadIsolation: strict || exactVerified ? 'advisory' : 'unknown',
+      const detail = !supported ? `当前平台 ${platform} 尚不支持原生隔离`
+        : strict ? '严格模式需要操作系统级读取隔离，当前引擎仅支持建议级读取隔离'
+        : '已安装。每次新建和恢复会话时检查协议能力和沙箱配置。';
+      check(name, strict || !supported ? 'error' : 'ok', `${label}@${detected} · ${detail}`, {
+        detected, supported, isolationCheck: 'session', verifiedReadIsolation: supported ? 'advisory' : 'unknown',
       });
     }
   }

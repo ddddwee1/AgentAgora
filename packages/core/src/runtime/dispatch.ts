@@ -101,14 +101,9 @@ export function sessionStartFailure(error: unknown): string | undefined {
   const engine = error.engineKind === 'agy-acp' ? 'AGY' : error.engineKind === 'codex-app-server' ? 'Codex' : '引擎';
   const start = '本机已收到请求，本轮未发送给模型。';
   if (error instanceof IsolationRequirementError) {
-    const v = error.unverifiedVersion;
-    if (v) {
-      const version = /^\d+(?:\.\d+){1,3}$/.test(v) && v.length <= 32 ? ' ' + v : '';
-      return start + engine + version + ' 的写入隔离尚未验证，会话未启动。请运行 agora doctor，更新 Agora 或选择已验证的引擎后重试。';
-    }
     return start + engine + ' 未满足工作区文件隔离要求，会话未启动。请运行 agora doctor 核对。';
   }
-  return start + engine + ' 不支持所需的会话能力。请运行 agora doctor 检查引擎版本。';
+  return start + engine + ' 未能确认所需的协议或权限模式，会话未启动。请检查引擎配置。';
 }
 
 function isTransientSqliteBusyError(error: unknown): boolean {

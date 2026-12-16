@@ -37,7 +37,7 @@ export const EffectiveSessionCapabilitiesSchema = z.object({
   engineKind: EngineKindSchema,
   ...nonempty('engineVersion', 'platform'),
   requestedIsolationMode: IsolationModeSchema,
-  verifiedWriteIsolation: z.enum(['enforced', 'unknown', 'unavailable']),
+  verifiedWriteIsolation: z.enum(['configured', 'enforced', 'unknown', 'unavailable']),
   verifiedReadIsolation: z.enum(['enforced', 'advisory', 'unknown']),
   steer: z.boolean(),
   interactiveApproval: z.boolean(),

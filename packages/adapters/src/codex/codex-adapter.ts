@@ -1,5 +1,5 @@
 import { cliModelCatalog } from '../model-catalog.js';
-import { resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import type {
   AgoraEvent,
   ApprovalDecision,
@@ -10,6 +10,8 @@ import type {
 } from '@agora/protocol';
 import {
   AdapterRpcError,
+  AdapterCapabilityError,
+  IsolationRequirementError,
   type ApprovalDeliveryResult,
   type CancelTurnResult,
   type OpenSessionInput,
@@ -239,12 +241,26 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
       throw new Error(`Model unavailable. Requested ${input.model}, engine returned ${threadResp.model}`);
     }
     const returnedId = asNonEmptyString(asRecord(asRecord(threadResp)?.thread)?.id);
-    if (!returnedId) throw new Error(`Codex ${threadMethod} response did not return thread.id`);
+    if (!returnedId) throw new AdapterCapabilityError(this.kind, `Codex ${threadMethod} response did not return thread.id`);
 
     const writableRoots =
       input.principal.fileScope.writableRoots.length > 0
         ? input.principal.fileScope.writableRoots.map((r) => resolve(r))
         : [cwd];
+    const allowNetwork = input.permissionMode !== 'plan' && input.requestedIsolationMode !== 'strict' &&
+      (input.workspaceTrust === 'trusted' || input.workspaceTrust === 'autonomous');
+    // Check the effective policy on both start and resume before sending any user input.
+    const policy = asRecord(threadResp.sandbox);
+    const expected = sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite';
+    const extraRoots = policy?.writableRoots ?? [];
+    if (policy?.type !== expected || (!allowNetwork && policy.networkAccess !== false) ||
+        !Array.isArray(extraRoots) || extraRoots.some(root =>
+          expected === 'readOnly' || typeof root !== 'string' || !isAbsolute(root) || !writableRoots.includes(resolve(root)))) {
+      throw new IsolationRequirementError(this.kind, input.requestedIsolationMode,
+        'Codex did not confirm the requested file sandbox and network scope.');
+    }
+    if (threadResp.approvalPolicy !== undefined && threadResp.approvalPolicy !== approvalPolicy)
+      throw new AdapterCapabilityError(this.kind, 'Codex did not confirm the requested approval policy.');
 
     return {
       resumed: Boolean(input.resumeNativeSessionId && returnedId === input.resumeNativeSessionId),
@@ -252,8 +268,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
         nativeSessionId: returnedId,
         capabilities,
         permissionMode: input.permissionMode,
-        allowNetwork: input.permissionMode !== 'plan' && input.requestedIsolationMode !== 'strict' &&
-          (input.workspaceTrust === 'trusted' || input.workspaceTrust === 'autonomous'),
+        allowNetwork,
         ...(typeof threadResp.model === 'string' ? { confirmedModel: threadResp.model } : {}),
         writableRoots,
         ...(input.effort ? { effort: input.effort } : {}),

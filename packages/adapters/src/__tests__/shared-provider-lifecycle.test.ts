@@ -5,7 +5,7 @@ import { CodexAppServerAdapter } from '../codex/codex-adapter.js';
 import { type AgentSessionProvider, IsolationRequirementError, SessionCloseTimeoutError } from '../contract.js';
 import { evaluateIsolationCapabilities, resolveVerifiedIsolation } from '../isolation.js';
 import { ScriptedMockAdapter } from '../testing/scripted-mock-adapter.js';
-import { createFakeSpawn } from './fake-stdio-process.js';
+import { createFakeSpawn, threadReply } from './fake-stdio-process.js';
 
 async function collectEvents(iter: AsyncIterable<AgoraEvent>): Promise<AgoraEvent[]> {
   const out: AgoraEvent[] = [];
@@ -49,7 +49,7 @@ function makeProviderHarnesses(): ProviderHarness[] {
           if (msg.method === 'initialize') {
             conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
           } else if (msg.method === 'thread/start') {
-            conn.send({ id: msg.id, result: { thread: { id: 'th-shared' } } });
+            conn.send({ id: msg.id, result: threadReply(msg, 'th-shared') });
           } else if (msg.method === 'turn/start') {
             conn.send({ id: msg.id, result: { turn: { id: 'nt-1', status: 'inProgress' } } });
             release = () => {
@@ -234,7 +234,7 @@ describe('Phase 1 review contract edge cases', () => {
     let codexTerminalSawExited = false;
     const codexFake = createFakeSpawn((conn, msg) => {
       if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agora/0.171.0' } });
-      if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'th-close' } } });
+      if (msg.method === 'thread/start') conn.send({ id: msg.id, result: threadReply(msg, 'th-close') });
       if (msg.method === 'turn/start') conn.send({ id: msg.id, result: { turn: { id: 'nt-close', status: 'inProgress' } } });
     });
     const codex = new CodexAppServerAdapter({
@@ -323,7 +323,7 @@ describe('Phase 1 review contract edge cases', () => {
   it('flags executionOutcomeUnknown and blocks session reuse when Codex turn/start times out after send', async () => {
     const { spawnFn } = createFakeSpawn((conn, msg) => {
       if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agora/0.171.0' } });
-      if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'th-to' } } });
+      if (msg.method === 'thread/start') conn.send({ id: msg.id, result: threadReply(msg, 'th-to') });
       // Deliberately never respond to turn/start
     });
     const codex = new CodexAppServerAdapter({ spawnFn, requestTimeoutMs: 40 });
@@ -515,125 +515,36 @@ describe('Phase 1 review contract edge cases', () => {
     await agy.closeSession('u-resumed');
   });
 
-  it('accepts only verified macOS AGY handshakes with sandbox and isolated settings', () => {
+  it.each(['agy-acp', 'codex-app-server'] as const)('checks the sandbox independently of the %s version', engineKind => {
+    const cwd = '/opt/proj-a';
     const input = {
-      engineKind: 'agy-acp', engineVersion: '1.5.32', platform: 'darwin',
-      cwd: '/opt/proj-a', fileScope: makePrincipal('/opt/proj-a').fileScope,
+      engineKind, platform: 'darwin', engineVersion: 'unknown', cwd, fileScope: makePrincipal(cwd).fileScope,
       requestedIsolationMode: 'write-sandboxed', sandboxRequested: true, settingsProfileIsolated: true,
       steer: true, interactiveApproval: true,
     } as const;
-    for (const engineVersion of ['1.5.30', '1.5.31', '1.5.32']) {
+    for (const engineVersion of ['0.1.0', '1.5.9999', '12.0.0-preview.3', 'nightly', 'unknown']) {
       expect(evaluateIsolationCapabilities({ ...input, engineVersion })).toMatchObject({
-        verifiedWriteIsolation: 'enforced', verifiedReadIsolation: 'advisory',
+        engineVersion, verifiedWriteIsolation: 'configured', verifiedReadIsolation: 'advisory',
       });
     }
-    expect(() => evaluateIsolationCapabilities({ ...input, engineVersion: '1.5.9999' })).toThrow(/agora doctor/);
+    expect(resolveVerifiedIsolation({ ...input, platform: 'win32' }).verifiedWriteIsolation).toBe('unknown');
     expect(() => evaluateIsolationCapabilities({ ...input, platform: 'linux' })).toThrow(IsolationRequirementError);
     expect(() => evaluateIsolationCapabilities({ ...input, sandboxRequested: false })).toThrow(IsolationRequirementError);
-    expect(() => evaluateIsolationCapabilities({ ...input, settingsProfileIsolated: false })).toThrow(IsolationRequirementError);
+    expect(() => evaluateIsolationCapabilities({ ...input, verifiedWriteIsolation: 'unknown' })).toThrow(IsolationRequirementError);
     expect(() => evaluateIsolationCapabilities({ ...input, requestedIsolationMode: 'strict' })).toThrow(IsolationRequirementError);
-  });
-
-  it('refuses unverified (platform, version, unisolated-settings) combinations with unknown isolation state', () => {
-    const unknownPlatform = resolveVerifiedIsolation({
-      engineKind: 'codex-app-server',
-      engineVersion: '0.171.0',
-      platform: 'win32',
-      cwd: '/opt/proj-a',
-      fileScope: makePrincipal('/opt/proj-a').fileScope,
-      sandboxRequested: true,
-    });
-    expect(unknownPlatform.verifiedWriteIsolation).toBe('unknown');
-
-    expect(() =>
-      evaluateIsolationCapabilities({
-        engineKind: 'codex-app-server',
-        engineVersion: '0.171.0',
-        platform: 'win32',
-        cwd: '/opt/proj-a',
-        requestedIsolationMode: 'write-sandboxed',
-        fileScope: makePrincipal('/opt/proj-a').fileScope,
-        sandboxRequested: true,
-        steer: true,
-        interactiveApproval: true,
-      }),
-    ).toThrow(IsolationRequirementError);
-
-    expect(() =>
-      evaluateIsolationCapabilities({
-        engineKind: 'agy-acp',
-        engineVersion: '1.5.30',
-        platform: 'darwin',
-        cwd: '/opt/proj-a',
-        requestedIsolationMode: 'write-sandboxed',
-        fileScope: makePrincipal('/opt/proj-a').fileScope,
-        sandboxRequested: true,
-        settingsProfileIsolated: false,
-        steer: true,
-        interactiveApproval: true,
-      }),
-    ).toThrow(IsolationRequirementError);
-
-    // Verified darwin Codex inside /tmp records explicit $TMPDIR degradation notice
-    const tmpCaps = evaluateIsolationCapabilities({
-      engineKind: 'codex-app-server',
-      engineVersion: '0.171.0',
-      platform: 'darwin',
-      cwd: '/tmp/proj-a',
-      requestedIsolationMode: 'write-sandboxed',
-      fileScope: makePrincipal('/tmp/proj-a').fileScope,
-      sandboxRequested: true,
-      steer: true,
-      interactiveApproval: true,
-    });
-    expect(tmpCaps.degradationNotices.some((n) => n.includes('$TMPDIR'))).toBe(true);
-
-    // Untested newer version on the SAME platform must resolve to unknown (no minimum-version floor)
-    expect(
-      resolveVerifiedIsolation({
-        engineKind: 'codex-app-server',
-        engineVersion: '0.999.0',
-        platform: 'darwin',
-        cwd: '/opt/proj-a',
-        fileScope: makePrincipal('/opt/proj-a').fileScope,
-        sandboxRequested: true,
-      }).verifiedWriteIsolation,
-    ).toBe('unknown');
-
-    expect(() =>
-      evaluateIsolationCapabilities({
-        engineKind: 'agy-acp',
-        engineVersion: '1.99.0',
-        platform: 'darwin',
-        cwd: '/opt/proj-a',
-        requestedIsolationMode: 'write-sandboxed',
-        fileScope: makePrincipal('/opt/proj-a').fileScope,
-        sandboxRequested: true,
-        settingsProfileIsolated: true,
-        steer: true,
-        interactiveApproval: true,
-      }),
-    ).toThrow(IsolationRequirementError);
-
-    // Unverified older AGY server version (1.5.21 was CLI-only; server reported 1.5.30) must be unknown
-    expect(
-      resolveVerifiedIsolation({
-        engineKind: 'agy-acp',
-        engineVersion: '1.5.21',
-        platform: 'darwin',
-        cwd: '/opt/proj-a',
-        fileScope: makePrincipal('/opt/proj-a').fileScope,
-        sandboxRequested: true,
-        settingsProfileIsolated: true,
-      }).verifiedWriteIsolation,
-    ).toBe('unknown');
+    if (engineKind === 'agy-acp') {
+      expect(() => evaluateIsolationCapabilities({ ...input, settingsProfileIsolated: false })).toThrow(IsolationRequirementError);
+    } else {
+      const tmpCaps = evaluateIsolationCapabilities({ ...input, cwd: '/tmp/proj-a', fileScope: makePrincipal('/tmp/proj-a').fileScope });
+      expect(tmpCaps.degradationNotices.some(n => n.includes('$TMPDIR'))).toBe(true);
+    }
   });
 
   it('computes exact Codex multi-step, duplicate-snapshot, cancelled, and resumed-missing-baseline turnUsage', async () => {
     let turnNum = 0;
     const { spawnFn } = createFakeSpawn((conn, msg) => {
       if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agora/0.171.0' } });
-      if (msg.method === 'thread/resume') conn.send({ id: msg.id, result: { thread: { id: 'th-usage' } } });
+      if (msg.method === 'thread/resume') conn.send({ id: msg.id, result: threadReply(msg, 'th-usage') });
       if (msg.method === 'turn/start') {
         turnNum++;
         const tid = `nt-${turnNum}`;
@@ -811,7 +722,7 @@ describe('Phase 1 review contract edge cases', () => {
     let spawnCount = 0;
     const fake = createFakeSpawn((conn, msg) => {
       if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agora/0.171.0' } });
-      if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'th-z' } } });
+      if (msg.method === 'thread/start') conn.send({ id: msg.id, result: threadReply(msg, 'th-z') });
       if (msg.method === 'turn/start') conn.send({ id: msg.id, result: { turn: { id: 'nt-z', status: 'inProgress' } } });
     });
 

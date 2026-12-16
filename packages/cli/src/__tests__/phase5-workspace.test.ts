@@ -1184,21 +1184,22 @@ it('runs the configured peer pair with no PM, including after reload', async () 
   expect(a.turns.mock.calls.slice(-2).map(([c]) => c.hostSessionId)).toEqual(['test:web/gemini', 'test:chief']);
 });
 
-it('explains a rejected AGY handshake to a trusted Chief and persists the reason without starting a turn', async () => {
+it('explains a missing AGY sandbox to a trusted Chief and persists the reason without starting a turn', async () => {
   const a = await setup(true);
   expect((await a.cli('trust', 'trusted')).code).toBe(0);
   a.open.mockImplementationOnce(async input => {
     evaluateIsolationCapabilities({
-      engineKind: 'agy-acp', engineVersion: '1.5.9999', platform: 'darwin',
+      engineKind: 'agy-acp', engineVersion: '1.5.9999', platform: 'darwin', sandboxRequested: false, settingsProfileIsolated: true,
       cwd: input.cwd, fileScope: input.principal.fileScope, requestedIsolationMode: 'write-sandboxed',
       steer: true, interactiveApproval: true,
     });
-    throw new Error('Expected unknown version to be rejected');
+    throw new Error('Expected disabled sandbox to be rejected');
   });
   const result = await a.cli('auto', 'test startup', '--json');
   expect(result.code, result.err).toBe(1);
   const {startupError} = result.data.deliveries[0];
-  expect(startupError).toContain('AGY 1.5.9999');
+  expect(startupError).toContain('AGY');
+  expect(startupError).toContain('隔离');
   expect(startupError).toContain('未发送给模型');
   expect(startupError).toContain('agora doctor');
   expect(commandReceipt(['auto'], result.out)).toContain(startupError);

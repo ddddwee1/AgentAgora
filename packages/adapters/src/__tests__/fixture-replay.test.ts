@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { AgyAcpAdapter } from '../agy/agy-adapter.js';
 import { CodexAppServerAdapter } from '../codex/codex-adapter.js';
 import type { JsonObject } from '../json-rpc-stdio.js';
-import { createFakeSpawn } from './fake-stdio-process.js';
+import { createFakeSpawn, threadReply } from './fake-stdio-process.js';
 
 const FIXTURES_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../../fixtures');
 
@@ -157,7 +157,7 @@ describe('Recorded fixture replay & process crash contract tests', () => {
       if (msg.method === 'initialize') {
         conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
       } else if (msg.method === 'thread/start') {
-        conn.send({ id: msg.id, result: { thread: { id: 'thr-crash' } } });
+        conn.send({ id: msg.id, result: threadReply(msg, 'thr-crash') });
       } else if (msg.method === 'turn/start') {
         conn.send({ id: msg.id, result: { turn: { id: 'turn-crash' } } });
         conn.sendStderr('panic: simulated OOM\n');

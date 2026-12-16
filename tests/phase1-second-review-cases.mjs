@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { setImmediate as flush } from 'node:timers/promises'
 import { CodexAppServerAdapter, AgyAcpAdapter } from '../packages/adapters/src/index.ts'
-import { createFakeSpawn } from '../packages/adapters/src/__tests__/fake-stdio-process.ts'
+import { createFakeSpawn, threadReply } from '../packages/adapters/src/__tests__/fake-stdio-process.ts'
 import { ScriptedMockAdapter } from '../packages/adapters/src/testing/index.ts'
 
 const cwd = process.cwd()
@@ -127,7 +127,7 @@ test('19 AGY 新会话的累计量包含引擎已报告的取消轮用量', asyn
 test('20 Codex 绑定前的业务提问也应排在 turn.started 之后', async t => {
   const { spawnFn, connections } = createFakeSpawn((c, msg) => {
     if (msg.method === 'initialize') respond(c,msg,{ userAgent: 'review/0.171.0' })
-    if (msg.method === 'thread/start') respond(c,msg,{ thread: { id: 'th' } })
+    if (msg.method === 'thread/start') respond(c,msg,threadReply(msg, 'th'))
   })
   const a = new CodexAppServerAdapter({ spawnFn })
   await a.openSession(input)
@@ -156,7 +156,7 @@ for (const [id, Provider] of [['21', CodexAppServerAdapter], ['22', AgyAcpAdapte
           ? agyReplay.find(e => e.result?.agentInfo).result
           : { userAgent: 'review/0.171.0' })
       }
-      if (msg.method === 'thread/start') respond(c, msg, { thread: { id: 'th' } })
+      if (msg.method === 'thread/start') respond(c, msg, threadReply(msg, 'th'))
       if (msg.method === 'session/new') respond(c, msg, { sessionId: 's' })
       if (msg.method === 'session/close') respond(c, msg, {})
     })

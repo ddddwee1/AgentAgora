@@ -100,7 +100,7 @@ describe('steering', () => {
 
         const spawnFn = createFakeCodexSpawn((conn, msg) => {
           if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
-          else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'thr-p02' } } });
+          else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'thr-p02' }, sandbox: { type: 'workspaceWrite', networkAccess: false } } });
           else if (msg.method === 'turn/start') {
             turnNum++;
             const inputArr = (msg.params as { input?: Array<{ text?: string }> })?.input ?? [];
@@ -238,7 +238,7 @@ describe('steering', () => {
             if (!line.trim()) return;
             const msg = JSON.parse(line) as JsonObject;
             if (msg.method === 'initialize') send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
-            else if (msg.method === 'thread/start') send({ id: msg.id, result: { thread: { id: 'thr-p02' } } });
+            else if (msg.method === 'thread/start') send({ id: msg.id, result: { thread: { id: 'thr-p02' }, sandbox: { type: 'workspaceWrite', networkAccess: false } } });
             else if (msg.method === 'turn/start') {
               send({ id: msg.id, result: { turn: { id: 'codex-real-turn-1' } } });
               send({ method: 'turn/started', params: { threadId: 'thr-p02', turn: { id: 'codex-real-turn-1' } } });
@@ -365,7 +365,7 @@ describe('steering', () => {
             if (!line.trim()) return;
             const msg = JSON.parse(line) as JsonObject;
             if (msg.method === 'initialize') send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
-            else if (msg.method === 'thread/start') send({ id: msg.id, result: { thread: { id: 'thr-r5' } } });
+            else if (msg.method === 'thread/start') send({ id: msg.id, result: { thread: { id: 'thr-r5' }, sandbox: { type: 'workspaceWrite', networkAccess: false } } });
             else if (msg.method === 'turn/start') {
               send({ id: msg.id, result: { turn: { id: 'turn-r5-1' } } });
               send({ method: 'turn/started', params: { threadId: 'thr-r5', turn: { id: 'turn-r5-1' } } });

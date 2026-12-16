@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { setImmediate as flush } from 'node:timers/promises'
 import { readFileSync } from 'node:fs'
 import { CodexAppServerAdapter, AgyAcpAdapter, selectAcpPermissionOption } from '../packages/adapters/src/index.ts'
-import { createFakeSpawn } from '../packages/adapters/src/__tests__/fake-stdio-process.ts'
+import { createFakeSpawn, threadReply } from '../packages/adapters/src/__tests__/fake-stdio-process.ts'
 import { ScriptedMockAdapter } from '../packages/adapters/src/testing/index.ts'
 
 const cwd = process.cwd()
@@ -31,7 +31,7 @@ const run = (a, id, signal) => Array.fromAsync(a.startTurn(host, turn(id), signa
 async function makeCodex(t, onStart) {
   const { spawnFn, connections } = createFakeSpawn((c, msg) => {
     if (msg.method === 'initialize') reply(c, msg, { userAgent: 'agora/0.171.0' })
-    if (msg.method === 'thread/start') reply(c, msg, { thread: { id: 'th' } })
+    if (msg.method === 'thread/start') reply(c, msg, threadReply(msg, 'th'))
     if (msg.method === 'turn/start') onStart?.(c, msg)
     if (msg.method === 'turn/interrupt' || msg.method === 'turn/steer') reply(c, msg, {})
   })
