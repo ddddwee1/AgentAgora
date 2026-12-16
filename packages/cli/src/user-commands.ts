@@ -34,7 +34,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   project add <project> <path> | project pause|resume|archive <project>
   worker add|pause|resume|retire|promote <project> <agent> [--persist-runtime-model | --pin-runtime-model]
   message <agent> "instruction" | inbox list|reconcile <msgId> <agent> --action <confirm|requeue> [--generation <n>]
-  task pause|resume|retry|cancel <task>
+  task report|pause|resume|retry|cancel <task>
   cancel <wave> | answer <input> "reply" | approve|deny <approval>
   changes [--project <id>] | commit <file>... --message "summary" [--project <id>]
   worktree list|create|merge|cleanup|operations|reconcile <intentId> --action <observe|confirm_completed|confirm_aborted> [--write-gen <n>] [--confirmed-stopped]  (--write-gen required for confirm_completed|confirm_aborted)
@@ -165,7 +165,7 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
           : {}),
       });
     case 'task':
-      if (!action || !['pause', 'resume', 'retry', 'cancel'].includes(action) || !id) throw new Error('task pause|resume|retry|cancel <id>');
+      if (!action || !['report', 'pause', 'resume', 'retry', 'cancel'].includes(action) || !id) throw new Error('task report|pause|resume|retry|cancel <id>');
       return output('task.' + (action === 'resume' ? 'unpause' : action), { taskId: id });
     case 'cancel': return output('wave.cancel', { waveId: action });
     case 'message': return output('workspace.message', { agentId: action, text: args.slice(2).join(' ') });

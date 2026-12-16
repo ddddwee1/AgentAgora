@@ -90,6 +90,14 @@ export class JsonRpcStdioTransport {
       if (trimmed) this.handleInboundLine(trimmed);
     });
 
+    // A pipe can fail asynchronously even after write() returned successfully.
+    this.child.stdin.on('error', error => {
+      if (this.closed) return;
+      this.closed = true;
+      this.rejectAllPending(new Error('Engine input pipe closed: ' + error.message));
+      // Only an actual child exit confirms that remote execution has stopped.
+      void this.close();
+    });
     this.child.on('error', (error) => {
       this.rejectAllPending(new Error(`Transport process error (${options.command}): ${error.message}`));
     });
@@ -237,9 +245,13 @@ export class JsonRpcStdioTransport {
       if (!this.exited) ignore(() => this.child.kill('SIGKILL'));
     }, CLOSE_GRACE_MS);
 
+    let timeout: NodeJS.Timeout | undefined;
     try {
-      await Promise.race([this.exitPromise, new Promise<void>((r) => setTimeout(r, CLOSE_GRACE_MS + 500))]);
+      await Promise.race([this.exitPromise, new Promise<void>(resolve => {
+        timeout = setTimeout(resolve, CLOSE_GRACE_MS + 500);
+      })]);
     } finally {
+      clearTimeout(timeout);
       clearTimeout(graceTimer);
       if (this.exited) this.readline.close();
     }

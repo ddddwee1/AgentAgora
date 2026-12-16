@@ -9,6 +9,7 @@ export type { WorktreeReconcileAction };
 import { type Clock, SystemClock } from '../clock.js';
 import { assertSafeRelativePath, computeFileMapDigest } from '../commons/tool-snapshot.js';
 import { EntityNotFoundError, IdempotencyConflictError, PolicyForbiddenError } from '../errors.js';
+import { openWorktreePhases } from '../store/schema.js';
 import type { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 import type { PolicyGate } from '../policy/policy-gate.js';
 import type {
@@ -35,12 +36,7 @@ export class WorktreeSimulatedCrashError extends Error {
   }
 }
 
-export const UNSETTLED_WORKTREE_OPERATION_PHASES: ReadonlySet<WorktreeOperationPhase> = new Set([
-  'prepared_intent',
-  'executing',
-  'verifying',
-  'unknown',
-]);
+export const UNSETTLED_WORKTREE_OPERATION_PHASES: ReadonlySet<WorktreeOperationPhase> = new Set(openWorktreePhases);
 
 export function isWorktreeOperationUnsettled(phase: WorktreeOperationPhase): boolean {
   return UNSETTLED_WORKTREE_OPERATION_PHASES.has(phase);
@@ -51,9 +47,7 @@ export function findUnsettledWorktreeOperationForTask(
   store: WorkspaceStateStore,
   task: Pick<StoredTask, 'taskId' | 'waveId' | 'targetDir'>,
 ): WorktreeOperationIntentRecord | null {
-  const unsettledOps = store
-    .listWorktreeOperationIntents()
-    .filter((op) => isWorktreeOperationUnsettled(op.phase));
+  const unsettledOps = store.listUnsettledWorktreeOperations();
   if (unsettledOps.length === 0) return null;
   const taskWorktrees = store.listWorktreeRecords({ taskId: task.taskId }).filter((w) => w.status !== 'removed');
   const taskWorktreeIds = new Set(taskWorktrees.map((w) => w.worktreeId));
@@ -173,8 +167,7 @@ export class WorktreeManager {
     readonly targetDir?: string;
   }): WorktreeOperationIntentRecord | null {
     const normalizedTarget = filter.targetDir ? resolve(filter.targetDir) : undefined;
-    for (const op of this.store.listWorktreeOperationIntents()) {
-      if (!isWorktreeOperationUnsettled(op.phase)) continue;
+    for (const op of this.store.listUnsettledWorktreeOperations()) {
       if (filter.worktreeId && op.worktreeId === filter.worktreeId) return op;
       if (filter.taskId && op.taskId === filter.taskId) return op;
       if (normalizedTarget) {
@@ -201,8 +194,7 @@ export class WorktreeManager {
   recoverOperationsOnBoot(): string[] {
     return this.store.transaction(() => {
       const recovered: string[] = [];
-      for (const op of this.store.listWorktreeOperationIntents()) {
-        if (!isWorktreeOperationUnsettled(op.phase)) continue;
+      for (const op of this.store.listUnsettledWorktreeOperations()) {
         this.lockManager.markReconciliationProtected(op.targetDir, op.writeGeneration);
         if (op.sourceTargetDir && op.sourceWriteGeneration !== null) {
           this.lockManager.markReconciliationProtected(op.sourceTargetDir, op.sourceWriteGeneration);

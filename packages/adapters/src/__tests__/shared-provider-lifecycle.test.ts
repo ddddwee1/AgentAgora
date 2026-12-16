@@ -1,5 +1,5 @@
 import type { AgentPrincipal, AgoraEvent } from '@agora/protocol';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AgyAcpAdapter } from '../agy/agy-adapter.js';
 import { CodexAppServerAdapter } from '../codex/codex-adapter.js';
 import { type AgentSessionProvider, IsolationRequirementError, SessionCloseTimeoutError } from '../contract.js';
@@ -767,4 +767,32 @@ describe('Phase 1 review contract edge cases', () => {
     expect(spawnCount).toBe(2);
     await codex.closeSession('stuck-host');
   }, 10_000);
+});
+
+it('handles an async stdin failure and clears shutdown timers after confirmed process exit', async () => {
+  const { JsonRpcStdioTransport } = await import('../json-rpc-stdio.js');
+  const { Writable } = await import('node:stream');
+  const fake = createFakeSpawn(() => {});
+  const transport = new JsonRpcStdioTransport({
+    command: 'fake', args: [], cwd: process.cwd(),
+    spawnFn: (...args) => {
+      const child = fake.spawnFn(...args);
+      // A real subprocess exposes a writable pipe. The fake normally uses a duplex
+      // stream whose read end has its own readline error forwarding.
+      return Object.assign(child, {stdin: new Writable({
+        write(_data, _encoding, callback) {
+          queueMicrotask(() => callback(Object.assign(new Error('pipe failed'), {code:'EPIPE'})));
+        },
+      })});
+    },
+  });
+  vi.useFakeTimers({toFake: ['setTimeout','clearTimeout']});
+  try {
+    const pending = transport.request('initialize', {});
+    await expect(pending).rejects.toThrow('input pipe closed');
+    await transport.waitForExit();
+    await expect(transport.request('session/new', {})).rejects.toThrow('closed');
+    expect(transport.exitConfirmed).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
 });

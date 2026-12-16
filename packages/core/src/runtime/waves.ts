@@ -44,6 +44,7 @@ export interface WaveHost {
   sweepTimeouts(): Promise<unknown>;
   dispatchCoordinationTurn(agentId: string, input: {
     peerArtifactId?: string;
+    reviewArtifactIds?: readonly string[];
     waveId?: string;
     prompt: string;
     scope?: string;
@@ -190,13 +191,27 @@ export class WaveDriver {
     const isSettleableSummary = (s: WaveRunSummary) =>
       ['succeeded', 'partial_success', 'failed', 'cancelled', 'awaiting_human', 'paused'].includes(s.status);
 
-    const track = (promise: Promise<void>) => {
-      inFlight.add(promise);
-      void promise.finally(() => {
+    // Watch each execution once. Racing all promises after every short turn
+    // retains one callback per finished sibling on a still-running long task.
+    const watched = new WeakSet<Promise<void>>();
+    let wake: (() => void) | undefined;
+    const waitForCompletion = () => new Promise<void>(resolve => { wake = resolve; });
+    const watch = (promise: Promise<void>) => {
+      if (watched.has(promise)) return;
+      watched.add(promise);
+      const done = () => {
         inFlight.delete(promise);
+        const resume = wake;
+        wake = undefined;
+        resume?.();
         this.context.notifyWaveWakeups();
+      };
+      void promise.then(done, err => {
+        fatalDispatchError ??= err instanceof Error ? err : new Error(String(err));
+        done();
       });
     };
+    const track = (promise: Promise<void>) => { inFlight.add(promise); watch(promise); };
 
     const dispatchError = (err: unknown, job?: string) => {
       if (!job && err instanceof SimulatedCrashError) throw err;
@@ -317,19 +332,24 @@ export class WaveDriver {
 
         // A reviewer can decide several ready artifacts in one turn. Mark only
         // the primary item as dispatched so unanswered siblings remain eligible.
-        const related = !job.peerArtifactId && job.fingerprint.startsWith('review:') ? coordJobs.filter(other =>
-          other.agentId === job.agentId && other !== job && other.fingerprint.startsWith('review:') &&
-          other.scope === job.scope &&
-          !processedCoordFingerprints.has(other.fingerprint)).slice(0, 3) : [];
-        const prompt = related.length ? [job.prompt, ...related.map(other => other.prompt),
-          '以上交付物已就绪。逐项独立评估，在本轮按各自 artifactId 分别调用 review_artifact。'].join('\n\n') : job.prompt;
+        const related = job.reviewId && !job.peerArtifactId ? coordJobs.filter(other =>
+          other.agentId === job.agentId && other !== job && other.reviewId &&
+          other.scope === job.scope && !processedCoordFingerprints.has(other.fingerprint)).slice(0, 3) : [];
+        const batch = [job, ...related];
+        const prompt = batch.map(item => item.prompt);
+        if (related.length) prompt.push('以上交付物已就绪。逐项独立评估，在本轮按各自 artifactId 分别调用 review_artifact。');
+        // Count the actual serialized evidence. Keep single-item peer reviews self-contained.
+        for (let i = batch.length - 1; i >= 0 && prompt.join('\n\n').length > 8192; i--) {
+          if (batch[i]!.referencePrompt) prompt[i] = batch[i]!.referencePrompt!;
+        }
         processedCoordFingerprints.add(job.fingerprint);
         activeCoordAgents.add(job.agentId);
         dispatchedThisTick++;
         track(
           this.context.host.dispatchCoordinationTurn(job.agentId, {
             waveId,
-            prompt,
+            prompt: prompt.join('\n\n'),
+            reviewArtifactIds: job.reviewId ? batch.map(j => j.reviewId!) : undefined,
             scope: job.scope,
             peerArtifactId: job.peerArtifactId,
             ...(options.signal ? { signal: options.signal } : {}),
@@ -341,7 +361,7 @@ export class WaveDriver {
       }
 
       if (inFlight.size) {
-        await Promise.race(inFlight);
+        await waitForCompletion();
         if (!fatalDispatchError) continue;
         if (inFlight.size) await Promise.allSettled(inFlight);
       }
@@ -350,7 +370,8 @@ export class WaveDriver {
       // If there are live executions started outside this runWave loop, wait for them to finish before evaluating!
       const externalInFlight = this.context.getLiveExecutionPromisesForWave(waveId);
       if (externalInFlight.length > 0) {
-        await Promise.race(externalInFlight);
+        externalInFlight.forEach(watch);
+        await waitForCompletion();
         continue;
       }
 
@@ -447,7 +468,7 @@ export class WaveDriver {
     }
     if (this.context.host.store.getSetting('local.checks') && !this.context.host.isReadOnlyTask(task))
       prompt += ' | 根目录检查优先用 agora_check，同一干净版本可复用。';
-    if (this.context.host.isReadOnlyTask(task)) prompt += ' | 只读任务。不要修改文件或执行写入构建，提交分析或审核报告。';
+    if (this.context.host.isReadOnlyTask(task)) prompt += ' | 只读任务。不要修改文件或执行写入构建。避免依赖临时文件的脚本，明确区分静态分析、实测和受限未测项。';
     const formal = this.context.host.store.getSetting<string>('formalReview:' + task.taskId);
     if (formal) prompt += ' | [FORMAL_REVIEW] 审核 ' + formal +
       '。用 submit_artifact 提交报告，verdict 必填，表示原交付能否通过。通过为 accepted，需返工为 rejected。evidence 写具体依据。';
@@ -463,7 +484,7 @@ export class WaveDriver {
     }
     prompt += this.context.host.parallel.instructions(task);
     const prior = this.context.host.store.listArtifacts(task.taskId).at(-1);
-    if (prior?.verdict === 'rejected') {
+    if (prior?.verdict === 'rejected' && (!feedback || prior.versionRef !== feedback.version || prior.verdictNote !== feedback.note)) {
       prompt += ' | previousReview=' + JSON.stringify({ version: prior.versionRef, note: prior.verdictNote });
     }
     if (this.context.host.store.getPrincipal(task.assignee)?.role === 'pm') {
@@ -475,6 +496,9 @@ export class WaveDriver {
     if (mode === 'resume') {
       const results = acceptedDependencyResults(this.context.host.store, task, ctx.resumedGroups);
       if (results.length) prompt += ' | acceptedResults=' + JSON.stringify(results);
+      if (results.length && this.context.host.store.getSetting('chiefTask:' + task.taskId)) {
+        prompt += ' | 汇总时优先回答用户原问题。合并重复意见，标明实际做过的检查、尚未验证的事项和仍有争议的决定。不要逐份转述，详细交付可在任务页查看。';
+      }
       if (results.some(r => 'evidenceRef' in r)) {
         prompt += ' | 长报告按需用 agora_context({evidenceRef}) 读取。';
       }
@@ -506,7 +530,7 @@ export class WaveDriver {
     waveTasks: ReturnType<WorkspaceStateStore['listTasks']>,
     waveTaskIds: Set<string>,
   ) {
-    const jobs: Array<{ agentId: string; fingerprint: string; prompt: string; scope: string; peerArtifactId?: string }> = [];
+    const jobs: Array<{ agentId: string; fingerprint: string; prompt: string; scope: string; peerArtifactId?: string; reviewId?: string; referencePrompt?: string }> = [];
 
     // A. Pending artifact reviews in this wave using the SAME unified final-acceptance eligibility predicate!
     const byId = new Map(waveTasks.map(t => [t.taskId, t]));
@@ -524,14 +548,18 @@ export class WaveDriver {
           (acceptorPrincipal.ownerWaveId && acceptorPrincipal.ownerWaveId !== waveId))) continue;
       const formal = this.context.host.store.getSetting<{verdict: string}>('reviewResult:' + art.artifactId);
       const reviewScope = acceptorPrincipal?.role === 'chief' ? 'council' : `project:${task.projectId}`;
+      const header = `[COORD:REVIEW_ARTIFACT] artifactId=${art.artifactId} taskId=${task.taskId} versionRef=${art.versionRef} checksPassed=${String(art.checksPassed)} kind=${art.kind}`;
+      const suffix = formal ? ' | 原交付结论=' + formal.verdict + '。本轮评估报告本身。接收不通过的报告后系统自动安排原作者返工。' : '';
       jobs.push({
         agentId: task.acceptor,
+        reviewId: art.artifactId,
         fingerprint: `review:${art.artifactId}`,
         ...(peer ? { peerArtifactId: art.artifactId } : {}),
         scope: reviewScope,
-        prompt: `[COORD:REVIEW_ARTIFACT] artifactId=${art.artifactId} taskId=${task.taskId} versionRef=${art.versionRef} checksPassed=${String(art.checksPassed)} kind=${art.kind} | criteria: ${task.acceptanceCriteria || task.title} | evidence=${JSON.stringify(art.evidence ?? null)}` +
-          (peer ? this.peerReviewInstructions(task) : '') +
-          (formal ? ' | 原交付结论=' + formal.verdict + '。本轮评估报告本身。接收不通过的报告后系统自动安排原作者返工。' : ''),
+        prompt: header + ` | criteria: ${task.acceptanceCriteria || task.title} | evidence=${JSON.stringify(art.evidence ?? null)}` +
+          (peer ? this.peerReviewInstructions(task) : '') + suffix,
+        referencePrompt: peer ? undefined : header + ' | 验收前用 agora_context ' +
+          JSON.stringify({evidenceRef: art.artifactId}) + ' 读取完整要求和证据。' + suffix,
       });
     }
 

@@ -77,14 +77,24 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
   const historyCursorByAgent = new Map<string, number>();
   let closed = false;
   const refreshTimers = new Map<string, NodeJS.Timeout>();
+  const reading = new Set<string>();
+  const changed = new Set<string>();
   function schedule<T>(key: string, read: () => Promise<T>, apply: (result: T) => void) {
     if (closed || refreshTimers.has(key)) return;
-    const timer = setTimeout(() => {
+    if (reading.has(key)) { changed.add(key); return; }
+    const timer = setTimeout(async () => {
       refreshTimers.delete(key);
-      if (!closed) void read().then(result => {
+      if (closed) return;
+      reading.add(key);
+      try {
+        const result = await read();
         if (!closed) apply(result);
-      }).catch(() => {});
-    }, 10);
+      } catch { /* a later event can retry */ }
+      finally {
+        reading.delete(key);
+        if (changed.delete(key)) schedule(key, read, apply);
+      }
+    }, key === 'snapshot' ? 40 : 10);
     refreshTimers.set(key, timer.unref());
   }
   const scheduleStatusRefresh = () => schedule('status', () => client.getStatus(options.workspaceId),

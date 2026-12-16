@@ -1244,6 +1244,8 @@ it('uses an ordinary reply for single-turn delivery and never fabricates a passi
   expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
   const root = a.org.store.getSetting('root');
   expect(a.open.mock.calls[0]![0].principal.fileScope.writableRoots).toEqual([root]);
+  expect(a.open.mock.calls[0]![0].systemPrompt).toContain('区分方案获认可、已实施、已验证');
+  expect(commandReceipt(['run'], out.out, 'chief')).toBe('');
   const analysis = await a.cli('run','inspect one detail','--read-only');
   expect(analysis.code, analysis.err).toBe(0);
   expect(a.open.mock.calls.at(-1)![0].permissionMode).toBe('plan');
@@ -1304,6 +1306,17 @@ it('registers two questions as one wait, resumes once, and never wakes a recipie
   expect(calls).toHaveLength(4);
   expect(calls.filter(id => id === 'p/pm')).toHaveLength(2);
   expect(a.org.store.listWaitGroups()).toHaveLength(1);
+  const receipt = commandReceipt(['run'], out.out, 'p/pm');
+  expect(receipt).toContain('已汇总 2 份协作结果');
+  expect(receipt).not.toContain('result-p/helper');
+  const detail = out.data.deliveries.find((d: {assignee: string}) => d.assignee === 'p/helper');
+  expect(detail.parentTaskId).toBeTruthy();
+  expect(commandReceipt(['run','--json'], out.out)).toContain('result-p/helper');
+  const report = await a.cli('task', 'report', detail.taskId);
+  expect(report.code, report.err).toBe(0);
+  expect(commandReceipt(['task','report',detail.taskId], report.out)).toContain('result-p/helper');
+  expect((await a.cli('task','report','missing')).code).toBe(1);
+  expect(a.turns).toHaveBeenCalledTimes(4);
 });
 
 it('routes @member to a real worker, reports counters per engine and keeps an explicit read-only boundary', async () => {
@@ -1393,4 +1406,57 @@ it('uses disjoint real directories for two writers without preparing any worktre
   expect(paths).toContainEqual([join(root,'extra')]);
   expect(store.listWorktreeRecords()).toHaveLength(0);
   expect(store.listDirectoryLocks()).toHaveLength(0);
+});
+
+it('binds bulk review access to the scheduled items and the live review credential', async () => {
+  const a = await setup(true);
+  const {store} = a.org;
+  const auth = new AgentTokenAuthority('test-review-authority', p => a.org.activeReview(p.agentId)?.session);
+  const router = new RoleScopedMcpRouter(a.org, auth);
+  const principal = store.getPrincipal('chief')!;
+  const regular = auth.issue(principal);
+  const {waveId} = store.createWave({goal:'review',budget:a.org.config.runtime.waveBudget});
+  const evidence = 'report "line"\n'.repeat(490);
+  const ids = Array.from({length:5}, (_,i) => {
+    const t = store.createTask({waveId, projectId:'main', status:'awaiting_review', title:'report',
+      assignee:'main/pm', acceptor:'chief', acceptanceCriteria:'validate report ' + i});
+    const att = store.createAttempt({taskId:t.taskId, taskRevision:1, executorAgentId:'main/pm', turnId:'source-' + i});
+    store.updateAttemptStatus(att.attemptId, 'succeeded');
+    return store.createArtifact({taskId:t.taskId, attemptId:att.attemptId, kind:'report',
+      versionRef:'version-'+i, evidence, checksPassed:true}).artifactId;
+  });
+  let previous = '';
+  const errors: unknown[] = [];
+  a.turns.mockImplementation(async ctx => {
+    try {
+      expect(ctx.prompt.length).toBeLessThanOrEqual(8192);
+      const token = auth.issue(principal);
+      expect(() => router.listToolsForToken(regular)).toThrow();
+      if (previous) expect(() => router.listToolsForToken(previous)).toThrow();
+      previous = token;
+      const tools = router.listToolsForToken(token).map(t => t.name);
+      expect(tools.sort()).toEqual(['agora_context','agora_handoff']);
+      const call = (name:string, input:Record<string,unknown>) => router.callTool(token,name,input);
+      expect(() => call('agora_manage_project',{action:'list'})).toThrow();
+      expect(() => call('agora_more',{name:'agora_manage_project'})).toThrow();
+      expect(() => call('agora_context',{})).toThrow();
+      const batch = a.org.activeReview('chief')!.artifactIds;
+      const outside = ids.find(id => !batch.includes(id))!;
+      const read = (id:string) => call('agora_context',{evidenceRef:id});
+      const approve = (artifactId:string) => call('agora_handoff',{action:'review_artifact',artifactId,verdict:'accepted'});
+      expect(() => read(outside)).toThrow();
+      expect(() => approve(outside)).toThrow();
+      for (const id of batch) {
+        expect(ctx.prompt).toContain(id);
+        expect(read(id)).toMatchObject({artifactId:id,evidence});
+        approve(id);
+        expect(() => read(id)).toThrow();
+      }
+    } catch (e) { errors.push(e); throw e; }
+  });
+  const result = await a.cli('run','--wave',waveId);
+  expect(errors).toEqual([]);
+  expect(result.code, result.err + result.out.slice(0,250)).toBe(0);
+  expect(a.turns).toHaveBeenCalledTimes(2);
+  expect(() => router.listToolsForToken(previous)).toThrow();
 });

@@ -254,6 +254,15 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       return ws.waitForWaveCancellation(waveId).then(summary => ({ replayed: res.replayed, summary }));
     }
 
+    case 'task.report': {
+      const id = String(p.taskId);
+      const task = store.getTask(id);
+      if (!task) throw new EntityNotFoundError('Task', id);
+      const latest = store.listArtifacts(id).at(-1);
+      if (!latest) throw new Error('此任务尚无交付');
+      return {report: {taskId: id, assignee: task.assignee, version: latest.versionRef, verdict: latest.verdict,
+        evidence: latest.evidence, review: latest.verdictNote}};
+    }
     case 'task.retry': {
       const taskId = String(p.taskId);
       const receipt = store.executeIdempotentCommand({

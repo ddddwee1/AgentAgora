@@ -337,9 +337,10 @@ if (process.argv[2] === '--tui') {
     if (count > 1) {
       const goingDown = navStep % 2 === 0 ? state.focusedIndex < count - 1 : state.focusedIndex === 0;
       const targetIdx = goingDown ? Math.min(count - 1, state.focusedIndex + 1) : Math.max(0, state.focusedIndex - 1);
-      if (targetIdx !== state.focusedIndex) {
+      if (targetIdx !== state.focusedIndex && pendingKeyStart === null) {
         pendingKeyStart = performance.now();
-        pendingKeyTargetAgent = state.orgNodes[targetIdx].agentId;
+        const target = state.orgNodes[targetIdx];
+        pendingKeyTargetAgent = target.role === 'chief' && target.agentId === 'chief' ? 'Chief' : target.agentId;
         stdin.write(goingDown ? 'j' : 'k');
       }
     }
@@ -364,6 +365,7 @@ if (process.argv[2] === '--tui') {
   process.send?.({
     type: 'tui-done',
     keySamples: keyLatencies.length,
+    unfinishedKey: pendingKeyStart !== null,
     keyP50Ms: percentile(keyLatencies, 50),
     keyP95Ms: percentile(keyLatencies, 95),
     keyMaxMs: percentile(keyLatencies, 100),
@@ -468,6 +470,8 @@ async function runScenario(label, streams, durationSec) {
 
     // Start real Ink TUI child process
     const tuiChild = fork(__filename, ['--tui', socketPath, String(durationSec)], {
+      // This child has a synthetic interactive TTY, even when the runner does not.
+      env: { ...process.env, TERM: 'xterm-256color' },
       stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
     });
     await new Promise((resolve, reject) => {
@@ -557,7 +561,7 @@ async function runScenario(label, streams, durationSec) {
 
     const combinedRssDeltaMb = Number((tuiReport.rssDeltaMb + daemonReport.rssDeltaMb).toFixed(2));
     const passed =
-      tuiReport.keySamples > 0 &&
+      tuiReport.keySamples > 0 && !tuiReport.unfinishedKey &&
       tuiReport.keyP95Ms <= 80 &&
       tuiReport.approvalSamples === daemonReport.totalApprovalsSent &&
       tuiReport.approvalP95Ms <= 150 &&

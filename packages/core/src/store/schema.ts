@@ -1,3 +1,9 @@
+import type { WorktreeOperationPhase } from './records.js';
+
+// Keep the scheduler query and its partial index identical, including uncertain operations.
+export const openWorktreePhases = ['prepared_intent', 'executing', 'verifying', 'unknown'] as const satisfies readonly WorktreeOperationPhase[];
+export const openWorktreePredicate = "phase IN ('" + openWorktreePhases.join("','") + "')";
+
 // One definition drives DDL, field projection and the SQLite codecs. Column order
 // matches existing files. Only declared columns are visible through the store.
 const text = 'TEXT NOT NULL', integer = 'INTEGER NOT NULL';
@@ -206,6 +212,8 @@ export const indexes = `
   CREATE INDEX IF NOT EXISTS idx_wait_groups_task ON wait_groups(workspace_id, task_id, status);
   CREATE INDEX IF NOT EXISTS idx_resume_status_task ON resume_intents(workspace_id, status, task_id, task_revision);
   CREATE INDEX IF NOT EXISTS idx_deps_wg ON dependencies(workspace_id, wait_group_id);
+  CREATE INDEX IF NOT EXISTS idx_wt_ops_open ON worktree_operation_intents(workspace_id, created_at) WHERE ${openWorktreePredicate};
+  CREATE INDEX IF NOT EXISTS idx_worktrees_task ON worktrees(workspace_id, task_id, status);
   CREATE INDEX IF NOT EXISTS idx_wt_op_intents_wt ON worktree_operation_intents(workspace_id, worktree_id, phase);
   CREATE INDEX IF NOT EXISTS idx_wt_op_intents_idem ON worktree_operation_intents(workspace_id, actor_key, command_id, phase);
   CREATE INDEX IF NOT EXISTS idx_inbox_recipient_status ON inbox_deliveries(workspace_id, recipient_agent_id, status);

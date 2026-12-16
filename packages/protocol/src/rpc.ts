@@ -237,7 +237,7 @@ export const DaemonRpcRequestSchema = z
       ...methods('delivery', 'changes', 'commit'),
       ...methods('workspace', 'status', 'snapshot', 'events_page', 'attach'),
       ...methods('wave', 'run', 'summary', 'cancel'),
-      ...methods('task', 'retry', 'pause', 'unpause', 'cancel'),
+      ...methods('task', 'report', 'retry', 'pause', 'unpause', 'cancel'),
       'approval.decide',
       'user_input.answer',
       'reconcile.execute',

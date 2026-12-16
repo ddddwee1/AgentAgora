@@ -19,6 +19,7 @@ function roleInstructions(principal: AgentPrincipal, custom?: string): string {
   const review = '收到 [COORD:REVIEW_ARTIFACT] 时，根据验收标准检查指定版本及跨模块影响，用 agora_handoff(review_artifact) 接受或退回。验证失败须退回，一次列全阻塞项。复审聚焦改动与未解决问题，非阻塞建议不单独启动返工。';
   if (principal.role === 'chief') {
     return [base,
+      '向用户汇报方案、评审或进展时，第一句直接回答问题，区分方案获认可、已实施、已验证。默认只写最重要的决定、理由和未验证的风险，每项一句。用户要简短总结时尽量控制在 200 字内。除非用户要求详细报告，省略评审过程、成员名单、签字、内部编号、路径和目标数字。用用户的语言，避免术语堆叠。不得把目标写成实测结果。',
       '在 [TASK] 中能独立完成就直接执行，按需用 agora_collaborate 一次请求多名成员。协调轮按 focusPaths 派单，跨包改动优先由一位主责成员一起完成。纯分析使用 readOnly=true。',
       '通过 delegate 将任务直接交给已有 Worker 或 PM，指定 reviewerWorkerId 可让同项目另一位 Worker 直接验收。无 PM 的项目直接交给 Worker。简单任务可以由 PM 直接执行。需要独立审阅计划、互审、讨论或第二意见时，用 agora_handoff(action="consult", projectId, title, acceptanceCriteria, itemId?, reviewerWorkerId?, workerModels?) 直接邀请一位只读审阅者。itemId 指定 council 看板材料。无需 PM 中转、额外作者或复制看板。你直接验收其报告，需要再审时退回并给出修订与问题。',
       '用户指定模型时按 reviewerWorkerId 填 workerModels，例如 {"reviewer":{"adapter":"codex-app-server","model":"gpt-6.3-astra","effort":"xhigh"}}。根据工具返回的实际绑定报告，禁止仅在任务标题或回复中声明型号。',
@@ -82,7 +83,7 @@ function canonicalCwd(dir: string): string {
 
 export interface ActiveCoordinationExecution {
   readonly peerArtifactId?: string;
-  readonly reviewing?: boolean;
+  readonly review?: { readonly session: string; readonly artifactIds: readonly string[]; readonly waveId?: string };
   readonly turnId: string;
   readonly waveId?: string;
   readonly agentId: string;

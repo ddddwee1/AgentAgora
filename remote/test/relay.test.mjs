@@ -107,12 +107,17 @@ test('authenticated viewers follow only shared sessions, including after a relay
         orgNodes: [{ agentId: 'chief' }, { agentId: 'web/pm' }],
         lastSeq: 1,
         pendingApprovals: [],
+        tasks: [{taskId: 'local-task', status: 'succeeded'}],
       }),
       remoteLines: () => [workspaceId],
     };
     const host = new RemoteSession(
       store,
       { request: async (method, params) => {
+        if (method === 'task.report') {
+          assert.deepEqual(params, {workspaceId, taskId:'local-task'});
+          return {report:{taskId:params.taskId,evidence:'report-' + workspaceId}};
+        }
         if (method === 'remote.receipt') return journal.remoteReceipt('user:remote', params);
         assert.equal(method, 'model.catalog');
         assert.deepEqual(params, { workspaceId, adapter: 'codex-app-server', refresh: true });
@@ -152,6 +157,12 @@ test('authenticated viewers follow only shared sessions, including after a relay
   send('action', first, { id: 'catalog', catalog: 'codex-app-server', refresh: true, workspaceId: 'other' });
   const list = await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'catalog'));
   assert.equal(list.body.catalog.models[0].id, 'demo-model');
+  send('history', first, {id:'report', reportTaskId:'local-task', workspaceId:'two'});
+  const report = await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'report'));
+  assert.equal(report.body.report.evidence, 'report-one');
+  send('history', first, {id:'gone', reportTaskId:'missing'});
+  assert.equal((await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'gone'))).body.ok, false);
+  assert.equal(actions.length, 1);
   send('action', first, { id: 'unknown', catalog: 'unsupported' });
   assert.equal((await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'unknown'))).body.ok, false);
   send('action', first, { id: 'local-only', args: ['upgrade'] });

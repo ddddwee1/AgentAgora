@@ -23,7 +23,7 @@ export interface WorkspaceStateStore extends
 export class WorkspaceStateStore extends SqlStore {
   /** Captures a consistent point-in-time snapshot (`snapshotSeq = N`) for `agora attach` catch-up. */
   buildSnapshot(scheduler: PoolStatusSnapshot, residentAgentIds: readonly string[] = []): WorkspaceSnapshot {
-    return this.transaction(() => {
+    return this.readSnapshot(() => {
       const snapshotSeq = this.getLatestWorkspaceSeq();
       const outputRows = this.db.prepare(
         "SELECT workspace_seq, event_type, payload_json, created_at FROM events " +

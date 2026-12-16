@@ -129,7 +129,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   }, [progress]);
   const upgradeNotice = progress && progress.id !== dismissed ? progress : undefined;
   const remoteStatus = useSyncExternalStore(remote?.subscribe ?? (() => () => {}), remote?.snapshot ?? (() => 'off' as const));
-  const automatic = useSyncExternalStore(remote?.subscribe ?? (() => () => {}), remote?.automatic ?? (() => false));
+  const deployment = useSyncExternalStore(remote?.subscribe ?? (() => () => {}), remote?.settingsSnapshot ?? (() => undefined));
+  const automatic = deployment?.automatic;
   const sharing = ['online', 'connecting', 'retrying'].includes(remoteStatus);
   const [picker, setPicker] = useState<PickerTarget>();
   const [panel, setPanel] = useState<Panel>('chat');
@@ -175,14 +176,14 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     '分享范围  ' + state.workspaceId,
     !sharing && (remoteStatus === 'unpaired' || remoteStatus === 'refused') ? '请检查本机 remote.key 配对文件和服务地址。' :
       '网页登录后可查看对话、操作任务、改模型并审批。仅向可信用户分享。',
-    ...(remote.canUpgrade && remote.settings().enabled ? [
-      '完整升级将推送至 ' + remote.settings().destination,
+    ...(remote.canUpgrade && deployment?.enabled ? [
+      '完整升级将推送至 ' + deployment.destination,
       '交付后自动完整升级 · ' + (automatic ? '开' : '关') + '  /upgrade auto on|off',
     ] : []),
     ...(state.retired?.length ? ['已归档或暂停成员  ' + state.retired.length + ' · ' + state.retired.slice(-4).join('、')] : []),
     '退出 TUI 即断开。按 R 确认，Esc 返回。',
   ] : task ? [
-    task.title, '执行人  ' + task.assignee + ' · ' + taskLabels[task.status],
+    '执行人  ' + task.assignee + ' · ' + taskLabels[task.status],
     ...(task.status === 'running' && state.activity?.[task.assignee] ? [
       state.activity[task.assignee]!.phase + ' · 上次进展 ' + Math.max(0, Math.floor((now - state.activity[task.assignee]!.at) / 1000)) + ' 秒前'] : []),
     ...(task.progress ? [task.progress.turns + ' 轮 · 累计执行 ' + Math.round(task.progress.elapsedMs / 1000) + ' 秒',
@@ -197,8 +198,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       preparing: '准备依赖', writing: '独立副本', approved: '待合并', verifying: '验证合并版本',
     }[task.worktree.phase]] : []),
     ...(task.worktree?.issue ? [task.worktree.issue] : []),
-    '验收人  ' + task.acceptor, '验收要求  ' + (task.acceptanceCriteria || '未指定'),
-    '任务  ' + task.taskId, '目标  ' + task.waveId,
+    '验收人  ' + task.acceptor, ...(task.acceptanceCriteria !== task.title ? ['验收要求  ' + (task.acceptanceCriteria || '未指定')] : []),
+    '任务  ' + task.taskId, '目标  ' + task.waveId, task.title,
   ] : panel === 'task' ? ['任务已移除'] : panel === 'request' ? [alert ?? '请求已处理'] : panel === 'help' ? helpRows : [];
   const detailRows = detail.flatMap(line => wrapRows(line, width));
   const modelRows = panel === 'model' && member ? [
@@ -280,6 +281,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     }
     if (key.pageUp || key.pageDown) { scroll((key.pageUp ? 1 : -1) * Math.max(1, height - 1)); return; }
     if (draft) { editor.keypress(input, key); return; }
+    if (task?.deliveryState && key.return) { submit('/task report ' + task.taskId, focus); return; }
     if (panel === 'model' && member && key.return) { pickMember(); return; }
     if (panel === 'profiles' && /^[1-5]$/.test(input)) {
       const preset = presets[Number(input) - 1];
@@ -353,7 +355,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
           })}
           {remote?.canUpgrade && !inProgress(progress) && <>
             {button('本机', () => begin('command', '/upgrade local'))}
-            {remote.settings().enabled && <>
+            {deployment?.enabled && <>
               {button('远端', () => begin('command', '/upgrade remote'))}
               {button('完整升级', () => begin('command', '/upgrade full'))}
               {button(automatic ? '关闭自动' : '开启自动', () => begin('command', '/upgrade auto ' + (automatic ? 'off' : 'on')))}
@@ -361,6 +363,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
           </>}
         </Box>}
         {task && <Box height={1} columnGap={1}>
+          {task.deliveryState && button('查看交付 ↵', () => submit('/task report ' + task.taskId, focus))}
           {button('查看执行人', () => select(task.assignee))}
           {task.status === 'paused' && button('恢复任务', () => begin('command', '/task resume ' + task.taskId))}
           {['pending', 'ready', 'running', 'waiting_dependency', 'awaiting_human', 'awaiting_review'].includes(task.status) &&

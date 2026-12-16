@@ -261,13 +261,22 @@ export abstract class SqlStore {
 
   /** Runs `fn` inside an atomic SQLite transaction (supporting nested savepoints). */
   transaction<T>(fn: () => T): T {
+    return this.withTransaction(fn, 'BEGIN IMMEDIATE');
+  }
+
+  /** Pure snapshots share a surrounding transaction without reserving the WAL writer. */
+  protected readSnapshot<T>(fn: () => T): T {
+    return this.txDepth ? fn() : this.withTransaction(fn, 'BEGIN DEFERRED');
+  }
+
+  private withTransaction<T>(fn: () => T, begin: 'BEGIN IMMEDIATE' | 'BEGIN DEFERRED'): T {
     const depth = this.txDepth;
     const savepoint = 'sp_' + depth;
     const events = this.pendingPostCommitEvents;
     const callbacks = this.pendingPostCommitCallbacks;
     const rollback = this.pendingRollbackCallbacks;
     const offsets = { events: events.length, callbacks: callbacks.length, rollback: rollback.length };
-    this.db.exec(depth ? 'SAVEPOINT ' + savepoint : 'BEGIN IMMEDIATE');
+    this.db.exec(depth ? 'SAVEPOINT ' + savepoint : begin);
     this.txDepth++;
     let result!: T;
     let committedEvents: PersistentWorkspaceEvent[] = [];

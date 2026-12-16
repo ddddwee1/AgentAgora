@@ -7,7 +7,7 @@ export const taskLabels: Record<TaskStatus, string> = {
   cancelled: '已取消', superseded_by_quorum: '已收束',
 };
 
-type Delivery = { startupError?: string; verdict?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
+type Delivery = { taskId?: string; parentTaskId?: string; startupError?: string; verdict?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
 
 const waveLabels: Record<string, string> = {
   ...taskLabels, partial_success: '部分完成', awaiting_human: '等待处理',
@@ -21,6 +21,10 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   try { result = JSON.parse(text); } catch { return text; }
   if (!result || typeof result !== 'object') return text;
   if (result.startupError) return result.startupError;
+  if (args[0] === 'task' && args[1] === 'report' && result.report) {
+    const r = result.report;
+    return [r.assignee, r.evidence, r.review].filter(Boolean).join('\n');
+  }
   if (result.reviewer?.agentId) {
     const r = result.reviewer;
     return ['直接审阅 · ' + r.agentId + ' · ' + [r.model, r.effort].filter(Boolean).join(' · '),
@@ -38,15 +42,28 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   }
   if (result.waveId && result.exitCode !== undefined) {
     if (result.status === 'running' && result.reason === 'in_progress') return '待继续执行 · ' + result.waveId;
+    const deliveries: Delivery[] = result.deliveries ?? [];
+    const completed = new Set(deliveries.filter(d => d.status === 'succeeded' && d.evidence).map(d => d.taskId));
+    // A successful parent has already summarized its helpers. Never copy their prompts and
+    // reports into the conversation. Keep failures visible and JSON receipts lossless.
+    const visible = deliveries.filter(d => !d.parentTaskId || !completed.has(d.parentTaskId) ||
+      d.status !== 'succeeded' || d.startupError || d.worktreeIssue);
+    const hidden = deliveries.length - visible.length;
     const lines = [(waveLabels[result.status] ?? result.status) + ' · ' + result.waveId];
-    for (const d of (result.deliveries ?? []) as Delivery[]) {
-      lines.push([taskLabels[d.status], d.assignee, d.title, d.version].filter(Boolean).join(' · '));
+    for (const d of visible) {
+      if (d.assignee === focused && d.evidence && d.verdict === 'delivered' && d.status === 'succeeded' &&
+          !d.startupError && !d.worktreeIssue && !d.review && !args.includes('--wave')) continue;
+      const label = d.title?.replace(/\s+/g, ' ').trim();
+      const brief = label?.length > 96 ? label.slice(0, 95) + '…' : label;
+      lines.push([taskLabels[d.status], d.assignee, brief, d.version].filter(Boolean).join(' · '));
       if (d.verdict === 'delivered') lines.push('  已交付 · 未独立审核' + (d.evidence && focused !== d.assignee ? '\n' + d.evidence : ''));
       else if (d.verdict === 'accepted') lines.push('  已独立审核');
       if (d.startupError) lines.push('  ' + d.startupError);
       if (d.worktreeIssue) lines.push('  工作副本  ' + d.worktreeIssue);
       if (d.review) lines.push('  验收意见  ' + d.review);
     }
+    if (hidden) lines.push('已汇总 ' + hidden + ' 份协作结果 · 在任务页查看交付');
+    if (lines.length === 1 && deliveries.length && result.exitCode === 0) return '';
     if (result.exitCode === 2) lines.push('处理后继续  /run --wave ' + result.waveId);
     return lines.join('\n');
   }

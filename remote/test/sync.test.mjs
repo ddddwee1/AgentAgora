@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { RemoteView, stateFrames } from '../../packages/cli/dist/tui/remote-state.js';
+import { RemoteBatch, RemoteView, stateFrames } from '../../packages/cli/dist/tui/remote-state.js';
 import { WorkspaceStateStore } from '../../packages/core/dist/index.js';
 import { stateReceiver } from '../public/sync.js';
 
@@ -55,4 +55,25 @@ test('write receipts survive restart and cannot be reused with a different paylo
   store = open();
   assert.deepEqual(call({owner:randomUUID()}), {claimed:false,outcome});
   assert.throws(() => call({digest:'b'.repeat(64)}));
+});
+
+test('shares encoded fields within a publish but keeps viewer state private and small frames complete', () => {
+  let rosterEncodes = 0, taskEncodes = 0;
+  const shared = {toJSON: () => { rosterEncodes++; return ['a','b']; }};
+  const tasks = [{status:'running', toJSON: () => {taskEncodes++; return {title:'demo'};}}];
+  const viewers = Array.from({length:32}, (_,i) => new RemoteView('user-'+i, true));
+  const batch = new RemoteBatch();
+  for (const view of viewers) {
+    const id = view.agent + '"';
+    const frame = JSON.parse(view.next(id, {orgNodes:shared, lines:[id]}, tasks, 1, batch));
+    assert.equal(frame.viewer, id);
+    assert.deepEqual(frame.body.lines,[id]);
+    assert.deepEqual(frame.body.tasks,[{title:'demo'}]);
+    assert.equal(view.pending, false);
+  }
+  assert.equal(rosterEncodes, 1);
+  assert.equal(taskEncodes, 1);
+  const view = viewers[0];
+  assert.deepEqual(JSON.parse(view.next('a', {orgNodes:shared, lines:['edited']},tasks,2)).body.changes, {lines:['edited']});
+  assert.equal(rosterEncodes, 2);
 });

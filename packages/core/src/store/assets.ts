@@ -6,7 +6,8 @@ import type {
   WorktreeOperationIntentRecord, WorktreeOperationPhase, WorktreeOperationType,
 } from './records.js';
 import { randomUUID } from 'node:crypto';
-import { SqlStore, type Input, type Patch } from './sql-store.js';
+import { SqlStore, decode, type Input, type Patch } from './sql-store.js';
+import { openWorktreePredicate } from './schema.js';
 
 type ReviewPatch = Readonly<Patch<PromotionProposal, 'status' | 'approvalId' | 'reviewedBy' | 'reviewNote'>>;
 
@@ -204,6 +205,12 @@ export abstract class AssetsStore extends SqlStore {
 
   getWorktreeOperationIntent(intentId: string): WorktreeOperationIntentRecord | null {
     return this.one('worktree_operation_intents', { intentId });
+  }
+
+  listUnsettledWorktreeOperations(): WorktreeOperationIntentRecord[] {
+    return this.db.prepare(`SELECT * FROM worktree_operation_intents
+      WHERE workspace_id = ? AND ${openWorktreePredicate} ORDER BY created_at, rowid`)
+      .all(this.workspaceId).map(row => decode('worktree_operation_intents', row));
   }
 
   listWorktreeOperationIntents(filter?: {

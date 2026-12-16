@@ -1,4 +1,4 @@
-import { RemoteView } from './remote-state.js';
+import { RemoteBatch, RemoteView } from './remote-state.js';
 import type { ModelCatalog, ProductionEngineKind } from '@agora/protocol';
 import { conversationPage } from './history.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -28,6 +28,7 @@ type Action = {
   args?: unknown;
   before?: number;
   taskPage?: boolean;
+  reportTaskId?: string;
   snapshotSeq?: number;
   approvalId?: string;
   decision?: string;
@@ -147,6 +148,16 @@ export class RemoteSession {
     return { enabled, automatic, destination, site, problem };
   }
   automatic = () => this.settings().automatic;
+  private displaySettings: ReturnType<RemoteSession['settings']>;
+  private settingsTimer?: ReturnType<typeof setInterval>;
+  settingsSnapshot = () => this.displaySettings;
+  private refreshSettings() {
+    const next = this.settings();
+    if (JSON.stringify(next) === JSON.stringify(this.displaySettings)) return;
+    this.displaySettings = next;
+    this.lastPublished = undefined;
+    for (const fn of this.listeners) fn();
+  }
   async upgrade(mode: UpgradeMode, task?: { baseline: Baseline; expected: string; key: string; automatic: boolean }) {
     if (!this.source) throw new Error('请在本机用 agora --self-dev 开启源码升级');
     if (inProgress(this.progress)) throw new Error('已有升级在运行');
@@ -172,7 +183,7 @@ export class RemoteSession {
         setAutomatic(this.source, this.workspace, args[2] === 'on');
         this.generation++;
         this.lastPublished = undefined;
-        for (const listener of this.listeners) listener();
+        this.refreshSettings();
         this.publish();
         return { ok: true, message: '交付后自动完整升级已' + (args[2] === 'on' ? '开启' : '关闭') };
       }
@@ -229,7 +240,7 @@ export class RemoteSession {
     private readonly execute: Execute,
     private readonly url = process.env.AGORA_REMOTE_URL || 'wss://agora.ddwe.net/agent',
     private readonly source?: string,
-  ) {}
+  ) { this.displaySettings = this.settings(); }
 
   get endpoint() {
     try {
@@ -241,8 +252,11 @@ export class RemoteSession {
   snapshot = () => this.status;
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
+    if (this.source && !this.settingsTimer)
+      this.settingsTimer = setInterval(() => this.refreshSettings(), 3000).unref();
     return () => {
       this.listeners.delete(listener);
+      if (!this.listeners.size) { clearInterval(this.settingsTimer); this.settingsTimer = undefined; }
     };
   };
   private update(status: RemoteStatus) {
@@ -351,9 +365,13 @@ export class RemoteSession {
     if (current === this.lastPublished && ![...this.viewers.values()].some(view => view.pending)) return;
     this.lastPublished = current;
     const { lastSeq, scheduler, models, profiles, activeReorg, retired, orgNodes, tasks, pendingApprovals, pendingUserInputs } = current;
-    const deployment = this.settings();
+    const deployment = this.settingsSnapshot();
+    const batch = new RemoteBatch();
+    const messages = new Map<string, string[]>();
     for (const [viewer, view] of this.viewers) {
       if (!orgNodes.some((n) => n.agentId === view.agent)) view.agent = orgNodes[0]?.agentId ?? 'chief';
+      let lines = messages.get(view.agent);
+      if (!lines) { lines = this.store.remoteLines(view.agent); messages.set(view.agent, lines); }
       const body = {
         version: this.version,
         canUpgrade: this.canUpgrade,
@@ -368,10 +386,10 @@ export class RemoteSession {
         pendingApprovals,
         pendingUserInputs,
         agent: view.agent,
-        lines: this.store.remoteLines(view.agent),
+        lines,
       };
       if (socket.bufferedAmount > 512000) { this.lastPublished = undefined; break; }
-      const frame = view.next(viewer, body, tasks, lastSeq);
+      const frame = view.next(viewer, body, tasks, lastSeq, batch);
       if (frame) socket.send(frame);
     }
   }
@@ -390,6 +408,13 @@ export class RemoteSession {
     try {
       if (switching(this.progress)) throw new Error('正在切换版本，请稍后重试');
       if (this.pending > 16) throw new Error('请等待其他操作完成');
+      if (type === 'history' && typeof body.reportTaskId === 'string') {
+        const taskId = body.reportTaskId;
+        if (!state.tasks?.some(t => t.taskId === taskId)) throw new Error('任务不存在，请刷新');
+        const report = await this.client.request<{report: unknown}>('task.report', {workspaceId, taskId});
+        if (this.viewers.get(viewer) === view) this.reply(ws, viewer, 'result', {id, ok: true, report: report.report});
+        return;
+      }
       if (type === 'history' && body.taskPage === true) {
         if (!view.expand(body.snapshotSeq, body.before)) throw new Error('任务已更新，请重新加载');
         this.publish();

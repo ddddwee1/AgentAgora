@@ -301,7 +301,9 @@ export class UserWorkspace {
     const tasks = store.listTasks({ waveId });
     const deliveries = tasks.map(t => {
       const a = store.listArtifacts(t.taskId).at(-1);
+      const helper = store.getSetting<{parent: string}>('helper:' + t.taskId);
       return { ...fields(t, 'taskId', 'title', 'assignee', 'status'),
+        ...(helper ? { parentTaskId: helper.parent } : {}),
         version: a?.versionRef, evidence: a?.evidence, verdict: a?.verdict, review: a?.verdictNote,
         startupError: t.status === 'failed' ? store.getSetting<string>('startupError:' + t.taskId) : undefined,
         worktreeIssue: org.parallel.state(t.taskId)?.issue,

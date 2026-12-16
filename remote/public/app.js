@@ -253,7 +253,7 @@ function updateRelease(next) {
 }
 
 function reset() {
-  catalogRequest = undefined;
+  requestedReport = catalogRequest = undefined;
   handoff = preview = false;
   receiveState = stateReceiver();
   host = state = agent = older = receiver = undefined;
@@ -333,6 +333,15 @@ const WS_HANDLERS = {
     render();
   },
   result(b) {
+    if (b.report) {
+      if (b.id === requestedReport) {
+        const r = b.report;
+        requestedReport = undefined;
+        modal('任务交付', p(r.assignee + ' · ' + r.version, 'muted'), markdown(r.evidence || '暂无正文'),
+          r.review && el('h3', '', '验收意见'), r.review && markdown(r.review));
+      }
+      return;
+    }
     if (catalogRequest && b.id === catalogRequest.id) return catalogRequest.done(b.catalog);
     if (b.catalog) return;
     const req = awaiting.get(b.id);
@@ -547,11 +556,22 @@ function showLiveWork() {
 }
 setInterval(() => { if (!document.hidden && state && host) showLiveWork(); }, 5000);
 
+let requestedReport;
+function briefTitle(title) {
+  const line = title.replace(/\s+/g, ' ').trim();
+  return line.length > 100 ? line.slice(0, 99) + '…' : line;
+}
 function taskCard(task) {
+  const title = briefTitle(task.title);
+  const showReport = () => {
+    requestedReport = crypto.randomUUID();
+    if (!send('history', {id: requestedReport, reportTaskId: task.taskId})) requestedReport = undefined;
+  };
   const taskCmd = (title, verb) => confirmBtn(title, title, task.title, () => action(['task', verb, task.taskId]));
   return div(
     'tile',
-    div('cardHead', tag(TASK_LABELS[task.status], statusTone(task.status)), el('b', '', task.title)),
+    div('cardHead', tag(TASK_LABELS[task.status], statusTone(task.status)), el('b', '', title)),
+    task.title !== title && el('details', '', el('summary', '', '完整任务'), p(task.title)),
     p(task.assignee === task.acceptor ? task.assignee : `${task.assignee}  →  ${task.acceptor}`),
     task.deliveryState === 'delivered' && tag('已交付 · 未独立审核', 'muted'),
     task.deliveryState === 'accepted' && tag('已独立审核', 'good'),
@@ -563,10 +583,11 @@ function taskCard(task) {
     task.readOnly && tag('只读任务'),
     task.worktree && p(`${task.worktree.id} · ${WORKTREE_PHASES[task.worktree.phase]}`),
     task.worktree?.issue && p(task.worktree.issue, 'warn'),
-    p('验收要求  ' + (task.acceptanceCriteria || '未指定')),
+    task.title !== task.acceptanceCriteria && p('验收要求  ' + (task.acceptanceCriteria || '未指定')),
     el('small', '', `${task.taskId} · ${task.waveId}`),
     div(
       'actions',
+      task.deliveryState && button('查看交付', showReport),
       button('查看执行人', () => selectAgent(task.assignee)),
       button('补充要求', () => { closeModal(); selectAgent(task.assignee); compose('message'); }, 'secondary'),
       button('查看改动', () => action(['changes', '--project', task.projectId], task.assignee), 'secondary'),
@@ -599,7 +620,7 @@ function renderSummary() {
   if (expanded && $('summary').querySelector('details')) $('summary').querySelector('details').open = true;
   $('recent').replaceChildren(...(tasks.length
     ? tasks.slice(-5).reverse().map((t) =>
-        listButton(t.title, `${TASK_LABELS[t.status]} · ${t.assignee}`, () => modal('任务详情', taskCard(t)), 'layers', '', statusTone(t.status)),
+        listButton(briefTitle(t.title), `${TASK_LABELS[t.status]} · ${t.assignee}`, () => modal('任务详情', taskCard(t)), 'layers', '', statusTone(t.status)),
       )
     : [p('新任务将在这里显示。')]));
 }

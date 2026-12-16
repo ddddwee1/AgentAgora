@@ -9,7 +9,7 @@ import { PolicyForbiddenError } from '@agora/core';
 export class AgentTokenAuthority {
   private readonly secret: string;
 
-  constructor(secret: string) {
+  constructor(secret: string, private readonly reviewSession?: (principal: AgentPrincipal) => string | undefined) {
     if (!secret || secret.length < 16) {
       throw new Error('AgentTokenAuthority secret must be at least 16 characters');
     }
@@ -18,7 +18,8 @@ export class AgentTokenAuthority {
 
   issue(principal: AgentPrincipal): string {
     const validated = AgentPrincipalSchema.parse(principal);
-    const payloadB64 = Buffer.from(JSON.stringify(validated), 'utf8').toString('base64url');
+    const reviewSession = this.reviewSession?.(validated);
+    const payloadB64 = Buffer.from(JSON.stringify({ ...validated, reviewSession }), 'utf8').toString('base64url');
     const sig = createHmac('sha256', this.secret).update(payloadB64).digest('base64url');
     return `agt.${payloadB64}.${sig}`;
   }
@@ -36,6 +37,9 @@ export class AgentTokenAuthority {
       throw new PolicyForbiddenError('Invalid AGORA_AGENT_TOKEN signature');
     }
     const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
-    return AgentPrincipalSchema.parse(decoded);
+    const principal = AgentPrincipalSchema.parse(decoded);
+    if (decoded.reviewSession !== this.reviewSession?.(principal))
+      throw new PolicyForbiddenError('审核凭据不属于当前会话');
+    return principal;
   }
 }

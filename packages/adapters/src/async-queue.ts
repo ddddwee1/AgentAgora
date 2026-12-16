@@ -10,7 +10,8 @@ function fragment(event: AgoraEvent) {
 // Only transient display data can be shed. Decisions, final text, tool receipts
 // and terminal events always pass in order, even when the consumer is slow.
 export class AsyncPushQueue implements AsyncIterable<AgoraEvent> {
-  private readonly items: { event: AgoraEvent; bytes: number }[] = [];
+  private readonly items: ({ event: AgoraEvent; bytes: number } | undefined)[] = [];
+  private head = 0;
   private readonly waiters: { resolve: (r: IteratorResult<AgoraEvent>) => void; reject: (e: Error) => void }[] = [];
   private ended = false;
   private failure: Error | null = null;
@@ -33,7 +34,7 @@ export class AsyncPushQueue implements AsyncIterable<AgoraEvent> {
     if (!part.text) return;
     const bytes = Buffer.byteLength(part.text);
     const last = this.items.at(-1);
-    if (this.queuedBytes + bytes > this.maxTransientBytes || this.items.length >= 4096) {
+    if (this.queuedBytes + bytes > this.maxTransientBytes || this.items.length - this.head >= 4096) {
       this.skipped += bytes;
       return;
     }
@@ -68,8 +69,13 @@ export class AsyncPushQueue implements AsyncIterable<AgoraEvent> {
 
   [Symbol.asyncIterator](): AsyncIterator<AgoraEvent> {
     return { next: async () => {
-      const entry = this.items.shift();
+      const entry = this.items[this.head];
       if (entry) {
+        this.items[this.head++] = undefined;
+        if (this.head === this.items.length || (this.head >= 512 && this.head * 2 >= this.items.length)) {
+          this.items.splice(0, this.head);
+          this.head = 0;
+        }
         this.queuedBytes -= entry.bytes;
         return { value: entry.event, done: false };
       }

@@ -49,7 +49,7 @@ import {
   reconcileMergeReacceptanceOnAcceptance,
   validateCandidateAgainstMergeObligations,
 } from './worktree/reacceptance.js';
-import { WorktreeManager, isWorktreeOperationUnsettled } from './worktree/worktree-manager.js';
+import { WorktreeManager } from './worktree/worktree-manager.js';
 import type { AgentRuntimeBinding } from './org/runtime.js';
 import { SessionRegistry, type ActiveTaskExecution } from './runtime/sessions.js';
 import type { OrchestratorSubscriber } from './runtime/turn-stream.js';
@@ -541,7 +541,7 @@ export class AgoraOrchestrator {
       const tasks = new Set(store.listTasks({ waveId: owner }).map(t => t.taskId));
       if (store.listExecutionIntents().some(i => tasks.has(i.taskId) && ['needs_reconciliation', 'pending_dispatch', 'dispatched'].includes(i.status)) ||
           store.listWorktreeRecords().some(w => tasks.has(w.taskId) && ['active', 'conflict'].includes(w.status)) ||
-          store.listWorktreeOperationIntents().some(op => tasks.has(op.taskId) && isWorktreeOperationUnsettled(op.phase))) continue;
+          store.listUnsettledWorktreeOperations().some(op => tasks.has(op.taskId))) continue;
       store.transaction(() => {
         store.upsertPrincipal({ ...member, generation: member.generation + 1 }, false);
         store.clearSessionCheckpoint(this.workspaceId + ':' + member.agentId);
@@ -1164,8 +1164,28 @@ export class AgoraOrchestrator {
     return bound && bound.binding === this.agentBindings.get(agentId) ? bound.openResult.confirmedModel : undefined;
   }
 
+  activeReview(agentId: string) {
+    for (const turn of this.sessions.activeCoordinationExecutions.values()) {
+      if (turn.agentId === agentId) return turn.review;
+    }
+    return undefined;
+  }
+
   isReviewing(agentId: string) {
-    return [...this.sessions.activeCoordinationExecutions.values()].some(e => e.agentId === agentId && e.reviewing);
+    return !!this.activeReview(agentId);
+  }
+
+  reviewEvidence(caller: AgentPrincipal, artifactId: string) {
+    const { agentId, role } = this.policyGate.assertPrincipalActive(caller);
+    const review = this.activeReview(agentId);
+    if (role === 'worker' || !review?.artifactIds.includes(artifactId)) deny('请只读取本轮分配的交付物');
+    const art = required(this.store.getArtifact(artifactId), 'Artifact', artifactId);
+    const task = required(this.store.getTask(art.taskId), 'Task', art.taskId);
+    if (task.waveId !== review.waveId || task.acceptor !== agentId) deny('交付物已不属于本轮审核');
+    const eligibility = checkArtifactReviewEligibility(this.store, art, task);
+    if (!eligibility.eligible) throw eligibility.error;
+    assertArtifactReviewerIndependent(this.store, art, task, agentId, eligibility.producingAttempt);
+    return {artifactId, versionRef: art.versionRef, criteria: task.acceptanceCriteria || task.title, evidence: art.evidence};
   }
 
   activePeerArtifact(agentId: string): string | undefined {
@@ -1388,6 +1408,9 @@ export class AgoraOrchestrator {
     const { replayed, result } = command(this.store, actorKey, commandId, 'artifact.review', input, () => {
       const art = required(this.store.getArtifact(input.artifactId), 'Artifact', input.artifactId);
       const task = required(this.store.getTask(art.taskId), 'Task', art.taskId);
+      const review = this.activeReview(verified.agentId);
+      if (review && (!review.artifactIds.includes(art.artifactId) || task.waveId !== review.waveId))
+        deny('验收范围仅限调度器分配的本轮交付物');
       // CE2: Unconditionally forbid self-review across ALL roles (author/assignee, actual executor, submitter),
       // and forbid ANY role (including Chief) from bypassing the designated acceptor.
       const producingAttempt = this.store.getAttempt(art.attemptId);
@@ -1728,6 +1751,7 @@ export class AgoraOrchestrator {
   }
 
   private waitForWaveWakeup(maxWaitMs: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.resolve();
     return new Promise<void>((resolve) => {
       let done = false;
       const finish = () => {

@@ -20,6 +20,13 @@ mkdirSync(output, { recursive: true });
 const temp = mkdtempSync(join(output, 'release-'));
 const target = join(temp, name);
 try {
+  // Avoid shipping old test helpers left in dist by a previous incremental build.
+  for (const name of readdirSync('packages')) {
+    const dir = join('packages', name, 'dist');
+    for (const file of readdirSync(dir, {recursive: true, withFileTypes: true})) {
+      if (file.isDirectory() && file.name === '__tests__') rmSync(join(file.parentPath, file.name), {recursive: true});
+    }
+  }
   // The workspace uses pnpm's shared lockfile and linked local packages.
   execFileSync('pnpm', ['--filter', '@agora/cli', 'deploy', '--prod', '--legacy', '--ignore-scripts', target], {
     stdio: 'inherit',

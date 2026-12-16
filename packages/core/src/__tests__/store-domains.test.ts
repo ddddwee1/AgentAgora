@@ -92,3 +92,16 @@ describe('state store domain composition', () => {
     }
   });
 });
+
+it('schedules only unsettled worktree operations in original order without losing completed history', () => {
+  const s = new WorkspaceStateStore({workspaceId:'worktrees',dbPath:':memory:'});
+  try {
+    const phases = ['completed','prepared_intent','failed_clean','executing','unknown','verifying','reconciled'] as const;
+    for (const phase of phases) s.createWorktreeOperationIntent({intentId:phase, phase, operationType:'merge',
+      worktreeId:'wt', taskId:'task', projectId:'p', targetDir:'/repo', writeGeneration:1,holderAgentId:'w'});
+    expect(s.listUnsettledWorktreeOperations().map(op => op.phase)).toEqual(['prepared_intent','executing','unknown','verifying']);
+    expect(s.listWorktreeOperationIntents()).toHaveLength(phases.length);
+    s.updateWorktreeOperationIntent('unknown', {phase:'reconciled'});
+    expect(s.listUnsettledWorktreeOperations()).toHaveLength(3);
+  } finally {s.close();}
+});

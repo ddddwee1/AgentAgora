@@ -920,6 +920,7 @@ export class TurnDispatcher {
     agentId: string,
     input: {
       readonly peerArtifactId?: string;
+      readonly reviewArtifactIds?: readonly string[];
       readonly waveId?: string;
       readonly prompt: string;
       readonly scope?: string;
@@ -1046,29 +1047,30 @@ export class TurnDispatcher {
     };
 
     try {
+      const isReview = !!peerId || !!input.reviewArtifactIds || input.prompt.startsWith('[COORD:REVIEW_ARTIFACT]');
+      // A prompt can narrow a turn to read-only. Only scheduler metadata can grant a decision.
+      const review = isReview ? {
+        session: randomUUID(), waveId: input.waveId,
+        artifactIds: peerId ? [peerId] : [...(input.reviewArtifactIds ?? [])],
+      } : undefined;
       activeCoord = {
         ...startExecution(agentId, hostSessionId, turnId, ownerToken, provider, input.signal),
         peerArtifactId: peerId,
-        reviewing: !!peerId || input.prompt.startsWith('[COORD:REVIEW_ARTIFACT]'),
+        review,
         waveId: input.waveId,
         principalGeneration: principal.generation,
         scopes: allowedCoordScopes,
       };
       sessions.activeCoordinationExecutions.set(turnId, activeCoord);
       const resolvedPrompt = `${input.prompt}${formatHumanAnswersSuffix(undeliveredCoordAnswers)}`;
-      const isReview = !!peerId || input.prompt.startsWith('[COORD:REVIEW_ARTIFACT]');
       const isOrgAllocate = input.prompt.startsWith('[COORD:ORG_ALLOCATE]');
       const isOrgOffboard = input.prompt.startsWith('[COORD:ORG_OFFBOARD]');
       const isReadOnlyWave = Boolean(input.waveId && store.getSetting('readOnly.wave:' + input.waveId));
       const reviewing = isOrgAllocate || isReview || isReadOnlyWave;
       const scopeTag = 'scopes:' + [...allowedCoordScopes].sort().join(',');
       let isolationContext: SessionIsolationContext;
-      if (isReview) {
-        const artifactIds = peerId ? [peerId] : [...new Set([...input.prompt.matchAll(/\bartifactId=([^\s|]+)/g)].map((m) => m[1]!))].sort();
-        isolationContext = {
-          profile: 'review',
-          scopeId: (artifactIds.length > 0 ? 'artifact:' + artifactIds.join(',') : 'turn:' + turnId) + '|' + scopeTag,
-        };
+      if (review) {
+        isolationContext = { profile: 'review', scopeId: review.session + '|' + scopeTag };
       } else if (isOrgAllocate) {
         const reorgId = /\breorgId=([^\s|]+)/.exec(input.prompt)?.[1];
         isolationContext = {

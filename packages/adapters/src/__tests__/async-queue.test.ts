@@ -20,3 +20,21 @@ it('coalesces adjacent previews by stream and keeps decisions and final output u
     { delta: '字' }, { text: 'complete' }, { type: 'turn.completed' }]);
   expect(queue.bufferedBytes).toBe(0);
 });
+
+it('keeps previews and terminal events ordered after a partial drain and compaction', async () => {
+  const q = new AsyncPushQueue();
+  const reader = q[Symbol.asyncIterator]();
+  const base = {hostSessionId:'h', turnId:'t', timestamp:0};
+  for (let i=0; i<2048; i++) q.push({...base,type:'message.final',text:String(i)});
+  for (let i=0; i<1800; i++) expect((await reader.next()).value.text).toBe(String(i));
+  q.push({...base,type:'message.delta',delta:'下一项'});
+  q.push({...base,type:'turn.completed',finalText:'finished'});
+  q.finish();
+  const rest = [];
+  for await (const e of q) rest.push(e);
+  expect(rest).toHaveLength(250);
+  expect(rest[0]).toMatchObject({text:'1800'});
+  expect(rest.at(-2)).toMatchObject({delta:'下一项'});
+  expect(rest.at(-1)).toMatchObject({finalText:'finished'});
+  expect(q.bufferedBytes).toBe(0);
+});

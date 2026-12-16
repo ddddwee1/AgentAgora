@@ -211,6 +211,9 @@ export function sessionCatalog(role: AgentRole, profile: 'normal' | 'idle' | 're
       'Delegate or review. Set reviewerWorkerId for direct peer review. Use agora_more for presets.',
       ['action'], { action, commandId: 'string', ...Object.fromEntries(keep.map(k => [k, fields[k]!])) }, [role]);
   });
+  if (profile === 'review') return direct.map(t => t.name === 'agora_context'
+    ? tool('agora_context', 'Read the assigned evidence and criteria before deciding.', ['evidenceRef'], {evidenceRef: 'string'}, [role])
+    : t);
   const more = tools.filter(t => !always.has(t.name) || (role !== 'worker' && t.name === 'agora_handoff'))
     .filter(t => !['agora_commit','agora_check'].includes(t.name)).map(t => t.name);
   direct.push(tool('agora_more', 'Pass name to inspect an additional tool. Include arguments to execute it.',

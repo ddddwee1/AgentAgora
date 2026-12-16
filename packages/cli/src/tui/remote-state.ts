@@ -5,13 +5,14 @@ const finished = new Set(['succeeded', 'failed', 'cancelled', 'superseded_by_quo
 const size = 200;
 const chunk = 192 * 1024;
 
-export function *stateFrames(viewer: string, body: object): Generator<string> {
-  const frame = JSON.stringify({ type: 'state', viewer, body });
-  if (Buffer.byteLength(frame) <= 990000) {
-    yield frame;
-    return;
-  }
-  const bytes = Buffer.from(JSON.stringify(body));
+// Each payload and key is encoded with JSON.stringify. Shared fields can reuse
+// the same encoding without sharing the viewer's cursor, agent or revision.
+function frameFor(viewer: string, body: string) {
+  return '{"type":"state","viewer":' + JSON.stringify(viewer) + ',"body":' + body + '}';
+}
+
+function *parts(viewer: string, body: string): Generator<string> {
+  const bytes = Buffer.from(body);
   const id = randomUUID();
   const total = Math.ceil(bytes.length / chunk);
   for (let index = 0; index < total; index++) {
@@ -20,11 +21,45 @@ export function *stateFrames(viewer: string, body: object): Generator<string> {
   }
 }
 
-// The relay never holds the task history. Each viewer has a cursor over its
-// last published task snapshot and at most one frame in flight.
+export function *stateFrames(viewer: string, body: object): Generator<string> {
+  const encoded = JSON.stringify(body);
+  const frame = frameFor(viewer, encoded);
+  if (Buffer.byteLength(frame) <= 990000) yield frame;
+  else yield* parts(viewer, encoded);
+}
+
+// One batch per publish. Nothing in this cache outlives the snapshot.
+export class RemoteBatch {
+  private readonly json = new WeakMap<object, string>();
+  private readonly pages = new WeakMap<readonly Task[], Map<number, string>>();
+  encode(value: unknown): string {
+    if (typeof value !== 'object' || value === null) return JSON.stringify(value ?? null);
+    const cached = this.json.get(value);
+    if (cached !== undefined) return cached;
+    const encoded = JSON.stringify(value);
+    this.json.set(value, encoded);
+    return encoded;
+  }
+
+  page(tasks: readonly Task[], visible: number) {
+    let pages = this.pages.get(tasks);
+    if (!pages) { pages = new Map(); this.pages.set(tasks, pages); }
+    let result = pages.get(visible);
+    if (!result) {
+      const done: Task[] = [], active: Task[] = [];
+      for (const t of tasks) (finished.has(t.status) ? done : active).push(t);
+      // Active tasks always take precedence on the first page.
+      result = JSON.stringify(done.concat(active).slice(-visible));
+      pages.set(visible, result);
+    }
+    return result;
+  }
+}
+
+const empty: readonly Task[] = [];
 export class RemoteView {
   private source?: readonly Task[];
-  private tasks: readonly Task[] = [];
+  private page?: string;
   private taskSeq = 0;
   private visible = size;
   private needsSync = true;
@@ -37,11 +72,12 @@ export class RemoteView {
   expand(seq?: number, before?: number) {
     if (!this.incremental || seq !== this.taskSeq || before !== this.visible) return false;
     this.visible += size;
+    this.page = undefined;
     this.needsSync = true;
     return true;
   }
 
-  next(viewer: string, current: Record<string, unknown>, tasks: readonly Task[] | undefined, seq: number) {
+  next(viewer: string, current: Record<string, unknown>, tasks: readonly Task[] = empty, seq: number, batch = new RemoteBatch()) {
     if (this.sending) {
       const piece = this.sending.next();
       if (!piece.done) return piece.value;
@@ -49,27 +85,33 @@ export class RemoteView {
     }
     this.needsSync = false;
     if (tasks !== this.source) {
-      const all = tasks ?? [];
-      const done: Task[] = [], active: Task[] = [];
-      for (const t of all) (finished.has(t.status) ? done : active).push(t);
       this.source = tasks;
-      this.tasks = done.concat(active);
+      this.page = undefined;
       this.taskSeq = seq;
     }
-    const data = { ...current, tasks: this.tasks.slice(-this.visible),
-      taskCount: this.tasks.length, taskSnapshotSeq: this.taskSeq };
-    const changes: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(data)) {
-      const json = JSON.stringify(value ?? null);
-      if (this.previous.get(key) === json) continue;
-      this.previous.set(key, json);
-      changes[key] = value ?? null;
-    }
-    if (!Object.keys(changes).length) return;
+    this.page ??= batch.page(tasks, this.visible);
+    const fields: string[] = [];
+    let changed = false;
+    const add = (key: string, json: string) => {
+      if (this.previous.get(key) !== json) {
+        this.previous.set(key, json);
+        changed = true;
+      } else if (this.incremental) return;
+      fields.push(JSON.stringify(key) + ':' + json);
+    };
+    for (const [key, value] of Object.entries(current)) add(key, batch.encode(value));
+    add('tasks', this.page);
+    add('taskCount', String(tasks.length));
+    add('taskSnapshotSeq', String(this.taskSeq));
+    if (!changed) return;
     const base = this.revision++;
-    const body = !this.incremental ? data : base === 0 ? { ...data, revision: this.revision }
-      : { base, revision: this.revision, changes };
-    this.sending = stateFrames(viewer, body);
+    if (this.incremental && base === 0) fields.push('"revision":1');
+    const data = '{' + fields.join(',') + '}';
+    const body = !this.incremental || base === 0 ? data :
+      '{"base":' + base + ',"revision":' + this.revision + ',"changes":' + data + '}';
+    const frame = frameFor(viewer, body);
+    if (Buffer.byteLength(frame) <= 990000) return frame;
+    this.sending = parts(viewer, body);
     return this.sending.next().value;
   }
 }

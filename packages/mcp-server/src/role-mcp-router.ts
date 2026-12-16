@@ -37,6 +37,14 @@ export class RoleScopedMcpRouter {
 
   callTool(token: string, toolName: string, args: Record<string, unknown> = {}): unknown {
     const principal = this.authenticate(token);
+    const review = this.orchestrator.activeReview(principal.agentId);
+    if (review) {
+      if (toolName === 'agora_context' && typeof args.evidenceRef === 'string')
+        return this.orchestrator.reviewEvidence(principal, args.evidenceRef);
+      if (toolName !== 'agora_handoff' || args.action !== 'review_artifact' ||
+          typeof args.artifactId !== 'string' || !review.artifactIds.includes(args.artifactId))
+        throw new PolicyForbiddenError('独立验收轮只能查看或裁决本轮指定的交付物');
+    }
     if (toolName === 'agora_more') {
       const catalog = this.listToolsForToken(token).find(t => t.name === 'agora_more');
       const fields = catalog?.inputSchema.properties as { name: { enum: string[] } } | undefined;
@@ -75,9 +83,6 @@ export class RoleScopedMcpRouter {
     const fallback = toolName === 'agora_dependency' ? 'list' : toolName === 'agora_board' ? 'read' : '';
     const action = String(args.action ?? fallback);
     const peer = org.activePeerArtifact(principal.agentId);
-    if (peer && (toolName !== 'agora_handoff' || action !== 'review_artifact' || args.artifactId !== peer)) {
-      throw new PolicyForbiddenError('独立验收轮只能对本轮指定的交付物作出决定');
-    }
     const frozen = store.getSetting<string[]>('org.frozen');
     const execution = org.getActiveExecutionContextForAgent(principal.agentId);
     const activeConsultTaskId = execution && store.getSetting('consult:' + execution.taskId) ? execution.taskId : null;

@@ -6,7 +6,6 @@ import { type Clock, SystemClock } from '../clock.js';
 import { BudgetExhaustedError } from '../errors.js';
 import { verifyPlanGateApproval } from '../presets/plan-approval-gate.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
-import { isWorktreeOperationUnsettled } from '../worktree/worktree-manager.js';
 import { findPendingMergeReacceptanceForTask } from '../worktree/reacceptance.js';
 
 const TERMINAL_TASK_STATUSES = new Set<TaskStatus>([
@@ -229,8 +228,8 @@ export class WaveBudgetTracker {
       .listAttempts()
       .some((a) => taskIds.has(a.taskId) && (a.status === 'running' || a.status === 'cancelling'));
     const hasUnsettledWorktreeOp = this.store
-      .listWorktreeOperationIntents()
-      .some((op) => isWorktreeOperationUnsettled(op.phase) && taskIds.has(op.taskId));
+      .listUnsettledWorktreeOperations()
+      .some(op => taskIds.has(op.taskId));
     const hasLiveExec = Boolean(
       hasInFlightAttempt || hasUnsettledWorktreeOp || this.hasLiveWaveExecution?.(waveId),
     );
@@ -287,15 +286,11 @@ export class WaveBudgetTracker {
       return [{ task: t, pending, refs }];
     });
 
-    const waveWorktreeIds = new Set(
-      this.store
-        .listWorktreeRecords()
-        .filter((w) => taskIds.has(w.taskId))
-        .map((w) => w.worktreeId),
-    );
-    const unsettledWorktreeOps = this.store
-      .listWorktreeOperationIntents()
-      .filter((op) => isWorktreeOperationUnsettled(op.phase) && (taskIds.has(op.taskId) || waveWorktreeIds.has(op.worktreeId)));
+    const unsettledWorktreeOps = this.store.listUnsettledWorktreeOperations().filter(op => {
+      if (taskIds.has(op.taskId)) return true;
+      const checkout = this.store.getWorktreeRecord(op.worktreeId);
+      return !!checkout && taskIds.has(checkout.taskId);
+    });
     const hasActiveWorktreeOp = unsettledWorktreeOps.some(
       (op) => op.phase !== 'unknown' && Boolean(this.isWorktreeOperationActive?.(op.intentId)),
     );
