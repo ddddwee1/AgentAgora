@@ -1,3 +1,4 @@
+import { deliveryMode } from './delivery.js';
 import { required } from '../support.js';
 import type {
   AgentPrincipal, Artifact, Attempt, EngineKind, ResolvedAgoraConfig, WaveRunSummary,
@@ -440,6 +441,12 @@ export class WaveDriver {
       .join(', ');
     let prompt = `[TASK:${task.taskId} attemptId=${ctx.attemptId} turnId=${ctx.turnId} rev=${ctx.taskRevision} mode=${mode}] ${task.title}`;
     if (task.acceptanceCriteria && task.acceptanceCriteria !== task.title) prompt += ' | criteria: ' + task.acceptanceCriteria;
+    if (this.context.host.store.getSetting('chiefTask:' + task.taskId)) {
+      prompt += ' | waveId=' + task.waveId + ' projectId=' + task.projectId +
+        '。根据意图直接回答、配置或执行。讨论不修改文件，明确要求执行才修改。需要分工时按用户指定的成员和模型安排。';
+    }
+    if (this.context.host.store.getSetting('local.checks') && !this.context.host.isReadOnlyTask(task))
+      prompt += ' | 根目录检查优先用 agora_check，同一干净版本可复用。';
     if (this.context.host.isReadOnlyTask(task)) prompt += ' | 只读任务。不要修改文件或执行写入构建，提交分析或审核报告。';
     const formal = this.context.host.store.getSetting<string>('formalReview:' + task.taskId);
     if (formal) prompt += ' | [FORMAL_REVIEW] 审核 ' + formal +
@@ -469,14 +476,20 @@ export class WaveDriver {
       const results = acceptedDependencyResults(this.context.host.store, task, ctx.resumedGroups);
       if (results.length) prompt += ' | acceptedResults=' + JSON.stringify(results);
       if (results.some(r => 'evidenceRef' in r)) {
-        prompt += ' | 旧报告按需用 agora_context({evidenceRef}) 读取。';
+        prompt += ' | 长报告按需用 agora_context({evidenceRef}) 读取。';
       }
     }
     if (adoptedSummary) {
       prompt += ` | adopted: ${adoptedSummary}`;
     }
     if (this.context.host.store.getSetting('root')) {
-      prompt += ' | 用 agora_handoff(action="submit_artifact") 提交。evidence 字段必须包含给验收人的脱敏交付内容和核验结果，report 请把报告正文写入 evidence。等待依赖时先登记等待。';
+      const mode = deliveryMode(this.context.host.store, task);
+      prompt += mode === 'fixed'
+        ? ' | 用 agora_handoff(action="submit_artifact") 提交固定版本，evidence 写脱敏交付内容和验证结果。'
+        : ' | 完成后直接用最终回复交付，说明变更、测试及未完成事项，无需重复提交。' +
+          (mode === 'required' ? '交付后由独立验收人复核。' :
+           mode === 'auto' && task.assignee !== task.acceptor && !consultation
+             ? '需要独立验收时可主动用 agora_handoff(submit_artifact) 提交版本和依据。' : '');
     }
     prompt += formatHumanAnswersSuffix(ctx.answeredUserInputs);
     return prompt;

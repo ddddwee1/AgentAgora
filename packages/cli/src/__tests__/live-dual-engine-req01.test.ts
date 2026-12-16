@@ -547,7 +547,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
         },
       });
 
-      const mcpSecret = 'live-r7-mcp-secret';
+      const mcpSecret = randomBytes(32).toString('hex');
       const observedApprovals: Array<{ kind: string; summary: string; decision: string }> = [];
       let w1AttemptStarts = 0;
       let w1ResumeStarts = 0;

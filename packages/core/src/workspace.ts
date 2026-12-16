@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import YAML from 'yaml';
 import {
   formatAgentActorKey,
-  PermissionModeSchema,
+  PermissionModeSchema, ReviewModeSchema,
   WaveBudgetFieldSchemas, applyWaveLimits,
   type AgentPrincipal,
   type ActorKey,
@@ -16,6 +16,7 @@ import { EntityNotFoundError } from './errors.js';
 
 export { validName } from './org/team.js';
 import { validateFocus } from './org/repositories.js';
+import { trustLevel } from './runtime/trust.js';
 import { workspaceModels } from './org/models.js';
 import { MAX_YAML_ALIAS_COUNT, isPlainRecord, readOwnRecord, readOwnValue } from './org/yaml-config.js';
 import { readConfig, fingerprint } from './org/config-file.js';
@@ -122,13 +123,15 @@ export interface Submission {
   projectId?: string;
   worker?: string;
   requestedWorkerIds?: string[];
+  chief?: boolean;
+  review?: import('@agora/protocol').ReviewMode;
 }
 
 export class UserWorkspace {
   private readonly launches = new Map<string, Promise<unknown>>();
   constructor(private readonly org: Pick<AgoraOrchestrator,
     'store' | 'workspaceId' | 'team' | 'models' | 'converse' | 'config' | 'policyGate' | 'ensureRequestedWorkers' |
-    'budgetTracker' | 'isAgentBusy' | 'dispatchCoordinationTurn' | 'runWave' | 'parallel'>) {}
+    'budgetTracker' | 'isAgentBusy' | 'intervene' | 'dispatchCoordinationTurn' | 'runWave' | 'parallel'>) {}
 
   private chief() {
     const chief = this.org.store.listPrincipals().find(p => p.active && p.role === 'chief');
@@ -136,18 +139,41 @@ export class UserWorkspace {
     return chief;
   }
 
-  async submit(actor: ActorKey, commandId: string, input: Submission) {
+  async submit(actor: ActorKey, commandId: string, input: Submission): Promise<unknown> {
     const { org } = this;
     const { store } = org;
     const chief = this.chief();
     if (input.mode === 'setup' && input.applyPreview) return org.team.applyPreview(chief, commandId);
     const text = input.text.trim();
     if (!text) invalid('EMPTY_GOAL', 'Enter a goal or message');
+    const addressed = !input.chief && !input.projectId && (input.mode === 'auto' || input.mode === 'run')
+      ? /^@([^\s]+)\s+([\s\S]+)$/.exec(text) : null;
+    if (addressed) {
+      const name = addressed[1]!.toLowerCase();
+      const members = store.listPrincipals().filter(p => p.active && p.tenure !== 'ephemeral');
+      const exact = members.find(p => p.agentId.toLowerCase() === name);
+      const matches = exact ? [exact] : members.filter(p => p.agentId.split('/').at(-1)?.toLowerCase() === name);
+      if (matches.length !== 1) invalid('AMBIGUOUS_MEMBER', '请指定唯一成员，例如 @main/gpt');
+      const recipient = matches[0]!;
+      const body = addressed[2]!.trim();
+      if (org.isAgentBusy(recipient.agentId)) {
+        if (input.readOnly) invalid('MEMBER_BUSY', '成员正在执行任务，请稍后发起只读分析');
+        return org.intervene(actor, recipient.agentId, body);
+      }
+      if (recipient.role === 'chief') return this.submit(actor, commandId, { ...input, text: body, mode: 'run', chief: true });
+      return this.submit(actor, commandId, { ...input, text: body, mode: 'run', projectId: recipient.projectId!,
+        worker: recipient.role === 'worker' ? recipient.agentId : undefined });
+    }
     // The adapter caches discovery. Free-form wording never selects an engine by prefix.
     if (/(?:gpt|gemini|claude|模型|model)/i.test(text)) {
       await Promise.allSettled([org.models.discover('codex-app-server'), org.models.discover('agy-acp')]);
     }
-    if (input.mode !== 'run') {
+    const [only, second] = input.mode === 'auto' && trustLevel(store) !== 'strict' ? store.listProjects('active') : [];
+    const rule = only && org.config.projects[only.projectId];
+    const interactive = !!only && !second && only.rootDir === store.getSetting('root') &&
+      (!rule?.collaboration || rule.collaboration.mode === 'direct') && rule?.review !== 'required' &&
+      !store.getSetting('org.active') && !input.worker && !input.requestedWorkerIds;
+    if (input.mode !== 'run' && !interactive) {
       const blocked = org.models.holds.find(h => h.agentId === chief.agentId);
       if (blocked) return { modelRequests: [blocked], exitCode: 2 };
       if (input.mode === 'setup') {
@@ -172,11 +198,34 @@ export class UserWorkspace {
         store.appendChannelMessage({ scopeId: 'root', fromActor: actor, toActor: formatAgentActorKey(chief.agentId),
           body: text, metadata: { waveId: wave.waveId } });
         if (input.readOnly) store.setSetting('readOnly.wave:' + wave.waveId, true);
-        if (input.projectId) {
+        const active = store.listProjects('active');
+        const single = active.length === 1 ? active[0] : undefined;
+        const projectId = input.projectId ?? single?.projectId;
+        const project = projectId && store.getProject(projectId);
+        const config = projectId ? org.config.projects[projectId] : undefined;
+        const preferred = ReviewModeSchema.optional().parse(input.review);
+        const delivery = config?.review === 'required' ? 'required' : preferred ?? config?.review ?? 'auto';
+        const paired = config?.collaboration && config.collaboration.mode !== 'direct';
+        if (input.chief && (input.worker || input.requestedWorkerIds || !project || paired))
+          invalid('CHIEF_ROUTE_CONFLICT', 'Chief 直接执行需要一个明确的单人项目，不能同时指定成员或互审');
+        const inline = input.chief || (!input.projectId && !paired && !input.worker && !input.requestedWorkerIds &&
+          single && single.rootDir === store.getSetting('root') && (delivery !== 'required' || !!single.pmAgentId));
+        if (inline && project) {
+          if (project.status !== 'active' || !chief.fileScope.projectRoots.includes(project.rootDir))
+            invalid('CHIEF_SCOPE', 'Chief 只能直接执行当前工作区根目录的任务');
+          if (delivery === 'required' && !project.pmAgentId)
+            invalid('REVIEWER_REQUIRED', '请指定独立验收人或由 Worker 执行再交给 Chief 验收');
+          const task = store.createTask({ waveId: wave.waveId, projectId: project.projectId, title: text,
+            acceptanceCriteria: text, assignee: chief.agentId, acceptor: project.pmAgentId ?? chief.agentId,
+            targetDir: project.rootDir, readOnly: input.readOnly, delivery });
+          store.setSetting('chiefTask:' + task.taskId, true);
+          if (interactive) store.setSetting('interactive:' + task.taskId, true);
+        } else if (input.projectId) {
+          const id = projectId!;
           // A named project is already an unambiguous routing decision.
-          const manager = org.policyGate.projectCoordinator(input.projectId);
+          const manager = org.policyGate.projectCoordinator(id);
           if (input.requestedWorkerIds) org.ensureRequestedWorkers(wave.waveId, manager, input.requestedWorkerIds, {}, input.projectId);
-          if (input.worker || input.readOnly || !org.team.launchReview(chief, commandId, input.projectId, wave.waveId, text, text)) {
+          if (input.worker || input.readOnly || !org.team.launchReview(chief, commandId, id, wave.waveId, text, text)) {
             let assignee = manager.agentId;
             if (input.worker || manager.role === 'chief') {
               const selected = input.worker && (input.worker.includes('/') ? input.worker : input.projectId + '/' + input.worker);
@@ -185,12 +234,13 @@ export class UserWorkspace {
               if (available.length !== 1) invalid('WORKER_REQUIRED', '请通过 --worker 指定一位本项目的活跃成员');
               assignee = available[0]!.agentId;
             }
-            store.createTask({ waveId: wave.waveId, projectId: input.projectId, title: text, assignee,
+            store.createTask({ waveId: wave.waveId, projectId: id, title: text, assignee, delivery,
               acceptor: chief.agentId, acceptanceCriteria: text });
           }
         } else {
           if (input.worker || input.requestedWorkerIds) throw new Error('Use --project with --worker or --create-workers');
           store.setSetting('planning:' + wave.waveId, true);
+          if (preferred) store.setSetting('review.wave:' + wave.waveId, preferred);
         }
         return wave.waveId;
       },

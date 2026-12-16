@@ -49,18 +49,27 @@ export class WorkspaceStateStore extends SqlStore {
         .sort((a, b) => a.workspaceSeq - b.workspaceSeq)
         .slice(-200);
 
+      const artifacts = this.listArtifacts();
+      const verdicts = new Map(artifacts.map(a => [a.taskId, a.verdict]));
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
-        WHERE workspace_id = ? AND (key GLOB 'autoTree:*' OR key GLOB 'reviewHold:*')`).all(this.workspaceId)
-        .map(row => [String(row.key), JSON.parse(String(row.value)) as AutomaticTree | string]));
+        WHERE workspace_id = ? AND (key GLOB 'autoTree:*' OR key GLOB 'reviewHold:*' OR key GLOB 'usage:*'
+          OR key GLOB 'files:*' OR key GLOB 'checkResult:*' OR key = 'local.trust')`).all(this.workspaceId)
+        .map(row => [String(row.key), JSON.parse(String(row.value)) as unknown]));
       return {
         workspaceId: this.workspaceId,
         daemonEpoch: this.daemonEpoch,
         snapshotSeq,
+        usage: meta.get('usage:workspace') as WorkspaceSnapshot['usage'],
+        trust: (meta.get('local.trust') ?? 'strict') as WorkspaceSnapshot['trust'],
         capturedAt: this.clock.now(),
         scheduler,
         waves: this.listWaves().map(({ activeIntervalStartedAt: _a, cancelledByUser: _c, ...w }) => w),
         tasks: this.listTasks().map(({ prePauseStatus: _p, pausedAt: _pa, targetDir: _td, ...task }): Task => {
-          const data = meta.get('autoTree:' + task.taskId);
+          task.progress = meta.get('usage:task:' + task.taskId) as Task['progress'];
+          task.deliveryState = verdicts.get(task.taskId);
+          task.fileCount = meta.get('files:' + task.taskId) as Task['fileCount'];
+          task.lastCheck = meta.get('checkResult:' + task.taskId) as Task['lastCheck'];
+          const data = meta.get('autoTree:' + task.taskId) as AutomaticTree | undefined;
           const hold = task.status === 'paused' && meta.get('reviewHold:' + task.taskId);
           if (typeof hold === 'string') task.reviewHold = hold;
           if (!data || typeof data === 'string') return task;
@@ -70,7 +79,7 @@ export class WorkspaceStateStore extends SqlStore {
         waitGroups: this.listWaitGroups(),
         dependencies: this.listDependencies().map(({ targetTaskId: _tt, summary: _s, ...d }) => d),
         externalDependencies: this.listExternalDependencies(),
-        artifacts: this.listArtifacts(),
+        artifacts,
         approvals: this.listApprovals().map(({ hostSessionId: _h, options, ...a }) =>
           ({ ...a, allowOptions: nativeAllowOptions(options) })),
         userInputs: this.listUserInputs(),

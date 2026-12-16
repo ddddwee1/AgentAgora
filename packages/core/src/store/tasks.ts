@@ -37,7 +37,7 @@ export abstract class TasksStore extends SqlStore {
 
   createTask(params: Input<StoredTask,
     'waveId' | 'projectId' | 'title' | 'assignee' | 'acceptor' | 'acceptanceCriteria',
-    'readOnly' | 'taskId' | 'required' | 'status' | 'targetDir'>): StoredTask {
+    'readOnly' | 'taskId' | 'required' | 'status' | 'targetDir'> & { delivery?: import('@agora/protocol').ReviewMode }): StoredTask {
     const now = this.clock.now();
     if (this.one('projects', { projectId: params.projectId })?.status === 'draining')
       throw new Error('项目正在重组，暂不接受新任务');
@@ -55,6 +55,7 @@ export abstract class TasksStore extends SqlStore {
     });
     const readOnly = params.readOnly || this.getSetting<boolean>('readOnly.wave:' + params.waveId);
     if (readOnly) this.setSetting('readOnly.task:' + taskId, true);
+    if (params.delivery) this.setSetting('delivery:' + taskId, params.delivery);
     this.appendEvent('task.created', { readOnly: !!readOnly, ...task });
     return this.getTask(taskId)!;
   }

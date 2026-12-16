@@ -80,6 +80,7 @@
           <div id="content" tabindex="0" role="region" aria-label="会话内容"></div>
           <div class="dock">
             <button id="latest" class="secondary" hidden>回到最新 ↓</button>
+            <div id="liveWork" hidden aria-live="polite"></div>
             <div id="pending"></div>
             <div class="composer">
               <div class="row">
@@ -89,14 +90,10 @@
               </div>
               <textarea enterkeyhint="enter" inputmode="text" rows="2" maxlength="24000" id="draft" aria-label="输入消息" placeholder="与 Chief 讨论，或描述你想完成的工作…"></textarea>
               <div class="tools">
-                <select id="mode" aria-label="发送方式">
-                  <option value="auto">对话</option>
-                  <option value="run">执行任务</option>
-                  <option value="inspect">只读分析</option>
-                  <option value="message">发消息</option>
-                  <option value="setup">配置团队</option>
-                  <option value="command">命令</option>
-                </select>
+                <input type="hidden" id="mode" value="auto" />
+                <button id="mention" title="指定成员" aria-label="指定成员">@</button>
+                <button id="readOnly" aria-pressed="false" title="只读分析">只读</button>
+                <button id="clearMode" hidden>回到自动</button>
                 <button data-action="picker" data-icon="command" title="常用命令" aria-label="常用命令"></button>
                 <button data-action="history" data-icon="clock" title="查看历史" aria-label="查看历史"></button>
                 <span class="spacer"></span>

@@ -1,3 +1,4 @@
+import { recordProgress } from './progress.js';
 import type {
   AgentPrincipal, AgoraEvent, PersistentWorkspaceEvent, TransientStreamDelta, UserInputRecord,
 } from '@agora/protocol';
@@ -94,7 +95,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       store.appendEvent('turn.message_final', { ...context, text: ev.text });
     } else if (ev.type === 'tool.completed') {
       const { toolCallId, toolName, status } = ev;
-      store.appendEvent('turn.tool_completed', { ...(task ? { ...ids, turnId } : context), toolCallId, toolName, status });
+      store.appendEvent('turn.tool_completed', { ...context, toolCallId, toolName, status });
     } else if (ev.type === 'turn.completed' || ev.type === 'turn.cancelled' || ev.type === 'turn.failed') {
       terminal = ev;
     }
@@ -106,6 +107,8 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
   };
   const outcomeUnknown = (finalEv.type === 'turn.failed' || finalEv.type === 'turn.cancelled') && finalEv.executionOutcomeUnknown === true;
   function persist() {
+    recordProgress(store, task?.taskId, bound.binding.engineKind, clock.now() - startedAt,
+      'usage' in finalEv ? finalEv.usage : undefined);
     const terminalStatus = outcomeUnknown ? 'unknown' : finalEv.type === 'turn.completed' ? 'completed'
       : finalEv.type === 'turn.cancelled' ? 'cancelled' : 'failed';
     store.upsertTurnRecord({ ...record, terminalStatus, endedAt: clock.now(),
@@ -114,5 +117,5 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       ...(lastMessage && 'finalText' in finalEv && lastMessage === finalEv.finalText ? { mirrorsMessage: true } : {}),
       finalText: 'finalText' in finalEv ? finalEv.finalText ?? '' : '', outcomeUnknown });
   }
-  return { finalEv, outcomeUnknown, persist };
+  return { finalEv, outcomeUnknown, persist, lastMessage };
 }

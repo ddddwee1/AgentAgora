@@ -2,12 +2,12 @@ import type {
   ActorKey, DaemonRpcRequest, ApprovalDecision, PersistentWorkspaceEvent, TransientStreamDelta,
 } from '@agora/protocol';
 import {
-  CompareQuorumSchema, InboxReconcileParamsSchema, ModelChoiceSchema, ProductionEngineKindSchema, ReconcileExecuteParamsSchema,
+  ReviewModeSchema, WorkspaceTrustSchema, InboxReconcileParamsSchema, ModelChoiceSchema, ProductionEngineKindSchema, ReconcileExecuteParamsSchema,
   WorktreeReconcileParamsSchema,
 } from '@agora/protocol';
 import { randomUUID } from 'node:crypto';
 import {
-  catalogChoice, consult, type AgoraOrchestrator, type InboxDeliveryStatus, type WorktreeOperationPhase, UserWorkspace, validName,
+  allowedChecks, catalogChoice, consult, type AgoraOrchestrator, type InboxDeliveryStatus, type WorktreeOperationPhase, UserWorkspace, validName,
   CommonsCoordinator, EntityNotFoundError,
 } from '@agora/core';
 import { RoleScopedMcpRouter } from '@agora/mcp-server';
@@ -71,6 +71,25 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
     return caller;
   };
   switch (method) {
+    case 'workspace.trust': {
+      if (p.level !== undefined) {
+        const level = WorkspaceTrustSchema.parse(p.level);
+        if (ws.config.runtime.fileIsolationMode === 'strict' && level !== 'strict')
+          throw new Error('当前工作区要求严格隔离');
+        const members = store.listPrincipals();
+        if (members.some(m => ws.isAgentBusy(m.agentId)) || store.listDirectoryLocks().length)
+          throw new Error('请在工作区空闲后切换信任设置');
+        store.transaction(() => {
+          store.setSetting('local.trust', level);
+          const scripts = level === 'autonomous' || (level === 'trusted' && p.checks === true)
+            ? allowedChecks(store.getSetting<string>('root')!) : undefined;
+          store.setSetting('local.checks', scripts);
+          for (const m of members) store.clearSessionCheckpoint(workspaceId + ':' + m.agentId);
+          store.appendEvent('workspace.trust_changed', { level });
+        });
+      }
+      return { workspaceId, level: store.getSetting('local.trust') ?? 'strict', checks: Object.keys(store.getSetting('local.checks') ?? {}) };
+    }
     case 'remote.receipt': return store.remoteReceipt(actorKey, p);
     case 'workspace.consult': return (async () => {
       ws.models.refresh();
@@ -107,6 +126,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         projectId: typeof p.projectId === 'string' ? p.projectId : undefined,
         requestedWorkerIds: p.requestedWorkerIds as string[] | undefined,
         worker: typeof p.worker === 'string' ? p.worker : undefined,
+        chief: p.chief === true, review: ReviewModeSchema.optional().parse(p.review),
       });
     }
     case 'workspace.message':
@@ -357,28 +377,8 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       return ws.worktreeManager.reconcileWorktreeOperation(caller, commandId, parsed);
     }
 
-    case 'preset.run': {
-      const caller = operator();
-      const kind = String(p.kind ?? '').replace(/^\//, '');
-      const base = {
-        waveId: String(p.waveId), projectId: String(p.projectId), goal: String(p.goal ?? ''),
-        ...(typeof p.acceptanceCriteria === 'string' ? { acceptanceCriteria: p.acceptanceCriteria } : {}),
-      };
-      if (kind === 'compare') return ws.presetService.launch(caller, commandId, {
-        ...base, kind, ...CompareQuorumSchema.parse(p), workerIds: Array.isArray(p.workerIds) ? p.workerIds.map(String) : [],
-        ...(typeof p.useWorktrees === 'boolean' ? { useWorktrees: p.useWorktrees } : {}),
-      });
-      const target = typeof p.targetDir === 'string' ? { targetDir: p.targetDir } : {};
-      if (kind === 'review' || kind === 'peer') return ws.presetService.launch(caller, commandId, {
-        ...base, ...target, kind, authorWorkerId: String(p.authorWorkerId ?? ''), reviewerWorkerId: String(p.reviewerWorkerId ?? ''),
-      });
-      if (kind === 'plan-exec') return ws.presetService.launch(caller, commandId, {
-        ...base, ...target, kind, executorWorkerId: String(p.executorWorkerId ?? ''),
-        ...(typeof p.plannerAgentId === 'string' ? { plannerAgentId: p.plannerAgentId } : {}),
-        ...(typeof p.requireHumanPlanApproval === 'boolean' ? { requireHumanPlanApproval: p.requireHumanPlanApproval } : {}),
-      });
-      throw new Error(`Unsupported preset kind "${kind}"`);
-    }
+    case 'preset.run':
+      return ws.presetService.fromRequest(operator(), commandId, p);
 
     case 'mcp.tools_list':
     case 'mcp.tools_call': {

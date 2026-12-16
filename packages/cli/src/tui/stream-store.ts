@@ -49,6 +49,9 @@ export interface TuiViewState {
   readonly profiles?: WorkspaceSnapshot['profiles'];
   readonly models?: WorkspaceSnapshot['models'];
   readonly tasks?: WorkspaceSnapshot['tasks'];
+  readonly usage?: WorkspaceSnapshot['usage'];
+  readonly trust?: WorkspaceSnapshot['trust'];
+  readonly activity?: Record<string, { phase: string; at: number; since: number }>;
   readonly workspaceId: string;
   readonly daemonEpoch: number;
   readonly lastSeq: number;
@@ -94,12 +97,19 @@ export class TuiStreamStore {
   private readonly maxCharsPerLine: number;
   private readonly flushIntervalMs: number;
 
-  private snapshot: Pick<WorkspaceSnapshot, 'workspaceId' | 'daemonEpoch' | 'profiles' | 'models' | 'tasks' | 'activeReorg'>;
+  private snapshot: Pick<WorkspaceSnapshot, 'workspaceId' | 'daemonEpoch' | 'profiles' | 'models' | 'tasks' | 'activeReorg' | 'usage' | 'trust'>;
   private lastSeq: number;
   private scheduler: PoolStatusSnapshot;
   private principals: WorkspaceSnapshot['principals'] = [];
   private residentSet = new Set<string>();
   private runningAgents = new Set<string>();
+  private activity = new Map<string, { phase: string; at: number; since: number }>();
+  private noteProgress(id: string, phase: string, at: number) {
+    const prior = this.activity.get(id);
+    if (prior && prior.phase === phase && at - prior.at < 1000) return;
+    this.activity.set(id, { phase, at, since: prior?.since ?? at });
+    this.cachedViewState = null;
+  }
   private readonly closedTurns = new Map<string, string>();
   private readonly lastFinal = new Map<string, { turnId: string; text: string }>();
 
@@ -179,7 +189,7 @@ export class TuiStreamStore {
 
   private syncSnapshot(snapshot: WorkspaceSnapshot, merge: boolean) {
     const { workspaceId, daemonEpoch, profiles, models, tasks, activeReorg } = snapshot;
-    this.snapshot = { workspaceId, daemonEpoch, profiles, models, tasks, activeReorg };
+    this.snapshot = { workspaceId, daemonEpoch, profiles, models, tasks, activeReorg, usage: snapshot.usage, trust: snapshot.trust };
     this.lastSeq = Math.max(this.lastSeq, snapshot.snapshotSeq);
     this.scheduler = snapshot.scheduler;
     this.principals = snapshot.principals ?? (merge ? this.principals : []);
@@ -328,12 +338,17 @@ export class TuiStreamStore {
       return this.emitPriority();
     }
 
+    if (ev.eventType === 'turn.tool_completed' && agentId) {
+      this.noteProgress(agentId, '工具调用', ev.createdAt);
+      return;
+    }
     if (eventType === 'turn.started' || eventType === 'session.opened') {
       if (agentId) {
         this.residentSet.add(agentId);
         this.ensureNodeForAgent(agentId);
         if (eventType === 'turn.started') {
           this.runningAgents.add(agentId);
+          this.noteProgress(agentId, '执行中', ev.createdAt);
           this.lastFinal.delete(agentId);
           this.appendLines(agentId, `── turn.started (${String(p.turnId ?? '')}) ──`);
         }
@@ -362,6 +377,7 @@ export class TuiStreamStore {
           this.lastFinal.set(agentId, { turnId, text });
         }
         if (ev.eventType === 'turn.terminal') {
+          this.activity.delete(agentId);
           this.closedTurns.set(agentId, turnId);
           this.runningAgents.delete(agentId);
           this.appendLines(agentId, `── ${String(p.terminalType ?? 'turn.terminal')} ──`);
@@ -427,6 +443,8 @@ export class TuiStreamStore {
     let focused = false;
     for (const d of batch) {
       const agentId = agentIdFromHostSession(d.hostSessionId);
+      if (this.runningAgents.has(agentId)) this.noteProgress(agentId,
+        d.deltaType === 'thinking.delta' ? '思考中' : d.deltaType === 'message.delta' ? '正在回复' : '工具执行', d.timestamp);
       const entry = byTurn.get(d.turnId) ?? { agentId, chunks: [] };
       entry.chunks.push(d.delta);
       byTurn.set(d.turnId, entry);
@@ -544,6 +562,7 @@ export class TuiStreamStore {
 
     const { workspaceId, daemonEpoch, profiles, models, tasks, activeReorg } = this.snapshot;
     this.cachedViewState = {
+      usage: this.snapshot.usage, trust: this.snapshot.trust, activity: Object.fromEntries(this.activity),
       workspaceId, daemonEpoch, profiles, models, tasks, activeReorg, lastSeq: this.lastSeq, scheduler: this.scheduler,
       orgNodes: this.orgNodes,
       retired: this.principals.filter(p => !p.active && p.role === 'worker').map(p => p.agentId),

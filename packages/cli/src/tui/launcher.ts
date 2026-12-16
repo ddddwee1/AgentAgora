@@ -38,6 +38,8 @@ export function classifyTuiEventRefresh(eventType: string): 'snapshot' | 'status
     eventType.startsWith('upgrade.') ||
     eventType.startsWith('org.') ||
     eventType.startsWith('model.') ||
+    eventType === 'workspace.trust_changed' ||
+    eventType === 'task.checked' ||
     eventType === 'task.created' ||
     eventType === 'task.updated' ||
     eventType === 'turn.terminal'
@@ -200,15 +202,13 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     const code = await runCli([...args, ...(auto ? ['--json'] : []), '--socket', options.socketPath,
       '--workspace', store.getViewState().workspaceId], {
       signal: foreground.signal,
+      onResult: summary => {
+        delivered = ['run', 'auto'].includes(args[0]!) && !!summary.waveId &&
+          summary.status === 'succeeded' && summary.exitCode === 0 &&
+          summary.reason === 'completed' && !!summary.deliveries?.some(d => d.status === 'succeeded');
+      },
       stdout: value => {
-        if (['run', 'auto'].includes(args[0]!)) {
-          try {
-            const summary = JSON.parse(value);
-            delivered = !!summary.waveId && summary.status === 'succeeded' && summary.exitCode === 0 &&
-              summary.reason === 'completed' && summary.deliveries?.some((d: {status: string}) => d.status === 'succeeded');
-          } catch { /* no successful wave receipt */ }
-        }
-        const receipt = commandReceipt(args, value);
+        const receipt = commandReceipt(args, value, target);
         if (receipt) output(receipt);
       },
       stderr: output,

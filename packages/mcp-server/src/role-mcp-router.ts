@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentPrincipal, EngineKind, KnowledgeKind, WaitGroupQuorum } from '@agora/protocol';
-import { CompareQuorumSchema, formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
+import { ReviewModeSchema, formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, acceptedDependencyResults, consult, workerSelections, requireModel, teamInstructions, formatPmDmScope, PolicyForbiddenError, RevisionConflictError,
+  type AgoraOrchestrator, acceptedDependencyResults, collaborate, consult, narrowScope, workerSelections, requireModel, teamInstructions, formatPmDmScope, PolicyForbiddenError, RevisionConflictError,
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
 
@@ -21,15 +21,18 @@ export class RoleScopedMcpRouter {
     const principal = this.authenticate(token);
     const tools = ROLE_TOOL_CATALOG.filter((tool) => tool.allowedRoles.includes(principal.role));
     const org = this.orchestrator;
-    if (principal.role !== 'worker') return sessionCatalog(principal.role, org.isReviewing(principal.agentId) ? 'review' : 'normal');
-    if (org.activePeerArtifact(principal.agentId)) return [workerHandoff('peer')];
+    const checks = !!org.store.getSetting('local.checks');
     const active = org.getActiveExecutionContextForAgent(principal.agentId);
+    const task = active && org.store.getTask(active.taskId);
+    const readOnly = task && org.isReadOnlyTask(task);
+    if (principal.role !== 'worker') return sessionCatalog(principal.role, org.isReviewing(principal.agentId)
+      ? 'review' : readOnly ? 'readonly' : active ? 'task' : 'normal', checks);
+    if (org.activePeerArtifact(principal.agentId)) return [workerHandoff('peer')];
     if (active && org.store.getSetting('consult:' + active.taskId)) {
       return [...tools.filter(t => t.name === 'agora_context'), workerHandoff('consult')];
     }
     const formal = active && org.store.getSetting('formalReview:' + active.taskId);
-    const readOnly = active && org.store.getTask(active.taskId)?.readOnly;
-    return sessionCatalog('worker', formal ? 'formal' : readOnly ? 'readonly' : active ? 'normal' : 'idle');
+    return sessionCatalog('worker', formal ? 'formal' : readOnly ? 'readonly' : active ? 'task' : 'idle', checks);
   }
 
   callTool(token: string, toolName: string, args: Record<string, unknown> = {}): unknown {
@@ -241,6 +244,8 @@ export class RoleScopedMcpRouter {
         return { replayed, item };
       }
 
+      case 'agora_check': return org.verifyCurrentTask(principal, String(args.name), args.fresh === true);
+      case 'agora_collaborate': return collaborate(org, principal, commandId, args);
       case 'agora_handoff': {
         const direct = (input: Record<string, unknown>) => {
           const { replayed, result } = store.executeIdempotentCommand({
@@ -295,8 +300,11 @@ export class RoleScopedMcpRouter {
                   throw new PolicyForbiddenError('验收人必须在当前项目和目标内可用');
                 }
               }
-              const targetDir = text('targetDir') ?? null;
-              if (targetDir && !targetPrincipal.fileScope.writableRoots.includes(targetDir))
+              const scope = text('scopeDir');
+              if (scope && (targetPrincipal.role !== 'worker' || args.targetDir || args.readOnly))
+                throw new PolicyForbiddenError('scopeDir requires a writing Worker');
+              const targetDir = scope ? narrowScope(targetPrincipal.fileScope.writableRoots, scope) : text('targetDir') ?? null;
+              if (targetDir && !scope && !targetPrincipal.fileScope.writableRoots.includes(targetDir))
                 throw new PolicyForbiddenError('Target directory must belong to the assignee');
               const acceptor = targetPrincipal.role === 'pm'
                 ? policyGate.validatePmTask(targetPrincipal, {
@@ -312,8 +320,12 @@ export class RoleScopedMcpRouter {
                   String(args.acceptanceCriteria ?? args.title), targetDir ?? undefined);
                 if (review) return review.createdTasks[0]!;
               }
-              return store.createTask({
-                waveId,
+              const preset = org.config.projects[projectId]?.review;
+              const waveReview = store.getSetting<'auto' | 'required' | 'none'>('review.wave:' + waveId);
+              const delivery = requestedAcceptor || preset === 'required' || waveReview === 'required'
+                ? 'required' : waveReview ?? ReviewModeSchema.optional().parse(args.review) ?? preset ?? 'auto';
+              const assigned = store.createTask({
+                waveId, delivery,
                 projectId,
                 title: String(args.title),
                 readOnly,
@@ -323,6 +335,8 @@ export class RoleScopedMcpRouter {
                 acceptanceCriteria: text('acceptanceCriteria') ?? '',
                 targetDir,
               });
+              if (scope) store.setSetting('narrowScope:' + assigned.taskId, targetDir);
+              return assigned;
             },
           });
           const workers = Array.isArray(args.requestedWorkerIds)
@@ -363,27 +377,9 @@ export class RoleScopedMcpRouter {
           return { ...reviewed, artifact };
         }
 
-        if (action === 'launch_preset') {
-          const kind = String(args.presetKind ?? args.kind ?? '');
-          const base = {
-            waveId: String(args.waveId ?? ''), projectId: String(args.projectId ?? principal.projectId ?? ''), goal: String(args.goal ?? ''),
-            ...optional('acceptanceCriteria'),
-          };
-          if (kind === 'compare') return org.presetService.launch(principal, commandId, {
-            ...base, kind, ...CompareQuorumSchema.parse(args), workerIds: Array.isArray(args.workerIds) ? args.workerIds.map(String) : [],
-            ...(typeof args.useWorktrees === 'boolean' ? { useWorktrees: args.useWorktrees } : {}),
-          });
-          const target = typeof args.targetDir === 'string' ? { targetDir: args.targetDir } : {};
-          if (kind === 'review' || kind === 'peer') return org.presetService.launch(principal, commandId, {
-            ...base, ...target, kind, authorWorkerId: String(args.authorWorkerId ?? ''), reviewerWorkerId: String(args.reviewerWorkerId ?? ''),
-          });
-          if (kind === 'plan-exec') return org.presetService.launch(principal, commandId, {
-            ...base, ...target, kind, executorWorkerId: String(args.executorWorkerId ?? ''),
-            ...optional('plannerAgentId'),
-            ...(typeof args.requireHumanPlanApproval === 'boolean' ? { requireHumanPlanApproval: args.requireHumanPlanApproval } : {}),
-          });
-          throw new PolicyForbiddenError(`Unsupported collaboration preset "${kind}"`);
-        }
+        if (action === 'launch_preset') return org.presetService.fromRequest(principal, commandId, {
+          ...args, kind: args.presetKind ?? args.kind, projectId: args.projectId ?? principal.projectId,
+        });
 
         throw new PolicyForbiddenError(`Unsupported agora_handoff action "${action}"`);
       }

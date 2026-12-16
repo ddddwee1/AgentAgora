@@ -20,6 +20,8 @@ import { ProjectKnowledgeVault } from './commons/l1-vault.js';
 import { ToolService } from './commons/tool-service.js';
 import { AgoraCoreError, AlreadyDecidedError, EntityNotFoundError, PolicyForbiddenError, StaleGenerationError } from './errors.js';
 import { DirectoryWriteLockManager } from './locks/directory-write-lock.js';
+import { canWriteTask, writeRoot } from './runtime/trust.js';
+import { runCheck } from './runtime/checks.js';
 import { requireModel, requestedModel } from './org/staffing.js';
 import { OrgEvolutionService } from './org/evolution.js';
 import { readConfig, fingerprint } from './org/config-file.js';
@@ -119,6 +121,7 @@ export class AgoraOrchestrator {
   private readonly approvalTimeoutMs: number | null;
   private readonly ephemeralVaultDir: string | null;
   private commonsCoordinator: CommonsCoordinator | null;
+  private loadCommons?: () => CommonsCoordinator | null;
   private readonly timers = new Map<'hibernate' | 'deadline', { timer: NodeJS.Timeout; due: number }>();
   private shuttingDown = false;
   private booted = false;
@@ -248,7 +251,7 @@ export class AgoraOrchestrator {
 
     const promotion = {
       store: this.store, policyGate: this.policyGate, approvalHub: this.approvalHub,
-      approvalTimeoutMs: this.approvalTimeoutMs, clock: this.clock, getCommonsCoordinator: () => this.commonsCoordinator,
+      approvalTimeoutMs: this.approvalTimeoutMs, clock: this.clock, getCommonsCoordinator: () => this.getCommonsCoordinator(),
     };
     this.knowledgeService = new KnowledgeService({
       ...promotion, l1Vault: this.l1Vault, kbPromotionPolicy: this.config.commons.kbPromotionPolicy,
@@ -300,8 +303,9 @@ export class AgoraOrchestrator {
     }
   }
 
-  attachCommonsCoordinator(coordinator: CommonsCoordinator): void {
-    this.commonsCoordinator = coordinator;
+  attachCommonsCoordinator(coordinator: CommonsCoordinator | (() => CommonsCoordinator | null)): void {
+    if (typeof coordinator === 'function') this.loadCommons = coordinator;
+    else this.commonsCoordinator = coordinator;
     if (this.booted) {
       this.knowledgeService.reconcilePendingPublishesSync();
       this.toolService.reconcilePendingPublishesSync();
@@ -309,7 +313,7 @@ export class AgoraOrchestrator {
   }
 
   getCommonsCoordinator(): CommonsCoordinator | null {
-    return this.commonsCoordinator;
+    return this.commonsCoordinator ??= this.loadCommons?.() ?? null;
   }
 
   setDefaultMcpServersFactory(
@@ -604,7 +608,10 @@ export class AgoraOrchestrator {
       [...this.sessions.activeCoordinationExecutions.values()].find(e => e.agentId === agentId)?.waveId;
   }
 
-  get userConversationActive() { return this.talkingToUser; }
+  get userConversationActive() {
+    return this.talkingToUser || [...this.sessions.activeTaskExecutions.values()].some(e =>
+      e.turnDispatched && this.store.getSetting('interactive:' + e.taskId) === true);
+  }
 
   async converse(agentId: string, goal: string, interactive: boolean) {
     if (this.conversation || this.isAgentBusy(agentId)) conflict('SESSION_BUSY', 'Chief is busy');
@@ -631,7 +638,11 @@ export class AgoraOrchestrator {
   /** Called inside the first delegation transaction. Discussion alone never persists a Wave. */
   delegationWave(principal: AgentPrincipal, requested: unknown): string {
     const pending = this.conversation;
-    if (!pending || principal.agentId !== pending.agentId) return String(requested);
+    if (!pending || principal.agentId !== pending.agentId) {
+      const active = this.getActiveExecutionContextForAgent(principal.agentId);
+      if (active && requested && requested !== active.waveId) throw new PolicyForbiddenError('Use the current task waveId');
+      return active?.waveId ?? String(requested);
+    }
     if (requested && requested !== pending.waveId) throw new PolicyForbiddenError('Use the current conversation waveId');
     if (!this.store.getWave(pending.waveId)) {
       this.store.createWave({ waveId: pending.waveId, goal: pending.goal, budget: this.config.runtime.waveBudget });
@@ -697,7 +708,13 @@ export class AgoraOrchestrator {
 
       if (effectiveCaller) {
         effectiveCaller = this.policyGate.assertPrincipalActive(effectiveCaller);
-        this.policyGate.assertCanSendMessage(effectiveCaller, params.scopeId, params.toAgentId);
+        const current = effectiveCaller.role === 'chief' && params.toAgentId
+          ? this.getActiveExecutionContextForAgent(effectiveCaller.agentId) : null;
+        const target = current && params.toAgentId && this.store.getPrincipal(params.toAgentId);
+        const projectNote = target && target.role === 'worker' &&
+          target.projectId === this.store.getTask(current!.taskId)?.projectId &&
+          params.scopeId === 'project:' + target.projectId;
+        if (!projectNote) this.policyGate.assertCanSendMessage(effectiveCaller, params.scopeId, params.toAgentId);
       }
 
       const explicitOriginWave =
@@ -1098,11 +1115,34 @@ export class AgoraOrchestrator {
     });
   }
 
+  async verifyCurrentTask(principal: AgentPrincipal, name: string, fresh = false) {
+    const caller = this.policyGate.assertPrincipalActive(principal);
+    const exec = [...this.sessions.activeTaskExecutions.values()].find(e => e.agentId === caller.agentId && e.turnDispatched);
+    if (!exec?.targetDir || exec.settling || exec.check || exec.abortController.signal.aborted ||
+        exec.principalGeneration !== caller.generation || this.lockManager.inspect(exec.targetDir)?.attemptId !== exec.attemptId)
+      throw new PolicyForbiddenError('检查需要当前任务的独占写入权');
+    const task = required(this.store.getTask(exec.taskId), 'Task', exec.taskId);
+    if (this.isReadOnlyTask(task) || task.status !== 'running' || !canWriteTask(this.store, task, caller, exec.targetDir))
+      throw new PolicyForbiddenError('当前任务不可运行本机检查');
+    exec.check = runCheck(this.store, exec.targetDir, task.waveId, name, exec.abortController.signal, fresh);
+    try {
+      const result = await exec.check;
+      (exec.checks ??= new Map()).set(name, { ok: result.ok, version: result.version });
+      this.store.setSetting('checkResult:' + task.taskId, { name, ok: result.ok, reused: !!result.reused });
+      this.store.appendEvent('task.checked', { taskId: task.taskId, attemptId: exec.attemptId,
+        waveId: task.waveId, name, passed: result.ok, cached: !!result.reused, version: result.version });
+      return result;
+    } finally { exec.check = undefined; }
+  }
+
   commitCurrentTask(principal: AgentPrincipal, files: string[], message: string) {
     const caller = this.policyGate.assertPrincipalActive(principal);
     const exec = [...this.sessions.activeTaskExecutions.values()].find(e => e.agentId === caller.agentId && e.turnDispatched);
     const mode = this.agentBindings.get(caller.agentId)?.permissionMode ?? this.config.runtime.defaultPermissionMode;
-    if (!exec?.targetDir || !exec.initialChanges || mode === 'plan' || !caller.fileScope.writableRoots.includes(exec.targetDir)) {
+    const task = exec && this.store.getTask(exec.taskId);
+    if (!exec?.targetDir || !exec.initialChanges || !task || exec.settling || exec.check || exec.abortController.signal.aborted ||
+        exec.principalGeneration !== caller.generation || mode === 'plan' || this.isReadOnlyTask(task) ||
+        !canWriteTask(this.store, task, caller, exec.targetDir)) {
       throw new PolicyForbiddenError('A writable task in a Git repository is required');
     }
     return this.worktreeManager.commitAttempt(caller.agentId, exec.attemptId, exec.targetDir, exec.initialChanges, files, message);
@@ -1718,7 +1758,7 @@ export class AgoraOrchestrator {
     if (this.isReadOnlyTask(task)) return null;
     if (task.targetDir) return task.targetDir;
     const resolvedPrincipal = principal ?? this.store.getPrincipal(task.assignee);
-    return resolvedPrincipal?.fileScope.writableRoots[0] ?? null;
+    return resolvedPrincipal ? writeRoot(this.store, resolvedPrincipal, task) : null;
   }
 
   private isProjectPausedOrArchived(projectId: string | null) {

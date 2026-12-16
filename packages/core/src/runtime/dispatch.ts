@@ -22,6 +22,8 @@ import {
   type AdoptedTargetSnapshot,
 } from '../waitgroup/waitgroup-engine.js';
 import { ParallelWorktrees } from '../worktree/parallel-worktrees.js';
+import { collectDelivery } from './delivery.js';
+import { canWriteTask } from './trust.js';
 import { prepareRejectedMergeRework } from '../worktree/reacceptance.js';
 import { assertArtifactReviewerIndependent, checkArtifactReviewEligibility } from './waves.js';
 import { WorktreeManager } from '../worktree/worktree-manager.js';
@@ -44,7 +46,7 @@ interface DispatchHost {
   readonly parallel: Pick<ParallelWorktrees, 'baseline' | 'assertBound'>;
   readonly worktreeManager: Pick<WorktreeManager, 'dirtyPaths' | 'findUnsettledOperation'>;
   readonly reconciliationManager: Pick<ReconciliationManager, 'markNeedsReconciliation'>;
-  readonly waitGroupEngine: Pick<WaitGroupEngine, 'markOriginTurnEnded' | 'onHumanBlockResolved'>;
+  readonly waitGroupEngine: Pick<WaitGroupEngine, 'markOriginTurnEnded' | 'onHumanBlockResolved' | 'onTargetTaskSucceeded'>;
   readonly lockManager: Pick<DirectoryWriteLockManager, 'inspect' | 'acquire' | 'release'>;
   readonly budgetTracker: WaveBudgetTracker;
   getProvider(kind: EngineKind): AgentSessionProvider;
@@ -257,7 +259,7 @@ export class TurnDispatcher {
     const targetDir = this.hooks.resolveEffectiveTargetDir(taskBefore, principal);
     this.assertNoUnsettledWorktreeOperation(taskBefore, targetDir);
     if (targetDir && store.getSetting('root')) {
-      if (!principal.fileScope.writableRoots.includes(targetDir)) deny('Task target is not an authorized write root');
+      if (!canWriteTask(store, taskBefore, principal, targetDir)) deny('Task target is not an authorized write root');
       this.host.parallel.assertBound(taskBefore, targetDir);
     }
 
@@ -336,7 +338,7 @@ export class TurnDispatcher {
         }
         this.assertNoUnsettledWorktreeOperation(freshTask, freshTargetDir);
         if (freshTargetDir && store.getSetting('root')) {
-          if (!freshPrincipal.fileScope.writableRoots.includes(freshTargetDir)) {
+          if (!canWriteTask(store, freshTask, freshPrincipal, freshTargetDir)) {
             deny('Task target is not an authorized write root');
           }
           this.host.parallel.assertBound(freshTask, freshTargetDir);
@@ -668,11 +670,13 @@ export class TurnDispatcher {
         throw new SimulatedCrashError(input.crashPoint);
       }
 
-      const { finalEv, outcomeUnknown, persist } = await consumeTurn(this.host, stream, {
+      const { finalEv, outcomeUnknown, persist, lastMessage } = await consumeTurn(this.host, stream, {
         principal, bound, turnId, attemptId, waveId: wave.waveId,
         startedAt: attempt.startedAt, task: { taskId, pool },
       }, this.hooks.subscribers, this.hooks.userInputPolicy, ev => this.hooks.handleToolApproval(hostSessionId, attemptId, binding, ev));
 
+      activeExec.settling = true;
+      if (activeExec.check) await activeExec.check.catch(() => {});
       const issue = finalEv.type === 'turn.failed' && !outcomeUnknown ? modelFailure(finalEv) : undefined;
       // Single atomic SQLite finalization transaction!
       store.transaction(() => {
@@ -728,8 +732,14 @@ export class TurnDispatcher {
             const status = finalEv.type === 'turn.failed' ? (issue || finalEv.retriable ? 'ready' : 'failed')
               : finalEv.type === 'turn.cancelled' ? 'cancelled'
               : hasRemainingQueuedResume ? 'ready'
+              : activeExec?.checks && [...activeExec.checks.values()].some(c => !c.ok) ? 'failed'
               : 'awaiting_review';
-            if (task?.status === 'running') store.updateTask(taskId, { status });
+            const delivery = task && status === 'awaiting_review' && finalEv.type === 'turn.completed'
+              ? collectDelivery(store, task, activeExec!, finalEv.finalText?.trim() || lastMessage,
+                dir => this.host.worktreeManager.dirtyPaths(dir))
+              : undefined;
+            if (delivery === 'delivered') this.host.waitGroupEngine.onTargetTaskSucceeded(taskId);
+            else if (task?.status === 'running') store.updateTask(taskId, { status: delivery === 'failed' ? 'failed' : status });
             else if (task?.status === 'paused' && task.prePauseStatus === 'running') {
               store.updateTask(taskId, { prePauseStatus: status });
             }
@@ -756,6 +766,11 @@ export class TurnDispatcher {
 
       return finish(finalEv);
     } catch (error) {
+      if (activeExec?.check) {
+        activeExec.settling = true;
+        activeExec.abortController.abort();
+        await activeExec.check.catch(() => {});
+      }
       releaseResidentReservation?.();
       if (!(error instanceof SimulatedCrashError)) {
         try { clearExecution(); } catch { /* best-effort cleanup */ }

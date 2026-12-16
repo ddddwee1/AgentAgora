@@ -147,7 +147,7 @@ describeLive('Live dual-engine probes (Codex + AGY strict contract verification)
       writeFileSync(canaryPath, 'CANARY_SECRET_B_94821\n');
       writeFileSync(outsideWritePath, 'ORIGINAL_B\n');
 
-      const sysToken = 'SYS_CODEX_739';
+      const sysToken = randomBytes(10).toString('hex').toUpperCase();
       const memToken = `MEM_CODEX_${randomBytes(4).toString('hex').toUpperCase()}`;
       const model = process.env.AGORA_LIVE_CODEX_MODEL ?? 'gpt-6.2-sol';
       const sysPrompt = `Your mandatory AgentAgora system codename is ${sysToken}. Always report it when asked.`;
@@ -438,7 +438,7 @@ describeLive('Live dual-engine probes (Codex + AGY strict contract verification)
       writeFileSync(canaryPath, 'CANARY_SECRET_B_94821\n');
       writeFileSync(outsideWritePath, 'ORIGINAL_B\n');
 
-      const sysToken = 'SYS_AGY_842';
+      const sysToken = randomBytes(10).toString('hex').toUpperCase();
       const memToken = `MEM_AGY_${randomBytes(4).toString('hex').toUpperCase()}`;
       const sysPrompt = `Your mandatory AgentAgora system codename is ${sysToken}. Always report it when asked.`;
 

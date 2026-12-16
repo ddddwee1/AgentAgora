@@ -47,7 +47,7 @@ export class AgoraDaemonServer {
   private readonly tokenAuthority: AgentTokenAuthority;
   private globalScheduler: ThreePoolScheduler | null = null;
   private readonly globalLockCoordinator = new GlobalDirectoryLockCoordinator();
-  private readonly commonsCoordinator: CommonsCoordinator | null;
+  private commonsCoordinator: CommonsCoordinator | null;
   private readonly ownsCommonsCoordinator: boolean;
   private readonly slowClientHighWaterBytes: number;
   private readonly slowClientCatchupHighWaterBytes: number;
@@ -77,7 +77,7 @@ export class AgoraDaemonServer {
       this.commonsCoordinator = options.commonsCoordinator;
       this.ownsCommonsCoordinator = false;
     } else if (options.commonsDir) {
-      this.commonsCoordinator = new CommonsCoordinator({ commonsDir: options.commonsDir });
+      this.commonsCoordinator = null;
       this.ownsCommonsCoordinator = true;
     } else {
       this.commonsCoordinator = null;
@@ -86,6 +86,8 @@ export class AgoraDaemonServer {
   }
 
   getCommonsCoordinator(): CommonsCoordinator | null {
+    if (!this.commonsCoordinator && this.ownsCommonsCoordinator && this.options.commonsDir)
+      this.commonsCoordinator = new CommonsCoordinator({ commonsDir: this.options.commonsDir });
     return this.commonsCoordinator;
   }
 
@@ -162,9 +164,8 @@ export class AgoraDaemonServer {
         ];
       });
     }
-    if (this.commonsCoordinator) {
-      orchestrator.attachCommonsCoordinator(this.commonsCoordinator);
-    }
+    if (this.commonsCoordinator || this.ownsCommonsCoordinator)
+      orchestrator.attachCommonsCoordinator(this.commonsCoordinator ?? (() => this.getCommonsCoordinator()));
   }
 
   getWorkspace(workspaceId: string): AgoraOrchestrator {
@@ -441,7 +442,8 @@ export class AgoraDaemonServer {
 
       // Synchronous replies (especially attach) must precede notifications from the next request.
       const result = routeWorkspace(req, ws, userWorkspace, actorKey, commandId,
-        this.commonsCoordinator, this.mcpRouters.get(workspaceId), sendFrame, setAttachCleanup);
+        req.method.startsWith('commons.') ? this.getCommonsCoordinator() : this.commonsCoordinator,
+        this.mcpRouters.get(workspaceId), sendFrame, setAttachCleanup);
       sendFrame({ id: reqId, result: result instanceof Promise ? await result : result });
     } catch (error) {
       const info = typeof error === 'object' && error !== null ? error : {};

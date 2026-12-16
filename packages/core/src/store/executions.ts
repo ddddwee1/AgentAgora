@@ -92,6 +92,14 @@ export abstract class ExecutionsStore extends SqlStore {
     return new Set(rows.map(row => String(row.task_id)));
   }
 
+  markArtifactDelivered(artifactId: string) {
+    const changed = this.change(`UPDATE artifacts SET verdict = 'delivered'
+      WHERE workspace_id = ? AND artifact_id = ? AND verdict = 'pending'`, this.workspaceId, artifactId);
+    if (!changed) throw new Error('Delivery is no longer pending');
+    const artifact = this.getArtifact(artifactId)!;
+    this.appendEvent('artifact.delivered', { artifactId, taskId: artifact.taskId, versionRef: artifact.versionRef });
+  }
+
   recordArtifactVerdict(
     artifactId: string,
     verdict: 'accepted' | 'rejected',

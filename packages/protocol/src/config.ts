@@ -90,6 +90,11 @@ export const InheritedWorkerTemplateSchema = z.object({}).strict();
 export const ProjectWorkerConfigSchema = z.union([AgentTemplateConfigSchema, InheritedWorkerTemplateSchema]);
 export type ProjectWorkerConfig = z.infer<typeof ProjectWorkerConfigSchema>;
 
+export const WorkspaceTrustSchema = z.enum(['strict', 'trusted', 'autonomous']);
+export type WorkspaceTrust = z.infer<typeof WorkspaceTrustSchema>;
+export const ReviewModeSchema = z.enum(['auto', 'required', 'none']);
+export type ReviewMode = z.infer<typeof ReviewModeSchema>;
+
 export const CollaborationSchema = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('direct') }).strict(),
   z.object({
@@ -101,6 +106,7 @@ export const CollaborationSchema = z.discriminatedUnion('mode', [
 ]);
 
 export const ProjectConfigSchema = z.object({
+  review: ReviewModeSchema.optional(),
   collaboration: CollaborationSchema.optional(),
   rootDir: z.string().min(1).optional(),
   focusPaths: z.array(z.string().trim().min(1).max(512).refine(path =>

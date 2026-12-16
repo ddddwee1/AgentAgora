@@ -99,12 +99,26 @@ function Transcript({ rows }: { rows: TuiViewState['focusedRows'] }) {
   ))}</>;
 }
 
+function usageRows(progress: NonNullable<TuiViewState['usage']>) {
+  return Object.entries(progress.engines).map(([engine, counts]) =>
+    [engine, '输入 ' + (counts.inputTokens ?? '—'), '输出 ' + (counts.outputTokens ?? '—'),
+      '缓存 ' + (counts.cachedInputTokens ?? '—'), counts.contextUsedTokens != null &&
+      '上下文 ' + counts.contextUsedTokens + '/' + (counts.contextWindowSize ?? '—')].filter(Boolean).join(' · '));
+}
+
 export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   store, mouse = false, remote, ui, readCatalog, refreshModels, onLine, onDecideApproval, onLoadHistoryPage, onRenderCommit, onExit,
 }) => {
   const { exit } = useApp();
   const { columns: cols, rows } = useWindowSize();
   const state = useSyncExternalStore(cb => store.subscribe(cb), () => store.getViewState());
+  const [now, setNow] = useState(Date.now);
+  const running = Object.keys(state.activity ?? {}).length > 0;
+  useEffect(() => {
+    if (!running) return;
+    const interval = setInterval(() => setNow(Date.now()), 5000);
+    return () => clearInterval(interval);
+  }, [running]);
   const [enabled, setEnabled] = useState(mouse && ui?.mouse !== false);
   const progress = useSyncExternalStore(remote?.subscribe ?? (() => () => {}), remote?.progressSnapshot ?? (() => undefined));
   const [dismissed, setDismissed] = useState('');
@@ -146,7 +160,10 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const width = Math.max(10, cols - rosterWidth - 4);
   const height = panelHeight - 4;
   const visibleTasks = panel === 'tasks' ? [...tasks].reverse() : [];
-  const info = [focus, member?.engineKind === 'agy-acp' ? 'AGY' : member?.engineKind === 'codex-app-server' ? 'Codex' : member?.engineKind,
+  const live = state.activity?.[focus];
+  const liveText = live && [live.phase, Math.max(0, Math.floor((now - live.since) / 1000)) + 's',
+    Math.max(0, Math.floor((now - live.at) / 1000)) + 's 前有进展'].join(' · ');
+  const info = [focus, liveText, member?.engineKind === 'agy-acp' ? 'AGY' : member?.engineKind === 'codex-app-server' ? 'Codex' : member?.engineKind,
     member && (member.model ?? '未载入'), member?.effort, member?.pending && '下轮切换', activeTask?.title].filter(Boolean).join(' · ');
   const presets = panel === 'profiles' ? Object.entries(state.profiles ?? {}) : [];
   const pickMember = () => {
@@ -166,6 +183,13 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     '退出 TUI 即断开。按 R 确认，Esc 返回。',
   ] : task ? [
     task.title, '执行人  ' + task.assignee + ' · ' + taskLabels[task.status],
+    ...(task.status === 'running' && state.activity?.[task.assignee] ? [
+      state.activity[task.assignee]!.phase + ' · 上次进展 ' + Math.max(0, Math.floor((now - state.activity[task.assignee]!.at) / 1000)) + ' 秒前'] : []),
+    ...(task.progress ? [task.progress.turns + ' 轮 · 累计执行 ' + Math.round(task.progress.elapsedMs / 1000) + ' 秒',
+      ...usageRows(task.progress)] : []),
+    ...(task.deliveryState === 'delivered' ? ['已交付 · 未独立审核'] : task.deliveryState === 'accepted' ? ['已独立审核'] : []),
+    ...(task.lastCheck ? [task.lastCheck.name + (task.lastCheck.ok ? ' 通过' : ' 失败') + (task.lastCheck.reused ? ' · 复用' : '')] : []),
+    ...(task.fileCount !== undefined ? ['可识别变更文件  ' + task.fileCount] : []),
     ...(task.reviewHold ? [task.reviewHold] : []),
     ...(task.readOnly ? ['只读任务'] : []),
     ...(task.worktree ? [task.worktree.id + ' · ' + {
@@ -177,12 +201,14 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   ] : panel === 'task' ? ['任务已移除'] : panel === 'request' ? [alert ?? '请求已处理'] : panel === 'help' ? helpRows : [];
   const detailRows = detail.flatMap(line => wrapRows(line, width));
   const modelRows = panel === 'model' && member ? [
-    '成员    ' + focus,
-    '引擎    ' + member.engineKind,
+    ...(!small ? ['成员    ' + focus] : []),
+    ...(state.trust ? ['工作区权限  ' + state.trust] : []),
+    ...(!small ? ['引擎    ' + member.engineKind] : []),
     '请求    ' + (member.requestedModel ?? '沿用配置'),
     '绑定    ' + (member.model ?? '未载入'),
     '引擎确认  ' + (member.confirmedModel ?? '暂无确认'),
     '推理    ' + (member.effort ?? '未载入') + (member.pending ? ' · 下轮生效' : ''),
+    ...(state.usage ? ['工作区累计 · ' + state.usage.turns + ' 轮', ...usageRows(state.usage)] : []),
   ].flatMap(line => wrapRows(line, width)) : [];
   const hasActions = task || panel === 'remote';
   const totalRows = panel === 'profiles' ? presets.length : panel === 'tasks' ? visibleTasks.length : panel === 'model' && member
@@ -513,7 +539,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
           {field ? <Text wrap="truncate-end">
             <Text bold color="green">{field.prefix}</Text>{field.before}<Text color="green">▏</Text>
             <Text dimColor={!!field.hint}>{field.hint || field.after}</Text>
-          </Text> : <Text dimColor>{fit('› 点击输入或按 Enter，与 Chief 对话…', fieldWidth)}</Text>}
+          </Text> : <Text dimColor>{fit('› 点击输入或按 Enter，@成员 或 /命令…', fieldWidth)}</Text>}
         </Box>
         {draft && <Box width={controlsWidth} height={1} justifyContent="flex-end">
           {button('取消', editor.cancel, { tone: 'gray' })}

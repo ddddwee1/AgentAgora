@@ -3,6 +3,7 @@ import type { AgoraDaemonClient } from '@agora/daemon';
 import type { ModelHold } from '@agora/protocol';
 
 export interface CliIo {
+  onResult?(result: Result): void;
   stdout(text: string): void;
   stderr(text: string): void;
   /** Detach a foreground client when its terminal closes. Daemon tasks keep running. */
@@ -15,11 +16,12 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   upgrade status                         View the last upgrade
   upgrade auto on|off|status             Full upgrade on successful self-dev delivery
   --version                    Active local release
+  trust [strict|trusted|autonomous] [--checks]   Local policy. --checks allows registered host npm scripts.
   init | workspace list | daemon start|stop
   setup ["team requirements"] [--dry-run]   Ask Chief to configure this workspace
   setup --apply                 Apply the exact preview without a new model call
   chat "message"                Discuss with Chief
-  run "goal" [--project <id> [--worker <id>]] [--read-only] [--create-workers <id1,id2,...>]
+  run "goal" [--project <id> [--worker <id>]] [--chief] [--review auto|required|none] [--read-only] [--create-workers <id1,id2,...>]
   consult <project> "review instructions" [--model <id> --effort <level>] [--item <council item>] [--worker <id>]
   run --wave <id>               Continue a wave
   model catalog [--refresh]     Discover models and reasoning levels on this machine
@@ -40,9 +42,10 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   status | attach | reconcile | tui | doctor | commons | preset | /compare | /peer | /review | /plan-exec
 `;
 
-type Result = { file?: string; preview?: boolean; yaml?: string; missingDeliveries?: string[]; exitCode?: number; modelRequests?: ModelHold[]; waveId?: string; answer?: string; reason?: string };
+type Result = { status?: string; deliveries?: { status: string }[]; file?: string; preview?: boolean; yaml?: string; missingDeliveries?: string[]; exitCode?: number; modelRequests?: ModelHold[]; waveId?: string; answer?: string; reason?: string };
 export function showResult(io: CliIo, result: Result, json: boolean) {
   if (!result) { io.stdout('null\n'); return 0; }
+  io.onResult?.(result);
   if (result.yaml && !json) {
     io.stdout((result.preview ? '配置预览，尚未写入 ' : '配置已保存并应用 ') + result.file + '\n' + result.yaml);
     if (result.preview) io.stdout('\n确认后可运行 agora setup --apply\n');
@@ -68,6 +71,8 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
   const projectId = typeof flags.project === 'string' ? flags.project : undefined;
   const output = async (method: string, params?: Record<string, unknown>) => showResult(io, await request(method, params), flags.json === true);
   switch (name) {
+    case 'trust':
+      return output('workspace.trust', { level: action, checks: flags.checks === true });
     case 'setup':
       if (flags.apply && (action || flags['dry-run'])) throw new Error('Use setup --apply without other setup arguments');
       if (flags.apply) return output('workspace.submit', { mode: 'setup', applyPreview: true });
@@ -108,7 +113,7 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
       }
       if (!action) throw new Error('Enter a message or run --wave <id>');
       if (name === 'chat' && (projectId || workers)) throw new Error('Use run to submit project tasks');
-      return output('workspace.submit', { mode: name, text: args.slice(1).join(' '), projectId, requestedWorkerIds, worker: flags.worker, readOnly: flags['read-only'] === true });
+      return output('workspace.submit', { mode: name, text: args.slice(1).join(' '), projectId, requestedWorkerIds, worker: flags.worker, chief: flags.chief === true, review: flags.review, readOnly: flags['read-only'] === true });
     }
     case 'model': {
       if (!action || action === 'list') return output('model.list');

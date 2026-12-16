@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
-import { AgoraOrchestrator, ManualClock, PolicyForbiddenError } from '@agora/core';
+import { acceptedDependencyResults, AgoraOrchestrator, ManualClock, PolicyForbiddenError } from '@agora/core';
 import type { AgentPrincipal } from '@agora/protocol';
 import { expect, it, vi } from 'vitest';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '../index.js';
@@ -161,6 +161,11 @@ it('sends current results once and lets the requesting task retrieve only its ad
       else store.insertUniqueResumeIntent({ taskId, taskRevision: 1, waitGroupId });
     }
     await orch.runWave(waveId, { maxTicks: 1 });
+    const batch = acceptedDependencyResults(store, store.getTask(taskId)!,
+      new Set(store.listWaitGroups({taskId}).map(group => group.waitGroupId)));
+    expect(batch).toHaveLength(2);
+    expect(batch.filter(row => 'evidenceRef' in row)).toHaveLength(1);
+    expect(JSON.stringify(batch).length).toBeLessThan(8500);
     expect(seen).toContain('"evidenceRef":"old"');
     expect(seen).not.toContain('result-old');
     expect(seen.match(/result-new/g)).toHaveLength(600);

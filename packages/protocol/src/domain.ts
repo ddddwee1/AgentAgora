@@ -64,7 +64,20 @@ export const TaskContractAdoptionSchema = z.object({
 });
 export type TaskContractAdoption = z.infer<typeof TaskContractAdoptionSchema>;
 
+export const WorkProgressSchema = z.object({
+  turns: z.number(), elapsedMs: z.number(),
+  engines: z.record(z.string(), z.object({
+    turns: z.number(), inputTokens: z.number().optional(), outputTokens: z.number().optional(),
+    cachedInputTokens: z.number().optional(), contextUsedTokens: z.number().optional(), contextWindowSize: z.number().nullable().optional(),
+  })),
+});
+export type WorkProgress = z.infer<typeof WorkProgressSchema>;
+
 export const TaskSchema = z.object({
+  progress: WorkProgressSchema.optional(),
+  deliveryState: z.enum(['delivered', 'accepted', 'pending', 'rejected']).optional(),
+  fileCount: z.number().optional(),
+  lastCheck: z.object({ name: z.string(), ok: z.boolean(), reused: z.boolean() }).optional(),
   readOnly: z.boolean().optional(),
   reviewHold: z.string().optional(),
   worktree: z.object({
@@ -161,7 +174,7 @@ export const ArtifactSchema = z.object({
   versionRef: z.string().min(1),
   evidence: z.string().max(8000).optional(),
   checksPassed: z.boolean().nullable(),
-  verdict: z.enum(['pending', 'accepted', 'rejected']),
+  verdict: z.enum(['pending', 'accepted', 'rejected', 'delivered']),
   verdictBy: ActorKeySchema.nullable().optional(),
   verdictNote: z.string().nullable().optional(),
   createdAt: z.number().int().nonnegative(),

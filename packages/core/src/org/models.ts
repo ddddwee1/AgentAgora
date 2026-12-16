@@ -192,7 +192,7 @@ export class MemberModels {
     for (const [key, existing] of Object.entries(projects)) {
       const source = parsed.projects[key] ?? {};
       const { pm, worker, workers, ...project } = existing;
-      projects[key] = { ...project, ...(source.pm && { pm: source.pm }), ...(source.worker && { worker: source.worker }),
+      projects[key] = { ...project, ...(source.pm !== undefined && { pm: source.pm }), ...(source.worker && { worker: source.worker }),
         ...(source.workers && { workers: source.workers }) };
     }
     const next = { ...config, chief: parsed.chief, defaults: parsed.defaults, engines: parsed.engines, projects };

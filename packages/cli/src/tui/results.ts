@@ -7,14 +7,14 @@ export const taskLabels: Record<TaskStatus, string> = {
   cancelled: '已取消', superseded_by_quorum: '已收束',
 };
 
-type Delivery = { evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
+type Delivery = { verdict?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
 
 const waveLabels: Record<string, string> = {
   ...taskLabels, partial_success: '部分完成', awaiting_human: '等待处理',
 };
 
 /** Display concise command receipts. Explicit --json keeps the original output. */
-export function commandReceipt(args: string[], output: string): string {
+export function commandReceipt(args: string[], output: string, focused?: string): string {
   const text = output.trimEnd();
   if (args.includes('--json')) return text;
   let result;
@@ -40,6 +40,8 @@ export function commandReceipt(args: string[], output: string): string {
     const lines = [(waveLabels[result.status] ?? result.status) + ' · ' + result.waveId];
     for (const d of (result.deliveries ?? []) as Delivery[]) {
       lines.push([taskLabels[d.status], d.assignee, d.title, d.version].filter(Boolean).join(' · '));
+      if (d.verdict === 'delivered') lines.push('  已交付 · 未独立审核' + (d.evidence && focused !== d.assignee ? '\n' + d.evidence : ''));
+      else if (d.verdict === 'accepted') lines.push('  已独立审核');
       if (d.worktreeIssue) lines.push('  工作副本  ' + d.worktreeIssue);
       if (d.review) lines.push('  验收意见  ' + d.review);
     }

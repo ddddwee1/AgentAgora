@@ -164,10 +164,12 @@ export abstract class PromotionService<P extends Proposal> {
   }
 
   reconcilePendingPublishesSync(): P[] {
+    const pending = this.repo.list('publishing');
+    if (!pending.length) return [];
     const commons = this.getCommonsCoordinator();
     const done: P[] = [];
     if (!commons) return done;
-    for (const p of this.repo.list('publishing')) {
+    for (const p of pending) {
       const intent = commons.findPublishIntentByIdempotencyKey(this.key(p));
       if (intent?.status === 'published') {
         done.push(this.finalize(p.proposalId, intent.snapshotHash, intent.targetPath, p.reviewedBy ?? intent.publishedBy ?? 'chief'));

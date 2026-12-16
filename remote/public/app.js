@@ -98,7 +98,7 @@ const STAGE_NAMES = {
 };
 const ROLE_NAME = { chief: 'Chief', pm: 'PM', worker: 'Worker', codex: 'Codex', gemini: 'Gemini' };
 const HINTS = {
-  auto: '与 Chief 讨论，或描述你想完成的工作…', run: '输入执行目标和验收要求…',
+  auto: '描述目标，@ 指定成员，/ 查看命令…', run: '输入执行目标和验收要求…',
   inspect: '描述需要分析或审核的内容，不修改文件…', message: '给选中的成员补充指令…',
   setup: '描述团队分工，留空让 Chief 分析目录…', command: '输入工作区命令，例如 /model list',
 };
@@ -504,12 +504,60 @@ function renderRoster() {
     el('summary', '', '已归档或暂停成员 · ' + state.retired.length), ...state.retired.map(id => p(id, 'muted'))));
   $('roster').replaceChildren(...(rows.length ? rows : [div('muted', '没有匹配的成员')]));
 }
+const elapsed = ms => {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  return sec < 60 ? sec + ' 秒' : Math.floor(sec / 60) + ' 分 ' + sec % 60 + ' 秒';
+};
+const quantity = n => n == null ? '—' : n.toLocaleString();
+function usageView(stats) {
+  if (!stats) return null;
+  return el('details', 'usage',
+    el('summary', '', stats.turns + ' 轮 · 累计执行 ' + elapsed(stats.elapsedMs)),
+    ...Object.entries(stats.engines).map(([engine, u]) =>
+      div('meter', el('strong', '', engine + ' · ' + u.turns + ' 轮'),
+        ...[['输入', u.inputTokens], ['输出', u.outputTokens], ['缓存', u.cachedInputTokens]].map(([label, value]) =>
+          div('row', label, gap(), el('code', '', quantity(value)))),
+        u.contextUsedTokens != null && div('row', '上下文', gap(), el('code', '',
+          quantity(u.contextUsedTokens) + ' / ' + quantity(u.contextWindowSize))))),
+    p('计量来自引擎，未报告时显示 —。缓存与输入可能重叠。', 'muted'));
+}
+
+function showLiveWork() {
+  const strip = $('liveWork');
+  if (!state || !host) { strip.hidden = true; return; }
+  const task = state.tasks?.find(t => t.status === 'running' && t.assignee === agent) ??
+    state.tasks?.find(t => t.status === 'running') ??
+    state.tasks?.find(t => ['needs_reconciliation','awaiting_human','waiting_dependency','awaiting_review'].includes(t.status));
+  const active = Object.keys(state.activity ?? {});
+  const id = task?.assignee ?? active[0];
+  const detail = id && state.activity?.[id];
+  if (!task && !detail) { strip.hidden = true; return; }
+  const since = detail?.since ?? task?.updatedAt;
+  const age = Date.now() - (detail?.at ?? since);
+  const view = [name(id), detail?.phase ?? TASK_LABELS[task.status], elapsed(Date.now() - since)];
+  if (detail) view.push(age >= 120000 ? elapsed(age) + '无新进展' : elapsed(age) + '前更新');
+  if (task?.title) view.push(task.title.slice(0, 90));
+  strip.hidden = false;
+  const line = view.join(' · ');
+  if (strip.dataset.text === line) return;
+  strip.dataset.text = line;
+  strip.replaceChildren(div('pulse'), el('span', '', line),
+    button('详情', () => task ? modal('任务详情', taskCard(task)) : selectAgent(id), 'secondary'));
+  strip.classList.toggle('quiet', age >= 120000);
+}
+setInterval(() => { if (!document.hidden && state && host) showLiveWork(); }, 5000);
+
 function taskCard(task) {
   const taskCmd = (title, verb) => confirmBtn(title, title, task.title, () => action(['task', verb, task.taskId]));
   return div(
     'tile',
     div('cardHead', tag(TASK_LABELS[task.status], statusTone(task.status)), el('b', '', task.title)),
-    p(`${task.assignee}  →  ${task.acceptor}`),
+    p(task.assignee === task.acceptor ? task.assignee : `${task.assignee}  →  ${task.acceptor}`),
+    task.deliveryState === 'delivered' && tag('已交付 · 未独立审核', 'muted'),
+    task.deliveryState === 'accepted' && tag('已独立审核', 'good'),
+    task.fileCount != null && p('可识别变更 · ' + task.fileCount + ' 个文件'),
+    task.lastCheck && p(task.lastCheck.name + (task.lastCheck.ok ? ' 通过' : ' 失败') + (task.lastCheck.reused ? ' · 复用' : '')),
+    usageView(task.progress),
     task.reviewHold && p(task.reviewHold, 'warn'),
     task.readOnly && tag('只读任务'),
     task.worktree && p(`${task.worktree.id} · ${WORKTREE_PHASES[task.worktree.phase]}`),
@@ -519,6 +567,8 @@ function taskCard(task) {
     div(
       'actions',
       button('查看执行人', () => selectAgent(task.assignee)),
+      button('补充要求', () => { closeModal(); selectAgent(task.assignee); compose('message'); }, 'secondary'),
+      button('查看改动', () => action(['changes', '--project', task.projectId], task.assignee), 'secondary'),
       task.status === 'paused' && taskCmd('恢复', 'resume'),
       ...(ACTIVE_STATUSES.has(task.status) ? [taskCmd('暂停', 'pause'), taskCmd('取消任务', 'cancel')] : []),
       confirmBtn('继续目标', '继续执行', task.waveId, () => action(['run', '--wave', task.waveId], 'chief')),
@@ -527,7 +577,8 @@ function taskCard(task) {
 }
 function renderSummary() {
   const s = state.scheduler, tasks = state.tasks || [];
-  if (!dirty('summary', [s, tasks])) return;
+  if (!dirty('summary', [s, tasks, state.usage, state.trust])) return;
+  const expanded = $('summary').querySelector('details')?.open;
   const activeCount = s.chief.active + s.pm.active + s.worker.active;
   const load = ['chief', 'pm', 'worker'].map((pool) => {
     const { active: used, limit } = s[pool];
@@ -541,7 +592,10 @@ function renderSummary() {
     div('row', el('h2', '', String(activeCount), el('small', '', '轮执行中')), gap(),
       tag(s.pendingApprovals ? `${s.pendingApprovals} 待审批` : '已连接', s.pendingApprovals ? 'warn' : 'good')),
     ...load,
+    state.trust && el('small', 'muted', '工作区 · ' + ({strict:'项目隔离',trusted:'信任',autonomous:'自主'})[state.trust]),
+    usageView(state.usage) ?? '',
   );
+  if (expanded && $('summary').querySelector('details')) $('summary').querySelector('details').open = true;
   $('recent').replaceChildren(...(tasks.length
     ? tasks.slice(-5).reverse().map((t) =>
         listButton(t.title, `${TASK_LABELS[t.status]} · ${t.assignee}`, () => modal('任务详情', taskCard(t)), 'layers', '', statusTone(t.status)),
@@ -892,6 +946,7 @@ function render() {
   if (!n) return;
   renderRoster();
   renderSummary();
+  showLiveWork();
   renderRequests();
   const m = modelFor(agent);
   if (dirty('identity', [n, m])) {
@@ -918,12 +973,14 @@ const showLatest = () => ($('latest').hidden = tab !== 'chat' || nearBottom($('c
 function refreshComposer() {
   if (!state) return;
   const mode = $('mode').value;
+  $('readOnly').setAttribute('aria-pressed', String(mode === 'inspect'));
+  $('clearMode').hidden = mode === 'auto' || mode === 'inspect';
   $('afterTask').hidden = mode !== 'run' || !state.canUpgrade || handoff || !!state.deployment?.automatic;
   if ($('afterTask').hidden) $('upgradeAfter').checked = false;
   if ($('draft').placeholder !== HINTS[mode]) $('draft').placeholder = HINTS[mode];
   const target = mode === 'message' ? receiver || agent : mode === 'command' ? agent : 'chief';
-  $('context').textContent =
-    mode === 'setup' ? '配置预览 · 确认后才写入' : (mode === 'command' ? '工作区命令  ·  ' : '发送给  ') + name(target);
+  $('context').textContent = ({setup:'配置预览 · 确认后才写入',command:'工作区命令',inspect:'只读分析 · 不修改文件',
+    run:'执行任务',message:'留言给 ' + name(target),auto:'自动 · Chief'})[mode];
   $('send').title = mode === 'setup' ? '预览配置' : '发送';
   $('pending').replaceChildren(...[
     state.deployment?.automatic && ['auto', 'run'].includes(mode) && el('span', 'good', '已开启自动完整升级'),
@@ -947,6 +1004,8 @@ function submit() {
   if (!state || state.agent !== agent || $('send').disabled) return;
   const mode = $('mode').value, text = $('draft').value.trim();
   if (!text && mode !== 'setup') return;
+  if (mode === 'auto' && text === '/') return picker();
+  if (mode === 'auto' && text === '@') return mention();
   let target = mode === 'message' ? receiver || agent : mode === 'command' ? agent : 'chief';
   let args = mode === 'message' ? ['message', target, text]
     : mode === 'setup' ? ['setup', '--dry-run', text]
@@ -986,6 +1045,18 @@ function submit() {
   else if (mode === 'command' || text.startsWith('/')) confirmAction('执行工作区命令', text, execute);
   else execute();
 }
+function mention() {
+  modal('选择执行者', p('空闲成员直接执行。忙碌成员收到补充要求。', 'muted'),
+    ...state.orgNodes.filter(n => n.active && !n.temporary).map(n =>
+      listButton(name(n.agentId), statusText(n) + ' · ' + modelLabel(modelFor(n.agentId)), () => {
+        const text = $('draft').value.replace(/^@[^\s]*\s*/, '');
+        compose($('mode').value === 'inspect' ? 'inspect' : 'auto', '@' + n.agentId + ' ' + text);
+        $('draft').dispatchEvent(new Event('input'));
+      }, icons[n.role] ? n.role : 'team')));
+}
+$('mention').onclick = mention;
+$('readOnly').onclick = () => compose($('mode').value === 'inspect' ? 'auto' : 'inspect');
+$('clearMode').onclick = () => compose('auto');
 function picker() {
   const options = [
     ['工作区状态', '/status'], ['列出所有模型', '/model list'], ['工作副本', '/worktree list'],
@@ -993,7 +1064,11 @@ function picker() {
     ['创建 Worker', '/worker add '], ['暂停项目', '/project pause '], ['恢复项目', '/project resume '],
     ['重试缺少交付物的任务', '/task retry '], ['输入命令', '/'],
   ];
-  modal('常用命令', listButton('直接邀请审阅者', '选择本次模型和思考强度', () =>
+  modal('常用命令',
+    listButton('执行任务', '发起可追踪的工作', () => compose('run'), 'play'),
+    listButton('给当前成员留言', '补充上下文，不新开一轮', () => compose('message'), 'send'),
+    listButton('配置团队', '预览后应用', () => compose('setup'), 'team'),
+    listButton('直接邀请审阅者', '选择本次模型和思考强度', () =>
     state.profiles?.worker ? modelForm('worker', false, true) : inviteReviewer(), 'sliders'),
     ...options.map(([title, cmd]) => listButton(title, cmd, () => compose('command', cmd), 'command')));
 }

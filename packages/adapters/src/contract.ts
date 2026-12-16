@@ -15,6 +15,7 @@ export interface OpenSessionInput {
   readonly principal: AgentPrincipal;
   readonly cwd: string;
   readonly requestedIsolationMode: IsolationMode;
+  readonly workspaceTrust?: import('@agora/protocol').WorkspaceTrust;
   readonly model?: string;
   readonly effort?: import('@agora/protocol').ReasoningEffort;
   readonly permissionMode: PermissionMode;

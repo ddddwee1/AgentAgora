@@ -1282,3 +1282,28 @@ dialog::backdrop {
   .modelChoices .row { gap: 4px; }
   .modelChoices .row button, .modelActions button { padding-inline: 7px; }
 }
+
+#liveWork:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 4px 8px;
+  font-size: 12px;
+  color: var(--mint);
+}
+#liveWork > span { min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#liveWork .pulse { width: 7px; height: 7px; border-radius: 50%; background: currentColor; box-shadow: 0 0 10px currentColor; }
+#liveWork.quiet { color: var(--amber); }
+#liveWork button { padding: 4px 9px; min-height: 26px; }
+#mention { font: 600 17px var(--mono); }
+#readOnly[aria-pressed="true"] { background: #133c3a; color: var(--mint); border-color: currentColor; }
+.usage { width: 100%; font-size: 12px; color: var(--muted); }
+.usage summary { cursor: pointer; padding: 7px 0; }
+.usage .meter { background: var(--field); padding: 9px 11px; margin: 4px 0; border-radius: 9px; }
+.meter strong { display: block; color: var(--text); margin-bottom: 5px; }
+.meter code { color: var(--mint); }
+@media (max-width: 480px) {
+  .tools { flex-wrap: wrap; }
+  .tools #clearMode { font-size: 12px; }
+  #draft { font-size: 16px; }
+}

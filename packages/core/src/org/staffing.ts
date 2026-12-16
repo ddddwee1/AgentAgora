@@ -66,7 +66,8 @@ export function consult(org: AgoraOrchestrator, chief: AgentPrincipal, args: Rec
   org.ensureRequestedWorkers(waveId, pm, [agentId], choices, id);
   const reviewer = requireModel(org, store.getPrincipal(agentId)!, choices[agentId]);
   const task = store.createTask({ waveId, projectId: id, assignee: agentId, acceptor: chief.agentId,
-    title: args.title, acceptanceCriteria: String(args.acceptanceCriteria ?? args.title), readOnly: true });
+    title: args.title, acceptanceCriteria: String(args.acceptanceCriteria ?? args.title), readOnly: true,
+    delivery: store.getSetting('review.wave:' + waveId) === 'required' ? 'required' : org.config.projects[id]?.review ?? 'auto' });
   // Copy just the explicitly selected revision. The reviewer cannot enumerate the council.
   const item = args.itemId ? required(store.getBoardItem('council', String(args.itemId)), 'Board item', String(args.itemId)) : null;
   store.setSetting('consult:' + task.taskId, { reviewer, item: item && {

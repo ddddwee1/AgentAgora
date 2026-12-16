@@ -23,7 +23,7 @@ export function formatStatusLine(status: PoolStatusSnapshot): string {
 }
 
 const switches = new Set([
-  'help', 'json', 'no-mouse', 'self-dev', 'background', 'dry-run', 'read-only', 'apply',
+  'help', 'json', 'no-mouse', 'self-dev', 'chief', 'checks', 'background', 'dry-run', 'read-only', 'apply',
   'follow', 'no-probe', 'drop-deltas', 'worktrees', 'force', 'approve-plan', 'global',
   'persist-runtime-model', 'pin-runtime-model', 'confirmed-stopped', 'refresh', 'enabled', 'stale',
 ]);

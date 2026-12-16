@@ -1,3 +1,4 @@
+import { usableResult } from '../runtime/delivery.js';
 import { command } from '../store/command.js';
 import { required, invalid, deny, fail, conflict, fields } from '../support.js';
 import type { ActorKey, AgentPrincipal, ResumeIntent, TaskStatus, WaitGroup } from '@agora/protocol';
@@ -91,6 +92,8 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
     targets.set(dep.targetTaskId, current || !!targets.get(dep.targetTaskId));
   }
   const results = [];
+  // Bound automatic prompt injection only. Explicit evidence retrieval always returns the full record.
+  let remaining = resumedGroups && !evidenceRef ? 8192 : Infinity;
   for (const [taskId, current] of targets) {
     const child = store.getTask(taskId);
     if (!child || child.projectId !== task.projectId || child.waveId !== task.waveId ||
@@ -99,9 +102,13 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
     if (!art || (evidenceRef && art.artifactId !== evidenceRef) ||
         findTargetTaskInvalidation(store, taskId, { requireCompletedArtifact: true })) continue;
     const versionRef = art.versionRef;
-    if (!current && (art.evidence?.length ?? 0) > 512) {
-      results.push({ taskId, versionRef, evidenceRef: art.artifactId });
+    const size = art.evidence?.length ?? 0;
+    if (!evidenceRef && ((!current && size > 512) || size > remaining)) {
+      const preview = current && remaining > 0 ? art.evidence?.slice(0, Math.min(remaining, 384)) : undefined;
+      remaining -= preview?.length ?? 0;
+      results.push({ taskId, versionRef, evidenceRef: art.artifactId, ...(preview ? { preview } : {}) });
     } else {
+      remaining -= size;
       results.push({ taskId, versionRef, evidence: art.evidence });
     }
   }
@@ -181,7 +188,7 @@ export function findTargetTaskInvalidation(
         message: `target task "${targetTaskId}" (rev=${targetTask.revision}) has no accepted artifact`,
       };
     }
-    if (latest.verdict !== 'accepted') {
+    if (!usableResult(latest)) {
       return {
         targetTaskId,
         code: 'TARGET_TASK_NOT_ACCEPTED',
@@ -213,7 +220,7 @@ export function findTargetTaskInvalidation(
       };
     }
     const hasAcceptedAtCurrentRevision = artifacts.some((a) => {
-      if (a.verdict !== 'accepted') return false;
+      if (!usableResult(a)) return false;
       const att = store.getAttempt(a.attemptId);
       return Boolean(att && att.taskId === targetTask.taskId && att.status === 'succeeded' && att.taskRevision === targetTask.revision);
     });

@@ -36,6 +36,11 @@ export function workerHandoff(profile: 'consult' | 'peer' | 'task' | 'formal'): 
 }
 
 export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
+  tool('agora_check', 'Run an authorized local project check. Reuses successful clean revisions within this goal.',
+    ['name'], { name: choices('verify','typecheck','build','test'), fresh: 'boolean' }),
+  tool('agora_collaborate', 'Project task: ask/review (read-only), delegate or tell (no wake). Ask multiple agents together. End this turn after requesting work. Spawn adds temporary workers.',
+    ['action'], { action: choices('ask','review','delegate','tell','spawn'), agent: 'string', agents: strings(),
+      text: 'string', workerModels: 'object', commandId: 'string' }),
   tool('agora_roster',
     'List active agents visible to your role and project scope.'),
   tool('agora_context',
@@ -63,7 +68,7 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
     ['action'], {
       itemId: 'string', action: choices('consult', 'delegate', 'submit_artifact', 'review_artifact', 'launch_preset'),
       commandId: 'string', waveId: 'string', projectId: 'string', title: 'string', assignee: 'string',
-      acceptor: 'string',
+      acceptor: 'string', review: choices('auto','required','none'),
       workerModels: {
         type: 'object',
         description: 'Per-member overrides keyed by reviewerWorkerId or requestedWorkerIds, each {adapter, model, effort?}. Required for explicit model instructions.'
@@ -74,6 +79,7 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       },
       acceptanceCriteria: 'string', required: 'boolean',
       readOnly: { type: 'boolean', description: 'For analysis and review. No write lock or worktree.' },
+      scopeDir: { type: 'string', description: 'Optional exclusive subdirectory for a Worker writing disjoint files.' },
       targetDir: 'string', taskId: 'string', attemptId: 'string', kind: 'string', versionRef: 'string',
       evidence: {
         type: 'string', maxLength: 8000,
@@ -107,7 +113,7 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
     'Create a local Git commit for specified files in the current locked task. Preserve pre-existing changes. No push.',
     ['files', 'message'], {
       files: { type: 'array', minItems: 1, items: { type: 'string' } }, message: 'string', commandId: 'string',
-    }, ['pm', 'worker']),
+    }),
   tool('agora_configure',
     'Chief only in direct user conversation. Inspect workspace directories and wave budget, then preview or apply a team/budget YAML patch. Creates project PMs and their Workers and syncs agora.config.yaml. No wave.',
     ['action'], {
@@ -172,11 +178,14 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
 ];
 
 // Keep infrequent operations discoverable without sending their entire schemas on every turn.
-export function sessionCatalog(role: AgentRole, profile: 'normal' | 'idle' | 'review' | 'readonly' | 'formal') {
+export function sessionCatalog(role: AgentRole, profile: 'normal' | 'idle' | 'review' | 'readonly' | 'formal' | 'task', checks = false) {
   const tools = ROLE_TOOL_CATALOG.filter(t => t.allowedRoles.includes(role));
   const always = new Set(['agora_context', 'agora_handoff']);
+  if (checks && profile === 'task') always.add('agora_check');
+  if (profile === 'readonly' || profile === 'task') always.add('agora_collaborate');
   if (profile !== 'review') {
     if (role === 'chief') {
+      if (profile === 'task') always.add('agora_commit');
       always.add('agora_configure');
       always.add('agora_manage_project');
     } else {
@@ -189,18 +198,21 @@ export function sessionCatalog(role: AgentRole, profile: 'normal' | 'idle' | 're
     if (t.name !== 'agora_handoff') return t;
     if (role === 'worker') return workerHandoff(profile === 'formal' ? 'formal' : 'task');
     const fields = t.inputSchema.properties as Record<string, Property>;
+    const executing = profile === 'task' || profile === 'readonly';
     const keep = profile === 'review' ? ['artifactId', 'verdict', 'note'] :
-      ['waveId', 'projectId', 'assignee', 'acceptor', 'title', 'acceptanceCriteria', 'targetDir', 'readOnly',
-        'reviewerWorkerId', 'requestedWorkerIds', 'workerModels', 'artifactId', 'verdict', 'note',
-        ...(role === 'chief' ? ['itemId'] : ['kind', 'versionRef', 'evidence', 'checksPassed'])];
+      ['waveId', 'projectId', 'assignee', 'acceptor', 'title', 'acceptanceCriteria', 'targetDir', 'scopeDir', 'readOnly',
+        'reviewerWorkerId', 'requestedWorkerIds', 'workerModels', 'review', 'artifactId', 'verdict', 'note',
+        ...(role === 'chief' ? ['itemId'] : []),
+        ...(role !== 'chief' || executing ? ['kind', 'versionRef', 'evidence', 'checksPassed'] : [])];
     const action = profile === 'review' ? choices('review_artifact') :
-      choices('delegate', 'review_artifact', role === 'chief' ? 'consult' : 'submit_artifact');
+      choices('delegate', 'review_artifact', ...(role === 'chief' ? ['consult'] : []),
+        ...(role !== 'chief' || executing ? ['submit_artifact'] : []));
     return tool(t.name, profile === 'review' ? 'Decide the assigned version. Give a specific reason for rework.' :
       'Delegate or review. Set reviewerWorkerId for direct peer review. Use agora_more for presets.',
       ['action'], { action, commandId: 'string', ...Object.fromEntries(keep.map(k => [k, fields[k]!])) }, [role]);
   });
   const more = tools.filter(t => !always.has(t.name) || (role !== 'worker' && t.name === 'agora_handoff'))
-    .filter(t => t.name !== 'agora_commit').map(t => t.name);
+    .filter(t => !['agora_commit','agora_check'].includes(t.name)).map(t => t.name);
   direct.push(tool('agora_more', 'Pass name to inspect an additional tool. Include arguments to execute it.',
     ['name'], { name: choices(...more), arguments: 'object' }, [role]));
   return direct;

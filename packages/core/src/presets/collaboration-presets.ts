@@ -124,6 +124,26 @@ export class CollaborationPresetService {
     return p;
   }
 
+  fromRequest(caller: AgentPrincipal, commandId: string, input: Record<string, unknown>) {
+    const field = (key: string) => typeof input[key] === 'string' ? input[key] : undefined;
+    const kind = field('kind')?.replace(/^\//, '');
+    const base = { waveId: field('waveId') ?? '', projectId: field('projectId') ?? '', goal: field('goal') ?? '',
+      acceptanceCriteria: field('acceptanceCriteria') };
+    if (kind === 'compare') return this.launch(caller, commandId, {
+      ...base, kind, ...CompareQuorumSchema.parse(input), useWorktrees: input.useWorktrees === true,
+      workerIds: Array.isArray(input.workerIds) ? input.workerIds.map(String) : [],
+    });
+    const targetDir = field('targetDir');
+    if (kind === 'review' || kind === 'peer') return this.launch(caller, commandId, {
+      ...base, kind, targetDir, authorWorkerId: field('authorWorkerId') ?? '', reviewerWorkerId: field('reviewerWorkerId') ?? '',
+    });
+    if (kind === 'plan-exec') return this.launch(caller, commandId, {
+      ...base, kind, targetDir, plannerAgentId: field('plannerAgentId'), executorWorkerId: field('executorWorkerId') ?? '',
+      requireHumanPlanApproval: input.requireHumanPlanApproval === true,
+    });
+    invalid('INVALID_PRESET', 'Unknown collaboration preset');
+  }
+
   launch(
     caller: AgentPrincipal,
     commandId: string,

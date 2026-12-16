@@ -70,6 +70,7 @@ interface ActiveCodexTurn extends StdioActiveTurn {
 
 interface CodexSessionState extends StdioSessionState<ActiveCodexTurn, PendingCodexRequest> {
   readonly permissionMode: PermissionMode;
+  readonly allowNetwork?: boolean;
   readonly writableRoots: readonly string[];
   readonly effort?: import('@agora/protocol').ReasoningEffort;
   readonly model?: string;
@@ -99,13 +100,13 @@ const LEGACY_DECISION_MAP: Record<string, string> = {
   denied: 'denied',
 };
 
-function buildCodexSandboxPolicy(mode: PermissionMode, writableRoots: readonly string[]): JsonObject {
+function buildCodexSandboxPolicy(mode: PermissionMode, writableRoots: readonly string[], networkAccess = false): JsonObject {
   return mode === 'plan'
     ? { type: 'readOnly', networkAccess: false }
     : {
         type: 'workspaceWrite',
         writableRoots: [...writableRoots],
-        networkAccess: false,
+        networkAccess,
         excludeSlashTmp: false,
         excludeTmpdirEnvVar: false,
       };
@@ -251,6 +252,8 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
         nativeSessionId: returnedId,
         capabilities,
         permissionMode: input.permissionMode,
+        allowNetwork: input.permissionMode !== 'plan' && input.requestedIsolationMode !== 'strict' &&
+          (input.workspaceTrust === 'trusted' || input.workspaceTrust === 'autonomous'),
         ...(typeof threadResp.model === 'string' ? { confirmedModel: threadResp.model } : {}),
         writableRoots,
         ...(input.effort ? { effort: input.effort } : {}),
@@ -300,7 +303,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
               input: [{ type: 'text', text: input.prompt }],
               cwd: session.cwd,
               approvalPolicy,
-              sandboxPolicy: buildCodexSandboxPolicy(session.permissionMode, session.writableRoots),
+              sandboxPolicy: buildCodexSandboxPolicy(session.permissionMode, session.writableRoots, session.allowNetwork),
               ...(session.model ? { model: session.model } : {}),
               ...(session.effort ? { effort: session.effort } : {}),
             },

@@ -1,3 +1,4 @@
+import { canWriteTask, trustLevel } from './trust.js';
 import { fields } from '../support.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
@@ -18,7 +19,7 @@ function roleInstructions(principal: AgentPrincipal, custom?: string): string {
   const review = '收到 [COORD:REVIEW_ARTIFACT] 时，根据验收标准检查指定版本及跨模块影响，用 agora_handoff(review_artifact) 接受或退回。验证失败须退回，一次列全阻塞项。复审聚焦改动与未解决问题，非阻塞建议不单独启动返工。';
   if (principal.role === 'chief') {
     return [base,
-      '按 focusPaths 和职责分工。同一仓库的跨包改动优先交给一位主责 PM 一并实现并测试，无需为配套修改拆单。独立需求可一次派给多个 PM，调度器负责并行隔离。纯分析或检查使用 readOnly=true。',
+      '在 [TASK] 中能独立完成就直接执行，按需用 agora_collaborate 一次请求多名成员。协调轮按 focusPaths 派单，跨包改动优先由一位主责成员一起完成。纯分析使用 readOnly=true。',
       '通过 delegate 将任务直接交给已有 Worker 或 PM，指定 reviewerWorkerId 可让同项目另一位 Worker 直接验收。无 PM 的项目直接交给 Worker。简单任务可以由 PM 直接执行。需要独立审阅计划、互审、讨论或第二意见时，用 agora_handoff(action="consult", projectId, title, acceptanceCriteria, itemId?, reviewerWorkerId?, workerModels?) 直接邀请一位只读审阅者。itemId 指定 council 看板材料。无需 PM 中转、额外作者或复制看板。你直接验收其报告，需要再审时退回并给出修订与问题。',
       '用户指定模型时按 reviewerWorkerId 填 workerModels，例如 {"reviewer":{"adapter":"codex-app-server","model":"gpt-6.3-astra","effort":"xhigh"}}。根据工具返回的实际绑定报告，禁止仅在任务标题或回复中声明型号。',
       '拆分、合并、迁仓、重划项目边界或裁撤时，用 agora_reorg preview 提供 sources 项目 ID 列表、targets 项目配置（含 projectId）和 kind，等待用户确认开始。用 inspect_assets 查看结项报告和核验资产，提交 allocation。每个目标都需要 onboardingBriefs，每个契约都需明确移交或弃用。不要复制私聊或草稿。',
@@ -29,14 +30,14 @@ function roleInstructions(principal: AgentPrincipal, custom?: string): string {
     ].join('\n');
   }
   if (principal.role === 'worker') {
-    return custom ? base : `${base}\n完成本项目任务后用 agora_handoff(submit_artifact) 提交固定版本和检查结果，交由任务指定的验收人验收。`;
+    return custom ? base : `${base}\n按本轮交付要求回答，说明结果和未完成的检查。`;
   }
   return [base,
     '用户明确要求创建 Worker 时必须创建，即使任务很简单。先用 agora_manage_worker(list) 核对已按要求创建的成员，缺少的用 agora_manage_worker(create) 补齐，按用户要求分工。不得用自己执行代替明确的建员要求。',
     '没有明确建员要求时，能独立高效完成的任务默认亲自执行。仅在并行、专业分工、上下文隔离或独立审查有实际收益时按需创建 Worker。可用 agora_handoff(delegate) 委派。',
     '两名 Worker 分工开发和审核时，优先用 delegate 指定 assignee 与 reviewerWorkerId。审核者直接验收同一任务，退回后原作者按 note 修复。只等待这一个任务。仅在明确需要独立报告时使用 review 预设。避免重复创建整组任务、抄写历史意见或多次全量测试。',
-    '在 [TASK] 轮次执行本项目任务、测试并用 agora_handoff(submit_artifact) 提交固定版本，交由独立验收人评审。协调轮次只做协调和验收，不修改项目文件。',
-    '如需等待委派结果，用 agora_dependency(request) 绑定子任务的 targetTaskId 和 handlerAgentId，多项用一次 agora_ask_parallel。登记后结束本轮，待子任务验收后再继续。',
+    '在 [TASK] 轮次执行本项目任务并按本轮要求交付。协调轮次只做协调和验收，不修改项目文件。',
+    '委托并等待结果时用 agora_collaborate，多个需求一次传 agents，登记后结束本轮。低频工具通过 agora_more 查询。',
     review,
   ].join('\n');
 }
@@ -97,6 +98,9 @@ export interface ActiveCoordinationExecution {
 }
 
 export interface ActiveTaskExecution extends ActiveCoordinationExecution {
+  settling?: boolean;
+  check?: Promise<import('./checks.js').CheckResult>;
+  checks?: Map<string, Pick<import('./checks.js').CheckResult, 'ok' | 'version'>>;
   readonly baseCommit?: string;
   readonly initialChanges?: Set<string> | null;
   readonly targetDir: string | null;
@@ -311,7 +315,11 @@ export class SessionRegistry {
     const setupOnly = principal.role === 'chief' && this.host.team.setupOnly;
     const { fileScope } = freshPrincipal;
     const taskDir = contextTask?.targetDir;
-    const writeDir = taskDir && fileScope.writableRoots.includes(taskDir) ? taskDir : null;
+    const task = contextTaskId && this.host.store.getTask(contextTaskId);
+    const writeDir = taskDir && task && canWriteTask(this.host.store, task, freshPrincipal, taskDir) ? taskDir : null;
+    const workspaceTrust = writeDir && this.host.config.runtime.fileIsolationMode !== 'strict'
+      ? trustLevel(this.host.store) : 'strict';
+    const interactive = !!(freshPrincipal.role === 'chief' && contextTaskId && this.host.store.getSetting('interactive:' + contextTaskId));
     const isConsultTask = Boolean(contextTaskId && this.host.store.getSetting('consult:' + contextTaskId));
     const isFrozen = Boolean(
       freshPrincipal.projectId &&
@@ -325,7 +333,7 @@ export class SessionRegistry {
       isolationContext?.profile === 'org_allocate' ||
       isolationContext?.profile === 'org_offboard' ||
       isolationContext?.profile === 'coord_readonly' ||
-      (!writeDir && (principal.role !== 'chief' || !!contextTask));
+      !writeDir;
     const desiredCwd = writeDir ?? fileScope.projectRoots[0]!;
     const canonicalDesiredCwd = canonicalCwd(desiredCwd);
 
@@ -345,7 +353,7 @@ export class SessionRegistry {
       : isolationContext
         ? isolationContext.scopeId
         : contextTaskId
-          ? (isConsultTask ? 'consult:' + contextTaskId : 'task:' + contextTaskId)
+          ? (interactive ? 'interactive:' + (task && task.projectId) : isConsultTask ? 'consult:' + contextTaskId : 'task:' + contextTaskId)
           : reviewing
             ? 'review:ephemeral:' + randomUUID()
             : 'coord:direct';
@@ -398,6 +406,8 @@ export class SessionRegistry {
         writableRoots: writeDir ? [canonicalCwd(writeDir)] : [],
         permissionMode: effectivePermissionMode,
         isolationMode: effectiveIsolationMode,
+        workspaceTrust,
+        checks: this.host.store.getSetting('local.checks'),
         engineKind: binding.engineKind,
         model: binding.model ?? null,
         effort: binding.effort ?? null,
@@ -490,6 +500,7 @@ export class SessionRegistry {
         principal: sessionPrincipal,
         cwd,
         requestedIsolationMode: effectiveIsolationMode,
+        workspaceTrust,
         ...(binding.model ? { model: binding.model } : {}),
         ...(binding.effort ? { effort: binding.effort } : {}),
         permissionMode: effectivePermissionMode,
