@@ -1023,7 +1023,7 @@ it('passes an explicitly named Astra reviewer a frozen plan, returns directly to
   expect(readFileSync(a.configFile, 'utf8')).not.toContain('critic');
 });
 
-it('pins a model by local member name and honors a single explicit model on a legacy PM request', async () => {
+it('pins a model by local member name without silently changing delegate to consult', async () => {
   const a = await setup();
   const { store } = a.org;
   a.turns.mockImplementationOnce(async () => {
@@ -1032,7 +1032,8 @@ it('pins a model by local member name and honors a single explicit model on a le
   });
   const out = await a.cli('auto', '使用 gpt-6.3-astra xhigh 审核');
   expect(out.code, out.err).toBe(0);
-  expect(store.listTasks().map(t => t.assignee)).toEqual(['p/reviewer']);
+  expect(store.listTasks().map(t => t.assignee)).toEqual(['p/pm']);
+  expect(store.getSetting('consult:' + store.listTasks()[0]!.taskId)).toBeUndefined();
   expect(a.org.models.list().find(m => m.agentId === 'p/reviewer')).toMatchObject({ model: 'gpt-6.3-astra', effort: 'xhigh' });
 });
 

@@ -74,6 +74,7 @@ export abstract class WorkspaceStore extends SqlStore {
   }
 
   clearSessionCheckpoint(hostSessionId: string): void {
+    this.setSetting('taskSessions:' + hostSessionId, undefined);
     this.db.prepare('DELETE FROM session_checkpoints WHERE workspace_id = ? AND host_session_id = ?')
       .run(this.workspaceId, hostSessionId);
   }
@@ -99,13 +100,25 @@ export abstract class WorkspaceStore extends SqlStore {
     'hostSessionId' | 'agentId' | 'engineKind' | 'nativeSessionId' | 'principalGeneration' | 'lastTaskId',
     'cwd'>): void {
     const now = this.clock.now();
+    const key = 'taskSessions:' + input.hostSessionId;
+    // Save the displaced task, never an approval, setup or coordination session.
+    const previous = this.getSessionCheckpoint(input.hostSessionId);
+    if (previous?.lastTaskId?.startsWith('iso:v1:task_') && previous.lastTaskId !== input.lastTaskId) {
+      const saved = this.getSetting<PersistedSessionCheckpoint[]>(key) ?? [];
+      this.setSetting(key, [previous, ...saved.filter(s => s.lastTaskId !== previous.lastTaskId &&
+        s.nativeSessionId !== previous.nativeSessionId)].slice(0, 8));
+    }
     this.insert('session_checkpoints', { ...input, updatedAt: now }, [
       'agentId', 'engineKind', 'nativeSessionId', 'principalGeneration', 'lastTaskId', 'cwd', 'updatedAt',
     ]);
   }
 
-  getSessionCheckpoint(hostSessionId: string): PersistedSessionCheckpoint | null {
-    return this.one('session_checkpoints', { hostSessionId });
+  getSessionCheckpoint(hostSessionId: string, scope?: string): PersistedSessionCheckpoint | null {
+    const current = this.one('session_checkpoints', { hostSessionId });
+    if (!scope || !current || current.lastTaskId === scope) return current;
+    if (!scope.startsWith('iso:v1:task_')) return null;
+    return this.getSetting<PersistedSessionCheckpoint[]>('taskSessions:' + hostSessionId)
+      ?.find(s => s.hostSessionId === hostSessionId && s.lastTaskId === scope && s.nativeSessionId !== current.nativeSessionId) ?? null;
   }
 
   upsertProject(input: Input<ProjectRecord,

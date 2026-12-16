@@ -1116,6 +1116,15 @@ export class AgoraOrchestrator {
   }
 
   /** Returns host-bound active execution context (taskId, attemptId, turnId) for an agent (used by MCP tools). */
+  confirmedModel(agentId: string): string | undefined {
+    const bound = this.sessions.boundSessions.get(this.workspaceId + ':' + agentId);
+    return bound && bound.binding === this.agentBindings.get(agentId) ? bound.openResult.confirmedModel : undefined;
+  }
+
+  isReviewing(agentId: string) {
+    return [...this.sessions.activeCoordinationExecutions.values()].some(e => e.agentId === agentId && e.reviewing);
+  }
+
   activePeerArtifact(agentId: string): string | undefined {
     for (const turn of this.sessions.activeCoordinationExecutions.values()) {
       if (turn.agentId === agentId) return turn.peerArtifactId;

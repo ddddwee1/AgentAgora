@@ -251,6 +251,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
         nativeSessionId: returnedId,
         capabilities,
         permissionMode: input.permissionMode,
+        ...(typeof threadResp.model === 'string' ? { confirmedModel: threadResp.model } : {}),
         writableRoots,
         ...(input.effort ? { effort: input.effort } : {}),
         ...(input.model ? { model: input.model } : {}),

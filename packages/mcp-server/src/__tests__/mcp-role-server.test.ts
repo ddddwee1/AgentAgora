@@ -91,6 +91,13 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     expect(pm1Tools).not.toContain('agora_manage_project');
     expect(w1Tools).not.toContain('agora_manage_project');
     expect(w1Tools).not.toContain('agora_manage_worker');
+    expect(w1Tools).toContain('agora_more');
+    expect(router.callTool(w1Tok, 'agora_more', { name: 'agora_board' })).toHaveProperty('inputSchema');
+    expect(() => router.callTool(w1Tok, 'agora_more', { name: 'agora_manage_project', arguments: {} })).toThrow();
+    expect(() => router.callTool(w1Tok, 'agora_more', { name: 'agora_more' })).toThrow();
+    expect(router.callTool(w1Tok, 'agora_more', {
+      name: 'agora_board', arguments: { action: 'read', scopeId: 'project:p1' },
+    })).toMatchObject({ indexOnly: true });
 
     // Worker cannot call Chief/PM tools or read project:p2 channel
     expect(() => router.callTool(w1Tok, 'agora_manage_project', { action: 'create' })).toThrow(PolicyForbiddenError);

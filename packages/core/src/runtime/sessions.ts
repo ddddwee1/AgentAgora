@@ -81,6 +81,7 @@ function canonicalCwd(dir: string): string {
 
 export interface ActiveCoordinationExecution {
   readonly peerArtifactId?: string;
+  readonly reviewing?: boolean;
   readonly turnId: string;
   readonly waveId?: string;
   readonly agentId: string;
@@ -414,7 +415,6 @@ export class SessionRegistry {
       principalGeneration: freshPrincipal.generation, lastTaskId: isolationKey, cwd,
     });
     const existing = this.boundSessions.get(hostSessionId);
-    let closedForIsolationChange = false;
     let activeRelease = releaseReservation;
     if (existing) {
       if (
@@ -446,7 +446,6 @@ export class SessionRegistry {
           pendingRelease();
           releaseReservation();
         };
-        closedForIsolationChange = true;
       } catch (err) {
         releaseReservation();
         throw err;
@@ -462,15 +461,15 @@ export class SessionRegistry {
       // Native session resume (R3c): cold-resume persisted checkpoint ONLY when the FULL isolation key
       // (task/review scope + session profile + scope/policy digest), engine, generation, and cwd match exactly,
       // and never if tainted or legacy ambiguous (e.g. deprecated '__review__').
-      const checkpoint = this.host.store.getSessionCheckpoint(hostSessionId);
+      const checkpoint = this.host.store.getSessionCheckpoint(hostSessionId, isolationKey);
       const checkpointCwdMatches =
         Boolean(checkpoint?.cwd) && canonicalCwd(checkpoint!.cwd!) === canonicalDesiredCwd;
       let requestedResumeId: string | undefined;
       if (
-        !setupOnly && !closedForIsolationChange &&
+        !setupOnly &&
         checkpoint &&
         checkpointCwdMatches &&
-        checkpoint.engineKind === binding.engineKind &&
+        checkpoint.agentId === freshPrincipal.agentId && checkpoint.engineKind === binding.engineKind &&
         checkpoint.principalGeneration === freshPrincipal.generation &&
         checkpoint.lastTaskId === isolationKey
       ) {

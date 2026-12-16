@@ -723,7 +723,9 @@ function modelCard(m) {
   return div(
     'tile',
     div('cardHead', el('b', '', name(m.agentId)), tag(m.engineKind === 'agy-acp' ? 'Gemini' : 'Codex')),
-    p(modelLabel(m)),
+    p('请求  ' + (m.requestedModel || '沿用配置')),
+    p('绑定  ' + modelLabel(m)),
+    p('引擎确认  ' + (m.confirmedModel || '暂无确认'), 'muted'),
     m.hold && p(m.hold.message, 'warn'),
     div(
       'actions',

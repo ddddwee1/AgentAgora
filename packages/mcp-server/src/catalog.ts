@@ -170,3 +170,38 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       note: 'string', proposalId: 'string', reason: 'string', skillMarkdown: 'string',
     }),
 ];
+
+// Keep infrequent operations discoverable without sending their entire schemas on every turn.
+export function sessionCatalog(role: AgentRole, profile: 'normal' | 'idle' | 'review' | 'readonly' | 'formal') {
+  const tools = ROLE_TOOL_CATALOG.filter(t => t.allowedRoles.includes(role));
+  const always = new Set(['agora_context', 'agora_handoff']);
+  if (profile !== 'review') {
+    if (role === 'chief') {
+      always.add('agora_configure');
+      always.add('agora_manage_project');
+    } else {
+      if (role === 'pm') always.add('agora_manage_worker');
+      if (role === 'worker' && profile === 'idle') always.add('agora_tool');
+      if (profile !== 'readonly' && profile !== 'formal') always.add('agora_commit');
+    }
+  }
+  const direct = tools.filter(t => always.has(t.name)).map(t => {
+    if (t.name !== 'agora_handoff') return t;
+    if (role === 'worker') return workerHandoff(profile === 'formal' ? 'formal' : 'task');
+    const fields = t.inputSchema.properties as Record<string, Property>;
+    const keep = profile === 'review' ? ['artifactId', 'verdict', 'note'] :
+      ['waveId', 'projectId', 'assignee', 'acceptor', 'title', 'acceptanceCriteria', 'targetDir', 'readOnly',
+        'reviewerWorkerId', 'requestedWorkerIds', 'workerModels', 'artifactId', 'verdict', 'note',
+        ...(role === 'chief' ? ['itemId'] : ['kind', 'versionRef', 'evidence', 'checksPassed'])];
+    const action = profile === 'review' ? choices('review_artifact') :
+      choices('delegate', 'review_artifact', role === 'chief' ? 'consult' : 'submit_artifact');
+    return tool(t.name, profile === 'review' ? 'Decide the assigned version. Give a specific reason for rework.' :
+      'Delegate or review. Set reviewerWorkerId for direct peer review. Use agora_more for presets.',
+      ['action'], { action, commandId: 'string', ...Object.fromEntries(keep.map(k => [k, fields[k]!])) }, [role]);
+  });
+  const more = tools.filter(t => !always.has(t.name) || (role !== 'worker' && t.name === 'agora_handoff'))
+    .filter(t => t.name !== 'agora_commit').map(t => t.name);
+  direct.push(tool('agora_more', 'Pass name to inspect an additional tool. Include arguments to execute it.',
+    ['name'], { name: choices(...more), arguments: 'object' }, [role]));
+  return direct;
+}

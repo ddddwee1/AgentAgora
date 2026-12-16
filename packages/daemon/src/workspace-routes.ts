@@ -7,7 +7,7 @@ import {
 } from '@agora/protocol';
 import { randomUUID } from 'node:crypto';
 import {
-  consult, type AgoraOrchestrator, type InboxDeliveryStatus, type WorktreeOperationPhase, UserWorkspace, validName,
+  catalogChoice, consult, type AgoraOrchestrator, type InboxDeliveryStatus, type WorktreeOperationPhase, UserWorkspace, validName,
   CommonsCoordinator, EntityNotFoundError,
 } from '@agora/core';
 import { RoleScopedMcpRouter } from '@agora/mcp-server';
@@ -71,11 +71,21 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
     return caller;
   };
   switch (method) {
-    case 'workspace.consult': {
+    case 'workspace.consult': return (async () => {
       ws.models.refresh();
       const chief = store.listPrincipals().find(a => a.active && a.role === 'chief');
       if (!chief) throw new EntityNotFoundError('Chief', workspaceId);
       const title = String(p.text ?? '').trim();
+      const chosen = p.model ? await (async () => {
+        const adapter = p.adapter ? ProductionEngineKindSchema.parse(p.adapter) : undefined;
+        const list = adapter ? [adapter] : ProductionEngineKindSchema.options;
+        const catalogs = await Promise.all(list.flatMap(id => {
+          const provider = ws.hasProvider(id) && ws.getProvider(id);
+          return provider && provider.modelCatalog ? [provider.modelCatalog()] : [];
+        }));
+        const choice = ModelChoiceSchema.parse({adapter: adapter ?? 'codex-app-server', model: p.model, effort: p.effort});
+        return catalogChoice(choice.model!, catalogs, adapter, choice.effort);
+      })() : undefined;
       if (!title || !p.projectId) throw new Error('请指定项目和审阅要求');
       const { result } = store.executeIdempotentCommand({ actorKey, commandId, commandType: method, payload: p,
         handler: () => {
@@ -85,15 +95,12 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
           store.appendChannelMessage({ scopeId: 'root', fromActor: actorKey, toActor: 'agent:' + chief.agentId,
             body: title, metadata: { waveId } });
           const reviewerWorkerId = String(p.worker ?? 'reviewer-' + randomUUID().slice(0, 8));
-          const workerModels = p.model ? { [reviewerWorkerId]: ModelChoiceSchema.parse({
-            adapter: p.adapter ?? (String(p.model).startsWith('gemini-') ? 'agy-acp' : 'codex-app-server'),
-            model: p.model, effort: p.effort,
-          }) } : undefined;
+          const workerModels = chosen ? { [reviewerWorkerId]: chosen } : undefined;
           const { reviewer } = consult(ws, chief, { waveId, projectId: p.projectId, title, reviewerWorkerId, workerModels, itemId: p.itemId });
           return { waveId, reviewer };
         } });
       return userWorkspace.run(result.waveId).then(summary => ({ ...summary as object, reviewer: result.reviewer }));
-    }
+    })();
     case 'workspace.submit': {
       ws.models.refresh();
       return userWorkspace.submit(actorKey, commandId, {

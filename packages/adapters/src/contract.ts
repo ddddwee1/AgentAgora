@@ -28,6 +28,7 @@ export interface OpenSessionInput {
 }
 
 export interface OpenSessionResult {
+  readonly confirmedModel?: string;
   readonly nativeSessionId: string;
   readonly connectionInstanceId: string;
   readonly connectionGeneration: number;

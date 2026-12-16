@@ -29,6 +29,8 @@ export const ModelHoldSchema = z.object({
 });
 export type ModelHold = z.infer<typeof ModelHoldSchema>;
 export const MemberModelSchema = z.object({
+  requestedModel: z.string().optional(),
+  confirmedModel: z.string().optional(),
   agentId: z.string(),
   engineKind: EngineKindSchema,
   model: z.string().optional(),

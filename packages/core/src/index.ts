@@ -24,3 +24,4 @@ export * from './orchestrator.js';
 export { consult, workerSelections, requireModel } from './org/staffing.js';
 export * from './workspace.js';
 export { teamInstructions, type PromoteWorkerOptions } from './org/team.js';
+export { catalogChoice } from './org/model-directory.js';

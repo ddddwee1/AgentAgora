@@ -340,6 +340,14 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
         expect(openCalls).toHaveLength(2);
         expect(closeCalls).toContain('ws-m1:p1/w1');
         expect(openCalls[1]?.resumeNativeSessionId).toBeUndefined();
+
+        const saved = orch.store.getSessionCheckpoint('ws-m1:p1/w1');
+        await orch.dispatchTaskAttempt(tA.taskId, { prompt: 'return to A' });
+        expect(openCalls[2]?.resumeNativeSessionId).toBeTruthy();
+        expect(openCalls[2]?.resumeNativeSessionId).not.toBe(saved?.nativeSessionId);
+        orch.store.clearSessionCheckpoint('ws-m1:p1/w1');
+        await orch.dispatchTaskAttempt(tB.taskId, { prompt: 'after reset' });
+        expect(openCalls[3]?.resumeNativeSessionId).toBeUndefined();
       } finally {
         await orch.shutdown();
       }

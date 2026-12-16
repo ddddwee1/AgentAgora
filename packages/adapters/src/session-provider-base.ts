@@ -40,6 +40,7 @@ export interface BaseActiveTurn {
 }
 
 export interface BaseSessionState<TTurn extends BaseActiveTurn> {
+  readonly confirmedModel?: string;
   readonly hostSessionId: string;
   readonly nativeSessionId: string;
   readonly connectionInstanceId: string;
@@ -218,6 +219,7 @@ export abstract class BaseSessionProvider<
       connectionGeneration: session.connectionGeneration,
       resumed,
       capabilities: session.capabilities,
+      ...(session.confirmedModel ? { confirmedModel: session.confirmedModel } : {}),
     };
   }
 }

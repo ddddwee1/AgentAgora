@@ -27,6 +27,7 @@ interface ModelRuntime extends MemberRuntime {
   readonly scheduler: Pick<ThreePoolScheduler, 'setQuotaWaiting'>;
   getProvider(kind: EngineKind): unknown;
   isModelPending(agentId: string): boolean;
+  confirmedModel?(agentId: string): string | undefined;
   closeStaleModelSession(agentId: string): void;
   resolveMemberModel(principal: AgentPrincipal, input?: ModelInput): AgentRuntimeBinding;
   registerAgent(principal: AgentPrincipal, binding: AgentRuntimeBinding): void;
@@ -226,6 +227,8 @@ export class MemberModels {
     const holds = this.holds;
     return Array.from(this.bindings, ([agentId, b]) => ({
       agentId, ...fields(b, 'engineKind', 'model', 'effort'), fallbacks: b.fallbacks ?? [],
+      requestedModel: b.runtimeOverride ? b.model : b.modelInput?.model,
+      confirmedModel: this.org.confirmedModel?.(agentId),
       pending: this.org.isModelPending(agentId),
       hold: holds.find(h => h.agentId === agentId),
     })).sort((a, b) => a.agentId.localeCompare(b.agentId));

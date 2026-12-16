@@ -1017,6 +1017,7 @@ export class TurnDispatcher {
       activeCoord = {
         ...startExecution(agentId, hostSessionId, turnId, ownerToken, provider, input.signal),
         peerArtifactId: peerId,
+        reviewing: !!peerId || input.prompt.startsWith('[COORD:REVIEW_ARTIFACT]'),
         waveId: input.waveId,
         principalGeneration: principal.generation,
         scopes: allowedCoordScopes,

@@ -179,7 +179,9 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const modelRows = panel === 'model' && member ? [
     '成员    ' + focus,
     '引擎    ' + member.engineKind,
-    '型号    ' + (member.model ?? '未载入'),
+    '请求    ' + (member.requestedModel ?? '沿用配置'),
+    '绑定    ' + (member.model ?? '未载入'),
+    '引擎确认  ' + (member.confirmedModel ?? '暂无确认'),
     '推理    ' + (member.effort ?? '未载入') + (member.pending ? ' · 下轮生效' : ''),
   ].flatMap(line => wrapRows(line, width)) : [];
   const hasActions = task || panel === 'remote';

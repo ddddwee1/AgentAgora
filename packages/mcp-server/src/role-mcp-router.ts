@@ -6,7 +6,7 @@ import {
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
 
-import { ROLE_TOOL_CATALOG, workerHandoff, type McpToolDescriptor } from './catalog.js';
+import { ROLE_TOOL_CATALOG, sessionCatalog, workerHandoff, type McpToolDescriptor } from './catalog.js';
 export type { McpToolDescriptor } from './catalog.js';
 
 export class RoleScopedMcpRouter {
@@ -20,8 +20,8 @@ export class RoleScopedMcpRouter {
   listToolsForToken(token: string): McpToolDescriptor[] {
     const principal = this.authenticate(token);
     const tools = ROLE_TOOL_CATALOG.filter((tool) => tool.allowedRoles.includes(principal.role));
-    if (principal.role !== 'worker') return tools;
     const org = this.orchestrator;
+    if (principal.role !== 'worker') return sessionCatalog(principal.role, org.isReviewing(principal.agentId) ? 'review' : 'normal');
     if (org.activePeerArtifact(principal.agentId)) return [workerHandoff('peer')];
     const active = org.getActiveExecutionContextForAgent(principal.agentId);
     if (active && org.store.getSetting('consult:' + active.taskId)) {
@@ -29,12 +29,23 @@ export class RoleScopedMcpRouter {
     }
     const formal = active && org.store.getSetting('formalReview:' + active.taskId);
     const readOnly = active && org.store.getTask(active.taskId)?.readOnly;
-    return tools.filter(t => !readOnly || t.name !== 'agora_commit')
-      .map(t => t.name === 'agora_handoff' ? workerHandoff(formal ? 'formal' : 'task') : t);
+    return sessionCatalog('worker', formal ? 'formal' : readOnly ? 'readonly' : active ? 'normal' : 'idle');
   }
 
   callTool(token: string, toolName: string, args: Record<string, unknown> = {}): unknown {
     const principal = this.authenticate(token);
+    if (toolName === 'agora_more') {
+      const catalog = this.listToolsForToken(token).find(t => t.name === 'agora_more');
+      const fields = catalog?.inputSchema.properties as { name: { enum: string[] } } | undefined;
+      const name = String(args.name ?? '');
+      const extra = ROLE_TOOL_CATALOG.find(t => t.name === name);
+      if (!extra || !fields?.name.enum.includes(name)) throw new PolicyForbiddenError('Tool unavailable in this session');
+      if (args.arguments === undefined) return { name, description: extra.description, inputSchema: extra.inputSchema };
+      if (!args.arguments || typeof args.arguments !== 'object' || Array.isArray(args.arguments)) {
+        throw new PolicyForbiddenError('Expected an arguments object');
+      }
+      return this.callTool(token, name, args.arguments as Record<string, unknown>);
+    }
     const descriptor = ROLE_TOOL_CATALOG.find((t) => t.name === toolName);
     if (!descriptor) {
       throw new PolicyForbiddenError(`Unknown MCP tool "${toolName}"`);
@@ -249,19 +260,6 @@ export class RoleScopedMcpRouter {
           }
           const assignee = String(args.assignee);
           const targetPrincipal = store.getPrincipal(assignee);
-          const goal = org.delegationGoal(args.waveId);
-          const namedReview = /(?:互审|审阅|审核|评审|审查|review)/i.test(goal) && /(?:计划|方案|plan|proposal)/i.test(goal) &&
-            !/(?:实施|实现|落地|编码|改代码|implement)/i.test(goal);
-          if (principal.role === 'chief' && (args.readOnly === true || namedReview)) {
-            if (targetPrincipal?.role === 'worker' && targetPrincipal.projectId === projectId) {
-              return direct({ ...args, reviewerWorkerId: assignee });
-            }
-            if (targetPrincipal?.role === 'pm' && targetPrincipal.projectId === projectId &&
-                Array.isArray(args.requestedWorkerIds) && args.requestedWorkerIds.length === 1 &&
-                (namedReview || /审[查核阅]|评审|互审|review/i.test(String(args.title)))) {
-              return direct({ ...args, readOnly: true, reviewerWorkerId: args.requestedWorkerIds[0] });
-            }
-          }
           if (args.workerModels && !args.requestedWorkerIds) throw new Error('workerModels 必须对应 requestedWorkerIds');
           if (!targetPrincipal || !targetPrincipal.active) {
             throw new PolicyForbiddenError(`Assignee "${assignee}" is not active`);

@@ -188,7 +188,8 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     }
 
     await this.applySessionOptions(transport, nativeSessionId, sessionResp, input, signal);
-    return { resumed, session: { nativeSessionId, resumed, capabilities } };
+    // ACP accepted the advertised model/config option, or already had the exact selection.
+    return { resumed, session: { nativeSessionId, resumed, capabilities, confirmedModel: input.model } };
   }
 
   startTurn(hostSessionId: string, input: StartTurnInput, signal?: AbortSignal): AsyncIterable<AgoraEvent> {
@@ -445,7 +446,10 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
         }
         return;
       }
-      await transport.request('session/set_config_option', { sessionId, configId: String(opt.id), value: matched }, { signal });
+      const response = await transport.request<JsonObject>('session/set_config_option', { sessionId, configId: String(opt.id), value: matched }, { signal });
+      const reported = asRecords(asRecord(response)?.configOptions).find(o => o.id === opt.id)?.currentValue;
+      if (strict && typeof reported === 'string' && reported !== matched)
+        throw new AdapterCapabilityError(this.kind, 'Model unavailable. Engine confirmed a different selection');
     };
 
     if (input.model) {
@@ -453,7 +457,10 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
       const availableModels = pickStrings(modelsObj?.availableModels, 'modelId', 'id');
       if (modelsObj?.currentModelId === input.model || availableModels.includes(input.model)) {
         if (modelsObj?.currentModelId !== input.model) {
-          await transport.request('session/set_model', { sessionId, modelId: input.model }, { signal });
+          const result = await transport.request<JsonObject>('session/set_model', { sessionId, modelId: input.model }, { signal });
+          const returned = asRecord(result)?.currentModelId ?? asRecord(result)?.modelId;
+          if (typeof returned === 'string' && returned !== input.model)
+            throw new AdapterCapabilityError(this.kind, 'Model unavailable. Engine confirmed a different selection');
         }
       } else {
         await setConfig('model', input.model, true);
