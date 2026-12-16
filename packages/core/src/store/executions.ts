@@ -40,6 +40,10 @@ export abstract class ExecutionsStore extends SqlStore {
       ['nativeTurnOrRpcId', 'terminalStatus', 'usage', 'endedAt']);
   }
 
+  getTurnRecord(turnId: string): (TurnRecord & { readonly connectionInstanceId?: string }) | null {
+    return this.one('turns', { turnId });
+  }
+
   createArtifact(params: Input<Artifact,
     'taskId' | 'attemptId' | 'kind' | 'versionRef' | 'checksPassed',
     'artifactId' | 'evidence'>): Artifact {
@@ -161,8 +165,21 @@ export abstract class ExecutionsStore extends SqlStore {
       status, this.clock.now(), this.workspaceId, targetDir, writeGeneration);
   }
 
-  deleteDirectoryLock(targetDir: string, writeGeneration: number): boolean {
-    return this.change(`DELETE FROM directory_locks WHERE workspace_id = ? AND target_dir = ? AND write_generation = ?`,
-      this.workspaceId, targetDir, writeGeneration);
+  deleteDirectoryLock(
+    targetDir: string,
+    writeGeneration: number,
+    owner?: { readonly intentId?: string; readonly holderAgentId?: string },
+  ): boolean {
+    const clauses = ['workspace_id = ?', 'target_dir = ?', 'write_generation = ?'];
+    const args: Array<string | number> = [this.workspaceId, targetDir, writeGeneration];
+    if (owner?.intentId !== undefined) {
+      clauses.push('intent_id = ?');
+      args.push(owner.intentId);
+    }
+    if (owner?.holderAgentId !== undefined) {
+      clauses.push('holder_agent_id = ?');
+      args.push(owner.holderAgentId);
+    }
+    return this.change(`DELETE FROM directory_locks WHERE ${clauses.join(' AND ')}`, ...args);
   }
 }

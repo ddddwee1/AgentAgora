@@ -7,6 +7,8 @@ import { WorkspaceStateStore } from '../store/state-store.js';
 export interface AgentRuntimeBinding {
   readonly fallbacks?: import('@agora/protocol').ModelChoice[];
   readonly userSelected?: boolean;
+  /** True when the active model comes from a runtime `models.select` override (persisted in SQLite only, never projected to YAML). */
+  readonly runtimeOverride?: boolean;
   readonly modelInput?: ModelInput;
   readonly engineKind: EngineKind;
   readonly model?: string;

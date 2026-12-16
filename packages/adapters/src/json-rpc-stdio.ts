@@ -290,16 +290,38 @@ export class JsonRpcStdioTransport {
     const pending = this.pending.get(requestKey(envelope.id as NativeRequestId));
     if (!pending) return;
 
-    const err = asRecord(envelope.error);
-    if (err) {
-      const code = typeof err.code === 'number' ? err.code : -32000;
-      const message = typeof err.message === 'string' ? err.message : 'Unknown RPC error';
-      pending.reject(new AdapterRpcError(pending.method, code, message, err.data));
-    } else {
-      // Invoke synchronous wire-order hook BEFORE resolving microtask promise.
-      pending.onResultSync?.(envelope.result);
-      pending.resolve(envelope.result);
+    const hasError = Object.prototype.hasOwnProperty.call(envelope, 'error') && envelope.error !== undefined && envelope.error !== null;
+    const hasResult = Object.prototype.hasOwnProperty.call(envelope, 'result') && envelope.result !== undefined;
+
+    if (hasError && hasResult) {
+      pending.reject(new Error(`Malformed JSON-RPC response for "${pending.method}": contains both result and error`));
+      return;
     }
+
+    if (hasError) {
+      const err = asRecord(envelope.error);
+      if (
+        err &&
+        typeof err.code === 'number' &&
+        Number.isInteger(err.code) &&
+        typeof err.message === 'string' &&
+        err.message.trim().length > 0
+      ) {
+        pending.reject(new AdapterRpcError(pending.method, err.code, err.message, err.data));
+      } else {
+        pending.reject(new Error(`Malformed JSON-RPC error response for "${pending.method}"`));
+      }
+      return;
+    }
+
+    if (!hasResult) {
+      pending.reject(new Error(`Malformed JSON-RPC response for "${pending.method}": missing both result and error`));
+      return;
+    }
+
+    // Invoke synchronous wire-order hook BEFORE resolving microtask promise.
+    pending.onResultSync?.(envelope.result);
+    pending.resolve(envelope.result);
   }
 
   private rejectAllPending(error: Error): void {

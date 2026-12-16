@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { createConnection, type Socket } from 'node:net';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
 import type {
-  ExecutionStopEvidence, PersistentWorkspaceEvent, PoolStatusSnapshot, ReconcileAction,
-  TransientStreamDelta, WaveRunSummary, WorkspaceSnapshot,
+  ExecutionStopEvidence, InboxReconcileAction, PersistentWorkspaceEvent, PoolStatusSnapshot, ReconcileAction,
+  TransientStreamDelta, WaveRunSummary, WorkspaceSnapshot, WorktreeReconcileAction,
 } from '@agora/protocol';
 
 export class DaemonClientError extends Error {
@@ -398,6 +398,60 @@ export class AgoraDaemonClient {
     force?: boolean;
   }): Promise<unknown> {
     return this.command('worktree.cleanup', params);
+  }
+
+  listWorktreeOperations(params?: {
+    workspaceId?: string;
+    worktreeId?: string;
+    taskId?: string;
+    phase?: string;
+  }): Promise<unknown> {
+    return this.request('worktree.operations', {
+      workspaceId: params?.workspaceId || undefined,
+      worktreeId: params?.worktreeId || undefined,
+      taskId: params?.taskId || undefined,
+      phase: params?.phase || undefined,
+    });
+  }
+
+  reconcileWorktreeOperation(params: WorktreeCommand & {
+    intentId: string;
+    action: WorktreeReconcileAction;
+    expectedWriteGeneration?: number;
+    confirmedStopped?: boolean;
+    note?: string;
+  }): Promise<unknown> {
+    return this.command('worktree.reconcile', params);
+  }
+
+  listInboxDeliveries(params?: {
+    workspaceId?: string;
+    recipientAgentId?: string;
+    status?: string;
+    scope?: string;
+    turnLease?: string;
+    generation?: number;
+    staleOnly?: boolean;
+  }): Promise<unknown> {
+    return this.request('inbox.list', {
+      workspaceId: params?.workspaceId || undefined,
+      recipientAgentId: params?.recipientAgentId || undefined,
+      status: params?.status || undefined,
+      scope: params?.scope || undefined,
+      turnLease: params?.turnLease || undefined,
+      ...(params?.generation !== undefined ? { generation: params.generation } : {}),
+      ...(params?.staleOnly === true ? { staleOnly: true } : {}),
+    });
+  }
+
+  reconcileInboxDelivery(params: Command & {
+    messageId: string;
+    recipientAgentId: string;
+    action: InboxReconcileAction;
+    targetGeneration?: number;
+    note?: string;
+  }): Promise<unknown> {
+    return this.command('inbox.reconcile', params);
   }
 
   runPreset(params: Record<string, unknown>): Promise<unknown> {

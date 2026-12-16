@@ -49,12 +49,18 @@ type BufferedCodexInbound =
   | { readonly kind: 'notification'; readonly method: string; readonly params: JsonObject }
   | { readonly kind: 'server_request'; readonly id: NativeRequestId; readonly method: string; readonly params: JsonObject };
 
+interface PendingCodexSteer {
+  readonly text: string;
+  readonly onOutcome?: (result: Exclude<SteerTurnResult, 'queued'>) => void;
+}
+
 interface ActiveCodexTurn extends StdioActiveTurn {
   nativeTurnId?: string;
   startedEmitted: boolean;
   pendingInterrupt: boolean;
   interruptSent: boolean;
-  readonly pendingSteers: string[];
+  flushingSteers: boolean;
+  readonly pendingSteers: PendingCodexSteer[];
   readonly bufferedInbound: BufferedCodexInbound[];
   readonly usageState: CodexTurnUsageState;
   receivedCumulativeSnapshot: boolean;
@@ -266,6 +272,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
         startedEmitted: false,
         pendingInterrupt: false,
         interruptSent: false,
+        flushingSteers: false,
         pendingSteers: [],
         bufferedInbound: [],
         usageState: {
@@ -301,6 +308,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
           .then(onAck)
           .catch((error) => {
             if (session.activeTurn !== activeTurn || activeTurn.queue.isEnded) return;
+            this.resolvePendingSteers(activeTurn, 'stale');
             this.declineBufferedServerRequests(session, activeTurn);
             this.finalizeTurnUsageBaseline(session, activeTurn);
             const isRpc = error instanceof AdapterRpcError;
@@ -318,19 +326,54 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
     );
   }
 
-  async steerTurn(hostSessionId: string, turnId: string, text: string): Promise<SteerTurnResult> {
+  async steerTurn(
+    hostSessionId: string,
+    turnId: string,
+    text: string,
+    options?: import('../contract.js').SteerTurnOptions,
+  ): Promise<SteerTurnResult> {
     const session = this.requireSession(hostSessionId);
     const active = session.activeTurn;
-    if (!active || active.turnId !== turnId || active.state === 'ended' || active.state === 'cancelling') return 'stale';
-    if (active.state === 'starting' || !active.nativeTurnId) {
-      active.pendingSteers.push(text);
+    if (
+      !active ||
+      active.turnId !== turnId ||
+      active.state === 'ended' ||
+      active.state === 'cancelling' ||
+      active.cancelRequested ||
+      active.queue.isEnded
+    ) {
+      options?.onOutcome?.('stale');
+      return 'stale';
+    }
+    if (active.state === 'starting' || !active.nativeTurnId || active.flushingSteers || active.pendingSteers.length > 0) {
+      if (options?.awaitDelivery) {
+        return new Promise<SteerTurnResult>((resolve) => {
+          active.pendingSteers.push({
+            text,
+            onOutcome: (outcome) => {
+              options.onOutcome?.(outcome);
+              resolve(outcome);
+            },
+          });
+          if (active.nativeTurnId && active.state === 'running' && !active.flushingSteers) {
+            this.flushPendingSteers(session, active);
+          }
+        });
+      }
+      active.pendingSteers.push({ text, onOutcome: options?.onOutcome });
+      if (active.nativeTurnId && active.state === 'running' && !active.flushingSteers) {
+        this.flushPendingSteers(session, active);
+      }
       return 'queued';
     }
     try {
       await this.sendSteerRequest(session, active.nativeTurnId, text);
+      options?.onOutcome?.('accepted');
       return 'accepted';
-    } catch {
-      return 'rejected';
+    } catch (error) {
+      const outcome: Exclude<SteerTurnResult, 'queued'> = error instanceof AdapterRpcError ? 'rejected' : 'unknown';
+      options?.onOutcome?.(outcome);
+      return outcome;
     }
   }
 
@@ -340,7 +383,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
     if (cancel.alreadyCancelling) return 'cancelling';
     const { session, active } = cancel;
 
-    active.pendingSteers.length = 0;
+    this.resolvePendingSteers(active, 'stale');
     this.declineBufferedServerRequests(session, active);
     // Keep entries marked `cancelledByHost` so follow-up `serverRequest/resolved` reports `closed_unknown` (Rev 2.3 P0-4).
     this.declinePendingApprovals(
@@ -381,20 +424,166 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
   }
 
   protected override beforeCloseTransport(session: CodexSessionState): void {
-    if (session.activeTurn) this.declineBufferedServerRequests(session, session.activeTurn);
+    if (session.activeTurn) {
+      this.resolvePendingSteers(session.activeTurn, 'stale');
+      this.declineBufferedServerRequests(session, session.activeTurn);
+    }
     this.declinePendingApprovals(session, (pending) => this.declineMethod(session, pending.id, pending.method, true));
   }
 
   protected override onBeforeTransportExit(_session: CodexSessionState, active: ActiveCodexTurn): void {
+    this.resolvePendingSteers(active, 'stale');
     active.bufferedInbound.length = 0;
   }
 
-  private sendSteerRequest(session: CodexSessionState, nativeTurnId: string, text: string): Promise<unknown> {
-    return session.transport.request('turn/steer', {
+  private resolvePendingSteers(activeTurn: ActiveCodexTurn, result: Exclude<SteerTurnResult, 'queued'>): void {
+    for (const item of activeTurn.pendingSteers.splice(0)) {
+      item.onOutcome?.(result);
+    }
+  }
+
+  private flushPendingSteers(session: CodexSessionState, activeTurn: ActiveCodexTurn): void {
+    if (activeTurn.flushingSteers) return;
+    activeTurn.flushingSteers = true;
+    void (async () => {
+      try {
+        while (activeTurn.pendingSteers.length > 0) {
+          if (
+            session.activeTurn !== activeTurn ||
+            activeTurn.state === 'ended' ||
+            activeTurn.state === 'cancelling' ||
+            activeTurn.queue.isEnded ||
+            activeTurn.pendingInterrupt ||
+            activeTurn.cancelRequested ||
+            !activeTurn.nativeTurnId
+          ) {
+            this.resolvePendingSteers(activeTurn, 'stale');
+            return;
+          }
+          const item = activeTurn.pendingSteers.shift()!;
+          try {
+            await this.sendSteerRequest(session, activeTurn.nativeTurnId, item.text);
+            item.onOutcome?.('accepted');
+          } catch (error) {
+            item.onOutcome?.(error instanceof AdapterRpcError ? 'rejected' : 'unknown');
+          }
+        }
+      } finally {
+        activeTurn.flushingSteers = false;
+        if (
+          activeTurn.pendingSteers.length > 0 &&
+          session.activeTurn === activeTurn &&
+          activeTurn.state === 'running' &&
+          !activeTurn.queue.isEnded &&
+          activeTurn.nativeTurnId
+        ) {
+          this.flushPendingSteers(session, activeTurn);
+        }
+      }
+    })();
+  }
+
+  private async sendSteerRequest(session: CodexSessionState, nativeTurnId: string, text: string): Promise<void> {
+    const rawResult = await session.transport.request('turn/steer', {
       threadId: session.nativeSessionId,
       expectedTurnId: nativeTurnId,
       input: [{ type: 'text', text }],
     });
+    const record = asRecord(rawResult);
+    if (!record) {
+      throw new Error('Invalid Codex turn/steer response: expected plain object result');
+    }
+    // Strict explicit allowlist validation: reject ANY unrecognized top-level key (e.g. success/delivered/error/failed/reason).
+    const allowedTopLevelKeys = new Set([
+      'accepted',
+      'ok',
+      'status',
+      'rejected',
+      'stale',
+      'queued',
+      'threadId',
+      'turnId',
+      'turn',
+    ]);
+    const allowedTopLevelStatuses = new Set(['accepted', 'ok', 'applied', 'delivered']);
+    const allowedNestedTurnKeys = new Set(['id', 'threadId', 'status']);
+    const allowedNestedTurnStatuses = new Set(['inProgress', 'in_progress', 'running', 'active', 'accepted']);
+
+    for (const key of Object.keys(record)) {
+      if (!allowedTopLevelKeys.has(key)) {
+        throw new Error(`Codex turn/steer response contained unrecognized key "${key}"`);
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(record, 'accepted') && record.accepted !== true) {
+      throw new Error(`Codex turn/steer response reported invalid accepted=${JSON.stringify(record.accepted)}`);
+    }
+    if (Object.prototype.hasOwnProperty.call(record, 'ok') && record.ok !== true) {
+      throw new Error(`Codex turn/steer response reported invalid ok=${JSON.stringify(record.ok)}`);
+    }
+    if (Object.prototype.hasOwnProperty.call(record, 'rejected') && record.rejected !== false) {
+      throw new Error(`Codex turn/steer response reported invalid rejected=${JSON.stringify(record.rejected)}`);
+    }
+    if (Object.prototype.hasOwnProperty.call(record, 'stale') && record.stale !== false) {
+      throw new Error(`Codex turn/steer response reported invalid stale=${JSON.stringify(record.stale)}`);
+    }
+    if (Object.prototype.hasOwnProperty.call(record, 'queued') && record.queued !== false) {
+      throw new Error(`Codex turn/steer response reported invalid queued=${JSON.stringify(record.queued)}`);
+    }
+    if (Object.prototype.hasOwnProperty.call(record, 'status')) {
+      if (typeof record.status !== 'string' || !allowedTopLevelStatuses.has(record.status)) {
+        throw new Error(`Codex turn/steer response reported non-accepted status=${JSON.stringify(record.status)}`);
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(record, 'threadId')) {
+      if (typeof record.threadId !== 'string' || record.threadId !== session.nativeSessionId) {
+        throw new Error(
+          `Codex turn/steer response threadId mismatch: expected "${session.nativeSessionId}", got "${String(record.threadId)}"`,
+        );
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(record, 'turnId')) {
+      if (typeof record.turnId !== 'string' || record.turnId !== nativeTurnId) {
+        throw new Error(
+          `Codex turn/steer response turnId mismatch: expected "${nativeTurnId}", got "${String(record.turnId)}"`,
+        );
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(record, 'turn')) {
+      const nestedTurn = asRecord(record.turn);
+      if (!nestedTurn) {
+        throw new Error('Invalid Codex turn/steer response: expected plain object for result.turn');
+      }
+      const turnKeys = Object.keys(nestedTurn);
+      if (turnKeys.length === 0) {
+        throw new Error('Invalid Codex turn/steer response: result.turn cannot be empty');
+      }
+      for (const turnKey of turnKeys) {
+        if (!allowedNestedTurnKeys.has(turnKey)) {
+          throw new Error(`Codex turn/steer response result.turn contained unrecognized key "${turnKey}"`);
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(nestedTurn, 'id')) {
+        if (typeof nestedTurn.id !== 'string' || nestedTurn.id !== nativeTurnId) {
+          throw new Error(
+            `Codex turn/steer response turn.id mismatch: expected "${nativeTurnId}", got "${String(nestedTurn.id)}"`,
+          );
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(nestedTurn, 'threadId')) {
+        if (typeof nestedTurn.threadId !== 'string' || nestedTurn.threadId !== session.nativeSessionId) {
+          throw new Error(
+            `Codex turn/steer response turn.threadId mismatch: expected "${session.nativeSessionId}", got "${String(nestedTurn.threadId)}"`,
+          );
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(nestedTurn, 'status')) {
+        if (typeof nestedTurn.status !== 'string' || !allowedNestedTurnStatuses.has(nestedTurn.status)) {
+          throw new Error(
+            `Codex turn/steer response reported invalid turn.status=${JSON.stringify(nestedTurn.status)}`,
+          );
+        }
+      }
+    }
   }
 
   private async sendInterruptIfNeeded(session: CodexSessionState, active: ActiveCodexTurn): Promise<void> {
@@ -443,15 +632,20 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
       }
     }
 
-    if (activeTurn.queue.isEnded || !activeTurn.nativeTurnId) return;
+    if (activeTurn.state === 'ended' || activeTurn.queue.isEnded || !activeTurn.nativeTurnId) {
+      if (activeTurn.state === 'ended' || activeTurn.queue.isEnded) {
+        this.resolvePendingSteers(activeTurn, 'stale');
+      }
+      return;
+    }
     if (activeTurn.pendingInterrupt || activeTurn.cancelRequested) {
-      activeTurn.pendingSteers.length = 0;
+      this.resolvePendingSteers(activeTurn, 'stale');
       activeTurn.state = 'cancelling';
       void this.sendInterruptIfNeeded(session, activeTurn);
       return;
     }
-    for (const text of activeTurn.pendingSteers.splice(0)) {
-      void this.sendSteerRequest(session, activeTurn.nativeTurnId, text).catch(() => {});
+    if (activeTurn.pendingSteers.length > 0) {
+      this.flushPendingSteers(session, activeTurn);
     }
   }
 
@@ -526,6 +720,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
     }
 
     if (method === 'turn/completed') {
+      this.resolvePendingSteers(active, 'stale');
       const turn = asRecord(params.turn);
       const status = typeof turn?.status === 'string' ? turn.status : 'completed';
       if (active.nativeTurnId) session.completedNativeTurnIds.add(active.nativeTurnId);

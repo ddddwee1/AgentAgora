@@ -151,6 +151,13 @@ export abstract class DependenciesStore extends SqlStore {
     return this.one('resume_intents', { intentId });
   }
 
+  getResumeIntentLeaseOwner(intentId: string): string | null {
+    const row = this.db
+      .prepare(`SELECT lease_owner FROM resume_intents WHERE workspace_id = ? AND intent_id = ?`)
+      .get(this.workspaceId, intentId) as { lease_owner?: string | null } | undefined;
+    return typeof row?.lease_owner === 'string' ? row.lease_owner : null;
+  }
+
   getResumeIntentByTaskAndWaitGroup(taskId: string, waitGroupId: string): ResumeIntent | null {
     return this.one('resume_intents', { taskId, waitGroupId });
   }
@@ -180,20 +187,54 @@ export abstract class DependenciesStore extends SqlStore {
     return this.change(sql, ...args);
   }
 
-  cancelResumeIntent(intentId: string): boolean {
+  cancelResumeIntent(intentId: string, expectedLeaseOwner?: string): boolean {
     const now = this.clock.now();
+    if (expectedLeaseOwner !== undefined) {
+      return this.change(
+        `UPDATE resume_intents
+         SET status = 'cancelled', lease_owner = NULL, updated_at = ?
+         WHERE workspace_id = ? AND intent_id = ? AND status = 'claimed' AND lease_owner = ?`,
+        now,
+        this.workspaceId,
+        intentId,
+        expectedLeaseOwner,
+      );
+    }
     return this.change(`UPDATE resume_intents
       SET status = 'cancelled', updated_at = ?
       WHERE workspace_id = ? AND intent_id = ? AND status = 'queued'`,
       now, this.workspaceId, intentId);
   }
 
-  requeueResumeIntent(intentId: string): boolean {
+  requeueResumeIntent(intentId: string, expectedLeaseOwner?: string): boolean {
     const now = this.clock.now();
-    const res = this.change(`UPDATE resume_intents
-      SET status = 'queued', lease_owner = NULL, updated_at = ?
-      WHERE workspace_id = ? AND intent_id = ? AND status = 'claimed'`,
-      now, this.workspaceId, intentId);
+    const res =
+      expectedLeaseOwner !== undefined
+        ? this.change(
+            `UPDATE resume_intents
+             SET status = 'queued', lease_owner = NULL, updated_at = ?
+             WHERE workspace_id = ? AND intent_id = ? AND status = 'claimed' AND lease_owner = ?`,
+            now, this.workspaceId, intentId, expectedLeaseOwner,
+          )
+        : this.change(
+            `UPDATE resume_intents
+             SET status = 'queued', lease_owner = NULL, updated_at = ?
+             WHERE workspace_id = ? AND intent_id = ? AND status = 'claimed'`,
+            now, this.workspaceId, intentId,
+          );
     return this.changed('resume_intent.requeued', { intentId }, res);
+  }
+
+  /** Cancels a claimed ResumeIntent unconditionally (used when reconciling legacy intents without leaseId via `abort`). */
+  cancelClaimedResumeIntent(intentId: string): boolean {
+    const now = this.clock.now();
+    return this.change(
+      `UPDATE resume_intents
+       SET status = 'cancelled', lease_owner = NULL, updated_at = ?
+       WHERE workspace_id = ? AND intent_id = ? AND status = 'claimed'`,
+      now,
+      this.workspaceId,
+      intentId,
+    );
   }
 }

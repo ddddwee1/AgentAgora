@@ -1,9 +1,15 @@
 import type {
-  ActorKey, DaemonRpcRequest, ApprovalDecision, ExecutionStopEvidence, ReconcileAction, PersistentWorkspaceEvent, TransientStreamDelta,
+  ActorKey, DaemonRpcRequest, ApprovalDecision, PersistentWorkspaceEvent, TransientStreamDelta,
 } from '@agora/protocol';
-import { ModelChoiceSchema, ProductionEngineKindSchema } from '@agora/protocol';
+import {
+  InboxReconcileParamsSchema, ModelChoiceSchema, ProductionEngineKindSchema, ReconcileExecuteParamsSchema,
+  WorktreeReconcileParamsSchema,
+} from '@agora/protocol';
 import { randomUUID } from 'node:crypto';
-import { consult, type AgoraOrchestrator, UserWorkspace, validName, CommonsCoordinator, EntityNotFoundError } from '@agora/core';
+import {
+  consult, type AgoraOrchestrator, type InboxDeliveryStatus, type WorktreeOperationPhase, UserWorkspace, validName,
+  CommonsCoordinator, EntityNotFoundError,
+} from '@agora/core';
 import { RoleScopedMcpRouter } from '@agora/mcp-server';
 
 type Params = Record<string, unknown>;
@@ -152,7 +158,12 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
             if (status !== 'active' && status !== 'archived' && status !== 'paused') throw new Error('Invalid project status');
             return org.setProjectStatus(chief, commandId, { projectId, status });
           }
-          if (p.promote && store.getPrincipal(agentId)?.projectId === projectId) return ws.team.promote(chief, agentId);
+          if (p.promote && store.getPrincipal(agentId)?.projectId === projectId) {
+            return ws.team.promote(chief, agentId, {
+              persistRuntimeModel: p.persistRuntimeModel === true,
+              pinRuntimeModel: p.pinRuntimeModel === true,
+            });
+          }
           const pm = ws.policyGate.resolveProjectPm(projectId);
           if (method === 'org.create_worker') {
             if (!agentId || /\s/.test(agentId) || store.getPrincipal(agentId)) throw new Error('Choose a distinct Worker ID without spaces');
@@ -260,21 +271,27 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
     }
 
     case 'reconcile.execute': {
-      const confirmed =
-        p.confirmedStopEvidence === 'stopped_clean' ||
-        p.confirmedStopEvidence === 'stopped_partial' ||
-        p.confirmedStopEvidence === 'stopped_complete'
-          ? (p.confirmedStopEvidence as Exclude<ExecutionStopEvidence, 'running' | 'unknown'>)
-          : undefined;
-      return ws.reconciliationManager.reconcileAsync(actorKey, commandId, {
-        intentId: String(p.intentId),
-        action: p.action as ReconcileAction,
-        ...(typeof p.expectedWriteGeneration === 'number'
-          ? { expectedWriteGeneration: p.expectedWriteGeneration }
+      const parsed = ReconcileExecuteParamsSchema.parse(p);
+      return ws.reconciliationManager.reconcileAsync(actorKey, commandId, parsed);
+    }
+
+    case 'inbox.list': {
+      const deliveries = ws.listInboxDeliveries({
+        ...(typeof p.recipientAgentId === 'string' ? { recipientAgentId: p.recipientAgentId } : {}),
+        ...(typeof p.status === 'string' ? { status: p.status as InboxDeliveryStatus } : {}),
+        ...(typeof p.scope === 'string' ? { scope: p.scope } : {}),
+        ...(typeof p.turnLease === 'string' ? { turnLease: p.turnLease } : {}),
+        ...(typeof p.generation === 'number' && Number.isSafeInteger(p.generation) && p.generation > 0
+          ? { generation: p.generation }
           : {}),
-        ...(confirmed ? { confirmedStopEvidence: confirmed } : {}),
-        ...(typeof p.note === 'string' ? { note: p.note } : {}),
+        ...(p.staleOnly === true ? { staleOnly: true } : {}),
       });
+      return { deliveries };
+    }
+
+    case 'inbox.reconcile': {
+      const parsed = InboxReconcileParamsSchema.parse(p);
+      return ws.reconcileInboxDelivery(actorKey, commandId, parsed);
     }
 
     case 'runtime.hibernate_idle': {
@@ -311,6 +328,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         ...(typeof p.postMergeChecksPassed === 'boolean'
           ? { postMergeChecksPassed: p.postMergeChecksPassed }
           : {}),
+        ...(typeof p.approvedSha === 'string' ? { approvedSha: p.approvedSha } : {}),
       });
     }
 
@@ -320,6 +338,21 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         worktreeId: String(p.worktreeId),
         ...(p.force === true ? { force: true } : {}),
       });
+    }
+
+    case 'worktree.operations': {
+      const operations = ws.worktreeManager.listWorktreeOperations({
+        ...(typeof p.worktreeId === 'string' ? { worktreeId: p.worktreeId } : {}),
+        ...(typeof p.taskId === 'string' ? { taskId: p.taskId } : {}),
+        ...(typeof p.phase === 'string' ? { phase: p.phase as WorktreeOperationPhase } : {}),
+      });
+      return { operations };
+    }
+
+    case 'worktree.reconcile': {
+      const caller = operator();
+      const parsed = WorktreeReconcileParamsSchema.parse(p);
+      return ws.worktreeManager.reconcileWorktreeOperation(caller, commandId, parsed);
     }
 
     case 'preset.run': {

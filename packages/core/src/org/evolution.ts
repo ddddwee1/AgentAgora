@@ -101,8 +101,10 @@ export class OrgEvolutionService {
       const config: ProjectConfig = { ...spec, name: spec.name ?? prior?.name ?? projectId, rootDir: relative(dirname(file), directory) || '.' };
       validateFocus(directory, config);
       validateReviewPair(projectId, config);
-      for (const template of [spec.pm, spec.worker, ...Object.values(spec.workers ?? {})])
-        if (template && !org.hasProvider(template.adapter)) throw new Error('不可用的引擎 ' + template.adapter);
+      for (const template of [spec.pm, spec.worker, ...Object.values(spec.workers ?? {})]) {
+        const adapter = template && 'adapter' in template ? (template as { adapter: 'codex-app-server' | 'agy-acp' }).adapter : undefined;
+        if (adapter && !org.hasProvider(adapter)) throw new Error('不可用的引擎 ' + adapter);
+      }
       const workers = new Set<string>();
       for (const worker of Object.keys(spec.workers ?? {})) {
         const name = validName(worker.startsWith(projectId + '/') ? worker.slice(projectId.length + 1) : worker, 'Worker');
@@ -230,6 +232,7 @@ export class OrgEvolutionService {
           this.save(r);
           try {
             const result = await this.org.dispatchCoordinationTurn(p.pmAgentId, {
+              scope: 'project:' + id,
               prompt: '[COORD:ORG_OFFBOARD] 只读结项，仅输出交接摘要和知识、工具、技能、看板去向建议，不披露私密消息或草稿。目标团队 ' +
                 JSON.stringify(r.plan.targets) + '\n当前资产 ' + JSON.stringify(assets).slice(0, 26000),
               signal: AbortSignal.any([controller.signal, AbortSignal.timeout(120000)]),
@@ -249,6 +252,7 @@ export class OrgEvolutionService {
       if (r.askChief) {
         try {
           const result = await this.org.dispatchCoordinationTurn(this.chief.agentId, {
+            scope: 'council',
             signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180000)]),
             prompt: '[COORD:ORG_ALLOCATE] 用户已确认团队重组。调用 agora_reorg inspect_assets 查看已核验的资料，结合旧 PM 结项建议，用 submit_allocation 提交分配草案。仅提交草案，等待用户切换。' +
               ' reorgId=' + r.reorgId + ' plan=' + JSON.stringify(r.plan) +

@@ -73,7 +73,12 @@ export abstract class BaseSessionProvider<
   }
 
   abstract startTurn(hostSessionId: string, input: StartTurnInput, signal?: AbortSignal): AsyncIterable<AgoraEvent>;
-  abstract steerTurn(hostSessionId: string, turnId: string, text: string): Promise<SteerTurnResult>;
+  abstract steerTurn(
+    hostSessionId: string,
+    turnId: string,
+    text: string,
+    options?: import('./contract.js').SteerTurnOptions,
+  ): Promise<SteerTurnResult>;
   abstract cancelTurn(hostSessionId: string, turnId: string): Promise<CancelTurnResult>;
   abstract respondApproval(
     hostSessionId: string,

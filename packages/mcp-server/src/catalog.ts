@@ -95,6 +95,7 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
     'Chief only in direct user conversation. Inspect workspace directories and wave budget, then preview or apply a team/budget YAML patch. Creates project PMs and their Workers and syncs agora.config.yaml. No wave.',
     ['action'], {
       action: choices('inspect', 'preview', 'apply', 'promote'), agentId: 'string',
+      persistRuntimeModel: 'boolean', pinRuntimeModel: 'boolean',
       yaml: {
         type: 'string',
         description: 'YAML or JSON object with projects, chief, and/or runtime.waveBudget. Follow the format from inspect.'

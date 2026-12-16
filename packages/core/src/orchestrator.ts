@@ -4,10 +4,10 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { AgentSessionProvider } from '@agora/adapters';
+import type { AgentSessionProvider, SteerTurnResult } from '@agora/adapters';
 import type {
-  ActorKey, AgentPrincipal, AgoraEvent, Artifact, EngineKind, McpServerSpec, PersistentWorkspaceEvent,
-  ResolvedAgoraConfig, WaveRunSummary, WorkspaceSnapshot,
+  ActorKey, AgentPrincipal, AgoraEvent, Artifact, ChannelMessage, EngineKind, InboxReconcileAction,
+  McpServerSpec, PersistentWorkspaceEvent, ResolvedAgoraConfig, WaveRunSummary, WorkspaceSnapshot,
 } from '@agora/protocol';
 import { formatAgentActorKey, formatUserActorKey, nativeAllowOptions, parseAgoraConfig } from '@agora/protocol';
 import { ApprovalHub, type UserInputPolicy } from './approvals/approval-hub.js';
@@ -18,14 +18,15 @@ import { KnowledgeService } from './commons/knowledge-service.js';
 import { ProjectToolVault } from './commons/l1-tool-vault.js';
 import { ProjectKnowledgeVault } from './commons/l1-vault.js';
 import { ToolService } from './commons/tool-service.js';
-import { AgoraCoreError, AlreadyDecidedError, EntityNotFoundError, PolicyForbiddenError } from './errors.js';
+import { AgoraCoreError, AlreadyDecidedError, EntityNotFoundError, PolicyForbiddenError, StaleGenerationError } from './errors.js';
 import { DirectoryWriteLockManager } from './locks/directory-write-lock.js';
 import { requireModel, requestedModel } from './org/staffing.js';
 import { OrgEvolutionService } from './org/evolution.js';
+import { readConfig, fingerprint } from './org/config-file.js';
 import { TeamConfiguration } from './org/team.js';
 import { MemberModels, resolveModel, type ModelInput } from './org/models.js';
 import { TopologyManager } from './org/topology-manager.js';
-import { PolicyGate } from './policy/policy-gate.js';
+import { PolicyGate, formatPmDmScope, parsePmDmProjects } from './policy/policy-gate.js';
 import { CollaborationPresetService } from './presets/collaboration-presets.js';
 import {
   activatePlanApprovalGate,
@@ -34,13 +35,19 @@ import {
   recordPlanGateDecision,
   verifyPlanGateApproval,
 } from './presets/plan-approval-gate.js';
-import { ReconciliationManager } from './reconcile/reconciliation-manager.js';
+import { ReconciliationManager, isReconciliationCompletedEvent } from './reconcile/reconciliation-manager.js';
 import { ThreePoolScheduler } from './scheduler/three-pool-scheduler.js';
 import { WaveBudgetTracker } from './scheduler/wave-budget.js';
-import { type StoredTask, WorkspaceStateStore } from './store/state-store.js';
+import { type InboxDeliveryRecord, type InboxDeliveryStatus, type StoredTask, WorkspaceStateStore } from './store/state-store.js';
 import { WaitGroupEngine } from './waitgroup/waitgroup-engine.js';
 import { ParallelWorktrees } from './worktree/parallel-worktrees.js';
-import { WorktreeManager } from './worktree/worktree-manager.js';
+import {
+  getMergeReacceptanceObligations,
+  markMergeReacceptanceRejected,
+  reconcileMergeReacceptanceOnAcceptance,
+  validateCandidateAgainstMergeObligations,
+} from './worktree/reacceptance.js';
+import { WorktreeManager, isWorktreeOperationUnsettled } from './worktree/worktree-manager.js';
 import type { AgentRuntimeBinding } from './org/runtime.js';
 import { SessionRegistry, type ActiveTaskExecution } from './runtime/sessions.js';
 import type { OrchestratorSubscriber } from './runtime/turn-stream.js';
@@ -129,10 +136,35 @@ export class AgoraOrchestrator {
       clock: this.clock,
       onEventCommitted: (ev) => {
         for (const sub of this.subscribers) {
-          sub.onPersistentEvent?.(ev);
+          try {
+            sub.onPersistentEvent?.(ev);
+          } catch {
+            // Isolate individual subscriber exceptions so committed events still reach all listeners & hooks.
+          }
         }
-        if (['worktree.removed','worktree.abandoned','worktree.merged','reconciliation.resolved'].includes(ev.eventType))
+        if (
+          ['worktree.removed', 'worktree.abandoned', 'worktree.merged', 'worktree.operation_reconciled'].includes(ev.eventType) ||
+          isReconciliationCompletedEvent(ev.eventType)
+        ) {
           queueMicrotask(() => { if (!this.shuttingDown) this.retireTemporary(); });
+        }
+        if (ev.eventType === 'worktree.operation_reconciled') {
+          const taskId = typeof ev.payload.taskId === 'string' ? ev.payload.taskId : null;
+          if (taskId) {
+            queueMicrotask(() => {
+              if (!this.shuttingDown) {
+                try {
+                  this.waitGroupEngine.onHumanBlockResolved(taskId);
+                } catch {
+                  // Best-effort post-reconciliation WaitGroup re-evaluation.
+                }
+                this.notifyWaveWakeups();
+              }
+            });
+          } else {
+            this.notifyWaveWakeups();
+          }
+        }
         if (
           ev.eventType === 'approval.requested' ||
           ev.eventType === 'approval.decided' ||
@@ -140,7 +172,8 @@ export class AgoraOrchestrator {
           ev.eventType === 'user_input.answered' ||
           ev.eventType === 'wait_group.created' ||
           ev.eventType === 'wait_group.updated' ||
-          ev.eventType === 'task.updated'
+          ev.eventType === 'task.updated' ||
+          ev.eventType === 'channel.message'
         ) {
           this.scheduleNextTimeoutSweep();
           this.notifyWaveWakeups();
@@ -174,6 +207,7 @@ export class AgoraOrchestrator {
     });
     this.budgetTracker = new WaveBudgetTracker(this.store, this.clock, {
       hasLiveWaveExecution: (waveId) => this.hasLiveExecutionsForWave(waveId),
+      isWorktreeOperationActive: (intentId) => this.worktreeManager?.isOperationActive(intentId) ?? false,
     });
     this.scheduler = new ThreePoolScheduler({
       workspaceId: options.workspaceId,
@@ -206,7 +240,7 @@ export class AgoraOrchestrator {
           this.scheduler.unregisterResidentSession(hostSessionId);
         }
       },
-      projectChanged: id => { if (this.booted) this.team.projectChanged(id); },
+      projectChanged: (id, options) => { if (this.booted) this.team.projectChanged(id, options); },
       onProjectStatusChanged: () => {
         this.notifyWaveWakeups();
       },
@@ -249,7 +283,7 @@ export class AgoraOrchestrator {
       },
       isProjectPausedOrArchived: id => this.isProjectPausedOrArchived(id),
       resolveEffectiveTargetDir: (task, member) => this.resolveEffectiveTargetDir(task, member),
-      withPendingInstructions: (id, text) => this.withPendingInstructions(id, text),
+      leasePendingInstructions: (params) => this.leasePendingInstructions(params),
       handleToolApproval: (...args) => this.handleToolApproval(...args),
     });
     this.presetService = new CollaborationPresetService({
@@ -310,6 +344,7 @@ export class AgoraOrchestrator {
   boot(): {
     readonly rebuiltLocks: number;
     readonly recoveredReconciliations: string[];
+    readonly recoveredWorktreeOperations: string[];
     readonly queuedResumeIntents: number;
   } {
     this.evolution.recover();
@@ -328,16 +363,47 @@ export class AgoraOrchestrator {
     // 1. Rebuild & cross-check persisted locks FIRST before any scheduling can occur
     const rebuilt = this.lockManager.rebuildLocksFromPendingIntents();
 
+    // 1b. Recover unsettled worktree prepare/merge operation intents into `unknown` with protected locks
+    const recoveredWorktreeOperations = this.worktreeManager.recoverOperationsOnBoot();
+
     // 2. Inspect any in-flight `pending_dispatch` or `dispatched` execution_intents left by a previous daemon epoch
     const recoveredReconciliations: string[] = [];
     for (const intent of this.store.listExecutionIntents()) {
       if (intent.status === 'pending_dispatch') {
         this.store.clearUserInputsDeliveredForAttempt(intent.attemptId);
+        this.store.requeueInboxDeliveriesForAttempt(intent.attemptId);
         this.reconciliationManager.markNeedsReconciliation(intent.intentId, 'stopped_clean');
         recoveredReconciliations.push(intent.intentId);
       } else if (intent.status === 'dispatched') {
+        this.store.markInboxDeliveriesUnknownForAttempt(
+          intent.attemptId,
+          'Execution interrupted before confirmed turn completion',
+        );
         this.reconciliationManager.markNeedsReconciliation(intent.intentId, 'unknown');
         recoveredReconciliations.push(intent.intentId);
+      }
+    }
+
+    // 2b. Recover any remaining orphaned in-flight `leased` inbox deliveries (e.g. crashed coordination or live steer)
+    for (const leased of this.store.listInboxDeliveries({ status: 'leased' })) {
+      if (!leased.turnLease) continue;
+      const isPendingSteer = leased.turnLease.startsWith('steer-pending:');
+      const rawTurnId = isPendingSteer ? leased.turnLease.slice('steer-pending:'.length) : leased.turnLease;
+      const turnRow = rawTurnId ? this.store.getTurnRecord(rawTurnId) : null;
+      if (!isPendingSteer && turnRow?.terminalStatus === 'completed') {
+        this.store.confirmInboxLeases(leased.turnLease, leased.recipientAgentId);
+      } else if (!isPendingSteer && !turnRow && leased.leaseAttemptId?.startsWith('coord:')) {
+        // Coordination turn crashed before reaching pre-startTurn `turns` record -> provably pre-dispatch, safe to requeue!
+        this.store.releaseInboxLeasesForTurn(leased.turnLease, {
+          messageId: leased.messageId,
+          recipientAgentId: leased.recipientAgentId,
+        });
+      } else {
+        this.store.markInboxLeasesUnknown(
+          leased.turnLease,
+          'Process restarted while inbox delivery was in-flight',
+          { messageId: leased.messageId, recipientAgentId: leased.recipientAgentId },
+        );
       }
     }
 
@@ -362,6 +428,7 @@ export class AgoraOrchestrator {
       daemonEpoch: this.store.daemonEpoch,
       rebuiltLocks: rebuilt.length,
       recoveredReconciliations,
+      recoveredWorktreeOperations,
       queuedResumeIntents: queuedResumeIntents.length,
     });
 
@@ -372,6 +439,7 @@ export class AgoraOrchestrator {
     return {
       rebuiltLocks: rebuilt.length,
       recoveredReconciliations,
+      recoveredWorktreeOperations,
       queuedResumeIntents: queuedResumeIntents.length,
     };
   }
@@ -385,7 +453,7 @@ export class AgoraOrchestrator {
   }
 
   isAgentBusy(agentId: string): boolean {
-    return this.sessions.busyHostSessions.has(this.workspaceId + ':' + agentId);
+    return this.sessions.isHostSessionBusy(this.workspaceId + ':' + agentId);
   }
 
   isModelPending(agentId: string): boolean {
@@ -465,7 +533,8 @@ export class AgoraOrchestrator {
           this.isAgentBusy(member.agentId) || this.hasLiveExecutionsForWave(owner)) continue;
       const tasks = new Set(store.listTasks({ waveId: owner }).map(t => t.taskId));
       if (store.listExecutionIntents().some(i => tasks.has(i.taskId) && ['needs_reconciliation', 'pending_dispatch', 'dispatched'].includes(i.status)) ||
-          store.listWorktreeRecords().some(w => tasks.has(w.taskId) && ['active', 'conflict'].includes(w.status))) continue;
+          store.listWorktreeRecords().some(w => tasks.has(w.taskId) && ['active', 'conflict'].includes(w.status)) ||
+          store.listWorktreeOperationIntents().some(op => tasks.has(op.taskId) && isWorktreeOperationUnsettled(op.phase))) continue;
       store.transaction(() => {
         store.upsertPrincipal({ ...member, generation: member.generation + 1 }, false);
         store.clearSessionCheckpoint(this.workspaceId + ':' + member.agentId);
@@ -501,12 +570,19 @@ export class AgoraOrchestrator {
       store.listPrincipals().filter(p => p.projectId === 'main').length === 1 &&
       !this.isAgentBusy('main/pm') && !this.agentBindings.get('main/pm')?.userSelected &&
       !store.listTasks({ projectId: 'main' }).length && !store.getSessionCheckpoint(this.workspaceId + ':main/pm') &&
-      !store.listChannelMessages('project:main', 1).length && !store.getSetting('inbox:main/pm');
+      !store.listChannelMessages('project:main', 1).length && !store.getSetting('inbox:main/pm') &&
+      !store.listInboxDeliveries({ recipientAgentId: 'main/pm' }).length;
   }
 
   installTeam(next: ResolvedAgoraConfig, replaceDefault: boolean) {
     const previous = this.config;
+    const prevVersion = this.store.getSetting<number>('config.version') ?? 0;
+    const configFile = this.store.getSetting<string>('configFile');
     this.store.setSetting('config', next);
+    this.store.setSetting('config.version', prevVersion + 1);
+    if (configFile) {
+      this.store.setSetting('config.fingerprint', fingerprint(readConfig(configFile)));
+    }
     this.effectiveConfig = next;
     this.store.onRollback(() => { this.effectiveConfig = previous; });
     if (replaceDefault && this.pristineMain()) {
@@ -538,6 +614,7 @@ export class AgoraOrchestrator {
     if (interactive) this.conversation = { agentId, goal, waveId };
     try {
       const result = await this.dispatchCoordinationTurn(agentId, {
+        scopes: ['root', 'council'],
         prompt: '[CHAT] ' + action + ' Projects=' + JSON.stringify(projects) + '\n' + goal,
       });
       return { ...result, waveId: this.store.getWave(waveId)?.waveId };
@@ -561,40 +638,461 @@ export class AgoraOrchestrator {
     return pending.waveId;
   }
 
+  private canPrincipalReceiveScope(principal: AgentPrincipal, scope: string): boolean {
+    if (principal.allowedScopes.includes(scope)) return true;
+    if (principal.role === 'pm' && principal.projectId) {
+      const pair = parsePmDmProjects(scope);
+      if (
+        pair &&
+        pair[0] !== pair[1] &&
+        formatPmDmScope(pair[0], pair[1]) === scope &&
+        (pair[0] === principal.projectId || pair[1] === principal.projectId)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Unified transactional channel send entry (used by MCP `agora_send` and operator `intervene`).
+   * Directed sends (`toAgentId`) verify recipient liveness, generation, and readable scope, then
+   * atomically write event + channel_messages + inbox_deliveries in a single SQLite transaction.
+   * Pure broadcasts (`!toAgentId`) write only event + channel_messages without inbox entries.
+   */
+  sendChannelMessage(params: {
+    readonly scopeId: string;
+    readonly fromActor: ActorKey;
+    readonly body: string;
+    readonly toAgentId?: string;
+    readonly expectedRecipientGeneration?: number;
+    readonly metadata?: Record<string, unknown>;
+    readonly caller?: AgentPrincipal;
+  }): { readonly message: ChannelMessage; readonly delivery: InboxDeliveryRecord | null } {
+    return this.store.transaction(() => {
+      let effectiveCaller: AgentPrincipal | undefined;
+      if (params.fromActor.startsWith('agent:')) {
+        const fromAgentId = params.fromActor.slice('agent:'.length);
+        if (!fromAgentId.trim()) {
+          deny(`Invalid agent actor key "${params.fromActor}"`);
+        }
+        if (params.caller) {
+          if (params.caller.agentId !== fromAgentId) {
+            deny(`Caller "${params.caller.agentId}" cannot send as "${params.fromActor}"`);
+          }
+          effectiveCaller = params.caller;
+        } else {
+          const resolvedSender = this.store.getPrincipal(fromAgentId);
+          if (!resolvedSender || !resolvedSender.active) {
+            deny(`Unknown or inactive sender principal "${fromAgentId}"`);
+          }
+          effectiveCaller = resolvedSender;
+        }
+      } else if (params.caller) {
+        deny(`Caller "${params.caller.agentId}" cannot send using non-agent actor key "${params.fromActor}"`);
+      }
+
+      if (effectiveCaller) {
+        effectiveCaller = this.policyGate.assertPrincipalActive(effectiveCaller);
+        this.policyGate.assertCanSendMessage(effectiveCaller, params.scopeId, params.toAgentId);
+      }
+
+      const explicitOriginWave =
+        typeof params.metadata?.originWaveId === 'string' && params.metadata.originWaveId.trim()
+          ? params.metadata.originWaveId.trim()
+          : undefined;
+      const originWaveId =
+        params.scopeId.startsWith('pm-dm:') && effectiveCaller && !explicitOriginWave
+          ? this.memberWave(effectiveCaller.agentId)
+          : undefined;
+      const effectiveMetadata = originWaveId
+        ? { ...(params.metadata ?? {}), originWaveId }
+        : params.metadata;
+      if (!params.toAgentId) {
+        if (!effectiveCaller && params.scopeId.startsWith('pm-dm:')) {
+          this.policyGate.assertValidPmDmSend(params.scopeId);
+        }
+        const message = this.store.appendChannelMessage({
+          scopeId: params.scopeId,
+          fromActor: params.fromActor,
+          toActor: null,
+          body: params.body,
+          ...(effectiveMetadata ? { metadata: effectiveMetadata } : {}),
+        });
+        return { message, delivery: null };
+      }
+      const recipient = this.store.getPrincipal(params.toAgentId);
+      if (!recipient || !recipient.active) {
+        deny(`Unknown or inactive recipient "${params.toAgentId}"`);
+      }
+      if (
+        params.expectedRecipientGeneration !== undefined &&
+        recipient.generation !== params.expectedRecipientGeneration
+      ) {
+        throw new StaleGenerationError(recipient.agentId, params.expectedRecipientGeneration, recipient.generation);
+      }
+      if (params.scopeId.startsWith('pm-dm:')) {
+        this.policyGate.assertValidPmDmSend(params.scopeId, effectiveCaller, recipient);
+      }
+      this.policyGate.assertCanReadChannel(recipient, params.scopeId);
+      const message = this.store.appendChannelMessage({
+        scopeId: params.scopeId,
+        fromActor: params.fromActor,
+        toActor: formatAgentActorKey(recipient.agentId),
+        body: params.body,
+        ...(effectiveMetadata ? { metadata: effectiveMetadata } : {}),
+      });
+      const delivery = this.store.enqueueInboxDelivery({
+        messageId: message.messageId,
+        recipientAgentId: recipient.agentId,
+        generation: recipient.generation,
+        scope: params.scopeId,
+        body: params.body,
+      });
+      return { message, delivery };
+    });
+  }
+
+  /** Lists durable inbox deliveries for inspection and unknown/stale-generation delivery recovery. */
+  listInboxDeliveries(filter?: {
+    readonly recipientAgentId?: string;
+    readonly status?: InboxDeliveryStatus;
+    readonly scope?: string;
+    readonly turnLease?: string;
+    readonly leaseAttemptId?: string;
+    readonly generation?: number;
+    readonly staleOnly?: boolean;
+  }): InboxDeliveryRecord[] {
+    return this.store.listInboxDeliveries(filter);
+  }
+
+  /** Controlled, idempotent operator recovery entry for `unknown` and stale-generation `queued` inbox deliveries. */
+  reconcileInboxDelivery(
+    actorKey: ActorKey,
+    commandId: string,
+    input: {
+      readonly messageId: string;
+      readonly recipientAgentId: string;
+      readonly action: InboxReconcileAction;
+      readonly targetGeneration?: number;
+      readonly note?: string;
+    },
+  ): { readonly replayed: boolean; readonly delivery: InboxDeliveryRecord } {
+    if (typeof input?.messageId !== 'string' || !input.messageId.trim()) {
+      invalid('INVALID_INBOX_RECONCILE', 'Inbox reconcile requires a non-empty messageId');
+    }
+    if (typeof input?.recipientAgentId !== 'string' || !input.recipientAgentId.trim()) {
+      invalid('INVALID_INBOX_RECONCILE', 'Inbox reconcile requires a non-empty recipientAgentId');
+    }
+    if (input.action !== 'confirm' && input.action !== 'requeue') {
+      invalid('INVALID_INBOX_RECONCILE_ACTION',
+        `Invalid inbox reconcile action "${String(input.action)}"; expected "confirm" or "requeue"`);
+    }
+    if (
+      input.targetGeneration !== undefined &&
+      (typeof input.targetGeneration !== 'number' ||
+        !Number.isSafeInteger(input.targetGeneration) ||
+        input.targetGeneration <= 0)
+    ) {
+      invalid('INVALID_GENERATION', `targetGeneration must be a positive safe integer`);
+    }
+
+    const { replayed, result } = command(this.store, actorKey, commandId, 'inbox.reconcile', input, () => {
+      const existing = required(
+        this.store.getInboxDelivery(input.messageId, input.recipientAgentId),
+        'InboxDelivery',
+        `${input.messageId}:${input.recipientAgentId}`,
+      );
+      const recipient = this.store.getPrincipal(existing.recipientAgentId);
+      const isStaleQueued =
+        existing.status === 'queued' &&
+        (!recipient || !recipient.active || existing.generation !== recipient.generation);
+
+      if (existing.status !== 'unknown' && !isStaleQueued) {
+        conflict('INBOX_DELIVERY_NOT_UNKNOWN',
+          `Inbox delivery "${existing.messageId}" for "${existing.recipientAgentId}" is in status "${existing.status}" (generation=${existing.generation}), expected "unknown" or stale-generation "queued"`);
+      }
+
+      const staleQueuedOpts = isStaleQueued
+        ? { allowStaleQueued: true as const, expectedGeneration: existing.generation }
+        : undefined;
+
+      if (input.action === 'confirm') {
+        const updated = this.store.confirmInboxDelivery(
+          existing.messageId,
+          existing.recipientAgentId,
+          input.note ??
+            (isStaleQueued
+              ? 'Confirmed stale-generation queued delivery via operator reconciliation'
+              : 'Confirmed delivered via operator reconciliation'),
+          staleQueuedOpts,
+        );
+        if (!updated) {
+          conflict('INBOX_DELIVERY_NOT_UNKNOWN',
+            `Inbox delivery "${existing.messageId}" for "${existing.recipientAgentId}" changed concurrently`);
+        }
+        this.store.appendEvent('inbox.delivery_reconciled', {
+          messageId: updated.messageId,
+          recipientAgentId: updated.recipientAgentId,
+          action: input.action,
+          actorKey,
+          generation: updated.generation,
+          scope: updated.scope,
+          note: input.note ?? null,
+        });
+        return updated;
+      }
+
+      if (!recipient || !recipient.active) {
+        conflict('RECIPIENT_INACTIVE', `Cannot requeue inbox delivery for inactive recipient "${existing.recipientAgentId}"`);
+      }
+      if (input.targetGeneration === undefined) {
+        if (existing.generation !== recipient.generation) {
+          throw new StaleGenerationError(recipient.agentId, existing.generation, recipient.generation);
+        }
+      } else if (input.targetGeneration !== recipient.generation) {
+        throw new StaleGenerationError(recipient.agentId, input.targetGeneration, recipient.generation);
+      }
+      this.policyGate.assertCanReadChannel(recipient, existing.scope);
+      const nextGeneration = input.targetGeneration ?? existing.generation;
+      const updated = this.store.requeueInboxDelivery(
+        existing.messageId,
+        existing.recipientAgentId,
+        nextGeneration,
+        staleQueuedOpts,
+      );
+      if (!updated) {
+        conflict('INBOX_DELIVERY_NOT_UNKNOWN',
+          `Inbox delivery "${existing.messageId}" for "${existing.recipientAgentId}" changed concurrently`);
+      }
+      this.store.appendEvent('inbox.delivery_reconciled', {
+        messageId: updated.messageId,
+        recipientAgentId: updated.recipientAgentId,
+        action: input.action,
+        actorKey,
+        generation: updated.generation,
+        scope: updated.scope,
+        note: input.note ?? null,
+      });
+      return updated;
+    });
+
+    return { replayed, delivery: result };
+  }
+
   async intervene(actor: ActorKey, agentId: string, text: string) {
     const target = this.store.getPrincipal(agentId);
     if (!target?.active || !text.trim()) invalid('INVALID_MESSAGE', 'Choose an active member and enter a message');
     const manager = target.role === 'worker' ? this.policyGate.resolveProjectPm(target.projectId!)
       : target.role === 'pm' ? this.store.listPrincipals().find(p => p.active && p.role === 'chief') : undefined;
     const body = '[human_override] ' + text;
-    const enqueue = (id: string, message: string) => {
-      const key = 'inbox:' + id;
-      this.store.setSetting(key, [...(this.store.getSetting<string[]>(key) ?? []), message]);
-    };
-    this.store.transaction(() => {
-      this.store.appendChannelMessage({ scopeId: target.projectId ? 'project:' + target.projectId : 'root',
-        fromActor: actor, toActor: formatAgentActorKey(agentId), body });
-      if (manager) {
-        const notice = '[human_override to ' + agentId + '] ' + text;
-        this.store.appendChannelMessage({ scopeId: manager.role === 'chief' ? 'council' : 'project:' + target.projectId,
-          fromActor: actor, toActor: formatAgentActorKey(manager.agentId), body: notice });
-        enqueue(manager.agentId, notice);
+    const targetScope = target.projectId ? 'project:' + target.projectId : 'root';
+    const managerScope = manager ? (manager.role === 'chief' ? 'council' : 'project:' + target.projectId) : undefined;
+
+    // Persist channel message(s) and queued inbox delivery(ies) atomically inside ONE SQLite transaction!
+    const created = this.store.transaction(() => {
+      const freshTarget = this.store.getPrincipal(agentId);
+      if (!freshTarget?.active) invalid('INVALID_MESSAGE', 'Choose an active member and enter a message');
+      const sentTarget = this.sendChannelMessage({
+        scopeId: targetScope,
+        fromActor: actor,
+        toAgentId: freshTarget.agentId,
+        expectedRecipientGeneration: freshTarget.generation,
+        body,
+      });
+      if (manager && managerScope) {
+        const freshManager = this.store.getPrincipal(manager.agentId);
+        if (freshManager?.active) {
+          const notice = '[human_override to ' + agentId + '] ' + text;
+          this.sendChannelMessage({
+            scopeId: managerScope,
+            fromActor: actor,
+            toAgentId: freshManager.agentId,
+            expectedRecipientGeneration: freshManager.generation,
+            body: notice,
+          });
+        }
       }
+      return { targetMsg: sentTarget.message, targetDelivery: sentTarget.delivery! };
     });
+
     const exec = [...this.sessions.activeTaskExecutions.values(), ...this.sessions.activeCoordinationExecutions.values()]
       .find(turn => turn.agentId === agentId && turn.turnDispatched);
-    const delivered = exec && await exec.provider.steerTurn(exec.hostSessionId, exec.turnId, body).catch(() => 'rejected');
-    if (delivered !== 'accepted' && delivered !== 'queued') enqueue(agentId, body);
-    return { agentId, status: delivered === 'accepted' || delivered === 'queued' ? delivered : 'next_turn',
-      managerNotified: manager?.agentId };
+    let receiptStatus: 'accepted' | 'unknown' | 'next_turn' = 'next_turn';
+    let outcomeNote: string | undefined;
+    if (exec) {
+      const liveTarget = this.store.getPrincipal(agentId);
+      const execScopes = exec.scopes ?? (liveTarget?.allowedScopes ?? []);
+      const execGen = exec.principalGeneration ?? liveTarget?.generation;
+      const canSteer = Boolean(
+        liveTarget?.active &&
+        liveTarget.generation === created.targetDelivery.generation &&
+        execGen === created.targetDelivery.generation &&
+        this.canPrincipalReceiveScope(liveTarget, targetScope) &&
+        execScopes.includes(targetScope),
+      );
+      if (canSteer) {
+        const steerPendingLease = `steer-pending:${exec.turnId}`;
+        const leaseAttemptId =
+          'attemptId' in exec && typeof exec.attemptId === 'string' ? exec.attemptId : `coord:${exec.turnId}`;
+        const leased = this.store.leaseSpecificInboxDelivery({
+          messageId: created.targetDelivery.messageId,
+          recipientAgentId: agentId,
+          generation: created.targetDelivery.generation,
+          scope: targetScope,
+          turnLease: steerPendingLease,
+          leaseAttemptId,
+        });
+        if (leased) {
+          let steerResult: SteerTurnResult;
+          try {
+            steerResult = await exec.provider.steerTurn(exec.hostSessionId, exec.turnId, body, {
+              awaitDelivery: true,
+            });
+          } catch (err) {
+            steerResult =
+              err && typeof err === 'object' && 'code' in err && err.code === 'SESSION_NOT_FOUND'
+                ? 'stale'
+                : 'unknown';
+          }
+          const finalDelivery = this.store.transaction(() => {
+            if (steerResult === 'stale' || steerResult === 'rejected') {
+              // Definitely NOT sent to the active turn -> release back to `queued` (or `unknown` if generation changed)!
+              this.store.releaseInboxLeasesForTurn(steerPendingLease, {
+                messageId: created.targetDelivery.messageId,
+                recipientAgentId: agentId,
+              });
+              return this.store.getInboxDelivery(created.targetDelivery.messageId, agentId);
+            }
+            if (steerResult !== 'accepted') {
+              // `queued` (no native confirmation) or `unknown` -> NEVER promote onto `exec.turnId` and NEVER confirm on turn completion!
+              this.store.promoteInboxDeliveryLease({
+                messageId: created.targetDelivery.messageId,
+                recipientAgentId: agentId,
+                fromTurnLease: steerPendingLease,
+                toTurnLease: steerPendingLease,
+                nextStatus: 'unknown',
+                outcomeNote:
+                  steerResult === 'queued'
+                    ? 'Live steer queued by provider without native delivery confirmation'
+                    : 'Live steer delivery outcome unknown',
+              });
+              return this.store.getInboxDelivery(created.targetDelivery.messageId, agentId);
+            }
+            // Strictly natively confirmed (`accepted`) -> bind to turn lifecycle ONLY if turn is still genuinely running & active!
+            const turnRow = this.store.getTurnRecord(exec.turnId);
+            const stillActiveInSession =
+              ('attemptId' in exec && typeof exec.attemptId === 'string'
+                ? this.sessions.activeTaskExecutions.get(exec.attemptId) === exec
+                : this.sessions.activeCoordinationExecutions.get(exec.turnId) === exec) &&
+              this.sessions.isHostSessionOwnedBy(exec.hostSessionId, exec.ownerToken);
+            if (turnRow?.terminalStatus === 'running' && stillActiveInSession) {
+              this.store.promoteInboxDeliveryLease({
+                messageId: created.targetDelivery.messageId,
+                recipientAgentId: agentId,
+                fromTurnLease: steerPendingLease,
+                toTurnLease: exec.turnId,
+                nextStatus: 'leased',
+              });
+            } else if (turnRow?.terminalStatus === 'completed') {
+              this.store.promoteInboxDeliveryLease({
+                messageId: created.targetDelivery.messageId,
+                recipientAgentId: agentId,
+                fromTurnLease: steerPendingLease,
+                toTurnLease: exec.turnId,
+                nextStatus: 'confirmed',
+              });
+            } else {
+              this.store.promoteInboxDeliveryLease({
+                messageId: created.targetDelivery.messageId,
+                recipientAgentId: agentId,
+                fromTurnLease: steerPendingLease,
+                toTurnLease: exec.turnId,
+                nextStatus: 'unknown',
+                outcomeNote: !turnRow
+                  ? 'Target turn record missing when late live steer receipt arrived'
+                  : turnRow.terminalStatus === 'running'
+                    ? 'Target turn exited session before late live steer receipt arrived'
+                    : `Turn ended with status "${turnRow.terminalStatus}" during live steer`,
+              });
+            }
+            return this.store.getInboxDelivery(created.targetDelivery.messageId, agentId);
+          });
+          // Authoritative external receipt strictly mirrors the committed DB delivery state — NEVER the raw provider return value!
+          if (finalDelivery?.status === 'leased' || finalDelivery?.status === 'confirmed') {
+            receiptStatus = 'accepted';
+          } else if (finalDelivery?.status === 'queued') {
+            receiptStatus = 'next_turn';
+          } else {
+            receiptStatus = 'unknown';
+            outcomeNote = finalDelivery?.outcomeNote ?? 'Live steer delivery outcome unknown; inspect via inbox list/reconcile';
+          }
+        }
+      }
+    }
+    return {
+      agentId,
+      messageId: created.targetMsg.messageId,
+      status: receiptStatus,
+      ...(receiptStatus === 'unknown' && outcomeNote ? { outcomeNote } : {}),
+      managerNotified: manager?.agentId,
+    };
   }
 
-  private withPendingInstructions(agentId: string, prompt: string): string {
-    const key = 'inbox:' + agentId;
-    const messages = this.store.getSetting<string[]>(key);
-    if (!messages?.length) return prompt;
-    this.store.setSetting(key, undefined);
-    return [prompt, ...messages].join('\n');
+  private leasePendingInstructions(params: {
+    readonly principal: AgentPrincipal;
+    readonly scopes: readonly string[];
+    readonly turnId: string;
+    readonly attemptId: string;
+    readonly waveId?: string;
+  }): InboxDeliveryRecord[] {
+    const { principal, scopes, turnId, attemptId, waveId } = params;
+    const allowed = scopes.filter((scope) => this.canPrincipalReceiveScope(principal, scope));
+    if (!allowed.length) return [];
+    return this.store.transaction(() => {
+      // Seamlessly migrate any legacy `inbox:<agentId>` entries (e.g. reorg onboarding briefs)
+      // into durable `inbox_deliveries` so they participate in lease/confirm/rollback semantics.
+      const legacyKey = 'inbox:' + principal.agentId;
+      const legacy = this.store.getSetting<string[]>(legacyKey);
+      if (legacy?.length) {
+        const defaultScope = principal.projectId ? 'project:' + principal.projectId : 'root';
+        if (principal.allowedScopes.includes(defaultScope)) {
+          for (const [idx, body] of legacy.entries()) {
+            this.store.enqueueInboxDelivery({
+              messageId: `legacy-${turnId}-${idx}-${randomUUID().slice(0, 6)}`,
+              recipientAgentId: principal.agentId,
+              generation: principal.generation,
+              scope: defaultScope,
+              body,
+            });
+          }
+          this.store.setSetting(legacyKey, undefined);
+        }
+      }
+      let waveProjectIds: Set<string> | undefined;
+      if (waveId !== undefined && allowed.some((s) => s.startsWith('pm-dm:'))) {
+        const waveTasks = this.store.listTasks({ waveId });
+        const waveTaskIds = new Set(waveTasks.map((t) => t.taskId));
+        waveProjectIds = new Set(waveTasks.map((t) => t.projectId));
+        for (const ext of this.store.listExternalDependencies()) {
+          if (ext.internalRequestId) {
+            const intDep = this.store.getDependency(ext.internalRequestId);
+            if (intDep && waveTaskIds.has(intDep.requesterTaskId)) {
+              waveProjectIds.add(ext.fromProjectId);
+              waveProjectIds.add(ext.toProjectId);
+            }
+          }
+        }
+      }
+      return this.store.leaseInboxDeliveries({
+        recipientAgentId: principal.agentId,
+        generation: principal.generation,
+        scopes: allowed,
+        turnLease: turnId,
+        leaseAttemptId: attemptId,
+        ...(waveId !== undefined ? { waveId, waveProjectIds } : {}),
+      });
+    });
   }
 
   commitCurrentTask(principal: AgentPrincipal, files: string[], message: string) {
@@ -704,7 +1202,7 @@ export class AgoraOrchestrator {
   }
 
   get upgradeBusy() {
-    return this.evolution.busy || this.sessions.busyHostSessions.size > 0 || this.activeWaveRuns.size > 0 || this.sessions.closingHostSessions.size > 0;
+    return this.evolution.busy || this.sessions.busyHostSessionCount > 0 || this.activeWaveRuns.size > 0 || this.sessions.closingHostSessions.size > 0;
   }
 
   collectUpgradeWaves() {
@@ -787,6 +1285,17 @@ export class AgoraOrchestrator {
       }
       if (attempt.taskRevision !== task.revision) conflict('STALE_ATTEMPT_REVISION',
         `Attempt "${attempt.attemptId}" (rev=${attempt.taskRevision}) cannot submit artifact for task "${task.taskId}" (rev=${task.revision})`);
+      if (attempt.retryReason?.startsWith('worktree_merge_reacceptance:')) {
+        conflict('MERGE_REACCEPTANCE_LOCKED',
+          `Attempt "${attempt.attemptId}" is reserved for merge reacceptance and cannot accept replacement artifacts`);
+      }
+      const mergeCheck = validateCandidateAgainstMergeObligations(this.store, task, {
+        mode: 'submit',
+        versionRef: input.versionRef,
+      });
+      if (!mergeCheck.ok) {
+        conflict(mergeCheck.code, mergeCheck.reason);
+      }
 
       if (!input.versionRef.trim() || (input.evidence?.length ?? 0) > 8000)
         invalid('INVALID_DELIVERY', 'A version and at most 8000 characters of evidence are required');
@@ -797,7 +1306,10 @@ export class AgoraOrchestrator {
       if (planGate?.boundVersion && planGate.boundVersion.artifactId !== artifact.artifactId) {
         invalidatePlanApprovalGateOnPlanRevision(this.store, task.taskId, 'new_plan_artifact_submitted');
       }
-      if (task.status !== 'succeeded' && task.status !== 'cancelled' && attempt.status === 'succeeded') {
+      const hasQueuedResume = this.store
+        .listResumeIntents('queued')
+        .some((r) => r.taskId === task.taskId && r.taskRevision === task.revision);
+      if (task.status !== 'succeeded' && task.status !== 'cancelled' && attempt.status === 'succeeded' && !hasQueuedResume) {
         this.store.updateTask(task.taskId, { status: 'awaiting_review' });
       }
       return artifact;
@@ -824,7 +1336,7 @@ export class AgoraOrchestrator {
         deny(`Agent "${verified.agentId}" is not the designated acceptor "${task.acceptor}" for task "${task.taskId}"`);
 
       // Unified final-acceptance eligibility gate (shared with collectPendingCoordinationJobs, re-checked atomically here!)
-      const eligibility = checkArtifactReviewEligibility(this.store, art, task);
+      const eligibility = checkArtifactReviewEligibility(this.store, art, task, input.verdict);
       if (!eligibility.eligible) {
         throw eligibility.error;
       }
@@ -839,8 +1351,18 @@ export class AgoraOrchestrator {
       if (!changed) {
         throw new AlreadyDecidedError('Artifact', art.artifactId, updated.verdict);
       }
+      const parallelPendingIntegration = this.parallel.review(task, updated);
+      if (updated.verdict === 'accepted' && !parallelPendingIntegration) {
+        const reaccClosure = reconcileMergeReacceptanceOnAcceptance(this.store, task, updated);
+        if (reaccClosure.remainingCount > 0) {
+          // Other cumulative merge reacceptance obligations remain unclosed; DO NOT succeed task or unblock downstream!
+          return { artifact: updated, taskStatus: reaccClosure.nextTaskStatus ?? 'awaiting_review' };
+        }
+      } else if (updated.verdict === 'rejected' && getMergeReacceptanceObligations(this.store, task.taskId).length > 0) {
+        markMergeReacceptanceRejected(this.store, task.taskId, updated.artifactId);
+      }
 
-      if (this.parallel.review(task, updated)) {
+      if (parallelPendingIntegration) {
         // Approval of a branch does not satisfy a dependency on the integrated result.
         this.store.updateTask(task.taskId, { status: 'pending' });
         return { artifact: updated, taskStatus: 'pending' };

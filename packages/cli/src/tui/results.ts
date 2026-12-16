@@ -50,7 +50,21 @@ export function commandReceipt(args: string[], output: string): string {
   if (typeof result.answer === 'string' && result.answer) return '';
   if (result.agentId && result.from && result.to) return result.pending ? '当前轮次结束后切换型号' : '';
   if (args[0] === 'message' && result.agentId) {
-    const when = result.status === 'next_turn' ? '将在下一轮送达' : result.status === 'queued' ? '已排队' : '已送达';
+    if (result.status === 'unknown') {
+      return [
+        result.agentId + ' · 投递状态未知（待核对）',
+        result.messageId && 'messageId=' + result.messageId,
+        result.managerNotified && '已通知 ' + result.managerNotified,
+      ].filter(Boolean).join(' · ');
+    }
+    const when =
+      result.status === 'next_turn'
+        ? '将在下一轮送达'
+        : result.status === 'queued'
+          ? '已排队'
+          : result.status === 'accepted' || result.status === 'delivered' || result.status === 'confirmed'
+            ? '已送达'
+            : '状态 ' + String(result.status ?? '未知');
     return [result.agentId + ' · ' + when, result.managerNotified && '已通知 ' + result.managerNotified].filter(Boolean).join(' · ');
   }
   if (args[0] === 'changes' && result.projectId) {

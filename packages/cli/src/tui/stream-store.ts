@@ -388,7 +388,14 @@ export class TuiStreamStore {
 
     // Other persistent events (errors, reconciliation, org updates)
     if (ev.eventType === 'reconciliation.required') {
-      this.scheduler = { ...this.scheduler, needsReconciliation: this.scheduler.needsReconciliation + 1 };
+      if (!p.scheduler) {
+        this.scheduler = { ...this.scheduler, needsReconciliation: this.scheduler.needsReconciliation + 1 };
+      }
+      this.emitPriority();
+    } else if (ev.eventType === 'reconciliation.completed' || ev.eventType === 'reconciliation.resolved') {
+      if (!p.scheduler) {
+        this.scheduler = { ...this.scheduler, needsReconciliation: Math.max(0, this.scheduler.needsReconciliation - 1) };
+      }
       this.emitPriority();
     }
   }

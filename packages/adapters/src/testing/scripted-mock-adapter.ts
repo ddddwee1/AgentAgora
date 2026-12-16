@@ -180,12 +180,19 @@ export class ScriptedMockAdapter extends BaseSessionProvider<MockSession, MockAc
     );
   }
 
-  async steerTurn(hostSessionId: string, turnId: string, text: string): Promise<SteerTurnResult> {
+  async steerTurn(
+    hostSessionId: string,
+    turnId: string,
+    text: string,
+    options?: import('../contract.js').SteerTurnOptions,
+  ): Promise<SteerTurnResult> {
     const session = this.requireSession(hostSessionId);
     if (!session.activeTurn || session.activeTurn.turnId !== turnId || session.activeTurn.state !== 'running') {
+      options?.onOutcome?.('stale');
       return 'stale';
     }
     session.activeTurn.steeredInputs.push(text);
+    options?.onOutcome?.('accepted');
     return 'accepted';
   }
 

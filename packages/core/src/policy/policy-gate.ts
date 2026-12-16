@@ -95,7 +95,7 @@ export class PolicyGate {
     if (verified.role === 'pm') {
       if (scopeId === 'council' || scopeId === `project:${verified.projectId}`) return;
       const pair = parsePmDmProjects(scopeId);
-      if (pair && verified.projectId && (pair[0] === verified.projectId || pair[1] === verified.projectId)) {
+      if (pair && pair[0] !== pair[1] && verified.projectId && (pair[0] === verified.projectId || pair[1] === verified.projectId)) {
         return;
       }
       throw new PolicyForbiddenError(`PM "${verified.agentId}" cannot read channel "${scopeId}"`);
@@ -112,10 +112,70 @@ export class PolicyGate {
     return Math.max(0, ...ids.map(id => this.store.getProject(id)?.epochStartedSeq ?? 0));
   }
 
+  /** Strictly validates `pm-dm:<pair>` scope, peer projects/PMs, caller membership, and recipient membership on send. */
+  assertValidPmDmSend(scopeId: string, caller?: AgentPrincipal, recipient?: AgentPrincipal): void {
+    if (!scopeId.startsWith('pm-dm:')) return;
+    const pair = parsePmDmProjects(scopeId);
+    if (!pair) deny(`Invalid pm-dm scope "${scopeId}"`);
+    if (pair[0] === pair[1]) {
+      deny(`Invalid self pm-dm scope "${scopeId}": projects must be distinct`);
+    }
+    const canonical = formatPmDmScope(pair[0], pair[1]);
+    if (canonical !== scopeId) {
+      deny(`Non-canonical pm-dm scope "${scopeId}"; expected "${canonical}"`);
+    }
+    const hasProjectRegistry = this.store.listProjects().length > 0;
+    for (const projId of pair) {
+      const project = this.store.getProject(projId);
+      if (project) {
+        if (project.status === 'archived') {
+          deny('归档项目的私聊仅供查阅');
+        }
+        const pm = this.store.getPrincipal(project.pmAgentId);
+        if (!pm || !pm.active || pm.role !== 'pm' || pm.projectId !== projId) {
+          deny(`Project "${projId}" does not have an active PM for pm-dm scope "${scopeId}"`);
+        }
+      } else if (hasProjectRegistry) {
+        deny(`Unknown project "${projId}" in pm-dm scope "${scopeId}"`);
+      } else {
+        const pm = this.store.listPrincipals().find((p) => p.active && p.role === 'pm' && p.projectId === projId);
+        if (!pm) {
+          deny(`Unknown project "${projId}" in pm-dm scope "${scopeId}"`);
+        }
+      }
+    }
+    if (caller) {
+      if (caller.role !== 'pm' || !caller.projectId || (pair[0] !== caller.projectId && pair[1] !== caller.projectId)) {
+        deny(`Agent "${caller.agentId}" cannot send into pm-dm scope "${scopeId}"`);
+      }
+    }
+    if (recipient) {
+      const storedRecipient = this.store.getPrincipal(recipient.agentId);
+      if (!storedRecipient || !storedRecipient.active || storedRecipient.role !== 'pm' || !storedRecipient.projectId) {
+        deny(`Recipient "${recipient.agentId}" is not an active PM eligible for pm-dm scope "${scopeId}"`);
+      }
+      if (pair[0] !== storedRecipient.projectId && pair[1] !== storedRecipient.projectId) {
+        deny(`Recipient "${storedRecipient.agentId}" (project=${storedRecipient.projectId}) does not belong to pm-dm scope "${scopeId}"`);
+      }
+      if (caller && (storedRecipient.projectId === caller.projectId || storedRecipient.agentId === caller.agentId)) {
+        deny(`PM "${caller.agentId}" cannot send a directed pm-dm to own project "${storedRecipient.agentId}" in "${scopeId}"`);
+      }
+    }
+  }
+
   assertCanSendMessage(caller: AgentPrincipal, scopeId: string, recipientAgentId?: string): void {
     if (parsePmDmProjects(scopeId)?.some(id => this.store.getProject(id)?.status === 'archived'))
       deny('归档项目的私聊仅供查阅');
     const verified = this.assertPrincipalActive(caller);
+
+    if (scopeId.startsWith('pm-dm:')) {
+      const recipient = recipientAgentId ? this.store.getPrincipal(recipientAgentId) ?? undefined : undefined;
+      if (recipientAgentId && (!recipient || !recipient.active)) {
+        deny(`Unknown or inactive recipient "${recipientAgentId}"`);
+      }
+      this.assertValidPmDmSend(scopeId, verified, recipient);
+      return;
+    }
 
     if (verified.role === 'chief') {
       if (scopeId !== 'root' && scopeId !== 'council')
@@ -129,11 +189,9 @@ export class PolicyGate {
     }
 
     if (verified.role === 'pm') {
-      const pair = parsePmDmProjects(scopeId);
       const allowedScope =
         scopeId === 'council' ||
-        scopeId === `project:${verified.projectId}` ||
-        (pair !== null && verified.projectId !== null && (pair[0] === verified.projectId || pair[1] === verified.projectId));
+        scopeId === `project:${verified.projectId}`;
       if (!allowedScope) deny(`PM "${verified.agentId}" cannot send into "${scopeId}"`);
       if (recipientAgentId) {
         const target = this.store.getPrincipal(recipientAgentId);

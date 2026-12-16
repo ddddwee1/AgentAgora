@@ -82,6 +82,9 @@ export interface ActiveCoordinationExecution {
   readonly turnId: string;
   readonly waveId?: string;
   readonly agentId: string;
+  readonly ownerToken: string;
+  readonly principalGeneration?: number;
+  readonly scopes?: readonly string[];
   readonly hostSessionId: string;
   readonly provider: AgentSessionProvider;
   readonly abortController: AbortController;
@@ -110,7 +113,7 @@ function isPidAlive(pid: number): boolean {
 }
 
 
-export function startExecution(agentId: string, hostSessionId: string, turnId: string,
+export function startExecution(agentId: string, hostSessionId: string, turnId: string, ownerToken: string,
   provider: AgentSessionProvider, signal?: AbortSignal) {
   const abortController = new AbortController();
   const abort = () => abortController.abort();
@@ -119,7 +122,7 @@ export function startExecution(agentId: string, hostSessionId: string, turnId: s
   let settle!: () => void;
   const settledPromise = new Promise<void>(resolve => { settle = resolve; });
   return {
-    agentId, hostSessionId, turnId, provider, abortController, turnDispatched: false, settledPromise,
+    agentId, hostSessionId, turnId, ownerToken, provider, abortController, turnDispatched: false, settledPromise,
     detach: () => signal?.removeEventListener('abort', abort), markSettled: settle,
   };
 }
@@ -134,7 +137,7 @@ interface SessionHost {
 
 export class SessionRegistry {
   readonly boundSessions = new Map<string, BoundSessionRecord>();
-  readonly busyHostSessions = new Set<string>();
+  private readonly busyHostSessionOwners = new Map<string, string>();
   readonly closingHostSessions = new Set<string>();
   readonly runningAttempts = new Map<string, { hostSessionId: string; turnId: string; provider: AgentSessionProvider }>();
   readonly activeTaskExecutions = new Map<string, ActiveTaskExecution>();
@@ -144,6 +147,36 @@ export class SessionRegistry {
     | null = null;
 
   constructor(private readonly host: SessionHost, private readonly notifyWaveWakeups: () => void) {}
+
+  isHostSessionBusy(hostSessionId: string): boolean {
+    return this.busyHostSessionOwners.has(hostSessionId);
+  }
+
+  isHostSessionOwnedBy(hostSessionId: string, ownerToken: string): boolean {
+    return this.busyHostSessionOwners.get(hostSessionId) === ownerToken;
+  }
+
+  getHostSessionOwner(hostSessionId: string): string | undefined {
+    return this.busyHostSessionOwners.get(hostSessionId);
+  }
+
+  get busyHostSessionCount(): number {
+    return this.busyHostSessionOwners.size;
+  }
+
+  /** Atomically acquires the host-session mutual exclusion lock tagged with a unique `ownerToken`. */
+  tryAcquireHostSessionBusy(hostSessionId: string, ownerToken: string): boolean {
+    if (this.busyHostSessionOwners.has(hostSessionId)) return false;
+    this.busyHostSessionOwners.set(hostSessionId, ownerToken);
+    return true;
+  }
+
+  /** Idempotently releases the host-session mutual exclusion lock ONLY if currently held by `ownerToken`. */
+  releaseHostSessionBusy(hostSessionId: string, ownerToken: string): boolean {
+    if (this.busyHostSessionOwners.get(hostSessionId) !== ownerToken) return false;
+    this.busyHostSessionOwners.delete(hostSessionId);
+    return true;
+  }
 
   executions(waveId: string) {
     return [...this.activeTaskExecutions.values(), ...this.activeCoordinationExecutions.values()]

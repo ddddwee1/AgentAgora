@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import YAML from 'yaml';
 import {
-  type AgentPrincipal, type AgentTemplateConfig, type ProjectConfig, type ResolvedAgoraConfig,
+  type AgentPrincipal, type AgentTemplateConfig, type ProjectConfig, type ProjectWorkerConfig, type ResolvedAgoraConfig,
   applyWaveLimits, ProjectConfigSchema, TeamPatchSchema, AgentTemplateConfigSchema, parseAgoraConfig, formatAgentActorKey,
 } from '@agora/protocol';
 import { PolicyForbiddenError } from '../errors.js';
@@ -21,19 +21,55 @@ import {
 } from './yaml-config.js';
 import { readConfig, replaceConfig, fingerprint } from './config-file.js';
 export { readConfig, replaceConfig } from './config-file.js';
-import type { MemberRuntime } from './runtime.js';
+import type { AgentRuntimeBinding, MemberRuntime, ModelInput } from './runtime.js';
 import type { MemberModels } from './models.js';
-import type { TopologyManager } from './topology-manager.js';
+import type { ProjectChangedOptions, TopologyManager } from './topology-manager.js';
 import type { CollaborationPresetService } from '../presets/collaboration-presets.js';
 import type { AgoraEvent } from '@agora/protocol';
 
+export interface PromoteWorkerOptions {
+  /** Explicitly pin the promoted member's current runtime model into `agora.config.yaml` (default: false, inherit declared config). */
+  readonly persistRuntimeModel?: boolean;
+  /** Alias for `persistRuntimeModel`. */
+  readonly pinRuntimeModel?: boolean;
+}
+
 interface TeamRuntime extends MemberRuntime {
+  readonly workspaceId: string;
   readonly models: Pick<MemberModels, 'holds' | 'list' | 'assertConfigurable' | 'applyTemplate'>;
   readonly topologyManager: Pick<TopologyManager, 'createProject' | 'createWorker'>;
   readonly presetService: Pick<CollaborationPresetService, 'launch'>;
+  resolveMemberModel(principal: AgentPrincipal, input?: ModelInput): AgentRuntimeBinding;
+  registerAgent(principal: AgentPrincipal, binding: AgentRuntimeBinding): void;
+  closeStaleModelSession(agentId: string): void;
   closeMember(id: string): Promise<void>;
   pristineMain(): boolean;
-  dispatchCoordinationTurn(agentId: string, input: { prompt: string }): Promise<{ terminalEvent: AgoraEvent }>;
+  dispatchCoordinationTurn(agentId: string, input: { prompt: string; scope?: string }): Promise<{ terminalEvent: AgoraEvent }>;
+}
+
+function parseTemplate(
+  adapter: unknown,
+  model?: unknown,
+  effort?: unknown,
+  fallbacks?: unknown,
+): AgentTemplateConfig {
+  return AgentTemplateConfigSchema.parse({
+    adapter,
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    ...(Array.isArray(fallbacks) && fallbacks.length > 0 ? { fallbacks } : {}),
+  });
+}
+
+function declarativeWorkerAdapter(org: TeamRuntime, projectId: string): AgentTemplateConfig['adapter'] | undefined {
+  const projectDefault = org.config.projects[projectId]?.worker;
+  if (projectDefault?.adapter) return projectDefault.adapter;
+  const defaults = Object.values(org.config.defaults.worker);
+  const globalDefault =
+    org.config.defaults.worker.default ??
+    defaults.find((t) => org.hasProvider(t.adapter)) ??
+    defaults[0];
+  return globalDefault?.adapter;
 }
 
 export function validName(value: string, label: string): string {
@@ -159,6 +195,7 @@ export class TeamConfiguration {
     this.preparing = true;
     try {
       const { terminalEvent: event } = await this.org.dispatchCoordinationTurn(chief.agentId, {
+        scope: 'root',
         prompt: '[SETUP] 直接输出一个 YAML 或 JSON 对象，不要解释或调用工具。\n' +
           JSON.stringify(context) + '\n用户要求\n' + goal,
       });
@@ -175,7 +212,9 @@ export class TeamConfiguration {
   }
 
   // Persist operator-driven topology changes as a single, isolated YAML projection.
-  projectChanged(id: string) {
+  // Strictly derive YAML model fields from existing YAML declarations or explicit topology patches;
+  // runtime `models.select` overrides (including legacy DB actor switches without `runtimeOverride`) NEVER leak back into YAML.
+  projectChanged(id: string, options?: ProjectChangedOptions) {
     const { org } = this;
     const { store } = org;
     if (!store.getSetting('root')) return;
@@ -194,15 +233,40 @@ export class TeamConfiguration {
       delete next.projects[id];
     } else {
       const prev = org.config.projects[id];
-      const spec: ProjectConfig = { ...prev, name: project.name, rootDir: relative(dirname(file), project.rootDir) || '.', workers: {} };
+      const spec: ProjectConfig = {
+        ...prev,
+        name: project.name,
+        rootDir: relative(dirname(file), project.rootDir) || '.',
+        workers: {},
+      };
+      const defaultAdapter = declarativeWorkerAdapter(org, id);
+      const bindingsByAgent = new Map(
+        store.listAgentRuntimeBindings().map((row) => [row.agentId, row.binding as unknown as AgentRuntimeBinding]),
+      );
       for (const p of store.listPrincipals().filter(p => p.projectId === id && p.active && p.tenure !== 'ephemeral')) {
-        const b = store.listAgentRuntimeBindings().find(b => b.agentId === p.agentId)?.binding;
+        const b = bindingsByAgent.get(p.agentId);
         if (!b || b.engineKind === 'scripted-mock') continue;
-        if (p.role === 'pm' && !b.modelInput) continue;
-        const explicit = b.userSelected ? b : (b.modelInput ?? {}) as Record<string, unknown>;
-        const template = AgentTemplateConfigSchema.parse({ adapter: b.engineKind, model: explicit.model, effort: explicit.effort, fallbacks: explicit.fallbacks });
-        if (p.role === 'pm') spec.pm = template;
-        else spec.workers![localId(id, p.agentId)] = prev?.workers?.[localId(id, p.agentId)] ?? template;
+        if (p.role === 'pm') {
+          if (prev?.pm) {
+            spec.pm = prev.pm;
+          } else if (options?.declaredPm) {
+            spec.pm = options.declaredPm;
+          }
+          continue;
+        }
+        const local = localId(id, p.agentId);
+        const existingDeclared = prev?.workers?.[local] ?? prev?.workers?.[p.agentId];
+        const explicitDeclared = options?.declaredWorkers?.get(p.agentId);
+        if (existingDeclared) {
+          spec.workers![local] = existingDeclared;
+        } else if (options?.pinRuntimeModels?.has(p.agentId)) {
+          spec.workers![local] = parseTemplate(b.engineKind, b.model, b.effort, b.fallbacks);
+        } else if (explicitDeclared) {
+          spec.workers![local] = explicitDeclared;
+        } else {
+          // Never fall back to a member's runtime `b.engineKind` when `defaults.worker` is `{}` and no project worker template exists!
+          spec.workers![local] = defaultAdapter ? parseTemplate(defaultAdapter) : {};
+        }
       }
       validateReviewPair(id, spec);
       next.projects[id] = rows[id] = spec;
@@ -211,21 +275,69 @@ export class TeamConfiguration {
     const content = doc.toString({ lineWidth: 0 });
     parseAgoraConfig(YAML.parse(content));
     if (readConfig(file) !== original) throw new Error('配置已被其他进程修改');
-    replaceConfig(file, content);
-    store.onRollback(() => original === undefined ? unlinkSync(file) : replaceConfig(file, original));
-    org.installTeam(next, false);
-    store.setSetting('team.preview', undefined);
+    store.transaction(() => {
+      replaceConfig(file, content);
+      store.onRollback(() => original === undefined ? unlinkSync(file) : replaceConfig(file, original));
+      org.installTeam(next, false);
+      store.setSetting('team.preview', undefined);
+    });
   }
 
-  promote(caller: AgentPrincipal, agentId: string) {
-    const { store, policyGate } = this.org;
+  promote(caller: AgentPrincipal, agentId: string, options: PromoteWorkerOptions = {}) {
+    const { org } = this;
+    const { store, policyGate } = org;
     if (policyGate.assertPrincipalActive(caller).role !== 'chief') throw new PolicyForbiddenError('只有 Chief 可以转正成员');
+    const pinRuntime = options.persistRuntimeModel === true || options.pinRuntimeModel === true;
     return store.transaction(() => {
       const member = store.getPrincipal(agentId);
       if (!member?.active || member.tenure !== 'ephemeral' || !member.projectId) throw new Error('请选择活跃的临时成员');
-      store.upsertPrincipal({ ...member, tenure: 'persistent', ownerWaveId: null });
-      this.projectChanged(member.projectId);
-      store.appendEvent('org.worker_promoted', { agentId });
+      const beforeBinding = store
+        .listAgentRuntimeBindings()
+        .find((row) => row.agentId === agentId)?.binding as AgentRuntimeBinding | undefined;
+      const promoted: AgentPrincipal = { ...member, tenure: 'persistent', ownerWaveId: null };
+      store.upsertPrincipal(promoted);
+      this.projectChanged(
+        member.projectId,
+        pinRuntime ? { pinRuntimeModels: new Set([agentId]) } : { inheritDeclaredFor: new Set([agentId]) },
+      );
+      if (!pinRuntime) {
+        // Default promote inherits declarative YAML config (clears ephemeral/runtime model overrides).
+        const declared = org.resolveMemberModel(promoted);
+        const nextBinding: AgentRuntimeBinding = {
+          ...(beforeBinding ?? {}),
+          ...declared,
+          modelInput: undefined,
+          userSelected: false,
+          runtimeOverride: false,
+        };
+        const changed =
+          !beforeBinding ||
+          beforeBinding.engineKind !== nextBinding.engineKind ||
+          beforeBinding.model !== nextBinding.model ||
+          beforeBinding.effort !== nextBinding.effort ||
+          !isDeepStrictEqual(beforeBinding.fallbacks, nextBinding.fallbacks);
+        if (changed) store.clearSessionCheckpoint(org.workspaceId + ':' + agentId);
+        org.registerAgent(promoted, nextBinding);
+        if (changed) {
+          store.appendEvent('model.changed', {
+            agentId,
+            from: beforeBinding ? `${beforeBinding.engineKind}/${beforeBinding.model ?? 'default'}` : 'none',
+            to: `${nextBinding.engineKind}/${nextBinding.model ?? 'default'}`,
+            effort: nextBinding.effort,
+            reason: 'promote_inherit',
+          });
+          store.onAfterCommit(() => org.closeStaleModelSession(agentId));
+        }
+      } else if (beforeBinding && beforeBinding.engineKind !== 'scripted-mock') {
+        // Explicit pinRuntimeModel/persistRuntimeModel: runtime value is now declared in YAML; keep effective binding clean.
+        org.registerAgent(promoted, {
+          ...beforeBinding,
+          modelInput: undefined,
+          userSelected: false,
+          runtimeOverride: false,
+        });
+      }
+      store.appendEvent('org.worker_promoted', { agentId, persistRuntimeModel: pinRuntime });
       return store.getPrincipal(agentId);
     });
   }
@@ -277,8 +389,8 @@ export class TeamConfiguration {
     const targets = new Map<string, string>();
     const removals = new Set<string>();
     const members = org.models.list();
-    const merge = (previous: AgentTemplateConfig | undefined, change: AgentTemplateConfig) =>
-      previous?.adapter === change.adapter ? { ...previous, ...change } : change;
+    const merge = (previous: ProjectWorkerConfig | undefined, change: AgentTemplateConfig) =>
+      previous && 'adapter' in previous && previous.adapter === change.adapter ? { ...previous, ...change } : change;
     const templates = new Map<string, AgentTemplateConfig>();
     const remember = (agent: string, template: AgentTemplateConfig) => {
       if (!org.hasProvider(template.adapter)) throw new Error('不可用的引擎 ' + template.adapter + ' · ' + agent);
@@ -312,13 +424,14 @@ export class TeamConfiguration {
       if (existingProjectIds.has(id) && !live) throw new Error('配置文件含工作区外的同名项目 ' + id);
       targets.set(id, target);
       const pm = live?.pmAgentId ?? id + '/pm';
-      const workers: Record<string, AgentTemplateConfig> = {};
+      const workers: Record<string, ProjectWorkerConfig> = {};
       for (const [name, template] of Object.entries(previous?.workers ?? {})) workers[localId(id, name)] = template;
+      const fallbackAdapter = declarativeWorkerAdapter(org, id);
       for (const m of members) {
         const p = store.getPrincipal(m.agentId);
         if (p?.active && p.tenure !== 'ephemeral' && p.role === 'worker' && p.projectId === id && m.agentId.startsWith(id + '/') && m.engineKind !== 'scripted-mock') {
           const name = localId(id, m.agentId);
-          workers[name] ??= AgentTemplateConfigSchema.parse({ adapter: m.engineKind });
+          workers[name] ??= fallbackAdapter ? AgentTemplateConfigSchema.parse({ adapter: fallbackAdapter }) : {};
         }
       }
       const seen = new Set<string>();
@@ -330,8 +443,9 @@ export class TeamConfiguration {
           throw new Error('Worker 名称冲突 ' + agentId);
         }
         seen.add(key);
-        workers[key] = merge(workers[key], template);
-        remember(agentId, workers[key]!);
+        const merged = merge(workers[key], template);
+        workers[key] = merged;
+        remember(agentId, merged);
       }
       const removed = new Set((removeWorkers ?? []).map(name => localId(id, name)));
       if (replaceWorkers) for (const key of Object.keys(workers)) if (!seen.has(key)) removed.add(key);
@@ -433,6 +547,7 @@ export class TeamConfiguration {
         if (original !== content) {
           replaceConfig(file, content);
           store.onRollback(() => original === undefined ? unlinkSync(file) : replaceConfig(file, original));
+          store.setSetting('config.fingerprint', fingerprint(content));
         }
         store.appendEvent('org.configured', {
           file, projects: ids, members: result.members, replacedDefault: removeMain,

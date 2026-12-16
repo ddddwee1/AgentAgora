@@ -413,6 +413,7 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
       quorum: { mode: 'all', threshold: 1 },
       deadlineAt: null,
     });
+    env0.orch.store.updateWaitGroup(wg0.waitGroupId, { status: 'satisfied' });
     const { intent: ri0 } = env0.orch.store.insertUniqueResumeIntent({
       taskId: task0.taskId,
       waitGroupId: wg0.waitGroupId,

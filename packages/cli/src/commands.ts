@@ -6,7 +6,7 @@ import { isAgoraSource } from './upgrade/prepare.js';
 import { liveUpgrade, readProgress, versionOf, type TerminalControl } from './upgrade/state.js';
 import { agoraHome, defaultWorkspace, startLocalDaemon, stopLocalDaemon } from './startup.js';
 import { userCommand, help, showResult, type CliIo } from './user-commands.js';
-import type { PoolStatusSnapshot, ReconcileAction } from '@agora/protocol';
+import type { InboxReconcileAction, PoolStatusSnapshot, ReconcileAction, WorktreeReconcileAction } from '@agora/protocol';
 import { CommonsCoordinator } from '@agora/core';
 import { AgoraDaemonClient } from '@agora/daemon';
 import { formatDoctorReport, runDoctor } from './doctor.js';
@@ -25,9 +25,10 @@ export function formatStatusLine(status: PoolStatusSnapshot): string {
 const switches = new Set([
   'help', 'json', 'no-mouse', 'self-dev', 'background', 'dry-run', 'read-only', 'apply',
   'follow', 'no-probe', 'drop-deltas', 'worktrees', 'force', 'approve-plan', 'global',
+  'persist-runtime-model', 'pin-runtime-model', 'confirmed-stopped', 'refresh', 'enabled', 'stale',
 ]);
 
-function parseFlags(argv: readonly string[]) {
+export function parseFlags(argv: readonly string[]) {
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
   for (let i = 0; i < argv.length; i++) {
@@ -309,8 +310,74 @@ export async function runCli(
         }));
         case 'merge': return print(await client.mergeWorktree({ ...caller, worktreeId, autoCommitMessage: flag('commit') }));
         case 'cleanup': return print(await client.cleanupWorktree({ ...caller, worktreeId, force: flags.force === true || undefined }));
+        case 'operations': return print(await client.listWorktreeOperations({
+          ...scope,
+          worktreeId: positionals[2] ?? flag('worktree') ?? flag('id'),
+          taskId: flag('task'),
+          phase: flag('phase'),
+        }));
+        case 'reconcile': {
+          const intentId = positionals[2] ?? flag('intent') ?? '';
+          const reconcileAction = flag('action') ?? '';
+          if (!intentId || !reconcileAction) {
+            io.stderr('Usage: agora worktree reconcile <intentId> --action <observe|confirm_completed|confirm_aborted> [--write-gen <n> (required for confirm_completed|confirm_aborted)] [--confirmed-stopped] [--note <text>]\n');
+            return 1;
+          }
+          const rawWriteGen = flag('write-gen');
+          const expectedWriteGeneration = rawWriteGen === undefined ? undefined : Number(rawWriteGen);
+          return print(await client.reconcileWorktreeOperation({
+            ...caller,
+            intentId,
+            action: reconcileAction as WorktreeReconcileAction,
+            commandId: flag('command-id') || undefined,
+            ...(expectedWriteGeneration !== undefined ? { expectedWriteGeneration } : {}),
+            ...(flags['confirmed-stopped'] === true ? { confirmedStopped: true } : {}),
+            note: flag('note'),
+          }));
+        }
       }
       io.stderr(`Unknown worktree subcommand: ${action}\n`);
+      return 1;
+    }
+
+    if (subcommand === 'inbox') {
+      const action = positionals[1] ?? 'list';
+      switch (action) {
+        case 'list': {
+          const rawGen = flag('generation');
+          const generation = rawGen === undefined ? undefined : Number(rawGen);
+          return print(await client.listInboxDeliveries({
+            ...scope,
+            recipientAgentId: flag('agent'),
+            status: flag('status'),
+            scope: flag('scope'),
+            turnLease: flag('turn'),
+            ...(generation !== undefined && Number.isSafeInteger(generation) && generation > 0 ? { generation } : {}),
+            ...(flags.stale === true ? { staleOnly: true } : {}),
+          }));
+        }
+        case 'reconcile': {
+          const messageId = positionals[2] ?? flag('message') ?? '';
+          const recipientAgentId = positionals[3] ?? flag('agent') ?? '';
+          const reconcileAction = flag('action') ?? '';
+          if (!messageId || !recipientAgentId || !reconcileAction) {
+            io.stderr('Usage: agora inbox reconcile <messageId> <recipientAgentId> --action <confirm|requeue> [--generation <n>] [--note <text>]\n');
+            return 1;
+          }
+          const rawGen = flag('generation');
+          const targetGeneration = rawGen === undefined ? undefined : Number(rawGen);
+          return print(await client.reconcileInboxDelivery({
+            ...scope,
+            messageId,
+            recipientAgentId,
+            action: reconcileAction as InboxReconcileAction,
+            commandId: flag('command-id') || undefined,
+            ...(targetGeneration !== undefined ? { targetGeneration } : {}),
+            note: flag('note'),
+          }));
+        }
+      }
+      io.stderr(`Unknown inbox subcommand: ${action}\n`);
       return 1;
     }
 

@@ -84,3 +84,60 @@ export interface PersistedSessionCheckpoint {
   readonly cwd: string | null;
   readonly updatedAt: number;
 }
+
+export type WorktreeOperationType = 'prepare' | 'merge';
+export type WorktreeOperationPhase =
+  | 'prepared_intent'
+  | 'executing'
+  | 'verifying'
+  | 'completed'
+  | 'failed_clean'
+  | 'unknown'
+  | 'reconciled';
+
+export interface WorktreeOperationIntentRecord {
+  readonly intentId: string;
+  readonly workspaceId: string;
+  readonly operationType: WorktreeOperationType;
+  readonly worktreeId: string;
+  readonly taskId: string;
+  readonly projectId: string;
+  readonly targetDir: string;
+  readonly writeGeneration: number;
+  readonly holderAgentId: string;
+  readonly originalBranch: string | null;
+  readonly originalHeadSha: string | null;
+  readonly approvedSha: string | null;
+  readonly targetVersion: string | null;
+  readonly phase: WorktreeOperationPhase;
+  readonly outcomeNote: string | null;
+  readonly actorKey: string | null;
+  readonly commandId: string | null;
+  readonly sourceTargetDir: string | null;
+  readonly sourceWriteGeneration: number | null;
+  readonly commandType: string | null;
+  readonly payloadHash: string | null;
+  readonly postMergeChecksPassed: boolean | null;
+  readonly depsReceipt: string | null;
+  readonly processPid: number | null;
+  readonly processStopped: boolean;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export type InboxDeliveryStatus = 'queued' | 'leased' | 'confirmed' | 'unknown';
+
+export interface InboxDeliveryRecord {
+  readonly messageId: string;
+  readonly workspaceId: string;
+  readonly recipientAgentId: string;
+  readonly generation: number;
+  readonly scope: string;
+  readonly body: string;
+  readonly status: InboxDeliveryStatus;
+  readonly turnLease: string | null;
+  readonly leaseAttemptId: string | null;
+  readonly outcomeNote: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}

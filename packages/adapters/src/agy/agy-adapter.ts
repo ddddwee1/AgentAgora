@@ -277,18 +277,29 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     );
   }
 
-  async steerTurn(hostSessionId: string, turnId: string, text: string): Promise<SteerTurnResult> {
+  async steerTurn(
+    hostSessionId: string,
+    turnId: string,
+    text: string,
+    options?: import('../contract.js').SteerTurnOptions,
+  ): Promise<SteerTurnResult> {
     const session = this.requireSession(hostSessionId);
     const active = session.activeTurn;
-    if (!active || active.turnId !== turnId || active.state !== 'running') return 'stale';
+    if (!active || active.turnId !== turnId || active.state !== 'running') {
+      options?.onOutcome?.('stale');
+      return 'stale';
+    }
     try {
       await session.transport.request('session/prompt', {
         sessionId: session.nativeSessionId,
         prompt: [{ type: 'text', text }],
       });
+      options?.onOutcome?.('accepted');
       return 'accepted';
-    } catch {
-      return 'rejected';
+    } catch (error) {
+      const outcome = error instanceof AdapterRpcError ? 'rejected' : 'unknown';
+      options?.onOutcome?.(outcome);
+      return outcome;
     }
   }
 

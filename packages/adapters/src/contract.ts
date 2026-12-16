@@ -40,7 +40,13 @@ export interface StartTurnInput {
   readonly prompt: string;
 }
 
-export type SteerTurnResult = 'accepted' | 'queued' | 'stale' | 'rejected';
+export type SteerTurnResult = 'accepted' | 'queued' | 'stale' | 'rejected' | 'unknown';
+export interface SteerTurnOptions {
+  /** When true, wait for native delivery confirmation instead of returning an unconfirmed `'queued'` placeholder. */
+  readonly awaitDelivery?: boolean;
+  /** Optional callback receiving the final native delivery outcome (`accepted | stale | rejected | unknown`). */
+  readonly onOutcome?: (result: Exclude<SteerTurnResult, 'queued'>) => void;
+}
 export type CancelTurnResult = 'cancelling' | 'already_ended';
 export type ApprovalDeliveryResult = 'sent_unconfirmed' | 'engine_confirmed' | 'stale' | 'unmatched_option';
 
@@ -54,7 +60,7 @@ export interface AgentSessionProvider {
   readonly kind: EngineKind;
   openSession(input: OpenSessionInput, signal?: AbortSignal): Promise<OpenSessionResult>;
   startTurn(hostSessionId: string, input: StartTurnInput, signal?: AbortSignal): AsyncIterable<AgoraEvent>;
-  steerTurn(hostSessionId: string, turnId: string, text: string): Promise<SteerTurnResult>;
+  steerTurn(hostSessionId: string, turnId: string, text: string, options?: SteerTurnOptions): Promise<SteerTurnResult>;
   cancelTurn(hostSessionId: string, turnId: string): Promise<CancelTurnResult>;
   respondApproval(
     hostSessionId: string,

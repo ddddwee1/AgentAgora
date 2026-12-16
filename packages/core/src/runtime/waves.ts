@@ -12,6 +12,15 @@ import { ThreePoolScheduler } from '../scheduler/three-pool-scheduler.js';
 import { WaveBudgetTracker } from '../scheduler/wave-budget.js';
 import { type StoredTask, type StoredWave, WorkspaceStateStore } from '../store/state-store.js';
 import { ParallelWorktrees } from '../worktree/parallel-worktrees.js';
+import {
+  validateCandidateAgainstMergeObligations,
+} from '../worktree/reacceptance.js';
+import { findUnsettledWorktreeOperationForTask, type WorktreeManager } from '../worktree/worktree-manager.js';
+import {
+  findResumeTargetsInvalidation,
+  findTargetTaskInvalidation,
+} from '../waitgroup/waitgroup-engine.js';
+import { formatPmDmScope, parsePmDmProjects } from '../policy/policy-gate.js';
 import { formatHumanAnswersSuffix } from './turn-stream.js';
 import type { SessionRegistry } from './sessions.js';
 import type { AgentRuntimeBinding } from '../org/runtime.js';
@@ -24,6 +33,7 @@ export interface WaveHost {
   readonly store: WorkspaceStateStore;
   readonly config: ResolvedAgoraConfig;
   readonly parallel: Pick<ParallelWorktrees, 'advance' | 'instructions'>;
+  readonly worktreeManager: Pick<WorktreeManager, 'findUnsettledOperation'>;
   readonly scheduler: ThreePoolScheduler;
   readonly models: Pick<MemberModels, 'block'>;
   readonly budgetTracker: WaveBudgetTracker;
@@ -31,11 +41,18 @@ export interface WaveHost {
   hasProvider(kind: EngineKind): boolean;
   isReadOnlyTask(task: StoredTask): boolean;
   sweepTimeouts(): Promise<unknown>;
-  dispatchCoordinationTurn(agentId: string, input: { waveId?: string; prompt: string; signal?: AbortSignal }): Promise<unknown>;
+  dispatchCoordinationTurn(agentId: string, input: {
+    waveId?: string;
+    prompt: string;
+    scope?: string;
+    scopes?: readonly string[];
+    signal?: AbortSignal;
+  }): Promise<unknown>;
   dispatchTaskAttempt(taskId: string, input: {
     prompt: (ctx: DispatchPromptContext) => string;
     expectedTaskRevision: number;
     resumeIntentId?: string;
+    forbidPendingResume?: boolean;
     signal?: AbortSignal;
   }): Promise<unknown>;
 }
@@ -77,6 +94,7 @@ export function assertArtifactReviewerIndependent(
 export function checkArtifactReviewEligibility(store: WorkspaceStateStore,
   art: Artifact,
   task: StoredTask,
+  verdict?: 'accepted' | 'rejected',
 ): { readonly eligible: true; readonly producingAttempt: Attempt } | { readonly eligible: false; readonly error: Error } {
   const { taskId, revision } = task;
   const { artifactId, attemptId } = art;
@@ -84,6 +102,13 @@ export function checkArtifactReviewEligibility(store: WorkspaceStateStore,
   const conflict = (code: string, reason: string) =>
     fail(new AgoraCoreError(code, 409, 'Cannot review artifact "' + artifactId + '" ' + reason));
   if (art.verdict !== 'pending') return fail(new AlreadyDecidedError('Artifact', artifactId, art.verdict));
+  const unsettledWorktreeOp = findUnsettledWorktreeOperationForTask(store, task);
+  if (unsettledWorktreeOp) {
+    return conflict(
+      'WORKTREE_OPERATION_UNKNOWN',
+      `while task ${taskId} has unsettled worktree operation "${unsettledWorktreeOp.intentId}" (${unsettledWorktreeOp.operationType}:${unsettledWorktreeOp.phase})`,
+    );
+  }
   const producingAttempt = store.getAttempt(attemptId);
   if (!producingAttempt) return fail(new EntityNotFoundError('Attempt', attemptId));
   const { status, taskRevision, turnId } = producingAttempt;
@@ -97,6 +122,27 @@ export function checkArtifactReviewEligibility(store: WorkspaceStateStore,
   if (latest && latest.attemptId !== attemptId)
     return conflict('STALE_ARTIFACT_ATTEMPT', 'from superseded attempt ' + attemptId);
 
+  const mergeCheck = validateCandidateAgainstMergeObligations(store, task, {
+    mode: 'review',
+    artifactId,
+    attemptId,
+    versionRef: art.versionRef,
+    ...(verdict ? { verdict } : {}),
+  });
+  if (!mergeCheck.ok) {
+    return conflict(mergeCheck.code, `because ${mergeCheck.reason}`);
+  }
+  const matchesMergeBinding = mergeCheck.matchesExactBinding;
+  if (producingAttempt.retryReason?.startsWith('worktree_merge_reacceptance:')) {
+    const firstOnAttempt = store.listArtifacts(taskId).find((a) => a.attemptId === attemptId);
+    if (firstOnAttempt && firstOnAttempt.artifactId !== artifactId) {
+      return conflict(
+        'MERGE_REACCEPTANCE_MISMATCH',
+        `because merge reacceptance attempt ${attemptId} is bound to artifact ${firstOnAttempt.artifactId}`,
+      );
+    }
+  }
+
   const waiting = store.listWaitGroups({ taskId }).some(group => group.originTurnId === turnId ||
     (group.status === 'collecting' && group.taskRevision === revision));
   if (waiting || store.listResumeIntents('queued').some(r => r.taskId === taskId && r.taskRevision === revision) ||
@@ -105,7 +151,7 @@ export function checkArtifactReviewEligibility(store: WorkspaceStateStore,
   if (task.status !== 'awaiting_review')
     return conflict('TASK_NOT_AWAITING_REVIEW', 'while task ' + taskId + ' is ' + task.status);
   const candidate = store.listArtifacts(taskId).at(-1);
-  if (candidate && candidate.artifactId !== artifactId)
+  if (!matchesMergeBinding && candidate && candidate.artifactId !== artifactId)
     return conflict('STALE_ARTIFACT_CANDIDATE', 'superseded by newer artifact ' + candidate.artifactId);
   return { eligible: true, producingAttempt };
 }
@@ -195,7 +241,7 @@ export class WaveDriver {
       const dispatch = (task: StoredTask, resumeIntentId?: string) => {
         const { taskId, revision } = task;
         if (task.status !== 'ready' || activeTaskIds.has(taskId)) return true;
-        const readiness = this.checkTaskDispatchReadiness(task, wave);
+        const readiness = this.checkTaskDispatchReadiness(task, wave, resumeIntentId);
         if (!readiness.ready) {
           hadTempResourceContention ||= readiness.temporaryContention;
           return true;
@@ -209,7 +255,8 @@ export class WaveDriver {
         dispatchedThisTick++;
         track(this.context.host.dispatchTaskAttempt(taskId, {
           prompt: ctx => this.buildTaskPrompt(task, resumeIntentId ? 'resume' : 'initial', adoptions, ctx),
-          expectedTaskRevision: revision, ...(resumeIntentId ? { resumeIntentId } : {}),
+          expectedTaskRevision: revision,
+          ...(resumeIntentId ? { resumeIntentId } : { forbidPendingResume: true }),
           ...(options.signal ? { signal: options.signal } : {}),
         }).then(() => undefined).catch(err => dispatchError(err)).finally(() => activeTaskIds.delete(taskId)));
         return true;
@@ -270,6 +317,7 @@ export class WaveDriver {
         // the primary item as dispatched so unanswered siblings remain eligible.
         const related = job.fingerprint.startsWith('review:') ? coordJobs.filter(other =>
           other.agentId === job.agentId && other !== job && other.fingerprint.startsWith('review:') &&
+          other.scope === job.scope &&
           !processedCoordFingerprints.has(other.fingerprint)).slice(0, 3) : [];
         const prompt = related.length ? [job.prompt, ...related.map(other => other.prompt),
           '以上交付物已就绪。逐项独立评估，在本轮按各自 artifactId 分别调用 review_artifact。'].join('\n\n') : job.prompt;
@@ -280,6 +328,7 @@ export class WaveDriver {
           this.context.host.dispatchCoordinationTurn(job.agentId, {
             waveId,
             prompt,
+            scope: job.scope,
             ...(options.signal ? { signal: options.signal } : {}),
           })
             .then(() => undefined)
@@ -332,7 +381,17 @@ export class WaveDriver {
     return earliest;
   }
 
-  private checkTaskDispatchReadiness(task: StoredTask, wave: StoredWave) {
+  private checkTaskDispatchReadiness(task: StoredTask, wave: StoredWave, resumeIntentId?: string) {
+    const ri = resumeIntentId ? this.context.host.store.getResumeIntent(resumeIntentId) : null;
+    if (
+      findResumeTargetsInvalidation(this.context.host.store, {
+        ...(ri ? { waitGroupId: ri.waitGroupId } : {}),
+        requesterTaskId: task.taskId,
+        requireCompletedArtifact: true,
+      })
+    ) {
+      return { ready: false, temporaryContention: false };
+    }
     if (!this.context.isProjectPausedOrArchived(task.projectId)) {
       const member = this.context.host.store.getPrincipal(task.assignee);
       if (member?.active) return this.readiness(member, task, wave);
@@ -346,8 +405,14 @@ export class WaveDriver {
     const unavailable = (temporaryContention: boolean) => ({ ready: false, temporaryContention });
     const id = host.workspaceId + ':' + agentId;
     if (sessions.isHostSessionTaintedByReconciliation(id)) return unavailable(sessions.closingHostSessions.has(id));
-    if (sessions.busyHostSessions.has(id)) return unavailable(true);
+    if (sessions.isHostSessionBusy(id)) return unavailable(true);
     const dir = task && this.context.resolveEffectiveTargetDir(task);
+    if (task) {
+      const unsettledOp =
+        host.worktreeManager.findUnsettledOperation({ taskId: task.taskId }) ??
+        (dir ? host.worktreeManager.findUnsettledOperation({ targetDir: dir }) : null);
+      if (unsettledOp) return unavailable(false);
+    }
     const lock = dir && lockManager.inspect(dir);
     if (lock) return unavailable(lock.status === 'held');
     const pool = task ? taskPool(role) : role;
@@ -397,8 +462,24 @@ export class WaveDriver {
         if (dep.stage !== 'adopted' || !dep.targetTaskId) return [];
         const child = this.context.host.store.getTask(dep.targetTaskId);
         if (child?.projectId !== task.projectId || child.waveId !== task.waveId) return [];
+        if (
+          child.status !== 'succeeded' ||
+          findTargetTaskInvalidation(this.context.host.store, child.taskId, { requireCompletedArtifact: true })
+        ) {
+          return [];
+        }
         const latest = this.context.host.store.listArtifacts(child.taskId).at(-1);
-        return latest?.verdict === 'accepted' ? [{ taskId: child.taskId, versionRef: latest.versionRef, evidence: latest.evidence }] : [];
+        if (!latest || latest.verdict !== 'accepted') return [];
+        const producingAttempt = this.context.host.store.getAttempt(latest.attemptId);
+        if (
+          !producingAttempt ||
+          producingAttempt.taskId !== child.taskId ||
+          producingAttempt.status !== 'succeeded' ||
+          producingAttempt.taskRevision !== child.revision
+        ) {
+          return [];
+        }
+        return [{ taskId: child.taskId, versionRef: latest.versionRef, evidence: latest.evidence }];
       });
       if (results.length) prompt += ` | acceptedResults=${JSON.stringify(results)}`;
     }
@@ -416,8 +497,8 @@ export class WaveDriver {
     waveId: string,
     waveTasks: ReturnType<WorkspaceStateStore['listTasks']>,
     waveTaskIds: Set<string>,
-  ): Array<{ readonly agentId: string; readonly fingerprint: string; readonly prompt: string }> {
-    const jobs: Array<{ agentId: string; fingerprint: string; prompt: string }> = [];
+  ): Array<{ readonly agentId: string; readonly fingerprint: string; readonly prompt: string; readonly scope: string }> {
+    const jobs: Array<{ agentId: string; fingerprint: string; prompt: string; scope: string }> = [];
 
     // A. Pending artifact reviews in this wave using the SAME unified final-acceptance eligibility predicate!
     for (const art of this.context.host.store.listArtifacts()) {
@@ -429,9 +510,12 @@ export class WaveDriver {
       if (getArtifactSelfReviewReason(this.context.host.store, art, task, task.acceptor, eligibility.producingAttempt)) {
         continue;
       }
+      const acceptorPrincipal = this.context.host.store.getPrincipal(task.acceptor);
+      const reviewScope = acceptorPrincipal?.role === 'chief' ? 'council' : `project:${task.projectId}`;
       jobs.push({
         agentId: task.acceptor,
         fingerprint: `review:${art.artifactId}`,
+        scope: reviewScope,
         prompt: `[COORD:REVIEW_ARTIFACT] artifactId=${art.artifactId} taskId=${task.taskId} versionRef=${art.versionRef} checksPassed=${String(art.checksPassed)} kind=${art.kind} | criteria: ${task.acceptanceCriteria} | evidence=${JSON.stringify(art.evidence ?? null)}`,
       });
     }
@@ -444,14 +528,22 @@ export class WaveDriver {
       }
       const wg = this.context.host.store.getWaitGroup(dep.waitGroupId);
       if (wg && wg.status !== 'collecting') continue;
+      const reqTask = waveTasks.find((t) => t.taskId === dep.requesterTaskId);
+      const handler = this.context.host.store.getPrincipal(dep.handlerAgentId);
+      const intScope = reqTask
+        ? `project:${reqTask.projectId}`
+        : handler?.projectId
+          ? `project:${handler.projectId}`
+          : 'council';
       jobs.push({
         agentId: dep.handlerAgentId,
         fingerprint: `intdep:${dep.requestId}`,
+        scope: intScope,
         prompt: `[COORD:INTERNAL_DEP] requestId=${dep.requestId} taskId=${dep.requesterTaskId} contractId=${dep.contractId ?? ''} constraint=${dep.versionConstraint ?? ''} summary=${dep.summary ?? ''}`,
       });
     }
 
-    // C. External dependencies -> wake PM2 on requested/rejected, wake PM1 on offered
+    // C. External dependencies -> wake PM2 on requested/rejected, wake PM1 on offered (strictly council scope!)
     const succeededByProject = new Map<string, string>();
     for (const t of waveTasks) {
       if (t.status === 'succeeded') {
@@ -475,12 +567,14 @@ export class WaveDriver {
         jobs.push({
           agentId: ext.toPmId,
           fingerprint: `ext-provide:${ext.externalRequestId}:stage=${ext.stage}:rej=${ext.rejectedRevisions.join(',')}:done=${doneHash}:cnt=${countInProj}`,
+          scope: 'council',
           prompt: `[COORD:EXTERNAL_DEP_INBOUND] externalRequestId=${ext.externalRequestId} contractId=${ext.contractId} constraint=${ext.versionConstraint ?? ''} stage=${ext.stage} rejected=${ext.rejectedRevisions.join(',')} doneTasks=${doneHash} waveId=${waveId}`,
         });
       } else if (ext.stage === 'offered') {
         jobs.push({
           agentId: ext.fromPmId,
           fingerprint: `ext-offer:${ext.externalRequestId}:rev=${ext.offeredRevision ?? ''}`,
+          scope: 'council',
           prompt: `[COORD:EXTERNAL_OFFER] externalRequestId=${ext.externalRequestId} internalRequestId=${ext.internalRequestId ?? ''} contractId=${ext.contractId} offeredRevision=${ext.offeredRevision ?? ''} constraint=${ext.versionConstraint ?? ''}`,
         });
       }
@@ -491,10 +585,63 @@ export class WaveDriver {
       if (!ui.taskId.startsWith('coord:')) continue;
       const agentId = ui.hostSessionId.includes(':') ? ui.hostSessionId.split(':').slice(1).join(':') : '';
       if (!agentId) continue;
+      const coordPrincipal = this.context.host.store.getPrincipal(agentId);
+      const answerScope = coordPrincipal?.role === 'chief'
+        ? 'root'
+        : coordPrincipal?.projectId
+          ? `project:${coordPrincipal.projectId}`
+          : 'council';
       jobs.push({
         agentId,
         fingerprint: `coord-answer:${ui.inputId}`,
+        scope: answerScope,
         prompt: `[COORD:HUMAN_ANSWER] inputId=${ui.inputId} waveId=${waveId}`,
+      });
+    }
+
+    // E. Queued `pm-dm:<pair>` directed inbox deliveries -> wake recipient PM in an isolated `pm-dm:<pair>` scope
+    // STRICTLY when the pm-dm belongs to this Wave (matching originWaveId, or at least one peer project participates in this Wave)!
+    const waveProjectIds = new Set(waveTasks.map((t) => t.projectId));
+    for (const ext of this.context.host.store.listExternalDependencies()) {
+      if (ext.internalRequestId) {
+        const intDep = this.context.host.store.getDependency(ext.internalRequestId);
+        if (intDep && waveTaskIds.has(intDep.requesterTaskId)) {
+          waveProjectIds.add(ext.fromProjectId);
+          waveProjectIds.add(ext.toProjectId);
+        }
+      }
+    }
+    const pmDmGroups = new Map<string, { agentId: string; scope: string; messageIds: string[] }>();
+    for (const del of this.context.host.store.listInboxDeliveries({ status: 'queued' })) {
+      const pair = parsePmDmProjects(del.scope);
+      if (!pair || pair[0] === pair[1] || formatPmDmScope(pair[0], pair[1]) !== del.scope) continue;
+      const channelMsg = this.context.host.store.getChannelMessage(del.messageId);
+      const rawOrigin = channelMsg?.metadata?.originWaveId;
+      const originWaveId = typeof rawOrigin === 'string' && rawOrigin.trim() ? rawOrigin.trim() : null;
+      if (originWaveId) {
+        if (originWaveId !== waveId) continue;
+      } else if (!waveProjectIds.has(pair[0]) && !waveProjectIds.has(pair[1])) {
+        continue;
+      }
+      const recipient = this.context.host.store.getPrincipal(del.recipientAgentId);
+      if (!recipient || !recipient.active || recipient.role !== 'pm' || !recipient.projectId) continue;
+      if (del.generation !== recipient.generation) continue;
+      if (pair[0] !== recipient.projectId && pair[1] !== recipient.projectId) continue;
+      const projA = this.context.host.store.getProject(pair[0]);
+      const projB = this.context.host.store.getProject(pair[1]);
+      if (!projA || !projB || projA.status === 'archived' || projB.status === 'archived') continue;
+      if (this.context.isProjectPausedOrArchived(recipient.projectId)) continue;
+      const key = `${recipient.agentId}\0${del.scope}`;
+      const group = pmDmGroups.get(key) ?? { agentId: recipient.agentId, scope: del.scope, messageIds: [] };
+      group.messageIds.push(del.messageId);
+      pmDmGroups.set(key, group);
+    }
+    for (const group of pmDmGroups.values()) {
+      jobs.push({
+        agentId: group.agentId,
+        fingerprint: `pm-dm:${group.agentId}:${group.scope}:${group.messageIds.join(',')}`,
+        scope: group.scope,
+        prompt: `[COORD:PM_DM] scope=${group.scope} recipient=${group.agentId} messageIds=${group.messageIds.join(',')} waveId=${waveId}`,
       });
     }
 

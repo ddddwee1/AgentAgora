@@ -137,14 +137,14 @@ export class RoleScopedMcpRouter {
         const scopeId = String(args.scopeId ?? '');
         const toAgentId = text('toAgentId');
         const body = String(args.body ?? '');
-        policyGate.assertCanSendMessage(principal, scopeId, toAgentId);
-        const msg = store.appendChannelMessage({
+        const { message, delivery } = org.sendChannelMessage({
+          caller: principal,
           scopeId,
           fromActor: actorKey,
-          toActor: toAgentId ? formatAgentActorKey(toAgentId) : null,
+          ...(toAgentId ? { toAgentId } : {}),
           body,
         });
-        return { message: msg };
+        return delivery ? { message, delivery } : { message };
       }
 
       case 'agora_board': {
@@ -448,7 +448,12 @@ export class RoleScopedMcpRouter {
       }
       case 'agora_configure': {
         if (!org.userConversationActive) throw new PolicyForbiddenError('Configuration requires a direct conversation with Chief');
-        if (args.action === 'promote') return org.team.promote(principal, String(args.agentId));
+        if (args.action === 'promote') {
+          return org.team.promote(principal, String(args.agentId), {
+            persistRuntimeModel: args.persistRuntimeModel === true,
+            pinRuntimeModel: args.pinRuntimeModel === true,
+          });
+        }
         if (args.action === 'inspect') return { ...org.team.inspect(), instructions: teamInstructions };
         if (args.action !== 'preview' && args.action !== 'apply') throw new Error('Expected inspect, preview or apply');
         const { yaml: _document, ...receipt } = org.team.configure(principal, commandId,

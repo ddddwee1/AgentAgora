@@ -174,6 +174,22 @@ export const schema = {
     worktree_path: text, branch_name: text, base_commit_sha: text, head_commit_sha: optionalText,
     merged_into_commit_sha: optionalText, conflicted_files_json: emptyList, status: text, ...timestamps,
   }),
+  worktree_operation_intents: table('intent_id', {
+    intent_id: text, workspace_id: text, operation_type: text, worktree_id: text, task_id: text,
+    project_id: text, target_dir: text, write_generation: integer, holder_agent_id: text,
+    original_branch: optionalText, original_head_sha: optionalText, approved_sha: optionalText,
+    target_version: optionalText, phase: text, outcome_note: optionalText,
+    actor_key: optionalText, command_id: optionalText,
+    source_target_dir: optionalText, source_write_generation: optionalInt,
+    command_type: optionalText, payload_hash: optionalText, post_merge_checks_passed: optionalInt,
+    deps_receipt: optionalText, process_pid: optionalInt, process_stopped: one,
+    ...timestamps,
+  }),
+  inbox_deliveries: table('message_id, recipient_agent_id', {
+    message_id: text, workspace_id: text, recipient_agent_id: text, generation: integer,
+    scope: text, body: text, status: text, turn_lease: optionalText, lease_attempt_id: optionalText,
+    outcome_note: optionalText, ...timestamps,
+  }),
 };
 
 export type Table = keyof typeof schema;
@@ -183,4 +199,8 @@ export const ddl = Object.entries(schema).map(([name, { ddl }]) =>
   CREATE INDEX IF NOT EXISTS idx_events_ws_seq ON events(workspace_id, workspace_seq);
   CREATE INDEX IF NOT EXISTS idx_tasks_wave ON tasks(workspace_id, wave_id);
   CREATE INDEX IF NOT EXISTS idx_deps_wg ON dependencies(workspace_id, wait_group_id);
+  CREATE INDEX IF NOT EXISTS idx_wt_op_intents_wt ON worktree_operation_intents(workspace_id, worktree_id, phase);
+  CREATE INDEX IF NOT EXISTS idx_wt_op_intents_idem ON worktree_operation_intents(workspace_id, actor_key, command_id, phase);
+  CREATE INDEX IF NOT EXISTS idx_inbox_recipient_status ON inbox_deliveries(workspace_id, recipient_agent_id, status);
+  CREATE INDEX IF NOT EXISTS idx_inbox_turn_lease ON inbox_deliveries(workspace_id, turn_lease);
 `;

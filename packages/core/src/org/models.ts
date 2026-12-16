@@ -70,13 +70,16 @@ export function resolveModel(config: ResolvedAgoraConfig, available: readonly En
   const project = member.projectId ? config.projects[member.projectId] : undefined;
   const id = member.agentId;
   const localId = member.projectId && id.startsWith(member.projectId + '/') ? id.slice(member.projectId.length + 1) : id;
-  const specific = member.role === 'pm' ? project?.pm : project?.workers?.[id] ?? project?.workers?.[localId];
+  const rawSpecific = member.role === 'pm' ? project?.pm : project?.workers?.[id] ?? project?.workers?.[localId];
+  const specific = rawSpecific && 'adapter' in rawSpecific ? rawSpecific : undefined;
   const projectDefault = member.role === 'worker' ? project?.worker : undefined;
   const workers = Object.values(config.defaults.worker);
   const global = member.role === 'chief' ? config.chief : member.role === 'pm' ? config.defaults.pm
     : config.defaults.worker.default ?? workers.find(t => available.includes(t.adapter)) ?? workers[0];
+  const fallbackAvailable =
+    member.role === 'worker' && available.includes('codex-app-server') ? 'codex-app-server' : available[0];
   const engineKind = EngineKindSchema.parse(input.engineKind ?? specific?.adapter ?? projectDefault?.adapter ??
-    (available.length === 1 && available[0] === 'scripted-mock' ? available[0] : global?.adapter ?? available[0]));
+    (available.length === 1 && available[0] === 'scripted-mock' ? available[0] : global?.adapter ?? fallbackAvailable));
   if (engineKind === 'scripted-mock') {
     if (!available.includes(engineKind)) throw new EntityNotFoundError('Provider', engineKind);
     return { engineKind, model: input.model, effort: input.effort, fallbacks: input.fallbacks };
@@ -195,12 +198,17 @@ export class MemberModels {
       for (const [id, old] of this.bindings) {
         const principal = store.getPrincipal(id);
         if (!principal?.active || old.engineKind === 'scripted-mock' || this.holds.some(h => h.agentId === id)) continue;
-        const proposed = old.userSelected ? org.resolveMemberModel(principal, old) :
-          org.resolveMemberModel(principal, old.modelInput);
+        const isRuntimeOverride = Boolean(old.userSelected || old.runtimeOverride);
+        const proposed = isRuntimeOverride
+          ? org.resolveMemberModel(principal, { engineKind: old.engineKind, model: old.model, effort: old.effort, fallbacks: old.fallbacks })
+          : org.resolveMemberModel(principal, old.modelInput);
         if (old.engineKind === proposed.engineKind && old.model === proposed.model && old.effort === proposed.effort &&
             isDeepStrictEqual(old.fallbacks, proposed.fallbacks)) continue;
         store.clearSessionCheckpoint(org.workspaceId + ':' + id);
-        org.registerAgent(principal, { ...old, ...proposed });
+        const nextBinding: AgentRuntimeBinding = isRuntimeOverride
+          ? { ...old, ...proposed, modelInput: old.modelInput, userSelected: old.userSelected, runtimeOverride: old.runtimeOverride }
+          : { ...old, ...proposed };
+        org.registerAgent(principal, nextBinding);
         store.appendEvent('model.changed', { agentId: id, from: old.model ?? old.engineKind,
           to: proposed.model + ' · ' + proposed.effort, reason: '配置更新' });
         store.onAfterCommit(() => org.closeStaleModelSession(id));
@@ -267,9 +275,15 @@ export class MemberModels {
     const old = this.bindings.get(agentId);
     if (!old || old.userSelected) return;
     const target = this.org.store.getPrincipal(agentId)!;
-    const binding = { ...old, ...this.org.resolveMemberModel(target) };
+    const binding: AgentRuntimeBinding = {
+      ...old,
+      ...this.org.resolveMemberModel(target),
+      modelInput: undefined,
+      runtimeOverride: false,
+      userSelected: false,
+    };
     if (binding.engineKind === old.engineKind && binding.model === old.model && binding.effort === old.effort &&
-        JSON.stringify(old.fallbacks) === JSON.stringify(template.fallbacks)) return;
+        JSON.stringify(old.fallbacks) === JSON.stringify(template.fallbacks) && !old.runtimeOverride && !old.modelInput) return;
     this.org.store.clearSessionCheckpoint(this.org.workspaceId + ':' + agentId);
     this.org.registerAgent(target, binding);
     this.org.store.appendEvent('model.changed', { agentId, reason: 'setup', from: old.model ?? old.engineKind, to: binding.model ?? binding.engineKind });
@@ -298,9 +312,18 @@ export class MemberModels {
     if (!choice.model) invalid('MODEL_REQUIRED', 'Specify the model ID');
     this.org.getProvider(choice.adapter);
     const resolved = concrete(this.org.config, choice);
-    const binding = { ...old, engineKind: choice.adapter, model: resolved.model, effort: resolved.effort,
-      modelInput: inherited ? undefined : { engineKind: choice.adapter, model: resolved.model, effort: resolved.effort },
-      userSelected: !actor && !inherited, fallbacks: inherited ? inherited.fallbacks : old.fallbacks };
+    // Runtime model switches are persisted strictly in SQLite (`runtimeOverride` / `userSelected`),
+    // NEVER mutating declarative creation `modelInput` or leaking back to `agora.config.yaml`.
+    const binding: AgentRuntimeBinding = {
+      ...old,
+      engineKind: choice.adapter,
+      model: resolved.model,
+      effort: resolved.effort,
+      modelInput: inherited ? undefined : old.modelInput,
+      userSelected: !actor && !inherited,
+      runtimeOverride: !inherited,
+      fallbacks: inherited ? inherited.fallbacks : old.fallbacks,
+    };
     const result = {
       agentId, from: old.engineKind + '/' + (old.model ?? 'default'), to: choice.adapter + '/' + resolved.model, effort: resolved.effort,
       reason: hold?.reason ?? (inherited ? 'inherit' : 'selection'), fallback, pending: this.org.isAgentBusy(agentId),

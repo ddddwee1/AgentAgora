@@ -31,6 +31,30 @@ export interface RunningOrgTreeTui {
   readonly close: () => void;
 }
 
+/** Classifies whether a persistent event requires a full snapshot refresh, a scheduler status refresh, or neither. */
+export function classifyTuiEventRefresh(eventType: string): 'snapshot' | 'status' | 'none' {
+  if (
+    eventType.startsWith('worktree.') ||
+    eventType.startsWith('upgrade.') ||
+    eventType.startsWith('org.') ||
+    eventType.startsWith('model.') ||
+    eventType === 'task.created' ||
+    eventType === 'task.updated' ||
+    eventType === 'turn.terminal'
+  ) {
+    return 'snapshot';
+  }
+  if (
+    eventType === 'reconciliation.required' ||
+    eventType === 'reconciliation.completed' ||
+    eventType === 'reconciliation.resolved' ||
+    eventType === 'reconciliation.evidence_updated'
+  ) {
+    return 'status';
+  }
+  return 'none';
+}
+
 /**
  * Launches the Org-Tree Interactive Ink TUI connected over Daemon Unix Socket.
  * Uses bounded 2-lane backpressure (priority lane for approvals/keys/terminals + 30 fps coalesced transient deltas).
@@ -71,13 +95,10 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     pageSize: 8,
     onEvent: (ev) => {
       store?.ingestPersistentEvent(ev);
-      if (ev.eventType.startsWith('worktree.') || ev.eventType.startsWith('upgrade.') || ev.eventType.startsWith('org.') || ev.eventType.startsWith('model.') ||
-        ev.eventType === 'task.created' || ev.eventType === 'task.updated' || ev.eventType === 'turn.terminal') {
+      const refresh = classifyTuiEventRefresh(ev.eventType);
+      if (refresh === 'snapshot') {
         scheduleSnapshotRefresh();
-      } else if (
-        ev.eventType === 'reconciliation.required' ||
-        ev.eventType === 'reconciliation.resolved'
-      ) {
+      } else if (refresh === 'status') {
         scheduleStatusRefresh();
       }
     },

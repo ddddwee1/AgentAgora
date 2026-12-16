@@ -9,6 +9,7 @@ import {
   ExecutionIntentSchema,
   ExternalDependencyRecordSchema,
   ProjectRecordSchema,
+  ReconcileActionSchema,
   TaskSchema,
   UserInputRecordSchema,
   WaitGroupSchema,
@@ -151,29 +152,122 @@ function methods<N extends string, const A extends string[]>(namespace: N, ...ac
   return actions.map(action => namespace + '.' + action) as { [K in keyof A]: `${N}.${A[K]}` };
 }
 
-export const DaemonRpcRequestSchema = z.object({
-  id: z.union([z.string().min(1), z.number().int()]),
-  method: z.enum([
-    ...methods('daemon', 'ping', 'stop', 'upgrade'),
-    ...methods('workspace', 'open', 'consult', 'submit', 'message'),
-    ...methods('model', 'list', 'catalog', 'default', 'set'),
-    ...methods('delivery', 'changes', 'commit'),
-    ...methods('workspace', 'status', 'snapshot', 'events_page', 'attach'),
-    ...methods('wave', 'run', 'summary', 'cancel'),
-    ...methods('task', 'retry', 'pause', 'unpause', 'cancel'),
-    'approval.decide',
-    'user_input.answer',
-    'reconcile.execute',
-    ...methods('org', 'reorg', 'create_project', 'update_project', 'create_worker', 'update_worker'),
-    'runtime.hibernate_idle',
-    ...methods('commons',
-      'status', 'reindex', 'sync', 'kb_search', 'kb_read', 'tools_list', 'tool_enable', 'tool_rollback',
-      'tool_revoke', 'skills_list', 'skill_enable', 'skill_revoke',
-    ),
-    ...methods('worktree', 'create', 'list', 'merge', 'cleanup'),
-    'preset.run',
-    ...methods('mcp', 'tools_list', 'tools_call'),
-  ]),
-  params: z.record(z.string(), z.unknown()).default({}),
+export const WorktreeReconcileActionSchema = z.enum(['observe', 'confirm_completed', 'confirm_aborted']);
+export type WorktreeReconcileAction = z.infer<typeof WorktreeReconcileActionSchema>;
+
+export const WorktreeReconcileParamsSchema = z
+  .object({
+    intentId: z.string().min(1),
+    action: WorktreeReconcileActionSchema,
+    expectedWriteGeneration: z.number().int().positive().optional(),
+    confirmedStopped: z.boolean().optional(),
+    note: z.string().optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.action === 'observe' && val.confirmedStopped !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['confirmedStopped'],
+        message: 'Action "observe" is read-only and does not accept confirmedStopped; pass confirmedStopped with "confirm_aborted" and expectedWriteGeneration',
+      });
+    }
+    if (val.action !== 'observe' && val.expectedWriteGeneration === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['expectedWriteGeneration'],
+        message: `Action "${val.action}" requires a positive integer expectedWriteGeneration`,
+      });
+    }
+  });
+export type WorktreeReconcileParams = z.infer<typeof WorktreeReconcileParamsSchema>;
+
+export const InboxReconcileActionSchema = z.enum(['confirm', 'requeue']);
+export type InboxReconcileAction = z.infer<typeof InboxReconcileActionSchema>;
+
+export const InboxReconcileParamsSchema = z.object({
+  messageId: z.string().min(1),
+  recipientAgentId: z.string().min(1),
+  action: InboxReconcileActionSchema,
+  targetGeneration: z.number().int().positive().optional(),
+  note: z.string().optional(),
 });
+export type InboxReconcileParams = z.infer<typeof InboxReconcileParamsSchema>;
+
+export const ConfirmedStopEvidenceSchema = z.enum(['stopped_clean', 'stopped_partial', 'stopped_complete']);
+export type ConfirmedStopEvidence = z.infer<typeof ConfirmedStopEvidenceSchema>;
+
+export const ReconcileExecuteParamsSchema = z.object({
+  intentId: z.string().min(1).refine((s) => s.trim().length > 0, 'intentId must be non-empty'),
+  action: ReconcileActionSchema,
+  expectedWriteGeneration: z
+    .number()
+    .int()
+    .positive()
+    .refine(Number.isSafeInteger, 'expectedWriteGeneration must be a positive safe integer')
+    .optional(),
+  confirmedStopEvidence: ConfirmedStopEvidenceSchema.optional(),
+  note: z.string().optional(),
+});
+export type ReconcileExecuteParams = z.infer<typeof ReconcileExecuteParamsSchema>;
+
+export const DaemonRpcRequestSchema = z
+  .object({
+    id: z.union([z.string().min(1), z.number().int()]),
+    method: z.enum([
+      ...methods('daemon', 'ping', 'stop', 'upgrade'),
+      ...methods('workspace', 'open', 'consult', 'submit', 'message'),
+      ...methods('model', 'list', 'catalog', 'default', 'set'),
+      ...methods('delivery', 'changes', 'commit'),
+      ...methods('workspace', 'status', 'snapshot', 'events_page', 'attach'),
+      ...methods('wave', 'run', 'summary', 'cancel'),
+      ...methods('task', 'retry', 'pause', 'unpause', 'cancel'),
+      'approval.decide',
+      'user_input.answer',
+      'reconcile.execute',
+      ...methods('inbox', 'list', 'reconcile'),
+      ...methods('org', 'reorg', 'create_project', 'update_project', 'create_worker', 'update_worker'),
+      'runtime.hibernate_idle',
+      ...methods('commons',
+        'status', 'reindex', 'sync', 'kb_search', 'kb_read', 'tools_list', 'tool_enable', 'tool_rollback',
+        'tool_revoke', 'skills_list', 'skill_enable', 'skill_revoke',
+      ),
+      ...methods('worktree', 'create', 'list', 'merge', 'cleanup', 'operations', 'reconcile'),
+      'preset.run',
+      ...methods('mcp', 'tools_list', 'tools_call'),
+    ]),
+    params: z.record(z.string(), z.unknown()).default({}),
+  })
+  .superRefine((req, ctx) => {
+    if (req.method === 'worktree.reconcile') {
+      const parsed = WorktreeReconcileParamsSchema.safeParse(req.params);
+      if (!parsed.success) {
+        for (const issue of parsed.error.issues) {
+          ctx.addIssue({
+            ...issue,
+            path: ['params', ...issue.path],
+          });
+        }
+      }
+    } else if (req.method === 'inbox.reconcile') {
+      const parsed = InboxReconcileParamsSchema.safeParse(req.params);
+      if (!parsed.success) {
+        for (const issue of parsed.error.issues) {
+          ctx.addIssue({
+            ...issue,
+            path: ['params', ...issue.path],
+          });
+        }
+      }
+    } else if (req.method === 'reconcile.execute') {
+      const parsed = ReconcileExecuteParamsSchema.safeParse(req.params);
+      if (!parsed.success) {
+        for (const issue of parsed.error.issues) {
+          ctx.addIssue({
+            ...issue,
+            path: ['params', ...issue.path],
+          });
+        }
+      }
+    }
+  });
 export type DaemonRpcRequest = z.infer<typeof DaemonRpcRequestSchema>;

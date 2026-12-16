@@ -1,6 +1,12 @@
 import { runCli } from '../commands.js';
-import { launchTui, type RunningOrgTreeTui, type StartOrgTreeTuiOptions } from './launcher.js';
+import {
+  classifyTuiEventRefresh,
+  launchTui,
+  type RunningOrgTreeTui,
+  type StartOrgTreeTuiOptions,
+} from './launcher.js';
 
+export { classifyTuiEventRefresh };
 export type { RunningOrgTreeTui, StartOrgTreeTuiOptions };
 export * from './text-width.js';
 export * from './stream-store.js';

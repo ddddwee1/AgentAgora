@@ -107,17 +107,43 @@ export class AgoraDaemonServer {
     };
   }
 
+  getGlobalScheduler(): ThreePoolScheduler | null {
+    return this.globalScheduler;
+  }
+
+  private computeGlobalLimits(): { readonly concurrency: ConcurrencyConfig; readonly maxResidentProcesses: number } {
+    let chief = 0;
+    let pm = 0;
+    let worker = 0;
+    let maxResident = 0;
+    for (const ws of this.workspaces.values()) {
+      const lim = ws.scheduler.getLimits();
+      chief = Math.max(chief, lim.chief);
+      pm = Math.max(pm, lim.pm);
+      worker = Math.max(worker, lim.worker);
+      maxResident = Math.max(maxResident, ws.scheduler.getLocalMaxResidentProcesses());
+    }
+    return {
+      concurrency: this.options.globalConcurrency
+        ? { ...this.options.globalConcurrency }
+        : { chief: Math.max(1, chief), pm: Math.max(1, pm), worker: Math.max(1, worker) },
+      maxResidentProcesses: this.options.globalMaxResidentProcesses ?? Math.max(1, maxResident),
+    };
+  }
+
   registerWorkspace(orchestrator: AgoraOrchestrator): void {
     this.workspaces.set(orchestrator.workspaceId, orchestrator);
     this.users.set(orchestrator.workspaceId, new UserWorkspace(orchestrator));
+    const { concurrency, maxResidentProcesses } = this.computeGlobalLimits();
     if (!this.globalScheduler) {
       this.globalScheduler = new ThreePoolScheduler({
-        concurrency: this.options.globalConcurrency ?? orchestrator.scheduler.getLimits(),
-        maxResidentProcesses: this.options.globalMaxResidentProcesses ?? orchestrator.scheduler.getMaxResidentProcesses(),
+        concurrency,
+        maxResidentProcesses,
         clock: orchestrator.clock,
       });
-    } else if (this.options.globalMaxResidentProcesses === undefined) {
-      this.globalScheduler.ensureGlobalResidentCapAtLeast(orchestrator.scheduler.getMaxResidentProcesses());
+    } else {
+      this.globalScheduler.setLimits(concurrency);
+      this.globalScheduler.setMaxResidentProcesses(maxResidentProcesses);
     }
     orchestrator.scheduler.attachGlobalScheduler(this.globalScheduler);
     orchestrator.lockManager.attachGlobalCoordinator(this.globalLockCoordinator);

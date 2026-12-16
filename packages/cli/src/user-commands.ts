@@ -30,11 +30,13 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   reorg preview '<JSON>' | status [id] | start|inspect_assets|commit|cancel <id>
   reorg submit_allocation <id> '<JSON>'
   project add <project> <path> | project pause|resume|archive <project>
-  worker add|pause|resume|retire|promote <project> <agent>
-  message <agent> "instruction" | task pause|resume|retry|cancel <task>
+  worker add|pause|resume|retire|promote <project> <agent> [--persist-runtime-model | --pin-runtime-model]
+  message <agent> "instruction" | inbox list|reconcile <msgId> <agent> --action <confirm|requeue> [--generation <n>]
+  task pause|resume|retry|cancel <task>
   cancel <wave> | answer <input> "reply" | approve|deny <approval>
   changes [--project <id>] | commit <file>... --message "summary" [--project <id>]
-  status | attach | reconcile | tui | doctor | commons | worktree | preset | /compare | /review | /plan-exec
+  worktree list|create|merge|cleanup|operations|reconcile <intentId> --action <observe|confirm_completed|confirm_aborted> [--write-gen <n>] [--confirmed-stopped]  (--write-gen required for confirm_completed|confirm_aborted)
+  status | attach | reconcile | tui | doctor | commons | preset | /compare | /review | /plan-exec
 `;
 
 type Result = { file?: string; preview?: boolean; yaml?: string; missingDeliveries?: string[]; exitCode?: number; modelRequests?: ModelHold[]; waveId?: string; answer?: string; reason?: string };
@@ -145,8 +147,17 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
       }
       throw new Error('project add <id> <directory> or project pause|resume|archive <id>');
     case 'worker':
-      if (!action || !['add', 'pause', 'resume', 'retire', 'promote'].includes(action) || !id || !value) throw new Error('worker add|pause|resume|retire|promote <project> <agent>');
-      return output(action === 'add' ? 'org.create_worker' : 'org.update_worker', { projectId: id, agentId: value, active: action === 'resume', retire: action === 'retire', promote: action === 'promote' });
+      if (!action || !['add', 'pause', 'resume', 'retire', 'promote'].includes(action) || !id || !value) throw new Error('worker add|pause|resume|retire|promote <project> <agent> [--persist-runtime-model | --pin-runtime-model]');
+      return output(action === 'add' ? 'org.create_worker' : 'org.update_worker', {
+        projectId: id,
+        agentId: value,
+        active: action === 'resume',
+        retire: action === 'retire',
+        promote: action === 'promote',
+        ...(action === 'promote' && (flags['persist-runtime-model'] === true || flags['pin-runtime-model'] === true)
+          ? { persistRuntimeModel: true, pinRuntimeModel: true }
+          : {}),
+      });
     case 'task':
       if (!action || !['pause', 'resume', 'retry', 'cancel'].includes(action) || !id) throw new Error('task pause|resume|retry|cancel <id>');
       return output('task.' + (action === 'resume' ? 'unpause' : action), { taskId: id });

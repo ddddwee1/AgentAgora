@@ -18,7 +18,7 @@ export { validName } from './org/team.js';
 import { validateFocus } from './org/repositories.js';
 import { workspaceModels } from './org/models.js';
 import { MAX_YAML_ALIAS_COUNT, isPlainRecord, readOwnRecord, readOwnValue } from './org/yaml-config.js';
-import { readConfig } from './org/config-file.js';
+import { readConfig, fingerprint } from './org/config-file.js';
 import { validName, validateReviewPair } from './org/team.js';
 
 export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: string; configFile?: string }): AgoraOrchestrator {
@@ -51,6 +51,8 @@ export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: str
         store.setSetting('configFile', join(realpathSync(dirname(file)), basename(file)));
         store.setSetting('implicitMain', Object.keys(effective.projects).length === 0);
         store.setSetting('config', effective);
+        store.setSetting('config.version', 1);
+        store.setSetting('config.fingerprint', fingerprint(readConfig(file)));
         org.registerAgent(chief, org.resolveMemberModel(chief));
         for (const [projectId, spec] of entries) {
           validName(projectId, 'project ID');
@@ -209,7 +211,7 @@ export class UserWorkspace {
           wave.goal,
         ].join('\n');
         try {
-          await org.dispatchCoordinationTurn(chief.agentId, { waveId, prompt });
+          await org.dispatchCoordinationTurn(chief.agentId, { waveId, scopes: ['root', 'council'], prompt });
         } catch (error) {
           if (!org.models.holds.some(h => h.waveId === waveId)) {
             throw new Error('Launch failed for ' + waveId + ' · ' + (error as Error).message);

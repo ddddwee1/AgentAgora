@@ -3,19 +3,26 @@ import { required, deny, conflict, invalid, fields } from '../support.js';
 import type { AgentRuntimeBinding, ModelInput } from './runtime.js';
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { AgentPrincipal, ProjectRecord, ProjectStatus } from '@agora/protocol';
-import { formatAgentActorKey } from '@agora/protocol';
+import type { AgentPrincipal, AgentTemplateConfig, ProjectRecord, ProjectStatus } from '@agora/protocol';
+import { AgentTemplateConfigSchema, formatAgentActorKey } from '@agora/protocol';
 import type { PolicyGate } from '../policy/policy-gate.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
 
-export interface DynamicAgentRuntimeBinding extends Omit<AgentRuntimeBinding, 'userSelected' | 'modelInput'> {}
+export interface DynamicAgentRuntimeBinding extends Omit<AgentRuntimeBinding, 'userSelected' | 'runtimeOverride' | 'modelInput'> {}
 type MemberSettings = Partial<Omit<DynamicAgentRuntimeBinding, 'fallbacks' | 'isolationMode'>>;
+
+export interface ProjectChangedOptions {
+  readonly pinRuntimeModels?: ReadonlySet<string>;
+  readonly inheritDeclaredFor?: ReadonlySet<string>;
+  readonly declaredPm?: AgentTemplateConfig;
+  readonly declaredWorkers?: ReadonlyMap<string, AgentTemplateConfig>;
+}
 
 export interface TopologyRuntimeHooks {
   readonly resolveModel: (principal: AgentPrincipal, input: ModelInput) => DynamicAgentRuntimeBinding;
   readonly registerAgentRuntime: (principal: AgentPrincipal, binding: DynamicAgentRuntimeBinding) => void;
   readonly closeAgentSession?: (hostSessionId: string) => Promise<void>;
-  readonly projectChanged?: (id: string) => void;
+  readonly projectChanged?: (id: string, options?: ProjectChangedOptions) => void;
   readonly onProjectStatusChanged?: (project: ProjectRecord) => void;
 }
 
@@ -79,12 +86,23 @@ export class TopologyManager {
         },
       };
       this.register(pmPrincipal, input);
+      const resolvedPm = this.store.listAgentRuntimeBindings().find((row) => row.agentId === pmPrincipal.agentId)?.binding;
+      const explicitPmModel =
+        (input.engineKind || input.model || input.effort) && resolvedPm && resolvedPm.engineKind !== 'scripted-mock'
+          ? AgentTemplateConfigSchema.parse({
+              adapter: input.engineKind ?? resolvedPm.engineKind,
+              ...(input.model !== undefined ? { model: input.model } : {}),
+              ...(input.effort !== undefined ? { effort: input.effort } : {}),
+            })
+          : undefined;
       this.store.appendEvent('org.project_created', {
         ...fields(project, 'projectId', 'name', 'rootDir', 'pmAgentId'),
         pmPrincipal: { ...pmPrincipal, active: true },
         createdBy: verified.agentId,
       });
-      if (!commandId.startsWith('setup:')) this.hooks.projectChanged?.(project.projectId);
+      if (!commandId.startsWith('setup:')) {
+        this.hooks.projectChanged?.(project.projectId, explicitPmModel ? { declaredPm: explicitPmModel } : undefined);
+      }
       return { project, pmPrincipal };
     });
     return { replayed, ...result };
@@ -212,7 +230,20 @@ export class TopologyManager {
         principal: { ...worker, active: true },
         createdBy: verified.agentId,
       });
-      if (!input.ownerWaveId && !commandId.startsWith('setup:')) this.hooks.projectChanged?.(projectId);
+      const explicitWorkerModel =
+        !input.ownerWaveId && (input.engineKind || input.model || input.effort) && resolved && resolved.engineKind !== 'scripted-mock'
+          ? AgentTemplateConfigSchema.parse({
+              adapter: input.engineKind ?? resolved.engineKind,
+              ...(input.model !== undefined ? { model: input.model } : {}),
+              ...(input.effort !== undefined ? { effort: input.effort } : {}),
+            })
+          : undefined;
+      if (!input.ownerWaveId && !commandId.startsWith('setup:')) {
+        this.hooks.projectChanged?.(
+          projectId,
+          explicitWorkerModel ? { declaredWorkers: new Map([[worker.agentId, explicitWorkerModel]]) } : undefined,
+        );
+      }
       return worker;
     });
     return { replayed, worker: result };

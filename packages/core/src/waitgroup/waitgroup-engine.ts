@@ -4,7 +4,12 @@ import type { ActorKey, AgentPrincipal, ResumeIntent, TaskStatus, WaitGroup } fr
 import { formatAgentActorKey } from '@agora/protocol';
 import { type Clock, SystemClock } from '../clock.js';
 import type { PolicyGate } from '../policy/policy-gate.js';
-import type { StoredDependency, WorkspaceStateStore } from '../store/state-store.js';
+import type { StoredDependency, StoredTask, WorkspaceStateStore } from '../store/state-store.js';
+import {
+  findPendingMergeReacceptanceForTask,
+  getMergeReacceptanceObligations,
+} from '../worktree/reacceptance.js';
+import { findUnsettledWorktreeOperationForTask } from '../worktree/worktree-manager.js';
 import { ExternalDependencies, type WaitGroupEvaluationResult } from './external-dependencies.js';
 export type { WaitGroupEvaluationResult } from './external-dependencies.js';
 
@@ -25,6 +30,263 @@ const TERMINAL_FAILED_TASK_STATUSES = new Set<TaskStatus>([
   'cancelled',
   'superseded_by_quorum',
 ]);
+
+export interface TargetTaskInvalidation {
+  readonly targetTaskId: string;
+  readonly code: string;
+  readonly message: string;
+}
+
+export interface TargetTaskValidationOptions {
+  /**
+   * When `true` (enforced at Wave readiness, all TurnDispatcher dispatch/resume gates, and resume prompt construction),
+   * strictly requires the target task to exist, be `succeeded`, and have its LATEST artifact marked `accepted`
+   * by an existing producing attempt with `attempt.status === 'succeeded' && attempt.taskRevision === targetTask.revision`.
+   */
+  readonly requireCompletedArtifact?: boolean;
+}
+
+export interface AdoptedTargetSnapshot {
+  readonly targetTaskId: string;
+  readonly status: StoredTask['status'] | null;
+  readonly revision: number | null;
+  readonly latestArtifactId: string | null;
+  readonly latestArtifactVersionRef: string | null;
+  readonly latestArtifactVerdict: string | null;
+  readonly producingAttemptRevision: number | null;
+  readonly producingAttemptStatus: string | null;
+  readonly obligationFingerprint: string;
+}
+
+/** Collects all distinct adopted dependency `targetTaskId`s for a waitGroup and/or requester task. */
+export function collectAdoptedTargetTaskIds(
+  store: WorkspaceStateStore,
+  params: { readonly waitGroupId?: string; readonly requesterTaskId?: string },
+): string[] {
+  const ids = new Set<string>();
+  if (params.waitGroupId) {
+    for (const dep of store.listDependencies({ waitGroupId: params.waitGroupId })) {
+      if (dep.stage === 'adopted' && dep.targetTaskId) ids.add(dep.targetTaskId);
+    }
+  }
+  if (params.requesterTaskId) {
+    for (const dep of store.listDependencies({ requesterTaskId: params.requesterTaskId })) {
+      if (dep.stage === 'adopted' && dep.targetTaskId) ids.add(dep.targetTaskId);
+    }
+  }
+  return [...ids].sort();
+}
+
+/**
+ * Shared single-source-of-truth target task validity check used across WaitGroup adoption/evaluation,
+ * Wave readiness scheduling, prompt construction, and TurnDispatcher resume/dispatch gates.
+ */
+export function findTargetTaskInvalidation(
+  store: WorkspaceStateStore,
+  targetTaskId: string,
+  options?: TargetTaskValidationOptions,
+): TargetTaskInvalidation | null {
+  const targetTask = store.getTask(targetTaskId);
+  if (!targetTask) {
+    return {
+      targetTaskId,
+      code: 'TARGET_TASK_INVALID',
+      message: `target task "${targetTaskId}" does not exist`,
+    };
+  }
+  const unsettled = findUnsettledWorktreeOperationForTask(store, targetTask);
+  if (unsettled) {
+    return {
+      targetTaskId,
+      code: 'WORKTREE_OPERATION_UNKNOWN',
+      message: `target task "${targetTaskId}" has unsettled worktree operation "${unsettled.intentId}" (${unsettled.operationType}:${unsettled.phase})`,
+    };
+  }
+  const pendingReacceptance = findPendingMergeReacceptanceForTask(store, targetTask);
+  if (pendingReacceptance) {
+    return {
+      targetTaskId,
+      code: 'MERGE_REACCEPTANCE_REQUIRED',
+      message: pendingReacceptance.reason,
+    };
+  }
+  const conflictWt = store
+    .listWorktreeRecords({ taskId: targetTask.taskId })
+    .find((w) => w.status === 'conflict');
+  if (conflictWt) {
+    return {
+      targetTaskId,
+      code: 'WORKTREE_OPERATION_UNKNOWN',
+      message: `target task "${targetTaskId}" has unresolved worktree merge conflict on "${conflictWt.worktreeId}"`,
+    };
+  }
+  if (
+    targetTask.status === 'needs_reconciliation' ||
+    store.listExecutionIntents({ status: 'needs_reconciliation', taskId: targetTask.taskId }).length > 0
+  ) {
+    return {
+      targetTaskId,
+      code: 'TARGET_TASK_RECONCILING',
+      message: `target task "${targetTaskId}" requires reconciliation before downstream can adopt or resume`,
+    };
+  }
+  if (TERMINAL_FAILED_TASK_STATUSES.has(targetTask.status)) {
+    return {
+      targetTaskId,
+      code: 'TARGET_TASK_INVALID',
+      message: `target task "${targetTaskId}" is in non-succeeded terminal status "${targetTask.status}"`,
+    };
+  }
+  const artifacts = store.listArtifacts(targetTask.taskId);
+  if (options?.requireCompletedArtifact) {
+    if (targetTask.status !== 'succeeded') {
+      return {
+        targetTaskId,
+        code: 'TARGET_TASK_NOT_ACCEPTED',
+        message: `target task "${targetTaskId}" is in non-succeeded status "${targetTask.status}" and has not been accepted`,
+      };
+    }
+    const latest = artifacts.at(-1);
+    if (!latest) {
+      return {
+        targetTaskId,
+        code: 'TARGET_TASK_NOT_ACCEPTED',
+        message: `target task "${targetTaskId}" (rev=${targetTask.revision}) has no accepted artifact`,
+      };
+    }
+    if (latest.verdict !== 'accepted') {
+      return {
+        targetTaskId,
+        code: 'TARGET_TASK_NOT_ACCEPTED',
+        message: `target task "${targetTaskId}" (rev=${targetTask.revision}) latest artifact "${latest.artifactId}" has verdict "${latest.verdict}" instead of accepted`,
+      };
+    }
+    const producingAttempt = store.getAttempt(latest.attemptId);
+    if (
+      !producingAttempt ||
+      producingAttempt.taskId !== targetTask.taskId ||
+      producingAttempt.status !== 'succeeded' ||
+      producingAttempt.taskRevision !== targetTask.revision
+    ) {
+      return {
+        targetTaskId,
+        code: 'TARGET_TASK_NOT_ACCEPTED',
+        message: `target task "${targetTaskId}" (rev=${targetTask.revision}) latest artifact "${latest.artifactId}" producing attempt "${latest.attemptId}" is not succeeded at current revision`,
+      };
+    }
+    return null;
+  }
+  if (artifacts.length > 0) {
+    if (targetTask.status !== 'succeeded') {
+      const latest = artifacts.at(-1)!;
+      return {
+        targetTaskId,
+        code: 'TARGET_TASK_NOT_ACCEPTED',
+        message: `target task "${targetTaskId}" (status="${targetTask.status}") latest artifact "${latest.artifactId}" has verdict "${latest.verdict}" instead of accepted`,
+      };
+    }
+    const hasAcceptedAtCurrentRevision = artifacts.some((a) => {
+      if (a.verdict !== 'accepted') return false;
+      const att = store.getAttempt(a.attemptId);
+      return Boolean(att && att.taskId === targetTask.taskId && att.status === 'succeeded' && att.taskRevision === targetTask.revision);
+    });
+    if (!hasAcceptedAtCurrentRevision) {
+      const latest = artifacts.at(-1)!;
+      return {
+        targetTaskId,
+        code: 'TARGET_TASK_NOT_ACCEPTED',
+        message: `target task "${targetTaskId}" (rev=${targetTask.revision}) has no accepted artifact for its current revision (latest="${latest.artifactId}" verdict="${latest.verdict}")`,
+      };
+    }
+  }
+  return null;
+}
+
+/** Shared resume target invalidation check covering all adopted targets of a waitGroup and/or requester task. */
+export function findResumeTargetsInvalidation(
+  store: WorkspaceStateStore,
+  params: { readonly waitGroupId?: string; readonly requesterTaskId?: string; readonly requireCompletedArtifact?: boolean },
+): TargetTaskInvalidation | null {
+  for (const targetTaskId of collectAdoptedTargetTaskIds(store, params)) {
+    const invalidation = findTargetTaskInvalidation(store, targetTaskId, {
+      requireCompletedArtifact: params.requireCompletedArtifact,
+    });
+    if (invalidation) return invalidation;
+  }
+  return null;
+}
+
+/** Shared resume target validity assertion (throws 409 AgoraCoreError with exact invalidation code if any target is invalid/blocked). */
+export function assertResumeTargetsValid(
+  store: WorkspaceStateStore,
+  params: {
+    readonly waitGroupId?: string;
+    readonly requesterTaskId?: string;
+    readonly context?: string;
+    readonly requireCompletedArtifact?: boolean;
+  },
+): void {
+  const invalidation = findResumeTargetsInvalidation(store, {
+    ...params,
+    requireCompletedArtifact: params.requireCompletedArtifact ?? true,
+  });
+  if (!invalidation) return;
+  const prefix = params.context
+    ? `Cannot resume ${params.context}`
+    : params.waitGroupId
+      ? `Cannot resume waitGroup "${params.waitGroupId}"`
+      : `Cannot resume task "${params.requesterTaskId ?? ''}"`;
+  conflict(invalidation.code, `${prefix}: ${invalidation.message}`);
+}
+
+export function captureAdoptedTargetsSnapshot(
+  store: WorkspaceStateStore,
+  params: { readonly waitGroupId?: string; readonly requesterTaskId?: string },
+): AdoptedTargetSnapshot[] {
+  return collectAdoptedTargetTaskIds(store, params).map((targetTaskId) => {
+    const target = store.getTask(targetTaskId);
+    const latest = target ? store.listArtifacts(targetTaskId).at(-1) : undefined;
+    const producingAttempt = latest ? store.getAttempt(latest.attemptId) : undefined;
+    const obligationFingerprint = getMergeReacceptanceObligations(store, targetTaskId)
+      .map(
+        (ob) =>
+          `${ob.worktreeId}:${ob.repoRoot ?? ''}:${ob.targetBranch === null ? 'detached' : (ob.targetBranch ?? '')}:${ob.mergedCommitSha}:${(ob.requiredCommitShas ?? []).join(',')}:${ob.status ?? 'pending'}`,
+      )
+      .join('|');
+    return {
+      targetTaskId,
+      status: target?.status ?? null,
+      revision: target?.revision ?? null,
+      latestArtifactId: latest?.artifactId ?? null,
+      latestArtifactVersionRef: latest?.versionRef ?? null,
+      latestArtifactVerdict: latest?.verdict ?? null,
+      producingAttemptRevision: producingAttempt?.taskRevision ?? null,
+      producingAttemptStatus: producingAttempt?.status ?? null,
+      obligationFingerprint,
+    };
+  });
+}
+
+export function haveAdoptedTargetsChanged(
+  prev: readonly AdoptedTargetSnapshot[],
+  current: readonly AdoptedTargetSnapshot[],
+): boolean {
+  if (current.length !== prev.length) return true;
+  return current.some((cur, idx) => {
+    const p = prev[idx]!;
+    return (
+      cur.targetTaskId !== p.targetTaskId ||
+      cur.status !== p.status ||
+      cur.revision !== p.revision ||
+      cur.latestArtifactId !== p.latestArtifactId ||
+      cur.latestArtifactVersionRef !== p.latestArtifactVersionRef ||
+      cur.latestArtifactVerdict !== p.latestArtifactVerdict ||
+      cur.producingAttemptRevision !== p.producingAttemptRevision ||
+      cur.producingAttemptStatus !== p.producingAttemptStatus ||
+      cur.obligationFingerprint !== p.obligationFingerprint
+    );
+  });
+}
 
 /** Coordinate local quorum, pause-aware deadlines and exactly one resume intent per task and wait group. */
 export class WaitGroupEngine extends ExternalDependencies {
@@ -114,6 +376,11 @@ export class WaitGroupEngine extends ExternalDependencies {
     return { replayed, ...result };
   }
 
+  /** Checks whether a dependency target task is blocked by an unsettled worktree operation, pending merge reacceptance, or invalid target state. */
+  private findTargetTaskBlock(targetTaskId: string): TargetTaskInvalidation | null {
+    return findTargetTaskInvalidation(this.store, targetTaskId);
+  }
+
   /** Resolve an internal dependency and immediately reevaluate its group. */
   resolveInternalDependency(
     actorKey: ActorKey,
@@ -126,6 +393,15 @@ export class WaitGroupEngine extends ExternalDependencies {
   ): { readonly replayed: boolean; readonly evaluation: WaitGroupEvaluationResult } {
     const { replayed, result } = command(this.store, actorKey, commandId, 'dependency.resolve_internal', input, () => {
       const dep = required(this.store.getDependency(input.requestId), 'Dependency', input.requestId);
+      if (input.stage === 'adopted' && dep.targetTaskId) {
+        const block = this.findTargetTaskBlock(dep.targetTaskId);
+        if (block) {
+          conflict(
+            block.code,
+            `Cannot adopt dependency "${dep.requestId}" on target task "${dep.targetTaskId}": ${block.message}`,
+          );
+        }
+      }
       // Once adopted, never revert or double-count
       if (dep.stage !== 'adopted') {
         this.store.updateDependency(dep.requestId, {
@@ -232,7 +508,19 @@ export class WaitGroupEngine extends ExternalDependencies {
           const hasLiveAttempt = attempts.some((a) => a.status === 'running' || a.status === 'cancelling');
           if (!hasLiveAttempt && attempts.length > 0) {
             const latestAttempt = attempts.at(-1)!;
-            if (latestAttempt.status === 'failed') restoredStatus = 'failed';
+            if (latestAttempt.status === 'failed') {
+              const hasQueuedResume = this.store
+                .listResumeIntents('queued')
+                .some((ri) => ri.taskId === taskId && ri.taskRevision === task.revision);
+              const latestIntent = this.store
+                .listExecutionIntents({ taskId })
+                .find((ei) => ei.attemptId === latestAttempt.attemptId);
+              const wasUndispatchedRollback =
+                latestIntent?.status === 'completed' &&
+                latestIntent.stopEvidence === 'stopped_clean' &&
+                latestIntent.nativeSessionId === null;
+              restoredStatus = hasQueuedResume || wasUndispatchedRollback ? 'ready' : 'failed';
+            }
             else if (latestAttempt.status === 'cancelled') restoredStatus = 'cancelled';
             else if (latestAttempt.status === 'succeeded') restoredStatus = 'awaiting_review';
             else if (latestAttempt.status === 'needs_reconciliation') restoredStatus = 'needs_reconciliation';
@@ -261,15 +549,29 @@ export class WaitGroupEngine extends ExternalDependencies {
     return { replayed, evaluations: result };
   }
 
-  /** Trigger ④: Human block (`awaiting_human` / `needs_reconciliation`) resolved -> re-evaluates WaitGroups. */
+  /** Trigger ④: Human block (`awaiting_human` / `needs_reconciliation` / worktree settle) resolved -> re-evaluates WaitGroups. */
   onHumanBlockResolved(taskId: string): WaitGroupEvaluationResult[] {
-    return this.store.transaction(() => this.store.listWaitGroups({ taskId, status: 'collecting' })
-      .map(wg => this.evaluateWaitGroup(wg.waitGroupId)));
+    return this.store.transaction(() => {
+      const touched = new Set<string>(
+        this.store.listWaitGroups({ taskId, status: 'collecting' }).map((wg) => wg.waitGroupId),
+      );
+      for (const dep of this.store.listDependencies({ targetTaskId: taskId })) {
+        const wg = this.store.getWaitGroup(dep.waitGroupId);
+        if (wg?.status === 'collecting') touched.add(wg.waitGroupId);
+        for (const reqWg of this.store.listWaitGroups({ taskId: dep.requesterTaskId, status: 'collecting' })) {
+          touched.add(reqWg.waitGroupId);
+        }
+      }
+      return [...touched].map((wgId) => this.evaluateWaitGroup(wgId));
+    });
   }
 
   /** Resolves internal task-bound dependencies (`targetTaskId`) when that target task succeeds (used by presets & parallel branches). */
   onTargetTaskSucceeded(targetTaskId: string): WaitGroupEvaluationResult[] {
     return this.store.transaction(() => {
+      if (this.findTargetTaskBlock(targetTaskId)) {
+        return [];
+      }
       const results: WaitGroupEvaluationResult[] = [];
       const deps = this.store.listDependencies({ targetTaskId });
       const touchedWgs = new Set<string>();
@@ -277,6 +579,11 @@ export class WaitGroupEngine extends ExternalDependencies {
         if (open(dep)) {
           this.store.updateDependency(dep.requestId, { stage: 'adopted' });
           touchedWgs.add(dep.waitGroupId);
+        } else if (dep.stage === 'adopted') {
+          touchedWgs.add(dep.waitGroupId);
+          for (const reqWg of this.store.listWaitGroups({ taskId: dep.requesterTaskId, status: 'collecting' })) {
+            touchedWgs.add(reqWg.waitGroupId);
+          }
         }
       }
       for (const wgId of touchedWgs) {
@@ -346,10 +653,20 @@ export class WaitGroupEngine extends ExternalDependencies {
   } {
     return this.store.transaction(() => {
       // Defensive recovery for Crash Point 1 ("已领取续跑尚无外部意图"):
-      // if a resume_intent was claimed without a corresponding execution_intent, re-queue it safely!
+      // if a resume_intent was claimed without a corresponding execution_intent, re-queue it safely ONLY when its WaitGroup is legally satisfied!
       for (const claimed of this.store.listResumeIntents('claimed')) {
         const task = this.store.getTask(claimed.taskId);
         if (!task || task.status === 'succeeded' || task.status === 'cancelled' || task.revision !== claimed.taskRevision) {
+          continue;
+        }
+        const wg = this.store.getWaitGroup(claimed.waitGroupId);
+        if (
+          !wg ||
+          wg.taskId !== claimed.taskId ||
+          wg.taskRevision !== claimed.taskRevision ||
+          !wg.originTurnEnded ||
+          wg.status !== 'satisfied'
+        ) {
           continue;
         }
         const taskIntents = this.store.listExecutionIntents({ taskId: claimed.taskId });
@@ -401,7 +718,13 @@ export class WaitGroupEngine extends ExternalDependencies {
         (wg.partialPolicy === 'use_partial' && adoptedCount > 0 && !pendingDeps.length && hasTimedOutDeps);
 
       if (quorumMet) {
-        const blocked = ['paused', 'awaiting_human', 'needs_reconciliation'].includes(task.status);
+        const hasBlockedAdoptedTarget = Boolean(
+          findResumeTargetsInvalidation(this.store, { waitGroupId, requesterTaskId: wg.taskId }),
+        );
+        const blocked =
+          ['paused', 'awaiting_human', 'needs_reconciliation'].includes(task.status) ||
+          Boolean(findUnsettledWorktreeOperationForTask(this.store, task)) ||
+          hasBlockedAdoptedTarget;
         return !wg.originTurnEnded || blocked ? result : this.satisfyWaitGroup(wg, adoptedCount, 0);
       }
 
@@ -423,7 +746,7 @@ export class WaitGroupEngine extends ExternalDependencies {
         status: 'unreachable',
         unreachableReason: reason,
       });
-      if (!TERMINAL_FAILED_TASK_STATUSES.has(task.status) && task.status !== 'succeeded') {
+      if (!TERMINAL_FAILED_TASK_STATUSES.has(task.status) && task.status !== 'succeeded' && task.status !== 'needs_reconciliation') {
         this.store.updateTask(task.taskId, { status: 'failed' });
       }
       this.store.appendEvent('wait_group.unreachable', {
@@ -447,13 +770,26 @@ export class WaitGroupEngine extends ExternalDependencies {
     const deps = this.store.listDependencies({ waitGroupId: wg.waitGroupId });
     const supersededTaskIds: string[] = [];
 
-    // Cancel any excess un-adopted sibling branches & mark dedicated sibling tasks `superseded_by_quorum` (NOT failed!)
+    // Cancel any excess un-adopted sibling branches & mark dedicated sibling tasks `superseded_by_quorum` (NOT failed!),
+    // EXCEPT sibling tasks that already merged or have unsettled worktree / pending merge reacceptance obligations.
     for (const dep of deps) {
       if (open(dep)) {
         this.store.updateDependency(dep.requestId, { stage: 'cancelled' });
         if (dep.targetTaskId) {
           const siblingTask = this.store.getTask(dep.targetTaskId);
-          if (siblingTask && !TERMINAL_FAILED_TASK_STATUSES.has(siblingTask.status) && siblingTask.status !== 'succeeded') {
+          const hasUnclosedMergeObligation =
+            Boolean(siblingTask) &&
+            (Boolean(findUnsettledWorktreeOperationForTask(this.store, siblingTask!)) ||
+              Boolean(findPendingMergeReacceptanceForTask(this.store, siblingTask!)) ||
+              this.store
+                .listWorktreeRecords({ taskId: siblingTask!.taskId })
+                .some((w) => w.status === 'merged' || w.status === 'conflict'));
+          if (
+            siblingTask &&
+            !hasUnclosedMergeObligation &&
+            !TERMINAL_FAILED_TASK_STATUSES.has(siblingTask.status) &&
+            siblingTask.status !== 'succeeded'
+          ) {
             this.store.updateTask(siblingTask.taskId, { status: 'superseded_by_quorum' });
             supersededTaskIds.push(siblingTask.taskId);
           }
@@ -464,7 +800,10 @@ export class WaitGroupEngine extends ExternalDependencies {
     const updatedWg = this.store.updateWaitGroup(wg.waitGroupId, { status: 'satisfied' });
     const { intent } = this.store.insertUniqueResumeIntent(fields(wg, 'taskId', 'waitGroupId', 'taskRevision'));
     const task = this.store.getTask(wg.taskId);
-    if (task && (task.status === 'waiting_dependency' || task.status === 'running')) {
+    // A second group can finish after the first resume has already submitted for review.
+    // Its queued result must run before the artifact is eligible for acceptance.
+    if (task?.revision === wg.taskRevision &&
+        ['waiting_dependency', 'running', 'awaiting_review'].includes(task.status)) {
       this.store.updateTask(task.taskId, { status: 'ready' });
     }
 

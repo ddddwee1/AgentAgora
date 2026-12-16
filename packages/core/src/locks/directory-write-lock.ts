@@ -152,7 +152,8 @@ export class DirectoryWriteLockManager {
   rebuildLocksFromPendingIntents(): DirectoryLockRecord[] {
     return this.store.transaction(() => {
       const confirmedStopped = new Set(['stopped_complete', 'stopped_clean', 'stopped_partial']);
-      // 1. Cross-check all persisted directory_locks against their execution_intents by (intentId, writeGeneration)
+      const settledWorktreePhases = new Set(['completed', 'failed_clean', 'reconciled']);
+      // 1. Cross-check all persisted directory_locks against their execution_intents / worktree_operation_intents
       for (const existingLock of this.store.listDirectoryLocks()) {
         const intent = this.store.getExecutionIntent(existingLock.intentId);
         if (
@@ -173,8 +174,38 @@ export class DirectoryWriteLockManager {
           this.store.appendEvent('directory_lock.reclaimed_completed', fields(existingLock, 'targetDir', 'intentId', 'writeGeneration'));
           continue;
         }
-        // Orphaned lock with missing intent or non-confirmed stop evidence stays reconciliation_protected
-        if (!intent || intent.status === 'needs_reconciliation' || !confirmedStopped.has(intent.stopEvidence)) {
+        const wtOp = this.store.getWorktreeOperationIntent(existingLock.intentId);
+        const matchesWtOpGeneration =
+          wtOp !== null &&
+          ((resolve(wtOp.targetDir) === resolve(existingLock.targetDir) &&
+            wtOp.writeGeneration === existingLock.writeGeneration) ||
+            (wtOp.sourceTargetDir !== null &&
+              wtOp.sourceWriteGeneration !== null &&
+              resolve(wtOp.sourceTargetDir) === resolve(existingLock.targetDir) &&
+              wtOp.sourceWriteGeneration === existingLock.writeGeneration));
+        if (wtOp && matchesWtOpGeneration && settledWorktreePhases.has(wtOp.phase)) {
+          this.store.deleteDirectoryLock(existingLock.targetDir, existingLock.writeGeneration, {
+            intentId: existingLock.intentId,
+            holderAgentId: existingLock.holderAgentId,
+          });
+          this.store.onAfterCommit(() => {
+            this.globalCoordinator?.release(
+              existingLock.targetDir,
+              this.store.workspaceId,
+              existingLock.writeGeneration,
+              existingLock.intentId,
+            );
+          });
+          this.store.appendEvent('directory_lock.reclaimed_completed', fields(existingLock, 'targetDir', 'intentId', 'writeGeneration'));
+          continue;
+        }
+        // Orphaned lock with missing intent or unsettled execution/worktree operation stays reconciliation_protected
+        if (
+          wtOp ||
+          !intent ||
+          intent.status === 'needs_reconciliation' ||
+          !confirmedStopped.has(intent.stopEvidence)
+        ) {
           if (existingLock.status !== 'reconciliation_protected') {
             this.store.updateDirectoryLockStatus(
               existingLock.targetDir,
@@ -215,6 +246,41 @@ export class DirectoryWriteLockManager {
           rebuilt.push(existing);
         }
       }
+
+      // 2b. Ensure every unsettled worktree_operation_intent retains reconciliation_protected lock(s) (target + source dir)
+      for (const wtOp of this.store.listWorktreeOperationIntents()) {
+        if (settledWorktreePhases.has(wtOp.phase)) continue;
+        const lockSpecs: Array<{ readonly dir: string; readonly gen: number }> = [
+          { dir: wtOp.targetDir, gen: wtOp.writeGeneration },
+        ];
+        if (wtOp.sourceTargetDir && wtOp.sourceWriteGeneration !== null) {
+          lockSpecs.push({ dir: wtOp.sourceTargetDir, gen: wtOp.sourceWriteGeneration });
+        }
+        for (const spec of lockSpecs) {
+          const normalized = resolve(spec.dir);
+          const existing = this.store.getDirectoryLock(normalized);
+          if (!existing) {
+            this.store.insertDirectoryLock({
+              targetDir: normalized,
+              writeGeneration: spec.gen,
+              intentId: wtOp.intentId,
+              attemptId: `wt-op:${wtOp.intentId}`,
+              taskId: wtOp.taskId,
+              holderAgentId: wtOp.holderAgentId,
+              status: 'reconciliation_protected',
+              acquiredAt: wtOp.createdAt,
+              updatedAt: this.clock.now(),
+            });
+            rebuilt.push(this.store.getDirectoryLock(normalized)!);
+          } else if (existing.writeGeneration === spec.gen && existing.status !== 'reconciliation_protected') {
+            this.store.updateDirectoryLockStatus(normalized, existing.writeGeneration, 'reconciliation_protected');
+            rebuilt.push(this.store.getDirectoryLock(normalized)!);
+          } else {
+            rebuilt.push(existing);
+          }
+        }
+      }
+
       for (const lock of this.store.listDirectoryLocks()) {
         this.globalCoordinator?.registerRecoveredLock(lock);
       }
@@ -273,11 +339,23 @@ export class DirectoryWriteLockManager {
     return updated;
   }
 
-  /** A stale generation cannot release a newer writer. Notify waiters only after SQLite commit. */
-  release(targetDir: string, writeGeneration: number): boolean {
+  /** A stale generation or wrong owner cannot release a newer writer. Notify waiters only after SQLite commit. */
+  release(
+    targetDir: string,
+    writeGeneration: number,
+    owner?: { readonly intentId?: string; readonly holderAgentId?: string },
+  ): boolean {
     const normalized = resolve(targetDir);
     const existing = this.store.getDirectoryLock(normalized);
-    const deleted = this.store.deleteDirectoryLock(normalized, writeGeneration);
+    if (
+      owner &&
+      existing &&
+      ((owner.intentId !== undefined && existing.intentId !== owner.intentId) ||
+        (owner.holderAgentId !== undefined && existing.holderAgentId !== owner.holderAgentId))
+    ) {
+      return false;
+    }
+    const deleted = this.store.deleteDirectoryLock(normalized, writeGeneration, owner);
     if (deleted) {
       this.store.appendEvent('directory_lock.released', { targetDir: normalized, writeGeneration });
       this.store.onAfterCommit(() => {
@@ -285,7 +363,7 @@ export class DirectoryWriteLockManager {
           normalized,
           this.store.workspaceId,
           writeGeneration,
-          existing?.intentId,
+          owner?.intentId ?? existing?.intentId,
         );
         if (!releasedGlobally) {
           const canonical = canonicalizeDir(normalized);

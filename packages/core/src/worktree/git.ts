@@ -1,29 +1,34 @@
 import { conflict } from '../support.js';
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import type { WorktreeRecord } from '@agora/protocol';
 import { AgoraCoreError } from '../errors.js';
+import type { WorktreeOperationIntentRecord } from '../store/records.js';
 
-const GIT_ENV: NodeJS.ProcessEnv = {
-  ...process.env,
-  GIT_TERMINAL_PROMPT: '0',
-  GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME ?? 'AgentAgora',
-  GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL ?? 'agora@local',
-  GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME ?? 'AgentAgora',
-  GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL ?? 'agora@local',
-};
+function gitEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME ?? 'AgentAgora',
+    GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL ?? 'agora@local',
+    GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME ?? 'AgentAgora',
+    GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL ?? 'agora@local',
+  };
+}
 
 export function runGit(cwd: string, args: readonly string[]): string {
   return execFileSync('git', [...args], {
     cwd,
-    env: GIT_ENV,
+    env: gitEnv(),
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 20_000,
   }).trim();
 }
 
-function probe(dir: string, args: string[]) {
+export function probeGit(dir: string, args: readonly string[]): string | null {
   try {
     return runGit(dir, args);
   } catch {
@@ -31,13 +36,112 @@ function probe(dir: string, args: string[]) {
   }
 }
 
+export type GitBranchState =
+  | { readonly ok: true; readonly detached: false; readonly branch: string }
+  | { readonly ok: true; readonly detached: true; readonly branch: null }
+  | { readonly ok: false; readonly error: string };
+
+/**
+ * Strictly distinguishes:
+ * (a) an attached branch (`{ ok: true, detached: false, branch: 'refs/heads/...' }`),
+ * (b) a positively verified detached HEAD (`{ ok: true, detached: true, branch: null }`), and
+ * (c) a read/exec/timeout failure (`{ ok: false, error }`) — NEVER disguised as detached `null`.
+ */
+export function readGitBranchState(dir: string): GitBranchState {
+  try {
+    const ref = runGit(dir, ['symbolic-ref', '--quiet', 'HEAD']);
+    if (!ref) {
+      return { ok: false, error: 'git symbolic-ref HEAD returned empty ref' };
+    }
+    return { ok: true, detached: false, branch: ref };
+  } catch (err) {
+    const execErr = err as NodeJS.ErrnoException & {
+      status?: number | null;
+      signal?: NodeJS.Signals | null;
+      stdout?: string | Buffer;
+      stderr?: string | Buffer;
+    };
+    const stdout =
+      typeof execErr.stdout === 'string'
+        ? execErr.stdout.trim()
+        : Buffer.isBuffer(execErr.stdout)
+          ? execErr.stdout.toString('utf8').trim()
+          : '';
+    const stderr =
+      typeof execErr.stderr === 'string'
+        ? execErr.stderr.trim()
+        : Buffer.isBuffer(execErr.stderr)
+          ? execErr.stderr.toString('utf8').trim()
+          : '';
+
+    // Only exit status === 1 with zero errno/signal and empty stdout/stderr can indicate detached HEAD.
+    if (
+      execErr.code !== undefined ||
+      execErr.signal != null ||
+      execErr.status !== 1 ||
+      stdout.length > 0 ||
+      stderr.length > 0
+    ) {
+      const detail = [
+        execErr.code ? `code=${execErr.code}` : '',
+        execErr.signal ? `signal=${execErr.signal}` : '',
+        execErr.status != null ? `status=${execErr.status}` : '',
+        stderr || (execErr.message ?? String(err)),
+      ]
+        .filter(Boolean)
+        .join(' ');
+      return { ok: false, error: `Failed to read Git HEAD branch state: ${detail}` };
+    }
+
+    // Positively cross-verify detached HEAD so unreadable/mocked/reattached states cannot masquerade as detached.
+    try {
+      const headSha = runGit(dir, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+      const abbrev = runGit(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+      if (!headSha || abbrev !== 'HEAD') {
+        return {
+          ok: false,
+          error: `Git HEAD state inconsistent after symbolic-ref exit 1 (head=${headSha || 'none'}, abbrev=${abbrev || 'none'})`,
+        };
+      }
+      return { ok: true, detached: true, branch: null };
+    } catch (verifyErr) {
+      const msg = verifyErr instanceof Error ? verifyErr.message : String(verifyErr);
+      return { ok: false, error: `Failed to verify detached HEAD state: ${msg}` };
+    }
+  }
+}
+
+const IN_PROGRESS_GIT_MARKERS = ['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'index.lock'] as const;
+
+/** Returns the active Git in-progress operation marker (e.g. `MERGE_HEAD`, `index.lock`) if present, else `null`. */
+export function hasGitInProgressOperation(dir: string): string | null {
+  for (const marker of IN_PROGRESS_GIT_MARKERS) {
+    const rel = probeGit(dir, ['rev-parse', '--git-path', marker]);
+    if (rel === null) return 'git_unreadable';
+    if (existsSync(resolve(dir, rel))) return marker;
+  }
+  return null;
+}
+
+/** True when `ancestorRef` is an ancestor of `descendantRef` (defaults to `HEAD`) in `dir`. */
+export function isAncestor(dir: string, ancestorRef: string, descendantRef = 'HEAD'): boolean {
+  return probeGit(dir, ['merge-base', '--is-ancestor', ancestorRef, descendantRef]) !== null;
+}
+
+function probe(dir: string, args: string[]) {
+  return probeGit(dir, args);
+}
+
 export function alreadyMerged(wt: WorktreeRecord) {
   const { repoRoot, worktreePath, branchName, headCommitSha } = wt;
   const present = existsSync(worktreePath);
   const dirty = present && runGit(worktreePath, ['status', '--porcelain']);
   const head = probe(present ? worktreePath : repoRoot, ['rev-parse', present ? 'HEAD' : branchName]);
+  if (present && head === null) return false;
   const ahead = probe(repoRoot, ['rev-list', '--count', 'HEAD..' + branchName]);
-  return !dirty && (head ?? headCommitSha) === headCommitSha && Number(ahead) === 0;
+  if (ahead === null || ahead === '') return false;
+  const aheadNum = Number(ahead);
+  return !dirty && (head ?? headCommitSha) === headCommitSha && Number.isFinite(aheadNum) && aheadNum === 0;
 }
 
 export function verifyRemoval(wt: WorktreeRecord, checkBranch: () => void) {
@@ -64,5 +168,154 @@ export function verifyRemoval(wt: WorktreeRecord, checkBranch: () => void) {
   if (!Number.isFinite(ahead) || ahead > 0) {
     const detail = branch ? `branch "${branchName}" has ${ahead}` : `HEAD "${ref}" has`;
     throw unmerged(`Worktree "${worktreeId}" ${detail} unmerged commit(s); merge first or pass force=true to explicitly discard`);
+  }
+}
+
+export interface PrepareDepsReceiptPayload {
+  readonly version: 1;
+  readonly intentId: string;
+  readonly worktreeId: string;
+  readonly targetVersion: string;
+  readonly writeGeneration: number;
+  readonly depsLockHash: string;
+  readonly completedAt: number;
+}
+
+const PREPARE_RECEIPT_FILENAME = 'agora-prepare-receipt.json';
+
+function prepareReceiptPath(dir: string): string | null {
+  const gitDir = probeGit(dir, ['rev-parse', '--git-dir']);
+  if (!gitDir) return null;
+  return join(resolve(dir, gitDir), PREPARE_RECEIPT_FILENAME);
+}
+
+/**
+ * Enumerates tracked JS/Node dependency lockfiles via NUL-delimited `git ls-files -z` WITHOUT trimming
+ * leading/trailing whitespace so paths like `' pkg/package-lock.json'` stay exact across install & receipt verification.
+ * Fails closed by throwing on any Git execution error.
+ */
+export function listDependencyLockfiles(dir: string): string[] {
+  const raw = execFileSync(
+    'git',
+    ['ls-files', '-z', '--', 'pnpm-lock.yaml', 'package-lock.json', '*/package-lock.json'],
+    {
+      cwd: dir,
+      env: gitEnv(),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 20_000,
+    },
+  );
+  return raw.split('\0').filter(Boolean).sort();
+}
+
+/** Deterministic SHA-256 digest of all tracked JS/Node dependency lockfiles in a worktree (fails closed on `git ls-files` and non-ENOENT FS errors). */
+export function computeDependencyLocksDigest(dir: string): string {
+  const locks = listDependencyLockfiles(dir);
+  const hash = createHash('sha256');
+  hash.update('agora-deps-locks:v1\0');
+  for (const file of locks) {
+    const abs = join(dir, file);
+    hash.update(file + '\0');
+    try {
+      const content = readFileSync(abs);
+      hash.update('present\0');
+      hash.update(content);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ENOENT') {
+        hash.update('missing\0');
+      } else {
+        throw error;
+      }
+    }
+    hash.update('\0');
+  }
+  return hash.digest('hex');
+}
+
+function digestPrepareReceipt(payload: PrepareDepsReceiptPayload): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify({
+        version: payload.version,
+        intentId: payload.intentId,
+        worktreeId: payload.worktreeId,
+        targetVersion: payload.targetVersion,
+        writeGeneration: payload.writeGeneration,
+        depsLockHash: payload.depsLockHash,
+        completedAt: payload.completedAt,
+      }),
+    )
+    .digest('hex');
+}
+
+/** Atomically writes a verifiable dependency installation completion receipt inside the worktree's private gitdir. */
+export function writePrepareDepsReceipt(
+  dir: string,
+  input: Omit<PrepareDepsReceiptPayload, 'version' | 'depsLockHash'>,
+): string {
+  const path = prepareReceiptPath(dir);
+  if (!path) throw new Error(`Cannot locate .git directory for prepare receipt in "${dir}"`);
+  const payload: PrepareDepsReceiptPayload = {
+    version: 1,
+    intentId: input.intentId,
+    worktreeId: input.worktreeId,
+    targetVersion: input.targetVersion,
+    writeGeneration: input.writeGeneration,
+    depsLockHash: computeDependencyLocksDigest(dir),
+    completedAt: input.completedAt,
+  };
+  const digest = digestPrepareReceipt(payload);
+  const tmpPath = `${path}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify({ ...payload, digest }, null, 2) + '\n', 'utf8');
+  renameSync(tmpPath, path);
+  return digest;
+}
+
+/** Verifies BOTH SQLite `depsReceipt` AND the on-disk gitdir receipt against live lockfiles and intent identity. */
+export function verifyPrepareDepsReceipt(dir: string, intent: WorktreeOperationIntentRecord): boolean {
+  if (!intent.depsReceipt || !intent.targetVersion || !existsSync(dir)) return false;
+  const path = prepareReceiptPath(dir);
+  if (!path || !existsSync(path)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<PrepareDepsReceiptPayload & { digest: string }>;
+    if (
+      parsed.version !== 1 ||
+      parsed.intentId !== intent.intentId ||
+      parsed.worktreeId !== intent.worktreeId ||
+      parsed.targetVersion !== intent.targetVersion ||
+      parsed.writeGeneration !== intent.writeGeneration ||
+      typeof parsed.depsLockHash !== 'string' ||
+      typeof parsed.completedAt !== 'number' ||
+      typeof parsed.digest !== 'string'
+    ) {
+      return false;
+    }
+    const currentLockHash = computeDependencyLocksDigest(dir);
+    if (parsed.depsLockHash !== currentLockHash) return false;
+    const expectedDigest = digestPrepareReceipt({
+      version: 1,
+      intentId: parsed.intentId,
+      worktreeId: parsed.worktreeId,
+      targetVersion: parsed.targetVersion,
+      writeGeneration: parsed.writeGeneration,
+      depsLockHash: parsed.depsLockHash,
+      completedAt: parsed.completedAt,
+    });
+    return parsed.digest === expectedDigest && parsed.digest === intent.depsReceipt;
+  } catch {
+    return false;
+  }
+}
+
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'EPERM';
   }
 }

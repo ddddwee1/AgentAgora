@@ -2,12 +2,13 @@ import { fields } from '../support.js';
 import type {
   ActorKey, AgentPrincipal, ApprovalRecord, Artifact, Attempt, ChannelMessage, ContractRecord,
   ExecutionIntent, ExternalDependencyRecord, PersistentWorkspaceEvent, ProjectRecord, ResumeIntent,
-  TaskContractAdoption, UserInputRecord, WaitGroup, WorktreeRecord,
+  TaskContractAdoption, TurnRecord, UserInputRecord, WaitGroup, WorktreeRecord,
 } from '@agora/protocol';
-import { IdempotencyConflictError } from '../errors.js';
+import { AgoraCoreError, IdempotencyConflictError } from '../errors.js';
 import type {
   StoredTask, StoredWave, StoredDependency, StoredKbPromotionProposal, StoredL1ToolCandidate,
   StoredToolPromotionProposal, DirectoryLockRecord, BoardItemRecord, PersistedSessionCheckpoint,
+  WorktreeOperationIntentRecord, InboxDeliveryRecord,
 } from './records.js';
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
@@ -29,6 +30,7 @@ interface Rows {
   external_dependencies: ExternalDependencyRecord;
   resume_intents: ResumeIntent;
   attempts: Attempt;
+  turns: TurnRecord & { connectionInstanceId?: string };
   artifacts: Artifact;
   execution_intents: ExecutionIntent;
   directory_locks: DirectoryLockRecord;
@@ -39,6 +41,8 @@ interface Rows {
   tool_promotions: StoredToolPromotionProposal;
   l1_tool_candidates: StoredL1ToolCandidate;
   worktrees: WorktreeRecord;
+  worktree_operation_intents: WorktreeOperationIntentRecord;
+  inbox_deliveries: InboxDeliveryRecord;
   principals: AgentPrincipal & { active: boolean };
   projects: ProjectRecord;
   task_contract_adoptions: TaskContractAdoption;
@@ -49,7 +53,10 @@ interface Rows {
 }
 
 type Filter = Record<string, string | number | null>;
-const flags = new Set(['required', 'cancelledByUser', 'active', 'originTurnEnded', 'checksPassed', 'isBlocking', 'consumed']);
+const flags = new Set([
+  'required', 'cancelledByUser', 'active', 'originTurnEnded', 'checksPassed', 'isBlocking', 'consumed',
+  'postMergeChecksPassed', 'processStopped',
+]);
 
 function decode<K extends keyof Rows>(table: K, row: Record<string, unknown>): Rows[K] {
   const fields: Record<string, unknown> = {};
@@ -133,7 +140,7 @@ export abstract class SqlStore {
     this.db.exec(ddl);
     // Released workspace databases predate the identity and topology fields.
     this.transaction(() => {
-      for (const table of ['projects', 'principals', 'tasks'] as const) {
+      for (const table of ['projects', 'principals', 'tasks', 'worktree_operation_intents'] as const) {
         const present = new Set(this.db.prepare('PRAGMA table_info(' + table + ')').all().map(row => row.name));
         for (const column of schema[table].columns) {
           if (!present.has(column.name)) this.db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + column.name + ' ' + column.type);
@@ -230,7 +237,11 @@ export abstract class SqlStore {
     if (this.txDepth > 0) {
       this.pendingPostCommitCallbacks.push(cb);
     } else {
-      cb();
+      try {
+        cb();
+      } catch {
+        // Post-commit callback failure must never appear as a store failure.
+      }
     }
   }
 
@@ -251,19 +262,19 @@ export abstract class SqlStore {
     const offsets = { events: events.length, callbacks: callbacks.length, rollback: rollback.length };
     this.db.exec(depth ? 'SAVEPOINT ' + savepoint : 'BEGIN IMMEDIATE');
     this.txDepth++;
+    let result!: T;
+    let committedEvents: PersistentWorkspaceEvent[] = [];
+    let readyCallbacks: Array<() => void> = [];
     try {
-      const result = fn();
+      result = fn();
       this.db.exec(depth ? 'RELEASE SAVEPOINT ' + savepoint : 'COMMIT');
       this.txDepth = depth;
       if (!depth) {
         rollback.length = 0;
         // Detach both queues before callbacks can start nested commands.
-        const committed = events.splice(0);
-        const ready = callbacks.splice(0);
-        for (const ev of committed) this.onEventCommitted?.(ev);
-        for (const cb of ready) cb();
+        committedEvents = events.splice(0);
+        readyCallbacks = callbacks.splice(0);
       }
-      return result;
     } catch (error) {
       events.length = offsets.events;
       callbacks.length = offsets.callbacks;
@@ -279,6 +290,120 @@ export abstract class SqlStore {
       }
       throw error;
     }
+    if (!depth) {
+      // Strictly AFTER COMMIT: isolate subscriber/callback failures so an already-committed
+      // transaction is NEVER reported as failed to the caller.
+      for (const ev of committedEvents) {
+        try {
+          this.onEventCommitted?.(ev);
+        } catch {
+          // Subscriber failure must never roll back or fail an already-committed transaction.
+        }
+      }
+      for (const cb of readyCallbacks) {
+        try {
+          cb();
+        } catch {
+          // Post-commit callback failure must never fail an already-committed transaction.
+        }
+      }
+    }
+    return result;
+  }
+
+  /** Checks whether an idempotent command receipt already exists and returns its metadata without parsing/throwing. */
+  getIdempotentCommandEntry(
+    actorKey: ActorKey,
+    commandId: string,
+  ): { readonly commandType: string; readonly payloadHash: string; readonly responseJson: string } | null {
+    const existing = this.db
+      .prepare(
+        `SELECT command_type, payload_hash, response_json
+         FROM idempotency_keys
+         WHERE workspace_id = ? AND actor_key = ? AND command_id = ?`,
+      )
+      .get(this.workspaceId, actorKey, commandId) as
+      | { command_type: string; payload_hash: string; response_json: string }
+      | undefined;
+    if (!existing) return null;
+    return {
+      commandType: existing.command_type,
+      payloadHash: existing.payload_hash,
+      responseJson: existing.response_json,
+    };
+  }
+
+  /** Checks whether an idempotent command receipt already exists and validates commandType + payloadHash. */
+  lookupIdempotentCommand<T>(params: {
+    readonly actorKey: ActorKey;
+    readonly commandId: string;
+    readonly commandType: string;
+    readonly payload: unknown;
+  }): { readonly found: true; readonly result: T; readonly payloadHash: string } | { readonly found: false; readonly payloadHash: string } {
+    const payloadHash = computePayloadHash(params.payload);
+    const existing = this.db
+      .prepare(
+        `SELECT command_type, payload_hash, response_json
+         FROM idempotency_keys
+         WHERE workspace_id = ? AND actor_key = ? AND command_id = ?`,
+      )
+      .get(this.workspaceId, params.actorKey, params.commandId) as
+      | { command_type: string; payload_hash: string; response_json: string }
+      | undefined;
+
+    if (existing) {
+      if (existing.command_type !== params.commandType || existing.payload_hash !== payloadHash) {
+        throw new IdempotencyConflictError(params.actorKey, params.commandId);
+      }
+      return { found: true, result: JSON.parse(existing.response_json) as T, payloadHash };
+    }
+
+    // Reserve `(actorKey, commandId)` while a multi-phase worktree operation intent is unsettled so
+    // no other command (e.g. `worktree.reconcile` observe) or mismatched replay can hijack the key.
+    const reserved = this.db
+      .prepare(
+        `SELECT intent_id, operation_type, phase, command_type, payload_hash
+         FROM worktree_operation_intents
+         WHERE workspace_id = ? AND actor_key = ? AND command_id = ?
+           AND phase IN ('prepared_intent', 'executing', 'verifying', 'unknown')
+         LIMIT 1`,
+      )
+      .get(this.workspaceId, params.actorKey, params.commandId) as
+      | {
+          intent_id: string;
+          operation_type: string;
+          phase: string;
+          command_type: string | null;
+          payload_hash: string | null;
+        }
+      | undefined;
+
+    if (reserved) {
+      if (reserved.command_type !== params.commandType || reserved.payload_hash !== payloadHash) {
+        throw new IdempotencyConflictError(params.actorKey, params.commandId);
+      }
+      throw new AgoraCoreError(
+        'WORKTREE_OPERATION_UNKNOWN',
+        409,
+        `Command "${params.commandId}" has unsettled worktree ${reserved.operation_type} operation "${reserved.intent_id}" (phase="${reserved.phase}"); inspect and reconcile before replaying`,
+      );
+    }
+
+    return { found: false, payloadHash };
+  }
+
+  /** Persists an idempotent command receipt inside the caller's active transaction. */
+  recordIdempotentCommand<T>(params: {
+    readonly actorKey: ActorKey;
+    readonly commandId: string;
+    readonly commandType: string;
+    readonly payloadHash: string;
+    readonly response: T;
+  }): void {
+    this.insert('idempotency_keys', {
+      ...fields(params, 'actorKey', 'commandId', 'commandType', 'payloadHash', 'response'),
+      createdAt: this.clock.now(),
+    });
   }
 
   /** Replay identical actor and command receipts. Reject a changed command type or payload under the same key. */
@@ -289,29 +414,16 @@ export abstract class SqlStore {
     readonly payload: unknown;
     readonly handler: () => T;
   }): { readonly replayed: boolean; readonly result: T } {
-    const payloadHash = computePayloadHash(params.payload);
     return this.transaction(() => {
-      const existing = this.db
-        .prepare(
-          `SELECT command_type, payload_hash, response_json
-           FROM idempotency_keys
-           WHERE workspace_id = ? AND actor_key = ? AND command_id = ?`,
-        )
-        .get(this.workspaceId, params.actorKey, params.commandId) as
-        | { command_type: string; payload_hash: string; response_json: string }
-        | undefined;
-
-      if (existing) {
-        if (existing.command_type !== params.commandType || existing.payload_hash !== payloadHash) {
-          throw new IdempotencyConflictError(params.actorKey, params.commandId);
-        }
-        return { replayed: true, result: JSON.parse(existing.response_json) as T };
+      const lookup = this.lookupIdempotentCommand<T>(params);
+      if (lookup.found) {
+        return { replayed: true, result: lookup.result };
       }
-
       const result = params.handler();
-      this.insert('idempotency_keys', {
-        ...fields(params, 'actorKey', 'commandId', 'commandType'), payloadHash,
-        response: result, createdAt: this.clock.now(),
+      this.recordIdempotentCommand({
+        ...fields(params, 'actorKey', 'commandId', 'commandType'),
+        payloadHash: lookup.payloadHash,
+        response: result,
       });
       return { replayed: false, result };
     });
@@ -349,7 +461,11 @@ export abstract class SqlStore {
     if (this.txDepth > 0) {
       this.pendingPostCommitEvents.push(ev);
     } else {
-      this.onEventCommitted?.(ev);
+      try {
+        this.onEventCommitted?.(ev);
+      } catch {
+        // Subscriber failure must never fail an already-appended persistent event.
+      }
     }
     return ev;
   }

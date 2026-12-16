@@ -1,5 +1,5 @@
 import type { AgentPrincipal, AgoraEvent } from '@agora/protocol';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { CodexAppServerAdapter } from '../codex/codex-adapter.js';
 import { IsolationRequirementError } from '../contract.js';
 import { createFakeSpawn } from './fake-stdio-process.js';
@@ -411,6 +411,448 @@ describe('CodexAppServerAdapter contract tests', () => {
     expect(events.some((e) => e.type === 'approval.resolved' && e.deliveryState === 'engine_confirmed')).toBe(true);
     expect(events.at(-1)?.type).toBe('turn.completed');
     await adapter.closeSession('h-mcp');
+  });
+
+  it('awaits native turn/steer ack for pre-ack steers, returns stale when buffered turn/completed arrives first, and surfaces delayed RPC/transport failures', async () => {
+    // 1) Pre-ack steer -> turn/start acks -> turn/steer acks -> 'accepted'
+    {
+      let releaseStartAck!: () => void;
+      const startAckGate = new Promise<void>((r) => {
+        releaseStartAck = r;
+      });
+      const steerCalls: unknown[] = [];
+      const { spawnFn } = createFakeSpawn((conn, msg) => {
+        if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
+        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'thr-preack-ok' } } });
+        else if (msg.method === 'turn/start') {
+          void startAckGate.then(() => {
+            conn.send({ id: msg.id, result: { turn: { id: 'codex-preack-1' } } });
+          });
+        } else if (msg.method === 'turn/steer') {
+          steerCalls.push(msg.params);
+          conn.send({ id: msg.id, result: {} });
+          if (steerCalls.length >= 2) {
+            conn.send({
+              method: 'turn/completed',
+              params: { threadId: 'thr-preack-ok', turn: { id: 'codex-preack-1', status: 'completed' } },
+            });
+          }
+        }
+      });
+
+      const adapter = new CodexAppServerAdapter({ spawnFn });
+      await adapter.openSession({
+        hostSessionId: 'h-preack-ok',
+        principal: makePrincipal(),
+        cwd: '/tmp/proj-a',
+        requestedIsolationMode: 'write-sandboxed',
+        permissionMode: 'ask',
+        systemPrompt: 'sys',
+        mcpServers: [],
+      });
+
+      const stream = adapter.startTurn('h-preack-ok', { turnId: 't-ok', prompt: 'hi' });
+      const drain = (async () => {
+        const out: AgoraEvent[] = [];
+        for await (const ev of stream) out.push(ev);
+        return out;
+      })();
+
+      // Steer BEFORE turn/start ack arrives with awaitDelivery -> MUST NOT resolve early as 'queued'
+      let settledEarly = false;
+      const steerPromise = adapter
+        .steerTurn('h-preack-ok', 't-ok', 'pre-ack-instruction', { awaitDelivery: true })
+        .then((r) => {
+          settledEarly = true;
+          return r;
+        });
+      // Non-blocking queued steer with onOutcome returns 'queued' immediately and reports native confirmation on flush
+      const outcomes: string[] = [];
+      const immediateResult = await adapter.steerTurn('h-preack-ok', 't-ok', 'second-pre-ack', {
+        onOutcome: (o) => outcomes.push(o),
+      });
+      expect(immediateResult).toBe('queued');
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(settledEarly).toBe(false);
+
+      releaseStartAck();
+      expect(await steerPromise).toBe('accepted');
+      await vi.waitFor(() => expect(outcomes).toEqual(['accepted']));
+      expect(steerCalls).toHaveLength(2);
+      const evs = await drain;
+      expect(evs.at(-1)?.type).toBe('turn.completed');
+      await adapter.closeSession('h-preack-ok');
+    }
+
+    // 2) Pre-ack steer + buffered turn/completed arrives BEFORE turn/start ack -> turn/steer NEVER sent -> resolves 'stale'
+    {
+      let releaseStartAck!: () => void;
+      const startAckGate = new Promise<void>((r) => {
+        releaseStartAck = r;
+      });
+      const steerCalls: unknown[] = [];
+      const { spawnFn } = createFakeSpawn((conn, msg) => {
+        if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
+        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'thr-buf-end' } } });
+        else if (msg.method === 'turn/start') {
+          // Send turn/completed BEFORE turn/start ack so it buffers in bufferedInbound!
+          conn.send({
+            method: 'turn/completed',
+            params: { threadId: 'thr-buf-end', turn: { id: 'codex-buf-1', status: 'completed' } },
+          });
+          void startAckGate.then(() => {
+            conn.send({ id: msg.id, result: { turn: { id: 'codex-buf-1' } } });
+          });
+        } else if (msg.method === 'turn/steer') {
+          steerCalls.push(msg.params);
+          conn.send({ id: msg.id, result: {} });
+        }
+      });
+
+      const adapter = new CodexAppServerAdapter({ spawnFn });
+      await adapter.openSession({
+        hostSessionId: 'h-buf-end',
+        principal: makePrincipal(),
+        cwd: '/tmp/proj-a',
+        requestedIsolationMode: 'write-sandboxed',
+        permissionMode: 'ask',
+        systemPrompt: 'sys',
+        mcpServers: [],
+      });
+
+      const stream = adapter.startTurn('h-buf-end', { turnId: 't-buf', prompt: 'hi' });
+      const drain = (async () => {
+        const out: AgoraEvent[] = [];
+        for await (const ev of stream) out.push(ev);
+        return out;
+      })();
+
+      const steerPromise = adapter.steerTurn('h-buf-end', 't-buf', 'unsent-due-to-buffered-end', {
+        awaitDelivery: true,
+      });
+      releaseStartAck();
+      expect(await steerPromise).toBe('stale');
+      expect(steerCalls).toHaveLength(0);
+      const evs = await drain;
+      expect(evs.at(-1)?.type).toBe('turn.completed');
+      await adapter.closeSession('h-buf-end');
+    }
+
+    // 3) Pre-ack steer -> delayed turn/steer RPC rejection -> resolves 'rejected' (NOT swallowed)
+    {
+      let releaseStartAck!: () => void;
+      const startAckGate = new Promise<void>((r) => {
+        releaseStartAck = r;
+      });
+      const { spawnFn } = createFakeSpawn((conn, msg) => {
+        if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
+        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'thr-steer-rej' } } });
+        else if (msg.method === 'turn/start') {
+          void startAckGate.then(() => {
+            conn.send({ id: msg.id, result: { turn: { id: 'codex-rej-1' } } });
+          });
+        } else if (msg.method === 'turn/steer') {
+          conn.send({ id: msg.id, error: { code: -32000, message: 'turn already finishing' } });
+          conn.send({
+            method: 'turn/completed',
+            params: { threadId: 'thr-steer-rej', turn: { id: 'codex-rej-1', status: 'completed' } },
+          });
+        }
+      });
+
+      const adapter = new CodexAppServerAdapter({ spawnFn });
+      await adapter.openSession({
+        hostSessionId: 'h-steer-rej',
+        principal: makePrincipal(),
+        cwd: '/tmp/proj-a',
+        requestedIsolationMode: 'write-sandboxed',
+        permissionMode: 'ask',
+        systemPrompt: 'sys',
+        mcpServers: [],
+      });
+
+      const stream = adapter.startTurn('h-steer-rej', { turnId: 't-rej', prompt: 'hi' });
+      const drain = (async () => {
+        const out: AgoraEvent[] = [];
+        for await (const ev of stream) out.push(ev);
+        return out;
+      })();
+
+      const steerPromise = adapter.steerTurn('h-steer-rej', 't-rej', 'rejected-steer', { awaitDelivery: true });
+      releaseStartAck();
+      expect(await steerPromise).toBe('rejected');
+      const evs = await drain;
+      expect(evs.at(-1)?.type).toBe('turn.completed');
+      await adapter.closeSession('h-steer-rej');
+    }
+
+    // 4) Pre-ack steer -> delayed turn/steer transport drop (non-RPC error) -> resolves 'unknown' (NOT swallowed)
+    {
+      let releaseStartAck!: () => void;
+      const startAckGate = new Promise<void>((r) => {
+        releaseStartAck = r;
+      });
+      const { spawnFn } = createFakeSpawn((conn, msg) => {
+        if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
+        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'thr-steer-drop' } } });
+        else if (msg.method === 'turn/start') {
+          void startAckGate.then(() => {
+            conn.send({ id: msg.id, result: { turn: { id: 'codex-drop-1' } } });
+          });
+        } else if (msg.method === 'turn/steer') {
+          // Process crashes right after receiving turn/steer without replying!
+          conn.exit(1);
+        }
+      });
+
+      const adapter = new CodexAppServerAdapter({ spawnFn });
+      await adapter.openSession({
+        hostSessionId: 'h-steer-drop',
+        principal: makePrincipal(),
+        cwd: '/tmp/proj-a',
+        requestedIsolationMode: 'write-sandboxed',
+        permissionMode: 'ask',
+        systemPrompt: 'sys',
+        mcpServers: [],
+      });
+
+      const stream = adapter.startTurn('h-steer-drop', { turnId: 't-drop', prompt: 'hi' });
+      const drain = (async () => {
+        const out: AgoraEvent[] = [];
+        for await (const ev of stream) out.push(ev);
+        return out;
+      })();
+
+      const steerPromise = adapter.steerTurn('h-steer-drop', 't-drop', 'dropped-steer', { awaitDelivery: true });
+      releaseStartAck();
+      expect(await steerPromise).toBe('unknown');
+      const evs = await drain;
+      expect(evs.at(-1)?.type).toBe('turn.failed');
+      await adapter.closeSession('h-steer-drop');
+    }
+
+    // 5) R1-P0-2: Response frame with matching id ONLY (missing both result and error) -> resolves 'unknown' (NEVER 'accepted')
+    {
+      let releaseTurnEnd!: () => void;
+      const turnEndGate = new Promise<void>((r) => {
+        releaseTurnEnd = r;
+      });
+      const { spawnFn } = createFakeSpawn((conn, msg) => {
+        if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
+        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'thr-steer-empty' } } });
+        else if (msg.method === 'turn/start') {
+          conn.send({ id: msg.id, result: { turn: { id: 'codex-empty-1' } } });
+          void turnEndGate.then(() => {
+            conn.send({ method: 'turn/completed', params: { threadId: 'thr-steer-empty', turn: { id: 'codex-empty-1', status: 'completed' } } });
+          });
+        } else if (msg.method === 'turn/steer') {
+          // Malformed response: only matching id, neither result nor error!
+          conn.send({ id: msg.id });
+        }
+      });
+
+      const adapter = new CodexAppServerAdapter({ spawnFn });
+      await adapter.openSession({
+        hostSessionId: 'h-steer-empty',
+        principal: makePrincipal(),
+        cwd: '/tmp/proj-a',
+        requestedIsolationMode: 'write-sandboxed',
+        permissionMode: 'ask',
+        systemPrompt: 'sys',
+        mcpServers: [],
+      });
+
+      const stream = adapter.startTurn('h-steer-empty', { turnId: 't-empty', prompt: 'hi' });
+      const evsPromise = (async () => {
+        const out: AgoraEvent[] = [];
+        for await (const ev of stream) out.push(ev);
+        return out;
+      })();
+
+      // Wait briefly until turn/start ack is processed
+      await new Promise((r) => setTimeout(r, 20));
+      expect(await adapter.steerTurn('h-steer-empty', 't-empty', 'missing-result-steer', { awaitDelivery: true })).toBe('unknown');
+      releaseTurnEnd();
+      const evs = await evsPromise;
+      expect(evs.at(-1)?.type).toBe('turn.completed');
+      await adapter.closeSession('h-steer-empty');
+    }
+
+    // 6) R1-P0-2: Response frame with contradictory result.turnId pointing to another turn -> resolves 'unknown' (NEVER 'accepted')
+    {
+      let releaseTurnEnd!: () => void;
+      const turnEndGate = new Promise<void>((r) => {
+        releaseTurnEnd = r;
+      });
+      const { spawnFn } = createFakeSpawn((conn, msg) => {
+        if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
+        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: 'thr-steer-wrong-turn' } } });
+        else if (msg.method === 'turn/start') {
+          conn.send({ id: msg.id, result: { turn: { id: 'codex-target-turn-1' } } });
+          void turnEndGate.then(() => {
+            conn.send({ method: 'turn/completed', params: { threadId: 'thr-steer-wrong-turn', turn: { id: 'codex-target-turn-1', status: 'completed' } } });
+          });
+        } else if (msg.method === 'turn/steer') {
+          conn.send({ id: msg.id, result: { turnId: 'codex-other-turn-999' } });
+        }
+      });
+
+      const adapter = new CodexAppServerAdapter({ spawnFn });
+      await adapter.openSession({
+        hostSessionId: 'h-steer-wrong-turn',
+        principal: makePrincipal(),
+        cwd: '/tmp/proj-a',
+        requestedIsolationMode: 'write-sandboxed',
+        permissionMode: 'ask',
+        systemPrompt: 'sys',
+        mcpServers: [],
+      });
+
+      const stream = adapter.startTurn('h-steer-wrong-turn', { turnId: 't-wrong', prompt: 'hi' });
+      const evsPromise = (async () => {
+        const out: AgoraEvent[] = [];
+        for await (const ev of stream) out.push(ev);
+        return out;
+      })();
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(await adapter.steerTurn('h-steer-wrong-turn', 't-wrong', 'wrong-turn-steer', { awaitDelivery: true })).toBe('unknown');
+      releaseTurnEnd();
+      const evs = await evsPromise;
+      expect(evs.at(-1)?.type).toBe('turn.completed');
+      await adapter.closeSession('h-steer-wrong-turn');
+    }
+
+    // 7-16) R1-P0-2 (R4 & R5 allowlist hardening): Malformed/unrecognized/contradictory success payloads & malformed JSON-RPC error:{} ->
+    // ALL resolve 'unknown' (NEVER 'accepted' and NEVER 'rejected'), while valid {} and allowlisted accepted payloads resolve 'accepted'!
+    for (const [label, steerResponse] of [
+      ['accepted-str-false', { result: { accepted: 'false' } }],
+      ['accepted-num-zero', { result: { accepted: 0 } }],
+      ['embedded-error', { result: { error: 'rejected' } }],
+      ['malformed-empty-rpc-error', { error: {} }],
+      ['success-false', { result: { success: false } }],
+      ['delivered-false', { result: { delivered: false } }],
+      ['nested-turn-wrong-thread', { result: { accepted: true, turn: { id: 'codex-nested-turn-wrong-thread-1', threadId: 'other' } } }],
+      ['nested-turn-failed-with-error', { result: { turn: { id: 'codex-nested-turn-failed-with-error-1', status: 'failed', error: { message: 'failed' } } } }],
+      ['nested-turn-completed', { result: { turn: { id: 'codex-nested-turn-completed-1', status: 'completed' } } }],
+      ['unrecognized-extra-field', { result: { accepted: true, unknownFlag: true } }],
+    ] as const) {
+      let releaseTurnEnd!: () => void;
+      const turnEndGate = new Promise<void>((r) => {
+        releaseTurnEnd = r;
+      });
+      const hostId = `h-steer-${label}`;
+      const turnId = `t-${label}`;
+      const { spawnFn } = createFakeSpawn((conn, msg) => {
+        if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
+        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: `thr-${label}` } } });
+        else if (msg.method === 'turn/start') {
+          conn.send({ id: msg.id, result: { turn: { id: `codex-${label}-1` } } });
+          void turnEndGate.then(() => {
+            conn.send({
+              method: 'turn/completed',
+              params: { threadId: `thr-${label}`, turn: { id: `codex-${label}-1`, status: 'completed' } },
+            });
+          });
+        } else if (msg.method === 'turn/steer') {
+          conn.send({ id: msg.id, ...steerResponse });
+        }
+      });
+
+      const adapter = new CodexAppServerAdapter({ spawnFn });
+      await adapter.openSession({
+        hostSessionId: hostId,
+        principal: makePrincipal(),
+        cwd: '/tmp/proj-a',
+        requestedIsolationMode: 'write-sandboxed',
+        permissionMode: 'ask',
+        systemPrompt: 'sys',
+        mcpServers: [],
+      });
+
+      const stream = adapter.startTurn(hostId, { turnId, prompt: 'hi' });
+      const evsPromise = (async () => {
+        const out: AgoraEvent[] = [];
+        for await (const ev of stream) out.push(ev);
+        return out;
+      })();
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(await adapter.steerTurn(hostId, turnId, `steer-${label}`, { awaitDelivery: true })).toBe('unknown');
+      releaseTurnEnd();
+      const evs = await evsPromise;
+      expect(evs.at(-1)?.type).toBe('turn.completed');
+      await adapter.closeSession(hostId);
+    }
+
+    // Positive allowlist checks: empty {} and fully valid allowlisted nested turn still resolve 'accepted'!
+    for (const [label, makeResp] of [
+      ['valid-empty', () => ({})],
+      [
+        'valid-nested-turn',
+        (thr: string, turn: string) => ({
+          accepted: true,
+          ok: true,
+          status: 'accepted',
+          rejected: false,
+          stale: false,
+          queued: false,
+          threadId: thr,
+          turnId: turn,
+          turn: { id: turn, threadId: thr, status: 'inProgress' },
+        }),
+      ],
+    ] as const) {
+      let releaseTurnEnd!: () => void;
+      const turnEndGate = new Promise<void>((r) => {
+        releaseTurnEnd = r;
+      });
+      const hostId = `h-steer-${label}`;
+      const turnId = `t-${label}`;
+      const thrId = `thr-${label}`;
+      const nativeTurnId = `codex-${label}-1`;
+      const { spawnFn } = createFakeSpawn((conn, msg) => {
+        if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
+        else if (msg.method === 'thread/start') conn.send({ id: msg.id, result: { thread: { id: thrId } } });
+        else if (msg.method === 'turn/start') {
+          conn.send({ id: msg.id, result: { turn: { id: nativeTurnId } } });
+          void turnEndGate.then(() => {
+            conn.send({
+              method: 'turn/completed',
+              params: { threadId: thrId, turn: { id: nativeTurnId, status: 'completed' } },
+            });
+          });
+        } else if (msg.method === 'turn/steer') {
+          conn.send({ id: msg.id, result: makeResp(thrId, nativeTurnId) });
+        }
+      });
+
+      const adapter = new CodexAppServerAdapter({ spawnFn });
+      await adapter.openSession({
+        hostSessionId: hostId,
+        principal: makePrincipal(),
+        cwd: '/tmp/proj-a',
+        requestedIsolationMode: 'write-sandboxed',
+        permissionMode: 'ask',
+        systemPrompt: 'sys',
+        mcpServers: [],
+      });
+
+      const stream = adapter.startTurn(hostId, { turnId, prompt: 'hi' });
+      const evsPromise = (async () => {
+        const out: AgoraEvent[] = [];
+        for await (const ev of stream) out.push(ev);
+        return out;
+      })();
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(await adapter.steerTurn(hostId, turnId, `steer-${label}`, { awaitDelivery: true })).toBe('accepted');
+      releaseTurnEnd();
+      const evs = await evsPromise;
+      expect(evs.at(-1)?.type).toBe('turn.completed');
+      await adapter.closeSession(hostId);
+    }
   });
 });
 

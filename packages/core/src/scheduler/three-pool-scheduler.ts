@@ -23,7 +23,7 @@ function inferWorkspaceId(hostSessionId: string, explicit?: string): string {
 /** Enforce independent role pools, worker reconciliation slots and both workspace and daemon resident limits. */
 export class ThreePoolScheduler {
   readonly workspaceId?: string;
-  private readonly limits: ConcurrencyConfig;
+  private limits: ConcurrencyConfig;
   private maxResidentProcesses: number;
   private readonly clock: Clock;
   private readonly activeByRole: Record<AgentRole, Set<string>> = {
@@ -79,11 +79,34 @@ export class ThreePoolScheduler {
     return this.globalParent ? Math.min(this.maxResidentProcesses, this.globalParent.maxResidentProcesses) : this.maxResidentProcesses;
   }
 
+  /** Returns this scheduler's own configured resident cap, independent of any attached global parent. */
+  getLocalMaxResidentProcesses(): number {
+    return this.maxResidentProcesses;
+  }
+
   /** Expands default global resident cap commutatively when workspaces register in any order without an explicit Daemon cap. */
   ensureGlobalResidentCapAtLeast(cap: number): void {
     if (cap > this.maxResidentProcesses) {
       this.maxResidentProcesses = cap;
+      this.emitCapacityReleased();
     }
+  }
+
+  /** Sets role concurrency caps deterministically (used by Daemon multi-workspace aggregation). */
+  setLimits(concurrency: ConcurrencyConfig): void {
+    const grew =
+      concurrency.chief > this.limits.chief ||
+      concurrency.pm > this.limits.pm ||
+      concurrency.worker > this.limits.worker;
+    this.limits = { ...concurrency };
+    if (grew) this.emitCapacityReleased();
+  }
+
+  /** Sets resident process cap deterministically (used by Daemon multi-workspace aggregation). */
+  setMaxResidentProcesses(cap: number): void {
+    const grew = cap > this.maxResidentProcesses;
+    this.maxResidentProcesses = cap;
+    if (grew) this.emitCapacityReleased();
   }
 
   getLimits(): ConcurrencyConfig {

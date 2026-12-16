@@ -86,6 +86,9 @@ export const AgentTemplateConfigSchema = ModelChoiceSchema.extend({
   fallbacks: z.array(ModelChoiceSchema.extend({ model: z.string().min(1) })).optional(),
 });
 export type AgentTemplateConfig = z.infer<typeof AgentTemplateConfigSchema>;
+export const InheritedWorkerTemplateSchema = z.object({}).strict();
+export const ProjectWorkerConfigSchema = z.union([AgentTemplateConfigSchema, InheritedWorkerTemplateSchema]);
+export type ProjectWorkerConfig = z.infer<typeof ProjectWorkerConfigSchema>;
 
 export const CollaborationSchema = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('direct') }).strict(),
@@ -107,7 +110,7 @@ export const ProjectConfigSchema = z.object({
   name: z.string().min(1).optional(),
   pm: AgentTemplateConfigSchema.optional(),
   worker: AgentTemplateConfigSchema.optional(),
-  workers: z.record(z.string(), AgentTemplateConfigSchema).optional(),
+  workers: z.record(z.string(), ProjectWorkerConfigSchema).optional(),
 });
 export type ProjectConfig = z.infer<typeof ProjectConfigSchema>;
 
