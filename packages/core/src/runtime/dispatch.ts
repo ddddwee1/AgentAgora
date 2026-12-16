@@ -23,6 +23,7 @@ import {
 } from '../waitgroup/waitgroup-engine.js';
 import { ParallelWorktrees } from '../worktree/parallel-worktrees.js';
 import { prepareRejectedMergeRework } from '../worktree/reacceptance.js';
+import { assertArtifactReviewerIndependent, checkArtifactReviewEligibility } from './waves.js';
 import { WorktreeManager } from '../worktree/worktree-manager.js';
 import type { AgentRuntimeBinding } from '../org/runtime.js';
 import { SessionRegistry, startExecution, type ActiveCoordinationExecution, type ActiveTaskExecution, type BoundSessionRecord, type SessionIsolationContext } from './sessions.js';
@@ -547,7 +548,10 @@ export class TurnDispatcher {
         );
       }
       const resolvedPrompt = typeof input.prompt === 'function'
-        ? input.prompt({ taskId, taskRevision: attempt.taskRevision, attemptId, turnId, answeredUserInputs: deliveredUserInputs })
+        ? input.prompt({
+            taskId, taskRevision: attempt.taskRevision, attemptId, turnId, answeredUserInputs: deliveredUserInputs,
+            resumedGroups: new Set(claimedResumeIntentIds.map(id => store.getResumeIntent(id)!.waitGroupId)),
+          })
         : input.prompt + formatHumanAnswersSuffix(deliveredUserInputs);
 
       const bound = await sessions.ensureSessionOpenWithReservedSlot(principal, binding, provider,
@@ -883,6 +887,7 @@ export class TurnDispatcher {
   async dispatchCoordinationTurn(
     agentId: string,
     input: {
+      readonly peerArtifactId?: string;
       readonly waveId?: string;
       readonly prompt: string;
       readonly scope?: string;
@@ -895,8 +900,28 @@ export class TurnDispatcher {
     const { store, scheduler, budgetTracker, clock } = this.host;
     this.hooks.ensureReady();
     const principal = store.getPrincipal(agentId);
-    if (!principal || !principal.active || principal.role === 'worker')
-      deny(`Agent "${agentId}" is not an active Chief or PM coordinator`);
+    if (!principal?.active) deny(`Agent "${agentId}" is not active`);
+    // A Worker can use a coordination turn only for a single pending artifact
+    // assigned by its project PM. Authority never comes from prompt text.
+    const peerId = input.peerArtifactId;
+    const assertPeer = () => {
+      if (principal.role !== 'worker') {
+        if (peerId) deny('Only Worker reviews use peerArtifactId');
+        return;
+      }
+      const art = peerId && store.getArtifact(peerId);
+      const task = art && store.getTask(art.taskId);
+      if (!art || !task || task.acceptor !== agentId || task.projectId !== principal.projectId ||
+          task.waveId !== input.waveId || (principal.ownerWaveId && principal.ownerWaveId !== task.waveId) ||
+          task.projectEpoch !== (principal.projectEpoch ?? 1) || store.getPrincipal(task.assignee)?.role !== 'worker' ||
+          input.scopes || input.scope !== 'project:' + task.projectId) {
+        deny('Worker review requires an assigned artifact in this project and wave');
+      }
+      const eligible = checkArtifactReviewEligibility(store, art, task);
+      if (!eligible.eligible) throw eligible.error;
+      assertArtifactReviewerIndependent(store, art, task, agentId, eligible.producingAttempt);
+    };
+    assertPeer();
     if (principal.projectId) {
       const blockedProject = this.hooks.isProjectPausedOrArchived(principal.projectId);
       if (blockedProject) conflict('PROJECT_PAUSED',
@@ -913,7 +938,9 @@ export class TurnDispatcher {
     }
 
     const hostSessionId = `${this.host.workspaceId}:${principal.agentId}`;
-    const { leaseId, ownerToken, abandon, unpin } = await this.reserve(hostSessionId, principal.role);
+    const peerWave = peerId ? required(store.getWave(input.waveId!), 'Wave', input.waveId!) : null;
+    const { leaseId, ownerToken, abandon, unpin } = await this.reserve(hostSessionId, principal.role,
+      peerWave ? { waveId: peerWave.waveId, maxParallelBranches: peerWave.budget.maxParallelBranches, targetDir: null } : undefined);
     let releaseResidentReservation: (() => void) | null = unpin;
     const turnId = `turn-${randomUUID().slice(0, 8)}`;
 
@@ -934,6 +961,7 @@ export class TurnDispatcher {
       const committed = store.transaction(() => {
         const freshPrincipal = store.getPrincipal(agentId);
         if (!freshPrincipal?.active) deny(`Agent "${agentId}" is no longer active`);
+        assertPeer();
         if (freshPrincipal.generation !== principal.generation) {
           throw new StaleGenerationError(agentId, principal.generation, freshPrincipal.generation);
         }
@@ -982,19 +1010,20 @@ export class TurnDispatcher {
     const releaseCoordSlot = () => {
       if (coordSlotReleased) return;
       coordSlotReleased = true;
-      try { scheduler.releaseSlot(principal.role, leaseId); } catch { /* best-effort */ }
+      try { scheduler.releaseSlot(principal.role, leaseId, peerWave?.waveId); } catch { /* best-effort */ }
     };
 
     try {
       activeCoord = {
         ...startExecution(agentId, hostSessionId, turnId, ownerToken, provider, input.signal),
+        peerArtifactId: peerId,
         waveId: input.waveId,
         principalGeneration: principal.generation,
         scopes: allowedCoordScopes,
       };
       sessions.activeCoordinationExecutions.set(turnId, activeCoord);
       const resolvedPrompt = `${input.prompt}${formatHumanAnswersSuffix(undeliveredCoordAnswers)}`;
-      const isReview = input.prompt.startsWith('[COORD:REVIEW_ARTIFACT]');
+      const isReview = !!peerId || input.prompt.startsWith('[COORD:REVIEW_ARTIFACT]');
       const isOrgAllocate = input.prompt.startsWith('[COORD:ORG_ALLOCATE]');
       const isOrgOffboard = input.prompt.startsWith('[COORD:ORG_OFFBOARD]');
       const isReadOnlyWave = Boolean(input.waveId && store.getSetting('readOnly.wave:' + input.waveId));
@@ -1002,7 +1031,7 @@ export class TurnDispatcher {
       const scopeTag = 'scopes:' + [...allowedCoordScopes].sort().join(',');
       let isolationContext: SessionIsolationContext;
       if (isReview) {
-        const artifactIds = [...new Set([...input.prompt.matchAll(/\bartifactId=([^\s|]+)/g)].map((m) => m[1]!))].sort();
+        const artifactIds = peerId ? [peerId] : [...new Set([...input.prompt.matchAll(/\bartifactId=([^\s|]+)/g)].map((m) => m[1]!))].sort();
         isolationContext = {
           profile: 'review',
           scopeId: (artifactIds.length > 0 ? 'artifact:' + artifactIds.join(',') : 'turn:' + turnId) + '|' + scopeTag,
@@ -1046,6 +1075,7 @@ export class TurnDispatcher {
       }
 
       const extraCoordInbox = store.transaction(() => {
+        assertPeer();
         const latestPrincipal = store.getPrincipal(principal.agentId);
         if (!latestPrincipal?.active) {
           deny(`Agent "${principal.agentId}" became inactive before coordination dispatch`);

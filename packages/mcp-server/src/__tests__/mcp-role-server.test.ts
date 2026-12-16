@@ -105,6 +105,18 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
       commandId: 'cmd-b1',
     }) as { item: { revision: number } };
     expect(write1.item.revision).toBe(1);
+    expect(write1.item).not.toHaveProperty('content');
+    const read = (itemId?: string) => router.callTool(w1Tok, 'agora_board', {
+      action: 'read', scopeId: 'project:p1', itemId,
+    }) as { items: unknown[] };
+    router.callTool(w1Tok, 'agora_board', { action: 'write', itemId: 'other', content: { old: 'x'.repeat(20000) } });
+    expect(read().items).toHaveLength(2);
+    expect(JSON.stringify(read()).length).toBeLessThan(500);
+    expect(read('item-1').items).toMatchObject([{ content: { note: 'v1' } }]);
+    expect(read('unknown').items).toEqual([]);
+    expect(() => router.callTool(w1Tok, 'agora_board', {
+      action: 'read', scopeId: 'project:p2', itemId: 'item-1',
+    })).toThrow(PolicyForbiddenError);
 
     expect(() =>
       router.callTool(w1Tok, 'agora_board', {

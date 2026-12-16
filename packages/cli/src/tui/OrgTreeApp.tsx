@@ -166,6 +166,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     '退出 TUI 即断开。按 R 确认，Esc 返回。',
   ] : task ? [
     task.title, '执行人  ' + task.assignee + ' · ' + taskLabels[task.status],
+    ...(task.reviewHold ? [task.reviewHold] : []),
     ...(task.readOnly ? ['只读任务'] : []),
     ...(task.worktree ? [task.worktree.id + ' · ' + {
       preparing: '准备依赖', writing: '独立副本', approved: '待合并', verifying: '验证合并版本',

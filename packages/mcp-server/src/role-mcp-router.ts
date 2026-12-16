@@ -2,11 +2,11 @@ import { randomUUID } from 'node:crypto';
 import type { AgentPrincipal, EngineKind, KnowledgeKind, WaitGroupQuorum } from '@agora/protocol';
 import { formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, consult, workerSelections, requireModel, teamInstructions, formatPmDmScope, PolicyForbiddenError, RevisionConflictError,
+  type AgoraOrchestrator, acceptedDependencyResults, consult, workerSelections, requireModel, teamInstructions, formatPmDmScope, PolicyForbiddenError, RevisionConflictError,
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
 
-import { ROLE_TOOL_CATALOG, type McpToolDescriptor } from './catalog.js';
+import { ROLE_TOOL_CATALOG, workerHandoff, type McpToolDescriptor } from './catalog.js';
 export type { McpToolDescriptor } from './catalog.js';
 
 export class RoleScopedMcpRouter {
@@ -19,7 +19,17 @@ export class RoleScopedMcpRouter {
 
   listToolsForToken(token: string): McpToolDescriptor[] {
     const principal = this.authenticate(token);
-    return ROLE_TOOL_CATALOG.filter((tool) => tool.allowedRoles.includes(principal.role));
+    const tools = ROLE_TOOL_CATALOG.filter((tool) => tool.allowedRoles.includes(principal.role));
+    if (principal.role !== 'worker') return tools;
+    const org = this.orchestrator;
+    if (org.activePeerArtifact(principal.agentId)) return [workerHandoff('peer')];
+    const active = org.getActiveExecutionContextForAgent(principal.agentId);
+    if (active && org.store.getSetting('consult:' + active.taskId)) {
+      return [...tools.filter(t => t.name === 'agora_context'), workerHandoff('consult')];
+    }
+    const readOnly = active && org.store.getTask(active.taskId)?.readOnly;
+    return tools.filter(t => !readOnly || t.name !== 'agora_commit')
+      .map(t => t.name === 'agora_handoff' ? workerHandoff('task') : t);
   }
 
   callTool(token: string, toolName: string, args: Record<string, unknown> = {}): unknown {
@@ -49,10 +59,14 @@ export class RoleScopedMcpRouter {
     });
     const fallback = toolName === 'agora_dependency' ? 'list' : toolName === 'agora_board' ? 'read' : '';
     const action = String(args.action ?? fallback);
+    const peer = org.activePeerArtifact(principal.agentId);
+    if (peer && (toolName !== 'agora_handoff' || action !== 'review_artifact' || args.artifactId !== peer)) {
+      throw new PolicyForbiddenError('独立验收轮只能对本轮指定的交付物作出决定');
+    }
     const frozen = store.getSetting<string[]>('org.frozen');
     const execution = org.getActiveExecutionContextForAgent(principal.agentId);
     const activeConsultTaskId = execution && store.getSetting('consult:' + execution.taskId) ? execution.taskId : null;
-    const idleConsultTasks = !execution && principal.role === 'worker' && principal.projectId
+    const idleConsultTasks = !execution && !peer && principal.role === 'worker' && principal.projectId
       ? (() => {
           const assigned = store.listTasks({ projectId: principal.projectId })
             .filter(t => t.projectEpoch === (principal.projectEpoch ?? 1) && t.assignee === principal.agentId);
@@ -97,6 +111,14 @@ export class RoleScopedMcpRouter {
 
       case 'agora_context': {
         const activeExecution = org.getActiveExecutionContextForAgent(principal.agentId);
+        if (args.evidenceRef !== undefined) {
+          const task = activeExecution && store.getTask(activeExecution.taskId);
+          const ref = text('evidenceRef');
+          const result = !activeConsultTaskId && task?.assignee === principal.agentId && ref
+            ? acceptedDependencyResults(store, task, undefined, ref)[0] : null;
+          if (!result) throw new PolicyForbiddenError('只能读取当前任务已采纳且仍有效的项目内交付物');
+          return result;
+        }
         const chief = principal.role === 'chief';
         const mapTask = ({ taskId, waveId, projectId, status, revision, title, assignee, acceptor }: ReturnType<typeof store.listTasks>[number]) => ({
           taskId, waveId, projectId, ...(chief ? {} : { title, assignee, acceptor }), status, revision,
@@ -109,7 +131,8 @@ export class RoleScopedMcpRouter {
         } else if (idleConsultTasks) {
           tasks = idleConsultTasks.map(mapTask);
         } else {
-          tasks = store.listTasks(chief ? undefined : { projectId: principal.projectId! })
+          const waveId = args.allWaves === true ? undefined : org.memberWave(principal.agentId);
+          tasks = store.listTasks({ waveId, ...(chief ? {} : { projectId: principal.projectId! }) })
             .filter(t => chief || t.projectEpoch === (principal.projectEpoch ?? 1))
             .map(mapTask);
         }
@@ -129,7 +152,7 @@ export class RoleScopedMcpRouter {
         const scopeId = String(args.scopeId ?? '');
         const audit = args.audit === true;
         policyGate.assertCanReadChannel(principal, scopeId, { audit });
-        const limit = typeof args.limit === 'number' ? args.limit : 100;
+        const limit = typeof args.limit === 'number' ? args.limit : 20;
         return { scopeId, messages: store.listChannelMessages(scopeId, limit, principal.role === 'chief' && audit ? 0 : policyGate.channelStart(scopeId)) };
       }
 
@@ -175,7 +198,10 @@ export class RoleScopedMcpRouter {
         const scopeId = String(args.scopeId ?? (principal.projectId ? `project:${principal.projectId}` : 'council'));
         if (action === 'read') {
           policyGate.assertCanAccessBoard(principal, scopeId, 'read');
-          return { scopeId, items: store.listBoardItems(scopeId) };
+          const itemId = text('itemId');
+          if (!itemId) return { scopeId, indexOnly: true, items: store.listBoardIndex(scopeId) };
+          const item = store.getBoardItem(scopeId, itemId);
+          return { scopeId, items: item ? [item] : [] };
         }
         policyGate.assertCanAccessBoard(principal, scopeId, 'write');
         const itemId = String(args.itemId ?? '');
@@ -199,7 +225,8 @@ export class RoleScopedMcpRouter {
             return writeRes.record;
           },
         });
-        return { replayed, item: result };
+        const { content: _content, ...item } = result;
+        return { replayed, item };
       }
 
       case 'agora_handoff': {
@@ -253,7 +280,21 @@ export class RoleScopedMcpRouter {
             handler: () => {
               const waveId = org.delegationWave(principal, args.waveId);
               org.budgetTracker.assertCanSpawnNewWork(waveId);
-              const requestedAcceptor = text('acceptor');
+              const reviewerId = text('reviewerWorkerId');
+              const peerId = reviewerId && (reviewerId.includes('/') ? reviewerId : projectId + '/' + reviewerId);
+              if (peerId && (principal.role !== 'pm' || targetPrincipal.role !== 'worker' ||
+                  (text('acceptor') && text('acceptor') !== peerId))) {
+                throw new PolicyForbiddenError('直接互审需要 PM 指定同项目作者和唯一验收人');
+              }
+              const requestedAcceptor = peerId ?? text('acceptor');
+              if (requestedAcceptor) {
+                const reviewer = store.getPrincipal(requestedAcceptor);
+                if (!reviewer?.active || (peerId && reviewer.role !== 'worker') ||
+                    (reviewer.role !== 'chief' && reviewer.projectId !== projectId) ||
+                    (reviewer.ownerWaveId && reviewer.ownerWaveId !== waveId)) {
+                  throw new PolicyForbiddenError('验收人必须在当前项目和目标内可用');
+                }
+              }
               const targetDir = text('targetDir') ?? null;
               const acceptor = targetPrincipal.role === 'pm'
                 ? policyGate.validatePmTask(targetPrincipal, {
@@ -295,7 +336,7 @@ export class RoleScopedMcpRouter {
           const activeCtx = org.getActiveExecutionContextForAgent(principal.agentId);
           const taskId = text('taskId') || activeCtx?.taskId || '';
           const attemptId = text('attemptId') || activeCtx?.attemptId || '';
-          return org.submitArtifact(principal, commandId, {
+          const submitted = org.submitArtifact(principal, commandId, {
             taskId,
             attemptId,
             kind: (args.kind as 'git_commit' | 'diff' | 'file_snapshot' | 'contract' | 'report') ?? 'report',
@@ -303,14 +344,24 @@ export class RoleScopedMcpRouter {
             evidence: text('evidence'),
             checksPassed: typeof args.checksPassed === 'boolean' ? args.checksPassed : null,
           });
+          const { evidence, ...artifact } = submitted.artifact;
+          return { replayed: submitted.replayed, artifact, evidenceChars: evidence?.length ?? 0 };
         }
 
         if (action === 'review_artifact') {
-          return org.reviewArtifact(principal, commandId, {
+          if (args.verdict !== 'accepted' && args.verdict !== 'rejected') {
+            throw new PolicyForbiddenError('验收需要明确指定 accepted 或 rejected');
+          }
+          if (principal.role === 'worker' && !peer) {
+            throw new PolicyForbiddenError('Worker 只能在独立验收轮作出决定');
+          }
+          const reviewed = org.reviewArtifact(principal, commandId, {
             artifactId: String(args.artifactId),
             verdict: args.verdict === 'accepted' ? 'accepted' : 'rejected',
             ...optional('note'),
           });
+          const { evidence: _evidence, verdictNote: _note, ...artifact } = reviewed.artifact;
+          return { ...reviewed, artifact };
         }
 
         if (action === 'launch_preset') {

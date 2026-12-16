@@ -269,7 +269,9 @@ export class WaveBudgetTracker {
     const taskIds = new Set(tasks.map((t) => t.taskId));
     const activeDurationMs = this.getEffectiveActiveDurationMs(waveId);
     const budgetExhausted = this.checkBudget(waveId).exhausted;
+    const mergeCheckIds = this.store.listMergeCheckTaskIds(waveId);
     const pendingMergeReacceptanceEntries = tasks.flatMap((t) => {
+      if (!mergeCheckIds.has(t.taskId)) return [];
       const pending = findPendingMergeReacceptanceForTask(this.store, t);
       if (!pending) return [];
       const refs =
@@ -318,13 +320,8 @@ export class WaveBudgetTracker {
     const hasNeedsReconcileTask = tasks.some((t) => t.status === 'needs_reconciliation');
 
     // Check for any in-flight executions (active Attempts, unsettled ExecutionIntents, live worktree ops, or active coordination turns)
-    const hasInFlightAttempt = this.store
-      .listAttempts()
-      .some((a) => taskIds.has(a.taskId) && (a.status === 'running' || a.status === 'cancelling'));
-    const hasInFlightIntent = this.store
-      .listExecutionIntents()
-      .some((i) => taskIds.has(i.taskId) && (i.status === 'pending_dispatch' || i.status === 'dispatched'));
-    const hasLiveExec = Boolean(hasInFlightAttempt || hasInFlightIntent || hasActiveWorktreeOp || this.hasLiveWaveExecution?.(waveId));
+    const hasLiveExec = Boolean(this.store.hasLiveWaveExecution(waveId) ||
+      hasActiveWorktreeOp || this.hasLiveWaveExecution?.(waveId));
     const nonTerminalTasks = tasks.filter((t) => !TERMINAL_TASK_STATUSES.has(t.status));
 
     // When unclosed merge reacceptance obligations cannot make autonomous progress (e.g. Wave budget exhausted with no live exec,

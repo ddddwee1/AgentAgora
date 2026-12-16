@@ -19,18 +19,32 @@ function tool(name: string, description: string, required: string[] = [], fields
   return { name, description, allowedRoles, inputSchema };
 }
 
+// Keep narrow sessions discoverable without advertising actions they cannot use.
+export function workerHandoff(profile: 'consult' | 'peer' | 'task'): McpToolDescriptor {
+  const submit = {
+    taskId: 'string', attemptId: 'string', kind: 'string', versionRef: 'string',
+    evidence: { type: 'string', maxLength: 8000 }, checksPassed: 'boolean',
+  };
+  const review = { artifactId: 'string', verdict: choices('accepted', 'rejected'), note: 'string' };
+  if (profile === 'peer') return tool('agora_handoff', 'Decide only the assigned version. Explain blockers in note.',
+    ['action', 'artifactId', 'verdict'], { action: choices('review_artifact'), commandId: 'string', ...review }, ['worker']);
+  return tool('agora_handoff', 'Submit your fixed version with concise evidence. Current task and attempt are inferred.',
+    ['action', 'versionRef'], { action: choices('submit_artifact'), commandId: 'string', ...submit }, ['worker']);
+}
+
 export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
   tool('agora_roster',
     'List active agents visible to your role and project scope.'),
   tool('agora_context',
-    'Read host-bound execution context (active taskId, attemptId, turnId, and role-scoped tasks).'),
+    'Visible tasks in this wave. Use allWaves for history or evidenceRef for one adopted result.',
+    [], { allWaves: 'boolean', evidenceRef: 'string' }),
   tool('agora_read_channel',
     'Read messages from an authorized scoped channel (root, council, pm-dm, or project:<id>).',
     ['scopeId'], {
       scopeId: 'string', audit: 'boolean', limit: 'number',
     }),
   tool('agora_board',
-    'Read/write authorized task board items or publish cross-project contracts to council.',
+    'Read by itemId for one full item. Omit it for an index. Write by revision or publish contracts.',
     ['action'], {
       action: choices('read', 'write', 'list_contracts', 'publish_contract'), scopeId: 'string',
       itemId: 'string', content: 'object', expectedRevision: 'number', contractId: 'string',
@@ -42,7 +56,7 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       scopeId: 'string', toAgentId: 'string', body: 'string',
     }),
   tool('agora_handoff',
-    'For independent review use consult (Chief only): projectId, title, optional council itemId, reviewerWorkerId and workerModels. Returns the actual reviewer model. No PM relay. For implementation delegate to a PM, optionally requesting Workers.',
+    'Chief: consult a read-only reviewer or delegate to PM. PM: delegate to a Worker with optional reviewerWorkerId for direct independent acceptance. launch_preset review creates a separate report.',
     ['action'], {
       itemId: 'string', action: choices('consult', 'delegate', 'submit_artifact', 'review_artifact', 'launch_preset'),
       commandId: 'string', waveId: 'string', projectId: 'string', title: 'string', assignee: 'string',

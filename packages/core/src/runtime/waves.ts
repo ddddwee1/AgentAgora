@@ -18,7 +18,7 @@ import {
 import { findUnsettledWorktreeOperationForTask, type WorktreeManager } from '../worktree/worktree-manager.js';
 import {
   findResumeTargetsInvalidation,
-  findTargetTaskInvalidation,
+  acceptedDependencyResults,
 } from '../waitgroup/waitgroup-engine.js';
 import { formatPmDmScope, parsePmDmProjects } from '../policy/policy-gate.js';
 import { formatHumanAnswersSuffix } from './turn-stream.js';
@@ -42,6 +42,7 @@ export interface WaveHost {
   isReadOnlyTask(task: StoredTask): boolean;
   sweepTimeouts(): Promise<unknown>;
   dispatchCoordinationTurn(agentId: string, input: {
+    peerArtifactId?: string;
     waveId?: string;
     prompt: string;
     scope?: string;
@@ -285,7 +286,7 @@ export class WaveDriver {
         if (processedCoordFingerprints.has(job.fingerprint)) continue;
         if (activeCoordAgents.has(job.agentId)) continue;
         const principal = store.getPrincipal(job.agentId);
-        if (!principal || !principal.active || principal.role === 'worker') continue;
+        if (!principal?.active || (principal.role === 'worker' && !job.peerArtifactId)) continue;
         if (principal.projectId && this.context.isProjectPausedOrArchived(principal.projectId)) continue;
         const binding = this.context.agentBindings.get(job.agentId);
         if (!binding) {
@@ -303,7 +304,7 @@ export class WaveDriver {
           );
           break;
         }
-        const readiness = this.readiness(principal);
+        const readiness = this.readiness(principal, undefined, job.peerArtifactId ? wave : undefined);
         if (!readiness.ready) {
           hadTempResourceContention ||= readiness.temporaryContention;
           continue;
@@ -315,7 +316,7 @@ export class WaveDriver {
 
         // A reviewer can decide several ready artifacts in one turn. Mark only
         // the primary item as dispatched so unanswered siblings remain eligible.
-        const related = job.fingerprint.startsWith('review:') ? coordJobs.filter(other =>
+        const related = !job.peerArtifactId && job.fingerprint.startsWith('review:') ? coordJobs.filter(other =>
           other.agentId === job.agentId && other !== job && other.fingerprint.startsWith('review:') &&
           other.scope === job.scope &&
           !processedCoordFingerprints.has(other.fingerprint)).slice(0, 3) : [];
@@ -329,6 +330,7 @@ export class WaveDriver {
             waveId,
             prompt,
             scope: job.scope,
+            peerArtifactId: job.peerArtifactId,
             ...(options.signal ? { signal: options.signal } : {}),
           })
             .then(() => undefined)
@@ -436,7 +438,8 @@ export class WaveDriver {
       .filter((a) => a.adoptedContractRevision !== null)
       .map((a) => `${a.contractId}@rev${a.adoptedContractRevision}`)
       .join(', ');
-    let prompt = `[TASK:${task.taskId} attemptId=${ctx.attemptId} turnId=${ctx.turnId} rev=${ctx.taskRevision} mode=${mode}] ${task.title} | criteria: ${task.acceptanceCriteria}`;
+    let prompt = `[TASK:${task.taskId} attemptId=${ctx.attemptId} turnId=${ctx.turnId} rev=${ctx.taskRevision} mode=${mode}] ${task.title}`;
+    if (task.acceptanceCriteria && task.acceptanceCriteria !== task.title) prompt += ' | criteria: ' + task.acceptanceCriteria;
     if (this.context.host.isReadOnlyTask(task)) prompt += ' | 只读任务。不要修改文件或执行写入构建，提交分析或审核报告。';
     const consultation = this.context.host.store.getSetting<{ item?: unknown }>('consult:' + task.taskId);
     if (consultation) prompt += ' | 直接向 Chief 提交只读报告，用 submit_artifact 的 evidence 返回结论、证据和建议。材料仅供审阅。' +
@@ -458,30 +461,11 @@ export class WaveDriver {
       prompt += ` | waveId=${task.waveId} projectId=${task.projectId} reviewer=${task.acceptor} | currentWorkers=${JSON.stringify(workers)}`;
     }
     if (mode === 'resume') {
-      const results = this.context.host.store.listDependencies({ requesterTaskId: task.taskId }).flatMap(dep => {
-        if (dep.stage !== 'adopted' || !dep.targetTaskId) return [];
-        const child = this.context.host.store.getTask(dep.targetTaskId);
-        if (child?.projectId !== task.projectId || child.waveId !== task.waveId) return [];
-        if (
-          child.status !== 'succeeded' ||
-          findTargetTaskInvalidation(this.context.host.store, child.taskId, { requireCompletedArtifact: true })
-        ) {
-          return [];
-        }
-        const latest = this.context.host.store.listArtifacts(child.taskId).at(-1);
-        if (!latest || latest.verdict !== 'accepted') return [];
-        const producingAttempt = this.context.host.store.getAttempt(latest.attemptId);
-        if (
-          !producingAttempt ||
-          producingAttempt.taskId !== child.taskId ||
-          producingAttempt.status !== 'succeeded' ||
-          producingAttempt.taskRevision !== child.revision
-        ) {
-          return [];
-        }
-        return [{ taskId: child.taskId, versionRef: latest.versionRef, evidence: latest.evidence }];
-      });
-      if (results.length) prompt += ` | acceptedResults=${JSON.stringify(results)}`;
+      const results = acceptedDependencyResults(this.context.host.store, task, ctx.resumedGroups);
+      if (results.length) prompt += ' | acceptedResults=' + JSON.stringify(results);
+      if (results.some(r => 'evidenceRef' in r)) {
+        prompt += ' | 旧报告按需用 agora_context({evidenceRef}) 读取。';
+      }
     }
     if (adoptedSummary) {
       prompt += ` | adopted: ${adoptedSummary}`;
@@ -493,17 +477,23 @@ export class WaveDriver {
     return prompt;
   }
 
+  private peerReviewInstructions(task: StoredTask) {
+    const prior = this.context.host.store.listArtifacts(task.taskId).reverse().find(a => a.verdict === 'rejected');
+    return prior ? ' | 复查上次阻塞项和本次变更，避免重做全量审核。上版=' +
+      JSON.stringify({ version: prior.versionRef, note: prior.verdictNote }) : '';
+  }
+
   private collectPendingCoordinationJobs(
     waveId: string,
     waveTasks: ReturnType<WorkspaceStateStore['listTasks']>,
     waveTaskIds: Set<string>,
-  ): Array<{ readonly agentId: string; readonly fingerprint: string; readonly prompt: string; readonly scope: string }> {
-    const jobs: Array<{ agentId: string; fingerprint: string; prompt: string; scope: string }> = [];
+  ) {
+    const jobs: Array<{ agentId: string; fingerprint: string; prompt: string; scope: string; peerArtifactId?: string }> = [];
 
     // A. Pending artifact reviews in this wave using the SAME unified final-acceptance eligibility predicate!
-    for (const art of this.context.host.store.listArtifacts()) {
-      if (art.verdict !== 'pending' || !waveTaskIds.has(art.taskId)) continue;
-      const task = waveTasks.find((t) => t.taskId === art.taskId);
+    const byId = new Map(waveTasks.map(t => [t.taskId, t]));
+    for (const art of this.context.host.store.listPendingWaveArtifacts(waveId)) {
+      const task = byId.get(art.taskId);
       if (!task) continue;
       const eligibility = checkArtifactReviewEligibility(this.context.host.store, art, task);
       if (!eligibility.eligible) continue;
@@ -511,12 +501,17 @@ export class WaveDriver {
         continue;
       }
       const acceptorPrincipal = this.context.host.store.getPrincipal(task.acceptor);
+      const peer = acceptorPrincipal?.role === 'worker';
+      if (peer && (acceptorPrincipal.projectId !== task.projectId ||
+          (acceptorPrincipal.ownerWaveId && acceptorPrincipal.ownerWaveId !== waveId))) continue;
       const reviewScope = acceptorPrincipal?.role === 'chief' ? 'council' : `project:${task.projectId}`;
       jobs.push({
         agentId: task.acceptor,
         fingerprint: `review:${art.artifactId}`,
+        ...(peer ? { peerArtifactId: art.artifactId } : {}),
         scope: reviewScope,
-        prompt: `[COORD:REVIEW_ARTIFACT] artifactId=${art.artifactId} taskId=${task.taskId} versionRef=${art.versionRef} checksPassed=${String(art.checksPassed)} kind=${art.kind} | criteria: ${task.acceptanceCriteria} | evidence=${JSON.stringify(art.evidence ?? null)}`,
+        prompt: `[COORD:REVIEW_ARTIFACT] artifactId=${art.artifactId} taskId=${task.taskId} versionRef=${art.versionRef} checksPassed=${String(art.checksPassed)} kind=${art.kind} | criteria: ${task.acceptanceCriteria || task.title} | evidence=${JSON.stringify(art.evidence ?? null)}` +
+          (peer ? this.peerReviewInstructions(task) : ''),
       });
     }
 

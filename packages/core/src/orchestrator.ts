@@ -1116,6 +1116,13 @@ export class AgoraOrchestrator {
   }
 
   /** Returns host-bound active execution context (taskId, attemptId, turnId) for an agent (used by MCP tools). */
+  activePeerArtifact(agentId: string): string | undefined {
+    for (const turn of this.sessions.activeCoordinationExecutions.values()) {
+      if (turn.agentId === agentId) return turn.peerArtifactId;
+    }
+    return undefined;
+  }
+
   getActiveExecutionContextForAgent(agentId: string): {
     readonly attemptId: string;
     readonly taskId: string;
@@ -1334,6 +1341,14 @@ export class AgoraOrchestrator {
       assertArtifactReviewerIndependent(this.store, art, task, verified.agentId, producingAttempt);
       if (task.acceptor !== verified.agentId)
         deny(`Agent "${verified.agentId}" is not the designated acceptor "${task.acceptor}" for task "${task.taskId}"`);
+      if (verified.role === 'worker') {
+        if (verified.projectId !== task.projectId || this.activePeerArtifact(verified.agentId) !== art.artifactId)
+          deny('A Worker can decide only its currently assigned independent review');
+        if (input.verdict === 'accepted' && art.checksPassed === false)
+          invalid('CHECKS_FAILED', 'Failed checks require a correction');
+        if (input.verdict === 'rejected' && !input.note?.trim())
+          invalid('REVIEW_NOTE_REQUIRED', 'Specify the blocking findings for the author');
+      }
 
       // Unified final-acceptance eligibility gate (shared with collectPendingCoordinationJobs, re-checked atomically here!)
       const eligibility = checkArtifactReviewEligibility(this.store, art, task, input.verdict);
@@ -1374,6 +1389,20 @@ export class AgoraOrchestrator {
       if (updated.verdict === 'accepted') {
         activatePlanApprovalGate(this.store, this.approvalHub, nextTask, updated, eligibility.producingAttempt);
         this.waitGroupEngine.onTargetTaskSucceeded(task.taskId);
+      } else {
+        const previous = this.store.listArtifacts(task.taskId).filter(a => a.verdict === 'rejected').at(-2);
+        // An unchanged submission cannot benefit from another automatic round.
+        // This is per deliverable, not a limit on iterations with new evidence.
+        if (previous && previous.versionRef === updated.versionRef && previous.kind === updated.kind &&
+            previous.checksPassed === updated.checksPassed && previous.evidence === updated.evidence) {
+          this.waitGroupEngine.pauseTask(actorKey, 'stalled:' + updated.artifactId, task.taskId);
+          const reason = '同一版本、证据和检查结果再次被退回。请补充修改方向后恢复任务。';
+          this.store.setSetting('reviewHold:' + task.taskId, reason);
+          this.store.appendEvent('review.stalled', {
+            taskId: task.taskId, waveId: task.waveId, artifactId: updated.artifactId, reason,
+          });
+          return { artifact: updated, taskStatus: 'paused' };
+        }
       }
       return { artifact: updated, taskStatus: nextTask.status };
     });

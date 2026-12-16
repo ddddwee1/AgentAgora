@@ -49,6 +49,9 @@ export class WorkspaceStateStore extends SqlStore {
         .sort((a, b) => a.workspaceSeq - b.workspaceSeq)
         .slice(-200);
 
+      const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
+        WHERE workspace_id = ? AND (key GLOB 'autoTree:*' OR key GLOB 'reviewHold:*')`).all(this.workspaceId)
+        .map(row => [String(row.key), JSON.parse(String(row.value)) as AutomaticTree | string]));
       return {
         workspaceId: this.workspaceId,
         daemonEpoch: this.daemonEpoch,
@@ -57,8 +60,10 @@ export class WorkspaceStateStore extends SqlStore {
         scheduler,
         waves: this.listWaves().map(({ activeIntervalStartedAt: _a, cancelledByUser: _c, ...w }) => w),
         tasks: this.listTasks().map(({ prePauseStatus: _p, pausedAt: _pa, targetDir: _td, ...task }): Task => {
-          const data = this.getSetting<AutomaticTree>('autoTree:' + task.taskId);
-          if (!data) return task;
+          const data = meta.get('autoTree:' + task.taskId);
+          const hold = task.status === 'paused' && meta.get('reviewHold:' + task.taskId);
+          if (typeof hold === 'string') task.reviewHold = hold;
+          if (!data || typeof data === 'string') return task;
           return { ...task, worktree: { id: data.id, issue: data.issue,
             phase: data.approved ? 'approved' : data.verify ? 'verifying' : data.prepared ? 'writing' : 'preparing' } };
         }),

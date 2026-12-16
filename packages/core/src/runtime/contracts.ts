@@ -24,6 +24,7 @@ export interface DispatchPromptContext {
   readonly attemptId: string;
   readonly turnId: string;
   readonly answeredUserInputs: readonly UserInputRecord[];
+  readonly resumedGroups?: ReadonlySet<string>;
 }
 
 // A PM keeps its identity and MCP tools while doing project work. Coordination

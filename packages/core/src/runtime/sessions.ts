@@ -14,8 +14,8 @@ import type { AgentRuntimeBinding } from '../org/runtime.js';
 
 function roleInstructions(principal: AgentPrincipal, custom?: string): string {
   const base = (custom ?? `Role: ${principal.role} (${principal.agentId})`) +
-    '\n仅操作已授权的项目。保留用户改动。遇到环境限制（例如 listen EPERM）时，记录被挡住的具体检查，继续其他可执行的检查并如实交付，禁止修改测试以掩盖失败。允许用 agora_commit 创建本地提交、合并到当前工作分支。推送、创建 PR、覆盖或丢弃改动须用户明确授权。未经要求不切换成员模型。';
-  const review = '收到 [COORD:REVIEW_ARTIFACT] 时，根据验收标准检查指定版本，用 agora_handoff(review_artifact) 接受或退回并说明原因。检查跨模块影响，必要时请对应 PM 审核。验证失败须退回。';
+    '\n仅操作已授权的项目，保留用户改动。先跑变更相关测试。遇到环境限制（如 listen EPERM）记录具体受阻项，不反复重试，继续可执行的检查，禁止改测试掩盖失败。相同版本的全量验证只做一次。允许用 agora_commit 创建本地提交、合并到当前工作分支。推送、创建 PR、覆盖或丢弃改动须用户明确授权。未经要求不切换成员模型。';
+  const review = '收到 [COORD:REVIEW_ARTIFACT] 时，根据验收标准检查指定版本及跨模块影响，用 agora_handoff(review_artifact) 接受或退回。验证失败须退回，一次列全阻塞项。复审聚焦改动与未解决问题，非阻塞建议不单独启动返工。';
   if (principal.role === 'chief') {
     return [base,
       '按 focusPaths 和职责分工。同一仓库的跨包改动优先交给一位主责 PM 一并实现并测试，无需为配套修改拆单。独立需求可一次派给多个 PM，调度器负责并行隔离。纯分析或检查使用 readOnly=true。',
@@ -34,6 +34,7 @@ function roleInstructions(principal: AgentPrincipal, custom?: string): string {
   return [base,
     '用户明确要求创建 Worker 时必须创建，即使任务很简单。先用 agora_manage_worker(list) 核对已按要求创建的成员，缺少的用 agora_manage_worker(create) 补齐，按用户要求分工。不得用自己执行代替明确的建员要求。',
     '没有明确建员要求时，能独立高效完成的任务默认亲自执行。仅在并行、专业分工、上下文隔离或独立审查有实际收益时按需创建 Worker。可用 agora_handoff(delegate) 委派。',
+    '两名 Worker 分工开发和审核时，优先用 delegate 指定 assignee 与 reviewerWorkerId。审核者直接验收同一任务，退回后原作者按 note 修复。只等待这一个任务。仅在明确需要独立报告时使用 review 预设。避免重复创建整组任务、抄写历史意见或多次全量测试。',
     '在 [TASK] 轮次执行本项目任务、测试并用 agora_handoff(submit_artifact) 提交固定版本，交由独立验收人评审。协调轮次只做协调和验收，不修改项目文件。',
     '如需等待委派结果，用 agora_dependency(request) 绑定子任务的 targetTaskId 和 handlerAgentId，多项用一次 agora_ask_parallel。登记后结束本轮，待子任务验收后再继续。',
     review,
@@ -79,6 +80,7 @@ function canonicalCwd(dir: string): string {
 }
 
 export interface ActiveCoordinationExecution {
+  readonly peerArtifactId?: string;
   readonly turnId: string;
   readonly waveId?: string;
   readonly agentId: string;
@@ -351,7 +353,10 @@ export class SessionRegistry {
       ? ('plan' as const)
       : (binding.permissionMode ?? this.host.config.runtime.defaultPermissionMode);
     const effectiveIsolationMode = binding.isolationMode ?? this.host.config.runtime.fileIsolationMode;
-    const effectiveSystemPrompt = setupOnly ? teamInstructions : roleInstructions(freshPrincipal, binding.systemPrompt);
+    const effectiveSystemPrompt = setupOnly ? teamInstructions
+      : sessionProfile === 'review' && freshPrincipal.role === 'worker'
+        ? [binding.systemPrompt, '你是独立只读验收人。只核对指定交付版本和验收条件，调用 agora_handoff(action="review_artifact", artifactId, verdict, note)。通过用 accepted，阻塞用 rejected 并一次列出可复现问题。不可修改文件、代写实现或提交新报告。'].filter(Boolean).join('\n')
+        : roleInstructions(freshPrincipal, binding.systemPrompt);
 
     // A worktree is an exclusive execution scope, never a second writable root beside the checkout.
     const sessionPrincipal = {

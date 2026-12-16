@@ -512,6 +512,13 @@ export abstract class CollaborationStore extends SqlStore {
     return this.select('board_items', { scopeId }, 'updated_at');
   }
 
+  listBoardIndex(scopeId: string) {
+    return this.db.prepare(`SELECT item_id AS itemId, revision, updated_at AS updatedAt,
+        updated_by AS updatedBy, length(content_json) AS characters
+      FROM board_items WHERE workspace_id = ? AND scope_id = ? ORDER BY updated_at DESC, item_id`)
+      .all(this.workspaceId, scopeId);
+  }
+
   /** Returns the earliest pending deadline timestamp across approvals, user_inputs, and non-paused WaitGroups. */
   getNextDeadlineAt(): number | null {
     let earliest: number | null = null;

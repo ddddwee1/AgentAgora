@@ -500,6 +500,7 @@ function taskCard(task) {
     'tile',
     div('cardHead', tag(TASK_LABELS[task.status], statusTone(task.status)), el('b', '', task.title)),
     p(`${task.assignee}  →  ${task.acceptor}`),
+    task.reviewHold && p(task.reviewHold, 'warn'),
     task.readOnly && tag('只读任务'),
     task.worktree && p(`${task.worktree.id} · ${WORKTREE_PHASES[task.worktree.phase]}`),
     task.worktree?.issue && p(task.worktree.issue, 'warn'),

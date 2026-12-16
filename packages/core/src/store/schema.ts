@@ -195,9 +195,16 @@ export const schema = {
 export type Table = keyof typeof schema;
 
 export const ddl = Object.entries(schema).map(([name, { ddl }]) =>
-  `CREATE TABLE IF NOT EXISTS ${name} (${ddl});`).join('\n') + `
+  `CREATE TABLE IF NOT EXISTS ${name} (${ddl});`).join('\n');
+
+export const indexes = `
   CREATE INDEX IF NOT EXISTS idx_events_ws_seq ON events(workspace_id, workspace_seq);
   CREATE INDEX IF NOT EXISTS idx_tasks_wave ON tasks(workspace_id, wave_id);
+  CREATE INDEX IF NOT EXISTS idx_artifacts_review ON artifacts(workspace_id, task_id, verdict, created_at);
+  CREATE INDEX IF NOT EXISTS idx_attempts_task_status ON attempts(workspace_id, task_id, status);
+  CREATE INDEX IF NOT EXISTS idx_intents_task_status ON execution_intents(workspace_id, task_id, status);
+  CREATE INDEX IF NOT EXISTS idx_wait_groups_task ON wait_groups(workspace_id, task_id, status);
+  CREATE INDEX IF NOT EXISTS idx_resume_status_task ON resume_intents(workspace_id, status, task_id, task_revision);
   CREATE INDEX IF NOT EXISTS idx_deps_wg ON dependencies(workspace_id, wait_group_id);
   CREATE INDEX IF NOT EXISTS idx_wt_op_intents_wt ON worktree_operation_intents(workspace_id, worktree_id, phase);
   CREATE INDEX IF NOT EXISTS idx_wt_op_intents_idem ON worktree_operation_intents(workspace_id, actor_key, command_id, phase);

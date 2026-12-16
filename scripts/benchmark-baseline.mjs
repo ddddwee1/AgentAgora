@@ -947,9 +947,8 @@ export async function runBaselineBenchmark() {
     const schedulingCycleRun = profiler.measure(() => {
       orch.budgetTracker.evaluateWaveSummary(activeWaveId);
       const waveTasks = orch.store.listTasks({ waveId: activeWaveId });
-      const waveTaskIds = new Set(waveTasks.map((t) => t.taskId));
       orch.store.listResumeIntents('queued');
-      const arts = orch.store.listArtifacts().filter((a) => a.verdict === 'pending' && waveTaskIds.has(a.taskId));
+      const arts = orch.store.listPendingWaveArtifacts(activeWaveId);
       for (const art of arts) {
         orch.store.getAttempt(art.attemptId);
         orch.store.listAttempts(art.taskId);

@@ -15,7 +15,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { type Clock, SystemClock } from '../clock.js';
-import { ddl, schema, type Table } from './schema.js';
+import { ddl, indexes, schema, type Table } from './schema.js';
 
 // Domain writes accept only selected public fields. Optional values have SQLite defaults or are nullable.
 export type Input<T, RequiredKeys extends keyof T, OptionalKeys extends keyof T = never> =
@@ -58,7 +58,7 @@ const flags = new Set([
   'postMergeChecksPassed', 'processStopped',
 ]);
 
-function decode<K extends keyof Rows>(table: K, row: Record<string, unknown>): Rows[K] {
+export function decode<K extends keyof Rows>(table: K, row: Record<string, unknown>): Rows[K] {
   const fields: Record<string, unknown> = {};
   for (const { name, field, json } of schema[table].columns) {
     const value = row[name];
@@ -146,6 +146,7 @@ export abstract class SqlStore {
           if (!present.has(column.name)) this.db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + column.name + ' ' + column.type);
         }
       }
+      this.db.exec(indexes);
       if (!this.getSetting('org.epochs')) {
         const config = this.getSetting<{ projects?: Record<string, { focusPaths?: string[] }> }>('config');
         for (const [id, spec] of Object.entries(config?.projects ?? {})) {
@@ -189,7 +190,11 @@ export abstract class SqlStore {
       clauses.push(column.name + ' IS ?');
       args.push(value);
     }
-    let sql = `SELECT * FROM ${table} WHERE ${clauses.join(' AND ')}`;
+    const columns = table === 'tasks'
+      ? `*, (SELECT s.value FROM workspace_settings s WHERE s.workspace_id = tasks.workspace_id
+          AND s.key = 'readOnly.task:' || tasks.task_id) AS task_read_only`
+      : '*';
+    let sql = `SELECT ${columns} FROM ${table} WHERE ${clauses.join(' AND ')}`;
     if (order) sql += ' ORDER BY ' + order;
     if (limit !== undefined) {
       sql += ' LIMIT ?';
@@ -197,7 +202,7 @@ export abstract class SqlStore {
     }
     return this.db.prepare(sql).all(...args).map(row => {
       const result = decode(table, row);
-      if (table === 'tasks' && this.getSetting('readOnly.task:' + row.task_id)) Object.assign(result, { readOnly: true });
+      if (row.task_read_only === 'true') Object.assign(result, { readOnly: true });
       return result;
     });
   }

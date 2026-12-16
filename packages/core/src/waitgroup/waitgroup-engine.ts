@@ -81,6 +81,33 @@ export function collectAdoptedTargetTaskIds(
  * Shared single-source-of-truth target task validity check used across WaitGroup adoption/evaluation,
  * Wave readiness scheduling, prompt construction, and TurnDispatcher resume/dispatch gates.
  */
+// Both prompt assembly and on-demand reads use the same adopted-edge and current-version checks.
+export function acceptedDependencyResults(store: WorkspaceStateStore, task: StoredTask,
+  resumedGroups?: ReadonlySet<string>, evidenceRef?: string) {
+  const targets = new Map<string, boolean>();
+  for (const dep of store.listDependencies({ requesterTaskId: task.taskId })) {
+    if (dep.stage !== 'adopted' || !dep.targetTaskId) continue;
+    const current = !resumedGroups || resumedGroups.has(dep.waitGroupId);
+    targets.set(dep.targetTaskId, current || !!targets.get(dep.targetTaskId));
+  }
+  const results = [];
+  for (const [taskId, current] of targets) {
+    const child = store.getTask(taskId);
+    if (!child || child.projectId !== task.projectId || child.waveId !== task.waveId ||
+        child.projectEpoch !== task.projectEpoch || child.status !== 'succeeded') continue;
+    const art = store.listArtifacts(taskId).at(-1);
+    if (!art || (evidenceRef && art.artifactId !== evidenceRef) ||
+        findTargetTaskInvalidation(store, taskId, { requireCompletedArtifact: true })) continue;
+    const versionRef = art.versionRef;
+    if (!current && (art.evidence?.length ?? 0) > 512) {
+      results.push({ taskId, versionRef, evidenceRef: art.artifactId });
+    } else {
+      results.push({ taskId, versionRef, evidence: art.evidence });
+    }
+  }
+  return results;
+}
+
 export function findTargetTaskInvalidation(
   store: WorkspaceStateStore,
   targetTaskId: string,
@@ -480,6 +507,7 @@ export class WaitGroupEngine extends ExternalDependencies {
     const { replayed, result } = command(this.store, actorKey, commandId, 'task.unpause', { taskId }, () => {
       const task = required(this.store.getTask(taskId), 'Task', taskId);
       if (task.status !== 'paused') return [];
+      this.store.setSetting('reviewHold:' + taskId, undefined);
       const now = this.clock.now();
       const taskGroups = this.store.listWaitGroups({ taskId });
       let restoredStatus: TaskStatus = task.prePauseStatus ?? 'ready';
