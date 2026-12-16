@@ -259,18 +259,7 @@ export class RoleScopedMcpRouter {
             throw new PolicyForbiddenError(`PM "${principal.agentId}" cannot delegate tasks in project "${projectId}"`);
           }
           const assignee = String(args.assignee);
-          const targetPrincipal = store.getPrincipal(assignee);
           if (args.workerModels && !args.requestedWorkerIds) throw new Error('workerModels 必须对应 requestedWorkerIds');
-          if (!targetPrincipal || !targetPrincipal.active) {
-            throw new PolicyForbiddenError(`Assignee "${assignee}" is not active`);
-          }
-          if (principal.role === 'chief' && targetPrincipal.role === 'worker') {
-            throw new PolicyForbiddenError('Chief cannot delegate directly to a Worker; delegate to the project PM');
-          }
-          if (principal.role === 'pm' && targetPrincipal.projectId !== principal.projectId) {
-            throw new PolicyForbiddenError(`PM "${principal.agentId}" cannot delegate to cross-project agent "${assignee}"`);
-          }
-
           const { replayed, result } = store.executeIdempotentCommand({
             actorKey,
             commandId,
@@ -279,11 +268,23 @@ export class RoleScopedMcpRouter {
             handler: () => {
               const waveId = org.delegationWave(principal, args.waveId);
               org.budgetTracker.assertCanSpawnNewWork(waveId);
+              const project = store.getProject(projectId);
+              if (project && project.status !== 'active') throw new PolicyForbiddenError('Project is not active');
+              if (args.requestedWorkerIds !== undefined) {
+                const overrides = workerSelections(args.requestedWorkerIds, args.workerModels, store.getWave(waveId)?.goal ?? '');
+                org.ensureRequestedWorkers(waveId, policyGate.projectCoordinator(projectId), args.requestedWorkerIds, overrides, projectId);
+              }
+              const targetPrincipal = store.getPrincipal(assignee);
+              if (!targetPrincipal?.active || targetPrincipal.role === 'chief' || targetPrincipal.projectId !== projectId ||
+                  (targetPrincipal.ownerWaveId && targetPrincipal.ownerWaveId !== waveId) ||
+                  (targetPrincipal.projectEpoch ?? 1) !== (project?.epoch ?? 1)) {
+                throw new PolicyForbiddenError('Assignee must be an active member of this project and wave');
+              }
               const reviewerId = text('reviewerWorkerId');
               const peerId = reviewerId && (reviewerId.includes('/') ? reviewerId : projectId + '/' + reviewerId);
-              if (peerId && (principal.role !== 'pm' || targetPrincipal.role !== 'worker' ||
+              if (peerId && (targetPrincipal.role !== 'worker' ||
                   (text('acceptor') && text('acceptor') !== peerId))) {
-                throw new PolicyForbiddenError('直接互审需要 PM 指定同项目作者和唯一验收人');
+                throw new PolicyForbiddenError('直接互审需要指定同项目作者和唯一验收人');
               }
               const requestedAcceptor = peerId ?? text('acceptor');
               if (requestedAcceptor) {
@@ -295,6 +296,8 @@ export class RoleScopedMcpRouter {
                 }
               }
               const targetDir = text('targetDir') ?? null;
+              if (targetDir && !targetPrincipal.fileScope.writableRoots.includes(targetDir))
+                throw new PolicyForbiddenError('Target directory must belong to the assignee');
               const acceptor = targetPrincipal.role === 'pm'
                 ? policyGate.validatePmTask(targetPrincipal, {
                     projectId, targetDir, acceptor: requestedAcceptor ?? (principal.role === 'chief' ? principal.agentId : undefined),
@@ -302,10 +305,6 @@ export class RoleScopedMcpRouter {
                 : requestedAcceptor ?? principal.agentId;
               if (acceptor === assignee) {
                 throw new PolicyForbiddenError(`Task acceptor "${acceptor}" must be independent from assignee "${assignee}"`);
-              }
-              if (args.requestedWorkerIds !== undefined) {
-                const overrides = workerSelections(args.requestedWorkerIds, args.workerModels, store.getWave(waveId)?.goal ?? '');
-                org.ensureRequestedWorkers(waveId, targetPrincipal, args.requestedWorkerIds, overrides);
               }
               const readOnly = args.readOnly === true || store.getSetting<boolean>('readOnly.wave:' + waveId);
               if (!readOnly && principal.role === 'chief' && targetPrincipal.role === 'pm') {

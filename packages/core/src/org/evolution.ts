@@ -221,6 +221,10 @@ export class OrgEvolutionService {
       for (const p of r.original) {
         const id = p.projectId;
         if (r.reports[id]) continue;
+        if (!p.pmAgentId) {
+          r.reports[id] = { status: 'skipped', summary: '无 PM，按既有资产交接' };
+          continue;
+        }
         const prior = this.store.getSessionCheckpoint(this.org.workspaceId + ':' + p.pmAgentId);
         const assets = inspectProject(this.org, id);
         const cold = !prior && !this.store.listTasks({ projectId: id }).length && !assets.knowledge.length && !assets.tools.length && !assets.skills.length && !assets.board.length;
@@ -349,7 +353,7 @@ export class OrgEvolutionService {
       const id = target.projectId;
       const row = store.getProject(id);
       const epoch = (row?.epoch ?? 0) + 1;
-      const pm = row?.pmAgentId ?? id + '/pm';
+      const pm = projection.projects[id]!.pm === null ? null : row?.pmAgentId ?? id + '/pm';
       const rootDir = projection.dirs.get(id)!;
       const from = (target.derivedFrom ?? plan.sources).map(projectId => ({
         projectId, epoch: r.original.find(p => p.projectId === projectId)!.epoch!,
@@ -369,9 +373,10 @@ export class OrgEvolutionService {
           fileScope: { projectRoots: [rootDir], writableRoots: [rootDir], runtimeReadOnlyDirs: [], sharedReadOnlyDeps: [] } };
         org.registerAgent(member, org.resolveMemberModel(member));
       };
-      create(pm, 'pm');
+      if (pm) create(pm, 'pm');
       for (const name of Object.keys(target.workers ?? {})) create(name.startsWith(id + '/') ? name : id + '/' + name, 'worker');
-      store.setSetting('inbox:' + pm, [stamp + ' 职责 ' + JSON.stringify(target.focusPaths ?? []) + '\n' + allocation!.onboardingBriefs[id]]);
+      for (const memberId of pm ? [pm] : store.listPrincipals().filter(p => p.active && p.projectId === id).map(p => p.agentId))
+        store.setSetting('inbox:' + memberId, [stamp + ' 职责 ' + JSON.stringify(target.focusPaths ?? []) + '\n' + allocation!.onboardingBriefs[id]]);
     }
     for (const transfer of allocation!.contractTransfers) {
       store.transferContract(transfer.contractId, transfer.targetProjectId ?? null, reorgId);

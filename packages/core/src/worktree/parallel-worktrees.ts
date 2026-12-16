@@ -16,7 +16,7 @@ import type { MemberRuntime } from '../org/runtime.js';
 import type { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 
 interface TreeRuntime extends Pick<MemberRuntime, 'config' | 'store'> {
-  readonly policyGate: Pick<MemberRuntime['policyGate'], 'resolveProjectPm'>;
+  readonly policyGate: Pick<MemberRuntime['policyGate'], 'projectCoordinator'>;
   readonly worktreeManager: Pick<WorktreeManager,
     'assertWorktreeBranch' | 'createWorktree' | 'mergeWorktree' | 'cleanupWorktree' | 'dirtyPaths' |
     'findUnsettledOperation' | 'markOperationActive' | 'markOperationInactive'>;
@@ -287,7 +287,7 @@ export class ParallelWorktrees {
       } catch { continue; } // Unborn, detached or non-Git checkout: the regular directory lock serializes writers.
       this.store.transaction(() => {
         for (const task of group) {
-          const pm = this.org.policyGate.resolveProjectPm(task.projectId);
+          const pm = this.org.policyGate.projectCoordinator(task.projectId);
           const { worktree } = this.org.worktreeManager.createWorktree(pm, 'auto:' + task.taskId, {
             projectId: task.projectId, taskId: task.taskId, agentId: task.assignee,
           });
@@ -676,7 +676,7 @@ export class ParallelWorktrees {
         if (lock) throw new Error('目标仓库正在等待核对');
         if (branch(wt.repoRoot) !== data.branch || dirty(wt.repoRoot)) throw new Error('目标分支已切换或出现未提交改动');
         if (head(wt.worktreePath) !== data.approved || dirty(wt.worktreePath)) throw new Error('副本已不再是审核通过的版本');
-        const pm = this.org.policyGate.resolveProjectPm(task.projectId);
+        const pm = this.org.policyGate.projectCoordinator(task.projectId);
         const result = this.org.worktreeManager.mergeWorktree(pm, 'integrate:' + task.taskId + ':' + task.revision, {
           worktreeId: data.id,
           approvedSha: data.approved,
@@ -812,7 +812,7 @@ export class ParallelWorktrees {
       try {
         const wt = this.checkout(task, data);
         if (dirty(wt.worktreePath)) continue;
-        const pm = this.org.policyGate.resolveProjectPm(task.projectId);
+        const pm = this.org.policyGate.projectCoordinator(task.projectId);
         this.org.worktreeManager.cleanupWorktree(pm, 'finish:' + data.id, { worktreeId: data.id });
       } catch {
         this.store.appendEvent('worktree.retained', { taskId: task.taskId, worktreeId: data.id });

@@ -61,12 +61,12 @@ export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: str
           if (!statSync(rootDir).isDirectory()) throw new Error('Expected a project directory ' + rootDir);
           validateFocus(rootDir, spec);
           const { pmPrincipal } = topologyManager.createProject(chief, 'init:' + projectId, {
-            projectId, name: spec.name ?? projectId, rootDir,
+            projectId, name: spec.name ?? projectId, rootDir, ...(spec.pm === null ? { pmAgentId: null } : {}),
           });
           for (const name of Object.keys(spec.workers ?? {})) {
             const agentId = name.startsWith(projectId + '/') ? name : projectId + '/' + name;
             formatAgentActorKey(agentId);
-            topologyManager.createWorker(pmPrincipal, 'init:' + agentId, { agentId });
+            topologyManager.createWorker(pmPrincipal ?? chief, 'init:' + agentId, { agentId, projectId });
           }
         }
       });
@@ -120,6 +120,7 @@ export interface Submission {
   readOnly?: boolean;
   applyPreview?: boolean;
   projectId?: string;
+  worker?: string;
   requestedWorkerIds?: string[];
 }
 
@@ -169,14 +170,22 @@ export class UserWorkspace {
         if (input.readOnly) store.setSetting('readOnly.wave:' + wave.waveId, true);
         if (input.projectId) {
           // A named project is already an unambiguous routing decision.
-          const pm = org.policyGate.resolveProjectPm(input.projectId);
-          if (input.requestedWorkerIds) org.ensureRequestedWorkers(wave.waveId, pm, input.requestedWorkerIds);
-          if (input.readOnly || !org.team.launchReview(chief, commandId, input.projectId, wave.waveId, text, text)) {
-            store.createTask({ waveId: wave.waveId, projectId: input.projectId, title: text, assignee: pm.agentId,
+          const manager = org.policyGate.projectCoordinator(input.projectId);
+          if (input.requestedWorkerIds) org.ensureRequestedWorkers(wave.waveId, manager, input.requestedWorkerIds, {}, input.projectId);
+          if (input.worker || input.readOnly || !org.team.launchReview(chief, commandId, input.projectId, wave.waveId, text, text)) {
+            let assignee = manager.agentId;
+            if (input.worker || manager.role === 'chief') {
+              const selected = input.worker && (input.worker.includes('/') ? input.worker : input.projectId + '/' + input.worker);
+              const available = store.listPrincipals().filter(p => p.active && p.projectId === input.projectId &&
+                p.role === 'worker' && (!p.ownerWaveId || p.ownerWaveId === wave.waveId) && (!selected || p.agentId === selected));
+              if (available.length !== 1) invalid('WORKER_REQUIRED', '请通过 --worker 指定一位本项目的活跃成员');
+              assignee = available[0]!.agentId;
+            }
+            store.createTask({ waveId: wave.waveId, projectId: input.projectId, title: text, assignee,
               acceptor: chief.agentId, acceptanceCriteria: text });
           }
         } else {
-          if (input.requestedWorkerIds) throw new Error('Use --project with --create-workers');
+          if (input.worker || input.requestedWorkerIds) throw new Error('Use --project with --worker or --create-workers');
           store.setSetting('planning:' + wave.waveId, true);
         }
         return wave.waveId;
@@ -206,7 +215,7 @@ export class UserWorkspace {
         if (org.isAgentBusy(chief.agentId)) conflict('SESSION_BUSY', 'Chief busy. Resume --wave ' + waveId);
         const prompt = [
           '[LAUNCH] waveId=' + waveId + ' Projects=' + JSON.stringify(org.team.routing()),
-          '请立即在此 waveId 用 agora_handoff 创建任务，写明验收标准。审阅、互审或第二意见用 action="consult" 直接邀请只读成员，无需 PM 中转。项目实施用 delegate 交给对应 PM。按用户要求设置成员和模型。无需等待结果，交由 Daemon 调度。',
+          '请立即在此 waveId 用 agora_handoff 创建任务，写明验收标准。审阅、互审或第二意见用 action="consult" 直接邀请只读成员，无需 PM 中转。项目实施可直接 delegate 给本项目 Worker 或 PM。pmAgentId 为空的项目直接指定 Worker。按用户要求设置成员和模型。无需等待结果，交由 Daemon 调度。',
           store.getSetting('readOnly.wave:' + waveId) ? '只读分析，不修改文件。' : '',
           wave.goal,
         ].join('\n');

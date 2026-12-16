@@ -35,10 +35,17 @@ export class PolicyGate {
     return stored;
   }
 
+  projectCoordinator(projectId: string): AgentPrincipal {
+    if (this.store.getProject(projectId)?.pmAgentId !== null) return this.resolveProjectPm(projectId);
+    const chief = this.store.listPrincipals().find(p => p.active && p.role === 'chief');
+    if (!chief) throw new EntityNotFoundError('Chief', projectId);
+    return chief;
+  }
+
   resolveProjectPm(projectId: string): AgentPrincipal {
     const project = this.store.getProject(projectId);
     const pm = project
-      ? this.store.getPrincipal(project.pmAgentId)
+      ? (project.pmAgentId ? this.store.getPrincipal(project.pmAgentId) : null)
       : this.store.listPrincipals().find(p => p.active && p.role === 'pm' && p.projectId === projectId);
     if (!pm?.active || pm.role !== 'pm' || pm.projectId !== projectId) {
       throw new EntityNotFoundError('ProjectPM', projectId);
@@ -131,7 +138,7 @@ export class PolicyGate {
         if (project.status === 'archived') {
           deny('归档项目的私聊仅供查阅');
         }
-        const pm = this.store.getPrincipal(project.pmAgentId);
+        const pm = (project.pmAgentId ? this.store.getPrincipal(project.pmAgentId) : null);
         if (!pm || !pm.active || pm.role !== 'pm' || pm.projectId !== projId) {
           deny(`Project "${projId}" does not have an active PM for pm-dm scope "${scopeId}"`);
         }

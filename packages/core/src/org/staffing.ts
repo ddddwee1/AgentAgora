@@ -52,7 +52,7 @@ export function consult(org: AgoraOrchestrator, chief: AgentPrincipal, args: Rec
   const wave = required(store.getWave(waveId), 'Wave', waveId);
   org.budgetTracker.assertCanSpawnNewWork(waveId);
   const id = String(args.projectId ?? '');
-  const pm = org.policyGate.resolveProjectPm(id);
+  const pm = org.policyGate.projectCoordinator(id);
   if (store.getProject(id)?.status !== 'active') conflict('PROJECT_INACTIVE', '只能邀请活跃项目的审阅者');
   if (typeof args.title !== 'string' || !args.title.trim() || args.targetDir || args.readOnly === false)
     invalid('INVALID_REVIEW', '直接审阅需提供标题且只允许只读任务');
@@ -61,7 +61,7 @@ export function consult(org: AgoraOrchestrator, chief: AgentPrincipal, args: Rec
   if ((args.model || args.effort) && !args.workerModels)
     throw new Error('请通过 workerModels 按审阅者 ID 指定型号和强度');
   const choices = workerSelections([agentId], args.workerModels, wave.goal);
-  org.ensureRequestedWorkers(waveId, pm, [agentId], choices);
+  org.ensureRequestedWorkers(waveId, pm, [agentId], choices, id);
   const reviewer = requireModel(org, store.getPrincipal(agentId)!, choices[agentId]);
   const task = store.createTask({ waveId, projectId: id, assignee: agentId, acceptor: chief.agentId,
     title: args.title, acceptanceCriteria: String(args.acceptanceCriteria ?? args.title), readOnly: true });

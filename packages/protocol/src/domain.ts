@@ -279,7 +279,8 @@ export const ProjectStatusSchema = z.enum(['active', 'paused', 'draining', 'arch
 export type ProjectStatus = z.infer<typeof ProjectStatusSchema>;
 
 export const ProjectRecordSchema = z.object({
-  ...nonempty('projectId', 'workspaceId', 'name', 'rootDir', 'pmAgentId'),
+  ...nonempty('projectId', 'workspaceId', 'name', 'rootDir'),
+  pmAgentId: z.string().min(1).nullable(),
   status: ProjectStatusSchema,
   epoch: z.number().int().positive().optional(),
   epochStartedSeq: z.number().int().nonnegative().optional(),

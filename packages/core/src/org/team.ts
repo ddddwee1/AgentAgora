@@ -142,7 +142,7 @@ export const teamInstructions = [
   '根据 repositories 识别 Git 边界、pnpm 工作区、依赖和构建入口。默认每个独立仓库使用自己的 rootDir。单仓多模块共用该仓库 rootDir，用 focusPaths 列出相对仓库的职责目录或文件，例如 {rootDir: ".", focusPaths: ["packages/core"]}。不要按包缩小构建范围，除非用户明确要求隔离。职责范围用于分工，不限制同库配套修改。不要为 dist 或公共文件单设 PM。',
   'pm、worker（新成员默认配置）、workers 中每位成员都使用 {adapter, model?, effort?, fallbacks?}。GPT 对应 codex-app-server，Gemini 对应 agy-acp。用户没有指定具体型号时省略 model 和 effort。不要捏造型号，不可静默替换用户指定的引擎。',
   'workers 默认增量合并。显式删除用 removeWorkers 列出短名，完整替换用 replaceWorkers=true。把临时成员列入 workers 即可转为常驻。拆分或迁移需先预览重组。',
-  '简单项目可以没有 Worker。明确要求 Worker 时按指定人数配置。双模型开发互审优先配置 collaboration.mode=peer，只在要求独立审核报告时用 cross-review。配置两位 Worker，author 和 reviewer 用项目内短名称，rotateRoles 控制下一项任务是否互换。不要臆造一个多余的 main 项目。',
+  '简单项目可以没有 Worker。设置 pm: null 可让 Chief 直接调度本项目 Worker，省略 pm 则使用默认 PM。明确要求 Worker 时按指定人数配置。双模型开发互审优先配置 collaboration.mode=peer，只在要求独立审核报告时用 cross-review。配置两位 Worker，author 和 reviewer 用项目内短名称，rotateRoles 控制下一项任务是否互换。不要臆造一个多余的 main 项目。',
   '交叉审核示例（JSON 也是有效 YAML）：{"projects":{"web":{"rootDir":"frontend","name":"前端","pm":{"adapter":"agy-acp"},"workers":{"gpt":{"adapter":"codex-app-server"},"gemini":{"adapter":"agy-acp"}},"collaboration":{"mode":"peer","author":"gpt","reviewer":"gemini","rotateRoles":true}}}}',
 ].join('\n');
 
@@ -423,6 +423,8 @@ export class TeamConfiguration {
       if (live && live.rootDir !== target) throw new Error('禁止重绑定已有项目目录 ' + id);
       if (existingProjectIds.has(id) && !live) throw new Error('配置文件含工作区外的同名项目 ' + id);
       targets.set(id, target);
+      if (live && input.pm !== undefined && (live.pmAgentId === null) !== (input.pm === null) &&
+          !(id === 'main' && org.pristineMain())) throw new Error('已有成员的项目请通过重组调整 PM');
       const pm = live?.pmAgentId ?? id + '/pm';
       const workers: Record<string, ProjectWorkerConfig> = {};
       for (const [name, template] of Object.entries(previous?.workers ?? {})) workers[localId(id, name)] = template;
@@ -460,7 +462,7 @@ export class TeamConfiguration {
         removals.add(agentId);
       }
       if (input.pm) {
-        input.pm = merge(previous?.pm, input.pm);
+        input.pm = merge(previous?.pm ?? undefined, input.pm);
         remember(pm, input.pm);
       }
       if (input.worker && !org.hasProvider(input.worker.adapter)) throw new Error('不可用的引擎 ' + input.worker.adapter);
@@ -484,7 +486,7 @@ export class TeamConfiguration {
     const afterRaw = YAML.parse(content, { maxAliasCount: MAX_YAML_ALIAS_COUNT });
     assertNonTargetFieldsUnchanged(beforeRaw, afterRaw, allowedPaths, replaceableContainers);
     parseAgoraConfig(afterRaw === null || afterRaw === undefined ? {} : afterRaw);
-    const removeMain = ids.length > 0 && !ids.includes('main') && !existingProjectIds.has('main') && org.pristineMain();
+    const removeMain = ids.length > 0 && (!ids.includes('main') || next.projects.main?.pm === null) && !existingProjectIds.has('main') && org.pristineMain();
     const result = {
       file, preview, yaml: content, projects: ids, removed: [...removals], members: [...templates.keys()], replacedDefault: removeMain,
       ...(budgetPatch ? { waveBudget: formatWaveBudget(nextWaveBudget) } : {}),
@@ -523,12 +525,12 @@ export class TeamConfiguration {
               });
             }
             org.topologyManager.createProject(chief, 'setup:' + randomUUID(), {
-              projectId: id, name: spec.name!, rootDir: target,
+              projectId: id, name: spec.name!, rootDir: target, ...(spec.pm === null ? { pmAgentId: null } : {}),
             });
           } else if (project.name !== spec.name || !isDeepStrictEqual(project.focusPaths, spec.focusPaths ?? [])) {
             store.upsertProject({ ...project, name: spec.name!, focusPaths: spec.focusPaths ?? [] });
           }
-          const pm = org.policyGate.resolveProjectPm(id);
+          const pm = org.policyGate.projectCoordinator(id);
           for (const name of Object.keys(spec.workers ?? {})) {
             const agentId = id + '/' + name;
             const priorWorker = store.getPrincipal(agentId);
@@ -536,7 +538,7 @@ export class TeamConfiguration {
               store.upsertPrincipal({ ...priorWorker, tenure: 'persistent', ownerWaveId: null });
               store.appendEvent('org.worker_promoted', { agentId });
             }
-            if (!priorWorker) org.topologyManager.createWorker(pm, 'setup:' + randomUUID(), { agentId });
+            if (!priorWorker) org.topologyManager.createWorker(pm, 'setup:' + randomUUID(), { agentId, projectId: id });
           }
           const prior = existingProjectIds.has(id) ? ProjectConfigSchema.safeParse(existing[id]).data : undefined;
           if (!isDeepStrictEqual(spec.collaboration, prior?.collaboration)) {

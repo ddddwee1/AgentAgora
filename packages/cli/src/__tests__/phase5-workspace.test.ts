@@ -1135,3 +1135,48 @@ it('returns a negative formal report to the same author and rechecks the correct
   expect(authors[1]?.[0].prompt).toContain('fix issue 3');
   expect(a.turns.mock.calls.filter(([c]) => c.hostSessionId === 'test:web/gemini').at(-1)?.[0].prompt).toContain('candidate-2');
 });
+
+it.each(['main', 'web'])('sets up %s with no PM, persists it, and dispatches directly through Chief', async id => {
+  const a = await setup(true);
+  a.propose(JSON.stringify({ projects: { [id]: { rootDir: '.', pm: null,
+    workers: { writer: { adapter: 'codex-app-server' } } } } }));
+  const setupResult = await a.cli('setup', 'no pm', '--json');
+  expect(setupResult.code, setupResult.err).toBe(0);
+  expect(a.org.store.getProject(id)?.pmAgentId).toBeNull();
+  expect(a.org.store.listPrincipals().some(p => p.role === 'pm')).toBe(false);
+  await a.restart();
+  a.turns.mockClear();
+  const r = await a.cli('run', 'do it', '--project', id);
+  expect(r.code, r.err).toBe(0);
+  expect(a.turns.mock.calls.map(([c]) => c.hostSessionId)).toEqual(['test:' + id + '/writer', 'test:chief']);
+  const consult = await a.cli('consult', id, 'read this', '--worker', id + '/writer');
+  expect(consult.code, consult.err).toBe(0);
+  expect(consult.data.deliveries[0].assignee).toBe(id + '/writer');
+  a.turns.mockImplementationOnce(async () => {
+    a.handoff('chief', { action: 'delegate', projectId: id, title: 'direct', assignee: id + '/writer',
+      requestedWorkerIds: [id + '/critic'], reviewerWorkerId: 'critic' });
+  });
+  const peer = await a.cli('auto', 'work together');
+  expect(peer.code, peer.err).toBe(0);
+  expect(peer.data.deliveries).toHaveLength(1);
+  expect(a.turns.mock.calls.slice(-2).map(([c]) => c.hostSessionId)).toEqual(['test:' + id + '/writer', 'test:' + id + '/critic']);
+  expect(a.org.store.getPrincipal(id + '/critic')?.active).toBe(false);
+});
+
+it('runs the configured peer pair with no PM, including after reload', async () => {
+  const a = await setup(true);
+  const plan = JSON.parse(teamPlan);
+  plan.projects.web.pm = null;
+  plan.projects.web.collaboration.mode = 'peer';
+  a.propose(JSON.stringify(plan));
+  const ret = await a.cli('setup', 'no pm', '--json');
+  expect(ret.code, ret.err).toBe(0);
+  await a.restart();
+  a.turns.mockClear();
+  const result = await a.cli('run', 'paired', '--project', 'web');
+  expect(result.code, result.err).toBe(0);
+  expect(a.turns.mock.calls.map(([c]) => c.hostSessionId)).toEqual(['test:web/gpt','test:web/gemini']);
+  const direct = await a.cli('run', 'individual', '--project', 'web', '--worker', 'gemini');
+  expect(direct.code, direct.err).toBe(0);
+  expect(a.turns.mock.calls.slice(-2).map(([c]) => c.hostSessionId)).toEqual(['test:web/gemini', 'test:chief']);
+});

@@ -70,6 +70,8 @@ export function decode<K extends keyof Rows>(table: K, row: Record<string, unkno
       ? null : { connectionInstanceId, connectionGeneration, turnId, nativeRequestId };
     return { ...rest, nativeRef } as Rows[K];
   }
+  // Agent IDs cannot be empty. The storage column remains NOT NULL.
+  if (table === 'projects' && fields.pmAgentId === '') fields.pmAgentId = null;
   if (table === 'wait_groups') {
     const { quorumMode: mode, quorumThreshold, ...rest } = fields;
     return { ...rest, quorum: { mode, threshold: mode === 'any' ? 1 : quorumThreshold } } as Rows[K];

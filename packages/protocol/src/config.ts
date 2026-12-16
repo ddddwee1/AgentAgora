@@ -108,7 +108,7 @@ export const ProjectConfigSchema = z.object({
     path.split('/').every(part => !!part && !['.', '..', '.git'].includes(part)),
     'Use paths relative to the repository root')).max(100).optional(),
   name: z.string().min(1).optional(),
-  pm: AgentTemplateConfigSchema.optional(),
+  pm: AgentTemplateConfigSchema.nullable().optional(),
   worker: AgentTemplateConfigSchema.optional(),
   workers: z.record(z.string(), ProjectWorkerConfigSchema).optional(),
 });
@@ -123,7 +123,7 @@ export const TeamPatchSchema = z.object({
   chief: TeamAgentSchema.optional(),
   runtime: TeamRuntimePatchSchema.optional(),
   projects: z.record(z.string(), ProjectConfigSchema.extend({
-    pm: TeamAgentSchema.optional(),
+    pm: TeamAgentSchema.nullable().optional(),
     worker: TeamAgentSchema.optional(),
     workers: z.record(z.string(), TeamAgentSchema).optional(),
     removeWorkers: z.array(z.string().min(1)).optional(),

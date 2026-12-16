@@ -133,7 +133,7 @@ export abstract class WorkspaceStore extends SqlStore {
     const focusPaths = input.focusPaths ?? old?.focusPaths ??
       this.getSetting<{projects: Record<string, {focusPaths?: string[]}>}>('config')?.projects?.[projectId]?.focusPaths ?? [];
     const lineage = input.lineage ?? old?.lineage ?? null;
-    this.insert('projects', { projectId, name, rootDir, pmAgentId, status, epoch, epochStartedSeq, focusPaths, lineage, createdAt: now, updatedAt: now },
+    this.insert('projects', { projectId, name, rootDir, pmAgentId: pmAgentId ?? '', status, epoch, epochStartedSeq, focusPaths, lineage, createdAt: now, updatedAt: now },
       ['name', 'rootDir', 'pmAgentId', 'status', 'epoch', 'epochStartedSeq', 'focusPaths', 'lineage', 'updatedAt']);
     return this.getProject(projectId)!;
   }

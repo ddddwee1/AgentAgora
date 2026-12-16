@@ -26,7 +26,7 @@ export interface MemberRuntime {
   readonly store: WorkspaceStateStore;
   readonly config: ResolvedAgoraConfig;
   readonly lockManager: Pick<DirectoryWriteLockManager, 'inspect'>;
-  readonly policyGate: Pick<PolicyGate, 'assertPrincipalActive' | 'resolveProjectPm'>;
+  readonly policyGate: Pick<PolicyGate, 'assertPrincipalActive' | 'resolveProjectPm' | 'projectCoordinator'>;
   hasProvider(kind: EngineKind): boolean;
   isAgentBusy(agentId: string): boolean;
   installTeam(next: ResolvedAgoraConfig, replaceDefault: boolean): void;

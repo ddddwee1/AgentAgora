@@ -108,6 +108,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         readOnly: p.readOnly === true, dryRun: p.dryRun === true, applyPreview: p.applyPreview === true,
         projectId: typeof p.projectId === 'string' ? p.projectId : undefined,
         requestedWorkerIds: p.requestedWorkerIds as string[] | undefined,
+        worker: typeof p.worker === 'string' ? p.worker : undefined,
       });
     }
     case 'workspace.message':
@@ -171,12 +172,12 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
               pinRuntimeModel: p.pinRuntimeModel === true,
             });
           }
-          const pm = ws.policyGate.resolveProjectPm(projectId);
+          const pm = ws.policyGate.projectCoordinator(projectId);
           if (method === 'org.create_worker') {
             if (!agentId || /\s/.test(agentId) || store.getPrincipal(agentId)) throw new Error('Choose a distinct Worker ID without spaces');
-            return org.createWorker(pm, commandId, { agentId });
+            return org.createWorker(pm, commandId, { agentId, projectId });
           }
-          return org.setWorkerActive(pm, commandId, { agentId, active: p.active === true, retire: p.retire === true });
+          return org.setWorkerActive(pm, commandId, { agentId, projectId, active: p.active === true, retire: p.retire === true });
         },
       });
       return result;
@@ -227,7 +228,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         if (!projectId || !store.listTasks({ waveId, projectId }).length) {
           throw new EntityNotFoundError('WaveProject', projectId);
         }
-        ws.ensureRequestedWorkers(waveId, ws.policyGate.resolveProjectPm(projectId), p.requestedWorkerIds);
+        ws.ensureRequestedWorkers(waveId, ws.policyGate.projectCoordinator(projectId), p.requestedWorkerIds, {}, projectId);
       }
       return userWorkspace.run(waveId);
     }

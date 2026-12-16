@@ -140,11 +140,18 @@ export class CollaborationPresetService {
       const wave = required(store.getWave(input.waveId), 'Wave', input.waveId);
       budgetTracker.assertCanSpawnNewWork(wave.waveId);
 
-      const pm = policyGate.resolveProjectPm(input.projectId);
+      const pm = policyGate.projectCoordinator(input.projectId);
       const criteria = input.acceptanceCriteria ?? `Complete /${input.kind}: ${input.goal}`;
 
       const { kind, projectId, goal } = input;
       const context = { kind, projectId, waveId: wave.waveId };
+      const coordinatorOrWorker = (exclude: string[]) => {
+        if (pm.role === 'pm') return pm;
+        const worker = store.listPrincipals().find(p => p.role === 'worker' && p.active && p.projectId === projectId &&
+          (!p.ownerWaveId || p.ownerWaveId === wave.waveId) && !exclude.includes(p.agentId));
+        if (!worker) invalid('WORKER_REQUIRED', '无 PM 时需为计划或汇总安排一位独立 Worker');
+        return worker;
+      };
       const create = (assignee: string, title: string, options: {
         acceptor?: string; acceptanceCriteria?: string; targetDir?: string; readOnly?: boolean;
       } = {}) => store.createTask({
@@ -185,8 +192,8 @@ export class CollaborationPresetService {
         const workers = [...new Set(input.workerIds)];
         if (workers.length < 2) invalid('INVALID_COMPARE_PRESET', '/compare requires at least 2 distinct project workers');
         for (const id of workers) this.assertProjectMember(id, projectId, 'worker');
-        const synthesis = create(pm.agentId, '[/compare] Synthesize & select best solution: ' + goal, {
-          acceptor: policyGate.validatePmTask(pm, { projectId }),
+        const synthesis = create(coordinatorOrWorker(workers).agentId, '[/compare] Synthesize & select best solution: ' + goal, {
+          acceptor: pm.role === 'pm' ? policyGate.validatePmTask(pm, { projectId }) : pm.agentId,
         });
         const branches = workers.map((agentId, i) => {
           const task = create(agentId, `[/compare candidate #${i + 1}] ${goal}`);
@@ -232,7 +239,7 @@ export class CollaborationPresetService {
         }]);
       }
 
-      const plannerId = input.plannerAgentId ?? pm.agentId;
+      const plannerId = input.plannerAgentId ?? coordinatorOrWorker([input.executorWorkerId]).agentId;
       const planner = this.assertProjectMember(plannerId, projectId);
       this.assertProjectMember(input.executorWorkerId, projectId, 'worker');
       const plan = create(plannerId, '[/plan-exec plan] Design implementation plan: ' + goal, {

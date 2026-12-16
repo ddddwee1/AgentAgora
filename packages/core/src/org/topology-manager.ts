@@ -11,6 +11,9 @@ import type { WorkspaceStateStore } from '../store/state-store.js';
 export interface DynamicAgentRuntimeBinding extends Omit<AgentRuntimeBinding, 'userSelected' | 'runtimeOverride' | 'modelInput'> {}
 type MemberSettings = Partial<Omit<DynamicAgentRuntimeBinding, 'fallbacks' | 'isolationMode'>>;
 
+type ProjectInput = MemberSettings & { projectId: string; name: string; rootDir: string; pmAgentId?: string | null };
+type ProjectResult = { replayed: boolean; project: ProjectRecord; pmPrincipal: AgentPrincipal | null };
+
 export interface ProjectChangedOptions {
   readonly pinRuntimeModels?: ReadonlySet<string>;
   readonly inheritDeclaredFor?: ReadonlySet<string>;
@@ -39,27 +42,20 @@ export class TopologyManager {
     });
   }
 
-  createProject(
-    chief: AgentPrincipal,
-    commandId: string,
-    input: MemberSettings & {
-      readonly projectId: string;
-      readonly name: string;
-      readonly rootDir: string;
-      readonly pmAgentId?: string;
-    },
-  ): { readonly replayed: boolean; readonly project: ProjectRecord; readonly pmPrincipal: AgentPrincipal } {
+  createProject(chief: AgentPrincipal, commandId: string, input: ProjectInput & {pmAgentId?: string}): ProjectResult & {pmPrincipal: AgentPrincipal};
+  createProject(chief: AgentPrincipal, commandId: string, input: ProjectInput): ProjectResult;
+  createProject(chief: AgentPrincipal, commandId: string, input: ProjectInput): ProjectResult {
     const verified = this.policyGate.assertPrincipalActive(chief);
     if (verified.role !== 'chief')
       deny(`Only Chief may create projects (caller="${verified.agentId}", role="${verified.role}")`);
     const actorKey = formatAgentActorKey(verified.agentId);
     if (this.store.getSetting('org.active')) conflict('ORG_BUSY', '重组期间不能变更项目');
-    const pmAgentId = input.pmAgentId ?? `${input.projectId}/pm`;
+    const pmAgentId = input.pmAgentId === null ? null : input.pmAgentId ?? `${input.projectId}/pm`;
     const normalizedRoot = resolve(input.rootDir);
 
     const { replayed, result } = command(this.store, actorKey, commandId, 'org.project.create',
       { ...input, pmAgentId, rootDir: normalizedRoot }, () => {
-      if (this.store.getPrincipal(pmAgentId) && !this.store.getProject(input.projectId))
+      if (pmAgentId && this.store.getPrincipal(pmAgentId) && !this.store.getProject(input.projectId))
         conflict('AGENT_ID_CONFLICT', 'PM ID already in use');
       if (this.store.getProject(input.projectId))
         conflict('PROJECT_ALREADY_EXISTS', `Project "${input.projectId}" already exists`);
@@ -71,6 +67,13 @@ export class TopologyManager {
         pmAgentId,
         status: 'active',
       });
+      if (pmAgentId === null) {
+        this.store.appendEvent('org.project_created', {
+          ...fields(project, 'projectId', 'name', 'rootDir', 'pmAgentId'), createdBy: verified.agentId,
+        });
+        if (!commandId.startsWith('setup:')) this.hooks.projectChanged?.(project.projectId);
+        return { project, pmPrincipal: null };
+      }
       const pmPrincipal: AgentPrincipal = {
         workspaceId: this.store.workspaceId,
         agentId: pmAgentId,
@@ -163,15 +166,17 @@ export class TopologyManager {
     commandId: string,
     input: MemberSettings & {
       readonly agentId: string;
+      readonly projectId?: string;
       readonly ownerWaveId?: string;
       readonly writableRoots?: readonly string[];
       readonly sharedReadOnlyDeps?: readonly string[];
     },
   ): { readonly replayed: boolean; readonly worker: AgentPrincipal } {
     const verified = this.policyGate.assertPrincipalActive(pm);
-    if (verified.role !== 'pm' || !verified.projectId)
-      deny(`Only a Project PM may spawn workers (caller="${verified.agentId}")`);
-    const projectId = verified.projectId;
+    const projectId = verified.projectId ?? input.projectId;
+    if (!projectId || (input.projectId && input.projectId !== projectId) ||
+        (verified.role !== 'pm' && !(verified.role === 'chief' && this.store.getProject(projectId)?.pmAgentId === null)))
+      deny('Worker creation requires the project coordinator');
     const project = this.store.getProject(projectId);
     if (project && ['archived', 'draining'].includes(project.status))
       conflict('PROJECT_ARCHIVED', `Cannot spawn worker in archived project "${projectId}"`);
@@ -252,15 +257,17 @@ export class TopologyManager {
   setWorkerActive(
     pm: AgentPrincipal,
     commandId: string,
-    input: { readonly agentId: string; readonly active: boolean; readonly retire?: boolean },
+    input: { readonly agentId: string; readonly projectId?: string; readonly active: boolean; readonly retire?: boolean },
   ): { readonly replayed: boolean; readonly agentId: string; readonly active: boolean; readonly generation: number } {
     const verified = this.policyGate.assertPrincipalActive(pm);
-    if (verified.role !== 'pm' || !verified.projectId)
-      deny(`Only a Project PM may manage workers (caller="${verified.agentId}")`);
+    const projectId = verified.projectId ?? input.projectId;
+    if (!projectId || (input.projectId && input.projectId !== projectId) ||
+        (verified.role !== 'pm' && !(verified.role === 'chief' && this.store.getProject(projectId)?.pmAgentId === null)))
+      deny('Only the project coordinator may manage workers');
     const actorKey = formatAgentActorKey(verified.agentId);
     const { replayed, result } = command(this.store, actorKey, commandId, 'org.worker.active', input, () => {
       const target = required(this.store.getPrincipal(input.agentId), 'Worker', input.agentId);
-      if (target.role !== 'worker' || target.projectId !== verified.projectId)
+      if (target.role !== 'worker' || target.projectId !== projectId)
         deny(`PM "${verified.agentId}" cannot manage agent "${input.agentId}" outside project "${verified.projectId}"`);
       // Bump generation on deactivation so any previously issued token is immediately revoked (403)!
       if (input.active && target.tenure === 'ephemeral' && this.store.getWave(target.ownerWaveId!)?.status !== 'running')
@@ -276,7 +283,7 @@ export class TopologyManager {
       if (!input.active) this.store.clearSessionCheckpoint(this.store.workspaceId + ':' + target.agentId);
       this.store.appendEvent('org.worker_updated', {
         agentId: target.agentId,
-        projectId: verified.projectId,
+        projectId,
         active: input.active,
         generation: nextGen,
         updatedBy: verified.agentId,

@@ -107,7 +107,7 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
       }
       if (!action) throw new Error('Enter a message or run --wave <id>');
       if (name === 'chat' && (projectId || workers)) throw new Error('Use run to submit project tasks');
-      return output('workspace.submit', { mode: name, text: args.slice(1).join(' '), projectId, requestedWorkerIds, readOnly: flags['read-only'] === true });
+      return output('workspace.submit', { mode: name, text: args.slice(1).join(' '), projectId, requestedWorkerIds, worker: flags.worker, readOnly: flags['read-only'] === true });
     }
     case 'model': {
       if (!action || action === 'list') return output('model.list');

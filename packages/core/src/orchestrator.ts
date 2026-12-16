@@ -488,9 +488,12 @@ export class AgoraOrchestrator {
   }
 
   /** Fulfil an explicit staffing request before dispatch, using the project's PM and existing Worker lifecycle. */
-  ensureRequestedWorkers(waveId: string, pm: AgentPrincipal, workerIds: unknown, models: Record<string, ModelInput> = {}): void {
+  ensureRequestedWorkers(waveId: string, pm: AgentPrincipal, workerIds: unknown, models: Record<string, ModelInput> = {}, requestedProject?: string): void {
     const owner = this.policyGate.assertPrincipalActive(pm);
-    if (owner.role !== 'pm' || !owner.projectId) throw new PolicyForbiddenError('Worker requests require a project PM');
+    const projectId = owner.projectId ?? requestedProject;
+    if (!projectId || (requestedProject && requestedProject !== projectId) ||
+        (owner.role !== 'pm' && !(owner.role === 'chief' && this.store.getProject(projectId)?.pmAgentId === null)))
+      throw new PolicyForbiddenError('Worker requests require the project coordinator');
     if (
       !Array.isArray(workerIds) || !workerIds.length ||
       workerIds.some(id => typeof id !== 'string' || !id || /\s/.test(id)) ||
@@ -498,18 +501,18 @@ export class AgoraOrchestrator {
     ) {
       invalid('INVALID_WORKER_REQUEST', 'Provide distinct, non-empty Worker IDs without whitespace');
     }
-    if (this.isProjectPausedOrArchived(owner.projectId))
+    if (this.isProjectPausedOrArchived(projectId))
       conflict('PROJECT_PAUSED', 'Cannot create workers in an inactive project');
     // Validate the entire list before creating any member. Repeating the same IDs never rotates a live generation.
     const wave = required(this.store.getWave(waveId), 'Wave', waveId);
     const choice = (id: string) => models[id] ?? (workerIds.length === 1 ? requestedModel(wave.goal) : undefined);
     const missing = workerIds.filter(id => {
       const current = this.store.getPrincipal(id);
-      if (!current || (!current.active && current.tenure === 'ephemeral' && current.projectId === owner.projectId)) return true;
+      if (!current || (!current.active && current.tenure === 'ephemeral' && current.projectId === projectId)) return true;
       if (current.tenure === 'ephemeral' && current.ownerWaveId !== waveId)
         conflict('WORKER_BUSY', '临时成员已绑定其他目标 ' + id);
       if (choice(id)) requireModel(this, current, choice(id));
-      if (current.role !== 'worker' || current.projectId !== owner.projectId || !current.active)
+      if (current.role !== 'worker' || current.projectId !== projectId || !current.active)
         conflict('WORKER_ID_CONFLICT', `Worker ID "${id}" is already in use or retired`);
       return false;
     });
@@ -519,7 +522,7 @@ export class AgoraOrchestrator {
     this.budgetTracker.assertCanSpawnNewWork(waveId);
     this.store.transaction(() => {
       for (const agentId of missing) {
-        this.topologyManager.createWorker(owner, `requested-worker:${randomUUID()}`, { ...choice(agentId), agentId, ownerWaveId: waveId });
+        this.topologyManager.createWorker(owner, `requested-worker:${randomUUID()}`, { ...choice(agentId), agentId, projectId, ownerWaveId: waveId });
       }
     });
   }
@@ -883,7 +886,7 @@ export class AgoraOrchestrator {
   async intervene(actor: ActorKey, agentId: string, text: string) {
     const target = this.store.getPrincipal(agentId);
     if (!target?.active || !text.trim()) invalid('INVALID_MESSAGE', 'Choose an active member and enter a message');
-    const manager = target.role === 'worker' ? this.policyGate.resolveProjectPm(target.projectId!)
+    const manager = target.role === 'worker' ? this.policyGate.projectCoordinator(target.projectId!)
       : target.role === 'pm' ? this.store.listPrincipals().find(p => p.active && p.role === 'chief') : undefined;
     const body = '[human_override] ' + text;
     const targetScope = target.projectId ? 'project:' + target.projectId : 'root';
