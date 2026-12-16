@@ -84,6 +84,7 @@ export class IsolationRequirementError extends Error {
     readonly engineKind: EngineKind,
     readonly requestedMode: IsolationMode,
     message: string,
+    readonly unverifiedVersion?: string,
   ) {
     super(message);
     this.name = 'IsolationRequirementError';

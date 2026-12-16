@@ -82,7 +82,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       const detail = strict
         ? `strict mode requires OS-enforced read isolation, currently verified as advisory on ${platform}`
         : exactVerified ? 'write-sandboxed verified (write=enforced, read=advisory — explicit notice per Rev 2.3 §3.4)'
-          : `unverified version for ${platform} (verified: ${versions}); openSession will fail closed until live probes verify`;
+          : `当前版本在 ${platform} 上未验证，无法启动会话。已验证版本 ${versions}。请更新 Agora 或选择已验证的引擎。`;
       check(name, strict ? 'error' : exactVerified ? 'ok' : 'warn', `${label}@${detected}: ${detail}`, {
         detected, exactVerified, verifiedWriteIsolation: exactVerified ? 'enforced' : 'unknown',
         verifiedReadIsolation: strict || exactVerified ? 'advisory' : 'unknown',
@@ -169,8 +169,9 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
 }
 
 export function formatDoctorReport(report: DoctorReport): string {
+  const status = !report.healthy ? 'ISSUES FOUND' : report.checks.some(c => c.status === 'warn') ? 'WARNINGS' : 'HEALTHY';
   const lines: string[] = [
-    `AgentAgora Doctor (${report.healthy ? 'HEALTHY' : 'ISSUES FOUND'}) · ${report.platform}/${report.arch} · Node ${report.nodeVersion} · mode=${report.requestedIsolationMode}`,
+    `AgentAgora Doctor (${status}) · ${report.platform}/${report.arch} · Node ${report.nodeVersion} · mode=${report.requestedIsolationMode}`,
   ];
   for (const c of report.checks) {
     const icon = c.status === 'ok' ? '[OK]' : c.status === 'warn' ? '[WARN]' : '[ERROR]';

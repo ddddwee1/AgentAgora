@@ -17,6 +17,7 @@ import { EntityNotFoundError } from './errors.js';
 export { validName } from './org/team.js';
 import { validateFocus } from './org/repositories.js';
 import { trustLevel } from './runtime/trust.js';
+import { sessionStartFailure } from './runtime/dispatch.js';
 import { workspaceModels } from './org/models.js';
 import { MAX_YAML_ALIAS_COUNT, isPlainRecord, readOwnRecord, readOwnValue } from './org/yaml-config.js';
 import { readConfig, fingerprint } from './org/config-file.js';
@@ -140,6 +141,16 @@ export class UserWorkspace {
   }
 
   async submit(actor: ActorKey, commandId: string, input: Submission): Promise<unknown> {
+    try {
+      return await this.routeSubmission(actor, commandId, input);
+    } catch (error) {
+      const startupError = sessionStartFailure(error);
+      if (!startupError) throw error;
+      return { status: 'failed', reason: 'session_start_failed', startupError, exitCode: 1 };
+    }
+  }
+
+  private async routeSubmission(actor: ActorKey, commandId: string, input: Submission): Promise<unknown> {
     const { org } = this;
     const { store } = org;
     const chief = this.chief();
@@ -277,6 +288,8 @@ export class UserWorkspace {
           await org.dispatchCoordinationTurn(chief.agentId, { waveId, scopes: ['root', 'council'], prompt });
         } catch (error) {
           if (!org.models.holds.some(h => h.waveId === waveId)) {
+            const startupError = sessionStartFailure(error);
+            if (startupError) return { waveId, status: 'failed', reason: 'session_start_failed', startupError, exitCode: 1 };
             throw new Error('Launch failed for ' + waveId + ' · ' + (error as Error).message);
           }
         }
@@ -290,6 +303,7 @@ export class UserWorkspace {
       const a = store.listArtifacts(t.taskId).at(-1);
       return { ...fields(t, 'taskId', 'title', 'assignee', 'status'),
         version: a?.versionRef, evidence: a?.evidence, verdict: a?.verdict, review: a?.verdictNote,
+        startupError: t.status === 'failed' ? store.getSetting<string>('startupError:' + t.taskId) : undefined,
         worktreeIssue: org.parallel.state(t.taskId)?.issue,
         worktrees: store.listWorktreeRecords({ taskId: t.taskId }).map(w => ({ id: w.worktreeId, status: w.status })) };
     });

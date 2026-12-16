@@ -42,7 +42,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   status | attach | reconcile | tui | doctor | commons | preset | /compare | /peer | /review | /plan-exec
 `;
 
-type Result = { status?: string; deliveries?: { status: string }[]; file?: string; preview?: boolean; yaml?: string; missingDeliveries?: string[]; exitCode?: number; modelRequests?: ModelHold[]; waveId?: string; answer?: string; reason?: string };
+type Result = { status?: string; startupError?: string; deliveries?: { status: string; startupError?: string }[]; file?: string; preview?: boolean; yaml?: string; missingDeliveries?: string[]; exitCode?: number; modelRequests?: ModelHold[]; waveId?: string; answer?: string; reason?: string };
 export function showResult(io: CliIo, result: Result, json: boolean) {
   if (!result) { io.stdout('null\n'); return 0; }
   io.onResult?.(result);

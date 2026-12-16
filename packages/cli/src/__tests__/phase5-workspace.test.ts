@@ -5,6 +5,9 @@ import { PassThrough } from 'node:stream';
 import { startOrgTreeTui, inputViewport } from '../tui/index.js';
 import { dirname, join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { AdapterCapabilityError, evaluateIsolationCapabilities } from '@agora/adapters';
+import { commandReceipt } from '../tui/results.js';
+import { conversationPage } from '../tui/history.js';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
 import { type AgoraOrchestrator, ManualClock, openWorkspace } from '@agora/core';
 import { AgoraDaemonClient, AgoraDaemonServer } from '@agora/daemon';
@@ -1179,6 +1182,52 @@ it('runs the configured peer pair with no PM, including after reload', async () 
   const direct = await a.cli('run', 'individual', '--project', 'web', '--worker', 'gemini');
   expect(direct.code, direct.err).toBe(0);
   expect(a.turns.mock.calls.slice(-2).map(([c]) => c.hostSessionId)).toEqual(['test:web/gemini', 'test:chief']);
+});
+
+it('explains a rejected AGY handshake to a trusted Chief and persists the reason without starting a turn', async () => {
+  const a = await setup(true);
+  expect((await a.cli('trust', 'trusted')).code).toBe(0);
+  a.open.mockImplementationOnce(async input => {
+    evaluateIsolationCapabilities({
+      engineKind: 'agy-acp', engineVersion: '1.5.9999', platform: 'darwin',
+      cwd: input.cwd, fileScope: input.principal.fileScope, requestedIsolationMode: 'write-sandboxed',
+      steer: true, interactiveApproval: true,
+    });
+    throw new Error('Expected unknown version to be rejected');
+  });
+  const result = await a.cli('auto', 'test startup', '--json');
+  expect(result.code, result.err).toBe(1);
+  const {startupError} = result.data.deliveries[0];
+  expect(startupError).toContain('AGY 1.5.9999');
+  expect(startupError).toContain('未发送给模型');
+  expect(startupError).toContain('agora doctor');
+  expect(commandReceipt(['auto'], result.out)).toContain(startupError);
+  expect(a.turns).not.toHaveBeenCalled();
+  expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
+  expect(a.org.store.listAttempts()).toHaveLength(1);
+  await a.restart();
+  expect(a.org.buildWorkspaceSnapshot().tasks[0]).toMatchObject({status: 'failed', startupError});
+  const history = conversationPage('chief', a.org.store.listEventsAfter(0, 100));
+  expect(history.filter(line => line.text === startupError)).toHaveLength(1);
+  const repeat = await a.cli('run', '--wave', result.data.waveId);
+  expect(repeat.data.deliveries[0].startupError).toBe(startupError);
+  expect(a.turns).not.toHaveBeenCalled();
+  a.propose('recovered');
+  const next = await a.cli('auto', 'new request', '--json');
+  expect(next.code).toBe(0);
+  expect(next.data.deliveries[0].startupError).toBeUndefined();
+  expect(a.turns).toHaveBeenCalledTimes(1);
+});
+
+it('reports session startup errors on the conversation path without echoing private engine details', async () => {
+  const a = await setup(true);
+  a.open.mockRejectedValueOnce(new AdapterCapabilityError('agy-acp', 'private initialization details'));
+  const result = await a.cli('chat', 'check', '--json');
+  expect(result.code).toBe(1);
+  expect(result.data.reason).toBe('session_start_failed');
+  expect(commandReceipt(['chat'], result.out)).toContain('AGY');
+  expect(result.out + result.err).not.toContain('private initialization details');
+  expect(a.turns).not.toHaveBeenCalled();
 });
 
 it('uses an ordinary reply for single-turn delivery and never fabricates a passing check', async () => {

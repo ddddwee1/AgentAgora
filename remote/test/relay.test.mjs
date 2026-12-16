@@ -120,6 +120,7 @@ test('authenticated viewers follow only shared sessions, including after a relay
       } },
       async (args) => {
         actions.push([workspaceId, args]);
+        if (args[1] === 'cannot-start') return { ok: false, message: 'AGY 会话未启动，本轮未发送给模型。' };
         if (args[1] === 'successful-task') writeFileSync(join(source, 'README.md'), 'changes');
         return { ok: args[1] !== 'failed-task', delivered: args[0] === 'run' };
       },
@@ -180,6 +181,15 @@ test('authenticated viewers follow only shared sessions, including after a relay
     await waitFor(() => events.find((e) => e.type === 'result' && e.body.id === goal));
     assert.equal(upgrades, goal === 'successful-task' ? 1 : 0);
   }
+  const rejected = { id: 'startup-failure', args: ['auto', 'cannot-start'] };
+  for (let n = 1; n <= 2; n++) {
+    send('action', second, rejected);
+    const reply = await waitFor(() => events.filter(e => e.type === 'result' && e.body.id === rejected.id)[n - 1]);
+    assert.equal(reply.body.ok, false);
+    assert.equal(reply.body.message, 'AGY 会话未启动，本轮未发送给模型。');
+  }
+  assert.equal(actions.filter(([, args]) => args[1] === 'cannot-start').length, 1);
+  assert.equal(upgrades, 1);
   const closed = once(viewer, 'close');
   assert.equal((await post('logout', {}, cookie)).status, 204);
   assert.equal((await closed)[0], 4001);

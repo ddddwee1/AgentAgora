@@ -190,6 +190,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ...(task.deliveryState === 'delivered' ? ['已交付 · 未独立审核'] : task.deliveryState === 'accepted' ? ['已独立审核'] : []),
     ...(task.lastCheck ? [task.lastCheck.name + (task.lastCheck.ok ? ' 通过' : ' 失败') + (task.lastCheck.reused ? ' · 复用' : '')] : []),
     ...(task.fileCount !== undefined ? ['可识别变更文件  ' + task.fileCount] : []),
+    ...(task.startupError ? [task.startupError] : []),
     ...(task.reviewHold ? [task.reviewHold] : []),
     ...(task.readOnly ? ['只读任务'] : []),
     ...(task.worktree ? [task.worktree.id + ' · ' + {

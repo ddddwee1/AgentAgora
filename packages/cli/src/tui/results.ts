@@ -7,7 +7,7 @@ export const taskLabels: Record<TaskStatus, string> = {
   cancelled: '已取消', superseded_by_quorum: '已收束',
 };
 
-type Delivery = { verdict?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
+type Delivery = { startupError?: string; verdict?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
 
 const waveLabels: Record<string, string> = {
   ...taskLabels, partial_success: '部分完成', awaiting_human: '等待处理',
@@ -20,11 +20,12 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   let result;
   try { result = JSON.parse(text); } catch { return text; }
   if (!result || typeof result !== 'object') return text;
+  if (result.startupError) return result.startupError;
   if (result.reviewer?.agentId) {
     const r = result.reviewer;
     return ['直接审阅 · ' + r.agentId + ' · ' + [r.model, r.effort].filter(Boolean).join(' · '),
       waveLabels[result.status] ?? result.status, ...((result.deliveries ?? []) as Delivery[]).map(d =>
-        [d.evidence, d.review].filter(Boolean).join('\n'))].filter(Boolean).join('\n');
+        [d.startupError, d.evidence, d.review].filter(Boolean).join('\n'))].filter(Boolean).join('\n');
   }
   if (Array.isArray(result)) {
     if (args[0] !== 'model') return text;
@@ -42,6 +43,7 @@ export function commandReceipt(args: string[], output: string, focused?: string)
       lines.push([taskLabels[d.status], d.assignee, d.title, d.version].filter(Boolean).join(' · '));
       if (d.verdict === 'delivered') lines.push('  已交付 · 未独立审核' + (d.evidence && focused !== d.assignee ? '\n' + d.evidence : ''));
       else if (d.verdict === 'accepted') lines.push('  已独立审核');
+      if (d.startupError) lines.push('  ' + d.startupError);
       if (d.worktreeIssue) lines.push('  工作副本  ' + d.worktreeIssue);
       if (d.review) lines.push('  验收意见  ' + d.review);
     }

@@ -53,7 +53,7 @@ export class WorkspaceStateStore extends SqlStore {
       const verdicts = new Map(artifacts.map(a => [a.taskId, a.verdict]));
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
         WHERE workspace_id = ? AND (key GLOB 'autoTree:*' OR key GLOB 'reviewHold:*' OR key GLOB 'usage:*'
-          OR key GLOB 'files:*' OR key GLOB 'checkResult:*' OR key = 'local.trust')`).all(this.workspaceId)
+          OR key GLOB 'files:*' OR key GLOB 'startupError:*' OR key GLOB 'checkResult:*' OR key = 'local.trust')`).all(this.workspaceId)
         .map(row => [String(row.key), JSON.parse(String(row.value)) as unknown]));
       return {
         workspaceId: this.workspaceId,
@@ -67,6 +67,7 @@ export class WorkspaceStateStore extends SqlStore {
         tasks: this.listTasks().map(({ prePauseStatus: _p, pausedAt: _pa, targetDir: _td, ...task }): Task => {
           task.progress = meta.get('usage:task:' + task.taskId) as Task['progress'];
           task.deliveryState = verdicts.get(task.taskId);
+          if (task.status === 'failed') task.startupError = meta.get('startupError:' + task.taskId) as Task['startupError'];
           task.fileCount = meta.get('files:' + task.taskId) as Task['fileCount'];
           task.lastCheck = meta.get('checkResult:' + task.taskId) as Task['lastCheck'];
           const data = meta.get('autoTree:' + task.taskId) as AutomaticTree | undefined;

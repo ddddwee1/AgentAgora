@@ -191,18 +191,21 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
       return false;
     }
     const result = await remote.perform(args, target);
-    if (result.message && !result.message.startsWith('任务已完成，未升级')) store.note(target, result.message);
+    if (result.ok && result.message && !result.message.startsWith('任务已完成，未升级')) store.note(target, result.message);
     return result.ok;
   };
   const execute = async (args: string[], target: string) => {
     if (!store || closed) return { ok: false };
     let delivered = false;
+    let startupError: string | undefined;
     const output = (value: string) => { if (!closed) store?.note(target, value.trimEnd()); };
     const auto = args[0] === 'auto' || args[0] === 'chat';
     const code = await runCli([...args, ...(auto ? ['--json'] : []), '--socket', options.socketPath,
       '--workspace', store.getViewState().workspaceId], {
       signal: foreground.signal,
       onResult: summary => {
+        startupError = summary.startupError ?? (Array.isArray(summary.deliveries)
+          ? summary.deliveries.find(d => d.startupError)?.startupError : undefined);
         delivered = ['run', 'auto'].includes(args[0]!) && !!summary.waveId &&
           summary.status === 'succeeded' && summary.exitCode === 0 &&
           summary.reason === 'completed' && !!summary.deliveries?.some(d => d.status === 'succeeded');
@@ -214,7 +217,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
       stderr: output,
     });
     scheduleSnapshotRefresh();
-    return { ok: code === 0, delivered };
+    return { ok: code === 0, delivered, message: startupError };
   };
 
   const remote = new RemoteSession(store, client, execute, undefined, options.selfDevRoot);
