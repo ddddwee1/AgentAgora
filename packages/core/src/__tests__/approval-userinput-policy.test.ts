@@ -489,7 +489,7 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     expect(raceRes.approval.decisionState).toBe('decided');
     expect(raceRes.approval.deliveryState).toBe('closed_unknown');
 
-    // 4. Unattended expiry across ALL 3 categories: native_tool (fail-closed deny), user_input (expired), asset_promotion (expired, no publish)
+    // 4. Unattended expiry across ALL 3 categories: native_tool (fail-closed deny), user_input (expired), plan approval (expired)
     const expDeliveries: Array<{ ref: NativeApprovalRef; decision: unknown }> = [];
     const expNative = orch.approvalHub.recordNativeToolApproval({
       attemptId: 'att-exp',
@@ -503,15 +503,10 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       summary: 'Unattended tool',
       timeoutMs: 5_000,
     });
-    const expAsset = orch.approvalHub.recordAssetPromotionApproval({
-      assetRef: {
-        assetType: 'skill',
-        assetId: 'skill-01',
-        candidateSnapshotHash: 'sha256:abc',
-        targetScope: 'commons',
-      },
-      summary: 'Promote skill-01',
-      timeoutMs: 5_000,
+    const expPlan = orch.approvalHub.recordPlanApproval({
+      planRef:{requestId:'req-test',artifactId:'test',versionRef:'v1',revision:1,contentHash:'test'},
+      summary:'Approve execution',
+      timeoutMs:5_000,
     });
     const expUi = orch.approvalHub.recordUserInputRequest({
       taskId: task.taskId,
@@ -536,13 +531,13 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     const expiredUis = orch.approvalHub.sweepExpiredUserInputs(clock.now());
 
     expect(expiredAprs).toContain(expNative.approvalId);
-    expect(expiredAprs).toContain(expAsset.approvalId);
+    expect(expiredAprs).toContain(expPlan.approvalId);
     expect(expiredUis).toContain(expUi.inputId);
     // Native tool sent fail-closed deny!
     expect(expDeliveries).toHaveLength(1);
     expect(expDeliveries[0]?.decision).toBe('deny');
     expect(orch.store.getApproval(expNative.approvalId)?.decisionState).toBe('expired');
-    expect(orch.store.getApproval(expAsset.approvalId)?.decisionState).toBe('expired');
+    expect(orch.store.getApproval(expPlan.approvalId)?.decisionState).toBe('expired');
     expect(orch.store.getUserInput(expUi.inputId)?.status).toBe('expired');
 
     // Late human answer to expired user_input is rejected!
@@ -777,12 +772,7 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     expect(() => gate.assertCanReadChannel(pm1, 'project:p2')).toThrow(PolicyForbiddenError);
     expect(() => gate.assertCanReadChannel(pm1, formatPmDmScope('p2', 'p3'))).toThrow(PolicyForbiddenError);
 
-    // Board & L1 ACLs
-    expect(() => gate.assertCanAccessProjectL1(chief, 'p1', 'read')).toThrow(PolicyForbiddenError);
-    expect(() => gate.assertCanAccessProjectL1(w1, 'p2', 'read')).toThrow(PolicyForbiddenError);
-    expect(() => gate.assertCanAccessProjectL1(w1, 'p1', 'read')).not.toThrow();
-    expect(() => gate.assertCanAccessProjectL1(w1, 'p1', 'approve')).toThrow(PolicyForbiddenError);
-    expect(() => gate.assertCanAccessProjectL1(pm1, 'p1', 'approve')).not.toThrow();
+    // Board permissions
     expect(() => gate.assertCanAccessBoard(w1, 'council', 'publish_contract')).toThrow(PolicyForbiddenError);
     expect(() => gate.assertCanAccessBoard(pm1, 'council', 'publish_contract')).not.toThrow();
 

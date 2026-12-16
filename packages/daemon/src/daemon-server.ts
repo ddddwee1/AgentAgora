@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import type { ActorKey, ConcurrencyConfig } from '@agora/protocol';
 import { DaemonRpcRequestSchema, formatUserActorKey } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, UserWorkspace, CommonsCoordinator, EntityNotFoundError,
+  type AgoraOrchestrator, UserWorkspace, EntityNotFoundError,
   GlobalDirectoryLockCoordinator, ThreePoolScheduler,
 } from '@agora/core';
 import { AgentTokenAuthority, createStdioMcpServerSpec, RoleScopedMcpRouter } from '@agora/mcp-server';
@@ -23,10 +23,6 @@ export interface AgoraDaemonServerOptions {
   readonly globalConcurrency?: ConcurrencyConfig;
   /** Optional explicit Daemon-wide resident process cap shared across all registered workspaces. */
   readonly globalMaxResidentProcesses?: number;
-  /** Optional L2 Commons directory managed exclusively by this Daemon's CommonsCoordinator. */
-  readonly commonsDir?: string;
-  /** Optional pre-created CommonsCoordinator instance shared across all registered workspaces. */
-  readonly commonsCoordinator?: CommonsCoordinator;
   /** Bounded per-client socket buffer threshold (bytes) above which transient deltas are dropped for slow attach clients. */
   readonly slowClientDeltaDropHighWaterBytes?: number;
   /** Bounded per-client socket buffer threshold (bytes) above which persistent events degrade to snapshot catch-up. */
@@ -47,8 +43,6 @@ export class AgoraDaemonServer {
   private readonly tokenAuthority: AgentTokenAuthority;
   private globalScheduler: ThreePoolScheduler | null = null;
   private readonly globalLockCoordinator = new GlobalDirectoryLockCoordinator();
-  private commonsCoordinator: CommonsCoordinator | null;
-  private readonly ownsCommonsCoordinator: boolean;
   private readonly slowClientHighWaterBytes: number;
   private readonly slowClientCatchupHighWaterBytes: number;
   private server: Server | null = null;
@@ -74,22 +68,6 @@ export class AgoraDaemonServer {
       this.slowClientHighWaterBytes * 2,
       options.slowClientPersistentCatchupHighWaterBytes ?? 256 * 1024,
     );
-    if (options.commonsCoordinator) {
-      this.commonsCoordinator = options.commonsCoordinator;
-      this.ownsCommonsCoordinator = false;
-    } else if (options.commonsDir) {
-      this.commonsCoordinator = null;
-      this.ownsCommonsCoordinator = true;
-    } else {
-      this.commonsCoordinator = null;
-      this.ownsCommonsCoordinator = false;
-    }
-  }
-
-  getCommonsCoordinator(): CommonsCoordinator | null {
-    if (!this.commonsCoordinator && this.ownsCommonsCoordinator && this.options.commonsDir)
-      this.commonsCoordinator = new CommonsCoordinator({ commonsDir: this.options.commonsDir });
-    return this.commonsCoordinator;
   }
 
   getDroppedTransientDeltaCount(): number {
@@ -165,8 +143,6 @@ export class AgoraDaemonServer {
         ];
       });
     }
-    if (this.commonsCoordinator || this.ownsCommonsCoordinator)
-      orchestrator.attachCommonsCoordinator(this.commonsCoordinator ?? (() => this.getCommonsCoordinator()));
   }
 
   getWorkspace(workspaceId: string): AgoraOrchestrator {
@@ -215,9 +191,6 @@ export class AgoraDaemonServer {
       } catch {
         // ignore
       }
-    }
-    if (this.ownsCommonsCoordinator && this.commonsCoordinator) {
-      this.commonsCoordinator.close();
     }
   }
 
@@ -443,7 +416,6 @@ export class AgoraDaemonServer {
 
       // Synchronous replies (especially attach) must precede notifications from the next request.
       const result = routeWorkspace(req, ws, userWorkspace, actorKey, commandId,
-        req.method.startsWith('commons.') ? this.getCommonsCoordinator() : this.commonsCoordinator,
         this.mcpRouters.get(workspaceId), sendFrame, setAttachCleanup);
       sendFrame({ id: reqId, result: result instanceof Promise ? await result : result });
     } catch (error) {

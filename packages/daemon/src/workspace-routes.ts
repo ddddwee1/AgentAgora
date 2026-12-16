@@ -8,62 +8,18 @@ import {
 import { randomUUID } from 'node:crypto';
 import {
   allowedChecks, catalogChoice, consult, type AgoraOrchestrator, type InboxDeliveryStatus, type WorktreeOperationPhase, UserWorkspace, validName,
-  CommonsCoordinator, EntityNotFoundError,
+  readLibrary, EntityNotFoundError,
 } from '@agora/core';
 import { RoleScopedMcpRouter } from '@agora/mcp-server';
 
 type Params = Record<string, unknown>;
 
-function commonsRoute(method: string, p: Params, actor: ActorKey, commons: CommonsCoordinator | null) {
-  if (method === 'commons.status') return commons?.getStatus() ?? null;
-  if (!commons) throw new EntityNotFoundError('CommonsCoordinator', 'global');
-  const git = {
-    ...(typeof p.remote === 'string' ? { remote: p.remote } : {}),
-    ...(typeof p.branch === 'string' ? { branch: p.branch } : {}),
-  };
-  const filter = {
-    ...(typeof p.name === 'string' ? { name: p.name } : {}),
-    ...(typeof p.onlyEnabled === 'boolean' ? { onlyEnabled: p.onlyEnabled } : {}),
-  };
-  switch (method) {
-    case 'commons.reindex': return commons.rebuildDerivedIndex();
-    case 'commons.sync': return commons.sync(git);
-    case 'commons.kb_read': return { entry: commons.readKnowledge(String(p.entryId)) };
-    case 'commons.kb_search':
-      return { entries: commons.searchKnowledge(String(p.query ?? ''), {
-        ...(typeof p.includeSuperseded === 'boolean' ? { includeSuperseded: p.includeSuperseded } : {}),
-        ...(typeof p.limit === 'number' ? { limit: p.limit } : {}),
-      }) };
-    case 'commons.tools_list': return { tools: commons.listL2Tools(filter), localPolicy: commons.getLocalPolicy() };
-    case 'commons.skills_list': return { skills: commons.listL2Skills(filter) };
-    case 'commons.tool_rollback': return commons.rollbackLocalTool(String(p.name));
-    case 'commons.tool_enable':
-    case 'commons.skill_enable': {
-      const enable = method === 'commons.tool_enable' ? 'enableLocalTool' : 'enableLocalSkill';
-      return commons[enable](String(p.name), String(p.version)).then(policy => ({ policy }));
-    }
-    case 'commons.tool_revoke':
-    case 'commons.skill_revoke': {
-      const tool = method === 'commons.tool_revoke';
-      const name = String(p.name);
-      const version = String(p.version);
-      const reason = typeof p.reason === 'string' && p.reason ? p.reason : 'Revoked by operator';
-      if (p.global === true) {
-        const revoke = tool ? 'revokeGlobalTool' : 'revokeGlobalSkill';
-        return commons[revoke]({ name, version, reason, revokedBy: actor, ...git }).then(res => ({ scope: 'global', ...res }));
-      }
-      const revoke = tool ? 'revokeLocalTool' : 'revokeLocalSkill';
-      return commons[revoke](name, version, reason).then(policy => ({ scope: 'local', policy }));
-    }
-  }
-}
-
 export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, userWorkspace: UserWorkspace,
-  actorKey: ActorKey, commandId: string, fallback: CommonsCoordinator | null, router: RoleScopedMcpRouter | undefined,
+  actorKey: ActorKey, commandId: string, router: RoleScopedMcpRouter | undefined,
   sendFrame: (frame: Params) => void, setAttachCleanup: (unsubscribe: () => void) => void): unknown {
   const { params: p, method } = req;
   const { workspaceId, store } = ws;
-  if (method.startsWith('commons.')) return commonsRoute(method, p, actorKey, ws.getCommonsCoordinator() ?? fallback);
+  if (method === 'workspace.library') return readLibrary(ws, p);
   const operator = () => {
     const id = typeof p.callerAgentId === 'string' ? p.callerAgentId : 'chief';
     const caller = store.getPrincipal(id) ?? store.listPrincipals().find(a => a.active && (a.role === 'chief' || a.role === 'pm'));
@@ -122,7 +78,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       ws.models.refresh();
       return userWorkspace.submit(actorKey, commandId, {
         text: String(p.text ?? ''), mode: p.mode === 'chat' || p.mode === 'auto' || p.mode === 'setup' ? p.mode : 'run',
-        readOnly: p.readOnly === true, dryRun: p.dryRun === true, applyPreview: p.applyPreview === true,
+        worktree: p.worktree === true, readOnly: p.readOnly === true, dryRun: p.dryRun === true, applyPreview: p.applyPreview === true,
         projectId: typeof p.projectId === 'string' ? p.projectId : undefined,
         requestedWorkerIds: p.requestedWorkerIds as string[] | undefined,
         worker: typeof p.worker === 'string' ? p.worker : undefined,

@@ -148,6 +148,7 @@ test('M2-WT-PREPARE · prepare 意图持久化、崩溃未知态锁保护、禁�
     acceptanceCriteria: 'ok',
   });
 
+  for (const t of f.org.store.listTasks({waveId:wave.waveId})) f.org.parallel.isolate(t);
   await f.org.parallel.advance(wave);
   const auto1 = f.org.parallel.state(t1.taskId);
   const wt1 = f.org.store.getWorktreeRecord(auto1.id);
@@ -215,6 +216,7 @@ test('M2-WT-MERGE · merge 先落意图、Git 后提交前崩溃保护现场、�
     acceptor: 'chief',
     acceptanceCriteria: 'ok',
   });
+  for (const t of f.org.store.listTasks({waveId:wave.waveId})) f.org.parallel.isolate(t);
   await f.org.parallel.advance(wave);
   f.org.cancelTask('user:op', 'stop-t2', t2.taskId);
 
@@ -518,7 +520,7 @@ test('M2-F5-YAML · 运行期切模不回写 YAML，promote 默认继承声明�
     method: 'org.update_worker',
     params: { projectId: 'core', agentId: 'core/r-def', promote: true },
   });
-  await routeWorkspace(reqDef, f.org, user, formatUserActorKey('op'), 'cmd-u-def', null, router, () => {}, () => {});
+  await routeWorkspace(reqDef, f.org, user, formatUserActorKey('op'), 'cmd-u-def', router, () => {}, () => {});
 
   f.setOnTurn(async () => {
     router.callTool(auth.issue(chief), 'agora_configure', {
@@ -826,7 +828,7 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
     const orch = new AgoraOrchestrator({
       workspaceId: 'ws-r6d',
       dbPath: join(dir, 'state.sqlite'),
-      vaultBaseDir: join(dir, 'vault'),
+      worktreeBaseDir: join(dir, 'vault'),
       config: parseAgoraConfig({}),
       clock,
       providers: { 'scripted-mock': mock },

@@ -36,7 +36,7 @@ function createEnv(t, { onTurn } = {}) {
   const orch = new AgoraOrchestrator({
     workspaceId: 'ws-m1r',
     dbPath: join(dir, 'state.sqlite'),
-    vaultBaseDir: join(dir, 'vault'),
+    worktreeBaseDir: join(dir, 'vault'),
     config,
     clock,
     providers: { 'scripted-mock': mock },
@@ -249,11 +249,11 @@ test('M1-PLAN-GATE · 固定版本计划审批：验收后激活、绑定真实�
 
   const t1 = orch.store.listApprovals({ decisionState: 'pending' })[0];
   assert.ok(t1);
-  assert.notEqual(t1.assetRef.candidateSnapshotHash, planTask.taskId);
-  assert.match(t1.assetRef.candidateSnapshotHash, /^[a-f0-9]{64}$/);
-  assert.equal(t1.assetRef.artifactId, a1.artifactId);
-  assert.equal(t1.assetRef.revision, 1);
-  assert.equal(t1.assetRef.versionRef, 'plan-v1');
+  assert.notEqual(t1.planRef.contentHash, planTask.taskId);
+  assert.match(t1.planRef.contentHash, /^[a-f0-9]{64}$/);
+  assert.equal(t1.planRef.artifactId, a1.artifactId);
+  assert.equal(t1.planRef.revision, 1);
+  assert.equal(t1.planRef.versionRef, 'plan-v1');
 
   const waitSummary = orch.waveTracker.evaluateWaveSummary(wave.waveId);
   assert.equal(waitSummary.status, 'awaiting_human');
@@ -282,7 +282,7 @@ test('M1-PLAN-GATE · 固定版本计划审批：验收后激活、绑定真实�
   const t2 = orch.store.listApprovals({ decisionState: 'pending' })[0];
   assert.ok(t2);
   assert.notEqual(t2.approvalId, t1.approvalId);
-  assert.equal(t2.assetRef.revision, 2);
+  assert.equal(t2.planRef.revision, 2);
   await assert.rejects(
     () => orch.decideApproval('user:op', 'replay-old-ticket', { approvalId: t1.approvalId, decision: 'allow_once' }),
     AlreadyDecidedError,

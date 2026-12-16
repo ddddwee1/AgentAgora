@@ -101,18 +101,9 @@ export function activatePlanApprovalGate(
   };
   const approvalId = !gate.usedInitialApprovalId ? gate.initialApprovalId : `apr-${randomUUID().slice(0, 8)}`;
 
-  const approval = approvalHub.recordAssetPromotionApproval({
+  const approval = approvalHub.recordPlanApproval({
     approvalId,
-    assetRef: {
-      assetType: 'knowledge',
-      assetId: 'plan-gate:' + gate.gateRequestId,
-      candidateSnapshotHash: contentHash,
-      targetScope: 'project:' + gate.projectId,
-      artifactId: version.artifactId,
-      revision: version.revision,
-      versionRef: version.versionRef,
-      contentHash,
-    },
+    planRef: {requestId:gate.gateRequestId, ...version},
     summary: `Approve /plan-exec execution gate for "${gate.goal}" (wave=${gate.waveId}, planTask=${gate.planTaskId}, rev=${version.revision}, artifact=${version.artifactId}, versionRef=${version.versionRef}, hash=${contentHash.slice(0, 12)}, execTask=${gate.execTaskId})`,
   });
 
@@ -145,9 +136,9 @@ export function verifyPlanGateApproval(
 ):
   | { readonly valid: true }
   | { readonly valid: false; readonly reason: string } {
-  const ref = approval.assetRef;
-  if (approval.targetKind !== 'asset_promotion' || approval.decisionState !== 'pending' ||
-      !ref?.assetId.startsWith('plan-gate:') || !ref.artifactId)
+  const ref = approval.planRef;
+  if (approval.targetKind !== 'plan' || approval.decisionState !== 'pending' ||
+      !ref)
     return {valid:false, reason:'not a pending plan approval'};
 
   // The approval already identifies the immutable artifact. Follow that link
@@ -155,7 +146,7 @@ export function verifyPlanGateApproval(
   const artifact = store.getArtifact(ref.artifactId);
   const gate = artifact && getPlanApprovalGate(store, artifact.taskId);
   const version = gate?.boundVersion;
-  if (!gate || !version || gate.activeApprovalId !== approval.approvalId || ref.assetId !== 'plan-gate:' + gate.gateRequestId ||
+  if (!gate || !version || gate.activeApprovalId !== approval.approvalId || ref.requestId !== gate.gateRequestId ||
       (expectedWaveId !== undefined && gate.waveId !== expectedWaveId))
     return {valid:false, reason:'plan approval has been superseded'};
 
@@ -174,7 +165,7 @@ export function verifyPlanGateApproval(
       ref.revision !== version.revision || ref.versionRef !== version.versionRef)
     return {valid:false, reason:'accepted plan version changed'};
   const hash = computePlanArtifactHash(plan.taskId, plan.revision, latest);
-  if (version.contentHash !== hash || ref.candidateSnapshotHash !== hash || ref.contentHash !== hash)
+  if (version.contentHash !== hash || ref.contentHash !== hash)
     return {valid:false, reason:'immutable plan version hash mismatch'};
   return {valid:true};
 }

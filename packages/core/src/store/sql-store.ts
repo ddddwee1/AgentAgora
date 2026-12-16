@@ -6,8 +6,8 @@ import type {
 } from '@agora/protocol';
 import { AgoraCoreError, IdempotencyConflictError } from '../errors.js';
 import type {
-  StoredTask, StoredWave, StoredDependency, StoredKbPromotionProposal, StoredL1ToolCandidate,
-  StoredToolPromotionProposal, DirectoryLockRecord, BoardItemRecord, PersistedSessionCheckpoint,
+  StoredTask, StoredWave, StoredDependency,
+  DirectoryLockRecord, BoardItemRecord, PersistedSessionCheckpoint,
   WorktreeOperationIntentRecord, InboxDeliveryRecord,
 } from './records.js';
 import { createHash } from 'node:crypto';
@@ -37,9 +37,6 @@ interface Rows {
   approvals: ApprovalRecord & { hostSessionId: string | null; options: unknown[] };
   user_inputs: UserInputRecord;
   contracts: ContractRecord;
-  kb_promotions: StoredKbPromotionProposal;
-  tool_promotions: StoredToolPromotionProposal;
-  l1_tool_candidates: StoredL1ToolCandidate;
   worktrees: WorktreeRecord;
   worktree_operation_intents: WorktreeOperationIntentRecord;
   inbox_deliveries: InboxDeliveryRecord;
@@ -76,8 +73,6 @@ export function decode<K extends keyof Rows>(table: K, row: Record<string, unkno
     const { quorumMode: mode, quorumThreshold, ...rest } = fields;
     return { ...rest, quorum: { mode, threshold: mode === 'any' ? 1 : quorumThreshold } } as Rows[K];
   }
-  if (table === 'kb_promotions') Object.assign(fields, { assetId: fields.entryId, assetType: 'knowledge' });
-  if (table === 'kb_promotions' || table === 'tool_promotions') fields.targetScope ??= 'global';
   if (table === 'tasks') {
     if (!fields.readOnly) delete fields.readOnly;
     if (!fields.delivery) delete fields.delivery;
@@ -144,9 +139,9 @@ export abstract class SqlStore {
     }
     this.db = new DatabaseSync(options.dbPath);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
-    if (this.db.prepare("SELECT 1 FROM pragma_table_info('waves') WHERE name='budget_json'").get()) {
+    if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='approvals' AND NOT EXISTS (SELECT 1 FROM pragma_table_info('approvals') WHERE name='plan_ref_json')").get()) {
       this.db.close();
-      throw new Error('工作区数据格式不匹配。请用新的 AGORA_HOME 启动 v0.9。');
+      throw new Error('工作区数据格式不匹配。请用新的 AGORA_HOME 启动 v0.10。');
     }
     this.db.exec(ddl);
     this.db.exec(indexes);

@@ -17,7 +17,7 @@ function roleInstructions(principal: AgentPrincipal, custom?: string): string {
   return [
     custom ?? `Role: ${principal.role} (${principal.agentId})`,
     '优先用最简单的方法完成用户目标。保留已有改动，按需验证，说明受限项。只操作授权范围，推送、创建 PR、覆盖或丢弃改动须明确授权。',
-    '用户明确要求创建 Worker 时必须创建，按指定分工和型号执行。任务内用 agora_collaborate，个人工作可与 wait:false 请求并行。共享方案只传差异。最终回复即交付，特殊工具用 agora_more。',
+    '用户明确要求创建 Worker 时必须创建，按指定分工和型号执行，用 workerModels 逐人指定，用户要求的协作设 required:true。任务内用 agora_collaborate，个人工作可与 wait:false 请求并行。共享方案只传差异。最终回复即交付，用 agora_more 查找其他工具，agora_library 可读知识、工具和技能文件。',
     principal.role === 'chief' && '区分方案获认可、已实施、已验证。合并重复意见，只汇报结论、依据和未决项。简短总结尽量在 200 字内。跨项目委派用 requestedWorkerIds 和 workerModels 落实用户指定的成员和型号。',
   ].filter(Boolean).join('\n');
 }

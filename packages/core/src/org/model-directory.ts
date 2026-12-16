@@ -34,26 +34,3 @@ export function catalogChoice(request: string, catalogs: readonly ModelCatalog[]
   const selected = effort ?? embedded ?? row.defaultEffort;
   return { adapter: row.adapter, model: selected && row.variants?.[selected] || row.id, effort: selected };
 }
-
-// Natural-language hints constrain a single explicit staffing request only.
-// The text never changes delegate into consult, or appoints a different assignee.
-export function namedModel(goal: string, catalogs: readonly ModelCatalog[] = []) {
-  const text = normalize(goal);
-  const found = new Map<string, ModelChoice>();
-  for (const row of entries(catalogs)) {
-    for (const id of [row.id, row.label]) {
-      const name = normalize(id);
-      if (name.length < 5) continue;
-      const index = text.indexOf(name);
-      if (index < 0) continue;
-      const suffix = text.slice(index + name.length).replace(/^[、,，]?(?:with)?/, '');
-      const effort = EffortSchema.options.find(level => suffix.startsWith(level));
-      if (/[a-z0-9]/.test(suffix.charAt(0)) && !effort) continue;
-      if (/(不要(使用|用|拉起)?|别用|不用|禁止(使用)?|不使用|avoid|donotuse|insteadof)$/.test(text.slice(0, index))) continue;
-      found.set(row.adapter + '/' + row.id, { adapter: row.adapter, model: (effort && row.variants?.[effort]) || row.id, effort });
-    }
-  }
-  if (found.size !== 1) return;
-  const only = [...found.values()][0]!;
-  return { engineKind: only.adapter, model: only.model, effort: only.effort };
-}

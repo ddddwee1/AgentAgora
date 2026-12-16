@@ -26,6 +26,7 @@ describe('worktree journal', () => {
       });
 
       // Allocate automatic worktrees cleanly, then force t1 into an unprepared state to test prepare crash!
+      for (const t of env.org.store.listTasks({waveId:wave.waveId})) env.org.parallel.isolate(t);
       await env.org.parallel.advance(wave);
       const auto1 = env.org.parallel.state(t1.taskId)!;
       const wt1 = env.org.store.getWorktreeRecord(auto1.id)!;
@@ -152,6 +153,7 @@ describe('worktree journal', () => {
         acceptor: 'chief',
         acceptanceCriteria: 'ok',
       });
+      for (const t of env.org.store.listTasks({waveId:wave.waveId})) env.org.parallel.isolate(t);
       await env.org.parallel.advance(wave);
       env.org.cancelTask('user:op', 'cancel-t2', t2.taskId);
 
@@ -496,6 +498,7 @@ describe('worktree journal', () => {
       const t2 = env.org.store.createTask({
         waveId: wave.waveId, projectId: 'cli', title: 'Prep 2', assignee: 'cli/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
       });
+      for (const t of env.org.store.listTasks({waveId:wave.waveId})) env.org.parallel.isolate(t);
       await env.org.parallel.advance(wave);
       env.org.cancelTask('user:op', 'stop-t2', t2.taskId);
 
@@ -672,6 +675,7 @@ describe('worktree journal', () => {
       const t2 = env.org.store.createTask({
         waveId: wave.waveId, projectId: 'cli', title: 'CLI', assignee: 'cli/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
       });
+      for (const t of env.org.store.listTasks({waveId:wave.waveId})) env.org.parallel.isolate(t);
       await env.org.parallel.advance(wave);
       expect(t2.taskId).toBeTruthy();
       const auto1 = env.org.parallel.state(t1.taskId)!;

@@ -145,13 +145,8 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
 
       // Run the turn + create and decide an approval while Client 1 is disconnected!
       await orch.dispatchTaskAttempt(task.taskId, { prompt: 'EMIT_DELTAS_AND_FINAL' });
-      const apr = orch.approvalHub.recordAssetPromotionApproval({
-        assetRef: {
-          assetType: 'knowledge',
-          assetId: 'asset-1',
-          candidateSnapshotHash: 'sha256:111',
-          targetScope: 'commons',
-        },
+      const apr = orch.store.createApproval({
+        targetKind:'native_tool', expiresAt:null,
         summary: 'Promote asset-1',
       });
       await orch.decideApproval(formatUserActorKey('operator'), 'cmd-apr-attach', {
@@ -518,8 +513,8 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         }
       });
       await orch.dispatchTaskAttempt(task.taskId, { prompt: 'produce final' });
-      const apr = orch.approvalHub.recordAssetPromotionApproval({
-        assetRef: { assetType: 'knowledge', assetId: 'kb-pg', candidateSnapshotHash: 'sha256:pg', targetScope: 'commons' },
+      const apr = orch.store.createApproval({
+        targetKind:'native_tool', expiresAt:null,
         summary: 'Page approval',
       });
       await orch.decideApproval(formatUserActorKey('operator'), 'cmd-pg-apr', { approvalId: apr.approvalId, decision: 'allow_once' });

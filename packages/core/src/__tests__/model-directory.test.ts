@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { catalogChoice, namedModel } from '../org/model-directory.js';
+import { catalogChoice } from '../org/model-directory.js';
 import type { ModelCatalog } from '@agora/protocol';
 
 const catalogs: ModelCatalog[] = [
@@ -11,6 +11,4 @@ it('resolves only unique catalog choices and rejects ambiguity or conflicting ef
   expect(() => catalogChoice('Model name', catalogs)).toThrow();
   expect(() => catalogChoice('blue-model-high', catalogs, undefined, 'low')).toThrow();
   expect(() => catalogChoice('gemini-not-listed', catalogs)).toThrow();
-  expect(namedModel('不要使用 gpt-6.3-astra')).toBeUndefined();
-  expect(namedModel('请使用 gpt 6.3 astra xhigh')).toMatchObject({ model: 'gpt-6.3-astra', effort: 'xhigh' });
 });

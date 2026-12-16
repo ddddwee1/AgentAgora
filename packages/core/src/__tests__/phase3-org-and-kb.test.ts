@@ -10,11 +10,8 @@ import {
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   AgoraOrchestrator,
-  CommonsCoordinator,
   ManualClock,
   PolicyForbiddenError,
-  serializeKnowledgeMarkdown,
-  SimulatedCommonsCrashError,
 } from '../index.js';
 
 function makePrincipal(
@@ -47,7 +44,7 @@ function makePrincipal(
   };
 }
 
-describe('Phase 3 Dynamic Org, Idle Worker Hibernation/Wakeup & L1/L2 Knowledge Commons', () => {
+describe('Phase 3 Dynamic Org, Idle Worker Hibernation/Wakeup', () => {
   let tempDir = '';
 
   beforeEach(() => {
@@ -217,193 +214,4 @@ describe('Phase 3 Dynamic Org, Idle Worker Hibernation/Wakeup & L1/L2 Knowledge 
     await orch.shutdown();
   });
 
-  it('enforces L1/L2 Knowledge Base ACLs, chief-review & require-approval policies, concurrent multi-workspace promotion, intent-then-rename crash recovery, and cross-machine diverged detection/resolution', async () => {
-    const clock = new ManualClock(1_700_000_000_000);
-    const commonsDir = join(tempDir, 'commons');
-    const stateDbPath = join(tempDir, 'commons-state.sqlite');
-    const commons1 = new CommonsCoordinator({ commonsDir, stateDbPath, clock });
-
-    const makeWs = (wsId: string, kbPromotionPolicy: 'chief-review' | 'require-approval' = 'chief-review') => {
-      const orch = new AgoraOrchestrator({
-        workspaceId: wsId,
-        dbPath: join(tempDir, `${wsId}.sqlite`),
-        vaultBaseDir: join(tempDir, `vault-${wsId}`),
-        commonsCoordinator: commons1,
-        config: parseAgoraConfig({ commons: { dir: commonsDir, kbPromotionPolicy } }),
-        clock,
-        providers: { 'scripted-mock': new ScriptedMockAdapter({ onTurn: async () => {} }) },
-      });
-      const chief = makePrincipal(wsId, 'chief', 'chief', null, join(tempDir, wsId));
-      const pm1 = makePrincipal(wsId, 'p1/pm', 'pm', 'p1', join(tempDir, wsId, 'p1'));
-      const w1 = makePrincipal(wsId, 'p1/w1', 'worker', 'p1', join(tempDir, wsId, 'p1'));
-      const w2 = makePrincipal(wsId, 'p2/w2', 'worker', 'p2', join(tempDir, wsId, 'p2'));
-      for (const p of [chief, pm1, w1, w2]) orch.registerAgent(p, { engineKind: 'scripted-mock' });
-      orch.boot();
-      return { orch, chief, pm1, w1, w2 };
-    };
-
-    const wsA = makeWs('ws-a', 'chief-review');
-    const wsB = makeWs('ws-b', 'require-approval');
-
-    // 1. Verify .gitignore excludes derived _index.md & index.sqlite
-    const gitignore = readFileSync(join(commonsDir, '.gitignore'), 'utf8');
-    expect(gitignore).toContain('_index.md');
-    expect(gitignore).toContain('index.sqlite');
-
-    // 2. Worker proposes L1 draft -> Chief & other-project Worker CANNOT read project:p1 L1 (403)!
-    const draft = wsA.orch.knowledgeService.proposeL1(wsA.w1, 'cmd-l1-1', {
-      id: 'sqlite-wal-pattern',
-      title: 'SQLite WAL Transaction Pattern',
-      kind: 'pattern',
-      body: 'Always use BEGIN IMMEDIATE with busy_timeout=5000 for multi-connection reliability.',
-      tags: ['sqlite', 'wal', 'concurrency'],
-      evidence: ['req01-test'],
-    });
-    expect(draft.entry.entry.status).toBe('draft');
-    expect(() => wsA.orch.knowledgeService.search(wsA.chief, { scope: 'project:p1' })).toThrow(PolicyForbiddenError);
-    expect(() => wsA.orch.knowledgeService.search(wsA.w2, { scope: 'project:p1' })).toThrow(PolicyForbiddenError);
-    expect(() => wsA.orch.knowledgeService.nominateL2(wsA.pm1, 'cmd-nom-unverified', { entryId: 'sqlite-wal-pattern' })).toThrow(
-      /must be verified/i,
-    );
-
-    // 3. PM verifies L1 -> nominates pinned L2 snapshot -> Chief promotes under `chief-review`!
-    wsA.orch.knowledgeService.reviewL1(wsA.pm1, 'cmd-rev-l1', { entryId: 'sqlite-wal-pattern', verdict: 'verified' });
-    const nomA = wsA.orch.knowledgeService.nominateL2(wsA.pm1, 'cmd-nom-a', { entryId: 'sqlite-wal-pattern' });
-
-    // Concurrently prepare wsB entry under `require-approval`
-    wsB.orch.knowledgeService.proposeL1(wsB.pm1, 'cmd-l1-b', {
-      id: 'acp-cancel-rule',
-      title: 'ACP Cancel Permission Hygiene',
-      kind: 'playbook',
-      body: 'Reply cancelled to all pending ACP permissions before awaiting prompt end. See [[sqlite-wal-pattern]].',
-      tags: ['acp', 'cancellation'],
-    });
-    const nomB = wsB.orch.knowledgeService.nominateL2(wsB.pm1, 'cmd-nom-b', { entryId: 'acp-cancel-rule' });
-
-    // Concurrent multi-workspace promotion!
-    const [promA, promB] = await Promise.all([
-      wsA.orch.knowledgeService.reviewL2Promotion(wsA.chief, 'cmd-prom-a', {
-        proposalId: nomA.proposal.proposalId,
-        verdict: 'approve',
-      }),
-      wsB.orch.knowledgeService.reviewL2Promotion(wsB.chief, 'cmd-prom-b', {
-        proposalId: nomB.proposal.proposalId,
-        verdict: 'approve',
-      }),
-    ]);
-
-    expect(promA.proposal.status).toBe('published');
-    expect(promB.proposal.status).toBe('pending_human');
-    expect(promB.approvalId).toBeTruthy();
-    // Before human approval, wsB's entry is NOT in L2 Commons!
-    expect(commons1.readKnowledge('acp-cancel-rule')).toBeNull();
-
-    // Human approves wsB's asset_promotion -> exact pinned snapshot publishes to L2!
-    await wsB.orch.decideApproval(formatUserActorKey('operator'), 'cmd-human-apr-kb', {
-      approvalId: promB.approvalId!,
-      decision: 'allow_once',
-    });
-    expect(wsB.orch.store.getKbPromotionProposal(nomB.proposal.proposalId)?.status).toBe('published');
-
-    // Project 2 Worker in wsA searches L2 via FTS5 BM25 and sees backlinks on sqlite-wal-pattern!
-    const hits = wsA.orch.knowledgeService.search(wsA.w2, { query: 'BEGIN IMMEDIATE WAL' });
-    expect(hits.some((h) => h.id === 'sqlite-wal-pattern')).toBe(true);
-    const readWal = wsA.orch.knowledgeService.read(wsA.w2, { entryId: 'sqlite-wal-pattern' })!;
-    expect(readWal.backlinks).toContain('acp-cancel-rule');
-    expect(existsSync(join(commonsDir, '_index.md'))).toBe(true);
-    expect(existsSync(join(commonsDir, 'index.sqlite'))).toBe(true);
-
-    // 4. Crash recovery: crash right after atomic rename BEFORE marking published!
-    wsA.orch.knowledgeService.proposeL1(wsA.pm1, 'cmd-l1-crash', {
-      id: 'crash-safe-note',
-      title: 'Intent Then Rename Recovery',
-      kind: 'decision',
-      body: 'Persist publish_intents before atomic rename.',
-      tags: ['recovery'],
-    });
-    const nomCrash = wsA.orch.knowledgeService.nominateL2(wsA.pm1, 'cmd-nom-crash', { entryId: 'crash-safe-note' });
-    await expect(
-      wsA.orch.knowledgeService.reviewL2Promotion(wsA.chief, 'cmd-prom-crash', {
-        proposalId: nomCrash.proposal.proposalId,
-        verdict: 'approve',
-        crashPoint: 'after_rename_before_commit',
-      }),
-    ).rejects.toThrow(SimulatedCommonsCrashError);
-    expect(commons1.listPublishIntents('publishing')).toHaveLength(1);
-    commons1.close();
-
-    // Restart new CommonsCoordinator on SAME directory -> auto-recovers by verifying SHA-256!
-    const commons2 = new CommonsCoordinator({ commonsDir, stateDbPath, clock });
-    wsA.orch.attachCommonsCoordinator(commons2);
-    expect(commons2.listPublishIntents('publishing')).toHaveLength(0);
-    expect(commons2.readKnowledge('crash-safe-note')?.effectiveStatus).toBe('verified');
-
-    // 5. Cross-machine `diverged` detection & resolution:
-    // Simulate Machine A & Machine B concurrently committing two entries that both supersede `sqlite-wal-pattern`!
-    const machineAMd = serializeKnowledgeMarkdown(
-      {
-        id: 'sqlite-wal-v2-machine-a',
-        title: 'SQLite WAL Pattern (Machine A)',
-        kind: 'pattern',
-        scope: 'global',
-        status: 'verified',
-        supersedes: ['sqlite-wal-pattern'],
-        tags: ['sqlite'],
-        links: [],
-        evidence: [],
-        author: 'machine-a/chief',
-        reviewedBy: 'machine-a/chief',
-        updatedAt: new Date(clock.now()).toISOString(),
-      },
-      'Machine A sets busy_timeout=10000.',
-    );
-    const machineBMd = serializeKnowledgeMarkdown(
-      {
-        id: 'sqlite-wal-v2-machine-b',
-        title: 'SQLite WAL Pattern (Machine B)',
-        kind: 'pattern',
-        scope: 'global',
-        status: 'verified',
-        supersedes: ['sqlite-wal-pattern'],
-        tags: ['sqlite'],
-        links: [],
-        evidence: [],
-        author: 'machine-b/chief',
-        reviewedBy: 'machine-b/chief',
-        updatedAt: new Date(clock.now()).toISOString(),
-      },
-      'Machine B sets busy_timeout=3000 and synchronous=NORMAL.',
-    );
-    writeFileSync(join(commonsDir, 'knowledge', 'sqlite-wal-v2-machine-a.md'), machineAMd, 'utf8');
-    writeFileSync(join(commonsDir, 'knowledge', 'sqlite-wal-v2-machine-b.md'), machineBMd, 'utf8');
-
-    const rebuilt = commons2.rebuildDerivedIndex();
-    expect(rebuilt.divergences).toHaveLength(1);
-    expect(rebuilt.divergences[0]!.supersededId).toBe('sqlite-wal-pattern');
-    expect(rebuilt.divergences[0]!.competingIds).toEqual(['sqlite-wal-v2-machine-a', 'sqlite-wal-v2-machine-b']);
-    expect(commons2.readKnowledge('sqlite-wal-pattern')?.effectiveStatus).toBe('superseded');
-    expect(commons2.readKnowledge('sqlite-wal-v2-machine-a')?.effectiveStatus).toBe('diverged');
-    expect(commons2.readKnowledge('sqlite-wal-v2-machine-b')?.effectiveStatus).toBe('diverged');
-    expect(readFileSync(join(commonsDir, '_index.md'), 'utf8')).toContain('Open Divergences');
-
-    // Chief resolves the divergence with a single unified superseding entry (also testing hyphenated & CJK search)!
-    const resolved = await wsA.orch.knowledgeService.resolveDivergence(wsA.chief, 'cmd-resolve-div', {
-      id: 'sqlite-wal-v3-unified',
-      title: 'SQLite WAL Pattern (Unified 中文统一规范)',
-      kind: 'pattern',
-      body: 'Unified policy: busy_timeout=5000 + WAL + BEGIN IMMEDIATE (auth-v2 跨机兼容).',
-      competingIds: ['sqlite-wal-v2-machine-a', 'sqlite-wal-v2-machine-b'],
-      tags: ['sqlite', 'wal', 'auth-v2'],
-    });
-    expect(resolved.remainingDivergences).toHaveLength(0);
-    expect(commons2.readKnowledge('sqlite-wal-v2-machine-a')?.effectiveStatus).toBe('superseded');
-    expect(commons2.readKnowledge('sqlite-wal-v2-machine-b')?.effectiveStatus).toBe('superseded');
-    expect(commons2.readKnowledge('sqlite-wal-v3-unified')?.effectiveStatus).toBe('verified');
-    expect(commons2.searchKnowledge('auth-v2').map((h) => h.id)).toContain('sqlite-wal-v3-unified');
-    expect(commons2.searchKnowledge('中文统一规范').map((h) => h.id)).toContain('sqlite-wal-v3-unified');
-
-    commons2.close();
-    await wsA.orch.shutdown();
-    await wsB.orch.shutdown();
-  });
 });

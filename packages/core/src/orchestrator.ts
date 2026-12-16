@@ -12,17 +12,11 @@ import type {
 import { formatAgentActorKey, formatUserActorKey, nativeAllowOptions, parseAgoraConfig } from '@agora/protocol';
 import { ApprovalHub, type UserInputPolicy } from './approvals/approval-hub.js';
 import { type Clock, SystemClock } from './clock.js';
-import type { CommonsCoordinator } from './commons/commons-coordinator.js';
-import { WorkspaceLibrary } from './commons/workspace-library.js';
-import { KnowledgeService } from './commons/knowledge-service.js';
-import { ProjectToolVault } from './commons/l1-tool-vault.js';
-import { ProjectKnowledgeVault } from './commons/l1-vault.js';
-import { ToolService } from './commons/tool-service.js';
 import { AgoraCoreError, AlreadyDecidedError, EntityNotFoundError, PolicyForbiddenError, StaleGenerationError } from './errors.js';
 import { DirectoryWriteLockManager } from './locks/directory-write-lock.js';
 import { canWriteTask, writeRoot } from './runtime/trust.js';
 import { canCheckCopy, runCheck } from './runtime/checks.js';
-import { requireModel, requestedModel } from './org/staffing.js';
+import { requireModel } from './org/staffing.js';
 import { OrgEvolutionService } from './org/evolution.js';
 import { readConfig, fingerprint } from './org/config-file.js';
 import { TeamConfiguration } from './org/team.js';
@@ -67,10 +61,8 @@ export interface AgoraOrchestratorOptions {
   readonly userInputPolicy?: UserInputPolicy;
   /** Explicit native tool approval timeout in ms (defaults to 300_000 ms per Rev 2.3 §7.2; pass `null` to disable). */
   readonly approvalTimeoutMs?: number | null;
-  /** Base directory for project-private L1 knowledge vaults (defaults to `dirname(dbPath)` or ephemeral dir for `:memory:`). */
-  readonly vaultBaseDir?: string;
-  /** Optional Daemon-shared L2 CommonsCoordinator (can also be attached via `attachCommonsCoordinator`). */
-  readonly commonsCoordinator?: CommonsCoordinator;
+  /** Base directory for private worktrees (defaults to `dirname(dbPath)` or ephemeral dir for `:memory:`). */
+  readonly worktreeBaseDir?: string;
   /** Optional factory providing default role-scoped MCP servers whenever a session opens without explicit `binding.mcpServers`. */
   readonly defaultMcpServersFactory?: (principal: AgentPrincipal, engineKind: EngineKind) => readonly McpServerSpec[];
 }
@@ -82,7 +74,6 @@ export class AgoraOrchestrator {
   private effectiveConfig: ResolvedAgoraConfig;
   get config() { return this.effectiveConfig; }
   readonly evolution = new OrgEvolutionService(this);
-  readonly library = new WorkspaceLibrary(this);
   readonly team = new TeamConfiguration(this);
   private talkingToUser = false;
   readonly clock: Clock;
@@ -95,10 +86,6 @@ export class AgoraOrchestrator {
   readonly waveTracker: WaveTracker;
   readonly scheduler: ThreePoolScheduler;
   readonly topologyManager: TopologyManager;
-  readonly l1Vault: ProjectKnowledgeVault;
-  readonly l1ToolVault: ProjectToolVault;
-  readonly knowledgeService: KnowledgeService;
-  readonly toolService: ToolService;
   readonly worktreeManager: WorktreeManager;
   readonly parallel: ParallelWorktrees;
   readonly presetService: CollaborationPresetService;
@@ -117,9 +104,7 @@ export class AgoraOrchestrator {
   private readonly subscribers = new Set<OrchestratorSubscriber>();
   private readonly userInputPolicy: UserInputPolicy;
   private readonly approvalTimeoutMs: number | null;
-  private readonly ephemeralVaultDir: string | null;
-  private commonsCoordinator: CommonsCoordinator | null;
-  private loadCommons?: () => CommonsCoordinator | null;
+  private readonly ephemeralWorktreeDir: string | null;
   private readonly timers = new Map<'hibernate' | 'deadline', { timer: NodeJS.Timeout; due: number }>();
   private shuttingDown = false;
   private booted = false;
@@ -148,6 +133,13 @@ export class AgoraOrchestrator {
           ev.eventType === RECONCILIATION_COMPLETED_EVENT
         ) {
           queueMicrotask(() => { if (!this.shuttingDown) this.retireTemporary(); });
+        }
+        if (ev.eventType === 'task.updated' && ['failed','timed_out','cancelled'].includes(String(ev.payload.status))) {
+          const targetTaskId = String(ev.payload.taskId);
+          if (this.store.getTask(targetTaskId)?.helper) {
+            for (const d of this.store.listDependencies({targetTaskId}))
+              if (d.stage === 'requested') this.waitGroupEngine.evaluateWaitGroup(d.waitGroupId);
+          }
         }
         if (ev.eventType === 'worktree.operation_reconciled') {
           const taskId = typeof ev.payload.taskId === 'string' ? ev.payload.taskId : null;
@@ -221,13 +213,10 @@ export class AgoraOrchestrator {
       this.scheduleNextHibernateSweep();
     });
 
-    this.commonsCoordinator = options.commonsCoordinator ?? null;
     this.sessions.defaultMcpServersFactory = options.defaultMcpServersFactory ?? null;
-    this.ephemeralVaultDir = !options.vaultBaseDir && options.dbPath === ':memory:'
-      ? mkdtempSync(join(tmpdir(), 'agora-l1-vault-')) : null;
-    const vaultRoot = options.vaultBaseDir || this.ephemeralVaultDir || dirname(options.dbPath);
-    this.l1Vault = new ProjectKnowledgeVault(vaultRoot);
-    this.l1ToolVault = new ProjectToolVault(vaultRoot);
+    this.ephemeralWorktreeDir = !options.worktreeBaseDir && options.dbPath === ':memory:'
+      ? mkdtempSync(join(tmpdir(), 'agora-trees-')) : null;
+    const worktreeRoot = options.worktreeBaseDir || this.ephemeralWorktreeDir || dirname(options.dbPath);
 
     this.topologyManager = new TopologyManager(this.store, this.policyGate, {
       resolveModel: (principal, input) => this.resolveMemberModel(principal, input),
@@ -247,30 +236,11 @@ export class AgoraOrchestrator {
       },
     });
 
-    const promotion = {
-      store: this.store, policyGate: this.policyGate, approvalHub: this.approvalHub,
-      approvalTimeoutMs: this.approvalTimeoutMs, clock: this.clock, getCommonsCoordinator: () => this.getCommonsCoordinator(),
-    };
-    this.knowledgeService = new KnowledgeService({
-      ...promotion, l1Vault: this.l1Vault, kbPromotionPolicy: this.config.commons.kbPromotionPolicy,
-    });
-    this.toolService = new ToolService({
-      ...promotion, l1ToolVault: this.l1ToolVault, toolPromotionPolicy: this.config.commons.toolPromotionPolicy,
-      defaultPermissionMode: this.config.runtime.defaultPermissionMode,
-      getCallerPermissionMode: (agentId) => this.agentBindings.get(agentId)?.permissionMode ?? this.config.runtime.defaultPermissionMode,
-      getExecutionRoot: (agentId) => {
-        for (const exec of this.sessions.activeTaskExecutions.values()) {
-          if (exec.agentId === agentId && exec.turnDispatched) return exec.targetDir;
-        }
-        return null;
-      },
-    });
-
     this.worktreeManager = new WorktreeManager({
       store: this.store,
       policyGate: this.policyGate,
       lockManager: this.lockManager,
-      worktreeBaseDir: vaultRoot,
+      worktreeBaseDir: worktreeRoot,
       clock: this.clock,
     });
 
@@ -292,19 +262,6 @@ export class AgoraOrchestrator {
     for (const [kind, provider] of Object.entries(options.providers)) {
       if (provider) this.providers.set(kind as EngineKind, provider);
     }
-  }
-
-  attachCommonsCoordinator(coordinator: CommonsCoordinator | (() => CommonsCoordinator | null)): void {
-    if (typeof coordinator === 'function') this.loadCommons = coordinator;
-    else this.commonsCoordinator = coordinator;
-    if (this.booted) {
-      this.knowledgeService.reconcilePendingPublishesSync();
-      this.toolService.reconcilePendingPublishesSync();
-    }
-  }
-
-  getCommonsCoordinator(): CommonsCoordinator | null {
-    return this.commonsCoordinator ??= this.loadCommons?.() ?? null;
   }
 
   setDefaultMcpServersFactory(
@@ -412,11 +369,9 @@ export class AgoraOrchestrator {
     // 4. Recover Wave active intervals
     this.waveTracker.recoverIntervalsOnStartup();
 
-    // 5. Sweep expired user_inputs & open WaitGroups, recover orphaned/queued resume_intents, and reconcile L2 KB publishes
+    // 5. Sweep expired user_inputs & open WaitGroups, recover orphaned/queued resume_intents
     this.approvalHub.sweepExpiredUserInputs(this.clock.now());
     const { queuedResumeIntents } = this.waitGroupEngine.recoverOnStartup(this.clock.now());
-    this.knowledgeService.reconcilePendingPublishesSync();
-    this.toolService.reconcilePendingPublishesSync();
 
     this.booted = true;
     this.store.appendEvent('daemon.booted', {
@@ -500,13 +455,12 @@ export class AgoraOrchestrator {
       conflict('PROJECT_PAUSED', 'Cannot create workers in an inactive project');
     // Validate the entire list before creating any member. Repeating the same IDs never rotates a live generation.
     const wave = required(this.store.getWave(waveId), 'Wave', waveId);
-    const choice = (id: string) => models[id] ?? (workerIds.length === 1 ? requestedModel(wave.goal, this.models.catalogs) : undefined);
     const missing = workerIds.filter(id => {
       const current = this.store.getPrincipal(id);
       if (!current || (!current.active && current.tenure === 'ephemeral' && current.projectId === projectId)) return true;
       if (current.tenure === 'ephemeral' && current.ownerWaveId !== waveId)
         conflict('WORKER_BUSY', '临时成员已绑定其他目标 ' + id);
-      if (choice(id)) requireModel(this, current, choice(id));
+      if (models[id]) requireModel(this, current, models[id]);
       if (current.role !== 'worker' || current.projectId !== projectId || !current.active)
         conflict('WORKER_ID_CONFLICT', `Worker ID "${id}" is already in use or retired`);
       return false;
@@ -516,7 +470,7 @@ export class AgoraOrchestrator {
       conflict('WAVE_INACTIVE', 'Worker creation requires a running wave');
     this.store.transaction(() => {
       for (const agentId of missing) {
-        this.topologyManager.createWorker(owner, `requested-worker:${randomUUID()}`, { ...choice(agentId), agentId, projectId, ownerWaveId: waveId });
+        this.topologyManager.createWorker(owner, `requested-worker:${randomUUID()}`, { ...models[agentId], agentId, projectId, ownerWaveId: waveId });
       }
     });
   }
@@ -1490,7 +1444,7 @@ export class AgoraOrchestrator {
         return bound.provider.respondApproval(hostSessionId, ref, decision);
       },
       (current) => {
-        if (current.targetKind === 'asset_promotion' && current.assetRef?.assetId.startsWith('plan-gate:')) {
+        if (current.targetKind === 'plan') {
           const check = verifyPlanGateApproval(this.store, current);
           if (!check.valid) {
             conflict('STALE_PLAN_APPROVAL', `Plan approval "${current.approvalId}" is no longer valid: ${check.reason}`);
@@ -1504,20 +1458,12 @@ export class AgoraOrchestrator {
         hasPendingApproval: this.store.listApprovals({ decisionState: 'pending' }).some(a => a.hostSessionId === host),
       });
     }
-    if (res.approval.targetKind === 'asset_promotion' && res.approval.assetRef) {
-      const effectiveDecision = res.approval.decision ?? input.decision;
-      if (res.approval.assetRef.assetId.startsWith('plan-gate:')) {
-        const requestId = res.approval.assetRef.assetId.slice('plan-gate:'.length);
-        this.waitGroupEngine.resolveInternalDependency(actorKey, `${commandId}:plan-gate`, {
-          requestId,
-          stage: effectiveDecision === 'deny' ? 'rejected' : 'adopted',
-        });
-        this.notifyWaveWakeups();
-      } else if (res.approval.assetRef.assetType === 'knowledge') {
-        await this.knowledgeService.onAssetApprovalDecided(input.approvalId, effectiveDecision);
-      } else if (res.approval.assetRef.assetType === 'tool' || res.approval.assetRef.assetType === 'skill') {
-        await this.toolService.onAssetApprovalDecided(input.approvalId, effectiveDecision);
-      }
+    if (!res.replayed && res.approval.targetKind === 'plan' && res.approval.planRef) {
+      this.waitGroupEngine.resolveInternalDependency(actorKey, commandId + ':plan', {
+        requestId: res.approval.planRef.requestId,
+        stage: res.approval.decision === 'deny' ? 'rejected' : 'adopted',
+      });
+      this.notifyWaveWakeups();
     }
     return res;
   }
@@ -1557,20 +1503,9 @@ export class AgoraOrchestrator {
       return bound.provider.respondApproval(hostSessionId, ref, decision);
     });
     for (const aprId of expiredApprovals) {
-      const proposal = this.store.getKbPromotionByApprovalId(aprId);
-      if (proposal && proposal.status === 'pending_human') {
-        this.store.updateKbPromotionProposal(proposal.proposalId, { status: 'rejected', reviewNote: 'Approval expired' });
-      }
-      const toolProposal = this.store.getToolPromotionByApprovalId(aprId);
-      if (toolProposal && toolProposal.status === 'pending_human') {
-        this.store.updateToolPromotionProposal(toolProposal.proposalId, {
-          status: 'rejected',
-          reviewNote: 'Approval expired',
-        });
-      }
       const expiredApr = this.store.getApproval(aprId);
-      if (expiredApr?.targetKind === 'asset_promotion' && expiredApr.assetRef?.assetId.startsWith('plan-gate:')) {
-        const requestId = expiredApr.assetRef.assetId.slice('plan-gate:'.length);
+      if (expiredApr?.targetKind === 'plan' && expiredApr.planRef) {
+        const requestId = expiredApr.planRef.requestId;
         const dep = this.store.getDependency(requestId);
         if (dep && dep.stage === 'requested') {
           this.waitGroupEngine.resolveInternalDependency(formatUserActorKey('system'), `expire-${aprId}`, {
@@ -1671,8 +1606,8 @@ export class AgoraOrchestrator {
       await bound.provider.closeSession(hostSessionId).catch(() => {});
     }
     this.store.close();
-    if (this.ephemeralVaultDir) {
-      rmSync(this.ephemeralVaultDir, { recursive: true, force: true });
+    if (this.ephemeralWorktreeDir) {
+      rmSync(this.ephemeralWorktreeDir, { recursive: true, force: true });
     }
   }
 

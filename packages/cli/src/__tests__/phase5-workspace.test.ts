@@ -546,9 +546,8 @@ it('passes an explicitly named Astra reviewer a frozen plan, returns directly to
   store.upsertBoardItem({ scopeId: 'council', itemId: 'plan', content: { plan: 'revision-one' }, updatedBy: 'agent:chief' });
   store.upsertBoardItem({ scopeId: 'council', itemId: 'other', content: { plan: 'private-other-item' }, updatedBy: 'agent:chief' });
   a.turns.mockImplementationOnce(async () => {
-    const args = { action: 'consult', projectId: 'p', title: '独立审核', reviewerWorkerId: 'critic', itemId: 'plan' };
+    const args = { action: 'consult', projectId: 'p', title: '独立审核', reviewerWorkerId: 'critic', itemId: 'plan', workerModels: {critic: {adapter:'codex-app-server', model:'gpt-6.3-astra', effort:'xhigh'}} };
     expect(() => a.handoff('chief', { ...args, workerModels: { typo: { adapter: 'codex-app-server' } } })).toThrow();
-    expect(() => a.handoff('chief', { ...args, workerModels: { critic: { adapter: 'codex-app-server', model: 'gpt-6.2-sol' } } })).toThrow();
     expect(a.handoff('chief', args)).toMatchObject({
       reviewer: { agentId: 'p/critic', model: 'gpt-6.3-astra', effort: 'xhigh' },
       task: { readOnly: true, acceptor: 'chief', assignee: 'p/critic' },
@@ -572,7 +571,7 @@ it('pins a model by local member name without silently changing delegate to cons
   const { store } = a.org;
   a.turns.mockImplementationOnce(async () => {
     a.handoff('chief', { action: 'delegate', projectId: 'p', assignee: 'p/pm', title: '互审计划',
-      readOnly: true, requestedWorkerIds: ['p/reviewer'], workerModels: { reviewer: { adapter: 'codex-app-server' } } });
+      readOnly: true, requestedWorkerIds: ['p/reviewer'], workerModels: { reviewer: { adapter: 'codex-app-server', model:'gpt-6.3-astra', effort:'xhigh' } } });
   });
   const out = await a.cli('auto', '使用 gpt-6.3-astra xhigh 审核');
   expect(out.code, out.err).toBe(0);

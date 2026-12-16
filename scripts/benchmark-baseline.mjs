@@ -536,13 +536,8 @@ function populateFixture(orch, rootDir, clock) {
 
   // Approvals & user inputs
   for (let a = 0; a < DATASET_SPEC.approvals; a++) {
-    const apr = approvalHub.recordAssetPromotionApproval({
-      assetRef: {
-        assetType: 'knowledge',
-        assetId: `kb-bench-${a}`,
-        candidateSnapshotHash: `hash-${a}`,
-        targetScope: 'global',
-      },
+    const apr = approvalHub.recordPlanApproval({
+      planRef: { requestId: 'req-' + a, artifactId: 'plan-' + a, versionRef: 'v1', revision: 1, contentHash: 'hash-' + a },
       summary: `Benchmark approval item #${a}`,
     });
     if (a >= 3) {
@@ -729,8 +724,7 @@ async function measureMcpAndMisinvocation(orch, chief, pms, workers) {
       agora_dependency: { action: 'list' },
       agora_ask_parallel: { taskId: consultTask.taskId, originTurnId: activeTurnId, quorum: { mode: 'all', threshold: 1 }, items: [] },
       agora_commit: { files: ['README.md'], message: 'noop' },
-      agora_kb: { action: 'list', scope: `project:${consultWorker.projectId}` },
-      agora_tool: { action: 'list' },
+      agora_library: { scope: 'project' },
     };
 
     for (const tool of advertised) {
@@ -779,18 +773,6 @@ async function measureMcpAndMisinvocation(orch, chief, pms, workers) {
           waveId: 'wave-09',
           projectId: 'p1',
           title: 'review',
-        }),
-      ),
-    // Worker attempts advertised handoff action "launch_preset" (exposed in worker's agora_handoff enum!)
-    () =>
-      runProbe('worker_handoff_launch_preset', () =>
-        router.callTool(workerToken, 'agora_handoff', {
-          action: 'launch_preset',
-          commandId: 'bench-w-preset',
-          presetKind: 'review',
-          waveId: 'wave-09',
-          projectId: 'p1',
-          goal: 'x',
         }),
       ),
     // Chief calls consult with flat `model` instead of `workerModels`
@@ -926,7 +908,7 @@ export async function runBaselineBenchmark() {
   const orch = new AgoraOrchestrator({
     workspaceId: 'bench-ws',
     dbPath: join(tempDir, 'state.sqlite'),
-    vaultBaseDir: join(tempDir, 'vault'),
+    worktreeBaseDir: join(tempDir, 'vault'),
     config,
     clock,
     providers: { 'scripted-mock': mock },

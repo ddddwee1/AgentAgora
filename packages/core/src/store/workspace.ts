@@ -3,19 +3,6 @@ import { RemoteReceiptSchema, type ActorKey, type ProjectRecord, type ProjectSta
 import type { PersistedSessionCheckpoint } from './records.js';
 import { SqlStore, type Input } from './sql-store.js';
 
-export interface WorkspaceAsset {
-  name: string;
-  version: string;
-  assetType: 'tool' | 'skill';
-  snapshotDir: string;
-  snapshotHash: string;
-  sourceScope: string;
-  approvedBy: string;
-  status: 'active' | 'revoked';
-  reason?: string;
-  selfTestReport?: import('@agora/protocol').ToolSelfTestReport | null;
-}
-
 export abstract class WorkspaceStore extends SqlStore {
   // Persist before dispatch. An interrupted call stays indeterminate until the operator checks it.
   remoteReceipt(actorKey: ActorKey, input: unknown) {
@@ -49,27 +36,11 @@ export abstract class WorkspaceStore extends SqlStore {
     return row ? JSON.parse(String(row.record_json)) as T : undefined;
   }
 
-  saveWorkspaceAsset(record: WorkspaceAsset) {
-    const now = this.clock.now();
-    this.insert('workspace_tool_assets', { ...record, record, createdAt: now, updatedAt: now }, ['record', 'updatedAt', 'status']);
-  }
-
-  workspaceAssets(type: 'tool' | 'skill', name?: string, version?: string): WorkspaceAsset[] {
-    return this.db.prepare('SELECT record_json FROM workspace_tool_assets WHERE workspace_id=? AND asset_type=? ORDER BY rowid DESC')
-      .all(this.workspaceId, type).map(r => JSON.parse(String(r.record_json)) as WorkspaceAsset)
-      .filter(a => (!name || name === a.name) && (!version || version === a.version));
-  }
-
   clearProjectState(projectId: string) {
     const scope = 'project:' + projectId;
     const items = this.db.prepare('SELECT * FROM board_items WHERE workspace_id=? AND scope_id=?').all(this.workspaceId, scope);
     if (items.length) this.appendEvent('org.board_archived', { projectId, items });
     this.db.prepare('DELETE FROM board_items WHERE workspace_id=? AND scope_id=?').run(this.workspaceId, scope);
-    this.db.prepare('DELETE FROM l1_tool_candidates WHERE workspace_id=? AND project_id=?').run(this.workspaceId, projectId);
-    for (const table of ['kb_promotions', 'tool_promotions']) {
-      this.db.prepare("UPDATE " + table + " SET status='rejected', review_note='Source project replaced' WHERE workspace_id=? AND source_scope=? AND status='pending_chief'")
-        .run(this.workspaceId, scope);
-    }
     this.setSetting('review.next:' + projectId, undefined);
   }
 

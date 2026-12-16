@@ -49,17 +49,17 @@ export class ApprovalHub {
     });
   }
 
-  recordAssetPromotionApproval(params: {
+  recordPlanApproval(params: {
     readonly approvalId?: string;
-    readonly assetRef: NonNullable<ApprovalRecord['assetRef']>;
+    readonly planRef: NonNullable<ApprovalRecord['planRef']>;
     readonly summary: string;
     readonly timeoutMs?: number | null;
   }): ApprovalRecord {
     const expiresAt = this.deadline(params.timeoutMs);
     return this.store.createApproval({
       ...(params.approvalId ? { approvalId: params.approvalId } : {}),
-      targetKind: 'asset_promotion',
-      assetRef: params.assetRef,
+      targetKind: 'plan',
+      planRef: params.planRef,
       summary: params.summary,
       expiresAt,
     });

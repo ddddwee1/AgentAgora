@@ -127,41 +127,26 @@ export class ParallelWorktrees {
     }
   }
 
-  private allocate(wave: StoredWave, tasks: StoredTask[]) {
-    if (this.org.config.runtime.concurrency.worker < 2) return;
-    const groups = new Map<string, StoredTask[]>();
-    for (const task of tasks) {
-      if (task.status !== 'ready' || this.org.isReadOnlyTask(task) || this.state(task.taskId) ||
-          this.store.listAttempts(task.taskId).length) continue;
-      const project = this.store.getProject(task.projectId);
-      const member = this.store.getPrincipal(task.assignee);
-      if (!project || !['active', 'draining'].includes(project.status) || !member?.active ||
-          !member.fileScope.writableRoots.includes(project.rootDir) ||
-          (task.targetDir && task.targetDir !== project.rootDir)) continue;
-      if (!existsSync(project.rootDir)) continue;
-      const root = realpathSync(project.rootDir);
-      const group = groups.get(root) ?? [];
-      group.push(task);
-      groups.set(root, group);
-    }
-    for (const [root, group] of groups) {
-      if (new Set(group.map(t => t.assignee)).size < 2 || this.org.lockManager.inspect(root)) continue;
-      let ref: string;
-      try {
-        if (runGit(root, ['rev-parse', '--show-toplevel']) !== root || dirty(root)) continue;
-        ref = branch(root);
-        head(root);
-      } catch { continue; } // Unborn, detached or non-Git checkout: the regular directory lock serializes writers.
-      this.store.transaction(() => {
-        for (const task of group) {
-          const pm = this.org.policyGate.projectCoordinator(task.projectId);
-          const { worktree } = this.org.worktreeManager.createWorktree(pm, 'auto:' + task.taskId, {
-            projectId: task.projectId, taskId: task.taskId, agentId: task.assignee,
-          });
-          this.save(task.taskId, { id: worktree.worktreeId, branch: ref });
-        }
-      });
-    }
+  // Only a caller asking for an isolated writer pays for a checkout. Never
+  // downgrade an invalid isolation request to a write in the original directory.
+  isolate(task: StoredTask, ownerTaskId?: string) {
+    const {taskId, projectId, assignee:agentId} = task;
+    const project = this.store.getProject(projectId);
+    const root = project && realpathSync(project.rootDir);
+    if (!root || project.status !== 'active' || this.org.isReadOnlyTask(task) || task.status !== 'ready' ||
+        (task.targetDir && task.targetDir !== root) || this.store.listAttempts(taskId).length)
+      conflict('WORKTREE_SCOPE', '独立副本需要一个未启动的可写仓库任务');
+    const lock = this.org.lockManager.inspect(root);
+    if (lock && (lock.status !== 'held' || lock.taskId !== ownerTaskId))
+      conflict('LOCK_HELD','仓库正在写入，请稍后再创建副本');
+    if (probeGit(root,['rev-parse','--show-toplevel']) !== root || dirty(root) ||
+        !probeGit(root,['rev-parse','--verify','HEAD']) || !probeGit(root,['symbolic-ref','--quiet','HEAD']) ||
+        hasGitInProgressOperation(root)) conflict('WORKTREE_DIRTY','请先确认仓库干净、已有提交且位于本地分支');
+    this.store.transaction(() => {
+      const owner = this.org.policyGate.projectCoordinator(projectId);
+      const { worktree } = this.org.worktreeManager.createWorktree(owner, 'isolate:' + taskId, {projectId, taskId, agentId});
+      this.save(taskId, {id:worktree.worktreeId, branch:branch(root)});
+    });
   }
 
   /** Explicitly prepares a task's automatic worktree with durable intent journaling (also used by fault tests). */
@@ -516,7 +501,6 @@ export class ParallelWorktrees {
   // commits, then fast-forward each clean private branch to the combined version for its checks.
   async advance(wave: StoredWave, signal?: AbortSignal) {
     const tasks = this.store.listTasks({ waveId: wave.waveId });
-    this.allocate(wave, tasks);
     // Two PMs may share a single Chief. Collect the remaining initial reviews before
     // publishing their branches so both validators see the same integration commit.
     const awaitingReview = new Set(tasks.filter(t => {

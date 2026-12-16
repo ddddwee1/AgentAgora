@@ -7,7 +7,6 @@ import { liveUpgrade, readProgress, versionOf, type TerminalControl } from './up
 import { agoraHome, defaultWorkspace, startLocalDaemon, stopLocalDaemon } from './startup.js';
 import { userCommand, help, showResult, type CliIo } from './user-commands.js';
 import type { InboxReconcileAction, PoolStatusSnapshot, ReconcileAction, WorktreeReconcileAction } from '@agora/protocol';
-import { CommonsCoordinator } from '@agora/core';
 import { AgoraDaemonClient } from '@agora/daemon';
 import { formatDoctorReport, runDoctor } from './doctor.js';
 import { launchTui } from './tui/launcher.js';
@@ -24,7 +23,7 @@ export function formatStatusLine(status: PoolStatusSnapshot): string {
 
 const switches = new Set([
   'help', 'json', 'no-mouse', 'self-dev', 'chief', 'checks', 'background', 'dry-run', 'read-only', 'apply',
-  'follow', 'no-probe', 'drop-deltas', 'worktrees', 'force', 'approve-plan', 'global',
+  'follow', 'no-probe', 'drop-deltas', 'worktree', 'worktrees', 'force', 'approve-plan', 'global',
   'persist-runtime-model', 'pin-runtime-model', 'confirmed-stopped', 'refresh', 'enabled', 'stale',
 ]);
 
@@ -115,7 +114,6 @@ export async function runCli(
 
   if (subcommand === 'doctor') {
     const report = await runDoctor({
-      commonsDir: flag('commons-dir') ?? process.env.AGORA_COMMONS_DIR ?? join(agoraHome(), 'commons'),
       socketPath: flag('socket'), workspaceId, probeBinaries: !flags['no-probe'],
       requestedIsolationMode: flags.isolation === 'strict' ? 'strict' : 'write-sandboxed',
     });
@@ -123,36 +121,6 @@ export async function runCli(
     return report.healthy ? 0 : 1;
   }
 
-  // Offline `--commons-dir` shortcut for `agora commons sync|status|tools|enable-tool|rollback-tool|revoke-tool` without a running daemon
-  if (subcommand === 'commons' && typeof flags['commons-dir'] === 'string' && typeof flags.socket !== 'string') {
-    const [, action = 'status', name = '', version = ''] = positionals;
-    const git = { remote: flag('remote'), branch: flag('branch') };
-    const coordinator = new CommonsCoordinator({ commonsDir: flags['commons-dir'], gitRemote: git.remote });
-    try {
-      switch (action) {
-        case 'status': return print(coordinator.getStatus());
-        case 'reindex': return print(coordinator.rebuildDerivedIndex());
-        case 'tools': return print({ tools: coordinator.listL2Tools(), localPolicy: coordinator.getLocalPolicy() });
-        case 'enable-tool': return print({ policy: await coordinator.enableLocalTool(name, version) });
-        case 'rollback-tool': return print(await coordinator.rollbackLocalTool(name));
-        case 'sync': {
-          const result = await coordinator.sync(git);
-          return print(result, result.synced ? 0 : 1);
-        }
-        case 'revoke-tool': {
-          const reason = flag('reason') ?? 'Revoked via CLI';
-          if (flags.global !== true) return print({ scope: 'local', policy: await coordinator.revokeLocalTool(name, version, reason) });
-          const result = await coordinator.revokeGlobalTool({ name, version, revokedBy: 'user:cli', reason, ...git });
-          return print({ scope: 'global', ...result });
-        }
-      }
-    } catch (error) {
-      io.stderr(`${error instanceof Error ? error.message : String(error)}\n`);
-      return 1;
-    } finally {
-      coordinator.close();
-    }
-  }
 
   const client = new AgoraDaemonClient(socketPath);
   const disconnect = () => client.close();
@@ -268,34 +236,11 @@ export async function runCli(
     }
 
     const scope = workspaceId ? { workspaceId } : {};
-    if (subcommand === 'commons') {
-      const [, action = 'status', asset, revision] = positionals;
-      const name = asset ?? flag('name') ?? '';
-      const version = revision ?? flag('version') ?? '';
-      const git = { ...scope, remote: flag('remote'), branch: flag('branch') };
-      switch (action) {
-        case 'status': return print(await client.getCommonsStatus(workspaceId));
-        case 'reindex': return print(await client.reindexCommons(workspaceId));
-        case 'sync': {
-          const result = await client.syncCommons(git) as { synced?: boolean };
-          return print(result, result.synced === false ? 1 : 0);
-        }
-        case 'search': return print(await client.searchCommonsKb(flag('query') ?? asset ?? '', workspaceId));
-        case 'tools': return print(await client.listCommonsTools({
-          ...scope, name: flag('name'), onlyEnabled: flags.enabled === true || undefined,
-        }));
-        case 'skills': return print(await client.listCommonsSkills({ ...scope, name: flag('name') }));
-        case 'enable-tool': return print(await client.enableCommonsTool({ ...scope, name, version }));
-        case 'enable-skill': return print(await client.enableCommonsSkill({ ...scope, name, version }));
-        case 'rollback-tool': return print(await client.rollbackCommonsTool({ ...scope, name }));
-        case 'revoke-tool':
-        case 'revoke-skill': {
-          const revoke = action === 'revoke-tool' ? 'revokeCommonsTool' : 'revokeCommonsSkill';
-          return print(await client[revoke]({ ...git, name, version, global: flags.global === true, reason: flag('reason') }));
-        }
-      }
-      io.stderr(`Unknown commons subcommand: ${action}\n`);
-      return 1;
+    if (subcommand === 'library') {
+      const [, action = 'list', path] = positionals;
+      if (!['list','read'].includes(action) || (action === 'read' && !path)) throw new Error('library list | read <path>');
+      return print(await client.request('workspace.library', {workspaceId, projectId:flag('project'),
+        scope:flag('scope'), query:flag('query'), path:action === 'read' ? path : undefined}));
     }
 
     if (subcommand === 'worktree') {

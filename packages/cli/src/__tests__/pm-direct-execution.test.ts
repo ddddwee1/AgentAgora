@@ -173,39 +173,6 @@ describe('PM execution and explicit Worker requests', () => {
     expect(a.delegate({}, a.pm).task.acceptor).toBe(a.chief.agentId);
   });
 
-  it('allows a project write tool only during the PM task with the directory lock held', async () => {
-    const a = await setup();
-    const { task } = a.delegate({ requestedWorkerIds: ['p/helper'] });
-    const tool = { name: 'write-note', version: '1.0.0' };
-    const service = a.orch.toolService;
-    await service.registerL1(a.store.getPrincipal('p/helper')!, 'register', {
-      manifest: {
-        ...tool, summary: 'Write note', runtime: 'node', entry: 'write.mjs', testEntry: 'test.mjs',
-        permissions: { filesystem: 'workspace-write', network: false }, inputSchema: { type: 'object' }, timeoutSec: 5,
-      },
-      files: {
-        'write.mjs': "import { writeFileSync } from 'node:fs'; writeFileSync('result.txt', 'ok'); console.log(process.env.AGORA_TOOL_ALLOWED_ROOTS)",
-        'test.mjs': "import './write.mjs'",
-      },
-    });
-    service.reviewL1(a.pm, 'verify', { ...tool, verdict: 'verified' });
-    const write = () => service.run(a.pm, { ...tool, input: {} });
-    a.onTurn.mockImplementation(async ctx => {
-      if (ctx.prompt === 'coordinate') {
-        await expect(write()).rejects.toThrow(PolicyForbiddenError);
-      } else {
-        expect(a.orch.lockManager.inspect(a.rootDir)?.taskId).toBe(task.taskId);
-        expect((await write()).output).toEqual([a.rootDir]);
-      }
-    });
-    const edit = await a.orch.dispatchTaskAttempt(task.taskId, { prompt: 'edit' });
-    expect(edit.terminalEvent.type).toBe('turn.completed');
-    expect(readFileSync(join(a.rootDir, 'result.txt'), 'utf8')).toBe('ok');
-    await expect(write()).rejects.toThrow(PolicyForbiddenError);
-    const coordinate = await a.orch.dispatchCoordinationTurn(a.pm.agentId, { prompt: 'coordinate' });
-    expect(coordinate.terminalEvent.type).toBe('turn.completed');
-  });
-
   it('shares Worker capacity and directory locks, leaving the coordination pool available and read-only', async () => {
     const a = await setup();
     const { task } = a.delegate({ requestedWorkerIds: ['p/w'] });

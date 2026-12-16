@@ -133,7 +133,7 @@ export function makeGitWorkspace(options: { yaml?: string; onTurn?: ScriptedTurn
 export function makeSimpleEnv(onTurn?: ScriptedTurnHandler) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-m2-core-')));
   const dbPath = join(dir, 'state.sqlite');
-  const vaultBaseDir = join(dir, 'vault');
+  const worktreeBaseDir = join(dir, 'vault');
   const clock = new ManualClock(1_760_100_000_000);
   let turnHandler: ScriptedTurnHandler =
     onTurn ??
@@ -153,7 +153,7 @@ export function makeSimpleEnv(onTurn?: ScriptedTurnHandler) {
     new AgoraOrchestrator({
       workspaceId: 'ws-core-m2',
       dbPath,
-      vaultBaseDir,
+      worktreeBaseDir,
       config: parseAgoraConfig({}),
       clock,
       providers: { 'scripted-mock': mock },

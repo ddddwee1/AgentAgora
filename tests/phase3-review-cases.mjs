@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
-import { AgoraOrchestrator, ManualClock, SystemClock, CommonsCoordinator, SimulatedCommonsCrashError } from '../packages/core/dist/index.js';
+import { AgoraOrchestrator, ManualClock, SystemClock } from '../packages/core/dist/index.js';
 import { ScriptedMockAdapter } from '../packages/adapters/dist/testing/index.js';
 import { parseAgoraConfig } from '../packages/protocol/dist/index.js';
 import { AgoraDaemonServer, AgoraDaemonClient } from '../packages/daemon/dist/index.js';
@@ -19,32 +19,24 @@ function sandbox(t) {
   const dir = mkdtempSync(join(tmpdir(), 'p3r-'));
   const socketPath = join(dir, 'api.sock');
   const apps = new Set();
-  let daemon, commons;
+  let daemon;
 
   async function shutdown() {
     if (daemon) await daemon.stop();
     daemon = null;
     for (const orch of apps) await orch.shutdown();
     apps.clear();
-    commons?.close();
-    commons = null;
   }
   t.after(async () => {
     try { await shutdown(); } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  function coordinator() {
-    return commons ??= new CommonsCoordinator({
-      commonsDir: join(dir, 'commons'), stateDbPath: join(dir, 'commons.sqlite'), clock: new ManualClock(),
-    });
-  }
-  function app({ ws = 'a', clock = new ManualClock(), runtime = {}, onTurn = async () => {}, kb = false, kbPromotionPolicy = 'chief-review' } = {}) {
+  function app({ ws = 'a', clock = new ManualClock(), runtime = {}, onTurn = async () => {} } = {}) {
     const mock = new ScriptedMockAdapter({ onTurn });
-    const config = parseAgoraConfig({ runtime, commons: { kbPromotionPolicy } });
+    const config = parseAgoraConfig({ runtime });
     const orch = new AgoraOrchestrator({
       workspaceId: ws, dbPath: join(dir, ws + '.sqlite'), clock, config,
-      vaultBaseDir: join(dir, ws + '-vault'), providers: { [engineKind]: mock },
-      ...(kb ? { commonsCoordinator: coordinator() } : {}),
+      worktreeBaseDir: join(dir, ws + '-vault'), providers: { [engineKind]: mock },
     });
     apps.add(orch);
     const chief = {
@@ -55,7 +47,7 @@ function sandbox(t) {
     orch.registerAgent(chief, { engineKind });
     orch.boot();
     const store = orch.store, org = orch.topologyManager, rootDir = join(dir, ws, 'proj');
-    const a = { orch, mock, store, org, chief, clock, rootDir, service: orch.knowledgeService };
+    const a = { orch, mock, store, org, chief, clock, rootDir };
     a.setup = () => {
       a.pm = org.createProject(chief, 'project', { projectId: 'p', name: 'Project', rootDir, engineKind }).pmPrincipal;
       a.w = org.createWorker(a.pm, 'worker', { agentId: 'p/w', engineKind }).worker;
@@ -74,7 +66,7 @@ function sandbox(t) {
     daemon.registerWorkspace(a.orch);
     await daemon.start();
   }
-  return { app, serve, socketPath, coordinator, shutdown };
+  return { app, serve, socketPath, shutdown };
 }
 
 async function until(predicate, timeoutMs = 1500) {
@@ -247,100 +239,6 @@ test('R3c · 同一任务等待契约后续跑，可原生恢复的适配器延�
   await a.orch.dispatchTaskAttempt('t', { resumeIntentId, prompt: 'continue' });
   assert.equal(ids.length, 2);
   assert.equal(ids[1], ids[0]);
-});
-
-function nominate(a, id, body) {
-  a.service.proposeL1(a.w, 'write', { id, title: 'Topic', kind: 'pattern', tags: ['demo'], body });
-  a.service.reviewL1(a.pm, 'verify', { entryId: id, verdict: 'verified' });
-  return a.service.nominateL2(a.pm, 'nominate', { entryId: id }).proposal.proposalId;
-}
-
-function decide(a, proposalId, verdict = 'approve', options = {}) {
-  return a.service.reviewL2Promotion(a.chief, verdict, { proposalId, verdict, ...options });
-}
-
-for (const sameId of [false, true]) {
-  test((sameId ? 'R4' : 'C2') + ' · 双工作区并发晋升' + (sameId ? '同名异文' : '不同词条') + '，已确认的内容均可读回', async t => {
-    const s = sandbox(t);
-    const apps = ['a', 'b'].map(ws => s.app({ ws, kb: true }).setup());
-    const bodies = ['Alpha notes', 'Beta notes'];
-    const proposals = apps.map((a, i) => nominate(a, sameId ? 'guide' : 'guide-' + i, bodies[i]));
-    const outcomes = await Promise.allSettled(apps.map((a, i) => decide(a, proposals[i])));
-    const published = [];
-    const lost = [];
-    for (const [i, result] of outcomes.entries()) {
-      if (result.status === 'rejected') {
-        assert.ok(sameId && result.reason.statusCode === 409, String(result.reason));
-        continue;
-      }
-      const { entryId, status } = result.value.proposal;
-      if (sameId && status !== 'published') continue;
-      assert.equal(status, 'published');
-      published.push(bodies[i]);
-      if (s.coordinator().readKnowledge(entryId)?.body.trim() !== bodies[i]) lost.push(bodies[i]);
-    }
-    assert.ok(published.length >= (sameId ? 1 : 2));
-    assert.deepEqual(lost, [], '不能静默覆盖已确认发布的内容');
-  });
-}
-
-test('R5a · 重命名后中断，原命令重试时工作区提案与 Commons 发布结果一致', async t => {
-  const s = sandbox(t);
-  const a = s.app({ kb: true }).setup();
-  const id = nominate(a, 'guide', 'Recovery notes');
-  await assert.rejects(decide(a, id, 'approve', { crashPoint: 'after_rename_before_commit' }), SimulatedCommonsCrashError);
-  assert.equal(s.coordinator().listPublishIntents('publishing').length, 1);
-  await s.shutdown();
-  const b = s.app({ kb: true });
-  assert.equal(s.coordinator().readKnowledge('guide')?.effectiveStatus, 'verified');
-  assert.equal(s.coordinator().listPublishIntents('published').length, 1);
-  const replay = await decide(b, id);
-  const actual = {
-    stored: b.store.getKbPromotionProposal(id).status, retry: replay.proposal.status,
-    events: b.store.listEventsAfter(0).filter(e => e.eventType === 'kb.l2_published').length,
-    publishes: s.coordinator().listPublishIntents('published').length,
-  };
-  assert.deepEqual(actual, { stored: 'published', retry: 'published', events: 1, publishes: 1 });
-});
-
-test('R5b · 同一提案并发通过与驳回，只有一个决定生效', async t => {
-  const s = sandbox(t);
-  const a = s.app({ kb: true }).setup();
-  const id = nominate(a, 'guide', 'One decision');
-  const results = await Promise.allSettled([decide(a, id), decide(a, id, 'reject')]);
-  const outcomes = results.map(r => r.status === 'fulfilled' ? r.value.proposal.status : r.reason.code);
-  const events = a.store.listEventsAfter(0).filter(e => ['kb.l2_published', 'kb.l2_rejected'].includes(e.eventType));
-  assert.equal(events.length, 1, JSON.stringify({ outcomes, events: events.map(e => e.eventType) }));
-  const status = a.store.getKbPromotionProposal(id).status;
-  assert.ok(['published', 'rejected'].includes(status));
-  assert.equal(Boolean(s.coordinator().readKnowledge('guide')), status === 'published');
-  assert.equal(outcomes.filter(v => ['published', 'rejected'].includes(v)).length, 1);
-});
-
-test('R5c · 人工批准后在重命名处中断，重启重试后不再滞留 pending_human', async t => {
-  const s = sandbox(t);
-  const options = { kb: true, kbPromotionPolicy: 'require-approval' };
-  const a = s.app(options).setup();
-  const id = nominate(a, 'guide', 'Approved notes');
-  const { approvalId } = await decide(a, id);
-  assert.ok(approvalId);
-  const approve = app => app.orch.decideApproval('user:review', 'allow', { approvalId, decision: 'allow_once' });
-  // 此路径没有直接暴露故障注入参数，仅在真实发布入口转发相同的中断点。
-  const coordinator = s.coordinator();
-  const publish = coordinator.publishKnowledgeSnapshot.bind(coordinator);
-  coordinator.publishKnowledgeSnapshot = input => publish({ ...input, crashPoint: 'after_rename_before_commit' });
-  await assert.rejects(approve(a), SimulatedCommonsCrashError);
-  await s.shutdown();
-  const b = s.app(options);
-  assert.equal(s.coordinator().readKnowledge('guide').effectiveStatus, 'verified');
-  assert.equal(b.store.getApproval(approvalId).decisionState, 'decided');
-  await approve(b);
-  const state = {
-    proposal: b.store.getKbPromotionProposal(id).status,
-    events: b.store.listEventsAfter(0).filter(e => e.eventType === 'kb.l2_published').length,
-    publishes: s.coordinator().listPublishIntents('published').length,
-  };
-  assert.deepEqual(state, { proposal: 'published', events: 1, publishes: 1 });
 });
 
 async function openTui(s, a) {

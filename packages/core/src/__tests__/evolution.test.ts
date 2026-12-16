@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
 import { openWorkspace } from '../workspace.js';
+import { readLibrary } from '../library.js';
 import { ManualClock } from '../clock.js';
 
 function fixture() {
@@ -32,9 +33,10 @@ const briefs = { onboardingBriefs: { core: 'Own the code', docs: 'Own the docs' 
 it('splits with the same ID, a new PM generation and pinned handovers, including after restart', async () => {
   const f = fixture();
   const { org, pm, editor } = f;
-  const { store, evolution, knowledgeService: kb } = org;
-  const doc = kb.proposeL1(pm, 'verified', { title: 'Vault note', kind: 'finding', body: 'verified text' }).entry;
-  kb.proposeL1(editor, 'draft', { title: 'draft', kind: 'finding', body: 'not exported' });
+  const {store,evolution} = org;
+  const notes = join(f.root,'.agora','knowledge');
+  mkdirSync(notes,{recursive:true});
+  writeFileSync(join(notes,'guide.md'),'verified text');
   store.upsertBoardItem({ scopeId: 'project:core', itemId: 'topic', content: { ok: true }, updatedBy: 'agent:core/pm' });
   store.appendChannelMessage({ scopeId: 'project:core', body: 'old message', fromActor: 'agent:core/pm' });
   const contract = { contractId: 'public', publisherProjectId: 'core', publishedByAgentId: 'core/pm', schemaPayload: '{}' };
@@ -50,7 +52,7 @@ it('splits with the same ID, a new PM generation and pinned handovers, including
   expect(() => evolution.allocate(id, briefs)).toThrow(/契约/);
   const allocation = { ...briefs, contractTransfers: [{ contractId: 'public', targetProjectId: 'docs' }],
     boardCarryovers: [{ sourceProjectId: 'core', itemId: 'topic', targetProjectId: 'docs', revision: 1 }],
-    knowledgeOps: [{ sourceProjectId: 'core', entryId: doc.entry.id, snapshotHash: doc.snapshotHash, action: 'promote_l1_5' }] };
+  };
   evolution.allocate(id, allocation);
   expect((await evolution.commit(id))?.phase).toBe('committed');
   expect(store.getProject('core')).toMatchObject({ epoch: 2, status: 'active', focusPaths: ['lib'] });
@@ -68,13 +70,11 @@ it('splits with the same ID, a new PM generation and pinned handovers, including
   expect(() => store.publishContract(contract)).toThrow(/契约/);
   expect(store.publishContract({ ...contract, publisherProjectId: 'docs', publishedByAgentId: 'docs/pm' }).revision).toBe(2);
   expect(store.getContract('public', 1)?.publisherProjectId).toBe('core');
-  expect(kb.search(f.chief, { scope: 'workspace' })).toEqual([expect.objectContaining({ layer: 'L1.5' })]);
-  expect(org.l1Vault.listEntries('core')).toHaveLength(0);
   expect(readFileSync(f.configFile, 'utf8')).toContain('personal setting');
   const again = await f.restart();
   expect(again.store.getProject('core')?.epoch).toBe(2);
   expect(again.store.getPrincipal('docs/pm')?.active).toBe(true);
-  expect(again.knowledgeService.read(f.chief, { entryId: doc.entry.id })?.body).toContain('verified text');
+  expect(readFileSync(join(notes,'guide.md'),'utf8')).toBe('verified text');
   expect(again.evolution.summary()).toBeUndefined();
 });
 
@@ -99,11 +99,11 @@ it('drains prior work, rejects new assignments, restores a paused source on canc
   expect(() => f.org.evolution.preview({ ...split, targets: [{ projectId: 'core', rootDir: '..' }, split.targets[1]] })).toThrow();
 });
 
-it('rolls back renamed vaults and YAML when a cutover fails inside its database transaction', async () => {
+it('rolls back YAML without changing files when a cutover fails inside its database transaction', async () => {
   const f = fixture();
   const { org } = f;
   const before = readFileSync(f.configFile, 'utf8');
-  const doc = org.knowledgeService.proposeL1(f.pm, 'kb', { title: 'Keep', kind: 'finding', body: 'mine' }).entry;
+  writeFileSync(join(f.root,'reference.md'),'mine');
   const id = org.evolution.preview({ ...split, offboarding: 'skip' }).reorgId!;
   await org.evolution.start(id, 'user:test');
   org.evolution.allocate(id, briefs);
@@ -114,7 +114,7 @@ it('rolls back renamed vaults and YAML when a cutover fails inside its database 
   expect(readFileSync(f.configFile, 'utf8')).toBe(before);
   expect(org.store.getProject('core')).toMatchObject({ status: 'active', epoch: 1 });
   expect(org.store.getProject('docs')).toBeNull();
-  expect(org.l1Vault.readEntry('core', doc.entry.id)?.snapshotHash).toBe(doc.snapshotHash);
+  expect(readFileSync(join(f.root,'reference.md'),'utf8')).toBe('mine');
   expect(org.policyGate.assertPrincipalActive(f.pm).generation).toBe(1);
 });
 
@@ -124,81 +124,33 @@ it('recovers a persisted committing journal at boot without replaying the origin
   await evolution.start(id, 'user:test');
   const record = store.reorgRecord<{reorgId:string;phase:string;createdAt:number}>(id)!;
   const previous = readFileSync(f.configFile, 'utf8'), output = 'projects: {}\n';
-  const from = join(f.root, 'projects/core/vault'), to = join(f.root, 'projects/core/archive/epoch-1');
-  mkdirSync(from, { recursive: true });
-  mkdirSync(dirname(to), { recursive: true });
-  store.saveReorg({ ...record, phase: 'committing', journal: { stage: join(f.root, '.stage'), moves: [[from, to]],
+  store.saveReorg({ ...record, phase: 'committing', journal: {
     file: f.configFile, previous, output } });
-  renameSync(from, to);
   writeFileSync(f.configFile, output);
   const again = await f.restart();
   expect(again.evolution.status(id)?.phase).toBe('failed');
   expect(again.store.getProject('core')?.status).toBe('active');
-  expect(existsSync(from)).toBe(true);
   expect(readFileSync(f.configFile, 'utf8')).toBe(previous);
 });
 
-it('scopes knowledge nominations and prevents workspace proposals being published as global assets', async () => {
-  const f = fixture(), { library, knowledgeService: kb } = f.org;
-  const note = { id: 'rule', kind: 'decision' as const, title: 'Rules', body: 'review' };
-  kb.proposeL1(f.pm, 'write', note);
-  await expect(library.manage(f.editor, 'bad', 'knowledge', { action: 'write_workspace', ...note })).rejects.toThrow();
-  await library.manage(f.pm, 'nom', 'knowledge', { action: 'nominate_workspace', entryId: note.id });
-  const p = f.org.store.listKbPromotionProposals()[0]!;
-  expect(p.targetScope).toBe('workspace');
-  await expect(kb.reviewL2Promotion(f.chief, 'wrong', { proposalId: p.proposalId, verdict: 'approve' })).rejects.toThrow();
-  await library.manage(f.chief, 'approve', 'knowledge', { action: 'review_workspace_promotion', proposalId: p.proposalId, verdict: 'approve' });
-  expect(kb.search(f.editor, { scope: 'all' }).map(d => d.layer)).toEqual(['L1','L1.5']);
-  expect(kb.read(f.chief, { entryId: note.id })?.scope).toBe('workspace');
-  await library.manage(f.chief, 'nom2', 'knowledge', { action: 'nominate_l2', entryId: note.id });
-  expect(f.org.store.listKbPromotionProposals().find(row => row.targetScope === 'global')).toMatchObject({ sourceScope: 'workspace', targetScope: 'global' });
-});
-
-it('executes a shared tool only after pinned self-test and stops on revocation', async () => {
-  const f = fixture(), { library, toolService: tools } = f.org;
-  const spec = { name: 'test-tool', version: '1.0.0' };
-  await tools.registerL1(f.pm, 'reg', { manifest: { ...spec, summary: 'test', runtime: 'node', entry: 'run.mjs', testEntry: 'test.mjs',
-    permissions: { filesystem: 'none', network: false }, inputSchema: { type: 'object' }, timeoutSec: 5 },
-    files: { 'run.mjs': `import {readFileSync} from 'node:fs';
-      let isolated = false;
-      try { readFileSync(${JSON.stringify(f.configFile)}); } catch { isolated = true; }
-      console.log(JSON.stringify({isolated}));`, 'test.mjs': 'console.log(1)' } });
-  tools.reviewL1(f.pm, 'verify', { ...spec, verdict: 'verified' });
-  await library.manage(f.pm, 'nom', 'tool', { action: 'nominate_workspace', ...spec });
-  const proposalId = f.org.store.listToolPromotionProposals()[0]!.proposalId;
-  const approve = library.manage(f.chief, 'approve', 'tool', { action: 'review_workspace_promotion', proposalId, verdict: 'approve' });
-  if (process.platform !== 'darwin' && !existsSync('/usr/bin/bwrap')) {
-    await expect(approve).rejects.toThrow(/隔离/);
-    return;
-  }
-  await approve;
-  expect(tools.inspect(f.chief, spec)?.layer).toBe('L1.5');
-  expect((await tools.run(f.chief, { ...spec, input: {} })).output).toEqual({ isolated: true });
-  expect(tools.inspect(f.pm, spec)?.layer).toBe('L1');
-  await library.manage(f.chief, 'revoke', 'tool', { action: 'revoke_workspace', ...spec });
-  await expect(tools.run(f.chief, spec)).rejects.toThrow(/已撤回/);
-});
-
-it('merges projects and retires obsolete PM, preserving selected knowledge but separating DM history', async () => {
+it('merges projects and retires obsolete PM, preserving local files but separating DM history', async () => {
   const f = fixture(), { evolution, store } = f.org;
   const first = evolution.preview({ ...split, offboarding: 'skip' }).reorgId!;
   await evolution.start(first, 'user:test');
   evolution.allocate(first, briefs);
   await evolution.commit(first);
   const pm = store.getPrincipal('docs/pm')!;
-  const note = f.org.knowledgeService.proposeL1(pm, 'guide', { title: 'Manual', kind: 'playbook', body: 'shared decision' }).entry;
+  writeFileSync(join(f.root,'guide.md'),'shared decision');
   store.appendChannelMessage({ scopeId: 'pm-dm:core__docs', body: 'previous', fromActor: 'agent:docs/pm' });
   const combined = evolution.preview({ kind: 'merge', sources: ['core','docs'], offboarding: 'skip',
     targets: [{ projectId: 'core', rootDir: '.', focusPaths: ['lib','docs'] }] }).reorgId!;
   await evolution.start(combined, 'user:test');
-  const move = { sourceProjectId: 'docs', targetProjectId: 'core', action: 'copy', entryId: note.entry.id };
-  expect(() => evolution.allocate(combined, { onboardingBriefs: { core: 'new' }, knowledgeOps: [{ ...move, snapshotHash: 'bad' }] })).toThrow();
-  evolution.allocate(combined, { onboardingBriefs: { core: 'new' }, knowledgeOps: [{ ...move, snapshotHash: note.snapshotHash }] });
+  evolution.allocate(combined, { onboardingBriefs: { core: 'new' } });
   await evolution.commit(combined);
   expect(store.getProject('core')?.epoch).toBe(3);
   expect(store.getProject('docs')?.status).toBe('archived');
   expect(store.getPrincipal('docs/pm')?.active).toBe(false);
-  expect(f.org.l1Vault.readEntry('core', note.entry.id)?.body).toContain('shared decision');
+  expect(readFileSync(join(f.root,'guide.md'),'utf8')).toBe('shared decision');
   expect(() => f.org.policyGate.assertCanSendMessage(store.getPrincipal('core/pm')!, 'pm-dm:core__docs')).toThrow();
   expect(store.listChannelMessages('pm-dm:core__docs', 30, f.org.policyGate.channelStart('pm-dm:core__docs'))).toHaveLength(0);
 });
@@ -229,4 +181,30 @@ it('checks persistent membership and task retirement after reconciliation and on
   const again = await f.restart();
   expect(again.store.getPrincipal('core/helper')).toMatchObject({ active: false, tenure: 'ephemeral', generation: 2 });
   expect(again.store.getPrincipal('core/editor')).toMatchObject({ active: true, tenure: 'persistent', generation: 1 });
+});
+
+it('reads project and shared files without executing them or traversing symlinks', () => {
+  const f = fixture();
+  const dir = join(f.root,'.agora'), shared = join(f.root,'shared');
+  vi.stubEnv('AGORA_COMMONS_DIR', shared);
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  for (const section of ['tools', 'skills/lint', 'knowledge']) mkdirSync(join(dir,section),{recursive:true});
+  mkdirSync(join(shared, 'knowledge'),{recursive:true});
+  writeFileSync(join(shared,'knowledge','note.md'),'shared');
+  writeFileSync(join(dir,'knowledge','note.md'),'local');
+  writeFileSync(join(dir,'tools','run.sh'),'touch unwanted');
+  writeFileSync(join(dir,'skills','lint','SKILL.md'),'lint');
+  symlinkSync(shared,join(dir,'skills','escape'));
+  symlinkSync(f.configFile,join(dir,'knowledge','config'));
+  const read = (path:string) => readLibrary(f.org,{path},f.pm);
+  expect(readLibrary(f.org,{},f.pm)).toMatchObject({files:['knowledge/note.md','skills/lint/SKILL.md','tools/run.sh']});
+  expect(readLibrary(f.org,{query:'LINT'},f.pm)).toMatchObject({total:1});
+  expect(read('knowledge/note.md')).toMatchObject({content:'local'});
+  expect(read('tools/run.sh')).toMatchObject({content:'touch unwanted'});
+  expect(readLibrary(f.org,{scope:'shared',path:'knowledge/note.md'},f.pm)).toMatchObject({content:'shared'});
+  writeFileSync(join(dir,'knowledge','big'),Buffer.alloc(128 * 1024 + 1, 65));
+  writeFileSync(join(dir,'knowledge','binary'),'a\0b');
+  for (const p of ['skills/escape/knowledge/note.md','knowledge/config','knowledge/big','knowledge/binary',
+    'knowledge/../../agora.config.yaml','tools/.env','/etc/hosts','skills/lint']) expect(()=>read(p)).toThrow();
+  expect(()=>readLibrary(f.org,{projectId:'other'},f.pm)).toThrow(/\u81ea\u5df1\u7684\u9879\u76ee/);
 });

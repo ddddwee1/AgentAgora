@@ -110,6 +110,7 @@ export interface Submission {
   mode: 'chat' | 'run' | 'auto' | 'setup';
   dryRun?: boolean;
   readOnly?: boolean;
+  worktree?: boolean;
   applyPreview?: boolean;
   projectId?: string;
   worker?: string;
@@ -169,11 +170,17 @@ export class UserWorkspace {
     if (/(?:gpt|gemini|claude|模型|model)/i.test(text)) {
       await Promise.allSettled([org.models.discover('codex-app-server'), org.models.discover('agy-acp')]);
     }
-    const [only, second] = input.mode === 'auto' && trustLevel(store) !== 'strict' ? store.listProjects('active') : [];
-    const rule = only && org.config.projects[only.projectId];
-    const interactive = !!only && !second && only.rootDir === store.getSetting('root') &&
-      (!rule?.collaboration || rule.collaboration.mode === 'direct') && rule?.review !== 'required' &&
-      !store.getSetting('org.active') && !input.worker && !input.requestedWorkerIds;
+    const projects = store.listProjects('active');
+    const root = store.getSetting<string>('root');
+    // Logical project boundaries need no routing turn when every project shares one checkout.
+    const direct = projects.every(p => {
+      const config = org.config.projects[p.projectId];
+      return p.rootDir === root && (!config?.collaboration || config.collaboration.mode === 'direct') &&
+        (projects.length === 1 || config?.review !== 'required');
+    }) ? projects[0] : undefined;
+    const interactive = input.mode === 'auto' && trustLevel(store) !== 'strict' && !!direct &&
+      org.config.projects[direct.projectId]?.review !== 'required' && !store.getSetting('org.active') &&
+      !input.projectId && !input.worker && !input.requestedWorkerIds;
     if (input.mode !== 'run' && !interactive) {
       const blocked = org.models.holds.find(h => h.agentId === chief.agentId);
       if (blocked) return { modelRequests: [blocked], exitCode: 2 };
@@ -199,18 +206,18 @@ export class UserWorkspace {
         store.appendChannelMessage({ scopeId: 'root', fromActor: actor, toActor: formatAgentActorKey(chief.agentId),
           body: text, metadata: { waveId: wave.waveId } });
         if (input.readOnly) store.setSetting('readOnly.wave:' + wave.waveId, true);
-        const active = store.listProjects('active');
-        const single = active.length === 1 ? active[0] : undefined;
-        const projectId = input.projectId ?? single?.projectId;
+        const projectId = input.projectId ?? direct?.projectId ?? (projects.length === 1 ? projects[0]?.projectId : undefined);
         const project = projectId && store.getProject(projectId);
         const config = projectId ? org.config.projects[projectId] : undefined;
         const preferred = ReviewModeSchema.optional().parse(input.review);
         const delivery = config?.review === 'required' ? 'required' : preferred ?? config?.review ?? 'auto';
         const paired = config?.collaboration && config.collaboration.mode !== 'direct';
         if (input.chief && (input.worker || input.requestedWorkerIds || !project || paired))
-          invalid('CHIEF_ROUTE_CONFLICT', 'Chief 直接执行需要一个明确的单人项目，不能同时指定成员或互审');
+          invalid('CHIEF_ROUTE_CONFLICT', 'Chief 直接执行需要明确的仓库范围，不能同时指定执行人或互审');
+        if (input.worktree && (!input.projectId || input.readOnly || input.chief || (paired && !input.worker)))
+          invalid('WORKTREE_SCOPE', '请用 --project 明确指定可写项目，互审项目还需选择 --worker');
         const inline = input.chief || (!input.projectId && !paired && !input.worker && !input.requestedWorkerIds &&
-          single && single.rootDir === store.getSetting('root') && (delivery !== 'required' || !!single.pmAgentId));
+          direct && (delivery !== 'required' || !!direct.pmAgentId));
         if (inline && project) {
           if (project.status !== 'active' || !chief.fileScope.projectRoots.includes(project.rootDir))
             invalid('CHIEF_SCOPE', 'Chief 只能直接执行当前工作区根目录的任务');
@@ -235,8 +242,9 @@ export class UserWorkspace {
               if (available.length !== 1) invalid('WORKER_REQUIRED', '请通过 --worker 指定一位本项目的活跃成员');
               assignee = available[0]!.agentId;
             }
-            store.createTask({ waveId: wave.waveId, projectId: id, title: text, assignee, delivery,
+            const task = store.createTask({ waveId: wave.waveId, projectId: id, title: text, assignee, delivery,
               acceptor: chief.agentId, acceptanceCriteria: text });
+            if (input.worktree) org.parallel.isolate(task);
           }
         } else {
           if (input.worker || input.requestedWorkerIds) throw new Error('Use --project with --worker or --create-workers');
@@ -294,6 +302,7 @@ export class UserWorkspace {
       const { helper } = t;
       return { ...fields(t, 'taskId', 'title', 'assignee', 'status'),
         ...(helper && !helper.background ? { parentTaskId: helper.parent } : {}),
+        ...(helper && !t.required ? { optional: true } : {}),
         version: a?.versionRef, evidence: a?.evidence, verdict: a?.verdict, review: a?.verdictNote,
         startupError: t.status === 'failed' ? store.getSetting<string>('startupError:' + t.taskId) : undefined,
         worktreeIssue: org.parallel.state(t.taskId)?.issue,

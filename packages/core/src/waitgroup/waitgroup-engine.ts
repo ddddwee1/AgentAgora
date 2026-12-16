@@ -31,6 +31,14 @@ const TERMINAL_FAILED_TASK_STATUSES = new Set<TaskStatus>([
   'superseded_by_quorum',
 ]);
 
+// A failed optional helper answers its parent, but can never supply an adopted artifact.
+function advisoryFailure(store: WorkspaceStateStore, dep: StoredDependency) {
+  if (!dep.targetTaskId || !(open(dep) || dep.stage === 'rejected')) return false;
+  const target = store.getTask(dep.targetTaskId);
+  return !!target && !target.required && target.helper?.parent === dep.requesterTaskId &&
+    TERMINAL_FAILED_TASK_STATUSES.has(target.status);
+}
+
 export interface TargetTaskInvalidation {
   readonly targetTaskId: string;
   readonly code: string;
@@ -86,7 +94,7 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
   resumedGroups?: ReadonlySet<string>, evidenceRef?: string) {
   const targets = new Map<string, boolean>();
   for (const dep of store.listDependencies({ requesterTaskId: task.taskId })) {
-    if (dep.stage !== 'adopted' || !dep.targetTaskId) continue;
+    if (!dep.targetTaskId || (dep.stage !== 'adopted' && !advisoryFailure(store, dep))) continue;
     const current = !resumedGroups || resumedGroups.has(dep.waitGroupId);
     targets.set(dep.targetTaskId, current || !!targets.get(dep.targetTaskId));
   }
@@ -95,8 +103,13 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
   let remaining = resumedGroups && !evidenceRef ? 8192 : Infinity;
   for (const [taskId, current] of targets) {
     const child = store.getTask(taskId);
-    if (!child || child.projectId !== task.projectId || child.waveId !== task.waveId ||
-        child.projectEpoch !== task.projectEpoch || child.status !== 'succeeded') continue;
+    if (!child || child.waveId !== task.waveId || (child.helper?.parent !== task.taskId &&
+        (child.projectId !== task.projectId || child.projectEpoch !== task.projectEpoch))) continue;
+    if (child.status !== 'succeeded') {
+      if (!evidenceRef && current && !child.required && child.helper?.parent === task.taskId &&
+          TERMINAL_FAILED_TASK_STATUSES.has(child.status)) results.push({taskId, status:child.status, advisory:true});
+      continue;
+    }
     const art = store.listArtifacts(taskId).at(-1);
     if (!art || (evidenceRef && art.artifactId !== evidenceRef) ||
         findTargetTaskInvalidation(store, taskId, { requireCompletedArtifact: true })) continue;
@@ -369,11 +382,13 @@ export class WaitGroupEngine extends ExternalDependencies {
       if (existingSameTurn) conflict('DUPLICATE_TURN_WAIT_GROUP',
         `Task "${task.taskId}" (rev=${task.revision}, turn=${input.originTurnId}) already has an active WaitGroup "${existingSameTurn.waitGroupId}"`);
 
-      // Validate worker can only address own project's PM or same-project worker
+      // A direct helper request may address a sibling project sharing this checkout.
       for (const item of input.items) {
         const handler = this.store.getPrincipal(item.handlerAgentId);
         if (!handler || !handler.active) deny(`Unknown or inactive handler "${item.handlerAgentId}"`);
-        if (verified.role === 'worker' && handler.projectId !== verified.projectId)
+        if (verified.role === 'worker' && handler.projectId !== verified.projectId &&
+            !(item.targetTaskId && this.store.getTask(item.targetTaskId)?.helper?.parent === task.taskId &&
+              this.policyGate.sharesCheckout(handler.projectId, verified.projectId)))
           deny(`Worker "${verified.agentId}" cannot register dependency directly with cross-project agent "${item.handlerAgentId}"`);
       }
 
@@ -642,7 +657,7 @@ export class WaitGroupEngine extends ExternalDependencies {
 
         // If replies ALREADY reached quorum before deadline, NEVER time out!
         // Clear deadline and route through unified evaluateWaitGroup (still waits for originTurnEnded!).
-        if (adoptedCount >= wg.quorum.threshold) {
+        if (adoptedCount + deps.filter(d => advisoryFailure(this.store, d)).length >= wg.quorum.threshold) {
           this.store.updateWaitGroup(wg.waitGroupId, { deadlineAt: null });
           results.push(this.evaluateWaitGroup(wg.waitGroupId));
           continue;
@@ -744,11 +759,15 @@ export class WaitGroupEngine extends ExternalDependencies {
         return { ...result, waitGroup: cancelledWg };
       }
 
-      // 1. Check replies satisfied (either S >= K, OR deadline settled missing replies with partialPolicy='use_partial' and S > 0)
-      const pendingDeps = deps.filter(open);
+      const failedHelpers = deps.filter(d => advisoryFailure(this.store, d));
+      for (const dep of failedHelpers) {
+        if (open(dep)) this.store.updateDependency(dep.requestId, { stage: 'rejected' });
+      }
+      const replies = adoptedCount + failedHelpers.length;
+      const pendingDeps = deps.filter(d => open(d) && !failedHelpers.includes(d));
       const hasTimedOutDeps = deps.some((d) => d.stage === 'timed_out');
       const quorumMet =
-        adoptedCount >= threshold ||
+        replies >= threshold ||
         (wg.partialPolicy === 'use_partial' && adoptedCount > 0 && !pendingDeps.length && hasTimedOutDeps);
 
       if (quorumMet) {
@@ -771,10 +790,10 @@ export class WaitGroupEngine extends ExternalDependencies {
         if (!target || progressable.has(target.taskId)) reachableRemaining++;
         else cycleBlockedPending++;
       }
-      if (adoptedCount + reachableRemaining >= threshold) return { ...result, reachableRemaining };
+      if (replies + reachableRemaining >= threshold) return { ...result, reachableRemaining };
 
       // 3. Unreachable (S + R < K): accurately distinguish true deadlock from ordinary branch failure!
-      const isTrueDeadlock = cycleBlockedPending > 0 && adoptedCount + reachableRemaining + cycleBlockedPending >= threshold;
+      const isTrueDeadlock = cycleBlockedPending > 0 && replies + reachableRemaining + cycleBlockedPending >= threshold;
       const reason = isTrueDeadlock ? 'deadlock' : 'branch_failed';
       const updatedWg = this.store.updateWaitGroup(wg.waitGroupId, {
         status: 'unreachable',
@@ -869,7 +888,7 @@ export class WaitGroupEngine extends ExternalDependencies {
     const live = this.store.listTasks().filter(t => !TERMINAL_FAILED_TASK_STATUSES.has(t.status));
     const reachable = new Set(live.filter(t => !groups.has(t.taskId)).map(t => t.taskId));
     const canReachThreshold = (wg: WaitGroup) => replies.get(wg.waitGroupId)!.filter(dep =>
-      dep.stage === 'adopted' || (open(dep) &&
+      dep.stage === 'adopted' || advisoryFailure(this.store, dep) || (open(dep) &&
         (!dep.targetTaskId || reachable.has(dep.targetTaskId)))).length >= wg.quorum.threshold;
     let before;
     do {

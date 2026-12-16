@@ -7,8 +7,8 @@ import { DependenciesStore } from './dependencies.js';
 import { ExecutionsStore } from './executions.js';
 import { InteractionsStore } from './interactions.js';
 import { CollaborationStore } from './collaboration.js';
+import { WorktreeStore } from './worktrees.js';
 import { WorkspaceStore } from './workspace.js';
-import { AssetsStore } from './assets.js';
 import type { AutomaticTree } from '../worktree/automatic-tree.js';
 
 export * from './records.js';
@@ -18,7 +18,7 @@ export { computePayloadHash, type WorkspaceStateStoreOptions } from './sql-store
 // transaction stack and event queue. Keep the original prototype API for callers.
 export interface WorkspaceStateStore extends
   IdentityStore, TasksStore, DependenciesStore, ExecutionsStore,
-  InteractionsStore, CollaborationStore, WorkspaceStore, AssetsStore {}
+  InteractionsStore, CollaborationStore, WorkspaceStore, WorktreeStore {}
 
 export class WorkspaceStateStore extends SqlStore {
   /** Captures a consistent point-in-time snapshot (`snapshotSeq = N`) for `agora attach` catch-up. */
@@ -104,7 +104,7 @@ export class WorkspaceStateStore extends SqlStore {
 
 for (const domain of [
   IdentityStore, TasksStore, DependenciesStore, ExecutionsStore,
-  InteractionsStore, CollaborationStore, WorkspaceStore, AssetsStore,
+  InteractionsStore, CollaborationStore, WorkspaceStore, WorktreeStore,
 ]) {
   for (const key of Object.getOwnPropertyNames(domain.prototype)) {
     if (key === 'constructor') continue;

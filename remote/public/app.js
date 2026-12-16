@@ -1082,6 +1082,7 @@ $('clearMode').onclick = () => compose('auto');
 function picker() {
   const options = [
     ['工作区状态', '/status'], ['列出所有模型', '/model list'], ['工作副本', '/worktree list'],
+    ['项目资料', '/library list --project ' + currentProject()], ['共享资料', '/library list --scope shared'],
     ['查看项目改动', '/changes --project ' + currentProject()], ['继续目标', '/run --wave '],
     ['创建 Worker', '/worker add '], ['暂停项目', '/project pause '], ['恢复项目', '/project resume '],
     ['重试缺少交付物的任务', '/task retry '], ['输入命令', '/'],

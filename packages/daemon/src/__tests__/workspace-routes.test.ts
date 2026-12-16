@@ -13,7 +13,7 @@ describe('workspace RPC boundary', () => {
 
   async function request(method: DaemonRpcRequest['method'], params = {}, commandId: string = method) {
     const req = DaemonRpcRequestSchema.parse({ id: 1, method, params });
-    return routeWorkspace(req, ws, user, formatUserActorKey('test'), commandId, null, router,
+    return routeWorkspace(req, ws, user, formatUserActorKey('test'), commandId, router,
       frame => frames.push(frame), cleanup => { detach = cleanup; });
   }
 
@@ -60,9 +60,8 @@ describe('workspace RPC boundary', () => {
     expect(ws.store.getTask(taskId)?.status).toBe('paused');
   });
 
-  it('distinguishes missing commons status, operational errors and MCP authorization', async () => {
-    expect(await request('commons.status')).toBeNull();
-    await expect(request('commons.reindex')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  it('accepts file-library RPC only and preserves MCP authorization', async () => {
+    expect(DaemonRpcRequestSchema.safeParse({id:1, method:'commons.sync',params:{}}).success).toBe(false);
     await expect(request('mcp.tools_list')).rejects.toMatchObject({ code: 'POLICY_FORBIDDEN' });
     await expect(request('mcp.tools_call', { name: 'agora_context' })).rejects.toMatchObject({ code: 'POLICY_FORBIDDEN' });
   });

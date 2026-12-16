@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AgoraOrchestrator, CommonsCoordinator, ManualClock } from '../packages/core/dist/index.js';
+import { AgoraOrchestrator, ManualClock } from '../packages/core/dist/index.js';
 import { ScriptedMockAdapter } from '../packages/adapters/dist/testing/index.js';
 import { parseAgoraConfig } from '../packages/protocol/dist/index.js';
 import { AgoraDaemonServer, AgoraDaemonClient } from '../packages/daemon/dist/index.js';
@@ -35,7 +35,7 @@ function sandbox(t) {
   return { dir, stop };
 }
 
-async function setup(t, { onTurn = async () => {}, withGit = false, commons, box = sandbox(t) } = {}) {
+async function setup(t, { onTurn = async () => {}, withGit = false, box = sandbox(t) } = {}) {
   const clock = new ManualClock();
   const { dir, stop } = box;
   const root = join(dir, 'repo'), socketPath = join(dir, 'api.sock');
@@ -57,16 +57,16 @@ async function setup(t, { onTurn = async () => {}, withGit = false, commons, box
     currentDir.set(input.hostSessionId, input.cwd);
     return session;
   };
-  const config = parseAgoraConfig({ commons: { toolPromotionPolicy: 'auto-approve' } });
+  const config = parseAgoraConfig({});
   const orch = new AgoraOrchestrator({ workspaceId: 'a', dbPath: join(dir, 'state.sqlite'),
-    vaultBaseDir: join(dir, 'vault'), config, clock, providers: { [engineKind]: mock },
-    ...(commons ? { commonsCoordinator: commons } : {}) });
+    worktreeBaseDir: join(dir, 'vault'), config, clock, providers: { [engineKind]: mock },
+    });
   stop.push(() => orch.shutdown());
   const chief = { workspaceId: 'a', agentId: 'chief', role: 'chief', projectId: null, generation: 1,
     allowedScopes: ['root', 'council'], fileScope: { projectRoots: [dir], writableRoots: [],
       sharedReadOnlyDeps: [], runtimeReadOnlyDirs: [] } };
   orch.registerAgent(chief, { engineKind });
-  const daemon = new AgoraDaemonServer({ socketPath, ...(commons ? { commonsCoordinator: commons } : {}) });
+  const daemon = new AgoraDaemonServer({ socketPath, });
   daemon.registerWorkspace(orch);
   await daemon.start();
   stop.push(() => daemon.stop());
@@ -231,95 +231,6 @@ test('C5 · /plan-exec 人工拒绝后执行者不启动', async t => {
   t.diagnostic(JSON.stringify({ first: first.data?.status, end: end.data?.status, state: a.store.getTask(work.taskId).status }));
   assert.equal(a.store.listAttempts(work.taskId).length, 0);
   assert.notEqual(end.code, 0);
-});
-
-const tool = { name: 'review-count', version: '1.0.0' };
-function registration(code = 'process.stdout.write(JSON.stringify({ count: 4 }));') {
-  return {
-    manifest: { ...tool, summary: 'Example counter', runtime: 'node', entry: 'index.mjs', testEntry: 'run.test.ts',
-      inputSchema: { type: 'object' }, permissions: { filesystem: 'none', network: false }, timeoutSec: 5 },
-    files: { 'index.mjs': code, 'run.test.ts': "import './index.mjs';" },
-  };
-}
-async function publish(a) {
-  const service = a.orch.toolService;
-  const reg = await service.registerL1(a.w, 'register', registration());
-  assert.equal(reg.candidate.status, 'test_passed', reg.selfTestReport?.stderr);
-  service.reviewL1(a.pm, 'verify', { ...tool, verdict: 'verified' });
-  const { proposal } = service.nominateL2(a.pm, 'nominate', tool);
-  const result = await service.reviewL2Promotion(a.chief, 'approve', { proposalId: proposal.proposalId, verdict: 'approve' });
-  assert.equal(result.proposal.status, 'published');
-}
-
-test('G1 · A 从 CLI 全局撤回，B 用产品 sync 同步后不再分配已撤回版本', async t => {
-  const box = sandbox(t);
-  const { dir, stop } = box;
-  const remote = join(dir, 'origin.git');
-  const left = join(dir, 'left', 'commons'), right = join(dir, 'right', 'commons');
-  git(dir, 'init', '--bare', '-b', 'main', remote);
-  git(dir, 'clone', remote, left);
-  const A = new CommonsCoordinator({ commonsDir: left });
-  stop.push(() => A.close());
-  const a = await setup(t, { commons: A, box });
-  await publish(a);
-  // 只在准备阶段将基准版本放入临时本地远端。撤回后不替产品执行 Git 操作。
-  git(left, 'add', '-A');
-  git(left, 'commit', '-m', 'initial tool');
-  git(left, 'push', '-u', 'origin', 'main');
-  git(dir, 'clone', remote, right);
-  const B = new CommonsCoordinator({ commonsDir: right });
-  stop.push(() => B.close());
-  const b = await setup(t, { commons: B, box: { dir: join(dir, 'b'), stop } });
-  assert.equal(B.getLocalPolicy().tools[tool.name].enabledVersion, null);
-  await B.enableLocalTool(tool.name, tool.version);
-  assert.equal(B.getLocalPolicy().tools[tool.name].enabledVersion, tool.version);
-  const revoked = await a.cli('commons', 'revoke-tool', tool.name, tool.version, '--global', '--reason', 'retired');
-  assert.equal(revoked.code, 0, revoked.err);
-  assert.equal(A.getLocalPolicy().tools[tool.name].enabledVersion, null);
-  assert.equal(revoked.data.scope, 'global');
-  const sync = await b.cli('commons', 'sync', '--remote', 'origin', '--branch', 'main');
-  assert.equal(sync.code, 0, sync.err);
-  assert.equal(sync.data.gitSynced, true);
-  const state = () => B.getLocalPolicy().tools[tool.name].enabledVersion;
-  const after = state();
-  const unchanged = sync.data.previousHead === sync.data.currentHead;
-  const invoke = () => b.orch.toolService.run(b.w, { ...tool, input: {} });
-  const call = await invoke().then(result => result.ok ? 'ran' : 'failed', error => error.code);
-  t.diagnostic(JSON.stringify({ after, unchanged, call, uncommitted: git(left, 'status', '--porcelain') }));
-  if (after) {
-    // 对照：模拟现有集成用例中的额外手工提交，确认 B 的拉取和撤回应用本身有效。
-    git(left, 'add', '-A');
-    git(left, 'commit', '-m', 'manually relay tombstone');
-    git(left, 'push', 'origin', 'main');
-    await B.sync({ remote: 'origin', branch: 'main' });
-    assert.equal(state(), null);
-    await assert.rejects(invoke(), err => err.code === 'TOOL_VERSION_REVOKED');
-  }
-  assert.deepEqual({ after, call }, { after: null, call: 'TOOL_VERSION_REVOKED' });
-});
-
-test('I1 · 文件名与版本相同、源码不同，重用注册命令应报幂等冲突', async t => {
-  const a = await setup(t);
-  const register = code => a.orch.toolService.registerL1(a.w, 'same', { ...registration(code), runSelfTest: false });
-  const first = await register();
-  assert.equal(first.candidate.status, 'registered');
-  assert.ok((await register()).replayed);
-  const different = registration();
-  different.manifest.summary = 'Another summary';
-  await assert.rejects(a.orch.toolService.registerL1(a.w, 'same', { ...different, runSelfTest: false }),
-    err => err.statusCode === 409 && err.code === 'IDEMPOTENCY_CONFLICT');
-  await assert.rejects(register('process.stdout.write(JSON.stringify({ count: 5 }));'),
-    err => err.statusCode === 409 && err.code === 'IDEMPOTENCY_CONFLICT');
-});
-
-test('I2 · Skill 名称和版本相同但等长正文发生变化，重用命令应报幂等冲突', async t => {
-  const a = await setup(t);
-  const register = skillMarkdown => a.orch.toolService.registerSkillL1(a.w, 'same-skill', {
-    manifest: { name: 'review-guide', version: '1.0.0', summary: 'Guide', entry: 'SKILL.md' }, skillMarkdown,
-  });
-  register('# Note A\n');
-  assert.ok(register('# Note A\n').replayed);
-  assert.throws(() => register('# Note B\n'), err => err.statusCode === 409 && err.code === 'IDEMPOTENCY_CONFLICT');
 });
 
 test('I3 · 同一合并命令改变同一文件的冲突解决内容，应拒绝重放', async t => {

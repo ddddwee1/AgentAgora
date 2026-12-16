@@ -77,6 +77,21 @@ export function getArtifactSelfReviewReason(
   if (attempt && reviewerAgentId === attempt.executorAgentId) {
     return `Agent "${reviewerAgentId}" cannot review their own deliverable for task "${task.taskId}" (executor of attempt "${attempt.attemptId}")`;
   }
+  // Include writers of delegated tasks in the independence check, even after
+  // their checkout is gone or the parent submits the final report itself.
+  const wave = store.listTasks({waveId:task.waveId});
+  const byId = new Map(wave.map(t => [t.taskId,t]));
+  for (const child of wave) {
+    if (child.assignee !== reviewerAgentId || child.readOnly || !child.helper) continue;
+    let cursor: StoredTask | undefined = child;
+    const seen = new Set<string>();
+    while (cursor?.helper && !seen.has(cursor.taskId)) {
+      seen.add(cursor.taskId);
+      if (cursor.helper.parent === task.taskId && store.listExecutionIntents({taskId:child.taskId}).some(i => i.targetDir))
+        return '参与实现的成员不能独立验收同一交付。';
+      cursor = byId.get(cursor.helper.parent);
+    }
+  }
   const submittedBy = store.getSetting<string>('artifact.submitter:' + art.artifactId);
   if (submittedBy && reviewerAgentId === submittedBy) {
     return `Agent "${reviewerAgentId}" cannot review their own deliverable for task "${task.taskId}" (submitter of artifact "${art.artifactId}")`;
@@ -265,7 +280,7 @@ export class WaveDriver {
         const { taskId, revision } = task;
         if (task.status !== 'ready' || activeTaskIds.has(taskId)) return true;
         const tree = this.context.host.parallel.state(taskId);
-        if (tree?.verify && tree.prepared !== tree.verify) return true;
+        if (tree && (!tree.prepared || (tree.verify && tree.prepared !== tree.verify))) return true;
         const readiness = this.checkTaskDispatchReadiness(task, wave, resumeIntentId);
         if (!readiness.ready) {
           hadTempResourceContention ||= readiness.temporaryContention;
@@ -463,13 +478,13 @@ export class WaveDriver {
     if (task.acceptanceCriteria && task.acceptanceCriteria !== task.title) prompt += ' | criteria: ' + task.acceptanceCriteria;
     const helper = task.helper;
     if (helper?.itemId) {
-      const revision = this.context.host.store.getBoardItem(sharedBoard(task), helper.itemId)?.revision;
+      const revision = this.context.host.store.getBoardItem(sharedBoard(this.context.host.store, task), helper.itemId)?.revision;
       prompt += ' | 共享条目 ' + JSON.stringify({itemId: helper.itemId, revision}) +
         '。用 agora_collaborate(share) 读取，按版本只更新有变化的字段。直接与同伴解决分歧，汇报结论即可。';
     }
     if (this.context.host.store.getSetting('chiefTask:' + task.taskId)) {
       prompt += ' | waveId=' + task.waveId + ' projectId=' + task.projectId +
-        '。讨论不修改文件，明确要求执行才修改。配置团队用 agora_more 查询 agora_configure。';
+        '。讨论不修改文件，明确要求执行才修改。同仓项目可直接按 项目/成员 协作。配置团队用 agora_more 查询 agora_configure。';
     }
     if (this.context.host.store.getSetting('local.checks') && !this.context.host.isReadOnlyTask(task))
       prompt += ' | 根目录检查优先用 agora_check，同一干净版本可复用。';

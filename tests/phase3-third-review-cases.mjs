@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
-import { AgoraOrchestrator, ManualClock, CommonsCoordinator } from '../packages/core/dist/index.js';
+import { AgoraOrchestrator, ManualClock } from '../packages/core/dist/index.js';
 import { ScriptedMockAdapter } from '../packages/adapters/dist/testing/index.js';
 import { parseAgoraConfig } from '../packages/protocol/dist/index.js';
 import { AgoraDaemonServer, AgoraDaemonClient } from '../packages/daemon/dist/index.js';
@@ -22,12 +22,10 @@ async function until(predicate, timeoutMs = 2000) {
 async function setup(t) {
   const dir = mkdtempSync(join(tmpdir(), 'p3c-'));
   const clock = new ManualClock();
-  const commons = new CommonsCoordinator({ commonsDir: join(dir, 'commons'), clock });
   const engineKind = 'scripted-mock';
   const orch = new AgoraOrchestrator({
-    workspaceId: 'a', dbPath: join(dir, 'a.sqlite'), clock, commonsCoordinator: commons,
-    config: parseAgoraConfig({ commons: { kbPromotionPolicy: 'require-approval' } }),
-    vaultBaseDir: join(dir, 'vault'), providers: { [engineKind]: new ScriptedMockAdapter({ onTurn: async () => {} }) },
+    workspaceId: 'a', dbPath: join(dir, 'a.sqlite'), clock,
+    worktreeBaseDir: join(dir, 'vault'), providers: { [engineKind]: new ScriptedMockAdapter({ onTurn: async () => {} }) },
   });
   const socketPath = join(dir, 'api.sock');
   const daemon = new AgoraDaemonServer({ socketPath });
@@ -38,7 +36,6 @@ async function setup(t) {
     if (tui) { tui.close(); await tui.waitUntilExit(); }
     await daemon.stop();
     await orch.shutdown();
-    commons.close();
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -55,18 +52,8 @@ async function setup(t) {
   });
   const { worker } = orch.topologyManager.createWorker(pm, 'worker', { agentId: 'p/w', engineKind });
 
-  const kb = orch.knowledgeService;
-  function nominate(id) {
-    kb.proposeL1(worker, 'write-' + id, { id, title: id, kind: 'pattern', body: id + ' notes' });
-    kb.reviewL1(pm, 'verify-' + id, { entryId: id, verdict: 'verified' });
-    return kb.nominateL2(pm, 'nom-' + id, { entryId: id }).proposal.proposalId;
-  }
-  const first = nominate('first'), second = nominate('second');
-  async function sendForApproval(proposalId) {
-    const { approvalId } = await kb.reviewL2Promotion(chief, 'review-' + proposalId, { proposalId, verdict: 'approve' });
-    assert.ok(approvalId);
-    return approvalId;
-  }
+  const first='first', second='second';
+  const sendForApproval = summary => orch.store.createApproval({targetKind:'native_tool',expiresAt:null,summary}).approvalId;
 
   const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {}, ref() {}, unref() {} });
   const stdout = Object.assign(new PassThrough(), { isTTY: true, columns: 140, rows: 30 });

@@ -104,7 +104,7 @@ export const schema = {
   approvals: table('approval_id', {
     approval_id: text, workspace_id: text, target_kind: text, attempt_id: optionalText,
     host_session_id: optionalText, connection_instance_id: optionalText, connection_generation: optionalInt,
-    turn_id: optionalText, native_request_id_json: optionalText, asset_ref_json: optionalText, summary: text,
+    turn_id: optionalText, native_request_id_json: optionalText, plan_ref_json: optionalText, summary: text,
     options_json: text, decision_state: text, decision_json: optionalText, decided_by: optionalText,
     delivery_state: text, expires_at: optionalInt, ...timestamps,
   }),
@@ -119,9 +119,6 @@ export const schema = {
   }),
   org_reorgs: table('reorg_id', {
     workspace_id: text, reorg_id: text, phase: text, record_json: text, ...timestamps,
-  }),
-  workspace_tool_assets: table('asset_type, name, version', {
-    workspace_id: text, asset_type: text, name: text, version: text, status: text, record_json: text, ...timestamps,
   }),
   contracts: table('contract_id, revision', {
     workspace_id: text, contract_id: text, revision: integer, publisher_project_id: text,
@@ -149,11 +146,6 @@ export const schema = {
     epoch: one, epoch_started_seq: zero, focus_paths_json: emptyList, lineage_json: optionalText,
     ...timestamps,
   }),
-  kb_promotions: table('proposal_id', {
-    proposal_id: text, workspace_id: text, entry_id: text, source_scope: text, target_scope: text,
-    snapshot_hash: text, nominated_by: text, markdown_content: text, status: text, approval_id: optionalText,
-    reviewed_by: optionalText, review_note: optionalText, ...timestamps,
-  }),
   workspace_settings: table('key', {
     workspace_id: text, key: text, value: text,
   }),
@@ -163,18 +155,6 @@ export const schema = {
   session_checkpoints: table('host_session_id', {
     workspace_id: text, host_session_id: text, agent_id: text, engine_kind: text, native_session_id: text,
     principal_generation: integer, last_task_id: optionalText, cwd: optionalText, updated_at: integer,
-  }),
-  l1_tool_candidates: table('project_id, tool_name, version', {
-    candidate_id: text, workspace_id: text, project_id: text, tool_name: text, version: text,
-    snapshot_hash: text, snapshot_dir: text, manifest_json: text, status: text,
-    self_test_report_json: optionalText, author: text, reviewed_by: optionalText, review_note: optionalText,
-    ...timestamps,
-  }),
-  tool_promotions: table('proposal_id', {
-    proposal_id: text, workspace_id: text, asset_type: text, asset_id: text, tool_name: text, version: text,
-    source_scope: text, target_scope: text, snapshot_hash: text, snapshot_dir: text,
-    manifest_json: optionalText, self_test_report_json: optionalText, nominated_by: text, status: text,
-    approval_id: optionalText, reviewed_by: optionalText, review_note: optionalText, ...timestamps,
   }),
   worktrees: table('worktree_id', {
     worktree_id: text, workspace_id: text, project_id: text, task_id: text, agent_id: text, repo_root: text,

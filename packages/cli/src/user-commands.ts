@@ -21,7 +21,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   setup ["team requirements"] [--dry-run]   Ask Chief to configure this workspace
   setup --apply                 Apply the exact preview without a new model call
   chat "message"                Discuss with Chief
-  run "goal" [--project <id> [--worker <id>]] [--chief] [--review auto|required] [--read-only] [--create-workers <id1,id2,...>]
+  run "goal" [--project <id> [--worker <id>] [--worktree]] [--chief] [--review auto|required] [--read-only] [--create-workers <id1,id2,...>]
   consult <project> "review instructions" [--model <id> --effort <level>] [--item <council item>] [--worker <id>]
   run --wave <id>               Continue a wave
   model catalog [--refresh]     Discover models and reasoning levels on this machine
@@ -39,7 +39,8 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   changes [--project <id>] | commit <file>... --message "summary" [--project <id>]
   worktree list|create|merge|cleanup|operations|reconcile <intentId> --action <observe|confirm_completed|confirm_aborted> [--write-gen <n>] [--confirmed-stopped]  (--write-gen required for confirm_completed|confirm_aborted)
   /compare --workers <ids> [--quorum all|any|count] [--threshold N]
-  status | attach | reconcile | tui | doctor | commons | preset | /compare | /peer | /review | /plan-exec
+  library list [--query text] | library read <path> [--project id] [--scope shared]
+  status | attach | reconcile | tui | doctor | preset | /compare | /peer | /review | /plan-exec
 `;
 
 type Result = { status?: string; startupError?: string; deliveries?: { status: string; startupError?: string }[]; file?: string; preview?: boolean; yaml?: string; missingDeliveries?: string[]; exitCode?: number; modelRequests?: ModelHold[]; waveId?: string; answer?: string; reason?: string };
@@ -106,6 +107,7 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
           },
         });
       }
+      if (flags.worktree && (name !== 'run' || flags.wave || !projectId)) throw new Error('Use --worktree with run --project');
       if (flags['read-only'] && (name !== 'run' || flags.wave)) throw new Error('Use --read-only with a new run goal');
       if (name === 'run' && typeof flags.wave === 'string') {
         if (action) throw new Error('Provide a goal or --wave, not both');
@@ -113,7 +115,7 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
       }
       if (!action) throw new Error('Enter a message or run --wave <id>');
       if (name === 'chat' && (projectId || workers)) throw new Error('Use run to submit project tasks');
-      return output('workspace.submit', { mode: name, text: args.slice(1).join(' '), projectId, requestedWorkerIds, worker: flags.worker, chief: flags.chief === true, review: flags.review, readOnly: flags['read-only'] === true });
+      return output('workspace.submit', { mode: name, text: args.slice(1).join(' '), projectId, requestedWorkerIds, worker: flags.worker, worktree: flags.worktree === true, chief: flags.chief === true, review: flags.review, readOnly: flags['read-only'] === true });
     }
     case 'model': {
       if (!action || action === 'list') return output('model.list');

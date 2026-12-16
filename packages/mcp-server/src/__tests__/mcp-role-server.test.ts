@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
-import { AgoraOrchestrator, CommonsCoordinator, ManualClock, PolicyForbiddenError, StaleGenerationError } from '@agora/core';
+import { AgoraOrchestrator, ManualClock, PolicyForbiddenError, StaleGenerationError } from '@agora/core';
 import type { AgentPrincipal } from '@agora/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AgentTokenAuthority, RoleScopedMcpRouter, startStdioMcpServer } from '../index.js';
@@ -190,15 +190,12 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     await orch.shutdown();
   });
 
-  it('supports Phase 3 agora_kb (L1 -> L2 promotion & Chief L1 403) and dynamic org tools over stdio MCP', async () => {
+  it('creates a project and lists its library over stdio MCP', async () => {
     const clock = new ManualClock(1_700_000_000_000);
-    const commonsDir = join(tempDir, 'commons');
-    const commons = new CommonsCoordinator({ commonsDir, clock });
     const orch = new AgoraOrchestrator({
       workspaceId: 'ws-kb-mcp',
       dbPath,
-      vaultBaseDir: join(tempDir, 'vault'),
-      commonsCoordinator: commons,
+      worktreeBaseDir: join(tempDir, 'vault'),
       clock,
       providers: { 'scripted-mock': new ScriptedMockAdapter({ onTurn: async () => {} }) },
     });
@@ -229,23 +226,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     }) as { worker: AgentPrincipal };
     const wTok = auth.issue(createdW.worker);
 
-    // 3. Worker proposes L1 -> PM verifies & nominates -> Chief promotes via stdio JSON-RPC 2.0 `agora_kb`!
-    const prop = router.callTool(wTok, 'agora_kb', {
-      action: 'propose_l1',
-      id: 'mcp-kb-note',
-      title: 'MCP KB Guideline',
-      kind: 'pattern',
-      body: 'Always sign AGORA_AGENT_TOKEN with HMAC-SHA256.',
-      tags: ['mcp', 'security'],
-    }) as { entry: { entry: { id: string } } };
-    expect(prop.entry.entry.id).toBe('mcp-kb-note');
-
-    router.callTool(pmTok, 'agora_kb', { action: 'review_l1', entryId: 'mcp-kb-note', verdict: 'verified' });
-    const nom = router.callTool(pmTok, 'agora_kb', { action: 'nominate_l2', entryId: 'mcp-kb-note' }) as {
-      proposal: { proposalId: string };
-    };
-
-    // Chief invokes async `agora_kb(promote_l2)` over real stdio JSON-RPC 2.0!
+    expect(router.callTool(wTok,'agora_library',{})).toMatchObject({files:[]});
     const input = new PassThrough();
     const output = new PassThrough();
     const responses: Array<Record<string, unknown>> = [];
@@ -266,8 +247,8 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
         id: 10,
         method: 'tools/call',
         params: {
-          name: 'agora_kb',
-          arguments: { action: 'promote_l2', proposalId: nom.proposal.proposalId, verdict: 'approve' },
+          name: 'agora_library',
+          arguments: { projectId:'p1' },
         },
       })}\n`,
     );
@@ -276,7 +257,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
         jsonrpc: '2.0',
         id: 11,
         method: 'tools/call',
-        params: { name: 'agora_kb', arguments: { action: 'search', scope: 'project:p1', query: 'HMAC' } },
+        params: { name: 'agora_library', arguments: { projectId:'p1', path:'../outside' } },
       })}\n`,
     );
     for (let i = 0; i < 40 && responses.length < 2; i++) {
@@ -285,22 +266,8 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     server.close();
 
     const byId = new Map(responses.map((r) => [r.id, r]));
-    const promoteRes = byId.get(10)?.result as { isError: boolean; content: Array<{ text: string }> };
-    expect(promoteRes.isError).toBe(false);
-    expect(JSON.parse(promoteRes.content[0]!.text).proposal.status).toBe('published');
-
-    // Chief reading project:p1 L1 vault directly MUST fail with 403!
-    const forbiddenRes = byId.get(11)?.result as { isError: boolean; content: Array<{ text: string }> };
-    expect(forbiddenRes.isError).toBe(true);
-    expect(JSON.parse(forbiddenRes.content[0]!.text).statusCode).toBe(403);
-
-    // Search L2 returns the promoted entry
-    const found = router.callTool(wTok, 'agora_kb', { action: 'search', scope: 'L2', query: 'HMAC' }) as {
-      entries: Array<{ id: string }>;
-    };
-    expect(found.entries.map((e) => e.id)).toContain('mcp-kb-note');
-
-    commons.close();
+    expect(JSON.stringify(byId.get(10))).toContain('files');
+    expect(byId.get(11)?.result).toMatchObject({isError:true});
     await orch.shutdown();
   });
 });

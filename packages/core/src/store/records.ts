@@ -1,5 +1,5 @@
 import type {
-  ActorKey, Dependency, PromotionProposal, ReviewMode, Task, TaskStatus, ToolManifest, ToolSelfTestReport, Wave,
+  ActorKey, Dependency, ReviewMode, Task, TaskStatus, Wave,
 } from '@agora/protocol';
 
 export interface StoredTask extends Task {
@@ -19,37 +19,6 @@ export interface StoredWave extends Wave {
 export interface StoredDependency extends Dependency {
   readonly targetTaskId: string | null;
   readonly summary: string | null;
-}
-
-export interface StoredKbPromotionProposal extends PromotionProposal {
-  readonly markdownContent: string;
-  readonly entryId: string;
-}
-
-export interface StoredL1ToolCandidate {
-  readonly candidateId: string;
-  readonly workspaceId: string;
-  readonly projectId: string;
-  readonly toolName: string;
-  readonly version: string;
-  readonly snapshotHash: string;
-  readonly snapshotDir: string;
-  readonly manifest: ToolManifest;
-  readonly status: 'registered' | 'test_passed' | 'test_failed' | 'verified' | 'rejected';
-  readonly selfTestReport: ToolSelfTestReport | null;
-  readonly author: string;
-  readonly reviewedBy: string | null;
-  readonly reviewNote: string | null;
-  readonly createdAt: number;
-  readonly updatedAt: number;
-}
-
-export interface StoredToolPromotionProposal extends PromotionProposal {
-  readonly toolName: string;
-  readonly version: string;
-  readonly snapshotDir: string;
-  readonly manifest: ToolManifest | null;
-  readonly selfTestReport: ToolSelfTestReport | null;
 }
 
 export interface DirectoryLockRecord {

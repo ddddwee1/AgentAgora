@@ -53,7 +53,6 @@ let stopping = false;
 const daemon = new AgoraDaemonServer({
   upgradeId: process.argv[3], release: versionOf(),
   socketPath: join(home, 'daemon.sock'), openWorkspace: load, onStop: () => void shutdown(),
-  commonsDir: process.env.AGORA_COMMONS_DIR ?? join(home, 'commons'),
 });
 async function shutdown() {
   if (stopping) return;

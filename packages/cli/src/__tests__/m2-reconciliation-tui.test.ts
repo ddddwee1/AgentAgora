@@ -184,7 +184,7 @@ describe('M2 R2 CLI boolean switches, worktree operations/reconcile & inbox reco
       .mockImplementation(async (method: string, params: Record<string, unknown> = {}) => {
         const req = DaemonRpcRequestSchema.parse({ id: 1, method, params });
         const cmdId = typeof params.commandId === 'string' ? params.commandId : `cli-${Math.random().toString(36).slice(2)}`;
-        return await routeWorkspace(req, ws, user, formatUserActorKey('cli'), cmdId, null, undefined, () => {}, () => {});
+        return await routeWorkspace(req, ws, user, formatUserActorKey('cli'), cmdId, undefined, () => {}, () => {});
       });
 
     onTestFinished(async () => {

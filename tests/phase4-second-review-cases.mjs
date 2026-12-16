@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AgoraOrchestrator, CommonsCoordinator, ManualClock } from '../packages/core/dist/index.js';
+import { AgoraOrchestrator, ManualClock } from '../packages/core/dist/index.js';
 import { ScriptedMockAdapter } from '../packages/adapters/dist/testing/index.js';
 import { parseAgoraConfig } from '../packages/protocol/dist/index.js';
 import { AgoraDaemonServer, AgoraDaemonClient } from '../packages/daemon/dist/index.js';
@@ -36,7 +36,7 @@ function sandbox(t) {
   return { dir, stop };
 }
 
-async function setup(t, { onTurn = async () => {}, withGit = false, commons, box = sandbox(t), maxResidentProcesses = 10 } = {}) {
+async function setup(t, { onTurn = async () => {}, withGit = false, box = sandbox(t), maxResidentProcesses = 10 } = {}) {
   const clock = new ManualClock();
   const { dir, stop } = box;
   const root = join(dir, 'repo'), socketPath = join(dir, 'api.sock');
@@ -58,16 +58,16 @@ async function setup(t, { onTurn = async () => {}, withGit = false, commons, box
     currentDir.set(input.hostSessionId, input.cwd);
     return session;
   };
-  const config = parseAgoraConfig({ runtime: { maxResidentProcesses }, commons: { toolPromotionPolicy: 'auto-approve' } });
+  const config = parseAgoraConfig({ runtime: { maxResidentProcesses } });
   const orch = new AgoraOrchestrator({ workspaceId: 'a', dbPath: join(dir, 'state.sqlite'),
-    vaultBaseDir: join(dir, 'vault'), config, clock, providers: { [engineKind]: mock },
-    ...(commons ? { commonsCoordinator: commons } : {}) });
+    worktreeBaseDir: join(dir, 'vault'), config, clock, providers: { [engineKind]: mock },
+    });
   stop.push(() => orch.shutdown());
   const chief = { workspaceId: 'a', agentId: 'chief', role: 'chief', projectId: null, generation: 1,
     allowedScopes: ['root', 'council'], fileScope: { projectRoots: [dir], writableRoots: [],
       sharedReadOnlyDeps: [], runtimeReadOnlyDirs: [] } };
   orch.registerAgent(chief, { engineKind });
-  const daemon = new AgoraDaemonServer({ socketPath, ...(commons ? { commonsCoordinator: commons } : {}) });
+  const daemon = new AgoraDaemonServer({ socketPath, });
   daemon.registerWorkspace(orch);
   await daemon.start();
   stop.push(() => daemon.stop());
@@ -219,75 +219,3 @@ test('W3b · 普通 cleanup 必须保留已提交但尚未合入的返工', asyn
   t.diagnostic(JSON.stringify(state));
   assert.deepEqual(state, { blocked: true, tree: true, branch: true });
 });
-
-const tool = { name: 'review-count', version: '1.0.0' };
-function registration(code = 'process.stdout.write(JSON.stringify({ count: 4 }));') {
-  return {
-    manifest: { ...tool, summary: 'Example counter', runtime: 'node', entry: 'index.mjs', testEntry: 'run.test.ts',
-      inputSchema: { type: 'object' }, permissions: { filesystem: 'none', network: false }, timeoutSec: 5 },
-    files: { 'index.mjs': code, 'run.test.ts': "import './index.mjs';" },
-  };
-}
-async function publish(a) {
-  const service = a.orch.toolService;
-  const reg = await service.registerL1(a.w, 'register', registration());
-  assert.equal(reg.candidate.status, 'test_passed', reg.selfTestReport?.stderr);
-  service.reviewL1(a.pm, 'verify', { ...tool, verdict: 'verified' });
-  const { proposal } = service.nominateL2(a.pm, 'nominate', tool);
-  const result = await service.reviewL2Promotion(a.chief, 'approve', { proposalId: proposal.proposalId, verdict: 'approve' });
-  assert.equal(result.proposal.status, 'published');
-}
-
-for (const [key, scenario] of [
-  ['C2', '当前分支与远端一致'],
-  ['G1b', '当前为 draft，指定远端 main'],
-  ['G1c', '当前分支有未推送的无关提交'],
-]) {
-  test(key + ' · 全局撤回仅传播撤回记录，' + scenario, async t => {
-    const box = sandbox(t);
-    const { dir, stop } = box;
-    const remote = join(dir, 'origin.git');
-    const left = join(dir, 'left', 'commons'), right = join(dir, 'right', 'commons');
-    git(dir, 'init', '--bare', '-b', 'main', remote);
-    git(dir, 'clone', remote, left);
-    const A = new CommonsCoordinator({ commonsDir: left });
-    stop.push(() => A.close());
-    const a = await setup(t, { commons: A, box });
-    await publish(a);
-    // 只在准备阶段将基准版本放入临时本地远端。撤回后不替产品执行 Git 操作。
-    git(left, 'add', '-A');
-    git(left, 'commit', '-m', 'initial tool');
-    git(left, 'push', '-u', 'origin', 'main');
-    git(dir, 'clone', remote, right);
-    const B = new CommonsCoordinator({ commonsDir: right });
-    stop.push(() => B.close());
-    const b = await setup(t, { commons: B, box: { dir: join(dir, 'b'), stop } });
-    assert.equal(B.getLocalPolicy().tools[tool.name].enabledVersion, null);
-    await B.enableLocalTool(tool.name, tool.version);
-    assert.equal(B.getLocalPolicy().tools[tool.name].enabledVersion, tool.version);
-    if (key === 'G1b') git(left, 'switch', '-c', 'draft');
-    if (key === 'G1c') commit(left, 'unpublished.txt', 'local draft\n');
-    writeFileSync(join(left, 'extra.txt'), 'not part of the change');
-    git(left, 'add', 'extra.txt');
-    const result = await a.cli('commons', 'revoke-tool', tool.name, tool.version, '--global',
-      '--remote', 'origin', '--branch', 'main', '--reason', 'retired');
-    const propagation = result.data?.propagation;
-    const sync = await b.cli('commons', 'sync', '--remote', 'origin', '--branch', 'main');
-    assert.equal(sync.data.gitSynced, true);
-    const files = git(remote, 'ls-tree', '-r', '--name-only', 'main').split('\n');
-    const tombstone = files.some(file => file.startsWith('tools/_tombstones/'));
-    const call = await b.orch.toolService.run(b.w, { ...tool, input: {} })
-      .then(r => r.ok ? 'ran' : 'failed', err => err.code);
-    const state = { propagated: propagation?.propagated, pushed: propagation?.pushed, tombstone, call,
-      unrelatedPushed: files.includes('unpublished.txt') };
-    t.diagnostic(JSON.stringify(state));
-    assert.ok(!files.includes('extra.txt'));
-    assert.equal(git(left, 'diff', '--cached', '--name-only'), 'extra.txt');
-    assert.equal(state.unrelatedPushed, false);
-    if (key !== 'C2' && !propagation?.propagated) {
-      assert.ok(result.err || propagation?.error);
-      return;
-    }
-    assert.deepEqual(state, { propagated: true, pushed: true, tombstone: true, call: 'TOOL_VERSION_REVOKED', unrelatedPushed: false });
-  });
-}

@@ -7,7 +7,8 @@ import { validName } from '../org/team.js';
 import { narrowScope } from './trust.js';
 import { findTargetTaskInvalidation } from '../waitgroup/waitgroup-engine.js';
 
-export const sharedBoard = (task: StoredTask) => 'wave:' + task.waveId + ':' + task.projectId;
+export const sharedBoard = (store: WorkspaceStateStore, task: StoredTask) =>
+  'wave:' + task.waveId + ':' + (store.getProject(task.projectId)?.rootDir ?? task.projectId);
 
 function names(input: unknown): string[] {
   if (!Array.isArray(input) || !input.length || input.some(x => typeof x !== 'string' || !x.trim()))
@@ -17,7 +18,7 @@ function names(input: unknown): string[] {
 
 // The board owns the text and revision. Only changed sections cross the tool boundary on writes.
 function share(store: WorkspaceStateStore, task: StoredTask, actor: AgentPrincipal, args: Record<string, unknown>) {
-  const scopeId = sharedBoard(task);
+  const scopeId = sharedBoard(store, task);
   if (!args.itemId && !args.patch) return {items: store.listBoardIndex(scopeId)};
   const itemId = validName(String(args.itemId ?? ''), 'item');
   const item = store.getBoardItem(scopeId, itemId);
@@ -67,12 +68,14 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       if (action === 'wait') {
         const tasks = names(args.taskIds).map(id => {
           const t = required(store.getTask(id), 'Task', id);
-          if (t.helper?.parent !== taskId || t.waveId !== waveId || t.projectId !== projectId)
+          if (t.helper?.parent !== taskId || t.waveId !== waveId)
             deny('只能等待本任务发出的请求');
           return t;
         });
-        if (tasks.every(t => t.status === 'succeeded' && !findTargetTaskInvalidation(store, t.taskId, {requireCompletedArtifact:true}))) {
+        if (tasks.every(t => (!t.required && ['failed','cancelled','timed_out'].includes(t.status)) ||
+            (t.status === 'succeeded' && !findTargetTaskInvalidation(store, t.taskId, {requireCompletedArtifact:true})))) {
           return {waiting:false, results:tasks.map(t => {
+            if (t.status !== 'succeeded') return {taskId:t.taskId, status:t.status};
             const a = store.listArtifacts(t.taskId).at(-1)!;
             return {taskId:t.taskId, versionRef:a.versionRef, evidence:a.evidence};
           })};
@@ -81,34 +84,37 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       }
       const agents = names(args.agents ?? [args.agent]).map(name => {
         if (name === 'chief' && action === 'message') return name;
-        const id = name.startsWith(projectId + '/') ? name.slice(projectId.length + 1) : name;
-        return projectId + '/' + validName(id, 'member');
+        const slash = name.indexOf('/');
+        const project = slash < 0 ? projectId : validName(name.slice(0, slash), 'project');
+        if (project !== projectId && (!policyGate.sharesCheckout(projectId, project) ||
+            store.getSetting<string[]>('org.frozen')?.includes(project))) deny('协作目标不属于当前仓库或已冻结');
+        return project + '/' + validName(name.slice(slash + 1), 'member');
       });
       if (new Set(agents).size !== agents.length) invalid('DUPLICATE_MEMBER', '成员重复');
       const readOnly = org.isReadOnlyTask(parent);
+      if (args.model !== undefined || args.effort !== undefined)
+        invalid('INVALID_MODEL_MAP', '用 workerModels 按成员指定型号和强度');
+      const models = workerSelections(agents, args.workerModels, org.models.catalogs);
       if (action === 'spawn') {
-        if (readOnly) deny('只读任务不能新增成员');
-        if (parent.helper) {
-          const active = new Set(store.listPrincipals().filter(p => p.active && p.ownerWaveId === waveId).map(p => p.agentId));
-          if (agents.some(id => !active.has(id)) && new Set([...active,...agents]).size > org.config.runtime.concurrency.worker)
-            deny('当前目标已有足够的临时成员，请复用或联系发起人');
+        for (const target of new Set(agents.map(id => id.split('/')[0]!))) {
+          org.ensureRequestedWorkers(waveId, policyGate.projectCoordinator(target),
+            agents.filter(id => id.startsWith(target + '/')), models, target);
         }
-        const models = workerSelections(agents, args.workerModels, wave.goal, org.models.catalogs);
-        org.ensureRequestedWorkers(waveId, policyGate.projectCoordinator(projectId), agents, models, projectId);
         return {agents, temporary: true, members: agents.map(id => requireModel(org, store.getPrincipal(id)!, models[id]))};
       }
       const members = agents.map(id => {
         const member = required(store.getPrincipal(id), 'Member', id);
-        if (id === actor.agentId || !member.active || (member.role !== 'chief' && (member.projectId !== projectId ||
-            (member.projectEpoch ?? 1) !== (project.epoch ?? 1))) ||
+        if (id === actor.agentId || !member.active || (member.role !== 'chief' && (!member.projectId || !id.startsWith(member.projectId + '/') ||
+            (member.projectEpoch ?? 1) !== (store.getProject(member.projectId)?.epoch ?? 1))) ||
             (member.ownerWaveId && member.ownerWaveId !== waveId)) deny('Choose another active member of this project');
+        if (models[id]) requireModel(org, member, models[id]);
         return member;
       });
       const text = typeof args.text === 'string' ? args.text.trim() : '';
       if (!text) invalid('MISSING_MESSAGE', 'Provide the request text');
       if (action === 'message') {
         for (const m of members) org.sendChannelMessage({ fromActor: actorKey, toAgentId: m.agentId,
-          scopeId: m.role === 'chief' ? 'root' : 'project:' + projectId,
+          scopeId: m.role === 'chief' ? 'root' : 'project:' + m.projectId,
           body: text, expectedRecipientGeneration: m.generation, caller: actor });
         return { agents, queued: true };
       }
@@ -120,14 +126,20 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       const write = action === 'delegate' || (action === 'review' && args.fix === true);
       if (args.fix === true && (readOnly || action !== 'review')) deny('仅可写任务可邀请协作修复');
       const itemId = args.itemId === undefined ? undefined : validName(String(args.itemId), 'item');
-      if (itemId) required(store.getBoardItem(sharedBoard(parent), itemId), 'Board item', itemId);
+      if (itemId) required(store.getBoardItem(sharedBoard(store, parent), itemId), 'Board item', itemId);
+      if (args.required !== undefined && typeof args.required !== 'boolean') invalid('INVALID_REQUIRED', 'required 应为布尔值');
+      if (args.worktree !== undefined && typeof args.worktree !== 'boolean') invalid('INVALID_WORKTREE','worktree 应为布尔值');
+      if (args.worktree && (readOnly || !write || args.scopeDir)) deny('独立副本仅用于整个仓库的可写任务');
       const ancestry = new Set<string>();
       for (let t: StoredTask | null = parent; t;) {
         if (ancestry.has(t.assignee)) deny('检测到协作循环');
         ancestry.add(t.assignee);
+        if (write && !readOnly && (t.delivery === 'required' || !t.delivery) && agents.includes(t.acceptor))
+          deny('独立验收人不能参与实现。可请其只读评审，或另选执行者');
         t = t.helper ? store.getTask(t.helper.parent) : null;
       }
       const tasks = members.map(m => {
+        const projectId = m.projectId!;
         if (ancestry.has(m.agentId)) deny('请直接给上游成员留言，避免循环委派');
         const writable = write && !readOnly;
         let targetDir = null;
@@ -147,9 +159,11 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         const acceptor = reviewer ?? (m.role === 'pm' ? store.listPrincipals().find(p => p.active && p.role === 'chief')!.agentId :
           policyGate.projectCoordinator(projectId).agentId);
         const task = store.createTask({ waveId, projectId, title: text, acceptanceCriteria: text, targetDir,
+          required: !!reviewer || (typeof args.required === 'boolean' ? args.required : write),
           helper: { parent: taskId, action, itemId, background: args.wait === false },
           assignee: m.agentId, acceptor, readOnly: !writable, delivery: reviewer ? 'required' : org.config.projects[projectId]?.review ?? 'auto' });
-        if (targetDir) store.setSetting('narrowScope:' + task.taskId, targetDir);
+        if (args.worktree) org.parallel.isolate(task, taskId);
+        else if (targetDir) store.setSetting('narrowScope:' + task.taskId, targetDir);
         return task;
       });
       return args.wait === false ? {taskIds: tasks.map(t => t.taskId), waiting:false} : wait(tasks);

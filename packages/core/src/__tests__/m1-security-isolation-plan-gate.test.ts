@@ -78,7 +78,7 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
     const orch = new AgoraOrchestrator({
       workspaceId: 'ws-m1',
       dbPath,
-      vaultBaseDir: join(tempDir, 'vault'),
+      worktreeBaseDir: join(tempDir, 'vault'),
       config,
       clock,
       providers: { 'scripted-mock': mock },
@@ -377,7 +377,7 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
         const orch2 = new AgoraOrchestrator({
           workspaceId: 'ws-m1',
           dbPath,
-          vaultBaseDir: join(tempDir, 'vault'),
+          worktreeBaseDir: join(tempDir, 'vault'),
           config: parseAgoraConfig({}),
           clock,
           providers: { 'scripted-mock': mock },
@@ -400,7 +400,7 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
           const orch3 = new AgoraOrchestrator({
             workspaceId: 'ws-m1',
             dbPath,
-            vaultBaseDir: join(tempDir, 'vault'),
+            worktreeBaseDir: join(tempDir, 'vault'),
             config: parseAgoraConfig({}),
             clock,
             providers: { 'scripted-mock': mock },
@@ -540,13 +540,13 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
         expect(pendingApprovals).toHaveLength(1);
         const activeApr = pendingApprovals[0]!;
         // Must NEVER use taskId as snapshot hash; must bind real SHA-256 contentHash + immutable version fields!
-        expect(activeApr.assetRef?.candidateSnapshotHash).not.toBe(planTask!.taskId);
-        expect(activeApr.assetRef?.candidateSnapshotHash).toMatch(/^[a-f0-9]{64}$/);
-        expect(activeApr.assetRef).toMatchObject({
+        expect(activeApr.planRef?.contentHash).not.toBe(planTask!.taskId);
+        expect(activeApr.planRef?.contentHash).toMatch(/^[a-f0-9]{64}$/);
+        expect(activeApr.planRef).toMatchObject({
           artifactId: art2.artifactId,
           revision: 2,
           versionRef: 'plan-v2',
-          contentHash: activeApr.assetRef?.candidateSnapshotHash,
+          contentHash: activeApr.planRef?.contentHash,
         });
 
         // Wave summary now returns awaiting_human with exit code 2!
@@ -618,8 +618,8 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
         expect(pendingAfterRev2).toHaveLength(1);
         const ticket2 = pendingAfterRev2[0]!;
         expect(ticket2.approvalId).not.toBe(ticket1.approvalId);
-        expect(ticket2.assetRef?.contentHash).not.toBe(ticket1.assetRef?.contentHash);
-        expect(ticket2.assetRef).toMatchObject({
+        expect(ticket2.planRef?.contentHash).not.toBe(ticket1.planRef?.contentHash);
+        expect(ticket2.planRef).toMatchObject({
           artifactId: art2.artifactId,
           revision: 2,
           versionRef: 'plan-v2',
@@ -734,13 +734,8 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
         const ticket1 = orch.store.listApprovals({ decisionState: 'pending' })[0]!;
 
         // Simulate a forged/orphan plan-gate approval referencing the same requestId but wrong hash
-        const forged = orch.approvalHub.recordAssetPromotionApproval({
-          assetRef: {
-            assetType: 'knowledge',
-            assetId: ticket1.assetRef!.assetId,
-            candidateSnapshotHash: planTask!.taskId, // old vulnerable pattern
-            targetScope: 'project:p1',
-          },
+        const forged = orch.approvalHub.recordPlanApproval({
+          planRef: {...ticket1.planRef!, contentHash:planTask!.taskId},
           summary: 'Forged plan gate',
         });
         await expect(

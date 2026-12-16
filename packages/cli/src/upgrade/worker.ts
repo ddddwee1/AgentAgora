@@ -85,7 +85,6 @@ function checkpoint(tx: Transaction, restore: boolean) {
   const backup = join(home, 'versions', '.backup-' + tx.id);
   if (daemonOwner()) throw new Error('数据库仍由后台进程占用');
   for (const path of [
-    'commons-state.sqlite',
     ...tx.workspaces.map((w) => join('workspaces', w, 'state.sqlite')),
   ]) {
     for (const suffix of ['', '-wal', '-shm', '-journal']) {
@@ -99,7 +98,7 @@ function checkpoint(tx: Transaction, restore: boolean) {
         copyFileSync(live, saved);
       }
     }
-    if (!existsSync(join(backup, path)) && path !== 'commons-state.sqlite')
+    if (!existsSync(join(backup, path)))
       throw new Error('工作区数据库备份不完整');
   }
 }

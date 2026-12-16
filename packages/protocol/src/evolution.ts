@@ -9,16 +9,7 @@ export const ReorgPlanSchema = z.object({
 }).strict();
 export type ReorgPlan = z.infer<typeof ReorgPlanSchema>;
 const source = { sourceProjectId: id, targetProjectId: id.optional() };
-const toolOp = z.object({ ...source, action: z.enum(['copy_to_project', 'promote_l1_5', 'drop']),
-  name: id, version: id, snapshotHash: id }).strict();
 export const ReorgAllocationSchema = z.object({
-  knowledgeOps: z.array(z.object({
-    ...source, action: z.enum(['copy', 'synthesize', 'promote_l1_5', 'nominate_l2', 'drop']),
-    entryId: id, snapshotHash: id, newId: id.optional(), title: z.string().optional(), body: z.string().optional(),
-    supersedes: z.array(id).optional(),
-  }).strict()).default([]),
-  toolOps: z.array(toolOp).default([]),
-  skillOps: z.array(toolOp).default([]),
   contractTransfers: z.array(z.object({ contractId: id, targetProjectId: id.optional(), deprecate: z.boolean().optional() }).strict()).default([]),
   boardCarryovers: z.array(z.object({ ...source, itemId: id, revision: z.number().int().positive(), newId: id.optional() }).strict()).default([]),
   onboardingBriefs: z.record(id, z.string().trim().min(1)).default({}),

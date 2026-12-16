@@ -141,7 +141,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
 
     const rpc = (method: string, params: Record<string, unknown>, commandId: string) => {
       const req = DaemonRpcRequestSchema.parse({ id: 1, method, params });
-      return routeWorkspace(req, ws, user, formatUserActorKey('op'), commandId, null, router, () => {}, () => {});
+      return routeWorkspace(req, ws, user, formatUserActorKey('op'), commandId, router, () => {}, () => {});
     };
 
     // 1) org.update_worker(promote) default -> inherits declarative config
@@ -248,6 +248,8 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     const tB = ws.store.createTask({
       waveId: wave.waveId, projectId: 'b', title: 'B', assignee: 'b/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
     });
+    ws.parallel.isolate(tA);
+    ws.parallel.isolate(tB);
     await ws.parallel.advance(wave);
     ws.cancelTask('user:op', 'stop-b', tB.taskId);
 
@@ -273,7 +275,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     expect(catchErr(() =>
       routeWorkspace(
         DaemonRpcRequestSchema.parse({ id: 1, method: 'worktree.merge', params: { worktreeId: wtA.worktreeId, callerAgentId: 'a/pm' } }),
-        ws, user, formatUserActorKey('op'), 'rpc-unapproved', null, router, () => {}, () => {},
+        ws, user, formatUserActorKey('op'), 'rpc-unapproved', router, () => {}, () => {},
       ),
     )).toMatchObject({ code: 'WORKTREE_NOT_APPROVED' });
 
@@ -291,7 +293,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     expect(catchErr(() =>
       routeWorkspace(
         DaemonRpcRequestSchema.parse({ id: 2, method: 'worktree.merge', params: { worktreeId: wtA.worktreeId, callerAgentId: 'a/pm' } }),
-        ws, user, formatUserActorKey('op'), 'rpc-sha-mismatch', null, router, () => {}, () => {},
+        ws, user, formatUserActorKey('op'), 'rpc-sha-mismatch', router, () => {}, () => {},
       ),
     )).toMatchObject({ code: 'APPROVED_SHA_MISMATCH' });
     // P1-3 Defect A: Passing caller-supplied `approvedSha: shaB` via RPC or direct merge MUST NOT override `autoTree.approved = shaA`!
@@ -302,7 +304,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
           method: 'worktree.merge',
           params: { worktreeId: wtA.worktreeId, callerAgentId: 'a/pm', approvedSha: shaB },
         }),
-        ws, user, formatUserActorKey('op'), 'rpc-sha-override-b', null, router, () => {}, () => {},
+        ws, user, formatUserActorKey('op'), 'rpc-sha-override-b', router, () => {}, () => {},
       ),
     )).toMatchObject({ code: 'APPROVED_SHA_MISMATCH' });
     expect(catchErr(() =>
@@ -328,7 +330,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
           method: 'worktree.merge',
           params: { worktreeId: wtA.worktreeId, callerAgentId: 'a/pm', approvedSha: shaB },
         }),
-        ws, user, formatUserActorKey('op'), 'rpc-already-merged-unapproved', null, router, () => {}, () => {},
+        ws, user, formatUserActorKey('op'), 'rpc-already-merged-unapproved', router, () => {}, () => {},
       ),
     )).toMatchObject({ code: 'WORKTREE_NOT_APPROVED' });
 
@@ -342,7 +344,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
           method: 'worktree.merge',
           params: { worktreeId: wtA.worktreeId, callerAgentId: 'a/pm', approvedSha: shaB },
         }),
-        ws, user, formatUserActorKey('op'), 'rpc-already-merged-override-b', null, router, () => {}, () => {},
+        ws, user, formatUserActorKey('op'), 'rpc-already-merged-override-b', router, () => {}, () => {},
       ),
     )).toMatchObject({ code: 'APPROVED_SHA_MISMATCH' });
     expect(catchErr(() =>
@@ -367,7 +369,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
       expect(() =>
         routeWorkspace(
           { id: 3, method: 'worktree.reconcile', params: badParams } as unknown as ReturnType<typeof DaemonRpcRequestSchema.parse>,
-          ws, user, formatUserActorKey('op'), `cmd-bad-${Math.random()}`, null, router, () => {}, () => {},
+          ws, user, formatUserActorKey('op'), `cmd-bad-${Math.random()}`, router, () => {}, () => {},
         ),
       ).toThrow();
     }
@@ -534,7 +536,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
 
     const rpc = (method: string, params: Record<string, unknown>, commandId: string) => {
       const req = DaemonRpcRequestSchema.parse({ id: 9, method, params });
-      return routeWorkspace(req, cur.ws, cur.user, formatUserActorKey('op'), commandId, null, router, () => {}, () => {});
+      return routeWorkspace(req, cur.ws, cur.user, formatUserActorKey('op'), commandId, router, () => {}, () => {});
     };
 
     // Public RPC lists BOTH unknown deliveries across restart!
@@ -643,7 +645,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     let router = new RoleScopedMcpRouter(cur.ws, auth);
     const rpc = (method: string, params: Record<string, unknown>, commandId: string) => {
       const req = DaemonRpcRequestSchema.parse({ id: 99, method, params });
-      return routeWorkspace(req, cur.ws, cur.user, formatUserActorKey('op'), commandId, null, router, () => {}, () => {});
+      return routeWorkspace(req, cur.ws, cur.user, formatUserActorKey('op'), commandId, router, () => {}, () => {});
     };
 
     // 1) R1-P1-1: Daemon RPC schema + route MUST reject `observe + confirmedStopped: true` and never mutate `processStopped`
@@ -708,7 +710,6 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
         cur.user,
         formatUserActorKey('op'),
         'r3-obs-route-reject',
-        null,
         router,
         () => {},
         () => {},
@@ -935,7 +936,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
 
     const listedStale = routeWorkspace(
       { id: 80, method: 'inbox.list', params: { recipientAgentId: 'p1/w1', staleOnly: true, generation: gen1Before } },
-      cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-list-stale', null, routerR4, () => {}, () => {},
+      cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-list-stale', routerR4, () => {}, () => {},
     ) as { deliveries: Array<{ messageId: string; status: string; generation: number }> };
     expect(listedStale.deliveries.some((d) => d.messageId === staleQueued.message.messageId && d.status === 'queued' && d.generation === gen1Before)).toBe(true);
 
@@ -943,14 +944,14 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     expect(() =>
       routeWorkspace(
         { id: 81, method: 'inbox.reconcile', params: { messageId: staleQueued.message.messageId, recipientAgentId: 'p1/w1', action: 'requeue' } },
-        cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-stale-omit', null, routerR4, () => {}, () => {},
+        cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-stale-omit', routerR4, () => {}, () => {},
       ),
     ).toThrow(/generation/i);
 
     // Explicit targetGeneration=r5NextGen via RPC succeeds & migrates to queued/r5NextGen
     const migrated = routeWorkspace(
       { id: 82, method: 'inbox.reconcile', params: { messageId: staleQueued.message.messageId, recipientAgentId: 'p1/w1', action: 'requeue', targetGeneration: r5NextGen } },
-      cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-stale-migrate', null, routerR4, () => {}, () => {},
+      cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-stale-migrate', routerR4, () => {}, () => {},
     ) as { delivery: { status: string; generation: number } };
     expect(migrated.delivery).toMatchObject({ status: 'queued', generation: r5NextGen });
 
@@ -958,7 +959,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     expect(() =>
       routeWorkspace(
         { id: 83, method: 'inbox.reconcile', params: { messageId: staleQueued.message.messageId, recipientAgentId: 'p1/w1', action: 'confirm' } },
-        cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-active-reject', null, routerR4, () => {}, () => {},
+        cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-active-reject', routerR4, () => {}, () => {},
       ),
     ).toThrow(/INBOX_DELIVERY_NOT_UNKNOWN|expected "unknown"/i);
   });
@@ -1051,7 +1052,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
       expect(() =>
         routeWorkspace(
           { id: 200 + idx, method: 'reconcile.execute', params },
-          ws, user, formatUserActorKey('op'), `cmd-r7-bad-${idx}`, null, router, () => {}, () => {},
+          ws, user, formatUserActorKey('op'), `cmd-r7-bad-${idx}`, router, () => {}, () => {},
         ),
       ).toThrow();
     }
@@ -1068,7 +1069,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     expect(DaemonRpcRequestSchema.safeParse({ id: 300, method: 'reconcile.execute', params: okParams }).success).toBe(true);
     const res = await routeWorkspace(
       { id: 300, method: 'reconcile.execute', params: okParams },
-      ws, user, formatUserActorKey('op'), 'cmd-r7-ok', null, router, () => {}, () => {},
+      ws, user, formatUserActorKey('op'), 'cmd-r7-ok', router, () => {}, () => {},
     ) as { lockReleased: boolean; resultingTaskStatus: string };
     expect(res.lockReleased).toBe(true);
     expect(res.resultingTaskStatus).toBe('ready');

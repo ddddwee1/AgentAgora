@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { ProductionEngineKindSchema } from './adapter.js';
-import { KbPromotionPolicySchema, ToolPromotionPolicySchema } from './commons.js';
 import { IsolationModeSchema, PermissionModeSchema } from './identity.js';
 
 export const ConcurrencyConfigSchema = z.object({
@@ -103,20 +102,9 @@ export const AgoraConfigInputSchema = z.object({
       maxResidentProcesses: z.number().int().positive().default(10),
       maxPendingWaitGroups: z.number().int().positive().default(64),
       idleHibernateSec: z.number().int().positive().default(300),
-      maxProjectHops: z.number().int().positive().default(6),
-      maxCouncilHops: z.number().int().positive().default(4),
       defaultPermissionMode: PermissionModeSchema.default('yolo'),
       fileIsolationMode: IsolationModeSchema.default('write-sandboxed'),
     }).strict()
-    .default({}),
-  commons: z
-    .object({
-      dir: z.string().min(1).default('~/.agora/commons'),
-      gitRemote: z.string().default(''),
-      autoPullOnStart: z.boolean().default(true),
-      kbPromotionPolicy: KbPromotionPolicySchema.default('chief-review'),
-      toolPromotionPolicy: ToolPromotionPolicySchema.default('require-approval'),
-    })
     .default({}),
   engines: EnginesSchema.default({}),
   chief: AgentTemplateConfigSchema.default({ adapter: 'agy-acp' }),
@@ -137,9 +125,6 @@ export type AgoraConfigInput = z.input<typeof AgoraConfigInputSchema>;
 
 export type ResolvedAgoraConfig = z.output<typeof AgoraConfigInputSchema>;
 
-export function parseAgoraConfig(input: unknown, env: NodeJS.ProcessEnv = process.env): ResolvedAgoraConfig {
-  const config = AgoraConfigInputSchema.parse(input ?? {});
-  const dir = env.AGORA_COMMONS_DIR?.trim();
-  if (dir) config.commons.dir = dir;
-  return config;
+export function parseAgoraConfig(input: unknown): ResolvedAgoraConfig {
+  return AgoraConfigInputSchema.parse(input ?? {});
 }

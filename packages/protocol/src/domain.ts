@@ -202,22 +202,17 @@ export type ExecutionIntent = z.infer<typeof ExecutionIntentSchema>;
 export const ReconcileActionSchema = z.enum(['observe', 'request-stop', 'accept', 'abort', 'retry-clean']);
 export type ReconcileAction = z.infer<typeof ReconcileActionSchema>;
 
-export const AssetApprovalRefSchema = z.object({
-  assetType: z.enum(['knowledge', 'tool', 'skill']),
-  ...nonempty('assetId', 'candidateSnapshotHash', 'targetScope'),
-  artifactId: z.string().min(1).optional(),
-  revision: z.number().int().positive().optional(),
-  versionRef: z.string().min(1).optional(),
-  contentHash: z.string().min(1).optional(),
+export const PlanApprovalRefSchema = z.object({
+  ...nonempty('requestId', 'artifactId', 'versionRef', 'contentHash'),
+  revision: z.number().int().positive(),
 });
-export type AssetApprovalRef = z.infer<typeof AssetApprovalRefSchema>;
 
 export const ApprovalRecordSchema = z.object({
   ...nonempty('approvalId', 'workspaceId'),
-  targetKind: z.enum(['native_tool', 'asset_promotion']),
+  targetKind: z.enum(['native_tool', 'plan']),
   attemptId: z.string().min(1).nullable().optional(),
   nativeRef: NativeApprovalRefSchema.nullable().optional(),
-  assetRef: AssetApprovalRefSchema.nullable().optional(),
+  planRef: PlanApprovalRefSchema.nullable().optional(),
   summary: z.string(),
   decisionState: ApprovalDecisionStateSchema,
   allowOptions: z.array(NativeAllowSchema).optional(),

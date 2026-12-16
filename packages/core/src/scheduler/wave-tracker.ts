@@ -280,7 +280,7 @@ export class WaveTracker {
     // Rule D: MUST NOT report succeeded/completed while ANY task (required OR optional) is still non-terminal!
     if (nonTerminalTasks.length > 0) {
       // A1: Check for Wave-scoped `/plan-exec` human plan-gate approvals when no runnable tasks/resumes remain!
-      // Unrelated KB/tool promotion approvals or plan gates in OTHER waves are strictly excluded.
+      // Exclude approvals from other waves.
       const hasRunnableOrReviewableTask = nonTerminalTasks.some(
         (t) => t.status === 'ready' || t.status === 'running' || t.status === 'awaiting_review',
       );
@@ -326,7 +326,7 @@ export class WaveTracker {
       return finish('awaiting_human', 'needs_reconciliation', exit.AWAITING_HUMAN);
     }
 
-    const optionalFailed = tasks.some((t) => !t.required && FAILURE_TASK_STATUSES.has(t.status));
+    const optionalFailed = tasks.some(t => !t.required && !t.helper && FAILURE_TASK_STATUSES.has(t.status));
     if (optionalFailed) {
       return finish('partial_success', 'optional_failed', exit.PARTIAL_SUCCESS);
     }

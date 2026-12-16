@@ -8,7 +8,7 @@ import { AgoraOrchestrator, ManualClock, findUnsettledWorktreeOperationForTask }
 const dir = mkdtempSync(join(tmpdir(), 'agora-wt-bench-'));
 const org = new AgoraOrchestrator({
   workspaceId: 'bench', dbPath: join(dir, 'state.sqlite'), clock: new ManualClock(),
-  vaultBaseDir: join(dir, 'vault'), providers: { 'scripted-mock': new ScriptedMockAdapter({ onTurn: async () => {} }) },
+  worktreeBaseDir: join(dir, 'vault'), providers: { 'scripted-mock': new ScriptedMockAdapter({ onTurn: async () => {} }) },
 });
 const { store } = org;
 function seed(size) {

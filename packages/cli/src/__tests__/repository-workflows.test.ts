@@ -138,8 +138,8 @@ describe('repository-aware workspaces', () => {
       a.org.store.setSetting('local.trust','trusted');
       a.org.store.setSetting('local.checks', allowedChecks(a.root));
     }
-    a.task(waveId, 'core/pm', false, delivery);
-    a.task(waveId, partner, false, delivery);
+    a.org.parallel.isolate(a.task(waveId, 'core/pm', false, delivery));
+    a.org.parallel.isolate(a.task(waveId, partner, false, delivery));
     const roots = new Set<string>();
     const verified = new Set<string>();
     let concurrent = 0;
@@ -200,10 +200,11 @@ describe('repository-aware workspaces', () => {
     const first = a.task(wave.waveId, 'cli/pm');
     const second = a.task(wave.waveId, 'core/pm');
     a.file('notes', 'local work');
-    await a.org.parallel.advance(wave);
+    expect(() => a.org.parallel.isolate(first)).toThrow();
     expect(a.org.store.listWorktreeRecords()).toHaveLength(0);
     git(a.root, 'add', 'notes');
     git(a.root, 'commit', '-m', 'preserve notes');
+    for (const t of [first,second]) a.org.parallel.isolate(t);
     await a.org.parallel.advance(wave);
     const initial = a.org.store.listWorktreeRecords().map(w => w.worktreeId);
     expect(initial).toHaveLength(2);
@@ -269,8 +270,8 @@ describe('repository-aware workspaces', () => {
     git(a.root, 'add', 'pnpm-lock.yaml');
     git(a.root, 'commit', '-m', 'bad lock');
     const wave = a.wave();
-    a.task(wave.waveId, 'cli/pm');
-    a.task(wave.waveId, 'core/pm');
+    a.org.parallel.isolate(a.task(wave.waveId, 'cli/pm'));
+    a.org.parallel.isolate(a.task(wave.waveId, 'core/pm'));
     const result = await a.org.runWave(wave.waveId);
     expect(result.status).toBe('paused');
     expect(a.turns).not.toHaveBeenCalled();
@@ -282,6 +283,7 @@ describe('repository-aware workspaces', () => {
     const wave = a.wave();
     const task = a.task(wave.waveId, 'core/pm');
     const other = a.task(wave.waveId, 'cli/pm');
+    for (const t of [task,other]) a.org.parallel.isolate(t);
     await a.org.parallel.advance(wave);
     a.org.cancelTask('user:test', 'stop-other', other.taskId);
     const { store } = a.org;
@@ -382,7 +384,7 @@ it.each(['repair', 'cancel', 'branch'] as const)('protects the shared integratio
   git(a.root, 'commit', '-m', 'check merged checkout');
   a.org.store.setSetting('local.trust', 'trusted');
   a.org.store.setSetting('local.checks', allowedChecks(a.root));
-  for (const id of ['core/pm','cli/a']) a.task(waveId, id, false, 'auto');
+  for (const id of ['core/pm','cli/a']) a.org.parallel.isolate(a.task(waveId, id, false, 'auto'));
   const prompts: string[] = [];
   a.turns.mockImplementation(async c => {
     const id = c.hostSessionId.split(':')[1]!;
@@ -418,4 +420,60 @@ it.each(['repair', 'cancel', 'branch'] as const)('protects the shared integratio
     expect(tasks.every(t => t.status !== 'succeeded')).toBe(true);
     expect(a.org.store.listWorktreeRecords().every(w => w.status !== 'removed')).toBe(true);
   }
+});
+
+it('uses the shared checkout and serializes overlapping writers by default', async () => {
+  const a = fixture();
+  const {waveId} = a.wave();
+  for (const who of ['core/pm','cli/a']) a.task(waveId,who,false,'auto');
+  let active = 0, peak = 0;
+  const dirs: string[] = [];
+  a.turns.mockImplementation(async c => {
+    dirs.push(a.opened(c.hostSessionId.split(':')[1]!).cwd);
+    peak = Math.max(++active,peak);
+    await delay(15);
+    active--;
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done'});
+  });
+  expect((await a.org.runWave(waveId)).status).toBe('succeeded');
+  expect(peak).toBe(1);
+  expect(dirs).toEqual([a.root,a.root]);
+  expect(a.org.store.listWorktreeRecords()).toEqual([]);
+});
+
+it.each(['cli','collaboration'])('opens a private checkout on %s request, validates it and releases it', async route => {
+  const a = fixture();
+  const root = a.root;
+  const user = new UserWorkspace(a.org);
+  const locations: string[] = [];
+  const failures: unknown[] = [];
+  a.turns.mockImplementation(async c => {
+    const id = c.hostSessionId.split(':')[1]!;
+    const { cwd,principal } = a.opened(id);
+    try {
+      if (id === 'chief') {
+        if (!c.prompt.includes('acceptedResults=')) {
+          const auth = new AgentTokenAuthority('worktree-collaboration');
+          new RoleScopedMcpRouter(a.org, auth).callTool(auth.issue(principal), 'agora_collaborate',
+            {action:'delegate',agent:'cli/a',text:'update',worktree:true});
+        }
+      } else locations.push(cwd);
+      if (c.prompt.includes('[VERIFY_MERGE]')) {
+        expect(readFileSync(join(cwd,'request.txt'),'utf8')).toBe('ok');
+        a.handoff(id,{action:'submit_artifact',versionRef:git(cwd,'rev-parse','HEAD'),kind:'git_commit',checksPassed:true,evidence:'request.txt validated'});
+      } else if (id !== 'chief') {
+        writeFileSync(join(cwd,'request.txt'),'ok');
+        a.org.commitCurrentTask(principal,['request.txt'],'save request');
+      }
+    } catch(e) { failures.push(e); throw e; }
+    c.emit({type:'turn.completed', hostSessionId:c.hostSessionId, turnId:c.turnId, timestamp:Date.now(), finalText:'complete'});
+  });
+  const result=await user.submit('user:test','isolated',{mode:'run',text:'do the work',
+    ...(route === 'cli' ? {projectId:'cli',worker:'a',worktree:true} : {})});
+  expect(failures).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(locations).toHaveLength(2);
+  expect(locations).not.toContain(root);
+  expect(a.org.store.listWorktreeRecords()).toMatchObject([{status:'removed'}]);
+  expect(readFileSync(join(root,'request.txt'),'utf8')).toBe('ok');
 });

@@ -38,10 +38,10 @@ export function handoff(profile: 'peer' | 'task' | 'formal', role: AgentRole): M
 export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
   tool('agora_check', 'Run an authorized local project check. Reuses successful clean revisions within this goal.',
     ['name'], { name: choices('verify','typecheck','build','test'), fresh: 'boolean' }),
-  tool('agora_collaborate', '同项目留言 message、增员 spawn、只读 ask/review、可写 delegate 或 review+fix。指定 reviewerWorkerId 独立验收。默认等待并结束本轮，wait:false 可稍后用 taskIds 等待。share 按 itemId 读取或提交 revision 和 patch，初始版本 0。',
+  tool('agora_collaborate', '同仓成员用 项目/成员 或本项目短名。留言 message、增员 spawn、只读 ask/review 默认可选，可写 delegate 或 review+fix 默认必需。用户指定必做的任务设 required:true。默认在原目录操作，scopeDir 限定子目录。需隔离并合并时用 worktree:true。指定 reviewerWorkerId 独立验收。默认等待并结束本轮，wait:false 可稍后用 taskIds 等待。share 按 itemId 读取或提交 revision 和 patch，初始版本 0。',
     ['action'], { action: choices('message','ask','review','delegate','spawn','share','wait'), agent: 'string', agents: strings(),
-      text: 'string', workerModels: 'object', commandId: 'string', wait:'boolean', taskIds:strings(), scopeDir:'string',
-      fix:'boolean', reviewerWorkerId:'string', itemId:'string', revision:'integer', patch:'object' }),
+      text: 'string', workerModels: {type:'object', description:'按成员 ID 指定 {adapter, model, effort}。spawn 新建时绑定，已有成员校验当前值。'}, commandId: 'string', wait:'boolean', taskIds:strings(), scopeDir:'string',
+      fix:'boolean', worktree:'boolean', required:'boolean', reviewerWorkerId:'string', itemId:'string', revision:'integer', patch:'object' }),
   tool('agora_roster',
     'List active agents visible to your role and project scope.'),
   tool('agora_context',
@@ -80,7 +80,7 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       },
       acceptanceCriteria: 'string', required: 'boolean',
       readOnly: { type: 'boolean', description: 'For analysis and review. No write lock or worktree.' },
-      scopeDir: { type: 'string', description: 'Optional exclusive subdirectory for a Worker writing disjoint files.' },
+      worktree: 'boolean', scopeDir: { type: 'string', description: 'Optional exclusive subdirectory for a Worker writing disjoint files.' },
       targetDir: 'string', taskId: 'string', attemptId: 'string', kind: 'string', versionRef: 'string',
       evidence: {
         type: 'string', maxLength: 8000,
@@ -134,7 +134,7 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       engineKind: 'string', model: 'string', effort: choices('none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'),
     }, ['chief']),
   tool('agora_reorg',
-    'Chief only. For split, merge, relocate, rescope or archive: preview {plan:{kind,sources,targets,offboarding?}}, then wait for user start. inspect_assets returns verified handover material. submit_allocation {allocation:{onboardingBriefs,knowledgeOps,toolOps,skillOps,contractTransfers,boardCarryovers}} then commit. Use status or cancel with reorgId.',
+    'Chief only. For split, merge, relocate, rescope or archive: preview {plan:{kind,sources,targets,offboarding?}}, then wait for user start. inspect_assets returns verified handover material. submit_allocation {allocation:{onboardingBriefs,contractTransfers,boardCarryovers}} then commit. Use status or cancel with reorgId.',
     ['action'], { action: choices('preview','start','status','inspect_assets','submit_allocation','commit','cancel'),
       reorgId: 'string', plan: 'object', allocation: 'object' }, ['chief']),
   tool('agora_manage_worker',
@@ -149,31 +149,8 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       worktreeId: 'string', baseRef: 'string', autoCommitMessage: 'string', resolvedFiles: 'object',
       postMergeChecksPassed: 'boolean', force: 'boolean',
     }, ['pm']),
-  tool('agora_kb',
-    'Role-scoped L1/workspace/L2 Shared Knowledge Base (search/read/list, L1 propose/review, L2 nominate/promote, divergence resolution).',
-    ['action'], {
-      action: choices(
-        'search', 'read', 'list', 'propose_l1', 'review_l1', 'nominate_l2', 'promote_l2',
-        'write_workspace', 'deprecate_workspace', 'nominate_workspace', 'review_workspace_promotion',
-        'list_promotions', 'list_divergences', 'resolve_divergence',
-      ),
-      commandId: 'string', query: 'string', scope: 'string', entryId: 'string', proposalId: 'string',
-      title: 'string', kind: choices('finding', 'pattern', 'playbook', 'decision', 'concept'),
-      body: 'string', tags: strings(), links: strings(), supersedes: strings(), evidence: strings(),
-      verdict: 'string', note: 'string', competingIds: strings(),
-    }),
-  tool('agora_tool',
-    'Role-scoped L1/workspace/L2 Shared Tool & Skill Ecosystem (list/inspect/run hot-invoke, L1 register/self_test/review, L2 nominate/promote/revoke_global, skills).',
-    ['action'], {
-      action: choices(
-        'list', 'inspect', 'run', 'register_l1', 'self_test_l1', 'review_l1', 'nominate_l2',
-        'list_promotions', 'promote_l2', 'revoke_global', 'skill_register_l1', 'skill_nominate_l2',
-        'nominate_workspace', 'review_workspace_promotion', 'revoke_workspace', 'skill_list', 'skill_load',
-      ),
-      commandId: 'string', name: 'string', version: 'string', scope: 'string', includeUnenabled: 'boolean',
-      assetType: choices('tool', 'skill'), input: {}, manifest: 'object', files: 'object', runSelfTest: 'boolean', verdict: 'string',
-      note: 'string', proposalId: 'string', reason: 'string', skillMarkdown: 'string',
-    }),
+  tool('agora_library', 'List project or shared knowledge, tools and skills. Supply path to read one file. Run tools in your own execution environment.',
+    [], {scope:choices('project','shared'), projectId:'string', query:'string', path:'string'}),
 ];
 
 // Keep infrequent operations discoverable without sending their entire schemas on every turn.

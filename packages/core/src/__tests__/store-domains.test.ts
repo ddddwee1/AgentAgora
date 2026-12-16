@@ -5,13 +5,6 @@ describe('state store domain composition', () => {
   it('distinguishes missing required lookup keys from optional list filters', () => {
     const store = new WorkspaceStateStore({ workspaceId: 'one', dbPath: ':memory:' });
     try {
-      store.createKbPromotionProposal({
-        entryId: 'entry', sourceScope: 'project:p', snapshotHash: 'hash',
-        nominatedBy: 'p/pm', markdownContent: 'text',
-      });
-      expect(store.listKbPromotionProposals(undefined)).toHaveLength(1);
-      expect(Reflect.apply(store.getKbPromotionByApprovalId, store, [null])).toBeNull();
-      expect(() => Reflect.apply(store.getKbPromotionProposal, store, [undefined])).toThrow();
       expect(() => Reflect.apply(store.listBoardItems, store, [undefined])).toThrow();
       const contract = {
         contractId: 'c', publisherProjectId: 'p', publishedByAgentId: 'p/pm', schemaPayload: '{}',

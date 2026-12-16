@@ -5,10 +5,9 @@ import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { ModelInput } from './runtime.js';
 import { validName } from './team.js';
 
-import { catalogChoice, namedModel as requestedModel } from './model-directory.js';
-export { requestedModel };
+import { catalogChoice } from './model-directory.js';
 
-export function workerSelections(ids: unknown, choices: unknown, goal: string, catalogs: import('@agora/protocol').ModelCatalog[] = []) {
+export function workerSelections(ids: unknown, choices: unknown, catalogs: import('@agora/protocol').ModelCatalog[] = []) {
   if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string' || !id || /\s/.test(id)) ||
       new Set(ids).size !== ids.length) invalid('INVALID_WORKER_REQUEST', '请提供不重复的成员 ID');
   const overrides: Record<string, ModelInput> = Object.create(null);
@@ -21,15 +20,6 @@ export function workerSelections(ids: unknown, choices: unknown, goal: string, c
     const { adapter, model, effort } = supplied.model && catalogs.length
       ? catalogChoice(supplied.model, catalogs, supplied.adapter, supplied.effort) : supplied;
     overrides[found[0]] = { engineKind: adapter, model, effort };
-  }
-  const direct = requestedModel(goal, catalogs);
-  if (ids.length === 1 && direct) {
-    const id = ids[0]!;
-    const chosen = overrides[id];
-    if (chosen && (chosen.engineKind !== direct.engineKind || (chosen.model && chosen.model !== direct.model) ||
-        (chosen.effort && direct.effort && chosen.effort !== direct.effort)))
-      invalid('REQUESTED_MODEL_CONFLICT', '派单参数与用户明确指定的 ' + direct.model + ' ' + (direct.effort ?? '') + ' 不符');
-    overrides[id] = { ...direct, effort: direct.effort ?? chosen?.effort };
   }
   return overrides;
 }
@@ -76,7 +66,7 @@ export function consult(org: AgoraOrchestrator, chief: AgentPrincipal, args: Rec
   const agentId = id + '/' + validName(name.startsWith(id + '/') ? name.slice(id.length + 1) : name, 'reviewer');
   if ((args.model || args.effort) && !args.workerModels)
     throw new Error('请通过 workerModels 按审阅者 ID 指定型号和强度');
-  const choices = workerSelections([agentId], args.workerModels, wave.goal, org.models.catalogs);
+  const choices = workerSelections([agentId], args.workerModels, org.models.catalogs);
   org.ensureRequestedWorkers(waveId, pm, [agentId], choices, id);
   const reviewer = requireModel(org, store.getPrincipal(agentId)!, choices[agentId]);
   const task = store.createTask({ waveId, projectId: id, assignee: agentId, acceptor: chief.agentId,

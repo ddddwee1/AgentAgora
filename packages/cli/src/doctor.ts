@@ -1,9 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { supportsNativeSandbox } from '@agora/adapters';
-import { CommonsCoordinator } from '@agora/core';
 import { AgoraDaemonClient } from '@agora/daemon';
 import type { IsolationMode } from '@agora/protocol';
 
@@ -24,7 +23,6 @@ export interface DoctorReport {
 }
 
 export interface RunDoctorOptions {
-  readonly commonsDir?: string;
   readonly socketPath?: string;
   readonly workspaceId?: string;
   readonly requestedIsolationMode?: IsolationMode;
@@ -46,7 +44,7 @@ function probeBinaryVersion(bin: string, args: readonly string[] = ['--version']
 }
 
 /**
- * `agora doctor` — Environment, native sandboxes, L2 Commons & Daemon Diagnostics (Rev 2.3 §3.4, §6.2, §9.1).
+ * `agora doctor` — Environment, native sandboxes, Daemon Diagnostics (Rev 2.3 §3.4, §6.2, §9.1).
  */
 export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorReport> {
   const checks: DoctorCheckItem[] = [];
@@ -86,46 +84,6 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
   }
 
   // Check derived files and pending publications independently of the daemon.
-  const commonsDir = resolve(
-    options.commonsDir ?? process.env.AGORA_COMMONS_DIR?.trim() ?? join(homedir(), '.agora', 'commons'),
-  );
-  if (existsSync(commonsDir)) {
-    const gitignorePath = join(commonsDir, '.gitignore');
-    const gitignore = existsSync(gitignorePath) ? readFileSync(gitignorePath, 'utf8') : '';
-    const ignoresDerived = gitignore.includes('_index.md') && gitignore.includes('index.sqlite');
-    checks.push({
-      name: 'commons.gitignore',
-      status: ignoresDerived ? 'ok' : 'error',
-      detail: ignoresDerived
-        ? `Commons .gitignore ignores derived _index.md & index.sqlite (${commonsDir})`
-        : `Commons .gitignore missing _index.md or index.sqlite entries (${gitignorePath})`,
-    });
-
-    try {
-      const coordinator = new CommonsCoordinator({ commonsDir });
-      try {
-        const st = coordinator.getStatus();
-        checks.push({
-          name: 'commons.health',
-          status: st.pendingPublishIntents > 0 ? 'warn' : 'ok',
-          detail:
-            `KB=${st.totalEntries} (verified=${st.verifiedEntries}, diverged=${st.divergedGroups}) · ` +
-            `Tools=${st.totalTools} (enabled=${st.enabledTools}, pending_enable=${st.pendingEnableTools}) · ` +
-            `Skills=${st.totalSkills} (enabled=${st.enabledSkills}) · Tombstones=${st.activeTombstones}`,
-          metadata: { ...st },
-        });
-      } finally {
-        coordinator.close();
-      }
-    } catch (error) {
-      check('commons.health', 'error',
-        `Failed to open CommonsCoordinator: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  } else {
-    check('commons.health', 'warn',
-        `Commons directory "${commonsDir}" not initialized yet (will initialize on first Daemon start or commons sync)`);
-  }
-
   // The socket is optional.
   const socketPath = options.socketPath;
   if (socketPath && existsSync(socketPath)) {

@@ -269,7 +269,7 @@ describe('steering', () => {
         const orch = new AgoraOrchestrator({
           workspaceId: `ws-p02-${mode}`,
           dbPath,
-          vaultBaseDir: join(dir, 'vault'),
+          worktreeBaseDir: join(dir, 'vault'),
           config: parseAgoraConfig({}),
           clock,
           providers: { 'codex-app-server': codex },
@@ -398,7 +398,7 @@ describe('steering', () => {
         const orch = new AgoraOrchestrator({
           workspaceId: `ws-r5-p02-${mode}`,
           dbPath,
-          vaultBaseDir: join(dir, 'vault'),
+          worktreeBaseDir: join(dir, 'vault'),
           config: parseAgoraConfig({}),
           clock,
           providers: { 'codex-app-server': codex },

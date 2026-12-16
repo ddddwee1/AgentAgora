@@ -9,17 +9,8 @@ runtime:
   maxResidentProcesses: 10
   maxPendingWaitGroups: 64
   idleHibernateSec: 300
-  maxProjectHops: 6
-  maxCouncilHops: 4
   defaultPermissionMode: yolo              # plan | ask | auto-edit | yolo
   fileIsolationMode: write-sandboxed      # Locked v1 default: write-sandboxed (optional: strict)
-
-commons:
-  dir: ~/.agora/commons                   # Overridable via AGORA_COMMONS_DIR
-  gitRemote: ""                           # Optional private Git remote for cross-machine sync
-  autoPullOnStart: true
-  kbPromotionPolicy: chief-review         # chief-review | require-approval
-  toolPromotionPolicy: require-approval   # require-approval (default) | auto-approve (none/read-only & no-net only)
 
 engines:
   codex: { model: gpt-6.2-sol, effort: max }

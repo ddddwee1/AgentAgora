@@ -15,7 +15,7 @@ export function parsePmDmProjects(scopeId: string): readonly [string, string] | 
   return [parts[0], parts[1]];
 }
 
-/** Validate live generations, project membership, scoped channels and private L1 access at the daemon boundary. */
+/** Validate live generations, project membership, scoped channels and project access at the daemon boundary. */
 export class PolicyGate {
 
   constructor(private readonly store: WorkspaceStateStore) {}
@@ -70,10 +70,18 @@ export class PolicyGate {
     return reviewer.agentId;
   }
 
+  // A physical checkout may have several logical projects. Directed requests
+  // between them do not grant access to one another's channel history.
+  sharesCheckout(from?: string | null, to?: string | null) {
+    if (!from || !to) return false;
+    const a = this.store.getProject(from), b = this.store.getProject(to);
+    return a?.status === 'active' && b?.status === 'active' && a.rootDir === b.rootDir;
+  }
+
   filterVisibleRoster(caller: AgentPrincipal): AgentPrincipal[] {
     const { role, projectId } = this.assertPrincipalActive(caller);
     return this.store.listPrincipals().filter(p => p.active &&
-      (role === 'chief' || p.role === 'chief' || p.projectId === projectId || (role === 'pm' && p.role === 'pm')));
+      (role === 'chief' || p.role === 'chief' || p.projectId === projectId || this.sharesCheckout(projectId, p.projectId) || (role === 'pm' && p.role === 'pm')));
   }
 
   /** Enforces channel read permissions per Rev 2.3 §3.3 & §7.3. */
@@ -167,7 +175,8 @@ export class PolicyGate {
 
     // Direct notes never grant the sender access to the recipient's channel history.
     if (recipient?.role === 'chief' && scopeId === 'root') return;
-    if (sender.role === 'chief' && recipient?.projectId && scopeId === 'project:' + recipient.projectId) return;
+    if (recipient?.projectId && scopeId === 'project:' + recipient.projectId &&
+        (sender.role === 'chief' || this.sharesCheckout(sender.projectId, recipient.projectId))) return;
     this.assertCanReadChannel(sender, scopeId);
     if (recipient) this.assertCanReadChannel(recipient, scopeId);
   }
@@ -196,18 +205,6 @@ export class PolicyGate {
     throw new PolicyForbiddenError(`Worker "${verified.agentId}" cannot access board "${scopeId}"`);
   }
 
-  /** Enforces L1 project-private Vault boundaries (Chief cannot bypass PM to read L1 directly!). */
-  assertCanAccessProjectL1(caller: AgentPrincipal, targetProjectId: string, action: 'read' | 'propose' | 'approve'): void {
-    const verified = this.assertPrincipalActive(caller);
-    if (verified.role === 'chief')
-      deny(`Chief "${verified.agentId}" cannot directly read or write project private L1 vault for "${targetProjectId}" (must review nominated snapshots only)`);
-    if (verified.projectId !== targetProjectId)
-      deny(`Agent "${verified.agentId}" (project=${verified.projectId}) cannot access L1 vault of project "${targetProjectId}"`);
-    if (action === 'approve' && verified.role !== 'pm')
-      deny(`Only project PM can approve L1 entries (caller role=${verified.role})`);
-  }
-
-  /** Enforces PM cross-domain sanitization on external dependency requests (Rev 2.3 §3.4.B). */
   assertSanitizedExternalDependencyPayload(summary: string, metadata?: Record<string, unknown>): void {
     if (metadata) {
       for (const forbiddenKey of ['internalTaskId', 'taskId', 'workerId', 'workerAgentId', 'reviewNotes']) {

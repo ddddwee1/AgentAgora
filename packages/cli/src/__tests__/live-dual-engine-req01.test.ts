@@ -5,7 +5,6 @@ import { join, resolve } from 'node:path';
 import { AgyAcpAdapter, CodexAppServerAdapter } from '@agora/adapters';
 import {
   AgoraOrchestrator,
-  CommonsCoordinator,
   DirectoryLockError,
   PolicyForbiddenError,
   SystemClock,
@@ -65,8 +64,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
 
       const p1Dir = join(rootDir, 'p1-frontend');
       const p2Dir = join(rootDir, 'p2-backend');
-      const commonsDir = join(rootDir, 'commons');
-      const vaultBaseDir = join(rootDir, 'vaults');
+      const worktreeBaseDir = join(rootDir, 'vaults');
       const dbPath = join(rootDir, 'state.sqlite');
       const socketPath = join(rootDir, 'daemon.sock');
       mkdirSync(p1Dir, { recursive: true });
@@ -80,17 +78,12 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
           fileIsolationMode: 'write-sandboxed',
           defaultPermissionMode: 'ask',
         },
-        commons: {
-          kbPromotionPolicy: 'chief-review',
-        },
       });
 
-      const commons = new CommonsCoordinator({ commonsDir, clock: SystemClock });
       const orch = new AgoraOrchestrator({
         workspaceId: 'ws-live-req01',
         dbPath,
-        vaultBaseDir,
-        commonsCoordinator: commons,
+        worktreeBaseDir,
         config,
         clock: SystemClock,
         providers: {
@@ -123,7 +116,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
       });
       orch.boot();
 
-      const daemon = new AgoraDaemonServer({ socketPath, commonsCoordinator: commons, enableRoleMcp: false });
+      const daemon = new AgoraDaemonServer({ socketPath, enableRoleMcp: false });
       daemon.registerWorkspace(orch);
       await daemon.start();
       const client = new AgoraDaemonClient(socketPath);
@@ -460,33 +453,6 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
         expect(orch.lockManager.inspect(p1Dir)).toBeNull();
         expect(orch.lockManager.inspect(p2Dir)).toBeNull();
 
-        // ---- Bonus Phase 3 Verification: Real L1 -> L2 Knowledge Promotion across Codex (p1) -> AGY (p2) ----
-        const l1Note = orch.knowledgeService.proposeL1(w1Principal, 'cmd-live-kb-l1', {
-          id: 'auth-v2-integration-guide',
-          title: 'Auth v2 Cross-Project Integration Pattern',
-          kind: 'pattern',
-          body: `Frontend uses adopted auth-v2@rev1 (${w2FinalText.slice(0, 140)}).`,
-          tags: ['auth-v2', 'cross-project'],
-        });
-        orch.knowledgeService.reviewL1(pm1Principal, 'cmd-live-kb-rev', {
-          entryId: l1Note.entry.entry.id,
-          verdict: 'verified',
-        });
-        const nom = orch.knowledgeService.nominateL2(pm1Principal, 'cmd-live-kb-nom', {
-          entryId: l1Note.entry.entry.id,
-        });
-        // Chief cannot read p1 L1 directly (403), but CAN promote nominated snapshot to L2!
-        expect(() => orch.knowledgeService.search(chief, { scope: 'project:p1', query: 'auth-v2' })).toThrow(
-          PolicyForbiddenError,
-        );
-        const promoted = await orch.knowledgeService.reviewL2Promotion(chief, 'cmd-live-kb-prom', {
-          proposalId: nom.proposal.proposalId,
-          verdict: 'approve',
-        });
-        expect(promoted.proposal.status).toBe('published');
-        const agyHits = orch.knowledgeService.search(w2Principal, { scope: 'L2', query: 'auth-v2' });
-        expect(agyHits.map((h) => h.id)).toContain('auth-v2-integration-guide');
-
         liveReport.req01 = {
           passed: true,
           codexModel,
@@ -507,14 +473,12 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
           codexW1Attempt2Usage:
             w1Att2.terminalEvent.type === 'turn.completed' ? w1Att2.terminalEvent.usage ?? null : null,
           agyW2Usage: w2Att.terminalEvent.type === 'turn.completed' ? w2Att.terminalEvent.usage ?? null : null,
-          l2PromotedEntryId: l1Note.entry.entry.id,
         };
       } finally {
         unsub();
         client.close();
         await daemon.stop();
         await orch.shutdown();
-        commons.close();
       }
     },
     300_000,

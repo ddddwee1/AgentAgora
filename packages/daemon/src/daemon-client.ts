@@ -22,17 +22,6 @@ export interface AttachStreamHandlers {
 /** NDJSON client over local AgentAgora Unix Domain Socket. */
 type Command = { commandId?: string; workspaceId?: string }
 type WorktreeCommand = Command & { callerAgentId?: string }
-interface ListAssets { workspaceId?: string; name?: string; onlyEnabled?: boolean }
-type RevokeAsset = {
-  name: string;
-  version: string;
-  global?: boolean;
-  reason?: string;
-  remote?: string;
-  branch?: string;
-  workspaceId?: string;
-}
-
 export class AgoraDaemonClient {
   private socket: Socket | null = null;
   private rl: ReadlineInterface | null = null;
@@ -315,55 +304,6 @@ export class AgoraDaemonClient {
     answers: Record<string, string[]>;
   }): Promise<unknown> {
     return this.command('user_input.answer', params);
-  }
-
-  getCommonsStatus(workspaceId?: string): Promise<unknown> {
-    return this.request('commons.status', workspaceId ? { workspaceId } : {});
-  }
-
-  reindexCommons(workspaceId?: string): Promise<unknown> {
-    return this.request('commons.reindex', workspaceId ? { workspaceId } : {});
-  }
-
-  syncCommons(params?: { workspaceId?: string; remote?: string; branch?: string }): Promise<unknown> {
-    return this.request('commons.sync', { workspaceId: params?.workspaceId || undefined, remote: params?.remote || undefined, branch: params?.branch || undefined });
-  }
-
-  searchCommonsKb(query: string, workspaceId?: string): Promise<unknown> {
-    return this.request('commons.kb_search', { query, ...(workspaceId ? { workspaceId } : {}) });
-  }
-
-  private listAssets(method: string, params?: ListAssets) {
-    return this.request(method, { workspaceId: params?.workspaceId || undefined,
-      name: params?.name || undefined, onlyEnabled: params?.onlyEnabled });
-  }
-
-  listCommonsTools(params?: ListAssets): Promise<unknown> {
-    return this.listAssets('commons.tools_list', params);
-  }
-
-  enableCommonsTool(params: { name: string; version: string; workspaceId?: string }): Promise<unknown> {
-    return this.request('commons.tool_enable', params);
-  }
-
-  rollbackCommonsTool(params: { name: string; workspaceId?: string }): Promise<unknown> {
-    return this.request('commons.tool_rollback', params);
-  }
-
-  revokeCommonsTool(params: RevokeAsset): Promise<unknown> {
-    return this.request('commons.tool_revoke', params);
-  }
-
-  listCommonsSkills(params?: ListAssets): Promise<unknown> {
-    return this.listAssets('commons.skills_list', params);
-  }
-
-  enableCommonsSkill(params: { name: string; version: string; workspaceId?: string }): Promise<unknown> {
-    return this.request('commons.skill_enable', params);
-  }
-
-  revokeCommonsSkill(params: RevokeAsset): Promise<unknown> {
-    return this.request('commons.skill_revoke', params);
   }
 
   listWorktrees(params?: { workspaceId?: string; projectId?: string; taskId?: string }): Promise<unknown> {

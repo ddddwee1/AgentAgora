@@ -7,7 +7,7 @@ export const taskLabels: Record<TaskStatus, string> = {
   cancelled: '已取消', superseded_by_quorum: '已收束',
 };
 
-type Delivery = { taskId?: string; parentTaskId?: string; startupError?: string; verdict?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
+type Delivery = { taskId?: string; parentTaskId?: string; optional?: boolean; startupError?: string; verdict?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
 
 const waveLabels: Record<string, string> = {
   ...taskLabels, partial_success: '部分完成', awaiting_human: '等待处理',
@@ -21,6 +21,14 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   try { result = JSON.parse(text); } catch { return text; }
   if (!result || typeof result !== 'object') return text;
   if (result.startupError) return result.startupError;
+  if (args[0] === 'library') {
+    if (typeof result.content === 'string') return [result.path, result.content].join('\n');
+    if (Array.isArray(result.files)) return [
+      (result.scope === 'shared' ? '共享资料' : '项目资料') + ' · ' + result.total + ' 个文件',
+      ...result.files, result.total > result.files.length && '仅显示前 200 项，可用 --query 筛选',
+      result.total && '/library read <路径>' + (result.scope === 'shared' ? ' --scope shared' : result.projectId ? ' --project ' + result.projectId : ''),
+    ].filter(Boolean).join('\n');
+  }
   if (args[0] === 'task' && args[1] === 'report' && result.report) {
     const r = result.report;
     return [r.assignee, r.evidence, r.review].filter(Boolean).join('\n');
@@ -55,7 +63,7 @@ export function commandReceipt(args: string[], output: string, focused?: string)
           !d.startupError && !d.worktreeIssue && !d.review && !args.includes('--wave')) continue;
       const label = d.title?.replace(/\s+/g, ' ').trim();
       const brief = label?.length > 96 ? label.slice(0, 95) + '…' : label;
-      lines.push([taskLabels[d.status], d.assignee, brief, d.version].filter(Boolean).join(' · '));
+      lines.push([d.optional && '可选协作', taskLabels[d.status], d.assignee, brief, d.version].filter(Boolean).join(' · '));
       if (d.verdict === 'delivered') lines.push('  已交付 · 未独立审核' + (d.evidence && focused !== d.assignee ? '\n' + d.evidence : ''));
       else if (d.verdict === 'accepted') lines.push('  已独立审核');
       if (d.startupError) lines.push('  ' + d.startupError);

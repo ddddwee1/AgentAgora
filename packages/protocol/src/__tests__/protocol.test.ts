@@ -6,25 +6,17 @@ import {
   TeamPatchSchema,
   formatAgentActorKey,
   formatUserActorKey,
-  isToolEligibleForAutoApprove,
   parseAgoraConfig,
 } from '../index.js';
 
 describe('@agora/protocol', () => {
   it('applies role concurrency defaults without a turn or duration cap', () => {
-    const cfg = parseAgoraConfig({}, {});
+    const cfg = parseAgoraConfig({});
     expect(cfg.runtime.concurrency).toEqual({ chief: 1, pm: 2, worker: 4 });
     expect(cfg.runtime.fileIsolationMode).toBe('write-sandboxed');
     expect(cfg.runtime.defaultPermissionMode).toBe('yolo');
     expect(parseAgoraConfig({ runtime: { defaultPermissionMode: 'ask' } }).runtime.defaultPermissionMode).toBe('ask');
     expect(cfg.runtime).not.toHaveProperty('waveBudget');
-    expect(cfg.commons.dir).toBe('~/.agora/commons');
-    expect(cfg.commons.toolPromotionPolicy).toBe('require-approval');
-  });
-
-  it('allows AGORA_COMMONS_DIR env override', () => {
-    const cfg = parseAgoraConfig({}, { AGORA_COMMONS_DIR: '/custom/commons' });
-    expect(cfg.commons.dir).toBe('/custom/commons');
   });
 
   it('losslessly validates string and numeric NativeRequestId values', () => {
@@ -32,14 +24,6 @@ describe('@agora/protocol', () => {
     expect(NativeRequestIdSchema.parse('req-uuid-1')).toBe('req-uuid-1');
     expect(() => NativeRequestIdSchema.parse(1.5)).toThrow();
     expect(() => NativeRequestIdSchema.parse('')).toThrow();
-  });
-
-  it('enforces Rev 2.3 safety floor for auto-approve tool promotion', () => {
-    expect(isToolEligibleForAutoApprove({ filesystem: 'none', network: false })).toBe(true);
-    expect(isToolEligibleForAutoApprove({ filesystem: 'read-only', network: false })).toBe(true);
-    expect(isToolEligibleForAutoApprove({ filesystem: 'workspace-write', network: false })).toBe(false);
-    expect(isToolEligibleForAutoApprove({ filesystem: 'read-only', network: true })).toBe(false);
-    expect(isToolEligibleForAutoApprove({ filesystem: 'none', network: true })).toBe(false);
   });
 
   it('normalizes agent and user actor keys', () => {

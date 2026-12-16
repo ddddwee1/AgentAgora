@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { type ActorKey, type AgentPrincipal, type Artifact, formatAgentActorKey, type WorktreeReconcileAction, type WorktreeRecord } from '@agora/protocol';
 export type { WorktreeReconcileAction };
 import { type Clock, SystemClock } from '../clock.js';
-import { assertSafeRelativePath, computeFileMapDigest } from '../commons/tool-snapshot.js';
+import { assertSafeRelativePath, computeFileMapDigest } from './git.js';
 import { EntityNotFoundError, IdempotencyConflictError, PolicyForbiddenError } from '../errors.js';
 import { openWorktreePhases } from '../store/schema.js';
 import type { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
