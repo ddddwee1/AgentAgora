@@ -11,10 +11,6 @@ runtime:
   idleHibernateSec: 300
   maxProjectHops: 6
   maxCouncilHops: 4
-  waveBudget:
-    maxTotalTurns: null                   # No turn limit unless explicitly set
-    maxDurationMin: null                 # No active-time limit unless explicitly set
-    maxParallelBranches: 4                # Counts active business execution branches only
   defaultPermissionMode: yolo              # plan | ask | auto-edit | yolo
   fileIsolationMode: write-sandboxed      # Locked v1 default: write-sandboxed (optional: strict)
 

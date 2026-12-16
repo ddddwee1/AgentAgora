@@ -62,7 +62,7 @@ function fixture(t) {
           tokens[agentId] = auth.issue(principal);
         }
         if (!store.getWave('wave')) {
-          store.createWave({ waveId: 'wave', goal: 'review', budget: orch.config.runtime.waveBudget });
+          store.createWave({ waveId: 'wave', goal: 'review' });
           store.createTask({
             taskId: 't', waveId: 'wave', title: 'test', assignee: 'w', projectId: 'p',
             acceptor: 'pm', acceptanceCriteria: 'valid result', targetDir: shared,

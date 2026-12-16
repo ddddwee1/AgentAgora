@@ -1,5 +1,5 @@
 import { required, fields } from '../support.js';
-import type { TaskContractAdoption, TaskStatus, WaveBudget } from '@agora/protocol';
+import type { TaskContractAdoption, TaskStatus } from '@agora/protocol';
 import { EntityNotFoundError } from '../errors.js';
 import type { StoredTask, StoredWave } from './records.js';
 import { randomUUID } from 'node:crypto';
@@ -8,14 +8,14 @@ import type { WorkspaceStateStore } from './state-store.js';
 import { SqlStore, type Input, type Patch } from './sql-store.js';
 
 export abstract class TasksStore extends SqlStore {
-  createWave(params: { readonly waveId?: string; readonly goal: string; readonly budget: WaveBudget }): StoredWave {
+  createWave(params: { readonly waveId?: string; readonly goal: string }): StoredWave {
     const now = this.clock.now();
     const waveId = params.waveId ?? `wave-${randomUUID().slice(0, 8)}`;
     this.insert('waves', {
-      waveId, goal: params.goal, status: 'running', budget: params.budget, activeDurationMs: 0,
+      waveId, goal: params.goal, status: 'running', activeDurationMs: 0,
       activeIntervalStartedAt: null, totalTurnsUsed: 0, cancelledByUser: 0, createdAt: now, updatedAt: now,
     });
-    this.appendEvent('wave.created', { waveId, goal: params.goal, budget: params.budget });
+    this.appendEvent('wave.created', { waveId, goal: params.goal });
     return this.getWave(waveId)!;
   }
 

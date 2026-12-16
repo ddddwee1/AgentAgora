@@ -65,7 +65,6 @@ describe.skipIf(!RUN_LIVE)('Phase 4 Live Dual-Engine Shared Tool Hot-Invoke (Cod
           runtime: {
             defaultPermissionMode: 'ask',
             fileIsolationMode: 'write-sandboxed',
-            waveBudget: { maxTotalTurns: 12, maxDurationMin: 5, maxParallelBranches: 4 },
           },
           commons: { toolPromotionPolicy: 'auto-approve' },
         }),
@@ -117,7 +116,6 @@ describe.skipIf(!RUN_LIVE)('Phase 4 Live Dual-Engine Shared Tool Hot-Invoke (Cod
         const wave = orch.store.createWave({
           waveId: 'wv-p4-live',
           goal: 'Codex authors tool from spec -> L2 -> same Gemini session hot-invokes',
-          budget: orch.config.runtime.waveBudget,
         });
 
         // Step 0: Open Gemini Worker's session BEFORE tool exists and verify `agora_tool(list)` sees no `word-stats`!

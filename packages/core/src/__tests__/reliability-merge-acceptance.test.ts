@@ -9,7 +9,7 @@ import { makeGitWorkspace, git, expectErrorCode } from './reliability-fixtures.j
 describe('merge acceptance', () => {
     it('[R2-NEW-P0] blocks accepting old candidate A and prevents premature Wave succeeded across manual merge crash before & after boot, requiring M reacceptance', async () => {
       const env = makeGitWorkspace();
-      const wave = env.org.store.createWave({ goal: 'r2-new-p0 manual merge crash', budget: env.org.config.runtime.waveBudget });
+      const wave = env.org.store.createWave({ goal: 'r2-new-p0 manual merge crash' });
       const pm = env.org.store.getPrincipal('core/pm')!;
       const chief = env.org.store.getPrincipal('chief')!;
       const worker = env.org.store.getPrincipal('core/named')!;
@@ -92,7 +92,7 @@ describe('merge acceptance', () => {
         () => env.org.reviewArtifact(pm, 'r3-rev-a-preboot', { artifactId: artA.artifactId, verdict: 'accepted' }),
         'WORKTREE_OPERATION_UNKNOWN',
       );
-      const summaryPreBoot = env.org.budgetTracker.evaluateWaveSummary(wave.waveId);
+      const summaryPreBoot = env.org.waveTracker.evaluateWaveSummary(wave.waveId);
       expect(summaryPreBoot.pendingReconciliations).toContain(mergeIntentId);
       expect(summaryPreBoot.status).toBe('awaiting_human');
       expect(summaryPreBoot.exitCode).not.toBe(0);
@@ -109,7 +109,7 @@ describe('merge acceptance', () => {
         () => restarted.reviewArtifact(pm2, 'r3-rev-a-postboot', { artifactId: artA.artifactId, verdict: 'accepted' }),
         'WORKTREE_OPERATION_UNKNOWN',
       );
-      const summaryPostBoot = restarted.budgetTracker.evaluateWaveSummary(wave.waveId);
+      const summaryPostBoot = restarted.waveTracker.evaluateWaveSummary(wave.waveId);
       expect(summaryPostBoot.pendingReconciliations).toContain(mergeIntentId);
       expect(summaryPostBoot.status).toBe('awaiting_human');
       expect(summaryPostBoot.exitCode).not.toBe(0);
@@ -133,7 +133,7 @@ describe('merge acceptance', () => {
 
       // Downstream WaitGroup is STILL collecting until artM is accepted!
       expect(restarted.store.getWaitGroup(wg.waitGroup.waitGroupId)?.status).toBe('collecting');
-      expect(restarted.budgetTracker.evaluateWaveSummary(wave.waveId).status).not.toBe('succeeded');
+      expect(restarted.waveTracker.evaluateWaveSummary(wave.waveId).status).not.toBe('succeeded');
 
       // Accept new reacceptance candidate M -> task succeeds AND downstream WaitGroup is finally satisfied!
       const acceptedM = restarted.reviewArtifact(pm2, 'r3-rev-m-ok', { artifactId: artM.artifactId, verdict: 'accepted' });
@@ -155,12 +155,12 @@ describe('merge acceptance', () => {
         taskId: downstream.taskId, attemptId: attDown.attemptId, kind: 'report', versionRef: 'down-v1', checksPassed: true,
       }).artifact;
       restarted.reviewArtifact(chief2, 'r3-rev-down', { artifactId: artDown.artifactId, verdict: 'accepted' });
-      const finalSummary = restarted.budgetTracker.evaluateWaveSummary(wave.waveId);
+      const finalSummary = restarted.waveTracker.evaluateWaveSummary(wave.waveId);
       expect(finalSummary.pendingReconciliations).toEqual([]);
       expect(finalSummary.status).toBe('succeeded');
       expect(finalSummary.exitCode).toBe(0);
       // Now test single-task wave reaches exact status='succeeded' & exitCode=0!
-      const waveSingle = restarted.store.createWave({ goal: 'r2-new-p0 single task', budget: restarted.config.runtime.waveBudget });
+      const waveSingle = restarted.store.createWave({ goal: 'r2-new-p0 single task' });
       const tSingle = restarted.store.createTask({
         waveId: waveSingle.waveId, projectId: 'core', title: 'Single manual merge', assignee: worker.agentId, acceptor: pm2.agentId, acceptanceCriteria: 'ok',
       });
@@ -192,7 +192,7 @@ describe('merge acceptance', () => {
         () => restarted.reviewArtifact(pm2, 'r3-rev-sa-blocked', { artifactId: artSingleA.artifactId, verdict: 'accepted' }),
         'WORKTREE_OPERATION_UNKNOWN',
       );
-      expect(restarted.budgetTracker.evaluateWaveSummary(waveSingle.waveId)).toMatchObject({
+      expect(restarted.waveTracker.evaluateWaveSummary(waveSingle.waveId)).toMatchObject({
         status: 'awaiting_human',
         reason: 'needs_reconciliation',
         exitCode: 2,
@@ -201,7 +201,7 @@ describe('merge acceptance', () => {
       const restarted2 = await env.restart();
       const pm3 = restarted2.store.getPrincipal('core/pm')!;
       const opS = restarted2.store.getWorktreeOperationIntent(singleIntentId)!;
-      expect(restarted2.budgetTracker.evaluateWaveSummary(waveSingle.waveId)).toMatchObject({
+      expect(restarted2.waveTracker.evaluateWaveSummary(waveSingle.waveId)).toMatchObject({
         status: 'awaiting_human',
         exitCode: 2,
         pendingReconciliations: [singleIntentId],
@@ -216,7 +216,7 @@ describe('merge acceptance', () => {
         'STALE_ARTIFACT_REVISION',
       );
       restarted2.reviewArtifact(pm3, 'r3-rev-sm-ok', { artifactId: recS.reacceptanceArtifacts![0]!.artifactId, verdict: 'accepted' });
-      expect(restarted2.budgetTracker.evaluateWaveSummary(waveSingle.waveId)).toMatchObject({
+      expect(restarted2.waveTracker.evaluateWaveSummary(waveSingle.waveId)).toMatchObject({
         status: 'succeeded',
         exitCode: 0,
         pendingReconciliations: [],
@@ -225,7 +225,7 @@ describe('merge acceptance', () => {
 
     it('[R2-NEW-P0] locks merge reacceptance attempt against replacing M with old artifact A AND blocks resolve_internal/evaluateWaitGroup/resume on unsettled or un-reaccepted target tasks', async () => {
       const env = makeGitWorkspace();
-      const wave = env.org.store.createWave({ goal: 'r4 p0 reacceptance + dep guard', budget: env.org.config.runtime.waveBudget });
+      const wave = env.org.store.createWave({ goal: 'r4 p0 reacceptance + dep guard' });
       const pm = env.org.store.getPrincipal('core/pm')!;
       const cliPm = env.org.store.getPrincipal('cli/pm')!;
 
@@ -355,7 +355,7 @@ describe('merge acceptance', () => {
       // --- Path (1): Dual-target `any` WaitGroup where target 1 merged + crash-reconciled to pending M, target 2 succeeds ---
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r5 any-quorum merge protect', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r5 any-quorum merge protect' });
         const target1 = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Merged sibling 1', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -436,14 +436,14 @@ describe('merge acceptance', () => {
         }).artifact;
         r1.reviewArtifact(pm2R, 'r5-any-rev-down', { artifactId: downArt.artifactId, verdict: 'accepted' });
 
-        const summaryBeforeM1 = r1.budgetTracker.evaluateWaveSummary(wave.waveId);
+        const summaryBeforeM1 = r1.waveTracker.evaluateWaveSummary(wave.waveId);
         expect(summaryBeforeM1.status).not.toBe('succeeded');
         expect(summaryBeforeM1.exitCode).not.toBe(0);
 
         // Now independently accept M1 -> Wave finally succeeds with exitCode 0!
         const revM1 = r1.reviewArtifact(chiefR, 'r5-any-rev-m1', { artifactId: artM1.artifactId, verdict: 'accepted' });
         expect(revM1.taskStatus).toBe('succeeded');
-        const summaryAfterM1 = r1.budgetTracker.evaluateWaveSummary(wave.waveId);
+        const summaryAfterM1 = r1.waveTracker.evaluateWaveSummary(wave.waveId);
         expect(summaryAfterM1.status).toBe('succeeded');
         expect(summaryAfterM1.exitCode).toBe(0);
         expect(pm2.agentId).toBe('cli/pm');
@@ -453,7 +453,7 @@ describe('merge acceptance', () => {
       // --- Path (2): Rejecting M keeps obligation alive (blocks adopted & old A resubmission) until superseding fix F or new merge M2 is accepted ---
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r5 reject M keeps obligation', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r5 reject M keeps obligation' });
         const up = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Upstream merged', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -527,7 +527,7 @@ describe('merge acceptance', () => {
           () => env.org.reviewArtifact(chief, 'r5-rej-rev-rogue-a', { artifactId: rogueA.artifactId, verdict: 'accepted' }),
           'MERGE_REACCEPTANCE_MISMATCH',
         );
-        expect(env.org.budgetTracker.evaluateWaveSummary(wave.waveId).status).not.toBe('succeeded');
+        expect(env.org.waveTracker.evaluateWaveSummary(wave.waveId).status).not.toBe('succeeded');
 
         // (c1) Legitimate superseding fix commit F built on top of M in repoRoot passes submit & review -> clears obligation & unblocks downstream!
         writeFileSync(join(env.root, 'packages/core/r5-fix.txt'), 'fix on top of M\n');
@@ -544,7 +544,7 @@ describe('merge acceptance', () => {
         expect(env.org.store.listResumeIntents('queued').some((ri) => ri.taskId === down.taskId)).toBe(true);
 
         // (c2) Single-task scenario with second mergeWorktree M2 after rejecting M1 -> M2 acceptance completes Wave cleanly!
-        const wave2 = env.org.store.createWave({ goal: 'r5 single reject then merge M2', budget: env.org.config.runtime.waveBudget });
+        const wave2 = env.org.store.createWave({ goal: 'r5 single reject then merge M2' });
         const single = env.org.store.createTask({
           waveId: wave2.waveId, projectId: 'core', title: 'Single reject M1 -> M2', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -557,7 +557,7 @@ describe('merge acceptance', () => {
         const s1Sha = git(wt2.worktreePath, 'rev-parse', 'HEAD');
         const m1 = env.org.worktreeManager.mergeWorktree(pm1, 'r5-single-m1', { worktreeId: wt2.worktreeId, approvedSha: s1Sha });
         env.org.reviewArtifact(chief, 'r5-single-rej-m1', { artifactId: m1.reacceptanceArtifacts[0]!.artifactId, verdict: 'rejected' });
-        expect(env.org.budgetTracker.evaluateWaveSummary(wave2.waveId).status).not.toBe('succeeded');
+        expect(env.org.waveTracker.evaluateWaveSummary(wave2.waveId).status).not.toBe('succeeded');
 
         writeFileSync(join(wt2.worktreePath, 'packages/core/s1.txt'), 'v2 fixed\n');
         git(wt2.worktreePath, 'add', 'packages/core/s1.txt');
@@ -566,7 +566,7 @@ describe('merge acceptance', () => {
         const m2 = env.org.worktreeManager.mergeWorktree(pm1, 'r5-single-m2', { worktreeId: wt2.worktreeId, approvedSha: s2Sha });
         const revM2 = env.org.reviewArtifact(chief, 'r5-single-acc-m2', { artifactId: m2.reacceptanceArtifacts[0]!.artifactId, verdict: 'accepted' });
         expect(revM2.taskStatus).toBe('succeeded');
-        const sum2 = env.org.budgetTracker.evaluateWaveSummary(wave2.waveId);
+        const sum2 = env.org.waveTracker.evaluateWaveSummary(wave2.waveId);
         expect(sum2.status).toBe('succeeded');
         expect(sum2.exitCode).toBe(0);
       }
@@ -574,7 +574,7 @@ describe('merge acceptance', () => {
       // --- Path (3): Upstream merges M during downstream resume's async openSession -> startTurn NEVER gets stale A, rolls back until M accepted ---
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r5 openSession upstream merge race', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r5 openSession upstream merge race' });
         const upstream = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Upstream U', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -658,80 +658,11 @@ describe('merge acceptance', () => {
       }
     });
 
-    it('[R5-NEW-P1-2] returns awaiting_human + needs_reconciliation + exitCode=2 with non-empty pendingReconciliations when budget exhausts with unclosed merge reacceptance', async () => {
-      // --- (1) Turn budget exhausted (`maxTotalTurns=1`) while manual merge reacceptance is pending (`awaiting_review`) + another required task is ready/budget_exhausted ---
+    it('keeps pending merge verification visible after task failure', async () => {
       {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({
-          goal: 'r6 budget exhausted pending merge reacceptance',
-          budget: { maxTotalTurns: 1, maxDurationMs: 600_000, maxParallelBranches: 2 },
-        });
-        const mergedTask = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Merged task awaiting reacc', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
-        });
-        const otherReqTask = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'cli', title: 'Other required task', required: true, assignee: 'cli/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
-        });
-        const unrelatedReviewTask = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'cli', title: 'Unrelated awaiting_review task', assignee: 'cli/pm', acceptor: 'chief', acceptanceCriteria: 'ok', status: 'awaiting_review',
-        });
-        const unrelatedAtt = env.org.store.createAttempt({
-          taskId: unrelatedReviewTask.taskId, taskRevision: 1, executorAgentId: 'cli/pm', turnId: 't-unrel-1',
-        });
-        env.org.store.updateAttemptStatus(unrelatedAtt.attemptId, 'succeeded');
-        env.org.store.createArtifact({
-          taskId: unrelatedReviewTask.taskId, attemptId: unrelatedAtt.attemptId, kind: 'report', versionRef: 'unrel-v1', checksPassed: true, evidence: 'ok',
-        });
-        const pm = env.org.store.getPrincipal('core/pm')!;
-        const chief = env.org.store.getPrincipal('chief')!;
-
-        const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'r6-bud-wt1', {
-          projectId: 'core', taskId: mergedTask.taskId, agentId: 'core/pm',
-        });
-        writeFileSync(join(wt.worktreePath, 'packages/core/bud1.txt'), 'bud1\n');
-        git(wt.worktreePath, 'add', 'packages/core/bud1.txt');
-        git(wt.worktreePath, 'commit', '-m', 'bud1');
-        const m1 = env.org.worktreeManager.mergeWorktree(pm, 'r6-bud-m1', { worktreeId: wt.worktreeId });
-        const artM1 = m1.reacceptanceArtifacts[0]!;
-
-        // Exhaust Wave turn budget (1/1) and call runWave TWICE consecutively -> 0 dispatches and awaiting_human/needs_reconciliation/exitCode=2 BOTH times!
-        env.org.store.updateWave(wave.waveId, { totalTurnsUsed: 1 });
-        let dispatchedTurns = 0;
-        env.setTurnHandler(async (ctx) => {
-          dispatchedTurns++;
-          ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'unexpected', timestamp: env.clock.now() });
-        });
-
-        const summary1 = await env.org.runWave(wave.waveId, { maxTicks: 3 });
-        const summary2 = await env.org.runWave(wave.waveId, { maxTicks: 3 });
-        expect(dispatchedTurns).toBe(0);
-        for (const summary of [summary1, summary2]) {
-          expect(summary.status).toBe('awaiting_human');
-          expect(summary.reason).toBe('needs_reconciliation');
-          expect(summary.exitCode).toBe(HEADLESS_EXIT_CODES.AWAITING_HUMAN);
-          expect(summary.pendingReconciliations.length).toBeGreaterThan(0);
-          expect(summary.pendingReconciliations.some((r) => r.includes(mergedTask.taskId) && r.includes(artM1.artifactId))).toBe(true);
-        }
-        // Merged task stays `awaiting_review`, while unrelated awaiting_review task & otherReqTask transition to `budget_exhausted`!
-        expect(env.org.store.getTask(mergedTask.taskId)?.status).toBe('awaiting_review');
-        expect(env.org.store.getTask(unrelatedReviewTask.taskId)?.status).toBe('budget_exhausted');
-        expect(env.org.store.getTask(otherReqTask.taskId)?.status).toBe('budget_exhausted');
-
-        // Once acceptor accepts M1 -> pendingReconciliations clears and Wave settles to required_failed (because otherReqTask exhausted budget)!
-        env.org.reviewArtifact(chief, 'r6-bud-acc-m1', { artifactId: artM1.artifactId, verdict: 'accepted' });
-        const afterAccept = env.org.budgetTracker.evaluateWaveSummary(wave.waveId);
-        expect(afterAccept.pendingReconciliations).toEqual([]);
-        expect(afterAccept.status).toBe('failed');
-        expect(afterAccept.reason).toBe('required_failed');
-        expect(afterAccept.exitCode).toBe(HEADLESS_EXIT_CODES.FAILED);
-      }
-
-      // --- (2) Turn budget exhausted AFTER merge M1 was rejected (`rejected_awaiting_superseding`, `ready` -> `budget_exhausted`) -> MUST STILL return awaiting_human/needs_reconciliation/exitCode=2 + non-empty pendingReconciliations! ---
-      {
-        const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({
-          goal: 'r6 budget exhausted after rejected merge',
-          budget: { maxTotalTurns: 1, maxDurationMs: 600_000, maxParallelBranches: 2 },
+          goal: 'r6 failure after rejected merge',
         });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Rejected merge then exhausted', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
@@ -750,10 +681,10 @@ describe('merge acceptance', () => {
         expect(env.org.store.getTask(task.taskId)?.status).toBe('ready');
 
         env.org.store.updateWave(wave.waveId, { totalTurnsUsed: 1 });
-        env.org.budgetTracker.enforceBudgetExhaustion(wave.waveId);
-        expect(env.org.store.getTask(task.taskId)?.status).toBe('budget_exhausted');
+        env.org.store.updateTask(task.taskId, {status: 'failed'});
+        expect(env.org.store.getTask(task.taskId)?.status).toBe('failed');
 
-        const summary = env.org.budgetTracker.evaluateWaveSummary(wave.waveId);
+        const summary = env.org.waveTracker.evaluateWaveSummary(wave.waveId);
         expect(summary.status).toBe('awaiting_human');
         expect(summary.reason).toBe('needs_reconciliation');
         expect(summary.exitCode).toBe(HEADLESS_EXIT_CODES.AWAITING_HUMAN);
@@ -761,12 +692,10 @@ describe('merge acceptance', () => {
         expect(summary.pendingReconciliations[0]).toContain(task.taskId);
       }
 
-      // --- (3) Duration budget exhausted (`maxDurationMs`) with automatic worktree `auto.verify = M` -> returns awaiting_human/needs_reconciliation/exitCode=2 + non-empty pendingReconciliations! ---
       {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({
           goal: 'r6 duration exhausted autoTree verify',
-          budget: { maxTotalTurns: 10, maxDurationMs: 100, maxParallelBranches: 2 },
         });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'AutoTree verify exhausted', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
@@ -779,8 +708,8 @@ describe('merge acceptance', () => {
         env.org.store.setSetting('autoTree:' + task.taskId, { id: wt.worktreeId, branch: 'refs/heads/dev', verify: headSha });
         env.org.store.updateWave(wave.waveId, { activeDurationMs: 150 });
 
-        env.org.budgetTracker.enforceBudgetExhaustion(wave.waveId);
-        const summary = env.org.budgetTracker.evaluateWaveSummary(wave.waveId);
+        env.org.store.updateTask(task.taskId, {status: 'failed'});
+        const summary = env.org.waveTracker.evaluateWaveSummary(wave.waveId);
         expect(summary.status).toBe('awaiting_human');
         expect(summary.reason).toBe('needs_reconciliation');
         expect(summary.exitCode).toBe(HEADLESS_EXIT_CODES.AWAITING_HUMAN);
@@ -791,7 +720,7 @@ describe('merge acceptance', () => {
 
     it('[R2-NEW-P0 #1] persists task-level merge reacceptance obligation for automatic worktrees AND preserves it across cleanupWorktree(deleteBranch=false, force=false)', () => {
       const env = makeGitWorkspace();
-      const wave = env.org.store.createWave({ goal: 'r8 autoTree cleanup keeps obligation', budget: env.org.config.runtime.waveBudget });
+      const wave = env.org.store.createWave({ goal: 'r8 autoTree cleanup keeps obligation' });
       const task = env.org.store.createTask({
         waveId: wave.waveId, projectId: 'core', title: 'AutoTree merge verify', assignee: 'core/named', acceptor: 'core/pm', acceptanceCriteria: 'ok',
       });
@@ -860,7 +789,7 @@ describe('merge acceptance', () => {
         'MERGE_REACCEPTANCE_MISMATCH',
       );
       expect(env.org.store.getTask(task.taskId)?.status).not.toBe('succeeded');
-      const sumBefore = env.org.budgetTracker.evaluateWaveSummary(wave.waveId);
+      const sumBefore = env.org.waveTracker.evaluateWaveSummary(wave.waveId);
       expect(sumBefore.status).not.toBe('succeeded');
       expect(sumBefore.exitCode).not.toBe(0);
 
@@ -881,7 +810,7 @@ describe('merge acceptance', () => {
       expect(accepted.taskStatus).toBe('succeeded');
       expect(getMergeReacceptanceObligations(env.org.store, task.taskId)).toHaveLength(0);
       expect(findPendingMergeReacceptanceForTask(env.org.store, env.org.store.getTask(task.taskId)!)).toBeNull();
-      expect(env.org.budgetTracker.evaluateWaveSummary(wave.waveId)).toMatchObject({
+      expect(env.org.waveTracker.evaluateWaveSummary(wave.waveId)).toMatchObject({
         status: 'succeeded', exitCode: 0, pendingReconciliations: [],
       });
     });

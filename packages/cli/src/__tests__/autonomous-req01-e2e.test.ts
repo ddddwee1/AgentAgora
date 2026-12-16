@@ -372,7 +372,6 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
         runtime: {
           concurrency: { chief: 1, pm: 2, worker: 1 },
           maxResidentProcesses,
-          waveBudget: { maxTotalTurns: 50, maxDurationMin: 30, maxParallelBranches: 4 },
         },
       });
       const orch = new AgoraOrchestrator({
@@ -424,7 +423,6 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
     env1.orch.store.createWave({
       waveId: 'wave-auto-req01',
       goal: 'Autonomous REQ-01 via CLI',
-      budget: env1.orch.config.runtime.waveBudget,
     });
     env1.orch.store.createTask({
       taskId: 'task-t1',
@@ -588,7 +586,6 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
       runtime: {
         concurrency: { chief: 1, pm: 1, worker: 2 },
         maxResidentProcesses: 2,
-        waveBudget: { maxTotalTurns: 10, maxDurationMin: 10, maxParallelBranches: 2 },
       },
     });
     const orch = new AgoraOrchestrator({
@@ -610,7 +607,7 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
     await daemon.start();
 
     try {
-      orch.store.createWave({ waveId: 'wave-human', goal: 'Human answer delivery', budget: config.runtime.waveBudget });
+      orch.store.createWave({ waveId: 'wave-human', goal: 'Human answer delivery' });
       orch.store.createTask({
         taskId: 't-human',
         waveId: 'wave-human',

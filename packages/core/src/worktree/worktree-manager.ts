@@ -120,6 +120,14 @@ export interface WorktreeManagerOptions {
 }
 
 /** Separate physical write roots allow parallel work. Project read boundaries remain an adapter responsibility. */
+interface MergeReceipt {
+  readonly merged: boolean;
+  readonly worktree: WorktreeRecord;
+  readonly mergedCommitSha: string | null;
+  readonly conflictedFiles: readonly string[];
+  readonly reacceptanceArtifacts: readonly Artifact[];
+}
+
 export class WorktreeManager {
   readonly worktreeBaseDir: string;
   private readonly store: WorkspaceStateStore;
@@ -315,50 +323,56 @@ export class WorktreeManager {
   }
 
   private assertAndReleaseIntentLocks(intent: WorktreeOperationIntentRecord): boolean {
-    const verifyOwned = (dir: string, expectedGen: number, label: string) => {
-      const normalized = resolve(dir);
-      const persisted = this.store.getDirectoryLock(normalized);
-      if (!persisted) {
-        conflict(
-          'WORKTREE_LOCK_MISSING',
-          `Expected ${label} lock on "${normalized}" for intent "${intent.intentId}" (gen=${expectedGen}) is missing`,
-        );
-      }
-      if (
-        persisted.intentId !== intent.intentId ||
-        persisted.holderAgentId !== intent.holderAgentId ||
-        persisted.writeGeneration !== expectedGen
-      ) {
-        conflict(
-          'WORKTREE_LOCK_OWNERSHIP_MISMATCH',
-          `${label} lock on "${normalized}" is held by intent="${persisted.intentId}" holder="${persisted.holderAgentId}" gen=${persisted.writeGeneration}; expected intent="${intent.intentId}" holder="${intent.holderAgentId}" gen=${expectedGen}`,
-        );
-      }
-    };
-
-    verifyOwned(intent.targetDir, intent.writeGeneration, 'primary');
-    if (intent.sourceTargetDir && intent.sourceWriteGeneration !== null) {
-      verifyOwned(intent.sourceTargetDir, intent.sourceWriteGeneration, 'source');
+    const { intentId, holderAgentId, sourceTargetDir, sourceWriteGeneration } = intent;
+    const locks: [string, number][] = [[intent.targetDir, intent.writeGeneration]];
+    if (sourceTargetDir && sourceWriteGeneration !== null) locks.push([sourceTargetDir, sourceWriteGeneration]);
+    for (const [dir, generation] of locks) {
+      const lock = this.store.getDirectoryLock(resolve(dir));
+      if (!lock) conflict('WORKTREE_LOCK_MISSING', `Lock for intent ${intentId} on ${dir} is missing (generation ${generation})`);
+      if (lock.intentId !== intentId || lock.holderAgentId !== holderAgentId || lock.writeGeneration !== generation)
+        conflict('WORKTREE_LOCK_OWNERSHIP_MISMATCH', `Lock on ${dir} held by intent ${lock.intentId} at generation ${lock.writeGeneration}, expected ${intentId} at ${generation}`);
     }
-
-    const owner = { intentId: intent.intentId, holderAgentId: intent.holderAgentId };
-    const primaryReleased = this.lockManager.release(intent.targetDir, intent.writeGeneration, owner);
-    if (!primaryReleased) {
-      conflict(
-        'WORKTREE_LOCK_RELEASE_FAILED',
-        `Failed to release primary lock on "${intent.targetDir}" for intent "${intent.intentId}" (gen=${intent.writeGeneration})`,
-      );
-    }
-    if (intent.sourceTargetDir && intent.sourceWriteGeneration !== null) {
-      const sourceReleased = this.lockManager.release(intent.sourceTargetDir, intent.sourceWriteGeneration, owner);
-      if (!sourceReleased) {
-        conflict(
-          'WORKTREE_LOCK_RELEASE_FAILED',
-          `Failed to release source lock on "${intent.sourceTargetDir}" for intent "${intent.intentId}" (gen=${intent.sourceWriteGeneration})`,
-        );
-      }
+    for (const [dir, generation] of locks) {
+      if (!this.lockManager.release(dir, generation, {intentId, holderAgentId}))
+        conflict('WORKTREE_LOCK_RELEASE_FAILED', 'Failed to release lock for ' + intentId + ' on ' + dir);
     }
     return true;
+  }
+
+  // Normal completion and recovery must persist the same source SHA, delivery
+  // requirements and idempotency receipt before either directory is unlocked.
+  private settleMerge(intent: WorktreeOperationIntentRecord, mergedCommitSha: string, headCommitSha: string,
+    reconciliationNote?: string) {
+    const {store} = this;
+    const {intentId, worktreeId, holderAgentId, writeGeneration, actorKey, commandId, commandType, payloadHash} = intent;
+    const reconciled = reconciliationNote !== undefined;
+    const worktree = store.updateWorktreeRecord(worktreeId, {
+      headCommitSha, mergedIntoCommitSha: mergedCommitSha, conflictedFiles: [], status: 'merged',
+    });
+    const reacceptanceArtifacts = requireReacceptance(store, worktree, mergedCommitSha, holderAgentId,
+      intent.postMergeChecksPassed, {targetBranch:intent.originalBranch});
+    const updatedIntent = store.updateWorktreeOperationIntent(intentId, {
+      phase:reconciled ? 'reconciled' : 'completed', targetVersion:mergedCommitSha, processStopped:true,
+      processPid:null, outcomeNote:reconciliationNote ?? null,
+    });
+    const receipt: MergeReceipt = {merged:true, worktree, mergedCommitSha, conflictedFiles:[], reacceptanceArtifacts};
+    if (actorKey && commandId && commandType && payloadHash) {
+      const prior = store.getIdempotentCommandEntry(actorKey as ActorKey, commandId);
+      if (prior && (prior.commandType !== commandType || prior.payloadHash !== payloadHash))
+        throw new IdempotencyConflictError(actorKey as ActorKey, commandId);
+      if (!prior) store.recordIdempotentCommand({actorKey:actorKey as ActorKey, commandId, commandType, payloadHash, response:receipt});
+    }
+    const lockReleased = this.assertAndReleaseIntentLocks(intent);
+    store.appendEvent('worktree.merged', {
+      ...fields(worktree, 'worktreeId', 'projectId', 'taskId', 'branchName'),
+      headCommitSha, mergedCommitSha, intentId, writeGeneration, reconciled,
+      reacceptanceArtifactIds:reacceptanceArtifacts.map(a => a.artifactId),
+    });
+    if (reacceptanceArtifacts.length) store.appendEvent('worktree.reacceptance_required', {
+      worktreeId, projectId:worktree.projectId, mergedCommitSha,
+      artifacts:reacceptanceArtifacts.map(a => fields(a, 'artifactId','taskId','versionRef')),
+    });
+    return {receipt, updatedIntent, lockReleased};
   }
 
   /** Generation-fenced, Git-verified reconciliation path for unknown/crash-interrupted worktree operations. */
@@ -522,73 +536,12 @@ export class WorktreeManager {
             `Repository "${intent.targetDir}" does not show an un-drifted completed merge of "${intent.approvedSha}" (head=${git.headSha}, expectedTarget=${intent.targetVersion}, branchReadable=${git.branchReadable}, branchError=${git.branchError}, branch=${git.branch}, expectedBranch=${intent.originalBranch}, dirtyTracked=${git.dirtyTracked})`);
         }
         const mergedCommitSha = git.headSha;
-        // Strictly record the actual merged source commit SHA pinned in the intent — NEVER a later HEAD on the worktree branch!
-        const mergedSourceSha = intent.approvedSha;
-        const updatedWt = this.store.updateWorktreeRecord(wt.worktreeId, {
-          headCommitSha: mergedSourceSha,
-          mergedIntoCommitSha: mergedCommitSha,
-          conflictedFiles: [],
-          status: 'merged',
-        });
         const task = this.store.getTask(intent.taskId);
         if (task?.status === 'paused' && (task.prePauseStatus === 'pending' || task.prePauseStatus === 'ready')) {
           this.store.updateTask(task.taskId, { status: task.prePauseStatus, prePauseStatus: null, pausedAt: null });
         }
-        const reacceptanceArtifacts = requireReacceptance(
-          this.store,
-          updatedWt,
-          mergedCommitSha,
-          verified.agentId,
-          intent.postMergeChecksPassed ?? null,
-          { targetBranch: intent.originalBranch },
-        );
-        const updatedIntent = this.store.updateWorktreeOperationIntent(intent.intentId, {
-          phase: 'reconciled',
-          targetVersion: mergedCommitSha,
-          processStopped: true,
-          processPid: null,
-          outcomeNote: input.note ?? 'Confirmed merged state via reconciliation',
-        });
-        // Atomically restore the original `worktree.merge` idempotency receipt in the SAME transaction!
-        if (intent.actorKey && intent.commandId && intent.commandType && intent.payloadHash) {
-          const origReceipt = {
-            merged: true,
-            worktree: updatedWt,
-            mergedCommitSha,
-            conflictedFiles: [] as string[],
-            reacceptanceArtifacts,
-          };
-          const existingOrig = this.store.getIdempotentCommandEntry(intent.actorKey as ActorKey, intent.commandId);
-          if (existingOrig) {
-            if (existingOrig.commandType !== intent.commandType || existingOrig.payloadHash !== intent.payloadHash) {
-              throw new IdempotencyConflictError(intent.actorKey as ActorKey, intent.commandId);
-            }
-          } else {
-            this.store.recordIdempotentCommand({
-              actorKey: intent.actorKey as ActorKey,
-              commandId: intent.commandId,
-              commandType: intent.commandType,
-              payloadHash: intent.payloadHash,
-              response: origReceipt,
-            });
-          }
-        }
-        const lockReleased = this.assertAndReleaseIntentLocks(intent);
-        this.store.appendEvent('worktree.merged', {
-          ...fields(updatedWt, 'worktreeId', 'projectId', 'taskId', 'branchName'),
-          headCommitSha: mergedSourceSha,
-          mergedCommitSha,
-          reacceptanceArtifactIds: reacceptanceArtifacts.map((a) => a.artifactId),
-          reconciled: true,
-        });
-        if (reacceptanceArtifacts.length > 0) {
-          this.store.appendEvent('worktree.reacceptance_required', {
-            worktreeId: updatedWt.worktreeId,
-            projectId: updatedWt.projectId,
-            mergedCommitSha,
-            artifacts: reacceptanceArtifacts.map((a) => fields(a, 'artifactId', 'taskId', 'versionRef')),
-          });
-        }
+        const {receipt, updatedIntent, lockReleased} = this.settleMerge(intent, mergedCommitSha, intent.approvedSha,
+          input.note ?? 'Confirmed merged state via reconciliation');
         this.store.appendEvent('worktree.operation_reconciled', {
           intentId: intent.intentId,
           operationType: intent.operationType,
@@ -600,7 +553,7 @@ export class WorktreeManager {
           lockReleased,
           mergedCommitSha,
         });
-        return { intent: updatedIntent, inspection, lockReleased, reacceptanceArtifacts };
+        return { intent: updatedIntent, inspection, lockReleased, reacceptanceArtifacts: receipt.reacceptanceArtifacts };
       }
 
       if (input.action === 'confirm_aborted') {
@@ -872,22 +825,7 @@ export class WorktreeManager {
       readonly approvedSha?: string;
       readonly crashPoint?: WorktreeOperationCrashPoint;
     },
-  ): {
-    readonly replayed: boolean;
-    readonly merged: boolean;
-    readonly worktree: WorktreeRecord;
-    readonly mergedCommitSha: string | null;
-    readonly conflictedFiles: readonly string[];
-    readonly reacceptanceArtifacts: readonly Artifact[];
-  } {
-    type MergeReceipt = {
-      readonly merged: boolean;
-      readonly worktree: WorktreeRecord;
-      readonly mergedCommitSha: string | null;
-      readonly conflictedFiles: readonly string[];
-      readonly reacceptanceArtifacts: readonly Artifact[];
-    };
-
+  ): MergeReceipt & {readonly replayed:boolean} {
     const existing = required(this.store.getWorktreeRecord(input.worktreeId), 'Worktree', input.worktreeId);
     const verified = this.assertCanManageProjectWorktrees(caller, existing.projectId);
     const actorKey = formatAgentActorKey(verified.agentId);
@@ -924,20 +862,15 @@ export class WorktreeManager {
       conflict('WORKTREE_NOT_MERGEABLE', `Worktree "${existing.worktreeId}" is "${existing.status}"`);
     }
     this.assertWorktreeBranch(existing);
-    const preAutoTree = this.store.getSetting<AutomaticTree>('autoTree:' + existing.taskId);
-    const isPreAutoTree = Boolean(preAutoTree && preAutoTree.id === existing.worktreeId);
-    if (isPreAutoTree) {
-      if (!preAutoTree!.approved) {
-        conflict('WORKTREE_NOT_APPROVED', `Automatic worktree "${existing.worktreeId}" has no approved SHA to merge`);
-      }
-      if (input.approvedSha !== undefined && input.approvedSha !== preAutoTree!.approved) {
-        conflict(
-          'APPROVED_SHA_MISMATCH',
-          `Requested approvedSha "${input.approvedSha}" does not match recorded autoTree approved SHA "${preAutoTree!.approved}" for "${existing.worktreeId}"`,
-        );
-      }
-    }
-    const earlyExpectedSha = isPreAutoTree ? preAutoTree!.approved : input.approvedSha;
+    const expectedSource = (wt: WorktreeRecord) => {
+      const tree = this.store.getSetting<AutomaticTree>('autoTree:' + wt.taskId);
+      if (tree?.id !== wt.worktreeId) return input.approvedSha;
+      if (!tree.approved) conflict('WORKTREE_NOT_APPROVED', 'No pinned source for ' + wt.worktreeId);
+      if (input.approvedSha !== undefined && input.approvedSha !== tree.approved)
+        conflict('APPROVED_SHA_MISMATCH', 'Source differs from the pinned commit for ' + wt.worktreeId);
+      return tree.approved;
+    };
+    const earlyExpectedSha = expectedSource(existing);
     if (existing.status === 'merged' && existing.mergedIntoCommitSha && alreadyMerged(existing)) {
       if (earlyExpectedSha !== undefined && (!earlyExpectedSha.trim() || existing.headCommitSha !== earlyExpectedSha)) {
         conflict(
@@ -1001,29 +934,7 @@ export class WorktreeManager {
         headCommitSha: originalHeadSha,
         ...(!wtStatus ? { sourceCommitSha: wtHead } : {}),
       });
-      const autoTree = this.store.getSetting<AutomaticTree>('autoTree:' + wt.taskId);
-      const isAutoTree = Boolean(autoTree && autoTree.id === wt.worktreeId);
-      let requiredApprovedSha: string | undefined;
-
-      if (isAutoTree) {
-        if (!autoTree!.approved) {
-          conflict('WORKTREE_NOT_APPROVED', `Automatic worktree "${wt.worktreeId}" has no approved SHA to merge`);
-        }
-        if (input.approvedSha !== undefined && input.approvedSha !== autoTree!.approved) {
-          conflict(
-            'APPROVED_SHA_MISMATCH',
-            `Requested approvedSha "${input.approvedSha}" does not match recorded autoTree approved SHA "${autoTree!.approved}" for "${wt.worktreeId}"`,
-          );
-        }
-        if (autoTree!.branch && originalBranch !== autoTree!.branch) {
-          conflict('TARGET_BRANCH_CHANGED',
-            `Target repository branch "${originalBranch}" does not match expected branch "${autoTree!.branch}"`);
-        }
-        requiredApprovedSha = autoTree!.approved;
-      } else {
-        requiredApprovedSha = input.approvedSha;
-      }
-
+      const requiredApprovedSha = expectedSource(wt);
       if (requiredApprovedSha !== undefined) {
         if (wtStatus.length > 0) {
           conflict('WORKTREE_DIRTY',
@@ -1163,21 +1074,7 @@ export class WorktreeManager {
       throw new WorktreeSimulatedCrashError('merge', input.crashPoint, mergeIntentId);
     }
 
-    const releaseBothLocksInTx = () => {
-      const owner = { intentId: mergeIntentId, holderAgentId: verified.agentId };
-      const releasedRoot = this.lockManager.release(wt.repoRoot, rootLock.writeGeneration, owner);
-      if (!releasedRoot) {
-        conflict('WORKTREE_LOCK_RELEASE_FAILED',
-          `Failed to release root lock on "${wt.repoRoot}" for intent "${mergeIntentId}"`);
-      }
-      if (sourceLock) {
-        const releasedSource = this.lockManager.release(wt.worktreePath, sourceLock.writeGeneration, owner);
-        if (!releasedSource) {
-          conflict('WORKTREE_LOCK_RELEASE_FAILED',
-            `Failed to release source lock on "${wt.worktreePath}" for intent "${mergeIntentId}"`);
-        }
-      }
-    };
+    const currentIntent = () => required(this.store.getWorktreeOperationIntent(mergeIntentId), 'Merge intent', mergeIntentId);
 
     const protectUnknown = (
       reason: string,
@@ -1323,7 +1220,7 @@ export class WorktreeManager {
               phase: 'failed_clean',
               outcomeNote: `Merge conflict aborted cleanly: ${conflictedFiles.join(', ')}`,
             });
-            releaseBothLocksInTx();
+            this.assertAndReleaseIntentLocks(currentIntent());
             this.store.appendEvent('worktree.merge_conflict', {
               ...fields(wt, 'worktreeId', 'projectId', 'taskId', 'branchName'),
               conflictedFiles,
@@ -1409,59 +1306,7 @@ export class WorktreeManager {
         if (!liveCheck.ok) {
           conflict('WORKTREE_OPERATION_UNKNOWN', liveCheck.reason);
         }
-        const updatedWt = this.store.updateWorktreeRecord(wt.worktreeId, {
-          headCommitSha,
-          mergedIntoCommitSha: mergedCommitSha,
-          conflictedFiles: [],
-          status: 'merged',
-        });
-
-        const reacceptanceArtifacts = requireReacceptance(
-          this.store,
-          updatedWt,
-          mergedCommitSha!,
-          verified.agentId,
-          input.postMergeChecksPassed ?? null,
-          { targetBranch: originalBranch },
-        );
-        this.store.updateWorktreeOperationIntent(mergeIntentId, {
-          phase: 'completed',
-          targetVersion: mergedCommitSha,
-          outcomeNote: null,
-        });
-        releaseBothLocksInTx();
-        this.store.appendEvent('worktree.merged', {
-          ...fields(updatedWt, 'worktreeId', 'projectId', 'taskId', 'branchName'),
-          headCommitSha,
-          mergedCommitSha,
-          intentId: mergeIntentId,
-          writeGeneration: rootLock.writeGeneration,
-          reacceptanceArtifactIds: reacceptanceArtifacts.map((a) => a.artifactId),
-        });
-        if (reacceptanceArtifacts.length > 0) {
-          this.store.appendEvent('worktree.reacceptance_required', {
-            worktreeId: updatedWt.worktreeId,
-            projectId: updatedWt.projectId,
-            mergedCommitSha,
-            artifacts: reacceptanceArtifacts.map((a) => fields(a, 'artifactId', 'taskId', 'versionRef')),
-          });
-        }
-
-        const receipt: MergeReceipt = {
-          merged: true,
-          worktree: updatedWt,
-          mergedCommitSha,
-          conflictedFiles: [],
-          reacceptanceArtifacts,
-        };
-        this.store.recordIdempotentCommand({
-          actorKey,
-          commandId,
-          commandType: 'worktree.merge',
-          payloadHash,
-          response: receipt,
-        });
-        return receipt;
+        return this.settleMerge(currentIntent(), mergedCommitSha!, headCommitSha!).receipt;
       });
       return { replayed: false, ...finalReceipt };
     } catch (settleError) {

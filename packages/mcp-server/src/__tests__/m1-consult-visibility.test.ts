@@ -103,7 +103,6 @@ describe('M1 MCP Fault Regressions: Consult Minimal Visibility & CE2 Boundary En
       const wave = orch.store.createWave({
         waveId: 'wave-consult-vis',
         goal: 'Test consult visibility',
-        budget: orch.config.runtime.waveBudget,
       });
 
       // Create unrelated sensitive project tasks in the same project p1!
@@ -201,7 +200,6 @@ describe('M1 MCP Fault Regressions: Consult Minimal Visibility & CE2 Boundary En
       const wave = orch.store.createWave({
         waveId: 'wave-mcp-ce2',
         goal: 'CE2 MCP boundary',
-        budget: orch.config.runtime.waveBudget,
       });
 
       const auth = new AgentTokenAuthority('m1-mcp-ce2-secret');

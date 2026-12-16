@@ -1,8 +1,8 @@
 import { conflict } from '../support.js';
-import { spawn } from 'node:child_process';
+import { installDependencies, type InstallLifecycleHooks, InstallCleanExitError, runCheck } from '../runtime/checks.js';
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import type { Artifact } from '@agora/protocol';
 import type { AutomaticTree } from './automatic-tree.js';
 export type { AutomaticTree } from './automatic-tree.js';
@@ -16,6 +16,7 @@ import type { MemberRuntime } from '../org/runtime.js';
 import type { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 
 interface TreeRuntime extends Pick<MemberRuntime, 'config' | 'store'> {
+  readonly waitGroupEngine: { onTargetTaskSucceeded(taskId: string): unknown };
   readonly policyGate: Pick<MemberRuntime['policyGate'], 'projectCoordinator'>;
   readonly worktreeManager: Pick<WorktreeManager,
     'assertWorktreeBranch' | 'createWorktree' | 'mergeWorktree' | 'cleanupWorktree' | 'dirtyPaths' |
@@ -26,164 +27,15 @@ interface TreeRuntime extends Pick<MemberRuntime, 'config' | 'store'> {
 import type { StoredTask, StoredWave } from '../store/state-store.js';
 import { AgoraCoreError } from '../errors.js';
 import {
-  runGit, probeGit, readGitBranchState, hasGitInProgressOperation, listDependencyLockfiles, writePrepareDepsReceipt, isProcessAlive,
+  runGit, probeGit, readGitBranchState, hasGitInProgressOperation, writePrepareDepsReceipt, isProcessAlive,
 } from './git.js';
 import {
-  collectObligationRequiredShas,
-  getMergeReacceptanceObligations,
-  markMergeReacceptanceRejected,
-  setRejectedMergeReacceptanceObligation,
+  reconcileMergeReacceptanceOnAcceptance,
 } from './reacceptance.js';
 
 function head(dir: string) { return runGit(dir, ['rev-parse', 'HEAD']); }
 function branch(dir: string) { return runGit(dir, ['symbolic-ref', '--quiet', 'HEAD']); }
 function dirty(dir: string) { return !!runGit(dir, ['status', '--porcelain', '--untracked-files=normal']); }
-
-class InstallInterruptedError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'InstallInterruptedError';
-  }
-}
-
-class InstallCleanExitError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'InstallCleanExitError';
-  }
-}
-
-interface InstallLifecycleHooks {
-  readonly onBeforeSpawn?: () => void;
-  readonly onPidSpawned?: (pid: number) => void;
-  readonly onChildExited?: () => void;
-}
-
-const MAX_INSTALL_STDERR_CHARS = 4096;
-
-export async function installDependencies(
-  root: string,
-  signal?: AbortSignal,
-  hooks?: InstallLifecycleHooks,
-  env = process.env,
-) {
-  const locks = listDependencyLockfiles(root);
-  for (const file of locks) {
-    const cwd = dirname(join(root, file));
-    try {
-      statSync(join(cwd, 'package.json'));
-    } catch (statErr) {
-      const code = (statErr as NodeJS.ErrnoException | null)?.code;
-      if (code === 'ENOENT') continue;
-      throw statErr;
-    }
-    if (signal?.aborted) {
-      throw new InstallInterruptedError(file + ' 依赖准备已中断');
-    }
-    // Persist `processStopped=false` strictly BEFORE spawning each child process.
-    try {
-      hooks?.onBeforeSpawn?.();
-    } catch (preSpawnErr) {
-      throw new InstallInterruptedError(
-        `${file} 依赖准备启动前持久化状态失败：${preSpawnErr instanceof Error ? preSpawnErr.message : String(preSpawnErr)}`,
-      );
-    }
-    const pnpm = file === 'pnpm-lock.yaml';
-    const command = pnpm ? 'pnpm' : 'npm';
-    const args = pnpm ? ['install', '--frozen-lockfile', '--ignore-scripts', '--ignore-pnpmfile']
-      : ['ci', '--ignore-scripts', '--no-audit', '--no-fund'];
-    await new Promise<void>((resolveInstall, rejectInstall) => {
-      if (signal?.aborted) {
-        rejectInstall(new InstallInterruptedError(file + ' 依赖准备已中断'));
-        return;
-      }
-      const child = spawn(command, args, {
-        cwd,
-        stdio: ['ignore', 'ignore', 'pipe'],
-        env: { ...env, CI: 'true', GIT_TERMINAL_PROMPT: '0' },
-      });
-      // Explicitly drain stderr with a bounded diagnostic tail so large warnings never fill the OS pipe buffer and deadlock.
-      let stderrTail = '';
-      child.stderr?.on('data', (chunk: Buffer | string) => {
-        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-        if (stderrTail.length < MAX_INSTALL_STDERR_CHARS) {
-          stderrTail += text.slice(0, MAX_INSTALL_STDERR_CHARS - stderrTail.length);
-        }
-      });
-      child.stderr?.resume();
-
-      let settled = false;
-      const done = (err?: Error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-        child.stderr?.destroy();
-        if (err) rejectInstall(err);
-        else resolveInstall();
-      };
-      const onAbort = () => {
-        try { child.kill('SIGTERM'); } catch { /* ignore */ }
-        done(new InstallInterruptedError(file + ' 依赖准备已中断'));
-      };
-      signal?.addEventListener('abort', onAbort, { once: true });
-      const timer = setTimeout(() => {
-        try { child.kill('SIGTERM'); } catch { /* ignore */ }
-        done(new InstallInterruptedError(file + ' 依赖准备超时中断，请检查本机包管理器、网络和锁文件后核对恢复'));
-      }, 180_000);
-      timer.unref();
-
-      // Register spawned PID strictly without swallowing persistence failures; terminate child & enter unknown protection if registration fails.
-      if (typeof child.pid === 'number' && child.pid > 0) {
-        try {
-          hooks?.onPidSpawned?.(child.pid);
-        } catch (pidErr) {
-          try { child.kill('SIGTERM'); } catch { /* ignore */ }
-          done(
-            new InstallInterruptedError(
-              `${file} 依赖准备登记子进程 PID 失败：${pidErr instanceof Error ? pidErr.message : String(pidErr)}`,
-            ),
-          );
-          return;
-        }
-      }
-
-      child.once('error', () => {
-        if (settled) return;
-        try {
-          hooks?.onChildExited?.();
-        } catch (exitPersistErr) {
-          done(
-            new InstallInterruptedError(
-              `${file} 依赖准备子进程退出状态落盘失败：${exitPersistErr instanceof Error ? exitPersistErr.message : String(exitPersistErr)}`,
-            ),
-          );
-          return;
-        }
-        done(new InstallCleanExitError(file + ' 依赖准备失败，请检查本机包管理器、网络和锁文件后恢复任务'));
-      });
-      child.once('exit', (code, exitSignal) => {
-        if (settled) return;
-        try {
-          hooks?.onChildExited?.();
-        } catch (exitPersistErr) {
-          done(
-            new InstallInterruptedError(
-              `${file} 依赖准备子进程退出状态落盘失败：${exitPersistErr instanceof Error ? exitPersistErr.message : String(exitPersistErr)}`,
-            ),
-          );
-          return;
-        }
-        if (code === 0 && !exitSignal) done();
-        else if (exitSignal) done(new InstallInterruptedError(file + ' 依赖准备被信号中断 (' + exitSignal + ')'));
-        else {
-          const detail = stderrTail.trim() ? `（${stderrTail.trim().slice(0, 200)}）` : '';
-          done(new InstallCleanExitError(file + ' 依赖准备失败，请检查本机包管理器、网络和锁文件后恢复任务' + detail));
-        }
-      });
-    });
-  }
-}
 
 function checks(root: string) {
   const file = join(root, 'package.json');
@@ -214,15 +66,29 @@ export class ParallelWorktrees {
     return wt;
   }
 
+  private *integrationGroup(leader: StoredTask, tree: AutomaticTree) {
+    const root = this.store.getWorktreeRecord(tree.id)?.repoRoot;
+    for (const task of this.store.listTasks({waveId: leader.waveId})) {
+      if (task.delivery !== 'auto' || (task.taskId !== leader.taskId && task.status !== 'ready') ||
+          this.store.getProject(task.projectId)?.status !== 'active') continue;
+      const data = this.state(task.taskId);
+      if (data?.verify === tree.verify && data?.branch === tree.branch && root &&
+          this.store.getWorktreeRecord(data.id)?.repoRoot === root) yield {task, data};
+    }
+  }
+
   private block(task: StoredTask, data: AutomaticTree, error: unknown) {
     const issue = error instanceof AgoraCoreError ? error.code + ' · ' + error.message :
       error instanceof Error && !('cmd' in error) ? error.message : 'Git 状态已改变，请检查分支和工作副本';
     this.store.transaction(() => {
-      const live = this.store.getTask(task.taskId);
-      if (!live || !['pending', 'ready'].includes(live.status)) return;
-      this.save(task.taskId, { ...data, issue });
-      this.store.updateTask(task.taskId, { status: 'paused', prePauseStatus: live.status, pausedAt: Date.now() });
-      this.store.appendEvent('worktree.blocked', { taskId: task.taskId, agentId: task.assignee, worktreeId: data.id, issue });
+      const group = task.delivery === 'auto' && data.verify ? this.integrationGroup(task, data) : [{task, data}];
+      for (const entry of group) {
+        const live = this.store.getTask(entry.task.taskId);
+        if (!live || !['pending', 'ready'].includes(live.status)) continue;
+        this.save(live.taskId, { ...entry.data, issue });
+        this.store.updateTask(live.taskId, {status:'paused', prePauseStatus:live.status, pausedAt:Date.now()});
+        this.store.appendEvent('worktree.blocked', {taskId:live.taskId, agentId:live.assignee, worktreeId:entry.data.id, issue});
+      }
     });
   }
 
@@ -262,10 +128,10 @@ export class ParallelWorktrees {
   }
 
   private allocate(wave: StoredWave, tasks: StoredTask[]) {
-    if (Math.min(wave.budget.maxParallelBranches, this.org.config.runtime.concurrency.worker) < 2) return;
+    if (this.org.config.runtime.concurrency.worker < 2) return;
     const groups = new Map<string, StoredTask[]>();
     for (const task of tasks) {
-      if (task.status !== 'ready' || this.org.isReadOnlyTask(task) || this.state(task.taskId) || this.store.getSetting('compare:' + task.taskId) ||
+      if (task.status !== 'ready' || this.org.isReadOnlyTask(task) || this.state(task.taskId) ||
           this.store.listAttempts(task.taskId).length) continue;
       const project = this.store.getProject(task.projectId);
       const member = this.store.getPrincipal(task.assignee);
@@ -688,8 +554,57 @@ export class ParallelWorktrees {
         this.block(task, data, e);
       }
     }
-    const ready = this.store.listTasks({ waveId: wave.waveId }).filter(t => t.status === 'ready' && this.state(t.taskId));
-    const batch = Math.min(wave.budget.maxParallelBranches, this.org.config.runtime.concurrency.worker);
+    // All merges for this tick have settled. Only one checkout needs a model to
+    // verify an identical integration, and only if there is no trusted host check.
+    const ready: StoredTask[] = [];
+    const verifying = new Set<string>();
+    for (const task of this.store.listTasks({ waveId: wave.waveId, status: 'ready' })) {
+      const data = this.state(task.taskId);
+      if (!data || this.store.getTask(task.taskId)?.status !== 'ready') continue;
+      if (task.delivery === 'auto' && data.verify) {
+        const root = this.store.getWorktreeRecord(data.id)?.repoRoot;
+        if (!root || this.store.getProject(task.projectId)?.status !== 'active') continue;
+        const key = JSON.stringify([root, data.branch, data.verify]);
+        if (verifying.has(key)) continue;
+        verifying.add(key);
+        const scripts = this.store.getSetting<Record<string,string>>('local.checks');
+        const name = scripts?.verify ? 'verify' : scripts?.test ? 'test' : undefined;
+        if (name && root === this.store.getSetting('root')) {
+          try {
+            if (branch(root) !== data.branch || head(root) !== data.verify || dirty(root))
+              throw new Error('目标分支或合并版本已改变');
+            const result = await runCheck(this.store, root, task.waveId, name, signal ?? new AbortController().signal, false, true);
+            if (signal?.aborted || this.store.getWave(task.waveId)?.cancelledByUser) return false;
+            if (result.version !== data.verify) throw new Error('合并版本已改变');
+            if (result.ok) {
+              this.finishIntegration(task, data, name + ' ✓ · ' + data.verify);
+              continue;
+            }
+            // Repair in one checkout on top of the combined commit. A model reply
+            // cannot override a failed registered check on that same version.
+            await this.prepare(task, data, signal);
+            const live = this.store.getTask(task.taskId);
+            if (signal?.aborted || live?.status !== 'ready' || live.revision !== task.revision ||
+                this.state(task.taskId)?.verify !== data.verify) continue;
+            this.store.transaction(() => {
+              this.save(task.taskId, {...data, prepared:data.verify, verify:undefined});
+              this.store.setSetting('revisionFeedback:' + task.taskId, {
+                version:data.verify, note:name + ' 失败，请修复并提交新版本。\n' + result.output,
+              });
+              this.store.appendEvent('task.checked', {taskId:task.taskId, waveId:wave.waveId, name,
+                passed:false, version:data.verify});
+            });
+          } catch (e) {
+            if (signal?.aborted) return false;
+            if (e instanceof WorktreeSimulatedCrashError) throw e;
+            this.block(task, this.state(task.taskId) ?? data, e);
+            continue;
+          }
+        }
+      }
+      ready.push(task);
+    }
+    const batch = this.org.config.runtime.concurrency.worker;
     for (let i = 0; i < ready.length; i += batch) {
       await Promise.all(ready.slice(i, i + batch).map(async task => {
         const data = this.state(task.taskId)!;
@@ -704,13 +619,63 @@ export class ParallelWorktrees {
     return waiting;
   }
 
+  // An automatic delivery is never signed as an independent review. Keep its
+  // dependencies closed until the merged version has passed verification.
+  deliver(task: StoredTask, data: AutomaticTree, artifact: Artifact) {
+    const failed = this.store.getSetting<{version:string}>('revisionFeedback:' + task.taskId);
+    if (artifact.checksPassed === false || (!data.verify && failed?.version === artifact.versionRef)) return 'failed';
+    if (data.verify) {
+      this.checkedHead(task, data, artifact.versionRef);
+      if (artifact.versionRef !== data.verify || artifact.checksPassed !== true || !artifact.evidence) return 'failed';
+      this.finishIntegration(task, data, artifact.evidence, artifact);
+      return 'integrating';
+    }
+    const integrate = this.review(task, artifact);
+    this.store.markArtifactDelivered(artifact.artifactId);
+    this.store.updateTask(task.taskId, {status: integrate ? 'pending' : 'succeeded'});
+    return integrate ? 'integrating' : 'delivered';
+  }
+
+  private finishIntegration(leader: StoredTask, tree: AutomaticTree, evidence: string, proof?: Artifact) {
+    const {store} = this;
+    const versionRef = tree.verify!;
+    const root = this.checkout(leader, tree).repoRoot;
+    store.transaction(() => {
+      const live = store.getTask(leader.taskId);
+      if (!live || live.revision !== leader.revision || live.status !== leader.status ||
+          store.getWave(leader.waveId)?.cancelledByUser || this.state(leader.taskId)?.verify !== versionRef ||
+          branch(root) !== tree.branch || head(root) !== versionRef || dirty(root))
+        conflict('STALE_MERGE', '目标分支、任务或合并版本已改变，无法复用验证结果');
+      const completed: string[] = [];
+      for (const {task, data} of this.integrationGroup(leader, tree)) {
+        this.checkout(task, data);
+        let receipt = task.taskId === leader.taskId ? proof : undefined;
+        if (!receipt) {
+          const {attemptId} = store.createAttempt({taskId:task.taskId, taskRevision:task.revision,
+            executorAgentId:leader.assignee, turnId:'merge-check-' + randomUUID(), retryReason:'integration'});
+          store.updateAttemptStatus(attemptId, 'succeeded');
+          receipt = store.createArtifact({taskId:task.taskId, attemptId, kind:'git_commit', versionRef, checksPassed:true, evidence});
+        }
+        reconcileMergeReacceptanceOnAcceptance(store, task, receipt);
+        store.markArtifactDelivered(receipt.artifactId);
+        this.save(task.taskId, {...data, verify:undefined, issue:undefined});
+        store.setSetting('revisionFeedback:' + task.taskId, undefined);
+        store.updateTask(task.taskId, {status:'succeeded'});
+        completed.push(task.taskId);
+      }
+      if (!completed.includes(leader.taskId)) conflict('STALE_MERGE', '验证任务已失效');
+      for (const id of completed) this.org.waitGroupEngine.onTargetTaskSucceeded(id);
+    });
+  }
+
   instructions(task: StoredTask) {
     const data = this.state(task.taskId);
     if (!data) return '';
-    if (!data.verify) return ' | 当前在独立 Git 工作副本。只在当前副本修改并测试。用 agora_commit 提交明确的文件，以完整 HEAD 提交号作为 versionRef，证据列出跨模块改动。调度器负责合并。';
+    if (!data.verify) return ' | 只在独立副本内修改并测试，用 agora_commit 提交明确的文件。调度器负责合并。' +
+      (task.delivery === 'auto' ? '最终回复说明改动和验证即可。' : '用完整 HEAD 提交号作为 versionRef。');
     return ' | [VERIFY_MERGE] 本轮只验证合并版本 ' + data.verify +
       '，不得修改或提交源码。重新执行集成检查 ' + (checks(task.targetDir!).join('、') || '（按项目实际构建与测试入口）') +
-      '。用 git_commit 提交验收证据，versionRef 必须为该版本号，checksPassed 按实际结果填写，evidence 列出命令和结果。失败时交由验收人退回修复。';
+      '。用 git_commit 提交验收证据，versionRef 必须为该版本号，checksPassed 按实际结果填写，evidence 列出命令和结果。失败时写清需要修复的问题。';
   }
 
   private checkedHead(task: StoredTask, data: AutomaticTree, ref: string) {
@@ -759,30 +724,6 @@ export class ParallelWorktrees {
     const data = this.state(task.taskId);
     if (!data) return false;
     if (artifact.verdict === 'rejected') {
-      if (data.verify) {
-        const verifyLower = data.verify.trim().toLowerCase();
-        const existingObs = getMergeReacceptanceObligations(this.store, task.taskId);
-        const alreadyTracked = existingObs.some((ob) =>
-          collectObligationRequiredShas(ob).some((sha) => sha.trim().toLowerCase() === verifyLower),
-        );
-        if (alreadyTracked) {
-          markMergeReacceptanceRejected(this.store, task.taskId, artifact.artifactId);
-        } else {
-          const wt = this.store.getWorktreeRecord(data.id);
-          if (wt) {
-            setRejectedMergeReacceptanceObligation(this.store, task.taskId, {
-              worktreeId: wt.worktreeId,
-              repoRoot: wt.repoRoot,
-              targetBranch: data.branch,
-              mergedCommitSha: data.verify,
-              attemptId: artifact.attemptId,
-              artifactId: artifact.artifactId,
-              taskRevision: task.revision,
-              forbiddenVersionRefs: [wt.baseCommitSha],
-            });
-          }
-        }
-      }
       this.save(task.taskId, { ...data, verify: undefined, approved: undefined });
       return false;
     }

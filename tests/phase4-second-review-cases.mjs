@@ -78,7 +78,7 @@ async function setup(t, { onTurn = async () => {}, withGit = false, commons, box
   const pm = org.createProject(chief, 'create', { projectId: 'p', name: 'P', rootDir: root, engineKind }).pmPrincipal;
   const w = org.createWorker(pm, 'w', { agentId: 'p/w', engineKind }).worker;
   const w2 = org.createWorker(pm, 'w2', { agentId: 'p/w2', engineKind }).worker;
-  store.createWave({ waveId: 'wave', goal: 'review', budget: config.runtime.waveBudget });
+  store.createWave({ waveId: 'wave', goal: 'review' });
   const task = (taskId, assignee = w.agentId) => store.createTask({
     taskId, waveId: 'wave', projectId: 'p', assignee, acceptor: pm.agentId, title: taskId, acceptanceCriteria: 'ok',
   });

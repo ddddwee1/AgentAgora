@@ -69,16 +69,11 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
   function createOrchestrator(
     clock: ManualClock,
     mockAdapter: ScriptedMockAdapter,
-    overrides?: { workerLimit?: number; maxDurationMin?: number; maxTotalTurns?: number },
+    overrides?: { workerLimit?: number },
   ) {
     const config = parseAgoraConfig({
       runtime: {
         concurrency: { chief: 1, pm: 2, worker: overrides?.workerLimit ?? 1 },
-        waveBudget: {
-          maxTotalTurns: overrides?.maxTotalTurns ?? 40,
-          maxDurationMin: overrides?.maxDurationMin ?? 30,
-          maxParallelBranches: 4,
-        },
       },
     });
     const orch = new AgoraOrchestrator({
@@ -182,7 +177,6 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
     const wave = env1.orch.store.createWave({
       waveId: 'wave-req01',
       goal: 'Integrate /v2/auth between p1 and p2',
-      budget: env1.orch.config.runtime.waveBudget,
     });
     const t1 = env1.orch.store.createTask({
       taskId: 'task-t1',
@@ -200,7 +194,7 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
     expect(env1.orch.store.getTask('task-t1')?.status).toBe('waiting_dependency');
     expect(env1.orch.scheduler.getStatusSnapshot(env1.orch.store).worker.active).toBe(0);
     expect(env1.orch.lockManager.inspect(projADir)).toBeNull();
-    expect(env1.orch.budgetTracker.getActiveBranchCount(wave.waveId)).toBe(0);
+    expect(env1.orch.waveTracker.getActiveBranchCount(wave.waveId)).toBe(0);
 
     const internalDep = env1.orch.store.listDependencies({ requesterTaskId: 'task-t1' })[0]!;
 
@@ -365,7 +359,7 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
     expect(env2.orch.store.getArtifact(artV1.artifact.artifactId)?.verdict).toBe('rejected');
     expect(env2.orch.store.getArtifact(artV2.artifact.artifactId)?.verdict).toBe('accepted');
 
-    const summary = env2.orch.budgetTracker.evaluateWaveSummary(wave.waveId);
+    const summary = env2.orch.waveTracker.evaluateWaveSummary(wave.waveId);
     expect(summary.status).toBe('succeeded');
     expect(summary.exitCode).toBe(HEADLESS_EXIT_CODES.SUCCEEDED);
 
@@ -393,7 +387,6 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
     const wave0 = env0.orch.store.createWave({
       waveId: 'wave-crash',
       goal: 'Crash recovery test',
-      budget: env0.orch.config.runtime.waveBudget,
     });
     const task0 = env0.orch.store.createTask({
       taskId: 'task-c1',
@@ -517,7 +510,7 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
       acceptanceCriteria: 'ok',
       status: 'failed',
     });
-    const summaryWithReconcile = env3.orch.budgetTracker.evaluateWaveSummary(wave.waveId);
+    const summaryWithReconcile = env3.orch.waveTracker.evaluateWaveSummary(wave.waveId);
     expect(summaryWithReconcile.exitCode).toBe(HEADLESS_EXIT_CODES.AWAITING_HUMAN);
     expect(summaryWithReconcile.reason).toBe('needs_reconciliation');
 
@@ -583,30 +576,29 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
   it('enforces Rule D union active-interval duration, optional-task non-premature completion, partial_success(3), and cancelled(130)', async () => {
     const clock = new ManualClock(1_700_000_000_000);
     const mock = new ScriptedMockAdapter({ onTurn: async () => {} });
-    const { orch } = createOrchestrator(clock, mock, { maxDurationMin: 2 });
+    const { orch } = createOrchestrator(clock, mock);
     orch.boot();
 
     const wave = orch.store.createWave({
       waveId: 'wave-rule-d',
       goal: 'Rule D budget & summary',
-      budget: { maxTotalTurns: 20, maxDurationMs: 120_000, maxParallelBranches: 4 },
     });
 
     // Union active-interval timing: 4 parallel branches running simultaneously for 60s = 60,000ms (NOT 240,000ms!)
-    orch.budgetTracker.onWorkerBranchStarted(wave.waveId);
-    orch.budgetTracker.onWorkerBranchStarted(wave.waveId);
-    orch.budgetTracker.onWorkerBranchStarted(wave.waveId);
-    orch.budgetTracker.onWorkerBranchStarted(wave.waveId);
+    orch.waveTracker.onWorkerBranchStarted(wave.waveId);
+    orch.waveTracker.onWorkerBranchStarted(wave.waveId);
+    orch.waveTracker.onWorkerBranchStarted(wave.waveId);
+    orch.waveTracker.onWorkerBranchStarted(wave.waveId);
     clock.advance(60_000);
-    orch.budgetTracker.onWorkerBranchEnded(wave.waveId);
-    orch.budgetTracker.onWorkerBranchEnded(wave.waveId);
-    orch.budgetTracker.onWorkerBranchEnded(wave.waveId);
-    orch.budgetTracker.onWorkerBranchEnded(wave.waveId);
-    expect(orch.budgetTracker.getEffectiveActiveDurationMs(wave.waveId)).toBe(60_000);
+    orch.waveTracker.onWorkerBranchEnded(wave.waveId);
+    orch.waveTracker.onWorkerBranchEnded(wave.waveId);
+    orch.waveTracker.onWorkerBranchEnded(wave.waveId);
+    orch.waveTracker.onWorkerBranchEnded(wave.waveId);
+    expect(orch.waveTracker.getEffectiveActiveDurationMs(wave.waveId)).toBe(60_000);
 
     // All branches idle for 10 minutes -> clock paused, duration stays 60,000ms!
     clock.advance(600_000);
-    expect(orch.budgetTracker.getEffectiveActiveDurationMs(wave.waveId)).toBe(60_000);
+    expect(orch.waveTracker.getEffectiveActiveDurationMs(wave.waveId)).toBe(60_000);
 
     // Required succeeded + optional STILL running -> Wave MUST stay `running` (not premature partial_success!)
     const reqTask = orch.store.createTask({
@@ -644,15 +636,15 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
     });
     expect(reqTask.required).toBe(true);
     expect(supTask.status).toBe('superseded_by_quorum');
-    expect(orch.budgetTracker.evaluateWaveSummary(wave.waveId).status).toBe('running');
+    expect(orch.waveTracker.evaluateWaveSummary(wave.waveId).status).toBe('running');
 
     // Optional task succeeds -> superseded_by_quorum does NOT degrade succeeded (exit code 0)
     orch.store.updateTask(optTask.taskId, { status: 'succeeded' });
-    expect(orch.budgetTracker.evaluateWaveSummary(wave.waveId).exitCode).toBe(HEADLESS_EXIT_CODES.SUCCEEDED);
+    expect(orch.waveTracker.evaluateWaveSummary(wave.waveId).exitCode).toBe(HEADLESS_EXIT_CODES.SUCCEEDED);
 
-    // Optional task budget_exhausted -> Wave partial_success (exit code 3)
-    orch.store.updateTask(optTask.taskId, { status: 'budget_exhausted' });
-    const partial = orch.budgetTracker.evaluateWaveSummary(wave.waveId);
+    // Optional task failed -> Wave partial_success (exit code 3)
+    orch.store.updateTask(optTask.taskId, { status: 'failed' });
+    const partial = orch.waveTracker.evaluateWaveSummary(wave.waveId);
     expect(partial.status).toBe('partial_success');
     expect(partial.exitCode).toBe(HEADLESS_EXIT_CODES.PARTIAL_SUCCESS);
 
@@ -660,7 +652,6 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
     const wave2 = orch.store.createWave({
       waveId: 'wave-cancel',
       goal: 'Cancel test',
-      budget: { maxTotalTurns: 10, maxDurationMs: 60_000, maxParallelBranches: 4 },
     });
     orch.store.createTask({
       taskId: 't-c',

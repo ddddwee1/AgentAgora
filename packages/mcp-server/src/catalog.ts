@@ -20,28 +20,28 @@ function tool(name: string, description: string, required: string[] = [], fields
 }
 
 // Keep narrow sessions discoverable without advertising actions they cannot use.
-export function workerHandoff(profile: 'consult' | 'peer' | 'task' | 'formal'): McpToolDescriptor {
+export function handoff(profile: 'peer' | 'task' | 'formal', role: AgentRole): McpToolDescriptor {
   const submit = {
     taskId: 'string', attemptId: 'string', kind: 'string', versionRef: 'string',
     evidence: { type: 'string', maxLength: 8000 }, checksPassed: 'boolean',
   };
   const review = { artifactId: 'string', verdict: choices('accepted', 'rejected'), note: 'string' };
   if (profile === 'peer') return tool('agora_handoff', 'Decide only the assigned version. Explain blockers in note.',
-    ['action', 'artifactId', 'verdict'], { action: choices('review_artifact'), commandId: 'string', ...review }, ['worker']);
+    ['action', 'artifactId', 'verdict'], { action: choices('review_artifact'), commandId: 'string', ...review }, [role]);
   if (profile === 'formal') return tool('agora_handoff', 'Submit an independent report with a verdict on the reviewed version.',
     ['action', 'versionRef', 'verdict', 'evidence'], { action: choices('submit_artifact'), commandId: 'string', ...submit,
-      verdict: choices('accepted', 'rejected') }, ['worker']);
+      verdict: choices('accepted', 'rejected') }, [role]);
   return tool('agora_handoff', 'Submit your fixed version with concise evidence. Current task and attempt are inferred.',
-    ['action', 'versionRef'], { action: choices('submit_artifact'), commandId: 'string', ...submit }, ['worker']);
+    ['action', 'versionRef'], { action: choices('submit_artifact'), commandId: 'string', ...submit }, [role]);
 }
 
 export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
   tool('agora_check', 'Run an authorized local project check. Reuses successful clean revisions within this goal.',
     ['name'], { name: choices('verify','typecheck','build','test'), fresh: 'boolean' }),
-  tool('agora_collaborate', 'In this project: message leaves a note; spawn adds helpers. ask/review read only, delegate or review with fix:true can edit. wait:false continues work; otherwise end the turn. wait by taskIds later. share reads itemId or applies a field patch at revision (0 creates). Reference itemId instead of copying text.',
+  tool('agora_collaborate', '同项目留言 message、增员 spawn、只读 ask/review、可写 delegate 或 review+fix。指定 reviewerWorkerId 独立验收。默认等待并结束本轮，wait:false 可稍后用 taskIds 等待。share 按 itemId 读取或提交 revision 和 patch，初始版本 0。',
     ['action'], { action: choices('message','ask','review','delegate','spawn','share','wait'), agent: 'string', agents: strings(),
       text: 'string', workerModels: 'object', commandId: 'string', wait:'boolean', taskIds:strings(), scopeDir:'string',
-      fix:'boolean', itemId:'string', revision:'integer', patch:'object' }),
+      fix:'boolean', reviewerWorkerId:'string', itemId:'string', revision:'integer', patch:'object' }),
   tool('agora_roster',
     'List active agents visible to your role and project scope.'),
   tool('agora_context',
@@ -65,9 +65,9 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       scopeId: 'string', toAgentId: 'string', body: 'string',
     }),
   tool('agora_handoff',
-    'Delegate to a project member or consult an independent reviewer. Use reviewerWorkerId for independent acceptance, launch_preset review for a separate report.',
+    'Assign project work or request a read-only consultation. Use reviewerWorkerId for independent acceptance.',
     ['action'], {
-      itemId: 'string', action: choices('consult', 'delegate', 'submit_artifact', 'review_artifact', 'launch_preset'),
+      itemId: 'string', action: choices('consult', 'delegate', 'submit_artifact', 'review_artifact'),
       commandId: 'string', waveId: 'string', projectId: 'string', title: 'string', assignee: 'string',
       acceptor: 'string', review: choices('auto','required'),
       workerModels: {
@@ -87,9 +87,7 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
         description: 'Shareable report text or verification details for the designated reviewer. Do not include private logs.'
       },
       checksPassed: 'boolean', artifactId: 'string', verdict: choices('accepted', 'rejected'),
-      note: 'string', presetKind: choices('compare', 'peer', 'review', 'plan-exec'), goal: 'string',
-      workerIds: strings(), quorumMode: choices('all', 'any', 'count'), quorumThreshold: 'integer', useWorktrees: 'boolean', authorWorkerId: 'string', reviewerWorkerId: 'string',
-      plannerAgentId: 'string', executorWorkerId: 'string', requireHumanPlanApproval: 'boolean',
+      note: 'string', reviewerWorkerId: 'string',
     }),
   tool('agora_dependency',
     'Manage internal/cross-project dependencies with strict offered vs adopted separation. Actions: request (Worker or executing PM registers a dependency, use targetTaskId for delegated work, taskId/originTurnId auto-bound), request_external (PM derives sanitized EXT request to another project PM), offer (downstream PM offers published contract revision), reject_offer (upstream PM rejects offered revision), adopt (upstream PM validates & adopts contract revision into project board), resolve_internal (resolve internal dependency), list.',
@@ -116,13 +114,13 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       files: { type: 'array', minItems: 1, items: { type: 'string' } }, message: 'string', commandId: 'string',
     }),
   tool('agora_configure',
-    'Chief only in direct user conversation. Inspect workspace directories and wave budget, then preview or apply a team/budget YAML patch. Creates project PMs and their Workers and syncs agora.config.yaml. No wave.',
+    'Inspect, preview or apply team settings for this workspace.',
     ['action'], {
       action: choices('inspect', 'preview', 'apply', 'promote'), agentId: 'string',
       persistRuntimeModel: 'boolean', pinRuntimeModel: 'boolean',
       yaml: {
         type: 'string',
-        description: 'YAML or JSON object with projects, chief, and/or runtime.waveBudget. Follow the format from inspect.'
+        description: 'Project or Chief configuration in YAML or JSON. Inspect first.'
       },
       commandId: 'string',
     }, ['chief']),
@@ -179,45 +177,31 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
 ];
 
 // Keep infrequent operations discoverable without sending their entire schemas on every turn.
-export function sessionCatalog(role: AgentRole, profile: 'normal' | 'idle' | 'review' | 'readonly' | 'formal' | 'task', checks = false) {
+export function sessionCatalog(role: AgentRole, profile: 'normal' | 'idle' | 'review' | 'readonly' | 'formal' | 'task',
+  checks = false, fixed = false) {
   const tools = ROLE_TOOL_CATALOG.filter(t => t.allowedRoles.includes(role));
-  const always = new Set(['agora_context', 'agora_handoff']);
-  if (checks && (profile === 'task' || profile === 'readonly')) always.add('agora_check');
-  if (profile === 'readonly' || profile === 'task') always.add('agora_collaborate');
-  if (profile !== 'review') {
-    if (role === 'chief') {
-      if (profile === 'task') always.add('agora_commit');
-      always.add('agora_configure');
-      always.add('agora_manage_project');
-    } else {
-      if (role === 'pm') always.add('agora_manage_worker');
-      if (role === 'worker' && profile === 'idle') always.add('agora_tool');
-      if (profile !== 'readonly' && profile !== 'formal') always.add('agora_commit');
-    }
+  const context = tools.find(t => t.name === 'agora_context')!;
+  if (profile === 'review') return [
+    tool('agora_context', 'Read the assigned evidence before deciding.', ['evidenceRef'], {evidenceRef:'string'}, [role]),
+    handoff('peer', role),
+  ];
+  if (profile === 'formal') return [context, handoff('formal', role)];
+
+  const executing = profile === 'task' || profile === 'readonly';
+  const visible = new Set(['agora_context']);
+  if (executing) {
+    visible.add('agora_collaborate');
+    if (checks) visible.add('agora_check');
+    if (profile === 'task') visible.add('agora_commit');
+  } else if (profile === 'normal') {
+    visible.add('agora_handoff');
+    if (role === 'chief') visible.add('agora_configure');
   }
-  const direct = tools.filter(t => always.has(t.name)).map(t => {
-    if (t.name !== 'agora_handoff') return t;
-    if (role === 'worker') return workerHandoff(profile === 'formal' ? 'formal' : 'task');
-    const fields = t.inputSchema.properties as Record<string, Property>;
-    const executing = profile === 'task' || profile === 'readonly';
-    const keep = profile === 'review' ? ['artifactId', 'verdict', 'note'] :
-      ['waveId', 'projectId', 'assignee', 'acceptor', 'title', 'acceptanceCriteria', 'targetDir', 'scopeDir', 'readOnly',
-        'reviewerWorkerId', 'requestedWorkerIds', 'workerModels', 'review', 'artifactId', 'verdict', 'note',
-        ...(role === 'chief' ? ['itemId'] : []),
-        ...(role !== 'chief' || executing ? ['kind', 'versionRef', 'evidence', 'checksPassed'] : [])];
-    const action = profile === 'review' ? choices('review_artifact') :
-      choices('delegate', 'review_artifact', ...(role === 'chief' ? ['consult'] : []),
-        ...(role !== 'chief' || executing ? ['submit_artifact'] : []));
-    return tool(t.name, profile === 'review' ? 'Decide the assigned version. Give a specific reason for rework.' :
-      'Delegate or review. Set reviewerWorkerId for direct peer review. Use agora_more for presets.',
-      ['action'], { action, commandId: 'string', ...Object.fromEntries(keep.map(k => [k, fields[k]!])) }, [role]);
-  });
-  if (profile === 'review') return direct.map(t => t.name === 'agora_context'
-    ? tool('agora_context', 'Read the assigned evidence and criteria before deciding.', ['evidenceRef'], {evidenceRef: 'string'}, [role])
-    : t);
-  const more = tools.filter(t => !always.has(t.name) || (role !== 'worker' && t.name === 'agora_handoff'))
-    .filter(t => !['agora_commit','agora_check'].includes(t.name)).map(t => t.name);
-  direct.push(tool('agora_more', 'Pass name to inspect an additional tool. Include arguments to execute it.',
-    ['name'], { name: choices(...more), arguments: 'object' }, [role]));
+  const direct = tools.filter(t => visible.has(t.name));
+  if (fixed) direct.push(handoff('task', role));
+  const extras = tools.filter(t => !visible.has(t.name) &&
+    !['agora_commit', 'agora_check', 'agora_collaborate', 'agora_handoff'].includes(t.name)).map(t => t.name);
+  direct.push(tool('agora_more', '传 name 查看工具，用 arguments 执行。', ['name'],
+    { name: choices(...extras), arguments: 'object' }, [role]));
   return direct;
 }

@@ -7,7 +7,7 @@ import { makeSimpleEnv, expectErrorCode } from './reliability-fixtures.js';
 describe('session recovery', () => {
     it('retires ephemeral workers online on reconciliation.completed', async () => {
       const env = makeSimpleEnv();
-      const wave1 = env.orch.store.createWave({ waveId: 'wv-rec-1', goal: 'online retire', budget: env.orch.config.runtime.waveBudget });
+      const wave1 = env.orch.store.createWave({ waveId: 'wv-rec-1', goal: 'online retire' });
       env.orch.ensureRequestedWorkers(wave1.waveId, env.p1Pm, ['p1/temp1']);
       const task1 = env.orch.store.createTask({
         taskId: 't-rec-1',
@@ -64,7 +64,7 @@ describe('session recovery', () => {
 
     it('[P1-4] cleans up lock, busy session, concurrency slot, task status, and inbox leases when prompt builder throws after claim', async () => {
       const env = makeSimpleEnv();
-      const wave = env.orch.store.createWave({ waveId: 'wv-p14', goal: 'prompt throw cleanup', budget: env.orch.config.runtime.waveBudget });
+      const wave = env.orch.store.createWave({ waveId: 'wv-p14', goal: 'prompt throw cleanup' });
       const targetDir = join(env.dir, 'p1');
       const task = env.orch.store.createTask({
         taskId: 't-p14', waveId: wave.waveId, projectId: 'p1', title: 'Prompt throw', assignee: 'p1/w1', acceptor: 'p1/pm',
@@ -106,7 +106,7 @@ describe('session recovery', () => {
       // (1) onWorkerBranchStarted DB write error -> full cleanup, immediate retry without restart succeeds & delivers inbox!
       {
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: 'wv-p14-branch', goal: 'branch start error', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: 'wv-p14-branch', goal: 'branch start error' });
         const task = env.orch.store.createTask({
           taskId: 't-p14-branch',
           waveId: wave.waveId,
@@ -152,7 +152,7 @@ describe('session recovery', () => {
         expect(env.orch.lockManager.inspect(join(env.dir, 'p1'))).toBeNull();
         expect(env.orch.isAgentBusy('p1/w1')).toBe(false);
         expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).worker.active).toBe(0);
-        expect(env.orch.budgetTracker.getActiveBranchCount(wave.waveId)).toBe(0);
+        expect(env.orch.waveTracker.getActiveBranchCount(wave.waveId)).toBe(0);
         expect(env.orch.store.getInboxDelivery(msg.message.messageId, 'p1/w1')?.status).toBe('queued');
 
         // Retry immediately WITHOUT restart!
@@ -166,7 +166,7 @@ describe('session recovery', () => {
       // (2) Dispatch with resumeIntentId when prompt(ctx) throws -> resumeIntent requeued & same ID retry gets full acceptedResults!
       {
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: 'wv-p14-res', goal: 'resume rollback', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: 'wv-p14-res', goal: 'resume rollback' });
         const parentTask = env.orch.store.createTask({
           taskId: 't-p14-parent',
           waveId: wave.waveId,
@@ -252,7 +252,7 @@ describe('session recovery', () => {
 
     it('[R2-NEW-P1] transitions turns to unknown on coordination stream exception so a late steer accepted receipt becomes unknown (not leaked leased/running)', async () => {
       const env = makeSimpleEnv();
-      const wave = env.orch.store.createWave({ waveId: 'wv-r2-p1', goal: 'late steer race', budget: env.orch.config.runtime.waveBudget });
+      const wave = env.orch.store.createWave({ waveId: 'wv-r2-p1', goal: 'late steer race' });
 
       let releaseStreamThrow!: () => void;
       const streamThrowGate = new Promise<void>((r) => { releaseStreamThrow = r; });
@@ -347,7 +347,7 @@ describe('session recovery', () => {
       // (1) pauseTask called while openSession is pending, then openSession throws transient error -> unpause restores ready & runWave delivers acceptedResults!
       {
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: 'wv-r5-p14-pause', goal: 'pause during openSession', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: 'wv-r5-p14-pause', goal: 'pause during openSession' });
         const child = env.orch.store.createTask({
           taskId: 't-r5-p14-child', waveId: wave.waveId, projectId: 'p1', title: 'Child', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
         });
@@ -413,7 +413,7 @@ describe('session recovery', () => {
       // (2) Single SQLITE_BUSY inside pre-dispatch rollback on updateExecutionIntent -> retries cleanly & releases slot (and persistent BUSY still releases slot!)
       {
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: 'wv-r5-p14-busy', goal: 'rollback SQLITE_BUSY', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: 'wv-r5-p14-busy', goal: 'rollback SQLITE_BUSY' });
         const task = env.orch.store.createTask({
           taskId: 't-r5-p14-busy', waveId: wave.waveId, projectId: 'p1', title: 'Rollback busy', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', targetDir: join(env.dir, 'p1'),
         });
@@ -479,7 +479,6 @@ describe('session recovery', () => {
         const wave = env.orch.store.createWave({
           waveId: 'wv-r5-p14-idle',
           goal: 'zero idle billing',
-          budget: { maxTotalTurns: 10, maxDurationMs: 1000, maxParallelBranches: 2 },
         });
         const t1 = env.orch.store.createTask({
           taskId: 't-r5-p14-idle-1', waveId: wave.waveId, projectId: 'p1', title: 'Short active turn', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
@@ -504,22 +503,20 @@ describe('session recovery', () => {
 
         const done1 = await env.orch.dispatchTaskAttempt(t1.taskId, { prompt: 'run 50ms' });
         expect(done1.terminalEvent.type).toBe('turn.completed');
-        expect(env.orch.budgetTracker.getActiveBranchCount(wave.waveId)).toBe(0);
+        expect(env.orch.waveTracker.getActiveBranchCount(wave.waveId)).toBe(0);
         expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).worker.active).toBe(0);
         // DB still holds unclosed activeIntervalStartedAt because close write threw!
         expect(env.orch.store.getWave(wave.waveId)?.activeIntervalStartedAt).not.toBeNull();
 
         // Advance clock by 1050ms while completely idle (total wall elapsed = 1100ms > 1000ms maxDurationMs!)
         env.clock.advance(1050);
-        expect(env.orch.budgetTracker.getEffectiveActiveDurationMs(wave.waveId)).toBe(50);
-        expect(env.orch.budgetTracker.checkBudget(wave.waveId)).toEqual({ exhausted: false });
-        expect(env.orch.budgetTracker.enforceBudgetExhaustion(wave.waveId)).toEqual([]);
+        expect(env.orch.waveTracker.getEffectiveActiveDurationMs(wave.waveId)).toBe(50);
         expect(env.orch.store.getTask(t2.taskId)?.status).toBe('ready');
 
         // Restore DB writes -> flushing/summary persists activeIntervalStartedAt=null & activeDurationMs=50 (zero idle time billed!)
         blockClose = false;
         env.orch.store.updateWave = origUpdateWave;
-        const summary = env.orch.budgetTracker.evaluateWaveSummary(wave.waveId);
+        const summary = env.orch.waveTracker.evaluateWaveSummary(wave.waveId);
         expect(summary.activeDurationMs).toBe(50);
         expect(env.orch.store.getWave(wave.waveId)).toMatchObject({
           activeDurationMs: 50,
@@ -530,7 +527,7 @@ describe('session recovery', () => {
 
     it('[R5-NEW-P1-1] releases host-session mutex idempotently by ownerToken so Turn A finally after reclaimExcessIdleWorkers never clobbers Turn B busy state or hasActiveTurn', async () => {
       const env = makeSimpleEnv();
-      const wave = env.orch.store.createWave({ waveId: 'wv-r6-owner-token', goal: 'session mutex ownerToken', budget: env.orch.config.runtime.waveBudget });
+      const wave = env.orch.store.createWave({ waveId: 'wv-r6-owner-token', goal: 'session mutex ownerToken' });
       const tA = env.orch.store.createTask({
         taskId: 't-r6-turnA', waveId: wave.waveId, projectId: 'p1', title: 'Turn A', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
       });
@@ -693,7 +690,7 @@ describe('session recovery', () => {
 
     it('[R6-NEW-P1-1] strictly validates reconcile.execute action, confirmedStopEvidence, and expectedWriteGeneration at schema and core layers with zero mutation on invalid input', async () => {
       const env = makeSimpleEnv();
-      const wave = env.orch.store.createWave({ waveId: 'wv-r7-rec-val', goal: 'r7 reconcile validation', budget: env.orch.config.runtime.waveBudget });
+      const wave = env.orch.store.createWave({ waveId: 'wv-r7-rec-val', goal: 'r7 reconcile validation' });
       const child = env.orch.store.createTask({
         taskId: 't-r7-rv-c', waveId: wave.waveId, projectId: 'p1', title: 'C', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
       });

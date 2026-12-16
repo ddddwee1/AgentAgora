@@ -151,7 +151,7 @@ describe('Phase 3 Dynamic Org, Idle Worker Hibernation/Wakeup & L1/L2 Knowledge 
     ).toThrow(PolicyForbiddenError);
 
     // 3. Dispatch initial task -> worker requests dependency & goes idle; PM also runs a warm turn
-    const wave = orch.store.createWave({ waveId: 'wv-dyn', goal: 'Hibernate wakeup', budget: config.runtime.waveBudget });
+    const wave = orch.store.createWave({ waveId: 'wv-dyn', goal: 'Hibernate wakeup' });
     orch.store.createTask({
       taskId: 't-dyn',
       waveId: wave.waveId,

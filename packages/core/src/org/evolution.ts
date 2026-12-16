@@ -31,7 +31,7 @@ interface RecordState {
   error?: string;
 }
 const finished = new Set(['committed', 'failed', 'cancelled']);
-const terminal = new Set(['succeeded','failed','cancelled','timed_out','budget_exhausted','superseded_by_quorum']);
+const terminal = new Set(['succeeded','failed','cancelled','timed_out','superseded_by_quorum']);
 const message = (e: unknown) => e instanceof Error ? e.message : String(e);
 
 export class OrgEvolutionService {

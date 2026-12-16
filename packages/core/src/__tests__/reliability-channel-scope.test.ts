@@ -7,7 +7,7 @@ import { makeSimpleEnv } from './reliability-fixtures.js';
 describe('channel scope', () => {
     it('[P1-6] passes explicit trusted scopes from WaveDriver for project review, EXTERNAL_DEP, and EXTERNAL_OFFER without guessing from literal "scope=council"', async () => {
       const env = makeSimpleEnv();
-      const wave = env.orch.store.createWave({ waveId: 'wv-p16', goal: 'explicit coord scope', budget: env.orch.config.runtime.waveBudget });
+      const wave = env.orch.store.createWave({ waveId: 'wv-p16', goal: 'explicit coord scope' });
       const task = env.orch.store.createTask({
         taskId: 't-p16',
         waveId: wave.waveId,
@@ -82,7 +82,7 @@ describe('channel scope', () => {
       expect(env.orch.store.getInboxDelivery(p1Council, 'p1/pm')?.status).toBe('queued');
 
       // Step 2: Create a real external dependency (p1/pm -> p2/pm) and drive WaveDriver -> EXTERNAL_DEP_INBOUND + EXTERNAL_OFFER!
-      const wave2 = env.orch.store.createWave({ waveId: 'wv-p16-ext', goal: 'ext coord scopes', budget: env.orch.config.runtime.waveBudget });
+      const wave2 = env.orch.store.createWave({ waveId: 'wv-p16-ext', goal: 'ext coord scopes' });
       const blockerTask = env.orch.store.createTask({
         taskId: 't-p16-wait', waveId: wave2.waveId, projectId: 'p1', title: 'Waiter', assignee: 'p1/w1', acceptor: 'p1/pm',
         acceptanceCriteria: 'ok', targetDir: join(env.dir, 'p1'),
@@ -165,7 +165,7 @@ describe('channel scope', () => {
       const councilMsg2 = env.orch.sendChannelMessage({
         scopeId: 'council', fromActor: 'agent:chief', toAgentId: 'p2/pm', body: '[P2_COUNCIL_FRESH]',
       });
-      const wave = env.orch.store.createWave({ waveId: 'wv-p15-dm', goal: 'pm-dm scheduling', budget: env.orch.config.runtime.waveBudget });
+      const wave = env.orch.store.createWave({ waveId: 'wv-p15-dm', goal: 'pm-dm scheduling' });
       const waiter = env.orch.store.createTask({
         taskId: 't-p15-wait', waveId: wave.waveId, projectId: 'p1', title: 'Wait', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
       });
@@ -226,7 +226,6 @@ describe('channel scope', () => {
       const waveR = env.orch.store.createWave({
         waveId: 'wv-r4-only-p3',
         goal: 'p3 isolated budget',
-        budget: { maxTotalTurns: 1, maxDurationMs: 600_000, maxParallelBranches: 2 },
       });
       const taskR = env.orch.store.createTask({
         taskId: 't-r4-p3-wait', waveId: waveR.waveId, projectId: 'p3', title: 'P3 wait', assignee: 'p3/w1', acceptor: 'p3/pm', acceptanceCriteria: 'ok',
@@ -241,7 +240,7 @@ describe('channel scope', () => {
       // (2) Same Wave: execute project:p1, pm-dm:p1__p2, pm-dm:p1__p3, and council coordination turns for p1/pm ->
       // ALL FOUR MUST obtain mutually distinct nativeSessionIds (zero cross-scope session sharing)!
       const waveIso = env.orch.store.createWave({
-        waveId: 'wv-r4-scope-iso', goal: 'cross-scope session isolation', budget: env.orch.config.runtime.waveBudget,
+        waveId: 'wv-r4-scope-iso', goal: 'cross-scope session isolation',
       });
       const openedSessionIds: string[] = [];
       const origOpen = env.mock.openSession.bind(env.mock);
@@ -264,8 +263,8 @@ describe('channel scope', () => {
 
     it('[R1-P1-5] enforces originWaveId isolation in BOTH initial and post-openSession atomic inbox leases for same pm-dm channel', async () => {
       const env = makeSimpleEnv();
-      const wa = env.orch.store.createWave({ waveId: 'wv-r5-dm-a', goal: 'Wave A', budget: env.orch.config.runtime.waveBudget });
-      const wb = env.orch.store.createWave({ waveId: 'wv-r5-dm-b', goal: 'Wave B', budget: env.orch.config.runtime.waveBudget });
+      const wa = env.orch.store.createWave({ waveId: 'wv-r5-dm-a', goal: 'Wave A' });
+      const wb = env.orch.store.createWave({ waveId: 'wv-r5-dm-b', goal: 'Wave B' });
 
       const waitA = env.orch.store.createTask({
         taskId: 't-r5-dm-wa', waveId: wa.waveId, projectId: 'p1', title: 'Wait A', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'waiting_dependency',
@@ -357,7 +356,7 @@ describe('channel scope', () => {
 
     it('[R5-NEW-P2-1] refuses to lease originWaveId-bound pm-dm messages during waveId-less direct dispatch (both initial and post-openSession leases) while still delivering non-wave direct pm-dm', async () => {
       const env = makeSimpleEnv();
-      const waveA = env.orch.store.createWave({ waveId: 'wv-r6-dm-a', goal: 'Wave A', budget: env.orch.config.runtime.waveBudget });
+      const waveA = env.orch.store.createWave({ waveId: 'wv-r6-dm-a', goal: 'Wave A' });
       env.orch.store.createTask({
         taskId: 't-r6-dm-wa', waveId: waveA.waveId, projectId: 'p1', title: 'Wait A', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'waiting_dependency',
       });
@@ -459,7 +458,7 @@ describe('channel scope', () => {
 
     it('[R6-NEW-P1-3] validates agent:* sender identity & binds originWaveId in direct sendChannelMessage calls even when caller is omitted', async () => {
       const env = makeSimpleEnv();
-      const waveA = env.orch.store.createWave({ waveId: 'wv-r7-send-a', goal: 'Wave A send', budget: env.orch.config.runtime.waveBudget });
+      const waveA = env.orch.store.createWave({ waveId: 'wv-r7-send-a', goal: 'Wave A send' });
       env.orch.store.createTask({
         taskId: 't-r7-send-wa', waveId: waveA.waveId, projectId: 'p1', title: 'Wait A', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'waiting_dependency',
       });

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { ModelChoiceSchema, type AgentPrincipal } from '@agora/protocol';
-import { conflict, invalid, required } from '../support.js';
+import { conflict, deny, invalid, required } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { ModelInput } from './runtime.js';
 import { validName } from './team.js';
@@ -47,12 +47,26 @@ export function requireModel(org: AgoraOrchestrator, member: AgentPrincipal, cho
   return { agentId: member.agentId, engineKind: binding.engineKind, model: binding.model, effort: binding.effort };
 }
 
+/** The same independent reviewer rules apply to project routing and to direct collaboration. */
+export function requestedReviewer(org: AgoraOrchestrator, author: AgentPrincipal, waveId: string,
+  peer?: string, acceptor?: string) {
+  const id = peer ? (peer.includes('/') ? peer : author.projectId + '/' + peer) : acceptor;
+  if (!id) return;
+  const reviewer = org.store.getPrincipal(id);
+  if (peer && (author.role !== 'worker' || reviewer?.role !== 'worker' || (acceptor && acceptor !== id)))
+    deny('直接互审需要指定同项目作者和唯一验收人');
+  if (!reviewer?.active || reviewer.agentId === author.agentId ||
+      (reviewer.role !== 'chief' && (reviewer.projectId !== author.projectId ||
+        (reviewer.projectEpoch ?? 1) !== (author.projectEpoch ?? 1))) ||
+      (reviewer.ownerWaveId && reviewer.ownerWaveId !== waveId)) deny('验收人必须是当前项目内的其他活跃成员');
+  return id;
+}
+
 export function consult(org: AgoraOrchestrator, chief: AgentPrincipal, args: Record<string, unknown>) {
   if (chief.role !== 'chief') invalid('CHIEF_ONLY', '仅 Chief 可直接邀请审阅者');
   const { store } = org;
   const waveId = org.delegationWave(chief, args.waveId);
   const wave = required(store.getWave(waveId), 'Wave', waveId);
-  org.budgetTracker.assertCanSpawnNewWork(waveId);
   const id = String(args.projectId ?? '');
   const pm = org.policyGate.projectCoordinator(id);
   if (store.getProject(id)?.status !== 'active') conflict('PROJECT_INACTIVE', '只能邀请活跃项目的审阅者');

@@ -2,7 +2,7 @@ import { formatAgentActorKey, type AgentPrincipal } from '@agora/protocol';
 import { conflict, deny, invalid, required } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
-import { workerSelections, requireModel } from '../org/staffing.js';
+import { workerSelections, requireModel, requestedReviewer } from '../org/staffing.js';
 import { validName } from '../org/team.js';
 import { narrowScope } from './trust.js';
 import { findTargetTaskInvalidation } from '../waitgroup/waitgroup-engine.js';
@@ -90,7 +90,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         if (readOnly) deny('只读任务不能新增成员');
         if (parent.helper) {
           const active = new Set(store.listPrincipals().filter(p => p.active && p.ownerWaveId === waveId).map(p => p.agentId));
-          if (agents.some(id => !active.has(id)) && new Set([...active,...agents]).size > wave.budget.maxParallelBranches)
+          if (agents.some(id => !active.has(id)) && new Set([...active,...agents]).size > org.config.runtime.concurrency.worker)
             deny('当前目标已有足够的临时成员，请复用或联系发起人');
         }
         const models = workerSelections(agents, args.workerModels, wave.goal, org.models.catalogs);
@@ -114,6 +114,9 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       }
       if (action !== 'ask' && action !== 'review' && action !== 'delegate') invalid('INVALID_ACTION', 'Unknown collaboration action');
       if (args.wait !== undefined && typeof args.wait !== 'boolean') invalid('INVALID_WAIT', 'wait 应为布尔值');
+      const peer = args.reviewerWorkerId;
+      if (peer !== undefined && (action !== 'delegate' || typeof peer !== 'string' || !peer.trim()))
+        invalid('INVALID_REVIEWER', '独立验收请在 delegate 时指定 reviewerWorkerId');
       const write = action === 'delegate' || (action === 'review' && args.fix === true);
       if (args.fix === true && (readOnly || action !== 'review')) deny('仅可写任务可邀请协作修复');
       const itemId = args.itemId === undefined ? undefined : validName(String(args.itemId), 'item');
@@ -124,7 +127,6 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         ancestry.add(t.assignee);
         t = t.helper ? store.getTask(t.helper.parent) : null;
       }
-      org.budgetTracker.assertCanSpawnNewWork(waveId);
       const tasks = members.map(m => {
         if (ancestry.has(m.agentId)) deny('请直接给上游成员留言，避免循环委派');
         const writable = write && !readOnly;
@@ -141,11 +143,12 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
             deny('Cannot delegate work beyond your write scope');
           if (actor.role === 'worker' && targetDir) narrowScope(actor.fileScope.writableRoots, targetDir);
         }
-        const acceptor = m.role === 'pm' ? store.listPrincipals().find(p => p.active && p.role === 'chief')!.agentId :
-          policyGate.projectCoordinator(projectId).agentId;
+        const reviewer = requestedReviewer(org, m, waveId, peer);
+        const acceptor = reviewer ?? (m.role === 'pm' ? store.listPrincipals().find(p => p.active && p.role === 'chief')!.agentId :
+          policyGate.projectCoordinator(projectId).agentId);
         const task = store.createTask({ waveId, projectId, title: text, acceptanceCriteria: text, targetDir,
           helper: { parent: taskId, action, itemId, background: args.wait === false },
-          assignee: m.agentId, acceptor, readOnly: !writable, delivery: org.config.projects[projectId]?.review ?? 'auto' });
+          assignee: m.agentId, acceptor, readOnly: !writable, delivery: reviewer ? 'required' : org.config.projects[projectId]?.review ?? 'auto' });
         if (targetDir) store.setSetting('narrowScope:' + task.taskId, targetDir);
         return task;
       });

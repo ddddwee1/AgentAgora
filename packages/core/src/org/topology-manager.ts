@@ -126,7 +126,7 @@ export class TopologyManager {
       if (original?.status === 'archived' && input.status !== 'archived')
         conflict('PROJECT_ARCHIVED', '归档项目不能恢复旧身份');
       if (input.status === 'archived' && this.store.getSetting('root') &&
-          (this.store.listTasks({ projectId: input.projectId }).some(t => !['failed','succeeded','cancelled','superseded_by_quorum','timed_out','budget_exhausted'].includes(t.status)) ||
+          (this.store.listTasks({ projectId: input.projectId }).some(t => !['failed','succeeded','cancelled','superseded_by_quorum','timed_out'].includes(t.status)) ||
           this.store.listWorktreeRecords({ projectId: input.projectId }).some(w => ['active','conflict'].includes(w.status)) ||
           this.store.listContracts().some(c => this.store.contractOwner(c.contractId)?.projectId === input.projectId) ||
           this.store.listExternalDependencies().some(d => [d.fromProjectId,d.toProjectId].includes(input.projectId) && ['requested','offered'].includes(d.stage))))
@@ -275,7 +275,7 @@ export class TopologyManager {
       const { active: _prev, ...base } = target;
       this.store.upsertPrincipal({ ...base, generation: nextGen }, input.active);
       if (input.retire && target.tenure !== 'ephemeral') {
-        if (this.store.listTasks().some(t => t.assignee === target.agentId && !['succeeded','cancelled','failed','superseded_by_quorum','timed_out','budget_exhausted'].includes(t.status)))
+        if (this.store.listTasks().some(t => t.assignee === target.agentId && !['succeeded','cancelled','failed','superseded_by_quorum','timed_out'].includes(t.status)))
           conflict('MEMBER_IN_USE', '成员仍有未完成的任务');
         this.hooks.projectChanged?.(target.projectId!);
       }

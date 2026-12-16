@@ -368,7 +368,6 @@ function populateFixture(orch, rootDir, clock) {
     store.createWave({
       waveId,
       goal: `Benchmark wave ${w}: multi-project architecture workload`,
-      budget: orch.config.runtime.waveBudget,
     });
 
     for (let t = 0; t < DATASET_SPEC.tasksPerWave; t++) {
@@ -634,7 +633,6 @@ async function measureMcpAndMisinvocation(orch, chief, pms, workers) {
   const consultWave = orch.store.createWave({
     waveId: 'wave-bench-consult',
     goal: 'Benchmark consult review wave',
-    budget: orch.config.runtime.waveBudget,
   });
   orch.store.upsertBoardItem({
     scopeId: 'council',
@@ -942,10 +940,10 @@ export async function runBaselineBenchmark() {
 
     // 1. SQL count & rows visited on core hot read paths
     const buildSnapshotRun = profiler.measure(() => orch.buildWorkspaceSnapshot());
-    const evaluateWaveRun = profiler.measure(() => orch.budgetTracker.evaluateWaveSummary(activeWaveId));
+    const evaluateWaveRun = profiler.measure(() => orch.waveTracker.evaluateWaveSummary(activeWaveId));
     const listWaveTasksRun = profiler.measure(() => orch.store.listTasks({ waveId: activeWaveId }));
     const schedulingCycleRun = profiler.measure(() => {
-      orch.budgetTracker.evaluateWaveSummary(activeWaveId);
+      orch.waveTracker.evaluateWaveSummary(activeWaveId);
       const waveTasks = orch.store.listTasks({ waveId: activeWaveId });
       orch.store.listResumeIntents('queued');
       const arts = orch.store.listPendingWaveArtifacts(activeWaveId);

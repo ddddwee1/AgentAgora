@@ -1,10 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
-import { GlobalDirectoryLockCoordinator, openWorkspace, UserWorkspace } from '@agora/core';
+import { allowedChecks, GlobalDirectoryLockCoordinator, openWorkspace, UserWorkspace } from '@agora/core';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 
@@ -42,10 +42,10 @@ function fixture(workspaceId = 'demo') {
   const auth = new AgentTokenAuthority('repository-workflow-fixture');
   const handoff = (id: string, args: Record<string, unknown>) =>
     new RoleScopedMcpRouter(org, auth).callTool(auth.issue(org.store.getPrincipal(id)!), 'agora_handoff', args);
-  const wave = () => org.store.createWave({ goal: 'two independent changes', budget: org.config.runtime.waveBudget });
-  function task(waveId: string, id: string, readOnly = false) {
+  const wave = () => org.store.createWave({ goal: 'two independent changes' });
+  function task(waveId: string, id: string, readOnly = false, delivery?: 'auto' | 'required') {
     const projectId = id.split('/')[0]!;
-    return org.store.createTask({ projectId, waveId, assignee: id, title: 'test ' + id, readOnly,
+    return org.store.createTask({ projectId, waveId, delivery, assignee: id, title: 'test ' + id, readOnly,
       acceptor: id.endsWith('/pm') ? 'chief' : projectId + '/pm', acceptanceCriteria: 'checked' });
   }
   const opened = (agent: string) => opens.mock.calls.map(c => c[0]).reverse().find(o => o.principal.agentId === agent)!;
@@ -126,14 +126,20 @@ describe('repository-aware workspaces', () => {
     expect(a.turns.mock.calls[1]![0].prompt).toContain('cli/pm');
   });
 
-  it.each(['cli/a', 'cli/pm'])('runs a PM and %s concurrently, prepares dependencies and validates one combined commit', async partner => {
+  it.each([
+    ['cli/a', false, 'auto', 3], ['cli/pm', true, 'auto', 2], ['cli/a', false, 'required', 8],
+  ] as const)('runs a PM and %s concurrently, host checks %s, %s review in %d turns', async (partner, trusted, delivery, count) => {
     const a = fixture();
     execFileSync('pnpm', ['install', '--ignore-scripts', '--offline', '--lockfile-only'], { cwd: a.root, stdio: 'pipe' });
     git(a.root, 'add', 'pnpm-lock.yaml');
     git(a.root, 'commit', '-m', 'lock dependencies');
     const { waveId } = a.wave();
-    a.task(waveId, 'core/pm');
-    a.task(waveId, partner);
+    if (trusted) {
+      a.org.store.setSetting('local.trust','trusted');
+      a.org.store.setSetting('local.checks', allowedChecks(a.root));
+    }
+    a.task(waveId, 'core/pm', false, delivery);
+    a.task(waveId, partner, false, delivery);
     const roots = new Set<string>();
     const verified = new Set<string>();
     let concurrent = 0;
@@ -173,12 +179,13 @@ describe('repository-aware workspaces', () => {
     expect(concurrent).toBe(2);
     expect(roots.size).toBe(2);
     const version = git(a.root, 'rev-parse', 'HEAD');
-    expect([...verified]).toEqual([version]);
+    expect(a.turns).toHaveBeenCalledTimes(count);
+    expect([...verified]).toEqual(trusted ? [] : [version]);
     expect(readFileSync(join(a.root, 'tests/core.txt'), 'utf8')).toBe('core/pm');
     expect(readFileSync(join(a.root, 'packages/cli/about.txt'), 'utf8')).toBe(partner);
     for (const task of tasks) {
       const artifacts = a.org.store.listArtifacts(task.taskId);
-      expect(artifacts.at(-1)).toMatchObject({ verdict: 'accepted', versionRef: version, checksPassed: true });
+      expect(artifacts.at(-1)).toMatchObject({ verdict: delivery === 'required' ? 'accepted' : 'delivered', versionRef: version, checksPassed: true });
       expect(artifacts.length).toBeGreaterThanOrEqual(2);
     }
     expect(a.org.store.listArtifacts(tasks[0]!.taskId)[0]?.evidence).toContain('tests/core.txt');
@@ -310,23 +317,13 @@ describe('repository-aware workspaces', () => {
   });
 });
 
-it('allows long waves, preserves usage metrics, and can clear an explicit cap through team configuration', async () => {
+it('retains usage for long-running work without rejecting subsequent turns', async () => {
   const a = fixture();
-  const { store, team, budgetTracker } = a.org;
-  const chief = store.getPrincipal('chief')!;
-  const long = a.wave();
-  store.updateWave(long.waveId, { totalTurnsUsed: 600, activeDurationMs: 48 * 3600000 });
-  expect(budgetTracker.consumeTurnOrThrow(long.waveId)).toBe(601);
-  expect(budgetTracker.checkBudget(long.waveId).exhausted).toBe(false);
-  const set = (command: string, fields: string) =>
-    team.configure(chief, command, 'runtime: { waveBudget: { ' + fields + ' } }', false);
-  set('limit', 'maxTotalTurns: 2, maxDurationMin: 1');
-  const limited = a.wave();
-  set('reset', 'maxTotalTurns: null, maxDurationMin: null');
-  expect(a.wave().budget).toMatchObject({ maxTotalTurns: null, maxDurationMs: null });
-  expect(store.getWave(limited.waveId)?.budget).toMatchObject({ maxTotalTurns: 2, maxDurationMs: 60000 });
+  const { waveId } = a.wave();
+  a.org.store.updateWave(waveId, { totalTurnsUsed: 600, activeDurationMs: 48 * 3600000 });
+  expect(a.org.waveTracker.recordTurnStarted(waveId)).toBe(601);
   await a.restart();
-  expect(a.wave().budget.maxDurationMs).toBeNull();
+  expect(a.org.store.getWave(waveId)).toMatchObject({ totalTurnsUsed: 601, activeDurationMs: 48 * 3600000 });
 });
 
 it('lets one reviewer review multiple ready artifacts in one call without copying the verdict', async () => {
@@ -346,4 +343,79 @@ it('lets one reviewer review multiple ready artifacts in one call without copyin
   expect((await a.org.runWave(waveId)).status).toBe('succeeded');
   expect(a.turns).toHaveBeenCalledTimes(1);
   expect(a.org.store.listArtifacts().map(a => a.verdict)).toEqual(['accepted', 'accepted']);
+});
+
+it.each(['compare', 'plan-exec'] as const)('uses ordinary tasks and final replies for /%s', async kind => {
+  const a = fixture();
+  const pm = a.org.store.getPrincipal('cli/pm')!;
+  a.org.topologyManager.createWorker(pm, 'add', { agentId: 'cli/b' });
+  const { waveId } = a.wave();
+  const options = kind === 'compare' ? {kind, workerIds:['cli/a','cli/b']} : {kind, executorWorkerId:'cli/a'};
+  a.org.presetService.launch(pm, 'request', {projectId:'cli', waveId, goal:'choose solution', ...options});
+  const prompts: string[] = [];
+  a.turns.mockImplementation(async c => {
+    prompts.push(c.prompt);
+    c.emit({type:'turn.completed', hostSessionId:c.hostSessionId, turnId:c.turnId,
+      timestamp:Date.now(), finalText:'proposal for ' + c.hostSessionId});
+  });
+  const summary = await a.org.runWave(waveId, {maxTicks:12});
+  expect(summary.status).toBe('succeeded');
+  expect(prompts).toHaveLength(kind === 'compare' ? 3 : 2);
+  expect(prompts.at(-1)).toContain('proposal for');
+  expect(a.org.store.listArtifacts().every(a => a.verdict === 'delivered')).toBe(true);
+  expect(a.org.store.listWorktreeRecords()).toHaveLength(0);
+});
+
+it.each(['repair', 'cancel', 'branch'] as const)('protects the shared integration result on %s', async scenario => {
+  const a = fixture();
+  const { waveId } = a.wave();
+  const started = join(a.dir, 'check-started');
+  const done = join(a.dir, 'check-done');
+  a.file('tests/check.mjs', [
+    "import {existsSync, appendFileSync} from 'node:fs';",
+    "import {setTimeout as delay} from 'node:timers/promises';",
+    'appendFileSync(' + JSON.stringify(started) + ', "x");',
+    scenario === 'repair' ? "if (!existsSync('repair.txt')) process.exit(1);" :
+      'while (!existsSync(' + JSON.stringify(done) + ')) await delay(25);',
+  ].join('\n'));
+  git(a.root, 'add', 'tests/check.mjs');
+  git(a.root, 'commit', '-m', 'check merged checkout');
+  a.org.store.setSetting('local.trust', 'trusted');
+  a.org.store.setSetting('local.checks', allowedChecks(a.root));
+  for (const id of ['core/pm','cli/a']) a.task(waveId, id, false, 'auto');
+  const prompts: string[] = [];
+  a.turns.mockImplementation(async c => {
+    const id = c.hostSessionId.split(':')[1]!;
+    prompts.push(c.prompt);
+    const {cwd, principal} = a.opened(id);
+    const path = c.prompt.includes('previousReview=') ? 'repair.txt' : id.replace('/', '-') + '.txt';
+    writeFileSync(join(cwd, path), 'changed');
+    a.org.commitCurrentTask(principal, [path], 'save ' + path);
+    c.emit({type:'turn.completed', hostSessionId:c.hostSessionId, turnId:c.turnId, timestamp:Date.now(), finalText:'done'});
+  });
+  const work = a.org.runWave(waveId, {maxTicks:15});
+  if (scenario !== 'repair') {
+    try {
+      await vi.waitFor(() => expect(existsSync(started)).toBe(true), {timeout:10000});
+      if (scenario === 'cancel') a.org.cancelWave('user:test','cancel-integration',waveId);
+      else git(a.root, 'switch', '-c', 'changed');
+    } finally { writeFileSync(done,'end'); }
+  }
+  const summary = await work;
+  const tasks = a.org.store.listTasks({waveId});
+  expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
+  if (scenario === 'repair') {
+    expect(summary.status).toBe('succeeded');
+    expect(prompts).toHaveLength(3);
+    expect(readFileSync(started,'utf8')).toBe('xx');
+    expect(readFileSync(join(a.root,'repair.txt'),'utf8')).toBe('changed');
+    for (const t of tasks) expect(a.org.store.listArtifacts(t.taskId).at(-1)).toMatchObject({
+      versionRef:git(a.root,'rev-parse','HEAD'), checksPassed:true, verdict:'delivered', verdictBy:null,
+    });
+  } else {
+    expect(prompts).toHaveLength(2);
+    expect(summary.status).toBe(scenario === 'cancel' ? 'cancelled' : 'paused');
+    expect(tasks.every(t => t.status !== 'succeeded')).toBe(true);
+    expect(a.org.store.listWorktreeRecords().every(w => w.status !== 'removed')).toBe(true);
+  }
 });

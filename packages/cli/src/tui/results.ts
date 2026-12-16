@@ -3,7 +3,7 @@ import type { MemberModel, TaskStatus } from '@agora/protocol';
 export const taskLabels: Record<TaskStatus, string> = {
   pending: '排队中', ready: '待执行', running: '执行中', waiting_dependency: '等依赖',
   awaiting_human: '等答复', awaiting_review: '待验收', paused: '已暂停', needs_reconciliation: '待核对',
-  succeeded: '已完成', failed: '失败', timed_out: '已超时', budget_exhausted: '预算耗尽',
+  succeeded: '已完成', failed: '失败', timed_out: '已超时',
   cancelled: '已取消', superseded_by_quorum: '已收束',
 };
 

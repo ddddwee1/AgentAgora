@@ -7,7 +7,7 @@ import { makeGitWorkspace, git, expectErrorCode } from './reliability-fixtures.j
 describe('worktree journal', () => {
     it('persists prepare intent before Git, protects lock across crash/boot, blocks blind retry, and recovers via verified reconciliation', async () => {
       const env = makeGitWorkspace();
-      const wave = env.org.store.createWave({ goal: 'parallel prepare crash', budget: env.org.config.runtime.waveBudget });
+      const wave = env.org.store.createWave({ goal: 'parallel prepare crash' });
       const t1 = env.org.store.createTask({
         waveId: wave.waveId,
         projectId: 'core',
@@ -135,7 +135,7 @@ describe('worktree journal', () => {
 
     it('persists merge intent before Git, survives crash after Git commit without losing lock/state, blocks blind retry, and settles on verified confirm_completed', async () => {
       const env = makeGitWorkspace();
-      const wave = env.org.store.createWave({ goal: 'merge crash recovery', budget: env.org.config.runtime.waveBudget });
+      const wave = env.org.store.createWave({ goal: 'merge crash recovery' });
       const t1 = env.org.store.createTask({
         waveId: wave.waveId,
         projectId: 'core',
@@ -241,7 +241,7 @@ describe('worktree journal', () => {
 
     it('keeps lock reconciliation_protected when merge fails without a verifiable clean conflict abort', async () => {
       const env = makeGitWorkspace();
-      const wave = env.org.store.createWave({ goal: 'merge unknown error', budget: env.org.config.runtime.waveBudget });
+      const wave = env.org.store.createWave({ goal: 'merge unknown error' });
       const t1 = env.org.store.createTask({
         waveId: wave.waveId,
         projectId: 'core',
@@ -293,7 +293,7 @@ describe('worktree journal', () => {
           ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ran', timestamp: 1 });
         },
       });
-      const wave = env.org.store.createWave({ goal: 'manual wt unknown', budget: env.org.config.runtime.waveBudget });
+      const wave = env.org.store.createWave({ goal: 'manual wt unknown' });
       const t1 = env.org.store.createTask({
         waveId: wave.waveId,
         projectId: 'core',
@@ -383,7 +383,7 @@ describe('worktree journal', () => {
 
     it('[P1-1] rejects invalid/missing reconcile actions, non-numeric/missing generations, missing lock, wrong owner, and rolls back when lock release returns false', async () => {
       const env = makeGitWorkspace();
-      const wave = env.org.store.createWave({ goal: 'p1-1 lock guard', budget: env.org.config.runtime.waveBudget });
+      const wave = env.org.store.createWave({ goal: 'p1-1 lock guard' });
       const task = env.org.store.createTask({
         waveId: wave.waveId, projectId: 'core', title: 'Guard', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
       });
@@ -489,7 +489,7 @@ describe('worktree journal', () => {
 
     it('[P1-2] refuses confirm_completed on initial prepare crash or interrupted install without receipt and requires stop confirmation before safe redo', async () => {
       const env = makeGitWorkspace();
-      const wave = env.org.store.createWave({ goal: 'p1-2 prepare receipt', budget: env.org.config.runtime.waveBudget });
+      const wave = env.org.store.createWave({ goal: 'p1-2 prepare receipt' });
       const t1 = env.org.store.createTask({
         waveId: wave.waveId, projectId: 'core', title: 'Prep 1', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
       });
@@ -665,7 +665,7 @@ describe('worktree journal', () => {
 
     it('[R1-P1-1] rejects observe + confirmedStopped and rolls back processStopped on invalid lock/gen/owner/phase', async () => {
       const env = makeGitWorkspace();
-      const wave = env.org.store.createWave({ goal: 'r3 p1-1 observe readonly', budget: env.org.config.runtime.waveBudget });
+      const wave = env.org.store.createWave({ goal: 'r3 p1-1 observe readonly' });
       const t1 = env.org.store.createTask({
         waveId: wave.waveId, projectId: 'core', title: 'Core', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
       });

@@ -212,7 +212,6 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     const config = parseAgoraConfig({
       runtime: {
         concurrency: { chief: 1, pm: 2, worker: 1 },
-        waveBudget: { maxTotalTurns: 20, maxDurationMin: 30, maxParallelBranches: 1 },
       },
     });
     const orch = new AgoraOrchestrator({
@@ -235,7 +234,6 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     const wave = orch.store.createWave({
       waveId: 'wave-c1',
       goal: 'Rule C1 test',
-      budget: config.runtime.waveBudget,
     });
     const taskA = orch.store.createTask({
       taskId: 'task-a',
@@ -397,7 +395,6 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     const wave = orch.store.createWave({
       waveId: 'wave-apr',
       goal: 'Approvals test',
-      budget: orch.config.runtime.waveBudget,
     });
     const task = orch.store.createTask({
       taskId: 'task-apr',
@@ -620,7 +617,6 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     const wv1 = strictOrch.store.createWave({
       waveId: 'wv-1',
       goal: 'Strict check',
-      budget: strictOrch.config.runtime.waveBudget,
     });
     const t1 = strictOrch.store.createTask({
       taskId: 't-strict',
@@ -651,7 +647,6 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     const wv2 = wsOrch.store.createWave({
       waveId: 'wv-2',
       goal: 'Write-sandboxed check',
-      budget: wsOrch.config.runtime.waveBudget,
     });
     const t2 = wsOrch.store.createTask({
       taskId: 't-ws',
@@ -858,7 +853,6 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     const wave = orch.store.createWave({
       waveId: 'wave-open-cancel',
       goal: 'Cancel during openSession',
-      budget: orch.config.runtime.waveBudget,
     });
     const task = orch.store.createTask({
       taskId: 't-open-cancel',
@@ -880,13 +874,12 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     expect(runRes.terminalEvent.type).toBe('turn.cancelled');
     expect(startTurnCalls).toBe(0);
     expect(orch.lockManager.inspect(projADir)).toBeNull();
-    expect(orch.budgetTracker.evaluateWaveSummary(wave.waveId).exitCode).toBe(130);
+    expect(orch.waveTracker.evaluateWaveSummary(wave.waveId).exitCode).toBe(130);
 
     // 2. Public PM approval unblock: PM requests approval -> enters ApprovalHub -> public decideApproval unblocks PM!
     const pmWave = orch.store.createWave({
       waveId: 'wave-pm-apr',
       goal: 'PM approval unblock',
-      budget: orch.config.runtime.waveBudget,
     });
     const pmTurnP = orch.dispatchCoordinationTurn('p1/pm', { waveId: pmWave.waveId, prompt: 'PM_APPROVAL' });
     let pmApr = orch.store.listApprovals({ decisionState: 'pending' })[0];

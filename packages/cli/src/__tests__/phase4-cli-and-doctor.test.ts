@@ -133,7 +133,7 @@ describe('Phase 4 CLI (`doctor`, `commons sync/tools`, `worktree`, `preset`) & `
       const chiefTok = auth.issue(chief);
       const w3Tok = auth.issue(w3);
 
-      expect(router.listToolsForToken(w1Tok).some((t) => t.name === 'agora_tool')).toBe(true);
+      expect(router.callTool(w1Tok, 'agora_more', {name:'agora_tool'})).toHaveProperty('inputSchema');
       await router.callTool(w1Tok, 'agora_tool', {
         action: 'register_l1',
         commandId: 'mcp-reg-1',
@@ -232,7 +232,7 @@ describe('Phase 4 CLI (`doctor`, `commons sync/tools`, `worktree`, `preset`) & `
       expect(commons.getLocalPolicy().tools['echo-json']?.enabledVersion).toBe('1.0.0');
 
       // 4. `agora /compare` & `agora worktree list` via Daemon CLI!
-      orch.store.createWave({ waveId: 'wv-cli-p4', goal: 'CLI Presets', budget: orch.config.runtime.waveBudget });
+      orch.store.createWave({ waveId: 'wv-cli-p4', goal: 'CLI Presets' });
       const cmpRes = await execCli([
         '/compare',
         '--socket',

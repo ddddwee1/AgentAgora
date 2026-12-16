@@ -63,7 +63,7 @@ function createApp(dir, { ws = 'ws', clock = new ManualClock(), runtime = {}, on
   const pm = register('pm', 'pm'), w = register('w', 'worker'), w2 = register('w2', 'worker');
   const store = orch.store;
   orch.boot();
-  if (!store.getWave('wave')) store.createWave({ waveId: 'wave', goal: 'demo', budget: config.runtime.waveBudget });
+  if (!store.getWave('wave')) store.createWave({ waveId: 'wave', goal: 'demo' });
   function task(id = 't', assignee = 'w', extra = {}) {
     return store.createTask({
       taskId: id, waveId: 'wave', projectId: 'p', title: id, assignee,
@@ -165,7 +165,7 @@ for (const [id, reuse] of [['47', false], ['48', true]]) {
     a.mock.closeSession = async sid => { closed.push(sid); await close(sid); };
     if (reuse) {
       // 先使用一个独立协调会话，让新旧 mock 原生会话号也不同。
-      a.store.createWave({ waveId: 'other', goal: 'independent', budget: a.orch.config.runtime.waveBudget });
+      a.store.createWave({ waveId: 'other', goal: 'independent' });
       await a.orch.dispatchCoordinationTurn('pm', { waveId: 'other', prompt: 'prepare' });
       const dir = join(a.w.fileScope.writableRoots[0], 'other');
       mkdirSync(dir);
@@ -339,13 +339,12 @@ test('54 用户取消正在等人工回答的 Wave，已终结的问题不应继
 });
 
 for (const [id, concurrency] of [['55', 1], ['56', 2]]) {
-  test(id + ' 两个 ready 任务争用最后一个轮次，Worker 并发为 ' + concurrency, async t => {
+  test(id + ' 一个任务失败不阻断其余任务，Worker 并发为 ' + concurrency, async t => {
     const env = sandbox(t);
     const started = [];
     const a = env.app({
       runtime: {
         concurrency: { chief: 1, pm: 1, worker: concurrency },
-        waveBudget: { maxTotalTurns: 1, maxParallelBranches: 2 },
       },
       onTurn: async ctx => {
         started.push(ctx.hostSessionId);
@@ -359,15 +358,14 @@ for (const [id, concurrency] of [['55', 1], ['56', 2]]) {
       starts: started.length, turns: r.result.totalTurnsUsed, attempts: a.store.listAttempts().length,
       states: a.store.listTasks().map(t => t.status).sort(),
     };
-    assert.deepEqual(actual, { starts: 1, turns: 1, attempts: 1, states: ['budget_exhausted', 'failed'] });
+    assert.deepEqual(actual, { starts: 2, turns: 2, attempts: 2, states: ['failed', 'failed'] });
   });
 }
 
-for (const [id, maxTotalTurns] of [['57', 2], ['58', 1]]) {
-  test(id + ' 提交候选后剩余预算为 ' + (maxTotalTurns - 1) + '，Wave 仍需有明确出口', async t => {
+for (const [id, initial] of [['57', 0], ['58', 600]]) {
+  test(id + ' 长任务仍能完成验收，重复运行不增加轮次', async t => {
     const env = sandbox(t);
     const a = env.app({
-      runtime: { waveBudget: { maxTotalTurns } },
       onTurn: async ctx => {
         if (ctx.hostSessionId === 'ws:w') submit(call);
         else accept(call, /artifactId=(\S+)/.exec(ctx.prompt)[1]);
@@ -377,12 +375,13 @@ for (const [id, maxTotalTurns] of [['57', 2], ['58', 1]]) {
     a.task();
     const socket = await env.serve(a.orch);
     const results = [];
+    a.store.updateWave('wave', {totalTurnsUsed: initial});
     for (let i = 0; i < 2; i++) {
       const r = await cli(socket, 'run', '--wave', 'wave');
       results.push([r.result.status, r.result.reason, r.result.totalTurnsUsed, a.store.getTask('t').status]);
     }
     assert.equal(a.store.listArtifacts().length, 1);
-    if (maxTotalTurns === 2) assert.equal(results[0][0], 'succeeded');
+    assert.ok(results.every(([state,,turns]) => state === 'succeeded' && turns === initial + 2));
     assert.ok(results.every(([state]) => state !== 'running'), JSON.stringify(results));
   });
 }
@@ -402,7 +401,7 @@ test('59 另一 Wave 临时占满 Worker 池，释放后原请求应可自动继
     },
   });
   const call = roleTools(a);
-  a.store.createWave({ waveId: 'other', goal: 'waiting', budget: a.orch.config.runtime.waveBudget });
+  a.store.createWave({ waveId: 'other', goal: 'waiting' });
   a.task();
   a.task('t2', 'w2', { waveId: 'other' });
   const socket = await env.serve(a.orch);

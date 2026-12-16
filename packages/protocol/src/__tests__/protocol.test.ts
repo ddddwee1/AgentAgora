@@ -11,13 +11,13 @@ import {
 } from '../index.js';
 
 describe('@agora/protocol', () => {
-  it('applies locked v1 defaults and converts maxDurationMin once to maxDurationMs', () => {
+  it('applies role concurrency defaults without a turn or duration cap', () => {
     const cfg = parseAgoraConfig({}, {});
     expect(cfg.runtime.concurrency).toEqual({ chief: 1, pm: 2, worker: 4 });
     expect(cfg.runtime.fileIsolationMode).toBe('write-sandboxed');
     expect(cfg.runtime.defaultPermissionMode).toBe('yolo');
     expect(parseAgoraConfig({ runtime: { defaultPermissionMode: 'ask' } }).runtime.defaultPermissionMode).toBe('ask');
-    expect(cfg.runtime.waveBudget).toEqual({ maxTotalTurns: null, maxDurationMs: null, maxParallelBranches: 4 });
+    expect(cfg.runtime).not.toHaveProperty('waveBudget');
     expect(cfg.commons.dir).toBe('~/.agora/commons');
     expect(cfg.commons.toolPromotionPolicy).toBe('require-approval');
   });
@@ -89,48 +89,12 @@ describe('@agora/protocol', () => {
     expect(ev.type).toBe('usage.updated');
   });
 
-  it('allows partial positive runtime.waveBudget in TeamPatchSchema while strictly rejecting other runtime or policy fields', () => {
-    expect(TeamPatchSchema.parse({
-      runtime: { waveBudget: { maxTotalTurns: 80 } },
-    })).toEqual({
-      runtime: { waveBudget: { maxTotalTurns: 80 } },
-      projects: {},
-    });
-    expect(TeamPatchSchema.parse({
-      runtime: { waveBudget: { maxDurationMin: 1.5, maxParallelBranches: 6 } },
-    })).toEqual({
-      runtime: { waveBudget: { maxDurationMin: 1.5, maxParallelBranches: 6 } },
-      projects: {},
-    });
-    expect(TeamPatchSchema.parse({
-      chief: { adapter: 'agy-acp' },
-      runtime: { waveBudget: { maxTotalTurns: 100, maxDurationMin: 45, maxParallelBranches: 8 } },
-    }).runtime?.waveBudget).toEqual({
-      maxTotalTurns: 100,
-      maxDurationMin: 45,
-      maxParallelBranches: 8,
-    });
-
+  it('rejects runtime and policy fields in team configuration', () => {
     for (const invalid of [
       { runtime: {} },
-      { runtime: { waveBudget: {} } },
-      { runtime: { waveBudget: { maxTotalTurns: undefined } } },
-      { runtime: { waveBudget: { maxTotalTurns: 0 } } },
-      { runtime: { waveBudget: { maxTotalTurns: -5 } } },
-      { runtime: { waveBudget: { maxTotalTurns: 2.5 } } },
-      { runtime: { waveBudget: { maxDurationMin: 0 } } },
-      { runtime: { waveBudget: { maxDurationMin: -1 } } },
-      { runtime: { waveBudget: { maxDurationMin: Number.POSITIVE_INFINITY } } },
-      { runtime: { waveBudget: { maxDurationMin: 1e-9 } } },
-      { runtime: { waveBudget: { maxParallelBranches: 0 } } },
-      { runtime: { waveBudget: { maxParallelBranches: -2 } } },
-      { runtime: { waveBudget: { maxParallelBranches: 1.5 } } },
-      { runtime: { waveBudget: { maxTotalTurns: 60, maxDurationMs: 60_000 } } },
-      { runtime: { waveBudget: { maxTotalTurns: 60, extra: true } } },
       { runtime: { defaultPermissionMode: 'yolo' } },
-      { runtime: { waveBudget: { maxTotalTurns: 60 }, defaultPermissionMode: 'ask' } },
-      { runtime: { waveBudget: { maxTotalTurns: 60 }, fileIsolationMode: 'none' } },
-      { runtime: { waveBudget: { maxTotalTurns: 60 }, maxResidentProcesses: 20 } },
+      { runtime: { fileIsolationMode: 'none' } },
+      { runtime: { maxResidentProcesses: 20 } },
       { commons: { dir: '/tmp/commons' } },
     ]) {
       expect(() => TeamPatchSchema.parse(invalid)).toThrow();

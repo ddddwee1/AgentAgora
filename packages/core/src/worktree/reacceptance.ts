@@ -11,7 +11,7 @@ export interface MergeReacceptanceBinding {
   readonly obligationId?: string;
   readonly worktreeId: string;
   readonly repoRoot?: string;
-  /** Recorded target branch ref (`'refs/heads/...'`), `null` for positively verified detached HEAD, or `undefined` for legacy records. */
+  /** Recorded target branch ref (`'refs/heads/...'`), `null` for positively verified detached HEAD, or omitted by a caller before binding. */
   readonly targetBranch?: string | null;
   readonly mergedCommitSha: string;
   /** Cumulative set of all unclosed required merged commit SHAs that a single immutable candidate MUST descend from. */
@@ -45,7 +45,7 @@ function resolveObligationRepoRoot(store: WorkspaceStateStore, binding: MergeRea
 function resolveCommitOid(repoRoot: string | null, ref: string): string | null {
   const trimmed = ref.trim();
   if (!trimmed || !repoRoot || !existsSync(repoRoot)) return null;
-  const resolved = probeGit(repoRoot, ['rev-parse', '--verify', '--quiet', `${trimmed}^{commit}`]);
+  const resolved = probeGit(repoRoot, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${trimmed}^{commit}`]);
   if (!resolved) return null;
   const lower = resolved.trim().toLowerCase();
   return FULL_OID_PATTERN.test(lower) ? lower : null;
@@ -69,230 +69,68 @@ function normalizeVersionRefForStorage(repoRoot: string | null, ref: string): st
   return FULL_OID_PATTERN.test(trimmed) ? trimmed.toLowerCase() : trimmed;
 }
 
-/**
- * Checks whether `candidateRef` / `resolvedCandidateOid` matches ANY entry in `forbiddenRefs`,
- * resolving each stored forbidden ref live to a lowercase 40-char OID so abbreviated, full-length,
- * and uppercase/lowercase variants are NEVER able to bypass the forbidden set (including legacy DB entries).
- */
-function isCandidateInForbiddenRefs(
-  repoRoot: string | null,
-  forbiddenRefs: readonly string[] | undefined,
-  candidateRef: string,
-  resolvedCandidateOid: string | null,
-): boolean {
-  if (!forbiddenRefs || forbiddenRefs.length === 0) return false;
-  const rawCandidate = candidateRef.trim();
-  if (!rawCandidate) return false;
-  const lowerCandidate = rawCandidate.toLowerCase();
-  const normCandidateOid =
-    resolvedCandidateOid?.toLowerCase() ?? (FULL_OID_PATTERN.test(lowerCandidate) ? lowerCandidate : null);
-  for (const rawForbidden of forbiddenRefs) {
-    const fTrimmed = rawForbidden.trim();
-    if (!fTrimmed) continue;
-    if (fTrimmed === rawCandidate) return true;
-    const fLower = fTrimmed.toLowerCase();
-    if (COMMIT_SHA_PATTERN.test(fLower) && fLower === lowerCandidate) return true;
-    if (normCandidateOid && fLower === normCandidateOid) return true;
-    const resolvedForbiddenOid = resolveCommitOid(repoRoot, fTrimmed);
-    if (resolvedForbiddenOid) {
-      if (normCandidateOid && resolvedForbiddenOid === normCandidateOid) return true;
-      if (resolvedForbiddenOid === lowerCandidate) return true;
-    }
-  }
-  return false;
+type BranchError = 'TARGET_BRANCH_CHANGED' | 'MERGE_REACCEPTANCE_MISMATCH';
+type MergeTarget = {
+  repoRoot: string;
+  targetBranch?: string | null;
+  headCommitSha: string;
+  sourceCommitSha?: string;
+  branchMismatchCode?: BranchError;
+};
+
+function mismatch(message: string, code: BranchError = 'MERGE_REACCEPTANCE_MISMATCH'): never {
+  throw new AgoraCoreError(code, 409, message);
 }
 
 export function collectObligationRequiredShas(binding: MergeReacceptanceBinding): string[] {
-  const shas = new Set<string>();
-  if (binding.mergedCommitSha?.trim()) shas.add(binding.mergedCommitSha.trim());
-  for (const sha of binding.requiredCommitShas ?? []) {
-    if (sha?.trim()) shas.add(sha.trim());
-  }
-  return [...shas];
+  return [...new Set([binding.mergedCommitSha, ...binding.requiredCommitShas ?? []].map(s => s.trim()).filter(Boolean))];
 }
 
-function formatTargetBranch(branch: string | null | undefined): string {
-  return branch === null ? '<detached HEAD>' : branch === undefined ? '<unrecorded>' : branch;
+// Read HEAD's actual branch every time a durable boundary is crossed. A caller's
+// branch is an assertion, including null for a positively identified detached HEAD.
+function targetIdentity(root: string | null, expected?: string | null, code?: BranchError) {
+  if (!root || !existsSync(root)) mismatch('Target repository is unavailable');
+  const state = readGitBranchState(root);
+  if (!state.ok) mismatch('Cannot verify live target branch: ' + state.error);
+  if (expected !== undefined && state.branch !== expected) mismatch('Target branch changed in ' + root, code);
+  return { root, branch: state.branch };
 }
 
-/**
- * Unconditionally reads live Git branch state in `repoRoot` (failing closed on unreadable Git state).
- * Any explicit `expectedBranch` acts strictly as an extra assertion and NEVER substitutes for live reading.
- */
-function readAndAssertLiveTargetBranch(
-  repoRoot: string,
-  expectedBranch?: string | null,
-  mismatchCode: 'TARGET_BRANCH_CHANGED' | 'MERGE_REACCEPTANCE_MISMATCH' = 'MERGE_REACCEPTANCE_MISMATCH',
-): string | null {
-  if (!existsSync(repoRoot)) {
-    throw new AgoraCoreError(
-      'MERGE_REACCEPTANCE_MISMATCH',
-      409,
-      `Target repository "${repoRoot}" is unavailable to verify live branch state`,
-    );
-  }
-  const branchState = readGitBranchState(repoRoot);
-  if (!branchState.ok) {
-    throw new AgoraCoreError(
-      'MERGE_REACCEPTANCE_MISMATCH',
-      409,
-      `Cannot verify live target branch state in "${repoRoot}": ${branchState.error}`,
-    );
-  }
-  if (expectedBranch !== undefined && branchState.branch !== expectedBranch) {
-    throw new AgoraCoreError(
-      mismatchCode,
-      409,
-      `Target repository "${repoRoot}" live branch ${formatTargetBranch(branchState.branch)} does not match expected target branch ${formatTargetBranch(expectedBranch)}`,
-    );
-  }
-  return branchState.branch;
+type Target = ReturnType<typeof targetIdentity>;
+
+function fixedCommit(root: string, ref: string) {
+  return resolveFixedCommitSha(root, ref) ?? mismatch('A fixed Git commit is required: ' + ref);
 }
 
-/**
- * Unified target-identity verifier shared across ALL five entry points:
- * pre-merge guard, rebind (`requireReacceptance`/`upsert`), candidate submit, candidate review, and closure.
- * - Requires EVERY obligation to resolve to ONE SINGLE existing canonical `repoRoot` (missing or multiple roots => fail closed).
- * - Unconditionally reads live `readGitBranchState(repoRoot)` (explicit `expectedTargetBranch` only asserts equality, never substitutes).
- * - Enforces `.every(...)`: EVERY obligation with `targetBranch !== undefined` MUST strictly equal the live branch.
- */
-export function verifyObligationsTargetIdentity(
-  store: WorkspaceStateStore,
-  taskId: string,
-  obligations: readonly MergeReacceptanceBinding[],
-  options?: {
-    readonly expectedRepoRoot?: string;
-    readonly expectedTargetBranch?: string | null;
-    readonly branchMismatchCode?: 'TARGET_BRANCH_CHANGED' | 'MERGE_REACCEPTANCE_MISMATCH';
-  },
-):
-  | { readonly ok: true; readonly repoRoot: string; readonly liveBranch: string | null }
-  | { readonly ok: false; readonly code: 'TARGET_BRANCH_CHANGED' | 'MERGE_REACCEPTANCE_MISMATCH'; readonly reason: string } {
-  const branchCode = options?.branchMismatchCode ?? 'MERGE_REACCEPTANCE_MISMATCH';
-  const expectedRoot = options?.expectedRepoRoot !== undefined ? canonicalRepoRoot(options.expectedRepoRoot) : null;
-  if (options?.expectedRepoRoot !== undefined && (!expectedRoot || !existsSync(expectedRoot))) {
-    return {
-      ok: false,
-      code: 'MERGE_REACCEPTANCE_MISMATCH',
-      reason: `target repository "${options.expectedRepoRoot}" for task "${taskId}" is unavailable to verify unclosed merge reacceptance obligations`,
-    };
+// A new merge may start on a previously rejected HEAD. Rebinding to, or
+// delivering, that exact forbidden version is never permitted.
+function checkCoverage(store: WorkspaceStateStore, target: Target, sha: string,
+  records: readonly MergeReacceptanceBinding[], delivery: boolean, code?: BranchError) {
+  const { root, branch } = target;
+  const required = new Set<string>();
+  const forbidden = new Set<string>();
+  for (const ob of records) {
+    if (resolveObligationRepoRoot(store, ob) !== root) mismatch('Merge records span different repositories');
+    if (ob.targetBranch !== undefined && ob.targetBranch !== branch)
+      mismatch('Target branch changed for ' + ob.mergedCommitSha, code);
+    for (const ref of collectObligationRequiredShas(ob)) required.add(ref);
+    if (delivery) for (const ref of ob.forbiddenVersionRefs ?? []) forbidden.add(ref);
   }
-
-  let unifiedRoot: string | null = expectedRoot;
-  for (const ob of obligations) {
-    const obRoot = resolveObligationRepoRoot(store, ob);
-    if (!obRoot || !existsSync(obRoot)) {
-      return {
-        ok: false,
-        code: 'MERGE_REACCEPTANCE_MISMATCH',
-        reason: `cannot verify merge reacceptance obligation "${ob.mergedCommitSha}" for task "${taskId}" because repository root "${obRoot ?? '<unknown>'}" is unavailable`,
-      };
-    }
-    if (unifiedRoot === null) {
-      unifiedRoot = obRoot;
-    } else if (obRoot !== unifiedRoot) {
-      return {
-        ok: false,
-        code: 'MERGE_REACCEPTANCE_MISMATCH',
-        reason: `merge reacceptance obligations for task "${taskId}" span conflicting repository roots ("${unifiedRoot}" vs "${obRoot}")`,
-      };
-    }
+  const resolved = new Set<string>();
+  for (const ref of required) {
+    const prior = fixedCommit(root, ref);
+    if (prior !== sha && !isAncestor(root, prior, sha)) mismatch('Commit ' + sha + ' does not include ' + prior);
+    resolved.add(prior);
   }
-
-  if (!unifiedRoot || !existsSync(unifiedRoot)) {
-    return {
-      ok: false,
-      code: 'MERGE_REACCEPTANCE_MISMATCH',
-      reason: `no valid repository root available to verify merge reacceptance obligations for task "${taskId}"`,
-    };
+  const blocked = new Set<string>();
+  for (const ref of forbidden) {
+    const oid = normalizeVersionRefForStorage(root, ref);
+    if (oid === sha) mismatch('Previously excluded commit ' + sha + ' cannot be delivered');
+    if (oid) blocked.add(oid);
   }
-
-  const branchState = readGitBranchState(unifiedRoot);
-  if (!branchState.ok) {
-    return {
-      ok: false,
-      code: 'MERGE_REACCEPTANCE_MISMATCH',
-      reason: `cannot verify live target branch state in "${unifiedRoot}": ${branchState.error}`,
-    };
-  }
-  const liveBranch = branchState.branch;
-
-  if (options?.expectedTargetBranch !== undefined && liveBranch !== options.expectedTargetBranch) {
-    return {
-      ok: false,
-      code: branchCode,
-      reason: `target repository "${unifiedRoot}" live branch ${formatTargetBranch(liveBranch)} does not match expected target branch ${formatTargetBranch(options.expectedTargetBranch)}`,
-    };
-  }
-
-  for (const ob of obligations) {
-    if (ob.targetBranch !== undefined && ob.targetBranch !== liveBranch) {
-      return {
-        ok: false,
-        code: branchCode,
-        reason: `target repository "${unifiedRoot}" live branch ${formatTargetBranch(liveBranch)} does not match recorded merge reacceptance target ${formatTargetBranch(ob.targetBranch)} for obligation "${ob.mergedCommitSha}"`,
-      };
-    }
-  }
-
-  return { ok: true, repoRoot: unifiedRoot, liveBranch };
+  return { required: resolved, forbidden: blocked };
 }
 
-function isStrictAncestor(repoRoot: string, maybeOlder: string, newer: string): boolean {
-  if (!maybeOlder || !newer || !existsSync(repoRoot)) return false;
-  const resolvedOlder = resolveCommitOid(repoRoot, maybeOlder);
-  const resolvedNewer = resolveCommitOid(repoRoot, newer);
-  if (!resolvedOlder || !resolvedNewer || resolvedOlder === resolvedNewer) return false;
-  return isAncestor(repoRoot, resolvedOlder, resolvedNewer);
-}
-
-/**
- * Checks whether `candidateSha` conflicts with any existing unclosed obligation in the same canonical `repoRoot`
- * (either matching `forbiddenVersionRefs` after full 40-char lowercase OID resolution, or a strict historical ancestor of any required commit SHA).
- */
-function findHistoricalConflictAgainstObligations(
-  store: WorkspaceStateStore,
-  obligations: readonly MergeReacceptanceBinding[],
-  candidateRepoRoot: string | null,
-  candidateSha: string,
-): { readonly obligation: MergeReacceptanceBinding; readonly reason: string } | null {
-  const ref = candidateSha.trim();
-  if (!ref) return null;
-  for (const ob of obligations) {
-    const obRoot = resolveObligationRepoRoot(store, ob);
-    if (candidateRepoRoot && obRoot && candidateRepoRoot !== obRoot) continue;
-    const checkRoot =
-      obRoot && existsSync(obRoot)
-        ? obRoot
-        : candidateRepoRoot && existsSync(candidateRepoRoot)
-          ? candidateRepoRoot
-          : null;
-    const resolvedCandidate = resolveCommitOid(checkRoot, ref);
-    if (isCandidateInForbiddenRefs(checkRoot, ob.forbiddenVersionRefs, ref, resolvedCandidate)) {
-      return {
-        obligation: ob,
-        reason: `commit "${resolvedCandidate ?? ref}" is in forbiddenVersionRefs of unclosed merge obligation "${ob.mergedCommitSha}" and cannot be bound or accepted`,
-      };
-    }
-    if (checkRoot && resolvedCandidate) {
-      for (const reqSha of collectObligationRequiredShas(ob)) {
-        if (isStrictAncestor(checkRoot, resolvedCandidate, reqSha)) {
-          return {
-            obligation: ob,
-            reason: `commit "${resolvedCandidate}" is a strict historical ancestor of unclosed merge obligation "${reqSha}" and cannot be bound or accepted`,
-          };
-        }
-      }
-    }
-  }
-  return null;
-}
-
-/**
- * Shared affected task collector used identically by BOTH pre-merge checks (`assertAffectedMergeTargetsValid`)
- * and post-merge settlement (`requireReacceptance`): covers primary task plus all non-cancelled/non-failed
- * merged sibling tasks in the same Wave and canonical `repoRoot`.
- */
 export function collectAffectedReacceptanceTaskIds(
   store: WorkspaceStateStore,
   wt: WorktreeRecord,
@@ -315,145 +153,33 @@ export function collectAffectedReacceptanceTaskIds(
   return [...affected];
 }
 
-/**
- * Phase-1 pre-merge guard for a single task:
- * Unconditionally reads live Git branch state (explicit `targetBranch` only asserts equality), verifies
- * unified target identity across ALL unclosed obligations, and requires current `HEAD` to contain ALL required SHAs.
- */
-export function assertMergeTargetMatchesObligations(
-  store: WorkspaceStateStore,
-  taskId: string,
-  target: {
-    readonly repoRoot: string;
-    readonly targetBranch?: string | null;
-    readonly headCommitSha: string;
-    readonly branchMismatchCode?: 'TARGET_BRANCH_CHANGED' | 'MERGE_REACCEPTANCE_MISMATCH';
-  },
-): void {
-  const targetRoot = canonicalRepoRoot(target.repoRoot);
-  if (!targetRoot || !existsSync(targetRoot)) {
-    throw new AgoraCoreError(
-      'MERGE_REACCEPTANCE_MISMATCH',
-      409,
-      `Cannot merge for task "${taskId}": target repository "${target.repoRoot}" is unavailable to verify unclosed merge reacceptance obligations`,
-    );
-  }
-  const branchCode = target.branchMismatchCode ?? 'TARGET_BRANCH_CHANGED';
-  const liveBranch = readAndAssertLiveTargetBranch(targetRoot, target.targetBranch, branchCode);
 
-  const obligations = getMergeReacceptanceObligations(store, taskId);
-  if (obligations.length === 0) return;
-
-  const identity = verifyObligationsTargetIdentity(store, taskId, obligations, {
-    expectedRepoRoot: targetRoot,
-    expectedTargetBranch: liveBranch,
-    branchMismatchCode: branchCode,
-  });
-  if (!identity.ok) {
-    throw new AgoraCoreError(identity.code, 409, identity.reason);
-  }
-
-  const resolvedHead = resolveFixedCommitSha(identity.repoRoot, target.headCommitSha);
-  if (!resolvedHead) {
-    throw new AgoraCoreError(
-      'MERGE_REACCEPTANCE_MISMATCH',
-      409,
-      `Cannot merge for task "${taskId}": target HEAD "${target.headCommitSha}" is not a valid commit SHA in "${identity.repoRoot}"`,
-    );
-  }
-  for (const ob of obligations) {
-    for (const reqSha of collectObligationRequiredShas(ob)) {
-      const resolvedReq = resolveCommitOid(identity.repoRoot, reqSha);
-      if (!resolvedReq || !isAncestor(identity.repoRoot, resolvedReq, resolvedHead)) {
-        throw new AgoraCoreError(
-          'MERGE_REACCEPTANCE_MISMATCH',
-          409,
-          `Cannot merge for task "${taskId}": target HEAD "${resolvedHead}" does not contain unclosed merge obligation "${reqSha}"`,
-        );
-      }
-    }
-  }
+export function assertMergeTargetMatchesObligations(store: WorkspaceStateStore, taskId: string, input: MergeTarget) {
+  const code = input.branchMismatchCode ?? 'TARGET_BRANCH_CHANGED';
+  const target = targetIdentity(canonicalRepoRoot(input.repoRoot), input.targetBranch, code);
+  checkCoverage(store, target, fixedCommit(target.root, input.headCommitSha),
+    getMergeReacceptanceObligations(store, taskId), false, code);
 }
 
-/**
- * Full pre-merge guard (called both pre-lock and Phase-1 post-lock in `WorktreeManager.mergeWorktree`):
- * Covers the EXACT same affected task set (`collectAffectedReacceptanceTaskIds`) as `requireReacceptance`,
- * verifying every affected task's unclosed obligations AND automatic worktree `auto.branch`/`auto.verify` ancestry
- * BEFORE any Git merge is executed.
- */
-export function assertAffectedMergeTargetsValid(
-  store: WorkspaceStateStore,
-  wt: WorktreeRecord,
-  target: {
-    readonly repoRoot: string;
-    readonly targetBranch?: string | null;
-    readonly headCommitSha: string;
-    readonly sourceCommitSha?: string;
-    readonly branchMismatchCode?: 'TARGET_BRANCH_CHANGED' | 'MERGE_REACCEPTANCE_MISMATCH';
-  },
-): void {
-  const targetRoot = canonicalRepoRoot(target.repoRoot);
-  if (!targetRoot || !existsSync(targetRoot) || targetRoot !== canonicalRepoRoot(wt.repoRoot)) {
-    throw new AgoraCoreError(
-      'MERGE_REACCEPTANCE_MISMATCH',
-      409,
-      `Cannot merge worktree "${wt.worktreeId}": target repository "${target.repoRoot}" is unavailable`,
-    );
-  }
-  const branchCode = target.branchMismatchCode ?? 'TARGET_BRANCH_CHANGED';
-  const liveBranch = readAndAssertLiveTargetBranch(targetRoot, target.targetBranch, branchCode);
-  const resolvedHead = resolveFixedCommitSha(targetRoot, target.headCommitSha);
-  if (!resolvedHead || resolvedHead !== resolveCommitOid(targetRoot, 'HEAD')) {
-    throw new AgoraCoreError(
-      'MERGE_REACCEPTANCE_MISMATCH',
-      409,
-      `Cannot merge worktree "${wt.worktreeId}": target HEAD "${target.headCommitSha}" is not a valid commit SHA in "${targetRoot}"`,
-    );
-  }
-
-  // Even --no-ff produces no new commit if the source is already integrated.
-  // Check that known result before recording an intent or taking either lock.
-  const noOp = target.sourceCommitSha && isAncestor(targetRoot, target.sourceCommitSha, resolvedHead);
-  const affectedTaskIds = collectAffectedReacceptanceTaskIds(store, wt);
-  const checkIds = affectedTaskIds.length > 0 ? affectedTaskIds : [wt.taskId];
-  for (const taskId of checkIds) {
-    const task = store.getTask(taskId);
-    if (!task) continue;
-    assertMergeTargetMatchesObligations(store, taskId, {
-      repoRoot: targetRoot,
-      targetBranch: liveBranch,
-      headCommitSha: resolvedHead,
-      branchMismatchCode: branchCode,
-    });
-    if (noOp) {
-      const conflict = findHistoricalConflictAgainstObligations(
-        store, getMergeReacceptanceObligations(store, taskId), targetRoot, resolvedHead);
-      if (conflict) throw new AgoraCoreError('MERGE_REACCEPTANCE_MISMATCH', 409, conflict.reason);
-    }
-    const auto = store.getSetting<AutomaticTree>('autoTree:' + taskId);
-    if (auto) {
-      const automaticTree = store.getWorktreeRecord(auto.id);
-      if (automaticTree && (automaticTree.taskId !== taskId || canonicalRepoRoot(automaticTree.repoRoot) !== targetRoot)) {
-        throw new AgoraCoreError('MERGE_REACCEPTANCE_MISMATCH', 409, 'Automatic worktree does not match merge target');
-      }
-      if (auto.branch && liveBranch !== auto.branch) {
-        throw new AgoraCoreError(
-          branchCode,
-          409,
-          `Cannot merge for automatic worktree task "${taskId}": target branch ${formatTargetBranch(liveBranch)} does not match expected branch "${auto.branch}"`,
-        );
-      }
-      if (auto.verify) {
-        const resolvedVerify = resolveCommitOid(targetRoot, auto.verify);
-        if (!resolvedVerify || !isAncestor(targetRoot, resolvedVerify, resolvedHead)) {
-          throw new AgoraCoreError(
-            'MERGE_REACCEPTANCE_MISMATCH',
-            409,
-            `Cannot merge for automatic worktree task "${taskId}": target HEAD "${resolvedHead}" does not include automatic verification commit "${auto.verify}"`,
-          );
-        }
-      }
-    }
+export function assertAffectedMergeTargetsValid(store: WorkspaceStateStore, wt: WorktreeRecord, input: MergeTarget) {
+  const code = input.branchMismatchCode ?? 'TARGET_BRANCH_CHANGED';
+  const target = targetIdentity(canonicalRepoRoot(input.repoRoot), input.targetBranch, code);
+  const { root, branch } = target;
+  if (root !== canonicalRepoRoot(wt.repoRoot)) mismatch('Worktree belongs to another repository');
+  const head = fixedCommit(root, input.headCommitSha);
+  if (head !== resolveCommitOid(root, 'HEAD')) mismatch('Target HEAD changed before merge');
+  // Even --no-ff can leave HEAD unchanged if source is already integrated.
+  const noOp = !!input.sourceCommitSha && isAncestor(root, input.sourceCommitSha, head);
+  for (const id of collectAffectedReacceptanceTaskIds(store, wt)) {
+    checkCoverage(store, target, head, getMergeReacceptanceObligations(store, id), noOp, code);
+    const auto = store.getSetting<AutomaticTree>('autoTree:' + id);
+    if (!auto) continue;
+    const checkout = store.getWorktreeRecord(auto.id);
+    if (checkout && (checkout.taskId !== id || canonicalRepoRoot(checkout.repoRoot) !== root))
+      mismatch('Automatic worktree does not match merge target');
+    if (branch !== auto.branch) mismatch('Automatic worktree target branch changed', code);
+    if (auto.verify && !isAncestor(root, fixedCommit(root, auto.verify), head))
+      mismatch('Target HEAD no longer contains the pending merge');
   }
 }
 
@@ -489,458 +215,78 @@ export function saveMergeReacceptanceObligations(
   store.setSetting('mergeReacceptance:' + taskId, obligations.length ? obligations : undefined);
 }
 
-export function getMergeReacceptanceBinding(
-  store: WorkspaceStateStore,
-  taskId: string,
-): MergeReacceptanceBinding | null {
-  return getMergeReacceptanceObligations(store, taskId).at(-1) ?? null;
-}
-
-export function clearMergeReacceptanceBinding(store: WorkspaceStateStore, taskId: string): void {
-  store.setSetting('mergeReacceptance:' + taskId, undefined);
-}
-
-/**
- * Strictly validates and records a merge reacceptance obligation:
- * - Unconditionally reads live `readGitBranchState(repoRoot)` (explicit `incoming.targetBranch` only asserts equality, never substitutes).
- * - Resolves `mergedCommitSha`, `requiredCommitShas`, and `forbiddenVersionRefs` to canonical lowercase 40-char Git OIDs when resolvable.
- * - If unclosed obligations already exist, verifies unified target identity (`verifyObligationsTargetIdentity`), checks full 40-char OID
- *   forbidden set + strict ancestor history, and requires `.every(...)` coverage of ALL existing required SHAs.
- * - Accumulates `requiredCommitShas` and `forbiddenVersionRefs` monotonically (never laundering forbidden refs).
- */
-export function upsertMergeReacceptanceObligation(
-  store: WorkspaceStateStore,
-  taskId: string,
-  incoming: MergeReacceptanceBinding,
-): MergeReacceptanceBinding {
-  const existing = getMergeReacceptanceObligations(store, taskId);
-  const incomingRoot = resolveObligationRepoRoot(store, incoming);
-  const incomingRef = incoming.mergedCommitSha.trim();
-  if (!incomingRef) {
-    throw new AgoraCoreError('MERGE_REACCEPTANCE_MISMATCH', 409, 'Merge reacceptance requires a non-empty commit SHA');
-  }
-  if (!incomingRoot || !existsSync(incomingRoot)) {
-    throw new AgoraCoreError(
-      'MERGE_REACCEPTANCE_MISMATCH',
-      409,
-      `Cannot bind merge reacceptance for task "${taskId}" to "${incomingRef}": repository root is unavailable`,
-    );
-  }
-
-  // Unconditionally read live Git branch state; any explicit incoming.targetBranch ONLY asserts equality!
-  const incomingBranch = readAndAssertLiveTargetBranch(
-    incomingRoot,
-    incoming.targetBranch,
-    'MERGE_REACCEPTANCE_MISMATCH',
-  );
-
-  const resolvedIncoming = resolveFixedCommitSha(incomingRoot, incomingRef);
-  if (!resolvedIncoming) {
-    throw new AgoraCoreError(
-      'MERGE_REACCEPTANCE_MISMATCH',
-      409,
-      `Cannot bind merge reacceptance for task "${taskId}": "${incomingRef}" is not a valid fixed Git commit SHA in "${incomingRoot}"`,
-    );
-  }
-
-  const allRequired = new Set<string>([resolvedIncoming]);
-  for (const sha of collectObligationRequiredShas(incoming)) {
-    const resolvedReq = resolveCommitOid(incomingRoot, sha);
-    if (!resolvedReq) {
-      throw new AgoraCoreError(
-        'MERGE_REACCEPTANCE_MISMATCH',
-        409,
-        `Cannot bind merge reacceptance for task "${taskId}": required commit "${sha}" does not exist in "${incomingRoot}"`,
-      );
-    }
-    if (!isAncestor(incomingRoot, resolvedReq, resolvedIncoming)) {
-      throw new AgoraCoreError(
-        'MERGE_REACCEPTANCE_MISMATCH',
-        409,
-        `Cannot bind merge reacceptance for task "${taskId}": commit "${resolvedIncoming}" does not cover required commit "${resolvedReq}"`,
-      );
-    }
-    allRequired.add(resolvedReq);
-  }
-
-  const forbidden = new Set<string>();
-  for (const ref of incoming.forbiddenVersionRefs ?? []) {
-    const norm = normalizeVersionRefForStorage(incomingRoot, ref);
-    if (norm) forbidden.add(norm);
-  }
-  const rejectedIds = new Set<string>(incoming.rejectedArtifactIds ?? []);
-
-  if (existing.length > 0) {
-    const identity = verifyObligationsTargetIdentity(store, taskId, existing, {
-      expectedRepoRoot: incomingRoot,
-      expectedTargetBranch: incomingBranch,
-      branchMismatchCode: 'MERGE_REACCEPTANCE_MISMATCH',
-    });
-    if (!identity.ok) {
-      throw new AgoraCoreError('MERGE_REACCEPTANCE_MISMATCH', 409, identity.reason);
-    }
-    const historicalConflict = findHistoricalConflictAgainstObligations(
-      store,
-      existing,
-      incomingRoot,
-      resolvedIncoming,
-    );
-    if (historicalConflict) {
-      throw new AgoraCoreError('MERGE_REACCEPTANCE_MISMATCH', 409, historicalConflict.reason);
-    }
-
-    for (const prev of existing) {
-      for (const reqSha of collectObligationRequiredShas(prev)) {
-        const resolvedReq = resolveCommitOid(incomingRoot, reqSha);
-        if (!resolvedReq || !isAncestor(incomingRoot, resolvedReq, resolvedIncoming)) {
-          throw new AgoraCoreError(
-            'MERGE_REACCEPTANCE_MISMATCH',
-            409,
-            `Cannot rebind merge reacceptance for task "${taskId}" to "${resolvedIncoming}": commit does not cover existing unclosed merge obligation "${reqSha}"`,
-          );
-        }
-        allRequired.add(resolvedReq);
-        if (resolvedReq !== resolvedIncoming) {
-          forbidden.add(resolvedReq);
-        }
-      }
-      for (const ref of prev.forbiddenVersionRefs ?? []) {
-        const norm = normalizeVersionRefForStorage(incomingRoot, ref);
-        if (norm) forbidden.add(norm);
-      }
-      for (const artId of prev.rejectedArtifactIds ?? []) rejectedIds.add(artId);
-    }
-  }
-
-  if (isCandidateInForbiddenRefs(incomingRoot, [...forbidden], resolvedIncoming, resolvedIncoming)) {
-    throw new AgoraCoreError(
-      'MERGE_REACCEPTANCE_MISMATCH',
-      409,
-      `Commit "${resolvedIncoming}" is forbidden by cumulative merge reacceptance obligations and cannot be bound`,
-    );
-  }
-
+// Fold all outstanding commits into the new binding. Only a candidate
+// covering their entire history in this repository and branch may replace it.
+export function upsertMergeReacceptanceObligation(store: WorkspaceStateStore, taskId: string,
+  incoming: MergeReacceptanceBinding): MergeReacceptanceBinding {
+  const target = targetIdentity(resolveObligationRepoRoot(store, incoming), incoming.targetBranch);
+  const sha = fixedCommit(target.root, incoming.mergedCommitSha);
+  const previous = getMergeReacceptanceObligations(store, taskId);
+  const records = [...previous, incoming];
+  const {required, forbidden} = checkCoverage(store, target, sha, records, true);
+  for (const prior of required) if (prior !== sha) forbidden.add(prior);
+  const rejected = new Set(records.flatMap(ob => ob.rejectedArtifactIds ?? []));
   const normalized: MergeReacceptanceBinding = {
-    ...incoming,
-    obligationId: incoming.obligationId ?? `mro-${randomUUID().slice(0, 8)}`,
-    repoRoot: incomingRoot,
-    targetBranch: incomingBranch,
-    mergedCommitSha: resolvedIncoming,
-    requiredCommitShas: [...allRequired],
-    forbiddenVersionRefs: [...forbidden],
-    ...(rejectedIds.size > 0 ? { rejectedArtifactIds: [...rejectedIds] } : {}),
+    ...incoming, obligationId: incoming.obligationId ?? 'mro-' + randomUUID().slice(0, 8),
+    repoRoot: target.root, targetBranch: target.branch, mergedCommitSha: sha,
+    requiredCommitShas: [...required], forbiddenVersionRefs: [...forbidden],
+    ...(rejected.size ? { rejectedArtifactIds: [...rejected] } : {}),
   };
   saveMergeReacceptanceObligations(store, taskId, [normalized]);
   return normalized;
 }
 
-/** Preserves all cumulative merge reacceptance obligations after rejection until a single candidate covers all obligations. */
-export function markMergeReacceptanceRejected(
-  store: WorkspaceStateStore,
-  taskId: string,
-  bindingOrArtifactId: MergeReacceptanceBinding | string,
-  maybeRejectedArtifactId?: string,
-): MergeReacceptanceBinding | null {
-  const rejectedArtifactId = typeof bindingOrArtifactId === 'string' ? bindingOrArtifactId : maybeRejectedArtifactId!;
-  const targetBinding = typeof bindingOrArtifactId === 'string' ? null : bindingOrArtifactId;
-  const obligations = getMergeReacceptanceObligations(store, taskId);
-  if (obligations.length === 0) {
-    if (!targetBinding) return null;
-    return upsertMergeReacceptanceObligation(store, taskId, {
-      ...targetBinding,
-      status: 'rejected_awaiting_superseding',
-      rejectedArtifactIds: [...new Set([...(targetBinding.rejectedArtifactIds ?? []), rejectedArtifactId])],
-    });
-  }
-  let matchedAny = false;
-  let updatedTarget: MergeReacceptanceBinding | null = null;
-  const nextList = obligations.map((ob) => {
-    const matches =
-      (ob.artifactId !== '' && ob.artifactId === rejectedArtifactId) ||
-      (targetBinding !== null &&
-        ((ob.obligationId && targetBinding.obligationId && ob.obligationId === targetBinding.obligationId) ||
-          (ob.artifactId === targetBinding.artifactId && ob.mergedCommitSha === targetBinding.mergedCommitSha)));
-    if (!matches) return ob;
-    matchedAny = true;
-    updatedTarget = {
-      ...ob,
-      status: 'rejected_awaiting_superseding',
-      rejectedArtifactIds: [...new Set([...(ob.rejectedArtifactIds ?? []), rejectedArtifactId])],
-    };
-    return updatedTarget;
-  });
-  if (!matchedAny) {
-    let transitionedAwaiting = false;
-    for (let i = 0; i < nextList.length; i++) {
-      const ob = nextList[i]!;
-      if (ob.status === 'awaiting_verification_submission') {
-        transitionedAwaiting = true;
-        updatedTarget = {
-          ...ob,
-          status: 'rejected_awaiting_superseding',
-          rejectedArtifactIds: [...new Set([...(ob.rejectedArtifactIds ?? []), rejectedArtifactId])],
-        };
-        nextList[i] = updatedTarget;
-      }
-    }
-    if (!transitionedAwaiting) {
-      const lastIdx = nextList.length - 1;
-      const last = nextList[lastIdx]!;
-      updatedTarget = {
-        ...last,
-        status: 'rejected_awaiting_superseding',
-        rejectedArtifactIds: [...new Set([...(last.rejectedArtifactIds ?? []), rejectedArtifactId])],
-      };
-      nextList[lastIdx] = updatedTarget;
-    }
-  }
-  saveMergeReacceptanceObligations(store, taskId, nextList);
-  return updatedTarget;
+export function markMergeReacceptanceRejected(store: WorkspaceStateStore, taskId: string, artifactId: string) {
+  const records = getMergeReacceptanceObligations(store, taskId);
+  if (!records.length) return;
+  const exact = records.some(ob => ob.artifactId === artifactId);
+  const awaiting = records.some(ob => ob.status === 'awaiting_verification_submission');
+  saveMergeReacceptanceObligations(store, taskId, records.map(ob => {
+    const matches = exact ? ob.artifactId === artifactId :
+      awaiting ? ob.status === 'awaiting_verification_submission' : ob === records.at(-1);
+    return matches ? { ...ob, status: 'rejected_awaiting_superseding',
+      rejectedArtifactIds: [...new Set([...(ob.rejectedArtifactIds ?? []), artifactId])] } : ob;
+  }));
 }
 
-/** Records a post-rejection merge reacceptance obligation cumulatively (e.g. when a legacy automatic worktree's merged verify commit is rejected). */
-export function setRejectedMergeReacceptanceObligation(
-  store: WorkspaceStateStore,
-  taskId: string,
-  input: {
-    readonly worktreeId: string;
-    readonly repoRoot: string;
-    readonly targetBranch?: string | null;
-    readonly mergedCommitSha: string;
-    readonly attemptId: string;
-    readonly artifactId: string;
-    readonly taskRevision: number;
-    readonly forbiddenVersionRefs?: readonly string[];
-  },
-): MergeReacceptanceBinding {
-  const repoRoot = canonicalRepoRoot(input.repoRoot);
-  const resolvedMerged = repoRoot ? resolveCommitOid(repoRoot, input.mergedCommitSha) : null;
-  const mergedKey = resolvedMerged ?? input.mergedCommitSha.trim().toLowerCase();
-  const forbidden = new Set<string>();
-  const addForbidden = (rawRef?: string | null) => {
-    if (!rawRef) return;
-    const norm = normalizeVersionRefForStorage(repoRoot, rawRef);
-    if (norm && norm.toLowerCase() !== mergedKey) {
-      forbidden.add(norm);
+type Candidate = {mode: 'submit'; versionRef: string} |
+  {mode: 'review'; artifactId: string; attemptId: string; versionRef: string; verdict?: 'accepted' | 'rejected'};
+
+export function validateCandidateAgainstMergeObligations(store: WorkspaceStateStore,
+  task: Pick<StoredTask, 'taskId' | 'revision'>, candidate: Candidate) {
+  const records = getMergeReacceptanceObligations(store, task.taskId);
+  if (!records.length) return {ok:true, matchesExactBinding:false} as const;
+  const pending = records.filter(ob => ob.status === 'pending_reacceptance' && ob.taskRevision === task.revision);
+  if (candidate.mode === 'submit' && pending.length) return {
+    ok:false, code:'MERGE_REACCEPTANCE_LOCKED', reason:'Task is bound to merge artifact ' + pending.at(-1)!.artifactId,
+  } as const;
+  try {
+    const root = resolveObligationRepoRoot(store, records[0]!);
+    if (candidate.mode === 'review' && pending.length) {
+      const matches = pending.some(ob => ob.artifactId === candidate.artifactId && ob.attemptId === candidate.attemptId &&
+        (ob.mergedCommitSha === candidate.versionRef || (root && fixedCommit(root, ob.mergedCommitSha) === fixedCommit(root, candidate.versionRef))));
+      if (!matches) mismatch('Merge artifact, attempt or version changed');
     }
-  };
-  for (const ref of input.forbiddenVersionRefs ?? []) addForbidden(ref);
-  for (const existingArt of store.listArtifacts(taskId)) {
-    addForbidden(existingArt.versionRef);
+    // A rejection keeps the obligation. A submission or acceptance must prove ancestry.
+    if (candidate.mode === 'submit' || candidate.verdict !== 'rejected') {
+      const target = targetIdentity(root);
+      checkCoverage(store, target, fixedCommit(target.root, candidate.versionRef), records, true);
+    }
+    return {ok:true, matchesExactBinding:pending.length > 0} as const;
+  } catch (error) {
+    if (!(error instanceof AgoraCoreError)) throw error;
+    return {ok:false, code:'MERGE_REACCEPTANCE_MISMATCH', reason:error.message} as const;
   }
-  return upsertMergeReacceptanceObligation(store, taskId, {
-    worktreeId: input.worktreeId,
-    repoRoot: input.repoRoot,
-    ...(input.targetBranch !== undefined ? { targetBranch: input.targetBranch } : {}),
-    mergedCommitSha: resolvedMerged ?? input.mergedCommitSha,
-    requiredCommitShas: [resolvedMerged ?? input.mergedCommitSha],
-    attemptId: input.attemptId,
-    artifactId: input.artifactId,
-    taskRevision: input.taskRevision,
-    status: 'rejected_awaiting_superseding',
-    forbiddenVersionRefs: [...forbidden],
-    rejectedArtifactIds: [input.artifactId],
-  });
 }
 
-/**
- * Validates that a candidate artifact `versionRef` legitimately covers/supersedes ALL required SHAs of `binding`:
- * - Rejects pre-merge/historical forbidden refs (resolving stored & candidate SHAs to full lowercase 40-char OIDs).
- * - Rejects mutable refs or non-commit strings; requires a real fixed Git commit SHA in `repoRoot`.
- * - Requires EVERY required commit SHA in `binding` to be an ancestor of (or equal to) the candidate commit in `repoRoot`.
- */
-export function validateSupersedingMergeVersion(
-  store: WorkspaceStateStore,
-  binding: MergeReacceptanceBinding,
-  candidateVersionRef: string,
-): { readonly ok: true; readonly resolvedSha: string } | { readonly ok: false; readonly reason: string } {
-  const ref = candidateVersionRef.trim();
-  if (!ref) {
-    return {
-      ok: false,
-      reason: `merge reacceptance for commit "${binding.mergedCommitSha}" requires a non-empty commit SHA`,
-    };
-  }
-  const repoRoot = resolveObligationRepoRoot(store, binding);
-  if (!repoRoot || !existsSync(repoRoot)) {
-    return {
-      ok: false,
-      reason: `cannot verify ancestry against merged commit "${binding.mergedCommitSha}" because repository root is unavailable`,
-    };
-  }
-  if (isCandidateInForbiddenRefs(repoRoot, binding.forbiddenVersionRefs, ref, null)) {
-    return {
-      ok: false,
-      reason: `version "${ref}" predates merged commit "${binding.mergedCommitSha}" and cannot replace merge reacceptance`,
-    };
-  }
-  if (!COMMIT_SHA_PATTERN.test(ref)) {
-    return {
-      ok: false,
-      reason: `version "${ref}" is not a fixed Git commit SHA covering merged commit "${binding.mergedCommitSha}"`,
-    };
-  }
-  const resolvedSha = resolveFixedCommitSha(repoRoot, ref);
-  if (!resolvedSha) {
-    return {
-      ok: false,
-      reason: `commit "${ref}" does not exist in repository "${repoRoot}" to supersede merged commit "${binding.mergedCommitSha}"`,
-    };
-  }
-  if (isCandidateInForbiddenRefs(repoRoot, binding.forbiddenVersionRefs, ref, resolvedSha)) {
-    return {
-      ok: false,
-      reason: `commit "${resolvedSha}" predates merged commit "${binding.mergedCommitSha}" and cannot replace merge reacceptance`,
-    };
-  }
-  const requiredShas = collectObligationRequiredShas(binding);
-  for (const reqSha of requiredShas) {
-    const resolvedReq = resolveCommitOid(repoRoot, reqSha);
-    if (!resolvedReq || !isAncestor(repoRoot, resolvedReq, resolvedSha)) {
-      return {
-        ok: false,
-        reason: `commit "${resolvedSha}" does not include/supersede required merged commit "${reqSha}"`,
-      };
-    }
-  }
-  return { ok: true, resolvedSha };
-}
-
-/**
- * Validates that a SINGLE immutable candidate satisfies ALL unclosed merge reacceptance obligations for `task`:
- * - `exactPendingList` matches ONLY `status === 'pending_reacceptance'` (or legacy `undefined`), NOT `'awaiting_verification_submission'` or `'rejected_awaiting_superseding'`.
- * - NEVER short-circuits on `exactPending` to skip checking other obligations.
- * - NEVER allows partial stripping (`.some`); enforces unified target identity (single canonical `repoRoot` + live branch matching EVERY obligation) and `.every(...)` coverage across ALL obligations and ALL required SHAs.
- * - Allows explicit `verdict === 'rejected'` to reject and preserve/transition obligations to `'rejected_awaiting_superseding'`.
- */
-export function validateCandidateAgainstMergeObligations(
-  store: WorkspaceStateStore,
-  task: Pick<StoredTask, 'taskId' | 'revision'>,
-  candidate: { readonly mode: 'submit'; readonly versionRef: string } | {
-    readonly mode: 'review';
-    readonly artifactId: string;
-    readonly attemptId: string;
-    readonly versionRef: string;
-    readonly verdict?: 'accepted' | 'rejected';
-  },
-):
-  | { readonly ok: true; readonly matchesExactBinding: boolean }
-  | { readonly ok: false; readonly code: 'MERGE_REACCEPTANCE_LOCKED' | 'MERGE_REACCEPTANCE_MISMATCH'; readonly reason: string } {
-  const obligations = getMergeReacceptanceObligations(store, task.taskId);
-  if (obligations.length === 0) {
-    return { ok: true, matchesExactBinding: false };
-  }
-
-  const exactPendingList = obligations.filter(
-    (ob) => (ob.status ?? 'pending_reacceptance') === 'pending_reacceptance' && ob.taskRevision === task.revision,
-  );
-  let matchesExactBinding = false;
-  if (candidate.mode === 'submit') {
-    if (exactPendingList.length > 0) {
-      const exactPending = exactPendingList.at(-1)!;
-      return {
-        ok: false,
-        code: 'MERGE_REACCEPTANCE_LOCKED',
-        reason: `Task "${task.taskId}" (rev=${task.revision}) is locked to merge reacceptance artifact "${exactPending.artifactId}" for merged commit "${exactPending.mergedCommitSha}"`,
-      };
-    }
-  } else if (exactPendingList.length > 0) {
-    const matched = exactPendingList.find((ob) => {
-      if (candidate.artifactId !== ob.artifactId || candidate.attemptId !== ob.attemptId) return false;
-      if (candidate.versionRef === ob.mergedCommitSha) return true;
-      const obRoot = resolveObligationRepoRoot(store, ob);
-      const candOid = resolveCommitOid(obRoot, candidate.versionRef);
-      const obOid = resolveCommitOid(obRoot, ob.mergedCommitSha);
-      return candOid !== null && obOid !== null && candOid === obOid;
-    });
-    if (!matched) {
-      const expected = exactPendingList.at(-1)!;
-      return {
-        ok: false,
-        code: 'MERGE_REACCEPTANCE_MISMATCH',
-        reason: `task ${task.taskId} requires reacceptance of merged commit ${expected.mergedCommitSha} via artifact ${expected.artifactId}`,
-      };
-    }
-    matchesExactBinding = true;
-    // Allow explicit rejection of the bound pending merge reacceptance artifact to mark `rejected_awaiting_superseding`.
-    if (candidate.verdict === 'rejected') {
-      return { ok: true, matchesExactBinding: true };
-    }
-  } else if (candidate.verdict === 'rejected') {
-    // Allow explicit rejection of submitted verification/superseding candidates while keeping all obligations active.
-    return { ok: true, matchesExactBinding: false };
-  }
-
-  // Unified target identity verification across ALL obligations: single canonical repoRoot + live branch matching EVERY obligation.
-  const targetIdentity = verifyObligationsTargetIdentity(store, task.taskId, obligations, {
-    branchMismatchCode: 'MERGE_REACCEPTANCE_MISMATCH',
-  });
-  if (!targetIdentity.ok) {
-    return {
-      ok: false,
-      code: 'MERGE_REACCEPTANCE_MISMATCH',
-      reason: targetIdentity.reason,
-    };
-  }
-
-  const historicalConflict = findHistoricalConflictAgainstObligations(
-    store,
-    obligations,
-    targetIdentity.repoRoot,
-    candidate.versionRef,
-  );
-  if (historicalConflict) {
-    return {
-      ok: false,
-      code: 'MERGE_REACCEPTANCE_MISMATCH',
-      reason: historicalConflict.reason,
-    };
-  }
-
-  // Enforce strict `.every(...)` coverage: the SINGLE candidate MUST cover ALL obligations and ALL required SHAs!
-  for (const ob of obligations) {
-    const check = validateSupersedingMergeVersion(store, ob, candidate.versionRef);
-    if (!check.ok) {
-      return {
-        ok: false,
-        code: 'MERGE_REACCEPTANCE_MISMATCH',
-        reason: check.reason,
-      };
-    }
-  }
-
-  return { ok: true, matchesExactBinding };
-}
-
-/**
- * Atomically clears ALL unclosed merge reacceptance obligations ONLY when the SINGLE accepted artifact
- * legitimately covers EVERY unclosed obligation and required SHA. Never strips obligations one by one.
- */
-export function reconcileMergeReacceptanceOnAcceptance(
-  store: WorkspaceStateStore,
-  task: StoredTask,
-  acceptedArtifact: Artifact,
-): {
-  readonly remainingCount: number;
-  readonly nextTaskStatus?: StoredTask['status'];
-  readonly nextArtifact?: Artifact;
-} {
-  const obligations = getMergeReacceptanceObligations(store, task.taskId);
-  if (obligations.length === 0) {
-    return { remainingCount: 0 };
-  }
+export function reconcileMergeReacceptanceOnAcceptance(store: WorkspaceStateStore, task: StoredTask, artifact: Artifact) {
+  if (!getMergeReacceptanceObligations(store, task.taskId).length) return;
   const check = validateCandidateAgainstMergeObligations(store, task, {
-    mode: 'review',
-    artifactId: acceptedArtifact.artifactId,
-    attemptId: acceptedArtifact.attemptId,
-    versionRef: acceptedArtifact.versionRef,
-    verdict: 'accepted',
+    mode:'review', artifactId:artifact.artifactId, attemptId:artifact.attemptId,
+    versionRef:artifact.versionRef, verdict:'accepted',
   });
-  if (!check.ok) {
-    throw new AgoraCoreError(check.code, 409, `Cannot clear merge reacceptance obligations: ${check.reason}`);
-  }
-  clearMergeReacceptanceBinding(store, task.taskId);
-  return { remainingCount: 0 };
+  if (!check.ok) throw new AgoraCoreError(check.code, 409, check.reason);
+  saveMergeReacceptanceObligations(store, task.taskId, []);
 }
 
 export function findPendingMergeReacceptanceForTask(
@@ -1022,30 +368,8 @@ export function requireReacceptance(
 ): Artifact[] {
   const primary = store.getTask(wt.taskId);
   if (!primary || settled(store.getWave(primary.waveId)?.status)) return [];
-  const incomingRoot = canonicalRepoRoot(wt.repoRoot);
-  if (!incomingRoot || !existsSync(incomingRoot)) {
-    throw new AgoraCoreError(
-      'MERGE_REACCEPTANCE_MISMATCH',
-      409,
-      `Cannot require merge reacceptance for "${mergedCommitSha}": repository root "${wt.repoRoot}" is unavailable`,
-    );
-  }
-  // Unconditionally read live Git branch state; any explicit options.targetBranch ONLY asserts equality!
-  const incomingTargetBranch = readAndAssertLiveTargetBranch(
-    incomingRoot,
-    options?.targetBranch,
-    'MERGE_REACCEPTANCE_MISMATCH',
-  );
-  const normalizedMergedSha = resolveFixedCommitSha(incomingRoot, mergedCommitSha);
-  if (!normalizedMergedSha) {
-    throw new AgoraCoreError(
-      'MERGE_REACCEPTANCE_MISMATCH',
-      409,
-      `Cannot require merge reacceptance: "${mergedCommitSha}" is not a valid fixed Git commit SHA in "${incomingRoot}"`,
-    );
-  }
-
-  const autoTree = (id: string) => store.getSetting<AutomaticTree>('autoTree:' + id);
+  const target = targetIdentity(canonicalRepoRoot(wt.repoRoot), options?.targetBranch);
+  const version = fixedCommit(target.root, mergedCommitSha);
   const affected = collectAffectedReacceptanceTaskIds(store, wt);
 
   return store.transaction(() => {
@@ -1053,123 +377,45 @@ export function requireReacceptance(
     for (const taskId of affected) {
       const task = store.getTask(taskId);
       if (!task) continue;
-      const auto = autoTree(taskId);
-      const existingObligations = getMergeReacceptanceObligations(store, taskId);
-      if (existingObligations.length > 0) {
-        assertMergeTargetMatchesObligations(store, taskId, {
-          repoRoot: incomingRoot,
-          targetBranch: incomingTargetBranch,
-          headCommitSha: normalizedMergedSha,
-          branchMismatchCode: 'MERGE_REACCEPTANCE_MISMATCH',
-        });
-        const histConflict = findHistoricalConflictAgainstObligations(
-          store,
-          existingObligations,
-          incomingRoot,
-          normalizedMergedSha,
-        );
-        if (histConflict) {
-          throw new AgoraCoreError('MERGE_REACCEPTANCE_MISMATCH', 409, histConflict.reason);
-        }
-      }
-
-      const buildNormalizedForbidden = (extraRefs: readonly (string | undefined | null)[]): string[] => {
-        const forbidden = new Set<string>();
-        const addRef = (raw?: string | null) => {
-          if (!raw) return;
-          const norm = normalizeVersionRefForStorage(incomingRoot, raw);
-          if (norm && norm.toLowerCase() !== normalizedMergedSha) {
-            forbidden.add(norm);
-          }
-        };
-        for (const existingArt of store.listArtifacts(taskId)) {
-          addRef(existingArt.versionRef);
-        }
-        addRef(wt.baseCommitSha);
-        addRef(wt.headCommitSha);
-        for (const extra of extraRefs) addRef(extra);
-        return [...forbidden];
-      };
-
+      const auto = store.getSetting<AutomaticTree>('autoTree:' + taskId);
+      const previous = store.listArtifacts(taskId);
+      const latest = previous.at(-1);
       if (auto) {
         if (taskId !== wt.taskId && !auto.verify && task.status !== 'succeeded') continue;
-        if (!['pending', 'ready', 'awaiting_review', 'succeeded'].includes(task.status)) continue;
-        if (auto.branch && incomingTargetBranch !== auto.branch) {
-          throw new AgoraCoreError(
-            'MERGE_REACCEPTANCE_MISMATCH',
-            409,
-            `Automatic worktree task "${taskId}" target branch ${formatTargetBranch(incomingTargetBranch)} does not match expected branch "${auto.branch}"`,
-          );
-        }
-        const autoRequired = new Set<string>([normalizedMergedSha]);
-        let priorAutoVerifyNorm: string | null = null;
-        if (auto.verify) {
-          priorAutoVerifyNorm = resolveCommitOid(incomingRoot, auto.verify);
-          if (!priorAutoVerifyNorm || !isAncestor(incomingRoot, priorAutoVerifyNorm, normalizedMergedSha)) {
-            throw new AgoraCoreError(
-              'MERGE_REACCEPTANCE_MISMATCH',
-              409,
-              `Commit "${normalizedMergedSha}" does not include/supersede automatic worktree verification commit "${auto.verify}" for task "${taskId}"`,
-            );
-          }
-          autoRequired.add(priorAutoVerifyNorm);
-        }
-        const autoWt = store.getWorktreeRecord(auto.id);
-        const forbidden = buildNormalizedForbidden([
-          autoWt?.baseCommitSha,
-          autoWt?.headCommitSha,
-          auto.approved,
-          priorAutoVerifyNorm && priorAutoVerifyNorm !== normalizedMergedSha ? priorAutoVerifyNorm : null,
-        ]);
-        const bumped = store.updateTask(taskId, { status: 'ready', bumpRevision: true });
-        store.setSetting('autoTree:' + taskId, { ...auto, approved: undefined, issue: undefined, verify: normalizedMergedSha });
-        upsertMergeReacceptanceObligation(store, taskId, {
-          worktreeId: auto.id,
-          repoRoot: incomingRoot,
-          targetBranch: incomingTargetBranch,
-          mergedCommitSha: normalizedMergedSha,
-          requiredCommitShas: [...autoRequired],
-          attemptId: '',
-          artifactId: '',
-          taskRevision: bumped.revision,
-          status: 'awaiting_verification_submission',
-          forbiddenVersionRefs: forbidden,
-        });
-        store.appendEvent('worktree.validation_required', { taskId, worktreeId: auto.id, version: normalizedMergedSha });
-        continue;
-      }
-      const latest = store.listArtifacts(taskId).at(-1);
-      const latestNorm = latest?.versionRef ? resolveCommitOid(incomingRoot, latest.versionRef) : null;
-      if (
-        existingObligations.length === 0 &&
-        latest?.verdict === 'accepted' &&
-        (latest.versionRef === normalizedMergedSha || latestNorm === normalizedMergedSha)
-      ) {
-        continue;
-      }
-      const forbidden = buildNormalizedForbidden([]);
+        if (!['pending','ready','awaiting_review','succeeded'].includes(task.status)) continue;
+        if (target.branch !== auto.branch) mismatch('Automatic worktree target branch changed');
+      } else if (!getMergeReacceptanceObligations(store, taskId).length && latest?.verdict === 'accepted' &&
+          resolveFixedCommitSha(target.root, latest.versionRef) === version) continue;
 
-      const bumped = store.updateTask(taskId, { status: 'awaiting_review', bumpRevision: true });
-      const { attemptId } = store.createAttempt({
-        taskId, taskRevision: bumped.revision, executorAgentId: task.assignee,
-        turnId: `merge-turn-${wt.worktreeId}-${randomUUID().slice(0, 6)}`,
-        retryReason: 'worktree_merge_reacceptance:' + wt.worktreeId,
-      });
-      store.updateAttemptStatus(attemptId, 'succeeded');
-      const artifact = store.createArtifact({ taskId, attemptId, kind: 'git_commit', versionRef: normalizedMergedSha, checksPassed });
+      const checkout = auto && store.getWorktreeRecord(auto.id);
+      const forbidden = new Set<string>();
+      for (const ref of [wt.baseCommitSha, wt.headCommitSha, checkout?.baseCommitSha, checkout?.headCommitSha,
+          auto?.approved, auto?.verify, ...previous.map(a => a.versionRef)]) {
+        const norm = ref && normalizeVersionRefForStorage(target.root, ref);
+        if (norm && norm !== version) forbidden.add(norm);
+      }
+
+      const updated = store.updateTask(taskId, {status:auto ? 'ready' : 'awaiting_review', bumpRevision:true});
+      let attemptId = '', artifactId = '';
+      if (auto) {
+        store.setSetting('autoTree:' + taskId, {...auto, approved:undefined, issue:undefined, verify:version});
+        store.appendEvent('worktree.validation_required', { taskId, worktreeId:auto.id, version });
+      } else {
+        const attempt = store.createAttempt({
+          taskId, taskRevision:updated.revision, executorAgentId:task.assignee,
+          turnId:'merge-turn-' + randomUUID(), retryReason:'worktree_merge_reacceptance:' + wt.worktreeId,
+        });
+        attemptId = attempt.attemptId;
+        store.updateAttemptStatus(attemptId, 'succeeded');
+        const artifact = store.createArtifact({taskId, attemptId, kind:'git_commit', versionRef:version, checksPassed});
+        artifactId = artifact.artifactId;
+        artifacts.push(artifact);
+      }
       upsertMergeReacceptanceObligation(store, taskId, {
-        worktreeId: wt.worktreeId,
-        repoRoot: incomingRoot,
-        targetBranch: incomingTargetBranch,
-        mergedCommitSha: normalizedMergedSha,
-        requiredCommitShas: [normalizedMergedSha],
-        attemptId,
-        artifactId: artifact.artifactId,
-        taskRevision: bumped.revision,
-        status: 'pending_reacceptance',
-        forbiddenVersionRefs: forbidden,
+        worktreeId:auto?.id ?? wt.worktreeId, repoRoot:target.root, targetBranch:target.branch, mergedCommitSha:version,
+        requiredCommitShas:auto?.verify ? [auto.verify] : [], attemptId, artifactId, taskRevision:updated.revision,
+        status:auto ? 'awaiting_verification_submission' : 'pending_reacceptance', forbiddenVersionRefs:[...forbidden],
       });
-      artifacts.push(artifact);
     }
     return artifacts;
   });

@@ -9,7 +9,7 @@ describe('resume recovery', () => {
       // (1) Transient openSession failure with resumeIntentId -> task stays ready & resumeIntent stays queued, retry delivers acceptedResults!
       {
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: 'wv-r4-p14-open', goal: 'openSession retry', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: 'wv-r4-p14-open', goal: 'openSession retry' });
         const child = env.orch.store.createTask({
           taskId: 't-r4-p14-child', waveId: wave.waveId, projectId: 'p1', title: 'Child', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
         });
@@ -79,7 +79,7 @@ describe('resume recovery', () => {
       // (2) Inject `activeIntervalStartedAt = null` DB error during prompt-exception cleanup AND after normal completed commit!
       {
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: 'wv-r4-p14-end', goal: 'onWorkerBranchEnded fault', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: 'wv-r4-p14-end', goal: 'onWorkerBranchEnded fault' });
         const t1 = env.orch.store.createTask({
           taskId: 't-r4-p14-end-1', waveId: wave.waveId, projectId: 'p1', title: 'Prompt throw + end throw', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
         });
@@ -125,14 +125,13 @@ describe('resume recovery', () => {
       }
     });
 
-    it('[R1-P1-4] rolls back WaveBudgetTracker pending closure on nested transaction rollback AND enforces all 3 reconcile branches (accept/abort/retry-clean) on undispatched intents', async () => {
+    it('[R1-P1-4] rolls back WaveTracker pending closure on nested transaction rollback AND enforces all 3 reconcile branches (accept/abort/retry-clean) on undispatched intents', async () => {
       // --- (1) Nested budget rollback: flushPendingClosure succeeds inside outer claim tx which then throws -> pending closure MUST roll back so idle time is NEVER billed! ---
       {
         const env = makeSimpleEnv();
         const wave = env.orch.store.createWave({
           waveId: 'wv-r6-nested-budget',
           goal: 'nested budget rollback',
-          budget: { maxTotalTurns: 10, maxDurationMs: 1000, maxParallelBranches: 2 },
         });
         const t1 = env.orch.store.createTask({
           taskId: 't-r6-nb-1', waveId: wave.waveId, projectId: 'p1', title: 'Turn 1', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
@@ -160,21 +159,21 @@ describe('resume recovery', () => {
         env.orch.store.updateWave = origUpdateWave;
         expect(env.orch.store.getWave(wave.waveId)?.activeIntervalStartedAt).not.toBeNull();
 
-        // Advance clock by 1050ms while idle (> maxDurationMs=1000ms)
+        // Advance the clock during idle time.
         env.clock.advance(1050);
 
-        // (1a) Direct outer transaction calling consumeTurnOrThrow (which flushes pending closure inside nested savepoint!) and then rolling back:
+        // (1a) Direct outer transaction calling recordTurnStarted (which flushes pending closure inside nested savepoint!) and then rolling back:
         expect(() =>
           env.orch.store.transaction(() => {
-            env.orch.budgetTracker.consumeTurnOrThrow(wave.waveId);
-            throw new Error('outer tx rolled back after consumeTurnOrThrow');
+            env.orch.waveTracker.recordTurnStarted(wave.waveId);
+            throw new Error('outer tx rolled back after recordTurnStarted');
           }),
         ).toThrow('outer tx rolled back');
         expect(env.orch.store.getWave(wave.waveId)?.activeIntervalStartedAt).not.toBeNull();
         expect(env.orch.store.getWave(wave.waveId)?.totalTurnsUsed).toBe(1);
-        expect(env.orch.budgetTracker.getEffectiveActiveDurationMs(wave.waveId)).toBe(50);
+        expect(env.orch.waveTracker.getEffectiveActiveDurationMs(wave.waveId)).toBe(50);
 
-        // (1b) Full dispatchTaskAttempt path while pending closure is STILL deferred: pre-reserve check fails closure once (transient BUSY), clock advances 1ms during reserveResidentSlot so claim-tx flush succeeds, then createExecutionIntent throws -> outer claim tx rolls back BOTH SQLite AND pending closure!
+        // The turn transaction must roll back a pending interval flush with the claim.
         const origReserve = env.orch.scheduler.reserveResidentSlot.bind(env.orch.scheduler);
         let preReserveBusyHits = 0;
         env.orch.store.updateWave = (id, patch) => {
@@ -193,7 +192,7 @@ describe('resume recovery', () => {
         env.orch.store.createExecutionIntent = (params) => {
           if (!injectedClaimRollback) {
             injectedClaimRollback = true;
-            throw new Error('simulated claim tx failure after consumeTurnOrThrow');
+            throw new Error('simulated claim tx failure after recordTurnStarted');
           }
           return origCreateEi(params);
         };
@@ -209,12 +208,11 @@ describe('resume recovery', () => {
         expect(preReserveBusyHits).toBe(1);
         expect(injectedClaimRollback).toBe(true);
 
-        // CRITICAL: Outer tx rolled back SQLite AND WaveBudgetTracker rolled back its pending closure!
-        // Effective active duration MUST still be 50ms (NOT 1101ms), budget MUST NOT be exhausted!
+        // CRITICAL: Outer tx rolled back SQLite AND WaveTracker rolled back its pending closure!
+        // Effective active duration MUST still be 50ms after rollback.
         expect(env.orch.store.getWave(wave.waveId)?.activeIntervalStartedAt).not.toBeNull();
         expect(env.orch.store.getWave(wave.waveId)?.totalTurnsUsed).toBe(1);
-        expect(env.orch.budgetTracker.getEffectiveActiveDurationMs(wave.waveId)).toBe(50);
-        expect(env.orch.budgetTracker.checkBudget(wave.waveId)).toEqual({ exhausted: false });
+        expect(env.orch.waveTracker.getEffectiveActiveDurationMs(wave.waveId)).toBe(50);
 
         // Retrying Turn 2 succeeds cleanly and persists exact 100ms active duration (50ms + 50ms, 0ms idle billed)!
         const done2 = await env.orch.dispatchTaskAttempt(t2.taskId, { prompt: 'turn 2 ok' });
@@ -229,7 +227,7 @@ describe('resume recovery', () => {
       // --- (2) All 3 reconciliation branches (`accept` rejected, `abort` clean release, `retry-clean` resume preservation) on undispatched intents ---
       const setupUndispatchedReconcile = async (suffix: string) => {
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: `wv-r6-undisp-${suffix}`, goal: 'undispatched 3-branch', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: `wv-r6-undisp-${suffix}`, goal: 'undispatched 3-branch' });
         const child = env.orch.store.createTask({
           taskId: `t-r6-child-${suffix}`, waveId: wave.waveId, projectId: 'p1', title: 'Child', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
         });
@@ -351,7 +349,7 @@ describe('resume recovery', () => {
       // --- (3) Per-ExecutionIntent metadata isolation: reconciling a later undispatched attempt at rev=1 MUST NOT re-queue or cancel an already-consumed ri1 (WG1) at rev=1! ---
       {
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: 'wv-r6-meta-iso', goal: 'per-intent meta isolation', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: 'wv-r6-meta-iso', goal: 'per-intent meta isolation' });
         const c1 = env.orch.store.createTask({
           taskId: 't-r6-mi-c1', waveId: wave.waveId, projectId: 'p1', title: 'Child 1', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
         });
@@ -462,7 +460,7 @@ describe('resume recovery', () => {
       // --- (4) Dispatched-intent abort marks leased inbox `unknown` (never stuck `leased` and never falsely `queued`) and cleans up executionIntentMeta ---
       {
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: 'wv-r6-disp-abort', goal: 'dispatched abort inbox unknown', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: 'wv-r6-disp-abort', goal: 'dispatched abort inbox unknown' });
         const task = env.orch.store.createTask({
           taskId: 't-r6-disp-abort', waveId: wave.waveId, projectId: 'p1', title: 'Dispatched abort', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
           targetDir: join(env.dir, 'p1'),
@@ -496,7 +494,7 @@ describe('resume recovery', () => {
     it('[R1-P1-4] keeps same-revision sibling queued resumes intact, refuses resurrecting cancelled tasks, and validates exact leaseOwner/waitGroup on undispatched retry-clean', async () => {
       const makeBoundUndispatchedScenario = async (suffix: string) => {
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: `wv-r7-p14-${suffix}`, goal: 'r7 p14', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: `wv-r7-p14-${suffix}`, goal: 'r7 p14' });
         const makeChild = (idx: number) => {
           const c = env.orch.store.createTask({
             taskId: `t-r7-c${idx}-${suffix}`, waveId: wave.waveId, projectId: 'p1', title: `Child ${idx}`, assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
@@ -595,7 +593,7 @@ describe('resume recovery', () => {
           verdict: 'accepted',
         });
         expect(reviewed.taskStatus).toBe('succeeded');
-        const sumDone = env.orch.budgetTracker.evaluateWaveSummary(wave.waveId);
+        const sumDone = env.orch.waveTracker.evaluateWaveSummary(wave.waveId);
         expect(sumDone).toMatchObject({ status: 'succeeded', exitCode: 0, pendingReconciliations: [] });
       }
 
@@ -677,7 +675,7 @@ describe('resume recovery', () => {
 
     it('[R2-NEW-P0 #4] closes 0->1 dependency adoption race during reserve() wait so initial dispatch yields cleanly to mode=resume with full acceptedResults', async () => {
       const env = makeSimpleEnv();
-      const wave = env.orch.store.createWave({ waveId: 'wv-r8-reserve-race', goal: '0->1 reserve race', budget: env.orch.config.runtime.waveBudget });
+      const wave = env.orch.store.createWave({ waveId: 'wv-r8-reserve-race', goal: '0->1 reserve race' });
       const upDone = env.orch.store.createTask({
         taskId: 't-r8-up-done', waveId: wave.waveId, projectId: 'p1', title: 'Accepted upstream', assignee: 'p1/pm', acceptor: 'chief', acceptanceCriteria: 'ok', status: 'succeeded',
       });
@@ -755,7 +753,7 @@ describe('resume recovery', () => {
 
     it.each(['mid-turn', 'after-turn'])('[R1-P1-4 #1] wakes a task on the second same-revision ResumeIntent (%s) and accepts the final artifact', async (arrival) => {
       const env = makeSimpleEnv();
-      const wave = env.orch.store.createWave({ waveId: 'wv-r8-midturn-ri2', goal: 'mid-turn ri2 arrival', budget: env.orch.config.runtime.waveBudget });
+      const wave = env.orch.store.createWave({ waveId: 'wv-r8-midturn-ri2', goal: 'mid-turn ri2 arrival' });
       const makeDoneChild = (idx: number) => {
         const c = env.orch.store.createTask({
           taskId: `t-r8-mt-c${idx}`, waveId: wave.waveId, projectId: 'p1', title: `Child ${idx}`, assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
@@ -836,7 +834,7 @@ describe('resume recovery', () => {
 
     it('[R1-P1-4 #2] verifies attempt.taskId ownership and legal attempt.status before any reconciliation mutation or markNeedsReconciliation', async () => {
       const env = makeSimpleEnv();
-      const wave = env.orch.store.createWave({ waveId: 'wv-r8-att-guard', goal: 'attempt ownership & status guard', budget: env.orch.config.runtime.waveBudget });
+      const wave = env.orch.store.createWave({ waveId: 'wv-r8-att-guard', goal: 'attempt ownership & status guard' });
       const taskA = env.orch.store.createTask({
         taskId: 't-r8-att-a', waveId: wave.waveId, projectId: 'p1', title: 'Task A', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
         targetDir: join(env.dir, 'p1'),
@@ -916,7 +914,7 @@ describe('resume recovery', () => {
       for (const originTurnEnded of [false, true] as const) {
         const suffix = originTurnEnded ? 'ended' : 'open';
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: `wv-r8-rec-${suffix}`, goal: 'no fake satisfied', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: `wv-r8-rec-${suffix}`, goal: 'no fake satisfied' });
         const task = env.orch.store.createTask({
           taskId: `t-r8-rec-${suffix}`, waveId: wave.waveId, projectId: 'p1', title: 'Corrupt WG task', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
           targetDir: join(env.dir, 'p1'),

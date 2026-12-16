@@ -635,7 +635,7 @@ describe('Phase 4: Shared Tool Ecosystem, Multi-Writer Worktrees & Collaboration
     orch.boot();
 
     try {
-      const wave = orch.store.createWave({ waveId: 'wv-wt', goal: 'Parallel coding', budget: orch.config.runtime.waveBudget });
+      const wave = orch.store.createWave({ waveId: 'wv-wt', goal: 'Parallel coding' });
       const t1 = orch.store.createTask({
         taskId: 't-wt-1',
         waveId: wave.waveId,
@@ -804,7 +804,7 @@ describe('Phase 4: Shared Tool Ecosystem, Multi-Writer Worktrees & Collaboration
     orch.boot();
 
     try {
-      const wave = orch.store.createWave({ waveId: 'wv-pre', goal: 'Presets', budget: orch.config.runtime.waveBudget });
+      const wave = orch.store.createWave({ waveId: 'wv-pre', goal: 'Presets' });
 
       // Cross-project worker MUST be rejected (403)!
       expect(() =>
@@ -929,7 +929,7 @@ describe('Phase 4: Shared Tool Ecosystem, Multi-Writer Worktrees & Collaboration
         summary: 'Unrelated tool promotion',
       });
       expect(unrelatedApr.decisionState).toBe('pending');
-      const wv2 = orch.store.createWave({ waveId: 'wv-unrelated', goal: 'Independent wave', budget: orch.config.runtime.waveBudget });
+      const wv2 = orch.store.createWave({ waveId: 'wv-unrelated', goal: 'Independent wave' });
       const tSolo = orch.store.createTask({
         taskId: 't-solo',
         waveId: wv2.waveId,
@@ -948,7 +948,7 @@ describe('Phase 4: Shared Tool Ecosystem, Multi-Writer Worktrees & Collaboration
         checksPassed: true,
       }).artifact;
       orch.reviewArtifact(pm1, 'cmd-solo-acc', { artifactId: as.artifactId, verdict: 'accepted' });
-      const soloSummary = orch.budgetTracker.evaluateWaveSummary(wv2.waveId);
+      const soloSummary = orch.waveTracker.evaluateWaveSummary(wv2.waveId);
       expect(soloSummary.status).toBe('succeeded');
       expect(soloSummary.exitCode).toBe(0);
     } finally {
@@ -992,7 +992,7 @@ describe('Phase 4: Shared Tool Ecosystem, Multi-Writer Worktrees & Collaboration
     orch.boot();
 
     try {
-      const wave = orch.store.createWave({ waveId: 'wv-hib', goal: 'Hibernate then worktree', budget: orch.config.runtime.waveBudget });
+      const wave = orch.store.createWave({ waveId: 'wv-hib', goal: 'Hibernate then worktree' });
       const task = orch.store.createTask({
         taskId: 't-hib-1',
         waveId: wave.waveId,
@@ -1052,7 +1052,7 @@ describe('Phase 4: Shared Tool Ecosystem, Multi-Writer Worktrees & Collaboration
     orch.boot();
 
     try {
-      const wave = orch.store.createWave({ waveId: 'wv-det', goal: 'Guard detached HEAD', budget: orch.config.runtime.waveBudget });
+      const wave = orch.store.createWave({ waveId: 'wv-det', goal: 'Guard detached HEAD' });
       const task = orch.store.createTask({
         taskId: 't-det-1',
         waveId: wave.waveId,

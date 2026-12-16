@@ -65,7 +65,7 @@ it.each(['pass', 'revise', 'unchanged'])('uses one task for author and assigned 
     for (const id of ['author', 'reviewer']) {
       orch.topologyManager.createWorker(pm, id, { agentId: 'p/' + id, engineKind: 'scripted-mock' });
     }
-    const { waveId } = orch.store.createWave({ goal: 'deliver', budget: orch.config.runtime.waveBudget });
+    const { waveId } = orch.store.createWave({ goal: 'deliver' });
     router = new RoleScopedMcpRouter(orch, auth);
     const delegate = (reviewerWorkerId: string) => router.callTool(auth.issue(pm), 'agora_handoff', {
       action: 'delegate', assignee: 'p/author', reviewerWorkerId, waveId, title: 'deliver', acceptanceCriteria: 'deliver',
@@ -137,7 +137,7 @@ it('sends current results once and lets the requesting task retrieve only its ad
     const store = orch.store;
     router = new RoleScopedMcpRouter(orch, auth);
     token = auth.issue(pm);
-    const { waveId } = store.createWave({ goal: 'resume', budget: orch.config.runtime.waveBudget });
+    const { waveId } = store.createWave({ goal: 'resume' });
     const { taskId } = store.createTask({ waveId, projectId: 'p', assignee: pm.agentId,
       title: 'resume', acceptor: 'chief', acceptanceCriteria: 'ok' });
     for (const id of ['old', 'new', 'unrelated']) {

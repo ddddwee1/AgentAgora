@@ -76,7 +76,6 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & 3-Pool Scheduler Load Matrix', () =>
       runtime: {
         concurrency: { chief: 1, pm: 2, worker: 4 },
         maxResidentProcesses: 5, // 1 PM + 4 parallel workers fit peak; PM2 & W5 trigger LRU idle worker hibernation preserving PMs!
-        waveBudget: { maxTotalTurns: 40, maxDurationMin: 30, maxParallelBranches: 4 },
       },
     });
 
@@ -104,7 +103,6 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & 3-Pool Scheduler Load Matrix', () =>
     const wave = orch.store.createWave({
       waveId: 'wave-4x1',
       goal: '4 requesters + 1 downstream',
-      budget: config.runtime.waveBudget,
     });
 
     // Open PM1 coordination session first -> must NOT be evicted when workers hit maxResidentProcesses!
@@ -131,7 +129,7 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & 3-Pool Scheduler Load Matrix', () =>
     for (const t of reqTasks) {
       expect(orch.store.getTask(t.taskId)?.status).toBe('waiting_dependency');
     }
-    expect(orch.budgetTracker.getActiveBranchCount(wave.waveId)).toBe(0);
+    expect(orch.waveTracker.getActiveBranchCount(wave.waveId)).toBe(0);
     expect(orch.scheduler.getStatusSnapshot(orch.store).worker.active).toBe(0);
 
     // PM2 & downstream Worker W5 both acquire slots cleanly (zero deadlock!) and trigger LRU hibernation of idle p1 workers (NOT p1/pm!)
@@ -171,7 +169,7 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & 3-Pool Scheduler Load Matrix', () =>
       ),
     );
     for (const t of reqTasks) orch.store.updateTask(t.taskId, { status: 'succeeded' });
-    expect(orch.budgetTracker.evaluateWaveSummary(wave.waveId).status).toBe('succeeded');
+    expect(orch.waveTracker.evaluateWaveSummary(wave.waveId).status).toBe('succeeded');
     await orch.shutdown();
   });
 
@@ -194,7 +192,6 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & 3-Pool Scheduler Load Matrix', () =>
     const wave = orch.store.createWave({
       waveId: 'wave-wg',
       goal: 'WaitGroup matrix',
-      budget: { maxTotalTurns: 40, maxDurationMs: 600_000, maxParallelBranches: 4 },
     });
 
     // --- Scenario 1: `any` (1-of-3) quorum cancels remaining 2 sibling tasks as `superseded_by_quorum` ---
@@ -468,7 +465,6 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & 3-Pool Scheduler Load Matrix', () =>
       runtime: {
         concurrency: { chief: 1, pm: 1, worker: 2 },
         maxResidentProcesses: 2,
-        waveBudget: { maxTotalTurns: 20, maxDurationMin: 30, maxParallelBranches: 2 },
       },
     });
     const orch = new AgoraOrchestrator({
@@ -487,7 +483,7 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & 3-Pool Scheduler Load Matrix', () =>
     }
     orch.boot();
 
-    const wave = orch.store.createWave({ waveId: 'w-low', goal: 'low-quota', budget: config.runtime.waveBudget });
+    const wave = orch.store.createWave({ waveId: 'w-low', goal: 'low-quota' });
     await orch.dispatchCoordinationTurn('p1/pm', { waveId: wave.waveId, prompt: 'pm-init' });
     clock.advance(10);
 

@@ -12,7 +12,7 @@ import { MemberModels, modelFailure } from '../org/models.js';
 import { PolicyGate } from '../policy/policy-gate.js';
 import { ReconciliationManager, setExecutionIntentMetadata } from '../reconcile/reconciliation-manager.js';
 import { ThreePoolScheduler } from '../scheduler/three-pool-scheduler.js';
-import { WaveBudgetTracker } from '../scheduler/wave-budget.js';
+import { WaveTracker } from '../scheduler/wave-tracker.js';
 import { type InboxDeliveryRecord, type StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import {
   WaitGroupEngine,
@@ -44,12 +44,12 @@ interface DispatchHost {
   readonly approvalHub: ApprovalHub;
   readonly policyGate: Pick<PolicyGate, 'validatePmTask'>;
   readonly models: Pick<MemberModels, 'requireReady' | 'block'>;
-  readonly parallel: Pick<ParallelWorktrees, 'assertBound'>;
+  readonly parallel: Pick<ParallelWorktrees, 'assertBound' | 'state' | 'deliver' | 'evidence'>;
   readonly worktreeManager: Pick<WorktreeManager, 'findUnsettledOperation'>;
   readonly reconciliationManager: Pick<ReconciliationManager, 'markNeedsReconciliation'>;
   readonly waitGroupEngine: Pick<WaitGroupEngine, 'markOriginTurnEnded' | 'onHumanBlockResolved' | 'onTargetTaskSucceeded'>;
   readonly lockManager: Pick<DirectoryWriteLockManager, 'inspect' | 'acquire' | 'release'>;
-  readonly budgetTracker: WaveBudgetTracker;
+  readonly waveTracker: WaveTracker;
   getProvider(kind: EngineKind): AgentSessionProvider;
   closeStaleModelSession(agentId: string): void;
 }
@@ -154,9 +154,9 @@ export class TurnDispatcher {
   }
 
   // Claim the session and pool before waiting for resident capacity. No attempt
-  // or turn budget is consumed while a previous resident is still shutting down.
+  // or turn accounting is consumed while a previous resident is still shutting down.
   private async reserve(hostSessionId: string, role: AgentPrincipal['role'], task?: {
-    targetDir: string | null; waveId: string; maxParallelBranches: number;
+    targetDir: string | null; waveId: string;
   }) {
     const { sessions } = this.hooks;
     const { scheduler, lockManager } = this.host;
@@ -173,13 +173,12 @@ export class TurnDispatcher {
     const pool = task ? taskPool(role) : role;
     const leaseId = (task ? 'lease-' : 'coord-') + randomUUID().slice(0, 8);
     const ownerToken = (task ? 'task-owner-' : 'coord-owner-') + randomUUID();
-    const limits = task && { waveId: task.waveId, maxParallelBranches: task.maxParallelBranches };
-    if (!scheduler.tryAcquireSlot({ role: pool, leaseId, ...limits })) {
+    if (!scheduler.tryAcquireSlot({ role: pool, leaseId })) {
       fail('POOL_CAPACITY_EXHAUSTED', 429, task
         ? `No concurrency capacity available in pool="${pool}" in wave="${task.waveId}"` : `Coordinator pool "${role}" is full`);
     }
     if (!sessions.tryAcquireHostSessionBusy(hostSessionId, ownerToken)) {
-      scheduler.releaseSlot(pool, leaseId, task?.waveId);
+      scheduler.releaseSlot(pool, leaseId);
       fail('SESSION_BUSY', 429, `Host session "${hostSessionId}" already has an active turn${task ? ' in progress' : ''}`);
     }
     let released = false;
@@ -187,7 +186,7 @@ export class TurnDispatcher {
       if (released) return;
       released = true;
       sessions.releaseHostSessionBusy(hostSessionId, ownerToken);
-      scheduler.releaseSlot(pool, leaseId, task?.waveId);
+      scheduler.releaseSlot(pool, leaseId);
     };
     try {
       const unpin = await scheduler.reserveResidentSlot(hostSessionId, role);
@@ -218,7 +217,7 @@ export class TurnDispatcher {
     readonly terminalEvent: AgoraEvent;
   }> {
     const { sessions, cancellingWaves } = this.hooks;
-    const { store, scheduler, budgetTracker, clock } = this.host;
+    const { store, scheduler, waveTracker, clock } = this.host;
     this.hooks.ensureReady();
     const taskBefore = required(store.getTask(taskId), 'Task', taskId);
     if (this.blocked(taskBefore)) conflict('TASK_NOT_RUNNABLE', `Task "${taskId}" is in non-runnable status "${taskBefore.status}"`);
@@ -253,7 +252,6 @@ export class TurnDispatcher {
     const wave = required(store.getWave(taskBefore.waveId), 'Wave', taskBefore.waveId);
     if (wave.cancelledByUser || cancellingWaves.has(wave.waveId))
       conflict('WAVE_CANCELLED', `Wave "${wave.waveId}" is cancelled or cancelling`);
-    budgetTracker.assertCanSpawnNewWork(wave.waveId);
 
     const blockedProject = this.hooks.isProjectPausedOrArchived(taskBefore.projectId);
     if (blockedProject) conflict('PROJECT_PAUSED',
@@ -295,7 +293,7 @@ export class TurnDispatcher {
     }
 
     const { leaseId, ownerToken, pool, abandon, unpin } = await this.reserve(hostSessionId, principal.role, {
-      targetDir, waveId: wave.waveId, maxParallelBranches: wave.budget.maxParallelBranches,
+      targetDir, waveId: wave.waveId,
     });
     let releaseResidentReservation: (() => void) | null = unpin;
 
@@ -324,7 +322,7 @@ export class TurnDispatcher {
 
     try {
       // Atomic pre-dispatch transaction: claim resume_intent + recheck worktree safety + create Attempt + acquire DirectoryWriteLock
-      // + persist ExecutionIntent + bind undelivered human answers + lease matching inbox deliveries + record turn budget!
+      // + persist ExecutionIntent + bind undelivered human answers + lease matching inbox deliveries + record turn accounting!
       const committed = store.transaction(() => {
         const freshTask = store.getTask(taskId)!;
         const freshWave = store.getWave(freshTask.waveId)!;
@@ -435,8 +433,7 @@ export class TurnDispatcher {
           }
         }
 
-        // Atomically check AND consume 1 Wave turn budget BEFORE creating Attempt/Intent/Lock!
-        budgetTracker.consumeTurnOrThrow(wave.waveId);
+        waveTracker.recordTurnStarted(wave.waveId);
 
         const att = store.createAttempt({
           taskId, turnId, taskRevision: freshTask.revision, executorAgentId: principal.agentId,
@@ -501,10 +498,10 @@ export class TurnDispatcher {
       try {
         if (workerBranchStarted) {
           workerBranchStarted = false;
-          budgetTracker.onWorkerBranchEnded(wave.waveId);
+          waveTracker.onWorkerBranchEnded(wave.waveId);
         }
       } finally {
-        scheduler.releaseSlot(pool, leaseId, wave.waveId);
+        scheduler.releaseSlot(pool, leaseId);
       }
     };
     const safeReleaseLease = () => {
@@ -522,7 +519,7 @@ export class TurnDispatcher {
 
     try {
       if (pool === 'worker') {
-        budgetTracker.onWorkerBranchStarted(wave.waveId);
+        waveTracker.onWorkerBranchStarted(wave.waveId);
         workerBranchStarted = true;
       }
 
@@ -760,16 +757,15 @@ export class TurnDispatcher {
               : activeExec?.checks && [...activeExec.checks.values()].some(c => !c.ok) ? 'failed'
               : 'awaiting_review';
             const delivery = task && status === 'awaiting_review' && finalEv.type === 'turn.completed'
-              ? collectDelivery(store, task, activeExec!, answer, observation)
+              ? collectDelivery(store, task, activeExec!, answer, observation, this.host.parallel)
               : undefined;
             if (delivery === 'delivered') this.host.waitGroupEngine.onTargetTaskSucceeded(taskId);
-            else if (task?.status === 'running') store.updateTask(taskId, { status: delivery === 'failed' ? 'failed' : status });
+            else if (delivery !== 'integrating' && task?.status === 'running') store.updateTask(taskId, { status: delivery === 'failed' ? 'failed' : status });
             else if (task?.status === 'paused' && task.prePauseStatus === 'running') {
               store.updateTask(taskId, { prePauseStatus: status });
             }
           }
 
-          budgetTracker.enforceBudgetExhaustion(wave.waveId);
         }
       });
       finalizationCommitted = true;
@@ -781,7 +777,6 @@ export class TurnDispatcher {
         try { scheduler.acquireReconcilingSlot(executionIntent.intentId); } catch { /* best-effort */ }
       }
       safeReleaseLease();
-      try { budgetTracker.enforceBudgetExhaustion(wave.waveId); } catch { /* best-effort post-commit cleanup */ }
       try { await scheduler.reclaimExcessIdleWorkers(); } catch { /* best-effort post-commit cleanup */ }
 
       if (input.crashPoint === 'after_commit_before_receipt') {
@@ -943,7 +938,7 @@ export class TurnDispatcher {
     },
   ): Promise<{ readonly turnId: string; readonly terminalEvent: AgoraEvent }> {
     const { sessions, cancellingWaves } = this.hooks;
-    const { store, scheduler, budgetTracker, clock } = this.host;
+    const { store, scheduler, waveTracker, clock } = this.host;
     this.hooks.ensureReady();
     const principal = store.getPrincipal(agentId);
     if (!principal?.active) deny(`Agent "${agentId}" is not active`);
@@ -980,17 +975,16 @@ export class TurnDispatcher {
       const wave = store.getWave(input.waveId);
       if (wave?.cancelledByUser || cancellingWaves.has(input.waveId))
         conflict('WAVE_CANCELLED', `Wave "${input.waveId}" is cancelled or cancelling`);
-      budgetTracker.assertCanSpawnNewWork(input.waveId);
     }
 
     const hostSessionId = `${this.host.workspaceId}:${principal.agentId}`;
     const peerWave = peerId ? required(store.getWave(input.waveId!), 'Wave', input.waveId!) : null;
     const { leaseId, ownerToken, abandon, unpin } = await this.reserve(hostSessionId, principal.role,
-      peerWave ? { waveId: peerWave.waveId, maxParallelBranches: peerWave.budget.maxParallelBranches, targetDir: null } : undefined);
+      peerWave ? { waveId: peerWave.waveId, targetDir: null } : undefined);
     let releaseResidentReservation: (() => void) | null = unpin;
     const turnId = `turn-${randomUUID().slice(0, 8)}`;
 
-    // Re-check Wave cancellation IMMEDIATELY after awaiting resident eviction (before consuming turn budget or opening session!)
+    // Re-check Wave cancellation IMMEDIATELY after awaiting resident eviction (before consuming turn accounting or opening session!)
     if (
       input.signal?.aborted ||
       (input.waveId && (cancellingWaves.has(input.waveId) || store.getWave(input.waveId)?.cancelledByUser))
@@ -1020,7 +1014,7 @@ export class TurnDispatcher {
           const freshWave = required(store.getWave(input.waveId), 'Wave', input.waveId);
           if (freshWave.cancelledByUser || cancellingWaves.has(input.waveId))
             conflict('WAVE_CANCELLED', `Wave "${input.waveId}" is cancelled or cancelling`);
-          budgetTracker.consumeTurnOrThrow(input.waveId);
+          waveTracker.recordTurnStarted(input.waveId);
         }
         const answers = this.deliverAnswers(coordAttemptId, { hostSessionId, waveId: input.waveId });
         const inbox = this.hooks.leasePendingInstructions({
@@ -1056,7 +1050,7 @@ export class TurnDispatcher {
     const releaseCoordSlot = () => {
       if (coordSlotReleased) return;
       coordSlotReleased = true;
-      try { scheduler.releaseSlot(principal.role, leaseId, peerWave?.waveId); } catch { /* best-effort */ }
+      try { scheduler.releaseSlot(principal.role, leaseId); } catch { /* best-effort */ }
     };
 
     try {
@@ -1181,8 +1175,6 @@ export class TurnDispatcher {
               store.expireOrCancelUserInput(ui.inputId, 'cancelled');
             }
           }
-          // Settle Wave budget exhaustion after coordination turns too (Rev 2.3 §5.2)!
-          budgetTracker.enforceBudgetExhaustion(input.waveId);
         }
       });
 
@@ -1248,9 +1240,6 @@ export class TurnDispatcher {
       clearCoordExecution();
       activeCoord?.detach();
       releaseCoordSlot();
-      if (input.waveId) {
-        try { budgetTracker.enforceBudgetExhaustion(input.waveId); } catch { /* best-effort */ }
-      }
       try { await scheduler.reclaimExcessIdleWorkers(); } catch { /* best-effort */ }
       try { this.host.closeStaleModelSession(agentId); } catch { /* best-effort */ }
       activeCoord?.markSettled();

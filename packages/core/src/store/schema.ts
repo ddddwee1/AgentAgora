@@ -37,7 +37,7 @@ export const schema = {
     tenure: text + " DEFAULT 'persistent'", owner_wave_id: optionalText, project_epoch: one,
   }),
   waves: table('wave_id', {
-    wave_id: text, workspace_id: text, goal: text, status: text, budget_json: text, active_duration_ms: zero,
+    wave_id: text, workspace_id: text, goal: text, status: text, active_duration_ms: zero,
     active_interval_started_at: optionalInt, total_turns_used: zero, cancelled_by_user: zero, ...timestamps,
   }),
   tasks: table('task_id', {

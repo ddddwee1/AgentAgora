@@ -7,7 +7,7 @@ import { makeGitWorkspace, makeSimpleEnv, git, expectErrorCode } from './reliabi
 describe('inbox', () => {
     it('writes channel message and inbox in one SQLite transaction, rolls back pre-dispatch failures, preserves unknown on crash/outcomeUnknown, and enforces generation & scope isolation', async () => {
       const env = makeSimpleEnv();
-      const wave = env.orch.store.createWave({ waveId: 'wv-inbox', goal: 'inbox durability', budget: env.orch.config.runtime.waveBudget });
+      const wave = env.orch.store.createWave({ waveId: 'wv-inbox', goal: 'inbox durability' });
       const task = env.orch.store.createTask({
         taskId: 't-inbox-1',
         waveId: wave.waveId,
@@ -224,7 +224,7 @@ describe('inbox', () => {
 
     it('handles live steerTurn reliably without race-burning rejected steers or losing unknown outcomes', async () => {
       const env = makeSimpleEnv();
-      const wave = env.orch.store.createWave({ waveId: 'wv-steer', goal: 'live steer', budget: env.orch.config.runtime.waveBudget });
+      const wave = env.orch.store.createWave({ waveId: 'wv-steer', goal: 'live steer' });
       const task = env.orch.store.createTask({
         taskId: 't-steer',
         waveId: wave.waveId,
@@ -313,7 +313,7 @@ describe('inbox', () => {
       // 2) Merge conflict settlement DB fault injection -> transitions cleanly to `unknown` + `reconciliation_protected` and reconciles online WITHOUT restart!
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'p2-3 conflict db fault', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'p2-3 conflict db fault' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Conflict fault', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -363,7 +363,7 @@ describe('inbox', () => {
       // 3) Writing `verifying` DB fault injection right after Git merge -> transitions cleanly to `unknown` with targetVersion and reconciles online WITHOUT restart!
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'p2-3 verifying db fault', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'p2-3 verifying db fault' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Verifying fault', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -415,7 +415,7 @@ describe('inbox', () => {
 
     it('[R1-P2-1] refuses implicit requeue when recipient generation changed until caller explicitly passes targetGeneration', async () => {
       const env = makeSimpleEnv();
-      const wave = env.orch.store.createWave({ waveId: 'wv-p21', goal: 'gen requeue guard', budget: env.orch.config.runtime.waveBudget });
+      const wave = env.orch.store.createWave({ waveId: 'wv-p21', goal: 'gen requeue guard' });
       const task = env.orch.store.createTask({
         taskId: 't-p21', waveId: wave.waveId, projectId: 'p1', title: 'Fail', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
       });
@@ -483,7 +483,7 @@ describe('inbox', () => {
       // delivery MUST stay `unknown/1` (NEVER `queued/1`), then explicit inbox.reconcile(targetGeneration=2) delivers to gen-2!
       {
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: 'wv-r4-p21-rc', goal: 'retry-clean gen guard', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: 'wv-r4-p21-rc', goal: 'retry-clean gen guard' });
         const task = env.orch.store.createTask({
           taskId: 't-r4-p21-rc', waveId: wave.waveId, projectId: 'p1', title: 'Unknown outcome', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
           targetDir: join(env.dir, 'p1'),
@@ -556,7 +556,7 @@ describe('inbox', () => {
       // (2) Startup boot() recovery of pending_dispatch after generation bump (1 -> 2) MUST also retain `unknown/1` (never `queued/1`)!
       {
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: 'wv-r4-p21-boot', goal: 'boot gen guard', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: 'wv-r4-p21-boot', goal: 'boot gen guard' });
         const task = env.orch.store.createTask({
           taskId: 't-r4-p21-boot', waveId: wave.waveId, projectId: 'p1', title: 'Boot crash', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
           targetDir: join(env.dir, 'p1'),
@@ -613,7 +613,7 @@ describe('inbox', () => {
 
     it('[R1-P2-1-EXT] keeps bump_generation stale queued/1 non-auto-deliverable while supporting explicit inbox.reconcile handling and blocking active queued', async () => {
       const env = makeSimpleEnv();
-      const wave = env.orch.store.createWave({ waveId: 'wv-r5-p21-ext', goal: 'stale queued reconcile', budget: env.orch.config.runtime.waveBudget });
+      const wave = env.orch.store.createWave({ waveId: 'wv-r5-p21-ext', goal: 'stale queued reconcile' });
 
       // Enqueue two never-leased messages at generation 1
       const m1 = env.orch.sendChannelMessage({

@@ -92,10 +92,10 @@ if (process.argv[2] === '--daemon') {
 
   // Create REAL Wave records (1 Wave for 4-way, 2 distinct Waves for 7-way!)
   const waveIds = ['wave-bench-1'];
-  orch.store.createWave({ waveId: 'wave-bench-1', goal: 'Bench Wave 1', budget: config.runtime.waveBudget });
+  orch.store.createWave({ waveId: 'wave-bench-1', goal: 'Bench Wave 1' });
   if (waves > 1) {
     waveIds.push('wave-bench-2');
-    orch.store.createWave({ waveId: 'wave-bench-2', goal: 'Bench Wave 2', budget: config.runtime.waveBudget });
+    orch.store.createWave({ waveId: 'wave-bench-2', goal: 'Bench Wave 2' });
   }
 
   const streamEntries = [];

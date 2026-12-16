@@ -3,7 +3,6 @@ import {
   HEADLESS_EXIT_CODES, type TaskStatus, type ModelHold, type WaveRunSummary, type WaveStatus,
 } from '@agora/protocol';
 import { type Clock, SystemClock } from '../clock.js';
-import { BudgetExhaustedError } from '../errors.js';
 import { verifyPlanGateApproval } from '../presets/plan-approval-gate.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
 import { findPendingMergeReacceptanceForTask } from '../worktree/reacceptance.js';
@@ -13,16 +12,15 @@ const TERMINAL_TASK_STATUSES = new Set<TaskStatus>([
   'superseded_by_quorum',
   'failed',
   'timed_out',
-  'budget_exhausted',
   'cancelled',
 ]);
 
-const FAILURE_TASK_STATUSES = new Set<TaskStatus>(['failed', 'timed_out', 'budget_exhausted', 'cancelled']);
+const FAILURE_TASK_STATUSES = new Set<TaskStatus>(['failed', 'timed_out', 'cancelled']);
 
 /** Count the union of active worker intervals. Human input and reconciliation take precedence over failure. */
-export class WaveBudgetTracker {
+export class WaveTracker {
   private readonly activeBranchesByWave = new Map<string, number>();
-  private readonly pendingIntervalEndByWave = new Map<string, { readonly endedAt: number; failedAt: number }>();
+  private readonly pendingIntervalEndByWave = new Map<string, { readonly endedAt: number }>();
   private hasLiveWaveExecution?: (waveId: string) => boolean;
   private isWorktreeOperationActive?: (intentId: string) => boolean;
 
@@ -36,10 +34,6 @@ export class WaveBudgetTracker {
   ) {
     this.hasLiveWaveExecution = options?.hasLiveWaveExecution;
     this.isWorktreeOperationActive = options?.isWorktreeOperationActive;
-  }
-
-  setLiveExecutionChecker(fn: (waveId: string) => boolean): void {
-    this.hasLiveWaveExecution = fn;
   }
 
   /** Flushes any unclosed interval left open prior to a Daemon crash/restart. */
@@ -66,62 +60,32 @@ export class WaveBudgetTracker {
     }
   }
 
-  private flushPendingClosure(waveId: string): boolean {
+  private flushPendingClosure(waveId: string) {
     const pending = this.pendingIntervalEndByWave.get(waveId);
-    if (!pending) return true;
-    if ((this.activeBranchesByWave.get(waveId) ?? 0) > 0) return false;
-    const snapshot = { ...pending };
+    if (!pending || this.getActiveBranchCount(waveId)) return;
     const wave = this.store.getWave(waveId);
-    if (!wave || wave.activeIntervalStartedAt === null) {
-      this.pendingIntervalEndByWave.delete(waveId);
-      this.store.onRollback(() => {
-        if ((this.activeBranchesByWave.get(waveId) ?? 0) === 0 && !this.pendingIntervalEndByWave.has(waveId)) {
-          this.pendingIntervalEndByWave.set(waveId, snapshot);
-        }
+    if (wave && wave.activeIntervalStartedAt !== null) {
+      this.store.updateWave(waveId, {
+        activeDurationMs: wave.activeDurationMs + Math.max(0, pending.endedAt - wave.activeIntervalStartedAt),
+        activeIntervalStartedAt: null,
       });
-      return true;
     }
-    const elapsed = Math.max(0, snapshot.endedAt - wave.activeIntervalStartedAt);
-    this.store.updateWave(waveId, {
-      activeDurationMs: wave.activeDurationMs + elapsed,
-      activeIntervalStartedAt: null,
-    });
     this.pendingIntervalEndByWave.delete(waveId);
     this.store.onRollback(() => {
-      if ((this.activeBranchesByWave.get(waveId) ?? 0) === 0 && !this.pendingIntervalEndByWave.has(waveId)) {
-        this.pendingIntervalEndByWave.set(waveId, snapshot);
-      }
+      if (!this.getActiveBranchCount(waveId) && !this.pendingIntervalEndByWave.has(waveId))
+        this.pendingIntervalEndByWave.set(waveId, pending);
     });
-    return true;
   }
 
-  private tryFlushPendingClosure(waveId: string): void {
-    const pending = this.pendingIntervalEndByWave.get(waveId);
-    if (!pending || (this.activeBranchesByWave.get(waveId) ?? 0) > 0) return;
-    try {
-      this.store.transaction(() => this.flushPendingClosure(waveId));
-    } catch {
-      const live = this.pendingIntervalEndByWave.get(waveId);
-      if (live) {
-        this.pendingIntervalEndByWave.set(waveId, { endedAt: live.endedAt, failedAt: this.clock.now() });
-      }
-    }
-  }
-
-  /** Retries persisting any interval closure whose `activeIntervalStartedAt=null` write previously failed. */
-  flushPendingClosures(waveId?: string): void {
-    if (waveId !== undefined) {
-      this.tryFlushPendingClosure(waveId);
-      return;
-    }
-    for (const id of [...this.pendingIntervalEndByWave.keys()]) {
-      this.tryFlushPendingClosure(id);
-    }
+  private tryFlushPendingClosure(waveId: string) {
+    if (!this.pendingIntervalEndByWave.has(waveId)) return;
+    try { this.store.transaction(() => this.flushPendingClosure(waveId)); }
+    catch { /* Preserve the end timestamp until the next turn or summary. */ }
   }
 
   onWorkerBranchStarted(waveId: string): void {
     const prev = this.activeBranchesByWave.get(waveId) ?? 0;
-    let clearedPending: { readonly endedAt: number; failedAt: number } | undefined;
+    let clearedPending: { readonly endedAt: number } | undefined;
     if (prev === 0) {
       const now = this.clock.now();
       const pending = this.pendingIntervalEndByWave.get(waveId);
@@ -162,7 +126,7 @@ export class WaveBudgetTracker {
     this.activeBranchesByWave.set(waveId, next);
     if (prev > 0 && next === 0) {
       const endedAt = this.clock.now();
-      this.pendingIntervalEndByWave.set(waveId, { endedAt, failedAt: endedAt });
+      this.pendingIntervalEndByWave.set(waveId, { endedAt });
       this.flushPendingClosure(waveId);
     }
   }
@@ -181,81 +145,12 @@ export class WaveBudgetTracker {
   }
 
   recordTurnStarted(waveId: string): number {
+    const deferred = this.pendingIntervalEndByWave.get(waveId);
+    if (deferred && deferred.endedAt < this.clock.now()) this.tryFlushPendingClosure(waveId);
     const wave = required(this.store.getWave(waveId), 'Wave', waveId);
     const next = wave.totalTurnsUsed + 1;
     this.store.updateWave(waveId, { totalTurnsUsed: next });
     return next;
-  }
-
-  checkBudget(waveId: string): { readonly exhausted: boolean; readonly reason?: 'max_turns' | 'max_duration' } {
-    const pending = this.pendingIntervalEndByWave.get(waveId);
-    if (pending && (this.activeBranchesByWave.get(waveId) ?? 0) === 0 && this.clock.now() > pending.failedAt) {
-      this.tryFlushPendingClosure(waveId);
-    }
-    const wave = required(this.store.getWave(waveId), 'Wave', waveId);
-    if (wave.budget.maxTotalTurns != null && wave.totalTurnsUsed >= wave.budget.maxTotalTurns) {
-      return { exhausted: true, reason: 'max_turns' };
-    }
-    if (wave.budget.maxDurationMs != null && this.getEffectiveActiveDurationMs(waveId) >= wave.budget.maxDurationMs) {
-      return { exhausted: true, reason: 'max_duration' };
-    }
-    return { exhausted: false };
-  }
-
-  assertCanSpawnNewWork(waveId: string): void {
-    const check = this.checkBudget(waveId);
-    if (check.exhausted) {
-      throw new BudgetExhaustedError(waveId, check.reason ?? 'budget_limit');
-    }
-  }
-
-  /** Atomically checks Wave budget AND consumes 1 turn inside a single SQLite transaction (prevents parallel turn overrun). */
-  consumeTurnOrThrow(waveId: string): number {
-    return this.store.transaction(() => {
-      this.assertCanSpawnNewWork(waveId);
-      return this.recordTurnStarted(waveId);
-    });
-  }
-
-  /** Stop queued work on exhaustion but preserve submitted artifacts and in-flight turns. */
-  enforceBudgetExhaustion(waveId: string): string[] {
-    const check = this.checkBudget(waveId);
-    if (!check.exhausted) return [];
-    const exhaustedTaskIds: string[] = [];
-    const tasks = this.store.listTasks({ waveId });
-    const taskIds = new Set(tasks.map((t) => t.taskId));
-    const hasInFlightAttempt = this.store
-      .listAttempts()
-      .some((a) => taskIds.has(a.taskId) && (a.status === 'running' || a.status === 'cancelling'));
-    const hasUnsettledWorktreeOp = this.store
-      .listUnsettledWorktreeOperations()
-      .some(op => taskIds.has(op.taskId));
-    const hasLiveExec = Boolean(
-      hasInFlightAttempt || hasUnsettledWorktreeOp || this.hasLiveWaveExecution?.(waveId),
-    );
-
-    this.store.transaction(() => {
-      for (const task of this.store.listTasks({ waveId })) {
-        const hasPendingMergeReacc = findPendingMergeReacceptanceForTask(this.store, task) !== null;
-        if (
-          task.status === 'pending' ||
-          task.status === 'ready' ||
-          task.status === 'waiting_dependency' ||
-          (!hasLiveExec && !hasPendingMergeReacc && task.status === 'awaiting_review')
-        ) {
-          this.store.updateTask(task.taskId, { status: 'budget_exhausted' });
-          exhaustedTaskIds.push(task.taskId);
-        }
-      }
-      // Cancel any queued resume_intents for tasks in this wave
-      for (const ri of this.store.listResumeIntents('queued')) {
-        const task = this.store.getTask(ri.taskId);
-        if (task?.waveId === waveId) {
-          this.store.cancelResumeIntent(ri.intentId);
-        }
-      }
-    });
-    return exhaustedTaskIds;
   }
 
   /** Compute and persist the authoritative status and headless exit code. */
@@ -267,7 +162,6 @@ export class WaveBudgetTracker {
     const tasks = this.store.listTasks({ waveId });
     const taskIds = new Set(tasks.map((t) => t.taskId));
     const activeDurationMs = this.getEffectiveActiveDurationMs(waveId);
-    const budgetExhausted = this.checkBudget(waveId).exhausted;
     const mergeCheckIds = this.store.listMergeCheckTaskIds(waveId);
     const pendingMergeReacceptanceEntries = tasks.flatMap((t) => {
       if (!mergeCheckIds.has(t.taskId)) return [];
@@ -319,12 +213,8 @@ export class WaveBudgetTracker {
       hasActiveWorktreeOp || this.hasLiveWaveExecution?.(waveId));
     const nonTerminalTasks = tasks.filter((t) => !TERMINAL_TASK_STATUSES.has(t.status));
 
-    // When unclosed merge reacceptance obligations cannot make autonomous progress (e.g. Wave budget exhausted with no live exec,
-    // or all tasks are terminal / the obligation-holding task entered a terminal failure status), surface them immediately as
-    // `awaiting_human` + `needs_reconciliation` + exitCode 2 with non-empty `pendingReconciliations` (strictly taking precedence over `required_failed`)!
     if (!wave.cancelledByUser && pendingMergeReacceptanceEntries.length > 0) {
       const mergeReaccBlockedForHuman =
-        (budgetExhausted && !hasLiveExec) ||
         nonTerminalTasks.length === 0 ||
         pendingMergeReacceptanceEntries.some(
           (e) => FAILURE_TASK_STATUSES.has(e.task.status) || e.task.status === 'superseded_by_quorum',

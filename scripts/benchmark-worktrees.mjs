@@ -15,7 +15,7 @@ function seed(size) {
   store.transaction(() => {
     for (let i = store.listTasks().length; i < size; i++) {
       const waveId = 'w' + Math.floor(i / 25), taskId = 't' + i;
-      if (i % 25 === 0) store.createWave({waveId, goal: 'measure', budget: org.config.runtime.waveBudget});
+      if (i % 25 === 0) store.createWave({waveId, goal: 'measure'});
       store.createTask({taskId, waveId, projectId: 'p', title: 'task', assignee: 'p/w', acceptor: 'p/pm', acceptanceCriteria: 'ok'});
       if (i % 5 === 0) store.createWorktreeOperationIntent({
         intentId: 'i' + i, operationType: 'prepare', worktreeId: 'tree' + i, taskId, projectId: 'p',
@@ -26,7 +26,7 @@ function seed(size) {
 }
 
 function cycle() {
-  org.budgetTracker.evaluateWaveSummary('w0');
+  org.waveTracker.evaluateWaveSummary('w0');
   for (const task of store.listTasks({waveId: 'w0'})) {
     if (findUnsettledWorktreeOperationForTask(store, task)) throw new Error('Unexpected open operation');
   }

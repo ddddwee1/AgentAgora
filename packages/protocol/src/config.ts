@@ -10,44 +10,6 @@ export const ConcurrencyConfigSchema = z.object({
 });
 export type ConcurrencyConfig = z.infer<typeof ConcurrencyConfigSchema>;
 
-function minutesToMs(minutes: number | null) {
-  return minutes === null ? null : Math.round(minutes * 60_000);
-}
-
-const WaveDurationMinSchema = z.number().finite().positive().refine(
-  minutes => {
-    const ms = Math.round(minutes * 60_000);
-    return Number.isSafeInteger(ms) && ms > 0;
-  },
-  'maxDurationMin must resolve to a positive integer number of milliseconds',
-);
-
-export const WaveBudgetFieldSchemas = {
-  maxTotalTurns: z.number().int().positive().nullable(),
-  maxDurationMin: WaveDurationMinSchema.nullable(),
-  maxParallelBranches: z.number().int().positive(),
-} as const;
-
-const WaveBudgetConfigInputSchema = z.object({
-  maxTotalTurns: WaveBudgetFieldSchemas.maxTotalTurns.default(null),
-  maxDurationMin: WaveBudgetFieldSchemas.maxDurationMin.default(null),
-  maxParallelBranches: WaveBudgetFieldSchemas.maxParallelBranches.default(4),
-});
-
-export const WaveBudgetPatchSchema = z.object(WaveBudgetFieldSchemas).partial().strict().refine(
-  budget => Object.values(budget).some(value => value !== undefined),
-  'Specify at least one waveBudget field',
-);
-export type WaveBudgetPatch = z.infer<typeof WaveBudgetPatchSchema>;
-
-export function applyWaveLimits(base: ResolvedAgoraConfig['runtime']['waveBudget'], patch: WaveBudgetPatch) {
-  return {
-    maxTotalTurns: patch.maxTotalTurns === undefined ? base.maxTotalTurns : patch.maxTotalTurns,
-    maxDurationMs: patch.maxDurationMin === undefined ? base.maxDurationMs : minutesToMs(patch.maxDurationMin),
-    maxParallelBranches: patch.maxParallelBranches ?? base.maxParallelBranches,
-  };
-}
-
 export const EffortSchema = z.enum(['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 export type ReasoningEffort = z.infer<typeof EffortSchema>;
 export interface CatalogEntry {
@@ -122,12 +84,8 @@ export type ProjectConfig = z.infer<typeof ProjectConfigSchema>;
 
 // A team change cannot change approval policy, filesystem isolation, or global storage.
 const TeamAgentSchema = AgentTemplateConfigSchema.strict();
-const TeamRuntimePatchSchema = z.object({
-  waveBudget: WaveBudgetPatchSchema,
-}).strict();
 export const TeamPatchSchema = z.object({
   chief: TeamAgentSchema.optional(),
-  runtime: TeamRuntimePatchSchema.optional(),
   projects: z.record(z.string(), ProjectConfigSchema.extend({
     pm: TeamAgentSchema.nullable().optional(),
     worker: TeamAgentSchema.optional(),
@@ -147,14 +105,9 @@ export const AgoraConfigInputSchema = z.object({
       idleHibernateSec: z.number().int().positive().default(300),
       maxProjectHops: z.number().int().positive().default(6),
       maxCouncilHops: z.number().int().positive().default(4),
-      waveBudget: WaveBudgetConfigInputSchema.default({
-        maxTotalTurns: null,
-        maxDurationMin: null,
-        maxParallelBranches: 4,
-      }),
       defaultPermissionMode: PermissionModeSchema.default('yolo'),
       fileIsolationMode: IsolationModeSchema.default('write-sandboxed'),
-    })
+    }).strict()
     .default({}),
   commons: z
     .object({
@@ -182,68 +135,11 @@ export const AgoraConfigInputSchema = z.object({
 
 export type AgoraConfigInput = z.input<typeof AgoraConfigInputSchema>;
 
-export interface ResolvedAgoraConfig {
-  readonly version: 1;
-  readonly runtime: {
-    readonly concurrency: ConcurrencyConfig;
-    readonly maxResidentProcesses: number;
-    readonly maxPendingWaitGroups: number;
-    readonly idleHibernateSec: number;
-    readonly maxProjectHops: number;
-    readonly maxCouncilHops: number;
-    readonly waveBudget: {
-      readonly maxTotalTurns: number | null;
-      /** Converted once from maxDurationMin at config load time. */
-      readonly maxDurationMs: number | null;
-      readonly maxParallelBranches: number;
-    };
-    readonly defaultPermissionMode: z.infer<typeof PermissionModeSchema>;
-    readonly fileIsolationMode: z.infer<typeof IsolationModeSchema>;
-  };
-  readonly commons: {
-    readonly dir: string;
-    readonly gitRemote: string;
-    readonly autoPullOnStart: boolean;
-    readonly kbPromotionPolicy: z.infer<typeof KbPromotionPolicySchema>;
-    readonly toolPromotionPolicy: z.infer<typeof ToolPromotionPolicySchema>;
-  };
-  readonly engines: z.infer<typeof EnginesSchema>;
-  readonly chief: AgentTemplateConfig;
-  readonly defaults: {
-    readonly pm: AgentTemplateConfig;
-    readonly worker: Record<string, AgentTemplateConfig>;
-  };
-  readonly projects: Record<string, ProjectConfig>;
-}
+export type ResolvedAgoraConfig = z.output<typeof AgoraConfigInputSchema>;
 
-/** Parses raw config and converts maxDurationMin -> maxDurationMs exactly once. */
 export function parseAgoraConfig(input: unknown, env: NodeJS.ProcessEnv = process.env): ResolvedAgoraConfig {
-  const parsed = AgoraConfigInputSchema.parse(input ?? {});
-  const commonsDir = env.AGORA_COMMONS_DIR?.trim() || parsed.commons.dir;
-  return {
-    version: parsed.version,
-    runtime: {
-      concurrency: parsed.runtime.concurrency,
-      maxResidentProcesses: parsed.runtime.maxResidentProcesses,
-      maxPendingWaitGroups: parsed.runtime.maxPendingWaitGroups,
-      idleHibernateSec: parsed.runtime.idleHibernateSec,
-      maxProjectHops: parsed.runtime.maxProjectHops,
-      maxCouncilHops: parsed.runtime.maxCouncilHops,
-      waveBudget: {
-        maxTotalTurns: parsed.runtime.waveBudget.maxTotalTurns,
-        maxDurationMs: minutesToMs(parsed.runtime.waveBudget.maxDurationMin),
-        maxParallelBranches: parsed.runtime.waveBudget.maxParallelBranches,
-      },
-      defaultPermissionMode: parsed.runtime.defaultPermissionMode,
-      fileIsolationMode: parsed.runtime.fileIsolationMode,
-    },
-    commons: {
-      ...parsed.commons,
-      dir: commonsDir,
-    },
-    engines: parsed.engines,
-    chief: parsed.chief,
-    defaults: parsed.defaults,
-    projects: parsed.projects,
-  };
+  const config = AgoraConfigInputSchema.parse(input ?? {});
+  const dir = env.AGORA_COMMONS_DIR?.trim();
+  if (dir) config.commons.dir = dir;
+  return config;
 }

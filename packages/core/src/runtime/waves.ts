@@ -7,12 +7,12 @@ import type {
 } from '@agora/protocol';
 import { type Clock, SystemClock } from '../clock.js';
 import {
-  AgoraCoreError, AlreadyDecidedError, BudgetExhaustedError, EntityNotFoundError, PolicyForbiddenError,
+  AgoraCoreError, AlreadyDecidedError, EntityNotFoundError, PolicyForbiddenError,
 } from '../errors.js';
 import { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 import { MemberModels } from '../org/models.js';
 import { ThreePoolScheduler } from '../scheduler/three-pool-scheduler.js';
-import { WaveBudgetTracker } from '../scheduler/wave-budget.js';
+import { WaveTracker } from '../scheduler/wave-tracker.js';
 import { type StoredTask, type StoredWave, WorkspaceStateStore } from '../store/state-store.js';
 import { ParallelWorktrees } from '../worktree/parallel-worktrees.js';
 import {
@@ -35,11 +35,11 @@ export interface WaveHost {
   readonly clock: Clock;
   readonly store: WorkspaceStateStore;
   readonly config: ResolvedAgoraConfig;
-  readonly parallel: Pick<ParallelWorktrees, 'advance' | 'instructions'>;
+  readonly parallel: Pick<ParallelWorktrees, 'advance' | 'instructions' | 'state'>;
   readonly worktreeManager: Pick<WorktreeManager, 'findUnsettledOperation'>;
   readonly scheduler: ThreePoolScheduler;
   readonly models: Pick<MemberModels, 'block'>;
-  readonly budgetTracker: WaveBudgetTracker;
+  readonly waveTracker: WaveTracker;
   hasLiveExecutionsForWave(waveId: string): boolean;
   hasProvider(kind: EngineKind): boolean;
   isReadOnlyTask(task: StoredTask): boolean;
@@ -181,7 +181,7 @@ export class WaveDriver {
   constructor(private readonly context: DriverOptions) {}
 
   async run(waveId: string, options: RunWaveOptions = {}): Promise<WaveRunSummary> {
-    const { store, budgetTracker } = this.context.host;
+    const { store, waveTracker } = this.context.host;
     required(store.getWave(waveId), 'Wave', waveId);
 
     const maxTicks = options.maxTicks ?? Infinity;
@@ -223,7 +223,6 @@ export class WaveDriver {
 
     const dispatchError = (err: unknown, job?: string) => {
       if (!job && err instanceof SimulatedCrashError) throw err;
-      if (err instanceof BudgetExhaustedError) return void budgetTracker.enforceBudgetExhaustion(waveId);
       const missing = err instanceof EntityNotFoundError &&
         (err.message.includes('AgentRuntimeBinding') || err.message.includes('Provider'));
       if (missing || (!job && err instanceof PolicyForbiddenError) ||
@@ -241,9 +240,8 @@ export class WaveDriver {
 
       await this.context.host.sweepTimeouts();
       if (this.context.draining()) break;
-      budgetTracker.enforceBudgetExhaustion(waveId);
 
-      const summaryNow = budgetTracker.evaluateWaveSummary(waveId);
+      const summaryNow = waveTracker.evaluateWaveSummary(waveId);
       if (isSettleableSummary(summaryNow) && inFlight.size === 0 && !this.context.host.hasLiveExecutionsForWave(waveId)) {
         return summaryNow;
       }
@@ -251,7 +249,7 @@ export class WaveDriver {
       const wave = stopped ? null : store.getWave(waveId)!;
       if (!wave || wave.cancelledByUser || this.context.cancellingWaves.has(waveId)) {
         if (inFlight.size) await Promise.allSettled(inFlight);
-        return budgetTracker.evaluateWaveSummary(waveId);
+        return waveTracker.evaluateWaveSummary(waveId);
       }
 
       let dispatchedThisTick = 0;
@@ -266,14 +264,12 @@ export class WaveDriver {
       const dispatch = (task: StoredTask, resumeIntentId?: string) => {
         const { taskId, revision } = task;
         if (task.status !== 'ready' || activeTaskIds.has(taskId)) return true;
+        const tree = this.context.host.parallel.state(taskId);
+        if (tree?.verify && tree.prepared !== tree.verify) return true;
         const readiness = this.checkTaskDispatchReadiness(task, wave, resumeIntentId);
         if (!readiness.ready) {
           hadTempResourceContention ||= readiness.temporaryContention;
           return true;
-        }
-        if (budgetTracker.checkBudget(waveId).exhausted) {
-          budgetTracker.enforceBudgetExhaustion(waveId);
-          return false;
         }
         const adoptions = store.listTaskContractAdoptions(taskId);
         activeTaskIds.add(taskId);
@@ -332,10 +328,6 @@ export class WaveDriver {
         if (!readiness.ready) {
           hadTempResourceContention ||= readiness.temporaryContention;
           continue;
-        }
-        if (budgetTracker.checkBudget(waveId).exhausted) {
-          budgetTracker.enforceBudgetExhaustion(waveId);
-          break;
         }
 
         // A reviewer can decide several ready artifacts in one turn. Mark only
@@ -397,8 +389,7 @@ export class WaveDriver {
     }
 
     if (inFlight.size) await Promise.allSettled(inFlight);
-    budgetTracker.enforceBudgetExhaustion(waveId);
-    return budgetTracker.evaluateWaveSummary(waveId);
+    return waveTracker.evaluateWaveSummary(waveId);
   }
 
   private getNextWaveDeadlineAt(waveId: string): number | null {
@@ -448,7 +439,7 @@ export class WaveDriver {
     const lock = dir && lockManager.inspect(dir);
     if (lock) return unavailable(lock.status === 'held');
     const pool = task ? taskPool(role) : role;
-    if (!scheduler.canAcquireSlot(pool, wave?.waveId, wave?.budget.maxParallelBranches)) {
+    if (!scheduler.canAcquireSlot(pool)) {
       return unavailable(scheduler.hasActiveRoleExecution(pool));
     }
     if (!scheduler.canReserveResidentSlot(id, role)) {
@@ -478,7 +469,7 @@ export class WaveDriver {
     }
     if (this.context.host.store.getSetting('chiefTask:' + task.taskId)) {
       prompt += ' | waveId=' + task.waveId + ' projectId=' + task.projectId +
-        '。根据意图直接回答、配置或执行。讨论不修改文件，明确要求执行才修改。需要分工时按用户指定的成员和模型安排。';
+        '。讨论不修改文件，明确要求执行才修改。配置团队用 agora_more 查询 agora_configure。';
     }
     if (this.context.host.store.getSetting('local.checks') && !this.context.host.isReadOnlyTask(task))
       prompt += ' | 根目录检查优先用 agora_check，同一干净版本可复用。';

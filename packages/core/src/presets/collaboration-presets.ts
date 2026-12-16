@@ -3,11 +3,9 @@ import { required, deny, invalid } from '../support.js';
 import { randomUUID } from 'node:crypto';
 import {
   CompareQuorumSchema, type AgentPrincipal, type Artifact, type CollaborationPresetKind, formatAgentActorKey, type Task, type WaitGroup,
-  type WorktreeRecord,
+  type WorktreeRecord, type ResolvedAgoraConfig,
 } from '@agora/protocol';
-import type { ApprovalHub } from '../approvals/approval-hub.js';
 import type { PolicyGate } from '../policy/policy-gate.js';
-import type { WaveBudgetTracker } from '../scheduler/wave-budget.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
 import type { WaitGroupEngine, InternalDependencyRequestItem } from '../waitgroup/waitgroup-engine.js';
 import type { WorktreeManager } from '../worktree/worktree-manager.js';
@@ -16,9 +14,8 @@ import { registerPlanApprovalGate } from './plan-approval-gate.js';
 export interface CollaborationPresetOptions {
   readonly store: WorkspaceStateStore;
   readonly policyGate: PolicyGate;
-  readonly budgetTracker: WaveBudgetTracker;
   readonly waitGroupEngine: WaitGroupEngine;
-  readonly approvalHub: ApprovalHub;
+  readonly config: ResolvedAgoraConfig;
   readonly worktreeManager: WorktreeManager;
 }
 
@@ -149,7 +146,7 @@ export class CollaborationPresetService {
     commandId: string,
     input: CollaborationPresetInput,
   ): CollaborationPresetResult {
-    const { store, policyGate, budgetTracker, worktreeManager, waitGroupEngine } = this.services;
+    const { store, policyGate, worktreeManager, waitGroupEngine } = this.services;
     const verified = policyGate.assertPrincipalActive(caller);
     if (verified.role === 'worker') deny('Only project PM or Chief may launch collaboration presets');
     if (verified.role === 'pm' && verified.projectId !== input.projectId)
@@ -158,22 +155,17 @@ export class CollaborationPresetService {
 
     const { replayed, result } = command(store, actorKey, commandId, `preset.${input.kind}`, input, () => {
       const wave = required(store.getWave(input.waveId), 'Wave', input.waveId);
-      budgetTracker.assertCanSpawnNewWork(wave.waveId);
 
       const pm = policyGate.projectCoordinator(input.projectId);
       const criteria = input.acceptanceCriteria ?? `Complete /${input.kind}: ${input.goal}`;
 
       const { kind, projectId, goal } = input;
       const context = { kind, projectId, waveId: wave.waveId };
-      const coordinatorOrWorker = (exclude: string[]) => {
-        if (pm.role === 'pm') return pm;
-        const worker = store.listPrincipals().find(p => p.role === 'worker' && p.active && p.projectId === projectId &&
-          (!p.ownerWaveId || p.ownerWaveId === wave.waveId) && !exclude.includes(p.agentId));
-        if (!worker) invalid('WORKER_REQUIRED', '无 PM 时需为计划或汇总安排一位独立 Worker');
-        return worker;
-      };
+      const enforce = this.services.config.projects[projectId]?.review === 'required' ||
+        store.getSetting('review.wave:' + wave.waveId) === 'required';
+      const delivery = enforce ? 'required' : 'auto';
       const create = (assignee: string, title: string, options: {
-        acceptor?: string; acceptanceCriteria?: string; targetDir?: string; readOnly?: boolean;
+        acceptor?: string; acceptanceCriteria?: string; targetDir?: string; readOnly?: boolean; delivery?: 'auto' | 'required';
       } = {}) => store.createTask({
         waveId: wave.waveId, projectId, assignee, title, acceptor: pm.agentId, acceptanceCriteria: criteria, ...options,
       });
@@ -215,12 +207,13 @@ export class CollaborationPresetService {
           invalid('INVALID_QUORUM', 'Threshold exceeds the number of distinct candidates');
         if (workers.length < 2) invalid('INVALID_COMPARE_PRESET', '/compare requires at least 2 distinct project workers');
         for (const id of workers) this.assertProjectMember(id, projectId, 'worker');
-        const synthesis = create(coordinatorOrWorker(workers).agentId, '[/compare] Synthesize & select best solution: ' + goal, {
-          acceptor: pm.role === 'pm' ? policyGate.validatePmTask(pm, { projectId }) : pm.agentId,
+        const synthesis = create(pm.agentId, '综合各方案的取舍，给出建议和依据。' + goal, {
+          readOnly: true, delivery, acceptor: pm.role === 'pm' ? policyGate.validatePmTask(pm, { projectId }) :
+            (enforce ? workers[0]! : pm.agentId),
         });
         const branches = workers.map((agentId, i) => {
-          const task = create(agentId, `[/compare candidate #${i + 1}] ${goal}`);
-          store.setSetting('compare:' + task.taskId, true);
+          const task = create(agentId, '独立提出候选方案 ' + (i + 1) + '。' + goal,
+            input.useWorktrees ? {} : { readOnly: true, delivery });
           if (input.useWorktrees) {
             const options = { projectId, taskId: task.taskId, agentId };
             worktrees.push(worktreeManager.createWorktree(verified, commandId + ':wt:' + agentId, options).worktree);
@@ -247,7 +240,7 @@ export class CollaborationPresetService {
           if (owner && owner !== wave.waveId) deny('Cannot reuse a temporary Worker from a different wave');
         }
         if (kind === 'peer') {
-          const task = create(authorWorkerId, goal, { ...target, acceptor: reviewerWorkerId });
+          const task = create(authorWorkerId, goal, { ...target, delivery:'required', acceptor: reviewerWorkerId });
           store.appendEvent('preset.launched', { ...context, taskIds: [task.taskId] });
           return { ...context, createdTasks: [task], waitGroup: null, worktrees };
         }
@@ -262,14 +255,15 @@ export class CollaborationPresetService {
         }]);
       }
 
-      const plannerId = input.plannerAgentId ?? coordinatorOrWorker([input.executorWorkerId]).agentId;
-      const planner = this.assertProjectMember(plannerId, projectId);
+      const plannerId = input.plannerAgentId ?? pm.agentId;
+      const planner = plannerId === pm.agentId ? pm : this.assertProjectMember(plannerId, projectId);
       this.assertProjectMember(input.executorWorkerId, projectId, 'worker');
-      const plan = create(plannerId, '[/plan-exec plan] Design implementation plan: ' + goal, {
-        readOnly: true, acceptor: planner.role === 'pm' ? policyGate.validatePmTask(planner, { projectId }) : pm.agentId,
-        acceptanceCriteria: 'Produce explicit implementation plan for: ' + goal,
+      const plan = create(plannerId, '拟定可执行的计划，说明验证方式。' + goal, {
+        readOnly: true, delivery: input.requireHumanPlanApproval ? 'required' : delivery,
+        acceptor: planner.role === 'pm' ? policyGate.validatePmTask(planner, { projectId }) :
+          planner.role === 'chief' ? input.executorWorkerId : pm.agentId,
       });
-      const execution = create(input.executorWorkerId, '[/plan-exec execute] Execute approved plan: ' + goal, target);
+      const execution = create(input.executorWorkerId, '依据计划执行并验证。' + goal, {...target, delivery});
       const items: InternalDependencyRequestItem[] = [{
         handlerAgentId: plannerId, targetTaskId: plan.taskId, summary: `Await accepted plan from ${plan.taskId} before executing`,
       }];

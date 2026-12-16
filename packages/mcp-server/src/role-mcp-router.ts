@@ -2,11 +2,11 @@ import { randomUUID } from 'node:crypto';
 import type { AgentPrincipal, EngineKind, KnowledgeKind, WaitGroupQuorum } from '@agora/protocol';
 import { ReviewModeSchema, formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, acceptedDependencyResults, canCheckCopy, collaborate, consult, narrowScope, workerSelections, requireModel, teamInstructions, formatPmDmScope, PolicyForbiddenError, RevisionConflictError,
+  type AgoraOrchestrator, acceptedDependencyResults, canCheckCopy, deliveryMode, collaborate, consult, requestedReviewer, narrowScope, workerSelections, requireModel, teamInstructions, formatPmDmScope, PolicyForbiddenError, RevisionConflictError,
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
 
-import { ROLE_TOOL_CATALOG, sessionCatalog, workerHandoff, type McpToolDescriptor } from './catalog.js';
+import { ROLE_TOOL_CATALOG, sessionCatalog, handoff, type McpToolDescriptor } from './catalog.js';
 export type { McpToolDescriptor } from './catalog.js';
 
 export class RoleScopedMcpRouter {
@@ -19,20 +19,21 @@ export class RoleScopedMcpRouter {
 
   listToolsForToken(token: string): McpToolDescriptor[] {
     const principal = this.authenticate(token);
-    const tools = ROLE_TOOL_CATALOG.filter((tool) => tool.allowedRoles.includes(principal.role));
     const org = this.orchestrator;
-    const active = org.getActiveExecutionContextForAgent(principal.agentId);
+    const { role, agentId } = principal;
+    if (org.activePeerArtifact(agentId)) return [handoff('peer', role)];
+    if (org.isReviewing(agentId)) return sessionCatalog(role, 'review');
+    const active = org.getActiveExecutionContextForAgent(agentId);
     const task = active && org.store.getTask(active.taskId);
-    const readOnly = task && org.isReadOnlyTask(task);
-    const checks = !!task && (readOnly ? !!canCheckCopy(org.store, task) : !!org.store.getSetting('local.checks'));
-    if (principal.role !== 'worker') return sessionCatalog(principal.role, org.isReviewing(principal.agentId)
-      ? 'review' : readOnly ? 'readonly' : active ? 'task' : 'normal', checks);
-    if (org.activePeerArtifact(principal.agentId)) return [workerHandoff('peer')];
-    if (active && org.store.getSetting('consult:' + active.taskId)) {
-      return [...tools.filter(t => t.name === 'agora_context'), workerHandoff('consult')];
+    if (!task) return sessionCatalog(role, role === 'worker' ? 'idle' : 'normal');
+    if (org.store.getSetting('consult:' + task.taskId)) {
+      return [ROLE_TOOL_CATALOG.find(t => t.name === 'agora_context')!, handoff('task', role)];
     }
-    const formal = active && org.store.getSetting('formalReview:' + active.taskId);
-    return sessionCatalog('worker', formal ? 'formal' : readOnly ? 'readonly' : active ? 'task' : 'idle', checks);
+    if (org.store.getSetting('formalReview:' + task.taskId)) return sessionCatalog(role, 'formal');
+    const readOnly = org.isReadOnlyTask(task);
+    const checks = readOnly ? canCheckCopy(org.store, task) : !!org.store.getSetting('local.checks');
+    const fixed = deliveryMode(org.store, task) === 'fixed' || !!org.parallel.state(task.taskId)?.verify;
+    return sessionCatalog(role, readOnly ? 'readonly' : 'task', !!checks, fixed);
   }
 
   callTool(token: string, toolName: string, args: Record<string, unknown> = {}): unknown {
@@ -85,7 +86,7 @@ export class RoleScopedMcpRouter {
     const peer = org.activePeerArtifact(principal.agentId);
     const frozen = store.getSetting<string[]>('org.frozen');
     const execution = org.getActiveExecutionContextForAgent(principal.agentId);
-    if (execution && ((toolName === 'agora_handoff' && ['delegate','launch_preset'].includes(action)) ||
+    if (execution && ((toolName === 'agora_handoff' && action === 'delegate') ||
         (toolName === 'agora_manage_worker' && action !== 'list'))) {
       const parent = store.getTask(execution.taskId);
       if (parent?.helper || store.getSetting('narrowScope:' + execution.taskId))
@@ -283,7 +284,6 @@ export class RoleScopedMcpRouter {
             payload: args,
             handler: () => {
               const waveId = org.delegationWave(principal, args.waveId);
-              org.budgetTracker.assertCanSpawnNewWork(waveId);
               const project = store.getProject(projectId);
               if (project && project.status !== 'active') throw new PolicyForbiddenError('Project is not active');
               if (args.requestedWorkerIds !== undefined) {
@@ -296,21 +296,7 @@ export class RoleScopedMcpRouter {
                   (targetPrincipal.projectEpoch ?? 1) !== (project?.epoch ?? 1)) {
                 throw new PolicyForbiddenError('Assignee must be an active member of this project and wave');
               }
-              const reviewerId = text('reviewerWorkerId');
-              const peerId = reviewerId && (reviewerId.includes('/') ? reviewerId : projectId + '/' + reviewerId);
-              if (peerId && (targetPrincipal.role !== 'worker' ||
-                  (text('acceptor') && text('acceptor') !== peerId))) {
-                throw new PolicyForbiddenError('直接互审需要指定同项目作者和唯一验收人');
-              }
-              const requestedAcceptor = peerId ?? text('acceptor');
-              if (requestedAcceptor) {
-                const reviewer = store.getPrincipal(requestedAcceptor);
-                if (!reviewer?.active || (peerId && reviewer.role !== 'worker') ||
-                    (reviewer.role !== 'chief' && reviewer.projectId !== projectId) ||
-                    (reviewer.ownerWaveId && reviewer.ownerWaveId !== waveId)) {
-                  throw new PolicyForbiddenError('验收人必须在当前项目和目标内可用');
-                }
-              }
+              const requestedAcceptor = requestedReviewer(org, targetPrincipal, waveId, text('reviewerWorkerId'), text('acceptor'));
               const scope = text('scopeDir');
               if (scope && (targetPrincipal.role !== 'worker' || args.targetDir || args.readOnly))
                 throw new PolicyForbiddenError('scopeDir requires a writing Worker');
@@ -387,10 +373,6 @@ export class RoleScopedMcpRouter {
           const { evidence: _evidence, verdictNote: _note, ...artifact } = reviewed.artifact;
           return { ...reviewed, artifact };
         }
-
-        if (action === 'launch_preset') return org.presetService.fromRequest(principal, commandId, {
-          ...args, kind: args.presetKind ?? args.kind, projectId: args.projectId ?? principal.projectId,
-        });
 
         throw new PolicyForbiddenError(`Unsupported agora_handoff action "${action}"`);
       }

@@ -11,7 +11,7 @@ describe('merge settlement', () => {
       // Case 1: Source branch advances A -> B after merge crash; confirm_completed records headCommitSha === A (NEVER B) AND restores idempotency receipt!
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'p1-3 & p1-8 source advance', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'p1-3 & p1-8 source advance' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Manual merge idem', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -87,7 +87,7 @@ describe('merge settlement', () => {
       // Case 2: Root HEAD drifts from M -> R2 after crash -> observe suggests manual_cleanup_required and confirm_completed MUST reject preserving lock!
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'p1-3 root drift', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'p1-3 root drift' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Root drift', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -136,7 +136,7 @@ describe('merge settlement', () => {
       // Defect A (kernel direct call): autoTree.approved=A, worktree advances to B -> passing approvedSha=B MUST be rejected!
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'p1-3 approve override', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'p1-3 approve override' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'AutoTree approve override', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -171,7 +171,7 @@ describe('merge settlement', () => {
       // Defect B: manual worktree at baseCommitSha === originalHeadSha with ONLY uncommitted file + autoCommitMessage crashes at after_intent_before_git!
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'p1-3 autocommit crash', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'p1-3 autocommit crash' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'AutoCommit pre-git crash', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -257,7 +257,7 @@ describe('merge settlement', () => {
       // (1) Live HEAD drift from M -> R during `verifying` write while working tree is clean on same branch -> MUST reject & protect dual locks!
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r3 p1-3 verifying drift', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r3 p1-3 verifying drift' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Drift test', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -304,7 +304,7 @@ describe('merge settlement', () => {
       // (2) Detached HEAD target repo (`originalBranch === null`) switched to a named branch before confirm_completed -> MUST reject!
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r3 p1-3 detached branch drift', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r3 p1-3 detached branch drift' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Detached', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -367,7 +367,7 @@ describe('merge settlement', () => {
 
     it('[R1-P1-8] reserves original merge (actorKey, commandId) while intent is unsettled so observe/mismatched-replay cannot hijack it before confirm_completed', async () => {
       const env = makeGitWorkspace();
-      const wave = env.org.store.createWave({ goal: 'r3 p1-8 idempotency reservation', budget: env.org.config.runtime.waveBudget });
+      const wave = env.org.store.createWave({ goal: 'r3 p1-8 idempotency reservation' });
       const task = env.org.store.createTask({
         waveId: wave.waveId, projectId: 'core', title: 'Idem reserve', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
       });
@@ -446,7 +446,7 @@ describe('merge settlement', () => {
 
     it('[R1-P2-3] isolates post-COMMIT subscriber throw on worktree.merged so settled merge intent, receipt, and zero locks never regress to unknown', () => {
       const env = makeGitWorkspace();
-      const wave = env.org.store.createWave({ goal: 'r3 p2-3 subscriber throw', budget: env.org.config.runtime.waveBudget });
+      const wave = env.org.store.createWave({ goal: 'r3 p2-3 subscriber throw' });
       const task = env.org.store.createTask({
         waveId: wave.waveId, projectId: 'core', title: 'Subscriber boom', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
       });
@@ -521,7 +521,7 @@ describe('merge settlement', () => {
       // (1) Normal verifying settlement: detached target repo reattached to a branch + symbolic-ref ETIMEDOUT -> MUST refuse settlement & retain dual locks!
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r5 symref timeout verifying', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r5 symref timeout verifying' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Detached verifying timeout', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -570,7 +570,7 @@ describe('merge settlement', () => {
       // (2) Crash recovery + online confirm_completed: detached target repo reattached to branch + symbolic-ref ETIMEDOUT (and silent exit 1!) -> MUST reject & retain dual locks!
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r5 symref timeout reconcile', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r5 symref timeout reconcile' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Detached reconcile timeout', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -642,7 +642,7 @@ describe('merge settlement', () => {
       {
         const env = makeGitWorkspace();
         git(env.root, 'checkout', '--detach', 'HEAD');
-        const wave = env.org.store.createWave({ goal: 'r7 detached merge targetBranch', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r7 detached merge targetBranch' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Detached target task', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -717,13 +717,13 @@ describe('merge settlement', () => {
         const revDetFix = env.org.reviewArtifact(chief, 'r7-det-acc-ok', { artifactId: artDetFix.artifactId, verdict: 'accepted' });
         expect(revDetFix.taskStatus).toBe('succeeded');
         expect(getMergeReacceptanceObligations(env.org.store, task.taskId)).toHaveLength(0);
-        expect(env.org.budgetTracker.evaluateWaveSummary(wave.waveId)).toMatchObject({ status: 'succeeded', exitCode: 0 });
+        expect(env.org.waveTracker.evaluateWaveSummary(wave.waveId)).toMatchObject({ status: 'succeeded', exitCode: 0 });
       }
 
       // --- (2) 0->1 dependency adoption during openSession on a ready task with NO initial adopted targets & NO resumeIntent -> MUST roll back before startTurn (0 startTurn calls, NEVER launches mode=initial!) ---
       {
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: 'wv-r7-0to1', goal: '0->1 openSession adoption race', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: 'wv-r7-0to1', goal: '0->1 openSession adoption race' });
         const upPending = env.orch.store.createTask({
           taskId: 't-r7-up-pending', waveId: wave.waveId, projectId: 'p1', title: 'Pending upstream', assignee: 'p1/pm', acceptor: 'chief', acceptanceCriteria: 'ok', status: 'pending',
         });
@@ -784,7 +784,7 @@ describe('merge settlement', () => {
       // --- (3) 0->1 adoption of an ALREADY SUCCEEDED upstream during openSession STILL catches RESUME_TARGET_CHANGED so stale mode=initial prompt never runs! ---
       {
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: 'wv-r7-0to1-succ', goal: '0->1 succeeded adoption race', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: 'wv-r7-0to1-succ', goal: '0->1 succeeded adoption race' });
         const upDone = env.orch.store.createTask({
           taskId: 't-r7-up-done', waveId: wave.waveId, projectId: 'p1', title: 'Succeeded upstream', assignee: 'p1/pm', acceptor: 'chief', acceptanceCriteria: 'ok', status: 'succeeded',
         });

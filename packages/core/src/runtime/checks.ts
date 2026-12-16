@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { WorkspaceStateStore } from '../store/state-store.js';
-import { gitRead, observeCheckout } from '../worktree/git.js';
-import { installDependencies } from '../worktree/parallel-worktrees.js';
+import { gitRead, observeCheckout, listDependencyLockfiles } from '../worktree/git.js';
+
 import type { StoredTask } from '../store/state-store.js';
 import { deny, invalid } from '../support.js';
 import { trustLevel } from './trust.js';
@@ -94,4 +94,150 @@ export async function runCheck(store: WorkspaceStateStore, cwd: string, waveId: 
     store.setSetting(key, result.ok && result.version ? { ...result, output: '' } : undefined);
     return result;
   } finally { rmSync(home, {recursive:true,force:true}); }
+}
+
+class InstallInterruptedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InstallInterruptedError';
+  }
+}
+
+export class InstallCleanExitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InstallCleanExitError';
+  }
+}
+
+export interface InstallLifecycleHooks {
+  readonly onBeforeSpawn?: () => void;
+  readonly onPidSpawned?: (pid: number) => void;
+  readonly onChildExited?: () => void;
+}
+
+const MAX_INSTALL_STDERR_CHARS = 4096;
+
+export async function installDependencies(
+  root: string,
+  signal?: AbortSignal,
+  hooks?: InstallLifecycleHooks,
+  env = process.env,
+) {
+  const locks = listDependencyLockfiles(root);
+  for (const file of locks) {
+    const cwd = dirname(join(root, file));
+    try {
+      statSync(join(cwd, 'package.json'));
+    } catch (statErr) {
+      const code = (statErr as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ENOENT') continue;
+      throw statErr;
+    }
+    if (signal?.aborted) {
+      throw new InstallInterruptedError(file + ' 依赖准备已中断');
+    }
+    // Persist `processStopped=false` strictly BEFORE spawning each child process.
+    try {
+      hooks?.onBeforeSpawn?.();
+    } catch (preSpawnErr) {
+      throw new InstallInterruptedError(
+        `${file} 依赖准备启动前持久化状态失败：${preSpawnErr instanceof Error ? preSpawnErr.message : String(preSpawnErr)}`,
+      );
+    }
+    const pnpm = file === 'pnpm-lock.yaml';
+    const command = pnpm ? 'pnpm' : 'npm';
+    const args = pnpm ? ['install', '--frozen-lockfile', '--ignore-scripts', '--ignore-pnpmfile']
+      : ['ci', '--ignore-scripts', '--no-audit', '--no-fund'];
+    await new Promise<void>((resolveInstall, rejectInstall) => {
+      if (signal?.aborted) {
+        rejectInstall(new InstallInterruptedError(file + ' 依赖准备已中断'));
+        return;
+      }
+      const child = spawn(command, args, {
+        cwd,
+        stdio: ['ignore', 'ignore', 'pipe'],
+        env: { ...env, CI: 'true', GIT_TERMINAL_PROMPT: '0' },
+      });
+      // Explicitly drain stderr with a bounded diagnostic tail so large warnings never fill the OS pipe buffer and deadlock.
+      let stderrTail = '';
+      child.stderr?.on('data', (chunk: Buffer | string) => {
+        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        if (stderrTail.length < MAX_INSTALL_STDERR_CHARS) {
+          stderrTail += text.slice(0, MAX_INSTALL_STDERR_CHARS - stderrTail.length);
+        }
+      });
+      child.stderr?.resume();
+
+      let settled = false;
+      const done = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        child.stderr?.destroy();
+        if (err) rejectInstall(err);
+        else resolveInstall();
+      };
+      const onAbort = () => {
+        try { child.kill('SIGTERM'); } catch { /* ignore */ }
+        done(new InstallInterruptedError(file + ' 依赖准备已中断'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const timer = setTimeout(() => {
+        try { child.kill('SIGTERM'); } catch { /* ignore */ }
+        done(new InstallInterruptedError(file + ' 依赖准备超时中断，请检查本机包管理器、网络和锁文件后核对恢复'));
+      }, 180_000);
+      timer.unref();
+
+      // Register spawned PID strictly without swallowing persistence failures; terminate child & enter unknown protection if registration fails.
+      if (typeof child.pid === 'number' && child.pid > 0) {
+        try {
+          hooks?.onPidSpawned?.(child.pid);
+        } catch (pidErr) {
+          try { child.kill('SIGTERM'); } catch { /* ignore */ }
+          done(
+            new InstallInterruptedError(
+              `${file} 依赖准备登记子进程 PID 失败：${pidErr instanceof Error ? pidErr.message : String(pidErr)}`,
+            ),
+          );
+          return;
+        }
+      }
+
+      child.once('error', () => {
+        if (settled) return;
+        try {
+          hooks?.onChildExited?.();
+        } catch (exitPersistErr) {
+          done(
+            new InstallInterruptedError(
+              `${file} 依赖准备子进程退出状态落盘失败：${exitPersistErr instanceof Error ? exitPersistErr.message : String(exitPersistErr)}`,
+            ),
+          );
+          return;
+        }
+        done(new InstallCleanExitError(file + ' 依赖准备失败，请检查本机包管理器、网络和锁文件后恢复任务'));
+      });
+      child.once('exit', (code, exitSignal) => {
+        if (settled) return;
+        try {
+          hooks?.onChildExited?.();
+        } catch (exitPersistErr) {
+          done(
+            new InstallInterruptedError(
+              `${file} 依赖准备子进程退出状态落盘失败：${exitPersistErr instanceof Error ? exitPersistErr.message : String(exitPersistErr)}`,
+            ),
+          );
+          return;
+        }
+        if (code === 0 && !exitSignal) done();
+        else if (exitSignal) done(new InstallInterruptedError(file + ' 依赖准备被信号中断 (' + exitSignal + ')'));
+        else {
+          const detail = stderrTail.trim() ? `（${stderrTail.trim().slice(0, 200)}）` : '';
+          done(new InstallCleanExitError(file + ' 依赖准备失败，请检查本机包管理器、网络和锁文件后恢复任务' + detail));
+        }
+      });
+    });
+  }
 }

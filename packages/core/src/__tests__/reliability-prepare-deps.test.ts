@@ -54,7 +54,7 @@ describe('prepare deps', () => {
       const prevPath = process.env.PATH ?? '';
       process.env.PATH = `${fakeBinDir}:${prevPath}`;
       try {
-        const wave = env.org.store.createWave({ goal: 'multi-pkg prepare', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'multi-pkg prepare' });
         const t1 = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Multi-pkg 1', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -138,7 +138,7 @@ describe('prepare deps', () => {
       // (1) Initial `git status` timeout right after Phase-1 prepare intent claim!
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r4 p1-1 git status timeout', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r4 p1-1 git status timeout' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Status timeout', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -199,7 +199,7 @@ describe('prepare deps', () => {
       // (2) `failed_clean` settlement DB write throws (both pre-mutation dirty guard AND post-executing clean failure) -> transitions cleanly to `unknown` & online-reconcilable!
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r4 p1-1 failed_clean throw', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r4 p1-1 failed_clean throw' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Failed clean throw', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -291,7 +291,7 @@ describe('prepare deps', () => {
       // (1) SQLITE_BUSY when persisting phase='executing' -> MUST enter unknown (NOT failed_clean) & retain lock!
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r5 executing busy', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r5 executing busy' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Exec busy', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -332,7 +332,7 @@ describe('prepare deps', () => {
       // (2) EIO during writePrepareDepsReceipt -> MUST enter unknown (NOT failed_clean) & retain lock!
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r5 receipt eio', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r5 receipt eio' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Receipt EIO', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -406,7 +406,7 @@ describe('prepare deps', () => {
       // (1) Failure during writePrepareDepsReceipt (2nd ls-files call after installDependencies succeeds) -> MUST NOT write empty-lock digest; transitions to unknown & retains lock!
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r6 ls-files write fail', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r6 ls-files write fail' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Receipt ls-files fail', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -437,7 +437,7 @@ describe('prepare deps', () => {
       // (2) Failure during verifyPrepareDepsReceipt (even on a repo with ZERO lockfiles where `probeGit ?? ''` would falsely match!) -> depsReceiptValid MUST be false & confirm_completed REJECTED!
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r6 ls-files verify fail', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r6 ls-files verify fail' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Verify ls-files fail', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -490,7 +490,7 @@ describe('prepare deps', () => {
       // (3) Fast-forward A->M then receipt write / ls-files EIO -> phase=unknown, lock held, BOTH confirm_completed AND confirm_aborted REJECTED!
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r6 ff A->M ls-files EIO', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r6 ff A->M ls-files EIO' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'FF A->M EIO', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -553,7 +553,7 @@ describe('prepare deps', () => {
         writeFileSync(join(env.root, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
         git(env.root, 'add', 'pnpm-lock.yaml');
         git(env.root, 'commit', '-m', 'track pnpm-lock.yaml');
-        const wave = env.org.store.createWave({ goal: 'r6 lockfile EACCES', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r6 lockfile EACCES' });
         const tWrite = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'EACCES write', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -638,7 +638,7 @@ describe('prepare deps', () => {
         const locks = listDependencyLockfiles(env.root);
         expect(locks).toEqual([' pkg/package-lock.json']);
 
-        const wave = env.org.store.createWave({ goal: 'r7 leading space lockfile', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r7 leading space lockfile' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Leading space prepare', assignee: 'core/named', acceptor: 'core/pm', acceptanceCriteria: 'ok',
         });
@@ -688,7 +688,7 @@ describe('prepare deps', () => {
         git(env.root, 'add', 'a-first', 'b-second');
         git(env.root, 'commit', '-m', 'add two packages for EACCES test');
 
-        const wave = env.org.store.createWave({ goal: 'r7 package.json EACCES', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r7 package.json EACCES' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'EACCES package.json', assignee: 'core/named', acceptor: 'core/pm', acceptanceCriteria: 'ok',
         });

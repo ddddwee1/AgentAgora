@@ -41,7 +41,7 @@ async function setup() {
     projectId: 'p', name: 'P', rootDir, engineKind, systemPrompt: 'Project P',
   }).pmPrincipal;
   const { store } = orch;
-  store.createWave({ waveId: 'w', goal: 'Fix one typo', budget: orch.config.runtime.waveBudget });
+  store.createWave({ waveId: 'w', goal: 'Fix one typo' });
   const auth = new AgentTokenAuthority('pm-execution-test');
   const router = new RoleScopedMcpRouter(orch, auth);
   const call = (principal: AgentPrincipal, tool: string, args: Record<string, unknown>) =>
@@ -72,7 +72,7 @@ describe('PM execution and explicit Worker requests', () => {
       if (ctx.hostSessionId === 'a:p/pm') {
         expect(ctx.prompt).toContain('currentWorkers=[]');
         expect(a.stats()).toMatchObject({ pm: { active: 0 }, worker: { active: 1 } });
-        expect(a.orch.budgetTracker.getActiveBranchCount('w')).toBe(1);
+        expect(a.orch.waveTracker.getActiveBranchCount('w')).toBe(1);
         const open = a.sessions.mock.calls[0]![0];
         expect(open.principal.role).toBe('pm');
         expect(open.principal.fileScope.writableRoots).toEqual([a.rootDir]);
@@ -245,7 +245,7 @@ describe('PM execution and explicit Worker requests', () => {
     await a.orch.dispatchTaskAttempt(task.taskId, { prompt: 'edit' });
     expect(a.orch.scheduler.getReconcilingSlotCount()).toBe(1);
     expect(a.orch.lockManager.inspect(a.rootDir)?.status).toBe('reconciliation_protected');
-    expect(a.orch.budgetTracker.getActiveBranchCount('w')).toBe(0);
+    expect(a.orch.waveTracker.getActiveBranchCount('w')).toBe(0);
     expect(a.stats()).toMatchObject({ pm: { active: 0 }, worker: { active: 1 } });
     expect(a.tui.getViewState().scheduler.worker).toEqual(a.stats().worker);
   });

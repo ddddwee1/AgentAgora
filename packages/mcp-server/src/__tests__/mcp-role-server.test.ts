@@ -85,9 +85,9 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     const pm1Tools = router.listToolsForToken(pm1Tok).map((t) => t.name);
     const w1Tools = router.listToolsForToken(w1Tok).map((t) => t.name);
 
-    expect(chiefTools).toContain('agora_manage_project');
+    expect(router.callTool(chiefTok, 'agora_more', { name: 'agora_manage_project' })).toHaveProperty('inputSchema');
     expect(chiefTools).not.toContain('agora_manage_worker');
-    expect(pm1Tools).toContain('agora_manage_worker');
+    expect(router.callTool(pm1Tok, 'agora_more', { name: 'agora_manage_worker' })).toHaveProperty('inputSchema');
     expect(pm1Tools).not.toContain('agora_manage_project');
     expect(w1Tools).not.toContain('agora_manage_project');
     expect(w1Tools).not.toContain('agora_manage_worker');

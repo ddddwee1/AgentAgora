@@ -63,7 +63,7 @@ function createApp(dir, { ws = 'ws', clock = new ManualClock(), runtime = {}, on
   const pm = register('pm', 'pm'), w = register('w', 'worker'), w2 = register('w2', 'worker');
   const store = orch.store;
   orch.boot();
-  if (!store.getWave('wave')) store.createWave({ waveId: 'wave', goal: 'demo', budget: config.runtime.waveBudget });
+  if (!store.getWave('wave')) store.createWave({ waveId: 'wave', goal: 'demo' });
   function task(id = 't', assignee = 'w', extra = {}) {
     return store.createTask({
       taskId: id, waveId: 'wave', projectId: 'p', title: id, assignee,
@@ -182,7 +182,7 @@ test('67 同一连接被下一轮使用时，核对旧尝试不能终止另一 W
     },
   });
   const socket = await env.serve(a.orch);
-  a.store.createWave({ waveId: 'other', goal: 'unrelated', budget: a.orch.config.runtime.waveBudget });
+  a.store.createWave({ waveId: 'other', goal: 'unrelated' });
   for (const [id, waveId] of [['x', 'wave'], ['y', 'other']]) {
     const targetDir = join(a.w.fileScope.writableRoots[0], id);
     mkdirSync(targetDir);
@@ -468,7 +468,7 @@ test('80 关闭空闲会话失败时，公开运行入口应报告错误且不�
   const env = sandbox(t);
   const a = env.app({ runtime: { maxResidentProcesses: 1 } });
   const socket = await env.serve(a.orch);
-  a.store.createWave({ waveId: 'old', goal: 'warm', budget: a.orch.config.runtime.waveBudget });
+  a.store.createWave({ waveId: 'old', goal: 'warm' });
   a.task('warm', 'w', { waveId: 'old' });
   await a.orch.dispatchTaskAttempt('warm', { prompt: 'entry' });
   a.task('next', 'w2');

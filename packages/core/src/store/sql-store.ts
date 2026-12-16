@@ -144,10 +144,9 @@ export abstract class SqlStore {
     }
     this.db = new DatabaseSync(options.dbPath);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
-    if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='tasks'").get() &&
-        !this.db.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='read_only'").get()) {
+    if (this.db.prepare("SELECT 1 FROM pragma_table_info('waves') WHERE name='budget_json'").get()) {
       this.db.close();
-      throw new Error('工作区数据格式不匹配。请使用空工作区启动 v0.8。');
+      throw new Error('工作区数据格式不匹配。请用新的 AGORA_HOME 启动 v0.9。');
     }
     this.db.exec(ddl);
     this.db.exec(indexes);

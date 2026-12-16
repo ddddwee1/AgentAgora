@@ -62,7 +62,7 @@ function createApp(dir, { ws = 'ws', clock = new ManualClock(), runtime = {}, on
   const pm = register('pm', 'pm'), w = register('w', 'worker'), w2 = register('w2', 'worker');
   const store = orch.store;
   orch.boot();
-  if (!store.getWave('wave')) store.createWave({ waveId: 'wave', goal: 'demo', budget: config.runtime.waveBudget });
+  if (!store.getWave('wave')) store.createWave({ waveId: 'wave', goal: 'demo' });
   function task(id = 't', assignee = 'w', extra = {}) {
     return store.createTask({
       taskId: id, waveId: 'wave', projectId: 'p', title: id, assignee,
@@ -237,7 +237,7 @@ test('11 取消 Wave 时仍在执行的轮次须收到取消请求，收尾前�
   await start.promise;
   const cancel = Promise.resolve(a.orch.cancelWave(user, 'stop', 'wave'));
   await flush();
-  const early = a.orch.budgetTracker.evaluateWaveSummary('wave');
+  const early = a.orch.waveTracker.evaluateWaveSummary('wave');
   const active = a.orch.scheduler.getStatusSnapshot(a.store).worker.active;
   finish.resolve();
   await Promise.all([work, cancel]);

@@ -63,7 +63,7 @@ function createApp(dir, { ws = 'ws', clock = new ManualClock(), runtime = {}, on
   const pm = register('pm', 'pm'), w = register('w', 'worker'), w2 = register('w2', 'worker');
   const store = orch.store;
   orch.boot();
-  if (!store.getWave('wave')) store.createWave({ waveId: 'wave', goal: 'demo', budget: config.runtime.waveBudget });
+  if (!store.getWave('wave')) store.createWave({ waveId: 'wave', goal: 'demo' });
   function task(id = 't', assignee = 'w', extra = {}) {
     return store.createTask({
       taskId: id, waveId: 'wave', projectId: 'p', title: id, assignee,
@@ -187,12 +187,11 @@ test('28 结果未知期间，Worker 上限 1 必须计入待核对占用', asyn
 });
 
 // 通过真实 CLI 运行一个最小交付。对照组沿用仓库 E2E 的做法，由测试代码补入 attemptId。
-async function runArtifact(t, { withStore, maxTurns = 10, verdict = 'accepted' }) {
+async function runArtifact(t, { withStore, verdict = 'accepted' }) {
   const env = sandbox(t);
   const trace = [];
   let workerFailure = '';
   const a = env.app({
-    runtime: { waveBudget: { maxTotalTurns: maxTurns } },
     onTurn: async ctx => {
       trace.push(ctx.prompt);
       if (ctx.hostSessionId === 'ws:w') {
@@ -235,12 +234,6 @@ test('30 仅使用任务提示和 MCP 工具完成提交，无需直接读库补
   assert.deepEqual([r.code, r.task, r.status], [0, 'succeeded', 'succeeded'], JSON.stringify(r));
 });
 
-test('31 PM 在第 2 轮退回交付物时耗尽 2 轮预算，应结算不能启动的返工', async t => {
-  const r = await runArtifact(t, { withStore: true, maxTurns: 2, verdict: 'rejected' });
-  assert.equal(r.trace.length, 2);
-  assert.deepEqual([r.turns, r.task, r.status], [2, 'budget_exhausted', 'failed'], JSON.stringify(r));
-});
-
 test('32 驻留满时的排队不得产生失败 Attempt 或消耗轮次预算', async t => {
   const env = sandbox(t);
   const start = Promise.withResolvers(), finish = Promise.withResolvers();
@@ -248,7 +241,6 @@ test('32 驻留满时的排队不得产生失败 Attempt 或消耗轮次预算',
   const a = env.app({
     runtime: {
       maxResidentProcesses: 2, concurrency: { chief: 1, pm: 1, worker: 2 },
-      waveBudget: { maxTotalTurns: 6, maxParallelBranches: 2 },
     },
     onTurn: async ctx => {
       modelTurns++;

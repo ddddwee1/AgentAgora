@@ -106,7 +106,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       if (!title || !p.projectId) throw new Error('请指定项目和审阅要求');
       const { result } = store.executeIdempotentCommand({ actorKey, commandId, commandType: method, payload: p,
         handler: () => {
-          const wave = store.createWave({ goal: title, budget: ws.config.runtime.waveBudget });
+          const wave = store.createWave({ goal: title });
           const waveId = wave.waveId;
           store.setSetting('readOnly.wave:' + waveId, true);
           store.appendChannelMessage({ scopeId: 'root', fromActor: actorKey, toActor: 'agent:' + chief.agentId,
@@ -232,7 +232,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
 
     case 'wave.summary': {
       const waveId = String(p.waveId);
-      return ws.budgetTracker.evaluateWaveSummary(waveId);
+      return ws.waveTracker.evaluateWaveSummary(waveId);
     }
 
     case 'wave.run': {
@@ -269,10 +269,9 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         actorKey, commandId, commandType: 'task.retry', payload: { taskId },
         handler: () => {
           const task = store.getTask(taskId);
-          if (!task || !ws.budgetTracker.evaluateWaveSummary(task.waveId).missingDeliveries?.includes(taskId)) {
+          if (!task || !ws.waveTracker.evaluateWaveSummary(task.waveId).missingDeliveries?.includes(taskId)) {
             throw new Error('Only a finished attempt with a missing deliverable may be retried here');
           }
-          ws.budgetTracker.assertCanSpawnNewWork(task.waveId);
           return store.updateTask(taskId, { status: 'ready', bumpRevision: true });
         },
       });

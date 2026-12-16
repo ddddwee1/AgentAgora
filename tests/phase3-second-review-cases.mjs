@@ -60,7 +60,7 @@ function sandbox(t) {
     a.setup = ({ pmKind = engineKind, workerKind = engineKind } = {}) => {
       a.pm = org.createProject(chief, 'project', { projectId: 'p', name: 'Project', rootDir, engineKind: pmKind }).pmPrincipal;
       a.w = org.createWorker(a.pm, 'worker', { agentId: 'p/w', engineKind: workerKind }).worker;
-      store.createWave({ waveId: 'wave', goal: 'demo', budget: config.runtime.waveBudget });
+      store.createWave({ waveId: 'wave', goal: 'demo' });
       return a;
     };
     a.task = (taskId = 't', assignee = 'p/w') => store.createTask({

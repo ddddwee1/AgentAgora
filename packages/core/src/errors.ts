@@ -68,12 +68,6 @@ export class DirectoryLockError extends AgoraCoreError {
   }
 }
 
-export class BudgetExhaustedError extends AgoraCoreError {
-  constructor(waveId: string, reason: string) {
-    super('BUDGET_EXHAUSTED', 409, `Wave "${waveId}" budget exhausted: ${reason}`, { waveId, reason });
-  }
-}
-
 export class EntityNotFoundError extends AgoraCoreError {
   constructor(entity: string, id: string) {
     super('NOT_FOUND', 404, `${entity} "${id}" not found`, { entity, id });

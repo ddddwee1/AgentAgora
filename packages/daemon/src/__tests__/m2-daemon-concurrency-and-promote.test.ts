@@ -131,7 +131,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     const router = new RoleScopedMcpRouter(ws, auth);
     const chief = ws.store.getPrincipal('chief')!;
     const pm = ws.store.getPrincipal('p/pm')!;
-    const wave = ws.store.createWave({ goal: 'promote via routes', budget: ws.config.runtime.waveBudget });
+    const wave = ws.store.createWave({ goal: 'promote via routes' });
     ws.ensureRequestedWorkers(wave.waveId, pm, ['p/r-def', 'p/r-pin', 'p/m-def', 'p/m-pin'], {
       'p/r-def': { engineKind: 'agy-acp', model: 'gemini-4-neon-low', effort: 'low' },
       'p/r-pin': { engineKind: 'agy-acp', model: 'gemini-4-neon-high', effort: 'high' },
@@ -241,7 +241,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     const router = new RoleScopedMcpRouter(ws, auth);
     const pmA = ws.store.getPrincipal('a/pm')!;
     const pmATok = auth.issue(pmA);
-    const wave = ws.store.createWave({ goal: 'wt rpc checks', budget: ws.config.runtime.waveBudget });
+    const wave = ws.store.createWave({ goal: 'wt rpc checks' });
     const tA = ws.store.createTask({
       waveId: wave.waveId, projectId: 'a', title: 'A', assignee: 'a/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
     });
@@ -475,7 +475,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     expect(cur.ws.listInboxDeliveries().length).toBe(inboxBeforeFault);
 
     // 5) Next turn of p1/w1 leases & confirms the directed MCP message!
-    const wave = cur.ws.store.createWave({ goal: 'mcp inbox delivery', budget: cur.ws.config.runtime.waveBudget });
+    const wave = cur.ws.store.createWave({ goal: 'mcp inbox delivery' });
     const tW1 = cur.ws.store.createTask({
       waveId: wave.waveId, projectId: 'p1', title: 'W1 work', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
     });
@@ -647,7 +647,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     };
 
     // 1) R1-P1-1: Daemon RPC schema + route MUST reject `observe + confirmedStopped: true` and never mutate `processStopped`
-    const wave = cur.ws.store.createWave({ goal: 'r3 daemon tests', budget: cur.ws.config.runtime.waveBudget });
+    const wave = cur.ws.store.createWave({ goal: 'r3 daemon tests' });
     const tWt = cur.ws.store.createTask({
       waveId: wave.waveId, projectId: 'p1', title: 'Detached merge', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
     });
@@ -799,7 +799,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     await cur.ws.dispatchCoordinationTurn('p2/pm', { scope: 'council', prompt: 'p2 council turn' });
     expect(cur.ws.store.getInboxDelivery(pmDmSent.message.messageId, 'p2/pm')?.status).toBe('queued');
 
-    const dmWave = cur.ws.store.createWave({ goal: 'pm-dm wave', budget: cur.ws.config.runtime.waveBudget });
+    const dmWave = cur.ws.store.createWave({ goal: 'pm-dm wave' });
     const dmTask = cur.ws.store.createTask({
       waveId: dmWave.waveId, projectId: 'p1', title: 'Waiter', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
     });
@@ -825,7 +825,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
 
     // 6) R2-NEW-P0 (R4): Real MCP `agora_handoff(submit_artifact)` cannot hijack merge reacceptance attempt with old version A,
     // AND real MCP `agora_dependency(resolve_internal, adopted)` is rejected while targetTaskId has unknown merge or pending reacceptance!
-    const r4Wave = cur.ws.store.createWave({ goal: 'r4 mcp reacceptance guard', budget: cur.ws.config.runtime.waveBudget });
+    const r4Wave = cur.ws.store.createWave({ goal: 'r4 mcp reacceptance guard' });
     const p1Up = cur.ws.store.createTask({
       waveId: r4Wave.waveId, projectId: 'p1', title: 'P1 manual merge', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'merged ok',
     });
@@ -1002,7 +1002,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     });
     const router = new RoleScopedMcpRouter(ws, new AgentTokenAuthority('r7-reconcile-validation-secret'));
 
-    const wave = ws.store.createWave({ waveId: 'wv-r7-rec', goal: 'r7 rpc reconcile validation', budget: ws.config.runtime.waveBudget });
+    const wave = ws.store.createWave({ waveId: 'wv-r7-rec', goal: 'r7 rpc reconcile validation' });
     const child = ws.store.createTask({
       taskId: 't-r7-rpc-c', waveId: wave.waveId, projectId: 'p1', title: 'Child', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
     });

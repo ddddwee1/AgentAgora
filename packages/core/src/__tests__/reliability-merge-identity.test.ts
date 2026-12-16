@@ -9,7 +9,7 @@ describe('merge identity', () => {
       // --- (1) Cumulative non-ancestral merge obligations (diverged branches on same repoRoot): accepting M2 MUST NOT clear unaccepted M1! ---
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r6 cumulative non-ancestral merges', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r6 cumulative non-ancestral merges' });
         const up = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Dual-branch upstream', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -120,7 +120,7 @@ describe('merge identity', () => {
           }),
           'MERGE_REACCEPTANCE_REQUIRED',
         );
-        expect(env.org.budgetTracker.evaluateWaveSummary(wave.waveId).status).not.toBe('succeeded');
+        expect(env.org.waveTracker.evaluateWaveSummary(wave.waveId).status).not.toBe('succeeded');
 
         // Rejecting pending artN IS allowed (marks rejected_awaiting_superseding while preserving BOTH obligations!)
         const rejN = env.org.reviewArtifact(chief, 'r7-div-rej-n', { artifactId: artN.artifactId, verdict: 'rejected', note: 'must unify M1 and N' });
@@ -157,7 +157,7 @@ describe('merge identity', () => {
           'MERGE_REACCEPTANCE_MISMATCH',
         );
         expect(getMergeReacceptanceObligations(env.org.store, up.taskId)).toHaveLength(2);
-        expect(env.org.budgetTracker.evaluateWaveSummary(wave.waveId).status).not.toBe('succeeded');
+        expect(env.org.waveTracker.evaluateWaveSummary(wave.waveId).status).not.toBe('succeeded');
 
         // Now create ONE unified merge commit U on `dev` that merges `alt` (so BOTH M1 and N are real Git ancestors of U!)
         git(env.root, 'merge', '--no-ff', '-m', 'unified merge U covering M1 and N', 'alt');
@@ -175,7 +175,7 @@ describe('merge identity', () => {
       // --- (2) Rejected M1 blocks switching target to another branch (alt2) BEFORE Git merge, preserves M1 obligation, rejects old A1, and closes ONLY on superseding fix F1 built on M1 on `dev` ---
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r7 rejected M1 blocks diverged merge', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r7 rejected M1 blocks diverged merge' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Rejected M1 + diverged guard', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -233,13 +233,13 @@ describe('merge identity', () => {
         }).artifact;
         const revF1 = env.org.reviewArtifact(chief, 'r6-rejcum-acc-f1', { artifactId: artF1.artifactId, verdict: 'accepted' });
         expect(revF1.taskStatus).toBe('succeeded');
-        expect(env.org.budgetTracker.evaluateWaveSummary(wave.waveId)).toMatchObject({ status: 'succeeded', exitCode: 0 });
+        expect(env.org.waveTracker.evaluateWaveSummary(wave.waveId)).toMatchObject({ status: 'succeeded', exitCode: 0 });
       }
 
       // --- (3) Shared resume target validity assertion: earlier WaitGroup's adopted target U1 enters pending merge reacceptance while WG2 is active/queued -> WaitGroupEngine, WaveDriver, AND direct dispatchTaskAttempt (with or without resumeIntentId) ALL block! ---
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r6 shared resume target assertion', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r6 shared resume target assertion' });
         const u1 = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Upstream U1', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -340,7 +340,7 @@ describe('merge identity', () => {
       // --- (4) Historical HEAD^ via requireReacceptance: real repo HEAD=M, HEAD^=A -> calling requireReacceptance with A MUST refuse binding A (no rev bump, no pending candidate, A cannot be accepted, Wave never returns succeeded/0)! ---
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r6 historical HEAD^ requireReacceptance', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r6 historical HEAD^ requireReacceptance' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Historical HEAD^ task', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -404,7 +404,7 @@ describe('merge identity', () => {
         );
         expect(env.org.store.getArtifact(rogueArtA.artifactId)?.verdict).toBe('pending');
         expect(env.org.store.getTask(task.taskId)?.status).toBe('awaiting_review');
-        const waveSum = env.org.budgetTracker.evaluateWaveSummary(wave.waveId);
+        const waveSum = env.org.waveTracker.evaluateWaveSummary(wave.waveId);
         expect(waveSum.status).not.toBe('succeeded');
         expect(waveSum.exitCode).not.toBe(0);
       }
@@ -412,7 +412,7 @@ describe('merge identity', () => {
       // --- (5) openSession-suspended cancelTask on upstream: first dispatch rolls back before startTurn, second runWave dispatches 0 startTurn and NEVER passes rev1 A! ---
       {
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: 'wv-r6-open-cancel-up', goal: 'openSession cancel upstream', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: 'wv-r6-open-cancel-up', goal: 'openSession cancel upstream' });
         const up = env.orch.store.createTask({
           taskId: 't-r6-up-cancel', waveId: wave.waveId, projectId: 'p1', title: 'Upstream U', assignee: 'p1/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -481,7 +481,7 @@ describe('merge identity', () => {
       // --- (6) Explicit resolveInternalDependency(adopted) on pending/0-artifact target AND stale/non-succeeded artifact target -> readiness + all dispatch gates block with TARGET_TASK_NOT_ACCEPTED (0 startTurn)! ---
       {
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: 'wv-r6-pending-adopt', goal: 'pending target adopt block', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: 'wv-r6-pending-adopt', goal: 'pending target adopt block' });
         const pendUp = env.orch.store.createTask({
           taskId: 't-r6-pend-up', waveId: wave.waveId, projectId: 'p1', title: 'Pending 0-artifact target', assignee: 'p1/pm', acceptor: 'chief', acceptanceCriteria: 'ok', status: 'pending',
         });
@@ -552,7 +552,7 @@ describe('merge identity', () => {
       {
         const env = makeGitWorkspace();
         git(env.root, 'checkout', '--detach', 'HEAD');
-        const wave = env.org.store.createWave({ goal: 'r8 explicit targetBranch bypass', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r8 explicit targetBranch bypass' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Detached rebind guard', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -606,7 +606,7 @@ describe('merge identity', () => {
       // --- (2b) Conflicting multi-branch obligations (`null` + current branch) AND conflicting multi-repoRoot obligations reject consistently at ALL entry points ---
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r8 conflicting branch obligations', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r8 conflicting branch obligations' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Conflicting obligations', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -701,7 +701,7 @@ describe('merge identity', () => {
       // --- (2c) Abbreviated SHA in forbiddenVersionRefs CANNOT be bypassed by full 40-char lowercase/uppercase or other prefix ---
       {
         const env = makeGitWorkspace();
-        const wave = env.org.store.createWave({ goal: 'r8 40-char OID forbidden set', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'r8 40-char OID forbidden set' });
         const task = env.org.store.createTask({
           waveId: wave.waveId, projectId: 'core', title: 'Forbidden OID normalization', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
         });
@@ -797,7 +797,7 @@ describe('merge identity', () => {
 
     it.each(['merged', 'removed', 'no-op'])('[R2-NEW-P0 #3] checks sibling obligations before git merge (%s), without unknown intents or leftover locks', (scenario) => {
       const env = makeGitWorkspace();
-      const wave = env.org.store.createWave({ goal: 'r8 sibling pre-merge check', budget: env.org.config.runtime.waveBudget });
+      const wave = env.org.store.createWave({ goal: 'r8 sibling pre-merge check' });
       const tSib = env.org.store.createTask({
         waveId: wave.waveId, projectId: 'core', title: 'Merged sibling', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
       });

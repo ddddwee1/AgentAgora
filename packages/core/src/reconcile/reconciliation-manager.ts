@@ -17,7 +17,6 @@ const TERMINAL_TASK_STATUSES = new Set<StoredTask['status']>([
   'failed',
   'cancelled',
   'timed_out',
-  'budget_exhausted',
   'superseded_by_quorum',
 ]);
 

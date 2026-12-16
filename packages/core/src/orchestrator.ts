@@ -34,17 +34,15 @@ import {
   activatePlanApprovalGate,
   getPlanApprovalGate,
   invalidatePlanApprovalGateOnPlanRevision,
-  recordPlanGateDecision,
   verifyPlanGateApproval,
 } from './presets/plan-approval-gate.js';
 import { ReconciliationManager, RECONCILIATION_COMPLETED_EVENT } from './reconcile/reconciliation-manager.js';
 import { ThreePoolScheduler } from './scheduler/three-pool-scheduler.js';
-import { WaveBudgetTracker } from './scheduler/wave-budget.js';
+import { WaveTracker } from './scheduler/wave-tracker.js';
 import { type InboxDeliveryRecord, type InboxDeliveryStatus, type StoredTask, WorkspaceStateStore } from './store/state-store.js';
 import { WaitGroupEngine } from './waitgroup/waitgroup-engine.js';
 import { ParallelWorktrees } from './worktree/parallel-worktrees.js';
 import {
-  getMergeReacceptanceObligations,
   markMergeReacceptanceRejected,
   reconcileMergeReacceptanceOnAcceptance,
   validateCandidateAgainstMergeObligations,
@@ -94,7 +92,7 @@ export class AgoraOrchestrator {
   readonly waitGroupEngine: WaitGroupEngine;
   readonly approvalHub: ApprovalHub;
   readonly reconciliationManager: ReconciliationManager;
-  readonly budgetTracker: WaveBudgetTracker;
+  readonly waveTracker: WaveTracker;
   readonly scheduler: ThreePoolScheduler;
   readonly topologyManager: TopologyManager;
   readonly l1Vault: ProjectKnowledgeVault;
@@ -112,7 +110,7 @@ export class AgoraOrchestrator {
   private readonly dispatch: TurnDispatcher;
   private readonly sessions = new SessionRegistry(this, () => this.notifyWaveWakeups());
   private draining?: Set<string>;
-  private readonly activeWaveRuns = new Map<string, Promise<WaveRunSummary>>();
+  private readonly activeWaveRuns = new Map<string, { promise: Promise<WaveRunSummary>; controller: AbortController }>();
   private readonly waveWakeupResolvers = new Set<() => void>();
   private readonly cancellingWaves = new Set<string>();
   private readonly cancellingTasks = new Set<string>();
@@ -208,7 +206,7 @@ export class AgoraOrchestrator {
         this.notifyWaveWakeups();
       },
     });
-    this.budgetTracker = new WaveBudgetTracker(this.store, this.clock, {
+    this.waveTracker = new WaveTracker(this.store, this.clock, {
       hasLiveWaveExecution: (waveId) => this.hasLiveExecutionsForWave(waveId),
       isWorktreeOperationActive: (intentId) => this.worktreeManager?.isOperationActive(intentId) ?? false,
     });
@@ -289,14 +287,7 @@ export class AgoraOrchestrator {
       leasePendingInstructions: (params) => this.leasePendingInstructions(params),
       handleToolApproval: (...args) => this.handleToolApproval(...args),
     });
-    this.presetService = new CollaborationPresetService({
-      store: this.store,
-      policyGate: this.policyGate,
-      budgetTracker: this.budgetTracker,
-      waitGroupEngine: this.waitGroupEngine,
-      approvalHub: this.approvalHub,
-      worktreeManager: this.worktreeManager,
-    });
+    this.presetService = new CollaborationPresetService(this);
 
     for (const [kind, provider] of Object.entries(options.providers)) {
       if (provider) this.providers.set(kind as EngineKind, provider);
@@ -419,7 +410,7 @@ export class AgoraOrchestrator {
     }
 
     // 4. Recover Wave active intervals
-    this.budgetTracker.recoverIntervalsOnStartup();
+    this.waveTracker.recoverIntervalsOnStartup();
 
     // 5. Sweep expired user_inputs & open WaitGroups, recover orphaned/queued resume_intents, and reconcile L2 KB publishes
     this.approvalHub.sweepExpiredUserInputs(this.clock.now());
@@ -523,7 +514,6 @@ export class AgoraOrchestrator {
     if (!missing.length) return;
     if (wave.status !== 'running' || wave.cancelledByUser || this.cancellingWaves.has(waveId))
       conflict('WAVE_INACTIVE', 'Worker creation requires a running wave');
-    this.budgetTracker.assertCanSpawnNewWork(waveId);
     this.store.transaction(() => {
       for (const agentId of missing) {
         this.topologyManager.createWorker(owner, `requested-worker:${randomUUID()}`, { ...choice(agentId), agentId, projectId, ownerWaveId: waveId });
@@ -644,9 +634,9 @@ export class AgoraOrchestrator {
     }
     if (requested && requested !== pending.waveId) throw new PolicyForbiddenError('Use the current conversation waveId');
     if (!this.store.getWave(pending.waveId)) {
-      this.store.createWave({ waveId: pending.waveId, goal: pending.goal, budget: this.config.runtime.waveBudget });
+      this.store.createWave({ waveId: pending.waveId, goal: pending.goal });
       this.store.setSetting('planning:' + pending.waveId, true);
-      this.budgetTracker.consumeTurnOrThrow(pending.waveId);
+      this.waveTracker.recordTurnStarted(pending.waveId);
     }
     return pending.waveId;
   }
@@ -1276,26 +1266,28 @@ export class AgoraOrchestrator {
     if (this.models.holds.some(h => h.waveId === waveId)) return false;
     const tasks = this.store.listTasks({ waveId });
     if (tasks.some(t => ['needs_reconciliation', 'awaiting_human'].includes(t.status))) return false;
-    return this.budgetTracker.evaluateWaveSummary(waveId).status === 'running';
+    return this.waveTracker.evaluateWaveSummary(waveId).status === 'running';
   }
 
   runWave(waveId: string, options: RunWaveOptions = {}): Promise<WaveRunSummary> {
     const existing = this.activeWaveRuns.get(waveId);
     if (existing) {
-      return existing;
+      return existing.promise;
     }
     // A Chief turn already in flight can hand off a new Wave during the drain.
     this.draining?.add(waveId);
-    const promise = this.runWaveInternal(waveId, options).then(summary => {
+    const controller = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+    const promise = this.runWaveInternal(waveId, { ...options, signal }).then(summary => {
       if (summary.status === 'succeeded' || summary.status === 'partial_success') this.parallel.cleanup(waveId);
       this.retireTemporary(waveId);
       return summary;
     }).finally(() => {
-      if (this.activeWaveRuns.get(waveId) === promise) {
+      if (this.activeWaveRuns.get(waveId)?.promise === promise) {
         this.activeWaveRuns.delete(waveId);
       }
     });
-    this.activeWaveRuns.set(waveId, promise);
+    this.activeWaveRuns.set(waveId, { promise, controller });
     return promise;
   }
 
@@ -1422,12 +1414,8 @@ export class AgoraOrchestrator {
       }
       const parallelPendingIntegration = this.parallel.review(task, updated);
       if (updated.verdict === 'accepted' && !parallelPendingIntegration) {
-        const reaccClosure = reconcileMergeReacceptanceOnAcceptance(this.store, task, updated);
-        if (reaccClosure.remainingCount > 0) {
-          // Other cumulative merge reacceptance obligations remain unclosed; DO NOT succeed task or unblock downstream!
-          return { artifact: updated, taskStatus: reaccClosure.nextTaskStatus ?? 'awaiting_review' };
-        }
-      } else if (updated.verdict === 'rejected' && getMergeReacceptanceObligations(this.store, task.taskId).length > 0) {
+        reconcileMergeReacceptanceOnAcceptance(this.store, task, updated);
+      } else if (updated.verdict === 'rejected') {
         markMergeReacceptanceRejected(this.store, task.taskId, updated.artifactId);
       }
 
@@ -1520,7 +1508,6 @@ export class AgoraOrchestrator {
       const effectiveDecision = res.approval.decision ?? input.decision;
       if (res.approval.assetRef.assetId.startsWith('plan-gate:')) {
         const requestId = res.approval.assetRef.assetId.slice('plan-gate:'.length);
-        recordPlanGateDecision(this.store, res.approval.approvalId, effectiveDecision === 'deny' ? 'rejected' : 'approved');
         this.waitGroupEngine.resolveInternalDependency(actorKey, `${commandId}:plan-gate`, {
           requestId,
           stage: effectiveDecision === 'deny' ? 'rejected' : 'adopted',
@@ -1583,7 +1570,6 @@ export class AgoraOrchestrator {
       }
       const expiredApr = this.store.getApproval(aprId);
       if (expiredApr?.targetKind === 'asset_promotion' && expiredApr.assetRef?.assetId.startsWith('plan-gate:')) {
-        recordPlanGateDecision(this.store, aprId, 'rejected');
         const requestId = expiredApr.assetRef.assetId.slice('plan-gate:'.length);
         const dep = this.store.getDependency(requestId);
         if (dep && dep.stage === 'requested') {
@@ -1655,9 +1641,12 @@ export class AgoraOrchestrator {
           this.store.expireOrCancelUserInput(ui.inputId, 'cancelled');
         }
       }
-      return this.budgetTracker.evaluateWaveSummary(waveId);
+      return this.waveTracker.evaluateWaveSummary(waveId);
     });
-    if (!replayed) this.sessions.cancel(waveId, this.cancellingWaves, executions);
+    if (!replayed) {
+      this.activeWaveRuns.get(waveId)?.controller.abort();
+      this.sessions.cancel(waveId, this.cancellingWaves, executions);
+    }
     this.retireTemporary(waveId);
     return { replayed, summary: result };
   }
@@ -1665,7 +1654,7 @@ export class AgoraOrchestrator {
   async waitForWaveCancellation(waveId: string): Promise<WaveRunSummary> {
     const pending = this.getLiveExecutionPromisesForWave(waveId);
     if (pending.length) await Promise.allSettled(pending);
-    const summary = this.budgetTracker.evaluateWaveSummary(waveId);
+    const summary = this.waveTracker.evaluateWaveSummary(waveId);
     this.retireTemporary(waveId);
     return summary;
   }

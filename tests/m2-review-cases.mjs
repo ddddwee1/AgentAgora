@@ -130,7 +130,7 @@ function createGitFixture(t, yamlText) {
 
 test('M2-WT-PREPARE · prepare 意图持久化、崩溃未知态锁保护、禁盲目重试与核对恢复', async (t) => {
   const f = createGitFixture(t);
-  const wave = f.org.store.createWave({ goal: 'prepare crash', budget: f.org.config.runtime.waveBudget });
+  const wave = f.org.store.createWave({ goal: 'prepare crash' });
   const t1 = f.org.store.createTask({
     waveId: wave.waveId,
     projectId: 'core',
@@ -198,7 +198,7 @@ test('M2-WT-PREPARE · prepare 意图持久化、崩溃未知态锁保护、禁�
 
 test('M2-WT-MERGE · merge 先落意图、Git 后提交前崩溃保护现场、拒绝误判与核对触发复验', async (t) => {
   const f = createGitFixture(t);
-  const wave = f.org.store.createWave({ goal: 'merge crash', budget: f.org.config.runtime.waveBudget });
+  const wave = f.org.store.createWave({ goal: 'merge crash' });
   const t1 = f.org.store.createTask({
     waveId: wave.waveId,
     projectId: 'core',
@@ -281,7 +281,7 @@ test('M2-WT-MERGE · merge 先落意图、Git 后提交前崩溃保护现场、�
 test('M2-RECONCILE-EVT · reconciliation.completed 在线回收与 TUI 刷新', async (t) => {
   const f = createGitFixture(t);
   const pm = f.org.store.getPrincipal('core/pm');
-  const wave = f.org.store.createWave({ goal: 'online reconcile retire', budget: f.org.config.runtime.waveBudget });
+  const wave = f.org.store.createWave({ goal: 'online reconcile retire' });
   f.org.ensureRequestedWorkers(wave.waveId, pm, ['core/eph1']);
   const task = f.org.store.createTask({
     waveId: wave.waveId,
@@ -390,7 +390,7 @@ test('M2-DAEMON-CONC · 多工作区任意注册顺序全局并发与常驻上�
 
 test('M2-INBOX · 同事务写入、派发前失败回滚 queued、崩溃/未知态保留、确认后消费及代次/作用域隔离', async (t) => {
   const f = createGitFixture(t);
-  const wave = f.org.store.createWave({ goal: 'inbox test', budget: f.org.config.runtime.waveBudget });
+  const wave = f.org.store.createWave({ goal: 'inbox test' });
   const task = f.org.store.createTask({
     waveId: wave.waveId,
     projectId: 'core',
@@ -499,7 +499,7 @@ test('M2-F5-YAML · 运行期切模不回写 YAML，promote 默认继承声明�
   assert.equal(f.org.config.projects.cli.pm, undefined);
 
   // Ephemeral helpers promoted via team.promote, org.update_worker, and agora_configure(promote)
-  const wave = f.org.store.createWave({ goal: 'promote f5', budget: f.org.config.runtime.waveBudget });
+  const wave = f.org.store.createWave({ goal: 'promote f5' });
   f.org.ensureRequestedWorkers(wave.waveId, pm, ['core/p-def', 'core/p-pin', 'core/r-def', 'core/r-pin'], {
     'core/p-def': { engineKind: 'agy-acp', model: 'gemini-4-neon-low', effort: 'low' },
     'core/p-pin': { engineKind: 'agy-acp', model: 'gemini-4-neon-high', effort: 'high' },
@@ -559,7 +559,7 @@ test('M2-F5-YAML · 运行期切模不回写 YAML，promote 默认继承声明�
 
 test('M2-R3-REGRESSIONS · 手动合并崩溃禁旧候选结项、observe只读、幂等键预留、订阅抛错隔离与pm-dm生产投递', async (t) => {
   const f = createGitFixture(t);
-  const wave = f.org.store.createWave({ goal: 'r3 regressions', budget: f.org.config.runtime.waveBudget });
+  const wave = f.org.store.createWave({ goal: 'r3 regressions' });
   const pm = f.org.store.getPrincipal('core/pm');
   const worker = f.org.store.getPrincipal('core/named');
   const task = f.org.store.createTask({
@@ -614,7 +614,7 @@ test('M2-R3-REGRESSIONS · 手动合并崩溃禁旧候选结项、observe只读�
     () => f.org.reviewArtifact(pm, 'r3m-rev-a1', { artifactId: artA.artifactId, verdict: 'accepted' }),
     (err) => err?.code === 'WORKTREE_OPERATION_UNKNOWN',
   );
-  const sum1 = f.org.budgetTracker.evaluateWaveSummary(wave.waveId);
+  const sum1 = f.org.waveTracker.evaluateWaveSummary(wave.waveId);
   assert.equal(sum1.status, 'awaiting_human');
   assert.equal(sum1.exitCode, 2);
   assert.ok(sum1.pendingReconciliations.includes(mergeIntentId));
@@ -652,7 +652,7 @@ test('M2-R3-REGRESSIONS · 手动合并崩溃禁旧候选结项、observe只读�
     (err) => err?.code === 'STALE_ARTIFACT_REVISION',
   );
   r1.reviewArtifact(pm1, 'r3m-rev-m', { artifactId: rec.reacceptanceArtifacts[0].artifactId, verdict: 'accepted' });
-  const sumDone = r1.budgetTracker.evaluateWaveSummary(wave.waveId);
+  const sumDone = r1.waveTracker.evaluateWaveSummary(wave.waveId);
   assert.equal(sumDone.status, 'succeeded');
   assert.equal(sumDone.exitCode, 0);
   assert.deepEqual(sumDone.pendingReconciliations, []);
@@ -676,7 +676,7 @@ test('M2-R3-REGRESSIONS · 手动合并崩溃禁旧候选结项、observe只读�
   await r1.dispatchCoordinationTurn('cli/pm', { scope: 'project:cli', prompt: 'cli proj' });
   await r1.dispatchCoordinationTurn('cli/pm', { scope: 'council', prompt: 'cli council' });
   assert.equal(r1.store.getInboxDelivery(dmSent.message.messageId, 'cli/pm')?.status, 'queued');
-  const wDm = r1.store.createWave({ goal: 'dm wave', budget: r1.config.runtime.waveBudget });
+  const wDm = r1.store.createWave({ goal: 'dm wave' });
   const tWait = r1.store.createTask({
     waveId: wDm.waveId, projectId: 'core', title: 'Wait', assignee: 'core/named', acceptor: 'core/pm', acceptanceCriteria: 'ok',
   });
@@ -687,12 +687,11 @@ test('M2-R3-REGRESSIONS · 手动合并崩溃禁旧候选结项、observe只读�
 });
 
 test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌套回滚与未外发三分支核对、ls-files失败保护、ownerToken会话互斥、预算耗尽待复验与无waveId拒租私聊', async (t) => {
-  // 1) R2-NEW-P0 + R5-NEW-P1-2: cumulative non-ancestral merges + budget exhaustion with pending merge reacceptance
+  // 1) R2-NEW-P0 + R5-NEW-P1-2: cumulative non-ancestral merges with pending merge verification
   {
     const f = createGitFixture(t);
     const wave = f.org.store.createWave({
       goal: 'r6 dist smoke',
-      budget: { maxTotalTurns: 1, maxDurationMs: 600_000, maxParallelBranches: 2 },
     });
     const up = f.org.store.createTask({
       waveId: wave.waveId, projectId: 'core', title: 'Up', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
@@ -748,13 +747,7 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
       },
     ]);
 
-    // Exhaust turn budget -> awaiting_human + needs_reconciliation + exitCode=2 + non-empty pendingReconciliations!
-    f.org.store.updateWave(wave.waveId, { totalTurnsUsed: 1 });
-    const sumExh = await f.org.runWave(wave.waveId, { maxTicks: 2 });
-    assert.equal(sumExh.status, 'awaiting_human');
-    assert.equal(sumExh.reason, 'needs_reconciliation');
-    assert.equal(sumExh.exitCode, 2);
-    assert.ok(sumExh.pendingReconciliations.length >= 2);
+    assert.equal(f.org.waveTracker.evaluateWaveSummary(wave.waveId).status, 'running');
 
     // Accepting N alone MUST FAIL (never strips M1/N individually!)
     assert.throws(
@@ -777,14 +770,14 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
     const revU = f.org.reviewArtifact(chief, 'r6d-rev-u', { artifactId: artU.artifactId, verdict: 'accepted' });
     assert.equal(revU.taskStatus, 'succeeded');
     assert.equal(getMergeReacceptanceObligations(f.org.store, up.taskId).length, 0);
-    const sumDone = f.org.budgetTracker.evaluateWaveSummary(wave.waveId);
+    const sumDone = f.org.waveTracker.evaluateWaveSummary(wave.waveId);
     assert.equal(sumDone.status, 'succeeded');
     assert.equal(sumDone.exitCode, 0);
     assert.deepEqual(sumDone.pendingReconciliations, []);
     assert.ok(shaM1);
 
     // R8 (R2-NEW-P0 #1 & #2c) on compiled dist JS: autoTree cleanup keeps task-level obligation & abbreviated forbidden SHA blocks full 40-char commit
-    const wAuto = f.org.store.createWave({ goal: 'r8d auto cleanup', budget: f.org.config.runtime.waveBudget });
+    const wAuto = f.org.store.createWave({ goal: 'r8d auto cleanup' });
     const tAuto = f.org.store.createTask({
       waveId: wAuto.waveId, projectId: 'core', title: 'AutoR8', assignee: 'core/named', acceptor: 'core/pm', acceptanceCriteria: 'ok',
     });
@@ -851,7 +844,7 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
     orch.topologyManager.createWorker(p1Pm, 'r6d-w1', { agentId: 'p1/w1' });
 
     // R5-NEW-P2-1: waveId-less direct dispatch MUST NOT lease originWaveId-bound pm-dm
-    const wa = orch.store.createWave({ waveId: 'wv-r6d-a', goal: 'wa', budget: orch.config.runtime.waveBudget });
+    const wa = orch.store.createWave({ waveId: 'wv-r6d-a', goal: 'wa' });
     const dmWave = orch.sendChannelMessage({
       caller: p1Pm, scopeId: 'pm-dm:p1__p2', fromActor: 'agent:p1/pm', toAgentId: 'p2/pm',
       body: '[R6D_WAVE_DM]', metadata: { originWaveId: wa.waveId },

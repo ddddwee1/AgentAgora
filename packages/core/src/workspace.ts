@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util';
 import { required, invalid, conflict, fields } from './support.js';
 import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -6,7 +5,6 @@ import YAML from 'yaml';
 import {
   formatAgentActorKey,
   PermissionModeSchema, ReviewModeSchema,
-  WaveBudgetFieldSchemas, applyWaveLimits,
   type AgentPrincipal,
   type ActorKey,
 } from '@agora/protocol';
@@ -19,7 +17,7 @@ import { validateFocus } from './org/repositories.js';
 import { trustLevel } from './runtime/trust.js';
 import { sessionStartFailure } from './runtime/dispatch.js';
 import { workspaceModels } from './org/models.js';
-import { MAX_YAML_ALIAS_COUNT, isPlainRecord, readOwnRecord, readOwnValue } from './org/yaml-config.js';
+import { MAX_YAML_ALIAS_COUNT, isPlainRecord, readOwnValue } from './org/yaml-config.js';
 import { readConfig, fingerprint } from './org/config-file.js';
 import { validName, validateReviewPair } from './org/team.js';
 
@@ -100,18 +98,10 @@ function restoreRuntime(org: AgoraOrchestrator, path?: string) {
   if (!isPlainRecord(policy)) return;
   const mode = PermissionModeSchema.safeParse(readOwnValue(policy, 'defaultPermissionMode'));
   const defaultPermissionMode = mode.success ? mode.data : runtime.defaultPermissionMode;
-  const limits = readOwnRecord(policy, 'waveBudget');
-  const patch = readOwnValue(policy, 'waveBudget') === undefined ? { maxTotalTurns: null, maxDurationMin: null } :
-    Object.fromEntries(Object.entries(WaveBudgetFieldSchemas).flatMap(([key, schema]) => {
-      const field = schema.safeParse(readOwnValue(limits, key));
-      return field.success ? [[key, field.data]] : [];
-    }));
-  const waveBudget = applyWaveLimits(runtime.waveBudget, patch);
-  const reset = defaultPermissionMode !== runtime.defaultPermissionMode;
-  if (!reset && isDeepStrictEqual(runtime.waveBudget, waveBudget)) return;
+  if (defaultPermissionMode === runtime.defaultPermissionMode) return;
   store.transaction(() => {
-    org.installTeam({ ...config, runtime: { ...runtime, defaultPermissionMode, waveBudget } }, false);
-    if (reset) for (const p of store.listPrincipals()) store.clearSessionCheckpoint(workspaceId + ':' + p.agentId);
+    org.installTeam({ ...config, runtime: { ...runtime, defaultPermissionMode } }, false);
+    for (const p of store.listPrincipals()) store.clearSessionCheckpoint(workspaceId + ':' + p.agentId);
   });
 }
 
@@ -132,7 +122,7 @@ export class UserWorkspace {
   private readonly launches = new Map<string, Promise<unknown>>();
   constructor(private readonly org: Pick<AgoraOrchestrator,
     'store' | 'workspaceId' | 'team' | 'models' | 'converse' | 'config' | 'policyGate' | 'ensureRequestedWorkers' |
-    'budgetTracker' | 'isAgentBusy' | 'intervene' | 'dispatchCoordinationTurn' | 'runWave' | 'parallel'>) {}
+    'waveTracker' | 'isAgentBusy' | 'intervene' | 'dispatchCoordinationTurn' | 'runWave' | 'parallel'>) {}
 
   private chief() {
     const chief = this.org.store.listPrincipals().find(p => p.active && p.role === 'chief');
@@ -205,7 +195,7 @@ export class UserWorkspace {
     const { result: waveId } = store.executeIdempotentCommand({
       actorKey: actor, commandId, commandType: 'workspace.submit', payload: input,
       handler: () => {
-        const wave = store.createWave({ goal: text, budget: org.config.runtime.waveBudget });
+        const wave = store.createWave({ goal: text });
         store.appendChannelMessage({ scopeId: 'root', fromActor: actor, toActor: formatAgentActorKey(chief.agentId),
           body: text, metadata: { waveId: wave.waveId } });
         if (input.readOnly) store.setSetting('readOnly.wave:' + wave.waveId, true);
@@ -273,8 +263,8 @@ export class UserWorkspace {
     const key = 'planning:' + waveId;
     const wave = required(store.getWave(waveId), 'Wave', waveId);
     if (store.getSetting(key) && !wave.cancelledByUser) {
-      if (org.models.holds.some(h => h.waveId === waveId)) return org.budgetTracker.evaluateWaveSummary(waveId);
-      org.budgetTracker.evaluateWaveSummary(waveId);
+      if (org.models.holds.some(h => h.waveId === waveId)) return org.waveTracker.evaluateWaveSummary(waveId);
+      org.waveTracker.evaluateWaveSummary(waveId);
       const chief = this.chief();
       if (!store.listTasks({ waveId }).length) {
         if (org.isAgentBusy(chief.agentId)) conflict('SESSION_BUSY', 'Chief busy. Resume --wave ' + waveId);
@@ -294,7 +284,7 @@ export class UserWorkspace {
           }
         }
       }
-      if (org.models.holds.some(h => h.waveId === waveId)) return org.budgetTracker.evaluateWaveSummary(waveId);
+      if (org.models.holds.some(h => h.waveId === waveId)) return org.waveTracker.evaluateWaveSummary(waveId);
       store.setSetting(key, undefined);
     }
     const summary = await org.runWave(waveId);

@@ -218,7 +218,7 @@ describe('Phase 3 Org-Tree Ink TUI & Bounded Backpressure', () => {
       await new Promise((r) => setTimeout(r, 20));
 
       // Trigger real Worker turn requiring approval -> verify dock arrival latency <= 150ms & approve via 'a' key!
-      const wave = orch.store.createWave({ waveId: 'wv-tui', goal: 'TUI approval', budget: orch.config.runtime.waveBudget });
+      const wave = orch.store.createWave({ waveId: 'wv-tui', goal: 'TUI approval' });
       orch.store.createTask({
         taskId: 't-tui-1',
         waveId: wave.waveId,

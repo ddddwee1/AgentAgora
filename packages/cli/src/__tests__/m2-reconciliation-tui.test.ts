@@ -207,7 +207,7 @@ describe('M2 R2 CLI boolean switches, worktree operations/reconcile & inbox reco
 
     // 1) worker promote with --persist-runtime-model BEFORE <project> <agent> AND --pin-runtime-model AFTER <project> <agent>
     const pm = ws.store.getPrincipal('p/pm')!;
-    const wave = ws.store.createWave({ goal: 'cli promote', budget: ws.config.runtime.waveBudget });
+    const wave = ws.store.createWave({ goal: 'cli promote' });
     ws.ensureRequestedWorkers(wave.waveId, pm, ['p/h-pre', 'p/h-post'], {
       'p/h-pre': { engineKind: 'agy-acp', model: 'gemini-4-neon-low', effort: 'low' },
       'p/h-post': { engineKind: 'agy-acp', model: 'gemini-4-carbon-medium', effort: 'medium' },

@@ -27,7 +27,6 @@ const open = (d: StoredDependency) => d.stage === 'requested' || d.stage === 'of
 const TERMINAL_FAILED_TASK_STATUSES = new Set<TaskStatus>([
   'failed',
   'timed_out',
-  'budget_exhausted',
   'cancelled',
   'superseded_by_quorum',
 ]);

@@ -105,7 +105,6 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
     const wave = orch.store.createWave({
       waveId: 'wave-m1',
       goal: 'M1 regression wave',
-      budget: config.runtime.waveBudget,
     });
 
     return { orch, clock, mock, chief, pm1, w1, w2, wave, p1Dir, dbPath, openCalls, closeCalls };
@@ -551,7 +550,7 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
         });
 
         // Wave summary now returns awaiting_human with exit code 2!
-        const summary = orch.budgetTracker.evaluateWaveSummary(wave.waveId);
+        const summary = orch.waveTracker.evaluateWaveSummary(wave.waveId);
         expect(summary.status).toBe('awaiting_human');
         expect(summary.exitCode).toBe(2);
         expect(summary.pendingHumanInputs).toEqual([activeApr.approvalId]);
@@ -690,7 +689,7 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
         }).artifact;
         orch.reviewArtifact(pm1, 'acc-ra-v2', { artifactId: art2.artifactId, verdict: 'accepted' });
         expect(orch.store.getTask(execTask!.taskId)?.status).toBe('waiting_dependency');
-        const summary = orch.budgetTracker.evaluateWaveSummary(wave.waveId);
+        const summary = orch.waveTracker.evaluateWaveSummary(wave.waveId);
         expect(summary.status).toBe('awaiting_human');
         expect(summary.exitCode).toBe(2);
 

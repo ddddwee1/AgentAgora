@@ -85,7 +85,7 @@ const confirmBtn = (label, title, desc, fn, cls = '', image, okLabel) => button(
 const TASK_LABELS = {
   pending: '排队中', ready: '待执行', running: '执行中', waiting_dependency: '等待依赖',
   awaiting_human: '等答复', awaiting_review: '待验收', paused: '已暂停', needs_reconciliation: '待核对',
-  succeeded: '已完成', failed: '失败', timed_out: '已超时', budget_exhausted: '预算耗尽',
+  succeeded: '已完成', failed: '失败', timed_out: '已超时',
   cancelled: '已取消', superseded_by_quorum: '已收束',
 };
 const ACTIVE_STATUSES = new Set(['running', 'awaiting_human', 'ready', 'pending', 'waiting_dependency', 'awaiting_review']);

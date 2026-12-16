@@ -33,7 +33,6 @@ export class ThreePoolScheduler {
   };
   /** Unknown/running reconciling Worker intents that continue holding Worker capacity until confirmed stopped. */
   private readonly reconcilingWorkerSlots = new Set<string>();
-  private readonly activeBranchesByWave = new Map<string, Set<string>>();
   private readonly residentSessions = new Map<string, ResidentSessionEntry>();
   private readonly closingSessions = new Map<string, Promise<void>>();
   private readonly pinnedResidentSessions = new Set<string>();
@@ -156,50 +155,18 @@ export class ThreePoolScheduler {
     return this.reconcilingWorkerSlots.size;
   }
 
-  canAcquireSlot(role: AgentRole, waveId?: string, maxParallelBranches?: number): boolean {
-    if (this.getRoleUsage(role) >= this.limits[role]) return false;
-    if (this.globalParent && !this.globalParent.canAcquireSlot(role)) return false;
-    if (role === 'worker' && waveId && maxParallelBranches !== undefined) {
-      const waveActive = this.activeBranchesByWave.get(waveId)?.size ?? 0;
-      if (waveActive >= maxParallelBranches) return false;
-    }
-    return true;
+  canAcquireSlot(role: AgentRole): boolean {
+    return this.getRoleUsage(role) < this.limits[role] && (!this.globalParent || this.globalParent.canAcquireSlot(role));
   }
 
-  tryAcquireSlot(params: {
-    readonly role: AgentRole;
-    readonly leaseId: string;
-    readonly waveId?: string;
-    readonly maxParallelBranches?: number;
-  }): boolean {
-    if (!this.canAcquireSlot(params.role, params.waveId, params.maxParallelBranches)) {
-      return false;
-    }
-    if (this.globalParent) {
-      const globalOk = this.globalParent.tryAcquireSlot({ role: params.role, leaseId: params.leaseId });
-      if (!globalOk) return false;
-    }
+  tryAcquireSlot(params: { readonly role: AgentRole; readonly leaseId: string }): boolean {
+    if (!this.canAcquireSlot(params.role) || (this.globalParent && !this.globalParent.tryAcquireSlot(params))) return false;
     this.activeByRole[params.role].add(params.leaseId);
-    if (params.role === 'worker' && params.waveId) {
-      let set = this.activeBranchesByWave.get(params.waveId);
-      if (!set) {
-        set = new Set();
-        this.activeBranchesByWave.set(params.waveId, set);
-      }
-      set.add(params.leaseId);
-    }
     return true;
   }
 
-  releaseSlot(role: AgentRole, leaseId: string, waveId?: string): void {
+  releaseSlot(role: AgentRole, leaseId: string): void {
     this.activeByRole[role].delete(leaseId);
-    if (role === 'worker' && waveId) {
-      const set = this.activeBranchesByWave.get(waveId);
-      if (set) {
-        set.delete(leaseId);
-        if (set.size === 0) this.activeBranchesByWave.delete(waveId);
-      }
-    }
     this.globalParent?.releaseSlot(role, leaseId);
     this.emitCapacityReleased();
   }

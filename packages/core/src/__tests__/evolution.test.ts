@@ -81,7 +81,7 @@ it('splits with the same ID, a new PM generation and pinned handovers, including
 it('drains prior work, rejects new assignments, restores a paused source on cancel and detects config changes', async () => {
   const f = fixture();
   const { org } = f, { store, evolution } = org;
-  const waveId = store.createWave({ goal: 'g', budget: org.config.runtime.waveBudget }).waveId;
+  const waveId = store.createWave({ goal: 'g' }).waveId;
   const spec = { waveId, title: 'read', acceptor: 'chief', projectId: 'core', assignee: 'core/pm', acceptanceCriteria: 'ok' };
   store.createTask(spec);
   store.updateProjectStatus('core', 'paused');
@@ -223,7 +223,7 @@ it('continues past an unavailable offboarding model and reopens a resident sessi
 
 it('checks persistent membership and task retirement after reconciliation and on restart', async () => {
   const f = fixture(), { org } = f;
-  const wave = org.store.createWave({ goal: 'temporary', budget: org.config.runtime.waveBudget });
+  const wave = org.store.createWave({ goal: 'temporary' });
   org.ensureRequestedWorkers(wave.waveId, f.pm, ['core/helper']);
   org.store.updateWave(wave.waveId, { status: 'cancelled', cancelledByUser: true });
   const again = await f.restart();

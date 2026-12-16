@@ -22,16 +22,9 @@ export const WaveStatusSchema = z.enum([
 ]);
 export type WaveStatus = z.infer<typeof WaveStatusSchema>;
 
-export const WaveBudgetSchema = z.object({
-  ...properties(() => z.number().int().positive().nullable(), 'maxTotalTurns', 'maxDurationMs'),
-  maxParallelBranches: z.number().int().positive(),
-});
-export type WaveBudget = z.infer<typeof WaveBudgetSchema>;
-
 export const WaveSchema = z.object({
   ...nonempty('waveId', 'workspaceId', 'goal'),
   status: WaveStatusSchema,
-  budget: WaveBudgetSchema,
   activeDurationMs: z.number().int().nonnegative().default(0),
   totalTurnsUsed: z.number().int().nonnegative().default(0),
   ...timestamps,
@@ -50,7 +43,6 @@ export const TaskStatusSchema = z.enum([
   'succeeded',
   'failed',
   'timed_out',
-  'budget_exhausted',
   'cancelled',
   'superseded_by_quorum',
 ]);

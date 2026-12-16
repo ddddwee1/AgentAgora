@@ -111,7 +111,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       const wave = orch.store.createWave({
         waveId: 'wave-attach',
         goal: 'Attach delta loss recovery',
-        budget: orch.config.runtime.waveBudget,
       });
       const task = orch.store.createTask({
         taskId: 'task-attach',
@@ -236,7 +235,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       expect(statusOut.stdout).toContain(formatStatusLine(orch.scheduler.getStatusSnapshot(orch.store)));
 
       // 2. Exit code 0 (`succeeded`)
-      const wOk = orch.store.createWave({ waveId: 'w-ok', goal: 'OK', budget: config.runtime.waveBudget });
+      const wOk = orch.store.createWave({ waveId: 'w-ok', goal: 'OK' });
       orch.store.createTask({
         taskId: 't-ok',
         waveId: wOk.waveId,
@@ -251,7 +250,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       expect(r0.code).toBe(HEADLESS_EXIT_CODES.SUCCEEDED);
 
       // 3. Exit code 1 (`failed`)
-      const wFail = orch.store.createWave({ waveId: 'w-fail', goal: 'Fail', budget: config.runtime.waveBudget });
+      const wFail = orch.store.createWave({ waveId: 'w-fail', goal: 'Fail' });
       orch.store.createTask({
         taskId: 't-fail',
         waveId: wFail.waveId,
@@ -266,7 +265,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       expect(r1.code).toBe(HEADLESS_EXIT_CODES.FAILED);
 
       // 4. Exit code 3 (`partial_success`)
-      const wPartial = orch.store.createWave({ waveId: 'w-partial', goal: 'Partial', budget: config.runtime.waveBudget });
+      const wPartial = orch.store.createWave({ waveId: 'w-partial', goal: 'Partial' });
       orch.store.createTask({
         taskId: 't-p-req',
         waveId: wPartial.waveId,
@@ -293,7 +292,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       expect(r3.code).toBe(HEADLESS_EXIT_CODES.PARTIAL_SUCCESS);
 
       // 5. Exit code 130 (`cancelled`)
-      const wCancel = orch.store.createWave({ waveId: 'w-cancel', goal: 'Cancel', budget: config.runtime.waveBudget });
+      const wCancel = orch.store.createWave({ waveId: 'w-cancel', goal: 'Cancel' });
       orch.store.createTask({
         taskId: 't-cancel',
         waveId: wCancel.waveId,
@@ -309,7 +308,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       expect(r130.code).toBe(HEADLESS_EXIT_CODES.CANCELLED);
 
       // 6. Exit code 2 (`needs_reconciliation`) + `agora reconcile` CLI unlocks it!
-      const wRec = orch.store.createWave({ waveId: 'w-rec', goal: 'Reconcile', budget: config.runtime.waveBudget });
+      const wRec = orch.store.createWave({ waveId: 'w-rec', goal: 'Reconcile' });
       const tRec = orch.store.createTask({
         taskId: 't-rec',
         waveId: wRec.waveId,
@@ -357,7 +356,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
 
       // 8. Public CLI reconciliation from `unknown` -> `request-stop` / `observe --confirmed-stop` -> `retry-clean`,
       //    plus distinct default commandIds, idempotent replay, and 409 conflict on same commandId with different payload!
-      const wUnk = orch.store.createWave({ waveId: 'w-unk', goal: 'Public reconcile', budget: config.runtime.waveBudget });
+      const wUnk = orch.store.createWave({ waveId: 'w-unk', goal: 'Public reconcile' });
       const tUnk = orch.store.createTask({
         taskId: 't-unk',
         waveId: wUnk.waveId,
@@ -498,7 +497,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
     await daemon.start();
 
     try {
-      const wave = orch.store.createWave({ waveId: 'w-pg', goal: 'pagination', budget: orch.config.runtime.waveBudget });
+      const wave = orch.store.createWave({ waveId: 'w-pg', goal: 'pagination' });
       const task = orch.store.createTask({
         taskId: 't-pg',
         waveId: wave.waveId,
@@ -618,7 +617,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
     orch1.registerAgent(w2, { engineKind: 'scripted-mock' });
     orch1.boot();
 
-    const wv = orch1.store.createWave({ waveId: 'wv-cap', goal: 'cap', budget: config1.runtime.waveBudget });
+    const wv = orch1.store.createWave({ waveId: 'wv-cap', goal: 'cap' });
     orch1.store.createTask({
       taskId: 't1',
       waveId: wv.waveId,
@@ -748,7 +747,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       const failWave = limitedOrch.store.createWave({
         waveId: 'wv-conc-fail',
         goal: 'Concurrent failure parity',
-        budget: limitedOrch.config.runtime.waveBudget,
       });
       limitedOrch.store.createTask({
         taskId: 't-conc-fail',
@@ -806,7 +804,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
     orchA1.registerAgent(makePrincipal('ws-a', 'p1/pm', 'pm', 'p1', sharedDir), { engineKind: 'scripted-mock' });
     orchA1.registerAgent(makePrincipal('ws-a', 'p1/w1', 'worker', 'p1', sharedDir), { engineKind: 'scripted-mock' });
     orchA1.boot();
-    const waveA = orchA1.store.createWave({ waveId: 'w-a', goal: 'A', budget: orchA1.config.runtime.waveBudget });
+    const waveA = orchA1.store.createWave({ waveId: 'w-a', goal: 'A' });
     orchA1.store.createTask({
       taskId: 't-a',
       waveId: waveA.waveId,
@@ -845,7 +843,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
     daemon.registerWorkspace(orchB);
     await daemon.start();
     try {
-      const waveB = orchB.store.createWave({ waveId: 'w-b', goal: 'B', budget: orchB.config.runtime.waveBudget });
+      const waveB = orchB.store.createWave({ waveId: 'w-b', goal: 'B' });
       orchB.store.createTask({
         taskId: 't-b',
         waveId: waveB.waveId,

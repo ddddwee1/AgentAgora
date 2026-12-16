@@ -75,7 +75,7 @@ describe('model config', () => {
       const env = makeGitWorkspace();
       const chief = env.org.store.getPrincipal('chief')!;
       const pm = env.org.store.getPrincipal('core/pm')!;
-      const wave = env.org.store.createWave({ goal: 'ephemeral helpers', budget: env.org.config.runtime.waveBudget });
+      const wave = env.org.store.createWave({ goal: 'ephemeral helpers' });
 
       env.org.ensureRequestedWorkers(wave.waveId, pm, ['core/h-default', 'core/h-persist', 'core/h-pin'], {
         'core/h-default': { engineKind: 'agy-acp', model: 'gemini-4-neon-low', effort: 'low' },
@@ -170,7 +170,7 @@ describe('model config', () => {
         });
         const chief = env.org.store.getPrincipal('chief')!;
         const pm = env.org.store.getPrincipal('core/pm')!;
-        const wave = env.org.store.createWave({ goal: 'empty defaults worker promote', budget: env.org.config.runtime.waveBudget });
+        const wave = env.org.store.createWave({ goal: 'empty defaults worker promote' });
 
         env.org.ensureRequestedWorkers(wave.waveId, pm, ['core/cross-def', 'core/cross-pin'], {
           'core/cross-def': { engineKind: 'agy-acp', model: 'gemini-4-neon-low', effort: 'low' },
@@ -217,13 +217,8 @@ describe('model config', () => {
       const yamlBefore = readFileSync(env.configFile, 'utf8');
       const fpBefore = env.org.store.getSetting<string>('config.fingerprint');
       const cfgVersionBefore = env.org.store.getSetting<number>('config.version');
-      const maxTurnsBefore = env.org.config.runtime.waveBudget.maxTotalTurns;
 
-      const patchYaml = [
-        'runtime:',
-        '  waveBudget:',
-        '    maxTotalTurns: 77',
-      ].join('\n');
+      const patchYaml = 'projects: { core: { name: NewName } }';
 
       // Preview first so apply matches expected preview fingerprint
       env.org.team.configure(chief, 'r4-p12-preview', patchYaml, true);
@@ -253,6 +248,5 @@ describe('model config', () => {
       expect(readFileSync(env.configFile, 'utf8')).toBe(yamlBefore);
       expect(env.org.store.getSetting<string>('config.fingerprint')).toBe(fpBefore);
       expect(env.org.store.getSetting<number>('config.version')).toBe(cfgVersionBefore);
-      expect(env.org.config.runtime.waveBudget.maxTotalTurns).toBe(maxTurnsBefore);
     });
 });

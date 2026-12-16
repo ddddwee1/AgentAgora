@@ -24,23 +24,9 @@ export interface PlanApprovalGateRecord {
   readonly usedInitialApprovalId: boolean;
   readonly activeApprovalId: string | null;
   readonly boundVersion: PlanGateVersionBinding | null;
-  readonly status: 'awaiting_plan_acceptance' | 'pending_human_approval' | 'approved' | 'rejected';
-}
-
-export interface PlanGateApprovalBinding {
-  readonly approvalId: string;
-  readonly planTaskId: string;
-  readonly execTaskId: string;
-  readonly gateRequestId: string;
-  readonly waitGroupId: string;
-  readonly version: PlanGateVersionBinding;
-  readonly invalidatedAt?: number;
-  readonly invalidatedReason?: string;
 }
 
 const PLAN_KEY_PREFIX = 'planGate.byPlan:';
-const REQ_KEY_PREFIX = 'planGate.byReq:';
-const APR_KEY_PREFIX = 'planGate.byApproval:';
 
 export function computePlanArtifactHash(
   taskId: string,
@@ -66,30 +52,9 @@ export function getPlanApprovalGate(store: WorkspaceStateStore, planTaskId: stri
   return store.getSetting<PlanApprovalGateRecord>(PLAN_KEY_PREFIX + planTaskId) ?? null;
 }
 
-export function getPlanGateApprovalBinding(
-  store: WorkspaceStateStore,
-  approvalId: string,
-): PlanGateApprovalBinding | null {
-  return store.getSetting<PlanGateApprovalBinding>(APR_KEY_PREFIX + approvalId) ?? null;
-}
-
-/**
- * Registers a deferred /plan-exec human approval gate without creating any approval ticket yet.
- * The ticket is activated ONLY after the plan task artifact passes independent acceptance.
- */
 export function registerPlanApprovalGate(
   store: WorkspaceStateStore,
-  params: {
-    readonly planTaskId: string;
-    readonly execTaskId: string;
-    readonly plannerAgentId: string;
-    readonly handlerAgentId: string;
-    readonly waveId: string;
-    readonly projectId: string;
-    readonly goal: string;
-    readonly waitGroupId: string;
-    readonly gateRequestId: string;
-  },
+  params: Omit<PlanApprovalGateRecord, 'initialApprovalId' | 'usedInitialApprovalId' | 'activeApprovalId' | 'boundVersion'>,
 ): PlanApprovalGateRecord {
   const gate: PlanApprovalGateRecord = {
     ...params,
@@ -97,10 +62,8 @@ export function registerPlanApprovalGate(
     usedInitialApprovalId: false,
     activeApprovalId: null,
     boundVersion: null,
-    status: 'awaiting_plan_acceptance',
   };
   store.setSetting(PLAN_KEY_PREFIX + gate.planTaskId, gate);
-  store.setSetting(REQ_KEY_PREFIX + gate.gateRequestId, { planTaskId: gate.planTaskId });
   return gate;
 }
 
@@ -127,14 +90,6 @@ export function activatePlanApprovalGate(
   // If a prior active approval somehow still existed, expire it before activating the new version.
   if (gate.activeApprovalId) {
     store.decideApprovalAtomic(gate.activeApprovalId, 'expired', 'deny', null);
-    const prevBinding = getPlanGateApprovalBinding(store, gate.activeApprovalId);
-    if (prevBinding) {
-      store.setSetting(APR_KEY_PREFIX + gate.activeApprovalId, {
-        ...prevBinding,
-        invalidatedAt: Date.now(),
-        invalidatedReason: 'superseded_by_new_plan_acceptance',
-      });
-    }
   }
 
   const contentHash = computePlanArtifactHash(planTask.taskId, producingAttempt.taskRevision, artifact);
@@ -166,18 +121,8 @@ export function activatePlanApprovalGate(
     usedInitialApprovalId: true,
     activeApprovalId: approval.approvalId,
     boundVersion: version,
-    status: 'pending_human_approval',
-  };
-  const binding: PlanGateApprovalBinding = {
-    approvalId: approval.approvalId,
-    planTaskId: gate.planTaskId,
-    execTaskId: gate.execTaskId,
-    gateRequestId: gate.gateRequestId,
-    waitGroupId: gate.waitGroupId,
-    version,
   };
   store.setSetting(PLAN_KEY_PREFIX + gate.planTaskId, nextGate);
-  store.setSetting(APR_KEY_PREFIX + approval.approvalId, binding);
   store.appendEvent('plan_gate.activated', {
     waveId: gate.waveId,
     planTaskId: gate.planTaskId,
@@ -198,84 +143,40 @@ export function verifyPlanGateApproval(
   approval: ApprovalRecord,
   expectedWaveId?: string,
 ):
-  | { readonly valid: true; readonly gate: PlanApprovalGateRecord; readonly binding: PlanGateApprovalBinding }
+  | { readonly valid: true }
   | { readonly valid: false; readonly reason: string } {
-  if (approval.targetKind !== 'asset_promotion' || !approval.assetRef?.assetId.startsWith('plan-gate:')) {
-    return { valid: false, reason: 'not a plan-gate approval' };
-  }
-  const reqId = approval.assetRef.assetId.slice('plan-gate:'.length);
-  const binding = getPlanGateApprovalBinding(store, approval.approvalId);
-  if (!binding || binding.invalidatedAt) {
-    return { valid: false, reason: 'missing or invalidated plan-gate approval binding' };
-  }
-  const reqMap = store.getSetting<{ planTaskId: string }>(REQ_KEY_PREFIX + reqId);
-  if (!reqMap || reqMap.planTaskId !== binding.planTaskId || binding.gateRequestId !== reqId) {
-    return { valid: false, reason: 'plan-gate request reference mismatch' };
-  }
-  const gate = getPlanApprovalGate(store, binding.planTaskId);
-  if (!gate || gate.activeApprovalId !== approval.approvalId || gate.gateRequestId !== reqId || !gate.boundVersion) {
-    return { valid: false, reason: 'approval ticket is superseded by a newer plan gate' };
-  }
-  if (gate.status !== 'pending_human_approval') {
-    return { valid: false, reason: `plan gate is in status "${gate.status}"` };
-  }
-  const dep = store.getDependency(reqId);
-  if (!dep || dep.stage !== 'requested') {
-    return { valid: false, reason: 'plan-gate dependency is no longer open' };
-  }
-  const wg = store.getWaitGroup(gate.waitGroupId);
-  if (!wg || wg.status !== 'collecting') {
-    return { valid: false, reason: 'plan-gate wait group is no longer collecting' };
-  }
-  const execTask = store.getTask(gate.execTaskId);
-  if (!execTask || execTask.status !== 'waiting_dependency') {
-    return { valid: false, reason: 'execution task is not awaiting plan gate' };
-  }
-  if (expectedWaveId !== undefined && execTask.waveId !== expectedWaveId) {
-    return { valid: false, reason: 'plan gate belongs to a different wave' };
-  }
-  const planTask = store.getTask(gate.planTaskId);
-  if (!planTask || planTask.status !== 'succeeded' || planTask.revision !== binding.version.revision) {
-    return { valid: false, reason: 'plan task revision or acceptance state changed' };
-  }
-  const latestArtifact = store.listArtifacts(gate.planTaskId).at(-1);
-  if (
-    !latestArtifact ||
-    latestArtifact.verdict !== 'accepted' ||
-    latestArtifact.artifactId !== binding.version.artifactId ||
-    latestArtifact.versionRef !== binding.version.versionRef
-  ) {
-    return { valid: false, reason: 'plan task latest accepted artifact does not match ticket binding' };
-  }
-  const expectedHash = computePlanArtifactHash(planTask.taskId, binding.version.revision, latestArtifact);
-  if (
-    expectedHash === planTask.taskId ||
-    expectedHash !== binding.version.contentHash ||
-    expectedHash !== gate.boundVersion.contentHash ||
-    approval.assetRef.candidateSnapshotHash !== expectedHash ||
-    approval.assetRef.artifactId !== binding.version.artifactId ||
-    approval.assetRef.revision !== binding.version.revision ||
-    approval.assetRef.versionRef !== binding.version.versionRef ||
-    approval.assetRef.contentHash !== expectedHash
-  ) {
-    return { valid: false, reason: 'immutable plan version hash mismatch' };
-  }
-  return { valid: true, gate, binding };
-}
+  const ref = approval.assetRef;
+  if (approval.targetKind !== 'asset_promotion' || approval.decisionState !== 'pending' ||
+      !ref?.assetId.startsWith('plan-gate:') || !ref.artifactId)
+    return {valid:false, reason:'not a pending plan approval'};
 
-export function recordPlanGateDecision(
-  store: WorkspaceStateStore,
-  approvalId: string,
-  outcome: 'approved' | 'rejected',
-): void {
-  const binding = getPlanGateApprovalBinding(store, approvalId);
-  if (!binding) return;
-  const gate = getPlanApprovalGate(store, binding.planTaskId);
-  if (!gate || gate.activeApprovalId !== approvalId) return;
-  store.setSetting(PLAN_KEY_PREFIX + gate.planTaskId, {
-    ...gate,
-    status: outcome,
-  });
+  // The approval already identifies the immutable artifact. Follow that link
+  // back to the plan instead of maintaining separate approval and request maps.
+  const artifact = store.getArtifact(ref.artifactId);
+  const gate = artifact && getPlanApprovalGate(store, artifact.taskId);
+  const version = gate?.boundVersion;
+  if (!gate || !version || gate.activeApprovalId !== approval.approvalId || ref.assetId !== 'plan-gate:' + gate.gateRequestId ||
+      (expectedWaveId !== undefined && gate.waveId !== expectedWaveId))
+    return {valid:false, reason:'plan approval has been superseded'};
+
+  const dep = store.getDependency(gate.gateRequestId);
+  const wg = store.getWaitGroup(gate.waitGroupId);
+  const exec = store.getTask(gate.execTaskId);
+  if (dep?.stage !== 'requested' || dep.waitGroupId !== gate.waitGroupId || wg?.status !== 'collecting' ||
+      wg.taskId !== gate.execTaskId || exec?.status !== 'waiting_dependency' || exec.waveId !== gate.waveId ||
+      exec.revision !== wg.taskRevision) return {valid:false, reason:'execution no longer awaits this plan'};
+
+  const plan = store.getTask(gate.planTaskId);
+  const latest = store.listArtifacts(gate.planTaskId).at(-1);
+  if (plan?.status !== 'succeeded' || plan.waveId !== gate.waveId || plan.revision !== version.revision ||
+      !latest || latest.verdict !== 'accepted' || latest.artifactId !== version.artifactId ||
+      latest.versionRef !== version.versionRef || ref.artifactId !== version.artifactId ||
+      ref.revision !== version.revision || ref.versionRef !== version.versionRef)
+    return {valid:false, reason:'accepted plan version changed'};
+  const hash = computePlanArtifactHash(plan.taskId, plan.revision, latest);
+  if (version.contentHash !== hash || ref.candidateSnapshotHash !== hash || ref.contentHash !== hash)
+    return {valid:false, reason:'immutable plan version hash mismatch'};
+  return {valid:true};
 }
 
 /**
@@ -301,14 +202,6 @@ export function invalidatePlanApprovalGateOnPlanRevision(
     const invalidatedApprovalId = liveGate.activeApprovalId;
     if (invalidatedApprovalId) {
       store.decideApprovalAtomic(invalidatedApprovalId, 'expired', 'deny', null);
-      const prevBinding = getPlanGateApprovalBinding(store, invalidatedApprovalId);
-      if (prevBinding && !prevBinding.invalidatedAt) {
-        store.setSetting(APR_KEY_PREFIX + invalidatedApprovalId, {
-          ...prevBinding,
-          invalidatedAt: Date.now(),
-          invalidatedReason: reason,
-        });
-      }
     }
 
     // Cancel all queued resume_intents for the gated execution task so stale approval cannot fire execution.
@@ -372,7 +265,6 @@ export function invalidatePlanApprovalGateOnPlanRevision(
       });
       nextWaitGroupId = newWg.waitGroupId;
       nextGateRequestId = newGateDep.requestId;
-      store.setSetting(REQ_KEY_PREFIX + nextGateRequestId, { planTaskId: liveGate.planTaskId });
     }
 
     const resetGate: PlanApprovalGateRecord = {
@@ -382,7 +274,6 @@ export function invalidatePlanApprovalGateOnPlanRevision(
       usedInitialApprovalId: true,
       activeApprovalId: null,
       boundVersion: null,
-      status: 'awaiting_plan_acceptance',
     };
     store.setSetting(PLAN_KEY_PREFIX + liveGate.planTaskId, resetGate);
     store.appendEvent('plan_gate.invalidated', {

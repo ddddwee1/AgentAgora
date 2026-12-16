@@ -62,7 +62,7 @@ describe('steering', () => {
       // A. Provider returning 'queued' (no native confirmation) MUST NEVER be confirmed when turn completes!
       {
         const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: 'wv-p02-q', goal: 'queued steer', budget: env.orch.config.runtime.waveBudget });
+        const wave = env.orch.store.createWave({ waveId: 'wv-p02-q', goal: 'queued steer' });
         const task = env.orch.store.createTask({
           taskId: 't-p02-q', waveId: wave.waveId, projectId: 'p1', title: 'Q', assignee: 'p1/w1', acceptor: 'p1/pm',
           acceptanceCriteria: 'ok', targetDir: join(env.dir, 'p1'),
@@ -151,7 +151,7 @@ describe('steering', () => {
         const pm = orch.topologyManager.createProject(chief, 'p1', { projectId: 'p1', name: 'P1', rootDir: p1Dir, engineKind: 'codex-app-server' }).pmPrincipal;
         orch.topologyManager.createWorker(pm, 'w1', { agentId: 'p1/w1', engineKind: 'codex-app-server' });
 
-        const wave = orch.store.createWave({ waveId: 'wv-c', goal: 'codex steer', budget: orch.config.runtime.waveBudget });
+        const wave = orch.store.createWave({ waveId: 'wv-c', goal: 'codex steer' });
         const t1 = orch.store.createTask({
           taskId: 't-c1', waveId: wave.waveId, projectId: 'p1', title: 'C1', assignee: 'p1/w1', acceptor: 'p1/pm',
           acceptanceCriteria: 'ok', targetDir: p1Dir,
@@ -293,7 +293,7 @@ describe('steering', () => {
         const w1 = orch.topologyManager.createWorker(pm, 'init-w1', {
           agentId: 'p1/w1', engineKind: 'codex-app-server',
         }).worker;
-        const wave = orch.store.createWave({ goal: 'p02 frame validation', budget: orch.config.runtime.waveBudget });
+        const wave = orch.store.createWave({ goal: 'p02 frame validation' });
         const task = orch.store.createTask({
           waveId: wave.waveId, projectId: 'p1', title: 'Steer task', assignee: w1.agentId, acceptor: pm.agentId, acceptanceCriteria: 'ok', targetDir: p1Dir,
         });
@@ -418,7 +418,7 @@ describe('steering', () => {
         const w1 = orch.topologyManager.createWorker(pm, 'init-w1', {
           agentId: 'p1/w1', engineKind: 'codex-app-server',
         }).worker;
-        const wave = orch.store.createWave({ goal: `r5 p02 ${mode}`, budget: orch.config.runtime.waveBudget });
+        const wave = orch.store.createWave({ goal: `r5 p02 ${mode}` });
         const task = orch.store.createTask({
           waveId: wave.waveId, projectId: 'p1', title: 'Steer target', assignee: w1.agentId, acceptor: pm.agentId, acceptanceCriteria: 'ok', targetDir: p1Dir,
         });

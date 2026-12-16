@@ -460,7 +460,7 @@ it('keeps explicit member and project choices over role presets across restarts'
 
 it('finishes the current turn, restores its active wave once and leaves unrelated work untouched', async () => {
   const a = await setup();
-  const manual = a.org.store.createWave({ goal: 'not started', budget: a.org.config.runtime.waveBudget });
+  const manual = a.org.store.createWave({ goal: 'not started' });
   a.org.store.createTask({ waveId: manual.waveId, projectId: 'p', assignee: 'p/pm',
     acceptor: 'chief', title: 'unrelated', acceptanceCriteria: 'untouched' });
   let finish!: () => void;
@@ -527,478 +527,16 @@ it('picks up an explicit tool permission mode on restart without resetting proje
   expect(a.org.store.listProjects()).toEqual(initial);
 });
 
-it('updates runtime.waveBudget via agora_configure without chief/projects, preserves YAML comments, and applies to new waves', async () => {
-  const a = await setup();
-  const baseYaml = readFileSync(a.configFile, 'utf8');
-  writeFileSync(a.configFile, [
-    '# keep workspace comment',
-    'runtime:',
-    '  # keep runtime comment',
-    '  defaultPermissionMode: yolo',
-    '  maxResidentProcesses: 10',
-    '  waveBudget:',
-    '    # keep budget comment',
-    '    maxTotalTurns: 40',
-    '    maxDurationMin: 30',
-    baseYaml,
-  ].join('\n'));
-  const auth = new AgentTokenAuthority('test-wave-budget-configure');
-  const router = new RoleScopedMcpRouter(a.org, auth);
-  const invoke = (args: Record<string, unknown>) =>
-    router.callTool(auth.issue(a.org.store.getPrincipal('chief')!), 'agora_configure', args);
-
-  a.turns.mockImplementationOnce(async () => {
-    const inspected = invoke({ action: 'inspect' }) as {
-      waveBudget: { maxTotalTurns: number | null; maxDurationMin: number | null; maxParallelBranches: number };
-      instructions: string;
-    };
-    expect(inspected.waveBudget).toEqual({ maxTotalTurns: null, maxDurationMin: null, maxParallelBranches: 4 });
-    expect(inspected.instructions).toContain('runtime.waveBudget');
-
-    expect(() => invoke({ action: 'apply', yaml: 'runtime: { defaultPermissionMode: ask, waveBudget: { maxTotalTurns: 80 } }' })).toThrow();
-    expect(() => invoke({ action: 'apply', yaml: 'runtime: { waveBudget: {} }' })).toThrow();
-
-    const preview = invoke({
-      action: 'preview',
-      yaml: 'runtime:\n  waveBudget:\n    maxTotalTurns: 75\n    maxDurationMin: 1.5\n',
-    });
-    expect(preview).toMatchObject({
-      preview: true,
-      projects: [],
-      members: [],
-      replacedDefault: false,
-      waveBudget: { maxTotalTurns: 75, maxDurationMin: 1.5, maxParallelBranches: 4 },
-    });
-    expect(a.org.config.runtime.waveBudget).toEqual({ maxTotalTurns: null, maxDurationMs: null, maxParallelBranches: 4 });
-
-    const applied = invoke({
-      action: 'apply',
-      yaml: 'runtime:\n  waveBudget:\n    maxTotalTurns: 75\n    maxDurationMin: 1.5\n',
-    });
-    expect(applied).toMatchObject({
-      preview: false,
-      projects: [],
-      members: [],
-      replacedDefault: false,
-      waveBudget: { maxTotalTurns: 75, maxDurationMin: 1.5, maxParallelBranches: 4 },
-    });
-
-    const second = invoke({
-      action: 'apply',
-      yaml: 'runtime: { waveBudget: { maxParallelBranches: 6 } }',
-    });
-    expect(second).toMatchObject({
-      preview: false,
-      projects: [],
-      waveBudget: { maxTotalTurns: 75, maxDurationMin: 1.5, maxParallelBranches: 6 },
-    });
-
-    expect((invoke({ action: 'inspect' }) as { waveBudget: unknown }).waveBudget).toEqual({
-      maxTotalTurns: 75,
-      maxDurationMin: 1.5,
-      maxParallelBranches: 6,
-    });
-  });
-
-  expect((await a.cli('chat', 'adjust wave budget')).code).toBe(0);
-
-  const expectedBudget = { maxTotalTurns: 75, maxDurationMs: 90_000, maxParallelBranches: 6 };
-  expect(a.org.config.runtime.waveBudget).toEqual(expectedBudget);
-  expect((a.org.store.getSetting<{ runtime: { waveBudget: unknown } }>('config'))?.runtime.waveBudget).toEqual(expectedBudget);
-
-  const written = readFileSync(a.configFile, 'utf8');
-  expect(written).toContain('# keep workspace comment');
-  expect(written).toContain('# keep runtime comment');
-  expect(written).toContain('# keep budget comment');
-  expect(written).toContain('defaultPermissionMode: yolo');
-  expect(written).toContain('maxResidentProcesses: 10');
-  expect(written).toContain('maxTotalTurns: 75');
-  expect(written).toContain('maxDurationMin: 1.5');
-  expect(written).toContain('maxParallelBranches: 6');
-
-  const run = await a.cli('run', 'verify updated budget', '--project', 'p');
-  expect(run.code, run.err).toBe(0);
-  expect(a.org.store.getWave(run.data.waveId)?.budget).toEqual(expectedBudget);
-});
-
-it('syncs explicit valid runtime.waveBudget on openWorkspace restore without clearing checkpoints', async () => {
+it('keeps runtime policy outside team patches and restores explicit local permissions', async () => {
   const a = await setup(true);
-  expect((await a.cli('chat', 'warm session')).code).toBe(0);
-  const checkpoint = a.org.store.getSessionCheckpoint('test:chief');
-  expect(checkpoint).toBeTruthy();
-
-  writeFileSync(a.configFile, 'runtime:\n  waveBudget:\n    maxTotalTurns: 90\n    maxDurationMin: 45\n');
-  await a.restart();
-  expect(a.org.config.runtime.waveBudget).toEqual({
-    maxTotalTurns: 90,
-    maxDurationMs: 2_700_000,
-    maxParallelBranches: 4,
-  });
-  expect((a.org.store.getSetting<{ runtime: { waveBudget: unknown } }>('config'))?.runtime.waveBudget).toEqual({
-    maxTotalTurns: 90,
-    maxDurationMs: 2_700_000,
-    maxParallelBranches: 4,
-  });
-  expect(a.org.store.getSessionCheckpoint('test:chief')).toEqual(checkpoint);
-
-  writeFileSync(a.configFile, 'runtime:\n  waveBudget:\n    maxParallelBranches: 8\n    maxTotalTurns: 0\n    maxDurationMin: -5\n');
-  await a.restart();
-  expect(a.org.config.runtime.waveBudget).toEqual({
-    maxTotalTurns: 90,
-    maxDurationMs: 2_700_000,
-    maxParallelBranches: 8,
-  });
-  expect(a.org.store.getSessionCheckpoint('test:chief')).toEqual(checkpoint);
-
-  writeFileSync(a.configFile, 'runtime:\n  defaultPermissionMode: ask\n  waveBudget:\n    maxTotalTurns: 120\n');
+  const {store,team} = a.org;
+  const chief = store.getPrincipal('chief')!;
+  expect(() => team.configure(chief, 'invalid', 'runtime: {defaultPermissionMode: ask}', false)).toThrow();
+  expect(existsSync(a.configFile)).toBe(false);
+  writeFileSync(a.configFile, 'mode: &mode ask\nruntime:\n  defaultPermissionMode: *mode\n');
   await a.restart();
   expect(a.org.config.runtime.defaultPermissionMode).toBe('ask');
-  expect(a.org.config.runtime.waveBudget).toEqual({
-    maxTotalTurns: 120,
-    maxDurationMs: 2_700_000,
-    maxParallelBranches: 8,
-  });
-  expect(a.org.store.getSessionCheckpoint('test:chief')).toBeNull();
-
-  const run = await a.cli('run', 'after restore', '--project', 'main');
-  expect(run.code, run.err).toBe(0);
-  expect(a.org.store.getWave(run.data.waveId)?.budget).toEqual({
-    maxTotalTurns: 120,
-    maxDurationMs: 2_700_000,
-    maxParallelBranches: 8,
-  });
-});
-
-it('keeps workspace.open, run, model commands and agora_configure repair working on a restored workspace with invalid runtime.waveBudget', async () => {
-  const a = await setup(true);
-  const root = dirname(a.configFile);
-  expect((await a.cli('chat', 'warm session')).code).toBe(0);
-  const checkpoint = a.org.store.getSessionCheckpoint('test:chief');
-  expect(checkpoint).toBeTruthy();
-
-  writeFileSync(a.configFile, 'runtime:\n  waveBudget:\n    maxTotalTurns: 90\n    maxDurationMin: 45\n');
-  await a.restart();
-  expect(a.org.config.runtime.waveBudget).toEqual({
-    maxTotalTurns: 90,
-    maxDurationMs: 2_700_000,
-    maxParallelBranches: 4,
-  });
-
-  // Mixed invalid waveBudget + invalid runtime policy field on an already-open workspace
-  const invalidWithBadMode = [
-    'runtime:',
-    '  defaultPermissionMode: invalid-mode',
-    '  waveBudget:',
-    '    maxParallelBranches: 8',
-    '    maxTotalTurns: 0',
-    '    maxDurationMin: -5',
-  ].join('\n') + '\n';
-  writeFileSync(a.configFile, invalidWithBadMode);
-  await a.restart();
-  const expectedRecovered = { maxTotalTurns: 90, maxDurationMs: 2_700_000, maxParallelBranches: 8 };
-  expect(a.org.config.runtime.defaultPermissionMode).toBe('yolo');
-  expect(a.org.config.runtime.waveBudget).toEqual(expectedRecovered);
-  expect(a.org.store.getSessionCheckpoint('test:chief')).toEqual(checkpoint);
-
-  // Without replacing the YAML file, client RPCs and Wave creation must succeed using recovered budget
-  const opened = await a.rpc('workspace.open', { workspaceId: 'test', rootDir: root }) as { workspaceId: string };
-  expect(opened.workspaceId).toBe('test');
-  expect((await a.cli('model', 'list')).code).toBe(0);
-  expect((await a.cli('model', 'default')).code).toBe(0);
-  expect((await a.cli('model', 'default', 'codex', 'gpt-6.2-sol', '--effort', 'high')).code).toBe(0);
-  const runWhileInvalid = await a.cli('run', 'run while yaml has invalid runtime', '--project', 'main');
-  expect(runWhileInvalid.code, runWhileInvalid.err).toBe(0);
-  expect(a.org.store.getWave(runWhileInvalid.data.waveId)?.budget).toEqual(expectedRecovered);
-
-  // Strict final parseAgoraConfig must still block writing a config with remaining invalid runtime policy
-  const auth = new AgentTokenAuthority('test-wave-budget-repair');
-  const invoke = (args: Record<string, unknown>) => {
-    const router = new RoleScopedMcpRouter(a.org, auth);
-    return router.callTool(auth.issue(a.org.store.getPrincipal('chief')!), 'agora_configure', args);
-  };
-  const beforeBlockedConfigure = readFileSync(a.configFile, 'utf8');
-  a.turns.mockImplementationOnce(async () => {
-    expect(() => invoke({
-      action: 'preview',
-      yaml: 'runtime:\n  waveBudget:\n    maxTotalTurns: 110\n    maxDurationMin: 25\n',
-    })).toThrow();
-    expect(() => invoke({
-      action: 'apply',
-      yaml: 'runtime:\n  waveBudget:\n    maxTotalTurns: 110\n    maxDurationMin: 25\n',
-    })).toThrow();
-  });
-  expect((await a.cli('chat', 'blocked when defaultPermissionMode still invalid')).code).toBe(0);
-  expect(readFileSync(a.configFile, 'utf8')).toBe(beforeBlockedConfigure);
-
-  // Now test mixed invalid waveBudget only (valid defaultPermissionMode) -> direct run + repair via agora_configure & setup
-  const mixedInvalidBudget = [
-    'runtime:',
-    '  defaultPermissionMode: yolo',
-    '  waveBudget:',
-    '    maxParallelBranches: 8',
-    '    maxTotalTurns: 0',
-    '    maxDurationMin: -5',
-  ].join('\n') + '\n';
-  writeFileSync(a.configFile, mixedInvalidBudget);
-  const checkpointBeforeMixedRestart = a.org.store.getSessionCheckpoint('test:chief');
-  expect(checkpointBeforeMixedRestart).toBeTruthy();
-  await a.restart();
-  expect(a.org.config.runtime.waveBudget).toEqual(expectedRecovered);
-  expect(a.org.store.getSessionCheckpoint('test:chief')).toEqual(checkpointBeforeMixedRestart);
-
-  expect((await a.rpc('workspace.open', { workspaceId: 'test', rootDir: root }) as { workspaceId: string }).workspaceId).toBe('test');
-  const runBeforeRepair = await a.cli('run', 'run before repair', '--project', 'main');
-  expect(runBeforeRepair.code, runBeforeRepair.err).toBe(0);
-  expect(a.org.store.getWave(runBeforeRepair.data.waveId)?.budget).toEqual(expectedRecovered);
-
-  a.turns.mockImplementationOnce(async () => {
-    // Partial patch leaving maxDurationMin: -5 invalid must be rejected
-    expect(() => invoke({ action: 'preview', yaml: 'runtime: { waveBudget: { maxTotalTurns: 110 } }' })).toThrow();
-    expect(() => invoke({ action: 'apply', yaml: 'runtime: { waveBudget: { maxTotalTurns: 110 } }' })).toThrow();
-    expect(readFileSync(a.configFile, 'utf8')).toBe(mixedInvalidBudget);
-
-    // Valid patch repairing both invalid fields succeeds in preview and apply
-    const preview = invoke({
-      action: 'preview',
-      yaml: 'runtime:\n  waveBudget:\n    maxTotalTurns: 110\n    maxDurationMin: 25\n',
-    });
-    expect(preview).toMatchObject({
-      preview: true,
-      waveBudget: { maxTotalTurns: 110, maxDurationMin: 25, maxParallelBranches: 8 },
-    });
-    expect(readFileSync(a.configFile, 'utf8')).toBe(mixedInvalidBudget);
-
-    const applied = invoke({
-      action: 'apply',
-      yaml: 'runtime:\n  waveBudget:\n    maxTotalTurns: 110\n    maxDurationMin: 25\n',
-    });
-    expect(applied).toMatchObject({
-      preview: false,
-      waveBudget: { maxTotalTurns: 110, maxDurationMin: 25, maxParallelBranches: 8 },
-    });
-  });
-  expect((await a.cli('chat', 'repair invalid wave budget')).code).toBe(0);
-
-  const repairedBudget = { maxTotalTurns: 110, maxDurationMs: 1_500_000, maxParallelBranches: 8 };
-  expect(a.org.config.runtime.waveBudget).toEqual(repairedBudget);
-  const runAfterRepair = await a.cli('run', 'run after repair', '--project', 'main');
-  expect(runAfterRepair.code, runAfterRepair.err).toBe(0);
-  expect(a.org.store.getWave(runAfterRepair.data.waveId)?.budget).toEqual(repairedBudget);
-
-  // Also verify setup --dry-run / --apply can repair an invalid waveBudget field
-  writeFileSync(a.configFile, 'runtime:\n  waveBudget:\n    maxTotalTurns: 0\n    maxDurationMin: 25\n    maxParallelBranches: 8\n');
-  await a.restart();
-  a.propose('runtime:\n  waveBudget:\n    maxTotalTurns: 130\n');
-  const setupPreview = await a.cli('setup', 'repair budget via setup', '--dry-run', '--json');
-  expect(setupPreview.code, setupPreview.err).toBe(0);
-  expect(setupPreview.data).toMatchObject({
-    preview: true,
-    waveBudget: { maxTotalTurns: 130, maxDurationMin: 25, maxParallelBranches: 8 },
-  });
-  const setupApply = await a.cli('setup', '--apply', '--json');
-  expect(setupApply.code, setupApply.err).toBe(0);
-  expect(a.org.config.runtime.waveBudget).toEqual({
-    maxTotalTurns: 130,
-    maxDurationMs: 1_500_000,
-    maxParallelBranches: 8,
-  });
-
-  // Strict full validation must still reject a brand-new workspace with invalid waveBudget
-  const freshDir = mkdtempSync(join(tmpdir(), 'ag5-strict-'));
-  onTestFinished(() => rmSync(freshDir, { recursive: true, force: true }));
-  const badConfig = join(freshDir, 'agora.config.yaml');
-  writeFileSync(badConfig, mixedInvalidBudget);
-  expect(() => openWorkspace({
-    workspaceId: 'fresh-bad',
-    dbPath: join(freshDir, 'state.sqlite'),
-    rootDir: freshDir,
-    configFile: badConfig,
-    providers: { 'codex-app-server': new ScriptedMockAdapter({ onTurn: async () => {} }), 'agy-acp': new ScriptedMockAdapter({ onTurn: async () => {} }) },
-  })).toThrow();
-  expect(existsSync(join(freshDir, 'state.sqlite'))).toBe(false);
-});
-
-it('isolates bidirectional YAML scalar anchors/aliases and mapping aliases across agora_configure preview/apply and openWorkspace restore', async () => {
-  const a = await setup(true);
-  expect((await a.cli('chat', 'warm session')).code).toBe(0);
-  const checkpoint = a.org.store.getSessionCheckpoint('test:chief');
-  expect(checkpoint).toBeTruthy();
-
-  const auth = new AgentTokenAuthority('test-yaml-anchors');
-  const invoke = (args: Record<string, unknown>) => {
-    const router = new RoleScopedMcpRouter(a.org, auth);
-    return router.callTool(auth.issue(a.org.store.getPrincipal('chief')!), 'agora_configure', args);
-  };
-  const inspectFreshConfig = async (label: string) => {
-    const dir = mkdtempSync(join(tmpdir(), `ag5-parse-${label}-`));
-    const mock = new ScriptedMockAdapter({ onTurn: async () => {} });
-    const fresh = openWorkspace({
-      workspaceId: 'check',
-      dbPath: join(dir, 'state.sqlite'),
-      rootDir: dir,
-      configFile: a.configFile,
-      providers: { 'codex-app-server': mock, 'agy-acp': mock },
-    });
-    try {
-      return fresh.config;
-    } finally {
-      await fresh.shutdown();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  };
-
-  // 1) Other runtime field defines scalar anchor -> waveBudget references alias
-  const sourceConcurrencyYaml = [
-    'runtime:',
-    '  concurrency:',
-    '    worker: &n 6',
-    '  waveBudget:',
-    '    maxParallelBranches: *n',
-    '    maxTotalTurns: 55',
-  ].join('\n') + '\n';
-  writeFileSync(a.configFile, sourceConcurrencyYaml);
-  await a.restart();
-  expect(a.org.config.runtime.waveBudget).toEqual({
-    maxTotalTurns: 55,
-    maxDurationMs: null,
-    maxParallelBranches: 6,
-  });
-  expect(a.org.store.getSessionCheckpoint('test:chief')).toEqual(checkpoint);
-
-  a.turns.mockImplementationOnce(async () => {
-    const preview = invoke({ action: 'preview', yaml: 'runtime: { waveBudget: { maxParallelBranches: 9 } }' });
-    expect(preview).toMatchObject({ preview: true, waveBudget: { maxTotalTurns: 55, maxDurationMin: null, maxParallelBranches: 9 } });
-    expect(readFileSync(a.configFile, 'utf8')).toBe(sourceConcurrencyYaml);
-    const applied = invoke({ action: 'apply', yaml: 'runtime: { waveBudget: { maxParallelBranches: 9 } }' });
-    expect(applied).toMatchObject({ preview: false, waveBudget: { maxTotalTurns: 55, maxDurationMin: null, maxParallelBranches: 9 } });
-  });
-  expect((await a.cli('chat', 'update scalar alias target')).code).toBe(0);
-
-  const parsedAfter1 = await inspectFreshConfig('scalar-from-concurrency');
-  expect(parsedAfter1.runtime.concurrency.worker).toBe(6);
-  expect(parsedAfter1.runtime.waveBudget).toEqual({
-    maxTotalTurns: 55,
-    maxDurationMs: null,
-    maxParallelBranches: 9,
-  });
-  await a.restart();
-  expect(a.org.config.runtime.waveBudget).toEqual({
-    maxTotalTurns: 55,
-    maxDurationMs: null,
-    maxParallelBranches: 9,
-  });
-  expect(a.org.store.getSessionCheckpoint('test:chief')).toEqual(checkpoint);
-
-  // 2) waveBudget defines scalar anchor -> other runtime field references alias
-  const sourceBudgetYaml = [
-    'runtime:',
-    '  waveBudget:',
-    '    maxParallelBranches: &n 4',
-    '    maxTotalTurns: 65',
-    '  concurrency:',
-    '    worker: *n',
-  ].join('\n') + '\n';
-  writeFileSync(a.configFile, sourceBudgetYaml);
-  await a.restart();
-  expect(a.org.config.runtime.waveBudget).toEqual({
-    maxTotalTurns: 65,
-    maxDurationMs: null,
-    maxParallelBranches: 4,
-  });
-  expect(a.org.store.getSessionCheckpoint('test:chief')).toEqual(checkpoint);
-
-  a.turns.mockImplementationOnce(async () => {
-    const preview = invoke({ action: 'preview', yaml: 'runtime: { waveBudget: { maxParallelBranches: 7 } }' });
-    expect(preview).toMatchObject({ preview: true, waveBudget: { maxTotalTurns: 65, maxDurationMin: null, maxParallelBranches: 7 } });
-    expect(readFileSync(a.configFile, 'utf8')).toBe(sourceBudgetYaml);
-    const applied = invoke({ action: 'apply', yaml: 'runtime: { waveBudget: { maxParallelBranches: 7 } }' });
-    expect(applied).toMatchObject({ preview: false, waveBudget: { maxTotalTurns: 65, maxDurationMin: null, maxParallelBranches: 7 } });
-  });
-  expect((await a.cli('chat', 'update anchored scalar in waveBudget')).code).toBe(0);
-
-  const parsedAfter2 = await inspectFreshConfig('scalar-from-budget');
-  expect(parsedAfter2.runtime.concurrency.worker).toBe(4);
-  expect(parsedAfter2.runtime.waveBudget).toEqual({
-    maxTotalTurns: 65,
-    maxDurationMs: null,
-    maxParallelBranches: 7,
-  });
-  await a.restart();
-  expect(a.org.config.runtime.waveBudget).toEqual({
-    maxTotalTurns: 65,
-    maxDurationMs: null,
-    maxParallelBranches: 7,
-  });
-  expect(a.org.store.getSessionCheckpoint('test:chief')).toEqual(checkpoint);
-
-  // 3) Mapping alias (x-budget: &wb -> runtime.waveBudget: *wb)
-  const mapAliasYaml = [
-    'x-budget: &wb',
-    '  # keep template comment',
-    '  maxTotalTurns: 50',
-    '  maxDurationMin: 20',
-    '  maxParallelBranches: 5',
-    'runtime:',
-    '  defaultPermissionMode: yolo',
-    '  waveBudget: *wb',
-  ].join('\n') + '\n';
-  writeFileSync(a.configFile, mapAliasYaml);
-  await a.restart();
-  expect(a.org.config.runtime.waveBudget).toEqual({
-    maxTotalTurns: 50,
-    maxDurationMs: 1_200_000,
-    maxParallelBranches: 5,
-  });
-  expect(a.org.store.getSessionCheckpoint('test:chief')).toEqual(checkpoint);
-
-  a.turns.mockImplementationOnce(async () => {
-    const preview = invoke({ action: 'preview', yaml: 'runtime: { waveBudget: { maxParallelBranches: 8 } }' });
-    expect(preview).toMatchObject({ preview: true, waveBudget: { maxTotalTurns: 50, maxDurationMin: 20, maxParallelBranches: 8 } });
-    expect(readFileSync(a.configFile, 'utf8')).toBe(mapAliasYaml);
-    const applied = invoke({ action: 'apply', yaml: 'runtime: { waveBudget: { maxParallelBranches: 8 } }' });
-    expect(applied).toMatchObject({ preview: false, waveBudget: { maxTotalTurns: 50, maxDurationMin: 20, maxParallelBranches: 8 } });
-  });
-  expect((await a.cli('chat', 'expand mapping alias for waveBudget')).code).toBe(0);
-
-  const writtenMapYaml = readFileSync(a.configFile, 'utf8');
-  expect(writtenMapYaml).toMatch(/x-budget:[\s\S]*maxParallelBranches: 5[\s\S]*runtime:[\s\S]*maxParallelBranches: 8/);
-  const parsedAfter3 = await inspectFreshConfig('map-alias');
-  expect(parsedAfter3.runtime.waveBudget).toEqual({
-    maxTotalTurns: 50,
-    maxDurationMs: 1_200_000,
-    maxParallelBranches: 8,
-  });
-  await a.restart();
-  expect(a.org.config.runtime.waveBudget).toEqual({
-    maxTotalTurns: 50,
-    maxDurationMs: 1_200_000,
-    maxParallelBranches: 8,
-  });
-  expect(a.org.store.getSessionCheckpoint('test:chief')).toEqual(checkpoint);
-
-  const runAfterAlias = await a.cli('run', 'wave after alias restore', '--project', 'main');
-  expect(runAfterAlias.code, runAfterAlias.err).toBe(0);
-  expect(a.org.store.getWave(runAfterAlias.data.waveId)?.budget).toEqual({
-    maxTotalTurns: 50,
-    maxDurationMs: 1_200_000,
-    maxParallelBranches: 8,
-  });
-
-  // 4) Cyclic self-referencing anchor on runtime is explicitly rejected without writing file
-  const cyclicYaml = [
-    'runtime: &rt',
-    '  waveBudget:',
-    '    maxTotalTurns: 50',
-    '  self: *rt',
-  ].join('\n') + '\n';
-  writeFileSync(a.configFile, cyclicYaml);
-  await a.restart();
-  a.turns.mockImplementationOnce(async () => {
-    expect(() => invoke({ action: 'preview', yaml: 'runtime: { waveBudget: { maxTotalTurns: 80 } }' })).toThrow();
-    expect(() => invoke({ action: 'apply', yaml: 'runtime: { waveBudget: { maxTotalTurns: 80 } }' })).toThrow();
-  });
-  expect((await a.cli('chat', 'reject cyclic anchor')).code).toBe(0);
-  expect(readFileSync(a.configFile, 'utf8')).toBe(cyclicYaml);
+  expect(a.org.config.runtime).not.toHaveProperty('waveBudget');
 });
 
 it('passes an explicitly named Astra reviewer a frozen plan, returns directly to Chief and retires it', async () => {
@@ -1047,7 +585,7 @@ it('projects permanent staffing changes to YAML without saving temporary hires',
   const a = await setup();
   const { store, team } = a.org;
   const chief = store.getPrincipal('chief')!;
-  const wave = store.createWave({ goal: 'help', budget: a.org.config.runtime.waveBudget });
+  const wave = store.createWave({ goal: 'help' });
   const pm = store.getPrincipal('p/pm')!;
   a.org.ensureRequestedWorkers(wave.waveId, pm, ['p/helper', 'p/short']);
   team.configure(chief, 'add', 'projects: {p: {name: Updated}}', false);
@@ -1387,7 +925,7 @@ it('uses disjoint real directories for two writers without preparing any worktre
   git('init','-b','main');
   git('-c','user.name=Tester','-c','user.email=local@example.invalid','commit','--allow-empty','-m','initial');
   const {store} = a.org;
-  const {waveId} = store.createWave({goal:'independent edits',budget:a.org.config.runtime.waveBudget});
+  const {waveId} = store.createWave({goal:'independent edits'});
   const delegate = (scopeDir: string, assignee: string) => a.handoff('chief', {
     action:'delegate', waveId, projectId:'p', assignee, title:scopeDir, scopeDir,
     requestedWorkerIds: assignee === 'p/extra' ? [assignee] : undefined,
@@ -1418,7 +956,7 @@ it('binds bulk review access to the scheduled items and the live review credenti
   const router = new RoleScopedMcpRouter(a.org, auth);
   const principal = store.getPrincipal('chief')!;
   const regular = auth.issue(principal);
-  const {waveId} = store.createWave({goal:'review',budget:a.org.config.runtime.waveBudget});
+  const {waveId} = store.createWave({goal:'review'});
   const evidence = 'report "line"\n'.repeat(490);
   const ids = Array.from({length:5}, (_,i) => {
     const t = store.createTask({waveId, projectId:'main', status:'awaiting_review', title:'report',
@@ -1622,4 +1160,39 @@ it('preserves Git evidence and active task state without resending history durin
     expect(refresh).toMatchObject({ recentTurnOutputs: [], messages: [], artifacts: [], waves: [] });
     expect(JSON.stringify(refresh).length).toBeLessThan(JSON.stringify(full).length / 2);
   } finally { client.close(); }
+});
+
+it('exposes only relevant tools and can assign an independent Worker directly during collaboration', async () => {
+  const a = await setup(true);
+  const auth = new AgentTokenAuthority('lean-task-tools-fixture', p => a.org.activeReview(p.agentId)?.session);
+  const router = new RoleScopedMcpRouter(a.org, auth);
+  const turns: string[] = [], errors: unknown[] = [];
+  a.turns.mockImplementation(async c => {
+    const id = c.hostSessionId.split(':')[1]!;
+    const token = auth.issue(a.org.store.getPrincipal(id)!);
+    const tools = router.listToolsForToken(token).map(t => t.name);
+    turns.push(id);
+    try {
+      if (id === 'main/checker') {
+        expect(tools).toEqual(['agora_handoff']);
+        router.callTool(token, 'agora_handoff', {action:'review_artifact',
+          artifactId:/artifactId=(\S+)/.exec(c.prompt)![1], verdict:'accepted'});
+      } else {
+        expect(tools.sort()).toEqual(['agora_collaborate','agora_commit','agora_context','agora_more']);
+        if (turns.length === 1) {
+          expect(router.callTool(token, 'agora_more', {name:'agora_configure'})).toHaveProperty('inputSchema');
+          a.collaborate(id,{action:'spawn', agents:['author','checker']});
+          const work = {action:'delegate',agent:'author',text:'write proposal'};
+          expect(() => a.collaborate(id,{...work,reviewerWorkerId:'author'})).toThrow();
+          a.collaborate(id,{...work,reviewerWorkerId:'checker'});
+        }
+      }
+    } catch (e) { errors.push(e); throw e; }
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'draft'});
+  });
+  const result = await a.cli('run','request an independent opinion');
+  expect(errors).toEqual([]);
+  expect(result.code, result.err).toBe(0);
+  expect(turns).toEqual(['chief','main/author','main/checker','chief']);
+  expect(a.org.store.listArtifacts().map(a => a.verdict)).toEqual(['accepted','delivered']);
 });

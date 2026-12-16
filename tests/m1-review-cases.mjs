@@ -67,7 +67,7 @@ function createEnv(t, { onTurn } = {}) {
   }).pmPrincipal;
   const w1 = orch.topologyManager.createWorker(pm, 'init-w1', { agentId: 'p/w1', engineKind: 'scripted-mock' }).worker;
   const w2 = orch.topologyManager.createWorker(pm, 'init-w2', { agentId: 'p/w2', engineKind: 'scripted-mock' }).worker;
-  const wave = orch.store.createWave({ waveId: 'wave-1', goal: 'm1 regression', budget: config.runtime.waveBudget });
+  const wave = orch.store.createWave({ waveId: 'wave-1', goal: 'm1 regression' });
   const auth = new AgentTokenAuthority('m1r-secret-key-01');
   const router = new RoleScopedMcpRouter(orch, auth);
   return { dir, clock, orch, chief, pm, w1, w2, wave, auth, router, openCalls };
@@ -255,7 +255,7 @@ test('M1-PLAN-GATE · 固定版本计划审批：验收后激活、绑定真实�
   assert.equal(t1.assetRef.revision, 1);
   assert.equal(t1.assetRef.versionRef, 'plan-v1');
 
-  const waitSummary = orch.budgetTracker.evaluateWaveSummary(wave.waveId);
+  const waitSummary = orch.waveTracker.evaluateWaveSummary(wave.waveId);
   assert.equal(waitSummary.status, 'awaiting_human');
   assert.equal(waitSummary.exitCode, 2);
 
@@ -289,7 +289,7 @@ test('M1-PLAN-GATE · 固定版本计划审批：验收后激活、绑定真实�
   );
 
   // Approve rev 2 -> unblocks execTask cleanly with exit code 2 before approval and ready after approval!
-  assert.equal(orch.budgetTracker.evaluateWaveSummary(wave.waveId).exitCode, 2);
+  assert.equal(orch.waveTracker.evaluateWaveSummary(wave.waveId).exitCode, 2);
   await orch.decideApproval('user:op', 'ok-v2', { approvalId: t2.approvalId, decision: 'allow_once' });
   assert.equal(orch.store.getTask(execTask.taskId).status, 'ready');
 });

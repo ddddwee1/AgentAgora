@@ -257,7 +257,6 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
       const wave = orch.store.createWave({
         waveId: 'wave-req01-live',
         goal: 'Cross-project Auth v2 delivery across real Codex (p1) and real AGY (p2)',
-        budget: config.runtime.waveBudget,
       });
 
       orch.store.createTask({
@@ -543,7 +542,6 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
           idleHibernateSec: 300,
           fileIsolationMode: 'write-sandboxed',
           defaultPermissionMode: 'ask',
-          waveBudget: { maxTotalTurns: 30, maxDurationMin: 15, maxParallelBranches: 4 },
         },
       });
 
@@ -722,7 +720,6 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
         epoch1.orch.store.createWave({
           waveId: 'wave-r7-live',
           goal: 'Autonomous MCP-driven REQ-01 across real Codex and real AGY',
-          budget: config.runtime.waveBudget,
         });
         epoch1.orch.store.createTask({
           taskId: 'task-t1',
