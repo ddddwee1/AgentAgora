@@ -44,6 +44,7 @@ export const schema = {
     task_id: text, wave_id: text, workspace_id: text, project_id: text, project_epoch: one, title: text, required: one,
     assignee: text, acceptor: text, acceptance_criteria: text, status: text, pre_pause_status: optionalText,
     paused_at: optionalInt, revision: one, target_dir: optionalText, ...timestamps,
+    read_only: zero, delivery: optionalText, helper_json: optionalText,
   }),
   task_contract_adoptions: table('task_id, contract_id', {
     workspace_id: text, task_id: text, contract_id: text, offered_revision: optionalInt,

@@ -49,7 +49,6 @@ export function classifyTuiEventRefresh(eventType: string): 'snapshot' | 'status
   if (
     eventType === 'reconciliation.required' ||
     eventType === 'reconciliation.completed' ||
-    eventType === 'reconciliation.resolved' ||
     eventType === 'reconciliation.evidence_updated'
   ) {
     return 'status';
@@ -99,7 +98,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
   }
   const scheduleStatusRefresh = () => schedule('status', () => client.getStatus(options.workspaceId),
     res => store?.applySchedulerStatus(res.status));
-  const scheduleSnapshotRefresh = () => schedule('snapshot', () => client.getSnapshot(options.workspaceId),
+  const scheduleSnapshotRefresh = () => schedule('snapshot', () => client.getSnapshot(options.workspaceId, 'tui'),
     snap => store?.mergeAuthoritativeSnapshot(snap));
 
   const orderedStream = client.createOrderedEventStream({
@@ -121,6 +120,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     {
       ...(options.workspaceId ? { workspaceId: options.workspaceId } : {}),
       ...(options.fromSeq !== undefined ? { fromSeq: options.fromSeq } : {}),
+      view: 'tui',
       includeTransientDeltas: true,
       subscribe: true,
     },

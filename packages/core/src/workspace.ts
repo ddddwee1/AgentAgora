@@ -251,7 +251,7 @@ export class UserWorkspace {
         } else {
           if (input.worker || input.requestedWorkerIds) throw new Error('Use --project with --worker or --create-workers');
           store.setSetting('planning:' + wave.waveId, true);
-          if (preferred) store.setSetting('review.wave:' + wave.waveId, preferred);
+          if (preferred === 'required') store.setSetting('review.wave:' + wave.waveId, preferred);
         }
         return wave.waveId;
       },
@@ -301,9 +301,9 @@ export class UserWorkspace {
     const tasks = store.listTasks({ waveId });
     const deliveries = tasks.map(t => {
       const a = store.listArtifacts(t.taskId).at(-1);
-      const helper = store.getSetting<{parent: string}>('helper:' + t.taskId);
+      const { helper } = t;
       return { ...fields(t, 'taskId', 'title', 'assignee', 'status'),
-        ...(helper ? { parentTaskId: helper.parent } : {}),
+        ...(helper && !helper.background ? { parentTaskId: helper.parent } : {}),
         version: a?.versionRef, evidence: a?.evidence, verdict: a?.verdict, review: a?.verdictNote,
         startupError: t.status === 'failed' ? store.getSetting<string>('startupError:' + t.taskId) : undefined,
         worktreeIssue: org.parallel.state(t.taskId)?.issue,

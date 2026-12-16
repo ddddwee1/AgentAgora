@@ -7,7 +7,6 @@ import {
   type ExecutionIntent,
   type ExecutionStopEvidence,
   type ReconcileAction,
-  type ResumeIntent,
 } from '@agora/protocol';
 import { ReconcileConflictError } from '../errors.js';
 import type { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
@@ -25,24 +24,12 @@ const TERMINAL_TASK_STATUSES = new Set<StoredTask['status']>([
 const RECONCILABLE_ATTEMPT_STATUSES = new Set(['needs_reconciliation', 'running', 'cancelling']);
 
 export const RECONCILIATION_COMPLETED_EVENT = 'reconciliation.completed' as const;
-export const LEGACY_RECONCILIATION_RESOLVED_EVENT = 'reconciliation.resolved' as const;
 
 export interface ExecutionIntentMetadata {
   readonly externallyDispatched: boolean;
-  readonly resumeIntentId: string | null;
-  readonly resumeIntentIds?: readonly string[];
+  readonly resumeIntentIds: readonly string[];
   readonly leaseId: string | null;
   readonly previousTaskStatus: StoredTask['status'] | null;
-}
-
-export function getBoundResumeIntentIds(meta: ExecutionIntentMetadata | null | undefined): string[] {
-  if (!meta) return [];
-  const ids = new Set<string>();
-  if (meta.resumeIntentId) ids.add(meta.resumeIntentId);
-  for (const id of meta.resumeIntentIds ?? []) {
-    if (id) ids.add(id);
-  }
-  return [...ids];
 }
 
 export function executionIntentMetaKey(intentId: string): string {
@@ -62,10 +49,6 @@ export function setExecutionIntentMetadata(
   meta: ExecutionIntentMetadata | undefined,
 ): void {
   store.setSetting(executionIntentMetaKey(intentId), meta);
-}
-
-export function isReconciliationCompletedEvent(eventType: string): boolean {
-  return eventType === RECONCILIATION_COMPLETED_EVENT || eventType === LEGACY_RECONCILIATION_RESOLVED_EVENT;
 }
 
 interface ReconcileInput {
@@ -316,12 +299,9 @@ export class ReconciliationManager {
       const task = this.store.getTask(intent.taskId);
       const wave = task ? this.store.getWave(task.waveId) : null;
       const attempt = this.store.getAttempt(intent.attemptId);
-      const turnRow = attempt ? this.store.getTurnRecord(attempt.turnId) : null;
       const intentMeta = getExecutionIntentMetadata(this.store, intent.intentId);
-      // Authoritatively use per-intent persisted metadata when present; fall back to column/turn inspection only for legacy intents.
-      const isUndispatched = intentMeta
-        ? !intentMeta.externallyDispatched
-        : !intent.nativeSessionId && !intent.connectionInstanceId && !turnRow;
+      if (!intentMeta) throw new ReconcileConflictError(intent.intentId, '缺少执行记录，无法确认本次任务的归属');
+      const isUndispatched = !intentMeta.externallyDispatched;
 
       if (input.action === 'accept' && isUndispatched) {
         throw new ReconcileConflictError(
@@ -382,9 +362,8 @@ export class ReconciliationManager {
         );
       }
 
-      const boundResumeIds = getBoundResumeIntentIds(intentMeta);
+      const boundResumeIds = intentMeta.resumeIntentIds;
       const verifiedBoundResumes: Array<{ readonly intentId: string; readonly leaseOwner: string }> = [];
-      let legacyUndispatchedResumes: ResumeIntent[] = [];
       if ((isUndispatched || input.action === 'abort') && task) {
         if (input.action === 'retry-clean' && task.status !== 'needs_reconciliation') {
           throw new ReconcileConflictError(
@@ -393,7 +372,7 @@ export class ReconciliationManager {
           );
         }
         if (boundResumeIds.length > 0) {
-          if (!intentMeta?.leaseId) {
+          if (!intentMeta.leaseId) {
             throw new ReconcileConflictError(
               intent.intentId,
               `Intent "${intent.intentId}" references ResumeIntent(s) [${boundResumeIds.join(', ')}] without a recorded leaseId.`,
@@ -429,26 +408,6 @@ export class ReconciliationManager {
             }
             verifiedBoundResumes.push({ intentId: bound.intentId, leaseOwner: intentMeta.leaseId });
           }
-        } else if (!intentMeta && input.action === 'retry-clean') {
-          const legacyClaimed = this.store
-            .listResumeIntents('claimed')
-            .filter((ri) => ri.taskId === intent.taskId && ri.taskRevision === task.revision);
-          for (const ri of legacyClaimed) {
-            const wg = this.store.getWaitGroup(ri.waitGroupId);
-            if (
-              !wg ||
-              wg.taskId !== intent.taskId ||
-              wg.taskRevision !== ri.taskRevision ||
-              !wg.originTurnEnded ||
-              wg.status !== 'satisfied'
-            ) {
-              throw new ReconcileConflictError(
-                intent.intentId,
-                `WaitGroup "${ri.waitGroupId}" for legacy claimed ResumeIntent "${ri.intentId}" is not satisfied with ended origin turn.`,
-              );
-            }
-          }
-          legacyUndispatchedResumes = legacyClaimed;
         }
       }
 
@@ -482,7 +441,7 @@ export class ReconciliationManager {
             this.store.requeueInboxDeliveriesForAttempt(attemptId);
           }
           if (isUndispatched) {
-            const prev = intentMeta?.previousTaskStatus;
+            const prev = intentMeta.previousTaskStatus;
             const restoredStatus: StoredTask['status'] =
               prev && prev !== 'running' && prev !== 'needs_reconciliation' && !TERMINAL_TASK_STATUSES.has(prev)
                 ? prev
@@ -490,22 +449,9 @@ export class ReconciliationManager {
             // Preserve exact task.revision so bound and sibling same-revision queued ResumeIntents are NOT cancelled!
             const updatedTask = this.store.updateTask(taskId, { status: restoredStatus, bumpRevision: false });
             resultingTaskStatus = updatedTask.status;
-            if (verifiedBoundResumes.length > 0) {
-              for (const boundResume of verifiedBoundResumes) {
-                const requeued = this.store.requeueResumeIntent(boundResume.intentId, boundResume.leaseOwner);
-                if (!requeued) {
-                  throw new ReconcileConflictError(
-                    intentId,
-                    `Failed to requeue bound ResumeIntent "${boundResume.intentId}" for leaseOwner "${boundResume.leaseOwner}".`,
-                  );
-                }
-              }
-            } else {
-              for (const ri of legacyUndispatchedResumes) {
-                const requeued = this.store.requeueResumeIntent(ri.intentId);
-                if (!requeued) {
-                  throw new ReconcileConflictError(intentId, `Failed to requeue legacy ResumeIntent "${ri.intentId}".`);
-                }
+            for (const { intentId: riId, leaseOwner } of verifiedBoundResumes) {
+              if (!this.store.requeueResumeIntent(riId, leaseOwner)) {
+                throw new ReconcileConflictError(intentId, 'Failed to requeue bound ResumeIntent ' + riId);
               }
             }
           } else {
@@ -524,18 +470,9 @@ export class ReconciliationManager {
           } else {
             this.store.markInboxDeliveriesUnknownForAttempt(attemptId, 'Execution aborted during reconciliation');
           }
-          if (intentMeta) {
-            for (const { intentId: riId, leaseOwner } of verifiedBoundResumes) {
-              if (!this.store.cancelResumeIntent(riId, leaseOwner)) {
-                throw new ReconcileConflictError(intentId, `Failed to cancel bound ResumeIntent "${riId}".`);
-              }
-            }
-          } else {
-            const legacyClaimed = this.store
-              .listResumeIntents('claimed')
-              .filter((ri) => ri.taskId === taskId && ri.taskRevision === attempt.taskRevision);
-            for (const ri of legacyClaimed) {
-              this.store.cancelClaimedResumeIntent(ri.intentId);
+          for (const { intentId: riId, leaseOwner } of verifiedBoundResumes) {
+            if (!this.store.cancelResumeIntent(riId, leaseOwner)) {
+              throw new ReconcileConflictError(intentId, 'Failed to cancel bound ResumeIntent ' + riId);
             }
           }
           if (task.status === 'cancelled') {

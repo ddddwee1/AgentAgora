@@ -92,7 +92,7 @@ export type ProjectWorkerConfig = z.infer<typeof ProjectWorkerConfigSchema>;
 
 export const WorkspaceTrustSchema = z.enum(['strict', 'trusted', 'autonomous']);
 export type WorkspaceTrust = z.infer<typeof WorkspaceTrustSchema>;
-export const ReviewModeSchema = z.enum(['auto', 'required', 'none']);
+export const ReviewModeSchema = z.enum(['auto', 'required']);
 export type ReviewMode = z.infer<typeof ReviewModeSchema>;
 
 export const CollaborationSchema = z.discriminatedUnion('mode', [

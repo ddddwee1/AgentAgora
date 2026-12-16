@@ -1,8 +1,10 @@
 import type {
-  ActorKey, Dependency, PromotionProposal, Task, TaskStatus, ToolManifest, ToolSelfTestReport, Wave,
+  ActorKey, Dependency, PromotionProposal, ReviewMode, Task, TaskStatus, ToolManifest, ToolSelfTestReport, Wave,
 } from '@agora/protocol';
 
 export interface StoredTask extends Task {
+  readonly delivery?: ReviewMode;
+  readonly helper?: { parent: string; action: 'ask' | 'review' | 'delegate'; itemId?: string; background?: boolean };
   readonly projectEpoch?: number;
   readonly prePauseStatus: TaskStatus | null;
   readonly pausedAt: number | null;

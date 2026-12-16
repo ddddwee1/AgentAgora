@@ -1,7 +1,7 @@
 // pnpm --config.verify-deps-before-run=false build && node --import tsx --test --test-timeout=25000 tests/m2-review-cases.mjs
 // Socket-free M2 (P0-2) fault regression suite covering:
 //  1) Worktree prepare/merge intent journal, crash unknown-state protection, boot recovery & verified reconciliation
-//  2) reconciliation.completed online retirement & TUI refresh (with legacy reconciliation.resolved compatibility)
+//  2) reconciliation.completed online retirement & TUI refresh
 //  3) Daemon multi-workspace order-independent global concurrency & resident process cap aggregation
 //  4) Reliable transactional channel+inbox delivery ((messageId, generation, scope, turnLease)) replacing read-and-burn
 //  5) F5 cut runtime model YAML leak & promote default-inherit vs explicit persistRuntimeModel/pinRuntimeModel
@@ -278,7 +278,7 @@ test('M2-WT-MERGE · merge 先落意图、Git 后提交前崩溃保护现场、�
   assert.equal(restarted.parallel.state(t1.taskId)?.verify, mergedDiskHead);
 });
 
-test('M2-RECONCILE-EVT · reconciliation.completed 在线回收与 TUI 刷新兼读 reconciliation.resolved', async (t) => {
+test('M2-RECONCILE-EVT · reconciliation.completed 在线回收与 TUI 刷新', async (t) => {
   const f = createGitFixture(t);
   const pm = f.org.store.getPrincipal('core/pm');
   const wave = f.org.store.createWave({ goal: 'online reconcile retire', budget: f.org.config.runtime.waveBudget });
@@ -324,17 +324,7 @@ test('M2-RECONCILE-EVT · reconciliation.completed 在线回收与 TUI 刷新兼
   await Promise.resolve();
   assert.equal(f.org.store.getPrincipal('core/eph1')?.active, false);
 
-  // Legacy event compatibility in orchestrator + TUI
-  const wave2 = f.org.store.createWave({ goal: 'legacy resolved', budget: f.org.config.runtime.waveBudget });
-  f.org.ensureRequestedWorkers(wave2.waveId, pm, ['core/eph2']);
-  f.org.store.updateWave(wave2.waveId, { status: 'cancelled', cancelledByUser: true });
-  f.org.store.appendEvent('reconciliation.resolved', { intentId: 'old', taskId: 'old' });
-  await Promise.resolve();
-  await Promise.resolve();
-  assert.equal(f.org.store.getPrincipal('core/eph2')?.active, false);
-
   assert.equal(classifyTuiEventRefresh('reconciliation.completed'), 'status');
-  assert.equal(classifyTuiEventRefresh('reconciliation.resolved'), 'status');
   const snap = f.org.buildWorkspaceSnapshot();
   const tuiStore = new TuiStreamStore({
     ...snap,
@@ -353,7 +343,7 @@ test('M2-RECONCILE-EVT · reconciliation.completed 在线回收与 TUI 刷新兼
     workspaceSeq: snap.snapshotSeq + 2,
     daemonEpoch: snap.daemonEpoch,
     workspaceId: snap.workspaceId,
-    eventType: 'reconciliation.resolved',
+    eventType: 'reconciliation.completed',
     payload: {},
     createdAt: 2,
   });

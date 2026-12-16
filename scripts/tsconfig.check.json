@@ -1,0 +1,17 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "incremental": true,
+    "jsx": "react-jsx",
+    "paths": {
+      "@agora/protocol": ["../packages/protocol/src/index.ts"],
+      "@agora/adapters": ["../packages/adapters/src/index.ts"],
+      "@agora/adapters/testing": ["../packages/adapters/src/testing/index.ts"],
+      "@agora/core": ["../packages/core/src/index.ts"],
+      "@agora/mcp-server": ["../packages/mcp-server/src/index.ts"],
+      "@agora/daemon": ["../packages/daemon/src/index.ts"]
+    }
+  },
+  "include": ["../packages/*/src/**/*.ts", "../packages/*/src/**/*.tsx"]
+}

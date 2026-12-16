@@ -408,7 +408,7 @@ export class TuiStreamStore {
         this.scheduler = { ...this.scheduler, needsReconciliation: this.scheduler.needsReconciliation + 1 };
       }
       this.emitPriority();
-    } else if (ev.eventType === 'reconciliation.completed' || ev.eventType === 'reconciliation.resolved') {
+    } else if (ev.eventType === 'reconciliation.completed') {
       if (!p.scheduler) {
         this.scheduler = { ...this.scheduler, needsReconciliation: Math.max(0, this.scheduler.needsReconciliation - 1) };
       }

@@ -141,7 +141,6 @@ export class TopologyManager {
           const { active: _prev, ...base } = p;
           this.store.upsertPrincipal({ ...base, generation: p.generation + 1 }, false);
           this.store.clearSessionCheckpoint(this.store.workspaceId + ':' + p.agentId);
-          this.store.setSetting('inbox:' + p.agentId, undefined);
           this.store.onAfterCommit(() => { void this.hooks.closeAgentSession?.(this.store.workspaceId + ':' + p.agentId).catch(() => {}); });
           affectedAgents.push(p.agentId);
         }

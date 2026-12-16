@@ -208,7 +208,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
     }
 
     case 'workspace.snapshot':
-      return ws.buildWorkspaceSnapshot();
+      return ws.buildWorkspaceSnapshot(p.view === 'tui' ? 'refresh' : undefined);
 
     case 'workspace.events_page': {
       const afterSeq = typeof p.afterSeq === 'number' ? p.afterSeq : 0;
@@ -225,7 +225,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
           onTransientDelta: (delta: TransientStreamDelta) => sendFrame({ notification: 'workspace.delta', delta }),
         }),
       };
-      const { snapshot, missedEvents, unsubscribe } = ws.attach(fromSeq, handlers);
+      const { snapshot, missedEvents, unsubscribe } = ws.attach(fromSeq, handlers, p.view === 'tui' ? 'tui' : undefined);
       if (handlers) setAttachCleanup(unsubscribe);
       return { snapshot, missedEvents };
     }

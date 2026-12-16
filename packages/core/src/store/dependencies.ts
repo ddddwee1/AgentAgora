@@ -224,17 +224,4 @@ export abstract class DependenciesStore extends SqlStore {
           );
     return this.changed('resume_intent.requeued', { intentId }, res);
   }
-
-  /** Cancels a claimed ResumeIntent unconditionally (used when reconciling legacy intents without leaseId via `abort`). */
-  cancelClaimedResumeIntent(intentId: string): boolean {
-    const now = this.clock.now();
-    return this.change(
-      `UPDATE resume_intents
-       SET status = 'cancelled', lease_owner = NULL, updated_at = ?
-       WHERE workspace_id = ? AND intent_id = ? AND status = 'claimed'`,
-      now,
-      this.workspaceId,
-      intentId,
-    );
-  }
 }

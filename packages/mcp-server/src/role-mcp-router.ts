@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { AgentPrincipal, EngineKind, KnowledgeKind, WaitGroupQuorum } from '@agora/protocol';
 import { ReviewModeSchema, formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, acceptedDependencyResults, collaborate, consult, narrowScope, workerSelections, requireModel, teamInstructions, formatPmDmScope, PolicyForbiddenError, RevisionConflictError,
+  type AgoraOrchestrator, acceptedDependencyResults, canCheckCopy, collaborate, consult, narrowScope, workerSelections, requireModel, teamInstructions, formatPmDmScope, PolicyForbiddenError, RevisionConflictError,
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
 
@@ -21,10 +21,10 @@ export class RoleScopedMcpRouter {
     const principal = this.authenticate(token);
     const tools = ROLE_TOOL_CATALOG.filter((tool) => tool.allowedRoles.includes(principal.role));
     const org = this.orchestrator;
-    const checks = !!org.store.getSetting('local.checks');
     const active = org.getActiveExecutionContextForAgent(principal.agentId);
     const task = active && org.store.getTask(active.taskId);
     const readOnly = task && org.isReadOnlyTask(task);
+    const checks = !!task && (readOnly ? !!canCheckCopy(org.store, task) : !!org.store.getSetting('local.checks'));
     if (principal.role !== 'worker') return sessionCatalog(principal.role, org.isReviewing(principal.agentId)
       ? 'review' : readOnly ? 'readonly' : active ? 'task' : 'normal', checks);
     if (org.activePeerArtifact(principal.agentId)) return [workerHandoff('peer')];
@@ -85,6 +85,12 @@ export class RoleScopedMcpRouter {
     const peer = org.activePeerArtifact(principal.agentId);
     const frozen = store.getSetting<string[]>('org.frozen');
     const execution = org.getActiveExecutionContextForAgent(principal.agentId);
+    if (execution && ((toolName === 'agora_handoff' && ['delegate','launch_preset'].includes(action)) ||
+        (toolName === 'agora_manage_worker' && action !== 'list'))) {
+      const parent = store.getTask(execution.taskId);
+      if (parent?.helper || store.getSetting('narrowScope:' + execution.taskId))
+        throw new PolicyForbiddenError('协作子任务和限定目录任务请使用 agora_collaborate，沿用当前范围');
+    }
     const activeConsultTaskId = execution && store.getSetting('consult:' + execution.taskId) ? execution.taskId : null;
     const idleConsultTasks = !execution && !peer && principal.role === 'worker' && principal.projectId
       ? (() => {
@@ -326,9 +332,9 @@ export class RoleScopedMcpRouter {
                 if (review) return review.createdTasks[0]!;
               }
               const preset = org.config.projects[projectId]?.review;
-              const waveReview = store.getSetting<'auto' | 'required' | 'none'>('review.wave:' + waveId);
+              const waveReview = store.getSetting('review.wave:' + waveId);
               const delivery = requestedAcceptor || preset === 'required' || waveReview === 'required'
-                ? 'required' : waveReview ?? ReviewModeSchema.optional().parse(args.review) ?? preset ?? 'auto';
+                ? 'required' : ReviewModeSchema.optional().parse(args.review) ?? 'auto';
               const assigned = store.createTask({
                 waveId, delivery,
                 projectId,

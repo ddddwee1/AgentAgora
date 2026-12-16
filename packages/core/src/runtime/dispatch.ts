@@ -22,7 +22,8 @@ import {
   type AdoptedTargetSnapshot,
 } from '../waitgroup/waitgroup-engine.js';
 import { ParallelWorktrees } from '../worktree/parallel-worktrees.js';
-import { collectDelivery } from './delivery.js';
+import { collectDelivery, observeDelivery, deliveryMode } from './delivery.js';
+import { observeCheckout } from '../worktree/git.js';
 import { canWriteTask } from './trust.js';
 import { prepareRejectedMergeRework } from '../worktree/reacceptance.js';
 import { assertArtifactReviewerIndependent, checkArtifactReviewEligibility } from './waves.js';
@@ -43,8 +44,8 @@ interface DispatchHost {
   readonly approvalHub: ApprovalHub;
   readonly policyGate: Pick<PolicyGate, 'validatePmTask'>;
   readonly models: Pick<MemberModels, 'requireReady' | 'block'>;
-  readonly parallel: Pick<ParallelWorktrees, 'baseline' | 'assertBound'>;
-  readonly worktreeManager: Pick<WorktreeManager, 'dirtyPaths' | 'findUnsettledOperation'>;
+  readonly parallel: Pick<ParallelWorktrees, 'assertBound'>;
+  readonly worktreeManager: Pick<WorktreeManager, 'findUnsettledOperation'>;
   readonly reconciliationManager: Pick<ReconciliationManager, 'markNeedsReconciliation'>;
   readonly waitGroupEngine: Pick<WaitGroupEngine, 'markOriginTurnEnded' | 'onHumanBlockResolved' | 'onTargetTaskSucceeded'>;
   readonly lockManager: Pick<DirectoryWriteLockManager, 'inspect' | 'acquire' | 'release'>;
@@ -448,8 +449,7 @@ export class TurnDispatcher {
         const prevStatus = freshTask.status;
         setExecutionIntentMetadata(store, intent.intentId, {
           externallyDispatched: false,
-          resumeIntentId: input.resumeIntentId ?? null,
-          ...(claimedResumeIds.length > 0 ? { resumeIntentIds: claimedResumeIds } : {}),
+          resumeIntentIds: claimedResumeIds,
           leaseId,
           previousTaskStatus: prevStatus,
         });
@@ -540,14 +540,17 @@ export class TurnDispatcher {
         ...execution,
         principalGeneration: principal.generation,
         scopes: allowedTaskScopes,
-        baseCommit: this.host.parallel.baseline(taskBefore, targetDir),
-        initialChanges: targetDir && store.getSetting('root') ? this.host.worktreeManager.dirtyPaths(targetDir) : null,
         targetDir,
         attemptId,
         taskId,
         waveId: wave.waveId,
       };
       sessions.activeTaskExecutions.set(attemptId, activeExec);
+      if (targetDir && store.getSetting('root')) {
+        const initial = await observeCheckout(targetDir, activeExec.abortController.signal);
+        activeExec.baseCommit = initial?.head;
+        activeExec.initialChanges = initial?.paths ?? null;
+      }
 
       const adoptedTargetParams = resumeWaitGroupId
         ? { waitGroupId: resumeWaitGroupId, requesterTaskId: taskId }
@@ -650,8 +653,7 @@ export class TurnDispatcher {
         });
         setExecutionIntentMetadata(store, executionIntent.intentId, {
           externallyDispatched: true,
-          resumeIntentId: input.resumeIntentId ?? null,
-          ...(claimedResumeIntentIds.length > 0 ? { resumeIntentIds: claimedResumeIntentIds } : {}),
+          resumeIntentIds: claimedResumeIntentIds,
           leaseId,
           previousTaskStatus,
         });
@@ -689,8 +691,20 @@ export class TurnDispatcher {
       activeExec.settling = true;
       if (activeExec.check) await activeExec.check.catch(() => {});
       const issue = finalEv.type === 'turn.failed' && !outcomeUnknown ? modelFailure(finalEv) : undefined;
-      // Single atomic SQLite finalization transaction!
+      const answer = finalEv.type === 'turn.completed' ? finalEv.finalText?.trim() || lastMessage : undefined;
+      const observation = targetDir && answer && !outcomeUnknown && deliveryMode(store, taskBefore) !== 'fixed' &&
+        !store.listArtifacts(taskId).some(a => a.attemptId === attemptId) &&
+        !store.listWaitGroups({taskId, status:'collecting'}).length
+        ? await observeDelivery(targetDir, activeExec) : null;
+      // Keep the write lease through observation. Recheck ownership before committing.
+
       store.transaction(() => {
+        if (observation && targetDir) {
+          const lock = this.host.lockManager.inspect(targetDir);
+          if (lock?.attemptId !== attemptId || lock.writeGeneration !== lockWriteGen || lock.status !== 'held' ||
+              store.getTask(taskId)?.revision !== attempt.taskRevision)
+            conflict('STALE_DELIVERY', 'Task or directory lease changed during delivery');
+        }
         if (issue) this.host.models.block(principal.agentId, wave.waveId, issue, binding);
         persist();
         if (outcomeUnknown) {
@@ -746,8 +760,7 @@ export class TurnDispatcher {
               : activeExec?.checks && [...activeExec.checks.values()].some(c => !c.ok) ? 'failed'
               : 'awaiting_review';
             const delivery = task && status === 'awaiting_review' && finalEv.type === 'turn.completed'
-              ? collectDelivery(store, task, activeExec!, finalEv.finalText?.trim() || lastMessage,
-                dir => this.host.worktreeManager.dirtyPaths(dir))
+              ? collectDelivery(store, task, activeExec!, answer, observation)
               : undefined;
             if (delivery === 'delivered') this.host.waitGroupEngine.onTargetTaskSucceeded(taskId);
             else if (task?.status === 'running') store.updateTask(taskId, { status: delivery === 'failed' ? 'failed' : status });

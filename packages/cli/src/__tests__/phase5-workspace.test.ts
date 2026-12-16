@@ -91,7 +91,11 @@ projects:
     ctx.emit({ type: 'turn.completed', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId,
       finalText: text, timestamp: clock.now() });
   });
-  return { cli, repo, socketPath, configFile, propose, get org() { return org; }, open, turns, handoff,
+  const collaborate = (agent: string, args: Record<string,unknown>) => new RoleScopedMcpRouter(org, auth)
+    .callTool(auth.issue(org.store.getPrincipal(agent)!), 'agora_collaborate', args) as {
+      taskIds: string[]; waiting?: boolean; results?: {evidence:string}[]; revision?:number; content?:Record<string,string>;
+    };
+  return { cli, collaborate, repo, socketPath, configFile, propose, get org() { return org; }, open, turns, handoff,
     async rpc(method: string, params: Record<string, unknown>) {
       const client = new AgoraDaemonClient(socketPath);
       try { return await client.request(method, params); } finally { client.close(); }
@@ -214,7 +218,7 @@ it('runs natural language via Chief, keeps chat free of waves and refuses an emp
   await a.cli('chat', '先讨论', '--json');
   expect(a.org.store.listWaves()).toHaveLength(0);
   const first = await a.cli('run', '执行', '--command-id', 'same');
-  expect(first.data).toMatchObject({ status: 'succeeded', totalTurnsUsed: 3, deliveries: [{ verdict: 'accepted' }] });
+  expect(first.data).toMatchObject({ status: 'succeeded', totalTurnsUsed: 2, deliveries: [{ verdict: 'delivered' }] });
   const repeated = await a.cli('run', '执行', '--command-id', 'same');
   expect(repeated.data.waveId).toBe(first.data.waveId);
   expect(a.org.store.listTasks()).toHaveLength(1);
@@ -285,9 +289,8 @@ it('defers model changes until the active execution finishes and forwards manual
   expect((await a.cli('run', 'first', '--project', 'p')).code).toBe(0);
   expect((await a.cli('message', 'p/named', '保留测试')).data.managerNotified).toBe('p/pm');
   expect((await a.cli('run', 'next', '--project', 'p')).code).toBe(0);
-  expect(a.turns.mock.calls[2]![0].prompt).toContain('保留测试');
-  // Each independent artifact review opens an isolated review session (lead -> boss review #1 -> later -> boss review #2).
-  expect(a.open.mock.calls.map(([s]) => s.model)).toEqual(['lead', 'boss', 'later', 'boss']);
+  expect(a.turns.mock.calls[1]![0].prompt).toContain('保留测试');
+  expect(a.open.mock.calls.map(([s]) => s.model)).toEqual(['lead', 'later']);
 });
 
 it('gives reviewers explicit evidence and delivers their feedback on the next revision', async () => {
@@ -299,7 +302,7 @@ it('gives reviewers explicit evidence and delivers their feedback on the next re
     a.handoff('chief', { action: 'review_artifact', artifactId: a.org.store.listArtifacts()[0]!.artifactId,
       verdict: 'rejected', note: 'please add examples' });
   });
-  expect((await a.cli('run', 'report', '--project', 'p')).code).toBe(0);
+  expect((await a.cli('run', 'report', '--project', 'p', '--review', 'required')).code).toBe(0);
   expect(a.turns.mock.calls[2]![0].prompt).toContain('please add examples');
   expect(a.org.store.listArtifacts().map(a => a.verdict)).toEqual(['rejected', 'accepted']);
 });
@@ -328,7 +331,7 @@ it('dispatches a TUI conversation only on actual handoff and supports per-Worker
       } });
   });
   const result = await a.cli('auto', '执行');
-  expect(result.data.totalTurnsUsed).toBe(3);
+  expect(result.data.totalTurnsUsed).toBe(2);
   expect(result.code).toBe(0);
   expect(a.org.models.list()).toEqual(expect.arrayContaining([
     expect.objectContaining({ agentId: 'p/editor', model: 'editor', effort: 'high' }),
@@ -466,7 +469,7 @@ it('finishes the current turn, restores its active wave once and leaves unrelate
     await gate;
     a.handoff('p/pm', { action: 'submit_artifact', kind: 'report', versionRef: 'before-upgrade', checksPassed: true });
   });
-  const running = a.cli('run', 'work in progress', '--project', 'p');
+  const running = a.cli('run', 'work in progress', '--project', 'p', '--review', 'required');
   await vi.waitFor(() => expect(a.turns).toHaveBeenCalledTimes(1));
   const id = 'transaction-1';
   try {
@@ -1151,7 +1154,7 @@ it.each(['main', 'web'])('sets up %s with no PM, persists it, and dispatches dir
   a.turns.mockClear();
   const r = await a.cli('run', 'do it', '--project', id);
   expect(r.code, r.err).toBe(0);
-  expect(a.turns.mock.calls.map(([c]) => c.hostSessionId)).toEqual(['test:' + id + '/writer', 'test:chief']);
+  expect(a.turns.mock.calls.map(([c]) => c.hostSessionId)).toEqual(['test:' + id + '/writer']);
   const consult = await a.cli('consult', id, 'read this', '--worker', id + '/writer');
   expect(consult.code, consult.err).toBe(0);
   expect(consult.data.deliveries[0].assignee).toBe(id + '/writer');
@@ -1181,7 +1184,7 @@ it('runs the configured peer pair with no PM, including after reload', async () 
   expect(a.turns.mock.calls.map(([c]) => c.hostSessionId)).toEqual(['test:web/gpt','test:web/gemini']);
   const direct = await a.cli('run', 'individual', '--project', 'web', '--worker', 'gemini');
   expect(direct.code, direct.err).toBe(0);
-  expect(a.turns.mock.calls.slice(-2).map(([c]) => c.hostSessionId)).toEqual(['test:web/gemini', 'test:chief']);
+  expect(a.turns.mock.calls.slice(2).map(([c]) => c.hostSessionId)).toEqual(['test:web/gemini']);
 });
 
 it('explains a missing AGY sandbox to a trusted Chief and persists the reason without starting a turn', async () => {
@@ -1286,7 +1289,7 @@ it('registers two questions as one wait, resumes once, and never wakes a recipie
     try {
       if (id === 'p/pm' && calls.length === 1) {
         ask(id,{ action:'spawn', agent:'helper' });
-        ask(id,{ action:'tell', agent:'helper', text:'Only a note' });
+        ask(id,{ action:'message', agent:'helper', text:'Only a note' });
         const request = { action:'ask', commandId:'request', agents:['named','helper'], text:'check' };
         expect(ask(id,request)).toMatchObject({replayed:false});
         expect(ask(id,request)).toMatchObject({replayed:true});
@@ -1295,7 +1298,7 @@ it('registers two questions as one wait, resumes once, and never wakes a recipie
         expect(c.prompt).toContain('result-p/named');
       } else {
         expect(c.prompt).toContain('只读');
-        expect(() => ask(id,{action:'ask',agent:'named',text:'recursive'})).toThrow();
+        expect(() => ask(id,{action:'ask',agent:'pm',text:'recursive'})).toThrow();
       }
       c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'result-' + id});
     } catch(err) { errors.push(err);throw err; }
@@ -1459,4 +1462,164 @@ it('binds bulk review access to the scheduled items and the live review credenti
   expect(result.code, result.err + result.out.slice(0,250)).toBe(0);
   expect(a.turns).toHaveBeenCalledTimes(2);
   expect(() => router.listToolsForToken(previous)).toThrow();
+});
+
+it('starts background requests before the caller yields and returns completed work without another model turn', async () => {
+  const a = await setup();
+  const order: string[] = [];
+  const failures: unknown[] = [];
+  a.turns.mockImplementation(async c => {
+    const id = c.hostSessionId.split(':')[1]!;
+    order.push(id);
+    try {
+      if (id === 'p/named') {
+        const call = (args:Record<string,unknown>) => a.collaborate(id,args);
+        call({action:'spawn', agent:'assistant'});
+        call({action:'message', agent:'chief', text:'progress note'});
+        call({action:'share', itemId:'plan', revision:0, patch:{choice:'A', keep:'kept'}});
+        const bg = call({action:'review', agent:'assistant', itemId:'plan', text:'check plan', wait:false});
+        expect(bg.waiting).toBe(false);
+        expect(a.org.store.listWaitGroups()).toHaveLength(0);
+        await vi.waitFor(() => expect(a.org.store.getTask(bg.taskIds[0]!)?.status).toBe('succeeded'),{timeout:2000});
+        expect(call({action:'wait', taskIds:bg.taskIds}).results?.[0]?.evidence).toContain('verified');
+        expect(() => call({action:'share',itemId:'plan',revision:1,patch:{choice:'stale'}})).toThrow();
+        expect(call({action:'share',itemId:'plan'})).toMatchObject({revision:2,content:{choice:'B',keep:'kept'}});
+        order.push('continued');
+      } else {
+        expect(c.prompt).toContain('plan');
+        expect(c.prompt).not.toContain('kept');
+        const item = a.collaborate(id, {action:'share',itemId:'plan'});
+        expect(item.content?.choice).toBe('A');
+        a.collaborate(id,{action:'share',itemId:'plan',revision:item.revision,patch:{choice:'B'}});
+        expect(() => a.collaborate(id,{action:'review',agent:'pm',text:'edit',fix:true})).toThrow();
+        expect(() => a.collaborate(id,{action:'ask',agent:'named',text:'cycle'})).toThrow();
+      }
+    } catch (err) { failures.push(err); throw err; }
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'verified'});
+  });
+  const result = await a.cli('run','review plan','--project','p','--worker','named');
+  expect(failures).toEqual([]);
+  expect(result.code, result.err).toBe(0);
+  expect(order).toEqual(['p/named','p/assistant','continued']);
+  expect(a.org.store.listWaitGroups()).toHaveLength(0);
+  expect(a.org.store.getPrincipal('p/assistant')?.active).toBe(false);
+  expect(a.org.store.listInboxDeliveries({recipientAgentId:'chief',status:'queued'})).toMatchObject([{body:'progress note'}]);
+  await a.restart();
+  const tasks = a.org.store.listTasks();
+  expect(tasks[1]).toMatchObject({helper:{parent:tasks[0]!.taskId,background:true,action:'review'},readOnly:true,delivery:'auto'});
+});
+
+it('lets a Worker engage another Worker directly, wait later and request fixes in a narrower directory', async () => {
+  const a = await setup();
+  mkdirSync(join(a.repo,'ui'));
+  const calls: string[] = [], errors: unknown[] = [];
+  a.turns.mockImplementation(async c => {
+    const id = c.hostSessionId.split(':')[1]!;
+    calls.push(id);
+    try {
+      if (calls.length === 1) a.collaborate(id,{action:'delegate',agent:'named',text:'implement'});
+      else if (id === 'p/named' && calls.length === 2) {
+        a.collaborate(id,{action:'spawn',agent:'helper'});
+        const bg = a.collaborate(id,{action:'review',agent:'helper',scopeDir:'ui',fix:true,wait:false,text:'fix'});
+        expect(() => a.collaborate(id,{action:'wait',taskIds:[a.org.store.listTasks()[0]!.taskId]})).toThrow();
+        a.collaborate(id,{action:'wait',taskIds:bg.taskIds});
+      } else if (id === 'p/helper') {
+        expect(a.open.mock.calls.at(-1)![0].principal.fileScope.writableRoots).toEqual([realpathSync(join(a.repo,'ui'))]);
+        expect(() => a.collaborate(id,{action:'delegate',agent:'pm',text:'circular'})).toThrow();
+        a.collaborate(id,{action:'spawn',agent:'second'});
+        expect(() => a.collaborate(id,{action:'delegate',agent:'second',scopeDir:'.',text:'outside'})).toThrow();
+        expect(() => a.collaborate(id,{action:'spawn',agent:'p/../other'})).toThrow();
+      } else expect(c.prompt).toContain('completed-');
+    } catch (e) { errors.push(e); throw e; }
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'completed-'+id});
+  });
+  const result=await a.cli('run','implement and check','--project','p');
+  expect(errors).toEqual([]);
+  expect(result.code,result.err).toBe(0);
+  expect(calls).toEqual(['p/pm','p/named','p/helper','p/named','p/pm']);
+  expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
+  expect(a.org.store.listWorktreeRecords()).toHaveLength(0);
+});
+
+it('allows a trusted ordinary reviewer to test a clean snapshot without writing the original checkout', async () => {
+  const a = await setup(true);
+  const root = dirname(a.configFile);
+  const git=(...args:string[])=>execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim();
+  git('init','-b','main');
+  writeFileSync(join(root,'.gitignore'),'state.sqlite*\n/s\n*.sock\n/dist/\n');
+  writeFileSync(join(root,'package.json'),JSON.stringify({scripts:{
+    test:'node -e "require(\'fs\').mkdirSync(\'dist\'); console.log(123)"',
+    build:'node -e "process.exit(2)"',
+  }}));
+  git('add','.'); git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','-m','base');
+  const version=git('rev-parse','HEAD');
+  expect((await a.cli('trust','trusted','--checks')).code).toBe(0);
+  const errors:unknown[]=[];
+  const auth=new AgentTokenAuthority('review-checked-snapshot');
+  const router=new RoleScopedMcpRouter(a.org,auth);
+  const seen: string[]=[];
+  a.turns.mockImplementation(async c=>{
+    const id=c.hostSessionId.split(':')[1]!;
+    try{
+      seen.push(id);
+      if(seen.length===1) {
+        a.collaborate(id,{action:'spawn',agent:'expert'});
+        a.collaborate(id,{action:'review',agent:'expert',text:'check this version'});
+      } else if (id==='main/expert') {
+        expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
+        const token=auth.issue(a.org.store.getPrincipal(id)!);
+        expect(router.listToolsForToken(token).map(t=>t.name)).toContain('agora_check');
+        const check=(name:string)=>router.callTool(token,'agora_check',{name}) as Promise<unknown>;
+        await expect(check('test')).resolves.toMatchObject({ok:true,version,isolated:true});
+        await expect(check('test')).resolves.toMatchObject({ok:true,version,reused:true});
+        await expect(check('build')).resolves.toMatchObject({ok:false,version});
+        expect(existsSync(join(root,'dist'))).toBe(false);
+        writeFileSync(join(root,'local-change.txt'),'work in progress');
+        await expect(check('test')).rejects.toThrow('干净');
+      } else expect(c.prompt).toContain('build failed');
+    } catch(e) { errors.push(e); throw e; }
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'build failed'});
+  });
+  const result=await a.cli('run','inspect');
+  expect(errors).toEqual([]);
+  expect(result.code,result.err).toBe(0);
+  expect(seen).toEqual(['chief','main/expert','chief']);
+  expect(git('rev-parse','HEAD')).toBe(version);
+  expect(a.org.store.listWorktreeRecords()).toHaveLength(0);
+});
+
+it('preserves Git evidence and active task state without resending history during UI refresh', async () => {
+  const a = await setup(true);
+  const root = dirname(a.configFile);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  const commit = () => git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'test');
+  git('init', '-b', 'main');
+  writeFileSync(join(root, '.gitignore'), 'state.sqlite*\n/s\n*.sock\n');
+  git('add', '.gitignore');
+  commit();
+  const file = 'with space.txt';
+  const report = 'result '.repeat(800);
+  a.turns.mockImplementationOnce(async c => {
+    writeFileSync(join(root, file), 'v1');
+    git('add', file);
+    commit();
+    c.emit({ type: 'turn.completed', hostSessionId: c.hostSessionId, turnId: c.turnId, timestamp: Date.now(), finalText: report });
+  });
+  const result = await a.cli('run', 'write file');
+  expect(result.code, result.err).toBe(0);
+  expect(a.org.store.listArtifacts()[0]).toMatchObject({
+    verdict: 'delivered', kind: 'git_commit', versionRef: git('rev-parse', 'HEAD'), evidence: expect.stringContaining(file),
+  });
+  const client = new AgoraDaemonClient(a.socketPath);
+  try {
+    const full = await client.getSnapshot('test');
+    const { snapshot } = await client.attach({ workspaceId: 'test', view: 'tui', subscribe: false });
+    const refresh = await client.getSnapshot('test', 'tui');
+    expect(snapshot.recentTurnOutputs).toEqual(full.recentTurnOutputs);
+    expect(snapshot.recentTurnOutputs?.[0]?.text).toContain('result');
+    expect(refresh.tasks).toEqual(full.tasks);
+    expect(refresh.tasks[0]).toMatchObject({ fileCount: 1, deliveryState: 'delivered' });
+    expect(refresh).toMatchObject({ recentTurnOutputs: [], messages: [], artifacts: [], waves: [] });
+    expect(JSON.stringify(refresh).length).toBeLessThan(JSON.stringify(full).length / 2);
+  } finally { client.close(); }
 });

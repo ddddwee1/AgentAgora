@@ -21,7 +21,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   setup ["team requirements"] [--dry-run]   Ask Chief to configure this workspace
   setup --apply                 Apply the exact preview without a new model call
   chat "message"                Discuss with Chief
-  run "goal" [--project <id> [--worker <id>]] [--chief] [--review auto|required|none] [--read-only] [--create-workers <id1,id2,...>]
+  run "goal" [--project <id> [--worker <id>]] [--chief] [--review auto|required] [--read-only] [--create-workers <id1,id2,...>]
   consult <project> "review instructions" [--model <id> --effort <level>] [--item <council item>] [--worker <id>]
   run --wave <id>               Continue a wave
   model catalog [--refresh]     Discover models and reasoning levels on this machine

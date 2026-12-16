@@ -142,7 +142,7 @@ export const teamInstructions = [
   '根据 repositories 识别 Git 边界、pnpm 工作区、依赖和构建入口。默认每个独立仓库使用自己的 rootDir。单仓多模块共用该仓库 rootDir，用 focusPaths 列出相对仓库的职责目录或文件，例如 {rootDir: ".", focusPaths: ["packages/core"]}。不要按包缩小构建范围，除非用户明确要求隔离。职责范围用于分工，不限制同库配套修改。不要为 dist 或公共文件单设 PM。',
   'pm、worker（新成员默认配置）、workers 中每位成员都使用 {adapter, model?, effort?, fallbacks?}。GPT 对应 codex-app-server，Gemini 对应 agy-acp。用户没有指定具体型号时省略 model 和 effort。不要捏造型号，不可静默替换用户指定的引擎。',
   'workers 默认增量合并。显式删除用 removeWorkers 列出短名，完整替换用 replaceWorkers=true。把临时成员列入 workers 即可转为常驻。拆分或迁移需先预览重组。',
-  '简单项目可以没有 Worker。设置 pm: null 可让 Chief 直接调度本项目 Worker，省略 pm 则使用默认 PM。明确要求 Worker 时按指定人数配置。review 取 auto、required 或 none，默认 auto。双模型开发互审优先配置 collaboration.mode=peer，只在要求独立审核报告时用 cross-review。配置两位 Worker，author 和 reviewer 用项目内短名称，rotateRoles 控制下一项任务是否互换。不要臆造一个多余的 main 项目。',
+  '简单项目可以没有 Worker。设置 pm: null 可让 Chief 直接调度本项目 Worker，省略 pm 则使用默认 PM。明确要求 Worker 时按指定人数配置。默认直接交付，独立验收用 review: required。双模型开发互审优先配置 collaboration.mode=peer，只在要求独立审核报告时用 cross-review。配置两位 Worker，author 和 reviewer 用项目内短名称，rotateRoles 控制下一项任务是否互换。不要臆造一个多余的 main 项目。',
   '交叉审核示例（JSON 也是有效 YAML）：{"projects":{"web":{"rootDir":"frontend","name":"前端","pm":{"adapter":"agy-acp"},"workers":{"gpt":{"adapter":"codex-app-server"},"gemini":{"adapter":"agy-acp"}},"collaboration":{"mode":"peer","author":"gpt","reviewer":"gemini","rotateRoles":true}}}}',
 ].join('\n');
 
@@ -212,8 +212,7 @@ export class TeamConfiguration {
   }
 
   // Persist operator-driven topology changes as a single, isolated YAML projection.
-  // Strictly derive YAML model fields from existing YAML declarations or explicit topology patches;
-  // runtime `models.select` overrides (including legacy DB actor switches without `runtimeOverride`) NEVER leak back into YAML.
+  // Keep runtime model overrides out of YAML.
   projectChanged(id: string, options?: ProjectChangedOptions) {
     const { org } = this;
     const { store } = org;
@@ -513,7 +512,6 @@ export class TeamConfiguration {
           if (!p) continue;
           store.upsertPrincipal({ ...p, generation: p.generation + 1 }, false);
           store.clearSessionCheckpoint(store.workspaceId + ':' + agentId);
-          store.setSetting('inbox:' + agentId, undefined);
           store.onAfterCommit(() => { void org.closeMember(agentId).catch(() => {}); });
           store.appendEvent('org.worker_updated', { agentId, active: false });
         }

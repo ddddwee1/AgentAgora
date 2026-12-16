@@ -908,8 +908,8 @@ describe('CodexAppServerAdapter contract tests', () => {
 
 describe('Codex delivery permissions', () => {
   it.each([
-    ['yolo', true, ['agora_commit', 'agora_handoff']],
-    ['plan', true, ['agora_handoff']],
+    ['yolo', true, ['agora_check', 'agora_collaborate', 'agora_commit', 'agora_context', 'agora_handoff']],
+    ['plan', true, ['agora_check', 'agora_collaborate', 'agora_context', 'agora_handoff']],
     ['ask', true, []],
     ['yolo', false, []],
   ] as const)('maps %s on the trusted bridge (%s) without broadening other servers', async (permissionMode, autoApproveDelivery, expected) => {

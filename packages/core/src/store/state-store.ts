@@ -1,4 +1,4 @@
-import type { PoolStatusSnapshot, Task, WorkspaceSnapshot, TurnFinalOutputSummary } from '@agora/protocol';
+import type { Artifact, PoolStatusSnapshot, Task, WorkspaceSnapshot, TurnFinalOutputSummary } from '@agora/protocol';
 import { nativeAllowOptions } from '@agora/protocol';
 import { SqlStore } from './sql-store.js';
 import { IdentityStore } from './identity.js';
@@ -22,10 +22,11 @@ export interface WorkspaceStateStore extends
 
 export class WorkspaceStateStore extends SqlStore {
   /** Captures a consistent point-in-time snapshot (`snapshotSeq = N`) for `agora attach` catch-up. */
-  buildSnapshot(scheduler: PoolStatusSnapshot, residentAgentIds: readonly string[] = []): WorkspaceSnapshot {
+  buildSnapshot(scheduler: PoolStatusSnapshot, residentAgentIds: readonly string[] = [],
+    view?: 'tui' | 'refresh'): WorkspaceSnapshot {
     return this.readSnapshot(() => {
       const snapshotSeq = this.getLatestWorkspaceSeq();
-      const outputRows = this.db.prepare(
+      const outputRows = view === 'refresh' ? [] : this.db.prepare(
         "SELECT workspace_seq, event_type, payload_json, created_at FROM events " +
         "WHERE workspace_id = ? AND workspace_seq <= ? AND event_type IN ('turn.message_final', 'turn.terminal') " +
         "ORDER BY workspace_seq DESC LIMIT 400").all(this.workspaceId, snapshotSeq);
@@ -49,8 +50,12 @@ export class WorkspaceStateStore extends SqlStore {
         .sort((a, b) => a.workspaceSeq - b.workspaceSeq)
         .slice(-200);
 
-      const artifacts = this.listArtifacts();
+      const artifacts = view ? [] : this.listArtifacts();
       const verdicts = new Map(artifacts.map(a => [a.taskId, a.verdict]));
+      if (view) {
+        for (const row of this.db.prepare('SELECT task_id, verdict FROM artifacts WHERE workspace_id = ? ORDER BY created_at, rowid')
+          .iterate(this.workspaceId)) verdicts.set(String(row.task_id), row.verdict as Artifact['verdict']);
+      }
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
         WHERE workspace_id = ? AND (key GLOB 'autoTree:*' OR key GLOB 'reviewHold:*' OR key GLOB 'usage:*'
           OR key GLOB 'files:*' OR key GLOB 'startupError:*' OR key GLOB 'checkResult:*' OR key = 'local.trust')`).all(this.workspaceId)
@@ -63,8 +68,8 @@ export class WorkspaceStateStore extends SqlStore {
         trust: (meta.get('local.trust') ?? 'strict') as WorkspaceSnapshot['trust'],
         capturedAt: this.clock.now(),
         scheduler,
-        waves: this.listWaves().map(({ activeIntervalStartedAt: _a, cancelledByUser: _c, ...w }) => w),
-        tasks: this.listTasks().map(({ prePauseStatus: _p, pausedAt: _pa, targetDir: _td, ...task }): Task => {
+        waves: view ? [] : this.listWaves().map(({ activeIntervalStartedAt: _a, cancelledByUser: _c, ...w }) => w),
+        tasks: this.listTasks().map(({ prePauseStatus: _p, pausedAt: _pa, targetDir: _td, delivery: _d, helper: _h, ...task }): Task => {
           task.progress = meta.get('usage:task:' + task.taskId) as Task['progress'];
           task.deliveryState = verdicts.get(task.taskId);
           if (task.status === 'failed') task.startupError = meta.get('startupError:' + task.taskId) as Task['startupError'];
@@ -77,19 +82,19 @@ export class WorkspaceStateStore extends SqlStore {
           return { ...task, worktree: { id: data.id, issue: data.issue,
             phase: data.approved ? 'approved' : data.verify ? 'verifying' : data.prepared ? 'writing' : 'preparing' } };
         }),
-        waitGroups: this.listWaitGroups(),
-        dependencies: this.listDependencies().map(({ targetTaskId: _tt, summary: _s, ...d }) => d),
-        externalDependencies: this.listExternalDependencies(),
+        waitGroups: view ? [] : this.listWaitGroups(),
+        dependencies: view ? [] : this.listDependencies().map(({ targetTaskId: _tt, summary: _s, ...d }) => d),
+        externalDependencies: view ? [] : this.listExternalDependencies(),
         artifacts,
-        approvals: this.listApprovals().map(({ hostSessionId: _h, options, ...a }) =>
+        approvals: this.listApprovals(view ? { decisionState: 'pending' } : undefined).map(({ hostSessionId: _h, options, ...a }) =>
           ({ ...a, allowOptions: nativeAllowOptions(options) })),
-        userInputs: this.listUserInputs(),
-        executionIntents: this.listExecutionIntents(),
-        contracts: this.listContracts(),
-        messages: this.listChannelMessages(undefined, 500),
+        userInputs: this.listUserInputs(view ? { status: 'pending' } : undefined),
+        executionIntents: view ? [] : this.listExecutionIntents(),
+        contracts: view ? [] : this.listContracts(),
+        messages: view ? [] : this.listChannelMessages(undefined, 500),
         recentTurnOutputs,
         principals: this.listPrincipals(),
-        projects: this.listProjects(),
+        projects: view ? [] : this.listProjects(),
         residentAgentIds: [...residentAgentIds],
       };
     });

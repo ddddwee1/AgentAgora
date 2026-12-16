@@ -55,7 +55,7 @@ interface Rows {
 type Filter = Record<string, string | number | null>;
 const flags = new Set([
   'required', 'cancelledByUser', 'active', 'originTurnEnded', 'checksPassed', 'isBlocking', 'consumed',
-  'postMergeChecksPassed', 'processStopped',
+  'postMergeChecksPassed', 'processStopped', 'readOnly',
 ]);
 
 export function decode<K extends keyof Rows>(table: K, row: Record<string, unknown>): Rows[K] {
@@ -78,6 +78,11 @@ export function decode<K extends keyof Rows>(table: K, row: Record<string, unkno
   }
   if (table === 'kb_promotions') Object.assign(fields, { assetId: fields.entryId, assetType: 'knowledge' });
   if (table === 'kb_promotions' || table === 'tool_promotions') fields.targetScope ??= 'global';
+  if (table === 'tasks') {
+    if (!fields.readOnly) delete fields.readOnly;
+    if (!fields.delivery) delete fields.delivery;
+    if (!fields.helper) delete fields.helper;
+  }
   if (table === 'artifacts' && !fields.evidence) delete fields.evidence;
   if (table === 'task_contract_adoptions') delete fields.workspaceId;
   if (table === 'resume_intents') {
@@ -139,25 +144,13 @@ export abstract class SqlStore {
     }
     this.db = new DatabaseSync(options.dbPath);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+    if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='tasks'").get() &&
+        !this.db.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='read_only'").get()) {
+      this.db.close();
+      throw new Error('工作区数据格式不匹配。请使用空工作区启动 v0.8。');
+    }
     this.db.exec(ddl);
-    // Released workspace databases predate the identity and topology fields.
-    this.transaction(() => {
-      for (const table of ['projects', 'principals', 'tasks', 'worktree_operation_intents'] as const) {
-        const present = new Set(this.db.prepare('PRAGMA table_info(' + table + ')').all().map(row => row.name));
-        for (const column of schema[table].columns) {
-          if (!present.has(column.name)) this.db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + column.name + ' ' + column.type);
-        }
-      }
-      this.db.exec(indexes);
-      if (!this.getSetting('org.epochs')) {
-        const config = this.getSetting<{ projects?: Record<string, { focusPaths?: string[] }> }>('config');
-        for (const [id, spec] of Object.entries(config?.projects ?? {})) {
-          this.db.prepare('UPDATE projects SET focus_paths_json=? WHERE workspace_id=? AND project_id=?')
-            .run(JSON.stringify(spec.focusPaths ?? []), this.workspaceId, id);
-        }
-        this.setSetting('org.epochs', true);
-      }
-    });
+    this.db.exec(indexes);
     this.daemonEpoch = this.bumpDaemonEpoch();
   }
 
@@ -192,21 +185,13 @@ export abstract class SqlStore {
       clauses.push(column.name + ' IS ?');
       args.push(value);
     }
-    const columns = table === 'tasks'
-      ? `*, (SELECT s.value FROM workspace_settings s WHERE s.workspace_id = tasks.workspace_id
-          AND s.key = 'readOnly.task:' || tasks.task_id) AS task_read_only`
-      : '*';
-    let sql = `SELECT ${columns} FROM ${table} WHERE ${clauses.join(' AND ')}`;
+    let sql = `SELECT * FROM ${table} WHERE ${clauses.join(' AND ')}`;
     if (order) sql += ' ORDER BY ' + order;
     if (limit !== undefined) {
       sql += ' LIMIT ?';
       args.push(limit);
     }
-    return this.db.prepare(sql).all(...args).map(row => {
-      const result = decode(table, row);
-      if (row.task_read_only === 'true') Object.assign(result, { readOnly: true });
-      return result;
-    });
+    return this.db.prepare(sql).all(...args).map(row => decode(table, row));
   }
 
   protected filtered<K extends keyof Rows>(table: K, input: Partial<Filter> | undefined, keys: string[], order = 'created_at, rowid') {
@@ -265,7 +250,7 @@ export abstract class SqlStore {
   }
 
   /** Pure snapshots share a surrounding transaction without reserving the WAL writer. */
-  protected readSnapshot<T>(fn: () => T): T {
+  readSnapshot<T>(fn: () => T): T {
     return this.txDepth ? fn() : this.withTransaction(fn, 'BEGIN DEFERRED');
   }
 

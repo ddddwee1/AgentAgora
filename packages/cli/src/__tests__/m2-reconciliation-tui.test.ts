@@ -59,18 +59,17 @@ function makeEvent(seq: number, eventType: string, payload: Record<string, unkno
   };
 }
 
-describe('M2 TUI reconciliation.completed refresh & legacy reconciliation.resolved compatibility', () => {
-  it('classifies reconciliation.completed, legacy reconciliation.resolved, and reconciliation.required for status refresh', () => {
+describe('M2 TUI reconciliation.completed refresh', () => {
+  it('classifies reconciliation.completed and reconciliation.required for status refresh', () => {
     expect(classifyTuiEventRefresh('reconciliation.required')).toBe('status');
     expect(classifyTuiEventRefresh('reconciliation.completed')).toBe('status');
-    expect(classifyTuiEventRefresh('reconciliation.resolved')).toBe('status');
     expect(classifyTuiEventRefresh('reconciliation.evidence_updated')).toBe('status');
     expect(classifyTuiEventRefresh('worktree.operation_unknown')).toBe('snapshot');
     expect(classifyTuiEventRefresh('worktree.operation_reconciled')).toBe('snapshot');
     expect(classifyTuiEventRefresh('channel.message')).toBe('none');
   });
 
-  it('updates TuiStreamStore needsReconciliation counter and emits priority refresh on both reconciliation.completed and reconciliation.resolved', () => {
+  it('updates TuiStreamStore needsReconciliation counter and emits priority refresh on reconciliation.completed', () => {
     const store = new TuiStreamStore(makeSnapshot(0));
     let renders = 0;
     const unsub = store.subscribe(() => {
@@ -87,8 +86,7 @@ describe('M2 TUI reconciliation.completed refresh & legacy reconciliation.resolv
       expect(store.getViewState().scheduler.needsReconciliation).toBe(1);
       expect(renders).toBe(3);
 
-      // Legacy `reconciliation.resolved` remains backward-compatible
-      store.ingestPersistentEvent(makeEvent(14, 'reconciliation.resolved', { intentId: 'ei-2' }));
+      store.ingestPersistentEvent(makeEvent(14, 'reconciliation.completed', { intentId: 'ei-2' }));
       expect(store.getViewState().scheduler.needsReconciliation).toBe(0);
       expect(renders).toBe(4);
 

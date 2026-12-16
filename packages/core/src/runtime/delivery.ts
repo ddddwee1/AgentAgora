@@ -2,13 +2,13 @@ import { createHash } from 'node:crypto';
 import type { Artifact, ReviewMode } from '@agora/protocol';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { getMergeReacceptanceObligations } from '../worktree/reacceptance.js';
-import { probeGit } from '../worktree/git.js';
+import { gitRead, observeCheckout } from '../worktree/git.js';
 import type { ActiveTaskExecution } from './sessions.js';
 
 // Low-level tasks and collaboration presets keep their explicit acceptance contract.
 // Only user/workspace tasks carrying a delivery policy can finish on a normal reply.
 export function deliveryMode(store: WorkspaceStateStore, task: StoredTask): ReviewMode | 'fixed' {
-  const mode = store.getSetting<ReviewMode>('delivery:' + task.taskId);
+  const mode = task.delivery;
   if (!mode || store.getSetting('autoTree:' + task.taskId) || store.getSetting('compare:' + task.taskId) ||
       store.getSetting('formalReview:' + task.taskId) || getMergeReacceptanceObligations(store, task.taskId).length ||
       store.listWorktreeRecords({taskId: task.taskId}).some(w => w.status !== 'removed')) return 'fixed';
@@ -19,27 +19,35 @@ export function usableResult(artifact: Artifact) {
   return artifact.verdict === 'accepted' || artifact.verdict === 'delivered';
 }
 
-/** Called inside successful turn settlement, while the execution still owns its directory. */
+export async function observeDelivery(dir: string, exec: ActiveTaskExecution) {
+  const state = await observeCheckout(dir, exec.abortController.signal);
+  if (!state) return null;
+  const {head, paths} = state;
+  const details = [...paths].filter(path => !exec.initialChanges?.has(path));
+  if (!head || !exec.baseCommit || head === exec.baseCommit) return {head, paths, details, committed:false};
+  try {
+    const diff = await gitRead(dir, ['diff', '--relative', '--name-only', '-z', exec.baseCommit, head, '--', '.'], exec.abortController.signal);
+    const latest = await observeCheckout(dir, exec.abortController.signal);
+    if (!latest || latest.head !== head || latest.paths.size !== paths.size ||
+        [...paths].some(p => !latest.paths.has(p))) return null;
+    return {head, paths, details:[...new Set([...diff.split('\0').filter(Boolean), ...details])], committed:true};
+  } catch { return null; }
+}
+
+// No file access or child processes during transactional delivery.
+
 export function collectDelivery(store: WorkspaceStateStore, task: StoredTask, exec: ActiveTaskExecution,
-  answer: string | undefined, dirtyPaths: (dir: string) => Set<string> | null) {
+  answer: string | undefined, observation: Awaited<ReturnType<typeof observeDelivery>>) {
   const mode = deliveryMode(store, task);
   if (mode === 'fixed' || task.status !== 'running' ||
       store.listWaitGroups({taskId: task.taskId}).some(g => g.taskRevision === task.revision && g.status === 'collecting') ||
       store.listUserInputs({taskId: task.taskId, status: 'pending'}).some(u => u.isBlocking)) return;
   const all = store.listArtifacts(task.taskId);
   let candidate = all.filter(a => a.attemptId === exec.attemptId).at(-1);
-  const submitted = !!candidate;
   if (!candidate) {
     const text = answer?.trim();
     if (!text) return;
-    const dir = exec.targetDir;
-    const head = dir ? probeGit(dir, ['rev-parse', '--verify', 'HEAD']) : null;
-    const paths = dir ? dirtyPaths(dir) : null;
-    const changed = paths ? [...paths].filter(path => !exec.initialChanges?.has(path)) : [];
-    const committed = !!head && !!exec.baseCommit && head !== exec.baseCommit;
-    const files = committed && dir
-      ? (probeGit(dir, ['diff', '--name-only', '-z', exec.baseCommit!, head!, '--', '.']) ?? '').split('\0').filter(Boolean) : [];
-    const details = [...new Set([...files, ...changed])];
+    const {head, paths, details, committed} = observation ?? {head: undefined, paths: null, details: [], committed:false};
     if (paths) store.setSetting('files:' + task.taskId, details.length);
     const checks = exec.checks && [...exec.checks].map(([name, { ok }]) => name + (ok ? ' ✓' : ' ✗')).join(' · ');
     const note = (checks ? '\n检查记录 ' + checks : '') + (details.length ? '\n文件变更（本轮可识别） ' + details.slice(0, 20).join('、').slice(0, 1000) : '');
@@ -57,9 +65,7 @@ export function collectDelivery(store: WorkspaceStateStore, task: StoredTask, ex
     return 'failed';
   }
   if (candidate.verdict !== 'pending' || mode === 'required' || candidate.checksPassed === false ||
-      candidate.kind === 'contract' || all.some(a => a.verdict === 'rejected') ||
-      (submitted && mode === 'auto' && !store.getSetting('consult:' + task.taskId) &&
-       task.acceptor !== task.assignee)) return;
+      candidate.kind === 'contract' || all.some(a => a.verdict === 'rejected')) return;
   store.markArtifactDelivered(candidate.artifactId);
   store.updateTask(task.taskId, { status: 'succeeded' });
   return 'delivered';

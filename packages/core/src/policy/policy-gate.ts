@@ -70,23 +70,10 @@ export class PolicyGate {
     return reviewer.agentId;
   }
 
-  /** Filters roster visibility per Rev 2.3 §7.3. */
   filterVisibleRoster(caller: AgentPrincipal): AgentPrincipal[] {
-    const verified = this.assertPrincipalActive(caller);
-    const all = this.store.listPrincipals().filter((p) => p.active);
-
-    if (verified.role === 'chief') {
-      // Chief sees Chief + all PMs (does NOT bypass PM to directly talk to Workers)
-      return all.filter((p) => p.role === 'chief' || p.role === 'pm');
-    }
-    if (verified.role === 'pm') {
-      // PM sees Chief + all PMs + own project's Workers ONLY
-      return all.filter(
-        (p) => p.role === 'chief' || p.role === 'pm' || (p.role === 'worker' && p.projectId === verified.projectId),
-      );
-    }
-    // Worker sees ONLY own project's PM + own project's Workers
-    return all.filter((p) => p.projectId === verified.projectId && (p.role === 'pm' || p.role === 'worker'));
+    const { role, projectId } = this.assertPrincipalActive(caller);
+    return this.store.listPrincipals().filter(p => p.active &&
+      (role === 'chief' || p.role === 'chief' || p.projectId === projectId || (role === 'pm' && p.role === 'pm')));
   }
 
   /** Enforces channel read permissions per Rev 2.3 §3.3 & §7.3. */
@@ -173,51 +160,16 @@ export class PolicyGate {
   assertCanSendMessage(caller: AgentPrincipal, scopeId: string, recipientAgentId?: string): void {
     if (parsePmDmProjects(scopeId)?.some(id => this.store.getProject(id)?.status === 'archived'))
       deny('归档项目的私聊仅供查阅');
-    const verified = this.assertPrincipalActive(caller);
+    const sender = this.assertPrincipalActive(caller);
+    const recipient = recipientAgentId ? this.store.getPrincipal(recipientAgentId) ?? undefined : undefined;
+    if (recipientAgentId && !recipient?.active) deny('Unknown or inactive recipient ' + recipientAgentId);
+    if (scopeId.startsWith('pm-dm:')) return this.assertValidPmDmSend(scopeId, sender, recipient);
 
-    if (scopeId.startsWith('pm-dm:')) {
-      const recipient = recipientAgentId ? this.store.getPrincipal(recipientAgentId) ?? undefined : undefined;
-      if (recipientAgentId && (!recipient || !recipient.active)) {
-        deny(`Unknown or inactive recipient "${recipientAgentId}"`);
-      }
-      this.assertValidPmDmSend(scopeId, verified, recipient);
-      return;
-    }
-
-    if (verified.role === 'chief') {
-      if (scopeId !== 'root' && scopeId !== 'council')
-        deny(`Chief "${verified.agentId}" cannot send into "${scopeId}"`);
-      if (recipientAgentId) {
-        const target = this.store.getPrincipal(recipientAgentId);
-        if (!target || target.role === 'worker')
-          deny(`Chief "${verified.agentId}" is forbidden from directly messaging Worker "${recipientAgentId}"`);
-      }
-      return;
-    }
-
-    if (verified.role === 'pm') {
-      const allowedScope =
-        scopeId === 'council' ||
-        scopeId === `project:${verified.projectId}`;
-      if (!allowedScope) deny(`PM "${verified.agentId}" cannot send into "${scopeId}"`);
-      if (recipientAgentId) {
-        const target = this.store.getPrincipal(recipientAgentId);
-        if (!target || !target.active) deny(`Unknown or inactive recipient "${recipientAgentId}"`);
-        if (target.role === 'worker' && target.projectId !== verified.projectId)
-          deny(`PM "${verified.agentId}" (project=${verified.projectId}) cannot message Worker "${recipientAgentId}" in project "${target.projectId}"`);
-      }
-      return;
-    }
-
-    // Worker
-    if (scopeId !== `project:${verified.projectId}`)
-      deny(`Worker "${verified.agentId}" can only send in "project:${verified.projectId}", not "${scopeId}"`);
-    if (recipientAgentId) {
-      const target = this.store.getPrincipal(recipientAgentId);
-      if (!target || !target.active) deny(`Unknown or inactive recipient "${recipientAgentId}"`);
-      if (target.role === 'chief' || target.projectId !== verified.projectId)
-        deny(`Worker "${verified.agentId}" (project=${verified.projectId}) is forbidden from messaging "${recipientAgentId}" (role=${target.role}, project=${target.projectId})`);
-    }
+    // Direct notes never grant the sender access to the recipient's channel history.
+    if (recipient?.role === 'chief' && scopeId === 'root') return;
+    if (sender.role === 'chief' && recipient?.projectId && scopeId === 'project:' + recipient.projectId) return;
+    this.assertCanReadChannel(sender, scopeId);
+    if (recipient) this.assertCanReadChannel(recipient, scopeId);
   }
 
   /** Enforces board read/write permissions per Rev 2.3 §7.3. */

@@ -21,7 +21,7 @@ import { ToolService } from './commons/tool-service.js';
 import { AgoraCoreError, AlreadyDecidedError, EntityNotFoundError, PolicyForbiddenError, StaleGenerationError } from './errors.js';
 import { DirectoryWriteLockManager } from './locks/directory-write-lock.js';
 import { canWriteTask, writeRoot } from './runtime/trust.js';
-import { runCheck } from './runtime/checks.js';
+import { canCheckCopy, runCheck } from './runtime/checks.js';
 import { requireModel, requestedModel } from './org/staffing.js';
 import { OrgEvolutionService } from './org/evolution.js';
 import { readConfig, fingerprint } from './org/config-file.js';
@@ -37,7 +37,7 @@ import {
   recordPlanGateDecision,
   verifyPlanGateApproval,
 } from './presets/plan-approval-gate.js';
-import { ReconciliationManager, isReconciliationCompletedEvent } from './reconcile/reconciliation-manager.js';
+import { ReconciliationManager, RECONCILIATION_COMPLETED_EVENT } from './reconcile/reconciliation-manager.js';
 import { ThreePoolScheduler } from './scheduler/three-pool-scheduler.js';
 import { WaveBudgetTracker } from './scheduler/wave-budget.js';
 import { type InboxDeliveryRecord, type InboxDeliveryStatus, type StoredTask, WorkspaceStateStore } from './store/state-store.js';
@@ -147,7 +147,7 @@ export class AgoraOrchestrator {
         }
         if (
           ['worktree.removed', 'worktree.abandoned', 'worktree.merged', 'worktree.operation_reconciled'].includes(ev.eventType) ||
-          isReconciliationCompletedEvent(ev.eventType)
+          ev.eventType === RECONCILIATION_COMPLETED_EVENT
         ) {
           queueMicrotask(() => { if (!this.shuttingDown) this.retireTemporary(); });
         }
@@ -322,13 +322,13 @@ export class AgoraOrchestrator {
     this.sessions.defaultMcpServersFactory = factory;
   }
 
-  buildWorkspaceSnapshot(): WorkspaceSnapshot {
+  buildWorkspaceSnapshot(view?: 'tui' | 'refresh'): WorkspaceSnapshot {
     const residentAgentIds = this.scheduler
       .listResidentSessions()
       .filter((s) => !s.workspaceId || s.workspaceId === this.workspaceId)
       .map((s) => s.agentId);
     const scheduler = this.scheduler.getStatusSnapshot(this.store);
-    return { ...this.store.buildSnapshot(scheduler, residentAgentIds), activeReorg: this.evolution.summary(), models: this.models.list(), profiles: this.models.profiles() };
+    return { ...this.store.buildSnapshot(scheduler, residentAgentIds, view), activeReorg: this.evolution.summary(), models: this.models.list(), profiles: this.models.profiles() };
   }
 
   /** Hibernates idle Worker sessions past `idleHibernateSec` (or custom threshold); woken transparently on next turn/resume. */
@@ -545,7 +545,6 @@ export class AgoraOrchestrator {
       store.transaction(() => {
         store.upsertPrincipal({ ...member, generation: member.generation + 1 }, false);
         store.clearSessionCheckpoint(this.workspaceId + ':' + member.agentId);
-        store.setSetting('inbox:' + member.agentId, undefined);
         store.appendEvent('org.worker_auto_retired', { agentId: member.agentId, ownerWaveId: owner });
         store.onAfterCommit(() => { void this.closeMember(member.agentId).catch(() => {}); });
       });
@@ -577,7 +576,7 @@ export class AgoraOrchestrator {
       store.listPrincipals().filter(p => p.projectId === 'main').length === 1 &&
       !this.isAgentBusy('main/pm') && !this.agentBindings.get('main/pm')?.userSelected &&
       !store.listTasks({ projectId: 'main' }).length && !store.getSessionCheckpoint(this.workspaceId + ':main/pm') &&
-      !store.listChannelMessages('project:main', 1).length && !store.getSetting('inbox:main/pm') &&
+      !store.listChannelMessages('project:main', 1).length &&
       !store.listInboxDeliveries({ recipientAgentId: 'main/pm' }).length;
   }
 
@@ -707,14 +706,7 @@ export class AgoraOrchestrator {
       }
 
       if (effectiveCaller) {
-        effectiveCaller = this.policyGate.assertPrincipalActive(effectiveCaller);
-        const current = effectiveCaller.role === 'chief' && params.toAgentId
-          ? this.getActiveExecutionContextForAgent(effectiveCaller.agentId) : null;
-        const target = current && params.toAgentId && this.store.getPrincipal(params.toAgentId);
-        const projectNote = target && target.role === 'worker' &&
-          target.projectId === this.store.getTask(current!.taskId)?.projectId &&
-          params.scopeId === 'project:' + target.projectId;
-        if (!projectNote) this.policyGate.assertCanSendMessage(effectiveCaller, params.scopeId, params.toAgentId);
+        this.policyGate.assertCanSendMessage(effectiveCaller, params.scopeId, params.toAgentId);
       }
 
       const explicitOriginWave =
@@ -754,7 +746,9 @@ export class AgoraOrchestrator {
       if (params.scopeId.startsWith('pm-dm:')) {
         this.policyGate.assertValidPmDmSend(params.scopeId, effectiveCaller, recipient);
       }
-      this.policyGate.assertCanReadChannel(recipient, params.scopeId);
+      if (effectiveCaller && recipient.ownerWaveId && this.memberWave(effectiveCaller.agentId) !== recipient.ownerWaveId)
+        deny('临时成员只接收所属目标的协作请求');
+      if (!effectiveCaller) this.policyGate.assertCanReadChannel(recipient, params.scopeId);
       const message = this.store.appendChannelMessage({
         scopeId: params.scopeId,
         fromActor: params.fromActor,
@@ -1070,25 +1064,6 @@ export class AgoraOrchestrator {
     const allowed = scopes.filter((scope) => this.canPrincipalReceiveScope(principal, scope));
     if (!allowed.length) return [];
     return this.store.transaction(() => {
-      // Seamlessly migrate any legacy `inbox:<agentId>` entries (e.g. reorg onboarding briefs)
-      // into durable `inbox_deliveries` so they participate in lease/confirm/rollback semantics.
-      const legacyKey = 'inbox:' + principal.agentId;
-      const legacy = this.store.getSetting<string[]>(legacyKey);
-      if (legacy?.length) {
-        const defaultScope = principal.projectId ? 'project:' + principal.projectId : 'root';
-        if (principal.allowedScopes.includes(defaultScope)) {
-          for (const [idx, body] of legacy.entries()) {
-            this.store.enqueueInboxDelivery({
-              messageId: `legacy-${turnId}-${idx}-${randomUUID().slice(0, 6)}`,
-              recipientAgentId: principal.agentId,
-              generation: principal.generation,
-              scope: defaultScope,
-              body,
-            });
-          }
-          this.store.setSetting(legacyKey, undefined);
-        }
-      }
       let waveProjectIds: Set<string> | undefined;
       if (waveId !== undefined && allowed.some((s) => s.startsWith('pm-dm:'))) {
         const waveTasks = this.store.listTasks({ waveId });
@@ -1118,16 +1093,19 @@ export class AgoraOrchestrator {
   async verifyCurrentTask(principal: AgentPrincipal, name: string, fresh = false) {
     const caller = this.policyGate.assertPrincipalActive(principal);
     const exec = [...this.sessions.activeTaskExecutions.values()].find(e => e.agentId === caller.agentId && e.turnDispatched);
-    if (!exec?.targetDir || exec.settling || exec.check || exec.abortController.signal.aborted ||
-        exec.principalGeneration !== caller.generation || this.lockManager.inspect(exec.targetDir)?.attemptId !== exec.attemptId)
-      throw new PolicyForbiddenError('检查需要当前任务的独占写入权');
+    if (!exec || exec.settling || exec.check || exec.abortController.signal.aborted || exec.principalGeneration !== caller.generation)
+      throw new PolicyForbiddenError('检查需要当前任务的执行权');
     const task = required(this.store.getTask(exec.taskId), 'Task', exec.taskId);
-    if (this.isReadOnlyTask(task) || task.status !== 'running' || !canWriteTask(this.store, task, caller, exec.targetDir))
+    const copy = canCheckCopy(this.store, task) === true;
+    const cwd = copy ? this.store.getSetting<string>('root') : exec.targetDir;
+    if (!cwd || task.status !== 'running' || (copy ? !caller.fileScope.writableRoots.includes(cwd) :
+        this.isReadOnlyTask(task) || this.lockManager.inspect(cwd)?.attemptId !== exec.attemptId ||
+        !canWriteTask(this.store, task, caller, cwd)))
       throw new PolicyForbiddenError('当前任务不可运行本机检查');
-    exec.check = runCheck(this.store, exec.targetDir, task.waveId, name, exec.abortController.signal, fresh);
+    exec.check = runCheck(this.store, cwd, task.waveId, name, exec.abortController.signal, fresh, copy);
     try {
       const result = await exec.check;
-      (exec.checks ??= new Map()).set(name, { ok: result.ok, version: result.version });
+      if (!copy) (exec.checks ??= new Map()).set(name, { ok: result.ok, version: result.version });
       this.store.setSetting('checkResult:' + task.taskId, { name, ok: result.ok, reused: !!result.reused });
       this.store.appendEvent('task.checked', { taskId: task.taskId, attemptId: exec.attemptId,
         waveId: task.waveId, name, passed: result.ok, cached: !!result.reused, version: result.version });
@@ -1224,6 +1202,7 @@ export class AgoraOrchestrator {
   attach(
     fromSeq?: number,
     liveSubscriber?: OrchestratorSubscriber,
+    view?: 'tui',
   ): {
     readonly snapshot: WorkspaceSnapshot;
     readonly missedEvents: PersistentWorkspaceEvent[];
@@ -1231,27 +1210,28 @@ export class AgoraOrchestrator {
   } {
     const bufferedLive: PersistentWorkspaceEvent[] = [];
     let buffering = Boolean(liveSubscriber);
-    const seenSeq = new Set<number>();
+    const ahead = new Set<number>();
     let floorSeq = 0;
+    const forward = (ev: PersistentWorkspaceEvent) => {
+      if (ev.workspaceSeq <= floorSeq || ahead.has(ev.workspaceSeq)) return;
+      ahead.add(ev.workspaceSeq);
+      while (ahead.delete(floorSeq + 1)) ++floorSeq;
+      liveSubscriber?.onPersistentEvent?.(ev);
+    };
 
     let unsubscribe = () => {};
     if (liveSubscriber) {
       unsubscribe = this.subscribe({
         onPersistentEvent: (ev) => {
-          if (buffering) {
-            bufferedLive.push(ev);
-            return;
-          }
-          if (ev.workspaceSeq <= floorSeq || seenSeq.has(ev.workspaceSeq)) return;
-          seenSeq.add(ev.workspaceSeq);
-          liveSubscriber.onPersistentEvent?.(ev);
+          if (buffering) bufferedLive.push(ev);
+          else forward(ev);
         },
         ...(liveSubscriber.onTransientDelta ? { onTransientDelta: liveSubscriber.onTransientDelta } : {}),
       });
     }
 
-    const { snapshot, missedEvents } = this.store.transaction(() => {
-      const snap = this.buildWorkspaceSnapshot();
+    const { snapshot, missedEvents } = this.store.readSnapshot(() => {
+      const snap = this.buildWorkspaceSnapshot(view);
       const replayFrom = fromSeq !== undefined ? Math.min(fromSeq, snap.snapshotSeq) : snap.snapshotSeq;
       const replayed =
         fromSeq !== undefined && replayFrom < snap.snapshotSeq
@@ -1261,14 +1241,9 @@ export class AgoraOrchestrator {
     });
 
     if (liveSubscriber) {
-      for (const ev of missedEvents) seenSeq.add(ev.workspaceSeq);
-      floorSeq = Math.max(snapshot.snapshotSeq, missedEvents.at(-1)?.workspaceSeq ?? 0);
+      floorSeq = snapshot.snapshotSeq;
       buffering = false;
-      for (const ev of bufferedLive) {
-        if (ev.workspaceSeq <= floorSeq || seenSeq.has(ev.workspaceSeq)) continue;
-        seenSeq.add(ev.workspaceSeq);
-        liveSubscriber.onPersistentEvent?.(ev);
-      }
+      bufferedLive.forEach(forward);
     }
 
     return { snapshot, missedEvents, unsubscribe };

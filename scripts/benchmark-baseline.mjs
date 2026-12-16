@@ -26,7 +26,7 @@ export const DATASET_SPEC = Object.freeze({
   waves: 10,
   tasksPerWave: 25,
   totalTasks: 250,
-  readOnlyTaskModulo: 2, // 125 readOnly tasks -> 125 readOnly.task:* KV rows
+  readOnlyTaskModulo: 2,
   autoTreeTasks: 60, // 60 autoTree:* KV rows
   waitGroups: 50,
   dependenciesPerWaitGroup: 2,

@@ -399,7 +399,7 @@ describe('resume recovery', () => {
         const eiNoRi = env.orch.store.listExecutionIntents({ taskId: parent.taskId, status: 'needs_reconciliation' })[0]!;
         expect(getExecutionIntentMetadata(env.orch.store, eiNoRi.intentId)).toMatchObject({
           externallyDispatched: false,
-          resumeIntentId: null,
+          resumeIntentIds: [],
         });
 
         // Reconciling eiNoRi with `retry-clean` MUST NOT touch already-consumed ri1!
@@ -447,7 +447,7 @@ describe('resume recovery', () => {
         const eiRi3 = env.orch.store.listExecutionIntents({ taskId: parent.taskId, status: 'needs_reconciliation' })[0]!;
         expect(getExecutionIntentMetadata(env.orch.store, eiRi3.intentId)).toMatchObject({
           externallyDispatched: false,
-          resumeIntentId: ri3.intentId,
+          resumeIntentIds: [ri3.intentId],
         });
         env.orch.reconciliationManager.reconcile('user:op', 'r6-mi-retry-ri3', {
           intentId: eiRi3.intentId, action: 'retry-clean', expectedWriteGeneration: eiRi3.writeGeneration,

@@ -24,11 +24,6 @@ export interface MergeReacceptanceBinding {
   readonly rejectedArtifactIds?: readonly string[];
 }
 
-export interface MergeReacceptanceState {
-  readonly version: 2;
-  readonly obligations: readonly MergeReacceptanceBinding[];
-}
-
 const COMMIT_SHA_PATTERN = /^[0-9a-f]{7,40}$/i;
 const FULL_OID_PATTERN = /^[0-9a-f]{40}$/i;
 
@@ -484,35 +479,14 @@ export function prepareRejectedMergeRework(store: WorkspaceStateStore, taskId: s
   runGit(dir, ['merge', '--ff-only', '--no-autostash', target]);
 }
 
-/** Reads all unclosed cumulative merge reacceptance obligations for `taskId` (backward-compatible with legacy single binding). */
-export function getMergeReacceptanceObligations(
-  store: WorkspaceStateStore,
-  taskId: string,
-): MergeReacceptanceBinding[] {
-  const raw = store.getSetting<MergeReacceptanceBinding | MergeReacceptanceState>('mergeReacceptance:' + taskId);
-  if (!raw) return [];
-  if ('version' in raw && raw.version === 2 && Array.isArray(raw.obligations)) {
-    return [...raw.obligations];
-  }
-  if ('mergedCommitSha' in raw && typeof raw.mergedCommitSha === 'string') {
-    return [raw];
-  }
-  return [];
+export function getMergeReacceptanceObligations(store: WorkspaceStateStore, taskId: string): MergeReacceptanceBinding[] {
+  return store.getSetting<MergeReacceptanceBinding[]>('mergeReacceptance:' + taskId) ?? [];
 }
 
 export function saveMergeReacceptanceObligations(
-  store: WorkspaceStateStore,
-  taskId: string,
-  obligations: readonly MergeReacceptanceBinding[],
+  store: WorkspaceStateStore, taskId: string, obligations: readonly MergeReacceptanceBinding[],
 ): void {
-  if (obligations.length === 0) {
-    store.setSetting('mergeReacceptance:' + taskId, undefined);
-    return;
-  }
-  store.setSetting('mergeReacceptance:' + taskId, {
-    version: 2,
-    obligations: [...obligations],
-  } satisfies MergeReacceptanceState);
+  store.setSetting('mergeReacceptance:' + taskId, obligations.length ? obligations : undefined);
 }
 
 export function getMergeReacceptanceBinding(

@@ -91,23 +91,18 @@ export class AgoraDaemonClient {
     return this.request('workspace.status', workspaceId ? { workspaceId } : {});
   }
 
-  getSnapshot(workspaceId?: string): Promise<WorkspaceSnapshot> {
-    return this.request('workspace.snapshot', workspaceId ? { workspaceId } : {});
+  getSnapshot(workspaceId?: string, view?: 'tui'): Promise<WorkspaceSnapshot> {
+    return this.request('workspace.snapshot', { workspaceId, view });
   }
 
   async attach(
-    params: { workspaceId?: string; fromSeq?: number; includeTransientDeltas?: boolean; subscribe?: boolean },
+    params: { workspaceId?: string; fromSeq?: number; includeTransientDeltas?: boolean; subscribe?: boolean; view?: 'tui' },
     handlers?: AttachStreamHandlers,
   ): Promise<{ snapshot: WorkspaceSnapshot; missedEvents: PersistentWorkspaceEvent[] }> {
     if (params.subscribe !== false) {
       this.streamHandlers = handlers ?? {};
     }
-    return this.request('workspace.attach', {
-      ...(params.workspaceId ? { workspaceId: params.workspaceId } : {}),
-      ...(params.fromSeq !== undefined ? { fromSeq: params.fromSeq } : {}),
-      ...(params.includeTransientDeltas !== undefined ? { includeTransientDeltas: params.includeTransientDeltas } : {}),
-      ...(params.subscribe !== undefined ? { subscribe: params.subscribe } : {}),
-    });
+    return this.request('workspace.attach', params);
   }
 
   getEventsPage(params: {

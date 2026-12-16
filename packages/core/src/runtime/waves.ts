@@ -1,4 +1,6 @@
+import { canCheckCopy } from './checks.js';
 import { deliveryMode } from './delivery.js';
+import { sharedBoard } from './collaborate.js';
 import { required } from '../support.js';
 import type {
   AgentPrincipal, Artifact, Attempt, EngineKind, ResolvedAgoraConfig, WaveRunSummary,
@@ -42,6 +44,7 @@ export interface WaveHost {
   hasProvider(kind: EngineKind): boolean;
   isReadOnlyTask(task: StoredTask): boolean;
   sweepTimeouts(): Promise<unknown>;
+  subscribe(sub: {onPersistentEvent(event: import('@agora/protocol').PersistentWorkspaceEvent): void}): () => void;
   dispatchCoordinationTurn(agentId: string, input: {
     peerArtifactId?: string;
     reviewArtifactIds?: readonly string[];
@@ -195,15 +198,20 @@ export class WaveDriver {
     // retains one callback per finished sibling on a still-running long task.
     const watched = new WeakSet<Promise<void>>();
     let wake: (() => void) | undefined;
-    const waitForCompletion = () => new Promise<void>(resolve => { wake = resolve; });
+    // Committed background requests may start during the caller's turn. Ordinary
+    // state changes must not advance a still-running coordination turn.
+    const waitForCompletion = () => new Promise<void>(resolve => {
+      const unsubscribe = this.context.host.subscribe({onPersistentEvent: ev => {
+        if (ev.eventType === 'task.created' && ev.payload.waveId === waveId && ev.payload.background === true) wake?.();
+      }});
+      wake = () => { unsubscribe(); wake = undefined; resolve(); };
+    });
     const watch = (promise: Promise<void>) => {
       if (watched.has(promise)) return;
       watched.add(promise);
       const done = () => {
         inFlight.delete(promise);
-        const resume = wake;
-        wake = undefined;
-        resume?.();
+        wake?.();
         this.context.notifyWaveWakeups();
       };
       void promise.then(done, err => {
@@ -462,20 +470,27 @@ export class WaveDriver {
       .join(', ');
     let prompt = `[TASK:${task.taskId} attemptId=${ctx.attemptId} turnId=${ctx.turnId} rev=${ctx.taskRevision} mode=${mode}] ${task.title}`;
     if (task.acceptanceCriteria && task.acceptanceCriteria !== task.title) prompt += ' | criteria: ' + task.acceptanceCriteria;
+    const helper = task.helper;
+    if (helper?.itemId) {
+      const revision = this.context.host.store.getBoardItem(sharedBoard(task), helper.itemId)?.revision;
+      prompt += ' | 共享条目 ' + JSON.stringify({itemId: helper.itemId, revision}) +
+        '。用 agora_collaborate(share) 读取，按版本只更新有变化的字段。直接与同伴解决分歧，汇报结论即可。';
+    }
     if (this.context.host.store.getSetting('chiefTask:' + task.taskId)) {
       prompt += ' | waveId=' + task.waveId + ' projectId=' + task.projectId +
         '。根据意图直接回答、配置或执行。讨论不修改文件，明确要求执行才修改。需要分工时按用户指定的成员和模型安排。';
     }
     if (this.context.host.store.getSetting('local.checks') && !this.context.host.isReadOnlyTask(task))
       prompt += ' | 根目录检查优先用 agora_check，同一干净版本可复用。';
-    if (this.context.host.isReadOnlyTask(task)) prompt += ' | 只读任务。不要修改文件或执行写入构建。避免依赖临时文件的脚本，明确区分静态分析、实测和受限未测项。';
+    if (canCheckCopy(this.context.host.store, task)) prompt += ' | 只读评审。可用 agora_check 在临时副本验证干净提交，失败时报告原因。';
+    else if (this.context.host.isReadOnlyTask(task)) prompt += ' | 只读任务。不要修改文件或执行写入构建。避免依赖临时文件的脚本，明确区分静态分析、实测和受限未测项。';
     const formal = this.context.host.store.getSetting<string>('formalReview:' + task.taskId);
     if (formal) prompt += ' | [FORMAL_REVIEW] 审核 ' + formal +
       '。用 submit_artifact 提交报告，verdict 必填，表示原交付能否通过。通过为 accepted，需返工为 rejected。evidence 写具体依据。';
     const feedback = this.context.host.store.getSetting<{version: string; note: string}>('revisionFeedback:' + task.taskId);
     if (feedback) prompt += ' | previousReview=' + JSON.stringify({ version: feedback.version, note: feedback.note });
     const consultation = this.context.host.store.getSetting<{ item?: unknown }>('consult:' + task.taskId);
-    if (consultation) prompt += ' | 直接向 Chief 提交只读报告，用 submit_artifact 的 evidence 返回结论、证据和建议。材料仅供审阅。' +
+    if (consultation) prompt += ' | 直接回复审阅结论、证据和建议。材料仅供审阅。' +
       (consultation.item ? '\n' + JSON.stringify(consultation.item) : '');
     const focusPaths = this.context.host.config.projects[task.projectId]?.focusPaths;
     if (!this.context.host.isReadOnlyTask(task) && focusPaths?.length) {
@@ -508,12 +523,9 @@ export class WaveDriver {
     }
     if (this.context.host.store.getSetting('root')) {
       const mode = deliveryMode(this.context.host.store, task);
-      prompt += mode === 'fixed'
-        ? ' | 用 agora_handoff(action="submit_artifact") 提交固定版本，evidence 写脱敏交付内容和验证结果。'
-        : ' | 完成后直接用最终回复交付，说明变更、测试及未完成事项，无需重复提交。' +
-          (mode === 'required' ? '交付后由独立验收人复核。' :
-           mode === 'auto' && task.assignee !== task.acceptor && !consultation
-             ? '需要独立验收时可主动用 agora_handoff(submit_artifact) 提交版本和依据。' : '');
+      if (mode === 'fixed' && !formal)
+        prompt += ' | 用 agora_handoff(action="submit_artifact") 提交固定版本，evidence 写脱敏交付内容和验证结果。';
+      else if (mode === 'required') prompt += ' | 交付后由独立验收人复核。';
     }
     prompt += formatHumanAnswersSuffix(ctx.answeredUserInputs);
     return prompt;

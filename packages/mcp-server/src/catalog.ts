@@ -38,9 +38,10 @@ export function workerHandoff(profile: 'consult' | 'peer' | 'task' | 'formal'): 
 export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
   tool('agora_check', 'Run an authorized local project check. Reuses successful clean revisions within this goal.',
     ['name'], { name: choices('verify','typecheck','build','test'), fresh: 'boolean' }),
-  tool('agora_collaborate', 'Project task: ask/review (read-only), delegate or tell (no wake). Ask multiple agents together. End this turn after requesting work. Spawn adds temporary workers.',
-    ['action'], { action: choices('ask','review','delegate','tell','spawn'), agent: 'string', agents: strings(),
-      text: 'string', workerModels: 'object', commandId: 'string' }),
+  tool('agora_collaborate', 'In this project: message leaves a note; spawn adds helpers. ask/review read only, delegate or review with fix:true can edit. wait:false continues work; otherwise end the turn. wait by taskIds later. share reads itemId or applies a field patch at revision (0 creates). Reference itemId instead of copying text.',
+    ['action'], { action: choices('message','ask','review','delegate','spawn','share','wait'), agent: 'string', agents: strings(),
+      text: 'string', workerModels: 'object', commandId: 'string', wait:'boolean', taskIds:strings(), scopeDir:'string',
+      fix:'boolean', itemId:'string', revision:'integer', patch:'object' }),
   tool('agora_roster',
     'List active agents visible to your role and project scope.'),
   tool('agora_context',
@@ -64,11 +65,11 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       scopeId: 'string', toAgentId: 'string', body: 'string',
     }),
   tool('agora_handoff',
-    'Chief: consult a read-only reviewer or delegate to PM. PM: delegate to a Worker with optional reviewerWorkerId for direct independent acceptance. launch_preset review creates a separate report.',
+    'Delegate to a project member or consult an independent reviewer. Use reviewerWorkerId for independent acceptance, launch_preset review for a separate report.',
     ['action'], {
       itemId: 'string', action: choices('consult', 'delegate', 'submit_artifact', 'review_artifact', 'launch_preset'),
       commandId: 'string', waveId: 'string', projectId: 'string', title: 'string', assignee: 'string',
-      acceptor: 'string', review: choices('auto','required','none'),
+      acceptor: 'string', review: choices('auto','required'),
       workerModels: {
         type: 'object',
         description: 'Per-member overrides keyed by reviewerWorkerId or requestedWorkerIds, each {adapter, model, effort?}. Required for explicit model instructions.'
@@ -181,7 +182,7 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
 export function sessionCatalog(role: AgentRole, profile: 'normal' | 'idle' | 'review' | 'readonly' | 'formal' | 'task', checks = false) {
   const tools = ROLE_TOOL_CATALOG.filter(t => t.allowedRoles.includes(role));
   const always = new Set(['agora_context', 'agora_handoff']);
-  if (checks && profile === 'task') always.add('agora_check');
+  if (checks && (profile === 'task' || profile === 'readonly')) always.add('agora_check');
   if (profile === 'readonly' || profile === 'task') always.add('agora_collaborate');
   if (profile !== 'review') {
     if (role === 'chief') {

@@ -751,13 +751,17 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
 
     // Roster visibility strictly partitioned
     const chiefRoster = gate.filterVisibleRoster(chief).map((a) => a.agentId).sort();
-    expect(chiefRoster).toEqual(['chief', 'p1/pm', 'p2/pm']);
+    expect(chiefRoster).toEqual(['chief', 'p1/pm', 'p1/w1', 'p2/pm', 'p2/w2']);
 
     const pm1Roster = gate.filterVisibleRoster(pm1).map((a) => a.agentId).sort();
     expect(pm1Roster).toEqual(['chief', 'p1/pm', 'p1/w1', 'p2/pm']);
 
     const w1Roster = gate.filterVisibleRoster(w1).map((a) => a.agentId).sort();
-    expect(w1Roster).toEqual(['p1/pm', 'p1/w1']);
+    expect(w1Roster).toEqual(['chief', 'p1/pm', 'p1/w1']);
+    expect(() => gate.assertCanSendMessage(chief, 'project:p1', 'p1/w1')).not.toThrow();
+    expect(() => gate.assertCanSendMessage(w1, 'root', 'chief')).not.toThrow();
+    expect(() => gate.assertCanSendMessage(w1, 'root')).toThrow(PolicyForbiddenError);
+    expect(() => gate.assertCanSendMessage(chief, 'project:p1', 'p2/w2')).toThrow(PolicyForbiddenError);
 
     // Channel ACLs
     const dm12 = formatPmDmScope('p1', 'p2');

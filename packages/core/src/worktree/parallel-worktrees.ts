@@ -61,10 +61,11 @@ interface InstallLifecycleHooks {
 
 const MAX_INSTALL_STDERR_CHARS = 4096;
 
-async function installDependencies(
+export async function installDependencies(
   root: string,
   signal?: AbortSignal,
   hooks?: InstallLifecycleHooks,
+  env = process.env,
 ) {
   const locks = listDependencyLockfiles(root);
   for (const file of locks) {
@@ -99,7 +100,7 @@ async function installDependencies(
       const child = spawn(command, args, {
         cwd,
         stdio: ['ignore', 'ignore', 'pipe'],
-        env: { ...process.env, CI: 'true', GIT_TERMINAL_PROMPT: '0' },
+        env: { ...env, CI: 'true', GIT_TERMINAL_PROMPT: '0' },
       });
       // Explicitly drain stderr with a bounded diagnostic tail so large warnings never fill the OS pipe buffer and deadlock.
       let stderrTail = '';
@@ -721,11 +722,6 @@ export class ParallelWorktrees {
     return { wt, sha };
   }
 
-  baseline(task: StoredTask, dir: string | null) {
-    if (!dir || this.state(task.taskId) || !this.org.config.projects[task.projectId]?.focusPaths?.length) return;
-    try { return head(dir); } catch { return; }
-  }
-
   private ownership(task: StoredTask, files: string[]) {
     const scopes = this.org.config.projects;
     const focus = scopes[task.projectId]?.focusPaths ?? [];
@@ -743,7 +739,7 @@ export class ParallelWorktrees {
     attempt?: { targetDir: string | null; baseCommit?: string; initialChanges?: Set<string> | null }) {
     const data = this.state(task.taskId);
     if (!data) {
-      if (!attempt?.baseCommit || !attempt.targetDir) return artifact.evidence;
+      if (!this.org.config.projects[task.projectId]?.focusPaths?.length || !attempt?.baseCommit || !attempt.targetDir) return artifact.evidence;
       try {
         const dir = attempt.targetDir;
         const files = new Set(runGit(dir, ['diff', '--relative', '--name-only', '-z', attempt.baseCommit, '--', '.']).split('\0'));

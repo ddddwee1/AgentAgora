@@ -25,6 +25,6 @@ export { consult, workerSelections, requireModel } from './org/staffing.js';
 export * from './workspace.js';
 export { teamInstructions, type PromoteWorkerOptions } from './org/team.js';
 export { catalogChoice } from './org/model-directory.js';
-export { allowedChecks } from './runtime/checks.js';
+export { allowedChecks, canCheckCopy } from './runtime/checks.js';
 export { narrowScope, trustLevel } from './runtime/trust.js';
 export { collaborate } from './runtime/collaborate.js';

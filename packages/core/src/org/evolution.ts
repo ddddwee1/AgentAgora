@@ -337,7 +337,6 @@ export class OrgEvolutionService {
     const oldIds = new Set(old.map(p => p.agentId));
     for (const p of old) {
       store.clearSessionCheckpoint(org.workspaceId + ':' + p.agentId);
-      store.setSetting('inbox:' + p.agentId, undefined);
       store.upsertPrincipal({ ...p, generation: p.generation + 1 }, false);
       store.onAfterCommit(() => org.scheduler.setQuotaWaiting(p.agentId, false));
     }
@@ -376,7 +375,9 @@ export class OrgEvolutionService {
       if (pm) create(pm, 'pm');
       for (const name of Object.keys(target.workers ?? {})) create(name.startsWith(id + '/') ? name : id + '/' + name, 'worker');
       for (const memberId of pm ? [pm] : store.listPrincipals().filter(p => p.active && p.projectId === id).map(p => p.agentId))
-        store.setSetting('inbox:' + memberId, [stamp + ' 职责 ' + JSON.stringify(target.focusPaths ?? []) + '\n' + allocation!.onboardingBriefs[id]]);
+        store.enqueueInboxDelivery({ messageId: 'onboard-' + reorgId, recipientAgentId: memberId,
+          generation: store.getPrincipal(memberId)!.generation, scope: 'project:' + id,
+          body: stamp + ' 职责 ' + JSON.stringify(target.focusPaths ?? []) + '\n' + allocation!.onboardingBriefs[id] });
     }
     for (const transfer of allocation!.contractTransfers) {
       store.transferContract(transfer.contractId, transfer.targetProjectId ?? null, reorgId);

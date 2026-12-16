@@ -5,7 +5,7 @@ import { getExecutionIntentMetadata } from '../index.js';
 import { makeSimpleEnv, expectErrorCode } from './reliability-fixtures.js';
 
 describe('session recovery', () => {
-    it('retires ephemeral workers online on reconciliation.completed and remains backward-compatible with reconciliation.resolved', async () => {
+    it('retires ephemeral workers online on reconciliation.completed', async () => {
       const env = makeSimpleEnv();
       const wave1 = env.orch.store.createWave({ waveId: 'wv-rec-1', goal: 'online retire', budget: env.orch.config.runtime.waveBudget });
       env.orch.ensureRequestedWorkers(wave1.waveId, env.p1Pm, ['p1/temp1']);
@@ -60,17 +60,6 @@ describe('session recovery', () => {
       const completedEvents = env.orch.store.listEventsAfter(0).filter((e) => e.eventType === 'reconciliation.completed');
       expect(completedEvents.length).toBeGreaterThanOrEqual(1);
       expect(env.orch.store.getPrincipal('p1/temp1')).toMatchObject({ active: false, generation: 2 });
-
-      // Backward compatibility: legacy `reconciliation.resolved` event ALSO triggers online retireTemporary!
-      const wave2 = env.orch.store.createWave({ waveId: 'wv-rec-2', goal: 'legacy event', budget: env.orch.config.runtime.waveBudget });
-      env.orch.ensureRequestedWorkers(wave2.waveId, env.p1Pm, ['p1/temp2']);
-      env.orch.store.updateWave(wave2.waveId, { status: 'cancelled', cancelledByUser: true });
-      expect(env.orch.store.getPrincipal('p1/temp2')?.active).toBe(true);
-
-      env.orch.store.appendEvent('reconciliation.resolved', { intentId: 'legacy-ei', taskId: 'legacy-t' });
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(env.orch.store.getPrincipal('p1/temp2')).toMatchObject({ active: false, generation: 2 });
     });
 
     it('[P1-4] cleans up lock, busy session, concurrency slot, task status, and inbox leases when prompt builder throws after claim', async () => {

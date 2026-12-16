@@ -116,7 +116,7 @@ describe('repository-aware workspaces', () => {
       } else a.handoff(id, { action: 'review_artifact', artifactId: /artifactId=(\S+)/.exec(ctx.prompt)![1], verdict: 'accepted' });
     });
     for (const readOnly of [false, true, false]) {
-      await user.submit('user:test', 'run-' + seen.length, { mode: 'run', projectId: 'core', text: 'Inspect', readOnly });
+      await user.submit('user:test', 'run-' + seen.length, { mode: 'run', projectId: 'core', text: 'Inspect', readOnly, review:'required' });
     }
     expect(seen).toEqual([['yolo', 1], ['plan', 0], ['yolo', 1]]);
     expect(a.org.store.listWorktreeRecords()).toEqual([]);

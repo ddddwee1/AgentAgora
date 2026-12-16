@@ -58,7 +58,9 @@ it('splits with the same ID, a new PM generation and pinned handovers, including
   expect(store.getPrincipal('core/editor')?.generation).toBe(editor.generation + 1);
   expect(() => org.policyGate.assertPrincipalActive(pm)).toThrow();
   expect(store.getSessionCheckpoint('org:core/pm')).toBeNull();
-  expect(store.getSetting('inbox:docs/pm')).toEqual([expect.stringContaining('Own the docs')]);
+  expect(store.listInboxDeliveries({recipientAgentId:'docs/pm', status:'queued'})).toMatchObject([
+    {body:expect.stringContaining('Own the docs'), scope:'project:docs', generation:store.getPrincipal('docs/pm')!.generation},
+  ]);
   expect(store.getBoardItem('project:core', 'topic')).toBeNull();
   expect(store.getBoardItem('project:docs', 'topic')?.content).toEqual({ ok: true });
   expect(store.listChannelMessages('project:core', 5, org.policyGate.channelStart('project:core')).map(m => m.body))

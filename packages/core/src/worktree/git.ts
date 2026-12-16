@@ -1,5 +1,6 @@
 import { conflict } from '../support.js';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -16,6 +17,36 @@ function gitEnv(): NodeJS.ProcessEnv {
     GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME ?? 'AgentAgora',
     GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL ?? 'agora@local',
   };
+}
+
+const execute = promisify(execFile);
+
+// Read-only observations run while the caller owns its directory, outside SQLite.
+export async function gitRead(cwd: string, args: string[], signal?: AbortSignal) {
+  const {stdout} = await execute('git', args, {
+    cwd, env: {...gitEnv(), GIT_OPTIONAL_LOCKS: '0'}, encoding: 'utf8', timeout: 20_000,
+    maxBuffer: 8 * 1024 * 1024, signal,
+  });
+  return stdout;
+}
+
+export async function observeCheckout(cwd: string, signal?: AbortSignal) {
+  try {
+    const raw = await gitRead(cwd, ['status', '--porcelain=v2', '--branch', '--no-ahead-behind',
+      '--no-renames', '--untracked-files=all', '-z', '--', '.'], signal);
+    const records = raw.split('\0');
+    const oid = records.find(s => s.startsWith('# branch.oid '))?.slice(13);
+    const files = records.filter(line => line && !line.startsWith('# '));
+    const prefix = files.length ? (await gitRead(cwd, ['rev-parse', '--show-prefix'], signal)).replace(/\n$/, '') : '';
+    const paths = new Set<string>();
+    for (const entry of files) {
+      // Porcelain v2 keeps paths NUL-delimited, including embedded spaces and newlines.
+      const path = /^(?:1 (?:\S+ ){7}|u (?:\S+ ){9}|\? )([\s\S]+)$/.exec(entry)?.[1];
+      if (!path || !path.startsWith(prefix)) return null;
+      paths.add(path.slice(prefix.length));
+    }
+    return {head: oid && /^[0-9a-f]{40,64}$/.test(oid) ? oid : undefined, paths};
+  } catch { return null; }
 }
 
 export function runGit(cwd: string, args: readonly string[]): string {
