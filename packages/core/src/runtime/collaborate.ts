@@ -82,7 +82,11 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         }
         return wait(tasks);
       }
-      const agents = names(args.agents ?? [args.agent]).map(name => {
+      // A model map can specify the entire panel. Bare names still require existing
+      // members, so a typo never creates a new worker on the default engine.
+      const review = action === 'ask' || (action === 'review' && args.fix !== true);
+      const targets = args.agents ?? (args.agent === undefined && review ? Object.keys(args.workerModels ?? {}) : [args.agent]);
+      const agents = names(targets).map(name => {
         if (name === 'chief' && action === 'message') return name;
         const slash = name.indexOf('/');
         const project = slash < 0 ? projectId : validName(name.slice(0, slash), 'project');
@@ -95,21 +99,23 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       if (args.model !== undefined || args.effort !== undefined)
         invalid('INVALID_MODEL_MAP', '用 workerModels 按成员指定型号和强度');
       const models = workerSelections(agents, args.workerModels, org.models.catalogs);
+      const requested = action === 'spawn' ? agents :
+        review ? Object.keys(models).filter(id => !store.getPrincipal(id)?.active) : [];
+      for (const target of new Set(requested.map(id => id.split('/')[0]!))) {
+        org.ensureRequestedWorkers(waveId, policyGate.projectCoordinator(target),
+          requested.filter(id => id.startsWith(target + '/')), models, target);
+      }
       if (action === 'spawn') {
-        for (const target of new Set(agents.map(id => id.split('/')[0]!))) {
-          org.ensureRequestedWorkers(waveId, policyGate.projectCoordinator(target),
-            agents.filter(id => id.startsWith(target + '/')), models, target);
-        }
-        return {agents, temporary: true, members: agents.map(id => requireModel(org, store.getPrincipal(id)!, models[id]))};
+        return {agents, temporary:true, members:agents.map(id => requireModel(org, store.getPrincipal(id)!, models[id]))};
       }
       const members = agents.map(id => {
         const member = required(store.getPrincipal(id), 'Member', id);
         if (id === actor.agentId || !member.active || (member.role !== 'chief' && (!member.projectId || !id.startsWith(member.projectId + '/') ||
             (member.projectEpoch ?? 1) !== (store.getProject(member.projectId)?.epoch ?? 1))) ||
             (member.ownerWaveId && member.ownerWaveId !== waveId)) deny('Choose another active member of this project');
-        if (models[id]) requireModel(org, member, models[id]);
         return member;
       });
+      const bindings = members.filter(m => models[m.agentId]).map(m => requireModel(org, m, models[m.agentId]));
       const text = typeof args.text === 'string' ? args.text.trim() : '';
       if (!text) invalid('MISSING_MESSAGE', 'Provide the request text');
       if (action === 'message') {
@@ -166,7 +172,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         else if (targetDir) store.setSetting('narrowScope:' + task.taskId, targetDir);
         return task;
       });
-      return args.wait === false ? {taskIds: tasks.map(t => t.taskId), waiting:false} : wait(tasks);
+      const receipt = args.wait === false ? {taskIds: tasks.map(t => t.taskId), waiting:false} : wait(tasks);
+      return bindings.length ? { ...receipt, members: bindings } : receipt;
     } });
   return { replayed, ...result };
 }

@@ -172,6 +172,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     server.close();
 
     expect(responses).toHaveLength(4);
+    expect(responses[0]?.result).toMatchObject({instructions: expect.stringContaining('workerModels')});
     expect((responses[0]?.result as { serverInfo?: { name: string } })?.serverInfo?.name).toBe('agora-mcp-server');
     const listedNames = ((responses[1]?.result as { tools: Array<{ name: string }> })?.tools ?? []).map((t) => t.name);
     expect(listedNames).not.toContain('agora_manage_project');

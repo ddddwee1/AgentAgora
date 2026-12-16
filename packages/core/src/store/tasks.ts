@@ -78,7 +78,10 @@ export abstract class TasksStore extends SqlStore {
     const revision = current.revision + (patch.bumpRevision ? 1 : 0);
     this.patch('tasks', 'task_id', taskId, { ...patch, status, assignee, revision },
       ['status', 'prePauseStatus', 'pausedAt', 'assignee', 'revision', 'targetDir'], now);
-    if (current.status === 'failed' && status !== 'failed') this.setSetting('startupError:' + taskId, undefined);
+    if (current.status === 'failed' && status !== 'failed') {
+      this.setSetting('startupError:' + taskId, undefined);
+      this.setSetting('turnError:' + taskId, undefined);
+    }
     if (revision !== current.revision) {
       this.change(`UPDATE resume_intents SET status = 'cancelled', updated_at = ?
         WHERE workspace_id = ? AND task_id = ? AND status = 'queued' AND task_revision < ?`,

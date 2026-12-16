@@ -249,14 +249,25 @@ export class RoleScopedMcpRouter {
       case 'agora_check': return org.verifyCurrentTask(principal, String(args.name), args.fresh === true);
       case 'agora_collaborate': return collaborate(org, principal, commandId, args);
       case 'agora_handoff': {
-        const direct = (input: Record<string, unknown>) => {
+        if (action === 'consult') {
           const { replayed, result } = store.executeIdempotentCommand({
-            actorKey, commandId, commandType: 'handoff.consult', payload: input,
-            handler: () => consult(org, principal, input),
+            actorKey, commandId, commandType: 'handoff.consult', payload: args,
+            handler: () => {
+              if (args.reviewerWorkerId !== undefined || args.workerModels === undefined) return consult(org, principal, args);
+              // One transaction for the panel, using the same per-reviewer validation and task lifecycle.
+              const choices = args.workerModels;
+              if (!choices || typeof choices !== 'object' || Array.isArray(choices)) throw new Error('请按成员 ID 指定型号');
+              const entries = Object.entries(choices);
+              const names = entries.map(([name]) => name.split('/').at(-1));
+              if (!entries.length || new Set(names).size !== names.length) throw new Error('请指定不重复的审阅者');
+              const reviews = entries.map(([name, choice]) => consult(org, principal, {
+                ...args, reviewerWorkerId:name, workerModels:{[name]:choice},
+              }));
+              return { reviews };
+            },
           });
           return { replayed, ...result };
-        };
-        if (action === 'consult') return direct(args);
+        }
         if (action === 'delegate') {
           if (principal.role === 'worker') {
             throw new PolicyForbiddenError('Workers cannot delegate new tasks via agora_handoff(delegate)');

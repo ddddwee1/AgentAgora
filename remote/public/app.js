@@ -579,6 +579,7 @@ function taskCard(task) {
     task.lastCheck && p(task.lastCheck.name + (task.lastCheck.ok ? ' 通过' : ' 失败') + (task.lastCheck.reused ? ' · 复用' : '')),
     usageView(task.progress),
     task.startupError && p(task.startupError, 'danger'),
+    task.turnError && p(task.turnError, 'danger'),
     task.reviewHold && p(task.reviewHold, 'warn'),
     task.readOnly && tag('只读任务'),
     task.worktree && p(`${task.worktree.id} · ${WORKTREE_PHASES[task.worktree.phase]}`),
@@ -593,7 +594,7 @@ function taskCard(task) {
       button('查看改动', () => action(['changes', '--project', task.projectId], task.assignee), 'secondary'),
       task.status === 'paused' && taskCmd('恢复', 'resume'),
       ...(ACTIVE_STATUSES.has(task.status) ? [taskCmd('暂停', 'pause'), taskCmd('取消任务', 'cancel')] : []),
-      !task.startupError && confirmBtn('继续目标', '继续执行', task.waveId, () => action(['run', '--wave', task.waveId], 'chief')),
+      !task.startupError && !task.turnError && confirmBtn('继续目标', '继续执行', task.waveId, () => action(['run', '--wave', task.waveId], 'chief')),
     ),
   );
 }

@@ -1195,3 +1195,63 @@ it('exposes only relevant tools and can assign an independent Worker directly du
   expect(turns).toEqual(['chief','main/author','main/checker','chief']);
   expect(a.org.store.listArtifacts().map(a => a.verdict)).toEqual(['accepted','delivered']);
 });
+
+it.each(['auto','chat'] as const)('shows the provider failure without delivering it and renews the failed scope (%s)', async mode => {
+  const a = await setup(true);
+  if (mode === 'auto') expect((await a.cli('trust','trusted')).code).toBe(0);
+  const message = 'AGY 在生成回复时收到 HTTP 400（INVALID_ARGUMENT），本轮未完成。';
+  a.turns.mockImplementationOnce(async ctx => {
+    ctx.emit({type:'turn.failed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,code:'AGY_INVALID_ARGUMENT',
+      message,retriable:false,timestamp:101});
+  });
+  const failed = await a.cli(mode,'design','--json');
+  expect(failed.code).toBe(1);
+  expect(failed.data.deliveries?.[0]?.turnError ?? failed.data.turnError).toBe(message);
+  expect(a.org.store.listArtifacts()).toEqual([]);
+  expect(a.org.store.getSessionCheckpoint('test:chief')).toBeNull();
+  expect(a.org.store.listDirectoryLocks()).toEqual([]);
+  expect(a.turns).toHaveBeenCalledTimes(1);
+  const events = a.org.store.listEventsAfter(0, 100);
+  expect(events.some(e=>e.eventType === 'turn.message_final')).toBe(false);
+  expect(conversationPage('chief',events).filter(r=>r.text===message)).toHaveLength(1);
+  if (mode==='auto') {
+    expect(a.org.buildWorkspaceSnapshot('refresh').tasks).toMatchObject([{status:'failed',turnError:message}]);
+    expect(commandReceipt(['auto'], failed.out)).toContain(message);
+  }
+  if (mode === 'chat') {
+    await a.restart();
+    expect(a.org.store.getSessionCheckpoint('test:chief')).toBeNull();
+    expect(conversationPage('chief',a.org.store.listEventsAfter(0,100)).at(-1)?.text).toBe(message);
+  }
+  a.propose('next reply');
+  expect((await a.cli(mode,'new request','--json')).code).toBe(0);
+  expect(a.open).toHaveBeenCalledTimes(2);
+  expect(a.open.mock.calls[1]![0].resumeNativeSessionId).toBeUndefined();
+  a.propose('keep working');
+  expect((await a.cli(mode,'another request','--json')).code).toBe(0);
+  expect(a.open).toHaveBeenCalledTimes(2);
+});
+
+it('lets a fresh workspace invite a panel atomically from one Chief consult', async () => {
+  const a=await setup(true);
+  const args={action:'consult',commandId:'dual',projectId:'main',title:'review plan',
+    workerModels:{gpt:{adapter:'codex-app-server'},gemini:{adapter:'agy-acp'}}};
+  a.turns.mockImplementationOnce(async ctx=>{
+    expect(() => a.handoff('chief',{...args,workerModels:{gpt:args.workerModels.gpt,bad:{adapter:'missing'}}})).toThrow();
+    expect(a.org.store.getPrincipal('main/gpt')).toBeNull();
+    const first = a.handoff('chief',args);
+    expect(first).toMatchObject({replayed:false,reviews:[
+      {reviewer:{agentId:'main/gpt',engineKind:'codex-app-server'}},
+      {reviewer:{agentId:'main/gemini',engineKind:'agy-acp'}},
+    ]});
+    expect(a.handoff('chief',args)).toMatchObject({replayed:true});
+    ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:100,finalText:'review requested'});
+  });
+  a.propose('review one');
+  a.propose('review two');
+  const result=await a.cli('auto','please review','--json');
+  expect(result.data, result.err).toMatchObject({status:'succeeded'});
+  expect(a.org.store.listWaves()).toHaveLength(1);
+  expect(a.org.store.listTasks()).toMatchObject([{assignee:'main/gpt',readOnly:true},{assignee:'main/gemini',readOnly:true}]);
+  expect(a.turns).toHaveBeenCalledTimes(3);
+});

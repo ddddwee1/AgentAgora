@@ -66,10 +66,12 @@ export abstract class WorkspaceStore extends SqlStore {
     this.db.prepare("DELETE FROM projects WHERE workspace_id = ? AND project_id = 'main'").run(this.workspaceId);
   }
 
-  clearSessionCheckpoint(hostSessionId: string): void {
-    this.setSetting('taskSessions:' + hostSessionId, undefined);
-    this.db.prepare('DELETE FROM session_checkpoints WHERE workspace_id = ? AND host_session_id = ?')
-      .run(this.workspaceId, hostSessionId);
+  clearSessionCheckpoint(hostSessionId: string, nativeSessionId?: string): void {
+    const key = 'taskSessions:' + hostSessionId;
+    const saved = nativeSessionId ? this.getSetting<PersistedSessionCheckpoint[]>(key) : undefined;
+    this.setSetting(key, saved?.filter(s => s.nativeSessionId !== nativeSessionId));
+    this.db.prepare('DELETE FROM session_checkpoints WHERE workspace_id = ? AND host_session_id = ? AND (? IS NULL OR native_session_id = ?)')
+      .run(this.workspaceId, hostSessionId, nativeSessionId ?? null, nativeSessionId ?? null);
   }
 
   upsertAgentRuntimeBinding(agentId: string, binding: Record<string, unknown>): void {
@@ -108,10 +110,10 @@ export abstract class WorkspaceStore extends SqlStore {
 
   getSessionCheckpoint(hostSessionId: string, scope?: string): PersistedSessionCheckpoint | null {
     const current = this.one('session_checkpoints', { hostSessionId });
-    if (!scope || !current || current.lastTaskId === scope) return current;
+    if (!scope || current?.lastTaskId === scope) return current;
     if (!scope.startsWith('iso:v1:task_')) return null;
     return this.getSetting<PersistedSessionCheckpoint[]>('taskSessions:' + hostSessionId)
-      ?.find(s => s.hostSessionId === hostSessionId && s.lastTaskId === scope && s.nativeSessionId !== current.nativeSessionId) ?? null;
+      ?.find(s => s.hostSessionId === hostSessionId && s.lastTaskId === scope && s.nativeSessionId !== current?.nativeSessionId) ?? null;
   }
 
   upsertProject(input: Input<ProjectRecord,

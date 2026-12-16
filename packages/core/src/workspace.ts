@@ -16,6 +16,7 @@ export { validName } from './org/team.js';
 import { validateFocus } from './org/repositories.js';
 import { trustLevel } from './runtime/trust.js';
 import { sessionStartFailure } from './runtime/dispatch.js';
+import { turnFailure } from './runtime/turn-stream.js';
 import { workspaceModels } from './org/models.js';
 import { MAX_YAML_ALIAS_COUNT, isPlainRecord, readOwnValue } from './org/yaml-config.js';
 import { readConfig, fingerprint } from './org/config-file.js';
@@ -196,7 +197,7 @@ export class UserWorkspace {
         if (hold) org.models.block(chief.agentId, waveId, hold.reason);
         return this.run(waveId);
       }
-      return { answer, status: ev.type, ...(hold ? { modelRequests: [hold] } : {}),
+      return { answer, status: ev.type, turnError: turnFailure(ev), ...(hold ? { modelRequests: [hold] } : {}),
         exitCode: hold ? 2 : ev.type === 'turn.completed' ? 0 : 1 };
     }
     const { result: waveId } = store.executeIdempotentCommand({
@@ -283,7 +284,12 @@ export class UserWorkspace {
           wave.goal,
         ].join('\n');
         try {
-          await org.dispatchCoordinationTurn(chief.agentId, { waveId, scopes: ['root', 'council'], prompt });
+          const { terminalEvent } = await org.dispatchCoordinationTurn(chief.agentId, { waveId, scopes: ['root', 'council'], prompt });
+          const turnError = turnFailure(terminalEvent);
+          if (turnError && !store.listTasks({ waveId }).length) {
+            store.setSetting(key, undefined);
+            return { ...org.waveTracker.evaluateWaveSummary(waveId), turnError };
+          }
         } catch (error) {
           if (!org.models.holds.some(h => h.waveId === waveId)) {
             const startupError = sessionStartFailure(error);
@@ -304,6 +310,7 @@ export class UserWorkspace {
         ...(helper && !helper.background ? { parentTaskId: helper.parent } : {}),
         ...(helper && !t.required ? { optional: true } : {}),
         version: a?.versionRef, evidence: a?.evidence, verdict: a?.verdict, review: a?.verdictNote,
+        turnError: t.status === 'failed' ? store.getSetting<string>('turnError:' + t.taskId) : undefined,
         startupError: t.status === 'failed' ? store.getSetting<string>('startupError:' + t.taskId) : undefined,
         worktreeIssue: org.parallel.state(t.taskId)?.issue,
         worktrees: store.listWorktreeRecords({ taskId: t.taskId }).map(w => ({ id: w.worktreeId, status: w.status })) };

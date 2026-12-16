@@ -38,7 +38,7 @@ export class WorkspaceStateStore extends SqlStore {
         const turnId = String(p.turnId ?? '');
         const key = turnId || 'seq:' + row.workspace_seq;
         const explicit = row.event_type === 'turn.message_final';
-        const text = String((explicit ? p.text : p.finalText) ?? '');
+        const text = String((explicit ? p.text : p.turnError ?? p.finalText) ?? '');
         if (!text || (!explicit && byTurn.has(key))) continue;
         byTurn.set(key, {
           workspaceSeq: Number(row.workspace_seq), turnId, text, createdAt: Number(row.created_at),
@@ -58,7 +58,7 @@ export class WorkspaceStateStore extends SqlStore {
       }
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
         WHERE workspace_id = ? AND (key GLOB 'autoTree:*' OR key GLOB 'reviewHold:*' OR key GLOB 'usage:*'
-          OR key GLOB 'files:*' OR key GLOB 'startupError:*' OR key GLOB 'checkResult:*' OR key = 'local.trust')`).all(this.workspaceId)
+          OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'startupError:*' OR key GLOB 'checkResult:*' OR key = 'local.trust')`).all(this.workspaceId)
         .map(row => [String(row.key), JSON.parse(String(row.value)) as unknown]));
       return {
         workspaceId: this.workspaceId,
@@ -72,7 +72,10 @@ export class WorkspaceStateStore extends SqlStore {
         tasks: this.listTasks().map(({ prePauseStatus: _p, pausedAt: _pa, targetDir: _td, delivery: _d, helper: _h, ...task }): Task => {
           task.progress = meta.get('usage:task:' + task.taskId) as Task['progress'];
           task.deliveryState = verdicts.get(task.taskId);
-          if (task.status === 'failed') task.startupError = meta.get('startupError:' + task.taskId) as Task['startupError'];
+          if (task.status === 'failed') {
+            task.startupError = meta.get('startupError:' + task.taskId) as Task['startupError'];
+            task.turnError = meta.get('turnError:' + task.taskId) as Task['turnError'];
+          }
           task.fileCount = meta.get('files:' + task.taskId) as Task['fileCount'];
           task.lastCheck = meta.get('checkResult:' + task.taskId) as Task['lastCheck'];
           const data = meta.get('autoTree:' + task.taskId) as AutomaticTree | undefined;

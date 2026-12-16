@@ -35,12 +35,17 @@ export function handoff(profile: 'peer' | 'task' | 'formal', role: AgentRole): M
     ['action', 'versionRef'], { action: choices('submit_artifact'), commandId: 'string', ...submit }, [role]);
 }
 
+const workerModels = {
+  type: 'object',
+  description: '以成员 ID 指定引擎，例 {"gpt":{"adapter":"codex-app-server"},"gemini":{"adapter":"agy-acp"}}。可加 model、effort，省略用预设。只读 review/ask/consult 可只传此映射和评审内容，一次建人并派单。已有成员校验绑定。',
+};
+
 export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
   tool('agora_check', 'Run an authorized local project check. Reuses successful clean revisions within this goal.',
     ['name'], { name: choices('verify','typecheck','build','test'), fresh: 'boolean' }),
   tool('agora_collaborate', '同仓成员用 项目/成员 或本项目短名。留言 message、增员 spawn、只读 ask/review 默认可选，可写 delegate 或 review+fix 默认必需。用户指定必做的任务设 required:true。默认在原目录操作，scopeDir 限定子目录。需隔离并合并时用 worktree:true。指定 reviewerWorkerId 独立验收。默认等待并结束本轮，wait:false 可稍后用 taskIds 等待。share 按 itemId 读取或提交 revision 和 patch，初始版本 0。',
     ['action'], { action: choices('message','ask','review','delegate','spawn','share','wait'), agent: 'string', agents: strings(),
-      text: 'string', workerModels: {type:'object', description:'按成员 ID 指定 {adapter, model, effort}。spawn 新建时绑定，已有成员校验当前值。'}, commandId: 'string', wait:'boolean', taskIds:strings(), scopeDir:'string',
+      text: 'string', workerModels, commandId: 'string', wait:'boolean', taskIds:strings(), scopeDir:'string',
       fix:'boolean', worktree:'boolean', required:'boolean', reviewerWorkerId:'string', itemId:'string', revision:'integer', patch:'object' }),
   tool('agora_roster',
     'List active agents visible to your role and project scope.'),
@@ -70,10 +75,7 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       itemId: 'string', action: choices('consult', 'delegate', 'submit_artifact', 'review_artifact'),
       commandId: 'string', waveId: 'string', projectId: 'string', title: 'string', assignee: 'string',
       acceptor: 'string', review: choices('auto','required'),
-      workerModels: {
-        type: 'object',
-        description: 'Per-member overrides keyed by reviewerWorkerId or requestedWorkerIds, each {adapter, model, effort?}. Required for explicit model instructions.'
-      },
+      workerModels,
       requestedWorkerIds: {
         type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1, uniqueItems: true,
         description: 'Explicit user request only. Choose distinct new IDs for the requested headcount. The receiving PM creates these Workers before starting the task.'
@@ -178,7 +180,7 @@ export function sessionCatalog(role: AgentRole, profile: 'normal' | 'idle' | 're
   if (fixed) direct.push(handoff('task', role));
   const extras = tools.filter(t => !visible.has(t.name) &&
     !['agora_commit', 'agora_check', 'agora_collaborate', 'agora_handoff'].includes(t.name)).map(t => t.name);
-  direct.push(tool('agora_more', '传 name 查看工具，用 arguments 执行。', ['name'],
+  direct.push(tool('agora_more', '传 name 查看工具，已知参数可直接传 arguments 执行。agora_library 传 {} 列项目资料，scope=shared 查共享资料，path 读文件。', ['name'],
     { name: choices(...extras), arguments: 'object' }, [role]));
   return direct;
 }

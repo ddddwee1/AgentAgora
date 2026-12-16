@@ -193,6 +193,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ...(task.lastCheck ? [task.lastCheck.name + (task.lastCheck.ok ? ' 通过' : ' 失败') + (task.lastCheck.reused ? ' · 复用' : '')] : []),
     ...(task.fileCount !== undefined ? ['可识别变更文件  ' + task.fileCount] : []),
     ...(task.startupError ? [task.startupError] : []),
+    ...(task.turnError ? [task.turnError] : []),
     ...(task.reviewHold ? [task.reviewHold] : []),
     ...(task.readOnly ? ['只读任务'] : []),
     ...(task.worktree ? [task.worktree.id + ' · ' + {

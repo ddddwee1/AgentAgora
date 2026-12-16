@@ -73,6 +73,7 @@ export const TaskSchema = z.object({
   readOnly: z.boolean().optional(),
   reviewHold: z.string().optional(),
   startupError: z.string().optional(),
+  turnError: z.string().optional(),
   worktree: z.object({
     id: z.string(), phase: z.enum(['preparing', 'writing', 'approved', 'verifying']), issue: z.string().optional(),
   }).optional(),

@@ -169,3 +169,30 @@ it('exposes library and explicit worktree flags without permitting a remote work
   expect(remoteArgs(['run','--project','main','--worktree','goal'])).toContain('--worktree');
   expect(()=>remoteArgs(['library','list','--workspace','other'])).toThrow();
 });
+
+it('invites GPT and Gemini reviewers with one request, then resumes the Chief with both reports', async () => {
+  const calls: string[] = [];
+  const a = fixture((id,call,prompt) => {
+    if (id !== 'chief') return;
+    if (prompt.includes('acceptedResults=')) {
+      expect(prompt).toContain('done by main/gpt');
+      expect(prompt).toContain('done by main/gemini');
+      return;
+    }
+    calls.push(id);
+    const result = call('review',{workerModels:{
+      gpt:{adapter:'codex-app-server'},gemini:{adapter:'agy-acp'},
+    },text:'review proposal',required:true});
+    expect(result).toMatchObject({members:[
+      {agentId:'main/gpt',engineKind:'codex-app-server',model:'gpt-6.2-sol',effort:'max'},
+      {agentId:'main/gemini',engineKind:'agy-acp',model:'gemini-4-neon-xhigh',effort:'xhigh'},
+    ]});
+  });
+  const result = await a.run('design and ask two reviewers',true);
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(calls).toHaveLength(1);
+  expect(a.turns).toEqual(['chief','main/gpt','main/gemini','chief']);
+  expect(a.org.store.listTasks().every(t=>t.required && t.readOnly)).toBe(true);
+  expect(a.org.store.listPrincipals().filter(p=>p.active && p.tenure==='ephemeral')).toHaveLength(0);
+});

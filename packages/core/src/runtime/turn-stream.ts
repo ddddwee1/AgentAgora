@@ -45,6 +45,13 @@ export function cancelled(hostSessionId: string, turnId: string, clock: Clock): 
     cancelRequested: true, executionOutcomeUnknown: false, timestamp: clock.now() };
 }
 
+// Only adapter-generated notices are safe to surface in history and on Remote.
+// RPC exceptions and subprocess stderr can contain credentials or local paths.
+export function turnFailure(event: AgoraEvent) {
+  if (event.type !== 'turn.failed' || event.executionOutcomeUnknown) return;
+  if (event.code === 'AGY_INVALID_ARGUMENT' || event.code === 'AGY_INCOMPLETE') return event.message;
+}
+
 export function turnRecord(bound: BoundSessionRecord, turnId: string, workspaceId: string, startedAt: number) {
   const { connectionInstanceId, connectionGeneration, nativeSessionId } = bound.openResult;
   return { turnId, workspaceId, hostSessionId: bound.hostSessionId, connectionInstanceId,
@@ -113,7 +120,13 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       : finalEv.type === 'turn.cancelled' ? 'cancelled' : 'failed';
     store.upsertTurnRecord({ ...record, terminalStatus, endedAt: clock.now(),
       ...('usage' in finalEv && finalEv.usage ? { usage: finalEv.usage } : {}) });
-    store.appendEvent('turn.terminal', { ...execution, terminalType: finalEv.type,
+    const turnError = turnFailure(finalEv);
+    if (finalEv.type === 'turn.failed' && finalEv.code === 'AGY_INVALID_ARGUMENT' && !outcomeUnknown) {
+      // Never resume a rejected provider context, even after a daemon restart.
+      store.clearSessionCheckpoint(hostSessionId, record.nativeSessionId);
+    }
+    if (task && turnError) store.setSetting('turnError:' + task.taskId, turnError);
+    store.appendEvent('turn.terminal', { ...execution, terminalType: finalEv.type, ...(turnError && { turnError }),
       ...(lastMessage && 'finalText' in finalEv && lastMessage === finalEv.finalText ? { mirrorsMessage: true } : {}),
       finalText: 'finalText' in finalEv ? finalEv.finalText ?? '' : '', outcomeUnknown });
   }

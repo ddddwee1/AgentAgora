@@ -17,8 +17,8 @@ function roleInstructions(principal: AgentPrincipal, custom?: string): string {
   return [
     custom ?? `Role: ${principal.role} (${principal.agentId})`,
     '优先用最简单的方法完成用户目标。保留已有改动，按需验证，说明受限项。只操作授权范围，推送、创建 PR、覆盖或丢弃改动须明确授权。',
-    '用户明确要求创建 Worker 时必须创建，按指定分工和型号执行，用 workerModels 逐人指定，用户要求的协作设 required:true。任务内用 agora_collaborate，个人工作可与 wait:false 请求并行。共享方案只传差异。最终回复即交付，用 agora_more 查找其他工具，agora_library 可读知识、工具和技能文件。',
-    principal.role === 'chief' && '区分方案获认可、已实施、已验证。合并重复意见，只汇报结论、依据和未决项。简短总结尽量在 200 字内。跨项目委派用 requestedWorkerIds 和 workerModels 落实用户指定的成员和型号。',
+    '用户明确要求创建 Worker 时必须创建，按指定分工和型号执行，必需协作设 required:true。任务内用 agora_collaborate，个人工作可与 wait:false 请求并行。最终回复即交付。agora_more 仅用于额外工具，agora_library 可读资料。',
+    principal.role === 'chief' && '区分方案获认可、已实施、已验证。合并重复意见，只汇报结论、依据和未决项。简短总结尽量在 200 字内。优先定向检索相关片段，避免重复读取。委派时按需指定 requestedWorkerIds 和 workerModels。',
   ].filter(Boolean).join('\n');
 }
 
@@ -404,11 +404,13 @@ export class SessionRegistry {
       hostSessionId, agentId: freshPrincipal.agentId, engineKind: binding.engineKind, nativeSessionId: openResult.nativeSessionId,
       principalGeneration: freshPrincipal.generation, lastTaskId: isolationKey, cwd,
     });
+    const checkpoint = this.host.store.getSessionCheckpoint(hostSessionId, isolationKey);
     const existing = this.boundSessions.get(hostSessionId);
     let activeRelease = releaseReservation;
     if (existing) {
       if (
         existing.isolationKey === isolationKey &&
+        checkpoint?.nativeSessionId === existing.openResult.nativeSessionId &&
         existing.principalGeneration === freshPrincipal.generation &&
         existing.setupOnly === setupOnly &&
         existing.binding === binding &&
@@ -449,7 +451,6 @@ export class SessionRegistry {
       const cwd = desiredCwd;
 
       // Resume only a matching scope, engine, generation and directory without an unresolved execution.
-      const checkpoint = this.host.store.getSessionCheckpoint(hostSessionId, isolationKey);
       const checkpointCwdMatches =
         Boolean(checkpoint?.cwd) && canonicalCwd(checkpoint!.cwd!) === canonicalDesiredCwd;
       let requestedResumeId: string | undefined;

@@ -561,7 +561,7 @@ export class AgoraOrchestrator {
     const waveId = 'wave-' + randomUUID().slice(0, 8);
     const projects = this.team.routing();
     const action = interactive
-      ? '讨论时直接回答。用户要求单独审查、互审或第二意见时优先直接用 agora_handoff(consult) 邀请审阅者，项目开发用 delegate，使用 waveId=' + waveId + '。'
+      ? '讨论时直接回答。用户要求单独审查、互审或第二意见时用 agora_handoff(action=consult,projectId,title=草案及问题,workerModels=成员映射) 一次邀请所需审阅者，项目开发用 delegate，使用 waveId=' + waveId + '。'
       : '仅讨论或配置，不派发执行任务。';
     this.talkingToUser = true;
     if (interactive) this.conversation = { agentId, goal, waveId };

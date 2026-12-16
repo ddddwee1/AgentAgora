@@ -484,7 +484,7 @@ export class WaveDriver {
     }
     if (this.context.host.store.getSetting('chiefTask:' + task.taskId)) {
       prompt += ' | waveId=' + task.waveId + ' projectId=' + task.projectId +
-        '。讨论不修改文件，明确要求执行才修改。同仓项目可直接按 项目/成员 协作。配置团队用 agora_more 查询 agora_configure。';
+        '。仅明确要求执行才修改。同仓成员用 项目/成员。多人评审优先一次 agora_collaborate(action=review,workerModels=成员映射,text=草案及问题,required=true)，无需先增员。复审只传分歧和变更。';
     }
     if (this.context.host.store.getSetting('local.checks') && !this.context.host.isReadOnlyTask(task))
       prompt += ' | 根目录检查优先用 agora_check，同一干净版本可复用。';

@@ -98,3 +98,23 @@ it('schedules only unsettled worktree operations in original order without losin
     expect(s.listUnsettledWorktreeOperations()).toHaveLength(3);
   } finally {s.close();}
 });
+
+it('drops a rejected provider session from both the current and saved scopes only', () => {
+  const store = new WorkspaceStateStore({workspaceId:'ws',dbPath:':memory:'});
+  try {
+    const hostSessionId='ws:chief';
+    const save = (id:string) => store.upsertSessionCheckpoint({
+      hostSessionId, agentId:'chief', engineKind:'agy-acp', nativeSessionId:id, principalGeneration:1,
+      lastTaskId:'iso:v1:task_exec:' + id,
+    });
+    save('bad');
+    save('good');
+    save('bad');
+    store.clearSessionCheckpoint(hostSessionId, 'bad');
+    expect(store.getSessionCheckpoint(hostSessionId)).toBeNull();
+    expect(store.getSessionCheckpoint(hostSessionId,'iso:v1:task_exec:bad')).toBeNull();
+    expect(store.getSessionCheckpoint(hostSessionId,'iso:v1:task_exec:good')?.nativeSessionId).toBe('good');
+    store.clearSessionCheckpoint(hostSessionId);
+    expect(store.getSessionCheckpoint(hostSessionId,'iso:v1:task_exec:good')).toBeNull();
+  } finally { store.close(); }
+});

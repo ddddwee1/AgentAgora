@@ -15,7 +15,7 @@ export function conversationPage(agentId: string, events: readonly PersistentWor
     if (p.agentId !== agentId) continue;
     const text = eventType === 'task.start_failed' ? p.message :
       eventType === 'turn.message_final' ? p.text :
-      eventType === 'turn.terminal' && !p.mirrorsMessage ? p.finalText : undefined;
+      eventType === 'turn.terminal' && !p.mirrorsMessage ? p.turnError ?? p.finalText : undefined;
     if (typeof text !== 'string' || !text) continue;
     const turn = String(p.turnId ?? '');
     if (turn && messages.get(turn) === text) continue;

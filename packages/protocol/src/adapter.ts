@@ -252,6 +252,7 @@ export const AgoraEventSchema = z.discriminatedUnion('type', [
     code: z.string().min(1),
     message: z.string(),
     retriable: z.boolean().default(false),
+    usage: UsageSnapshotSchema.optional(),
     ...terminalFields(),
     executionOutcomeUnknown: z.boolean().optional(),
   }),

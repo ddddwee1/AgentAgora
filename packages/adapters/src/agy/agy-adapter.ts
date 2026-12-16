@@ -84,6 +84,30 @@ const AGY_PERMISSION_MODES: Record<PermissionMode, string> = {
   yolo: 'auto',
 };
 
+const rejectedPrompt = {
+  code: 'AGY_INVALID_ARGUMENT', nativeStatus: 'http_400',
+  message: 'AGY 在生成回复时收到 HTTP 400（INVALID_ARGUMENT），本轮未完成。请先核对已有操作，再重新发送。下次将使用新模型会话。',
+};
+
+// AGY can resolve session/prompt successfully and send its transport error as
+// ordinary text chunks. Match the complete provider envelope, never a substring
+// of a model's report. Do not forward the upstream detail to shared clients.
+function promptFailure(text: string, stop: string, error: JsonObject | null) {
+  const warning = /^⚠\uFE0F?\s+([A-Z][A-Z_]{2,40}) \(code ([45]\d\d)\):[^\r\n]+$/u.exec(text.trim());
+  const status = warning?.[1] ?? asNonEmptyString(error?.status);
+  const http = Number(warning?.[2] ?? error?.code);
+  if (http === 400 && (!status || status === 'INVALID_ARGUMENT')) return rejectedPrompt;
+  if (http === 429) {
+    return { code: 'AGY_RESOURCE_EXHAUSTED', nativeStatus: 'http_429',
+      message: 'AGY 收到 HTTP 429，请检查配额或请求频率后重新选择模型。' };
+  }
+  if (warning || error || ['error', 'failed', 'refusal', 'max_tokens', 'max_turn_requests'].includes(stop)) {
+    const reason = warning ? 'HTTP ' + http : error ? '模型请求失败' : stop;
+    return { code: 'AGY_INCOMPLETE', nativeStatus: reason,
+      message: 'AGY 未完成本轮回复（' + reason + '）。请核对已有操作后再试。' };
+  }
+}
+
 const ACP_CANCELLED_RESULT: JsonObject = { outcome: { outcome: 'cancelled' } };
 
 /**
@@ -217,11 +241,12 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
         void promptPromise
           .then((result) => {
             if (session.activeTurn !== activeTurn || activeTurn.state === 'ended') return;
-            const stopReason = typeof asRecord(result)?.stopReason === 'string' ? (result.stopReason as string) : 'end_turn';
+            const response = asRecord(result);
+            const stopReason = asNonEmptyString(response?.stopReason) ?? 'end_turn';
             this.closeLeftoverPendingApprovals(session, activeTurn);
 
             // Settle usage ONCE across ALL terminal outcomes (including cancelled turns that report usage).
-            const finalUsage = this.settleTurnUsage(session, activeTurn, asRecord(result)?.usage);
+            const finalUsage = this.settleTurnUsage(session, activeTurn, response?.usage);
             const usageField = finalUsage ? { usage: finalUsage } : {};
 
             if (stopReason === 'cancelled') {
@@ -232,6 +257,11 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
                 ...(activeTurn.accumulatedText ? { finalText: activeTurn.accumulatedText } : {}),
                 ...usageField,
               });
+              return;
+            }
+            const failure = promptFailure(activeTurn.accumulatedText, stopReason, asRecord(response?.error));
+            if (failure) {
+              this.finishWith(hostSessionId, activeTurn, 'turn.failed', { ...failure, retriable: false, ...usageField });
               return;
             }
             if (activeTurn.accumulatedText.length > 0) {
@@ -257,7 +287,11 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
             const finalUsage = this.settleTurnUsage(session, activeTurn, undefined);
             const isRpc = error instanceof AdapterRpcError;
 
-            if (!isRpc && wasCancelling) {
+            if (isRpc && !wasCancelling && (error.rpcCode === 400 || /\bINVALID_ARGUMENT \(code 400\)/.test(error.message))) {
+              this.finishWith(hostSessionId, activeTurn, 'turn.failed', {
+                ...rejectedPrompt, retriable: false, ...(finalUsage ? { usage: finalUsage } : {}),
+              });
+            } else if (!isRpc && wasCancelling) {
               this.finishWith(hostSessionId, activeTurn, 'turn.cancelled', {
                 reason: 'cancelled_with_rpc_abort',
                 nativeStatus: 'disconnected_unknown',

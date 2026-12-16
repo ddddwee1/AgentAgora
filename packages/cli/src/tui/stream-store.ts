@@ -361,7 +361,7 @@ export class TuiStreamStore {
       const agentId = String(p.agentId ?? '');
       if (agentId) {
         this.flushTransientDeltas();
-        const text = ev.eventType === 'turn.message_final' ? String(p.text ?? '') : String(p.finalText ?? '');
+        const text = ev.eventType === 'turn.message_final' ? String(p.text ?? '') : String(p.turnError ?? p.finalText ?? '');
         const previous = this.lastFinal.get(agentId);
         const turnId = String(p.turnId ?? '');
         if (text) {

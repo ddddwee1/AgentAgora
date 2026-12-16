@@ -463,3 +463,61 @@ describe('AgyAcpAdapter contract tests', () => {
     expect(existsSync(settingsDir)).toBe(false);
   });
 });
+
+const agyWarning = '⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.';
+
+it.each([
+  [agyWarning, 'end_turn', 'AGY_INVALID_ARGUMENT'],
+  ['\n⚠️ RESOURCE_EXHAUSTED (code 429): private engine detail.\n', 'end_turn', 'AGY_RESOURCE_EXHAUSTED'],
+  ['partial output', 'max_tokens', 'AGY_INCOMPLETE'],
+  ['partial output', 'error', 'AGY_INCOMPLETE'],
+  ['说明\n' + agyWarning + '\n以上为示例。', 'end_turn', ''],
+  ['⚠ 注意事项', 'end_turn', ''],
+  ['INVALID_ARGUMENT (code 400): an example', 'end_turn', ''],
+])('classifies AGY terminal envelopes without treating quoted warnings as failures (%s, %s)', async (text, stopReason, code) => {
+  const {spawnFn} = createFakeSpawn((conn, msg) => {
+    const send = (result: object) => conn.send({jsonrpc:'2.0', id:msg.id, result});
+    if (msg.method === 'initialize') send(VALID_AGY_INIT);
+    if (msg.method === 'session/new') send({sessionId:'s'});
+    if (msg.method === 'session/prompt') {
+      for (const chunk of [text.slice(0,9),text.slice(9)]) conn.send({
+        jsonrpc:'2.0', method:'session/update', params:{sessionId:'s',
+          update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:chunk}}},
+      });
+      send({stopReason, usage:{inputTokens:125,outputTokens:5}});
+    }
+    if (msg.method === 'session/close') send({});
+  });
+  const adapter = new AgyAcpAdapter({spawnFn});
+  await adapter.openSession({hostSessionId:'h', principal:makePrincipal(), cwd:'/tmp/proj-b',
+    requestedIsolationMode:'write-sandboxed',permissionMode:'ask',systemPrompt:'',mcpServers:[]});
+  const events: AgoraEvent[] = [];
+  try {
+    for await (const event of adapter.startTurn('h', {turnId:'t',prompt:'test'})) events.push(event);
+  } finally { await adapter.closeSession('h'); }
+  expect(events.filter(e=>e.type==='message.final')).toHaveLength(code ? 0 : 1);
+  const last = events.at(-1);
+  expect(last).toMatchObject(code ? {type:'turn.failed', code, retriable:false} : {type:'turn.completed', finalText:text});
+  expect(last).toMatchObject({usage:{turnUsage:{inputTokens:125,outputTokens:5}}});
+  expect(JSON.stringify(last)).not.toContain('private engine detail');
+});
+
+it('normalizes a 400 RPC rejection without relaying its upstream detail', async () => {
+  const {spawnFn} = createFakeSpawn((conn, msg) => {
+    const send = (result: object) => conn.send({jsonrpc:'2.0', id:msg.id, result});
+    if (msg.method === 'initialize') send(VALID_AGY_INIT);
+    if (msg.method === 'session/new') send({sessionId:'demo'});
+    if (msg.method === 'session/prompt') conn.send({jsonrpc:'2.0', id:msg.id,
+      error:{code:400,message:'private upstream detail'}});
+    if (msg.method === 'session/close') send({});
+  });
+  const adapter=new AgyAcpAdapter({spawnFn});
+  await adapter.openSession({hostSessionId:'h', principal:makePrincipal(), cwd:'/tmp/proj-b',
+    requestedIsolationMode:'write-sandboxed',permissionMode:'ask',systemPrompt:'',mcpServers:[]});
+  const events: AgoraEvent[] = [];
+  try {
+    for await (const event of adapter.startTurn('h',{turnId:'t',prompt:'test'})) events.push(event);
+  } finally { await adapter.closeSession('h'); }
+  expect(events.at(-1)).toMatchObject({type:'turn.failed',code:'AGY_INVALID_ARGUMENT',retriable:false});
+  expect(JSON.stringify(events)).not.toContain('private upstream detail');
+});
