@@ -505,7 +505,7 @@ export class AgoraOrchestrator {
       conflict('PROJECT_PAUSED', 'Cannot create workers in an inactive project');
     // Validate the entire list before creating any member. Repeating the same IDs never rotates a live generation.
     const wave = required(this.store.getWave(waveId), 'Wave', waveId);
-    const choice = (id: string) => models[id] ?? (workerIds.length === 1 ? requestedModel(wave.goal) : undefined);
+    const choice = (id: string) => models[id] ?? (workerIds.length === 1 ? requestedModel(wave.goal, this.models.catalogs) : undefined);
     const missing = workerIds.filter(id => {
       const current = this.store.getPrincipal(id);
       if (!current || (!current.active && current.tenure === 'ephemeral' && current.projectId === projectId)) return true;

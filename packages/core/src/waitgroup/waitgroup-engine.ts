@@ -804,6 +804,10 @@ export class WaitGroupEngine extends ExternalDependencies {
       if (open(dep)) {
         this.store.updateDependency(dep.requestId, { stage: 'cancelled' });
         if (dep.targetTaskId) {
+          const shared = this.store.listDependencies({ targetTaskId: dep.targetTaskId }).some(other =>
+            other.waitGroupId !== wg.waitGroupId && open(other) &&
+            this.store.getWaitGroup(other.waitGroupId)?.status === 'collecting');
+          if (shared) continue;
           const siblingTask = this.store.getTask(dep.targetTaskId);
           const hasUnclosedMergeObligation =
             Boolean(siblingTask) &&

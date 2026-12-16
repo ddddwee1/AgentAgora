@@ -2,7 +2,7 @@ import type {
   ActorKey, DaemonRpcRequest, ApprovalDecision, PersistentWorkspaceEvent, TransientStreamDelta,
 } from '@agora/protocol';
 import {
-  InboxReconcileParamsSchema, ModelChoiceSchema, ProductionEngineKindSchema, ReconcileExecuteParamsSchema,
+  CompareQuorumSchema, InboxReconcileParamsSchema, ModelChoiceSchema, ProductionEngineKindSchema, ReconcileExecuteParamsSchema,
   WorktreeReconcileParamsSchema,
 } from '@agora/protocol';
 import { randomUUID } from 'node:crypto';
@@ -71,6 +71,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
     return caller;
   };
   switch (method) {
+    case 'remote.receipt': return store.remoteReceipt(actorKey, p);
     case 'workspace.consult': return (async () => {
       ws.models.refresh();
       const chief = store.listPrincipals().find(a => a.active && a.role === 'chief');
@@ -79,10 +80,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       const chosen = p.model ? await (async () => {
         const adapter = p.adapter ? ProductionEngineKindSchema.parse(p.adapter) : undefined;
         const list = adapter ? [adapter] : ProductionEngineKindSchema.options;
-        const catalogs = await Promise.all(list.flatMap(id => {
-          const provider = ws.hasProvider(id) && ws.getProvider(id);
-          return provider && provider.modelCatalog ? [provider.modelCatalog()] : [];
-        }));
+        const catalogs = await Promise.all(list.map(id => ws.models.discover(id)));
         const choice = ModelChoiceSchema.parse({adapter: adapter ?? 'codex-app-server', model: p.model, effort: p.effort});
         return catalogChoice(choice.model!, catalogs, adapter, choice.effort);
       })() : undefined;
@@ -124,11 +122,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
     }
     case 'model.catalog': {
       const adapters = p.adapter === undefined ? ProductionEngineKindSchema.options : [ProductionEngineKindSchema.parse(p.adapter)];
-      return Promise.all(adapters.map(async adapter => {
-        if (!ws.hasProvider(adapter)) return { adapter, status: 'missing', models: [] };
-        const provider = ws.getProvider(adapter);
-        return provider.modelCatalog?.(p.refresh === true) ?? { adapter, status: 'unavailable', models: [] };
-      }));
+      return Promise.all(adapters.map(adapter => ws.models.discover(adapter, p.refresh === true)));
     }
     case 'model.list': {
       ws.models.refresh();
@@ -371,7 +365,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         ...(typeof p.acceptanceCriteria === 'string' ? { acceptanceCriteria: p.acceptanceCriteria } : {}),
       };
       if (kind === 'compare') return ws.presetService.launch(caller, commandId, {
-        ...base, kind, workerIds: Array.isArray(p.workerIds) ? p.workerIds.map(String) : [],
+        ...base, kind, ...CompareQuorumSchema.parse(p), workerIds: Array.isArray(p.workerIds) ? p.workerIds.map(String) : [],
         ...(typeof p.useWorktrees === 'boolean' ? { useWorktrees: p.useWorktrees } : {}),
       });
       const target = typeof p.targetDir === 'string' ? { targetDir: p.targetDir } : {};

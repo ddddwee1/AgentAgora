@@ -1,3 +1,4 @@
+import { stateReceiver } from './sync.js';
 import { bindEditor } from './composer.js';
 import { lexer } from './marked.js';
 import { createMarkdown } from './markdown.js';
@@ -213,6 +214,7 @@ const dirty = (slot, value) => {
 };
 const RESET_IDS = ['content', 'roster', 'summary', 'recent', 'identity', 'mobileMember', 'context', 'request', 'pending', 'modalBody'];
 const awaiting = new Map();
+let receiveState = stateReceiver();
 let socket, reconnect, host, state, agent, receiver, older, dismissedUpgrade;
 let active = false, tab = 'chat', preview = false, handoff = false;
 
@@ -253,6 +255,7 @@ function updateRelease(next) {
 function reset() {
   catalogRequest = undefined;
   handoff = preview = false;
+  receiveState = stateReceiver();
   host = state = agent = older = receiver = undefined;
   tab = 'chat';
   cache.clear();
@@ -310,8 +313,15 @@ function onSessions(list, next) {
 }
 
 const WS_HANDLERS = {
-  state(b) {
-    if (!b.orgNodes.length) return;
+  state(frame) {
+    let b;
+    try { b = receiveState(frame); }
+    catch {
+      receiveState = stateReceiver();
+      send('watch', { agent, updates: true });
+      return;
+    }
+    if (!b?.orgNodes?.length) return;
     if (agent && b.agent !== agent && b.orgNodes.some((n) => n.agentId === agent)) return;
     state = b;
     handoff = false;
@@ -393,7 +403,7 @@ function selectSession(id) {
     $('draft').dispatchEvent(new Event('input'));
   }
   resume = undefined;
-  send('watch', { agent });
+  send('watch', { agent, updates: true });
 }
 function selectAgent(id, destination = 'chat') {
   if (!nodeFor(id)) return;
@@ -405,7 +415,7 @@ function selectAgent(id, destination = 'chat') {
     agent = id;
     cache.delete('content');
     $('content').replaceChildren(div('muted', '正在加载对话…'));
-    send('watch', { agent });
+    send('watch', { agent, updates: true });
   }
   tab = destination;
   if (state.agent === agent) render();
@@ -541,7 +551,7 @@ function renderSummary() {
 let catalogRequest;
 $('modal').addEventListener('close', () => { catalogRequest = undefined; });
 function inviteReviewer(choice) {
-  const projects = state.orgNodes.filter(n => n.role === 'pm' && n.active).map(n => [n.projectId, n.projectId]);
+  const projects = [...new Set(state.orgNodes.filter(n => n.projectId && n.active).map(n => n.projectId))].map(id => [id, id]);
   if (!projects.length) return modal('邀请审阅者', p('请先配置活跃的项目。'));
   const project = select(projects, currentProject());
   if (!project.value) project.selectedIndex = 0;
@@ -861,8 +871,11 @@ const TAB_VIEWS = {
   tasks: () => {
     const tasks = state.tasks || [];
     return [
-      heading('全部任务 · ' + tasks.length, button('新建任务', () => compose('run'), 'secondary', 'plus')),
+      heading('任务 · ' + tasks.length + (state.taskCount > tasks.length ? ' / ' + state.taskCount : ''), button('新建任务', () => compose('run'), 'secondary', 'plus')),
       ...(tasks.length ? tasks.slice().reverse().map(taskCard) : [p('还没有任务。可以在这里下达第一个目标。')]),
+      ...(state.taskCount > tasks.length ? [button('加载更多任务', () => send('history', {
+        id: crypto.randomUUID(), taskPage: true, snapshotSeq: state.taskSnapshotSeq, before: tasks.length,
+      }), 'secondary')] : []),
     ];
   },
   models: () => {
@@ -888,7 +901,7 @@ function render() {
   }
   for (const t of document.querySelectorAll('[data-tab]')) t.classList.toggle('active', t.dataset.tab === tab);
   refreshComposer();
-  const payload = tab === 'chat' ? [n, state.lines] : tab === 'tasks' ? state.tasks : state.models;
+  const payload = tab === 'chat' ? [n, state.lines] : tab === 'tasks' ? [state.tasks, state.taskCount, state.taskSnapshotSeq] : state.models;
   if (!dirty('content', [tab, agent, payload])) return;
   const area = $('content');
   const viewChanged = area.dataset.view !== tab + agent;

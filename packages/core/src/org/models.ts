@@ -15,7 +15,7 @@ import {
 import {
   AgentTemplateConfigSchema, EngineKindSchema, EnginesSchema, ModelScopeSchema, parseAgoraConfig,
   type AgoraConfigInput, type ModelScope, type AgentPrincipal, type AgentTemplateConfig, type EngineKind,
-  type MemberModel, type ModelChoice, type ModelHold, type ResolvedAgoraConfig,
+  type ModelCatalog, type MemberModel, type ModelChoice, type ModelHold, type ResolvedAgoraConfig,
 } from '@agora/protocol';
 import type { AgentRuntimeBinding, MemberRuntime, ModelInput } from './runtime.js';
 import type { ThreePoolScheduler } from '../scheduler/three-pool-scheduler.js';
@@ -25,7 +25,7 @@ import { EntityNotFoundError, PolicyForbiddenError } from '../errors.js';
 interface ModelRuntime extends MemberRuntime {
   readonly workspaceId: string;
   readonly scheduler: Pick<ThreePoolScheduler, 'setQuotaWaiting'>;
-  getProvider(kind: EngineKind): unknown;
+  getProvider(kind: EngineKind): Pick<import('@agora/adapters').AgentSessionProvider, 'modelCatalog'>;
   isModelPending(agentId: string): boolean;
   confirmedModel?(agentId: string): string | undefined;
   closeStaleModelSession(agentId: string): void;
@@ -110,6 +110,17 @@ export function modelFailure(error: unknown): ModelHold['reason'] | undefined {
 
 export class MemberModels {
   constructor(private readonly org: ModelRuntime, private readonly bindings: Map<string, AgentRuntimeBinding>) {}
+
+  private readonly directory = new Map<ModelCatalog['adapter'], ModelCatalog>();
+  get catalogs() { return [...this.directory.values()]; }
+
+  async discover(adapter: ModelCatalog['adapter'], refresh = false): Promise<ModelCatalog> {
+    if (!this.org.hasProvider(adapter)) return {adapter, status: 'missing', models: []};
+    const catalog = await this.org.getProvider(adapter).modelCatalog?.(refresh);
+    if (!catalog || catalog.adapter !== adapter) return {adapter, status: 'unavailable', models: []};
+    this.directory.set(adapter, catalog);
+    return catalog;
+  }
 
   profiles(): Record<ModelScope, ModelChoice> {
     const c = this.org.config;
@@ -302,7 +313,8 @@ export class MemberModels {
     const hold = holds.find(h => h.agentId === agentId);
     if (actor) {
       const caller = this.org.policyGate.assertPrincipalActive(actor);
-      const allowed = (caller.role === 'chief' && target.role === 'pm') ||
+      const allowed = (caller.role === 'chief' && (target.role === 'pm' ||
+        (target.role === 'worker' && target.projectId && store.getProject(target.projectId)?.pmAgentId === null))) ||
         (caller.role === 'pm' && target.role === 'worker' && caller.projectId === target.projectId);
       if (!allowed || hold || old.userSelected) throw new PolicyForbiddenError('A user model selection is required');
     }

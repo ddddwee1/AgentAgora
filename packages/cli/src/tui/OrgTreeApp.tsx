@@ -274,7 +274,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     else if (input === 'R' && key.eventType !== 'repeat') toggleRemote();
     else if (input === 'p') open('profiles');
     else if (input === 'c' && state.profiles?.worker) {
-      const id = selected?.projectId ?? state.orgNodes.find(n => n.role === 'pm' && n.active)?.projectId;
+      const id = selected?.projectId ?? state.orgNodes.find(n => n.projectId && n.active)?.projectId;
       if (id) setPicker({ id, profile: false, consult: true, current: state.profiles.worker });
       else setNotice('请先配置活跃的项目');
     }

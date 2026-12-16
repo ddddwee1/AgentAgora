@@ -386,6 +386,8 @@ export async function runCli(
       const workerList = typeof flags.workers === 'string' ? flags.workers.split(',').map((s) => s.trim()).filter(Boolean) : [];
       return print(await client.runPreset({
         ...scope, kind, waveId: String(flags.wave ?? ''), projectId: String(flags.project ?? ''), goal: String(flags.goal ?? ''),
+        quorumMode: flag('quorum'),
+        quorumThreshold: flags.threshold === undefined ? undefined : Number(flags.threshold),
         workerIds: workerList.length ? workerList : undefined, useWorktrees: flags.worktrees === true || undefined,
         authorWorkerId: flag('author'), reviewerWorkerId: flag('reviewer'),
         plannerAgentId: flag('planner'), executorWorkerId: flag('executor'),

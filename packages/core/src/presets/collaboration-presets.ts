@@ -2,7 +2,7 @@ import { command } from '../store/command.js';
 import { required, deny, invalid } from '../support.js';
 import { randomUUID } from 'node:crypto';
 import {
-  type AgentPrincipal, type Artifact, type CollaborationPresetKind, formatAgentActorKey, type Task, type WaitGroup,
+  CompareQuorumSchema, type AgentPrincipal, type Artifact, type CollaborationPresetKind, formatAgentActorKey, type Task, type WaitGroup,
   type WorktreeRecord,
 } from '@agora/protocol';
 import type { ApprovalHub } from '../approvals/approval-hub.js';
@@ -190,6 +190,9 @@ export class CollaborationPresetService {
 
       if (kind === 'compare') {
         const workers = [...new Set(input.workerIds)];
+        const { quorumThreshold } = CompareQuorumSchema.parse(input);
+        if (quorumThreshold && quorumThreshold > workers.length)
+          invalid('INVALID_QUORUM', 'Threshold exceeds the number of distinct candidates');
         if (workers.length < 2) invalid('INVALID_COMPARE_PRESET', '/compare requires at least 2 distinct project workers');
         for (const id of workers) this.assertProjectMember(id, projectId, 'worker');
         const synthesis = create(coordinatorOrWorker(workers).agentId, '[/compare] Synthesize & select best solution: ' + goal, {
@@ -204,7 +207,7 @@ export class CollaborationPresetService {
           }
           return task;
         });
-        const count = Math.max(1, Math.min(input.quorumThreshold ?? 2, workers.length));
+        const count = quorumThreshold ?? workers.length;
         const quorum: WaitGroup['quorum'] = input.quorumMode === 'any' ? { mode: 'any', threshold: 1 }
           : input.quorumMode === 'count' ? { mode: 'count', threshold: count } : { mode: 'all', threshold: workers.length };
         return launch([synthesis, ...branches], synthesis, branches.map(({ assignee, taskId }) => ({

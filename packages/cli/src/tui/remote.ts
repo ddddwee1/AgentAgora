@@ -1,6 +1,7 @@
+import { RemoteView } from './remote-state.js';
 import type { ModelCatalog, ProductionEngineKind } from '@agora/protocol';
 import { conversationPage } from './history.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { snapshot } from '../upgrade/prepare.js';
 import { baseline, type Baseline } from '../upgrade/publish.js';
 import { preferences, setAutomatic, upgradeMode, type UpgradeMode } from '../upgrade/targets.js';
@@ -26,13 +27,14 @@ type Action = {
   agent?: string;
   args?: unknown;
   before?: number;
+  taskPage?: boolean;
+  snapshotSeq?: number;
   approvalId?: string;
   decision?: string;
   catalog?: ProductionEngineKind;
   refresh?: boolean;
   upgradeAfter?: boolean;
 };
-type View = { agent: string; previous?: string };
 type Execute = (args: string[], agent: string) => Promise<{ ok: boolean; delivered?: boolean; message?: string }>;
 const verbs = new Set([
   'auto',
@@ -58,6 +60,7 @@ const verbs = new Set([
   'reconcile',
   'preset',
   '/compare',
+  '/peer',
   '/review',
   '/plan-exec',
 ]);
@@ -85,6 +88,8 @@ const flags = new Set([
   '--confirmed-stop',
   '--goal',
   '--workers',
+  '--quorum',
+  '--threshold',
   '--worktrees',
   '--author',
   '--reviewer',
@@ -125,6 +130,7 @@ export class RemoteSession {
   progressSnapshot = () => this.progress;
   setProgress(progress: UpgradeProgress) {
     this.progress = progress;
+    this.lastPublished = undefined;
     for (const listener of this.listeners) listener();
     this.publish();
   }
@@ -163,6 +169,7 @@ export class RemoteSession {
       if (args.length === 3 && args[1] === 'auto' && (args[2] === 'on' || args[2] === 'off')) {
         setAutomatic(this.source, this.workspace, args[2] === 'on');
         this.generation++;
+        this.lastPublished = undefined;
         for (const listener of this.listeners) listener();
         this.publish();
         return { ok: true, message: '交付后自动完整升级已' + (args[2] === 'on' ? '开启' : '关闭') };
@@ -210,11 +217,10 @@ export class RemoteSession {
   private socket?: WebSocket;
   private timer?: ReturnType<typeof setTimeout>;
   private stream?: ReturnType<typeof setInterval>;
-  private readonly viewers = new Map<string, View>();
+  private readonly viewers = new Map<string, RemoteView>();
   private readonly listeners = new Set<() => void>();
   private attempts = 0;
   private pending = 0;
-  private readonly seen = new Set<string>();
   constructor(
     private readonly store: TuiStreamStore,
     private readonly client: AgoraDaemonClient,
@@ -325,7 +331,7 @@ export class RemoteSession {
       if (type === 'watch' && this.viewers.size < 32) {
         const nodes = this.store.getViewState().orgNodes;
         const agent = nodes.find((n) => n.agentId === body?.agent)?.agentId ?? nodes[0]?.agentId ?? 'chief';
-        this.viewers.set(viewer, { agent });
+        this.viewers.set(viewer, new RemoteView(agent, body?.updates === true));
         this.publish();
       }
       if ((type === 'action' || type === 'history') && body && this.viewers.has(viewer)) {
@@ -335,11 +341,14 @@ export class RemoteSession {
     ws.onerror = () => disconnected();
     ws.onclose = (event) => disconnected(event.code);
   }
+  private lastPublished?: ReturnType<TuiStreamStore['getViewState']>;
   private publish() {
     const socket = this.socket;
     if (!this.viewers.size || socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 512000) return;
-    const { lastSeq, scheduler, models, profiles, activeReorg, retired, orgNodes, tasks, pendingApprovals, pendingUserInputs } =
-      this.store.getViewState();
+    const current = this.store.getViewState();
+    if (current === this.lastPublished && ![...this.viewers.values()].some(view => view.pending)) return;
+    this.lastPublished = current;
+    const { lastSeq, scheduler, models, profiles, activeReorg, retired, orgNodes, tasks, pendingApprovals, pendingUserInputs } = current;
     const deployment = this.settings();
     for (const [viewer, view] of this.viewers) {
       if (!orgNodes.some((n) => n.agentId === view.agent)) view.agent = orgNodes[0]?.agentId ?? 'chief';
@@ -353,18 +362,14 @@ export class RemoteSession {
         models,
         profiles,
         orgNodes, activeReorg, retired,
-        tasks: tasks?.slice(-200),
         pendingApprovals,
         pendingUserInputs,
         agent: view.agent,
         lines: this.store.remoteLines(view.agent),
       };
-      const frame = JSON.stringify({ type: 'state', viewer, body });
-      if (frame === view.previous) continue;
-      view.previous = frame;
-      if (Buffer.byteLength(frame) > 990000) {
-        this.reply(socket, viewer, 'result', { ok: false, message: '工作区超过同步上限，请在本机查看' });
-      } else socket.send(frame);
+      if (socket.bufferedAmount > 512000) { this.lastPublished = undefined; break; }
+      const frame = view.next(viewer, body, tasks, lastSeq);
+      if (frame) socket.send(frame);
     }
   }
   private reply(ws: WebSocket, viewer: string, type: string, body: unknown) {
@@ -377,13 +382,16 @@ export class RemoteSession {
     const state = this.store.getViewState();
     const workspaceId = state.workspaceId;
     const { id, approvalId, decision } = body;
-    if (typeof id !== 'string' || id.length > 80 || this.seen.has(id)) return;
-    if (this.seen.size >= 512) this.seen.delete(this.seen.values().next().value!);
-    this.seen.add(id);
+    if (typeof id !== 'string' || !id || id.length > 80) return;
     this.pending++;
     try {
       if (switching(this.progress)) throw new Error('正在切换版本，请稍后重试');
       if (this.pending > 16) throw new Error('请等待其他操作完成');
+      if (type === 'history' && body.taskPage === true) {
+        if (!view.expand(body.snapshotSeq, body.before)) throw new Error('任务已更新，请重新加载');
+        this.publish();
+        return;
+      }
       if (type === 'history') {
         const upToSeq = Math.max(0, Math.min(state.lastSeq, Number(body.before) || state.lastSeq));
         const afterSeq = Math.max(0, upToSeq - 100);
@@ -398,26 +406,38 @@ export class RemoteSession {
         this.reply(ws, viewer, 'result', { id, ok: true, catalog });
         return;
       }
-      let ok = true;
-      let message: string | undefined;
-      if (approvalId) {
-        if (
-          !state.pendingApprovals.some((a) => a.approvalId === approvalId) ||
-          (decision !== 'allow_once' && decision !== 'allow_session' && decision !== 'deny')
-        ) {
-          throw new Error('审批已失效，请刷新');
-        }
-        await this.client.decideApproval({ workspaceId, approvalId, decision });
-      } else {
-        const target = state.orgNodes.find((n) => n.agentId === body.agent)?.agentId ?? view.agent;
-        const args = Array.isArray(body.args) && body.args[0] === 'upgrade' ? body.args : remoteArgs(body.args);
-        ({ ok, message } = await this.perform(args, target, body.upgradeAfter === true, true));
+      const target = body.agent ?? view.agent;
+      const digest = createHash('sha256').update(JSON.stringify([target, body.args, approvalId, decision, body.upgradeAfter === true])).digest('hex');
+      const claim = { workspaceId, operatorId: 'remote', requestId: id, owner: randomUUID(), digest };
+      type Result = { ok: boolean; message: string };
+      const receipt = await this.client.request<{ claimed: boolean; outcome?: Result }>('remote.receipt', claim);
+      if (!receipt.claimed) {
+        this.reply(ws, viewer, 'result', { id, ...(receipt.outcome ??
+          { ok: false, message: '操作已受理，结果尚未确认。请查看任务状态，不会自动重发。' }) });
+        return;
       }
-      this.reply(ws, viewer, 'result', {
-        id,
-        ok,
-        message: message ?? (ok ? '已完成' : '请查看会话中的提示'),
-      });
+      let outcome: Result;
+      try {
+        if (ws !== this.socket || this.viewers.get(viewer) !== view || switching(this.progress))
+          throw new Error('会话已切换，操作未发送');
+        if (approvalId) {
+          if (!state.pendingApprovals.some(a => a.approvalId === approvalId) ||
+              (decision !== 'allow_once' && decision !== 'allow_session' && decision !== 'deny'))
+            throw new Error('审批已失效，请刷新');
+          await this.client.decideApproval({ workspaceId, approvalId, decision });
+          outcome = { ok: true, message: '已完成' };
+        } else {
+          if (!state.orgNodes.some(n => n.agentId === target)) throw new Error('目标成员不可用，请刷新');
+          const args = Array.isArray(body.args) && body.args[0] === 'upgrade' ? body.args : remoteArgs(body.args);
+          const {ok, message} = await this.perform(args, target, body.upgradeAfter === true, true);
+          outcome = { ok, message: message ?? (ok ? '已完成' : '请查看会话中的提示') };
+        }
+      } catch (error) {
+        outcome = { ok: false, message: error instanceof Error ? error.message : '操作失败' };
+      }
+      outcome.message = outcome.message.slice(0, 2000);
+      await this.client.request('remote.receipt', { ...claim, outcome });
+      this.reply(ws, viewer, 'result', { id, ...outcome });
     } catch (e) {
       this.reply(ws, viewer, 'result', { id, ok: false, message: e instanceof Error ? e.message : '操作失败' });
     } finally {

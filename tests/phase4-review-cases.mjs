@@ -335,3 +335,16 @@ test('I3 · 同一合并命令改变同一文件的冲突解决内容，应拒�
   assert.equal((await resolve('choice A\n')).replayed, true);
   await assert.rejects(resolve('choice B\n'), err => err.statusCode === 409 && err.code === 'IDEMPOTENCY_CONFLICT');
 });
+
+test('Compare CLI forwards any/count quorum and rejects impossible thresholds before creating tasks', async t => {
+  const a = await setup(t, { onTurn: completeTurn });
+  const result = await preset(a, 'compare', '--workers', 'p/w,p/w2', '--quorum', 'any');
+  assert.deepEqual(result.waitGroup.quorum, { mode: 'any', threshold: 1 });
+  const count = await preset(a, 'compare', '--workers', 'p/w,p/w2', '--quorum', 'count', '--threshold', '2');
+  assert.deepEqual(count.waitGroup.quorum, { mode: 'count', threshold: 2 });
+  const n = a.store.listTasks().length;
+  const bad = await a.cli('/compare', '--wave', 'wave', '--project', 'p', '--goal', 'invalid',
+    '--caller', a.pm.agentId, '--workers', 'p/w,p/w2', '--quorum', 'count', '--threshold', '3');
+  assert.notEqual(bad.code, 0);
+  assert.equal(a.store.listTasks().length, n);
+});

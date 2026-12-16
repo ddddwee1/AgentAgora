@@ -411,7 +411,14 @@ export class WaveBudgetTracker {
         }
       }
 
-      const allPaused = nonTerminalTasks.every((t) => t.status === 'paused');
+      // A report waiting exclusively for a paused author cannot advance itself.
+      const paused = new Set(nonTerminalTasks.filter(t => t.status === 'paused').map(t => t.taskId));
+      const allPaused = paused.size > 0 && nonTerminalTasks.every(t => {
+        if (paused.has(t.taskId)) return true;
+        if (t.status !== 'waiting_dependency') return false;
+        const author = this.store.getSetting<string>('formalReview:' + t.taskId);
+        return !!author && paused.has(author);
+      });
       const liveStatus: WaveStatus = allPaused ? 'paused' : 'running';
       return finish(liveStatus, allPaused ? 'paused' : 'in_progress', allPaused ? exit.AWAITING_HUMAN : exit.FAILED);
     }

@@ -1,5 +1,5 @@
 import { required } from '../support.js';
-import type { ProjectRecord, ProjectStatus } from '@agora/protocol';
+import { RemoteReceiptSchema, type ActorKey, type ProjectRecord, type ProjectStatus } from '@agora/protocol';
 import type { PersistedSessionCheckpoint } from './records.js';
 import { SqlStore, type Input } from './sql-store.js';
 
@@ -17,6 +17,28 @@ export interface WorkspaceAsset {
 }
 
 export abstract class WorkspaceStore extends SqlStore {
+  // Persist before dispatch. An interrupted call stays indeterminate until the operator checks it.
+  remoteReceipt(actorKey: ActorKey, input: unknown) {
+    const { requestId, owner, digest, outcome } = RemoteReceiptSchema.parse(input);
+    const commandId = 'remote:' + requestId;
+    const key = { actorKey, commandId, commandType: 'remote.action', payload: { digest } };
+    type Receipt = { owner: string; outcome?: { ok: boolean; message: string } };
+    return this.transaction(() => {
+      const entry = this.lookupIdempotentCommand<Receipt>(key);
+      if (!entry.found) {
+        if (outcome) throw new Error('未找到远程操作');
+        this.recordIdempotentCommand({ actorKey, commandId, commandType: key.commandType,
+          payloadHash: entry.payloadHash, response: { owner } });
+        return { claimed: true };
+      }
+      if (outcome && !entry.result.outcome) {
+        if (entry.result.owner !== owner) throw new Error('远程操作已由其他实例处理');
+        this.updateIdempotentCommandResponse(actorKey, commandId, { owner, outcome });
+      }
+      return { claimed: false, outcome: entry.result.outcome ?? outcome };
+    });
+  }
+
   saveReorg<T extends { reorgId: string; phase: string; createdAt: number }>(record: T) {
     this.insert('org_reorgs', { ...record, record, updatedAt: this.clock.now() }, ['phase', 'record', 'updatedAt']);
   }

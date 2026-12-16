@@ -35,7 +35,7 @@ export interface BaseActiveTurn {
   readonly turnId: string;
   state: 'starting' | 'running' | 'cancelling' | 'ended';
   cancelRequested: boolean;
-  readonly queue: AsyncPushQueue<AgoraEvent>;
+  readonly queue: AsyncPushQueue;
   cleanupAbort?: () => void;
 }
 
@@ -131,7 +131,7 @@ export abstract class BaseSessionProvider<
       throw new Error(`Session ${hostSessionId} already has an active turn (${session.activeTurn.turnId})`);
     }
 
-    const queue = new AsyncPushQueue<AgoraEvent>();
+    const queue = new AsyncPushQueue();
     if (signal?.aborted) {
       queue.push({
         type: 'turn.cancelled',

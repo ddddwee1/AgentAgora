@@ -10,6 +10,7 @@ import WebSocket from 'ws';
 import { createRelay } from '../server.mjs';
 import { credentials, randomKey } from '../auth.mjs';
 import { RemoteSession, remoteArgs } from '../../packages/cli/dist/tui/remote.js';
+import { WorkspaceStateStore } from '../../packages/core/dist/index.js';
 
 async function waitFor(read) {
   for (let i = 0; i < 160; i++) {
@@ -64,7 +65,7 @@ test('authenticated viewers follow only shared sessions, including after a relay
       headers: { origin, 'content-type': 'application/json', cookie },
       body: JSON.stringify(data),
     });
-  for (const file of ['/app.js', '/composer.js', '/markdown.js', '/marked.js']) {
+  for (const file of ['/app.js', '/sync.js', '/composer.js', '/markdown.js', '/marked.js']) {
     const asset = await fetch('http://' + base + file);
     assert.equal(asset.status, 200);
     assert.match(asset.headers.get('content-type'), /javascript/);
@@ -98,6 +99,8 @@ test('authenticated viewers follow only shared sessions, including after a relay
   const actions = [];
   let upgrades = 0;
   for (const workspaceId of ['one', 'two']) {
+    const journal = new WorkspaceStateStore({ workspaceId, dbPath: ':memory:' });
+    t.after(() => journal.close());
     const store = {
       getViewState: () => ({
         workspaceId,
@@ -110,6 +113,7 @@ test('authenticated viewers follow only shared sessions, including after a relay
     const host = new RemoteSession(
       store,
       { request: async (method, params) => {
+        if (method === 'remote.receipt') return journal.remoteReceipt('user:remote', params);
         assert.equal(method, 'model.catalog');
         assert.deepEqual(params, { workspaceId, adapter: 'codex-app-server', refresh: true });
         return [{ adapter: params.adapter, models: [{ id: 'demo-model', label: 'Demo', efforts: ['high'] }], status: 'ready' }];

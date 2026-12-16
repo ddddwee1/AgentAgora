@@ -1,6 +1,6 @@
 # AgentAgora
 
-在一个终端里管理多个本地项目。Chief 负责接收目标和验收，项目 PM 可以直接完成任务或按需创建 Worker。支持 Codex、AGY，也可以只安装其中一种。
+在一个终端里管理多个本地项目。Chief 负责接收目标和验收，可以直接安排 Worker，也可以让项目 PM 组织分工。支持 Codex、AGY，也可以只安装其中一种。
 
 要在本仓库开发 Agora 本身，请直接看 [用 Agora 开发 Agora](#用-agora-开发-agora)。要从手机或另一台电脑操作本地会话，请看 [Remote 网页控制](#remote-网页控制)。
 
@@ -52,7 +52,37 @@ agora setup "frontend 和 backend 分别建 web、api 项目，各配 gpt 和 ge
 - 默认文件是工作区根目录的 `agora.config.yaml`。初始化时使用了自定义配置文件的工作区会更新原文件。写入同时更新 SQLite，当前工作区立即可用。配置本身不会创建 Wave。
 - Chief 可以增加项目和成员，设置职责、引擎、型号、推理强度和交叉审核。新目录限制在工作区内。普通改配不会删除已使用的项目或重绑已有目录。首次自动生成且从未用过的 `main` 可以被实际模块替换。多个 PM 可以共用一个仓库根目录，用 `focusPaths` 划分职责。
 - `agora setup` 通过只读规划轮次生成团队配置。Daemon 校验配置并写文件，Chief 可以按要求调整新目标的预算，不能通过团队配置更改审批和隔离策略。手动锁定的型号和配额耗尽时的重选仍由用户控制。
-- `cross-review` 会在普通项目派单时自动创建开发和独立审核两项任务，复用现有 `review` 预设。PM 验收作者的固定版本后，审核人收到版本和核验说明并提交独立报告，PM 再验收报告。开启轮换后，每次新派单互换角色，重试同一任务不会换人。也可让 Chief 把协作模式改回 `direct`。独立审核以只读方式进行。审核报告和 Git 合并分别记录。
+- 普通项目省略 `pm` 时创建默认 PM。设为 `pm: null` 可由 Chief 直接派单给项目内的 Worker。已有任务的项目可以通过团队重组调整 PM。
+- 双模型协作优先使用 `peer`。一位 Worker 开发，另一位只读验收，退回意见直接交给原作者。设置 `rotateRoles: true` 后，每次新派单交换分工，返工时保持原分工。
+- 需要正式独立报告时使用 `cross-review`。报告对原交付的结论与报告本身的验收分开记录。收到不通过的报告后，原作者和审核者继续原任务。普通改进建议可以随通过结论一起提交。
+
+### 两人协作，不设 PM
+
+在新建的自开发工作区里，可以直接对 Chief 说下面这段话。
+
+> 把 main 的根目录设为当前仓库，不设 PM。配置 gemini 和 gpt 两名 Worker，分别用 Gemini 和 Codex 的默认型号，采用 peer 模式。让 gemini 实现，gpt 只读验收，先应用配置，不派发任务。
+
+等价的项目配置如下。
+
+```yaml
+version: 1
+projects:
+  main:
+    rootDir: .
+    pm: null
+    workers:
+      gemini: { adapter: agy-acp }
+      gpt: { adapter: codex-app-server }
+    collaboration: { mode: peer, author: gemini, reviewer: gpt }
+```
+
+在该工作区的 TUI 或网页中试用以下命令。第一条按项目配置互审。第二条明确指定单人执行，交由 Chief 验收。第三条只请求计划意见。
+
+```text
+/run "修复一个测试，并补充回归用例" --project main
+/run "检查模块依赖并给出建议" --project main --worker gemini --read-only
+/consult main "请评估当前计划的风险" --worker gpt
+```
 
 ## 直接邀请审阅者
 
@@ -67,7 +97,7 @@ agora setup "frontend 和 backend 分别建 web、api 项目，各配 gpt 和 ge
 - `core` 是审阅的项目。把 `design-plan` 换成 council 看板中已有的条目 ID，或省略 `--item`，直接在审阅要求里给出材料或文件路径。
 - 不指定成员时创建任务期审阅者，占用一个执行名额。用 `--worker core/gpt` 可以邀请已有成员。指定成员和型号不一致时会提示你调整。省略型号则按成员和项目配置解析。
 - 命令行使用 `agora consult core "审阅要求" --model gpt-6.3-astra --effort xhigh`。审阅不创建写锁或 Git 工作副本，也不触发交付后自动发布。
-- 如果要两名成员分别开发和审核，仍然使用 `cross-review`。简单实现交给 PM 直接处理即可。
+- 开发与验收由两名成员分工时，使用 `peer`。简单实现交给 PM 直接处理即可。
 
 ## 团队拆分、合并与交接
 
@@ -154,20 +184,25 @@ runtime:
 
 | 需求 | 推荐方式 |
 |---|---|
-| 一个人就能完成 | 使用 `direct`。PM 自己做，Chief 验收。 |
+| 一个人就能完成 | 用 `direct` 让 PM 自己做，或直接指定 Worker，由 Chief 验收。 |
 | 只审核计划或方案 | 用 `/consult`，由 Chief 直接邀请审阅者。 |
-| 一人实现，另一人给出通过或退回的决定 | 在 `direct` 项目中，让 PM 指定两名已有 Worker 分别开发和验收，同一任务上完成返工。 |
-| 需要单独交付审计报告 | 用 `cross-review` 或 `review` 预设，PM 分别验收作者交付与审核报告。 |
+| 一人实现，另一人给出通过或退回的决定 | 用 `peer` 在同一任务上完成开发、验收和返工。 |
+| 需要单独交付审计报告 | 用 `cross-review` 或 `review` 预设，由 PM 或无 PM 项目的 Chief 分别验收交付和报告。 |
 
 例如，项目中已有 `main/gemini` 和 `main/gpt` 时，可以对 Chief 说下面这段话。
 
 > 让 main 的 PM 用同一项任务安排 gemini 实现、gpt 只读验收。只需要验收结论。复查聚焦上次阻塞项和新改动，最终版本跑一次完整验证。
 
-直接互审中，PM 用 `agora_handoff(action="delegate", assignee="main/gemini", reviewerWorkerId="main/gpt", …)` 派单。验收人直接退回原作者，意见进入下一轮。若相同版本、交付类型、证据和检查结果连续两次被退回，任务自动暂停。补充方向后在任务卡中恢复，或执行 `agora task resume <taskId>`。交付变化后仍可继续迭代。自动合并仍需验证合并后的版本。
+直接互审中，Chief 或 PM 用 `agora_handoff(action="delegate", assignee="main/gemini", reviewerWorkerId="main/gpt", …)` 派单。验收人直接退回原作者，意见进入下一轮。若相同版本、交付类型、证据和检查结果连续两次被退回，任务自动暂停。补充方向后在任务卡中恢复，或执行 `agora task resume <taskId>`。交付变化后仍可继续迭代。自动合并仍需验证合并后的版本。
 
 在 `yolo` 下，Codex 只为内置 Agora 桥接服务设置交付和提交工具的自动授权。只读轮次仅允许自动交付。提交仍需持有该任务的目录写锁。受限环境中的 Unix 套接字测试若报 `listen EPERM`，应记录受限项并在本机复验，不能把它算作通过。发布前可用自开发模式的「升级」在独立目录跑完整测试。
 
+多人比较时，`/compare` 默认收齐全部候选。可用 `--quorum any` 接收首个通过的结果，或用 `--quorum count --threshold 2` 等待两个结果。其他任务仍在等待的分支不会因本组达标被取消。
+
 ## 工作区和模型
+
+成员模型面板分别显示请求、当前绑定和引擎确认。未开会话或引擎尚未确认时会显示“暂无确认”。`/consult` 通过模型目录解析型号和推理强度，遇到同名选项请同时传入 `--adapter`。
+
 
 网页和 TUI 从本机 Codex、AGY 读取可用模型。先选引擎，再选型号和思考强度。确认前可核对完整的模型 ID。AGY 将不同强度列为多个 ID 时，选择器会将它们合并成一项，并按所选强度提交对应的原始 ID。
 
@@ -231,6 +266,9 @@ agora worker resume web web/tester
 **配额耗尽或模型不可用**时显示受影响的成员、原因、原模型和有序备用列表。即使配置了备用模型，系统也会等待用户重选，不自动退避重试或静默降级。使用 `model set` 指定型号或 `model backup` 选择序号（从 1 开始）。确认返回的 `from`、`to`、`reason` 和 `resumeWaves` 后，继续原 Wave。
 
 ## Remote 网页控制
+
+任务页优先展示活跃项，每页最多 200 项。点“加载更多任务”可查看更早的记录。网页断线重连后会重新同步状态。写操作按请求 ID 在本机保存回执，结果未确认时先检查任务状态，避免重复派单。
+
 
 1. 在本机项目目录启动 `agora`，点顶栏「Remote」再点「开启分享」。键盘可按两次大写 `R`。每个 TUI 独立选择，初始状态均为关闭。
 2. 在 [Agora Remote](https://agora.ddwe.net) 登录。桌面端在顶部选择会话。手机端点左上角切换成员，点右上角打开「工作区概览」，可切换会话、查看完整模型名和思考强度、升级或退出登录。对话、任务、模型、团队预览、消息、历史、答复、审批及工作区命令都由本机执行。

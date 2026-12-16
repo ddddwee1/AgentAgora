@@ -81,7 +81,7 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       },
       checksPassed: 'boolean', artifactId: 'string', verdict: choices('accepted', 'rejected'),
       note: 'string', presetKind: choices('compare', 'peer', 'review', 'plan-exec'), goal: 'string',
-      workerIds: strings(), useWorktrees: 'boolean', authorWorkerId: 'string', reviewerWorkerId: 'string',
+      workerIds: strings(), quorumMode: choices('all', 'any', 'count'), quorumThreshold: 'integer', useWorktrees: 'boolean', authorWorkerId: 'string', reviewerWorkerId: 'string',
       plannerAgentId: 'string', executorWorkerId: 'string', requireHumanPlanApproval: 'boolean',
     }),
   tool('agora_dependency',
@@ -125,7 +125,7 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       action: choices(
         'create', 'set_model', 'pause', 'resume', 'archive', 'list', 'audit_dm',
       ),
-      commandId: 'string', projectId: 'string', name: 'string', rootDir: 'string', pmAgentId: 'string',
+      commandId: 'string', projectId: 'string', name: 'string', rootDir: 'string', pmAgentId: 'string', agentId: 'string',
       engineKind: 'string', model: 'string', effort: choices('none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'),
     }, ['chief']),
   tool('agora_reorg',

@@ -212,6 +212,19 @@ export const ReconcileExecuteParamsSchema = z.object({
 });
 export type ReconcileExecuteParams = z.infer<typeof ReconcileExecuteParamsSchema>;
 
+export const RemoteReceiptSchema = z.object({
+  requestId: z.string().min(1).max(80),
+  owner: z.string().uuid(),
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+  outcome: z.object({ ok: z.boolean(), message: z.string().max(2000) }).optional(),
+});
+
+export const CompareQuorumSchema = z.object({
+  quorumMode: z.enum(['all', 'any', 'count']).optional(),
+  quorumThreshold: z.number().int().positive().optional(),
+}).refine(p => (p.quorumMode === 'count') === (p.quorumThreshold !== undefined),
+  'Use a positive quorumThreshold with count only');
+
 export const DaemonRpcRequestSchema = z
   .object({
     id: z.union([z.string().min(1), z.number().int()]),
@@ -235,6 +248,7 @@ export const DaemonRpcRequestSchema = z
       ),
       ...methods('worktree', 'create', 'list', 'merge', 'cleanup', 'operations', 'reconcile'),
       'preset.run',
+      'remote.receipt',
       ...methods('mcp', 'tools_list', 'tools_call'),
     ]),
     params: z.record(z.string(), z.unknown()).default({}),

@@ -143,6 +143,10 @@ export class UserWorkspace {
     if (input.mode === 'setup' && input.applyPreview) return org.team.applyPreview(chief, commandId);
     const text = input.text.trim();
     if (!text) invalid('EMPTY_GOAL', 'Enter a goal or message');
+    // The adapter caches discovery. Free-form wording never selects an engine by prefix.
+    if (/(?:gpt|gemini|claude|模型|model)/i.test(text)) {
+      await Promise.allSettled([org.models.discover('codex-app-server'), org.models.discover('agy-acp')]);
+    }
     if (input.mode !== 'run') {
       const blocked = org.models.holds.find(h => h.agentId === chief.agentId);
       if (blocked) return { modelRequests: [blocked], exitCode: 2 };

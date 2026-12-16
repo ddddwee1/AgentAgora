@@ -6,6 +6,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { auth } from './auth.mjs';
 
 const ASSETS = [
+  ['/sync.js', 'sync.js', 'text/javascript'],
   ['/composer.js', 'composer.js', 'text/javascript'],
   ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'],
   ['/markdown.js', 'markdown.js', 'text/javascript'], ['/marked.js', import.meta.resolve('marked'), 'text/javascript'],
@@ -126,7 +127,7 @@ export function createRelay({ origin, config, sessionFile, releaseId }) {
         hosts.set(id, { ws, workspace: msg.workspace, since: hosts.get(id)?.since ?? Date.now() });
         send(ws, { type: 'ready' });
         for (const v of viewers.values()) {
-          if (v.host === id && users.valid(v.session)) send(ws, { type: 'watch', viewer: v.id, body: { agent: v.agent } });
+          if (v.host === id && users.valid(v.session)) send(ws, { type: 'watch', viewer: v.id, body: { agent: v.agent, updates: v.updates } });
         }
         announce();
       },
@@ -146,6 +147,7 @@ export function createRelay({ origin, config, sessionFile, releaseId }) {
           disconnectView(view);
           if (hosts.has(msg.host)) {
             view.host = msg.host;
+            view.updates = msg.body?.updates === true;
             view.agent = typeof msg.body?.agent === 'string' ? msg.body.agent : undefined;
           }
         }

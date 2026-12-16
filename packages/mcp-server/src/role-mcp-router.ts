@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentPrincipal, EngineKind, KnowledgeKind, WaitGroupQuorum } from '@agora/protocol';
-import { formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
+import { CompareQuorumSchema, formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
 import {
   type AgoraOrchestrator, acceptedDependencyResults, consult, workerSelections, requireModel, teamInstructions, formatPmDmScope, PolicyForbiddenError, RevisionConflictError,
 } from '@agora/core';
@@ -271,7 +271,7 @@ export class RoleScopedMcpRouter {
               const project = store.getProject(projectId);
               if (project && project.status !== 'active') throw new PolicyForbiddenError('Project is not active');
               if (args.requestedWorkerIds !== undefined) {
-                const overrides = workerSelections(args.requestedWorkerIds, args.workerModels, store.getWave(waveId)?.goal ?? '');
+                const overrides = workerSelections(args.requestedWorkerIds, args.workerModels, store.getWave(waveId)?.goal ?? '', org.models.catalogs);
                 org.ensureRequestedWorkers(waveId, policyGate.projectCoordinator(projectId), args.requestedWorkerIds, overrides, projectId);
               }
               const targetPrincipal = store.getPrincipal(assignee);
@@ -370,7 +370,7 @@ export class RoleScopedMcpRouter {
             ...optional('acceptanceCriteria'),
           };
           if (kind === 'compare') return org.presetService.launch(principal, commandId, {
-            ...base, kind, workerIds: Array.isArray(args.workerIds) ? args.workerIds.map(String) : [],
+            ...base, kind, ...CompareQuorumSchema.parse(args), workerIds: Array.isArray(args.workerIds) ? args.workerIds.map(String) : [],
             ...(typeof args.useWorktrees === 'boolean' ? { useWorktrees: args.useWorktrees } : {}),
           });
           const target = typeof args.targetDir === 'string' ? { targetDir: args.targetDir } : {};
@@ -512,8 +512,13 @@ export class RoleScopedMcpRouter {
       }
       case 'agora_manage_project': {
         if (action === 'set_model') {
-          const pm = policyGate.resolveProjectPm(String(args.projectId));
-          return selectModel(pm.agentId);
+          const projectId = String(args.projectId);
+          const owner = policyGate.projectCoordinator(projectId);
+          if (owner.role === 'pm') return selectModel(owner.agentId);
+          const worker = store.getPrincipal(String(args.agentId));
+          if (!worker?.active || worker.role !== 'worker' || worker.projectId !== projectId)
+            throw new PolicyForbiddenError('无 PM 的项目请指定本项目 Worker 的 agentId');
+          return selectModel(worker.agentId);
         }
         if (action === 'audit_dm') {
           const scopeId = formatPmDmScope(String(args.projectA), String(args.projectB));
@@ -555,7 +560,7 @@ export class RoleScopedMcpRouter {
           const id = String(args.agentId);
           const specific = memberModel();
           const overrides = specific.engineKind ? { [id]: { adapter: specific.engineKind, model: args.model, effort: args.effort } } : undefined;
-          const selection = ownerWaveId ? workerSelections([id], overrides, store.getWave(ownerWaveId)!.goal)[id] : undefined;
+          const selection = ownerWaveId ? workerSelections([id], overrides, store.getWave(ownerWaveId)!.goal, org.models.catalogs)[id] : undefined;
           return topologyManager.createWorker(principal, commandId, {
             agentId: id, ownerWaveId, ...specific, ...selection,
             ...(Array.isArray(args.writableRoots) ? { writableRoots: args.writableRoots.map(String) } : {}),
