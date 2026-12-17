@@ -423,7 +423,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     const p1PmTok = auth.issue(p1Pm);
     const chiefTok = auth.issue(chief);
 
-    // 1) Real MCP agora_send directed to p1/w1 -> atomically writes event + channel_messages + inbox_deliveries!
+    // 1) Real MCP message directed to p1/w1 -> atomically writes event + channel_messages + inbox_deliveries!
     const sent = router.callTool(p1PmTok, 'agora_collaborate', {action:'message',
       scopeId: 'project:p1',
       agent: 'p1/w1',
@@ -879,12 +879,13 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     const r4Op = cur.ws.worktreeManager.listWorktreeOperations({ worktreeId: r4Wt.worktreeId })[0]!;
     expect(r4Op.phase).toBe('unknown');
 
-    // Real MCP resolve_internal(adopted) while targetTaskId has unknown merge -> REJECTED!
-    expect(() =>
-      routerR4.callTool(p2PmTokR4, 'agora_handoff', {
-        action: 'resolve_internal', requestId: mcpDepId, stage: 'adopted',
-      }),
-    ).toThrow(/WORKTREE_OPERATION_UNKNOWN|unsettled/i);
+    // An unassigned PM cannot force adoption. Independently, the engine must
+    // reject even an internal adoption while the merge state is unknown.
+    const directAdoption = { requestId: mcpDepId, stage: 'adopted' as const };
+    const tryAdoption = () => routerR4.callTool(p2PmTokR4, 'agora_handoff', {action:'resolve_internal', ...directAdoption});
+    expect(tryAdoption).toThrow(/当前处理契约/);
+    expect(() => cur.ws.waitGroupEngine.resolveInternalDependency('agent:p2/pm','unknown',directAdoption))
+      .toThrow(/WORKTREE_OPERATION_UNKNOWN|unsettled/i);
     expect(cur.ws.store.getWaitGroup(wgMcp.waitGroup.waitGroupId)?.status).toBe('collecting');
     expect(cur.ws.store.listResumeIntents('queued').filter((r) => r.taskId === p2Down.taskId)).toHaveLength(0);
 
@@ -907,12 +908,9 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
       }),
     ).toThrow(/MERGE_REACCEPTANCE_LOCKED|merge reacceptance/i);
 
-    // Real MCP resolve_internal(adopted) while M is still pending reacceptance -> REJECTED!
-    expect(() =>
-      routerR4.callTool(p2PmTokR4, 'agora_handoff', {
-        action: 'resolve_internal', requestId: mcpDepId, stage: 'adopted',
-      }),
-    ).toThrow(/MERGE_REACCEPTANCE_REQUIRED|reacceptance/i);
+    expect(tryAdoption).toThrow(/当前处理契约/);
+    expect(() => cur.ws.waitGroupEngine.resolveInternalDependency('agent:p2/pm','pending',directAdoption))
+      .toThrow(/MERGE_REACCEPTANCE_REQUIRED|reacceptance/i);
 
     // Real MCP review_artifact accepting M -> succeeds upstream AND releases downstream WaitGroup!
     const r4RevM = routerR4.callTool(p1PmTokR4, 'agora_handoff', {

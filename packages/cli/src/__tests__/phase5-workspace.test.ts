@@ -158,8 +158,19 @@ it('accepts Chief team configuration only from user conversation, not PMs or bac
     expect(router.listToolsForToken(auth.issue(a.org.store.getPrincipal('chief')!)).map(t=>t.name)).toContain('agora_configure');
     expect(() => invoke('main/pm')).toThrow();
     expect(invoke('chief')).toMatchObject({ preview: false, projects: ['web'] });
+    const configure=(action:string)=>router.callTool(auth.issue(a.org.store.getPrincipal('chief')!),
+      'agora_configure',{action,agent:'web/docs'});
+    configure('create');
+    expect(a.org.store.getPrincipal('web/docs')?.active).toBe(true);
+    expect(router.callTool(auth.issue(a.org.store.getPrincipal('chief')!), 'agora_configure',
+      {action:'update',agent:'web/docs',model:'gpt-6.3-astra'})).toMatchObject({to:'codex-app-server/gpt-6.3-astra'});
+    expect(readFileSync(a.configFile,'utf8')).toContain('docs');
+    configure('remove');
+    expect(a.org.store.getPrincipal('web/docs')?.active).toBe(false);
+    expect(readFileSync(a.configFile,'utf8')).not.toContain('docs');
   });
-  expect((await a.cli('chat', 'configure')).code).toBe(0);
+  const configured=await a.cli('chat','configure');
+  expect(configured.code,configured.err || configured.out).toBe(0);
   expect(a.org.store.getPrincipal('web/gemini')?.active).toBe(true);
   expect(a.org.store.listWaves()).toHaveLength(0);
 });
@@ -1109,7 +1120,8 @@ it('allows a trusted ordinary reviewer to test a clean snapshot without writing 
       } else if (id==='main/expert') {
         expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
         const token=auth.issue(a.org.store.getPrincipal(id)!);
-        expect(router.listToolsForToken(token).map(t=>t.name)).toContain('agora_check');
+        expect(router.listToolsForToken(token).find(t=>t.name==='agora_check')?.inputSchema)
+          .toMatchObject({properties:{name:{enum:['build','test']}}});
         const check=(name:string)=>router.callTool(token,'agora_check',{name}) as Promise<unknown>;
         await expect(check('test')).resolves.toMatchObject({ok:true,version,isolated:true});
         await expect(check('test')).resolves.toMatchObject({ok:true,version,reused:true});
@@ -1181,7 +1193,7 @@ it('exposes only relevant tools and can assign an independent Worker directly du
         router.callTool(token, 'agora_handoff', {action:'review_artifact',
           artifactId:/artifactId=(\S+)/.exec(c.prompt)![1], verdict:'accepted'});
       } else {
-        expect(tools.sort()).toEqual(['agora_board','agora_collaborate','agora_commit','agora_context','agora_library']);
+        expect(tools.filter(t=>t!=='agora_library').sort()).toEqual(['agora_board','agora_collaborate','agora_commit','agora_context']);
         if (turns.length === 1) {
           expect(() => router.callTool(token,'agora_configure',{action:'list'})).toThrow();
           a.collaborate(id,{action:'spawn', members:[{id:'author'},{id:'checker'}]});

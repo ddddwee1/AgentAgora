@@ -306,7 +306,7 @@ it.each(['all','any','count'] as const)('registers and replays one %s group thro
     store.upsertProject({projectId:'p',name:'test',rootDir:root,pmAgentId:'p/pm',status:'active'});
     const {waveId} = store.createWave({goal:'test group'});
     const [parent,...targets] = principals.map(({agentId})=>store.createTask({assignee:agentId,waveId,
-      projectId:'p',acceptor:'p/pm',title:'test',acceptanceCriteria:'test',delivery:'auto'}));
+      projectId:'p',acceptor:'p/pm',title:'test',acceptanceCriteria:'test',delivery:agentId==='p/author'?undefined:'auto'}));
     const token = auth.issue(principals[0]!);
     const context = (args={})=>router.callTool(token,'agora_context',args);
     expect(context()).toMatchObject({tasks:[]});
@@ -316,7 +316,11 @@ it.each(['all','any','count'] as const)('registers and replays one %s group thro
       action:'request',commandId:'group',items,partialPolicy:'use_partial',deadlineMs:2000,...args,
     });
     expect(()=>call()).toThrow();
-    vi.spyOn(org,'getActiveExecutionContextForAgent').mockReturnValue({
+    const active=vi.spyOn(org,'getActiveExecutionContextForAgent');
+    active.mockReturnValue({taskId:targets[0]!.taskId,attemptId:'att',turnId:'turn',waveId});
+    expect(()=>router.callTool(auth.issue(principals[1]!),'agora_handoff',{action:'request',items:items.slice(1)})).toThrow(/固定版本/);
+    expect(()=>router.callTool(token,'agora_handoff',{action:'list'})).toThrow();
+    active.mockReturnValue({
       taskId:parent!.taskId,attemptId:'att',turnId:'turn',waveId,
     });
     for (const invalid of [{items:[]},{items:[items[0],items[0]]},{items:[{...items[0],handlerAgentId:'p/two'}]},

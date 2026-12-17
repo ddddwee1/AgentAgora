@@ -313,8 +313,7 @@ export class MemberModels {
     const hold = holds.find(h => h.agentId === agentId);
     if (actor) {
       const caller = this.org.policyGate.assertPrincipalActive(actor);
-      const allowed = (caller.role === 'chief' && (target.role === 'pm' ||
-        (target.role === 'worker' && target.projectId && store.getProject(target.projectId)?.pmAgentId === null))) ||
+      const allowed = (caller.role === 'chief' && (target.role === 'pm' || target.role === 'worker')) ||
         (caller.role === 'pm' && target.role === 'worker' && caller.projectId === target.projectId);
       if (!allowed || hold || old.userSelected) throw new PolicyForbiddenError('A user model selection is required');
     }

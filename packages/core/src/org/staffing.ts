@@ -29,7 +29,7 @@ export function selectMembers(org: AgoraOrchestrator, project: string, args: Rec
     seen.add(id);
     const choice = m.model ? catalogChoice(m.model,org.models.catalogs,m.adapter,m.effort) : m;
     const model = choice.adapter ? {engineKind:choice.adapter, model:choice.model, effort:choice.effort} : undefined;
-    return {id, projectId, model};
+    return {id, projectId, model, text:m.text};
   });
 }
 
@@ -115,46 +115,54 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         if (selected.some(m=>m.projectId!==selected[0]!.projectId))
           deny('一次直接审阅请选同一项目，跨项目可在任务中直接询问');
         const reviews = selected.map(m=>consult(org,actor,{waveId,projectId:m.projectId,agentId:m.id,model:m.model,
-          text,itemId:args.itemId===undefined?undefined:validName(String(args.itemId),'item'),summarize:action==='review'}));
+          text:m.text ?? text,itemId:args.itemId===undefined?undefined:validName(String(args.itemId),'item'),summarize:action==='review'}));
         return {taskIds:reviews.map(r=>r.task.taskId),members:reviews.map(r=>r.reviewer)};
       }
-      if (selected.length!==1) invalid('INVALID_ASSIGNMENT','立项委派请明确一名负责人');
-      const {id:assignee,projectId,model} = selected[0]!;
-      const team = args.team===undefined ? [] : selectMembers(org,projectId,{members:args.team});
-      if (team.some(m=>m.projectId!==projectId)) deny('增员仅限目标项目');
-      if (model) team.push(selected[0]!);
-      if (team.length) org.ensureRequestedWorkers(waveId,policyGate.projectCoordinator(projectId),
-        team.map(m=>m.id),Object.fromEntries(team.filter(m=>m.model).map(m=>[m.id,m.model!])),projectId);
-      const target = store.getPrincipal(assignee);
-      const entry = store.getProject(projectId)!;
-      if (!target?.active || target.role==='chief' || target.projectId!==projectId ||
-          (target.ownerWaveId && target.ownerWaveId!==waveId) || (target.projectEpoch??1)!==(entry.epoch??1))
-        deny('执行人必须是当前项目和目标的活跃成员');
-      const reviewer = requestedReviewer(org,target,waveId,args.reviewerWorkerId as string|undefined,args.acceptor as string|undefined);
-      const readOnly = args.readOnly===true || !!store.getSetting('readOnly.wave:'+waveId);
-      if (args.worktree && (args.scopeDir || args.targetDir || readOnly)) deny('独立副本不能与目录限制或只读同时指定');
-      if (args.scopeDir && (target.role!=='worker' || args.targetDir || readOnly)) deny('scopeDir 仅用于可写 Worker');
-      const targetDir = args.scopeDir ? narrowScope(target.fileScope.writableRoots,String(args.scopeDir)) :
-        typeof args.targetDir==='string' ? args.targetDir : null;
-      if (targetDir && !args.scopeDir && !target.fileScope.writableRoots.includes(targetDir)) deny('目标目录不属于执行人');
-      const acceptor = target.role==='pm' ? policyGate.validatePmTask(target,{
-        projectId,targetDir,acceptor:reviewer ?? (actor.role==='chief'?actor.agentId:undefined),
-      }) : reviewer ?? actor.agentId;
-      if (acceptor===assignee) deny('执行人不能自行验收');
-      const criteria=String(args.acceptanceCriteria??text);
-      if (!readOnly && actor.role==='chief' && target.role==='pm' && !reviewer) {
-        if (args.worktree && org.config.projects[projectId]?.collaboration && org.config.projects[projectId]?.collaboration?.mode!=='direct')
-          deny('请直接指定副本执行人');
-        const review=org.team.launchReview(actor,commandId,projectId,waveId,text,criteria,targetDir??undefined);
-        if (review) return {taskIds:review.createdTasks.map(t=>t.taskId)};
-      }
-      const delivery = reviewer || org.config.projects[projectId]?.review==='required' || store.getSetting('review.wave:'+waveId)==='required'
-        ? 'required' : ReviewModeSchema.optional().parse(args.review)??'auto';
-      const task=store.createTask({waveId,projectId,title:text,assignee,acceptor,acceptanceCriteria:criteria,
-        readOnly,delivery,required:!!reviewer||args.required!==false,targetDir});
-      if (args.worktree===true) org.parallel.isolate(task);
-      else if (args.scopeDir) store.setSetting('narrowScope:'+task.taskId,targetDir);
-      return {taskIds:[task.taskId],members:[requireModel(org,target)]};
+      if (selected.length > 1 && (args.team || args.reviewerWorkerId || args.acceptor))
+        invalid('INVALID_ASSIGNMENT','指定随行成员或独立验收人时，请选一名负责人');
+      const assignments = selected.map(member => {
+        const {id:assignee,projectId,model} = member;
+        const goal = member.text ?? text;
+        const team = args.team===undefined ? [] : selectMembers(org,projectId,{members:args.team});
+        if (team.some(m=>m.projectId!==projectId)) deny('增员仅限目标项目');
+        if (model) team.push(member);
+        if (team.length) org.ensureRequestedWorkers(waveId,policyGate.projectCoordinator(projectId),
+          team.map(m=>m.id),Object.fromEntries(team.filter(m=>m.model).map(m=>[m.id,m.model!])),projectId);
+        const target = store.getPrincipal(assignee);
+        const entry = store.getProject(projectId)!;
+        if (!target?.active || target.role==='chief' || target.projectId!==projectId ||
+            (target.ownerWaveId && target.ownerWaveId!==waveId) || (target.projectEpoch??1)!==(entry.epoch??1))
+          deny('执行人必须是当前项目和目标的活跃成员');
+        const reviewer = requestedReviewer(org,target,waveId,args.reviewerWorkerId as string|undefined,args.acceptor as string|undefined);
+        const readOnly = args.readOnly===true || !!store.getSetting('readOnly.wave:'+waveId);
+        if (args.worktree && (args.scopeDir || args.targetDir || readOnly)) deny('独立副本不能与目录限制或只读同时指定');
+        if (args.scopeDir && (target.role!=='worker' || args.targetDir || readOnly)) deny('scopeDir 仅用于可写 Worker');
+        const targetDir = args.scopeDir ? narrowScope(target.fileScope.writableRoots,String(args.scopeDir)) :
+          typeof args.targetDir==='string' ? args.targetDir : null;
+        if (targetDir && !args.scopeDir && !target.fileScope.writableRoots.includes(targetDir)) deny('目标目录不属于执行人');
+        const acceptor = target.role==='pm' ? policyGate.validatePmTask(target,{
+          projectId,targetDir,acceptor:reviewer ?? (actor.role==='chief'?actor.agentId:undefined),
+        }) : reviewer ?? actor.agentId;
+        if (acceptor===assignee) deny('执行人不能自行验收');
+        const criteria=String(args.acceptanceCriteria??goal);
+        if (!readOnly && actor.role==='chief' && target.role==='pm' && !reviewer) {
+          if (args.worktree && org.config.projects[projectId]?.collaboration && org.config.projects[projectId]?.collaboration?.mode!=='direct')
+            deny('请直接指定副本执行人');
+          if (selected.length > 1 && org.config.projects[projectId]?.collaboration && org.config.projects[projectId]?.collaboration?.mode!=='direct')
+            deny('项目已有指定评审流程，请单独委派其负责人');
+          const review=org.team.launchReview(actor,commandId,projectId,waveId,goal,criteria,targetDir??undefined);
+          if (review) return {tasks:review.createdTasks.map(t => required(store.getTask(t.taskId),"Task",t.taskId))};
+        }
+        const delivery = reviewer || org.config.projects[projectId]?.review==='required' || store.getSetting('review.wave:'+waveId)==='required'
+          ? 'required' : ReviewModeSchema.optional().parse(args.review)??'auto';
+        const task=store.createTask({waveId,projectId,title:goal,assignee,acceptor,acceptanceCriteria:criteria,
+          readOnly,delivery,required:!!reviewer||args.required!==false,targetDir});
+        if (args.scopeDir) store.setSetting('narrowScope:'+task.taskId,targetDir);
+        return {tasks:[task],member:requireModel(org,target,model)};
+      });
+      const tasks = assignments.flatMap(a=>a.tasks);
+      org.parallel.allocate(tasks,args.worktree);
+      return {taskIds:tasks.map(t=>t.taskId), members:assignments.flatMap(a=>a.member ? [a.member] : [])};
     }});
   return {replayed,...result};
 }

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { AgentPrincipal } from '@agora/protocol';
 import { DependencyRequestSchema, formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, readLibrary, acceptedDependencyResults, canCheckCopy, deliveryMode, collaborate, teamInstructions, PolicyForbiddenError, writeBoardItem, messageText, sharedBoard, RevisionConflictError, trustLevel,
+  type AgoraOrchestrator, catalogChoice, hasLibrary, readLibrary, acceptedDependencyResults, taskChecks, deliveryMode, collaborate, teamInstructions, PolicyForbiddenError, writeBoardItem, messageText, sharedBoard, RevisionConflictError, trustLevel,
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
 
@@ -45,8 +45,9 @@ export class RoleScopedMcpRouter {
     if (store.getSetting('formalReview:' + task.taskId)) return sessionCatalog(role,'formal');
     const readOnly = org.isReadOnlyTask(task);
     return sessionCatalog(role,readOnly ? 'readonly' : 'task',{
-      fixed, frozen, checks:readOnly ? canCheckCopy(store,task) : !!store.getSetting('local.checks'),
-      commit:!readOnly && (fixed || !!task.targetDir || trustLevel(store)==='strict' || !!org.parallel.state(task.taskId)),
+      library:role!=='chief' && hasLibrary(org.parallel.state(task.taskId) ? task.targetDir ?? undefined : store.getProject(task.projectId)?.rootDir),
+      fixed, frozen, checks:taskChecks(store,task,readOnly),
+      commit:!readOnly && (fixed || trustLevel(store)==='strict' || !!store.getSetting('narrowScope:'+task.taskId) || !!org.parallel.state(task.taskId)),
       configure:role==='chief' && store.getSetting('interactive:' + task.taskId) === true,
     });
   }
@@ -115,7 +116,7 @@ export class RoleScopedMcpRouter {
         if (view === 'channel') {
           if (args.evidenceRef !== undefined) throw new PolicyForbiddenError('请单独读取交付物');
           const scopeId = text('scopeId') ?? '';
-          const audit = principal.role==='chief' && scopeId.startsWith('pm-dm:');
+          const audit = principal.role==='chief' && args.audit===true && scopeId.startsWith('pm-dm:');
           policyGate.assertCanReadChannel(principal, scopeId, {audit});
           const limit = Number.isSafeInteger(args.limit) ? Math.max(1,Math.min(200,Number(args.limit))) : 20;
           return {scopeId,messages:store.listChannelMessages(scopeId,limit,audit ? 0 : policyGate.channelStart(scopeId))};
@@ -183,6 +184,9 @@ export class RoleScopedMcpRouter {
       }
 
       case 'agora_board': {
+        if (['list_contracts','publish_contract'].includes(action) &&
+            (principal.role!=='pm' || !org.coordinatingContract(principal.agentId)))
+          throw new PolicyForbiddenError('仅当前处理契约的负责人可以操作');
         if (action === 'list_contracts') {
           policyGate.assertCanAccessBoard(principal, 'council', 'read');
           const contractId = text('contractId');
@@ -269,19 +273,10 @@ export class RoleScopedMcpRouter {
           return { ...reviewed, artifact };
         }
 
-        // Only explicit contract tasks use the formal dependency protocol.
-        if (action === 'list') {
-          const { role, projectId } = principal;
-          if (role === 'chief') return { internal: store.listDependencies(), external: store.listExternalDependencies() };
-          const tasks = new Set(store.listTasks({ projectId: projectId! }).map(t => t.taskId));
-          const internal = store.listDependencies().filter(d => tasks.has(d.requesterTaskId));
-          if (role !== 'pm') return { internal };
-          const external = store.listExternalDependencies().filter(e => e.fromProjectId === projectId || e.toProjectId === projectId);
-          return { internal, external };
-        }
-
         if (action === 'request') {
-          if (!execution) throw new PolicyForbiddenError('只能为当前任务登记依赖');
+          const parent = execution && store.getTask(execution.taskId);
+          if (!execution || !parent || deliveryMode(store,parent)!=='fixed')
+            throw new PolicyForbiddenError('只为固定版本交付登记正式依赖，普通问答请直接协作');
           const request = DependencyRequestSchema.parse(args);
           const {items, deadlineMs, partialPolicy} = request;
           const quorum = request.quorum ?? {mode:'all', threshold:items.length};
@@ -309,7 +304,32 @@ export class RoleScopedMcpRouter {
           });
         }
 
+        if (principal.role!=='pm' || !org.coordinatingContract(principal.agentId))
+          throw new PolicyForbiddenError('仅当前处理契约的负责人可以操作');
+        const waveId=org.memberWave(principal.agentId);
+        const current = (id:string) => {
+          const dep=store.getDependency(id);
+          return waveId && dep && !dep.targetTaskId && dep.contractId!=='human-plan-approval' &&
+            store.getTask(dep.requesterTaskId)?.waveId===waveId ? dep : undefined;
+        };
+        const assigned = (id:string) => {
+          const dep=current(id);
+          if (dep?.handlerAgentId!==principal.agentId) throw new PolicyForbiddenError('只能处理本轮指派给自己的正式请求');
+          return dep;
+        };
+        if (action === 'list') {
+          const internal=store.listDependencies().filter(d=>d.handlerAgentId===principal.agentId && current(d.requestId));
+          const external=store.listExternalDependencies().filter(e=>(e.fromPmId===principal.agentId || e.toPmId===principal.agentId) &&
+            e.internalRequestId && current(e.internalRequestId)?.externalRequestId===e.externalRequestId);
+          return {internal,external};
+        }
+        if (action==='offer' || action==='reject_offer') {
+          const ext=store.getExternalDependency(String(args.externalRequestId));
+          if (!ext?.internalRequestId || current(ext.internalRequestId)?.externalRequestId!==ext.externalRequestId)
+            throw new PolicyForbiddenError('请选择本轮的契约请求');
+        }
         if (action === 'request_external') {
+          assigned(String(args.internalRequestId));
           return waitGroupEngine.createExternalDependencyRequest(principal, commandId, {
             ...optional('internalRequestId'),
             toProjectId: String(args.toProjectId),
@@ -334,6 +354,8 @@ export class RoleScopedMcpRouter {
         }
 
         if (action === 'adopt') {
+          const dep=assigned(String(args.internalRequestId));
+          if (dep.externalRequestId!==args.externalRequestId) throw new PolicyForbiddenError('内外部请求不匹配');
           return waitGroupEngine.adoptExternalDependency(principal, commandId, {
             externalRequestId: String(args.externalRequestId),
             internalRequestId: String(args.internalRequestId),
@@ -357,9 +379,9 @@ export class RoleScopedMcpRouter {
           const requestId = String(args.requestId);
           if (typeof args.stage !== 'string' || !['adopted','rejected','cancelled','timed_out'].includes(args.stage))
             throw new Error('请指定有效的依赖处理结果');
-          if (store.getDependency(requestId)?.contractId === 'human-plan-approval') {
-            throw new PolicyForbiddenError('Human plan approval gates can only be settled via human approval decision');
-          }
+          const dep=assigned(requestId);
+          if (dep.externalRequestId && args.stage==='adopted')
+            throw new PolicyForbiddenError('外部契约需要核对并采纳对应版本');
           return waitGroupEngine.resolveInternalDependency(actorKey, commandId, {
             requestId,
             stage: args.stage as 'adopted' | 'rejected' | 'cancelled' | 'timed_out',
@@ -395,12 +417,21 @@ export class RoleScopedMcpRouter {
           throw new PolicyForbiddenError('请选择获准的项目');
         const agentId = id && (id.includes('/') ? id : projectId+'/'+id);
         if (agentId && !agentId.startsWith(projectId+'/')) throw new PolicyForbiddenError('成员不属于该项目');
-        const choice = args.adapter || args.model || args.effort ? ModelChoiceSchema.parse(args) : undefined;
+        const choice = args.model && !args.adapter
+          ? catalogChoice(String(args.model),org.models.catalogs,undefined,ModelChoiceSchema.shape.effort.parse(args.effort))
+          : args.adapter || args.model || args.effort ? ModelChoiceSchema.parse(args) : undefined;
         const model = choice ? {engineKind:choice.adapter,model:choice.model,effort:choice.effort} : {};
+        if (chief && agentId && (action==='create'||action==='remove')) {
+          if (store.getProject(projectId)?.status!=='active') throw new Error('请选择活跃项目');
+          if (action==='create' && store.getPrincipal(agentId)) throw new Error('成员已存在，请使用 update');
+          const patch = action==='create' ? {workers:{[agentId]:choice??{}}} : {removeWorkers:[agentId]};
+          const {yaml:_document,...receipt}=org.team.configure(principal,commandId,JSON.stringify({projects:{[projectId]:patch}}),false);
+          return receipt;
+        }
         if (action==='create') {
           if (agentId) {
             const ownerWaveId = org.memberWave(principal.agentId);
-            if (chief || (!ownerWaveId && store.getSetting('root')))
+            if (!ownerWaveId && store.getSetting('root'))
               throw new PolicyForbiddenError('固定成员用 preview/apply，临时成员用 spawn');
             return topologyManager.createWorker(principal,commandId,{agentId,ownerWaveId,...model});
           }

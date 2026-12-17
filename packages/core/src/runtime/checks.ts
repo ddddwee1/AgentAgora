@@ -9,7 +9,7 @@ import { gitRead, observeCheckout, listDependencyLockfiles } from '../worktree/g
 
 import type { StoredTask } from '../store/state-store.js';
 import { deny, invalid } from '../support.js';
-import { trustLevel } from './trust.js';
+import { trustLevel, writeRoot } from './trust.js';
 
 export const checkNames = ['typecheck', 'build', 'test', 'verify'] as const;
 
@@ -35,6 +35,15 @@ export function canCheckCopy(store: WorkspaceStateStore, task: StoredTask) {
     task.helper?.action === 'review' &&
     store.getProject(task.projectId)?.rootDir === store.getSetting('root') &&
     !!store.getSetting('local.checks') && trustLevel(store) !== 'strict';
+}
+
+// Keep the menu and the prompt aligned with the checks allowed for this checkout.
+export function taskChecks(store:WorkspaceStateStore, task:StoredTask, readOnly:boolean) {
+  const scripts=store.getSetting<Record<string,string>>('local.checks');
+  if (!scripts || trustLevel(store)==='strict') return [];
+  const agent=store.getPrincipal(task.assignee);
+  if (!agent || (readOnly ? !canCheckCopy(store,task) : writeRoot(store,agent,task)!==store.getSetting('root'))) return [];
+  return checkNames.filter(name=>scripts[name]);
 }
 
 export interface CheckResult { name: string; ok: boolean; output: string; version: string | null; reused?: boolean; isolated?: boolean }

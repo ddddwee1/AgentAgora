@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import type {
@@ -24,6 +25,8 @@ import {
 import { evaluateIsolationCapabilities, type VerifiedReadIsolation, type VerifiedWriteIsolation } from './isolation.js';
 import { type JsonObject, JsonRpcStdioTransport, type SpawnFunction } from './json-rpc-stdio.js';
 import { makeApprovalRef, requestKey } from './protocol-utils.js';
+
+const packageVersion: string = createRequire(import.meta.url)('../package.json').version;
 
 type TerminalType = 'turn.completed' | 'turn.cancelled' | 'turn.failed';
 type TerminalPayload<T extends TerminalType> = Omit<
@@ -316,7 +319,7 @@ export abstract class StdioSessionProviderBase<
   protected onBeforeTransportExit(_session: TSession, _active: TTurn): void {}
 
   protected clientInfo(): JsonObject {
-    return { name: this.options.clientName ?? 'agent-agora', version: this.options.clientVersion ?? '0.1.0' };
+    return { name: this.options.clientName ?? 'agent-agora', version: this.options.clientVersion ?? packageVersion };
   }
 
   protected override async openSessionUnlocked(

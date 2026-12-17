@@ -387,16 +387,15 @@ export class WaitGroupEngine extends ExternalDependencies {
       if (existingSameTurn) conflict('DUPLICATE_TURN_WAIT_GROUP',
         `Task "${task.taskId}" (rev=${task.revision}, turn=${input.originTurnId}) already has an active WaitGroup "${existingSameTurn.waitGroupId}"`);
 
-      // A direct helper request may address a sibling project sharing this checkout.
+      // A cross-project reply must be bound to the requested child and its actual assignee.
       for (const item of input.items) {
         const handler = this.store.getPrincipal(item.handlerAgentId);
         if (!handler || !handler.active) deny(`Unknown or inactive handler "${item.handlerAgentId}"`);
-        if (verified.role === 'worker' && handler.projectId !== verified.projectId &&
-            !(item.targetTaskId && this.store.getTask(item.targetTaskId)?.helper?.parent === task.taskId &&
-              (this.policyGate.sharesCheckout(handler.projectId, verified.projectId) ||
-                (this.policyGate.canContact(handler.projectId,verified.projectId) &&
-                  this.store.getTask(item.targetTaskId)?.readOnly === true &&
-                  this.store.getTask(item.targetTaskId)?.assignee === handler.agentId))))
+        if (verified.role !== 'worker' || handler.projectId === verified.projectId) continue;
+        const target = item.targetTaskId && this.store.getTask(item.targetTaskId);
+        if (!target || target.helper?.parent !== task.taskId || target.assignee !== handler.agentId ||
+            !this.policyGate.canContact(handler.projectId,verified.projectId) ||
+            (!target.readOnly && !this.policyGate.sharesCheckout(handler.projectId,verified.projectId)))
           deny(`Worker "${verified.agentId}" cannot register dependency directly with cross-project agent "${item.handlerAgentId}"`);
       }
 

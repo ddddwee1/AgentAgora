@@ -550,6 +550,7 @@ export class AgoraOrchestrator {
 
   memberWave(agentId: string) {
     return this.getActiveExecutionContextForAgent(agentId)?.waveId ??
+      (this.conversation?.agentId === agentId ? this.conversation.waveId : undefined) ??
       [...this.sessions.activeCoordinationExecutions.values()].find(e => e.agentId === agentId)?.waveId;
   }
 
@@ -1204,8 +1205,7 @@ export class AgoraOrchestrator {
     return { snapshot, missedEvents, unsubscribe };
   }
 
-  /** Freeze new turns during upgrades. Existing attempts keep their locks until they finish. */
-  librarySignal(agentId?: string) {
+  librarySignal(agentId?: string): AbortSignal {
     const signal = this.libraryReads.signal;
     if (agentId) {
       for (const turns of [this.sessions.activeTaskExecutions, this.sessions.activeCoordinationExecutions])
@@ -1215,6 +1215,7 @@ export class AgoraOrchestrator {
     return signal;
   }
 
+  /** Freeze new turns during upgrades. Existing attempts keep their locks until they finish. */
   beginUpgrade() {
     this.libraryReads.abort();
     this.draining ??= new Set(this.activeWaveRuns.keys());

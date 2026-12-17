@@ -43,7 +43,9 @@ export const ModelChoiceSchema = z.object({
   effort: EffortSchema.optional(),
 });
 export type ModelChoice = z.infer<typeof ModelChoiceSchema>;
-export const MembersSchema = ModelChoiceSchema.partial().extend({ id: z.string().trim().min(1).optional() })
+export const MembersSchema = ModelChoiceSchema.partial().extend({
+  id: z.string().trim().min(1).optional(), text: z.string().trim().min(1).optional(),
+})
   .strict().refine(m => (m.id || m.adapter || m.model) && (!m.effort || m.adapter || m.model)).array().nonempty();
 export const AgentTemplateConfigSchema = ModelChoiceSchema.extend({
   fallbacks: z.array(ModelChoiceSchema.extend({ model: z.string().min(1) })).optional(),
@@ -90,7 +92,7 @@ export const TeamPatchSchema = z.object({
   projects: z.record(z.string(), ProjectConfigSchema.extend({
     pm: TeamAgentSchema.nullable().optional(),
     worker: TeamAgentSchema.optional(),
-    workers: z.record(z.string(), TeamAgentSchema).optional(),
+    workers: z.record(z.string(), z.union([TeamAgentSchema,InheritedWorkerTemplateSchema])).optional(),
     removeWorkers: z.array(z.string().min(1)).optional(),
     replaceWorkers: z.boolean().optional(),
   }).strict()).default({}),

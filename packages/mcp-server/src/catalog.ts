@@ -15,21 +15,21 @@ function tool(name:string,description:string,fields:Record<string,Property>,requ
 }
 
 const member = {type:'object',additionalProperties:false,properties:{
-  id:{type:'string'},adapter:choices('codex-app-server','agy-acp'),model:{type:'string'},effort:{type:'string'},
+  id:{type:'string'},text:{type:'string'},adapter:choices('codex-app-server','agy-acp'),model:{type:'string'},effort:{type:'string'},
 }};
 const members = {type:'array',minItems:1,items:member};
-const context = tool('agora_context','当前任务、成员、历史或频道。单传 evidenceRef 查已采纳的交付。',
-  {view:choices('tasks','roster','history','channel'),scopeId:'string',limit:'integer',evidenceRef:'string'});
+const context = (role:AgentRole) => tool('agora_context','当前任务、成员、历史或频道。单传 evidenceRef 查已采纳的交付。',
+  {view:choices('tasks','roster','history','channel'),scopeId:'string',limit:'integer',evidenceRef:'string',...(role==='chief'?{audit:'boolean'}:{})});
 const library = tool('agora_library','搜已发布知识。project 查草稿，local 查本机资料。用结果的 path 和 ref 核对原文。',
   {action:choices('search','list','read'),query:'string',scope:choices('shared','project','local'),path:'string',ref:'string',projectId:'string'});
-const check = tool('agora_check','在受控目录运行登记的检查，复用相同提交的结果。',
-  {name:choices('verify','typecheck','build','test'),fresh:'boolean'},['name']);
+const check = (names:string[]) => tool('agora_check','在受控目录运行登记的检查，复用相同提交的结果。',
+  {name:choices(...names),fresh:'boolean'},['name']);
 const commit = tool('agora_commit','仅提交本任务指定文件，保留已有改动。',{files:strings,message:'string'},['files','message']);
 const decision = tool('agora_handoff','只裁决本次指定版本。退回时在 note 写清原因。',
   {action:choices('review_artifact'),artifactId:'string',verdict:choices('accepted','rejected'),note:'string'},['action','artifactId','verdict']);
 
 type Profile = 'normal' | 'idle' | 'review' | 'peer' | 'readonly' | 'formal' | 'task' | 'consult';
-type Options = {checks?:boolean; fixed?:boolean; configure?:boolean; frozen?:boolean; contracts?:boolean; commit?:boolean};
+type Options = {library?:boolean; checks?:string[]; fixed?:boolean; configure?:boolean; frozen?:boolean; contracts?:boolean; commit?:boolean};
 
 function board(role:AgentRole, frozen:boolean, contracts:boolean) {
   if (frozen) return tool('agora_board','查看看板。',{action:choices('read'),scopeId:'string',itemId:'string'});
@@ -44,11 +44,12 @@ function collaboration(role:AgentRole, running:boolean, writable:boolean) {
   const actions = running ? ['ask','review','delegate','message','spawn','wait'] :
     role==='chief' ? ['ask','review','delegate','message'] : role==='pm' ? ['delegate','message'] : ['message'];
   return tool('agora_collaborate',
-    (running ? '默认等结果自动继续。并行自办用 wait:false，之后 wait。' : 'ask 单次咨询，review 交回你汇总，delegate 派单。') +
-    'text 写要求，agent 指定成员，或 members 批量指定人选和型号。message 留言，指定 scopeId 且无收件人时广播。',
+    (running ? '默认等结果自动继续。并行自办用 wait:false，之后 wait。' :
+      role==='chief' ? 'ask 单次咨询，review 交回你汇总，delegate 派单。' : 'delegate 派单。') +
+    'text 写要求，agent 指定成员，或 members 逐人指定型号与分工。message 可指定 scopeId 广播。',
     {action:choices(...actions),text:'string',agent:'string',scopeId:'string',
-      ...(running||role!=='worker'?{members,itemId:'string',required:'boolean'}:{}),
-      ...(running ? {revision:'integer',wait:'boolean',taskIds:strings} : role!=='worker'?{projectId:'string',team:members,readOnly:'boolean'}:{}),
+      members,required:'boolean',...(running||role==='chief'?{itemId:'string'}:{}),
+      ...(running ? {revision:'integer',wait:'boolean',taskIds:strings} : role==='chief'?{projectId:'string',team:members,readOnly:'boolean'}:{readOnly:'boolean'}),
       ...(writable ? {scopeDir:'string',worktree:'boolean',reviewerWorkerId:'string',...(running?{fix:'boolean'}:{})} : {})},['action']);
 }
 
@@ -85,11 +86,13 @@ export function sessionCatalog(role:AgentRole, profile:Profile, opts:Options={})
   if(profile==='consult'||profile==='formal') return [tool('agora_context','查看指定任务。',{}),
     ...(profile==='formal'||opts.fixed?[delivery(profile==='formal',false)]:[])];
   const running=profile==='task'||profile==='readonly';
-  const tools=[context,board(role,!!opts.frozen,!!opts.contracts),library];
+  if(profile==='idle') return [context(role)];
+  const tools=[context(role),board(role,!!opts.frozen,!!opts.contracts)];
+  if(role==='chief'||opts.library) tools.push(library);
   if(opts.frozen) return tools;
-  tools.push(collaboration(role,running,profile!=='readonly'&&profile!=='idle'));
+  tools.push(collaboration(role,running,profile!=='readonly'));
   if(opts.configure) tools.push(configure(role));
-  if(opts.checks) tools.push(check);
+  if(opts.checks?.length) tools.push(check(opts.checks));
   if(opts.commit) tools.push(commit);
   if(opts.fixed||opts.contracts) tools.push(delivery(false,!!opts.contracts));
   return tools;

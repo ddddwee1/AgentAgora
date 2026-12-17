@@ -67,6 +67,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       (args.projectId && args.projectId!==projectId)) invalid('INVALID_SCOPE','任务内请用完整成员名指定同伴');
   if (args.readOnly !== undefined && typeof args.readOnly!=='boolean') invalid('INVALID_SCOPE','readOnly 应为布尔值');
   const actorKey = formatAgentActorKey(actor.agentId);
+  const pending = { waiting:true, next:'结果会自动送达，本轮简短确认即可。' };
   function wait(tasks: StoredTask[]) {
     org.waitGroupEngine.requestInternalDependencies(actor, commandId + ':wait', {
       taskId, originTurnId: active!.turnId, quorum: { mode: 'all', threshold: tasks.length },
@@ -74,11 +75,19 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
     });
     // A background task may have completed before its caller decided to wait.
     for (const t of tasks) if (t.status === 'succeeded') org.waitGroupEngine.onTargetTaskSucceeded(t.taskId);
-    return {taskIds: tasks.map(t => t.taskId), wait: '请结束本轮，结果到齐后自动继续。'};
+    return pending;
   }
   const { replayed, result } = store.executeIdempotentCommand({ actorKey, commandId, commandType: 'collaborate',
     payload: { ...args, attemptId: active.attemptId }, handler: () => {
       if (action === 'wait') {
+        const group = store.listWaitGroups({taskId,originTurnId:active.turnId,status:'collecting'})[0];
+        if (group) {
+          if (args.taskIds !== undefined) {
+            const waiting = new Set(store.listDependencies({waitGroupId:group.waitGroupId}).map(d=>d.targetTaskId));
+            if (!names(args.taskIds).every(id=>waiting.has(id))) deny('已在等待其他协作结果');
+          }
+          return pending;
+        }
         const ids = args.taskIds === undefined ? store.listTasks({waveId})
           .filter(t=>t.helper?.parent===taskId && t.helper.background).map(t=>t.taskId) : names(args.taskIds);
         if (!ids.length) return {waiting:false,results:[]};
@@ -160,7 +169,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
           deny('独立验收人不能参与实现。可请其只读评审，或另选执行者');
         t = t.helper ? store.getTask(t.helper.parent) : null;
       }
-      const tasks = members.map(m => {
+      const tasks = members.map((m,index) => {
         const projectId = m.projectId!;
         if (ancestry.has(m.agentId)) deny('请直接给上游成员留言，避免循环委派');
         const writable = write && !readOnly;
@@ -180,16 +189,18 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         const reviewer = requestedReviewer(org, m, waveId, peer);
         const acceptor = reviewer ?? (m.role === 'pm' ? store.listPrincipals().find(p => p.active && p.role === 'chief')!.agentId :
           policyGate.projectCoordinator(projectId).agentId);
-        const task = store.createTask({ waveId, projectId, title: text, acceptanceCriteria: text, targetDir,
+        const goal = selected[index]!.text ?? text;
+        const task = store.createTask({ waveId, projectId, title: goal, acceptanceCriteria: goal, targetDir,
           required: !!reviewer || (typeof args.required === 'boolean' ? args.required : write),
           helper: { parent: taskId, action, itemId, itemRevision, background: args.wait === false },
           assignee: m.agentId, acceptor, readOnly: !writable,
           delivery: reviewer || ReviewModeSchema.optional().parse(args.review)==='required' ||
             store.getSetting('review.wave:'+waveId)==='required' ? 'required' : org.config.projects[projectId]?.review ?? 'auto' });
-        if (args.worktree) org.parallel.isolate(task, taskId);
-        else if (targetDir) store.setSetting('narrowScope:' + task.taskId, targetDir);
+        if (!args.worktree && targetDir && (args.scopeDir || targetDir !== store.getProject(projectId)?.rootDir))
+          store.setSetting('narrowScope:' + task.taskId, targetDir);
         return task;
       });
+      org.parallel.allocate(tasks,args.worktree,taskId);
       const receipt = args.wait === false ? {taskIds: tasks.map(t => t.taskId), waiting:false} : wait(tasks);
       return bindings.length ? { ...receipt, members: bindings } : receipt;
     } });

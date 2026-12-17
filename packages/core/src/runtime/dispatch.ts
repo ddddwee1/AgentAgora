@@ -1063,7 +1063,10 @@ export class TurnDispatcher {
       activeCoord = {
         ...startExecution(agentId, hostSessionId, turnId, ownerToken, provider, input.signal),
         peerArtifactId: peerId,
-        coordinatingContract: /^\[COORD:(INTERNAL_DEP|EXTERNAL_DEP_INBOUND|EXTERNAL_OFFER)\]/.test(input.prompt),
+        coordinatingContract: /^\[COORD:(INTERNAL_DEP|EXTERNAL_DEP_INBOUND|EXTERNAL_OFFER)\]/.test(input.prompt) ||
+          (input.prompt.startsWith('[COORD:HUMAN_ANSWER]') && store.listDependencies().some(d =>
+            d.handlerAgentId===agentId && !d.targetTaskId && d.stage==='requested' &&
+            store.getTask(d.requesterTaskId)?.waveId===input.waveId)),
         review,
         waveId: input.waveId,
         principalGeneration: principal.generation,

@@ -1,3 +1,4 @@
+import { trustLevel } from '../runtime/trust.js';
 import { conflict } from '../support.js';
 import { installDependencies, type InstallLifecycleHooks, InstallCleanExitError, runCheck } from '../runtime/checks.js';
 import { randomUUID } from 'node:crypto';
@@ -127,8 +128,34 @@ export class ParallelWorktrees {
     }
   }
 
-  // Only a caller asking for an isolated writer pays for a checkout. Never
-  // downgrade an invalid isolation request to a write in the original directory.
+  // Isolate competing writers as one unit. Explicit requests never fall back
+  // to writing in the original checkout. Other tasks keep their normal locks.
+  allocate(tasks: StoredTask[], requested: unknown, ownerTaskId?: string) {
+    if (requested === true) {
+      for (const task of tasks) this.isolate(task, ownerTaskId);
+      return;
+    }
+    if (requested !== undefined || tasks.length < 2 || this.org.config.runtime.concurrency.worker < 2 ||
+        trustLevel(this.store) !== 'autonomous') return;
+    const groups = new Map<string, StoredTask[]>();
+    for (const task of tasks) {
+      const root = this.store.getProject(task.projectId)?.rootDir;
+      if (!root || this.org.isReadOnlyTask(task) || (task.targetDir && task.targetDir !== root) ||
+          this.store.getSetting('narrowScope:' + task.taskId)) continue;
+      const group = groups.get(root) ?? [];
+      group.push(task);
+      groups.set(root, group);
+    }
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      try {
+        this.store.transaction(() => { for (const task of group) this.isolate(task, ownerTaskId); });
+      } catch (e) {
+        if (!(e instanceof AgoraCoreError && ['WORKTREE_DIRTY','LOCK_HELD'].includes(e.code))) throw e;
+      }
+    }
+  }
+
   isolate(task: StoredTask, ownerTaskId?: string) {
     const {taskId, projectId, assignee:agentId} = task;
     const project = this.store.getProject(projectId);

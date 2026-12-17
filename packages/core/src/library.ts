@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { isUtf8 } from 'node:buffer';
@@ -14,6 +15,16 @@ const stale = () => conflict('LIBRARY_CHANGED', '资料版本已改变，请重�
 const text = (bytes: Buffer) => !bytes.includes(0) && isUtf8(bytes);
 const scanLimit = 8 * 1024 * 1024;
 let active = 0;
+
+const libraryHome = () => resolve(process.env.AGORA_HOME || join(homedir(), '.agora'));
+const commons = (home:string) => resolve(process.env.AGORA_COMMONS_DIR || join(home, 'commons'));
+
+// Discovery only. Reads still validate the actual project, checkout and file.
+export function hasLibrary(root?:string) {
+  const home = libraryHome();
+  return existsSync(join(home,'published','.git')) || existsSync(commons(home)) ||
+    !!root && ['knowledge','skills','tools'].some(section => existsSync(join(root,'.agora',section)));
+}
 
 // Read-only across CLI and MCP. The caller chooses a scope, never a directory or a Git revision.
 export async function readLibrary(org: AgoraOrchestrator, args: Record<string,unknown>, actor?: AgentPrincipal, connection?: AbortSignal) {
@@ -55,10 +66,10 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
   if ((search && !query) || query.length > 256 || (search && terms.length > 12))
     invalid('INVALID_LIBRARY_QUERY', '请输入搜索内容，最多 256 个字符、12 个关键词');
 
-  const home = resolve(process.env.AGORA_HOME || join(homedir(), '.agora'));
+  const home = libraryHome();
   const project = scope === 'project' ? projectRoot(org, projectId, caller) : undefined;
   const published = scope === 'shared' ? await publishedLibrary(home, signal, path) : undefined;
-  const root = published ? undefined : await localRoot(project?.root ?? resolve(process.env.AGORA_COMMONS_DIR || join(home, 'commons')));
+  const root = published ? undefined : await localRoot(project?.root ?? commons(home));
   const location = published
     ? {scope, sourceId: published.sourceId, version: published.version, ref: published.ref, label: '已发布 · 本机同步版本'}
     : project ? {scope, projectId: projectId || undefined, checkout: project.checkout, label: '项目草稿 · 未发布'}

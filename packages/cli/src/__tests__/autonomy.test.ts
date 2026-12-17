@@ -1,5 +1,5 @@
 import { expect, it, onTestFinished } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { remoteArgs } from '../tui/remote.js';
 import { commandReceipt } from '../tui/results.js';
 import { join } from 'node:path';
@@ -11,6 +11,7 @@ import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
 type Call = (action:string, options:Record<string,unknown>) => unknown;
 function fixture(onTurn:(id:string, call:Call, prompt:string) => void, projects='main: {rootDir: "."}') {
   const root = mkdtempSync(join(tmpdir(),'agora-team-'));
+  for(const dir of ['front','back']) mkdirSync(join(root,dir));
   writeFileSync(join(root, 'agora.config.yaml'),
     'runtime: {concurrency: {worker: 1}}\nprojects:\n  ' + projects + '\n');
   const turns: string[] = [], errors: unknown[] = [];
@@ -18,7 +19,7 @@ function fixture(onTurn:(id:string, call:Call, prompt:string) => void, projects=
     const id = c.hostSessionId.split(':')[1]!;
     turns.push(id);
     const token = auth.issue(org.store.getPrincipal(id)!);
-    const call: Call = (action, options) => router.callTool(token,['write','read'].includes(action)?'agora_board':'agora_collaborate',{action,...options});
+    const call: Call = (action, options) => router.callTool(token,action==='context'?'agora_context':['write','read'].includes(action)?'agora_board':'agora_collaborate',action==='context'?options:{action,...options});
     try { onTurn(id,call,c.prompt); }
     catch (e) { errors.push(e); throw e; }
     c.emit({type:'turn.completed', hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done by ' + id});
@@ -196,3 +197,103 @@ it('invites GPT and Gemini reviewers with one request, then resumes the Chief wi
   expect(a.org.store.listTasks().every(t=>t.required && t.readOnly)).toBe(true);
   expect(a.org.store.listPrincipals().filter(p=>p.active && p.tenure==='ephemeral')).toHaveLength(0);
 });
+
+it.each(['strict','autonomous'])('bounds cross-root questions and notes under %s with just one slot', async trust => {
+  const a = fixture((id,call,prompt) => {
+    if (id === 'back/bob') {
+      expect(prompt).toContain('direct-note');
+      expect(prompt).not.toContain('private-draft');
+      expect(()=>call('read',{scopeId:'project:front',itemId:'plan'})).toThrow();
+      expect(()=>call('ask',{agent:'front/alice',text:'cycle'})).toThrow();
+      return;
+    }
+    expect(id).toBe('front/alice');
+    if (prompt.includes('acceptedResults=')) {
+      expect(prompt).toContain('done by back/bob');
+      return;
+    }
+    call('write',{itemId:'plan',revision:0,text:'private-draft'});
+    const args={agent:'back/bob',text:'describe API'};
+    expect(()=>call('delegate',args)).toThrow();
+    expect(()=>call('review',{...args,fix:true})).toThrow();
+    expect(()=>call('spawn',{agent:'back/temp'})).toThrow();
+    expect(()=>call('ask',{...args,itemId:'plan'})).toThrow();
+    expect(()=>call('context',{view:'channel',scopeId:'project:back'})).toThrow();
+    const roster=JSON.stringify(call('context',{view:'roster'}));
+    if (trust==='strict') {
+      expect(roster).not.toContain('back/bob');
+      expect(()=>call('ask',args)).toThrow();
+      expect(()=>call('message',args)).toThrow();
+    } else {
+      expect(roster).toContain('back/bob');
+      call('message',{agent:'back/bob',text:'direct-note'});
+      call('ask',{...args,required:true});
+    }
+  },'front: {rootDir: front, pm: null, workers: {alice: {}}}\n  back: {rootDir: back, pm: null, workers: {bob: {}}}');
+  a.org.store.setSetting('local.trust',trust);
+  const result=await new UserWorkspace(a.org).submit('user:local','cross',
+    {mode:'run',text:'coordinate directly',projectId:'front',worker:'alice'});
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(a.turns).toEqual(trust==='strict'?['front/alice']:['front/alice','back/bob','front/alice']);
+  expect(a.org.store.listTasks().filter(t=>t.projectId==='back').every(t=>t.readOnly)).toBe(true);
+});
+
+it('resolves a model-only invite and returns the same member without an extra setup turn', async () => {
+  const a = fixture((id,call,prompt) => {
+    if(id==='chief' && !prompt.includes('acceptedResults=')) {
+      const result=call('review',{members:[{model:'gpt-6.3-astra'}],text:'inspect'});
+      expect(result).toMatchObject({members:[{engineKind:'codex-app-server',model:'gpt-6.3-astra'}]});
+    }
+  });
+  const result=await a.run('review');
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(a.turns).toEqual(['chief',expect.stringMatching(/^main\/helper-/),'chief']);
+});
+
+it('lets a delegated coordinator reach a sibling and send a suggestion upstream', async () => {
+  const a=fixture((id,call,prompt)=>{
+    if (prompt.includes('acceptedResults=')) {
+      if (id==='chief') expect(prompt).toContain('suggest scope');
+      if (id==='main/lead') expect(prompt).toContain('done by main/peer');
+      return;
+    }
+    if (id==='chief') {
+      call('spawn',{members:[{id:'lead'},{id:'peer'}]});
+      call('delegate',{members:[{id:'lead',text:'coordinate'},{id:'peer',text:'research'}],text:'split'});
+    } else if(id==='main/lead') {
+      call('message',{agent:'chief',text:'suggest scope'});
+      call('ask',{agent:'peer',text:'one more question'});
+    }
+  });
+  const result=await a.run('team',true);
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(a.turns.filter(id=>id==='main/peer')).toHaveLength(2);
+  expect(a.turns).toHaveLength(6);
+});
+
+it('releases the only execution slot and resumes exactly once across a long series of reviews', async ()=>{
+  let rounds=0;
+  const a=fixture((id,call,prompt)=>{
+    expect(prompt).not.toMatch(/attemptId=|turnId=|waveId=/);
+    if(id!=='chief') return;
+    if(rounds===0) call('spawn',{agent:'critic'});
+    else expect(prompt).toContain('done by main/critic');
+    if(rounds===32) return;
+    rounds++;
+    const request=call('review',{agent:'critic',text:'check pass '+rounds,required:true});
+    expect(request).toMatchObject({waiting:true});
+    expect(request).not.toHaveProperty('taskIds');
+    expect(call('wait',{})).toMatchObject({waiting:true});
+  });
+  const result=await a.run('repeated reviews',true);
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(a.turns).toHaveLength(65);
+  expect(a.org.store.listWaitGroups()).toHaveLength(32);
+  expect(a.org.store.listWaitGroups({status:'collecting'})).toEqual([]);
+  expect(a.org.store.listDirectoryLocks()).toEqual([]);
+  expect(a.org.store.getPrincipal('main/critic')?.active).toBe(false);
+},30000);

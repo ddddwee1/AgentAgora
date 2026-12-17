@@ -142,10 +142,10 @@ describe('PM execution and explicit Worker requests', () => {
       } else if (caller.role === 'worker') {
         expect(a.store.getTask(task.taskId)?.status).toBe('waiting_dependency');
         a.handoff(worker, { action: 'submit_artifact', versionRef: 'draft-v1', checksPassed: true });
-      } else if (ctx.prompt.includes('mode=initial')) {
+      } else if (!ctx.prompt.includes('acceptedResults=')) {
         a.call(caller,'agora_collaborate',{action:'delegate',agent:worker.agentId,text:'edit',review:'required'});
       } else {
-        expect(ctx.prompt).toContain('mode=resume');
+        expect(ctx.prompt).not.toContain('attemptId=');
         expect(ctx.prompt).toContain('draft-v1');
         a.handoff(caller, { action: 'submit_artifact', versionRef: 'final-v1', checksPassed: true });
       }

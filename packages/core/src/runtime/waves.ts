@@ -1,4 +1,4 @@
-import { canCheckCopy } from './checks.js';
+import { taskChecks } from './checks.js';
 import { deliveryMode } from './delivery.js';
 import { sharedBoard } from './review-material.js';
 import { required } from '../support.js';
@@ -474,7 +474,8 @@ export class WaveDriver {
       .filter((a) => a.adoptedContractRevision !== null)
       .map((a) => `${a.contractId}@rev${a.adoptedContractRevision}`)
       .join(', ');
-    let prompt = `[TASK:${task.taskId} attemptId=${ctx.attemptId} turnId=${ctx.turnId} rev=${ctx.taskRevision} mode=${mode}] ${task.title}`;
+    const delivery = deliveryMode(this.context.host.store,task);
+    let prompt = delivery !== 'fixed' ? '[TASK] ' + task.title : `[TASK:${task.taskId} attemptId=${ctx.attemptId} turnId=${ctx.turnId} rev=${ctx.taskRevision} mode=${mode}] ${task.title}`;
     if (task.acceptanceCriteria && task.acceptanceCriteria !== task.title) prompt += ' | criteria: ' + task.acceptanceCriteria;
     const helper = task.helper;
     if (helper?.action === 'review') {
@@ -494,13 +495,13 @@ export class WaveDriver {
       if (helper.itemRevision !== revision) prompt += '派单后材料已变化，请核对最新修订再答复。';
     }
     if (this.context.host.store.getSetting('chiefTask:' + task.taskId)) {
-      prompt += ' | waveId=' + task.waveId + ' projectId=' + task.projectId +
-        '。仅明确要求执行才修改。需要改稿用 agora_board(write,itemId,revision,text)。用 agora_collaborate 的 review 传 itemId 和核查范围，members 选人及型号，复审沿用原成员。';
+      prompt += ' | 项目 ' + task.projectId + '。仅明确要求执行才修改。改稿用 agora_board(write,itemId,revision,text)。需要复核时 review 传 itemId 和核查范围。';
     }
-    if (this.context.host.store.getSetting('local.checks') && !this.context.host.isReadOnlyTask(task))
-      prompt += ' | 根目录检查优先用 agora_check，同一干净版本可复用。';
-    if (canCheckCopy(this.context.host.store, task)) prompt += ' | 只读评审。可用 agora_check 在临时副本验证干净提交，失败时报告原因。';
-    else if (this.context.host.isReadOnlyTask(task)) prompt += ' | 只读任务。不要修改文件或执行写入构建。避免依赖临时文件的脚本，明确区分静态分析、实测和受限未测项。';
+    const readOnly = this.context.host.isReadOnlyTask(task);
+    if (taskChecks(this.context.host.store,task,readOnly).length) {
+      prompt += readOnly ? ' | 只读评审。可用 agora_check 在临时副本验证干净提交，失败时报告原因。' :
+        ' | 根目录检查可用 agora_check，同一干净版本可复用。';
+    } else if (readOnly) prompt += ' | 只读任务。不要修改文件或执行写入构建。避免依赖临时文件的脚本，明确区分静态分析、实测和受限未测项。';
     const formal = this.context.host.store.getSetting<string>('formalReview:' + task.taskId);
     if (formal) prompt += ' | [FORMAL_REVIEW] 审核 ' + formal +
       '。用 submit_artifact 提交报告，verdict 必填，表示原交付能否通过。通过为 accepted，需返工为 rejected。evidence 写具体依据。';
@@ -523,18 +524,25 @@ export class WaveDriver {
       const workers = this.context.host.store.listPrincipals()
         .filter(p => p.role === 'worker' && p.active && p.projectId === task.projectId && (!p.ownerWaveId || p.ownerWaveId === task.waveId))
         .map(p => p.agentId);
-      prompt += ` | waveId=${task.waveId} projectId=${task.projectId} reviewer=${task.acceptor} | currentWorkers=${JSON.stringify(workers)}`;
+      prompt += ' | currentWorkers=' + JSON.stringify(workers);
     }
     if (mode === 'resume') {
       const results = acceptedDependencyResults(this.context.host.store, task, ctx.resumedGroups);
-      if (results.length) prompt += ' | acceptedResults=' + JSON.stringify(results);
+      if (results.length) prompt += ' | acceptedResults=' + JSON.stringify(results.map(({taskId, ...reply}) => reply));
       if (results.some(r => 'material' in r && r.material?.needsReview))
         prompt += ' | needsReview 表示意见针对旧稿或未确认读过当前稿。按各自看板核对，勿当作最新稿已通过。';
       if (results.length && this.context.host.store.getSetting('chiefTask:' + task.taskId)) {
-        const board = this.context.host.store.listBoardIndex(sharedBoard(this.context.host.store,task));
-        if (board.length) prompt += ' | 任务看板=' + JSON.stringify(board.map(({itemId,revision})=>({itemId,revision}))) +
-          '。下次写稿用这里的 revision，复审用结果中的 author，无需再查目录。';
-        prompt += ' | 多轮互审用 agora_board 更新草稿，review 的 text 说明变化、未采纳意见和待核实点。只请原审阅人复核，不额外加轮。汇总直接回答原问题，先给推荐和实际影响。仅当现在需要用户决定时才列「## 需要你决定」，写清选什么、为什么和代价。区分审阅者共识与你的建议，不宣称替用户批准。技术证据按需放在末尾「## 技术细节」。';
+        const {store}=this.context.host;
+        const scope=sharedBoard(store,task);
+        const board=store.listBoardIndex(scope);
+        const reviewed=new Set(results.map(r=>'material' in r && r.material?.itemId));
+        let space=1024;
+        if (board.length) prompt += ' | 看板材料=' + JSON.stringify(board.map(({itemId,revision})=>{
+          const content=typeof itemId==='string' && reviewed.has(itemId) && space>0 ? store.getBoardItem(scope,itemId)?.content : undefined;
+          if (content && (space-=JSON.stringify(content).length)>=0) return {itemId,revision,content};
+          return {itemId,revision};
+        })) + '。直接用这里的 revision 改稿，结果中的 author 可直接复邀。';
+        prompt += ' | 根据用户要求和剩余风险决定是否继续。汇总先给建议和实际影响，说明分歧和未核实项。只列现在需要用户决定的问题。';
       }
       if (results.some(r => 'evidenceRef' in r)) {
         prompt += ' | 长报告按需用 agora_context({evidenceRef}) 读取。';
@@ -544,10 +552,9 @@ export class WaveDriver {
       prompt += ` | adopted: ${adoptedSummary}`;
     }
     if (this.context.host.store.getSetting('root')) {
-      const mode = deliveryMode(this.context.host.store, task);
-      if (mode === 'fixed' && !formal)
+      if (delivery === 'fixed' && !formal)
         prompt += ' | 用 agora_handoff(action="submit_artifact") 提交固定版本，evidence 写脱敏交付内容和验证结果。';
-      else if (mode === 'required') prompt += ' | 交付后由独立验收人复核。';
+      else if (delivery === 'required') prompt += ' | 交付后由独立验收人复核。';
     }
     prompt += formatHumanAnswersSuffix(ctx.answeredUserInputs);
     return prompt;

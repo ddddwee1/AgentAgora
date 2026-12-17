@@ -477,3 +477,50 @@ it.each(['cli','collaboration'])('opens a private checkout on %s request, valida
   expect(a.org.store.listWorktreeRecords()).toMatchObject([{status:'removed'}]);
   expect(readFileSync(join(root,'request.txt'),'utf8')).toBe('ok');
 });
+
+it.each(['clean','dirty','explicit shared'])('only auto-isolates competing writers when safe (%s)', async mode => {
+  const a=fixture();
+  a.org.store.setSetting('local.trust','autonomous');
+  if(mode==='dirty') a.file('mine.txt','untouched');
+  const auth=new AgentTokenAuthority('automatic-batch-fixture');
+  const router=new RoleScopedMcpRouter(a.org,auth);
+  const dirs=new Set<string>(), failures:unknown[]=[];
+  a.turns.mockImplementation(async c => {
+    const id=c.hostSessionId.split(':')[1]!;
+    const {principal,cwd}=a.opened(id);
+    try {
+      if(id==='chief') {
+        if(!c.prompt.includes('acceptedResults=')) {
+          const token=auth.issue(principal);
+          const request={action:'delegate',members:[{id:'cli/a',text:'write alpha'},{id:'cli/b',text:'write beta'}],text:'write'};
+          router.callTool(token,'agora_collaborate',{action:'spawn',agent:'cli/b'});
+          if(mode==='dirty') expect(()=>router.callTool(token,'agora_collaborate',{...request,worktree:true})).toThrow();
+          router.callTool(token,'agora_collaborate',{...request,...(mode==='explicit shared'?{worktree:false}:{})});
+        }
+      } else if(c.prompt.includes('[VERIFY_MERGE]')) {
+        a.handoff(id,{action:'submit_artifact',versionRef:git(cwd,'rev-parse','HEAD'),kind:'git_commit',
+          checksPassed:true,evidence:'checked integration'});
+      } else {
+        dirs.add(cwd);
+        const name=id==='cli/a'?'alpha':'beta';
+        expect(c.prompt).toContain('write '+name);
+        writeFileSync(join(cwd,name),name);
+        a.org.commitCurrentTask(principal,[name],'save '+name);
+      }
+    } catch(e) { failures.push(e); throw e; }
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'complete'});
+  });
+  const result=await new UserWorkspace(a.org).submit('user:test','batch',{mode:'run',text:'two changes'});
+  expect(failures).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  if(mode==='clean') {
+    expect(dirs.size).toBe(2);
+    expect(dirs.has(a.root)).toBe(false);
+    expect(a.org.store.listWorktreeRecords().map(w=>w.status)).toEqual(['removed','removed']);
+  } else {
+    expect([...dirs]).toEqual([a.root]);
+    expect(a.org.store.listWorktreeRecords()).toEqual([]);
+  }
+  if(mode==='dirty') expect(readFileSync(join(a.root,'mine.txt'),'utf8')).toBe('untouched');
+  for (const name of ['alpha','beta']) expect(readFileSync(join(a.root,name),'utf8')).toBe(name);
+},30000);
