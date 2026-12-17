@@ -5,7 +5,7 @@ import type { ActorKey, AgentPrincipal, ResumeIntent, TaskStatus, WaitGroup } fr
 import { formatAgentActorKey } from '@agora/protocol';
 import { type Clock, SystemClock } from '../clock.js';
 import type { PolicyGate } from '../policy/policy-gate.js';
-import type { StoredDependency, StoredTask, WorkspaceStateStore } from '../store/state-store.js';
+import { clippedReply, type StoredDependency, type StoredTask, type WorkspaceStateStore } from '../store/state-store.js';
 import {
   findPendingMergeReacceptanceForTask,
   getMergeReacceptanceObligations,
@@ -115,13 +115,13 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
         findTargetTaskInvalidation(store, taskId, { requireCompletedArtifact: true })) continue;
     const versionRef = art.versionRef;
     const size = art.evidence?.length ?? 0;
-    if (!evidenceRef && ((!current && size > 512) || size > remaining)) {
+    if (!evidenceRef && ((!current && size > 512) || size > remaining || art.evidence?.includes(clippedReply))) {
       const preview = current && remaining > 0 ? art.evidence?.slice(0, Math.min(remaining, 384)) : undefined;
       remaining -= preview?.length ?? 0;
       results.push({ taskId, versionRef, evidenceRef: art.artifactId, ...(preview ? { preview } : {}) });
     } else {
       remaining -= size;
-      results.push({ taskId, versionRef, evidence: art.evidence });
+      results.push({ taskId, versionRef, evidence: evidenceRef ? store.readEvidence(art) : art.evidence });
     }
   }
   return results;

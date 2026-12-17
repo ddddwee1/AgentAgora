@@ -1,7 +1,7 @@
 import { required, fields } from '../support.js';
 import type { ActorKey, Artifact, Attempt, ExecutionIntent, TurnRecord } from '@agora/protocol';
 import { EntityNotFoundError } from '../errors.js';
-import type { DirectoryLockRecord } from './records.js';
+import { clippedReply, type DirectoryLockRecord } from './records.js';
 import { randomUUID } from 'node:crypto';
 import { SqlStore, decode, type Input, type Patch } from './sql-store.js';
 
@@ -56,6 +56,22 @@ export abstract class ExecutionsStore extends SqlStore {
     });
     this.appendEvent('artifact.created', event);
     return this.getArtifact(artifactId)!;
+  }
+
+  /** Only after the caller has checked delivery access. Expand automatic replies
+   * on demand from their exact attempt; keep snapshots and task lists compact. */
+  readEvidence(artifact: Artifact) {
+    const short = artifact.evidence;
+    if (!short?.includes(clippedReply) || !artifact.versionRef.startsWith('reply-')) return short;
+    const [prefix, note] = short.split(clippedReply);
+    if (!prefix || note === undefined || artifact.kind !== 'report') return short;
+    const row = this.db.prepare(`
+      SELECT coalesce(json_extract(payload_json,'$.finalText'),json_extract(payload_json,'$.text')) AS reply
+      FROM events WHERE workspace_id = ? AND event_type IN ('turn.terminal','turn.message_final')
+      AND json_extract(payload_json,'$.taskId') = ? AND json_extract(payload_json,'$.attemptId') = ?
+      AND length(reply) > 0 ORDER BY workspace_seq DESC LIMIT 1`).get(this.workspaceId,artifact.taskId,artifact.attemptId);
+    const full = typeof row?.reply === 'string' ? row.reply.trim() : '';
+    return full.startsWith(prefix) && full.length > prefix.length ? full + note : short;
   }
 
   getArtifact(artifactId: string): Artifact | null {

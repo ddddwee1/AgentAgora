@@ -14,7 +14,7 @@ export * from './worktree/worktree-manager.js';
 export { readLibrary } from './library.js';
 export * from './presets/collaboration-presets.js';
 export * from './orchestrator.js';
-export { consult, requestedReviewer, workerSelections, requireModel } from './org/staffing.js';
+export { consult, requestedReviewer, workerMembers, workerSelections, requireModel } from './org/staffing.js';
 export * from './workspace.js';
 export { teamInstructions, type PromoteWorkerOptions } from './org/team.js';
 export { catalogChoice } from './org/model-directory.js';

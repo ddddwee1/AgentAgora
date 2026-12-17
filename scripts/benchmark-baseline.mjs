@@ -797,7 +797,7 @@ async function measureMcpAndMisinvocation(orch, chief, pms, workers) {
           projectId: 'p1',
           assignee: 'p1/pm',
           title: 'impl',
-          workerModels: { w1: { adapter: 'scripted-mock' } },
+          workerModels: [{ id:'w1', adapter:'scripted-mock' }],
         }),
       ),
     // PM calls handoff with valid action (control positive)

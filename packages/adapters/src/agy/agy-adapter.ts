@@ -187,7 +187,13 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     const sessionParams: JsonObject = {
       cwd,
       mcpServers: mapMcpServersToAcp(input.mcpServers),
-      _meta: { antigravity: { systemPrompt: { append: input.systemPrompt } } },
+      _meta: { antigravity: {
+        systemPrompt: { append: input.systemPrompt },
+        // The daemon already provides a short, role-scoped catalog. Keep other
+        // MCP servers lazy and never change permission handling.
+        ...(input.mcpServers.some(s => s.name === 'agora' && s.transport === 'stdio' && s.env?.AGORA_AGENT_TOKEN)
+          ? { eagerMcpServers: ['agora'] } : {}),
+      } },
     };
 
     let sessionResp: JsonObject;

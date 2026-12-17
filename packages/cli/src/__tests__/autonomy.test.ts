@@ -66,12 +66,12 @@ it.each([false,true])('keeps advisory failure visible and honors required=%s', a
 
 it('leaves model assignment to the structured choice even if a different model was mentioned', async () => {
   const a = fixture((_,call) => {
-    const result=call('spawn',{agent:'author',workerModels:{author:{adapter:'agy-acp',model:'gemini-4-neon'}}});
+    const result=call('spawn',{agent:'author',workerModels:[{id:'author',adapter:'agy-acp',model:'gemini-4-neon'}]});
     expect(JSON.stringify(result)).toContain('gemini-4-neon');
     expect(()=>call('spawn',{agent:'new',model:'gpt-6.3-astra'})).toThrow(/workerModels/);
-    expect(()=>call('ask',{agent:'author',text:'read',workerModels:{
-      author:{adapter:'codex-app-server',model:'gpt-6.3-astra'},
-    }})).toThrow(/当前模型/);
+    expect(()=>call('ask',{agent:'author',text:'read',workerModels:[
+      {id:'author',adapter:'codex-app-server',model:'gpt-6.3-astra'},
+    ]})).toThrow(/当前模型/);
   });
   await a.run('GPT-6.3-Astra 负责评审，其他人自选型号');
   expect(a.errors).toEqual([]);
@@ -180,9 +180,9 @@ it('invites GPT and Gemini reviewers with one request, then resumes the Chief wi
       return;
     }
     calls.push(id);
-    const result = call('review',{workerModels:{
-      gpt:{adapter:'codex-app-server'},gemini:{adapter:'agy-acp'},
-    },text:'review proposal',required:true});
+    const result = call('review',{workerModels:[
+      {id:'gpt',adapter:'codex-app-server'},{id:'gemini',adapter:'agy-acp'},
+    ],text:'review proposal',required:true});
     expect(result).toMatchObject({members:[
       {agentId:'main/gpt',engineKind:'codex-app-server',model:'gpt-6.2-sol',effort:'max'},
       {agentId:'main/gemini',engineKind:'agy-acp',model:'gemini-4-neon-xhigh',effort:'xhigh'},

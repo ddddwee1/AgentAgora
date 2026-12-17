@@ -306,8 +306,12 @@ export class UserWorkspace {
     const deliveries = tasks.map(t => {
       const a = store.listArtifacts(t.taskId).at(-1);
       const { helper } = t;
+      // Hide the first round only when Chief also delivered its synthesis.
+      const parentTaskId = helper ? (helper.background ? undefined : helper.parent)
+        : store.getSetting('consult:' + t.taskId) && store.listDependencies({targetTaskId:t.taskId})
+          .find(d => store.getSetting('chiefTask:' + d.requesterTaskId))?.requesterTaskId;
       return { ...fields(t, 'taskId', 'title', 'assignee', 'status'),
-        ...(helper && !helper.background ? { parentTaskId: helper.parent } : {}),
+        ...(parentTaskId ? { parentTaskId } : {}),
         ...(helper && !t.required ? { optional: true } : {}),
         version: a?.versionRef, evidence: a?.evidence, verdict: a?.verdict, review: a?.verdictNote,
         turnError: t.status === 'failed' ? store.getSetting<string>('turnError:' + t.taskId) : undefined,

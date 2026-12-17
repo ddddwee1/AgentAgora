@@ -477,14 +477,17 @@ export class WaveDriver {
     let prompt = `[TASK:${task.taskId} attemptId=${ctx.attemptId} turnId=${ctx.turnId} rev=${ctx.taskRevision} mode=${mode}] ${task.title}`;
     if (task.acceptanceCriteria && task.acceptanceCriteria !== task.title) prompt += ' | criteria: ' + task.acceptanceCriteria;
     const helper = task.helper;
+    if (helper?.action === 'review') {
+      prompt += ' | 先看指定材料，复审时只核对变更和同伴分歧，简述是否收敛。已有证据足够时不重复检索仓库。';
+    }
     if (helper?.itemId) {
       const revision = this.context.host.store.getBoardItem(sharedBoard(this.context.host.store, task), helper.itemId)?.revision;
       prompt += ' | 共享条目 ' + JSON.stringify({itemId: helper.itemId, revision}) +
-        '。用 agora_collaborate(share) 读取，按版本只更新有变化的字段。直接与同伴解决分歧，汇报结论即可。';
+        '。用 agora_collaborate(action=share,itemId) 读取。需要回写时只更新变更字段，并核对 revision。';
     }
     if (this.context.host.store.getSetting('chiefTask:' + task.taskId)) {
       prompt += ' | waveId=' + task.waveId + ' projectId=' + task.projectId +
-        '。仅明确要求执行才修改。同仓成员用 项目/成员。多人评审优先一次 agora_collaborate(action=review,workerModels=成员映射,text=草案及问题,required=true)，无需先增员。复审只传分歧和变更。';
+        '。仅明确要求执行才修改。同仓成员用 项目/成员。评审材料用 agora_collaborate(action=share,itemId,revision,text) 共享，派单用 review 只传 itemId 和简短问题。首次可传 workerModels 数组建人，复审用 agents 传已有成员 ID，用户要求的评审设 required=true。';
     }
     if (this.context.host.store.getSetting('local.checks') && !this.context.host.isReadOnlyTask(task))
       prompt += ' | 根目录检查优先用 agora_check，同一干净版本可复用。';
@@ -516,9 +519,13 @@ export class WaveDriver {
     }
     if (mode === 'resume') {
       const results = acceptedDependencyResults(this.context.host.store, task, ctx.resumedGroups);
-      if (results.length) prompt += ' | acceptedResults=' + JSON.stringify(results);
+      if (results.length) prompt += ' | acceptedResults=' + JSON.stringify(results.map(r=>({
+        ...r, author:this.context.host.store.getTask(r.taskId)?.assignee,
+      })));
       if (results.length && this.context.host.store.getSetting('chiefTask:' + task.taskId)) {
-        prompt += ' | 汇总时优先回答用户原问题。合并重复意见，标明实际做过的检查、尚未验证的事项和仍有争议的决定。不要逐份转述，详细交付可在任务页查看。';
+        const board = this.context.host.store.listBoardIndex(sharedBoard(this.context.host.store,task));
+        if (board.length) prompt += ' | 共享方案索引=' + JSON.stringify(board.map(({itemId,revision})=>({itemId,revision})));
+        prompt += ' | 若用户要求多轮互审，用 share 写入双方意见中的分歧和修订，仅请原审阅人核对变化及对方意见。达成共识后汇总，保留未决项。汇总时优先回答用户原问题。合并重复意见，标明实际做过的检查、尚未验证的事项和仍有争议的决定。不要逐份转述，详细交付可在任务页查看。';
       }
       if (results.some(r => 'evidenceRef' in r)) {
         prompt += ' | 长报告按需用 agora_context({evidenceRef}) 读取。';

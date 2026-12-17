@@ -2,7 +2,7 @@ import { formatAgentActorKey, type AgentPrincipal } from '@agora/protocol';
 import { conflict, deny, invalid, required } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
-import { workerSelections, requireModel, requestedReviewer } from '../org/staffing.js';
+import { workerMembers, workerSelections, requireModel, requestedReviewer } from '../org/staffing.js';
 import { validName } from '../org/team.js';
 import { narrowScope } from './trust.js';
 import { findTargetTaskInvalidation } from '../waitgroup/waitgroup-engine.js';
@@ -51,6 +51,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       wave.cancelledByUser || store.getSetting<string[]>('org.frozen')?.includes(projectId))
     deny('Project or goal is not active');
   const action = String(args.action);
+  if (action === 'share' && args.text !== undefined) {
+    if (typeof args.text !== 'string' || args.patch !== undefined) invalid('INVALID_PATCH','请使用 text 或 patch 更新条目');
+    args = { ...args, patch: { text: args.text } };
+  }
   if (action === 'share' && args.patch === undefined) return share(store, parent, actor, args);
   const actorKey = formatAgentActorKey(actor.agentId);
   function wait(tasks: StoredTask[]) {
@@ -82,10 +86,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         }
         return wait(tasks);
       }
-      // A model map can specify the entire panel. Bare names still require existing
+      // One member list specifies the entire panel. Bare names still require existing
       // members, so a typo never creates a new worker on the default engine.
       const review = action === 'ask' || (action === 'review' && args.fix !== true);
-      const targets = args.agents ?? (args.agent === undefined && review ? Object.keys(args.workerModels ?? {}) : [args.agent]);
+      const targets = args.agents ?? (args.agent === undefined && review ? workerMembers(args.workerModels).map(m => m.id) : [args.agent]);
       const agents = names(targets).map(name => {
         if (name === 'chief' && action === 'message') return name;
         const slash = name.indexOf('/');
@@ -176,4 +180,36 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       return bindings.length ? { ...receipt, members: bindings } : receipt;
     } });
   return { replayed, ...result };
+}
+
+/** A conversational Chief has no task to resume. Join a panel through the same
+ * read-only task and dependency path used by in-task collaboration. */
+export function queueReviewSummary(org: AgoraOrchestrator, agentId: string, waveId: string, turnId: string) {
+  const { store, waitGroupEngine } = org;
+  const tasks = store.listTasks({waveId});
+  const first = tasks[0];
+  if (!first || tasks.length < 2 || !tasks.every(t => t.projectId === first.projectId &&
+      t.acceptor === agentId && store.getSetting('consult:' + t.taskId))) return;
+  const chief = required(store.getPrincipal(agentId), 'Chief', agentId);
+  const project = required(store.getProject(first.projectId), 'Project', first.projectId);
+  const reviewers = tasks.map(t => t.assignee);
+  const itemIds = new Set<string>();
+  const parent = store.createTask({
+    waveId, projectId:first.projectId, title:store.getWave(waveId)!.goal, assignee:agentId,
+    acceptor:project.pmAgentId ?? agentId, readOnly:true, delivery:'auto', status:'waiting_dependency',
+    acceptanceCriteria:'已有首轮独立意见，审阅人 ' + JSON.stringify(reviewers) + '。按用户要求组织后续互审，再给出收敛结论。',
+  });
+  store.setSetting('chiefTask:' + parent.taskId, true);
+  for (const t of tasks) {
+    const item = store.getSetting<{item?:{itemId:string;content:Record<string,unknown>}}>('consult:' + t.taskId)?.item;
+    if (!item || itemIds.has(item.itemId)) continue;
+    store.upsertBoardItem({scopeId:sharedBoard(store,parent), itemId:item.itemId,
+      content:item.content, updatedBy:formatAgentActorKey(agentId), expectedRevision:0});
+    itemIds.add(item.itemId);
+  }
+  waitGroupEngine.requestInternalDependencies(chief, 'summarize:' + waveId, {
+    taskId:parent.taskId, originTurnId:turnId, quorum:{mode:'all',threshold:tasks.length},
+    items:tasks.map(t=>({targetTaskId:t.taskId,handlerAgentId:t.assignee})),
+  });
+  waitGroupEngine.markOriginTurnEnded(turnId);
 }

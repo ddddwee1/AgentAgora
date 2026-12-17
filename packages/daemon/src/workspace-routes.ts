@@ -68,7 +68,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
           store.appendChannelMessage({ scopeId: 'root', fromActor: actorKey, toActor: 'agent:' + chief.agentId,
             body: title, metadata: { waveId } });
           const reviewerWorkerId = String(p.worker ?? 'reviewer-' + randomUUID().slice(0, 8));
-          const workerModels = chosen ? { [reviewerWorkerId]: chosen } : undefined;
+          const workerModels = chosen ? [{ id:reviewerWorkerId, ...chosen }] : undefined;
           const { reviewer } = consult(ws, chief, { waveId, projectId: p.projectId, title, reviewerWorkerId, workerModels, itemId: p.itemId });
           return { waveId, reviewer };
         } });
@@ -217,7 +217,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       const latest = store.listArtifacts(id).at(-1);
       if (!latest) throw new Error('此任务尚无交付');
       return {report: {taskId: id, assignee: task.assignee, version: latest.versionRef, verdict: latest.verdict,
-        evidence: latest.evidence, review: latest.verdictNote}};
+        evidence: store.readEvidence(latest), review: latest.verdictNote}};
     }
     case 'task.retry': {
       const taskId = String(p.taskId);

@@ -17,6 +17,7 @@ import { DirectoryWriteLockManager } from './locks/directory-write-lock.js';
 import { canWriteTask, writeRoot } from './runtime/trust.js';
 import { canCheckCopy, runCheck } from './runtime/checks.js';
 import { requireModel } from './org/staffing.js';
+import { queueReviewSummary } from './runtime/collaborate.js';
 import { OrgEvolutionService } from './org/evolution.js';
 import { readConfig, fingerprint } from './org/config-file.js';
 import { TeamConfiguration } from './org/team.js';
@@ -136,7 +137,7 @@ export class AgoraOrchestrator {
         }
         if (ev.eventType === 'task.updated' && ['failed','timed_out','cancelled'].includes(String(ev.payload.status))) {
           const targetTaskId = String(ev.payload.taskId);
-          if (this.store.getTask(targetTaskId)?.helper) {
+          if (this.store.getTask(targetTaskId)?.helper || this.store.getSetting('consult:' + targetTaskId)) {
             for (const d of this.store.listDependencies({targetTaskId}))
               if (d.stage === 'requested') this.waitGroupEngine.evaluateWaitGroup(d.waitGroupId);
           }
@@ -561,7 +562,7 @@ export class AgoraOrchestrator {
     const waveId = 'wave-' + randomUUID().slice(0, 8);
     const projects = this.team.routing();
     const action = interactive
-      ? '讨论时直接回答。用户要求单独审查、互审或第二意见时用 agora_handoff(action=consult,projectId,title=草案及问题,workerModels=成员映射) 一次邀请所需审阅者，项目开发用 delegate，使用 waveId=' + waveId + '。'
+      ? '讨论直接回答。方案互审时先定向核对关键实现，拟简短草案，用 agora_board(write, itemId, text, expectedRevision=0) 保存。再单独调用一次 agora_handoff(action=consult, projectId, itemId, title=简短问题, workerModels=[{id:"codex",adapter:"codex-app-server"},{id:"gemini",adapter:"agy-acp"}]) 按用户要求邀请同伴。多人结果齐后你会自动继续复审和汇总。派单后结束本轮，不轮询，不自行模拟审阅。delegate 仅用于单人执行。使用 waveId=' + waveId + '。'
       : '仅讨论或配置，不派发执行任务。';
     this.talkingToUser = true;
     if (interactive) this.conversation = { agentId, goal, waveId };
@@ -570,6 +571,9 @@ export class AgoraOrchestrator {
         scopes: ['root', 'council'],
         prompt: '[CHAT] ' + action + ' Projects=' + JSON.stringify(projects) + '\n' + goal,
       });
+      if (interactive && result.terminalEvent.type === 'turn.completed' && this.store.getWave(waveId)) {
+        this.store.transaction(() => queueReviewSummary(this, agentId, waveId, result.turnId));
+      }
       return { ...result, waveId: this.store.getWave(waveId)?.waveId };
     } finally {
       this.conversation = undefined;

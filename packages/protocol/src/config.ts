@@ -43,6 +43,7 @@ export const ModelChoiceSchema = z.object({
   effort: EffortSchema.optional(),
 });
 export type ModelChoice = z.infer<typeof ModelChoiceSchema>;
+export const WorkerModelsSchema = ModelChoiceSchema.extend({ id: z.string().trim().min(1) }).strict().array().nonempty();
 export const AgentTemplateConfigSchema = ModelChoiceSchema.extend({
   fallbacks: z.array(ModelChoiceSchema.extend({ model: z.string().min(1) })).optional(),
 });

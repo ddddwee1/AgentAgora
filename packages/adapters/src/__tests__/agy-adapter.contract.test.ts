@@ -47,10 +47,18 @@ describe('AgyAcpAdapter contract tests', () => {
     for (const resumeNativeSessionId of [undefined, 'session']) {
       const opened = await adapter.openSession({
         hostSessionId: 'future', principal: makePrincipal(), cwd: '/tmp/proj-b', permissionMode: 'plan',
-        requestedIsolationMode: 'write-sandboxed', systemPrompt: '', mcpServers: [], resumeNativeSessionId,
+        requestedIsolationMode: 'write-sandboxed', systemPrompt: '', resumeNativeSessionId,
+        mcpServers: [
+          {transport:'stdio',name:'agora',command:'node',args:['bridge'],env:{AGORA_AGENT_TOKEN:'fixture'}},
+          {transport:'stdio',name:'other',command:'node',args:['extra'],env:{}},
+        ],
       });
       expect(opened.capabilities).toMatchObject({ engineVersion: version ?? 'unknown', verifiedWriteIsolation: 'configured' });
       expect(opened.resumed).toBe(!!resumeNativeSessionId);
+      const method = resumeNativeSessionId ? 'session/resume' : 'session/new';
+      expect(connections.at(-1)!.received.find(r=>r.method===method)?.params).toMatchObject({
+        _meta:{antigravity:{eagerMcpServers:['agora']}},
+      });
       expect(connections.at(-1)!.args).toContain('--sandbox');
       await adapter.closeSession('future');
     }
@@ -182,7 +190,7 @@ describe('AgyAcpAdapter contract tests', () => {
     expect(sessionNew?.params).toEqual({
       cwd: '/tmp/proj-b',
       mcpServers: [{ name: 'agora', command: 'node', args: ['mcp.js'], env: [{ name: 'AGORA_AGENT_TOKEN', value: 'tok-p2' }] }],
-      _meta: { antigravity: { systemPrompt: { append: 'Role: p2/w1-gemini' } } },
+      _meta: { antigravity: { systemPrompt: { append: 'Role: p2/w1-gemini' }, eagerMcpServers: ['agora'] } },
     });
 
     const setModel = conn.received.find(

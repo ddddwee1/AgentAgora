@@ -36,14 +36,17 @@ export function handoff(profile: 'peer' | 'task' | 'formal', role: AgentRole): M
 }
 
 const workerModels = {
-  type: 'object',
-  description: '以成员 ID 指定引擎，例 {"gpt":{"adapter":"codex-app-server"},"gemini":{"adapter":"agy-acp"}}。可加 model、effort，省略用预设。只读 review/ask/consult 可只传此映射和评审内容，一次建人并派单。已有成员校验绑定。',
+  type: 'array', minItems: 1, description: '每人一项，省略 model 和 effort 使用预设。多人只读评审直接传本列表，已有成员必须与指定型号一致。',
+  items: {type:'object', additionalProperties:false, required:['id','adapter'], properties:{
+    id: {type:'string', description:'本项目成员短名，如 codex 或 gemini'},
+    adapter: choices('codex-app-server','agy-acp'), model:{type:'string'}, effort:{type:'string'},
+  }},
 };
 
 export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
   tool('agora_check', 'Run an authorized local project check. Reuses successful clean revisions within this goal.',
     ['name'], { name: choices('verify','typecheck','build','test'), fresh: 'boolean' }),
-  tool('agora_collaborate', '同仓成员用 项目/成员 或本项目短名。留言 message、增员 spawn、只读 ask/review 默认可选，可写 delegate 或 review+fix 默认必需。用户指定必做的任务设 required:true。默认在原目录操作，scopeDir 限定子目录。需隔离并合并时用 worktree:true。指定 reviewerWorkerId 独立验收。默认等待并结束本轮，wait:false 可稍后用 taskIds 等待。share 按 itemId 读取或提交 revision 和 patch，初始版本 0。',
+  tool('agora_collaborate', '同仓成员用 项目/成员 或本项目短名。留言 message、增员 spawn、只读 ask/review 默认可选，可写 delegate 或 review+fix 默认必需。用户指定必做的任务设 required:true。默认在原目录操作，scopeDir 限定子目录。需隔离并合并时用 worktree:true。指定 reviewerWorkerId 独立验收。默认等待并结束本轮，wait:false 可稍后用 taskIds 等待。share 用 itemId 读取，用 revision 和 text 或 patch 更新，初始版本 0。',
     ['action'], { action: choices('message','ask','review','delegate','spawn','share','wait'), agent: 'string', agents: strings(),
       text: 'string', workerModels, commandId: 'string', wait:'boolean', taskIds:strings(), scopeDir:'string',
       fix:'boolean', worktree:'boolean', required:'boolean', reviewerWorkerId:'string', itemId:'string', revision:'integer', patch:'object' }),
@@ -58,10 +61,10 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       scopeId: 'string', audit: 'boolean', limit: 'number',
     }),
   tool('agora_board',
-    'Read by itemId for one full item. Omit it for an index. Write by revision or publish contracts.',
+    '长方案用 write，传唯一 itemId、text 和 expectedRevision=0，后续只传 itemId 引用。read 按 itemId 读取，省略列目录。',
     ['action'], {
       action: choices('read', 'write', 'list_contracts', 'publish_contract'), scopeId: 'string',
-      itemId: 'string', content: 'object', expectedRevision: 'number', contractId: 'string',
+      itemId: 'string', text: 'string', content: 'object', expectedRevision: 'number', contractId: 'string',
       schemaPayload: 'string', changelog: 'string', commandId: 'string',
     }),
   tool('agora_send',
@@ -70,7 +73,7 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       scopeId: 'string', toAgentId: 'string', body: 'string',
     }),
   tool('agora_handoff',
-    'Assign project work or request a read-only consultation. Use reviewerWorkerId for independent acceptance.',
+    '多人只读评审用 consult，传 projectId、itemId、简短 title 和 workerModels，一次邀请，结果返回 Chief。delegate 仅派给一个 assignee，requestedWorkerIds 只增员。',
     ['action'], {
       itemId: 'string', action: choices('consult', 'delegate', 'submit_artifact', 'review_artifact'),
       commandId: 'string', waveId: 'string', projectId: 'string', title: 'string', assignee: 'string',
@@ -174,7 +177,7 @@ export function sessionCatalog(role: AgentRole, profile: 'normal' | 'idle' | 're
     if (profile === 'task') visible.add('agora_commit');
   } else if (profile === 'normal') {
     visible.add('agora_handoff');
-    if (role === 'chief') visible.add('agora_configure');
+    if (role === 'chief') { visible.add('agora_configure'); visible.add('agora_board'); }
   }
   const direct = tools.filter(t => visible.has(t.name));
   if (fixed) direct.push(handoff('task', role));

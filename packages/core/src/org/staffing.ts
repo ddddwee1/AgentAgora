@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { ModelChoiceSchema, type AgentPrincipal } from '@agora/protocol';
+import { WorkerModelsSchema, type AgentPrincipal } from '@agora/protocol';
 import { conflict, deny, invalid, required } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { ModelInput } from './runtime.js';
@@ -7,16 +7,20 @@ import { validName } from './team.js';
 
 import { catalogChoice } from './model-directory.js';
 
+export function workerMembers(input: unknown) {
+  const result = WorkerModelsSchema.safeParse(input);
+  if (!result.success) invalid('INVALID_MODEL_MAP', 'workerModels 需要非空数组，每项包含 id 和 adapter，可选 model、effort');
+  return result.data;
+}
+
 export function workerSelections(ids: unknown, choices: unknown, catalogs: import('@agora/protocol').ModelCatalog[] = []) {
   if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string' || !id || /\s/.test(id)) ||
       new Set(ids).size !== ids.length) invalid('INVALID_WORKER_REQUEST', '请提供不重复的成员 ID');
   const overrides: Record<string, ModelInput> = Object.create(null);
-  if (choices !== undefined && (!choices || typeof choices !== 'object' || Array.isArray(choices)))
-    invalid('INVALID_MODEL_MAP', 'workerModels 必须按成员 ID 指定');
-  for (const [name, raw] of Object.entries(choices ?? {})) {
+  if (choices === undefined) return overrides;
+  for (const { id:name, ...supplied } of workerMembers(choices)) {
     const found = ids.filter(id => id === name || id.split('/').at(-1) === name || name.split('/').at(-1) === id);
     if (found.length !== 1 || overrides[found[0]]) invalid('INVALID_MODEL_MAP', 'workerModels 的成员 ID 不对应或重复 ' + name);
-    const supplied = ModelChoiceSchema.strict().parse(raw);
     const { adapter, model, effort } = supplied.model && catalogs.length
       ? catalogChoice(supplied.model, catalogs, supplied.adapter, supplied.effort) : supplied;
     overrides[found[0]] = { engineKind: adapter, model, effort };

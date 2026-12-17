@@ -325,10 +325,10 @@ it('dispatches a TUI conversation only on actual handoff and supports per-Worker
   expect(a.org.store.listWaves()).toEqual([]);
   a.turns.mockImplementationOnce(async () => {
     a.handoff('chief', { action: 'delegate', projectId: 'p', assignee: 'p/pm', title: 'start',
-      requestedWorkerIds: ['p/editor', 'p/tester'], workerModels: {
-        'p/editor': { adapter: 'codex-app-server', model: 'editor', effort: 'high' },
-        'p/tester': { adapter: 'agy-acp', model: 'tester' },
-      } });
+      requestedWorkerIds: ['p/editor', 'p/tester'], workerModels: [
+        { id: 'p/editor', adapter: 'codex-app-server', model: 'editor', effort: 'high' },
+        { id: 'p/tester', adapter: 'agy-acp', model: 'tester' },
+      ] });
   });
   const result = await a.cli('auto', '执行');
   expect(result.data.totalTurnsUsed).toBe(2);
@@ -546,8 +546,8 @@ it('passes an explicitly named Astra reviewer a frozen plan, returns directly to
   store.upsertBoardItem({ scopeId: 'council', itemId: 'plan', content: { plan: 'revision-one' }, updatedBy: 'agent:chief' });
   store.upsertBoardItem({ scopeId: 'council', itemId: 'other', content: { plan: 'private-other-item' }, updatedBy: 'agent:chief' });
   a.turns.mockImplementationOnce(async () => {
-    const args = { action: 'consult', projectId: 'p', title: '独立审核', reviewerWorkerId: 'critic', itemId: 'plan', workerModels: {critic: {adapter:'codex-app-server', model:'gpt-6.3-astra', effort:'xhigh'}} };
-    expect(() => a.handoff('chief', { ...args, workerModels: { typo: { adapter: 'codex-app-server' } } })).toThrow();
+    const args = { action: 'consult', projectId: 'p', title: '独立审核', reviewerWorkerId: 'critic', itemId: 'plan', workerModels: [{id:'critic',adapter:'codex-app-server', model:'gpt-6.3-astra', effort:'xhigh'}] };
+    expect(() => a.handoff('chief', { ...args, workerModels: [{id:'typo', adapter:'codex-app-server'}] })).toThrow();
     expect(a.handoff('chief', args)).toMatchObject({
       reviewer: { agentId: 'p/critic', model: 'gpt-6.3-astra', effort: 'xhigh' },
       task: { readOnly: true, acceptor: 'chief', assignee: 'p/critic' },
@@ -571,7 +571,7 @@ it('pins a model by local member name without silently changing delegate to cons
   const { store } = a.org;
   a.turns.mockImplementationOnce(async () => {
     a.handoff('chief', { action: 'delegate', projectId: 'p', assignee: 'p/pm', title: '互审计划',
-      readOnly: true, requestedWorkerIds: ['p/reviewer'], workerModels: { reviewer: { adapter: 'codex-app-server', model:'gpt-6.3-astra', effort:'xhigh' } } });
+      readOnly: true, requestedWorkerIds: ['p/reviewer'], workerModels: [{ id:'reviewer', adapter:'codex-app-server', model:'gpt-6.3-astra', effort:'xhigh' }] });
   });
   const out = await a.cli('auto', '使用 gpt-6.3-astra xhigh 审核');
   expect(out.code, out.err).toBe(0);
@@ -1235,9 +1235,9 @@ it.each(['auto','chat'] as const)('shows the provider failure without delivering
 it('lets a fresh workspace invite a panel atomically from one Chief consult', async () => {
   const a=await setup(true);
   const args={action:'consult',commandId:'dual',projectId:'main',title:'review plan',
-    workerModels:{gpt:{adapter:'codex-app-server'},gemini:{adapter:'agy-acp'}}};
+    workerModels:[{id:'gpt',adapter:'codex-app-server'},{id:'gemini',adapter:'agy-acp'}]};
   a.turns.mockImplementationOnce(async ctx=>{
-    expect(() => a.handoff('chief',{...args,workerModels:{gpt:args.workerModels.gpt,bad:{adapter:'missing'}}})).toThrow();
+    expect(() => a.handoff('chief',{...args,workerModels:[args.workerModels[0],{id:'bad',adapter:'missing'}]})).toThrow();
     expect(a.org.store.getPrincipal('main/gpt')).toBeNull();
     const first = a.handoff('chief',args);
     expect(first).toMatchObject({replayed:false,reviews:[
@@ -1249,9 +1249,95 @@ it('lets a fresh workspace invite a panel atomically from one Chief consult', as
   });
   a.propose('review one');
   a.propose('review two');
+  a.propose('joint answer');
   const result=await a.cli('auto','please review','--json');
   expect(result.data, result.err).toMatchObject({status:'succeeded'});
   expect(a.org.store.listWaves()).toHaveLength(1);
-  expect(a.org.store.listTasks()).toMatchObject([{assignee:'main/gpt',readOnly:true},{assignee:'main/gemini',readOnly:true}]);
+  expect(a.org.store.listTasks()).toMatchObject([{assignee:'main/gpt',readOnly:true},{assignee:'main/gemini',readOnly:true},
+    {assignee:'chief',readOnly:true,status:'succeeded'}]);
+  expect(a.turns).toHaveBeenCalledTimes(4);
+  const summary=a.turns.mock.calls.at(-1)![0].prompt;
+  expect(summary).toContain('review one');
+  expect(summary).toContain('review two');
+});
+
+it('carries only the selected draft into two read-only rounds, then returns the conclusion to Chief', async () => {
+  const a=await setup(true);
+  const {store}=a.org;
+  const auth=new AgentTokenAuthority('review-flow-test');
+  const router=new RoleScopedMcpRouter(a.org,auth);
+  const board=(args:Record<string,unknown>)=>router.callTool(auth.issue(store.getPrincipal('chief')!), 'agora_board',args);
+  const reviewers=['main/codex','main/gemini'];
+  const longReport='main/codex round 1 ' + 'x'.repeat(19000) + ' critical last finding';
+  const seen: string[] = [];
+  const errors: unknown[] = [];
+  a.turns.mockImplementation(async ctx=>{
+    const id=ctx.hostSessionId.split(':')[1]!;
+    const round=seen.filter(x=>x===id).length+1;
+    seen.push(id);
+    try {
+      if (id==='chief' && round===1) {
+        board({action:'write',itemId:'plan',text:'pinned draft',expectedRevision:0});
+        board({action:'write',itemId:'private',text:'unrelated material'});
+        const request={action:'consult',projectId:'main',itemId:'plan',title:'Review',
+          workerModels:[{id:'codex',adapter:'codex-app-server'},{id:'gemini',adapter:'agy-acp'}]};
+        expect(()=>a.handoff('chief',{...request,workerModels:[request.workerModels[0],request.workerModels[0]]})).toThrow();
+        expect(()=>a.handoff('chief',{...request,workerModels:{codex:{adapter:'agy-acp'}}})).toThrow();
+        a.handoff('chief',request);
+        board({action:'write',itemId:'plan',text:'changed later',expectedRevision:1});
+      } else if (id==='chief' && round===2) {
+        const item=a.collaborate(id,{action:'share',itemId:'plan'});
+        expect(item.content?.text).toBe('pinned draft');
+        for(const agent of reviewers)expect(ctx.prompt).toContain(agent+' round 1');
+        const report=store.listArtifacts().find(r=>r.evidence?.startsWith('main/codex round 1'))!;
+        expect(report.evidence!.length).toBeLessThanOrEqual(8000);
+        expect(ctx.prompt).toContain(report.artifactId);
+        expect(ctx.prompt).not.toContain('critical last finding');
+        const token=auth.issue(store.getPrincipal(id)!);
+        expect(router.callTool(token,'agora_context',{evidenceRef:report.artifactId})).toMatchObject({evidence:longReport});
+        expect(()=>router.callTool(token,'agora_context',{evidenceRef:'not-in-this-task'})).toThrow();
+        a.collaborate(id,{action:'share',itemId:'plan',revision:item.revision,text:'updated after review'});
+        a.collaborate(id,{action:'review',agents:reviewers,text:'cross-check',itemId:'plan',required:true});
+      } else if (id==='chief') {
+        for(const agent of reviewers)expect(ctx.prompt).toContain(agent+' round 2');
+      } else if (round===1) {
+        expect(ctx.prompt).toContain('pinned draft');
+        expect(ctx.prompt).not.toMatch(/changed later|unrelated material/);
+      } else {
+        expect(a.collaborate(id,{action:'share',itemId:'plan'}).content?.text).toBe('updated after review');
+      }
+    } catch(e) { errors.push(e); throw e; }
+    ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,
+      timestamp:100+seen.length,finalText:id==='main/codex' && round===1 ? longReport : id+' round '+round});
+  });
+  const result=await a.cli('auto','review and revisit disagreements','--json');
+  expect(errors).toEqual([]);
+  expect(result.data).toMatchObject({status:'succeeded',totalTurnsUsed:7});
+  expect(store.listTasks().every(t=>t.readOnly)).toBe(true);
+  expect(store.listDirectoryLocks()).toHaveLength(0);
+  expect(store.listPrincipals().filter(p=>p.active && p.tenure==='ephemeral')).toHaveLength(0);
+  expect(store.listArtifacts().at(-1)?.evidence).toBe('chief round 3');
+  const receipt=commandReceipt(['auto'],result.out,'chief');
+  expect(receipt).toContain('已汇总 4 份协作结果');
+  expect(receipt).not.toContain('main/codex round 1');
+  const report=await a.cli('task','report',store.listTasks()[0]!.taskId);
+  expect(report.data.report.evidence).toBe(longReport);
+});
+
+it('propagates a failed required panel member without a stuck summary or a false approval', async () => {
+  const a=await setup(true);
+  a.turns.mockImplementation(async ctx=>{
+    const id=ctx.hostSessionId.split(':')[1]!;
+    if(id==='chief') a.handoff(id,{action:'consult',projectId:'main',title:'verify',workerModels:[
+      {id:'alpha',adapter:'codex-app-server'},{id:'beta',adapter:'agy-acp'},
+    ]});
+    if(id==='main/beta') ctx.emit({type:'turn.failed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,
+      timestamp:100,code:'AGY_INVALID_ARGUMENT',retriable:false,message:'HTTP 400'});
+    else ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:100,finalText:'done'});
+  });
+  const result=await a.cli('auto','panel','--json');
+  expect(result.data).toMatchObject({status:'failed',exitCode:1});
+  expect(a.org.store.listWaitGroups({status:'collecting'})).toHaveLength(0);
+  expect(a.org.store.listTasks().find(t=>t.assignee==='chief')?.status).toBe('failed');
   expect(a.turns).toHaveBeenCalledTimes(3);
 });

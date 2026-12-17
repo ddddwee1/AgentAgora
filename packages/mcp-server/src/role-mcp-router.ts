@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { AgentPrincipal, EngineKind, WaitGroupQuorum } from '@agora/protocol';
 import { ReviewModeSchema, formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, readLibrary, acceptedDependencyResults, canCheckCopy, deliveryMode, collaborate, consult, requestedReviewer, narrowScope, workerSelections, requireModel, teamInstructions, formatPmDmScope, PolicyForbiddenError, RevisionConflictError,
+  type AgoraOrchestrator, readLibrary, acceptedDependencyResults, canCheckCopy, deliveryMode, collaborate, consult, requestedReviewer, narrowScope, workerMembers, workerSelections, requireModel, teamInstructions, formatPmDmScope, PolicyForbiddenError, RevisionConflictError,
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
 
@@ -222,17 +222,19 @@ export class RoleScopedMcpRouter {
         }
         policyGate.assertCanAccessBoard(principal, scopeId, 'write');
         const itemId = String(args.itemId ?? '');
+        if (text('text') !== undefined && args.content !== undefined) throw new Error('请选用 text 或 content');
+        const content = text('text') !== undefined ? {text: text('text')} : (args.content as Record<string,unknown>) ?? {};
         const expectedRevision = typeof args.expectedRevision === 'number' ? args.expectedRevision : undefined;
         const { replayed, result } = store.executeIdempotentCommand({
           actorKey,
           commandId,
           commandType: 'board.write',
-          payload: { scopeId, itemId, content: args.content ?? {}, expectedRevision },
+          payload: { scopeId, itemId, content, expectedRevision },
           handler: () => {
             const writeRes = store.upsertBoardItem({
               scopeId,
               itemId,
-              content: (args.content as Record<string, unknown>) ?? {},
+              content,
               ...(expectedRevision !== undefined ? { expectedRevision } : {}),
               updatedBy: actorKey,
             });
@@ -255,13 +257,11 @@ export class RoleScopedMcpRouter {
             handler: () => {
               if (args.reviewerWorkerId !== undefined || args.workerModels === undefined) return consult(org, principal, args);
               // One transaction for the panel, using the same per-reviewer validation and task lifecycle.
-              const choices = args.workerModels;
-              if (!choices || typeof choices !== 'object' || Array.isArray(choices)) throw new Error('请按成员 ID 指定型号');
-              const entries = Object.entries(choices);
-              const names = entries.map(([name]) => name.split('/').at(-1));
-              if (!entries.length || new Set(names).size !== names.length) throw new Error('请指定不重复的审阅者');
-              const reviews = entries.map(([name, choice]) => consult(org, principal, {
-                ...args, reviewerWorkerId:name, workerModels:{[name]:choice},
+              const entries = workerMembers(args.workerModels);
+              const names = entries.map(m => m.id.split('/').at(-1));
+              if (new Set(names).size !== names.length) throw new Error('请指定不重复的审阅者');
+              const reviews = entries.map(member => consult(org, principal, {
+                ...args, reviewerWorkerId:member.id, workerModels:[member],
               }));
               return { reviews };
             },
@@ -555,7 +555,7 @@ export class RoleScopedMcpRouter {
           if (!ownerWaveId && store.getSetting('root')) throw new Error('仅可在当前目标中创建临时成员，常驻成员由 Chief 配置');
           const id = String(args.agentId);
           const specific = memberModel();
-          const overrides = specific.engineKind ? { [id]: { adapter: specific.engineKind, model: args.model, effort: args.effort } } : undefined;
+          const overrides = specific.engineKind ? [{ id, adapter: specific.engineKind, model: args.model, effort: args.effort }] : undefined;
           const selection = ownerWaveId ? workerSelections([id], overrides, org.models.catalogs)[id] : undefined;
           return topologyManager.createWorker(principal, commandId, {
             agentId: id, ownerWaveId, ...specific, ...selection,

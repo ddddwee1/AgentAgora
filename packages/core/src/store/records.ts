@@ -2,6 +2,8 @@ import type {
   ActorKey, Dependency, ReviewMode, Task, TaskStatus, Wave,
 } from '@agora/protocol';
 
+export const clippedReply = '…（完整回答见会话）';
+
 export interface StoredTask extends Task {
   readonly delivery?: ReviewMode;
   readonly helper?: { parent: string; action: 'ask' | 'review' | 'delegate'; itemId?: string; background?: boolean };

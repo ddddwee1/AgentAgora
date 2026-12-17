@@ -343,6 +343,9 @@ export class SessionRegistry {
       : (binding.permissionMode ?? this.host.config.runtime.defaultPermissionMode);
     const effectiveIsolationMode = binding.isolationMode ?? this.host.config.runtime.fileIsolationMode;
     const effectiveSystemPrompt = setupOnly ? teamInstructions
+      : isConsultTask ? [binding.systemPrompt,
+          '你是独立只读审阅者 ' + freshPrincipal.agentId + '。直接基于指定材料评审，只核实会改变结论的事实。用定向检索定位相关片段，证据足够就停止调查。优先给出阻塞问题、替代建议和未验证项，简短说明关键依据。避免重述草案和粘贴大段代码。无需再派单，最终回复交给 Chief。'
+        ].filter(Boolean).join('\n')
       : sessionProfile === 'review' && freshPrincipal.role === 'worker'
         ? [binding.systemPrompt, '你是独立只读验收人。只核对指定交付版本和验收条件，调用 agora_handoff(action="review_artifact", artifactId, verdict, note)。通过用 accepted，阻塞用 rejected 并一次列出可复现问题。不可修改文件、代写实现或提交新报告。'].filter(Boolean).join('\n')
         : roleInstructions(freshPrincipal, binding.systemPrompt);
