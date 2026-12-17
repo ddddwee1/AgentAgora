@@ -155,6 +155,7 @@ it('accepts Chief team configuration only from user conversation, not PMs or bac
     { action: 'apply', yaml: teamPlan });
   expect(() => invoke('chief')).toThrow();
   a.turns.mockImplementationOnce(async () => {
+    expect(router.listToolsForToken(auth.issue(a.org.store.getPrincipal('chief')!)).map(t=>t.name)).toContain('agora_configure');
     expect(() => invoke('main/pm')).toThrow();
     expect(invoke('chief')).toMatchObject({ preview: false, projects: ['web'] });
   });
@@ -1179,7 +1180,7 @@ it('exposes only relevant tools and can assign an independent Worker directly du
       } else {
         expect(tools.sort()).toEqual(['agora_collaborate','agora_commit','agora_context','agora_more']);
         if (turns.length === 1) {
-          expect(router.callTool(token, 'agora_more', {name:'agora_configure'})).toHaveProperty('inputSchema');
+          expect(() => router.callTool(token, 'agora_more', {name:'agora_configure'})).toThrow();
           a.collaborate(id,{action:'spawn', agents:['author','checker']});
           const work = {action:'delegate',agent:'author',text:'write proposal'};
           expect(() => a.collaborate(id,{...work,reviewerWorkerId:'author'})).toThrow();

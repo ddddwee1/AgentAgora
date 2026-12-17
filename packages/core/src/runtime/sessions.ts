@@ -375,6 +375,7 @@ export class SessionRegistry {
       command: 'command' in s ? s.command : undefined,
       args: 'args' in s ? s.args : undefined,
       url: 'url' in s ? s.url : undefined,
+      catalogDigest: s.transport === 'stdio' ? s.catalogDigest : undefined,
       envKeys: 'env' in s && s.env ? Object.keys(s.env).sort() : [],
     }));
     const policyDigest = createHash('sha256')

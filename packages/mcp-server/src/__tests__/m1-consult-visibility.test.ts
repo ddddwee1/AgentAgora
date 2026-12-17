@@ -54,7 +54,9 @@ describe('M1 MCP Fault Regressions: Consult Minimal Visibility & CE2 Boundary En
           const critic = orch.store.getPrincipal('p1/critic')!;
           const criticTok = auth.issue(critic);
           const catalog = router.listToolsForToken(criticTok);
-          expect(catalog.map(t => t.name)).toEqual(['agora_context', 'agora_handoff']);
+          expect(catalog.map(t => t.name)).toEqual(['agora_context']);
+          expect(catalog[0]?.inputSchema.properties).toEqual({});
+          expect(()=>router.callTool(criticTok,'agora_context',{evidenceRef:'other'})).toThrow(PolicyForbiddenError);
           expect(JSON.stringify(catalog)).not.toContain('delegate');
           capturedContext = router.callTool(criticTok, 'agora_context', {}) as typeof capturedContext;
           try {

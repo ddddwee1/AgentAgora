@@ -75,25 +75,19 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
   tool('agora_handoff',
     '只读评审用 consult，传 projectId、itemId、简短 title 和 workerModels，一次邀请，结果返回 Chief。delegate 仅派给一个 assignee，requestedWorkerIds 只增员。',
     ['action'], {
-      itemId: 'string', action: choices('consult', 'delegate', 'submit_artifact', 'review_artifact'),
+      itemId: 'string', action: choices('consult', 'delegate'),
       commandId: 'string', waveId: 'string', projectId: 'string', title: 'string', assignee: 'string',
       acceptor: 'string', review: choices('auto','required'),
       workerModels,
       returnToChief: {type:'boolean',description:'对话中仅请一人和 Chief 互审或需 Chief 汇总时设 true，单次咨询省略。'},
       requestedWorkerIds: {
         type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1, uniqueItems: true,
-        description: 'Explicit user request only. Choose distinct new IDs for the requested headcount. The receiving PM creates these Workers before starting the task.'
+        description: '仅在用户指定时增员，每人一个不同 ID。'
       },
       acceptanceCriteria: 'string', required: 'boolean',
-      readOnly: { type: 'boolean', description: 'For analysis and review. No write lock or worktree.' },
-      worktree: 'boolean', scopeDir: { type: 'string', description: 'Optional exclusive subdirectory for a Worker writing disjoint files.' },
-      targetDir: 'string', taskId: 'string', attemptId: 'string', kind: 'string', versionRef: 'string',
-      evidence: {
-        type: 'string', maxLength: 8000,
-        description: 'Shareable report text or verification details for the designated reviewer. Do not include private logs.'
-      },
-      checksPassed: 'boolean', artifactId: 'string', verdict: choices('accepted', 'rejected'),
-      note: 'string', reviewerWorkerId: 'string',
+      readOnly: { type: 'boolean', description: '只读分析，不占写锁。' },
+      worktree: 'boolean', scopeDir: { type: 'string', description: '限定成员写入的子目录。' },
+      targetDir: 'string', reviewerWorkerId: 'string',
     }),
   tool('agora_dependency',
     'Manage internal/cross-project dependencies with strict offered vs adopted separation. Actions: request (Worker or executing PM registers a dependency, use targetTaskId for delegated work, taskId/originTurnId auto-bound), request_external (PM derives sanitized EXT request to another project PM), offer (downstream PM offers published contract revision), reject_offer (upstream PM rejects offered revision), adopt (upstream PM validates & adopts contract revision into project board), resolve_internal (resolve internal dependency), list.',
@@ -159,16 +153,27 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
     [], {action:choices('list','search','read'), scope:choices('project','shared','local'), projectId:'string', query:'string', path:'string', ref:'string'}),
 ];
 
-// Keep infrequent operations discoverable without sending their entire schemas on every turn.
-export function sessionCatalog(role: AgentRole, profile: 'normal' | 'idle' | 'review' | 'readonly' | 'formal' | 'task',
-  checks = false, fixed = false) {
-  const tools = ROLE_TOOL_CATALOG.filter(t => t.allowedRoles.includes(role));
-  const context = tools.find(t => t.name === 'agora_context')!;
-  if (profile === 'review') return [
-    tool('agora_context', 'Read the assigned evidence before deciding.', ['evidenceRef'], {evidenceRef:'string'}, [role]),
-    handoff('peer', role),
-  ];
-  if (profile === 'formal') return [context, handoff('formal', role)];
+type Profile = 'normal' | 'idle' | 'review' | 'peer' | 'readonly' | 'formal' | 'task' | 'consult';
+type Menu = { direct: McpToolDescriptor[]; extra: McpToolDescriptor[] };
+
+function restrict(t: McpToolDescriptor, actions: string[], omit: string[], description = t.description) {
+  const properties: Record<string,unknown> = {...t.inputSchema.properties as Record<string,unknown>, action: choices(...actions)};
+  for (const key of omit) delete properties[key];
+  return {...t, description, inputSchema:{...t.inputSchema, properties}};
+}
+
+// The same projection supplies tools/list and the on-demand descriptions.
+export function sessionCatalog(role: AgentRole, profile: Profile,
+  {checks=false,fixed=false,configure=false,frozen=false,limited=false} = {}): Menu {
+  const only = (...direct: McpToolDescriptor[]) => ({direct, extra:[]});
+  if (profile === 'peer') return only(handoff('peer',role));
+  if (profile === 'review') return only(
+    tool('agora_context', '读取本轮指定的验收材料。', ['evidenceRef'], {evidenceRef:'string'}, [role]), handoff('peer',role));
+  if (profile === 'consult' || profile === 'formal') {
+    const direct = [tool('agora_context','查看本次指定任务。', [], {}, [role])];
+    if (profile === 'formal' || fixed) direct.push(handoff(profile === 'formal' ? 'formal' : 'task',role));
+    return only(...direct);
+  }
 
   const executing = profile === 'task' || profile === 'readonly';
   const visible = new Set(['agora_context']);
@@ -180,11 +185,27 @@ export function sessionCatalog(role: AgentRole, profile: 'normal' | 'idle' | 're
     visible.add('agora_handoff');
     if (role === 'chief') { visible.add('agora_configure'); visible.add('agora_board'); }
   }
-  const direct = tools.filter(t => visible.has(t.name));
-  if (fixed) direct.push(handoff('task', role));
-  const extras = tools.filter(t => !visible.has(t.name) &&
-    !['agora_commit', 'agora_check', 'agora_collaborate', 'agora_handoff'].includes(t.name)).map(t => t.name);
-  direct.push(tool('agora_more', '传 name 查看工具，已知参数可直接传 arguments 执行。agora_library 传 action=search 和 query 搜已发布知识，scope=project 查草稿，path 和 ref 读原文。', ['name'],
-    { name: choices(...extras), arguments: 'object' }, [role]));
-  return direct;
+  const direct: McpToolDescriptor[] = [], extra: McpToolDescriptor[] = [];
+  for (let t of ROLE_TOOL_CATALOG) {
+    const name = t.name;
+    if (!t.allowedRoles.includes(role) || (name === 'agora_configure' && !configure)) continue;
+    if (!visible.has(name) && ['agora_commit','agora_check','agora_collaborate','agora_handoff'].includes(name)) continue;
+    if (frozen && !['agora_context','agora_roster','agora_read_channel','agora_library','agora_board'].includes(name)) continue;
+    if (name === 'agora_handoff' && role === 'pm')
+      t = restrict(t,['delegate'],['itemId','returnToChief'],'向本项目一个成员委派任务。');
+    if (name === 'agora_board' && (role !== 'pm' || frozen))
+      t = restrict(t, frozen ? ['read'] : role === 'chief' ? ['read','write','list_contracts'] : ['read','write'],
+        ['schemaPayload','changelog',...(role === 'worker' || frozen ? ['contractId'] : []),
+          ...(frozen ? ['text','content','expectedRevision','commandId'] : [])], frozen ? '仅可读取本项目看板。' : t.description);
+    if (name === 'agora_collaborate' && profile === 'readonly')
+      t = restrict(t,['message','ask','review','delegate','spawn','share','wait'],['fix','worktree','scopeDir','reviewerWorkerId'],
+        '只读协作。用 agent 或 agents 指定成员，text 写问题。share 按 itemId 读取，用 revision 和 text 或 patch 修改任务草稿。review 可用 workerModels 邀请同伴，required 表示必需。默认等待，wait:false 可稍后等待 taskIds。');
+    if (name === 'agora_manage_worker' && limited)
+      t = tool(name,'查看当前成员。',['action'],{action:choices('list')},[role]);
+    (visible.has(name) ? direct : extra).push(t);
+  }
+  if (fixed && !frozen) direct.push(handoff('task',role));
+  if (extra.length) direct.push(tool('agora_more', '传 name 查看说明，已知参数可直接带 arguments 执行。agora_library 用 action=search 和 query 搜知识，path 和 ref 读原文。', ['name'],
+    { name: choices(...extra.map(t=>t.name)), arguments: 'object' }, [role]));
+  return {direct,extra};
 }

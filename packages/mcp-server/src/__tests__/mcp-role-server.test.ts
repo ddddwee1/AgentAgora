@@ -77,6 +77,26 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     const pm1Tok = auth.issue(pm1);
     const w1Tok = auth.issue(w1);
 
+    const fields = (token:string, name:string) => router.listToolsForToken(token).find(t=>t.name===name)!
+      .inputSchema.properties as Record<string,{enum?:string[]}>;
+    const pm = fields(pm1Tok,'agora_handoff');
+    expect(pm.action?.enum).toEqual(['delegate']);
+    expect(pm).not.toHaveProperty('returnToChief');
+    expect(fields(chiefTok,'agora_handoff').action?.enum).toEqual(['consult','delegate']);
+    expect(fields(chiefTok,'agora_handoff')).not.toHaveProperty('evidence');
+    expect(fields(chiefTok,'agora_board').action?.enum).not.toContain('publish_contract');
+    expect(() => router.callTool(chiefTok,'agora_board',{action:'publish_contract'})).toThrow();
+    expect(() => router.callTool(pm1Tok,'agora_handoff',{action:'consult'})).toThrow();
+    expect(() => router.callTool(chiefTok,'agora_board',{action:'typo',itemId:'accidental'})).toThrow();
+    expect(orch.store.getBoardItem('council','accidental')).toBeNull();
+    const initial = router.catalogDigest(pm1);
+    orch.store.setSetting('org.frozen',['p1']);
+    expect(router.catalogDigest(pm1)).not.toBe(initial);
+    expect(router.listToolsForToken(pm1Tok).map(t=>t.name)).not.toContain('agora_handoff');
+    expect(router.callTool(pm1Tok,'agora_more',{name:'agora_board'})).toMatchObject({
+      inputSchema:{properties:{action:{enum:['read']}}}});
+    orch.store.setSetting('org.frozen',[]);
+    expect(router.catalogDigest(pm1)).toBe(initial);
     // Tampered token rejected
     expect(() => router.authenticate(`${w1Tok}tampered`)).toThrow();
 

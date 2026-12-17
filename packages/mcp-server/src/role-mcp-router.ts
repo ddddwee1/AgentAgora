@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { AgentPrincipal, EngineKind, WaitGroupQuorum } from '@agora/protocol';
 import { ReviewModeSchema, formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
 import {
@@ -6,7 +6,7 @@ import {
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
 
-import { ROLE_TOOL_CATALOG, sessionCatalog, handoff, type McpToolDescriptor } from './catalog.js';
+import { ROLE_TOOL_CATALOG, sessionCatalog, type McpToolDescriptor } from './catalog.js';
 export type { McpToolDescriptor } from './catalog.js';
 
 export class RoleScopedMcpRouter {
@@ -17,23 +17,43 @@ export class RoleScopedMcpRouter {
     return this.orchestrator.policyGate.assertPrincipalActive(claimed);
   }
 
-  listToolsForToken(token: string): McpToolDescriptor[] {
-    const principal = this.authenticate(token);
-    const org = this.orchestrator;
-    const { role, agentId } = principal;
-    if (org.activePeerArtifact(agentId)) return [handoff('peer', role)];
+  private idleConsultations(p: AgentPrincipal) {
+    if (p.role !== 'worker' || !p.projectId) return;
+    const {store} = this.orchestrator;
+    const own = store.listTasks({projectId:p.projectId})
+      .filter(t => t.projectEpoch === (p.projectEpoch ?? 1) && t.assignee === p.agentId);
+    if (own.length && own.every(t => store.getSetting('consult:' + t.taskId))) return own;
+  }
+
+  private menu(principal: AgentPrincipal) {
+    const org = this.orchestrator, {store} = org;
+    const {role,agentId,projectId} = principal;
+    if (org.activePeerArtifact(agentId)) return sessionCatalog(role, 'peer');
     if (org.isReviewing(agentId)) return sessionCatalog(role, 'review');
     const active = org.getActiveExecutionContextForAgent(agentId);
-    const task = active && org.store.getTask(active.taskId);
-    if (!task) return sessionCatalog(role, role === 'worker' ? 'idle' : 'normal');
-    if (org.store.getSetting('consult:' + task.taskId)) {
-      return [ROLE_TOOL_CATALOG.find(t => t.name === 'agora_context')!, handoff('task', role)];
+    const task = active && store.getTask(active.taskId);
+    const frozen = !!projectId && store.getSetting<string[]>('org.frozen')?.includes(projectId);
+    if (!task) {
+      if (this.idleConsultations(principal)) return sessionCatalog(role,'consult');
+      return sessionCatalog(role,role === 'worker' ? 'idle' : 'normal',{configure:org.userConversationActive,frozen});
     }
-    if (org.store.getSetting('formalReview:' + task.taskId)) return sessionCatalog(role, 'formal');
+    const fixed = deliveryMode(store,task) === 'fixed' || !!org.parallel.state(task.taskId)?.verify;
+    if (store.getSetting('consult:' + task.taskId)) return sessionCatalog(role,'consult',{fixed});
+    if (store.getSetting('formalReview:' + task.taskId)) return sessionCatalog(role,'formal');
     const readOnly = org.isReadOnlyTask(task);
-    const checks = readOnly ? canCheckCopy(org.store, task) : !!org.store.getSetting('local.checks');
-    const fixed = deliveryMode(org.store, task) === 'fixed' || !!org.parallel.state(task.taskId)?.verify;
-    return sessionCatalog(role, readOnly ? 'readonly' : 'task', !!checks, fixed);
+    return sessionCatalog(role,readOnly ? 'readonly' : 'task',{
+      fixed, frozen, checks:readOnly ? canCheckCopy(store,task) : !!store.getSetting('local.checks'),
+      limited:!!task.helper || !!store.getSetting('narrowScope:' + task.taskId),
+      configure:store.getSetting('interactive:' + task.taskId) === true,
+    });
+  }
+
+  catalogDigest(principal: AgentPrincipal) {
+    return createHash('sha256').update(JSON.stringify(this.menu(principal))).digest('hex');
+  }
+
+  listToolsForToken(token: string): McpToolDescriptor[] {
+    return this.menu(this.authenticate(token)).direct;
   }
 
   callTool(token: string, toolName: string, args: Record<string, unknown> = {}, signal?: AbortSignal): unknown {
@@ -47,11 +67,9 @@ export class RoleScopedMcpRouter {
         throw new PolicyForbiddenError('独立验收轮只能查看或裁决本轮指定的交付物');
     }
     if (toolName === 'agora_more') {
-      const catalog = this.listToolsForToken(token).find(t => t.name === 'agora_more');
-      const fields = catalog?.inputSchema.properties as { name: { enum: string[] } } | undefined;
       const name = String(args.name ?? '');
-      const extra = ROLE_TOOL_CATALOG.find(t => t.name === name);
-      if (!extra || !fields?.name.enum.includes(name)) throw new PolicyForbiddenError('Tool unavailable in this session');
+      const extra = this.menu(principal).extra.find(t=>t.name === name);
+      if (!extra) throw new PolicyForbiddenError('Tool unavailable in this session');
       if (args.arguments === undefined) return { name, description: extra.description, inputSchema: extra.inputSchema };
       if (!args.arguments || typeof args.arguments !== 'object' || Array.isArray(args.arguments)) {
         throw new PolicyForbiddenError('Expected an arguments object');
@@ -93,13 +111,7 @@ export class RoleScopedMcpRouter {
         throw new PolicyForbiddenError('协作子任务和限定目录任务请使用 agora_collaborate，沿用当前范围');
     }
     const activeConsultTaskId = execution && store.getSetting('consult:' + execution.taskId) ? execution.taskId : null;
-    const idleConsultTasks = !execution && !peer && principal.role === 'worker' && principal.projectId
-      ? (() => {
-          const assigned = store.listTasks({ projectId: principal.projectId })
-            .filter(t => t.projectEpoch === (principal.projectEpoch ?? 1) && t.assignee === principal.agentId);
-          return assigned.length > 0 && assigned.every(t => Boolean(store.getSetting('consult:' + t.taskId))) ? assigned : null;
-        })()
-      : null;
+    const idleConsultTasks = !execution && !peer && !review && this.idleConsultations(principal);
     if (activeConsultTaskId) {
       const allowedSubmit = toolName === 'agora_handoff' && action === 'submit_artifact';
       if (!allowedSubmit && toolName !== 'agora_context') {
@@ -119,6 +131,10 @@ export class RoleScopedMcpRouter {
         !['agora_context','agora_roster','agora_read_channel','agora_library'].includes(toolName) &&
         !(toolName === 'agora_board' && action === 'read'))
       throw new PolicyForbiddenError('结项期间只允许读取资料');
+    const formal = execution && store.getSetting('formalReview:' + execution.taskId);
+    if (formal &&
+        !(toolName === 'agora_context' || (toolName === 'agora_handoff' && action === 'submit_artifact')))
+      throw new PolicyForbiddenError('正式审阅仅可读取当前任务和提交审核报告');
     if (toolName === 'agora_reorg') return org.evolution.handle(action, args);
     if (toolName === 'agora_library') return readLibrary(org, args, principal, signal);
     switch (toolName) {
@@ -127,7 +143,9 @@ export class RoleScopedMcpRouter {
       }
 
       case 'agora_context': {
-        const activeExecution = org.getActiveExecutionContextForAgent(principal.agentId);
+        const activeExecution = execution;
+        if ((activeConsultTaskId || idleConsultTasks || formal) &&
+            Object.keys(args).length) throw new PolicyForbiddenError('仅可读取当前指定任务');
         if (args.evidenceRef !== undefined) {
           const task = activeExecution && store.getTask(activeExecution.taskId);
           const ref = text('evidenceRef');
@@ -141,9 +159,9 @@ export class RoleScopedMcpRouter {
           taskId, waveId, projectId, ...(chief ? {} : { title, assignee, acceptor }), status, revision,
         });
         let tasks;
-        if (activeConsultTaskId) {
+        if (activeConsultTaskId || formal) {
           // Consult reviewers MUST only see their currently executing review task — never sibling project task metadata.
-          const currentTask = store.getTask(activeConsultTaskId);
+          const currentTask = store.getTask(execution!.taskId);
           tasks = currentTask ? [mapTask(currentTask)] : [];
         } else if (idleConsultTasks) {
           tasks = idleConsultTasks.map(mapTask);
@@ -220,6 +238,7 @@ export class RoleScopedMcpRouter {
           const item = store.getBoardItem(scopeId, itemId);
           return { scopeId, items: item ? [item] : [] };
         }
+        if (action !== 'write') throw new PolicyForbiddenError('未知的看板操作');
         policyGate.assertCanAccessBoard(principal, scopeId, 'write');
         const itemId = String(args.itemId ?? '');
         if (text('text') !== undefined && args.content !== undefined) throw new Error('请选用 text 或 content');

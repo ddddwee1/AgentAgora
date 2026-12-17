@@ -24,6 +24,7 @@ function networkServer<T extends 'http' | 'sse'>(transport: T) {
 export const McpServerSpecSchema = z.discriminatedUnion('transport', [
   z.object({
     transport: z.literal('stdio'),
+    catalogDigest: z.string().optional(),
     ...nonempty('name', 'command'),
     args: z.array(z.string()).default([]),
     env: z.record(z.string(), z.string()).default({}),

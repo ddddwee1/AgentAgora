@@ -128,19 +128,18 @@ export class AgoraDaemonServer {
     }
     orchestrator.scheduler.attachGlobalScheduler(this.globalScheduler);
     orchestrator.lockManager.attachGlobalCoordinator(this.globalLockCoordinator);
-    this.mcpRouters.set(orchestrator.workspaceId, new RoleScopedMcpRouter(orchestrator, this.tokenAuthority));
+    const router = new RoleScopedMcpRouter(orchestrator, this.tokenAuthority);
+    this.mcpRouters.set(orchestrator.workspaceId, router);
     if (this.options.enableRoleMcp !== false) {
       orchestrator.setDefaultMcpServersFactory((principal, engineKind) => {
         if (this.options.enableRoleMcp !== true && engineKind === 'scripted-mock') {
           return [];
         }
-        return [
-          createStdioMcpServerSpec({
-            socketPath: this.socketPath,
-            workspaceId: orchestrator.workspaceId,
-            token: this.tokenAuthority.issue(principal),
-          }),
-        ];
+        const spec = createStdioMcpServerSpec({
+          socketPath: this.socketPath, workspaceId: orchestrator.workspaceId,
+          token: this.tokenAuthority.issue(principal),
+        });
+        return [{...spec, catalogDigest: router.catalogDigest(principal)}];
       });
     }
   }
