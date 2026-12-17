@@ -9,7 +9,7 @@ import type { PolicyGate } from '../policy/policy-gate.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
 
 export interface DynamicAgentRuntimeBinding extends Omit<AgentRuntimeBinding, 'userSelected' | 'runtimeOverride' | 'modelInput'> {}
-type MemberSettings = Partial<Omit<DynamicAgentRuntimeBinding, 'fallbacks' | 'isolationMode'>>;
+type MemberSettings = Partial<Omit<DynamicAgentRuntimeBinding, 'fallbacks'>>;
 
 type ProjectInput = MemberSettings & { projectId: string; name: string; rootDir: string; pmAgentId?: string | null };
 type ProjectResult = { replayed: boolean; project: ProjectRecord; pmPrincipal: AgentPrincipal | null };

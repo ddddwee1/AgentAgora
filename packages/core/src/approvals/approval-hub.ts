@@ -49,29 +49,12 @@ export class ApprovalHub {
     });
   }
 
-  recordPlanApproval(params: {
-    readonly approvalId?: string;
-    readonly planRef: NonNullable<ApprovalRecord['planRef']>;
-    readonly summary: string;
-    readonly timeoutMs?: number | null;
-  }): ApprovalRecord {
-    const expiresAt = this.deadline(params.timeoutMs);
-    return this.store.createApproval({
-      ...(params.approvalId ? { approvalId: params.approvalId } : {}),
-      targetKind: 'plan',
-      planRef: params.planRef,
-      summary: params.summary,
-      expiresAt,
-    });
-  }
-
   /** Persist the decision once, then deliver it to the owning connection. */
   async decideApproval(
     actorKey: ActorKey,
     commandId: string,
     input: { readonly approvalId: string; readonly decision: ApprovalDecision },
     deliverFn?: DeliverApprovalFn,
-    beforeDecide?: (current: ApprovalRecord) => void,
   ): Promise<{
     readonly replayed: boolean;
     readonly approval: ApprovalRecord;
@@ -82,9 +65,6 @@ export class ApprovalHub {
       if (current.expiresAt !== null && this.clock.now() > current.expiresAt && current.decisionState === 'pending') {
         this.store.decideApprovalAtomic(current.approvalId, 'expired', null, null);
         throw new AlreadyDecidedError('Approval', current.approvalId, 'expired');
-      }
-      if (current.decisionState === 'pending' && beforeDecide) {
-        beforeDecide(current);
       }
       if (current.targetKind === 'native_tool' && (input.decision === 'allow_session' || input.decision === 'allow_once')) {
         const choices = nativeAllowOptions(current.options);

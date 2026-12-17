@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { formatAgentActorKey, MembersSchema, ReviewModeSchema, type AgentPrincipal } from '@agora/protocol';
+import { formatAgentActorKey, MembersSchema, type AgentPrincipal } from '@agora/protocol';
 import { conflict, deny, invalid, required } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { ModelInput } from './runtime.js';
 import { validName } from './team.js';
 
-import { narrowScope } from '../runtime/trust.js';
+import { narrowScope } from '../runtime/write-scope.js';
 import { catalogChoice } from './model-directory.js';
 
 // Resolve the whole request before creating any member. A bare name identifies
@@ -46,21 +46,6 @@ export function requireModel(org: AgoraOrchestrator, member: AgentPrincipal, cho
   return { agentId: member.agentId, engineKind: binding.engineKind, model: binding.model, effort: binding.effort };
 }
 
-/** The same independent reviewer rules apply to project routing and to direct collaboration. */
-export function requestedReviewer(org: AgoraOrchestrator, author: AgentPrincipal, waveId: string,
-  peer?: string, acceptor?: string) {
-  const id = peer ? (peer.includes('/') ? peer : author.projectId + '/' + peer) : acceptor;
-  if (!id) return;
-  const reviewer = org.store.getPrincipal(id);
-  if (peer && (author.role !== 'worker' || reviewer?.role !== 'worker' || (acceptor && acceptor !== id)))
-    deny('直接互审需要指定同项目作者和唯一验收人');
-  if (!reviewer?.active || reviewer.agentId === author.agentId ||
-      (reviewer.role !== 'chief' && (reviewer.projectId !== author.projectId ||
-        (reviewer.projectEpoch ?? 1) !== (author.projectEpoch ?? 1))) ||
-      (reviewer.ownerWaveId && reviewer.ownerWaveId !== waveId)) deny('验收人必须是当前项目内的其他活跃成员');
-  return id;
-}
-
 export function consult(org: AgoraOrchestrator, chief: AgentPrincipal, args: {
   waveId:string; projectId:string; agentId:string; text:string; model?:ModelInput; itemId?:string; summarize?:boolean;
 }) {
@@ -75,7 +60,7 @@ export function consult(org: AgoraOrchestrator, chief: AgentPrincipal, args: {
   const reviewer = requireModel(org, store.getPrincipal(agentId)!, model);
   const task = store.createTask({ waveId, projectId: id, assignee: agentId, acceptor: chief.agentId,
     title: args.text, acceptanceCriteria: args.text, readOnly: true,
-    delivery: store.getSetting('review.wave:' + waveId) === 'required' ? 'required' : org.config.projects[id]?.review ?? 'auto' });
+    delivery: 'auto' });
   // Copy just the explicitly selected revision. The reviewer cannot enumerate the council.
   const item = args.itemId ? required(store.getBoardItem('council', String(args.itemId)), 'Board item', String(args.itemId)) : null;
   store.setSetting('consult:' + task.taskId, { reviewer, summarize:args.summarize, item: item && {
@@ -118,8 +103,8 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
           text:m.text ?? text,itemId:args.itemId===undefined?undefined:validName(String(args.itemId),'item'),summarize:action==='review'}));
         return {taskIds:reviews.map(r=>r.task.taskId),members:reviews.map(r=>r.reviewer)};
       }
-      if (selected.length > 1 && (args.team || args.reviewerWorkerId || args.acceptor))
-        invalid('INVALID_ASSIGNMENT','指定随行成员或独立验收人时，请选一名负责人');
+      if (selected.length > 1 && args.team)
+        invalid('INVALID_ASSIGNMENT','指定随行成员时，请选一名负责人');
       const assignments = selected.map(member => {
         const {id:assignee,projectId,model} = member;
         const goal = member.text ?? text;
@@ -133,36 +118,27 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         if (!target?.active || target.role==='chief' || target.projectId!==projectId ||
             (target.ownerWaveId && target.ownerWaveId!==waveId) || (target.projectEpoch??1)!==(entry.epoch??1))
           deny('执行人必须是当前项目和目标的活跃成员');
-        const reviewer = requestedReviewer(org,target,waveId,args.reviewerWorkerId as string|undefined,args.acceptor as string|undefined);
         const readOnly = args.readOnly===true || !!store.getSetting('readOnly.wave:'+waveId);
         if (args.worktree && (args.scopeDir || args.targetDir || readOnly)) deny('独立副本不能与目录限制或只读同时指定');
         if (args.scopeDir && (target.role!=='worker' || args.targetDir || readOnly)) deny('scopeDir 仅用于可写 Worker');
         const targetDir = args.scopeDir ? narrowScope(target.fileScope.writableRoots,String(args.scopeDir)) :
           typeof args.targetDir==='string' ? args.targetDir : null;
         if (targetDir && !args.scopeDir && !target.fileScope.writableRoots.includes(targetDir)) deny('目标目录不属于执行人');
+        if (args.acceptor !== undefined && args.acceptor !== actor.agentId)
+          deny('协作默认自动交付，不能另行指定验收人');
         const acceptor = target.role==='pm' ? policyGate.validatePmTask(target,{
-          projectId,targetDir,acceptor:reviewer ?? (actor.role==='chief'?actor.agentId:undefined),
-        }) : reviewer ?? actor.agentId;
-        if (acceptor===assignee) deny('执行人不能自行验收');
+          projectId,targetDir,acceptor:actor.role==='chief'?actor.agentId:undefined,
+        }) : actor.agentId;
+        if (acceptor===assignee || args.acceptor===assignee) deny('执行人不能自行验收');
         const criteria=String(args.acceptanceCriteria??goal);
-        if (!readOnly && actor.role==='chief' && target.role==='pm' && !reviewer) {
-          if (args.worktree && org.config.projects[projectId]?.collaboration && org.config.projects[projectId]?.collaboration?.mode!=='direct')
-            deny('请直接指定副本执行人');
-          if (selected.length > 1 && org.config.projects[projectId]?.collaboration && org.config.projects[projectId]?.collaboration?.mode!=='direct')
-            deny('项目已有指定评审流程，请单独委派其负责人');
-          const review=org.team.launchReview(actor,commandId,projectId,waveId,goal,criteria,targetDir??undefined);
-          if (review) return {tasks:review.createdTasks.map(t => required(store.getTask(t.taskId),"Task",t.taskId))};
-        }
-        const delivery = reviewer || org.config.projects[projectId]?.review==='required' || store.getSetting('review.wave:'+waveId)==='required'
-          ? 'required' : ReviewModeSchema.optional().parse(args.review)??'auto';
         const task=store.createTask({waveId,projectId,title:goal,assignee,acceptor,acceptanceCriteria:criteria,
-          readOnly,delivery,required:!!reviewer||args.required!==false,targetDir});
+          readOnly,delivery:'auto',required:args.required!==false,targetDir});
         if (args.scopeDir) store.setSetting('narrowScope:'+task.taskId,targetDir);
-        return {tasks:[task],member:requireModel(org,target,model)};
+        return {task,member:requireModel(org,target,model)};
       });
-      const tasks = assignments.flatMap(a=>a.tasks);
+      const tasks = assignments.map(a=>a.task);
       org.parallel.allocate(tasks,args.worktree);
-      return {taskIds:tasks.map(t=>t.taskId), members:assignments.flatMap(a=>a.member ? [a.member] : [])};
+      return {taskIds:tasks.map(t=>t.taskId), members:assignments.map(a=>a.member)};
     }});
   return {replayed,...result};
 }

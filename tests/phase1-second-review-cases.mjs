@@ -11,8 +11,8 @@ import { ScriptedMockAdapter } from '../packages/adapters/src/testing/index.ts'
 const cwd = process.cwd()
 const host = 'phase1-recheck'
 const input = {
-  hostSessionId: host, cwd, requestedIsolationMode: 'write-sandboxed',
-  permissionMode: 'ask', systemPrompt: 'offline', mcpServers: [],
+  hostSessionId: host, cwd,
+  permissionMode: 'yolo', systemPrompt: 'offline', mcpServers: [],
   principal: {
     workspaceId: 'review', projectId: 'p', agentId: 'w', generation: 1,
     role: 'worker', allowedScopes: ['project:p'],
@@ -37,7 +37,7 @@ async function codexUsage(t) {
   let i = 0
   const { spawnFn } = createFakeSpawn((c, msg) => {
     if (msg.method === 'initialize') respond(c, msg, rows.find(e => e.result?.userAgent).result)
-    if (msg.method === 'thread/resume') respond(c, msg, resumed)
+    if (msg.method === 'thread/resume') respond(c, msg, {...resumed, approvalPolicy:'never'})
     if (msg.method === 'turn/start') {
       for (const e of batches[i++]) {
         if (e.result?.turn) respond(c, msg, e.result)
@@ -157,7 +157,7 @@ for (const [id, Provider] of [['21', CodexAppServerAdapter], ['22', AgyAcpAdapte
           : { userAgent: 'review/0.171.0' })
       }
       if (msg.method === 'thread/start') respond(c, msg, threadReply(msg, 'th'))
-      if (msg.method === 'session/new') respond(c, msg, { sessionId: 's' })
+      if (msg.method === 'session/new') respond(c, msg, { modes:{ currentModeId:'auto' },sessionId: 's' })
       if (msg.method === 'session/close') respond(c, msg, {})
     })
     const a = new Provider({ spawnFn: (...args) => {

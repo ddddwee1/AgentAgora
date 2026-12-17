@@ -79,8 +79,6 @@ interface AgySessionState extends StdioSessionState<ActiveAgyTurn, PendingAcpPer
 
 const AGY_PERMISSION_MODES: Record<PermissionMode, string> = {
   plan: 'plan',
-  ask: 'default',
-  'auto-edit': 'accept-edits',
   yolo: 'auto',
 };
 
@@ -523,7 +521,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
       const reported = asRecord(response)?.currentModeId;
       if (reported !== undefined && reported !== desiredMode)
         throw new AdapterCapabilityError(this.kind, 'AGY confirmed a different permission mode.');
-    } else if (desiredMode !== 'default' || modesObj || configOptions.some(o => o.id === 'mode' || o.category === 'mode')) {
+    } else {
       await setConfig('mode', desiredMode, false);
     }
   }

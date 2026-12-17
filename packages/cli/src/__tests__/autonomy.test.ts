@@ -30,7 +30,7 @@ function fixture(onTurn:(id:string, call:Call, prompt:string) => void, projects=
   const router = new RoleScopedMcpRouter(org,auth);
   onTestFinished(async () => { await org.shutdown(); rmSync(root,{force:true,recursive:true}); });
   const user = new UserWorkspace(org);
-  return {org,turns,errors,run:(text:string, readOnly=false) => user.submit('user:local','run',{text,mode:'run',readOnly})};
+  return {org,turns,errors,run:(text:string, readOnly=false) => user.submit('user:local','run',{text,readOnly})};
 }
 
 it('runs a nested read-only team sequentially with one worker slot', async () => {
@@ -115,22 +115,7 @@ it('keeps a failed background suggestion in the receipt without turning it into 
   const result=await a.run('implement');
   expect(a.errors).toHaveLength(1);
   expect(result).toMatchObject({exitCode:0,status:'succeeded',deliveries:[{status:'succeeded'},{status:'failed',optional:true}]});
-  expect(commandReceipt(['run'],JSON.stringify(result))).toContain('可选协作 · 失败');
-});
-
-it('does not assign a mandatory independent reviewer to implement a descendant task', async () => {
-  const a=fixture((id,call,prompt)=>{
-    if(id==='chief' && !prompt.includes('acceptedResults=')){
-      call('spawn',{members:['author','independent'].map(id=>({id}))});
-      call('delegate',{agent:'author',text:'write',reviewerWorkerId:'independent'});
-    } else if (id==='main/author'){
-      expect(()=>call('review',{agent:'independent',text:'fix',fix:true})).toThrow(/独立验收/);
-      throw new Error('stop after testing independent reviewer guard');
-    }
-  });
-  await a.run('deliver');
-  expect(a.errors.map(e=>(e as Error).message)).toEqual(['stop after testing independent reviewer guard']);
-  expect(a.org.store.listTasks().some(t=>t.assignee==='main/independent')).toBe(false);
+  expect(commandReceipt(['auto'],JSON.stringify(result))).toContain('可选协作 · 失败');
 });
 
 it('resumes once with both a failed suggestion and a valid deliverable in a mixed wait', async () => {
@@ -167,7 +152,7 @@ it('exposes library and explicit worktree flags without permitting a remote work
   const list = remoteArgs(['library','list','--scope','shared','--query','md']);
   expect(commandReceipt(list, JSON.stringify({scope:'shared',files:['skills/demo/SKILL.md'],total:1})))
     .toContain('skills/demo/SKILL.md');
-  expect(remoteArgs(['run','--project','main','--worktree','goal'])).toContain('--worktree');
+  expect(remoteArgs(['auto','--project','main','--worktree','goal'])).toContain('--worktree');
   expect(()=>remoteArgs(['library','list','--workspace','other'])).toThrow();
 });
 
@@ -198,7 +183,7 @@ it('invites GPT and Gemini reviewers with one request, then resumes the Chief wi
   expect(a.org.store.listPrincipals().filter(p=>p.active && p.tenure==='ephemeral')).toHaveLength(0);
 });
 
-it.each(['strict','autonomous'])('bounds cross-root questions and notes under %s with just one slot', async trust => {
+it('bounds cross-root questions and notes by default with just one slot', async () => {
   const a = fixture((id,call,prompt) => {
     if (id === 'back/bob') {
       expect(prompt).toContain('direct-note');
@@ -220,22 +205,16 @@ it.each(['strict','autonomous'])('bounds cross-root questions and notes under %s
     expect(()=>call('ask',{...args,itemId:'plan'})).toThrow();
     expect(()=>call('context',{view:'channel',scopeId:'project:back'})).toThrow();
     const roster=JSON.stringify(call('context',{view:'roster'}));
-    if (trust==='strict') {
-      expect(roster).not.toContain('back/bob');
-      expect(()=>call('ask',args)).toThrow();
-      expect(()=>call('message',args)).toThrow();
-    } else {
       expect(roster).toContain('back/bob');
       call('message',{agent:'back/bob',text:'direct-note'});
       call('ask',{...args,required:true});
-    }
   },'front: {rootDir: front, pm: null, workers: {alice: {}}}\n  back: {rootDir: back, pm: null, workers: {bob: {}}}');
-  a.org.store.setSetting('local.trust',trust);
+  expect(a.org.buildWorkspaceSnapshot()).not.toHaveProperty('trust');
   const result=await new UserWorkspace(a.org).submit('user:local','cross',
-    {mode:'run',text:'coordinate directly',projectId:'front',worker:'alice'});
+    {text:'coordinate directly',projectId:'front',worker:'alice'});
   expect(a.errors).toEqual([]);
   expect(result).toMatchObject({status:'succeeded'});
-  expect(a.turns).toEqual(trust==='strict'?['front/alice']:['front/alice','back/bob','front/alice']);
+  expect(a.turns).toEqual(['front/alice','back/bob','front/alice']);
   expect(a.org.store.listTasks().filter(t=>t.projectId==='back').every(t=>t.readOnly)).toBe(true);
 });
 

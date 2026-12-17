@@ -293,7 +293,7 @@ describe('terminal pointer and keyboard', () => {
   it('wraps CJK logs and turns machine receipts into readable messages', () => {
     expect(wrapRows('AB中文C', 4)).toEqual(['AB中', '文C']);
     expect(commandReceipt(['message'], '{"agentId":"pm","status":"next_turn"}')).toContain('下一轮');
-    expect(commandReceipt(['run'], '{"waveId":"w","exitCode":0,"status":"succeeded"}')).toContain('已完成');
+    expect(commandReceipt(['auto'], '{"waveId":"w","exitCode":0,"status":"succeeded"}')).toContain('已完成');
   });
 });
 

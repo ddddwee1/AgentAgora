@@ -28,7 +28,7 @@ const commit = tool('agora_commit','仅提交本任务指定文件，保留已�
 const decision = tool('agora_handoff','只裁决本次指定版本。退回时在 note 写清原因。',
   {action:choices('review_artifact'),artifactId:'string',verdict:choices('accepted','rejected'),note:'string'},['action','artifactId','verdict']);
 
-type Profile = 'normal' | 'idle' | 'review' | 'peer' | 'readonly' | 'formal' | 'task' | 'consult';
+type Profile = 'normal' | 'idle' | 'review' | 'readonly' | 'task' | 'consult';
 type Options = {library?:boolean; checks?:string[]; fixed?:boolean; configure?:boolean; frozen?:boolean; contracts?:boolean; commit?:boolean};
 
 function board(role:AgentRole, frozen:boolean, contracts:boolean) {
@@ -50,7 +50,7 @@ function collaboration(role:AgentRole, running:boolean, writable:boolean) {
     {action:choices(...actions),text:'string',agent:'string',scopeId:'string',
       members,required:'boolean',...(running||role==='chief'?{itemId:'string'}:{}),
       ...(running ? {revision:'integer',wait:'boolean',taskIds:strings} : role==='chief'?{projectId:'string',team:members,readOnly:'boolean'}:{readOnly:'boolean'}),
-      ...(writable ? {scopeDir:'string',worktree:'boolean',reviewerWorkerId:'string',...(running?{fix:'boolean'}:{})} : {})},['action']);
+      ...(writable ? {scopeDir:'string',worktree:'boolean',...(running?{fix:'boolean'}:{})} : {})},['action']);
 }
 
 function configure(role:AgentRole) {
@@ -65,26 +65,23 @@ function configure(role:AgentRole) {
 }
 
 // Formal contracts are confined to explicit fixed deliveries and the PM resolving one.
-function delivery(formal:boolean,contracts:boolean) {
+function delivery(contracts:boolean) {
   if (contracts) return tool('agora_handoff','处理已登记的跨项目契约。普通问答直接用协作工具。',
     {action:choices('list','request_external','offer','adopt','reject_offer','resolve_internal'),
       internalRequestId:'string',externalRequestId:'string',requestId:'string',contractId:'string',toProjectId:'string',
       toPmId:'string',summary:'string',versionConstraint:'string',offeredRevision:'integer',offeredPayload:'string',
       adoptedRevision:'integer',boardItemId:'string',expectedBoardRevision:'integer',stage:'string',reason:'string'},['action']);
   const fields = {versionRef:'string',kind:'string',evidence:'string',checksPassed:'boolean'};
-  return formal ? tool('agora_handoff','提交指定版本的独立审核报告。',
-    {action:choices('submit_artifact'),...fields,verdict:choices('accepted','rejected')},['action','versionRef','verdict','evidence']) :
-    tool('agora_handoff','提交固定版本。仅正式依赖用 request 登记 items。',
+  return tool('agora_handoff','提交固定版本。仅正式依赖用 request 登记 items。',
       {action:choices('submit_artifact','request'),...fields,items:{type:'array',items:{type:'object',
         properties:{handlerAgentId:{type:'string'},targetTaskId:{type:'string'},contractId:{type:'string'},
           summary:{type:'string'},versionConstraint:{type:'string'}}}},quorum:'object',deadlineMs:'integer',partialPolicy:'string'},['action']);
 }
 
 export function sessionCatalog(role:AgentRole, profile:Profile, opts:Options={}):McpToolDescriptor[] {
-  if(profile==='peer') return [decision];
   if(profile==='review') return [tool('agora_context','查看本轮指定交付。',{evidenceRef:'string'},['evidenceRef']),decision];
-  if(profile==='consult'||profile==='formal') return [tool('agora_context','查看指定任务。',{}),
-    ...(profile==='formal'||opts.fixed?[delivery(profile==='formal',false)]:[])];
+  if(profile==='consult') return [tool('agora_context','查看指定任务。',{}),
+    ...(opts.fixed?[delivery(false)]:[])];
   const running=profile==='task'||profile==='readonly';
   if(profile==='idle') return [context(role)];
   const tools=[context(role),board(role,!!opts.frozen,!!opts.contracts)];
@@ -94,6 +91,6 @@ export function sessionCatalog(role:AgentRole, profile:Profile, opts:Options={})
   if(opts.configure) tools.push(configure(role));
   if(opts.checks?.length) tools.push(check(opts.checks));
   if(opts.commit) tools.push(commit);
-  if(opts.fixed||opts.contracts) tools.push(delivery(false,!!opts.contracts));
+  if(opts.fixed||opts.contracts) tools.push(delivery(!!opts.contracts));
   return tools;
 }

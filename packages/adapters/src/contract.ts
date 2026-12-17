@@ -4,7 +4,6 @@ import type {
   ApprovalDecision,
   EffectiveSessionCapabilities,
   EngineKind,
-  IsolationMode,
   McpServerSpec,
   NativeApprovalRef,
   PermissionMode,
@@ -14,8 +13,6 @@ export interface OpenSessionInput {
   readonly hostSessionId: string;
   readonly principal: AgentPrincipal;
   readonly cwd: string;
-  readonly requestedIsolationMode: IsolationMode;
-  readonly workspaceTrust?: import('@agora/protocol').WorkspaceTrust;
   readonly model?: string;
   readonly effort?: import('@agora/protocol').ReasoningEffort;
   readonly permissionMode: PermissionMode;
@@ -82,7 +79,6 @@ export class IsolationRequirementError extends Error {
 
   constructor(
     readonly engineKind: EngineKind,
-    readonly requestedMode: IsolationMode,
     message: string,
   ) {
     super(message);

@@ -9,16 +9,21 @@ import { gitRead, observeCheckout, listDependencyLockfiles } from '../worktree/g
 
 import type { StoredTask } from '../store/state-store.js';
 import { deny, invalid } from '../support.js';
-import { trustLevel, writeRoot } from './trust.js';
+import { writeRoot } from './write-scope.js';
 
 export const checkNames = ['typecheck', 'build', 'test', 'verify'] as const;
 
 export function allowedChecks(root: string) {
   const path = join(root, 'package.json');
-  if (!existsSync(path) || !lstatSync(path).isFile()) return {};
-  const scripts = JSON.parse(readFileSync(path, 'utf8')).scripts ?? {};
-  return Object.fromEntries(checkNames.filter(name => typeof scripts[name] === 'string')
-    .map(name => [name, createHash('sha256').update(scripts[name]).digest('hex')]));
+  try {
+    if (!lstatSync(path).isFile()) return {};
+    const scripts = JSON.parse(readFileSync(path, 'utf8'))?.scripts;
+    return Object.fromEntries(checkNames.filter(name => typeof scripts?.[name] === 'string')
+      .map(name => [name, createHash('sha256').update(scripts[name]).digest('hex')]));
+  } catch {
+    // Missing, inaccessible or incomplete manifests grant no host execution.
+    return {};
+  }
 }
 
 // Reuse only clean, identical committed source in this checkout and this wave.
@@ -34,13 +39,13 @@ export function canCheckCopy(store: WorkspaceStateStore, task: StoredTask) {
   return task.readOnly && !store.getSetting('readOnly.wave:' + task.waveId) &&
     task.helper?.action === 'review' &&
     store.getProject(task.projectId)?.rootDir === store.getSetting('root') &&
-    !!store.getSetting('local.checks') && trustLevel(store) !== 'strict';
+    Object.keys(store.getSetting('local.checks') ?? {}).length > 0;
 }
 
 // Keep the menu and the prompt aligned with the checks allowed for this checkout.
 export function taskChecks(store:WorkspaceStateStore, task:StoredTask, readOnly:boolean) {
   const scripts=store.getSetting<Record<string,string>>('local.checks');
-  if (!scripts || trustLevel(store)==='strict') return [];
+  if (!scripts) return [];
   const agent=store.getPrincipal(task.assignee);
   if (!agent || (readOnly ? !canCheckCopy(store,task) : writeRoot(store,agent,task)!==store.getSetting('root'))) return [];
   return checkNames.filter(name=>scripts[name]);
@@ -52,7 +57,7 @@ export async function runCheck(store: WorkspaceStateStore, cwd: string, waveId: 
   name: string, signal: AbortSignal, fresh: boolean, isolated = false): Promise<CheckResult> {
   if (!checkNames.some(entry => entry === name)) invalid('UNKNOWN_CHECK', '请选择已登记的检查');
   const approved = store.getSetting<Record<string,string>>('local.checks');
-  if (trustLevel(store) === 'strict' || !approved?.[name] ||
+  if (!approved?.[name] ||
       realpathSync(cwd) !== store.getSetting('root') || allowedChecks(cwd)[name] !== approved[name])
     deny('本机未授权此项目脚本，或脚本已变化');
   const source = cwd;

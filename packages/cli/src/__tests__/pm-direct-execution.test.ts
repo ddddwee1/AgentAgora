@@ -49,12 +49,12 @@ async function setup() {
   const handoff = (principal: AgentPrincipal, args: Record<string, unknown>) => call(principal, 'agora_handoff', args);
   function delegate(overrides: Record<string, unknown> = {}, caller = chief) {
     const res=call(caller,'agora_collaborate',{
-      action: 'delegate', review: 'required', commandId: 'give', waveId: 'w', projectId: 'p',
+      action: 'delegate', commandId: 'give', waveId: 'w', projectId: 'p',
       agent:pm.agentId,text:'Fix one typo',acceptanceCriteria:'Correct spelling',...overrides,
     }) as {replayed:boolean;taskIds:string[]};
     return {replayed:res.replayed,task:store.getTask(res.taskIds[0]!)!};
   }
-  const run = (...args: string[]) => runCli(['run', '--wave', 'w', '--socket', socketPath, ...args], {
+  const run = (...args: string[]) => runCli(['auto', '--wave', 'w', '--socket', socketPath, ...args], {
     stdout: () => {}, stderr: () => {},
   });
   const workers = () => store.listPrincipals().filter(p => p.role === 'worker');
@@ -65,7 +65,7 @@ async function setup() {
 }
 
 describe('PM execution and explicit Worker requests', () => {
-  it('delivers through the CLI with zero Workers, one locked execution and independent Chief review', async () => {
+  it('delivers through the CLI with zero Workers, one locked execution and automatic delivery', async () => {
     const a = await setup();
     const { task } = a.delegate();
     expect(task.acceptor).toBe(a.chief.agentId);
@@ -98,10 +98,9 @@ describe('PM execution and explicit Worker requests', () => {
     expect(await a.run()).toBe(0);
     expect(readFileSync(join(a.rootDir, 'note.txt'), 'utf8')).toBe('corrected');
     expect(a.workers()).toHaveLength(0);
-    expect(a.store.getWave('w')).toMatchObject({ status: 'succeeded', totalTurnsUsed: 2, activeDurationMs: 37 });
+    expect(a.store.getWave('w')).toMatchObject({ status: 'succeeded', totalTurnsUsed: 1, activeDurationMs: 37 });
     expect(a.store.listDirectoryLocks()).toEqual([]);
     expect(a.stats().worker.active).toBe(0);
-    expect(a.sessions.mock.calls[1]![0].systemPrompt).toContain('agora_collaborate');
   });
 
   it('honours explicit creation on simple tasks before dispatch and on retries without replacing members', async () => {
@@ -143,7 +142,7 @@ describe('PM execution and explicit Worker requests', () => {
         expect(a.store.getTask(task.taskId)?.status).toBe('waiting_dependency');
         a.handoff(worker, { action: 'submit_artifact', versionRef: 'draft-v1', checksPassed: true });
       } else if (!ctx.prompt.includes('acceptedResults=')) {
-        a.call(caller,'agora_collaborate',{action:'delegate',agent:worker.agentId,text:'edit',review:'required'});
+        a.call(caller,'agora_collaborate',{action:'delegate',agent:worker.agentId,text:'edit'});
       } else {
         expect(ctx.prompt).not.toContain('attemptId=');
         expect(ctx.prompt).toContain('draft-v1');
@@ -152,9 +151,9 @@ describe('PM execution and explicit Worker requests', () => {
     });
     expect(await a.run()).toBe(0);
     expect(a.onTurn.mock.calls.map(([c]) => c.hostSessionId)).toEqual([
-      'a:p/pm', 'a:p/editor', 'a:p/pm', 'a:p/pm', 'a:chief-1',
+      'a:p/pm', 'a:p/editor', 'a:p/pm',
     ]);
-    expect(a.store.listArtifacts(task.taskId)[0]).toMatchObject({ versionRef: 'final-v1', verdict: 'accepted' });
+    expect(a.store.listArtifacts(task.taskId)[0]).toMatchObject({ versionRef: 'final-v1', verdict: 'delivered' });
     expect(a.store.listDirectoryLocks()).toEqual([]);
   });
 

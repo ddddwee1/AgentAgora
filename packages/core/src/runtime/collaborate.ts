@@ -1,11 +1,11 @@
-import { formatAgentActorKey, ReviewModeSchema, type AgentPrincipal } from '@agora/protocol';
+import { formatAgentActorKey, type AgentPrincipal } from '@agora/protocol';
 import { RevisionConflictError } from '../errors.js';
 import { deny, invalid, required } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
-import { selectMembers, requireModel, requestedReviewer, startAssignment } from '../org/staffing.js';
+import { selectMembers, requireModel, startAssignment } from '../org/staffing.js';
 import { validName } from '../org/team.js';
-import { narrowScope } from './trust.js';
+import { narrowScope } from './write-scope.js';
 import { findTargetTaskInvalidation } from '../waitgroup/waitgroup-engine.js';
 import { reviewMaterial, sharedBoard } from './review-material.js';
 
@@ -51,9 +51,11 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   const actor = policyGate.assertPrincipalActive(caller);
   const active = org.getActiveExecutionContextForAgent(actor.agentId);
   const parent = active && store.getTask(active.taskId);
+  if (args.review !== undefined || args.reviewerWorkerId !== undefined)
+    invalid('INVALID_ACTION','需要同伴评审时直接用 review 发出请求');
   if (!active) return startAssignment(org,actor,commandId,args);
   if (!parent || parent.status !== 'running' || parent.assignee !== actor.agentId ||
-      store.getSetting('consult:' + parent.taskId) || store.getSetting('formalReview:' + parent.taskId))
+      store.getSetting('consult:' + parent.taskId))
     deny('Collaboration requires an active project task');
   const {projectId, waveId, taskId} = parent;
   const project = required(store.getProject(projectId), 'Project', projectId);
@@ -149,9 +151,6 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       }
       if (action !== 'ask' && action !== 'review' && action !== 'delegate') invalid('INVALID_ACTION', 'Unknown collaboration action');
       if (args.wait !== undefined && typeof args.wait !== 'boolean') invalid('INVALID_WAIT', 'wait 应为布尔值');
-      const peer = args.reviewerWorkerId;
-      if (peer !== undefined && (action !== 'delegate' || typeof peer !== 'string' || !peer.trim()))
-        invalid('INVALID_REVIEWER', '独立验收请在 delegate 时指定 reviewerWorkerId');
       const write = action === 'delegate' || (action === 'review' && args.fix === true);
       if (args.fix === true && (readOnly || action !== 'review')) deny('仅可写任务可邀请协作修复');
       const itemId = args.itemId === undefined ? undefined : validName(String(args.itemId), 'item');
@@ -165,7 +164,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       for (let t: StoredTask | null = parent; t;) {
         if (ancestry.has(t.assignee)) deny('检测到协作循环');
         ancestry.add(t.assignee);
-        if (write && !readOnly && (t.delivery === 'required' || !t.delivery) && agents.includes(t.acceptor))
+        if (write && !readOnly && !t.delivery && agents.includes(t.acceptor))
           deny('独立验收人不能参与实现。可请其只读评审，或另选执行者');
         t = t.helper ? store.getTask(t.helper.parent) : null;
       }
@@ -186,16 +185,14 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
             deny('Cannot delegate work beyond your write scope');
           if (actor.role === 'worker' && targetDir) narrowScope(actor.fileScope.writableRoots, targetDir);
         }
-        const reviewer = requestedReviewer(org, m, waveId, peer);
-        const acceptor = reviewer ?? (m.role === 'pm' ? store.listPrincipals().find(p => p.active && p.role === 'chief')!.agentId :
-          policyGate.projectCoordinator(projectId).agentId);
+        const acceptor = m.role === 'pm' ? store.listPrincipals().find(p => p.active && p.role === 'chief')!.agentId :
+          policyGate.projectCoordinator(projectId).agentId;
         const goal = selected[index]!.text ?? text;
         const task = store.createTask({ waveId, projectId, title: goal, acceptanceCriteria: goal, targetDir,
-          required: !!reviewer || (typeof args.required === 'boolean' ? args.required : write),
+          required: typeof args.required === 'boolean' ? args.required : write,
           helper: { parent: taskId, action, itemId, itemRevision, background: args.wait === false },
           assignee: m.agentId, acceptor, readOnly: !writable,
-          delivery: reviewer || ReviewModeSchema.optional().parse(args.review)==='required' ||
-            store.getSetting('review.wave:'+waveId)==='required' ? 'required' : org.config.projects[projectId]?.review ?? 'auto' });
+          delivery: 'auto' });
         if (!args.worktree && targetDir && (args.scopeDir || targetDir !== store.getProject(projectId)?.rootDir))
           store.setSetting('narrowScope:' + task.taskId, targetDir);
         return task;

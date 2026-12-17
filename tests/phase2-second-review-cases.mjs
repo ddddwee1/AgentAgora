@@ -217,7 +217,7 @@ async function runArtifact(t, { withStore, verdict = 'accepted' }) {
   const router = new RoleScopedMcpRouter(a.orch, auth);
   const worker = auth.issue(a.w), pm = auth.issue(a.pm);
   a.task();
-  const res = await cli(await env.serve(a.orch), 'run', '--wave', 'wave');
+  const res = await cli(await env.serve(a.orch), 'auto', '--wave', 'wave');
   return {
     code: res.code, status: res.result?.status, task: a.store.getTask('t').status,
     turns: res.result?.totalTurnsUsed, trace, workerFailure,
@@ -254,7 +254,7 @@ test('32 驻留满时的排队不得产生失败 Attempt 或消耗轮次预算',
   await a.orch.dispatchCoordinationTurn('pm', { waveId: 'wave', prompt: 'init' });
   a.task('t1');
   a.task('t2', 'w2');
-  const run = cli(socket, 'run', '--wave', 'wave');
+  const run = cli(socket, 'auto', '--wave', 'wave');
   await start.promise;
   await flush();
   const during = {
@@ -289,7 +289,7 @@ test('33 同一 Worker 接到目录不同的任务时，第二项必须等待同
     mkdirSync(join(root, id));
     a.task(id, 'w', { targetDir: join(root, id) });
   }
-  const run = cli(socket, 'run', '--wave', 'wave');
+  const run = cli(socket, 'auto', '--wave', 'wave');
   await start.promise;
   await flush();
   const state = {
@@ -339,7 +339,7 @@ for (const [id, early] of [['34', false], ['35', true]]) {
     });
     a.task();
     const socket = await env.serve(a.orch);
-    const one = cli(socket, 'run', '--wave', 'wave');
+    const one = cli(socket, 'auto', '--wave', 'wave');
     await sent.promise;
     await flush();
     if (!early) assert.equal((await one).code, 2);
@@ -353,7 +353,7 @@ for (const [id, early] of [['34', false], ['35', true]]) {
       finish.resolve();
     }
     await one;
-    if (!early) await cli(socket, 'run', '--wave', 'wave');
+    if (!early) await cli(socket, 'auto', '--wave', 'wave');
     const result = a.store.getUserInput(input.inputId);
     assert.equal(result.consumed, true);
     assert.equal(prompts.length, 2);
@@ -366,7 +366,7 @@ test('36 审批到期无需手动调用 sweepTimeouts，等待中的唯一 Worke
   const pending = Promise.withResolvers();
   let decision = null;
   const a = env.app({
-    clock: SystemClock, runtime: { defaultPermissionMode: 'ask' }, options: { approvalTimeoutMs: 30 },
+    clock: SystemClock, runtime: { defaultPermissionMode: 'plan' }, options: { approvalTimeoutMs: 30 },
     onTurn: async ctx => {
       const p = ctx.waitForApproval(1, 'test approval');
       pending.resolve();
@@ -374,7 +374,7 @@ test('36 审批到期无需手动调用 sweepTimeouts，等待中的唯一 Worke
     },
   });
   a.task();
-  const run = cli(await env.serve(a.orch), 'run', '--wave', 'wave');
+  const run = cli(await env.serve(a.orch), 'auto', '--wave', 'wave');
   await pending.promise;
   await delay(1200);
   const [approval] = a.store.listApprovals();
@@ -402,7 +402,7 @@ test('37 等待组在没有新事件时到期，Daemon 仍应自动处理', asyn
   });
   a.task();
   const socket = await env.serve(a.orch);
-  const run = cli(socket, 'run', '--wave', 'wave');
+  const run = cli(socket, 'auto', '--wave', 'wave');
   await asked.promise;
   await delay(1200);
   const status = await cli(socket, 'status', '--wave', 'wave');
@@ -425,7 +425,7 @@ test('38 PM 在协调轮提出阻塞问题，必须能从该 Wave 的人工待�
     },
   });
   a.task();
-  const run = await cli(await env.serve(a.orch), 'run', '--wave', 'wave');
+  const run = await cli(await env.serve(a.orch), 'auto', '--wave', 'wave');
   const [input] = a.store.listUserInputs({ status: 'pending' });
   assert.ok(input?.isBlocking);
   assert.deepEqual([run.code, run.result.pendingHumanInputs], [2, [input.inputId]]);
@@ -486,7 +486,7 @@ test('41 Worker 交付后尚未收尾，其他终端的 status 和 run 不能提
   });
   a.task();
   const socket = await env.serve(a.orch);
-  const run = cli(socket, 'run', '--wave', 'wave');
+  const run = cli(socket, 'auto', '--wave', 'wave');
   const artifact = await submitted.promise;
   let early, other;
   try {
@@ -498,7 +498,7 @@ test('41 Worker 交付后尚未收尾，其他终端的 status 和 run 不能提
     const status = await cli(socket, 'status', '--wave', 'wave');
     assert.equal(status.code, 0);
     // 第二个 CLI 调用在旧执行仍未收尾时进入，正确实现可以等待或返回进行中。
-    other = cli(socket, 'run', '--wave', 'wave');
+    other = cli(socket, 'auto', '--wave', 'wave');
     const probe = await Promise.race([other, delay(350, null, { ref: false })]);
     early = {
       concurrentExit: probe?.code ?? null,

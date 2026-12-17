@@ -215,17 +215,11 @@ export type ExecutionIntent = z.infer<typeof ExecutionIntentSchema>;
 export const ReconcileActionSchema = z.enum(['observe', 'request-stop', 'accept', 'abort', 'retry-clean']);
 export type ReconcileAction = z.infer<typeof ReconcileActionSchema>;
 
-export const PlanApprovalRefSchema = z.object({
-  ...nonempty('requestId', 'artifactId', 'versionRef', 'contentHash'),
-  revision: z.number().int().positive(),
-});
-
 export const ApprovalRecordSchema = z.object({
   ...nonempty('approvalId', 'workspaceId'),
-  targetKind: z.enum(['native_tool', 'plan']),
+  targetKind: z.literal('native_tool'),
   attemptId: z.string().min(1).nullable().optional(),
   nativeRef: NativeApprovalRefSchema.nullable().optional(),
-  planRef: PlanApprovalRefSchema.nullable().optional(),
   summary: z.string(),
   decisionState: ApprovalDecisionStateSchema,
   allowOptions: z.array(NativeAllowSchema).optional(),
@@ -327,6 +321,3 @@ export const WorktreeRecordSchema = z.object({
   ...timestamps,
 });
 export type WorktreeRecord = z.infer<typeof WorktreeRecordSchema>;
-
-export const CollaborationPresetKindSchema = z.enum(['compare', 'peer', 'review', 'plan-exec']);
-export type CollaborationPresetKind = z.infer<typeof CollaborationPresetKindSchema>;

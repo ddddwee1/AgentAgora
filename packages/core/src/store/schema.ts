@@ -104,7 +104,7 @@ export const schema = {
   approvals: table('approval_id', {
     approval_id: text, workspace_id: text, target_kind: text, attempt_id: optionalText,
     host_session_id: optionalText, connection_instance_id: optionalText, connection_generation: optionalInt,
-    turn_id: optionalText, native_request_id_json: optionalText, plan_ref_json: optionalText, summary: text,
+    turn_id: optionalText, native_request_id_json: optionalText, summary: text,
     options_json: text, decision_state: text, decision_json: optionalText, decided_by: optionalText,
     delivery_state: text, expires_at: optionalInt, ...timestamps,
   }),

@@ -78,7 +78,7 @@ describe('Phase 4 CLI (`doctor`, `library`, `worktree`, `preset`) & `agora_libra
     } finally { vi.unstubAllEnvs(); }
   });
 
-  it('runs the file library, `agora /compare`, `agora worktree`, and MCP `agora_library` end-to-end', async () => {
+  it('runs the file library, retired command checks, `agora worktree`, and MCP `agora_library` end-to-end', async () => {
     const repoDir = join(tempDir, 'p1-repo');
     mkdirSync(repoDir, { recursive: true });
     git(repoDir, ['init']);
@@ -145,32 +145,12 @@ describe('Phase 4 CLI (`doctor`, `library`, `worktree`, `preset`) & `agora_libra
       expect(gone.code).toBe(1);
       expect(gone.stderr).toContain('重新搜索');
 
-      // 4. `agora /compare` & `agora worktree list` via Daemon CLI!
-      orch.store.createWave({ waveId: 'wv-cli-p4', goal: 'CLI Presets' });
-      const cmpRes = await execCli([
-        '/compare',
-        '--socket',
-        socketPath,
-        '--wave',
-        'wv-cli-p4',
-        '--project',
-        'p1',
-        '--goal',
-        'Compare via CLI',
-        '--workers',
-        'p1/w1,p1/w2',
-        '--worktrees',
-        '--caller',
-        'p1/pm',
-      ]);
-      expect(cmpRes.code).toBe(0);
-      const cmpJson = JSON.parse(cmpRes.stdout);
-      expect(cmpJson.createdTasks).toHaveLength(3);
-      expect(cmpJson.worktrees).toHaveLength(2);
-
+      for(const retired of ['run','chat','trust','preset','/peer','/review','/compare','/plan-exec']) {
+        expect((await execCli([retired,'--socket',socketPath])).code).toBe(1);
+      }
       const wtList = await execCli(['worktree', 'list', '--socket', socketPath, '--project', 'p1']);
       expect(wtList.code).toBe(0);
-      expect(JSON.parse(wtList.stdout).worktrees).toHaveLength(2);
+      expect(JSON.parse(wtList.stdout).worktrees).toHaveLength(0);
     } finally {
       await daemon.stop();
       await orch.shutdown();

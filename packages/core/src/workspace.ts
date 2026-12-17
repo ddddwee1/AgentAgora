@@ -1,11 +1,10 @@
-import { queueReviewSummary } from './runtime/collaborate.js';
-import { required, invalid, conflict, fields } from './support.js';
+import { required, invalid, fields } from './support.js';
 import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import YAML from 'yaml';
 import {
   formatAgentActorKey,
-  PermissionModeSchema, ReviewModeSchema,
+  PermissionModeSchema,
   type AgentPrincipal,
   type ActorKey,
 } from '@agora/protocol';
@@ -15,13 +14,13 @@ import { EntityNotFoundError } from './errors.js';
 
 export { validName } from './org/team.js';
 import { validateFocus } from './org/repositories.js';
-import { trustLevel } from './runtime/trust.js';
+import { allowedChecks } from './runtime/checks.js';
 import { sessionStartFailure } from './runtime/dispatch.js';
 import { turnFailure } from './runtime/turn-stream.js';
 import { workspaceModels } from './org/models.js';
 import { MAX_YAML_ALIAS_COUNT, isPlainRecord, readOwnValue } from './org/yaml-config.js';
 import { readConfig, fingerprint } from './org/config-file.js';
-import { validName, validateReviewPair } from './org/team.js';
+import { validName } from './org/team.js';
 
 export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: string; configFile?: string }): AgoraOrchestrator {
   const { dbPath, workspaceId, providers } = options;
@@ -58,7 +57,6 @@ export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: str
         org.registerAgent(chief, org.resolveMemberModel(chief));
         for (const [projectId, spec] of entries) {
           validName(projectId, 'project ID');
-          validateReviewPair(projectId, spec);
           const rootDir = realpathSync(resolve(dirname(file), spec.rootDir ?? (spec.focusPaths?.length ? '.' : projectId)));
           if (!statSync(rootDir).isDirectory()) throw new Error('Expected a project directory ' + rootDir);
           validateFocus(rootDir, spec);
@@ -75,6 +73,9 @@ export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: str
     } else if (!options.config) {
       restoreRuntime(org, store.getSetting<string>('configFile'));
     }
+    // Pin the initial script definitions once. Reopening a workspace must not approve edits.
+    if (store.getSetting('local.checks') === undefined)
+      store.setSetting('local.checks', allowedChecks(store.getSetting<string>('root')!));
     org.boot();
     return org;
   } catch (error) {
@@ -109,7 +110,7 @@ function restoreRuntime(org: AgoraOrchestrator, path?: string) {
 
 export interface Submission {
   text: string;
-  mode: 'chat' | 'run' | 'auto' | 'setup';
+  setup?: boolean;
   dryRun?: boolean;
   readOnly?: boolean;
   worktree?: boolean;
@@ -118,14 +119,13 @@ export interface Submission {
   worker?: string;
   requestedWorkerIds?: string[];
   chief?: boolean;
-  review?: import('@agora/protocol').ReviewMode;
 }
 
 export class UserWorkspace {
   private readonly launches = new Map<string, Promise<unknown>>();
   constructor(private readonly org: Pick<AgoraOrchestrator,
-    'store' | 'workspaceId' | 'team' | 'models' | 'converse' | 'config' | 'policyGate' | 'ensureRequestedWorkers' |
-    'waveTracker' | 'isAgentBusy' | 'intervene' | 'dispatchCoordinationTurn' | 'runWave' | 'parallel' | 'waitGroupEngine'>) {}
+    'store' | 'workspaceId' | 'config' | 'team' | 'models' | 'converse' | 'policyGate' | 'ensureRequestedWorkers' |
+    'isAgentBusy' | 'intervene' | 'runWave' | 'parallel'>) {}
 
   private chief() {
     const chief = this.org.store.listPrincipals().find(p => p.active && p.role === 'chief');
@@ -147,10 +147,11 @@ export class UserWorkspace {
     const { org } = this;
     const { store } = org;
     const chief = this.chief();
-    if (input.mode === 'setup' && input.applyPreview) return org.team.applyPreview(chief, commandId);
+    if (input.setup && input.applyPreview) return org.team.applyPreview(chief, commandId);
+    const readOnly = !!input.readOnly || org.config.runtime.defaultPermissionMode !== 'yolo';
     const text = input.text.trim();
     if (!text) invalid('EMPTY_GOAL', 'Enter a goal or message');
-    const addressed = !input.chief && !input.projectId && (input.mode === 'auto' || input.mode === 'run')
+    const addressed = !input.setup && !input.chief && !input.projectId
       ? /^@([^\s]+)\s+([\s\S]+)$/.exec(text) : null;
     if (addressed) {
       const name = addressed[1]!.toLowerCase();
@@ -161,11 +162,11 @@ export class UserWorkspace {
       const recipient = matches[0]!;
       const body = addressed[2]!.trim();
       if (org.isAgentBusy(recipient.agentId)) {
-        if (input.readOnly) invalid('MEMBER_BUSY', '成员正在执行任务，请稍后发起只读分析');
+        if (readOnly) invalid('MEMBER_BUSY', '成员正在执行任务，请稍后发起只读分析');
         return org.intervene(actor, recipient.agentId, body);
       }
-      if (recipient.role === 'chief') return this.submit(actor, commandId, { ...input, text: body, mode: 'run', chief: true });
-      return this.submit(actor, commandId, { ...input, text: body, mode: 'run', projectId: recipient.projectId!,
+      if (recipient.role === 'chief') return this.submit(actor, commandId, { ...input, text: body, chief: true });
+      return this.submit(actor, commandId, { ...input, text: body, projectId: recipient.projectId!,
         worker: recipient.role === 'worker' ? recipient.agentId : undefined });
     }
     // The adapter caches discovery. Free-form wording never selects an engine by prefix.
@@ -174,23 +175,19 @@ export class UserWorkspace {
     }
     const projects = store.listProjects('active');
     const root = store.getSetting<string>('root');
-    // Logical project boundaries need no routing turn when every project shares one checkout.
-    const direct = projects.every(p => {
-      const config = org.config.projects[p.projectId];
-      return p.rootDir === root && (!config?.collaboration || config.collaboration.mode === 'direct') &&
-        (projects.length === 1 || config?.review !== 'required');
-    }) ? projects[0] : undefined;
-    const interactive = input.mode === 'auto' && trustLevel(store) !== 'strict' && !!direct &&
-      org.config.projects[direct.projectId]?.review !== 'required' && !store.getSetting('org.active') &&
-      !input.projectId && !input.worker && !input.requestedWorkerIds;
-    if (input.mode !== 'run' && !interactive) {
+    const direct = projects.every(p => p.rootDir === root) ? projects[0] : undefined;
+    if (!input.projectId && (input.worker || input.requestedWorkerIds || input.worktree))
+      invalid('PROJECT_REQUIRED', '请用 --project 指定项目');
+    if (input.worktree && (readOnly || input.chief)) invalid('WORKTREE_SCOPE', '独立副本需要可写项目任务');
+    const interactive = !input.projectId && !input.chief;
+    if (input.setup || (interactive && (!direct || store.getSetting('org.active')))) {
       const blocked = org.models.holds.find(h => h.agentId === chief.agentId);
       if (blocked) return { modelRequests: [blocked], exitCode: 2 };
-      if (input.mode === 'setup') {
+      if (input.setup) {
         return org.team.setup(chief, commandId, text, input.dryRun === true);
       }
       store.appendChannelMessage({ scopeId: 'root', fromActor: actor, toActor: formatAgentActorKey(chief.agentId), body: text });
-      const { terminalEvent: ev, waveId } = await org.converse(chief.agentId, text, input.mode === 'auto');
+      const { terminalEvent: ev, waveId } = await org.converse(chief.agentId, text, readOnly);
       const answer = 'finalText' in ev ? ev.finalText ?? '' : '';
       const hold = org.models.holds.find(h => h.agentId === chief.agentId);
       if (answer) store.appendChannelMessage({ scopeId: 'root', fromActor: formatAgentActorKey(chief.agentId), toActor: actor, body: answer });
@@ -207,52 +204,34 @@ export class UserWorkspace {
         const wave = store.createWave({ goal: text });
         store.appendChannelMessage({ scopeId: 'root', fromActor: actor, toActor: formatAgentActorKey(chief.agentId),
           body: text, metadata: { waveId: wave.waveId } });
-        if (input.readOnly) store.setSetting('readOnly.wave:' + wave.waveId, true);
+        if (readOnly) store.setSetting('readOnly.wave:' + wave.waveId, true);
         const projectId = input.projectId ?? direct?.projectId ?? (projects.length === 1 ? projects[0]?.projectId : undefined);
         const project = projectId && store.getProject(projectId);
-        const config = projectId ? org.config.projects[projectId] : undefined;
-        const preferred = ReviewModeSchema.optional().parse(input.review);
-        const delivery = config?.review === 'required' ? 'required' : preferred ?? config?.review ?? 'auto';
-        const paired = config?.collaboration && config.collaboration.mode !== 'direct';
-        if (input.chief && (input.worker || input.requestedWorkerIds || !project || paired))
-          invalid('CHIEF_ROUTE_CONFLICT', 'Chief 直接执行需要明确的仓库范围，不能同时指定执行人或互审');
-        if (input.worktree && (!input.projectId || input.readOnly || input.chief || (paired && !input.worker)))
-          invalid('WORKTREE_SCOPE', '请用 --project 明确指定可写项目，互审项目还需选择 --worker');
-        const inline = input.chief || (!input.projectId && !paired && !input.worker && !input.requestedWorkerIds &&
-          direct && (delivery !== 'required' || !!direct.pmAgentId));
-        if (inline && project) {
-          if (project.status !== 'active' || !chief.fileScope.projectRoots.includes(project.rootDir))
+        if (!project || project.status !== 'active') invalid('PROJECT_INACTIVE', '请选择活跃项目');
+        const id = project.projectId;
+        const inline = input.chief || !input.projectId;
+        let assignee = chief.agentId;
+        if (inline) {
+          if (input.worker || input.requestedWorkerIds || !chief.fileScope.projectRoots.includes(project.rootDir))
             invalid('CHIEF_SCOPE', 'Chief 只能直接执行当前工作区根目录的任务');
-          if (delivery === 'required' && !project.pmAgentId)
-            invalid('REVIEWER_REQUIRED', '请指定独立验收人或由 Worker 执行再交给 Chief 验收');
-          const task = store.createTask({ waveId: wave.waveId, projectId: project.projectId, title: text,
-            acceptanceCriteria: text, assignee: chief.agentId, acceptor: project.pmAgentId ?? chief.agentId,
-            targetDir: project.rootDir, readOnly: input.readOnly, delivery });
-          store.setSetting('chiefTask:' + task.taskId, true);
-          if (interactive) store.setSetting('interactive:' + task.taskId, true);
-        } else if (input.projectId) {
-          const id = projectId!;
-          // A named project is already an unambiguous routing decision.
-          const manager = org.policyGate.projectCoordinator(id);
-          if (input.requestedWorkerIds) org.ensureRequestedWorkers(wave.waveId, manager, input.requestedWorkerIds, {}, input.projectId);
-          if (input.worker || input.readOnly || !org.team.launchReview(chief, commandId, id, wave.waveId, text, text)) {
-            let assignee = manager.agentId;
-            if (input.worker || manager.role === 'chief') {
-              const selected = input.worker && (input.worker.includes('/') ? input.worker : input.projectId + '/' + input.worker);
-              const available = store.listPrincipals().filter(p => p.active && p.projectId === input.projectId &&
-                p.role === 'worker' && (!p.ownerWaveId || p.ownerWaveId === wave.waveId) && (!selected || p.agentId === selected));
-              if (available.length !== 1) invalid('WORKER_REQUIRED', '请通过 --worker 指定一位本项目的活跃成员');
-              assignee = available[0]!.agentId;
-            }
-            const task = store.createTask({ waveId: wave.waveId, projectId: id, title: text, assignee, delivery,
-              acceptor: chief.agentId, acceptanceCriteria: text });
-            if (input.worktree) org.parallel.isolate(task);
-          }
         } else {
-          if (input.worker || input.requestedWorkerIds) throw new Error('Use --project with --worker or --create-workers');
-          store.setSetting('planning:' + wave.waveId, true);
-          if (preferred === 'required') store.setSetting('review.wave:' + wave.waveId, preferred);
+          const manager = org.policyGate.projectCoordinator(id);
+          if (input.requestedWorkerIds) org.ensureRequestedWorkers(wave.waveId, manager, input.requestedWorkerIds, {}, id);
+          assignee = manager.agentId;
+          if (input.worker || manager.role === 'chief') {
+            const selected = input.worker && (input.worker.includes('/') ? input.worker : id + '/' + input.worker);
+            const available = store.listPrincipals().filter(p => p.active && p.projectId === id &&
+              p.role === 'worker' && (!p.ownerWaveId || p.ownerWaveId === wave.waveId) && (!selected || p.agentId === selected));
+            if (available.length !== 1) invalid('WORKER_REQUIRED', '请通过 --worker 指定一位本项目的活跃成员');
+            assignee = available[0]!.agentId;
+          }
         }
+        const task = store.createTask({ waveId:wave.waveId, projectId:id, title:text, acceptanceCriteria:text,
+          assignee, acceptor: inline ? project.pmAgentId ?? chief.agentId : chief.agentId,
+          targetDir:inline ? project.rootDir : null, readOnly, delivery:'auto' });
+        if (inline) store.setSetting('chiefTask:' + task.taskId, true);
+        if (interactive) store.setSetting('interactive:' + task.taskId, true);
+        if (input.worktree) org.parallel.isolate(task);
         return wave.waveId;
       },
     });
@@ -270,40 +249,6 @@ export class UserWorkspace {
   private async start(waveId: string) {
     const { org } = this;
     const { store } = org;
-    const key = 'planning:' + waveId;
-    const wave = required(store.getWave(waveId), 'Wave', waveId);
-    if (store.getSetting(key) && !wave.cancelledByUser) {
-      if (org.models.holds.some(h => h.waveId === waveId)) return org.waveTracker.evaluateWaveSummary(waveId);
-      org.waveTracker.evaluateWaveSummary(waveId);
-      const chief = this.chief();
-      if (!store.listTasks({ waveId }).length) {
-        if (org.isAgentBusy(chief.agentId)) conflict('SESSION_BUSY', 'Chief busy. Resume --wave ' + waveId);
-        const prompt = [
-          '[LAUNCH] waveId=' + waveId + ' Projects=' + JSON.stringify(org.team.routing()),
-          '用 agora_collaborate 发起工作。text 写清要求，用 agent 指定成员或 members 选人及型号。review 可直接找审阅者并交回你汇总，delegate 直接交给执行人。按用户要求分工，派单后系统自动接续。',
-          store.getSetting('readOnly.wave:' + waveId) ? '只读分析，不修改文件。' : '',
-          wave.goal,
-        ].join('\n');
-        try {
-          const { terminalEvent,turnId } = await org.dispatchCoordinationTurn(chief.agentId, { waveId, scopes: ['root', 'council'], prompt });
-          if (terminalEvent.type === 'turn.completed')
-            store.transaction(()=>queueReviewSummary(org,chief.agentId,waveId,turnId));
-          const turnError = turnFailure(terminalEvent);
-          if (turnError && !store.listTasks({ waveId }).length) {
-            store.setSetting(key, undefined);
-            return { ...org.waveTracker.evaluateWaveSummary(waveId), turnError };
-          }
-        } catch (error) {
-          if (!org.models.holds.some(h => h.waveId === waveId)) {
-            const startupError = sessionStartFailure(error);
-            if (startupError) return { waveId, status: 'failed', reason: 'session_start_failed', startupError, exitCode: 1 };
-            throw new Error('Launch failed for ' + waveId + ' · ' + (error as Error).message);
-          }
-        }
-      }
-      if (org.models.holds.some(h => h.waveId === waveId)) return org.waveTracker.evaluateWaveSummary(waveId);
-      store.setSetting(key, undefined);
-    }
     const summary = await org.runWave(waveId);
     const tasks = store.listTasks({ waveId });
     const deliveries = tasks.map(t => {

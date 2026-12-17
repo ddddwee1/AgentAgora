@@ -49,7 +49,7 @@ describe('Recorded fixture replay & process crash contract tests', () => {
       if (msg.method === 'initialize') {
         conn.send({ id: msg.id, result: initResp });
       } else if (msg.method === 'thread/start') {
-        conn.send({ id: msg.id, result: threadStartResp });
+        conn.send({ id: msg.id, result: { ...threadStartResp as object, approvalPolicy:'never' } });
       } else if (msg.method === 'turn/start') {
         conn.send({ id: msg.id, result: turnStartResp });
         for (const notif of turnNotifications) {
@@ -63,8 +63,7 @@ describe('Recorded fixture replay & process crash contract tests', () => {
       hostSessionId: 'replay-codex',
       principal: makePrincipal(),
       cwd: '/tmp/replay-proj',
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       model: 'gpt-6.2-sol',
       effort: 'low',
       systemPrompt: 'codename AGORA_CODEX_739',
@@ -105,7 +104,7 @@ describe('Recorded fixture replay & process crash contract tests', () => {
         conn.send({ jsonrpc: '2.0', id: msg.id, result: initResp });
       } else if (msg.method === 'session/new') {
         conn.send({ jsonrpc: '2.0', id: msg.id, result: sessionNewResp });
-      } else if (msg.method === 'session/set_model' || msg.method === 'session/close') {
+      } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_model' || msg.method === 'session/close') {
         conn.send({ jsonrpc: '2.0', id: msg.id, result: {} });
       } else if (msg.method === 'session/prompt') {
         for (const upd of sessionUpdates) {
@@ -120,8 +119,7 @@ describe('Recorded fixture replay & process crash contract tests', () => {
       hostSessionId: 'replay-agy',
       principal: makePrincipal(),
       cwd: '/tmp/replay-proj',
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       model: 'gemini-4-hydrogen-low',
       systemPrompt: 'codename AGORA_AGY_842',
       mcpServers: [],
@@ -169,8 +167,7 @@ describe('Recorded fixture replay & process crash contract tests', () => {
       hostSessionId: 'crash-codex',
       principal: makePrincipal(),
       cwd: '/tmp/replay-proj',
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -199,7 +196,7 @@ describe('Recorded fixture replay & process crash contract tests', () => {
           },
         });
       } else if (msg.method === 'session/new') {
-        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-crash' } });
+        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-crash', modes:{currentModeId:'auto'} } });
       } else if (msg.method === 'session/prompt') {
         conn.sendStderr('fatal: simulated worker crash\n');
         conn.exit(1, null);
@@ -210,8 +207,7 @@ describe('Recorded fixture replay & process crash contract tests', () => {
       hostSessionId: 'crash-agy',
       principal: makePrincipal(),
       cwd: '/tmp/replay-proj',
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });

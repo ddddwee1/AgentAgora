@@ -4,7 +4,6 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { supportsNativeSandbox } from '@agora/adapters';
 import { AgoraDaemonClient } from '@agora/daemon';
-import type { IsolationMode } from '@agora/protocol';
 
 export interface DoctorCheckItem {
   readonly name: string;
@@ -18,14 +17,12 @@ export interface DoctorReport {
   readonly platform: string;
   readonly arch: string;
   readonly nodeVersion: string;
-  readonly requestedIsolationMode: IsolationMode;
   readonly checks: readonly DoctorCheckItem[];
 }
 
 export interface RunDoctorOptions {
   readonly socketPath?: string;
   readonly workspaceId?: string;
-  readonly requestedIsolationMode?: IsolationMode;
   readonly probeBinaries?: boolean;
 }
 
@@ -51,7 +48,6 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
   const platform = process.platform;
   const nodeVersion = process.version;
   const nodeMajor = Number(nodeVersion.replace(/^v/, '').split('.')[0] ?? 0);
-  const requestedIsolationMode: IsolationMode = options.requestedIsolationMode ?? 'write-sandboxed';
 
   const check = (name: string, status: DoctorCheckItem['status'], detail: string, metadata?: Record<string, unknown>) =>
     checks.push({ name, status, detail, ...(metadata ? { metadata } : {}) });
@@ -73,11 +69,9 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
         continue;
       }
       const supported = supportsNativeSandbox(platform);
-      const strict = requestedIsolationMode === 'strict';
       const detail = !supported ? `当前平台 ${platform} 尚不支持原生隔离`
-        : strict ? '严格模式需要操作系统级读取隔离，当前引擎仅支持建议级读取隔离'
         : '已安装。每次新建和恢复会话时检查协议能力和沙箱配置。';
-      check(name, strict || !supported ? 'error' : 'ok', `${label}@${detected} · ${detail}`, {
+      check(name, !supported ? 'error' : 'ok', `${label}@${detected} · ${detail}`, {
         detected, supported, isolationCheck: 'session', verifiedReadIsolation: supported ? 'advisory' : 'unknown',
       });
     }
@@ -116,16 +110,13 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     platform,
     arch: process.arch,
     nodeVersion,
-    requestedIsolationMode,
     checks,
   };
 }
 
 export function formatDoctorReport(report: DoctorReport): string {
   const status = !report.healthy ? 'ISSUES FOUND' : report.checks.some(c => c.status === 'warn') ? 'WARNINGS' : 'HEALTHY';
-  const lines: string[] = [
-    `AgentAgora Doctor (${status}) · ${report.platform}/${report.arch} · Node ${report.nodeVersion} · mode=${report.requestedIsolationMode}`,
-  ];
+  const lines = [`AgentAgora Doctor (${status}) · ${report.platform}/${report.arch} · Node ${report.nodeVersion}`];
   for (const c of report.checks) {
     const icon = c.status === 'ok' ? '[OK]' : c.status === 'warn' ? '[WARN]' : '[ERROR]';
     lines.push(`  ${icon} ${c.name}: ${c.detail}`);

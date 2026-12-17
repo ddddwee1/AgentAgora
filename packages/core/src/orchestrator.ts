@@ -14,7 +14,7 @@ import { ApprovalHub, type UserInputPolicy } from './approvals/approval-hub.js';
 import { type Clock, SystemClock } from './clock.js';
 import { AgoraCoreError, AlreadyDecidedError, EntityNotFoundError, PolicyForbiddenError, StaleGenerationError } from './errors.js';
 import { DirectoryWriteLockManager } from './locks/directory-write-lock.js';
-import { canWriteTask, writeRoot } from './runtime/trust.js';
+import { canWriteTask, writeRoot } from './runtime/write-scope.js';
 import { canCheckCopy, runCheck } from './runtime/checks.js';
 import { requireModel } from './org/staffing.js';
 import { queueReviewSummary } from './runtime/collaborate.js';
@@ -24,13 +24,6 @@ import { TeamConfiguration } from './org/team.js';
 import { MemberModels, resolveModel, type ModelInput } from './org/models.js';
 import { TopologyManager } from './org/topology-manager.js';
 import { PolicyGate, formatPmDmScope, parsePmDmProjects } from './policy/policy-gate.js';
-import { CollaborationPresetService } from './presets/collaboration-presets.js';
-import {
-  activatePlanApprovalGate,
-  getPlanApprovalGate,
-  invalidatePlanApprovalGateOnPlanRevision,
-  verifyPlanGateApproval,
-} from './presets/plan-approval-gate.js';
 import { ReconciliationManager, RECONCILIATION_COMPLETED_EVENT } from './reconcile/reconciliation-manager.js';
 import { ThreePoolScheduler } from './scheduler/three-pool-scheduler.js';
 import { WaveTracker } from './scheduler/wave-tracker.js';
@@ -76,7 +69,6 @@ export class AgoraOrchestrator {
   get config() { return this.effectiveConfig; }
   readonly evolution = new OrgEvolutionService(this);
   readonly team = new TeamConfiguration(this);
-  private talkingToUser = false;
   readonly clock: Clock;
   readonly store: WorkspaceStateStore;
   readonly policyGate: PolicyGate;
@@ -89,12 +81,11 @@ export class AgoraOrchestrator {
   readonly topologyManager: TopologyManager;
   readonly worktreeManager: WorktreeManager;
   readonly parallel: ParallelWorktrees;
-  readonly presetService: CollaborationPresetService;
 
   private readonly providers = new Map<EngineKind, AgentSessionProvider>();
   private readonly agentBindings = new Map<string, AgentRuntimeBinding>();
   readonly models = new MemberModels(this, this.agentBindings);
-  private conversation?: { agentId: string; waveId: string; goal: string };
+  private conversation?: { agentId: string; waveId: string; goal: string; readOnly: boolean };
   private readonly dispatch: TurnDispatcher;
   private readonly sessions = new SessionRegistry(this, () => this.notifyWaveWakeups());
   private draining?: Set<string>;
@@ -259,7 +250,6 @@ export class AgoraOrchestrator {
       leasePendingInstructions: (params) => this.leasePendingInstructions(params),
       handleToolApproval: (...args) => this.handleToolApproval(...args),
     });
-    this.presetService = new CollaborationPresetService(this);
 
     for (const [kind, provider] of Object.entries(options.providers)) {
       if (provider) this.providers.set(kind as EngineKind, provider);
@@ -555,31 +545,27 @@ export class AgoraOrchestrator {
   }
 
   get userConversationActive() {
-    return this.talkingToUser || [...this.sessions.activeTaskExecutions.values()].some(e =>
-      e.turnDispatched && this.store.getSetting('interactive:' + e.taskId) === true);
+    return this.conversation ? !this.conversation.readOnly : [...this.sessions.activeTaskExecutions.values()].some(e =>
+      e.turnDispatched && !!e.targetDir && this.store.getSetting('interactive:' + e.taskId) === true);
   }
 
-  async converse(agentId: string, goal: string, interactive: boolean) {
+  async converse(agentId: string, goal: string, readOnly: boolean) {
     if (this.conversation || this.isAgentBusy(agentId)) conflict('SESSION_BUSY', 'Chief is busy');
     const waveId = 'wave-' + randomUUID().slice(0, 8);
     const projects = this.team.routing();
-    const action = interactive
-      ? '讨论直接回答。用 agora_collaborate 协作。单次咨询用 ask，需你汇总或复审用 review，实施用 delegate。需要共享时用 agora_board 写入 revision=0 的条目，协作传 itemId。按指定人数、型号和范围邀请。已知项目和成员时直接调用，不必先查目录。派单后由系统接续，不轮询。'
-      : '仅讨论或配置，不派发执行任务。';
-    this.talkingToUser = true;
-    if (interactive) this.conversation = { agentId, goal, waveId };
+    const action = (readOnly ? '仅做只读分析。' : '') + '讨论直接回答。用 agora_collaborate 协作。单次咨询用 ask，需你汇总或复审用 review，实施用 delegate。需要共享时用 agora_board 写入 revision=0 的条目，协作传 itemId。按指定人数、型号和范围邀请。已知项目和成员时直接调用，不必先查目录。派单后由系统接续，不轮询。';
+    this.conversation = { agentId, goal, waveId, readOnly };
     try {
       const result = await this.dispatchCoordinationTurn(agentId, {
         scopes: ['root', 'council'],
         prompt: '[CHAT] ' + action + ' Projects=' + JSON.stringify(projects) + '\n' + goal,
       });
-      if (interactive && result.terminalEvent.type === 'turn.completed' && this.store.getWave(waveId)) {
+      if (result.terminalEvent.type === 'turn.completed' && this.store.getWave(waveId)) {
         this.store.transaction(() => queueReviewSummary(this, agentId, waveId, result.turnId));
       }
       return { ...result, waveId: this.store.getWave(waveId)?.waveId };
     } finally {
       this.conversation = undefined;
-      this.talkingToUser = false;
       this.store.setSetting('planning:' + waveId, undefined);
     }
   }
@@ -597,6 +583,7 @@ export class AgoraOrchestrator {
     if (requested && requested !== pending.waveId) throw new PolicyForbiddenError('Use the current conversation waveId');
     if (!this.store.getWave(pending.waveId)) {
       this.store.createWave({ waveId: pending.waveId, goal: pending.goal });
+      if (pending.readOnly) this.store.setSetting('readOnly.wave:' + pending.waveId, true);
       this.store.setSetting('planning:' + pending.waveId, true);
       this.waveTracker.recordTurnStarted(pending.waveId);
     }
@@ -1068,10 +1055,9 @@ export class AgoraOrchestrator {
   commitCurrentTask(principal: AgentPrincipal, files: string[], message: string) {
     const caller = this.policyGate.assertPrincipalActive(principal);
     const exec = [...this.sessions.activeTaskExecutions.values()].find(e => e.agentId === caller.agentId && e.turnDispatched);
-    const mode = this.agentBindings.get(caller.agentId)?.permissionMode ?? this.config.runtime.defaultPermissionMode;
     const task = exec && this.store.getTask(exec.taskId);
     if (!exec?.targetDir || !exec.initialChanges || !task || exec.settling || exec.check || exec.abortController.signal.aborted ||
-        exec.principalGeneration !== caller.generation || mode === 'plan' || this.isReadOnlyTask(task) ||
+        exec.principalGeneration !== caller.generation || this.isReadOnlyTask(task) ||
         !canWriteTask(this.store, task, caller, exec.targetDir)) {
       throw new PolicyForbiddenError('A writable task in a Git repository is required');
     }
@@ -1120,13 +1106,6 @@ export class AgoraOrchestrator {
     if (!eligibility.eligible) throw eligibility.error;
     assertArtifactReviewerIndependent(this.store, art, task, agentId, eligibility.producingAttempt);
     return {artifactId, versionRef: art.versionRef, criteria: task.acceptanceCriteria || task.title, evidence: art.evidence};
-  }
-
-  activePeerArtifact(agentId: string): string | undefined {
-    for (const turn of this.sessions.activeCoordinationExecutions.values()) {
-      if (turn.agentId === agentId) return turn.peerArtifactId;
-    }
-    return undefined;
   }
 
   getActiveExecutionContextForAgent(agentId: string): {
@@ -1294,7 +1273,7 @@ export class AgoraOrchestrator {
 
   /** Submits a fixed-version Artifact candidate for independent review (Rev 2.2 Rule D). */
   submitArtifact(caller: AgentPrincipal, commandId: string,
-    input: Omit<Parameters<WorkspaceStateStore['createArtifact']>[0], 'artifactId'> & { reviewVerdict?: 'accepted' | 'rejected' },
+    input: Omit<Parameters<WorkspaceStateStore['createArtifact']>[0], 'artifactId'>,
   ): { readonly replayed: boolean; readonly artifact: Artifact } {
     const verified = this.policyGate.assertPrincipalActive(caller);
     const actorKey = formatAgentActorKey(verified.agentId);
@@ -1325,12 +1304,7 @@ export class AgoraOrchestrator {
         invalid('INVALID_DELIVERY', 'A version and at most 8000 characters of evidence are required');
       const evidence = this.parallel.evidence(task, input, this.sessions.activeTaskExecutions.get(input.attemptId));
       const artifact = this.store.createArtifact({ ...input, evidence });
-      this.presetService.bindReviewResult(artifact, input.reviewVerdict);
       this.store.setSetting('artifact.submitter:' + artifact.artifactId, verified.agentId);
-      const planGate = getPlanApprovalGate(this.store, task.taskId);
-      if (planGate?.boundVersion && planGate.boundVersion.artifactId !== artifact.artifactId) {
-        invalidatePlanApprovalGateOnPlanRevision(this.store, task.taskId, 'new_plan_artifact_submitted');
-      }
       const hasQueuedResume = this.store
         .listResumeIntents('queued')
         .some((r) => r.taskId === task.taskId && r.taskRevision === task.revision);
@@ -1362,14 +1336,7 @@ export class AgoraOrchestrator {
       assertArtifactReviewerIndependent(this.store, art, task, verified.agentId, producingAttempt);
       if (task.acceptor !== verified.agentId)
         deny(`Agent "${verified.agentId}" is not the designated acceptor "${task.acceptor}" for task "${task.taskId}"`);
-      if (verified.role === 'worker') {
-        if (verified.projectId !== task.projectId || this.activePeerArtifact(verified.agentId) !== art.artifactId)
-          deny('A Worker can decide only its currently assigned independent review');
-        if (input.verdict === 'accepted' && art.checksPassed === false)
-          invalid('CHECKS_FAILED', 'Failed checks require a correction');
-        if (input.verdict === 'rejected' && !input.note?.trim())
-          invalid('REVIEW_NOTE_REQUIRED', 'Specify the blocking findings for the author');
-      }
+      if (verified.role === 'worker') deny('Workers return feedback through direct collaboration');
 
       // Unified final-acceptance eligibility gate (shared with collectPendingCoordinationJobs, re-checked atomically here!)
       const eligibility = checkArtifactReviewEligibility(this.store, art, task, input.verdict);
@@ -1386,9 +1353,6 @@ export class AgoraOrchestrator {
       );
       if (!changed) {
         throw new AlreadyDecidedError('Artifact', art.artifactId, updated.verdict);
-      }
-      if (updated.verdict === 'accepted' && this.presetService.applyReviewResult(verified, updated)) {
-        return { artifact: updated, taskStatus: 'waiting_dependency' };
       }
       const parallelPendingIntegration = this.parallel.review(task, updated);
       if (updated.verdict === 'accepted' && !parallelPendingIntegration) {
@@ -1407,7 +1371,6 @@ export class AgoraOrchestrator {
           ? this.store.updateTask(task.taskId, { status: 'succeeded' })
           : this.store.updateTask(task.taskId, { status: 'ready', bumpRevision: true });
       if (updated.verdict === 'accepted') {
-        activatePlanApprovalGate(this.store, this.approvalHub, nextTask, updated, eligibility.producingAttempt);
         this.waitGroupEngine.onTargetTaskSucceeded(task.taskId);
       } else {
         const previous = this.store.listArtifacts(task.taskId).filter(a => a.verdict === 'rejected').at(-2);
@@ -1467,27 +1430,12 @@ export class AgoraOrchestrator {
         if (!bound) return 'stale';
         return bound.provider.respondApproval(hostSessionId, ref, decision);
       },
-      (current) => {
-        if (current.targetKind === 'plan') {
-          const check = verifyPlanGateApproval(this.store, current);
-          if (!check.valid) {
-            conflict('STALE_PLAN_APPROVAL', `Plan approval "${current.approvalId}" is no longer valid: ${check.reason}`);
-          }
-        }
-      },
     );
     if (res.approval.targetKind === 'native_tool') {
       const host = this.store.getApproval(input.approvalId)?.hostSessionId;
       if (host) this.scheduler.touchResidentSession(host, {
         hasPendingApproval: this.store.listApprovals({ decisionState: 'pending' }).some(a => a.hostSessionId === host),
       });
-    }
-    if (!res.replayed && res.approval.targetKind === 'plan' && res.approval.planRef) {
-      this.waitGroupEngine.resolveInternalDependency(actorKey, commandId + ':plan', {
-        requestId: res.approval.planRef.requestId,
-        stage: res.approval.decision === 'deny' ? 'rejected' : 'adopted',
-      });
-      this.notifyWaveWakeups();
     }
     return res;
   }
@@ -1526,19 +1474,6 @@ export class AgoraOrchestrator {
       if (!bound) return 'stale';
       return bound.provider.respondApproval(hostSessionId, ref, decision);
     });
-    for (const aprId of expiredApprovals) {
-      const expiredApr = this.store.getApproval(aprId);
-      if (expiredApr?.targetKind === 'plan' && expiredApr.planRef) {
-        const requestId = expiredApr.planRef.requestId;
-        const dep = this.store.getDependency(requestId);
-        if (dep && dep.stage === 'requested') {
-          this.waitGroupEngine.resolveInternalDependency(formatUserActorKey('system'), `expire-${aprId}`, {
-            requestId,
-            stage: 'timed_out',
-          });
-        }
-      }
-    }
     const expiredUserInputs = this.approvalHub.sweepExpiredUserInputs(now);
     const wgResults = this.waitGroupEngine.sweepDeadlines(now);
     if (expiredApprovals.length > 0 || expiredUserInputs.length > 0 || wgResults.length > 0) {
@@ -1699,7 +1634,7 @@ export class AgoraOrchestrator {
 
   isReadOnlyTask(task: StoredTask) {
     return !!task.readOnly || (this.agentBindings.get(task.assignee)?.permissionMode ??
-      this.config.runtime.defaultPermissionMode) === 'plan';
+      this.config.runtime.defaultPermissionMode) !== 'yolo';
   }
 
   private resolveEffectiveTargetDir(task: StoredTask, principal?: AgentPrincipal | null): string | null {

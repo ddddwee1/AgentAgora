@@ -1,4 +1,3 @@
-import { trustLevel } from '../runtime/trust.js';
 import { conflict } from '../support.js';
 import { installDependencies, type InstallLifecycleHooks, InstallCleanExitError, runCheck } from '../runtime/checks.js';
 import { randomUUID } from 'node:crypto';
@@ -135,8 +134,7 @@ export class ParallelWorktrees {
       for (const task of tasks) this.isolate(task, ownerTaskId);
       return;
     }
-    if (requested !== undefined || tasks.length < 2 || this.org.config.runtime.concurrency.worker < 2 ||
-        trustLevel(this.store) !== 'autonomous') return;
+    if (requested !== undefined || tasks.length < 2 || this.org.config.runtime.concurrency.worker < 2) return;
     const groups = new Map<string, StoredTask[]>();
     for (const task of tasks) {
       const root = this.store.getProject(task.projectId)?.rootDir;

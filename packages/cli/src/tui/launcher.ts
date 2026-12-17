@@ -38,7 +38,6 @@ export function classifyTuiEventRefresh(eventType: string): 'snapshot' | 'status
     eventType.startsWith('upgrade.') ||
     eventType.startsWith('org.') ||
     eventType.startsWith('model.') ||
-    eventType === 'workspace.trust_changed' ||
     eventType === 'task.checked' ||
     eventType === 'task.created' ||
     eventType === 'task.updated' ||
@@ -209,14 +208,14 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     let delivered = false;
     let failure: string | undefined;
     const output = (value: string) => { if (!closed) store?.note(target, value.trimEnd()); };
-    const auto = args[0] === 'auto' || args[0] === 'chat';
+    const auto = args[0] === 'auto';
     const code = await runCli([...args, ...(auto ? ['--json'] : []), '--socket', options.socketPath,
       '--workspace', store.getViewState().workspaceId], {
       signal: foreground.signal,
       onResult: summary => {
         const failed = summary.deliveries?.find(d => d.startupError || d.turnError);
         failure = summary.startupError ?? summary.turnError ?? failed?.startupError ?? failed?.turnError;
-        delivered = ['run', 'auto'].includes(args[0]!) && !!summary.waveId &&
+        delivered = auto && !!summary.waveId &&
           summary.status === 'succeeded' && summary.exitCode === 0 &&
           summary.reason === 'completed' && !!summary.deliveries?.some(d => d.status === 'succeeded');
       },

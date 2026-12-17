@@ -98,7 +98,6 @@ async function setup(t, { onTurn = async () => {}, withGit = false, box = sandbo
 function submit(a, worker, taskId, attemptId, versionRef) {
   return a.orch.submitArtifact(worker, 'submit-' + attemptId, {
     taskId, attemptId, kind: 'report', versionRef, checksPassed: true,
-    ...(a.store.getSetting('formalReview:' + taskId) ? { reviewVerdict: 'accepted', evidence: 'Reviewed' } : {}),
   }).artifact;
 }
 function accept(a, artifactId) {
@@ -173,66 +172,6 @@ test('W3 · 普通 cleanup 不应直接丢弃未提交的工作成果', async t 
   assert.ok(existsSync(draft) && res.code !== 0);
 });
 
-async function completeTurn(ctx, a) {
-  if (ctx.prompt.includes('REVIEW_ARTIFACT')) {
-    const id = /artifactId=(\S+)/.exec(ctx.prompt)[1];
-    const reviewer = a.store.getPrincipal(ctx.hostSessionId.slice(2));
-    assert.notEqual(reviewer.agentId, a.store.getTask(a.store.getArtifact(id).taskId).assignee);
-    a.orch.reviewArtifact(reviewer, 'accept-' + id, { artifactId: id, verdict: 'accepted' });
-    return;
-  }
-  const agent = a.store.getPrincipal(ctx.hostSessionId.slice(2));
-  const active = a.orch.getActiveExecutionContextForAgent(agent.agentId);
-  if (active) submit(a, agent, active.taskId, active.attemptId, 'out-' + active.taskId);
-}
-async function preset(a, kind, ...args) {
-  const res = await a.cli('/' + kind, '--project', 'p', '--wave', 'wave', '--goal', 'demo', '--caller', a.pm.agentId, ...args);
-  assert.equal(res.code, 0, res.err);
-  return res.data;
-}
-for (const kind of ['review', 'compare']) {
-  test((kind === 'review' ? 'C3' : 'C4') + ' · /' + kind + ' 经 CLI 建立任务并由 wave.run 执行至验收', async t => {
-    const a = await setup(t, { onTurn: completeTurn, withGit: true });
-    const args = kind === 'review' ? ['--author', 'p/w', '--reviewer', 'p/w2'] : ['--workers', 'p/w,p/w2', '--worktrees'];
-    const result = await preset(a, kind, ...args);
-    const run = await a.cli('run', '--wave', 'wave');
-    t.diagnostic(JSON.stringify({ status: run.data?.status, starts: a.turns.map(x => x.agent) }));
-    assert.equal(run.code, 0, run.err);
-    assert.equal(run.data.status, 'succeeded');
-    assert.ok(result.createdTasks.every(task => a.store.getTask(task.taskId).status === 'succeeded'));
-  });
-}
-
-test('A1 · /plan-exec 仅剩人工审批时应返回 awaiting_human，批准后只执行一次', async t => {
-  const a = await setup(t, { onTurn: completeTurn });
-  const res = await preset(a, 'plan-exec', '--planner', 'p/w', '--executor', 'p/w2', '--approve-plan');
-  const [plan, work] = res.createdTasks;
-  const first = await a.cli('run', '--wave', 'wave');
-  assert.equal(a.store.getTask(plan.taskId).status, 'succeeded');
-  assert.equal(a.store.getTask(work.taskId).status, 'waiting_dependency');
-  assert.equal(a.store.getApproval(res.approvalId).decisionState, 'pending');
-  assert.equal(a.store.listAttempts(work.taskId).length, 0);
-  await a.client.decideApproval({ approvalId: res.approvalId, decision: 'allow_once' });
-  const end = await a.cli('run', '--wave', 'wave');
-  assert.equal(end.code, 0, end.err);
-  assert.equal(a.store.listAttempts(work.taskId).length, 1);
-  t.diagnostic(JSON.stringify({ waiting: first.data.reason, approved: end.data.status }));
-  assert.deepEqual([first.code, first.data.status], [2, 'awaiting_human']);
-});
-
-test('C5 · /plan-exec 人工拒绝后执行者不启动', async t => {
-  const a = await setup(t, { onTurn: completeTurn });
-  const res = await preset(a, 'plan-exec', '--executor', 'p/w2', '--approve-plan');
-  const [plan, work] = res.createdTasks;
-  const first = await a.cli('run', '--wave', 'wave');
-  assert.equal(a.store.getTask(plan.taskId).status, 'succeeded');
-  await a.client.decideApproval({ approvalId: res.approvalId, decision: 'deny' });
-  const end = await a.cli('run', '--wave', 'wave');
-  t.diagnostic(JSON.stringify({ first: first.data?.status, end: end.data?.status, state: a.store.getTask(work.taskId).status }));
-  assert.equal(a.store.listAttempts(work.taskId).length, 0);
-  assert.notEqual(end.code, 0);
-});
-
 test('I3 · 同一合并命令改变同一文件的冲突解决内容，应拒绝重放', async t => {
   const a = await setup(t, { withGit: true });
   a.task('branch');
@@ -245,17 +184,4 @@ test('I3 · 同一合并命令改变同一文件的冲突解决内容，应拒�
   assert.equal(readFileSync(join(a.root, 'base.txt'), 'utf8'), 'choice A\n');
   assert.equal((await resolve('choice A\n')).replayed, true);
   await assert.rejects(resolve('choice B\n'), err => err.statusCode === 409 && err.code === 'IDEMPOTENCY_CONFLICT');
-});
-
-test('Compare CLI forwards any/count quorum and rejects impossible thresholds before creating tasks', async t => {
-  const a = await setup(t, { onTurn: completeTurn });
-  const result = await preset(a, 'compare', '--workers', 'p/w,p/w2', '--quorum', 'any');
-  assert.deepEqual(result.waitGroup.quorum, { mode: 'any', threshold: 1 });
-  const count = await preset(a, 'compare', '--workers', 'p/w,p/w2', '--quorum', 'count', '--threshold', '2');
-  assert.deepEqual(count.waitGroup.quorum, { mode: 'count', threshold: 2 });
-  const n = a.store.listTasks().length;
-  const bad = await a.cli('/compare', '--wave', 'wave', '--project', 'p', '--goal', 'invalid',
-    '--caller', a.pm.agentId, '--workers', 'p/w,p/w2', '--quorum', 'count', '--threshold', '3');
-  assert.notEqual(bad.code, 0);
-  assert.equal(a.store.listTasks().length, n);
 });

@@ -63,7 +63,6 @@ export class ScriptedMockAdapter extends BaseSessionProvider<MockSession, MockAc
       engineKind: this.kind,
       engineVersion: `mock-1.0.0(${this.options.emulates ?? 'generic'})`,
       cwd: input.cwd,
-      requestedIsolationMode: input.requestedIsolationMode,
       fileScope: input.principal.fileScope,
       verifiedWriteIsolation: 'enforced',
       verifiedReadIsolation: this.options.verifiedReadIsolation ?? 'advisory',

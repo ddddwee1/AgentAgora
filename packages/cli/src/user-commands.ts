@@ -16,14 +16,13 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   upgrade status                         View the last upgrade
   upgrade auto on|off|status             Full upgrade on successful self-dev delivery
   --version                    Active local release
-  trust [strict|trusted|autonomous] [--checks]   Local policy. --checks allows registered host npm scripts.
+  checks [refresh]             List or re-register workspace check scripts locally
   init | workspace list | daemon start|stop
   setup ["team requirements"] [--dry-run]   Ask Chief to configure this workspace
   setup --apply                 Apply the exact preview without a new model call
-  chat "message"                Discuss with Chief
-  run "goal" [--project <id> [--worker <id>] [--worktree]] [--chief] [--review auto|required] [--read-only] [--create-workers <id1,id2,...>]
+  auto "message" [--project <id> [--worker <id>] [--worktree]] [--chief] [--read-only] [--create-workers <id1,id2,...>]
   consult <project> "review instructions" [--model <id> --effort <level>] [--item <council item>] [--worker <id>]
-  run --wave <id>               Continue a wave
+  auto --wave <id>               Continue a wave
   model catalog [--refresh]     Discover models and reasoning levels on this machine
   model list | model set <agent> <adapter> <model> [--effort <level>]
   model default [codex|gemini <model> --effort <level>]
@@ -38,12 +37,11 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   cancel <wave> | answer <input> "reply" | approve|deny <approval>
   changes [--project <id>] | commit <file>... --message "summary" [--project <id>]
   worktree list|create|merge|cleanup|operations|reconcile <intentId> --action <observe|confirm_completed|confirm_aborted> [--write-gen <n>] [--confirmed-stopped]  (--write-gen required for confirm_completed|confirm_aborted)
-  /compare --workers <ids> [--quorum all|any|count] [--threshold N]
   library list [--query filename] | search <words> | read <path> [--ref ref]
     [--scope shared|project|local] [--project id]   Search defaults to the published library
   board list | board export <item> --revision <n>   Local stdout only
     --workspace <id> (--task <id> | --project <id> | --scope council)
-  status | attach | reconcile | tui | doctor | preset | /compare | /peer | /review | /plan-exec
+  status | attach | reconcile | tui | doctor
 `;
 
 type Result = { status?: string; startupError?: string; turnError?: string; deliveries?: { status: string; startupError?: string; turnError?: string }[]; file?: string; preview?: boolean; yaml?: string; missingDeliveries?: string[]; exitCode?: number; modelRequests?: ModelHold[]; waveId?: string; answer?: string; reason?: string };
@@ -56,11 +54,11 @@ export function showResult(io: CliIo, result: Result, json: boolean) {
     return 0;
   }
   for (const taskId of result.missingDeliveries ?? []) {
-    io.stderr('缺少交付物。核对工作区改动后可执行 agora task retry ' + taskId + '，然后 agora run --wave ' + result.waveId + '\n');
+    io.stderr('缺少交付物。核对工作区改动后可执行 agora task retry ' + taskId + '，然后 agora auto --wave ' + result.waveId + '\n');
   }
   for (const hold of result.modelRequests ?? []) {
     io.stderr(hold.message + '\n' + 'agora model set ' + hold.agentId + ' <adapter> <model>' +
-      (hold.waveId ? '  →  agora run --wave ' + hold.waveId : '') + '\n');
+      (hold.waveId ? '  →  agora auto --wave ' + hold.waveId : '') + '\n');
   }
   if (result.reason === 'no_tasks') io.stderr('Chief 未派发任何任务，本次执行未完成。\n');
   io.stdout(!json && result.answer ? result.answer + '\n' : JSON.stringify(result, null, 2) + '\n');
@@ -75,13 +73,14 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
   const projectId = typeof flags.project === 'string' ? flags.project : undefined;
   const output = async (method: string, params?: Record<string, unknown>) => showResult(io, await request(method, params), flags.json === true);
   switch (name) {
-    case 'trust':
-      return output('workspace.trust', { level: action, checks: flags.checks === true });
+    case 'checks':
+      if (args.length > 2 || (action && action !== 'refresh')) throw new Error('agora checks [refresh]');
+      return output('workspace.checks', { refresh: action === 'refresh' });
     case 'setup':
       if (flags.apply && (action || flags['dry-run'])) throw new Error('Use setup --apply without other setup arguments');
-      if (flags.apply) return output('workspace.submit', { mode: 'setup', applyPreview: true });
-      return output('workspace.submit', {
-        mode: name, dryRun: flags['dry-run'] === true,
+      if (flags.apply) return output('workspace.setup', { applyPreview: true });
+      return output('workspace.setup', {
+        dryRun: flags['dry-run'] === true,
         text: args.slice(1).join(' ') || '请根据当前目录结构配置合适的团队。保留已有设置。独立模块各由一位 PM 负责，简单或空项目用 main，不必创建 Worker。',
       });
     case 'consult': {
@@ -90,9 +89,8 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
       return output('workspace.consult', { projectId: action, text: args.slice(2).join(' '), model: flags.model,
         itemId: flags.item, worker: flags.worker, effort: flags.effort, adapter: flags.adapter });
     }
-    case 'auto':
-    case 'chat':
-    case 'run': {
+    case 'auto': {
+      if (flags.review !== undefined) throw new Error('交付自动完成。需要评审时请在消息里说明');
       const workers = flags['create-workers'];
       if (workers !== undefined && (!projectId || typeof workers !== 'string')) {
         throw new Error('Expected --project <projectId> --create-workers <id1,id2,...>');
@@ -110,15 +108,14 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
           },
         });
       }
-      if (flags.worktree && (name !== 'run' || flags.wave || !projectId)) throw new Error('Use --worktree with run --project');
-      if (flags['read-only'] && (name !== 'run' || flags.wave)) throw new Error('Use --read-only with a new run goal');
-      if (name === 'run' && typeof flags.wave === 'string') {
+      if (flags.worktree && (flags.wave || !projectId)) throw new Error('Use --worktree with auto --project');
+      if (flags['read-only'] && flags.wave) throw new Error('Use --read-only with a new message');
+      if (typeof flags.wave === 'string') {
         if (action) throw new Error('Provide a goal or --wave, not both');
         return output('wave.run', { waveId: flags.wave, projectId, requestedWorkerIds });
       }
-      if (!action) throw new Error('Enter a message or run --wave <id>');
-      if (name === 'chat' && (projectId || workers)) throw new Error('Use run to submit project tasks');
-      return output('workspace.submit', { mode: name, text: args.slice(1).join(' '), projectId, requestedWorkerIds, worker: flags.worker, worktree: flags.worktree === true, chief: flags.chief === true, review: flags.review, readOnly: flags['read-only'] === true });
+      if (!action) throw new Error('Enter a message or auto --wave <id>');
+      return output('workspace.submit', { text: args.slice(1).join(' '), projectId, requestedWorkerIds, worker: flags.worker, worktree: flags.worktree === true, chief: flags.chief === true, readOnly: flags['read-only'] === true });
     }
     case 'model': {
       if (!action || action === 'list') return output('model.list');

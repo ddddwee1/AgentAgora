@@ -11,8 +11,8 @@ import { ScriptedMockAdapter } from '../packages/adapters/src/testing/index.ts'
 const cwd = process.cwd()
 const host = 'review'
 const input = {
-  hostSessionId: host, cwd, requestedIsolationMode: 'write-sandboxed',
-  permissionMode: 'ask', systemPrompt: 'review', mcpServers: [],
+  hostSessionId: host, cwd,
+  permissionMode: 'yolo', systemPrompt: 'review', mcpServers: [],
   principal: {
     workspaceId: 'review-ws', projectId: 'p', agentId: 'w', generation: 1,
     role: 'worker', allowedScopes: ['project:p'],
@@ -90,7 +90,8 @@ test('04 同步回放仓库 Codex 录制样本，应恰好有一个起始事件�
   const incoming = trace.filter(x => x.direction === 'inbound').map(x => x.envelope)
   const { spawnFn } = createFakeSpawn((c, msg) => {
     if (!msg.id) return
-    reply(c, msg, incoming.find(x => x.id === msg.id).result)
+    const result = incoming.find(x => x.id === msg.id).result
+    reply(c, msg, msg.method==='thread/start' ? {...result, approvalPolicy:'never'} : result)
     if (msg.method === 'turn/start') for (const item of incoming) if (item.method) c.send(item)
   })
   const a = new CodexAppServerAdapter({ spawnFn })
@@ -132,7 +133,7 @@ async function makeAgy(t) {
       agentInfo: { name: 'fixture', version: '1.5.30' },
       agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } }
     })
-    if (msg.method === 'session/new') reply(c, msg, { sessionId: 's1' })
+    if (msg.method === 'session/new') reply(c, msg, { modes:{ currentModeId:'auto' },sessionId: 's1' })
     if (msg.method === 'session/close') reply(c, msg, {})
   })
   const a = new AgyAcpAdapter({ spawnFn })

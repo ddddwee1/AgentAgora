@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { Key } from 'ink';
 import { charDisplayWidth, displayWidth, truncateToDisplayWidth } from './text-width.js';
 
-export type Intent = 'chat' | 'run' | 'message' | 'setup' | 'answer' | 'command';
+export type Intent = 'auto' | 'message' | 'setup' | 'answer' | 'command';
 
 export interface Draft {
   intent: Intent;
@@ -13,12 +13,11 @@ export interface Draft {
 }
 
 const labels: Record<Intent, string> = {
-  chat: 'Chief', run: '执行', message: '消息', setup: '配置', answer: '回答', command: '命令',
+  auto: 'Chief', message: '消息', setup: '配置', answer: '回答', command: '命令',
 };
 
 const hints: Record<Intent, string> = {
-  chat: '向 Chief 提问，或描述要完成的工作',
-  run: '输入目标和验收要求',
+  auto: '向 Chief 提问，或描述要完成的工作',
   message: '给这位成员补充指令',
   setup: '描述团队分工，留空则自动分析目录',
   answer: '输入答复',
@@ -68,7 +67,7 @@ export function useComposer(
   const begin = (intent: Intent, initial?: string) => {
     setDraft(old => {
       const text = initial ?? (old?.intent === 'command' ? '' : old?.text ?? '');
-      const target = intent === 'chat' || intent === 'run' || intent === 'setup' ? chief : focused;
+      const target = intent === 'auto' || intent === 'setup' ? chief : focused;
       return { intent, target, text, cursor: Array.from(text).length, inputId: intent === 'answer' ? question : undefined };
     });
   };
@@ -78,7 +77,7 @@ export function useComposer(
     const text = draft.text.trim();
     if (!text && draft.intent !== 'setup') { cancel(); return; }
     const prefix: Record<Intent, string> = {
-      chat: '', run: '/run ', command: '', message: '/message ' + draft.target + ' ',
+      auto: '', command: '', message: '/message ' + draft.target + ' ',
       setup: '/setup --dry-run ', answer: '/answer ' + draft.inputId + ' ',
     };
     cancel();
@@ -106,7 +105,7 @@ export function useComposer(
     });
   };
   const paste = (text: string) => setDraft(old =>
-    insert(old ?? { intent: 'chat', target: chief, text: '', cursor: 0 }, text));
+    insert(old ?? { intent: 'auto', target: chief, text: '', cursor: 0 }, text));
   const move = (cursor: number) => setDraft(old => old && { ...old, cursor });
   return { draft, begin, keypress, send, cancel, paste, move };
 }

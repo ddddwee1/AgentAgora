@@ -23,8 +23,8 @@ export function formatStatusLine(status: PoolStatusSnapshot): string {
 }
 
 const switches = new Set([
-  'help', 'json', 'no-mouse', 'self-dev', 'chief', 'checks', 'background', 'dry-run', 'read-only', 'apply',
-  'follow', 'no-probe', 'drop-deltas', 'worktree', 'worktrees', 'force', 'approve-plan', 'global',
+  'help', 'json', 'no-mouse', 'self-dev', 'chief', 'background', 'dry-run', 'read-only', 'apply',
+  'follow', 'no-probe', 'drop-deltas', 'worktree', 'force', 'global',
   'persist-runtime-model', 'pin-runtime-model', 'confirmed-stopped', 'refresh', 'enabled', 'stale',
 ]);
 
@@ -116,7 +116,6 @@ export async function runCli(
   if (subcommand === 'doctor') {
     const report = await runDoctor({
       socketPath: flag('socket'), workspaceId, probeBinaries: !flags['no-probe'],
-      requestedIsolationMode: flags.isolation === 'strict' ? 'strict' : 'write-sandboxed',
     });
     io.stdout((asJson ? JSON.stringify(report, null, 2) : formatDoctorReport(report)) + '\n');
     return report.healthy ? 0 : 1;
@@ -333,20 +332,6 @@ export async function runCli(
       }
       io.stderr(`Unknown inbox subcommand: ${action}\n`);
       return 1;
-    }
-
-    if (subcommand === 'preset' || subcommand === '/compare' || subcommand === '/peer' || subcommand === '/review' || subcommand === '/plan-exec') {
-      const kind = subcommand === 'preset' ? String(positionals[1] ?? '').replace(/^\//, '') : subcommand.slice(1);
-      const workerList = typeof flags.workers === 'string' ? flags.workers.split(',').map((s) => s.trim()).filter(Boolean) : [];
-      return print(await client.runPreset({
-        ...scope, kind, waveId: String(flags.wave ?? ''), projectId: String(flags.project ?? ''), goal: String(flags.goal ?? ''),
-        quorumMode: flag('quorum'),
-        quorumThreshold: flags.threshold === undefined ? undefined : Number(flags.threshold),
-        workerIds: workerList.length ? workerList : undefined, useWorktrees: flags.worktrees === true || undefined,
-        authorWorkerId: flag('author'), reviewerWorkerId: flag('reviewer'),
-        plannerAgentId: flag('planner'), executorWorkerId: flag('executor'),
-        requireHumanPlanApproval: flags['approve-plan'] === true || undefined, callerAgentId: flag('caller'),
-      }));
     }
 
     io.stderr(`Unknown command: ${subcommand}\n`);

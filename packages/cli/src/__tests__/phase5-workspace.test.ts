@@ -9,16 +9,17 @@ import { AdapterCapabilityError, evaluateIsolationCapabilities } from '@agora/ad
 import { commandReceipt } from '../tui/results.js';
 import { conversationPage } from '../tui/history.js';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
-import { type AgoraOrchestrator, ManualClock, openWorkspace } from '@agora/core';
+import { allowedChecks, type AgoraOrchestrator, ManualClock, openWorkspace } from '@agora/core';
 import { AgoraDaemonClient, AgoraDaemonServer } from '@agora/daemon';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
 import { runCli } from '../commands.js';
 
-async function setup(blank = false) {
+async function setup(blank: boolean | 'nested' = false) {
   const root = mkdtempSync(join(tmpdir(), 'ag5-'));
   const repo = join(root, 'app');
   mkdirSync(repo);
   const configFile = join(root, 'agora.config.yaml');
+  if (blank==='nested') writeFileSync(configFile,'projects: { main: { rootDir: app } }\n');
   if (!blank) writeFileSync(configFile, `
 chief: { adapter: codex-app-server, model: boss }
 defaults:
@@ -53,12 +54,8 @@ projects:
   }
   const complete: ScriptedTurnHandler = async ctx => {
     const agent = ctx.hostSessionId.split(':')[1]!;
-    if (ctx.prompt.startsWith('[LAUNCH]')) {
-      handoff(agent, { action: 'delegate', waveId: /waveId=(\S+)/.exec(ctx.prompt)![1], projectId: 'p',
-        text: 'change', agent: 'p/pm', acceptanceCriteria: 'done' });
-    } else if (ctx.prompt.startsWith('[TASK')) {
-      handoff(agent, { action: 'submit_artifact', kind: 'report', versionRef: 'ok', checksPassed: true,
-        ...(ctx.prompt.includes('[FORMAL_REVIEW]') ? { verdict: 'accepted', evidence: 'Verified the supplied version' } : {}) });
+    if (ctx.prompt.startsWith('[TASK')) {
+      ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:clock.now(),finalText:'ok'});
     } else if (ctx.prompt.startsWith('[COORD:REVIEW_ARTIFACT]')) {
       handoff(agent, { action: 'review_artifact', artifactId: /artifactId=(\S+)/.exec(ctx.prompt)![1], verdict: 'accepted' });
     }
@@ -107,7 +104,6 @@ const teamPlan = JSON.stringify({
   projects: { web: {
     rootDir: 'app', pm: { adapter: 'codex-app-server', model: 'lead' },
     workers: { gpt: { adapter: 'codex-app-server' }, gemini: { adapter: 'agy-acp' } },
-    collaboration: { mode: 'cross-review', author: 'gpt', reviewer: 'gemini', rotateRoles: true },
   } },
 });
 
@@ -132,7 +128,7 @@ it('previews Chief setup in a read-only session then writes YAML and applies the
 
 it('does not overwrite a file changed after the preview or reset an existing workspace', async () => {
   const a = await setup(true);
-  expect((await a.cli('run', 'first goal', '--project', 'main')).code).toBe(0);
+  expect((await a.cli('auto', 'first goal', '--project', 'main')).code).toBe(0);
   a.propose(teamPlan);
   const result = await a.cli('setup', '--dry-run', '--json');
   expect(result.data.replacedDefault).toBe(false);
@@ -154,7 +150,7 @@ it('accepts Chief team configuration only from user conversation, not PMs or bac
   const invoke = (agent: string) => router.callTool(auth.issue(a.org.store.getPrincipal(agent)!), 'agora_configure',
     { action: 'apply', yaml: teamPlan });
   expect(() => invoke('chief')).toThrow();
-  a.turns.mockImplementationOnce(async () => {
+  a.turns.mockImplementationOnce(async ctx => {
     expect(router.listToolsForToken(auth.issue(a.org.store.getPrincipal('chief')!)).map(t=>t.name)).toContain('agora_configure');
     expect(() => invoke('main/pm')).toThrow();
     expect(invoke('chief')).toMatchObject({ preview: false, projects: ['web'] });
@@ -168,37 +164,18 @@ it('accepts Chief team configuration only from user conversation, not PMs or bac
     configure('remove');
     expect(a.org.store.getPrincipal('web/docs')?.active).toBe(false);
     expect(readFileSync(a.configFile,'utf8')).not.toContain('docs');
+    ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:Date.now(),finalText:'configured'});
   });
-  const configured=await a.cli('chat','configure');
+  const configured=await a.cli('auto','configure');
   expect(configured.code,configured.err || configured.out).toBe(0);
   expect(a.org.store.getPrincipal('web/gemini')?.active).toBe(true);
-  expect(a.org.store.listWaves()).toHaveLength(0);
-});
-
-it('rotates cross-review once per submission, survives restarts and includes the delivery in the review prompt', async () => {
-  const a = await setup(true);
-  a.propose(teamPlan);
-  expect((await a.cli('setup', 'cross-review', '--json')).code).toBe(0);
-  const start = ['run', 'first', '--project', 'web', '--command-id', 'one'];
-  const r = await a.cli(...start);
-  expect(r.code, r.err).toBe(0);
-  expect(r.data.deliveries.map((t: { assignee: string }) => t.assignee)).toEqual(['web/gpt','web/gemini']);
-  expect(a.turns.mock.calls.find(([c]) => c.hostSessionId === 'test:web/gemini')?.[0].prompt).toContain('acceptedResults');
-  expect((await a.cli(...start)).data.waveId).toBe(r.data.waveId);
-  await a.restart();
-  a.turns.mockImplementationOnce(async ctx => {
-    a.handoff('chief', { action: 'delegate', waveId: /waveId=(\S+)/.exec(ctx.prompt)![1],
-      projectId: 'web', text: 'second', agent: 'web/pm' });
-  });
-  const next = await a.cli('run', 'second');
-  expect(next.code, next.err).toBe(0);
-  expect(next.data.deliveries.map((t: { assignee: string }) => t.assignee)).toEqual(['web/gemini','web/gpt']);
+  expect(a.org.store.listTasks().map(t=>t.assignee)).toEqual(['chief']);
 });
 
 it('keeps unrelated YAML fields, live members and task history when Chief updates a project', async () => {
   const a = await setup();
   writeFileSync(a.configFile, '# keep this\nruntime: {maxResidentProcesses: 10}\n' + readFileSync(a.configFile, 'utf8'));
-  expect((await a.cli('run', 'existing', '--project', 'p')).code).toBe(0);
+  expect((await a.cli('auto', 'existing', '--project', 'p')).code).toBe(0);
   a.propose('projects:\n  p:\n    pm: {adapter: agy-acp, model: other}\n    workers:\n      second: {adapter: agy-acp}\n');
   expect((await a.cli('setup', 'update', '--json')).code).toBe(0);
   const yaml = readFileSync(a.configFile, 'utf8');
@@ -215,7 +192,8 @@ it('rejects invalid scope, unsupported policy and self review before writing any
   for (const plan of [
     'projects: {outside: {rootDir: ../outside}}',
     'runtime: {defaultPermissionMode: yolo}',
-    teamPlan.replace('"reviewer":"gemini"', '"reviewer":"gpt"'),
+    'projects: {main: {collaboration: {mode: peer, author: a, reviewer: b}}}',
+    'projects: {main: {review: required}}',
     'projects: {main: {rootDir: new-dir}}',
   ]) {
     a.propose(plan);
@@ -225,22 +203,21 @@ it('rejects invalid scope, unsupported policy and self review before writing any
   }
 });
 
-it('runs natural language via Chief, keeps chat free of waves and refuses an empty launch', async () => {
-  const a = await setup();
-  await a.cli('chat', '先讨论', '--json');
-  expect(a.org.store.listWaves()).toHaveLength(0);
-  const first = await a.cli('run', '执行', '--command-id', 'same');
-  expect(first.data).toMatchObject({ status: 'succeeded', totalTurnsUsed: 2, deliveries: [{ verdict: 'delivered' }] });
-  const repeated = await a.cli('run', '执行', '--command-id', 'same');
-  expect(repeated.data.waveId).toBe(first.data.waveId);
+it('routes automatic messages directly, replays once and rejects obsolete commands',async()=>{
+  const a=await setup(true);
+  for (const args of [['run','goal'],['chat','goal'],['auto','goal','--review','required'],['trust','trusted']])
+    expect((await a.cli(...args)).code).toBe(1);
+  expect(a.org.store.listTasks()).toHaveLength(0);
+  const first=await a.cli('auto','describe','--command-id','same');
+  expect(first.data).toMatchObject({status:'succeeded',totalTurnsUsed:1,deliveries:[{assignee:'chief',verdict:'delivered'}]});
+  expect((await a.cli('auto','describe','--command-id','same')).data.waveId).toBe(first.data.waveId);
+  expect(a.turns).toHaveBeenCalledTimes(1);
   expect(a.org.store.listTasks()).toHaveLength(1);
-  a.turns.mockImplementationOnce(async () => {});
-  expect((await a.cli('run', 'empty')).data).toMatchObject({ exitCode: 1, reason: 'no_tasks' });
 });
 
 it('resolves each model independently and preserves user choices when the daemon restarts', async () => {
   const a = await setup();
-  expect((await a.cli('run', 'execute', '--project', 'p', '--create-workers', 'p/w')).code).toBe(0);
+  expect((await a.cli('auto', 'execute', '--project', 'p', '--create-workers', 'p/w')).code).toBe(0);
   expect(a.org.models.list()).toEqual(expect.arrayContaining([
     expect.objectContaining({ agentId: 'p/named', model: 'specialist' }),
     expect.objectContaining({ agentId: 'p/w', model: 'projectWorker' }),
@@ -249,7 +226,7 @@ it('resolves each model independently and preserves user choices when the daemon
   const change = await a.cli('model', 'set', 'p/pm', 'agy-acp', 'custom', '--effort', 'low');
   expect(change.data.to).toBe('agy-acp/custom');
   await a.restart();
-  expect((await a.cli('run', 'next', '--project', 'p')).code).toBe(0);
+  expect((await a.cli('auto', 'next', '--project', 'p')).code).toBe(0);
   const pm = a.open.mock.calls.map(([s]) => s).filter(s => s.principal.agentId === 'p/pm').at(-1);
   expect(pm).toMatchObject({ model: 'custom', effort: 'low' });
   expect(pm?.resumeNativeSessionId).toBeUndefined();
@@ -261,18 +238,18 @@ it('blocks on quota, does not retry or switch automatically, and offers the conf
     type: 'turn.failed', code: 'RESOURCE_EXHAUSTED', message: 'quota exhausted', retriable: true,
     hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, timestamp: Date.now(),
   }));
-  const held = await a.cli('run', 'demo', '--project', 'p');
+  const held = await a.cli('auto', 'demo', '--project', 'p');
   expect(held.code).toBe(2);
   expect(held.err).toMatch(/配额耗尽.*backup1.*backup2/);
   expect(a.turns).toHaveBeenCalledTimes(1);
   expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
   await a.restart();
-  expect((await a.cli('run', '--wave', held.data.waveId)).code).toBe(2);
+  expect((await a.cli('auto', '--wave', held.data.waveId)).code).toBe(2);
   expect(a.turns).toHaveBeenCalledTimes(1);
   expect((await a.cli('model', 'backup', 'p/pm', '2')).data).toMatchObject({
     from: 'codex-app-server/lead', to: 'codex-app-server/backup2', fallback: true, reason: 'quota',
   });
-  expect((await a.cli('run', '--wave', held.data.waveId)).code).toBe(0);
+  expect((await a.cli('auto', '--wave', held.data.waveId)).code).toBe(0);
   expect(a.open.mock.calls[1]![0].model).toBe('backup2');
 });
 
@@ -282,11 +259,13 @@ it('handles model errors in Chief planning without a false success or duplicate 
     type: 'turn.failed', code: 'MODEL_NOT_FOUND', message: 'unknown model', retriable: false,
     hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, timestamp: Date.now(),
   }));
-  const held = await a.cli('run', 'plan');
+  const held = await a.cli('auto', 'plan');
   expect(held.code).toBe(2);
   expect(held.err).toContain('模型不可用');
   await a.cli('model', 'set', 'chief', 'codex-app-server', 'new');
-  expect((await a.cli('run', '--wave', held.data.waveId)).code).toBe(0);
+  expect(held.data.waveId).toBeUndefined();
+  expect(a.org.store.listTasks()).toHaveLength(0);
+  expect((await a.cli('auto','plan','--project','p')).code).toBe(0);
   expect(a.org.store.listTasks()).toHaveLength(1);
 });
 
@@ -298,36 +277,22 @@ it('defers model changes until the active execution finishes and forwards manual
     a.handoff('p/pm', { action: 'submit_artifact', versionRef: 'r1', checksPassed: true });
     expect(ctx.isCancelled()).toBe(false);
   });
-  expect((await a.cli('run', 'first', '--project', 'p')).code).toBe(0);
+  expect((await a.cli('auto', 'first', '--project', 'p')).code).toBe(0);
   expect((await a.cli('message', 'p/named', '保留测试')).data.managerNotified).toBe('p/pm');
-  expect((await a.cli('run', 'next', '--project', 'p')).code).toBe(0);
+  expect((await a.cli('auto', 'next', '--project', 'p')).code).toBe(0);
   expect(a.turns.mock.calls[1]![0].prompt).toContain('保留测试');
   expect(a.open.mock.calls.map(([s]) => s.model)).toEqual(['lead', 'later']);
-});
-
-it('gives reviewers explicit evidence and delivers their feedback on the next revision', async () => {
-  const a = await setup();
-  a.turns.mockImplementationOnce(async () => {
-    a.handoff('p/pm', { action: 'submit_artifact', versionRef: 'v1', evidence: 'sample-result', checksPassed: true });
-  }).mockImplementationOnce(async ctx => {
-    expect(ctx.prompt).toContain('sample-result');
-    a.handoff('chief', { action: 'review_artifact', artifactId: a.org.store.listArtifacts()[0]!.artifactId,
-      verdict: 'rejected', note: 'please add examples' });
-  });
-  expect((await a.cli('run', 'report', '--project', 'p', '--review', 'required')).code).toBe(0);
-  expect(a.turns.mock.calls[2]![0].prompt).toContain('please add examples');
-  expect(a.org.store.listArtifacts().map(a => a.verdict)).toEqual(['rejected', 'accepted']);
 });
 
 it('waits for a manual retry on missing submissions without repeating completed work', async () => {
   const a = await setup();
   a.turns.mockImplementationOnce(async () => {});
-  const paused = await a.cli('run', 'report', '--project', 'p');
+  const paused = await a.cli('auto', 'report', '--project', 'p');
   expect(paused.data).toMatchObject({ exitCode: 2, reason: 'missing_delivery' });
   const taskId = paused.data.missingDeliveries[0];
   expect((await a.cli('task', 'retry', taskId)).code).toBe(0);
   expect((await a.cli('task', 'retry', taskId)).code).toBe(1);
-  expect((await a.cli('run', '--wave', paused.data.waveId)).code).toBe(0);
+  expect((await a.cli('auto', '--wave', paused.data.waveId)).code).toBe(0);
   expect(a.org.store.listAttempts(taskId)).toHaveLength(2);
 });
 
@@ -375,7 +340,7 @@ it('accepts text and slash commands in a terminal and leaves the workspace avail
     await vi.waitFor(() => expect(a.turns).toHaveBeenCalledTimes(1));
     expect(a.org.store.listWaves()).toHaveLength(0);
     await type('/');
-    await type('run test');
+    await type('auto --project p test');
     await type('\r');
     await vi.waitFor(() => expect(a.org.store.listWaves()[0]?.status).toBe('succeeded'));
     expect(tui.store.getViewState().models?.find(m => m.agentId === 'p/pm')?.model).toBe('lead');
@@ -402,7 +367,7 @@ it('allows PM local commits with the task lock and protects edits from before th
     expect(result.commit).toBe(git('rev-parse', 'HEAD'));
     a.handoff('p/pm', { action: 'submit_artifact', versionRef: result.commit, kind: 'git_commit', checksPassed: true });
   });
-  const result = await a.cli('run', 'commit', '--project', 'p');
+  const result = await a.cli('auto', 'commit', '--project', 'p');
   expect(result.code).toBe(0);
   expect(git('ls-tree', '--name-only', 'HEAD')).toBe('generated.txt');
   expect(git('status', '--porcelain')).toContain('?? existing.txt');
@@ -442,7 +407,7 @@ it('resolves two engine profiles for new members and reloads Chief before the fi
   expect(member('main/pm')).toMatchObject({ model: 'gemini-4-neon-high', effort: 'high' });
   expect(a.open).not.toHaveBeenCalled();
   writeFileSync(a.configFile, 'chief: {adapter: codex-app-server, model: gpt-6.2-sol, effort: max}\n');
-  expect((await a.cli('chat', 'hello')).code).toBe(0);
+  expect((await a.cli('auto', 'hello')).code).toBe(0);
   expect(a.open.mock.calls[0]?.[0]).toMatchObject({ model: 'gpt-6.2-sol', effort: 'max' });
   expect((await a.cli('model', 'set', 'main/editor', 'agy-acp', 'gemini-4-neon-xhigh')).code).toBe(0);
   const inherited = await a.cli('model', 'inherit', 'main/editor');
@@ -479,30 +444,30 @@ it('finishes the current turn, restores its active wave once and leaves unrelate
   const gate = new Promise<void>(resolve => { finish = resolve; });
   a.turns.mockImplementationOnce(async () => {
     await gate;
-    a.handoff('p/pm', { action: 'submit_artifact', kind: 'report', versionRef: 'before-upgrade', checksPassed: true });
+    a.collaborate('p/pm',{action:'ask',agent:'named',required:true,text:'check before upgrade'});
   });
-  const running = a.cli('run', 'work in progress', '--project', 'p', '--review', 'required');
+  const running = a.cli('auto', 'work in progress', '--project', 'p');
   await vi.waitFor(() => expect(a.turns).toHaveBeenCalledTimes(1));
   const id = 'transaction-1';
   try {
     expect(await a.rpc('daemon.upgrade', { action: 'drain', id })).toMatchObject({ ready: false });
     await expect(a.rpc('daemon.stop', {upgradeId: id})).rejects.toThrow();
-    expect((await a.cli('run', 'do not start')).code).toBe(1);
+    expect((await a.cli('auto', 'do not start')).code).toBe(1);
   } finally { finish(); }
   const result = await running;
   const waveId = result.data.waveId;
   expect(a.turns).toHaveBeenCalledTimes(1);
-  expect(a.org.store.listTasks({ waveId })[0]?.status).toBe('awaiting_review');
+  expect(a.org.store.listTasks({ waveId })[0]?.status).toBe('waiting_dependency');
   expect(await a.rpc('daemon.upgrade', { action: 'drain', id })).toMatchObject({ ready: true });
   await a.rpc('daemon.stop', { upgradeId: id });
   await a.restart(id);
-  expect((await a.cli('run', '--wave', waveId)).code).toBe(1);
+  expect((await a.cli('auto', '--wave', waveId)).code).toBe(1);
   await expect(a.rpc('daemon.upgrade', { action: 'activate', id:'wrong' })).rejects.toThrow();
   expect(await a.rpc('daemon.upgrade', { action:'activate', id })).toEqual({ resumed: 1 });
   await vi.waitFor(() => expect(a.org.store.getWave(waveId)?.status).toBe('succeeded'));
-  expect(a.turns).toHaveBeenCalledTimes(2);
+  expect(a.turns.mock.calls.map(([c])=>c.hostSessionId)).toEqual(['test:p/pm','test:p/named','test:p/pm']);
   expect(a.org.store.listTasks({ waveId: manual.waveId })[0]?.status).toBe('ready');
-  expect(a.org.store.listAttempts(a.org.store.listTasks({ waveId })[0]!.taskId)).toHaveLength(1);
+  expect(a.org.store.listAttempts(a.org.store.listTasks({ waveId })[0]!.taskId)).toHaveLength(2);
   await expect(a.rpc('daemon.upgrade', {action:'activate', id})).rejects.toThrow();
 });
 
@@ -513,12 +478,12 @@ it('auto-answers native tool requests in both coordination and execution without
     results.push(await ctx.waitForApproval('dir', 'ls -la'));
     results.push(await ctx.waitForApproval('read', 'read project'));
   });
-  expect((await a.cli('chat', 'inspect this project')).code).toBe(0);
+  expect((await a.cli('auto', 'inspect this project')).code).toBe(0);
   a.turns.mockImplementationOnce(async ctx => {
     results.push(await ctx.waitForApproval('build', 'build project'));
     a.handoff('p/pm', { action: 'submit_artifact', kind: 'report', versionRef: 'checked', checksPassed: true });
   });
-  expect((await a.cli('run', 'build', '--project', 'p')).code).toBe(0);
+  expect((await a.cli('auto', 'build', '--project', 'p')).code).toBe(0);
   expect(results).toEqual(['allow_once','allow_once','allow_once']);
   expect(a.org.store.listApprovals()).toHaveLength(3);
   for (const ap of a.org.store.listApprovals()) {
@@ -530,9 +495,9 @@ it('auto-answers native tool requests in both coordination and execution without
 it('picks up an explicit tool permission mode on restart without resetting projects', async () => {
   const a = await setup(true);
   const initial = a.org.store.listProjects();
-  writeFileSync(a.configFile, 'runtime: {defaultPermissionMode: ask}\n');
+  writeFileSync(a.configFile, 'runtime: {defaultPermissionMode: plan}\n');
   await a.restart();
-  expect(a.org.config.runtime.defaultPermissionMode).toBe('ask');
+  expect(a.org.config.runtime.defaultPermissionMode).toBe('plan');
   writeFileSync(a.configFile, 'runtime: {defaultPermissionMode: yolo}\n');
   await a.restart();
   expect(a.org.config.runtime.defaultPermissionMode).toBe('yolo');
@@ -543,11 +508,11 @@ it('keeps runtime policy outside team patches and restores explicit local permis
   const a = await setup(true);
   const {store,team} = a.org;
   const chief = store.getPrincipal('chief')!;
-  expect(() => team.configure(chief, 'invalid', 'runtime: {defaultPermissionMode: ask}', false)).toThrow();
+  expect(() => team.configure(chief, 'invalid', 'runtime: {defaultPermissionMode: plan}', false)).toThrow();
   expect(existsSync(a.configFile)).toBe(false);
-  writeFileSync(a.configFile, 'mode: &mode ask\nruntime:\n  defaultPermissionMode: *mode\n');
+  writeFileSync(a.configFile, 'mode: &mode plan\nruntime:\n  defaultPermissionMode: *mode\n');
   await a.restart();
-  expect(a.org.config.runtime.defaultPermissionMode).toBe('ask');
+  expect(a.org.config.runtime.defaultPermissionMode).toBe('plan');
   expect(a.org.config.runtime).not.toHaveProperty('waveBudget');
 });
 
@@ -632,7 +597,7 @@ it('surfaces a reorg over CLI and lets Chief return an allocation for the user t
   expect(a.org.store.getProject('p')).toMatchObject({ epoch: 2, focusPaths: ['docs'] });
 });
 
-it('routes /consult straight to the requested model even on a cross-review project', async () => {
+it('routes /consult straight to the requested model', async () => {
   const a = await setup(true);
   a.propose(teamPlan);
   await a.cli('setup', 'team', '--json');
@@ -647,49 +612,6 @@ it('routes /consult straight to the requested model even on a cross-review proje
   expect(a.org.store.listWaves()).toHaveLength(1);
 });
 
-it('runs a configured peer pair in two turns with no PM relay and rotates on a new goal', async () => {
-  const a = await setup(true);
-  a.propose(teamPlan.replace('cross-review', 'peer'));
-  expect((await a.cli('setup', 'paired','--json')).code).toBe(0);
-  a.turns.mockClear();
-  for (const [goal, author, reviewer] of [['first', 'web/gpt', 'web/gemini'], ['second', 'web/gemini', 'web/gpt']] as const) {
-    const result = await a.cli('run', goal, '--project', 'web');
-    expect(result.code, result.err).toBe(0);
-    expect(result.data.deliveries).toHaveLength(1);
-    expect(a.turns.mock.calls.map(([ctx]) => ctx.hostSessionId)).toEqual(['test:' + author, 'test:' + reviewer]);
-    a.turns.mockClear();
-  }
-});
-
-it('returns a negative formal report to the same author and rechecks the corrected version', async () => {
-  const a = await setup(true);
-  a.propose(teamPlan);
-  expect((await a.cli('setup', 'report','--json')).code).toBe(0);
-  const sequence: string[] = [];
-  let pass = 0;
-  a.turns.mockImplementation(async ctx => {
-    const member = ctx.hostSessionId.split(':')[1]!;
-    sequence.push(member);
-    if (ctx.prompt.startsWith('[COORD:REVIEW_ARTIFACT]')) {
-      a.handoff(member, { action: 'review_artifact', verdict: 'accepted', artifactId: /artifactId=(\S+)/.exec(ctx.prompt)![1] });
-    } else if (member === 'web/gpt') {
-      pass++;
-      a.handoff(member, { action: 'submit_artifact', kind: 'diff', versionRef: 'candidate-' + pass, checksPassed: true });
-    } else {
-      const report = { action: 'submit_artifact', kind: 'report', versionRef: 'report-' + pass, checksPassed: true };
-      expect(() => a.handoff(member, { ...report, evidence: 'NO-GO' })).toThrow(/verdict/);
-      a.handoff(member, { ...report, verdict: pass === 1 ? 'rejected' : 'accepted', evidence: pass === 1 ? 'fix issue 3' : 'verified' });
-    }
-  });
-  const result = await a.cli('run', 'formal', '--project', 'web');
-  expect(result.code, result.err).toBe(0);
-  expect(sequence).toHaveLength(8);
-  expect(a.org.store.listTasks()).toHaveLength(2);
-  const authors = a.turns.mock.calls.filter(([c]) => c.hostSessionId === 'test:web/gpt');
-  expect(authors[1]?.[0].prompt).toContain('fix issue 3');
-  expect(a.turns.mock.calls.filter(([c]) => c.hostSessionId === 'test:web/gemini').at(-1)?.[0].prompt).toContain('candidate-2');
-});
-
 it.each(['main', 'web'])('sets up %s with no PM, persists it, and dispatches directly through Chief', async id => {
   const a = await setup(true);
   a.propose(JSON.stringify({ projects: { [id]: { rootDir: '.', pm: null,
@@ -700,48 +622,24 @@ it.each(['main', 'web'])('sets up %s with no PM, persists it, and dispatches dir
   expect(a.org.store.listPrincipals().some(p => p.role === 'pm')).toBe(false);
   await a.restart();
   a.turns.mockClear();
-  const r = await a.cli('run', 'do it', '--project', id);
+  const r = await a.cli('auto', 'do it', '--project', id);
   expect(r.code, r.err).toBe(0);
   expect(a.turns.mock.calls.map(([c]) => c.hostSessionId)).toEqual(['test:' + id + '/writer']);
   const consult = await a.cli('consult', id, 'read this', '--worker', id + '/writer');
   expect(consult.code, consult.err).toBe(0);
   expect(consult.data.deliveries[0].assignee).toBe(id + '/writer');
-  a.turns.mockImplementationOnce(async () => {
-    a.handoff('chief', { action: 'delegate', projectId: id, text: 'direct', agent: id + '/writer',
-      team: [{id:id + '/critic'}], reviewerWorkerId: 'critic' });
-  });
-  const peer = await a.cli('auto', 'work together');
-  expect(peer.code, peer.err).toBe(0);
-  expect(peer.data.deliveries).toHaveLength(1);
-  expect(a.turns.mock.calls.slice(-2).map(([c]) => c.hostSessionId)).toEqual(['test:' + id + '/writer', 'test:' + id + '/critic']);
-  expect(a.org.store.getPrincipal(id + '/critic')?.active).toBe(false);
-});
-
-it('runs the configured peer pair with no PM, including after reload', async () => {
-  const a = await setup(true);
-  const plan = JSON.parse(teamPlan);
-  plan.projects.web.pm = null;
-  plan.projects.web.collaboration.mode = 'peer';
-  a.propose(JSON.stringify(plan));
-  const ret = await a.cli('setup', 'no pm', '--json');
-  expect(ret.code, ret.err).toBe(0);
-  await a.restart();
   a.turns.mockClear();
-  const result = await a.cli('run', 'paired', '--project', 'web');
-  expect(result.code, result.err).toBe(0);
-  expect(a.turns.mock.calls.map(([c]) => c.hostSessionId)).toEqual(['test:web/gpt','test:web/gemini']);
-  const direct = await a.cli('run', 'individual', '--project', 'web', '--worker', 'gemini');
-  expect(direct.code, direct.err).toBe(0);
-  expect(a.turns.mock.calls.slice(2).map(([c]) => c.hostSessionId)).toEqual(['test:web/gemini']);
+  const direct = await a.cli('auto','work together');
+  expect(direct.code,direct.err).toBe(0);
+  expect(a.turns.mock.calls.map(([c])=>c.hostSessionId)).toEqual(['test:chief']);
 });
 
 it('explains a missing AGY sandbox to a trusted Chief and persists the reason without starting a turn', async () => {
   const a = await setup(true);
-  expect((await a.cli('trust', 'trusted')).code).toBe(0);
   a.open.mockImplementationOnce(async input => {
     evaluateIsolationCapabilities({
       engineKind: 'agy-acp', engineVersion: '1.5.9999', platform: 'darwin', sandboxRequested: false, settingsProfileIsolated: true,
-      cwd: input.cwd, fileScope: input.principal.fileScope, requestedIsolationMode: 'write-sandboxed',
+      cwd: input.cwd, fileScope: input.principal.fileScope,
       steer: true, interactiveApproval: true,
     });
     throw new Error('Expected disabled sandbox to be rejected');
@@ -761,7 +659,7 @@ it('explains a missing AGY sandbox to a trusted Chief and persists the reason wi
   expect(a.org.buildWorkspaceSnapshot().tasks[0]).toMatchObject({status: 'failed', startupError});
   const history = conversationPage('chief', a.org.store.listEventsAfter(0, 100));
   expect(history.filter(line => line.text === startupError)).toHaveLength(1);
-  const repeat = await a.cli('run', '--wave', result.data.waveId);
+  const repeat = await a.cli('auto', '--wave', result.data.waveId);
   expect(repeat.data.deliveries[0].startupError).toBe(startupError);
   expect(a.turns).not.toHaveBeenCalled();
   a.propose('recovered');
@@ -772,12 +670,12 @@ it('explains a missing AGY sandbox to a trusted Chief and persists the reason wi
 });
 
 it('reports session startup errors on the conversation path without echoing private engine details', async () => {
-  const a = await setup(true);
+  const a = await setup('nested');
   a.open.mockRejectedValueOnce(new AdapterCapabilityError('agy-acp', 'private initialization details'));
-  const result = await a.cli('chat', 'check', '--json');
+  const result = await a.cli('auto', 'check', '--json');
   expect(result.code).toBe(1);
   expect(result.data.reason).toBe('session_start_failed');
-  expect(commandReceipt(['chat'], result.out)).toContain('AGY');
+  expect(commandReceipt(['auto'], result.out)).toContain('AGY');
   expect(result.out + result.err).not.toContain('private initialization details');
   expect(a.turns).not.toHaveBeenCalled();
 });
@@ -788,7 +686,7 @@ it('uses an ordinary reply for single-turn delivery and never fabricates a passi
     expect(ctx.hostSessionId).toBe('test:chief');
     ctx.emit({ type:'turn.completed', hostSessionId:ctx.hostSessionId, turnId:ctx.turnId, timestamp: Date.now(), finalText:'finished locally' });
   });
-  const out = await a.cli('run','fix one detail');
+  const out = await a.cli('auto','fix one detail');
   expect(out.code, out.err).toBe(0);
   expect(out.data.totalTurnsUsed).toBe(1);
   expect(a.org.store.listArtifacts()[0]).toMatchObject({verdict:'delivered',verdictBy:null,checksPassed:null,evidence:'finished locally'});
@@ -796,31 +694,11 @@ it('uses an ordinary reply for single-turn delivery and never fabricates a passi
   const root = a.org.store.getSetting('root');
   expect(a.open.mock.calls[0]![0].principal.fileScope.writableRoots).toEqual([root]);
   expect(a.open.mock.calls[0]![0].systemPrompt).toContain('区分方案获认可、已实施、已验证');
-  expect(commandReceipt(['run'], out.out, 'chief')).toBe('');
-  const analysis = await a.cli('run','inspect one detail','--read-only');
+  expect(commandReceipt(['auto'], out.out, 'chief')).toBe('');
+  const analysis = await a.cli('auto','inspect one detail','--read-only');
   expect(analysis.code, analysis.err).toBe(0);
   expect(a.open.mock.calls.at(-1)![0].permissionMode).toBe('plan');
   expect(a.open.mock.calls.at(-1)![0].principal.fileScope.writableRoots).toEqual([]);
-});
-
-it('requires a separate verdict on request, even if the author only gave a final answer', async () => {
-  const a = await setup();
-  a.turns.mockImplementationOnce(async c => c.emit({type:'turn.completed', hostSessionId:c.hostSessionId, turnId:c.turnId,
-    timestamp:Date.now(), finalText:'report for inspection'}));
-  const result = await a.cli('run', 'report', '--project', 'p','--review','required');
-  expect(result.code, result.err).toBe(0);
-  expect(a.turns.mock.calls.map(([c]) => c.hostSessionId)).toEqual(['test:p/pm','test:chief']);
-  expect(result.data.deliveries[0].verdict).toBe('accepted');
-  expect((await a.cli('run','bad','--project','p','--review','bad')).code).toBe(1);
-});
-
-it('can have the PM check a root task without a planning turn and never lets the author self-review', async () => {
-  const a = await setup(true);
-  a.propose('ready to review');
-  const result = await a.cli('run','report','--review','required');
-  expect(result.code,result.err + result.out).toBe(0);
-  expect(a.turns.mock.calls.map(([c]) => c.hostSessionId)).toEqual(['test:chief','test:main/pm']);
-  expect(result.data.deliveries[0].verdict).toBe('accepted');
 });
 
 it('registers two questions as one wait, resumes once, and never wakes a recipient just to read a note', async () => {
@@ -851,18 +729,18 @@ it('registers two questions as one wait, resumes once, and never wakes a recipie
       c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'result-' + id});
     } catch(err) { errors.push(err);throw err; }
   });
-  const out = await a.cli('run','check','--project','p');
+  const out = await a.cli('auto','check','--project','p');
   expect(errors).toEqual([]);
   expect(out.code, out.err).toBe(0);
   expect(calls).toHaveLength(4);
   expect(calls.filter(id => id === 'p/pm')).toHaveLength(2);
   expect(a.org.store.listWaitGroups()).toHaveLength(1);
-  const receipt = commandReceipt(['run'], out.out, 'p/pm');
+  const receipt = commandReceipt(['auto'], out.out, 'p/pm');
   expect(receipt).toContain('已汇总 2 份协作结果');
   expect(receipt).not.toContain('result-p/helper');
   const detail = out.data.deliveries.find((d: {assignee: string}) => d.assignee === 'p/helper');
   expect(detail.parentTaskId).toBeTruthy();
-  expect(commandReceipt(['run','--json'], out.out)).toContain('result-p/helper');
+  expect(commandReceipt(['auto','--json'], out.out)).toContain('result-p/helper');
   const report = await a.cli('task', 'report', detail.taskId);
   expect(report.code, report.err).toBe(0);
   expect(commandReceipt(['task','report',detail.taskId], report.out)).toContain('result-p/helper');
@@ -879,7 +757,7 @@ it('routes @member to a real worker, reports counters per engine and keeps an ex
   const r = await a.cli('auto', '@named give me an overview');
   expect(r.code, r.err).toBe(0);
   expect(r.data.deliveries).toMatchObject([{assignee:'p/named', verdict:'delivered'}]);
-  await a.cli('run','--read-only','@p/named describe the change');
+  await a.cli('auto','--read-only','@p/named describe the change');
   const request = a.open.mock.calls.at(-1)![0];
   expect(request.permissionMode).toBe('plan');
   expect(request.principal.fileScope.writableRoots).toEqual([]);
@@ -899,7 +777,7 @@ it('grants trusted inline Chief work only under its own lock and reuses only app
   writeFileSync(join(root,'package.json'),JSON.stringify({scripts:{verify:'node -e "console.log(123)"'}}));
   git('add','.');
   git('-c','user.name=Tester','-c','user.email=local@example.invalid','commit','-m','initial');
-  const result = await a.cli('trust','trusted','--checks');
+  const result = await a.cli('checks','refresh');
   expect(result.code,result.err).toBe(0);
   expect(result.data.checks).toContain('verify');
   const checks: unknown[] = [];
@@ -908,7 +786,7 @@ it('grants trusted inline Chief work only under its own lock and reuses only app
     try {
       const who = a.org.store.getPrincipal('chief')!;
       expect(a.org.lockManager.inspect(root)?.holderAgentId).toBe('chief');
-      expect((await a.cli('trust','autonomous')).code).not.toBe(0);
+      expect((await a.cli('checks','refresh')).code).not.toBe(0);
       await expect(a.org.verifyCurrentTask(who, 'anything')).rejects.toThrow();
       checks.push(await a.org.verifyCurrentTask(who, 'verify'));
       checks.push(await a.org.verifyCurrentTask(who, 'verify'));
@@ -920,12 +798,15 @@ it('grants trusted inline Chief work only under its own lock and reuses only app
   const r = await a.cli('auto','perform the change');
   expect(failures).toEqual([]);
   expect(r.code, r.err).toBe(0);
-  expect(a.open.mock.calls[0]![0]).toMatchObject({workspaceTrust:'trusted',permissionMode:'yolo'});
+  expect(a.open.mock.calls[0]![0]).toMatchObject({permissionMode:'yolo'});
   expect(checks).toMatchObject([{ok:true},{ok:true,reused:true}]);
   expect(a.org.store.listArtifacts().at(-1)?.checksPassed).toBeNull();
   expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
   expect(a.org.buildWorkspaceSnapshot().tasks[0]?.lastCheck).toMatchObject({name:'verify',ok:true,reused:true});
-  expect((await a.cli('trust','strict')).code).toBe(0);
+  await a.restart();
+  expect(a.org.store.getSetting('local.checks')).not.toEqual(allowedChecks(root));
+  await a.cli('checks','refresh');
+  expect(a.org.store.getSetting('local.checks')).toEqual(allowedChecks(root));
 });
 
 it('uses disjoint real directories for two writers without preparing any worktrees', async () => {
@@ -949,7 +830,7 @@ it('uses disjoint real directories for two writers without preparing any worktre
   a.turns.mockImplementation(async c => {
     c.emit({type:'turn.completed', hostSessionId:c.hostSessionId, turnId:c.turnId, timestamp:Date.now(), finalText:'done'});
   });
-  const res = await a.cli('run','--wave',waveId);
+  const res = await a.cli('auto','--wave',waveId);
   expect(res.code, res.err + res.out).toBe(0);
   const paths = a.open.mock.calls.map(([opts]) => opts.principal.fileScope.writableRoots);
   expect(paths).toHaveLength(2);
@@ -1005,7 +886,7 @@ it('binds bulk review access to the scheduled items and the live review credenti
       }
     } catch (e) { errors.push(e); throw e; }
   });
-  const result = await a.cli('run','--wave',waveId);
+  const result = await a.cli('auto','--wave',waveId);
   expect(errors).toEqual([]);
   expect(result.code, result.err + result.out.slice(0,250)).toBe(0);
   expect(a.turns).toHaveBeenCalledTimes(2);
@@ -1048,7 +929,7 @@ it('starts background requests before the caller yields and returns completed wo
     } catch (err) { failures.push(err); throw err; }
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'verified'});
   });
-  const result = await a.cli('run','review plan','--project','p','--worker','named');
+  const result = await a.cli('auto','review plan','--project','p','--worker','named');
   expect(failures).toEqual([]);
   expect(result.code, result.err).toBe(0);
   expect(order).toEqual(['p/named','p/assistant','continued']);
@@ -1085,7 +966,7 @@ it('lets a Worker engage another Worker directly, wait later and request fixes i
     } catch (e) { errors.push(e); throw e; }
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'completed-'+id});
   });
-  const result=await a.cli('run','implement and check','--project','p');
+  const result=await a.cli('auto','implement and check','--project','p');
   expect(errors).toEqual([]);
   expect(result.code,result.err).toBe(0);
   expect(calls).toEqual(['p/pm','p/named','p/helper','p/named','p/pm']);
@@ -1105,7 +986,7 @@ it('allows a trusted ordinary reviewer to test a clean snapshot without writing 
   }}));
   git('add','.'); git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','-m','base');
   const version=git('rev-parse','HEAD');
-  expect((await a.cli('trust','trusted','--checks')).code).toBe(0);
+  expect((await a.cli('checks','refresh')).code).toBe(0);
   const errors:unknown[]=[];
   const auth=new AgentTokenAuthority('review-checked-snapshot');
   const router=new RoleScopedMcpRouter(a.org,auth);
@@ -1133,7 +1014,7 @@ it('allows a trusted ordinary reviewer to test a clean snapshot without writing 
     } catch(e) { errors.push(e); throw e; }
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'build failed'});
   });
-  const result=await a.cli('run','inspect');
+  const result=await a.cli('auto','inspect');
   expect(errors).toEqual([]);
   expect(result.code,result.err).toBe(0);
   expect(seen).toEqual(['chief','main/expert','chief']);
@@ -1158,7 +1039,7 @@ it('preserves Git evidence and active task state without resending history durin
     commit();
     c.emit({ type: 'turn.completed', hostSessionId: c.hostSessionId, turnId: c.turnId, timestamp: Date.now(), finalText: report });
   });
-  const result = await a.cli('run', 'write file');
+  const result = await a.cli('auto', 'write file');
   expect(result.code, result.err).toBe(0);
   expect(a.org.store.listArtifacts()[0]).toMatchObject({
     verdict: 'delivered', kind: 'git_commit', versionRef: git('rev-parse', 'HEAD'), evidence: expect.stringContaining(file),
@@ -1177,50 +1058,30 @@ it('preserves Git evidence and active task state without resending history durin
   } finally { client.close(); }
 });
 
-it('exposes only relevant tools and can assign an independent Worker directly during collaboration', async () => {
-  const a = await setup(true);
-  const auth = new AgentTokenAuthority('lean-task-tools-fixture', p => a.org.activeReview(p.agentId)?.session);
-  const router = new RoleScopedMcpRouter(a.org, auth);
-  const turns: string[] = [], errors: unknown[] = [];
-  a.turns.mockImplementation(async c => {
-    const id = c.hostSessionId.split(':')[1]!;
-    const token = auth.issue(a.org.store.getPrincipal(id)!);
-    const tools = router.listToolsForToken(token).map(t => t.name);
-    turns.push(id);
-    try {
-      if (id === 'main/checker') {
-        expect(tools).toEqual(['agora_handoff']);
-        router.callTool(token, 'agora_handoff', {action:'review_artifact',
-          artifactId:/artifactId=(\S+)/.exec(c.prompt)![1], verdict:'accepted'});
-      } else {
-        expect(tools.filter(t=>t!=='agora_library').sort()).toEqual(['agora_board','agora_collaborate','agora_commit','agora_context']);
-        if (turns.length === 1) {
-          expect(() => router.callTool(token,'agora_configure',{action:'list'})).toThrow();
-          a.collaborate(id,{action:'spawn', members:[{id:'author'},{id:'checker'}]});
-          const work = {action:'delegate',agent:'author',text:'write proposal'};
-          expect(() => a.collaborate(id,{...work,reviewerWorkerId:'author'})).toThrow();
-          a.collaborate(id,{...work,reviewerWorkerId:'checker'});
-        }
-      }
-    } catch (e) { errors.push(e); throw e; }
-    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'draft'});
+it('keeps ordinary work free of forced handoff and review tools', async () => {
+  const a=await setup(true);
+  const auth=new AgentTokenAuthority('automatic-tool-check');
+  const router=new RoleScopedMcpRouter(a.org,auth);
+  a.turns.mockImplementationOnce(async c=>{
+    const token=auth.issue(a.org.store.getPrincipal('chief')!);
+    const tools=router.listToolsForToken(token);
+    expect(tools.map(t=>t.name)).not.toContain('agora_handoff');
+    expect(JSON.stringify(tools)).not.toContain('reviewerWorkerId');
+    expect(()=>a.collaborate('chief',{action:'delegate',agent:'author',text:'write',reviewerWorkerId:'other'})).toThrow();
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:100,finalText:'done'});
   });
-  const result = await a.cli('run','request an independent opinion');
-  expect(errors).toEqual([]);
-  expect(result.code, result.err).toBe(0);
-  expect(turns).toEqual(['chief','main/author','main/checker','chief']);
-  expect(a.org.store.listArtifacts().map(a => a.verdict)).toEqual(['accepted','delivered']);
+  expect((await a.cli('auto','work')).code).toBe(0);
+  expect(a.org.store.listTasks()).toHaveLength(1);
 });
 
-it.each(['auto','chat'] as const)('shows the provider failure without delivering it and renews the failed scope (%s)', async mode => {
-  const a = await setup(true);
-  if (mode === 'auto') expect((await a.cli('trust','trusted')).code).toBe(0);
+it.each(['direct','nested'] as const)('shows the provider failure without delivering it and renews the failed scope (%s)', async mode => {
+  const a = await setup(mode==='direct'?true:'nested');
   const message = 'AGY 在生成回复时收到 HTTP 400（INVALID_ARGUMENT），本轮未完成。';
   a.turns.mockImplementationOnce(async ctx => {
     ctx.emit({type:'turn.failed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,code:'AGY_INVALID_ARGUMENT',
       message,retriable:false,timestamp:101});
   });
-  const failed = await a.cli(mode,'design','--json');
+  const failed = await a.cli('auto','design','--json');
   expect(failed.code).toBe(1);
   expect(failed.data.deliveries?.[0]?.turnError ?? failed.data.turnError).toBe(message);
   expect(a.org.store.listArtifacts()).toEqual([]);
@@ -1230,26 +1091,26 @@ it.each(['auto','chat'] as const)('shows the provider failure without delivering
   const events = a.org.store.listEventsAfter(0, 100);
   expect(events.some(e=>e.eventType === 'turn.message_final')).toBe(false);
   expect(conversationPage('chief',events).filter(r=>r.text===message)).toHaveLength(1);
-  if (mode==='auto') {
+  if (mode==='direct') {
     expect(a.org.buildWorkspaceSnapshot('refresh').tasks).toMatchObject([{status:'failed',turnError:message}]);
     expect(commandReceipt(['auto'], failed.out)).toContain(message);
   }
-  if (mode === 'chat') {
+  if (mode === 'nested') {
     await a.restart();
     expect(a.org.store.getSessionCheckpoint('test:chief')).toBeNull();
     expect(conversationPage('chief',a.org.store.listEventsAfter(0,100)).at(-1)?.text).toBe(message);
   }
   a.propose('next reply');
-  expect((await a.cli(mode,'new request','--json')).code).toBe(0);
+  expect((await a.cli('auto','new request','--json')).code).toBe(0);
   expect(a.open).toHaveBeenCalledTimes(2);
   expect(a.open.mock.calls[1]![0].resumeNativeSessionId).toBeUndefined();
   a.propose('keep working');
-  expect((await a.cli(mode,'another request','--json')).code).toBe(0);
+  expect((await a.cli('auto','another request','--json')).code).toBe(0);
   expect(a.open).toHaveBeenCalledTimes(2);
 });
 
 it('lets a fresh workspace invite a panel atomically from one Chief consult', async () => {
-  const a=await setup(true);
+  const a=await setup('nested');
   const args={action:'review',commandId:'dual',projectId:'main',text:'review plan',
     members:[{id:'gpt',adapter:'codex-app-server'},{id:'gemini',adapter:'agy-acp'}]};
   a.turns.mockImplementationOnce(async ctx=>{
@@ -1278,7 +1139,7 @@ it('lets a fresh workspace invite a panel atomically from one Chief consult', as
 });
 
 it('carries only the selected draft into two read-only rounds, then returns the conclusion to Chief', async () => {
-  const a=await setup(true);
+  const a=await setup('nested');
   const {store}=a.org;
   const auth=new AgentTokenAuthority('review-flow-test');
   const router=new RoleScopedMcpRouter(a.org,auth);
@@ -1348,7 +1209,7 @@ it('carries only the selected draft into two read-only rounds, then returns the 
 });
 
 it('propagates a failed required panel member without a stuck summary or a false approval', async () => {
-  const a=await setup(true);
+  const a=await setup('nested');
   a.turns.mockImplementation(async ctx=>{
     const id=ctx.hostSessionId.split(':')[1]!;
     if(id==='chief') a.handoff(id,{action:'review',projectId:'main',text:'verify',members:[
@@ -1366,7 +1227,7 @@ it('propagates a failed required panel member without a stuck summary or a false
 });
 
 it('lets Chief continue with exactly one requested reviewer and asks for a decision-first answer', async () => {
-  const a = await setup(true);
+  const a = await setup('nested');
   a.turns.mockImplementationOnce(async ctx => {
     const args = {action:'review', projectId:'main', text:'review the draft',
       members:[{id:'critic',adapter:'codex-app-server'}]};
@@ -1426,7 +1287,40 @@ it('identifies an updated draft at read time and at resume, without forcing anot
     ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:200,
       finalText:id==='main/critic'?report:'done'});
   });
-  const result = await a.cli('run','review a draft','--json');
+  const result = await a.cli('auto','review a draft','--json');
   expect(errors).toEqual([]);
   expect(result.data).toMatchObject({status:'succeeded',totalTurnsUsed:3});
+});
+
+it.each(['plan','read-only'] as const)('propagates %s to helper reviews and protects local configuration', async policy => {
+  const a=await setup(true);
+  writeFileSync(join(dirname(a.configFile),'package.json'),JSON.stringify({scripts:{test:'node -e "process.exit(0)"'}}));
+  if(policy==='plan') {
+    writeFileSync(a.configFile,'runtime: {defaultPermissionMode: plan}\n');
+    await a.restart();
+  }
+  expect((await a.cli('checks','refresh')).data.checks).toEqual(['test']);
+  const auth=new AgentTokenAuthority('readonly-configuration-boundary');
+  const router=new RoleScopedMcpRouter(a.org,auth);
+  const errors: unknown[]=[];
+  a.turns.mockImplementation(async ctx=>{
+    const id=ctx.hostSessionId.split(':')[1]!;
+    const token=auth.issue(a.org.store.getPrincipal(id)!);
+    try {
+      expect(a.org.store.listDirectoryLocks()).toEqual([]);
+      const tools=router.listToolsForToken(token).map(t=>t.name);
+      for (const name of ['agora_configure','agora_commit','agora_check']) expect(tools).not.toContain(name);
+      expect(()=>router.callTool(token,'agora_configure',{action:'create',agent:'main/new'})).toThrow();
+      if (id==='chief' && !ctx.prompt.includes('acceptedResults=')) {
+        a.collaborate(id,{action:'review',members:[{id:'reader',adapter:'codex-app-server'}],text:'inspect',required:true});
+      }
+    } catch(e){errors.push(e);throw e;}
+    ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:Date.now(),finalText:'done'});
+  });
+  const result=await a.cli('auto','ask for feedback',...(policy==='plan'?[]:['--read-only']));
+  expect(errors).toEqual([]);
+  expect(result.code,result.err).toBe(0);
+  expect(a.turns).toHaveBeenCalledTimes(3);
+  expect(a.open.mock.calls.every(([input])=>input.permissionMode==='plan')).toBe(true);
+  expect(a.org.store.listTasks().every(t=>t.readOnly)).toBe(true);
 });

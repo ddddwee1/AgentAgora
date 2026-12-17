@@ -85,11 +85,9 @@ const MAX_BUFFERED_EARLY_INBOUND = 256;
 
 const CODEX_PERMISSION_POLICIES: Record<
   PermissionMode,
-  { readonly sandbox: 'read-only' | 'workspace-write'; readonly approvalPolicy: 'untrusted' | 'on-request' | 'never' }
+  { readonly sandbox: 'read-only' | 'workspace-write'; readonly approvalPolicy: 'on-request' | 'never' }
 > = {
   plan: { sandbox: 'read-only', approvalPolicy: 'on-request' },
-  ask: { sandbox: 'workspace-write', approvalPolicy: 'untrusted' },
-  'auto-edit': { sandbox: 'workspace-write', approvalPolicy: 'on-request' },
   yolo: { sandbox: 'workspace-write', approvalPolicy: 'never' },
 };
 
@@ -247,8 +245,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
       input.principal.fileScope.writableRoots.length > 0
         ? input.principal.fileScope.writableRoots.map((r) => resolve(r))
         : [cwd];
-    const allowNetwork = input.permissionMode !== 'plan' && input.requestedIsolationMode !== 'strict' &&
-      (input.workspaceTrust === 'trusted' || input.workspaceTrust === 'autonomous');
+    const allowNetwork = input.permissionMode === 'yolo';
     // Check the effective policy on both start and resume before sending any user input.
     const policy = asRecord(threadResp.sandbox);
     const expected = sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite';
@@ -256,7 +253,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
     if (policy?.type !== expected || (!allowNetwork && policy.networkAccess !== false) ||
         !Array.isArray(extraRoots) || extraRoots.some(root =>
           expected === 'readOnly' || typeof root !== 'string' || !isAbsolute(root) || !writableRoots.includes(resolve(root)))) {
-      throw new IsolationRequirementError(this.kind, input.requestedIsolationMode,
+      throw new IsolationRequirementError(this.kind,
         'Codex did not confirm the requested file sandbox and network scope.');
     }
     if (threadResp.approvalPolicy !== undefined && threadResp.approvalPolicy !== approvalPolicy)

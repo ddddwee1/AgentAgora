@@ -384,7 +384,7 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       clock,
       providers: { 'scripted-mock': mock },
       approvalTimeoutMs: 10_000,
-      config: parseAgoraConfig({ runtime: { defaultPermissionMode: 'ask' } }),
+      config: parseAgoraConfig({ runtime: { defaultPermissionMode: 'plan' } }),
     });
     const pm1 = makePrincipal('ws-apr', 'p1/pm', 'pm', 'p1', projADir);
     const w1 = makePrincipal('ws-apr', 'p1/w1', 'worker', 'p1', projADir);
@@ -503,11 +503,6 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       summary: 'Unattended tool',
       timeoutMs: 5_000,
     });
-    const expPlan = orch.approvalHub.recordPlanApproval({
-      planRef:{requestId:'req-test',artifactId:'test',versionRef:'v1',revision:1,contentHash:'test'},
-      summary:'Approve execution',
-      timeoutMs:5_000,
-    });
     const expUi = orch.approvalHub.recordUserInputRequest({
       taskId: task.taskId,
       attemptId: 'att-exp',
@@ -531,13 +526,11 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     const expiredUis = orch.approvalHub.sweepExpiredUserInputs(clock.now());
 
     expect(expiredAprs).toContain(expNative.approvalId);
-    expect(expiredAprs).toContain(expPlan.approvalId);
     expect(expiredUis).toContain(expUi.inputId);
     // Native tool sent fail-closed deny!
     expect(expDeliveries).toHaveLength(1);
     expect(expDeliveries[0]?.decision).toBe('deny');
     expect(orch.store.getApproval(expNative.approvalId)?.decisionState).toBe('expired');
-    expect(orch.store.getApproval(expPlan.approvalId)?.decisionState).toBe('expired');
     expect(orch.store.getUserInput(expUi.inputId)?.status).toBe('expired');
 
     // Late human answer to expired user_input is rejected!
@@ -583,7 +576,7 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     await orch2.shutdown();
   });
 
-  it('enforces strict vs write-sandboxed isolation parity on session open', async () => {
+  it('preserves write sandbox and read advisory on session resume', async () => {
     const clock = new ManualClock(1_700_000_000_000);
     const advisoryMock = new ScriptedMockAdapter({
       verifiedReadIsolation: 'advisory',
@@ -598,41 +591,11 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       },
     });
 
-    // Strict mode MUST fail closed when read isolation is only advisory!
-    const strictOrch = new AgoraOrchestrator({
-      workspaceId: 'ws-iso-strict',
-      dbPath: join(tempDir, 'strict.sqlite'),
-      config: parseAgoraConfig({ runtime: { fileIsolationMode: 'strict' } }),
-      clock,
-      providers: { 'scripted-mock': advisoryMock },
-    });
-    const wStrict = makePrincipal('ws-iso-strict', 'p1/w1', 'worker', 'p1', projADir);
-    strictOrch.registerAgent(wStrict, { engineKind: 'scripted-mock' });
-    strictOrch.boot();
-    const wv1 = strictOrch.store.createWave({
-      waveId: 'wv-1',
-      goal: 'Strict check',
-    });
-    const t1 = strictOrch.store.createTask({
-      taskId: 't-strict',
-      waveId: wv1.waveId,
-      projectId: 'p1',
-      title: 'Strict task',
-      assignee: 'p1/w1',
-      acceptor: 'p1/pm',
-      acceptanceCriteria: 'ok',
-      targetDir: projADir,
-    });
-    await expect(strictOrch.dispatchTaskAttempt(t1.taskId, { prompt: 'try strict' })).rejects.toThrow(
-      IsolationRequirementError,
-    );
-    await strictOrch.shutdown();
-
     // write-sandboxed mode MUST succeed with enforced write + advisory read notice!
     const wsOrch = new AgoraOrchestrator({
       workspaceId: 'ws-iso-ws',
       dbPath: join(tempDir, 'ws.sqlite'),
-      config: parseAgoraConfig({ runtime: { fileIsolationMode: 'write-sandboxed' } }),
+      config: parseAgoraConfig({}),
       clock,
       providers: { 'scripted-mock': advisoryMock },
     });
@@ -669,15 +632,12 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     expect(caps?.verifiedReadIsolation).toBe('advisory');
     expect(caps?.degradationNotices.length).toBeGreaterThan(0);
 
-    // Parity on RESUME: re-opening with `resumeNativeSessionId` under `strict` MUST still reject with IsolationRequirementError,
-    // and under `write-sandboxed` MUST report identical capabilities & notices!
     const openedNativeSession = (
       await advisoryMock.openSession({
         hostSessionId: 'parity-open',
         principal: wWs,
         cwd: projADir,
-        requestedIsolationMode: 'write-sandboxed',
-        permissionMode: 'ask',
+        permissionMode: 'yolo',
         systemPrompt: 'test',
         mcpServers: [],
       })
@@ -686,8 +646,7 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       hostSessionId: 'parity-resume-ws',
       principal: wWs,
       cwd: projADir,
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       systemPrompt: 'test',
       mcpServers: [],
       resumeNativeSessionId: openedNativeSession.nativeSessionId,
@@ -696,19 +655,6 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     expect(resumedWriteSandboxed.capabilities.verifiedWriteIsolation).toBe(openedNativeSession.capabilities.verifiedWriteIsolation);
     expect(resumedWriteSandboxed.capabilities.verifiedReadIsolation).toBe(openedNativeSession.capabilities.verifiedReadIsolation);
     expect(resumedWriteSandboxed.capabilities.degradationNotices).toEqual(openedNativeSession.capabilities.degradationNotices);
-
-    await expect(
-      advisoryMock.openSession({
-        hostSessionId: 'parity-resume-strict',
-        principal: wStrict,
-        cwd: projADir,
-        requestedIsolationMode: 'strict',
-        permissionMode: 'ask',
-        systemPrompt: 'test',
-        mcpServers: [],
-        resumeNativeSessionId: openedNativeSession.nativeSessionId,
-      }),
-    ).rejects.toThrow(IsolationRequirementError);
 
     await wsOrch.shutdown();
   });
@@ -829,7 +775,7 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
 
     const orch = new AgoraOrchestrator({
       workspaceId: 'ws-p2r-edge',
-      config: parseAgoraConfig({ runtime: { defaultPermissionMode: 'ask' } }),
+      config: parseAgoraConfig({ runtime: { defaultPermissionMode: 'plan' } }),
       dbPath,
       clock,
       providers: { 'scripted-mock': mock },

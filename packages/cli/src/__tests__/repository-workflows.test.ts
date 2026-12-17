@@ -43,7 +43,7 @@ function fixture(workspaceId = 'demo') {
   const handoff = (id: string, args: Record<string, unknown>) =>
     new RoleScopedMcpRouter(org, auth).callTool(auth.issue(org.store.getPrincipal(id)!), 'agora_handoff', args);
   const wave = () => org.store.createWave({ goal: 'two independent changes' });
-  function task(waveId: string, id: string, readOnly = false, delivery?: 'auto' | 'required') {
+  function task(waveId: string, id: string, readOnly = false, delivery?: 'auto') {
     const projectId = id.split('/')[0]!;
     return org.store.createTask({ projectId, waveId, delivery, assignee: id, title: 'test ' + id, readOnly,
       acceptor: id.endsWith('/pm') ? 'chief' : projectId + '/pm', acceptanceCriteria: 'checked' });
@@ -116,30 +116,28 @@ describe('repository-aware workspaces', () => {
       } else a.handoff(id, { action: 'review_artifact', artifactId: /artifactId=(\S+)/.exec(ctx.prompt)![1], verdict: 'accepted' });
     });
     for (const readOnly of [false, true, false]) {
-      await user.submit('user:test', 'run-' + seen.length, { mode: 'run', projectId: 'core', text: 'Inspect', readOnly, review:'required' });
+      await user.submit('user:test', 'run-' + seen.length, { projectId: 'core', text: 'Inspect', readOnly });
     }
     expect(seen).toEqual([['yolo', 1], ['plan', 0], ['yolo', 1]]);
     expect(a.org.store.listWorktreeRecords()).toEqual([]);
     expect(a.opened('core/pm').cwd).toBe(a.root);
     expect(a.turns.mock.calls[0]![0].prompt).toContain('packages/core');
-    expect(a.turns.mock.calls[1]![0].prompt).toContain('packages/cli/shared.txt');
-    expect(a.turns.mock.calls[1]![0].prompt).toContain('cli/pm');
+    expect(a.org.store.listArtifacts()[0]?.evidence).toContain('packages/cli/shared.txt');
+    expect(a.org.store.listArtifacts()[0]?.evidence).toContain('cli/pm');
   });
 
   it.each([
-    ['cli/a', false, 'auto', 3], ['cli/pm', true, 'auto', 2], ['cli/a', false, 'required', 8],
-  ] as const)('runs a PM and %s concurrently, host checks %s, %s review in %d turns', async (partner, trusted, delivery, count) => {
+    ['cli/a', false, 3], ['cli/pm', true, 2],
+  ] as const)('runs a PM and %s concurrently, host checks %s in %d turns', async (partner, registered, count) => {
     const a = fixture();
     execFileSync('pnpm', ['install', '--ignore-scripts', '--offline', '--lockfile-only'], { cwd: a.root, stdio: 'pipe' });
     git(a.root, 'add', 'pnpm-lock.yaml');
     git(a.root, 'commit', '-m', 'lock dependencies');
     const { waveId } = a.wave();
-    if (trusted) {
-      a.org.store.setSetting('local.trust','trusted');
-      a.org.store.setSetting('local.checks', allowedChecks(a.root));
-    }
-    a.org.parallel.isolate(a.task(waveId, 'core/pm', false, delivery));
-    a.org.parallel.isolate(a.task(waveId, partner, false, delivery));
+    expect(a.org.store.getSetting('local.checks')).toEqual(allowedChecks(a.root));
+    if (!registered) a.org.store.setSetting('local.checks', {});
+    a.org.parallel.isolate(a.task(waveId, 'core/pm', false, 'auto'));
+    a.org.parallel.isolate(a.task(waveId, partner, false, 'auto'));
     const roots = new Set<string>();
     const verified = new Set<string>();
     let concurrent = 0;
@@ -180,12 +178,12 @@ describe('repository-aware workspaces', () => {
     expect(roots.size).toBe(2);
     const version = git(a.root, 'rev-parse', 'HEAD');
     expect(a.turns).toHaveBeenCalledTimes(count);
-    expect([...verified]).toEqual(trusted ? [] : [version]);
+    expect([...verified]).toEqual(registered ? [] : [version]);
     expect(readFileSync(join(a.root, 'tests/core.txt'), 'utf8')).toBe('core/pm');
     expect(readFileSync(join(a.root, 'packages/cli/about.txt'), 'utf8')).toBe(partner);
     for (const task of tasks) {
       const artifacts = a.org.store.listArtifacts(task.taskId);
-      expect(artifacts.at(-1)).toMatchObject({ verdict: delivery === 'required' ? 'accepted' : 'delivered', versionRef: version, checksPassed: true });
+      expect(artifacts.at(-1)).toMatchObject({ verdict: 'delivered', versionRef: version, checksPassed: true });
       expect(artifacts.length).toBeGreaterThanOrEqual(2);
     }
     expect(a.org.store.listArtifacts(tasks[0]!.taskId)[0]?.evidence).toContain('tests/core.txt');
@@ -228,22 +226,6 @@ describe('repository-aware workspaces', () => {
     expect(git(a.root, 'status', '--porcelain')).toBe('');
     expect(a.org.store.listDirectoryLocks()).toEqual([]);
   });
-  it('keeps comparison candidates separate from automatic integrations', async () => {
-    const a = fixture();
-    const pm = a.org.store.getPrincipal('cli/pm')!;
-    a.org.topologyManager.createWorker(pm, 'add', { agentId: 'cli/b' });
-    const wave = a.wave();
-    a.org.presetService.launch(pm, 'compare', { kind: 'compare', projectId: 'cli', waveId: wave.waveId,
-      workerIds: ['cli/a', 'cli/b'], goal: 'pick one solution', useWorktrees: true });
-    await a.org.parallel.advance(wave);
-    const records = a.org.store.listWorktreeRecords();
-    expect(records).toHaveLength(2);
-    for (const wt of records) expect(a.org.parallel.state(wt.taskId)).toBeUndefined();
-    const other = a.task(wave.waveId, 'cli/a');
-    a.org.store.updateTaskTargetDir(other.taskId, records[0]!.worktreePath);
-    await expect(a.org.dispatchTaskAttempt(other.taskId, { prompt: 'wrong checkout' })).rejects.toThrow();
-  });
-
   it('does not unlock an overlapping tree belonging to a different workspace', () => {
     const a = fixture();
     const b = fixture('second');
@@ -347,27 +329,6 @@ it('lets one reviewer review multiple ready artifacts in one call without copyin
   expect(a.org.store.listArtifacts().map(a => a.verdict)).toEqual(['accepted', 'accepted']);
 });
 
-it.each(['compare', 'plan-exec'] as const)('uses ordinary tasks and final replies for /%s', async kind => {
-  const a = fixture();
-  const pm = a.org.store.getPrincipal('cli/pm')!;
-  a.org.topologyManager.createWorker(pm, 'add', { agentId: 'cli/b' });
-  const { waveId } = a.wave();
-  const options = kind === 'compare' ? {kind, workerIds:['cli/a','cli/b']} : {kind, executorWorkerId:'cli/a'};
-  a.org.presetService.launch(pm, 'request', {projectId:'cli', waveId, goal:'choose solution', ...options});
-  const prompts: string[] = [];
-  a.turns.mockImplementation(async c => {
-    prompts.push(c.prompt);
-    c.emit({type:'turn.completed', hostSessionId:c.hostSessionId, turnId:c.turnId,
-      timestamp:Date.now(), finalText:'proposal for ' + c.hostSessionId});
-  });
-  const summary = await a.org.runWave(waveId, {maxTicks:12});
-  expect(summary.status).toBe('succeeded');
-  expect(prompts).toHaveLength(kind === 'compare' ? 3 : 2);
-  expect(prompts.at(-1)).toContain('proposal for');
-  expect(a.org.store.listArtifacts().every(a => a.verdict === 'delivered')).toBe(true);
-  expect(a.org.store.listWorktreeRecords()).toHaveLength(0);
-});
-
 it.each(['repair', 'cancel', 'branch'] as const)('protects the shared integration result on %s', async scenario => {
   const a = fixture();
   const { waveId } = a.wave();
@@ -382,7 +343,6 @@ it.each(['repair', 'cancel', 'branch'] as const)('protects the shared integratio
   ].join('\n'));
   git(a.root, 'add', 'tests/check.mjs');
   git(a.root, 'commit', '-m', 'check merged checkout');
-  a.org.store.setSetting('local.trust', 'trusted');
   a.org.store.setSetting('local.checks', allowedChecks(a.root));
   for (const id of ['core/pm','cli/a']) a.org.parallel.isolate(a.task(waveId, id, false, 'auto'));
   const prompts: string[] = [];
@@ -445,6 +405,7 @@ it.each(['cli','collaboration'])('opens a private checkout on %s request, valida
   const a = fixture();
   const root = a.root;
   const user = new UserWorkspace(a.org);
+  a.org.store.setSetting('local.checks', {});
   const locations: string[] = [];
   const failures: unknown[] = [];
   a.turns.mockImplementation(async c => {
@@ -468,7 +429,7 @@ it.each(['cli','collaboration'])('opens a private checkout on %s request, valida
     } catch(e) { failures.push(e); throw e; }
     c.emit({type:'turn.completed', hostSessionId:c.hostSessionId, turnId:c.turnId, timestamp:Date.now(), finalText:'complete'});
   });
-  const result=await user.submit('user:test','isolated',{mode:'run',text:'do the work',
+  const result=await user.submit('user:test','isolated',{text:'do the work',
     ...(route === 'cli' ? {projectId:'cli',worker:'a',worktree:true} : {})});
   expect(failures).toEqual([]);
   expect(result).toMatchObject({status:'succeeded'});
@@ -480,7 +441,11 @@ it.each(['cli','collaboration'])('opens a private checkout on %s request, valida
 
 it.each(['clean','dirty','explicit shared'])('only auto-isolates competing writers when safe (%s)', async mode => {
   const a=fixture();
-  a.org.store.setSetting('local.trust','autonomous');
+  if (mode==='clean') {
+    execFileSync('pnpm',['install','--offline','--ignore-scripts','--lockfile-only'],{cwd:a.root,stdio:'pipe'});
+    git(a.root,'add','pnpm-lock.yaml');
+    git(a.root,'commit','-m','lock dependencies');
+  }
   if(mode==='dirty') a.file('mine.txt','untouched');
   const auth=new AgentTokenAuthority('automatic-batch-fixture');
   const router=new RoleScopedMcpRouter(a.org,auth);
@@ -510,7 +475,7 @@ it.each(['clean','dirty','explicit shared'])('only auto-isolates competing write
     } catch(e) { failures.push(e); throw e; }
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'complete'});
   });
-  const result=await new UserWorkspace(a.org).submit('user:test','batch',{mode:'run',text:'two changes'});
+  const result=await new UserWorkspace(a.org).submit('user:test','batch',{text:'two changes'});
   expect(failures).toEqual([]);
   expect(result).toMatchObject({status:'succeeded'});
   if(mode==='clean') {

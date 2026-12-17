@@ -24,9 +24,8 @@ import {
 import { ParallelWorktrees } from '../worktree/parallel-worktrees.js';
 import { collectDelivery, observeDelivery, deliveryMode } from './delivery.js';
 import { observeCheckout } from '../worktree/git.js';
-import { canWriteTask } from './trust.js';
+import { canWriteTask } from './write-scope.js';
 import { prepareRejectedMergeRework } from '../worktree/reacceptance.js';
-import { assertArtifactReviewerIndependent, checkArtifactReviewEligibility } from './waves.js';
 import { WorktreeManager } from '../worktree/worktree-manager.js';
 import type { AgentRuntimeBinding } from '../org/runtime.js';
 import { SessionRegistry, startExecution, type ActiveCoordinationExecution, type ActiveTaskExecution, type BoundSessionRecord, type SessionIsolationContext } from './sessions.js';
@@ -927,7 +926,6 @@ export class TurnDispatcher {
   async dispatchCoordinationTurn(
     agentId: string,
     input: {
-      readonly peerArtifactId?: string;
       readonly reviewArtifactIds?: readonly string[];
       readonly waveId?: string;
       readonly prompt: string;
@@ -942,27 +940,7 @@ export class TurnDispatcher {
     this.hooks.ensureReady();
     const principal = store.getPrincipal(agentId);
     if (!principal?.active) deny(`Agent "${agentId}" is not active`);
-    // A Worker can use a coordination turn only for a single pending artifact
-    // assigned by its project PM. Authority never comes from prompt text.
-    const peerId = input.peerArtifactId;
-    const assertPeer = () => {
-      if (principal.role !== 'worker') {
-        if (peerId) deny('Only Worker reviews use peerArtifactId');
-        return;
-      }
-      const art = peerId && store.getArtifact(peerId);
-      const task = art && store.getTask(art.taskId);
-      if (!art || !task || task.acceptor !== agentId || task.projectId !== principal.projectId ||
-          task.waveId !== input.waveId || (principal.ownerWaveId && principal.ownerWaveId !== task.waveId) ||
-          task.projectEpoch !== (principal.projectEpoch ?? 1) || store.getPrincipal(task.assignee)?.role !== 'worker' ||
-          input.scopes || input.scope !== 'project:' + task.projectId) {
-        deny('Worker review requires an assigned artifact in this project and wave');
-      }
-      const eligible = checkArtifactReviewEligibility(store, art, task);
-      if (!eligible.eligible) throw eligible.error;
-      assertArtifactReviewerIndependent(store, art, task, agentId, eligible.producingAttempt);
-    };
-    assertPeer();
+    if (principal.role === 'worker') deny('Worker collaboration belongs to an active task');
     if (principal.projectId) {
       const blockedProject = this.hooks.isProjectPausedOrArchived(principal.projectId);
       if (blockedProject) conflict('PROJECT_PAUSED',
@@ -978,9 +956,7 @@ export class TurnDispatcher {
     }
 
     const hostSessionId = `${this.host.workspaceId}:${principal.agentId}`;
-    const peerWave = peerId ? required(store.getWave(input.waveId!), 'Wave', input.waveId!) : null;
-    const { leaseId, ownerToken, abandon, unpin } = await this.reserve(hostSessionId, principal.role,
-      peerWave ? { waveId: peerWave.waveId, targetDir: null } : undefined);
+    const { leaseId, ownerToken, abandon, unpin } = await this.reserve(hostSessionId, principal.role);
     let releaseResidentReservation: (() => void) | null = unpin;
     const turnId = `turn-${randomUUID().slice(0, 8)}`;
 
@@ -1001,7 +977,6 @@ export class TurnDispatcher {
       const committed = store.transaction(() => {
         const freshPrincipal = store.getPrincipal(agentId);
         if (!freshPrincipal?.active) deny(`Agent "${agentId}" is no longer active`);
-        assertPeer();
         if (freshPrincipal.generation !== principal.generation) {
           throw new StaleGenerationError(agentId, principal.generation, freshPrincipal.generation);
         }
@@ -1054,15 +1029,14 @@ export class TurnDispatcher {
     };
 
     try {
-      const isReview = !!peerId || !!input.reviewArtifactIds || input.prompt.startsWith('[COORD:REVIEW_ARTIFACT]');
+      const isReview = !!input.reviewArtifactIds || input.prompt.startsWith('[COORD:REVIEW_ARTIFACT]');
       // A prompt can narrow a turn to read-only. Only scheduler metadata can grant a decision.
       const review = isReview ? {
         session: randomUUID(), waveId: input.waveId,
-        artifactIds: peerId ? [peerId] : [...(input.reviewArtifactIds ?? [])],
+        artifactIds: [...(input.reviewArtifactIds ?? [])],
       } : undefined;
       activeCoord = {
         ...startExecution(agentId, hostSessionId, turnId, ownerToken, provider, input.signal),
-        peerArtifactId: peerId,
         coordinatingContract: /^\[COORD:(INTERNAL_DEP|EXTERNAL_DEP_INBOUND|EXTERNAL_OFFER)\]/.test(input.prompt) ||
           (input.prompt.startsWith('[COORD:HUMAN_ANSWER]') && store.listDependencies().some(d =>
             d.handlerAgentId===agentId && !d.targetTaskId && d.stage==='requested' &&
@@ -1121,7 +1095,6 @@ export class TurnDispatcher {
       }
 
       const extraCoordInbox = store.transaction(() => {
-        assertPeer();
         const latestPrincipal = store.getPrincipal(principal.agentId);
         if (!latestPrincipal?.active) {
           deny(`Agent "${principal.agentId}" became inactive before coordination dispatch`);

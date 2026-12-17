@@ -98,7 +98,7 @@ test('01 CLI 对已验收的 Wave 返回成功', async t => {
   const env = sandbox(t);
   const { orch, task } = env.app();
   task('t', 'w', { status: 'succeeded' });
-  const r = await cli(await env.serve(orch), 'run', '--wave', 'wave');
+  const r = await cli(await env.serve(orch), 'auto', '--wave', 'wave');
   assert.deepEqual([r.code, r.result.status], [0, 'succeeded']);
 });
 
@@ -106,7 +106,7 @@ test('02 CLI 对尚未执行的必选任务不能返回 completed 和成功退�
   const env = sandbox(t);
   const { orch, task, store } = env.app();
   task();
-  const r = await cli(await env.serve(orch), 'run', '--wave', 'wave');
+  const r = await cli(await env.serve(orch), 'auto', '--wave', 'wave');
   const info = { code: r.code, status: r.result?.status, reason: r.result?.reason, attempts: store.listAttempts().length };
   assert.ok(r.result && (r.code !== 0 || (r.result.status === 'succeeded' && info.attempts > 0)), JSON.stringify(info));
 });

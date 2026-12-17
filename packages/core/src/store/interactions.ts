@@ -10,11 +10,10 @@ import { SqlStore, type Input } from './sql-store.js';
 export abstract class InteractionsStore extends SqlStore {
   createApproval(params: {
     readonly approvalId?: string;
-    readonly targetKind: 'native_tool' | 'plan';
+    readonly targetKind: 'native_tool';
     readonly attemptId?: string | null;
     readonly hostSessionId?: string | null;
     readonly nativeRef?: ApprovalRecord['nativeRef'];
-    readonly planRef?: ApprovalRecord['planRef'];
     readonly summary: string;
     readonly options?: unknown[];
     readonly expiresAt: number | null;
@@ -27,7 +26,7 @@ export abstract class InteractionsStore extends SqlStore {
       connectionInstanceId: params.nativeRef?.connectionInstanceId ?? null,
       connectionGeneration: params.nativeRef?.connectionGeneration ?? null,
       turnId: params.nativeRef?.turnId ?? null, nativeRequestId: params.nativeRef?.nativeRequestId,
-      planRef: params.planRef, summary: params.summary, options: params.options ?? [],
+      summary: params.summary, options: params.options ?? [],
       decisionState: 'pending', decision: null, decidedBy: null, deliveryState: 'not_sent',
       expiresAt: params.expiresAt, createdAt: now, updatedAt: now,
     });

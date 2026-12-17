@@ -435,7 +435,7 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
     });
 
     // CLI invokes `agora run` -> Daemon 1 autonomously runs W1 -> PM1 -> PM2 -> W2 -> PM2(offer v1) -> paused for restart!
-    const run1 = await runCliCapture(['run', '--wave', 'wave-auto-req01', '--socket', socketPath, '--workspace', 'ws-auto']);
+    const run1 = await runCliCapture(['auto', '--wave', 'wave-auto-req01', '--socket', socketPath, '--workspace', 'ws-auto']);
     expect(run1.code,JSON.stringify({trace,run1})).toBe(HEADLESS_EXIT_CODES.AWAITING_HUMAN); // paused
     expect(env1.orch.store.listResumeIntents()).toHaveLength(0);
     await daemon1.stop();
@@ -454,7 +454,7 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
       expect(env2.orch.store.getTask('task-t1')?.status).toBe('waiting_dependency');
 
       // CLI invokes `agora run` -> Daemon 2 autonomously finishes PM1(reject v1) -> PM2(offer v2) -> PM1(adopt v2) -> W1(resume) -> rework -> accept!
-      const run2 = await runCliCapture(['run', '--wave', 'wave-auto-req01', '--socket', socketPath, '--workspace', 'ws-auto']);
+      const run2 = await runCliCapture(['auto', '--wave', 'wave-auto-req01', '--socket', socketPath, '--workspace', 'ws-auto']);
       expect(run2.code).toBe(HEADLESS_EXIT_CODES.SUCCEEDED);
       const summary = JSON.parse(run2.stdout) as WaveRunSummary;
       expect(summary.status).toBe('succeeded');
@@ -619,7 +619,7 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
       });
 
       let out1 = '';
-      const code1 = await runCli(['run', '--wave', 'wave-human', '--socket', socketPath, '--workspace', 'ws-human'], {
+      const code1 = await runCli(['auto', '--wave', 'wave-human', '--socket', socketPath, '--workspace', 'ws-human'], {
         stdout: (t) => {
           out1 += t;
         },
@@ -636,7 +636,7 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
       });
 
       let out2 = '';
-      const code2 = await runCli(['run', '--wave', 'wave-human', '--socket', socketPath, '--workspace', 'ws-human'], {
+      const code2 = await runCli(['auto', '--wave', 'wave-human', '--socket', socketPath, '--workspace', 'ws-human'], {
         stdout: (t) => {
           out2 += t;
         },

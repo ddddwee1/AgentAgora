@@ -536,8 +536,12 @@ function populateFixture(orch, rootDir, clock) {
 
   // Approvals & user inputs
   for (let a = 0; a < DATASET_SPEC.approvals; a++) {
-    const apr = approvalHub.recordPlanApproval({
-      planRef: { requestId: 'req-' + a, artifactId: 'plan-' + a, versionRef: 'v1', revision: 1, contentHash: 'hash-' + a },
+    const id = String(a).padStart(4, '0');
+    const apr = approvalHub.recordNativeToolApproval({
+      attemptId: 'att-' + id,
+      hostSessionId: 'bench-ws:' + allTasks[a].assignee,
+      nativeRef: { connectionInstanceId:'conn-bench', connectionGeneration:1,
+        turnId:'turn-' + id, nativeRequestId:'approval-' + id },
       summary: `Benchmark approval item #${a}`,
     });
     if (a >= 3) {
@@ -620,9 +624,9 @@ async function measureMcpAndMisinvocation(orch, chief, pms, workers) {
   };
 
   // Match an interactive Chief rather than an idle, unbound token.
-  orch.talkingToUser = true;
+  orch.conversation = {agentId:chief.agentId,waveId:'bench-chat',goal:'benchmark',readOnly:false};
   const chiefNormal = measureCatalog(chiefToken);
-  orch.talkingToUser = false;
+  orch.conversation = undefined;
   const pmNormal = measureCatalog(pmToken);
   const workerNormal = measureCatalog(workerToken);
 

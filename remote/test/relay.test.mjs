@@ -24,7 +24,7 @@ async function waitFor(read) {
 test('remote commands remain scoped to one foreground workspace', () => {
   assert.deepEqual(remoteArgs(['model', 'list']), ['model', 'list']);
   assert.throws(() => remoteArgs(['daemon', 'stop']));
-  assert.throws(() => remoteArgs(['run', '--workspace', 'other']));
+  assert.throws(() => remoteArgs(['auto', '--workspace', 'other']));
   assert.throws(() => remoteArgs(['project', 'add', 'docs', '/tmp']));
   assert.throws(() => remoteArgs(['status', '--socket', 'new']));
 });
@@ -136,7 +136,7 @@ test('authenticated viewers follow only shared sessions, including after a relay
         actions.push([workspaceId, args]);
         if (args[1] === 'cannot-start') return { ok: false, message: 'AGY 会话未启动，本轮未发送给模型。' };
         if (args[1] === 'successful-task') writeFileSync(join(source, 'README.md'), 'changes');
-        return { ok: args[1] !== 'failed-task', delivered: args[0] === 'run' };
+        return { ok: args[1] !== 'failed-task', delivered: args[0] === 'auto' };
       },
       'ws://' + base + '/agent',
       workspaceId === 'two' ? source : undefined,
@@ -189,7 +189,7 @@ test('authenticated viewers follow only shared sessions, including after a relay
   const resume = hosts[0].handoff();
   hosts[0].disable();
   await waitFor(() => sessions().find((s) => s.id === first)?.restarting);
-  send('action', first, { id: 'stale', args: ['run', 'must not be replayed'] });
+  send('action', first, { id: 'stale', args: ['auto', 'must not be replayed'] });
   await waitFor(() => events.find((e) => e.type === 'result' && e.body.id === 'stale'));
   hosts[0].enable(resume);
   await waitFor(() => events.filter((e) => e.type === 'state').length > 1);
@@ -206,7 +206,7 @@ test('authenticated viewers follow only shared sessions, including after a relay
   send('action', second, { id: 'bad-mode', args: ['upgrade', '--package', '/tmp/file'] });
   assert.equal((await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'bad-mode'))).body.ok, false);
   for (const goal of ['failed-task', 'no-edit', 'successful-task']) {
-    send('action', second, { id: goal, args: ['run', goal], upgradeAfter: true });
+    send('action', second, { id: goal, args: ['auto', goal], upgradeAfter: true });
     await waitFor(() => events.find((e) => e.type === 'result' && e.body.id === goal));
     assert.equal(upgrades, goal === 'successful-task' ? 1 : 0);
   }

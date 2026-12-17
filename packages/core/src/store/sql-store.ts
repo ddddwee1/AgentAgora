@@ -139,10 +139,6 @@ export abstract class SqlStore {
     }
     this.db = new DatabaseSync(options.dbPath);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
-    if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='approvals' AND NOT EXISTS (SELECT 1 FROM pragma_table_info('approvals') WHERE name='plan_ref_json')").get()) {
-      this.db.close();
-      throw new Error('工作区数据格式不匹配。请用新的 AGORA_HOME 启动 v0.10。');
-    }
     this.db.exec(ddl);
     this.db.exec(indexes);
     this.daemonEpoch = this.bumpDaemonEpoch();

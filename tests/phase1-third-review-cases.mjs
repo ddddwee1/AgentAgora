@@ -10,7 +10,7 @@ import { createFakeSpawn, threadReply } from '../packages/adapters/src/__tests__
 const host = 'round-three'
 const cwd = process.cwd()
 const input = {
-  hostSessionId: host, cwd, permissionMode: 'ask', requestedIsolationMode: 'write-sandboxed',
+  hostSessionId: host, cwd, permissionMode: 'yolo',
   principal: {
     workspaceId: 'review', projectId: 'p', agentId: 'w', role: 'worker',
     allowedScopes: ['project:p'], generation: 1,
@@ -32,7 +32,7 @@ async function checkReopen(Provider, delayed) {
     if (m.method === 'initialize') reply(c,m,init)
     if (m.method === 'thread/start') reply(c,m,threadReply(m, 'thread'))
     if (m.method === 'turn/start') reply(c,m,{ turn: { id: 'n1', status: 'inProgress' } })
-    if (m.method === 'session/new') reply(c,m,{ sessionId: 'session' })
+    if (m.method === 'session/new') reply(c,m,{ modes:{ currentModeId:'auto' },sessionId: 'session' })
     if (m.method === 'session/close') reply(c,m,{})
   })
   let exited = false
@@ -95,7 +95,7 @@ async function replayCodex(t, gap) {
   let i=0
   const {spawnFn} = createFakeSpawn((c,m) => {
     if (m.method === 'initialize') reply(c,m,rows[0].result)
-    if (m.method === 'thread/resume') reply(c,m,resumed)
+    if (m.method === 'thread/resume') reply(c,m, {...resumed, approvalPolicy:'never'})
     if (m.method === 'turn/start') {
       const index = i++
       const batch = batches[index]
@@ -138,7 +138,7 @@ for (const [n, omit] of [[29,false],[30,true]]) {
     const init = inbound(agyTrace.resumeAndApproval)[0].result
     const {spawnFn} = createFakeSpawn((c,m) => {
       if (m.method==='initialize') reply(c,m,init)
-      if (m.method==='session/new') reply(c,m,{sessionId:updates[1].params.sessionId})
+      if (m.method==='session/new') reply(c,m,{ modes:{ currentModeId:'auto' },sessionId:updates[1].params.sessionId})
       if (m.method==='session/prompt') {
         c.send(updates[1])
         if (!omit) c.send(updates[2])

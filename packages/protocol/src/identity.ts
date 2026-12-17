@@ -3,10 +3,8 @@ import { z } from 'zod';
 export const AgentRoleSchema = z.enum(['chief', 'pm', 'worker']);
 export type AgentRole = z.infer<typeof AgentRoleSchema>;
 
-export const IsolationModeSchema = z.enum(['write-sandboxed', 'strict']);
-export type IsolationMode = z.infer<typeof IsolationModeSchema>;
 
-export const PermissionModeSchema = z.enum(['plan', 'ask', 'auto-edit', 'yolo']);
+export const PermissionModeSchema = z.enum(['plan', 'yolo']);
 export type PermissionMode = z.infer<typeof PermissionModeSchema>;
 
 export const ChannelScopeKindSchema = z.enum(['root', 'council', 'pm-dm', 'project']);

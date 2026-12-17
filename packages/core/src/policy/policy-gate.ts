@@ -84,9 +84,7 @@ export class PolicyGate {
     if (!from || !to) return false;
     const frozen = this.store.getSetting<string[]>('org.frozen') ?? [];
     if (frozen.includes(from) || frozen.includes(to)) return false;
-    if (this.sharesCheckout(from,to)) return true;
-    return this.store.getSetting('local.trust') === 'autonomous' &&
-      this.store.getProject(from)?.status === 'active' && this.store.getProject(to)?.status === 'active';
+    return this.store.getProject(from)?.status === 'active' && this.store.getProject(to)?.status === 'active';
   }
 
   filterVisibleRoster(caller: AgentPrincipal): AgentPrincipal[] {

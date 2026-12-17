@@ -1,4 +1,4 @@
-import { canWriteTask, trustLevel } from './trust.js';
+import { canWriteTask } from './write-scope.js';
 import { fields } from '../support.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
@@ -65,7 +65,6 @@ function canonicalCwd(dir: string): string {
 }
 
 export interface ActiveCoordinationExecution {
-  readonly peerArtifactId?: string;
   readonly coordinatingContract?: boolean;
   readonly review?: { readonly session: string; readonly artifactIds: readonly string[]; readonly waveId?: string };
   readonly turnId: string;
@@ -302,8 +301,6 @@ export class SessionRegistry {
     const taskDir = contextTask?.targetDir;
     const task = contextTaskId && this.host.store.getTask(contextTaskId);
     const writeDir = taskDir && task && canWriteTask(this.host.store, task, freshPrincipal, taskDir) ? taskDir : null;
-    const workspaceTrust = writeDir && this.host.config.runtime.fileIsolationMode !== 'strict'
-      ? trustLevel(this.host.store) : 'strict';
     const interactive = !!(freshPrincipal.role === 'chief' && contextTaskId && this.host.store.getSetting('interactive:' + contextTaskId));
     const isConsultTask = Boolean(contextTaskId && this.host.store.getSetting('consult:' + contextTaskId));
     const isFrozen = Boolean(
@@ -343,17 +340,13 @@ export class SessionRegistry {
             ? 'review:ephemeral:' + randomUUID()
             : 'coord:direct';
 
-    const effectivePermissionMode = readOnlySession
-      ? ('plan' as const)
-      : (binding.permissionMode ?? this.host.config.runtime.defaultPermissionMode);
-    const effectiveIsolationMode = binding.isolationMode ?? this.host.config.runtime.fileIsolationMode;
+    const automatic = (binding.permissionMode ?? this.host.config.runtime.defaultPermissionMode) === 'yolo';
+    const effectivePermissionMode = readOnlySession || !automatic ? 'plan' as const : 'yolo' as const;
     const effectiveSystemPrompt = setupOnly ? teamInstructions
       : isConsultTask ? [binding.systemPrompt,
           '你是独立只读审阅者 ' + freshPrincipal.agentId + '。直接基于指定材料评审，只核实会改变结论的事实。用定向检索定位相关片段，证据足够就停止调查。优先给出阻塞问题、替代建议和未验证项，简短说明关键依据。避免重述草案和粘贴大段代码。无需再派单，最终回复交给 Chief。'
         ].filter(Boolean).join('\n')
-      : sessionProfile === 'review' && freshPrincipal.role === 'worker'
-        ? [binding.systemPrompt, '你是独立只读验收人。只核对指定交付版本和验收条件，调用 agora_handoff(action="review_artifact", artifactId, verdict, note)。通过用 accepted，阻塞用 rejected 并一次列出可复现问题。不可修改文件、代写实现或提交新报告。'].filter(Boolean).join('\n')
-        : roleInstructions(freshPrincipal, binding.systemPrompt);
+      : roleInstructions(freshPrincipal, binding.systemPrompt);
 
     // A worktree is an exclusive execution scope, never a second writable root beside the checkout.
     const sessionPrincipal = {
@@ -394,8 +387,6 @@ export class SessionRegistry {
         cwd: canonicalDesiredCwd,
         writableRoots: writeDir ? [canonicalCwd(writeDir)] : [],
         permissionMode: effectivePermissionMode,
-        isolationMode: effectiveIsolationMode,
-        workspaceTrust,
         checks: this.host.store.getSetting('local.checks'),
         engineKind: binding.engineKind,
         model: binding.model ?? null,
@@ -487,15 +478,13 @@ export class SessionRegistry {
         hostSessionId,
         principal: sessionPrincipal,
         cwd,
-        requestedIsolationMode: effectiveIsolationMode,
-        workspaceTrust,
         ...(binding.model ? { model: binding.model } : {}),
         ...(binding.effort ? { effort: binding.effort } : {}),
         permissionMode: effectivePermissionMode,
         systemPrompt: effectiveSystemPrompt,
         mcpServers: resolvedMcpServers,
         autoApproveDelivery: !setupOnly && !binding.mcpServers?.length &&
-          (binding.permissionMode ?? this.host.config.runtime.defaultPermissionMode) === 'yolo',
+          automatic,
         connectionGeneration,
       };
 

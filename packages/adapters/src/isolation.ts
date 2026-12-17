@@ -1,6 +1,6 @@
 import { tmpdir } from 'node:os';
 import { isAbsolute, resolve, sep } from 'node:path';
-import type { EffectiveSessionCapabilities, EngineKind, IsolationMode, ProjectFileScope } from '@agora/protocol';
+import type { EffectiveSessionCapabilities, EngineKind, ProjectFileScope } from '@agora/protocol';
 import { IsolationRequirementError } from './contract.js';
 
 export type VerifiedWriteIsolation = EffectiveSessionCapabilities['verifiedWriteIsolation'];
@@ -16,7 +16,6 @@ export interface EvaluateIsolationInput {
   readonly engineVersion: string;
   readonly platform?: NodeJS.Platform;
   readonly cwd: string;
-  readonly requestedIsolationMode: IsolationMode;
   readonly fileScope: ProjectFileScope;
   readonly sandboxRequested?: boolean;
   readonly settingsProfileIsolated?: boolean;
@@ -78,7 +77,7 @@ export function resolveVerifiedIsolation(params: {
 export function evaluateIsolationCapabilities(input: EvaluateIsolationInput): EffectiveSessionCapabilities {
   const platform = input.platform ?? process.platform;
   const refuse = (message: string): never => {
-    throw new IsolationRequirementError(input.engineKind, input.requestedIsolationMode, message);
+    throw new IsolationRequirementError(input.engineKind, message);
   };
 
   if (!isAbsolute(input.cwd)) refuse(`Session cwd must be an absolute path, got "${input.cwd}"`);
@@ -101,11 +100,6 @@ export function evaluateIsolationCapabilities(input: EvaluateIsolationInput): Ef
   if (resolved.verifiedWriteIsolation !== 'enforced' && resolved.verifiedWriteIsolation !== 'configured') {
     refuse(`Cannot configure file write isolation for ${input.engineKind} on ${platform}. ${notices.join(' ')}`);
   }
-  if (input.requestedIsolationMode === 'strict' && resolved.verifiedReadIsolation !== 'enforced') {
-    refuse(
-      `Strict isolation refused: ${input.engineKind}@${input.engineVersion} on ${platform} has verifiedReadIsolation=${resolved.verifiedReadIsolation} (cwd=${normalizedCwd}). Switch fileIsolationMode to "write-sandboxed" or wrap with an OS read sandbox.`,
-    );
-  }
   if (resolved.verifiedReadIsolation === 'advisory') {
     notices.push(
       `Read isolation is advisory for ${input.engineKind}@${input.engineVersion} on ${platform}: Daemon enforces message/MCP/board/L1 interfaces and write boundaries, while host filesystem read containment is not OS-enforced across all tools.`,
@@ -116,7 +110,7 @@ export function evaluateIsolationCapabilities(input: EvaluateIsolationInput): Ef
     engineKind: input.engineKind,
     engineVersion: input.engineVersion || 'unknown',
     platform,
-    requestedIsolationMode: input.requestedIsolationMode,
+    requestedIsolationMode: 'write-sandboxed',
     verifiedWriteIsolation: resolved.verifiedWriteIsolation,
     verifiedReadIsolation: resolved.verifiedReadIsolation,
     steer: input.steer,

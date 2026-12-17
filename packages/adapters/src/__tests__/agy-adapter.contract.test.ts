@@ -47,7 +47,7 @@ describe('AgyAcpAdapter contract tests', () => {
     for (const resumeNativeSessionId of [undefined, 'session']) {
       const opened = await adapter.openSession({
         hostSessionId: 'future', principal: makePrincipal(), cwd: '/tmp/proj-b', permissionMode: 'plan',
-        requestedIsolationMode: 'write-sandboxed', systemPrompt: '', resumeNativeSessionId,
+        systemPrompt: '', resumeNativeSessionId,
         mcpServers: [
           {transport:'stdio',name:'agora',command:'node',args:['bridge'],env:{AGORA_AGENT_TOKEN:'fixture'}},
           {transport:'stdio',name:'other',command:'node',args:['extra'],env:{}},
@@ -71,7 +71,7 @@ describe('AgyAcpAdapter contract tests', () => {
     });
     await expect(new AgyAcpAdapter({spawnFn}).openSession({
       hostSessionId: 'deny', principal: makePrincipal(), cwd: '/tmp/proj-b', permissionMode: 'plan',
-      requestedIsolationMode: 'write-sandboxed', systemPrompt: '', mcpServers: [],
+      systemPrompt: '', mcpServers: [],
     })).rejects.toThrow(AdapterCapabilityError);
     expect(connections[0]!.received.some(m => m.method === 'session/prompt')).toBe(false);
     expect(connections[0]!.received.some(m => m.method === 'session/new')).toBe(protocolVersion === 1);
@@ -98,15 +98,14 @@ describe('AgyAcpAdapter contract tests', () => {
         hostSessionId: 'old-agy',
         principal: makePrincipal(),
         cwd: '/tmp/proj-b',
-        requestedIsolationMode: 'write-sandboxed',
-        permissionMode: 'ask',
+        permissionMode: 'yolo',
         systemPrompt: 'Role: p2/w1-gemini',
         mcpServers: [],
       }),
     ).rejects.toThrow(AdapterCapabilityError);
   });
 
-  it('enforces strict isolation refusal, injects systemPrompt.append and MCP servers, and configures model/mode', async () => {
+  it('injects systemPrompt.append and MCP servers, and configures model/mode', async () => {
     const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
       if (msg.method === 'initialize') {
         conn.send({ jsonrpc: '2.0', id: msg.id, result: VALID_AGY_INIT });
@@ -145,23 +144,10 @@ describe('AgyAcpAdapter contract tests', () => {
 
     const adapter = new AgyAcpAdapter({ spawnFn });
 
-    await expect(
-      adapter.openSession({
-        hostSessionId: 'strict-fail',
-        principal: makePrincipal(),
-        cwd: '/tmp/proj-b',
-        requestedIsolationMode: 'strict',
-        permissionMode: 'ask',
-        systemPrompt: 'sys',
-        mcpServers: [],
-      }),
-    ).rejects.toThrow(IsolationRequirementError);
-
     const opened = await adapter.openSession({
       hostSessionId: 'agy-1',
       principal: makePrincipal(),
       cwd: '/tmp/proj-b',
-      requestedIsolationMode: 'write-sandboxed',
       permissionMode: 'plan',
       model: 'gemini-4-neon-medium',
       effort: 'low',
@@ -182,7 +168,7 @@ describe('AgyAcpAdapter contract tests', () => {
     expect(opened.capabilities.verifiedWriteIsolation).toBe('configured');
     expect(opened.capabilities.verifiedReadIsolation).toBe('advisory');
 
-    const conn = connections[1]!;
+    const conn = connections[0]!;
     expect(conn.args).toContain('--process-per-session');
     expect(conn.args).toContain('--sandbox');
 
@@ -212,7 +198,7 @@ describe('AgyAcpAdapter contract tests', () => {
       if (msg.method === 'initialize') {
         conn.send({ jsonrpc: '2.0', id: msg.id, result: VALID_AGY_INIT });
       } else if (msg.method === 'session/new') {
-        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-sess-2' } });
+        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-sess-2', modes:{currentModeId:'auto'} } });
       } else if (msg.method === 'session/prompt') {
         const promptBlocks = ((msg.params as Record<string, unknown>).prompt as Array<{ text: string }>)[0]!.text;
         if (promptBlocks === 'steer note') {
@@ -309,8 +295,7 @@ describe('AgyAcpAdapter contract tests', () => {
       hostSessionId: 'agy-2',
       principal: makePrincipal(),
       cwd: '/tmp/proj-b',
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -359,7 +344,7 @@ describe('AgyAcpAdapter contract tests', () => {
       if (msg.method === 'initialize') {
         conn.send({ jsonrpc: '2.0', id: msg.id, result: VALID_AGY_INIT });
       } else if (msg.method === 'session/new') {
-        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-cancel' } });
+        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-cancel', modes:{currentModeId:'auto'} } });
       } else if (msg.method === 'session/prompt') {
         promptRpcId = msg.id;
         conn.send({
@@ -387,8 +372,7 @@ describe('AgyAcpAdapter contract tests', () => {
       hostSessionId: 'agy-c',
       principal: makePrincipal(),
       cwd: '/tmp/proj-b',
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -418,6 +402,7 @@ describe('AgyAcpAdapter contract tests', () => {
           id: msg.id,
           result: {
             sessionId: 'acp-slug-1',
+            modes: {currentModeId:'auto'},
             models: {
               currentModelId: 'gemini-4-neon-high',
               availableModels: [
@@ -434,7 +419,7 @@ describe('AgyAcpAdapter contract tests', () => {
             ],
           },
         });
-      } else if (msg.method === 'session/set_model' || msg.method === 'session/close') {
+      } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_model' || msg.method === 'session/close') {
         conn.send({ jsonrpc: '2.0', id: msg.id, result: {} });
       }
     });
@@ -444,8 +429,7 @@ describe('AgyAcpAdapter contract tests', () => {
       hostSessionId: 'agy-slug',
       principal: makePrincipal('/tmp/proj-slug'),
       cwd: '/tmp/proj-slug',
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       model: 'gemini-4-hydrogen-low',
       systemPrompt: 'sys',
       mcpServers: [],
@@ -460,7 +444,7 @@ describe('AgyAcpAdapter contract tests', () => {
     expect(existsSync(settingsPath)).toBe(true);
 
     const parsedSettings = JSON.parse(readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
-    expect(parsedSettings.toolPermission).toBe('request-review');
+    expect(parsedSettings.toolPermission).toBe('proceed-in-sandbox');
     expect(parsedSettings.enableTerminalSandbox).toBe(true);
     expect(parsedSettings.allowNonWorkspaceAccess).toBe(false);
 
@@ -486,7 +470,7 @@ it.each([
   const {spawnFn} = createFakeSpawn((conn, msg) => {
     const send = (result: object) => conn.send({jsonrpc:'2.0', id:msg.id, result});
     if (msg.method === 'initialize') send(VALID_AGY_INIT);
-    if (msg.method === 'session/new') send({sessionId:'s'});
+    if (msg.method === 'session/new') send({sessionId:'s',modes:{currentModeId:'auto'}});
     if (msg.method === 'session/prompt') {
       for (const chunk of [text.slice(0,9),text.slice(9)]) conn.send({
         jsonrpc:'2.0', method:'session/update', params:{sessionId:'s',
@@ -498,7 +482,7 @@ it.each([
   });
   const adapter = new AgyAcpAdapter({spawnFn});
   await adapter.openSession({hostSessionId:'h', principal:makePrincipal(), cwd:'/tmp/proj-b',
-    requestedIsolationMode:'write-sandboxed',permissionMode:'ask',systemPrompt:'',mcpServers:[]});
+    permissionMode:'yolo',systemPrompt:'',mcpServers:[]});
   const events: AgoraEvent[] = [];
   try {
     for await (const event of adapter.startTurn('h', {turnId:'t',prompt:'test'})) events.push(event);
@@ -514,14 +498,14 @@ it('normalizes a 400 RPC rejection without relaying its upstream detail', async 
   const {spawnFn} = createFakeSpawn((conn, msg) => {
     const send = (result: object) => conn.send({jsonrpc:'2.0', id:msg.id, result});
     if (msg.method === 'initialize') send(VALID_AGY_INIT);
-    if (msg.method === 'session/new') send({sessionId:'demo'});
+    if (msg.method === 'session/new') send({sessionId:'demo',modes:{currentModeId:'auto'}});
     if (msg.method === 'session/prompt') conn.send({jsonrpc:'2.0', id:msg.id,
       error:{code:400,message:'private upstream detail'}});
     if (msg.method === 'session/close') send({});
   });
   const adapter=new AgyAcpAdapter({spawnFn});
   await adapter.openSession({hostSessionId:'h', principal:makePrincipal(), cwd:'/tmp/proj-b',
-    requestedIsolationMode:'write-sandboxed',permissionMode:'ask',systemPrompt:'',mcpServers:[]});
+    permissionMode:'yolo',systemPrompt:'',mcpServers:[]});
   const events: AgoraEvent[] = [];
   try {
     for await (const event of adapter.startTurn('h',{turnId:'t',prompt:'test'})) events.push(event);

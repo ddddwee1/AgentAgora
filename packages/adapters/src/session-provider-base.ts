@@ -382,7 +382,6 @@ export abstract class StdioSessionProviderBase<
       engineKind: this.kind,
       engineVersion,
       cwd,
-      requestedIsolationMode: input.requestedIsolationMode,
       fileScope: input.principal.fileScope,
       sandboxRequested: extra.sandboxRequested ?? true,
       settingsProfileIsolated: extra.settingsProfileIsolated,

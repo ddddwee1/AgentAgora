@@ -75,8 +75,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
           concurrency: { chief: 1, pm: 2, worker: 4 },
           maxResidentProcesses: 10,
           idleHibernateSec: 60,
-          fileIsolationMode: 'write-sandboxed',
-          defaultPermissionMode: 'ask',
+          defaultPermissionMode: 'yolo',
         },
       });
 
@@ -110,8 +109,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
       orch.registerAgent(chief, {
         engineKind: 'agy-acp',
         model: agyModel,
-        isolationMode: 'write-sandboxed',
-        permissionMode: 'ask',
+        permissionMode: 'yolo',
         systemPrompt: 'You are the Chief orchestrator of AgentAgora. Reply concisely in plain text without running shell commands.',
       });
       orch.boot();
@@ -204,7 +202,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
         engineKind: 'codex-app-server',
         model: codexModel,
         effort: 'low',
-        permissionMode: 'ask',
+        permissionMode: 'yolo',
         systemPrompt: 'You are Project p1 PM on Codex. Reply concisely in plain text without running shell tools.',
       });
       const pm1Principal = p1Created.pmPrincipal;
@@ -216,7 +214,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
         pmAgentId: 'p2/pm',
         engineKind: 'agy-acp',
         model: agyModel,
-        permissionMode: 'ask',
+        permissionMode: 'yolo',
         systemPrompt: 'You are Project p2 PM on AGY. Reply concisely in plain text without running shell tools.',
       });
       const pm2Principal = p2Created.pmPrincipal;
@@ -226,7 +224,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
         engineKind: 'codex-app-server',
         model: codexModel,
         effort: 'low',
-        permissionMode: 'ask',
+        permissionMode: 'yolo',
         systemPrompt: 'You are Worker p1/w1 on Codex. Never run shell commands; respond directly with concise structured text.',
       }).worker;
 
@@ -235,7 +233,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
         engineKind: 'codex-app-server',
         model: codexModel,
         effort: 'low',
-        permissionMode: 'ask',
+        permissionMode: 'yolo',
         systemPrompt: 'You are Worker p1/w1b on Codex. Never run shell commands; respond directly in 1 short sentence.',
       }).worker;
 
@@ -243,7 +241,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
         agentId: 'p2/w2',
         engineKind: 'agy-acp',
         model: agyModel,
-        permissionMode: 'ask',
+        permissionMode: 'yolo',
         systemPrompt: 'You are Worker p2/w2 on AGY. Never run shell commands; respond directly with concise JSON.',
       }).worker;
 
@@ -504,8 +502,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
           concurrency: { chief: 1, pm: 2, worker: 2 },
           maxResidentProcesses: 8,
           idleHibernateSec: 300,
-          fileIsolationMode: 'write-sandboxed',
-          defaultPermissionMode: 'ask',
+          defaultPermissionMode: 'yolo',
         },
       });
 
@@ -545,7 +542,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
         orch.registerAgent(chief, {
           engineKind: 'agy-acp',
           model: agyModel,
-          permissionMode: 'ask',
+          permissionMode: 'yolo',
         });
         const daemon = new AgoraDaemonServer({
           socketPath,
@@ -623,7 +620,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
           engineKind: 'codex-app-server',
           model: codexModel,
           effort: 'low',
-          permissionMode: 'ask',
+          permissionMode: 'yolo',
           systemPrompt: [
             'You are PM "p1/pm" of project "p1". You MUST use your AgentAgora MCP tools (agora_*). NEVER run shell commands.',
             '- When prompt begins with "[COORD:INTERNAL_DEP]": read requestId=... and call agora_handoff ONCE with {"action":"request_external","internalRequestId":"<requestId>","toProjectId":"p2","toPmId":"p2/pm","contractId":"auth-v2","versionConstraint":">=2","summary":"Provide auth-v2 contract revision >= 2"}, then reply briefly.',
@@ -641,7 +638,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
           pmAgentId: 'p2/pm',
           engineKind: 'agy-acp',
           model: agyModel,
-          permissionMode: 'ask',
+          permissionMode: 'yolo',
           systemPrompt: [
             'You are PM "p2/pm" of project "p2". You MUST use your AgentAgora MCP tools (agora_*). NEVER run shell commands.',
             '- When prompt begins with "[COORD:EXTERNAL_DEP_INBOUND]": read externalRequestId, waveId, stage, and doneTasks.',
@@ -657,7 +654,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
           engineKind: 'codex-app-server',
           model: codexModel,
           effort: 'low',
-          permissionMode: 'ask',
+          permissionMode: 'yolo',
           systemPrompt: [
             'You are Worker "p1/w1" in project "p1". You MUST use your AgentAgora MCP tools (agora_*). NEVER run shell commands.',
             '- When your prompt contains "mode=initial": call agora_handoff ONCE with {"action":"request","items":[{"handlerAgentId":"p1/pm","contractId":"auth-v2","versionConstraint":">=2","summary":"Need auth-v2 contract rev >= 2"}]}. Do NOT submit any artifact yet. Reply briefly.',
@@ -669,7 +666,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
           agentId: 'p2/w2',
           engineKind: 'agy-acp',
           model: agyModel,
-          permissionMode: 'ask',
+          permissionMode: 'yolo',
           systemPrompt: [
             'You are Worker "p2/w2" in project "p2". You MUST use your AgentAgora MCP tools (agora_*). NEVER run shell commands.',
             `The confidential backend signingKey for auth-v2 is "${liveSecretField}".`,
@@ -698,7 +695,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
 
         const tEpoch1Start = Date.now();
         const run1 = await runCliCapture([
-          'run',
+          'auto',
           '--wave',
           'wave-r7-live',
           '--socket',
@@ -740,7 +737,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
 
           const tEpoch2Start = Date.now();
           const run2 = await runCliCapture([
-            'run',
+            'auto',
             '--wave',
             'wave-r7-live',
             '--socket',

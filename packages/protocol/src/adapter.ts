@@ -1,6 +1,5 @@
 import { nonempty, properties } from './shape.js';
 import { z } from 'zod';
-import { IsolationModeSchema } from './identity.js';
 
 export const ProductionEngineKindSchema = z.enum(['codex-app-server', 'agy-acp']);
 export type ProductionEngineKind = z.infer<typeof ProductionEngineKindSchema>;
@@ -37,7 +36,7 @@ export type McpServerSpec = z.infer<typeof McpServerSpecSchema>;
 export const EffectiveSessionCapabilitiesSchema = z.object({
   engineKind: EngineKindSchema,
   ...nonempty('engineVersion', 'platform'),
-  requestedIsolationMode: IsolationModeSchema,
+  requestedIsolationMode: z.literal('write-sandboxed'),
   verifiedWriteIsolation: z.enum(['configured', 'enforced', 'unknown', 'unavailable']),
   verifiedReadIsolation: z.enum(['enforced', 'advisory', 'unknown']),
   steer: z.boolean(),

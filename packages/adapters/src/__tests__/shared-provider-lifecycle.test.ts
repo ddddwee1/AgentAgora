@@ -66,8 +66,7 @@ function makeProviderHarnesses(): ProviderHarness[] {
           hostSessionId: 'shared-codex',
           principal: makePrincipal(),
           cwd: '/opt/agora-ws/proj-a',
-          requestedIsolationMode: 'write-sandboxed',
-          permissionMode: 'ask',
+          permissionMode: 'yolo',
           systemPrompt: 'sys',
           mcpServers: [],
         });
@@ -95,7 +94,7 @@ function makeProviderHarnesses(): ProviderHarness[] {
               },
             });
           } else if (msg.method === 'session/new') {
-            conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-shared' } });
+            conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-shared', modes:{currentModeId:'auto'} } });
           } else if (msg.method === 'session/prompt') {
             promptId = msg.id;
             release = () => {
@@ -120,8 +119,7 @@ function makeProviderHarnesses(): ProviderHarness[] {
           hostSessionId: 'shared-agy',
           principal: makePrincipal(),
           cwd: '/opt/agora-ws/proj-a',
-          requestedIsolationMode: 'write-sandboxed',
-          permissionMode: 'ask',
+          permissionMode: 'yolo',
           systemPrompt: 'sys',
           mcpServers: [],
         });
@@ -175,8 +173,7 @@ function makeProviderHarnesses(): ProviderHarness[] {
           hostSessionId: 'shared-mock',
           principal: makePrincipal(),
           cwd: '/opt/agora-ws/proj-a',
-          requestedIsolationMode: 'write-sandboxed',
-          permissionMode: 'ask',
+          permissionMode: 'yolo',
           systemPrompt: 'sys',
           mcpServers: [],
         });
@@ -250,8 +247,7 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'c-close',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -283,7 +279,7 @@ describe('Phase 1 review contract edge cases', () => {
           },
         });
       } else if (msg.method === 'session/new') {
-        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-close' } });
+        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-close', modes:{currentModeId:'auto'} } });
       } else if (msg.method === 'session/close') {
         conn.send({ jsonrpc: '2.0', id: msg.id, result: {} });
       }
@@ -301,8 +297,7 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'a-close',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -331,8 +326,7 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'c-to',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -364,7 +358,7 @@ describe('Phase 1 review contract edge cases', () => {
           },
         });
       } else if (msg.method === 'session/new') {
-        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-opt' } });
+        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-opt', modes:{currentModeId:'auto'} } });
       } else if (msg.method === 'session/prompt') {
         promptId = msg.id;
         conn.send({
@@ -393,8 +387,7 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'a-opt',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -442,9 +435,9 @@ describe('Phase 1 review contract edge cases', () => {
           },
         });
       } else if (msg.method === 'session/new') {
-        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-usage' } });
+        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-usage', modes:{currentModeId:'auto'} } });
       } else if (msg.method === 'session/resume') {
-        conn.send({ jsonrpc: '2.0', id: msg.id, result: {} });
+        conn.send({ jsonrpc: '2.0', id: msg.id, result: {modes:{currentModeId:'auto'}} });
       } else if (msg.method === 'session/prompt') {
         callCount++;
         const used = callCount * 1000;
@@ -472,8 +465,7 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'u-fresh',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -497,8 +489,7 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'u-resumed',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
       resumeNativeSessionId: fresh.nativeSessionId,
@@ -519,7 +510,7 @@ describe('Phase 1 review contract edge cases', () => {
     const cwd = '/opt/proj-a';
     const input = {
       engineKind, platform: 'darwin', engineVersion: 'unknown', cwd, fileScope: makePrincipal(cwd).fileScope,
-      requestedIsolationMode: 'write-sandboxed', sandboxRequested: true, settingsProfileIsolated: true,
+      sandboxRequested: true, settingsProfileIsolated: true,
       steer: true, interactiveApproval: true,
     } as const;
     for (const engineVersion of ['0.1.0', '1.5.9999', '12.0.0-preview.3', 'nightly', 'unknown']) {
@@ -531,7 +522,6 @@ describe('Phase 1 review contract edge cases', () => {
     expect(() => evaluateIsolationCapabilities({ ...input, platform: 'linux' })).toThrow(IsolationRequirementError);
     expect(() => evaluateIsolationCapabilities({ ...input, sandboxRequested: false })).toThrow(IsolationRequirementError);
     expect(() => evaluateIsolationCapabilities({ ...input, verifiedWriteIsolation: 'unknown' })).toThrow(IsolationRequirementError);
-    expect(() => evaluateIsolationCapabilities({ ...input, requestedIsolationMode: 'strict' })).toThrow(IsolationRequirementError);
     if (engineKind === 'agy-acp') {
       expect(() => evaluateIsolationCapabilities({ ...input, settingsProfileIsolated: false })).toThrow(IsolationRequirementError);
     } else {
@@ -627,8 +617,7 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'c-usage',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
       resumeNativeSessionId: 'th-usage',
@@ -690,8 +679,7 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'mock-life',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -708,8 +696,7 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'mock-life',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -742,8 +729,7 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'stuck-host',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      requestedIsolationMode: 'write-sandboxed' as const,
-      permissionMode: 'ask' as const,
+      permissionMode: 'yolo' as const,
       systemPrompt: 'sys',
       mcpServers: [],
     };

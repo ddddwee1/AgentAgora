@@ -44,24 +44,11 @@ describe('ScriptedMockAdapter', () => {
       },
     });
 
-    await expect(
-      adapter.openSession({
-        hostSessionId: 'strict-mock',
-        principal,
-        cwd: '/tmp/p1',
-        requestedIsolationMode: 'strict',
-        permissionMode: 'ask',
-        systemPrompt: 'sys',
-        mcpServers: [],
-      }),
-    ).rejects.toThrow(IsolationRequirementError);
-
     const opened = await adapter.openSession({
       hostSessionId: 'm1',
       principal,
       cwd: '/tmp/p1',
-      requestedIsolationMode: 'write-sandboxed',
-      permissionMode: 'ask',
+      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { ProductionEngineKindSchema } from './adapter.js';
-import { IsolationModeSchema, PermissionModeSchema } from './identity.js';
+import { PermissionModeSchema } from './identity.js';
 
 export const ConcurrencyConfigSchema = z.object({
   chief: z.number().int().positive().default(1),
@@ -55,24 +55,7 @@ export const InheritedWorkerTemplateSchema = z.object({}).strict();
 export const ProjectWorkerConfigSchema = z.union([AgentTemplateConfigSchema, InheritedWorkerTemplateSchema]);
 export type ProjectWorkerConfig = z.infer<typeof ProjectWorkerConfigSchema>;
 
-export const WorkspaceTrustSchema = z.enum(['strict', 'trusted', 'autonomous']);
-export type WorkspaceTrust = z.infer<typeof WorkspaceTrustSchema>;
-export const ReviewModeSchema = z.enum(['auto', 'required']);
-export type ReviewMode = z.infer<typeof ReviewModeSchema>;
-
-export const CollaborationSchema = z.discriminatedUnion('mode', [
-  z.object({ mode: z.literal('direct') }).strict(),
-  z.object({
-    mode: z.enum(['peer', 'cross-review']),
-    author: z.string().min(1),
-    reviewer: z.string().min(1),
-    rotateRoles: z.boolean().default(true),
-  }).strict(),
-]);
-
 export const ProjectConfigSchema = z.object({
-  review: ReviewModeSchema.optional(),
-  collaboration: CollaborationSchema.optional(),
   rootDir: z.string().min(1).optional(),
   focusPaths: z.array(z.string().trim().min(1).max(512).refine(path =>
     !/[\x00-\x1f\\]|^[A-Za-z]:/.test(path) &&
@@ -82,7 +65,7 @@ export const ProjectConfigSchema = z.object({
   pm: AgentTemplateConfigSchema.nullable().optional(),
   worker: AgentTemplateConfigSchema.optional(),
   workers: z.record(z.string(), ProjectWorkerConfigSchema).optional(),
-});
+}).strict();
 export type ProjectConfig = z.infer<typeof ProjectConfigSchema>;
 
 // A team change cannot change approval policy, filesystem isolation, or global storage.
@@ -107,7 +90,6 @@ export const AgoraConfigInputSchema = z.object({
       maxPendingWaitGroups: z.number().int().positive().default(64),
       idleHibernateSec: z.number().int().positive().default(300),
       defaultPermissionMode: PermissionModeSchema.default('yolo'),
-      fileIsolationMode: IsolationModeSchema.default('write-sandboxed'),
     }).strict()
     .default({}),
   engines: EnginesSchema.default({}),

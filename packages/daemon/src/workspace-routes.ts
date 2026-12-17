@@ -2,7 +2,7 @@ import type {
   ActorKey, DaemonRpcRequest, ApprovalDecision, PersistentWorkspaceEvent, TransientStreamDelta,
 } from '@agora/protocol';
 import {
-  ReviewModeSchema, WorkspaceTrustSchema, InboxReconcileParamsSchema, ModelChoiceSchema, ProductionEngineKindSchema, ReconcileExecuteParamsSchema,
+  InboxReconcileParamsSchema, ModelChoiceSchema, ProductionEngineKindSchema, ReconcileExecuteParamsSchema,
   WorktreeReconcileParamsSchema,
 } from '@agora/protocol';
 import { randomUUID } from 'node:crypto';
@@ -27,24 +27,13 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
     return caller;
   };
   switch (method) {
-    case 'workspace.trust': {
-      if (p.level !== undefined) {
-        const level = WorkspaceTrustSchema.parse(p.level);
-        if (ws.config.runtime.fileIsolationMode === 'strict' && level !== 'strict')
-          throw new Error('当前工作区要求严格隔离');
-        const members = store.listPrincipals();
-        if (members.some(m => ws.isAgentBusy(m.agentId)) || store.listDirectoryLocks().length)
-          throw new Error('请在工作区空闲后切换信任设置');
-        store.transaction(() => {
-          store.setSetting('local.trust', level);
-          const scripts = level === 'autonomous' || (level === 'trusted' && p.checks === true)
-            ? allowedChecks(store.getSetting<string>('root')!) : undefined;
-          store.setSetting('local.checks', scripts);
-          for (const m of members) store.clearSessionCheckpoint(workspaceId + ':' + m.agentId);
-          store.appendEvent('workspace.trust_changed', { level });
-        });
+    case 'workspace.checks': {
+      if (p.refresh === true) {
+        if (store.listPrincipals().some(m => ws.isAgentBusy(m.agentId)) || store.listDirectoryLocks().length)
+          throw new Error('请在工作区空闲后刷新检查脚本');
+        store.setSetting('local.checks', allowedChecks(store.getSetting<string>('root')!));
       }
-      return { workspaceId, level: store.getSetting('local.trust') ?? 'strict', checks: Object.keys(store.getSetting('local.checks') ?? {}) };
+      return { workspaceId, checks: Object.keys(store.getSetting('local.checks') ?? {}) };
     }
     case 'remote.receipt': return store.remoteReceipt(actorKey, p);
     case 'workspace.consult': return (async () => {
@@ -77,15 +66,21 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         } });
       return userWorkspace.run(result.waveId).then(summary => ({ ...summary as object, reviewer: result.reviewer }));
     })();
-    case 'workspace.submit': {
+    case 'workspace.setup':
       ws.models.refresh();
       return userWorkspace.submit(actorKey, commandId, {
-        text: String(p.text ?? ''), mode: p.mode === 'chat' || p.mode === 'auto' || p.mode === 'setup' ? p.mode : 'run',
-        worktree: p.worktree === true, readOnly: p.readOnly === true, dryRun: p.dryRun === true, applyPreview: p.applyPreview === true,
+        setup: true, text: String(p.text ?? ''), dryRun: p.dryRun === true, applyPreview: p.applyPreview === true,
+      });
+    case 'workspace.submit': {
+      if (p.mode !== undefined || p.review !== undefined) throw new Error('消息自动处理，无需指定模式或验收策略');
+      ws.models.refresh();
+      return userWorkspace.submit(actorKey, commandId, {
+        text: String(p.text ?? ''),
+        worktree: p.worktree === true, readOnly: p.readOnly === true,
         projectId: typeof p.projectId === 'string' ? p.projectId : undefined,
         requestedWorkerIds: p.requestedWorkerIds as string[] | undefined,
         worker: typeof p.worker === 'string' ? p.worker : undefined,
-        chief: p.chief === true, review: ReviewModeSchema.optional().parse(p.review),
+        chief: p.chief === true,
       });
     }
     case 'workspace.message':
@@ -344,8 +339,6 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       return ws.worktreeManager.reconcileWorktreeOperation(caller, commandId, parsed);
     }
 
-    case 'preset.run':
-      return ws.presetService.fromRequest(operator(), commandId, p);
 
     case 'mcp.tools_list':
     case 'mcp.tools_call': {

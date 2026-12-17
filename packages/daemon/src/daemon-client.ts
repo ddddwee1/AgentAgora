@@ -389,13 +389,6 @@ export class AgoraDaemonClient {
     return this.command('inbox.reconcile', params);
   }
 
-  runPreset(params: Record<string, unknown>): Promise<unknown> {
-    return this.request('preset.run', {
-      ...params,
-      commandId: typeof params.commandId === 'string' ? params.commandId : `cmd-${randomUUID()}`,
-    });
-  }
-
   private handleLine(line: string): void {
     const trimmed = line.trim();
     if (!trimmed) return;

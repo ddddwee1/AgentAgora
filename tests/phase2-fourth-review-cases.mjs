@@ -189,11 +189,11 @@ test('67 同一连接被下一轮使用时，核对旧尝试不能终止另一 W
     a.task(id, 'w', { waveId, targetDir });
   }
   const call = roleTools(a);
-  const first = await cli(socket, 'run', '--wave', 'wave');
+  const first = await cli(socket, 'auto', '--wave', 'wave');
   assert.equal(first.code, 2);
   const [old] = a.store.listExecutionIntents({ taskId: 'x' });
   assert.equal(old.stopEvidence, 'unknown');
-  const other = cli(socket, 'run', '--wave', 'other');
+  const other = cli(socket, 'auto', '--wave', 'other');
   const ctx = await Promise.race([active.promise, other.then(() => null), delay(700, null, { ref: false })]);
   const close = a.mock.closeSession.bind(a.mock);
   a.mock.closeSession = async sid => { closing.resolve(); await close(sid); };
@@ -216,7 +216,7 @@ test('68 取消含待核对尝试的 Wave 后，核对操作不能产生永远�
   const a = env.app({ onTurn: async ctx => emitUnknown(ctx) });
   const socket = await env.serve(a.orch);
   a.task();
-  const r = await cli(socket, 'run', '--wave', 'wave');
+  const r = await cli(socket, 'auto', '--wave', 'wave');
   assert.equal(r.code, 2);
   const [intent] = a.store.listExecutionIntents();
   await rpc(socket, 'wave.cancel', { waveId: 'wave', commandId: 'user-cancel' });
@@ -227,7 +227,7 @@ test('68 取消含待核对尝试的 Wave 后，核对操作不能产生永远�
     assert.equal(a.store.getExecutionIntent(intent.intentId).status, 'needs_reconciliation');
     return;
   }
-  const after = await cli(socket, 'run', '--wave', 'wave');
+  const after = await cli(socket, 'auto', '--wave', 'wave');
   assert.equal(after.code, 130, JSON.stringify({
     cancelled: a.store.getWave('wave').cancelledByUser, task: a.store.getTask('t').status,
     status: after.result.status, reason: after.result.reason, attempts: a.store.listAttempts().length,
@@ -254,7 +254,7 @@ for (const [id, pause, expires] of [['69', false, false], ['70', true, false], [
     const call = roleTools(a);
     a.task();
     const socket = await env.serve(a.orch);
-    const first = await cli(socket, 'run', '--wave', 'wave');
+    const first = await cli(socket, 'auto', '--wave', 'wave');
     assert.equal(first.code, 2);
     const [input] = first.result.pendingHumanInputs;
     assert.ok(input);
@@ -266,7 +266,7 @@ for (const [id, pause, expires] of [['69', false, false], ['70', true, false], [
       await answer(socket, input, region);
     }
     if (pause) await rpc(socket, 'task.unpause', { taskId: 't', commandId: 'resume' });
-    const result = await cli(socket, 'run', '--wave', 'wave');
+    const result = await cli(socket, 'auto', '--wave', 'wave');
     const info = {
       state: a.store.getUserInput(input).status, task: a.store.getTask('t').status, runs,
       code: result.code, pending: result.result.pendingHumanInputs,
@@ -309,7 +309,7 @@ test('72 原轮已确认的第一项回答不得因第二项投递失效而重�
   };
   const socket = await env.serve(a.orch);
   a.task();
-  const run = cli(socket, 'run', '--wave', 'wave');
+  const run = cli(socket, 'auto', '--wave', 'wave');
   await first.promise;
   await flush();
   const [one] = a.store.listUserInputs();
@@ -366,7 +366,7 @@ for (const [id, explicit] of [['75', true], ['76', false]]) {
         ...(explicit ? { targetDir: a.w.fileScope.writableRoots[0] } : {}),
       });
     }
-    const r = await cli(await env.serve(a.orch), 'run', '--wave', 'wave');
+    const r = await cli(await env.serve(a.orch), 'auto', '--wave', 'wave');
     const result = {
       status: r.result?.status, trace, dispatchCalls, attempts: a.store.listAttempts().length,
       tasks: a.store.listTasks().map(t => t.status),
@@ -455,8 +455,8 @@ for (const [id, failOnce] of [['78', false], ['79', true]]) {
       return open(...args);
     };
     const socket = await env.serve(a.orch);
-    const r1 = await cli(socket, 'run', '--wave', 'wave');
-    const r2 = r1.code === 0 ? r1 : await cli(socket, 'run', '--wave', 'wave');
+    const r1 = await cli(socket, 'auto', '--wave', 'wave');
+    const r2 = r1.code === 0 ? r1 : await cli(socket, 'auto', '--wave', 'wave');
     const evidence = {
       openFailures, starts: pmPrompts.length, answers: pmPrompts.filter(p => p.includes(region)).length,
       bound: a.store.getUserInput(inputId).deliveredAttemptId, task: a.store.getTask('t').status, exit: r2.code,
@@ -483,7 +483,7 @@ test('80 关闭空闲会话失败时，公开运行入口应报告错误且不�
     return close(id);
   };
   try {
-    const run = await cli(socket, 'run', '--wave', 'wave');
+    const run = await cli(socket, 'auto', '--wave', 'wave');
     const attempts = a.store.listAttempts('next').length;
     const info = { closeRequests, attempts, exit: run.code, reason: run.result?.reason };
     assert.equal(attempts, 0);
@@ -524,7 +524,7 @@ for (const [id, earlyCandidate] of [['81', false], ['82', true]]) {
     const call = roleTools(a);
     a.task();
     const socket = await env.serve(a.orch);
-    const r = await cli(socket, 'run', '--wave', 'wave');
+    const r = await cli(socket, 'auto', '--wave', 'wave');
     const groups = a.store.listWaitGroups().map(g => g.status);
     if (!earlyCandidate) assert.equal(r.code, 0);
     const unresolved = groups.includes('collecting') || !trace.includes('resume');

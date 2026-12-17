@@ -50,7 +50,6 @@ export interface TuiViewState {
   readonly models?: WorkspaceSnapshot['models'];
   readonly tasks?: WorkspaceSnapshot['tasks'];
   readonly usage?: WorkspaceSnapshot['usage'];
-  readonly trust?: WorkspaceSnapshot['trust'];
   readonly activity?: Record<string, { phase: string; at: number; since: number }>;
   readonly workspaceId: string;
   readonly daemonEpoch: number;
@@ -98,7 +97,7 @@ export class TuiStreamStore {
   private readonly maxCharsPerLine: number;
   private readonly flushIntervalMs: number;
 
-  private snapshot: Pick<WorkspaceSnapshot, 'workspaceId' | 'daemonEpoch' | 'profiles' | 'models' | 'tasks' | 'activeReorg' | 'usage' | 'trust'>;
+  private snapshot: Pick<WorkspaceSnapshot, 'workspaceId' | 'daemonEpoch' | 'profiles' | 'models' | 'tasks' | 'activeReorg' | 'usage'>;
   private lastSeq: number;
   private scheduler: PoolStatusSnapshot;
   private principals: WorkspaceSnapshot['principals'] = [];
@@ -193,7 +192,7 @@ export class TuiStreamStore {
 
   private syncSnapshot(snapshot: WorkspaceSnapshot, merge: boolean) {
     const { workspaceId, daemonEpoch, profiles, models, tasks, activeReorg } = snapshot;
-    this.snapshot = { workspaceId, daemonEpoch, profiles, models, tasks, activeReorg, usage: snapshot.usage, trust: snapshot.trust };
+    this.snapshot = { workspaceId, daemonEpoch, profiles, models, tasks, activeReorg, usage: snapshot.usage };
     this.lastSeq = Math.max(this.lastSeq, snapshot.snapshotSeq);
     this.scheduler = snapshot.scheduler;
     this.principals = snapshot.principals ?? (merge ? this.principals : []);
@@ -587,7 +586,7 @@ export class TuiStreamStore {
 
     const { workspaceId, daemonEpoch, profiles, models, tasks, activeReorg } = this.snapshot;
     this.cachedViewState = {
-      usage: this.snapshot.usage, trust: this.snapshot.trust, activity: Object.fromEntries(this.activity),
+      usage: this.snapshot.usage, activity: Object.fromEntries(this.activity),
       workspaceId, daemonEpoch, profiles, models, tasks, activeReorg, lastSeq: this.lastSeq, scheduler: this.scheduler,
       orgNodes: this.orgNodes,
       retired: this.principals.filter(p => !p.active && p.role === 'worker').map(p => p.agentId),

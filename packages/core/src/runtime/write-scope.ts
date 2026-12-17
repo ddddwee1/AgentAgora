@@ -1,13 +1,8 @@
-import { realpathSync, statSync } from 'node:fs';
-import { join, relative, sep, isAbsolute } from 'node:path';
-import { WorkspaceTrustSchema, type AgentPrincipal } from '@agora/protocol';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { dirname, join, relative, sep, isAbsolute } from 'node:path';
+import type { AgentPrincipal } from '@agora/protocol';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { invalid } from '../support.js';
-import { probeGit } from '../worktree/git.js';
-
-export function trustLevel(store: WorkspaceStateStore) {
-  return WorkspaceTrustSchema.parse(store.getSetting('local.trust') ?? 'strict');
-}
 
 function within(root: string, dir: string) {
   const r = relative(root, dir);
@@ -27,11 +22,13 @@ export function writeRoot(store: WorkspaceStateStore, principal: AgentPrincipal,
   const base = principal.fileScope.writableRoots[0];
   if (!base || task.targetDir || principal.role === 'chief') return task.targetDir ?? base ?? null;
   const root = store.getSetting<string>('root');
-  const trust = trustLevel(store);
-  if (!root || base === root || trust === 'strict' || !within(root, base) ||
+  if (!root || base === root || !within(root, base) ||
       store.getProject(task.projectId)?.rootDir !== base || store.getSetting('autoTree:' + task.taskId)) return base;
-  if (trust === 'autonomous' || probeGit(base, ['rev-parse', '--show-toplevel']) === root) return root;
-  return base;
+  // A nested checkout owns its own Git index. Keep commits and locks in that repository.
+  for (let dir = base; dir !== root && dirname(dir) !== dir; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.git'))) return dir;
+  }
+  return root;
 }
 
 export function canWriteTask(store: WorkspaceStateStore, task: StoredTask, agent: AgentPrincipal, dir: string) {

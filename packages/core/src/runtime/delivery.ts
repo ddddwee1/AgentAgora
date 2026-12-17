@@ -1,20 +1,17 @@
 import { createHash } from 'node:crypto';
-import type { Artifact, ReviewMode } from '@agora/protocol';
+import type { Artifact } from '@agora/protocol';
 import { clippedReply, type StoredTask, type WorkspaceStateStore } from '../store/state-store.js';
 import { getMergeReacceptanceObligations } from '../worktree/reacceptance.js';
 import { gitRead, observeCheckout } from '../worktree/git.js';
 import type { ParallelWorktrees } from '../worktree/parallel-worktrees.js';
 import type { ActiveTaskExecution } from './sessions.js';
 
-// Low-level tasks and collaboration presets keep their explicit acceptance contract.
-// Only user/workspace tasks carrying a delivery policy can finish on a normal reply.
-export function deliveryMode(store: WorkspaceStateStore, task: StoredTask): ReviewMode | 'fixed' {
-  const mode = task.delivery;
-  if (!mode || store.getSetting('formalReview:' + task.taskId)) return 'fixed';
-  if (store.getSetting('autoTree:' + task.taskId)) return mode === 'auto' ? mode : 'fixed';
-  if (getMergeReacceptanceObligations(store, task.taskId).length ||
-      store.listWorktreeRecords({taskId: task.taskId}).some(w => w.status !== 'removed')) return 'fixed';
-  return mode;
+// Manual Git operations still bind proof to the precise version being integrated.
+export function deliveryMode(store: WorkspaceStateStore, task: StoredTask) {
+  if (!task.delivery) return 'fixed';
+  if (store.getSetting('autoTree:' + task.taskId)) return 'auto';
+  return getMergeReacceptanceObligations(store,task.taskId).length ||
+    store.listWorktreeRecords({taskId:task.taskId}).some(w=>w.status!=='removed') ? 'fixed' : 'auto';
 }
 
 export function usableResult(artifact: Artifact) {
@@ -70,7 +67,7 @@ export function collectDelivery(store: WorkspaceStateStore, task: StoredTask, ex
   if (task.acceptor === task.assignee && (candidate.checksPassed === false || candidate.kind === 'contract')) {
     return 'failed';
   }
-  if (candidate.verdict !== 'pending' || mode === 'required' || candidate.checksPassed === false ||
+  if (candidate.verdict !== 'pending' || candidate.checksPassed === false ||
       candidate.kind === 'contract' || all.some(a => a.verdict === 'rejected')) return;
   store.markArtifactDelivered(candidate.artifactId);
   store.updateTask(task.taskId, { status: 'succeeded' });

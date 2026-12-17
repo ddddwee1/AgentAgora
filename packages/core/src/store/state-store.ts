@@ -58,14 +58,13 @@ export class WorkspaceStateStore extends SqlStore {
       }
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
         WHERE workspace_id = ? AND (key GLOB 'autoTree:*' OR key GLOB 'reviewHold:*' OR key GLOB 'usage:*'
-          OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'startupError:*' OR key GLOB 'checkResult:*' OR key = 'local.trust')`).all(this.workspaceId)
+          OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'startupError:*' OR key GLOB 'checkResult:*')`).all(this.workspaceId)
         .map(row => [String(row.key), JSON.parse(String(row.value)) as unknown]));
       return {
         workspaceId: this.workspaceId,
         daemonEpoch: this.daemonEpoch,
         snapshotSeq,
         usage: meta.get('usage:workspace') as WorkspaceSnapshot['usage'],
-        trust: (meta.get('local.trust') ?? 'strict') as WorkspaceSnapshot['trust'],
         capturedAt: this.clock.now(),
         scheduler,
         waves: view ? [] : this.listWaves().map(({ activeIntervalStartedAt: _a, cancelledByUser: _c, ...w }) => w),

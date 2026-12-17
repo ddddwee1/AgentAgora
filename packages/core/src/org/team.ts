@@ -24,7 +24,6 @@ export { readConfig, replaceConfig } from './config-file.js';
 import type { AgentRuntimeBinding, MemberRuntime, ModelInput } from './runtime.js';
 import type { MemberModels } from './models.js';
 import type { ProjectChangedOptions, TopologyManager } from './topology-manager.js';
-import type { CollaborationPresetService } from '../presets/collaboration-presets.js';
 import type { AgoraEvent } from '@agora/protocol';
 
 export interface PromoteWorkerOptions {
@@ -38,7 +37,6 @@ interface TeamRuntime extends MemberRuntime {
   readonly workspaceId: string;
   readonly models: Pick<MemberModels, 'holds' | 'list' | 'assertConfigurable' | 'applyTemplate'>;
   readonly topologyManager: Pick<TopologyManager, 'createProject' | 'createWorker'>;
-  readonly presetService: Pick<CollaborationPresetService, 'launch'>;
   resolveMemberModel(principal: AgentPrincipal, input?: ModelInput): AgentRuntimeBinding;
   registerAgent(principal: AgentPrincipal, binding: AgentRuntimeBinding): void;
   closeStaleModelSession(agentId: string): void;
@@ -83,16 +81,6 @@ function localId(project: string, worker: string) {
   return validName(worker.startsWith(project + '/') ? worker.slice(project.length + 1) : worker, 'Worker ID');
 }
 
-export function validateReviewPair(projectId: string, spec: ProjectConfig) {
-  const policy = spec.collaboration;
-  if (!policy || policy.mode === 'direct') return;
-  const author = localId(projectId, policy.author);
-  const reviewer = localId(projectId, policy.reviewer);
-  const names = new Set(Object.keys(spec.workers ?? {}).map(w => localId(projectId, w)));
-  if (author === reviewer || !names.has(author) || !names.has(reviewer))
-    invalid('INVALID_REVIEW_PAIR', projectId + ' 交叉审核需要两位不同的本项目 Worker');
-}
-
 const ignored = new Set(['node_modules', 'dist', 'build', 'vendor', 'coverage', 'target', 'tmp', '__pycache__']);
 function directories(root: string): string[] {
   const paths: string[] = [];
@@ -133,8 +121,7 @@ export const teamInstructions = [
   '根据 repositories 识别 Git 边界、pnpm 工作区、依赖和构建入口。默认每个独立仓库使用自己的 rootDir。单仓多模块共用该仓库 rootDir，用 focusPaths 列出相对仓库的职责目录或文件，例如 {rootDir: ".", focusPaths: ["packages/core"]}。不要按包缩小构建范围，除非用户明确要求隔离。职责范围用于分工，不限制同库配套修改。不要为 dist 或公共文件单设 PM。',
   'pm、worker（新成员默认配置）、workers 中每位成员都使用 {adapter, model?, effort?, fallbacks?}。GPT 对应 codex-app-server，Gemini 对应 agy-acp。用户没有指定具体型号时省略 model 和 effort。不要捏造型号，不可静默替换用户指定的引擎。',
   'workers 默认增量合并。显式删除用 removeWorkers 列出短名，完整替换用 replaceWorkers=true。把临时成员列入 workers 即可转为常驻。复杂重组请用户从工作区发起。',
-  '简单项目可以没有 Worker。设置 pm: null 可让 Chief 直接调度本项目 Worker，省略 pm 则使用默认 PM。明确要求 Worker 时按指定人数配置。默认直接交付，独立验收用 review: required。双模型开发互审优先配置 collaboration.mode=peer，只在要求独立审核报告时用 cross-review。配置两位 Worker，author 和 reviewer 用项目内短名称，rotateRoles 控制下一项任务是否互换。不要臆造一个多余的 main 项目。',
-  '交叉审核示例（JSON 也是有效 YAML）：{"projects":{"web":{"rootDir":"frontend","name":"前端","pm":{"adapter":"agy-acp"},"workers":{"gpt":{"adapter":"codex-app-server"},"gemini":{"adapter":"agy-acp"}},"collaboration":{"mode":"peer","author":"gpt","reviewer":"gemini","rotateRoles":true}}}}',
+  '简单项目可以没有 Worker。设置 pm: null 可让 Chief 直接调度本项目 Worker，省略 pm 则使用默认 PM。明确要求 Worker 时按指定人数配置。按任务直接分工，完成后自动交付。用户指定互审时按要求找同伴评审。不要增加固定评审流程或多余的项目。',
 ].join('\n');
 
 export class TeamConfiguration {
@@ -151,7 +138,7 @@ export class TeamConfiguration {
 
   routing() {
     return this.org.store.listProjects().map(p => ({
-      ...p, focusPaths: this.org.config.projects[p.projectId]?.focusPaths ?? [], collaboration: this.org.config.projects[p.projectId]?.collaboration,
+      ...p, focusPaths: this.org.config.projects[p.projectId]?.focusPaths ?? [],
     }));
   }
 
@@ -166,7 +153,7 @@ export class TeamConfiguration {
       root, file, directories: dirs, manifests, repositories: repositories(root, dirs),
       engines: (['codex-app-server', 'agy-acp'] as const).filter(kind => this.org.hasProvider(kind)),
       projects: store.listProjects().map(p => ({ id: p.projectId, name: p.name, status: p.status,
-        rootDir: relative(root, p.rootDir) || '.', focusPaths: this.org.config.projects[p.projectId]?.focusPaths, collaboration: this.org.config.projects[p.projectId]?.collaboration })),
+        rootDir: relative(root, p.rootDir) || '.', focusPaths: this.org.config.projects[p.projectId]?.focusPaths })),
       members, implicitMain: store.getSetting<boolean>('implicitMain') ?? false,
     };
   }
@@ -257,7 +244,6 @@ export class TeamConfiguration {
           spec.workers![local] = defaultAdapter ? parseTemplate(defaultAdapter) : {};
         }
       }
-      validateReviewPair(id, spec);
       next.projects[id] = rows[id] = spec;
     }
     doc.set('projects', rows);
@@ -329,22 +315,6 @@ export class TeamConfiguration {
       store.appendEvent('org.worker_promoted', { agentId, persistRuntimeModel: pinRuntime });
       return store.getPrincipal(agentId);
     });
-  }
-
-  launchReview(caller: AgentPrincipal, commandId: string, projectId: string, waveId: string,
-    goal: string, acceptanceCriteria: string, targetDir?: string) {
-    const rule = this.org.config.projects[projectId]?.collaboration;
-    if (!rule || rule.mode === 'direct') return;
-    const key = 'review.next:' + projectId;
-    const swap = rule.rotateRoles && this.org.store.getSetting<boolean>(key);
-    const worker = (id: string) => projectId + '/' + localId(projectId, id);
-    const result = this.org.presetService.launch(caller, commandId + ':cross-review', {
-      kind: rule.mode === 'peer' ? 'peer' : 'review', projectId, waveId, goal, acceptanceCriteria, targetDir,
-      authorWorkerId: worker(swap ? rule.reviewer : rule.author),
-      reviewerWorkerId: worker(swap ? rule.author : rule.reviewer),
-    });
-    if (!result.replayed && rule.rotateRoles) this.org.store.setSetting(key, !swap);
-    return result;
   }
 
   configure(caller: AgentPrincipal, commandId: string, proposed: string, preview: boolean, expected?: string) {
@@ -456,11 +426,10 @@ export class TeamConfiguration {
       if (input.worker && !org.hasProvider(input.worker.adapter)) throw new Error('不可用的引擎 ' + input.worker.adapter);
       const spec: ProjectConfig = { ...previous, ...input, name: input.name ?? live?.name ?? id,
         rootDir: relative(dirname(file), target) || '.', workers };
-      validateReviewPair(id, spec);
       validateFocus(target, spec);
       next.projects[id] = spec;
       const base = ['projects', id];
-      for (const field of ['name', 'rootDir', 'focusPaths', 'pm', 'worker', 'review', 'collaboration'] as const) {
+      for (const field of ['name', 'rootDir', 'focusPaths', 'pm', 'worker'] as const) {
         if (input[field] !== undefined || saved?.[field] === undefined) set([...base, field], spec[field]);
       }
       if (removed.size) { set([...base, 'workers'], workers); continue; }
@@ -528,10 +497,6 @@ export class TeamConfiguration {
               store.appendEvent('org.worker_promoted', { agentId });
             }
             if (!priorWorker) org.topologyManager.createWorker(pm, 'setup:' + randomUUID(), { agentId, projectId: id });
-          }
-          const prior = existingProjectIds.has(id) ? ProjectConfigSchema.safeParse(existing[id]).data : undefined;
-          if (!isDeepStrictEqual(spec.collaboration, prior?.collaboration)) {
-            store.setSetting('review.next:' + id, undefined);
           }
         }
         for (const [agent, template] of templates) org.models.applyTemplate(agent, template);

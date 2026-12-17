@@ -41,7 +41,7 @@ export const MemberModelSchema = z.object({
 });
 export type MemberModel = z.infer<typeof MemberModelSchema>;
 
-/** Headless CLI `agora run` exit code contract (Rev 2.3 §8.1). */
+/** Headless CLI `agora auto` exit code contract (Rev 2.3 §8.1). */
 export const HEADLESS_EXIT_CODES = {
   SUCCEEDED: 0,
   FAILED: 1,
@@ -105,7 +105,6 @@ export const WorkspaceSnapshotSchema = z.object({
   waves: z.array(WaveSchema),
   tasks: z.array(TaskSchema),
   usage: WorkProgressSchema.optional(),
-  trust: z.enum(['strict', 'trusted', 'autonomous']).optional(),
   waitGroups: z.array(WaitGroupSchema),
   dependencies: z.array(DependencySchema),
   externalDependencies: z.array(ExternalDependencyRecordSchema),
@@ -221,18 +220,12 @@ export const RemoteReceiptSchema = z.object({
   outcome: z.object({ ok: z.boolean(), message: z.string().max(2000) }).optional(),
 });
 
-export const CompareQuorumSchema = z.object({
-  quorumMode: z.enum(['all', 'any', 'count']).optional(),
-  quorumThreshold: z.number().int().positive().optional(),
-}).refine(p => (p.quorumMode === 'count') === (p.quorumThreshold !== undefined),
-  'Use a positive quorumThreshold with count only');
-
 export const DaemonRpcRequestSchema = z
   .object({
     id: z.union([z.string().min(1), z.number().int()]),
     method: z.enum([
       ...methods('daemon', 'ping', 'stop', 'upgrade'),
-      ...methods('workspace', 'open', 'consult', 'submit', 'message'),
+      ...methods('workspace', 'open', 'consult', 'setup', 'submit', 'message'),
       ...methods('model', 'list', 'catalog', 'default', 'set'),
       ...methods('delivery', 'changes', 'commit'),
       ...methods('workspace', 'status', 'snapshot', 'events_page', 'attach'),
@@ -246,9 +239,8 @@ export const DaemonRpcRequestSchema = z
       'runtime.hibernate_idle',
       'workspace.library',
       ...methods('worktree', 'create', 'list', 'merge', 'cleanup', 'operations', 'reconcile'),
-      'preset.run',
       'remote.receipt',
-      'workspace.trust',
+      'workspace.checks',
       ...methods('mcp', 'tools_list', 'tools_call'),
     ]),
     params: z.record(z.string(), z.unknown()).default({}),

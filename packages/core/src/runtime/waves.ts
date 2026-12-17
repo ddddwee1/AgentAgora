@@ -46,7 +46,6 @@ export interface WaveHost {
   sweepTimeouts(): Promise<unknown>;
   subscribe(sub: {onPersistentEvent(event: import('@agora/protocol').PersistentWorkspaceEvent): void}): () => void;
   dispatchCoordinationTurn(agentId: string, input: {
-    peerArtifactId?: string;
     reviewArtifactIds?: readonly string[];
     waveId?: string;
     prompt: string;
@@ -321,7 +320,7 @@ export class WaveDriver {
         if (processedCoordFingerprints.has(job.fingerprint)) continue;
         if (activeCoordAgents.has(job.agentId)) continue;
         const principal = store.getPrincipal(job.agentId);
-        if (!principal?.active || (principal.role === 'worker' && !job.peerArtifactId)) continue;
+        if (!principal?.active || principal.role === 'worker') continue;
         if (principal.projectId && this.context.isProjectPausedOrArchived(principal.projectId)) continue;
         const binding = this.context.agentBindings.get(job.agentId);
         if (!binding) {
@@ -339,7 +338,7 @@ export class WaveDriver {
           );
           break;
         }
-        const readiness = this.readiness(principal, undefined, job.peerArtifactId ? wave : undefined);
+        const readiness = this.readiness(principal);
         if (!readiness.ready) {
           hadTempResourceContention ||= readiness.temporaryContention;
           continue;
@@ -347,13 +346,13 @@ export class WaveDriver {
 
         // A reviewer can decide several ready artifacts in one turn. Mark only
         // the primary item as dispatched so unanswered siblings remain eligible.
-        const related = job.reviewId && !job.peerArtifactId ? coordJobs.filter(other =>
+        const related = job.reviewId ? coordJobs.filter(other =>
           other.agentId === job.agentId && other !== job && other.reviewId &&
           other.scope === job.scope && !processedCoordFingerprints.has(other.fingerprint)).slice(0, 3) : [];
         const batch = [job, ...related];
         const prompt = batch.map(item => item.prompt);
         if (related.length) prompt.push('以上交付物已就绪。逐项独立评估，在本轮按各自 artifactId 分别调用 review_artifact。');
-        // Count the actual serialized evidence. Keep single-item peer reviews self-contained.
+        // Count the actual serialized evidence.
         for (let i = batch.length - 1; i >= 0 && prompt.join('\n\n').length > 8192; i--) {
           if (batch[i]!.referencePrompt) prompt[i] = batch[i]!.referencePrompt!;
         }
@@ -366,7 +365,6 @@ export class WaveDriver {
             prompt: prompt.join('\n\n'),
             reviewArtifactIds: job.reviewId ? batch.map(j => j.reviewId!) : undefined,
             scope: job.scope,
-            peerArtifactId: job.peerArtifactId,
             ...(options.signal ? { signal: options.signal } : {}),
           })
             .then(() => undefined)
@@ -502,9 +500,6 @@ export class WaveDriver {
       prompt += readOnly ? ' | 只读评审。可用 agora_check 在临时副本验证干净提交，失败时报告原因。' :
         ' | 根目录检查可用 agora_check，同一干净版本可复用。';
     } else if (readOnly) prompt += ' | 只读任务。不要修改文件或执行写入构建。避免依赖临时文件的脚本，明确区分静态分析、实测和受限未测项。';
-    const formal = this.context.host.store.getSetting<string>('formalReview:' + task.taskId);
-    if (formal) prompt += ' | [FORMAL_REVIEW] 审核 ' + formal +
-      '。用 submit_artifact 提交报告，verdict 必填，表示原交付能否通过。通过为 accepted，需返工为 rejected。evidence 写具体依据。';
     const feedback = this.context.host.store.getSetting<{version: string; note: string}>('revisionFeedback:' + task.taskId);
     if (feedback) prompt += ' | previousReview=' + JSON.stringify({ version: feedback.version, note: feedback.note });
     const consultation = this.context.host.store.getSetting<{ item?: unknown }>('consult:' + task.taskId);
@@ -552,18 +547,11 @@ export class WaveDriver {
       prompt += ` | adopted: ${adoptedSummary}`;
     }
     if (this.context.host.store.getSetting('root')) {
-      if (delivery === 'fixed' && !formal)
+      if (delivery === 'fixed')
         prompt += ' | 用 agora_handoff(action="submit_artifact") 提交固定版本，evidence 写脱敏交付内容和验证结果。';
-      else if (delivery === 'required') prompt += ' | 交付后由独立验收人复核。';
     }
     prompt += formatHumanAnswersSuffix(ctx.answeredUserInputs);
     return prompt;
-  }
-
-  private peerReviewInstructions(task: StoredTask) {
-    const prior = this.context.host.store.listArtifacts(task.taskId).reverse().find(a => a.verdict === 'rejected');
-    return prior ? ' | 复查上次阻塞项和本次变更，避免重做全量审核。上版=' +
-      JSON.stringify({ version: prior.versionRef, note: prior.verdictNote }) : '';
   }
 
   private collectPendingCoordinationJobs(
@@ -571,7 +559,7 @@ export class WaveDriver {
     waveTasks: ReturnType<WorkspaceStateStore['listTasks']>,
     waveTaskIds: Set<string>,
   ) {
-    const jobs: Array<{ agentId: string; fingerprint: string; prompt: string; scope: string; peerArtifactId?: string; reviewId?: string; referencePrompt?: string }> = [];
+    const jobs: Array<{ agentId: string; fingerprint: string; prompt: string; scope: string; reviewId?: string; referencePrompt?: string }> = [];
 
     // A. Pending artifact reviews in this wave using the SAME unified final-acceptance eligibility predicate!
     const byId = new Map(waveTasks.map(t => [t.taskId, t]));
@@ -584,30 +572,24 @@ export class WaveDriver {
         continue;
       }
       const acceptorPrincipal = this.context.host.store.getPrincipal(task.acceptor);
-      const peer = acceptorPrincipal?.role === 'worker';
-      if (peer && (acceptorPrincipal.projectId !== task.projectId ||
-          (acceptorPrincipal.ownerWaveId && acceptorPrincipal.ownerWaveId !== waveId))) continue;
-      const formal = this.context.host.store.getSetting<{verdict: string}>('reviewResult:' + art.artifactId);
+      if (acceptorPrincipal?.role === 'worker') continue;
       const reviewScope = acceptorPrincipal?.role === 'chief' ? 'council' : `project:${task.projectId}`;
       const header = `[COORD:REVIEW_ARTIFACT] artifactId=${art.artifactId} taskId=${task.taskId} versionRef=${art.versionRef} checksPassed=${String(art.checksPassed)} kind=${art.kind}`;
-      const suffix = formal ? ' | 原交付结论=' + formal.verdict + '。本轮评估报告本身。接收不通过的报告后系统自动安排原作者返工。' : '';
       jobs.push({
         agentId: task.acceptor,
         reviewId: art.artifactId,
         fingerprint: `review:${art.artifactId}`,
-        ...(peer ? { peerArtifactId: art.artifactId } : {}),
         scope: reviewScope,
-        prompt: header + ` | criteria: ${task.acceptanceCriteria || task.title} | evidence=${JSON.stringify(art.evidence ?? null)}` +
-          (peer ? this.peerReviewInstructions(task) : '') + suffix,
-        referencePrompt: peer ? undefined : header + ' | 验收前用 agora_context ' +
-          JSON.stringify({evidenceRef: art.artifactId}) + ' 读取完整要求和证据。' + suffix,
+        prompt: header + ` | criteria: ${task.acceptanceCriteria || task.title} | evidence=${JSON.stringify(art.evidence ?? null)}`,
+        referencePrompt: header + ' | 验收前用 agora_context ' +
+          JSON.stringify({evidenceRef: art.artifactId}) + ' 读取完整要求和证据。',
       });
     }
 
     // B. Unresolved internal dependencies addressed to a PM without externalRequestId yet -> wake PM1
     for (const dep of this.context.host.store.listDependencies()) {
       if (!waveTaskIds.has(dep.requesterTaskId)) continue;
-      if (dep.stage !== 'requested' || dep.externalRequestId || dep.targetTaskId || dep.contractId === 'human-plan-approval') {
+      if (dep.stage !== 'requested' || dep.externalRequestId || dep.targetTaskId) {
         continue;
       }
       const wg = this.context.host.store.getWaitGroup(dep.waitGroupId);

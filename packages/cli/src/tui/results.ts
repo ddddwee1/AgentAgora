@@ -83,7 +83,7 @@ export function commandReceipt(args: string[], output: string, focused?: string)
     }
     if (hidden) lines.push('已汇总 ' + hidden + ' 份协作结果 · 在任务页查看交付');
     if (lines.length === 1 && deliveries.length && result.exitCode === 0) return '';
-    if (result.exitCode === 2) lines.push('处理后继续  /run --wave ' + result.waveId);
+    if (result.exitCode === 2) lines.push('处理后继续  /auto --wave ' + result.waveId);
     return lines.join('\n');
   }
   // The persistent stream already displays Chief's answer and the model change event.

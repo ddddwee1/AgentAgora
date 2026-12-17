@@ -9,8 +9,7 @@ runtime:
   maxResidentProcesses: 10
   maxPendingWaitGroups: 64
   idleHibernateSec: 300
-  defaultPermissionMode: yolo              # plan | ask | auto-edit | yolo
-  fileIsolationMode: write-sandboxed      # Locked v1 default: write-sandboxed (optional: strict)
+  defaultPermissionMode: yolo              # plan | yolo
 
 engines:
   codex: { model: gpt-6.2-sol, effort: max }

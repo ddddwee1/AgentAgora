@@ -241,7 +241,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         acceptanceCriteria: 'ok',
         status: 'succeeded',
       });
-      const r0 = await captureCli(['run', '--wave', wOk.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
+      const r0 = await captureCli(['auto', '--wave', wOk.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
       expect(r0.code).toBe(HEADLESS_EXIT_CODES.SUCCEEDED);
 
       // 3. Exit code 1 (`failed`)
@@ -256,7 +256,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         acceptanceCriteria: 'ok',
         status: 'failed',
       });
-      const r1 = await captureCli(['run', '--wave', wFail.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
+      const r1 = await captureCli(['auto', '--wave', wFail.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
       expect(r1.code).toBe(HEADLESS_EXIT_CODES.FAILED);
 
       // 4. Exit code 3 (`partial_success`)
@@ -283,7 +283,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         acceptanceCriteria: 'ok',
         status: 'failed',
       });
-      const r3 = await captureCli(['run', '--wave', wPartial.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
+      const r3 = await captureCli(['auto', '--wave', wPartial.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
       expect(r3.code).toBe(HEADLESS_EXIT_CODES.PARTIAL_SUCCESS);
 
       // 5. Exit code 130 (`cancelled`)
@@ -299,7 +299,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         status: 'ready',
       });
       orch.cancelWave(formatUserActorKey('operator'), 'cmd-cli-cancel', wCancel.waveId);
-      const r130 = await captureCli(['run', '--wave', wCancel.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
+      const r130 = await captureCli(['auto', '--wave', wCancel.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
       expect(r130.code).toBe(HEADLESS_EXIT_CODES.CANCELLED);
 
       // 6. Exit code 2 (`needs_reconciliation`) + `agora reconcile` CLI unlocks it!
@@ -323,7 +323,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       const intent = orch.store.listExecutionIntents({ taskId: tRec.taskId })[0]!;
       orch.reconciliationManager.markNeedsReconciliation(intent.intentId, 'stopped_clean');
 
-      const r2 = await captureCli(['run', '--wave', wRec.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
+      const r2 = await captureCli(['auto', '--wave', wRec.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
       expect(r2.code).toBe(HEADLESS_EXIT_CODES.AWAITING_HUMAN);
 
       const recCli = await captureCli([

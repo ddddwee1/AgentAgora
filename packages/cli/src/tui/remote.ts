@@ -40,9 +40,7 @@ type Action = {
 type Execute = (args: string[], agent: string) => Promise<{ ok: boolean; delivered?: boolean; message?: string }>;
 const verbs = new Set([
   'auto',
-  'chat',
   'consult',
-  'run',
   'message',
   'answer',
   'setup',
@@ -61,11 +59,6 @@ const verbs = new Set([
   'library',
   'help',
   'reconcile',
-  'preset',
-  '/compare',
-  '/peer',
-  '/review',
-  '/plan-exec',
 ]);
 const flags = new Set([
   '--dry-run',
@@ -82,7 +75,6 @@ const flags = new Set([
   '--json',
   '--worker',
   '--chief',
-  '--review',
   '--task',
   '--branch',
   '--agent',
@@ -91,20 +83,10 @@ const flags = new Set([
   '--intent',
   '--write-gen',
   '--confirmed-stop',
-  '--goal',
-  '--workers',
-  '--quorum',
-  '--threshold',
-  '--worktrees',
   '--worktree',
   '--scope',
   '--query',
   '--ref',
-  '--author',
-  '--reviewer',
-  '--planner',
-  '--executor',
-  '--approve-plan',
 ]);
 
 // Arguments are never passed through a shell. A remote operator cannot choose another
@@ -197,8 +179,8 @@ export class RemoteSession {
       await this.upgrade(args.length === 1 ? mode : upgradeMode(args[1]));
       return { ok: true, message: '已提交升级请求' };
     }
-    const writable = ['run', 'auto'].includes(args[0]!) && !args.some(a => ['--wave', '--read-only', '--dry-run'].includes(a));
-    if (once && (!this.source || !writable || args[0] !== 'run')) throw new Error('此操作不支持交付后升级');
+    const writable = args[0] === 'auto' && !args.some(a => ['--wave', '--read-only', '--dry-run'].includes(a));
+    if (once && (!this.source || !writable)) throw new Error('此操作不支持交付后升级');
     if (!writable) return this.execute(args, agent);
     const generation = ++this.generation;
     const concurrent = this.running++ > 0;
@@ -384,7 +366,7 @@ export class RemoteSession {
         deployment,
         upgrade: this.progress,
         lastSeq,
-        activity: current.activity, trust: current.trust, usage: current.usage,
+        activity: current.activity, usage: current.usage,
         scheduler,
         models,
         profiles,

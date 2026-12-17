@@ -28,7 +28,7 @@ type Panel = 'chat' | 'tasks' | 'task' | 'model' | 'help' | 'members' | 'request
 const helpRows = [
   '快速键与鼠标操作',
   '点击左侧成员，滚轮切换成员。右侧滚轮浏览记录。',
-  'Enter / i  对话      r  执行任务      m  给选中成员发消息',
+  'Enter / i  向 Chief 提问或交代任务      m  给选中成员发消息',
   't  预览团队配置      /  命令          ?  切换帮助',
   '1  对话      2  任务      3  模型      Tab  切换视图',
   '↑ ↓ / k j  切换成员       PgUp / PgDn  滚动',
@@ -42,7 +42,7 @@ const helpRows = [
   '自开发模式  /upgrade local 本机 · remote 远端 · full 完整升级',
   '/upgrade auto on 或 off  交付成功后自动发布并升级',
   'R  打开远程分享面板      p  编辑引擎与角色预设',
-  '/run --read-only  只读分析，不创建工作副本',
+  '/auto --read-only  只读分析，不创建工作副本',
   '/library search 关键词  查已发布知识，--scope project 查草稿',
   '/library list  查看知识、工具和技能文件',
   'q  退出界面并断开分享，后台任务继续运行。',
@@ -208,7 +208,6 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const detailRows = detail.flatMap(line => wrapRows(line, width));
   const modelRows = panel === 'model' && member ? [
     ...(!small ? ['成员    ' + focus] : []),
-    ...(state.trust ? ['工作区权限  ' + state.trust] : []),
     ...(!small ? ['引擎    ' + member.engineKind] : []),
     '请求    ' + (member.requestedModel ?? '沿用配置'),
     '绑定    ' + (member.model ?? '未载入'),
@@ -318,9 +317,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     else if (input === 's') decide('allow_session');
     else if (input === 'd') decide('deny');
     else if (input === 'b' && question) begin('answer');
-    else if (key.return || input === 'i') begin('chat');
+    else if (key.return || input === 'i') begin('auto');
     else if (input === '/') begin('command', '/');
-    else if (input === 'r') begin('run');
     else if (input === 'm') begin('message');
     else if (input === 't') begin('setup');
   });
@@ -425,13 +423,10 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       <Box flexDirection="column" marginTop={height > 8 ? 1 : 0} paddingX={width > 44 ? 1 : 0}>
         <Text bold>{fit('今天想完成什么？', width - 2)}</Text>
         {height >= 5 && <Text dimColor>{fit('与 Chief 讨论方案，或直接下达任务。', width - 2)}</Text>}
-        {height >= 2 && <Box height={1} marginTop={height > 6 ? 1 : 0}>{action('chat', 'i 对话')}
-          <Text>{fit('  先聊一聊项目设计', width - 10)}</Text>
+        {height >= 2 && <Box height={1} marginTop={height > 6 ? 1 : 0}>{action('auto', 'i 对话')}
+          <Text>{fit('  描述目标或提出问题', width - 10)}</Text>
         </Box>}
-        {height >= 3 && <Box height={1}>{action('run', 'r 执行')}
-          <Text>{fit('  提交目标，交给团队执行', width - 10)}</Text>
-        </Box>}
-        {height >= 4 && <Box height={1}>{action('setup', 't 配置')}
+        {height >= 3 && <Box height={1}>{action('setup', 't 配置')}
           <Text>{fit('  让 Chief 分析目录、建议分工', width - 10)}</Text>
         </Box>}
       </Box>
@@ -538,15 +533,14 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
         </Box>
       )}
       <Box height={1} columnGap={small ? 0 : 1} paddingX={1}>
-        {action('chat', small ? '对话' : 'i 对话')}
-        {action('run', small ? '执行' : 'r 任务')}
+        {action('auto', small ? '对话' : 'i 对话')}
         {action('message', small ? '消息' : 'm 消息')}
         {action('setup', small ? '配置' : 't 配置')}
         {button(small ? '/' : '/ 命令', () => begin('command', '/'))}
         {preview && button('应用配置', () => begin('command', '/setup --apply'), { tone: 'yellow' })}
       </Box>
       <Box borderStyle="round" borderColor={draft ? 'green' : 'gray'} height={3} paddingX={1}>
-        <Box width={fieldWidth} height={1} ref={bind({ click: x => field ? editor.move(field.cursorAt(x)) : begin('chat') })}>
+        <Box width={fieldWidth} height={1} ref={bind({ click: x => field ? editor.move(field.cursorAt(x)) : begin('auto') })}>
           {field ? <Text wrap="truncate-end">
             <Text bold color="green">{field.prefix}</Text>{field.before}<Text color="green">▏</Text>
             <Text dimColor={!!field.hint}>{field.hint || field.after}</Text>

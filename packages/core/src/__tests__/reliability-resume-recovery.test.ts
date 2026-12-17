@@ -66,7 +66,7 @@ describe('resume recovery', () => {
         env.orch.waitGroupEngine.onTargetTaskSucceeded(child.taskId);
         const riPerm = env.orch.store.listResumeIntents('queued').find((r) => r.taskId === parentPerm.taskId)!;
         env.mock.openSession = async () => {
-          throw new IsolationRequirementError('scripted-mock', 'strict', 'strict isolation unavailable');
+          throw new IsolationRequirementError('scripted-mock', 'write isolation unavailable');
         };
         await expect(
           env.orch.dispatchTaskAttempt(parentPerm.taskId, { prompt: 'perm', resumeIntentId: riPerm.intentId }),

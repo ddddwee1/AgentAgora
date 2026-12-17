@@ -216,7 +216,7 @@ test('50 retry-clean 提升任务版本后，旧版未裁决交付物不得完�
   const call = roleTools(a);
   a.task();
   const socket = await env.serve(a.orch);
-  const run1 = await cli(socket, 'run', '--wave', 'wave');
+  const run1 = await cli(socket, 'auto', '--wave', 'wave');
   assert.equal(run1.code, 2);
   const [intent] = a.store.listExecutionIntents();
   for (const action of ['request-stop', 'retry-clean']) {
@@ -229,7 +229,7 @@ test('50 retry-clean 提升任务版本后，旧版未裁决交付物不得完�
   const after = await cli(socket, 'status', '--wave', 'wave');
   const attempts = a.store.listAttempts('t').map(attempt => attempt.taskRevision);
   // 只有在已误报成功时才再次验证 run 的进程退出码，避免在已修复的实现上启动有效返工。
-  const run2 = after.result.status === 'succeeded' ? await cli(socket, 'run', '--wave', 'wave') : null;
+  const run2 = after.result.status === 'succeeded' ? await cli(socket, 'auto', '--wave', 'wave') : null;
   assert.ok(a.store.getTask('t').status === 'ready' && after.result.status !== 'succeeded',
     JSON.stringify({ attempts, revision: task.revision, wave: after.result.status, exit: run2?.code }));
 });
@@ -277,7 +277,7 @@ for (const [id, beforeLaunch] of [['51', false], ['52', true]]) {
       const retry = await cli(socket, 'reconcile', old.intentId, '--action', 'retry-clean');
       assert.equal(retry.code, 0, retry.err);
     }
-    const run = await cli(socket, 'run', '--wave', 'wave');
+    const run = await cli(socket, 'auto', '--wave', 'wave');
     const info = { boundBefore: saved.deliveredAttemptId, prompts, status: run.result?.status };
     assert.ok(prompts.length === 1 && prompts[0].includes(region) && run.code === 0, JSON.stringify(info));
   });
@@ -315,7 +315,7 @@ test('53 已在原轮交付的人工回答不会在后续返工中再次注入',
   };
   a.task();
   const socket = await env.serve(a.orch);
-  const run = cli(socket, 'run', '--wave', 'wave');
+  const run = cli(socket, 'auto', '--wave', 'wave');
   await question.promise;
   await flush();
   const ack = await answer(socket, a.store.listUserInputs()[0].inputId, region);
@@ -331,10 +331,10 @@ test('54 用户取消正在等人工回答的 Wave，已终结的问题不应继
   const a = env.app({ onTurn: async ctx => ask(ctx) });
   a.task();
   const socket = await env.serve(a.orch);
-  const run = await cli(socket, 'run', '--wave', 'wave');
+  const run = await cli(socket, 'auto', '--wave', 'wave');
   assert.equal(run.code, 2);
   await rpc(socket, 'wave.cancel', { waveId: 'wave', commandId: 'stop' });
-  const after = await cli(socket, 'run', '--wave', 'wave');
+  const after = await cli(socket, 'auto', '--wave', 'wave');
   assert.deepEqual([a.store.getTask('t').status, after.code, after.result.pendingHumanInputs], ['cancelled', 130, []]);
 });
 
@@ -353,7 +353,7 @@ for (const [id, concurrency] of [['55', 1], ['56', 2]]) {
     });
     a.task('t1');
     a.task('t2', 'w2');
-    const r = await cli(await env.serve(a.orch), 'run', '--wave', 'wave');
+    const r = await cli(await env.serve(a.orch), 'auto', '--wave', 'wave');
     const actual = {
       starts: started.length, turns: r.result.totalTurnsUsed, attempts: a.store.listAttempts().length,
       states: a.store.listTasks().map(t => t.status).sort(),
@@ -377,7 +377,7 @@ for (const [id, initial] of [['57', 0], ['58', 600]]) {
     const results = [];
     a.store.updateWave('wave', {totalTurnsUsed: initial});
     for (let i = 0; i < 2; i++) {
-      const r = await cli(socket, 'run', '--wave', 'wave');
+      const r = await cli(socket, 'auto', '--wave', 'wave');
       results.push([r.result.status, r.result.reason, r.result.totalTurnsUsed, a.store.getTask('t').status]);
     }
     assert.equal(a.store.listArtifacts().length, 1);
@@ -407,7 +407,7 @@ test('59 另一 Wave 临时占满 Worker 池，释放后原请求应可自动继
   const socket = await env.serve(a.orch);
   const first = a.orch.dispatchTaskAttempt('t', { prompt: 'holding' });
   await started.promise;
-  const other = cli(socket, 'run', '--wave', 'other');
+  const other = cli(socket, 'auto', '--wave', 'other');
   const early = await Promise.race([other, delay(300, null, { ref: false })]);
   finish.resolve();
   await first;
@@ -507,7 +507,7 @@ for (const [id, cap] of [['61', 3], ['62', 2]]) {
       a.orch.registerAgent(actors[agentId], { engineKind: 'scripted-mock' });
     }
     a.task();
-    const r = await cli(await env.serve(a.orch), 'run', '--wave', 'wave');
+    const r = await cli(await env.serve(a.orch), 'auto', '--wave', 'wave');
     const report = {
       trace, status: r.result?.status, reason: r.result?.reason,
       residents: a.orch.scheduler.listResidentSessions().map(s => s.agentId),
@@ -540,7 +540,7 @@ test('64 Wave 在等待驻留名额时取消，名额释放后不得再启动 PM
     await close(id);
   };
   a.task();
-  const run = cli(socket, 'run', '--wave', 'wave');
+  const run = cli(socket, 'auto', '--wave', 'wave');
   await evicting.promise;
   const cancel = rpc(socket, 'wave.cancel', { waveId: 'wave', wait: false, commandId: 'stop' });
   let before;
@@ -565,12 +565,12 @@ test('65 人工输入逾期后，awaiting_human 仍须提供可用的恢复入�
   });
   a.task();
   const socket = await env.serve(a.orch);
-  const pending = await cli(socket, 'run', '--wave', 'wave');
+  const pending = await cli(socket, 'auto', '--wave', 'wave');
   assert.equal(pending.code, 2);
   const [old] = pending.result.pendingHumanInputs;
   assert.ok(old);
   await delay(400);
-  const current = await cli(socket, 'run', '--wave', 'wave');
+  const current = await cli(socket, 'auto', '--wave', 'wave');
   const record = a.store.getUserInput(old);
   assert.equal(record.status, 'expired');
   assert.ok(current.code !== 2 || current.result.pendingHumanInputs.length > 0,

@@ -98,7 +98,7 @@ const STAGE_NAMES = {
 };
 const ROLE_NAME = { chief: 'Chief', pm: 'PM', worker: 'Worker', codex: 'Codex', gemini: 'Gemini' };
 const HINTS = {
-  auto: '描述目标，@ 指定成员，/ 查看命令…', run: '输入执行目标和验收要求…',
+  auto: '描述目标，@ 指定成员，/ 查看命令…',
   inspect: '描述需要分析或审核的内容，不修改文件…', message: '给选中的成员补充指令…',
   setup: '描述团队分工，留空让 Chief 分析目录…', command: '输入工作区命令，例如 /model list',
 };
@@ -596,13 +596,13 @@ function taskCard(task) {
       button('查看改动', () => action(['changes', '--project', task.projectId], task.assignee), 'secondary'),
       task.status === 'paused' && taskCmd('恢复', 'resume'),
       ...(ACTIVE_STATUSES.has(task.status) ? [taskCmd('暂停', 'pause'), taskCmd('取消任务', 'cancel')] : []),
-      !task.startupError && !task.turnError && confirmBtn('继续目标', '继续执行', task.waveId, () => action(['run', '--wave', task.waveId], 'chief')),
+      !task.startupError && !task.turnError && confirmBtn('继续目标', '继续执行', task.waveId, () => action(['auto', '--wave', task.waveId], 'chief')),
     ),
   );
 }
 function renderSummary() {
   const s = state.scheduler, tasks = state.tasks || [];
-  if (!dirty('summary', [s, tasks, state.usage, state.trust])) return;
+  if (!dirty('summary', [s, tasks, state.usage])) return;
   const expanded = $('summary').querySelector('details')?.open;
   const activeCount = s.chief.active + s.pm.active + s.worker.active;
   const load = ['chief', 'pm', 'worker'].map((pool) => {
@@ -617,7 +617,6 @@ function renderSummary() {
     div('row', el('h2', '', String(activeCount), el('small', '', '轮执行中')), gap(),
       tag(s.pendingApprovals ? `${s.pendingApprovals} 待审批` : '已连接', s.pendingApprovals ? 'warn' : 'good')),
     ...load,
-    state.trust && el('small', 'muted', '工作区 · ' + ({strict:'项目隔离',trusted:'信任',autonomous:'自主'})[state.trust]),
     usageView(state.usage) ?? '',
   );
   if (expanded && $('summary').querySelector('details')) $('summary').querySelector('details').open = true;
@@ -882,7 +881,6 @@ function renderChat(n) {
       div(
         'choices',
         button(isChief ? '开始对话' : '发消息', () => compose(isChief ? 'auto' : 'message'), '', 'chat'),
-        button('新建任务', () => compose('run'), '', 'play'),
         button('查看模型', () => setTab('models'), '', 'sliders'),
       ),
     )];
@@ -951,7 +949,7 @@ const TAB_VIEWS = {
   tasks: () => {
     const tasks = state.tasks || [];
     return [
-      heading('任务 · ' + tasks.length + (state.taskCount > tasks.length ? ' / ' + state.taskCount : ''), button('新建任务', () => compose('run'), 'secondary', 'plus')),
+      heading('任务 · ' + tasks.length + (state.taskCount > tasks.length ? ' / ' + state.taskCount : ''), button('新建任务', () => compose('auto'), 'secondary', 'plus')),
       ...(tasks.length ? tasks.slice().reverse().map(taskCard) : [p('还没有任务。可以在这里下达第一个目标。')]),
       ...(state.taskCount > tasks.length ? [button('加载更多任务', () => send('history', {
         id: crypto.randomUUID(), taskPage: true, snapshotSeq: state.taskSnapshotSeq, before: tasks.length,
@@ -1011,15 +1009,15 @@ function refreshComposer() {
   const mode = $('mode').value;
   $('readOnly').setAttribute('aria-pressed', String(mode === 'inspect'));
   $('clearMode').hidden = mode === 'auto' || mode === 'inspect';
-  $('afterTask').hidden = mode !== 'run' || !state.canUpgrade || handoff || !!state.deployment?.automatic;
+  $('afterTask').hidden = mode !== 'auto' || !state.canUpgrade || handoff || !!state.deployment?.automatic;
   if ($('afterTask').hidden) $('upgradeAfter').checked = false;
   if ($('draft').placeholder !== HINTS[mode]) $('draft').placeholder = HINTS[mode];
   const target = mode === 'message' ? receiver || agent : mode === 'command' ? agent : 'chief';
   $('context').textContent = ({setup:'配置预览 · 确认后才写入',command:'工作区命令',inspect:'只读分析 · 不修改文件',
-    run:'执行任务',message:'留言给 ' + name(target),auto:'自动 · Chief'})[mode];
+    message:'留言给 ' + name(target),auto:'自动 · Chief'})[mode];
   $('send').title = mode === 'setup' ? '预览配置' : '发送';
   $('pending').replaceChildren(...[
-    state.deployment?.automatic && ['auto', 'run'].includes(mode) && el('span', 'good', '已开启自动完整升级'),
+    state.deployment?.automatic && mode === 'auto' && el('span', 'good', '已开启自动完整升级'),
     awaiting.size && el('span', '', awaiting.size + ' 项操作处理中…'),
     preview && confirmBtn('应用已预览的配置', '应用配置', '将最近预览的团队配置写入当前工作区。', () => {
       action(['setup', '--apply'], 'chief');
@@ -1045,7 +1043,7 @@ function submit() {
   let target = mode === 'message' ? receiver || agent : mode === 'command' ? agent : 'chief';
   let args = mode === 'message' ? ['message', target, text]
     : mode === 'setup' ? ['setup', '--dry-run', text]
-      : mode === 'inspect' ? ['run', '--read-only', text]
+      : mode === 'inspect' ? ['auto', '--read-only', text]
         : [mode, text];
   if (mode === 'command' || (mode === 'auto' && text.startsWith('/'))) {
     args = text.replace(/^\//, '').match(/"[^"]*"|'[^']*'|[^\s]+/g)?.map((t) => t.replace(/^(['"])(.*)\1$/, '$2')) || [];
@@ -1053,7 +1051,7 @@ function submit() {
     if (args[0] === 'message') target = args[1];
   }
   if (!nodeFor(target)) return notify('收件人已离开该工作区', true);
-  const upgradeAfter = mode === 'run' && $('upgradeAfter').checked && state.canUpgrade;
+  const upgradeAfter = args[0] === 'auto' && $('upgradeAfter').checked && state.canUpgrade;
   const execute = () => {
     if (args[0] === 'setup') preview = false;
     if (!action(args, target, { upgradeAfter })) return;
@@ -1144,13 +1142,12 @@ function picker() {
   const options = [
     ['工作区状态', '/status'], ['列出所有模型', '/model list'], ['工作副本', '/worktree list'],
     ['项目资料', '/library list --project ' + currentProject()], ['共享资料', '/library list --scope shared'],
-    ['查看项目改动', '/changes --project ' + currentProject()], ['继续目标', '/run --wave '],
+    ['查看项目改动', '/changes --project ' + currentProject()], ['继续目标', '/auto --wave '],
     ['创建 Worker', '/worker add '], ['暂停项目', '/project pause '], ['恢复项目', '/project resume '],
     ['重试缺少交付物的任务', '/task retry '], ['输入命令', '/'],
   ];
   modal('常用命令',
     listButton('搜索知识库', '查找原文、来源和发布版本', searchLibrary, 'search'),
-    listButton('执行任务', '发起可追踪的工作', () => compose('run'), 'play'),
     listButton('给当前成员留言', '补充上下文，不新开一轮', () => compose('message'), 'send'),
     listButton('配置团队', '预览后应用', () => compose('setup'), 'team'),
     listButton('直接邀请审阅者', '选择本次模型和思考强度', () =>

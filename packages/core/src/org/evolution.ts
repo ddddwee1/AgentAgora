@@ -7,7 +7,7 @@ import {
   type ProjectConfig, type AgentPrincipal, type ReorgSummary, type ProjectRecord,
 } from '@agora/protocol';
 import type { AgoraOrchestrator } from '../orchestrator.js';
-import { projectPath, validName, validateReviewPair } from './team.js';
+import { projectPath, validName } from './team.js';
 import { fingerprint, readConfig, replaceConfig } from './config-file.js';
 import { inspectProject, carryBoard, undoCutover, validateAllocation, type Cutover } from './reorg-assets.js';
 import { validateFocus } from './repositories.js';
@@ -97,7 +97,6 @@ export class OrgEvolutionService {
       dirs.set(projectId, directory);
       const config: ProjectConfig = { ...spec, name: spec.name ?? prior?.name ?? projectId, rootDir: relative(dirname(file), directory) || '.' };
       validateFocus(directory, config);
-      validateReviewPair(projectId, config);
       for (const template of [spec.pm, spec.worker, ...Object.values(spec.workers ?? {})]) {
         const adapter = template && 'adapter' in template ? (template as { adapter: 'codex-app-server' | 'agy-acp' }).adapter : undefined;
         if (adapter && !org.hasProvider(adapter)) throw new Error('不可用的引擎 ' + adapter);

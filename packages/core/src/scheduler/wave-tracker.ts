@@ -3,7 +3,6 @@ import {
   HEADLESS_EXIT_CODES, type TaskStatus, type ModelHold, type WaveRunSummary, type WaveStatus,
 } from '@agora/protocol';
 import { type Clock, SystemClock } from '../clock.js';
-import { verifyPlanGateApproval } from '../presets/plan-approval-gate.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
 import { findPendingMergeReacceptanceForTask } from '../worktree/reacceptance.js';
 
@@ -279,31 +278,7 @@ export class WaveTracker {
 
     // Rule D: MUST NOT report succeeded/completed while ANY task (required OR optional) is still non-terminal!
     if (nonTerminalTasks.length > 0) {
-      // A1: Check for Wave-scoped `/plan-exec` human plan-gate approvals when no runnable tasks/resumes remain!
-      // Exclude approvals from other waves.
-      const hasRunnableOrReviewableTask = nonTerminalTasks.some(
-        (t) => t.status === 'ready' || t.status === 'running' || t.status === 'awaiting_review',
-      );
-      const hasQueuedResume = this.store.listResumeIntents('queued').some((ri) => taskIds.has(ri.taskId));
-      if (!hasRunnableOrReviewableTask && !hasQueuedResume) {
-        const pendingPlanGateApprovals = this.store
-          .listApprovals({ decisionState: 'pending' })
-          .filter((a) => verifyPlanGateApproval(this.store, a, waveId).valid)
-          .map((a) => a.approvalId);
-
-        if (pendingPlanGateApprovals.length > 0) {
-          return finish('awaiting_human', 'user_input', exit.AWAITING_HUMAN, { pendingHumanInputs: pendingPlanGateApprovals });
-        }
-      }
-
-      // A report waiting exclusively for a paused author cannot advance itself.
-      const paused = new Set(nonTerminalTasks.filter(t => t.status === 'paused').map(t => t.taskId));
-      const allPaused = paused.size > 0 && nonTerminalTasks.every(t => {
-        if (paused.has(t.taskId)) return true;
-        if (t.status !== 'waiting_dependency') return false;
-        const author = this.store.getSetting<string>('formalReview:' + t.taskId);
-        return !!author && paused.has(author);
-      });
+      const allPaused = nonTerminalTasks.every(t => t.status === 'paused');
       const liveStatus: WaveStatus = allPaused ? 'paused' : 'running';
       return finish(liveStatus, allPaused ? 'paused' : 'in_progress', allPaused ? exit.AWAITING_HUMAN : exit.FAILED);
     }
