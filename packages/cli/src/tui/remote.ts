@@ -1,6 +1,6 @@
 import { RemoteBatch, RemoteView } from './remote-state.js';
 import type { ModelCatalog, ProductionEngineKind } from '@agora/protocol';
-import { conversationPage } from './history.js';
+import { remoteHistory } from './history.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { snapshot } from '../upgrade/prepare.js';
 import { baseline, type Baseline } from '../upgrade/publish.js';
@@ -428,8 +428,7 @@ export class RemoteSession {
         const upToSeq = Math.max(0, Math.min(state.lastSeq, Number(body.before) || state.lastSeq));
         const afterSeq = Math.max(0, upToSeq - 100);
         const page = await this.client.getEventsPage({ workspaceId, upToSeq, afterSeq, limit: 100 });
-        const entries = conversationPage(view.agent, page.events).map(({ seq, text }) => '#' + seq + '  ' + text.slice(0, 1800));
-        this.reply(ws, viewer, 'history', { id, agent: view.agent, before: afterSeq, entries });
+        this.reply(ws, viewer, 'history', { id, agent: view.agent, ...remoteHistory(view.agent, page.events, afterSeq) });
         return;
       }
       if (body.catalog !== undefined) {

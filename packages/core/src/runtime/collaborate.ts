@@ -188,8 +188,9 @@ export function queueReviewSummary(org: AgoraOrchestrator, agentId: string, wave
   const { store, waitGroupEngine } = org;
   const tasks = store.listTasks({waveId});
   const first = tasks[0];
-  if (!first || tasks.length < 2 || !tasks.every(t => t.projectId === first.projectId &&
+  if (!first || !tasks.every(t => t.projectId === first.projectId &&
       t.acceptor === agentId && store.getSetting('consult:' + t.taskId))) return;
+  if (tasks.length === 1 && !store.getSetting<{returnToChief?: boolean}>('consult:' + first.taskId)?.returnToChief) return;
   const chief = required(store.getPrincipal(agentId), 'Chief', agentId);
   const project = required(store.getProject(first.projectId), 'Project', first.projectId);
   const reviewers = tasks.map(t => t.assignee);
@@ -197,7 +198,7 @@ export function queueReviewSummary(org: AgoraOrchestrator, agentId: string, wave
   const parent = store.createTask({
     waveId, projectId:first.projectId, title:store.getWave(waveId)!.goal, assignee:agentId,
     acceptor:project.pmAgentId ?? agentId, readOnly:true, delivery:'auto', status:'waiting_dependency',
-    acceptanceCriteria:'已有首轮独立意见，审阅人 ' + JSON.stringify(reviewers) + '。按用户要求组织后续互审，再给出收敛结论。',
+    acceptanceCriteria:'已有首轮独立意见，审阅人 ' + JSON.stringify(reviewers) + '。只与受邀者按要求互审。给出简明建议和当前真正需要决定的事。',
   });
   store.setSetting('chiefTask:' + parent.taskId, true);
   for (const t of tasks) {

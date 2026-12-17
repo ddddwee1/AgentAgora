@@ -160,6 +160,33 @@ const events: Record<string, TranscriptRow> = {
   cancelled: [{ color: 'yellow', text: '已取消' }],
 };
 
+// Only a complete reply can have an optional appendix. Marked keeps examples,
+// fenced code, quotes and list items out of the top-level heading search.
+export function planPreview(message: string): string | undefined {
+  const prefix = message.match(/^\[(?:FINAL[^\]]*|HIST #\d+)\] /)?.[0];
+  if (prefix && message.startsWith('› ', prefix.length)) return;
+  if (!prefix || !/(?:技术细节|技术附录|Technical details|需要你决定|需你拍板|Decisions? needed)/i.test(message)) return;
+  try {
+    const body = message.slice(prefix.length);
+    const tokens = lexer(body, { gfm: true, breaks: true });
+    const appendix = tokens.findIndex(t => t.type === 'heading' && t.depth === 2 &&
+      /^(技术细节|技术附录|Technical details)$/i.test(t.text.trim()));
+    if (appendix > 0 && !tokens.slice(appendix + 1).some(t => t.type === 'heading' && t.depth <= 2)) {
+      const intro = tokens.slice(0, appendix).map(t => t.raw).join('').trim();
+      if (intro) return prefix + intro + '\n\n_技术细节已收起 · 按 o 查看全文_';
+    }
+    // Older plans often put the decision near the end. Label the exact excerpt.
+    if (body.length < 1500) return;
+    const at = tokens.findIndex(t => t.type === 'heading' && /^(?:[一二三四五六七八九十\d]+[、.]\s*)?(?:需要你决定|(?:仍)?需你拍板|Decisions? needed)/i.test(t.text.trim()));
+    const heading = tokens[at];
+    if (heading?.type !== 'heading' || tokens.slice(0, at).reduce((n, t) => n + t.raw.length, 0) < 1000) return;
+    const tail = tokens.slice(at + 1);
+    const end = tail.findIndex(t => t.type === 'heading' && t.depth <= heading.depth);
+    const section = tail.slice(0, end < 0 ? undefined : end).map(t => t.raw).join('').trim();
+    if (section) return prefix + '**待决定项摘录 · 按 o 查看全文**\n\n' + heading.raw + section;
+  } catch { /* Fall back to the complete original. */ }
+}
+
 export function transcriptRows(message: string, width: number): TranscriptRow[] {
   const event = message.match(/^── turn\.(\w+)/)?.[1];
   if (event && events[event]) return [events[event]];

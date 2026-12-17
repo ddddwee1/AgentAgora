@@ -73,12 +73,13 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       scopeId: 'string', toAgentId: 'string', body: 'string',
     }),
   tool('agora_handoff',
-    '多人只读评审用 consult，传 projectId、itemId、简短 title 和 workerModels，一次邀请，结果返回 Chief。delegate 仅派给一个 assignee，requestedWorkerIds 只增员。',
+    '只读评审用 consult，传 projectId、itemId、简短 title 和 workerModels，一次邀请，结果返回 Chief。delegate 仅派给一个 assignee，requestedWorkerIds 只增员。',
     ['action'], {
       itemId: 'string', action: choices('consult', 'delegate', 'submit_artifact', 'review_artifact'),
       commandId: 'string', waveId: 'string', projectId: 'string', title: 'string', assignee: 'string',
       acceptor: 'string', review: choices('auto','required'),
       workerModels,
+      returnToChief: {type:'boolean',description:'对话中仅请一人和 Chief 互审或需 Chief 汇总时设 true，单次咨询省略。'},
       requestedWorkerIds: {
         type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1, uniqueItems: true,
         description: 'Explicit user request only. Choose distinct new IDs for the requested headcount. The receiving PM creates these Workers before starting the task.'

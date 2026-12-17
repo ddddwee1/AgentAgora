@@ -1341,3 +1341,29 @@ it('propagates a failed required panel member without a stuck summary or a false
   expect(a.org.store.listTasks().find(t=>t.assignee==='chief')?.status).toBe('failed');
   expect(a.turns).toHaveBeenCalledTimes(3);
 });
+
+it('lets Chief continue with exactly one requested reviewer and asks for a decision-first answer', async () => {
+  const a = await setup(true);
+  a.turns.mockImplementationOnce(async ctx => {
+    const args = {action:'consult', projectId:'main', title:'review the draft', returnToChief:true,
+      workerModels:[{id:'critic',adapter:'codex-app-server'}]};
+    expect(() => a.handoff('chief',{...args,returnToChief:'true'})).toThrow();
+    a.handoff('chief', args);
+    ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:100,finalText:'已邀请 GPT'});
+  });
+  a.propose('草稿可能被误当成正式规则');
+  a.propose('建议只查已发布内容');
+  const result = await a.cli('auto','请找一个 GPT 和你互审，再给我建议','--json');
+  expect(result.data).toMatchObject({status:'succeeded',totalTurnsUsed:3});
+  expect(a.turns.mock.calls.map(([ctx])=>ctx.hostSessionId)).toEqual(['test:chief','test:main/critic','test:chief']);
+  expect(a.org.store.listTasks().every(t => t.readOnly)).toBe(true);
+  const first = a.turns.mock.calls[0]![0].prompt;
+  expect(first).toContain('returnToChief');
+  expect(first).not.toContain('id:"gemini"');
+  const prompt = a.turns.mock.calls.at(-1)![0].prompt;
+  expect(prompt).toContain('草稿可能被误当成正式规则');
+  expect(prompt).toContain('现在需要用户决定');
+  const instructions = a.open.mock.calls[0]![0].systemPrompt;
+  expect(instructions).toContain('用户的语言');
+  expect(instructions).toContain('## 技术细节');
+});

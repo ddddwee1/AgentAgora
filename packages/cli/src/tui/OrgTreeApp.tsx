@@ -33,6 +33,7 @@ const helpRows = [
   '1  对话      2  任务      3  模型      Tab  切换视图',
   '↑ ↓ / k j  切换成员       PgUp / PgDn  滚动',
   'h  加载历史记录      End  回到最新      b  答复问题',
+  'o  在方案重点和全文间切换，从最近一份方案开头阅读',
   'a  允许一次       s  本会话允许       d  拒绝',
   '编辑时可点击定位，用 ← →、Home、End 移动光标。',
   'Enter  发送       Ctrl+U  清空       Esc  取消编辑',
@@ -310,6 +311,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       else setNotice('请先配置活跃的项目');
     }
     else if (input === 'h') history();
+    else if (input === 'o' && panel === 'chat') store.togglePlans();
     else if (input === 'f' && alert) open('request');
     else if (input === 'a') decide('allow_once');
     else if (input === 's') decide('allow_session');
@@ -500,6 +502,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
             {tab('tasks', width < 48 ? '任务' : '2 任务')}
             {tab('model', width < 48 ? '模型' : '3 模型')}
             <Box flexGrow={1} />
+            {panel === 'chat' && state.planView && button(state.planView === 'full' ? 'o 收起' : 'o 全文',
+              () => store.togglePlans(), { tone: 'green' })}
             {panel === 'chat' && onLoadHistoryPage && button(width < 50 ? '历史' : 'h 历史', history)}
             {panel === 'chat' && state.scrollOffset > 0 && button('最新', latest, { tone: 'green' })}
             {offset > 0 && button('↑', () => scroll(Math.max(1, height - 1)))}

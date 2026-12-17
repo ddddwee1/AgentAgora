@@ -525,7 +525,7 @@ export class WaveDriver {
       if (results.length && this.context.host.store.getSetting('chiefTask:' + task.taskId)) {
         const board = this.context.host.store.listBoardIndex(sharedBoard(this.context.host.store,task));
         if (board.length) prompt += ' | 共享方案索引=' + JSON.stringify(board.map(({itemId,revision})=>({itemId,revision})));
-        prompt += ' | 若用户要求多轮互审，用 share 写入双方意见中的分歧和修订，仅请原审阅人核对变化及对方意见。达成共识后汇总，保留未决项。汇总时优先回答用户原问题。合并重复意见，标明实际做过的检查、尚未验证的事项和仍有争议的决定。不要逐份转述，详细交付可在任务页查看。';
+        prompt += ' | 多轮互审用 share 更新分歧和修订，只请原审阅人复核。汇总直接回答原问题，先给推荐和实际影响。仅当现在需要用户决定时才列「## 需要你决定」，写清选什么、为什么和代价。区分审阅者共识与你的建议，不宣称替用户批准。技术证据按需放在末尾「## 技术细节」。';
       }
       if (results.some(r => 'evidenceRef' in r)) {
         prompt += ' | 长报告按需用 agora_context({evidenceRef}) 读取。';

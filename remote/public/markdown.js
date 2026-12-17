@@ -58,9 +58,40 @@ export function createMarkdown(lexer, el) {
     });
   }
 
-  return (text) => {
+  function disclosure(title, tokens, source) {
+    const node = el('details', 'replyDetails', el('summary', '', title), ...render(tokens));
+    node.replySource = source;
+    return node;
+  }
+
+  function plan(tokens, text) {
+    const appendix = tokens.findIndex(t => t.type === 'heading' && t.depth === 2 &&
+      /^(技术细节|技术附录|Technical details)$/i.test(t.text.trim()));
+    const decision = tokens.findIndex(t => t.type === 'heading' && /^(?:[一二三四五六七八九十\d]+[、.]\s*)?(?:需要你决定|(?:仍)?需你拍板|Decisions? needed)/i.test(t.text.trim()));
+    const fold = appendix > 0 && !tokens.slice(appendix + 1).some(t => t.type === 'heading' && t.depth <= 2);
+    const main = fold ? tokens.slice(0, appendix) : tokens;
+    const body = [];
+    if (decision >= 0 && decision < main.length) {
+      const after = main.slice(decision + 1);
+      const next = after.findIndex(t => t.type === 'heading' && t.depth <= main[decision].depth);
+      const end = next < 0 ? main.length : decision + next + 1;
+      const excerpt = !fold && text.length >= 1500 &&
+        main.slice(0, decision).reduce((n, t) => n + t.raw.length, 0) >= 1000;
+      if (!excerpt) body.push(...render(main.slice(0, decision)));
+      const choice = el('section', 'replyDecision', ...render(main.slice(decision, end)));
+      if (excerpt) {
+        body.push(el('div', 'replyExcerpt', el('small', 'muted', '待决定项摘录'), choice),
+          disclosure('查看完整方案', tokens, text));
+      } else body.push(choice, ...render(main.slice(end)));
+    } else body.push(...render(main));
+    if (fold) body.push(disclosure(tokens[appendix].text, tokens.slice(appendix + 1), text));
+    return body;
+  }
+
+  return (text, isReply = false) => {
     try {
-      return el('div', 'markdown', ...render(lexer(text, { gfm: true, breaks: true })));
+      const tokens = lexer(text, { gfm: true, breaks: true });
+      return el('div', 'markdown', ...(isReply ? plan(tokens, text) : render(tokens)));
     } catch {
       return el('div', 'literal', text);
     }

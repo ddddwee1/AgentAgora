@@ -70,6 +70,8 @@ export function consult(org: AgoraOrchestrator, chief: AgentPrincipal, args: Rec
   const agentId = id + '/' + validName(name.startsWith(id + '/') ? name.slice(id.length + 1) : name, 'reviewer');
   if ((args.model || args.effort) && !args.workerModels)
     throw new Error('请通过 workerModels 按审阅者 ID 指定型号和强度');
+  if (args.returnToChief !== undefined && typeof args.returnToChief !== 'boolean')
+    invalid('INVALID_REVIEW','returnToChief 应为布尔值');
   const choices = workerSelections([agentId], args.workerModels, org.models.catalogs);
   org.ensureRequestedWorkers(waveId, pm, [agentId], choices, id);
   const reviewer = requireModel(org, store.getPrincipal(agentId)!, choices[agentId]);
@@ -78,7 +80,7 @@ export function consult(org: AgoraOrchestrator, chief: AgentPrincipal, args: Rec
     delivery: store.getSetting('review.wave:' + waveId) === 'required' ? 'required' : org.config.projects[id]?.review ?? 'auto' });
   // Copy just the explicitly selected revision. The reviewer cannot enumerate the council.
   const item = args.itemId ? required(store.getBoardItem('council', String(args.itemId)), 'Board item', String(args.itemId)) : null;
-  store.setSetting('consult:' + task.taskId, { reviewer, item: item && {
+  store.setSetting('consult:' + task.taskId, { reviewer, returnToChief: args.returnToChief === true, item: item && {
     itemId: item.itemId, revision: item.revision, content: item.content,
   } });
   store.appendEvent('org.review_requested', { waveId, taskId: task.taskId, ...reviewer, itemId: item?.itemId, revision: item?.revision });

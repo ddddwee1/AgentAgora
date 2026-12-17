@@ -52,3 +52,27 @@ test('HTML is text, images never load automatically and links require HTTP(S)', 
   assert.deepEqual(links.map(l => l.href), ['https://example.test/docs', 'https://example.test/diagram.svg']);
   assert.ok(links.every(l => l.rel === 'noopener noreferrer'));
 });
+
+test('only completed reports fold optional technical notes, leaving the decision visible', () => {
+  const s = '建议先发布。\n\n## 需要你决定\n\n是否共享？\n\n## 技术细节\n\n仓库配置';
+  const view = markdown(s, true);
+  assert.match(find(view,'section')[0].text, /是否共享/);
+  assert.equal(find(view,'summary')[0].text,'技术细节');
+  assert.match(find(view,'details')[0].text, /仓库配置/);
+  assert.equal(find(markdown(s),'details').length,0);
+  assert.equal(find(markdown('~~~md\n## 技术细节\n~~~',true),'details').length,0);
+  assert.equal(find(markdown(s+'\n\n## 风险\n\n不能遗漏',true),'details').length,0);
+  const long = markdown('建议先试用。\n\n## 需要你决定\n\n重要风险。'+'说明'.repeat(900), true);
+  assert.equal(find(long, 'details').length, 0);
+  assert.equal(find(markdown(s.replace('需要你决定','不需要你决定'),true),'section').length, 0);
+});
+test('late decision headings offer a marked excerpt and the original reply', () => {
+  const text='背景'.repeat(900)+'\n\n### 二、仍需你拍板的取舍\n\n选择发布版。\n\n### 三、测试\n\n补充材料';
+  const view=markdown(text,true);
+  const focus=find(view,'section')[0];
+  assert.match(focus.text,/选择发布版/);
+  assert.doesNotMatch(focus.text,/背景|补充材料/);
+  assert.equal(find(view,'summary')[0].text,'查看完整方案');
+  assert.match(find(view,'details')[0].text,/背景.*选择发布版.*补充材料/s);
+  assert.equal(find(view,'button').length,0);
+});

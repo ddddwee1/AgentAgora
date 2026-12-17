@@ -7,7 +7,7 @@ import type {
   TransientStreamDelta,
   WorkspaceSnapshot,
 } from '@agora/protocol';
-import { rowText, transcriptRows, type TranscriptRow } from './markdown.js';
+import { planPreview, rowText, transcriptRows, type TranscriptRow } from './markdown.js';
 
 interface Fragment {
   text: string;
@@ -62,6 +62,7 @@ export interface TuiViewState {
   readonly scrollOffset: number;
   readonly focusedLines: readonly string[];
   readonly focusedRows: readonly TranscriptRow[];
+  readonly planView?: 'brief' | 'full';
   readonly totalFocusedLines: number;
   readonly pendingApprovals: readonly DockApprovalItem[];
   readonly pendingUserInputs: readonly DockUserInputItem[];
@@ -116,7 +117,10 @@ export class TuiStreamStore {
   /** Bounded per-agent live line buffer (oldest lines evicted past `maxLinesPerSession`). */
   private readonly sessionLines = new Map<string, Fragment[]>();
   /** Only keep parsed blocks still present in the current member's viewport buffer. */
-  private layoutCache = new Map<string, TranscriptRow[]>();
+  private layoutCache = new Map<string, {rows: TranscriptRow[]; foldable: boolean}>();
+  private fullPlans = false;
+  private lastPlanStart = -1;
+  private openedPlan?: string;
   /** Bounded per-agent historical pages loaded via `workspace.events_page` (preserved while browsing history). */
   private readonly sessionHistoryLines = new Map<string, string[]>();
   /** Deduplication set of already-loaded historical `workspaceSeq` per agent. */
@@ -480,12 +484,22 @@ export class TuiStreamStore {
     for (const { seq, text } of conversationPage(agentId, events)) {
       if (seen.has(seq) || live.has(seq)) continue;
       seen.add(seq);
-      histLines.push(('[HIST #' + seq + '] ' + text).slice(0, this.maxCharsPerLine));
+      histLines.push('[HIST #' + seq + '] ' + text);
     }
     if (histLines.length === 0) return;
     const existingHistory = this.sessionHistoryLines.get(agentId) ?? [];
     const maxHistoryCache = Math.max(this.maxLinesPerSession * 8, 200);
-    const merged = [...histLines, ...existingHistory].slice(0, maxHistoryCache);
+    // Bound total history storage, keeping whole messages instead of clipping each answer to one line.
+    const merged: string[] = [];
+    let remaining = maxHistoryCache * this.maxCharsPerLine;
+    for (const message of [...histLines, ...existingHistory]) {
+      if (merged.length === maxHistoryCache || message.length > remaining) {
+        if (!merged.length) merged.push(message.slice(0, remaining) + '…（记录过长，已截断）');
+        break;
+      }
+      merged.push(message);
+      remaining -= message.length;
+    }
     this.sessionHistoryLines.set(agentId, merged);
     if (this.getFocusedAgentId() === agentId && this.viewportWidth) {
       this.scrollOffset = Math.max(0, this.getCombinedLinesForAgent(agentId).length - this.viewportHeight);
@@ -505,6 +519,7 @@ export class TuiStreamStore {
   private focus(index: number) {
     if (index < 0 || index === this.focusedIndex) return;
     this.focusedIndex = index;
+    this.openedPlan = undefined;
     this.scrollOffset = 0;
     this.emitPriority();
   }
@@ -547,6 +562,16 @@ export class TuiStreamStore {
     }
   }
 
+  togglePlans(): void {
+    const agent = this.getFocusedAgentId();
+    if (!agent || !this.getViewState().planView) return;
+    this.fullPlans = !this.fullPlans;
+    this.layoutCache.clear();
+    const rows = this.getCombinedLinesForAgent(agent);
+    this.scrollOffset = Math.max(0, rows.length - this.lastPlanStart - this.viewportHeight);
+    this.emitPriority();
+  }
+
   getFocusedAgentId(): string | null {
     return this.orgNodes[this.focusedIndex]?.agentId ?? null;
   }
@@ -571,6 +596,7 @@ export class TuiStreamStore {
       scrollOffset: this.scrollOffset,
       focusedLines: focusedRows.map(rowText),
       focusedRows,
+      planView: focusedAgentId && this.lastPlanStart >= 0 ? (this.fullPlans ? 'full' : 'brief') : undefined,
       totalFocusedLines: combined.length,
       pendingApprovals: [...this.pendingApprovals.values()],
       pendingUserInputs: [...this.pendingUserInputs.values()],
@@ -583,13 +609,30 @@ export class TuiStreamStore {
   private getCombinedLinesForAgent(agentId: string): TranscriptRow[] {
     const history = this.sessionHistoryLines.get(agentId) ?? [];
     const live = this.messages(agentId, this.maxLinesPerSession);
-    const next = new Map<string, TranscriptRow[]>();
-    const rows = [...history, ...live].flatMap(message => {
-      const result = this.layoutCache.get(message) ?? next.get(message) ??
-        transcriptRows(message, this.viewportWidth || this.maxCharsPerLine);
-      next.set(message, result);
-      return result;
-    });
+    const next: typeof this.layoutCache = new Map();
+    const rows: TranscriptRow[] = [];
+    this.lastPlanStart = -1;
+    const latest = live.at(-1)?.startsWith('── turn.') ? live.at(-2) : live.at(-1);
+    for (const message of [...history, ...live]) {
+      let layout = this.layoutCache.get(message) ?? next.get(message);
+      if (!layout) {
+        const preview = planPreview(message);
+        layout = {foldable: !!preview, rows: transcriptRows(!this.fullPlans && preview ? preview : message,
+          this.viewportWidth || this.maxCharsPerLine)};
+      }
+      if (layout.foldable) {
+        this.lastPlanStart = rows.length;
+        if (this.viewportWidth && latest === message && message !== this.openedPlan) {
+          this.openedPlan = message;
+          if (!this.scrollOffset) {
+            const trailing = latest === live.at(-1) ? 0 : 1;
+            this.scrollOffset = Math.max(0, layout.rows.length + trailing - this.viewportHeight);
+          }
+        }
+      }
+      next.set(message, layout);
+      for (const row of layout.rows) rows.push(row);
+    }
     this.layoutCache = next;
     return rows;
   }
@@ -668,7 +711,7 @@ export class TuiStreamStore {
     if (browsing) {
       // An incoming delta may extend an existing row or close a fence without adding a row.
       const added = streaming ? this.getCombinedLinesForAgent(agentId).length - before
-        : transcriptRows(text, this.viewportWidth || limit).length;
+        : transcriptRows((!this.fullPlans && planPreview(text)) || text, this.viewportWidth || limit).length;
       this.scrollOffset = Math.max(0, this.scrollOffset + added);
     }
   }

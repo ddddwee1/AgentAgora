@@ -337,7 +337,7 @@ const WS_HANDLERS = {
       if (b.id === requestedReport) {
         const r = b.report;
         requestedReport = undefined;
-        modal('任务交付', p(r.assignee + ' · ' + r.version, 'muted'), markdown(r.evidence || '暂无正文'),
+        modal('任务交付', p(r.assignee + ' · ' + r.version, 'muted'), markdown(r.evidence || '暂无正文', true),
           r.review && el('h3', '', '验收意见'), r.review && markdown(r.review));
       }
       return;
@@ -356,7 +356,7 @@ const WS_HANDLERS = {
     const items = b.entries.length
       ? b.entries.map((entry) => {
           const seq = entry.match(/^#\d+  /)?.[0] || '';
-          return div('historyItem', el('small', 'muted', seq.trim()), markdown(entry.slice(seq.length)));
+          return div('historyItem', el('small', 'muted', seq.trim()), markdown(entry.slice(seq.length), !entry.startsWith('› ', seq.length)));
         })
       : [p('这一页没有该成员的对话')];
     modal('历史记录 · ' + name(agent), ...items, older ? button('更早记录', () => historyPage(), 'secondary', 'clock') : p('已经到达开头'));
@@ -886,9 +886,9 @@ function renderChat(n) {
     )];
   }
   const rows = [];
-  let block, parts = [];
+  let block, parts = [], finalReply = false;
   const flush = () => {
-    if (block) block.append(markdown(parts.join('\n')));
+    if (block) block.append(markdown(parts.join('\n'), finalReply));
     block = null;
     parts = [];
   };
@@ -903,6 +903,7 @@ function renderChat(n) {
     else {
       if (!block || line.startsWith('[FINAL')) {
         flush();
+        finalReply = line.startsWith('[FINAL');
         block = div('bubble', el('strong', '', name(agent)));
         rows.push(div('message', avatar(n), block));
       }
@@ -986,8 +987,18 @@ function render() {
   const atBottom = nearBottom(area);
   const y = area.scrollTop;
   area.dataset.view = tab + agent;
+  const previousDecision = [...area.querySelectorAll('.message')].at(-1)?.querySelector('.replyDecision')?.textContent;
+  const expanded = new Set(viewChanged ? [] : [...area.querySelectorAll('.replyDetails[open]')].map(d => d.replySource));
   area.replaceChildren(...TAB_VIEWS[tab](n));
-  area.scrollTop = tab === 'chat' && (atBottom || viewChanged) ? area.scrollHeight : viewChanged ? 0 : y;
+  if (expanded.size) for (const d of area.querySelectorAll('.replyDetails')) d.open = expanded.has(d.replySource);
+  if (tab === 'chat' && (atBottom || viewChanged)) {
+    const last = [...area.querySelectorAll('.message')].at(-1);
+    // Follow ordinary conversation, but start a long decision at its first line.
+    const decision = last?.querySelector('.replyDecision');
+    if (decision && (viewChanged || decision.textContent !== previousDecision) && last.offsetHeight > area.clientHeight) {
+      area.scrollTop += last.getBoundingClientRect().top - area.getBoundingClientRect().top;
+    } else area.scrollTop = area.scrollHeight;
+  } else area.scrollTop = viewChanged ? 0 : y;
   showLatest();
 }
 const showLatest = () => ($('latest').hidden = tab !== 'chat' || nearBottom($('content')));

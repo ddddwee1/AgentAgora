@@ -6,6 +6,8 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { AgoraOrchestrator } from '@agora/core';
 import { OrgTreeApp, TuiStreamStore, displayWidth, wrapRows } from '../tui/index.js';
 import { mouseDecoder } from '../tui/mouse.js';
+import { planPreview } from '../tui/markdown.js';
+import { remoteHistory } from '../tui/history.js';
 import { commandReceipt } from '../tui/results.js';
 
 const mouse = (x: number, y: number, button = 0, up = false) =>
@@ -372,4 +374,42 @@ describe('interactive model selection', () => {
     await delay(100);
     expect(t.send).toHaveBeenCalledTimes(1);
   });
+});
+
+it('keeps the user decision visible and opens the original report by mouse or key', async () => {
+  const t = await terminal();
+  const source = '建议只查已发布内容。\n\n## 需要你决定\n\n是否共享草稿？\n\n## 技术细节\n\n核对提交和内容。';
+  await t.event('turn.message_final', {agentId:'chief',turnId:'plan',text:source});
+  expect(t.frame().join('\n')).toContain('是否共享草稿');
+  expect(t.frame().join('\n')).not.toContain('核对提交');
+  await t.click('o 全文');
+  expect(t.frame().join('\n')).toContain('核对提交');
+  await t.type('o');
+  expect(t.frame().join('\n')).not.toContain('核对提交');
+  expect(t.store.remoteLines('chief')).toEqual(['[FINAL] ' + source]);
+  expect(t.send).not.toHaveBeenCalled();
+  expect(t.decide).not.toHaveBeenCalled();
+});
+
+it('extracts an explicit late decision from a long reply without changing history', async () => {
+  const t = await terminal();
+  const content='背景'.repeat(900)+'\n\n### 二、仍需你拍板的取舍\n\n选择发布版。\n\n### 三、测试\n\n补充材料';
+  const event={workspaceSeq: 7,daemonEpoch:1,workspaceId:'demo',eventType:'turn.message_final',
+    payload:{agentId:'chief',turnId:'long',text:content},createdAt:100};
+  t.store.prependHistoryEvents('chief',[event]);
+  expect(t.store.getViewState().focusedLines.join('')).toContain('选择发布版');
+  expect(t.store.getViewState().focusedLines.join('')).not.toContain('补充材料');
+  t.store.togglePlans();
+  t.store.scrollViewport(-Infinity);
+  expect(t.store.getViewState().focusedLines.join('')).toContain('补充材料');
+  expect(remoteHistory('chief',[event],0).entries).toEqual(['#7  '+content]);
+  const big = {...event,workspaceSeq:8,payload:{...event.payload,turnId:'other',text:'很'.repeat(300000)}};
+  const page=remoteHistory('chief',[big,{...event,workspaceSeq:9}],0);
+  expect(page.before).toBe(8);
+  expect(page.entries).toEqual(['#9  '+content]);
+  expect(planPreview('[FINAL] ~~~md\n## 技术细节\n~~~')).toBeUndefined();
+  expect(planPreview('› '+content)).toBeUndefined();
+  expect(planPreview('[FINAL] 建议先试用。\n\n## 需要你决定\n\n重要风险。'+'说明'.repeat(900))).toBeUndefined();
+  expect(planPreview('[FINAL] '+content.replace('仍需你拍板','无需你拍板'))).toBeUndefined();
+  expect(planPreview('[FINAL] 摘要\n\n## 技术细节\n\n证据\n\n## 风险\n\n要点')).toBeUndefined();
 });

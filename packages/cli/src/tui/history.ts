@@ -24,3 +24,19 @@ export function conversationPage(agentId: string, events: readonly PersistentWor
   }
   return result;
 }
+
+/** Fit the history frame below the relay's 1 MiB limit. If the page fills up,
+ * leave the next whole message for the following request. */
+export function remoteHistory(agent: string, events: readonly PersistentWorkspaceEvent[], afterSeq: number) {
+  const entries: string[] = [];
+  let before = afterSeq;
+  let left = 900_000;
+  for (const {seq, text} of conversationPage(agent, events).reverse()) {
+    const line = '#' + seq + '  ' + text;
+    const size = Buffer.byteLength(JSON.stringify(line)) + 1;
+    if (size > left && entries.length) { before = seq; break; }
+    entries.push(size <= left ? line : line.slice(0, 128_000) + '…（记录过长，已截断）');
+    left -= size;
+  }
+  return {entries: entries.reverse(), before};
+}
