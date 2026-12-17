@@ -103,12 +103,7 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
               activeRouter.callTool(tok, 'agora_dependency', {
                 action: 'request',
                 commandId: 'cmd-w1-req-auth',
-                taskId: 'task-t1',
-                originTurnId: ctx.turnId,
-                handlerAgentId: 'p1/pm',
-                contractId: 'auth-v2',
-                versionConstraint: '>=1',
-                summary: 'Need /v2/auth schema',
+                items:[{handlerAgentId:'p1/pm', contractId:'auth-v2', versionConstraint:'>=1', summary:'Need /v2/auth schema'}],
               });
               ctx.emit({
                 type: 'turn.completed',

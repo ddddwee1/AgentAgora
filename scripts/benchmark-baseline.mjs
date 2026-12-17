@@ -717,7 +717,7 @@ async function measureMcpAndMisinvocation(orch, chief, pms, workers) {
   } finally {
     orch.sessions.activeTaskExecutions.delete(activeAttemptId);
   }
-  await probe(normal,'pm_roster',pmToken,'agora_roster');
+  await probe(normal,'pm_roster',pmToken,'agora_context',{view:'roster'});
   await probe(normal,'chief_context',chiefToken,'agora_context');
   await probe(normal,'worker_context',workerToken,'agora_context');
   await probe(normal,'worker_library',workerToken,'agora_more',{name:'agora_library',arguments:{}});

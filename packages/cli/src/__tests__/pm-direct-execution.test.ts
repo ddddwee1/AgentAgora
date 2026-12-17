@@ -144,7 +144,7 @@ describe('PM execution and explicit Worker requests', () => {
       } else if (ctx.prompt.includes('mode=initial')) {
         const child = a.delegate({ commandId: 'edit', assignee: worker.agentId }, a.pm).task;
         a.call(caller, 'agora_dependency', {
-          action: 'request', targetTaskId: child.taskId, handlerAgentId: worker.agentId,
+          action: 'request', items:[{targetTaskId:child.taskId, handlerAgentId:worker.agentId}],
         });
       } else {
         expect(ctx.prompt).toContain('mode=resume');

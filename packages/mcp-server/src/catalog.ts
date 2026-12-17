@@ -50,11 +50,8 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
     ['action'], { action: choices('message','ask','review','delegate','spawn','share','wait'), agent: 'string', agents: strings(),
       text: 'string', workerModels, commandId: 'string', wait:'boolean', taskIds:strings(), scopeDir:'string',
       fix:'boolean', worktree:'boolean', required:'boolean', reviewerWorkerId:'string', itemId:'string', revision:'integer', patch:'object' }),
-  tool('agora_roster',
-    'List active agents visible to your role and project scope.'),
-  tool('agora_context',
-    'Visible tasks in this wave. Use allWaves for history or evidenceRef for one adopted result.',
-    [], { allWaves: 'boolean', evidenceRef: 'string' }),
+  tool('agora_context', '默认查看当前任务，history 查历史，roster 查可见成员。单传 evidenceRef 读已采纳交付。',
+    [], { view:choices('tasks','history','roster'), evidenceRef:'string' }),
   tool('agora_read_channel',
     'Read messages from an authorized scoped channel (root, council, pm-dm, or project:<id>).',
     ['scopeId'], {
@@ -90,23 +87,20 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       targetDir: 'string', reviewerWorkerId: 'string',
     }),
   tool('agora_dependency',
-    'Manage internal/cross-project dependencies with strict offered vs adopted separation. Actions: request (Worker or executing PM registers a dependency, use targetTaskId for delegated work, taskId/originTurnId auto-bound), request_external (PM derives sanitized EXT request to another project PM), offer (downstream PM offers published contract revision), reject_offer (upstream PM rejects offered revision), adopt (upstream PM validates & adopts contract revision into project board), resolve_internal (resolve internal dependency), list.',
+    'request 在当前轮次一次登记 items，单项也传数组。默认等全部，可选 any 或 count 和 threshold。已有协作等待不重复登记。跨项目由 PM 提议、核对和采纳。',
     ['action'], {
       action: choices(
         'request', 'request_external', 'offer', 'adopt', 'reject_offer', 'resolve_internal', 'list',
       ),
-      commandId: 'string', taskId: 'string', originTurnId: 'string', handlerAgentId: 'string',
-      targetTaskId: 'string', internalRequestId: 'string', externalRequestId: 'string', requestId: 'string',
+      commandId:'string', items:{type:'array', minItems:1, items:{type:'object',required:['handlerAgentId'],
+        properties:{handlerAgentId:{type:'string'},targetTaskId:{type:'string'},contractId:{type:'string'},
+          versionConstraint:{type:'string'},summary:{type:'string'}}}},
+      quorum:{type:'object',properties:{mode:choices('all','any','count'),threshold:{type:'integer',minimum:1}}},
+      partialPolicy:choices('fail','use_partial'), internalRequestId: 'string', externalRequestId: 'string', requestId: 'string',
       toProjectId: 'string', toPmId: 'string', contractId: 'string', versionConstraint: 'string',
       summary: 'string', offeredRevision: 'number', offeredPayload: 'string', adoptedRevision: 'number',
       boardItemId: 'string', expectedBoardRevision: 'number', reason: 'string',
       stage: choices('adopted', 'rejected', 'cancelled', 'timed_out'), deadlineMs: 'number',
-    }),
-  tool('agora_ask_parallel',
-    'Register a multi-branch parallel WaitGroup with quorum (all / any / count) and deadline.',
-    ['taskId', 'originTurnId', 'quorum', 'items'], {
-      commandId: 'string', taskId: 'string', originTurnId: 'string', quorum: 'object', deadlineMs: 'number',
-      partialPolicy: choices('fail', 'use_partial'), items: 'array',
     }),
   tool('agora_commit',
     'Create a local Git commit for specified files in the current locked task. Preserve pre-existing changes. No push.',
@@ -190,7 +184,7 @@ export function sessionCatalog(role: AgentRole, profile: Profile,
     const name = t.name;
     if (!t.allowedRoles.includes(role) || (name === 'agora_configure' && !configure)) continue;
     if (!visible.has(name) && ['agora_commit','agora_check','agora_collaborate','agora_handoff'].includes(name)) continue;
-    if (frozen && !['agora_context','agora_roster','agora_read_channel','agora_library','agora_board'].includes(name)) continue;
+    if (frozen && !['agora_context','agora_read_channel','agora_library','agora_board'].includes(name)) continue;
     if (name === 'agora_handoff' && role === 'pm')
       t = restrict(t,['delegate'],['itemId','returnToChief'],'向本项目一个成员委派任务。');
     if (name === 'agora_board' && (role !== 'pm' || frozen))

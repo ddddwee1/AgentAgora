@@ -94,6 +94,18 @@ export const WaitGroupQuorumSchema = z.discriminatedUnion('mode', [
 ]);
 export type WaitGroupQuorum = z.infer<typeof WaitGroupQuorumSchema>;
 
+export const DependencyRequestSchema = z.object({
+  action: z.literal('request'),
+  commandId: z.string().min(1).optional(),
+  items: z.array(z.object({
+    handlerAgentId: z.string().min(1), targetTaskId: z.string().min(1).optional(),
+    contractId: z.string().min(1).optional(), versionConstraint: z.string().optional(), summary: z.string().optional(),
+  }).strict()).min(1),
+  quorum: WaitGroupQuorumSchema.optional(),
+  deadlineMs: z.number().int().nonnegative().optional(),
+  partialPolicy: z.enum(['fail','use_partial']).optional(),
+}).strict();
+
 export const WaitGroupStatusSchema = z.enum(['collecting', 'satisfied', 'timed_out', 'cancelled', 'unreachable']);
 export type WaitGroupStatus = z.infer<typeof WaitGroupStatusSchema>;
 

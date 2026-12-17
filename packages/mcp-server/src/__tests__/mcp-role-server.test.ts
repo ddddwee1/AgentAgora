@@ -5,7 +5,7 @@ import { PassThrough } from 'node:stream';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
 import { AgoraOrchestrator, ManualClock, PolicyForbiddenError, StaleGenerationError } from '@agora/core';
 import type { AgentPrincipal } from '@agora/protocol';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentTokenAuthority, RoleScopedMcpRouter, startStdioMcpServer } from '../index.js';
 
 function makePrincipal(
@@ -123,6 +123,13 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     expect(() => router.callTool(w1Tok, 'agora_manage_project', { action: 'create' })).toThrow(PolicyForbiddenError);
     expect(() => router.callTool(w1Tok, 'agora_read_channel', { scopeId: 'project:p2' })).toThrow(PolicyForbiddenError);
 
+    const roster = router.callTool(w1Tok,'agora_context',{view:'roster'}) as {agents:AgentPrincipal[]};
+    expect(roster.agents.map(a=>a.agentId)).toContain(w1.agentId);
+    expect(roster.agents.map(a=>a.agentId)).not.toContain(w2.agentId);
+    expect(JSON.stringify(roster)).not.toContain('fileScope');
+    expect(()=>router.callTool(w1Tok,'agora_context',{view:'roster',evidenceRef:'x'})).toThrow();
+    expect(()=>router.callTool(w1Tok,'agora_context',{view:'everything'})).toThrow();
+
     // Happy-path board write with optimistic expectedRevision + conflict rejection
     const write1 = router.callTool(w1Tok, 'agora_board', {
       action: 'write',
@@ -175,7 +182,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`);
     input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`);
     input.write(
-      `${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'agora_roster', arguments: {} } })}\n`,
+      `${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'agora_context', arguments: {view:'roster'} } })}\n`,
     );
     input.write(
       `${JSON.stringify({
@@ -206,7 +213,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
 
     // PM bumps worker generation -> old worker token immediately fails with 403 StaleGenerationError!
     router.callTool(pm1Tok, 'agora_manage_worker', { action: 'bump_generation', agentId: 'p1/w1' });
-    expect(() => router.callTool(w1Tok, 'agora_roster', {})).toThrow(StaleGenerationError);
+    expect(() => router.callTool(w1Tok, 'agora_context', {view:'roster'})).toThrow(StaleGenerationError);
 
     await orch.shutdown();
   });
@@ -291,4 +298,42 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     expect(byId.get(11)?.result).toMatchObject({isError:true});
     await orch.shutdown();
   });
+});
+
+it.each(['all','any','count'] as const)('registers and replays one %s group through the current task', async mode=>{
+  const root = mkdtempSync(join(tmpdir(),'agora-group-'));
+  const org = new AgoraOrchestrator({workspaceId:'test',dbPath:':memory:',providers:{}});
+  try {
+    const {store} = org;
+    const auth = new AgentTokenAuthority('wait-group-mcp-fixture');
+    const router = new RoleScopedMcpRouter(org,auth);
+    const principals = ['author','one','two','three'].map(id=>makePrincipal('test','p/'+id,'worker','p',root));
+    for(const p of principals) org.registerAgent(p,{engineKind:'scripted-mock'});
+    store.upsertProject({projectId:'p',name:'test',rootDir:root,pmAgentId:'p/pm',status:'active'});
+    const {waveId} = store.createWave({goal:'test group'});
+    const [parent,...targets] = principals.map(({agentId})=>store.createTask({assignee:agentId,waveId,
+      projectId:'p',acceptor:'p/pm',title:'test',acceptanceCriteria:'test',delivery:'auto'}));
+    const token = auth.issue(principals[0]!);
+    const context = (args={})=>router.callTool(token,'agora_context',args);
+    expect(context()).toMatchObject({tasks:[]});
+    expect((context({view:'history'}) as {tasks:unknown[]}).tasks).toHaveLength(4);
+    const items = targets.map(t=>({targetTaskId:t.taskId,handlerAgentId:t.assignee}));
+    const call = (args={})=>router.callTool(token,'agora_more',{name:'agora_dependency',arguments:{
+      action:'request',commandId:'group',items,partialPolicy:'use_partial',deadlineMs:2000,...args,
+    }});
+    expect(()=>call()).toThrow();
+    vi.spyOn(org,'getActiveExecutionContextForAgent').mockReturnValue({
+      taskId:parent!.taskId,attemptId:'att',turnId:'turn',waveId,
+    });
+    for (const invalid of [{items:[]},{items:[items[0],items[0]]},{items:[{...items[0],handlerAgentId:'p/two'}]},
+      {taskId:'override'},{quorum:{mode:'count',threshold:4}},{quorum:{mode:'all',threshold:1}}])
+      expect(()=>call(invalid)).toThrow();
+    expect(store.listWaitGroups()).toHaveLength(0);
+    const quorum = {mode,threshold: mode==='all'?3:mode==='any'?1:2};
+    const input = mode==='all'?{}:{quorum};
+    expect(call(input)).toMatchObject({replayed:false,waitGroup:{quorum,originTurnId:'turn',partialPolicy:'use_partial'}});
+    expect(call(input)).toMatchObject({replayed:true});
+    expect(store.listWaitGroups()).toHaveLength(1);
+    expect(store.listDependencies()).toHaveLength(3);
+  } finally { await org.shutdown();rmSync(root,{recursive:true,force:true}); }
 });

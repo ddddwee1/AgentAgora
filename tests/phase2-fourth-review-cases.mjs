@@ -416,7 +416,7 @@ for (const [id, failOnce] of [['78', false], ['79', true]]) {
     const old = createApp(env.dir, {
       onTurn: async ctx => {
         if (ctx.hostSessionId === 'ws:w') {
-          oldTools('w', 'agora_dependency', { action: 'request', handlerAgentId: 'pm', summary: 'Which region?' });
+          oldTools('w', 'agora_dependency', { action: 'request', items: [{handlerAgentId: 'pm', summary: 'Which region?'}] });
         } else ask(ctx);
       },
     });
@@ -502,7 +502,7 @@ for (const [id, earlyCandidate] of [['81', false], ['82', true]]) {
           if (ctx.prompt.includes('mode=initial')) {
             trace.push('request');
             call('w', 'agora_dependency', {
-              action: 'request', handlerAgentId: 'pm', summary: 'Need review data',
+              action: 'request', items: [{handlerAgentId: 'pm', summary: 'Need review data'}],
             });
             if (earlyCandidate) submit(call, 'draft');
           } else {

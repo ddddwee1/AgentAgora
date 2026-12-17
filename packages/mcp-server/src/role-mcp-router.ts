@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { AgentPrincipal, EngineKind, WaitGroupQuorum } from '@agora/protocol';
-import { ReviewModeSchema, formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
+import type { AgentPrincipal, EngineKind } from '@agora/protocol';
+import { DependencyRequestSchema, ReviewModeSchema, formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
 import {
   type AgoraOrchestrator, readLibrary, acceptedDependencyResults, canCheckCopy, deliveryMode, collaborate, consult, requestedReviewer, narrowScope, workerMembers, workerSelections, requireModel, teamInstructions, formatPmDmScope, PolicyForbiddenError, RevisionConflictError,
 } from '@agora/core';
@@ -60,7 +60,7 @@ export class RoleScopedMcpRouter {
     const principal = this.authenticate(token);
     const review = this.orchestrator.activeReview(principal.agentId);
     if (review) {
-      if (toolName === 'agora_context' && typeof args.evidenceRef === 'string')
+      if (toolName === 'agora_context' && Object.keys(args).length === 1 && typeof args.evidenceRef === 'string')
         return this.orchestrator.reviewEvidence(principal, args.evidenceRef);
       if (toolName !== 'agora_handoff' || args.action !== 'review_artifact' ||
           typeof args.artifactId !== 'string' || !review.artifactIds.includes(args.artifactId))
@@ -128,7 +128,7 @@ export class RoleScopedMcpRouter {
       throw new PolicyForbiddenError('直接审阅只可读取指定材料并向 Chief 提交报告');
     }
     if (principal.projectId && frozen?.includes(principal.projectId) &&
-        !['agora_context','agora_roster','agora_read_channel','agora_library'].includes(toolName) &&
+        !['agora_context','agora_read_channel','agora_library'].includes(toolName) &&
         !(toolName === 'agora_board' && action === 'read'))
       throw new PolicyForbiddenError('结项期间只允许读取资料');
     const formal = execution && store.getSetting('formalReview:' + execution.taskId);
@@ -138,14 +138,18 @@ export class RoleScopedMcpRouter {
     if (toolName === 'agora_reorg') return org.evolution.handle(action, args);
     if (toolName === 'agora_library') return readLibrary(org, args, principal, signal);
     switch (toolName) {
-      case 'agora_roster': {
-        return { agents: policyGate.filterVisibleRoster(principal) };
-      }
-
       case 'agora_context': {
         const activeExecution = execution;
         if ((activeConsultTaskId || idleConsultTasks || formal) &&
             Object.keys(args).length) throw new PolicyForbiddenError('仅可读取当前指定任务');
+        const {view} = args;
+        if (Object.keys(args).some(k => k !== 'view' && k !== 'evidenceRef') ||
+            (view !== undefined && (args.evidenceRef !== undefined || typeof view !== 'string' || !['tasks','history','roster'].includes(view))))
+          throw new PolicyForbiddenError('请选择 tasks、history、roster 或单传 evidenceRef');
+        if (view === 'roster') {
+          return {agents:policyGate.filterVisibleRoster(principal).map(({agentId, role, projectId}) =>
+            ({agentId,role,projectId,busy:org.isAgentBusy(agentId)}))};
+        }
         if (args.evidenceRef !== undefined) {
           const task = activeExecution && store.getTask(activeExecution.taskId);
           const ref = text('evidenceRef');
@@ -166,8 +170,8 @@ export class RoleScopedMcpRouter {
         } else if (idleConsultTasks) {
           tasks = idleConsultTasks.map(mapTask);
         } else {
-          const waveId = args.allWaves === true ? undefined : org.memberWave(principal.agentId);
-          tasks = store.listTasks({ waveId, ...(chief ? {} : { projectId: principal.projectId! }) })
+          const waveId = view === 'history' ? undefined : org.memberWave(principal.agentId);
+          tasks = !waveId && view !== 'history' ? [] : store.listTasks({ waveId, ...(chief ? {} : { projectId: principal.projectId! }) })
             .filter(t => chief || t.projectEpoch === (principal.projectEpoch ?? 1))
             .map(mapTask);
         }
@@ -415,23 +419,31 @@ export class RoleScopedMcpRouter {
         }
 
         if (action === 'request') {
-          const activeCtx = org.getActiveExecutionContextForAgent(principal.agentId);
-          const taskId = text('taskId') || activeCtx?.taskId || '';
-          const originTurnId = text('originTurnId') || activeCtx?.turnId || '';
-          return waitGroupEngine.requestInternalDependencies(principal, commandId, {
-            taskId,
-            originTurnId,
-            quorum: { mode: 'all', threshold: 1 },
-            deadlineMs: typeof args.deadlineMs === 'number' ? args.deadlineMs : null,
-            items: [
-              {
-                handlerAgentId: String(args.handlerAgentId),
-                targetTaskId: text('targetTaskId') ?? null,
-                contractId: text('contractId') ?? null,
-                versionConstraint: text('versionConstraint') ?? null,
-                summary: text('summary') ?? '',
-              },
-            ],
+          if (!execution) throw new PolicyForbiddenError('只能为当前任务登记依赖');
+          const request = DependencyRequestSchema.parse(args);
+          const {items, deadlineMs, partialPolicy} = request;
+          const quorum = request.quorum ?? {mode:'all', threshold:items.length};
+          if (quorum.threshold > items.length || (quorum.mode === 'all' && quorum.threshold !== items.length))
+            throw new Error('等待数量须与目标数量相符');
+          const seen = new Set<string>();
+          for (const item of items) {
+            const key = item.targetTaskId ? 'task:' + item.targetTaskId : JSON.stringify([item.handlerAgentId,item.contractId]);
+            if (seen.has(key)) throw new Error('请勿重复登记同一依赖');
+            seen.add(key);
+            if (!item.targetTaskId) continue;
+            const target = store.getTask(item.targetTaskId);
+            if (!target || target.waveId !== execution.waveId || target.taskId === execution.taskId ||
+                target.assignee !== item.handlerAgentId) throw new PolicyForbiddenError('依赖必须指向本轮其他任务的执行人');
+          }
+          return store.transaction(() => {
+            const result = waitGroupEngine.requestInternalDependencies(principal, commandId, {
+              taskId:execution.taskId, originTurnId:execution.turnId, items, quorum, deadlineMs, partialPolicy,
+            });
+            if (!result.replayed) for (const {targetTaskId} of items) {
+              if (targetTaskId && store.getTask(targetTaskId)?.status === 'succeeded')
+                waitGroupEngine.onTargetTaskSucceeded(targetTaskId);
+            }
+            return result;
           });
         }
 
@@ -492,17 +504,6 @@ export class RoleScopedMcpRouter {
         }
 
         throw new PolicyForbiddenError(`Unsupported agora_dependency action "${action}"`);
-      }
-
-      case 'agora_ask_parallel': {
-        return waitGroupEngine.requestInternalDependencies(principal, commandId, {
-          taskId: String(args.taskId),
-          originTurnId: String(args.originTurnId),
-          quorum: args.quorum as WaitGroupQuorum,
-          deadlineMs: typeof args.deadlineMs === 'number' ? args.deadlineMs : null,
-          partialPolicy: args.partialPolicy === 'use_partial' ? 'use_partial' : 'fail',
-          items: (args.items as import('@agora/core').InternalDependencyRequestItem[]) ?? [],
-        });
       }
 
       case 'agora_commit': {

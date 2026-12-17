@@ -465,7 +465,7 @@ for (const [id, cap] of [['61', 3], ['62', 2]]) {
         const dep = args => use('agora_dependency', args);
         const handoff = args => use('agora_handoff', args);
         if (agent === 'w' && prompt.includes('mode=initial')) {
-          dep({ action: 'request', handlerAgentId: 'pm', contractId, summary: 'Need example schema' });
+          dep({ action: 'request', items: [{handlerAgentId: 'pm', contractId, summary: 'Need example schema'}] });
         } else if (agent === 'w' || agent === 'remote') {
           handoff({ action: 'submit_artifact', kind: 'report', versionRef: 'v1', checksPassed: true });
         } else if (prompt.includes('REVIEW_ARTIFACT')) {
@@ -524,7 +524,7 @@ test('64 Wave 在等待驻留名额时取消，名额释放后不得再启动 PM
     runtime: { maxResidentProcesses: 1 },
     onTurn: async ctx => {
       if (ctx.hostSessionId === 'ws:pm') pmStarts++;
-      else call('w', 'agora_dependency', { action: 'request', handlerAgentId: 'pm', summary: 'review' });
+      else call('w', 'agora_dependency', { action: 'request', items: [{handlerAgentId: 'pm', summary: 'review'}] });
     },
   });
   const call = roleTools(a);

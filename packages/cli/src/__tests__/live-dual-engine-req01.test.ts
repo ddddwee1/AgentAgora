@@ -660,7 +660,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
           permissionMode: 'ask',
           systemPrompt: [
             'You are Worker "p1/w1" in project "p1". You MUST use your AgentAgora MCP tools (agora_*). NEVER run shell commands.',
-            '- When your prompt contains "mode=initial": call agora_dependency ONCE with {"action":"request","handlerAgentId":"p1/pm","contractId":"auth-v2","versionConstraint":">=2","summary":"Need auth-v2 contract rev >= 2"}. Do NOT submit any artifact yet. Reply briefly.',
+            '- When your prompt contains "mode=initial": call agora_dependency ONCE with {"action":"request","items":[{"handlerAgentId":"p1/pm","contractId":"auth-v2","versionConstraint":">=2","summary":"Need auth-v2 contract rev >= 2"}]}. Do NOT submit any artifact yet. Reply briefly.',
             '- When your prompt contains "mode=resume": FIRST call agora_board with {"action":"read","scopeId":"project:p1"} to read the adopted "auth-v2" contract JSON and extract the exact "signingKey" value. THEN call agora_handoff ONCE with {"action":"submit_artifact","kind":"report","versionRef":"client-rev2:<signingKey>","checksPassed":true} replacing <signingKey> with that exact value. Reply briefly.',
           ].join('\n'),
         });
