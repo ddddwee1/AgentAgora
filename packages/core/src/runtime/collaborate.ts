@@ -7,9 +7,7 @@ import { workerMembers, workerSelections, requireModel, requestedReviewer } from
 import { validName } from '../org/team.js';
 import { narrowScope } from './trust.js';
 import { findTargetTaskInvalidation } from '../waitgroup/waitgroup-engine.js';
-
-export const sharedBoard = (store: WorkspaceStateStore, task: StoredTask) =>
-  'wave:' + task.waveId + ':' + (store.getProject(task.projectId)?.rootDir ?? task.projectId);
+import { reviewMaterial, sharedBoard } from './review-material.js';
 
 function names(input: unknown): string[] {
   if (!Array.isArray(input) || !input.length || input.some(x => typeof x !== 'string' || !x.trim()))
@@ -69,7 +67,14 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       const scopeId = sharedBoard(store,parent);
       if (!args.itemId) return {items:store.listBoardIndex(scopeId)};
       const itemId = validName(String(args.itemId),'item');
-      return required(store.getBoardItem(scopeId,itemId),'Board item',itemId);
+      const item = required(store.getBoardItem(scopeId,itemId),'Board item',itemId);
+      if (args.revision !== undefined && args.revision !== item.revision)
+        throw new RevisionConflictError('board:' + itemId,Number(args.revision),item.revision);
+      const helper = parent.helper;
+      if (helper?.action !== 'review' || helper.itemId !== itemId) return item;
+      store.recordReviewRead(parent,active.attemptId,item.revision);
+      return {itemId,revision:item.revision,content:item.content,
+        ...(helper.itemRevision !== item.revision && {assigned:helper.itemRevision,notice:'派单后材料已更新，按本次读取的版本核对变化。'})};
     }
   }
   if (action === 'message' && (args.scopeId !== undefined || (args.agent !== undefined && args.agents !== undefined)))
@@ -99,7 +104,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
           return {waiting:false, results:tasks.map(t => {
             if (t.status !== 'succeeded') return {taskId:t.taskId, status:t.status};
             const a = store.listArtifacts(t.taskId).at(-1)!;
-            return {taskId:t.taskId, versionRef:a.versionRef, evidence:a.evidence};
+            // A finished background child has no adopted dependency edge yet.
+            // Return its authorized answer directly, never an unusable evidenceRef.
+            return {taskId:t.taskId,author:t.assignee,versionRef:a.versionRef,
+              material:reviewMaterial(store,t,a.attemptId),evidence:store.readEvidence(a)};
           })};
         }
         return wait(tasks);
@@ -153,7 +161,9 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       const write = action === 'delegate' || (action === 'review' && args.fix === true);
       if (args.fix === true && (readOnly || action !== 'review')) deny('仅可写任务可邀请协作修复');
       const itemId = args.itemId === undefined ? undefined : validName(String(args.itemId), 'item');
-      if (itemId) required(store.getBoardItem(sharedBoard(store, parent), itemId), 'Board item', itemId);
+      const itemRevision = itemId ? required(store.getBoardItem(sharedBoard(store, parent), itemId), 'Board item', itemId).revision : undefined;
+      if (itemId && args.revision !== undefined && args.revision !== itemRevision)
+        throw new RevisionConflictError('board:' + itemId,Number(args.revision),itemRevision!);
       if (args.required !== undefined && typeof args.required !== 'boolean') invalid('INVALID_REQUIRED', 'required 应为布尔值');
       if (args.worktree !== undefined && typeof args.worktree !== 'boolean') invalid('INVALID_WORKTREE','worktree 应为布尔值');
       if (args.worktree && (readOnly || !write || args.scopeDir)) deny('独立副本仅用于整个仓库的可写任务');
@@ -187,7 +197,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
           policyGate.projectCoordinator(projectId).agentId);
         const task = store.createTask({ waveId, projectId, title: text, acceptanceCriteria: text, targetDir,
           required: !!reviewer || (typeof args.required === 'boolean' ? args.required : write),
-          helper: { parent: taskId, action, itemId, background: args.wait === false },
+          helper: { parent: taskId, action, itemId, itemRevision, background: args.wait === false },
           assignee: m.agentId, acceptor, readOnly: !writable, delivery: reviewer ? 'required' : org.config.projects[projectId]?.review ?? 'auto' });
         if (args.worktree) org.parallel.isolate(task, taskId);
         else if (targetDir) store.setSetting('narrowScope:' + task.taskId, targetDir);

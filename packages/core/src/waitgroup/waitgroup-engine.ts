@@ -5,6 +5,7 @@ import type { ActorKey, AgentPrincipal, ResumeIntent, TaskStatus, WaitGroup } fr
 import { formatAgentActorKey } from '@agora/protocol';
 import { type Clock, SystemClock } from '../clock.js';
 import type { PolicyGate } from '../policy/policy-gate.js';
+import { reviewMaterial } from '../runtime/review-material.js';
 import { clippedReply, type StoredDependency, type StoredTask, type WorkspaceStateStore } from '../store/state-store.js';
 import {
   findPendingMergeReacceptanceForTask,
@@ -101,27 +102,31 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
   const results = [];
   // Bound automatic prompt injection only. Explicit evidence retrieval always returns the full record.
   let remaining = resumedGroups && !evidenceRef ? 8192 : Infinity;
-  for (const [taskId, current] of targets) {
+  // New results get the prompt space first. Keep previous long reports by reference.
+  for (const [taskId, current] of [...targets].sort((a,b) => Number(b[1]) - Number(a[1]))) {
     const child = store.getTask(taskId);
     if (!child || child.waveId !== task.waveId || (child.helper?.parent !== task.taskId &&
         (child.projectId !== task.projectId || child.projectEpoch !== task.projectEpoch))) continue;
     if (child.status !== 'succeeded') {
       if (!evidenceRef && current && !child.required && child.helper?.parent === task.taskId &&
-          TERMINAL_FAILED_TASK_STATUSES.has(child.status)) results.push({taskId, status:child.status, advisory:true});
+          TERMINAL_FAILED_TASK_STATUSES.has(child.status)) results.push({taskId,author:child.assignee,status:child.status,advisory:true});
       continue;
     }
     const art = store.listArtifacts(taskId).at(-1);
     if (!art || (evidenceRef && art.artifactId !== evidenceRef) ||
         findTargetTaskInvalidation(store, taskId, { requireCompletedArtifact: true })) continue;
-    const versionRef = art.versionRef;
+    const material = reviewMaterial(store,child,art.attemptId);
+    const entry = {taskId,versionRef:art.versionRef,author:child.assignee,...(material && {material})};
     const size = art.evidence?.length ?? 0;
-    if (!evidenceRef && ((!current && size > 512) || size > remaining || art.evidence?.includes(clippedReply))) {
+    const review = child.helper?.action === 'review' || !!material;
+    if (!evidenceRef && ((!current && size > 512) || (review && size > 1024) ||
+        size > remaining || art.evidence?.includes(clippedReply))) {
       const preview = current && remaining > 0 ? art.evidence?.slice(0, Math.min(remaining, 384)) : undefined;
       remaining -= preview?.length ?? 0;
-      results.push({ taskId, versionRef, evidenceRef: art.artifactId, ...(preview ? { preview } : {}) });
+      results.push({ ...entry, evidenceRef: art.artifactId, ...(preview ? { preview } : {}) });
     } else {
       remaining -= size;
-      results.push({ taskId, versionRef, evidence: evidenceRef ? store.readEvidence(art) : art.evidence });
+      results.push({ ...entry, evidence: evidenceRef ? store.readEvidence(art) : art.evidence });
     }
   }
   return results;

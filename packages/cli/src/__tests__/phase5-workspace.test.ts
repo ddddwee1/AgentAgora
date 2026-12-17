@@ -1019,7 +1019,10 @@ it('starts background requests before the caller yields and returns completed wo
         expect(bg.waiting).toBe(false);
         expect(a.org.store.listWaitGroups()).toHaveLength(0);
         await vi.waitFor(() => expect(a.org.store.getTask(bg.taskIds[0]!)?.status).toBe('succeeded'),{timeout:2000});
-        expect(call({action:'wait', taskIds:bg.taskIds}).results?.[0]?.evidence).toContain('verified');
+        const answer = call({action:'wait', taskIds:bg.taskIds}).results?.[0];
+        expect(answer?.evidence).toContain('verified');
+        expect(answer).toMatchObject({author:'p/assistant',material:{assigned:1,read:1,current:2,needsReview:true}});
+        expect(answer).not.toHaveProperty('evidenceRef');
         expect(() => call({action:'share',itemId:'plan',revision:1,patch:{choice:'stale'}})).toThrow();
         expect(call({action:'share',itemId:'plan'})).toMatchObject({revision:2,content:{choice:'B',keep:'kept'}});
         order.push('continued');
@@ -1044,7 +1047,8 @@ it('starts background requests before the caller yields and returns completed wo
   expect(a.org.store.listInboxDeliveries({recipientAgentId:'chief',status:'queued'})).toMatchObject([{body:'progress note'}]);
   await a.restart();
   const tasks = a.org.store.listTasks();
-  expect(tasks[1]).toMatchObject({helper:{parent:tasks[0]!.taskId,background:true,action:'review'},readOnly:true,delivery:'auto'});
+  expect(tasks[1]).toMatchObject({helper:{parent:tasks[0]!.taskId,background:true,action:'review',
+    itemRevision:1,read:{revision:1}},readOnly:true,delivery:'auto'});
 });
 
 it('lets a Worker engage another Worker directly, wait later and request fixes in a narrower directory', async () => {
@@ -1289,6 +1293,8 @@ it('carries only the selected draft into two read-only rounds, then returns the 
       } else if (id==='chief' && round===2) {
         const item=a.collaborate(id,{action:'share',itemId:'plan'});
         expect(item.content?.text).toBe('pinned draft');
+        expect(ctx.prompt).toContain('"scope":"council","itemId":"plan","read":1,"current":2,"needsReview":true');
+        expect(ctx.prompt).toContain('勿当作最新稿已通过');
         for(const agent of reviewers)expect(ctx.prompt).toContain(agent+' round 1');
         const report=store.listArtifacts().find(r=>r.evidence?.startsWith('main/codex round 1'))!;
         expect(report.evidence!.length).toBeLessThanOrEqual(8000);
@@ -1298,14 +1304,19 @@ it('carries only the selected draft into two read-only rounds, then returns the 
         expect(router.callTool(token,'agora_context',{evidenceRef:report.artifactId})).toMatchObject({evidence:longReport});
         expect(()=>router.callTool(token,'agora_context',{evidenceRef:'not-in-this-task'})).toThrow();
         a.collaborate(id,{action:'share',itemId:'plan',revision:item.revision,text:'updated after review'});
+        expect(()=>a.collaborate(id,{action:'review',agents:reviewers,text:'stale',itemId:'plan',revision:1})).toThrow(/Revision conflict/);
         a.collaborate(id,{action:'review',agents:reviewers,text:'cross-check',itemId:'plan',required:true});
       } else if (id==='chief') {
         for(const agent of reviewers)expect(ctx.prompt).toContain(agent+' round 2');
+        expect(ctx.prompt).toContain('"scope":"task","itemId":"plan","assigned":2,"read":2,"current":2,"needsReview":false');
+        expect(ctx.prompt).not.toContain('main/codex round 1');
       } else if (round===1) {
         expect(ctx.prompt).toContain('pinned draft');
         expect(ctx.prompt).not.toMatch(/changed later|unrelated material/);
       } else {
-        expect(a.collaborate(id,{action:'share',itemId:'plan'}).content?.text).toBe('updated after review');
+        expect(ctx.prompt).toContain('已附完整待审正文');
+        expect(ctx.prompt).toContain('updated after review');
+        expect(ctx.prompt).not.toContain('unrelated material');
       }
     } catch(e) { errors.push(e); throw e; }
     ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,
@@ -1367,4 +1378,44 @@ it('lets Chief continue with exactly one requested reviewer and asks for a decis
   const instructions = a.open.mock.calls[0]![0].systemPrompt;
   expect(instructions).toContain('用户的语言');
   expect(instructions).toContain('## 技术细节');
+});
+
+it('identifies an updated draft at read time and at resume, without forcing another round', async () => {
+  const a = await setup(true);
+  const errors:unknown[] = [];
+  const report = 'Evidence for v2. ' + 'details '.repeat(330) + 'important tail';
+  const {store} = a.org;
+  const auth = new AgentTokenAuthority('revision-evidence-test');
+  a.turns.mockImplementation(async ctx=>{
+    const id = ctx.hostSessionId.split(':')[1]!;
+    const call = (args:Record<string,unknown>)=>a.collaborate(id,args);
+    try {
+      if (id==='chief' && !ctx.prompt.includes('acceptedResults=')) {
+        call({action:'spawn',agent:'critic'});
+        call({action:'share',itemId:'plan',revision:0,text:'first draft'});
+        call({action:'review',agent:'critic',itemId:'plan',revision:1,text:'verify refund retries'});
+        call({action:'share',itemId:'plan',revision:1,text:'updated draft'});
+      } else if (id==='main/critic') {
+        expect(ctx.prompt).toContain('"assigned":1,"current":2');
+        expect(ctx.prompt).toContain('派单后材料已变化');
+        expect(()=>call({action:'share',itemId:'plan',revision:1})).toThrow(/Revision conflict/);
+        expect(call({action:'share',itemId:'plan'})).toMatchObject({assigned:1,revision:2,notice:expect.any(String),
+          content:{text:'updated draft'}});
+        call({action:'share',itemId:'plan',revision:2,text:'draft three'});
+      } else {
+        expect(ctx.prompt).toContain('"assigned":1,"read":2,"current":3,"needsReview":true');
+        expect(ctx.prompt).toContain('Evidence for v2');
+        expect(ctx.prompt).not.toContain('important tail');
+        const ref = /"evidenceRef":"([^"]+)"/.exec(ctx.prompt)![1]!;
+        const router = new RoleScopedMcpRouter(a.org,auth);
+        const evidence = router.callTool(auth.issue(store.getPrincipal('chief')!),'agora_context',{evidenceRef:ref});
+        expect(evidence).toMatchObject({evidence:report,author:'main/critic',material:{read:2,current:3,needsReview:true}});
+      }
+    } catch(e) { errors.push(e); }
+    ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:200,
+      finalText:id==='main/critic'?report:'done'});
+  });
+  const result = await a.cli('run','review a draft','--json');
+  expect(errors).toEqual([]);
+  expect(result.data).toMatchObject({status:'succeeded',totalTurnsUsed:3});
 });

@@ -93,7 +93,7 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       commandId:'string', items:{type:'array', minItems:1, items:{type:'object',required:['handlerAgentId'],
         properties:{handlerAgentId:{type:'string'},targetTaskId:{type:'string'},contractId:{type:'string'},
           versionConstraint:{type:'string'},summary:{type:'string'}}}},
-      quorum:{type:'object',properties:{mode:choices('all','any','count'),threshold:{type:'integer',minimum:1}}},
+      quorum:{type:'object',required:['mode','threshold'],properties:{mode:choices('all','any','count'),threshold:{type:'integer',minimum:1}}},
       partialPolicy:choices('fail','use_partial'), internalRequestId: 'string', externalRequestId: 'string', requestId: 'string',
       toProjectId: 'string', toPmId: 'string', contractId: 'string', versionConstraint: 'string',
       summary: 'string', offeredRevision: 'number', offeredPayload: 'string', adoptedRevision: 'number',
@@ -189,6 +189,17 @@ export function sessionCatalog(role: AgentRole, profile: Profile,
       t = restrict(t, frozen ? ['read'] : role === 'chief' ? ['read','write','list_contracts'] : ['read','write'],
         ['schemaPayload','changelog',...(role === 'worker' || frozen ? ['contractId'] : []),
           ...(frozen ? ['text','patch','content','revision','commandId'] : [])], frozen ? '仅可读取本项目看板。' : t.description);
+    if (name === 'agora_dependency') {
+      const external = role === 'pm';
+      const actions = ['list','resolve_internal',...(executing ? ['request'] : []),
+        ...(external ? ['request_external','offer','adopt','reject_offer'] : [])];
+      t = restrict(t,actions,[
+        ...(executing ? [] : ['items','quorum','partialPolicy']),
+        ...(external ? [] : ['internalRequestId','externalRequestId','toProjectId','toPmId','contractId','versionConstraint',
+          'summary','offeredRevision','offeredPayload','boardItemId','expectedBoardRevision','reason']),
+        ...(external || executing ? [] : ['deadlineMs']),
+      ],executing ? t.description : '查看或处理已登记的依赖。跨项目提议和采纳由 PM 处理。');
+    }
     if (name === 'agora_collaborate' && profile === 'readonly')
       t = restrict(t,['message','ask','review','delegate','spawn','share','wait'],['fix','worktree','scopeDir','reviewerWorkerId'],
         '只读协作。用 agent 或 agents 指定成员，text 写问题。share 按 itemId 读取，用 revision 和 text 或 patch 修改任务草稿。review 可用 workerModels 邀请同伴，required 表示必需。默认等待，wait:false 可稍后等待 taskIds。');

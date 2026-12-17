@@ -89,6 +89,8 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     expect(() => router.callTool(pm1Tok,'agora_handoff',{action:'consult'})).toThrow();
     expect(() => router.callTool(chiefTok,'agora_board',{action:'typo',itemId:'accidental'})).toThrow();
     expect(orch.store.getBoardItem('council','accidental')).toBeNull();
+    expect(router.callTool(w1Tok,'agora_more',{name:'agora_dependency'})).toMatchObject({
+      inputSchema:{properties:{action:{enum:['list','resolve_internal']}}}});
     const initial = router.catalogDigest(pm1);
     orch.store.setSetting('org.frozen',['p1']);
     expect(router.catalogDigest(pm1)).not.toBe(initial);

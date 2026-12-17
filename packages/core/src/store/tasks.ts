@@ -63,6 +63,13 @@ export abstract class TasksStore extends SqlStore {
     return this.one('tasks', { taskId });
   }
 
+  recordReviewRead(task: StoredTask, attemptId: string, revision: number) {
+    const {helper} = task;
+    if (helper?.action !== 'review' || !helper.itemId ||
+        (helper.read?.attemptId === attemptId && helper.read.revision === revision)) return;
+    this.patch('tasks','task_id',task.taskId,{helper:{...helper,read:{attemptId,revision}}},['helper']);
+  }
+
   listTasks(filter?: { waveId?: string; projectId?: string; status?: TaskStatus }): StoredTask[] {
     return this.filtered('tasks', filter, ['waveId', 'projectId', 'status']);
   }

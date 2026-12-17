@@ -6,7 +6,10 @@ export const clippedReply = '…（完整回答见会话）';
 
 export interface StoredTask extends Task {
   readonly delivery?: ReviewMode;
-  readonly helper?: { parent: string; action: 'ask' | 'review' | 'delegate'; itemId?: string; background?: boolean };
+  readonly helper?: {
+    parent: string; action: 'ask' | 'review' | 'delegate'; background?: boolean;
+    itemId?: string; itemRevision?: number; read?: { attemptId:string; revision:number };
+  };
   readonly projectEpoch?: number;
   readonly prePauseStatus: TaskStatus | null;
   readonly pausedAt: number | null;

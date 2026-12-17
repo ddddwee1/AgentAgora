@@ -147,7 +147,9 @@ export class RoleScopedMcpRouter {
             (view !== undefined && (args.evidenceRef !== undefined || typeof view !== 'string' || !['tasks','history','roster'].includes(view))))
           throw new PolicyForbiddenError('请选择 tasks、history、roster 或单传 evidenceRef');
         if (view === 'roster') {
-          return {agents:policyGate.filterVisibleRoster(principal).map(({agentId, role, projectId}) =>
+          const wave = org.memberWave(principal.agentId);
+          return {agents:policyGate.filterVisibleRoster(principal)
+            .filter(p => !p.ownerWaveId || p.ownerWaveId === wave).map(({agentId, role, projectId}) =>
             ({agentId,role,projectId,busy:org.isAgentBusy(agentId)}))};
         }
         if (args.evidenceRef !== undefined) {
@@ -470,6 +472,8 @@ export class RoleScopedMcpRouter {
 
         if (action === 'resolve_internal') {
           const requestId = String(args.requestId);
+          if (typeof args.stage !== 'string' || !['adopted','rejected','cancelled','timed_out'].includes(args.stage))
+            throw new Error('请指定有效的依赖处理结果');
           if (store.getDependency(requestId)?.contractId === 'human-plan-approval') {
             throw new PolicyForbiddenError('Human plan approval gates can only be settled via human approval decision');
           }

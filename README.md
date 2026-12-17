@@ -75,6 +75,8 @@ Chief、PM 和 Worker 可以在同一物理根目录内直接找人，跨项目�
 /run --read-only 先拟一份方案，一次邀请 GPT 和 Gemini 分别评审。复审只发改动和剩余分歧，最后汇总。
 ```
 
+复审时可以说「第二稿只改了重试策略，请原审阅者核对重复退款风险」。Agora 会带上派单时的修订号，并在读取和汇总时核对材料。草稿已变更或无法确认读过当前稿时，Chief 会收到待核对提示。首审快照和任务内草稿各自计版。短草稿可以随复审任务一起送达，长材料按需读取。需要重新全面检查时可直接提出。
+
 普通咨询和只读评审默认是可选意见。失败会在回执中显示，主任务仍可完成。委派和协作修复默认必须完成。模型通过 `required: true` 标明必需的协作，通过 `wait: false` 选择后台执行。用户明确要求的成员与分工应落实到派单中。
 
 需要独立把关时用 `--review required` 或指定验收人。受邀直接修复的人属于共同作者，不能独立验收同一份交付。
@@ -571,7 +573,9 @@ agora upgrade status --json
 
 ### 单独测试开发版
 
-改动期间先跑相关测试，例如 `pnpm exec vitest run packages/mcp-server/src/__tests__/peer-review.test.ts`。工作区依赖已安装时，可让受限 Worker 跑 `pnpm verify:worker`。它会临时隔离测试配置，完成类型检查、构建和可移植的单元测试，并列出仍需宿主机运行的部分。输出中的 `PARTIAL` 只说明局部验证通过。
+改动期间先跑相关测试，例如 `pnpm exec vitest run packages/mcp-server/src/__tests__/peer-review.test.ts`。离线比较各角色工具说明和调用结果可运行 `pnpm build && node scripts/benchmark-baseline.mjs --out tmp/benchmark.json`。`docs/benchmarks/v011-tools.json` 保留 v0.11 的对照样例。字符数衡量工具说明长度，模型用量以实际会话为准。
+
+工作区依赖已安装时，可让受限 Worker 跑 `pnpm verify:worker`。它会临时隔离测试配置，完成类型检查、构建和可移植的单元测试，并列出仍需宿主机运行的部分。输出中的 `PARTIAL` 只说明局部验证通过。
 
 最终版本在宿主机执行以下命令。完整验证共用一次构建，覆盖类型检查、全部离线单元测试、回归和 Remote。升级流程在独立目录执行同一组检查。需要真实模型调用的在线探测保持单独启用。
 
