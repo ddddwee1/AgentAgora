@@ -9,7 +9,7 @@ import type {
   ActorKey, AgentPrincipal, AgoraEvent, Artifact, ChannelMessage, EngineKind, InboxReconcileAction,
   McpServerSpec, PersistentWorkspaceEvent, ResolvedAgoraConfig, WaveRunSummary, WorkspaceSnapshot,
 } from '@agora/protocol';
-import { formatAgentActorKey, formatUserActorKey, nativeAllowOptions, parseAgoraConfig } from '@agora/protocol';
+import { ConcurrencyConfigSchema, formatAgentActorKey, formatUserActorKey, nativeAllowOptions, parseAgoraConfig } from '@agora/protocol';
 import { ApprovalHub, type UserInputPolicy } from './approvals/approval-hub.js';
 import { type Clock, SystemClock } from './clock.js';
 import { AgoraCoreError, AlreadyDecidedError, EntityNotFoundError, PolicyForbiddenError, StaleGenerationError } from './errors.js';
@@ -23,9 +23,9 @@ import { readConfig, fingerprint } from './org/config-file.js';
 import { TeamConfiguration } from './org/team.js';
 import { MemberModels, resolveModel, type ModelInput } from './org/models.js';
 import { TopologyManager } from './org/topology-manager.js';
-import { PolicyGate, formatPmDmScope, parsePmDmProjects } from './policy/policy-gate.js';
+import { PolicyGate } from './policy/policy-gate.js';
 import { ReconciliationManager, RECONCILIATION_COMPLETED_EVENT } from './reconcile/reconciliation-manager.js';
-import { ThreePoolScheduler } from './scheduler/three-pool-scheduler.js';
+import { TurnScheduler } from './scheduler/turn-scheduler.js';
 import { WaveTracker } from './scheduler/wave-tracker.js';
 import { type InboxDeliveryRecord, type InboxDeliveryStatus, type StoredTask, WorkspaceStateStore } from './store/state-store.js';
 import { WaitGroupEngine } from './waitgroup/waitgroup-engine.js';
@@ -77,7 +77,7 @@ export class AgoraOrchestrator {
   readonly approvalHub: ApprovalHub;
   readonly reconciliationManager: ReconciliationManager;
   readonly waveTracker: WaveTracker;
-  readonly scheduler: ThreePoolScheduler;
+  readonly scheduler: TurnScheduler;
   readonly topologyManager: TopologyManager;
   readonly worktreeManager: WorktreeManager;
   readonly parallel: ParallelWorktrees;
@@ -166,7 +166,8 @@ export class AgoraOrchestrator {
         }
       },
     });
-    this.effectiveConfig = options.config ?? this.store.getSetting<ResolvedAgoraConfig>('config') ?? parseAgoraConfig({});
+    const config = options.config ?? this.store.getSetting<ResolvedAgoraConfig>('config') ?? parseAgoraConfig({});
+    this.effectiveConfig = {...config, runtime: {...config.runtime, concurrency:ConcurrencyConfigSchema.parse(config.runtime.concurrency)}};
     this.policyGate = new PolicyGate(this.store);
     this.lockManager = new DirectoryWriteLockManager(this.store, this.clock);
     this.lockManager.onUnlocked(() => this.notifyWaveWakeups());
@@ -174,7 +175,6 @@ export class AgoraOrchestrator {
       store: this.store,
       policyGate: this.policyGate,
       clock: this.clock,
-      maxPendingWaitGroups: this.config.runtime.maxPendingWaitGroups,
     });
     this.approvalHub = new ApprovalHub(this.store, this.clock);
     this.reconciliationManager = new ReconciliationManager(this.store, this.lockManager, {
@@ -195,7 +195,7 @@ export class AgoraOrchestrator {
       hasLiveWaveExecution: (waveId) => this.hasLiveExecutionsForWave(waveId),
       isWorktreeOperationActive: (intentId) => this.worktreeManager?.isOperationActive(intentId) ?? false,
     });
-    this.scheduler = new ThreePoolScheduler({
+    this.scheduler = new TurnScheduler({
       workspaceId: options.workspaceId,
       concurrency: this.config.runtime.concurrency,
       maxResidentProcesses: this.config.runtime.maxResidentProcesses,
@@ -545,15 +545,14 @@ export class AgoraOrchestrator {
   }
 
   get userConversationActive() {
-    return this.conversation ? !this.conversation.readOnly : [...this.sessions.activeTaskExecutions.values()].some(e =>
-      e.turnDispatched && !!e.targetDir && this.store.getSetting('interactive:' + e.taskId) === true);
+    return !!this.conversation && !this.conversation.readOnly;
   }
 
-  async converse(agentId: string, goal: string, readOnly: boolean) {
+  async converse(agentId: string, goal: string, readOnly: boolean, waveId = 'wave-'+randomUUID()) {
     if (this.conversation || this.isAgentBusy(agentId)) conflict('SESSION_BUSY', 'Chief is busy');
-    const waveId = 'wave-' + randomUUID().slice(0, 8);
     const projects = this.team.routing();
-    const action = (readOnly ? '仅做只读分析。' : '') + '讨论直接回答。用 agora_collaborate 协作。单次咨询用 ask，需你汇总或复审用 review，实施用 delegate。需要共享时用 agora_board 写入 revision=0 的条目，协作传 itemId。按指定人数、型号和范围邀请。已知项目和成员时直接调用，不必先查目录。派单后由系统接续，不轮询。';
+    const action = (readOnly ? '本次只读。' : '明确要你修改文件时，第一步直接调用 agora_collaborate(action="delegate",agent="chief",text=原始要求)，随即结束本轮。检查文件与验证留给自己的执行轮。') +
+      '讨论直接回答。仅按需查资料。找人用 agora_collaborate，ask 单次答复，review 由你汇总，delegate 委派。';
     this.conversation = { agentId, goal, waveId, readOnly };
     try {
       const result = await this.dispatchCoordinationTurn(agentId, {
@@ -591,19 +590,7 @@ export class AgoraOrchestrator {
   }
 
   private canPrincipalReceiveScope(principal: AgentPrincipal, scope: string): boolean {
-    if (principal.allowedScopes.includes(scope)) return true;
-    if (principal.role === 'pm' && principal.projectId) {
-      const pair = parsePmDmProjects(scope);
-      if (
-        pair &&
-        pair[0] !== pair[1] &&
-        formatPmDmScope(pair[0], pair[1]) === scope &&
-        (pair[0] === principal.projectId || pair[1] === principal.projectId)
-      ) {
-        return true;
-      }
-    }
-    return false;
+    return principal.allowedScopes.includes(scope);
   }
 
   /**
@@ -648,27 +635,14 @@ export class AgoraOrchestrator {
         this.policyGate.assertCanSendMessage(effectiveCaller, params.scopeId, params.toAgentId);
       }
 
-      const explicitOriginWave =
-        typeof params.metadata?.originWaveId === 'string' && params.metadata.originWaveId.trim()
-          ? params.metadata.originWaveId.trim()
-          : undefined;
-      const originWaveId =
-        params.scopeId.startsWith('pm-dm:') && effectiveCaller && !explicitOriginWave
-          ? this.memberWave(effectiveCaller.agentId)
-          : undefined;
-      const effectiveMetadata = originWaveId
-        ? { ...(params.metadata ?? {}), originWaveId }
-        : params.metadata;
+      if (!['root','council'].includes(params.scopeId) && !/^project:.+/.test(params.scopeId)) deny('未知频道');
       if (!params.toAgentId) {
-        if (!effectiveCaller && params.scopeId.startsWith('pm-dm:')) {
-          this.policyGate.assertValidPmDmSend(params.scopeId);
-        }
         const message = this.store.appendChannelMessage({
           scopeId: params.scopeId,
           fromActor: params.fromActor,
           toActor: null,
           body: params.body,
-          ...(effectiveMetadata ? { metadata: effectiveMetadata } : {}),
+          ...(params.metadata ? { metadata: params.metadata } : {}),
         });
         return { message, delivery: null };
       }
@@ -682,9 +656,6 @@ export class AgoraOrchestrator {
       ) {
         throw new StaleGenerationError(recipient.agentId, params.expectedRecipientGeneration, recipient.generation);
       }
-      if (params.scopeId.startsWith('pm-dm:')) {
-        this.policyGate.assertValidPmDmSend(params.scopeId, effectiveCaller, recipient);
-      }
       if (effectiveCaller && recipient.ownerWaveId && this.memberWave(effectiveCaller.agentId) !== recipient.ownerWaveId)
         deny('临时成员只接收所属目标的协作请求');
       if (!effectiveCaller) this.policyGate.assertCanReadChannel(recipient, params.scopeId);
@@ -693,7 +664,7 @@ export class AgoraOrchestrator {
         fromActor: params.fromActor,
         toActor: formatAgentActorKey(recipient.agentId),
         body: params.body,
-        ...(effectiveMetadata ? { metadata: effectiveMetadata } : {}),
+        ...(params.metadata ? { metadata: params.metadata } : {}),
       });
       const delivery = this.store.enqueueInboxDelivery({
         messageId: message.messageId,
@@ -999,32 +970,16 @@ export class AgoraOrchestrator {
     readonly attemptId: string;
     readonly waveId?: string;
   }): InboxDeliveryRecord[] {
-    const { principal, scopes, turnId, attemptId, waveId } = params;
+    const { principal, scopes, turnId, attemptId } = params;
     const allowed = scopes.filter((scope) => this.canPrincipalReceiveScope(principal, scope));
     if (!allowed.length) return [];
     return this.store.transaction(() => {
-      let waveProjectIds: Set<string> | undefined;
-      if (waveId !== undefined && allowed.some((s) => s.startsWith('pm-dm:'))) {
-        const waveTasks = this.store.listTasks({ waveId });
-        const waveTaskIds = new Set(waveTasks.map((t) => t.taskId));
-        waveProjectIds = new Set(waveTasks.map((t) => t.projectId));
-        for (const ext of this.store.listExternalDependencies()) {
-          if (ext.internalRequestId) {
-            const intDep = this.store.getDependency(ext.internalRequestId);
-            if (intDep && waveTaskIds.has(intDep.requesterTaskId)) {
-              waveProjectIds.add(ext.fromProjectId);
-              waveProjectIds.add(ext.toProjectId);
-            }
-          }
-        }
-      }
       return this.store.leaseInboxDeliveries({
         recipientAgentId: principal.agentId,
         generation: principal.generation,
         scopes: allowed,
         turnLease: turnId,
         leaseAttemptId: attemptId,
-        ...(waveId !== undefined ? { waveId, waveProjectIds } : {}),
       });
     });
   }
@@ -1087,8 +1042,8 @@ export class AgoraOrchestrator {
     return undefined;
   }
 
-  coordinatingContract(agentId: string) {
-    return [...this.sessions.activeCoordinationExecutions.values()].some(t=>t.agentId===agentId && t.coordinatingContract);
+  answeringRequest(agentId: string) {
+    return [...this.sessions.activeCoordinationExecutions.values()].some(t=>t.agentId===agentId && t.answeringRequest);
   }
 
   isReviewing(agentId: string) {
@@ -1556,7 +1511,6 @@ export class AgoraOrchestrator {
   async shutdown(): Promise<void> {
     this.libraryReads.abort();
     this.shuttingDown = true;
-    this.evolution.stop();
     for (const { timer } of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     this.notifyWaveWakeups();

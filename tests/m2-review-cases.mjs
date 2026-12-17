@@ -4,7 +4,7 @@
 //  2) reconciliation.completed online retirement & TUI refresh
 //  3) Daemon multi-workspace order-independent global concurrency & resident process cap aggregation
 //  4) Reliable transactional channel+inbox delivery ((messageId, generation, scope, turnLease)) replacing read-and-burn
-//  5) F5 cut runtime model YAML leak & promote default-inherit vs explicit persistRuntimeModel/pinRuntimeModel
+//  5) F5 cut runtime model YAML leak & explicit team templates
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -367,26 +367,26 @@ test('M2-DAEMON-CONC · 多工作区任意注册顺序全局并发与常驻上�
   };
 
   const d1 = new AgoraDaemonServer({ socketPath: '/tmp/m2r-d1.sock' });
-  d1.registerWorkspace(mk('w1', { chief: 1, pm: 1, worker: 2 }, 3));
-  d1.registerWorkspace(mk('w2', { chief: 2, pm: 4, worker: 5 }, 7));
+  d1.registerWorkspace(mk('w1', { interaction: 2, execution: 2 }, 3));
+  d1.registerWorkspace(mk('w2', { interaction: 6, execution: 5 }, 7));
 
   const d2 = new AgoraDaemonServer({ socketPath: '/tmp/m2r-d2.sock' });
-  d2.registerWorkspace(mk('w2', { chief: 2, pm: 4, worker: 5 }, 7));
-  d2.registerWorkspace(mk('w1', { chief: 1, pm: 1, worker: 2 }, 3));
+  d2.registerWorkspace(mk('w2', { interaction: 6, execution: 5 }, 7));
+  d2.registerWorkspace(mk('w1', { interaction: 2, execution: 2 }, 3));
 
-  assert.deepEqual(d1.getGlobalScheduler().getLimits(), { chief: 2, pm: 4, worker: 5 });
-  assert.deepEqual(d2.getGlobalScheduler().getLimits(), { chief: 2, pm: 4, worker: 5 });
+  assert.deepEqual(d1.getGlobalScheduler().getLimits(), { interaction: 6, execution: 5 });
+  assert.deepEqual(d2.getGlobalScheduler().getLimits(), { interaction: 6, execution: 5 });
   assert.equal(d1.getGlobalScheduler().getMaxResidentProcesses(), 7);
   assert.equal(d2.getGlobalScheduler().getMaxResidentProcesses(), 7);
 
   const dExplicit = new AgoraDaemonServer({
     socketPath: '/tmp/m2r-d3.sock',
-    globalConcurrency: { chief: 1, pm: 2, worker: 3 },
+    globalConcurrency: { interaction: 3, execution: 3 },
     globalMaxResidentProcesses: 4,
   });
-  dExplicit.registerWorkspace(mk('big', { chief: 4, pm: 6, worker: 9 }, 12));
-  dExplicit.registerWorkspace(mk('small', { chief: 1, pm: 1, worker: 1 }, 2));
-  assert.deepEqual(dExplicit.getGlobalScheduler().getLimits(), { chief: 1, pm: 2, worker: 3 });
+  dExplicit.registerWorkspace(mk('big', { interaction: 10, execution: 9 }, 12));
+  dExplicit.registerWorkspace(mk('small', { interaction: 2, execution: 1 }, 2));
+  assert.deepEqual(dExplicit.getGlobalScheduler().getLimits(), { interaction: 3, execution: 3 });
   assert.equal(dExplicit.getGlobalScheduler().getMaxResidentProcesses(), 4);
 });
 
@@ -482,7 +482,7 @@ test('M2-INBOX · 同事务写入、派发前失败回滚 queued、崩溃/未知
   assert.equal(r2.store.getInboxDelivery('cross-scope-cli', 'core/named')?.status, 'queued');
 });
 
-test('M2-F5-YAML · 运行期切模不回写 YAML，promote 默认继承声明且显式选项可固化', async (t) => {
+test('M2-F5-YAML · 运行期切模不回写 YAML，保留成员只保存显式声明', async (t) => {
   const f = createGitFixture(t);
   const chief = f.org.store.getPrincipal('chief');
   const pm = f.org.store.getPrincipal('core/pm');
@@ -500,8 +500,7 @@ test('M2-F5-YAML · 运行期切模不回写 YAML，promote 默认继承声明�
   assert.deepEqual(f.org.config.projects.core.pm, { adapter: 'codex-app-server', model: 'lead', effort: 'high' });
   assert.equal(f.org.config.projects.cli.pm, undefined);
 
-  // Ephemeral helpers promoted via team.promote, org.update_worker, and agora_configure(promote)
-  const wave = f.org.store.createWave({ goal: 'promote f5' });
+  const wave = f.org.store.createWave({ goal: 'keep helper' });
   f.org.ensureRequestedWorkers(wave.waveId, pm, ['core/p-def', 'core/p-pin', 'core/r-def', 'core/r-pin'], {
     'core/p-def': { engineKind: 'agy-acp', model: 'gemini-4-neon-low', effort: 'low' },
     'core/p-pin': { engineKind: 'agy-acp', model: 'gemini-4-neon-high', effort: 'high' },
@@ -509,27 +508,11 @@ test('M2-F5-YAML · 运行期切模不回写 YAML，promote 默认继承声明�
     'core/r-pin': { engineKind: 'agy-acp', model: 'gemini-4-carbon-medium', effort: 'medium' },
   });
 
-  f.org.team.promote(chief, 'core/p-def');
-  f.org.team.promote(chief, 'core/p-pin', { persistRuntimeModel: true });
-
-  const user = new UserWorkspace(f.org);
-  const auth = new AgentTokenAuthority('m2r-auth-secret-key-01');
-  const router = new RoleScopedMcpRouter(f.org, auth);
-  const reqDef = DaemonRpcRequestSchema.parse({
-    id: 1,
-    method: 'org.update_worker',
-    params: { projectId: 'core', agentId: 'core/r-def', promote: true },
-  });
-  await routeWorkspace(reqDef, f.org, user, formatUserActorKey('op'), 'cmd-u-def', router, () => {}, () => {});
-
-  f.setOnTurn(async () => {
-    router.callTool(auth.issue(chief), 'agora_configure', {
-      action: 'promote',
-      agent: 'core/r-pin',
-      pinRuntimeModel: true,
-    });
-  });
-  await f.org.converse('chief', 'pin helper', false);
+  f.org.team.configure(chief, 'keep-members', JSON.stringify({ projects: { core: { workers: {
+    'p-def': {}, 'r-def': {},
+    'p-pin': { adapter: 'agy-acp', model: 'gemini-4-neon-high', effort: 'high' },
+    'r-pin': { adapter: 'agy-acp', model: 'gemini-4-carbon-medium', effort: 'medium' },
+  } } } }), false);
 
   const afterPromoteYaml = readFileSync(f.configFile, 'utf8');
   assert.ok(!afterPromoteYaml.includes('gemini-4-neon-low'));
@@ -541,8 +524,8 @@ test('M2-F5-YAML · 运行期切模不回写 YAML，promote 默认继承声明�
   restarted.models.refresh();
   assert.deepEqual(restarted.config.projects.core.pm, { adapter: 'codex-app-server', model: 'lead', effort: 'high' });
   assert.equal(restarted.config.projects.cli.pm, undefined);
-  assert.deepEqual(restarted.config.projects.core.workers['p-def'], { adapter: 'codex-app-server' });
-  assert.deepEqual(restarted.config.projects.core.workers['r-def'], { adapter: 'codex-app-server' });
+  assert.deepEqual(restarted.config.projects.core.workers['p-def'], {});
+  assert.deepEqual(restarted.config.projects.core.workers['r-def'], {});
   assert.deepEqual(restarted.config.projects.core.workers['p-pin'], {
     adapter: 'agy-acp',
     model: 'gemini-4-neon-high',
@@ -559,7 +542,7 @@ test('M2-F5-YAML · 运行期切模不回写 YAML，promote 默认继承声明�
   assert.equal(restarted.models.list().find((m) => m.agentId === 'core/r-pin')?.model, 'gemini-4-carbon-medium');
 });
 
-test('M2-R3-REGRESSIONS · 手动合并崩溃禁旧候选结项、observe只读、幂等键预留、订阅抛错隔离与pm-dm生产投递', async (t) => {
+test('M2-R3-REGRESSIONS · 手动合并崩溃禁旧候选结项、observe只读、幂等键预留、订阅抛错隔离与定向投递', async (t) => {
   const f = createGitFixture(t);
   const wave = f.org.store.createWave({ goal: 'r3 regressions' });
   const pm = f.org.store.getPrincipal('core/pm');
@@ -661,11 +644,11 @@ test('M2-R3-REGRESSIONS · 手动合并崩溃禁旧候选结项、observe只读�
   const replayed = r1.worktreeManager.mergeWorktree(pm1, 'r3m-merge-cmd', { worktreeId: wt.worktreeId, approvedSha: shaA });
   assert.equal(replayed.replayed, true);
 
-  // R1-P1-5: real MCP pm-dm:cli__core directed message delivered by production WaveDriver in isolated pm-dm scope
+  // Directed messages arrive on the recipient's next turn, without an extra dispatch.
   const auth = new AgentTokenAuthority('r3m-mcp-secret-key-01');
   const router = new RoleScopedMcpRouter(r1, auth);
   const dmSent = router.callTool(auth.issue(pm1), 'agora_collaborate', {action:'message',
-    scopeId: 'pm-dm:cli__core',
+    scopeId: 'council',
     agent: 'cli/pm',
     text: '[R3M_PM_DM_MSG]',
   });
@@ -676,19 +659,13 @@ test('M2-R3-REGRESSIONS · 手动合并崩溃禁旧候选结项、observe只读�
     ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ok', timestamp: f.clock.now() });
   });
   await r1.dispatchCoordinationTurn('cli/pm', { scope: 'project:cli', prompt: 'cli proj' });
-  await r1.dispatchCoordinationTurn('cli/pm', { scope: 'council', prompt: 'cli council' });
   assert.equal(r1.store.getInboxDelivery(dmSent.message.messageId, 'cli/pm')?.status, 'queued');
-  const wDm = r1.store.createWave({ goal: 'dm wave' });
-  const tWait = r1.store.createTask({
-    waveId: wDm.waveId, projectId: 'core', title: 'Wait', assignee: 'core/named', acceptor: 'core/pm', acceptanceCriteria: 'ok',
-  });
-  r1.store.updateTask(tWait.taskId, { status: 'waiting_dependency' });
-  await r1.runWave(wDm.waveId, { maxTicks: 3 });
-  assert.ok(dmPrompts.some((p) => p.startsWith('[COORD:PM_DM]') && p.includes('[R3M_PM_DM_MSG]')));
+  await r1.dispatchCoordinationTurn('cli/pm', { scope: 'council', prompt: 'cli council' });
+  assert.equal(dmPrompts.filter(p => p.includes('[R3M_PM_DM_MSG]')).length, 1);
   assert.equal(r1.store.getInboxDelivery(dmSent.message.messageId, 'cli/pm')?.status, 'confirmed');
 });
 
-test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌套回滚与未外发三分支核对、ls-files失败保护、ownerToken会话互斥、预算耗尽待复验与无waveId拒租私聊', async (t) => {
+test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌套回滚与未外发三分支核对、ls-files失败保护、ownerToken会话互斥、预算耗尽待复验与定向投递', async (t) => {
   // 1) R2-NEW-P0 + R5-NEW-P1-2: cumulative non-ancestral merges with pending merge verification
   {
     const f = createGitFixture(t);
@@ -845,34 +822,20 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
     orch.topologyManager.createProject(chief, 'r6d-p2', { projectId: 'p2', name: 'P2', rootDir: p2Dir });
     orch.topologyManager.createWorker(p1Pm, 'r6d-w1', { agentId: 'p1/w1' });
 
-    // R5-NEW-P2-1: waveId-less direct dispatch MUST NOT lease originWaveId-bound pm-dm
+    // Directed notes reach the next matching inbox without starting a new turn.
     const wa = orch.store.createWave({ waveId: 'wv-r6d-a', goal: 'wa' });
     const dmWave = orch.sendChannelMessage({
-      caller: p1Pm, scopeId: 'pm-dm:p1__p2', fromActor: 'agent:p1/pm', toAgentId: 'p2/pm',
-      body: '[R6D_WAVE_DM]', metadata: { originWaveId: wa.waveId },
+      caller: p1Pm, scopeId: 'council', fromActor: 'agent:p1/pm', toAgentId: 'p2/pm',
+      body: '[R6D_WAVE_DM]',
     });
     const seen = [];
     onTurn = async (ctx) => {
       seen.push(ctx.prompt);
       ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ok', timestamp: clock.now() });
     };
-    await orch.dispatchCoordinationTurn('p2/pm', { scope: 'pm-dm:p1__p2', prompt: 'no-wave' });
-    assert.ok(!seen[0].includes('[R6D_WAVE_DM]'));
-    assert.equal(orch.store.getInboxDelivery(dmWave.message.messageId, 'p2/pm')?.status, 'queued');
-
-    // Unconditional malformed/self pm-dm rejection without waveId
-    const badDm = orch.store.appendChannelMessage({
-      scopeId: 'pm-dm:p2__p1', fromActor: 'agent:p1/pm', toActor: 'agent:p2/pm', body: '[BAD_ORDER]',
-    });
-    orch.store.enqueueInboxDelivery({
-      messageId: badDm.messageId, recipientAgentId: 'p2/pm', generation: 1, scope: 'pm-dm:p2__p1', body: '[BAD_ORDER]',
-    });
-    assert.deepEqual(
-      orch.store.leaseInboxDeliveries({
-        recipientAgentId: 'p2/pm', generation: 1, scopes: ['pm-dm:p2__p1'], turnLease: 'r6d-bad', leaseAttemptId: 'coord:r6d-bad',
-      }),
-      [],
-    );
+    await orch.dispatchCoordinationTurn('p2/pm', { scope: 'council', prompt: 'no-wave' });
+    assert.ok(seen[0].includes('[R6D_WAVE_DM]'));
+    assert.equal(orch.store.getInboxDelivery(dmWave.message.messageId, 'p2/pm')?.status, 'confirmed');
 
     // R2-NEW-P0 strict check on compiled dist: explicit adopt on pending 0-artifact target MUST block dispatchTaskAttempt!
     const pendTarget = orch.store.createTask({
@@ -923,31 +886,11 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
     );
     assert.equal(orch.store.getExecutionIntent(ei.intentId)?.status, 'needs_reconciliation');
 
-    // R7 (R6-NEW-P1-3): Direct sendChannelMessage with agent:* and omitted caller rejects self pm-dm
+    // R7 (R6-NEW-P1-3): Direct sendChannelMessage with agent:* and omitted caller rejects a removed channel scope
     assert.throws(
       () => orch.sendChannelMessage({ scopeId: 'pm-dm:p1__p2', fromActor: 'agent:p1/pm', toAgentId: 'p1/pm', body: 'self' }),
       PolicyForbiddenError,
     );
-
-    // R7 (R5-NEW-P2-1): leaseInboxDeliveries enforces waveProjectIds on non-wave pm-dm even when waveId is omitted
-    const noWaveDm = orch.sendChannelMessage({
-      caller: p1Pm, scopeId: 'pm-dm:p1__p2', fromActor: 'agent:p1/pm', toAgentId: 'p2/pm', body: '[R7D_PROJ_FILTER]',
-    });
-    assert.deepEqual(
-      orch.store.leaseInboxDeliveries({
-        recipientAgentId: 'p2/pm', generation: 1, scopes: ['pm-dm:p1__p2'], turnLease: 'r7d-unrel', leaseAttemptId: 'coord:r7d-unrel',
-        waveProjectIds: new Set(['p3']),
-      }),
-      [],
-    );
-    assert.equal(
-      orch.store.leaseInboxDeliveries({
-        recipientAgentId: 'p2/pm', generation: 1, scopes: ['pm-dm:p1__p2'], turnLease: 'r7d-match', leaseAttemptId: 'coord:r7d-match',
-        waveProjectIds: new Set(['p1']),
-      }).length,
-      1,
-    );
-    assert.ok(noWaveDm.message.messageId);
 
     const aborted = orch.reconciliationManager.reconcile('user:op', 'r6d-ab', { intentId: ei.intentId, action: 'abort', expectedWriteGeneration: ei.writeGeneration });
     assert.equal(aborted.resultingTaskStatus, 'failed');

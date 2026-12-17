@@ -20,10 +20,8 @@ export function undoCutover(journal: Cutover) {
 
 export function inspectProject(org: AgoraOrchestrator, projectId: string) {
   const {store} = org;
-  const contracts = [...new Set(store.listContracts().map(c => c.contractId))]
-    .filter(id => store.contractOwner(id)?.projectId === projectId).map(id => store.getContract(id)!);
   return {
-    projectId, contracts,
+    projectId,
     board: store.listBoardItems('project:' + projectId),
   };
 }
@@ -34,15 +32,7 @@ export function validateAllocation(org: AgoraOrchestrator, plan: ReorgPlan, allo
     if (!id || !targets.has(id)) throw new Error('缺少有效的目标项目 ' + (id ?? ''));
   };
   for (const id of Object.keys(allocation.onboardingBriefs)) valid(id);
-  for (const { projectId } of plan.targets)
-    if (!Object.hasOwn(allocation.onboardingBriefs, projectId)) throw new Error('缺少入职简报 ' + projectId);
   const sources = new Map(plan.sources.map(id => [id, inspectProject(org, id)]));
-  const contracts = new Set([...sources.values()].flatMap(s => s.contracts.map(c => c.contractId)));
-  for (const item of allocation.contractTransfers) {
-    if (!contracts.delete(item.contractId) || (item.deprecate && item.targetProjectId)) throw new Error('契约移交冲突 ' + item.contractId);
-    if (!item.deprecate) valid(item.targetProjectId);
-  }
-  if (contracts.size) throw new Error('未处理的契约 ' + [...contracts].join(', '));
   const keys = new Set<string>();
   const unique = (key: string) => {
     if (keys.has(key)) throw new Error('重复分配 ' + key);

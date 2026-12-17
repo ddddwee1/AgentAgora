@@ -1,8 +1,8 @@
 import { fields } from '../support.js';
 import type {
-  ActorKey, AgentPrincipal, ApprovalRecord, Artifact, Attempt, ChannelMessage, ContractRecord,
-  ExecutionIntent, ExternalDependencyRecord, PersistentWorkspaceEvent, ProjectRecord, ResumeIntent,
-  TaskContractAdoption, TurnRecord, UserInputRecord, WaitGroup, WorktreeRecord,
+  ActorKey, AgentPrincipal, ApprovalRecord, Artifact, Attempt, ChannelMessage,
+  ExecutionIntent, PersistentWorkspaceEvent, ProjectRecord, ResumeIntent,
+  TurnRecord, UserInputRecord, WaitGroup, WorktreeRecord,
 } from '@agora/protocol';
 import { AgoraCoreError, IdempotencyConflictError } from '../errors.js';
 import type {
@@ -27,7 +27,6 @@ interface Rows {
   tasks: StoredTask;
   wait_groups: WaitGroup;
   dependencies: StoredDependency;
-  external_dependencies: ExternalDependencyRecord;
   resume_intents: ResumeIntent;
   attempts: Attempt;
   turns: TurnRecord & { connectionInstanceId?: string };
@@ -36,13 +35,11 @@ interface Rows {
   directory_locks: DirectoryLockRecord;
   approvals: ApprovalRecord & { hostSessionId: string | null; options: unknown[] };
   user_inputs: UserInputRecord;
-  contracts: ContractRecord;
   worktrees: WorktreeRecord;
   worktree_operation_intents: WorktreeOperationIntentRecord;
   inbox_deliveries: InboxDeliveryRecord;
   principals: AgentPrincipal & { active: boolean };
   projects: ProjectRecord;
-  task_contract_adoptions: TaskContractAdoption;
   session_checkpoints: PersistedSessionCheckpoint;
   board_items: BoardItemRecord;
   channel_messages: ChannelMessage;
@@ -79,7 +76,6 @@ export function decode<K extends keyof Rows>(table: K, row: Record<string, unkno
     if (!fields.helper) delete fields.helper;
   }
   if (table === 'artifacts' && !fields.evidence) delete fields.evidence;
-  if (table === 'task_contract_adoptions') delete fields.workspaceId;
   if (table === 'resume_intents') {
     delete fields.leaseOwner;
     delete fields.updatedAt;

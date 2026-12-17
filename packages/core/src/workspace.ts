@@ -1,10 +1,12 @@
-import { required, invalid, fields } from './support.js';
+import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { invalid, conflict, fields } from './support.js';
 import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import YAML from 'yaml';
 import {
   formatAgentActorKey,
-  PermissionModeSchema,
+  AgoraConfigInputSchema,
   type AgentPrincipal,
   type ActorKey,
 } from '@agora/protocol';
@@ -99,13 +101,23 @@ function restoreRuntime(org: AgoraOrchestrator, path?: string) {
   if (!isPlainRecord(parsed)) return;
   const policy = readOwnValue(parsed, 'runtime') ?? {};
   if (!isPlainRecord(policy)) return;
-  const mode = PermissionModeSchema.safeParse(readOwnValue(policy, 'defaultPermissionMode'));
-  const defaultPermissionMode = mode.success ? mode.data : runtime.defaultPermissionMode;
-  if (defaultPermissionMode === runtime.defaultPermissionMode) return;
+  const next = { ...runtime };
+  const fields = AgoraConfigInputSchema.shape.runtime.removeDefault().shape;
+  for (const [key, schema] of Object.entries(fields)) {
+    const value = readOwnValue(policy, key);
+    if (value === undefined) continue;
+    const field = schema.safeParse(value);
+    if (field.success) Object.assign(next, { [key]: field.data });
+  }
+  if (isDeepStrictEqual(next, runtime)) return;
   store.transaction(() => {
-    org.installTeam({ ...config, runtime: { ...runtime, defaultPermissionMode } }, false);
-    for (const p of store.listPrincipals()) store.clearSessionCheckpoint(workspaceId + ':' + p.agentId);
+    org.installTeam({ ...config, runtime: next }, false);
+    if (runtime.defaultPermissionMode !== next.defaultPermissionMode) {
+      for (const p of store.listPrincipals()) store.clearSessionCheckpoint(workspaceId + ':' + p.agentId);
+    }
   });
+  org.scheduler.setLimits(next.concurrency);
+  org.scheduler.setMaxResidentProcesses(next.maxResidentProcesses);
 }
 
 export interface Submission {
@@ -169,34 +181,50 @@ export class UserWorkspace {
       return this.submit(actor, commandId, { ...input, text: body, projectId: recipient.projectId!,
         worker: recipient.role === 'worker' ? recipient.agentId : undefined });
     }
-    // The adapter caches discovery. Free-form wording never selects an engine by prefix.
-    if (/(?:gpt|gemini|claude|模型|model)/i.test(text)) {
-      await Promise.allSettled([org.models.discover('codex-app-server'), org.models.discover('agy-acp')]);
-    }
     const projects = store.listProjects('active');
     const root = store.getSetting<string>('root');
     const direct = projects.every(p => p.rootDir === root) ? projects[0] : undefined;
     if (!input.projectId && (input.worker || input.requestedWorkerIds || input.worktree))
       invalid('PROJECT_REQUIRED', '请用 --project 指定项目');
     if (input.worktree && (readOnly || input.chief)) invalid('WORKTREE_SCOPE', '独立副本需要可写项目任务');
-    const interactive = !input.projectId && !input.chief;
-    if (input.setup || (interactive && (!direct || store.getSetting('org.active')))) {
+    if (input.setup || (!input.projectId && !input.chief)) {
+      const request = {actorKey:actor,commandId,commandType:'workspace.submit',payload:input};
+      if (!input.setup) {
+        const prior = store.lookupIdempotentCommand<{waveId?:string; reply?:unknown}>(request);
+        if (prior.found) {
+          if (prior.result.reply) return prior.result.reply;
+          if (prior.result.waveId && store.getWave(prior.result.waveId) && !store.getSetting('planning:'+prior.result.waveId))
+            return this.run(prior.result.waveId);
+          return {status:'running',reason:'in_progress',exitCode:2};
+        }
+      }
       const blocked = org.models.holds.find(h => h.agentId === chief.agentId);
       if (blocked) return { modelRequests: [blocked], exitCode: 2 };
-      if (input.setup) {
-        return org.team.setup(chief, commandId, text, input.dryRun === true);
+      if (input.setup) return org.team.setup(chief, commandId, text, input.dryRun === true);
+      if (org.isAgentBusy(chief.agentId)) conflict('SESSION_BUSY','Chief is busy');
+      // Reserve the same durable command receipt as a named task before contacting the provider.
+      const {result} = store.executeIdempotentCommand({...request,handler:()=>{
+        store.appendChannelMessage({scopeId:'root',fromActor:actor,toActor:formatAgentActorKey(chief.agentId),body:text});
+        return {waveId:'wave-'+randomUUID()};
+      }});
+      try {
+        const { terminalEvent: ev, waveId } = await org.converse(chief.agentId,text,readOnly,result.waveId);
+        const answer = 'finalText' in ev ? ev.finalText ?? '' : '';
+        const hold = org.models.holds.find(h => h.agentId === chief.agentId);
+        if (answer) store.appendChannelMessage({ scopeId:'root',fromActor:formatAgentActorKey(chief.agentId),toActor:actor,body:answer });
+        if (waveId) {
+          if (hold) org.models.block(chief.agentId,waveId,hold.reason);
+          return this.run(waveId);
+        }
+        const reply = {answer,status:ev.type,turnError:turnFailure(ev),...(hold ? {modelRequests:[hold]} : {}),
+          exitCode:hold ? 2 : ev.type==='turn.completed' ? 0 : 1};
+        store.updateIdempotentCommandResponse(actor,commandId,{reply});
+        return reply;
+      } catch(error) {
+        const startupError=sessionStartFailure(error);
+        store.updateIdempotentCommandResponse(actor,commandId,{reply:{status:'failed',exitCode:1,startupError}});
+        throw error;
       }
-      store.appendChannelMessage({ scopeId: 'root', fromActor: actor, toActor: formatAgentActorKey(chief.agentId), body: text });
-      const { terminalEvent: ev, waveId } = await org.converse(chief.agentId, text, readOnly);
-      const answer = 'finalText' in ev ? ev.finalText ?? '' : '';
-      const hold = org.models.holds.find(h => h.agentId === chief.agentId);
-      if (answer) store.appendChannelMessage({ scopeId: 'root', fromActor: formatAgentActorKey(chief.agentId), toActor: actor, body: answer });
-      if (waveId) {
-        if (hold) org.models.block(chief.agentId, waveId, hold.reason);
-        return this.run(waveId);
-      }
-      return { answer, status: ev.type, turnError: turnFailure(ev), ...(hold ? { modelRequests: [hold] } : {}),
-        exitCode: hold ? 2 : ev.type === 'turn.completed' ? 0 : 1 };
     }
     const { result: waveId } = store.executeIdempotentCommand({
       actorKey: actor, commandId, commandType: 'workspace.submit', payload: input,
@@ -209,7 +237,7 @@ export class UserWorkspace {
         const project = projectId && store.getProject(projectId);
         if (!project || project.status !== 'active') invalid('PROJECT_INACTIVE', '请选择活跃项目');
         const id = project.projectId;
-        const inline = input.chief || !input.projectId;
+        const inline = input.chief;
         let assignee = chief.agentId;
         if (inline) {
           if (input.worker || input.requestedWorkerIds || !chief.fileScope.projectRoots.includes(project.rootDir))
@@ -230,7 +258,6 @@ export class UserWorkspace {
           assignee, acceptor: inline ? project.pmAgentId ?? chief.agentId : chief.agentId,
           targetDir:inline ? project.rootDir : null, readOnly, delivery:'auto' });
         if (inline) store.setSetting('chiefTask:' + task.taskId, true);
-        if (interactive) store.setSetting('interactive:' + task.taskId, true);
         if (input.worktree) org.parallel.isolate(task);
         return wave.waveId;
       },

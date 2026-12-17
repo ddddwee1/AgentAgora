@@ -2,7 +2,7 @@ import React from 'react';
 import { render, type Instance } from 'ink';
 import { AgoraDaemonClient } from '@agora/daemon';
 import type { CliIo } from '../user-commands.js';
-import { inProgress, readProgress, switching, type TerminalControl, type Handoff } from '../upgrade/state.js';
+import { inProgress, readProgress, type TerminalControl, type Handoff } from '../upgrade/state.js';
 import { RemoteSession } from './remote.js';
 import { commandReceipt } from './results.js';
 import { OrgTreeApp } from './OrgTreeApp.js';

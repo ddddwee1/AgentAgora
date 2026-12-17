@@ -28,15 +28,14 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   model default [codex|gemini <model> --effort <level>]
   model default <chief|pm|worker> <adapter> [model] [--effort <level>]
   model inherit <agent> | model backup <agent> <number>
-  reorg preview '<JSON>' | status [id] | start|inspect_assets|commit|cancel <id>
-  reorg submit_allocation <id> '<JSON>'
+  reorg preview '<JSON>' | status [id] | commit|cancel <id>
   project add <project> <path> | project pause|resume|archive <project>
-  worker add|pause|resume|retire|promote <project> <agent> [--persist-runtime-model | --pin-runtime-model]
+  worker add|pause|resume|retire <project> <agent>
   message <agent> "instruction" | inbox list|reconcile <msgId> <agent> --action <confirm|requeue> [--generation <n>]
   task report|pause|resume|retry|cancel <task>
   cancel <wave> | answer <input> "reply" | approve|deny <approval>
   changes [--project <id>] | commit <file>... --message "summary" [--project <id>]
-  worktree list|create|merge|cleanup|operations|reconcile <intentId> --action <observe|confirm_completed|confirm_aborted> [--write-gen <n>] [--confirmed-stopped]  (--write-gen required for confirm_completed|confirm_aborted)
+  worktree list|operations|reconcile <intentId> --action <observe|confirm_completed|confirm_aborted> [--write-gen <n>] [--confirmed-stopped]  (--write-gen required for confirm_completed|confirm_aborted)
   library list [--query filename] | search <words> | read <path> [--ref ref]
     [--scope shared|project|local] [--project id]   Search defaults to the published library
   board list | board export <item> --revision <n>   Local stdout only
@@ -97,12 +96,20 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
       }
       const requestedWorkerIds = typeof workers === 'string' ? workers.split(',').map(x => x.trim()) : undefined;
       if (!flags.socket) {
+        const pending = new Map<string, NodeJS.Timeout>();
         await client.attach({ workspaceId, includeTransientDeltas: false }, {
           onPersistentEvent: event => {
+            const id = String(event.payload.approvalId);
             if (event.eventType === 'approval.requested') {
-              const id = String(event.payload.approvalId);
-              io.stderr(String(event.payload.summary) + '\n→ agora approve ' + id + ' --workspace ' + workspaceId +
-                '  |  agora deny ' + id + ' --workspace ' + workspaceId + '\n');
+              // Automatic decisions arrive in the same stream immediately after the request.
+              pending.set(id, setTimeout(() => {
+                pending.delete(id);
+                io.stderr(String(event.payload.summary) + '\n→ agora approve ' + id + ' --workspace ' + workspaceId +
+                  '  |  agora deny ' + id + ' --workspace ' + workspaceId + '\n');
+              }, 150).unref());
+            } else if (event.eventType === 'approval.decided' || event.eventType === 'approval.expired') {
+              clearTimeout(pending.get(id));
+              pending.delete(id);
             }
             if (event.eventType === 'wave.created') io.stderr('Wave ' + event.payload.waveId + '\n');
           },
@@ -142,11 +149,9 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
     }
     case 'reorg': {
       if (action === 'preview' && id) return output('org.reorg', { action, plan: JSON.parse(args.slice(2).join(' ')) });
-      if (action === 'submit_allocation' && id && value)
-        return output('org.reorg', { action, reorgId: id, allocation: JSON.parse(args.slice(3).join(' ')) });
-      if (action === 'status' || (id && ['start','cancel','commit','inspect_assets'].includes(action!)))
+      if (action === 'status' || (id && ['cancel','commit'].includes(action!)))
         return output('org.reorg', { action, reorgId: id });
-      throw new Error('reorg preview <JSON> | status | start|cancel|commit|inspect_assets <id> | submit_allocation <id> <JSON>');
+      throw new Error('reorg preview <JSON> | status | cancel|commit <id>');
     }
     case 'project':
       if (action === 'add' && id && value) return output('org.create_project', { projectId: id, rootDir: realpathSync(value) });
@@ -155,16 +160,12 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
       }
       throw new Error('project add <id> <directory> or project pause|resume|archive <id>');
     case 'worker':
-      if (!action || !['add', 'pause', 'resume', 'retire', 'promote'].includes(action) || !id || !value) throw new Error('worker add|pause|resume|retire|promote <project> <agent> [--persist-runtime-model | --pin-runtime-model]');
+      if (!action || !['add', 'pause', 'resume', 'retire'].includes(action) || !id || !value) throw new Error('worker add|pause|resume|retire <project> <agent>');
       return output(action === 'add' ? 'org.create_worker' : 'org.update_worker', {
         projectId: id,
         agentId: value,
         active: action === 'resume',
         retire: action === 'retire',
-        promote: action === 'promote',
-        ...(action === 'promote' && (flags['persist-runtime-model'] === true || flags['pin-runtime-model'] === true)
-          ? { persistRuntimeModel: true, pinRuntimeModel: true }
-          : {}),
       });
     case 'task':
       if (!action || !['report', 'pause', 'resume', 'retry', 'cancel'].includes(action) || !id) throw new Error('task report|pause|resume|retry|cancel <id>');

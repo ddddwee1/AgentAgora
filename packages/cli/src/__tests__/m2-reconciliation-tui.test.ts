@@ -19,9 +19,8 @@ function makeSnapshot(needsReconciliation = 0): WorkspaceSnapshot {
     snapshotSeq: 10,
     capturedAt: 1000,
     scheduler: {
-      chief: { active: 0, limit: 1 },
-      pm: { active: 0, limit: 2 },
-      worker: { active: 0, limit: 4 },
+      interaction: { active: 0, limit: 3 },
+      execution: { active: 0, limit: 4 },
       residentProcesses: 0,
       maxResidentProcesses: 10,
       waitingDependency: 0,
@@ -34,12 +33,10 @@ function makeSnapshot(needsReconciliation = 0): WorkspaceSnapshot {
     tasks: [],
     waitGroups: [],
     dependencies: [],
-    externalDependencies: [],
     artifacts: [],
     approvals: [],
     userInputs: [],
     executionIntents: [],
-    contracts: [],
     messages: [],
     recentTurnOutputs: [],
     principals: [],
@@ -101,30 +98,12 @@ describe('M2 TUI reconciliation.completed refresh', () => {
 });
 
 describe('M2 R2 CLI boolean switches, worktree operations/reconcile & inbox reconcile entries (P2-1, P2-2)', () => {
-  it('parses promote and reconcile boolean switches before or after positional arguments and documents them in help', () => {
-    expect(help).toContain('--persist-runtime-model');
-    expect(help).toContain('--pin-runtime-model');
+  it('parses  addreconcile boolean switches before or after positional arguments and documents them in help', () => {
     expect(help).toContain('operations|reconcile');
     expect(help).toContain('--write-gen');
     expect(help).toContain('--confirmed-stopped');
     expect(help).toContain('inbox list|reconcile');
     expect(help).toContain('--generation');
-
-    const prePersist = parseFlags(['worker', 'promote', '--persist-runtime-model', 'core', 'core/helper']);
-    expect(prePersist.positionals).toEqual(['worker', 'promote', 'core', 'core/helper']);
-    expect(prePersist.flags['persist-runtime-model']).toBe(true);
-
-    const postPersist = parseFlags(['worker', 'promote', 'core', 'core/helper', '--persist-runtime-model']);
-    expect(postPersist.positionals).toEqual(['worker', 'promote', 'core', 'core/helper']);
-    expect(postPersist.flags['persist-runtime-model']).toBe(true);
-
-    const prePin = parseFlags(['worker', 'promote', '--pin-runtime-model', 'core', 'core/helper']);
-    expect(prePin.positionals).toEqual(['worker', 'promote', 'core', 'core/helper']);
-    expect(prePin.flags['pin-runtime-model']).toBe(true);
-
-    const postPin = parseFlags(['worker', 'promote', 'core', 'core/helper', '--pin-runtime-model']);
-    expect(postPin.positionals).toEqual(['worker', 'promote', 'core', 'core/helper']);
-    expect(postPin.flags['pin-runtime-model']).toBe(true);
 
     const recFlags = parseFlags([
       'worktree', 'reconcile', '--confirmed-stopped', 'wt-intent-1', '--action', 'confirm_aborted', '--write-gen', '3',
@@ -135,7 +114,7 @@ describe('M2 R2 CLI boolean switches, worktree operations/reconcile & inbox reco
     expect(recFlags.flags['write-gen']).toBe('3');
   });
 
-  it('routes worker promote (pre/post flags), worktree operations/reconcile, and inbox list/reconcile end-to-end via runCli', async () => {
+  it('routes worker add, worktree operations/reconcile, and inbox list/reconcile end-to-end via runCli', async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-m2-cli-')));
     const root = join(dir, 'repo');
     const configFile = join(dir, 'agora.config.yaml');
@@ -205,20 +184,13 @@ describe('M2 R2 CLI boolean switches, worktree operations/reconcile & inbox reco
       return { code, stdout, stderr };
     };
 
-    // 1) worker promote with --persist-runtime-model BEFORE <project> <agent> AND --pin-runtime-model AFTER <project> <agent>
     const pm = ws.store.getPrincipal('p/pm')!;
-    const wave = ws.store.createWave({ goal: 'cli promote' });
-    ws.ensureRequestedWorkers(wave.waveId, pm, ['p/h-pre', 'p/h-post'], {
-      'p/h-pre': { engineKind: 'agy-acp', model: 'gemini-4-neon-low', effort: 'low' },
-      'p/h-post': { engineKind: 'agy-acp', model: 'gemini-4-carbon-medium', effort: 'medium' },
-    });
-
-    const promPre = await exec(['worker', 'promote', '--persist-runtime-model', 'p', 'p/h-pre']);
-    expect(promPre.code).toBe(0);
-    const promPost = await exec(['worker', 'promote', 'p', 'p/h-post', '--pin-runtime-model']);
-    expect(promPost.code).toBe(0);
-    expect(ws.config.projects.p?.workers?.['h-pre']).toEqual({ adapter: 'agy-acp', model: 'gemini-4-neon-low', effort: 'low' });
-    expect(ws.config.projects.p?.workers?.['h-post']).toEqual({ adapter: 'agy-acp', model: 'gemini-4-carbon-medium', effort: 'medium' });
+    const wave = ws.store.createWave({ goal: 'keep helper' });
+    ws.ensureRequestedWorkers(wave.waveId, pm, ['p/h-pre']);
+    const add = await exec(['worker', 'add', 'p', 'p/h-pre']);
+    expect(add.code, add.stderr).toBe(0);
+    expect(ws.store.getPrincipal('p/h-pre')).toMatchObject({ tenure: 'persistent', ownerWaveId: null });
+    expect(ws.config.projects.p?.workers?.['h-pre']).toEqual({});
 
     // 2) worktree operations + worktree reconcile via CLI
     const task = ws.store.createTask({

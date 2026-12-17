@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import YAML from 'yaml';
@@ -52,33 +52,33 @@ describe('yaml-config isolation and invariance helpers', () => {
     const src = [
       'runtime:',
       '  concurrency:',
-      '    worker: &n 4 # keep branch comment',
-      '    pm: 40',
+      '    execution: &n 4 # keep branch comment',
+      '    interaction: 40',
       '  maxResidentProcesses: *n',
     ].join('\n') + '\n';
     const doc = YAML.parseDocument(src);
     const before = doc.toJS({ maxAliasCount: MAX_YAML_ALIAS_COUNT });
-    setYamlPathIsolated(doc, ['runtime', 'concurrency', 'worker'], 8);
+    setYamlPathIsolated(doc, ['runtime', 'concurrency', 'execution'], 8);
     const content = doc.toString({ lineWidth: 0 });
     const after = YAML.parse(content, { maxAliasCount: MAX_YAML_ALIAS_COUNT });
 
     expect(after).toEqual({
       runtime: {
-        concurrency: { worker: 8, pm: 40 },
+        concurrency: { execution: 8, interaction: 40 },
         maxResidentProcesses: 4,
       },
     });
     expect(content).toContain('# keep branch comment');
-    expect(() => assertNonTargetFieldsUnchanged(before, after, [['runtime', 'concurrency', 'worker']])).not.toThrow();
+    expect(() => assertNonTargetFieldsUnchanged(before, after, [['runtime', 'concurrency', 'execution']])).not.toThrow();
     expect(parseAgoraConfig(after).runtime.maxResidentProcesses).toBe(4);
-    expect(parseAgoraConfig(after).runtime.concurrency.worker).toBe(8);
+    expect(parseAgoraConfig(after).runtime.concurrency.execution).toBe(8);
   });
 
   it('replaces scalar alias on limits without altering the source anchor', () => {
     const src = [
       'runtime:',
       '  concurrency:',
-      '    worker: &n 6',
+      '    execution: &n 6',
       '  limits:',
       '    parallel: *n',
       '    count: 40',
@@ -91,11 +91,11 @@ describe('yaml-config isolation and invariance helpers', () => {
 
     expect(after).toEqual({
       runtime: {
-        concurrency: { worker: 6 },
+        concurrency: { execution: 6 },
         limits: { parallel: 9, count: 40 },
       },
     });
-    expect(content).toContain('worker: &n 6');
+    expect(content).toContain('execution: &n 6');
     expect(() => assertNonTargetFieldsUnchanged(before, after, [['runtime', 'limits', 'parallel']])).not.toThrow();
   });
 
@@ -133,7 +133,7 @@ describe('yaml-config isolation and invariance helpers', () => {
       '  limits:',
       '    parallel: &a 4',
       '  concurrency:',
-      '    worker: *a',
+      '    execution: *a',
       'third: &a 99',
       'use3: *a',
     ].join('\n') + '\n';
@@ -143,7 +143,7 @@ describe('yaml-config isolation and invariance helpers', () => {
     const after = YAML.parse(doc.toString({ lineWidth: 0 }), { maxAliasCount: MAX_YAML_ALIAS_COUNT });
 
     expect(after.use1).toBe(10);
-    expect(after.runtime.concurrency.worker).toBe(4);
+    expect(after.runtime.concurrency.execution).toBe(4);
     expect(after.runtime.limits.parallel).toBe(7);
     expect(after.use3).toBe(99);
     expect(() => assertNonTargetFieldsUnchanged(before, after, [['runtime', 'limits', 'parallel']])).not.toThrow();
@@ -178,21 +178,21 @@ describe('yaml-config isolation and invariance helpers', () => {
   it('rejects any unexpected modification to non-target fields', () => {
     const before = {
       runtime: {
-        concurrency: { worker: 4 },
+        concurrency: { execution: 4 },
         limits: { count: 40, parallel: 4 },
       },
       'x-limits': { count: 40, parallel: 4 },
     };
     const mutatedConcurrency = {
       runtime: {
-        concurrency: { worker: 8 },
+        concurrency: { execution: 8 },
         limits: { count: 40, parallel: 8 },
       },
       'x-limits': { count: 40, parallel: 4 },
     };
     const mutatedTemplate = {
       runtime: {
-        concurrency: { worker: 4 },
+        concurrency: { execution: 4 },
         limits: { count: 40, parallel: 8 },
       },
       'x-limits': { count: 40, parallel: 8 },
@@ -209,9 +209,23 @@ describe('yaml-config isolation and invariance helpers', () => {
 describe('openWorkspace strict firstOpen and fault-tolerant alias/container restore', () => {
   it('keeps strict full validation on firstOpen and cleans up incomplete database', () => {
     const env = createTempWorkspace();
-    writeFileSync(env.configFile, 'runtime:\n  concurrency:\n    worker: 0\n');
+    writeFileSync(env.configFile, 'runtime:\n  concurrency:\n    execution: 0\n');
     expect(() => env.open(env.configFile)).toThrow();
     expect(existsSync(env.dbPath)).toBe(false);
+  });
+
+  it('reloads the two scheduler limits and resident cap without discarding checkpoints', async () => {
+    const env = createTempWorkspace();
+    const org = env.open();
+    org.store.upsertSessionCheckpoint({hostSessionId:'ws:chief',agentId:'chief',engineKind:'agy-acp',
+      nativeSessionId:'saved',principalGeneration:1,lastTaskId:null});
+    await env.close(org);
+    writeFileSync(env.configFile, 'runtime: {concurrency: {interaction: 1, execution: 2}, maxResidentProcesses: 3}');
+    const next=env.open();
+    expect(next.scheduler.getStatusSnapshot(next.store)).toMatchObject({
+      interaction:{limit:1},execution:{limit:2},maxResidentProcesses:3,
+    });
+    expect(next.store.getSessionCheckpoint('ws:chief')?.nativeSessionId).toBe('saved');
   });
 
   it('syncs scalar and mapping aliases on restore while tolerating abnormal containers and alias bombs without clearing checkpoints', async () => {

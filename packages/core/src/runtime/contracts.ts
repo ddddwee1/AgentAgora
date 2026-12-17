@@ -1,4 +1,4 @@
-import type { AgentPrincipal, UserInputRecord } from '@agora/protocol';
+import type { UserInputRecord } from '@agora/protocol';
 
 export type SimulatedCrashPoint =
   | 'after_resume_intent_before_execution_intent'
@@ -25,10 +25,5 @@ export interface DispatchPromptContext {
   readonly turnId: string;
   readonly answeredUserInputs: readonly UserInputRecord[];
   readonly resumedGroups?: ReadonlySet<string>;
-}
-
-// A PM keeps its identity and MCP tools while doing project work. Coordination
-// uses dispatchCoordinationTurn and therefore never competes for an execution slot.
-export function taskPool(role: AgentPrincipal['role']): AgentPrincipal['role'] {
-  return role === 'pm' ? 'worker' : role;
+  readonly freshSession?: boolean;
 }

@@ -1,52 +1,10 @@
 import { fields } from '../support.js';
-import type { ActorKey, ChannelMessage, ContractRecord } from '@agora/protocol';
+import type { ActorKey, ChannelMessage } from '@agora/protocol';
 import type { BoardItemRecord, InboxDeliveryRecord, InboxDeliveryStatus } from './records.js';
 import { randomUUID } from 'node:crypto';
 import { SqlStore, type Input } from './sql-store.js';
 
 export abstract class CollaborationStore extends SqlStore {
-  publishContract(params: Input<ContractRecord,
-    'contractId' | 'publisherProjectId' | 'publishedByAgentId' | 'schemaPayload',
-    'changelog'>): ContractRecord {
-    return this.transaction(() => {
-      const row = this.db
-        .prepare(
-          `SELECT COALESCE(MAX(revision), 0) AS rev FROM contracts WHERE workspace_id = ? AND contract_id = ?`,
-        )
-        .get(this.workspaceId, params.contractId) as { rev: number };
-      const revision = Number(row.rev) + 1;
-      const registered = this.db.prepare('SELECT owner_project_id,owner_epoch FROM contract_owners WHERE workspace_id=? AND contract_id=?')
-        .get(this.workspaceId, params.contractId);
-      const id = params.publisherProjectId;
-      const project = this.one('projects', { projectId: id });
-      if (registered ? registered.owner_project_id !== id || registered.owner_epoch !== project?.epoch :
-          revision > 1 && this.getContract(params.contractId)?.publisherProjectId !== id)
-        throw new Error('契约已停用或归其他项目维护');
-      if (project?.status === 'archived') throw new Error('归档项目不能发布契约');
-      const now = this.clock.now();
-      this.insert('contracts', {
-        contractId: params.contractId, revision, publisherProjectId: params.publisherProjectId,
-        publishedByAgentId: params.publishedByAgentId, schemaPayload: params.schemaPayload,
-        changelog: params.changelog ?? '', createdAt: now,
-      });
-      this.appendEvent('contract.published', {
-        contractId: params.contractId,
-        revision,
-        publisherProjectId: params.publisherProjectId,
-        publishedByAgentId: params.publishedByAgentId,
-      });
-      return this.getContract(params.contractId, revision)!;
-    });
-  }
-
-  getContract(contractId: string, revision?: number): ContractRecord | null {
-    return this.one('contracts', revision === undefined ? { contractId } : { contractId, revision }, 'revision DESC');
-  }
-
-  listContracts(contractId?: string): ContractRecord[] {
-    return this.select('contracts', contractId ? { contractId } : {}, contractId ? 'revision' : 'created_at, rowid');
-  }
-
   appendChannelMessage(params: Input<ChannelMessage,
     'scopeId' | 'fromActor' | 'body',
     'toActor' | 'metadata'>): ChannelMessage {
@@ -66,10 +24,10 @@ export abstract class CollaborationStore extends SqlStore {
     return this.one('channel_messages', { messageId });
   }
 
-  listChannelMessages(scopeId?: string, limit = 200, minSeq = 0): ChannelMessage[] {
+  listChannelMessages(scopeId?: string, limit = 200, minSeq = 0, viewer?: ActorKey): ChannelMessage[] {
     if (!scopeId) return this.select('channel_messages', {}, 'workspace_seq DESC', limit).reverse();
     const recent = this.select('channel_messages', { scopeId }, 'workspace_seq DESC', limit);
-    return recent.filter(m => m.workspaceSeq >= minSeq).reverse();
+    return recent.filter(m => m.workspaceSeq >= minSeq && (!viewer || !m.toActor || m.fromActor === viewer || m.toActor === viewer)).reverse();
   }
 
   enqueueInboxDelivery(params: {
@@ -125,15 +83,13 @@ export abstract class CollaborationStore extends SqlStore {
     });
   }
 
-  /** Atomically leases queued inbox deliveries matching `(recipientAgentId, generation, scope)` (and Wave ownership for `pm-dm:*`) to `turnLease`. */
+  /** Atomically leases queued inbox deliveries matching `(recipientAgentId, generation, scope)` to `turnLease`. */
   leaseInboxDeliveries(params: {
     readonly recipientAgentId: string;
     readonly generation: number;
     readonly scopes: readonly string[];
     readonly turnLease: string;
     readonly leaseAttemptId: string;
-    readonly waveId?: string;
-    readonly waveProjectIds?: ReadonlySet<string>;
   }): InboxDeliveryRecord[] {
     const scopes = [...new Set(params.scopes.filter(Boolean))];
     if (!scopes.length) return [];
@@ -143,36 +99,7 @@ export abstract class CollaborationStore extends SqlStore {
         recipientAgentId: params.recipientAgentId,
         status: 'queued',
         generation: params.generation,
-      }).filter((item) => {
-        if (!scopes.includes(item.scope)) return false;
-        if (item.scope.startsWith('pm-dm:')) {
-          const suffix = item.scope.slice('pm-dm:'.length);
-          const parts = suffix.split('__');
-          if (
-            parts.length !== 2 ||
-            !parts[0] ||
-            !parts[1] ||
-            parts[0] === parts[1] ||
-            [parts[0], parts[1]].sort().join('__') !== suffix
-          ) {
-            return false;
-          }
-          const channelMsg = this.getChannelMessage(item.messageId);
-          const rawOrigin = channelMsg?.metadata?.originWaveId;
-          const originWaveId = typeof rawOrigin === 'string' && rawOrigin.trim() ? rawOrigin.trim() : null;
-          if (originWaveId !== null) {
-            // Wave-bound pm-dm messages MUST ONLY be leased by the exact matching waveId (NEVER by a waveId-less direct call or another Wave).
-            if (params.waveId === undefined || originWaveId !== params.waveId) return false;
-          } else if (
-            params.waveProjectIds &&
-            !params.waveProjectIds.has(parts[0]) &&
-            !params.waveProjectIds.has(parts[1])
-          ) {
-            return false;
-          }
-        }
-        return true;
-      });
+      }).filter(item => scopes.includes(item.scope));
       const leased: InboxDeliveryRecord[] = [];
       for (const item of candidates) {
         const updated = this.change(

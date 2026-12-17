@@ -102,7 +102,7 @@ export function remoteArgs(input: unknown): string[] {
     )
   )
     throw new Error('请使用当前工作区的交互命令');
-  if (input[0] === 'reorg' && (!['status', 'start', 'cancel', 'commit'].includes(input[1]) || input.length > 3))
+  if (input[0] === 'reorg' && (!['status', 'cancel', 'commit'].includes(input[1]) || input.length > 3))
     throw new Error('请由 Chief 预览或分配重组计划');
   if (input[0] === 'project' && !['pause', 'resume', 'archive'].includes(input[1]))
     throw new Error('请在本机登记目录，或使用团队预览');

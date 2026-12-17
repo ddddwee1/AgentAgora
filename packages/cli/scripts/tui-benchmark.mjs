@@ -48,7 +48,7 @@ function mb(bytes) {
 const SAMPLE_DELTAS = [
   '@@ -42,7 +42,11 @@ export async function reconcileIntent(intentId: string) {\n',
   '+  // 中文宽字符压测：验证多并发流式输出、代码 Diff 与终端缩放下的稳定渲染延迟\n',
-  'INFO [2026-12-14T18:30:00Z] scheduler: pool=worker active=4/4 resident=7/10 queue=0 seq=1042\n',
+  'INFO [2026-12-14T18:30:00Z] scheduler: pool=execution active=4/4 resident=7/10 queue=0 seq=1042\n',
   '+  const verified = computeSnapshotHash(readFileSync(targetPath, "utf8")); // 校验哈希一致性\n',
   'DEBUG [tool.progress] running vitest suite: packages/core/src/__tests__/phase3-org-and-kb.test.ts PASS (67ms)\n',
 ];
@@ -62,7 +62,7 @@ if (process.argv[2] === '--daemon') {
   const waves = streams >= 7 ? 2 : 1;
 
   const mock = new ScriptedMockAdapter({ onTurn: async () => {} });
-  const config = parseAgoraConfig({ runtime: { concurrency: { chief: 1, pm: 2, worker: 8 }, maxResidentProcesses: 12 } });
+  const config = parseAgoraConfig({ runtime: { concurrency: { interaction: 3, execution: 8 }, maxResidentProcesses: 12 } });
   const orch = new AgoraOrchestrator({
     workspaceId: 'ws-bench',
     dbPath: join(dir, 'bench.sqlite'),

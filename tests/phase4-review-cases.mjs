@@ -10,7 +10,6 @@ import { AgoraOrchestrator, ManualClock } from '../packages/core/dist/index.js';
 import { ScriptedMockAdapter } from '../packages/adapters/dist/testing/index.js';
 import { parseAgoraConfig } from '../packages/protocol/dist/index.js';
 import { AgoraDaemonServer, AgoraDaemonClient } from '../packages/daemon/dist/index.js';
-import { runCli } from '../packages/cli/dist/index.js';
 
 function git(cwd, ...args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
@@ -81,17 +80,16 @@ async function setup(t, { onTurn = async () => {}, withGit = false, box = sandbo
   const task = (taskId, assignee = w.agentId) => store.createTask({
     taskId, waveId: 'wave', projectId: 'p', assignee, acceptor: pm.agentId, title: taskId, acceptanceCriteria: 'ok',
   });
-  const tree = async taskId => (await client.createWorktree({
-    taskId, agentId: store.getTask(taskId).assignee, projectId: 'p', callerAgentId: pm.agentId,
-  })).worktree;
-  async function cli(...argv) {
-    let out = '', err = '';
-    const code = await runCli([...argv, '--socket', socketPath, '--workspace', 'a'], {
-      stdout: text => { out += text; }, stderr: text => { err += text; },
-    });
-    return { code, err, data: out ? JSON.parse(out) : null };
+  const tree = taskId => orch.worktreeManager.createWorktree(pm, 'create-' + taskId, {
+    taskId, agentId: store.getTask(taskId).assignee, projectId: 'p',
+  }).worktree;
+  function operate(action, worktreeId) {
+    try {
+      const data = orch.worktreeManager[action](pm, action + '-' + crypto.randomUUID(), { worktreeId });
+      return { code: 0, data };
+    } catch (error) { return { code: 1, err: error.message }; }
   }
-  const a = { root, clock, orch, store, chief, pm, w, w2, client, cli, task, tree, turns };
+  const a = { root, clock, orch, store, chief, pm, w, w2, client, operate, task, tree, turns };
   return a;
 }
 
@@ -139,7 +137,7 @@ for (const settle of [false, true]) {
     if (settle) assert.equal((await a.client.runWave('wave', 'a')).exitCode, 0);
     a.clock.advance(10);
     const before = git(a.root, 'rev-parse', 'HEAD');
-    const m = await a.cli('worktree', 'merge', wt.worktreeId, '--caller', a.pm.agentId);
+    const m = a.operate('mergeWorktree', wt.worktreeId);
     const after = git(a.root, 'rev-parse', 'HEAD');
     if (m.code !== 0) {
       assert.ok(settle && m.err.length > 0);
@@ -166,7 +164,7 @@ test('W3 · 普通 cleanup 不应直接丢弃未提交的工作成果', async t 
   const wt = await a.tree('edit');
   const draft = join(wt.worktreePath, 'draft.txt');
   writeFileSync(draft, 'only copy');
-  const res = await a.cli('worktree', 'cleanup', wt.worktreeId, '--caller', a.pm.agentId);
+  const res = a.operate('cleanupWorktree', wt.worktreeId);
   t.diagnostic(JSON.stringify({ code: res.code, status: a.store.getWorktreeRecord(wt.worktreeId).status,
     draftExists: existsSync(draft), taskDirStillBound: a.store.getTask('edit').targetDir === wt.worktreePath }));
   assert.ok(existsSync(draft) && res.code !== 0);
@@ -178,7 +176,7 @@ test('I3 · 同一合并命令改变同一文件的冲突解决内容，应拒�
   const wt = await a.tree('branch');
   commit(wt.worktreePath, 'base.txt', 'branch\n');
   commit(a.root, 'base.txt', 'main\n');
-  const resolve = body => a.client.mergeWorktree({ callerAgentId: a.pm.agentId, commandId: 'merge',
+  const resolve = async body => a.orch.worktreeManager.mergeWorktree(a.pm, 'merge', {
     worktreeId: wt.worktreeId, resolvedFiles: { 'base.txt': body } });
   assert.equal((await resolve('choice A\n')).merged, true);
   assert.equal(readFileSync(join(a.root, 'base.txt'), 'utf8'), 'choice A\n');

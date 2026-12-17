@@ -9,20 +9,16 @@ import type {
 } from '@agora/protocol';
 import { TeamConfiguration, teamInstructions } from '../org/team.js';
 import { modelFailure } from '../org/models.js';
-import { ThreePoolScheduler } from '../scheduler/three-pool-scheduler.js';
+import { TurnScheduler } from '../scheduler/turn-scheduler.js';
 import { type StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import type { AgentRuntimeBinding } from '../org/runtime.js';
 
 function roleInstructions(principal: AgentPrincipal, custom?: string): string {
   return [
     custom ?? `Role: ${principal.role} (${principal.agentId})`,
-    '优先用最简单的方法完成用户目标。保留已有改动，按需验证，说明受限项。只操作授权范围，推送、创建 PR、覆盖或丢弃改动须明确授权。',
-    '优先亲自完成简单工作，按需用 agora_collaborate 协作。遵守用户指定的人数、分工、型号和复审要求，用户明确要求创建 Worker 时必须创建。明确指定的协作设 required:true。结果自动返回，无需查询任务或轮询。普通任务最终回复即交付。',
-    principal.role === 'chief' && [
-      '对用户的进度和答复都用用户的语言。区分方案获认可、已实施、已验证。优先定向检索，避免重复读取。按指定成员和模型分工。',
-      '汇报方案时先给建议和用户会感受到的变化，用一个具体例子说明取舍。只问现在会改变下一步的选择，写明推荐、代价和另一选项的影响。没有就直说无需决定，延后事项不要请用户表决。',
-      '正文尽量在 200 字内，按用户要求调整。用日常用语，首次出现的术语就地解释。不要复述过程、内部编号、长路径或逐人发言。影响决定的风险放正文。证据与实现笔记留在看板或任务报告，需要展开时放在末尾单独的「## 技术细节」下。',
-    ].join('\n'),
+    '保留已有改动，按需验证。推送、创建 PR、覆盖或丢弃改动须明确授权。',
+    '简单工作亲自完成。用 agora_collaborate 遵守指定人数、型号、分工和复审要求，用户明确要求创建 Worker 时必须创建，必要协作设 required:true。无需轮询，最终回复即交付。',
+    principal.role === 'chief' && '区分方案获认可、已实施、已验证。用用户的语言先给结论、影响与未核实项，只问真正需要决定的问题。细节按需放在文末「## 技术细节」。',
   ].filter(Boolean).join('\n');
 }
 
@@ -32,8 +28,6 @@ export type SessionProfile =
   | 'task_exec'
   | 'task_readonly'
   | 'review'
-  | 'org_allocate'
-  | 'org_offboard'
   | 'coord_readonly'
   | 'coord';
 
@@ -65,7 +59,7 @@ function canonicalCwd(dir: string): string {
 }
 
 export interface ActiveCoordinationExecution {
-  readonly coordinatingContract?: boolean;
+  readonly answeringRequest?: boolean;
   readonly review?: { readonly session: string; readonly artifactIds: readonly string[]; readonly waveId?: string };
   readonly turnId: string;
   readonly waveId?: string;
@@ -123,7 +117,7 @@ interface SessionHost {
   readonly team: Pick<TeamConfiguration, 'setupOnly'>;
   readonly workspaceId: string;
   readonly store: WorkspaceStateStore;
-  readonly scheduler: ThreePoolScheduler;
+  readonly scheduler: TurnScheduler;
 }
 
 export class SessionRegistry {
@@ -301,7 +295,6 @@ export class SessionRegistry {
     const taskDir = contextTask?.targetDir;
     const task = contextTaskId && this.host.store.getTask(contextTaskId);
     const writeDir = taskDir && task && canWriteTask(this.host.store, task, freshPrincipal, taskDir) ? taskDir : null;
-    const interactive = !!(freshPrincipal.role === 'chief' && contextTaskId && this.host.store.getSetting('interactive:' + contextTaskId));
     const isConsultTask = Boolean(contextTaskId && this.host.store.getSetting('consult:' + contextTaskId));
     const isFrozen = Boolean(
       freshPrincipal.projectId &&
@@ -312,8 +305,6 @@ export class SessionRegistry {
       reviewing ||
       isConsultTask ||
       isolationContext?.profile === 'review' ||
-      isolationContext?.profile === 'org_allocate' ||
-      isolationContext?.profile === 'org_offboard' ||
       isolationContext?.profile === 'coord_readonly' ||
       !writeDir;
     const desiredCwd = writeDir ?? fileScope.projectRoots[0]!;
@@ -335,7 +326,7 @@ export class SessionRegistry {
       : isolationContext
         ? isolationContext.scopeId
         : contextTaskId
-          ? (interactive ? 'interactive:' + (task && task.projectId) : isConsultTask ? 'consult:' + contextTaskId : 'task:' + contextTaskId)
+          ? (isConsultTask ? 'consult:' + contextTaskId : 'task:' + contextTaskId)
           : reviewing
             ? 'review:ephemeral:' + randomUUID()
             : 'coord:direct';
@@ -357,7 +348,7 @@ export class SessionRegistry {
         writableRoots: writeDir ? [writeDir] : [],
       },
     };
-    const resolvedMcpServers = setupOnly || sessionProfile === 'org_allocate'
+    const resolvedMcpServers = setupOnly
       ? []
       : binding.mcpServers && binding.mcpServers.length > 0
         ? binding.mcpServers

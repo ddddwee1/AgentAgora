@@ -6,13 +6,6 @@ describe('state store domain composition', () => {
     const store = new WorkspaceStateStore({ workspaceId: 'one', dbPath: ':memory:' });
     try {
       expect(() => Reflect.apply(store.listBoardItems, store, [undefined])).toThrow();
-      const contract = {
-        contractId: 'c', publisherProjectId: 'p', publishedByAgentId: 'p/pm', schemaPayload: '{}',
-      };
-      store.publishContract(contract);
-      store.publishContract(contract);
-      expect(store.getContract('c', undefined)?.revision).toBe(2);
-      expect(store.getContract('c', 1)?.revision).toBe(1);
       for (const checksPassed of [null, false, true]) {
         const artifact = store.createArtifact({
           taskId: 't', attemptId: 'a', kind: 'report', versionRef: 'ref', checksPassed,

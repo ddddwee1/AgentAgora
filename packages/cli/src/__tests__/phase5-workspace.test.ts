@@ -166,10 +166,10 @@ it('accepts Chief team configuration only from user conversation, not PMs or bac
     expect(readFileSync(a.configFile,'utf8')).not.toContain('docs');
     ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:Date.now(),finalText:'configured'});
   });
-  const configured=await a.cli('auto','configure');
+  const configured=await a.cli('auto','configure','--json');
   expect(configured.code,configured.err || configured.out).toBe(0);
   expect(a.org.store.getPrincipal('web/gemini')?.active).toBe(true);
-  expect(a.org.store.listTasks().map(t=>t.assignee)).toEqual(['chief']);
+  expect(a.org.store.listTasks()).toEqual([]);
 });
 
 it('keeps unrelated YAML fields, live members and task history when Chief updates a project', async () => {
@@ -208,11 +208,12 @@ it('routes automatic messages directly, replays once and rejects obsolete comman
   for (const args of [['run','goal'],['chat','goal'],['auto','goal','--review','required'],['trust','trusted']])
     expect((await a.cli(...args)).code).toBe(1);
   expect(a.org.store.listTasks()).toHaveLength(0);
-  const first=await a.cli('auto','describe','--command-id','same');
-  expect(first.data).toMatchObject({status:'succeeded',totalTurnsUsed:1,deliveries:[{assignee:'chief',verdict:'delivered'}]});
-  expect((await a.cli('auto','describe','--command-id','same')).data.waveId).toBe(first.data.waveId);
+  const first=await a.cli('auto','describe','--json','--command-id','same');
+  expect(first.data).toMatchObject({status:'turn.completed',exitCode:0});
+  expect((await a.cli('auto','describe','--json','--command-id','same')).data).toEqual(first.data);
   expect(a.turns).toHaveBeenCalledTimes(1);
-  expect(a.org.store.listTasks()).toHaveLength(1);
+  expect(a.org.store.listTasks()).toEqual([]);
+  expect(a.org.store.listWaves()).toEqual([]);
 });
 
 it('resolves each model independently and preserves user choices when the daemon restarts', async () => {
@@ -565,7 +566,8 @@ it('projects permanent staffing changes to YAML without saving temporary hires',
   a.org.ensureRequestedWorkers(wave.waveId, pm, ['p/helper', 'p/short']);
   team.configure(chief, 'add', 'projects: {p: {name: Updated}}', false);
   expect(readFileSync(a.configFile, 'utf8')).not.toContain('helper');
-  expect(team.promote(chief, 'p/helper')).toMatchObject({ tenure: 'persistent', ownerWaveId: null });
+  team.configure(chief, 'keep', 'projects: {p: {workers: {helper: {}}}}', false);
+  expect(store.getPrincipal('p/helper')).toMatchObject({ tenure: 'persistent', ownerWaveId: null });
   const file = readFileSync(a.configFile, 'utf8');
   expect(file).toContain('helper');
   expect(file).not.toContain('short');
@@ -574,9 +576,9 @@ it('projects permanent staffing changes to YAML without saving temporary hires',
   expect(readFileSync(a.configFile, 'utf8')).not.toContain('helper');
 });
 
-it('surfaces a reorg over CLI and lets Chief return an allocation for the user to confirm', async () => {
+it('previews and applies an inline allocation without extra model turns', async () => {
   const a = await setup();
-  const result = await a.cli('reorg', 'preview', JSON.stringify({ kind: 'rescope', sources: ['p'], offboarding: 'skip',
+  const result = await a.cli('reorg', 'preview', JSON.stringify({ kind: 'rescope', sources: ['p'], allocation: {onboardingBriefs: { p: 'Docs' }},
     targets: [{ projectId: 'p', rootDir: 'app', focusPaths: ['docs'] }] }));
   expect(result.code, result.err).toBe(0);
   const { reorgId } = result.data;
@@ -585,14 +587,9 @@ it('surfaces a reorg over CLI and lets Chief return an allocation for the user t
   const call = (agent: string, action: string, allocation?: object) =>
     router.callTool(authority.issue(a.org.store.getPrincipal(agent)!), 'agora_reorg', { action, reorgId, allocation });
   expect(() => call('p/pm', 'status')).toThrow();
-  expect(() => call('chief', 'start')).toThrow();
-  a.turns.mockImplementationOnce(async ctx => {
-    expect(ctx.prompt).toContain('ORG_ALLOCATE');
-    ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:Date.now(),finalText:JSON.stringify({onboardingBriefs:{p:'Docs'}})});
-  });
-  const started = await a.cli('reorg', 'start', reorgId);
-  expect(started.code, started.err).toBe(0);
-  expect(a.org.buildWorkspaceSnapshot().activeReorg).toMatchObject({ reorgId, allocated: true });
+  expect(() => call('chief', 'commit')).toThrow();
+  expect(a.org.buildWorkspaceSnapshot().activeReorg).toMatchObject({ reorgId, phase: 'previewed' });
+  expect(a.turns).not.toHaveBeenCalled();
   expect((await a.cli('reorg', 'commit', reorgId)).code).toBe(0);
   expect(a.org.store.getProject('p')).toMatchObject({ epoch: 2, focusPaths: ['docs'] });
 });
@@ -644,7 +641,7 @@ it('explains a missing AGY sandbox to a trusted Chief and persists the reason wi
     });
     throw new Error('Expected disabled sandbox to be rejected');
   });
-  const result = await a.cli('auto', 'test startup', '--json');
+  const result = await a.cli('auto','test startup','--chief', '--json');
   expect(result.code, result.err).toBe(1);
   const {startupError} = result.data.deliveries[0];
   expect(startupError).toContain('AGY');
@@ -663,7 +660,7 @@ it('explains a missing AGY sandbox to a trusted Chief and persists the reason wi
   expect(repeat.data.deliveries[0].startupError).toBe(startupError);
   expect(a.turns).not.toHaveBeenCalled();
   a.propose('recovered');
-  const next = await a.cli('auto', 'new request', '--json');
+  const next = await a.cli('auto','new request','--chief','--json');
   expect(next.code).toBe(0);
   expect(next.data.deliveries[0].startupError).toBeUndefined();
   expect(a.turns).toHaveBeenCalledTimes(1);
@@ -686,7 +683,7 @@ it('uses an ordinary reply for single-turn delivery and never fabricates a passi
     expect(ctx.hostSessionId).toBe('test:chief');
     ctx.emit({ type:'turn.completed', hostSessionId:ctx.hostSessionId, turnId:ctx.turnId, timestamp: Date.now(), finalText:'finished locally' });
   });
-  const out = await a.cli('auto','fix one detail');
+  const out = await a.cli('auto','fix one detail','--chief');
   expect(out.code, out.err).toBe(0);
   expect(out.data.totalTurnsUsed).toBe(1);
   expect(a.org.store.listArtifacts()[0]).toMatchObject({verdict:'delivered',verdictBy:null,checksPassed:null,evidence:'finished locally'});
@@ -695,7 +692,7 @@ it('uses an ordinary reply for single-turn delivery and never fabricates a passi
   expect(a.open.mock.calls[0]![0].principal.fileScope.writableRoots).toEqual([root]);
   expect(a.open.mock.calls[0]![0].systemPrompt).toContain('区分方案获认可、已实施、已验证');
   expect(commandReceipt(['auto'], out.out, 'chief')).toBe('');
-  const analysis = await a.cli('auto','inspect one detail','--read-only');
+  const analysis = await a.cli('auto','inspect one detail','--chief','--read-only');
   expect(analysis.code, analysis.err).toBe(0);
   expect(a.open.mock.calls.at(-1)![0].permissionMode).toBe('plan');
   expect(a.open.mock.calls.at(-1)![0].principal.fileScope.writableRoots).toEqual([]);
@@ -795,7 +792,7 @@ it('grants trusted inline Chief work only under its own lock and reuses only app
     } catch(e) { failures.push(e); }
     c.emit({ type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'finished' });
   });
-  const r = await a.cli('auto','perform the change');
+  const r = await a.cli('auto','perform the change','--chief');
   expect(failures).toEqual([]);
   expect(r.code, r.err).toBe(0);
   expect(a.open.mock.calls[0]![0]).toMatchObject({permissionMode:'yolo'});
@@ -1014,7 +1011,7 @@ it('allows a trusted ordinary reviewer to test a clean snapshot without writing 
     } catch(e) { errors.push(e); throw e; }
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'build failed'});
   });
-  const result=await a.cli('auto','inspect');
+  const result=await a.cli('auto','inspect','--chief');
   expect(errors).toEqual([]);
   expect(result.code,result.err).toBe(0);
   expect(seen).toEqual(['chief','main/expert','chief']);
@@ -1039,7 +1036,7 @@ it('preserves Git evidence and active task state without resending history durin
     commit();
     c.emit({ type: 'turn.completed', hostSessionId: c.hostSessionId, turnId: c.turnId, timestamp: Date.now(), finalText: report });
   });
-  const result = await a.cli('auto', 'write file');
+  const result = await a.cli('auto','write file','--chief');
   expect(result.code, result.err).toBe(0);
   expect(a.org.store.listArtifacts()[0]).toMatchObject({
     verdict: 'delivered', kind: 'git_commit', versionRef: git('rev-parse', 'HEAD'), evidence: expect.stringContaining(file),
@@ -1070,7 +1067,7 @@ it('keeps ordinary work free of forced handoff and review tools', async () => {
     expect(()=>a.collaborate('chief',{action:'delegate',agent:'author',text:'write',reviewerWorkerId:'other'})).toThrow();
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:100,finalText:'done'});
   });
-  expect((await a.cli('auto','work')).code).toBe(0);
+  expect((await a.cli('auto','work','--chief')).code).toBe(0);
   expect(a.org.store.listTasks()).toHaveLength(1);
 });
 
@@ -1081,7 +1078,7 @@ it.each(['direct','nested'] as const)('shows the provider failure without delive
     ctx.emit({type:'turn.failed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,code:'AGY_INVALID_ARGUMENT',
       message,retriable:false,timestamp:101});
   });
-  const failed = await a.cli('auto','design','--json');
+  const failed = await a.cli('auto','design','--json',...(mode==='direct'?['--chief']:[]));
   expect(failed.code).toBe(1);
   expect(failed.data.deliveries?.[0]?.turnError ?? failed.data.turnError).toBe(message);
   expect(a.org.store.listArtifacts()).toEqual([]);
@@ -1101,12 +1098,13 @@ it.each(['direct','nested'] as const)('shows the provider failure without delive
     expect(conversationPage('chief',a.org.store.listEventsAfter(0,100)).at(-1)?.text).toBe(message);
   }
   a.propose('next reply');
-  expect((await a.cli('auto','new request','--json')).code).toBe(0);
+  expect((await a.cli('auto','new request','--json',...(mode==='direct'?['--chief']:[]))).code).toBe(0);
   expect(a.open).toHaveBeenCalledTimes(2);
   expect(a.open.mock.calls[1]![0].resumeNativeSessionId).toBeUndefined();
   a.propose('keep working');
-  expect((await a.cli('auto','another request','--json')).code).toBe(0);
-  expect(a.open).toHaveBeenCalledTimes(2);
+  expect((await a.cli('auto','another request','--json',...(mode==='direct'?['--chief']:[]))).code).toBe(0);
+  // Named tasks have their own scope. Conversations reuse the direct Chief session.
+  expect(a.open).toHaveBeenCalledTimes(mode === 'direct' ? 3 : 2);
 });
 
 it('lets a fresh workspace invite a panel atomically from one Chief consult', async () => {
@@ -1287,7 +1285,7 @@ it('identifies an updated draft at read time and at resume, without forcing anot
     ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:200,
       finalText:id==='main/critic'?report:'done'});
   });
-  const result = await a.cli('auto','review a draft','--json');
+  const result = await a.cli('auto','review a draft','--chief','--json');
   expect(errors).toEqual([]);
   expect(result.data).toMatchObject({status:'succeeded',totalTurnsUsed:3});
 });

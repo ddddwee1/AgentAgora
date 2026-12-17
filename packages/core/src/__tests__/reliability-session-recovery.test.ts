@@ -83,7 +83,7 @@ describe('session recovery', () => {
       // Immediately after throw (NO restart!): lock, session, slot, task status, and inbox MUST all be cleanly restored!
       expect(env.orch.lockManager.inspect(targetDir)).toBeNull();
       expect(env.orch.isAgentBusy('p1/w1')).toBe(false);
-      expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).worker.active).toBe(0);
+      expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
       expect(env.orch.store.getTask(task.taskId)?.status).toBe('ready');
       expect(env.orch.store.getInboxDelivery(sent.messageId, 'p1/w1')).toMatchObject({
         status: 'queued',
@@ -151,7 +151,7 @@ describe('session recovery', () => {
         expect(env.orch.store.getTask(task.taskId)?.status).toBe('ready');
         expect(env.orch.lockManager.inspect(join(env.dir, 'p1'))).toBeNull();
         expect(env.orch.isAgentBusy('p1/w1')).toBe(false);
-        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).worker.active).toBe(0);
+        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
         expect(env.orch.waveTracker.getActiveBranchCount(wave.waveId)).toBe(0);
         expect(env.orch.store.getInboxDelivery(msg.message.messageId, 'p1/w1')?.status).toBe('queued');
 
@@ -393,7 +393,7 @@ describe('session recovery', () => {
         expect(pausedTask.status).toBe('paused');
         expect(pausedTask.prePauseStatus).toBe('ready');
         expect(env.orch.store.getResumeIntent(ri.intentId)?.status).toBe('queued');
-        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).worker.active).toBe(0);
+        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
 
         // Unpause -> MUST restore to 'ready' (NOT 'failed'), and runWave executes startTurn with acceptedResults!
         env.orch.waitGroupEngine.unpauseTask('user:op', 'r5-unpause-mid-open', parent.taskId);
@@ -407,7 +407,7 @@ describe('session recovery', () => {
         await env.orch.runWave(wave.waveId, { maxTicks: 5 });
         expect(seenPrompts.some((p) => p.includes('R5_PAUSED_CHILD_RESULT'))).toBe(true);
         expect(env.orch.store.getTask(parent.taskId)?.status).toBe('awaiting_review');
-        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).worker.active).toBe(0);
+        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
       }
 
       // (2) Single SQLITE_BUSY inside pre-dispatch rollback on updateExecutionIntent -> retries cleanly & releases slot (and persistent BUSY still releases slot!)
@@ -439,7 +439,7 @@ describe('session recovery', () => {
         env.orch.store.updateExecutionIntent = origUpdateEi;
 
         expect(busyInjections).toBe(1);
-        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).worker.active).toBe(0);
+        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
         expect(env.orch.lockManager.inspect(join(env.dir, 'p1'))).toBeNull();
         expect(env.orch.store.getTask(task.taskId)?.status).toBe('ready');
         expect(env.orch.store.getInboxDelivery(msg.message.messageId, 'p1/w1')?.status).toBe('queued');
@@ -453,7 +453,7 @@ describe('session recovery', () => {
         const ok = await env.orch.dispatchTaskAttempt(task.taskId, { prompt: 'retry after busy' });
         expect(ok.terminalEvent.type).toBe('turn.completed');
         expect(deliveredPrompt).toContain('[R5_BUSY_ROLLBACK_MSG]');
-        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).worker.active).toBe(0);
+        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
 
         // Persistent SQLITE_BUSY (all 3 rollback retries fail) -> concurrency slot STILL unconditionally released in finally!
         const task2 = env.orch.store.createTask({
@@ -469,7 +469,7 @@ describe('session recovery', () => {
           env.orch.dispatchTaskAttempt(task2.taskId, { prompt: () => { throw new Error('prompt boom'); } }),
         ).rejects.toThrow(/SQLITE_BUSY/);
         env.orch.store.updateExecutionIntent = origUpdateEi;
-        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).worker.active).toBe(0);
+        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
         expect(env.orch.isAgentBusy('p1/w1')).toBe(false);
       }
 
@@ -504,7 +504,7 @@ describe('session recovery', () => {
         const done1 = await env.orch.dispatchTaskAttempt(t1.taskId, { prompt: 'run 50ms' });
         expect(done1.terminalEvent.type).toBe('turn.completed');
         expect(env.orch.waveTracker.getActiveBranchCount(wave.waveId)).toBe(0);
-        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).worker.active).toBe(0);
+        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
         // DB still holds unclosed activeIntervalStartedAt because close write threw!
         expect(env.orch.store.getWave(wave.waveId)?.activeIntervalStartedAt).not.toBeNull();
 
@@ -590,7 +590,7 @@ describe('session recovery', () => {
         releaseTurnB();
         await turnBPromise;
         expect(env.orch.isAgentBusy('p1/w1')).toBe(false);
-        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).worker.active).toBe(0);
+        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
       } finally {
         env.orch.scheduler.reclaimExcessIdleWorkers = origReclaim;
         releaseTurnB();

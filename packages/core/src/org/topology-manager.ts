@@ -15,8 +15,6 @@ type ProjectInput = MemberSettings & { projectId: string; name: string; rootDir:
 type ProjectResult = { replayed: boolean; project: ProjectRecord; pmPrincipal: AgentPrincipal | null };
 
 export interface ProjectChangedOptions {
-  readonly pinRuntimeModels?: ReadonlySet<string>;
-  readonly inheritDeclaredFor?: ReadonlySet<string>;
   readonly declaredPm?: AgentTemplateConfig;
   readonly declaredWorkers?: ReadonlyMap<string, AgentTemplateConfig>;
 }
@@ -127,10 +125,8 @@ export class TopologyManager {
         conflict('PROJECT_ARCHIVED', '归档项目不能恢复旧身份');
       if (input.status === 'archived' && this.store.getSetting('root') &&
           (this.store.listTasks({ projectId: input.projectId }).some(t => !['failed','succeeded','cancelled','superseded_by_quorum','timed_out'].includes(t.status)) ||
-          this.store.listWorktreeRecords({ projectId: input.projectId }).some(w => ['active','conflict'].includes(w.status)) ||
-          this.store.listContracts().some(c => this.store.contractOwner(c.contractId)?.projectId === input.projectId) ||
-          this.store.listExternalDependencies().some(d => [d.fromProjectId,d.toProjectId].includes(input.projectId) && ['requested','offered'].includes(d.stage))))
-        conflict('PROJECT_IN_USE', '请通过重组预览排空项目并移交契约');
+          this.store.listWorktreeRecords({ projectId: input.projectId }).some(w => ['active','conflict'].includes(w.status))))
+        conflict('PROJECT_IN_USE', '请先完成当前任务并处理未合并的工作副本');
       const project = this.store.updateProjectStatus(input.projectId, input.status);
       const affectedAgents: string[] = [];
       // Keep project lifecycle (`paused` / `active`) strictly separate from individual member `active` flags (R2b)!

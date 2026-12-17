@@ -40,7 +40,8 @@ agora auto "修改后请另一人复核，最后汇总结果" --project main
 agora auto "更新快速入门" --chief
 ```
 
-- 所有活跃项目共用工作区根目录时，Chief 可以直接处理。多个根目录由 Chief 按要求分工。`--project` 按项目路由，`--worker` 指定执行人，`--chief` 指定 Chief。指定 Worker 需要同时指定项目。
+- 普通消息先交给 Chief 只读处理。问答无需立项或占用写锁。需要改文件时，Chief 可以给自己派单，拿到写锁后再动手，也可以直接找成员。
+- 想让 Chief 在工作区根项目立即开工，可用 `@chief 更新快速入门` 或 `--chief`，省去一轮分派。其他目录用 `--project` 选择项目，追加 `--worker` 可指定执行人。
 - TUI 和网页都能输入 `@main/gpt 请检查这个实现` 或 `/auto --read-only 检查依赖`。同名成员要带项目名。成员空闲时直接接任务，忙碌时收到补充指令。只读请求不会插入正在执行的写任务。网页可点 `@` 选人、点「只读」限制写入、点 `/` 找命令。手机回车换行，点发送才提交。
 - 评审结束后，Chief 会先说明建议、实际影响和目前需要你决定的事。方案末尾单列的「技术细节」默认收起。网页点击展开，终端在对话页按 `o` 或点「全文」切换。遇到把问题放在后面的长方案，界面会标明「待决定项摘录」，可随时查看原文。展开内容不会代表你批准方案。
 - 需要核对每位评审者的原始意见时，在任务详情中点「查看交付」，或运行 `agora task report <taskId>`。读取已有交付不会启动模型。
@@ -72,7 +73,7 @@ AGY 或 Codex 自动升级后，只要协议和所需权限能力仍然兼容，
 
 复审时可以说「第二稿只改了重试策略，请原审阅者核对重复退款风险」。Agora 会带上派单时的修订号，并在读取和汇总时核对材料。草稿已变更或无法确认读过当前稿时，Chief 会收到待核对提示。首审快照和任务内草稿各自计版。短草稿可以随复审任务一起送达，长材料按需读取。需要重新全面检查时可直接提出。
 
-普通咨询和只读评审默认是可选意见。失败会在回执中显示，主任务仍可完成。委派和协作修复默认必须完成。模型通过 `required: true` 标明必需的协作，通过 `wait: false` 选择后台执行。用户明确要求的成员与分工应落实到派单中。
+执行任务期间，普通咨询和只读评审默认可选，委派和修复默认必需。用户点名的协作应落实到派单中。模型可以用 `required: true` 标明必需的结果。同一轮连续邀请会合并等待，收齐后继续一次。用 `wait: false` 在后台征求意见时，主任务结束会停止无人等待的可选只读协作。写任务和必需的协作会继续。
 
 需要独立意见时直接写清要求。例如「请由 Gemini 实现，GPT 只读复核。出现阻塞问题再返工，并说明验证结果」。
 
@@ -167,18 +168,15 @@ Chief 可以直接邀请一人或多人评审。你可以只听一位同伴的�
 
 可以先请 Chief 拟定拆分方案，再用本机 `agora reorg preview` 预览。复杂重组由你发起并确认。
 
-1. 在 TUI 或网页查看重组预览，确认源项目和目标配置后开始。系统暂停向受影响的项目派新任务，等待已有工作、核对、工作副本和跨项目依赖结清。
-2. 有历史记录的 PM 默认总结一轮。Chief 安排需要保留的看板条目、契约归属和各目标的入职简报。
-3. 确认后切换，原 ID 可以继续使用，成员和会话按新代次启动。重组不会搬运资料文件。切换前可取消并恢复源项目原状态。
-4. 日常增减成员、调整模型可以直接告诉 Chief，也可以用 `agora setup`。团队配置中的 `workers` 默认增量更新，明确移除用 `removeWorkers: [helper]`，完整替换用 `replaceWorkers: true` 配合新的 `workers`。临时成员通常在目标结束且无未决事项后退休。保留某人可在任务期间执行 `agora worker promote core core/helper`。
+1. 预览列出目标配置、看板条目和阻塞项。可在计划的 `allocation` 里附上要带走的看板条目 `boardCarryovers` 和项目交接说明 `onboardingBriefs`。预览期间成员照常工作。
+2. 确认切换时会再检查配置、在途任务、待核对结果和未合并的副本。切换成功后按新代次启动成员，资料文件留在原处。重组本身不调用模型。
+日常增减成员和调整模型可以直接告诉 Chief，也可以用 `agora setup`。`workers` 默认增量更新，移除用 `removeWorkers: [helper]`，完整替换用 `replaceWorkers: true` 配合新的 `workers`。临时成员在目标结束且无未决事项后退休。想留下某位成员，任务期间可用 `agora worker add core core/helper`，也可把 `helper: {}` 写入项目的 `workers`。指定长期型号时，在成员配置中写入 `adapter`、`model` 和 `effort`。
 
 本机命令也可以操作同一份预览。将下例的 `ID` 替换成预览返回的 `reorgId`。
 
 ```sh
 agora reorg preview '{"kind":"split","sources":["core"],"targets":[{"projectId":"core","rootDir":".","focusPaths":["src"]},{"projectId":"docs","rootDir":".","focusPaths":["docs"]}]}'
-agora reorg start ID
 agora reorg status
-agora reorg inspect_assets ID
 agora reorg commit ID
 ```
 
@@ -265,7 +263,7 @@ agora auto "在独立分支验证改动" --project main --worktree
 
 新副本按根目录 `pnpm-lock.yaml` 和仓库内的 `package-lock.json` 安装依赖，跳过安装脚本。成员在各自副本提交改动，Agora 核对提交号和原分支后依次合并。普通任务不要求逐个分支验收。
 
-**合并验证**。同一目标内的任务共享同一仓库、分支和合并提交的验证结果。根目录已登记检查时，优先在临时副本运行 `verify`，其次选 `test`。未登记这两项检查时，由一位成员在独立副本验证。检查失败交给一位成员修复，新提交需要重新验证。目标成功后只回收已合并且干净的自动副本。手动分配的副本由用户决定如何整合。
+**合并验证**。同一目标内的任务共享同一仓库、分支和合并提交的验证结果。根目录已登记检查时，优先在临时副本运行 `verify`，其次选 `test`。未登记这两项检查时，由一位成员在独立副本验证。检查失败交给一位成员修复，新提交需要重新验证。目标成功后只回收已合并且干净的自动副本。
 
 **处理暂停**。依赖准备失败、切换目标分支、出现本地修改或合并冲突时，先查看任务详情和 `agora worktree list`。保留用户改动，修复原因后使用 `agora task resume <taskId>` 和 `agora auto --wave <waveId>`。冲突需要先明确解决，再合并和验证。不要强制清理尚未交付的分支。
 
@@ -292,14 +290,14 @@ agora attach --workspace team
 
 ### 长任务和审核
 
-任务不设总轮数或总时长上限。用量、轮次和活跃时长继续统计。调整并发请使用工作区 YAML 的 `runtime.concurrency`。模型配额、依赖超时、手动暂停和取消仍会生效。
+任务不设总轮数或总时长上限。用量、轮次和活跃时长继续统计。调整并发请编辑工作区 YAML 的 `runtime.concurrency`，在本机 Daemon 重启后生效。模型配额、依赖超时、手动暂停和取消仍会生效。
 
 ~~~yaml
 runtime:
-  concurrency: { chief: 1, pm: 2, worker: 4 }
+  concurrency: { interaction: 3, execution: 4 }
 ~~~
 
-并发限制同时运行的轮次，团队人数可以超过执行名额。PM 亲自执行任务时使用 Worker 名额，协调时使用 PM 名额。等待子任务的成员在当轮结束后释放名额。
+交互和执行分别计数。默认最多同时进行 3 轮对话、协调或验收，以及 4 轮任务执行。Chief、PM 和 Worker 执行任务时共用执行名额。等待子任务的成员在当轮结束后释放名额。团队人数可以超过这两项上限。
 
 | 需求 | 推荐方式 |
 |---|---|
@@ -460,10 +458,9 @@ docker compose -p agent-agora up --build -d --force-recreate
 agora changes --project web
 agora commit src/app.ts src/app.test.ts --message "Update form validation" --project web
 agora worktree list --project web
-agora worktree merge <worktreeId>
 ```
 
-本地提交和向当前工作分支合并默认允许。提交只处理明确列出的文件，保护其他暂存内容。工作副本合并前检查分支、写锁和目标目录已有改动。要合并的工作副本应在 Wave 结束前合并，合并后验收新版本。产物验收和 Git 合并分别记录。推送远端、创建 PR、覆盖或丢弃用户改动仍需用户明确授权。原生工具授权遵循工作区或成员的权限模式。
+本地提交和合并至当前工作分支默认允许。提交只处理明确列出的文件，保护其他暂存内容。Agora 自动整合任务副本，合并前核对提交、分支、写锁和目标目录。推送远端、创建 PR、覆盖或丢弃用户改动仍需用户明确授权。
 
 工作区、任务调度和交付流程见 [系统架构](docs/ARCHITECTURE.md)。
 

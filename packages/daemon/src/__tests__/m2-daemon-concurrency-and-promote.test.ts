@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
@@ -24,12 +24,12 @@ function makeWorkspace(id: string, concurrency: ConcurrencyConfig, maxResidentPr
   return orch;
 }
 
-describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Routes', () => {
+describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
   it('aggregates global concurrency and resident process caps identically across all registration permutations', () => {
     const specs: Array<{ id: string; concurrency: ConcurrencyConfig; maxResident: number }> = [
-      { id: 'ws-a', concurrency: { chief: 1, pm: 1, worker: 2 }, maxResident: 3 },
-      { id: 'ws-b', concurrency: { chief: 2, pm: 4, worker: 3 }, maxResident: 8 },
-      { id: 'ws-c', concurrency: { chief: 1, pm: 2, worker: 6 }, maxResident: 5 },
+      { id: 'ws-a', concurrency: { interaction: 2, execution: 2 }, maxResident: 3 },
+      { id: 'ws-b', concurrency: { interaction: 6, execution: 3 }, maxResident: 8 },
+      { id: 'ws-c', concurrency: { interaction: 3, execution: 6 }, maxResident: 5 },
     ];
     const perms = [
       [0, 1, 2],
@@ -49,7 +49,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
         return { spec: s, ws };
       });
       const global = daemon.getGlobalScheduler()!;
-      expect(global.getLimits()).toEqual({ chief: 2, pm: 4, worker: 6 });
+      expect(global.getLimits()).toEqual({ interaction: 6, execution: 6 });
       expect(global.getMaxResidentProcesses()).toBe(8);
 
       // Each workspace still enforces its own tighter local limits while global allows up to aggregated max!
@@ -59,9 +59,9 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
       expect(wsC.scheduler.getMaxResidentProcesses()).toBe(5);
       // ws-c can acquire up to 6 worker slots regardless of whether ws-a registered first!
       for (let i = 0; i < 6; i++) {
-        expect(wsC.scheduler.tryAcquireSlot({ role: 'worker', leaseId: `w-${i}` })).toBe(true);
+        expect(wsC.scheduler.tryAcquireSlot({ pool: 'execution', leaseId: `w-${i}` })).toBe(true);
       }
-      expect(wsC.scheduler.tryAcquireSlot({ role: 'worker', leaseId: 'w-over' })).toBe(false);
+      expect(wsC.scheduler.tryAcquireSlot({ pool: 'execution', leaseId: 'w-over' })).toBe(false);
     }
   });
 
@@ -69,11 +69,11 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     for (const reversed of [false, true]) {
       const daemon = new AgoraDaemonServer({
         socketPath: '/tmp/unused-m2-explicit.sock',
-        globalConcurrency: { chief: 1, pm: 2, worker: 3 },
+        globalConcurrency: { interaction: 3, execution: 3 },
         globalMaxResidentProcesses: 4,
       });
-      const small = makeWorkspace('ws-small', { chief: 1, pm: 1, worker: 2 }, 2);
-      const large = makeWorkspace('ws-large', { chief: 3, pm: 5, worker: 8 }, 10);
+      const small = makeWorkspace('ws-small', { interaction: 2, execution: 2 }, 2);
+      const large = makeWorkspace('ws-large', { interaction: 8, execution: 8 }, 10);
       if (reversed) {
         daemon.registerWorkspace(large);
         daemon.registerWorkspace(small);
@@ -82,115 +82,17 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
         daemon.registerWorkspace(large);
       }
       const global = daemon.getGlobalScheduler()!;
-      expect(global.getLimits()).toEqual({ chief: 1, pm: 2, worker: 3 });
+      expect(global.getLimits()).toEqual({ interaction: 3, execution: 3 });
       expect(global.getMaxResidentProcesses()).toBe(4);
       expect(small.scheduler.getMaxResidentProcesses()).toBe(2);
       expect(large.scheduler.getMaxResidentProcesses()).toBe(4);
 
       // Large workspace is strictly bounded by explicit global worker cap (3), never expanding to 8!
-      expect(large.scheduler.tryAcquireSlot({ role: 'worker', leaseId: 'l1' })).toBe(true);
-      expect(large.scheduler.tryAcquireSlot({ role: 'worker', leaseId: 'l2' })).toBe(true);
-      expect(large.scheduler.tryAcquireSlot({ role: 'worker', leaseId: 'l3' })).toBe(true);
-      expect(large.scheduler.tryAcquireSlot({ role: 'worker', leaseId: 'l4' })).toBe(false);
+      expect(large.scheduler.tryAcquireSlot({ pool: 'execution', leaseId: 'l1' })).toBe(true);
+      expect(large.scheduler.tryAcquireSlot({ pool: 'execution', leaseId: 'l2' })).toBe(true);
+      expect(large.scheduler.tryAcquireSlot({ pool: 'execution', leaseId: 'l3' })).toBe(true);
+      expect(large.scheduler.tryAcquireSlot({ pool: 'execution', leaseId: 'l4' })).toBe(false);
     }
-  });
-
-  it('supports default inherit vs explicit persistRuntimeModel/pinRuntimeModel via org.update_worker and agora_configure(promote)', async () => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-m2-promote-')));
-    const root = join(dir, 'repo');
-    const configFile = join(root, 'agora.config.yaml');
-    mkdirSync(join(root, 'app'), { recursive: true });
-    writeFileSync(
-      configFile,
-      [
-        'projects:',
-        '  p:',
-        '    rootDir: app',
-        '    worker: { adapter: codex-app-server, model: declaredWorker, effort: max }',
-      ].join('\n') + '\n',
-    );
-    let turnHandler: ScriptedTurnHandler = async (ctx) => {
-      ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ok', timestamp: 1 });
-    };
-    const mock = new ScriptedMockAdapter({ onTurn: (ctx) => turnHandler(ctx) });
-    const ws = openWorkspace({
-      workspaceId: 'ws-prom',
-      rootDir: root,
-      dbPath: join(dir, 'state.sqlite'),
-      configFile,
-      clock: new ManualClock(),
-      providers: { 'codex-app-server': mock, 'agy-acp': mock },
-    });
-    onTestFinished(async () => {
-      await ws.shutdown();
-      rmSync(dir, { recursive: true, force: true });
-    });
-
-    const user = new UserWorkspace(ws);
-    const auth = new AgentTokenAuthority('m2-promote-secret');
-    const router = new RoleScopedMcpRouter(ws, auth);
-    const chief = ws.store.getPrincipal('chief')!;
-    const pm = ws.store.getPrincipal('p/pm')!;
-    const wave = ws.store.createWave({ goal: 'promote via routes' });
-    ws.ensureRequestedWorkers(wave.waveId, pm, ['p/r-def', 'p/r-pin', 'p/m-def', 'p/m-pin'], {
-      'p/r-def': { engineKind: 'agy-acp', model: 'gemini-4-neon-low', effort: 'low' },
-      'p/r-pin': { engineKind: 'agy-acp', model: 'gemini-4-neon-high', effort: 'high' },
-      'p/m-def': { engineKind: 'agy-acp', model: 'gemini-4-carbon-low', effort: 'low' },
-      'p/m-pin': { engineKind: 'agy-acp', model: 'gemini-4-carbon-medium', effort: 'medium' },
-    });
-
-    const rpc = (method: string, params: Record<string, unknown>, commandId: string) => {
-      const req = DaemonRpcRequestSchema.parse({ id: 1, method, params });
-      return routeWorkspace(req, ws, user, formatUserActorKey('op'), commandId, router, () => {}, () => {});
-    };
-
-    // 1) org.update_worker(promote) default -> inherits declarative config
-    await rpc('org.update_worker', { projectId: 'p', agentId: 'p/r-def', promote: true }, 'cmd-r-def');
-    // 2) org.update_worker(promote, persistRuntimeModel: true) -> pins runtime model to YAML
-    await rpc(
-      'org.update_worker',
-      { projectId: 'p', agentId: 'p/r-pin', promote: true, persistRuntimeModel: true },
-      'cmd-r-pin',
-    );
-
-    // 3) agora_configure(promote) during direct Chief conversation: default vs pinRuntimeModel: true
-    turnHandler = async () => {
-      const token = auth.issue(chief);
-      router.callTool(token, 'agora_configure', { action: 'promote', agent: 'p/m-def' });
-      router.callTool(token, 'agora_configure', { action: 'promote', agent: 'p/m-pin', pinRuntimeModel: true });
-    };
-    await ws.converse('chief', 'promote helpers', false);
-
-    const yamlText = readFileSync(configFile, 'utf8');
-    expect(yamlText).not.toContain('gemini-4-neon-low');
-    expect(yamlText).not.toContain('gemini-4-carbon-low');
-    expect(yamlText).toContain('gemini-4-neon-high');
-    expect(yamlText).toContain('gemini-4-carbon-medium');
-
-    const workers = ws.config.projects.p?.workers ?? {};
-    expect(workers['r-def']).toEqual({ adapter: 'codex-app-server' });
-    expect(workers['m-def']).toEqual({ adapter: 'codex-app-server' });
-    expect(workers['r-pin']).toEqual({
-      adapter: 'agy-acp',
-      model: 'gemini-4-neon-high',
-      effort: 'high',
-    });
-    expect(workers['m-pin']).toEqual({
-      adapter: 'agy-acp',
-      model: 'gemini-4-carbon-medium',
-      effort: 'medium',
-    });
-
-    expect(ws.models.list().find((m) => m.agentId === 'p/r-def')).toMatchObject({
-      engineKind: 'codex-app-server',
-      model: 'declaredWorker',
-    });
-    expect(ws.models.list().find((m) => m.agentId === 'p/m-def')).toMatchObject({
-      engineKind: 'codex-app-server',
-      model: 'declaredWorker',
-    });
-    expect(ws.models.list().find((m) => m.agentId === 'p/r-pin')?.model).toBe('gemini-4-neon-high');
-    expect(ws.models.list().find((m) => m.agentId === 'p/m-pin')?.model).toBe('gemini-4-carbon-medium');
   });
 
   it('validates worktree.reconcile params strictly at RPC schema and route layers and enforces approval SHA on direct manager/RPC merge (P1-1, P1-3)', async () => {
@@ -272,12 +174,6 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     expect(catchErr(() =>
       ws.worktreeManager.mergeWorktree(auth.verify(pmATok),'direct-merge-'+wtA.worktreeId,{worktreeId:wtA.worktreeId}),
     )).toMatchObject({ code: 'WORKTREE_NOT_APPROVED' });
-    expect(catchErr(() =>
-      routeWorkspace(
-        DaemonRpcRequestSchema.parse({ id: 1, method: 'worktree.merge', params: { worktreeId: wtA.worktreeId, callerAgentId: 'a/pm' } }),
-        ws, user, formatUserActorKey('op'), 'rpc-unapproved', router, () => {}, () => {},
-      ),
-    )).toMatchObject({ code: 'WORKTREE_NOT_APPROVED' });
 
     // Approve A, then advance worktree to B -> direct MCP & RPC merge MUST reject APPROVED_SHA_MISMATCH!
     ws.store.setSetting('autoTree:' + tA.taskId, { ...autoA, approved: shaA });
@@ -290,23 +186,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     expect(catchErr(() =>
       ws.worktreeManager.mergeWorktree(auth.verify(pmATok),'direct-merge-'+wtA.worktreeId,{worktreeId:wtA.worktreeId}),
     )).toMatchObject({ code: 'APPROVED_SHA_MISMATCH' });
-    expect(catchErr(() =>
-      routeWorkspace(
-        DaemonRpcRequestSchema.parse({ id: 2, method: 'worktree.merge', params: { worktreeId: wtA.worktreeId, callerAgentId: 'a/pm' } }),
-        ws, user, formatUserActorKey('op'), 'rpc-sha-mismatch', router, () => {}, () => {},
-      ),
-    )).toMatchObject({ code: 'APPROVED_SHA_MISMATCH' });
     // P1-3 Defect A: Passing caller-supplied `approvedSha: shaB` via RPC or direct merge MUST NOT override `autoTree.approved = shaA`!
-    expect(catchErr(() =>
-      routeWorkspace(
-        DaemonRpcRequestSchema.parse({
-          id: 21,
-          method: 'worktree.merge',
-          params: { worktreeId: wtA.worktreeId, callerAgentId: 'a/pm', approvedSha: shaB },
-        }),
-        ws, user, formatUserActorKey('op'), 'rpc-sha-override-b', router, () => {}, () => {},
-      ),
-    )).toMatchObject({ code: 'APPROVED_SHA_MISMATCH' });
     expect(catchErr(() =>
       ws.worktreeManager.mergeWorktree(pmA, 'direct-sha-override-b', {
         worktreeId: wtA.worktreeId,
@@ -323,30 +203,10 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
       approvedSha: shaA,
     });
     expect(mergedRes.merged).toBe(true);
-    expect(catchErr(() =>
-      routeWorkspace(
-        DaemonRpcRequestSchema.parse({
-          id: 22,
-          method: 'worktree.merge',
-          params: { worktreeId: wtA.worktreeId, callerAgentId: 'a/pm', approvedSha: shaB },
-        }),
-        ws, user, formatUserActorKey('op'), 'rpc-already-merged-unapproved', router, () => {}, () => {},
-      ),
-    )).toMatchObject({ code: 'WORKTREE_NOT_APPROVED' });
 
     // Even when `autoTree.approved` is still `shaA` on an already-merged worktree, passing `approvedSha: shaB` MUST throw `APPROVED_SHA_MISMATCH`!
     const afterMergeAuto = ws.store.getSetting<{ id: string; branch: string; approved?: string }>('autoTree:' + tA.taskId)!;
     ws.store.setSetting('autoTree:' + tA.taskId, { ...afterMergeAuto, approved: shaA });
-    expect(catchErr(() =>
-      routeWorkspace(
-        DaemonRpcRequestSchema.parse({
-          id: 23,
-          method: 'worktree.merge',
-          params: { worktreeId: wtA.worktreeId, callerAgentId: 'a/pm', approvedSha: shaB },
-        }),
-        ws, user, formatUserActorKey('op'), 'rpc-already-merged-override-b', router, () => {}, () => {},
-      ),
-    )).toMatchObject({ code: 'APPROVED_SHA_MISMATCH' });
     expect(catchErr(() =>
       ws.worktreeManager.mergeWorktree(pmA, 'direct-already-merged-override-b', {
         worktreeId: wtA.worktreeId,
@@ -445,6 +305,12 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     expect(bcast.delivery).toBeUndefined();
     expect(cur.ws.listInboxDeliveries().length).toBe(inboxCountBeforeBroadcast);
     expect(cur.ws.store.listChannelMessages('project:p1').some((m) => m.messageId === bcast.message.messageId)).toBe(true);
+
+    // A note to the PM shares the channel, but the worker only sees their own note and the broadcast.
+    router.callTool(chiefTok, 'agora_collaborate', {action:'message', agent:'p1/pm',text:'private note'});
+    const history = (token:string) => router.callTool(token,'agora_context',{view:'channel',scopeId:'project:p1'}) as {messages:{body:string}[]};
+    expect(history(auth.issue(p1W1)).messages.map(m=>m.body)).toEqual(['mcp-directed-hello','mcp-broadcast-only']);
+    expect(history(p1PmTok).messages.at(-1)?.body).toBe('private note');
 
     // 3) Directed send into a scope the recipient CANNOT read -> rejected, zero rows written!
     const eventsBeforeDeny = cur.ws.store.listEventsAfter(0).length;
@@ -581,7 +447,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     ).toThrow(/INBOX_DELIVERY_NOT_UNKNOWN|expected "unknown"/i);
   });
 
-  it('[R3: R1-P1-1, R1-P1-3, R1-P1-5, R1-P2-1] enforces read-only observe, detached HEAD drift rejection, pm-dm MCP production delivery, and explicit generation on requeue via daemon RPC', async () => {
+  it('[R3: R1-P1-1, R1-P1-3, R1-P1-5, R1-P2-1] enforces read-only observe, detached HEAD drift rejection, and explicit generation on requeue via daemon RPC', async () => {
     const git = (cwd: string, ...args: string[]) =>
       execFileSync('git', args, {
         cwd,
@@ -788,42 +654,6 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     expect(promptsByAgent.at(-1)?.prompt).toContain('gen-upgrade-msg');
     expect(cur.ws.store.getInboxDelivery(genMsg.message.messageId, 'p1/w1')?.status).toBe('confirmed');
 
-    // 4) R1-P1-5: Real MCP channel message on `pm-dm:p1__p2` -> NOT consumed by project:p2 or council, consumed by production WaveDriver isolated `pm-dm:p1__p2` turn!
-    const pmDmSent = router.callTool(p1PmTok, 'agora_collaborate', {action:'message',
-      scopeId: 'pm-dm:p1__p2',
-      agent: 'p2/pm',
-      text: '[PM_DM_DAEMON_MSG]',
-    }) as { message: { messageId: string }; delivery: { status: string; scope: string } };
-    expect(pmDmSent.delivery).toMatchObject({ status: 'queued', scope: 'pm-dm:p1__p2' });
-
-    await cur.ws.dispatchCoordinationTurn('p2/pm', { scope: 'project:p2', prompt: 'p2 proj turn' });
-    await cur.ws.dispatchCoordinationTurn('p2/pm', { scope: 'council', prompt: 'p2 council turn' });
-    expect(cur.ws.store.getInboxDelivery(pmDmSent.message.messageId, 'p2/pm')?.status).toBe('queued');
-
-    const dmWave = cur.ws.store.createWave({ goal: 'pm-dm wave' });
-    const dmTask = cur.ws.store.createTask({
-      waveId: dmWave.waveId, projectId: 'p1', title: 'Waiter', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
-    });
-    cur.ws.store.updateTask(dmTask.taskId, { status: 'waiting_dependency' });
-    await cur.ws.runWave(dmWave.waveId, { maxTicks: 3 });
-
-    const dmPrompt = promptsByAgent.find((p) => p.agent === 'p2/pm' && p.prompt.startsWith('[COORD:PM_DM]'));
-    expect(dmPrompt?.prompt).toContain('[PM_DM_DAEMON_MSG]');
-    expect(cur.ws.store.getInboxDelivery(pmDmSent.message.messageId, 'p2/pm')?.status).toBe('confirmed');
-
-    // 5) R1-P1-5 (R4): Real MCP channel message rejects illegal pm-dm:p1__p1, pm-dm:p1__nonexistent, and self-targeted pm-dm:p1__p2!
-    const beforeIllegalCount = cur.ws.store.listInboxDeliveries().length;
-    expect(() =>
-      router.callTool(p1PmTok, 'agora_collaborate', {action:'message', scopeId: 'pm-dm:p1__p1', agent: 'p1/pm', text: 'self' }),
-    ).toThrow();
-    expect(() =>
-      router.callTool(p1PmTok, 'agora_collaborate', {action:'message', scopeId: 'pm-dm:p1__nonexistent', agent: 'p1/pm', text: 'ghost' }),
-    ).toThrow();
-    expect(() =>
-      router.callTool(p1PmTok, 'agora_collaborate', {action:'message', scopeId: 'pm-dm:p1__p2', agent: 'p1/pm', text: 'self-in-pair' }),
-    ).toThrow();
-    expect(cur.ws.store.listInboxDeliveries()).toHaveLength(beforeIllegalCount);
-
     // 6) R2-NEW-P0 (R4): Real MCP `agora_handoff(submit_artifact)` cannot hijack merge reacceptance attempt with old version A,
     // AND real MCP `agora_handoff(resolve_internal, adopted)` is rejected while targetTaskId has unknown merge or pending reacceptance!
     const r4Wave = cur.ws.store.createWave({ goal: 'r4 mcp reacceptance guard' });
@@ -883,7 +713,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     // reject even an internal adoption while the merge state is unknown.
     const directAdoption = { requestId: mcpDepId, stage: 'adopted' as const };
     const tryAdoption = () => routerR4.callTool(p2PmTokR4, 'agora_handoff', {action:'resolve_internal', ...directAdoption});
-    expect(tryAdoption).toThrow(/当前处理契约/);
+    expect(tryAdoption).toThrow(/本轮收到请求/);
     expect(() => cur.ws.waitGroupEngine.resolveInternalDependency('agent:p2/pm','unknown',directAdoption))
       .toThrow(/WORKTREE_OPERATION_UNKNOWN|unsettled/i);
     expect(cur.ws.store.getWaitGroup(wgMcp.waitGroup.waitGroupId)?.status).toBe('collecting');
@@ -908,7 +738,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
       }),
     ).toThrow(/MERGE_REACCEPTANCE_LOCKED|merge reacceptance/i);
 
-    expect(tryAdoption).toThrow(/当前处理契约/);
+    expect(tryAdoption).toThrow(/本轮收到请求/);
     expect(() => cur.ws.waitGroupEngine.resolveInternalDependency('agent:p2/pm','pending',directAdoption))
       .toThrow(/MERGE_REACCEPTANCE_REQUIRED|reacceptance/i);
 

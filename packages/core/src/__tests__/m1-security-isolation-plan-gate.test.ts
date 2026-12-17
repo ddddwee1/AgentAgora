@@ -5,7 +5,7 @@ import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/t
 import { parseAgoraConfig, type AgentPrincipal } from '@agora/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ManualClock } from '../clock.js';
-import { AgoraCoreError, AlreadyDecidedError, EntityNotFoundError, PolicyForbiddenError } from '../errors.js';
+import { PolicyForbiddenError } from '../errors.js';
 import { AgoraOrchestrator } from '../orchestrator.js';
 
 function makeChief(workspaceId: string, rootDir: string): AgentPrincipal {

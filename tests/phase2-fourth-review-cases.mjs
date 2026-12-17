@@ -169,7 +169,7 @@ test('67 同一连接被下一轮使用时，核对旧尝试不能终止另一 W
   const active = Promise.withResolvers(), finish = Promise.withResolvers();
   const closing = Promise.withResolvers();
   const a = env.app({
-    runtime: { concurrency: { chief: 1, pm: 1, worker: 2 } },
+    runtime: { concurrency: { interaction: 2, execution: 2 } },
     onTurn: async ctx => {
       if (ctx.hostSessionId === 'ws:pm') {
         accept(call, /artifactId=(\S+)/.exec(ctx.prompt)[1]);

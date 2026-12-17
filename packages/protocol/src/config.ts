@@ -3,9 +3,8 @@ import { ProductionEngineKindSchema } from './adapter.js';
 import { PermissionModeSchema } from './identity.js';
 
 export const ConcurrencyConfigSchema = z.object({
-  chief: z.number().int().positive().default(1),
-  pm: z.number().int().positive().default(2),
-  worker: z.number().int().positive().default(4),
+  interaction: z.number().int().positive().default(3),
+  execution: z.number().int().positive().default(4),
 });
 export type ConcurrencyConfig = z.infer<typeof ConcurrencyConfigSchema>;
 
@@ -85,9 +84,8 @@ export const AgoraConfigInputSchema = z.object({
   version: z.literal(1).default(1),
   runtime: z
     .object({
-      concurrency: ConcurrencyConfigSchema.default({ chief: 1, pm: 2, worker: 4 }),
+      concurrency: ConcurrencyConfigSchema.default({}),
       maxResidentProcesses: z.number().int().positive().default(10),
-      maxPendingWaitGroups: z.number().int().positive().default(64),
       idleHibernateSec: z.number().int().positive().default(300),
       defaultPermissionMode: PermissionModeSchema.default('yolo'),
     }).strict()

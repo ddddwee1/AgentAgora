@@ -11,7 +11,6 @@ import { AgoraOrchestrator, ManualClock } from '../packages/core/dist/index.js';
 import { ScriptedMockAdapter } from '../packages/adapters/dist/testing/index.js';
 import { parseAgoraConfig } from '../packages/protocol/dist/index.js';
 import { AgoraDaemonServer, AgoraDaemonClient } from '../packages/daemon/dist/index.js';
-import { runCli } from '../packages/cli/dist/index.js';
 
 function git(cwd, ...args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
@@ -82,17 +81,16 @@ async function setup(t, { onTurn = async () => {}, withGit = false, box = sandbo
   const task = (taskId, assignee = w.agentId) => store.createTask({
     taskId, waveId: 'wave', projectId: 'p', assignee, acceptor: pm.agentId, title: taskId, acceptanceCriteria: 'ok',
   });
-  const tree = async taskId => (await client.createWorktree({
-    taskId, agentId: store.getTask(taskId).assignee, projectId: 'p', callerAgentId: pm.agentId,
-  })).worktree;
-  async function cli(...argv) {
-    let out = '', err = '';
-    const code = await runCli([...argv, '--socket', socketPath, '--workspace', 'a'], {
-      stdout: text => { out += text; }, stderr: text => { err += text; },
-    });
-    return { code, err, data: out ? JSON.parse(out) : null };
+  const tree = taskId => orch.worktreeManager.createWorktree(pm, 'create-' + taskId, {
+    taskId, agentId: store.getTask(taskId).assignee, projectId: 'p',
+  }).worktree;
+  function operate(action, worktreeId) {
+    try {
+      const data = orch.worktreeManager[action](pm, action + '-' + crypto.randomUUID(), { worktreeId });
+      return { code: 0, data };
+    } catch (error) { return { code: 1, err: error.message }; }
   }
-  const a = { root, clock, orch, store, chief, pm, w, w2, mock, client, cli, task, tree, turns };
+  const a = { root, clock, orch, store, chief, pm, w, w2, mock, client, operate, task, tree, turns };
   return a;
 }
 
@@ -121,7 +119,7 @@ async function firstMerge(t) {
   const draft = await work('draft');
   accept(a, draft.artifactId);
   a.clock.advance(10);
-  const merged = await a.client.mergeWorktree({ worktreeId: wt.worktreeId, callerAgentId: a.pm.agentId });
+  const merged = a.orch.worktreeManager.mergeWorktree(a.pm, 'merge', { worktreeId: wt.worktreeId });
   assert.equal(merged.merged, true);
   assert.equal(merged.reacceptanceArtifacts.length, 1);
   return { a, wt, merged, work };
@@ -154,7 +152,7 @@ async function prepareRework(t, detached) {
 for (const detached of [false, true]) {
   test((detached ? 'W2c · 游离 HEAD' : 'C1 · 保留原分支') + '，重新合并应包含返工提交，或明确拒绝', async t => {
     const { a, wt, merged, sha } = await prepareRework(t, detached);
-    const result = await a.cli('worktree', 'merge', wt.worktreeId, '--caller', a.pm.agentId);
+    const result = a.operate('mergeWorktree', wt.worktreeId);
     const head = git(a.root, 'rev-parse', 'HEAD');
     if (result.code !== 0) {
       assert.ok(detached && result.err);
@@ -175,7 +173,7 @@ for (const detached of [false, true]) {
 
   test((detached ? 'W3c · 游离 HEAD' : 'C2 · 保留原分支') + '，普通清理须保留未合入的返工', async t => {
     const { a, wt, sha } = await prepareRework(t, detached);
-    const result = await a.cli('worktree', 'cleanup', wt.worktreeId, '--caller', a.pm.agentId);
+    const result = a.operate('cleanupWorktree', wt.worktreeId);
     const tree = existsSync(wt.worktreePath);
     const state = { code: result.code, tree, recorded: a.store.getWorktreeRecord(wt.worktreeId).status,
       headPreserved: tree && git(wt.worktreePath, 'rev-parse', 'HEAD') === sha };

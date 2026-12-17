@@ -75,20 +75,20 @@ async function until(predicate, timeoutMs = 1500) {
   return predicate();
 }
 
-function waitForContract(a, ctx) {
+function waitForReply(a, ctx) {
   a.orch.waitGroupEngine.requestInternalDependencies(a.w, 'need-api', {
     taskId: 't', originTurnId: ctx.turnId, quorum: { mode: 'all', threshold: 1 },
-    items: [{ handlerAgentId: 'p/pm', contractId: 'api', summary: 'Need contract' }],
+    items: [{ handlerAgentId: 'p/pm', summary: 'Need reply' }],
   });
 }
 
 for (const reboot of [false, true]) {
-  test((reboot ? 'R1' : 'C1') + ' · offered v1 后' + (reboot ? '同版重启' : '保持在线') + '，采用 v2 恰好唤醒一次并验收', async t => {
+  test((reboot ? 'R1' : 'C1') + ' · 等待答复后' + (reboot ? '同版重启' : '保持在线') + '，收到答复恰好唤醒一次并验收', async t => {
     const s = sandbox(t);
     const prompts = [];
     const onTurn = async ctx => {
       if (ctx.hostSessionId === 'a:p/w') {
-        if (ctx.prompt === 'first') return waitForContract(a, ctx);
+        if (ctx.prompt === 'first') return waitForReply(a, ctx);
         prompts.push(ctx.prompt);
         const { taskId, attemptId } = a.orch.getActiveExecutionContextForAgent('p/w');
         a.orch.submitArtifact(a.store.getPrincipal('p/w'), 'submit', {
@@ -102,25 +102,12 @@ for (const reboot of [false, true]) {
     const clock = new ManualClock();
     let a = s.app({ onTurn, clock }).setup();
     await s.serve(a);
-    a.org.createProject(a.chief, 'project-q', { projectId: 'q', name: 'Q', rootDir: a.rootDir + '-q', engineKind });
     a.task();
     await a.orch.dispatchTaskAttempt('t', { prompt: 'first' });
     assert.equal(a.store.getTask('t').status, 'waiting_dependency');
     clock.advance(301_000);
     assert.deepEqual(await a.orch.hibernateIdleWorkers(), ['a:p/w']);
     const internalRequestId = a.store.listDependencies()[0].requestId;
-    const { externalRequestId } = a.orch.waitGroupEngine.createExternalDependencyRequest(a.pm, 'ext', {
-      internalRequestId, toProjectId: 'q', toPmId: 'q/pm', contractId: 'api', versionConstraint: '>=1', summary: 'Need api',
-    }).externalDependency;
-    const offer = revision => {
-      a.store.publishContract({
-        contractId: 'api', publisherProjectId: 'q', publishedByAgentId: 'q/pm', schemaPayload: JSON.stringify({ revision }),
-      });
-      a.orch.waitGroupEngine.offerExternalDependency(a.store.getPrincipal('q/pm'), 'offer-' + revision, {
-        externalRequestId, contractId: 'api', offeredRevision: revision,
-      });
-    };
-    offer(1);
     if (reboot) {
       await s.shutdown();
       a = s.app({ onTurn, clock }); // 仅按静态配置注册 Chief，动态成员由已落盘的组织恢复。
@@ -129,20 +116,16 @@ for (const reboot of [false, true]) {
     const pm = a.store.getPrincipal('p/pm');
     assert.ok(pm.active && a.store.getPrincipal('p/w').active);
     assert.equal(a.store.listResumeIntents('queued').length, 0);
-    a.orch.waitGroupEngine.rejectExternalOffer(pm, 'reject', { externalRequestId, reason: 'Need v2' });
-    offer(2);
-    a.orch.waitGroupEngine.adoptExternalDependency(pm, 'adopt', {
-      externalRequestId, internalRequestId, contractId: 'api', adoptedRevision: 2, boardItemId: 'api-board',
-    });
+    a.orch.waitGroupEngine.resolveInternalDependency('agent:p/pm', 'done', { requestId: internalRequestId, stage: 'adopted' });
     assert.equal(a.store.listResumeIntents('queued').length, 1);
     const client = new AgoraDaemonClient(s.socketPath);
     let result;
     try { result = await client.runWave('wave', 'a'); } finally { client.close(); }
     const actual = {
-      status: result.status, workerStarts: prompts.length, v2: prompts[0]?.includes('api@rev2') ?? false,
+      status: result.status, workerStarts: prompts.length, resumed: prompts[0]?.includes('mode=resume') ?? false,
       queued: a.store.listResumeIntents('queued').length,
     };
-    assert.deepEqual(actual, { status: 'succeeded', workerStarts: 1, v2: true, queued: 0 });
+    assert.deepEqual(actual, { status: 'succeeded', workerStarts: 1, resumed: true, queued: 0 });
   });
 }
 
@@ -172,7 +155,7 @@ test('R2b · 项目恢复应保留 PM 单独停用的 Worker', async t => {
 test('R3a · 真实时钟下 Daemon 到期自行休眠，不依赖外部调用扫描', async t => {
   const s = sandbox(t);
   const a = s.app({ clock: SystemClock, runtime: { idleHibernateSec: 1 }, onTurn: async ctx => {
-    waitForContract(a, ctx);
+    waitForReply(a, ctx);
   } }).setup();
   await s.serve(a);
   a.task();
@@ -221,19 +204,18 @@ test('R3b · 回收第一位空闲 Worker 期间，第二位已开新轮，须�
   assert.deepEqual({ hibernated, terminal: terminalEvent.type }, { hibernated: ['a:p/w'], terminal: 'turn.completed' });
 });
 
-test('R3c · 同一任务等待契约后续跑，可原生恢复的适配器延续会话', async t => {
+test('R3c · 同一任务等待答复后续跑，可原生恢复的适配器延续会话', async t => {
   const ids = [];
   const a = sandbox(t).app({ onTurn: async ctx => {
     ids.push(ctx.nativeSessionId);
-    if (ctx.prompt === 'first') waitForContract(a, ctx);
+    if (ctx.prompt === 'first') waitForReply(a, ctx);
   } }).setup();
   a.task();
   await a.orch.dispatchTaskAttempt('t', { prompt: 'first' });
   a.clock.advance(301_000);
   assert.deepEqual(await a.orch.hibernateIdleWorkers(), ['a:p/w']);
-  a.store.publishContract({ contractId: 'api', publisherProjectId: 'p', publishedByAgentId: 'p/pm', schemaPayload: '{}' });
   a.orch.waitGroupEngine.resolveInternalDependency('agent:p/pm', 'adopt', {
-    requestId: a.store.listDependencies()[0].requestId, stage: 'adopted', adoptedRevision: 1,
+    requestId: a.store.listDependencies()[0].requestId, stage: 'adopted',
   });
   const resumeIntentId = a.store.listResumeIntents('queued')[0].intentId;
   await a.orch.dispatchTaskAttempt('t', { resumeIntentId, prompt: 'continue' });
@@ -280,8 +262,8 @@ test('R6b · 保持 Worker 运行，顶栏的并发计数与同连接 workspace.
   try {
     await started.promise;
     const { status } = await tui.client.getStatus('a');
-    assert.equal(status.worker.active, 1);
-    await until(() => tui.view().scheduler.worker.active === 1);
+    assert.equal(status.execution.active, 1);
+    await until(() => tui.view().scheduler.execution.active === 1);
     assert.ok(tui.view().orgNodes.find(n => n.agentId === 'p/w')?.running);
     assert.deepEqual(tui.view().scheduler.worker, status.worker);
   } finally {

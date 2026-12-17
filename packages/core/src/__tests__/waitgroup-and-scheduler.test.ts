@@ -31,8 +31,8 @@ function makePrincipal(
   };
 }
 
-describe('Phase 2 WaitGroup (Rules A1/A2) & 3-Pool Scheduler Load Matrix', () => {
-  it('completes 4-requester + 1-downstream Worker load under maxParallelBranches=4, plus LRU resident cap preserving management headroom', async () => {
+describe('Phase 2 WaitGroup (Rules A1/A2) & Turn Scheduler Load Matrix', () => {
+  it('completes 4-requester + 1-downstream Worker load under maxParallelBranches=4, plus LRU resident cap under a shared resident limit', async () => {
     const clock = new ManualClock(1_700_000_000_000);
     const closedSessions: string[] = [];
 
@@ -46,7 +46,7 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & 3-Pool Scheduler Load Matrix', () =>
             taskId,
             originTurnId: ctx.turnId,
             quorum: { mode: 'all', threshold: 1 },
-            items: [{ handlerAgentId: 'p1/pm', contractId: 'shared-api', summary: 'need shared-api' }],
+            items: [{ handlerAgentId: 'p1/pm', summary: 'need shared-api' }],
           });
           ctx.emit({
             type: 'turn.completed',
@@ -74,8 +74,8 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & 3-Pool Scheduler Load Matrix', () =>
 
     const config = parseAgoraConfig({
       runtime: {
-        concurrency: { chief: 1, pm: 2, worker: 4 },
-        maxResidentProcesses: 5, // 1 PM + 4 parallel workers fit peak; PM2 & W5 trigger LRU idle worker hibernation preserving PMs!
+        concurrency: { interaction: 3, execution: 4 },
+        maxResidentProcesses: 5,
       },
     });
 
@@ -105,7 +105,7 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & 3-Pool Scheduler Load Matrix', () =>
       goal: '4 requesters + 1 downstream',
     });
 
-    // Open PM1 coordination session first -> must NOT be evicted when workers hit maxResidentProcesses!
+    // PM1 is the oldest idle session after its coordination turn ends.
     await orch.dispatchCoordinationTurn('p1/pm', { waveId: wave.waveId, prompt: 'coord-init' });
 
     const reqTasks = workers.map((w, idx) =>
@@ -130,9 +130,9 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & 3-Pool Scheduler Load Matrix', () =>
       expect(orch.store.getTask(t.taskId)?.status).toBe('waiting_dependency');
     }
     expect(orch.waveTracker.getActiveBranchCount(wave.waveId)).toBe(0);
-    expect(orch.scheduler.getStatusSnapshot(orch.store).worker.active).toBe(0);
+    expect(orch.scheduler.getStatusSnapshot(orch.store).execution.active).toBe(0);
 
-    // PM2 & downstream Worker W5 both acquire slots cleanly (zero deadlock!) and trigger LRU hibernation of idle p1 workers (NOT p1/pm!)
+    // PM2 and W5 can proceed once requesters yield their execution slots.
     await orch.dispatchCoordinationTurn('p2/pm', { waveId: wave.waveId, prompt: 'delegate downstream' });
     const downTask = orch.store.createTask({
       taskId: 't-down',
@@ -148,7 +148,7 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & 3-Pool Scheduler Load Matrix', () =>
     orch.store.updateTask(downTask.taskId, { status: 'succeeded' });
 
     expect(closedSessions.some((s) => s.includes('p1/w'))).toBe(true);
-    expect(closedSessions).not.toContain('ws-load:p1/pm');
+    expect(closedSessions).toContain('ws-load:p1/pm');
     expect(closedSessions).not.toContain('ws-load:p2/pm');
 
     // Resolve all 4 dependencies -> all 4 requesters get unique resume_intents and complete!
@@ -463,7 +463,7 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & 3-Pool Scheduler Load Matrix', () =>
     // Low-quota 1/1/2 with tight maxResidentProcesses=2 (resident cap hit BEFORE worker concurrency=2!)
     const config = parseAgoraConfig({
       runtime: {
-        concurrency: { chief: 1, pm: 1, worker: 2 },
+        concurrency: { interaction: 2, execution: 2 },
         maxResidentProcesses: 2,
       },
     });
@@ -512,9 +512,9 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & 3-Pool Scheduler Load Matrix', () =>
     clock.advance(10);
     await orch.dispatchTaskAttempt(t2.taskId, { prompt: 'w2-run' });
 
-    // Resident cap=2 hit -> w1 idle worker evicted while p1/pm stays resident!
-    expect(closedSessions).toContain('ws-low:p1/w1');
-    expect(closedSessions).not.toContain('ws-low:p1/pm');
+    // The oldest idle session yields the slot, independent of the agent role.
+    expect(closedSessions).toContain('ws-low:p1/pm');
+    expect(closedSessions).not.toContain('ws-low:p1/w1');
 
     // Single-writer directory lock conflict queue: second waiter wakes ONLY after holder releases!
     const lock1 = orch.lockManager.acquire({

@@ -83,22 +83,16 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
     payload: { ...args, attemptId: active.attemptId }, handler: () => {
       if (action === 'wait') {
         const group = store.listWaitGroups({taskId,originTurnId:active.turnId,status:'collecting'})[0];
-        if (group) {
-          if (args.taskIds !== undefined) {
-            const waiting = new Set(store.listDependencies({waitGroupId:group.waitGroupId}).map(d=>d.targetTaskId));
-            if (!names(args.taskIds).every(id=>waiting.has(id))) deny('已在等待其他协作结果');
-          }
-          return pending;
-        }
         const ids = args.taskIds === undefined ? store.listTasks({waveId})
           .filter(t=>t.helper?.parent===taskId && t.helper.background).map(t=>t.taskId) : names(args.taskIds);
-        if (!ids.length) return {waiting:false,results:[]};
+        if (!ids.length) return group ? pending : {waiting:false,results:[]};
         const tasks = ids.map(id => {
           const t = required(store.getTask(id), 'Task', id);
           if (t.helper?.parent !== taskId || t.waveId !== waveId)
             deny('只能等待本任务发出的请求');
           return t;
         });
+        if (group) return wait(tasks);
         if (tasks.every(t => (!t.required && ['failed','cancelled','timed_out'].includes(t.status)) ||
             (t.status === 'succeeded' && !findTargetTaskInvalidation(store, t.taskId, {requireCompletedArtifact:true})))) {
           return {waiting:false, results:tasks.map(t => {

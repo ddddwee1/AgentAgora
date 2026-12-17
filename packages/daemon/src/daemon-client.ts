@@ -310,31 +310,6 @@ export class AgoraDaemonClient {
     return this.request('worktree.list', { workspaceId: params?.workspaceId || undefined, projectId: params?.projectId || undefined, taskId: params?.taskId || undefined });
   }
 
-  createWorktree(params: WorktreeCommand & {
-    projectId: string;
-    taskId: string;
-    agentId: string;
-    baseRef?: string;
-  }): Promise<unknown> {
-    return this.command('worktree.create', params);
-  }
-
-  mergeWorktree(params: WorktreeCommand & {
-    worktreeId: string;
-    autoCommitMessage?: string;
-    resolvedFiles?: Record<string, string>;
-    postMergeChecksPassed?: boolean;
-  }): Promise<unknown> {
-    return this.command('worktree.merge', params);
-  }
-
-  cleanupWorktree(params: WorktreeCommand & {
-    worktreeId: string;
-    force?: boolean;
-  }): Promise<unknown> {
-    return this.command('worktree.cleanup', params);
-  }
-
   listWorktreeOperations(params?: {
     workspaceId?: string;
     worktreeId?: string;

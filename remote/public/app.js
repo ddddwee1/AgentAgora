@@ -604,12 +604,12 @@ function renderSummary() {
   const s = state.scheduler, tasks = state.tasks || [];
   if (!dirty('summary', [s, tasks, state.usage])) return;
   const expanded = $('summary').querySelector('details')?.open;
-  const activeCount = s.chief.active + s.pm.active + s.worker.active;
-  const load = ['chief', 'pm', 'worker'].map((pool) => {
+  const activeCount = s.interaction.active + s.execution.active;
+  const load = ['interaction', 'execution'].map((pool) => {
     const { active: used, limit } = s[pool];
     return div(
       'activity',
-      div('row', ROLE_NAME[pool], gap(), el('b', '', `${used} / ${limit}`)),
+      div('row', pool==='execution' ? '执行' : '交互', gap(), el('b', '', `${used} / ${limit}`)),
       div('slots', ...Array.from({ length: Math.min(limit, 32) }, (_, i) => el('span', i < used ? 'on' : ''))),
     );
   });
@@ -853,18 +853,17 @@ function renderRequests() {
   } else if (hold) {
     callout(p(hold.hold.message), button('选择模型', () => selectAgent(hold.agentId, 'models')));
   } else if (r) {
-    const phases = { previewed: '待确认', draining: '等待任务结束', offboarding: '结项中', coordinating: '交接中', committing: '切换中' };
+    const phases = { previewed: '待确认', committing: '切换中' };
     const title = r.sources.join('、') + ' → ' + (r.targets.join('、') || '归档');
     const execute = (verb) => { closeModal(); action(['reorg', verb, r.reorgId], 'chief'); };
     const inspect = () => modal('团队重组 · ' + phases[r.phase], p(title),
       r.error && p(r.error, 'warn'),
-      p('已结项 ' + r.offboarded + ' / ' + r.sources.length + ' · 阻塞 ' + r.blockers.length),
+      p('阻塞 ' + r.blockers.length),
       ...[...r.warnings, ...r.blockers].map(text => p(text, 'muted')),
       r.details && markdown(r.details),
       div('actions', gap(), r.phase !== 'committing' && button('取消重组', () => execute('cancel'), 'secondary'),
-        r.phase === 'previewed' && button('确认开始', () => execute('start'), 'primary'),
-        r.phase === 'coordinating' && r.allocated && button('确认切换团队', () => execute('commit'), 'primary')));
-    callout(stack('团队重组 · ' + (phases[r.phase] || r.phase), title + ' · 阻塞 ' + r.blockers.length + ' · 结项 ' + r.offboarded),
+        r.phase === 'previewed' && !r.blockers.length && button('确认切换团队', () => execute('commit'), 'primary')));
+    callout(stack('团队重组 · ' + (phases[r.phase] || r.phase), title + ' · 阻塞 ' + r.blockers.length),
       button('查看', inspect));
   } else {
     $('request').replaceChildren();

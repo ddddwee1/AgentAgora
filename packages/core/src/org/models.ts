@@ -18,13 +18,13 @@ import {
   type ModelCatalog, type MemberModel, type ModelChoice, type ModelHold, type ResolvedAgoraConfig,
 } from '@agora/protocol';
 import type { AgentRuntimeBinding, MemberRuntime, ModelInput } from './runtime.js';
-import type { ThreePoolScheduler } from '../scheduler/three-pool-scheduler.js';
+import type { TurnScheduler } from '../scheduler/turn-scheduler.js';
 export type { ModelInput } from './runtime.js';
 import { EntityNotFoundError, PolicyForbiddenError } from '../errors.js';
 
 interface ModelRuntime extends MemberRuntime {
   readonly workspaceId: string;
-  readonly scheduler: Pick<ThreePoolScheduler, 'setQuotaWaiting'>;
+  readonly scheduler: Pick<TurnScheduler, 'setQuotaWaiting'>;
   getProvider(kind: EngineKind): Pick<import('@agora/adapters').AgentSessionProvider, 'modelCatalog'>;
   isModelPending(agentId: string): boolean;
   confirmedModel?(agentId: string): string | undefined;
@@ -285,7 +285,7 @@ export class MemberModels {
     }
   }
 
-  applyTemplate(agentId: string, template: AgentTemplateConfig) {
+  applyTemplate(agentId: string) {
     const old = this.bindings.get(agentId);
     if (!old || old.userSelected) return;
     const target = this.org.store.getPrincipal(agentId)!;
@@ -297,7 +297,7 @@ export class MemberModels {
       userSelected: false,
     };
     if (binding.engineKind === old.engineKind && binding.model === old.model && binding.effort === old.effort &&
-        JSON.stringify(old.fallbacks) === JSON.stringify(template.fallbacks) && !old.runtimeOverride && !old.modelInput) return;
+        JSON.stringify(old.fallbacks) === JSON.stringify(binding.fallbacks) && !old.runtimeOverride && !old.modelInput) return;
     this.org.store.clearSessionCheckpoint(this.org.workspaceId + ':' + agentId);
     this.org.registerAgent(target, binding);
     this.org.store.appendEvent('model.changed', { agentId, reason: 'setup', from: old.model ?? old.engineKind, to: binding.model ?? binding.engineKind });

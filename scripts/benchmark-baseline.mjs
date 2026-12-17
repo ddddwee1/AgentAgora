@@ -30,11 +30,9 @@ export const DATASET_SPEC = Object.freeze({
   autoTreeTasks: 60, // 60 autoTree:* KV rows
   waitGroups: 50,
   dependenciesPerWaitGroup: 2,
-  externalDependencies: 20,
   executionIntents: 25,
   approvals: 10,
   userInputs: 10,
-  contracts: 10,
   channelMessages: 300,
   extraTurnOutputEvents: 1200, // combined with entity creation events -> >2000 events total
   pagingPageSize100Iterations: 200,
@@ -342,23 +340,10 @@ function populateFixture(orch, rootDir, clock) {
     }
   }
 
-  // Publish contracts
-  for (let c = 1; c <= DATASET_SPEC.contracts; c++) {
-    const pubIdx = (c - 1) % projects.length;
-    store.publishContract({
-      contractId: `contract-${c}`,
-      publisherProjectId: projects[pubIdx],
-      publishedByAgentId: pms[pubIdx].agentId,
-      schemaPayload: JSON.stringify({ contract: `contract-${c}`, version: 1, fields: ['id', 'status', 'payload'] }),
-      changelog: `Initial contract ${c}`,
-    });
-  }
-
   // Create waves, tasks, attempts, artifacts, KV settings, wait_groups, dependencies
   const allTasks = [];
   let autoTreeAssigned = 0;
   let waitGroupCount = 0;
-  let extDepCount = 0;
   let intentCount = 0;
 
   for (let w = 0; w < DATASET_SPEC.waves; w++) {
@@ -480,27 +465,11 @@ function populateFixture(orch, rootDir, clock) {
             requesterTaskId: taskId,
             requesterAgentId: worker.agentId,
             handlerAgentId: pm.agentId,
-            contractId: `contract-${((waitGroupCount + d) % DATASET_SPEC.contracts) + 1}`,
             summary: `Dependency ${d} for ${taskId}`,
             deadlineAt: null,
           });
           if (!isActiveWave) {
-            store.updateDependency(dep.requestId, { stage: 'adopted', adoptedContractRevision: 1 });
-          } else if (d === 0 && extDepCount < DATASET_SPEC.externalDependencies) {
-            const targetProjIdx = (projIdx + 1) % projects.length;
-            const ext = store.createExternalDependency({
-              externalRequestId: `ext-${String(extDepCount).padStart(3, '0')}`,
-              internalRequestId: dep.requestId,
-              fromProjectId: projectId,
-              toProjectId: projects[targetProjIdx],
-              fromPmId: pm.agentId,
-              toPmId: pms[targetProjIdx].agentId,
-              contractId: `contract-${((waitGroupCount + d) % DATASET_SPEC.contracts) + 1}`,
-              summary: `Sanitized cross-project request ${extDepCount}`,
-              deadlineAt: null,
-            });
-            store.updateDependency(dep.requestId, { externalRequestId: ext.externalRequestId });
-            extDepCount++;
+            store.updateDependency(dep.requestId, { stage: 'adopted' });
           }
         }
         if (!isActiveWave) {
@@ -515,23 +484,6 @@ function populateFixture(orch, rootDir, clock) {
     if (!isActiveWave) {
       store.updateWave(waveId, { status: 'succeeded' });
     }
-  }
-
-  // Remaining external dependencies if not yet filled
-  while (extDepCount < DATASET_SPEC.externalDependencies) {
-    const fromIdx = extDepCount % projects.length;
-    const toIdx = (fromIdx + 1) % projects.length;
-    store.createExternalDependency({
-      externalRequestId: `ext-${String(extDepCount).padStart(3, '0')}`,
-      fromProjectId: projects[fromIdx],
-      toProjectId: projects[toIdx],
-      fromPmId: pms[fromIdx].agentId,
-      toPmId: pms[toIdx].agentId,
-      contractId: `contract-${(extDepCount % DATASET_SPEC.contracts) + 1}`,
-      summary: `Cross-project contract inquiry ${extDepCount}`,
-      deadlineAt: null,
-    });
-    extDepCount++;
   }
 
   // Approvals & user inputs
@@ -705,7 +657,6 @@ async function measureMcpAndMisinvocation(orch, chief, pms, workers) {
     const props = (token, name) => router.listToolsForToken(token).find(t=>t.name === name)?.inputSchema.properties;
     if (props(pmToken,'agora_collaborate')?.action.enum.includes('review')) mismatches.push('pm.review.outsideTask');
     if (!props(chiefToken,'agora_collaborate')?.action.enum.includes('review')) mismatches.push('chief.review');
-    if (props(chiefToken,'agora_board')?.action.enum.includes('publish_contract')) mismatches.push('chief.publish_contract');
     if (Object.keys(props(consultWorkerToken,'agora_context') ?? {}).length) mismatches.push('consult.context');
     await probe(normal,'consult_context',consultWorkerToken,'agora_context');
     await probe(negative,'consult_board',consultWorkerToken,'agora_board',{action:'read'});
@@ -785,7 +736,6 @@ export async function runBaselineBenchmark() {
         orch.store.listArtifacts(art.taskId);
       }
       orch.store.listDependencies();
-      orch.store.listExternalDependencies();
       return { waveTasks: waveTasks.length, pendingArtifacts: arts.length };
     });
 

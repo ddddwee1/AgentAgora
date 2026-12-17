@@ -1,6 +1,5 @@
 import type { AgentPrincipal, AgoraEvent } from '@agora/protocol';
 import { describe, expect, it } from 'vitest';
-import { IsolationRequirementError } from '../contract.js';
 import { ScriptedMockAdapter } from '../testing/index.js';
 
 const principal: AgentPrincipal = {

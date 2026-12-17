@@ -7,7 +7,7 @@ import type { ActorKey, ConcurrencyConfig } from '@agora/protocol';
 import { DaemonRpcRequestSchema, formatUserActorKey } from '@agora/protocol';
 import {
   type AgoraOrchestrator, UserWorkspace, EntityNotFoundError,
-  GlobalDirectoryLockCoordinator, ThreePoolScheduler,
+  GlobalDirectoryLockCoordinator, TurnScheduler,
 } from '@agora/core';
 import { AgentTokenAuthority, createStdioMcpServerSpec, RoleScopedMcpRouter } from '@agora/mcp-server';
 import { routeWorkspace } from './workspace-routes.js';
@@ -19,7 +19,7 @@ export interface AgoraDaemonServerOptions {
   readonly upgradeId?: string;
   readonly release?: string;
   readonly socketPath: string;
-  /** Optional explicit Daemon-wide role concurrency caps shared across all registered workspaces. */
+  /** Optional explicit Daemon-wide interaction and execution concurrency caps shared across all registered workspaces. */
   readonly globalConcurrency?: ConcurrencyConfig;
   /** Optional explicit Daemon-wide resident process cap shared across all registered workspaces. */
   readonly globalMaxResidentProcesses?: number;
@@ -41,7 +41,7 @@ export class AgoraDaemonServer {
   private readonly users = new Map<string, UserWorkspace>();
   private readonly mcpRouters = new Map<string, RoleScopedMcpRouter>();
   private readonly tokenAuthority: AgentTokenAuthority;
-  private globalScheduler: ThreePoolScheduler | null = null;
+  private globalScheduler: TurnScheduler | null = null;
   private readonly globalLockCoordinator = new GlobalDirectoryLockCoordinator();
   private readonly slowClientHighWaterBytes: number;
   private readonly slowClientCatchupHighWaterBytes: number;
@@ -88,26 +88,23 @@ export class AgoraDaemonServer {
     };
   }
 
-  getGlobalScheduler(): ThreePoolScheduler | null {
+  getGlobalScheduler(): TurnScheduler | null {
     return this.globalScheduler;
   }
 
   private computeGlobalLimits(): { readonly concurrency: ConcurrencyConfig; readonly maxResidentProcesses: number } {
-    let chief = 0;
-    let pm = 0;
-    let worker = 0;
+    let interaction = 1, execution = 1;
     let maxResident = 0;
     for (const ws of this.workspaces.values()) {
       const lim = ws.scheduler.getLimits();
-      chief = Math.max(chief, lim.chief);
-      pm = Math.max(pm, lim.pm);
-      worker = Math.max(worker, lim.worker);
+      interaction = Math.max(interaction, lim.interaction);
+      execution = Math.max(execution, lim.execution);
       maxResident = Math.max(maxResident, ws.scheduler.getLocalMaxResidentProcesses());
     }
     return {
       concurrency: this.options.globalConcurrency
         ? { ...this.options.globalConcurrency }
-        : { chief: Math.max(1, chief), pm: Math.max(1, pm), worker: Math.max(1, worker) },
+        : { interaction, execution },
       maxResidentProcesses: this.options.globalMaxResidentProcesses ?? Math.max(1, maxResident),
     };
   }
@@ -117,7 +114,7 @@ export class AgoraDaemonServer {
     this.users.set(orchestrator.workspaceId, new UserWorkspace(orchestrator));
     const { concurrency, maxResidentProcesses } = this.computeGlobalLimits();
     if (!this.globalScheduler) {
-      this.globalScheduler = new ThreePoolScheduler({
+      this.globalScheduler = new TurnScheduler({
         concurrency,
         maxResidentProcesses,
         clock: orchestrator.clock,

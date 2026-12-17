@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
 import { openWorkspace } from '../workspace.js';
@@ -39,22 +39,12 @@ it('splits with the same ID, a new PM generation and pinned handovers, including
   writeFileSync(join(notes,'guide.md'),'verified text');
   store.upsertBoardItem({ scopeId: 'project:core', itemId: 'topic', content: { ok: true }, updatedBy: 'agent:core/pm' });
   store.appendChannelMessage({ scopeId: 'project:core', body: 'old message', fromActor: 'agent:core/pm' });
-  const contract = { contractId: 'public', publisherProjectId: 'core', publishedByAgentId: 'core/pm', schemaPayload: '{}' };
-  store.publishContract(contract);
-  const id = evolution.preview(split).reorgId!;
-  expect(() => evolution.inspect(id)).toThrow();
-  await evolution.start(id, 'user:test');
-  expect(evolution.summary()).toMatchObject({ phase: 'coordinating', offboarded: 1 });
-  expect(f.turns).toHaveBeenCalledTimes(1);
-  const view = evolution.inspect(id);
-  expect(JSON.stringify(view)).not.toMatch(/not exported|old message/);
-  expect(view.reports.core).toMatchObject({ status: 'completed' });
-  expect(() => evolution.allocate(id, briefs)).toThrow(/契约/);
-  const allocation = { ...briefs, contractTransfers: [{ contractId: 'public', targetProjectId: 'docs' }],
-    boardCarryovers: [{ sourceProjectId: 'core', itemId: 'topic', targetProjectId: 'docs', revision: 1 }],
+  const allocation = { ...briefs, boardCarryovers: [
+    { sourceProjectId: 'core', itemId: 'topic', targetProjectId: 'docs', revision: 1 }],
   };
-  evolution.allocate(id, allocation);
+  const id = evolution.preview({ ...split, allocation }).reorgId!;
   expect((await evolution.commit(id))?.phase).toBe('committed');
+  expect(f.turns).not.toHaveBeenCalled();
   expect(store.getProject('core')).toMatchObject({ epoch: 2, status: 'active', focusPaths: ['lib'] });
   expect(store.getPrincipal('core/pm')?.generation).toBe(pm.generation + 1);
   expect(store.getPrincipal('core/editor')?.generation).toBe(editor.generation + 1);
@@ -67,9 +57,6 @@ it('splits with the same ID, a new PM generation and pinned handovers, including
   expect(store.getBoardItem('project:docs', 'topic')?.content).toEqual({ ok: true });
   expect(store.listChannelMessages('project:core', 5, org.policyGate.channelStart('project:core')).map(m => m.body))
     .toEqual([expect.stringContaining('epoch=2')]);
-  expect(() => store.publishContract(contract)).toThrow(/契约/);
-  expect(store.publishContract({ ...contract, publisherProjectId: 'docs', publishedByAgentId: 'docs/pm' }).revision).toBe(2);
-  expect(store.getContract('public', 1)?.publisherProjectId).toBe('core');
   expect(readFileSync(f.configFile, 'utf8')).toContain('personal setting');
   const again = await f.restart();
   expect(again.store.getProject('core')?.epoch).toBe(2);
@@ -78,7 +65,7 @@ it('splits with the same ID, a new PM generation and pinned handovers, including
   expect(again.evolution.summary()).toBeUndefined();
 });
 
-it('drains prior work, rejects new assignments, restores a paused source on cancel and detects config changes', async () => {
+it('rechecks live work and configuration, preserving source status on cancel', async () => {
   const f = fixture();
   const { org } = f, { store, evolution } = org;
   const waveId = store.createWave({ goal: 'g' }).waveId;
@@ -86,16 +73,15 @@ it('drains prior work, rejects new assignments, restores a paused source on canc
   store.createTask(spec);
   store.updateProjectStatus('core', 'paused');
   const id = evolution.preview(split).reorgId!;
-  await evolution.start(id, 'user:test');
   expect(evolution.summary()?.blockers).toHaveLength(1);
-  expect(() => store.createTask(spec)).toThrow(/重组/);
-  expect(() => evolution.preview(split)).toThrow();
-  expect((await f.restart()).evolution.summary()?.phase).toBe('draining');
+  await expect(evolution.commit(id)).rejects.toThrow(/使用中/);
+  expect(store.getProject('core')?.status).toBe('paused');
+  expect((await f.restart()).evolution.status(id)?.phase).toBe('previewed');
   f.org.evolution.cancel(id);
   expect(f.org.store.getProject('core')?.status).toBe('paused');
   const next = f.org.evolution.preview(split).reorgId!;
   writeFileSync(f.configFile, 'projects: {}');
-  await expect(f.org.evolution.start(next, 'user:test')).rejects.toThrow(/配置/);
+  await expect(f.org.evolution.commit(next)).rejects.toThrow(/配置/);
   expect(() => f.org.evolution.preview({ ...split, targets: [{ projectId: 'core', rootDir: '..' }, split.targets[1]] })).toThrow();
 });
 
@@ -104,9 +90,7 @@ it('rolls back YAML without changing files when a cutover fails inside its datab
   const { org } = f;
   const before = readFileSync(f.configFile, 'utf8');
   writeFileSync(join(f.root,'reference.md'),'mine');
-  const id = org.evolution.preview({ ...split, offboarding: 'skip' }).reorgId!;
-  await org.evolution.start(id, 'user:test');
-  org.evolution.allocate(id, briefs);
+  const id = org.evolution.preview({ ...split, allocation: briefs }).reorgId!;
   const fail = vi.spyOn(org, 'registerAgent').mockImplementationOnce(() => { throw new Error('fault injection'); });
   await expect(org.evolution.commit(id)).rejects.toThrow('fault injection');
   fail.mockRestore();
@@ -120,8 +104,7 @@ it('rolls back YAML without changing files when a cutover fails inside its datab
 
 it('recovers a persisted committing journal at boot without replaying the original requests', async () => {
   const f = fixture(), { store, evolution } = f.org;
-  const id = evolution.preview({ ...split, offboarding: 'skip' }).reorgId!;
-  await evolution.start(id, 'user:test');
+  const id = evolution.preview({ ...split, allocation: briefs }).reorgId!;
   const record = store.reorgRecord<{reorgId:string;phase:string;createdAt:number}>(id)!;
   const previous = readFileSync(f.configFile, 'utf8'), output = 'projects: {}\n';
   store.saveReorg({ ...record, phase: 'committing', journal: {
@@ -133,29 +116,22 @@ it('recovers a persisted committing journal at boot without replaying the origin
   expect(readFileSync(f.configFile, 'utf8')).toBe(previous);
 });
 
-it('merges projects and retires obsolete PM, preserving local files but separating DM history', async () => {
+it('merges projects and retires obsolete PM, preserving local files', async () => {
   const f = fixture(), { evolution, store } = f.org;
-  const first = evolution.preview({ ...split, offboarding: 'skip' }).reorgId!;
-  await evolution.start(first, 'user:test');
-  evolution.allocate(first, briefs);
+  const first = evolution.preview({ ...split, allocation: briefs }).reorgId!;
   await evolution.commit(first);
-  const pm = store.getPrincipal('docs/pm')!;
+
   writeFileSync(join(f.root,'guide.md'),'shared decision');
-  store.appendChannelMessage({ scopeId: 'pm-dm:core__docs', body: 'previous', fromActor: 'agent:docs/pm' });
-  const combined = evolution.preview({ kind: 'merge', sources: ['core','docs'], offboarding: 'skip',
+  const combined = evolution.preview({ kind: 'merge', sources: ['core','docs'],
     targets: [{ projectId: 'core', rootDir: '.', focusPaths: ['lib','docs'] }] }).reorgId!;
-  await evolution.start(combined, 'user:test');
-  evolution.allocate(combined, { onboardingBriefs: { core: 'new' } });
   await evolution.commit(combined);
   expect(store.getProject('core')?.epoch).toBe(3);
   expect(store.getProject('docs')?.status).toBe('archived');
   expect(store.getPrincipal('docs/pm')?.active).toBe(false);
   expect(readFileSync(join(f.root,'guide.md'),'utf8')).toBe('shared decision');
-  expect(() => f.org.policyGate.assertCanSendMessage(store.getPrincipal('core/pm')!, 'pm-dm:core__docs')).toThrow();
-  expect(store.listChannelMessages('pm-dm:core__docs', 30, f.org.policyGate.channelStart('pm-dm:core__docs'))).toHaveLength(0);
 });
 
-it('continues past an unavailable offboarding model and reopens a resident session when generation changes', async () => {
+it('reopens a resident session when generation changes', async () => {
   const f = fixture();
   const open = vi.spyOn(f.mock, 'openSession');
   const close = vi.spyOn(f.mock, 'closeSession');
@@ -165,12 +141,6 @@ it('continues past an unavailable offboarding model and reopens a resident sessi
   expect(open).toHaveBeenCalledTimes(2);
   expect(close).toHaveBeenCalled();
   expect(open.mock.calls[1]?.[0].principal.generation).toBe(2);
-  vi.spyOn(f.org, 'dispatchCoordinationTurn').mockRejectedValueOnce(new Error('model unavailable'));
-  const id = f.org.evolution.preview(split).reorgId!;
-  await f.org.evolution.start(id, 'user:test');
-  expect(f.org.evolution.inspect(id).reports.core?.status).toBe('degraded');
-  f.org.evolution.cancel(id);
-  expect(f.org.store.getProject('core')?.status).toBe('active');
 });
 
 it('checks persistent membership and task retirement after reconciliation and on restart', async () => {

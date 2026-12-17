@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
 import { acceptedDependencyResults, AgoraOrchestrator, ManualClock, PolicyForbiddenError } from '@agora/core';
 import type { AgentPrincipal } from '@agora/protocol';
-import { expect, it, vi } from 'vitest';
+import { expect, it } from 'vitest';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '../index.js';
 
 it('sends current results once and lets the requesting task retrieve only its adopted history', async () => {

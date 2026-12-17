@@ -113,7 +113,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       return result;
     }
     case 'org.reorg':
-      return ws.evolution.handle(String(p.action), p, actorKey);
+      return ws.evolution.handle(String(p.action), p);
     case 'org.create_project':
     case 'org.update_project':
     case 'org.create_worker':
@@ -134,15 +134,17 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
             if (status !== 'active' && status !== 'archived' && status !== 'paused') throw new Error('Invalid project status');
             return org.setProjectStatus(chief, commandId, { projectId, status });
           }
-          if (p.promote && store.getPrincipal(agentId)?.projectId === projectId) {
-            return ws.team.promote(chief, agentId, {
-              persistRuntimeModel: p.persistRuntimeModel === true,
-              pinRuntimeModel: p.pinRuntimeModel === true,
-            });
-          }
+          if (method === 'org.update_worker' && typeof p.active !== 'boolean' && p.retire !== true)
+            throw new Error('请指定成员状态');
           const pm = ws.policyGate.projectCoordinator(projectId);
           if (method === 'org.create_worker') {
-            if (!agentId || /\s/.test(agentId) || store.getPrincipal(agentId)) throw new Error('Choose a distinct Worker ID without spaces');
+            const prior = store.getPrincipal(agentId);
+            if (prior?.tenure === 'ephemeral' && prior.active && prior.projectId === projectId && prior.role === 'worker') {
+              const yaml = JSON.stringify({ projects: { [projectId]: { workers: { [agentId]: {} } } } });
+              ws.team.configure(chief, commandId + ':keep', yaml, false);
+              return { worker: store.getPrincipal(agentId) };
+            }
+            if (!agentId || /\s/.test(agentId) || prior) throw new Error('Choose a distinct Worker ID without spaces');
             return org.createWorker(pm, commandId, { agentId, projectId });
           }
           return org.setWorkerActive(pm, commandId, { agentId, projectId, active: p.active === true, retire: p.retire === true });
@@ -291,39 +293,6 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       return { worktrees };
     }
 
-    case 'worktree.create': {
-      const caller = operator();
-      return ws.worktreeManager.createWorktree(caller, commandId, {
-        projectId: String(p.projectId),
-        taskId: String(p.taskId),
-        agentId: String(p.agentId),
-        ...(typeof p.baseRef === 'string' ? { baseRef: p.baseRef } : {}),
-      });
-    }
-
-    case 'worktree.merge': {
-      const caller = operator();
-      return ws.worktreeManager.mergeWorktree(caller, commandId, {
-        worktreeId: String(p.worktreeId),
-        ...(typeof p.autoCommitMessage === 'string' ? { autoCommitMessage: p.autoCommitMessage } : {}),
-        ...(typeof p.resolvedFiles === 'object' && p.resolvedFiles !== null
-          ? { resolvedFiles: p.resolvedFiles as Record<string, string> }
-          : {}),
-        ...(typeof p.postMergeChecksPassed === 'boolean'
-          ? { postMergeChecksPassed: p.postMergeChecksPassed }
-          : {}),
-        ...(typeof p.approvedSha === 'string' ? { approvedSha: p.approvedSha } : {}),
-      });
-    }
-
-    case 'worktree.cleanup': {
-      const caller = operator();
-      return ws.worktreeManager.cleanupWorktree(caller, commandId, {
-        worktreeId: String(p.worktreeId),
-        ...(p.force === true ? { force: true } : {}),
-      });
-    }
-
     case 'worktree.operations': {
       const operations = ws.worktreeManager.listWorktreeOperations({
         ...(typeof p.worktreeId === 'string' ? { worktreeId: p.worktreeId } : {}),
@@ -349,7 +318,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         return { tools };
       }
       const args = typeof p.arguments === 'object' && p.arguments !== null ? p.arguments as Params : {};
-      return Promise.resolve(router.callTool(token, String(p.name ?? ''), args, signal)).then(result => ({ result }));
+      return Promise.resolve(router.invoke(token, String(p.name ?? ''), args, signal)).then(result => ({ result }));
     }
   }
 }

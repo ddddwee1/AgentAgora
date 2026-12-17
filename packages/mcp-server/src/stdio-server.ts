@@ -16,7 +16,7 @@ export function startStdioMcpServer(params: {
   const rl = serve(params.input ?? process.stdin, params.output ?? process.stdout, {
     bridge: false,
     list: () => router.listToolsForToken(token).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
-    call: (name, args) => router.callTool(token, name, args),
+    call: (name, args) => router.invoke(token, name, args),
   });
   return { close: () => rl.close() };
 }

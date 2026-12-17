@@ -475,7 +475,7 @@ it.each(['clean','dirty','explicit shared'])('only auto-isolates competing write
     } catch(e) { failures.push(e); throw e; }
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'complete'});
   });
-  const result=await new UserWorkspace(a.org).submit('user:test','batch',{text:'two changes'});
+  const result=await new UserWorkspace(a.org).submit('user:test','batch',{text:'two changes',chief:true});
   expect(failures).toEqual([]);
   expect(result).toMatchObject({status:'succeeded'});
   if(mode==='clean') {

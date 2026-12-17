@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
@@ -68,7 +68,7 @@ describe('Phase 3 Dynamic Org, Idle Worker Hibernation/Wakeup', () => {
               taskId: 't-dyn',
               originTurnId: ctx.turnId,
               quorum: { mode: 'all', threshold: 1 },
-              items: [{ handlerAgentId: 'dyn/pm', contractId: 'api-v1', summary: 'Need api-v1' }],
+              items: [{ handlerAgentId: 'dyn/pm', summary: 'Need api-v1' }],
             });
           } else {
             resumedPrompts.push(ctx.prompt);
@@ -96,7 +96,7 @@ describe('Phase 3 Dynamic Org, Idle Worker Hibernation/Wakeup', () => {
     const config = parseAgoraConfig({
       runtime: {
         idleHibernateSec: 60,
-        concurrency: { chief: 1, pm: 2, worker: 2 },
+        concurrency: { interaction: 3, execution: 2 },
       },
     });
     const orch = new AgoraOrchestrator({
@@ -176,23 +176,16 @@ describe('Phase 3 Dynamic Org, Idle Worker Hibernation/Wakeup', () => {
 
     // 5. Dependency resolves while Worker is hibernated -> runWave wakes Worker transparently from persisted state!
     const dep = orch.store.listDependencies()[0]!;
-    orch.store.publishContract({
-      contractId: 'api-v1',
-      publisherProjectId: 'dyn',
-      publishedByAgentId: 'dyn/pm',
-      schemaPayload: '{"ok":true}',
-    });
     orch.waitGroupEngine.resolveInternalDependency(formatUserActorKey('op'), 'cmd-res-dep', {
       requestId: dep.requestId,
       stage: 'adopted',
-      adoptedRevision: 1,
     });
 
     const summary = await orch.runWave(wave.waveId);
     expect(summary.exitCode).toBe(0);
     expect(summary.status).toBe('succeeded');
     expect(resumedPrompts).toHaveLength(1);
-    expect(resumedPrompts[0]).toContain('api-v1@rev1');
+    expect(resumedPrompts[0]).toContain('mode=resume');
 
     // 6. Retire worker -> bumps generation & revokes old principal!
     const retired = orch.topologyManager.setWorkerActive(pmDyn, 'cmd-retire-w1', {

@@ -4,7 +4,7 @@ import type {
 } from '@agora/protocol';
 import { ApprovalHub, type UserInputPolicy } from '../approvals/approval-hub.js';
 import type { Clock } from '../clock.js';
-import { ThreePoolScheduler } from '../scheduler/three-pool-scheduler.js';
+import { TurnScheduler } from '../scheduler/turn-scheduler.js';
 import { WorkspaceStateStore } from '../store/state-store.js';
 import type { BoundSessionRecord } from './sessions.js';
 
@@ -26,7 +26,7 @@ export function formatHumanAnswersSuffix(inputs: readonly UserInputRecord[]): st
 interface TurnServices {
   readonly store: WorkspaceStateStore;
   readonly clock: Clock;
-  readonly scheduler: ThreePoolScheduler;
+  readonly scheduler: TurnScheduler;
   readonly approvalHub: ApprovalHub;
 }
 
@@ -37,7 +37,7 @@ interface Turn {
   attemptId: string;
   waveId?: string;
   startedAt: number;
-  task?: { taskId: string; pool: AgentPrincipal['role'] };
+  task?: { taskId: string; pool: 'execution' | 'interaction' };
 }
 
 export function cancelled(hostSessionId: string, turnId: string, clock: Clock): AgoraEvent {

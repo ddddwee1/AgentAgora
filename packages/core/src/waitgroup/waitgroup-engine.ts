@@ -1,6 +1,6 @@
 import { usableResult } from '../runtime/delivery.js';
 import { command } from '../store/command.js';
-import { required, invalid, deny, fail, conflict, fields } from '../support.js';
+import { required, invalid, deny, conflict, fields } from '../support.js';
 import type { ActorKey, AgentPrincipal, ResumeIntent, TaskStatus, WaitGroup } from '@agora/protocol';
 import { formatAgentActorKey } from '@agora/protocol';
 import { type Clock, SystemClock } from '../clock.js';
@@ -12,18 +12,22 @@ import {
   getMergeReacceptanceObligations,
 } from '../worktree/reacceptance.js';
 import { findUnsettledWorktreeOperationForTask } from '../worktree/worktree-manager.js';
-import { ExternalDependencies, type WaitGroupEvaluationResult } from './external-dependencies.js';
-export type { WaitGroupEvaluationResult } from './external-dependencies.js';
+export interface WaitGroupEvaluationResult {
+  readonly waitGroup: WaitGroup;
+  readonly adoptedCount: number;
+  readonly reachableRemaining: number;
+  readonly threshold: number;
+  readonly resumeIntent?: ResumeIntent;
+  readonly supersededTaskIds: readonly string[];
+}
 
 export interface InternalDependencyRequestItem {
   readonly handlerAgentId: string;
   readonly targetTaskId?: string | null;
-  readonly contractId?: string | null;
-  readonly versionConstraint?: string | null;
   readonly summary?: string;
 }
 
-const open = (d: StoredDependency) => d.stage === 'requested' || d.stage === 'offered';
+const open = (d: StoredDependency) => d.stage === 'requested';
 
 const TERMINAL_FAILED_TASK_STATUSES = new Set<TaskStatus>([
   'failed',
@@ -92,12 +96,12 @@ export function collectAdoptedTargetTaskIds(
  */
 // Both prompt assembly and on-demand reads use the same adopted-edge and current-version checks.
 export function acceptedDependencyResults(store: WorkspaceStateStore, task: StoredTask,
-  resumedGroups?: ReadonlySet<string>, evidenceRef?: string) {
+  resumedGroups?: ReadonlySet<string>, evidenceRef?: string, recover = false) {
   const targets = new Map<string, boolean>();
   for (const dep of store.listDependencies({ requesterTaskId: task.taskId })) {
     if (!dep.targetTaskId || (dep.stage !== 'adopted' && !advisoryFailure(store, dep))) continue;
     const current = !resumedGroups || resumedGroups.has(dep.waitGroupId);
-    targets.set(dep.targetTaskId, current || !!targets.get(dep.targetTaskId));
+    if (current || recover || evidenceRef) targets.set(dep.targetTaskId, current || !!targets.get(dep.targetTaskId));
   }
   const results = [];
   // Bound automatic prompt injection only. Explicit evidence retrieval always returns the full record.
@@ -340,17 +344,14 @@ export function haveAdoptedTargetsChanged(
 }
 
 /** Coordinate local quorum, pause-aware deadlines and exactly one resume intent per task and wait group. */
-export class WaitGroupEngine extends ExternalDependencies {
-  private readonly maxPendingWaitGroups: number;
-
-  constructor(params: {
-    readonly store: WorkspaceStateStore;
-    readonly policyGate: PolicyGate;
-    readonly clock?: Clock;
-    readonly maxPendingWaitGroups?: number;
-  }) {
-    super(params.store, params.policyGate, params.clock ?? SystemClock);
-    this.maxPendingWaitGroups = params.maxPendingWaitGroups ?? 64;
+export class WaitGroupEngine {
+  private readonly store: WorkspaceStateStore;
+  private readonly policyGate: PolicyGate;
+  private readonly clock: Clock;
+  constructor(params: {store: WorkspaceStateStore; policyGate: PolicyGate; clock?: Clock}) {
+    this.store = params.store;
+    this.policyGate = params.policyGate;
+    this.clock = params.clock ?? SystemClock;
   }
 
   /** Register dependencies atomically and enforce one blocking group per task revision and origin turn. */
@@ -375,17 +376,18 @@ export class WaitGroupEngine extends ExternalDependencies {
       if (verified.role === 'worker' && task.projectId !== verified.projectId)
         deny(`Worker "${verified.agentId}" cannot register dependencies for task "${input.taskId}" in project "${task.projectId}"`);
 
-      // Enforce maxPendingWaitGroups limit
-      const openCount = this.store.listWaitGroups({ status: 'collecting' }).length;
-      if (openCount >= this.maxPendingWaitGroups)
-        fail('MAX_WAIT_GROUPS_EXCEEDED', 429, `Pending WaitGroup limit reached (${openCount}/${this.maxPendingWaitGroups})`);
-
-      // v1 invariant: at most 1 active top-level blocking WaitGroup per (taskId, taskRevision, originTurnId)
-      const existingSameTurn = this.store
-        .listWaitGroups({ taskId: task.taskId, originTurnId: input.originTurnId })
-        .find((wg) => wg.taskRevision === task.revision && wg.status === 'collecting');
-      if (existingSameTurn) conflict('DUPLICATE_TURN_WAIT_GROUP',
-        `Task "${task.taskId}" (rev=${task.revision}, turn=${input.originTurnId}) already has an active WaitGroup "${existingSameTurn.waitGroupId}"`);
+      const existing = this.store.listWaitGroups({taskId:task.taskId,originTurnId:input.originTurnId,status:'collecting'})
+        .find(g=>g.taskRevision===task.revision);
+      const prior = existing ? this.store.listDependencies({waitGroupId:existing.waitGroupId}) : [];
+      if (existing) {
+        const ownChild = (item:{targetTaskId?:string|null;handlerAgentId:string}) => {
+          const child = item.targetTaskId && this.store.getTask(item.targetTaskId);
+          return child && child.waveId===task.waveId && child.helper?.parent===task.taskId && child.assignee===item.handlerAgentId;
+        };
+        if (existing.originTurnEnded || existing.deadlineAt!=null || input.deadlineMs!=null ||
+            existing.quorum.mode!=='all' || input.quorum.mode!=='all' || ![...prior,...input.items].every(ownChild))
+          conflict('DUPLICATE_TURN_WAIT_GROUP','此轮已登记独立等待条件');
+      }
 
       // A cross-project reply must be bound to the requested child and its actual assignee.
       for (const item of input.items) {
@@ -402,7 +404,8 @@ export class WaitGroupEngine extends ExternalDependencies {
       const deadlineAt =
         input.deadlineMs != null ? this.clock.now() + input.deadlineMs : null;
 
-      const waitGroup = this.store.createWaitGroup({
+      const items = input.items.filter(item=>!prior.some(d=>d.targetTaskId===item.targetTaskId));
+      const waitGroup = existing ? this.store.extendJoin(existing.waitGroupId,items.length) : this.store.createWaitGroup({
         taskId: task.taskId,
         taskRevision: task.revision,
         originTurnId: input.originTurnId,
@@ -411,15 +414,13 @@ export class WaitGroupEngine extends ExternalDependencies {
         partialPolicy: input.partialPolicy ?? 'fail',
       });
 
-      const dependencies = input.items.map((item) =>
+      const dependencies = items.map((item) =>
         this.store.createDependency({
           waitGroupId: waitGroup.waitGroupId,
           requesterTaskId: task.taskId,
           requesterAgentId: verified.agentId,
           handlerAgentId: item.handlerAgentId,
           targetTaskId: item.targetTaskId ?? null,
-          contractId: item.contractId ?? null,
-          versionConstraint: item.versionConstraint ?? null,
           summary: item.summary ?? null,
           deadlineAt,
         }),
@@ -443,7 +444,6 @@ export class WaitGroupEngine extends ExternalDependencies {
     input: {
       readonly requestId: string;
       readonly stage: 'adopted' | 'rejected' | 'cancelled' | 'timed_out';
-      readonly adoptedRevision?: number;
     },
   ): { readonly replayed: boolean; readonly evaluation: WaitGroupEvaluationResult } {
     const { replayed, result } = command(this.store, actorKey, commandId, 'dependency.resolve_internal', input, () => {
@@ -458,19 +458,7 @@ export class WaitGroupEngine extends ExternalDependencies {
         }
       }
       // Once adopted, never revert or double-count
-      if (dep.stage !== 'adopted') {
-        this.store.updateDependency(dep.requestId, {
-          stage: input.stage,
-          ...(input.adoptedRevision !== undefined ? { adoptedContractRevision: input.adoptedRevision } : {}),
-        });
-        if (input.stage === 'adopted' && dep.contractId && input.adoptedRevision !== undefined) {
-          this.store.upsertTaskContractAdoption({
-            taskId: dep.requesterTaskId,
-            contractId: dep.contractId,
-            adoptedContractRevision: input.adoptedRevision,
-          });
-        }
-      }
+      if (dep.stage !== 'adopted') this.store.updateDependency(dep.requestId, { stage: input.stage });
       return this.evaluateWaitGroup(dep.waitGroupId);
     });
     return { replayed, evaluation: result };
@@ -741,7 +729,7 @@ export class WaitGroupEngine extends ExternalDependencies {
   }
 
   /** Recompute quorum, reachability and the origin-turn gate in one transaction. */
-  override evaluateWaitGroup(waitGroupId: string): WaitGroupEvaluationResult {
+  evaluateWaitGroup(waitGroupId: string): WaitGroupEvaluationResult {
     return this.store.transaction(() => {
       const wg = required(this.store.getWaitGroup(waitGroupId), 'WaitGroup', waitGroupId);
 

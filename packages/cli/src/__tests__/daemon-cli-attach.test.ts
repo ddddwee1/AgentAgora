@@ -192,7 +192,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
   it('exercises Headless CLI (`status`, `run`, `attach`, `reconcile`) and verifies all Rev 2.3 exit codes (0/1/2/3/130)', async () => {
     const clock = new ManualClock(1_700_000_000_000);
     const mock = new ScriptedMockAdapter({ onTurn: async () => {} });
-    const config = parseAgoraConfig({ runtime: { concurrency: { chief: 1, pm: 2, worker: 4 } } });
+    const config = parseAgoraConfig({ runtime: { concurrency: { interaction: 3, execution: 4 } } });
     const orch = new AgoraOrchestrator({
       workspaceId: 'ws-cli',
       dbPath,
@@ -224,7 +224,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
     };
 
     try {
-      // 1. `agora status` renders the canonical three-pool status line
+      // 1. `agora status` renders the canonical two-pool status line
       const statusOut = await captureCli(['status', '--socket', socketPath, '--workspace', 'ws-cli']);
       expect(statusOut.code).toBe(0);
       expect(statusOut.stdout).toContain(formatStatusLine(orch.scheduler.getStatusSnapshot(orch.store)));
@@ -596,7 +596,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         });
       },
     });
-    const config1 = parseAgoraConfig({ runtime: { concurrency: { chief: 1, pm: 1, worker: 1 } } });
+    const config1 = parseAgoraConfig({ runtime: { concurrency: { interaction: 2, execution: 1 } } });
     const orch1 = new AgoraOrchestrator({
       workspaceId: 'ws-rec-cap',
       dbPath,
@@ -714,7 +714,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
     const limitedOrch = new AgoraOrchestrator({
       workspaceId: 'ws-lim',
       dbPath: join(tempDir, 'lim.sqlite'),
-      config: parseAgoraConfig({ runtime: { maxResidentProcesses: 2, concurrency: { chief: 1, pm: 1, worker: 2 } } }),
+      config: parseAgoraConfig({ runtime: { maxResidentProcesses: 2, concurrency: { interaction: 2, execution: 2 } } }),
       clock,
       providers: { 'scripted-mock': concMock },
     });

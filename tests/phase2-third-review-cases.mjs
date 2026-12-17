@@ -344,7 +344,7 @@ for (const [id, concurrency] of [['55', 1], ['56', 2]]) {
     const started = [];
     const a = env.app({
       runtime: {
-        concurrency: { chief: 1, pm: 1, worker: concurrency },
+        concurrency: { interaction: 2, execution: concurrency },
       },
       onTurn: async ctx => {
         started.push(ctx.hostSessionId);
@@ -391,7 +391,7 @@ test('59 另一 Wave 临时占满 Worker 池，释放后原请求应可自动继
   const started = Promise.withResolvers(), finish = Promise.withResolvers();
   const a = env.app({
     clock: SystemClock,
-    runtime: { concurrency: { chief: 1, pm: 1, worker: 1 } },
+    runtime: { concurrency: { interaction: 2, execution: 1 } },
     onTurn: async ctx => {
       if (ctx.hostSessionId === 'ws:w') {
         started.resolve();
@@ -448,73 +448,32 @@ test('60 休眠旧 Worker 失败时不得当作驻留名额已释放', async t =
   }
 });
 
-// 简化的双项目协作。所有角色通过 MCP 取得上下文，测试代码只建初始任务并读取结果。
-for (const [id, cap] of [['61', 3], ['62', 2]]) {
-  test(id + ' 两名 PM 和一个 Worker 轮次，驻留上限 ' + cap + '，W2 应能接单或提前得到容量诊断', async t => {
+// Cross-project work uses the ordinary task path and shares execution capacity.
+for (const cap of [2, 3]) {
+  test('双项目共享一个执行名额，驻留上限 ' + cap + ' 时两个 Worker 均可交付', async t => {
     const env = sandbox(t);
     const trace = [];
-    const contractId = 'example';
     const a = env.app({
-      clock: SystemClock,
-      runtime: { maxResidentProcesses: cap, concurrency: { chief: 1, pm: 2, worker: 1 } },
+      clock: SystemClock, runtime: { maxResidentProcesses: cap, concurrency: { interaction: 2, execution: 1 } },
       onTurn: async ctx => {
-        const agent = ctx.hostSessionId.split(':')[1];
-        const prompt = ctx.prompt;
-        trace.push(agent);
-        const use = (tool, args) => router.callTool(auth.issue(actors[agent]), tool, args);
-        const dep = args => use('agora_handoff', args);
-        const handoff = args => use('agora_handoff', args);
-        if (agent === 'w' && prompt.includes('mode=initial')) {
-          dep({ action: 'request', items: [{handlerAgentId: 'pm', contractId, summary: 'Need example schema'}] });
-        } else if (agent === 'w' || agent === 'remote') {
-          handoff({ action: 'submit_artifact', kind: 'report', versionRef: 'v1', checksPassed: true });
-        } else if (prompt.includes('REVIEW_ARTIFACT')) {
-          handoff({ action: 'review_artifact', artifactId: /artifactId=(\S+)/.exec(prompt)[1], verdict: 'accepted' });
-        } else if (prompt.includes('INTERNAL_DEP')) {
-          dep({
-            action: 'request_external', internalRequestId: /requestId=(\S+)/.exec(prompt)[1],
-            toProjectId: 'other', toPmId: 'lead', contractId, summary: 'Need example schema',
-          });
-        } else if (prompt.includes('EXTERNAL_DEP_INBOUND')) {
-          const { tasks } = use('agora_context', {});
-          if (tasks.length === 0) {
-            use('agora_collaborate',{ action: 'delegate', waveId: /waveId=(\S+)/.exec(prompt)[1], projectId: 'other',
-              text: 'example', agent: 'remote', acceptor: 'lead', acceptanceCriteria: 'valid' });
-          } else if (tasks[0].status === 'succeeded') {
-            const { contract } = use('agora_board', { action: 'publish_contract', contractId, schemaPayload: '{}' });
-            dep({ action: 'offer', contractId, externalRequestId: /externalRequestId=(\S+)/.exec(prompt)[1],
-              offeredRevision: contract.revision });
-          }
-        } else if (prompt.includes('EXTERNAL_OFFER')) {
-          dep({ action: 'adopt', contractId, externalRequestId: /externalRequestId=(\S+)/.exec(prompt)[1],
-            internalRequestId: /internalRequestId=(\S+)/.exec(prompt)[1], adoptedRevision: 1 });
-        }
+        const id = ctx.hostSessionId.split(':')[1];
+        trace.push(id);
+        assert.equal(a.orch.scheduler.getStatusSnapshot(a.store).execution.active, 1);
+        ctx.emit({ type: 'turn.completed', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, timestamp: Date.now(), finalText:'done' });
       },
     });
-    const auth = new AgentTokenAuthority('offline-review-two-projects');
-    const router = new RoleScopedMcpRouter(a.orch, auth);
     a.store.upsertProject({projectId:'p',rootDir:a.pm.fileScope.projectRoots[0],name:'App',pmAgentId:'pm',status:'active'});
     a.store.upsertProject({projectId:'other',rootDir:join(env.dir,'other'),name:'Other',pmAgentId:'lead',status:'active'});
-    const actors = { w: a.w, pm: a.pm };
-    for (const [agentId, role] of [['lead', 'pm'], ['remote', 'worker']]) {
-      const root = join(env.dir, 'other', agentId);
-      mkdirSync(root, { recursive: true });
-      actors[agentId] = {
-        ...a.w, agentId, role, projectId: 'other',
-        fileScope: { ...a.w.fileScope, projectRoots: [root], writableRoots: [root] },
-        allowedScopes: role === 'pm' ? ['project:other', 'council'] : ['project:other'],
-      };
-      a.orch.registerAgent(actors[agentId], { engineKind: 'scripted-mock' });
-    }
-    a.task();
-    const r = await cli(await env.serve(a.orch), 'auto', '--wave', 'wave');
-    const report = {
-      trace, status: r.result?.status, reason: r.result?.reason,
-      residents: a.orch.scheduler.listResidentSessions().map(s => s.agentId),
-      tasks: a.store.listTasks().map(row => [row.assignee, row.status]),
-    };
-    const refusedBeforeWork = cap === 2 && trace.length === 0 && /resident|capacity|驻留/i.test(r.err + r.result?.reason);
-    assert.ok(refusedBeforeWork || (r.code === 0 && trace.includes('remote')), JSON.stringify(report));
+    const remote = { ...a.w, agentId:'remote', role:'worker', projectId:'other', channels:['project:other'],
+      fileScope:{ projectRoots:[join(env.dir,'other')],writableRoots:[] } };
+    mkdirSync(join(env.dir,'other'), {recursive:true});
+    a.orch.registerAgent(remote, { engineKind:'scripted-mock' });
+    for (const [projectId,assignee] of [['other','remote'],['p','w']]) a.store.createTask({
+      waveId:'wave', projectId, assignee, acceptor:assignee, title:'read', acceptanceCriteria:'ok', delivery:'auto', readOnly:true,
+    });
+    const out = await cli(await env.serve(a.orch), 'auto', '--wave', 'wave');
+    assert.equal(out.code, 0, JSON.stringify(out));
+    assert.deepEqual(trace.sort(), ['remote','w']);
   });
 }
 

@@ -4,7 +4,6 @@ import { conflict, deny, invalid, required } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { ModelInput } from './runtime.js';
 import { validName } from './team.js';
-
 import { narrowScope } from '../runtime/write-scope.js';
 import { catalogChoice } from './model-directory.js';
 
@@ -47,19 +46,19 @@ export function requireModel(org: AgoraOrchestrator, member: AgentPrincipal, cho
 }
 
 export function consult(org: AgoraOrchestrator, chief: AgentPrincipal, args: {
-  waveId:string; projectId:string; agentId:string; text:string; model?:ModelInput; itemId?:string; summarize?:boolean;
+  waveId:string; projectId:string; agentId:string; text:string; model?:ModelInput; itemId?:string; summarize?:boolean; required?:boolean;
 }) {
   if (chief.role !== 'chief') invalid('CHIEF_ONLY','仅 Chief 可直接邀请审阅者');
   const {store} = org;
   const {waveId,projectId:id,agentId,model} = args;
-  const wave = required(store.getWave(waveId),'Wave',waveId);
+  required(store.getWave(waveId),'Wave',waveId);
   const pm = org.policyGate.projectCoordinator(id);
   if (!agentId.startsWith(id + '/') || store.getProject(id)?.status !== 'active')
     conflict('PROJECT_INACTIVE','请选择活跃项目内的审阅者');
   org.ensureRequestedWorkers(waveId, pm, [agentId], model ? {[agentId]:model} : {}, id);
   const reviewer = requireModel(org, store.getPrincipal(agentId)!, model);
   const task = store.createTask({ waveId, projectId: id, assignee: agentId, acceptor: chief.agentId,
-    title: args.text, acceptanceCriteria: args.text, readOnly: true,
+    title: args.text, acceptanceCriteria: args.text, readOnly: true, required:args.required,
     delivery: 'auto' });
   // Copy just the explicitly selected revision. The reviewer cannot enumerate the council.
   const item = args.itemId ? required(store.getBoardItem('council', String(args.itemId)), 'Board item', String(args.itemId)) : null;
@@ -81,7 +80,9 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
   if (!text) invalid('MISSING_MESSAGE','请提供 text');
   const id = String(args.projectId ?? actor.projectId ?? '');
   const projects = store.listProjects('active');
-  const project = id || (projects.length===1 ? projects[0]!.projectId : '');
+  const root = store.getSetting<string>('root');
+  const project = id || (projects.length===1 || projects.every(p=>p.rootDir===root) ? projects[0]?.projectId ?? '' : '');
+  if (args.required!==undefined && typeof args.required!=='boolean') invalid('INVALID_REQUIRED','required 应为布尔值');
   if (args.worktree !== undefined && typeof args.worktree !== 'boolean') invalid('INVALID_SCOPE','worktree 应为布尔值');
   const {replayed,result} = store.executeIdempotentCommand({
     actorKey:formatAgentActorKey(actor.agentId),commandId,commandType:'collaborate.start',payload:args,
@@ -89,6 +90,17 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
       const waveId = org.delegationWave(actor,args.waveId);
       const wave=required(store.getWave(waveId),'Wave',waveId);
       if (wave.cancelledByUser || wave.status!=='running') deny('当前目标不可派单');
+      if (action==='delegate' && args.agent===actor.agentId && actor.role==='chief') {
+        const target = project ? store.getProject(project) : projects.find(p=>p.rootDir===root);
+        if (!org.userConversationActive || !root || target?.status!=='active' || target.rootDir!==root ||
+            !actor.fileScope.projectRoots.includes(root) || store.getSetting('readOnly.wave:'+waveId) ||
+            args.members || args.team || args.scopeDir || args.targetDir || args.worktree || args.readOnly || args.model)
+          deny('请指定有写权限的项目成员');
+        const task=store.createTask({waveId,projectId:target.projectId,assignee:actor.agentId,
+          title:wave.goal,acceptanceCriteria:text,acceptor:target.pmAgentId??actor.agentId,targetDir:root,delivery:'auto'});
+        store.setSetting('chiefTask:'+task.taskId,true);
+        return {taskIds:[task.taskId],members:[requireModel(org,actor)]};
+      }
       const selected = selectMembers(org,project,args);
       for (const m of selected) {
         if (!m.projectId || (id && m.projectId!==id) || store.getProject(m.projectId)?.status!=='active' ||
@@ -100,7 +112,7 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         if (selected.some(m=>m.projectId!==selected[0]!.projectId))
           deny('一次直接审阅请选同一项目，跨项目可在任务中直接询问');
         const reviews = selected.map(m=>consult(org,actor,{waveId,projectId:m.projectId,agentId:m.id,model:m.model,
-          text:m.text ?? text,itemId:args.itemId===undefined?undefined:validName(String(args.itemId),'item'),summarize:action==='review'}));
+          text:m.text ?? text,itemId:args.itemId===undefined?undefined:validName(String(args.itemId),'item'),summarize:action==='review',required:args.required!==false}));
         return {taskIds:reviews.map(r=>r.task.taskId),members:reviews.map(r=>r.reviewer)};
       }
       if (selected.length > 1 && args.team)

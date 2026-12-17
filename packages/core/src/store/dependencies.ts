@@ -1,5 +1,5 @@
 import { required, fields } from '../support.js';
-import type { ExternalDependencyRecord, ResumeIntent, WaitGroup, WaitGroupStatus } from '@agora/protocol';
+import type { ResumeIntent, WaitGroup, WaitGroupStatus } from '@agora/protocol';
 import type { StoredDependency } from './records.js';
 import { randomUUID } from 'node:crypto';
 import { SqlStore, type Input, type Patch } from './sql-store.js';
@@ -45,22 +45,26 @@ export abstract class DependenciesStore extends SqlStore {
     return this.getWaitGroup(waitGroupId)!;
   }
 
+  extendJoin(waitGroupId: string, count: number) {
+    this.change("UPDATE wait_groups SET quorum_threshold=quorum_threshold+?, updated_at=? WHERE workspace_id=? AND wait_group_id=? AND status='collecting' AND quorum_mode='all' AND origin_turn_ended=0",
+      count, this.clock.now(), this.workspaceId, waitGroupId);
+    return this.getWaitGroup(waitGroupId)!;
+  }
+
   createDependency(params: Input<StoredDependency,
     'waitGroupId' | 'requesterTaskId' | 'requesterAgentId' | 'handlerAgentId' | 'deadlineAt',
-    'requestId' | 'targetTaskId' | 'externalRequestId' | 'contractId' | 'versionConstraint' | 'summary'>): StoredDependency {
+    'requestId' | 'targetTaskId' | 'summary'>): StoredDependency {
     const now = this.clock.now();
     const requestId = params.requestId ?? `req-${randomUUID().slice(0, 8)}`;
     this.insert('dependencies', {
       requestId, ...fields(params, 'waitGroupId', 'requesterTaskId', 'requesterAgentId', 'handlerAgentId'),
-      targetTaskId: params.targetTaskId ?? null, externalRequestId: params.externalRequestId ?? null,
-      contractId: params.contractId ?? null, versionConstraint: params.versionConstraint ?? null,
-      offeredRevision: null, adoptedContractRevision: null, summary: params.summary ?? null,
+      targetTaskId: params.targetTaskId ?? null,
+      summary: params.summary ?? null,
       stage: 'requested', deadlineAt: params.deadlineAt, createdAt: now, updatedAt: now,
     });
     this.appendEvent('dependency.created', {
       requestId,
       ...fields(params, 'waitGroupId', 'requesterTaskId', 'handlerAgentId'),
-      contractId: params.contractId ?? null,
     });
     return this.getDependency(requestId)!;
   }
@@ -74,63 +78,16 @@ export abstract class DependenciesStore extends SqlStore {
   }
 
   updateDependency(requestId: string, patch: Patch<StoredDependency,
-    'externalRequestId' | 'targetTaskId' | 'offeredRevision' | 'adoptedContractRevision' | 'stage'>): StoredDependency {
+    'targetTaskId' | 'stage'>): StoredDependency {
     const current = required(this.getDependency(requestId), 'Dependency', requestId);
     this.patch('dependencies', 'request_id', requestId, patch,
-      ['externalRequestId', 'targetTaskId', 'offeredRevision', 'adoptedContractRevision', 'stage']);
+      ['targetTaskId', 'stage']);
     if (patch.stage !== undefined && patch.stage !== current.stage) {
       this.appendEvent('dependency.updated', {
         requestId, waitGroupId: current.waitGroupId, stage: patch.stage,
-        adoptedContractRevision: patch.adoptedContractRevision === undefined
-          ? current.adoptedContractRevision ?? null : patch.adoptedContractRevision,
       });
     }
     return this.getDependency(requestId)!;
-  }
-
-  createExternalDependency(params: Input<ExternalDependencyRecord,
-    'fromProjectId' | 'toProjectId' | 'fromPmId' | 'toPmId' | 'contractId' | 'summary' | 'deadlineAt',
-    'externalRequestId' | 'internalRequestId' | 'versionConstraint'>): ExternalDependencyRecord {
-    const now = this.clock.now();
-    if ([params.fromProjectId, params.toProjectId].some(id => this.one('projects', { projectId: id })?.status === 'draining'))
-      throw new Error('重组期间不接收新的跨项目依赖');
-    const externalRequestId = params.externalRequestId ?? `ext-${randomUUID().slice(0, 8)}`;
-    this.insert('external_dependencies', {
-      externalRequestId, internalRequestId: params.internalRequestId ?? null,
-      ...fields(params, 'fromProjectId', 'toProjectId', 'fromPmId', 'toPmId', 'contractId'),
-      versionConstraint: params.versionConstraint ?? null, summary: params.summary, offeredRevision: null,
-      offeredPayload: null, rejectedRevisions: [], stage: 'requested', deadlineAt: params.deadlineAt,
-      createdAt: now, updatedAt: now,
-    });
-    this.appendEvent('external_dependency.created', {
-      externalRequestId,
-      ...fields(params, 'fromProjectId', 'toProjectId', 'contractId'),
-    });
-    return this.getExternalDependency(externalRequestId)!;
-  }
-
-  getExternalDependency(externalRequestId: string): ExternalDependencyRecord | null {
-    return this.one('external_dependencies', { externalRequestId });
-  }
-
-  listExternalDependencies(): ExternalDependencyRecord[] {
-    return this.select('external_dependencies', {}, 'created_at, rowid');
-  }
-
-  updateExternalDependency(externalRequestId: string,
-    patch: Patch<ExternalDependencyRecord,
-      'offeredRevision' | 'offeredPayload' | 'stage'> & { addRejectedRevision?: number }): ExternalDependencyRecord {
-    const current = required(this.getExternalDependency(externalRequestId), 'ExternalDependency', externalRequestId);
-    const revisions = new Set(current.rejectedRevisions);
-    if (patch.addRejectedRevision !== undefined) revisions.add(patch.addRejectedRevision);
-    const rejectedRevisions = [...revisions].sort((a, b) => a - b);
-    this.patch('external_dependencies', 'external_request_id', externalRequestId, { ...patch, rejectedRevisions },
-      ['offeredRevision', 'offeredPayload', 'rejectedRevisions', 'stage']);
-    this.appendEvent('external_dependency.updated', {
-      externalRequestId, stage: patch.stage ?? current.stage,
-      offeredRevision: patch.offeredRevision === undefined ? current.offeredRevision ?? null : patch.offeredRevision, rejectedRevisions,
-    });
-    return this.getExternalDependency(externalRequestId)!;
   }
 
   insertUniqueResumeIntent(params: Input<ResumeIntent,

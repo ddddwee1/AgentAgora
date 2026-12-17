@@ -6,12 +6,12 @@ import type {
 } from '@agora/protocol';
 import { ApprovalHub, type UserInputPolicy } from '../approvals/approval-hub.js';
 import type { Clock } from '../clock.js';
-import { AgoraCoreError, DirectoryLockError, PolicyForbiddenError, StaleGenerationError } from '../errors.js';
+import { DirectoryLockError, PolicyForbiddenError, StaleGenerationError } from '../errors.js';
 import { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 import { MemberModels, modelFailure } from '../org/models.js';
 import { PolicyGate } from '../policy/policy-gate.js';
 import { ReconciliationManager, setExecutionIntentMetadata } from '../reconcile/reconciliation-manager.js';
-import { ThreePoolScheduler } from '../scheduler/three-pool-scheduler.js';
+import { TurnScheduler } from '../scheduler/turn-scheduler.js';
 import { WaveTracker } from '../scheduler/wave-tracker.js';
 import { type InboxDeliveryRecord, type StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import {
@@ -32,14 +32,14 @@ import { SessionRegistry, startExecution, type ActiveCoordinationExecution, type
 import {
   consumeTurn, turnRecord, cancelled, formatHumanAnswersSuffix, type OrchestratorSubscriber,
 } from './turn-stream.js';
-import { taskPool, SimulatedCrashError, type SimulatedCrashPoint, type DispatchPromptContext } from './contracts.js';
+import { SimulatedCrashError, type SimulatedCrashPoint, type DispatchPromptContext } from './contracts.js';
 import type { ProjectRecord } from '@agora/protocol';
 
 interface DispatchHost {
   readonly workspaceId: string;
   readonly store: WorkspaceStateStore;
   readonly clock: Clock;
-  readonly scheduler: ThreePoolScheduler;
+  readonly scheduler: TurnScheduler;
   readonly approvalHub: ApprovalHub;
   readonly policyGate: Pick<PolicyGate, 'validatePmTask'>;
   readonly models: Pick<MemberModels, 'requireReady' | 'block'>;
@@ -154,7 +154,7 @@ export class TurnDispatcher {
 
   // Claim the session and pool before waiting for resident capacity. No attempt
   // or turn accounting is consumed while a previous resident is still shutting down.
-  private async reserve(hostSessionId: string, role: AgentPrincipal['role'], task?: {
+  private async reserve(hostSessionId: string, task?: {
     targetDir: string | null; waveId: string;
   }) {
     const { sessions } = this.hooks;
@@ -169,12 +169,12 @@ export class TurnDispatcher {
     }
     if (sessions.isHostSessionBusy(hostSessionId))
       fail('SESSION_BUSY', 429, `Host session "${hostSessionId}" already has an active turn${task ? ' in progress' : ''}`);
-    const pool = task ? taskPool(role) : role;
+    const pool = task ? 'execution' as const : 'interaction' as const;
     const leaseId = (task ? 'lease-' : 'coord-') + randomUUID().slice(0, 8);
     const ownerToken = (task ? 'task-owner-' : 'coord-owner-') + randomUUID();
-    if (!scheduler.tryAcquireSlot({ role: pool, leaseId })) {
+    if (!scheduler.tryAcquireSlot({ pool, leaseId })) {
       fail('POOL_CAPACITY_EXHAUSTED', 429, task
-        ? `No concurrency capacity available in pool="${pool}" in wave="${task.waveId}"` : `Coordinator pool "${role}" is full`);
+        ? `No concurrency capacity available in pool="${pool}" in wave="${task.waveId}"` : 'Interaction pool is full');
     }
     if (!sessions.tryAcquireHostSessionBusy(hostSessionId, ownerToken)) {
       scheduler.releaseSlot(pool, leaseId);
@@ -188,7 +188,7 @@ export class TurnDispatcher {
       scheduler.releaseSlot(pool, leaseId);
     };
     try {
-      const unpin = await scheduler.reserveResidentSlot(hostSessionId, role);
+      const unpin = await scheduler.reserveResidentSlot(hostSessionId);
       const abandon = () => {
         unpin();
         release();
@@ -291,7 +291,7 @@ export class TurnDispatcher {
       );
     }
 
-    const { leaseId, ownerToken, pool, abandon, unpin } = await this.reserve(hostSessionId, principal.role, {
+    const { leaseId, ownerToken, pool, abandon, unpin } = await this.reserve(hostSessionId, {
       targetDir, waveId: wave.waveId,
     });
     let releaseResidentReservation: (() => void) | null = unpin;
@@ -517,7 +517,7 @@ export class TurnDispatcher {
     let finalizationCommitted = false;
 
     try {
-      if (pool === 'worker') {
+      if (pool === 'execution') {
         waveTracker.onWorkerBranchStarted(wave.waveId);
         workerBranchStarted = true;
       }
@@ -559,17 +559,19 @@ export class TurnDispatcher {
           `Adopted dependency target state changed before prompt build for task "${taskId}"; rolling back stale initial dispatch`,
         );
       }
-      const resolvedPrompt = typeof input.prompt === 'function'
-        ? input.prompt({
-            taskId, taskRevision: attempt.taskRevision, attemptId, turnId, answeredUserInputs: deliveredUserInputs,
-            resumedGroups: new Set(claimedResumeIntentIds.map(id => store.getResumeIntent(id)!.waitGroupId)),
-          })
-        : input.prompt + formatHumanAnswersSuffix(deliveredUserInputs);
-
+      const prior = sessions.boundSessions.get(hostSessionId);
       const bound = await sessions.ensureSessionOpenWithReservedSlot(principal, binding, provider,
         hostSessionId, releaseResidentReservation, activeExec.abortController.signal, activeExec);
       boundRecord = bound;
       releaseResidentReservation = null;
+
+      const resolvedPrompt = typeof input.prompt === 'function'
+        ? input.prompt({
+            taskId, taskRevision: attempt.taskRevision, attemptId, turnId, answeredUserInputs: deliveredUserInputs,
+            freshSession: prior !== bound && !bound.openResult.resumed,
+            resumedGroups: new Set(claimedResumeIntentIds.map(id => store.getResumeIntent(id)!.waitGroupId)),
+          })
+        : input.prompt + formatHumanAnswersSuffix(deliveredUserInputs);
 
       // Guard: if Wave or Task was cancelled while session was still opening, stop cleanly BEFORE startTurn!
       const waveNow = store.getWave(wave.waveId);
@@ -772,7 +774,7 @@ export class TurnDispatcher {
       // Release execution lease; if outcomeUnknown, transfer Worker capacity into reconciling reservation (Rev 2.3 §5.1)!
       // Post-commit cleanup is strictly isolated so a cleanup error can NEVER regress an already-committed turn!
       try { clearExecution(); } catch { /* best-effort post-commit cleanup */ }
-      if (outcomeUnknown && pool === 'worker') {
+      if (outcomeUnknown && pool === 'execution') {
         try { scheduler.acquireReconcilingSlot(executionIntent.intentId); } catch { /* best-effort */ }
       }
       safeReleaseLease();
@@ -801,7 +803,7 @@ export class TurnDispatcher {
 
         if (externallyDispatched) {
           // Rule C2: exception AFTER external dispatch without confirmed clean stop -> NEVER release write lock & hold reconciling capacity!
-          if (pool === 'worker') {
+          if (pool === 'execution') {
             scheduler.acquireReconcilingSlot(executionIntent.intentId);
           }
           store.transaction(() => {
@@ -956,7 +958,7 @@ export class TurnDispatcher {
     }
 
     const hostSessionId = `${this.host.workspaceId}:${principal.agentId}`;
-    const { leaseId, ownerToken, abandon, unpin } = await this.reserve(hostSessionId, principal.role);
+    const { leaseId, ownerToken, abandon, unpin } = await this.reserve(hostSessionId);
     let releaseResidentReservation: (() => void) | null = unpin;
     const turnId = `turn-${randomUUID().slice(0, 8)}`;
 
@@ -1025,7 +1027,7 @@ export class TurnDispatcher {
     const releaseCoordSlot = () => {
       if (coordSlotReleased) return;
       coordSlotReleased = true;
-      try { scheduler.releaseSlot(principal.role, leaseId); } catch { /* best-effort */ }
+      try { scheduler.releaseSlot('interaction', leaseId); } catch { /* best-effort */ }
     };
 
     try {
@@ -1037,7 +1039,7 @@ export class TurnDispatcher {
       } : undefined;
       activeCoord = {
         ...startExecution(agentId, hostSessionId, turnId, ownerToken, provider, input.signal),
-        coordinatingContract: /^\[COORD:(INTERNAL_DEP|EXTERNAL_DEP_INBOUND|EXTERNAL_OFFER)\]/.test(input.prompt) ||
+        answeringRequest: /^\[COORD:(INTERNAL_DEP)\]/.test(input.prompt) ||
           (input.prompt.startsWith('[COORD:HUMAN_ANSWER]') && store.listDependencies().some(d =>
             d.handlerAgentId===agentId && !d.targetTaskId && d.stage==='requested' &&
             store.getTask(d.requesterTaskId)?.waveId===input.waveId)),
@@ -1048,25 +1050,12 @@ export class TurnDispatcher {
       };
       sessions.activeCoordinationExecutions.set(turnId, activeCoord);
       const resolvedPrompt = `${input.prompt}${formatHumanAnswersSuffix(undeliveredCoordAnswers)}`;
-      const isOrgAllocate = input.prompt.startsWith('[COORD:ORG_ALLOCATE]');
-      const isOrgOffboard = input.prompt.startsWith('[COORD:ORG_OFFBOARD]');
       const isReadOnlyWave = Boolean(input.waveId && store.getSetting('readOnly.wave:' + input.waveId));
-      const reviewing = isOrgAllocate || isReview || isReadOnlyWave;
+      const reviewing = isReview || isReadOnlyWave;
       const scopeTag = 'scopes:' + [...allowedCoordScopes].sort().join(',');
       let isolationContext: SessionIsolationContext;
       if (review) {
         isolationContext = { profile: 'review', scopeId: review.session + '|' + scopeTag };
-      } else if (isOrgAllocate) {
-        const reorgId = /\breorgId=([^\s|]+)/.exec(input.prompt)?.[1];
-        isolationContext = {
-          profile: 'org_allocate',
-          scopeId: (reorgId ? 'reorg:' + reorgId : 'turn:' + turnId) + '|' + scopeTag,
-        };
-      } else if (isOrgOffboard) {
-        isolationContext = {
-          profile: 'org_offboard',
-          scopeId: 'offboard:' + (principal.projectId ?? principal.agentId) + ':' + turnId + '|' + scopeTag,
-        };
       } else if (isReadOnlyWave) {
         isolationContext = {
           profile: 'coord_readonly',

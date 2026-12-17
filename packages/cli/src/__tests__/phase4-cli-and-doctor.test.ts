@@ -6,7 +6,7 @@ import { ScriptedMockAdapter } from '@agora/adapters/testing';
 import { AgoraOrchestrator } from '@agora/core';
 import { AgoraDaemonServer } from '@agora/daemon';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
-import { parseAgoraConfig, type AgentPrincipal } from '@agora/protocol';
+import { type AgentPrincipal } from '@agora/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runCli, runDoctor } from '../index.js';
 import { remoteArgs } from '../tui/remote.js';

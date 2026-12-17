@@ -218,7 +218,7 @@ describe('CodexAppServerAdapter contract tests', () => {
     });
 
     const adapter = new CodexAppServerAdapter({ spawnFn });
-    const opened = await adapter.openSession({
+    await adapter.openSession({
       hostSessionId: 'h-stream',
       principal: makePrincipal(),
       cwd: '/tmp/proj-a',

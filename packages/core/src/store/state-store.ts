@@ -86,13 +86,11 @@ export class WorkspaceStateStore extends SqlStore {
         }),
         waitGroups: view ? [] : this.listWaitGroups(),
         dependencies: view ? [] : this.listDependencies().map(({ targetTaskId: _tt, summary: _s, ...d }) => d),
-        externalDependencies: view ? [] : this.listExternalDependencies(),
         artifacts,
         approvals: this.listApprovals(view ? { decisionState: 'pending' } : undefined).map(({ hostSessionId: _h, options, ...a }) =>
           ({ ...a, allowOptions: nativeAllowOptions(options) })),
         userInputs: this.listUserInputs(view ? { status: 'pending' } : undefined),
         executionIntents: view ? [] : this.listExecutionIntents(),
-        contracts: view ? [] : this.listContracts(),
         messages: view ? [] : this.listChannelMessages(undefined, 500),
         recentTurnOutputs,
         principals: this.listPrincipals(),

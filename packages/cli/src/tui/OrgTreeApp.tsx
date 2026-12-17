@@ -434,8 +434,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   };
 
   const scheduler = state.scheduler;
-  const pool = (key: 'chief' | 'pm' | 'worker') => scheduler[key].active + '/' + scheduler[key].limit;
-  const busy = scheduler.chief.active + scheduler.pm.active + scheduler.worker.active;
+  const pool = (key: 'interaction' | 'execution') => scheduler[key].active + '/' + scheduler[key].limit;
+  const busy = scheduler.interaction.active + scheduler.execution.active;
   const workspace = fit(state.workspaceId, Math.max(5, cols - (small ? 32 : 56)));
   const controlsWidth = draft ? (small ? 14 : 18) : 0;
   const fieldWidth = cols - 4 - controlsWidth;
@@ -467,17 +467,16 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       </Box>}
       {tall && !upgradeNotice && <Box height={1} paddingX={1}>
         <Text color={busy ? 'green' : 'gray'}>{busy ? '● 运行中' : '○ 就绪'}  </Text>
-        <Text wrap="truncate-end">{fit('Chief ' + pool('chief') + ' · PM ' + pool('pm') + ' · 执行 ' + pool('worker') +
+        <Text wrap="truncate-end">{fit('交互 ' + pool('interaction') + ' · 执行 ' + pool('execution') +
           '    等依赖 ' + scheduler.waitingDependency + ' · 待审批 ' + scheduler.pendingApprovals +
           ' · 待核对 ' + scheduler.needsReconciliation + (scheduler.quotaWaiting ? ' · 配额 ' + scheduler.quotaWaiting : ''), cols - 12)}</Text>
       </Box>}
 
       {reorg && <Box height={1} columnGap={1}>
         <Box flexGrow={1}><Text color="yellow" wrap="truncate-end">{'重组 ' + reorg.sources.join('、') + ' → ' +
-          (reorg.targets.join('、') || '归档') + ' · ' + reorg.phase + ' · 阻塞 ' + reorg.blockers.length + ' · 结项 ' + reorg.offboarded}</Text></Box>
+          (reorg.targets.join('、') || '归档') + ' · ' + reorg.phase + ' · 阻塞 ' + reorg.blockers.length}</Text></Box>
         {button('详情', () => begin('command', '/reorg status ' + reorg.reorgId))}
-        {reorg.phase === 'previewed' && button('开始', () => { void onLine?.('/reorg start ' + reorg.reorgId, chief); }, { confirmId: 'start-' + reorg.reorgId })}
-        {reorg.allocated && reorg.phase === 'coordinating' && button('切换', () => { void onLine?.('/reorg commit ' + reorg.reorgId, chief); }, { confirmId: 'commit-' + reorg.reorgId })}
+        {reorg.phase === 'previewed' && !reorg.blockers.length && button('切换', () => { void onLine?.('/reorg commit ' + reorg.reorgId, chief); }, { confirmId: 'commit-' + reorg.reorgId })}
         {reorg.phase !== 'committing' && button('取消', () => { void onLine?.('/reorg cancel ' + reorg.reorgId, chief); })}
       </Box>}
       <Box height={panelHeight}>

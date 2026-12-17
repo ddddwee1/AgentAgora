@@ -3,11 +3,9 @@ version: 1
 
 runtime:
   concurrency:
-    chief: 1                              # Locked v1 default: 1 / 2 / 4 (expandable; low-quota preset: 1 / 1 / 2)
-    pm: 2
-    worker: 4
+    interaction: 3
+    execution: 4
   maxResidentProcesses: 10
-  maxPendingWaitGroups: 64
   idleHibernateSec: 300
   defaultPermissionMode: yolo              # plan | yolo
 

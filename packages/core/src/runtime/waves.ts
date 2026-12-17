@@ -11,9 +11,9 @@ import {
 } from '../errors.js';
 import { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 import { MemberModels } from '../org/models.js';
-import { ThreePoolScheduler } from '../scheduler/three-pool-scheduler.js';
+import { TurnScheduler } from '../scheduler/turn-scheduler.js';
 import { WaveTracker } from '../scheduler/wave-tracker.js';
-import { type StoredTask, type StoredWave, WorkspaceStateStore } from '../store/state-store.js';
+import { type StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { ParallelWorktrees } from '../worktree/parallel-worktrees.js';
 import {
   validateCandidateAgainstMergeObligations,
@@ -23,12 +23,11 @@ import {
   findResumeTargetsInvalidation,
   acceptedDependencyResults,
 } from '../waitgroup/waitgroup-engine.js';
-import { formatPmDmScope, parsePmDmProjects } from '../policy/policy-gate.js';
 import { formatHumanAnswersSuffix } from './turn-stream.js';
 import type { SessionRegistry } from './sessions.js';
 import type { AgentRuntimeBinding } from '../org/runtime.js';
 
-import { SimulatedCrashError, taskPool, type RunWaveOptions, type DispatchPromptContext } from './contracts.js';
+import { SimulatedCrashError, type RunWaveOptions, type DispatchPromptContext } from './contracts.js';
 
 export interface WaveHost {
   readonly workspaceId: string;
@@ -37,12 +36,13 @@ export interface WaveHost {
   readonly config: ResolvedAgoraConfig;
   readonly parallel: Pick<ParallelWorktrees, 'advance' | 'instructions' | 'state'>;
   readonly worktreeManager: Pick<WorktreeManager, 'findUnsettledOperation'>;
-  readonly scheduler: ThreePoolScheduler;
+  readonly scheduler: TurnScheduler;
   readonly models: Pick<MemberModels, 'block'>;
   readonly waveTracker: WaveTracker;
   hasLiveExecutionsForWave(waveId: string): boolean;
   hasProvider(kind: EngineKind): boolean;
   isReadOnlyTask(task: StoredTask): boolean;
+  cancelTask(actor: 'user:auto', commandId:string, taskId:string): unknown;
   sweepTimeouts(): Promise<unknown>;
   subscribe(sub: {onPersistentEvent(event: import('@agora/protocol').PersistentWorkspaceEvent): void}): () => void;
   dispatchCoordinationTurn(agentId: string, input: {
@@ -273,6 +273,19 @@ export class WaveDriver {
         if (this.context.draining() || options.signal?.aborted || store.getWave(waveId)?.cancelledByUser) break;
       }
       const waveTasks = store.listTasks({ waveId });
+      // An advisory read with no consumer need not outlive its caller. Never
+      // interrupt a writer, an explicit wait or an unresolved execution.
+      let released = false;
+      for (const t of waveTasks) {
+        if (!t.helper?.background || t.required || !t.readOnly || !['ready','running','waiting_dependency'].includes(t.status)) continue;
+        const parent = store.getTask(t.helper.parent);
+        if (parent && ['succeeded','failed','cancelled'].includes(parent.status) &&
+            !store.listDependencies({targetTaskId:t.taskId}).some(d=>d.stage==='requested')) {
+          this.context.host.cancelTask('user:auto','release-advice:'+t.taskId,t.taskId);
+          if (t.status !== 'running') released = true;
+        }
+      }
+      if (released) continue;
       const waveTaskIds = new Set(waveTasks.map((t) => t.taskId));
 
       const dispatch = (task: StoredTask, resumeIntentId?: string) => {
@@ -280,16 +293,15 @@ export class WaveDriver {
         if (task.status !== 'ready' || activeTaskIds.has(taskId)) return true;
         const tree = this.context.host.parallel.state(taskId);
         if (tree && (!tree.prepared || (tree.verify && tree.prepared !== tree.verify))) return true;
-        const readiness = this.checkTaskDispatchReadiness(task, wave, resumeIntentId);
+        const readiness = this.checkTaskDispatchReadiness(task, resumeIntentId);
         if (!readiness.ready) {
           hadTempResourceContention ||= readiness.temporaryContention;
           return true;
         }
-        const adoptions = store.listTaskContractAdoptions(taskId);
         activeTaskIds.add(taskId);
         dispatchedThisTick++;
         track(this.context.host.dispatchTaskAttempt(taskId, {
-          prompt: ctx => this.buildTaskPrompt(task, resumeIntentId ? 'resume' : 'initial', adoptions, ctx),
+          prompt: ctx => this.buildTaskPrompt(task, resumeIntentId ? 'resume' : 'initial', ctx),
           expectedTaskRevision: revision,
           ...(resumeIntentId ? { resumeIntentId } : { forbidPendingResume: true }),
           ...(options.signal ? { signal: options.signal } : {}),
@@ -314,7 +326,7 @@ export class WaveDriver {
         if (!tasksWithQueuedResume.has(task.taskId) && !dispatch(task)) break;
       }
 
-      // 3. Dispatch pending PM/Chief coordination items (internal deps, external deps, offers, artifact reviews)
+      // 3. Dispatch pending PM/Chief coordination items (task requests and artifact reviews)
       const coordJobs = this.collectPendingCoordinationJobs(waveId, waveTasks, waveTaskIds);
       for (const job of coordJobs) {
         if (processedCoordFingerprints.has(job.fingerprint)) continue;
@@ -417,7 +429,7 @@ export class WaveDriver {
     return earliest;
   }
 
-  private checkTaskDispatchReadiness(task: StoredTask, wave: StoredWave, resumeIntentId?: string) {
+  private checkTaskDispatchReadiness(task: StoredTask, resumeIntentId?: string) {
     const ri = resumeIntentId ? this.context.host.store.getResumeIntent(resumeIntentId) : null;
     if (
       findResumeTargetsInvalidation(this.context.host.store, {
@@ -430,12 +442,12 @@ export class WaveDriver {
     }
     if (!this.context.isProjectPausedOrArchived(task.projectId)) {
       const member = this.context.host.store.getPrincipal(task.assignee);
-      if (member?.active) return this.readiness(member, task, wave);
+      if (member?.active) return this.readiness(member, task);
     }
     return { ready: false, temporaryContention: false };
   }
 
-  private readiness({ role, agentId }: AgentPrincipal, task?: StoredTask, wave?: StoredWave) {
+  private readiness({ agentId }: AgentPrincipal, task?: StoredTask) {
     const { sessions, host, lockManager } = this.context;
     const { scheduler } = host;
     const unavailable = (temporaryContention: boolean) => ({ ready: false, temporaryContention });
@@ -451,13 +463,12 @@ export class WaveDriver {
     }
     const lock = dir && lockManager.inspect(dir);
     if (lock) return unavailable(lock.status === 'held');
-    const pool = task ? taskPool(role) : role;
+    const pool = task ? 'execution' as const : 'interaction' as const;
     if (!scheduler.canAcquireSlot(pool)) {
-      return unavailable(scheduler.hasActiveRoleExecution(pool));
+      return unavailable(scheduler.hasActiveExecution(pool));
     }
-    if (!scheduler.canReserveResidentSlot(id, role)) {
-      const roles = ['worker', 'pm', 'chief'] as const;
-      return unavailable(roles.some(r => scheduler.hasActiveRoleExecution(r)));
+    if (!scheduler.canReserveResidentSlot(id)) {
+      return unavailable(scheduler.hasActiveExecution('execution') || scheduler.hasActiveExecution('interaction'));
     }
     return { ready: true, temporaryContention: false };
   }
@@ -465,13 +476,8 @@ export class WaveDriver {
   private buildTaskPrompt(
     task: ReturnType<WorkspaceStateStore['listTasks']>[number],
     mode: 'initial' | 'resume',
-    adoptions: ReturnType<WorkspaceStateStore['listTaskContractAdoptions']>,
     ctx: DispatchPromptContext,
   ): string {
-    const adoptedSummary = adoptions
-      .filter((a) => a.adoptedContractRevision !== null)
-      .map((a) => `${a.contractId}@rev${a.adoptedContractRevision}`)
-      .join(', ');
     const delivery = deliveryMode(this.context.host.store,task);
     let prompt = delivery !== 'fixed' ? '[TASK] ' + task.title : `[TASK:${task.taskId} attemptId=${ctx.attemptId} turnId=${ctx.turnId} rev=${ctx.taskRevision} mode=${mode}] ${task.title}`;
     if (task.acceptanceCriteria && task.acceptanceCriteria !== task.title) prompt += ' | criteria: ' + task.acceptanceCriteria;
@@ -522,18 +528,17 @@ export class WaveDriver {
       prompt += ' | currentWorkers=' + JSON.stringify(workers);
     }
     if (mode === 'resume') {
-      const results = acceptedDependencyResults(this.context.host.store, task, ctx.resumedGroups);
+      const results = acceptedDependencyResults(this.context.host.store, task, ctx.resumedGroups, undefined, ctx.freshSession);
       if (results.length) prompt += ' | acceptedResults=' + JSON.stringify(results.map(({taskId, ...reply}) => reply));
       if (results.some(r => 'material' in r && r.material?.needsReview))
         prompt += ' | needsReview 表示意见针对旧稿或未确认读过当前稿。按各自看板核对，勿当作最新稿已通过。';
       if (results.length && this.context.host.store.getSetting('chiefTask:' + task.taskId)) {
         const {store}=this.context.host;
         const scope=sharedBoard(store,task);
-        const board=store.listBoardIndex(scope);
-        const reviewed=new Set(results.map(r=>'material' in r && r.material?.itemId));
+        const board=store.listBoardIndex(scope).filter(row => results.some(r => typeof row.itemId==='string' && 'material' in r && r.material?.itemId===row.itemId));
         let space=1024;
         if (board.length) prompt += ' | 看板材料=' + JSON.stringify(board.map(({itemId,revision})=>{
-          const content=typeof itemId==='string' && reviewed.has(itemId) && space>0 ? store.getBoardItem(scope,itemId)?.content : undefined;
+          const content=typeof itemId==='string' && space>0 ? store.getBoardItem(scope,itemId)?.content : undefined;
           if (content && (space-=JSON.stringify(content).length)>=0) return {itemId,revision,content};
           return {itemId,revision};
         })) + '。直接用这里的 revision 改稿，结果中的 author 可直接复邀。';
@@ -542,9 +547,6 @@ export class WaveDriver {
       if (results.some(r => 'evidenceRef' in r)) {
         prompt += ' | 长报告按需用 agora_context({evidenceRef}) 读取。';
       }
-    }
-    if (adoptedSummary) {
-      prompt += ` | adopted: ${adoptedSummary}`;
     }
     if (this.context.host.store.getSetting('root')) {
       if (delivery === 'fixed')
@@ -586,10 +588,10 @@ export class WaveDriver {
       });
     }
 
-    // B. Unresolved internal dependencies addressed to a PM without externalRequestId yet -> wake PM1
+    // B. Unanswered requests go directly to their handler
     for (const dep of this.context.host.store.listDependencies()) {
       if (!waveTaskIds.has(dep.requesterTaskId)) continue;
-      if (dep.stage !== 'requested' || dep.externalRequestId || dep.targetTaskId) {
+      if (dep.stage !== 'requested' || dep.targetTaskId) {
         continue;
       }
       const wg = this.context.host.store.getWaitGroup(dep.waitGroupId);
@@ -605,45 +607,8 @@ export class WaveDriver {
         agentId: dep.handlerAgentId,
         fingerprint: `intdep:${dep.requestId}`,
         scope: intScope,
-        prompt: `[COORD:INTERNAL_DEP] requestId=${dep.requestId} taskId=${dep.requesterTaskId} contractId=${dep.contractId ?? ''} constraint=${dep.versionConstraint ?? ''} summary=${dep.summary ?? ''}`,
+        prompt: `[COORD:INTERNAL_DEP] requestId=${dep.requestId} taskId=${dep.requesterTaskId} summary=${dep.summary ?? ''}`,
       });
-    }
-
-    // C. External dependencies -> wake PM2 on requested/rejected, wake PM1 on offered (strictly council scope!)
-    const succeededByProject = new Map<string, string>();
-    for (const t of waveTasks) {
-      if (t.status === 'succeeded') {
-        const prev = succeededByProject.get(t.projectId) ?? '';
-        succeededByProject.set(t.projectId, prev ? `${prev},${t.taskId}` : t.taskId);
-      }
-    }
-    const existingTasksByProject = new Map<string, number>();
-    for (const t of waveTasks) {
-      existingTasksByProject.set(t.projectId, (existingTasksByProject.get(t.projectId) ?? 0) + 1);
-    }
-
-    for (const ext of this.context.host.store.listExternalDependencies()) {
-      if (ext.internalRequestId) {
-        const intDep = this.context.host.store.getDependency(ext.internalRequestId);
-        if (intDep && !waveTaskIds.has(intDep.requesterTaskId)) continue;
-      }
-      if (ext.stage === 'requested' || ext.stage === 'rejected') {
-        const doneHash = succeededByProject.get(ext.toProjectId) ?? '';
-        const countInProj = existingTasksByProject.get(ext.toProjectId) ?? 0;
-        jobs.push({
-          agentId: ext.toPmId,
-          fingerprint: `ext-provide:${ext.externalRequestId}:stage=${ext.stage}:rej=${ext.rejectedRevisions.join(',')}:done=${doneHash}:cnt=${countInProj}`,
-          scope: 'council',
-          prompt: `[COORD:EXTERNAL_DEP_INBOUND] externalRequestId=${ext.externalRequestId} contractId=${ext.contractId} constraint=${ext.versionConstraint ?? ''} stage=${ext.stage} rejected=${ext.rejectedRevisions.join(',')} doneTasks=${doneHash} waveId=${waveId}`,
-        });
-      } else if (ext.stage === 'offered') {
-        jobs.push({
-          agentId: ext.fromPmId,
-          fingerprint: `ext-offer:${ext.externalRequestId}:rev=${ext.offeredRevision ?? ''}`,
-          scope: 'council',
-          prompt: `[COORD:EXTERNAL_OFFER] externalRequestId=${ext.externalRequestId} internalRequestId=${ext.internalRequestId ?? ''} contractId=${ext.contractId} offeredRevision=${ext.offeredRevision ?? ''} constraint=${ext.versionConstraint ?? ''}`,
-        });
-      }
     }
 
     // D. Undelivered answered coordination user_inputs for this wave -> wake the asking coordinator!
@@ -662,52 +627,6 @@ export class WaveDriver {
         fingerprint: `coord-answer:${ui.inputId}`,
         scope: answerScope,
         prompt: `[COORD:HUMAN_ANSWER] inputId=${ui.inputId} waveId=${waveId}`,
-      });
-    }
-
-    // E. Queued `pm-dm:<pair>` directed inbox deliveries -> wake recipient PM in an isolated `pm-dm:<pair>` scope
-    // STRICTLY when the pm-dm belongs to this Wave (matching originWaveId, or at least one peer project participates in this Wave)!
-    const waveProjectIds = new Set(waveTasks.map((t) => t.projectId));
-    for (const ext of this.context.host.store.listExternalDependencies()) {
-      if (ext.internalRequestId) {
-        const intDep = this.context.host.store.getDependency(ext.internalRequestId);
-        if (intDep && waveTaskIds.has(intDep.requesterTaskId)) {
-          waveProjectIds.add(ext.fromProjectId);
-          waveProjectIds.add(ext.toProjectId);
-        }
-      }
-    }
-    const pmDmGroups = new Map<string, { agentId: string; scope: string; messageIds: string[] }>();
-    for (const del of this.context.host.store.listInboxDeliveries({ status: 'queued' })) {
-      const pair = parsePmDmProjects(del.scope);
-      if (!pair || pair[0] === pair[1] || formatPmDmScope(pair[0], pair[1]) !== del.scope) continue;
-      const channelMsg = this.context.host.store.getChannelMessage(del.messageId);
-      const rawOrigin = channelMsg?.metadata?.originWaveId;
-      const originWaveId = typeof rawOrigin === 'string' && rawOrigin.trim() ? rawOrigin.trim() : null;
-      if (originWaveId) {
-        if (originWaveId !== waveId) continue;
-      } else if (!waveProjectIds.has(pair[0]) && !waveProjectIds.has(pair[1])) {
-        continue;
-      }
-      const recipient = this.context.host.store.getPrincipal(del.recipientAgentId);
-      if (!recipient || !recipient.active || recipient.role !== 'pm' || !recipient.projectId) continue;
-      if (del.generation !== recipient.generation) continue;
-      if (pair[0] !== recipient.projectId && pair[1] !== recipient.projectId) continue;
-      const projA = this.context.host.store.getProject(pair[0]);
-      const projB = this.context.host.store.getProject(pair[1]);
-      if (!projA || !projB || projA.status === 'archived' || projB.status === 'archived') continue;
-      if (this.context.isProjectPausedOrArchived(recipient.projectId)) continue;
-      const key = `${recipient.agentId}\0${del.scope}`;
-      const group = pmDmGroups.get(key) ?? { agentId: recipient.agentId, scope: del.scope, messageIds: [] };
-      group.messageIds.push(del.messageId);
-      pmDmGroups.set(key, group);
-    }
-    for (const group of pmDmGroups.values()) {
-      jobs.push({
-        agentId: group.agentId,
-        fingerprint: `pm-dm:${group.agentId}:${group.scope}:${group.messageIds.join(',')}`,
-        scope: group.scope,
-        prompt: `[COORD:PM_DM] scope=${group.scope} recipient=${group.agentId} messageIds=${group.messageIds.join(',')} waveId=${waveId}`,
       });
     }
 

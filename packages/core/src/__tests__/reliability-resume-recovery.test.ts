@@ -52,7 +52,7 @@ describe('resume recovery', () => {
         expect(openCalls).toBeGreaterThanOrEqual(2);
         expect(startTurnPrompts.some((p) => p.includes('R4_CHILD_EVIDENCE'))).toBe(true);
         expect(env.orch.store.getTask(parent.taskId)?.status).toBe('awaiting_review');
-        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).worker.active).toBe(0);
+        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
 
         // Permanent pre-dispatch failure (IsolationRequirementError) -> task=failed AND resumeIntent cancelled (never orphaned queued!)
         const parentPerm = env.orch.store.createTask({
@@ -108,7 +108,7 @@ describe('resume recovery', () => {
           }),
         ).rejects.toThrow('prompt builder exploded');
         expect(injectedNullHits).toBe(1);
-        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).worker.active).toBe(0);
+        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
         expect(env.orch.store.getTask(t1.taskId)?.status).toBe('ready');
 
         // (2b) Normal turn completes cleanly, THEN activeIntervalStartedAt=null throws in onWorkerBranchEnded ->
@@ -120,7 +120,7 @@ describe('resume recovery', () => {
         expect(done.attempt.status).toBe('succeeded');
         expect(done.executionIntent.status).toBe('completed');
         expect(env.orch.store.getTask(t2.taskId)?.status).toBe('awaiting_review');
-        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).worker.active).toBe(0);
+        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
         expect(env.orch.lockManager.inspect(join(env.dir, 'p1'))).toBeNull();
       }
     });
@@ -183,9 +183,9 @@ describe('resume recovery', () => {
           }
           return origUpdateWave(id, patch);
         };
-        env.orch.scheduler.reserveResidentSlot = async (sid, role) => {
+        env.orch.scheduler.reserveResidentSlot = async (sid) => {
           env.clock.advance(1);
-          return origReserve(sid, role);
+          return origReserve(sid);
         };
         const origCreateEi = env.orch.store.createExecutionIntent.bind(env.orch.store);
         let injectedClaimRollback = false;
@@ -722,8 +722,8 @@ describe('resume recovery', () => {
       let adoptedDuringReserve = false;
       let attemptsAtReserveTime = -1;
       const origReserve = env.orch.scheduler.reserveResidentSlot.bind(env.orch.scheduler);
-      env.orch.scheduler.reserveResidentSlot = async (hostSessionId, role) => {
-        const unpin = await origReserve(hostSessionId, role);
+      env.orch.scheduler.reserveResidentSlot = async (hostSessionId) => {
+        const unpin = await origReserve(hostSessionId);
         if (!adoptedDuringReserve && hostSessionId.endsWith(':p1/w1')) {
           adoptedDuringReserve = true;
           attemptsAtReserveTime = env.orch.store.listAttempts(downReady.taskId).length;
@@ -825,7 +825,7 @@ describe('resume recovery', () => {
       const summary = await env.orch.runWave(wave.waveId, { maxTicks: 8 });
       expect(workerPrompts).toHaveLength(2);
       expect(workerPrompts[0]).toContain('MIDTURN_EV_1');
-      expect(workerPrompts[1]).toContain('MIDTURN_EV_1');
+      expect(workerPrompts[1]).not.toContain('MIDTURN_EV_1');
       expect(workerPrompts[1]).toContain('MIDTURN_EV_2');
       expect(env.orch.store.listResumeIntents('queued').filter((r) => r.taskId === parent.taskId)).toHaveLength(0);
       expect(env.orch.store.getTask(parent.taskId)?.status).toBe('succeeded');

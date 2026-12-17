@@ -62,13 +62,13 @@ export function collectDelivery(store: WorkspaceStateStore, task: StoredTask, ex
     store.setSetting('artifact.submitter:' + candidate.artifactId, task.assignee);
   }
 
-  if (tree && mode === 'auto' && candidate.verdict === 'pending' && candidate.kind !== 'contract')
+  if (tree && mode === 'auto' && candidate.verdict === 'pending')
     return parallel.deliver(task, tree, candidate);
-  if (task.acceptor === task.assignee && (candidate.checksPassed === false || candidate.kind === 'contract')) {
+  if (task.acceptor === task.assignee && (candidate.checksPassed === false)) {
     return 'failed';
   }
   if (candidate.verdict !== 'pending' || candidate.checksPassed === false ||
-      candidate.kind === 'contract' || all.some(a => a.verdict === 'rejected')) return;
+      all.some(a => a.verdict === 'rejected')) return;
   store.markArtifactDelivered(candidate.artifactId);
   store.updateTask(task.taskId, { status: 'succeeded' });
   return 'delivered';

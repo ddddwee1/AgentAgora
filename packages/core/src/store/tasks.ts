@@ -1,9 +1,8 @@
 import { required, fields } from '../support.js';
-import type { TaskContractAdoption, TaskStatus } from '@agora/protocol';
+import type { TaskStatus } from '@agora/protocol';
 import { EntityNotFoundError } from '../errors.js';
 import type { StoredTask, StoredWave } from './records.js';
 import { randomUUID } from 'node:crypto';
-import type { WorkspaceStateStore } from './state-store.js';
 import { SqlStore, type Input, type Patch } from './sql-store.js';
 
 export abstract class TasksStore extends SqlStore {
@@ -99,27 +98,6 @@ export abstract class TasksStore extends SqlStore {
       });
     }
     return this.getTask(taskId)!;
-  }
-
-  upsertTaskContractAdoption(params: Input<TaskContractAdoption,
-    'taskId' | 'contractId',
-    'offeredRevision' | 'adoptedContractRevision'>): TaskContractAdoption {
-    const now = this.clock.now();
-    const { taskId, contractId } = params;
-    const current = this.getTaskContractAdoption(taskId, contractId);
-    const { offeredRevision = current?.offeredRevision ?? null,
-      adoptedContractRevision = current?.adoptedContractRevision ?? null } = params;
-    this.insert('task_contract_adoptions', { taskId, contractId, offeredRevision, adoptedContractRevision, updatedAt: now },
-      ['offeredRevision', 'adoptedContractRevision', 'updatedAt']);
-    return this.getTaskContractAdoption(taskId, contractId)!;
-  }
-
-  getTaskContractAdoption(taskId: string, contractId: string): TaskContractAdoption | null {
-    return this.one('task_contract_adoptions', { taskId, contractId });
-  }
-
-  listTaskContractAdoptions(taskId: string): TaskContractAdoption[] {
-    return this.select('task_contract_adoptions', { taskId }, '');
   }
 
   updateTaskTargetDir(taskId: string, targetDir: string | null): StoredTask {

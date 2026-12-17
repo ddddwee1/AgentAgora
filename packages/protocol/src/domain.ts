@@ -1,4 +1,4 @@
-import { timestamps, nonempty, properties } from './shape.js';
+import { timestamps, nonempty } from './shape.js';
 import { z } from 'zod';
 import {
   ApprovalDecisionSchema,
@@ -48,14 +48,6 @@ export const TaskStatusSchema = z.enum([
 ]);
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;
 
-export const TaskContractAdoptionSchema = z.object({
-  ...nonempty('taskId', 'contractId'),
-  offeredRevision: z.number().int().positive().nullable(),
-  adoptedContractRevision: z.number().int().positive().nullable(),
-  updatedAt: z.number().int().nonnegative(),
-});
-export type TaskContractAdoption = z.infer<typeof TaskContractAdoptionSchema>;
-
 export const WorkProgressSchema = z.object({
   turns: z.number(), elapsedMs: z.number(),
   engines: z.record(z.string(), z.object({
@@ -99,7 +91,7 @@ export const DependencyRequestSchema = z.object({
   commandId: z.string().min(1).optional(),
   items: z.array(z.object({
     handlerAgentId: z.string().min(1), targetTaskId: z.string().min(1).optional(),
-    contractId: z.string().min(1).optional(), versionConstraint: z.string().optional(), summary: z.string().optional(),
+    summary: z.string().optional(),
   }).strict()).min(1),
   quorum: WaitGroupQuorumSchema.optional(),
   deadlineMs: z.number().int().nonnegative().optional(),
@@ -127,16 +119,11 @@ export const WaitGroupSchema = z.object({
 });
 export type WaitGroup = z.infer<typeof WaitGroupSchema>;
 
-export const DependencyStageSchema = z.enum(['requested', 'offered', 'adopted', 'rejected', 'timed_out', 'cancelled']);
+export const DependencyStageSchema = z.enum(['requested', 'adopted', 'rejected', 'timed_out', 'cancelled']);
 export type DependencyStage = z.infer<typeof DependencyStageSchema>;
 
 export const DependencySchema = z.object({
   ...nonempty('requestId', 'waitGroupId', 'workspaceId', 'requesterTaskId', 'requesterAgentId', 'handlerAgentId'),
-  externalRequestId: z.string().min(1).nullable().optional(),
-  contractId: z.string().min(1).nullable().optional(),
-  versionConstraint: z.string().nullable().optional(),
-  offeredRevision: z.number().int().positive().nullable().optional(),
-  adoptedContractRevision: z.number().int().positive().nullable().optional(),
   stage: DependencyStageSchema,
   deadlineAt: z.number().int().nonnegative().nullable(),
   ...timestamps,
@@ -176,7 +163,7 @@ export type TurnRecord = z.infer<typeof TurnRecordSchema>;
 
 export const ArtifactSchema = z.object({
   ...nonempty('artifactId', 'workspaceId', 'taskId', 'attemptId'),
-  kind: z.enum(['git_commit', 'diff', 'file_snapshot', 'contract', 'report']),
+  kind: z.enum(['git_commit', 'diff', 'file_snapshot', 'report']),
   versionRef: z.string().min(1),
   evidence: z.string().max(8000).optional(),
   checksPassed: z.boolean().nullable(),
@@ -231,21 +218,6 @@ export const ApprovalRecordSchema = z.object({
 });
 export type ApprovalRecord = z.infer<typeof ApprovalRecordSchema>;
 
-export const ExternalDependencyRecordSchema = z.object({
-  ...nonempty('externalRequestId', 'workspaceId'),
-  internalRequestId: z.string().min(1).nullable().optional(),
-  ...nonempty('fromProjectId', 'toProjectId', 'fromPmId', 'toPmId', 'contractId'),
-  versionConstraint: z.string().nullable().optional(),
-  summary: z.string(),
-  offeredRevision: z.number().int().positive().nullable().optional(),
-  offeredPayload: z.string().nullable().optional(),
-  rejectedRevisions: z.array(z.number().int().positive()).default([]),
-  stage: DependencyStageSchema,
-  deadlineAt: z.number().int().nonnegative().nullable(),
-  ...timestamps,
-});
-export type ExternalDependencyRecord = z.infer<typeof ExternalDependencyRecordSchema>;
-
 export const UserInputRecordSchema = z.object({
   ...nonempty('inputId', 'workspaceId'),
   waveId: z.string().min(1).nullable().optional(),
@@ -273,15 +245,6 @@ export const ChannelMessageSchema = z.object({
   createdAt: z.number().int().nonnegative(),
 });
 export type ChannelMessage = z.infer<typeof ChannelMessageSchema>;
-
-export const ContractRecordSchema = z.object({
-  ...nonempty('contractId', 'workspaceId'),
-  revision: z.number().int().positive(),
-  ...nonempty('publisherProjectId', 'publishedByAgentId', 'schemaPayload'),
-  changelog: z.string().default(''),
-  createdAt: z.number().int().nonnegative(),
-});
-export type ContractRecord = z.infer<typeof ContractRecordSchema>;
 
 export const ProjectStatusSchema = z.enum(['active', 'paused', 'draining', 'archived']);
 export type ProjectStatus = z.infer<typeof ProjectStatusSchema>;

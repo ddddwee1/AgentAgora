@@ -134,7 +134,7 @@ export class ParallelWorktrees {
       for (const task of tasks) this.isolate(task, ownerTaskId);
       return;
     }
-    if (requested !== undefined || tasks.length < 2 || this.org.config.runtime.concurrency.worker < 2) return;
+    if (requested !== undefined || tasks.length < 2 || this.org.config.runtime.concurrency.execution < 2) return;
     const groups = new Map<string, StoredTask[]>();
     for (const task of tasks) {
       const root = this.store.getProject(task.projectId)?.rootDir;
@@ -613,7 +613,7 @@ export class ParallelWorktrees {
       }
       ready.push(task);
     }
-    const batch = this.org.config.runtime.concurrency.worker;
+    const batch = this.org.config.runtime.concurrency.execution;
     for (let i = 0; i < ready.length; i += batch) {
       await Promise.all(ready.slice(i, i + batch).map(async task => {
         const data = this.state(task.taskId)!;

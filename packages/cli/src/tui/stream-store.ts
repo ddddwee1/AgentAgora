@@ -385,9 +385,9 @@ export class TuiStreamStore {
           this.runningAgents.delete(agentId);
           this.appendLines(agentId, `── ${String(p.terminalType ?? 'turn.terminal')} ──`);
           const node = this.orgNodes.find((n) => n.agentId === agentId);
-          const heldForReconciliation = p.pool === 'worker' && p.outcomeUnknown === true;
+          const heldForReconciliation = p.pool === 'execution' && p.outcomeUnknown === true;
           if (node && !p.scheduler && !heldForReconciliation) {
-            const roleKey = p.pool === 'worker' ? 'worker' : node.role;
+            const roleKey = p.pool === 'execution' ? 'execution' : 'interaction';
             const pool = this.scheduler[roleKey];
             this.scheduler = { ...this.scheduler, [roleKey]: { ...pool, active: Math.max(0, pool.active - 1) } };
           }

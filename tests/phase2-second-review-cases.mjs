@@ -171,7 +171,7 @@ test('27 有绑定会话时，旧连接尚在关闭期间也不能允许新写�
 test('28 结果未知期间，Worker 上限 1 必须计入待核对占用', async t => {
   let secondRuns = 0;
   const a = sandbox(t).app({
-    runtime: { concurrency: { chief: 1, pm: 1, worker: 1 } },
+    runtime: { concurrency: { interaction: 2, execution: 1 } },
     onTurn: async ctx => {
       if (ctx.hostSessionId === 'ws:w') emitUnknown(ctx);
       else secondRuns++;
@@ -234,13 +234,13 @@ test('30 仅使用任务提示和 MCP 工具完成提交，无需直接读库补
   assert.deepEqual([r.code, r.task, r.status], [0, 'succeeded', 'succeeded'], JSON.stringify(r));
 });
 
-test('32 驻留满时的排队不得产生失败 Attempt 或消耗轮次预算', async t => {
+test('32 唯一驻留名额被活动成员占用时，排队不创建失败 Attempt 或消耗轮次', async t => {
   const env = sandbox(t);
   const start = Promise.withResolvers(), finish = Promise.withResolvers();
   let modelTurns = 0;
   const a = env.app({
     runtime: {
-      maxResidentProcesses: 2, concurrency: { chief: 1, pm: 1, worker: 2 },
+      maxResidentProcesses: 1, concurrency: { interaction: 2, execution: 2 },
     },
     onTurn: async ctx => {
       modelTurns++;
@@ -448,7 +448,7 @@ test('39 无等待组的任务在暂停期间发生不可重试的失败，恢�
   const { attempt } = await p;
   assert.equal(attempt.status, 'failed');
   a.wg.unpauseTask(user, 'resume', 't');
-  assert.equal(a.orch.scheduler.getStatusSnapshot(a.store).worker.active, 0);
+  assert.equal(a.orch.scheduler.getStatusSnapshot(a.store).execution.active, 0);
   assert.equal(a.store.getTask('t').status, 'failed');
 });
 
@@ -502,7 +502,7 @@ test('41 Worker 交付后尚未收尾，其他终端的 status 和 run 不能提
     const probe = await Promise.race([other, delay(350, null, { ref: false })]);
     early = {
       concurrentExit: probe?.code ?? null,
-      active: a.orch.scheduler.getStatusSnapshot(a.store).worker.active,
+      active: a.orch.scheduler.getStatusSnapshot(a.store).execution.active,
       status: status.result.status, exit: status.result.exitCode,
     };
   } finally {
@@ -520,7 +520,7 @@ test('42 Daemon 全局驻留上限较大时，工作区本地上限仍然有效'
   const start = Promise.withResolvers(), finish = Promise.withResolvers();
   const main = env.app({ ws: 'main', runtime: { maxResidentProcesses: 6 } });
   const limited = env.app({
-    runtime: { maxResidentProcesses: 2, concurrency: { chief: 1, pm: 1, worker: 2 } },
+    runtime: { maxResidentProcesses: 2, concurrency: { interaction: 2, execution: 2 } },
     onTurn: async ctx => {
       if (ctx.hostSessionId === 'ws:pm') return;
       start.resolve();
@@ -567,60 +567,3 @@ for (const [id, cursor] of [['43', true], ['44', false]]) {
 }
 
 // 两个版本均满足最初的内部最低要求。PM1 派生了更严格的外部请求，并明确拒绝 v1。
-function externalFixture(t) {
-  const a = sandbox(t).app();
-  const pm2 = { ...a.pm, agentId: 'pm2', projectId: 'p2', allowedScopes: ['project:p2', 'council'] };
-  a.orch.registerAgent(pm2, { engineKind: 'scripted-mock' });
-  a.task('t', 'w', { status: 'running' });
-  const contractId = 'schema';
-  const g = a.wg.requestInternalDependencies(a.w, 'ask', {
-    taskId: 't', originTurnId: 'origin', quorum: { mode: 'count', threshold: 1 },
-    items: [{ handlerAgentId: 'pm', versionConstraint: '>=1', contractId }],
-  });
-  a.wg.markOriginTurnEnded('origin');
-  const internalRequestId = g.dependencies[0].requestId;
-  const { externalDependency } = a.wg.createExternalDependencyRequest(a.pm, 'derive', {
-    internalRequestId, toProjectId: 'p2', toPmId: 'pm2', contractId,
-    summary: 'Need schema revision 2', versionConstraint: '>=2',
-  });
-  const { externalRequestId } = externalDependency;
-  for (const v of [1, 2]) {
-    const contract = a.store.publishContract({
-      contractId, publisherProjectId: 'p2', publishedByAgentId: 'pm2', schemaPayload: JSON.stringify({ v }),
-    });
-    a.wg.offerExternalDependency(pm2, 'offer-' + v, {
-      externalRequestId, contractId, offeredRevision: contract.revision,
-    });
-    if (v === 1) a.wg.rejectExternalOffer(a.pm, 'reject', { externalRequestId, reason: 'Need revision 2' });
-  }
-  assert.equal(a.store.getExternalDependency(externalRequestId).offeredRevision, 2);
-  assert.equal(a.store.listResumeIntents().length, 0);
-  return {
-    store: a.store, externalRequestId,
-    repeat: () => a.wg.offerExternalDependency(pm2, 'late-v1', {
-      externalRequestId, contractId, offeredRevision: 1,
-    }),
-    accept: v => a.wg.adoptExternalDependency(a.pm, 'adopt-' + v, {
-      externalRequestId, internalRequestId, contractId, adoptedRevision: v,
-    }),
-  };
-}
-
-
-for (const [id, before] of [['45', false], ['46', true]]) {
-  test(id + (before ? ' 采用 v2 前' : ' 采用 v2 后') + '，PM2 重送已被拒绝的 v1 不得覆盖 v2', t => {
-    const { store, accept, repeat, externalRequestId } = externalFixture(t);
-    if (!before) accept(2);
-    try { repeat(); }
-    catch (err) { assert.equal(err.statusCode, 409); }
-    const offered = store.getExternalDependency(externalRequestId).offeredRevision;
-    let error;
-    if (before) {
-      try { accept(2); }
-      catch (err) { error = err.code; }
-    }
-    const adopted = store.getTaskContractAdoption('t', 'schema')?.adoptedContractRevision;
-    const queued = store.listResumeIntents('queued').length;
-    assert.deepEqual({ offered, adopted, queued, error }, { offered: 2, adopted: 2, queued: 1, error: undefined });
-  });
-}

@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
-import { AgoraOrchestrator, ManualClock, PolicyForbiddenError, type StoredTask } from '@agora/core';
+import { AgoraOrchestrator, ManualClock, PolicyForbiddenError } from '@agora/core';
 import { AgoraDaemonServer } from '@agora/daemon';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
 import { parseAgoraConfig, type AgentPrincipal } from '@agora/protocol';
@@ -21,7 +21,7 @@ async function setup() {
   const sessions = vi.spyOn(adapter, 'openSession');
   const orch = new AgoraOrchestrator({
     workspaceId: 'a', dbPath: join(dir, 'state.sqlite'), clock, providers: { [engineKind]: adapter },
-    config: parseAgoraConfig({ runtime: { concurrency: { worker: 1 } } }),
+    config: parseAgoraConfig({ runtime: { concurrency: { execution: 1 } } }),
   });
   const daemon = new AgoraDaemonServer({ socketPath });
   onTestFinished(async () => {
@@ -72,7 +72,7 @@ describe('PM execution and explicit Worker requests', () => {
     a.onTurn.mockImplementation(async ctx => {
       if (ctx.hostSessionId === 'a:p/pm') {
         expect(ctx.prompt).toContain('currentWorkers=[]');
-        expect(a.stats()).toMatchObject({ pm: { active: 0 }, worker: { active: 1 } });
+        expect(a.stats()).toMatchObject({ interaction: { active: 0 }, execution: { active: 1 } });
         expect(a.orch.waveTracker.getActiveBranchCount('w')).toBe(1);
         const open = a.sessions.mock.calls[0]![0];
         expect(open.principal.role).toBe('pm');
@@ -100,7 +100,7 @@ describe('PM execution and explicit Worker requests', () => {
     expect(a.workers()).toHaveLength(0);
     expect(a.store.getWave('w')).toMatchObject({ status: 'succeeded', totalTurnsUsed: 1, activeDurationMs: 37 });
     expect(a.store.listDirectoryLocks()).toEqual([]);
-    expect(a.stats().worker.active).toBe(0);
+    expect(a.stats().execution.active).toBe(0);
   });
 
   it('honours explicit creation on simple tasks before dispatch and on retries without replacing members', async () => {
@@ -185,7 +185,7 @@ describe('PM execution and explicit Worker requests', () => {
       await expect(a.orch.dispatchTaskAttempt(other.taskId, { prompt })).rejects.toMatchObject({ code: 'POOL_CAPACITY_EXHAUSTED' });
       await expect(a.orch.dispatchCoordinationTurn(a.pm.agentId, { prompt })).rejects.toMatchObject({ code: 'SESSION_BUSY' });
       await a.orch.dispatchCoordinationTurn(otherPm.agentId, { prompt });
-      expect(a.orch.scheduler.canAcquireSlot('pm')).toBe(true);
+      expect(a.orch.scheduler.canAcquireSlot('interaction')).toBe(true);
     });
     await a.orch.dispatchCoordinationTurn(a.pm.agentId, { prompt });
     const result = await a.orch.dispatchTaskAttempt(task.taskId, { prompt: 'execute' });
@@ -195,8 +195,8 @@ describe('PM execution and explicit Worker requests', () => {
     expect(opens.map(s => s.permissionMode)).toEqual(['plan', 'yolo', 'plan']);
     expect(opens.map(s => s.principal.fileScope.writableRoots)).toEqual([[], [a.rootDir], []]);
     expect(a.store.listExecutionIntents()).toHaveLength(1);
-    expect(a.stats()).toMatchObject({ pm: { active: 0 }, worker: { active: 0 } });
-    expect(a.tui.getViewState().scheduler.worker).toEqual(a.stats().worker);
+    expect(a.stats()).toMatchObject({ interaction: { active: 0 }, execution: { active: 0 } });
+    expect(a.tui.getViewState().scheduler.execution).toEqual(a.stats().execution);
   });
 
   it('reserves execution capacity until an unconfirmed PM stop is reconciled', async () => {
@@ -210,7 +210,7 @@ describe('PM execution and explicit Worker requests', () => {
     expect(a.orch.scheduler.getReconcilingSlotCount()).toBe(1);
     expect(a.orch.lockManager.inspect(a.rootDir)?.status).toBe('reconciliation_protected');
     expect(a.orch.waveTracker.getActiveBranchCount('w')).toBe(0);
-    expect(a.stats()).toMatchObject({ pm: { active: 0 }, worker: { active: 1 } });
-    expect(a.tui.getViewState().scheduler.worker).toEqual(a.stats().worker);
+    expect(a.stats()).toMatchObject({ interaction: { active: 0 }, execution: { active: 1 } });
+    expect(a.tui.getViewState().scheduler.execution).toEqual(a.stats().execution);
   });
 });

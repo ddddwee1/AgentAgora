@@ -1,7 +1,5 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
 import { supportsNativeSandbox } from '@agora/adapters';
 import { AgoraDaemonClient } from '@agora/daemon';
 

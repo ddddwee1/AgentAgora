@@ -46,10 +46,6 @@ export const schema = {
     paused_at: optionalInt, revision: one, target_dir: optionalText, ...timestamps,
     read_only: zero, delivery: optionalText, helper_json: optionalText,
   }),
-  task_contract_adoptions: table('task_id, contract_id', {
-    workspace_id: text, task_id: text, contract_id: text, offered_revision: optionalInt,
-    adopted_contract_revision: optionalInt, updated_at: integer,
-  }),
   wait_groups: table('wait_group_id', {
     wait_group_id: text, workspace_id: text, task_id: text, task_revision: integer, origin_turn_id: text,
     origin_turn_ended: zero, quorum_mode: text, quorum_threshold: integer, deadline_at: optionalInt,
@@ -59,15 +55,8 @@ export const schema = {
   dependencies: table('request_id', {
     request_id: text, wait_group_id: text, workspace_id: text, requester_task_id: text,
     requester_agent_id: text, handler_agent_id: text, target_task_id: optionalText,
-    external_request_id: optionalText, contract_id: optionalText, version_constraint: optionalText,
-    offered_revision: optionalInt, adopted_contract_revision: optionalInt, summary: optionalText, stage: text,
+    summary: optionalText, stage: text,
     deadline_at: optionalInt, ...timestamps,
-  }),
-  external_dependencies: table('external_request_id', {
-    external_request_id: text, workspace_id: text, internal_request_id: optionalText, from_project_id: text,
-    to_project_id: text, from_pm_id: text, to_pm_id: text, contract_id: text, version_constraint: optionalText,
-    summary: text, offered_revision: optionalInt, offered_payload: optionalText,
-    rejected_revisions_json: emptyList, stage: text, deadline_at: optionalInt, ...timestamps,
   }),
   resume_intents: table('intent_id', {
     intent_id: text, workspace_id: text, task_id: text, wait_group_id: text, task_revision: integer,
@@ -114,16 +103,8 @@ export const schema = {
     answers_json: optionalText, answered_by: optionalText, consumed: zero, delivered_attempt_id: optionalText,
     expires_at: optionalInt, ...timestamps,
   }),
-  contract_owners: table('contract_id', {
-    workspace_id: text, contract_id: text, owner_project_id: optionalText, owner_epoch: optionalInt, transferred_at: integer, reorg_id: text,
-  }),
   org_reorgs: table('reorg_id', {
     workspace_id: text, reorg_id: text, phase: text, record_json: text, ...timestamps,
-  }),
-  contracts: table('contract_id, revision', {
-    workspace_id: text, contract_id: text, revision: integer, publisher_project_id: text,
-    published_by_agent_id: text, schema_payload: text, changelog: "TEXT NOT NULL DEFAULT ''",
-    created_at: integer,
   }),
   channel_messages: table('message_id', {
     message_id: text, workspace_id: text, scope_id: text, from_actor: text, to_actor: optionalText, body: text,

@@ -3,6 +3,8 @@ import type { AgentRole, ConcurrencyConfig, PoolStatusSnapshot } from '@agora/pr
 import { type Clock, SystemClock } from '../clock.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
 
+type Pool = keyof ConcurrencyConfig;
+
 export interface ResidentSessionEntry {
   readonly hostSessionId: string;
   readonly workspaceId?: string;
@@ -20,26 +22,25 @@ function inferWorkspaceId(hostSessionId: string, explicit?: string): string {
   return idx > 0 ? hostSessionId.slice(0, idx) : '';
 }
 
-/** Enforce independent role pools, worker reconciliation slots and both workspace and daemon resident limits. */
-export class ThreePoolScheduler {
+/** Enforce interaction and execution pools, reconciliation slots and both workspace and daemon resident limits. */
+export class TurnScheduler {
   readonly workspaceId?: string;
   private limits: ConcurrencyConfig;
   private maxResidentProcesses: number;
   private readonly clock: Clock;
-  private readonly activeByRole: Record<AgentRole, Set<string>> = {
-    chief: new Set(),
-    pm: new Set(),
-    worker: new Set(),
+  private readonly activeByPool: Record<Pool, Set<string>> = {
+    interaction: new Set(),
+    execution: new Set(),
   };
   /** Unknown/running reconciling Worker intents that continue holding Worker capacity until confirmed stopped. */
-  private readonly reconcilingWorkerSlots = new Set<string>();
+  private readonly reconcilingSlots = new Set<string>();
   private readonly residentSessions = new Map<string, ResidentSessionEntry>();
   private readonly closingSessions = new Map<string, Promise<void>>();
   private readonly pinnedResidentSessions = new Set<string>();
   private readonly pendingResidentReservations = new Map<string, string>(); // hostSessionId -> workspaceId
   private readonly quotaWaiting = new Set<string>();
   private readonly capacityListeners = new Set<() => void>();
-  private globalParent: ThreePoolScheduler | null = null;
+  private globalParent: TurnScheduler | null = null;
 
   constructor(params: {
     readonly workspaceId?: string;
@@ -53,8 +54,8 @@ export class ThreePoolScheduler {
     this.clock = params.clock ?? SystemClock;
   }
 
-  /** Attaches a Daemon-wide global scheduler so multiple workspaces share unified role concurrency and resident caps. */
-  attachGlobalScheduler(global: ThreePoolScheduler): void {
+  /** Attaches a Daemon-wide global scheduler so multiple workspaces share unified turn concurrency and resident caps. */
+  attachGlobalScheduler(global: TurnScheduler): void {
     if (global === this || this.globalParent === global) return;
     const move = <T>(source: Map<string, T>, target: Map<string, T>) => {
       for (const [id, value] of source) target.set(id, value);
@@ -65,12 +66,12 @@ export class ThreePoolScheduler {
     for (const id of this.pinnedResidentSessions) global.pinnedResidentSessions.add(id);
     this.pinnedResidentSessions.clear();
     move(this.pendingResidentReservations, global.pendingResidentReservations);
-    for (const id of this.reconcilingWorkerSlots) global.reconcilingWorkerSlots.add(id);
+    for (const id of this.reconcilingSlots) global.reconcilingSlots.add(id);
     for (const cb of this.capacityListeners) global.capacityListeners.add(cb);
     this.globalParent = global;
   }
 
-  getGlobalScheduler(): ThreePoolScheduler | null {
+  getGlobalScheduler(): TurnScheduler | null {
     return this.globalParent;
   }
 
@@ -91,12 +92,10 @@ export class ThreePoolScheduler {
     }
   }
 
-  /** Sets role concurrency caps deterministically (used by Daemon multi-workspace aggregation). */
+  /** Sets turn concurrency caps deterministically (used by Daemon multi-workspace aggregation). */
   setLimits(concurrency: ConcurrencyConfig): void {
     const grew =
-      concurrency.chief > this.limits.chief ||
-      concurrency.pm > this.limits.pm ||
-      concurrency.worker > this.limits.worker;
+      concurrency.interaction > this.limits.interaction || concurrency.execution > this.limits.execution;
     this.limits = { ...concurrency };
     if (grew) this.emitCapacityReleased();
   }
@@ -126,25 +125,25 @@ export class ThreePoolScheduler {
     for (const cb of listeners) cb();
   }
 
-  private getRoleUsage(role: AgentRole): number {
-    return this.activeByRole[role].size + (role === 'worker' ? this.reconcilingWorkerSlots.size : 0);
+  private getUsage(pool: Pool): number {
+    return this.activeByPool[pool].size + (pool === 'execution' ? this.reconcilingSlots.size : 0);
   }
 
-  /** True when at least one live turn (NOT merely reconciling reservation) currently holds a slot for `role`. */
-  hasActiveRoleExecution(role: AgentRole): boolean {
-    if (this.activeByRole[role].size > 0) return true;
-    return Boolean(this.globalParent?.hasActiveRoleExecution(role));
+  /** True when at least one live turn (NOT merely reconciling reservation) currently holds a slot for `pool`. */
+  hasActiveExecution(pool: Pool): boolean {
+    if (this.activeByPool[pool].size > 0) return true;
+    return Boolean(this.globalParent?.hasActiveExecution(pool));
   }
 
   /** Reserves Worker capacity for a `needs_reconciliation` intent whose old execution stop state is still unknown/running. */
   acquireReconcilingSlot(intentId: string): void {
-    this.reconcilingWorkerSlots.add(intentId);
+    this.reconcilingSlots.add(intentId);
     this.globalParent?.acquireReconcilingSlot(intentId);
   }
 
   /** Releases Worker reconciling capacity once stop is confirmed or reconciliation finishes. */
   releaseReconcilingSlot(intentId: string): void {
-    const had = this.reconcilingWorkerSlots.delete(intentId);
+    const had = this.reconcilingSlots.delete(intentId);
     this.globalParent?.releaseReconcilingSlot(intentId);
     if (had) {
       this.emitCapacityReleased();
@@ -152,44 +151,44 @@ export class ThreePoolScheduler {
   }
 
   getReconcilingSlotCount(): number {
-    return this.reconcilingWorkerSlots.size;
+    return this.reconcilingSlots.size;
   }
 
-  canAcquireSlot(role: AgentRole): boolean {
-    return this.getRoleUsage(role) < this.limits[role] && (!this.globalParent || this.globalParent.canAcquireSlot(role));
+  canAcquireSlot(pool: Pool): boolean {
+    return this.getUsage(pool) < this.limits[pool] && (!this.globalParent || this.globalParent.canAcquireSlot(pool));
   }
 
-  tryAcquireSlot(params: { readonly role: AgentRole; readonly leaseId: string }): boolean {
-    if (!this.canAcquireSlot(params.role) || (this.globalParent && !this.globalParent.tryAcquireSlot(params))) return false;
-    this.activeByRole[params.role].add(params.leaseId);
+  tryAcquireSlot(params: { readonly pool: Pool; readonly leaseId: string }): boolean {
+    if (!this.canAcquireSlot(params.pool) || (this.globalParent && !this.globalParent.tryAcquireSlot(params))) return false;
+    this.activeByPool[params.pool].add(params.leaseId);
     return true;
   }
 
-  releaseSlot(role: AgentRole, leaseId: string): void {
-    this.activeByRole[role].delete(leaseId);
-    this.globalParent?.releaseSlot(role, leaseId);
+  releaseSlot(pool: Pool, leaseId: string): void {
+    this.activeByPool[pool].delete(leaseId);
+    this.globalParent?.releaseSlot(pool, leaseId);
     this.emitCapacityReleased();
   }
 
   /** Check both resident caps without evicting a session. */
-  canReserveResidentSlot(hostSessionId: string, incomingRole: AgentRole): boolean {
+  canReserveResidentSlot(hostSessionId: string): boolean {
     const host = this.globalParent ?? this;
     if (host.residentSessions.has(hostSessionId) && !host.closingSessions.has(hostSessionId)) return true;
     if (host.pendingResidentReservations.has(hostSessionId)) return false;
 
     return this.capacities(hostSessionId).every(({ count, cap, workspace }) =>
-      count() < cap || !!host.findLruIdleWorker(workspace) || !!host.findLruEvictableCoordinator(incomingRole, workspace));
+      count() < cap || !!host.oldestIdle(workspace));
   }
 
   private capacities(hostSessionId: string) {
     const global = this.globalParent;
     const workspace = inferWorkspaceId(hostSessionId, this.workspaceId);
     const local = {
-      workspace, cap: this.maxResidentProcesses, limits: this.limits,
+      workspace, cap: this.maxResidentProcesses,
       count: () => (global ?? this).countResidentsForWorkspace(workspace),
     };
     return global ? [local, {
-      workspace: undefined, cap: global.maxResidentProcesses, limits: global.limits,
+      workspace: undefined, cap: global.maxResidentProcesses,
       count: () => global.residentSessions.size + global.pendingResidentReservations.size,
     }] : [local];
   }
@@ -205,7 +204,7 @@ export class ThreePoolScheduler {
   }
 
   /** Reserve before billing a turn. A closing resident still counts until its adapter confirms shutdown. */
-  async reserveResidentSlot(hostSessionId: string, incomingRole: AgentRole): Promise<() => void> {
+  async reserveResidentSlot(hostSessionId: string): Promise<() => void> {
     const host = this.globalParent ?? this;
     const pendingClose = host.closingSessions.get(hostSessionId);
     if (pendingClose) {
@@ -221,12 +220,9 @@ export class ThreePoolScheduler {
     }
 
     const scopes = this.capacities(hostSessionId);
-    for (const { cap, limits, workspace, count } of scopes) {
-      const headroom = incomingRole === 'worker' && cap > 1 ? host.countNeededManagementHeadroom(limits, workspace) : 0;
-      const limit = headroom ? Math.max(1, cap - headroom) : cap;
-      while (count() >= limit) {
-        const candidate = host.findLruIdleWorker(workspace)
-          ?? (count() >= cap ? host.findLruEvictableCoordinator(incomingRole, workspace) : null);
+    for (const { cap, workspace, count } of scopes) {
+      while (count() >= cap) {
+        const candidate = host.oldestIdle(workspace);
         if (!candidate) break;
         await host.evictSessionStrict(candidate);
       }
@@ -239,7 +235,7 @@ export class ThreePoolScheduler {
     return this.reservation(() => host.pendingResidentReservations.delete(hostSessionId));
   }
 
-  /** Evict excess idle workers without disturbing coordinators or active turns. */
+  /** Only evict idle sessions when the resident limit is exceeded. */
   async reclaimExcessIdleWorkers(): Promise<string[]> {
     const host = this.globalParent ?? this;
     const evicted: string[] = [];
@@ -248,7 +244,7 @@ export class ThreePoolScheduler {
       const overCap = () => id ? host.countResidentsForWorkspace(id) > this.maxResidentProcesses
         : host.residentSessions.size > host.maxResidentProcesses;
       while (overCap()) {
-        const candidate = host.findLruIdleWorker(id);
+        const candidate = host.oldestIdle(id);
         if (!candidate) break;
         try {
           await host.evictSessionStrict(candidate);
@@ -380,9 +376,8 @@ export class ThreePoolScheduler {
     const tasks = store.listTasks();
     const residentHost = this.globalParent ?? this;
     return {
-      chief: { active: this.getRoleUsage('chief'), limit: this.limits.chief },
-      pm: { active: this.getRoleUsage('pm'), limit: this.limits.pm },
-      worker: { active: this.getRoleUsage('worker'), limit: this.limits.worker },
+      interaction: {active:this.getUsage('interaction'), limit:this.limits.interaction},
+      execution: {active:this.getUsage('execution'), limit:this.limits.execution},
       residentProcesses: residentHost.residentSessions.size,
       maxResidentProcesses: this.getMaxResidentProcesses(),
       waitingDependency: tasks.filter((t) => t.status === 'waiting_dependency').length,
@@ -416,34 +411,11 @@ export class ThreePoolScheduler {
     return live.length + Array.from(this.pendingResidentReservations.values()).filter(ws => ws === workspaceId).length;
   }
 
-  private countNeededManagementHeadroom(limits: ConcurrencyConfig, workspaceId?: string): number {
-    let mgmtActive = 0;
-    for (const s of this.residentSessions.values()) {
-      if (workspaceId && inferWorkspaceId(s.hostSessionId, s.workspaceId) !== workspaceId) continue;
-      if (s.role === 'chief' || s.role === 'pm') mgmtActive++;
-    }
-    const desiredMgmt = Math.min(2, limits.chief + limits.pm);
-    return Math.max(0, desiredMgmt - mgmtActive);
-  }
-
-  private findLruIdleWorker(workspaceId?: string) {
-    return this.oldestIdle(true, workspaceId);
-  }
-
-  private findLruEvictableCoordinator(incomingRole: AgentRole, workspaceId?: string) {
-    // Preserve a warm coordinator when admitting a worker.
-    return this.oldestIdle(false, workspaceId, incomingRole === 'worker' ? 1 : 0);
-  }
-
-  private oldestIdle(worker: boolean, workspace?: string, reserve = 0) {
-    let count = 0;
+  private oldestIdle(workspace?: string) {
     let oldest: ResidentSessionEntry | null = null;
     for (const entry of this.residentSessions.values()) {
-      if ((entry.role === 'worker') !== worker) continue;
-      if (workspace && inferWorkspaceId(entry.hostSessionId, entry.workspaceId) !== workspace) continue;
-      count++;
-      if (this.idle(entry) && (!oldest || entry.lastUsedAt < oldest.lastUsedAt)) oldest = entry;
+      if (this.idle(entry, workspace) && (!oldest || entry.lastUsedAt < oldest.lastUsedAt)) oldest = entry;
     }
-    return count > reserve ? oldest : null;
+    return oldest;
   }
 }

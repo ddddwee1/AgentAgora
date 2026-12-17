@@ -26,13 +26,6 @@ import type { MemberModels } from './models.js';
 import type { ProjectChangedOptions, TopologyManager } from './topology-manager.js';
 import type { AgoraEvent } from '@agora/protocol';
 
-export interface PromoteWorkerOptions {
-  /** Explicitly pin the promoted member's current runtime model into `agora.config.yaml` (default: false, inherit declared config). */
-  readonly persistRuntimeModel?: boolean;
-  /** Alias for `persistRuntimeModel`. */
-  readonly pinRuntimeModel?: boolean;
-}
-
 interface TeamRuntime extends MemberRuntime {
   readonly workspaceId: string;
   readonly models: Pick<MemberModels, 'holds' | 'list' | 'assertConfigurable' | 'applyTemplate'>;
@@ -235,8 +228,6 @@ export class TeamConfiguration {
         const explicitDeclared = options?.declaredWorkers?.get(p.agentId);
         if (existingDeclared) {
           spec.workers![local] = existingDeclared;
-        } else if (options?.pinRuntimeModels?.has(p.agentId)) {
-          spec.workers![local] = parseTemplate(b.engineKind, b.model, b.effort, b.fallbacks);
         } else if (explicitDeclared) {
           spec.workers![local] = explicitDeclared;
         } else {
@@ -255,65 +246,6 @@ export class TeamConfiguration {
       store.onRollback(() => original === undefined ? unlinkSync(file) : replaceConfig(file, original));
       org.installTeam(next, false);
       store.setSetting('team.preview', undefined);
-    });
-  }
-
-  promote(caller: AgentPrincipal, agentId: string, options: PromoteWorkerOptions = {}) {
-    const { org } = this;
-    const { store, policyGate } = org;
-    if (policyGate.assertPrincipalActive(caller).role !== 'chief') throw new PolicyForbiddenError('只有 Chief 可以转正成员');
-    const pinRuntime = options.persistRuntimeModel === true || options.pinRuntimeModel === true;
-    return store.transaction(() => {
-      const member = store.getPrincipal(agentId);
-      if (!member?.active || member.tenure !== 'ephemeral' || !member.projectId) throw new Error('请选择活跃的临时成员');
-      const beforeBinding = store
-        .listAgentRuntimeBindings()
-        .find((row) => row.agentId === agentId)?.binding as AgentRuntimeBinding | undefined;
-      const promoted: AgentPrincipal = { ...member, tenure: 'persistent', ownerWaveId: null };
-      store.upsertPrincipal(promoted);
-      this.projectChanged(
-        member.projectId,
-        pinRuntime ? { pinRuntimeModels: new Set([agentId]) } : { inheritDeclaredFor: new Set([agentId]) },
-      );
-      if (!pinRuntime) {
-        // Default promote inherits declarative YAML config (clears ephemeral/runtime model overrides).
-        const declared = org.resolveMemberModel(promoted);
-        const nextBinding: AgentRuntimeBinding = {
-          ...(beforeBinding ?? {}),
-          ...declared,
-          modelInput: undefined,
-          userSelected: false,
-          runtimeOverride: false,
-        };
-        const changed =
-          !beforeBinding ||
-          beforeBinding.engineKind !== nextBinding.engineKind ||
-          beforeBinding.model !== nextBinding.model ||
-          beforeBinding.effort !== nextBinding.effort ||
-          !isDeepStrictEqual(beforeBinding.fallbacks, nextBinding.fallbacks);
-        if (changed) store.clearSessionCheckpoint(org.workspaceId + ':' + agentId);
-        org.registerAgent(promoted, nextBinding);
-        if (changed) {
-          store.appendEvent('model.changed', {
-            agentId,
-            from: beforeBinding ? `${beforeBinding.engineKind}/${beforeBinding.model ?? 'default'}` : 'none',
-            to: `${nextBinding.engineKind}/${nextBinding.model ?? 'default'}`,
-            effort: nextBinding.effort,
-            reason: 'promote_inherit',
-          });
-          store.onAfterCommit(() => org.closeStaleModelSession(agentId));
-        }
-      } else if (beforeBinding && beforeBinding.engineKind !== 'scripted-mock') {
-        // Explicit pinRuntimeModel/persistRuntimeModel: runtime value is now declared in YAML; keep effective binding clean.
-        org.registerAgent(promoted, {
-          ...beforeBinding,
-          modelInput: undefined,
-          userSelected: false,
-          runtimeOverride: false,
-        });
-      }
-      store.appendEvent('org.worker_promoted', { agentId, persistRuntimeModel: pinRuntime });
-      return store.getPrincipal(agentId);
     });
   }
 
@@ -347,10 +279,10 @@ export class TeamConfiguration {
     const members = org.models.list();
     const merge = (previous: ProjectWorkerConfig | undefined, change: AgentTemplateConfig) =>
       previous && 'adapter' in previous && previous.adapter === change.adapter ? { ...previous, ...change } : change;
-    const templates = new Map<string, AgentTemplateConfig>();
+    const templates = new Set<string>();
     const remember = (agent: string, template: AgentTemplateConfig) => {
       if (!org.hasProvider(template.adapter)) throw new Error('不可用的引擎 ' + template.adapter + ' · ' + agent);
-      templates.set(agent, template);
+      templates.add(agent);
       org.models.assertConfigurable(agent, template);
     };
     const state = createYamlIsolationState();
@@ -401,6 +333,7 @@ export class TeamConfiguration {
         seen.add(key);
         if (!('adapter' in template)) {
           workers[key] ??= {};
+          if (member?.tenure === 'ephemeral') templates.add(agentId);
           continue;
         }
         const merged = merge(workers[key], template);
@@ -445,7 +378,7 @@ export class TeamConfiguration {
     parseAgoraConfig(afterRaw === null || afterRaw === undefined ? {} : afterRaw);
     const removeMain = ids.length > 0 && (!ids.includes('main') || next.projects.main?.pm === null) && !existingProjectIds.has('main') && org.pristineMain();
     const result = {
-      file, preview, yaml: content, projects: ids, removed: [...removals], members: [...templates.keys()], replacedDefault: removeMain,
+      file, preview, yaml: content, projects: ids, removed: [...removals], members: [...templates], replacedDefault: removeMain,
     };
     const output = fingerprint(content)!;
     if (preview) {
@@ -499,7 +432,7 @@ export class TeamConfiguration {
             if (!priorWorker) org.topologyManager.createWorker(pm, 'setup:' + randomUUID(), { agentId, projectId: id });
           }
         }
-        for (const [agent, template] of templates) org.models.applyTemplate(agent, template);
+        for (const agent of templates) org.models.applyTemplate(agent);
         if (original !== content) {
           replaceConfig(file, content);
           store.onRollback(() => original === undefined ? unlinkSync(file) : replaceConfig(file, original));

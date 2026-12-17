@@ -1,7 +1,6 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { IsolationRequirementError } from '@agora/adapters';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
 import {
   formatUserActorKey,
@@ -14,7 +13,6 @@ import {
   AgoraCoreError,
   AgoraOrchestrator,
   AlreadyDecidedError,
-  formatPmDmScope,
   ManualClock,
   PolicyForbiddenError,
   StaleGenerationError,
@@ -211,7 +209,7 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
 
     const config = parseAgoraConfig({
       runtime: {
-        concurrency: { chief: 1, pm: 2, worker: 1 },
+        concurrency: { interaction: 3, execution: 1 },
       },
     });
     const orch = new AgoraOrchestrator({
@@ -259,12 +257,12 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     // ---- Case A: Origin turn confirms ended BEFORE human answers ----
     await orch.dispatchTaskAttempt(taskA.taskId, { prompt: 'CASE_A_END_FIRST' });
     expect(orch.store.getTask(taskA.taskId)?.status).toBe('awaiting_human');
-    expect(orch.scheduler.getStatusSnapshot(orch.store).worker.active).toBe(0);
+    expect(orch.scheduler.getStatusSnapshot(orch.store).execution.active).toBe(0);
     expect(orch.lockManager.inspect(projADir)).toBeNull();
 
     // Freed single Worker slot immediately lets taskOther run!
     await orch.dispatchTaskAttempt(taskOther.taskId, { prompt: 'OTHER_RUN' });
-    expect(orch.scheduler.getStatusSnapshot(orch.store).worker.active).toBe(0);
+    expect(orch.scheduler.getStatusSnapshot(orch.store).execution.active).toBe(0);
 
     // Now user answers Case A -> single consumption + task transitions to ready!
     const uiA = orch.store.listUserInputs({ taskId: taskA.taskId })[0]!;
@@ -317,7 +315,7 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     // MUST buffer only, NOT consume yet, NOT start a duplicate attempt!
     expect(earlyAns.action).toBe('buffered_until_origin_turn_ends');
     expect(earlyAns.record.consumed).toBe(false);
-    expect(orch.scheduler.getStatusSnapshot(orch.store).worker.active).toBe(1);
+    expect(orch.scheduler.getStatusSnapshot(orch.store).execution.active).toBe(1);
 
     // Now let origin turn confirm ended -> orchestrator releases slot & consumes buffered answer ONCE!
     gateEarlyAnswer.resolve();
@@ -325,7 +323,7 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     const uiBAfter = orch.store.getUserInput(uiB!.inputId)!;
     expect(uiBAfter.consumed).toBe(true);
     expect(orch.store.getTask(taskB.taskId)?.status).toBe('ready');
-    expect(orch.scheduler.getStatusSnapshot(orch.store).worker.active).toBe(0);
+    expect(orch.scheduler.getStatusSnapshot(orch.store).execution.active).toBe(0);
 
     await orch.dispatchTaskAttempt(taskB.taskId, { prompt: 'CASE_B_RESUME' });
     expect(resumeCountB).toBe(1);
@@ -700,27 +698,15 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     expect(() => gate.assertCanSendMessage(chief, 'project:p1', 'p2/w2')).toThrow(PolicyForbiddenError);
 
     // Channel ACLs
-    const dm12 = formatPmDmScope('p1', 'p2');
     expect(() => gate.assertCanReadChannel(w1, 'root')).toThrow(PolicyForbiddenError);
     expect(() => gate.assertCanReadChannel(w1, 'council')).toThrow(PolicyForbiddenError);
-    expect(() => gate.assertCanReadChannel(w1, dm12)).toThrow(PolicyForbiddenError);
     expect(() => gate.assertCanReadChannel(w1, 'project:p2')).toThrow(PolicyForbiddenError);
     expect(() => gate.assertCanSendMessage(w1, 'project:p1', 'p2/w2')).toThrow(PolicyForbiddenError);
     expect(() => gate.assertCanSendMessage(w1, 'project:p1', 'p1/pm')).not.toThrow();
 
-    // Chief cannot access project:p1 channel or default pm-dm, CAN read pm-dm ONLY with audit:true
     expect(() => gate.assertCanReadChannel(chief, 'project:p1')).toThrow(PolicyForbiddenError);
-    expect(() => gate.assertCanReadChannel(chief, dm12)).toThrow(PolicyForbiddenError);
-    expect(() => gate.assertCanReadChannel(chief, dm12, { audit: true })).not.toThrow();
-
-    // PM1 can access pm-dm:p1:p2, blocked from project:p2 and pm-dm:p2:p3
-    expect(() => gate.assertCanReadChannel(pm1, dm12)).not.toThrow();
     expect(() => gate.assertCanReadChannel(pm1, 'project:p2')).toThrow(PolicyForbiddenError);
-    expect(() => gate.assertCanReadChannel(pm1, formatPmDmScope('p2', 'p3'))).toThrow(PolicyForbiddenError);
 
-    // Board permissions
-    expect(() => gate.assertCanAccessBoard(w1, 'council', 'publish_contract')).toThrow(PolicyForbiddenError);
-    expect(() => gate.assertCanAccessBoard(pm1, 'council', 'publish_contract')).not.toThrow();
 
     // Stale generation revocation after bumpPrincipalGeneration -> 403 StaleGenerationError
     const newGen = orch.store.bumpPrincipalGeneration('p1/w1');

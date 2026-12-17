@@ -44,22 +44,6 @@ export abstract class WorkspaceStore extends SqlStore {
     this.setSetting('review.next:' + projectId, undefined);
   }
 
-  contractOwner(id: string): { projectId: string | null; epoch: number | null } | undefined {
-    const record = this.db.prepare('SELECT owner_project_id,owner_epoch FROM contract_owners WHERE workspace_id=? AND contract_id=?')
-      .get(this.workspaceId, id);
-    if (record) return { projectId: record.owner_project_id as string | null, epoch: record.owner_epoch as number | null };
-    const latest = this.one('contracts', { contractId: id }, 'revision DESC');
-    if (latest) return { projectId: latest.publisherProjectId, epoch: 1 };
-  }
-
-  transferContract(contractId: string, ownerProjectId: string | null, reorgId: string) {
-    const ownerEpoch = ownerProjectId ? this.getProject(ownerProjectId)?.epoch : null;
-    if (ownerProjectId && !ownerEpoch) throw new Error('未知的契约维护者');
-    this.insert('contract_owners', { contractId, ownerProjectId, ownerEpoch, reorgId, transferredAt: this.clock.now() },
-      ['ownerProjectId', 'ownerEpoch', 'reorgId', 'transferredAt']);
-  }
-
-
   discardUnusedMain(): void {
     this.db.prepare("DELETE FROM agent_runtime_bindings WHERE workspace_id = ? AND agent_id = 'main/pm'").run(this.workspaceId);
     this.db.prepare("DELETE FROM principals WHERE workspace_id = ? AND agent_id = 'main/pm'").run(this.workspaceId);

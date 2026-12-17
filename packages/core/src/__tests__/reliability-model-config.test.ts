@@ -1,5 +1,4 @@
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import YAML from 'yaml';
 import { makeGitWorkspace } from './reliability-fixtures.js';
@@ -71,7 +70,7 @@ describe('model config', () => {
       });
     });
 
-    it('defaults promote to inheriting declared config and only writes YAML override on explicit persistRuntimeModel/pinRuntimeModel', async () => {
+    it('inherits defaults or uses explicit templates when keeping helpers', async () => {
       const env = makeGitWorkspace();
       const chief = env.org.store.getPrincipal('chief')!;
       const pm = env.org.store.getPrincipal('core/pm')!;
@@ -85,24 +84,22 @@ describe('model config', () => {
       // Also apply runtime `models.select` on h-default before promoting!
       env.org.models.select('core/h-default', { adapter: 'agy-acp', model: 'gemini-4-hydrogen-low', effort: 'low' });
 
-      // 1) Default promote -> inherits declarative project/workspace worker config (NO runtime leak into YAML!)
-      const pDef = env.org.team.promote(chief, 'core/h-default');
+      env.org.team.configure(chief, 'members', JSON.stringify({ projects: { core: { workers: {
+        'h-default': {},
+        'h-persist': { adapter: 'agy-acp', model: 'gemini-4-carbon-high', effort: 'high' },
+        'h-pin': { adapter: 'agy-acp', model: 'gemini-4-neon-medium', effort: 'medium' },
+      } } } }), false);
+      const pDef = env.org.store.getPrincipal('core/h-default');
       expect(pDef).toMatchObject({ tenure: 'persistent', ownerWaveId: null });
+      // A user's runtime selection still outranks the team template. It does not leak into YAML.
       expect(env.org.models.list().find((m) => m.agentId === 'core/h-default')).toMatchObject({
-        engineKind: 'codex-app-server',
-        model: 'projectWorker',
-        effort: 'max',
+        engineKind: 'agy-acp', model: 'gemini-4-hydrogen-low', effort: 'low',
       });
-
-      // 2) Explicit persistRuntimeModel: true -> writes runtime model into YAML
-      env.org.team.promote(chief, 'core/h-persist', { persistRuntimeModel: true });
-      // 3) Explicit pinRuntimeModel: true -> alias writes runtime model into YAML
-      env.org.team.promote(chief, 'core/h-pin', { pinRuntimeModel: true });
 
       const parsed = YAML.parse(readFileSync(env.configFile, 'utf8')) as {
         projects: { core: { workers: Record<string, Record<string, unknown>> } };
       };
-      expect(parsed.projects.core.workers['h-default']).toEqual({ adapter: 'codex-app-server' });
+      expect(parsed.projects.core.workers['h-default']).toEqual({});
       expect(parsed.projects.core.workers['h-persist']).toEqual({
         adapter: 'agy-acp',
         model: 'gemini-4-carbon-high',
@@ -117,9 +114,7 @@ describe('model config', () => {
       // Restart preserves both inherited and pinned members deterministically!
       const restarted = await env.restart();
       expect(restarted.models.list().find((m) => m.agentId === 'core/h-default')).toMatchObject({
-        engineKind: 'codex-app-server',
-        model: 'projectWorker',
-        effort: 'max',
+        engineKind: 'agy-acp', model: 'gemini-4-hydrogen-low', effort: 'low',
       });
       expect(restarted.models.list().find((m) => m.agentId === 'core/h-persist')).toMatchObject({
         engineKind: 'agy-acp',
@@ -177,11 +172,9 @@ describe('model config', () => {
           'core/cross-pin': { engineKind: 'agy-acp', model: 'gemini-4-carbon-high', effort: 'high' },
         });
 
-        // Default promote MUST NOT silently pin ephemeral `agy-acp` adapter into YAML!
-        env.org.team.promote(chief, 'core/cross-def');
-        // Explicit pin MUST write `agy-acp` override into YAML!
-        env.org.team.promote(chief, 'core/cross-pin', { persistRuntimeModel: true });
-
+        env.org.team.configure(chief, 'members', JSON.stringify({ projects: { core: { workers: {
+          'cross-def': {}, 'cross-pin': { adapter: 'agy-acp', model: 'gemini-4-carbon-high', effort: 'high' },
+        } } } }), false);
         const parsed = YAML.parse(readFileSync(env.configFile, 'utf8')) as {
           defaults: { worker: Record<string, unknown> };
           projects: { core: { workers: Record<string, Record<string, unknown>> } };

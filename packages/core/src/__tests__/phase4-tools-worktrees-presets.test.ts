@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
-import { parseAgoraConfig, type AgentPrincipal } from '@agora/protocol';
+import { type AgentPrincipal } from '@agora/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   AgoraCoreError,

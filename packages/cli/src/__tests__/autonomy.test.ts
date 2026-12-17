@@ -1,4 +1,4 @@
-import { expect, it, onTestFinished } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { remoteArgs } from '../tui/remote.js';
 import { commandReceipt } from '../tui/results.js';
@@ -9,19 +9,20 @@ import { ScriptedMockAdapter } from '@agora/adapters/testing';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
 
 type Call = (action:string, options:Record<string,unknown>) => unknown;
-function fixture(onTurn:(id:string, call:Call, prompt:string) => void, projects='main: {rootDir: "."}') {
+function fixture(onTurn:(id:string, call:Call, prompt:string, cancelled:()=>boolean) => unknown, projects='main: {rootDir: "."}', execution=1, residents=10) {
   const root = mkdtempSync(join(tmpdir(),'agora-team-'));
   for(const dir of ['front','back']) mkdirSync(join(root,dir));
   writeFileSync(join(root, 'agora.config.yaml'),
-    'runtime: {concurrency: {worker: 1}}\nprojects:\n  ' + projects + '\n');
+    'runtime: {maxResidentProcesses: '+residents+', concurrency: {execution: '+execution+'}}\nprojects:\n  ' + projects + '\n');
   const turns: string[] = [], errors: unknown[] = [];
   const mock = new ScriptedMockAdapter({onTurn: async c => {
     const id = c.hostSessionId.split(':')[1]!;
     turns.push(id);
     const token = auth.issue(org.store.getPrincipal(id)!);
     const call: Call = (action, options) => router.callTool(token,action==='context'?'agora_context':['write','read'].includes(action)?'agora_board':'agora_collaborate',action==='context'?options:{action,...options});
-    try { onTurn(id,call,c.prompt); }
+    try { await onTurn(id,call,c.prompt,c.isCancelled); }
     catch (e) { errors.push(e); throw e; }
+    if (c.isCancelled()) return;
     c.emit({type:'turn.completed', hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done by ' + id});
   }});
   const org = openWorkspace({workspaceId:'sample',rootDir:root,dbPath:join(root,'state.sqlite'),clock:new ManualClock(),
@@ -30,7 +31,7 @@ function fixture(onTurn:(id:string, call:Call, prompt:string) => void, projects=
   const router = new RoleScopedMcpRouter(org,auth);
   onTestFinished(async () => { await org.shutdown(); rmSync(root,{force:true,recursive:true}); });
   const user = new UserWorkspace(org);
-  return {org,turns,errors,run:(text:string, readOnly=false) => user.submit('user:local','run',{text,readOnly})};
+  return {org,turns,errors,run:(text:string, readOnly=false) => user.submit('user:local','run',{text,readOnly,chief:true})};
 }
 
 it('runs a nested read-only team sequentially with one worker slot', async () => {
@@ -107,11 +108,12 @@ it('routes members across logical projects sharing one physical checkout, includ
 });
 
 it('keeps a failed background suggestion in the receipt without turning it into a required delivery', async () => {
-  const a=fixture((id,call)=>{
+  const a=fixture(async(id,call)=>{
     if (id !== 'chief') throw new Error('unavailable');
     call('spawn',{agent:'advisor'});
     call('review',{agent:'advisor',text:'second opinion',wait:false});
-  });
+    await vi.waitFor(()=>expect(a.org.store.listTasks().at(-1)?.status).toBe('failed'));
+  },undefined,2);
   const result=await a.run('implement');
   expect(a.errors).toHaveLength(1);
   expect(result).toMatchObject({exitCode:0,status:'succeeded',deliveries:[{status:'succeeded'},{status:'failed',optional:true}]});
@@ -259,7 +261,7 @@ it('releases the only execution slot and resumes exactly once across a long seri
     expect(prompt).not.toMatch(/attemptId=|turnId=|waveId=/);
     if(id!=='chief') return;
     if(rounds===0) call('spawn',{agent:'critic'});
-    else expect(prompt).toContain('done by main/critic');
+    else expect(prompt.match(/done by main\/critic/g)).toHaveLength(1);
     if(rounds===32) return;
     rounds++;
     const request=call('review',{agent:'critic',text:'check pass '+rounds,required:true});
@@ -276,3 +278,94 @@ it('releases the only execution slot and resumes exactly once across a long seri
   expect(a.org.store.listDirectoryLocks()).toEqual([]);
   expect(a.org.store.getPrincipal('main/critic')?.active).toBe(false);
 },30000);
+
+it.each(['.', 'front'])('takes no write lock and replays an ordinary Chief message once in %s',async rootDir=>{
+  const locks:number[]=[];
+  const a=fixture(()=>{locks.push(a.org.store.listDirectoryLocks().length)},'main: {rootDir: '+rootDir+'}');
+  const user=new UserWorkspace(a.org);
+  const request=()=>user.submit('user:local','same',{text:'discuss'});
+  const reply=await request();
+  expect(await request()).toEqual(reply);
+  expect(locks).toEqual([0]);
+  expect(a.org.store.listWaves()).toHaveLength(0);
+  await expect(user.submit('user:local','same',{text:'different'})).rejects.toThrow();
+});
+
+it.each(['.', 'front'])('respects required:false and sends a single direct answer in %s',async rootDir=>{
+  const a=fixture((id,call)=>{
+    if(id==='chief')call('ask',{agent:'main/critic',text:'help',required:false});
+  },'main: {rootDir: '+rootDir+', workers: {critic: {}}}');
+  const user=new UserWorkspace(a.org);
+  const request=()=>user.submit('user:local','same',{text:'ask'});
+  expect(await request()).toMatchObject({status:'succeeded'});
+  expect(await request()).toMatchObject({status:'succeeded'});
+  expect(a.errors).toEqual([]);
+  expect(a.turns).toEqual(['chief','main/critic']);
+  expect(a.org.store.listTasks()).toMatchObject([{required:false,readOnly:true}]);
+});
+
+it.each([false,true])('wakes once with both invites, explicit background join=%s',async background=>{
+  const a=fixture((id,call,prompt)=>{
+    if(id!=='chief')return;
+    if(prompt.includes('acceptedResults=')){
+      for(const who of ['alice','bob'])expect(prompt).toContain('done by main/'+who);
+      return;
+    }
+    call('spawn',{members:[{id:'alice'},{id:'bob'}]});
+    call('ask',{agent:'alice',text:'check',required:true});
+    call('ask',{agent:'bob',text:'check',required:true,wait:!background});
+    if (background) expect(call('wait',{})).toMatchObject({waiting:true});
+  });
+  expect(await a.run('check')).toMatchObject({status:'succeeded'});
+  expect(a.errors).toEqual([]);
+  expect(a.turns).toEqual(['chief','main/alice','main/bob','chief']);
+  expect(a.org.store.listWaitGroups()).toMatchObject([{status:'satisfied',quorum:{threshold:2}}]);
+});
+
+it('stops an optional read already in flight when the parent delivers',async()=>{
+  let stopped = false;
+  const a=fixture(async(id,call,_prompt,cancelled)=>{
+    if (id === 'chief') {
+      call('spawn',{agent:'advisor'});
+      call('review',{agent:'advisor',text:'extra feedback',wait:false});
+      await vi.waitFor(()=>expect(a.turns).toContain('main/advisor'));
+    } else {
+      await vi.waitFor(()=>expect(cancelled()).toBe(true));
+      stopped=true;
+    }
+  },undefined,2);
+  expect(await a.run('implement')).toMatchObject({exitCode:0,status:'succeeded'});
+  expect(a.errors).toEqual([]);
+  expect(stopped).toBe(true);
+  expect(a.org.store.listTasks().at(-1)?.status).toBe('cancelled');
+  expect(a.org.store.listDirectoryLocks()).toEqual([]);
+});
+
+it('defers the write lease until self-assignment, preserves the user text and replays the same receipt',async()=>{
+  const seen:number[]=[];
+  const a=fixture((_id,call,prompt)=>{
+    seen.push(a.org.store.listDirectoryLocks().length);
+    if(prompt.startsWith('[CHAT]')) call('delegate',{agent:'chief',text:'edit'});
+    else expect(prompt).toContain('Do not commit.');
+  });
+  const user=new UserWorkspace(a.org);
+  const submit=()=>user.submit('user:local','repeat',{text:'Edit. Do not commit.'});
+  const result=await submit();
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(await submit()).toMatchObject({waveId:(result as {waveId:string}).waveId});
+  expect(a.errors).toEqual([]);
+  expect(seen).toEqual([0,1]);
+  expect(a.org.store.listTasks().map(t=>t.assignee)).toEqual(['chief']);
+});
+
+it('hands the only resident slot from Chief to a reviewer and back',async()=>{
+  const a=fixture((id,call,prompt)=>{
+    if (id==='chief' && !prompt.includes('acceptedResults=')) {
+      call('spawn',{agent:'critic'});
+      call('review',{agent:'critic',text:'review',required:true});
+    }
+  },undefined,1,1);
+  expect(await a.run('review',true)).toMatchObject({status:'succeeded'});
+  expect(a.errors).toEqual([]);
+  expect(a.turns).toEqual(['chief','main/critic','chief']);
+});

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { AgentPrincipal, AgoraEvent } from '@agora/protocol';
 import { describe, expect, it } from 'vitest';
 import { AgyAcpAdapter } from '../agy/agy-adapter.js';
-import { AdapterCapabilityError, IsolationRequirementError } from '../contract.js';
+import { AdapterCapabilityError } from '../contract.js';
 import { createFakeSpawn } from './fake-stdio-process.js';
 
 function makePrincipal(cwd = '/tmp/proj-b'): AgentPrincipal {

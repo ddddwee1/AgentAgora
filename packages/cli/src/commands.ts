@@ -15,9 +15,8 @@ export type { CliIo } from './user-commands.js';
 
 export function formatStatusLine(status: PoolStatusSnapshot): string {
   return (
-    `Chief ${status.chief.active}/${status.chief.limit}` +
-    ` · PM ${status.pm.active}/${status.pm.limit}` +
-    ` · Worker ${status.worker.active}/${status.worker.limit}` +
+    `交互 ${status.interaction.active}/${status.interaction.limit}` +
+    ` · 执行 ${status.execution.active}/${status.execution.limit}` +
     ` | wait: ${status.waitingDependency} dep · ${status.pendingApprovals} approval · ${status.quotaWaiting} quota · ${status.needsReconciliation} reconcile`
   );
 }
@@ -25,7 +24,7 @@ export function formatStatusLine(status: PoolStatusSnapshot): string {
 const switches = new Set([
   'help', 'json', 'no-mouse', 'self-dev', 'chief', 'background', 'dry-run', 'read-only', 'apply',
   'follow', 'no-probe', 'drop-deltas', 'worktree', 'force', 'global',
-  'persist-runtime-model', 'pin-runtime-model', 'confirmed-stopped', 'refresh', 'enabled', 'stale',
+  'confirmed-stopped', 'refresh', 'enabled', 'stale',
 ]);
 
 export function parseFlags(argv: readonly string[]) {
@@ -254,15 +253,8 @@ export async function runCli(
     if (subcommand === 'worktree') {
       const action = positionals[1] ?? 'list';
       const caller = { ...scope, callerAgentId: flag('caller') };
-      const worktreeId = positionals[2] ?? String(flags.id ?? '');
       switch (action) {
         case 'list': return print(await client.listWorktrees({ ...scope, projectId: flag('project'), taskId: flag('task') }));
-        case 'create': return print(await client.createWorktree({
-          ...caller, projectId: String(flags.project ?? ''), taskId: String(flags.task ?? ''),
-          agentId: String(flags.agent ?? ''), baseRef: flag('base'),
-        }));
-        case 'merge': return print(await client.mergeWorktree({ ...caller, worktreeId, autoCommitMessage: flag('commit') }));
-        case 'cleanup': return print(await client.cleanupWorktree({ ...caller, worktreeId, force: flags.force === true || undefined }));
         case 'operations': return print(await client.listWorktreeOperations({
           ...scope,
           worktreeId: positionals[2] ?? flag('worktree') ?? flag('id'),
