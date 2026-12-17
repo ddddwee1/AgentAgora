@@ -68,8 +68,11 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
           store.appendChannelMessage({ scopeId: 'root', fromActor: actorKey, toActor: 'agent:' + chief.agentId,
             body: title, metadata: { waveId } });
           const reviewerWorkerId = String(p.worker ?? 'reviewer-' + randomUUID().slice(0, 8));
-          const workerModels = chosen ? [{ id:reviewerWorkerId, ...chosen }] : undefined;
-          const { reviewer } = consult(ws, chief, { waveId, projectId: p.projectId, title, reviewerWorkerId, workerModels, itemId: p.itemId });
+          const projectId = String(p.projectId);
+          const id = reviewerWorkerId.startsWith(projectId + '/') ? reviewerWorkerId.slice(projectId.length+1) : reviewerWorkerId;
+          const {reviewer} = consult(ws,chief,{waveId,projectId,text:title,agentId:projectId+'/'+validName(id,'reviewer'),
+            model:chosen && {engineKind:chosen.adapter,model:chosen.model,effort:chosen.effort},
+            itemId:typeof p.itemId === 'string' ? p.itemId : undefined});
           return { waveId, reviewer };
         } });
       return userWorkspace.run(result.waveId).then(summary => ({ ...summary as object, reviewer: result.reviewer }));

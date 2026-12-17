@@ -18,7 +18,7 @@ function fixture(onTurn:(id:string, call:Call, prompt:string) => void, projects=
     const id = c.hostSessionId.split(':')[1]!;
     turns.push(id);
     const token = auth.issue(org.store.getPrincipal(id)!);
-    const call: Call = (action, options) => router.callTool(token,'agora_collaborate',{action,...options});
+    const call: Call = (action, options) => router.callTool(token,['write','read'].includes(action)?'agora_board':'agora_collaborate',{action,...options});
     try { onTurn(id,call,c.prompt); }
     catch (e) { errors.push(e); throw e; }
     c.emit({type:'turn.completed', hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done by ' + id});
@@ -66,10 +66,10 @@ it.each([false,true])('keeps advisory failure visible and honors required=%s', a
 
 it('leaves model assignment to the structured choice even if a different model was mentioned', async () => {
   const a = fixture((_,call) => {
-    const result=call('spawn',{agent:'author',workerModels:[{id:'author',adapter:'agy-acp',model:'gemini-4-neon'}]});
+    const result=call('spawn',{members:[{id:'author',adapter:'agy-acp',model:'gemini-4-neon'}]});
     expect(JSON.stringify(result)).toContain('gemini-4-neon');
-    expect(()=>call('spawn',{agent:'new',model:'gpt-6.3-astra'})).toThrow(/workerModels/);
-    expect(()=>call('ask',{agent:'author',text:'read',workerModels:[
+    expect(()=>call('spawn',{agent:'new',model:'gpt-6.3-astra'})).toThrow(/members/);
+    expect(()=>call('ask',{text:'read',members:[
       {id:'author',adapter:'codex-app-server',model:'gpt-6.3-astra'},
     ]})).toThrow(/当前模型/);
   });
@@ -88,15 +88,15 @@ it('routes members across logical projects sharing one physical checkout, includ
   const a = fixture((id,call,prompt) => {
     if (prompt.includes('acceptedResults=')) return;
     if (id === 'chief') {
-      call('spawn',{agents:['core/research','web/research']});
-      call('share',{itemId:'plan',revision:0,patch:{topic:'API'}});
+      call('spawn',{members:['core/research','web/research'].map(id=>({id}))});
+      call('write',{itemId:'plan',revision:0,patch:{topic:'API'}});
       call('ask',{agent:'core/research',text:'inspect',itemId:'plan',required:true});
     } else if (id === 'core/research') {
       call('message',{agent:'web/research',text:'from core'});
       call('ask',{agent:'web/research',text:'check UI',itemId:'plan',required:true});
     } else if (id === 'web/research') {
       expect(prompt).toContain('from core');
-      expect(call('share',{itemId:'plan'})).toMatchObject({content:{topic:'API'}});
+      expect(call('read',{itemId:'plan'})).toMatchObject({content:{topic:'API'}});
       expect(() => call('ask',{agent:'core/research',text:'cycle'})).toThrow();
     }
   },'core: {rootDir: "."}\n  web: {rootDir: "."}');
@@ -120,7 +120,7 @@ it('keeps a failed background suggestion in the receipt without turning it into 
 it('does not assign a mandatory independent reviewer to implement a descendant task', async () => {
   const a=fixture((id,call,prompt)=>{
     if(id==='chief' && !prompt.includes('acceptedResults=')){
-      call('spawn',{agents:['author','independent']});
+      call('spawn',{members:['author','independent'].map(id=>({id}))});
       call('delegate',{agent:'author',text:'write',reviewerWorkerId:'independent'});
     } else if (id==='main/author'){
       expect(()=>call('review',{agent:'independent',text:'fix',fix:true})).toThrow(/独立验收/);
@@ -141,7 +141,7 @@ it('resumes once with both a failed suggestion and a valid deliverable in a mixe
       expect(prompt).toContain('"advisory":true');
       return;
     }
-    call('spawn',{agents:['opinion','author']});
+    call('spawn',{members:['opinion','author'].map(id=>({id}))});
     const background = (action:string, agent:string) => (call(action,{agent,text:agent,wait:false}) as {taskIds:string[]}).taskIds;
     call('wait',{taskIds:[...background('ask','opinion'),...background('delegate','author')]});
   });
@@ -180,7 +180,7 @@ it('invites GPT and Gemini reviewers with one request, then resumes the Chief wi
       return;
     }
     calls.push(id);
-    const result = call('review',{workerModels:[
+    const result = call('review',{members:[
       {id:'gpt',adapter:'codex-app-server'},{id:'gemini',adapter:'agy-acp'},
     ],text:'review proposal',required:true});
     expect(result).toMatchObject({members:[

@@ -1,3 +1,4 @@
+import { queueReviewSummary } from './runtime/collaborate.js';
 import { required, invalid, conflict, fields } from './support.js';
 import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -124,7 +125,7 @@ export class UserWorkspace {
   private readonly launches = new Map<string, Promise<unknown>>();
   constructor(private readonly org: Pick<AgoraOrchestrator,
     'store' | 'workspaceId' | 'team' | 'models' | 'converse' | 'config' | 'policyGate' | 'ensureRequestedWorkers' |
-    'waveTracker' | 'isAgentBusy' | 'intervene' | 'dispatchCoordinationTurn' | 'runWave' | 'parallel'>) {}
+    'waveTracker' | 'isAgentBusy' | 'intervene' | 'dispatchCoordinationTurn' | 'runWave' | 'parallel' | 'waitGroupEngine'>) {}
 
   private chief() {
     const chief = this.org.store.listPrincipals().find(p => p.active && p.role === 'chief');
@@ -279,12 +280,14 @@ export class UserWorkspace {
         if (org.isAgentBusy(chief.agentId)) conflict('SESSION_BUSY', 'Chief busy. Resume --wave ' + waveId);
         const prompt = [
           '[LAUNCH] waveId=' + waveId + ' Projects=' + JSON.stringify(org.team.routing()),
-          '请立即在此 waveId 用 agora_handoff 创建任务，写明验收标准。审阅、互审或第二意见用 action="consult" 直接邀请只读成员，无需 PM 中转。项目实施可直接 delegate 给本项目 Worker 或 PM。pmAgentId 为空的项目直接指定 Worker。按用户要求设置成员和模型。无需等待结果，交由 Daemon 调度。',
+          '用 agora_collaborate 发起工作。text 写清要求，用 agent 指定成员或 members 选人及型号。review 可直接找审阅者并交回你汇总，delegate 直接交给执行人。按用户要求分工，派单后系统自动接续。',
           store.getSetting('readOnly.wave:' + waveId) ? '只读分析，不修改文件。' : '',
           wave.goal,
         ].join('\n');
         try {
-          const { terminalEvent } = await org.dispatchCoordinationTurn(chief.agentId, { waveId, scopes: ['root', 'council'], prompt });
+          const { terminalEvent,turnId } = await org.dispatchCoordinationTurn(chief.agentId, { waveId, scopes: ['root', 'council'], prompt });
+          if (terminalEvent.type === 'turn.completed')
+            store.transaction(()=>queueReviewSummary(org,chief.agentId,waveId,turnId));
           const turnError = turnFailure(terminalEvent);
           if (turnError && !store.listTasks({ waveId }).length) {
             store.setSetting(key, undefined);

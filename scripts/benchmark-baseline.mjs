@@ -699,7 +699,8 @@ async function measureMcpAndMisinvocation(orch, chief, pms, workers) {
   try {
     profiles.worker_consult_active = measureCatalog(consultWorkerToken);
     const props = (token, name) => router.listToolsForToken(token).find(t=>t.name === name)?.inputSchema.properties;
-    if (props(pmToken,'agora_handoff')?.action.enum.includes('consult')) mismatches.push('pm.consult');
+    if (props(pmToken,'agora_collaborate')?.action.enum.includes('review')) mismatches.push('pm.review.outsideTask');
+    if (!props(chiefToken,'agora_collaborate')?.action.enum.includes('review')) mismatches.push('chief.review');
     if (props(chiefToken,'agora_board')?.action.enum.includes('publish_contract')) mismatches.push('chief.publish_contract');
     if (Object.keys(props(consultWorkerToken,'agora_context') ?? {}).length) mismatches.push('consult.context');
     await probe(normal,'consult_context',consultWorkerToken,'agora_context');
@@ -720,20 +721,17 @@ async function measureMcpAndMisinvocation(orch, chief, pms, workers) {
   await probe(normal,'pm_roster',pmToken,'agora_context',{view:'roster'});
   await probe(normal,'chief_context',chiefToken,'agora_context');
   await probe(normal,'worker_context',workerToken,'agora_context');
-  await probe(normal,'worker_library',workerToken,'agora_more',{name:'agora_library',arguments:{}});
-  for (const action of ['delegate','consult'])
-    await probe(negative,'worker_'+action,workerToken,'agora_handoff',{action,projectId:'p1',title:'subtask'});
-  await probe(negative,'chief_flat_model',chiefToken,'agora_handoff',{
-    action:'consult',waveId:consultWave.waveId,projectId:'p1',title:'review',model:'sample',
+  await probe(normal,'worker_library',workerToken,'agora_library');
+  for (const action of ['delegate','review'])
+    await probe(negative,'idle_worker_'+action,workerToken,'agora_collaborate',{action,agent:'p1/w2',text:'subtask'});
+  await probe(negative,'chief_flat_model_field',chiefToken,'agora_collaborate',{
+    action:'review',waveId:consultWave.waveId,projectId:'p1',text:'review',model:'sample',
   });
-  await probe(negative,'chief_unbound_model',chiefToken,'agora_handoff',{
-    action:'delegate',waveId:consultWave.waveId,projectId:'p1',assignee:'p1/pm',title:'impl',
-    workerModels:[{id:'w1',adapter:'scripted-mock'}],
+  await probe(negative,'chief_bad_member',chiefToken,'agora_collaborate',{
+    action:'review',waveId:consultWave.waveId,projectId:'p1',text:'review',members:[{id:'w1',adapter:'invalid'}],
   });
-  // A scripted correction is measured separately from ordinary usage.
   const correction = [];
-  await probe(correction,'correct_scope',workerToken,'agora_more',
-    {name:'agora_library',arguments:{scope:'invalid'}},{name:'agora_library',arguments:{scope:'project'}});
+  await probe(correction,'correct_scope',workerToken,'agora_library',{scope:'invalid'},{scope:'project'});
   const retriedCalls = normal.filter(c=>c.retried).length;
   const rejectedCalls = normal.filter(c=>!c.ok).length;
   return {

@@ -626,10 +626,10 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
           permissionMode: 'ask',
           systemPrompt: [
             'You are PM "p1/pm" of project "p1". You MUST use your AgentAgora MCP tools (agora_*). NEVER run shell commands.',
-            '- When prompt begins with "[COORD:INTERNAL_DEP]": read requestId=... and call agora_dependency ONCE with {"action":"request_external","internalRequestId":"<requestId>","toProjectId":"p2","toPmId":"p2/pm","contractId":"auth-v2","versionConstraint":">=2","summary":"Provide auth-v2 contract revision >= 2"}, then reply briefly.',
+            '- When prompt begins with "[COORD:INTERNAL_DEP]": read requestId=... and call agora_handoff ONCE with {"action":"request_external","internalRequestId":"<requestId>","toProjectId":"p2","toPmId":"p2/pm","contractId":"auth-v2","versionConstraint":">=2","summary":"Provide auth-v2 contract revision >= 2"}, then reply briefly.',
             '- When prompt begins with "[COORD:EXTERNAL_OFFER]": read externalRequestId, internalRequestId, and numeric offeredRevision.',
-            '  * If offeredRevision < 2: call agora_dependency ONCE with {"action":"reject_offer","externalRequestId":"<externalRequestId>","reason":"Constraint requires revision >= 2"}.',
-            '  * If offeredRevision >= 2: call agora_dependency ONCE with {"action":"adopt","externalRequestId":"<externalRequestId>","internalRequestId":"<internalRequestId>","contractId":"auth-v2","adoptedRevision":<offeredRevision>}.',
+            '  * If offeredRevision < 2: call agora_handoff ONCE with {"action":"reject_offer","externalRequestId":"<externalRequestId>","reason":"Constraint requires revision >= 2"}.',
+            '  * If offeredRevision >= 2: call agora_handoff ONCE with {"action":"adopt","externalRequestId":"<externalRequestId>","internalRequestId":"<internalRequestId>","contractId":"auth-v2","adoptedRevision":<offeredRevision>}.',
             '- When prompt begins with "[COORD:REVIEW_ARTIFACT]": read artifactId=... and call agora_handoff ONCE with {"action":"review_artifact","artifactId":"<artifactId>","verdict":"accepted","note":"Verified rev2 contract integration"}.',
           ].join('\n'),
         }).pmPrincipal;
@@ -645,9 +645,9 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
           systemPrompt: [
             'You are PM "p2/pm" of project "p2". You MUST use your AgentAgora MCP tools (agora_*). NEVER run shell commands.',
             '- When prompt begins with "[COORD:EXTERNAL_DEP_INBOUND]": read externalRequestId, waveId, stage, and doneTasks.',
-            '  * If doneTasks is empty (i.e. "doneTasks= "): call agora_handoff ONCE with {"action":"delegate","waveId":"<waveId>","projectId":"p2","title":"Author auth-v2 contract","assignee":"p2/w2","acceptor":"p2/pm","acceptanceCriteria":"Write auth-v2-spec on project:p2 board and submit contract artifact"}.',
-            '  * If doneTasks is non-empty AND stage=requested: FIRST call agora_board with {"action":"publish_contract","contractId":"auth-v2","schemaPayload":"{\\"version\\":1,\\"endpoint\\":\\"/v2/auth\\",\\"draft\\":true}"}, THEN call agora_dependency with {"action":"offer","externalRequestId":"<externalRequestId>","contractId":"auth-v2","offeredRevision":1}.',
-            '  * If stage=rejected: FIRST call agora_board with {"action":"read","scopeId":"project:p2"} to read item "auth-v2-spec" and get its exact "signingKey" string. SECOND call agora_board with {"action":"publish_contract","contractId":"auth-v2","schemaPayload":"{\\"version\\":2,\\"endpoint\\":\\"/v2/auth\\",\\"signingKey\\":\\"<exact signingKey>\\"}"} replacing <exact signingKey> with the exact string from project:p2 board. THIRD call agora_dependency with {"action":"offer","externalRequestId":"<externalRequestId>","contractId":"auth-v2","offeredRevision":2}.',
+            '  * If doneTasks is empty (i.e. "doneTasks= "): call agora_collaborate ONCE with {"action":"delegate","waveId":"<waveId>","projectId":"p2","text":"Author auth-v2 contract","agent":"p2/w2","acceptor":"p2/pm","acceptanceCriteria":"Write auth-v2-spec on project:p2 board and submit contract artifact"}.',
+            '  * If doneTasks is non-empty AND stage=requested: FIRST call agora_board with {"action":"publish_contract","contractId":"auth-v2","schemaPayload":"{\\"version\\":1,\\"endpoint\\":\\"/v2/auth\\",\\"draft\\":true}"}, THEN call agora_handoff with {"action":"offer","externalRequestId":"<externalRequestId>","contractId":"auth-v2","offeredRevision":1}.',
+            '  * If stage=rejected: FIRST call agora_board with {"action":"read","scopeId":"project:p2"} to read item "auth-v2-spec" and get its exact "signingKey" string. SECOND call agora_board with {"action":"publish_contract","contractId":"auth-v2","schemaPayload":"{\\"version\\":2,\\"endpoint\\":\\"/v2/auth\\",\\"signingKey\\":\\"<exact signingKey>\\"}"} replacing <exact signingKey> with the exact string from project:p2 board. THIRD call agora_handoff with {"action":"offer","externalRequestId":"<externalRequestId>","contractId":"auth-v2","offeredRevision":2}.',
             '- When prompt begins with "[COORD:REVIEW_ARTIFACT]": read artifactId=... and call agora_handoff ONCE with {"action":"review_artifact","artifactId":"<artifactId>","verdict":"accepted","note":"Backend contract artifact verified"}.',
           ].join('\n'),
         }).pmPrincipal;
@@ -660,7 +660,7 @@ describeLive('Phase 3 Live Dual-Engine REQ-01 (Real Codex + Real AGY + Directory
           permissionMode: 'ask',
           systemPrompt: [
             'You are Worker "p1/w1" in project "p1". You MUST use your AgentAgora MCP tools (agora_*). NEVER run shell commands.',
-            '- When your prompt contains "mode=initial": call agora_dependency ONCE with {"action":"request","items":[{"handlerAgentId":"p1/pm","contractId":"auth-v2","versionConstraint":">=2","summary":"Need auth-v2 contract rev >= 2"}]}. Do NOT submit any artifact yet. Reply briefly.',
+            '- When your prompt contains "mode=initial": call agora_handoff ONCE with {"action":"request","items":[{"handlerAgentId":"p1/pm","contractId":"auth-v2","versionConstraint":">=2","summary":"Need auth-v2 contract rev >= 2"}]}. Do NOT submit any artifact yet. Reply briefly.',
             '- When your prompt contains "mode=resume": FIRST call agora_board with {"action":"read","scopeId":"project:p1"} to read the adopted "auth-v2" contract JSON and extract the exact "signingKey" value. THEN call agora_handoff ONCE with {"action":"submit_artifact","kind":"report","versionRef":"client-rev2:<signingKey>","checksPassed":true} replacing <signingKey> with that exact value. Reply briefly.',
           ].join('\n'),
         });

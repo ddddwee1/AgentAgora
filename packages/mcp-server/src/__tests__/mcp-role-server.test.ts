@@ -79,24 +79,20 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
 
     const fields = (token:string, name:string) => router.listToolsForToken(token).find(t=>t.name===name)!
       .inputSchema.properties as Record<string,{enum?:string[]}>;
-    const pm = fields(pm1Tok,'agora_handoff');
-    expect(pm.action?.enum).toEqual(['delegate']);
-    expect(pm).not.toHaveProperty('returnToChief');
-    expect(fields(chiefTok,'agora_handoff').action?.enum).toEqual(['consult','delegate']);
-    expect(fields(chiefTok,'agora_handoff')).not.toHaveProperty('evidence');
+    expect(fields(pm1Tok,'agora_collaborate').action?.enum).toEqual(['delegate','message']);
+    expect(fields(chiefTok,'agora_collaborate').action?.enum).toContain('review');
+    expect(fields(chiefTok,'agora_collaborate')).not.toHaveProperty('evidence');
     expect(fields(chiefTok,'agora_board').action?.enum).not.toContain('publish_contract');
     expect(() => router.callTool(chiefTok,'agora_board',{action:'publish_contract'})).toThrow();
-    expect(() => router.callTool(pm1Tok,'agora_handoff',{action:'consult'})).toThrow();
+    expect(() => router.callTool(pm1Tok,'agora_collaborate',{action:'review'})).toThrow();
     expect(() => router.callTool(chiefTok,'agora_board',{action:'typo',itemId:'accidental'})).toThrow();
     expect(orch.store.getBoardItem('council','accidental')).toBeNull();
-    expect(router.callTool(w1Tok,'agora_more',{name:'agora_dependency'})).toMatchObject({
-      inputSchema:{properties:{action:{enum:['list','resolve_internal']}}}});
     const initial = router.catalogDigest(pm1);
     orch.store.setSetting('org.frozen',['p1']);
     expect(router.catalogDigest(pm1)).not.toBe(initial);
     expect(router.listToolsForToken(pm1Tok).map(t=>t.name)).not.toContain('agora_handoff');
-    expect(router.callTool(pm1Tok,'agora_more',{name:'agora_board'})).toMatchObject({
-      inputSchema:{properties:{action:{enum:['read']}}}});
+    expect(fields(pm1Tok,'agora_board').action?.enum).toEqual(['read']);
+    expect(()=>router.callTool(pm1Tok,'agora_board',{action:'write',itemId:'frozen',revision:0,text:'x'})).toThrow();
     orch.store.setSetting('org.frozen',[]);
     expect(router.catalogDigest(pm1)).toBe(initial);
     // Tampered token rejected
@@ -107,24 +103,15 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     const pm1Tools = router.listToolsForToken(pm1Tok).map((t) => t.name);
     const w1Tools = router.listToolsForToken(w1Tok).map((t) => t.name);
 
-    expect(router.callTool(chiefTok, 'agora_more', { name: 'agora_manage_project' })).toHaveProperty('inputSchema');
-    expect(chiefTools).not.toContain('agora_manage_worker');
-    expect(router.callTool(pm1Tok, 'agora_more', { name: 'agora_manage_worker' })).toHaveProperty('inputSchema');
-    expect(pm1Tools).not.toContain('agora_manage_project');
-    expect(w1Tools).not.toContain('agora_manage_project');
-    expect(w1Tools).not.toContain('agora_manage_worker');
-    expect(w1Tools).toContain('agora_more');
-    expect(router.callTool(w1Tok, 'agora_more', { name: 'agora_board' })).toHaveProperty('inputSchema');
-    expect(() => router.callTool(w1Tok, 'agora_more', { name: 'agora_manage_project', arguments: {} })).toThrow();
-    expect(() => router.callTool(w1Tok, 'agora_more', { name: 'agora_more' })).toThrow();
-    expect(router.callTool(w1Tok, 'agora_more', {
-      name: 'agora_board', arguments: { action: 'read', scopeId: 'project:p1' },
-    })).toMatchObject({ indexOnly: true });
-
-    // Worker cannot call Chief/PM tools or read project:p2 channel
-    expect(() => router.callTool(w1Tok, 'agora_manage_project', { action: 'create' })).toThrow(PolicyForbiddenError);
-    expect(() => router.callTool(w1Tok, 'agora_read_channel', { scopeId: 'project:p2' })).toThrow(PolicyForbiddenError);
-
+    expect(chiefTools).toEqual(['agora_context','agora_board','agora_library','agora_collaborate']);
+    expect(pm1Tools).toContain('agora_configure');
+    expect(w1Tools).not.toContain('agora_configure');
+    expect(router.callTool(w1Tok,'agora_board',{action:'read',scopeId:'project:p1'})).toMatchObject({indexOnly:true});
+    expect(() => router.callTool(w1Tok,'agora_configure',{action:'create'})).toThrow(PolicyForbiddenError);
+    expect(() => router.callTool(w1Tok,'agora_context',{view:'channel',scopeId:'project:p2'})).toThrow(PolicyForbiddenError);
+    for (const removed of ['agora_more','agora_manage_project','agora_manage_worker','agora_read_channel',
+      'agora_reorg','agora_dependency','agora_send'])
+      expect(() => router.callTool(w1Tok,removed,{})).toThrow(PolicyForbiddenError);
     const roster = router.callTool(w1Tok,'agora_context',{view:'roster'}) as {agents:AgentPrincipal[]};
     expect(roster.agents.map(a=>a.agentId)).toContain(w1.agentId);
     expect(roster.agents.map(a=>a.agentId)).not.toContain(w2.agentId);
@@ -147,7 +134,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     router.callTool(w1Tok, 'agora_board', { action: 'write', itemId: 'other', revision:0, content: { old: 'x'.repeat(20000) } });
     expect(read().items).toHaveLength(2);
     expect(JSON.stringify(read()).length).toBeLessThan(500);
-    expect(read('item-1').items).toMatchObject([{ content: { note: 'v1' } }]);
+    expect(read('item-1')).toMatchObject({content:{note:'v1'}});
     expect(read('unknown').items).toEqual([]);
     expect(() => router.callTool(w1Tok, 'agora_board', {
       action: 'read', scopeId: 'project:p2', itemId: 'item-1',
@@ -169,16 +156,16 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     expect(()=>update({text:'missing revision'})).toThrow();
     expect(()=>update({revision:1,text:'mixed',patch:{note:'x'}})).toThrow();
     expect(update({revision:1,text:'draft'})).toMatchObject({revision:2,changed:['text']});
-    expect(read('item-1').items).toMatchObject([{content:{note:'v1',text:'draft'}}]);
+    expect(read('item-1')).toMatchObject({content:{note:'v1',text:'draft'}});
     const patch = {revision:2,patch:{note:null},commandId:'remove-note'};
     expect(update(patch)).toMatchObject({revision:3,changed:['note']});
     expect(update(patch)).toMatchObject({replayed:true,revision:3});
-    expect(read('item-1').items).not.toHaveProperty('0.content.note');
+    expect(read('item-1')).not.toHaveProperty('content.note');
     expect(update({revision:3,content:{body:'structured'}})).toMatchObject({revision:4});
-    expect(read('item-1').items).not.toHaveProperty('0.content.text');
+    expect(read('item-1')).not.toHaveProperty('content.text');
     const before = orch.store.listChannelMessages().length;
     for (const args of [{agent:''},{agent:null},{agent:'nonexistent'},{agents:['p1/w1']},{agentId:'p1/w1'}])
-      expect(()=>router.callTool(pm1Tok,'agora_send',{scopeId:'project:p1',text:'private',...args})).toThrow();
+      expect(()=>router.callTool(pm1Tok,'agora_collaborate', {action:'message',scopeId:'project:p1',text:'private',...args})).toThrow();
     expect(orch.store.listChannelMessages()).toHaveLength(before);
 
     // Stdio JSON-RPC 2.0 round-trip (`initialize`, `tools/list`, `tools/call` OK + 403 error payload)
@@ -207,7 +194,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
         jsonrpc: '2.0',
         id: 4,
         method: 'tools/call',
-        params: { name: 'agora_read_channel', arguments: { scopeId: 'project:p2' } },
+        params: { name: 'agora_context', arguments: { view:'channel', scopeId: 'project:p2' } },
       })}\n`,
     );
 
@@ -217,7 +204,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     server.close();
 
     expect(responses).toHaveLength(4);
-    expect(responses[0]?.result).toMatchObject({instructions: expect.stringContaining('workerModels')});
+    expect(responses[0]?.result).toMatchObject({instructions: expect.stringContaining('members')});
     expect((responses[0]?.result as { serverInfo?: { name: string } })?.serverInfo?.name).toBe('agora-mcp-server');
     const listedNames = ((responses[1]?.result as { tools: Array<{ name: string }> })?.tools ?? []).map((t) => t.name);
     expect(listedNames).not.toContain('agora_manage_project');
@@ -230,7 +217,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     expect(errPayload.error).toBe('POLICY_FORBIDDEN');
 
     // PM bumps worker generation -> old worker token immediately fails with 403 StaleGenerationError!
-    router.callTool(pm1Tok, 'agora_manage_worker', { action: 'bump_generation', agentId: 'p1/w1' });
+    orch.store.bumpPrincipalGeneration('p1/w1');
     expect(() => router.callTool(w1Tok, 'agora_context', {view:'roster'})).toThrow(StaleGenerationError);
 
     await orch.shutdown();
@@ -254,22 +241,11 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     const router = new RoleScopedMcpRouter(orch, auth);
     const chiefTok = auth.issue(chief);
 
-    // 1. Chief creates project p1 & PM p1/pm via `agora_manage_project`
-    const createdProj = router.callTool(chiefTok, 'agora_manage_project', {
-      action: 'create',
-      projectId: 'p1',
-      name: 'Auth Service',
-      rootDir: join(tempDir, 'p1'),
-      engineKind: 'scripted-mock',
-    }) as { pmPrincipal: AgentPrincipal };
+    const createdProj = orch.topologyManager.createProject(chief,'create-p1',{
+      projectId:'p1',name:'Auth Service',rootDir:join(tempDir,'p1'),engineKind:'scripted-mock',
+    });
     const pmTok = auth.issue(createdProj.pmPrincipal);
-
-    // 2. PM creates Worker p1/w1 via `agora_manage_worker`
-    const createdW = router.callTool(pmTok, 'agora_manage_worker', {
-      action: 'create',
-      agentId: 'p1/w1',
-      engineKind: 'scripted-mock',
-    }) as { worker: AgentPrincipal };
+    const createdW = router.callTool(pmTok,'agora_configure',{action:'create',agent:'p1/w1'}) as {worker:AgentPrincipal};
     const wTok = auth.issue(createdW.worker);
 
     expect(await router.callTool(wTok,'agora_library',{})).toMatchObject({files:[]});
@@ -336,9 +312,9 @@ it.each(['all','any','count'] as const)('registers and replays one %s group thro
     expect(context()).toMatchObject({tasks:[]});
     expect((context({view:'history'}) as {tasks:unknown[]}).tasks).toHaveLength(4);
     const items = targets.map(t=>({targetTaskId:t.taskId,handlerAgentId:t.assignee}));
-    const call = (args={})=>router.callTool(token,'agora_more',{name:'agora_dependency',arguments:{
+    const call = (args={})=>router.callTool(token,'agora_handoff',{
       action:'request',commandId:'group',items,partialPolicy:'use_partial',deadlineMs:2000,...args,
-    }});
+    });
     expect(()=>call()).toThrow();
     vi.spyOn(org,'getActiveExecutionContextForAgent').mockReturnValue({
       taskId:parent!.taskId,attemptId:'att',turnId:'turn',waveId,

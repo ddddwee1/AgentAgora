@@ -462,7 +462,7 @@ for (const [id, cap] of [['61', 3], ['62', 2]]) {
         const prompt = ctx.prompt;
         trace.push(agent);
         const use = (tool, args) => router.callTool(auth.issue(actors[agent]), tool, args);
-        const dep = args => use('agora_dependency', args);
+        const dep = args => use('agora_handoff', args);
         const handoff = args => use('agora_handoff', args);
         if (agent === 'w' && prompt.includes('mode=initial')) {
           dep({ action: 'request', items: [{handlerAgentId: 'pm', contractId, summary: 'Need example schema'}] });
@@ -478,8 +478,8 @@ for (const [id, cap] of [['61', 3], ['62', 2]]) {
         } else if (prompt.includes('EXTERNAL_DEP_INBOUND')) {
           const { tasks } = use('agora_context', {});
           if (tasks.length === 0) {
-            handoff({ action: 'delegate', waveId: /waveId=(\S+)/.exec(prompt)[1], projectId: 'other',
-              title: 'example', assignee: 'remote', acceptor: 'lead', acceptanceCriteria: 'valid' });
+            use('agora_collaborate',{ action: 'delegate', waveId: /waveId=(\S+)/.exec(prompt)[1], projectId: 'other',
+              text: 'example', agent: 'remote', acceptor: 'lead', acceptanceCriteria: 'valid' });
           } else if (tasks[0].status === 'succeeded') {
             const { contract } = use('agora_board', { action: 'publish_contract', contractId, schemaPayload: '{}' });
             dep({ action: 'offer', contractId, externalRequestId: /externalRequestId=(\S+)/.exec(prompt)[1],
@@ -493,6 +493,8 @@ for (const [id, cap] of [['61', 3], ['62', 2]]) {
     });
     const auth = new AgentTokenAuthority('offline-review-two-projects');
     const router = new RoleScopedMcpRouter(a.orch, auth);
+    a.store.upsertProject({projectId:'p',rootDir:a.pm.fileScope.projectRoots[0],name:'App',pmAgentId:'pm',status:'active'});
+    a.store.upsertProject({projectId:'other',rootDir:join(env.dir,'other'),name:'Other',pmAgentId:'lead',status:'active'});
     const actors = { w: a.w, pm: a.pm };
     for (const [agentId, role] of [['lead', 'pm'], ['remote', 'worker']]) {
       const root = join(env.dir, 'other', agentId);
@@ -524,7 +526,7 @@ test('64 Wave 在等待驻留名额时取消，名额释放后不得再启动 PM
     runtime: { maxResidentProcesses: 1 },
     onTurn: async ctx => {
       if (ctx.hostSessionId === 'ws:pm') pmStarts++;
-      else call('w', 'agora_dependency', { action: 'request', items: [{handlerAgentId: 'pm', summary: 'review'}] });
+      else call('w', 'agora_handoff', { action: 'request', items: [{handlerAgentId: 'pm', summary: 'review'}] });
     },
   });
   const call = roleTools(a);

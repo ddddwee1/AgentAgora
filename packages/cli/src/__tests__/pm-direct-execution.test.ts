@@ -48,10 +48,11 @@ async function setup() {
     router.callTool(auth.issue(principal), tool, args);
   const handoff = (principal: AgentPrincipal, args: Record<string, unknown>) => call(principal, 'agora_handoff', args);
   function delegate(overrides: Record<string, unknown> = {}, caller = chief) {
-    return handoff(caller, {
+    const res=call(caller,'agora_collaborate',{
       action: 'delegate', review: 'required', commandId: 'give', waveId: 'w', projectId: 'p',
-      assignee: pm.agentId, title: 'Fix one typo', acceptanceCriteria: 'Correct spelling', ...overrides,
-    }) as { replayed: boolean; task: StoredTask };
+      agent:pm.agentId,text:'Fix one typo',acceptanceCriteria:'Correct spelling',...overrides,
+    }) as {replayed:boolean;taskIds:string[]};
+    return {replayed:res.replayed,task:store.getTask(res.taskIds[0]!)!};
   }
   const run = (...args: string[]) => runCli(['run', '--wave', 'w', '--socket', socketPath, ...args], {
     stdout: () => {}, stderr: () => {},
@@ -100,15 +101,15 @@ describe('PM execution and explicit Worker requests', () => {
     expect(a.store.getWave('w')).toMatchObject({ status: 'succeeded', totalTurnsUsed: 2, activeDurationMs: 37 });
     expect(a.store.listDirectoryLocks()).toEqual([]);
     expect(a.stats().worker.active).toBe(0);
-    expect(a.sessions.mock.calls[1]![0].systemPrompt).toContain('requestedWorkerIds');
+    expect(a.sessions.mock.calls[1]![0].systemPrompt).toContain('agora_collaborate');
   });
 
   it('honours explicit creation on simple tasks before dispatch and on retries without replacing members', async () => {
     const a = await setup();
-    const request = { requestedWorkerIds: ['p/w1', 'p/w2'] };
+    const request = { team:[{id:'p/w1'},{id:'p/w2'}] };
     a.delegate(request);
     expect(a.delegate(request).replayed).toBe(true);
-    expect(a.workers().map(p => p.agentId).sort()).toEqual(request.requestedWorkerIds);
+    expect(a.workers().map(p => p.agentId).sort()).toEqual(request.team.map(m=>m.id));
     a.onTurn.mockImplementation(async ctx => {
       if (ctx.hostSessionId === 'a:p/pm') {
         expect(ctx.prompt).toContain('p/w3');
@@ -131,7 +132,7 @@ describe('PM execution and explicit Worker requests', () => {
 
   it('lets a PM delegate, review and resume with the accepted Worker version using a single execution slot', async () => {
     const a = await setup();
-    const { task } = a.delegate({ requestedWorkerIds: ['p/editor'] });
+    const { task } = a.delegate({ team:[{id:'p/editor'}] });
     const worker = a.store.getPrincipal('p/editor')!;
     a.onTurn.mockImplementation(async ctx => {
       const caller = a.store.getPrincipal(ctx.hostSessionId.slice(2))!;
@@ -142,10 +143,7 @@ describe('PM execution and explicit Worker requests', () => {
         expect(a.store.getTask(task.taskId)?.status).toBe('waiting_dependency');
         a.handoff(worker, { action: 'submit_artifact', versionRef: 'draft-v1', checksPassed: true });
       } else if (ctx.prompt.includes('mode=initial')) {
-        const child = a.delegate({ commandId: 'edit', assignee: worker.agentId }, a.pm).task;
-        a.call(caller, 'agora_dependency', {
-          action: 'request', items:[{targetTaskId:child.taskId, handlerAgentId:worker.agentId}],
-        });
+        a.call(caller,'agora_collaborate',{action:'delegate',agent:worker.agentId,text:'edit',review:'required'});
       } else {
         expect(ctx.prompt).toContain('mode=resume');
         expect(ctx.prompt).toContain('draft-v1');
@@ -163,7 +161,7 @@ describe('PM execution and explicit Worker requests', () => {
   it('rejects invalid requests before creating any members or tasks and defaults a self-assigned PM task to Chief', async () => {
     const a = await setup();
     for (const requestedWorkerIds of [[], [''], ['p/bad id'], ['p/w', 'p/w'], ['p/w', 'p/pm'], 'p/w']) {
-      expect(() => a.delegate({ requestedWorkerIds })).toThrow();
+      expect(() => a.delegate({team:Array.isArray(requestedWorkerIds)?requestedWorkerIds.map(id=>({id})):requestedWorkerIds})).toThrow();
     }
     expect(() => a.delegate({ acceptor: a.pm.agentId })).toThrow(PolicyForbiddenError);
     expect(() => a.delegate({ projectId: 'other' })).toThrow(PolicyForbiddenError);
@@ -175,12 +173,12 @@ describe('PM execution and explicit Worker requests', () => {
 
   it('shares Worker capacity and directory locks, leaving the coordination pool available and read-only', async () => {
     const a = await setup();
-    const { task } = a.delegate({ requestedWorkerIds: ['p/w'] });
-    const same = a.delegate({ commandId: 'worker', assignee: 'p/w' }, a.pm).task;
+    const { task } = a.delegate({ team:[{id:'p/w'}] });
+    const same = a.delegate({ commandId: 'worker', agent: 'p/w' }, a.pm).task;
     const otherPm = a.orch.topologyManager.createProject(a.chief, 'q', {
       projectId: 'q', name: 'Q', rootDir: join(a.rootDir, '..', 'q'), engineKind: 'scripted-mock',
     }).pmPrincipal;
-    const other = a.delegate({ commandId: 'other', projectId: 'q', assignee: otherPm.agentId }).task;
+    const other = a.delegate({ commandId: 'other', projectId: 'q', agent: otherPm.agentId }).task;
     const prompt = 'coordinate';
     a.onTurn.mockImplementation(async ctx => {
       if (ctx.prompt !== 'execute') return;

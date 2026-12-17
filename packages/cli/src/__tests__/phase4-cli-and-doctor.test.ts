@@ -139,8 +139,7 @@ describe('Phase 4 CLI (`doctor`, `library`, `worktree`, `preset`) & `agora_libra
       const found = await execCli(['library','search','休假','提前','--project','p1','--socket',socketPath]);
       expect(JSON.parse(found.stdout)).toMatchObject({scope:'project',hits:[{line:2, path:'knowledge/guide.md'}]});
       const {ref} = JSON.parse(found.stdout).hits[0];
-      expect(await router.callTool(token,'agora_more',{name:'agora_library',
-        arguments:{action:'search',scope:'project',query:'休假'}})).toMatchObject({hits:[{ref}]});
+      expect(await router.callTool(token,'agora_library',{action:'search',scope:'project',query:'休假'})).toMatchObject({hits:[{ref}]});
       writeFileSync(join(notes,'guide.md'),'更新正文');
       const gone = await execCli(['library','read','knowledge/guide.md','--project','p1','--ref',ref,'--socket',socketPath]);
       expect(gone.code).toBe(1);

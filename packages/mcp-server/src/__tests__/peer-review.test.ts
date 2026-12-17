@@ -67,12 +67,12 @@ it.each(['pass', 'revise', 'unchanged'])('uses one task for author and assigned 
     }
     const { waveId } = orch.store.createWave({ goal: 'deliver' });
     router = new RoleScopedMcpRouter(orch, auth);
-    const delegate = (reviewerWorkerId: string) => router.callTool(auth.issue(pm), 'agora_handoff', {
-      action: 'delegate', assignee: 'p/author', reviewerWorkerId, waveId, title: 'deliver', acceptanceCriteria: 'deliver',
-    }) as { task: { taskId: string } };
+    const delegate = (reviewerWorkerId: string) => router.callTool(auth.issue(pm), 'agora_collaborate', {
+      action: 'delegate', agent: 'p/author', reviewerWorkerId, waveId, text: 'deliver', acceptanceCriteria: 'deliver',
+    }) as {taskIds:string[]};
     expect(() => delegate('author')).toThrow(PolicyForbiddenError);
     expect(() => delegate('other/reviewer')).toThrow(PolicyForbiddenError);
-    taskId = delegate('reviewer').task.taskId;
+    taskId = delegate('reviewer').taskIds[0]!;
     await expect(orch.dispatchCoordinationTurn('p/reviewer', {
       prompt: '[COORD:REVIEW_ARTIFACT] artifactId=not-authorized', waveId,
     })).rejects.toThrow(PolicyForbiddenError);

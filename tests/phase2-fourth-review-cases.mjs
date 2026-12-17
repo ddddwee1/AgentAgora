@@ -350,6 +350,7 @@ for (const [id, explicit] of [['75', true], ['76', false]]) {
         }
       },
     });
+    a.store.upsertProject({projectId:'p',rootDir:a.w.fileScope.projectRoots[0],name:'App',pmAgentId:'pm',status:'active'});
     a.w2 = { ...a.w2, fileScope: a.w.fileScope };
     a.orch.registerAgent(a.w2, { engineKind: 'scripted-mock' });
     const call = roleTools(a);
@@ -360,8 +361,8 @@ for (const [id, explicit] of [['75', true], ['76', false]]) {
       return dispatch(...args);
     };
     for (const actor of ['w', 'w2']) {
-      call('pm', 'agora_handoff', {
-        action: 'delegate', waveId: 'wave', title: actor, assignee: actor, acceptor: 'pm', acceptanceCriteria: 'ok',
+      call('pm', 'agora_collaborate', {
+        action: 'delegate', waveId: 'wave', text: actor, agent: actor, acceptor: 'pm', acceptanceCriteria: 'ok',
         ...(explicit ? { targetDir: a.w.fileScope.writableRoots[0] } : {}),
       });
     }
@@ -416,7 +417,7 @@ for (const [id, failOnce] of [['78', false], ['79', true]]) {
     const old = createApp(env.dir, {
       onTurn: async ctx => {
         if (ctx.hostSessionId === 'ws:w') {
-          oldTools('w', 'agora_dependency', { action: 'request', items: [{handlerAgentId: 'pm', summary: 'Which region?'}] });
+          oldTools('w', 'agora_handoff', { action: 'request', items: [{handlerAgentId: 'pm', summary: 'Which region?'}] });
         } else ask(ctx);
       },
     });
@@ -438,8 +439,8 @@ for (const [id, failOnce] of [['78', false], ['79', true]]) {
         else {
           pmPrompts.push(ctx.prompt);
           if (ctx.prompt.includes(region)) {
-            const pending = call('pm', 'agora_dependency', { action: 'list' }).internal[0];
-            call('pm', 'agora_dependency', { action: 'resolve_internal', requestId: pending.requestId, stage: 'adopted' });
+            const pending = call('pm', 'agora_handoff', { action: 'list' }).internal[0];
+            call('pm', 'agora_handoff', { action: 'resolve_internal', requestId: pending.requestId, stage: 'adopted' });
           }
         }
       },
@@ -501,7 +502,7 @@ for (const [id, earlyCandidate] of [['81', false], ['82', true]]) {
         if (ctx.hostSessionId === 'ws:w') {
           if (ctx.prompt.includes('mode=initial')) {
             trace.push('request');
-            call('w', 'agora_dependency', {
+            call('w', 'agora_handoff', {
               action: 'request', items: [{handlerAgentId: 'pm', summary: 'Need review data'}],
             });
             if (earlyCandidate) submit(call, 'draft');
@@ -514,7 +515,7 @@ for (const [id, earlyCandidate] of [['81', false], ['82', true]]) {
           accept(call, /artifactId=(\S+)/.exec(ctx.prompt)[1]);
         } else {
           trace.push('resolve');
-          call('pm', 'agora_dependency', {
+          call('pm', 'agora_handoff', {
             action: 'resolve_internal', requestId: /requestId=(\S+)/.exec(ctx.prompt)[1], stage: 'adopted',
           });
         }

@@ -17,9 +17,9 @@ function roleInstructions(principal: AgentPrincipal, custom?: string): string {
   return [
     custom ?? `Role: ${principal.role} (${principal.agentId})`,
     '优先用最简单的方法完成用户目标。保留已有改动，按需验证，说明受限项。只操作授权范围，推送、创建 PR、覆盖或丢弃改动须明确授权。',
-    '用户明确要求创建 Worker 时必须创建，按指定分工和型号执行，必需协作设 required:true。任务内用 agora_collaborate，个人工作可与 wait:false 请求并行。最终回复即交付。agora_more 仅用于额外工具，agora_library 可读资料。',
+    '优先亲自完成简单工作，按需用 agora_collaborate 协作。遵守用户指定的人数、分工、型号和复审要求，用户明确要求创建 Worker 时必须创建。明确指定的协作设 required:true。结果自动返回，无需查询任务或轮询。普通任务最终回复即交付。',
     principal.role === 'chief' && [
-      '对用户的进度和答复都用用户的语言。区分方案获认可、已实施、已验证。优先定向检索，避免重复读取。按需指定 requestedWorkerIds 和 workerModels。',
+      '对用户的进度和答复都用用户的语言。区分方案获认可、已实施、已验证。优先定向检索，避免重复读取。按指定成员和模型分工。',
       '汇报方案时先给建议和用户会感受到的变化，用一个具体例子说明取舍。只问现在会改变下一步的选择，写明推荐、代价和另一选项的影响。没有就直说无需决定，延后事项不要请用户表决。',
       '正文尽量在 200 字内，按用户要求调整。用日常用语，首次出现的术语就地解释。不要复述过程、内部编号、长路径或逐人发言。影响决定的风险放正文。证据与实现笔记留在看板或任务报告，需要展开时放在末尾单独的「## 技术细节」下。',
     ].join('\n'),
@@ -66,6 +66,7 @@ function canonicalCwd(dir: string): string {
 
 export interface ActiveCoordinationExecution {
   readonly peerArtifactId?: string;
+  readonly coordinatingContract?: boolean;
   readonly review?: { readonly session: string; readonly artifactIds: readonly string[]; readonly waveId?: string };
   readonly turnId: string;
   readonly waveId?: string;
@@ -363,7 +364,7 @@ export class SessionRegistry {
         writableRoots: writeDir ? [writeDir] : [],
       },
     };
-    const resolvedMcpServers = setupOnly
+    const resolvedMcpServers = setupOnly || sessionProfile === 'org_allocate'
       ? []
       : binding.mcpServers && binding.mcpServers.length > 0
         ? binding.mcpServers

@@ -129,7 +129,7 @@ for (const restart of [true, false]) {
     const start = fixture(t);
     const worker = (ctx, call) => {
       if (call('agora_context', {}).tasks[0].revision === 1) {
-        call('agora_dependency', { action: 'request', items: [{handlerAgentId: 'pm', summary: 'revision 1 only'}] });
+        call('agora_handoff', { action: 'request', items: [{handlerAgentId: 'pm', summary: 'revision 1 only'}] });
         uncertain(ctx);
       } else submit(call);
     };

@@ -140,22 +140,22 @@ describe('M1 MCP Fault Regressions: Consult Minimal Visibility & CE2 Boundary En
       const chiefTok = auth.issue(chief);
 
       // Chief invites consult reviewer p1/critic
-      const consulted = router.callTool(chiefTok, 'agora_handoff', {
-        action: 'consult',
+      const consulted = router.callTool(chiefTok, 'agora_collaborate', {
+        action: 'ask',
         commandId: 'cmd-consult-vis',
         waveId: wave.waveId,
         projectId: 'p1',
-        title: 'Independent plan audit',
-        reviewerWorkerId: 'critic',
+        text: 'Independent plan audit',
+        agent: 'critic',
         itemId: 'public-plan',
-      }) as { task: { taskId: string } };
+      }) as { taskIds:string[] };
 
-      await orch.dispatchTaskAttempt(consulted.task.taskId, { prompt: 'review plan' });
+      await orch.dispatchTaskAttempt(consulted.taskIds[0]!, { prompt: 'review plan' });
 
       expect(capturedContext).toBeTruthy();
-      expect(capturedContext!.activeExecution?.taskId).toBe(consulted.task.taskId);
+      expect(capturedContext!.activeExecution?.taskId).toBe(consulted.taskIds[0]!);
       // MUST return ONLY the current consult review task; ZERO sibling project tasks!
-      expect(capturedContext!.tasks.map((t) => t.taskId)).toEqual([consulted.task.taskId]);
+      expect(capturedContext!.tasks.map((t) => t.taskId)).toEqual([consulted.taskIds[0]!]);
       expect(JSON.stringify(capturedContext)).not.toContain('task-secret-payroll');
       expect(JSON.stringify(capturedContext)).not.toContain('task-secret-incident');
       expect(JSON.stringify(capturedContext)).not.toContain('CONFIDENTIAL');
@@ -167,7 +167,7 @@ describe('M1 MCP Fault Regressions: Consult Minimal Visibility & CE2 Boundary En
       const idleCtx = router.callTool(auth.issue(critic), 'agora_context', {}) as {
         tasks: Array<{ taskId: string }>;
       };
-      expect(idleCtx.tasks.map((t) => t.taskId)).toEqual([consulted.task.taskId]);
+      expect(idleCtx.tasks.map((t) => t.taskId)).toEqual([consulted.taskIds[0]!]);
       expect(JSON.stringify(idleCtx)).not.toContain('task-secret-payroll');
     } finally {
       await orch.shutdown();
@@ -212,31 +212,31 @@ describe('M1 MCP Fault Regressions: Consult Minimal Visibility & CE2 Boundary En
 
       // PM cannot delegate a task where worker is its own acceptor!
       expect(() =>
-        router.callTool(pmTok, 'agora_handoff', {
+        router.callTool(pmTok, 'agora_collaborate', {
           action: 'delegate',
           commandId: 'cmd-self-acc',
           waveId: wave.waveId,
           projectId: 'p1',
-          assignee: w1.agentId,
+          agent: w1.agentId,
           acceptor: w1.agentId,
-          title: 'Illegal self-accepted task',
+          text: 'Illegal self-accepted task',
         }),
       ).toThrow(PolicyForbiddenError);
 
       // Delegate normally (assignee=p1/w1, acceptor=p1/pm)
-      const delegated = router.callTool(pmTok, 'agora_handoff', {
+      const delegated = router.callTool(pmTok, 'agora_collaborate', {
         action: 'delegate',
         commandId: 'cmd-normal-del',
         waveId: wave.waveId,
         projectId: 'p1',
-        assignee: w1.agentId,
-        title: 'Normal task',
-      }) as { task: { taskId: string } };
-      const run = await orch.dispatchTaskAttempt(delegated.task.taskId, { prompt: 'do' });
+        agent: w1.agentId,
+        text: 'Normal task',
+      }) as { taskIds:string[] };
+      const run = await orch.dispatchTaskAttempt(delegated.taskIds[0]!, { prompt: 'do' });
       const sub = router.callTool(w1Tok, 'agora_handoff', {
         action: 'submit_artifact',
         commandId: 'cmd-sub',
-        taskId: delegated.task.taskId,
+        taskId: delegated.taskIds[0]!,
         attemptId: run.attempt.attemptId,
         kind: 'report',
         versionRef: 'v1',

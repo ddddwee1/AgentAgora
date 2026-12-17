@@ -525,7 +525,7 @@ test('M2-F5-YAML · 运行期切模不回写 YAML，promote 默认继承声明�
   f.setOnTurn(async () => {
     router.callTool(auth.issue(chief), 'agora_configure', {
       action: 'promote',
-      agentId: 'core/r-pin',
+      agent: 'core/r-pin',
       pinRuntimeModel: true,
     });
   });
@@ -664,7 +664,7 @@ test('M2-R3-REGRESSIONS · 手动合并崩溃禁旧候选结项、observe只读�
   // R1-P1-5: real MCP pm-dm:cli__core directed message delivered by production WaveDriver in isolated pm-dm scope
   const auth = new AgentTokenAuthority('r3m-mcp-secret-key-01');
   const router = new RoleScopedMcpRouter(r1, auth);
-  const dmSent = router.callTool(auth.issue(pm1), 'agora_send', {
+  const dmSent = router.callTool(auth.issue(pm1), 'agora_collaborate', {action:'message',
     scopeId: 'pm-dm:cli__core',
     agent: 'cli/pm',
     text: '[R3M_PM_DM_MSG]',

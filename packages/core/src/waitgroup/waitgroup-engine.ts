@@ -393,7 +393,10 @@ export class WaitGroupEngine extends ExternalDependencies {
         if (!handler || !handler.active) deny(`Unknown or inactive handler "${item.handlerAgentId}"`);
         if (verified.role === 'worker' && handler.projectId !== verified.projectId &&
             !(item.targetTaskId && this.store.getTask(item.targetTaskId)?.helper?.parent === task.taskId &&
-              this.policyGate.sharesCheckout(handler.projectId, verified.projectId)))
+              (this.policyGate.sharesCheckout(handler.projectId, verified.projectId) ||
+                (this.policyGate.canContact(handler.projectId,verified.projectId) &&
+                  this.store.getTask(item.targetTaskId)?.readOnly === true &&
+                  this.store.getTask(item.targetTaskId)?.assignee === handler.agentId))))
           deny(`Worker "${verified.agentId}" cannot register dependency directly with cross-project agent "${item.handlerAgentId}"`);
       }
 

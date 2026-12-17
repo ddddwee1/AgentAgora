@@ -49,13 +49,13 @@ projects:
   const auth = new AgentTokenAuthority('workspace-integration');
   function handoff(agent: string, args: Record<string, unknown>) {
     const router = new RoleScopedMcpRouter(org, auth);
-    return router.callTool(auth.issue(org.store.getPrincipal(agent)!), 'agora_handoff', args);
+    return router.callTool(auth.issue(org.store.getPrincipal(agent)!), ['review','ask','delegate'].includes(String(args.action))?'agora_collaborate':'agora_handoff', args);
   }
   const complete: ScriptedTurnHandler = async ctx => {
     const agent = ctx.hostSessionId.split(':')[1]!;
     if (ctx.prompt.startsWith('[LAUNCH]')) {
       handoff(agent, { action: 'delegate', waveId: /waveId=(\S+)/.exec(ctx.prompt)![1], projectId: 'p',
-        title: 'change', assignee: 'p/pm', acceptanceCriteria: 'done' });
+        text: 'change', agent: 'p/pm', acceptanceCriteria: 'done' });
     } else if (ctx.prompt.startsWith('[TASK')) {
       handoff(agent, { action: 'submit_artifact', kind: 'report', versionRef: 'ok', checksPassed: true,
         ...(ctx.prompt.includes('[FORMAL_REVIEW]') ? { verdict: 'accepted', evidence: 'Verified the supplied version' } : {}) });
@@ -92,7 +92,7 @@ projects:
       finalText: text, timestamp: clock.now() });
   });
   const collaborate = (agent: string, args: Record<string,unknown>) => new RoleScopedMcpRouter(org, auth)
-    .callTool(auth.issue(org.store.getPrincipal(agent)!), 'agora_collaborate', args) as {
+    .callTool(auth.issue(org.store.getPrincipal(agent)!), ['read','write'].includes(String(args.action))?'agora_board':'agora_collaborate', args) as {
       taskIds: string[]; waiting?: boolean; results?: {evidence:string}[]; revision?:number; content?:Record<string,string>;
     };
   return { cli, collaborate, repo, socketPath, configFile, propose, get org() { return org; }, open, turns, handoff,
@@ -177,7 +177,7 @@ it('rotates cross-review once per submission, survives restarts and includes the
   await a.restart();
   a.turns.mockImplementationOnce(async ctx => {
     a.handoff('chief', { action: 'delegate', waveId: /waveId=(\S+)/.exec(ctx.prompt)![1],
-      projectId: 'web', title: 'second', assignee: 'web/pm' });
+      projectId: 'web', text: 'second', agent: 'web/pm' });
   });
   const next = await a.cli('run', 'second');
   expect(next.code, next.err).toBe(0);
@@ -325,8 +325,8 @@ it('dispatches a TUI conversation only on actual handoff and supports per-Worker
   await a.cli('auto', '只讨论');
   expect(a.org.store.listWaves()).toEqual([]);
   a.turns.mockImplementationOnce(async () => {
-    a.handoff('chief', { action: 'delegate', projectId: 'p', assignee: 'p/pm', title: 'start',
-      requestedWorkerIds: ['p/editor', 'p/tester'], workerModels: [
+    a.handoff('chief', { action: 'delegate', projectId: 'p', agent: 'p/pm', text: 'start',
+      team: [
         { id: 'p/editor', adapter: 'codex-app-server', model: 'editor', effort: 'high' },
         { id: 'p/tester', adapter: 'agy-acp', model: 'tester' },
       ] });
@@ -547,11 +547,10 @@ it('passes an explicitly named Astra reviewer a frozen plan, returns directly to
   store.upsertBoardItem({ scopeId: 'council', itemId: 'plan', content: { plan: 'revision-one' }, updatedBy: 'agent:chief' });
   store.upsertBoardItem({ scopeId: 'council', itemId: 'other', content: { plan: 'private-other-item' }, updatedBy: 'agent:chief' });
   a.turns.mockImplementationOnce(async () => {
-    const args = { action: 'consult', projectId: 'p', title: '独立审核', reviewerWorkerId: 'critic', itemId: 'plan', workerModels: [{id:'critic',adapter:'codex-app-server', model:'gpt-6.3-astra', effort:'xhigh'}] };
-    expect(() => a.handoff('chief', { ...args, workerModels: [{id:'typo', adapter:'codex-app-server'}] })).toThrow();
+    const args = { action: 'ask', projectId: 'p', text: '独立审核', itemId: 'plan', members: [{id:'critic',adapter:'codex-app-server', model:'gpt-6.3-astra', effort:'xhigh'}] };
+    expect(() => a.handoff('chief', { ...args, members: [{id:'bad id', adapter:'codex-app-server'}] })).toThrow();
     expect(a.handoff('chief', args)).toMatchObject({
-      reviewer: { agentId: 'p/critic', model: 'gpt-6.3-astra', effort: 'xhigh' },
-      task: { readOnly: true, acceptor: 'chief', assignee: 'p/critic' },
+      members: [{agentId:'p/critic', model:'gpt-6.3-astra',effort:'xhigh'}],
     });
     store.upsertBoardItem({ scopeId: 'council', itemId: 'plan', content: { plan: 'revision-two' }, updatedBy: 'agent:chief' });
   });
@@ -571,8 +570,8 @@ it('pins a model by local member name without silently changing delegate to cons
   const a = await setup();
   const { store } = a.org;
   a.turns.mockImplementationOnce(async () => {
-    a.handoff('chief', { action: 'delegate', projectId: 'p', assignee: 'p/pm', title: '互审计划',
-      readOnly: true, requestedWorkerIds: ['p/reviewer'], workerModels: [{ id:'reviewer', adapter:'codex-app-server', model:'gpt-6.3-astra', effort:'xhigh' }] });
+    a.handoff('chief', { action: 'delegate', projectId: 'p', agent: 'p/pm', text: '互审计划',
+      readOnly: true, team: [{ id:'reviewer', adapter:'codex-app-server', model:'gpt-6.3-astra', effort:'xhigh' }] });
   });
   const out = await a.cli('auto', '使用 gpt-6.3-astra xhigh 审核');
   expect(out.code, out.err).toBe(0);
@@ -610,10 +609,10 @@ it('surfaces a reorg over CLI and lets Chief return an allocation for the user t
   const call = (agent: string, action: string, allocation?: object) =>
     router.callTool(authority.issue(a.org.store.getPrincipal(agent)!), 'agora_reorg', { action, reorgId, allocation });
   expect(() => call('p/pm', 'status')).toThrow();
-  await expect(call('chief', 'start')).rejects.toThrow(/确认/);
+  expect(() => call('chief', 'start')).toThrow();
   a.turns.mockImplementationOnce(async ctx => {
     expect(ctx.prompt).toContain('ORG_ALLOCATE');
-    await call('chief', 'submit_allocation', { onboardingBriefs: { p: 'Docs' } });
+    ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:Date.now(),finalText:JSON.stringify({onboardingBriefs:{p:'Docs'}})});
   });
   const started = await a.cli('reorg', 'start', reorgId);
   expect(started.code, started.err).toBe(0);
@@ -697,8 +696,8 @@ it.each(['main', 'web'])('sets up %s with no PM, persists it, and dispatches dir
   expect(consult.code, consult.err).toBe(0);
   expect(consult.data.deliveries[0].assignee).toBe(id + '/writer');
   a.turns.mockImplementationOnce(async () => {
-    a.handoff('chief', { action: 'delegate', projectId: id, title: 'direct', assignee: id + '/writer',
-      requestedWorkerIds: [id + '/critic'], reviewerWorkerId: 'critic' });
+    a.handoff('chief', { action: 'delegate', projectId: id, text: 'direct', agent: id + '/writer',
+      team: [{id:id + '/critic'}], reviewerWorkerId: 'critic' });
   });
   const peer = await a.cli('auto', 'work together');
   expect(peer.code, peer.err).toBe(0);
@@ -820,7 +819,7 @@ it('registers two questions as one wait, resumes once, and never wakes a recipie
   const calls: string[] = [];
   const errors: unknown[] = [];
   const ask = (id: string, args: Record<string,unknown>) => router.callTool(authority.issue(a.org.store.getPrincipal(id)!),
-    'agora_collaborate',args);
+    ['read','write'].includes(String(args.action))?'agora_board':'agora_collaborate',args);
   a.turns.mockImplementation(async c => {
     const id = c.hostSessionId.split(':')[1]!;
     calls.push(id);
@@ -828,7 +827,7 @@ it('registers two questions as one wait, resumes once, and never wakes a recipie
       if (id === 'p/pm' && calls.length === 1) {
         ask(id,{ action:'spawn', agent:'helper' });
         ask(id,{ action:'message', agent:'helper', text:'Only a note' });
-        const request = { action:'ask', commandId:'request', agents:['named','helper'], text:'check' };
+        const request = { action:'ask', commandId:'request', members:[{id:'named'},{id:'helper'}], text:'check' };
         expect(ask(id,request)).toMatchObject({replayed:false});
         expect(ask(id,request)).toMatchObject({replayed:true});
       } else if (id === 'p/pm') {
@@ -927,8 +926,8 @@ it('uses disjoint real directories for two writers without preparing any worktre
   const {store} = a.org;
   const {waveId} = store.createWave({goal:'independent edits'});
   const delegate = (scopeDir: string, assignee: string) => a.handoff('chief', {
-    action:'delegate', waveId, projectId:'p', assignee, title:scopeDir, scopeDir,
-    requestedWorkerIds: assignee === 'p/extra' ? [assignee] : undefined,
+    action:'delegate', waveId, projectId:'p', agent:assignee, text:scopeDir, scopeDir,
+    team: assignee === 'p/extra' ? [{id:assignee}] : undefined,
   });
   expect(() => delegate('..','p/named')).toThrow();
   expect(() => delegate('.git','p/named')).toThrow();
@@ -1014,7 +1013,7 @@ it('starts background requests before the caller yields and returns completed wo
         const call = (args:Record<string,unknown>) => a.collaborate(id,args);
         call({action:'spawn', agent:'assistant'});
         call({action:'message', agent:'chief', text:'progress note'});
-        call({action:'share', itemId:'plan', revision:0, patch:{choice:'A', keep:'kept'}});
+        call({action:'write', itemId:'plan', revision:0, patch:{choice:'A', keep:'kept'}});
         const bg = call({action:'review', agent:'assistant', itemId:'plan', text:'check plan', wait:false});
         expect(bg.waiting).toBe(false);
         expect(a.org.store.listWaitGroups()).toHaveLength(0);
@@ -1023,15 +1022,15 @@ it('starts background requests before the caller yields and returns completed wo
         expect(answer?.evidence).toContain('verified');
         expect(answer).toMatchObject({author:'p/assistant',material:{assigned:1,read:1,current:2,needsReview:true}});
         expect(answer).not.toHaveProperty('evidenceRef');
-        expect(() => call({action:'share',itemId:'plan',revision:1,patch:{choice:'stale'}})).toThrow();
-        expect(call({action:'share',itemId:'plan'})).toMatchObject({revision:2,content:{choice:'B',keep:'kept'}});
+        expect(() => call({action:'write',itemId:'plan',revision:1,patch:{choice:'stale'}})).toThrow();
+        expect(call({action:'read',itemId:'plan'})).toMatchObject({revision:2,content:{choice:'B',keep:'kept'}});
         order.push('continued');
       } else {
         expect(c.prompt).toContain('plan');
         expect(c.prompt).not.toContain('kept');
-        const item = a.collaborate(id, {action:'share',itemId:'plan'});
+        const item = a.collaborate(id, {action:'read',itemId:'plan'});
         expect(item.content?.choice).toBe('A');
-        a.collaborate(id,{action:'share',itemId:'plan',revision:item.revision,patch:{choice:'B'}});
+        a.collaborate(id,{action:'write',itemId:'plan',revision:item.revision,patch:{choice:'B'}});
         expect(() => a.collaborate(id,{action:'review',agent:'pm',text:'edit',fix:true})).toThrow();
         expect(() => a.collaborate(id,{action:'ask',agent:'named',text:'cycle'})).toThrow();
       }
@@ -1182,10 +1181,10 @@ it('exposes only relevant tools and can assign an independent Worker directly du
         router.callTool(token, 'agora_handoff', {action:'review_artifact',
           artifactId:/artifactId=(\S+)/.exec(c.prompt)![1], verdict:'accepted'});
       } else {
-        expect(tools.sort()).toEqual(['agora_collaborate','agora_commit','agora_context','agora_more']);
+        expect(tools.sort()).toEqual(['agora_board','agora_collaborate','agora_commit','agora_context','agora_library']);
         if (turns.length === 1) {
-          expect(() => router.callTool(token, 'agora_more', {name:'agora_configure'})).toThrow();
-          a.collaborate(id,{action:'spawn', agents:['author','checker']});
+          expect(() => router.callTool(token,'agora_configure',{action:'list'})).toThrow();
+          a.collaborate(id,{action:'spawn', members:[{id:'author'},{id:'checker'}]});
           const work = {action:'delegate',agent:'author',text:'write proposal'};
           expect(() => a.collaborate(id,{...work,reviewerWorkerId:'author'})).toThrow();
           a.collaborate(id,{...work,reviewerWorkerId:'checker'});
@@ -1239,15 +1238,15 @@ it.each(['auto','chat'] as const)('shows the provider failure without delivering
 
 it('lets a fresh workspace invite a panel atomically from one Chief consult', async () => {
   const a=await setup(true);
-  const args={action:'consult',commandId:'dual',projectId:'main',title:'review plan',
-    workerModels:[{id:'gpt',adapter:'codex-app-server'},{id:'gemini',adapter:'agy-acp'}]};
+  const args={action:'review',commandId:'dual',projectId:'main',text:'review plan',
+    members:[{id:'gpt',adapter:'codex-app-server'},{id:'gemini',adapter:'agy-acp'}]};
   a.turns.mockImplementationOnce(async ctx=>{
-    expect(() => a.handoff('chief',{...args,workerModels:[args.workerModels[0],{id:'bad',adapter:'missing'}]})).toThrow();
+    expect(() => a.handoff('chief',{...args,members:[args.members[0],{id:'bad',adapter:'missing'}]})).toThrow();
     expect(a.org.store.getPrincipal('main/gpt')).toBeNull();
     const first = a.handoff('chief',args);
-    expect(first).toMatchObject({replayed:false,reviews:[
-      {reviewer:{agentId:'main/gpt',engineKind:'codex-app-server'}},
-      {reviewer:{agentId:'main/gemini',engineKind:'agy-acp'}},
+    expect(first).toMatchObject({replayed:false,members:[
+      {agentId:'main/gpt',engineKind:'codex-app-server'},
+      {agentId:'main/gemini',engineKind:'agy-acp'},
     ]});
     expect(a.handoff('chief',args)).toMatchObject({replayed:true});
     ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:100,finalText:'review requested'});
@@ -1284,14 +1283,14 @@ it('carries only the selected draft into two read-only rounds, then returns the 
       if (id==='chief' && round===1) {
         board({action:'write',itemId:'plan',text:'pinned draft',revision:0});
         board({action:'write',itemId:'private',revision:0,text:'unrelated material'});
-        const request={action:'consult',projectId:'main',itemId:'plan',title:'Review',
-          workerModels:[{id:'codex',adapter:'codex-app-server'},{id:'gemini',adapter:'agy-acp'}]};
-        expect(()=>a.handoff('chief',{...request,workerModels:[request.workerModels[0],request.workerModels[0]]})).toThrow();
-        expect(()=>a.handoff('chief',{...request,workerModels:{codex:{adapter:'agy-acp'}}})).toThrow();
+        const request={action:'review',projectId:'main',itemId:'plan',text:'Review',
+          members:[{id:'codex',adapter:'codex-app-server'},{id:'gemini',adapter:'agy-acp'}]};
+        expect(()=>a.handoff('chief',{...request,members:[request.members[0],request.members[0]]})).toThrow();
+        expect(()=>a.handoff('chief',{...request,members:{codex:{adapter:'agy-acp'}}})).toThrow();
         a.handoff('chief',request);
         board({action:'write',itemId:'plan',text:'changed later',revision:1});
       } else if (id==='chief' && round===2) {
-        const item=a.collaborate(id,{action:'share',itemId:'plan'});
+        const item=a.collaborate(id,{action:'read',itemId:'plan'});
         expect(item.content?.text).toBe('pinned draft');
         expect(ctx.prompt).toContain('"scope":"council","itemId":"plan","read":1,"current":2,"needsReview":true');
         expect(ctx.prompt).toContain('勿当作最新稿已通过');
@@ -1303,9 +1302,9 @@ it('carries only the selected draft into two read-only rounds, then returns the 
         const token=auth.issue(store.getPrincipal(id)!);
         expect(router.callTool(token,'agora_context',{evidenceRef:report.artifactId})).toMatchObject({evidence:longReport});
         expect(()=>router.callTool(token,'agora_context',{evidenceRef:'not-in-this-task'})).toThrow();
-        a.collaborate(id,{action:'share',itemId:'plan',revision:item.revision,text:'updated after review'});
-        expect(()=>a.collaborate(id,{action:'review',agents:reviewers,text:'stale',itemId:'plan',revision:1})).toThrow(/Revision conflict/);
-        a.collaborate(id,{action:'review',agents:reviewers,text:'cross-check',itemId:'plan',required:true});
+        a.collaborate(id,{action:'write',itemId:'plan',revision:item.revision,text:'updated after review'});
+        expect(()=>a.collaborate(id,{action:'review',members:reviewers.map(id=>({id})),text:'stale',itemId:'plan',revision:1})).toThrow(/Revision conflict/);
+        a.collaborate(id,{action:'review',members:reviewers.map(id=>({id})),text:'cross-check',itemId:'plan',required:true});
       } else if (id==='chief') {
         for(const agent of reviewers)expect(ctx.prompt).toContain(agent+' round 2');
         expect(ctx.prompt).toContain('"scope":"task","itemId":"plan","assigned":2,"read":2,"current":2,"needsReview":false');
@@ -1340,7 +1339,7 @@ it('propagates a failed required panel member without a stuck summary or a false
   const a=await setup(true);
   a.turns.mockImplementation(async ctx=>{
     const id=ctx.hostSessionId.split(':')[1]!;
-    if(id==='chief') a.handoff(id,{action:'consult',projectId:'main',title:'verify',workerModels:[
+    if(id==='chief') a.handoff(id,{action:'review',projectId:'main',text:'verify',members:[
       {id:'alpha',adapter:'codex-app-server'},{id:'beta',adapter:'agy-acp'},
     ]});
     if(id==='main/beta') ctx.emit({type:'turn.failed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,
@@ -1357,9 +1356,9 @@ it('propagates a failed required panel member without a stuck summary or a false
 it('lets Chief continue with exactly one requested reviewer and asks for a decision-first answer', async () => {
   const a = await setup(true);
   a.turns.mockImplementationOnce(async ctx => {
-    const args = {action:'consult', projectId:'main', title:'review the draft', returnToChief:true,
-      workerModels:[{id:'critic',adapter:'codex-app-server'}]};
-    expect(() => a.handoff('chief',{...args,returnToChief:'true'})).toThrow();
+    const args = {action:'review', projectId:'main', text:'review the draft',
+      members:[{id:'critic',adapter:'codex-app-server'}]};
+    expect(() => a.handoff('chief',{...args,members:[]})).toThrow();
     a.handoff('chief', args);
     ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:100,finalText:'已邀请 GPT'});
   });
@@ -1370,7 +1369,7 @@ it('lets Chief continue with exactly one requested reviewer and asks for a decis
   expect(a.turns.mock.calls.map(([ctx])=>ctx.hostSessionId)).toEqual(['test:chief','test:main/critic','test:chief']);
   expect(a.org.store.listTasks().every(t => t.readOnly)).toBe(true);
   const first = a.turns.mock.calls[0]![0].prompt;
-  expect(first).toContain('returnToChief');
+  expect(first).toContain('agora_collaborate');
   expect(first).not.toContain('id:"gemini"');
   const prompt = a.turns.mock.calls.at(-1)![0].prompt;
   expect(prompt).toContain('草稿可能被误当成正式规则');
@@ -1392,16 +1391,16 @@ it('identifies an updated draft at read time and at resume, without forcing anot
     try {
       if (id==='chief' && !ctx.prompt.includes('acceptedResults=')) {
         call({action:'spawn',agent:'critic'});
-        call({action:'share',itemId:'plan',revision:0,text:'first draft'});
+        call({action:'write',itemId:'plan',revision:0,text:'first draft'});
         call({action:'review',agent:'critic',itemId:'plan',revision:1,text:'verify refund retries'});
-        call({action:'share',itemId:'plan',revision:1,text:'updated draft'});
+        call({action:'write',itemId:'plan',revision:1,text:'updated draft'});
       } else if (id==='main/critic') {
         expect(ctx.prompt).toContain('"assigned":1,"current":2');
         expect(ctx.prompt).toContain('派单后材料已变化');
-        expect(()=>call({action:'share',itemId:'plan',revision:1})).toThrow(/Revision conflict/);
-        expect(call({action:'share',itemId:'plan'})).toMatchObject({assigned:1,revision:2,notice:expect.any(String),
+        expect(()=>call({action:'read',itemId:'plan',revision:1})).toThrow(/Revision conflict/);
+        expect(call({action:'read',itemId:'plan'})).toMatchObject({assigned:1,revision:2,notice:expect.any(String),
           content:{text:'updated draft'}});
-        call({action:'share',itemId:'plan',revision:2,text:'draft three'});
+        call({action:'write',itemId:'plan',revision:2,text:'draft three'});
       } else {
         expect(ctx.prompt).toContain('"assigned":1,"read":2,"current":3,"needsReview":true');
         expect(ctx.prompt).toContain('Evidence for v2');

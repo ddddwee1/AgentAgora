@@ -156,8 +156,8 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     // 3) agora_configure(promote) during direct Chief conversation: default vs pinRuntimeModel: true
     turnHandler = async () => {
       const token = auth.issue(chief);
-      router.callTool(token, 'agora_configure', { action: 'promote', agentId: 'p/m-def' });
-      router.callTool(token, 'agora_configure', { action: 'promote', agentId: 'p/m-pin', pinRuntimeModel: true });
+      router.callTool(token, 'agora_configure', { action: 'promote', agent: 'p/m-def' });
+      router.callTool(token, 'agora_configure', { action: 'promote', agent: 'p/m-pin', pinRuntimeModel: true });
     };
     await ws.converse('chief', 'promote helpers', false);
 
@@ -193,7 +193,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     expect(ws.models.list().find((m) => m.agentId === 'p/m-pin')?.model).toBe('gemini-4-carbon-medium');
   });
 
-  it('validates worktree.reconcile params strictly at RPC schema and route layers and enforces approval SHA on direct MCP/RPC merge (P1-1, P1-3)', async () => {
+  it('validates worktree.reconcile params strictly at RPC schema and route layers and enforces approval SHA on direct manager/RPC merge (P1-1, P1-3)', async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-m2-rpc-wt-')));
     const root = join(dir, 'repo');
     const configFile = join(root, 'agora.config.yaml');
@@ -270,7 +270,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
       }
     };
     expect(catchErr(() =>
-      router.callTool(pmATok, 'agora_manage_worker', { action: 'merge_worktree', worktreeId: wtA.worktreeId }),
+      ws.worktreeManager.mergeWorktree(auth.verify(pmATok),'direct-merge-'+wtA.worktreeId,{worktreeId:wtA.worktreeId}),
     )).toMatchObject({ code: 'WORKTREE_NOT_APPROVED' });
     expect(catchErr(() =>
       routeWorkspace(
@@ -288,7 +288,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     const rootHeadBefore = git(root, 'rev-parse', 'HEAD');
 
     expect(catchErr(() =>
-      router.callTool(pmATok, 'agora_manage_worker', { action: 'merge_worktree', worktreeId: wtA.worktreeId }),
+      ws.worktreeManager.mergeWorktree(auth.verify(pmATok),'direct-merge-'+wtA.worktreeId,{worktreeId:wtA.worktreeId}),
     )).toMatchObject({ code: 'APPROVED_SHA_MISMATCH' });
     expect(catchErr(() =>
       routeWorkspace(
@@ -375,7 +375,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     }
   });
 
-  it('delivers real MCP agora_send directed messages via inbox atomically, preserves pure broadcasts, rolls back on 2nd write failure, and reconciles unknown deliveries via public RPC across restart (P1-5, P2-1)', async () => {
+  it('delivers real MCP channel directed messages via inbox atomically, preserves pure broadcasts, rolls back on 2nd write failure, and reconciles unknown deliveries via public RPC across restart (P1-5, P2-1)', async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-m2-mcp-inbox-')));
     const root = join(dir, 'repo');
     const dbPath = join(dir, 'state.sqlite');
@@ -424,7 +424,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     const chiefTok = auth.issue(chief);
 
     // 1) Real MCP agora_send directed to p1/w1 -> atomically writes event + channel_messages + inbox_deliveries!
-    const sent = router.callTool(p1PmTok, 'agora_send', {
+    const sent = router.callTool(p1PmTok, 'agora_collaborate', {action:'message',
       scopeId: 'project:p1',
       agent: 'p1/w1',
       text: 'mcp-directed-hello',
@@ -438,7 +438,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
 
     // 2) Pure broadcast (no toAgentId) -> writes channel_messages ONLY, zero inbox_deliveries!
     const inboxCountBeforeBroadcast = cur.ws.listInboxDeliveries().length;
-    const bcast = router.callTool(p1PmTok, 'agora_send', {
+    const bcast = router.callTool(p1PmTok, 'agora_collaborate', {action:'message',
       scopeId: 'project:p1',
       text: 'mcp-broadcast-only',
     }) as { message: { messageId: string }; delivery?: unknown };
@@ -451,16 +451,16 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     const msgsBeforeDeny = cur.ws.store.listChannelMessages().length;
     const inboxBeforeDeny = cur.ws.listInboxDeliveries().length;
     expect(() =>
-      router.callTool(p1PmTok, 'agora_send', { scopeId: 'project:p1', agent: 'p2/pm', text: 'cross-scope' }),
+      router.callTool(p1PmTok, 'agora_collaborate', {action:'message', scopeId: 'project:p1', agent: 'p2/pm', text: 'cross-scope' }),
     ).toThrow();
     expect(() =>
-      router.callTool(chiefTok, 'agora_send', { scopeId: 'root', agent: 'p1/pm', text: 'root-to-pm' }),
+      router.callTool(chiefTok, 'agora_collaborate', {action:'message', scopeId: 'root', agent: 'p1/pm', text: 'root-to-pm' }),
     ).toThrow();
     expect(cur.ws.store.listEventsAfter(0).length).toBe(eventsBeforeDeny);
     expect(cur.ws.store.listChannelMessages().length).toBe(msgsBeforeDeny);
     expect(cur.ws.listInboxDeliveries().length).toBe(inboxBeforeDeny);
 
-    // 4) Fault injection on 2nd write (`enqueueInboxDelivery`) inside real MCP agora_send -> ALL writes (event/channel/inbox) roll back!
+    // 4) Fault injection on 2nd write (`enqueueInboxDelivery`) inside real MCP channel -> ALL writes (event/channel/inbox) roll back!
     const eventsBeforeFault = cur.ws.store.listEventsAfter(0).length;
     const msgsBeforeFault = cur.ws.store.listChannelMessages().length;
     const inboxBeforeFault = cur.ws.listInboxDeliveries().length;
@@ -469,7 +469,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
       throw new Error('injected 2nd write sqlite failure');
     };
     expect(() =>
-      router.callTool(p1PmTok, 'agora_send', { scopeId: 'project:p1', agent: 'p1/w1', text: 'should-rollback' }),
+      router.callTool(p1PmTok, 'agora_collaborate', {action:'message', scopeId: 'project:p1', agent: 'p1/w1', text: 'should-rollback' }),
     ).toThrow('injected 2nd write sqlite failure');
     cur.ws.store.enqueueInboxDelivery = origEnqueue;
     expect(cur.ws.store.listEventsAfter(0).length).toBe(eventsBeforeFault);
@@ -488,7 +488,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
 
     // 6) P2-1: Unknown inbox deliveries from (A) crashed coordination turn AND (B) deterministically failed regular turn ->
     //    public RPC `inbox.list` & `inbox.reconcile` safely handle both after restart!
-    const coordMsg = router.callTool(chiefTok, 'agora_send', {
+    const coordMsg = router.callTool(chiefTok, 'agora_collaborate', {action:'message',
       scopeId: 'council',
       agent: 'p1/pm',
       text: 'coord-crash-msg',
@@ -505,7 +505,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     const failTask = cur.ws.store.createTask({
       waveId: wave.waveId, projectId: 'p1', title: 'Failed turn', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
     });
-    const failMsg = router.callTool(p1PmTok, 'agora_send', {
+    const failMsg = router.callTool(p1PmTok, 'agora_collaborate', {action:'message',
       scopeId: 'project:p1',
       agent: 'p1/w1',
       text: 'failed-turn-msg',
@@ -742,7 +742,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     // 3) R1-P2-1: Recipient generation 1 -> 2, RPC requeue omitting targetGeneration MUST fail & keep unknown; explicit targetGeneration=2 succeeds!
     const p1PmLive = cur.ws.store.getPrincipal('p1/pm')!;
     const p1PmTok = auth.issue(p1PmLive);
-    const genMsg = router.callTool(p1PmTok, 'agora_send', {
+    const genMsg = router.callTool(p1PmTok, 'agora_collaborate', {action:'message',
       scopeId: 'project:p1',
       agent: 'p1/w1',
       text: 'gen-upgrade-msg',
@@ -788,8 +788,8 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     expect(promptsByAgent.at(-1)?.prompt).toContain('gen-upgrade-msg');
     expect(cur.ws.store.getInboxDelivery(genMsg.message.messageId, 'p1/w1')?.status).toBe('confirmed');
 
-    // 4) R1-P1-5: Real MCP `agora_send` on `pm-dm:p1__p2` -> NOT consumed by project:p2 or council, consumed by production WaveDriver isolated `pm-dm:p1__p2` turn!
-    const pmDmSent = router.callTool(p1PmTok, 'agora_send', {
+    // 4) R1-P1-5: Real MCP channel message on `pm-dm:p1__p2` -> NOT consumed by project:p2 or council, consumed by production WaveDriver isolated `pm-dm:p1__p2` turn!
+    const pmDmSent = router.callTool(p1PmTok, 'agora_collaborate', {action:'message',
       scopeId: 'pm-dm:p1__p2',
       agent: 'p2/pm',
       text: '[PM_DM_DAEMON_MSG]',
@@ -811,21 +811,21 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     expect(dmPrompt?.prompt).toContain('[PM_DM_DAEMON_MSG]');
     expect(cur.ws.store.getInboxDelivery(pmDmSent.message.messageId, 'p2/pm')?.status).toBe('confirmed');
 
-    // 5) R1-P1-5 (R4): Real MCP `agora_send` rejects illegal pm-dm:p1__p1, pm-dm:p1__nonexistent, and self-targeted pm-dm:p1__p2!
+    // 5) R1-P1-5 (R4): Real MCP channel message rejects illegal pm-dm:p1__p1, pm-dm:p1__nonexistent, and self-targeted pm-dm:p1__p2!
     const beforeIllegalCount = cur.ws.store.listInboxDeliveries().length;
     expect(() =>
-      router.callTool(p1PmTok, 'agora_send', { scopeId: 'pm-dm:p1__p1', agent: 'p1/pm', text: 'self' }),
+      router.callTool(p1PmTok, 'agora_collaborate', {action:'message', scopeId: 'pm-dm:p1__p1', agent: 'p1/pm', text: 'self' }),
     ).toThrow();
     expect(() =>
-      router.callTool(p1PmTok, 'agora_send', { scopeId: 'pm-dm:p1__nonexistent', agent: 'p1/pm', text: 'ghost' }),
+      router.callTool(p1PmTok, 'agora_collaborate', {action:'message', scopeId: 'pm-dm:p1__nonexistent', agent: 'p1/pm', text: 'ghost' }),
     ).toThrow();
     expect(() =>
-      router.callTool(p1PmTok, 'agora_send', { scopeId: 'pm-dm:p1__p2', agent: 'p1/pm', text: 'self-in-pair' }),
+      router.callTool(p1PmTok, 'agora_collaborate', {action:'message', scopeId: 'pm-dm:p1__p2', agent: 'p1/pm', text: 'self-in-pair' }),
     ).toThrow();
     expect(cur.ws.store.listInboxDeliveries()).toHaveLength(beforeIllegalCount);
 
     // 6) R2-NEW-P0 (R4): Real MCP `agora_handoff(submit_artifact)` cannot hijack merge reacceptance attempt with old version A,
-    // AND real MCP `agora_dependency(resolve_internal, adopted)` is rejected while targetTaskId has unknown merge or pending reacceptance!
+    // AND real MCP `agora_handoff(resolve_internal, adopted)` is rejected while targetTaskId has unknown merge or pending reacceptance!
     const r4Wave = cur.ws.store.createWave({ goal: 'r4 mcp reacceptance guard' });
     const p1Up = cur.ws.store.createTask({
       waveId: r4Wave.waveId, projectId: 'p1', title: 'P1 manual merge', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'merged ok',
@@ -881,7 +881,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
 
     // Real MCP resolve_internal(adopted) while targetTaskId has unknown merge -> REJECTED!
     expect(() =>
-      routerR4.callTool(p2PmTokR4, 'agora_dependency', {
+      routerR4.callTool(p2PmTokR4, 'agora_handoff', {
         action: 'resolve_internal', requestId: mcpDepId, stage: 'adopted',
       }),
     ).toThrow(/WORKTREE_OPERATION_UNKNOWN|unsettled/i);
@@ -909,7 +909,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
 
     // Real MCP resolve_internal(adopted) while M is still pending reacceptance -> REJECTED!
     expect(() =>
-      routerR4.callTool(p2PmTokR4, 'agora_dependency', {
+      routerR4.callTool(p2PmTokR4, 'agora_handoff', {
         action: 'resolve_internal', requestId: mcpDepId, stage: 'adopted',
       }),
     ).toThrow(/MERGE_REACCEPTANCE_REQUIRED|reacceptance/i);

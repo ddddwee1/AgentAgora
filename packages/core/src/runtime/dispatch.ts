@@ -1063,6 +1063,7 @@ export class TurnDispatcher {
       activeCoord = {
         ...startExecution(agentId, hostSessionId, turnId, ownerToken, provider, input.signal),
         peerArtifactId: peerId,
+        coordinatingContract: /^\[COORD:(INTERNAL_DEP|EXTERNAL_DEP_INBOUND|EXTERNAL_OFFER)\]/.test(input.prompt),
         review,
         waveId: input.waveId,
         principalGeneration: principal.generation,

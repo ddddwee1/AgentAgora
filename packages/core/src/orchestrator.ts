@@ -563,7 +563,7 @@ export class AgoraOrchestrator {
     const waveId = 'wave-' + randomUUID().slice(0, 8);
     const projects = this.team.routing();
     const action = interactive
-      ? '讨论直接回答。方案互审用 agora_board(write, itemId, text, revision=0) 存草案，再用 agora_handoff(action=consult, projectId, itemId, title=简短问题及用户限定的核查范围, workerModels, returnToChief=true) 邀请指定同伴。按用户指定的人数和型号邀请，Chief 与一人即可互审，无需额外成员。普通单次咨询省略 returnToChief。派单后结束本轮，不轮询、不模拟意见。delegate 用于单人执行。使用 waveId=' + waveId + '。'
+      ? '讨论直接回答。用 agora_collaborate 协作。单次咨询用 ask，需你汇总或复审用 review，实施用 delegate。需要共享时用 agora_board 写入 revision=0 的条目，协作传 itemId。按指定人数、型号和范围邀请。已知项目和成员时直接调用，不必先查目录。派单后由系统接续，不轮询。'
       : '仅讨论或配置，不派发执行任务。';
     this.talkingToUser = true;
     if (interactive) this.conversation = { agentId, goal, waveId };
@@ -589,7 +589,9 @@ export class AgoraOrchestrator {
     if (!pending || principal.agentId !== pending.agentId) {
       const active = this.getActiveExecutionContextForAgent(principal.agentId);
       if (active && requested && requested !== active.waveId) throw new PolicyForbiddenError('Use the current task waveId');
-      return active?.waveId ?? String(requested);
+      const waveId = this.memberWave(principal.agentId);
+      if (waveId && requested && requested !== waveId) throw new PolicyForbiddenError('只能派发到当前目标');
+      return waveId ?? String(requested);
     }
     if (requested && requested !== pending.waveId) throw new PolicyForbiddenError('Use the current conversation waveId');
     if (!this.store.getWave(pending.waveId)) {
@@ -617,7 +619,7 @@ export class AgoraOrchestrator {
   }
 
   /**
-   * Unified transactional channel send entry (used by MCP `agora_send` and operator `intervene`).
+   * Unified transactional channel send entry (used by MCP `agora_collaborate` and operator `intervene`).
    * Directed sends (`toAgentId`) verify recipient liveness, generation, and readable scope, then
    * atomically write event + channel_messages + inbox_deliveries in a single SQLite transaction.
    * Pure broadcasts (`!toAgentId`) write only event + channel_messages without inbox entries.
@@ -1096,6 +1098,10 @@ export class AgoraOrchestrator {
       if (turn.agentId === agentId) return turn.review;
     }
     return undefined;
+  }
+
+  coordinatingContract(agentId: string) {
+    return [...this.sessions.activeCoordinationExecutions.values()].some(t=>t.agentId===agentId && t.coordinatingContract);
   }
 
   isReviewing(agentId: string) {

@@ -1,9 +1,9 @@
-import { formatAgentActorKey, type AgentPrincipal } from '@agora/protocol';
+import { formatAgentActorKey, ReviewModeSchema, type AgentPrincipal } from '@agora/protocol';
 import { RevisionConflictError } from '../errors.js';
 import { deny, invalid, required } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
-import { workerMembers, workerSelections, requireModel, requestedReviewer } from '../org/staffing.js';
+import { selectMembers, requireModel, requestedReviewer, startAssignment } from '../org/staffing.js';
 import { validName } from '../org/team.js';
 import { narrowScope } from './trust.js';
 import { findTargetTaskInvalidation } from '../waitgroup/waitgroup-engine.js';
@@ -51,7 +51,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   const actor = policyGate.assertPrincipalActive(caller);
   const active = org.getActiveExecutionContextForAgent(actor.agentId);
   const parent = active && store.getTask(active.taskId);
-  if (!active || !parent || parent.status !== 'running' || parent.assignee !== actor.agentId ||
+  if (!active) return startAssignment(org,actor,commandId,args);
+  if (!parent || parent.status !== 'running' || parent.assignee !== actor.agentId ||
       store.getSetting('consult:' + parent.taskId) || store.getSetting('formalReview:' + parent.taskId))
     deny('Collaboration requires an active project task');
   const {projectId, waveId, taskId} = parent;
@@ -61,24 +62,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       wave.cancelledByUser || store.getSetting<string[]>('org.frozen')?.includes(projectId))
     deny('Project or goal is not active');
   const action = String(args.action);
-  if (action === 'share') {
-    if (args.scopeId !== undefined) invalid('INVALID_SCOPE','任务看板由当前任务确定');
-    if (args.patch === undefined && args.text === undefined && args.content === undefined) {
-      const scopeId = sharedBoard(store,parent);
-      if (!args.itemId) return {items:store.listBoardIndex(scopeId)};
-      const itemId = validName(String(args.itemId),'item');
-      const item = required(store.getBoardItem(scopeId,itemId),'Board item',itemId);
-      if (args.revision !== undefined && args.revision !== item.revision)
-        throw new RevisionConflictError('board:' + itemId,Number(args.revision),item.revision);
-      const helper = parent.helper;
-      if (helper?.action !== 'review' || helper.itemId !== itemId) return item;
-      store.recordReviewRead(parent,active.attemptId,item.revision);
-      return {itemId,revision:item.revision,content:item.content,
-        ...(helper.itemRevision !== item.revision && {assigned:helper.itemRevision,notice:'派单后材料已更新，按本次读取的版本核对变化。'})};
-    }
-  }
-  if (action === 'message' && (args.scopeId !== undefined || (args.agent !== undefined && args.agents !== undefined)))
-    invalid('INVALID_RECIPIENT','请用 agent 或 agents 指定同伴，频道留言请用 agora_send');
+  if (!['ask','review','delegate','spawn','message','wait'].includes(action)) invalid('INVALID_ACTION','未知协作操作');
+  if (args.scopeId !== undefined || args.team !== undefined || args.targetDir !== undefined ||
+      (args.projectId && args.projectId!==projectId)) invalid('INVALID_SCOPE','任务内请用完整成员名指定同伴');
+  if (args.readOnly !== undefined && typeof args.readOnly!=='boolean') invalid('INVALID_SCOPE','readOnly 应为布尔值');
   const actorKey = formatAgentActorKey(actor.agentId);
   function wait(tasks: StoredTask[]) {
     org.waitGroupEngine.requestInternalDependencies(actor, commandId + ':wait', {
@@ -91,9 +78,11 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   }
   const { replayed, result } = store.executeIdempotentCommand({ actorKey, commandId, commandType: 'collaborate',
     payload: { ...args, attemptId: active.attemptId }, handler: () => {
-      if (action === 'share') return writeBoardItem(store,sharedBoard(store,parent),actor,args);
       if (action === 'wait') {
-        const tasks = names(args.taskIds).map(id => {
+        const ids = args.taskIds === undefined ? store.listTasks({waveId})
+          .filter(t=>t.helper?.parent===taskId && t.helper.background).map(t=>t.taskId) : names(args.taskIds);
+        if (!ids.length) return {waiting:false,results:[]};
+        const tasks = ids.map(id => {
           const t = required(store.getTask(id), 'Task', id);
           if (t.helper?.parent !== taskId || t.waveId !== waveId)
             deny('只能等待本任务发出的请求');
@@ -112,25 +101,21 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         }
         return wait(tasks);
       }
-      // One member list specifies the entire panel. Bare names still require existing
-      // members, so a typo never creates a new worker on the default engine.
       const review = action === 'ask' || (action === 'review' && args.fix !== true);
-      const targets = args.agents ?? (args.agent === undefined && review ? workerMembers(args.workerModels).map(m => m.id) : [args.agent]);
-      const agents = names(targets).map(name => {
-        if (name === 'chief' && action === 'message') return name;
-        const slash = name.indexOf('/');
-        const project = slash < 0 ? projectId : validName(name.slice(0, slash), 'project');
-        if (project !== projectId && (!policyGate.sharesCheckout(projectId, project) ||
-            store.getSetting<string[]>('org.frozen')?.includes(project))) deny('协作目标不属于当前仓库或已冻结');
-        return project + '/' + validName(name.slice(slash + 1), 'member');
-      });
-      if (new Set(agents).size !== agents.length) invalid('DUPLICATE_MEMBER', '成员重复');
-      const readOnly = org.isReadOnlyTask(parent);
-      if (args.model !== undefined || args.effort !== undefined)
-        invalid('INVALID_MODEL_MAP', '用 workerModels 按成员指定型号和强度');
-      const models = workerSelections(agents, args.workerModels, org.models.catalogs);
+      const selected = selectMembers(org,projectId,args);
+      const agents = selected.map(m=>m.id);
+      for (const m of selected) {
+        if (!m.projectId || m.projectId === projectId) continue;
+        if (!policyGate.canContact(projectId,m.projectId)) deny('协作目标不属于当前仓库或已冻结');
+        if (!policyGate.sharesCheckout(projectId,m.projectId) &&
+            ((!review && action !== 'message') || m.model && !store.getPrincipal(m.id)?.active ||
+             args.itemId !== undefined || args.scopeDir !== undefined || args.worktree || args.fix))
+          deny('跨仓只可向已有成员发送问题或留言，不能转移看板和写权限');
+      }
+      const readOnly = org.isReadOnlyTask(parent) || args.readOnly === true;
+      const models = Object.fromEntries(selected.filter(m=>m.model).map(m=>[m.id,m.model!]));
       const requested = action === 'spawn' ? agents :
-        review ? Object.keys(models).filter(id => !store.getPrincipal(id)?.active) : [];
+        review || action === 'delegate' ? Object.keys(models).filter(id=>!store.getPrincipal(id)?.active) : [];
       for (const target of new Set(requested.map(id => id.split('/')[0]!))) {
         org.ensureRequestedWorkers(waveId, policyGate.projectCoordinator(target),
           requested.filter(id => id.startsWith(target + '/')), models, target);
@@ -198,7 +183,9 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         const task = store.createTask({ waveId, projectId, title: text, acceptanceCriteria: text, targetDir,
           required: !!reviewer || (typeof args.required === 'boolean' ? args.required : write),
           helper: { parent: taskId, action, itemId, itemRevision, background: args.wait === false },
-          assignee: m.agentId, acceptor, readOnly: !writable, delivery: reviewer ? 'required' : org.config.projects[projectId]?.review ?? 'auto' });
+          assignee: m.agentId, acceptor, readOnly: !writable,
+          delivery: reviewer || ReviewModeSchema.optional().parse(args.review)==='required' ||
+            store.getSetting('review.wave:'+waveId)==='required' ? 'required' : org.config.projects[projectId]?.review ?? 'auto' });
         if (args.worktree) org.parallel.isolate(task, taskId);
         else if (targetDir) store.setSetting('narrowScope:' + task.taskId, targetDir);
         return task;
@@ -211,13 +198,13 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
 
 /** A conversational Chief has no task to resume. Join a panel through the same
  * read-only task and dependency path used by in-task collaboration. */
-export function queueReviewSummary(org: AgoraOrchestrator, agentId: string, waveId: string, turnId: string) {
+export function queueReviewSummary(org: Pick<AgoraOrchestrator,'store'|'waitGroupEngine'>, agentId: string, waveId: string, turnId: string) {
   const { store, waitGroupEngine } = org;
   const tasks = store.listTasks({waveId});
   const first = tasks[0];
   if (!first || !tasks.every(t => t.projectId === first.projectId &&
       t.acceptor === agentId && store.getSetting('consult:' + t.taskId))) return;
-  if (tasks.length === 1 && !store.getSetting<{returnToChief?: boolean}>('consult:' + first.taskId)?.returnToChief) return;
+  if (tasks.length === 1 && !store.getSetting<{summarize?: boolean}>('consult:' + first.taskId)?.summarize) return;
   const chief = required(store.getPrincipal(agentId), 'Chief', agentId);
   const project = required(store.getProject(first.projectId), 'Project', first.projectId);
   const reviewers = tasks.map(t => t.assignee);

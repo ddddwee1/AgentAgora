@@ -160,19 +160,19 @@ test('M1-CONSULT · consult 审阅者调用 agora_context 仅见当前审阅任�
     acceptor: env.pm.agentId,
     acceptanceCriteria: 'secret',
   });
-  const consulted = env.router.callTool(env.auth.issue(env.chief), 'agora_handoff', {
-    action: 'consult',
+  const consulted = env.router.callTool(env.auth.issue(env.chief), 'agora_collaborate', {
+    action: 'ask',
     commandId: 'cmd-c1',
     waveId: env.wave.waveId,
     projectId: 'p',
-    title: 'Audit draft',
-    reviewerWorkerId: 'auditor',
+    text: 'Audit draft',
+    agent: 'auditor',
   });
-  await env.orch.dispatchTaskAttempt(consulted.task.taskId, { prompt: 'audit' });
+  await env.orch.dispatchTaskAttempt(consulted.taskIds[0], { prompt: 'audit' });
   assert.ok(seen);
   assert.deepEqual(
     seen.tasks.map((x) => x.taskId),
-    [consulted.task.taskId],
+    [consulted.taskIds[0]],
   );
   assert.ok(!JSON.stringify(seen).includes('SECRET PROJECT TASK'));
 });

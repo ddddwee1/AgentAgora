@@ -100,7 +100,7 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
             w1Prompts.push(ctx.prompt);
             if (ctx.prompt.includes('mode=initial') && ctx.prompt.includes('rev=1')) {
               trace.push('W1:initial_request_dep');
-              activeRouter.callTool(tok, 'agora_dependency', {
+              activeRouter.callTool(tok, 'agora_handoff', {
                 action: 'request',
                 commandId: 'cmd-w1-req-auth',
                 items:[{handlerAgentId:'p1/pm', contractId:'auth-v2', versionConstraint:'>=1', summary:'Need /v2/auth schema'}],
@@ -187,7 +187,7 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
               }) as { contracts: unknown[] };
               expect(contractsRes.contracts).toHaveLength(0);
               trace.push('PM1:derive_ext');
-              activeRouter.callTool(tok, 'agora_dependency', {
+              activeRouter.callTool(tok, 'agora_handoff', {
                 action: 'request_external',
                 commandId: 'cmd-pm1-ext-1',
                 internalRequestId: reqId,
@@ -203,7 +203,7 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
               const offeredRev = Number(/offeredRevision=(\d+)/.exec(ctx.prompt)![1]!);
               if (offeredRev < 2) {
                 trace.push(`PM1:reject_offer_v${offeredRev}`);
-                activeRouter.callTool(tok, 'agora_dependency', {
+                activeRouter.callTool(tok, 'agora_handoff', {
                   action: 'reject_offer',
                   commandId: `cmd-pm1-rej-v${offeredRev}`,
                   externalRequestId: extId,
@@ -212,7 +212,7 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
               } else {
                 // Fault injection #1: late adopt(1) BEFORE adopting v2 MUST fail 409 with zero side effects!
                 try {
-                  activeRouter.callTool(tok, 'agora_dependency', {
+                  activeRouter.callTool(tok, 'agora_handoff', {
                     action: 'adopt',
                     commandId: 'cmd-pm1-late-adopt-v1-before',
                     externalRequestId: extId,
@@ -227,7 +227,7 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
                 expect(activeOrch.store.listResumeIntents('queued')).toHaveLength(0);
 
                 trace.push(`PM1:adopt_v${offeredRev}`);
-                activeRouter.callTool(tok, 'agora_dependency', {
+                activeRouter.callTool(tok, 'agora_handoff', {
                   action: 'adopt',
                   commandId: `cmd-pm1-adopt-v${offeredRev}`,
                   externalRequestId: extId,
@@ -238,7 +238,7 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
 
                 // Fault injection #2: late adopt(1) AFTER adopting v2 MUST fail 409 without overwriting!
                 try {
-                  activeRouter.callTool(tok, 'agora_dependency', {
+                  activeRouter.callTool(tok, 'agora_handoff', {
                     action: 'adopt',
                     commandId: 'cmd-pm1-late-adopt-v1-after',
                     externalRequestId: extId,
@@ -292,13 +292,13 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
               const p2Tasks = pm2Ctx.tasks;
               if (p2Tasks.length === 0) {
                 trace.push('PM2:delegate_t2_to_w2');
-                activeRouter.callTool(tok, 'agora_handoff', {
+                activeRouter.callTool(tok, 'agora_collaborate', {
                   action: 'delegate',
                   commandId: 'cmd-pm2-del-t2',
                   waveId,
                   projectId: 'p2',
-                  title: 'Extract /v2/auth schema',
-                  assignee: 'p2/w2',
+                  text: 'Extract /v2/auth schema',
+                  agent: 'p2/w2',
                   acceptor: 'p2/pm',
                   acceptanceCriteria: 'OpenAPI validated',
                   targetDir: proj2Dir,
@@ -318,7 +318,7 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
                   contractId: 'auth-v2',
                   schemaPayload: JSON.stringify({ version: nextRev, path: '/v2/auth' }),
                 }) as { contract: { revision: number } };
-                activeRouter.callTool(tok, 'agora_dependency', {
+                activeRouter.callTool(tok, 'agora_handoff', {
                   action: 'offer',
                   commandId: `cmd-pm2-offer-v${pub.contract.revision}`,
                   externalRequestId: extId,
@@ -384,6 +384,10 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
       for (const p of [pm1, w1, pm2, w2]) {
         orch.registerAgent(p, { engineKind: 'scripted-mock' });
       }
+      for (const [projectId,rootDir] of [['p1',proj1Dir],['p2',proj2Dir]] as const)
+        if (!orch.store.getProject(projectId)) orch.store.upsertProject({
+          projectId,rootDir,name:projectId,pmAgentId:projectId+'/pm',status:'active',
+        });
       tokens = {
         'p1/pm': tokenAuth.issue(pm1),
         'p1/w1': tokenAuth.issue(w1),
@@ -432,7 +436,7 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
 
     // CLI invokes `agora run` -> Daemon 1 autonomously runs W1 -> PM1 -> PM2 -> W2 -> PM2(offer v1) -> paused for restart!
     const run1 = await runCliCapture(['run', '--wave', 'wave-auto-req01', '--socket', socketPath, '--workspace', 'ws-auto']);
-    expect(run1.code).toBe(HEADLESS_EXIT_CODES.AWAITING_HUMAN); // paused
+    expect(run1.code,JSON.stringify({trace,run1})).toBe(HEADLESS_EXIT_CODES.AWAITING_HUMAN); // paused
     expect(env1.orch.store.listResumeIntents()).toHaveLength(0);
     await daemon1.stop();
     await env1.orch.shutdown();
@@ -460,7 +464,7 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
       const ext = env2.orch.store.listExternalDependencies()[0]!;
       const intDep = env2.orch.store.listDependencies({ requesterTaskId: 'task-t1' })[0]!;
       expect(() =>
-        activeRouter.callTool(tokens['p1/pm']!, 'agora_dependency', {
+        activeRouter.callTool(tokens['p1/pm']!, 'agora_handoff', {
           action: 'adopt',
           commandId: 'cmd-pm1-late-adopt-v1-post-complete',
           externalRequestId: ext.externalRequestId,

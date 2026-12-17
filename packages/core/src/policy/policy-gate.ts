@@ -78,10 +78,21 @@ export class PolicyGate {
     return a?.status === 'active' && b?.status === 'active' && a.rootDir === b.rootDir;
   }
 
+  // A directed exchange shares only its question and answer. It never grants a
+  // channel subscription, another project's board, its files or write rights.
+  canContact(from?:string|null,to?:string|null) {
+    if (!from || !to) return false;
+    const frozen = this.store.getSetting<string[]>('org.frozen') ?? [];
+    if (frozen.includes(from) || frozen.includes(to)) return false;
+    if (this.sharesCheckout(from,to)) return true;
+    return this.store.getSetting('local.trust') === 'autonomous' &&
+      this.store.getProject(from)?.status === 'active' && this.store.getProject(to)?.status === 'active';
+  }
+
   filterVisibleRoster(caller: AgentPrincipal): AgentPrincipal[] {
     const { role, projectId } = this.assertPrincipalActive(caller);
     return this.store.listPrincipals().filter(p => p.active &&
-      (role === 'chief' || p.role === 'chief' || p.projectId === projectId || this.sharesCheckout(projectId, p.projectId) || (role === 'pm' && p.role === 'pm')));
+      (role === 'chief' || p.role === 'chief' || p.projectId === projectId || this.canContact(projectId, p.projectId) || (role === 'pm' && p.role === 'pm')));
   }
 
   /** Enforces channel read permissions per Rev 2.3 §3.3 & §7.3. */
@@ -176,7 +187,7 @@ export class PolicyGate {
     // Direct notes never grant the sender access to the recipient's channel history.
     if (recipient?.role === 'chief' && scopeId === 'root') return;
     if (recipient?.projectId && scopeId === 'project:' + recipient.projectId &&
-        (sender.role === 'chief' || this.sharesCheckout(sender.projectId, recipient.projectId))) return;
+        (sender.role === 'chief' || this.canContact(sender.projectId, recipient.projectId))) return;
     this.assertCanReadChannel(sender, scopeId);
     if (recipient) this.assertCanReadChannel(recipient, scopeId);
   }
