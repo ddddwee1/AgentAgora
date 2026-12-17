@@ -189,16 +189,51 @@ agora reorg commit ID
 
 ## 知识、工具和技能
 
-把文档放进项目根目录的 `.agora/knowledge/`，工具脚本放进 `.agora/tools/`，技能可用 `.agora/skills/<名称>/SKILL.md`。同一根目录的项目共享这些文件。需要跨仓库复用时，可放进本机 `$AGORA_HOME/commons/` 下的同名子目录，默认是 `~/.agora/commons/`。也可在启动 Daemon 前用 `AGORA_COMMONS_DIR` 指定共享目录。
+可以直接告诉 Chief「在已发布的共享库里查休假规定，告诉我出处和版本」。自己查询时，在网页的「常用命令 → 搜索知识库」里选范围、输入关键词、点开原文。终端用 `/library search 休假`。这两种查询都不启动模型。
+
+| 范围 | 谁能看到 | 资料位置 |
+|---|---|---|
+| `shared` 已发布 | 使用同一发布库的工作区和机器 | 本机已同步的 `published` 分支 |
+| `project` 项目草稿 | 同一项目根目录的成员，独立工作副本查自己的目录 | `.agora/knowledge/` |
+| `local` 本机资料 | 此 Agora 服务上的所有工作区，未发布 | `$AGORA_HOME/commons/knowledge/`，也可用 `AGORA_COMMONS_DIR` 设置其上级目录 |
+
+`search` 默认查已发布知识，空格分隔的词需在同一篇正文中出现。指定 `--project` 可直接搜该项目。`list` 按文件名筛选，`read` 按相对路径打开，两者默认查看项目。项目和本机目录还可放 `tools/`、`skills/<名称>/SKILL.md`，仅供列举和读取。成员使用自己的权限执行脚本。
 
 ```sh
+agora library search 休假 提前
+agora library search 休假 --project main
+agora library search 休假 --scope local
 agora library list --project main --query lint
 agora library read skills/lint/SKILL.md --project main
-agora library list --scope shared
-agora library read knowledge/style.md --scope shared
+agora library read knowledge/leave.md --scope shared --ref "$REF"
 ```
 
-文件保存后即可查询。网页「常用命令」可列出项目资料和共享资料。TUI 和网页也可用 `/library read skills/lint/SKILL.md --project main` 查看内容。模型可通过 `agora_more` 找到 `agora_library`，列出文件或读取文本。修改文件和执行脚本使用成员自己的工具和权限。重组、升级和 Remote 部署均不发布或同步这些资料。
+最后一行的 `REF` 取自搜索结果的 `ref`。有引用时，版本变化会要求重新搜索。结果标明命中行、摘录、已查范围与跳过项。没有发布库时仍可显式查项目和本机资料。
+
+### 在多台机器上查同一份定稿
+
+使用**独立的知识仓库**。根目录放一个只有库名的 `library.id`（例如 `team-notes`，各机器沿用同一名称），正文放在 `knowledge/`。由维护者核对后用普通 Git 将定稿提交到 `published` 分支。只放已审文件，避免把草稿或业务仓库的历史合并进去。
+
+每台机器第一次执行下列命令，将 `KB_URL` 设为知识仓库地址。后续更新只需执行最后一行。
+
+```sh
+KB_DIR="${AGORA_HOME:-$HOME/.agora}/published"
+git clone --no-checkout --single-branch --branch published "$KB_URL" "$KB_DIR"
+git -C "$KB_DIR" fetch --prune origin
+```
+
+Agora 只读本机已同步版本，查询时不联网。未同步的机器仍能读上次的内容。需交叉核对时，比较两台机器结果中的库名、版本、相对路径和 `contentSha256`。团队的访问与发布权限由知识仓库管理。Remote 只中继查询结果，不托管仓库。
+
+### 从看板选一条正文
+
+让成员用同一看板条目的 `text` 字段共同修订。核对内容后，在本机终端指定工作区和任务，查看条目编号及修订号，再导出所选正文。
+
+```sh
+agora board list --workspace "$WS" --task "$TASK"
+agora board export "$ITEM" --workspace "$WS" --task "$TASK" --revision 3
+```
+
+项目看板将 `--task "$TASK"` 换成 `--project main`，Chief 的讨论看板用 `--scope council`。导出只写标准输出，修订变化时不会输出正文。需要保存时先用临时文件核对，避免重定向覆盖现有资料。发布前检查凭据、本机路径、内部链接与私密内容。已经克隆的历史副本无法靠删除新版文件收回。
 
 ## 一个仓库，多个 PM
 

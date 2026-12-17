@@ -36,7 +36,7 @@ export class RoleScopedMcpRouter {
     return sessionCatalog(role, readOnly ? 'readonly' : 'task', !!checks, fixed);
   }
 
-  callTool(token: string, toolName: string, args: Record<string, unknown> = {}): unknown {
+  callTool(token: string, toolName: string, args: Record<string, unknown> = {}, signal?: AbortSignal): unknown {
     const principal = this.authenticate(token);
     const review = this.orchestrator.activeReview(principal.agentId);
     if (review) {
@@ -56,7 +56,7 @@ export class RoleScopedMcpRouter {
       if (!args.arguments || typeof args.arguments !== 'object' || Array.isArray(args.arguments)) {
         throw new PolicyForbiddenError('Expected an arguments object');
       }
-      return this.callTool(token, name, args.arguments as Record<string, unknown>);
+      return this.callTool(token, name, args.arguments as Record<string, unknown>, signal);
     }
     const descriptor = ROLE_TOOL_CATALOG.find((t) => t.name === toolName);
     if (!descriptor) {
@@ -120,7 +120,7 @@ export class RoleScopedMcpRouter {
         !(toolName === 'agora_board' && action === 'read'))
       throw new PolicyForbiddenError('结项期间只允许读取资料');
     if (toolName === 'agora_reorg') return org.evolution.handle(action, args);
-    if (toolName === 'agora_library') return readLibrary(org, args, principal);
+    if (toolName === 'agora_library') return readLibrary(org, args, principal, signal);
     switch (toolName) {
       case 'agora_roster': {
         return { agents: policyGate.filterVisibleRoster(principal) };

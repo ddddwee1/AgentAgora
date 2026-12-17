@@ -39,7 +39,10 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   changes [--project <id>] | commit <file>... --message "summary" [--project <id>]
   worktree list|create|merge|cleanup|operations|reconcile <intentId> --action <observe|confirm_completed|confirm_aborted> [--write-gen <n>] [--confirmed-stopped]  (--write-gen required for confirm_completed|confirm_aborted)
   /compare --workers <ids> [--quorum all|any|count] [--threshold N]
-  library list [--query text] | library read <path> [--project id] [--scope shared]
+  library list [--query filename] | search <words> | read <path> [--ref ref]
+    [--scope shared|project|local] [--project id]   Search defaults to the published library
+  board list | board export <item> --revision <n>   Local stdout only
+    --workspace <id> (--task <id> | --project <id> | --scope council)
   status | attach | reconcile | tui | doctor | preset | /compare | /peer | /review | /plan-exec
 `;
 

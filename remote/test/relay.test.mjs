@@ -114,6 +114,15 @@ test('authenticated viewers follow only shared sessions, including after a relay
     const host = new RemoteSession(
       store,
       { request: async (method, params) => {
+        if (method === 'workspace.library') {
+          assert.equal(workspaceId, 'one');
+          assert.equal(params.workspaceId, 'one');
+          assert.equal(params.scope, 'shared');
+          assert.equal(params.repository, undefined);
+          if (params.action === 'search') return {hits:[{path:'knowledge/a.md',ref:'team@123'}]};
+          assert.equal(params.ref, 'team@123');
+          return {content:'pinned'};
+        }
         if (method === 'task.report') {
           assert.deepEqual(params, {workspaceId, taskId:'local-task'});
           return {report:{taskId:params.taskId,evidence:'report-' + workspaceId}};
@@ -157,6 +166,15 @@ test('authenticated viewers follow only shared sessions, including after a relay
   send('action', first, { id: 'catalog', catalog: 'codex-app-server', refresh: true, workspaceId: 'other' });
   const list = await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'catalog'));
   assert.equal(list.body.catalog.models[0].id, 'demo-model');
+  send('history', first, {id:'search', library:{action:'search',scope:'shared',query:'休假',workspaceId:'two',repository:'other'}});
+  const hit = (await waitFor(() => events.find(e => e.body?.id === 'search'))).body.library.hits[0];
+  send('history', first, {id:'read', library:{action:'read',scope:'shared',...hit}});
+  assert.equal((await waitFor(() => events.find(e => e.body?.id === 'read'))).body.library.content,'pinned');
+  send('history', first, {id:'export', library:{action:'export',scope:'council'}});
+  assert.equal((await waitFor(() => events.find(e => e.body?.id === 'export'))).body.ok,false);
+  send('history', first, {id:'unbound', library:{action:'read',path:hit.path}});
+  assert.equal((await waitFor(() => events.find(e => e.body?.id === 'unbound'))).body.ok,false);
+  assert.equal(actions.length,1);
   send('history', first, {id:'report', reportTaskId:'local-task', workspaceId:'two'});
   const report = await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'report'));
   assert.equal(report.body.report.evidence, 'report-one');

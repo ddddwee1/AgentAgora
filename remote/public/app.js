@@ -253,7 +253,7 @@ function updateRelease(next) {
 }
 
 function reset() {
-  requestedReport = catalogRequest = undefined;
+  requestedReport = catalogRequest = libraryRequest = undefined;
   handoff = preview = false;
   receiveState = stateReceiver();
   host = state = agent = older = receiver = undefined;
@@ -333,6 +333,8 @@ const WS_HANDLERS = {
     render();
   },
   result(b) {
+    if (libraryRequest && b.id === libraryRequest.id) return libraryRequest.done(b);
+    if (b.library) return;
     if (b.report) {
       if (b.id === requestedReport) {
         const r = b.report;
@@ -1091,6 +1093,53 @@ function mention() {
 $('mention').onclick = mention;
 $('readOnly').onclick = () => compose($('mode').value === 'inspect' ? 'auto' : 'inspect');
 $('clearMode').onclick = () => compose('auto');
+let libraryRequest;
+$('modal').addEventListener('close', () => { libraryRequest = undefined; });
+function searchLibrary() {
+  const projectId = currentProject();
+  const scope = select([['共享库 · 已发布', 'shared'], ['项目草稿 · ' + projectId, 'project'], ['本机资料 · 未发布', 'local']], 'shared');
+  const query = Object.assign(el('input'), {type: 'search', placeholder: '输入关键词，用空格分隔', maxLength: 256});
+  const results = div('libraryResults');
+  results.setAttribute('aria-live', 'polite');
+  const hint = () => results.replaceChildren(p(scope.value === 'shared' ? '只查本机已同步的发布版本，不含草稿。' : '这里的内容尚未发布。', 'muted'));
+  const request = (params, show) => {
+    const id = crypto.randomUUID();
+    const done = b => {
+      libraryRequest = undefined;
+      if (!results.isConnected) return;
+      if (!b.library) results.replaceChildren(p(b.message || '查询超时，请重试', 'danger'));
+      else show(b.library);
+    };
+    libraryRequest = {id, done};
+    results.replaceChildren(p('正在读取…', 'muted'));
+    if (!send('history', {id, library: params})) done({message: '连接中断，请稍后重试'});
+    else setTimeout(() => { if (libraryRequest?.id === id) done({}); }, 12000);
+  };
+  const search = () => {
+    if (!query.value.trim()) return query.focus();
+    query.blur();
+    const source = {scope: scope.value, projectId: scope.value === 'project' ? projectId : undefined};
+    const caption = data => p([data.label, data.sourceId, data.version?.slice(0,12)].filter(Boolean).join(' · '), 'muted');
+    const show = data => {
+      const open = hit => request({...source, action: 'read', path: hit.path, ref: hit.ref}, file => {
+        results.replaceChildren(button('返回搜索结果', () => show(data), 'secondary'), caption(file),
+          el('h3', '', file.path), div('libraryHit', el('b', '', '第 ' + hit.line + ' 行'), p(hit.excerpt)),
+          markdown(file.content));
+        $('modal').scrollTop = 0;
+      });
+      results.replaceChildren(caption(data),
+        p(!data.available ? '尚未配置资料目录' : '已查 ' + data.scanned + ' 篇，找到 ' + data.hits.length + ' 条' +
+          (data.skipped ? '，跳过 ' + data.skipped + ' 项' : '') + (data.truncated ? '。仅展示部分结果，请缩小范围。' : '')),
+        ...data.hits.map(hit => listButton(hit.path + ' · 第 ' + hit.line + ' 行', hit.excerpt, () => open(hit), 'folder')));
+    };
+    request({...source, action: 'search', query: query.value.trim()}, show);
+  };
+  scope.onchange = query.oninput = () => { libraryRequest = undefined; hint(); };
+  query.onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); search(); } };
+  hint();
+  modal('搜索知识库', field('范围', scope), div('libraryQuery', query, button('搜索', search, 'primary', 'search')), results);
+  query.focus();
+}
 function picker() {
   const options = [
     ['工作区状态', '/status'], ['列出所有模型', '/model list'], ['工作副本', '/worktree list'],
@@ -1100,6 +1149,7 @@ function picker() {
     ['重试缺少交付物的任务', '/task retry '], ['输入命令', '/'],
   ];
   modal('常用命令',
+    listButton('搜索知识库', '查找原文、来源和发布版本', searchLibrary, 'search'),
     listButton('执行任务', '发起可追踪的工作', () => compose('run'), 'play'),
     listButton('给当前成员留言', '补充上下文，不新开一轮', () => compose('message'), 'send'),
     listButton('配置团队', '预览后应用', () => compose('setup'), 'team'),

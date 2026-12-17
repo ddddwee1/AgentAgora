@@ -183,7 +183,7 @@ it('checks persistent membership and task retirement after reconciliation and on
   expect(again.store.getPrincipal('core/editor')).toMatchObject({ active: true, tenure: 'persistent', generation: 1 });
 });
 
-it('reads project and shared files without executing them or traversing symlinks', () => {
+it('reads project and local files without executing them or traversing symlinks', async () => {
   const f = fixture();
   const dir = join(f.root,'.agora'), shared = join(f.root,'shared');
   vi.stubEnv('AGORA_COMMONS_DIR', shared);
@@ -197,14 +197,46 @@ it('reads project and shared files without executing them or traversing symlinks
   symlinkSync(shared,join(dir,'skills','escape'));
   symlinkSync(f.configFile,join(dir,'knowledge','config'));
   const read = (path:string) => readLibrary(f.org,{path},f.pm);
-  expect(readLibrary(f.org,{},f.pm)).toMatchObject({files:['knowledge/note.md','skills/lint/SKILL.md','tools/run.sh']});
-  expect(readLibrary(f.org,{query:'LINT'},f.pm)).toMatchObject({total:1});
-  expect(read('knowledge/note.md')).toMatchObject({content:'local'});
-  expect(read('tools/run.sh')).toMatchObject({content:'touch unwanted'});
-  expect(readLibrary(f.org,{scope:'shared',path:'knowledge/note.md'},f.pm)).toMatchObject({content:'shared'});
+  expect(await readLibrary(f.org,{},f.pm)).toMatchObject({files:['knowledge/note.md','skills/lint/SKILL.md','tools/run.sh']});
+  expect(await readLibrary(f.org,{query:'LINT'},f.pm)).toMatchObject({total:1});
+  expect(await read('knowledge/note.md')).toMatchObject({content:'local'});
+  expect(await read('tools/run.sh')).toMatchObject({content:'touch unwanted'});
+  expect(await readLibrary(f.org,{scope:'local',path:'knowledge/note.md'},f.pm)).toMatchObject({content:'shared'});
   writeFileSync(join(dir,'knowledge','big'),Buffer.alloc(128 * 1024 + 1, 65));
   writeFileSync(join(dir,'knowledge','binary'),'a\0b');
   for (const p of ['skills/escape/knowledge/note.md','knowledge/config','knowledge/big','knowledge/binary',
-    'knowledge/../../agora.config.yaml','tools/.env','/etc/hosts','skills/lint']) expect(()=>read(p)).toThrow();
-  expect(()=>readLibrary(f.org,{projectId:'other'},f.pm)).toThrow(/\u81ea\u5df1\u7684\u9879\u76ee/);
+    'knowledge/../../agora.config.yaml','tools/.env','/etc/hosts','skills/lint']) await expect(read(p)).rejects.toThrow();
+  await expect(readLibrary(f.org,{projectId:'other'},f.pm)).rejects.toThrow(/\u81ea\u5df1\u7684\u9879\u76ee/);
+});
+
+it('uses only the assigned worktree for drafts and rejects cleanup during a read', async () => {
+  const {org, root, editor} = fixture();
+  const {store} = org;
+  const waveId = store.createWave({goal:'Review a draft'}).waveId;
+  const worktreePath = join(root,'copy');
+  const agentId = editor.agentId, projectId = 'core';
+  const {taskId} = store.createTask({waveId,title:'Review',assignee:agentId,projectId,acceptor:'core/pm',
+    acceptanceCriteria:'review',targetDir:join(worktreePath,'lib')});
+  const {worktreeId} = store.createWorktreeRecord({taskId,agentId,projectId,worktreePath,repoRoot:root,
+    branchName:'draft',baseCommitSha:'a'.repeat(40)});
+  const active = vi.spyOn(org,'getActiveExecutionContextForAgent').mockReturnValue({
+    taskId, waveId, attemptId:'attempt',turnId:'turn',
+  });
+  const write = (base:string, body:string) => {
+    const notes = join(base,'.agora','knowledge');
+    mkdirSync(notes,{recursive:true});
+    writeFileSync(join(notes,'note.md'),body);
+  };
+  write(root,'主目录');
+  write(join(worktreePath,'lib'),'限定子目录');
+  const query = () => readLibrary(org,{scope:'project',action:'search',query:'目录'},editor);
+  expect(await query()).toMatchObject({checkout:'worktree',available:false,hits:[]});
+  write(worktreePath,'任务目录');
+  expect(await query()).toMatchObject({checkout:'worktree',hits:[{excerpt:'任务目录'}]});
+  const reading = query();
+  store.updateWorktreeRecord(worktreeId,{status:'removed'});
+  await expect(reading).rejects.toThrow(/工作副本/);
+  await expect(query()).rejects.toThrow(/工作副本/);
+  active.mockRestore();
+  expect(await query()).toMatchObject({hits:[{excerpt:'主目录'}]});
 });

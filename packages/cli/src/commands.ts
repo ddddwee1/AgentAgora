@@ -9,6 +9,7 @@ import { userCommand, help, showResult, type CliIo } from './user-commands.js';
 import type { InboxReconcileAction, PoolStatusSnapshot, ReconcileAction, WorktreeReconcileAction } from '@agora/protocol';
 import { AgoraDaemonClient } from '@agora/daemon';
 import { formatDoctorReport, runDoctor } from './doctor.js';
+import { boardOutput } from './board.js';
 import { launchTui } from './tui/launcher.js';
 export type { CliIo } from './user-commands.js';
 
@@ -125,6 +126,10 @@ export async function runCli(
   const client = new AgoraDaemonClient(socketPath);
   const disconnect = () => client.close();
   try {
+    if (subcommand === 'board') {
+      io.stdout(boardOutput(agoraHome(), positionals, flags));
+      return 0;
+    }
     let configFile = typeof flags.config === 'string' ? resolve(flags.config) : undefined;
     if (flags['self-dev']) {
       if (!managed || !isAgoraSource(rootDir) || !['init', 'tui', 'attach'].includes(subcommand)) {
@@ -237,10 +242,14 @@ export async function runCli(
 
     const scope = workspaceId ? { workspaceId } : {};
     if (subcommand === 'library') {
-      const [, action = 'list', path] = positionals;
-      if (!['list','read'].includes(action) || (action === 'read' && !path)) throw new Error('library list | read <path>');
-      return print(await client.request('workspace.library', {workspaceId, projectId:flag('project'),
-        scope:flag('scope'), query:flag('query'), path:action === 'read' ? path : undefined}));
+      const [, action = 'list', ...rest] = positionals;
+      if (!['list','search','read'].includes(action) || (action === 'read' && rest.length !== 1) ||
+          (action === 'list' && rest.length) || (action === 'search' && rest.length && flags.query !== undefined) ||
+          ['scope','query','ref','project'].some(k => flags[k] === true))
+        throw new Error('library list [--query 文件名] | search <关键词> | read <路径> [--ref 版本]');
+      return print(await client.request('workspace.library', {workspaceId, action, projectId:flag('project'),
+        scope:flag('scope'), ref:flag('ref'), query:flag('query') ?? (action === 'search' ? rest.join(' ') : undefined),
+        path:action === 'read' ? rest[0] : undefined}));
     }
 
     if (subcommand === 'worktree') {

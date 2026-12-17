@@ -43,6 +43,7 @@ const helpRows = [
   '/upgrade auto on 或 off  交付成功后自动发布并升级',
   'R  打开远程分享面板      p  编辑引擎与角色预设',
   '/run --read-only  只读分析，不创建工作副本',
+  '/library search 关键词  查已发布知识，--scope project 查草稿',
   '/library list  查看知识、工具和技能文件',
   'q  退出界面并断开分享，后台任务继续运行。',
 ];

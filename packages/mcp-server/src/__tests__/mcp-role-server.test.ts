@@ -227,7 +227,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     }) as { worker: AgentPrincipal };
     const wTok = auth.issue(createdW.worker);
 
-    expect(router.callTool(wTok,'agora_library',{})).toMatchObject({files:[]});
+    expect(await router.callTool(wTok,'agora_library',{})).toMatchObject({files:[]});
     const input = new PassThrough();
     const output = new PassThrough();
     const responses: Array<Record<string, unknown>> = [];

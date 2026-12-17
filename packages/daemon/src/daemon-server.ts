@@ -196,10 +196,12 @@ export class AgoraDaemonServer {
 
   private handleConnection(socket: Socket): void {
     this.activeSockets.add(socket);
+    const connection = new AbortController();
     let activeAttachCleanup: (() => void) | null = null;
     const rl = createInterface({ input: socket, crlfDelay: Infinity });
 
     const cleanup = () => {
+      connection.abort();
       rl.close();
       if (activeAttachCleanup) {
         const fn = activeAttachCleanup;
@@ -280,7 +282,7 @@ export class AgoraDaemonServer {
     rl.on('line', (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
-      void this.handleLine(trimmed, sendFrame, setAttachCleanup);
+      void this.handleLine(trimmed, sendFrame, setAttachCleanup, connection.signal);
     });
 
     socket.on('close', cleanup);
@@ -342,6 +344,7 @@ export class AgoraDaemonServer {
     line: string,
     sendFrame: (frame: Record<string, unknown>) => void,
     setAttachCleanup: (fn: () => void) => void,
+    signal: AbortSignal,
   ): Promise<void> {
     let counted = false;
     let reqId: string | number = 0;
@@ -416,7 +419,7 @@ export class AgoraDaemonServer {
 
       // Synchronous replies (especially attach) must precede notifications from the next request.
       const result = routeWorkspace(req, ws, userWorkspace, actorKey, commandId,
-        this.mcpRouters.get(workspaceId), sendFrame, setAttachCleanup);
+        this.mcpRouters.get(workspaceId), sendFrame, setAttachCleanup, signal);
       sendFrame({ id: reqId, result: result instanceof Promise ? await result : result });
     } catch (error) {
       const info = typeof error === 'object' && error !== null ? error : {};

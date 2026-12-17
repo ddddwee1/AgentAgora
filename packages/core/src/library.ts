@@ -1,61 +1,145 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { isUtf8 } from 'node:buffer';
 import type { AgentPrincipal } from '@agora/protocol';
 import type { AgoraOrchestrator } from './orchestrator.js';
-import { deny, invalid, required } from './support.js';
+import { AgoraCoreError } from './errors.js';
+import { conflict, deny, invalid } from './support.js';
+import { entryLimit, fileLimit, localBytes, localIndex, localRoot, projectRoot, validPath } from './library-files.js';
+import { publishedLibrary } from './published-library.js';
 
-const sections = ['knowledge','tools','skills'];
-const maxBytes = 128 * 1024;
-const allowed = (part: string) => !!part && !part.startsWith('.') && !/[\\/\0]/.test(part) && part !== 'node_modules';
+const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const stale = () => conflict('LIBRARY_CHANGED', '资料版本已改变，请重新搜索');
+const text = (bytes: Buffer) => !bytes.includes(0) && isUtf8(bytes);
+const scanLimit = 8 * 1024 * 1024;
+let active = 0;
 
-// Only local environment configuration selects the shared directory. Repository YAML
-// cannot redirect a daemon read. Editing and executing files use the agent's own tools.
-export function readLibrary(org: AgoraOrchestrator, args: Record<string,unknown>, actor?: AgentPrincipal) {
-  const {store} = org;
+// Read-only across CLI and MCP. The caller chooses a scope, never a directory or a Git revision.
+export async function readLibrary(org: AgoraOrchestrator, args: Record<string,unknown>, actor?: AgentPrincipal, connection?: AbortSignal) {
+  if (active >= 8) conflict('LIBRARY_BUSY', '资料查询繁忙，请稍后重试');
+  const signal = AbortSignal.any([org.librarySignal(actor?.agentId), AbortSignal.timeout(8000), ...(connection ? [connection] : [])]);
+  active++;
+  try {
+    signal.throwIfAborted();
+    const result = await queryLibrary(org, args, actor, signal);
+    signal.throwIfAborted();
+    if (actor) org.policyGate.assertPrincipalActive(actor);
+    return result;
+  } catch (error) {
+    if (signal.aborted) invalid('LIBRARY_CANCELLED', '资料查询已取消或超时，请缩小范围后重试');
+    if (error instanceof AgoraCoreError) throw error;
+    invalid('LIBRARY_UNAVAILABLE', '资料不可用，请检查文件与目录权限');
+  } finally { active--; }
+}
+
+async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>, actor: AgentPrincipal | undefined, signal: AbortSignal) {
   const caller = actor && org.policyGate.assertPrincipalActive(actor);
-  const shared = args.scope === 'shared';
-  if (args.scope != null && !shared && args.scope !== 'project') invalid('INVALID_SCOPE','请选择 project 或 shared');
-  const projectId = String(args.projectId ?? caller?.projectId ?? '');
+  const action = args.action ?? (args.path != null ? 'read' : 'list');
+  const search = action === 'search';
+  const scope = args.scope ?? ((search || args.ref) && !args.projectId ? 'shared' : 'project');
+  if (args.commitSha !== undefined || args.version !== undefined || args.root !== undefined)
+    invalid('INVALID_LIBRARY_REF', '只允许核对搜索结果返回的 ref，不能选择任意目录或提交');
+  if (scope !== 'shared' && scope !== 'project' && scope !== 'local') invalid('INVALID_SCOPE','请选择 shared、project 或 local');
+  const task = caller && org.getActiveExecutionContextForAgent(caller.agentId);
+  const projectId = String(args.projectId ?? caller?.projectId ?? (task && org.store.getTask(task.taskId)?.projectId) ?? '');
   if (caller?.projectId && projectId !== caller.projectId) deny('请选择自己的项目');
-  const base = projectId ? required(store.getProject(projectId),'Project',projectId).rootDir : store.getSetting<string>('root');
-  if (!shared && !base) invalid('MISSING_ROOT','需要项目目录');
-  const root = shared ? resolve(process.env.AGORA_COMMONS_DIR || join(process.env.AGORA_HOME || join(homedir(),'.agora'),'commons'))
-    : join(base!,'.agora');
-  const location = shared ? {scope:'shared', root} : {scope:'project', projectId:projectId || undefined, root};
-  const directory = (dir:string) => lstatSync(dir,{throwIfNoEntry:false})?.isDirectory();
-  if (args.path !== undefined) {
-    const path = String(args.path);
-    const parts = path.split('/');
-    if (!sections.includes(parts[0]!) || parts.length < 2 || !parts.every(allowed))
-      invalid('INVALID_LIBRARY_PATH','需要 knowledge、tools 或 skills 下的相对文件名');
-    let dir = root;
-    for (const part of parts) {
-      if (!directory(dir)) deny('资料目录不存在或为符号链接');
-      dir = join(dir,part);
-    }
-    if (!lstatSync(dir,{throwIfNoEntry:false})?.isFile()) deny('只允许读取普通文件');
-    const fd = openSync(dir, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.size > maxBytes) deny('资料必须是 128 KiB 以内的文本文件');
-      const content = readFileSync(fd,'utf8');
-      if (content.includes('\0')) deny('请用原生工具查看二进制文件');
-      return {...location,path,content};
-    } finally { closeSync(fd); }
+  const path = typeof args.path === 'string' ? args.path : undefined;
+  if (action === 'read') {
+    if (!path || !validPath(path) || (scope === 'shared' && !path.startsWith('knowledge/')))
+      invalid('INVALID_LIBRARY_PATH', '需要所选资料库中的相对文件名');
+  } else if ((!search && action !== 'list') || args.path != null || args.ref != null)
+    invalid('INVALID_LIBRARY_ACTION', '请选择 list、search 或 read，只有 read 接受 path 和 ref');
+  const query = String(args.query ?? '').trim().toLowerCase();
+  const terms = query.split(/\s+/);
+  if ((search && !query) || query.length > 256 || (search && terms.length > 12))
+    invalid('INVALID_LIBRARY_QUERY', '请输入搜索内容，最多 256 个字符、12 个关键词');
+
+  const home = resolve(process.env.AGORA_HOME || join(homedir(), '.agora'));
+  const project = scope === 'project' ? projectRoot(org, projectId, caller) : undefined;
+  const published = scope === 'shared' ? await publishedLibrary(home, signal, path) : undefined;
+  const root = published ? undefined : await localRoot(project?.root ?? resolve(process.env.AGORA_COMMONS_DIR || join(home, 'commons')));
+  const location = published
+    ? {scope, sourceId: published.sourceId, version: published.version, ref: published.ref, label: '已发布 · 本机同步版本'}
+    : project ? {scope, projectId: projectId || undefined, checkout: project.checkout, label: '项目草稿 · 未发布'}
+    : {scope, label: '本机资料 · 未发布'};
+  const checkBinding = () => {
+    if (!project) return;
+    const current = projectRoot(org, projectId, caller);
+    if (project.root !== current.root || project.binding !== current.binding) stale();
+  };
+  if (published && args.ref !== undefined && args.ref !== published.ref) stale();
+  if (path) {
+    const entry = published?.entries.find(b => b.path === path);
+    if (published && (!entry || entry.size > fileLimit)) deny('未找到已发布的普通文本文件，或资料超过 128 KiB');
+    const bytes = published ? (await published.read([entry!]))[0]!
+      : await localBytes(root ?? deny('资料目录不可用'), path, signal);
+    checkBinding();
+    if (!text(bytes)) deny('仅支持 UTF-8 文本资料');
+    const contentSha256 = sha256(bytes);
+    const ref = published?.ref ?? 'sha256:' + contentSha256;
+    if (args.ref !== undefined && args.ref !== ref) stale();
+    return {...location, path, ref, contentSha256, content: bytes.toString('utf8')};
   }
-  const query = String(args.query ?? '').toLowerCase();
-  const files: string[] = [];
-  function visit(path:string) {
-    const dir = join(root,path);
-    if (!directory(dir)) return;
-    for (const entry of readdirSync(dir,{withFileTypes:true})) {
-      if (!allowed(entry.name) || entry.isSymbolicLink()) continue;
-      const child = path + '/' + entry.name;
-      if (entry.isDirectory()) visit(child);
-      else if (entry.isFile() && child.toLowerCase().includes(query)) files.push(child);
+
+  const local = root && !published ? await localIndex(root, search, signal) : undefined;
+  const files = published ? published.entries.slice(0,entryLimit).map(b => b.path) : local?.files ?? [];
+  let skipped = published?.skipped ?? local?.skipped ?? 0;
+  let truncated = !!local?.truncated || (published?.entries.length ?? 0) > entryLimit;
+  const available = !!(published || root);
+  if (!search) {
+    const filtered = files.filter(f => validPath(f) && f.toLowerCase().includes(query)).sort();
+    checkBinding();
+    return {...location, available, files: filtered.slice(0,200), total: filtered.length, skipped, truncated: truncated || filtered.length > 200};
+  }
+
+  const hits: {path: string; line: number; excerpt: string; ref: string; contentSha256: string}[] = [];
+  let scanned = 0, bytesRead = 0;
+  const examine = (path: string, bytes: Buffer) => {
+    bytesRead += bytes.length;
+    if (!text(bytes)) { skipped++; return; }
+    scanned++;
+    const content = bytes.toString('utf8');
+    const folded = content.toLowerCase();
+    if (!terms.every(term => folded.includes(term))) return;
+    const index = folded.indexOf(terms[0]!);
+    const line = folded.slice(0,index).split('\n').length;
+    const row = content.split('\n',line)[line - 1]!;
+    const start = Math.max(0, row.toLowerCase().indexOf(terms[0]!) - 60);
+    const excerpt = row.slice(start, start + 240).trim();
+    const contentSha256 = sha256(bytes);
+    hits.push({path, line, excerpt, contentSha256, ref: published?.ref ?? 'sha256:' + contentSha256});
+  };
+
+  // Small, bounded batches keep subprocess count low and yield between blocks.
+  for (let i = 0; i < files.length;) {
+    signal.throwIfAborted();
+    if (hits.length >= 20 || bytesRead >= scanLimit) { truncated = true; break; }
+    if (published) {
+      const batch = [];
+      let size = 0;
+      while (i < files.length && batch.length < 512 && size < 512 * 1024) {
+        const blob = published.entries[i++]!;
+        if (!validPath(blob.path) || blob.size > fileLimit) { skipped++; continue; }
+        if (bytesRead + size + blob.size > scanLimit) { truncated = true; i = files.length; break; }
+        batch.push(blob);
+        size += blob.size;
+      }
+      if (!batch.length) continue;
+      const data = await published.read(batch);
+      for (const [j, blob] of batch.entries()) {
+        if (hits.length === 20) { truncated = true; break; }
+        examine(blob.path, data[j]!);
+      }
+    } else {
+      const name = files[i++]!;
+      try {
+        const bytes = await localBytes(root!, name, signal);
+        if (bytesRead + bytes.length > scanLimit) { truncated = true; break; }
+        examine(name, bytes);
+      } catch { signal.throwIfAborted(); skipped++; }
     }
   }
-  if (directory(root)) sections.forEach(visit);
-  return {...location, files:files.sort().slice(0,200), total:files.length};
+  checkBinding();
+  return {...location, available, hits, scanned, skipped, bytesRead, truncated};
 }

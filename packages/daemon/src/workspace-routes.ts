@@ -16,10 +16,10 @@ type Params = Record<string, unknown>;
 
 export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, userWorkspace: UserWorkspace,
   actorKey: ActorKey, commandId: string, router: RoleScopedMcpRouter | undefined,
-  sendFrame: (frame: Params) => void, setAttachCleanup: (unsubscribe: () => void) => void): unknown {
+  sendFrame: (frame: Params) => void, setAttachCleanup: (unsubscribe: () => void) => void, signal?: AbortSignal): unknown {
   const { params: p, method } = req;
   const { workspaceId, store } = ws;
-  if (method === 'workspace.library') return readLibrary(ws, p);
+  if (method === 'workspace.library') return readLibrary(ws, p, undefined, signal);
   const operator = () => {
     const id = typeof p.callerAgentId === 'string' ? p.callerAgentId : 'chief';
     const caller = store.getPrincipal(id) ?? store.listPrincipals().find(a => a.active && (a.role === 'chief' || a.role === 'pm'));
@@ -353,7 +353,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         return { tools };
       }
       const args = typeof p.arguments === 'object' && p.arguments !== null ? p.arguments as Params : {};
-      return Promise.resolve(router.callTool(token, String(p.name ?? ''), args)).then(result => ({ result }));
+      return Promise.resolve(router.callTool(token, String(p.name ?? ''), args, signal)).then(result => ({ result }));
     }
   }
 }

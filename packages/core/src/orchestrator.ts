@@ -98,6 +98,7 @@ export class AgoraOrchestrator {
   private readonly dispatch: TurnDispatcher;
   private readonly sessions = new SessionRegistry(this, () => this.notifyWaveWakeups());
   private draining?: Set<string>;
+  private libraryReads = new AbortController();
   private readonly activeWaveRuns = new Map<string, { promise: Promise<WaveRunSummary>; controller: AbortController }>();
   private readonly waveWakeupResolvers = new Set<() => void>();
   private readonly cancellingWaves = new Set<string>();
@@ -1198,7 +1199,18 @@ export class AgoraOrchestrator {
   }
 
   /** Freeze new turns during upgrades. Existing attempts keep their locks until they finish. */
+  librarySignal(agentId?: string) {
+    const signal = this.libraryReads.signal;
+    if (agentId) {
+      for (const turns of [this.sessions.activeTaskExecutions, this.sessions.activeCoordinationExecutions])
+        for (const turn of turns.values()) if (turn.agentId === agentId)
+          return AbortSignal.any([signal, turn.abortController.signal]);
+    }
+    return signal;
+  }
+
   beginUpgrade() {
+    this.libraryReads.abort();
     this.draining ??= new Set(this.activeWaveRuns.keys());
     this.notifyWaveWakeups();
   }
@@ -1214,6 +1226,7 @@ export class AgoraOrchestrator {
   cancelUpgrade() {
     const interrupted = this.collectUpgradeWaves();
     this.draining = undefined;
+    this.libraryReads = new AbortController();
     this.notifyWaveWakeups();
     return interrupted;
   }
@@ -1599,6 +1612,7 @@ export class AgoraOrchestrator {
   }
 
   async shutdown(): Promise<void> {
+    this.libraryReads.abort();
     this.shuttingDown = true;
     this.evolution.stop();
     for (const { timer } of this.timers.values()) clearTimeout(timer);

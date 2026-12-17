@@ -29,6 +29,7 @@ type Action = {
   before?: number;
   taskPage?: boolean;
   reportTaskId?: string;
+  library?: {action?: string; scope?: string; query?: string; projectId?: string; path?: string; ref?: string};
   snapshotSeq?: number;
   approvalId?: string;
   decision?: string;
@@ -98,6 +99,7 @@ const flags = new Set([
   '--worktree',
   '--scope',
   '--query',
+  '--ref',
   '--author',
   '--reviewer',
   '--planner',
@@ -412,6 +414,14 @@ export class RemoteSession {
     try {
       if (switching(this.progress)) throw new Error('正在切换版本，请稍后重试');
       if (this.pending > 16) throw new Error('请等待其他操作完成');
+      if (type === 'history' && body.library) {
+        const {action, scope, projectId, path, ref, query} = body.library;
+        if (action !== 'search' && !(action === 'read' && typeof ref === 'string' && ref))
+          throw new Error('请先搜索，再从结果打开原文');
+        const library = await this.client.request('workspace.library', {workspaceId, action, scope, projectId, path, ref, query});
+        if (this.viewers.get(viewer) === view) this.reply(ws, viewer, 'result', {id, ok: true, library});
+        return;
+      }
       if (type === 'history' && typeof body.reportTaskId === 'string') {
         const taskId = body.reportTaskId;
         if (!state.tasks?.some(t => t.taskId === taskId)) throw new Error('任务不存在，请刷新');

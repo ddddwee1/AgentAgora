@@ -23,11 +23,20 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   if (result.startupError) return result.startupError;
   if (result.turnError) return focused === 'chief' && !args.includes('--wave') ? '' : result.turnError;
   if (args[0] === 'library') {
-    if (typeof result.content === 'string') return [result.path, result.content].join('\n');
+    const source = [result.label, result.sourceId, result.version?.slice(0,12), result.projectId,
+      result.checkout === 'worktree' && '任务工作副本'].filter(Boolean).join(' · ');
+    const scope = ' --scope ' + result.scope + (result.projectId ? ' --project ' + result.projectId : '');
+    if (result.available === false) return source + ' · 尚未配置资料目录';
+    if (typeof result.content === 'string') return [source, result.path, result.content].join('\n');
+    if (Array.isArray(result.hits)) return [
+      source, '已查 ' + result.scanned + ' 篇 · ' + result.hits.length + ' 条结果',
+      result.skipped && '已跳过 ' + result.skipped + ' 项', result.truncated && '仅显示部分结果，建议缩小范围',
+      ...result.hits.flatMap((h: {path:string;line:number;excerpt:string;ref:string}) =>
+        [h.path + ' · 第 ' + h.line + ' 行', h.excerpt, '/library read "' + h.path + '"' + scope + ' --ref ' + h.ref]),
+    ].filter(Boolean).join('\n');
     if (Array.isArray(result.files)) return [
-      (result.scope === 'shared' ? '共享资料' : '项目资料') + ' · ' + result.total + ' 个文件',
-      ...result.files, result.total > result.files.length && '仅显示前 200 项，可用 --query 筛选',
-      result.total && '/library read <路径>' + (result.scope === 'shared' ? ' --scope shared' : result.projectId ? ' --project ' + result.projectId : ''),
+      source + ' · ' + result.total + ' 个文件', ...result.files, result.truncated && '仅显示部分文件，可用 --query 筛选',
+      result.total && '/library read <路径>' + scope + (result.ref ? ' --ref ' + result.ref : ''),
     ].filter(Boolean).join('\n');
   }
   if (args[0] === 'task' && args[1] === 'report' && result.report) {

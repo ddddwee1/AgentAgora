@@ -1333,3 +1333,22 @@ dialog::backdrop {
   color: var(--mint);
 }
 .replyDetails > summary:focus-visible { outline: 2px solid var(--mint); }
+
+.libraryQuery {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+.libraryQuery input { font-size: 16px; }
+.libraryResults { margin-top: 16px; overflow-wrap: anywhere; }
+.libraryResults .stack b { white-space: normal; }
+.libraryResults > .secondary { margin-bottom: 12px; }
+.libraryResults > h3 { margin: 4px 0 12px; }
+.libraryHit {
+  margin-bottom: 16px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #142a2c;
+  color: var(--mint);
+  font-size: 14px;
+}
