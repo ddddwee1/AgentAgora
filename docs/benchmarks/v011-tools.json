@@ -1,0 +1,36 @@
+{
+  "version": "0.11.0",
+  "commit": "69d29b0cb1bcae2681abeb6f3f675f4c3efed9af",
+  "metric": "JSON.stringify({tools}).length",
+  "profiles": {
+    "chief_normal": {
+      "schemaChars": 3862,
+      "toolCount": 5
+    },
+    "pm_normal": {
+      "schemaChars": 2823,
+      "toolCount": 3
+    },
+    "worker_idle": {
+      "schemaChars": 654,
+      "toolCount": 2
+    },
+    "worker_consult_active": {
+      "schemaChars": 741,
+      "toolCount": 2
+    },
+    "worker_readonly": {
+      "schemaChars": 1984,
+      "toolCount": 3
+    },
+    "worker_task": {
+      "schemaChars": 2338,
+      "toolCount": 4
+    }
+  },
+  "mismatches": [
+    "pm.consult",
+    "chief.publish_contract",
+    "consult.context"
+  ]
+}

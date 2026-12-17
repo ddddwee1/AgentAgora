@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Reproducible baseline & comparison benchmark for AgentAgora architecture milestones (M1/M3/M6/M8).
 // Usage:
-//   pnpm build && node scripts/benchmark-baseline.mjs --out docs/benchmarks/v052-baseline.json
+//   pnpm build && node scripts/benchmark-baseline.mjs --out tmp/benchmark.json
 // Runs completely offline in an isolated temp directory with deterministic fixtures (no sockets/network).
 
 import { execFileSync } from 'node:child_process';
@@ -610,7 +610,7 @@ async function measureMcpAndMisinvocation(orch, chief, pms, workers) {
       description,
       inputSchema,
     }));
-    const serialized = JSON.stringify(tools);
+    const serialized = JSON.stringify({tools});
     return {
       toolCount: tools.length,
       ...countSchemaProperties(tools),
@@ -619,7 +619,10 @@ async function measureMcpAndMisinvocation(orch, chief, pms, workers) {
     };
   };
 
+  // Match an interactive Chief rather than an idle, unbound token.
+  orch.talkingToUser = true;
   const chiefNormal = measureCatalog(chiefToken);
+  orch.talkingToUser = false;
   const pmNormal = measureCatalog(pmToken);
   const workerNormal = measureCatalog(workerToken);
 
@@ -643,7 +646,7 @@ async function measureMcpAndMisinvocation(orch, chief, pms, workers) {
     assignee: consultWorker.agentId,
     acceptor: chief.agentId,
     acceptanceCriteria: 'Independent review',
-    readOnly: true,
+    delivery: 'auto', readOnly: true,
   });
   orch.store.setSetting('consult:' + consultTask.taskId, {
     reviewer: { agentId: consultWorker.agentId, engineKind: 'scripted-mock' },
@@ -677,225 +680,68 @@ async function measureMcpAndMisinvocation(orch, chief, pms, workers) {
     taskId: consultTask.taskId,
   });
 
-  let workerConsultActive;
-  const consultProbe = {
-    advertisedTools: 0,
-    allowedTools: 0,
-    forbiddenAdvertisedTools: 0,
-    advertisedHandoffActions: 0,
-    forbiddenAdvertisedHandoffActions: 0,
-  };
-  const probeCalls = [];
-  const runProbe = (label, fn) => {
-    try {
-      const result = fn();
-      probeCalls.push({ label, ok: true, retried: false, resultSummary: typeof result });
-      return { ok: true, result };
-    } catch (err) {
-      probeCalls.push({
-        label,
-        ok: false,
-        retried: true,
-        errorCode: err?.code ?? err?.name ?? 'ERROR',
-      });
-      return { ok: false, error: err };
+  const normal = [], negative = [];
+  async function probe(calls, label, token, name, args = {}, retry) {
+    async function attempt(params, retried) {
+      try {
+        const result = await router.callTool(token, name, params);
+        calls.push({label, retried, ok: true, responseBytes: Buffer.byteLength(JSON.stringify(result))});
+        return true;
+      } catch (err) {
+        calls.push({label, retried, ok:false, errorCode:err?.code ?? err?.name ?? 'ERROR'});
+        return false;
+      }
     }
-  };
-
+    if (!await attempt(args, false) && retry) await attempt(retry, true);
+  }
+  const profiles = {chief_normal:chiefNormal, pm_normal:pmNormal, worker_idle:workerNormal};
+  const mismatches = [];
   try {
-    workerConsultActive = measureCatalog(consultWorkerToken);
-    const advertised = router.listToolsForToken(consultWorkerToken);
-    consultProbe.advertisedTools = advertised.length;
-
-    const sampleArgsByTool = {
-      agora_roster: {},
-      agora_context: {},
-      agora_read_channel: { scopeId: `project:${consultWorker.projectId}` },
-      agora_board: { action: 'read', scopeId: `project:${consultWorker.projectId}` },
-      agora_send: { scopeId: `project:${consultWorker.projectId}`, body: 'ping' },
-      agora_handoff: {
-        action: 'submit_artifact',
-        commandId: 'bench-consult-submit',
-        kind: 'report',
-        versionRef: 'consult-v1',
-        evidence: 'benchmark review',
-        checksPassed: true,
-      },
-      agora_dependency: { action: 'list' },
-      agora_ask_parallel: { taskId: consultTask.taskId, originTurnId: activeTurnId, quorum: { mode: 'all', threshold: 1 }, items: [] },
-      agora_commit: { files: ['README.md'], message: 'noop' },
-      agora_library: { scope: 'project' },
-    };
-
-    for (const tool of advertised) {
-      const outcome = runProbe(`consult_advertised:${tool.name}`, () =>
-        router.callTool(consultWorkerToken, tool.name, sampleArgsByTool[tool.name] ?? {}),
-      );
-      if (outcome.ok) consultProbe.allowedTools++;
-      else consultProbe.forbiddenAdvertisedTools++;
-    }
-
-    // Check advertised agora_handoff actions during consult
-    const handoffDesc = advertised.find((t) => t.name === 'agora_handoff');
-    const handoffActions = handoffDesc?.inputSchema?.properties?.action?.enum ?? [];
-    consultProbe.advertisedHandoffActions = handoffActions.length;
-    for (const act of handoffActions) {
-      if (act === 'submit_artifact') continue;
-      const outcome = runProbe(`consult_handoff_action:${act}`, () =>
-        router.callTool(consultWorkerToken, 'agora_handoff', { action: act, commandId: `bench-ha-${act}` }),
-      );
-      if (!outcome.ok) consultProbe.forbiddenAdvertisedHandoffActions++;
-    }
+    profiles.worker_consult_active = measureCatalog(consultWorkerToken);
+    const props = (token, name) => router.listToolsForToken(token).find(t=>t.name === name)?.inputSchema.properties;
+    if (props(pmToken,'agora_handoff')?.action.enum.includes('consult')) mismatches.push('pm.consult');
+    if (props(chiefToken,'agora_board')?.action.enum.includes('publish_contract')) mismatches.push('chief.publish_contract');
+    if (Object.keys(props(consultWorkerToken,'agora_context') ?? {}).length) mismatches.push('consult.context');
+    await probe(normal,'consult_context',consultWorkerToken,'agora_context');
+    await probe(negative,'consult_board',consultWorkerToken,'agora_board',{action:'read'});
+    await probe(negative,'consult_evidence',consultWorkerToken,'agora_context',{evidenceRef:'other'});
+    // Use the very same task for the ordinary execution profiles.
+    orch.store.setSetting('consult:' + consultTask.taskId, null);
+    profiles.worker_readonly = measureCatalog(consultWorkerToken);
+    const task = orch.store.createTask({
+      waveId:consultWave.waveId,projectId:consultWorker.projectId,assignee:consultWorker.agentId,
+      title:'write',acceptor:chief.agentId,acceptanceCriteria:'ordinary delivery',delivery:'auto',
+    });
+    orch.sessions.activeTaskExecutions.get(activeAttemptId).taskId = task.taskId;
+    profiles.worker_task = measureCatalog(consultWorkerToken);
   } finally {
     orch.sessions.activeTaskExecutions.delete(activeAttemptId);
   }
-
-  // Additional deterministic mis-invocation & silent-reroute probes on normal tokens
-  const extraProbes = [
-    // Worker attempts advertised handoff action "delegate" (exposed in worker's agora_handoff enum!)
-    () =>
-      runProbe('worker_handoff_delegate', () =>
-        router.callTool(workerToken, 'agora_handoff', {
-          action: 'delegate',
-          commandId: 'bench-w-del',
-          waveId: 'wave-09',
-          projectId: 'p1',
-          assignee: 'p1/w2',
-          title: 'subtask',
-        }),
-      ),
-    // Worker attempts advertised handoff action "consult" (exposed in worker's agora_handoff enum!)
-    () =>
-      runProbe('worker_handoff_consult', () =>
-        router.callTool(workerToken, 'agora_handoff', {
-          action: 'consult',
-          commandId: 'bench-w-consult',
-          waveId: 'wave-09',
-          projectId: 'p1',
-          title: 'review',
-        }),
-      ),
-    // Chief calls consult with flat `model` instead of `workerModels`
-    () =>
-      runProbe('chief_consult_flat_model_field', () =>
-        router.callTool(chiefToken, 'agora_handoff', {
-          action: 'consult',
-          commandId: 'bench-c-flat',
-          waveId: 'wave-bench-consult',
-          projectId: 'p1',
-          title: 'review',
-          model: 'gpt-6.3-astra',
-        }),
-      ),
-    // Chief calls delegate with workerModels without requestedWorkerIds
-    () =>
-      runProbe('chief_delegate_workerModels_without_ids', () =>
-        router.callTool(chiefToken, 'agora_handoff', {
-          action: 'delegate',
-          commandId: 'bench-c-wm',
-          waveId: 'wave-09',
-          projectId: 'p1',
-          assignee: 'p1/pm',
-          title: 'impl',
-          workerModels: [{ id:'w1', adapter:'scripted-mock' }],
-        }),
-      ),
-    // PM calls handoff with valid action (control positive)
-    () =>
-      runProbe('pm_roster_control', () => router.callTool(pmToken, 'agora_roster', {})),
-    () =>
-      runProbe('chief_context_control', () => router.callTool(chiefToken, 'agora_context', {})),
-    () =>
-      runProbe('worker_context_control', () => router.callTool(workerToken, 'agora_context', {})),
-  ];
-  for (const fn of extraProbes) fn();
-
-  // Check silent regex rerouting count (delegate to PM with readOnly + 1 requestedWorkerId silently becoming consult)
-  let silentRerouteCount = 0;
-  try {
-    const res = router.callTool(chiefToken, 'agora_handoff', {
-      action: 'delegate',
-      commandId: 'bench-silent-reroute',
-      waveId: 'wave-bench-consult',
-      projectId: 'p1',
-      assignee: 'p1/pm',
-      title: '评审计划',
-      readOnly: true,
-      requestedWorkerIds: ['p1/silent-rev'],
-    });
-    if (res && typeof res === 'object' && 'reviewer' in res) {
-      silentRerouteCount++;
-    }
-  } catch {
-    // Expected once M6 removes silent regex rerouting
-  }
-
-  const chiefSetupOnly = {
-    toolCount: 0,
-    totalPropertyCount: 0,
-    handoffPropertyCount: 0,
-    schemaBytes: 2,
-    schemaChars: 2,
-    estimatedTokensBytesDiv4: 1,
-    estimatedTokensWordPunct: 2,
-    note: 'setupOnly sessions inject 0 MCP servers',
-  };
-
-  const totalCalls = probeCalls.length;
-  const rejectedCalls = probeCalls.filter((c) => !c.ok).length;
-  const retriedCalls = probeCalls.filter((c) => c.retried).length;
-
-  const profiles = {
-    chief_normal: chiefNormal,
-    pm_normal: pmNormal,
-    worker_normal: workerNormal,
-    worker_consult_active: workerConsultActive,
-    chief_setup_only: chiefSetupOnly,
-  };
-
-  const activeProfiles = [chiefNormal, pmNormal, workerNormal, workerConsultActive];
-  const avgTokensBytesDiv4 = round(
-    activeProfiles.reduce((sum, p) => sum + p.estimatedTokensBytesDiv4, 0) / activeProfiles.length,
-    2,
-  );
-  const avgTokensWordPunct = round(
-    activeProfiles.reduce((sum, p) => sum + p.estimatedTokensWordPunct, 0) / activeProfiles.length,
-    2,
-  );
-
+  await probe(normal,'pm_roster',pmToken,'agora_roster');
+  await probe(normal,'chief_context',chiefToken,'agora_context');
+  await probe(normal,'worker_context',workerToken,'agora_context');
+  await probe(normal,'worker_library',workerToken,'agora_more',{name:'agora_library',arguments:{}});
+  for (const action of ['delegate','consult'])
+    await probe(negative,'worker_'+action,workerToken,'agora_handoff',{action,projectId:'p1',title:'subtask'});
+  await probe(negative,'chief_flat_model',chiefToken,'agora_handoff',{
+    action:'consult',waveId:consultWave.waveId,projectId:'p1',title:'review',model:'sample',
+  });
+  await probe(negative,'chief_unbound_model',chiefToken,'agora_handoff',{
+    action:'delegate',waveId:consultWave.waveId,projectId:'p1',assignee:'p1/pm',title:'impl',
+    workerModels:[{id:'w1',adapter:'scripted-mock'}],
+  });
+  // A scripted correction is measured separately from ordinary usage.
+  const correction = [];
+  await probe(correction,'correct_scope',workerToken,'agora_more',
+    {name:'agora_library',arguments:{scope:'invalid'}},{name:'agora_library',arguments:{scope:'project'}});
+  const retriedCalls = normal.filter(c=>c.retried).length;
+  const rejectedCalls = normal.filter(c=>!c.ok).length;
   return {
-    mcpSchema: {
-      tokenFormula: {
-        bytesDiv4: 'Math.ceil(Buffer.byteLength(JSON.stringify(tools), "utf8") / 4)',
-        wordPunct: '(JSON.stringify(tools).match(/[A-Za-z0-9_]+|[^\\sA-Za-z0-9_]/g) ?? []).length',
-      },
-      weightedPerTurnAvgTokensBytesDiv4: avgTokensBytesDiv4,
-      weightedPerTurnAvgTokensWordPunct: avgTokensWordPunct,
-      profiles,
-    },
-    misinvocationAndRetry: {
-      consultCatalogExposureMisalignment: {
-        ...consultProbe,
-        forbiddenAdvertisedToolRate: round(
-          consultProbe.advertisedTools ? consultProbe.forbiddenAdvertisedTools / consultProbe.advertisedTools : 0,
-          4,
-        ),
-        forbiddenAdvertisedHandoffActionRate: round(
-          consultProbe.advertisedHandoffActions
-            ? consultProbe.forbiddenAdvertisedHandoffActions / consultProbe.advertisedHandoffActions
-            : 0,
-          4,
-        ),
-      },
-      scriptedProbeSuite: {
-        totalCalls,
-        rejectedCalls,
-        misinvocationRate: round(totalCalls ? rejectedCalls / totalCalls : 0, 4),
-        retriedCalls,
-        retryRate: round(totalCalls ? retriedCalls / totalCalls : 0, 4),
-        silentRerouteCount,
-        breakdown: probeCalls,
-      },
+    mcpSchema:{profiles, mismatches, note:'Serialized tools/list result. Token estimates are proxies, not provider billing.'},
+    misinvocationAndRetry:{
+      normal:{totalCalls:normal.length,rejectedCalls,retriedCalls,breakdown:normal},
+      negative:{expectedDenials:negative.length,unexpectedSuccesses:negative.filter(c=>c.ok).length,breakdown:negative},
+      correction,
     },
   };
 }
@@ -1058,7 +904,7 @@ export async function runBaselineBenchmark() {
 
     const git = gitInfo();
     return {
-      schemaVersion: 1,
+      schemaVersion: 2,
       benchmarkName: 'agent-agora-architecture-baseline',
       git,
       runtime: {
