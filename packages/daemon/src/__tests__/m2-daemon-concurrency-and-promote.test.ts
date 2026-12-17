@@ -426,8 +426,8 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     // 1) Real MCP agora_send directed to p1/w1 -> atomically writes event + channel_messages + inbox_deliveries!
     const sent = router.callTool(p1PmTok, 'agora_send', {
       scopeId: 'project:p1',
-      toAgentId: 'p1/w1',
-      body: 'mcp-directed-hello',
+      agent: 'p1/w1',
+      text: 'mcp-directed-hello',
     }) as { message: { messageId: string }; delivery: { status: string; recipientAgentId: string; generation: number; scope: string } };
     expect(sent.delivery).toMatchObject({
       recipientAgentId: 'p1/w1',
@@ -440,7 +440,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     const inboxCountBeforeBroadcast = cur.ws.listInboxDeliveries().length;
     const bcast = router.callTool(p1PmTok, 'agora_send', {
       scopeId: 'project:p1',
-      body: 'mcp-broadcast-only',
+      text: 'mcp-broadcast-only',
     }) as { message: { messageId: string }; delivery?: unknown };
     expect(bcast.delivery).toBeUndefined();
     expect(cur.ws.listInboxDeliveries().length).toBe(inboxCountBeforeBroadcast);
@@ -451,10 +451,10 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     const msgsBeforeDeny = cur.ws.store.listChannelMessages().length;
     const inboxBeforeDeny = cur.ws.listInboxDeliveries().length;
     expect(() =>
-      router.callTool(p1PmTok, 'agora_send', { scopeId: 'project:p1', toAgentId: 'p2/pm', body: 'cross-scope' }),
+      router.callTool(p1PmTok, 'agora_send', { scopeId: 'project:p1', agent: 'p2/pm', text: 'cross-scope' }),
     ).toThrow();
     expect(() =>
-      router.callTool(chiefTok, 'agora_send', { scopeId: 'root', toAgentId: 'p1/pm', body: 'root-to-pm' }),
+      router.callTool(chiefTok, 'agora_send', { scopeId: 'root', agent: 'p1/pm', text: 'root-to-pm' }),
     ).toThrow();
     expect(cur.ws.store.listEventsAfter(0).length).toBe(eventsBeforeDeny);
     expect(cur.ws.store.listChannelMessages().length).toBe(msgsBeforeDeny);
@@ -469,7 +469,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
       throw new Error('injected 2nd write sqlite failure');
     };
     expect(() =>
-      router.callTool(p1PmTok, 'agora_send', { scopeId: 'project:p1', toAgentId: 'p1/w1', body: 'should-rollback' }),
+      router.callTool(p1PmTok, 'agora_send', { scopeId: 'project:p1', agent: 'p1/w1', text: 'should-rollback' }),
     ).toThrow('injected 2nd write sqlite failure');
     cur.ws.store.enqueueInboxDelivery = origEnqueue;
     expect(cur.ws.store.listEventsAfter(0).length).toBe(eventsBeforeFault);
@@ -490,8 +490,8 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     //    public RPC `inbox.list` & `inbox.reconcile` safely handle both after restart!
     const coordMsg = router.callTool(chiefTok, 'agora_send', {
       scopeId: 'council',
-      toAgentId: 'p1/pm',
-      body: 'coord-crash-msg',
+      agent: 'p1/pm',
+      text: 'coord-crash-msg',
     }) as { message: { messageId: string } };
     await expect(
       cur.ws.dispatchCoordinationTurn('p1/pm', {
@@ -507,8 +507,8 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     });
     const failMsg = router.callTool(p1PmTok, 'agora_send', {
       scopeId: 'project:p1',
-      toAgentId: 'p1/w1',
-      body: 'failed-turn-msg',
+      agent: 'p1/w1',
+      text: 'failed-turn-msg',
     }) as { message: { messageId: string } };
     turnHandler = async (ctx) => {
       ctx.emit({
@@ -744,8 +744,8 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     const p1PmTok = auth.issue(p1PmLive);
     const genMsg = router.callTool(p1PmTok, 'agora_send', {
       scopeId: 'project:p1',
-      toAgentId: 'p1/w1',
-      body: 'gen-upgrade-msg',
+      agent: 'p1/w1',
+      text: 'gen-upgrade-msg',
     }) as { message: { messageId: string } };
     const tFail = cur.ws.store.createTask({
       waveId: wave.waveId, projectId: 'p1', title: 'Gen fail', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
@@ -791,8 +791,8 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     // 4) R1-P1-5: Real MCP `agora_send` on `pm-dm:p1__p2` -> NOT consumed by project:p2 or council, consumed by production WaveDriver isolated `pm-dm:p1__p2` turn!
     const pmDmSent = router.callTool(p1PmTok, 'agora_send', {
       scopeId: 'pm-dm:p1__p2',
-      toAgentId: 'p2/pm',
-      body: '[PM_DM_DAEMON_MSG]',
+      agent: 'p2/pm',
+      text: '[PM_DM_DAEMON_MSG]',
     }) as { message: { messageId: string }; delivery: { status: string; scope: string } };
     expect(pmDmSent.delivery).toMatchObject({ status: 'queued', scope: 'pm-dm:p1__p2' });
 
@@ -814,13 +814,13 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence & Promote Rou
     // 5) R1-P1-5 (R4): Real MCP `agora_send` rejects illegal pm-dm:p1__p1, pm-dm:p1__nonexistent, and self-targeted pm-dm:p1__p2!
     const beforeIllegalCount = cur.ws.store.listInboxDeliveries().length;
     expect(() =>
-      router.callTool(p1PmTok, 'agora_send', { scopeId: 'pm-dm:p1__p1', toAgentId: 'p1/pm', body: 'self' }),
+      router.callTool(p1PmTok, 'agora_send', { scopeId: 'pm-dm:p1__p1', agent: 'p1/pm', text: 'self' }),
     ).toThrow();
     expect(() =>
-      router.callTool(p1PmTok, 'agora_send', { scopeId: 'pm-dm:p1__nonexistent', toAgentId: 'p1/pm', body: 'ghost' }),
+      router.callTool(p1PmTok, 'agora_send', { scopeId: 'pm-dm:p1__nonexistent', agent: 'p1/pm', text: 'ghost' }),
     ).toThrow();
     expect(() =>
-      router.callTool(p1PmTok, 'agora_send', { scopeId: 'pm-dm:p1__p2', toAgentId: 'p1/pm', body: 'self-in-pair' }),
+      router.callTool(p1PmTok, 'agora_send', { scopeId: 'pm-dm:p1__p2', agent: 'p1/pm', text: 'self-in-pair' }),
     ).toThrow();
     expect(cur.ws.store.listInboxDeliveries()).toHaveLength(beforeIllegalCount);
 

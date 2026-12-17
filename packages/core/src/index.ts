@@ -21,4 +21,4 @@ export { catalogChoice } from './org/model-directory.js';
 export { allowedChecks, canCheckCopy } from './runtime/checks.js';
 export { narrowScope, trustLevel } from './runtime/trust.js';
 export { deliveryMode } from './runtime/delivery.js';
-export { collaborate } from './runtime/collaborate.js';
+export { collaborate, writeBoardItem, messageText } from './runtime/collaborate.js';

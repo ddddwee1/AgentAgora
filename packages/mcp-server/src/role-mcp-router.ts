@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { AgentPrincipal, EngineKind } from '@agora/protocol';
 import { DependencyRequestSchema, ReviewModeSchema, formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, readLibrary, acceptedDependencyResults, canCheckCopy, deliveryMode, collaborate, consult, requestedReviewer, narrowScope, workerMembers, workerSelections, requireModel, teamInstructions, formatPmDmScope, PolicyForbiddenError, RevisionConflictError,
+  type AgoraOrchestrator, readLibrary, acceptedDependencyResults, canCheckCopy, deliveryMode, collaborate, consult, requestedReviewer, narrowScope, workerMembers, workerSelections, requireModel, teamInstructions, formatPmDmScope, PolicyForbiddenError, writeBoardItem, messageText,
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
 
@@ -196,15 +196,12 @@ export class RoleScopedMcpRouter {
       }
 
       case 'agora_send': {
-        const scopeId = String(args.scopeId ?? '');
-        const toAgentId = text('toAgentId');
-        const body = String(args.body ?? '');
-        const { message, delivery } = org.sendChannelMessage({
-          caller: principal,
-          scopeId,
-          fromActor: actorKey,
-          ...(toAgentId ? { toAgentId } : {}),
-          body,
+        if (Object.keys(args).some(k => !['scopeId','agent','text'].includes(k)) ||
+            typeof args.scopeId !== 'string' || !args.scopeId.trim() ||
+            ('agent' in args && (typeof args.agent !== 'string' || !args.agent.trim())))
+          throw new PolicyForbiddenError('频道留言需要 scopeId、text，定向留言传完整 agent，省略表示广播');
+        const {message,delivery} = org.sendChannelMessage({
+          caller:principal, fromActor:actorKey, scopeId:args.scopeId, toAgentId:text('agent'), body:messageText(args),
         });
         return delivery ? { message, delivery } : { message };
       }
@@ -244,31 +241,11 @@ export class RoleScopedMcpRouter {
         }
         if (action !== 'write') throw new PolicyForbiddenError('未知的看板操作');
         policyGate.assertCanAccessBoard(principal, scopeId, 'write');
-        const itemId = String(args.itemId ?? '');
-        if (text('text') !== undefined && args.content !== undefined) throw new Error('请选用 text 或 content');
-        const content = text('text') !== undefined ? {text: text('text')} : (args.content as Record<string,unknown>) ?? {};
-        const expectedRevision = typeof args.expectedRevision === 'number' ? args.expectedRevision : undefined;
-        const { replayed, result } = store.executeIdempotentCommand({
-          actorKey,
-          commandId,
-          commandType: 'board.write',
-          payload: { scopeId, itemId, content, expectedRevision },
-          handler: () => {
-            const writeRes = store.upsertBoardItem({
-              scopeId,
-              itemId,
-              content,
-              ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-              updatedBy: actorKey,
-            });
-            if (!writeRes.ok) {
-              throw new RevisionConflictError(`board:${scopeId}:${itemId}`, expectedRevision!, writeRes.actualRevision);
-            }
-            return writeRes.record;
-          },
+        const {replayed,result} = store.executeIdempotentCommand({
+          actorKey,commandId,commandType:'board.write',payload:{...args,scopeId},
+          handler: () => writeBoardItem(store,scopeId,principal,args),
         });
-        const { content: _content, ...item } = result;
-        return { replayed, item };
+        return {replayed,...result};
       }
 
       case 'agora_check': return org.verifyCurrentTask(principal, String(args.name), args.fresh === true);

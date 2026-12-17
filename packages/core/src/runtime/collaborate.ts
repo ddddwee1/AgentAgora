@@ -1,5 +1,6 @@
 import { formatAgentActorKey, type AgentPrincipal } from '@agora/protocol';
-import { conflict, deny, invalid, required } from '../support.js';
+import { RevisionConflictError } from '../errors.js';
+import { deny, invalid, required } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { workerMembers, workerSelections, requireModel, requestedReviewer } from '../org/staffing.js';
@@ -16,24 +17,35 @@ function names(input: unknown): string[] {
   return [...new Set<string>(input)];
 }
 
-// The board owns the text and revision. Only changed sections cross the tool boundary on writes.
-function share(store: WorkspaceStateStore, task: StoredTask, actor: AgentPrincipal, args: Record<string, unknown>) {
-  const scopeId = sharedBoard(store, task);
-  if (!args.itemId && !args.patch) return {items: store.listBoardIndex(scopeId)};
-  const itemId = validName(String(args.itemId ?? ''), 'item');
-  const item = store.getBoardItem(scopeId, itemId);
-  if (args.patch === undefined) return required(item, 'Board item', itemId);
-  if (!args.patch || typeof args.patch !== 'object' || Array.isArray(args.patch) || !Number.isSafeInteger(args.revision))
-    invalid('INVALID_PATCH', '提交改动时传入当前 revision 和需要修改的字段，新建时 revision 为 0');
-  const content = Object.assign(Object.create(null), item?.content);
-  for (const [key, value] of Object.entries(args.patch)) {
-    if (value === null) delete content[key];
-    else content[key] = value;
+// The caller chooses and authorizes the board. Both paths use the same atomic write and small receipt.
+export function writeBoardItem(store: WorkspaceStateStore, scopeId: string, actor: AgentPrincipal, args: Record<string, unknown>) {
+  if (typeof args.itemId !== 'string') invalid('INVALID_ITEM','请提供 itemId');
+  const itemId = validName(args.itemId, 'item');
+  const {revision, text, patch, content} = args;
+  if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0)
+    invalid('INVALID_REVISION','请提供已读 revision，新建时传 0');
+  if ([text,patch,content].filter(v=>v !== undefined).length !== 1 ||
+      (text !== undefined && typeof text !== 'string'))
+    invalid('INVALID_PATCH','请只传 text、patch 或 content 中的一项');
+  const delta = text === undefined ? (content ?? patch) : {text};
+  if (!delta || typeof delta !== 'object' || Array.isArray(delta)) invalid('INVALID_PATCH','需要对象');
+  const old = store.getBoardItem(scopeId,itemId)?.content;
+  const next = Object.assign(Object.create(null),content === undefined ? old : undefined);
+  for (const [key,value] of Object.entries(delta)) {
+    if (patch !== undefined && value === null) delete next[key];
+    else next[key] = value;
   }
-  const result = store.upsertBoardItem({scopeId, itemId, content, expectedRevision: Number(args.revision),
-    updatedBy: formatAgentActorKey(actor.agentId)});
-  if (!result.ok) conflict('BOARD_REVISION_CONFLICT', '共享内容已更新，请先读取第 ' + result.actualRevision + ' 版');
-  return {itemId, revision: result.record.revision, changed: Object.keys(args.patch)};
+  const result = store.upsertBoardItem({scopeId, itemId, content:next, expectedRevision:revision,
+    updatedBy:formatAgentActorKey(actor.agentId)});
+  if (!result.ok) throw new RevisionConflictError('board:' + itemId,revision,result.actualRevision);
+  const changed = (content === undefined ? Object.keys(delta) : Object.keys({...old,...next}))
+    .filter(key => JSON.stringify(old?.[key]) !== JSON.stringify(next[key]));
+  return {itemId, revision:result.record.revision, changed};
+}
+
+export function messageText(args: Record<string,unknown>) {
+  if (typeof args.text !== 'string' || !args.text.trim()) invalid('MISSING_MESSAGE','请提供非空 text');
+  return args.text.trim();
 }
 
 export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, commandId: string, args: Record<string, unknown>) {
@@ -51,11 +63,17 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       wave.cancelledByUser || store.getSetting<string[]>('org.frozen')?.includes(projectId))
     deny('Project or goal is not active');
   const action = String(args.action);
-  if (action === 'share' && args.text !== undefined) {
-    if (typeof args.text !== 'string' || args.patch !== undefined) invalid('INVALID_PATCH','请使用 text 或 patch 更新条目');
-    args = { ...args, patch: { text: args.text } };
+  if (action === 'share') {
+    if (args.scopeId !== undefined) invalid('INVALID_SCOPE','任务看板由当前任务确定');
+    if (args.patch === undefined && args.text === undefined && args.content === undefined) {
+      const scopeId = sharedBoard(store,parent);
+      if (!args.itemId) return {items:store.listBoardIndex(scopeId)};
+      const itemId = validName(String(args.itemId),'item');
+      return required(store.getBoardItem(scopeId,itemId),'Board item',itemId);
+    }
   }
-  if (action === 'share' && args.patch === undefined) return share(store, parent, actor, args);
+  if (action === 'message' && (args.scopeId !== undefined || (args.agent !== undefined && args.agents !== undefined)))
+    invalid('INVALID_RECIPIENT','请用 agent 或 agents 指定同伴，频道留言请用 agora_send');
   const actorKey = formatAgentActorKey(actor.agentId);
   function wait(tasks: StoredTask[]) {
     org.waitGroupEngine.requestInternalDependencies(actor, commandId + ':wait', {
@@ -68,7 +86,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   }
   const { replayed, result } = store.executeIdempotentCommand({ actorKey, commandId, commandType: 'collaborate',
     payload: { ...args, attemptId: active.attemptId }, handler: () => {
-      if (action === 'share') return share(store, parent, actor, args);
+      if (action === 'share') return writeBoardItem(store,sharedBoard(store,parent),actor,args);
       if (action === 'wait') {
         const tasks = names(args.taskIds).map(id => {
           const t = required(store.getTask(id), 'Task', id);
@@ -120,8 +138,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         return member;
       });
       const bindings = members.filter(m => models[m.agentId]).map(m => requireModel(org, m, models[m.agentId]));
-      const text = typeof args.text === 'string' ? args.text.trim() : '';
-      if (!text) invalid('MISSING_MESSAGE', 'Provide the request text');
+      const text = messageText(args);
       if (action === 'message') {
         for (const m of members) org.sendChannelMessage({ fromActor: actorKey, toAgentId: m.agentId,
           scopeId: m.role === 'chief' ? 'root' : 'project:' + m.projectId,

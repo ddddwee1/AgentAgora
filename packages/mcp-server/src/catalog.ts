@@ -49,7 +49,7 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
   tool('agora_collaborate', '同仓成员用 项目/成员 或本项目短名。留言 message、增员 spawn、只读 ask/review 默认可选，可写 delegate 或 review+fix 默认必需。用户指定必做的任务设 required:true。默认在原目录操作，scopeDir 限定子目录。需隔离并合并时用 worktree:true。指定 reviewerWorkerId 独立验收。默认等待并结束本轮，wait:false 可稍后用 taskIds 等待。share 用 itemId 读取，用 revision 和 text 或 patch 更新，初始版本 0。',
     ['action'], { action: choices('message','ask','review','delegate','spawn','share','wait'), agent: 'string', agents: strings(),
       text: 'string', workerModels, commandId: 'string', wait:'boolean', taskIds:strings(), scopeDir:'string',
-      fix:'boolean', worktree:'boolean', required:'boolean', reviewerWorkerId:'string', itemId:'string', revision:'integer', patch:'object' }),
+      fix:'boolean', worktree:'boolean', required:'boolean', reviewerWorkerId:'string', itemId:'string', revision:'integer', patch:'object', content:'object' }),
   tool('agora_context', '默认查看当前任务，history 查历史，roster 查可见成员。单传 evidenceRef 读已采纳交付。',
     [], { view:choices('tasks','history','roster'), evidenceRef:'string' }),
   tool('agora_read_channel',
@@ -58,17 +58,15 @@ export const ROLE_TOOL_CATALOG: readonly McpToolDescriptor[] = [
       scopeId: 'string', audit: 'boolean', limit: 'number',
     }),
   tool('agora_board',
-    '长方案用 write，传唯一 itemId、text 和 expectedRevision=0，后续只传 itemId 引用。read 按 itemId 读取，省略列目录。',
+    'read 按 itemId 读取，省略列目录。write 传 itemId、revision（新建为 0），选 text 改正文、patch 改字段或 content 整项替换。',
     ['action'], {
       action: choices('read', 'write', 'list_contracts', 'publish_contract'), scopeId: 'string',
-      itemId: 'string', text: 'string', content: 'object', expectedRevision: 'number', contractId: 'string',
+      itemId:'string', text:'string', patch:'object', content:'object', revision:'integer', contractId: 'string',
       schemaPayload: 'string', changelog: 'string', commandId: 'string',
     }),
   tool('agora_send',
-    'Send a scoped message to an authorized channel/recipient without transferring task ownership.',
-    ['scopeId', 'body'], {
-      scopeId: 'string', toAgentId: 'string', body: 'string',
-    }),
+    '向授权频道留言。agent 填完整成员 ID，省略表示广播。任务内给同伴留言优先用 collaborate.message。',
+    ['scopeId','text'], {scopeId:'string',agent:'string',text:'string'}),
   tool('agora_handoff',
     '只读评审用 consult，传 projectId、itemId、简短 title 和 workerModels，一次邀请，结果返回 Chief。delegate 仅派给一个 assignee，requestedWorkerIds 只增员。',
     ['action'], {
@@ -190,7 +188,7 @@ export function sessionCatalog(role: AgentRole, profile: Profile,
     if (name === 'agora_board' && (role !== 'pm' || frozen))
       t = restrict(t, frozen ? ['read'] : role === 'chief' ? ['read','write','list_contracts'] : ['read','write'],
         ['schemaPayload','changelog',...(role === 'worker' || frozen ? ['contractId'] : []),
-          ...(frozen ? ['text','content','expectedRevision','commandId'] : [])], frozen ? '仅可读取本项目看板。' : t.description);
+          ...(frozen ? ['text','patch','content','revision','commandId'] : [])], frozen ? '仅可读取本项目看板。' : t.description);
     if (name === 'agora_collaborate' && profile === 'readonly')
       t = restrict(t,['message','ask','review','delegate','spawn','share','wait'],['fix','worktree','scopeDir','reviewerWorkerId'],
         '只读协作。用 agent 或 agents 指定成员，text 写问题。share 按 itemId 读取，用 revision 和 text 或 patch 修改任务草稿。review 可用 workerModels 邀请同伴，required 表示必需。默认等待，wait:false 可稍后等待 taskIds。');

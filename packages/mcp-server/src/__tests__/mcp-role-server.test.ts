@@ -130,20 +130,19 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     expect(()=>router.callTool(w1Tok,'agora_context',{view:'roster',evidenceRef:'x'})).toThrow();
     expect(()=>router.callTool(w1Tok,'agora_context',{view:'everything'})).toThrow();
 
-    // Happy-path board write with optimistic expectedRevision + conflict rejection
+    // Board writes return only a receipt and reject stale revisions.
     const write1 = router.callTool(w1Tok, 'agora_board', {
       action: 'write',
       scopeId: 'project:p1',
       itemId: 'item-1',
-      content: { note: 'v1' },
+      content: { note: 'v1' }, revision:0,
       commandId: 'cmd-b1',
-    }) as { item: { revision: number } };
-    expect(write1.item.revision).toBe(1);
-    expect(write1.item).not.toHaveProperty('content');
+    });
+    expect(write1).toEqual({replayed:false,itemId:'item-1',revision:1,changed:['note']});
     const read = (itemId?: string) => router.callTool(w1Tok, 'agora_board', {
       action: 'read', scopeId: 'project:p1', itemId,
     }) as { items: unknown[] };
-    router.callTool(w1Tok, 'agora_board', { action: 'write', itemId: 'other', content: { old: 'x'.repeat(20000) } });
+    router.callTool(w1Tok, 'agora_board', { action: 'write', itemId: 'other', revision:0, content: { old: 'x'.repeat(20000) } });
     expect(read().items).toHaveLength(2);
     expect(JSON.stringify(read()).length).toBeLessThan(500);
     expect(read('item-1').items).toMatchObject([{ content: { note: 'v1' } }]);
@@ -158,10 +157,27 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
         scopeId: 'project:p1',
         itemId: 'item-1',
         content: { note: 'stale' },
-        expectedRevision: 0,
+        revision: 0,
         commandId: 'cmd-b-stale',
       }),
     ).toThrow(/Revision conflict/i);
+
+    const update = (args:Record<string,unknown>)=>router.callTool(w1Tok,'agora_board',
+      {action:'write',itemId:'item-1',...args});
+    expect(()=>update({text:'missing revision'})).toThrow();
+    expect(()=>update({revision:1,text:'mixed',patch:{note:'x'}})).toThrow();
+    expect(update({revision:1,text:'draft'})).toMatchObject({revision:2,changed:['text']});
+    expect(read('item-1').items).toMatchObject([{content:{note:'v1',text:'draft'}}]);
+    const patch = {revision:2,patch:{note:null},commandId:'remove-note'};
+    expect(update(patch)).toMatchObject({revision:3,changed:['note']});
+    expect(update(patch)).toMatchObject({replayed:true,revision:3});
+    expect(read('item-1').items).not.toHaveProperty('0.content.note');
+    expect(update({revision:3,content:{body:'structured'}})).toMatchObject({revision:4});
+    expect(read('item-1').items).not.toHaveProperty('0.content.text');
+    const before = orch.store.listChannelMessages().length;
+    for (const args of [{agent:''},{agent:null},{agent:'nonexistent'},{agents:['p1/w1']},{agentId:'p1/w1'}])
+      expect(()=>router.callTool(pm1Tok,'agora_send',{scopeId:'project:p1',text:'private',...args})).toThrow();
+    expect(orch.store.listChannelMessages()).toHaveLength(before);
 
     // Stdio JSON-RPC 2.0 round-trip (`initialize`, `tools/list`, `tools/call` OK + 403 error payload)
     const input = new PassThrough();

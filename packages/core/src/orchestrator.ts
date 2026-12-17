@@ -563,7 +563,7 @@ export class AgoraOrchestrator {
     const waveId = 'wave-' + randomUUID().slice(0, 8);
     const projects = this.team.routing();
     const action = interactive
-      ? '讨论直接回答。方案互审用 agora_board(write, itemId, text, expectedRevision=0) 存草案，再用 agora_handoff(action=consult, projectId, itemId, title=简短问题, workerModels, returnToChief=true) 邀请指定同伴。按用户指定的人数和型号邀请，Chief 与一人即可互审，无需额外成员。普通单次咨询省略 returnToChief。派单后结束本轮，不轮询、不模拟意见。delegate 用于单人执行。使用 waveId=' + waveId + '。'
+      ? '讨论直接回答。方案互审用 agora_board(write, itemId, text, revision=0) 存草案，再用 agora_handoff(action=consult, projectId, itemId, title=简短问题, workerModels, returnToChief=true) 邀请指定同伴。按用户指定的人数和型号邀请，Chief 与一人即可互审，无需额外成员。普通单次咨询省略 returnToChief。派单后结束本轮，不轮询、不模拟意见。delegate 用于单人执行。使用 waveId=' + waveId + '。'
       : '仅讨论或配置，不派发执行任务。';
     this.talkingToUser = true;
     if (interactive) this.conversation = { agentId, goal, waveId };

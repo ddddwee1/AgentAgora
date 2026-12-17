@@ -666,8 +666,8 @@ test('M2-R3-REGRESSIONS · 手动合并崩溃禁旧候选结项、observe只读�
   const router = new RoleScopedMcpRouter(r1, auth);
   const dmSent = router.callTool(auth.issue(pm1), 'agora_send', {
     scopeId: 'pm-dm:cli__core',
-    toAgentId: 'cli/pm',
-    body: '[R3M_PM_DM_MSG]',
+    agent: 'cli/pm',
+    text: '[R3M_PM_DM_MSG]',
   });
   assert.equal(dmSent.delivery.status, 'queued');
   const dmPrompts = [];

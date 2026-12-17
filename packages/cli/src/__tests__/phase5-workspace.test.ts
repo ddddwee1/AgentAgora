@@ -1278,14 +1278,14 @@ it('carries only the selected draft into two read-only rounds, then returns the 
     seen.push(id);
     try {
       if (id==='chief' && round===1) {
-        board({action:'write',itemId:'plan',text:'pinned draft',expectedRevision:0});
-        board({action:'write',itemId:'private',text:'unrelated material'});
+        board({action:'write',itemId:'plan',text:'pinned draft',revision:0});
+        board({action:'write',itemId:'private',revision:0,text:'unrelated material'});
         const request={action:'consult',projectId:'main',itemId:'plan',title:'Review',
           workerModels:[{id:'codex',adapter:'codex-app-server'},{id:'gemini',adapter:'agy-acp'}]};
         expect(()=>a.handoff('chief',{...request,workerModels:[request.workerModels[0],request.workerModels[0]]})).toThrow();
         expect(()=>a.handoff('chief',{...request,workerModels:{codex:{adapter:'agy-acp'}}})).toThrow();
         a.handoff('chief',request);
-        board({action:'write',itemId:'plan',text:'changed later',expectedRevision:1});
+        board({action:'write',itemId:'plan',text:'changed later',revision:1});
       } else if (id==='chief' && round===2) {
         const item=a.collaborate(id,{action:'share',itemId:'plan'});
         expect(item.content?.text).toBe('pinned draft');
