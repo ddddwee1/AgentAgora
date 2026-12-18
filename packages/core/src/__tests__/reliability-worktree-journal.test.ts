@@ -1,3 +1,4 @@
+import { pinCheckout } from './reliability-fixtures.js';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -263,6 +264,7 @@ describe('worktree journal', () => {
       writeFileSync(join(wt.worktreePath, 'clash.txt'), 'from worktree\n');
       git(wt.worktreePath, 'add', 'clash.txt');
       git(wt.worktreePath, 'commit', '-m', 'add clash');
+      pinCheckout(env.org,wt);
       // Place an untracked file with the same name in repoRoot -> git merge refuses with non-conflict error (0 unmerged files)!
       writeFileSync(join(env.root, 'clash.txt'), 'untracked local user file\n');
 
@@ -316,6 +318,7 @@ describe('worktree journal', () => {
       const srcHeadBefore = git(wt.worktreePath, 'rev-parse', 'HEAD');
       const srcTreeBefore = git(wt.worktreePath, 'write-tree');
 
+      pinCheckout(env.org,wt);
       // Untracked collision in repoRoot forces merge into `unknown`!
       writeFileSync(join(env.root, 'clash.txt'), 'local untracked\n');
       let mergeErr: unknown;
@@ -367,20 +370,11 @@ describe('worktree journal', () => {
       expect(restarted.lockManager.inspect(env.root)).toBeNull();
       expect(restarted.lockManager.inspect(wt.worktreePath)).toBeNull();
 
-      // Phase 1 autoCommit source-dir protection: crash after intent before git -> source dir is locked!
-      writeFileSync(join(wt.worktreePath, 'dirty-for-autocommit.txt'), 'pending\n');
-      expect(() =>
-        restarted.worktreeManager.mergeWorktree(pm2, 'manual-autocommit-lock', {
-          worktreeId: wt.worktreeId,
-          autoCommitMessage: 'auto commit dirty',
-          crashPoint: 'after_intent_before_git',
-        }),
-      ).toThrow(WorktreeSimulatedCrashError);
-      expect(restarted.lockManager.inspect(wt.worktreePath)?.status).toBe('held');
-      await expect(restarted.dispatchTaskAttempt(t1.taskId, { prompt: 'during autocommit' })).rejects.toMatchObject({
-        code: 'WORKTREE_OPERATION_UNKNOWN',
-      });
-      expect(providerStarts).toBe(0);
+      // Even a previously pinned source must be clean. The host never commits a dirty checkout.
+      writeFileSync(join(wt.worktreePath,'pending.txt'),'preserve');
+      expect(()=>restarted.worktreeManager.mergeWorktree(pm2,'dirty-source',{worktreeId:wt.worktreeId})).toThrow();
+      expect(git(wt.worktreePath,'status','--short')).toContain('pending.txt');
+      expect(restarted.lockManager.inspect(wt.worktreePath)).toBeNull();
     });
 
     it('[P1-1] rejects invalid/missing reconcile actions, non-numeric/missing generations, missing lock, wrong owner, and rolls back when lock release returns false', async () => {
@@ -397,6 +391,7 @@ describe('worktree journal', () => {
       git(wt.worktreePath, 'add', 'clash.txt');
       git(wt.worktreePath, 'commit', '-m', 'c');
       writeFileSync(join(env.root, 'clash.txt'), 'u\n');
+      pinCheckout(env.org,wt);
       expect(() => env.org.worktreeManager.mergeWorktree(pm, 'p11-merge', { worktreeId: wt.worktreeId })).toThrow();
       rmSync(join(env.root, 'clash.txt'));
 

@@ -69,7 +69,7 @@ export class ParallelWorktrees {
   private *integrationGroup(leader: StoredTask, tree: AutomaticTree) {
     const root = this.store.getWorktreeRecord(tree.id)?.repoRoot;
     for (const task of this.store.listTasks({waveId: leader.waveId})) {
-      if (task.delivery !== 'auto' || (task.taskId !== leader.taskId && task.status !== 'ready') ||
+      if ((task.taskId !== leader.taskId && task.status !== 'ready') ||
           this.store.getProject(task.projectId)?.status !== 'active') continue;
       const data = this.state(task.taskId);
       if (data?.verify === tree.verify && data?.branch === tree.branch && root &&
@@ -81,7 +81,7 @@ export class ParallelWorktrees {
     const issue = error instanceof AgoraCoreError ? error.code + ' · ' + error.message :
       error instanceof Error && !('cmd' in error) ? error.message : 'Git 状态已改变，请检查分支和工作副本';
     this.store.transaction(() => {
-      const group = task.delivery === 'auto' && data.verify ? this.integrationGroup(task, data) : [{task, data}];
+      const group = data.verify ? this.integrationGroup(task, data) : [{task, data}];
       for (const entry of group) {
         const live = this.store.getTask(entry.task.taskId);
         if (!live || !['pending', 'ready'].includes(live.status)) continue;
@@ -525,21 +525,12 @@ export class ParallelWorktrees {
   // Run at a scheduling boundary, never inside an open SQLite transaction. Serialize published
   // commits, then fast-forward each clean private branch to the combined version for its checks.
   async advance(wave: StoredWave, signal?: AbortSignal) {
-    const tasks = this.store.listTasks({ waveId: wave.waveId });
-    // Two PMs may share a single Chief. Collect the remaining initial reviews before
-    // publishing their branches so both validators see the same integration commit.
-    const awaitingReview = new Set(tasks.filter(t => {
-      if (t.status !== 'awaiting_review') return false;
-      const state = this.state(t.taskId);
-      return state && !state.verify;
-    }).map(t => this.store.getProject(t.projectId)?.rootDir));
     let waiting = false;
-    for (const task of tasks) {
+    for (const task of this.store.listTasks({waveId:wave.waveId,status:'pending'})) {
       const data = this.state(task.taskId);
-      if (!data?.approved || task.status !== 'pending' || !['active', 'draining'].includes(this.store.getProject(task.projectId)?.status ?? '')) continue;
+      if (!data?.approved || !['active', 'draining'].includes(this.store.getProject(task.projectId)?.status ?? '')) continue;
       try {
         const wt = this.checkout(task, data);
-        if (awaitingReview.has(wt.repoRoot)) continue;
         const unsettledOp =
           this.org.worktreeManager.findUnsettledOperation({ worktreeId: data.id }) ??
           this.org.worktreeManager.findUnsettledOperation({ targetDir: wt.repoRoot });
@@ -570,7 +561,7 @@ export class ParallelWorktrees {
     for (const task of this.store.listTasks({ waveId: wave.waveId, status: 'ready' })) {
       const data = this.state(task.taskId);
       if (!data || this.store.getTask(task.taskId)?.status !== 'ready') continue;
-      if (task.delivery === 'auto' && data.verify) {
+      if (data.verify) {
         const root = this.store.getWorktreeRecord(data.id)?.repoRoot;
         if (!root || this.store.getProject(task.projectId)?.status !== 'active') continue;
         const key = JSON.stringify([root, data.branch, data.verify]);
@@ -639,7 +630,12 @@ export class ParallelWorktrees {
       this.finishIntegration(task, data, artifact.evidence, artifact);
       return 'integrating';
     }
-    const integrate = this.review(task, artifact);
+    const { wt, sha } = this.checkedHead(task,data,artifact.versionRef);
+    const integrate = sha !== wt.baseCommitSha;
+    if (integrate) {
+      this.save(task.taskId,{...data,approved:sha});
+      this.store.appendEvent('worktree.approved',{taskId:task.taskId,version:sha,worktreeId:data.id});
+    }
     this.store.markArtifactDelivered(artifact.artifactId);
     this.store.updateTask(task.taskId, {status: integrate ? 'pending' : 'succeeded'});
     return integrate ? 'integrating' : 'delivered';
@@ -681,7 +677,7 @@ export class ParallelWorktrees {
     const data = this.state(task.taskId);
     if (!data) return '';
     if (!data.verify) return ' | 只在独立副本内修改并测试，用 agora_commit 提交明确的文件。调度器负责合并。' +
-      (task.delivery === 'auto' ? '最终回复说明改动和验证即可。' : '用完整 HEAD 提交号作为 versionRef。');
+      '最终回复说明改动和验证即可。';
     return ' | [VERIFY_MERGE] 本轮只验证合并版本 ' + data.verify +
       '，不得修改或提交源码。重新执行集成检查 ' + (checks(task.targetDir!).join('、') || '（按项目实际构建与测试入口）') +
       '。用 git_commit 提交验收证据，versionRef 必须为该版本号，checksPassed 按实际结果填写，evidence 列出命令和结果。失败时写清需要修复的问题。';
@@ -696,7 +692,7 @@ export class ParallelWorktrees {
     return { wt, sha };
   }
 
-  private ownership(task: StoredTask, files: string[]) {
+  ownership(task: StoredTask, files: string[]) {
     const scopes = this.org.config.projects;
     const focus = scopes[task.projectId]?.focusPaths ?? [];
     if (!focus.length) return '';
@@ -709,46 +705,14 @@ export class ParallelWorktrees {
     return '跨模块文件 ' + JSON.stringify(outside.slice(0, 40)) + (owners.length ? ' · 相关 PM ' + owners.join(', ') : '');
   }
 
-  evidence(task: StoredTask, artifact: Pick<Artifact, 'versionRef' | 'checksPassed' | 'evidence'>,
-    attempt?: { targetDir: string | null; baseCommit?: string; initialChanges?: Set<string> | null }) {
+  evidence(task: StoredTask, artifact: Pick<Artifact, 'versionRef' | 'checksPassed' | 'evidence'>) {
     const data = this.state(task.taskId);
-    if (!data) {
-      if (!this.org.config.projects[task.projectId]?.focusPaths?.length || !attempt?.baseCommit || !attempt.targetDir) return artifact.evidence;
-      try {
-        const dir = attempt.targetDir;
-        const files = new Set(runGit(dir, ['diff', '--relative', '--name-only', '-z', attempt.baseCommit, '--', '.']).split('\0'));
-        for (const file of this.org.worktreeManager.dirtyPaths(dir) ?? []) files.add(file);
-        const note = this.ownership(task, [...files].filter(f => f && !attempt.initialChanges?.has(f)));
-        return note ? [artifact.evidence, note].filter(Boolean).join('\n') : artifact.evidence;
-      } catch { return artifact.evidence; }
-    }
+    if (!data) return artifact.evidence;
     const { wt, sha } = this.checkedHead(task, data, artifact.versionRef);
     if (data.verify && (artifact.checksPassed == null || !artifact.evidence?.trim()))
       conflict('CHECKS_REQUIRED', '请提供合并版本的实际检查结果和证据');
     const changed = runGit(wt.worktreePath, ['diff', '--name-only', '-z', wt.baseCommitSha, sha]).split('\0').filter(Boolean);
     return [artifact.evidence, '副本 ' + data.id + ' · ' + sha, this.ownership(task, changed)].filter(Boolean).join('\n');
-  }
-
-  review(task: StoredTask, artifact: Artifact): boolean {
-    const data = this.state(task.taskId);
-    if (!data) return false;
-    if (artifact.verdict === 'rejected') {
-      this.save(task.taskId, { ...data, verify: undefined, approved: undefined });
-      return false;
-    }
-    const { wt, sha } = this.checkedHead(task, data, artifact.versionRef);
-    if (artifact.checksPassed === false || (data.verify && artifact.checksPassed !== true))
-      conflict('CHECKS_REQUIRED', '验证未通过，需退回修复');
-    if (data.verify) {
-      if (branch(wt.repoRoot) !== data.branch || head(wt.repoRoot) !== data.verify)
-        conflict('STALE_MERGE', '目标版本已经改变，不能沿用原验证结果');
-      this.save(task.taskId, { ...data, verify: undefined, approved: undefined });
-      return false;
-    }
-    if (sha === wt.baseCommitSha) return false;
-    this.save(task.taskId, { ...data, approved: sha });
-    this.store.appendEvent('worktree.approved', { taskId: task.taskId, version: sha, worktreeId: data.id });
-    return true;
   }
 
   cleanup(waveId: string) {

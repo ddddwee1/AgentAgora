@@ -270,16 +270,16 @@ it('handles model errors in Chief planning without a false success or duplicate 
   expect(a.org.store.listTasks()).toHaveLength(1);
 });
 
-it('defers model changes until the active execution finishes and forwards manual input to the manager', async () => {
+it('defers model changes until the active execution finishes and forwards corrections to the selected PM', async () => {
   const a = await setup();
   a.turns.mockImplementationOnce(async ctx => {
     const chosen = await a.cli('model', 'set', 'p/pm', 'codex-app-server', 'later');
     expect(chosen.data.pending).toBe(true);
-    a.handoff('p/pm', { action: 'submit_artifact', versionRef: 'r1', checksPassed: true });
+    ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:Date.now(),finalText:'done'});
     expect(ctx.isCancelled()).toBe(false);
   });
   expect((await a.cli('auto', 'first', '--project', 'p')).code).toBe(0);
-  expect((await a.cli('message', 'p/named', '保留测试')).data.managerNotified).toBe('p/pm');
+  expect((await a.cli('message', 'p/pm', '保留测试')).data.status).toBe('next_turn');
   expect((await a.cli('auto', 'next', '--project', 'p')).code).toBe(0);
   expect(a.turns.mock.calls[1]![0].prompt).toContain('保留测试');
   expect(a.open.mock.calls.map(([s]) => s.model)).toEqual(['lead', 'later']);
@@ -361,12 +361,12 @@ it('allows PM local commits with the task lock and protects edits from before th
   const router = new RoleScopedMcpRouter(a.org, auth);
   const commit = (file: string) => router.callTool(auth.issue(pm), 'agora_commit', { files: [file], message: 'example' });
   expect(() => commit('existing.txt')).toThrow();
-  a.turns.mockImplementationOnce(async () => {
+  a.turns.mockImplementationOnce(async ctx => {
     writeFileSync(join(a.repo, 'generated.txt'), 'new');
     expect(() => commit('existing.txt')).toThrow(/already had changes/);
     const result = commit('generated.txt') as { commit: string };
     expect(result.commit).toBe(git('rev-parse', 'HEAD'));
-    a.handoff('p/pm', { action: 'submit_artifact', versionRef: result.commit, kind: 'git_commit', checksPassed: true });
+    ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:Date.now(),finalText:'done'});
   });
   const result = await a.cli('auto', 'commit', '--project', 'p');
   expect(result.code).toBe(0);
@@ -482,7 +482,7 @@ it('auto-answers native tool requests in both coordination and execution without
   expect((await a.cli('auto', 'inspect this project')).code).toBe(0);
   a.turns.mockImplementationOnce(async ctx => {
     results.push(await ctx.waitForApproval('build', 'build project'));
-    a.handoff('p/pm', { action: 'submit_artifact', kind: 'report', versionRef: 'checked', checksPassed: true });
+    ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:Date.now(),finalText:'done'});
   });
   expect((await a.cli('auto', 'build', '--project', 'p')).code).toBe(0);
   expect(results).toEqual(['allow_once','allow_once','allow_once']);
@@ -837,59 +837,6 @@ it('uses disjoint real directories for two writers without preparing any worktre
   expect(store.listDirectoryLocks()).toHaveLength(0);
 });
 
-it('binds bulk review access to the scheduled items and the live review credential', async () => {
-  const a = await setup(true);
-  const {store} = a.org;
-  const auth = new AgentTokenAuthority('test-review-authority', p => a.org.activeReview(p.agentId)?.session);
-  const router = new RoleScopedMcpRouter(a.org, auth);
-  const principal = store.getPrincipal('chief')!;
-  const regular = auth.issue(principal);
-  const {waveId} = store.createWave({goal:'review'});
-  const evidence = 'report "line"\n'.repeat(490);
-  const ids = Array.from({length:5}, (_,i) => {
-    const t = store.createTask({waveId, projectId:'main', status:'awaiting_review', title:'report',
-      assignee:'main/pm', acceptor:'chief', acceptanceCriteria:'validate report ' + i});
-    const att = store.createAttempt({taskId:t.taskId, taskRevision:1, executorAgentId:'main/pm', turnId:'source-' + i});
-    store.updateAttemptStatus(att.attemptId, 'succeeded');
-    return store.createArtifact({taskId:t.taskId, attemptId:att.attemptId, kind:'report',
-      versionRef:'version-'+i, evidence, checksPassed:true}).artifactId;
-  });
-  let previous = '';
-  const errors: unknown[] = [];
-  a.turns.mockImplementation(async ctx => {
-    try {
-      expect(ctx.prompt.length).toBeLessThanOrEqual(8192);
-      const token = auth.issue(principal);
-      expect(() => router.listToolsForToken(regular)).toThrow();
-      if (previous) expect(() => router.listToolsForToken(previous)).toThrow();
-      previous = token;
-      const tools = router.listToolsForToken(token).map(t => t.name);
-      expect(tools.sort()).toEqual(['agora_context','agora_handoff']);
-      const call = (name:string, input:Record<string,unknown>) => router.callTool(token,name,input);
-      expect(() => call('agora_manage_project',{action:'list'})).toThrow();
-      expect(() => call('agora_more',{name:'agora_manage_project'})).toThrow();
-      expect(() => call('agora_context',{})).toThrow();
-      const batch = a.org.activeReview('chief')!.artifactIds;
-      const outside = ids.find(id => !batch.includes(id))!;
-      const read = (id:string) => call('agora_context',{evidenceRef:id});
-      const approve = (artifactId:string) => call('agora_handoff',{action:'review_artifact',artifactId,verdict:'accepted'});
-      expect(() => read(outside)).toThrow();
-      expect(() => approve(outside)).toThrow();
-      for (const id of batch) {
-        expect(ctx.prompt).toContain(id);
-        expect(read(id)).toMatchObject({artifactId:id,evidence});
-        approve(id);
-        expect(() => read(id)).toThrow();
-      }
-    } catch (e) { errors.push(e); throw e; }
-  });
-  const result = await a.cli('auto','--wave',waveId);
-  expect(errors).toEqual([]);
-  expect(result.code, result.err + result.out.slice(0,250)).toBe(0);
-  expect(a.turns).toHaveBeenCalledTimes(2);
-  expect(() => router.listToolsForToken(previous)).toThrow();
-});
-
 it('starts background requests before the caller yields and returns completed work without another model turn', async () => {
   const a = await setup();
   const order: string[] = [];
@@ -936,7 +883,7 @@ it('starts background requests before the caller yields and returns completed wo
   await a.restart();
   const tasks = a.org.store.listTasks();
   expect(tasks[1]).toMatchObject({helper:{parent:tasks[0]!.taskId,background:true,action:'review',
-    itemRevision:1,read:{revision:1}},readOnly:true,delivery:'auto'});
+    itemRevision:1,read:{revision:1}},readOnly:true});
 });
 
 it('lets a Worker engage another Worker directly, wait later and request fixes in a narrower directory', async () => {
@@ -1210,7 +1157,7 @@ it('propagates a failed required panel member without a stuck summary or a false
   const a=await setup('nested');
   a.turns.mockImplementation(async ctx=>{
     const id=ctx.hostSessionId.split(':')[1]!;
-    if(id==='chief') a.handoff(id,{action:'review',projectId:'main',text:'verify',members:[
+    if(id==='chief') a.handoff(id,{action:'review',projectId:'main',text:'verify',required:true,members:[
       {id:'alpha',adapter:'codex-app-server'},{id:'beta',adapter:'agy-acp'},
     ]});
     if(id==='main/beta') ctx.emit({type:'turn.failed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,

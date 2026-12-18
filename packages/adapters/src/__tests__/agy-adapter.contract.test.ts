@@ -460,6 +460,9 @@ const agyWarning = '⚠ INVALID_ARGUMENT (code 400): Request contains an invalid
 
 it.each([
   [agyWarning, 'end_turn', 'AGY_INVALID_ARGUMENT'],
+  ['\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5h34m36s.\n', 'end_turn', 'AGY_RESOURCE_EXHAUSTED'],
+  ['⚠️ Individual quota reached.', 'end_turn', 'AGY_RESOURCE_EXHAUSTED'],
+  ['说明\n⚠ Individual quota reached.\n这是示例。', 'end_turn', ''],
   ['\n⚠️ RESOURCE_EXHAUSTED (code 429): private engine detail.\n', 'end_turn', 'AGY_RESOURCE_EXHAUSTED'],
   ['partial output', 'max_tokens', 'AGY_INCOMPLETE'],
   ['partial output', 'error', 'AGY_INCOMPLETE'],

@@ -232,3 +232,10 @@ export function expectErrorCode(fn: () => unknown, code: string) {
   expect(caught).toBeTruthy();
   expect(caught).toMatchObject({ code });
 }
+
+export function pinCheckout(org:AgoraOrchestrator, wt:{worktreeId:string;taskId:string;repoRoot:string;worktreePath:string}) {
+  const ref = git(wt.repoRoot,'rev-parse','--symbolic-full-name','HEAD');
+  const approved = git(wt.worktreePath,'rev-parse','HEAD');
+  org.store.setSetting('autoTree:'+wt.taskId,{id:wt.worktreeId,branch:ref==='HEAD'?null:ref,approved});
+  return approved;
+}

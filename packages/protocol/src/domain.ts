@@ -44,7 +44,6 @@ export const TaskStatusSchema = z.enum([
   'failed',
   'timed_out',
   'cancelled',
-  'superseded_by_quorum',
 ]);
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;
 
@@ -63,7 +62,6 @@ export const TaskSchema = z.object({
   fileCount: z.number().optional(),
   lastCheck: z.object({ name: z.string(), ok: z.boolean(), reused: z.boolean() }).optional(),
   readOnly: z.boolean().optional(),
-  reviewHold: z.string().optional(),
   startupError: z.string().optional(),
   turnError: z.string().optional(),
   worktree: z.object({
@@ -79,29 +77,12 @@ export const TaskSchema = z.object({
 });
 export type Task = z.infer<typeof TaskSchema>;
 
-export const WaitGroupQuorumSchema = z.discriminatedUnion('mode', [
-  z.object({ mode: z.literal('all'), threshold: z.number().int().positive() }),
-  z.object({ mode: z.literal('any'), threshold: z.literal(1) }),
-  z.object({ mode: z.literal('count'), threshold: z.number().int().positive() }),
-]);
-export type WaitGroupQuorum = z.infer<typeof WaitGroupQuorumSchema>;
+export const WaitGroupQuorumSchema = z.object({mode:z.literal('all'),threshold:z.number().int().positive()});
 
-export const DependencyRequestSchema = z.object({
-  action: z.literal('request'),
-  commandId: z.string().min(1).optional(),
-  items: z.array(z.object({
-    handlerAgentId: z.string().min(1), targetTaskId: z.string().min(1).optional(),
-    summary: z.string().optional(),
-  }).strict()).min(1),
-  quorum: WaitGroupQuorumSchema.optional(),
-  deadlineMs: z.number().int().nonnegative().optional(),
-  partialPolicy: z.enum(['fail','use_partial']).optional(),
-}).strict();
-
-export const WaitGroupStatusSchema = z.enum(['collecting', 'satisfied', 'timed_out', 'cancelled', 'unreachable']);
+export const WaitGroupStatusSchema = z.enum(['collecting', 'satisfied', 'cancelled', 'unreachable']);
 export type WaitGroupStatus = z.infer<typeof WaitGroupStatusSchema>;
 
-export const WaitGroupUnreachableReasonSchema = z.enum(['branch_failed', 'timed_out', 'deadlock', 'cancelled']);
+export const WaitGroupUnreachableReasonSchema = z.enum(['branch_failed', 'cancelled']);
 export type WaitGroupUnreachableReason = z.infer<typeof WaitGroupUnreachableReasonSchema>;
 
 export const WaitGroupSchema = z.object({
@@ -110,22 +91,18 @@ export const WaitGroupSchema = z.object({
   originTurnId: z.string().min(1),
   originTurnEnded: z.boolean().default(false),
   quorum: WaitGroupQuorumSchema,
-  deadlineAt: z.number().int().nonnegative().nullable(),
-  pausedRemainingMs: z.number().int().nonnegative().nullable().optional(),
-  partialPolicy: z.enum(['fail', 'use_partial']).default('fail'),
   status: WaitGroupStatusSchema,
   unreachableReason: WaitGroupUnreachableReasonSchema.nullable().optional(),
   ...timestamps,
 });
 export type WaitGroup = z.infer<typeof WaitGroupSchema>;
 
-export const DependencyStageSchema = z.enum(['requested', 'adopted', 'rejected', 'timed_out', 'cancelled']);
+export const DependencyStageSchema = z.enum(['requested', 'adopted', 'rejected', 'cancelled']);
 export type DependencyStage = z.infer<typeof DependencyStageSchema>;
 
 export const DependencySchema = z.object({
   ...nonempty('requestId', 'waitGroupId', 'workspaceId', 'requesterTaskId', 'requesterAgentId', 'handlerAgentId'),
   stage: DependencyStageSchema,
-  deadlineAt: z.number().int().nonnegative().nullable(),
   ...timestamps,
 });
 export type Dependency = z.infer<typeof DependencySchema>;

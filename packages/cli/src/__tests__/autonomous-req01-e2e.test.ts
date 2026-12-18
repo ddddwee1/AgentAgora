@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
 import { AgoraOrchestrator, ManualClock } from '@agora/core';
 import { AgoraDaemonServer } from '@agora/daemon';
-import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
+import { AgentTokenAuthority } from '@agora/mcp-server';
 import {
   HEADLESS_EXIT_CODES,
   parseAgoraConfig,
@@ -44,17 +44,7 @@ function makePrincipal(
   };
 }
 
-/**
- * Full autonomous CLI-driven REQ-01 Walking Skeleton E2E test (Rev 2.3 §9.1 / §9.2):
- *  - Static 2-project config (`p1` & `p2`), `workerLimit = 1`, initial Wave with `task-t1`.
- *  - Every role (`p1/w1`, `p1/pm`, `p2/pm`, `p2/w2`) operates ONLY through `RoleScopedMcpRouter`
- *    with signed `AGORA_AGENT_TOKEN` credentials.
- *  - The Daemon autonomously drives W1 -> PM1 -> PM2 -> W2 -> PM2(offer v1) -> [Daemon restart]
- *    -> PM1(reject v1) -> PM2(offer v2) -> [late adopt(1) injected before/after/post-restart]
- *    -> PM1(adopt v2) -> W1(resume ONCE with auth-v2@rev2) -> PM1(reject art v1) -> W1(rework)
- *    -> PM1(accept art v2) -> CLI `agora run` exits 0!
- */
-describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () => {
+describe('Human answers through CLI and Daemon', () => {
   let tempDir = '';
   let dbPath = '';
   let socketPath = '';
@@ -74,15 +64,12 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
 
   it('delivers human answer into resumed Worker artifact under tight resident cap (maxResidentProcesses=2) with zero direct store reads', async () => {
     const clock = new ManualClock(1_700_000_000_000);
-    const tokenAuth = new AgentTokenAuthority('phase2-human-ans-secret');
-    let activeRouter!: RoleScopedMcpRouter;
-    let tokens!: Record<string, string>;
+
     let w1Runs = 0;
 
     const mock = new ScriptedMockAdapter({
       onTurn: async (ctx) => {
         const agentId = ctx.hostSessionId.split(':')[1]!;
-        const tok = tokens[agentId]!;
         if (agentId === 'p1/w1') {
           w1Runs++;
           if (w1Runs === 1) {
@@ -104,13 +91,6 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
           }
           const match = /"region":\["([^"]+)"\]/.exec(ctx.prompt);
           const chosenRegion = match?.[1] ?? 'MISSING';
-          activeRouter.callTool(tok, 'agora_handoff', {
-            action: 'submit_artifact',
-            commandId: 'cmd-w1-region-art',
-            kind: 'report',
-            versionRef: `deploy-${chosenRegion}`,
-            checksPassed: chosenRegion === 'eu-central-1',
-          });
           ctx.emit({
             type: 'turn.completed',
             hostSessionId: ctx.hostSessionId,
@@ -119,16 +99,6 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
             timestamp: clock.now(),
           });
           return;
-        }
-        if (agentId === 'p1/pm' && ctx.prompt.includes('[COORD:REVIEW_ARTIFACT]')) {
-          const artId = /artifactId=(\S+)/.exec(ctx.prompt)![1]!;
-          const ok = ctx.prompt.includes('versionRef=deploy-eu-central-1') && ctx.prompt.includes('checksPassed=true');
-          activeRouter.callTool(tok, 'agora_handoff', {
-            action: 'review_artifact',
-            commandId: `cmd-pm-rev-${artId}`,
-            artifactId: artId,
-            verdict: ok ? 'accepted' : 'rejected',
-          });
         }
         ctx.emit({
           type: 'turn.completed',
@@ -157,8 +127,6 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
     const w1 = makePrincipal('ws-human', 'p1/w1', 'worker', 'p1', proj1Dir);
     orch.registerAgent(pm1, { engineKind: 'scripted-mock' });
     orch.registerAgent(w1, { engineKind: 'scripted-mock' });
-    tokens = { 'p1/pm': tokenAuth.issue(pm1), 'p1/w1': tokenAuth.issue(w1) };
-    activeRouter = new RoleScopedMcpRouter(orch, tokenAuth);
 
     const daemon = new AgoraDaemonServer({ socketPath });
     daemon.registerWorkspace(orch);
@@ -204,7 +172,7 @@ describe('Phase 2 Autonomous Daemon-Driven REQ-01 E2E via CLI & MCP Tools', () =
       expect(code2).toBe(HEADLESS_EXIT_CODES.SUCCEEDED);
       const sum2 = JSON.parse(out2) as WaveRunSummary;
       expect(sum2.status).toBe('succeeded');
-      expect(orch.store.listArtifacts('t-human')[0]?.versionRef).toBe('deploy-eu-central-1');
+      expect(orch.store.listArtifacts('t-human')[0]?.evidence).toBe('Deployed to eu-central-1');
     } finally {
       await daemon.stop();
       await orch.shutdown();

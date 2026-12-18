@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
-import { AgoraOrchestrator, ManualClock, SimulatedCrashError, UserWorkspace, WorktreeSimulatedCrashError, openWorkspace } from '@agora/core';
+import { AgoraOrchestrator, ManualClock, SimulatedCrashError, UserWorkspace, openWorkspace } from '@agora/core';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
 import { DaemonRpcRequestSchema, formatUserActorKey, parseAgoraConfig, type ConcurrencyConfig } from '@agora/protocol';
 import { AgoraDaemonServer } from '../daemon-server.js';
@@ -528,6 +528,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     writeFileSync(join(wt.worktreePath, 'p1/feat.txt'), 'detached feature\n');
     git(wt.worktreePath, 'add', 'p1/feat.txt');
     git(wt.worktreePath, 'commit', '-m', 'detached feat');
+    cur.ws.store.setSetting('autoTree:'+wt.taskId,{id:wt.worktreeId,branch:null,approved:git(wt.worktreePath,'rev-parse','HEAD')});
     let detachedIntentId = '';
     try {
       cur.ws.worktreeManager.mergeWorktree(p1Pm, 'r3-detach-merge', {
@@ -654,103 +655,9 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     expect(promptsByAgent.at(-1)?.prompt).toContain('gen-upgrade-msg');
     expect(cur.ws.store.getInboxDelivery(genMsg.message.messageId, 'p1/w1')?.status).toBe('confirmed');
 
-    // 6) R2-NEW-P0 (R4): Real MCP `agora_handoff(submit_artifact)` cannot hijack merge reacceptance attempt with old version A,
-    // AND real MCP `agora_handoff(resolve_internal, adopted)` is rejected while targetTaskId has unknown merge or pending reacceptance!
-    const r4Wave = cur.ws.store.createWave({ goal: 'r4 mcp reacceptance guard' });
-    const p1Up = cur.ws.store.createTask({
-      waveId: r4Wave.waveId, projectId: 'p1', title: 'P1 manual merge', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'merged ok',
-    });
-    const p2Down = cur.ws.store.createTask({
-      waveId: r4Wave.waveId, projectId: 'p2', title: 'P2 waiting on P1', assignee: 'p2/pm', acceptor: 'chief', acceptanceCriteria: 'after p1',
-      status: 'running',
-    });
-    const p2PmLive = cur.ws.store.getPrincipal('p2/pm')!;
-    const p2PmTok = auth.issue(p2PmLive);
-    const p1W1Live = cur.ws.store.getPrincipal('p1/w1')!;
-    const p1W1Tok = auth.issue(p1W1Live);
-
-    const wgMcp = cur.ws.waitGroupEngine.requestInternalDependencies(p2PmLive, 'r4-mcp-wg', {
-      taskId: p2Down.taskId,
-      originTurnId: 'turn-p2-down',
-      quorum: { mode: 'all', threshold: 1 },
-      items: [{ handlerAgentId: 'p2/pm', targetTaskId: p1Up.taskId }],
-    });
-    cur.ws.waitGroupEngine.markOriginTurnEnded('turn-p2-down');
-    const mcpDepId = wgMcp.dependencies[0]!.requestId;
-
-    const { worktree: r4Wt } = cur.ws.worktreeManager.createWorktree(p1PmLive, 'r4-mcp-wt', {
-      projectId: 'p1', taskId: p1Up.taskId, agentId: 'p1/w1',
-    });
-    writeFileSync(join(r4Wt.worktreePath, 'r4-mcp.txt'), 'vA\n');
-    git(r4Wt.worktreePath, 'add', 'r4-mcp.txt');
-    git(r4Wt.worktreePath, 'commit', '-m', 'r4 mcp commit A');
-    const r4ShaA = git(r4Wt.worktreePath, 'rev-parse', 'HEAD');
-    const r4AttA = cur.ws.store.createAttempt({ taskId: p1Up.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: 'r4-t-a' });
-    cur.ws.store.updateAttemptStatus(r4AttA.attemptId, 'succeeded');
-    router.callTool(p1W1Tok, 'agora_handoff', {
-      action: 'submit_artifact', taskId: p1Up.taskId, attemptId: r4AttA.attemptId, kind: 'git_commit', versionRef: r4ShaA, checksPassed: true, evidence: 'A ok',
-    });
-
-    expect(() =>
-      cur.ws.worktreeManager.mergeWorktree(p1PmLive, 'r4-mcp-merge', {
-        worktreeId: r4Wt.worktreeId, approvedSha: r4ShaA, crashPoint: 'after_git_before_commit',
-      }),
-    ).toThrow(WorktreeSimulatedCrashError);
-    // Restart via boot recovery to enter unknown + dual protected locks
-    await cur.ws.shutdown();
-    cur = open();
-    const routerR4 = new RoleScopedMcpRouter(cur.ws, auth);
-    const p1PmR4 = cur.ws.store.getPrincipal('p1/pm')!;
-    const p1W1R4 = cur.ws.store.getPrincipal('p1/w1')!;
-    const p2PmR4 = cur.ws.store.getPrincipal('p2/pm')!;
-    const p1PmTokR4 = auth.issue(p1PmR4);
-    const p1W1TokR4 = auth.issue(p1W1R4);
-    const p2PmTokR4 = auth.issue(p2PmR4);
-    const r4Op = cur.ws.worktreeManager.listWorktreeOperations({ worktreeId: r4Wt.worktreeId })[0]!;
-    expect(r4Op.phase).toBe('unknown');
-
-    // An unassigned PM cannot force adoption. Independently, the engine must
-    // reject even an internal adoption while the merge state is unknown.
-    const directAdoption = { requestId: mcpDepId, stage: 'adopted' as const };
-    const tryAdoption = () => routerR4.callTool(p2PmTokR4, 'agora_handoff', {action:'resolve_internal', ...directAdoption});
-    expect(tryAdoption).toThrow(/本轮收到请求/);
-    expect(() => cur.ws.waitGroupEngine.resolveInternalDependency('agent:p2/pm','unknown',directAdoption))
-      .toThrow(/WORKTREE_OPERATION_UNKNOWN|unsettled/i);
-    expect(cur.ws.store.getWaitGroup(wgMcp.waitGroup.waitGroupId)?.status).toBe('collecting');
-    expect(cur.ws.store.listResumeIntents('queued').filter((r) => r.taskId === p2Down.taskId)).toHaveLength(0);
-
-    // Confirm completed -> creates reacceptance artifact M
-    const r4Confirmed = cur.ws.worktreeManager.reconcileWorktreeOperation(p1PmR4, 'r4-mcp-confirm', {
-      intentId: r4Op.intentId, action: 'confirm_completed', expectedWriteGeneration: r4Op.writeGeneration,
-    });
-    const r4ArtM = r4Confirmed.reacceptanceArtifacts![0]!;
-
-    // Real MCP submit_artifact trying to resubmit old version A on M's attemptId -> REJECTED!
-    expect(() =>
-      routerR4.callTool(p1W1TokR4, 'agora_handoff', {
-        action: 'submit_artifact',
-        taskId: p1Up.taskId,
-        attemptId: r4ArtM.attemptId,
-        kind: 'git_commit',
-        versionRef: r4ShaA,
-        checksPassed: true,
-        evidence: 'hijack with old A',
-      }),
-    ).toThrow(/MERGE_REACCEPTANCE_LOCKED|merge reacceptance/i);
-
-    expect(tryAdoption).toThrow(/本轮收到请求/);
-    expect(() => cur.ws.waitGroupEngine.resolveInternalDependency('agent:p2/pm','pending',directAdoption))
-      .toThrow(/MERGE_REACCEPTANCE_REQUIRED|reacceptance/i);
-
-    // Real MCP review_artifact accepting M -> succeeds upstream AND releases downstream WaitGroup!
-    const r4RevM = routerR4.callTool(p1PmTokR4, 'agora_handoff', {
-      action: 'review_artifact', artifactId: r4ArtM.artifactId, verdict: 'accepted',
-    }) as { taskStatus: string };
-    expect(r4RevM.taskStatus).toBe('succeeded');
-    expect(cur.ws.store.getWaitGroup(wgMcp.waitGroup.waitGroupId)?.status).toBe('satisfied');
-    expect(cur.ws.store.getTask(p2Down.taskId)?.status).toBe('ready');
-    expect(cur.ws.store.listResumeIntents('queued').filter((r) => r.taskId === p2Down.taskId)).toHaveLength(1);
-    expect(p2PmTok).toBeTruthy();
+    const worker = auth.issue(cur.ws.store.getPrincipal('p1/w1')!);
+    for (const action of ['review_artifact','request','resolve_internal','submit_artifact'])
+      expect(()=>router.callTool(worker,'agora_handoff',{action,versionRef:mergedSha})).toThrow();
 
     // [R5: R1-P2-1-EXT] Stale-generation queued/1 delivery is discoverable via inbox.list(staleOnly/generation)
     // and explicitly reconcilable via inbox.reconcile RPC without breaking active current-generation queued guards!
@@ -764,7 +671,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
 
     const listedStale = routeWorkspace(
       { id: 80, method: 'inbox.list', params: { recipientAgentId: 'p1/w1', staleOnly: true, generation: gen1Before } },
-      cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-list-stale', routerR4, () => {}, () => {},
+      cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-list-stale', router, () => {}, () => {},
     ) as { deliveries: Array<{ messageId: string; status: string; generation: number }> };
     expect(listedStale.deliveries.some((d) => d.messageId === staleQueued.message.messageId && d.status === 'queued' && d.generation === gen1Before)).toBe(true);
 
@@ -772,14 +679,14 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     expect(() =>
       routeWorkspace(
         { id: 81, method: 'inbox.reconcile', params: { messageId: staleQueued.message.messageId, recipientAgentId: 'p1/w1', action: 'requeue' } },
-        cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-stale-omit', routerR4, () => {}, () => {},
+        cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-stale-omit', router, () => {}, () => {},
       ),
     ).toThrow(/generation/i);
 
     // Explicit targetGeneration=r5NextGen via RPC succeeds & migrates to queued/r5NextGen
     const migrated = routeWorkspace(
       { id: 82, method: 'inbox.reconcile', params: { messageId: staleQueued.message.messageId, recipientAgentId: 'p1/w1', action: 'requeue', targetGeneration: r5NextGen } },
-      cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-stale-migrate', routerR4, () => {}, () => {},
+      cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-stale-migrate', router, () => {}, () => {},
     ) as { delivery: { status: string; generation: number } };
     expect(migrated.delivery).toMatchObject({ status: 'queued', generation: r5NextGen });
 
@@ -787,7 +694,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     expect(() =>
       routeWorkspace(
         { id: 83, method: 'inbox.reconcile', params: { messageId: staleQueued.message.messageId, recipientAgentId: 'p1/w1', action: 'confirm' } },
-        cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-active-reject', routerR4, () => {}, () => {},
+        cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-active-reject', router, () => {}, () => {},
       ),
     ).toThrow(/INBOX_DELIVERY_NOT_UNKNOWN|expected "unknown"/i);
   });
@@ -838,17 +745,14 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     const cAtt = ws.store.createAttempt({ taskId: child.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: 't-rpc-c' });
     ws.store.updateAttemptStatus(cAtt.attemptId, 'succeeded');
     const cArt = ws.store.createArtifact({ taskId: child.taskId, attemptId: cAtt.attemptId, kind: 'report', versionRef: 'v1', evidence: 'RPC_EV', checksPassed: true });
-    ws.store.recordArtifactVerdict(cArt.artifactId, 'accepted', 'agent:p1/pm', 'ok');
+    ws.store.markArtifactDelivered(cArt.artifactId);
 
     const parent = ws.store.createTask({
       taskId: 't-r7-rpc-p', waveId: wave.waveId, projectId: 'p1', title: 'Parent', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
       status: 'running', targetDir: p1Dir,
     });
-    const w1 = ws.store.getPrincipal('p1/w1')!;
-    ws.waitGroupEngine.requestInternalDependencies(w1, 'r7-rpc-wg', {
-      taskId: parent.taskId, originTurnId: 't-rpc-orig', quorum: { mode: 'all', threshold: 1 },
-      items: [{ handlerAgentId: 'p1/pm', targetTaskId: child.taskId }],
-    });
+
+    ws.waitGroupEngine.join(parent,'t-rpc-orig',[ws.store.updateTask(child.taskId,{helper:{parent:parent.taskId,action:'ask'}})]);
     ws.waitGroupEngine.markOriginTurnEnded('t-rpc-orig');
     ws.waitGroupEngine.onTargetTaskSucceeded(child.taskId);
     const ri = ws.store.listResumeIntents('queued').find((r) => r.taskId === parent.taskId)!;

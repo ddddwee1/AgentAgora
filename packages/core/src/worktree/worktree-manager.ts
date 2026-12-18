@@ -2,12 +2,11 @@ import { command } from '../store/command.js';
 import { required, conflict, invalid, deny, fields } from '../support.js';
 import type { AutomaticTree } from './automatic-tree.js';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { type ActorKey, type AgentPrincipal, type Artifact, formatAgentActorKey, type WorktreeReconcileAction, type WorktreeRecord } from '@agora/protocol';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { type ActorKey, type AgentPrincipal, formatAgentActorKey, type WorktreeReconcileAction, type WorktreeRecord } from '@agora/protocol';
 export type { WorktreeReconcileAction };
 import { type Clock, SystemClock } from '../clock.js';
-import { assertSafeRelativePath, computeFileMapDigest } from './git.js';
 import { EntityNotFoundError, IdempotencyConflictError, PolicyForbiddenError } from '../errors.js';
 import { openWorktreePhases } from '../store/schema.js';
 import type { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
@@ -125,7 +124,6 @@ interface MergeReceipt {
   readonly worktree: WorktreeRecord;
   readonly mergedCommitSha: string | null;
   readonly conflictedFiles: readonly string[];
-  readonly reacceptanceArtifacts: readonly Artifact[];
 }
 
 export class WorktreeManager {
@@ -344,18 +342,17 @@ export class WorktreeManager {
   private settleMerge(intent: WorktreeOperationIntentRecord, mergedCommitSha: string, headCommitSha: string,
     reconciliationNote?: string) {
     const {store} = this;
-    const {intentId, worktreeId, holderAgentId, writeGeneration, actorKey, commandId, commandType, payloadHash} = intent;
+    const {intentId, worktreeId, writeGeneration, actorKey, commandId, commandType, payloadHash} = intent;
     const reconciled = reconciliationNote !== undefined;
     const worktree = store.updateWorktreeRecord(worktreeId, {
       headCommitSha, mergedIntoCommitSha: mergedCommitSha, conflictedFiles: [], status: 'merged',
     });
-    const reacceptanceArtifacts = requireReacceptance(store, worktree, mergedCommitSha, holderAgentId,
-      intent.postMergeChecksPassed, {targetBranch:intent.originalBranch});
+    requireReacceptance(store, worktree, mergedCommitSha, intent.originalBranch);
     const updatedIntent = store.updateWorktreeOperationIntent(intentId, {
       phase:reconciled ? 'reconciled' : 'completed', targetVersion:mergedCommitSha, processStopped:true,
       processPid:null, outcomeNote:reconciliationNote ?? null,
     });
-    const receipt: MergeReceipt = {merged:true, worktree, mergedCommitSha, conflictedFiles:[], reacceptanceArtifacts};
+    const receipt: MergeReceipt = {merged:true, worktree, mergedCommitSha, conflictedFiles:[]};
     if (actorKey && commandId && commandType && payloadHash) {
       const prior = store.getIdempotentCommandEntry(actorKey as ActorKey, commandId);
       if (prior && (prior.commandType !== commandType || prior.payloadHash !== payloadHash))
@@ -366,11 +363,6 @@ export class WorktreeManager {
     store.appendEvent('worktree.merged', {
       ...fields(worktree, 'worktreeId', 'projectId', 'taskId', 'branchName'),
       headCommitSha, mergedCommitSha, intentId, writeGeneration, reconciled,
-      reacceptanceArtifactIds:reacceptanceArtifacts.map(a => a.artifactId),
-    });
-    if (reacceptanceArtifacts.length) store.appendEvent('worktree.reacceptance_required', {
-      worktreeId, projectId:worktree.projectId, mergedCommitSha,
-      artifacts:reacceptanceArtifacts.map(a => fields(a, 'artifactId','taskId','versionRef')),
     });
     return {receipt, updatedIntent, lockReleased};
   }
@@ -391,7 +383,6 @@ export class WorktreeManager {
     readonly intent: WorktreeOperationIntentRecord;
     readonly inspection: WorktreeOperationInspection;
     readonly lockReleased: boolean;
-    readonly reacceptanceArtifacts?: readonly Artifact[];
   } {
     if (typeof input?.intentId !== 'string' || !input.intentId.trim()) {
       invalid('INVALID_RECONCILE_INPUT', 'Worktree reconcile requires a non-empty intentId');
@@ -540,7 +531,7 @@ export class WorktreeManager {
         if (task?.status === 'paused' && (task.prePauseStatus === 'pending' || task.prePauseStatus === 'ready')) {
           this.store.updateTask(task.taskId, { status: task.prePauseStatus, prePauseStatus: null, pausedAt: null });
         }
-        const {receipt, updatedIntent, lockReleased} = this.settleMerge(intent, mergedCommitSha, intent.approvedSha,
+        const {updatedIntent, lockReleased} = this.settleMerge(intent, mergedCommitSha, intent.approvedSha,
           input.note ?? 'Confirmed merged state via reconciliation');
         this.store.appendEvent('worktree.operation_reconciled', {
           intentId: intent.intentId,
@@ -553,7 +544,7 @@ export class WorktreeManager {
           lockReleased,
           mergedCommitSha,
         });
-        return { intent: updatedIntent, inspection, lockReleased, reacceptanceArtifacts: receipt.reacceptanceArtifacts };
+        return { intent: updatedIntent, inspection, lockReleased };
       }
 
       if (input.action === 'confirm_aborted') {
@@ -819,9 +810,6 @@ export class WorktreeManager {
     commandId: string,
     input: {
       readonly worktreeId: string;
-      readonly autoCommitMessage?: string;
-      readonly resolvedFiles?: Readonly<Record<string, string>>;
-      readonly postMergeChecksPassed?: boolean | null;
       readonly approvedSha?: string;
       readonly crashPoint?: WorktreeOperationCrashPoint;
     },
@@ -831,9 +819,6 @@ export class WorktreeManager {
     const actorKey = formatAgentActorKey(verified.agentId);
     const idempotencyPayload = {
       worktreeId: input.worktreeId,
-      autoCommitMessage: input.autoCommitMessage ?? null,
-      resolvedFilesDigest: input.resolvedFiles ? computeFileMapDigest(input.resolvedFiles) : null,
-      postMergeChecksPassed: input.postMergeChecksPassed ?? null,
       ...(input.approvedSha !== undefined ? { approvedSha: input.approvedSha } : {}),
     };
 
@@ -864,8 +849,7 @@ export class WorktreeManager {
     this.assertWorktreeBranch(existing);
     const expectedSource = (wt: WorktreeRecord) => {
       const tree = this.store.getSetting<AutomaticTree>('autoTree:' + wt.taskId);
-      if (tree?.id !== wt.worktreeId) return input.approvedSha;
-      if (!tree.approved) conflict('WORKTREE_NOT_APPROVED', 'No pinned source for ' + wt.worktreeId);
+      if (tree?.id !== wt.worktreeId || !tree.approved) conflict('WORKTREE_NOT_APPROVED', 'No pinned source for ' + wt.worktreeId);
       if (input.approvedSha !== undefined && input.approvedSha !== tree.approved)
         conflict('APPROVED_SHA_MISMATCH', 'Source differs from the pinned commit for ' + wt.worktreeId);
       return tree.approved;
@@ -888,7 +872,6 @@ export class WorktreeManager {
           worktree: existing,
           mergedCommitSha: existing.mergedIntoCommitSha!,
           conflictedFiles: [] as string[],
-          reacceptanceArtifacts: [] as Artifact[],
         }),
       });
       return { replayed, ...result };
@@ -935,29 +918,15 @@ export class WorktreeManager {
         ...(!wtStatus ? { sourceCommitSha: wtHead } : {}),
       });
       const requiredApprovedSha = expectedSource(wt);
-      if (requiredApprovedSha !== undefined) {
-        if (wtStatus.length > 0) {
-          conflict('WORKTREE_DIRTY',
-            `Worktree "${wt.worktreeId}" has uncommitted changes after approval of "${requiredApprovedSha}"`);
-        }
-        if (!requiredApprovedSha.trim() || wtHead !== requiredApprovedSha) {
-          conflict('APPROVED_SHA_MISMATCH',
-            `Worktree "${wt.worktreeId}" HEAD "${wtHead}" does not match approved SHA "${requiredApprovedSha}"`);
-        }
-      } else if (wtStatus.length > 0 && !input.autoCommitMessage) {
-        conflict('WORKTREE_DIRTY',
-          `Worktree "${wt.worktreeId}" has uncommitted changes; commit inside worktree or pass autoCommitMessage`);
-      }
-
-      const needsAutoCommit = Boolean(wtStatus.length > 0 && input.autoCommitMessage);
+      if (wtStatus.length) conflict('WORKTREE_DIRTY', '请先提交副本修改');
+      if (!requiredApprovedSha || wtHead !== requiredApprovedSha)
+        conflict('APPROVED_SHA_MISMATCH', '副本已改变，不能合并未确认的提交');
       return {
         originalBranch,
         originalHeadSha,
         wtHead,
         wtStatus,
-        needsAutoCommit,
-        // Never record the pre-autoCommit wtHead as approvedSha; leave null until Phase 2 actually commits the pending changes.
-        pinnedSourceSha: needsAutoCommit ? null : (requiredApprovedSha ?? wtHead),
+        pinnedSourceSha: requiredApprovedSha,
       };
     };
 
@@ -1036,7 +1005,6 @@ export class WorktreeManager {
         commandId,
         commandType: 'worktree.merge',
         payloadHash: lookup.payloadHash,
-        postMergeChecksPassed: input.postMergeChecksPassed ?? null,
         sourceTargetDir: sourceLock ? wt.worktreePath : null,
         sourceWriteGeneration: sourceLock ? sourceLock.writeGeneration : null,
         processStopped: true,
@@ -1067,8 +1035,8 @@ export class WorktreeManager {
     }
 
     const { wt, rootLock, sourceLock, lockedState, payloadHash } = started;
-    const { originalBranch, originalHeadSha, needsAutoCommit } = lockedState;
-    let headCommitSha: string | null = lockedState.pinnedSourceSha;
+    const { originalBranch, originalHeadSha } = lockedState;
+    const headCommitSha = lockedState.pinnedSourceSha;
 
     if (input.crashPoint === 'after_intent_before_git') {
       throw new WorktreeSimulatedCrashError('merge', input.crashPoint, mergeIntentId);
@@ -1125,31 +1093,6 @@ export class WorktreeManager {
     let mergedCommitSha: string | null = null;
     let conflictedFiles: string[] = [];
 
-    if (needsAutoCommit) {
-      try {
-        runGit(wt.worktreePath, ['add', '-A']);
-        runGit(wt.worktreePath, ['commit', '-m', input.autoCommitMessage!]);
-        const committedSha = runGit(wt.worktreePath, ['rev-parse', 'HEAD']);
-        if (committedSha === lockedState.wtHead) {
-          throw new Error(`Auto-commit did not produce a new commit in worktree "${wt.worktreeId}"`);
-        }
-        headCommitSha = committedSha;
-        this.store.updateWorktreeOperationIntent(mergeIntentId, {
-          approvedSha: headCommitSha,
-        });
-      } catch (err) {
-        const reason = `Auto-commit inside worktree "${wt.worktreeId}" failed: ${err instanceof Error ? err.message : String(err)}`;
-        protectUnknown(reason, headCommitSha ? { approvedSha: headCommitSha } : undefined);
-        conflict('WORKTREE_OPERATION_UNKNOWN', reason);
-      }
-    }
-
-    if (!headCommitSha) {
-      const reason = `Missing pinned source commit SHA for worktree "${wt.worktreeId}"`;
-      protectUnknown(reason);
-      conflict('WORKTREE_OPERATION_UNKNOWN', reason);
-    }
-
     try {
       // Strictly merge the pinned immutable commit SHA — never a mutable branch ref!
       runGit(wt.repoRoot, ['merge', '--no-ff', '--no-edit', headCommitSha]);
@@ -1161,29 +1104,7 @@ export class WorktreeManager {
         .map((s) => s.trim())
         .filter(Boolean);
 
-      const canResolveAll =
-        conflictedFiles.length > 0 &&
-        input.resolvedFiles !== undefined &&
-        conflictedFiles.every((f) => f in input.resolvedFiles!);
-
-      if (canResolveAll) {
-        try {
-          for (const rel of conflictedFiles) {
-            const safeRel = assertSafeRelativePath(rel);
-            const absPath = join(wt.repoRoot, safeRel);
-            mkdirSync(dirname(absPath), { recursive: true });
-            writeFileSync(absPath, input.resolvedFiles![rel]!, 'utf8');
-            runGit(wt.repoRoot, ['add', '--', safeRel]);
-          }
-          runGit(wt.repoRoot, ['commit', '--no-edit']);
-          mergedCommitSha = runGit(wt.repoRoot, ['rev-parse', 'HEAD']);
-          conflictedFiles = [];
-        } catch (resolveErr) {
-          const reason = `Conflict resolution commit failed for worktree "${wt.worktreeId}": ${resolveErr instanceof Error ? resolveErr.message : String(resolveErr)}`;
-          protectUnknown(reason);
-          conflict('WORKTREE_OPERATION_UNKNOWN', reason);
-        }
-      } else if (conflictedFiles.length > 0) {
+      if (conflictedFiles.length > 0) {
         // Attempt clean merge --abort and POSITIVELY VERIFY pre-merge Git state before releasing lock!
         let abortError: unknown = null;
         try {
@@ -1231,7 +1152,6 @@ export class WorktreeManager {
               worktree: conflictRecord,
               mergedCommitSha: null,
               conflictedFiles,
-              reacceptanceArtifacts: [] as Artifact[],
             };
             this.store.recordIdempotentCommand({
               actorKey,
@@ -1316,11 +1236,11 @@ export class WorktreeManager {
     }
   }
 
-  /** Preserve dirty and unmerged work unless force is explicit. Remove task and principal write bindings on cleanup. */
+  /** Preserve dirty and unmerged work during cleanup. Remove task and principal write bindings on cleanup. */
   cleanupWorktree(
     caller: AgentPrincipal,
     commandId: string,
-    input: { readonly worktreeId: string; readonly deleteBranch?: boolean; readonly force?: boolean },
+    input: { readonly worktreeId: string },
   ): { readonly replayed: boolean; readonly worktree: WorktreeRecord } {
     const existing = required(this.store.getWorktreeRecord(input.worktreeId), 'Worktree', input.worktreeId);
     const verified = this.assertCanManageProjectWorktrees(caller, existing.projectId);
@@ -1332,8 +1252,6 @@ export class WorktreeManager {
       commandType: 'worktree.cleanup',
       payload: {
         worktreeId: input.worktreeId,
-        deleteBranch: input.deleteBranch !== false,
-        force: input.force === true,
       },
       handler: () => {
         const wt = required(this.store.getWorktreeRecord(input.worktreeId), 'Worktree', input.worktreeId);
@@ -1349,33 +1267,10 @@ export class WorktreeManager {
         if (lock)
           conflict('WORKTREE_IN_USE', `Cannot remove worktree "${wt.worktreeId}" while held by task "${lock.taskId}"`);
 
-        const forceDiscard = input.force === true;
-        if (!forceDiscard) verifyRemoval(wt, () => this.assertWorktreeBranch(wt));
-
-        if (existsSync(wt.worktreePath)) {
-          if (forceDiscard) {
-            try {
-              runGit(wt.repoRoot, ['worktree', 'remove', '--force', wt.worktreePath]);
-            } catch {
-              rmSync(wt.worktreePath, { recursive: true, force: true });
-              try {
-                runGit(wt.repoRoot, ['worktree', 'prune']);
-              } catch {
-                // ignore
-              }
-            }
-          } else {
-            runGit(wt.repoRoot, ['worktree', 'remove', wt.worktreePath]);
-          }
-        }
-
-        if (input.deleteBranch !== false) {
-          try {
-            runGit(wt.repoRoot, ['branch', forceDiscard ? '-D' : '-d', wt.branchName]);
-          } catch {
-            // branch may already be deleted
-          }
-        }
+        verifyRemoval(wt, () => this.assertWorktreeBranch(wt));
+        if (existsSync(wt.worktreePath)) runGit(wt.repoRoot, ['worktree', 'remove', wt.worktreePath]);
+        if (probeGit(wt.repoRoot, ['show-ref', '--verify', '--quiet', 'refs/heads/' + wt.branchName]) !== null)
+          runGit(wt.repoRoot, ['branch', '-d', wt.branchName]);
 
         // Unbind removed directory from task.targetDir and worker principal's writableRoots (W3)!
         const task = this.store.getTask(wt.taskId);
@@ -1405,7 +1300,6 @@ export class WorktreeManager {
         const updated = this.store.updateWorktreeRecord(wt.worktreeId, { status: 'removed' });
         this.store.appendEvent('worktree.removed', {
           ...fields(updated, 'worktreeId', 'projectId', 'taskId'),
-          forced: forceDiscard,
         });
         return updated;
       },

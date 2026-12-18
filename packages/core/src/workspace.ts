@@ -256,7 +256,7 @@ export class UserWorkspace {
         }
         const task = store.createTask({ waveId:wave.waveId, projectId:id, title:text, acceptanceCriteria:text,
           assignee, acceptor: inline ? project.pmAgentId ?? chief.agentId : chief.agentId,
-          targetDir:inline ? project.rootDir : null, readOnly, delivery:'auto' });
+          targetDir:inline ? project.rootDir : null, readOnly });
         if (inline) store.setSetting('chiefTask:' + task.taskId, true);
         if (input.worktree) org.parallel.isolate(task);
         return wave.waveId;
@@ -282,12 +282,10 @@ export class UserWorkspace {
       const a = store.listArtifacts(t.taskId).at(-1);
       const { helper } = t;
       // Hide the first round only when Chief also delivered its synthesis.
-      const parentTaskId = helper ? (helper.background ? undefined : helper.parent)
-        : store.getSetting('consult:' + t.taskId) && store.listDependencies({targetTaskId:t.taskId})
-          .find(d => store.getSetting('chiefTask:' + d.requesterTaskId))?.requesterTaskId;
+      const parentTaskId = helper && !helper.background ? helper.parent : undefined;
       return { ...fields(t, 'taskId', 'title', 'assignee', 'status'),
         ...(parentTaskId ? { parentTaskId } : {}),
-        ...(helper && !t.required ? { optional: true } : {}),
+        ...(!t.required ? { optional: true } : {}),
         version: a?.versionRef, evidence: a?.evidence, verdict: a?.verdict, review: a?.verdictNote,
         turnError: t.status === 'failed' ? store.getSetting<string>('turnError:' + t.taskId) : undefined,
         startupError: t.status === 'failed' ? store.getSetting<string>('startupError:' + t.taskId) : undefined,

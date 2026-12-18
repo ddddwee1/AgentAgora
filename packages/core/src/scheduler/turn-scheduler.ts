@@ -84,14 +84,6 @@ export class TurnScheduler {
     return this.maxResidentProcesses;
   }
 
-  /** Expands default global resident cap commutatively when workspaces register in any order without an explicit Daemon cap. */
-  ensureGlobalResidentCapAtLeast(cap: number): void {
-    if (cap > this.maxResidentProcesses) {
-      this.maxResidentProcesses = cap;
-      this.emitCapacityReleased();
-    }
-  }
-
   /** Sets turn concurrency caps deterministically (used by Daemon multi-workspace aggregation). */
   setLimits(concurrency: ConcurrencyConfig): void {
     const grew =
@@ -373,14 +365,13 @@ export class TurnScheduler {
   }
 
   getStatusSnapshot(store: WorkspaceStateStore): PoolStatusSnapshot {
-    const tasks = store.listTasks();
     const residentHost = this.globalParent ?? this;
     return {
       interaction: {active:this.getUsage('interaction'), limit:this.limits.interaction},
       execution: {active:this.getUsage('execution'), limit:this.limits.execution},
       residentProcesses: residentHost.residentSessions.size,
       maxResidentProcesses: this.getMaxResidentProcesses(),
-      waitingDependency: tasks.filter((t) => t.status === 'waiting_dependency').length,
+      waitingDependency: store.listTasks({status:'waiting_dependency'}).length,
       pendingApprovals: store.listApprovals({ decisionState: 'pending' }).length,
       pendingUserInputs: store.listUserInputs({ status: 'pending' }).filter((u) => u.isBlocking).length,
       quotaWaiting: this.quotaWaiting.size,

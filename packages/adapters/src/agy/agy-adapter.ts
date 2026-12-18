@@ -91,6 +91,9 @@ const rejectedPrompt = {
 // ordinary text chunks. Match the complete provider envelope, never a substring
 // of a model's report. Do not forward the upstream detail to shared clients.
 function promptFailure(text: string, stop: string, error: JsonObject | null) {
+  const limit = /^⚠\uFE0F?\s+Individual quota reached\.(?: Please upgrade your subscription to increase your limits\.)?(?: Resets in ([0-9dhms ]+)\.)?$/u.exec(text.trim());
+  if (limit) return {code:'AGY_RESOURCE_EXHAUSTED', nativeStatus:'quota',
+    message:'AGY 个人配额耗尽，请重新选择模型。' + (limit[1] ? '预计 ' + limit[1] + ' 后恢复。' : '')};
   const warning = /^⚠\uFE0F?\s+([A-Z][A-Z_]{2,40}) \(code ([45]\d\d)\):[^\r\n]+$/u.exec(text.trim());
   const status = warning?.[1] ?? asNonEmptyString(error?.status);
   const http = Number(warning?.[2] ?? error?.code);

@@ -17,7 +17,6 @@ const TERMINAL_TASK_STATUSES = new Set<StoredTask['status']>([
   'failed',
   'cancelled',
   'timed_out',
-  'superseded_by_quorum',
 ]);
 
 const RECONCILABLE_ATTEMPT_STATUSES = new Set(['needs_reconciliation', 'running', 'cancelling']);
@@ -80,16 +79,8 @@ export interface ReconciliationHooks {
 /** Unknown outcomes retain the write lock. Only confirmed stops can release capacity or permit an operator verdict. */
 export class ReconciliationManager {
   private readonly inFlightAsyncStops = new Map<string, Promise<ReconcileResult>>();
-  private hooks: ReconciliationHooks = {};
-
   constructor(private readonly store: WorkspaceStateStore, private readonly lockManager: DirectoryWriteLockManager,
-    hooks?: ReconciliationHooks) {
-    if (hooks) this.hooks = hooks;
-  }
-
-  setHooks(hooks: ReconciliationHooks): void {
-    this.hooks = hooks;
-  }
+    private readonly hooks: ReconciliationHooks = {}) {}
 
   /** Transitions an uncertain execution intent into `needs_reconciliation` and protects its directory lock. */
   markNeedsReconciliation(intentId: string, stopEvidence: ExecutionStopEvidence): ExecutionIntent {

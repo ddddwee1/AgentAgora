@@ -45,14 +45,14 @@ it('sends current results once and lets the requesting task retrieve only its ad
       store.updateAttemptStatus(att.attemptId, 'succeeded');
       const art = store.createArtifact({ artifactId: id, taskId: id, attemptId: att.attemptId, kind: 'report',
         versionRef: 'version-' + id, evidence: ('result-' + id).repeat(600), checksPassed: true });
-      store.recordArtifactVerdict(art.artifactId, 'accepted', 'agent:p/pm');
+      store.markArtifactDelivered(art.artifactId);
       if (id === 'unrelated') continue;
       const { waitGroupId } = store.createWaitGroup({ taskId, taskRevision: 1, originTurnId: 'origin-' + id,
-        originTurnEnded: true, quorum: { mode: 'all', threshold: 1 }, deadlineAt: null });
+        originTurnEnded: true, quorum: { mode: 'all', threshold: 1 }, });
       store.updateWaitGroup(waitGroupId, { status: 'satisfied' });
       for (let i = 0; i < 2; i++) {
         const dep = store.createDependency({ waitGroupId, requesterTaskId: taskId, targetTaskId: id,
-          requesterAgentId: pm.agentId, handlerAgentId: pm.agentId, deadlineAt: null });
+          requesterAgentId: pm.agentId, handlerAgentId: pm.agentId, });
         store.updateDependency(dep.requestId, { stage: 'adopted' });
       }
       if (id === 'old') oldRef = art.artifactId;

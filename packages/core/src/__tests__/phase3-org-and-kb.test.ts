@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
 import {
-  formatUserActorKey,
   parseAgoraConfig,
   type AgentPrincipal,
 } from '@agora/protocol';
@@ -64,27 +63,13 @@ describe('Phase 3 Dynamic Org, Idle Worker Hibernation/Wakeup', () => {
       onTurn: async (ctx) => {
         if (ctx.hostSessionId.endsWith(':dyn/w1')) {
           if (ctx.prompt.includes('mode=initial')) {
-            orch.waitGroupEngine.requestInternalDependencies(worker1, 'cmd-dyn-dep', {
-              taskId: 't-dyn',
-              originTurnId: ctx.turnId,
-              quorum: { mode: 'all', threshold: 1 },
-              items: [{ handlerAgentId: 'dyn/pm', summary: 'Need api-v1' }],
-            });
-          } else {
-            resumedPrompts.push(ctx.prompt);
-            const active = orch.getActiveExecutionContextForAgent('dyn/w1')!;
-            orch.submitArtifact(worker1, 'cmd-dyn-art', {
-              taskId: active.taskId,
-              attemptId: active.attemptId,
-              kind: 'report',
-              versionRef: 'dyn-final',
-              checksPassed: true,
-            });
-          }
-        } else if (ctx.hostSessionId.endsWith(':dyn/pm') && ctx.prompt.includes('REVIEW_ARTIFACT')) {
-          const artId = /artifactId=(\S+)/.exec(ctx.prompt)![1]!;
-          orch.reviewArtifact(pmDyn, 'cmd-dyn-rev', { artifactId: artId, verdict: 'accepted' });
+            const parent=orch.store.getTask('t-dyn')!;
+            const child=orch.store.createTask({waveId:parent.waveId,projectId:'dyn',title:'api',
+              assignee:'dyn/pm',acceptor:'chief',acceptanceCriteria:'ok',readOnly:true,helper:{parent:parent.taskId,action:'ask'}});
+            orch.waitGroupEngine.join(parent,ctx.turnId,[child]);
+          } else resumedPrompts.push(ctx.prompt);
         }
+        ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:clock.now(),finalText:'api-v1'});
       },
     });
     const origClose = mock.closeSession.bind(mock);
@@ -176,16 +161,13 @@ describe('Phase 3 Dynamic Org, Idle Worker Hibernation/Wakeup', () => {
 
     // 5. Dependency resolves while Worker is hibernated -> runWave wakes Worker transparently from persisted state!
     const dep = orch.store.listDependencies()[0]!;
-    orch.waitGroupEngine.resolveInternalDependency(formatUserActorKey('op'), 'cmd-res-dep', {
-      requestId: dep.requestId,
-      stage: 'adopted',
-    });
+    await orch.dispatchTaskAttempt(dep.targetTaskId!, {prompt:'provide api-v1'});
 
     const summary = await orch.runWave(wave.waveId);
     expect(summary.exitCode).toBe(0);
     expect(summary.status).toBe('succeeded');
     expect(resumedPrompts).toHaveLength(1);
-    expect(resumedPrompts[0]).toContain('mode=resume');
+    expect(resumedPrompts[0]).toContain('acceptedResults=');
 
     // 6. Retire worker -> bumps generation & revokes old principal!
     const retired = orch.topologyManager.setWorkerActive(pmDyn, 'cmd-retire-w1', {

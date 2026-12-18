@@ -84,60 +84,6 @@ test('M1-B1 · v0.5.2 baseline snapshot exists and covers all 5 required metric 
   assert.ok(baseline.metrics.misinvocationAndRetry.scriptedProbeSuite.misinvocationRate > 0);
 });
 
-test('M1-CE2 · 全角色禁止自验且 Chief 不得绕过指定 acceptor', async (t) => {
-  const { orch, chief, pm, w1, wave } = createEnv(t);
-  const workerTask = orch.store.createTask({
-    taskId: 't-worker',
-    waveId: wave.waveId,
-    projectId: 'p',
-    title: 'Worker deliverable',
-    assignee: w1.agentId,
-    acceptor: pm.agentId,
-    acceptanceCriteria: 'PM reviews',
-  });
-  const runW = await orch.dispatchTaskAttempt(workerTask.taskId, { prompt: 'work' });
-  const artW = orch.submitArtifact(w1, 'sub-w', {
-    taskId: workerTask.taskId,
-    attemptId: runW.attempt.attemptId,
-    kind: 'report',
-    versionRef: 'v1',
-    checksPassed: true,
-  }).artifact;
-
-  assert.throws(
-    () => orch.reviewArtifact(chief, 'bypass-chief', { artifactId: artW.artifactId, verdict: 'accepted' }),
-    PolicyForbiddenError,
-  );
-  assert.throws(
-    () => orch.reviewArtifact(w1, 'self-worker', { artifactId: artW.artifactId, verdict: 'accepted' }),
-    PolicyForbiddenError,
-  );
-
-  const chiefSelfTask = orch.store.createTask({
-    taskId: 't-chief-self',
-    waveId: wave.waveId,
-    projectId: 'p',
-    title: 'Chief self task',
-    assignee: chief.agentId,
-    acceptor: chief.agentId,
-    acceptanceCriteria: 'ok',
-    readOnly: true,
-  });
-  const runC = await orch.dispatchTaskAttempt(chiefSelfTask.taskId, { prompt: 'chief work' });
-  const artC = orch.submitArtifact(chief, 'sub-c', {
-    taskId: chiefSelfTask.taskId,
-    attemptId: runC.attempt.attemptId,
-    kind: 'report',
-    versionRef: 'c1',
-    checksPassed: true,
-  }).artifact;
-
-  assert.throws(
-    () => orch.reviewArtifact(chief, 'self-chief', { artifactId: artC.artifactId, verdict: 'accepted' }),
-    PolicyForbiddenError,
-  );
-});
-
 test('M1-CONSULT · consult 审阅者调用 agora_context 仅见当前审阅任务，禁止暴露同项目任务元数据', async (t) => {
   let seen = null;
   let env;
@@ -177,7 +123,7 @@ test('M1-CONSULT · consult 审阅者调用 agora_context 仅见当前审阅任�
   assert.ok(!JSON.stringify(seen).includes('SECRET PROJECT TASK'));
 });
 
-test('M1-SESSION · 消除 __review__ 共享与跨任务热复用/冷恢复串上下文', async (t) => {
+test('M1-SESSION · 跨任务会话隔离和定向投递', async (t) => {
   const { orch, pm, w1, wave, clock, openCalls } = createEnv(t);
   const t1 = orch.store.createTask({
     taskId: 't-s1',
@@ -202,19 +148,7 @@ test('M1-SESSION · 消除 __review__ 共享与跨任务热复用/冷恢复串�
   assert.equal(openCalls.filter((c) => c.hostSessionId === 'ws-m1r:p/w1').length, 2);
   assert.equal(openCalls.at(-1).resumeNativeSessionId, undefined);
 
-  await orch.dispatchCoordinationTurn(pm.agentId, {
-    waveId: wave.waveId,
-    prompt: '[COORD:REVIEW_ARTIFACT] artifactId=art-1 taskId=t-s1 versionRef=v1 checksPassed=true kind=report',
-  });
-  assert.notEqual(orch.store.getSessionCheckpoint('ws-m1r:p/pm')?.lastTaskId, '__review__');
-  clock.advance(400_000);
-  orch.sessions.boundSessions.delete('ws-m1r:p/pm');
-  orch.scheduler.unregisterResidentSession('ws-m1r:p/pm');
-  await orch.dispatchCoordinationTurn(pm.agentId, {
-    waveId: wave.waveId,
-    prompt: '[COORD:REVIEW_ARTIFACT] artifactId=art-2 taskId=t-s2 versionRef=v2 checksPassed=true kind=report',
-  });
-  const pmOpens = openCalls.filter((c) => c.hostSessionId === 'ws-m1r:p/pm');
-  assert.equal(pmOpens.length, 2);
-  assert.equal(pmOpens[1].resumeNativeSessionId, undefined);
+  // A user correction stays in the recipient's own inbox.
+  await orch.intervene('user:test', w1.agentId, 'private');
+  assert.deepEqual(orch.store.listInboxDeliveries().map(x=>x.recipientAgentId),[w1.agentId]);
 });

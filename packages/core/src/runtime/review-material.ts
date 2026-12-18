@@ -7,13 +7,13 @@ export const sharedBoard = (store: WorkspaceStateStore, task: StoredTask) =>
 // board on demand. Revision numbers from these two boards are independent.
 export function reviewMaterial(store: WorkspaceStateStore, task: StoredTask, attemptId: string) {
   const {helper} = task;
-  if (!helper) {
+  if (!helper?.itemId) {
     const item = store.getSetting<{item?:{itemId:string;revision:number}}>('consult:' + task.taskId)?.item;
     if (!item) return;
     const current = store.getBoardItem('council',item.itemId)?.revision;
     return {scope:'council',itemId:item.itemId, read:item.revision,current,needsReview:current !== item.revision};
   }
-  if (helper.action !== 'review' || !helper.itemId) return;
+  if (helper.action !== 'review') return;
   const current = store.getBoardItem(sharedBoard(store,task),helper.itemId)?.revision;
   const read = helper.read?.attemptId === attemptId ? helper.read.revision : undefined;
   return {scope:'task',itemId:helper.itemId,assigned:helper.itemRevision,read,current,

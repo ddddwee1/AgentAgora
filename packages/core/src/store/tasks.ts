@@ -35,7 +35,7 @@ export abstract class TasksStore extends SqlStore {
 
   createTask(params: Input<StoredTask,
     'waveId' | 'projectId' | 'title' | 'assignee' | 'acceptor' | 'acceptanceCriteria',
-    'readOnly' | 'taskId' | 'required' | 'status' | 'targetDir' | 'helper' | 'delivery'>): StoredTask {
+    'readOnly' | 'taskId' | 'required' | 'status' | 'targetDir' | 'helper'>): StoredTask {
     const now = this.clock.now();
     if (this.one('projects', { projectId: params.projectId })?.status === 'draining')
       throw new Error('项目正在重组，暂不接受新任务');
@@ -49,7 +49,7 @@ export abstract class TasksStore extends SqlStore {
     };
     const readOnly = !!(params.readOnly || this.getSetting<boolean>('readOnly.wave:' + params.waveId));
     this.insert('tasks', {
-      readOnly, delivery: params.delivery, helper: params.helper,
+      readOnly, helper: params.helper,
       ...task, projectEpoch: this.one('projects', { projectId: params.projectId })?.epoch ?? 1, title: params.title, acceptanceCriteria: params.acceptanceCriteria, prePauseStatus: null, pausedAt: null,
       revision: 1, targetDir: params.targetDir ?? null, createdAt: now, updatedAt: now,
     });
@@ -73,7 +73,7 @@ export abstract class TasksStore extends SqlStore {
   }
 
   updateTask(taskId: string, patch: Patch<StoredTask,
-    'status' | 'prePauseStatus' | 'pausedAt' | 'assignee' | 'targetDir'> & { bumpRevision?: boolean }): StoredTask {
+    'status' | 'prePauseStatus' | 'pausedAt' | 'assignee' | 'targetDir' | 'helper'> & { bumpRevision?: boolean }): StoredTask {
     const current = required(this.getTask(taskId), 'Task', taskId);
     const now = this.clock.now();
     if (patch.status && current.projectEpoch !== (this.one('projects', { projectId: current.projectId })?.epoch ?? 1))
@@ -82,7 +82,7 @@ export abstract class TasksStore extends SqlStore {
     const assignee = patch.assignee ?? current.assignee;
     const revision = current.revision + (patch.bumpRevision ? 1 : 0);
     this.patch('tasks', 'task_id', taskId, { ...patch, status, assignee, revision },
-      ['status', 'prePauseStatus', 'pausedAt', 'assignee', 'revision', 'targetDir'], now);
+      ['status', 'prePauseStatus', 'pausedAt', 'assignee', 'revision', 'targetDir', 'helper'], now);
     if (current.status === 'failed' && status !== 'failed') {
       this.setSetting('startupError:' + taskId, undefined);
       this.setSetting('turnError:' + taskId, undefined);

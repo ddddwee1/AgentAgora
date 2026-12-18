@@ -1,13 +1,11 @@
 import { taskChecks } from './checks.js';
-import { deliveryMode } from './delivery.js';
 import { sharedBoard } from './review-material.js';
 import { required } from '../support.js';
 import type {
-  AgentPrincipal, Artifact, Attempt, EngineKind, ResolvedAgoraConfig, WaveRunSummary,
+  AgentPrincipal, EngineKind, ResolvedAgoraConfig, WaveRunSummary,
 } from '@agora/protocol';
-import { type Clock, SystemClock } from '../clock.js';
 import {
-  AgoraCoreError, AlreadyDecidedError, EntityNotFoundError, PolicyForbiddenError,
+  AgoraCoreError, EntityNotFoundError, PolicyForbiddenError,
 } from '../errors.js';
 import { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 import { MemberModels } from '../org/models.js';
@@ -15,10 +13,7 @@ import { TurnScheduler } from '../scheduler/turn-scheduler.js';
 import { WaveTracker } from '../scheduler/wave-tracker.js';
 import { type StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { ParallelWorktrees } from '../worktree/parallel-worktrees.js';
-import {
-  validateCandidateAgainstMergeObligations,
-} from '../worktree/reacceptance.js';
-import { findUnsettledWorktreeOperationForTask, type WorktreeManager } from '../worktree/worktree-manager.js';
+import { type WorktreeManager } from '../worktree/worktree-manager.js';
 import {
   findResumeTargetsInvalidation,
   acceptedDependencyResults,
@@ -26,12 +21,10 @@ import {
 import { formatHumanAnswersSuffix } from './turn-stream.js';
 import type { SessionRegistry } from './sessions.js';
 import type { AgentRuntimeBinding } from '../org/runtime.js';
-
 import { SimulatedCrashError, type RunWaveOptions, type DispatchPromptContext } from './contracts.js';
 
 export interface WaveHost {
   readonly workspaceId: string;
-  readonly clock: Clock;
   readonly store: WorkspaceStateStore;
   readonly config: ResolvedAgoraConfig;
   readonly parallel: Pick<ParallelWorktrees, 'advance' | 'instructions' | 'state'>;
@@ -46,7 +39,6 @@ export interface WaveHost {
   sweepTimeouts(): Promise<unknown>;
   subscribe(sub: {onPersistentEvent(event: import('@agora/protocol').PersistentWorkspaceEvent): void}): () => void;
   dispatchCoordinationTurn(agentId: string, input: {
-    reviewArtifactIds?: readonly string[];
     waveId?: string;
     prompt: string;
     scope?: string;
@@ -62,127 +54,12 @@ export interface WaveHost {
   }): Promise<unknown>;
 }
 
-export function getArtifactSelfReviewReason(
-  store: WorkspaceStateStore,
-  art: Artifact,
-  task: StoredTask,
-  reviewerAgentId: string,
-  producingAttempt?: Attempt | null,
-): string | null {
-  if (reviewerAgentId === task.assignee) {
-    return `Agent "${reviewerAgentId}" cannot review their own deliverable for task "${task.taskId}" (assignee/author)`;
-  }
-  const attempt = producingAttempt === undefined ? store.getAttempt(art.attemptId) : producingAttempt;
-  if (attempt && reviewerAgentId === attempt.executorAgentId) {
-    return `Agent "${reviewerAgentId}" cannot review their own deliverable for task "${task.taskId}" (executor of attempt "${attempt.attemptId}")`;
-  }
-  // Include writers of delegated tasks in the independence check, even after
-  // their checkout is gone or the parent submits the final report itself.
-  const wave = store.listTasks({waveId:task.waveId});
-  const byId = new Map(wave.map(t => [t.taskId,t]));
-  for (const child of wave) {
-    if (child.assignee !== reviewerAgentId || child.readOnly || !child.helper) continue;
-    let cursor: StoredTask | undefined = child;
-    const seen = new Set<string>();
-    while (cursor?.helper && !seen.has(cursor.taskId)) {
-      seen.add(cursor.taskId);
-      if (cursor.helper.parent === task.taskId && store.listExecutionIntents({taskId:child.taskId}).some(i => i.targetDir))
-        return '参与实现的成员不能独立验收同一交付。';
-      cursor = byId.get(cursor.helper.parent);
-    }
-  }
-  const submittedBy = store.getSetting<string>('artifact.submitter:' + art.artifactId);
-  if (submittedBy && reviewerAgentId === submittedBy) {
-    return `Agent "${reviewerAgentId}" cannot review their own deliverable for task "${task.taskId}" (submitter of artifact "${art.artifactId}")`;
-  }
-  return null;
-}
-
-export function assertArtifactReviewerIndependent(
-  store: WorkspaceStateStore,
-  art: Artifact,
-  task: StoredTask,
-  reviewerAgentId: string,
-  producingAttempt?: Attempt | null,
-): void {
-  const reason = getArtifactSelfReviewReason(store, art, task, reviewerAgentId, producingAttempt);
-  if (reason) {
-    throw new PolicyForbiddenError(reason);
-  }
-}
-
-export function checkArtifactReviewEligibility(store: WorkspaceStateStore,
-  art: Artifact,
-  task: StoredTask,
-  verdict?: 'accepted' | 'rejected',
-): { readonly eligible: true; readonly producingAttempt: Attempt } | { readonly eligible: false; readonly error: Error } {
-  const { taskId, revision } = task;
-  const { artifactId, attemptId } = art;
-  const fail = (error: Error) => ({ eligible: false as const, error });
-  const conflict = (code: string, reason: string) =>
-    fail(new AgoraCoreError(code, 409, 'Cannot review artifact "' + artifactId + '" ' + reason));
-  if (art.verdict !== 'pending') return fail(new AlreadyDecidedError('Artifact', artifactId, art.verdict));
-  const unsettledWorktreeOp = findUnsettledWorktreeOperationForTask(store, task);
-  if (unsettledWorktreeOp) {
-    return conflict(
-      'WORKTREE_OPERATION_UNKNOWN',
-      `while task ${taskId} has unsettled worktree operation "${unsettledWorktreeOp.intentId}" (${unsettledWorktreeOp.operationType}:${unsettledWorktreeOp.phase})`,
-    );
-  }
-  const producingAttempt = store.getAttempt(attemptId);
-  if (!producingAttempt) return fail(new EntityNotFoundError('Attempt', attemptId));
-  const { status, taskRevision, turnId } = producingAttempt;
-  if (status === 'running' || status === 'cancelling')
-    return conflict('ATTEMPT_STILL_RUNNING', 'while attempt ' + attemptId + ' is ' + status);
-  if (status !== 'succeeded')
-    return conflict('STALE_ARTIFACT_ATTEMPT', 'from unsuccessful attempt ' + attemptId);
-  if (taskRevision !== revision)
-    return conflict('STALE_ARTIFACT_REVISION', 'from revision ' + taskRevision + ', current revision is ' + revision);
-  const latest = store.listAttempts(taskId).at(-1);
-  if (latest && latest.attemptId !== attemptId)
-    return conflict('STALE_ARTIFACT_ATTEMPT', 'from superseded attempt ' + attemptId);
-
-  const mergeCheck = validateCandidateAgainstMergeObligations(store, task, {
-    mode: 'review',
-    artifactId,
-    attemptId,
-    versionRef: art.versionRef,
-    ...(verdict ? { verdict } : {}),
-  });
-  if (!mergeCheck.ok) {
-    return conflict(mergeCheck.code, `because ${mergeCheck.reason}`);
-  }
-  const matchesMergeBinding = mergeCheck.matchesExactBinding;
-  if (producingAttempt.retryReason?.startsWith('worktree_merge_reacceptance:')) {
-    const firstOnAttempt = store.listArtifacts(taskId).find((a) => a.attemptId === attemptId);
-    if (firstOnAttempt && firstOnAttempt.artifactId !== artifactId) {
-      return conflict(
-        'MERGE_REACCEPTANCE_MISMATCH',
-        `because merge reacceptance attempt ${attemptId} is bound to artifact ${firstOnAttempt.artifactId}`,
-      );
-    }
-  }
-
-  const waiting = store.listWaitGroups({ taskId }).some(group => group.originTurnId === turnId ||
-    (group.status === 'collecting' && group.taskRevision === revision));
-  if (waiting || store.listResumeIntents('queued').some(r => r.taskId === taskId && r.taskRevision === revision) ||
-      store.listUserInputs({ taskId, status: 'pending' }).some(input => input.isBlocking))
-    return conflict('TASK_BLOCKED_ON_DEPENDENCY', 'while task ' + taskId + ' has unresolved dependencies, human inputs or pending resume');
-  if (task.status !== 'awaiting_review')
-    return conflict('TASK_NOT_AWAITING_REVIEW', 'while task ' + taskId + ' is ' + task.status);
-  const candidate = store.listArtifacts(taskId).at(-1);
-  if (!matchesMergeBinding && candidate && candidate.artifactId !== artifactId)
-    return conflict('STALE_ARTIFACT_CANDIDATE', 'superseded by newer artifact ' + candidate.artifactId);
-  return { eligible: true, producingAttempt };
-}
-
 interface DriverOptions {
   host: WaveHost;
   sessions: SessionRegistry;
   agentBindings: ReadonlyMap<string, AgentRuntimeBinding>;
   cancellingWaves: ReadonlySet<string>;
   draining(): boolean;
-  scheduleNextTimeoutSweep(): void;
   notifyWaveWakeups(): void;
   waitForWaveWakeup(maxWaitMs: number, signal?: AbortSignal): Promise<void>;
   getLiveExecutionPromisesForWave(id: string): Promise<void>[];
@@ -286,7 +163,6 @@ export class WaveDriver {
         }
       }
       if (released) continue;
-      const waveTaskIds = new Set(waveTasks.map((t) => t.taskId));
 
       const dispatch = (task: StoredTask, resumeIntentId?: string) => {
         const { taskId, revision } = task;
@@ -326,8 +202,7 @@ export class WaveDriver {
         if (!tasksWithQueuedResume.has(task.taskId) && !dispatch(task)) break;
       }
 
-      // 3. Dispatch pending PM/Chief coordination items (task requests and artifact reviews)
-      const coordJobs = this.collectPendingCoordinationJobs(waveId, waveTasks, waveTaskIds);
+      const coordJobs = this.collectPendingCoordinationJobs(waveId);
       for (const job of coordJobs) {
         if (processedCoordFingerprints.has(job.fingerprint)) continue;
         if (activeCoordAgents.has(job.agentId)) continue;
@@ -356,26 +231,13 @@ export class WaveDriver {
           continue;
         }
 
-        // A reviewer can decide several ready artifacts in one turn. Mark only
-        // the primary item as dispatched so unanswered siblings remain eligible.
-        const related = job.reviewId ? coordJobs.filter(other =>
-          other.agentId === job.agentId && other !== job && other.reviewId &&
-          other.scope === job.scope && !processedCoordFingerprints.has(other.fingerprint)).slice(0, 3) : [];
-        const batch = [job, ...related];
-        const prompt = batch.map(item => item.prompt);
-        if (related.length) prompt.push('以上交付物已就绪。逐项独立评估，在本轮按各自 artifactId 分别调用 review_artifact。');
-        // Count the actual serialized evidence.
-        for (let i = batch.length - 1; i >= 0 && prompt.join('\n\n').length > 8192; i--) {
-          if (batch[i]!.referencePrompt) prompt[i] = batch[i]!.referencePrompt!;
-        }
         processedCoordFingerprints.add(job.fingerprint);
         activeCoordAgents.add(job.agentId);
         dispatchedThisTick++;
         track(
           this.context.host.dispatchCoordinationTurn(job.agentId, {
             waveId,
-            prompt: prompt.join('\n\n'),
-            reviewArtifactIds: job.reviewId ? batch.map(j => j.reviewId!) : undefined,
+            prompt: job.prompt,
             scope: job.scope,
             ...(options.signal ? { signal: options.signal } : {}),
           })
@@ -405,28 +267,11 @@ export class WaveDriver {
         await this.context.waitForWaveWakeup(500, options.signal);
         continue;
       }
-      if (this.context.host.clock !== SystemClock) break;
-      const due = this.getNextWaveDeadlineAt(waveId);
-      if (due === null) break;
-      const waitMs = Math.max(5, Math.min(due - this.context.host.clock.now() + 20, 60_000));
-      this.context.scheduleNextTimeoutSweep();
-      await this.context.waitForWaveWakeup(waitMs, options.signal);
+      break;
     }
 
     if (inFlight.size) await Promise.allSettled(inFlight);
     return waveTracker.evaluateWaveSummary(waveId);
-  }
-
-  private getNextWaveDeadlineAt(waveId: string): number | null {
-    const tasks = this.context.host.store.listTasks({ waveId });
-    const taskMap = new Map(tasks.map((t) => [t.taskId, t]));
-    let earliest: number | null = null;
-    for (const wg of this.context.host.store.listWaitGroups({ status: 'collecting' })) {
-      const task = taskMap.get(wg.taskId);
-      if (!task || task.status === 'paused' || wg.deadlineAt === null) continue;
-      if (earliest === null || wg.deadlineAt < earliest) earliest = wg.deadlineAt;
-    }
-    return earliest;
   }
 
   private checkTaskDispatchReadiness(task: StoredTask, resumeIntentId?: string) {
@@ -435,7 +280,6 @@ export class WaveDriver {
       findResumeTargetsInvalidation(this.context.host.store, {
         ...(ri ? { waitGroupId: ri.waitGroupId } : {}),
         requesterTaskId: task.taskId,
-        requireCompletedArtifact: true,
       })
     ) {
       return { ready: false, temporaryContention: false };
@@ -478,8 +322,7 @@ export class WaveDriver {
     mode: 'initial' | 'resume',
     ctx: DispatchPromptContext,
   ): string {
-    const delivery = deliveryMode(this.context.host.store,task);
-    let prompt = delivery !== 'fixed' ? '[TASK] ' + task.title : `[TASK:${task.taskId} attemptId=${ctx.attemptId} turnId=${ctx.turnId} rev=${ctx.taskRevision} mode=${mode}] ${task.title}`;
+    let prompt = '[TASK] ' + task.title;
     if (task.acceptanceCriteria && task.acceptanceCriteria !== task.title) prompt += ' | criteria: ' + task.acceptanceCriteria;
     const helper = task.helper;
     if (helper?.action === 'review') {
@@ -517,10 +360,6 @@ export class WaveDriver {
         ' 这是主要职责，允许在本仓库内修改必要的关联包、测试和配置。交付时列出跨模块变动、相关负责人和验证结果。';
     }
     prompt += this.context.host.parallel.instructions(task);
-    const prior = this.context.host.store.listArtifacts(task.taskId).at(-1);
-    if (prior?.verdict === 'rejected' && (!feedback || prior.versionRef !== feedback.version || prior.verdictNote !== feedback.note)) {
-      prompt += ' | previousReview=' + JSON.stringify({ version: prior.versionRef, note: prior.verdictNote });
-    }
     if (this.context.host.store.getPrincipal(task.assignee)?.role === 'pm') {
       const workers = this.context.host.store.listPrincipals()
         .filter(p => p.role === 'worker' && p.active && p.projectId === task.projectId && (!p.ownerWaveId || p.ownerWaveId === task.waveId))
@@ -548,70 +387,12 @@ export class WaveDriver {
         prompt += ' | 长报告按需用 agora_context({evidenceRef}) 读取。';
       }
     }
-    if (this.context.host.store.getSetting('root')) {
-      if (delivery === 'fixed')
-        prompt += ' | 用 agora_handoff(action="submit_artifact") 提交固定版本，evidence 写脱敏交付内容和验证结果。';
-    }
     prompt += formatHumanAnswersSuffix(ctx.answeredUserInputs);
     return prompt;
   }
 
-  private collectPendingCoordinationJobs(
-    waveId: string,
-    waveTasks: ReturnType<WorkspaceStateStore['listTasks']>,
-    waveTaskIds: Set<string>,
-  ) {
-    const jobs: Array<{ agentId: string; fingerprint: string; prompt: string; scope: string; reviewId?: string; referencePrompt?: string }> = [];
-
-    // A. Pending artifact reviews in this wave using the SAME unified final-acceptance eligibility predicate!
-    const byId = new Map(waveTasks.map(t => [t.taskId, t]));
-    for (const art of this.context.host.store.listPendingWaveArtifacts(waveId)) {
-      const task = byId.get(art.taskId);
-      if (!task) continue;
-      const eligibility = checkArtifactReviewEligibility(this.context.host.store, art, task);
-      if (!eligibility.eligible) continue;
-      if (getArtifactSelfReviewReason(this.context.host.store, art, task, task.acceptor, eligibility.producingAttempt)) {
-        continue;
-      }
-      const acceptorPrincipal = this.context.host.store.getPrincipal(task.acceptor);
-      if (acceptorPrincipal?.role === 'worker') continue;
-      const reviewScope = acceptorPrincipal?.role === 'chief' ? 'council' : `project:${task.projectId}`;
-      const header = `[COORD:REVIEW_ARTIFACT] artifactId=${art.artifactId} taskId=${task.taskId} versionRef=${art.versionRef} checksPassed=${String(art.checksPassed)} kind=${art.kind}`;
-      jobs.push({
-        agentId: task.acceptor,
-        reviewId: art.artifactId,
-        fingerprint: `review:${art.artifactId}`,
-        scope: reviewScope,
-        prompt: header + ` | criteria: ${task.acceptanceCriteria || task.title} | evidence=${JSON.stringify(art.evidence ?? null)}`,
-        referencePrompt: header + ' | 验收前用 agora_context ' +
-          JSON.stringify({evidenceRef: art.artifactId}) + ' 读取完整要求和证据。',
-      });
-    }
-
-    // B. Unanswered requests go directly to their handler
-    for (const dep of this.context.host.store.listDependencies()) {
-      if (!waveTaskIds.has(dep.requesterTaskId)) continue;
-      if (dep.stage !== 'requested' || dep.targetTaskId) {
-        continue;
-      }
-      const wg = this.context.host.store.getWaitGroup(dep.waitGroupId);
-      if (wg && wg.status !== 'collecting') continue;
-      const reqTask = waveTasks.find((t) => t.taskId === dep.requesterTaskId);
-      const handler = this.context.host.store.getPrincipal(dep.handlerAgentId);
-      const intScope = reqTask
-        ? `project:${reqTask.projectId}`
-        : handler?.projectId
-          ? `project:${handler.projectId}`
-          : 'council';
-      jobs.push({
-        agentId: dep.handlerAgentId,
-        fingerprint: `intdep:${dep.requestId}`,
-        scope: intScope,
-        prompt: `[COORD:INTERNAL_DEP] requestId=${dep.requestId} taskId=${dep.requesterTaskId} summary=${dep.summary ?? ''}`,
-      });
-    }
-
-    // D. Undelivered answered coordination user_inputs for this wave -> wake the asking coordinator!
+  private collectPendingCoordinationJobs(waveId:string) {
+    const jobs = [];
     for (const ui of this.context.host.store.listUndeliveredAnsweredUserInputs({ waveId })) {
       if (!ui.taskId.startsWith('coord:')) continue;
       const agentId = ui.hostSessionId.includes(':') ? ui.hostSessionId.split(':').slice(1).join(':') : '';

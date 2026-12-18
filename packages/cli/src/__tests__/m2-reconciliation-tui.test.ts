@@ -215,6 +215,9 @@ describe('M2 R2 CLI boolean switches, worktree operations/reconcile & inbox reco
     writeFileSync(join(root, 'clash.txt'), 'untracked\n');
     let mergeErr: unknown;
     try {
+      ws.store.setSetting('autoTree:'+task.taskId, {id:wt.worktreeId,
+        branch:execFileSync('git',['symbolic-ref','HEAD'],{cwd:wt.repoRoot,encoding:'utf8'}).trim(),
+        approved:execFileSync('git',['rev-parse','HEAD'],{cwd:wt.worktreePath,encoding:'utf8'}).trim()});
       ws.worktreeManager.mergeWorktree(pm, 'cli-merge-fail', { worktreeId: wt.worktreeId });
     } catch (err) {
       mergeErr = err;
@@ -273,12 +276,12 @@ describe('M2 R2 CLI boolean switches, worktree operations/reconcile & inbox reco
   it('[R3-NEW-P1-3] renders message unknown delivery status with pending-reconciliation semantics and messageId (never 已送达)', () => {
     const unknownOut = commandReceipt(
       ['message', 'p1/pm', 'late-override'],
-      JSON.stringify({ agentId: 'p1/pm', status: 'unknown', messageId: 'msg-unk-42', managerNotified: 'chief' }),
+      JSON.stringify({ agentId: 'p1/pm', status: 'unknown', messageId: 'msg-unk-42' }),
     );
     expect(unknownOut).toContain('p1/pm');
     expect(unknownOut).toMatch(/未知|待核对/);
     expect(unknownOut).toContain('msg-unk-42');
-    expect(unknownOut).toContain('已通知 chief');
+    expect(unknownOut).not.toContain('已通知');
     expect(unknownOut).not.toContain('已送达');
 
     const acceptedOut = commandReceipt(

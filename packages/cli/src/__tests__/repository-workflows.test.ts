@@ -43,9 +43,9 @@ function fixture(workspaceId = 'demo') {
   const handoff = (id: string, args: Record<string, unknown>) =>
     new RoleScopedMcpRouter(org, auth).callTool(auth.issue(org.store.getPrincipal(id)!), 'agora_handoff', args);
   const wave = () => org.store.createWave({ goal: 'two independent changes' });
-  function task(waveId: string, id: string, readOnly = false, delivery?: 'auto') {
+  function task(waveId: string, id: string, readOnly = false) {
     const projectId = id.split('/')[0]!;
-    return org.store.createTask({ projectId, waveId, delivery, assignee: id, title: 'test ' + id, readOnly,
+    return org.store.createTask({ projectId, waveId, assignee: id, title: 'test ' + id, readOnly,
       acceptor: id.endsWith('/pm') ? 'chief' : projectId + '/pm', acceptanceCriteria: 'checked' });
   }
   const opened = (agent: string) => opens.mock.calls.map(c => c[0]).reverse().find(o => o.principal.agentId === agent)!;
@@ -112,8 +112,8 @@ describe('repository-aware workspaces', () => {
       if (ctx.prompt.startsWith('[TASK')) {
         seen.push([a.opened(id).permissionMode, a.org.store.listDirectoryLocks().length]);
         if (seen.length === 1) a.file('packages/cli/shared.txt', 'related change');
-        a.handoff(id, { action: 'submit_artifact', kind: 'report', versionRef: 'one', checksPassed: true });
-      } else a.handoff(id, { action: 'review_artifact', artifactId: /artifactId=(\S+)/.exec(ctx.prompt)![1], verdict: 'accepted' });
+        ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,finalText:'inspected',timestamp:1});
+      }
     });
     for (const readOnly of [false, true, false]) {
       await user.submit('user:test', 'run-' + seen.length, { projectId: 'core', text: 'Inspect', readOnly });
@@ -136,8 +136,8 @@ describe('repository-aware workspaces', () => {
     const { waveId } = a.wave();
     expect(a.org.store.getSetting('local.checks')).toEqual(allowedChecks(a.root));
     if (!registered) a.org.store.setSetting('local.checks', {});
-    a.org.parallel.isolate(a.task(waveId, 'core/pm', false, 'auto'));
-    a.org.parallel.isolate(a.task(waveId, partner, false, 'auto'));
+    a.org.parallel.isolate(a.task(waveId, 'core/pm'));
+    a.org.parallel.isolate(a.task(waveId, partner));
     const roots = new Set<string>();
     const verified = new Set<string>();
     let concurrent = 0;
@@ -162,10 +162,9 @@ describe('repository-aware workspaces', () => {
             writeFileSync(join(cwd, path), id);
             a.org.commitCurrentTask(principal, [path], 'Deliver ' + id);
           }
-          a.handoff(id, { action: 'submit_artifact', kind: 'git_commit', versionRef: git(cwd, 'rev-parse', 'HEAD'),
-            checksPassed: true, evidence: verify ? 'pnpm run test passed' : 'changed files' });
-        } else {
-          a.handoff(id, { action: 'review_artifact', artifactId: /artifactId=(\S+)/.exec(ctx.prompt)![1], verdict: 'accepted' });
+          if (verify) a.handoff(id, {action:'submit_artifact',versionRef:git(cwd,'rev-parse','HEAD'),
+            checksPassed:true,evidence:'pnpm run test passed'});
+          ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,finalText:'changed files',timestamp:1});
         }
       } catch (e) { errors.push(String(e)); throw e; }
     });
@@ -275,29 +274,30 @@ describe('repository-aware workspaces', () => {
     git(dir, 'commit', '-m', 'candidate');
     const version = git(dir, 'rev-parse', 'HEAD');
     const pm = store.getPrincipal(task.assignee)!;
-    const chief = store.getPrincipal('chief')!;
-    const attempt = await a.org.dispatchTaskAttempt(task.taskId, { prompt: 'deliver' });
-    const payload = { taskId: task.taskId, attemptId: attempt.attempt.attemptId, versionRef: version,
-      kind: 'git_commit' as const, checksPassed: true };
-    expect(() => a.org.submitArtifact(pm, 'stale', { ...payload, versionRef: 'old' })).toThrow();
-    const { artifact } = a.org.submitArtifact(pm, 'first', payload);
-    expect(a.org.reviewArtifact(chief, 'accept-branch', { artifactId: artifact.artifactId, verdict: 'accepted' }).taskStatus).toBe('pending');
+    store.setSetting('local.checks', {});
+    a.turns.mockImplementation(async ctx=>{
+      ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,finalText:'candidate',timestamp:1});
+    });
+    const attempt=await a.org.dispatchTaskAttempt(task.taskId,{prompt:'deliver'});
+    expect(() => a.org.submitArtifact(pm,'stale',{taskId:task.taskId,attemptId:attempt.attempt.attemptId,
+      kind:'git_commit',versionRef:version,checksPassed:true})).toThrow();
+    expect(store.getTask(task.taskId)?.status).toBe('pending');
     await a.restart();
     await a.org.parallel.advance(wave);
-    const integrated = git(a.root, 'rev-parse', 'HEAD');
-    expect(integrated).not.toEqual(version);
-    const verify = await a.org.dispatchTaskAttempt(task.taskId, { prompt: 'check' });
-    const check = { ...payload, versionRef: integrated, attemptId: verify.attempt.attemptId };
-    expect(() => a.org.submitArtifact(pm, 'missing', check)).toThrow();
-    const failed = a.org.submitArtifact(pm, 'failed', { ...check, evidence: 'pnpm test failed', checksPassed: false }).artifact;
-    expect(() => a.org.reviewArtifact(chief, 'bad-verdict', { artifactId: failed.artifactId, verdict: 'accepted' })).toThrow();
-    expect(a.org.store.getArtifact(failed.artifactId)?.verdict).toBe('pending');
-    a.org.reviewArtifact(chief, 'reject', { artifactId: failed.artifactId, verdict: 'rejected' });
-    expect(a.org.store.getTask(task.taskId)?.status).toBe('ready');
-    a.org.cancelWave('user:test', 'stop-all', wave.waveId);
-    expect((await a.org.runWave(wave.waveId)).status).toBe('cancelled');
-    expect(git(dir, 'rev-parse', 'HEAD')).toBe(integrated);
-    expect(a.org.store.listDirectoryLocks()).toEqual([]);
+    const integrated = git(a.root,'rev-parse','HEAD');
+    expect(integrated).not.toBe(version);
+    a.turns.mockImplementation(async ctx=>{
+      const proof={action:'submit_artifact',versionRef:integrated,checksPassed:true};
+      expect(()=>a.handoff(pm.agentId,proof)).toThrow();
+      expect(()=>a.handoff(pm.agentId,{...proof,evidence:'wrong',versionRef:version})).toThrow();
+      a.handoff(pm.agentId,{...proof,evidence:'test failed',checksPassed:false});
+      ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,finalText:'failed',timestamp:2});
+    });
+    await a.org.dispatchTaskAttempt(task.taskId,{prompt:'verify'});
+    expect(a.org.store.getTask(task.taskId)?.status).toBe('failed');
+    expect(a.org.waveTracker.evaluateWaveSummary(wave.waveId).status).not.toBe('succeeded');
+    a.org.cancelWave('user:test','stop',wave.waveId);
+    expect(git(dir,'rev-parse','HEAD')).toBe(integrated);
   });
 });
 
@@ -308,25 +308,6 @@ it('retains usage for long-running work without rejecting subsequent turns', asy
   expect(a.org.waveTracker.recordTurnStarted(waveId)).toBe(601);
   await a.restart();
   expect(a.org.store.getWave(waveId)).toMatchObject({ totalTurnsUsed: 601, activeDurationMs: 48 * 3600000 });
-});
-
-it('lets one reviewer review multiple ready artifacts in one call without copying the verdict', async () => {
-  const a = fixture();
-  const { waveId } = a.wave();
-  const tasks = [a.task(waveId, 'core/pm', true), a.task(waveId, 'cli/pm', true)];
-  for (const task of tasks) {
-    const { attempt } = await a.org.dispatchTaskAttempt(task.taskId, { prompt: 'Inspect' });
-    a.org.submitArtifact(a.org.store.getPrincipal(task.assignee)!, task.taskId, { taskId: task.taskId,
-      attemptId: attempt.attemptId, kind: 'report', versionRef: task.taskId, checksPassed: true });
-  }
-  a.turns.mockClear();
-  a.turns.mockImplementation(async ({ prompt }) => {
-    const ids = [...prompt.matchAll(/artifactId=(\S+)/g)];
-    for (const [, artifactId] of ids) a.handoff('chief', { action: 'review_artifact', artifactId, verdict: 'accepted' });
-  });
-  expect((await a.org.runWave(waveId)).status).toBe('succeeded');
-  expect(a.turns).toHaveBeenCalledTimes(1);
-  expect(a.org.store.listArtifacts().map(a => a.verdict)).toEqual(['accepted', 'accepted']);
 });
 
 it.each(['repair', 'cancel', 'branch'] as const)('protects the shared integration result on %s', async scenario => {
@@ -344,7 +325,7 @@ it.each(['repair', 'cancel', 'branch'] as const)('protects the shared integratio
   git(a.root, 'add', 'tests/check.mjs');
   git(a.root, 'commit', '-m', 'check merged checkout');
   a.org.store.setSetting('local.checks', allowedChecks(a.root));
-  for (const id of ['core/pm','cli/a']) a.org.parallel.isolate(a.task(waveId, id, false, 'auto'));
+  for (const id of ['core/pm','cli/a']) a.org.parallel.isolate(a.task(waveId, id));
   const prompts: string[] = [];
   a.turns.mockImplementation(async c => {
     const id = c.hostSessionId.split(':')[1]!;
@@ -385,7 +366,7 @@ it.each(['repair', 'cancel', 'branch'] as const)('protects the shared integratio
 it('uses the shared checkout and serializes overlapping writers by default', async () => {
   const a = fixture();
   const {waveId} = a.wave();
-  for (const who of ['core/pm','cli/a']) a.task(waveId,who,false,'auto');
+  for (const who of ['core/pm','cli/a']) a.task(waveId,who);
   let active = 0, peak = 0;
   const dirs: string[] = [];
   a.turns.mockImplementation(async c => {

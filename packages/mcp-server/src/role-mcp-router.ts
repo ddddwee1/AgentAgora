@@ -1,11 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { AgentPrincipal } from '@agora/protocol';
-import { DependencyRequestSchema, formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
+import { formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, catalogChoice, hasLibrary, readLibrary, acceptedDependencyResults, taskChecks, deliveryMode, collaborate, teamInstructions, PolicyForbiddenError, writeBoardItem, messageText, sharedBoard, RevisionConflictError,
+  type AgoraOrchestrator, catalogChoice, hasLibrary, readLibrary, acceptedDependencyResults, taskChecks, collaborate, teamInstructions, PolicyForbiddenError, writeBoardItem, messageText, sharedBoard, RevisionConflictError,
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
-
 import { sessionCatalog, type McpToolDescriptor } from './catalog.js';
 export type { McpToolDescriptor } from './catalog.js';
 
@@ -28,7 +27,6 @@ export class RoleScopedMcpRouter {
   private menu(principal: AgentPrincipal) {
     const org = this.orchestrator, {store} = org;
     const {role,agentId,projectId} = principal;
-    if (org.isReviewing(agentId)) return sessionCatalog(role, 'review');
     const active = org.getActiveExecutionContextForAgent(agentId);
     const task = active && store.getTask(active.taskId);
     const frozen = !!projectId && store.getSetting<string[]>('org.frozen')?.includes(projectId);
@@ -36,16 +34,15 @@ export class RoleScopedMcpRouter {
       if (this.idleConsultations(principal)) return sessionCatalog(role,'consult');
       return sessionCatalog(role,role === 'worker' ? 'idle' : 'normal',{
         configure:role==='pm' || (role==='chief' && org.userConversationActive), frozen,
-        requests:role==='pm' && org.answeringRequest(agentId),
       });
     }
-    const fixed = deliveryMode(store,task) === 'fixed' || !!org.parallel.state(task.taskId)?.verify;
-    if (store.getSetting('consult:' + task.taskId)) return sessionCatalog(role,'consult',{fixed});
+    const verify = !!org.parallel.state(task.taskId)?.verify;
+    if (store.getSetting('consult:' + task.taskId)) return sessionCatalog(role,'consult',{verify});
     const readOnly = org.isReadOnlyTask(task);
     return sessionCatalog(role,readOnly ? 'readonly' : 'task',{
       library:role!=='chief' && hasLibrary(org.parallel.state(task.taskId) ? task.targetDir ?? undefined : store.getProject(task.projectId)?.rootDir),
-      fixed, frozen, checks:taskChecks(store,task,readOnly),
-      commit:!readOnly && (fixed || !!store.getSetting('narrowScope:'+task.taskId) || !!org.parallel.state(task.taskId)),
+      verify, frozen, checks:taskChecks(store,task,readOnly),
+      commit:!readOnly && (verify || !!store.getSetting('narrowScope:'+task.taskId) || !!org.parallel.state(task.taskId)),
     });
   }
 
@@ -76,41 +73,20 @@ export class RoleScopedMcpRouter {
 
   callTool(token: string, toolName: string, args: Record<string, unknown> = {}, signal?: AbortSignal): unknown {
     const principal = this.authenticate(token);
-    const review = this.orchestrator.activeReview(principal.agentId);
-    if (review) {
-      if (toolName === 'agora_context' && Object.keys(args).length === 1 && typeof args.evidenceRef === 'string')
-        return this.orchestrator.reviewEvidence(principal, args.evidenceRef);
-      if (toolName !== 'agora_handoff' || args.action !== 'review_artifact' ||
-          typeof args.artifactId !== 'string' || !review.artifactIds.includes(args.artifactId))
-        throw new PolicyForbiddenError('独立验收轮只能查看或裁决本轮指定的交付物');
-    }
     const actorKey = formatAgentActorKey(principal.agentId);
     const commandId = typeof args.commandId === 'string' && args.commandId ? args.commandId : `cmd-${randomUUID().slice(0, 8)}`;
 
     const org = this.orchestrator;
-    const { store, policyGate, waitGroupEngine, topologyManager } = org;
+    const { store, policyGate, topologyManager } = org;
     const text = (key: string) => typeof args[key] === 'string' ? args[key] : undefined;
-    const optional = (...keys: string[]) => Object.fromEntries(keys.filter(k => text(k) !== undefined).map(k => [k, text(k)]));
+
     const action = String(args.action ?? (toolName === 'agora_board' ? 'read' : ''));
     const frozen = store.getSetting<string[]>('org.frozen');
     const execution = org.getActiveExecutionContextForAgent(principal.agentId);
     const activeConsultTaskId = execution && store.getSetting('consult:' + execution.taskId) ? execution.taskId : null;
-    const idleConsultTasks = !execution && !review && this.idleConsultations(principal);
-    if (activeConsultTaskId) {
-      const allowedSubmit = toolName === 'agora_handoff' && action === 'submit_artifact';
-      if (!allowedSubmit && toolName !== 'agora_context') {
-        throw new PolicyForbiddenError('直接审阅只可读取指定材料并向 Chief 提交报告');
-      }
-      if (allowedSubmit) {
-        const reqTaskId = text('taskId');
-        const reqAttemptId = text('attemptId');
-        if ((reqTaskId && reqTaskId !== activeConsultTaskId) || (reqAttemptId && reqAttemptId !== execution!.attemptId)) {
-          throw new PolicyForbiddenError('直接审阅只可向当前审阅任务提交报告');
-        }
-      }
-    } else if (idleConsultTasks && toolName !== 'agora_context') {
-      throw new PolicyForbiddenError('直接审阅只可读取指定材料并向 Chief 提交报告');
-    }
+    const idleConsultTasks = !execution && this.idleConsultations(principal);
+    if ((activeConsultTaskId || idleConsultTasks) && toolName !== 'agora_context')
+      throw new PolicyForbiddenError('直接审阅只可读取指定材料并向 Chief 回复');
     if (principal.projectId && frozen?.includes(principal.projectId) &&
         !['agora_context','agora_library'].includes(toolName) &&
         !(toolName === 'agora_board' && action === 'read'))
@@ -152,8 +128,8 @@ export class RoleScopedMcpRouter {
           return result;
         }
         const chief = principal.role === 'chief';
-        const mapTask = ({ taskId, waveId, projectId, status, revision, title, assignee, acceptor }: ReturnType<typeof store.listTasks>[number]) => ({
-          taskId, waveId, projectId, ...(chief ? {} : { title, assignee, acceptor }), status, revision,
+        const mapTask = ({ taskId, waveId, projectId, status, revision, title, assignee }: ReturnType<typeof store.listTasks>[number]) => ({
+          taskId, waveId, projectId, ...(chief ? {} : { title, assignee }), status, revision,
         });
         let tasks;
         if (activeConsultTaskId) {
@@ -226,98 +202,16 @@ export class RoleScopedMcpRouter {
 
       case 'agora_check': return org.verifyCurrentTask(principal, String(args.name), args.fresh === true);
       case 'agora_handoff': {
-        if (action === 'submit_artifact') {
-          const activeCtx = org.getActiveExecutionContextForAgent(principal.agentId);
-          const taskId = text('taskId') || activeCtx?.taskId || '';
-          const attemptId = text('attemptId') || activeCtx?.attemptId || '';
-          const submitted = org.submitArtifact(principal, commandId, {
-            taskId,
-            attemptId,
-            kind: (args.kind as 'git_commit' | 'diff' | 'file_snapshot' | 'report') ?? 'report',
-            versionRef: String(args.versionRef ?? ''),
-            evidence: text('evidence'),
-            checksPassed: typeof args.checksPassed === 'boolean' ? args.checksPassed : null,
-          });
-          const { evidence, ...artifact } = submitted.artifact;
-          return { replayed: submitted.replayed, artifact, evidenceChars: evidence?.length ?? 0 };
-        }
-
-        if (action === 'review_artifact') {
-          if (args.verdict !== 'accepted' && args.verdict !== 'rejected') {
-            throw new PolicyForbiddenError('验收需要明确指定 accepted 或 rejected');
-          }
-          if (principal.role === 'worker') {
-            throw new PolicyForbiddenError('Worker 可直接回复评审意见');
-          }
-          const reviewed = org.reviewArtifact(principal, commandId, {
-            artifactId: String(args.artifactId),
-            verdict: args.verdict === 'accepted' ? 'accepted' : 'rejected',
-            ...optional('note'),
-          });
-          const { evidence: _evidence, verdictNote: _note, ...artifact } = reviewed.artifact;
-          return { ...reviewed, artifact };
-        }
-
-        if (action === 'request') {
-          const parent = execution && store.getTask(execution.taskId);
-          if (!execution || !parent || deliveryMode(store,parent)!=='fixed')
-            throw new PolicyForbiddenError('只为固定版本交付登记正式依赖，普通问答请直接协作');
-          const request = DependencyRequestSchema.parse(args);
-          const {items, deadlineMs, partialPolicy} = request;
-          const quorum = request.quorum ?? {mode:'all', threshold:items.length};
-          if (quorum.threshold > items.length || (quorum.mode === 'all' && quorum.threshold !== items.length))
-            throw new Error('等待数量须与目标数量相符');
-          const seen = new Set<string>();
-          for (const item of items) {
-            const key = item.targetTaskId ? 'task:' + item.targetTaskId : item.handlerAgentId;
-            if (seen.has(key)) throw new Error('请勿重复登记同一依赖');
-            seen.add(key);
-            if (!item.targetTaskId) continue;
-            const target = store.getTask(item.targetTaskId);
-            if (!target || target.waveId !== execution.waveId || target.taskId === execution.taskId ||
-                target.assignee !== item.handlerAgentId) throw new PolicyForbiddenError('依赖必须指向本轮其他任务的执行人');
-          }
-          return store.transaction(() => {
-            const result = waitGroupEngine.requestInternalDependencies(principal, commandId, {
-              taskId:execution.taskId, originTurnId:execution.turnId, items, quorum, deadlineMs, partialPolicy,
-            });
-            if (!result.replayed) for (const {targetTaskId} of items) {
-              if (targetTaskId && store.getTask(targetTaskId)?.status === 'succeeded')
-                waitGroupEngine.onTargetTaskSucceeded(targetTaskId);
-            }
-            return result;
-          });
-        }
-
-        if (principal.role!=='pm' || !org.answeringRequest(principal.agentId))
-          throw new PolicyForbiddenError('仅本轮收到请求的负责人可以操作');
-        const waveId=org.memberWave(principal.agentId);
-        const current = (id:string) => {
-          const dep=store.getDependency(id);
-          return waveId && dep && !dep.targetTaskId &&
-            store.getTask(dep.requesterTaskId)?.waveId===waveId ? dep : undefined;
-        };
-        const assigned = (id:string) => {
-          const dep=current(id);
-          if (dep?.handlerAgentId!==principal.agentId) throw new PolicyForbiddenError('只能处理本轮指派给自己的正式请求');
-          return dep;
-        };
-        if (action === 'list') {
-          const internal=store.listDependencies().filter(d=>d.handlerAgentId===principal.agentId && current(d.requestId));
-          return {internal};
-        }
-        if (action === 'resolve_internal') {
-          const requestId = String(args.requestId);
-          if (typeof args.stage !== 'string' || !['adopted','rejected','cancelled','timed_out'].includes(args.stage))
-            throw new Error('请指定有效的依赖处理结果');
-          assigned(requestId);
-          return waitGroupEngine.resolveInternalDependency(actorKey, commandId, {
-            requestId,
-            stage: args.stage as 'adopted' | 'rejected' | 'cancelled' | 'timed_out',
-          });
-        }
-
-        throw new PolicyForbiddenError(`Unsupported handoff action "${action}"`);
+        if (action !== 'submit_artifact' || !execution || !org.parallel.state(execution.taskId)?.verify ||
+            (args.taskId !== undefined && args.taskId !== execution.taskId) ||
+            (args.attemptId !== undefined && args.attemptId !== execution.attemptId))
+          throw new PolicyForbiddenError('仅允许在当前副本的合并验证轮提交检查结果');
+        const {replayed,artifact} = org.submitArtifact(principal, commandId, {
+          taskId:execution.taskId,attemptId:execution.attemptId,kind:'git_commit',
+          versionRef:String(args.versionRef ?? ''),evidence:text('evidence'),
+          checksPassed:typeof args.checksPassed==='boolean' ? args.checksPassed : null,
+        });
+        return {replayed,artifactId:artifact.artifactId};
       }
 
       case 'agora_commit': {

@@ -2,9 +2,9 @@ import type { MemberModel, TaskStatus } from '@agora/protocol';
 
 export const taskLabels: Record<TaskStatus, string> = {
   pending: '排队中', ready: '待执行', running: '执行中', waiting_dependency: '等依赖',
-  awaiting_human: '等答复', awaiting_review: '待验收', paused: '已暂停', needs_reconciliation: '待核对',
+  awaiting_human: '等答复', awaiting_review: '待补交付', paused: '已暂停', needs_reconciliation: '待核对',
   succeeded: '已完成', failed: '失败', timed_out: '已超时',
-  cancelled: '已取消', superseded_by_quorum: '已收束',
+  cancelled: '已取消',
 };
 
 type Delivery = { taskId?: string; parentTaskId?: string; optional?: boolean; startupError?: string; turnError?: string; verdict?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
@@ -94,7 +94,6 @@ export function commandReceipt(args: string[], output: string, focused?: string)
       return [
         result.agentId + ' · 投递状态未知（待核对）',
         result.messageId && 'messageId=' + result.messageId,
-        result.managerNotified && '已通知 ' + result.managerNotified,
       ].filter(Boolean).join(' · ');
     }
     const when =
@@ -105,7 +104,7 @@ export function commandReceipt(args: string[], output: string, focused?: string)
           : result.status === 'accepted' || result.status === 'delivered' || result.status === 'confirmed'
             ? '已送达'
             : '状态 ' + String(result.status ?? '未知');
-    return [result.agentId + ' · ' + when, result.managerNotified && '已通知 ' + result.managerNotified].filter(Boolean).join(' · ');
+    return result.agentId + ' · ' + when;
   }
   if (args[0] === 'changes' && result.projectId) {
     return [result.projectId + ' · ' + (result.branch || '未绑定分支'), result.status || '工作区干净', result.diff]

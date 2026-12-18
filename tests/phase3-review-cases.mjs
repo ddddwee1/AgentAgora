@@ -1,3 +1,4 @@
+import { complete, invite, reply } from './fixtures/turns.mjs';
 // pnpm build && node --test --test-reporter=spec --test-timeout=15000 tests/phase3-review-cases.mjs
 // 离线复验。只使用独立临时工作区、脚本适配器、Unix Socket 和本地 Ink。
 import { test } from 'node:test';
@@ -75,12 +76,7 @@ async function until(predicate, timeoutMs = 1500) {
   return predicate();
 }
 
-function waitForReply(a, ctx) {
-  a.orch.waitGroupEngine.requestInternalDependencies(a.w, 'need-api', {
-    taskId: 't', originTurnId: ctx.turnId, quorum: { mode: 'all', threshold: 1 },
-    items: [{ handlerAgentId: 'p/pm', summary: 'Need reply' }],
-  });
-}
+function waitForReply(a,ctx) { invite(a.orch,'t',ctx.turnId,['p/pm']); }
 
 for (const reboot of [false, true]) {
   test((reboot ? 'R1' : 'C1') + ' · 等待答复后' + (reboot ? '同版重启' : '保持在线') + '，收到答复恰好唤醒一次并验收', async t => {
@@ -90,13 +86,7 @@ for (const reboot of [false, true]) {
       if (ctx.hostSessionId === 'a:p/w') {
         if (ctx.prompt === 'first') return waitForReply(a, ctx);
         prompts.push(ctx.prompt);
-        const { taskId, attemptId } = a.orch.getActiveExecutionContextForAgent('p/w');
-        a.orch.submitArtifact(a.store.getPrincipal('p/w'), 'submit', {
-          taskId, attemptId, kind: 'report', versionRef: 'done-v2', checksPassed: true,
-        });
-      } else if (ctx.hostSessionId === 'a:p/pm' && ctx.prompt.includes('REVIEW_ARTIFACT')) {
-        const artifactId = /artifactId=(\S+)/.exec(ctx.prompt)[1];
-        a.orch.reviewArtifact(a.store.getPrincipal('p/pm'), 'review', { artifactId, verdict: 'accepted' });
+        complete(ctx);
       }
     };
     const clock = new ManualClock();
@@ -116,13 +106,13 @@ for (const reboot of [false, true]) {
     const pm = a.store.getPrincipal('p/pm');
     assert.ok(pm.active && a.store.getPrincipal('p/w').active);
     assert.equal(a.store.listResumeIntents('queued').length, 0);
-    a.orch.waitGroupEngine.resolveInternalDependency('agent:p/pm', 'done', { requestId: internalRequestId, stage: 'adopted' });
+    reply(a.orch,a.store.getDependency(internalRequestId).targetTaskId);
     assert.equal(a.store.listResumeIntents('queued').length, 1);
     const client = new AgoraDaemonClient(s.socketPath);
     let result;
     try { result = await client.runWave('wave', 'a'); } finally { client.close(); }
     const actual = {
-      status: result.status, workerStarts: prompts.length, resumed: prompts[0]?.includes('mode=resume') ?? false,
+      status: result.status, workerStarts: prompts.length, resumed: prompts[0]?.includes('acceptedResults=') ?? false,
       queued: a.store.listResumeIntents('queued').length,
     };
     assert.deepEqual(actual, { status: 'succeeded', workerStarts: 1, resumed: true, queued: 0 });
@@ -214,9 +204,7 @@ test('R3c · 同一任务等待答复后续跑，可原生恢复的适配器延�
   await a.orch.dispatchTaskAttempt('t', { prompt: 'first' });
   a.clock.advance(301_000);
   assert.deepEqual(await a.orch.hibernateIdleWorkers(), ['a:p/w']);
-  a.orch.waitGroupEngine.resolveInternalDependency('agent:p/pm', 'adopt', {
-    requestId: a.store.listDependencies()[0].requestId, stage: 'adopted',
-  });
+  reply(a.orch,a.store.listDependencies()[0].targetTaskId);
   const resumeIntentId = a.store.listResumeIntents('queued')[0].intentId;
   await a.orch.dispatchTaskAttempt('t', { resumeIntentId, prompt: 'continue' });
   assert.equal(ids.length, 2);

@@ -68,11 +68,10 @@ export function decode<K extends keyof Rows>(table: K, row: Record<string, unkno
   if (table === 'projects' && fields.pmAgentId === '') fields.pmAgentId = null;
   if (table === 'wait_groups') {
     const { quorumMode: mode, quorumThreshold, ...rest } = fields;
-    return { ...rest, quorum: { mode, threshold: mode === 'any' ? 1 : quorumThreshold } } as Rows[K];
+    return { ...rest, quorum: { mode, threshold: quorumThreshold } } as Rows[K];
   }
   if (table === 'tasks') {
     if (!fields.readOnly) delete fields.readOnly;
-    if (!fields.delivery) delete fields.delivery;
     if (!fields.helper) delete fields.helper;
   }
   if (table === 'artifacts' && !fields.evidence) delete fields.evidence;

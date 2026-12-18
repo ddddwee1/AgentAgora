@@ -1,3 +1,4 @@
+import { complete, invite } from './fixtures/turns.mjs';
 // 从仓库根目录运行 pnpm build，再运行 node --test --test-reporter=spec --test-timeout=15000 tests/phase2-third-review-cases.mjs
 // 仅使用临时 SQLite、临时 Unix socket 与脚本适配器。所有资源均由本文件创建。
 import { test } from 'node:test';
@@ -124,16 +125,6 @@ function roleTools(a) {
   return (agent, name, args) => router.callTool(auth.issue(roles[agent]), name, args);
 }
 
-function submit(call, version = 'v1', agent = 'w') {
-  return call(agent, 'agora_handoff', {
-    action: 'submit_artifact', kind: 'report', versionRef: version, checksPassed: true,
-  }).artifact;
-}
-
-function accept(call, artifactId) {
-  return call('pm', 'agora_handoff', { action: 'review_artifact', artifactId, verdict: 'accepted' });
-}
-
 function childExit(env, mode, status) {
   const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), mode, env.dir],
     { encoding: 'utf8', timeout: 5000 });
@@ -204,36 +195,6 @@ test('49 异步停机完成后，同一命令号应重放最终回执', async t 
   assert.equal(again.result.intent.stopEvidence, first.result.intent.stopEvidence);
 });
 
-test('50 retry-clean 提升任务版本后，旧版未裁决交付物不得完成新版', async t => {
-  const env = sandbox(t);
-  let old;
-  const a = env.app({
-    onTurn: async ctx => {
-      old = submit(call);
-      emitUnknown(ctx);
-    },
-  });
-  const call = roleTools(a);
-  a.task();
-  const socket = await env.serve(a.orch);
-  const run1 = await cli(socket, 'auto', '--wave', 'wave');
-  assert.equal(run1.code, 2);
-  const [intent] = a.store.listExecutionIntents();
-  for (const action of ['request-stop', 'retry-clean']) {
-    assert.equal((await cli(socket, 'reconcile', intent.intentId, '--action', action)).code, 0);
-  }
-  const task = a.store.getTask('t');
-  assert.deepEqual([task.status, task.revision], ['ready', 2]);
-  try { accept(call, old.artifactId); }
-  catch (err) { assert.equal(err.statusCode, 409); }
-  const after = await cli(socket, 'status', '--wave', 'wave');
-  const attempts = a.store.listAttempts('t').map(attempt => attempt.taskRevision);
-  // 只有在已误报成功时才再次验证 run 的进程退出码，避免在已修复的实现上启动有效返工。
-  const run2 = after.result.status === 'succeeded' ? await cli(socket, 'auto', '--wave', 'wave') : null;
-  assert.ok(a.store.getTask('t').status === 'ready' && after.result.status !== 'succeeded',
-    JSON.stringify({ attempts, revision: task.revision, wave: after.result.status, exit: run2?.code }));
-});
-
 const region = 'CENTRAL-713';
 if (['--answer-saved', '--exit-before-launch'].includes(process.argv[2])) {
   const dir = process.argv[3];
@@ -263,8 +224,8 @@ for (const [id, beforeLaunch] of [['51', false], ['52', true]]) {
         if (ctx.hostSessionId === 'ws:w') {
           prompts.push(ctx.prompt);
           if (!ctx.prompt.includes(region)) throw new Error('missing reply');
-          submit(call, 'chosen-' + region);
-        } else accept(call, /artifactId=(\S+)/.exec(ctx.prompt)[1]);
+          complete(ctx, 'chosen-' + region);
+        }
       },
     });
     const call = roleTools(a);
@@ -297,12 +258,7 @@ test('53 已在原轮交付的人工回答不会在后续返工中再次注入',
           question.resolve();
           await delivered.promise;
         }
-        submit(call, 'v' + seen.length);
-      } else {
-        call('pm', 'agora_handoff', {
-          action: 'review_artifact', artifactId: /artifactId=(\S+)/.exec(ctx.prompt)[1],
-          verdict: seen.length === 1 ? 'rejected' : 'accepted',
-        });
+        complete(ctx, 'v' + seen.length);
       }
     },
   });
@@ -322,7 +278,9 @@ test('53 已在原轮交付的人工回答不会在后续返工中再次注入',
   assert.equal(ack.action, 'delivered_in_turn');
   assert.equal((await run).code, 0);
   assert.deepEqual(received, { q1: [region] });
-  assert.equal(seen.length, 2);
+  a.store.updateTask('t',{status:'ready',bumpRevision:true});
+  await a.orch.dispatchTaskAttempt('t',{prompt:'follow up'});
+  assert.equal(seen.length,2);
   assert.ok(!seen[1].includes(region), JSON.stringify({ received, rework: seen[1] }));
 });
 
@@ -367,8 +325,7 @@ for (const [id, initial] of [['57', 0], ['58', 600]]) {
     const env = sandbox(t);
     const a = env.app({
       onTurn: async ctx => {
-        if (ctx.hostSessionId === 'ws:w') submit(call);
-        else accept(call, /artifactId=(\S+)/.exec(ctx.prompt)[1]);
+        if (ctx.hostSessionId === 'ws:w') complete(ctx);
       },
     });
     const call = roleTools(a);
@@ -381,7 +338,7 @@ for (const [id, initial] of [['57', 0], ['58', 600]]) {
       results.push([r.result.status, r.result.reason, r.result.totalTurnsUsed, a.store.getTask('t').status]);
     }
     assert.equal(a.store.listArtifacts().length, 1);
-    assert.ok(results.every(([state,,turns]) => state === 'succeeded' && turns === initial + 2));
+    assert.ok(results.every(([state,,turns]) => state === 'succeeded' && turns === initial + 1));
     assert.ok(results.every(([state]) => state !== 'running'), JSON.stringify(results));
   });
 }
@@ -396,8 +353,7 @@ test('59 另一 Wave 临时占满 Worker 池，释放后原请求应可自动继
       if (ctx.hostSessionId === 'ws:w') {
         started.resolve();
         await finish.promise;
-      } else if (ctx.hostSessionId === 'ws:w2') submit(call, 'v1', 'w2');
-      else accept(call, /artifactId=(\S+)/.exec(ctx.prompt)[1]);
+      } else if (ctx.hostSessionId === 'ws:w2') complete(ctx, 'v1');
     },
   });
   const call = roleTools(a);
@@ -485,7 +441,7 @@ test('64 Wave 在等待驻留名额时取消，名额释放后不得再启动 PM
     runtime: { maxResidentProcesses: 1 },
     onTurn: async ctx => {
       if (ctx.hostSessionId === 'ws:pm') pmStarts++;
-      else call('w', 'agora_handoff', { action: 'request', items: [{handlerAgentId: 'pm', summary: 'review'}] });
+      else invite(a.orch,'t',ctx.turnId);
     },
   });
   const call = roleTools(a);

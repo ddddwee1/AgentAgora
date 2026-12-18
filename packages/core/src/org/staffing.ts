@@ -55,11 +55,10 @@ export function consult(org: AgoraOrchestrator, chief: AgentPrincipal, args: {
   const pm = org.policyGate.projectCoordinator(id);
   if (!agentId.startsWith(id + '/') || store.getProject(id)?.status !== 'active')
     conflict('PROJECT_INACTIVE','请选择活跃项目内的审阅者');
-  org.ensureRequestedWorkers(waveId, pm, [agentId], model ? {[agentId]:model} : {}, id);
+  if (agentId !== pm.agentId) org.ensureRequestedWorkers(waveId, pm, [agentId], model ? {[agentId]:model} : {}, id);
   const reviewer = requireModel(org, store.getPrincipal(agentId)!, model);
   const task = store.createTask({ waveId, projectId: id, assignee: agentId, acceptor: chief.agentId,
-    title: args.text, acceptanceCriteria: args.text, readOnly: true, required:args.required,
-    delivery: 'auto' });
+    title: args.text, acceptanceCriteria: args.text, readOnly: true, required:args.required });
   // Copy just the explicitly selected revision. The reviewer cannot enumerate the council.
   const item = args.itemId ? required(store.getBoardItem('council', String(args.itemId)), 'Board item', String(args.itemId)) : null;
   store.setSetting('consult:' + task.taskId, { reviewer, summarize:args.summarize, item: item && {
@@ -97,7 +96,7 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
             args.members || args.team || args.scopeDir || args.targetDir || args.worktree || args.readOnly || args.model)
           deny('请指定有写权限的项目成员');
         const task=store.createTask({waveId,projectId:target.projectId,assignee:actor.agentId,
-          title:wave.goal,acceptanceCriteria:text,acceptor:target.pmAgentId??actor.agentId,targetDir:root,delivery:'auto'});
+          title:wave.goal,acceptanceCriteria:text,acceptor:target.pmAgentId??actor.agentId,targetDir:root});
         store.setSetting('chiefTask:'+task.taskId,true);
         return {taskIds:[task.taskId],members:[requireModel(org,actor)]};
       }
@@ -109,10 +108,14 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
       if (action!=='delegate') {
         if (args.targetDir || args.scopeDir || args.worktree || args.readOnly===false || args.fix || args.team)
           deny('直接咨询只能只读');
-        if (selected.some(m=>m.projectId!==selected[0]!.projectId))
-          deny('一次直接审阅请选同一项目，跨项目可在任务中直接询问');
+        for (const m of selected) {
+          const source = selected[0]!.projectId;
+          if (!policyGate.sharesCheckout(source,m.projectId) &&
+              (args.itemId !== undefined || !store.getPrincipal(m.id)?.active))
+            deny('跨仓请只邀请已有成员，并明确提供获准分享的材料');
+        }
         const reviews = selected.map(m=>consult(org,actor,{waveId,projectId:m.projectId,agentId:m.id,model:m.model,
-          text:m.text ?? text,itemId:args.itemId===undefined?undefined:validName(String(args.itemId),'item'),summarize:action==='review',required:args.required!==false}));
+          text:m.text ?? text,itemId:args.itemId===undefined?undefined:validName(String(args.itemId),'item'),summarize:action==='review',required:args.required===true}));
         return {taskIds:reviews.map(r=>r.task.taskId),members:reviews.map(r=>r.reviewer)};
       }
       if (selected.length > 1 && args.team)
@@ -136,15 +139,11 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         const targetDir = args.scopeDir ? narrowScope(target.fileScope.writableRoots,String(args.scopeDir)) :
           typeof args.targetDir==='string' ? args.targetDir : null;
         if (targetDir && !args.scopeDir && !target.fileScope.writableRoots.includes(targetDir)) deny('目标目录不属于执行人');
-        if (args.acceptor !== undefined && args.acceptor !== actor.agentId)
-          deny('协作默认自动交付，不能另行指定验收人');
-        const acceptor = target.role==='pm' ? policyGate.validatePmTask(target,{
-          projectId,targetDir,acceptor:actor.role==='chief'?actor.agentId:undefined,
-        }) : actor.agentId;
-        if (acceptor===assignee || args.acceptor===assignee) deny('执行人不能自行验收');
+        if (args.acceptor !== undefined) deny('普通交付无需指定验收人，请直接邀请评审者');
+        if (target.role==='pm') policyGate.validatePmTask(target,{projectId,targetDir});
         const criteria=String(args.acceptanceCriteria??goal);
-        const task=store.createTask({waveId,projectId,title:goal,assignee,acceptor,acceptanceCriteria:criteria,
-          readOnly,delivery:'auto',required:args.required!==false,targetDir});
+        const task=store.createTask({waveId,projectId,title:goal,assignee,acceptor:actor.agentId,acceptanceCriteria:criteria,
+          readOnly,required:args.required!==false,targetDir});
         if (args.scopeDir) store.setSetting('narrowScope:'+task.taskId,targetDir);
         return {task,member:requireModel(org,target,model)};
       });

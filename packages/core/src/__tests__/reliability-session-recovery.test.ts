@@ -189,21 +189,17 @@ describe('session recovery', () => {
 
         // Register dependency parent -> child, mark origin turn ended, complete & accept child -> creates queued ResumeIntent!
         env.orch.store.updateTask(parentTask.taskId, { status: 'waiting_dependency' });
-        env.orch.waitGroupEngine.requestInternalDependencies(env.w1, 'wg-p14-res', {
-          taskId: parentTask.taskId,
-          originTurnId: 'turn-parent-orig',
-          quorum: { mode: 'all', threshold: 1 },
-          items: [{ handlerAgentId: 'p1/pm', targetTaskId: childTask.taskId, summary: 'child result' }],
-        });
+        env.orch.waitGroupEngine.join(parentTask,'turn-parent-orig',[env.orch.store.updateTask(childTask.taskId,{helper:{parent:parentTask.taskId,action:'ask'}})]);
         env.orch.waitGroupEngine.markOriginTurnEnded('turn-parent-orig');
         const childAtt = env.orch.store.createAttempt({
           taskId: childTask.taskId, taskRevision: childTask.revision, executorAgentId: 'p1/pm', turnId: 'turn-child-1',
         });
         env.orch.store.updateAttemptStatus(childAtt.attemptId, 'succeeded');
-        const childArt = env.orch.submitArtifact(env.p1Pm, 'sub-p14-child', {
-          taskId: childTask.taskId, attemptId: childAtt.attemptId, kind: 'report', versionRef: 'child-v1', evidence: 'CHILD_ACCEPTED_EVIDENCE', checksPassed: true,
-        }).artifact;
-        env.orch.reviewArtifact(env.chief, 'rev-p14-child', { artifactId: childArt.artifactId, verdict: 'accepted' });
+        const childArt=env.orch.store.createArtifact({taskId:childTask.taskId,attemptId:childAtt.attemptId,
+          kind:'report',versionRef:'child-v1',evidence:'CHILD_ACCEPTED_EVIDENCE',checksPassed:true});
+        env.orch.store.markArtifactDelivered(childArt.artifactId);
+        env.orch.store.updateTask(childTask.taskId,{status:'succeeded'});
+        env.orch.waitGroupEngine.onTargetTaskSucceeded(childTask.taskId);
 
         const ri = env.orch.store.listResumeIntents('queued').find((r) => r.taskId === parentTask.taskId)!;
         expect(ri).toBeTruthy();
@@ -228,22 +224,12 @@ describe('session recovery', () => {
         // Retry via production runWave (which claims the SAME resumeIntentId and builds resume prompt with acceptedResults!)
         let resumedPrompt = '';
         env.setTurnHandler(async (ctx) => {
-          if (ctx.prompt.includes('[TASK:t-p14-parent')) {
-            resumedPrompt = ctx.prompt;
-            const attId = /attemptId=([^\s\]]+)/.exec(ctx.prompt)![1]!;
-            env.orch.submitArtifact(env.w1, 'sub-p14-parent-ok', {
-              taskId: parentTask.taskId, attemptId: attId, kind: 'report', versionRef: 'parent-v1', checksPassed: true,
-            });
-          } else if (ctx.prompt.startsWith('[COORD:REVIEW_ARTIFACT]')) {
-            const artId = /artifactId=([^\s]+)/.exec(ctx.prompt)![1]!;
-            env.orch.reviewArtifact(env.p1Pm, 'rev-p14-parent-ok', { artifactId: artId, verdict: 'accepted' });
-          }
-          ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ok', timestamp: 2 });
+          resumedPrompt=ctx.prompt;
+          ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:1,finalText:'parent-v1'});
         });
 
         const summary = await env.orch.runWave(wave.waveId);
         expect(summary.status).toBe('succeeded');
-        expect(resumedPrompt).toContain('mode=resume');
         expect(resumedPrompt).toContain('acceptedResults=');
         expect(resumedPrompt).toContain('CHILD_ACCEPTED_EVIDENCE');
         expect(env.orch.store.getResumeIntent(ri.intentId)?.status).toBe('claimed');
@@ -356,15 +342,12 @@ describe('session recovery', () => {
         const childArt = env.orch.store.createArtifact({
           taskId: child.taskId, attemptId: childAtt.attemptId, kind: 'report', versionRef: 'v1', evidence: 'R5_PAUSED_CHILD_RESULT', checksPassed: true,
         });
-        env.orch.store.recordArtifactVerdict(childArt.artifactId, 'accepted', 'agent:p1/pm', 'ok');
+        env.orch.store.markArtifactDelivered(childArt.artifactId);
 
         const parent = env.orch.store.createTask({
           taskId: 't-r5-p14-parent', waveId: wave.waveId, projectId: 'p1', title: 'Parent paused', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'running',
         });
-        env.orch.waitGroupEngine.requestInternalDependencies(env.w1, 'r5-p14-wg', {
-          taskId: parent.taskId, originTurnId: 'turn-p14-pause-orig', quorum: { mode: 'all', threshold: 1 },
-          items: [{ handlerAgentId: 'p1/pm', targetTaskId: child.taskId }],
-        });
+        env.orch.waitGroupEngine.join(parent,'turn-p14-pause-orig',[env.orch.store.updateTask(child.taskId,{helper:{parent:parent.taskId,action:'ask'}})]);
         env.orch.waitGroupEngine.markOriginTurnEnded('turn-p14-pause-orig');
         env.orch.waitGroupEngine.onTargetTaskSucceeded(child.taskId);
         const ri = env.orch.store.listResumeIntents('queued').find((r) => r.taskId === parent.taskId)!;
@@ -406,7 +389,7 @@ describe('session recovery', () => {
         });
         await env.orch.runWave(wave.waveId, { maxTicks: 5 });
         expect(seenPrompts.some((p) => p.includes('R5_PAUSED_CHILD_RESULT'))).toBe(true);
-        expect(env.orch.store.getTask(parent.taskId)?.status).toBe('awaiting_review');
+        expect(env.orch.store.getTask(parent.taskId)?.status).toBe('succeeded');
         expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
       }
 
@@ -697,16 +680,13 @@ describe('session recovery', () => {
       const cAtt = env.orch.store.createAttempt({ taskId: child.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: 't-rv-c' });
       env.orch.store.updateAttemptStatus(cAtt.attemptId, 'succeeded');
       const cArt = env.orch.store.createArtifact({ taskId: child.taskId, attemptId: cAtt.attemptId, kind: 'report', versionRef: 'v1', evidence: 'RV_EV', checksPassed: true });
-      env.orch.store.recordArtifactVerdict(cArt.artifactId, 'accepted', 'agent:p1/pm', 'ok');
+      env.orch.store.markArtifactDelivered(cArt.artifactId);
 
       const task = env.orch.store.createTask({
         taskId: 't-r7-rv-p', waveId: wave.waveId, projectId: 'p1', title: 'P', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
         status: 'running', targetDir: join(env.dir, 'p1'),
       });
-      env.orch.waitGroupEngine.requestInternalDependencies(env.w1, 'r7-rv-wg', {
-        taskId: task.taskId, originTurnId: 't-rv-orig', quorum: { mode: 'all', threshold: 1 },
-        items: [{ handlerAgentId: 'p1/pm', targetTaskId: child.taskId }],
-      });
+      env.orch.waitGroupEngine.join(task,'t-rv-orig',[env.orch.store.updateTask(child.taskId,{helper:{parent:task.taskId,action:'ask'}})]);
       env.orch.waitGroupEngine.markOriginTurnEnded('t-rv-orig');
       env.orch.waitGroupEngine.onTargetTaskSucceeded(child.taskId);
       const ri = env.orch.store.listResumeIntents('queued').find((r) => r.taskId === task.taskId)!;

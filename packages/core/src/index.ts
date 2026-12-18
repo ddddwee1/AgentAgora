@@ -19,6 +19,5 @@ export { teamInstructions } from './org/team.js';
 export { catalogChoice } from './org/model-directory.js';
 export { allowedChecks, canCheckCopy, taskChecks } from './runtime/checks.js';
 export { narrowScope } from './runtime/write-scope.js';
-export { deliveryMode } from './runtime/delivery.js';
 export { sharedBoard } from './runtime/review-material.js';
 export { collaborate, writeBoardItem, messageText } from './runtime/collaborate.js';

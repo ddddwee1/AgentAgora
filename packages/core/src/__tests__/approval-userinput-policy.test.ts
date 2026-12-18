@@ -553,6 +553,7 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     orch2.registerAgent(pm1, { engineKind: 'scripted-mock' });
     orch2.registerAgent(w1, { engineKind: 'scripted-mock' });
     orch2.boot();
+    orch2.store.updateTask(task.taskId,{status:'ready'});
     await orch2.dispatchTaskAttempt(task.taskId, { prompt: 'SECOND_EPOCH_RUN' });
     const sessionOpens = orch2.store.listEventsAfter(0).filter((e) => e.eventType === 'session.opened');
     expect(sessionOpens).toHaveLength(2);

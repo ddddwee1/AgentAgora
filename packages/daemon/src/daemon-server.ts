@@ -61,8 +61,7 @@ export class AgoraDaemonServer {
     this.socketPath = options.socketPath;
     this.options = options;
     this.staged = options.upgradeId;
-    this.tokenAuthority = new AgentTokenAuthority(options.mcpTokenSecret ?? randomBytes(32).toString('hex'),
-      principal => this.workspaces.get(principal.workspaceId)?.activeReview(principal.agentId)?.session);
+    this.tokenAuthority = new AgentTokenAuthority(options.mcpTokenSecret ?? randomBytes(32).toString('hex'));
     this.slowClientHighWaterBytes = options.slowClientDeltaDropHighWaterBytes ?? 64 * 1024;
     this.slowClientCatchupHighWaterBytes = Math.max(
       this.slowClientHighWaterBytes * 2,

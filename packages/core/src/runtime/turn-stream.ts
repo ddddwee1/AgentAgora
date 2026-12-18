@@ -1,3 +1,4 @@
+import { modelFailure } from '../org/models.js';
 import { recordProgress } from './progress.js';
 import type {
   AgentPrincipal, AgoraEvent, PersistentWorkspaceEvent, TransientStreamDelta, UserInputRecord,
@@ -113,7 +114,13 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     retriable: false, executionOutcomeUnknown: true, timestamp: clock.now(),
   };
   const outcomeUnknown = (finalEv.type === 'turn.failed' || finalEv.type === 'turn.cancelled') && finalEv.executionOutcomeUnknown === true;
+  const issue = finalEv.type === 'turn.failed' && !outcomeUnknown ? modelFailure(finalEv) : undefined;
   function persist() {
+    if (outcomeUnknown) store.markInboxLeasesUnknown(turnId,'Turn finished with executionOutcomeUnknown');
+    else if (finalEv.type==='turn.completed') store.confirmInboxLeases(turnId);
+    else if (issue) store.releaseInboxLeasesForTurn(turnId);
+    else store.markInboxLeasesUnknown(turnId,'Turn terminated without confirmed completion ('+finalEv.type+')');
+
     recordProgress(store, task?.taskId, bound.binding.engineKind, clock.now() - startedAt,
       'usage' in finalEv ? finalEv.usage : undefined);
     const terminalStatus = outcomeUnknown ? 'unknown' : finalEv.type === 'turn.completed' ? 'completed'
@@ -130,5 +137,5 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       ...(lastMessage && 'finalText' in finalEv && lastMessage === finalEv.finalText ? { mirrorsMessage: true } : {}),
       finalText: 'finalText' in finalEv ? finalEv.finalText ?? '' : '', outcomeUnknown });
   }
-  return { finalEv, outcomeUnknown, persist, lastMessage };
+  return { finalEv, outcomeUnknown, issue, persist, lastMessage };
 }

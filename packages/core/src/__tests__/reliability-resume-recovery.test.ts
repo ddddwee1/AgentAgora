@@ -18,15 +18,12 @@ describe('resume recovery', () => {
         const childArt = env.orch.store.createArtifact({
           taskId: child.taskId, attemptId: childAtt.attemptId, kind: 'report', versionRef: 'v1', evidence: 'R4_CHILD_EVIDENCE', checksPassed: true,
         });
-        env.orch.store.recordArtifactVerdict(childArt.artifactId, 'accepted', 'agent:p1/pm', 'ok');
+        env.orch.store.markArtifactDelivered(childArt.artifactId);
 
         const parent = env.orch.store.createTask({
           taskId: 't-r4-p14-parent', waveId: wave.waveId, projectId: 'p1', title: 'Parent', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'running',
         });
-        env.orch.waitGroupEngine.requestInternalDependencies(env.w1, 'r4-p14-wg', {
-          taskId: parent.taskId, originTurnId: 'turn-p14-orig', quorum: { mode: 'all', threshold: 1 },
-          items: [{ handlerAgentId: 'p1/pm', targetTaskId: child.taskId }],
-        });
+        env.orch.waitGroupEngine.join(parent,'turn-p14-orig',[env.orch.store.updateTask(child.taskId,{helper:{parent:parent.taskId,action:'ask'}})]);
         env.orch.waitGroupEngine.markOriginTurnEnded('turn-p14-orig');
         env.orch.waitGroupEngine.onTargetTaskSucceeded(child.taskId);
         const ri = env.orch.store.listResumeIntents('queued').find((r) => r.taskId === parent.taskId)!;
@@ -51,17 +48,14 @@ describe('resume recovery', () => {
 
         expect(openCalls).toBeGreaterThanOrEqual(2);
         expect(startTurnPrompts.some((p) => p.includes('R4_CHILD_EVIDENCE'))).toBe(true);
-        expect(env.orch.store.getTask(parent.taskId)?.status).toBe('awaiting_review');
+        expect(env.orch.store.getTask(parent.taskId)?.status).toBe('succeeded');
         expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
 
         // Permanent pre-dispatch failure (IsolationRequirementError) -> task=failed AND resumeIntent cancelled (never orphaned queued!)
         const parentPerm = env.orch.store.createTask({
           taskId: 't-r4-p14-perm', waveId: wave.waveId, projectId: 'p1', title: 'Perm fail', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'running',
         });
-        env.orch.waitGroupEngine.requestInternalDependencies(env.w1, 'r4-p14-wg-perm', {
-          taskId: parentPerm.taskId, originTurnId: 'turn-p14-perm', quorum: { mode: 'all', threshold: 1 },
-          items: [{ handlerAgentId: 'p1/pm', targetTaskId: child.taskId }],
-        });
+        env.orch.waitGroupEngine.join(parentPerm,'turn-p14-perm',[env.orch.store.updateTask(child.taskId,{helper:{parent:parentPerm.taskId,action:'ask'}})]);
         env.orch.waitGroupEngine.markOriginTurnEnded('turn-p14-perm');
         env.orch.waitGroupEngine.onTargetTaskSucceeded(child.taskId);
         const riPerm = env.orch.store.listResumeIntents('queued').find((r) => r.taskId === parentPerm.taskId)!;
@@ -112,14 +106,14 @@ describe('resume recovery', () => {
         expect(env.orch.store.getTask(t1.taskId)?.status).toBe('ready');
 
         // (2b) Normal turn completes cleanly, THEN activeIntervalStartedAt=null throws in onWorkerBranchEnded ->
-        // worker.active MUST be 0 AND completed task MUST remain awaiting_review (NEVER regress to needs_reconciliation)!
+        // worker.active MUST be 0 AND delivered task MUST remain succeeded (NEVER regress to needs_reconciliation)!
         const done = await env.orch.dispatchTaskAttempt(t2.taskId, { prompt: 'succeed cleanly' });
         env.orch.store.updateWave = origUpdateWave;
         expect(injectedNullHits).toBe(2);
         expect(done.terminalEvent.type).toBe('turn.completed');
         expect(done.attempt.status).toBe('succeeded');
         expect(done.executionIntent.status).toBe('completed');
-        expect(env.orch.store.getTask(t2.taskId)?.status).toBe('awaiting_review');
+        expect(env.orch.store.getTask(t2.taskId)?.status).toBe('succeeded');
         expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
         expect(env.orch.lockManager.inspect(join(env.dir, 'p1'))).toBeNull();
       }
@@ -236,16 +230,13 @@ describe('resume recovery', () => {
         const childArt = env.orch.store.createArtifact({
           taskId: child.taskId, attemptId: childAtt.attemptId, kind: 'report', versionRef: 'v1', evidence: `CHILD_EV_${suffix}`, checksPassed: true,
         });
-        env.orch.store.recordArtifactVerdict(childArt.artifactId, 'accepted', 'agent:p1/pm', 'ok');
+        env.orch.store.markArtifactDelivered(childArt.artifactId);
 
         const task = env.orch.store.createTask({
           taskId: `t-r6-parent-${suffix}`, waveId: wave.waveId, projectId: 'p1', title: 'Parent', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'running',
           targetDir: join(env.dir, 'p1'),
         });
-        env.orch.waitGroupEngine.requestInternalDependencies(env.w1, `r6-wg-${suffix}`, {
-          taskId: task.taskId, originTurnId: `turn-orig-${suffix}`, quorum: { mode: 'all', threshold: 1 },
-          items: [{ handlerAgentId: 'p1/pm', targetTaskId: child.taskId }],
-        });
+        env.orch.waitGroupEngine.join(task,`turn-orig-${suffix}`,[env.orch.store.updateTask(child.taskId,{helper:{parent:task.taskId,action:'ask'}})]);
         env.orch.waitGroupEngine.markOriginTurnEnded(`turn-orig-${suffix}`);
         env.orch.waitGroupEngine.onTargetTaskSucceeded(child.taskId);
         const ri = env.orch.store.listResumeIntents('queued').find((r) => r.taskId === task.taskId)!;
@@ -339,7 +330,7 @@ describe('resume recovery', () => {
         });
         await env.orch.runWave(wave.waveId, { maxTicks: 4 });
         expect(seenPrompts).toHaveLength(1);
-        expect(seenPrompts[0]).toContain('mode=resume');
+        expect(seenPrompts[0]).toContain('acceptedResults=');
         expect(seenPrompts[0]).toContain('CHILD_EV_retry');
         expect(seenPrompts[0]).toContain('[UNDISP_MSG_retry]');
         expect(seenPrompts[0]).toContain('YES_ANSWER');
@@ -356,7 +347,7 @@ describe('resume recovery', () => {
         const c1Att = env.orch.store.createAttempt({ taskId: c1.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: 't-mi-c1' });
         env.orch.store.updateAttemptStatus(c1Att.attemptId, 'succeeded');
         const c1Art = env.orch.store.createArtifact({ taskId: c1.taskId, attemptId: c1Att.attemptId, kind: 'report', versionRef: 'c1-v1', evidence: 'C1', checksPassed: true });
-        env.orch.store.recordArtifactVerdict(c1Art.artifactId, 'accepted', 'agent:p1/pm', 'ok');
+        env.orch.store.markArtifactDelivered(c1Art.artifactId);
 
         const c2 = env.orch.store.createTask({
           taskId: 't-r6-mi-c2', waveId: wave.waveId, projectId: 'p1', title: 'Child 2', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
@@ -364,17 +355,14 @@ describe('resume recovery', () => {
         const c2Att = env.orch.store.createAttempt({ taskId: c2.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: 't-mi-c2' });
         env.orch.store.updateAttemptStatus(c2Att.attemptId, 'succeeded');
         const c2Art = env.orch.store.createArtifact({ taskId: c2.taskId, attemptId: c2Att.attemptId, kind: 'report', versionRef: 'c2-v1', evidence: 'C2', checksPassed: true });
-        env.orch.store.recordArtifactVerdict(c2Art.artifactId, 'accepted', 'agent:p1/pm', 'ok');
+        env.orch.store.markArtifactDelivered(c2Art.artifactId);
 
         const parent = env.orch.store.createTask({
           taskId: 't-r6-mi-parent', waveId: wave.waveId, projectId: 'p1', title: 'Parent multi-WG', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'running',
         });
 
         // Step A: WG1 -> ri1 is claimed and consumed normally at rev=1 (remains status='claimed' in DB; its intent meta is cleaned up on completion)
-        env.orch.waitGroupEngine.requestInternalDependencies(env.w1, 'r6-mi-wg1', {
-          taskId: parent.taskId, originTurnId: 't-mi-orig1', quorum: { mode: 'all', threshold: 1 },
-          items: [{ handlerAgentId: 'p1/pm', targetTaskId: c1.taskId }],
-        });
+        env.orch.waitGroupEngine.join(parent,'t-mi-orig1',[env.orch.store.updateTask(c1.taskId,{helper:{parent:parent.taskId,action:'ask'}})]);
         env.orch.waitGroupEngine.markOriginTurnEnded('t-mi-orig1');
         env.orch.waitGroupEngine.onTargetTaskSucceeded(c1.taskId);
         const ri1 = env.orch.store.listResumeIntents('queued').find((r) => r.taskId === parent.taskId)!;
@@ -410,10 +398,7 @@ describe('resume recovery', () => {
         // Step C: Now at rev=2, register WG2 -> ri2; ALSO insert a second already-consumed riPrev at rev=2 via normal dispatch, then fail a third attempt WITH ri3 -> retry-clean re-queues ONLY ri3, NEVER touching riPrev!
         const rev2 = env.orch.store.getTask(parent.taskId)!.revision;
         env.orch.store.updateTask(parent.taskId, { status: 'running' });
-        env.orch.waitGroupEngine.requestInternalDependencies(env.w1, 'r6-mi-wg2', {
-          taskId: parent.taskId, originTurnId: 't-mi-orig2', quorum: { mode: 'all', threshold: 1 },
-          items: [{ handlerAgentId: 'p1/pm', targetTaskId: c2.taskId }],
-        });
+        env.orch.waitGroupEngine.join(parent,'t-mi-orig2',[env.orch.store.updateTask(c2.taskId,{helper:{parent:parent.taskId,action:'ask'}})]);
         env.orch.waitGroupEngine.markOriginTurnEnded('t-mi-orig2');
         env.orch.waitGroupEngine.onTargetTaskSucceeded(c2.taskId);
         const ri2 = env.orch.store.listResumeIntents('queued').find((r) => r.taskId === parent.taskId)!;
@@ -424,10 +409,7 @@ describe('resume recovery', () => {
 
         // Now create WG3 -> ri3 at same rev2, fail undispatched with 3x SQLITE_BUSY -> retry-clean re-queues ONLY ri3, leaving ri2 `claimed` at rev2!
         env.orch.store.updateTask(parent.taskId, { status: 'running' });
-        env.orch.waitGroupEngine.requestInternalDependencies(env.w1, 'r6-mi-wg3', {
-          taskId: parent.taskId, originTurnId: 't-mi-orig3', quorum: { mode: 'all', threshold: 1 },
-          items: [{ handlerAgentId: 'p1/pm', targetTaskId: c2.taskId }],
-        });
+        env.orch.waitGroupEngine.join(parent,'t-mi-orig3',[env.orch.store.updateTask(c2.taskId,{helper:{parent:parent.taskId,action:'ask'}})]);
         env.orch.waitGroupEngine.markOriginTurnEnded('t-mi-orig3');
         env.orch.waitGroupEngine.onTargetTaskSucceeded(c2.taskId);
         const ri3 = env.orch.store.listResumeIntents('queued').find((r) => r.taskId === parent.taskId)!;
@@ -502,7 +484,7 @@ describe('resume recovery', () => {
           const att = env.orch.store.createAttempt({ taskId: c.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: `t-c${idx}-${suffix}` });
           env.orch.store.updateAttemptStatus(att.attemptId, 'succeeded');
           const art = env.orch.store.createArtifact({ taskId: c.taskId, attemptId: att.attemptId, kind: 'report', versionRef: `v${idx}`, evidence: `EV_${idx}_${suffix}`, checksPassed: true });
-          env.orch.store.recordArtifactVerdict(art.artifactId, 'accepted', 'agent:p1/pm', 'ok');
+          env.orch.store.markArtifactDelivered(art.artifactId);
           return c;
         };
         const c1 = makeChild(1);
@@ -513,14 +495,8 @@ describe('resume recovery', () => {
         });
 
         // Two satisfied WaitGroups in the SAME revision=1 -> two sibling queued ResumeIntents (ri1, ri2)!
-        const wg1 = env.orch.waitGroupEngine.requestInternalDependencies(env.w1, `r7-wg1-${suffix}`, {
-          taskId: parent.taskId, originTurnId: `orig1-${suffix}`, quorum: { mode: 'all', threshold: 1 },
-          items: [{ handlerAgentId: 'p1/pm', targetTaskId: c1.taskId }],
-        }).waitGroup;
-        const wg2 = env.orch.waitGroupEngine.requestInternalDependencies(env.w1, `r7-wg2-${suffix}`, {
-          taskId: parent.taskId, originTurnId: `orig2-${suffix}`, quorum: { mode: 'all', threshold: 1 },
-          items: [{ handlerAgentId: 'p1/pm', targetTaskId: c2.taskId }],
-        }).waitGroup;
+        const wg1 = env.orch.waitGroupEngine.join(parent,`orig1-${suffix}`,[env.orch.store.updateTask(c1.taskId,{helper:{parent:parent.taskId,action:'ask'}})]);
+        const wg2 = env.orch.waitGroupEngine.join(parent,`orig2-${suffix}`,[env.orch.store.updateTask(c2.taskId,{helper:{parent:parent.taskId,action:'ask'}})]);
         env.orch.waitGroupEngine.markOriginTurnEnded(`orig1-${suffix}`);
         env.orch.waitGroupEngine.markOriginTurnEnded(`orig2-${suffix}`);
         env.orch.waitGroupEngine.onTargetTaskSucceeded(c1.taskId);
@@ -564,35 +540,14 @@ describe('resume recovery', () => {
         expect(env.orch.store.getResumeIntent(ri2.intentId)).toMatchObject({ status: 'queued', taskRevision: 1 });
 
         const prompts: string[] = [];
-        let submittedArtifactId = '';
         env.setTurnHandler(async (ctx) => {
           prompts.push(ctx.prompt);
-          const attemptMatch = ctx.prompt.match(/attemptId=([^\s\]]+)/);
-          if (attemptMatch && ctx.prompt.includes(`[TASK:${parent.taskId}`)) {
-            submittedArtifactId = env.orch.submitArtifact(env.w1, 'r8-sib-sub', {
-              taskId: parent.taskId,
-              attemptId: attemptMatch[1]!,
-              kind: 'report',
-              versionRef: 'v-sib-combined',
-              evidence: 'combined both accepted results',
-              checksPassed: true,
-            }).artifact.artifactId;
-          }
           ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ok', timestamp: env.clock.now() });
         });
         await env.orch.runWave(wave.waveId, { maxTicks: 2 });
-        expect(prompts.filter((p) => p.includes(`[TASK:${parent.taskId}`))).toHaveLength(1);
-        expect(prompts[0]).toContain('mode=resume');
         expect(prompts[0]).toContain('EV_1_sibling');
         expect(prompts[0]).toContain('EV_2_sibling');
-        // Zero leftover queued resumes -> independent PM acceptance succeeds & Wave reaches succeeded/0!
         expect(env.orch.store.listResumeIntents('queued').filter((r) => r.taskId === parent.taskId)).toHaveLength(0);
-        expect(env.orch.store.getTask(parent.taskId)?.status).toBe('awaiting_review');
-        const reviewed = env.orch.reviewArtifact(env.p1Pm, 'r8-sib-accept', {
-          artifactId: submittedArtifactId,
-          verdict: 'accepted',
-        });
-        expect(reviewed.taskStatus).toBe('succeeded');
         const sumDone = env.orch.waveTracker.evaluateWaveSummary(wave.waveId);
         expect(sumDone).toMatchObject({ status: 'succeeded', exitCode: 0, pendingReconciliations: [] });
       }
@@ -682,38 +637,24 @@ describe('resume recovery', () => {
       const upAtt = env.orch.store.createAttempt({ taskId: upDone.taskId, taskRevision: 1, executorAgentId: 'p1/pm', turnId: 'r8-up-turn' });
       env.orch.store.updateAttemptStatus(upAtt.attemptId, 'succeeded');
       const upArt = env.orch.store.createArtifact({ taskId: upDone.taskId, attemptId: upAtt.attemptId, kind: 'report', versionRef: 'v-up', evidence: 'UP_R8_RESERVE_RESULT', checksPassed: true });
-      env.orch.store.recordArtifactVerdict(upArt.artifactId, 'accepted', 'agent:chief', 'ok');
+      env.orch.store.markArtifactDelivered(upArt.artifactId);
 
       const downReady = env.orch.store.createTask({
         taskId: 't-r8-down-ready', waveId: wave.waveId, projectId: 'p1', title: 'Downstream ready', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'ready',
       });
       const wg = env.orch.store.createWaitGroup({
         taskId: downReady.taskId, taskRevision: 1, originTurnId: 'r8-orig', originTurnEnded: true,
-        quorum: { mode: 'all', threshold: 1 }, deadlineAt: null,
+        quorum: { mode: 'all', threshold: 1 },
       });
-      const dep = env.orch.store.createDependency({
+      env.orch.store.createDependency({
         waitGroupId: wg.waitGroupId, requesterTaskId: downReady.taskId, requesterAgentId: 'p1/w1',
-        handlerAgentId: 'p1/pm', targetTaskId: upDone.taskId, deadlineAt: null,
+        handlerAgentId: 'p1/pm', targetTaskId: upDone.taskId,
       });
 
       const startedPrompts: string[] = [];
-      let submittedArtifactId = '';
       env.setTurnHandler(async (ctx) => {
-        if (ctx.prompt.includes(`[TASK:${downReady.taskId}`)) {
+        if (ctx.prompt.startsWith('[TASK]')) {
           startedPrompts.push(ctx.prompt);
-          const m = ctx.prompt.match(/attemptId=([^\s\]]+)/);
-          submittedArtifactId = env.orch.submitArtifact(env.w1, 'r8-res-sub', {
-            taskId: downReady.taskId,
-            attemptId: m![1]!,
-            kind: 'report',
-            versionRef: 'v-down-resumed',
-            evidence: 'used UP_R8_RESERVE_RESULT',
-            checksPassed: true,
-          }).artifact.artifactId;
-        } else if (ctx.prompt.includes('[COORD:REVIEW_ARTIFACT]') && submittedArtifactId) {
-          env.orch.reviewArtifact(env.p1Pm, 'r8-res-acc', {
-            artifactId: submittedArtifactId, verdict: 'accepted',
-          });
         }
         ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ok', timestamp: env.clock.now() });
       });
@@ -727,9 +668,7 @@ describe('resume recovery', () => {
         if (!adoptedDuringReserve && hostSessionId.endsWith(':p1/w1')) {
           adoptedDuringReserve = true;
           attemptsAtReserveTime = env.orch.store.listAttempts(downReady.taskId).length;
-          env.orch.waitGroupEngine.resolveInternalDependency('agent:p1/pm', 'r8-adopt-in-reserve', {
-            requestId: dep.requestId, stage: 'adopted',
-          });
+          env.orch.waitGroupEngine.onTargetTaskSucceeded(upDone.taskId);
         }
         return unpin;
       };
@@ -740,10 +679,7 @@ describe('resume recovery', () => {
         expect(attemptsAtReserveTime).toBe(0);
         // CRITICAL: initial dispatch yielded cleanly at claim time -> ONLY mode=resume ever ran with full acceptedResults!
         expect(startedPrompts).toHaveLength(1);
-        expect(startedPrompts[0]).not.toContain('mode=initial');
-        expect(startedPrompts[0]).toContain('mode=resume');
         expect(startedPrompts[0]).toContain('UP_R8_RESERVE_RESULT');
-        expect(submittedArtifactId).toBeTruthy();
         expect(env.orch.store.getTask(downReady.taskId)?.status).toBe('succeeded');
         expect(summary).toMatchObject({ status: 'succeeded', exitCode: 0, pendingReconciliations: [] });
       } finally {
@@ -761,7 +697,7 @@ describe('resume recovery', () => {
         const att = env.orch.store.createAttempt({ taskId: c.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: `r8-mt-ct${idx}` });
         env.orch.store.updateAttemptStatus(att.attemptId, 'succeeded');
         const art = env.orch.store.createArtifact({ taskId: c.taskId, attemptId: att.attemptId, kind: 'report', versionRef: `v${idx}`, evidence: `MIDTURN_EV_${idx}`, checksPassed: true });
-        env.orch.store.recordArtifactVerdict(art.artifactId, 'accepted', 'agent:p1/pm', 'ok');
+        env.orch.store.markArtifactDelivered(art.artifactId);
         return c;
       };
       const c1 = makeDoneChild(1);
@@ -771,55 +707,37 @@ describe('resume recovery', () => {
       });
 
       // WG1 satisfies BEFORE Turn 1 -> ri1 queued; WG2 stays collecting (`requested` dep on c2, originTurnEnded=true)!
-      env.orch.waitGroupEngine.requestInternalDependencies(env.w1, 'r8-mt-wg1', {
-        taskId: parent.taskId, originTurnId: 'r8-mt-orig1', quorum: { mode: 'all', threshold: 1 },
-        items: [{ handlerAgentId: 'p1/pm', targetTaskId: c1.taskId }],
-      });
-      const wg2Req = env.orch.waitGroupEngine.requestInternalDependencies(env.w1, 'r8-mt-wg2', {
-        taskId: parent.taskId, originTurnId: 'r8-mt-orig2', quorum: { mode: 'all', threshold: 1 },
-        items: [{ handlerAgentId: 'p1/pm', targetTaskId: c2.taskId }],
-      });
+      env.orch.waitGroupEngine.join(parent,'r8-mt-orig1',[env.orch.store.updateTask(c1.taskId,{helper:{parent:parent.taskId,action:'ask'}})]);
+      env.orch.store.updateTask(c2.taskId,{status:'waiting_dependency'});
+      env.orch.waitGroupEngine.join(parent,'r8-mt-orig2',[env.orch.store.updateTask(c2.taskId,{helper:{parent:parent.taskId,action:'ask'}})]);
       env.orch.waitGroupEngine.markOriginTurnEnded('r8-mt-orig1');
       env.orch.waitGroupEngine.markOriginTurnEnded('r8-mt-orig2');
       env.orch.waitGroupEngine.onTargetTaskSucceeded(c1.taskId);
       expect(env.orch.store.listResumeIntents('queued').filter((r) => r.taskId === parent.taskId)).toHaveLength(1);
 
       const workerPrompts: string[] = [];
-      let latestArtId = '';
       let turn1Observed = false;
       env.setTurnHandler(async (ctx) => {
-        if (ctx.prompt.includes(`[TASK:${parent.taskId}`)) {
+        if (ctx.prompt.startsWith('[TASK]')) {
           workerPrompts.push(ctx.prompt);
-          const attemptId = ctx.prompt.match(/attemptId=([^\s\]]+)/)![1]!;
           if (!turn1Observed) {
             turn1Observed = true;
             if (arrival === 'mid-turn') {
-              env.orch.waitGroupEngine.resolveInternalDependency('agent:p1/pm', 'r8-mt-adopt-c2', {
-                requestId: wg2Req.dependencies[0]!.requestId, stage: 'adopted',
-              });
+              env.orch.store.updateTask(c2.taskId,{status:'succeeded'});
+        env.orch.waitGroupEngine.onTargetTaskSucceeded(c2.taskId);
               expect(env.orch.store.listResumeIntents('queued').filter((r) => r.taskId === parent.taskId)).toHaveLength(1);
               env.orch.store.updateTask(parent.taskId, { status: 'running' });
             }
-            env.orch.submitArtifact(env.w1, 'r8-mt-sub-1', {
-              taskId: parent.taskId, attemptId, kind: 'report', versionRef: 'v-turn1', evidence: 'partial 1', checksPassed: true,
-            });
-          } else {
-            latestArtId = env.orch.submitArtifact(env.w1, 'r8-mt-sub-2', {
-              taskId: parent.taskId, attemptId, kind: 'report', versionRef: 'v-turn2', evidence: 'complete 1+2', checksPassed: true,
-            }).artifact.artifactId;
           }
-        } else if (ctx.prompt.includes('[COORD:REVIEW_ARTIFACT]') && latestArtId) {
-          env.orch.reviewArtifact(env.p1Pm, 'r8-mt-acc-2', { artifactId: latestArtId, verdict: 'accepted' });
         }
         ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ok', timestamp: env.clock.now() });
       });
 
       if (arrival === 'after-turn') {
         await env.orch.runWave(wave.waveId, { maxTicks: 1 });
-        expect(env.orch.store.getTask(parent.taskId)?.status).toBe('awaiting_review');
-        env.orch.waitGroupEngine.resolveInternalDependency('agent:p1/pm', 'r8-late-c2', {
-          requestId: wg2Req.dependencies[0]!.requestId, stage: 'adopted',
-        });
+        expect(env.orch.store.getTask(parent.taskId)?.status).not.toBe('succeeded');
+        env.orch.store.updateTask(c2.taskId,{status:'succeeded'});
+        env.orch.waitGroupEngine.onTargetTaskSucceeded(c2.taskId);
         expect(env.orch.store.getTask(parent.taskId)?.status).toBe('ready');
       }
       const summary = await env.orch.runWave(wave.waveId, { maxTicks: 8 });
@@ -923,7 +841,7 @@ describe('resume recovery', () => {
         // Inject anomalous collecting WaitGroup (threshold=1, deps=[], originTurnEnded=false/true) + ResumeIntent!
         const wg = env.orch.store.createWaitGroup({
           taskId: task.taskId, taskRevision: 1, originTurnId: `r8-rec-orig-${suffix}`,
-          originTurnEnded, quorum: { mode: 'all', threshold: 1 }, deadlineAt: null,
+          originTurnEnded, quorum: { mode: 'all', threshold: 1 },
         });
         const { intent: ri } = env.orch.store.insertUniqueResumeIntent({
           taskId: task.taskId, waitGroupId: wg.waitGroupId, taskRevision: 1,

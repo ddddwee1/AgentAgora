@@ -84,9 +84,9 @@ const confirmBtn = (label, title, desc, fn, cls = '', image, okLabel) => button(
 // ── Static Maps & Formatters ─────────────────────────────────────────────────
 const TASK_LABELS = {
   pending: '排队中', ready: '待执行', running: '执行中', waiting_dependency: '等待依赖',
-  awaiting_human: '等答复', awaiting_review: '待验收', paused: '已暂停', needs_reconciliation: '待核对',
+  awaiting_human: '等答复', awaiting_review: '待补交付', paused: '已暂停', needs_reconciliation: '待核对',
   succeeded: '已完成', failed: '失败', timed_out: '已超时',
-  cancelled: '已取消', superseded_by_quorum: '已收束',
+  cancelled: '已取消',
 };
 const ACTIVE_STATUSES = new Set(['running', 'awaiting_human', 'ready', 'pending', 'waiting_dependency', 'awaiting_review']);
 const WORKTREE_PHASES = { preparing: '准备依赖', writing: '独立副本', approved: '待合并', verifying: '验证合并版本' };
@@ -574,7 +574,7 @@ function taskCard(task) {
     'tile',
     div('cardHead', tag(TASK_LABELS[task.status], statusTone(task.status)), el('b', '', title)),
     task.title !== title && el('details', '', el('summary', '', '完整任务'), p(task.title)),
-    p(task.assignee === task.acceptor ? task.assignee : `${task.assignee}  →  ${task.acceptor}`),
+    p(task.assignee),
     task.deliveryState === 'delivered' && tag('已交付 · 未独立审核', 'muted'),
     task.deliveryState === 'accepted' && tag('已独立审核', 'good'),
     task.fileCount != null && p('可识别变更 · ' + task.fileCount + ' 个文件'),
@@ -582,7 +582,6 @@ function taskCard(task) {
     usageView(task.progress),
     task.startupError && p(task.startupError, 'danger'),
     task.turnError && p(task.turnError, 'danger'),
-    task.reviewHold && p(task.reviewHold, 'warn'),
     task.readOnly && tag('只读任务'),
     task.worktree && p(`${task.worktree.id} · ${WORKTREE_PHASES[task.worktree.phase]}`),
     task.worktree?.issue && p(task.worktree.issue, 'warn'),

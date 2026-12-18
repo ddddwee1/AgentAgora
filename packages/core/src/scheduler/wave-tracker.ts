@@ -8,7 +8,6 @@ import { findPendingMergeReacceptanceForTask } from '../worktree/reacceptance.js
 
 const TERMINAL_TASK_STATUSES = new Set<TaskStatus>([
   'succeeded',
-  'superseded_by_quorum',
   'failed',
   'timed_out',
   'cancelled',
@@ -166,16 +165,7 @@ export class WaveTracker {
       if (!mergeCheckIds.has(t.taskId)) return [];
       const pending = findPendingMergeReacceptanceForTask(this.store, t);
       if (!pending) return [];
-      const refs =
-        pending.obligations && pending.obligations.length > 0
-          ? pending.obligations.map(
-              (ob) => `merge-reacceptance:${t.taskId}:${ob.artifactId || ob.mergedCommitSha}`,
-            )
-          : [
-              pending.artifactId
-                ? `merge-reacceptance:${t.taskId}:${pending.artifactId}`
-                : `merge-reacceptance:${t.taskId}:${pending.mergedCommitSha ?? 'pending'}`,
-            ];
+      const refs = ['merge-reacceptance:' + t.taskId + ':' + pending.mergedCommitSha];
       return [{ task: t, pending, refs }];
     });
 
@@ -216,7 +206,7 @@ export class WaveTracker {
       const mergeReaccBlockedForHuman =
         nonTerminalTasks.length === 0 ||
         pendingMergeReacceptanceEntries.some(
-          (e) => FAILURE_TASK_STATUSES.has(e.task.status) || e.task.status === 'superseded_by_quorum',
+          (e) => FAILURE_TASK_STATUSES.has(e.task.status),
         );
       if (mergeReaccBlockedForHuman) {
         for (const entry of pendingMergeReacceptanceEntries) {
@@ -257,9 +247,7 @@ export class WaveTracker {
     }
 
     if (!hasLiveExec && !wave.cancelledByUser && this.store.getSetting('root')) {
-      const missingDeliveries = tasks.filter(task => task.status === 'awaiting_review' &&
-        !this.store.listArtifacts(task.taskId).some(a => a.verdict === 'pending' &&
-          this.store.getAttempt(a.attemptId)?.taskRevision === task.revision)).map(t => t.taskId);
+      const missingDeliveries = tasks.filter(t=>t.status==='awaiting_review').map(t=>t.taskId);
       if (missingDeliveries.length) {
         return finish('awaiting_human', 'missing_delivery', exit.AWAITING_HUMAN, { missingDeliveries });
       }
@@ -287,7 +275,7 @@ export class WaveTracker {
       return finish('failed', 'no_tasks', exit.FAILED);
     }
 
-    // All tasks are settled! Compute terminal verdict (superseded_by_quorum does NOT count as failure).
+    // All tasks are settled! Compute terminal verdict.
     const requiredFailed = tasks.some((t) => t.required && FAILURE_TASK_STATUSES.has(t.status));
     if (requiredFailed) return finish('failed', 'required_failed', exit.FAILED);
 

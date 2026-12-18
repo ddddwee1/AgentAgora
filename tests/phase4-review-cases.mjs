@@ -93,15 +93,6 @@ async function setup(t, { onTurn = async () => {}, withGit = false, box = sandbo
   return a;
 }
 
-function submit(a, worker, taskId, attemptId, versionRef) {
-  return a.orch.submitArtifact(worker, 'submit-' + attemptId, {
-    taskId, attemptId, kind: 'report', versionRef, checksPassed: true,
-  }).artifact;
-}
-function accept(a, artifactId) {
-  return a.orch.reviewArtifact(a.pm, 'accept-' + artifactId, { artifactId, verdict: 'accepted' });
-}
-
 for (const warm of [false, true]) {
   test((warm ? 'W1' : 'C1') + ' · ' + (warm ? '复用已有会话' : '首次开会话') + '时执行目录与 Worktree 锁一致', async t => {
     const a = await setup(t, { withGit: true, onTurn: async (ctx, env) => {
@@ -125,39 +116,6 @@ for (const warm of [false, true]) {
   });
 }
 
-for (const settle of [false, true]) {
-  test((settle ? 'W2' : 'C2') + ' · ' + (settle ? 'Wave 已汇总成功' : 'Wave 尚未汇总') + '时合并，提交改变必须重新验收', async t => {
-    const a = await setup(t, { withGit: true });
-    a.task('work');
-    const wt = await a.tree('work');
-    const run = await a.orch.dispatchTaskAttempt('work', { prompt: 'work' });
-    const sha = commit(wt.worktreePath, 'new.txt', 'content\n');
-    const old = submit(a, a.w, 'work', run.attempt.attemptId, sha);
-    accept(a, old.artifactId);
-    if (settle) assert.equal((await a.client.runWave('wave', 'a')).exitCode, 0);
-    a.clock.advance(10);
-    const before = git(a.root, 'rev-parse', 'HEAD');
-    const m = a.operate('mergeWorktree', wt.worktreeId);
-    const after = git(a.root, 'rev-parse', 'HEAD');
-    if (m.code !== 0) {
-      assert.ok(settle && m.err.length > 0);
-      assert.equal(after, before);
-      return;
-    }
-    assert.equal(m.data.merged, true);
-    assert.notEqual(after, before);
-    assert.equal(after, m.data.mergedCommitSha);
-    const summary = await a.client.getWaveSummary('wave', 'a');
-    const fresh = a.store.listArtifacts('work').filter(r => r.versionRef === after && r.verdict === 'pending');
-    t.diagnostic(JSON.stringify({ merged: m.data.merged, changed: after !== before, pending: fresh.length, wave: summary.status }));
-    assert.deepEqual({ task: a.store.getTask('work').status, pending: fresh.length, success: summary.exitCode === 0 },
-      { task: 'awaiting_review', pending: 1, success: false });
-    accept(a, fresh[0].artifactId);
-    assert.equal((await a.client.runWave('wave', 'a')).exitCode, 0);
-    assert.equal(a.store.getArtifact(old.artifactId).verdict, 'accepted');
-  });
-}
-
 test('W3 · 普通 cleanup 不应直接丢弃未提交的工作成果', async t => {
   const a = await setup(t, { withGit: true });
   a.task('edit');
@@ -170,16 +128,18 @@ test('W3 · 普通 cleanup 不应直接丢弃未提交的工作成果', async t 
   assert.ok(existsSync(draft) && res.code !== 0);
 });
 
-test('I3 · 同一合并命令改变同一文件的冲突解决内容，应拒绝重放', async t => {
+test('I3 · 合并冲突保留双方内容且重复请求不重新合并', async t => {
   const a = await setup(t, { withGit: true });
   a.task('branch');
   const wt = await a.tree('branch');
   commit(wt.worktreePath, 'base.txt', 'branch\n');
   commit(a.root, 'base.txt', 'main\n');
-  const resolve = async body => a.orch.worktreeManager.mergeWorktree(a.pm, 'merge', {
-    worktreeId: wt.worktreeId, resolvedFiles: { 'base.txt': body } });
-  assert.equal((await resolve('choice A\n')).merged, true);
-  assert.equal(readFileSync(join(a.root, 'base.txt'), 'utf8'), 'choice A\n');
-  assert.equal((await resolve('choice A\n')).replayed, true);
-  await assert.rejects(resolve('choice B\n'), err => err.statusCode === 409 && err.code === 'IDEMPOTENCY_CONFLICT');
+  const approved=git(wt.worktreePath,'rev-parse','HEAD');
+  a.store.setSetting('autoTree:branch',{id:wt.worktreeId,approved,branch:git(a.root,'symbolic-ref','HEAD')});
+  const merge=()=>a.orch.worktreeManager.mergeWorktree(a.pm,'conflict',{worktreeId:wt.worktreeId,approvedSha:approved});
+  assert.equal(merge().merged,false);
+  assert.equal(readFileSync(join(a.root,'base.txt'),'utf8'),'main\n');
+  assert.equal(readFileSync(join(wt.worktreePath,'base.txt'),'utf8'),'branch\n');
+  assert.equal(merge().replayed,true);
+  assert.equal(git(a.root,'status','--porcelain'),'');
 });

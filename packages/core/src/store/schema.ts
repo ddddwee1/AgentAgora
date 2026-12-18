@@ -44,19 +44,18 @@ export const schema = {
     task_id: text, wave_id: text, workspace_id: text, project_id: text, project_epoch: one, title: text, required: one,
     assignee: text, acceptor: text, acceptance_criteria: text, status: text, pre_pause_status: optionalText,
     paused_at: optionalInt, revision: one, target_dir: optionalText, ...timestamps,
-    read_only: zero, delivery: optionalText, helper_json: optionalText,
+    read_only: zero, helper_json: optionalText,
   }),
   wait_groups: table('wait_group_id', {
     wait_group_id: text, workspace_id: text, task_id: text, task_revision: integer, origin_turn_id: text,
-    origin_turn_ended: zero, quorum_mode: text, quorum_threshold: integer, deadline_at: optionalInt,
-    paused_remaining_ms: optionalInt, partial_policy: "TEXT NOT NULL DEFAULT 'fail'", status: text,
+    origin_turn_ended: zero, quorum_mode: text, quorum_threshold: integer, status: text,
     unreachable_reason: optionalText, ...timestamps,
   }),
   dependencies: table('request_id', {
     request_id: text, wait_group_id: text, workspace_id: text, requester_task_id: text,
     requester_agent_id: text, handler_agent_id: text, target_task_id: optionalText,
     summary: optionalText, stage: text,
-    deadline_at: optionalInt, ...timestamps,
+    ...timestamps,
   }),
   resume_intents: table('intent_id', {
     intent_id: text, workspace_id: text, task_id: text, wait_group_id: text, task_revision: integer,
@@ -173,6 +172,9 @@ export const indexes = `
   CREATE INDEX IF NOT EXISTS idx_intents_task_status ON execution_intents(workspace_id, task_id, status);
   CREATE INDEX IF NOT EXISTS idx_wait_groups_task ON wait_groups(workspace_id, task_id, status);
   CREATE INDEX IF NOT EXISTS idx_resume_status_task ON resume_intents(workspace_id, status, task_id, task_revision);
+  CREATE INDEX IF NOT EXISTS idx_deps_requester ON dependencies(workspace_id, requester_task_id, stage, target_task_id);
+  CREATE INDEX IF NOT EXISTS idx_deps_target ON dependencies(workspace_id, target_task_id);
+  CREATE INDEX IF NOT EXISTS idx_artifacts_latest ON artifacts(workspace_id, task_id, created_at);
   CREATE INDEX IF NOT EXISTS idx_deps_wg ON dependencies(workspace_id, wait_group_id);
   CREATE INDEX IF NOT EXISTS idx_wt_ops_open ON worktree_operation_intents(workspace_id, created_at) WHERE ${openWorktreePredicate};
   CREATE INDEX IF NOT EXISTS idx_worktrees_task ON worktrees(workspace_id, task_id, status);

@@ -1,7 +1,7 @@
 import type { Task } from '@agora/protocol';
 import { randomUUID } from 'node:crypto';
 
-const finished = new Set(['succeeded', 'failed', 'cancelled', 'superseded_by_quorum', 'timed_out']);
+const finished = new Set(['succeeded', 'failed', 'cancelled', 'timed_out']);
 const size = 200;
 const chunk = 192 * 1024;
 

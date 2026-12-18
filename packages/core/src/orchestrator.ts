@@ -12,7 +12,7 @@ import type {
 import { ConcurrencyConfigSchema, formatAgentActorKey, formatUserActorKey, nativeAllowOptions, parseAgoraConfig } from '@agora/protocol';
 import { ApprovalHub, type UserInputPolicy } from './approvals/approval-hub.js';
 import { type Clock, SystemClock } from './clock.js';
-import { AgoraCoreError, AlreadyDecidedError, EntityNotFoundError, PolicyForbiddenError, StaleGenerationError } from './errors.js';
+import { AgoraCoreError, EntityNotFoundError, PolicyForbiddenError, StaleGenerationError } from './errors.js';
 import { DirectoryWriteLockManager } from './locks/directory-write-lock.js';
 import { canWriteTask, writeRoot } from './runtime/write-scope.js';
 import { canCheckCopy, runCheck } from './runtime/checks.js';
@@ -31,15 +31,13 @@ import { type InboxDeliveryRecord, type InboxDeliveryStatus, type StoredTask, Wo
 import { WaitGroupEngine } from './waitgroup/waitgroup-engine.js';
 import { ParallelWorktrees } from './worktree/parallel-worktrees.js';
 import {
-  markMergeReacceptanceRejected,
-  reconcileMergeReacceptanceOnAcceptance,
-  validateCandidateAgainstMergeObligations,
+  assertIntegrationVersion,
 } from './worktree/reacceptance.js';
 import { WorktreeManager } from './worktree/worktree-manager.js';
 import type { AgentRuntimeBinding } from './org/runtime.js';
 import { SessionRegistry, type ActiveTaskExecution } from './runtime/sessions.js';
 import type { OrchestratorSubscriber } from './runtime/turn-stream.js';
-import { WaveDriver, assertArtifactReviewerIndependent, checkArtifactReviewEligibility } from './runtime/waves.js';
+import { WaveDriver } from './runtime/waves.js';
 import { TurnDispatcher } from './runtime/dispatch.js';
 import type { RunWaveOptions } from './runtime/contracts.js';
 
@@ -171,11 +169,7 @@ export class AgoraOrchestrator {
     this.policyGate = new PolicyGate(this.store);
     this.lockManager = new DirectoryWriteLockManager(this.store, this.clock);
     this.lockManager.onUnlocked(() => this.notifyWaveWakeups());
-    this.waitGroupEngine = new WaitGroupEngine({
-      store: this.store,
-      policyGate: this.policyGate,
-      clock: this.clock,
-    });
+    this.waitGroupEngine = new WaitGroupEngine(this.store,this.clock);
     this.approvalHub = new ApprovalHub(this.store, this.clock);
     this.reconciliationManager = new ReconciliationManager(this.store, this.lockManager, {
       probeExecutionStopEvidence: (intent) => this.sessions.probeIntentStopEvidence(intent),
@@ -363,7 +357,7 @@ export class AgoraOrchestrator {
 
     // 5. Sweep expired user_inputs & open WaitGroups, recover orphaned/queued resume_intents
     this.approvalHub.sweepExpiredUserInputs(this.clock.now());
-    const { queuedResumeIntents } = this.waitGroupEngine.recoverOnStartup(this.clock.now());
+    const { queuedResumeIntents } = this.waitGroupEngine.recoverOnStartup();
 
     this.booted = true;
     this.store.appendEvent('daemon.booted', {
@@ -534,10 +528,6 @@ export class AgoraOrchestrator {
     if (replaceDefault || next.projects.main) this.store.setSetting('implicitMain', false);
   }
 
-  delegationGoal(id: unknown) {
-    return this.conversation?.goal ?? this.store.getWave(String(id))?.goal ?? '';
-  }
-
   memberWave(agentId: string) {
     return this.getActiveExecutionContextForAgent(agentId)?.waveId ??
       (this.conversation?.agentId === agentId ? this.conversation.waveId : undefined) ??
@@ -552,7 +542,7 @@ export class AgoraOrchestrator {
     if (this.conversation || this.isAgentBusy(agentId)) conflict('SESSION_BUSY', 'Chief is busy');
     const projects = this.team.routing();
     const action = (readOnly ? '本次只读。' : '明确要你修改文件时，第一步直接调用 agora_collaborate(action="delegate",agent="chief",text=原始要求)，随即结束本轮。检查文件与验证留给自己的执行轮。') +
-      '讨论直接回答。仅按需查资料。找人用 agora_collaborate，ask 单次答复，review 由你汇总，delegate 委派。';
+      '讨论直接回答。仅按需查资料。找人用 agora_collaborate，ask 直接返回各自答复，review 由你汇总，delegate 委派。必需结果设 required:true。';
     this.conversation = { agentId, goal, waveId, readOnly };
     try {
       const result = await this.dispatchCoordinationTurn(agentId, {
@@ -807,38 +797,12 @@ export class AgoraOrchestrator {
   async intervene(actor: ActorKey, agentId: string, text: string) {
     const target = this.store.getPrincipal(agentId);
     if (!target?.active || !text.trim()) invalid('INVALID_MESSAGE', 'Choose an active member and enter a message');
-    const manager = target.role === 'worker' ? this.policyGate.projectCoordinator(target.projectId!)
-      : target.role === 'pm' ? this.store.listPrincipals().find(p => p.active && p.role === 'chief') : undefined;
-    const body = '[human_override] ' + text;
     const targetScope = target.projectId ? 'project:' + target.projectId : 'root';
-    const managerScope = manager ? (manager.role === 'chief' ? 'council' : 'project:' + target.projectId) : undefined;
-
-    // Persist channel message(s) and queued inbox delivery(ies) atomically inside ONE SQLite transaction!
-    const created = this.store.transaction(() => {
-      const freshTarget = this.store.getPrincipal(agentId);
-      if (!freshTarget?.active) invalid('INVALID_MESSAGE', 'Choose an active member and enter a message');
-      const sentTarget = this.sendChannelMessage({
-        scopeId: targetScope,
-        fromActor: actor,
-        toAgentId: freshTarget.agentId,
-        expectedRecipientGeneration: freshTarget.generation,
-        body,
-      });
-      if (manager && managerScope) {
-        const freshManager = this.store.getPrincipal(manager.agentId);
-        if (freshManager?.active) {
-          const notice = '[human_override to ' + agentId + '] ' + text;
-          this.sendChannelMessage({
-            scopeId: managerScope,
-            fromActor: actor,
-            toAgentId: freshManager.agentId,
-            expectedRecipientGeneration: freshManager.generation,
-            body: notice,
-          });
-        }
-      }
-      return { targetMsg: sentTarget.message, targetDelivery: sentTarget.delivery! };
+    const body = '[human_override] ' + text;
+    const {delivery} = this.sendChannelMessage({
+      scopeId: targetScope, fromActor:actor, toAgentId:agentId, body, expectedRecipientGeneration:target.generation,
     });
+    const targetDelivery = delivery!;
 
     const exec = [...this.sessions.activeTaskExecutions.values(), ...this.sessions.activeCoordinationExecutions.values()]
       .find(turn => turn.agentId === agentId && turn.turnDispatched);
@@ -850,8 +814,8 @@ export class AgoraOrchestrator {
       const execGen = exec.principalGeneration ?? liveTarget?.generation;
       const canSteer = Boolean(
         liveTarget?.active &&
-        liveTarget.generation === created.targetDelivery.generation &&
-        execGen === created.targetDelivery.generation &&
+        liveTarget.generation === targetDelivery.generation &&
+        execGen === targetDelivery.generation &&
         this.canPrincipalReceiveScope(liveTarget, targetScope) &&
         execScopes.includes(targetScope),
       );
@@ -860,9 +824,9 @@ export class AgoraOrchestrator {
         const leaseAttemptId =
           'attemptId' in exec && typeof exec.attemptId === 'string' ? exec.attemptId : `coord:${exec.turnId}`;
         const leased = this.store.leaseSpecificInboxDelivery({
-          messageId: created.targetDelivery.messageId,
+          messageId: targetDelivery.messageId,
           recipientAgentId: agentId,
-          generation: created.targetDelivery.generation,
+          generation: targetDelivery.generation,
           scope: targetScope,
           turnLease: steerPendingLease,
           leaseAttemptId,
@@ -883,15 +847,15 @@ export class AgoraOrchestrator {
             if (steerResult === 'stale' || steerResult === 'rejected') {
               // Definitely NOT sent to the active turn -> release back to `queued` (or `unknown` if generation changed)!
               this.store.releaseInboxLeasesForTurn(steerPendingLease, {
-                messageId: created.targetDelivery.messageId,
+                messageId: targetDelivery.messageId,
                 recipientAgentId: agentId,
               });
-              return this.store.getInboxDelivery(created.targetDelivery.messageId, agentId);
+              return this.store.getInboxDelivery(targetDelivery.messageId, agentId);
             }
             if (steerResult !== 'accepted') {
               // `queued` (no native confirmation) or `unknown` -> NEVER promote onto `exec.turnId` and NEVER confirm on turn completion!
               this.store.promoteInboxDeliveryLease({
-                messageId: created.targetDelivery.messageId,
+                messageId: targetDelivery.messageId,
                 recipientAgentId: agentId,
                 fromTurnLease: steerPendingLease,
                 toTurnLease: steerPendingLease,
@@ -901,7 +865,7 @@ export class AgoraOrchestrator {
                     ? 'Live steer queued by provider without native delivery confirmation'
                     : 'Live steer delivery outcome unknown',
               });
-              return this.store.getInboxDelivery(created.targetDelivery.messageId, agentId);
+              return this.store.getInboxDelivery(targetDelivery.messageId, agentId);
             }
             // Strictly natively confirmed (`accepted`) -> bind to turn lifecycle ONLY if turn is still genuinely running & active!
             const turnRow = this.store.getTurnRecord(exec.turnId);
@@ -912,7 +876,7 @@ export class AgoraOrchestrator {
               this.sessions.isHostSessionOwnedBy(exec.hostSessionId, exec.ownerToken);
             if (turnRow?.terminalStatus === 'running' && stillActiveInSession) {
               this.store.promoteInboxDeliveryLease({
-                messageId: created.targetDelivery.messageId,
+                messageId: targetDelivery.messageId,
                 recipientAgentId: agentId,
                 fromTurnLease: steerPendingLease,
                 toTurnLease: exec.turnId,
@@ -920,7 +884,7 @@ export class AgoraOrchestrator {
               });
             } else if (turnRow?.terminalStatus === 'completed') {
               this.store.promoteInboxDeliveryLease({
-                messageId: created.targetDelivery.messageId,
+                messageId: targetDelivery.messageId,
                 recipientAgentId: agentId,
                 fromTurnLease: steerPendingLease,
                 toTurnLease: exec.turnId,
@@ -928,7 +892,7 @@ export class AgoraOrchestrator {
               });
             } else {
               this.store.promoteInboxDeliveryLease({
-                messageId: created.targetDelivery.messageId,
+                messageId: targetDelivery.messageId,
                 recipientAgentId: agentId,
                 fromTurnLease: steerPendingLease,
                 toTurnLease: exec.turnId,
@@ -940,7 +904,7 @@ export class AgoraOrchestrator {
                     : `Turn ended with status "${turnRow.terminalStatus}" during live steer`,
               });
             }
-            return this.store.getInboxDelivery(created.targetDelivery.messageId, agentId);
+            return this.store.getInboxDelivery(targetDelivery.messageId, agentId);
           });
           // Authoritative external receipt strictly mirrors the committed DB delivery state — NEVER the raw provider return value!
           if (finalDelivery?.status === 'leased' || finalDelivery?.status === 'confirmed') {
@@ -956,10 +920,9 @@ export class AgoraOrchestrator {
     }
     return {
       agentId,
-      messageId: created.targetMsg.messageId,
+      messageId: targetDelivery.messageId,
       status: receiptStatus,
       ...(receiptStatus === 'unknown' && outcomeNote ? { outcomeNote } : {}),
-      managerNotified: manager?.agentId,
     };
   }
 
@@ -1033,34 +996,6 @@ export class AgoraOrchestrator {
   confirmedModel(agentId: string): string | undefined {
     const bound = this.sessions.boundSessions.get(this.workspaceId + ':' + agentId);
     return bound && bound.binding === this.agentBindings.get(agentId) ? bound.openResult.confirmedModel : undefined;
-  }
-
-  activeReview(agentId: string) {
-    for (const turn of this.sessions.activeCoordinationExecutions.values()) {
-      if (turn.agentId === agentId) return turn.review;
-    }
-    return undefined;
-  }
-
-  answeringRequest(agentId: string) {
-    return [...this.sessions.activeCoordinationExecutions.values()].some(t=>t.agentId===agentId && t.answeringRequest);
-  }
-
-  isReviewing(agentId: string) {
-    return !!this.activeReview(agentId);
-  }
-
-  reviewEvidence(caller: AgentPrincipal, artifactId: string) {
-    const { agentId, role } = this.policyGate.assertPrincipalActive(caller);
-    const review = this.activeReview(agentId);
-    if (role === 'worker' || !review?.artifactIds.includes(artifactId)) deny('请只读取本轮分配的交付物');
-    const art = required(this.store.getArtifact(artifactId), 'Artifact', artifactId);
-    const task = required(this.store.getTask(art.taskId), 'Task', art.taskId);
-    if (task.waveId !== review.waveId || task.acceptor !== agentId) deny('交付物已不属于本轮审核');
-    const eligibility = checkArtifactReviewEligibility(this.store, art, task);
-    if (!eligibility.eligible) throw eligibility.error;
-    assertArtifactReviewerIndependent(this.store, art, task, agentId, eligibility.producingAttempt);
-    return {artifactId, versionRef: art.versionRef, criteria: task.acceptanceCriteria || task.title, evidence: art.evidence};
   }
 
   getActiveExecutionContextForAgent(agentId: string): {
@@ -1209,7 +1144,6 @@ export class AgoraOrchestrator {
     return new WaveDriver({
       host: this, sessions: this.sessions, agentBindings: this.agentBindings, lockManager: this.lockManager,
       cancellingWaves: this.cancellingWaves, draining: () => !!this.draining,
-      scheduleNextTimeoutSweep: () => this.scheduleNextTimeoutSweep(),
       notifyWaveWakeups: () => this.notifyWaveWakeups(),
       waitForWaveWakeup: (ms, signal) => this.waitForWaveWakeup(ms, signal),
       getLiveExecutionPromisesForWave: id => this.getLiveExecutionPromisesForWave(id),
@@ -1226,7 +1160,7 @@ export class AgoraOrchestrator {
     return this.dispatch.dispatchCoordinationTurn(agentId, input);
   }
 
-  /** Submits a fixed-version Artifact candidate for independent review (Rev 2.2 Rule D). */
+  /** The only explicit handoff is proof for a pending integration commit. */
   submitArtifact(caller: AgentPrincipal, commandId: string,
     input: Omit<Parameters<WorkspaceStateStore['createArtifact']>[0], 'artifactId'>,
   ): { readonly replayed: boolean; readonly artifact: Artifact } {
@@ -1243,108 +1177,17 @@ export class AgoraOrchestrator {
       }
       if (attempt.taskRevision !== task.revision) conflict('STALE_ATTEMPT_REVISION',
         `Attempt "${attempt.attemptId}" (rev=${attempt.taskRevision}) cannot submit artifact for task "${task.taskId}" (rev=${task.revision})`);
-      if (attempt.retryReason?.startsWith('worktree_merge_reacceptance:')) {
-        conflict('MERGE_REACCEPTANCE_LOCKED',
-          `Attempt "${attempt.attemptId}" is reserved for merge reacceptance and cannot accept replacement artifacts`);
-      }
-      const mergeCheck = validateCandidateAgainstMergeObligations(this.store, task, {
-        mode: 'submit',
-        versionRef: input.versionRef,
-      });
-      if (!mergeCheck.ok) {
-        conflict(mergeCheck.code, mergeCheck.reason);
-      }
-
+      if (!this.parallel.state(task.taskId)?.verify || task.status!=='running' ||
+          this.getActiveExecutionContextForAgent(task.assignee)?.attemptId!==input.attemptId)
+        deny('只接收当前合并验证轮的证据');
+      assertIntegrationVersion(this.store,task,input.versionRef);
       if (!input.versionRef.trim() || (input.evidence?.length ?? 0) > 8000)
         invalid('INVALID_DELIVERY', 'A version and at most 8000 characters of evidence are required');
-      const evidence = this.parallel.evidence(task, input, this.sessions.activeTaskExecutions.get(input.attemptId));
+      const evidence = this.parallel.evidence(task, input);
       const artifact = this.store.createArtifact({ ...input, evidence });
-      this.store.setSetting('artifact.submitter:' + artifact.artifactId, verified.agentId);
-      const hasQueuedResume = this.store
-        .listResumeIntents('queued')
-        .some((r) => r.taskId === task.taskId && r.taskRevision === task.revision);
-      if (task.status !== 'succeeded' && task.status !== 'cancelled' && attempt.status === 'succeeded' && !hasQueuedResume) {
-        this.store.updateTask(task.taskId, { status: 'awaiting_review' });
-      }
       return artifact;
     });
     return { replayed, artifact: result };
-  }
-
-  /** Review only the latest independent, fixed-version candidate and recheck eligibility inside the transaction. */
-  reviewArtifact(
-    acceptor: AgentPrincipal,
-    commandId: string,
-    input: { readonly artifactId: string; readonly verdict: 'accepted' | 'rejected'; readonly note?: string },
-  ): { readonly replayed: boolean; readonly artifact: Artifact; readonly taskStatus: string } {
-    const verified = this.policyGate.assertPrincipalActive(acceptor);
-    const actorKey = formatAgentActorKey(verified.agentId);
-    const { replayed, result } = command(this.store, actorKey, commandId, 'artifact.review', input, () => {
-      const art = required(this.store.getArtifact(input.artifactId), 'Artifact', input.artifactId);
-      const task = required(this.store.getTask(art.taskId), 'Task', art.taskId);
-      const review = this.activeReview(verified.agentId);
-      if (review && (!review.artifactIds.includes(art.artifactId) || task.waveId !== review.waveId))
-        deny('验收范围仅限调度器分配的本轮交付物');
-      // CE2: Unconditionally forbid self-review across ALL roles (author/assignee, actual executor, submitter),
-      // and forbid ANY role (including Chief) from bypassing the designated acceptor.
-      const producingAttempt = this.store.getAttempt(art.attemptId);
-      assertArtifactReviewerIndependent(this.store, art, task, verified.agentId, producingAttempt);
-      if (task.acceptor !== verified.agentId)
-        deny(`Agent "${verified.agentId}" is not the designated acceptor "${task.acceptor}" for task "${task.taskId}"`);
-      if (verified.role === 'worker') deny('Workers return feedback through direct collaboration');
-
-      // Unified final-acceptance eligibility gate (shared with collectPendingCoordinationJobs, re-checked atomically here!)
-      const eligibility = checkArtifactReviewEligibility(this.store, art, task, input.verdict);
-      if (!eligibility.eligible) {
-        throw eligibility.error;
-      }
-      assertArtifactReviewerIndependent(this.store, art, task, verified.agentId, eligibility.producingAttempt);
-
-      const { changed, artifact: updated } = this.store.recordArtifactVerdict(
-        art.artifactId,
-        input.verdict,
-        actorKey,
-        input.note,
-      );
-      if (!changed) {
-        throw new AlreadyDecidedError('Artifact', art.artifactId, updated.verdict);
-      }
-      const parallelPendingIntegration = this.parallel.review(task, updated);
-      if (updated.verdict === 'accepted' && !parallelPendingIntegration) {
-        reconcileMergeReacceptanceOnAcceptance(this.store, task, updated);
-      } else if (updated.verdict === 'rejected') {
-        markMergeReacceptanceRejected(this.store, task.taskId, updated.artifactId);
-      }
-
-      if (parallelPendingIntegration) {
-        // Approval of a branch does not satisfy a dependency on the integrated result.
-        this.store.updateTask(task.taskId, { status: 'pending' });
-        return { artifact: updated, taskStatus: 'pending' };
-      }
-      const nextTask =
-        updated.verdict === 'accepted'
-          ? this.store.updateTask(task.taskId, { status: 'succeeded' })
-          : this.store.updateTask(task.taskId, { status: 'ready', bumpRevision: true });
-      if (updated.verdict === 'accepted') {
-        this.waitGroupEngine.onTargetTaskSucceeded(task.taskId);
-      } else {
-        const previous = this.store.listArtifacts(task.taskId).filter(a => a.verdict === 'rejected').at(-2);
-        // An unchanged submission cannot benefit from another automatic round.
-        // This is per deliverable, not a limit on iterations with new evidence.
-        if (previous && previous.versionRef === updated.versionRef && previous.kind === updated.kind &&
-            previous.checksPassed === updated.checksPassed && previous.evidence === updated.evidence) {
-          this.waitGroupEngine.pauseTask(actorKey, 'stalled:' + updated.artifactId, task.taskId);
-          const reason = '同一版本、证据和检查结果再次被退回。请补充修改方向后恢复任务。';
-          this.store.setSetting('reviewHold:' + task.taskId, reason);
-          this.store.appendEvent('review.stalled', {
-            taskId: task.taskId, waveId: task.waveId, artifactId: updated.artifactId, reason,
-          });
-          return { artifact: updated, taskStatus: 'paused' };
-        }
-      }
-      return { artifact: updated, taskStatus: nextTask.status };
-    });
-    return { replayed, ...result };
   }
 
   private async handleToolApproval(
@@ -1422,7 +1265,6 @@ export class AgoraOrchestrator {
   async sweepTimeouts(now = this.clock.now()): Promise<{
     readonly expiredApprovals: string[];
     readonly expiredUserInputs: string[];
-    readonly evaluatedWaitGroups: number;
   }> {
     const expiredApprovals = await this.approvalHub.sweepExpiredApprovals(now, async (hostSessionId, ref, decision) => {
       const bound = this.sessions.boundSessions.get(hostSessionId);
@@ -1430,15 +1272,13 @@ export class AgoraOrchestrator {
       return bound.provider.respondApproval(hostSessionId, ref, decision);
     });
     const expiredUserInputs = this.approvalHub.sweepExpiredUserInputs(now);
-    const wgResults = this.waitGroupEngine.sweepDeadlines(now);
-    if (expiredApprovals.length > 0 || expiredUserInputs.length > 0 || wgResults.length > 0) {
+    if (expiredApprovals.length > 0 || expiredUserInputs.length > 0) {
       this.notifyWaveWakeups();
     }
     this.scheduleNextTimeoutSweep();
     return {
       expiredApprovals,
       expiredUserInputs,
-      evaluatedWaitGroups: wgResults.length,
     };
   }
 

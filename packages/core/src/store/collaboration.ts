@@ -20,10 +20,6 @@ export abstract class CollaborationStore extends SqlStore {
     });
   }
 
-  getChannelMessage(messageId: string): ChannelMessage | null {
-    return this.one('channel_messages', { messageId });
-  }
-
   listChannelMessages(scopeId?: string, limit = 200, minSeq = 0, viewer?: ActorKey): ChannelMessage[] {
     if (!scopeId) return this.select('channel_messages', {}, 'workspace_seq DESC', limit).reverse();
     const recent = this.select('channel_messages', { scopeId }, 'workspace_seq DESC', limit);
@@ -463,17 +459,6 @@ export abstract class CollaborationStore extends SqlStore {
       .prepare(`SELECT MIN(expires_at) AS ts FROM user_inputs WHERE workspace_id = ? AND status = 'pending' AND expires_at IS NOT NULL`)
       .get(this.workspaceId) as { ts: number | null } | undefined;
     consider(uiRow?.ts);
-
-    const wgRow = this.db
-      .prepare(
-        `SELECT MIN(wg.deadline_at) AS ts
-         FROM wait_groups wg
-         LEFT JOIN tasks t ON t.workspace_id = wg.workspace_id AND t.task_id = wg.task_id
-         WHERE wg.workspace_id = ? AND wg.status = 'collecting' AND wg.deadline_at IS NOT NULL
-           AND (t.status IS NULL OR t.status != 'paused')`,
-      )
-      .get(this.workspaceId) as { ts: number | null } | undefined;
-    consider(wgRow?.ts);
 
     return earliest;
   }

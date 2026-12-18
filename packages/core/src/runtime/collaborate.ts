@@ -71,12 +71,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   const actorKey = formatAgentActorKey(actor.agentId);
   const pending = { waiting:true, next:'结果会自动送达，本轮简短确认即可。' };
   function wait(tasks: StoredTask[]) {
-    org.waitGroupEngine.requestInternalDependencies(actor, commandId + ':wait', {
-      taskId, originTurnId: active!.turnId, quorum: { mode: 'all', threshold: tasks.length },
-      items: tasks.map(t => ({targetTaskId: t.taskId, handlerAgentId: t.assignee})),
-    });
-    // A background task may have completed before its caller decided to wait.
-    for (const t of tasks) if (t.status === 'succeeded') org.waitGroupEngine.onTargetTaskSucceeded(t.taskId);
+    org.waitGroupEngine.join(parent!, active!.turnId, tasks);
     return pending;
   }
   const { replayed, result } = store.executeIdempotentCommand({ actorKey, commandId, commandType: 'collaborate',
@@ -94,7 +89,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         });
         if (group) return wait(tasks);
         if (tasks.every(t => (!t.required && ['failed','cancelled','timed_out'].includes(t.status)) ||
-            (t.status === 'succeeded' && !findTargetTaskInvalidation(store, t.taskId, {requireCompletedArtifact:true})))) {
+            (t.status === 'succeeded' && !findTargetTaskInvalidation(store, t.taskId)))) {
           return {waiting:false, results:tasks.map(t => {
             if (t.status !== 'succeeded') return {taskId:t.taskId, status:t.status};
             const a = store.listArtifacts(t.taskId).at(-1)!;
@@ -158,8 +153,6 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       for (let t: StoredTask | null = parent; t;) {
         if (ancestry.has(t.assignee)) deny('检测到协作循环');
         ancestry.add(t.assignee);
-        if (write && !readOnly && !t.delivery && agents.includes(t.acceptor))
-          deny('独立验收人不能参与实现。可请其只读评审，或另选执行者');
         t = t.helper ? store.getTask(t.helper.parent) : null;
       }
       const tasks = members.map((m,index) => {
@@ -179,14 +172,11 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
             deny('Cannot delegate work beyond your write scope');
           if (actor.role === 'worker' && targetDir) narrowScope(actor.fileScope.writableRoots, targetDir);
         }
-        const acceptor = m.role === 'pm' ? store.listPrincipals().find(p => p.active && p.role === 'chief')!.agentId :
-          policyGate.projectCoordinator(projectId).agentId;
         const goal = selected[index]!.text ?? text;
         const task = store.createTask({ waveId, projectId, title: goal, acceptanceCriteria: goal, targetDir,
           required: typeof args.required === 'boolean' ? args.required : write,
           helper: { parent: taskId, action, itemId, itemRevision, background: args.wait === false },
-          assignee: m.agentId, acceptor, readOnly: !writable,
-          delivery: 'auto' });
+          assignee: m.agentId, acceptor: actor.agentId, readOnly: !writable });
         if (!args.worktree && targetDir && (args.scopeDir || targetDir !== store.getProject(projectId)?.rootDir))
           store.setSetting('narrowScope:' + task.taskId, targetDir);
         return task;
@@ -202,31 +192,27 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
  * read-only task and dependency path used by in-task collaboration. */
 export function queueReviewSummary(org: Pick<AgoraOrchestrator,'store'|'waitGroupEngine'>, agentId: string, waveId: string, turnId: string) {
   const { store, waitGroupEngine } = org;
-  const tasks = store.listTasks({waveId});
+  const tasks = store.listTasks({waveId}).filter(t => t.acceptor === agentId &&
+    store.getSetting<{summarize?: boolean}>('consult:' + t.taskId)?.summarize);
   const first = tasks[0];
-  if (!first || !tasks.every(t => t.projectId === first.projectId &&
-      t.acceptor === agentId && store.getSetting('consult:' + t.taskId))) return;
-  if (tasks.length === 1 && !store.getSetting<{summarize?: boolean}>('consult:' + first.taskId)?.summarize) return;
-  const chief = required(store.getPrincipal(agentId), 'Chief', agentId);
+  if (!first) return;
   const project = required(store.getProject(first.projectId), 'Project', first.projectId);
   const reviewers = tasks.map(t => t.assignee);
   const itemIds = new Set<string>();
   const parent = store.createTask({
     waveId, projectId:first.projectId, title:store.getWave(waveId)!.goal, assignee:agentId,
-    acceptor:project.pmAgentId ?? agentId, readOnly:true, delivery:'auto', status:'waiting_dependency',
-    acceptanceCriteria:'已有首轮独立意见，审阅人 ' + JSON.stringify(reviewers) + '。只与受邀者按要求互审。给出简明建议和当前真正需要决定的事。',
+    acceptor:project.pmAgentId ?? agentId, readOnly:true, status:'waiting_dependency',
+    acceptanceCriteria:'已有首轮独立意见，审阅人 ' + JSON.stringify(reviewers) + '。汇总有效意见，标明失败和未核实项。没有有效意见时明确说明评审未完成。',
   });
   store.setSetting('chiefTask:' + parent.taskId, true);
-  for (const t of tasks) {
+  const children = tasks.map(t => store.updateTask(t.taskId, {helper:{parent:parent.taskId,action:'review'}}));
+  for (const t of children) {
     const item = store.getSetting<{item?:{itemId:string;content:Record<string,unknown>}}>('consult:' + t.taskId)?.item;
     if (!item || itemIds.has(item.itemId)) continue;
     store.upsertBoardItem({scopeId:sharedBoard(store,parent), itemId:item.itemId,
       content:item.content, updatedBy:formatAgentActorKey(agentId), expectedRevision:0});
     itemIds.add(item.itemId);
   }
-  waitGroupEngine.requestInternalDependencies(chief, 'summarize:' + waveId, {
-    taskId:parent.taskId, originTurnId:turnId, quorum:{mode:'all',threshold:tasks.length},
-    items:tasks.map(t=>({targetTaskId:t.taskId,handlerAgentId:t.assignee})),
-  });
+  waitGroupEngine.join(parent,turnId,children);
   waitGroupEngine.markOriginTurnEnded(turnId);
 }

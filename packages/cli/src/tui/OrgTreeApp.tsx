@@ -196,13 +196,12 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ...(task.fileCount !== undefined ? ['可识别变更文件  ' + task.fileCount] : []),
     ...(task.startupError ? [task.startupError] : []),
     ...(task.turnError ? [task.turnError] : []),
-    ...(task.reviewHold ? [task.reviewHold] : []),
     ...(task.readOnly ? ['只读任务'] : []),
     ...(task.worktree ? [task.worktree.id + ' · ' + {
       preparing: '准备依赖', writing: '独立副本', approved: '待合并', verifying: '验证合并版本',
     }[task.worktree.phase]] : []),
     ...(task.worktree?.issue ? [task.worktree.issue] : []),
-    '验收人  ' + task.acceptor, ...(task.acceptanceCriteria !== task.title ? ['验收要求  ' + (task.acceptanceCriteria || '未指定')] : []),
+    ...(task.acceptanceCriteria !== task.title ? ['验收要求  ' + (task.acceptanceCriteria || '未指定')] : []),
     '任务  ' + task.taskId, '目标  ' + task.waveId, task.title,
   ] : panel === 'task' ? ['任务已移除'] : panel === 'request' ? [alert ?? '请求已处理'] : panel === 'help' ? helpRows : [];
   const detailRows = detail.flatMap(line => wrapRows(line, width));

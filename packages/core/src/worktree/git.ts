@@ -1,9 +1,9 @@
-import { conflict, invalid } from '../support.js';
+import { conflict } from '../support.js';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { join, resolve, isAbsolute } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { WorktreeRecord } from '@agora/protocol';
 import { AgoraCoreError } from '../errors.js';
 import type { WorktreeOperationIntentRecord } from '../store/records.js';
@@ -349,31 +349,4 @@ export function isProcessAlive(pid: number): boolean {
     const code = (error as NodeJS.ErrnoException).code;
     return code === 'EPERM';
   }
-}
-
-export function assertSafeRelativePath(relPath: string): string {
-  const normalized = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
-  if (
-    !normalized ||
-    isAbsolute(normalized) ||
-    normalized.includes('\0') ||
-    normalized.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')
-  ) {
-    invalid('INVALID_SNAPSHOT_PATH', `Unsafe relative file path "${relPath}" in snapshot`);
-  }
-  return normalized;
-}
-
-function digestFiles(paths: readonly string[], read: (path: string) => Buffer | string) {
-  const hash = createHash('sha256');
-  for (const path of paths) {
-    const data = read(path);
-    const bytes = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
-    hash.update(`FILE:${path}\n${bytes.length}\n`).update(bytes).update('\n');
-  }
-  return hash.digest('hex');
-}
-
-export function computeFileMapDigest(files: Readonly<Record<string, string | Buffer>>): string {
-  return digestFiles(Object.keys(files).sort(), key => files[key]!);
 }

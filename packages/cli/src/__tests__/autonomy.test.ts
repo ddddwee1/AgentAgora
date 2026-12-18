@@ -27,7 +27,7 @@ function fixture(onTurn:(id:string, call:Call, prompt:string, cancelled:()=>bool
   }});
   const org = openWorkspace({workspaceId:'sample',rootDir:root,dbPath:join(root,'state.sqlite'),clock:new ManualClock(),
     providers:{'agy-acp':mock,'codex-app-server':mock}});
-  const auth = new AgentTokenAuthority('local-autonomy-fixture', p => org.activeReview(p.agentId)?.session);
+  const auth = new AgentTokenAuthority('local-autonomy-fixture');
   const router = new RoleScopedMcpRouter(org,auth);
   onTestFinished(async () => { await org.shutdown(); rmSync(root,{force:true,recursive:true}); });
   const user = new UserWorkspace(org);
@@ -269,7 +269,11 @@ it('releases the only execution slot and resumes exactly once across a long seri
     expect(request).not.toHaveProperty('taskIds');
     expect(call('wait',{})).toMatchObject({waiting:true});
   });
+  const lookups=vi.spyOn(a.org.store,'listWorktreeRecords');
   const result=await a.run('repeated reviews',true);
+  // Listing the task receipts is linear. Checking prior results must not enumerate
+  // the entire worktree history for every result on every resume.
+  expect(lookups.mock.calls.length).toBeLessThan(8 * a.turns.length);
   expect(a.errors).toEqual([]);
   expect(result).toMatchObject({status:'succeeded'});
   expect(a.turns).toHaveLength(65);
@@ -368,4 +372,72 @@ it('hands the only resident slot from Chief to a reviewer and back',async()=>{
   expect(await a.run('review',true)).toMatchObject({status:'succeeded'});
   expect(a.errors).toEqual([]);
   expect(a.turns).toEqual(['chief','main/critic','chief']);
+});
+
+it.each([false,true])('summarizes optional replies even when one reviewer failed, named=%s',async chief=>{
+  let summary='';
+  const a=fixture((id,call,prompt)=>{
+    if(id==='main/a') throw new Error('unavailable');
+    if(id!=='chief')return;
+    if(prompt.includes('acceptedResults=')){summary=prompt;return;}
+    call('review',{members:[{id:'main/a'},{id:'main/b'}],text:'check',required:false});
+  },'main: {rootDir: ., workers: {a: {}, b: {}}}');
+  const result=await new UserWorkspace(a.org).submit('user:test','panel',{text:'review',chief});
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(summary).toContain('done by main/b');
+  expect(summary).toContain('failed');
+  expect(a.turns.filter(t=>t==='chief')).toHaveLength(2);
+});
+
+it.each([false,true])('joins a cross-project review once, separate calls=%s',async separate=>{
+  const a=fixture((id,call,prompt)=>{
+    if(id!=='chief')return;
+    const members=[{id:'left/a'},{id:'right/b'}];
+    if(prompt.includes('acceptedResults=')){
+      for(const m of members)expect(prompt).toContain('done by '+m.id);
+      return;
+    }
+    if(separate)for(const m of members)call('review',{agent:m.id,text:'check'});
+    else call('review',{members,text:'check'});
+  },'left: {rootDir: ., workers: {a: {}}}\n  right: {rootDir: ., workers: {b: {}}}');
+  const result=await new UserWorkspace(a.org).submit('user:test','panel',{text:'review'});
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(a.turns).toEqual(['chief','left/a','right/b','chief']);
+  expect(a.org.store.listTasks().every(t=>t.readOnly)).toBe(true);
+});
+
+it('lets multiple direct questions return without an implicit summary',async()=>{
+  const a=fixture((id,call)=>{
+    if(id==='chief'&&a.turns.length===1)call('ask',{members:[{id:'main/a'},{id:'main/b'}],text:'check'});
+  },'main: {rootDir: ., workers: {a: {}, b: {}}}');
+  const result=await new UserWorkspace(a.org).submit('user:test','ask',{text:'ask'});
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(a.turns).toEqual(['chief','main/a','main/b']);
+  expect(a.org.store.listTasks().every(t=>!t.required)).toBe(true);
+});
+
+it('delivers a human correction only to the addressed member',async()=>{
+  const a=fixture(()=>{},'main: {rootDir: ., workers: {a: {}}}');
+  await a.org.intervene('user:test','main/a','only for A');
+  expect(a.org.store.listInboxDeliveries().map(d=>d.recipientAgentId)).toEqual(['main/a']);
+});
+
+it('collects a PM and a worker from distinct roots without copying a private board or spawning a proxy',async()=>{
+  const members=[{id:'left/pm'},{id:'right/b'}];
+  const a=fixture((id,call,prompt)=>{
+    if(id!=='chief')return;
+    if(prompt.includes('acceptedResults=')){
+      for(const m of members) expect(prompt).toContain('done by '+m.id);
+      return;
+    }
+    expect(()=>call('review',{members,text:'check',itemId:'private'})).toThrow();
+    expect(a.org.store.listTasks()).toHaveLength(0);
+    call('review',{members,text:'check',required:true});
+  },'left: {rootDir: front}\n  right: {rootDir: back, workers: {b: {}}}');
+  const result=await new UserWorkspace(a.org).submit('user:test','cross',{text:'check'});
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(a.turns).toEqual(['chief','left/pm','right/b','chief']);
+  expect(a.org.store.listPrincipals().filter(p=>p.tenure==='ephemeral')).toEqual([]);
 });

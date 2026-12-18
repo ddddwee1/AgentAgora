@@ -5,7 +5,6 @@ import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/t
 import { parseAgoraConfig, type AgentPrincipal } from '@agora/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ManualClock } from '../clock.js';
-import { PolicyForbiddenError } from '../errors.js';
 import { AgoraOrchestrator } from '../orchestrator.js';
 
 function makeChief(workspaceId: string, rootDir: string): AgentPrincipal {
@@ -148,167 +147,6 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
     });
   });
 
-  describe('2. CE2 Unconditional No-Self-Review & Strict Designated Acceptor', () => {
-    it('forbids Chief from bypassing a task designated acceptor (PM)', async () => {
-      const { orch, chief, pm1, w1, wave } = createFixture();
-      try {
-        const task = orch.store.createTask({
-          taskId: 'task-ce2-bypass',
-          waveId: wave.waveId,
-          projectId: 'p1',
-          title: 'Worker task accepted by PM',
-          assignee: w1.agentId,
-          acceptor: pm1.agentId,
-          acceptanceCriteria: 'PM must review',
-        });
-        const run = await orch.dispatchTaskAttempt(task.taskId, { prompt: 'do work' });
-        const { artifact } = orch.submitArtifact(w1, 'sub-bypass', {
-          taskId: task.taskId,
-          attemptId: run.attempt.attemptId,
-          kind: 'report',
-          versionRef: 'v1',
-          checksPassed: true,
-        });
-
-        // Chief MUST NOT bypass designated acceptor p1/pm!
-        expect(() =>
-          orch.reviewArtifact(chief, 'chief-bypass-accept', {
-            artifactId: artifact.artifactId,
-            verdict: 'accepted',
-          }),
-        ).toThrow(PolicyForbiddenError);
-        expect(orch.store.getArtifact(artifact.artifactId)?.verdict).toBe('pending');
-
-        // Designated acceptor p1/pm succeeds cleanly.
-        const reviewed = orch.reviewArtifact(pm1, 'pm-accept', {
-          artifactId: artifact.artifactId,
-          verdict: 'accepted',
-        });
-        expect(reviewed.artifact.verdict).toBe('accepted');
-        expect(reviewed.taskStatus).toBe('succeeded');
-      } finally {
-        await orch.shutdown();
-      }
-    });
-
-    it('unconditionally forbids self-review for Chief, Worker, and PM roles (author/executor/submitter)', async () => {
-      const { orch, chief, pm1, w1, w2, wave } = createFixture();
-      try {
-        // Case A: Chief as both assignee and acceptor -> MUST NOT self-review!
-        const chiefTask = orch.store.createTask({
-          taskId: 'task-ce2-chief-self',
-          waveId: wave.waveId,
-          projectId: 'p1',
-          title: 'Chief self task',
-          assignee: chief.agentId,
-          acceptor: chief.agentId,
-          acceptanceCriteria: 'ok',
-          readOnly: true,
-        });
-        const chiefRun = await orch.dispatchTaskAttempt(chiefTask.taskId, { prompt: 'chief work' });
-        const chiefArt = orch.submitArtifact(chief, 'sub-chief-self', {
-          taskId: chiefTask.taskId,
-          attemptId: chiefRun.attempt.attemptId,
-          kind: 'report',
-          versionRef: 'chief-v1',
-          checksPassed: true,
-        }).artifact;
-        expect(() =>
-          orch.reviewArtifact(chief, 'rev-chief-self', {
-            artifactId: chiefArt.artifactId,
-            verdict: 'accepted',
-          }),
-        ).toThrow(PolicyForbiddenError);
-
-        // Case B: Worker as both assignee and acceptor -> MUST NOT self-review!
-        const workerSelfTask = orch.store.createTask({
-          taskId: 'task-ce2-worker-self',
-          waveId: wave.waveId,
-          projectId: 'p1',
-          title: 'Worker self task',
-          assignee: w1.agentId,
-          acceptor: w1.agentId,
-          acceptanceCriteria: 'ok',
-        });
-        const wRun = await orch.dispatchTaskAttempt(workerSelfTask.taskId, { prompt: 'worker work' });
-        const wArt = orch.submitArtifact(w1, 'sub-w-self', {
-          taskId: workerSelfTask.taskId,
-          attemptId: wRun.attempt.attemptId,
-          kind: 'report',
-          versionRef: 'w-v1',
-          checksPassed: true,
-        }).artifact;
-        expect(() =>
-          orch.reviewArtifact(w1, 'rev-w-self', {
-            artifactId: wArt.artifactId,
-            verdict: 'accepted',
-          }),
-        ).toThrow(PolicyForbiddenError);
-
-        // Case C: Actual executor/submitter reassigned away from task.assignee, yet set as acceptor -> STILL FORBIDDEN!
-        const reassignedTask = orch.store.createTask({
-          taskId: 'task-ce2-executor-reassigned',
-          waveId: wave.waveId,
-          projectId: 'p1',
-          title: 'Reassigned after execution',
-          assignee: w1.agentId,
-          acceptor: w1.agentId,
-          acceptanceCriteria: 'ok',
-        });
-        const execRun = await orch.dispatchTaskAttempt(reassignedTask.taskId, { prompt: 'exec by w1' });
-        const execArt = orch.submitArtifact(w1, 'sub-exec-w1', {
-          taskId: reassignedTask.taskId,
-          attemptId: execRun.attempt.attemptId,
-          kind: 'report',
-          versionRef: 'exec-v1',
-          checksPassed: true,
-        }).artifact;
-        // Reassign task.assignee to w2 while w1 remains producingAttempt.executorAgentId & submitter & acceptor!
-        orch.store.updateTask(reassignedTask.taskId, { assignee: w2.agentId });
-        expect(() =>
-          orch.reviewArtifact(w1, 'rev-exec-self', {
-            artifactId: execArt.artifactId,
-            verdict: 'accepted',
-          }),
-        ).toThrow(PolicyForbiddenError);
-
-        // Case D: PM self-review remains forbidden even if acceptor === pm1
-        const pmSelfTask = orch.store.createTask({
-          taskId: 'task-ce2-pm-self',
-          waveId: wave.waveId,
-          projectId: 'p1',
-          title: 'PM self task',
-          assignee: pm1.agentId,
-          acceptor: pm1.agentId,
-          acceptanceCriteria: 'ok',
-        });
-        const pmAtt = orch.store.createAttempt({
-          taskId: pmSelfTask.taskId,
-          taskRevision: 1,
-          executorAgentId: pm1.agentId,
-          turnId: 'turn-pm-self',
-        });
-        orch.store.updateAttemptStatus(pmAtt.attemptId, 'succeeded');
-        orch.store.updateTask(pmSelfTask.taskId, { status: 'awaiting_review' });
-        const pmArt = orch.submitArtifact(pm1, 'sub-pm-self', {
-          taskId: pmSelfTask.taskId,
-          attemptId: pmAtt.attemptId,
-          kind: 'report',
-          versionRef: 'pm-v1',
-          checksPassed: true,
-        }).artifact;
-        expect(() =>
-          orch.reviewArtifact(pm1, 'rev-pm-self', {
-            artifactId: pmArt.artifactId,
-            verdict: 'accepted',
-          }),
-        ).toThrow(PolicyForbiddenError);
-      } finally {
-        await orch.shutdown();
-      }
-    });
-  });
-
   describe('3. Session Isolation: No Cross-Task Hot Reuse & No __review__ Cold Resume Sharing', () => {
     it('closes and reopens a fresh session instead of hot-reusing across different tasks in the same cwd', async () => {
       const { orch, pm1, w1, wave, openCalls, closeCalls } = createFixture();
@@ -341,97 +179,16 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
         expect(openCalls[1]?.resumeNativeSessionId).toBeUndefined();
 
         const saved = orch.store.getSessionCheckpoint('ws-m1:p1/w1');
+        orch.store.updateTask(tA.taskId,{status:'ready'});
         await orch.dispatchTaskAttempt(tA.taskId, { prompt: 'return to A' });
         expect(openCalls[2]?.resumeNativeSessionId).toBeTruthy();
         expect(openCalls[2]?.resumeNativeSessionId).not.toBe(saved?.nativeSessionId);
         orch.store.clearSessionCheckpoint('ws-m1:p1/w1');
+        orch.store.updateTask(tB.taskId,{status:'ready'});
         await orch.dispatchTaskAttempt(tB.taskId, { prompt: 'after reset' });
         expect(openCalls[3]?.resumeNativeSessionId).toBeUndefined();
       } finally {
         await orch.shutdown();
-      }
-    });
-
-    it('eliminates __review__ sharing for both hot reuse and cold resume across distinct artifact reviews', async () => {
-      const { orch, chief, pm1, clock, dbPath, mock, openCalls } = createFixture();
-      let orchClosed = false;
-      try {
-        // Hot reuse test: PM reviews art-1 then art-2 -> MUST open distinct sessions!
-        await orch.dispatchCoordinationTurn(pm1.agentId, {
-          waveId: 'wave-m1',
-          prompt: '[COORD:REVIEW_ARTIFACT] artifactId=art-111 taskId=task-1 versionRef=v1 checksPassed=true kind=report',
-        });
-        const cp1 = orch.store.getSessionCheckpoint('ws-m1:p1/pm');
-        expect(cp1?.lastTaskId).not.toBe('__review__');
-
-        await orch.dispatchCoordinationTurn(pm1.agentId, {
-          waveId: 'wave-m1',
-          prompt: '[COORD:REVIEW_ARTIFACT] artifactId=art-222 taskId=task-2 versionRef=v2 checksPassed=true kind=report',
-        });
-        expect(openCalls).toHaveLength(2);
-        expect(openCalls[1]?.resumeNativeSessionId).toBeUndefined();
-
-        // Cold resume test: Restart orchestrator on same SQLite DB, then review art-3 -> MUST NOT cold-resume art-2!
-        await orch.shutdown();
-        orchClosed = true;
-        const orch2 = new AgoraOrchestrator({
-          workspaceId: 'ws-m1',
-          dbPath,
-          worktreeBaseDir: join(tempDir, 'vault'),
-          config: parseAgoraConfig({}),
-          clock,
-          providers: { 'scripted-mock': mock },
-        });
-        orch2.registerAgent(chief, { engineKind: 'scripted-mock' });
-        orch2.registerAgent(pm1, { engineKind: 'scripted-mock' });
-        orch2.boot();
-        let orch2Closed = false;
-        try {
-          await orch2.dispatchCoordinationTurn(pm1.agentId, {
-            waveId: 'wave-m1',
-            prompt: '[COORD:REVIEW_ARTIFACT] artifactId=art-333 taskId=task-3 versionRef=v3 checksPassed=true kind=report',
-          });
-          expect(openCalls).toHaveLength(3);
-          expect(openCalls[2]?.resumeNativeSessionId).toBeUndefined();
-
-          // Legacy '__review__' checkpoint in DB must fail-closed across restart (never cold-resumed)
-          await orch2.shutdown();
-          orch2Closed = true;
-          const orch3 = new AgoraOrchestrator({
-            workspaceId: 'ws-m1',
-            dbPath,
-            worktreeBaseDir: join(tempDir, 'vault'),
-            config: parseAgoraConfig({}),
-            clock,
-            providers: { 'scripted-mock': mock },
-          });
-          orch3.registerAgent(chief, { engineKind: 'scripted-mock' });
-          orch3.registerAgent(pm1, { engineKind: 'scripted-mock' });
-          orch3.boot();
-          try {
-            orch3.store.upsertSessionCheckpoint({
-              hostSessionId: 'ws-m1:p1/pm',
-              agentId: pm1.agentId,
-              engineKind: 'scripted-mock',
-              nativeSessionId: 'legacy-review-session',
-              principalGeneration: pm1.generation,
-              lastTaskId: '__review__',
-              cwd: openCalls[0]!.cwd,
-            });
-            await orch3.dispatchCoordinationTurn(pm1.agentId, {
-              waveId: 'wave-m1',
-              prompt: '[COORD:REVIEW_ARTIFACT] artifactId=art-444 taskId=task-4 versionRef=v4 checksPassed=true kind=report',
-            });
-            expect(openCalls).toHaveLength(4);
-            expect(openCalls[3]?.resumeNativeSessionId).toBeUndefined();
-          } finally {
-            await orch3.shutdown();
-          }
-        } finally {
-          if (!orch2Closed) await orch2.shutdown();
-        }
-      } finally {
-        if (!orchClosed) await orch.shutdown();
       }
     });
 

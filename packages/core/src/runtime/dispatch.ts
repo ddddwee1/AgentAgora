@@ -17,15 +17,11 @@ import { type InboxDeliveryRecord, type StoredTask, WorkspaceStateStore } from '
 import {
   WaitGroupEngine,
   assertResumeTargetsValid,
-  captureAdoptedTargetsSnapshot,
-  haveAdoptedTargetsChanged,
-  type AdoptedTargetSnapshot,
 } from '../waitgroup/waitgroup-engine.js';
 import { ParallelWorktrees } from '../worktree/parallel-worktrees.js';
-import { collectDelivery, observeDelivery, deliveryMode } from './delivery.js';
+import { collectDelivery, observeDelivery } from './delivery.js';
 import { observeCheckout } from '../worktree/git.js';
 import { canWriteTask } from './write-scope.js';
-import { prepareRejectedMergeRework } from '../worktree/reacceptance.js';
 import { WorktreeManager } from '../worktree/worktree-manager.js';
 import type { AgentRuntimeBinding } from '../org/runtime.js';
 import { SessionRegistry, startExecution, type ActiveCoordinationExecution, type ActiveTaskExecution, type BoundSessionRecord, type SessionIsolationContext } from './sessions.js';
@@ -43,7 +39,7 @@ interface DispatchHost {
   readonly approvalHub: ApprovalHub;
   readonly policyGate: Pick<PolicyGate, 'validatePmTask'>;
   readonly models: Pick<MemberModels, 'requireReady' | 'block'>;
-  readonly parallel: Pick<ParallelWorktrees, 'assertBound' | 'state' | 'deliver' | 'evidence'>;
+  readonly parallel: Pick<ParallelWorktrees, 'assertBound' | 'state' | 'deliver' | 'evidence' | 'ownership'>;
   readonly worktreeManager: Pick<WorktreeManager, 'findUnsettledOperation'>;
   readonly reconciliationManager: Pick<ReconciliationManager, 'markNeedsReconciliation'>;
   readonly waitGroupEngine: Pick<WaitGroupEngine, 'markOriginTurnEnded' | 'onHumanBlockResolved' | 'onTargetTaskSucceeded'>;
@@ -235,18 +231,11 @@ export class TurnDispatcher {
         conflict('STALE_TASK_REVISION',
           `ResumeIntent "${ri.intentId}" revision (${ri.taskRevision}) != current task revision (${taskBefore.revision})`);
       }
-      assertResumeTargetsValid(store, {
-        waitGroupId: ri.waitGroupId,
-        requesterTaskId: taskBefore.taskId,
-        requireCompletedArtifact: true,
-      });
       preReserveWaitGroupId = ri.waitGroupId;
-    } else {
-      assertResumeTargetsValid(store, {
-        requesterTaskId: taskBefore.taskId,
-        requireCompletedArtifact: true,
-      });
     }
+    const preReserveTargetSnapshot = assertResumeTargetsValid(store, {
+      requesterTaskId:taskBefore.taskId, waitGroupId:preReserveWaitGroupId,
+    });
 
     const wave = required(store.getWave(taskBefore.waveId), 'Wave', taskBefore.waveId);
     if (wave.cancelledByUser || cancellingWaves.has(wave.waveId))
@@ -274,10 +263,6 @@ export class TurnDispatcher {
 
     // Capture pre-reserve dependency target snapshot (including empty `[]`) and same-revision queued ResumeIntents
     // BEFORE waiting on `reserve(...)` so 0->1 dependency adoption or queued resume arrival during reserve yields cleanly!
-    const preReserveTargetParams = preReserveWaitGroupId
-      ? { waitGroupId: preReserveWaitGroupId, requesterTaskId: taskBefore.taskId }
-      : { requesterTaskId: taskBefore.taskId };
-    const preReserveTargetSnapshot: AdoptedTargetSnapshot[] = captureAdoptedTargetsSnapshot(store, preReserveTargetParams);
     const preReserveQueuedResumeIds = new Set(
       store
         .listResumeIntents('queued')
@@ -364,7 +349,6 @@ export class TurnDispatcher {
           assertResumeTargetsValid(store, {
             waitGroupId: ri.waitGroupId,
             requesterTaskId: freshTask.taskId,
-            requireCompletedArtifact: true,
           });
           const claimed = store.claimResumeIntent(input.resumeIntentId, leaseId, {
             taskId: freshTask.taskId,
@@ -408,10 +392,6 @@ export class TurnDispatcher {
             claimedResumeIds.push(sibling.intentId);
           }
         } else {
-          assertResumeTargetsValid(store, {
-            requesterTaskId: freshTask.taskId,
-            requireCompletedArtifact: true,
-          });
           const currentQueuedResumeIds = store
             .listResumeIntents('queued')
             .filter((r) => r.taskId === freshTask.taskId && r.taskRevision === freshTask.revision)
@@ -423,8 +403,8 @@ export class TurnDispatcher {
               `Pending queued ResumeIntent arrived for task "${freshTask.taskId}" (rev=${freshTask.revision}) before claim; yielding initial dispatch to resume`,
             );
           }
-          const claimTargetSnapshot = captureAdoptedTargetsSnapshot(store, { requesterTaskId: freshTask.taskId });
-          if (haveAdoptedTargetsChanged(preReserveTargetSnapshot, claimTargetSnapshot)) {
+          const claimTargetSnapshot = assertResumeTargetsValid(store, { requesterTaskId: freshTask.taskId });
+          if (preReserveTargetSnapshot !== claimTargetSnapshot) {
             conflict(
               'RESUME_TARGET_CHANGED',
               `Adopted dependency target state changed while awaiting capacity for task "${freshTask.taskId}"; yielding stale initial dispatch`,
@@ -530,7 +510,6 @@ export class TurnDispatcher {
         throw new SimulatedCrashError(input.crashPoint);
       }
 
-      if (targetDir) prepareRejectedMergeRework(store, taskId, targetDir);
       const execution = startExecution(principal.agentId, hostSessionId, turnId, ownerToken, provider, input.signal);
       activeExec = {
         ...execution,
@@ -551,9 +530,8 @@ export class TurnDispatcher {
       const adoptedTargetParams = resumeWaitGroupId
         ? { waitGroupId: resumeWaitGroupId, requesterTaskId: taskId }
         : { requesterTaskId: taskId };
-      assertResumeTargetsValid(store, { ...adoptedTargetParams, requireCompletedArtifact: true });
-      const resumeTargetSnapshot: AdoptedTargetSnapshot[] = captureAdoptedTargetsSnapshot(store, adoptedTargetParams);
-      if (!input.resumeIntentId && haveAdoptedTargetsChanged(preReserveTargetSnapshot, resumeTargetSnapshot)) {
+      const resumeTargetSnapshot = assertResumeTargetsValid(store, adoptedTargetParams);
+      if (!input.resumeIntentId && preReserveTargetSnapshot !== resumeTargetSnapshot) {
         conflict(
           'RESUME_TARGET_CHANGED',
           `Adopted dependency target state changed before prompt build for task "${taskId}"; rolling back stale initial dispatch`,
@@ -636,9 +614,8 @@ export class TurnDispatcher {
             );
           }
         }
-        assertResumeTargetsValid(store, { ...adoptedTargetParams, requireCompletedArtifact: true });
-        const currentSnapshot = captureAdoptedTargetsSnapshot(store, adoptedTargetParams);
-        if (haveAdoptedTargetsChanged(resumeTargetSnapshot, currentSnapshot)) {
+        const currentSnapshot = assertResumeTargetsValid(store, adoptedTargetParams);
+        if (resumeTargetSnapshot !== currentSnapshot) {
           conflict(
             'RESUME_TARGET_CHANGED',
             `Adopted dependency target state changed while opening session for task "${taskId}"; rolling back stale prompt`,
@@ -681,16 +658,15 @@ export class TurnDispatcher {
         throw new SimulatedCrashError(input.crashPoint);
       }
 
-      const { finalEv, outcomeUnknown, persist, lastMessage } = await consumeTurn(this.host, stream, {
+      const { finalEv, outcomeUnknown, issue, persist, lastMessage } = await consumeTurn(this.host, stream, {
         principal, bound, turnId, attemptId, waveId: wave.waveId,
         startedAt: attempt.startedAt, task: { taskId, pool },
       }, this.hooks.subscribers, this.hooks.userInputPolicy, ev => this.hooks.handleToolApproval(hostSessionId, attemptId, binding, ev));
 
       activeExec.settling = true;
       if (activeExec.check) await activeExec.check.catch(() => {});
-      const issue = finalEv.type === 'turn.failed' && !outcomeUnknown ? modelFailure(finalEv) : undefined;
       const answer = finalEv.type === 'turn.completed' ? finalEv.finalText?.trim() || lastMessage : undefined;
-      const observation = targetDir && answer && !outcomeUnknown && deliveryMode(store, taskBefore) !== 'fixed' &&
+      const observation = targetDir && answer && !outcomeUnknown &&
         !store.listArtifacts(taskId).some(a => a.attemptId === attemptId) &&
         !store.listWaitGroups({taskId, status:'collecting'}).length
         ? await observeDelivery(targetDir, activeExec) : null;
@@ -707,15 +683,7 @@ export class TurnDispatcher {
         persist();
         if (outcomeUnknown) {
           executionIntent = this.host.reconciliationManager.markNeedsReconciliation(executionIntent.intentId, 'unknown');
-          store.markInboxLeasesUnknown(turnId, 'Turn finished with executionOutcomeUnknown');
         } else {
-          if (finalEv.type === 'turn.completed') {
-            store.confirmInboxLeases(turnId);
-          } else if (issue) {
-            store.releaseInboxLeasesForTurn(turnId);
-          } else {
-            store.markInboxLeasesUnknown(turnId, `Turn terminated without confirmed completion (${finalEv.type})`);
-          }
           executionIntent = store.updateExecutionIntent(executionIntent.intentId, {
             status: 'completed',
             stopEvidence: finalEv.type === 'turn.completed' ? 'stopped_complete' : 'stopped_clean',
@@ -928,7 +896,6 @@ export class TurnDispatcher {
   async dispatchCoordinationTurn(
     agentId: string,
     input: {
-      readonly reviewArtifactIds?: readonly string[];
       readonly waveId?: string;
       readonly prompt: string;
       readonly scope?: string;
@@ -1031,19 +998,8 @@ export class TurnDispatcher {
     };
 
     try {
-      const isReview = !!input.reviewArtifactIds || input.prompt.startsWith('[COORD:REVIEW_ARTIFACT]');
-      // A prompt can narrow a turn to read-only. Only scheduler metadata can grant a decision.
-      const review = isReview ? {
-        session: randomUUID(), waveId: input.waveId,
-        artifactIds: [...(input.reviewArtifactIds ?? [])],
-      } : undefined;
       activeCoord = {
         ...startExecution(agentId, hostSessionId, turnId, ownerToken, provider, input.signal),
-        answeringRequest: /^\[COORD:(INTERNAL_DEP)\]/.test(input.prompt) ||
-          (input.prompt.startsWith('[COORD:HUMAN_ANSWER]') && store.listDependencies().some(d =>
-            d.handlerAgentId===agentId && !d.targetTaskId && d.stage==='requested' &&
-            store.getTask(d.requesterTaskId)?.waveId===input.waveId)),
-        review,
         waveId: input.waveId,
         principalGeneration: principal.generation,
         scopes: allowedCoordScopes,
@@ -1051,24 +1007,12 @@ export class TurnDispatcher {
       sessions.activeCoordinationExecutions.set(turnId, activeCoord);
       const resolvedPrompt = `${input.prompt}${formatHumanAnswersSuffix(undeliveredCoordAnswers)}`;
       const isReadOnlyWave = Boolean(input.waveId && store.getSetting('readOnly.wave:' + input.waveId));
-      const reviewing = isReview || isReadOnlyWave;
-      const scopeTag = 'scopes:' + [...allowedCoordScopes].sort().join(',');
-      let isolationContext: SessionIsolationContext;
-      if (review) {
-        isolationContext = { profile: 'review', scopeId: review.session + '|' + scopeTag };
-      } else if (isReadOnlyWave) {
-        isolationContext = {
-          profile: 'coord_readonly',
-          scopeId: 'wave:' + input.waveId! + '|' + scopeTag,
-        };
-      } else {
-        isolationContext = {
-          profile: 'coord',
-          scopeId: (input.waveId ? 'wave:' + input.waveId : 'direct') + '|' + scopeTag,
-        };
-      }
+      const isolationContext: SessionIsolationContext = {
+        profile:isReadOnlyWave ? 'coord_readonly' : 'coord',
+        scopeId:(input.waveId ? 'wave:' + input.waveId : 'direct') + '|scopes:' + [...allowedCoordScopes].sort().join(','),
+      };
       const bound = await sessions.ensureSessionOpenWithReservedSlot(principal, binding, provider,
-        hostSessionId, releaseResidentReservation, activeCoord.abortController.signal, undefined, reviewing, isolationContext);
+        hostSessionId, releaseResidentReservation, activeCoord.abortController.signal, undefined, isolationContext);
       boundCoord = bound;
       releaseResidentReservation = null;
 
@@ -1118,22 +1062,12 @@ export class TurnDispatcher {
         throw new SimulatedCrashError(input.crashPoint);
       }
 
-      const { finalEv, outcomeUnknown, persist } = await consumeTurn(this.host, stream, {
+      const { finalEv, issue, persist } = await consumeTurn(this.host, stream, {
         principal, bound, turnId, attemptId: coordAttemptId, waveId: input.waveId, startedAt,
       }, this.hooks.subscribers, this.hooks.userInputPolicy, ev => this.hooks.handleToolApproval(hostSessionId, coordAttemptId, binding, ev));
 
-      const issue = finalEv.type === 'turn.failed' && !outcomeUnknown ? modelFailure(finalEv) : undefined;
       store.transaction(() => {
         persist();
-        if (outcomeUnknown) {
-          store.markInboxLeasesUnknown(turnId, 'Coordination turn finished with executionOutcomeUnknown');
-        } else if (finalEv.type === 'turn.completed') {
-          store.confirmInboxLeases(turnId);
-        } else if (issue) {
-          store.releaseInboxLeasesForTurn(turnId);
-        } else {
-          store.markInboxLeasesUnknown(turnId, `Coordination turn terminated without confirmed completion (${finalEv.type})`);
-        }
         if (input.waveId) {
           const latestWave = store.getWave(input.waveId);
           if (latestWave?.cancelledByUser || cancellingWaves.has(input.waveId)) {

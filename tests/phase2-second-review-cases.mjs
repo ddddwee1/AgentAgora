@@ -1,3 +1,4 @@
+import { complete, invite } from './fixtures/turns.mjs';
 // 从仓库根目录运行 pnpm build，再运行 node --test --test-reporter=spec --test-timeout=15000 tests/phase2-second-review-cases.mjs
 // 仅使用临时 SQLite、临时 Unix socket 与脚本适配器。所有资源均由本文件创建。
 import { test } from 'node:test';
@@ -187,53 +188,16 @@ test('28 结果未知期间，Worker 上限 1 必须计入待核对占用', asyn
 });
 
 // 通过真实 CLI 运行一个最小交付。对照组沿用仓库 E2E 的做法，由测试代码补入 attemptId。
-async function runArtifact(t, { withStore, verdict = 'accepted' }) {
-  const env = sandbox(t);
-  const trace = [];
-  let workerFailure = '';
-  const a = env.app({
-    onTurn: async ctx => {
-      trace.push(ctx.prompt);
-      if (ctx.hostSessionId === 'ws:w') {
-        const taskId = /TASK:([^ ]+)/.exec(ctx.prompt)?.[1];
-        const attemptId = withStore ? a.store.listAttempts(taskId).at(-1)?.attemptId
-          : /attemptId=([^ \]]+)/.exec(ctx.prompt)?.[1];
-        try {
-          router.callTool(worker, 'agora_handoff', {
-            action: 'submit_artifact', taskId, attemptId, kind: 'report',
-            versionRef: 'v1', checksPassed: verdict === 'accepted',
-          });
-        } catch (err) {
-          workerFailure = err.message;
-          throw err;
-        }
-      } else {
-        const artifactId = /artifactId=(\S+)/.exec(ctx.prompt)?.[1];
-        router.callTool(pm, 'agora_handoff', { action: 'review_artifact', artifactId, verdict });
-      }
-    },
-  });
-  const auth = new AgentTokenAuthority('offline-phase2-local-test');
-  const router = new RoleScopedMcpRouter(a.orch, auth);
-  const worker = auth.issue(a.w), pm = auth.issue(a.pm);
+test('29 CLI 自动收集 Worker 的最终答复，无需手动验收',async t=>{
+  const env=sandbox(t);
+  const a=env.app({onTurn:async ctx=>complete(ctx,'checked')});
   a.task();
-  const res = await cli(await env.serve(a.orch), 'auto', '--wave', 'wave');
-  return {
-    code: res.code, status: res.result?.status, task: a.store.getTask('t').status,
-    turns: res.result?.totalTurnsUsed, trace, workerFailure,
-  };
-}
-
-test('29 CLI 自动执行 Worker 提交与 PM 验收，测试端提供 attemptId', async t => {
-  const r = await runArtifact(t, { withStore: true });
-  assert.deepEqual([r.code, r.task, r.status, r.turns], [0, 'succeeded', 'succeeded', 2], JSON.stringify(r));
+  const result=await cli(await env.serve(a.orch),'auto','--wave','wave');
+  assert.equal(result.code,0);
+  assert.equal(a.store.listAttempts().length,1);
+  assert.equal(a.store.listArtifacts()[0].verdict,'delivered');
+  assert.equal(a.store.listArtifacts()[0].evidence,'checked');
 });
-
-test('30 仅使用任务提示和 MCP 工具完成提交，无需直接读库补入 attemptId', async t => {
-  const r = await runArtifact(t, { withStore: false });
-  assert.deepEqual([r.code, r.task, r.status], [0, 'succeeded', 'succeeded'], JSON.stringify(r));
-});
-
 test('32 唯一驻留名额被活动成员占用时，排队不创建失败 Attempt 或消耗轮次', async t => {
   const env = sandbox(t);
   const start = Promise.withResolvers(), finish = Promise.withResolvers();
@@ -271,19 +235,16 @@ test('33 同一 Worker 接到目录不同的任务时，第二项必须等待同
   const start = Promise.withResolvers(), finish = Promise.withResolvers();
   const a = env.app({
     onTurn: async ctx => {
-      if (ctx.prompt.includes('TASK:t1 ')) {
+      if (ctx.prompt.includes('[TASK] t1')) {
         start.resolve();
         await finish.promise;
       }
+      complete(ctx);
     },
   });
   const socket = await env.serve(a.orch);
   a.task('warm');
   const { attempt } = await a.orch.dispatchTaskAttempt('warm', { prompt: 'warm' });
-  const { artifact } = a.orch.submitArtifact(a.w, 'submit', {
-    taskId: 'warm', attemptId: attempt.attemptId, kind: 'report', versionRef: 'r1', checksPassed: true,
-  });
-  a.orch.reviewArtifact(a.pm, 'review', { artifactId: artifact.artifactId, verdict: 'accepted' });
   const root = a.w.fileScope.writableRoots[0];
   for (const id of ['t1', 't2']) {
     mkdirSync(join(root, id));
@@ -386,42 +347,12 @@ test('36 审批到期无需手动调用 sweepTimeouts，等待中的唯一 Worke
   assert.deepEqual(before, { state: 'expired', decision: 'deny' });
 });
 
-test('37 等待组在没有新事件时到期，Daemon 仍应自动处理', async t => {
-  const env = sandbox(t);
-  const asked = Promise.withResolvers();
-  const a = env.app({
-    clock: SystemClock,
-    onTurn: async ctx => {
-      if (ctx.hostSessionId !== 'ws:w') return;
-      a.wg.requestInternalDependencies(a.w, 'req', {
-        taskId: 't', originTurnId: ctx.turnId, deadlineMs: 100, quorum: { mode: 'all', threshold: 1 },
-        items: [{ handlerAgentId: 'pm' }],
-      });
-      asked.resolve();
-    },
-  });
-  a.task();
-  const socket = await env.serve(a.orch);
-  const run = cli(socket, 'auto', '--wave', 'wave');
-  await asked.promise;
-  await delay(1200);
-  const status = await cli(socket, 'status', '--wave', 'wave');
-  const before = [a.store.getTask('t').status, status.result.status];
-  await a.orch.sweepTimeouts();
-  await run;
-  assert.equal(a.store.getTask('t').status, 'timed_out');
-  assert.deepEqual(before, ['timed_out', 'failed']);
-});
-
 test('38 PM 在协调轮提出阻塞问题，必须能从该 Wave 的人工待办中找到', async t => {
   const env = sandbox(t);
   const a = env.app({
     onTurn: async ctx => {
       if (ctx.hostSessionId === 'ws:pm') ask(ctx);
-      else a.wg.requestInternalDependencies(a.w, 'req', {
-        taskId: 't', originTurnId: ctx.turnId, quorum: { mode: 'all', threshold: 1 },
-        items: [{ handlerAgentId: 'pm' }],
-      });
+      else invite(a.orch,'t',ctx.turnId);
     },
   });
   a.task();
@@ -475,11 +406,8 @@ test('41 Worker 交付后尚未收尾，其他终端的 status 和 run 不能提
   const submitted = Promise.withResolvers(), finish = Promise.withResolvers();
   const a = env.app({
     onTurn: async ctx => {
-      const attempt = a.store.listAttempts('t').at(-1);
-      const { artifact } = a.orch.submitArtifact(a.w, 'submit', {
-        taskId: 't', attemptId: attempt.attemptId, kind: 'report', versionRef: 'v1', checksPassed: true,
-      });
-      submitted.resolve(artifact);
+      ctx.emit({type:'message.final',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:1,text:'draft'});
+      submitted.resolve();
       await finish.promise;
       emitUnknown(ctx);
     },
@@ -487,14 +415,9 @@ test('41 Worker 交付后尚未收尾，其他终端的 status 和 run 不能提
   a.task();
   const socket = await env.serve(a.orch);
   const run = cli(socket, 'auto', '--wave', 'wave');
-  const artifact = await submitted.promise;
+  await submitted.promise;
   let early, other;
   try {
-    try {
-      a.orch.reviewArtifact(a.pm, 'accept', { artifactId: artifact.artifactId, verdict: 'accepted' });
-    } catch (err) {
-      assert.equal(err.statusCode, 409);
-    }
     const status = await cli(socket, 'status', '--wave', 'wave');
     assert.equal(status.code, 0);
     // 第二个 CLI 调用在旧执行仍未收尾时进入，正确实现可以等待或返回进行中。

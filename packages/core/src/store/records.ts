@@ -5,7 +5,6 @@ import type {
 export const clippedReply = '…（完整回答见会话）';
 
 export interface StoredTask extends Task {
-  readonly delivery?: 'auto';
   readonly helper?: {
     parent: string; action: 'ask' | 'review' | 'delegate'; background?: boolean;
     itemId?: string; itemRevision?: number; read?: { attemptId:string; revision:number };

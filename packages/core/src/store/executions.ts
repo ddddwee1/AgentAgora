@@ -1,9 +1,9 @@
 import { required, fields } from '../support.js';
-import type { ActorKey, Artifact, Attempt, ExecutionIntent, TurnRecord } from '@agora/protocol';
+import type { Artifact, Attempt, ExecutionIntent, TurnRecord } from '@agora/protocol';
 import { EntityNotFoundError } from '../errors.js';
 import { clippedReply, type DirectoryLockRecord } from './records.js';
 import { randomUUID } from 'node:crypto';
-import { SqlStore, decode, type Input, type Patch } from './sql-store.js';
+import { SqlStore, type Input, type Patch } from './sql-store.js';
 
 export abstract class ExecutionsStore extends SqlStore {
   createAttempt(params: Input<Attempt,
@@ -82,13 +82,6 @@ export abstract class ExecutionsStore extends SqlStore {
     return this.select('artifacts', taskId ? { taskId } : {}, 'created_at, rowid');
   }
 
-  listPendingWaveArtifacts(waveId: string): Artifact[] {
-    return this.db.prepare(`SELECT a.* FROM tasks t JOIN artifacts a
-      ON a.workspace_id = t.workspace_id AND a.task_id = t.task_id
-      WHERE t.workspace_id = ? AND t.wave_id = ? AND a.verdict = 'pending'
-      ORDER BY a.created_at, a.rowid`).all(this.workspaceId, waveId).map(row => decode('artifacts', row));
-  }
-
   hasLiveWaveExecution(waveId: string): boolean {
     return !!this.db.prepare(`SELECT 1 FROM tasks t WHERE t.workspace_id = ? AND t.wave_id = ? AND (
       EXISTS (SELECT 1 FROM attempts a WHERE a.workspace_id = t.workspace_id AND a.task_id = t.task_id
@@ -100,11 +93,9 @@ export abstract class ExecutionsStore extends SqlStore {
   // Only these tasks can have pending merge evidence. The full check still
   // decides eligibility, including after a checkout has been removed.
   listMergeCheckTaskIds(waveId: string): Set<string> {
-    const rows = this.db.prepare(`SELECT t.task_id FROM tasks t WHERE t.workspace_id = ? AND t.wave_id = ? AND (
+    const rows = this.db.prepare(`SELECT t.task_id FROM tasks t WHERE t.workspace_id = ? AND t.wave_id = ? AND
       EXISTS (SELECT 1 FROM workspace_settings s WHERE s.workspace_id = t.workspace_id AND
-        s.key IN ('mergeReacceptance:' || t.task_id, 'autoTree:' || t.task_id)) OR
-      EXISTS (SELECT 1 FROM attempts a WHERE a.workspace_id = t.workspace_id AND a.task_id = t.task_id
-        AND a.retry_reason GLOB 'worktree_merge_reacceptance:*'))`).all(this.workspaceId, waveId);
+        s.key IN ('mergeReacceptance:' || t.task_id, 'autoTree:' || t.task_id))`).all(this.workspaceId, waveId);
     return new Set(rows.map(row => String(row.task_id)));
   }
 
@@ -114,32 +105,6 @@ export abstract class ExecutionsStore extends SqlStore {
     if (!changed) throw new Error('Delivery is no longer pending');
     const artifact = this.getArtifact(artifactId)!;
     this.appendEvent('artifact.delivered', { artifactId, taskId: artifact.taskId, versionRef: artifact.versionRef });
-  }
-
-  recordArtifactVerdict(
-    artifactId: string,
-    verdict: 'accepted' | 'rejected',
-    verdictBy: ActorKey,
-    verdictNote?: string,
-  ): { readonly changed: boolean; readonly artifact: Artifact } {
-    const res = this.change(`UPDATE artifacts
-      SET verdict = ?, verdict_by = ?, verdict_note = ?
-      WHERE workspace_id = ? AND artifact_id = ? AND verdict = 'pending'`,
-      verdict, verdictBy, verdictNote ?? null, this.workspaceId, artifactId);
-    if (!res) {
-      const existing = required(this.getArtifact(artifactId), 'Artifact', artifactId);
-      // Historical artifact verdicts are immutable once decided!
-      return { changed: false, artifact: existing };
-    }
-    const updated = this.getArtifact(artifactId)!;
-    this.appendEvent('artifact.reviewed', {
-      artifactId,
-      taskId: updated.taskId,
-      versionRef: updated.versionRef,
-      verdict,
-      verdictBy,
-    });
-    return { changed: true, artifact: updated };
   }
 
   createExecutionIntent(params: Input<ExecutionIntent,

@@ -1,3 +1,4 @@
+import {pinCheckout} from './reliability-fixtures.js';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -19,10 +20,9 @@ describe('inbox', () => {
         targetDir: join(env.dir, 'p1'),
       });
 
-      // 1) Atomic same-transaction write of channel message + queued inbox delivery for both target and manager
+      // 1) Atomic same-transaction write of channel message + queued inbox delivery for the addressed member only
       const sent = await env.orch.intervene('user:op', 'p1/w1', 'keep-tests');
       expect(sent.status).toBe('next_turn');
-      expect(sent.managerNotified).toBe('p1/pm');
       const w1Row = env.orch.store.getInboxDelivery(sent.messageId, 'p1/w1')!;
       expect(w1Row).toMatchObject({
         messageId: sent.messageId,
@@ -34,8 +34,7 @@ describe('inbox', () => {
       });
       expect(env.orch.store.listChannelMessages('project:p1').some((m) => m.messageId === sent.messageId)).toBe(true);
       const pmRows = env.orch.store.listInboxDeliveries({ recipientAgentId: 'p1/pm', status: 'queued' });
-      expect(pmRows).toHaveLength(1);
-      expect(pmRows[0]!.scope).toBe('project:p1');
+      expect(pmRows).toHaveLength(0);
 
       // 2) Pre-dispatch crash (`after_execution_intent_before_dispatch`) -> leased -> boot() rolls back to `queued`!
       await expect(
@@ -202,8 +201,8 @@ describe('inbox', () => {
       });
       await r2.orch.dispatchTaskAttempt(pmTask.taskId, { prompt: 'pm-project-work' });
       const pmTaskPrompt = seenPrompts.at(-1)!;
-      // p1/pm receives its own project:p1 notice, NEVER `council` and NEVER `project:p2`!
-      expect(pmTaskPrompt).toContain('[human_override to p1/w1] keep-tests');
+      // No automatic manager copy, and no delivery from an unrelated scope.
+      expect(pmTaskPrompt).not.toContain('keep-tests');
       expect(pmTaskPrompt).not.toContain('sync-contract');
       expect(pmTaskPrompt).not.toContain('forbidden');
       expect(r2.orch.store.getInboxDelivery('msg-council-pm', 'p1/pm')?.status).toBe('queued');
@@ -285,8 +284,8 @@ describe('inbox', () => {
       });
     });
 
-    it('[P2-3] rolls back intervene when manager inbox write fails and protects unknown state on conflict settlement & verifying DB fault injection for online reconcile', async () => {
-      // 1) Manager inbox failure rollback inside `intervene`
+    it('[P2-3] rolls back intervene when recipient inbox write fails and protects unknown state on conflict settlement & verifying DB fault injection for online reconcile', async () => {
+      // 1) recipient inbox failure rollback inside `intervene`
       {
         const env = makeSimpleEnv();
         const eventsBefore = env.orch.store.listEventsAfter(0).length;
@@ -297,11 +296,11 @@ describe('inbox', () => {
         let calls = 0;
         env.orch.store.enqueueInboxDelivery = (params) => {
           calls++;
-          if (calls === 2) throw new Error('injected manager inbox write failure');
+          if (calls === 1) throw new Error('injected recipient inbox write failure');
           return origEnqueue(params);
         };
         await expect(env.orch.intervene('user:op', 'p1/w1', 'must-rollback-all')).rejects.toThrow(
-          'injected manager inbox write failure',
+          'injected recipient inbox write failure',
         );
         env.orch.store.enqueueInboxDelivery = origEnqueue;
 
@@ -324,6 +323,7 @@ describe('inbox', () => {
         writeFileSync(join(wt.worktreePath, 'README.md'), 'worktree conflict line\n');
         git(wt.worktreePath, 'add', 'README.md');
         git(wt.worktreePath, 'commit', '-m', 'wt edit');
+        pinCheckout(env.org,wt);
         writeFileSync(join(env.root, 'README.md'), 'root conflict line\n');
         git(env.root, 'add', 'README.md');
         git(env.root, 'commit', '-m', 'root edit');
@@ -374,6 +374,7 @@ describe('inbox', () => {
         writeFileSync(join(wt.worktreePath, 'packages/core/vf.txt'), 'vf\n');
         git(wt.worktreePath, 'add', 'packages/core/vf.txt');
         git(wt.worktreePath, 'commit', '-m', 'vf commit');
+        pinCheckout(env.org,wt);
 
         const origUpdateOp = env.org.store.updateWorktreeOperationIntent.bind(env.org.store);
         let injectedOnce = false;

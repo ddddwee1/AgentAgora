@@ -346,7 +346,7 @@ export class TeamConfiguration {
         const agentId = id + '/' + key;
         if (!workers[key] || seen.has(key)) throw new Error('请核对移除成员 ' + agentId);
         if (org.isAgentBusy(agentId) || store.listTasks().some(t => (t.assignee === agentId || t.acceptor === agentId) &&
-            !['cancelled','failed','succeeded','superseded_by_quorum','timed_out'].includes(t.status)) ||
+            !['cancelled','failed','succeeded','timed_out'].includes(t.status)) ||
             store.listWorktreeRecords().some(w => w.agentId === agentId && ['active','conflict'].includes(w.status)))
           throw new Error('成员仍有未结任务 ' + agentId);
         delete workers[key];

@@ -1,3 +1,4 @@
+import { invite, reply } from './fixtures/turns.mjs';
 // pnpm build && node --test --test-reporter=spec --test-timeout=15000 tests/phase3-second-review-cases.mjs
 // 离线复验。只使用独立临时工作区、脚本适配器、Unix Socket 和本地 Ink。
 import { test } from 'node:test';
@@ -188,10 +189,7 @@ for (const role of ['worker', 'pm']) {
     const a = s.app({ runtime: { maxResidentProcesses: 1 }, onTurn: async ctx => {
       if (ctx.hostSessionId === 'a:p/w') {
         if (role === 'pm') {
-          a.orch.waitGroupEngine.requestInternalDependencies(a.w, 'dep', {
-            taskId: 'warm', originTurnId: ctx.turnId, quorum: { mode: 'all', threshold: 1 },
-            items: [{ handlerAgentId: 'p/pm', summary: 'Confirm' }],
-          });
+          invite(a.orch,'warm',ctx.turnId,['p/pm']);
         }
         return;
       }
@@ -239,10 +237,7 @@ for (const unavailable of ['worker', 'pm']) {
     // 只登记脚本适配器。以 agy-acp 表示同版重启后当前进程未提供的引擎，不调用真实引擎。
     const a = s.app({ onTurn: async ctx => {
       if (ctx.hostSessionId === 'a:p/w') {
-        a.orch.waitGroupEngine.requestInternalDependencies(a.w, 'dep', {
-          taskId: 't', originTurnId: ctx.turnId, quorum: { mode: 'all', threshold: 1 },
-          items: [{ handlerAgentId: 'p/pm', summary: 'Need a decision' }],
-        });
+        invite(a.orch,'t',ctx.turnId,['p/pm']);
       }
     } }).setup(unavailable === 'pm' ? { pmKind: 'agy-acp' } : { workerKind: 'agy-acp' });
     a.task();
@@ -266,10 +261,7 @@ test('C2 · 同一任务原生恢复失败时新开会话，保留明确回退�
   const ids = [];
   const a = sandbox(t).app({ onTurn: async ctx => {
     ids.push(ctx.nativeSessionId);
-    if (ids.length === 1) a.orch.waitGroupEngine.requestInternalDependencies(a.w, 'request', {
-      taskId: 't', originTurnId: ctx.turnId, quorum: { mode: 'all', threshold: 1 },
-      items: [{ handlerAgentId: 'p/pm', summary: 'Confirm' }],
-    });
+    if(ids.length===1)invite(a.orch,'t',ctx.turnId,['p/pm']);
   } }).setup();
   a.task();
   await a.orch.dispatchTaskAttempt('t', { prompt: 'start' });
@@ -280,9 +272,7 @@ test('C2 · 同一任务原生恢复失败时新开会话，保留明确回退�
     if (input.resumeNativeSessionId) throw new Error('resume unavailable');
     return open(input);
   };
-  a.orch.waitGroupEngine.resolveInternalDependency('agent:p/pm', 'confirm', {
-    requestId: a.store.listDependencies()[0].requestId, stage: 'adopted',
-  });
+  reply(a.orch,a.store.listDependencies()[0].targetTaskId);
   const resumeIntentId = a.store.listResumeIntents('queued')[0].intentId;
   await a.orch.dispatchTaskAttempt('t', { resumeIntentId, prompt: 'continue' });
   assert.equal(ids.length, 2);

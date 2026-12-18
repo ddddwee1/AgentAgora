@@ -1,3 +1,4 @@
+import { complete, invite } from './fixtures/turns.mjs';
 // 从仓库根目录运行 pnpm build，再运行 node --test --test-reporter=spec --test-timeout=15000 tests/phase2-fourth-review-cases.mjs
 // 仅使用临时 SQLite、临时 Unix socket 与脚本适配器。所有资源均由本文件创建。
 import { test } from 'node:test';
@@ -124,17 +125,6 @@ function roleTools(a) {
   return (agent, name, args) => router.callTool(auth.issue(roles[agent]), name, args);
 }
 
-function submit(call, version = 'v1', agent = 'w') {
-  return call(agent, 'agora_handoff', {
-    action: 'submit_artifact', kind: 'report', versionRef: version, checksPassed: true,
-  }).artifact;
-}
-
-function accept(call, artifactId) {
-  return call('pm', 'agora_handoff', { action: 'review_artifact', artifactId, verdict: 'accepted' });
-}
-
-
 test('66 同一停机命令并发重放，关闭操作一次且返回同一最终证据', async t => {
   const env = sandbox(t);
   const a = env.app({ onTurn: async ctx => emitUnknown(ctx) });
@@ -171,14 +161,10 @@ test('67 同一连接被下一轮使用时，核对旧尝试不能终止另一 W
   const a = env.app({
     runtime: { concurrency: { interaction: 2, execution: 2 } },
     onTurn: async ctx => {
-      if (ctx.hostSessionId === 'ws:pm') {
-        accept(call, /artifactId=(\S+)/.exec(ctx.prompt)[1]);
-        return;
-      }
-      if (ctx.prompt.includes('TASK:x ')) return emitUnknown(ctx);
+      if (ctx.prompt.includes('[TASK] x')) return emitUnknown(ctx);
       active.resolve(ctx);
       await finish.promise;
-      if (!ctx.isCancelled()) submit(call);
+      if (!ctx.isCancelled()) complete(ctx);
     },
   });
   const socket = await env.serve(a.orch);
@@ -246,9 +232,9 @@ for (const [id, pause, expires] of [['69', false, false], ['70', true, false], [
       onTurn: async ctx => {
         if (ctx.hostSessionId === 'ws:w') {
           if (++runs === 1) ask(ctx, 100);
-          else if (ctx.prompt.includes(region)) submit(call);
+          else if (ctx.prompt.includes(region)) complete(ctx);
           else throw new Error('Missing human answer');
-        } else accept(call, /artifactId=(\S+)/.exec(ctx.prompt)[1]);
+        }
       },
     });
     const call = roleTools(a);
@@ -292,12 +278,7 @@ test('72 原轮已确认的第一项回答不得因第二项投递失效而重�
           ask(ctx, null, 'two');
           await end.promise;
         }
-        submit(call, 'v' + prompts.length);
-      } else {
-        call('pm', 'agora_handoff', {
-          action: 'review_artifact', artifactId: /artifactId=(\S+)/.exec(ctx.prompt)[1],
-          verdict: prompts.length === 1 ? 'rejected' : 'accepted',
-        });
+        complete(ctx, 'v' + prompts.length);
       }
     },
   });
@@ -343,10 +324,9 @@ for (const [id, explicit] of [['75', true], ['76', false]]) {
       onTurn: async ctx => {
         const actor = ctx.hostSessionId.split(':')[1];
         trace.push(actor);
-        if (actor === 'pm') accept(call, /artifactId=(\S+)/.exec(ctx.prompt)[1]);
-        else {
+        if (actor!=='pm') {
           await flush(); // 模拟普通异步 I/O，让另一项派单与本轮重叠。
-          submit(call, 'version-' + actor, actor);
+          complete(ctx, 'version-' + actor);
         }
       },
     });
@@ -362,7 +342,7 @@ for (const [id, explicit] of [['75', true], ['76', false]]) {
     };
     for (const actor of ['w', 'w2']) {
       call('pm', 'agora_collaborate', {
-        action: 'delegate', waveId: 'wave', text: actor, agent: actor, acceptor: 'pm', acceptanceCriteria: 'ok',
+        action: 'delegate', waveId: 'wave', text: actor, agent: actor, acceptanceCriteria: 'ok',
         ...(explicit ? { targetDir: a.w.fileScope.writableRoots[0] } : {}),
       });
     }
@@ -382,15 +362,11 @@ test('77 同一 Daemon 的两个工作区指向同一实际目录，写者不可
   const onTurn = async ctx => {
     const [ws, role] = ctx.hostSessionId.split(':');
     const call = calls[ws];
-    if (role === 'pm') {
-      accept(call, /artifactId=(\S+)/.exec(ctx.prompt)[1]);
-      return;
-    }
     peak = Math.max(peak, ++active);
     (ws === 'ws' ? first : second).resolve();
     await release.promise;
     active--;
-    submit(call);
+    complete(ctx);
   };
   const a = env.app({ onTurn, clock: SystemClock });
   const b = env.app({ ws: 'other', onTurn, clock: SystemClock });
@@ -416,9 +392,8 @@ for (const [id, failOnce] of [['78', false], ['79', true]]) {
     const env = sandbox(t);
     const old = createApp(env.dir, {
       onTurn: async ctx => {
-        if (ctx.hostSessionId === 'ws:w') {
-          oldTools('w', 'agora_handoff', { action: 'request', items: [{handlerAgentId: 'pm', summary: 'Which region?'}] });
-        } else ask(ctx);
+        if (ctx.hostSessionId==='ws:w') invite(old.orch,'t',ctx.turnId);
+        else ask(ctx);
       },
     });
     const oldTools = roleTools(old);
@@ -434,14 +409,10 @@ for (const [id, failOnce] of [['78', false], ['79', true]]) {
     const pmPrompts = [];
     const a = env.app({
       onTurn: async ctx => {
-        if (ctx.hostSessionId === 'ws:w') submit(call);
-        else if (ctx.prompt.includes('REVIEW_ARTIFACT')) accept(call, /artifactId=(\S+)/.exec(ctx.prompt)[1]);
+        if (ctx.hostSessionId === 'ws:w') complete(ctx);
         else {
           pmPrompts.push(ctx.prompt);
-          if (ctx.prompt.includes(region)) {
-            const pending = call('pm', 'agora_handoff', { action: 'list' }).internal[0];
-            call('pm', 'agora_handoff', { action: 'resolve_internal', requestId: pending.requestId, stage: 'adopted' });
-          }
+          complete(ctx,'confirmed '+region);
         }
       },
     });
@@ -500,24 +471,17 @@ for (const [id, earlyCandidate] of [['81', false], ['82', true]]) {
     const a = env.app({
       onTurn: async ctx => {
         if (ctx.hostSessionId === 'ws:w') {
-          if (ctx.prompt.includes('mode=initial')) {
+          if (!ctx.prompt.includes('acceptedResults=')) {
             trace.push('request');
-            call('w', 'agora_handoff', {
-              action: 'request', items: [{handlerAgentId: 'pm', summary: 'Need review data'}],
-            });
-            if (earlyCandidate) submit(call, 'draft');
+            invite(a.orch,'t',ctx.turnId);
+            if (earlyCandidate) complete(ctx,'draft');
           } else {
             trace.push('resume');
-            submit(call, 'final');
+            complete(ctx,'final');
           }
-        } else if (ctx.prompt.includes('REVIEW_ARTIFACT')) {
-          trace.push('review');
-          accept(call, /artifactId=(\S+)/.exec(ctx.prompt)[1]);
         } else {
-          trace.push('resolve');
-          call('pm', 'agora_handoff', {
-            action: 'resolve_internal', requestId: /requestId=(\S+)/.exec(ctx.prompt)[1], stage: 'adopted',
-          });
+          trace.push('reply');
+          complete(ctx,'response');
         }
       },
     });
@@ -526,7 +490,8 @@ for (const [id, earlyCandidate] of [['81', false], ['82', true]]) {
     const socket = await env.serve(a.orch);
     const r = await cli(socket, 'auto', '--wave', 'wave');
     const groups = a.store.listWaitGroups().map(g => g.status);
-    if (!earlyCandidate) assert.equal(r.code, 0);
+    assert.equal(r.code,0);
+    assert.deepEqual(trace,['request','reply','resume']);
     const unresolved = groups.includes('collecting') || !trace.includes('resume');
     assert.ok(!(r.code === 0 && unresolved), JSON.stringify({ trace, groups, wave: r.result.status, exit: r.code }));
   });

@@ -130,7 +130,7 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
       originTurnId: 'turn-prev',
       originTurnEnded: true,
       quorum: { mode: 'all', threshold: 1 },
-      deadlineAt: null,
+
     });
     env0.orch.store.updateWaitGroup(wg0.waitGroupId, { status: 'satisfied' });
     const { intent: ri0 } = env0.orch.store.insertUniqueResumeIntent({
@@ -349,22 +349,9 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
       acceptanceCriteria: 'ok',
       status: 'running',
     });
-    const supTask = orch.store.createTask({
-      taskId: 't-sup',
-      waveId: wave.waveId,
-      projectId: 'p2',
-      title: 'Superseded sibling',
-      required: true,
-      assignee: 'p2/w2',
-      acceptor: 'p2/pm',
-      acceptanceCriteria: 'ok',
-      status: 'superseded_by_quorum',
-    });
     expect(reqTask.required).toBe(true);
-    expect(supTask.status).toBe('superseded_by_quorum');
     expect(orch.waveTracker.evaluateWaveSummary(wave.waveId).status).toBe('running');
 
-    // Optional task succeeds -> superseded_by_quorum does NOT degrade succeeded (exit code 0)
     orch.store.updateTask(optTask.taskId, { status: 'succeeded' });
     expect(orch.waveTracker.evaluateWaveSummary(wave.waveId).exitCode).toBe(HEADLESS_EXIT_CODES.SUCCEEDED);
 

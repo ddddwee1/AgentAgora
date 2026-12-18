@@ -94,83 +94,28 @@ async function setup(t, { onTurn = async () => {}, withGit = false, box = sandbo
   return a;
 }
 
-function submit(a, worker, taskId, attemptId, versionRef) {
-  return a.orch.submitArtifact(worker, 'submit-' + attemptId, {
-    taskId, attemptId, kind: 'report', versionRef, checksPassed: true,
-  }).artifact;
-}
-function accept(a, artifactId) {
-  return a.orch.reviewArtifact(a.pm, 'accept-' + artifactId, { artifactId, verdict: 'accepted' });
-}
-
 async function firstMerge(t) {
-  const a = await setup(t, { withGit: true, onTurn: async (ctx, env) => {
-    const active = env.orch.getActiveExecutionContextForAgent('p/w');
-    const sha = commit(env.turns.at(-1).cwd, 'answer.txt', ctx.prompt + '\n');
-    submit(env, env.w, 'work', active.attemptId, sha);
-  } });
+  const a=await setup(t,{withGit:true});
   a.task('work');
-  const wt = await a.tree('work');
-  const work = async prompt => {
-    const run = await a.orch.dispatchTaskAttempt('work', { prompt });
-    assert.equal(run.terminalEvent.type, 'turn.completed');
-    return a.store.listArtifacts('work').at(-1);
-  };
-  const draft = await work('draft');
-  accept(a, draft.artifactId);
-  a.clock.advance(10);
-  const merged = a.orch.worktreeManager.mergeWorktree(a.pm, 'merge', { worktreeId: wt.worktreeId });
-  assert.equal(merged.merged, true);
-  assert.equal(merged.reacceptanceArtifacts.length, 1);
-  return { a, wt, merged, work };
+  const wt=await a.tree('work');
+  const approved=commit(wt.worktreePath,'answer.txt','draft\n');
+  a.store.setSetting('autoTree:work',{id:wt.worktreeId,approved,branch:git(a.root,'symbolic-ref','HEAD')});
+  const merged=a.orch.worktreeManager.mergeWorktree(a.pm,'merge',{worktreeId:wt.worktreeId,approvedSha:approved});
+  assert.equal(merged.merged,true);
+  assert.equal(a.orch.parallel.state('work').verify,merged.mergedCommitSha);
+  assert.notEqual(a.orch.waveTracker.evaluateWaveSummary('wave').status,'succeeded');
+  return {a,wt,merged};
 }
-
-async function prepareRework(t, detached) {
-  const { a, wt, merged, work } = await firstMerge(t);
-  a.clock.advance(10);
-  a.orch.reviewArtifact(a.pm, 'request-rework', {
-    artifactId: merged.reacceptanceArtifacts[0].artifactId, verdict: 'rejected', note: 'Update answer',
-  });
-  assert.equal(a.store.getTask('work').status, 'ready');
-  // Git 游离 HEAD 时原分支依然存在，工作副本中的新提交只出现在实际 HEAD 上。
-  if (detached) git(wt.worktreePath, 'switch', '--detach');
-  const revision = await work('revised');
-  const cwd = a.turns.at(-1).cwd;
-  const current = a.store.listWorktreeRecords({ taskId: 'work' }).find(item => item.worktreePath === cwd);
-  assert.ok(current, '返工仍应在独立工作副本内进行');
-  assert.equal(git(cwd, 'rev-parse', 'HEAD'), revision.versionRef);
-  assert.equal(git(cwd, 'status', '--porcelain'), '');
-  const ahead = ref => Number(git(a.root, 'rev-list', '--count', 'HEAD..' + ref));
-  const live = ahead(revision.versionRef);
-  const named = ahead(current.branchName);
-  t.diagnostic(JSON.stringify({ live, named }));
-  assert.equal(live, 1);
-  assert.equal(named, detached ? 0 : 1);
-  return { a, wt: current, merged, sha: revision.versionRef };
+async function prepareRework(t,detached) {
+  const {a,wt,merged}=await firstMerge(t);
+  if(detached) git(wt.worktreePath,'switch','--detach');
+  const sha=commit(wt.worktreePath,'answer.txt','revised');
+  const result=a.operate('mergeWorktree',wt.worktreeId);
+  assert.notEqual(result.code,0);
+  assert.equal(git(a.root,'rev-parse','HEAD'),merged.mergedCommitSha);
+  return {a,wt,sha};
 }
-
-for (const detached of [false, true]) {
-  test((detached ? 'W2c · 游离 HEAD' : 'C1 · 保留原分支') + '，重新合并应包含返工提交，或明确拒绝', async t => {
-    const { a, wt, merged, sha } = await prepareRework(t, detached);
-    const result = a.operate('mergeWorktree', wt.worktreeId);
-    const head = git(a.root, 'rev-parse', 'HEAD');
-    if (result.code !== 0) {
-      assert.ok(detached && result.err);
-      assert.equal(head, merged.mergedCommitSha);
-      assert.equal(git(wt.worktreePath, 'rev-parse', 'HEAD'), sha);
-      return;
-    }
-    const state = {
-      merged: result.data.merged,
-      content: readFileSync(join(a.root, 'answer.txt'), 'utf8').trim(),
-      changed: head !== merged.mergedCommitSha,
-      included: git(a.root, 'rev-list', '--count', 'HEAD..' + sha) === '0',
-      pending: result.data.reacceptanceArtifacts.filter(x => x.versionRef === head && x.verdict === 'pending').length,
-    };
-    t.diagnostic(JSON.stringify(state));
-    assert.deepEqual(state, { merged: true, content: 'revised', changed: true, included: true, pending: 1 });
-  });
-
+for(const detached of [false,true]) {
   test((detached ? 'W3c · 游离 HEAD' : 'C2 · 保留原分支') + '，普通清理须保留未合入的返工', async t => {
     const { a, wt, sha } = await prepareRework(t, detached);
     const result = a.operate('cleanupWorktree', wt.worktreeId);

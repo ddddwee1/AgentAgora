@@ -41,21 +41,10 @@ export class PolicyGate {
     return pm;
   }
 
-  /** Validate direct PM work and return the independent acceptor for the new or existing task. */
-  validatePmTask(pm: AgentPrincipal, task: { projectId: string; acceptor?: string; targetDir?: string | null }): string {
+  validatePmTask(pm: AgentPrincipal, task: { projectId:string; targetDir?:string|null }) {
     if (pm.role !== 'pm' || pm.projectId !== task.projectId) deny('A PM can only execute tasks in their own project');
     if (task.targetDir && !pm.fileScope.writableRoots.includes(task.targetDir))
       deny('PM task targetDir must be a registered writable root of this project');
-    const reviewer = task.acceptor === undefined
-      ? this.store.listPrincipals().find(p => p.role === 'chief' && p.active)
-      : this.store.getPrincipal(task.acceptor);
-    if (
-      !reviewer?.active || reviewer.agentId === pm.agentId ||
-      !(reviewer.role === 'chief' || (reviewer.role === 'pm' && reviewer.projectId === pm.projectId))
-    ) {
-      throw new PolicyForbiddenError('A PM task needs an independent active Chief or another PM of the same project');
-    }
-    return reviewer.agentId;
   }
 
   // A physical checkout may have several logical projects. Directed requests

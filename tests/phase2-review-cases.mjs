@@ -1,3 +1,4 @@
+import { invite, reply } from './fixtures/turns.mjs';
 // 从仓库根目录运行 pnpm build，再运行 node --test --test-reporter=spec --test-timeout=10000 tests/phase2-review-cases.mjs
 // 仅使用临时 SQLite、临时 Unix socket 与脚本适配器。所有资源均由本文件创建。
 import { test } from 'node:test';
@@ -152,17 +153,12 @@ test('05 两次正常 CLI 调用分别核对不同意图，不应共用同一业
   }
 });
 
-function request(a, { k = 1, n = 1, partialPolicy = 'fail' } = {}) {
-  a.task('t', 'w', { status: 'running' });
-  return a.wg.requestInternalDependencies(a.w, 'register', {
-    taskId: 't', originTurnId: 'origin', deadlineMs: 100,
-    quorum: { mode: 'count', threshold: k }, partialPolicy,
-    items: Array.from({ length: n }, (_, i) => ({ handlerAgentId: i === 0 ? 'pm' : 'w2' })),
-  });
+function request(a) {
+  a.task('t','w',{status:'running'});
+  const waitGroup=invite(a.orch,'t','origin');
+  return {waitGroup,dependencies:a.store.listDependencies({waitGroupId:waitGroup.waitGroupId})};
 }
-function adopt(a, dep) {
-  a.wg.resolveInternalDependency('agent:pm', 'adopt', { requestId: dep.requestId, stage: 'adopted' });
-}
+function adopt(a,dep) { reply(a.orch,dep.targetTaskId); }
 
 test('06 正常提前答复在原轮结束后只产生一份续跑意图', async t => {
   const a = sandbox(t).app();
@@ -183,17 +179,6 @@ test('07 截止时间前已收齐回复，只等待原轮收尾时不应超时',
   a.wg.markOriginTurnEnded('origin');
   const status = a.store.getWaitGroup(g.waitGroup.waitGroupId).status;
   assert.deepEqual([status, a.store.listResumeIntents('queued').length], ['satisfied', 1]);
-});
-
-test('08 部分采纳也必须等原轮结束才能排续跑', async t => {
-  const a = sandbox(t).app();
-  const g = request(a, { n: 2, k: 2, partialPolicy: 'use_partial' });
-  adopt(a, g.dependencies[0]);
-  a.clock.advance(101);
-  await a.orch.sweepTimeouts();
-  const before = a.store.listResumeIntents('queued').length;
-  a.wg.markOriginTurnEnded('origin');
-  assert.deepEqual([before, a.store.listResumeIntents('queued').length], [0, 1]);
 });
 
 test('09 任务已换负责人并提升版本，旧版本的队列记录不得再派单', async t => {
@@ -352,22 +337,6 @@ test('18 同一决议在收到引擎确认后不应被较晚的发送回执降�
   assert.equal(a.store.getApproval(ap.approvalId).deliveryState, 'engine_confirmed');
 });
 
-test('19 同一交付物只允许一次拒绝产生任务修订，重复提交不同命令号不能再次退回', async t => {
-  const a = sandbox(t).app();
-  a.task();
-  const r = await a.orch.dispatchTaskAttempt('t', { prompt: 'work' });
-  const { artifact } = a.orch.submitArtifact(a.w, 'submit', {
-    taskId: 't', attemptId: r.attempt.attemptId,
-    kind: 'report', versionRef: 'r1', checksPassed: false
-  });
-  const decision = { artifactId: artifact.artifactId, verdict: 'rejected' };
-  a.orch.reviewArtifact(a.pm, 'review-a', decision);
-  const rev = a.store.getTask('t').revision;
-  try { a.orch.reviewArtifact(a.pm, 'review-b', decision); }
-  catch (e) { assert.equal(e.statusCode, 409); }
-  assert.equal(a.store.getTask('t').revision, rev);
-});
-
 test('20 引擎显式标记结果不明时保留原目录的保护锁', async t => {
   const a = sandbox(t).app({
     onTurn: async ctx => ctx.emit({
@@ -394,16 +363,14 @@ test('21 暂停、恢复、原轮结束和三个答复的所有顺序最终只�
   a.orch.registerAgent({ ...a.w2, agentId: 'w3' }, { engineKind: 'scripted-mock' });
   const stats = [];
   const reset = new Error('rollback fixture');
-  for (const quorum of [{ mode: 'any', threshold: 1 }, { mode: 'count', threshold: 2 }, { mode: 'all', threshold: 3 }]) {
+  for(const quorum of [{mode:'all'}]){
     let total = 0, intentsWrong = 0, notReady = 0, example;
     for (const order of orders('ABCEPU')) {
       try {
         a.store.transaction(() => {
           a.task('t', 'w', { status: 'running' });
-          const { dependencies } = a.wg.requestInternalDependencies(a.w, 'req', {
-            taskId: 't', originTurnId: 'origin', quorum,
-            items: ['pm', 'w2', 'w3'].map(handlerAgentId => ({ handlerAgentId })),
-          });
+          invite(a.orch,'t','origin',['pm','w2','w3']);
+          const dependencies=a.store.listDependencies({requesterTaskId:'t'});
           for (const c of order) {
             if (c === 'P') a.wg.pauseTask(user, 'pause', 't');
             else if (c === 'U') a.wg.unpauseTask(user, 'unpause', 't');
@@ -411,7 +378,7 @@ test('21 暂停、恢复、原轮结束和三个答复的所有顺序最终只�
             else {
               const d = dependencies['ABC'.indexOf(c)];
               if (a.store.getDependency(d.requestId).stage === 'requested') {
-                a.wg.resolveInternalDependency('agent:' + d.handlerAgentId, 'reply-' + c, { requestId: d.requestId, stage: 'adopted' });
+                reply(a.orch,d.targetTaskId);
               }
             }
           }
@@ -430,7 +397,6 @@ test('21 暂停、恢复、原轮结束和三个答复的所有顺序最终只�
   assert.ok(stats.every(s => s.total === 360 && s.intentsWrong === 0 && s.notReady === 0), JSON.stringify(stats));
 });
 
-// 两个版本均满足最初的内部最低要求。PM1 派生了更严格的外部请求，并明确拒绝 v1。
 test('24 协调轮的事件流缺少终态时不得自行补成成功', async t => {
   const a = sandbox(t).app();
   a.mock.startTurn = async function* (hostSessionId, { turnId }) {

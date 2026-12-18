@@ -1,3 +1,4 @@
+import { openWorktreePredicate } from './schema.js';
 import { required, fields } from '../support.js';
 import type { ResumeIntent, WaitGroup, WaitGroupStatus } from '@agora/protocol';
 import type { StoredDependency } from './records.js';
@@ -5,20 +6,45 @@ import { randomUUID } from 'node:crypto';
 import { SqlStore, type Input, type Patch } from './sql-store.js';
 
 export abstract class DependenciesStore extends SqlStore {
+  // One coherent read per dispatch gate, including dependencies adopted in prior turns.
+  // A changed attempt or merge can invalidate even a result omitted from the warm prompt.
+  targetVersions(input: { requesterTaskId?: string; waitGroupId?: string; targetTaskId?: string }) {
+    const ids = input.targetTaskId ? 'SELECT ? AS id' :
+      `SELECT DISTINCT target_task_id AS id FROM dependencies
+       WHERE workspace_id=? AND stage='adopted' AND target_task_id IS NOT NULL AND
+       (requester_task_id=? OR wait_group_id=?)`;
+    const args = input.targetTaskId ? [input.targetTaskId] :
+      [this.workspaceId,input.requesterTaskId ?? null,input.waitGroupId ?? null];
+    return this.db.prepare(`WITH targets AS (${ids})
+      SELECT x.id, t.status, t.revision, a.artifact_id AS artifact, a.version_ref AS version,
+        a.verdict, p.task_revision AS produced, p.status AS attempt,
+        EXISTS(SELECT 1 FROM execution_intents WHERE workspace_id=t.workspace_id AND task_id=x.id
+          AND status='needs_reconciliation') AS reconciling,
+        EXISTS(SELECT 1 FROM worktrees WHERE workspace_id=t.workspace_id AND task_id=x.id AND status='conflict') AS conflict,
+        EXISTS(SELECT 1 FROM worktree_operation_intents WHERE workspace_id=? AND ${openWorktreePredicate}) AS unsettled,
+        EXISTS(SELECT 1 FROM workspace_settings WHERE workspace_id=t.workspace_id AND
+          key IN ('mergeReacceptance:' || x.id,'autoTree:' || x.id)) AS integration
+      FROM targets x LEFT JOIN tasks t ON t.workspace_id=? AND t.task_id=x.id
+      LEFT JOIN artifacts a ON a.rowid=(SELECT rowid FROM artifacts
+        WHERE workspace_id=t.workspace_id AND task_id=x.id ORDER BY created_at DESC, rowid DESC LIMIT 1)
+      LEFT JOIN attempts p ON p.workspace_id=t.workspace_id AND p.task_id=x.id AND p.attempt_id=a.attempt_id
+      ORDER BY x.id`).all(...args,this.workspaceId,this.workspaceId);
+  }
+
   createWaitGroup(params: Input<WaitGroup,
-    'taskId' | 'taskRevision' | 'originTurnId' | 'quorum' | 'deadlineAt',
-    'waitGroupId' | 'originTurnEnded' | 'partialPolicy'>): WaitGroup {
+    'taskId' | 'taskRevision' | 'originTurnId' | 'quorum',
+    'waitGroupId' | 'originTurnEnded'>): WaitGroup {
     const now = this.clock.now();
     const waitGroupId = params.waitGroupId ?? `wg-${randomUUID().slice(0, 8)}`;
     this.insert('wait_groups', {
       waitGroupId, ...fields(params, 'taskId', 'taskRevision', 'originTurnId'), originTurnEnded: !!params.originTurnEnded,
-      quorumMode: params.quorum.mode, quorumThreshold: params.quorum.threshold, deadlineAt: params.deadlineAt,
-      pausedRemainingMs: null, partialPolicy: params.partialPolicy ?? 'fail', status: 'collecting',
+      quorumMode: params.quorum.mode, quorumThreshold: params.quorum.threshold,
+      status: 'collecting',
       unreachableReason: null, createdAt: now, updatedAt: now,
     });
     this.appendEvent('wait_group.created', {
       waitGroupId,
-      ...fields(params, 'taskId', 'taskRevision', 'originTurnId', 'quorum', 'deadlineAt'),
+      ...fields(params, 'taskId', 'taskRevision', 'originTurnId', 'quorum'),
     });
     return this.getWaitGroup(waitGroupId)!;
   }
@@ -32,10 +58,10 @@ export abstract class DependenciesStore extends SqlStore {
   }
 
   updateWaitGroup(waitGroupId: string, patch: Patch<WaitGroup,
-    'originTurnEnded' | 'status' | 'deadlineAt' | 'pausedRemainingMs' | 'unreachableReason'>): WaitGroup {
+    'originTurnEnded' | 'status' | 'unreachableReason'>): WaitGroup {
     const current = required(this.getWaitGroup(waitGroupId), 'WaitGroup', waitGroupId);
     this.patch('wait_groups', 'wait_group_id', waitGroupId, patch,
-      ['originTurnEnded', 'status', 'deadlineAt', 'pausedRemainingMs', 'unreachableReason']);
+      ['originTurnEnded', 'status', 'unreachableReason']);
     if (patch.status !== undefined && patch.status !== current.status) {
       this.appendEvent('wait_group.updated', {
         waitGroupId, taskId: current.taskId, status: patch.status,
@@ -52,7 +78,7 @@ export abstract class DependenciesStore extends SqlStore {
   }
 
   createDependency(params: Input<StoredDependency,
-    'waitGroupId' | 'requesterTaskId' | 'requesterAgentId' | 'handlerAgentId' | 'deadlineAt',
+    'waitGroupId' | 'requesterTaskId' | 'requesterAgentId' | 'handlerAgentId',
     'requestId' | 'targetTaskId' | 'summary'>): StoredDependency {
     const now = this.clock.now();
     const requestId = params.requestId ?? `req-${randomUUID().slice(0, 8)}`;
@@ -60,7 +86,7 @@ export abstract class DependenciesStore extends SqlStore {
       requestId, ...fields(params, 'waitGroupId', 'requesterTaskId', 'requesterAgentId', 'handlerAgentId'),
       targetTaskId: params.targetTaskId ?? null,
       summary: params.summary ?? null,
-      stage: 'requested', deadlineAt: params.deadlineAt, createdAt: now, updatedAt: now,
+      stage: 'requested', createdAt: now, updatedAt: now,
     });
     this.appendEvent('dependency.created', {
       requestId,

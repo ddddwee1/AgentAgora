@@ -82,17 +82,7 @@ describe('PM execution and explicit Worker requests', () => {
         expect(a.orch.lockManager.inspect(open.cwd)?.taskId).toBe(task.taskId);
         writeFileSync(join(open.cwd, 'note.txt'), 'corrected');
         a.clock.advance(37);
-        a.handoff(a.pm, { action: 'submit_artifact', commandId: 'submit', kind: 'file_snapshot',
-          versionRef: 'note-v1', checksPassed: true });
-      } else {
-        expect(ctx.hostSessionId).toBe('a:chief-1');
-        expect(ctx.prompt).toContain('REVIEW_ARTIFACT');
-        const artifactId = a.store.listArtifacts(task.taskId)[0]!.artifactId;
-        expect(ctx.prompt).toContain(artifactId);
-        const verdict = { action: 'review_artifact', commandId: 'accept', artifactId, verdict: 'accepted' };
-        expect(() => a.handoff(a.pm, verdict)).toThrow(PolicyForbiddenError);
-        a.clock.advance(50);
-        a.handoff(a.chief, verdict);
+        ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,finalText:'corrected',timestamp:1});
       }
     });
     expect(await a.run()).toBe(0);
@@ -112,10 +102,7 @@ describe('PM execution and explicit Worker requests', () => {
     a.onTurn.mockImplementation(async ctx => {
       if (ctx.hostSessionId === 'a:p/pm') {
         expect(ctx.prompt).toContain('p/w3');
-        a.handoff(a.pm, { action: 'submit_artifact', commandId: 'submit', versionRef: 'r1', checksPassed: true });
-      } else {
-        a.handoff(a.chief, { action: 'review_artifact', commandId: 'review',
-          artifactId: a.store.listArtifacts()[0]!.artifactId, verdict: 'accepted' });
+        ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,finalText:'done',timestamp:1});
       }
     });
     expect(await a.run('--create-workers', 'p/w3')).toBe(1);
@@ -135,29 +122,26 @@ describe('PM execution and explicit Worker requests', () => {
     const worker = a.store.getPrincipal('p/editor')!;
     a.onTurn.mockImplementation(async ctx => {
       const caller = a.store.getPrincipal(ctx.hostSessionId.slice(2))!;
-      if (ctx.prompt.startsWith('[COORD:REVIEW_ARTIFACT]')) {
-        const artifactId = /artifactId=(\S+)/.exec(ctx.prompt)![1];
-        a.handoff(caller, { action: 'review_artifact', artifactId, verdict: 'accepted' });
-      } else if (caller.role === 'worker') {
+      if (caller.role === 'worker') {
         expect(a.store.getTask(task.taskId)?.status).toBe('waiting_dependency');
-        a.handoff(worker, { action: 'submit_artifact', versionRef: 'draft-v1', checksPassed: true });
+        ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,finalText:'draft-v1',timestamp:1});
       } else if (!ctx.prompt.includes('acceptedResults=')) {
         a.call(caller,'agora_collaborate',{action:'delegate',agent:worker.agentId,text:'edit'});
       } else {
         expect(ctx.prompt).not.toContain('attemptId=');
         expect(ctx.prompt).toContain('draft-v1');
-        a.handoff(caller, { action: 'submit_artifact', versionRef: 'final-v1', checksPassed: true });
+        ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,finalText:'final-v1',timestamp:1});
       }
     });
     expect(await a.run()).toBe(0);
     expect(a.onTurn.mock.calls.map(([c]) => c.hostSessionId)).toEqual([
       'a:p/pm', 'a:p/editor', 'a:p/pm',
     ]);
-    expect(a.store.listArtifacts(task.taskId)[0]).toMatchObject({ versionRef: 'final-v1', verdict: 'delivered' });
+    expect(a.store.listArtifacts(task.taskId)[0]).toMatchObject({ evidence: 'final-v1', verdict: 'delivered' });
     expect(a.store.listDirectoryLocks()).toEqual([]);
   });
 
-  it('rejects invalid requests before creating any members or tasks and defaults a self-assigned PM task to Chief', async () => {
+  it('rejects invalid requests before creating any members or tasks and allows direct PM execution without mandatory acceptance', async () => {
     const a = await setup();
     for (const requestedWorkerIds of [[], [''], ['p/bad id'], ['p/w', 'p/w'], ['p/w', 'p/pm'], 'p/w']) {
       expect(() => a.delegate({team:Array.isArray(requestedWorkerIds)?requestedWorkerIds.map(id=>({id})):requestedWorkerIds})).toThrow();
@@ -167,7 +151,7 @@ describe('PM execution and explicit Worker requests', () => {
     expect(() => a.delegate({ targetDir: join(a.rootDir, '..') })).toThrow(PolicyForbiddenError);
     expect(a.store.listTasks()).toHaveLength(0);
     expect(a.workers()).toHaveLength(0);
-    expect(a.delegate({}, a.pm).task.acceptor).toBe(a.chief.agentId);
+    expect(a.delegate({}, a.pm).task.assignee).toBe(a.pm.agentId);
   });
 
   it('shares Worker capacity and directory locks, leaving the coordination pool available and read-only', async () => {

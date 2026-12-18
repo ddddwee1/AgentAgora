@@ -444,7 +444,7 @@ function populateFixture(orch, rootDir, clock) {
           checksPassed: true,
           evidence: `Benchmark accepted deliverable evidence payload for ${taskId}: `.padEnd(240, 'y'),
         });
-        store.recordArtifactVerdict(art.artifactId, 'accepted', `agent:${pm.agentId}`, 'ok');
+        store.markArtifactDelivered(art.artifactId);
         store.updateTask(taskId, { status: 'succeeded' });
       }
 
@@ -456,7 +456,6 @@ function populateFixture(orch, rootDir, clock) {
           originTurnId: turnId,
           originTurnEnded: true,
           quorum: { mode: 'all', threshold: DATASET_SPEC.dependenciesPerWaitGroup },
-          deadlineAt: null,
         });
         for (let d = 0; d < DATASET_SPEC.dependenciesPerWaitGroup; d++) {
           const dep = store.createDependency({
@@ -466,7 +465,6 @@ function populateFixture(orch, rootDir, clock) {
             requesterAgentId: worker.agentId,
             handlerAgentId: pm.agentId,
             summary: `Dependency ${d} for ${taskId}`,
-            deadlineAt: null,
           });
           if (!isActiveWave) {
             store.updateDependency(dep.requestId, { stage: 'adopted' });
@@ -727,16 +725,12 @@ export async function runBaselineBenchmark() {
       orch.waveTracker.evaluateWaveSummary(activeWaveId);
       const waveTasks = orch.store.listTasks({ waveId: activeWaveId });
       orch.store.listResumeIntents('queued');
-      const arts = orch.store.listPendingWaveArtifacts(activeWaveId);
-      for (const art of arts) {
-        orch.store.getAttempt(art.attemptId);
-        orch.store.listAttempts(art.taskId);
-        orch.store.listWaitGroups({ taskId: art.taskId });
-        orch.store.listUserInputs({ taskId: art.taskId, status: 'pending' });
-        orch.store.listArtifacts(art.taskId);
+      const active = waveTasks.filter(t=>t.status==='waiting_dependency');
+      for (const task of active) {
+        orch.store.listWaitGroups({ taskId: task.taskId, status:'collecting' });
+        orch.store.targetVersions({ requesterTaskId: task.taskId });
       }
-      orch.store.listDependencies();
-      return { waveTasks: waveTasks.length, pendingArtifacts: arts.length };
+      return { waveTasks:waveTasks.length, waitingTasks:active.length };
     });
 
     // 2. Snapshot bytes (WorkspaceSnapshot + Remote state frame)

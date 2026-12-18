@@ -25,11 +25,12 @@ const library = tool('agora_library','搜已发布知识。project 查草稿，l
 const check = (names:string[]) => tool('agora_check','在受控目录运行登记的检查，复用相同提交的结果。',
   {name:choices(...names),fresh:'boolean'},['name']);
 const commit = tool('agora_commit','仅提交本任务指定文件，保留已有改动。',{files:strings,message:'string'},['files','message']);
-const decision = tool('agora_handoff','只裁决本次指定版本。退回时在 note 写清原因。',
-  {action:choices('review_artifact'),artifactId:'string',verdict:choices('accepted','rejected'),note:'string'},['action','artifactId','verdict']);
+const proof = tool('agora_handoff','提交本次合并版本的检查结果和证据。',
+  {action:choices('submit_artifact'),versionRef:'string',evidence:'string',checksPassed:'boolean'},
+  ['action','versionRef','evidence','checksPassed']);
 
-type Profile = 'normal' | 'idle' | 'review' | 'readonly' | 'task' | 'consult';
-type Options = {library?:boolean; checks?:string[]; fixed?:boolean; configure?:boolean; frozen?:boolean; requests?:boolean; commit?:boolean};
+type Profile = 'normal' | 'idle' | 'readonly' | 'task' | 'consult';
+type Options = {library?:boolean; checks?:string[]; verify?:boolean; configure?:boolean; frozen?:boolean; commit?:boolean};
 
 function board(frozen:boolean) {
   if (frozen) return tool('agora_board','查看看板。',{action:choices('read'),scopeId:'string',itemId:'string'});
@@ -43,7 +44,7 @@ function collaboration(role:AgentRole, running:boolean, writable:boolean) {
     role==='chief' ? ['ask','review','delegate','message'] : role==='pm' ? ['delegate','message'] : ['message'];
   return tool('agora_collaborate',
     (running ? '默认等结果自动继续。并行自办用 wait:false，之后 wait。' :
-      role==='chief' ? 'ask 单次咨询，review 汇总，delegate 派单或传 agent=chief 自己执行。' : 'delegate 派单。') +
+      role==='chief' ? 'ask 直接返回各自答复，review 由你汇总，delegate 派单或传 agent=chief 自己执行。' : 'delegate 派单。') +
     'text 写要求，agent 指定成员，或 members 逐人指定型号与分工。message 可指定 scopeId 广播。',
     {action:choices(...actions),text:'string',agent:'string',scopeId:'string',
       members,required:'boolean',...(running||role==='chief'?{itemId:'string'}:{}),
@@ -62,21 +63,8 @@ function configure(role:AgentRole) {
           adapter:choices('codex-app-server','agy-acp'),model:'string',effort:'string'},['action']);
 }
 
-function delivery(requests:boolean) {
-  if(requests) return tool('agora_handoff','处理当前收到的请求。',{
-    action:choices('list','resolve_internal'),requestId:'string',stage:choices('adopted','rejected','cancelled'),
-  },['action']);
-  const fields = {versionRef:'string',kind:'string',evidence:'string',checksPassed:'boolean'};
-  return tool('agora_handoff','提交固定版本。request 可指定依赖。',
-      {action:choices('submit_artifact','request'),...fields,items:{type:'array',items:{type:'object',
-        properties:{handlerAgentId:{type:'string'},targetTaskId:{type:'string'},
-          summary:{type:'string'},}}},quorum:'object',deadlineMs:'integer',partialPolicy:'string'},['action']);
-}
-
 export function sessionCatalog(role:AgentRole, profile:Profile, opts:Options={}):McpToolDescriptor[] {
-  if(profile==='review') return [tool('agora_context','查看本轮指定交付。',{evidenceRef:'string'},['evidenceRef']),decision];
-  if(profile==='consult') return [tool('agora_context','查看指定任务。',{}),
-    ...(opts.fixed?[delivery(false)]:[])];
+  if(profile==='consult') return [tool('agora_context','查看指定任务。',{})];
   const running=profile==='task'||profile==='readonly';
   if(profile==='idle') return [context];
   const tools=[context,board(!!opts.frozen)];
@@ -86,6 +74,6 @@ export function sessionCatalog(role:AgentRole, profile:Profile, opts:Options={})
   if(opts.configure) tools.push(configure(role));
   if(opts.checks?.length) tools.push(check(opts.checks));
   if(opts.commit) tools.push(commit);
-  if(opts.fixed||opts.requests) tools.push(delivery(!!opts.requests));
+  if(opts.verify) tools.push(proof);
   return tools;
 }

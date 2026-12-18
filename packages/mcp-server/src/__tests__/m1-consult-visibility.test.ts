@@ -233,25 +233,11 @@ describe('M1 MCP Fault Regressions: Consult Minimal Visibility & CE2 Boundary En
         text: 'Normal task',
       }) as { taskIds:string[] };
       const run = await orch.dispatchTaskAttempt(delegated.taskIds[0]!, { prompt: 'do' });
-      const sub = router.callTool(w1Tok, 'agora_handoff', {
-        action: 'submit_artifact',
-        commandId: 'cmd-sub',
-        taskId: delegated.taskIds[0]!,
-        attemptId: run.attempt.attemptId,
-        kind: 'report',
-        versionRef: 'v1',
-        checksPassed: true,
-      }) as { artifact: { artifactId: string } };
-
-      // Chief cannot bypass designated acceptor p1/pm via MCP review_artifact!
-      expect(() =>
-        router.callTool(chiefTok, 'agora_handoff', {
-          action: 'review_artifact',
-          commandId: 'cmd-chief-bypass',
-          artifactId: sub.artifact.artifactId,
-          verdict: 'accepted',
-        }),
-      ).toThrow(PolicyForbiddenError);
+      for (const token of [chiefTok,w1Tok]) {
+        for (const action of ['review_artifact','submit_artifact','request','resolve_internal'])
+          expect(()=>router.callTool(token,'agora_handoff',{action,taskId:delegated.taskIds[0],
+            attemptId:run.attempt.attemptId,versionRef:'old',verdict:'accepted'})).toThrow(PolicyForbiddenError);
+      }
     } finally {
       await orch.shutdown();
     }

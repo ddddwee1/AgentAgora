@@ -542,7 +542,7 @@ test('M2-F5-YAML · 运行期切模不回写 YAML，保留成员只保存显式�
   assert.equal(restarted.models.list().find((m) => m.agentId === 'core/r-pin')?.model, 'gemini-4-carbon-medium');
 });
 
-test('M2-R3-REGRESSIONS · 手动合并崩溃禁旧候选结项、observe只读、幂等键预留、订阅抛错隔离与定向投递', async (t) => {
+test('M2-R3-REGRESSIONS · 合并中断后必须验证实际版本、observe只读、幂等键预留、订阅抛错隔离与定向投递', async (t) => {
   const f = createGitFixture(t);
   const wave = f.org.store.createWave({ goal: 'r3 regressions' });
   const pm = f.org.store.getPrincipal('core/pm');
@@ -564,20 +564,7 @@ test('M2-R3-REGRESSIONS · 手动合并崩溃禁旧候选结项、observe只读�
   git(wt.worktreePath, 'add', 'packages/core/r3.txt');
   git(wt.worktreePath, 'commit', '-m', 'r3 candidate A');
   const shaA = git(wt.worktreePath, 'rev-parse', 'HEAD');
-  const att = f.org.store.createAttempt({
-    taskId: task.taskId,
-    taskRevision: task.revision,
-    executorAgentId: worker.agentId,
-    turnId: 'turn-r3m-a',
-  });
-  f.org.store.updateAttemptStatus(att.attemptId, 'succeeded');
-  const artA = f.org.submitArtifact(worker, 'r3m-sub-a', {
-    taskId: task.taskId,
-    attemptId: att.attemptId,
-    kind: 'git_commit',
-    versionRef: shaA,
-    checksPassed: true,
-  }).artifact;
+  f.org.store.setSetting('autoTree:'+task.taskId,{id:wt.worktreeId,branch:git(f.root,'symbolic-ref','HEAD'),approved:shaA});
 
   let mergeIntentId = '';
   assert.throws(() => {
@@ -594,11 +581,6 @@ test('M2-R3-REGRESSIONS · 手动合并崩溃禁旧候选结项、observe只读�
   }, WorktreeSimulatedCrashError);
   const shaM = git(f.root, 'rev-parse', 'HEAD');
 
-  // R2-NEW-P0 before boot: old candidate A rejected & Wave summary reports pendingReconciliations
-  assert.throws(
-    () => f.org.reviewArtifact(pm, 'r3m-rev-a1', { artifactId: artA.artifactId, verdict: 'accepted' }),
-    (err) => err?.code === 'WORKTREE_OPERATION_UNKNOWN',
-  );
   const sum1 = f.org.waveTracker.evaluateWaveSummary(wave.waveId);
   assert.equal(sum1.status, 'awaiting_human');
   assert.equal(sum1.exitCode, 2);
@@ -619,28 +601,15 @@ test('M2-R3-REGRESSIONS · 手动合并崩溃禁旧候选结项、observe只读�
     () => r1.worktreeManager.reconcileWorktreeOperation(pm1, 'r3m-merge-cmd', { intentId: mergeIntentId, action: 'observe' }),
     /Idempotency|conflict/i,
   );
-  // R2-NEW-P0 after boot: old candidate A still rejected, confirm_completed creates M candidate, only M passes
-  assert.throws(
-    () => r1.reviewArtifact(pm1, 'r3m-rev-a2', { artifactId: artA.artifactId, verdict: 'accepted' }),
-    (err) => err?.code === 'WORKTREE_OPERATION_UNKNOWN',
-  );
   const rec = r1.worktreeManager.reconcileWorktreeOperation(pm1, 'r3m-rec-ok', {
     intentId: mergeIntentId,
     action: 'confirm_completed',
     expectedWriteGeneration: op1.writeGeneration,
   });
   assert.equal(rec.lockReleased, true);
-  assert.equal(rec.reacceptanceArtifacts.length, 1);
-  assert.equal(rec.reacceptanceArtifacts[0].versionRef, shaM);
-  assert.throws(
-    () => r1.reviewArtifact(pm1, 'r3m-rev-a3', { artifactId: artA.artifactId, verdict: 'accepted' }),
-    (err) => err?.code === 'STALE_ARTIFACT_REVISION',
-  );
-  r1.reviewArtifact(pm1, 'r3m-rev-m', { artifactId: rec.reacceptanceArtifacts[0].artifactId, verdict: 'accepted' });
-  const sumDone = r1.waveTracker.evaluateWaveSummary(wave.waveId);
-  assert.equal(sumDone.status, 'succeeded');
-  assert.equal(sumDone.exitCode, 0);
-  assert.deepEqual(sumDone.pendingReconciliations, []);
+  assert.equal(r1.parallel.state(task.taskId).verify,shaM);
+  assert.notEqual(r1.waveTracker.evaluateWaveSummary(wave.waveId).status,'succeeded');
+  assert.equal(r1.store.listArtifacts(task.taskId).length,0);
   const replayed = r1.worktreeManager.mergeWorktree(pm1, 'r3m-merge-cmd', { worktreeId: wt.worktreeId, approvedSha: shaA });
   assert.equal(replayed.replayed, true);
 
@@ -685,7 +654,8 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
     writeFileSync(join(wt1.worktreePath, 'packages/core/r6d1.txt'), '1\n');
     git(wt1.worktreePath, 'add', 'packages/core/r6d1.txt');
     git(wt1.worktreePath, 'commit', '-m', 'r6d1');
-    const m1 = f.org.worktreeManager.mergeWorktree(pm, 'r6d-m1', { worktreeId: wt1.worktreeId });
+    f.org.store.setSetting('autoTree:'+up.taskId,{id:wt1.worktreeId,branch:git(f.root,'symbolic-ref','HEAD'),approved:git(wt1.worktreePath,'rev-parse','HEAD')});
+    const m1 = f.org.worktreeManager.mergeWorktree(pm,'r6d-m1',{worktreeId:wt1.worktreeId});
     const shaM1 = m1.mergedCommitSha;
 
     // R7: Switching target to diverged branch `r6-alt` (missing M1) MUST reject second merge BEFORE any Git merge!
@@ -696,65 +666,14 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
     writeFileSync(join(wt2.worktreePath, 'packages/core/r6d2.txt'), '2\n');
     git(wt2.worktreePath, 'add', 'packages/core/r6d2.txt');
     git(wt2.worktreePath, 'commit', '-m', 'r6d2');
+    f.org.store.setSetting('autoTree:'+up.taskId,{id:wt2.worktreeId,branch:git(f.root,'symbolic-ref','HEAD'),approved:git(wt2.worktreePath,'rev-parse','HEAD')});
     assert.throws(
       () => f.org.worktreeManager.mergeWorktree(pm, 'r6d-m2', { worktreeId: wt2.worktreeId }),
       (e) => e?.code === 'TARGET_BRANCH_CHANGED',
     );
     assert.equal(git(f.root, 'rev-parse', 'HEAD'), baseSha);
-
-    // Create diverged commit N on `r6-alt`, seed [M1, N] in store to verify single-candidate all-obligations invariant on dist JS
-    writeFileSync(join(f.root, 'packages/core/r6d-alt.txt'), 'alt N\n');
-    git(f.root, 'add', 'packages/core/r6d-alt.txt');
-    git(f.root, 'commit', '-m', 'r6d alt N');
-    const shaN = git(f.root, 'rev-parse', 'HEAD');
-    const obM1 = getMergeReacceptanceObligations(f.org.store, up.taskId)[0];
-    const bumpedRev = f.org.store.updateTask(up.taskId, { status: 'awaiting_review', bumpRevision: true }).revision;
-    const attN = f.org.store.createAttempt({
-      taskId: up.taskId, taskRevision: bumpedRev, executorAgentId: 'core/pm', turnId: 'r6d-div-n',
-      retryReason: 'worktree_merge_reacceptance:' + wt2.worktreeId,
-    });
-    f.org.store.updateAttemptStatus(attN.attemptId, 'succeeded');
-    const artN = f.org.store.createArtifact({
-      taskId: up.taskId, attemptId: attN.attemptId, kind: 'git_commit', versionRef: shaN, checksPassed: true,
-    });
-    saveMergeReacceptanceObligations(f.org.store, up.taskId, [
-      obM1,
-      {
-        obligationId: 'r6d-ob-n', worktreeId: wt2.worktreeId, repoRoot: f.root, targetBranch: 'refs/heads/dev',
-        mergedCommitSha: shaN, requiredCommitShas: [shaN], attemptId: attN.attemptId, artifactId: artN.artifactId,
-        taskRevision: bumpedRev, status: 'pending_reacceptance', forbiddenVersionRefs: [baseSha],
-      },
-    ]);
-
-    assert.equal(f.org.waveTracker.evaluateWaveSummary(wave.waveId).status, 'running');
-
-    // Accepting N alone MUST FAIL (never strips M1/N individually!)
-    assert.throws(
-      () => f.org.reviewArtifact(chief, 'r6d-rev2', { artifactId: artN.artifactId, verdict: 'accepted' }),
-      (e) => e?.code === 'MERGE_REACCEPTANCE_MISMATCH',
-    );
-    assert.equal(getMergeReacceptanceObligations(f.org.store, up.taskId).length, 2);
-
-    // Reject N -> create ONE unified merge commit U on `dev` covering BOTH M1 and N -> submit & accept U clears all obligations & succeeds!
-    f.org.reviewArtifact(chief, 'r6d-rej-n', { artifactId: artN.artifactId, verdict: 'rejected', note: 'unify' });
-    git(f.root, 'checkout', 'dev');
-    git(f.root, 'merge', '--no-ff', '-m', 'unified U covering M1 and N', 'r6-alt');
-    const shaU = git(f.root, 'rev-parse', 'HEAD');
-    const revNow = f.org.store.getTask(up.taskId).revision;
-    const uAtt = f.org.store.createAttempt({ taskId: up.taskId, taskRevision: revNow, executorAgentId: 'core/pm', turnId: 'r6d-u' });
-    f.org.store.updateAttemptStatus(uAtt.attemptId, 'succeeded');
-    const artU = f.org.submitArtifact(pm, 'r6d-sub-u', {
-      taskId: up.taskId, attemptId: uAtt.attemptId, kind: 'git_commit', versionRef: shaU, checksPassed: true, evidence: 'unified U',
-    }).artifact;
-    const revU = f.org.reviewArtifact(chief, 'r6d-rev-u', { artifactId: artU.artifactId, verdict: 'accepted' });
-    assert.equal(revU.taskStatus, 'succeeded');
-    assert.equal(getMergeReacceptanceObligations(f.org.store, up.taskId).length, 0);
-    const sumDone = f.org.waveTracker.evaluateWaveSummary(wave.waveId);
-    assert.equal(sumDone.status, 'succeeded');
-    assert.equal(sumDone.exitCode, 0);
-    assert.deepEqual(sumDone.pendingReconciliations, []);
-    assert.ok(shaM1);
-
+    assert.equal(getMergeReacceptanceObligations(f.org.store,up.taskId)[0].mergedCommitSha,shaM1);
+    git(f.root,'checkout','dev');
     // R8 (R2-NEW-P0 #1 & #2c) on compiled dist JS: autoTree cleanup keeps task-level obligation & abbreviated forbidden SHA blocks full 40-char commit
     const wAuto = f.org.store.createWave({ goal: 'r8d auto cleanup' });
     const tAuto = f.org.store.createTask({
@@ -775,18 +694,15 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
     const shaAutoP1 = git(f.root, 'rev-parse', `${shaAutoM}^1`);
     git(f.root, 'worktree', 'remove', '--force', wtAuto.worktreePath);
     git(f.root, 'branch', '-D', wtAuto.branchName);
-    f.org.worktreeManager.cleanupWorktree(pm, 'r8d-auto-cln', { worktreeId: wtAuto.worktreeId, deleteBranch: false, force: false });
+    f.org.worktreeManager.cleanupWorktree(pm, 'r8d-auto-cln', { worktreeId: wtAuto.worktreeId });
     const tAutoNow = f.org.store.getTask(tAuto.taskId);
     assert.ok(findPendingMergeReacceptanceForTask(f.org.store, tAutoNow));
     const aAtt = f.org.store.createAttempt({ taskId: tAuto.taskId, taskRevision: tAutoNow.revision, executorAgentId: 'core/named', turnId: 'r8d-a1' });
     f.org.store.updateAttemptStatus(aAtt.attemptId, 'succeeded');
     assert.throws(
       () => f.org.submitArtifact(worker, 'r8d-auto-old', { taskId: tAuto.taskId, attemptId: aAtt.attemptId, kind: 'git_commit', versionRef: shaAutoP1, checksPassed: true, evidence: 'old' }),
-      (e) => e?.code === 'MERGE_REACCEPTANCE_MISMATCH',
     );
-    const aGood = f.org.submitArtifact(worker, 'r8d-auto-good', { taskId: tAuto.taskId, attemptId: aAtt.attemptId, kind: 'git_commit', versionRef: shaAutoM, checksPassed: true, evidence: 'ok' }).artifact;
-    assert.equal(f.org.reviewArtifact(pm, 'r8d-auto-acc', { artifactId: aGood.artifactId, verdict: 'accepted' }).taskStatus, 'succeeded');
-    assert.equal(getMergeReacceptanceObligations(f.org.store, tAuto.taskId).length, 0);
+    assert.equal(getMergeReacceptanceObligations(f.org.store,tAuto.taskId).length,1);
   }
 
   // 2) R1-P1-4 + R5-NEW-P1-1 + R5-NEW-P2-1 on compiled dist JS
@@ -845,19 +761,11 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
       waveId: wa.waveId, projectId: 'p1', title: 'Waiter', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'running',
     });
     const w1 = orch.store.getPrincipal('p1/w1');
-    const wgPend = orch.waitGroupEngine.requestInternalDependencies(w1, 'r6d-pend-wg', {
-      taskId: waiterTask.taskId, originTurnId: 'r6d-pend-turn', quorum: { mode: 'all', threshold: 1 },
-      items: [{ handlerAgentId: 'p1/pm', targetTaskId: pendTarget.taskId }],
-    });
+    orch.waitGroupEngine.join(waiterTask,'r6d-pend-turn',[orch.store.updateTask(pendTarget.taskId,
+      {helper:{parent:waiterTask.taskId,action:'ask'}})]);
     orch.waitGroupEngine.markOriginTurnEnded('r6d-pend-turn');
-    orch.waitGroupEngine.resolveInternalDependency('agent:p1/pm', 'r6d-pend-ad', {
-      requestId: wgPend.dependencies[0].requestId, stage: 'adopted',
-    });
-    const riPend = orch.store.listResumeIntents('queued').find((r) => r.taskId === waiterTask.taskId);
-    await assert.rejects(
-      () => orch.dispatchTaskAttempt(waiterTask.taskId, { resumeIntentId: riPend.intentId, prompt: 'blocked' }),
-      (err) => err?.code === 'TARGET_TASK_NOT_ACCEPTED',
-    );
+    orch.waitGroupEngine.onTargetTaskSucceeded(pendTarget.taskId);
+    assert.equal(orch.store.listResumeIntents('queued').some(r=>r.taskId===waiterTask.taskId),false);
 
     // R1-P1-4 undispatched accept rejected
     const tUndisp = orch.store.createTask({

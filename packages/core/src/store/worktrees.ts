@@ -1,11 +1,10 @@
-import { fields } from '../support.js';
 import type { WorktreeRecord, WorktreeStatus } from '@agora/protocol';
 import { EntityNotFoundError } from '../errors.js';
 import type {
   WorktreeOperationIntentRecord, WorktreeOperationPhase, WorktreeOperationType,
 } from './records.js';
 import { randomUUID } from 'node:crypto';
-import { SqlStore, decode, type Input, type Patch } from './sql-store.js';
+import { SqlStore, decode, type Input } from './sql-store.js';
 import { openWorktreePredicate } from './schema.js';
 
 export abstract class WorktreeStore extends SqlStore {

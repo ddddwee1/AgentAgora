@@ -1,6 +1,6 @@
 import { canWriteTask } from './write-scope.js';
 import { fields } from '../support.js';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { AdapterCapabilityError, IsolationRequirementError, type AgentSessionProvider, type OpenSessionResult } from '@agora/adapters';
@@ -27,7 +27,6 @@ export type SessionProfile =
   | 'consult'
   | 'task_exec'
   | 'task_readonly'
-  | 'review'
   | 'coord_readonly'
   | 'coord';
 
@@ -59,8 +58,6 @@ function canonicalCwd(dir: string): string {
 }
 
 export interface ActiveCoordinationExecution {
-  readonly answeringRequest?: boolean;
-  readonly review?: { readonly session: string; readonly artifactIds: readonly string[]; readonly waveId?: string };
   readonly turnId: string;
   readonly waveId?: string;
   readonly agentId: string;
@@ -139,10 +136,6 @@ export class SessionRegistry {
 
   isHostSessionOwnedBy(hostSessionId: string, ownerToken: string): boolean {
     return this.busyHostSessionOwners.get(hostSessionId) === ownerToken;
-  }
-
-  getHostSessionOwner(hostSessionId: string): string | undefined {
-    return this.busyHostSessionOwners.get(hostSessionId);
   }
 
   get busyHostSessionCount(): number {
@@ -285,7 +278,6 @@ export class SessionRegistry {
     releaseReservation: () => void,
     signal?: AbortSignal,
     contextTask?: Pick<StoredTask, 'taskId' | 'targetDir'>,
-    reviewing = false,
     isolationContext?: SessionIsolationContext,
   ): Promise<BoundSessionRecord> {
     const freshPrincipal = this.host.store.getPrincipal(principal.agentId) ?? principal;
@@ -302,9 +294,7 @@ export class SessionRegistry {
     );
     const readOnlySession =
       setupOnly ||
-      reviewing ||
       isConsultTask ||
-      isolationContext?.profile === 'review' ||
       isolationContext?.profile === 'coord_readonly' ||
       !writeDir;
     const desiredCwd = writeDir ?? fileScope.projectRoots[0]!;
@@ -316,9 +306,7 @@ export class SessionRegistry {
         ? isolationContext.profile
         : contextTaskId
           ? (isConsultTask ? 'consult' : readOnlySession ? 'task_readonly' : 'task_exec')
-          : reviewing
-            ? 'review'
-            : readOnlySession
+          : readOnlySession
               ? 'coord_readonly'
               : 'coord';
     const isolationScope = setupOnly
@@ -327,9 +315,7 @@ export class SessionRegistry {
         ? isolationContext.scopeId
         : contextTaskId
           ? (isConsultTask ? 'consult:' + contextTaskId : 'task:' + contextTaskId)
-          : reviewing
-            ? 'review:ephemeral:' + randomUUID()
-            : 'coord:direct';
+          : 'coord:direct';
 
     const automatic = (binding.permissionMode ?? this.host.config.runtime.defaultPermissionMode) === 'yolo';
     const effectivePermissionMode = readOnlySession || !automatic ? 'plan' as const : 'yolo' as const;
