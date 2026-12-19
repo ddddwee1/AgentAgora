@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { AgentPrincipal } from '@agora/protocol';
 import { formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, catalogChoice, hasLibrary, readLibrary, acceptedDependencyResults, taskChecks, collaborate, teamInstructions, PolicyForbiddenError, writeBoardItem, messageText, sharedBoard, RevisionConflictError,
+  type AgoraOrchestrator, catalogChoice, hasLibrary, readLibrary, acceptedDependencyResults, taskChecks, collaborate, teamInstructions, PolicyForbiddenError, writeBoardItem, messageText, sharedBoard, RevisionConflictError, projectDocument,
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
 import { sessionCatalog, type McpToolDescriptor } from './catalog.js';
@@ -33,7 +33,7 @@ export class RoleScopedMcpRouter {
     if (!task) {
       if (this.idleConsultations(principal)) return sessionCatalog(role,'consult');
       return sessionCatalog(role,role === 'worker' ? 'idle' : 'normal',{
-        configure:role==='pm' || (role==='chief' && org.userConversationActive), frozen,
+        configure:role==='pm' || (role==='chief' && org.userConversationActive), frozen, saveDocument:org.canSaveDocument(agentId),
       });
     }
     const verify = !!org.parallel.state(task.taskId)?.verify;
@@ -41,7 +41,7 @@ export class RoleScopedMcpRouter {
     const readOnly = org.isReadOnlyTask(task);
     return sessionCatalog(role,readOnly ? 'readonly' : 'task',{
       library:role!=='chief' && hasLibrary(org.parallel.state(task.taskId) ? task.targetDir ?? undefined : store.getProject(task.projectId)?.rootDir),
-      verify, frozen, checks:taskChecks(store,task,readOnly),
+      verify, frozen, checks:taskChecks(store,task,readOnly), saveDocument:org.canSaveDocument(agentId,task),
       commit:!readOnly && (verify || !!store.getSetting('narrowScope:'+task.taskId) || !!org.parallel.state(task.taskId)),
     });
   }
@@ -173,10 +173,16 @@ export class RoleScopedMcpRouter {
       }
 
       case 'agora_board': {
-        const task = execution && !args.scopeId ? store.getTask(execution.taskId) : null;
+        const task = execution && (!args.scopeId || args.artifact !== undefined) ? store.getTask(execution.taskId) : null;
         if (task && (task.status!=='running' || task.assignee!==principal.agentId)) throw new PolicyForbiddenError('任务已结束');
-        const scopeId = task ? sharedBoard(store,task) : String(args.scopeId ?? (principal.projectId ? 'project:'+principal.projectId : 'council'));
         if (action !== 'read' && action !== 'write') throw new PolicyForbiddenError('未知的看板操作');
+        if (args.artifact !== undefined) {
+          if (action === 'write' && !org.canSaveDocument(principal.agentId,task))
+            throw new PolicyForbiddenError('仅允许 Chief 在非只读请求中保存共享文档');
+          return projectDocument(store,principal,task,args,signal);
+        }
+        if (args.projectId !== undefined) throw new PolicyForbiddenError('projectId 仅用于共享文档');
+        const scopeId = task ? sharedBoard(store,task) : String(args.scopeId ?? (principal.projectId ? 'project:'+principal.projectId : 'council'));
         if (!task) policyGate.assertCanReadChannel(principal,scopeId);
         if (action === 'read') {
           const itemId = text('itemId');

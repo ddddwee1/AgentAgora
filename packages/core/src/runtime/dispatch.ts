@@ -897,7 +897,7 @@ export class TurnDispatcher {
     agentId: string,
     input: {
       readonly waveId?: string;
-      readonly prompt: string;
+      readonly prompt: string | ((freshSession: boolean) => string);
       readonly scope?: string;
       readonly scopes?: readonly string[];
       readonly crashPoint?: SimulatedCrashPoint;
@@ -1005,7 +1005,7 @@ export class TurnDispatcher {
         scopes: allowedCoordScopes,
       };
       sessions.activeCoordinationExecutions.set(turnId, activeCoord);
-      const resolvedPrompt = `${input.prompt}${formatHumanAnswersSuffix(undeliveredCoordAnswers)}`;
+      const prior = sessions.boundSessions.get(hostSessionId);
       const isReadOnlyWave = Boolean(input.waveId && store.getSetting('readOnly.wave:' + input.waveId));
       const isolationContext: SessionIsolationContext = {
         profile:isReadOnlyWave ? 'coord_readonly' : 'coord',
@@ -1051,11 +1051,12 @@ export class TurnDispatcher {
       });
       if (extraCoordInbox.length) leasedCoordInbox = [...leasedCoordInbox, ...extraCoordInbox];
 
+      const body = typeof input.prompt === 'string' ? input.prompt : input.prompt(prior !== bound && !bound.openResult.resumed);
+      const prompt = appendInboxBodies(body + formatHumanAnswersSuffix(undeliveredCoordAnswers), leasedCoordInbox);
       scheduler.touchResidentSession(hostSessionId, { hasActiveTurn: true });
       activeCoord.turnDispatched = true;
       externallyDispatched = true;
 
-      const prompt = appendInboxBodies(resolvedPrompt, leasedCoordInbox);
       const stream = provider.startTurn(hostSessionId, { turnId, prompt }, activeCoord.abortController.signal);
 
       if (input.crashPoint === 'after_dispatch_before_result') {

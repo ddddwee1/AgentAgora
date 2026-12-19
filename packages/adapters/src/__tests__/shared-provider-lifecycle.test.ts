@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { AgyAcpAdapter } from '../agy/agy-adapter.js';
 import { CodexAppServerAdapter } from '../codex/codex-adapter.js';
 import { type AgentSessionProvider, IsolationRequirementError, SessionCloseTimeoutError } from '../contract.js';
-import { evaluateIsolationCapabilities, resolveVerifiedIsolation } from '../isolation.js';
+import { evaluateIsolationCapabilities } from '../isolation.js';
 import { ScriptedMockAdapter } from '../testing/scripted-mock-adapter.js';
 import { createFakeSpawn, threadReply } from './fake-stdio-process.js';
 
@@ -518,10 +518,9 @@ describe('Phase 1 review contract edge cases', () => {
         engineVersion, verifiedWriteIsolation: 'configured', verifiedReadIsolation: 'advisory',
       });
     }
-    expect(resolveVerifiedIsolation({ ...input, platform: 'win32' }).verifiedWriteIsolation).toBe('unknown');
+    expect(() => evaluateIsolationCapabilities({ ...input, platform: 'win32' })).toThrow(IsolationRequirementError);
     expect(() => evaluateIsolationCapabilities({ ...input, platform: 'linux' })).toThrow(IsolationRequirementError);
     expect(() => evaluateIsolationCapabilities({ ...input, sandboxRequested: false })).toThrow(IsolationRequirementError);
-    expect(() => evaluateIsolationCapabilities({ ...input, verifiedWriteIsolation: 'unknown' })).toThrow(IsolationRequirementError);
     if (engineKind === 'agy-acp') {
       expect(() => evaluateIsolationCapabilities({ ...input, settingsProfileIsolated: false })).toThrow(IsolationRequirementError);
     } else {

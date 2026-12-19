@@ -382,6 +382,50 @@ it('uses the shared checkout and serializes overlapping writers by default', asy
   expect(a.org.store.listWorktreeRecords()).toEqual([]);
 });
 
+it('keeps shared documents in the registered project across restarts and private checkouts', async () => {
+  const a = fixture();
+  const auth = new AgentTokenAuthority('project-documents-fixture');
+  const call = (agent: string, args: Record<string, unknown>) =>
+    new RoleScopedMcpRouter(a.org,auth).callTool(auth.issue(a.org.store.getPrincipal(agent)!), 'agora_board', args);
+  const text = '## 验收记录\n\n已核对构建结果';
+  const artifact = 'build-checks.md';
+  const path = '.agora/artifacts/' + artifact;
+  const failures: unknown[] = [];
+  let copy = '';
+  a.turns.mockImplementation(async c => {
+    const id = c.hostSessionId.split(':')[1]!;
+    const { cwd, principal, systemPrompt } = a.opened(id);
+    try {
+      if (id === 'chief') {
+        expect(systemPrompt).toContain('.agora/artifacts/');
+        expect(await call(id,{action:'write',artifact,text})).toMatchObject({path});
+      } else if (c.prompt.includes('[VERIFY_MERGE]')) {
+        a.handoff(id,{action:'submit_artifact',versionRef:git(cwd,'rev-parse','HEAD'),checksPassed:true,evidence:'checked'});
+      } else {
+        copy = cwd;
+        expect(existsSync(join(cwd,path))).toBe(false);
+        expect(await call(id,{action:'read',artifact:'*'})).toEqual({files:[artifact]});
+        expect(await call(id,{action:'read',artifact})).toMatchObject({text,path});
+        writeFileSync(join(cwd,'change.txt'),'done');
+        a.org.commitCurrentTask(principal,['change.txt'],'work from shared document');
+      }
+    } catch(e) { failures.push(e); throw e; }
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done'});
+  });
+  await new UserWorkspace(a.org).submit('user:test','save',{text:'记录验收标准'});
+  expect(failures).toEqual([]);
+  expect(git(a.root,'status','--porcelain')).toBe('');
+  await a.restart();
+  a.org.store.setSetting('local.checks',{});
+  const result = await new UserWorkspace(a.org).submit('user:test','copy',{text:'update',projectId:'cli',worker:'a',worktree:true});
+  expect(failures).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(copy).toBeTruthy();
+  expect(copy).not.toBe(a.root);
+  expect(readFileSync(join(a.root,path),'utf8')).toBe(text);
+  expect(git(a.root,'status','--porcelain')).toBe('');
+});
+
 it.each(['cli','collaboration'])('opens a private checkout on %s request, validates it and releases it', async route => {
   const a = fixture();
   const root = a.root;

@@ -35,6 +35,7 @@ export interface WaveHost {
   hasLiveExecutionsForWave(waveId: string): boolean;
   hasProvider(kind: EngineKind): boolean;
   isReadOnlyTask(task: StoredTask): boolean;
+  canSaveDocument(agentId: string, task: StoredTask): boolean;
   cancelTask(actor: 'user:auto', commandId:string, taskId:string): unknown;
   sweepTimeouts(): Promise<unknown>;
   subscribe(sub: {onPersistentEvent(event: import('@agora/protocol').PersistentWorkspaceEvent): void}): () => void;
@@ -348,7 +349,9 @@ export class WaveDriver {
     if (taskChecks(this.context.host.store,task,readOnly).length) {
       prompt += readOnly ? ' | 只读评审。可用 agora_check 在临时副本验证干净提交，失败时报告原因。' :
         ' | 根目录检查可用 agora_check，同一干净版本可复用。';
-    } else if (readOnly) prompt += ' | 只读任务。不要修改文件或执行写入构建。避免依赖临时文件的脚本，明确区分静态分析、实测和受限未测项。';
+    } else if (readOnly) prompt += this.context.host.canSaveDocument(task.assignee, task)
+      ? ' | 只读汇总。可用 agora_board 保存共享报告，不修改源码。'
+      : ' | 只读任务。不要修改文件或执行写入构建。避免依赖临时文件的脚本，明确区分静态分析、实测和受限未测项。';
     const feedback = this.context.host.store.getSetting<{version: string; note: string}>('revisionFeedback:' + task.taskId);
     if (feedback) prompt += ' | previousReview=' + JSON.stringify({ version: feedback.version, note: feedback.note });
     const consultation = this.context.host.store.getSetting<{ item?: unknown }>('consult:' + task.taskId);
@@ -381,7 +384,7 @@ export class WaveDriver {
           if (content && (space-=JSON.stringify(content).length)>=0) return {itemId,revision,content};
           return {itemId,revision};
         })) + '。直接用这里的 revision 改稿，结果中的 author 可直接复邀。';
-        prompt += ' | 根据用户要求和剩余风险决定是否继续。汇总先给建议和实际影响，说明分歧和未核实项。只列现在需要用户决定的问题。';
+        prompt += ' | 汇总时直接在对话中说明建议、影响、分歧和未核实项。只列现在需要用户决定的问题。';
       }
       if (results.some(r => 'evidenceRef' in r)) {
         prompt += ' | 长报告按需用 agora_context({evidenceRef}) 读取。';

@@ -207,12 +207,15 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     if (!store || closed) return { ok: false };
     let delivered = false;
     let failure: string | undefined;
+    let intervention = false;
+    let feedback: string | undefined;
     const output = (value: string) => { if (!closed) store?.note(target, value.trimEnd()); };
     const auto = args[0] === 'auto';
     const code = await runCli([...args, ...(auto ? ['--json'] : []), '--socket', options.socketPath,
       '--workspace', store.getViewState().workspaceId], {
       signal: foreground.signal,
       onResult: summary => {
+        intervention = !!summary.messageId && (auto || args[0] === 'message');
         const failed = summary.deliveries?.find(d => d.startupError || d.turnError);
         failure = summary.startupError ?? summary.turnError ?? failed?.startupError ?? failed?.turnError;
         delivered = auto && !!summary.waveId &&
@@ -221,12 +224,13 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
       },
       stdout: value => {
         const receipt = commandReceipt(args, value, target);
-        if (receipt) output(receipt);
+        if (intervention) feedback = receipt;
+        else if (receipt) output(receipt);
       },
       stderr: output,
     });
     scheduleSnapshotRefresh();
-    return { ok: code === 0, delivered, message: code === 0 ? undefined : failure };
+    return { ok: code === 0, delivered, message: code === 0 ? feedback : failure };
   };
 
   const remote = new RemoteSession(store, client, execute, undefined, options.selfDevRoot);

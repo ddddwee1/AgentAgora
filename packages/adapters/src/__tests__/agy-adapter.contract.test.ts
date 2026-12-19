@@ -43,11 +43,13 @@ describe('AgyAcpAdapter contract tests', () => {
         send({sessionId: 'session', modes: { currentModeId: 'plan' }});
       if (msg.method === 'session/close') send({});
     });
-    const adapter = new AgyAcpAdapter({spawnFn});
+    const adapter = new AgyAcpAdapter({spawnFn,isolateSettingsProfile:true});
+    const principal = makePrincipal();
+    principal.fileScope.sharedReadOnlyDeps.push('/tmp/other-project');
     for (const resumeNativeSessionId of [undefined, 'session']) {
       const opened = await adapter.openSession({
-        hostSessionId: 'future', principal: makePrincipal(), cwd: '/tmp/proj-b', permissionMode: 'plan',
-        systemPrompt: '', resumeNativeSessionId,
+        hostSessionId: 'future', principal, cwd: '/tmp/proj-b', permissionMode: 'plan',
+        systemPrompt: '', resumeNativeSessionId, autoApproveDelivery:true,
         mcpServers: [
           {transport:'stdio',name:'agora',command:'node',args:['bridge'],env:{AGORA_AGENT_TOKEN:'fixture'}},
           {transport:'stdio',name:'other',command:'node',args:['extra'],env:{}},
@@ -60,6 +62,15 @@ describe('AgyAcpAdapter contract tests', () => {
         _meta:{antigravity:{eagerMcpServers:['agora']}},
       });
       expect(connections.at(-1)!.args).toContain('--sandbox');
+      const args = connections.at(-1)!.args;
+      expect(args).not.toContain('--add-dir');
+      expect(args).not.toContain('--dangerously-skip-permissions');
+      const profile = args.find(a=>a.startsWith('--cli_dir_name='))!.split('=')[1]!;
+      const settings = JSON.parse(readFileSync(join(homedir(),'.gemini','antigravity-cli',profile,'settings.json'),'utf8'));
+      expect(settings).toMatchObject({agentMode:'plan',toolPermission:'proceed-in-sandbox',
+        trustedWorkspaces:['/tmp/proj-b'],permissions:{
+          allow:['read_url(*)','read_file(/tmp/other-project)','mcp(agora/*)'], deny:['write_file(/tmp/proj-b)'],
+        }});
       await adapter.closeSession('future');
     }
   });
@@ -190,6 +201,90 @@ describe('AgyAcpAdapter contract tests', () => {
     await adapter.closeSession('agy-1');
   });
 
+  it('keeps the logical turn and approvals open when AGY ends earlier prompts on steer', async () => {
+    const prompts: unknown[] = [];
+    const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
+      const result = (data: object) => conn.send({jsonrpc:'2.0',id:msg.id,result:data});
+      if (msg.method==='initialize') result(VALID_AGY_INIT);
+      if (msg.method==='session/new') result({sessionId:'session',modes:{currentModeId:'plan'}});
+      if (msg.method==='session/close') result({});
+      if (msg.method==='session/prompt') {
+        if (prompts.length) conn.send({jsonrpc:'2.0',id:prompts.at(-1),result:{stopReason:'end_turn',usage:{totalTokens:5}}});
+        prompts.push(msg.id);
+        conn.send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'session',
+          update:{sessionUpdate:'agent_message_chunk',content:{text:['working','still working','final answer'][prompts.length-1]}}}});
+      }
+    });
+    const adapter = new AgyAcpAdapter({spawnFn,requestTimeoutMs:200});
+    await adapter.openSession({hostSessionId:'live',principal:makePrincipal(),cwd:'/tmp/proj-b',
+      permissionMode:'plan',systemPrompt:'',mcpServers:[]});
+    try {
+      const conn=connections[0]!;
+      const events: AgoraEvent[]=[];
+      const consume=(async()=>{
+        for await(const event of adapter.startTurn('live',{turnId:'t',prompt:'start'})) events.push(event);
+      })();
+      const first=adapter.steerTurn('live','t','more');
+      await new Promise(resolve=>setImmediate(resolve));
+      const second=adapter.steerTurn('live','t','again');
+      expect(await first).toBe('accepted');
+      expect(events.some(e=>e.type==='turn.completed')).toBe(false);
+      conn.send({jsonrpc:'2.0',id:'permission',method:'session/request_permission',params:{
+        sessionId:'session',toolCall:{title:'inspect',kind:'execute'},
+        options:[{optionId:'yes',kind:'allow_once',name:'Allow once'}]}});
+      await new Promise(resolve=>setImmediate(resolve));
+      const permission=events.find(e=>e.type==='approval.requested');
+      expect(permission).toBeDefined();
+      await adapter.respondApproval('live',permission!.ref,'allow_once');
+      expect(conn.received).toContainEqual(expect.objectContaining({id:'permission',
+        result:{outcome:{outcome:'selected',optionId:'yes'}}}));
+      conn.send({jsonrpc:'2.0',id:prompts.at(-1),result:{stopReason:'end_turn',usage:{totalTokens:8}}});
+      expect(await second).toBe('accepted');
+      await consume;
+      expect(events.filter(e=>e.type==='turn.started')).toHaveLength(1);
+      expect(events.filter(e=>e.type==='turn.completed')).toHaveLength(1);
+      expect(events.filter(e=>e.type==='message.final').map(e=>e.text)).toEqual(['working','still working','final answer']);
+      expect(events.at(-1)).toMatchObject({type:'turn.completed',finalText:'final answer',usage:{turnUsage:{totalTokens:18}}});
+    } finally { await adapter.closeSession('live'); }
+  });
+
+  it.each(['reject','cancel','fail','silent'])('settles one logical turn on a %s during steer', async mode => {
+    const ids:unknown[]=[];
+    const {spawnFn,connections}=createFakeSpawn((conn,msg)=>{
+      const send=(result:object)=>conn.send({jsonrpc:'2.0',id:msg.id,result});
+      if(msg.method==='initialize') send(VALID_AGY_INIT);
+      if(msg.method==='session/new') send({sessionId:'session',modes:{currentModeId:'plan'}});
+      if(msg.method==='session/close') send({});
+      if(msg.method==='session/prompt'){
+        ids.push(msg.id);
+        if(ids.length===1 && mode==='silent') conn.send({jsonrpc:'2.0',method:'session/update',params:{
+          sessionId:'session',update:{sessionUpdate:'agent_message_chunk',content:{text:'waiting for results'}}}});
+        if(ids.length!==2) return;
+        if(mode==='reject') conn.send({jsonrpc:'2.0',id:msg.id,error:{code:-32600,message:'not now'}});
+        else conn.send({jsonrpc:'2.0',id:ids[0],result:{stopReason:'end_turn'}});
+      }
+    });
+    const adapter=new AgyAcpAdapter({spawnFn});
+    await adapter.openSession({hostSessionId:'live',principal:makePrincipal(),cwd:'/tmp/proj-b',
+      permissionMode:'plan',systemPrompt:'',mcpServers:[]});
+    try {
+      const stream=adapter.startTurn('live',{turnId:'t',prompt:'original'});
+      const receipt=adapter.steerTurn('live','t','change');
+      const conn=connections[0]!;
+      await new Promise(resolve=>setImmediate(resolve));
+      if(mode==='cancel') expect(await adapter.cancelTurn('live','t')).toBe('cancelling');
+      const result=mode==='cancel'?{stopReason:'cancelled'}:mode==='fail'?{stopReason:'error'}:{stopReason:'end_turn'};
+      conn.send({jsonrpc:'2.0',id:ids[mode==='reject'?0:1],result});
+      const events:AgoraEvent[]=[];
+      for await(const e of stream) events.push(e);
+      expect(events.filter(e=>e.type.startsWith('turn.')).map(e=>e.type)).toEqual([
+        'turn.started',mode==='cancel'?'turn.cancelled':mode==='reject'?'turn.completed':'turn.failed']);
+      if(mode==='reject') expect(await receipt).toBe('rejected');
+      else if(mode==='silent') expect(events.at(-1)).toMatchObject({type:'turn.failed',code:'AGY_INCOMPLETE'});
+      else expect(await receipt).toBe('unknown');
+    } finally { await adapter.closeSession('live'); }
+  });
+
   it('streams chunks, deduplicates single-shot completed tool_call, handles interactive permission approval and steerTurn', async () => {
     const permissionResponses: Array<{ id: unknown; result: unknown }> = [];
     let promptRpcId: unknown;
@@ -230,6 +325,10 @@ describe('AgyAcpAdapter contract tests', () => {
         });
       } else if (msg.id === 'perm-str-1' && msg.result) {
         permissionResponses.push({ id: msg.id, result: msg.result });
+        for (const text of ['Checking ', 'the tree.']) conn.send({
+          jsonrpc:'2.0',method:'session/update',params:{sessionId:'acp-sess-2',
+            update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text}}},
+        });
         // Single-shot completed tool_call should emit both tool.started and tool.completed
         conn.send({
           jsonrpc: '2.0',
@@ -320,6 +419,7 @@ describe('AgyAcpAdapter contract tests', () => {
 
     expect(events.filter((e) => e.type === 'tool.started')).toHaveLength(1);
     expect(events.filter((e) => e.type === 'tool.completed')).toHaveLength(1);
+    expect(events.filter(e=>e.type==='message.final').map(e=>e.text)).toEqual(['Checking the tree.', 'Working tree clean.']);
 
     const completed = events.find((e) => e.type === 'turn.completed');
     expect(completed?.type === 'turn.completed' ? completed.finalText : '').toBe('Working tree clean.');
@@ -445,6 +545,7 @@ describe('AgyAcpAdapter contract tests', () => {
 
     const parsedSettings = JSON.parse(readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
     expect(parsedSettings.toolPermission).toBe('proceed-in-sandbox');
+    expect(parsedSettings.permissions).toEqual({allow:['read_url(*)']});
     expect(parsedSettings.enableTerminalSandbox).toBe(true);
     expect(parsedSettings.allowNonWorkspaceAccess).toBe(false);
 

@@ -18,7 +18,7 @@ const member = {type:'object',additionalProperties:false,properties:{
   id:{type:'string'},text:{type:'string'},adapter:choices('codex-app-server','agy-acp'),model:{type:'string'},effort:{type:'string'},
 }};
 const members = {type:'array',minItems:1,items:member};
-const context = tool('agora_context','查任务、成员、历史或频道。results 查本任务已收意见，evidenceRef 查原文。',
+const context = tool('agora_context','history 查历史任务。Chief 查用户对话用 view=channel、scopeId=root。results 查本任务已收意见，evidenceRef 查原文。',
   {view:choices('tasks','roster','history','channel','results'),scopeId:'string',limit:'integer',evidenceRef:'string'});
 const library = tool('agora_library','搜已发布知识。project 查草稿，local 查本机资料。用结果的 path 和 ref 核对原文。',
   {action:choices('search','list','read'),query:'string',scope:choices('shared','project','local'),path:'string',ref:'string',projectId:'string'});
@@ -30,12 +30,14 @@ const proof = tool('agora_handoff','提交本次合并版本的检查结果和�
   ['action','versionRef','evidence','checksPassed']);
 
 type Profile = 'normal' | 'idle' | 'readonly' | 'task' | 'consult';
-type Options = {library?:boolean; checks?:string[]; verify?:boolean; configure?:boolean; frozen?:boolean; commit?:boolean};
+type Options = {library?:boolean; checks?:string[]; verify?:boolean; configure?:boolean; frozen?:boolean; commit?:boolean; saveDocument?:boolean};
 
-function board(frozen:boolean) {
+function board(frozen:boolean, chief:boolean, saveDocument?:boolean) {
   if (frozen) return tool('agora_board','查看看板。',{action:choices('read'),scopeId:'string',itemId:'string'});
-  return tool('agora_board','默认读当前看板。write 指定 itemId 和 revision（新建为 0），选 text 改正文、patch 改字段或 content 整项替换。',
-    {action:choices('read','write'),itemId:'string',
+  return tool('agora_board','看板 write 传 itemId 和 revision（新建为 0），text 改正文、patch 改字段或 content 替换。' +
+    '内部交接文档单传 artifact（文件名.md，read 用 * 列目录）。' +
+    (saveDocument ? 'write 加 text 新建文档，或加 itemId 和 revision 导出当前看板正文。多仓指定 projectId。' : ''),
+    {action:choices('read','write'),itemId:'string',artifact:'string',...(chief ? {projectId:'string'} : {}),
       revision:'integer',text:'string',patch:'object',content:'object',scopeId:'string'},['action']);
 }
 
@@ -67,7 +69,7 @@ export function sessionCatalog(role:AgentRole, profile:Profile, opts:Options={})
   if(profile==='consult') return [tool('agora_context','查看指定任务。',{})];
   const running=profile==='task'||profile==='readonly';
   if(profile==='idle') return [context];
-  const tools=[context,board(!!opts.frozen)];
+  const tools=[context,board(!!opts.frozen,role==='chief',opts.saveDocument)];
   if(role==='chief'||opts.library) tools.push(library);
   if(opts.frozen) return tools;
   tools.push(collaboration(role,running,profile!=='readonly'));

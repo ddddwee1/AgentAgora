@@ -54,11 +54,12 @@ function inline(tokens: Token[], style: Style = {}): TranscriptRow {
       case 'codespan': out.push({ ...style, ...code, text: t.text }); break;
       case 'br': out.push({ text: '\n' }); break;
       case 'image':
-      case 'link':
-        out.push(...inline(t.tokens, { ...style, ...accent, underline: true }));
-        if (/^https?:\/\//i.test(t.href) && t.href !== t.text)
-          out.push({ ...muted, text: ' (' + t.href + ')' });
+      case 'link': {
+        const web = /^https?:\/\//i.test(t.href);
+        out.push(...inline(t.tokens, web ? { ...style, ...accent, underline: true } : style));
+        if (web && t.href !== t.text) out.push({ ...muted, text: ' (' + t.href + ')' });
         break;
+      }
       case 'text':
         if (t.tokens) out.push(...inline(t.tokens, style));
         else out.push({ ...style, text: t.text });

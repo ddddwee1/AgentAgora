@@ -1,9 +1,24 @@
 import type { PersistentWorkspaceEvent } from '@agora/protocol';
 
+export interface TranscriptMessage {
+  text: string;
+  turnId?: string;
+}
+
+// Only adjacent outputs from the same model turn share a secondary divider.
+export function continuesTurn(messages: readonly TranscriptMessage[], index: number) {
+  const turn = messages[index]?.turnId;
+  return !!turn && messages[index - 1]?.turnId === turn;
+}
+
+export function dividerIndices(messages: readonly TranscriptMessage[]) {
+  return messages.flatMap((_, i) => continuesTurn(messages, i) ? [i] : []);
+}
+
 // Keep user messages, replies and startup failures. Omit routine scheduling and tool events.
 export function conversationPage(agentId: string, events: readonly PersistentWorkspaceEvent[]) {
   const messages = new Map<string, string>();
-  const result: { seq: number; text: string }[] = [];
+  const result: (TranscriptMessage & { seq: number })[] = [];
   for (const { eventType, payload: p, workspaceSeq: seq } of events) {
     if (eventType === 'channel.message' && p.toActor === 'agent:' + agentId &&
         String(p.fromActor).startsWith('user:') && typeof p.body === 'string') {
@@ -20,7 +35,7 @@ export function conversationPage(agentId: string, events: readonly PersistentWor
     const turn = String(p.turnId ?? '');
     if (turn && messages.get(turn) === text) continue;
     if (turn) messages.set(turn, text);
-    result.push({ seq, text });
+    result.push({ seq, text, turnId: turn });
   }
   return result;
 }
@@ -28,15 +43,18 @@ export function conversationPage(agentId: string, events: readonly PersistentWor
 /** Fit the history frame below the relay's 1 MiB limit. If the page fills up,
  * leave the next whole message for the following request. */
 export function remoteHistory(agent: string, events: readonly PersistentWorkspaceEvent[], afterSeq: number) {
+  const page = conversationPage(agent, events);
   const entries: string[] = [];
   let before = afterSeq;
   let left = 900_000;
-  for (const {seq, text} of conversationPage(agent, events).reverse()) {
+  for (let i = page.length - 1; i >= 0; i--) {
+    const {seq, text} = page[i]!;
     const line = '#' + seq + '  ' + text;
     const size = Buffer.byteLength(JSON.stringify(line)) + 1;
     if (size > left && entries.length) { before = seq; break; }
     entries.push(size <= left ? line : line.slice(0, 128_000) + '…（记录过长，已截断）');
     left -= size;
   }
-  return {entries: entries.reverse(), before};
+  const dividers = dividerIndices(page.slice(page.length - entries.length));
+  return {entries: entries.reverse(), dividers, before};
 }

@@ -5,7 +5,6 @@ import type {
   ApprovalDecision,
   NativeApprovalRef,
   NativeRequestId,
-  PermissionMode,
   TokenUsageBreakdown,
 } from '@agora/protocol';
 import {
@@ -71,9 +70,7 @@ interface ActiveCodexTurn extends StdioActiveTurn {
 }
 
 interface CodexSessionState extends StdioSessionState<ActiveCodexTurn, PendingCodexRequest> {
-  readonly permissionMode: PermissionMode;
-  readonly allowNetwork?: boolean;
-  readonly writableRoots: readonly string[];
+  readonly sandboxPolicy: JsonObject;
   readonly effort?: import('@agora/protocol').ReasoningEffort;
   readonly model?: string;
   readonly completedNativeTurnIds: Set<string>;
@@ -83,14 +80,6 @@ interface CodexSessionState extends StdioSessionState<ActiveCodexTurn, PendingCo
 
 const MAX_BUFFERED_EARLY_INBOUND = 256;
 
-const CODEX_PERMISSION_POLICIES: Record<
-  PermissionMode,
-  { readonly sandbox: 'read-only' | 'workspace-write'; readonly approvalPolicy: 'on-request' | 'never' }
-> = {
-  plan: { sandbox: 'read-only', approvalPolicy: 'on-request' },
-  yolo: { sandbox: 'workspace-write', approvalPolicy: 'never' },
-};
-
 const LEGACY_DECISION_MAP: Record<string, string> = {
   accept: 'approved',
   acceptForSession: 'approved_for_session',
@@ -99,18 +88,6 @@ const LEGACY_DECISION_MAP: Record<string, string> = {
   approved_for_session: 'approved_for_session',
   denied: 'denied',
 };
-
-function buildCodexSandboxPolicy(mode: PermissionMode, writableRoots: readonly string[], networkAccess = false): JsonObject {
-  return mode === 'plan'
-    ? { type: 'readOnly', networkAccess: false }
-    : {
-        type: 'workspaceWrite',
-        writableRoots: [...writableRoots],
-        networkAccess,
-        excludeSlashTmp: false,
-        excludeTmpdirEnvVar: false,
-      };
-}
 
 function buildCodexDeclineResponse(method: string, cancelTurn: boolean): JsonObject | null {
   switch (method) {
@@ -215,18 +192,16 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
       cwd,
       extractCodexVersionFromUserAgent(asRecord(initRaw)?.userAgent),
     );
-    const { sandbox, approvalPolicy } = CODEX_PERMISSION_POLICIES[input.permissionMode];
-    const delivery = input.autoApproveDelivery
-      ? input.permissionMode === 'yolo' ? 'write' : input.permissionMode === 'plan' ? 'report' : undefined
-      : undefined;
+    const readOnly = input.permissionMode === 'plan';
+    const delivery = input.autoApproveDelivery ? readOnly ? 'report' : 'write' : undefined;
     const mcpConfig = mapMcpServersToCodexConfig(input.mcpServers, delivery);
     const threadMethod = input.resumeNativeSessionId ? 'thread/resume' : 'thread/start';
     const threadResp = await transport.request<JsonObject>(
       threadMethod,
       {
         cwd,
-        sandbox,
-        approvalPolicy,
+        sandbox: readOnly ? 'read-only' : 'workspace-write',
+        approvalPolicy: 'never',
         developerInstructions: input.systemPrompt,
         ...(input.model ? { model: input.model } : {}),
         ...(mcpConfig ? { config: mcpConfig } : {}),
@@ -245,18 +220,17 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
       input.principal.fileScope.writableRoots.length > 0
         ? input.principal.fileScope.writableRoots.map((r) => resolve(r))
         : [cwd];
-    const allowNetwork = input.permissionMode === 'yolo';
-    // Check the effective policy on both start and resume before sending any user input.
+    // The thread response describes the file boundary. Networking is set on every turn.
     const policy = asRecord(threadResp.sandbox);
-    const expected = sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite';
+    const expected = readOnly ? 'readOnly' : 'workspaceWrite';
     const extraRoots = policy?.writableRoots ?? [];
-    if (policy?.type !== expected || (!allowNetwork && policy.networkAccess !== false) ||
+    if (policy?.type !== expected ||
         !Array.isArray(extraRoots) || extraRoots.some(root =>
           expected === 'readOnly' || typeof root !== 'string' || !isAbsolute(root) || !writableRoots.includes(resolve(root)))) {
       throw new IsolationRequirementError(this.kind,
-        'Codex did not confirm the requested file sandbox and network scope.');
+        'Codex did not confirm the requested file sandbox.');
     }
-    if (threadResp.approvalPolicy !== undefined && threadResp.approvalPolicy !== approvalPolicy)
+    if (threadResp.approvalPolicy !== undefined && threadResp.approvalPolicy !== 'never')
       throw new AdapterCapabilityError(this.kind, 'Codex did not confirm the requested approval policy.');
 
     return {
@@ -264,10 +238,11 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
       session: {
         nativeSessionId: returnedId,
         capabilities,
-        permissionMode: input.permissionMode,
-        allowNetwork,
+        sandboxPolicy: readOnly ? { type: 'readOnly', networkAccess: true } : {
+          type: 'workspaceWrite', networkAccess: true, writableRoots,
+          excludeSlashTmp: false, excludeTmpdirEnvVar: false,
+        },
         ...(typeof threadResp.model === 'string' ? { confirmedModel: threadResp.model } : {}),
-        writableRoots,
         ...(input.effort ? { effort: input.effort } : {}),
         ...(input.model ? { model: input.model } : {}),
         completedNativeTurnIds: new Set<string>(),
@@ -300,7 +275,6 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
         accumulatedText: '',
       }),
       (session, activeTurn) => {
-        const { approvalPolicy } = CODEX_PERMISSION_POLICIES[session.permissionMode];
         const onAck = (resp: JsonObject) => {
           if (session.activeTurn === activeTurn && !activeTurn.queue.isEnded) {
             this.bindNativeTurn(session, activeTurn, asNonEmptyString(asRecord(asRecord(resp)?.turn)?.id));
@@ -314,8 +288,8 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
               threadId: session.nativeSessionId,
               input: [{ type: 'text', text: input.prompt }],
               cwd: session.cwd,
-              approvalPolicy,
-              sandboxPolicy: buildCodexSandboxPolicy(session.permissionMode, session.writableRoots, session.allowNetwork),
+              approvalPolicy: 'never',
+              sandboxPolicy: session.sandboxPolicy,
               ...(session.model ? { model: session.model } : {}),
               ...(session.effort ? { effort: session.effort } : {}),
             },

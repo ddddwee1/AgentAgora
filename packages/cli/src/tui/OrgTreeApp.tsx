@@ -28,7 +28,7 @@ type Panel = 'chat' | 'tasks' | 'task' | 'model' | 'help' | 'members' | 'request
 const helpRows = [
   '快速键与鼠标操作',
   '点击左侧成员，滚轮切换成员。右侧滚轮浏览记录。',
-  'Enter / i  向 Chief 提问或交代任务      m  给选中成员发消息',
+  'Enter / i  发给选中成员，忙时补充本轮   m  仅留言',
   't  预览团队配置      /  命令          ?  切换帮助',
   '1  对话      2  任务      3  模型      Tab  切换视图',
   '↑ ↓ / k j  切换成员       PgUp / PgDn  滚动',
@@ -256,7 +256,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       setNotice('操作未完成，请查看输出');
     });
   };
-  const editor = useComposer(submit, chief, focus, question?.inputId, ui?.draft);
+  const editor = useComposer(submit, chief, focus, state.orgNodes, question?.inputId, ui?.draft);
   const { draft } = editor;
   useLayoutEffect(() => {
     if (ui) { ui.draft = draft ?? undefined; ui.mouse = enabled; }
@@ -412,9 +412,9 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     if (focus !== chief) return (
       <Box flexDirection="column" marginTop={height > 5 ? 1 : 0}>
         <Text bold>{fit(focus + ' · ' + (selected ? memberStatus(selected) : '空闲'), width)}</Text>
-        {height >= 3 && <Text dimColor>{fit('暂无对话，使用消息向这位成员补充要求。', width)}</Text>}
+        {height >= 3 && <Text dimColor>{fit('直接输入任务，执行中可补充要求。', width)}</Text>}
         {height >= 2 && <Box height={1} columnGap={1} marginTop={height > 5 ? 1 : 0}>
-          {action('message', 'm 发消息')}{button('查看模型', () => open('model'))}
+          {action('auto', 'i 对话')}{button('查看模型', () => open('model'))}
         </Box>}
       </Box>
     );
@@ -438,7 +438,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const workspace = fit(state.workspaceId, Math.max(5, cols - (small ? 32 : 56)));
   const controlsWidth = draft ? (small ? 14 : 18) : 0;
   const fieldWidth = cols - 4 - controlsWidth;
-  const field = draft && draftLine(draft, fieldWidth);
+  const field = draft && draftLine(draft, fieldWidth, state.orgNodes);
   const requestTitle = approval ? '[APPROVAL ' + state.pendingApprovals.length + '] ' + approval.approvalId :
     question ? '待答复 · ' + question.inputId : '等待选择模型';
   const status = notice || (draft ? 'Enter 发送 · Esc 取消 · Ctrl+U 清空 · ← → 移动光标' :
@@ -542,7 +542,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
           {field ? <Text wrap="truncate-end">
             <Text bold color="green">{field.prefix}</Text>{field.before}<Text color="green">▏</Text>
             <Text dimColor={!!field.hint}>{field.hint || field.after}</Text>
-          </Text> : <Text dimColor>{fit('› 点击输入或按 Enter，@成员 或 /命令…', fieldWidth)}</Text>}
+          </Text> : <Text dimColor>{fit('› 点击输入或按 Enter，' + (selected?.running ? '补充本轮 · ' : '发给 ') +
+            (focus === chief ? 'Chief' : focus) + '，@成员 或 /命令…', fieldWidth)}</Text>}
         </Box>
         {draft && <Box width={controlsWidth} height={1} justifyContent="flex-end">
           {button('取消', editor.cancel, { tone: 'gray' })}

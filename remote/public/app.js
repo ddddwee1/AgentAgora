@@ -1,5 +1,5 @@
 import { stateReceiver } from './sync.js';
-import { bindEditor } from './composer.js';
+import { bindEditor, chatDestination } from './composer.js';
 import { lexer } from './marked.js';
 import { createMarkdown } from './markdown.js';
 
@@ -355,10 +355,12 @@ const WS_HANDLERS = {
   history(b) {
     if (b.agent !== agent) return;
     older = b.before;
+    const dividers = new Set(b.dividers);
     const items = b.entries.length
-      ? b.entries.map((entry) => {
+      ? b.entries.map((entry, i) => {
           const seq = entry.match(/^#\d+  /)?.[0] || '';
-          return div('historyItem', el('small', 'muted', seq.trim()), markdown(entry.slice(seq.length), !entry.startsWith('› ', seq.length)));
+          return div(dividers.has(i) ? 'historyItem continuation' : 'historyItem',
+            el('small', 'muted', seq.trim()), markdown(entry.slice(seq.length), !entry.startsWith('› ', seq.length)));
         })
       : [p('这一页没有该成员的对话')];
     modal('历史记录 · ' + name(agent), ...items, older ? button('更早记录', () => historyPage(), 'secondary', 'clock') : p('已经到达开头'));
@@ -875,40 +877,24 @@ function renderChat(n) {
       'welcome',
       avatar(n),
       el('h2', '', n.running ? '正在处理…' : isChief ? '今天想完成什么？' : name(agent)),
-      p(n.running ? '正在等待输出' : isChief ? '和 Chief 讨论方案，或把任务交给团队。' : '给这位成员补充指令，或查看当前使用的模型。'),
+      p(n.running ? '直接输入可以补充当前任务。' : isChief ? '和 Chief 讨论方案，或把任务交给团队。' : '直接输入任务，或查看当前使用的模型。'),
       div(
         'choices',
-        button(isChief ? '开始对话' : '发消息', () => compose(isChief ? 'auto' : 'message'), '', 'chat'),
+        button(n.running ? '补充要求' : '开始对话', () => compose('auto'), '', 'chat'),
         button('查看模型', () => setTab('models'), '', 'sliders'),
       ),
     )];
   }
-  const rows = [];
-  let block, parts = [], finalReply = false;
-  const flush = () => {
-    if (block) block.append(markdown(parts.join('\n'), finalReply));
-    block = null;
-    parts = [];
-  };
-  const push = (node) => {
-    flush();
-    rows.push(node);
-  };
-  for (const line of state.lines) {
-    if (line.startsWith('── turn.')) push(div('event', TURN_EVENTS[line.match(/turn\.(\w+)/)?.[1]] || '处理结束'));
-    else if (line.startsWith('› ')) push(div('message mine', div('bubble', markdown(line.replace(/^› (\[human_override\] )?/, '')))));
-    else if (line.startsWith('[NOTE] ')) push(div('message', div('literal', line.slice(7))));
-    else {
-      if (!block || line.startsWith('[FINAL')) {
-        flush();
-        finalReply = line.startsWith('[FINAL');
-        block = div('bubble', el('strong', '', name(agent)));
-        rows.push(div('message', avatar(n), block));
-      }
-      parts.push(line.replace(/^\[FINAL[^\]]*\] /, ''));
-    }
-  }
-  flush();
+  // Each entry is a complete logical message or its current streaming draft.
+  const dividers = new Set(state.dividers);
+  const rows = state.lines.map((line, i) => {
+    if (line.startsWith('── turn.')) return div('event', TURN_EVENTS[line.match(/turn\.(\w+)/)?.[1]] || '处理结束');
+    if (line.startsWith('› ')) return div('message mine', div('bubble', markdown(line.replace(/^› (\[human_override\] )?/, ''))));
+    if (line.startsWith('[NOTE] ')) return div('message', div('literal', line.slice(7)));
+    const body = markdown(line.replace(/^\[FINAL[^\]]*\] /, ''), line.startsWith('[FINAL'));
+    return div(dividers.has(i) ? 'message continuation' : 'message', avatar(n),
+      div('bubble', el('strong', '', name(agent)), body));
+  });
   if (n.running) rows.push(div('event good', '正在处理…'));
   return rows;
 }
@@ -978,7 +964,7 @@ function render() {
   }
   for (const t of document.querySelectorAll('[data-tab]')) t.classList.toggle('active', t.dataset.tab === tab);
   refreshComposer();
-  const payload = tab === 'chat' ? [n, state.lines] : tab === 'tasks' ? [state.tasks, state.taskCount, state.taskSnapshotSeq] : state.models;
+  const payload = tab === 'chat' ? [n, state.lines, state.dividers] : tab === 'tasks' ? [state.tasks, state.taskCount, state.taskSnapshotSeq] : state.models;
   if (!dirty('content', [tab, agent, payload])) return;
   const area = $('content');
   const viewChanged = area.dataset.view !== tab + agent;
@@ -1005,17 +991,19 @@ const showLatest = () => ($('latest').hidden = tab !== 'chat' || nearBottom($('c
 function refreshComposer() {
   if (!state) return;
   const mode = $('mode').value;
+  const { target, running } = chatDestination(state.orgNodes, receiver || agent, mode, $('draft').value);
+  const steer = mode === 'auto' && running && !$('draft').value.trimStart().startsWith('/');
   $('readOnly').setAttribute('aria-pressed', String(mode === 'inspect'));
   $('clearMode').hidden = mode === 'auto' || mode === 'inspect';
-  $('afterTask').hidden = mode !== 'auto' || !state.canUpgrade || handoff || !!state.deployment?.automatic;
+  $('afterTask').hidden = mode !== 'auto' || steer || !state.canUpgrade || handoff || !!state.deployment?.automatic;
   if ($('afterTask').hidden) $('upgradeAfter').checked = false;
-  if ($('draft').placeholder !== HINTS[mode]) $('draft').placeholder = HINTS[mode];
-  const target = mode === 'message' ? receiver || agent : mode === 'command' ? agent : 'chief';
-  $('context').textContent = ({setup:'配置预览 · 确认后才写入',command:'工作区命令',inspect:'只读分析 · 不修改文件',
-    message:'留言给 ' + name(target),auto:'自动 · Chief'})[mode];
-  $('send').title = mode === 'setup' ? '预览配置' : '发送';
+  const hint = steer ? '补充当前任务，@ 可指定其他成员…' : HINTS[mode];
+  if ($('draft').placeholder !== hint) $('draft').placeholder = hint;
+  $('context').textContent = ({setup:'配置预览 · 确认后才写入',command:'工作区命令',inspect:'只读分析 · ' + name(target),
+    message:'留言给 ' + name(target),auto:(steer ? '补充本轮 · ' : '自动 · ') + name(target)})[mode];
+  $('send').title = mode === 'setup' ? '预览配置' : steer ? '补充到当前轮次' : '发送';
   $('pending').replaceChildren(...[
-    state.deployment?.automatic && mode === 'auto' && el('span', 'good', '已开启自动完整升级'),
+    state.deployment?.automatic && mode === 'auto' && !steer && el('span', 'good', '已开启自动完整升级'),
     awaiting.size && el('span', '', awaiting.size + ' 项操作处理中…'),
     preview && confirmBtn('应用已预览的配置', '应用配置', '将最近预览的团队配置写入当前工作区。', () => {
       action(['setup', '--apply'], 'chief');
@@ -1038,11 +1026,11 @@ function submit() {
   if (!text && mode !== 'setup') return;
   if (mode === 'auto' && text === '/') return picker();
   if (mode === 'auto' && text === '@') return mention();
-  let target = mode === 'message' ? receiver || agent : mode === 'command' ? agent : 'chief';
+  let {target, body} = chatDestination(state.orgNodes, receiver || agent, mode, text);
   let args = mode === 'message' ? ['message', target, text]
     : mode === 'setup' ? ['setup', '--dry-run', text]
-      : mode === 'inspect' ? ['auto', '--read-only', text]
-        : [mode, text];
+      : mode === 'inspect' ? ['auto', '--read-only', body]
+        : [mode, body];
   if (mode === 'command' || (mode === 'auto' && text.startsWith('/'))) {
     args = text.replace(/^\//, '').match(/"[^"]*"|'[^']*'|[^\s]+/g)?.map((t) => t.replace(/^(['"])(.*)\1$/, '$2')) || [];
     if (!args.length) return;
@@ -1056,7 +1044,7 @@ function submit() {
     $('upgradeAfter').checked = false;
     $('draft').value = '';
     $('draft').style.height = '';
-    $('mode').value = args[0] === 'message' ? 'message' : 'auto';
+    $('mode').value = 'auto';
     receiver = undefined;
     selectAgent(target);
   };
@@ -1079,7 +1067,7 @@ function submit() {
 }
 function mention() {
   modal('选择执行者', p('空闲成员直接执行。忙碌成员收到补充要求。', 'muted'),
-    ...state.orgNodes.filter(n => n.active && !n.temporary).map(n =>
+    ...state.orgNodes.filter(n => n.active && (!n.temporary || n.running)).map(n =>
       listButton(name(n.agentId), statusText(n) + ' · ' + modelLabel(modelFor(n.agentId)), () => {
         const text = $('draft').value.replace(/^@[^\s]*\s*/, '');
         compose($('mode').value === 'inspect' ? 'inspect' : 'auto', '@' + n.agentId + ' ' + text);
@@ -1199,7 +1187,7 @@ $('draft').oninput = () => {
   input.style.height = 'auto';
   input.style.height = Math.min(input.scrollHeight, 200) + 'px';
   if (!input.value) receiver = null;
-  if ($('mode').value === 'message' && !receiver) receiver = agent;
+  else if (!receiver) receiver = agent;
   refreshComposer();
 };
 $('send').onclick = submit;
@@ -1253,7 +1241,7 @@ $('upgrade').onclick = () => upgradePanel();
 $('guide').onclick = () => modal(
   '使用帮助',
   p('在本地 TUI 中点击 Remote，再选择「开启分享」。每个 TUI 只分享它所在的工作区。关闭分享或退出 TUI 后，浏览器会断开连接，后台任务继续。'),
-  p('\n在顶部切换在线会话，手机上点右上角的概览切换会话。左侧切换成员。对话和执行目标交给 Chief，给特定成员补充指令请使用「发消息」。'),
+  p('\n在顶部切换在线会话，手机上点右上角的概览切换会话。直接输入发给当前成员，@ 可以指定其他人。执行中发送会补充到当前轮，审批和待答问题仍由对应按钮处理。'),
   p('\n手机回车换行，点发送按钮提交。桌面端 Enter 发送，Shift + Enter 换行。模型和审批操作会直接影响本地任务。使用结束后请退出登录。'),
 );
 

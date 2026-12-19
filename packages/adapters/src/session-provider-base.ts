@@ -22,7 +22,7 @@ import {
   type StartTurnInput,
   type SteerTurnResult,
 } from './contract.js';
-import { evaluateIsolationCapabilities, type VerifiedReadIsolation, type VerifiedWriteIsolation } from './isolation.js';
+import { evaluateIsolationCapabilities } from './isolation.js';
 import { type JsonObject, JsonRpcStdioTransport, type SpawnFunction } from './json-rpc-stdio.js';
 import { makeApprovalRef, requestKey } from './protocol-utils.js';
 
@@ -233,8 +233,6 @@ export interface StdioAdapterBaseOptions {
   readonly clientName?: string;
   readonly clientVersion?: string;
   readonly requestTimeoutMs?: number;
-  readonly verifiedWriteIsolationOverride?: VerifiedWriteIsolation;
-  readonly verifiedReadIsolationOverride?: VerifiedReadIsolation;
   readonly spawnFn?: SpawnFunction;
   readonly onEnvelope?: (hostSessionId: string, direction: 'inbound' | 'outbound', envelope: JsonObject) => void;
 }
@@ -376,17 +374,15 @@ export abstract class StdioSessionProviderBase<
     input: OpenSessionInput,
     cwd: string,
     engineVersion: string,
-    extra: { readonly sandboxRequested?: boolean; readonly settingsProfileIsolated?: boolean } = {},
+    extra: { readonly settingsProfileIsolated?: boolean } = {},
   ): EffectiveSessionCapabilities {
     return evaluateIsolationCapabilities({
       engineKind: this.kind,
       engineVersion,
       cwd,
       fileScope: input.principal.fileScope,
-      sandboxRequested: extra.sandboxRequested ?? true,
+      sandboxRequested: true,
       settingsProfileIsolated: extra.settingsProfileIsolated,
-      verifiedWriteIsolation: this.options.verifiedWriteIsolationOverride,
-      verifiedReadIsolation: this.options.verifiedReadIsolationOverride,
       steer: true,
       interactiveApproval: true,
     });
@@ -438,8 +434,8 @@ export abstract class StdioSessionProviderBase<
 
   protected pushMappedEvents(active: TTurn, events: readonly AgoraEvent[], onEvent?: (ev: AgoraEvent) => void): void {
     for (const ev of events) {
-      if (ev.type === 'message.delta') active.accumulatedText += ev.delta;
       onEvent?.(ev);
+      if (ev.type === 'message.delta') active.accumulatedText += ev.delta;
       active.queue.push(ev);
     }
   }

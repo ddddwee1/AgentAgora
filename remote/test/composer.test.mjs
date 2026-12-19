@@ -1,6 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { bindEditor, enterAction } from '../public/composer.js';
+import { bindEditor, enterAction, chatDestination } from '../public/composer.js';
+
+test('chat follows the selected member or explicit mention, preserving multiline text and commands', () => {
+  const agents = ['chief','ui/alice','ui/pm','api/pm'].map(agentId=>({agentId,active:true,running:agentId==='chief'}));
+  const send=(text,mode='auto')=>chatDestination(agents,'ui/alice',mode,text);
+  assert.deepEqual(send('检查\n计划'),{target:'ui/alice',running:false,body:'@ui/alice 检查\n计划'});
+  assert.deepEqual(send('@chief 改计划'),{target:'chief',running:true,body:'@chief 改计划'});
+  assert.equal(chatDestination(agents,'chief','auto','@alice 请回复').target,'ui/alice');
+  assert.equal(send('@pm 有歧义').body,'@pm 有歧义');
+  assert.equal(send('/status').body,'/status');
+  assert.equal(send('仅查询','inspect').body,'@ui/alice 仅查询');
+  assert.equal(send('留到下轮','message').body,'留到下轮');
+  assert.equal(send('配置','setup').target,'chief');
+});
 
 test('Enter inserts a newline on phones and during composition, and sends on desktop', () => {
   const enter = { key: 'Enter' };

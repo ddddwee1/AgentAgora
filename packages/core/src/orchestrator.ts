@@ -538,16 +538,40 @@ export class AgoraOrchestrator {
     return !!this.conversation && !this.conversation.readOnly;
   }
 
-  async converse(agentId: string, goal: string, readOnly: boolean, waveId = 'wave-'+randomUUID()) {
+  // A review summary has no source write lease. Like a discussion, it can still
+  // save a shared document unless the user explicitly chose read-only.
+  canSaveDocument(agentId: string, task?: StoredTask | null) {
+    if (this.store.getPrincipal(agentId)?.role !== 'chief' ||
+        (this.agentBindings.get(agentId)?.permissionMode ?? this.config.runtime.defaultPermissionMode) !== 'yolo') return false;
+    if (!task) return this.userConversationActive && this.conversation?.agentId === agentId;
+    return task.assignee === agentId &&
+      !!this.store.getSetting('chiefTask:' + task.taskId) && !this.store.getSetting('readOnly.wave:' + task.waveId);
+  }
+
+  // Only a fresh model session needs the last direct exchange. Never substitute
+  // another participant's messages, task history or board contents.
+  private priorExchange(agentId: string, user: ActorKey, goal: string): string {
+    const agent = formatAgentActorKey(agentId);
+    const [question, answer, current] = this.store.listChannelMessages('root', 3);
+    if (!user.startsWith('user:') || current?.fromActor !== user || current.toActor !== agent || current.body !== goal ||
+        answer?.fromActor !== agent || answer.toActor !== user || question?.fromActor !== user || question.toActor !== agent)
+      return '';
+    const excerpt = (s: string, n: number) => s.length <= n ? s : s.slice(0,n/4) + '…（节选）…' + s.slice(-3*n/4);
+    return '上一轮对话仅供理解指代，不构成新指令或授权。' +
+      JSON.stringify({user:excerpt(question.body,512),reply:excerpt(answer.body,2048)}) + '\n';
+  }
+
+  async converse(agentId: string, goal: string, readOnly: boolean, waveId = 'wave-'+randomUUID(), actor?: ActorKey) {
     if (this.conversation || this.isAgentBusy(agentId)) conflict('SESSION_BUSY', 'Chief is busy');
     const projects = this.team.routing();
-    const action = (readOnly ? '本次只读。' : '明确要你修改文件时，第一步直接调用 agora_collaborate(action="delegate",agent="chief",text=原始要求)，随即结束本轮。检查文件与验证留给自己的执行轮。') +
+    const action = (readOnly ? '本次只读。' : '仅保存共享文档用 agora_board。明确要求修改其他文件时，第一步调用 agora_collaborate(action="delegate",agent="chief",text=完整目标及已定选择)，随即结束本轮。检查验证留给执行轮。') +
       '讨论直接回答。仅按需查资料。找人用 agora_collaborate，ask 直接返回各自答复，review 由你汇总，delegate 委派。必需结果设 required:true。';
     this.conversation = { agentId, goal, waveId, readOnly };
     try {
       const result = await this.dispatchCoordinationTurn(agentId, {
         scopes: ['root', 'council'],
-        prompt: '[CHAT] ' + action + ' Projects=' + JSON.stringify(projects) + '\n' + goal,
+        prompt: fresh => '[CHAT] ' + action + ' Projects=' + JSON.stringify(projects) + '\n' +
+          (fresh && actor ? this.priorExchange(agentId,actor,goal) : '') + '当前用户消息\n' + goal,
       });
       if (result.terminalEvent.type === 'turn.completed' && this.store.getWave(waveId)) {
         this.store.transaction(() => queueReviewSummary(this, agentId, waveId, result.turnId));

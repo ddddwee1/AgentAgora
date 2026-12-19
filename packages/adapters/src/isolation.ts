@@ -3,7 +3,6 @@ import { isAbsolute, resolve, sep } from 'node:path';
 import type { EffectiveSessionCapabilities, EngineKind, ProjectFileScope } from '@agora/protocol';
 import { IsolationRequirementError } from './contract.js';
 
-export type VerifiedWriteIsolation = EffectiveSessionCapabilities['verifiedWriteIsolation'];
 export type VerifiedReadIsolation = EffectiveSessionCapabilities['verifiedReadIsolation'];
 
 // Support is scoped to the native sandbox integration. Binary versions are diagnostic only.
@@ -19,7 +18,6 @@ export interface EvaluateIsolationInput {
   readonly fileScope: ProjectFileScope;
   readonly sandboxRequested?: boolean;
   readonly settingsProfileIsolated?: boolean;
-  readonly verifiedWriteIsolation?: VerifiedWriteIsolation;
   readonly verifiedReadIsolation?: VerifiedReadIsolation;
   readonly steer: boolean;
   readonly interactiveApproval: boolean;
@@ -33,88 +31,33 @@ function isUnderSharedTempDir(paths: readonly string[]): boolean {
   });
 }
 
-export function resolveVerifiedIsolation(params: {
-  readonly engineKind: EngineKind;
-  readonly engineVersion: string;
-  readonly platform: NodeJS.Platform;
-  readonly cwd: string;
-  readonly fileScope: ProjectFileScope;
-  readonly sandboxRequested: boolean;
-  readonly settingsProfileIsolated?: boolean;
-  readonly writeOverride?: VerifiedWriteIsolation;
-  readonly readOverride?: VerifiedReadIsolation;
-}): {
-  readonly verifiedWriteIsolation: VerifiedWriteIsolation;
-  readonly verifiedReadIsolation: VerifiedReadIsolation;
-  readonly notices: string[];
-} {
-  const notices: string[] = [];
-  const unavailable = (verifiedWriteIsolation: 'unknown' | 'unavailable', reason: string) => ({
-    verifiedWriteIsolation, verifiedReadIsolation: 'unknown' as const, notices: [reason],
-  });
-  if (params.engineKind !== 'scripted-mock') {
-    if (!supportsNativeSandbox(params.platform)) return unavailable('unknown', 'Unsupported native sandbox platform.');
-    if (!params.sandboxRequested) return unavailable('unavailable', 'The native sandbox is disabled.');
-    if (params.engineKind === 'agy-acp' && !params.settingsProfileIsolated) {
-      return unavailable('unavailable', 'AGY needs a separate settings profile for each session.');
-    }
-    if (params.engineKind === 'codex-app-server' && isUnderSharedTempDir([params.cwd, ...params.fileScope.writableRoots])) {
-      notices.push(
-        'Codex Seatbelt workspaceWrite allows writes to /tmp and $TMPDIR by default; place managed projects outside shared temp directories for cross-project write isolation.',
-      );
-    }
-  }
-
-  // Each adapter checks its handshake before returning a session. This does not
-  // constitute a live cross-directory write test of the installed binary.
-  return {
-    verifiedWriteIsolation: params.writeOverride ?? (params.engineKind === 'scripted-mock' ? 'enforced' : 'configured'),
-    verifiedReadIsolation: params.readOverride ?? 'advisory',
-    notices,
-  };
-}
-
+// Native adapters check the negotiated mode before returning a session.
+// A configured file policy is not evidence of a live filesystem probe.
 export function evaluateIsolationCapabilities(input: EvaluateIsolationInput): EffectiveSessionCapabilities {
+  const { engineKind, cwd, fileScope } = input;
   const platform = input.platform ?? process.platform;
-  const refuse = (message: string): never => {
-    throw new IsolationRequirementError(input.engineKind, message);
-  };
-
-  if (!isAbsolute(input.cwd)) refuse(`Session cwd must be an absolute path, got "${input.cwd}"`);
-  if (input.fileScope.projectRoots.length === 0) refuse('Project fileScope.projectRoots must contain at least one directory');
-
-  const normalizedCwd = resolve(input.cwd);
-  const resolved = resolveVerifiedIsolation({
-    engineKind: input.engineKind,
-    engineVersion: input.engineVersion,
-    platform,
-    cwd: normalizedCwd,
-    fileScope: input.fileScope,
-    sandboxRequested: input.sandboxRequested === true,
-    settingsProfileIsolated: input.settingsProfileIsolated,
-    writeOverride: input.verifiedWriteIsolation,
-    readOverride: input.verifiedReadIsolation,
-  });
-
-  const notices = [...resolved.notices];
-  if (resolved.verifiedWriteIsolation !== 'enforced' && resolved.verifiedWriteIsolation !== 'configured') {
-    refuse(`Cannot configure file write isolation for ${input.engineKind} on ${platform}. ${notices.join(' ')}`);
+  const mock = engineKind === 'scripted-mock';
+  const refuse = (message: string): never => { throw new IsolationRequirementError(engineKind, message); };
+  if (!isAbsolute(cwd) || !fileScope.projectRoots.length) refuse('Expected a project and an absolute session directory.');
+  if (!mock) {
+    if (!supportsNativeSandbox(platform)) refuse('Unsupported native sandbox platform.');
+    if (!input.sandboxRequested) refuse('The native sandbox is disabled.');
+    if (engineKind === 'agy-acp' && !input.settingsProfileIsolated)
+      refuse('AGY needs a separate settings profile for each session.');
   }
-  if (resolved.verifiedReadIsolation === 'advisory') {
-    notices.push(
-      `Read isolation is advisory for ${input.engineKind}@${input.engineVersion} on ${platform}: Daemon enforces message/MCP/board/L1 interfaces and write boundaries, while host filesystem read containment is not OS-enforced across all tools.`,
-    );
-  }
+
+  const verifiedReadIsolation = mock ? input.verifiedReadIsolation ?? 'advisory' : 'advisory';
+  const degradationNotices: string[] = [];
+  if (engineKind === 'codex-app-server' && isUnderSharedTempDir([cwd, ...fileScope.writableRoots]))
+    degradationNotices.push('Codex workspace writes include /tmp and $TMPDIR. Keep projects outside shared temp directories.');
+  if (verifiedReadIsolation === 'advisory')
+    degradationNotices.push('Read isolation is advisory. Native tools may read outside the project.');
 
   return {
-    engineKind: input.engineKind,
-    engineVersion: input.engineVersion || 'unknown',
-    platform,
+    engineKind, engineVersion: input.engineVersion || 'unknown', platform,
     requestedIsolationMode: 'write-sandboxed',
-    verifiedWriteIsolation: resolved.verifiedWriteIsolation,
-    verifiedReadIsolation: resolved.verifiedReadIsolation,
-    steer: input.steer,
-    interactiveApproval: input.interactiveApproval,
-    degradationNotices: notices,
+    verifiedWriteIsolation: mock ? 'enforced' : 'configured',
+    verifiedReadIsolation, degradationNotices,
+    steer: input.steer, interactiveApproval: input.interactiveApproval,
   };
 }

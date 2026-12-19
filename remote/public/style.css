@@ -679,6 +679,16 @@ main {
 .message.mine {
   justify-content: flex-end;
 }
+.message.continuation {
+  position: relative;
+}
+.message.continuation::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto calc(var(--av) + var(--msg-gap, 12px));
+  border-top: 1px dashed var(--dim);
+  opacity: 0.45;
+}
 .mine .bubble {
   background: #1b2b3b;
   border: 1px solid #2d4359;
@@ -908,6 +918,9 @@ dialog::backdrop {
 .historyItem {
   padding: 12px 0;
   border-top: 1px solid var(--line);
+}
+.historyItem.continuation {
+  border-top-style: dashed;
 }
 
 /* Markdown */

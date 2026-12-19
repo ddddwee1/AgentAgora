@@ -76,9 +76,16 @@ test('automatic release follows the bound workspace and only a successful new wr
   const notices = [], calls = [];
   assert.equal(preferences(source, 'demo').automatic, false);
   assert.equal(deployment(join(source, 'packages')), undefined);
-  const store = { getViewState: () => ({ workspaceId: 'demo' }), note: (_, value) => notices.push(value) };
+  const chief = { agentId: 'chief', running: false };
+  const store = { getViewState: () => ({ workspaceId: 'demo', orgNodes: [chief] }), note: (_, value) => notices.push(value) };
   const host = new RemoteSession(store, {}, async args => {
-    if (args[1] === 'edit') write('README.md', 'two');
+    if (args[1] === 'edit') {
+      chief.running = true;
+      await host.perform(['auto', 'clarification'], 'chief');
+      chief.running = false;
+      write('README.md', 'two');
+    }
+    if (args[1] === 'clarification') return {ok:true,message:'已送达'};
     return { ok: args[1] !== 'fail', delivered: !['chat', 'pause'].includes(args[1]) };
   }, undefined, source);
   host.upgrade = async (...args) => calls.push(args);

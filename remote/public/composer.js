@@ -1,3 +1,23 @@
+// Pin a draft to its recipient. A leading @ overrides it. Busy/idle here is
+// only a preview; the daemon makes the actual decision at submission.
+export function chatDestination(nodes, selected, mode, text) {
+  const auto = mode === 'auto' || mode === 'inspect';
+  const mention = auto && /^@(\S+)\s/.exec(text.trimStart())?.[1]?.toLowerCase();
+  let target = mode === 'setup' ? 'chief' : selected;
+  if (mention) {
+    const active = nodes.filter(n => n.active);
+    const exact = active.find(n => n.agentId.toLowerCase() === mention);
+    const matches = active.filter(n => n.agentId.split('/').at(-1)?.toLowerCase() === mention);
+    target = exact?.agentId ?? (matches.length === 1 ? matches[0].agentId : selected);
+  }
+  const body = text.trim();
+  return {
+    target,
+    running: nodes.some(n => n.agentId === target && n.running),
+    body: auto && target !== 'chief' && !/^[@/]/.test(body) ? '@' + target + ' ' + body : body,
+  };
+}
+
 // The keyboard owns deletion, IME composition, undo and newline insertion.
 // Only an unmodified desktop Enter is a submit shortcut.
 export function enterAction(event, narrow, touch) {

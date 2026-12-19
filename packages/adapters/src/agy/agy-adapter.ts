@@ -52,7 +52,6 @@ import {
 
 export interface AgyAcpAdapterOptions extends StdioAdapterBaseOptions {
   readonly processPerSession?: boolean;
-  readonly enableSandbox?: boolean;
   readonly disableTelemetry?: boolean;
   /**
    * When true (default for real subprocesses), materializes an Agora-owned
@@ -67,8 +66,11 @@ interface PendingAcpPermission extends PendingApprovalBase {
 }
 
 interface ActiveAgyTurn extends StdioActiveTurn {
-  promptRpcId?: NativeRequestId;
+  pendingPrompts: number;
+  priorUsage?: TokenUsageBreakdown;
+  awaitingContinuation?: boolean;
   usageSettled: boolean;
+  toolAfterMessage?: boolean;
   readonly tracker: AgyUpdateTracker;
 }
 
@@ -132,20 +134,10 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
   }
 
   protected override buildSpawnConfig(input: OpenSessionInput, cwd: string): StdioSpawnConfig {
-    const enableSandbox = this.options.enableSandbox !== false;
-    const addDirs = new Set<string>();
-    for (const root of [...input.principal.fileScope.projectRoots, ...input.principal.fileScope.sharedReadOnlyDeps]) {
-      const normalized = resolve(root);
-      if (normalized !== cwd) addDirs.add(normalized);
-    }
-
-    const args: string[] = ['acp'];
+    const args: string[] = ['acp', '--sandbox'];
     if (this.options.processPerSession !== false) args.push('--process-per-session');
-    if (enableSandbox) args.push('--sandbox');
     if (this.options.disableTelemetry !== false) args.push('--disable-telemetry');
-    for (const dir of addDirs) args.push('--add-dir', dir);
-
-    const isolatedSettingsDir = this.materializeIsolatedSettings(input, cwd, addDirs, enableSandbox, args);
+    const isolatedSettingsDir = this.materializeIsolatedSettings(input, cwd, args);
     if (this.options.extraArgs) args.push(...this.options.extraArgs);
 
     return {
@@ -181,7 +173,6 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     }
 
     const capabilities = this.evaluateStdioIsolation(input, cwd, engineVersion, {
-      sandboxRequested: this.options.enableSandbox !== false,
       settingsProfileIsolated: this.options.isolateSettingsProfile !== false,
     });
 
@@ -227,97 +218,9 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
 
   startTurn(hostSessionId: string, input: StartTurnInput, signal?: AbortSignal): AsyncIterable<AgoraEvent> {
     return this.runTurn(
-      hostSessionId,
-      input,
-      signal,
-      (_session, base) => ({ ...base, usageSettled: false, tracker: createAgyUpdateTracker(), accumulatedText: '' }),
-      (session, activeTurn) => {
-        const { id: promptRpcId, promise: promptPromise } = session.transport.sendRequestWithId<JsonObject>(
-          'session/prompt',
-          { sessionId: session.nativeSessionId, prompt: [{ type: 'text', text: input.prompt }] },
-          {
-            timeoutMs: 0,
-            preWrite: (allocatedId) => {
-              activeTurn.promptRpcId = allocatedId;
-              this.emitTurnStarted(hostSessionId, activeTurn, allocatedId);
-            },
-          },
-        );
-        activeTurn.promptRpcId = promptRpcId;
-
-        void promptPromise
-          .then((result) => {
-            if (session.activeTurn !== activeTurn || activeTurn.state === 'ended') return;
-            const response = asRecord(result);
-            const stopReason = asNonEmptyString(response?.stopReason) ?? 'end_turn';
-            this.closeLeftoverPendingApprovals(session, activeTurn);
-
-            // Settle usage ONCE across ALL terminal outcomes (including cancelled turns that report usage).
-            const finalUsage = this.settleTurnUsage(session, activeTurn, response?.usage);
-            const usageField = finalUsage ? { usage: finalUsage } : {};
-
-            if (stopReason === 'cancelled') {
-              this.finishWith(hostSessionId, activeTurn, 'turn.cancelled', {
-                reason: stopReason,
-                nativeStatus: stopReason,
-                cancelRequested: activeTurn.cancelRequested,
-                ...(activeTurn.accumulatedText ? { finalText: activeTurn.accumulatedText } : {}),
-                ...usageField,
-              });
-              return;
-            }
-            const failure = promptFailure(activeTurn.accumulatedText, stopReason, asRecord(response?.error));
-            if (failure) {
-              this.finishWith(hostSessionId, activeTurn, 'turn.failed', { ...failure, retriable: false, ...usageField });
-              return;
-            }
-            if (activeTurn.accumulatedText.length > 0) {
-              activeTurn.queue.push({
-                type: 'message.final',
-                hostSessionId,
-                turnId: input.turnId,
-                text: activeTurn.accumulatedText,
-                timestamp: Date.now(),
-              });
-            }
-            this.finishWith(hostSessionId, activeTurn, 'turn.completed', {
-              finalText: activeTurn.accumulatedText,
-              stopReason,
-              nativeStatus: stopReason,
-              ...(activeTurn.cancelRequested ? { cancelRequested: true } : {}),
-              ...usageField,
-            });
-          })
-          .catch((error) => {
-            if (session.activeTurn !== activeTurn || activeTurn.state === 'ended') return;
-            const wasCancelling = activeTurn.state === 'cancelling' || activeTurn.cancelRequested;
-            const finalUsage = this.settleTurnUsage(session, activeTurn, undefined);
-            const isRpc = error instanceof AdapterRpcError;
-
-            if (isRpc && !wasCancelling && (error.rpcCode === 400 || /\bINVALID_ARGUMENT \(code 400\)/.test(error.message))) {
-              this.finishWith(hostSessionId, activeTurn, 'turn.failed', {
-                ...rejectedPrompt, retriable: false, ...(finalUsage ? { usage: finalUsage } : {}),
-              });
-            } else if (!isRpc && wasCancelling) {
-              this.finishWith(hostSessionId, activeTurn, 'turn.cancelled', {
-                reason: 'cancelled_with_rpc_abort',
-                nativeStatus: 'disconnected_unknown',
-                cancelRequested: true,
-                executionOutcomeUnknown: true,
-                ...(activeTurn.accumulatedText ? { finalText: activeTurn.accumulatedText } : {}),
-                ...(finalUsage ? { usage: finalUsage } : {}),
-              });
-            } else {
-              this.finishWith(hostSessionId, activeTurn, 'turn.failed', {
-                code: 'AGY_PROMPT_FAILED',
-                message: toErrorMessage(error),
-                retriable: false,
-                nativeStatus: isRpc ? 'rpc_error' : 'unknown',
-                ...(isRpc ? (wasCancelling ? { cancelRequested: true } : {}) : { executionOutcomeUnknown: true }),
-              });
-            }
-          });
-      },
+      hostSessionId, input, signal,
+      (_session, base) => ({ ...base, pendingPrompts: 0, usageSettled: false, tracker: createAgyUpdateTracker(), accumulatedText: '' }),
+      (session, active) => { void this.sendPrompt(session, active, input.prompt, true); },
     );
   }
 
@@ -329,21 +232,120 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
   ): Promise<SteerTurnResult> {
     const session = this.requireSession(hostSessionId);
     const active = session.activeTurn;
-    if (!active || active.turnId !== turnId || active.state !== 'running') {
-      options?.onOutcome?.('stale');
-      return 'stale';
-    }
+    const outcome = active?.turnId === turnId && active.state === 'running'
+      ? await this.sendPrompt(session, active, text, false) : 'stale';
+    options?.onOutcome?.(outcome);
+    return outcome;
+  }
+
+  // AGY can finish the previous RPC as soon as a new prompt takes over. Both
+  // requests share one stream, approval channel, write lease and terminal event.
+  private async sendPrompt(session: AgySessionState, active: ActiveAgyTurn, text: string, initial: boolean): Promise<'accepted' | 'unknown' | 'rejected'> {
+    active.pendingPrompts++;
+    let result: JsonObject;
     try {
-      await session.transport.request('session/prompt', {
-        sessionId: session.nativeSessionId,
-        prompt: [{ type: 'text', text }],
-      });
-      options?.onOutcome?.('accepted');
-      return 'accepted';
+      result = await session.transport.sendRequestWithId<JsonObject>('session/prompt', {
+        sessionId: session.nativeSessionId, prompt: [{ type: 'text', text }],
+      }, {
+        timeoutMs: 0,
+        preWrite: initial ? id => this.emitTurnStarted(session.hostSessionId, active, id) : undefined,
+        onResultSync: () => {
+          // The next message can arrive in the very same stdout buffer.
+          if (active.pendingPrompts > 1 && active.accumulatedText.trim()) active.awaitingContinuation = true;
+        },
+      }).promise;
     } catch (error) {
-      const outcome = error instanceof AdapterRpcError ? 'rejected' : 'unknown';
-      options?.onOutcome?.(outcome);
-      return outcome;
+      active.pendingPrompts--;
+      // A refused addition leaves the original prompt in control.
+      if (active.pendingPrompts === 0 && session.activeTurn === active && active.state !== 'ended')
+        this.failPrompt(session, active, error);
+      return error instanceof AdapterRpcError ? 'rejected' : 'unknown';
+    }
+
+    active.pendingPrompts--;
+    if (session.activeTurn !== active || active.state === 'ended') return 'unknown';
+    if (active.pendingPrompts) {
+      const usage = mapAcpTurnUsageBucket(result?.usage);
+      if (usage) active.priorUsage = addTokenBreakdowns(active.priorUsage ?? ZERO_TOKEN_BREAKDOWN, usage);
+    } else {
+      this.finishPrompt(session, active, result);
+    }
+    return result?.stopReason === 'end_turn' && !result.error ? 'accepted' : 'unknown';
+  }
+
+  private finishPrompt(session: AgySessionState, activeTurn: ActiveAgyTurn, result: JsonObject) {
+    const { hostSessionId } = session;
+    const response = asRecord(result);
+    const stopReason = asNonEmptyString(response?.stopReason) ?? 'end_turn';
+    this.closeLeftoverPendingApprovals(session, activeTurn);
+
+    // Settle usage ONCE across ALL terminal outcomes (including cancelled turns that report usage).
+    const finalUsage = this.settleTurnUsage(session, activeTurn, response?.usage);
+    const usageField = finalUsage ? { usage: finalUsage } : {};
+
+    if (stopReason === 'cancelled') {
+      this.finishWith(hostSessionId, activeTurn, 'turn.cancelled', {
+        reason: stopReason,
+        nativeStatus: stopReason,
+        cancelRequested: activeTurn.cancelRequested,
+        ...(activeTurn.accumulatedText ? { finalText: activeTurn.accumulatedText } : {}),
+        ...usageField,
+      });
+      return;
+    }
+    const failure = promptFailure(activeTurn.accumulatedText, stopReason, asRecord(response?.error));
+    if (failure || activeTurn.awaitingContinuation) {
+      this.finishWith(hostSessionId, activeTurn, 'turn.failed', {
+        ...(failure ?? {code:'AGY_INCOMPLETE', message:'补充指令后没有收到最终答复，请核对已执行的操作。'}),
+        retriable: false, ...usageField,
+      });
+      return;
+    }
+    if (activeTurn.accumulatedText.length > 0) {
+      activeTurn.queue.push({
+        type: 'message.final',
+        hostSessionId,
+        turnId: activeTurn.turnId,
+        text: activeTurn.accumulatedText,
+        timestamp: Date.now(),
+      });
+    }
+    this.finishWith(hostSessionId, activeTurn, 'turn.completed', {
+      finalText: activeTurn.accumulatedText,
+      stopReason,
+      nativeStatus: stopReason,
+      ...(activeTurn.cancelRequested ? { cancelRequested: true } : {}),
+      ...usageField,
+    });
+  }
+
+  private failPrompt(session: AgySessionState, activeTurn: ActiveAgyTurn, error: unknown) {
+    const { hostSessionId } = session;
+    const wasCancelling = activeTurn.state === 'cancelling' || activeTurn.cancelRequested;
+    const finalUsage = this.settleTurnUsage(session, activeTurn, undefined);
+    const isRpc = error instanceof AdapterRpcError;
+
+    if (isRpc && !wasCancelling && (error.rpcCode === 400 || /\bINVALID_ARGUMENT \(code 400\)/.test(error.message))) {
+      this.finishWith(hostSessionId, activeTurn, 'turn.failed', {
+        ...rejectedPrompt, retriable: false, ...(finalUsage ? { usage: finalUsage } : {}),
+      });
+    } else if (!isRpc && wasCancelling) {
+      this.finishWith(hostSessionId, activeTurn, 'turn.cancelled', {
+        reason: 'cancelled_with_rpc_abort',
+        nativeStatus: 'disconnected_unknown',
+        cancelRequested: true,
+        executionOutcomeUnknown: true,
+        ...(activeTurn.accumulatedText ? { finalText: activeTurn.accumulatedText } : {}),
+        ...(finalUsage ? { usage: finalUsage } : {}),
+      });
+    } else {
+      this.finishWith(hostSessionId, activeTurn, 'turn.failed', {
+        code: 'AGY_PROMPT_FAILED',
+        message: toErrorMessage(error),
+        retriable: false,
+        nativeStatus: isRpc ? 'rpc_error' : 'unknown',
+        ...(isRpc ? (wasCancelling ? { cancelRequested: true } : {}) : { executionOutcomeUnknown: true }),
+      });
     }
   }
 
@@ -393,30 +395,31 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
   private materializeIsolatedSettings(
     input: OpenSessionInput,
     cwd: string,
-    addDirs: ReadonlySet<string>,
-    enableSandbox: boolean,
     args: string[],
   ): string | undefined {
     if (!(this.options.isolateSettingsProfile ?? !this.options.spawnFn)) return undefined;
 
     const cliDirName = `agora-session-${randomUUID().slice(0, 12)}`;
     const isolatedSettingsDir = join(homedir(), '.gemini', 'antigravity-cli', cliDirName);
-    mkdirSync(isolatedSettingsDir, { recursive: true });
-    const agyMode = AGY_PERMISSION_MODES[input.permissionMode];
-    writeFileSync(
-      join(isolatedSettingsDir, 'settings.json'),
-      JSON.stringify(
-        {
-          agentMode: agyMode === 'default' ? '' : agyMode,
-          toolPermission: input.permissionMode === 'yolo' ? 'proceed-in-sandbox' : 'request-review',
-          enableTerminalSandbox: enableSandbox,
-          allowNonWorkspaceAccess: false,
-          trustedWorkspaces: [cwd, ...addDirs],
-        },
-        null,
-        2,
-      ) + '\n',
-    );
+    const allow = new Set(['read_url(*)']);
+    // --add-dir grants workspace writes. Shared dependencies are read-only.
+    const { projectRoots, sharedReadOnlyDeps } = input.principal.fileScope;
+    for (const path of [...projectRoots, ...sharedReadOnlyDeps]) {
+      const root = resolve(path);
+      if (root !== cwd) allow.add('read_file(' + root + ')');
+    }
+    if (input.autoApproveDelivery && input.mcpServers.some(s =>
+      s.name === 'agora' && s.transport === 'stdio' && s.env?.AGORA_AGENT_TOKEN)) allow.add('mcp(agora/*)');
+    const settings = {
+      agentMode: AGY_PERMISSION_MODES[input.permissionMode],
+      toolPermission: 'proceed-in-sandbox',
+      enableTerminalSandbox: true,
+      allowNonWorkspaceAccess: false,
+      trustedWorkspaces: [cwd],
+      permissions: { allow: [...allow], ...(input.permissionMode === 'plan' && {deny: ['write_file(' + cwd + ')']}) },
+    };
+    mkdirSync(isolatedSettingsDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(isolatedSettingsDir, 'settings.json'), JSON.stringify(settings) + '\n', { mode: 0o600 });
     args.push(`--cli_dir_name=${cliDirName}`);
     return isolatedSettingsDir;
   }
@@ -428,8 +431,10 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
   ): UsageSnapshot | undefined {
     const resultTurnUsage = mapAcpTurnUsageBucket(rawResultUsage);
     const progressTurnUsage = activeTurn.latestUsage?.turnUsage;
-    const effectiveTurnUsage: TokenUsageBreakdown | undefined =
+    const current: TokenUsageBreakdown | undefined =
       resultTurnUsage || progressTurnUsage ? { ...(progressTurnUsage ?? {}), ...(resultTurnUsage ?? {}) } : undefined;
+    const effectiveTurnUsage = activeTurn.priorUsage
+      ? addTokenBreakdowns(activeTurn.priorUsage, current ?? ZERO_TOKEN_BREAKDOWN) : current;
     if (!activeTurn.latestUsage && !effectiveTurnUsage) return undefined;
 
     let sessionCumulativeUsage = activeTurn.latestUsage?.sessionCumulativeUsage;
@@ -543,6 +548,16 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
         tracker: active.tracker,
       }),
       (ev) => {
+        // ACP streams text chunks without a final event per message. Split only
+        // if new prose follows a tool, keeping the last reply if the tool ends the turn.
+        if (ev.type === 'tool.started' && active.accumulatedText.trim()) active.toolAfterMessage = true;
+        if (ev.type === 'message.delta' && (active.toolAfterMessage || active.awaitingContinuation) && ev.delta.trim()) {
+          active.queue.push({ type: 'message.final', hostSessionId: session.hostSessionId,
+            turnId: active.turnId, text: active.accumulatedText, timestamp: ev.timestamp });
+          active.accumulatedText = '';
+          active.toolAfterMessage = false;
+          active.awaitingContinuation = false;
+        }
         if (ev.type === 'usage.updated') active.latestUsage = ev.usage;
       },
     );

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { invalid, conflict, fields } from './support.js';
+import { invalid, fields } from './support.js';
 import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import YAML from 'yaml';
@@ -161,54 +161,60 @@ export class UserWorkspace {
     const chief = this.chief();
     if (input.setup && input.applyPreview) return org.team.applyPreview(chief, commandId);
     const readOnly = !!input.readOnly || org.config.runtime.defaultPermissionMode !== 'yolo';
-    const text = input.text.trim();
+    let text = input.text.trim();
     if (!text) invalid('EMPTY_GOAL', 'Enter a goal or message');
-    const addressed = !input.setup && !input.chief && !input.projectId
-      ? /^@([^\s]+)\s+([\s\S]+)$/.exec(text) : null;
-    if (addressed) {
-      const name = addressed[1]!.toLowerCase();
-      const members = store.listPrincipals().filter(p => p.active && p.tenure !== 'ephemeral');
-      const exact = members.find(p => p.agentId.toLowerCase() === name);
-      const matches = exact ? [exact] : members.filter(p => p.agentId.split('/').at(-1)?.toLowerCase() === name);
-      if (matches.length !== 1) invalid('AMBIGUOUS_MEMBER', '请指定唯一成员，例如 @main/gpt');
-      const recipient = matches[0]!;
-      const body = addressed[2]!.trim();
-      if (org.isAgentBusy(recipient.agentId)) {
-        if (readOnly) invalid('MEMBER_BUSY', '成员正在执行任务，请稍后发起只读分析');
-        return org.intervene(actor, recipient.agentId, body);
-      }
-      if (recipient.role === 'chief') return this.submit(actor, commandId, { ...input, text: body, chief: true });
-      return this.submit(actor, commandId, { ...input, text: body, projectId: recipient.projectId!,
-        worker: recipient.role === 'worker' ? recipient.agentId : undefined });
-    }
-    const projects = store.listProjects('active');
-    const root = store.getSetting<string>('root');
-    const direct = projects.every(p => p.rootDir === root) ? projects[0] : undefined;
     if (!input.projectId && (input.worker || input.requestedWorkerIds || input.worktree))
       invalid('PROJECT_REQUIRED', '请用 --project 指定项目');
     if (input.worktree && (readOnly || input.chief)) invalid('WORKTREE_SCOPE', '独立副本需要可写项目任务');
-    if (input.setup || (!input.projectId && !input.chief)) {
-      const request = {actorKey:actor,commandId,commandType:'workspace.submit',payload:input};
-      if (!input.setup) {
-        const prior = store.lookupIdempotentCommand<{waveId?:string; reply?:unknown}>(request);
-        if (prior.found) {
-          if (prior.result.reply) return prior.result.reply;
-          if (prior.result.waveId && store.getWave(prior.result.waveId) && !store.getSetting('planning:'+prior.result.waveId))
-            return this.run(prior.result.waveId);
-          return {status:'running',reason:'in_progress',exitCode:2};
-        }
+    const request = {actorKey:actor,commandId,commandType:'workspace.submit',payload:input};
+    let recipient = chief;
+    if (!input.setup && !input.chief && !input.projectId) {
+      // Replays must keep the original decision even if the recipient is now idle.
+      const prior = store.lookupIdempotentCommand<string | {waveId?:string; reply?:unknown}>(request);
+      if (prior.found) {
+        if (typeof prior.result === 'string') return this.run(prior.result);
+        if (prior.result.reply) return prior.result.reply;
+        if (prior.result.waveId && store.getWave(prior.result.waveId) && !store.getSetting('planning:'+prior.result.waveId))
+          return this.run(prior.result.waveId);
+        return {status:'running',reason:'in_progress',exitCode:2};
       }
+
+      const addressed = /^@([^\s]+)\s+([\s\S]+)$/.exec(text);
+      if (addressed) {
+        const name = addressed[1]!.toLowerCase();
+        const members = store.listPrincipals().filter(p => p.active);
+        const exact = members.find(p => p.agentId.toLowerCase() === name);
+        const matches = exact ? [exact] : members.filter(p => p.agentId.split('/').at(-1)?.toLowerCase() === name);
+        if (matches.length !== 1) invalid('AMBIGUOUS_MEMBER', '请指定唯一成员，例如 @main/gpt');
+        recipient = matches[0]!;
+        text = addressed[2]!.trim();
+      }
+      if (org.isAgentBusy(recipient.agentId)) {
+        if (input.readOnly) invalid('MEMBER_BUSY', '成员正在执行任务，请稍后发起只读分析');
+        store.executeIdempotentCommand({...request, handler: () => ({})});
+        const reply = await org.intervene(actor, recipient.agentId, text);
+        store.updateIdempotentCommandResponse(actor,commandId,{reply});
+        return reply;
+      }
+      if (recipient.tenure === 'ephemeral') invalid('MEMBER_IDLE', '临时成员没有执行中的任务，请联系 Chief');
+      if (recipient.role !== 'chief') input = {...input, projectId:recipient.projectId!,
+        worker:recipient.role === 'worker' ? recipient.agentId : undefined};
+    }
+
+    const projects = store.listProjects('active');
+    const root = store.getSetting<string>('root');
+    const direct = projects.every(p => p.rootDir === root) ? projects[0] : undefined;
+    if (input.setup || (!input.projectId && !input.chief)) {
       const blocked = org.models.holds.find(h => h.agentId === chief.agentId);
       if (blocked) return { modelRequests: [blocked], exitCode: 2 };
       if (input.setup) return org.team.setup(chief, commandId, text, input.dryRun === true);
-      if (org.isAgentBusy(chief.agentId)) conflict('SESSION_BUSY','Chief is busy');
       // Reserve the same durable command receipt as a named task before contacting the provider.
       const {result} = store.executeIdempotentCommand({...request,handler:()=>{
         store.appendChannelMessage({scopeId:'root',fromActor:actor,toActor:formatAgentActorKey(chief.agentId),body:text});
         return {waveId:'wave-'+randomUUID()};
       }});
       try {
-        const { terminalEvent: ev, waveId } = await org.converse(chief.agentId,text,readOnly,result.waveId);
+        const { terminalEvent: ev, waveId } = await org.converse(chief.agentId,text,readOnly,result.waveId,actor);
         const answer = 'finalText' in ev ? ev.finalText ?? '' : '';
         const hold = org.models.holds.find(h => h.agentId === chief.agentId);
         if (answer) store.appendChannelMessage({ scopeId:'root',fromActor:formatAgentActorKey(chief.agentId),toActor:actor,body:answer });
@@ -227,11 +233,11 @@ export class UserWorkspace {
       }
     }
     const { result: waveId } = store.executeIdempotentCommand({
-      actorKey: actor, commandId, commandType: 'workspace.submit', payload: input,
+      ...request,
       handler: () => {
         const wave = store.createWave({ goal: text });
-        store.appendChannelMessage({ scopeId: 'root', fromActor: actor, toActor: formatAgentActorKey(chief.agentId),
-          body: text, metadata: { waveId: wave.waveId } });
+        store.appendChannelMessage({ scopeId: recipient.projectId ? 'project:' + recipient.projectId : 'root',
+          fromActor: actor, toActor: formatAgentActorKey(recipient.agentId), body: text, metadata: { waveId: wave.waveId } });
         if (readOnly) store.setSetting('readOnly.wave:' + wave.waveId, true);
         const projectId = input.projectId ?? direct?.projectId ?? (projects.length === 1 ? projects[0]?.projectId : undefined);
         const project = projectId && store.getProject(projectId);

@@ -109,7 +109,7 @@ test('authenticated viewers follow only shared sessions, including after a relay
         pendingApprovals: [],
         tasks: [{taskId: 'local-task', status: 'succeeded'}],
       }),
-      remoteLines: () => [workspaceId],
+      remoteTranscript: () => ({ lines: [workspaceId], dividers: [] }),
     };
     const host = new RemoteSession(
       store,

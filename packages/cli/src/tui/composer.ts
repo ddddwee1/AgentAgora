@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { Key } from 'ink';
+import type { OrgTreeNode } from './org-tree.js';
 import { charDisplayWidth, displayWidth, truncateToDisplayWidth } from './text-width.js';
 
 export type Intent = 'auto' | 'message' | 'setup' | 'answer' | 'command';
@@ -17,15 +18,26 @@ const labels: Record<Intent, string> = {
 };
 
 const hints: Record<Intent, string> = {
-  auto: '向 Chief 提问，或描述要完成的工作',
+  auto: '输入要求，@ 可指定其他成员',
   message: '给这位成员补充指令',
   setup: '描述团队分工，留空则自动分析目录',
   answer: '输入答复',
   command: '输入命令',
 };
 
-export function draftLine(draft: Draft, width: number) {
-  const label = draft.intent === 'message' ? '@' + draft.target : labels[draft.intent];
+function recipient(draft: Draft, nodes: readonly OrgTreeNode[]) {
+  const mention = draft.intent === 'auto' && /^@(\S+)\s/.exec(draft.text.trimStart())?.[1]?.toLowerCase();
+  if (!mention) return draft.target;
+  const exact = nodes.find(n => n.active && n.agentId.toLowerCase() === mention);
+  const matches = nodes.filter(n => n.active && n.agentId.split('/').at(-1)?.toLowerCase() === mention);
+  return exact?.agentId ?? (matches.length === 1 ? matches[0]!.agentId : draft.target);
+}
+
+export function draftLine(draft: Draft, width: number, nodes: readonly OrgTreeNode[]) {
+  const target = recipient(draft, nodes);
+  const busy = nodes.some(n => n.agentId === target && n.running);
+  const label = draft.intent === 'auto' ? (busy ? '补充 · ' : '') + (target === 'chief' ? 'Chief' : target)
+    : draft.intent === 'message' ? '@' + draft.target : labels[draft.intent];
   const prefix = truncateToDisplayWidth(label, Math.min(22, Math.floor(width / 3))) + ' › ';
   const remaining = Math.max(1, width - displayWidth(prefix) - 1);
   const chars = Array.from(draft.text);
@@ -37,7 +49,7 @@ export function draftLine(draft: Draft, width: number) {
   const after = truncateToDisplayWidth(chars.slice(draft.cursor).join(''), remaining - used);
   return {
     prefix, before, after,
-    hint: draft.text ? '' : truncateToDisplayWidth(hints[draft.intent], remaining),
+    hint: draft.text ? '' : truncateToDisplayWidth(draft.intent === 'auto' && busy ? '补充到当前轮次' : hints[draft.intent], remaining),
     cursorAt(column: number) {
       let index = start;
       let x = displayWidth(prefix);
@@ -60,6 +72,7 @@ export function useComposer(
   onSubmit: (line: string, agent: string) => void,
   chief: string,
   focused: string,
+  nodes: readonly OrgTreeNode[],
   question?: string,
   previous?: Draft,
 ) {
@@ -67,7 +80,7 @@ export function useComposer(
   const begin = (intent: Intent, initial?: string) => {
     setDraft(old => {
       const text = initial ?? (old?.intent === 'command' ? '' : old?.text ?? '');
-      const target = intent === 'auto' || intent === 'setup' ? chief : focused;
+      const target = intent === 'setup' ? chief : focused;
       return { intent, target, text, cursor: Array.from(text).length, inputId: intent === 'answer' ? question : undefined };
     });
   };
@@ -76,12 +89,13 @@ export function useComposer(
     if (!draft) return;
     const text = draft.text.trim();
     if (!text && draft.intent !== 'setup') { cancel(); return; }
+    const target = recipient(draft, nodes);
     const prefix: Record<Intent, string> = {
-      auto: '', command: '', message: '/message ' + draft.target + ' ',
+      auto: target === chief || /^[@/]/.test(text) ? '' : '@' + target + ' ', command: '', message: '/message ' + draft.target + ' ',
       setup: '/setup --dry-run ', answer: '/answer ' + draft.inputId + ' ',
     };
     cancel();
-    onSubmit(prefix[draft.intent] + text, draft.target);
+    onSubmit(prefix[draft.intent] + text, target);
   };
   const keypress = (input: string, key: Key) => {
     if (key.escape || (key.ctrl && input === 'c')) { cancel(); return; }
@@ -105,7 +119,7 @@ export function useComposer(
     });
   };
   const paste = (text: string) => setDraft(old =>
-    insert(old ?? { intent: 'auto', target: chief, text: '', cursor: 0 }, text));
+    insert(old ?? { intent: 'auto', target: focused, text: '', cursor: 0 }, text));
   const move = (cursor: number) => setDraft(old => old && { ...old, cursor });
   return { draft, begin, keypress, send, cancel, paste, move };
 }

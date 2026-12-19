@@ -761,7 +761,7 @@ export async function runBaselineBenchmark() {
       pendingApprovals: view.pendingApprovals,
       pendingUserInputs: view.pendingUserInputs,
       agent: workers[0].agentId,
-      lines: tui.remoteLines(workers[0].agentId),
+      ...tui.remoteTranscript(workers[0].agentId),
     };
     const remoteFrame = JSON.stringify({ type: 'state', viewer: 'bench-viewer', body: remoteBody });
     const remoteStateFrameBytes = Buffer.byteLength(remoteFrame, 'utf8');
@@ -790,7 +790,7 @@ export async function runBaselineBenchmark() {
         ...remoteBody,
         lastSeq: heavyView.lastSeq,
         tasks: heavyView.tasks?.slice(-200),
-        lines: heavyTui.remoteLines(workers[0].agentId),
+        ...heavyTui.remoteTranscript(workers[0].agentId),
       },
     });
     const remoteHeavyFrameBytes = Buffer.byteLength(heavyRemoteFrame, 'utf8');

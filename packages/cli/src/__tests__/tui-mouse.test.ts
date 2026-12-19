@@ -6,7 +6,7 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { AgoraOrchestrator } from '@agora/core';
 import { OrgTreeApp, TuiStreamStore, displayWidth, wrapRows } from '../tui/index.js';
 import { mouseDecoder } from '../tui/mouse.js';
-import { planPreview } from '../tui/markdown.js';
+import { planPreview, transcriptRows } from '../tui/markdown.js';
 import { remoteHistory } from '../tui/history.js';
 import { commandReceipt } from '../tui/results.js';
 
@@ -70,6 +70,13 @@ async function terminal(enabled = true, readCatalog?: import('../tui/ModelPicker
 }
 
 describe('terminal pointer and keyboard', () => {
+  it('renders unavailable local links as plain labels and keeps web links usable', () => {
+    const parts = transcriptRows('[FINAL] [计划](file:///tmp/plan.md) [资料](https://example.org)', 80).flat();
+    expect(parts.find(p=>p.text==='计划')).toEqual({text:'计划'});
+    expect(parts.some(p=>p.text.includes('file://'))).toBe(false);
+    expect(parts.find(p=>p.text==='资料')?.underline).toBe(true);
+  });
+
   it('handles fragmented and batched reports and ignores motion, modified buttons and pasted clicks', () => {
     const events: unknown[] = [];
     const observe = mouseDecoder(e => events.push(e));
@@ -98,7 +105,7 @@ describe('terminal pointer and keyboard', () => {
     expect(screen).toContain('│ › literal');
     expect(screen).toContain('│ [FINAL] marker');
     expect(screen).not.toContain('**完成**');
-    expect(t.store.remoteLines('chief')).toEqual(['› ' + body, '[FINAL] ' + source]);
+    expect(t.store.remoteTranscript('chief').lines).toEqual(['› ' + body, '[FINAL] ' + source]);
   });
 
   it('reassembles split fences, tracks rendered rows through scroll and reflows on resize', async () => {
@@ -115,7 +122,7 @@ describe('terminal pointer and keyboard', () => {
     const prefix = '## 标题\n\n~~~ts\n  **literal** very long line with no Markdown breaks';
     push(prefix.slice(0, 9));
     push(prefix.slice(9));
-    expect(store.remoteLines('chief')).toEqual([prefix]);
+    expect(store.remoteTranscript('chief').lines).toEqual([prefix]);
     expect(store.getViewState().focusedLines.join('')).toContain('│   **literal**');
     push('\n~~~\n\n**final**');
     store.scrollViewport(2);
@@ -133,7 +140,7 @@ describe('terminal pointer and keyboard', () => {
       createdAt: 1, payload: { agentId: 'chief', text: '## 记录' },
     }]);
     expect(store.getViewState().focusedLines).toContain('▌ 记录');
-    expect(store.remoteLines('chief')).toHaveLength(1);
+    expect(store.remoteTranscript('chief').lines).toHaveLength(1);
   });
 
   it('uses actual layout positions, scrolls each pane independently and recalculates after resize', async () => {
@@ -184,7 +191,7 @@ describe('terminal pointer and keyboard', () => {
     await t.type('\x1b[D');
     await t.type('字');
     await t.type('\r');
-    expect(t.send).toHaveBeenLastCalledWith('内字容', 'chief');
+    expect(t.send).toHaveBeenLastCalledWith('@api/pm 内字容', 'api/pm');
     await t.click('t 配置');
     await t.click('预览');
     expect(t.send.mock.calls.at(-1)?.[0].trim()).toBe('/setup --dry-run');
@@ -192,6 +199,25 @@ describe('terminal pointer and keyboard', () => {
     expect(t.send).toHaveBeenCalledTimes(3);
     await t.click('发送');
     expect(t.send).toHaveBeenLastCalledWith('/setup --apply', 'chief');
+  });
+
+  it('shows the live recipient, keeps drafts pinned and distinguishes delivery from completion', async () => {
+    const t=await terminal();
+    await t.event('turn.started',{agentId:'chief',turnId:'one'});
+    await t.type('i');
+    expect(t.frame().join('')).toContain('补充 · Chief');
+    await t.type('继续');
+    await t.click('api/pm');
+    await t.type('\r');
+    expect(t.send).toHaveBeenLastCalledWith('继续','chief');
+    await t.click('api/pm');
+    await t.type('i');
+    await t.type('@chief 复核');
+    expect(t.frame().join('')).toContain('补充 · Chief');
+    await t.type('\r');
+    expect(t.send).toHaveBeenLastCalledWith('@chief 复核','chief');
+    for (const [status, expected] of [['accepted','已送达'],['next_turn','下一轮'],['unknown','待核对']] as const)
+      expect(commandReceipt(['auto'],JSON.stringify({status,agentId:'chief',messageId:'m1'}))).toContain(expected);
   });
 
   it('exposes only the scopes offered by an engine and ignores invalid approval shortcuts', async () => {
@@ -297,6 +323,38 @@ describe('terminal pointer and keyboard', () => {
   });
 });
 
+it('separates adjacent model outputs once, including drafts, final replies and history', async () => {
+  const t = await terminal();
+  const { store } = t;
+  const turn = { agentId: 'chief', turnId: 'first' };
+  const texts = ['进度一\n\n**正文**', '进度二', '最终答复'];
+  const events = texts.map((text, i) => ({
+    workspaceSeq: i + 1, daemonEpoch: 1, workspaceId: 'demo', createdAt: 1,
+    eventType: 'turn.message_final', payload: { ...turn, text },
+  }));
+  const separators = (s: TuiStreamStore) => s.getViewState().focusedLines.filter(line => /^┄+$/.test(line));
+  await t.event('turn.started', turn);
+  await t.event('turn.message_final', events[0]!.payload);
+  for (const delta of ['进度', '二']) {
+    store.ingestTransientDelta({ daemonEpoch: 1, workspaceId: 'demo', hostSessionId: 'demo:chief',
+      turnId: turn.turnId, deltaType: 'message.delta', delta, timestamp: 1 });
+    store.flushTransientDeltas();
+    expect(separators(store)).toHaveLength(1);
+    expect(store.remoteTranscript('chief').dividers).toEqual([2]);
+  }
+  await t.event('turn.message_final', events[1]!.payload);
+  await t.event('turn.message_final', events[2]!.payload);
+  await t.event('turn.terminal', { ...turn, terminalType: 'turn.completed', finalText: texts[2], mirrorsMessage: true });
+  expect(t.frame().filter(line => line.includes('┄'))).toHaveLength(2);
+  expect(store.remoteTranscript('chief').dividers).toEqual([2, 3]);
+  expect(store.remoteTranscript('chief').lines.slice(1, -1)).toEqual(texts.map(text => '[FINAL] ' + text));
+  const history = new TuiStreamStore(t.snapshot);
+  history.setViewport(10, 20);
+  history.prependHistoryEvents('chief', events);
+  expect(separators(history)).toEqual(['┄'.repeat(10), '┄'.repeat(10)]);
+  expect(remoteHistory('chief', events, 0).dividers).toEqual([1, 2]);
+});
+
 it('keeps only real messages through interleaved tools, corrected streams, terminals and overlapping history', async () => {
   const t = await terminal();
   const { store } = t;
@@ -308,7 +366,7 @@ it('keeps only real messages through interleaved tools, corrected streams, termi
     store.ingestTransientDelta({ ...base, deltaType: 'thinking.delta', delta: 'private' });
   }
   store.flushTransientDeltas();
-  expect(store.remoteLines('chief').slice(-1)).toEqual(['draft']);
+  expect(store.remoteTranscript('chief').lines.slice(-1)).toEqual(['draft']);
   await t.event('turn.message_final', { agentId: 'chief', turnId: 'first', text: 'progress' });
   store.ingestTransientDelta({ ...base, deltaType: 'message.delta', delta: 'the answer' });
   store.note('chief', 'notice');
@@ -316,13 +374,14 @@ it('keeps only real messages through interleaved tools, corrected streams, termi
   await t.event('turn.terminal', { agentId: 'chief', turnId: 'first', finalText: 'the answer', terminalType: 'turn.completed' });
   store.ingestTransientDelta({ ...base, deltaType: 'message.delta', delta: 'late' });
   store.flushTransientDeltas();
-  expect(store.remoteLines('chief').slice(1)).toEqual([
+  expect(store.remoteTranscript('chief').lines.slice(1)).toEqual([
     '[FINAL] progress', '[NOTE] notice', '[FINAL] the answer', '── turn.completed ──',
   ]);
   await t.event('turn.started', { agentId: 'chief', turnId: 'other' });
   store.ingestTransientDelta({ ...base, turnId: 'other', deltaType: 'message.delta', delta: 'second draft' });
   await t.event('turn.terminal', { agentId: 'chief', turnId: 'other', finalText: 'the answer', terminalType: 'turn.completed' });
-  expect(store.remoteLines('chief').filter(l => l.includes('the answer'))).toHaveLength(2);
+  expect(store.remoteTranscript('chief').lines.filter(l => l.includes('the answer'))).toHaveLength(2);
+  expect(store.remoteTranscript('chief').dividers).toEqual([]);
   expect(store.getViewState().focusedLines.join('')).not.toMatch(/draft|private|noisy|late/);
 });
 
@@ -386,7 +445,7 @@ it('keeps the user decision visible and opens the original report by mouse or ke
   expect(t.frame().join('\n')).toContain('核对提交');
   await t.type('o');
   expect(t.frame().join('\n')).not.toContain('核对提交');
-  expect(t.store.remoteLines('chief')).toEqual(['[FINAL] ' + source]);
+  expect(t.store.remoteTranscript('chief').lines).toEqual(['[FINAL] ' + source]);
   expect(t.send).not.toHaveBeenCalled();
   expect(t.decide).not.toHaveBeenCalled();
 });

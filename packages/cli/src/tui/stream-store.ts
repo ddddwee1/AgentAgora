@@ -1,4 +1,4 @@
-import { conversationPage } from './history.js';
+import { continuesTurn, conversationPage, dividerIndices, type TranscriptMessage } from './history.js';
 import { orgTree, type OrgTreeNode } from './org-tree.js';
 export type { OrgTreeNode } from './org-tree.js';
 import type {
@@ -9,11 +9,10 @@ import type {
 } from '@agora/protocol';
 import { planPreview, rowText, transcriptRows, type TranscriptRow } from './markdown.js';
 
-interface Fragment {
-  text: string;
+interface Fragment extends TranscriptMessage {
   // A missing separator starts a message. Internal storage cuts must not add Markdown line breaks.
   join?: '' | '\n';
-  streaming?: string;
+  // Model output has a turnId, and gains a sequence number once finalized.
   seq?: number;
 }
 
@@ -121,7 +120,7 @@ export class TuiStreamStore {
   private lastPlanStart = -1;
   private openedPlan?: string;
   /** Bounded per-agent historical pages loaded via `workspace.events_page` (preserved while browsing history). */
-  private readonly sessionHistoryLines = new Map<string, string[]>();
+  private readonly sessionHistoryLines = new Map<string, TranscriptMessage[]>();
   /** Deduplication set of already-loaded historical `workspaceSeq` per agent. */
   private readonly loadedHistorySeqs = new Map<string, Set<number>>();
   /** Bounded transient delta queue flushed on 33ms timer. */
@@ -216,7 +215,7 @@ export class TuiStreamStore {
     for (const out of snapshot.recentTurnOutputs ?? []) {
       const agentId = out.agentId ?? 'system';
       if (!this.sessionLines.get(agentId)?.some(line => line.seq === out.workspaceSeq)) {
-        this.appendLines(agentId, '[FINAL ' + out.turnId + '] ' + out.text, undefined, out.workspaceSeq);
+        this.appendLines(agentId, '[FINAL ' + out.turnId + '] ' + out.text, { seq: out.workspaceSeq, turnId: out.turnId });
       }
     }
 
@@ -268,11 +267,11 @@ export class TuiStreamStore {
     }
     if (ev.eventType === 'channel.message' && String(p.body).startsWith('[ORG_REORG') && String(p.scopeId).startsWith('project:')) {
       for (const member of this.principals.filter(m => 'project:' + m.projectId === p.scopeId))
-        this.appendLines(member.agentId, String(p.body), undefined, ev.workspaceSeq);
+        this.appendLines(member.agentId, String(p.body), { seq: ev.workspaceSeq });
       this.emitPriority();
     }
     if (ev.eventType === 'channel.message' && String(p.fromActor).startsWith('user:')) {
-      this.appendLines(String(p.toActor ?? 'agent:chief').replace(/^agent:/, ''), '› ' + String(p.body), undefined, ev.workspaceSeq);
+      this.appendLines(String(p.toActor ?? 'agent:chief').replace(/^agent:/, ''), '› ' + String(p.body), { seq: ev.workspaceSeq });
       return this.emitPriority();
     }
     if (ev.eventType === 'org.project_created' || ev.eventType === 'org.worker_created') {
@@ -370,13 +369,8 @@ export class TuiStreamStore {
         if (text) {
           // The final may correct or complete a truncated stream. Replace that
           // draft only, leaving earlier Codex commentary items and user notes intact.
-          const lines = this.sessionLines.get(agentId);
-          if (lines?.some(part => part.streaming === turnId)) {
-            this.sessionLines.set(agentId, lines.filter(part => part.streaming !== turnId));
-          }
-          if (!turnId || previous?.turnId !== turnId || previous.text !== text) {
-            this.appendLines(agentId, '[FINAL] ' + text, undefined, ev.workspaceSeq);
-          }
+          const duplicate = turnId && previous?.turnId === turnId && previous.text === text;
+          this.appendLines(agentId, duplicate ? '' : '[FINAL] ' + text, { seq: ev.workspaceSeq, turnId });
           this.lastFinal.set(agentId, { turnId, text });
         }
         if (ev.eventType === 'turn.terminal') {
@@ -458,7 +452,7 @@ export class TuiStreamStore {
         this.ensureNodeForAgent(agentId);
         treeChanged = true;
       }
-      this.appendLines(agentId, chunks.join(''), turnId);
+      this.appendLines(agentId, chunks.join(''), { turnId });
       focused ||= agentId === focusedId;
     }
 
@@ -478,26 +472,26 @@ export class TuiStreamStore {
   prependHistoryEvents(agentId: string, events: readonly PersistentWorkspaceEvent[]): void {
     const seen = this.loadedHistorySeqs.get(agentId) ?? new Set<number>();
     this.loadedHistorySeqs.set(agentId, seen);
-    const histLines: string[] = [];
+    const histLines: TranscriptMessage[] = [];
     const live = new Set(this.sessionLines.get(agentId)?.map(line => line.seq));
-    for (const { seq, text } of conversationPage(agentId, events)) {
+    for (const { seq, text, turnId } of conversationPage(agentId, events)) {
       if (seen.has(seq) || live.has(seq)) continue;
       seen.add(seq);
-      histLines.push('[HIST #' + seq + '] ' + text);
+      histLines.push({ text: '[HIST #' + seq + '] ' + text, turnId });
     }
     if (histLines.length === 0) return;
     const existingHistory = this.sessionHistoryLines.get(agentId) ?? [];
     const maxHistoryCache = Math.max(this.maxLinesPerSession * 8, 200);
     // Bound total history storage, keeping whole messages instead of clipping each answer to one line.
-    const merged: string[] = [];
+    const merged: TranscriptMessage[] = [];
     let remaining = maxHistoryCache * this.maxCharsPerLine;
     for (const message of [...histLines, ...existingHistory]) {
-      if (merged.length === maxHistoryCache || message.length > remaining) {
-        if (!merged.length) merged.push(message.slice(0, remaining) + '…（记录过长，已截断）');
+      if (merged.length === maxHistoryCache || message.text.length > remaining) {
+        if (!merged.length) merged.push({ ...message, text: message.text.slice(0, remaining) + '…（记录过长，已截断）' });
         break;
       }
       merged.push(message);
-      remaining -= message.length;
+      remaining -= message.text.length;
     }
     this.sessionHistoryLines.set(agentId, merged);
     if (this.getFocusedAgentId() === agentId && this.viewportWidth) {
@@ -528,18 +522,22 @@ export class TuiStreamStore {
     this.emitPriority();
   }
 
-  private messages(agentId: string, limit: number): string[] {
+  private messages(agentId: string, limit: number): TranscriptMessage[] {
     const lines = this.sessionLines.get(agentId) ?? [];
-    const messages: string[] = [];
+    const messages: TranscriptMessage[] = [];
     for (const part of lines.slice(-limit)) {
-      if (part.join === undefined || !messages.length) messages.push(part.text);
-      else messages[messages.length - 1] += part.join + part.text;
+      if (part.join === undefined || !messages.length) messages.push({ text: part.text, turnId: part.turnId });
+      else messages[messages.length - 1]!.text += part.join + part.text;
     }
     return messages;
   }
 
-  remoteLines(agentId: string): string[] {
-    return this.messages(agentId, 160);
+  remoteTranscript(agentId: string) {
+    const messages = this.messages(agentId, 160);
+    return {
+      lines: messages.map(m => m.text),
+      dividers: dividerIndices(messages),
+    };
   }
 
   setViewport(columns: number, rows: number): void {
@@ -611,8 +609,12 @@ export class TuiStreamStore {
     const next: typeof this.layoutCache = new Map();
     const rows: TranscriptRow[] = [];
     this.lastPlanStart = -1;
-    const latest = live.at(-1)?.startsWith('── turn.') ? live.at(-2) : live.at(-1);
-    for (const message of [...history, ...live]) {
+    const latest = live.at(-1)?.text.startsWith('── turn.') ? live.at(-2) : live.at(-1);
+    const messages = [...history, ...live];
+    const divider = [{ text: '┄'.repeat(Math.min(48, this.viewportWidth || this.maxCharsPerLine)), dimColor: true }];
+    for (const [i, entry] of messages.entries()) {
+      if (continuesTurn(messages, i)) rows.push(divider);
+      const message = entry.text;
       let layout = this.layoutCache.get(message) ?? next.get(message);
       if (!layout) {
         const preview = planPreview(message);
@@ -621,7 +623,7 @@ export class TuiStreamStore {
       }
       if (layout.foldable) {
         this.lastPlanStart = rows.length;
-        if (this.viewportWidth && latest === message && message !== this.openedPlan) {
+        if (this.viewportWidth && latest === entry && message !== this.openedPlan) {
           this.openedPlan = message;
           if (!this.scrollOffset) {
             const trailing = latest === live.at(-1) ? 0 : 1;
@@ -686,21 +688,23 @@ export class TuiStreamStore {
     this.focusedIndex = previous && index >= 0 ? index : Math.min(this.focusedIndex, Math.max(0, this.orgNodes.length - 1));
   }
 
-  private appendLines(agentId: string, text: string, streaming?: string, seq?: number): void {
-    const lines = this.sessionLines.get(agentId) ?? [];
+  private appendLines(agentId: string, text: string, { seq, turnId }: Pick<Fragment, 'seq' | 'turnId'> = {}): void {
+    let lines = this.sessionLines.get(agentId) ?? [];
     const limit = this.maxCharsPerLine;
     const browsing = this.scrollOffset > 0 && this.getFocusedAgentId() === agentId;
-    const before = browsing && streaming ? this.getCombinedLinesForAgent(agentId).length : 0;
+    const before = browsing ? this.getCombinedLinesForAgent(agentId).length : 0;
+    if (turnId && seq !== undefined) lines = lines.filter(part => part.turnId !== turnId || part.seq !== undefined);
     let join: Fragment['join'];
     // Complete the last physical line of a streamed message without losing its block boundaries.
-    if (streaming && lines.at(-1)?.streaming === streaming) {
+    const last = lines.at(-1);
+    if (turnId && seq === undefined && last?.turnId === turnId && last.seq === undefined) {
       const tail = lines.pop()!;
       text = tail.text + text;
       join = tail.join;
     }
-    for (const line of text.split('\n')) {
+    for (const line of text ? text.split('\n') : []) {
       for (let start = 0; start < Math.max(1, line.length); start += limit) {
-        lines.push({ text: line.slice(start, start + limit), join, streaming, seq });
+        lines.push({ text: line.slice(start, start + limit), join, seq, turnId });
         join = '';
       }
       join = '\n';
@@ -709,8 +713,7 @@ export class TuiStreamStore {
     this.sessionLines.set(agentId, lines);
     if (browsing) {
       // An incoming delta may extend an existing row or close a fence without adding a row.
-      const added = streaming ? this.getCombinedLinesForAgent(agentId).length - before
-        : transcriptRows((!this.fullPlans && planPreview(text)) || text, this.viewportWidth || limit).length;
+      const added = this.getCombinedLinesForAgent(agentId).length - before;
       this.scrollOffset = Math.max(0, this.scrollOffset + added);
     }
   }

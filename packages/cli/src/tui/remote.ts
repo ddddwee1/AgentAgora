@@ -179,7 +179,11 @@ export class RemoteSession {
       await this.upgrade(args.length === 1 ? mode : upgradeMode(args[1]));
       return { ok: true, message: '已提交升级请求' };
     }
-    const writable = args[0] === 'auto' && !args.some(a => ['--wave', '--read-only', '--dry-run'].includes(a));
+    // A live correction must not invalidate the original task's automatic deployment.
+    // The daemon still resolves the actual recipient and turn at submission.
+    const supplement = args[0] === 'auto' && args.length === 2 &&
+      this.store.getViewState().orgNodes.some(n => n.agentId === agent && n.running);
+    const writable = args[0] === 'auto' && !supplement && !args.some(a => ['--wave', '--read-only', '--dry-run'].includes(a));
     if (once && (!this.source || !writable)) throw new Error('此操作不支持交付后升级');
     if (!writable) return this.execute(args, agent);
     const generation = ++this.generation;
@@ -355,11 +359,11 @@ export class RemoteSession {
     const { lastSeq, scheduler, models, profiles, activeReorg, retired, orgNodes, tasks, pendingApprovals, pendingUserInputs } = current;
     const deployment = this.settingsSnapshot();
     const batch = new RemoteBatch();
-    const messages = new Map<string, string[]>();
+    const messages = new Map<string, ReturnType<TuiStreamStore['remoteTranscript']>>();
     for (const [viewer, view] of this.viewers) {
       if (!orgNodes.some((n) => n.agentId === view.agent)) view.agent = orgNodes[0]?.agentId ?? 'chief';
-      let lines = messages.get(view.agent);
-      if (!lines) { lines = this.store.remoteLines(view.agent); messages.set(view.agent, lines); }
+      let transcript = messages.get(view.agent);
+      if (!transcript) { transcript = this.store.remoteTranscript(view.agent); messages.set(view.agent, transcript); }
       const body = {
         version: this.version,
         canUpgrade: this.canUpgrade,
@@ -374,7 +378,7 @@ export class RemoteSession {
         pendingApprovals,
         pendingUserInputs,
         agent: view.agent,
-        lines,
+        ...transcript,
       };
       if (socket.bufferedAmount > 512000) { this.lastPublished = undefined; break; }
       const frame = view.next(viewer, body, tasks, lastSeq, batch);

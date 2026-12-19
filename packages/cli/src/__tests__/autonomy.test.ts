@@ -1,5 +1,5 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { remoteArgs } from '../tui/remote.js';
 import { commandReceipt } from '../tui/results.js';
 import { join } from 'node:path';
@@ -360,6 +360,70 @@ it('defers the write lease until self-assignment, preserves the user text and re
   expect(a.errors).toEqual([]);
   expect(seen).toEqual([0,1]);
   expect(a.org.store.listTasks().map(t=>t.assignee)).toEqual(['chief']);
+});
+
+it('shares a plan across discussion, independent review and summary without granting a source write lease',async()=>{
+  const text = '# 计划\n\n- 验证编译';
+  const artifact = '编译-plan.md';
+  const path = '.agora/artifacts/' + artifact;
+  const a = fixture(async (id,call,prompt)=>{
+    if (id !== 'chief') {
+      expect(prompt).toContain(path);
+      expect(() => call('read',{artifact:'*'})).toThrow(/直接审阅/);
+      return;
+    }
+    if (prompt.includes('acceptedResults=')) {
+      expect(prompt).toContain('保存共享报告');
+      expect(await call('read',{artifact:path})).toMatchObject({text});
+      await call('write',{artifact:'build-review.md',text:'## 复核\n通过'});
+      return;
+    }
+    expect(await call('read',{artifact:'*'})).toEqual({files:[]});
+    const source = {itemId:'draft',revision:1};
+    call('write',{...source,revision:0,text});
+    await expect(call('write',{...source,artifact,revision:0})).rejects.toMatchObject({code:'REVISION_CONFLICT'});
+    expect(await call('write',{...source,artifact})).toMatchObject({path});
+    expect(await call('write',{artifact,text})).toMatchObject({path});
+    await expect(call('write',{artifact,text:'覆盖'})).rejects.toMatchObject({code:'DOCUMENT_EXISTS'});
+    call('review',{agent:'main/critic',text:'请审阅 '+path,itemId:source.itemId});
+  }, 'main: {rootDir: ., workers: {critic: {adapter: codex-app-server}}}');
+  const result = await new UserWorkspace(a.org).submit('user:test','panel',{text:'review'});
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(a.turns).toEqual(['chief','main/critic','chief']);
+  const root = a.org.store.getProject('main')!.rootDir;
+  expect(readFileSync(join(root,path),'utf8')).toBe(text);
+  expect(readFileSync(join(root,'.agora/artifacts/build-review.md'),'utf8')).toBe('## 复核\n通过');
+  expect(a.org.store.listTasks().every(t=>t.readOnly)).toBe(true);
+});
+
+it('keeps project documents scoped and respects explicit read-only, links and filename boundaries', async()=>{
+  const artifact='release.md', text='checked';
+  const a=fixture(async (id,call,prompt)=>{
+    if (id !== 'chief') {
+      await expect(call('read',{artifact,projectId:'front'})).rejects.toMatchObject({code:'POLICY_FORBIDDEN'});
+      expect(await call('read',{artifact:'*'})).toEqual({files:[]});
+      expect(()=>call('write',{artifact,text})).toThrow(/Chief/);
+    } else if (prompt.includes('本次只读')) {
+      expect(()=>call('write',{artifact,text,projectId:'back'})).toThrow(/只读/);
+    } else {
+      await expect(call('write',{artifact,text})).rejects.toMatchObject({code:'PROJECT_REQUIRED'});
+      for (const name of ['../x.md','/tmp/out.md','bad.sh','.gitignore','*']) {
+        await expect(call('write',{projectId:'front',artifact:name,text})).rejects.toMatchObject({code:'INVALID_DOCUMENT'});
+      }
+      await expect(call('write',{projectId:'front',artifact,text})).rejects.toMatchObject({code:'POLICY_FORBIDDEN'});
+    }
+  },'front: {rootDir: front}\n  back: {rootDir: back}');
+  const front=a.org.store.getProject('front')!.rootDir, back=a.org.store.getProject('back')!.rootDir;
+  symlinkSync(back,join(front,'.agora'));
+  const user=new UserWorkspace(a.org);
+  await user.submit('user:test','links',{text:'test'});
+  await user.submit('user:test','readonly',{text:'test',readOnly:true});
+  await user.submit('user:test','back',{text:'test',projectId:'back'});
+  expect(a.turns).toEqual(['chief','chief','back/pm']);
+  expect(a.errors).toEqual([]);
+  expect(existsSync(join(back,'artifacts'))).toBe(false);
+  expect(existsSync(join(back,'.agora'))).toBe(false);
 });
 
 it('hands the only resident slot from Chief to a reviewer and back',async()=>{

@@ -45,7 +45,7 @@ describe('CodexAppServerAdapter contract tests', () => {
   it.each([
     ['missing', undefined],
     ['wrong policy', { type: 'dangerFullAccess' }],
-    ['unexpected network', { type: 'readOnly', networkAccess: true }],
+    ['unexpected writes', { type: 'workspaceWrite', networkAccess: true }],
     ['extra directory', { type: 'workspaceWrite', writableRoots: ['/outside'], networkAccess: false }],
   ] as const)('rejects a Codex sandbox mismatch before turn/start (%s)', async (reason, sandbox) => {
     const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
@@ -54,10 +54,40 @@ describe('CodexAppServerAdapter contract tests', () => {
     });
     const adapter = new CodexAppServerAdapter({ spawnFn });
     await expect(adapter.openSession({
-      hostSessionId: 'deny', principal: makePrincipal(), cwd: '/tmp/proj-a', permissionMode: reason==='unexpected network'?'plan':'yolo',
+      hostSessionId: 'deny', principal: makePrincipal(), cwd: '/tmp/proj-a', permissionMode: reason==='unexpected writes'?'plan':'yolo',
       systemPrompt: '', mcpServers: [], resumeNativeSessionId: 'thread',
     })).rejects.toThrow(IsolationRequirementError);
     expect(connections[0]!.received.some(m => m.method === 'turn/start')).toBe(false);
+  });
+
+  it.each(['plan','yolo'] as const)('enables networking on every %s turn without granting extra writes', async permissionMode => {
+    const {spawnFn,connections} = createFakeSpawn((conn,msg) => {
+      if (msg.method === 'initialize') conn.send({id:msg.id,result:{}});
+      if (msg.method === 'thread/start' || msg.method === 'thread/resume') {
+        const reply = threadReply(msg,'online');
+        reply.sandbox.networkAccess = msg.method === 'thread/resume';
+        conn.send({id:msg.id,result:reply});
+      }
+      if (msg.method === 'turn/start') {
+        conn.send({id:msg.id,result:{turn:{id:'probe'}}});
+        conn.send({method:'turn/completed',params:{threadId:'online',turn:{id:'probe',status:'completed'}}});
+      }
+    });
+    const adapter = new CodexAppServerAdapter({spawnFn});
+    for (const resumeNativeSessionId of [undefined,'online']) {
+      await adapter.openSession({hostSessionId:'check',principal:makePrincipal(),cwd:'/tmp/proj-a',
+        permissionMode,systemPrompt:'',mcpServers:[],resumeNativeSessionId});
+      try {
+        const events = [];
+        for await (const event of adapter.startTurn('check',{turnId:'net',prompt:'network probe'})) events.push(event);
+        expect(events.at(-1)?.type).toBe('turn.completed');
+        const turn = connections.at(-1)!.received.find(m=>m.method==='turn/start')!.params;
+        expect(turn).toMatchObject({approvalPolicy:'never',sandboxPolicy:permissionMode==='plan'
+          ? {type:'readOnly',networkAccess:true}
+          : {type:'workspaceWrite',networkAccess:true,writableRoots:['/tmp/proj-a']}});
+        if (permissionMode==='plan') expect(turn).not.toHaveProperty('sandboxPolicy.writableRoots');
+      } finally { await adapter.closeSession('check'); }
+    }
   });
 
   it('refuses an unexpected change to approval policy', async () => {

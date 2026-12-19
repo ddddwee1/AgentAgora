@@ -472,6 +472,30 @@ it('finishes the current turn, restores its active wave once and leaves unrelate
   await expect(a.rpc('daemon.upgrade', {action:'activate', id})).rejects.toThrow();
 });
 
+it('accepts context while waiting for approval without deciding the request', async () => {
+  const a=await setup(true);
+  const chief=a.org.store.getPrincipal('chief')!;
+  a.org.registerAgent(chief,{...a.org.resolveMemberModel(chief),permissionMode:'plan'});
+  const seen:string[]=[];
+  a.turns.mockImplementationOnce(async ctx=>{
+    const decision = await ctx.waitForApproval('pause','check project');
+    seen.push(...ctx.steeredInputs,String(decision));
+    ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:Date.now(),finalText:'done'});
+  });
+  const original=a.cli('auto','check','--json');
+  await vi.waitFor(()=>expect(a.org.store.listApprovals({decisionState:'pending'})).toHaveLength(1));
+  const pending=a.org.store.listApprovals()[0]!;
+  try {
+    const note=await a.cli('auto','only verify this project','--json');
+    expect(note.data).toMatchObject({agentId:'chief',status:'accepted'});
+    expect(a.org.store.listApprovals({decisionState:'pending'})).toHaveLength(1);
+  } finally {
+    await a.org.decideApproval('user:cli','manual',{approvalId:pending.approvalId,decision:'deny'});
+    await original;
+  }
+  expect(seen).toEqual(['[human_override] only verify this project','deny']);
+});
+
 it('auto-answers native tool requests in both coordination and execution without a permanent engine grant', async () => {
   const a = await setup();
   const results: unknown[] = [];
@@ -677,6 +701,43 @@ it('reports session startup errors on the conversation path without echoing priv
   expect(a.turns).not.toHaveBeenCalled();
 });
 
+it('keeps decisions in chat and restores only the last exchange on a fresh Chief session', async () => {
+  const a = await setup(true);
+  const { store } = a.org;
+  const question = '请选择构建基线';
+  const options = '方案 A 复用内置版本，方案 B 从源码编译';
+  store.appendChannelMessage({scopeId:'root',fromActor:'user:cli',toActor:'agent:chief',body:question});
+  store.appendChannelMessage({scopeId:'root',fromActor:'agent:chief',toActor:'user:cli',
+    body:'依赖已核实\n' + '背景'.repeat(3000) + '\n' + options});
+  a.propose('已选 B，尚未执行');
+  expect((await a.cli('auto','--json','选 B')).code).toBe(0);
+  const rules = a.open.mock.calls[0]![0].systemPrompt;
+  expect(rules).toContain('用户只看对话');
+  expect(rules).toContain('路径仅供成员交接');
+  const first = a.turns.mock.calls[0]![0].prompt;
+  expect(first).toContain(question);
+  expect(first).toContain(options);
+  expect(first).not.toContain('背景'.repeat(1000));
+  expect(first.endsWith('选 B')).toBe(true);
+  a.propose('将使用独立目录');
+  await a.cli('auto','--json','怎么隔离？');
+  expect(a.turns.mock.calls[1]![0].prompt).not.toContain('已选 B，尚未执行');
+  await a.restart();
+  a.propose('已说明');
+  await a.cli('auto','--json','继续讲解');
+  expect(a.open.mock.calls.at(-1)![0].resumeNativeSessionId).toBeTruthy();
+  expect(a.turns.mock.calls[2]![0].prompt).not.toContain('将使用独立目录');
+});
+
+it('never supplies another user’s exchange as fresh chat context', async () => {
+  const a = await setup(true);
+  a.org.store.appendChannelMessage({scopeId:'root',fromActor:'user:other',toActor:'agent:chief',body:'earlier question'});
+  a.org.store.appendChannelMessage({scopeId:'root',fromActor:'agent:chief',toActor:'user:other',body:'private answer'});
+  a.propose('hello');
+  await a.cli('auto','--json','你好');
+  expect(a.turns.mock.calls[0]![0].prompt).not.toMatch(/earlier question|private answer/);
+});
+
 it('uses an ordinary reply for single-turn delivery and never fabricates a passing check', async () => {
   const a = await setup(true);
   a.turns.mockImplementation(async ctx => {
@@ -691,11 +752,13 @@ it('uses an ordinary reply for single-turn delivery and never fabricates a passi
   const root = a.org.store.getSetting('root');
   expect(a.open.mock.calls[0]![0].principal.fileScope.writableRoots).toEqual([root]);
   expect(a.open.mock.calls[0]![0].systemPrompt).toContain('区分方案获认可、已实施、已验证');
+  expect(a.open.mock.calls[0]![0].systemPrompt).toContain('授权的 SSH');
   expect(commandReceipt(['auto'], out.out, 'chief')).toBe('');
   const analysis = await a.cli('auto','inspect one detail','--chief','--read-only');
   expect(analysis.code, analysis.err).toBe(0);
   expect(a.open.mock.calls.at(-1)![0].permissionMode).toBe('plan');
   expect(a.open.mock.calls.at(-1)![0].principal.fileScope.writableRoots).toEqual([]);
+  expect(a.open.mock.calls.at(-1)![0].systemPrompt).toContain('只读检查');
 });
 
 it('registers two questions as one wait, resumes once, and never wakes a recipient just to read a note', async () => {
@@ -745,6 +808,36 @@ it('registers two questions as one wait, resumes once, and never wakes a recipie
   expect(a.turns).toHaveBeenCalledTimes(4);
 });
 
+it.each([
+  ['chief','初始问题','改用绿色'],
+  ['chief','@chief 初始问题','@chief 改用绿色'],
+  ['p/pm','@p/pm 初始问题','@p/pm 改用绿色'],
+  ['p/named','@p/named 初始问题','@named 改用绿色'],
+])('steers busy %s in the original turn, with durable replay protection (%s)', async (id, start, change) => {
+  const a = await setup();
+  const corrections: string[] = [];
+  const results: unknown[] = [];
+  const send = () => a.cli('auto',change,'--command-id','same-correction','--json');
+  a.turns.mockImplementationOnce(async ctx=>{
+    const denied=await a.cli('auto','--read-only',change,'--json');
+    results.push(denied.code, (await send()).data, (await send()).data);
+    corrections.push(...ctx.steeredInputs);
+    ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:Date.now(),finalText:'绿色'});
+  });
+  const result=await a.cli('auto',start,'--json');
+  expect(result.code,result.err).toBe(0);
+  expect(results[0]).not.toBe(0);
+  expect(results[1]).toMatchObject({agentId:id,status:'accepted'});
+  expect(results[2]).toEqual(results[1]);
+  expect(corrections).toEqual(['[human_override] 改用绿色']);
+  expect((await send()).data).toEqual(results[1]);
+  expect(a.turns).toHaveBeenCalledTimes(1);
+  expect(a.org.store.listWaves()).toHaveLength(id==='chief'?0:1);
+  a.propose('新的回合');
+  expect((await a.cli('auto',start,'--json')).code).toBe(0);
+  expect(a.turns).toHaveBeenCalledTimes(2);
+});
+
 it('routes @member to a real worker, reports counters per engine and keeps an explicit read-only boundary', async () => {
   const a = await setup();
   a.turns.mockImplementation(async c => {
@@ -758,6 +851,8 @@ it('routes @member to a real worker, reports counters per engine and keeps an ex
   const request = a.open.mock.calls.at(-1)![0];
   expect(request.permissionMode).toBe('plan');
   expect(request.principal.fileScope.writableRoots).toEqual([]);
+  expect(request.systemPrompt).toContain('可联网核验');
+  expect(request.systemPrompt).not.toContain('BypassSandbox');
   expect(a.org.buildWorkspaceSnapshot().usage).toMatchObject({turns:2,
     engines:{'codex-app-server':{inputTokens:200,outputTokens:20,cachedInputTokens:144}}});
   const unknown = await a.cli('auto','@unknown run');

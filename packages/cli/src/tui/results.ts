@@ -89,7 +89,7 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   // The persistent stream already displays Chief's answer and the model change event.
   if (typeof result.answer === 'string' && result.answer) return '';
   if (result.agentId && result.from && result.to) return result.pending ? '当前轮次结束后切换型号' : '';
-  if (args[0] === 'message' && result.agentId) {
+  if ((args[0] === 'message' || (args[0] === 'auto' && result.messageId)) && result.agentId) {
     if (result.status === 'unknown') {
       return [
         result.agentId + ' · 投递状态未知（待核对）',
@@ -102,7 +102,7 @@ export function commandReceipt(args: string[], output: string, focused?: string)
         : result.status === 'queued'
           ? '已排队'
           : result.status === 'accepted' || result.status === 'delivered' || result.status === 'confirmed'
-            ? '已送达'
+            ? '补充指令已送达'
             : '状态 ' + String(result.status ?? '未知');
     return result.agentId + ' · ' + when;
   }
