@@ -198,7 +198,6 @@ describe('M2 R2 CLI boolean switches, worktree operations/reconcile & inbox reco
       projectId: 'p',
       title: 'CLI worktree reconcile',
       assignee: 'p/pm',
-      acceptor: 'chief',
       acceptanceCriteria: 'ok',
     });
     const { worktree: wt } = ws.worktreeManager.createWorktree(pm, 'cli-wt-1', {

@@ -342,9 +342,8 @@ export class WaveDriver {
       } else prompt += '。用 agora_board(action=read,itemId) 读原文。回写时核对 revision。';
       if (helper.itemRevision !== revision) prompt += '派单后材料已变化，请核对最新修订再答复。';
     }
-    if (this.context.host.store.getSetting('chiefTask:' + task.taskId)) {
-      prompt += ' | 项目 ' + task.projectId + '。仅明确要求执行才修改。改稿用 agora_board(write,itemId,revision,text)。需要复核时 review 传 itemId 和核查范围。';
-    }
+    if (this.context.host.store.getSetting('chiefTask:' + task.taskId))
+      prompt += ' | 项目 ' + task.projectId + '。仅明确要求执行才修改。';
     const readOnly = this.context.host.isReadOnlyTask(task);
     if (taskChecks(this.context.host.store,task,readOnly).length) {
       prompt += readOnly ? ' | 只读评审。可用 agora_check 在临时副本验证干净提交，失败时报告原因。' :
@@ -358,16 +357,17 @@ export class WaveDriver {
     if (consultation) prompt += ' | 开头简述结论、关键证据位置和未核实项。材料仅供审阅。' +
       (consultation.item ? '\n' + JSON.stringify(consultation.item) : '');
     const focusPaths = this.context.host.config.projects[task.projectId]?.focusPaths;
-    if (!this.context.host.isReadOnlyTask(task) && focusPaths?.length) {
+    if (!readOnly && !this.context.host.store.getSetting('narrowScope:' + task.taskId) && focusPaths?.length) {
       prompt += ' | focusPaths=' + JSON.stringify(focusPaths) +
         ' 这是主要职责，允许在本仓库内修改必要的关联包、测试和配置。交付时列出跨模块变动、相关负责人和验证结果。';
     }
     prompt += this.context.host.parallel.instructions(task);
-    if (this.context.host.store.getPrincipal(task.assignee)?.role === 'pm') {
+    const role = !consultation && this.context.host.store.getPrincipal(task.assignee)?.role;
+    if (role === 'pm' || (role === 'chief' && !this.context.host.store.getProject(task.projectId)?.pmAgentId)) {
       const workers = this.context.host.store.listPrincipals()
         .filter(p => p.role === 'worker' && p.active && p.projectId === task.projectId && (!p.ownerWaveId || p.ownerWaveId === task.waveId))
         .map(p => p.agentId);
-      prompt += ' | currentWorkers=' + JSON.stringify(workers);
+      if (workers.length) prompt += ' | currentWorkers=' + JSON.stringify(workers);
     }
     if (mode === 'resume') {
       const results = acceptedDependencyResults(this.context.host.store, task, ctx.resumedGroups, undefined, ctx.freshSession);
@@ -384,7 +384,7 @@ export class WaveDriver {
           if (content && (space-=JSON.stringify(content).length)>=0) return {itemId,revision,content};
           return {itemId,revision};
         })) + '。直接用这里的 revision 改稿，结果中的 author 可直接复邀。';
-        prompt += ' | 汇总时直接在对话中说明建议、影响、分歧和未核实项。只列现在需要用户决定的问题。';
+        prompt += ' | 说明分歧，只列现在需要用户决定的问题。';
       }
       if (results.some(r => 'evidenceRef' in r)) {
         prompt += ' | 长报告按需用 agora_context({evidenceRef}) 读取。';

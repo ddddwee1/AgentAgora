@@ -16,7 +16,7 @@ function seed(size) {
     for (let i = store.listTasks().length; i < size; i++) {
       const waveId = 'w' + Math.floor(i / 25), taskId = 't' + i;
       if (i % 25 === 0) store.createWave({waveId, goal: 'measure'});
-      store.createTask({taskId, waveId, projectId: 'p', title: 'task', assignee: 'p/w', acceptor: 'p/pm', acceptanceCriteria: 'ok'});
+      store.createTask({taskId, waveId, projectId: 'p', title: 'task', assignee: 'p/w', acceptanceCriteria: 'ok'});
       if (i % 5 === 0) store.createWorktreeOperationIntent({
         intentId: 'i' + i, operationType: 'prepare', worktreeId: 'tree' + i, taskId, projectId: 'p',
         targetDir: dir, writeGeneration: 1, holderAgentId: 'p/w', phase: 'completed',

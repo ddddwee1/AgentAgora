@@ -52,7 +52,7 @@ describe('workspace RPC boundary', () => {
   it('retains task command receipts and detects a changed payload', async () => {
     const { waveId } = ws.store.createWave({ goal: 'test' });
     const { taskId } = ws.store.createTask({
-      projectId: 'p', waveId, title: 'job', assignee: 'p/a', acceptor: 'p/pm', acceptanceCriteria: 'ok',
+      projectId: 'p', waveId, title: 'job', assignee: 'p/a', acceptanceCriteria: 'ok',
     });
     expect(await request('task.pause', { taskId })).toEqual({ paused: true, replayed: false });
     expect(await request('task.pause', { taskId })).toEqual({ paused: true, replayed: true });

@@ -102,7 +102,6 @@ describe('Phase 4: Multi-Writer Worktrees & Collaboration Presets', () => {
         projectId: 'p1',
         title: 'Run in root then worktree',
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         targetDir: repoDir,
       });
@@ -163,7 +162,6 @@ describe('Phase 4: Multi-Writer Worktrees & Collaboration Presets', () => {
         projectId: 'p1',
         title: 'Worktree branch guard',
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         targetDir: repoDir,
       });

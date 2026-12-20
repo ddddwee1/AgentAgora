@@ -17,6 +17,7 @@ import { EntityNotFoundError } from './errors.js';
 export { validName } from './org/team.js';
 import { validateFocus } from './org/repositories.js';
 import { allowedChecks } from './runtime/checks.js';
+import { canLeadProject } from './runtime/write-scope.js';
 import { sessionStartFailure } from './runtime/dispatch.js';
 import { turnFailure } from './runtime/turn-stream.js';
 import { workspaceModels } from './org/models.js';
@@ -48,7 +49,7 @@ export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: str
         },
       };
       const entries = Object.entries(effective.projects);
-      if (!entries.length) entries.push(['main', { name: 'Main', rootDir: root }]);
+      if (!entries.length) entries.push(['main', { name: 'Main', rootDir: root, pm: null }]);
       store.transaction(() => {
         store.setSetting('root', root);
         store.setSetting('configFile', join(realpathSync(dirname(file)), basename(file)));
@@ -243,25 +244,23 @@ export class UserWorkspace {
         const project = projectId && store.getProject(projectId);
         if (!project || project.status !== 'active') invalid('PROJECT_INACTIVE', '请选择活跃项目');
         const id = project.projectId;
-        const inline = input.chief;
-        let assignee = chief.agentId;
-        if (inline) {
-          if (input.worker || input.requestedWorkerIds || !chief.fileScope.projectRoots.includes(project.rootDir))
-            invalid('CHIEF_SCOPE', 'Chief 只能直接执行当前工作区根目录的任务');
-        } else {
-          const manager = org.policyGate.projectCoordinator(id);
-          if (input.requestedWorkerIds) org.ensureRequestedWorkers(wave.waveId, manager, input.requestedWorkerIds, {}, id);
-          assignee = manager.agentId;
-          if (input.worker || manager.role === 'chief') {
-            const selected = input.worker && (input.worker.includes('/') ? input.worker : id + '/' + input.worker);
-            const available = store.listPrincipals().filter(p => p.active && p.projectId === id &&
-              p.role === 'worker' && (!p.ownerWaveId || p.ownerWaveId === wave.waveId) && (!selected || p.agentId === selected));
-            if (available.length !== 1) invalid('WORKER_REQUIRED', '请通过 --worker 指定一位本项目的活跃成员');
-            assignee = available[0]!.agentId;
-          }
+        if (input.chief && (input.worker || input.requestedWorkerIds))
+          invalid('CHIEF_SCOPE', '请指定 Chief 或项目成员');
+        const manager = input.chief ? chief : org.policyGate.projectCoordinator(id);
+        if (input.requestedWorkerIds) org.ensureRequestedWorkers(wave.waveId, manager, input.requestedWorkerIds, {}, id);
+        let assignee = manager.agentId;
+        if (input.worker || (!input.chief && manager.role === 'chief')) {
+          const selected = input.worker && (input.worker.includes('/') ? input.worker : id + '/' + input.worker);
+          const candidates = store.listPrincipals().filter(p => p.active && p.projectId === id && p.role === 'worker' &&
+            (!p.ownerWaveId || p.ownerWaveId === wave.waveId) && (!selected || p.agentId === selected));
+          if (candidates.length === 1) assignee = candidates[0]!.agentId;
+          else if (selected || input.worktree) invalid('WORKER_REQUIRED', '请指定一位本项目的活跃成员');
         }
+        const inline = assignee === chief.agentId;
+        if (inline && !canLeadProject(chief,project))
+          invalid('CHIEF_SCOPE', '请为工作区外或另有负责人的项目指定项目成员');
         const task = store.createTask({ waveId:wave.waveId, projectId:id, title:text, acceptanceCriteria:text,
-          assignee, acceptor: inline ? project.pmAgentId ?? chief.agentId : chief.agentId,
+          assignee,
           targetDir:inline ? project.rootDir : null, readOnly });
         if (inline) store.setSetting('chiefTask:' + task.taskId, true);
         if (input.worktree) org.parallel.isolate(task);
@@ -284,15 +283,17 @@ export class UserWorkspace {
     const { store } = org;
     const summary = await org.runWave(waveId);
     const tasks = store.listTasks({ waveId });
+    const facts = store.deliveryFacts(tasks, waveId);
     const deliveries = tasks.map(t => {
-      const a = store.listArtifacts(t.taskId).at(-1);
+      const {artifactId, deliveryState: verdict, ...delivery} = facts.get(t.taskId)!;
+      const a = artifactId ? store.getArtifact(artifactId) : undefined;
       const { helper } = t;
       // Hide the first round only when Chief also delivered its synthesis.
       const parentTaskId = helper && !helper.background ? helper.parent : undefined;
       return { ...fields(t, 'taskId', 'title', 'assignee', 'status'),
         ...(parentTaskId ? { parentTaskId } : {}),
         ...(!t.required ? { optional: true } : {}),
-        version: a?.versionRef, evidence: a?.evidence, verdict: a?.verdict, review: a?.verdictNote,
+        version: a?.versionRef, evidence: a?.evidence, verdict, ...delivery, review: a?.verdictNote,
         turnError: t.status === 'failed' ? store.getSetting<string>('turnError:' + t.taskId) : undefined,
         startupError: t.status === 'failed' ? store.getSetting<string>('startupError:' + t.taskId) : undefined,
         worktreeIssue: org.parallel.state(t.taskId)?.issue,

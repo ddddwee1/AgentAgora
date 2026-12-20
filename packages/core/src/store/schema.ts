@@ -42,7 +42,7 @@ export const schema = {
   }),
   tasks: table('task_id', {
     task_id: text, wave_id: text, workspace_id: text, project_id: text, project_epoch: one, title: text, required: one,
-    assignee: text, acceptor: text, acceptance_criteria: text, status: text, pre_pause_status: optionalText,
+    assignee: text, acceptance_criteria: text, status: text, pre_pause_status: optionalText,
     paused_at: optionalInt, revision: one, target_dir: optionalText, ...timestamps,
     read_only: zero, helper_json: optionalText,
   }),

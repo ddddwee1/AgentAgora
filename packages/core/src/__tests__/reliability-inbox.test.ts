@@ -15,7 +15,6 @@ describe('inbox', () => {
         projectId: 'p1',
         title: 'Inbox task',
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         targetDir: join(env.dir, 'p1'),
       });
@@ -165,7 +164,6 @@ describe('inbox', () => {
         projectId: 'p1',
         title: 'Gen2 task',
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         targetDir: join(env.dir, 'p1'),
       });
@@ -195,7 +193,6 @@ describe('inbox', () => {
         projectId: 'p1',
         title: 'PM project task',
         assignee: 'p1/pm',
-        acceptor: 'chief',
         acceptanceCriteria: 'ok',
         targetDir: join(env.dir, 'p1'),
       });
@@ -230,7 +227,6 @@ describe('inbox', () => {
         projectId: 'p1',
         title: 'Steer target',
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         targetDir: join(env.dir, 'p1'),
       });
@@ -314,7 +310,7 @@ describe('inbox', () => {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({ goal: 'p2-3 conflict db fault' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Conflict fault', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'Conflict fault', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'wt-cf', {
@@ -365,7 +361,7 @@ describe('inbox', () => {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({ goal: 'p2-3 verifying db fault' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Verifying fault', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'Verifying fault', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'wt-vf', {
@@ -418,7 +414,7 @@ describe('inbox', () => {
       const env = makeSimpleEnv();
       const wave = env.orch.store.createWave({ waveId: 'wv-p21', goal: 'gen requeue guard' });
       const task = env.orch.store.createTask({
-        taskId: 't-p21', waveId: wave.waveId, projectId: 'p1', title: 'Fail', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+        taskId: 't-p21', waveId: wave.waveId, projectId: 'p1', title: 'Fail', assignee: 'p1/w1', acceptanceCriteria: 'ok',
       });
       const sent = env.orch.sendChannelMessage({
         scopeId: 'project:p1', fromActor: 'agent:p1/pm', toAgentId: 'p1/w1', body: '[GEN2_EXPLICIT_REQUEUE]',
@@ -472,7 +468,7 @@ describe('inbox', () => {
         ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ok', timestamp: 2 });
       });
       const task2 = env.orch.store.createTask({
-        taskId: 't-p21-2', waveId: wave.waveId, projectId: 'p1', title: 'Consume gen2', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+        taskId: 't-p21-2', waveId: wave.waveId, projectId: 'p1', title: 'Consume gen2', assignee: 'p1/w1', acceptanceCriteria: 'ok',
       });
       await env.orch.dispatchTaskAttempt(task2.taskId, { prompt: 'gen2 run' });
       expect(seenPrompt).toContain('[GEN2_EXPLICIT_REQUEUE]');
@@ -486,7 +482,7 @@ describe('inbox', () => {
         const env = makeSimpleEnv();
         const wave = env.orch.store.createWave({ waveId: 'wv-r4-p21-rc', goal: 'retry-clean gen guard' });
         const task = env.orch.store.createTask({
-          taskId: 't-r4-p21-rc', waveId: wave.waveId, projectId: 'p1', title: 'Unknown outcome', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+          taskId: 't-r4-p21-rc', waveId: wave.waveId, projectId: 'p1', title: 'Unknown outcome', assignee: 'p1/w1', acceptanceCriteria: 'ok',
           targetDir: join(env.dir, 'p1'),
         });
         const sent = env.orch.sendChannelMessage({
@@ -559,7 +555,7 @@ describe('inbox', () => {
         const env = makeSimpleEnv();
         const wave = env.orch.store.createWave({ waveId: 'wv-r4-p21-boot', goal: 'boot gen guard' });
         const task = env.orch.store.createTask({
-          taskId: 't-r4-p21-boot', waveId: wave.waveId, projectId: 'p1', title: 'Boot crash', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+          taskId: 't-r4-p21-boot', waveId: wave.waveId, projectId: 'p1', title: 'Boot crash', assignee: 'p1/w1', acceptanceCriteria: 'ok',
           targetDir: join(env.dir, 'p1'),
         });
         const sent = env.orch.sendChannelMessage({
@@ -604,7 +600,7 @@ describe('inbox', () => {
           ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'boot gen2 ok', timestamp: 3 });
         });
         const t2 = r1.orch.store.createTask({
-          taskId: 't-r4-p21-boot-2', waveId: wave.waveId, projectId: 'p1', title: 'Consume boot gen2', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+          taskId: 't-r4-p21-boot-2', waveId: wave.waveId, projectId: 'p1', title: 'Consume boot gen2', assignee: 'p1/w1', acceptanceCriteria: 'ok',
         });
         await r1.orch.dispatchTaskAttempt(t2.taskId, { prompt: 'boot gen2 run' });
         expect(seenBootPrompt).toContain('[GEN_BUMP_BOOT_MSG]');
@@ -636,7 +632,7 @@ describe('inbox', () => {
         ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ok', timestamp: env.clock.now() });
       });
       const t1 = env.orch.store.createTask({
-        taskId: 't-r5-p21-gen2-auto', waveId: wave.waveId, projectId: 'p1', title: 'No auto cross-gen', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+        taskId: 't-r5-p21-gen2-auto', waveId: wave.waveId, projectId: 'p1', title: 'No auto cross-gen', assignee: 'p1/w1', acceptanceCriteria: 'ok',
       });
       await env.orch.dispatchTaskAttempt(t1.taskId, { prompt: 'gen2-turn-1' });
       expect(seenPrompts.at(-1)).not.toContain('[R5_STALE_QUEUED_REQUEUE]');
@@ -670,7 +666,7 @@ describe('inbox', () => {
       expect(migrated.delivery).toMatchObject({ status: 'queued', generation: 2 });
 
       const t2 = env.orch.store.createTask({
-        taskId: 't-r5-p21-gen2-consume', waveId: wave.waveId, projectId: 'p1', title: 'Consume migrated', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+        taskId: 't-r5-p21-gen2-consume', waveId: wave.waveId, projectId: 'p1', title: 'Consume migrated', assignee: 'p1/w1', acceptanceCriteria: 'ok',
       });
       await env.orch.dispatchTaskAttempt(t2.taskId, { prompt: 'gen2-turn-2' });
       expect(seenPrompts.at(-1)).toContain('[R5_STALE_QUEUED_REQUEUE]');

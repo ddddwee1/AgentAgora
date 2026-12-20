@@ -145,10 +145,10 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     const pmATok = auth.issue(pmA);
     const wave = ws.store.createWave({ goal: 'wt rpc checks' });
     const tA = ws.store.createTask({
-      waveId: wave.waveId, projectId: 'a', title: 'A', assignee: 'a/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+      waveId: wave.waveId, projectId: 'a', title: 'A', assignee: 'a/pm', acceptanceCriteria: 'ok',
     });
     const tB = ws.store.createTask({
-      waveId: wave.waveId, projectId: 'b', title: 'B', assignee: 'b/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+      waveId: wave.waveId, projectId: 'b', title: 'B', assignee: 'b/pm', acceptanceCriteria: 'ok',
     });
     ws.parallel.isolate(tA);
     ws.parallel.isolate(tB);
@@ -345,7 +345,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     // 5) Next turn of p1/w1 leases & confirms the directed MCP message!
     const wave = cur.ws.store.createWave({ goal: 'mcp inbox delivery' });
     const tW1 = cur.ws.store.createTask({
-      waveId: wave.waveId, projectId: 'p1', title: 'W1 work', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+      waveId: wave.waveId, projectId: 'p1', title: 'W1 work', assignee: 'p1/w1', acceptanceCriteria: 'ok',
     });
     await cur.ws.dispatchTaskAttempt(tW1.taskId, { prompt: 'do work' });
     expect(seenPrompts.at(-1)?.prompt).toContain('mcp-directed-hello');
@@ -369,7 +369,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     ).rejects.toBeInstanceOf(SimulatedCrashError);
 
     const failTask = cur.ws.store.createTask({
-      waveId: wave.waveId, projectId: 'p1', title: 'Failed turn', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+      waveId: wave.waveId, projectId: 'p1', title: 'Failed turn', assignee: 'p1/w1', acceptanceCriteria: 'ok',
     });
     const failMsg = router.callTool(p1PmTok, 'agora_collaborate', {action:'message',
       scopeId: 'project:p1',
@@ -517,7 +517,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     // 1) R1-P1-1: Daemon RPC schema + route MUST reject `observe + confirmedStopped: true` and never mutate `processStopped`
     const wave = cur.ws.store.createWave({ goal: 'r3 daemon tests' });
     const tWt = cur.ws.store.createTask({
-      waveId: wave.waveId, projectId: 'p1', title: 'Detached merge', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+      waveId: wave.waveId, projectId: 'p1', title: 'Detached merge', assignee: 'p1/w1', acceptanceCriteria: 'ok',
     });
     const p1Pm = cur.ws.store.getPrincipal('p1/pm')!;
     // Detach root HEAD for R1-P1-3 detached branch drift test as well!
@@ -615,7 +615,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
       text: 'gen-upgrade-msg',
     }) as { message: { messageId: string } };
     const tFail = cur.ws.store.createTask({
-      waveId: wave.waveId, projectId: 'p1', title: 'Gen fail', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+      waveId: wave.waveId, projectId: 'p1', title: 'Gen fail', assignee: 'p1/w1', acceptanceCriteria: 'ok',
     });
     turnHandler = async (ctx) => {
       ctx.emit({ type: 'turn.failed', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, code: 'FAIL', message: 'fail', retriable: false, timestamp: 1 });
@@ -649,7 +649,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
       ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ok', timestamp: 2 });
     };
     const tGen2 = cur.ws.store.createTask({
-      waveId: wave.waveId, projectId: 'p1', title: 'Gen 2 consume', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+      waveId: wave.waveId, projectId: 'p1', title: 'Gen 2 consume', assignee: 'p1/w1', acceptanceCriteria: 'ok',
     });
     await cur.ws.dispatchTaskAttempt(tGen2.taskId, { prompt: 'gen2 run' });
     expect(promptsByAgent.at(-1)?.prompt).toContain('gen-upgrade-msg');
@@ -740,7 +740,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
 
     const wave = ws.store.createWave({ waveId: 'wv-r7-rec', goal: 'r7 rpc reconcile validation' });
     const child = ws.store.createTask({
-      taskId: 't-r7-rpc-c', waveId: wave.waveId, projectId: 'p1', title: 'Child', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
+      taskId: 't-r7-rpc-c', waveId: wave.waveId, projectId: 'p1', title: 'Child', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'succeeded',
     });
     const cAtt = ws.store.createAttempt({ taskId: child.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: 't-rpc-c' });
     ws.store.updateAttemptStatus(cAtt.attemptId, 'succeeded');
@@ -748,7 +748,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     ws.store.markArtifactDelivered(cArt.artifactId);
 
     const parent = ws.store.createTask({
-      taskId: 't-r7-rpc-p', waveId: wave.waveId, projectId: 'p1', title: 'Parent', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+      taskId: 't-r7-rpc-p', waveId: wave.waveId, projectId: 'p1', title: 'Parent', assignee: 'p1/w1', acceptanceCriteria: 'ok',
       status: 'running', targetDir: p1Dir,
     });
 

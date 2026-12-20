@@ -136,7 +136,6 @@ test('M2-WT-PREPARE · prepare 意图持久化、崩溃未知态锁保护、禁�
     projectId: 'core',
     title: 'Core task',
     assignee: 'core/pm',
-    acceptor: 'chief',
     acceptanceCriteria: 'ok',
   });
   f.org.store.createTask({
@@ -144,7 +143,6 @@ test('M2-WT-PREPARE · prepare 意图持久化、崩溃未知态锁保护、禁�
     projectId: 'cli',
     title: 'CLI task',
     assignee: 'cli/pm',
-    acceptor: 'chief',
     acceptanceCriteria: 'ok',
   });
 
@@ -205,7 +203,6 @@ test('M2-WT-MERGE · merge 先落意图、Git 后提交前崩溃保护现场、�
     projectId: 'core',
     title: 'Core deliver',
     assignee: 'core/pm',
-    acceptor: 'chief',
     acceptanceCriteria: 'ok',
   });
   const t2 = f.org.store.createTask({
@@ -213,7 +210,6 @@ test('M2-WT-MERGE · merge 先落意图、Git 后提交前崩溃保护现场、�
     projectId: 'cli',
     title: 'CLI sibling',
     assignee: 'cli/pm',
-    acceptor: 'chief',
     acceptanceCriteria: 'ok',
   });
   for (const t of f.org.store.listTasks({waveId:wave.waveId})) f.org.parallel.isolate(t);
@@ -290,7 +286,6 @@ test('M2-RECONCILE-EVT · reconciliation.completed 在线回收与 TUI 刷新', 
     projectId: 'core',
     title: 'Uncertain turn',
     assignee: 'core/eph1',
-    acceptor: 'core/pm',
     acceptanceCriteria: 'ok',
     targetDir: f.root,
   });
@@ -398,7 +393,6 @@ test('M2-INBOX · 同事务写入、派发前失败回滚 queued、崩溃/未知
     projectId: 'core',
     title: 'Worker task',
     assignee: 'core/named',
-    acceptor: 'core/pm',
     acceptanceCriteria: 'ok',
     targetDir: f.root,
   });
@@ -471,7 +465,6 @@ test('M2-INBOX · 同事务写入、派发前失败回滚 queued、崩溃/未知
     projectId: 'core',
     title: 'Gen2 task',
     assignee: 'core/named',
-    acceptor: 'core/pm',
     acceptanceCriteria: 'ok',
     targetDir: f.root,
   });
@@ -552,7 +545,6 @@ test('M2-R3-REGRESSIONS · 合并中断后必须验证实际版本、observe只�
     projectId: 'core',
     title: 'Manual crash reacceptance',
     assignee: worker.agentId,
-    acceptor: pm.agentId,
     acceptanceCriteria: 'ok',
   });
   const { worktree: wt } = f.org.worktreeManager.createWorktree(pm, 'r3m-wt', {
@@ -642,7 +634,7 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
       goal: 'r6 dist smoke',
     });
     const up = f.org.store.createTask({
-      waveId: wave.waveId, projectId: 'core', title: 'Up', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+      waveId: wave.waveId, projectId: 'core', title: 'Up', assignee: 'core/pm', acceptanceCriteria: 'ok',
     });
     const pm = f.org.store.getPrincipal('core/pm');
     const chief = f.org.store.getPrincipal('chief');
@@ -677,7 +669,7 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
     // R8 (R2-NEW-P0 #1 & #2c) on compiled dist JS: autoTree cleanup keeps task-level obligation & abbreviated forbidden SHA blocks full 40-char commit
     const wAuto = f.org.store.createWave({ goal: 'r8d auto cleanup' });
     const tAuto = f.org.store.createTask({
-      waveId: wAuto.waveId, projectId: 'core', title: 'AutoR8', assignee: 'core/named', acceptor: 'core/pm', acceptanceCriteria: 'ok',
+      waveId: wAuto.waveId, projectId: 'core', title: 'AutoR8', assignee: 'core/named', acceptanceCriteria: 'ok',
     });
     const worker = f.org.store.getPrincipal('core/named');
     const branchRef = git(f.root, 'symbolic-ref', '--quiet', 'HEAD');
@@ -755,10 +747,10 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
 
     // R2-NEW-P0 strict check on compiled dist: explicit adopt on pending 0-artifact target MUST block dispatchTaskAttempt!
     const pendTarget = orch.store.createTask({
-      waveId: wa.waveId, projectId: 'p1', title: 'Pending', assignee: 'p1/pm', acceptor: 'chief', acceptanceCriteria: 'ok', status: 'pending',
+      waveId: wa.waveId, projectId: 'p1', title: 'Pending', assignee: 'p1/pm', acceptanceCriteria: 'ok', status: 'pending',
     });
     const waiterTask = orch.store.createTask({
-      waveId: wa.waveId, projectId: 'p1', title: 'Waiter', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'running',
+      waveId: wa.waveId, projectId: 'p1', title: 'Waiter', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'running',
     });
     const w1 = orch.store.getPrincipal('p1/w1');
     orch.waitGroupEngine.join(waiterTask,'r6d-pend-turn',[orch.store.updateTask(pendTarget.taskId,
@@ -769,7 +761,7 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
 
     // R1-P1-4 undispatched accept rejected
     const tUndisp = orch.store.createTask({
-      waveId: wa.waveId, projectId: 'p1', title: 'Undisp', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+      waveId: wa.waveId, projectId: 'p1', title: 'Undisp', assignee: 'p1/w1', acceptanceCriteria: 'ok',
     });
     const origUpdateEi = orch.store.updateExecutionIntent.bind(orch.store);
     orch.store.updateExecutionIntent = (id, patch) => {
@@ -805,7 +797,7 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
 
     // R8 (R1-P1-4 #3): recoverOnStartup MUST NOT fabricate `satisfied` for collecting WaitGroup with deps=[]
     const tBadWg = orch.store.createTask({
-      waveId: wa.waveId, projectId: 'p1', title: 'BadWg', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+      waveId: wa.waveId, projectId: 'p1', title: 'BadWg', assignee: 'p1/w1', acceptanceCriteria: 'ok',
     });
     const badWg = orch.store.createWaitGroup({
       taskId: tBadWg.taskId, taskRevision: 1, originTurnId: 'r8d-orig', originTurnEnded: false, quorum: { mode: 'all', threshold: 1 }, deadlineAt: null,

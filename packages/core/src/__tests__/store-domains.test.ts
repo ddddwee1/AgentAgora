@@ -54,7 +54,7 @@ describe('state store domain composition', () => {
     const store = new WorkspaceStateStore({ workspaceId: 'one', dbPath: ':memory:' });
     try {
       const params = {
-        taskId: 't', waveId: 'w', projectId: 'p', title: 'one', assignee: 'a', acceptor: 'b',
+        taskId: 't', waveId: 'w', projectId: 'p', title: 'one', assignee: 'a',
         acceptanceCriteria: 'c', readOnly: true, targetDir: '/p', required: false, revision: 77,
       };
       store.createTask(params);

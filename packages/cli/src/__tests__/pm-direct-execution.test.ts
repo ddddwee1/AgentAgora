@@ -68,10 +68,10 @@ describe('PM execution and explicit Worker requests', () => {
   it('delivers through the CLI with zero Workers, one locked execution and automatic delivery', async () => {
     const a = await setup();
     const { task } = a.delegate();
-    expect(task.acceptor).toBe(a.chief.agentId);
+    expect(task).not.toHaveProperty('acceptor');
     a.onTurn.mockImplementation(async ctx => {
       if (ctx.hostSessionId === 'a:p/pm') {
-        expect(ctx.prompt).toContain('currentWorkers=[]');
+        expect(ctx.prompt).not.toContain('currentWorkers=');
         expect(a.stats()).toMatchObject({ interaction: { active: 0 }, execution: { active: 1 } });
         expect(a.orch.waveTracker.getActiveBranchCount('w')).toBe(1);
         const open = a.sessions.mock.calls[0]![0];

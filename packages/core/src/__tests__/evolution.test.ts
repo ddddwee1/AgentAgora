@@ -69,7 +69,7 @@ it('rechecks live work and configuration, preserving source status on cancel', a
   const f = fixture();
   const { org } = f, { store, evolution } = org;
   const waveId = store.createWave({ goal: 'g' }).waveId;
-  const spec = { waveId, title: 'read', acceptor: 'chief', projectId: 'core', assignee: 'core/pm', acceptanceCriteria: 'ok' };
+  const spec = { waveId, title: 'read', projectId: 'core', assignee: 'core/pm', acceptanceCriteria: 'ok' };
   store.createTask(spec);
   store.updateProjectStatus('core', 'paused');
   const id = evolution.preview(split).reorgId!;
@@ -185,7 +185,7 @@ it('uses only the assigned worktree for drafts and rejects cleanup during a read
   const waveId = store.createWave({goal:'Review a draft'}).waveId;
   const worktreePath = join(root,'copy');
   const agentId = editor.agentId, projectId = 'core';
-  const {taskId} = store.createTask({waveId,title:'Review',assignee:agentId,projectId,acceptor:'core/pm',
+  const {taskId} = store.createTask({waveId,title:'Review',assignee:agentId,projectId,
     acceptanceCriteria:'review',targetDir:join(worktreePath,'lib')});
   const {worktreeId} = store.createWorktreeRecord({taskId,agentId,projectId,worktreePath,repoRoot:root,
     branchName:'draft',baseCommitSha:'a'.repeat(40)});

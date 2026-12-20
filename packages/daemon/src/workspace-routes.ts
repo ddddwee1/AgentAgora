@@ -214,9 +214,10 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       const id = String(p.taskId);
       const task = store.getTask(id);
       if (!task) throw new EntityNotFoundError('Task', id);
-      const latest = store.listArtifacts(id).at(-1);
+      const {artifactId, deliveryState: verdict, ...facts} = store.deliveryFacts(store.listTasks({waveId:task.waveId}), task.waveId).get(id)!;
+      const latest = artifactId && store.getArtifact(artifactId);
       if (!latest) throw new Error('此任务尚无交付');
-      return {report: {taskId: id, assignee: task.assignee, version: latest.versionRef, verdict: latest.verdict,
+      return {report: {taskId: id, assignee: task.assignee, version: latest.versionRef, verdict, ...facts,
         evidence: store.readEvidence(latest), review: latest.verdictNote}};
     }
     case 'task.retry': {

@@ -120,7 +120,6 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
       projectId: 'p1',
       title: 'Protected write task',
       assignee: 'p1/w1',
-      acceptor: 'p1/pm',
       acceptanceCriteria: 'ok',
       targetDir: projADir,
     });
@@ -216,7 +215,6 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
           projectId: 'p1',
           title: 'Second writer on protected dir',
           assignee: 'p1/w1',
-          acceptor: 'p1/pm',
           acceptanceCriteria: 'ok',
           targetDir: projADir,
         }).taskId,
@@ -232,7 +230,6 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
       title: 'Failed required task',
       required: true,
       assignee: 'p2/w2',
-      acceptor: 'p2/pm',
       acceptanceCriteria: 'ok',
       status: 'failed',
     });
@@ -334,7 +331,6 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
       title: 'Required',
       required: true,
       assignee: 'p1/w1',
-      acceptor: 'p1/pm',
       acceptanceCriteria: 'ok',
       status: 'succeeded',
     });
@@ -345,7 +341,6 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
       title: 'Optional',
       required: false,
       assignee: 'p2/w2',
-      acceptor: 'p2/pm',
       acceptanceCriteria: 'ok',
       status: 'running',
     });
@@ -372,7 +367,6 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
       projectId: 'p1',
       title: 'Will cancel',
       assignee: 'p1/w1',
-      acceptor: 'p1/pm',
       acceptanceCriteria: 'ok',
       status: 'ready',
     });

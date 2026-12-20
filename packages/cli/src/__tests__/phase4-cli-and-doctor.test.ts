@@ -176,7 +176,7 @@ it('exports exactly one selected revision without a daemon, project paths, metad
     store.upsertProject({projectId:'main', name:'main', rootDir:home, pmAgentId:'main/pm',status:'active'});
     store.createWave({waveId:'wave-1',goal:'review'});
     const {taskId} = store.createTask({waveId:'wave-1',projectId:'main',title:'draft',assignee:'chief',
-      acceptor:'main/pm',acceptanceCriteria:'return a text draft'});
+      acceptanceCriteria:'return a text draft'});
     const write = (scopeId:string,text:string) => store.upsertBoardItem({scopeId, itemId:'notes',
       content:{text,internal:home},updatedBy:'agent:chief'});
     const board = 'wave:wave-1:' + home;

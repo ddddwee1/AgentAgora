@@ -19,7 +19,7 @@ it.skipIf(process.env.AGORA_RUN_LIVE_PROBES !== '1')('AGY self-assigns an edit a
     await run('git', ['init', '-q', '-b', 'main', cwd]);
     writeFileSync(join(cwd, 'agora.config.yaml'), JSON.stringify({
       chief: { adapter: 'agy-acp', model: process.env.AGORA_LIVE_AGY_MODEL },
-      projects: { main: { rootDir: '.', workers: { reviewer: {
+      projects: { main: { rootDir: '.', pm: null, workers: { reviewer: {
         adapter: 'codex-app-server', model: process.env.AGORA_LIVE_CODEX_MODEL,
       } } } },
     }));

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { lexer } from 'marked';
-import { createMarkdown } from '../public/markdown.js';
+import { completionNote, createMarkdown } from '../public/markdown.js';
 
 function el(tag, cls, ...children) {
   return {
@@ -75,4 +75,19 @@ test('late decision headings offer a marked excerpt and the original reply', () 
   assert.equal(find(view,'summary')[0].text,'查看完整方案');
   assert.match(find(view,'details')[0].text,/背景.*选择发布版.*补充材料/s);
   assert.equal(find(view,'button').length,0);
+});
+
+test('only long successful mobile receipts fold, with the full literal text available', () => {
+  const text = '已完成 · wave-id\n一\n二\n<script>example</script>';
+  for (const message of [text,'明'.repeat(101)]) {
+    const phone = completionNote(message, true, el);
+    assert.equal(phone.tag, 'details');
+    assert.ok(!phone.open);
+    assert.equal(phone.replySource, message);
+    assert.match(find(phone,'summary')[0].text, /任务已完成/);
+    assert.equal(find(phone,'div')[0].text, message);
+    assert.equal(find(phone,'script').length, 0);
+    assert.equal(completionNote(message, false, el).tag, 'div');
+  }
+  assert.equal(completionNote('已完成', true, el).tag, 'div');
 });

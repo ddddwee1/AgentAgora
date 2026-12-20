@@ -1,3 +1,4 @@
+import { deliveryLabel } from './results.js';
 import type { Task } from '@agora/protocol';
 import { randomUUID } from 'node:crypto';
 
@@ -49,7 +50,8 @@ export class RemoteBatch {
       const done: Task[] = [], active: Task[] = [];
       for (const t of tasks) (finished.has(t.status) ? done : active).push(t);
       // Active tasks always take precedence on the first page.
-      result = JSON.stringify(done.concat(active).slice(-visible));
+      result = JSON.stringify(done.concat(active).slice(-visible).map(t =>
+        t.deliveryState ? {...t, deliveryLabel:deliveryLabel(t)} : t));
       pages.set(visible, result);
     }
     return result;

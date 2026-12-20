@@ -67,7 +67,7 @@ function createApp(dir, { ws = 'ws', clock = new ManualClock(), runtime = {}, on
   function task(id = 't', assignee = 'w', extra = {}) {
     return store.createTask({
       taskId: id, waveId: 'wave', projectId: 'p', title: id, assignee,
-      acceptor: 'pm', acceptanceCriteria: 'reviewed', ...extra
+      acceptanceCriteria: 'reviewed', ...extra
     });
   }
   return { orch, mock, store, task, pm, w, w2, clock, wg: orch.waitGroupEngine };

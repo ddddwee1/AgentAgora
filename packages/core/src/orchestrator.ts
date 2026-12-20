@@ -503,11 +503,8 @@ export class AgoraOrchestrator {
   pristineMain(): boolean {
     const { store } = this;
     return !!store.getSetting('implicitMain') && store.getProject('main')?.status === 'active' &&
-      store.listPrincipals().filter(p => p.projectId === 'main').length === 1 &&
-      !this.isAgentBusy('main/pm') && !this.agentBindings.get('main/pm')?.userSelected &&
-      !store.listTasks({ projectId: 'main' }).length && !store.getSessionCheckpoint(this.workspaceId + ':main/pm') &&
-      !store.listChannelMessages('project:main', 1).length &&
-      !store.listInboxDeliveries({ recipientAgentId: 'main/pm' }).length;
+      !store.listPrincipals().some(p => p.projectId === 'main') &&
+      !store.listTasks({ projectId: 'main' }).length && !store.listChannelMessages('project:main', 1).length;
   }
 
   installTeam(next: ResolvedAgoraConfig, replaceDefault: boolean) {
@@ -521,10 +518,7 @@ export class AgoraOrchestrator {
     }
     this.effectiveConfig = next;
     this.store.onRollback(() => { this.effectiveConfig = previous; });
-    if (replaceDefault && this.pristineMain()) {
-      this.store.discardUnusedMain();
-      this.store.onAfterCommit(() => this.agentBindings.delete('main/pm'));
-    }
+    if (replaceDefault && this.pristineMain()) this.store.discardUnusedMain();
     if (replaceDefault || next.projects.main) this.store.setSetting('implicitMain', false);
   }
 

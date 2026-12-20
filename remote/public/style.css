@@ -1345,6 +1345,8 @@ dialog::backdrop {
   font-weight: 600;
   color: var(--mint);
 }
+.replyDetails.completion { width: 100%; min-width: 0; margin: 0; border: 0; }
+.replyDetails.completion > summary { color: var(--muted); }
 .replyDetails > summary:focus-visible { outline: 2px solid var(--mint); }
 
 .libraryQuery {

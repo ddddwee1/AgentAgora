@@ -5,7 +5,7 @@ export function complete(ctx, finalText='done') {
 export function invite(orch, taskId, turnId, agents=['pm']) {
   const parent = orch.store.getTask(taskId);
   const children=agents.map(assignee=>orch.store.createTask({
-    waveId: parent.waveId,projectId:parent.projectId,assignee,acceptor:parent.assignee,title:'reply',
+    waveId: parent.waveId,projectId:parent.projectId,assignee,title:'reply',
     acceptanceCriteria:'ok',readOnly:true,helper:{parent:taskId,action:'ask'},
   }));
   return orch.waitGroupEngine.join(parent,turnId,children);

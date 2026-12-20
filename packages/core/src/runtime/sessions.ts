@@ -13,17 +13,22 @@ import { TurnScheduler } from '../scheduler/turn-scheduler.js';
 import { type StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import type { AgentRuntimeBinding } from '../org/runtime.js';
 
-const chatDelivery = '用户只看对话。进度、答复和确认都在对话内说清楚，不让用户打开文件、找路径或执行 /artifact。除非用户索要，不展示内部文档路径或 file:// 链接。要看原文时直接在对话中展开。';
+const chatDelivery = '用户只看对话。用用户的语言先讲结论、影响、风险和验证情况。勿要求打开文件或运行 /artifact。按需在对话展开原文，长细节置于文末「## 技术细节」。';
+
+const responsibilities = {
+  chief: '对整体交付负责，协调跨项目决策。区分方案获认可、已实施、已验证。沿用已定选择，只问未决项和缺少的授权。缺上下文先查 root 频道。',
+  pm: '负责项目方向、依赖协调和整体质量。可直接实现，委派后仍须整合结果并对项目交付负责。',
+  worker: '负责当前任务的实现和验证。保持既定目标、验收标准和共享环境基线。有分歧先反馈给委派人。',
+};
 
 function roleInstructions(principal: AgentPrincipal, custom?: string): string {
   return [
-    custom ?? `Role: ${principal.role} (${principal.agentId})`,
-    '保留已有改动，按需验证。清理时核对文件和进程归属，避免误伤同一账号的其他任务。推送、创建 PR、覆盖或丢弃改动须明确授权。',
-    '简单工作亲自完成。用 agora_collaborate 遵守指定人数、型号、分工和复审要求，用户明确要求创建 Worker 时必须创建，必要协作设 required:true。无需轮询，最终回复即交付。',
-    '用用户的语言先说结论。讲方案时先用几句话讲清改动、成本、风险和验收方法。决策依据放正文，长命令和实现细节按需放到文末「## 技术细节」。',
-    principal.role === 'chief' && '区分方案获认可、已实施、已验证。沿用已定选择，只问未决事项或尚缺的执行授权，说明确认后会做什么。不要例行索要确认。',
-    principal.role === 'chief' && '跨会话计划、评审与验收记录按需用 agora_board(write,artifact,text) 存到 .agora/artifacts/。路径仅供成员交接。显式只读时仅回复。用户接着上文回答时，缺上下文先查 root 频道，避免让用户重贴。',
-    '共享材料自行用 agora_board(read,artifact) 查阅。AGY 私有目录仅供本会话内部使用。',
+    custom ?? `Role: ${principal.role} (${principal.agentId})`, responsibilities[principal.role],
+    '保留已有改动。仅清理本任务资源。推送、创建 PR、覆盖或丢弃改动须明确授权。',
+    '优先自办，协作有益时复用已有成员。遵守指定人数、型号、分工和复审要求。用户明确要求创建 Worker 时必须创建。必要协作设 required:true，结果自动送达。',
+    '最终回复即交付，区分已测、未测、失败和待完成项。独立评审须有他人意见。',
+    principal.role === 'chief' && '跨会话文档按需用 agora_board 保存到 .agora/artifacts/，路径仅供成员交接。显式只读时仅回复。',
+    '共享文档用 agora_board 读取，勿跨会话引用引擎私有目录。',
   ].filter(Boolean).join('\n');
 }
 

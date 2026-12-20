@@ -41,12 +41,6 @@ export class PolicyGate {
     return pm;
   }
 
-  validatePmTask(pm: AgentPrincipal, task: { projectId:string; targetDir?:string|null }) {
-    if (pm.role !== 'pm' || pm.projectId !== task.projectId) deny('A PM can only execute tasks in their own project');
-    if (task.targetDir && !pm.fileScope.writableRoots.includes(task.targetDir))
-      deny('PM task targetDir must be a registered writable root of this project');
-  }
-
   // A physical checkout may have several logical projects. Directed requests
   // between them do not grant access to one another's channel history.
   sharesCheckout(from?: string | null, to?: string | null) {

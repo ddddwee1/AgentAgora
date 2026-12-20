@@ -191,7 +191,7 @@ export function planPreview(message: string): string | undefined {
 export function transcriptRows(message: string, width: number): TranscriptRow[] {
   const event = message.match(/^── turn\.(\w+)/)?.[1];
   if (event && events[event]) return [events[event]];
-  if (message.startsWith('[NOTE] ')) return wrap([{ text: message.slice(7) }], width);
+  if (message.startsWith('[NOTE] ') || message.startsWith('[DONE] ')) return wrap([{ text: message.slice(7) }], width);
   const own = message.startsWith('› ');
   const history = message.match(/^\[HIST #\d+\] /)?.[0];
   const text = message.replace(/^(?:\[FINAL[^\]]*\] |\[HIST #\d+\] |› (?:\[human_override\] )?)/, '');

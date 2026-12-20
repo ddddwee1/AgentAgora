@@ -65,29 +65,8 @@ export class TopologyManager {
         pmAgentId,
         status: 'active',
       });
-      if (pmAgentId === null) {
-        this.store.appendEvent('org.project_created', {
-          ...fields(project, 'projectId', 'name', 'rootDir', 'pmAgentId'), createdBy: verified.agentId,
-        });
-        if (!commandId.startsWith('setup:')) this.hooks.projectChanged?.(project.projectId);
-        return { project, pmPrincipal: null };
-      }
-      const pmPrincipal: AgentPrincipal = {
-        workspaceId: this.store.workspaceId,
-        agentId: pmAgentId,
-        role: 'pm',
-        projectId: input.projectId,
-        generation: 1,
-        allowedScopes: ['council', `project:${input.projectId}`],
-        fileScope: {
-          projectRoots: [normalizedRoot],
-          sharedReadOnlyDeps: [],
-          runtimeReadOnlyDirs: [],
-          writableRoots: [normalizedRoot],
-        },
-      };
-      this.register(pmPrincipal, input);
-      const resolvedPm = this.store.listAgentRuntimeBindings().find((row) => row.agentId === pmPrincipal.agentId)?.binding;
+      const pmPrincipal = pmAgentId ? this.registerPm(project, input) : null;
+      const resolvedPm = pmPrincipal && this.store.listAgentRuntimeBindings().find(row => row.agentId === pmAgentId)?.binding;
       const explicitPmModel =
         (input.engineKind || input.model || input.effort) && resolvedPm && resolvedPm.engineKind !== 'scripted-mock'
           ? AgentTemplateConfigSchema.parse({
@@ -98,7 +77,7 @@ export class TopologyManager {
           : undefined;
       this.store.appendEvent('org.project_created', {
         ...fields(project, 'projectId', 'name', 'rootDir', 'pmAgentId'),
-        pmPrincipal: { ...pmPrincipal, active: true },
+        ...(pmPrincipal && {pmPrincipal: { ...pmPrincipal, active: true }}),
         createdBy: verified.agentId,
       });
       if (!commandId.startsWith('setup:')) {
@@ -107,6 +86,18 @@ export class TopologyManager {
       return { project, pmPrincipal };
     });
     return { replayed, ...result };
+  }
+
+  registerPm(project: ProjectRecord, input: MemberSettings = {}) {
+    const { projectId, pmAgentId, rootDir } = project;
+    if (!pmAgentId || this.store.getPrincipal(pmAgentId)) conflict('AGENT_ID_CONFLICT', 'PM ID already in use');
+    const pm: AgentPrincipal = {
+      workspaceId: this.store.workspaceId, agentId: pmAgentId, role: 'pm', projectId,
+      generation: 1, projectEpoch: project.epoch ?? 1, allowedScopes: ['council', 'project:' + projectId],
+      fileScope: {projectRoots:[rootDir], writableRoots:[rootDir], sharedReadOnlyDeps:[], runtimeReadOnlyDirs:[]},
+    };
+    this.register(pm, input);
+    return pm;
   }
 
   setProjectStatus(

@@ -60,7 +60,7 @@ function fixture(t) {
           store.createWave({ waveId: 'wave', goal: 'review' });
           store.createTask({
             taskId: 't', waveId: 'wave', title: 'test', assignee: 'w', projectId: 'p',
-            acceptor: 'pm', acceptanceCriteria: 'valid result', targetDir: shared,
+            acceptanceCriteria: 'valid result', targetDir: shared,
           });
         }
         server.registerWorkspace(orch);

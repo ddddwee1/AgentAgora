@@ -5,7 +5,7 @@ import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { selectMembers, requireModel, startAssignment } from '../org/staffing.js';
 import { validName } from '../org/team.js';
-import { narrowScope } from './write-scope.js';
+import { delegatedScope } from './write-scope.js';
 import { findTargetTaskInvalidation } from '../waitgroup/waitgroup-engine.js';
 import { reviewMaterial, sharedBoard } from './review-material.js';
 
@@ -148,6 +148,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         throw new RevisionConflictError('board:' + itemId,Number(args.revision),itemRevision!);
       if (args.required !== undefined && typeof args.required !== 'boolean') invalid('INVALID_REQUIRED', 'required 应为布尔值');
       if (args.worktree !== undefined && typeof args.worktree !== 'boolean') invalid('INVALID_WORKTREE','worktree 应为布尔值');
+      if (args.scopeDir !== undefined && (readOnly || !write)) deny('scopeDir 仅用于可写委派');
       if (args.worktree && (readOnly || !write || args.scopeDir)) deny('独立副本仅用于整个仓库的可写任务');
       const ancestry = new Set<string>();
       for (let t: StoredTask | null = parent; t;) {
@@ -159,24 +160,13 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         const projectId = m.projectId!;
         if (ancestry.has(m.agentId)) deny('请直接给上游成员留言，避免循环委派');
         const writable = write && !readOnly;
-        let targetDir = null;
-        if (writable) {
-          if (store.getSetting('autoTree:' + taskId)) deny('不能从隔离副本转派写入');
-          const scope = args.scopeDir ?? parent.targetDir;
-          if (scope != null) {
-            if (typeof scope !== 'string') invalid('INVALID_SCOPE', '需要项目内目录');
-            targetDir = narrowScope(m.fileScope.writableRoots, scope);
-            if (parent.targetDir) narrowScope([parent.targetDir], targetDir);
-          }
-          if (actor.role === 'worker' && !targetDir && m.fileScope.writableRoots.some(root => !actor.fileScope.writableRoots.includes(root)))
-            deny('Cannot delegate work beyond your write scope');
-          if (actor.role === 'worker' && targetDir) narrowScope(actor.fileScope.writableRoots, targetDir);
-        }
+        const targetDir = writable ? delegatedScope(store, actor, parent, m, args.scopeDir) : null;
+        if (args.worktree && targetDir) deny('受限范围不可转派为整个仓库的独立副本');
         const goal = selected[index]!.text ?? text;
         const task = store.createTask({ waveId, projectId, title: goal, acceptanceCriteria: goal, targetDir,
           required: typeof args.required === 'boolean' ? args.required : write,
-          helper: { parent: taskId, action, itemId, itemRevision, background: args.wait === false },
-          assignee: m.agentId, acceptor: actor.agentId, readOnly: !writable });
+          helper: { parent: taskId, parentRevision: parent.revision, action, itemId, itemRevision, background: args.wait === false },
+          assignee: m.agentId, readOnly: !writable });
         if (!args.worktree && targetDir && (args.scopeDir || targetDir !== store.getProject(projectId)?.rootDir))
           store.setSetting('narrowScope:' + task.taskId, targetDir);
         return task;
@@ -192,20 +182,19 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
  * read-only task and dependency path used by in-task collaboration. */
 export function queueReviewSummary(org: Pick<AgoraOrchestrator,'store'|'waitGroupEngine'>, agentId: string, waveId: string, turnId: string) {
   const { store, waitGroupEngine } = org;
-  const tasks = store.listTasks({waveId}).filter(t => t.acceptor === agentId &&
+  const tasks = store.listTasks({waveId}).filter(t => !t.helper?.parent &&
     store.getSetting<{summarize?: boolean}>('consult:' + t.taskId)?.summarize);
   const first = tasks[0];
   if (!first) return;
-  const project = required(store.getProject(first.projectId), 'Project', first.projectId);
   const reviewers = tasks.map(t => t.assignee);
   const itemIds = new Set<string>();
   const parent = store.createTask({
     waveId, projectId:first.projectId, title:store.getWave(waveId)!.goal, assignee:agentId,
-    acceptor:project.pmAgentId ?? agentId, readOnly:true, status:'waiting_dependency',
+    readOnly:true, status:'waiting_dependency',
     acceptanceCriteria:'已有首轮独立意见，审阅人 ' + JSON.stringify(reviewers) + '。汇总有效意见，标明失败和未核实项。没有有效意见时明确说明评审未完成。',
   });
   store.setSetting('chiefTask:' + parent.taskId, true);
-  const children = tasks.map(t => store.updateTask(t.taskId, {helper:{parent:parent.taskId,action:'review'}}));
+  const children = tasks.map(t => store.updateTask(t.taskId, {helper:{parent:parent.taskId,parentRevision:parent.revision,action:'review'}}));
   for (const t of children) {
     const item = store.getSetting<{item?:{itemId:string;content:Record<string,unknown>}}>('consult:' + t.taskId)?.item;
     if (!item || itemIds.has(item.itemId)) continue;

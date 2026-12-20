@@ -14,7 +14,7 @@ describe('merge acceptance', () => {
           goal: 'r6 failure after rejected merge',
         });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Rejected merge then exhausted', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'Rejected merge then exhausted', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
 
@@ -44,7 +44,7 @@ describe('merge acceptance', () => {
           goal: 'r6 duration exhausted autoTree verify',
         });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'AutoTree verify exhausted', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'AutoTree verify exhausted', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'auto:' + task.taskId, {
@@ -68,7 +68,7 @@ describe('merge acceptance', () => {
       const env = makeGitWorkspace();
       const wave = env.org.store.createWave({ goal: 'r8 autoTree cleanup keeps obligation' });
       const task = env.org.store.createTask({
-        waveId: wave.waveId, projectId: 'core', title: 'AutoTree merge verify', assignee: 'core/named', acceptor: 'core/pm', acceptanceCriteria: 'ok',
+        waveId: wave.waveId, projectId: 'core', title: 'AutoTree merge verify', assignee: 'core/named', acceptanceCriteria: 'ok',
       });
       const pm = env.org.store.getPrincipal('core/pm')!;
       const worker = env.org.store.getPrincipal('core/named')!;

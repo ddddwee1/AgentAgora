@@ -9,7 +9,6 @@ import type { Clock } from '../clock.js';
 import { DirectoryLockError, PolicyForbiddenError, StaleGenerationError } from '../errors.js';
 import { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 import { MemberModels, modelFailure } from '../org/models.js';
-import { PolicyGate } from '../policy/policy-gate.js';
 import { ReconciliationManager, setExecutionIntentMetadata } from '../reconcile/reconciliation-manager.js';
 import { TurnScheduler } from '../scheduler/turn-scheduler.js';
 import { WaveTracker } from '../scheduler/wave-tracker.js';
@@ -37,7 +36,6 @@ interface DispatchHost {
   readonly clock: Clock;
   readonly scheduler: TurnScheduler;
   readonly approvalHub: ApprovalHub;
-  readonly policyGate: Pick<PolicyGate, 'validatePmTask'>;
   readonly models: Pick<MemberModels, 'requireReady' | 'block'>;
   readonly parallel: Pick<ParallelWorktrees, 'assertBound' | 'state' | 'deliver' | 'evidence' | 'ownership'>;
   readonly worktreeManager: Pick<WorktreeManager, 'findUnsettledOperation'>;
@@ -248,9 +246,8 @@ export class TurnDispatcher {
     const principal = store.getPrincipal(taskBefore.assignee);
     if (!principal || !principal.active) deny(`Assignee "${taskBefore.assignee}" is not an active principal`);
     this.host.models.requireReady(principal.agentId, wave.waveId);
-    if (principal.role === 'pm') {
-      this.host.policyGate.validatePmTask(principal, taskBefore);
-    }
+    if (principal.role !== 'chief' && principal.projectId !== taskBefore.projectId)
+      deny('执行人不属于当前项目');
     const { binding, provider } = this.binding(principal.agentId);
 
     const hostSessionId = `${this.host.workspaceId}:${principal.agentId}`;

@@ -11,7 +11,7 @@ describe('resume recovery', () => {
         const env = makeSimpleEnv();
         const wave = env.orch.store.createWave({ waveId: 'wv-r4-p14-open', goal: 'openSession retry' });
         const child = env.orch.store.createTask({
-          taskId: 't-r4-p14-child', waveId: wave.waveId, projectId: 'p1', title: 'Child', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
+          taskId: 't-r4-p14-child', waveId: wave.waveId, projectId: 'p1', title: 'Child', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'succeeded',
         });
         const childAtt = env.orch.store.createAttempt({ taskId: child.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: 't-child-1' });
         env.orch.store.updateAttemptStatus(childAtt.attemptId, 'succeeded');
@@ -21,7 +21,7 @@ describe('resume recovery', () => {
         env.orch.store.markArtifactDelivered(childArt.artifactId);
 
         const parent = env.orch.store.createTask({
-          taskId: 't-r4-p14-parent', waveId: wave.waveId, projectId: 'p1', title: 'Parent', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'running',
+          taskId: 't-r4-p14-parent', waveId: wave.waveId, projectId: 'p1', title: 'Parent', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'running',
         });
         env.orch.waitGroupEngine.join(parent,'turn-p14-orig',[env.orch.store.updateTask(child.taskId,{helper:{parent:parent.taskId,action:'ask'}})]);
         env.orch.waitGroupEngine.markOriginTurnEnded('turn-p14-orig');
@@ -53,7 +53,7 @@ describe('resume recovery', () => {
 
         // Permanent pre-dispatch failure (IsolationRequirementError) -> task=failed AND resumeIntent cancelled (never orphaned queued!)
         const parentPerm = env.orch.store.createTask({
-          taskId: 't-r4-p14-perm', waveId: wave.waveId, projectId: 'p1', title: 'Perm fail', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'running',
+          taskId: 't-r4-p14-perm', waveId: wave.waveId, projectId: 'p1', title: 'Perm fail', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'running',
         });
         env.orch.waitGroupEngine.join(parentPerm,'turn-p14-perm',[env.orch.store.updateTask(child.taskId,{helper:{parent:parentPerm.taskId,action:'ask'}})]);
         env.orch.waitGroupEngine.markOriginTurnEnded('turn-p14-perm');
@@ -75,10 +75,10 @@ describe('resume recovery', () => {
         const env = makeSimpleEnv();
         const wave = env.orch.store.createWave({ waveId: 'wv-r4-p14-end', goal: 'onWorkerBranchEnded fault' });
         const t1 = env.orch.store.createTask({
-          taskId: 't-r4-p14-end-1', waveId: wave.waveId, projectId: 'p1', title: 'Prompt throw + end throw', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+          taskId: 't-r4-p14-end-1', waveId: wave.waveId, projectId: 'p1', title: 'Prompt throw + end throw', assignee: 'p1/w1', acceptanceCriteria: 'ok',
         });
         const t2 = env.orch.store.createTask({
-          taskId: 't-r4-p14-end-2', waveId: wave.waveId, projectId: 'p1', title: 'Completed + end throw', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+          taskId: 't-r4-p14-end-2', waveId: wave.waveId, projectId: 'p1', title: 'Completed + end throw', assignee: 'p1/w1', acceptanceCriteria: 'ok',
         });
 
         const origUpdateWave = env.orch.store.updateWave.bind(env.orch.store);
@@ -128,10 +128,10 @@ describe('resume recovery', () => {
           goal: 'nested budget rollback',
         });
         const t1 = env.orch.store.createTask({
-          taskId: 't-r6-nb-1', waveId: wave.waveId, projectId: 'p1', title: 'Turn 1', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+          taskId: 't-r6-nb-1', waveId: wave.waveId, projectId: 'p1', title: 'Turn 1', assignee: 'p1/w1', acceptanceCriteria: 'ok',
         });
         const t2 = env.orch.store.createTask({
-          taskId: 't-r6-nb-2', waveId: wave.waveId, projectId: 'p1', title: 'Turn 2', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+          taskId: 't-r6-nb-2', waveId: wave.waveId, projectId: 'p1', title: 'Turn 2', assignee: 'p1/w1', acceptanceCriteria: 'ok',
         });
 
         env.setTurnHandler(async (ctx) => {
@@ -223,7 +223,7 @@ describe('resume recovery', () => {
         const env = makeSimpleEnv();
         const wave = env.orch.store.createWave({ waveId: `wv-r6-undisp-${suffix}`, goal: 'undispatched 3-branch' });
         const child = env.orch.store.createTask({
-          taskId: `t-r6-child-${suffix}`, waveId: wave.waveId, projectId: 'p1', title: 'Child', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
+          taskId: `t-r6-child-${suffix}`, waveId: wave.waveId, projectId: 'p1', title: 'Child', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'succeeded',
         });
         const childAtt = env.orch.store.createAttempt({ taskId: child.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: `t-c-${suffix}` });
         env.orch.store.updateAttemptStatus(childAtt.attemptId, 'succeeded');
@@ -233,7 +233,7 @@ describe('resume recovery', () => {
         env.orch.store.markArtifactDelivered(childArt.artifactId);
 
         const task = env.orch.store.createTask({
-          taskId: `t-r6-parent-${suffix}`, waveId: wave.waveId, projectId: 'p1', title: 'Parent', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'running',
+          taskId: `t-r6-parent-${suffix}`, waveId: wave.waveId, projectId: 'p1', title: 'Parent', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'running',
           targetDir: join(env.dir, 'p1'),
         });
         env.orch.waitGroupEngine.join(task,`turn-orig-${suffix}`,[env.orch.store.updateTask(child.taskId,{helper:{parent:task.taskId,action:'ask'}})]);
@@ -342,7 +342,7 @@ describe('resume recovery', () => {
         const env = makeSimpleEnv();
         const wave = env.orch.store.createWave({ waveId: 'wv-r6-meta-iso', goal: 'per-intent meta isolation' });
         const c1 = env.orch.store.createTask({
-          taskId: 't-r6-mi-c1', waveId: wave.waveId, projectId: 'p1', title: 'Child 1', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
+          taskId: 't-r6-mi-c1', waveId: wave.waveId, projectId: 'p1', title: 'Child 1', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'succeeded',
         });
         const c1Att = env.orch.store.createAttempt({ taskId: c1.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: 't-mi-c1' });
         env.orch.store.updateAttemptStatus(c1Att.attemptId, 'succeeded');
@@ -350,7 +350,7 @@ describe('resume recovery', () => {
         env.orch.store.markArtifactDelivered(c1Art.artifactId);
 
         const c2 = env.orch.store.createTask({
-          taskId: 't-r6-mi-c2', waveId: wave.waveId, projectId: 'p1', title: 'Child 2', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
+          taskId: 't-r6-mi-c2', waveId: wave.waveId, projectId: 'p1', title: 'Child 2', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'succeeded',
         });
         const c2Att = env.orch.store.createAttempt({ taskId: c2.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: 't-mi-c2' });
         env.orch.store.updateAttemptStatus(c2Att.attemptId, 'succeeded');
@@ -358,7 +358,7 @@ describe('resume recovery', () => {
         env.orch.store.markArtifactDelivered(c2Art.artifactId);
 
         const parent = env.orch.store.createTask({
-          taskId: 't-r6-mi-parent', waveId: wave.waveId, projectId: 'p1', title: 'Parent multi-WG', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'running',
+          taskId: 't-r6-mi-parent', waveId: wave.waveId, projectId: 'p1', title: 'Parent multi-WG', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'running',
         });
 
         // Step A: WG1 -> ri1 is claimed and consumed normally at rev=1 (remains status='claimed' in DB; its intent meta is cleaned up on completion)
@@ -444,7 +444,7 @@ describe('resume recovery', () => {
         const env = makeSimpleEnv();
         const wave = env.orch.store.createWave({ waveId: 'wv-r6-disp-abort', goal: 'dispatched abort inbox unknown' });
         const task = env.orch.store.createTask({
-          taskId: 't-r6-disp-abort', waveId: wave.waveId, projectId: 'p1', title: 'Dispatched abort', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+          taskId: 't-r6-disp-abort', waveId: wave.waveId, projectId: 'p1', title: 'Dispatched abort', assignee: 'p1/w1', acceptanceCriteria: 'ok',
           targetDir: join(env.dir, 'p1'),
         });
         const msg = env.orch.sendChannelMessage({
@@ -479,7 +479,7 @@ describe('resume recovery', () => {
         const wave = env.orch.store.createWave({ waveId: `wv-r7-p14-${suffix}`, goal: 'r7 p14' });
         const makeChild = (idx: number) => {
           const c = env.orch.store.createTask({
-            taskId: `t-r7-c${idx}-${suffix}`, waveId: wave.waveId, projectId: 'p1', title: `Child ${idx}`, assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
+            taskId: `t-r7-c${idx}-${suffix}`, waveId: wave.waveId, projectId: 'p1', title: `Child ${idx}`, assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'succeeded',
           });
           const att = env.orch.store.createAttempt({ taskId: c.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: `t-c${idx}-${suffix}` });
           env.orch.store.updateAttemptStatus(att.attemptId, 'succeeded');
@@ -490,7 +490,7 @@ describe('resume recovery', () => {
         const c1 = makeChild(1);
         const c2 = makeChild(2);
         const parent = env.orch.store.createTask({
-          taskId: `t-r7-parent-${suffix}`, waveId: wave.waveId, projectId: 'p1', title: 'Parent', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+          taskId: `t-r7-parent-${suffix}`, waveId: wave.waveId, projectId: 'p1', title: 'Parent', assignee: 'p1/w1', acceptanceCriteria: 'ok',
           status: 'running', targetDir: join(env.dir, 'p1'),
         });
 
@@ -632,7 +632,7 @@ describe('resume recovery', () => {
       const env = makeSimpleEnv();
       const wave = env.orch.store.createWave({ waveId: 'wv-r8-reserve-race', goal: '0->1 reserve race' });
       const upDone = env.orch.store.createTask({
-        taskId: 't-r8-up-done', waveId: wave.waveId, projectId: 'p1', title: 'Accepted upstream', assignee: 'p1/pm', acceptor: 'chief', acceptanceCriteria: 'ok', status: 'succeeded',
+        taskId: 't-r8-up-done', waveId: wave.waveId, projectId: 'p1', title: 'Accepted upstream', assignee: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
       });
       const upAtt = env.orch.store.createAttempt({ taskId: upDone.taskId, taskRevision: 1, executorAgentId: 'p1/pm', turnId: 'r8-up-turn' });
       env.orch.store.updateAttemptStatus(upAtt.attemptId, 'succeeded');
@@ -640,7 +640,7 @@ describe('resume recovery', () => {
       env.orch.store.markArtifactDelivered(upArt.artifactId);
 
       const downReady = env.orch.store.createTask({
-        taskId: 't-r8-down-ready', waveId: wave.waveId, projectId: 'p1', title: 'Downstream ready', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'ready',
+        taskId: 't-r8-down-ready', waveId: wave.waveId, projectId: 'p1', title: 'Downstream ready', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'ready',
       });
       const wg = env.orch.store.createWaitGroup({
         taskId: downReady.taskId, taskRevision: 1, originTurnId: 'r8-orig', originTurnEnded: true,
@@ -692,7 +692,7 @@ describe('resume recovery', () => {
       const wave = env.orch.store.createWave({ waveId: 'wv-r8-midturn-ri2', goal: 'mid-turn ri2 arrival' });
       const makeDoneChild = (idx: number) => {
         const c = env.orch.store.createTask({
-          taskId: `t-r8-mt-c${idx}`, waveId: wave.waveId, projectId: 'p1', title: `Child ${idx}`, assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
+          taskId: `t-r8-mt-c${idx}`, waveId: wave.waveId, projectId: 'p1', title: `Child ${idx}`, assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'succeeded',
         });
         const att = env.orch.store.createAttempt({ taskId: c.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: `r8-mt-ct${idx}` });
         env.orch.store.updateAttemptStatus(att.attemptId, 'succeeded');
@@ -703,7 +703,7 @@ describe('resume recovery', () => {
       const c1 = makeDoneChild(1);
       const c2 = makeDoneChild(2);
       const parent = env.orch.store.createTask({
-        taskId: 't-r8-mt-parent', waveId: wave.waveId, projectId: 'p1', title: 'Parent midturn', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'running',
+        taskId: 't-r8-mt-parent', waveId: wave.waveId, projectId: 'p1', title: 'Parent midturn', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'running',
       });
 
       // WG1 satisfies BEFORE Turn 1 -> ri1 queued; WG2 stays collecting (`requested` dep on c2, originTurnEnded=true)!
@@ -754,11 +754,11 @@ describe('resume recovery', () => {
       const env = makeSimpleEnv();
       const wave = env.orch.store.createWave({ waveId: 'wv-r8-att-guard', goal: 'attempt ownership & status guard' });
       const taskA = env.orch.store.createTask({
-        taskId: 't-r8-att-a', waveId: wave.waveId, projectId: 'p1', title: 'Task A', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+        taskId: 't-r8-att-a', waveId: wave.waveId, projectId: 'p1', title: 'Task A', assignee: 'p1/w1', acceptanceCriteria: 'ok',
         targetDir: join(env.dir, 'p1'),
       });
       const taskB = env.orch.store.createTask({
-        taskId: 't-r8-att-b', waveId: wave.waveId, projectId: 'p1', title: 'Task B', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
+        taskId: 't-r8-att-b', waveId: wave.waveId, projectId: 'p1', title: 'Task B', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'succeeded',
       });
       const attB = env.orch.store.createAttempt({ taskId: taskB.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: 'r8-att-b-turn' });
       env.orch.store.updateAttemptStatus(attB.attemptId, 'succeeded');
@@ -834,7 +834,7 @@ describe('resume recovery', () => {
         const env = makeSimpleEnv();
         const wave = env.orch.store.createWave({ waveId: `wv-r8-rec-${suffix}`, goal: 'no fake satisfied' });
         const task = env.orch.store.createTask({
-          taskId: `t-r8-rec-${suffix}`, waveId: wave.waveId, projectId: 'p1', title: 'Corrupt WG task', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+          taskId: `t-r8-rec-${suffix}`, waveId: wave.waveId, projectId: 'p1', title: 'Corrupt WG task', assignee: 'p1/w1', acceptanceCriteria: 'ok',
           targetDir: join(env.dir, 'p1'),
         });
 

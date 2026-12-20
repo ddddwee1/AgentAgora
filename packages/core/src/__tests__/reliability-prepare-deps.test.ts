@@ -56,10 +56,10 @@ describe('prepare deps', () => {
       try {
         const wave = env.org.store.createWave({ goal: 'multi-pkg prepare' });
         const t1 = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Multi-pkg 1', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'Multi-pkg 1', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const t2 = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'cli', title: 'Multi-pkg 2', assignee: 'cli/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'cli', title: 'Multi-pkg 2', assignee: 'cli/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         // Allocate manual-free automatic worktree for t1 without running prepare yet
@@ -140,7 +140,7 @@ describe('prepare deps', () => {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({ goal: 'r4 p1-1 git status timeout' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Status timeout', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'Status timeout', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'auto:' + task.taskId, {
@@ -201,7 +201,7 @@ describe('prepare deps', () => {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({ goal: 'r4 p1-1 failed_clean throw' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Failed clean throw', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'Failed clean throw', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'auto:' + task.taskId, {
@@ -293,7 +293,7 @@ describe('prepare deps', () => {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({ goal: 'r5 executing busy' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Exec busy', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'Exec busy', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'auto:' + task.taskId, {
@@ -334,7 +334,7 @@ describe('prepare deps', () => {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({ goal: 'r5 receipt eio' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Receipt EIO', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'Receipt EIO', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'auto:' + task.taskId, {
@@ -408,7 +408,7 @@ describe('prepare deps', () => {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({ goal: 'r6 ls-files write fail' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Receipt ls-files fail', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'Receipt ls-files fail', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'auto:' + task.taskId, {
@@ -439,7 +439,7 @@ describe('prepare deps', () => {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({ goal: 'r6 ls-files verify fail' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Verify ls-files fail', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'Verify ls-files fail', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'auto:' + task.taskId, {
@@ -492,7 +492,7 @@ describe('prepare deps', () => {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({ goal: 'r6 ff A->M ls-files EIO' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'FF A->M EIO', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'FF A->M EIO', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         const shaA = git(env.root, 'rev-parse', 'HEAD');
@@ -555,10 +555,10 @@ describe('prepare deps', () => {
         git(env.root, 'commit', '-m', 'track pnpm-lock.yaml');
         const wave = env.org.store.createWave({ goal: 'r6 lockfile EACCES' });
         const tWrite = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'EACCES write', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'EACCES write', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const tVerify = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'EACCES verify', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'EACCES verify', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
 
@@ -640,7 +640,7 @@ describe('prepare deps', () => {
 
         const wave = env.org.store.createWave({ goal: 'r7 leading space lockfile' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Leading space prepare', assignee: 'core/named', acceptor: 'core/pm', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'Leading space prepare', assignee: 'core/named', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'r7-sp-wt', {
@@ -690,7 +690,7 @@ describe('prepare deps', () => {
 
         const wave = env.org.store.createWave({ goal: 'r7 package.json EACCES' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'EACCES package.json', assignee: 'core/named', acceptor: 'core/pm', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'EACCES package.json', assignee: 'core/named', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'r7-eacces-wt', {

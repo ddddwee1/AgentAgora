@@ -34,7 +34,7 @@ export abstract class TasksStore extends SqlStore {
   }
 
   createTask(params: Input<StoredTask,
-    'waveId' | 'projectId' | 'title' | 'assignee' | 'acceptor' | 'acceptanceCriteria',
+    'waveId' | 'projectId' | 'title' | 'assignee' | 'acceptanceCriteria',
     'readOnly' | 'taskId' | 'required' | 'status' | 'targetDir' | 'helper'>): StoredTask {
     const now = this.clock.now();
     if (this.one('projects', { projectId: params.projectId })?.status === 'draining')
@@ -45,7 +45,7 @@ export abstract class TasksStore extends SqlStore {
     const taskId = params.taskId ?? `task-${randomUUID().slice(0, 8)}`;
     const status = params.status ?? 'ready';
     const task = {
-      taskId, ...fields(params, 'waveId', 'projectId', 'assignee', 'acceptor'), required: params.required !== false, status,
+      taskId, ...fields(params, 'waveId', 'projectId', 'assignee'), required: params.required !== false, status,
     };
     const readOnly = !!(params.readOnly || this.getSetting<boolean>('readOnly.wave:' + params.waveId));
     this.insert('tasks', {
@@ -88,6 +88,8 @@ export abstract class TasksStore extends SqlStore {
       this.setSetting('turnError:' + taskId, undefined);
     }
     if (revision !== current.revision) {
+      this.setSetting('checkResult:' + taskId, undefined);
+      this.setSetting('files:' + taskId, undefined);
       this.change(`UPDATE resume_intents SET status = 'cancelled', updated_at = ?
         WHERE workspace_id = ? AND task_id = ? AND status = 'queued' AND task_revision < ?`,
         now, this.workspaceId, taskId, revision);

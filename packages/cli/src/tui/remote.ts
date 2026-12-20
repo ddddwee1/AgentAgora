@@ -1,3 +1,4 @@
+import { deliveryLabel } from './results.js';
 import { RemoteBatch, RemoteView } from './remote-state.js';
 import type { ModelCatalog, ProductionEngineKind } from '@agora/protocol';
 import { remoteHistory } from './history.js';
@@ -411,8 +412,8 @@ export class RemoteSession {
       if (type === 'history' && typeof body.reportTaskId === 'string') {
         const taskId = body.reportTaskId;
         if (!state.tasks?.some(t => t.taskId === taskId)) throw new Error('任务不存在，请刷新');
-        const report = await this.client.request<{report: unknown}>('task.report', {workspaceId, taskId});
-        if (this.viewers.get(viewer) === view) this.reply(ws, viewer, 'result', {id, ok: true, report: report.report});
+        const {report} = await this.client.request<{report: Parameters<typeof deliveryLabel>[0]}>('task.report', {workspaceId, taskId});
+        if (this.viewers.get(viewer) === view) this.reply(ws, viewer, 'result', {id, ok: true, report: {...report, deliveryLabel:deliveryLabel(report)}});
         return;
       }
       if (type === 'history' && body.taskPage === true) {

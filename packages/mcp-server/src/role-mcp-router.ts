@@ -24,6 +24,10 @@ export class RoleScopedMcpRouter {
     if (own.length && own.every(t => store.getSetting('consult:' + t.taskId))) return own;
   }
 
+  private managesTeam(role: AgentPrincipal['role']) {
+    return role === 'pm' || (role === 'chief' && this.orchestrator.userConversationActive);
+  }
+
   private menu(principal: AgentPrincipal) {
     const org = this.orchestrator, {store} = org;
     const {role,agentId,projectId} = principal;
@@ -33,7 +37,7 @@ export class RoleScopedMcpRouter {
     if (!task) {
       if (this.idleConsultations(principal)) return sessionCatalog(role,'consult');
       return sessionCatalog(role,role === 'worker' ? 'idle' : 'normal',{
-        configure:role==='pm' || (role==='chief' && org.userConversationActive), frozen, saveDocument:org.canSaveDocument(agentId),
+        configure:this.managesTeam(role), frozen, saveDocument:org.canSaveDocument(agentId),
       });
     }
     const verify = !!org.parallel.state(task.taskId)?.verify;
@@ -228,7 +232,7 @@ export class RoleScopedMcpRouter {
       }
       case 'agora_configure': {
         const chief = principal.role==='chief';
-        if (!(chief && org.userConversationActive) && !(principal.role==='pm' && !execution))
+        if (execution || !this.managesTeam(principal.role))
           throw new PolicyForbiddenError('请在 Chief 用户对话或项目协调时管理团队');
         const id = text('agent');
         const projectId = principal.projectId ?? text('projectId') ?? id?.split('/')[0];

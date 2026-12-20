@@ -6,6 +6,7 @@ import { ScriptedMockAdapter } from '@agora/adapters/testing';
 import { AgoraOrchestrator, ManualClock, PolicyForbiddenError, StaleGenerationError } from '@agora/core';
 import type { AgentPrincipal } from '@agora/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { sessionCatalog } from '../catalog.js';
 import { AgentTokenAuthority, RoleScopedMcpRouter, startStdioMcpServer } from '../index.js';
 
 function makePrincipal(
@@ -292,4 +293,20 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     expect(byId.get(11)?.result).toMatchObject({isError:true});
     await orch.shutdown();
   });
+});
+
+it('derives the PM and Worker execution menus from the same task rights', () => {
+  for (const profile of ['task','readonly','consult'] as const) {
+    const pm=sessionCatalog('pm',profile,{configure:true});
+    expect(pm).toEqual(sessionCatalog('worker',profile,{configure:true}));
+    expect(pm.map(t=>t.name)).not.toContain('agora_configure');
+    if (profile==='consult') {
+      expect(pm.map(t=>t.name)).toEqual(['agora_context']);
+      continue;
+    }
+    const properties=pm.find(t=>t.name==='agora_collaborate')!.inputSchema.properties!;
+    for (const field of ['readOnly','scopeDir','worktree','fix']) {
+      expect(Object.hasOwn(properties,field)).toBe(profile==='task');
+    }
+  }
 });

@@ -140,7 +140,6 @@ describe('Human answers through CLI and Daemon', () => {
         projectId: 'p1',
         title: 'Deploy region',
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'Must match user region answer',
         targetDir: proj1Dir,
       });

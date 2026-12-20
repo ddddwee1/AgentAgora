@@ -56,7 +56,7 @@ function sandbox(t) {
       return a;
     };
     a.task = (taskId = 't', assignee = 'p/w') => store.createTask({
-      taskId, waveId: 'wave', title: taskId, acceptanceCriteria: 'ok', assignee, acceptor: 'p/pm',
+      taskId, waveId: 'wave', title: taskId, acceptanceCriteria: 'ok', assignee,
       projectId: 'p', targetDir: rootDir,
     });
     a.status = status => org.setProjectStatus(chief, 'project-' + status, { projectId: 'p', status });

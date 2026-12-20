@@ -39,7 +39,7 @@ describe('M1 MCP Fault Regressions: Consult Minimal Visibility & CE2 Boundary En
     const clock = new ManualClock(1_760_000_000_000);
     let capturedContext: {
       activeExecution: { taskId: string; attemptId: string } | null;
-      tasks: Array<{ taskId: string; title?: string; assignee?: string; acceptor?: string }>;
+      tasks: Array<{ taskId: string; title?: string; assignee?: string }>;
     } | null = null;
     let crossTaskSubmitError: unknown = null;
     let boardReadError: unknown = null;
@@ -114,7 +114,6 @@ describe('M1 MCP Fault Regressions: Consult Minimal Visibility & CE2 Boundary En
         projectId: 'p1',
         title: 'CONFIDENTIAL: Rotate prod KMS keys',
         assignee: w1.agentId,
-        acceptor: pm1.agentId,
         acceptanceCriteria: 'Private criteria',
       });
       secretTaskId = secret1.taskId;
@@ -124,7 +123,6 @@ describe('M1 MCP Fault Regressions: Consult Minimal Visibility & CE2 Boundary En
         projectId: 'p1',
         title: 'CONFIDENTIAL: Security incident mitigation',
         assignee: pm1.agentId,
-        acceptor: chief.agentId,
         acceptanceCriteria: 'Private criteria 2',
       });
 
@@ -174,7 +172,7 @@ describe('M1 MCP Fault Regressions: Consult Minimal Visibility & CE2 Boundary En
     }
   });
 
-  it('forbids delegating a self-accepted task and forbids Chief from bypassing designated acceptor via MCP', async () => {
+  it('rejects fabricated approvals and preserves the actual review author', async () => {
     const clock = new ManualClock(1_760_000_000_000);
     const mock = new ScriptedMockAdapter({ onTurn: async () => {} });
     const orch = new AgoraOrchestrator({
@@ -210,7 +208,7 @@ describe('M1 MCP Fault Regressions: Consult Minimal Visibility & CE2 Boundary En
       const pmTok = auth.issue(pm1);
       const w1Tok = auth.issue(w1);
 
-      // PM cannot delegate a task where worker is its own acceptor!
+      // An assignment cannot manufacture an independent review.
       expect(() =>
         router.callTool(pmTok, 'agora_collaborate', {
           action: 'delegate',
@@ -223,7 +221,7 @@ describe('M1 MCP Fault Regressions: Consult Minimal Visibility & CE2 Boundary En
         }),
       ).toThrow(PolicyForbiddenError);
 
-      // Delegate normally (assignee=p1/w1, acceptor=p1/pm)
+      // Delegate normally
       const delegated = router.callTool(pmTok, 'agora_collaborate', {
         action: 'delegate',
         commandId: 'cmd-normal-del',

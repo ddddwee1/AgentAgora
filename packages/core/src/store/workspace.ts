@@ -45,8 +45,6 @@ export abstract class WorkspaceStore extends SqlStore {
   }
 
   discardUnusedMain(): void {
-    this.db.prepare("DELETE FROM agent_runtime_bindings WHERE workspace_id = ? AND agent_id = 'main/pm'").run(this.workspaceId);
-    this.db.prepare("DELETE FROM principals WHERE workspace_id = ? AND agent_id = 'main/pm'").run(this.workspaceId);
     this.db.prepare("DELETE FROM projects WHERE workspace_id = ? AND project_id = 'main'").run(this.workspaceId);
   }
 

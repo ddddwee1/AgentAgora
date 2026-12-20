@@ -11,7 +11,7 @@ function pair() {
   const wave=org.store.createWave({goal:'parallel'});
   const writers=['core','cli'].map(projectId=>{
     const pm=org.store.getPrincipal(projectId+'/pm')!;
-    const task=org.store.createTask({waveId:wave.waveId,projectId,title:'edit',assignee:pm.agentId,acceptor:'chief',acceptanceCriteria:'ok'});
+    const task=org.store.createTask({waveId:wave.waveId,projectId,title:'edit',assignee:pm.agentId,acceptanceCriteria:'ok'});
     org.parallel.isolate(task);
     const tree=org.store.listWorktreeRecords({taskId:task.taskId})[0]!;
     const file='packages/'+projectId+'/delta.txt';

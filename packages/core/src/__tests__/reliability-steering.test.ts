@@ -64,7 +64,7 @@ describe('steering', () => {
         const env = makeSimpleEnv();
         const wave = env.orch.store.createWave({ waveId: 'wv-p02-q', goal: 'queued steer' });
         const task = env.orch.store.createTask({
-          taskId: 't-p02-q', waveId: wave.waveId, projectId: 'p1', title: 'Q', assignee: 'p1/w1', acceptor: 'p1/pm',
+          taskId: 't-p02-q', waveId: wave.waveId, projectId: 'p1', title: 'Q', assignee: 'p1/w1',
           acceptanceCriteria: 'ok', targetDir: join(env.dir, 'p1'),
         });
         let releaseTurn!: () => void;
@@ -153,7 +153,7 @@ describe('steering', () => {
 
         const wave = orch.store.createWave({ waveId: 'wv-c', goal: 'codex steer' });
         const t1 = orch.store.createTask({
-          taskId: 't-c1', waveId: wave.waveId, projectId: 'p1', title: 'C1', assignee: 'p1/w1', acceptor: 'p1/pm',
+          taskId: 't-c1', waveId: wave.waveId, projectId: 'p1', title: 'C1', assignee: 'p1/w1',
           acceptanceCriteria: 'ok', targetDir: p1Dir,
         });
 
@@ -169,7 +169,7 @@ describe('steering', () => {
 
         // Next turn (turn 2) delivers steer1, and a delayed turn/steer RPC rejection on turn 2 ALSO requeues steer2!
         const t2 = orch.store.createTask({
-          taskId: 't-c2', waveId: wave.waveId, projectId: 'p1', title: 'C2', assignee: 'p1/w1', acceptor: 'p1/pm',
+          taskId: 't-c2', waveId: wave.waveId, projectId: 'p1', title: 'C2', assignee: 'p1/w1',
           acceptanceCriteria: 'ok', targetDir: p1Dir,
         });
         const turn2P = orch.dispatchTaskAttempt(t2.taskId, { prompt: 'turn-2' });
@@ -185,7 +185,7 @@ describe('steering', () => {
 
         // Turn 3 delivers steer2 and confirms it!
         const t3 = orch.store.createTask({
-          taskId: 't-c3', waveId: wave.waveId, projectId: 'p1', title: 'C3', assignee: 'p1/w1', acceptor: 'p1/pm',
+          taskId: 't-c3', waveId: wave.waveId, projectId: 'p1', title: 'C3', assignee: 'p1/w1',
           acceptanceCriteria: 'ok', targetDir: p1Dir,
         });
         await orch.dispatchTaskAttempt(t3.taskId, { prompt: 'turn-3' });
@@ -295,7 +295,7 @@ describe('steering', () => {
         }).worker;
         const wave = orch.store.createWave({ goal: 'p02 frame validation' });
         const task = orch.store.createTask({
-          waveId: wave.waveId, projectId: 'p1', title: 'Steer task', assignee: w1.agentId, acceptor: pm.agentId, acceptanceCriteria: 'ok', targetDir: p1Dir,
+          waveId: wave.waveId, projectId: 'p1', title: 'Steer task', assignee: w1.agentId, acceptanceCriteria: 'ok', targetDir: p1Dir,
         });
 
         try {
@@ -420,7 +420,7 @@ describe('steering', () => {
         }).worker;
         const wave = orch.store.createWave({ goal: `r5 p02 ${mode}` });
         const task = orch.store.createTask({
-          waveId: wave.waveId, projectId: 'p1', title: 'Steer target', assignee: w1.agentId, acceptor: pm.agentId, acceptanceCriteria: 'ok', targetDir: p1Dir,
+          waveId: wave.waveId, projectId: 'p1', title: 'Steer target', assignee: w1.agentId, acceptanceCriteria: 'ok', targetDir: p1Dir,
         });
 
         try {

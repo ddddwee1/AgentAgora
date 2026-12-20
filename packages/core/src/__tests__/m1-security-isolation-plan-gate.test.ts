@@ -157,7 +157,6 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
           projectId: 'p1',
           title: 'Task A',
           assignee: w1.agentId,
-          acceptor: pm1.agentId,
           acceptanceCriteria: 'A',
         });
         const tB = orch.store.createTask({
@@ -166,7 +165,6 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
           projectId: 'p1',
           title: 'Task B',
           assignee: w1.agentId,
-          acceptor: pm1.agentId,
           acceptanceCriteria: 'B',
         });
 
@@ -201,7 +199,6 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
           projectId: 'p1',
           title: 'Resumable task',
           assignee: w1.agentId,
-          acceptor: pm1.agentId,
           acceptanceCriteria: 'ok',
         });
 

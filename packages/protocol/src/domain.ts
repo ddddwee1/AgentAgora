@@ -59,6 +59,9 @@ export type WorkProgress = z.infer<typeof WorkProgressSchema>;
 export const TaskSchema = z.object({
   progress: WorkProgressSchema.optional(),
   deliveryState: z.enum(['delivered', 'accepted', 'pending', 'rejected']).optional(),
+  checksPassed: z.boolean().optional(),
+  reviewers: z.array(z.string()).optional(),
+  requestedBy: z.string().optional(),
   fileCount: z.number().optional(),
   lastCheck: z.object({ name: z.string(), ok: z.boolean(), reused: z.boolean() }).optional(),
   readOnly: z.boolean().optional(),
@@ -69,7 +72,7 @@ export const TaskSchema = z.object({
   }).optional(),
   ...nonempty('taskId', 'waveId', 'workspaceId', 'projectId', 'title'),
   required: z.boolean().default(true),
-  ...nonempty('assignee', 'acceptor'),
+  ...nonempty('assignee'),
   acceptanceCriteria: z.string(),
   status: TaskStatusSchema,
   revision: z.number().int().positive(),

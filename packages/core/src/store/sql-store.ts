@@ -135,6 +135,9 @@ export abstract class SqlStore {
     this.db = new DatabaseSync(options.dbPath);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
     this.db.exec(ddl);
+    // Existing workspaces have a NOT NULL column for a role that never signed off.
+    if (this.db.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='acceptor'").get())
+      this.db.exec('ALTER TABLE tasks DROP COLUMN acceptor');
     this.db.exec(indexes);
     this.daemonEpoch = this.bumpDaemonEpoch();
   }

@@ -517,8 +517,8 @@ export class TuiStreamStore {
     this.emitPriority();
   }
 
-  note(agentId: string, text: string): void {
-    this.appendLines(agentId, '[NOTE] ' + text);
+  note(agentId: string, text: string, completed = false): void {
+    this.appendLines(agentId, (completed ? '[DONE] ' : '[NOTE] ') + text);
     this.emitPriority();
   }
 

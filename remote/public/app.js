@@ -1,7 +1,7 @@
 import { stateReceiver } from './sync.js';
 import { bindEditor, chatDestination } from './composer.js';
 import { lexer } from './marked.js';
-import { createMarkdown } from './markdown.js';
+import { createMarkdown, completionNote } from './markdown.js';
 
 // ── DOM & UI Primitives ──────────────────────────────────────────────────────
 const $ = (id) => document.getElementById(id);
@@ -339,7 +339,7 @@ const WS_HANDLERS = {
       if (b.id === requestedReport) {
         const r = b.report;
         requestedReport = undefined;
-        modal('任务交付', p(r.assignee + ' · ' + r.version, 'muted'), markdown(r.evidence || '暂无正文', true),
+        modal('任务交付', p(r.assignee + ' · ' + r.version, 'muted'), r.deliveryLabel && p(r.deliveryLabel), markdown(r.evidence || '暂无正文', true),
           r.review && el('h3', '', '验收意见'), r.review && markdown(r.review));
       }
       return;
@@ -482,6 +482,7 @@ function toggleRight() {
 const onMediaChange = () => {
   closePanels();
   layoutControls();
+  if (state) render();
 };
 mobile.onchange = overlay.onchange = onMediaChange;
 
@@ -577,8 +578,8 @@ function taskCard(task) {
     div('cardHead', tag(TASK_LABELS[task.status], statusTone(task.status)), el('b', '', title)),
     task.title !== title && el('details', '', el('summary', '', '完整任务'), p(task.title)),
     p(task.assignee),
-    task.deliveryState === 'delivered' && tag('已交付 · 未独立审核', 'muted'),
-    task.deliveryState === 'accepted' && tag('已独立审核', 'good'),
+    task.requestedBy && p('委派人 · ' + task.requestedBy, 'muted'),
+    task.deliveryLabel && p(task.deliveryLabel),
     task.fileCount != null && p('可识别变更 · ' + task.fileCount + ' 个文件'),
     task.lastCheck && p(task.lastCheck.name + (task.lastCheck.ok ? ' 通过' : ' 失败') + (task.lastCheck.reused ? ' · 复用' : '')),
     usageView(task.progress),
@@ -890,6 +891,7 @@ function renderChat(n) {
   const rows = state.lines.map((line, i) => {
     if (line.startsWith('── turn.')) return div('event', TURN_EVENTS[line.match(/turn\.(\w+)/)?.[1]] || '处理结束');
     if (line.startsWith('› ')) return div('message mine', div('bubble', markdown(line.replace(/^› (\[human_override\] )?/, ''))));
+    if (line.startsWith('[DONE] ')) return div('message', completionNote(line.slice(7), mobile.matches, el));
     if (line.startsWith('[NOTE] ')) return div('message', div('literal', line.slice(7)));
     const body = markdown(line.replace(/^\[FINAL[^\]]*\] /, ''), line.startsWith('[FINAL'));
     return div(dividers.has(i) ? 'message continuation' : 'message', avatar(n),
@@ -965,7 +967,7 @@ function render() {
   for (const t of document.querySelectorAll('[data-tab]')) t.classList.toggle('active', t.dataset.tab === tab);
   refreshComposer();
   const payload = tab === 'chat' ? [n, state.lines, state.dividers] : tab === 'tasks' ? [state.tasks, state.taskCount, state.taskSnapshotSeq] : state.models;
-  if (!dirty('content', [tab, agent, payload])) return;
+  if (!dirty('content', [tab, agent, mobile.matches, payload])) return;
   const area = $('content');
   const viewChanged = area.dataset.view !== tab + agent;
   const atBottom = nearBottom(area);

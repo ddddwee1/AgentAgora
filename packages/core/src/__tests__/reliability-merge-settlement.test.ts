@@ -13,7 +13,7 @@ describe('merge settlement', () => {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({ goal: 'p1-3 & p1-8 source advance' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Manual merge idem', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'Manual merge idem', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'wt-idem', {
@@ -87,7 +87,7 @@ describe('merge settlement', () => {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({ goal: 'p1-3 root drift' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Root drift', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'Root drift', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'wt-drift', {
@@ -137,7 +137,7 @@ describe('merge settlement', () => {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({ goal: 'p1-3 approve override' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'AutoTree approve override', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'AutoTree approve override', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'wt-auto-ovr', {
@@ -175,7 +175,7 @@ describe('merge settlement', () => {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({ goal: 'r3 p1-3 verifying drift' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Drift test', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'Drift test', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'r3-p13-wt', {
@@ -223,7 +223,7 @@ describe('merge settlement', () => {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({ goal: 'r3 p1-3 detached branch drift' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Detached', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'Detached', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         git(env.root, 'checkout', '--detach', 'HEAD');
@@ -287,7 +287,7 @@ describe('merge settlement', () => {
       const env = makeGitWorkspace();
       const wave = env.org.store.createWave({ goal: 'r3 p1-8 idempotency reservation' });
       const task = env.org.store.createTask({
-        waveId: wave.waveId, projectId: 'core', title: 'Idem reserve', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+        waveId: wave.waveId, projectId: 'core', title: 'Idem reserve', assignee: 'core/pm', acceptanceCriteria: 'ok',
       });
       const pm = env.org.store.getPrincipal('core/pm')!;
       const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'r3-p18-wt', {
@@ -363,7 +363,7 @@ describe('merge settlement', () => {
       const env = makeGitWorkspace();
       const wave = env.org.store.createWave({ goal: 'r3 p2-3 subscriber throw' });
       const task = env.org.store.createTask({
-        waveId: wave.waveId, projectId: 'core', title: 'Subscriber boom', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+        waveId: wave.waveId, projectId: 'core', title: 'Subscriber boom', assignee: 'core/pm', acceptanceCriteria: 'ok',
       });
       const pm = env.org.store.getPrincipal('core/pm')!;
       const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'r3-p23-wt', {
@@ -439,7 +439,7 @@ describe('merge settlement', () => {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({ goal: 'r5 symref timeout verifying' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Detached verifying timeout', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'Detached verifying timeout', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         git(env.root, 'checkout', '--detach', 'HEAD');
@@ -489,7 +489,7 @@ describe('merge settlement', () => {
         const env = makeGitWorkspace();
         const wave = env.org.store.createWave({ goal: 'r5 symref timeout reconcile' });
         const task = env.org.store.createTask({
-          waveId: wave.waveId, projectId: 'core', title: 'Detached reconcile timeout', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+          waveId: wave.waveId, projectId: 'core', title: 'Detached reconcile timeout', assignee: 'core/pm', acceptanceCriteria: 'ok',
         });
         const pm = env.org.store.getPrincipal('core/pm')!;
         git(env.root, 'checkout', '--detach', 'HEAD');

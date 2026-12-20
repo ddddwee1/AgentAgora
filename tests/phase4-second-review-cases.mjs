@@ -79,7 +79,7 @@ async function setup(t, { onTurn = async () => {}, withGit = false, box = sandbo
   const w2 = org.createWorker(pm, 'w2', { agentId: 'p/w2', engineKind }).worker;
   store.createWave({ waveId: 'wave', goal: 'review' });
   const task = (taskId, assignee = w.agentId) => store.createTask({
-    taskId, waveId: 'wave', projectId: 'p', assignee, acceptor: pm.agentId, title: taskId, acceptanceCriteria: 'ok',
+    taskId, waveId: 'wave', projectId: 'p', assignee, title: taskId, acceptanceCriteria: 'ok',
   });
   const tree = taskId => orch.worktreeManager.createWorktree(pm, 'create-' + taskId, {
     taskId, agentId: store.getTask(taskId).assignee, projectId: 'p',

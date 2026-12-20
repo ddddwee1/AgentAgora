@@ -14,7 +14,6 @@ describe('worktree journal', () => {
         projectId: 'core',
         title: 'Core work',
         assignee: 'core/pm',
-        acceptor: 'chief',
         acceptanceCriteria: 'ok',
       });
       const t2 = env.org.store.createTask({
@@ -22,7 +21,6 @@ describe('worktree journal', () => {
         projectId: 'cli',
         title: 'CLI work',
         assignee: 'cli/pm',
-        acceptor: 'chief',
         acceptanceCriteria: 'ok',
       });
 
@@ -143,7 +141,6 @@ describe('worktree journal', () => {
         projectId: 'core',
         title: 'Core feature',
         assignee: 'core/pm',
-        acceptor: 'chief',
         acceptanceCriteria: 'ok',
       });
       const t2 = env.org.store.createTask({
@@ -151,7 +148,6 @@ describe('worktree journal', () => {
         projectId: 'cli',
         title: 'CLI sibling',
         assignee: 'cli/pm',
-        acceptor: 'chief',
         acceptanceCriteria: 'ok',
       });
       for (const t of env.org.store.listTasks({waveId:wave.waveId})) env.org.parallel.isolate(t);
@@ -250,7 +246,6 @@ describe('worktree journal', () => {
         projectId: 'core',
         title: 'Conflict task',
         assignee: 'core/pm',
-        acceptor: 'chief',
         acceptanceCriteria: 'ok',
       });
       const pm = env.org.store.getPrincipal('core/pm')!;
@@ -303,7 +298,6 @@ describe('worktree journal', () => {
         projectId: 'core',
         title: 'Manual worktree task',
         assignee: 'core/pm',
-        acceptor: 'chief',
         acceptanceCriteria: 'ok',
       });
       const pm = env.org.store.getPrincipal('core/pm')!;
@@ -381,7 +375,7 @@ describe('worktree journal', () => {
       const env = makeGitWorkspace();
       const wave = env.org.store.createWave({ goal: 'p1-1 lock guard' });
       const task = env.org.store.createTask({
-        waveId: wave.waveId, projectId: 'core', title: 'Guard', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+        waveId: wave.waveId, projectId: 'core', title: 'Guard', assignee: 'core/pm', acceptanceCriteria: 'ok',
       });
       const pm = env.org.store.getPrincipal('core/pm')!;
       const { worktree: wt } = env.org.worktreeManager.createWorktree(pm, 'p11-wt', {
@@ -488,10 +482,10 @@ describe('worktree journal', () => {
       const env = makeGitWorkspace();
       const wave = env.org.store.createWave({ goal: 'p1-2 prepare receipt' });
       const t1 = env.org.store.createTask({
-        waveId: wave.waveId, projectId: 'core', title: 'Prep 1', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+        waveId: wave.waveId, projectId: 'core', title: 'Prep 1', assignee: 'core/pm', acceptanceCriteria: 'ok',
       });
       const t2 = env.org.store.createTask({
-        waveId: wave.waveId, projectId: 'cli', title: 'Prep 2', assignee: 'cli/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+        waveId: wave.waveId, projectId: 'cli', title: 'Prep 2', assignee: 'cli/pm', acceptanceCriteria: 'ok',
       });
       for (const t of env.org.store.listTasks({waveId:wave.waveId})) env.org.parallel.isolate(t);
       await env.org.parallel.advance(wave);
@@ -665,10 +659,10 @@ describe('worktree journal', () => {
       const env = makeGitWorkspace();
       const wave = env.org.store.createWave({ goal: 'r3 p1-1 observe readonly' });
       const t1 = env.org.store.createTask({
-        waveId: wave.waveId, projectId: 'core', title: 'Core', assignee: 'core/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+        waveId: wave.waveId, projectId: 'core', title: 'Core', assignee: 'core/pm', acceptanceCriteria: 'ok',
       });
       const t2 = env.org.store.createTask({
-        waveId: wave.waveId, projectId: 'cli', title: 'CLI', assignee: 'cli/pm', acceptor: 'chief', acceptanceCriteria: 'ok',
+        waveId: wave.waveId, projectId: 'cli', title: 'CLI', assignee: 'cli/pm', acceptanceCriteria: 'ok',
       });
       for (const t of env.org.store.listTasks({waveId:wave.waveId})) env.org.parallel.isolate(t);
       await env.org.parallel.advance(wave);

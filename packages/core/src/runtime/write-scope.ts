@@ -1,8 +1,8 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, relative, sep, isAbsolute } from 'node:path';
-import type { AgentPrincipal } from '@agora/protocol';
+import type { AgentPrincipal, ProjectRecord } from '@agora/protocol';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
-import { invalid } from '../support.js';
+import { deny, invalid } from '../support.js';
 
 function within(root: string, dir: string) {
   const r = relative(root, dir);
@@ -20,10 +20,14 @@ export function narrowScope(roots: readonly string[], path: string) {
 
 export function writeRoot(store: WorkspaceStateStore, principal: AgentPrincipal, task: StoredTask) {
   const base = principal.fileScope.writableRoots[0];
-  if (!base || task.targetDir || principal.role === 'chief') return task.targetDir ?? base ?? null;
+  if (task.targetDir || !base || principal.role === 'chief' || store.getSetting('autoTree:' + task.taskId))
+    return task.targetDir ?? base ?? null;
+  return checkoutRoot(store, task.projectId, base);
+}
+
+function checkoutRoot(store: WorkspaceStateStore, projectId: string, base: string) {
   const root = store.getSetting<string>('root');
-  if (!root || base === root || !within(root, base) ||
-      store.getProject(task.projectId)?.rootDir !== base || store.getSetting('autoTree:' + task.taskId)) return base;
+  if (!root || base === root || !within(root, base) || store.getProject(projectId)?.rootDir !== base) return base;
   // A nested checkout owns its own Git index. Keep commits and locks in that repository.
   for (let dir = base; dir !== root && dirname(dir) !== dir; dir = dirname(dir)) {
     if (existsSync(join(dir, '.git'))) return dir;
@@ -31,10 +35,35 @@ export function writeRoot(store: WorkspaceStateStore, principal: AgentPrincipal,
   return root;
 }
 
+// Intersect the recipient's project with the parent's effective lease. An
+// omitted scope may inherit a narrower directory, never a wider checkout.
+export function delegatedScope(store: WorkspaceStateStore, actor: AgentPrincipal, parent: StoredTask,
+  member: AgentPrincipal, scope: unknown) {
+  if (store.getSetting('autoTree:' + parent.taskId)) deny('不能从隔离副本转派写入');
+  const limit = writeRoot(store, actor, parent);
+  const roots = member.fileScope.writableRoots;
+  if (!limit || !roots.length || !member.projectId) deny('需要双方已授权的写入范围');
+  if (scope !== undefined) {
+    if (typeof scope !== 'string') invalid('INVALID_SCOPE', '需要项目内目录');
+    return narrowScope([limit], narrowScope(roots, scope));
+  }
+  const target = checkoutRoot(store, member.projectId, roots[0]!);
+  if (within(realpathSync(limit), realpathSync(target))) return null;
+  return narrowScope(roots, limit);
+}
+
+export function canLeadProject(agent: AgentPrincipal, project: ProjectRecord) {
+  return agent.role === 'chief' && project.status === 'active' && agent.fileScope.projectRoots.some(root =>
+    root === project.rootDir || (project.pmAgentId === null && within(realpathSync(root), realpathSync(project.rootDir))));
+}
+
 export function canWriteTask(store: WorkspaceStateStore, task: StoredTask, agent: AgentPrincipal, dir: string) {
-  if (agent.role === 'chief') return !task.readOnly && task.assignee === agent.agentId &&
-    store.getSetting('chiefTask:' + task.taskId) === true && store.getProject(task.projectId)?.rootDir === dir &&
-    agent.fileScope.projectRoots.includes(dir);
+  if (task.readOnly || task.assignee !== agent.agentId) return false;
+  if (agent.role === 'chief') {
+    const project = store.getProject(task.projectId);
+    return !!project && store.getSetting('chiefTask:' + task.taskId) === true && project.rootDir === dir && canLeadProject(agent, project);
+  }
+  if (agent.projectId !== task.projectId) return false;
   if (agent.fileScope.writableRoots.includes(dir)) return true;
   if (!task.targetDir) return writeRoot(store, agent, task) === dir;
   return store.getSetting('narrowScope:' + task.taskId) === dir && narrowScope(agent.fileScope.writableRoots, dir) === dir;

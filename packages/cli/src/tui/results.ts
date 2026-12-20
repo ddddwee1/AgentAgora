@@ -1,4 +1,4 @@
-import type { MemberModel, TaskStatus } from '@agora/protocol';
+import type { MemberModel, Task, TaskStatus } from '@agora/protocol';
 
 export const taskLabels: Record<TaskStatus, string> = {
   pending: '排队中', ready: '待执行', running: '执行中', waiting_dependency: '等依赖',
@@ -7,7 +7,17 @@ export const taskLabels: Record<TaskStatus, string> = {
   cancelled: '已取消',
 };
 
-type Delivery = { taskId?: string; parentTaskId?: string; optional?: boolean; startupError?: string; turnError?: string; verdict?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
+type Facts = Pick<Task, 'checksPassed' | 'reviewers' | 'requestedBy' | 'deliveryState'> & {verdict?: string};
+export function deliveryLabel(d: Facts) {
+  const verdict = d.deliveryState ?? d.verdict;
+  if (verdict !== 'delivered' && verdict !== 'accepted') return '';
+  const checks = d.checksPassed === true ? '检查通过' : d.checksPassed === false ? '检查失败' : '未验证';
+  const review = verdict === 'accepted' ? '已独立审核' : d.reviewers?.length ?
+    '收到 ' + d.reviewers.join('、') + ' 的评审意见' : '未独立审核';
+  return ['已交付', checks, review].join(' · ');
+}
+
+type Delivery = Facts & { taskId?: string; parentTaskId?: string; optional?: boolean; startupError?: string; turnError?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
 
 const waveLabels: Record<string, string> = {
   ...taskLabels, partial_success: '部分完成', awaiting_human: '等待处理',
@@ -41,13 +51,13 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   }
   if (args[0] === 'task' && args[1] === 'report' && result.report) {
     const r = result.report;
-    return [r.assignee, r.evidence, r.review].filter(Boolean).join('\n');
+    return [r.assignee, deliveryLabel(r), r.evidence, r.review].filter(Boolean).join('\n');
   }
   if (result.reviewer?.agentId) {
     const r = result.reviewer;
     return ['直接审阅 · ' + r.agentId + ' · ' + [r.model, r.effort].filter(Boolean).join(' · '),
       waveLabels[result.status] ?? result.status, ...((result.deliveries ?? []) as Delivery[]).map(d =>
-        [d.startupError, d.turnError, d.evidence, d.review].filter(Boolean).join('\n'))].filter(Boolean).join('\n');
+        [d.startupError, d.turnError, deliveryLabel(d), d.evidence, d.review].filter(Boolean).join('\n'))].filter(Boolean).join('\n');
   }
   if (Array.isArray(result)) {
     if (args[0] !== 'model') return text;
@@ -74,8 +84,9 @@ export function commandReceipt(args: string[], output: string, focused?: string)
       const label = d.title?.replace(/\s+/g, ' ').trim();
       const brief = label?.length > 96 ? label.slice(0, 95) + '…' : label;
       lines.push([d.optional && '可选协作', taskLabels[d.status], d.assignee, brief, d.version].filter(Boolean).join(' · '));
-      if (d.verdict === 'delivered') lines.push('  已交付 · 未独立审核' + (d.evidence && focused !== d.assignee ? '\n' + d.evidence : ''));
-      else if (d.verdict === 'accepted') lines.push('  已独立审核');
+      const labelText = deliveryLabel(d);
+      if (labelText) lines.push('  ' + labelText);
+      if (d.evidence && focused !== d.assignee) lines.push(d.evidence);
       if (d.startupError) lines.push('  ' + d.startupError);
       if (d.turnError && (d.assignee !== focused || args.includes('--wave'))) lines.push('  ' + d.turnError);
       if (d.worktreeIssue) lines.push('  工作副本  ' + d.worktreeIssue);

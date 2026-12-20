@@ -40,7 +40,7 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & Turn Scheduler Load Matrix', () => {
         if (ctx.prompt.startsWith('REQUESTER:')) {
           const taskId = ctx.prompt.split(':')[1]!;
           const parent=orch.store.getTask(taskId)!;
-          const child=orch.store.createTask({waveId:parent.waveId,projectId:'p2',assignee:'p2/w5',title:'api',acceptor:'p2/pm',
+          const child=orch.store.createTask({waveId:parent.waveId,projectId:'p2',assignee:'p2/w5',title:'api',
             acceptanceCriteria:'ok',readOnly:true,helper:{parent:taskId,action:'ask'}});
           orch.waitGroupEngine.join(parent,ctx.turnId,[child]);
           ctx.emit({
@@ -110,7 +110,6 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & Turn Scheduler Load Matrix', () => {
         projectId: 'p1',
         title: `Requester ${idx + 1}`,
         assignee: w.agentId,
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         targetDir: `/opt/ws/p1-w${idx + 1}`,
       }),
@@ -135,7 +134,6 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & Turn Scheduler Load Matrix', () => {
       projectId: 'p2',
       title: 'Downstream provider',
       assignee: wDownstream.agentId,
-      acceptor: 'p2/pm',
       acceptanceCriteria: 'ok',
       targetDir: '/opt/ws/p2-w5',
     });
@@ -170,7 +168,7 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & Turn Scheduler Load Matrix', () => {
       orch.boot();
       const {store,waitGroupEngine:engine}=orch;
       const wave=store.createWave({goal:'join'});
-      const input={waveId:wave.waveId,projectId:'p',acceptor:'chief',assignee:'p/w',title:'work',acceptanceCriteria:'ok'};
+      const input={waveId:wave.waveId,projectId:'p',assignee:'p/w',title:'work',acceptanceCriteria:'ok'};
       const parent=store.createTask({...input,status:'running'});
       const unrelated=store.createTask(input);
       expect(()=>engine.join(parent,'turn',[unrelated])).toThrow();
@@ -250,7 +248,6 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & Turn Scheduler Load Matrix', () => {
       projectId: 'p1',
       title: 'T1',
       assignee: 'p1/w1',
-      acceptor: 'p1/pm',
       acceptanceCriteria: 'ok',
       targetDir: '/opt/ws/p1',
     });
@@ -260,7 +257,6 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & Turn Scheduler Load Matrix', () => {
       projectId: 'p1',
       title: 'T2',
       assignee: 'p1/w2',
-      acceptor: 'p1/pm',
       acceptanceCriteria: 'ok',
       targetDir: '/opt/ws/p1',
     });

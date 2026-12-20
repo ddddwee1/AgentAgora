@@ -3,7 +3,7 @@ import React, { useEffect, useLayoutEffect, useState, useSyncExternalStore } fro
 import { Box, Text, useApp, useInput, usePaste, useWindowSize } from 'ink';
 import { inProgress, type Handoff } from '../upgrade/state.js';
 import { remoteLabels, type RemoteSession } from './remote.js';
-import { taskLabels } from './results.js';
+import { deliveryLabel, taskLabels } from './results.js';
 import type { OrgTreeNode, TuiStreamStore, TuiViewState } from './stream-store.js';
 import { displayWidth, truncateToDisplayWidth as fit, wrapRows } from './text-width.js';
 import { draftLine, useComposer, type Intent } from './composer.js';
@@ -191,7 +191,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       state.activity[task.assignee]!.phase + ' · 上次进展 ' + Math.max(0, Math.floor((now - state.activity[task.assignee]!.at) / 1000)) + ' 秒前'] : []),
     ...(task.progress ? [task.progress.turns + ' 轮 · 累计执行 ' + Math.round(task.progress.elapsedMs / 1000) + ' 秒',
       ...usageRows(task.progress)] : []),
-    ...(task.deliveryState === 'delivered' ? ['已交付 · 未独立审核'] : task.deliveryState === 'accepted' ? ['已独立审核'] : []),
+    ...(task.requestedBy ? ['委派人  ' + task.requestedBy] : []),
+    ...(deliveryLabel(task) ? [deliveryLabel(task)] : []),
     ...(task.lastCheck ? [task.lastCheck.name + (task.lastCheck.ok ? ' 通过' : ' 失败') + (task.lastCheck.reused ? ' · 复用' : '')] : []),
     ...(task.fileCount !== undefined ? ['可识别变更文件  ' + task.fileCount] : []),
     ...(task.startupError ? [task.startupError] : []),

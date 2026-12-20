@@ -140,7 +140,7 @@ it('does not overwrite a file changed after the preview or reset an existing wor
   a.propose(teamPlan);
   expect((await a.cli('setup', '--json')).code).toBe(0);
   expect(a.org.store.listTasks({ projectId: 'main' })).toHaveLength(1);
-  expect(a.org.store.getPrincipal('main/pm')?.active).toBe(true);
+  expect(a.org.store.getPrincipal('main/pm')).toBeNull();
 });
 
 it('accepts Chief team configuration only from user conversation, not PMs or background work', async () => {
@@ -152,8 +152,8 @@ it('accepts Chief team configuration only from user conversation, not PMs or bac
   expect(() => invoke('chief')).toThrow();
   a.turns.mockImplementationOnce(async ctx => {
     expect(router.listToolsForToken(auth.issue(a.org.store.getPrincipal('chief')!)).map(t=>t.name)).toContain('agora_configure');
-    expect(() => invoke('main/pm')).toThrow();
     expect(invoke('chief')).toMatchObject({ preview: false, projects: ['web'] });
+    expect(() => invoke('web/pm')).toThrow();
     const configure=(action:string)=>router.callTool(auth.issue(a.org.store.getPrincipal('chief')!),
       'agora_configure',{action,agent:'web/docs'});
     configure('create');
@@ -394,7 +394,7 @@ it('commits only named local changes and keeps unrelated staged work untouched',
 });
 
 it('resolves two engine profiles for new members and reloads Chief before the first prompt', async () => {
-  const a = await setup(true);
+  const a = await setup('nested');
   const member = (agentId: string) => a.org.models.list().find(m => m.agentId === agentId);
   expect(member('chief')).toMatchObject({ model: 'gemini-4-neon-xhigh', effort: 'xhigh' });
   expect(member('main/pm')).toMatchObject({ model: 'gemini-4-neon-xhigh', effort: 'xhigh' });
@@ -440,7 +440,7 @@ it('finishes the current turn, restores its active wave once and leaves unrelate
   const a = await setup();
   const manual = a.org.store.createWave({ goal: 'not started' });
   a.org.store.createTask({ waveId: manual.waveId, projectId: 'p', assignee: 'p/pm',
-    acceptor: 'chief', title: 'unrelated', acceptanceCriteria: 'untouched' });
+    title: 'unrelated', acceptanceCriteria: 'untouched' });
   let finish!: () => void;
   const gate = new Promise<void>(resolve => { finish = resolve; });
   a.turns.mockImplementationOnce(async () => {
@@ -627,7 +627,7 @@ it('routes /consult straight to the requested model', async () => {
   expect(out.data.reviewer).toMatchObject({ model: 'gpt-6.3-astra', effort: 'xhigh' });
   expect(out.data.deliveries).toHaveLength(1);
   expect(out.data.deliveries[0].assignee).toBe(out.data.reviewer.agentId);
-  expect(a.org.store.listTasks()[0]).toMatchObject({ readOnly: true, acceptor: 'chief' });
+  expect(a.org.store.listTasks()[0]).toMatchObject({ readOnly: true, assignee:out.data.reviewer.agentId });
   expect(a.org.store.listWorktreeRecords()).toHaveLength(0);
   expect((await a.cli('consult', 'web', '审查', '--model', 'gpt-6.3-astra', '--item', 'missing')).code).toBe(1);
   expect(a.org.store.listWaves()).toHaveLength(1);
@@ -1363,4 +1363,95 @@ it.each(['plan','read-only'] as const)('propagates %s to helper reviews and prot
   expect(a.turns).toHaveBeenCalledTimes(3);
   expect(a.open.mock.calls.every(([input])=>input.permissionMode==='plan')).toBe(true);
   expect(a.org.store.listTasks().every(t=>t.readOnly)).toBe(true);
+});
+
+it('starts with Chief alone, honors named workers, and can add a PM in place', async () => {
+  const a = await setup(true);
+  const run = async (agent: string, ...options: string[]) => {
+    const r = await a.cli('auto', 'execute', '--project', 'main', ...options);
+    expect(r.code, r.err + r.out).toBe(0);
+    expect(r.data.deliveries).toMatchObject([{assignee: agent, status:'succeeded'}]);
+  };
+  expect(a.org.models.list().map(m=>m.agentId)).toEqual(['chief']);
+  await run('chief');
+  expect((await a.cli('auto','execute','--project','main','--worker','missing')).code).not.toBe(0);
+  expect((await a.cli('worker','add','main','main/one')).code).toBe(0);
+  await run('main/one');
+  await run('chief','--chief');
+  expect((await a.cli('worker','add','main','main/two')).code).toBe(0);
+  await run('chief');
+  await run('main/two','--worker','two');
+  await a.restart();
+  expect(a.org.store.getProject('main')!.pmAgentId).toBeNull();
+  const chief = a.org.store.getPrincipal('chief')!;
+  a.org.team.configure(chief,'add-pm','projects: {main: {pm: {adapter: agy-acp, model: lead}}}',false);
+  await a.restart();
+  expect(a.org.store.getProject('main')!.pmAgentId).toBe('main/pm');
+  expect(a.org.models.list().find(m=>m.agentId==='main/pm')?.model).toBe('lead');
+  await run('main/pm');
+  await run('main/one','--worker','one');
+  expect(a.org.store.listTasks()).toHaveLength(7);
+});
+
+it.each([['p/pm','p/named'],['p/named','p/pm']])('honors the same directory boundary when %s delegates to %s',async (lead,other)=>{
+  const a = await setup();
+  const dir = join(realpathSync(a.repo),'ui');
+  mkdirSync(dir);
+  const {waveId} = a.org.store.createWave({goal:'limited task'});
+  a.handoff('chief',{waveId,projectId:'p',action:'delegate',scopeDir:'ui',text:'only ui',
+    members:[{id:lead,model:lead==='p/pm'?'lead':'specialist',adapter:'codex-app-server'}]});
+  const calls: string[] = [];
+  const failures: unknown[] = [];
+  a.turns.mockImplementation(async c=>{
+    const id=c.hostSessionId.split(':')[1]!;
+    calls.push(id);
+    try {
+      expect(a.open.mock.calls.at(-1)![0].principal.fileScope.writableRoots).toEqual([dir]);
+      if (calls.length===1) {
+        const task={action:'delegate',agent:other,text:'nested'};
+        expect(()=>a.collaborate(id,{...task,scopeDir:'.'})).toThrow();
+        expect(()=>a.collaborate(id,{...task,worktree:true})).toThrow();
+        a.collaborate(id, task);
+      }
+    } catch(e) { failures.push(e); throw e; }
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done'});
+  });
+  const r = await a.cli('auto','--wave',waveId);
+  expect(failures).toEqual([]);
+  expect(r.code,r.err + r.out).toBe(0);
+  expect(calls).toEqual([lead,other,lead]);
+  expect(r.data.deliveries[1]).toMatchObject({requestedBy:lead,assignee:other});
+  expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
+});
+
+it('separates check evidence, reviewer replies and delivery across task revisions', async () => {
+  const a = await setup();
+  const {store}=a.org;
+  const {waveId}=store.createWave({goal:'delivery'});
+  const common={waveId,projectId:'p',title:'verify',acceptanceCriteria:'show evidence'};
+  const parent=store.createTask({...common,assignee:'p/pm'});
+  const child=store.createTask({...common,assignee:'p/named',readOnly:true,
+    helper:{parent:parent.taskId,parentRevision:1,action:'review'}});
+  function deliver(task:typeof parent, checksPassed:boolean|null) {
+    const {attemptId}=store.createAttempt({taskId:task.taskId,taskRevision:task.revision,executorAgentId:task.assignee,turnId:'t'});
+    store.updateAttemptStatus(attemptId,'succeeded');
+    const art=store.createArtifact({taskId:task.taskId,attemptId,kind:'report',versionRef:'v',evidence:'tests passed',checksPassed});
+    store.markArtifactDelivered(art.artifactId);
+    store.updateTask(task.taskId,{status:'succeeded'});
+  }
+  const report=async()=>await a.cli('task','report',parent.taskId);
+  deliver(parent,null);
+  const unverified=await report();
+  expect(commandReceipt(['task','report'],unverified.out)).toContain('已交付 · 未验证 · 未独立审核');
+  deliver(child,true);
+  const r=await report();
+  expect(commandReceipt(['task','report'],r.out)).toContain('未验证 · 收到 p/named 的评审意见');
+  expect(r.data.report.checksPassed).toBeUndefined();
+  store.setSetting('checkResult:'+parent.taskId,{name:'build',ok:true,reused:false});
+  const updated=store.updateTask(parent.taskId,{status:'ready',bumpRevision:true});
+  expect((await report()).code).not.toBe(0);
+  expect(store.getSetting('checkResult:'+parent.taskId)).toBeUndefined();
+  deliver(updated,true);
+  const last=await report();
+  expect(commandReceipt(['task','report'],last.out)).toContain('已交付 · 检查通过 · 未独立审核');
 });

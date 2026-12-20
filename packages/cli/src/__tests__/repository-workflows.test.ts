@@ -46,7 +46,7 @@ function fixture(workspaceId = 'demo') {
   function task(waveId: string, id: string, readOnly = false) {
     const projectId = id.split('/')[0]!;
     return org.store.createTask({ projectId, waveId, assignee: id, title: 'test ' + id, readOnly,
-      acceptor: id.endsWith('/pm') ? 'chief' : projectId + '/pm', acceptanceCriteria: 'checked' });
+      acceptanceCriteria: 'checked' });
   }
   const opened = (agent: string) => opens.mock.calls.map(c => c[0]).reverse().find(o => o.principal.agentId === agent)!;
   return { root, dir, file, turns, opens, opened, wave, task, handoff, get org() { return org; },

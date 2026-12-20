@@ -371,7 +371,6 @@ function populateFixture(orch, rootDir, clock) {
         projectId,
         title: `Task ${globalIdx} (${readOnly ? 'RO' : 'RW'}) in ${projectId}`,
         assignee: worker.agentId,
-        acceptor: pm.agentId,
         acceptanceCriteria: `Verify deliverable ${globalIdx} meets contract and test criteria`,
         readOnly,
       });
@@ -598,7 +597,6 @@ async function measureMcpAndMisinvocation(orch, chief, pms, workers) {
     projectId: consultWorker.projectId,
     title: 'Benchmark consult review',
     assignee: consultWorker.agentId,
-    acceptor: chief.agentId,
     acceptanceCriteria: 'Independent review',
     delivery: 'auto', readOnly: true,
   });
@@ -664,7 +662,7 @@ async function measureMcpAndMisinvocation(orch, chief, pms, workers) {
     profiles.worker_readonly = measureCatalog(consultWorkerToken);
     const task = orch.store.createTask({
       waveId:consultWave.waveId,projectId:consultWorker.projectId,assignee:consultWorker.agentId,
-      title:'write',acceptor:chief.agentId,acceptanceCriteria:'ordinary delivery',delivery:'auto',
+      title:'write',acceptanceCriteria:'ordinary delivery',delivery:'auto',
     });
     orch.sessions.activeTaskExecutions.get(activeAttemptId).taskId = task.taskId;
     profiles.worker_task = measureCatalog(consultWorkerToken);

@@ -254,7 +254,7 @@ describe('terminal pointer and keyboard', () => {
     const t = await terminal();
     t.store.mergeAuthoritativeSnapshot({ ...t.snapshot, tasks: [{
       taskId: 't1', waveId: 'w1', projectId: 'api', workspaceId: 'demo', title: '添加单测', required: true,
-      assignee: 'api/tester', acceptor: 'api/pm', status: 'running', acceptanceCriteria: '用例通过',
+      assignee: 'api/tester', status: 'running', acceptanceCriteria: '用例通过',
       revision: 1, createdAt: 1, updatedAt: 1,
     }] });
     await t.click('2 任务');

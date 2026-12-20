@@ -208,6 +208,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     let delivered = false;
     let failure: string | undefined;
     let intervention = false;
+    let completed = false;
     let feedback: string | undefined;
     const output = (value: string) => { if (!closed) store?.note(target, value.trimEnd()); };
     const auto = args[0] === 'auto';
@@ -221,11 +222,12 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
         delivered = auto && !!summary.waveId &&
           summary.status === 'succeeded' && summary.exitCode === 0 &&
           summary.reason === 'completed' && !!summary.deliveries?.some(d => d.status === 'succeeded');
+        completed = delivered && !failure && !!summary.deliveries?.every(d => d.status === 'succeeded' && !d.worktreeIssue);
       },
       stdout: value => {
         const receipt = commandReceipt(args, value, target);
         if (intervention) feedback = receipt;
-        else if (receipt) output(receipt);
+        else if (receipt && !closed) store?.note(target, receipt, completed);
       },
       stderr: output,
     });

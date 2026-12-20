@@ -37,10 +37,10 @@ it('sends current results once and lets the requesting task retrieve only its ad
     token = auth.issue(pm);
     const { waveId } = store.createWave({ goal: 'resume' });
     const { taskId } = store.createTask({ waveId, projectId: 'p', assignee: pm.agentId,
-      title: 'resume', acceptor: 'chief', acceptanceCriteria: 'ok' });
+      title: 'resume', acceptanceCriteria: 'ok' });
     for (const id of ['old', 'new', 'unrelated']) {
       const child = store.createTask({ taskId: id, waveId, projectId: 'p', assignee: worker.agentId,
-        title: id, acceptor: pm.agentId, status: 'succeeded', acceptanceCriteria: 'ok' });
+        title: id, status: 'succeeded', acceptanceCriteria: 'ok' });
       const att = store.createAttempt({ taskId: id, taskRevision: child.revision, executorAgentId: worker.agentId, turnId: id });
       store.updateAttemptStatus(att.attemptId, 'succeeded');
       const art = store.createArtifact({ artifactId: id, taskId: id, attemptId: att.attemptId, kind: 'report',

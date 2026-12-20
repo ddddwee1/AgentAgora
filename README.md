@@ -124,7 +124,8 @@ agora setup "frontend 和 backend 分别建 web、api 项目，各配 gpt 和 ge
 - 默认文件是工作区根目录的 `agora.config.yaml`。初始化时使用了自定义配置文件的工作区会更新原文件。写入同时更新 SQLite，当前工作区立即可用。配置本身不会创建 Wave。
 - Chief 可以增加项目和成员，设置职责、引擎、型号、推理强度。新目录限制在工作区内。普通改配不会删除已使用的项目或重绑已有目录。首次自动生成且从未用过的 `main` 可以被实际模块替换。多个 PM 可以共用一个仓库根目录，用 `focusPaths` 划分职责。
 - `agora setup` 通过只读规划轮次生成团队配置。Daemon 校验配置并写文件。手动锁定的型号和配额耗尽时的重选仍由用户控制。
-- 普通项目省略 `pm` 时创建默认 PM。设为 `pm: null` 可由 Chief 直接派单给项目内的 Worker。已有任务的项目可以通过团队重组调整 PM。
+- 空工作区只创建 Chief 和空的 main 项目。显式新建项目时省略 `pm` 会创建 PM，用 `pm: null` 跳过。之后可以让 Chief 给现有项目增设 PM，成员和历史会保留。调整已有 PM 仍通过团队重组进行。
+- 使用 `--project` 时优先交给项目 PM。没有 PM 时，唯一的活跃 Worker 直接接手，零名或多名 Worker 时由 Chief 负责。用 `--worker` 可点名，用 `--chief` 可指定 Chief 自办。独立副本需要 PM 或明确的 Worker。
 - 开发和评审的分工随每条消息指定，团队配置只保存项目和成员设置。
 
 ### 两人直接协作，省略 PM
@@ -263,12 +264,12 @@ projects:
 - `focusPaths` 是相对于该根目录的文件或目录列表，供 Chief 派单和验收使用。一个 PM 可以同时更新本模块、相关包、根目录测试与锁文件。Git 能识别的跨模块改动会附在验收证据中。
 - 单个写入者直接使用当前目录。执行纯分析时可选择网页「只读分析」，在 TUI 输入 `/auto --read-only 检查包依赖`，或运行 `agora auto "检查包依赖" --read-only`。只读任务不占目录写锁，也不创建副本。
 
-**并行开发**。默认共用当前目录，重叠的写入范围排队。独立仓库或互不包含的子目录可同时工作。模型可用 `scopeDir` 缩小写入范围。
+**并行开发**。默认共用当前目录，重叠的写入范围排队。独立仓库或互不包含的子目录可同时工作。PM 和 Worker 均可用 `scopeDir` 缩小写入范围。继续委派时继承上游的可写范围，不能扩大到相邻目录或整个仓库。
 
 如果同一批分工里有多人要写同一个完整仓库，且有并发名额，Agora 会尝试自动创建独立副本。已有未提交修改、Git 状态不合适或目录被占用时按写锁排队。委派时可指定 `worktree: false` 共用目录，或指定 `worktree: true` 强制独立副本。你也可以直接指定。
 
 ```sh
-agora auto "在独立分支验证改动" --project main --worktree
+agora auto "在独立分支验证改动" --project web --worker editor --worktree
 ```
 
 独立副本要求项目根目录是干净、有提交且位于本地分支的 Git 仓库。不满足时会说明原因并停止该请求。
@@ -462,6 +463,8 @@ docker compose -p agent-agora up --build -d --force-recreate
 | 3 | 必选任务完成，部分可选任务未完成 |
 | 130 | 用户取消 |
 
+任务详情会分别列出交付、检查和评审情况。「未验证」表示 Agora 没有与本次交付版本匹配的通过记录。评审者回复只表示收到意见。手机网页会收起较长的成功回执，点「任务已完成 · 执行详情」可展开全文。错误、待处理事项和模型回复不受影响。
+
 任务已结束但没有交付物时，查看文件变化和审批结果，再决定是否执行 `agora task retry <taskId>`，随后执行 `agora auto --wave <waveId>`。停机结果未知时使用 `agora reconcile` 核对，不能用普通重试代替。可用 `task pause|resume|cancel` 操作任务，或 `cancel <waveId>` 取消整个目标。
 
 ## 本地交付
@@ -490,7 +493,7 @@ agora worktree list --project web
 agora --self-dev
 ```
 
-首次启动会自动创建 `agora.dev.yaml`，该文件已被 Git 忽略，无需预先创建或传入 `--config`。再次启动会复用已有配置。顶栏应显示 `agora-dev`。首次只看到 Chief 和 `main/pm` 是正常的，团队分工会在应用配置后出现。
+首次启动会自动创建 `agora.dev.yaml`，该文件已被 Git 忽略，无需预先创建或传入 `--config`。再次启动会复用已有配置。顶栏应显示 `agora-dev`。首次空工作区只有 Chief。已有工作区沿用原团队。
 
 如果有多个源码副本，为每个副本取不同的工作区名，例如 `agora --self-dev --workspace agora-lab`。后续进入该副本时沿用同一个名称。
 

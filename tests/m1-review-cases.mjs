@@ -103,7 +103,6 @@ test('M1-CONSULT · consult 审阅者调用 agora_context 仅见当前审阅任�
     projectId: 'p',
     title: 'SECRET PROJECT TASK',
     assignee: env.w1.agentId,
-    acceptor: env.pm.agentId,
     acceptanceCriteria: 'secret',
   });
   const consulted = env.router.callTool(env.auth.issue(env.chief), 'agora_collaborate', {
@@ -131,7 +130,6 @@ test('M1-SESSION · 跨任务会话隔离和定向投递', async (t) => {
     projectId: 'p',
     title: 'Task 1',
     assignee: w1.agentId,
-    acceptor: pm.agentId,
     acceptanceCriteria: 'ok',
   });
   const t2 = orch.store.createTask({
@@ -140,7 +138,6 @@ test('M1-SESSION · 跨任务会话隔离和定向投递', async (t) => {
     projectId: 'p',
     title: 'Task 2',
     assignee: w1.agentId,
-    acceptor: pm.agentId,
     acceptanceCriteria: 'ok',
   });
   await orch.dispatchTaskAttempt(t1.taskId, { prompt: 'one' });

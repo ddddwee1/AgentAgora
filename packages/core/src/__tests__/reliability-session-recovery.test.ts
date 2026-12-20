@@ -15,7 +15,6 @@ describe('session recovery', () => {
         projectId: 'p1',
         title: 'Crash task',
         assignee: 'p1/temp1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         targetDir: join(env.dir, 'p1'),
       });
@@ -67,7 +66,7 @@ describe('session recovery', () => {
       const wave = env.orch.store.createWave({ waveId: 'wv-p14', goal: 'prompt throw cleanup' });
       const targetDir = join(env.dir, 'p1');
       const task = env.orch.store.createTask({
-        taskId: 't-p14', waveId: wave.waveId, projectId: 'p1', title: 'Prompt throw', assignee: 'p1/w1', acceptor: 'p1/pm',
+        taskId: 't-p14', waveId: wave.waveId, projectId: 'p1', title: 'Prompt throw', assignee: 'p1/w1',
         acceptanceCriteria: 'ok', targetDir,
       });
 
@@ -113,7 +112,6 @@ describe('session recovery', () => {
           projectId: 'p1',
           title: 'Branch start fail',
           assignee: 'p1/w1',
-          acceptor: 'p1/pm',
           acceptanceCriteria: 'ok',
           targetDir: join(env.dir, 'p1'),
         });
@@ -173,7 +171,6 @@ describe('session recovery', () => {
           projectId: 'p1',
           title: 'Parent task',
           assignee: 'p1/w1',
-          acceptor: 'p1/pm',
           acceptanceCriteria: 'ok',
           targetDir: join(env.dir, 'p1'),
         });
@@ -183,7 +180,6 @@ describe('session recovery', () => {
           projectId: 'p1',
           title: 'Child dep',
           assignee: 'p1/pm',
-          acceptor: 'chief',
           acceptanceCriteria: 'ok',
         });
 
@@ -335,7 +331,7 @@ describe('session recovery', () => {
         const env = makeSimpleEnv();
         const wave = env.orch.store.createWave({ waveId: 'wv-r5-p14-pause', goal: 'pause during openSession' });
         const child = env.orch.store.createTask({
-          taskId: 't-r5-p14-child', waveId: wave.waveId, projectId: 'p1', title: 'Child', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
+          taskId: 't-r5-p14-child', waveId: wave.waveId, projectId: 'p1', title: 'Child', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'succeeded',
         });
         const childAtt = env.orch.store.createAttempt({ taskId: child.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: 'turn-c1' });
         env.orch.store.updateAttemptStatus(childAtt.attemptId, 'succeeded');
@@ -345,7 +341,7 @@ describe('session recovery', () => {
         env.orch.store.markArtifactDelivered(childArt.artifactId);
 
         const parent = env.orch.store.createTask({
-          taskId: 't-r5-p14-parent', waveId: wave.waveId, projectId: 'p1', title: 'Parent paused', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'running',
+          taskId: 't-r5-p14-parent', waveId: wave.waveId, projectId: 'p1', title: 'Parent paused', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'running',
         });
         env.orch.waitGroupEngine.join(parent,'turn-p14-pause-orig',[env.orch.store.updateTask(child.taskId,{helper:{parent:parent.taskId,action:'ask'}})]);
         env.orch.waitGroupEngine.markOriginTurnEnded('turn-p14-pause-orig');
@@ -398,7 +394,7 @@ describe('session recovery', () => {
         const env = makeSimpleEnv();
         const wave = env.orch.store.createWave({ waveId: 'wv-r5-p14-busy', goal: 'rollback SQLITE_BUSY' });
         const task = env.orch.store.createTask({
-          taskId: 't-r5-p14-busy', waveId: wave.waveId, projectId: 'p1', title: 'Rollback busy', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', targetDir: join(env.dir, 'p1'),
+          taskId: 't-r5-p14-busy', waveId: wave.waveId, projectId: 'p1', title: 'Rollback busy', assignee: 'p1/w1', acceptanceCriteria: 'ok', targetDir: join(env.dir, 'p1'),
         });
         const msg = env.orch.sendChannelMessage({
           scopeId: 'project:p1', fromActor: 'agent:p1/pm', toAgentId: 'p1/w1', body: '[R5_BUSY_ROLLBACK_MSG]',
@@ -440,7 +436,7 @@ describe('session recovery', () => {
 
         // Persistent SQLITE_BUSY (all 3 rollback retries fail) -> concurrency slot STILL unconditionally released in finally!
         const task2 = env.orch.store.createTask({
-          taskId: 't-r5-p14-busy-perm', waveId: wave.waveId, projectId: 'p1', title: 'Perm busy', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+          taskId: 't-r5-p14-busy-perm', waveId: wave.waveId, projectId: 'p1', title: 'Perm busy', assignee: 'p1/w1', acceptanceCriteria: 'ok',
         });
         env.orch.store.updateExecutionIntent = (id, patch) => {
           if (patch.status === 'completed') {
@@ -464,10 +460,10 @@ describe('session recovery', () => {
           goal: 'zero idle billing',
         });
         const t1 = env.orch.store.createTask({
-          taskId: 't-r5-p14-idle-1', waveId: wave.waveId, projectId: 'p1', title: 'Short active turn', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+          taskId: 't-r5-p14-idle-1', waveId: wave.waveId, projectId: 'p1', title: 'Short active turn', assignee: 'p1/w1', acceptanceCriteria: 'ok',
         });
         const t2 = env.orch.store.createTask({
-          taskId: 't-r5-p14-idle-2', waveId: wave.waveId, projectId: 'p1', title: 'Later turn', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+          taskId: 't-r5-p14-idle-2', waveId: wave.waveId, projectId: 'p1', title: 'Later turn', assignee: 'p1/w1', acceptanceCriteria: 'ok',
         });
 
         env.setTurnHandler(async (ctx) => {
@@ -512,13 +508,13 @@ describe('session recovery', () => {
       const env = makeSimpleEnv();
       const wave = env.orch.store.createWave({ waveId: 'wv-r6-owner-token', goal: 'session mutex ownerToken' });
       const tA = env.orch.store.createTask({
-        taskId: 't-r6-turnA', waveId: wave.waveId, projectId: 'p1', title: 'Turn A', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+        taskId: 't-r6-turnA', waveId: wave.waveId, projectId: 'p1', title: 'Turn A', assignee: 'p1/w1', acceptanceCriteria: 'ok',
       });
       const tB = env.orch.store.createTask({
-        taskId: 't-r6-turnB', waveId: wave.waveId, projectId: 'p1', title: 'Turn B', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+        taskId: 't-r6-turnB', waveId: wave.waveId, projectId: 'p1', title: 'Turn B', assignee: 'p1/w1', acceptanceCriteria: 'ok',
       });
       const tC = env.orch.store.createTask({
-        taskId: 't-r6-turnC', waveId: wave.waveId, projectId: 'p1', title: 'Turn C intruder', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', readOnly: true,
+        taskId: 't-r6-turnC', waveId: wave.waveId, projectId: 'p1', title: 'Turn C intruder', assignee: 'p1/w1', acceptanceCriteria: 'ok', readOnly: true,
       });
 
       let turnBStartedResolve!: () => void;
@@ -619,13 +615,13 @@ describe('session recovery', () => {
       // Also cover the public `scheduler.onCapacityReleased` trigger: Turn B starts immediately when Turn A releases its slot (before Turn A's finally) and MUST complete as `turn.completed`!
       {
         const tCapA = env.orch.store.createTask({
-          taskId: 't-r6-capA', waveId: wave.waveId, projectId: 'p1', title: 'Cap Turn A', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+          taskId: 't-r6-capA', waveId: wave.waveId, projectId: 'p1', title: 'Cap Turn A', assignee: 'p1/w1', acceptanceCriteria: 'ok',
         });
         const tCapB = env.orch.store.createTask({
-          taskId: 't-r6-capB', waveId: wave.waveId, projectId: 'p1', title: 'Cap Turn B', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+          taskId: 't-r6-capB', waveId: wave.waveId, projectId: 'p1', title: 'Cap Turn B', assignee: 'p1/w1', acceptanceCriteria: 'ok',
         });
         const tCapC = env.orch.store.createTask({
-          taskId: 't-r6-capC', waveId: wave.waveId, projectId: 'p1', title: 'Cap Turn C', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', readOnly: true,
+          taskId: 't-r6-capC', waveId: wave.waveId, projectId: 'p1', title: 'Cap Turn C', assignee: 'p1/w1', acceptanceCriteria: 'ok', readOnly: true,
         });
         let capBStartedResolve!: () => void;
         const capBStarted = new Promise<void>((r) => { capBStartedResolve = r; });
@@ -675,7 +671,7 @@ describe('session recovery', () => {
       const env = makeSimpleEnv();
       const wave = env.orch.store.createWave({ waveId: 'wv-r7-rec-val', goal: 'r7 reconcile validation' });
       const child = env.orch.store.createTask({
-        taskId: 't-r7-rv-c', waveId: wave.waveId, projectId: 'p1', title: 'C', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok', status: 'succeeded',
+        taskId: 't-r7-rv-c', waveId: wave.waveId, projectId: 'p1', title: 'C', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'succeeded',
       });
       const cAtt = env.orch.store.createAttempt({ taskId: child.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: 't-rv-c' });
       env.orch.store.updateAttemptStatus(cAtt.attemptId, 'succeeded');
@@ -683,7 +679,7 @@ describe('session recovery', () => {
       env.orch.store.markArtifactDelivered(cArt.artifactId);
 
       const task = env.orch.store.createTask({
-        taskId: 't-r7-rv-p', waveId: wave.waveId, projectId: 'p1', title: 'P', assignee: 'p1/w1', acceptor: 'p1/pm', acceptanceCriteria: 'ok',
+        taskId: 't-r7-rv-p', waveId: wave.waveId, projectId: 'p1', title: 'P', assignee: 'p1/w1', acceptanceCriteria: 'ok',
         status: 'running', targetDir: join(env.dir, 'p1'),
       });
       env.orch.waitGroupEngine.join(task,'t-rv-orig',[env.orch.store.updateTask(child.taskId,{helper:{parent:task.taskId,action:'ask'}})]);

@@ -225,7 +225,6 @@ describe('Phase 3 Org-Tree Ink TUI & Bounded Backpressure', () => {
         projectId: 'p1',
         title: 'Run tests',
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         targetDir: join(tempDir, 'p1'),
       });

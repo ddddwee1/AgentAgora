@@ -1,4 +1,4 @@
-import type { Artifact, PoolStatusSnapshot, Task, WorkspaceSnapshot, TurnFinalOutputSummary } from '@agora/protocol';
+import type { PoolStatusSnapshot, Task, WorkspaceSnapshot, TurnFinalOutputSummary } from '@agora/protocol';
 import { nativeAllowOptions } from '@agora/protocol';
 import { SqlStore } from './sql-store.js';
 import { IdentityStore } from './identity.js';
@@ -9,6 +9,7 @@ import { InteractionsStore } from './interactions.js';
 import { CollaborationStore } from './collaboration.js';
 import { WorktreeStore } from './worktrees.js';
 import { WorkspaceStore } from './workspace.js';
+import type { StoredTask } from './records.js';
 import type { AutomaticTree } from '../worktree/automatic-tree.js';
 
 export * from './records.js';
@@ -21,6 +22,36 @@ export interface WorkspaceStateStore extends
   InteractionsStore, CollaborationStore, WorkspaceStore, WorktreeStore {}
 
 export class WorkspaceStateStore extends SqlStore {
+  // Only the current revision can supply delivery evidence. A review reply
+  // records participation, never approval of the parent's final version.
+  deliveryFacts(tasks: StoredTask[], waveId?: string) {
+    const byId = new Map(tasks.map(t => [t.taskId, t]));
+    const facts = new Map<string, Pick<Task, 'deliveryState' | 'checksPassed' | 'requestedBy' | 'reviewers'> & {artifactId?: string}>();
+    for (const t of tasks) facts.set(t.taskId, t.helper ? {requestedBy:byId.get(t.helper.parent)?.assignee} : {});
+    const rows = this.db.prepare(`SELECT a.task_id, a.artifact_id, a.verdict, a.checks_passed
+      FROM artifacts a JOIN tasks t ON a.task_id=t.task_id AND a.workspace_id=t.workspace_id
+      JOIN attempts e ON e.attempt_id=a.attempt_id AND e.workspace_id=t.workspace_id AND e.task_id=t.task_id
+      WHERE t.workspace_id=? AND e.task_revision=t.revision AND t.status='succeeded'
+        ${waveId ? 'AND t.wave_id=?' : ''} ORDER BY a.created_at,a.rowid`);
+    for (const row of rows.iterate(this.workspaceId, ...(waveId ? [waveId] : []))) {
+      const entry = facts.get(String(row.task_id));
+      if (!entry) continue;
+      entry.artifactId = String(row.artifact_id);
+      entry.deliveryState = row.verdict as Task['deliveryState'];
+      entry.checksPassed = row.checks_passed == null ? undefined : !!row.checks_passed;
+    }
+    for (const {taskId,helper,assignee,readOnly} of tasks) {
+      if (!readOnly || helper?.action !== 'review') continue;
+      const parent = byId.get(helper.parent);
+      const state = facts.get(taskId)?.deliveryState;
+      if (!parent || parent.assignee === assignee || (helper.parentRevision ?? 1) !== parent.revision ||
+          (state !== 'delivered' && state !== 'accepted')) continue;
+      const reviewers = facts.get(parent.taskId)!.reviewers ??= [];
+      if (!reviewers.includes(assignee)) reviewers.push(assignee);
+    }
+    return facts;
+  }
+
   /** Captures a consistent point-in-time snapshot (`snapshotSeq = N`) for `agora attach` catch-up. */
   buildSnapshot(scheduler: PoolStatusSnapshot, residentAgentIds: readonly string[] = [],
     view?: 'tui' | 'refresh'): WorkspaceSnapshot {
@@ -51,11 +82,8 @@ export class WorkspaceStateStore extends SqlStore {
         .slice(-200);
 
       const artifacts = view ? [] : this.listArtifacts();
-      const verdicts = new Map(artifacts.map(a => [a.taskId, a.verdict]));
-      if (view) {
-        for (const row of this.db.prepare('SELECT task_id, verdict FROM artifacts WHERE workspace_id = ? ORDER BY created_at, rowid')
-          .iterate(this.workspaceId)) verdicts.set(String(row.task_id), row.verdict as Artifact['verdict']);
-      }
+      const tasks = this.listTasks();
+      const facts = this.deliveryFacts(tasks);
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
         WHERE workspace_id = ? AND (key GLOB 'autoTree:*' OR key GLOB 'usage:*'
           OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'startupError:*' OR key GLOB 'checkResult:*')`).all(this.workspaceId)
@@ -68,9 +96,10 @@ export class WorkspaceStateStore extends SqlStore {
         capturedAt: this.clock.now(),
         scheduler,
         waves: view ? [] : this.listWaves().map(({ activeIntervalStartedAt: _a, cancelledByUser: _c, ...w }) => w),
-        tasks: this.listTasks().map(({ prePauseStatus: _p, pausedAt: _pa, targetDir: _td, helper: _h, ...task }): Task => {
+        tasks: tasks.map(({ prePauseStatus: _p, pausedAt: _pa, targetDir: _td, helper: _h, ...task }): Task => {
           task.progress = meta.get('usage:task:' + task.taskId) as Task['progress'];
-          task.deliveryState = verdicts.get(task.taskId);
+          const {artifactId: _id, ...delivery} = facts.get(task.taskId)!;
+          Object.assign(task, delivery);
           if (task.status === 'failed') {
             task.startupError = meta.get('startupError:' + task.taskId) as Task['startupError'];
             task.turnError = meta.get('turnError:' + task.taskId) as Task['turnError'];

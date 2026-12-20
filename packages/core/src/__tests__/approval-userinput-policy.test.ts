@@ -239,7 +239,6 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       projectId: 'p1',
       title: 'Case A task',
       assignee: 'p1/w1',
-      acceptor: 'p1/pm',
       acceptanceCriteria: 'ok',
       targetDir: projADir,
     });
@@ -249,7 +248,6 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       projectId: 'p2',
       title: 'Other worker task',
       assignee: 'p2/w2',
-      acceptor: 'p2/pm',
       acceptanceCriteria: 'ok',
       targetDir: projBDir,
     });
@@ -292,7 +290,6 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       projectId: 'p1',
       title: 'Case B task',
       assignee: 'p1/w1',
-      acceptor: 'p1/pm',
       acceptanceCriteria: 'ok',
       targetDir: projADir,
     });
@@ -335,7 +332,6 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       projectId: 'p1',
       title: 'Case C non-blocking',
       assignee: 'p1/w1',
-      acceptor: 'p1/pm',
       acceptanceCriteria: 'ok',
       targetDir: projADir,
     });
@@ -400,7 +396,6 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       projectId: 'p1',
       title: 'Needs approval',
       assignee: 'p1/w1',
-      acceptor: 'p1/pm',
       acceptanceCriteria: 'ok',
       targetDir: projADir,
     });
@@ -611,7 +606,6 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       projectId: 'p1',
       title: 'WS task',
       assignee: 'p1/w1',
-      acceptor: 'p1/pm',
       acceptanceCriteria: 'ok',
       targetDir: projADir,
     });
@@ -783,7 +777,6 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       projectId: 'p1',
       title: 'Will cancel during open',
       assignee: 'p1/w1',
-      acceptor: 'p1/pm',
       acceptanceCriteria: 'ok',
       targetDir: projADir,
     });

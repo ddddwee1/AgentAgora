@@ -118,7 +118,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         projectId: 'p1',
         title: 'Delta stream task',
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         targetDir: projADir,
       });
@@ -237,7 +236,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         projectId: 'p1',
         title: 'ok',
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         status: 'succeeded',
       });
@@ -252,7 +250,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         projectId: 'p1',
         title: 'fail',
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         status: 'failed',
       });
@@ -268,7 +265,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         title: 'req ok',
         required: true,
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         status: 'succeeded',
       });
@@ -279,7 +275,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         title: 'opt failed',
         required: false,
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         status: 'failed',
       });
@@ -294,7 +289,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         projectId: 'p1',
         title: 'cancel me',
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         status: 'ready',
       });
@@ -310,7 +304,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         projectId: 'p1',
         title: 'Crash task',
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         targetDir: projADir,
       });
@@ -358,7 +351,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         projectId: 'p1',
         title: 'Unknown crash task',
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         targetDir: projADir,
       });
@@ -499,7 +491,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         projectId: 'p1',
         title: 'Paginated turn',
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         targetDir: projADir,
       });
@@ -619,7 +610,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       projectId: 'p1',
       title: 'T1',
       assignee: 'p1/w1',
-      acceptor: 'p1/pm',
       acceptanceCriteria: 'ok',
       targetDir: projADir,
     });
@@ -629,7 +619,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       projectId: 'p2',
       title: 'T2',
       assignee: 'p2/w2',
-      acceptor: 'p1/pm',
       acceptanceCriteria: 'ok',
       targetDir: projBDir,
     });
@@ -749,7 +738,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         projectId: 'p1',
         title: 'FAIL_ME',
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         targetDir: projADir,
       });
@@ -806,7 +794,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       projectId: 'p1',
       title: 'A write',
       assignee: 'p1/w1',
-      acceptor: 'p1/pm',
       acceptanceCriteria: 'ok',
       targetDir: sharedDir,
     });
@@ -845,7 +832,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         projectId: 'p1',
         title: 'B write',
         assignee: 'p1/w1',
-        acceptor: 'p1/pm',
         acceptanceCriteria: 'ok',
         targetDir: sharedDir,
       });

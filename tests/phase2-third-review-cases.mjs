@@ -68,7 +68,7 @@ function createApp(dir, { ws = 'ws', clock = new ManualClock(), runtime = {}, on
   function task(id = 't', assignee = 'w', extra = {}) {
     return store.createTask({
       taskId: id, waveId: 'wave', projectId: 'p', title: id, assignee,
-      acceptor: 'pm', acceptanceCriteria: 'reviewed', ...extra
+      acceptanceCriteria: 'reviewed', ...extra
     });
   }
   return { orch, mock, store, task, pm, w, w2, clock, wg: orch.waitGroupEngine };
@@ -425,7 +425,7 @@ for (const cap of [2, 3]) {
     mkdirSync(join(env.dir,'other'), {recursive:true});
     a.orch.registerAgent(remote, { engineKind:'scripted-mock' });
     for (const [projectId,assignee] of [['other','remote'],['p','w']]) a.store.createTask({
-      waveId:'wave', projectId, assignee, acceptor:assignee, title:'read', acceptanceCriteria:'ok', delivery:'auto', readOnly:true,
+      waveId:'wave', projectId, assignee, title:'read', acceptanceCriteria:'ok', delivery:'auto', readOnly:true,
     });
     const out = await cli(await env.serve(a.orch), 'auto', '--wave', 'wave');
     assert.equal(out.code, 0, JSON.stringify(out));

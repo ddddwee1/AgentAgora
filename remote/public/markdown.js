@@ -1,3 +1,12 @@
+// Only an all-success task receipt carries the completion marker.
+export function completionNote(text, compact, el) {
+  const body = el('div', 'literal', text);
+  if (!compact || (text.length <= 100 && text.split('\n', 4).length < 4)) return body;
+  const node = el('details', 'replyDetails completion', el('summary', '', '任务已完成 · 执行详情'), body);
+  node.replySource = text;
+  return node;
+}
+
 // Use Marked's tokens, never HTML. Only create the elements needed for messages.
 export function createMarkdown(lexer, el) {
   function codeBlock(token) {
