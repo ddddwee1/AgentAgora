@@ -49,7 +49,7 @@ interface Rows {
 type Filter = Record<string, string | number | null>;
 const flags = new Set([
   'required', 'cancelledByUser', 'active', 'originTurnEnded', 'checksPassed', 'isBlocking', 'consumed',
-  'postMergeChecksPassed', 'processStopped', 'readOnly',
+  'postMergeChecksPassed', 'processStopped', 'readOnly', 'repoWrite',
 ]);
 
 export function decode<K extends keyof Rows>(table: K, row: Record<string, unknown>): Rows[K] {
@@ -72,6 +72,7 @@ export function decode<K extends keyof Rows>(table: K, row: Record<string, unkno
   }
   if (table === 'tasks') {
     if (!fields.readOnly) delete fields.readOnly;
+    if (fields.repoWrite !== false) delete fields.repoWrite;
     if (!fields.helper) delete fields.helper;
   }
   if (table === 'artifacts' && !fields.evidence) delete fields.evidence;
@@ -138,6 +139,8 @@ export abstract class SqlStore {
     // Existing workspaces have a NOT NULL column for a role that never signed off.
     if (this.db.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='acceptor'").get())
       this.db.exec('ALTER TABLE tasks DROP COLUMN acceptor');
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='repo_write'").get())
+      this.db.exec('ALTER TABLE tasks ADD COLUMN repo_write INTEGER NOT NULL DEFAULT 1');
     this.db.exec(indexes);
     this.daemonEpoch = this.bumpDaemonEpoch();
   }

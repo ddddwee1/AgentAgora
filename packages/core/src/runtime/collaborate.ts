@@ -3,7 +3,7 @@ import { RevisionConflictError } from '../errors.js';
 import { deny, invalid, required } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
-import { selectMembers, requireModel, startAssignment } from '../org/staffing.js';
+import { selectMembers, requireModel, startAssignment, usesRepository } from '../org/staffing.js';
 import { validName } from '../org/team.js';
 import { delegatedScope } from './write-scope.js';
 import { findTargetTaskInvalidation } from '../waitgroup/waitgroup-engine.js';
@@ -78,9 +78,9 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
     payload: { ...args, attemptId: active.attemptId }, handler: () => {
       if (action === 'continue' || action === 'blocked') {
         const note = messageText(args);
-        if (note.length > 2000) invalid('INVALID_ARGUMENT','请简述下一步或需要用户回答的问题');
+        if (note.length > 2000) invalid('INVALID_ARGUMENT','请简述下一步或需要回答的问题');
         org.setNextTaskStep(active.attemptId, action, note);
-        return {next:action === 'continue' ? '本轮结束后自动继续。' : '本轮结束后等待用户回答。'};
+        return {next:action === 'continue' ? '本轮结束后自动继续。' : parent.helper ? '本轮结束后先请委派人解答，必要时再询问用户。' : '本轮结束后等待用户回答。'};
       }
       if (action === 'wait') {
         const group = store.listWaitGroups({taskId,originTurnId:active.turnId,status:'collecting'})[0];
@@ -166,13 +166,14 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         const projectId = m.projectId!;
         if (ancestry.has(m.agentId)) deny('请直接给上游成员留言，避免循环委派');
         const writable = write && !readOnly;
-        const targetDir = writable ? delegatedScope(store, actor, parent, m, args.scopeDir) : null;
+        const repoWrite = usesRepository(args, selected[index]!.repoWrite, parent.repoWrite !== false);
+        const targetDir = writable && repoWrite ? delegatedScope(store, actor, parent, m, args.scopeDir) : null;
         if (args.worktree && targetDir) deny('受限范围不可转派为整个仓库的独立副本');
         const goal = selected[index]!.text ?? text;
         const task = store.createTask({ waveId, projectId, title: goal, acceptanceCriteria: goal, targetDir,
           required: typeof args.required === 'boolean' ? args.required : write,
           helper: { parent: taskId, parentRevision: parent.revision, action, itemId, itemRevision, background: args.wait === false },
-          assignee: m.agentId, readOnly: !writable });
+          assignee: m.agentId, repoWrite, readOnly: !writable });
         if (!args.worktree && targetDir && (args.scopeDir || targetDir !== store.getProject(projectId)?.rootDir))
           store.setSetting('narrowScope:' + task.taskId, targetDir);
         return task;

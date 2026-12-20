@@ -30,6 +30,10 @@ import {
 import { SimulatedCrashError, type SimulatedCrashPoint, type DispatchPromptContext } from './contracts.js';
 import type { ProjectRecord } from '@agora/protocol';
 
+function park(task: StoredTask) {
+  return task.status === 'paused' ? {prePauseStatus:'waiting_dependency' as const} : {status:'waiting_dependency' as const};
+}
+
 interface DispatchHost {
   readonly workspaceId: string;
   readonly store: WorkspaceStateStore;
@@ -200,6 +204,7 @@ export class TurnDispatcher {
       readonly prompt: string | ((ctx: DispatchPromptContext) => string);
       readonly resumeIntentId?: string;
       readonly forbidPendingResume?: boolean;
+      readonly replyTo?: StoredTask;
       readonly expectedTaskRevision?: number;
       readonly crashPoint?: SimulatedCrashPoint;
       readonly signal?: AbortSignal;
@@ -646,8 +651,11 @@ export class TurnDispatcher {
       activeExec.turnDispatched = true;
       scheduler.touchResidentSession(hostSessionId, { hasActiveTurn: true });
 
-      const needsConfirmation = !!store.getSetting('root') && !this.host.parallel.state(taskId)?.verify;
-      const prompt = appendInboxBodies(resolvedPrompt, leasedInbox) + (needsConfirmation ?
+      const question = input.replyTo;
+      const needsConfirmation = !question && !!store.getSetting('root') && !this.host.parallel.state(taskId)?.verify;
+      const prompt = appendInboxBodies(resolvedPrompt, leasedInbox) + (question ?
+        '\n本轮只答复协作者 ' + question.assignee + ' 的问题 ' + JSON.stringify(question.helper!.question) +
+        '。最终正文将直接回复对方，原任务继续等待。不要重新派单或交付。若必须由用户决定，用 blocked 具体提问，不代替用户授权。' : needsConfirmation ?
         '\n仅当本任务已全部完成，在最终答复末尾另起一行原样写 ' + completionLine(taskId) +
         '。进度、等待、阻塞时不要写此行。' : '');
       const stream = provider.startTurn(hostSessionId, { turnId, prompt }, activeExec.abortController.signal);
@@ -666,9 +674,11 @@ export class TurnDispatcher {
       activeExec.settling = true;
       if (activeExec.check) await activeExec.check.catch(() => {});
       const answer = finalEv.type === 'turn.completed' ? finalEv.finalText?.trim() || lastMessage : undefined;
-      const next = finalEv.type === 'turn.completed' ? activeExec.next : undefined;
+      const next = finalEv.type === 'turn.completed'
+        ? activeExec.next ?? (question && !answer ? {action:'blocked',text:question.helper!.question!} : undefined)
+        : undefined;
       const unconfirmed = needsConfirmation && !confirmed;
-      const observation = targetDir && answer && !next && !unconfirmed && !outcomeUnknown &&
+      const observation = targetDir && answer && !question && !next && !unconfirmed && !outcomeUnknown &&
         !store.listArtifacts(taskId).some(a => a.attemptId === attemptId) &&
         !store.listWaitGroups({taskId, status:'collecting'}).length
         ? await observeDelivery(targetDir, activeExec) : null;
@@ -716,7 +726,14 @@ export class TurnDispatcher {
             const reminder = '上轮未明确确认交付。核对任务和执行结果，继续未完部分，不重复已做操作。完成后说明结果并附本任务的确认行。';
             if (next?.action === 'blocked' && !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking)) {
               const current = store.getTask(taskId)!;
-              if (['running','ready','waiting_dependency','paused'].includes(current.status)) {
+              const helper = current.helper;
+              const owner = helper && store.getTask(helper.parent);
+              if (helper && owner && owner.waveId === wave.waveId && owner.revision === helper.parentRevision &&
+                  ['running','waiting_dependency','ready','paused','awaiting_human'].includes(owner.status) &&
+                  (current.required && helper.background || store.listDependencies({targetTaskId:taskId})
+                    .some(d => d.requesterTaskId === owner.taskId && d.stage === 'requested'))) {
+                store.updateTask(taskId,{helper:{...helper,question:next.text},...park(current)});
+              } else if (['running','ready','waiting_dependency','paused'].includes(current.status)) {
                 store.createUserInput({inputId:'ui-step-' + attemptId, taskId, attemptId, hostSessionId, isBlocking:true,
                   questions:[{id:'answer', question:next.text}], expiresAt:null,
                   nativeRef:{...fields(bound.openResult,'connectionInstanceId','connectionGeneration'), turnId, nativeRequestId:'step-' + attemptId}});
@@ -728,6 +745,19 @@ export class TurnDispatcher {
               this.host.waitGroupEngine.onHumanBlockResolved(taskId);
             }
 
+            if (question && answer && !next && finalEv.type === 'turn.completed') {
+              const child = store.getTask(question.taskId);
+              const owner = store.getTask(taskId)!;
+              if (child?.helper?.parent === taskId && child.helper.parentRevision === owner.revision &&
+                  child.revision === question.revision && child.helper.question === question.helper?.question &&
+                  (child.status === 'waiting_dependency' || child.status === 'paused' && child.prePauseStatus === 'waiting_dependency')) {
+                store.setSetting('nextStep:' + child.taskId, '委派人回复 ' + answer);
+                store.updateTask(child.taskId, {helper:{...child.helper,question:undefined},
+                  ...(child.status === 'paused' ? {prePauseStatus:'ready'} : {status:'ready'})});
+              }
+              if (owner.status === 'running' || owner.status === 'paused' && owner.prePauseStatus === 'running')
+                store.updateTask(taskId,park(owner));
+            }
             const task = store.getTask(taskId);
             const hasRemainingQueuedResume =
               finalEv.type === 'turn.completed' &&
@@ -750,7 +780,7 @@ export class TurnDispatcher {
             } else if (!next && finalEv.type === 'turn.completed' && store.getSetting(stepKey)) {
               store.setSetting(stepKey,undefined);
             }
-            const delivery = task && !unconfirmed && !next && status === 'awaiting_review' && finalEv.type === 'turn.completed'
+            const delivery = task && !question && !unconfirmed && !next && status === 'awaiting_review' && finalEv.type === 'turn.completed'
               ? collectDelivery(store, task, activeExec!, answer, observation, this.host.parallel)
               : undefined;
             if (delivery === 'delivered') this.host.waitGroupEngine.onTargetTaskSucceeded(taskId);

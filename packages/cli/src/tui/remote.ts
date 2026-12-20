@@ -64,6 +64,7 @@ const verbs = new Set([
 const flags = new Set([
   '--dry-run',
   '--read-only',
+  '--no-repo-write',
   '--apply',
   '--project',
   '--wave',

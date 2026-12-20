@@ -20,7 +20,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   init | workspace list | daemon start|stop
   setup ["team requirements"] [--dry-run]   Ask Chief to configure this workspace
   setup --apply                 Apply the exact preview without a new model call
-  auto "message" [--project <id> [--worker <id>] [--worktree]] [--chief] [--read-only] [--create-workers <id1,id2,...>]
+  auto "message" [--project <id> [--worker <id>] [--worktree]] [--chief] [--read-only | --no-repo-write] [--create-workers <id1,id2,...>]
   consult <project> "review instructions" [--model <id> --effort <level>] [--item <council item>] [--worker <id>]
   auto --wave <id>               Continue a wave
   model catalog [--refresh]     Discover models and reasoning levels on this machine
@@ -32,7 +32,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   project add <project> <path> | project pause|resume|archive <project>
   worker add|pause|resume|retire <project> <agent>
   message <agent> "instruction" | inbox list|reconcile <msgId> <agent> --action <confirm|requeue> [--generation <n>]
-  task report|pause|resume|retry|cancel <task>
+  task report|pause|resume|scratch|retry|cancel <task>
   cancel <wave> | answer <input> "reply" | approve|deny <approval>
   changes [--project <id>] | commit <file>... --message "summary" [--project <id>]
   worktree list|operations|reconcile <intentId> --action <observe|confirm_completed|confirm_aborted> [--write-gen <n>] [--confirmed-stopped]  (--write-gen required for confirm_completed|confirm_aborted)
@@ -116,13 +116,15 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
         });
       }
       if (flags.worktree && (flags.wave || !projectId)) throw new Error('Use --worktree with auto --project');
+      if (flags['no-repo-write'] && (flags.wave || flags.worktree || flags['read-only']))
+        throw new Error('--no-repo-write 只适用于新任务，不能与 --worktree 或 --read-only 同用');
       if (flags['read-only'] && flags.wave) throw new Error('Use --read-only with a new message');
       if (typeof flags.wave === 'string') {
         if (action) throw new Error('Provide a goal or --wave, not both');
         return output('wave.run', { waveId: flags.wave, projectId, requestedWorkerIds });
       }
       if (!action) throw new Error('Enter a message or auto --wave <id>');
-      return output('workspace.submit', { text: args.slice(1).join(' '), projectId, requestedWorkerIds, worker: flags.worker, worktree: flags.worktree === true, chief: flags.chief === true, readOnly: flags['read-only'] === true });
+      return output('workspace.submit', { text: args.slice(1).join(' '), projectId, requestedWorkerIds, worker: flags.worker, worktree: flags.worktree === true, chief: flags.chief === true, readOnly: flags['read-only'] === true, ...(flags['no-repo-write'] && {repoWrite:false}) });
     }
     case 'model': {
       if (!action || action === 'list') return output('model.list');
@@ -168,7 +170,7 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
         retire: action === 'retire',
       });
     case 'task':
-      if (!action || !['report', 'pause', 'resume', 'retry', 'cancel'].includes(action) || !id) throw new Error('task report|pause|resume|retry|cancel <id>');
+      if (!action || !['report', 'pause', 'resume', 'scratch', 'retry', 'cancel'].includes(action) || !id) throw new Error('task report|pause|resume|scratch|retry|cancel <id>');
       return output('task.' + (action === 'resume' ? 'unpause' : action), { taskId: id });
     case 'cancel': return output('wave.cancel', { waveId: action });
     case 'message': return output('workspace.message', { agentId: action, text: args.slice(2).join(' ') });

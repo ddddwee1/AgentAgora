@@ -543,14 +543,14 @@ function showLiveWork() {
   const task = state.tasks?.find(t => t.status === 'running' && t.assignee === agent) ??
     state.tasks?.find(t => t.status === 'running') ??
     state.tasks?.find(t => ['needs_reconciliation','awaiting_human','waiting_dependency','awaiting_review'].includes(t.status)) ??
-    state.tasks?.find(t => t.status === 'ready' && t.progress?.turns);
+    state.tasks?.find(t => t.status === 'ready' && (t.queueReason || t.progress?.turns));
   const active = Object.keys(state.activity ?? {});
   const id = task?.assignee ?? active[0];
   const detail = id && state.activity?.[id];
   if (!task && !detail) { strip.hidden = true; return; }
   const since = detail?.since ?? task?.updatedAt;
   const age = Date.now() - (detail?.at ?? since);
-  const view = [name(id), detail?.phase ?? taskLabel(task), elapsed(Date.now() - since)];
+  const view = [name(id), detail?.phase ?? task.queueReason ?? taskLabel(task), elapsed(Date.now() - since)];
   if (detail) view.push(age >= 120000 ? elapsed(age) + '无新进展' : elapsed(age) + '前更新');
   if (task?.title) view.push(task.title.slice(0, 90));
   strip.hidden = false;
@@ -580,6 +580,8 @@ function taskCard(task) {
     div('cardHead', tag(taskLabel(task), statusTone(task.status)), el('b', '', title)),
     task.title !== title && el('details', '', el('summary', '', '完整任务'), p(task.title)),
     p(task.assignee),
+    task.queueReason && p(task.queueReason, 'warn'),
+    task.repoWrite === false && !task.readOnly && tag('本地仓库只读 · 独立临时目录'),
     task.requestedBy && p('委派人 · ' + task.requestedBy, 'muted'),
     task.deliveryLabel && p(task.deliveryLabel),
     task.fileCount != null && p('可识别变更 · ' + task.fileCount + ' 个文件'),
@@ -626,7 +628,7 @@ function renderSummary() {
   if (expanded && $('summary').querySelector('details')) $('summary').querySelector('details').open = true;
   $('recent').replaceChildren(...(tasks.length
     ? tasks.slice(-5).reverse().map((t) =>
-        listButton(briefTitle(t.title), `${taskLabel(t)} · ${t.assignee}`, () => modal('任务详情', taskCard(t)), 'layers', '', statusTone(t.status)),
+        listButton(briefTitle(t.title), `${t.queueReason || taskLabel(t)} · ${t.assignee}`, () => modal('任务详情', taskCard(t)), 'layers', '', statusTone(t.status)),
       )
     : [p('新任务将在这里显示。')]));
 }
@@ -1134,6 +1136,7 @@ function picker() {
     ['项目资料', '/library list --project ' + currentProject()], ['共享资料', '/library list --scope shared'],
     ['查看项目改动', '/changes --project ' + currentProject()], ['继续目标', '/auto --wave '],
     ['创建 Worker', '/worker add '], ['暂停项目', '/project pause '], ['恢复项目', '/project resume '],
+    ['远端实验或临时构建（本地仓库只读）', '/auto --no-repo-write '],
     ['重试缺少交付物的任务', '/task retry '], ['输入命令', '/'],
   ];
   modal('常用命令',

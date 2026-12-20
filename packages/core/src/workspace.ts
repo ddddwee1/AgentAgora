@@ -126,6 +126,7 @@ export interface Submission {
   setup?: boolean;
   dryRun?: boolean;
   readOnly?: boolean;
+  repoWrite?: boolean;
   worktree?: boolean;
   applyPreview?: boolean;
   projectId?: string;
@@ -166,7 +167,7 @@ export class UserWorkspace {
     if (!text) invalid('EMPTY_GOAL', 'Enter a goal or message');
     if (!input.projectId && (input.worker || input.requestedWorkerIds || input.worktree))
       invalid('PROJECT_REQUIRED', '请用 --project 指定项目');
-    if (input.worktree && (readOnly || input.chief)) invalid('WORKTREE_SCOPE', '独立副本需要可写项目任务');
+    if (input.worktree && (readOnly || input.chief || input.repoWrite === false)) invalid('WORKTREE_SCOPE', '独立副本需要可写项目任务');
     const request = {actorKey:actor,commandId,commandType:'workspace.submit',payload:input};
     let recipient = chief;
     if (!input.setup && !input.chief && !input.projectId) {
@@ -191,7 +192,7 @@ export class UserWorkspace {
         text = addressed[2]!.trim();
       }
       if (org.isAgentBusy(recipient.agentId)) {
-        if (input.readOnly) invalid('MEMBER_BUSY', '成员正在执行任务，请稍后发起只读分析');
+        if (input.readOnly || input.repoWrite === false) invalid('MEMBER_BUSY', '成员正在执行任务，请稍后发起受限任务');
         store.executeIdempotentCommand({...request, handler: () => ({})});
         const reply = await org.intervene(actor, recipient.agentId, text);
         store.updateIdempotentCommandResponse(actor,commandId,{reply});
@@ -202,6 +203,7 @@ export class UserWorkspace {
         worker:recipient.role === 'worker' ? recipient.agentId : undefined};
     }
 
+    if (!input.projectId && input.repoWrite === false) input = {...input,chief:true};
     const projects = store.listProjects('active');
     const root = store.getSetting<string>('root');
     const direct = projects.every(p => p.rootDir === root) ? projects[0] : undefined;
@@ -261,7 +263,7 @@ export class UserWorkspace {
           invalid('CHIEF_SCOPE', '请为工作区外或另有负责人的项目指定项目成员');
         const task = store.createTask({ waveId:wave.waveId, projectId:id, title:text, acceptanceCriteria:text,
           assignee,
-          targetDir:inline ? project.rootDir : null, readOnly });
+          targetDir:inline && input.repoWrite !== false ? project.rootDir : null, readOnly,repoWrite:input.repoWrite });
         if (inline) store.setSetting('chiefTask:' + task.taskId, true);
         if (input.worktree) org.parallel.isolate(task);
         return wave.waveId;

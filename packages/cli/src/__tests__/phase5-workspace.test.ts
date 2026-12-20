@@ -1662,3 +1662,227 @@ it('rejects provisioning without an assignment and rolls back invalid batches be
   expect(a.org.store.listTasks()).toHaveLength(2);
   expect(a.turns).toHaveBeenCalledTimes(3);
 });
+
+it('runs three separately dispatched hardware tasks together with distinct scratch directories and no repository lease', async()=>{
+  const a=await setup(true);
+  const source=realpathSync(dirname(a.repo));
+  let release!:()=>void;
+  const gate=new Promise<void>(ok=>{release=ok;});
+  const running=new Set<string>();
+  const errors:unknown[]=[];
+  a.turns.mockImplementation(async c=>{
+    const id=c.hostSessionId.split(':')[1]!;
+    try {
+      if(id==='chief' && !c.prompt.includes('acceptedResults=')) {
+        for (const agent of ['a','b','c']) a.collaborate(id,{action:'delegate',agent,text:'probe',wait:false,repoWrite:false});
+      } else if(id!=='chief'){
+        const opts=a.open.mock.calls.find(([o])=>o.principal.agentId===id)![0];
+        expect(opts.permissionMode).toBe('yolo');
+        expect(opts.principal.fileScope.writableRoots).toEqual([opts.cwd]);
+        expect(opts.principal.fileScope.sharedReadOnlyDeps).toContain(source);
+        expect(opts.cwd.startsWith(source+'/')).toBe(false);
+        expect(opts.systemPrompt).toContain('本地项目只读');
+        writeFileSync(join(opts.cwd,'check.txt'),id);
+        running.add(opts.cwd);
+        await gate;
+        expect(readFileSync(join(opts.cwd,'check.txt'),'utf8')).toBe(id);
+      }
+    }catch(e){errors.push(e);throw e;}
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done'});
+  });
+  const result=a.cli('auto','parallel','--chief');
+  try{
+    // Background tasks may all enter before Chief settles its own fourth slot.
+    // Keep all three peers blocked until Chief yields its lease and capacity.
+    await vi.waitFor(()=>{
+      const snap=a.org.buildWorkspaceSnapshot('refresh');
+      expect(running.size).toBe(3);
+      expect(snap.tasks.find(t=>t.assignee==='chief')?.status).toBe('waiting_dependency');
+      expect(snap.scheduler.execution.active).toBe(3);
+      expect(snap.tasks.filter(t=>t.status==='running' && t.repoWrite===false)).toHaveLength(3);
+      expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
+    },{timeout:3500});
+    expect(a.org.store.listWorktreeRecords()).toHaveLength(0);
+  }finally{release();}
+  expect((await result).code).toBe(0);
+  expect(errors).toEqual([]);
+  expect(a.turns).toHaveBeenCalledTimes(5);
+  for (const dir of running) expect(existsSync(dir)).toBe(false);
+});
+
+it('keeps ordinary writes exclusive, exposes the actual holder, and allows a scratch peer in the same batch',async()=>{
+  const a=await setup();
+  let release!:()=>void;
+  const gate=new Promise<void>(ok=>{release=ok;});
+  const {store}=a.org;
+  const {waveId}=store.createWave({goal:'mixed'});
+  a.handoff('chief',{action:'delegate',waveId,projectId:'p',worktree:false,text:'run',
+    members:[{id:'pm'},{id:'named'},{id:'probe',repoWrite:false}]});
+  a.turns.mockImplementation(async c=>{
+    await gate;
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done'});
+  });
+  const result=a.cli('auto','--wave',waveId);
+  try{
+    await vi.waitFor(()=>expect(a.turns.mock.calls.length).toBe(2),{timeout:3000});
+    const snap=a.org.buildWorkspaceSnapshot('refresh');
+    expect(snap.tasks.find(t=>t.assignee==='p/probe')).toMatchObject({status:'running',repoWrite:false});
+    const locks=store.listDirectoryLocks();
+    expect(locks).toHaveLength(1);
+    const queued=snap.tasks.filter(t=>t.status==='ready');
+    expect(queued).toHaveLength(1);
+    expect(queued[0]!.queueReason).toBe('等待 '+locks[0]!.holderAgentId+' 释放目录写锁');
+    expect((await a.cli('task','scratch',locks[0]!.taskId)).code).not.toBe(0);
+    expect((await a.cli('task','scratch',queued[0]!.taskId)).code).toBe(0);
+    await vi.waitFor(()=>expect(a.turns).toHaveBeenCalledTimes(3));
+    expect(store.listDirectoryLocks().map(l=>l.holderAgentId)).toEqual([locks[0]!.holderAgentId]);
+    expect(a.org.buildWorkspaceSnapshot('refresh').tasks.find(t=>t.taskId===queued[0]!.taskId)?.queueReason).toBeUndefined();
+  }finally{release();}
+  expect((await result).code).toBe(0);
+  expect(store.listDirectoryLocks()).toHaveLength(0);
+  expect(a.org.buildWorkspaceSnapshot().tasks.every(t=>!t.queueReason)).toBe(true);
+});
+
+it('inherits repository restrictions without escalating strict reads or allowing a write worktree',async()=>{
+  const a=await setup(true);
+  const errors:unknown[]=[];
+  a.turns.mockImplementation(async c=>{
+    const id=c.hostSessionId.split(':')[1]!;
+    try{
+      if(id==='chief' && !c.prompt.includes('acceptedResults=')){
+        const task={action:'delegate',agent:'peer',text:'remote'};
+        for (const patch of [{scopeDir:'.'},{worktree:true},{repoWrite:true},{members:[{id:'peer',repoWrite:true}],agent:undefined}])
+          expect(()=>a.collaborate(id,{...task,...patch})).toThrow();
+        expect(a.org.store.getPrincipal('main/peer')).toBeNull();
+        a.collaborate(id,task);
+        a.collaborate(id,{action:'ask',agent:'audit',text:'read only',required:true});
+      }
+      if(id==='main/peer') {
+        expect(()=>a.collaborate(id,{action:'delegate',text:'bad',agent:'new',repoWrite:true})).toThrow();
+        expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
+        await expect(a.org.verifyCurrentTask(a.org.store.getPrincipal(id)!,'build')).rejects.toThrow();
+      }
+    }catch(e){errors.push(e);throw e;}
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done'});
+  });
+  const r=await a.cli('auto','--no-repo-write','experiment');
+  expect(errors).toEqual([]);
+  expect(r.code,r.err).toBe(0);
+  const opts=(id:string)=>a.open.mock.calls.find(([o])=>o.principal.agentId===id)![0];
+  expect(opts('chief').permissionMode).toBe('yolo');
+  expect(opts('main/peer').permissionMode).toBe('yolo');
+  expect(opts('main/audit').permissionMode).toBe('plan');
+  expect(opts('main/audit').principal.fileScope.writableRoots).toEqual([]);
+  expect(a.org.store.listWorktreeRecords()).toHaveLength(0);
+  expect((await a.cli('auto','--project','main','--worktree','--no-repo-write','bad')).code).not.toBe(0);
+  expect((await a.cli('auto','--read-only','--no-repo-write','bad')).code).not.toBe(0);
+});
+
+it('can narrow an idle task, keep scratch across handoff, and resume under the same ID',async()=>{
+  const a=await setup();
+  const {waveId}=a.org.store.createWave({goal:'test'});
+  const {taskId}=a.org.store.createTask({waveId,projectId:'p',assignee:'p/named',title:'test',acceptanceCriteria:'ok'});
+  expect((await a.cli('task','pause',taskId)).data.paused).toBe(true);
+  expect((await a.cli('task','scratch',taskId)).data).toMatchObject({repoWrite:false,status:'paused'});
+  await a.restart();
+  expect(a.org.store.getTask(taskId)).toMatchObject({repoWrite:false,status:'paused'});
+  await a.cli('task','resume',taskId);
+  a.turns.mockImplementationOnce(async c=>{
+    writeFileSync(join(a.open.mock.calls.at(-1)![0].cwd,'progress'),'preserved');
+    a.collaborate('p/named',{action:'blocked',text:'continue?'});
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:1,finalText:'progress'});
+  });
+  expect((await a.cli('auto','--wave',waveId)).data.status).toBe('awaiting_human');
+  const dir=a.open.mock.calls.at(-1)![0].cwd;
+  const input=a.org.store.listUserInputs({status:'pending'})[0]!;
+  await a.restart();
+  expect(readFileSync(join(dir,'progress'),'utf8')).toBe('preserved');
+  expect((await a.cli('answer',input.inputId,'continue')).code).toBe(0);
+  expect(a.open.mock.calls.at(-1)![0].cwd).toBe(dir);
+  expect(existsSync(dir)).toBe(false);
+  expect(a.org.store.getTask(taskId)?.status).toBe('succeeded');
+});
+
+it('lets a waiting owner answer two peers privately without releasing the join or issuing new tasks',async()=>{
+  const a=await setup(true);
+  const replies: Record<string,string>={};
+  let sent=false;
+  a.turns.mockImplementation(async c=>{
+    const agent=c.hostSessionId.split(':')[1]!;
+    let finalText='delivered';
+    if(agent==='chief') {
+      if(!sent) {
+        sent=true;
+        a.collaborate(agent,{action:'review',members:[{id:'aa'},{id:'bb'}],text:'check',required:true,wait:false});
+      } else if(c.prompt.includes('本轮只答复协作者')) {
+        finalText=c.prompt.includes('question-aa') ? 'answer-aa' : 'answer-bb';
+      }
+    } else if(c.prompt.includes('委派人回复')) {
+      replies[agent]=c.prompt;
+    } else {
+      a.collaborate(agent,{action:'blocked',text:'question-'+agent.split('/')[1]});
+      finalText='need help';
+    }
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText});
+  });
+  const r=await a.cli('auto','help peers','--chief');
+  expect(r.data.status,r.err).toBe('succeeded');
+  expect(replies['main/aa']).toContain('answer-aa');
+  expect(replies['main/aa']).not.toContain('answer-bb');
+  expect(replies['main/bb']).toContain('answer-bb');
+  expect(replies['main/bb']).not.toContain('answer-aa');
+  expect(a.org.store.listUserInputs()).toHaveLength(0);
+  expect(a.org.store.listTasks()).toHaveLength(3);
+  expect(a.org.store.listArtifacts().map(t=>t.evidence)).toEqual(['delivered','delivered','delivered']);
+  expect(a.org.store.listWaitGroups()).toHaveLength(1);
+  expect(a.turns).toHaveBeenCalledTimes(8);
+});
+
+it('escalates real decisions via the original owner and returns the answer after restart',async()=>{
+  const a=await setup(true);
+  let ownerTurns=0;
+  a.turns.mockImplementation(async c=>{
+    const agent=c.hostSessionId.split(':')[1]!;
+    let finalText='done';
+    if(agent==='chief') {
+      if(++ownerTurns===1) a.collaborate(agent,{action:'review',agent:'aa',text:'check',required:true});
+      else if(ownerTurns===2) a.collaborate(agent,{action:'blocked',text:'user decision?'});
+      else if(c.prompt.includes('human_answers') && c.prompt.includes('allow-red')) finalText='use red';
+    } else if(!c.prompt.includes('委派人回复')) a.collaborate(agent,{action:'blocked',text:'red or blue?'});
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText});
+  });
+  const r=await a.cli('auto','ask owner','--chief');
+  expect(r.data.status).toBe('awaiting_human');
+  const [pending]=a.org.store.listUserInputs({status:'pending'});
+  expect(pending?.questions[0]).toMatchObject({question:'user decision?'});
+  expect(a.org.store.getTask(pending!.taskId)?.assignee).toBe('chief');
+  await a.restart();
+  expect((await a.cli('answer',pending!.inputId,'allow-red')).code).toBe(0);
+  expect(a.turns.mock.calls.at(-2)![0].prompt).toContain('委派人回复 use red');
+  expect(a.org.store.listArtifacts()).toHaveLength(2);
+  expect(ownerTurns).toBe(4);
+});
+
+it('preserves a paused requester when the delegator answers mid-pause',async()=>{
+  const a=await setup(true);
+  let child='',wave='';
+  a.turns.mockImplementation(async c=>{
+    const agent=c.hostSessionId.split(':')[1]!;
+    if(!child) {
+      child=a.collaborate('chief',{action:'review',agent:'aa',text:'check',required:true}).taskIds[0]!;
+      wave=a.org.store.getTask(child)!.waveId;
+    } else if(c.prompt.includes('本轮只答复协作者')) {
+      a.org.waitGroupEngine.pauseTask('user:cli','pause-child',child);
+    } else if(agent==='main/aa' && !c.prompt.includes('委派人回复')) {
+      a.collaborate(agent,{action:'blocked',text:'which file?'});
+    }
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:1,finalText:'file-a'});
+  });
+  await a.cli('auto','test pause','--chief');
+  expect(a.org.store.getTask(child)).toMatchObject({status:'paused',prePauseStatus:'ready'});
+  expect(a.org.store.listArtifacts()).toHaveLength(0);
+  await a.cli('task','resume',child);
+  expect((await a.cli('auto','--wave',wave)).code).toBe(0);
+  expect(a.turns.mock.calls.at(-2)![0].prompt).toContain('委派人回复 file-a');
+  expect(a.turns).toHaveBeenCalledTimes(5);
+});

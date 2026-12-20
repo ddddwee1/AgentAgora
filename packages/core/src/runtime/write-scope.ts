@@ -19,6 +19,7 @@ export function narrowScope(roots: readonly string[], path: string) {
 }
 
 export function writeRoot(store: WorkspaceStateStore, principal: AgentPrincipal, task: StoredTask) {
+  if (task.repoWrite === false) return null;
   const base = principal.fileScope.writableRoots[0];
   if (task.targetDir || !base || principal.role === 'chief' || store.getSetting('autoTree:' + task.taskId))
     return task.targetDir ?? base ?? null;
@@ -58,7 +59,7 @@ export function canLeadProject(agent: AgentPrincipal, project: ProjectRecord) {
 }
 
 export function canWriteTask(store: WorkspaceStateStore, task: StoredTask, agent: AgentPrincipal, dir: string) {
-  if (task.readOnly || task.assignee !== agent.agentId) return false;
+  if (task.readOnly || task.repoWrite === false || task.assignee !== agent.agentId) return false;
   if (agent.role === 'chief') {
     const project = store.getProject(task.projectId);
     return !!project && store.getSetting('chiefTask:' + task.taskId) === true && project.rootDir === dir && canLeadProject(agent, project);

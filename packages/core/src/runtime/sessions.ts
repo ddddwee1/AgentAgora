@@ -1,4 +1,5 @@
 import { canWriteTask } from './write-scope.js';
+import { openScratch } from './scratch.js';
 import { fields } from '../support.js';
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
@@ -303,12 +304,17 @@ export class SessionRegistry {
       freshPrincipal.projectId &&
       this.host.store.getSetting<string[]>('org.frozen')?.includes(freshPrincipal.projectId),
     );
+    const automatic = (binding.permissionMode ?? this.host.config.runtime.defaultPermissionMode) === 'yolo';
+    const source = (task && task.repoWrite === false && this.host.store.getProject(task.projectId)?.rootDir) || fileScope.projectRoots[0]!;
+    const scratch = task && task.repoWrite === false && !task.readOnly && automatic && !isConsultTask && !setupOnly
+      ? openScratch(this.host.store, task.taskId, source) : undefined;
+    const writable = scratch ?? writeDir;
     const readOnlySession =
       setupOnly ||
       isConsultTask ||
       isolationContext?.profile === 'coord_readonly' ||
-      !writeDir;
-    const desiredCwd = writeDir ?? fileScope.projectRoots[0]!;
+      !writable;
+    const desiredCwd = writable ?? fileScope.projectRoots[0]!;
     const canonicalDesiredCwd = canonicalCwd(desiredCwd);
 
     const sessionProfile: SessionProfile = setupOnly
@@ -328,13 +334,14 @@ export class SessionRegistry {
           ? (isConsultTask ? 'consult:' + contextTaskId : 'task:' + contextTaskId)
           : 'coord:direct';
 
-    const automatic = (binding.permissionMode ?? this.host.config.runtime.defaultPermissionMode) === 'yolo';
     const effectivePermissionMode = readOnlySession || !automatic ? 'plan' as const : 'yolo' as const;
     const effectiveSystemPrompt = setupOnly ? teamInstructions : [
       isConsultTask ? [binding.systemPrompt,
         '你是独立只读审阅者 ' + freshPrincipal.agentId + '。按指定材料评审，必要时独立核实影响结论的事实。回复 Chief 阻塞问题、最小改进建议和未验证项，无需派单或复述草案。'
       ].filter(Boolean).join('\n') : roleInstructions(freshPrincipal, binding.systemPrompt),
-      contextTaskId && !isConsultTask && '任务中进度不算交付。未完请在本轮继续做，确需换轮用 agora_collaborate(action=continue,text=下一步)，需用户回答用 blocked 提问。派单收到 taskIds 后必要协作会自动等待。未收到编号应修正请求，不能声称已经派单。',
+      contextTaskId && !isConsultTask && '任务中进度不算交付。未完请在本轮继续做，确需换轮用 agora_collaborate(action=continue,text=下一步)，受阻用 blocked 提问，先由委派人答复。涉及用户决策或授权须逐级询问，不能代替用户同意。派单收到 taskIds 后必要协作会自动等待。未收到编号应修正请求，不能声称已经派单。',
+      !isConsultTask && !setupOnly && '派单按实际写入选范围：只查资料用 ask/review；本地仓库只读、需临时构建或授权远端实验用 delegate + repoWrite:false，可并行；改仓库才申请写锁，能缩小则传 scopeDir。wait:false 只表示后台派单。',
+      scratch && '本地项目只读，源码根目录 ' + JSON.stringify(source) + '。当前目录是本任务专属临时目录，脚本与构建放在这里，任务结束自动清理。可按用户授权执行远端操作。不得修改本地项目、提交、推送或向下授予仓库写权限。',
       chatDelivery,
       effectivePermissionMode === 'plan' && '可联网核验。对本机和获准的远端环境仅做只读检查，不改文件或环境。',
       binding.engineKind === 'agy-acp' && '仅对用户授权的 SSH 类命令，首次调用 run_command 即用 BypassSandbox=true 请求单次执行，单独运行。其他联网命令在沙箱内运行。',
@@ -345,6 +352,7 @@ export class SessionRegistry {
     if (freshPrincipal.role === 'chief' && !setupOnly && !contextTaskId) {
       for (const p of this.host.store.listProjects('active')) shared.add(p.rootDir);
     }
+    if (scratch) shared.add(source);
     shared.delete(desiredCwd);
     const sessionPrincipal = {
       ...freshPrincipal,
@@ -352,7 +360,7 @@ export class SessionRegistry {
         ...fileScope,
         projectRoots: [desiredCwd],
         sharedReadOnlyDeps: [...shared].sort(),
-        writableRoots: writeDir ? [writeDir] : [],
+        writableRoots: writable ? [writable] : [],
       },
     };
     const resolvedMcpServers = setupOnly
@@ -385,7 +393,7 @@ export class SessionRegistry {
         setupOnly,
         cwd: canonicalDesiredCwd,
         sharedReadOnlyDeps: sessionPrincipal.fileScope.sharedReadOnlyDeps,
-        writableRoots: writeDir ? [canonicalCwd(writeDir)] : [],
+        writableRoots: writable ? [canonicalCwd(writable)] : [],
         permissionMode: effectivePermissionMode,
         autoApproveDelivery,
         checks: this.host.store.getSetting('local.checks'),

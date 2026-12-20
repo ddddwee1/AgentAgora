@@ -43,6 +43,7 @@ const helpRows = [
   '/upgrade auto on 或 off  交付成功后自动发布并升级',
   'R  打开远程分享面板      p  编辑引擎与角色预设',
   '/auto --read-only  只读分析，不创建工作副本',
+  '/auto --no-repo-write  远端实验或临时构建，本地仓库只读',
   '/library search 关键词  查已发布知识，--scope project 查草稿',
   '/library list  查看知识、工具和技能文件',
   'q  退出界面并断开分享，后台任务继续运行。',
@@ -187,6 +188,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     '退出 TUI 即断开。按 R 确认，Esc 返回。',
   ] : task ? [
     '执行人  ' + task.assignee + ' · ' + taskLabel(task),
+    ...(task.queueReason ? [task.queueReason] : []),
+    ...(task.repoWrite === false && !task.readOnly ? ['本地仓库只读 · 独立临时目录'] : []),
     ...(task.status === 'running' && state.activity?.[task.assignee] ? [
       state.activity[task.assignee]!.phase + ' · 上次进展 ' + Math.max(0, Math.floor((now - state.activity[task.assignee]!.at) / 1000)) + ' 秒前'] : []),
     ...(task.progress ? [task.progress.turns + ' 轮 · 累计执行 ' + Math.round(task.progress.elapsedMs / 1000) + ' 秒',
@@ -382,7 +385,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
         return (
           <Box key={t.taskId} height={1} ref={bind({ click: () => { setTaskId(t.taskId); open('task'); } })}>
             <Text wrap="truncate-end"><Text color={tone}>{taskLabel(t)} </Text>
-              {fit(t.assignee + '  ' + t.title, width - 7)}</Text>
+              {fit(t.assignee + '  ' + (t.queueReason ?? t.title), width - 7)}</Text>
           </Box>
         );
       });

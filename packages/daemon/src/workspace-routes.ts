@@ -76,7 +76,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       ws.models.refresh();
       return userWorkspace.submit(actorKey, commandId, {
         text: String(p.text ?? ''),
-        worktree: p.worktree === true, readOnly: p.readOnly === true,
+        worktree: p.worktree === true, readOnly: p.readOnly === true, ...(p.repoWrite === false && {repoWrite:false}),
         projectId: typeof p.projectId === 'string' ? p.projectId : undefined,
         requestedWorkerIds: p.requestedWorkerIds as string[] | undefined,
         worker: typeof p.worker === 'string' ? p.worker : undefined,
@@ -233,6 +233,14 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         },
       });
       return receipt.result;
+    }
+    case 'task.scratch': {
+      const taskId = String(p.taskId);
+      return store.executeIdempotentCommand({actorKey,commandId,commandType:'task.scratch',payload:{taskId},
+        handler:()=> {
+          const {status} = store.restrictToScratch(taskId);
+          return {taskId,status,repoWrite:false};
+        }}).result;
     }
     case 'task.pause':
       return ws.waitGroupEngine.pauseTask(actorKey, commandId, String(p.taskId));

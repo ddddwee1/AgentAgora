@@ -28,43 +28,41 @@ function advisoryFailure(store: WorkspaceStateStore, dep: StoredDependency) {
     TERMINAL_FAILED_TASK_STATUSES.has(target.status);
 }
 
-// Both prompt assembly and on-demand reads use the same adopted-edge and current-version checks.
+// Only adopted replies are injected automatically. Reading a peer report never joins its task.
 export function acceptedDependencyResults(store: WorkspaceStateStore, task: StoredTask,
-  resumedGroups?: ReadonlySet<string>, evidenceRef?: string, recover = false) {
+  resumedGroups?: ReadonlySet<string>, recover = false) {
   const targets = new Map<string, boolean>();
   for (const dep of store.listDependencies({ requesterTaskId: task.taskId })) {
     if (!dep.targetTaskId || (dep.stage !== 'adopted' && !advisoryFailure(store, dep))) continue;
     const current = !resumedGroups || resumedGroups.has(dep.waitGroupId);
-    if (current || recover || evidenceRef) targets.set(dep.targetTaskId, current || !!targets.get(dep.targetTaskId));
+    if (current || recover) targets.set(dep.targetTaskId, current || !!targets.get(dep.targetTaskId));
   }
   const results = [];
-  // Bound automatic prompt injection only. Explicit evidence retrieval always returns the full record.
-  let remaining = resumedGroups && !evidenceRef ? 8192 : Infinity;
+  let remaining = 8192;
   // New results get the prompt space first. Keep previous long reports by reference.
   for (const [taskId, current] of [...targets].sort((a,b) => Number(b[1]) - Number(a[1]))) {
     const child = store.getTask(taskId);
     if (!child || child.waveId !== task.waveId || (child.helper?.parent !== task.taskId &&
         (child.projectId !== task.projectId || child.projectEpoch !== task.projectEpoch))) continue;
     if (child.status !== 'succeeded') {
-      if (!evidenceRef && current && !child.required && child.helper?.parent === task.taskId &&
+      if (current && !child.required && child.helper?.parent === task.taskId &&
           TERMINAL_FAILED_TASK_STATUSES.has(child.status)) results.push({taskId,author:child.assignee,status:child.status,advisory:true});
       continue;
     }
     const art = store.listArtifacts(taskId).at(-1);
-    if (!art || (evidenceRef && art.artifactId !== evidenceRef) ||
-        findTargetTaskInvalidation(store, taskId)) continue;
+    if (!art || findTargetTaskInvalidation(store, taskId)) continue;
     const material = reviewMaterial(store,child,art.attemptId);
     const entry = {taskId,versionRef:art.versionRef,author:child.assignee,...(material && {material})};
     const size = art.evidence?.length ?? 0;
     const review = child.helper?.action === 'review' || !!material;
-    if (!evidenceRef && ((!current && size > 512) || (review && size > 1024) ||
-        size > remaining || art.evidence?.includes(clippedReply))) {
+    if ((!current && size > 512) || (review && size > 1024) ||
+        size > remaining || art.evidence?.includes(clippedReply)) {
       const preview = current && remaining > 0 ? art.evidence?.slice(0, Math.min(remaining, 384)) : undefined;
       remaining -= preview?.length ?? 0;
       results.push({ ...entry, evidenceRef: art.artifactId, ...(preview ? { preview } : {}) });
     } else {
       remaining -= size;
-      results.push({ ...entry, evidence: evidenceRef ? store.readEvidence(art) : art.evidence });
+      results.push({ ...entry, evidence: art.evidence });
     }
   }
   return results;
@@ -92,6 +90,22 @@ function invalidTarget(store: WorkspaceStateStore, rows: ReturnType<WorkspaceSta
       return error('TARGET_TASK_NOT_ACCEPTED','has no valid delivery at its current revision');
   }
   return null;
+}
+
+// The index and full-text read see exactly the same live deliveries, including
+// the same stale-revision and worktree checks as an automatic resume.
+export function visibleResults(store: WorkspaceStateStore, task: StoredTask, evidenceRef?: string) {
+  const adopted = new Set(store.listDependencies({requesterTaskId:task.taskId})
+    .filter(d => d.stage === 'adopted').map(d => d.targetTaskId));
+  return store.readableVersions(task, evidenceRef).flatMap(row => {
+    if (invalidTarget(store,[row]) || (evidenceRef && row.artifact !== evidenceRef)) return [];
+    const taskId = String(row.id);
+    const entry = {taskId, author:row.author, versionRef:row.version, evidenceRef:row.artifact, adopted:adopted.has(taskId)};
+    if (!evidenceRef) return [{...entry,evidence:undefined}];
+    const art = store.getArtifact(evidenceRef)!;
+    const material = reviewMaterial(store,store.getTask(taskId)!,art.attemptId);
+    return [{...entry, ...(material && {material}), evidence:store.readEvidence(art)}];
+  });
 }
 
 export function findTargetTaskInvalidation(store: WorkspaceStateStore, targetTaskId: string) {

@@ -44,7 +44,7 @@ export const schema = {
     task_id: text, wave_id: text, workspace_id: text, project_id: text, project_epoch: one, title: text, required: one,
     assignee: text, acceptance_criteria: text, status: text, pre_pause_status: optionalText,
     paused_at: optionalInt, revision: one, target_dir: optionalText, ...timestamps,
-    read_only: zero, helper_json: optionalText,
+    read_only: zero, repo_write: one, helper_json: optionalText,
   }),
   wait_groups: table('wait_group_id', {
     wait_group_id: text, workspace_id: text, task_id: text, task_revision: integer, origin_turn_id: text,

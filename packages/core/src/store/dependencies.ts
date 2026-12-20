@@ -1,7 +1,7 @@
 import { openWorktreePredicate } from './schema.js';
 import { required, fields } from '../support.js';
 import type { ResumeIntent, WaitGroup, WaitGroupStatus } from '@agora/protocol';
-import type { StoredDependency } from './records.js';
+import type { StoredDependency, StoredTask } from './records.js';
 import { randomUUID } from 'node:crypto';
 import { SqlStore, type Input, type Patch } from './sql-store.js';
 
@@ -15,8 +15,29 @@ export abstract class DependenciesStore extends SqlStore {
        (requester_task_id=? OR wait_group_id=?)`;
     const args = input.targetTaskId ? [input.targetTaskId] :
       [this.workspaceId,input.requesterTaskId ?? null,input.waitGroupId ?? null];
+    return this.versions(ids,args);
+  }
+
+  readableVersions(reader: StoredTask, ref?: string) {
+    // Project identity, not the path on disk, determines who shares a goal.
+    // Private consultations and cross-project replies stay with their requester.
+    return this.versions(`SELECT t.task_id AS id FROM tasks t
+      JOIN projects p ON p.workspace_id=t.workspace_id AND p.project_id=t.project_id AND p.epoch=t.project_epoch
+      WHERE t.workspace_id=? AND t.status='succeeded' AND p.status='active'
+        AND (? IS NULL OR t.task_id=(SELECT task_id FROM artifacts WHERE workspace_id=t.workspace_id AND artifact_id=?))
+        AND ((t.project_id=? AND t.project_epoch=? AND (t.wave_id=? OR t.assignee=?)
+              AND NOT EXISTS (SELECT 1 FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='consult:' || t.task_id))
+          OR (t.wave_id=? AND json_extract(t.helper_json,'$.parent')=?
+              AND EXISTS (SELECT 1 FROM dependencies WHERE workspace_id=t.workspace_id
+                AND requester_task_id=? AND target_task_id=t.task_id AND stage='adopted')))`,
+      [this.workspaceId,ref ?? null,ref ?? null,reader.projectId,reader.projectEpoch ?? 1,reader.waveId,
+       this.one('principals',{agentId:reader.assignee})?.ownerWaveId ? null : reader.assignee,
+       reader.waveId,reader.taskId,reader.taskId]);
+  }
+
+  private versions(ids: string, args: (string | number | null)[]) {
     return this.db.prepare(`WITH targets AS (${ids})
-      SELECT x.id, t.status, t.revision, a.artifact_id AS artifact, a.version_ref AS version,
+      SELECT x.id, t.assignee AS author, t.status, t.revision, a.artifact_id AS artifact, a.version_ref AS version,
         a.verdict, p.task_revision AS produced, p.status AS attempt,
         EXISTS(SELECT 1 FROM execution_intents WHERE workspace_id=t.workspace_id AND task_id=x.id
           AND status='needs_reconciliation') AS reconciling,

@@ -54,7 +54,7 @@ export class WorkspaceStateStore extends SqlStore {
 
   /** Captures a consistent point-in-time snapshot (`snapshotSeq = N`) for `agora attach` catch-up. */
   buildSnapshot(scheduler: PoolStatusSnapshot, residentAgentIds: readonly string[] = [],
-    view?: 'tui' | 'refresh'): WorkspaceSnapshot {
+    view?: 'tui' | 'refresh', queueReason?: (task:StoredTask)=>string|undefined): WorkspaceSnapshot {
     return this.readSnapshot(() => {
       const snapshotSeq = this.getLatestWorkspaceSeq();
       const outputRows = view === 'refresh' ? [] : this.db.prepare(
@@ -96,7 +96,9 @@ export class WorkspaceStateStore extends SqlStore {
         capturedAt: this.clock.now(),
         scheduler,
         waves: view ? [] : this.listWaves().map(({ activeIntervalStartedAt: _a, cancelledByUser: _c, ...w }) => w),
-        tasks: tasks.map(({ prePauseStatus: _p, pausedAt: _pa, targetDir: _td, helper: _h, ...task }): Task => {
+        tasks: tasks.map((stored): Task => {
+          const { prePauseStatus: _p, pausedAt: _pa, targetDir: _td, helper: _h, ...task } = stored;
+          if (task.status === 'ready' && queueReason) task.queueReason = queueReason(stored);
           task.progress = meta.get('usage:task:' + task.taskId) as Task['progress'];
           const {artifactId: _id, ...delivery} = facts.get(task.taskId)!;
           Object.assign(task, delivery);

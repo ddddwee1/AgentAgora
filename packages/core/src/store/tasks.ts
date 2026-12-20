@@ -35,7 +35,7 @@ export abstract class TasksStore extends SqlStore {
 
   createTask(params: Input<StoredTask,
     'waveId' | 'projectId' | 'title' | 'assignee' | 'acceptanceCriteria',
-    'readOnly' | 'taskId' | 'required' | 'status' | 'targetDir' | 'helper'>): StoredTask {
+    'readOnly' | 'repoWrite' | 'taskId' | 'required' | 'status' | 'targetDir' | 'helper'>): StoredTask {
     const now = this.clock.now();
     if (this.one('projects', { projectId: params.projectId })?.status === 'draining')
       throw new Error('项目正在重组，暂不接受新任务');
@@ -48,17 +48,31 @@ export abstract class TasksStore extends SqlStore {
       taskId, ...fields(params, 'waveId', 'projectId', 'assignee'), required: params.required !== false, status,
     };
     const readOnly = !!(params.readOnly || this.getSetting<boolean>('readOnly.wave:' + params.waveId));
+    const repoWrite = params.repoWrite !== false;
+    if (!repoWrite && params.targetDir) throw new Error('本地仓库只读任务不能指定写入目录');
     this.insert('tasks', {
-      readOnly, helper: params.helper,
+      readOnly, repoWrite, helper: params.helper,
       ...task, projectEpoch: this.one('projects', { projectId: params.projectId })?.epoch ?? 1, title: params.title, acceptanceCriteria: params.acceptanceCriteria, prePauseStatus: null, pausedAt: null,
       revision: 1, targetDir: params.targetDir ?? null, createdAt: now, updatedAt: now,
     });
-    this.appendEvent('task.created', { ...task, readOnly, ...(params.helper?.background && {background: true}) });
+    this.appendEvent('task.created', { ...task, readOnly, ...(!repoWrite && {repoWrite}), ...(params.helper?.background && {background: true}) });
     return this.getTask(taskId)!;
   }
 
   getTask(taskId: string): StoredTask | null {
     return this.one('tasks', { taskId });
+  }
+
+  restrictToScratch(taskId: string) {
+    const task = required(this.getTask(taskId), 'Task', taskId);
+    if (task.readOnly || task.repoWrite === false) return task;
+    if (!['ready','paused','awaiting_human'].includes(task.status) || task.targetDir ||
+        this.getSetting('autoTree:' + taskId) || this.getSetting('narrowScope:' + taskId) ||
+        this.db.prepare("SELECT 1 FROM attempts WHERE workspace_id=? AND task_id=? AND status IN ('running','cancelling','needs_reconciliation')")
+          .get(this.workspaceId,taskId)) throw new Error('只能收窄未在执行且未绑定工作副本的任务权限');
+    this.patch('tasks','task_id',taskId,{repoWrite:false},['repoWrite'],this.clock.now());
+    this.appendEvent('task.updated', {taskId, waveId:task.waveId, assignee:task.assignee, status:task.status, repoWrite:false});
+    return this.getTask(taskId)!;
   }
 
   recordReviewRead(task: StoredTask, attemptId: string, revision: number) {

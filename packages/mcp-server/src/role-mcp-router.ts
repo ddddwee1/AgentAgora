@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { AgentPrincipal } from '@agora/protocol';
 import { formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, catalogChoice, hasLibrary, readLibrary, acceptedDependencyResults, taskChecks, collaborate, teamInstructions, PolicyForbiddenError, writeBoardItem, messageText, sharedBoard, RevisionConflictError, projectDocument,
+  type AgoraOrchestrator, catalogChoice, hasLibrary, readLibrary, visibleResults, taskChecks, collaborate, teamInstructions, PolicyForbiddenError, writeBoardItem, messageText, sharedBoard, RevisionConflictError, projectDocument,
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
 import { sessionCatalog, type McpToolDescriptor } from './catalog.js';
@@ -45,8 +45,8 @@ export class RoleScopedMcpRouter {
     const readOnly = org.isReadOnlyTask(task);
     return sessionCatalog(role,readOnly ? 'readonly' : 'task',{
       library:role!=='chief' && hasLibrary(org.parallel.state(task.taskId) ? task.targetDir ?? undefined : store.getProject(task.projectId)?.rootDir),
-      verify, frozen, checks:taskChecks(store,task,readOnly), saveDocument:org.canSaveDocument(agentId,task),
-      commit:!readOnly && (verify || !!store.getSetting('narrowScope:'+task.taskId) || !!org.parallel.state(task.taskId)),
+      repoWrite:task.repoWrite, verify, frozen, checks:taskChecks(store,task,readOnly), saveDocument:org.canSaveDocument(agentId,task),
+      commit:!readOnly && task.repoWrite !== false && (verify || !!store.getSetting('narrowScope:'+task.taskId) || !!org.parallel.state(task.taskId)),
     });
   }
 
@@ -109,27 +109,32 @@ export class RoleScopedMcpRouter {
           const limit = Number.isSafeInteger(args.limit) ? Math.max(1,Math.min(200,Number(args.limit))) : 20;
           return {scopeId,messages:store.listChannelMessages(scopeId,limit,policyGate.channelStart(scopeId),actorKey)};
         }
-        if (Object.keys(args).some(k => k !== 'view' && k !== 'evidenceRef') ||
+        if (Object.keys(args).some(k => k !== 'view' && k !== 'evidenceRef' &&
+            !(args.evidenceRef !== undefined && (k === 'offset' || k === 'limit'))) ||
             (view !== undefined && (args.evidenceRef !== undefined || typeof view !== 'string' || !['tasks','history','roster','results'].includes(view))))
           throw new PolicyForbiddenError('请选择 tasks、history、roster、results 或单传 evidenceRef');
-        if (view === 'results') {
+        if (view === 'results' || args.evidenceRef !== undefined) {
           const task = execution && store.getTask(execution.taskId);
-          if (!task || task.assignee!==principal.agentId) throw new PolicyForbiddenError('只可查询当前任务的协作记录');
-          return {results:acceptedDependencyResults(store,task,new Set(),undefined,true)};
+          if (!task || task.status !== 'running' || task.assignee !== principal.agentId ||
+              (task.projectEpoch ?? 1) !== store.getProject(task.projectId)?.epoch)
+            throw new PolicyForbiddenError('只可查询当前任务的协作记录');
+          if (view === 'results') return {results:visibleResults(store,task)};
+          const ref = text('evidenceRef');
+          const result = ref && visibleResults(store,task,ref)[0];
+          if (!result) throw new PolicyForbiddenError('交付物已失效或未共享给当前任务，请用 view=results 核对可见引用');
+          if (args.offset === undefined && args.limit === undefined) return result;
+          const {offset=0,limit=6000} = args;
+          if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 ||
+              typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1)
+            throw new PolicyForbiddenError('offset 必须是非负整数，limit 必须是正整数');
+          const body = result.evidence ?? '';
+          return {...result,offset,total:body.length,evidence:body.slice(offset,offset+limit)};
         }
         if (view === 'roster') {
           const wave = org.memberWave(principal.agentId);
           return {agents:policyGate.filterVisibleRoster(principal)
             .filter(p => !p.ownerWaveId || p.ownerWaveId === wave).map(({agentId, role, projectId}) =>
             ({agentId,role,projectId,busy:org.isAgentBusy(agentId)}))};
-        }
-        if (args.evidenceRef !== undefined) {
-          const task = activeExecution && store.getTask(activeExecution.taskId);
-          const ref = text('evidenceRef');
-          const result = !activeConsultTaskId && task?.assignee === principal.agentId && ref
-            ? acceptedDependencyResults(store, task, undefined, ref)[0] : null;
-          if (!result) throw new PolicyForbiddenError('只能读取当前任务已采纳且仍有效的项目内交付物');
-          return result;
         }
         const chief = principal.role === 'chief';
         const mapTask = ({ taskId, waveId, projectId, status, revision, title, assignee }: ReturnType<typeof store.listTasks>[number]) => ({

@@ -138,7 +138,7 @@ export class ParallelWorktrees {
     const groups = new Map<string, StoredTask[]>();
     for (const task of tasks) {
       const root = this.store.getProject(task.projectId)?.rootDir;
-      if (!root || this.org.isReadOnlyTask(task) || (task.targetDir && task.targetDir !== root) ||
+      if (!root || task.repoWrite === false || this.org.isReadOnlyTask(task) || (task.targetDir && task.targetDir !== root) ||
           this.store.getSetting('narrowScope:' + task.taskId)) continue;
       const group = groups.get(root) ?? [];
       group.push(task);
@@ -158,7 +158,7 @@ export class ParallelWorktrees {
     const {taskId, projectId, assignee:agentId} = task;
     const project = this.store.getProject(projectId);
     const root = project && realpathSync(project.rootDir);
-    if (!root || project.status !== 'active' || this.org.isReadOnlyTask(task) || task.status !== 'ready' ||
+    if (!root || project.status !== 'active' || task.repoWrite === false || this.org.isReadOnlyTask(task) || task.status !== 'ready' ||
         (task.targetDir && task.targetDir !== root) || this.store.listAttempts(taskId).length)
       conflict('WORKTREE_SCOPE', '独立副本需要一个未启动的可写仓库任务');
     const lock = this.org.lockManager.inspect(root);

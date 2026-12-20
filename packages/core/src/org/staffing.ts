@@ -30,8 +30,20 @@ export function selectMembers(org: AgoraOrchestrator, project: string, args: Rec
     seen.add(id);
     const choice = m.model ? catalogChoice(m.model,org.models.catalogs,m.adapter,m.effort) : m;
     const model = choice.adapter ? {engineKind:choice.adapter, model:choice.model, effort:choice.effort} : undefined;
-    return {id, projectId, model, text:m.text};
+    return {id, projectId, model, text:m.text, repoWrite:m.repoWrite};
   });
+}
+
+// A task or member can give up checkout writes, never restore an inherited restriction.
+export function usesRepository(args:Record<string,unknown>, member?:boolean, inherited=true) {
+  if (args.repoWrite !== undefined && typeof args.repoWrite !== 'boolean')
+    invalid('INVALID_SCOPE','repoWrite 应为布尔值');
+  if ((!inherited && args.repoWrite === true) || ((!inherited || args.repoWrite === false) && member === true))
+    deny('不能扩大上游任务的仓库写权限');
+  const write = inherited && args.repoWrite !== false && member !== false;
+  if (!write && (args.scopeDir !== undefined || args.targetDir !== undefined || args.worktree))
+    deny('本地仓库只读不能指定写入目录或独立副本');
+  return write;
 }
 
 export function requireModel(org: AgoraOrchestrator, member: AgentPrincipal, choice?: ModelInput) {
@@ -92,12 +104,13 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
       const wave=required(store.getWave(waveId),'Wave',waveId);
       if (wave.cancelledByUser || wave.status!=='running') deny('当前目标不可派单');
       if (action==='delegate' && args.agent===actor.agentId && actor.role==='chief') {
+        const repoWrite = usesRepository(args);
         const target = project ? store.getProject(project) : projects.find(p=>p.rootDir===root);
         if (!org.userConversationActive || !target || !canLeadProject(actor,target) || store.getSetting('readOnly.wave:'+waveId) ||
             args.members || args.team || args.scopeDir || args.targetDir || args.worktree || args.readOnly || args.model)
           deny('请指定有写权限的项目成员');
         const task=store.createTask({waveId,projectId:target.projectId,assignee:actor.agentId,
-          title:wave.goal,acceptanceCriteria:text,targetDir:target.rootDir});
+          title:wave.goal,acceptanceCriteria:text,repoWrite,targetDir:repoWrite ? target.rootDir : null});
         store.setSetting('chiefTask:'+task.taskId,true);
         return {taskIds:[task.taskId],members:[requireModel(org,actor)]};
       }
@@ -123,6 +136,7 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         invalid('INVALID_ASSIGNMENT','指定随行成员时，请选一名负责人');
       const assignments = selected.map(member => {
         const {id:assignee,projectId,model} = member;
+        const repoWrite = usesRepository(args,member.repoWrite);
         const goal = member.text ?? text;
         const team = args.team===undefined ? [] : selectMembers(org,projectId,{members:args.team});
         if (team.some(m=>m.projectId!==projectId)) deny('增员仅限目标项目');
@@ -144,7 +158,7 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         if (args.acceptor !== undefined) deny('普通交付无需指定验收人，请直接邀请评审者');
         const criteria=String(args.acceptanceCriteria??goal);
         const task=store.createTask({waveId,projectId,title:goal,assignee,acceptanceCriteria:criteria,
-          readOnly,required:args.required!==false,targetDir});
+          readOnly,repoWrite,required:args.required!==false,targetDir});
         if (args.scopeDir) store.setSetting('narrowScope:'+task.taskId,targetDir);
         return {task,member:requireModel(org,target,model)};
       });

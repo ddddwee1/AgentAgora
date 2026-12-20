@@ -65,6 +65,8 @@ export const TaskSchema = z.object({
   fileCount: z.number().optional(),
   lastCheck: z.object({ name: z.string(), ok: z.boolean(), reused: z.boolean() }).optional(),
   readOnly: z.boolean().optional(),
+  repoWrite: z.boolean().optional(),
+  queueReason: z.string().optional(),
   startupError: z.string().optional(),
   turnError: z.string().optional(),
   worktree: z.object({

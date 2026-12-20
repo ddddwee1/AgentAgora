@@ -128,6 +128,8 @@ export function commandReceipt(args: string[], output: string, focused?: string)
     return [result.projectId + ' · ' + (result.branch || '未绑定分支'), result.status || '工作区干净', result.diff]
       .filter(Boolean).join('\n');
   }
+  if (args[0] === 'task' && args[1] === 'scratch' && result.repoWrite === false)
+    return args[2] + ' · 本地仓库只读';
   if (args[0] === 'task' && args[1] === 'pause' && typeof result.paused === 'boolean') {
     return args[2] + (result.paused ? ' · 已暂停' : ' · 当前状态无法暂停');
   }

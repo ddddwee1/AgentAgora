@@ -14,6 +14,7 @@ import { ApprovalHub, type UserInputPolicy } from './approvals/approval-hub.js';
 import { type Clock, SystemClock } from './clock.js';
 import { AgoraCoreError, EntityNotFoundError, PolicyForbiddenError, StaleGenerationError } from './errors.js';
 import { DirectoryWriteLockManager } from './locks/directory-write-lock.js';
+import { cleanScratch } from './runtime/scratch.js';
 import { canWriteTask, writeRoot } from './runtime/write-scope.js';
 import { canCheckCopy, runCheck } from './runtime/checks.js';
 import { requireModel } from './org/staffing.js';
@@ -262,7 +263,8 @@ export class AgoraOrchestrator {
       .filter((s) => !s.workspaceId || s.workspaceId === this.workspaceId)
       .map((s) => s.agentId);
     const scheduler = this.scheduler.getStatusSnapshot(this.store);
-    return { ...this.store.buildSnapshot(scheduler, residentAgentIds, view), activeReorg: this.evolution.summary(), models: this.models.list(), profiles: this.models.profiles() };
+    const driver = this.waveDriver();
+    return { ...this.store.buildSnapshot(scheduler, residentAgentIds, view, task=>driver.queueReason(task)), activeReorg: this.evolution.summary(), models: this.models.list(), profiles: this.models.profiles() };
   }
 
   /** Hibernates idle Worker sessions past `idleHibernateSec` (or custom threshold); woken transparently on next turn/resume. */
@@ -538,7 +540,7 @@ export class AgoraOrchestrator {
     if (this.store.getPrincipal(agentId)?.role !== 'chief' ||
         (this.agentBindings.get(agentId)?.permissionMode ?? this.config.runtime.defaultPermissionMode) !== 'yolo') return false;
     if (!task) return this.userConversationActive && this.conversation?.agentId === agentId;
-    return task.assignee === agentId &&
+    return task.repoWrite !== false && task.assignee === agentId &&
       !!this.store.getSetting('chiefTask:' + task.taskId) && !this.store.getSetting('readOnly.wave:' + task.waveId);
   }
 
@@ -1152,6 +1154,7 @@ export class AgoraOrchestrator {
     const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
     const promise = this.runWaveInternal(waveId, { ...options, signal }).then(summary => {
       if (summary.status === 'succeeded' || summary.status === 'partial_success') this.parallel.cleanup(waveId);
+      cleanScratch(this.store, waveId);
       this.retireTemporary(waveId);
       return summary;
     }).finally(() => {
@@ -1166,6 +1169,10 @@ export class AgoraOrchestrator {
 
   private async runWaveInternal(waveId: string, options: RunWaveOptions) {
     if (!this.booted) this.boot();
+    return this.waveDriver().run(waveId, options);
+  }
+
+  private waveDriver() {
     return new WaveDriver({
       host: this, sessions: this.sessions, agentBindings: this.agentBindings, lockManager: this.lockManager,
       cancellingWaves: this.cancellingWaves, draining: () => !!this.draining,
@@ -1174,7 +1181,7 @@ export class AgoraOrchestrator {
       getLiveExecutionPromisesForWave: id => this.getLiveExecutionPromisesForWave(id),
       isProjectPausedOrArchived: id => this.isProjectPausedOrArchived(id),
       resolveEffectiveTargetDir: task => this.resolveEffectiveTargetDir(task),
-    }).run(waveId, options);
+    });
   }
 
   dispatchTaskAttempt(taskId: string, input: Parameters<TurnDispatcher['dispatchTaskAttempt']>[1]) {
@@ -1457,7 +1464,7 @@ export class AgoraOrchestrator {
   }
 
   private resolveEffectiveTargetDir(task: StoredTask, principal?: AgentPrincipal | null): string | null {
-    if (this.isReadOnlyTask(task)) return null;
+    if (task.repoWrite === false || this.isReadOnlyTask(task)) return null;
     if (task.targetDir) return task.targetDir;
     const resolvedPrincipal = principal ?? this.store.getPrincipal(task.assignee);
     return resolvedPrincipal ? writeRoot(this.store, resolvedPrincipal, task) : null;

@@ -43,7 +43,7 @@ export const ModelChoiceSchema = z.object({
 });
 export type ModelChoice = z.infer<typeof ModelChoiceSchema>;
 export const MembersSchema = ModelChoiceSchema.partial().extend({
-  id: z.string().trim().min(1).optional(), text: z.string().trim().min(1).optional(),
+  id: z.string().trim().min(1).optional(), text: z.string().trim().min(1).optional(), repoWrite: z.boolean().optional(),
 })
   .strict().refine(m => (m.id || m.adapter || m.model) && (!m.effort || m.adapter || m.model)).array().nonempty();
 export const AgentTemplateConfigSchema = ModelChoiceSchema.extend({

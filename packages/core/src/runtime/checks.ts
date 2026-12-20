@@ -45,7 +45,7 @@ export function canCheckCopy(store: WorkspaceStateStore, task: StoredTask) {
 // Keep the menu and the prompt aligned with the checks allowed for this checkout.
 export function taskChecks(store:WorkspaceStateStore, task:StoredTask, readOnly:boolean) {
   const scripts=store.getSetting<Record<string,string>>('local.checks');
-  if (!scripts) return [];
+  if (!scripts || task.repoWrite === false) return [];
   const agent=store.getPrincipal(task.assignee);
   if (!agent || (readOnly ? !canCheckCopy(store,task) : writeRoot(store,agent,task)!==store.getSetting('root'))) return [];
   return checkNames.filter(name=>scripts[name]);

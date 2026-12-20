@@ -725,7 +725,7 @@ export class WorktreeManager {
           `Task "${task.taskId}" has unsettled worktree operation "${unsettledForTask.intentId}" (${unsettledForTask.phase}); reconcile before creating a new worktree`);
       }
       const worker = this.store.getPrincipal(input.agentId);
-      if (task.readOnly || task.assignee !== input.agentId || task.status === 'running' || task.status === 'needs_reconciliation') {
+      if (task.readOnly || task.repoWrite === false || task.assignee !== input.agentId || task.status === 'running' || task.status === 'needs_reconciliation') {
         throw new PolicyForbiddenError('Worktree requires an idle writable task owned by this member');
       }
       if (!worker || !worker.active || worker.projectId !== input.projectId)

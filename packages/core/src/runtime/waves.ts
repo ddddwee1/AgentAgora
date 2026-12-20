@@ -49,6 +49,7 @@ export interface WaveHost {
   dispatchTaskAttempt(taskId: string, input: {
     prompt: (ctx: DispatchPromptContext) => string;
     expectedTaskRevision: number;
+    replyTo?: StoredTask;
     resumeIntentId?: string;
     forbidPendingResume?: boolean;
     signal?: AbortSignal;
@@ -94,7 +95,10 @@ export class WaveDriver {
     // state changes must not advance a still-running coordination turn.
     const waitForCompletion = () => new Promise<void>(resolve => {
       const unsubscribe = this.context.host.subscribe({onPersistentEvent: ev => {
-        if (ev.eventType === 'task.created' && ev.payload.waveId === waveId && ev.payload.background === true) wake?.();
+        if (ev.payload.waveId !== waveId) return;
+        if ((ev.eventType === 'task.created' && ev.payload.background === true) ||
+            (ev.eventType === 'task.updated' && ev.payload.status === 'ready' &&
+              (ev.payload.repoWrite === false || ev.payload.previousStatus === 'paused'))) wake?.();
       }});
       wake = () => { unsubscribe(); wake = undefined; resolve(); };
     });
@@ -165,9 +169,18 @@ export class WaveDriver {
       }
       if (released) continue;
 
+      // A question belongs to its existing assignment. No new task, vote or
+      // resume intent. A paused owner or an owner awaiting help stays parked.
+      const questions = new Map<string,StoredTask>();
+      for (const t of waveTasks) {
+        if (t.status === 'waiting_dependency' && t.helper?.question && !questions.has(t.helper.parent))
+          questions.set(t.helper.parent,t);
+      }
       const dispatch = (task: StoredTask, resumeIntentId?: string) => {
         const { taskId, revision } = task;
-        if (task.status !== 'ready' || activeTaskIds.has(taskId)) return true;
+        const child = questions.get(taskId);
+        const replyTo = child?.helper?.parentRevision === revision && !task.helper?.question ? child : undefined;
+        if (activeTaskIds.has(taskId) || (task.status !== 'ready' && !(replyTo && task.status === 'waiting_dependency'))) return true;
         const tree = this.context.host.parallel.state(taskId);
         if (tree && (!tree.prepared || (tree.verify && tree.prepared !== tree.verify))) return true;
         const readiness = this.checkTaskDispatchReadiness(task, resumeIntentId);
@@ -179,7 +192,7 @@ export class WaveDriver {
         dispatchedThisTick++;
         track(this.context.host.dispatchTaskAttempt(taskId, {
           prompt: ctx => this.buildTaskPrompt(task, resumeIntentId ? 'resume' : 'initial', ctx),
-          expectedTaskRevision: revision,
+          expectedTaskRevision: revision, replyTo,
           ...(resumeIntentId ? { resumeIntentId } : { forbidPendingResume: true }),
           ...(options.signal ? { signal: options.signal } : {}),
         }).then(() => undefined).catch(err => dispatchError(err)).finally(() => activeTaskIds.delete(taskId)));
@@ -275,6 +288,13 @@ export class WaveDriver {
     return waveTracker.evaluateWaveSummary(waveId);
   }
 
+  queueReason(task: StoredTask) {
+    if (this.context.draining()) return '等待升级完成';
+    const tree = this.context.host.parallel.state(task.taskId);
+    if (tree && (!tree.prepared || (tree.verify && tree.prepared !== tree.verify))) return '等待工作副本准备';
+    return this.checkTaskDispatchReadiness(task).reason;
+  }
+
   private checkTaskDispatchReadiness(task: StoredTask, resumeIntentId?: string) {
     const ri = resumeIntentId ? this.context.host.store.getResumeIntent(resumeIntentId) : null;
     if (
@@ -283,39 +303,43 @@ export class WaveDriver {
         requesterTaskId: task.taskId,
       })
     ) {
-      return { ready: false, temporaryContention: false };
+      return { ready: false, temporaryContention: false, reason:'等待依赖结果核对' };
     }
-    if (!this.context.isProjectPausedOrArchived(task.projectId)) {
-      const member = this.context.host.store.getPrincipal(task.assignee);
-      if (member?.active) return this.readiness(member, task);
-    }
-    return { ready: false, temporaryContention: false };
+    if (this.context.isProjectPausedOrArchived(task.projectId))
+      return { ready: false, temporaryContention: false, reason:'项目已暂停或归档' };
+    const member = this.context.host.store.getPrincipal(task.assignee);
+    if (member?.active) return this.readiness(member, task);
+    return { ready: false, temporaryContention: false, reason:'执行成员不可用' };
   }
 
   private readiness({ agentId }: AgentPrincipal, task?: StoredTask) {
     const { sessions, host, lockManager } = this.context;
     const { scheduler } = host;
-    const unavailable = (temporaryContention: boolean) => ({ ready: false, temporaryContention });
+    const unavailable = (temporaryContention: boolean, reason: string) => ({ ready: false, temporaryContention, reason });
     const id = host.workspaceId + ':' + agentId;
-    if (sessions.isHostSessionTaintedByReconciliation(id)) return unavailable(sessions.closingHostSessions.has(id));
-    if (sessions.isHostSessionBusy(id)) return unavailable(true);
+    if (sessions.isHostSessionTaintedByReconciliation(id)) return unavailable(sessions.closingHostSessions.has(id), '等待会话状态核对');
+    if (sessions.isHostSessionBusy(id)) return unavailable(true, '等待 ' + agentId + ' 结束当前轮次');
     const dir = task && this.context.resolveEffectiveTargetDir(task);
     if (task) {
       const unsettledOp =
         host.worktreeManager.findUnsettledOperation({ taskId: task.taskId }) ??
         (dir ? host.worktreeManager.findUnsettledOperation({ targetDir: dir }) : null);
-      if (unsettledOp) return unavailable(false);
+      if (unsettledOp) return unavailable(false, '等待工作副本操作结束或核对');
     }
     const lock = dir && lockManager.inspect(dir);
-    if (lock) return unavailable(lock.status === 'held');
+    if (lock) {
+      const owner = lock.workspaceId === host.workspaceId ? lock.holderAgentId : '其他工作区';
+      return lock.status === 'held' ? unavailable(true, '等待 ' + owner + ' 释放目录写锁')
+        : unavailable(false, '等待核对 ' + owner + ' 的写入结果');
+    }
     const pool = task ? 'execution' as const : 'interaction' as const;
     if (!scheduler.canAcquireSlot(pool)) {
-      return unavailable(scheduler.hasActiveExecution(pool));
+      return unavailable(scheduler.hasActiveExecution(pool), '等待执行名额');
     }
     if (!scheduler.canReserveResidentSlot(id)) {
-      return unavailable(scheduler.hasActiveExecution('execution') || scheduler.hasActiveExecution('interaction'));
+      return unavailable(scheduler.hasActiveExecution('execution') || scheduler.hasActiveExecution('interaction'), '等待常驻会话名额');
     }
-    return { ready: true, temporaryContention: false };
+    return { ready: true, temporaryContention: false, reason:undefined };
   }
 
   private buildTaskPrompt(
@@ -359,7 +383,7 @@ export class WaveDriver {
     if (consultation) prompt += ' | 开头简述结论、关键证据位置和未核实项。材料仅供审阅。' +
       (consultation.item ? '\n' + JSON.stringify(consultation.item) : '');
     const focusPaths = this.context.host.config.projects[task.projectId]?.focusPaths;
-    if (!readOnly && !this.context.host.store.getSetting('narrowScope:' + task.taskId) && focusPaths?.length) {
+    if (!readOnly && task.repoWrite !== false && !this.context.host.store.getSetting('narrowScope:' + task.taskId) && focusPaths?.length) {
       prompt += ' | focusPaths=' + JSON.stringify(focusPaths) +
         ' 这是主要职责，允许在本仓库内修改必要的关联包、测试和配置。交付时列出跨模块变动、相关负责人和验证结果。';
     }
@@ -372,7 +396,7 @@ export class WaveDriver {
       if (workers.length) prompt += ' | currentWorkers=' + JSON.stringify(workers);
     }
     if (mode === 'resume' || (ctx.freshSession && (next || ctx.answeredUserInputs.length))) {
-      const results = acceptedDependencyResults(this.context.host.store, task, ctx.resumedGroups, undefined, ctx.freshSession);
+      const results = acceptedDependencyResults(this.context.host.store, task, ctx.resumedGroups, ctx.freshSession);
       if (results.length) prompt += ' | acceptedResults=' + JSON.stringify(results.map(({taskId, ...reply}) => reply));
       if (results.some(r => 'material' in r && r.material?.needsReview))
         prompt += ' | needsReview 表示意见针对旧稿或未确认读过当前稿。按各自看板核对，勿当作最新稿已通过。';
