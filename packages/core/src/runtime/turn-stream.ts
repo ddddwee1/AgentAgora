@@ -31,6 +31,9 @@ interface TurnServices {
   readonly approvalHub: ApprovalHub;
 }
 
+// This is a task-scoped protocol line, never a guess from the wording of a reply.
+export const completionLine = (id: string) => '[[agora:done:' + id + ']]';
+
 interface Turn {
   principal: AgentPrincipal;
   bound: BoundSessionRecord;
@@ -75,11 +78,38 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
   const execution = task ? { ...context, pool: task.pool } : context;
   let terminal: AgoraEvent | undefined;
   let lastMessage: string | undefined;
+  const marker = task && completionLine(task.taskId);
+  let confirmed = false;
+  let tail = '';
+  function reply(raw: string) {
+    if (!marker) return raw;
+    const trimmed = raw.trimEnd();
+    const tagged = trimmed === marker || trimmed.endsWith('\n' + marker);
+    const text = tagged ? trimmed.slice(0,-marker.length).trimEnd() : raw;
+    confirmed = tagged && !!text.trim();
+    return text;
+  }
   for await (const ev of stream) {
+    // A separate final message can supply a missing terminal body, but prose
+    // preceding another tool call or a new message is only progress.
+    if (ev.type === 'tool.started' || ev.type === 'tool.completed' || ev.type === 'message.delta') {
+      lastMessage = undefined;
+      confirmed = false;
+    }
     if (ev.type === 'message.delta' || ev.type === 'thinking.delta' || ev.type === 'tool.progress') {
+      let chunk = ev.type === 'tool.progress' ? ev.outputDelta : ev.delta;
+      if (marker && ev.type === 'message.delta') {
+        // Buffer only a possible protocol suffix, even when split across tokens.
+        const joined = tail + chunk;
+        const split = joined.lastIndexOf('\n') + 1;
+        const last = joined.slice(split);
+        tail = last.startsWith('[') && marker.startsWith(last.trimEnd()) ? last : '';
+        chunk = tail ? joined.slice(0,split) : joined;
+        if (!chunk) continue;
+      }
       const delta = {
         daemonEpoch, workspaceId, hostSessionId, turnId, deltaType: ev.type, timestamp: ev.timestamp,
-        delta: ev.type === 'tool.progress' ? ev.outputDelta : ev.delta,
+        delta: chunk,
         ...(ev.type === 'tool.progress' ? { toolCallId: ev.toolCallId } : {}),
       };
       for (const sub of subscribers) sub.onTransientDelta?.(task ? delta : { ...delta });
@@ -99,13 +129,16 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       });
       if (ev.isBlocking && policy === 'suspend_for_new_attempt') void provider.cancelTurn(hostSessionId, turnId);
     } else if (ev.type === 'message.final') {
-      lastMessage = ev.text;
-      store.appendEvent('turn.message_final', { ...context, text: ev.text });
+      tail = '';
+      lastMessage = reply(ev.text);
+      if (lastMessage) store.appendEvent('turn.message_final', { ...context, text: lastMessage });
     } else if (ev.type === 'tool.completed') {
       const { toolCallId, toolName, status } = ev;
       store.appendEvent('turn.tool_completed', { ...context, toolCallId, toolName, status });
     } else if (ev.type === 'turn.completed' || ev.type === 'turn.cancelled' || ev.type === 'turn.failed') {
-      terminal = ev;
+      if ('finalText' in ev && ev.finalText?.trim()) {
+        terminal = {...ev, finalText:reply(ev.finalText)};
+      } else terminal = ev;
     }
   }
   const finalEv = terminal ?? {
@@ -137,5 +170,5 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       ...(lastMessage && 'finalText' in finalEv && lastMessage === finalEv.finalText ? { mirrorsMessage: true } : {}),
       finalText: 'finalText' in finalEv ? finalEv.finalText ?? '' : '', outcomeUnknown });
   }
-  return { finalEv, outcomeUnknown, issue, persist, lastMessage };
+  return { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed };
 }

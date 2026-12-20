@@ -42,12 +42,12 @@ function board(frozen:boolean, chief:boolean, saveDocument?:boolean) {
 }
 
 function collaboration(role:AgentRole, running:boolean, writable:boolean) {
-  const actions = running ? ['ask','review','delegate','message','spawn','wait'] :
+  const actions = running ? ['ask','review','delegate','message','wait','continue','blocked'] :
     role==='chief' ? ['ask','review','delegate','message'] : ['delegate','message'];
   return tool('agora_collaborate',
-    (running ? '默认等待，后台用 wait:false，之后 wait。' :
+    (running ? '默认等待。wait:false 后台执行，必要结果自动接续，wait 可提前取回。中途结束本轮用 continue 加 text 说明下一步，需用户答复用 blocked 加 text 提问。' :
       role==='chief' ? 'ask 直接返回各自答复，review 由你汇总，delegate 派单或传 agent=chief 自己执行。' : 'delegate 派单。') +
-    '用 text 和 agent 或 members 分工。message 加 scopeId 广播。',
+    '用 text 和 agent 或 members 分工。派单自动建临时成员并返回 taskIds，未获 ID 不算派单。message 只留言。',
     {action:choices(...actions),text:'string',agent:'string',scopeId:'string',
       members,required:'boolean',...(running||role==='chief'?{itemId:'string'}:{}),
       ...(running ? {revision:'integer',wait:'boolean',taskIds:strings} : role==='chief'?{projectId:'string',team:members}:{}),

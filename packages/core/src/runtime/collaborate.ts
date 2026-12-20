@@ -64,7 +64,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       wave.cancelledByUser || store.getSetting<string[]>('org.frozen')?.includes(projectId))
     deny('Project or goal is not active');
   const action = String(args.action);
-  if (!['ask','review','delegate','spawn','message','wait'].includes(action)) invalid('INVALID_ACTION','未知协作操作');
+  if (!['ask','review','delegate','message','wait','continue','blocked'].includes(action)) invalid('INVALID_ACTION','未知协作操作');
   if (args.scopeId !== undefined || args.team !== undefined || args.targetDir !== undefined ||
       (args.projectId && args.projectId!==projectId)) invalid('INVALID_SCOPE','任务内请用完整成员名指定同伴');
   if (args.readOnly !== undefined && typeof args.readOnly!=='boolean') invalid('INVALID_SCOPE','readOnly 应为布尔值');
@@ -76,6 +76,12 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   }
   const { replayed, result } = store.executeIdempotentCommand({ actorKey, commandId, commandType: 'collaborate',
     payload: { ...args, attemptId: active.attemptId }, handler: () => {
+      if (action === 'continue' || action === 'blocked') {
+        const note = messageText(args);
+        if (note.length > 2000) invalid('INVALID_ARGUMENT','请简述下一步或需要用户回答的问题');
+        org.setNextTaskStep(active.attemptId, action, note);
+        return {next:action === 'continue' ? '本轮结束后自动继续。' : '本轮结束后等待用户回答。'};
+      }
       if (action === 'wait') {
         const group = store.listWaitGroups({taskId,originTurnId:active.turnId,status:'collecting'})[0];
         const ids = args.taskIds === undefined ? store.listTasks({waveId})
@@ -93,8 +99,9 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
           return {waiting:false, results:tasks.map(t => {
             if (t.status !== 'succeeded') return {taskId:t.taskId, status:t.status};
             const a = store.listArtifacts(t.taskId).at(-1)!;
-            // A finished background child has no adopted dependency edge yet.
-            // Return its authorized answer directly, never an unusable evidenceRef.
+            // Synchronous pickup needs no future wakeup. Keep optional advice detached.
+            if (t.required && t.helper?.background)
+              store.updateTask(t.taskId,{helper:{...t.helper,background:false}});
             return {taskId:t.taskId,author:t.assignee,versionRef:a.versionRef,
               material:reviewMaterial(store,t,a.attemptId),evidence:store.readEvidence(a)};
           })};
@@ -108,20 +115,18 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         if (!m.projectId || m.projectId === projectId) continue;
         if (!policyGate.canContact(projectId,m.projectId)) deny('协作目标不属于当前仓库或已冻结');
         if (!policyGate.sharesCheckout(projectId,m.projectId) &&
-            ((!review && action !== 'message') || m.model && !store.getPrincipal(m.id)?.active ||
+            ((!review && action !== 'message') || !store.getPrincipal(m.id)?.active ||
              args.itemId !== undefined || args.scopeDir !== undefined || args.worktree || args.fix))
           deny('跨仓只可向已有成员发送问题或留言，不能转移看板和写权限');
       }
       const readOnly = org.isReadOnlyTask(parent) || args.readOnly === true;
       const models = Object.fromEntries(selected.filter(m=>m.model).map(m=>[m.id,m.model!]));
-      const requested = action === 'spawn' ? agents :
-        review || action === 'delegate' ? Object.keys(models).filter(id=>!store.getPrincipal(id)?.active) : [];
+      // Provision only as part of an actual assignment. The enclosing command
+      // rolls back the entire team if any task, binding or checkout is invalid.
+      const requested = action === 'message' ? [] : agents.filter(id=>!store.getPrincipal(id)?.active);
       for (const target of new Set(requested.map(id => id.split('/')[0]!))) {
         org.ensureRequestedWorkers(waveId, policyGate.projectCoordinator(target),
           requested.filter(id => id.startsWith(target + '/')), models, target);
-      }
-      if (action === 'spawn') {
-        return {agents, temporary:true, members:agents.map(id => requireModel(org, store.getPrincipal(id)!, models[id]))};
       }
       const members = agents.map(id => {
         const member = required(store.getPrincipal(id), 'Member', id);
@@ -130,7 +135,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
             (member.ownerWaveId && member.ownerWaveId !== waveId)) deny('Choose another active member of this project');
         return member;
       });
-      const bindings = members.filter(m => models[m.agentId]).map(m => requireModel(org, m, models[m.agentId]));
+      const bindings = members.filter(m => models[m.agentId] || requested.includes(m.agentId))
+        .map(m => requireModel(org, m, models[m.agentId]));
       const text = messageText(args);
       if (action === 'message') {
         for (const m of members) org.sendChannelMessage({ fromActor: actorKey, toAgentId: m.agentId,
@@ -172,8 +178,9 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         return task;
       });
       org.parallel.allocate(tasks,args.worktree,taskId);
-      const receipt = args.wait === false ? {taskIds: tasks.map(t => t.taskId), waiting:false} : wait(tasks);
-      return bindings.length ? { ...receipt, members: bindings } : receipt;
+      const receipt = args.wait === false ? {waiting:false,
+        ...(tasks.some(t=>t.required) && {next:'本轮可继续工作。结束后自动等待必要结果并唤醒你，无需轮询。'})} : wait(tasks);
+      return { ...receipt, taskIds:tasks.map(t=>t.taskId), ...(bindings.length && {members:bindings}) };
     } });
   return { replayed, ...result };
 }

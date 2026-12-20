@@ -1016,6 +1016,13 @@ export class AgoraOrchestrator {
     return bound && bound.binding === this.agentBindings.get(agentId) ? bound.openResult.confirmedModel : undefined;
   }
 
+  setNextTaskStep(attemptId: string, action: 'continue' | 'blocked', text: string) {
+    const exec = this.sessions.activeTaskExecutions.get(attemptId);
+    if (!exec || exec.settling || exec.abortController.signal.aborted)
+      throw new PolicyForbiddenError('本轮已结束，无法设置下一步');
+    this.store.onAfterCommit(() => { exec.next = {action, text}; });
+  }
+
   getActiveExecutionContextForAgent(agentId: string): {
     readonly attemptId: string;
     readonly taskId: string;

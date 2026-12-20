@@ -3,7 +3,7 @@ import React, { useEffect, useLayoutEffect, useState, useSyncExternalStore } fro
 import { Box, Text, useApp, useInput, usePaste, useWindowSize } from 'ink';
 import { inProgress, type Handoff } from '../upgrade/state.js';
 import { remoteLabels, type RemoteSession } from './remote.js';
-import { deliveryLabel, taskLabels } from './results.js';
+import { deliveryLabel, taskLabel } from './results.js';
 import type { OrgTreeNode, TuiStreamStore, TuiViewState } from './stream-store.js';
 import { displayWidth, truncateToDisplayWidth as fit, wrapRows } from './text-width.js';
 import { draftLine, useComposer, type Intent } from './composer.js';
@@ -186,7 +186,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ...(state.retired?.length ? ['已归档或暂停成员  ' + state.retired.length + ' · ' + state.retired.slice(-4).join('、')] : []),
     '退出 TUI 即断开。按 R 确认，Esc 返回。',
   ] : task ? [
-    '执行人  ' + task.assignee + ' · ' + taskLabels[task.status],
+    '执行人  ' + task.assignee + ' · ' + taskLabel(task),
     ...(task.status === 'running' && state.activity?.[task.assignee] ? [
       state.activity[task.assignee]!.phase + ' · 上次进展 ' + Math.max(0, Math.floor((now - state.activity[task.assignee]!.at) / 1000)) + ' 秒前'] : []),
     ...(task.progress ? [task.progress.turns + ' 轮 · 累计执行 ' + Math.round(task.progress.elapsedMs / 1000) + ' 秒',
@@ -381,7 +381,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
           t.status === 'failed' || t.status === 'needs_reconciliation' ? 'red' : 'yellow';
         return (
           <Box key={t.taskId} height={1} ref={bind({ click: () => { setTaskId(t.taskId); open('task'); } })}>
-            <Text wrap="truncate-end"><Text color={tone}>{taskLabels[t.status]} </Text>
+            <Text wrap="truncate-end"><Text color={tone}>{taskLabel(t)} </Text>
               {fit(t.assignee + '  ' + t.title, width - 7)}</Text>
           </Box>
         );
@@ -468,7 +468,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       {tall && !upgradeNotice && <Box height={1} paddingX={1}>
         <Text color={busy ? 'green' : 'gray'}>{busy ? '● 运行中' : '○ 就绪'}  </Text>
         <Text wrap="truncate-end">{fit('交互 ' + pool('interaction') + ' · 执行 ' + pool('execution') +
-          '    等依赖 ' + scheduler.waitingDependency + ' · 待审批 ' + scheduler.pendingApprovals +
+          '    等待协作 ' + scheduler.waitingDependency + ' · 待审批 ' + scheduler.pendingApprovals +
           ' · 待核对 ' + scheduler.needsReconciliation + (scheduler.quotaWaiting ? ' · 配额 ' + scheduler.quotaWaiting : ''), cols - 12)}</Text>
       </Box>}
 

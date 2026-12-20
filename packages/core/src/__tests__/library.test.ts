@@ -125,3 +125,23 @@ it('reports byte-limited results and handles long Unicode lines and exact file l
   const list = await query({scope:'project',query:'a.md'});
   expect(list).toMatchObject({files:['knowledge/a.md']});
 });
+
+it('ranks shared topic cards and matching passages ahead of incidental mentions, even after 20 results', async () => {
+  const {dir,repo,git,clone,commit,put,query} = setup();
+  git(dir,'init','-b','published',repo);
+  writeFileSync(join(repo,'library.id'),'team-manual\n');
+  for (let n=0;n<24;n++) put(repo,'index-'+n+'.md','# Directory\nCache guide\nSee other notes about flushing.');
+  put(repo,'topic.md','cache name\nUse Flushing for Cache rollover.\n');
+  put(repo,'z-manual.md','---\ntitle: Cache flushing\n---\nFull text');
+  const v=commit();
+  clone('a');
+  const result=await query({action:'search',query:'flushing CACHE',scope:'shared'});
+  expect(result).toMatchObject({version:v,scanned:26,truncated:true});
+  if (!('hits' in result)) throw new Error('expected search result');
+  expect(result.hits).toHaveLength(20);
+  expect(result.hits[0]).toMatchObject({path:'knowledge/z-manual.md',line:2,excerpt:'title: Cache flushing'});
+  expect(result.hits[1]).toMatchObject({path:'knowledge/topic.md',line:2,excerpt:'Use Flushing for Cache rollover.'});
+  expect(result.hits[0]).not.toHaveProperty('priority');
+  const {path,ref,contentSha256}=result.hits[0]!;
+  expect(await query({action:'read',scope:'shared',path,ref})).toMatchObject({contentSha256,version:v});
+});

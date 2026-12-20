@@ -1,3 +1,4 @@
+import { confirming } from './delivery-fixture.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { remoteArgs } from '../tui/remote.js';
@@ -15,7 +16,7 @@ function fixture(onTurn:(id:string, call:Call, prompt:string, cancelled:()=>bool
   writeFileSync(join(root, 'agora.config.yaml'),
     'runtime: {maxResidentProcesses: '+residents+', concurrency: {execution: '+execution+'}}\nprojects:\n  ' + projects + '\n');
   const turns: string[] = [], errors: unknown[] = [];
-  const mock = new ScriptedMockAdapter({onTurn: async c => {
+  const mock = new ScriptedMockAdapter({onTurn: confirming(async c => {
     const id = c.hostSessionId.split(':')[1]!;
     turns.push(id);
     const token = auth.issue(org.store.getPrincipal(id)!);
@@ -24,7 +25,7 @@ function fixture(onTurn:(id:string, call:Call, prompt:string, cancelled:()=>bool
     catch (e) { errors.push(e); throw e; }
     if (c.isCancelled()) return;
     c.emit({type:'turn.completed', hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done by ' + id});
-  }});
+  })});
   const org = openWorkspace({workspaceId:'sample',rootDir:root,dbPath:join(root,'state.sqlite'),clock:new ManualClock(),
     providers:{'agy-acp':mock,'codex-app-server':mock}});
   const auth = new AgentTokenAuthority('local-autonomy-fixture');
@@ -39,7 +40,6 @@ it('runs a nested read-only team sequentially with one worker slot', async () =>
     if (prompt.includes('acceptedResults=')) return;
     if (id === 'main/b') return;
     const agent = id === 'chief' ? 'a' : 'b';
-    call('spawn',{agent});
     expect(() => call('review',{agent,fix:true,text:'edit'})).toThrow();
     call('delegate',{agent,text:'inspect'});
   });
@@ -56,21 +56,21 @@ it.each([false,true])('keeps advisory failure visible and honors required=%s', a
     if (id === 'main/expert') throw new Error('advisor unavailable');
     if (prompt.includes('advisor unavailable') || prompt.includes('failed')) return;
     if (a.turns.length > 1) throw new Error('missing advisory result');
-    call('spawn',{agent:'expert'});
     call('ask',{agent:'expert',text:'review', ...(required ? {required:true,wait:false} : {})});
   });
   const result = await a.run('do the work');
   expect(a.errors).toHaveLength(1);
   expect(result).toMatchObject({status:required?'failed':'succeeded'});
-  expect(a.org.store.listTasks().map(t=>t.status)).toEqual(['succeeded','failed']);
+  expect(a.org.store.listTasks().map(t=>t.status)).toEqual([required?'failed':'succeeded','failed']);
   if (!required) expect(a.turns.at(-1)).toBe('chief');
 });
 
 it('leaves model assignment to the structured choice even if a different model was mentioned', async () => {
-  const a = fixture((_,call) => {
-    const result=call('spawn',{members:[{id:'author',adapter:'agy-acp',model:'gemini-4-neon'}]});
+  const a = fixture((id,call,prompt) => {
+    if(id!=='chief' || prompt.includes('acceptedResults=')) return;
+    const result=call('review',{text:'check',members:[{id:'author',adapter:'agy-acp',model:'gemini-4-neon'}]});
     expect(JSON.stringify(result)).toContain('gemini-4-neon');
-    expect(()=>call('spawn',{agent:'new',model:'gpt-6.3-astra'})).toThrow(/members/);
+    expect(()=>call('review',{text:'check',agent:'new',model:'gpt-6.3-astra'})).toThrow(/members/);
     expect(()=>call('ask',{text:'read',members:[
       {id:'author',adapter:'codex-app-server',model:'gpt-6.3-astra'},
     ]})).toThrow(/当前模型/);
@@ -90,12 +90,11 @@ it('routes members across logical projects sharing one physical checkout, includ
   const a = fixture((id,call,prompt) => {
     if (prompt.includes('acceptedResults=')) return;
     if (id === 'chief') {
-      call('spawn',{members:['core/research','web/research'].map(id=>({id}))});
       call('write',{itemId:'plan',revision:0,patch:{topic:'API'}});
       call('ask',{agent:'core/research',text:'inspect',itemId:'plan',required:true});
     } else if (id === 'core/research') {
-      call('message',{agent:'web/research',text:'from core'});
       call('ask',{agent:'web/research',text:'check UI',itemId:'plan',required:true});
+      call('message',{agent:'web/research',text:'from core'});
     } else if (id === 'web/research') {
       expect(prompt).toContain('from core');
       expect(call('read',{itemId:'plan'})).toMatchObject({content:{topic:'API'}});
@@ -110,7 +109,6 @@ it('routes members across logical projects sharing one physical checkout, includ
 it('keeps a failed background suggestion in the receipt without turning it into a required delivery', async () => {
   const a=fixture(async(id,call)=>{
     if (id !== 'chief') throw new Error('unavailable');
-    call('spawn',{agent:'advisor'});
     call('review',{agent:'advisor',text:'second opinion',wait:false});
     await vi.waitFor(()=>expect(a.org.store.listTasks().at(-1)?.status).toBe('failed'));
   },undefined,2);
@@ -129,7 +127,6 @@ it('resumes once with both a failed suggestion and a valid deliverable in a mixe
       expect(prompt).toContain('"advisory":true');
       return;
     }
-    call('spawn',{members:['opinion','author'].map(id=>({id}))});
     const background = (action:string, agent:string) => (call(action,{agent,text:agent,wait:false}) as {taskIds:string[]}).taskIds;
     call('wait',{taskIds:[...background('ask','opinion'),...background('delegate','author')]});
   });
@@ -142,7 +139,6 @@ it('resumes once with both a failed suggestion and a valid deliverable in a mixe
 it('fails the waiting parent if a mandatory advisor fails', async () => {
   const a=fixture((id,call) => {
     if (id !== 'chief') throw new Error('required opinion unavailable');
-    call('spawn',{agent:'advisor'});
     call('review',{agent:'advisor',text:'required opinion',required:true});
   });
   expect(await a.run('obtain approval')).toMatchObject({status:'failed'});
@@ -203,7 +199,7 @@ it('bounds cross-root questions and notes by default with just one slot', async 
     const args={agent:'back/bob',text:'describe API'};
     expect(()=>call('delegate',args)).toThrow();
     expect(()=>call('review',{...args,fix:true})).toThrow();
-    expect(()=>call('spawn',{agent:'back/temp'})).toThrow();
+    expect(()=>call('ask',{agent:'back/temp',text:'cross-project request'})).toThrow();
     expect(()=>call('ask',{...args,itemId:'plan'})).toThrow();
     expect(()=>call('context',{view:'channel',scopeId:'project:back'})).toThrow();
     const roster=JSON.stringify(call('context',{view:'roster'}));
@@ -241,7 +237,6 @@ it('lets a delegated coordinator reach a sibling and send a suggestion upstream'
       return;
     }
     if (id==='chief') {
-      call('spawn',{members:[{id:'lead'},{id:'peer'}]});
       call('delegate',{members:[{id:'lead',text:'coordinate'},{id:'peer',text:'research'}],text:'split'});
     } else if(id==='main/lead') {
       call('message',{agent:'chief',text:'suggest scope'});
@@ -260,13 +255,12 @@ it('releases the only execution slot and resumes exactly once across a long seri
   const a=fixture((id,call,prompt)=>{
     expect(prompt).not.toMatch(/attemptId=|turnId=|waveId=/);
     if(id!=='chief') return;
-    if(rounds===0) call('spawn',{agent:'critic'});
-    else expect(prompt.match(/done by main\/critic/g)).toHaveLength(1);
+    if(rounds) expect(prompt.match(/done by main\/critic/g)).toHaveLength(1);
     if(rounds===32) return;
     rounds++;
     const request=call('review',{agent:'critic',text:'check pass '+rounds,required:true});
     expect(request).toMatchObject({waiting:true});
-    expect(request).not.toHaveProperty('taskIds');
+    expect(request).toMatchObject({taskIds:[expect.any(String)]});
     expect(call('wait',{})).toMatchObject({waiting:true});
   });
   const lookups=vi.spyOn(a.org.store,'listWorktreeRecords');
@@ -308,17 +302,16 @@ it.each(['.', 'front'])('respects required:false and sends a single direct answe
   expect(a.org.store.listTasks()).toMatchObject([{required:false,readOnly:true}]);
 });
 
-it.each([false,true])('wakes once with both invites, explicit background join=%s',async background=>{
+it.each(['sync','wait','auto'])('wakes once with both invites, background join=%s',async mode=>{
   const a=fixture((id,call,prompt)=>{
     if(id!=='chief')return;
     if(prompt.includes('acceptedResults=')){
       for(const who of ['alice','bob'])expect(prompt).toContain('done by main/'+who);
       return;
     }
-    call('spawn',{members:[{id:'alice'},{id:'bob'}]});
     call('ask',{agent:'alice',text:'check',required:true});
-    call('ask',{agent:'bob',text:'check',required:true,wait:!background});
-    if (background) expect(call('wait',{})).toMatchObject({waiting:true});
+    call('ask',{agent:'bob',text:'check',required:true,wait:mode==='sync'});
+    if (mode==='wait') expect(call('wait',{})).toMatchObject({waiting:true});
   });
   expect(await a.run('check')).toMatchObject({status:'succeeded'});
   expect(a.errors).toEqual([]);
@@ -330,7 +323,6 @@ it('stops an optional read already in flight when the parent delivers',async()=>
   let stopped = false;
   const a=fixture(async(id,call,_prompt,cancelled)=>{
     if (id === 'chief') {
-      call('spawn',{agent:'advisor'});
       call('review',{agent:'advisor',text:'extra feedback',wait:false});
       await vi.waitFor(()=>expect(a.turns).toContain('main/advisor'));
     } else {
@@ -429,7 +421,6 @@ it('keeps project documents scoped and respects explicit read-only, links and fi
 it('hands the only resident slot from Chief to a reviewer and back',async()=>{
   const a=fixture((id,call,prompt)=>{
     if (id==='chief' && !prompt.includes('acceptedResults=')) {
-      call('spawn',{agent:'critic'});
       call('review',{agent:'critic',text:'review',required:true});
     }
   },undefined,1,1);

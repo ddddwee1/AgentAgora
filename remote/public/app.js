@@ -83,11 +83,12 @@ const confirmBtn = (label, title, desc, fn, cls = '', image, okLabel) => button(
 
 // ── Static Maps & Formatters ─────────────────────────────────────────────────
 const TASK_LABELS = {
-  pending: '排队中', ready: '待执行', running: '执行中', waiting_dependency: '等待依赖',
+  pending: '排队中', ready: '待执行', running: '执行中', waiting_dependency: '等待协作',
   awaiting_human: '等答复', awaiting_review: '待补交付', paused: '已暂停', needs_reconciliation: '待核对',
-  succeeded: '已完成', failed: '失败', timed_out: '已超时',
+  succeeded: '已交付', failed: '失败', timed_out: '已超时',
   cancelled: '已取消',
 };
+const taskLabel = (task) => task.statusLabel ?? TASK_LABELS[task.status];
 const ACTIVE_STATUSES = new Set(['running', 'awaiting_human', 'ready', 'pending', 'waiting_dependency', 'awaiting_review']);
 const WORKTREE_PHASES = { preparing: '准备依赖', writing: '独立副本', approved: '待合并', verifying: '验证合并版本' };
 const TURN_EVENTS = { started: '开始处理', completed: '本轮结束', failed: '本轮失败', cancelled: '已取消' };
@@ -541,14 +542,15 @@ function showLiveWork() {
   if (!state || !host) { strip.hidden = true; return; }
   const task = state.tasks?.find(t => t.status === 'running' && t.assignee === agent) ??
     state.tasks?.find(t => t.status === 'running') ??
-    state.tasks?.find(t => ['needs_reconciliation','awaiting_human','waiting_dependency','awaiting_review'].includes(t.status));
+    state.tasks?.find(t => ['needs_reconciliation','awaiting_human','waiting_dependency','awaiting_review'].includes(t.status)) ??
+    state.tasks?.find(t => t.status === 'ready' && t.progress?.turns);
   const active = Object.keys(state.activity ?? {});
   const id = task?.assignee ?? active[0];
   const detail = id && state.activity?.[id];
   if (!task && !detail) { strip.hidden = true; return; }
   const since = detail?.since ?? task?.updatedAt;
   const age = Date.now() - (detail?.at ?? since);
-  const view = [name(id), detail?.phase ?? TASK_LABELS[task.status], elapsed(Date.now() - since)];
+  const view = [name(id), detail?.phase ?? taskLabel(task), elapsed(Date.now() - since)];
   if (detail) view.push(age >= 120000 ? elapsed(age) + '无新进展' : elapsed(age) + '前更新');
   if (task?.title) view.push(task.title.slice(0, 90));
   strip.hidden = false;
@@ -575,7 +577,7 @@ function taskCard(task) {
   const taskCmd = (title, verb) => confirmBtn(title, title, task.title, () => action(['task', verb, task.taskId]));
   return div(
     'tile',
-    div('cardHead', tag(TASK_LABELS[task.status], statusTone(task.status)), el('b', '', title)),
+    div('cardHead', tag(taskLabel(task), statusTone(task.status)), el('b', '', title)),
     task.title !== title && el('details', '', el('summary', '', '完整任务'), p(task.title)),
     p(task.assignee),
     task.requestedBy && p('委派人 · ' + task.requestedBy, 'muted'),
@@ -624,7 +626,7 @@ function renderSummary() {
   if (expanded && $('summary').querySelector('details')) $('summary').querySelector('details').open = true;
   $('recent').replaceChildren(...(tasks.length
     ? tasks.slice(-5).reverse().map((t) =>
-        listButton(briefTitle(t.title), `${TASK_LABELS[t.status]} · ${t.assignee}`, () => modal('任务详情', taskCard(t)), 'layers', '', statusTone(t.status)),
+        listButton(briefTitle(t.title), `${taskLabel(t)} · ${t.assignee}`, () => modal('任务详情', taskCard(t)), 'layers', '', statusTone(t.status)),
       )
     : [p('新任务将在这里显示。')]));
 }

@@ -1,11 +1,18 @@
 import type { MemberModel, Task, TaskStatus } from '@agora/protocol';
 
 export const taskLabels: Record<TaskStatus, string> = {
-  pending: '排队中', ready: '待执行', running: '执行中', waiting_dependency: '等依赖',
+  pending: '排队中', ready: '待执行', running: '执行中', waiting_dependency: '等待协作',
   awaiting_human: '等答复', awaiting_review: '待补交付', paused: '已暂停', needs_reconciliation: '待核对',
-  succeeded: '已完成', failed: '失败', timed_out: '已超时',
+  succeeded: '已交付', failed: '失败', timed_out: '已超时',
   cancelled: '已取消',
 };
+
+export function taskLabel(t: Pick<Task,'status' | 'progress' | 'checksPassed' | 'deliveryState'>) {
+  if (t.status === 'ready' && t.progress?.turns) return '待继续';
+  if (t.status === 'succeeded' && t.checksPassed && (t.deliveryState === 'delivered' || t.deliveryState === 'accepted'))
+    return '已验证';
+  return taskLabels[t.status];
+}
 
 type Facts = Pick<Task, 'checksPassed' | 'reviewers' | 'requestedBy' | 'deliveryState'> & {verdict?: string};
 export function deliveryLabel(d: Facts) {
@@ -83,7 +90,7 @@ export function commandReceipt(args: string[], output: string, focused?: string)
           !d.startupError && !d.worktreeIssue && !d.review && !args.includes('--wave')) continue;
       const label = d.title?.replace(/\s+/g, ' ').trim();
       const brief = label?.length > 96 ? label.slice(0, 95) + '…' : label;
-      lines.push([d.optional && '可选协作', taskLabels[d.status], d.assignee, brief, d.version].filter(Boolean).join(' · '));
+      lines.push([d.optional && '可选协作', !d.verdict && taskLabels[d.status], d.assignee, brief, d.version].filter(Boolean).join(' · '));
       const labelText = deliveryLabel(d);
       if (labelText) lines.push('  ' + labelText);
       if (d.evidence && focused !== d.assignee) lines.push(d.evidence);

@@ -104,7 +104,7 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
     return {...location, available, files: filtered.slice(0,200), total: filtered.length, skipped, truncated: truncated || filtered.length > 200};
   }
 
-  const hits: {path: string; line: number; excerpt: string; ref: string; contentSha256: string}[] = [];
+  const matches: {priority: number; density: number; path: string; line: number; excerpt: string; ref: string; contentSha256: string}[] = [];
   let scanned = 0, bytesRead = 0;
   const examine = (path: string, bytes: Buffer) => {
     bytesRead += bytes.length;
@@ -113,19 +113,33 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
     const content = bytes.toString('utf8');
     const folded = content.toLowerCase();
     if (!terms.every(term => folded.includes(term))) return;
-    const index = folded.indexOf(terms[0]!);
-    const line = folded.slice(0,index).split('\n').length;
-    const row = content.split('\n',line)[line - 1]!;
+    let priority = 0, density = 0;
+    let line = folded.slice(0,folded.indexOf(terms[0]!)).split('\n').length;
+    const rows = content.split('\n');
+    if (published) {
+      // Prefer a topic's own card to an index linking to it. Excerpt the
+      // matching title or passage, retaining line numbers in the original blob.
+      for (let i=0;i<rows.length;i++) {
+        const row = rows[i]!.toLowerCase();
+        if (!terms.every(t=>row.includes(t))) continue;
+        const score = /^(?:title:\s|#\s)/.test(row) ? 2 : 1;
+        if (score > priority) { priority = score; line = i+1; }
+        if (priority === 2) break;
+      }
+      // Bound repeated-term weight and use the least frequent search term.
+      density = Math.min(...terms.map(t=>folded.split(t,65).length-1)) / folded.length;
+    }
+    const row = rows[line - 1]!;
     const start = Math.max(0, row.toLowerCase().indexOf(terms[0]!) - 60);
     const excerpt = row.slice(start, start + 240).trim();
     const contentSha256 = sha256(bytes);
-    hits.push({path, line, excerpt, contentSha256, ref: published?.ref ?? 'sha256:' + contentSha256});
+    matches.push({priority, density, path, line, excerpt, contentSha256, ref: published?.ref ?? 'sha256:' + contentSha256});
   };
 
   // Small, bounded batches keep subprocess count low and yield between blocks.
   for (let i = 0; i < files.length;) {
     signal.throwIfAborted();
-    if (hits.length >= 20 || bytesRead >= scanLimit) { truncated = true; break; }
+    if ((!published && matches.length >= 20) || bytesRead >= scanLimit) { truncated = true; break; }
     if (published) {
       const batch = [];
       let size = 0;
@@ -139,7 +153,6 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
       if (!batch.length) continue;
       const data = await published.read(batch);
       for (const [j, blob] of batch.entries()) {
-        if (hits.length === 20) { truncated = true; break; }
         examine(blob.path, data[j]!);
       }
     } else {
@@ -152,5 +165,7 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
     }
   }
   checkBinding();
-  return {...location, available, hits, scanned, skipped, bytesRead, truncated};
+  if (published) matches.sort((a,b) => b.priority - a.priority || b.density - a.density);
+  const hits = matches.slice(0,20).map(({priority: _p, density: _d, ...hit}) => hit);
+  return {...location, available, hits, scanned, skipped, bytesRead, truncated:truncated || matches.length > hits.length};
 }

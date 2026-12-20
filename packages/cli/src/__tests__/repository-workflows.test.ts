@@ -1,3 +1,4 @@
+import { confirming } from './delivery-fixture.js';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -33,7 +34,7 @@ function fixture(workspaceId = 'demo') {
   git(root, 'add', '.');
   git(root, 'commit', '-m', 'initial');
   const turns = vi.fn<ScriptedTurnHandler>(async () => {});
-  const mock = new ScriptedMockAdapter({ onTurn: turns });
+  const mock = new ScriptedMockAdapter({ onTurn: confirming(turns) });
   const opens = vi.spyOn(mock, 'openSession');
   const open = () => openWorkspace({ workspaceId, dbPath: join(dir, 'state.sqlite'), rootDir: root,
     providers: { 'codex-app-server': mock, 'agy-acp': mock } });
@@ -483,7 +484,6 @@ it.each(['clean','dirty','explicit shared'])('only auto-isolates competing write
         if(!c.prompt.includes('acceptedResults=')) {
           const token=auth.issue(principal);
           const request={action:'delegate',members:[{id:'cli/a',text:'write alpha'},{id:'cli/b',text:'write beta'}],text:'write'};
-          router.callTool(token,'agora_collaborate',{action:'spawn',agent:'cli/b'});
           if(mode==='dirty') expect(()=>router.callTool(token,'agora_collaborate',{...request,worktree:true})).toThrow();
           router.callTool(token,'agora_collaborate',{...request,...(mode==='explicit shared'?{worktree:false}:{})});
         }

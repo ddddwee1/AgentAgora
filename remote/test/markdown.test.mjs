@@ -84,7 +84,7 @@ test('only long successful mobile receipts fold, with the full literal text avai
     assert.equal(phone.tag, 'details');
     assert.ok(!phone.open);
     assert.equal(phone.replySource, message);
-    assert.match(find(phone,'summary')[0].text, /任务已完成/);
+    assert.match(find(phone,'summary')[0].text, /任务已交付/);
     assert.equal(find(phone,'div')[0].text, message);
     assert.equal(find(phone,'script').length, 0);
     assert.equal(completionNote(message, false, el).tag, 'div');

@@ -261,7 +261,7 @@ export class RoleScopedMcpRouter {
           if (agentId) {
             const ownerWaveId = org.memberWave(principal.agentId);
             if (!ownerWaveId && store.getSetting('root'))
-              throw new PolicyForbiddenError('固定成员用 preview/apply，临时成员用 spawn');
+              throw new PolicyForbiddenError('固定成员用 preview/apply，临时成员在派单时自动创建');
             return topologyManager.createWorker(principal,commandId,{agentId,ownerWaveId,...model});
           }
           if (chief && text('rootDir')) return topologyManager.createProject(principal,commandId,

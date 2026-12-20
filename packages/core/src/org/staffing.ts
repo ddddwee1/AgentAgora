@@ -7,8 +7,7 @@ import { validName } from './team.js';
 import { canLeadProject, narrowScope } from '../runtime/write-scope.js';
 import { catalogChoice } from './model-directory.js';
 
-// Resolve the whole request before creating any member. A bare name identifies
-// an existing peer; only an explicit spawn or model selection provisions one.
+// Validate the entire recipient list before the assignment creates temporary members.
 export function selectMembers(org: AgoraOrchestrator, project: string, args: Record<string,unknown>) {
   if (args.agent !== undefined && args.members !== undefined)
     invalid('INVALID_MEMBERS','请选择单一 agent 或 members 列表');
@@ -24,6 +23,9 @@ export function selectMembers(org: AgoraOrchestrator, project: string, args: Rec
     const exact = org.store.getPrincipal(name);
     const id = ((name === 'chief' && args.action === 'message') || (exact && exact.projectId===projectId)) ? name :
       projectId + '/' + validName(parts.at(-1)!, 'member');
+    if (args.action !== 'message' && !org.store.getPrincipal(id)?.active &&
+        ['chief','pm'].includes(parts.at(-1)!.toLowerCase()))
+      deny('请指定已有负责人或使用其他临时成员名称');
     if (seen.has(id)) invalid('DUPLICATE_MEMBER','成员重复 ' + id);
     seen.add(id);
     const choice = m.model ? catalogChoice(m.model,org.models.catalogs,m.adapter,m.effort) : m;
@@ -124,7 +126,7 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         const goal = member.text ?? text;
         const team = args.team===undefined ? [] : selectMembers(org,projectId,{members:args.team});
         if (team.some(m=>m.projectId!==projectId)) deny('增员仅限目标项目');
-        if (model && !store.getPrincipal(assignee)?.active) team.push(member);
+        if (!store.getPrincipal(assignee)?.active && !team.some(t=>t.id===assignee)) team.push(member);
         if (team.length) org.ensureRequestedWorkers(waveId,policyGate.projectCoordinator(projectId),
           team.map(m=>m.id),Object.fromEntries(team.filter(m=>m.model).map(m=>[m.id,m.model!])),projectId);
         const target = store.getPrincipal(assignee);

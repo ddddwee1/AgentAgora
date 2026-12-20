@@ -142,8 +142,23 @@ export class WaitGroupEngine {
     });
   }
 
-  markOriginTurnEnded(turnId: string): WaitGroupEvaluationResult[] {
+  private unjoined(parent: StoredTask) {
+    const pending = this.store.listTasks({waveId:parent.waveId}).filter(t => t.required && t.helper?.background &&
+      t.helper.parent === parent.taskId && t.helper.parentRevision === parent.revision);
+    if (!pending.length) return [];
+    const joined = new Set(this.store.listDependencies({requesterTaskId:parent.taskId}).map(d=>d.targetTaskId));
+    return pending.filter(t => !joined.has(t.taskId));
+  }
+
+  markOriginTurnEnded(turnId: string, completedTaskId?: string): WaitGroupEvaluationResult[] {
     return this.store.transaction(() => {
+      // Background controls when the caller can work, not whether it owns the result.
+      // Join before settling the turn, even when a fast child has already finished.
+      const parent = completedTaskId && this.store.getTask(completedTaskId);
+      if (parent && (parent.status === 'running' || (parent.status === 'paused' && parent.prePauseStatus === 'running'))) {
+        const pending = this.unjoined(parent);
+        if (pending.length) this.join(parent, turnId, pending);
+      }
       const groups = this.store.listWaitGroups({ originTurnId: turnId });
       const results: WaitGroupEvaluationResult[] = [];
       for (const wg of groups) {
@@ -188,6 +203,19 @@ export class WaitGroupEngine {
   ): { readonly replayed: boolean; readonly evaluations: WaitGroupEvaluationResult[] } {
     const { replayed, result } = command(this.store, actorKey, commandId, 'task.unpause', { taskId }, () => {
       const task = required(this.store.getTask(taskId), 'Task', taskId);
+      // Only an explicit resume may reopen a root whose required replies arrived
+      // after its last turn. Adopt existing results without rerunning their authors.
+      if (task.status === 'succeeded' && !task.helper && this.store.getWave(task.waveId)?.status === 'succeeded') {
+        const last = this.store.listAttempts(taskId).at(-1);
+        const replies = this.unjoined(task);
+        if (!last?.endedAt || last.status !== 'succeeded' || last.taskRevision !== task.revision ||
+            !replies.some(t=>t.updatedAt > last.endedAt!) || replies.some(t=>findTargetTaskInvalidation(this.store,t.taskId)) ||
+            this.store.getSetting('autoTree:' + taskId) || !this.store.getPrincipal(task.assignee)?.active) return [];
+        const group = this.join(task,last.turnId,replies);
+        this.store.updateTask(taskId,{status:'waiting_dependency'});
+        this.store.updateWaitGroup(group.waitGroupId,{originTurnEnded:true});
+        return [this.evaluateWaitGroup(group.waitGroupId)];
+      }
       if (task.status !== 'paused') return [];
       const taskGroups = this.store.listWaitGroups({ taskId });
       let restoredStatus: TaskStatus = task.prePauseStatus ?? 'ready';

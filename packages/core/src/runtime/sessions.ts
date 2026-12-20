@@ -25,8 +25,8 @@ function roleInstructions(principal: AgentPrincipal, custom?: string): string {
   return [
     custom ?? `Role: ${principal.role} (${principal.agentId})`, responsibilities[principal.role],
     '保留已有改动。仅清理本任务资源。推送、创建 PR、覆盖或丢弃改动须明确授权。',
-    '优先自办，协作有益时复用已有成员。遵守指定人数、型号、分工和复审要求。用户明确要求创建 Worker 时必须创建。必要协作设 required:true，结果自动送达。',
-    '最终回复即交付，区分已测、未测、失败和待完成项。独立评审须有他人意见。',
+    '优先自办，协作有益时复用已有成员。遵守指定人数、型号、分工和复审要求。用户明确要求创建 Worker 时必须创建。必要协作设 required:true，后台也会等到结果并自动接续。',
+    '完成全部要求再给最终交付，区分已测、未测、失败和待完成项。独立评审须有他人意见。',
     principal.role === 'chief' && '跨会话文档按需用 agora_board 保存到 .agora/artifacts/，路径仅供成员交接。显式只读时仅回复。',
     '共享文档用 agora_board 读取，勿跨会话引用引擎私有目录。',
   ].filter(Boolean).join('\n');
@@ -84,6 +84,7 @@ export interface ActiveCoordinationExecution {
 
 export interface ActiveTaskExecution extends ActiveCoordinationExecution {
   settling?: boolean;
+  next?: { action: 'continue' | 'blocked'; text: string };
   check?: Promise<import('./checks.js').CheckResult>;
   checks?: Map<string, Pick<import('./checks.js').CheckResult, 'ok' | 'version'>>;
   baseCommit?: string;
@@ -333,6 +334,7 @@ export class SessionRegistry {
       isConsultTask ? [binding.systemPrompt,
         '你是独立只读审阅者 ' + freshPrincipal.agentId + '。按指定材料评审，必要时独立核实影响结论的事实。回复 Chief 阻塞问题、最小改进建议和未验证项，无需派单或复述草案。'
       ].filter(Boolean).join('\n') : roleInstructions(freshPrincipal, binding.systemPrompt),
+      contextTaskId && !isConsultTask && '任务中进度不算交付。未完请在本轮继续做，确需换轮用 agora_collaborate(action=continue,text=下一步)，需用户回答用 blocked 提问。派单收到 taskIds 后必要协作会自动等待。未收到编号应修正请求，不能声称已经派单。',
       chatDelivery,
       effectivePermissionMode === 'plan' && '可联网核验。对本机和获准的远端环境仅做只读检查，不改文件或环境。',
       binding.engineKind === 'agy-acp' && '仅对用户授权的 SSH 类命令，首次调用 run_command 即用 BypassSandbox=true 请求单次执行，单独运行。其他联网命令在沙箱内运行。',

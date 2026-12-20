@@ -325,6 +325,8 @@ export class WaveDriver {
   ): string {
     let prompt = '[TASK] ' + task.title;
     if (task.acceptanceCriteria && task.acceptanceCriteria !== task.title) prompt += ' | criteria: ' + task.acceptanceCriteria;
+    const next = this.context.host.store.getSetting<string>('nextStep:' + task.taskId);
+    if (next) prompt += ' | 接上轮继续执行，避免重复已完成操作。上轮记录 ' + JSON.stringify(next);
     const helper = task.helper;
     if (helper?.action === 'review') {
       prompt += ' | 先给结论、依据和未核实项。按指定范围复核变化与分歧。仅审材料时直接依据所给内容，无需查环境或历史。需查实现或全面复审时按需核实。';
@@ -369,7 +371,7 @@ export class WaveDriver {
         .map(p => p.agentId);
       if (workers.length) prompt += ' | currentWorkers=' + JSON.stringify(workers);
     }
-    if (mode === 'resume') {
+    if (mode === 'resume' || (ctx.freshSession && (next || ctx.answeredUserInputs.length))) {
       const results = acceptedDependencyResults(this.context.host.store, task, ctx.resumedGroups, undefined, ctx.freshSession);
       if (results.length) prompt += ' | acceptedResults=' + JSON.stringify(results.map(({taskId, ...reply}) => reply));
       if (results.some(r => 'material' in r && r.material?.needsReview))
@@ -384,7 +386,8 @@ export class WaveDriver {
           if (content && (space-=JSON.stringify(content).length)>=0) return {itemId,revision,content};
           return {itemId,revision};
         })) + '。直接用这里的 revision 改稿，结果中的 author 可直接复邀。';
-        prompt += ' | 说明分歧，只列现在需要用户决定的问题。';
+        prompt += task.readOnly ? ' | 说明分歧，只列现在需要用户决定的问题。' :
+          ' | 已收到协作结果。核对问题，继续原任务的剩余工作，完成全部要求再交付。';
       }
       if (results.some(r => 'evidenceRef' in r)) {
         prompt += ' | 长报告按需用 agora_context({evidenceRef}) 读取。';

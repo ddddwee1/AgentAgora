@@ -25,7 +25,7 @@ import { WorktreeManager } from '../worktree/worktree-manager.js';
 import type { AgentRuntimeBinding } from '../org/runtime.js';
 import { SessionRegistry, startExecution, type ActiveCoordinationExecution, type ActiveTaskExecution, type BoundSessionRecord, type SessionIsolationContext } from './sessions.js';
 import {
-  consumeTurn, turnRecord, cancelled, formatHumanAnswersSuffix, type OrchestratorSubscriber,
+  completionLine, consumeTurn, turnRecord, cancelled, formatHumanAnswersSuffix, type OrchestratorSubscriber,
 } from './turn-stream.js';
 import { SimulatedCrashError, type SimulatedCrashPoint, type DispatchPromptContext } from './contracts.js';
 import type { ProjectRecord } from '@agora/protocol';
@@ -646,7 +646,10 @@ export class TurnDispatcher {
       activeExec.turnDispatched = true;
       scheduler.touchResidentSession(hostSessionId, { hasActiveTurn: true });
 
-      const prompt = appendInboxBodies(resolvedPrompt, leasedInbox);
+      const needsConfirmation = !!store.getSetting('root') && !this.host.parallel.state(taskId)?.verify;
+      const prompt = appendInboxBodies(resolvedPrompt, leasedInbox) + (needsConfirmation ?
+        '\n仅当本任务已全部完成，在最终答复末尾另起一行原样写 ' + completionLine(taskId) +
+        '。进度、等待、阻塞时不要写此行。' : '');
       const stream = provider.startTurn(hostSessionId, { turnId, prompt }, activeExec.abortController.signal);
 
       if (input.crashPoint === 'after_dispatch_before_result') {
@@ -655,7 +658,7 @@ export class TurnDispatcher {
         throw new SimulatedCrashError(input.crashPoint);
       }
 
-      const { finalEv, outcomeUnknown, issue, persist, lastMessage } = await consumeTurn(this.host, stream, {
+      const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed } = await consumeTurn(this.host, stream, {
         principal, bound, turnId, attemptId, waveId: wave.waveId,
         startedAt: attempt.startedAt, task: { taskId, pool },
       }, this.hooks.subscribers, this.hooks.userInputPolicy, ev => this.hooks.handleToolApproval(hostSessionId, attemptId, binding, ev));
@@ -663,7 +666,9 @@ export class TurnDispatcher {
       activeExec.settling = true;
       if (activeExec.check) await activeExec.check.catch(() => {});
       const answer = finalEv.type === 'turn.completed' ? finalEv.finalText?.trim() || lastMessage : undefined;
-      const observation = targetDir && answer && !outcomeUnknown &&
+      const next = finalEv.type === 'turn.completed' ? activeExec.next : undefined;
+      const unconfirmed = needsConfirmation && !confirmed;
+      const observation = targetDir && answer && !next && !unconfirmed && !outcomeUnknown &&
         !store.listArtifacts(taskId).some(a => a.attemptId === attemptId) &&
         !store.listWaitGroups({taskId, status:'collecting'}).length
         ? await observeDelivery(targetDir, activeExec) : null;
@@ -704,7 +709,20 @@ export class TurnDispatcher {
               store.updateTask(taskId, { status: 'cancelled' });
             }
           } else {
-            this.host.waitGroupEngine.markOriginTurnEnded(turnId);
+            this.host.waitGroupEngine.markOriginTurnEnded(turnId, finalEv.type === 'turn.completed' ? taskId : undefined);
+            // Commit a deliberate yield with the turn. No progress reply can also become a delivery.
+            const stepKey = 'nextStep:' + taskId;
+            if (next?.action === 'continue') store.setSetting(stepKey, next.text);
+            const reminder = '上轮未明确确认交付。核对任务和执行结果，继续未完部分，不重复已做操作。完成后说明结果并附本任务的确认行。';
+            if (next?.action === 'blocked' && !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking)) {
+              const current = store.getTask(taskId)!;
+              if (['running','ready','waiting_dependency','paused'].includes(current.status)) {
+                store.createUserInput({inputId:'ui-step-' + attemptId, taskId, attemptId, hostSessionId, isBlocking:true,
+                  questions:[{id:'answer', question:next.text}], expiresAt:null,
+                  nativeRef:{...fields(bound.openResult,'connectionInstanceId','connectionGeneration'), turnId, nativeRequestId:'step-' + attemptId}});
+                store.updateTask(taskId,current.status === 'paused' ? {prePauseStatus:'awaiting_human'} : {status:'awaiting_human'});
+              }
+            }
             const uiOutcome = this.host.approvalHub.onOriginTurnConfirmedEnded(taskId, attemptId);
             if (uiOutcome.action === 'consume_buffered_answer_and_resume') {
               this.host.waitGroupEngine.onHumanBlockResolved(taskId);
@@ -719,14 +737,24 @@ export class TurnDispatcher {
                 .some((r) => r.taskId === task.taskId && r.taskRevision === task.revision);
             const status = finalEv.type === 'turn.failed' ? (issue || finalEv.retriable ? 'ready' : 'failed')
               : finalEv.type === 'turn.cancelled' ? 'cancelled'
-              : hasRemainingQueuedResume ? 'ready'
+              : hasRemainingQueuedResume || next?.action === 'continue' ? 'ready'
               : activeExec?.checks && [...activeExec.checks.values()].some(c => !c.ok) ? 'failed'
               : 'awaiting_review';
-            const delivery = task && status === 'awaiting_review' && finalEv.type === 'turn.completed'
+            // One clarification for an unconfirmed reply, then leave it visible
+            // as missing delivery. Never issue a fresh assignment or spin on silence.
+            const clarify = unconfirmed && answer && !next && status === 'awaiting_review' &&
+              task?.status === 'running' && store.getSetting(stepKey) !== reminder;
+            if (clarify) {
+              store.setSetting(stepKey,reminder);
+              store.updateTask(taskId,{status:'ready'});
+            } else if (!next && finalEv.type === 'turn.completed' && store.getSetting(stepKey)) {
+              store.setSetting(stepKey,undefined);
+            }
+            const delivery = task && !unconfirmed && !next && status === 'awaiting_review' && finalEv.type === 'turn.completed'
               ? collectDelivery(store, task, activeExec!, answer, observation, this.host.parallel)
               : undefined;
             if (delivery === 'delivered') this.host.waitGroupEngine.onTargetTaskSucceeded(taskId);
-            else if (delivery !== 'integrating' && task?.status === 'running') store.updateTask(taskId, { status: delivery === 'failed' ? 'failed' : status });
+            else if (!clarify && delivery !== 'integrating' && task?.status === 'running') store.updateTask(taskId, { status: delivery === 'failed' ? 'failed' : status });
             else if (task?.status === 'paused' && task.prePauseStatus === 'running') {
               store.updateTask(taskId, { prePauseStatus: status });
             }

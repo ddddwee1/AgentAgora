@@ -30,7 +30,9 @@ it.skipIf(process.env.AGORA_RUN_LIVE_PROBES !== '1')('AGY self-assigns an edit a
     expect(readFileSync(join(cwd,'proof.txt'),'utf8').trim()).toBe(marker);
     const check = await cli('auto', '--project', 'main', '--worker', 'reviewer', '--read-only', '--json',
       '只读本地 proof.txt，原样返回文件中的唯一一行。');
+    expect(JSON.parse(check.stdout)).toMatchObject({status:'succeeded',deliveries:[{assignee:'main/reviewer'}]});
     expect(check.stdout).toContain(marker);
+    expect(edit.stdout+check.stdout).not.toContain('[[agora:done:');
   } finally {
     await cli('daemon', 'stop').catch(() => {});
     rmSync(home, { recursive: true, force: true });

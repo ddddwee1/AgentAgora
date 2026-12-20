@@ -187,7 +187,9 @@ export class ApprovalHub {
     const paused = task.status === 'paused';
     if ((paused ? task.prePauseStatus : task.status) !== 'awaiting_human') return;
     if ((paused || next === 'timed_out') && this.store.listUserInputs({ taskId, status: 'pending' }).some(u => u.isBlocking)) return;
-    this.store.updateTask(taskId, paused ? { prePauseStatus: next } : { status: next });
+    const status = next === 'ready' && this.store.listWaitGroups({ taskId, status:'collecting' })
+      .some(g=>g.taskRevision === task.revision && g.originTurnEnded) ? 'waiting_dependency' : next;
+    this.store.updateTask(taskId, paused ? { prePauseStatus: status } : { status });
   }
 
   recordUserInputRequest(params: {

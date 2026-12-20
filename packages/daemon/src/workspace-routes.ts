@@ -254,6 +254,11 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       return ws.answerUserInput(actorKey, commandId, {
         inputId: String(p.inputId),
         answers: (p.answers as Record<string, string[]>) ?? {},
+      }).then(receipt => {
+        const {inputId,waveId} = receipt.record;
+        if (receipt.action === 'trigger_single_resume' && inputId.startsWith('ui-step-') && waveId)
+          return userWorkspace.run(waveId);
+        return receipt;
       });
     }
 
