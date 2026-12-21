@@ -20,8 +20,11 @@ const member = {type:'object',additionalProperties:false,properties:{
 const members = {type:'array',minItems:1,items:member};
 const context = tool('agora_context','默认当前任务及引用。channel 查本频道，results 查交付和构建文件，evidenceRef 取正文，offset 和 limit 可分段。',
   {view:choices('tasks','roster','history','channel','results'),scopeId:'string',limit:'integer',offset:'integer',evidenceRef:'string'});
-const library = tool('agora_library','搜已发布知识。project 查草稿，local 查本机资料。用结果的 path 和 ref 核对原文。',
-  {action:choices('search','list','read'),query:'string',scope:choices('shared','project','local'),path:'string',ref:'string',projectId:'string'});
+const library = (sync:boolean) => tool('agora_library',
+  'shared 查本机发布快照，不自动更新。project 查草稿，local 查本机。用 path 和 ref 核对原文。' +
+    (sync ? '获授权发布后用 sync 同步，再用 search 核验。' : ''),
+  {action:choices('search','list','read',...(sync ? ['sync'] : [])),query:'string',
+    scope:choices('shared','project','local'),path:'string',ref:'string',projectId:'string'});
 const check = (names:string[]) => tool('agora_check','在受控目录运行登记的检查，复用相同提交的结果。',
   {name:choices(...names),fresh:'boolean'},['name']);
 const commit = tool('agora_commit','仅提交本任务指定文件，保留已有改动。',{files:strings,message:'string'},['files','message']);
@@ -68,7 +71,8 @@ export function sessionCatalog(role:AgentRole, profile:Profile, opts:Options={})
   if(profile==='idle') return [context];
   const running=profile!=='normal';
   const tools=[context,board(!!opts.frozen,role==='chief',opts.saveDocument,profile==='task')];
-  if(role==='chief'||opts.library) tools.push(library);
+  if(role==='chief'||opts.library) tools.push(library(
+    role==='chief' && profile==='task' && !!opts.saveDocument && opts.repoWrite!==false && !opts.verify && !opts.frozen));
   if(opts.frozen) return tools;
   tools.push(collaboration(role,running,profile!=='readonly',opts.repoWrite));
   if(!running && opts.configure) tools.push(configure(role));

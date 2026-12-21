@@ -226,7 +226,7 @@ agora library read knowledge/leave.md --scope shared --ref "$REF"
 
 使用**独立的知识仓库**。根目录放一个只有库名的 `library.id`（例如 `team-notes`，各机器沿用同一名称），正文放在 `knowledge/`。由维护者核对后用普通 Git 将定稿提交到 `published` 分支。只放已审文件，避免把草稿或业务仓库的历史合并进去。
 
-每台机器第一次执行下列命令，将 `KB_URL` 设为知识仓库地址。后续更新只需执行最后一行。
+每台机器首次配置时执行前两行，将 `KB_URL` 设为知识仓库地址。后续可用最后一行手动同步。
 
 ```sh
 KB_DIR="${AGORA_HOME:-$HOME/.agora}/published"
@@ -234,7 +234,7 @@ git clone --no-checkout --single-branch --branch published "$KB_URL" "$KB_DIR"
 git -C "$KB_DIR" fetch --prune origin
 ```
 
-Agora 只读本机已同步版本，查询时不联网。未同步的机器仍能读上次的内容。需交叉核对时，比较两台机器结果中的库名、版本、相对路径和 `contentSha256`。团队的访问与发布权限由知识仓库管理。Remote 只中继查询结果，不托管仓库。
+普通查询离线读取本机快照，不会自动刷新。可以让执行写任务的 Chief 在获授权发布后调用 `agora_library(action="sync")`，再搜索核验。同步只从本机已配置的 `origin/published` 快进同名资料库，不改工作目录、不推送。未同步的机器仍能读上次的内容。需交叉核对时，比较两台机器结果中的库名、版本、相对路径和 `contentSha256`。团队的访问与发布权限由知识仓库管理。Remote 只中继查询结果，不托管仓库。
 
 ### 从看板选一条正文
 

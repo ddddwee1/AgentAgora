@@ -26,7 +26,7 @@ export function hasLibrary(root?:string) {
     !!root && ['knowledge','skills','tools'].some(section => existsSync(join(root,'.agora',section)));
 }
 
-// Read-only across CLI and MCP. The caller chooses a scope, never a directory or a Git revision.
+// The caller chooses a scope, never a directory, remote or Git revision.
 export async function readLibrary(org: AgoraOrchestrator, args: Record<string,unknown>, actor?: AgentPrincipal, connection?: AbortSignal) {
   if (active >= 8) conflict('LIBRARY_BUSY', '资料查询繁忙，请稍后重试');
   const signal = AbortSignal.any([org.librarySignal(actor?.agentId), AbortSignal.timeout(8000), ...(connection ? [connection] : [])]);
@@ -48,7 +48,8 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
   const caller = actor && org.policyGate.assertPrincipalActive(actor);
   const action = args.action ?? (args.path != null ? 'read' : 'list');
   const search = action === 'search';
-  const scope = args.scope ?? ((search || args.ref) && !args.projectId ? 'shared' : 'project');
+  const sync = action === 'sync';
+  const scope = args.scope ?? ((sync || search || args.ref) && !args.projectId ? 'shared' : 'project');
   if (args.commitSha !== undefined || args.version !== undefined || args.root !== undefined)
     invalid('INVALID_LIBRARY_REF', '只允许核对搜索结果返回的 ref，不能选择任意目录或提交');
   if (scope !== 'shared' && scope !== 'project' && scope !== 'local') invalid('INVALID_SCOPE','请选择 shared、project 或 local');
@@ -56,7 +57,20 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
   const projectId = String(args.projectId ?? caller?.projectId ?? (task && org.store.getTask(task.taskId)?.projectId) ?? '');
   if (caller?.projectId && projectId !== caller.projectId) deny('请选择自己的项目');
   const path = typeof args.path === 'string' ? args.path : undefined;
-  if (action === 'read') {
+  const assertSync = () => {
+    const live = task && org.store.getTask(task.taskId);
+    if (!live || !task || !caller || caller.role!=='chief' || org.isReadOnlyTask(live) || live.repoWrite===false ||
+        !org.canSaveDocument(caller.agentId,live) || org.parallel.state(live.taskId)?.verify ||
+        org.getActiveExecutionContextForAgent(caller.agentId)?.attemptId!==task.attemptId ||
+        org.store.getSetting<string[]>('org.frozen')?.includes(live.projectId))
+      deny('仅执行可写任务的 Chief 可同步共享库');
+    org.policyGate.assertPrincipalActive(caller);
+  };
+  if (sync) {
+    if (scope!=='shared' || Object.keys(args).some(key=>!['action','scope','commandId'].includes(key)))
+      invalid('INVALID_LIBRARY_ACTION','sync 只同步已配置的共享库，无需路径、远端或版本参数');
+    assertSync();
+  } else if (action === 'read') {
     if (!path || !validPath(path) || (scope === 'shared' && !path.startsWith('knowledge/')))
       invalid('INVALID_LIBRARY_PATH', '需要所选资料库中的相对文件名');
   } else if ((!search && action !== 'list') || args.path != null || args.ref != null)
@@ -68,12 +82,13 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
 
   const home = libraryHome();
   const project = scope === 'project' ? projectRoot(org, projectId, caller) : undefined;
-  const published = scope === 'shared' ? await publishedLibrary(home, signal, path) : undefined;
+  const published = scope === 'shared' ? await publishedLibrary(home, signal, path, sync ? assertSync : undefined) : undefined;
   const root = published ? undefined : await localRoot(project?.root ?? commons(home));
   const location = published
     ? {scope, sourceId: published.sourceId, version: published.version, ref: published.ref, label: '已发布 · 本机同步版本'}
     : project ? {scope, projectId: projectId || undefined, checkout: project.checkout, label: '项目草稿 · 未发布'}
     : {scope, label: '本机资料 · 未发布'};
+  if (sync && published) return {...location, total:published.entries.length};
   const checkBinding = () => {
     if (!project) return;
     const current = projectRoot(org, projectId, caller);

@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { publishedLibrary } from '../published-library.js';
 import { readLibrary } from '../library.js';
 import { AgoraOrchestrator } from '../orchestrator.js';
 
@@ -84,6 +85,38 @@ it('pins two independent readers to the published bytes, excluding working draft
   await expect(query(search)).rejects.toThrow(/发布版本/);
   home('a');
   expect(await query(search)).toEqual(original);
+});
+
+it('syncs only a fast-forward of the same published library, leaving drafts and old refs alone',async()=>{
+  const {dir,repo,git,clone,commit,put,query}=setup();
+  git(dir,'init','-b','published',repo);
+  writeFileSync(join(repo,'library.id'),'team\n');
+  put(repo,'note.md','before');
+  const first=commit(), copy=clone('a');
+  put(copy,'note.md','local draft');
+  put(repo,'note.md','after');
+  const second=commit();
+  git(repo,'tag','irrelevant');
+  const update=(guard=()=>{})=>publishedLibrary(join(dir,'a'),new AbortController().signal,undefined,guard);
+  const search={action:'search',query:'after'};
+  expect(await query(search)).toMatchObject({version:first,hits:[]});
+  await expect(query({action:'sync'})).rejects.toThrow(/Chief/);
+  let checks=0;
+  await expect(update(()=>{ if(++checks===2)throw new Error('turn ended'); })).rejects.toThrow('turn ended');
+  expect(await query(search)).toMatchObject({version:first,hits:[]});
+  expect(await update()).toMatchObject({version:second});
+  expect(await update()).toMatchObject({version:second});
+  expect(await query(search)).toMatchObject({version:second,hits:[{excerpt:'after'}]});
+  expect(git(copy,'rev-parse','HEAD')).toBe(first);
+  expect(git(copy,'tag')).toBe('');
+  expect(readFileSync(join(copy,'knowledge/note.md'),'utf8')).toBe('local draft');
+  await expect(query({path:'knowledge/note.md',ref:'team@'+first})).rejects.toThrow(/重新搜索/);
+  writeFileSync(join(repo,'library.id'),'other\n');
+  commit();
+  await expect(update()).rejects.toThrow(/库名称/);
+  git(repo,'update-ref','refs/heads/published',first);
+  await expect(update()).rejects.toThrow(/快进/);
+  expect(await query(search)).toMatchObject({version:second});
 });
 
 it('separates local documents from project drafts and shared results, and reports incomplete scans', async () => {

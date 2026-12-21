@@ -32,7 +32,7 @@ function fixture(onTurn:(id:string, call:Call, prompt:string, cancelled:()=>bool
   const router = new RoleScopedMcpRouter(org,auth);
   onTestFinished(async () => { await org.shutdown(); rmSync(root,{force:true,recursive:true}); });
   const user = new UserWorkspace(org);
-  return {org,turns,errors,mock,user,root,run:(text:string, readOnly=false) => user.submit('user:local','run',{text,readOnly,chief:true})};
+  return {org,turns,errors,mock,user,root,auth,router,run:(text:string, readOnly=false) => user.submit('user:local','run',{text,readOnly,chief:true})};
 }
 
 it('runs a nested read-only team sequentially with one worker slot', async () => {
@@ -144,6 +144,29 @@ it('fails the waiting parent if a mandatory advisor fails', async () => {
   expect(await a.run('obtain approval')).toMatchObject({status:'failed'});
   expect(a.turns).toEqual(['chief','main/advisor']);
   expect(a.org.store.listTasks().map(t=>t.status)).toEqual(['failed','failed']);
+});
+
+it.each([false,true])('offers and enforces explicit shared sync for a writing Chief only, readOnly=%s',async readOnly=>{
+  const a=fixture(async(id,call,prompt)=>{
+    if(prompt.includes('acceptedResults='))return;
+    const token=a.auth.issue(a.org.store.getPrincipal(id)!);
+    const library=a.router.listToolsForToken(token).find(t=>t.name==='agora_library')!;
+    const sync=(extra={})=>a.router.callTool(token,'agora_library',{action:'sync',...extra});
+    const canSync=id==='chief' && !readOnly;
+    expect(JSON.stringify(library.inputSchema).includes('"sync"')).toBe(canSync);
+    if (canSync) {
+      await expect(sync({scope:'project'})).rejects.toThrow(/共享库/);
+      await expect(sync({remote:'other'})).rejects.toThrow(/共享库/);
+      await expect(sync()).rejects.toThrow(/未配置/);
+    } else await expect(sync()).rejects.toThrow(/Chief/);
+    if(id==='chief')call('delegate',{agent:'one',text:'check'});
+  });
+  const home=mkdtempSync(join(tmpdir(),'agora-books-'));
+  vi.stubEnv('AGORA_HOME',home);
+  onTestFinished(()=>{vi.unstubAllEnvs();rmSync(home,{recursive:true,force:true});});
+  mkdirSync(join(a.root,'.agora','knowledge'),{recursive:true});
+  expect(await a.run('check library',readOnly)).toMatchObject({status:'succeeded'});
+  expect(a.errors).toEqual([]);
 });
 
 it('exposes library and explicit worktree flags without permitting a remote workspace override', () => {

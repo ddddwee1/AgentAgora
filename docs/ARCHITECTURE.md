@@ -123,9 +123,9 @@ Chief 汇报先说明推荐、代价与本轮选择。终端与网页按已完�
 
 ### 文件资料库
 
-`agora library`、网页查询和 `agora_library` 共用异步只读入口 `readLibrary`。无指定项目时，正文搜索默认选 `shared`。项目草稿与本机目录均明确标为未发布。缺少绑定、任务副本已清理或版本不匹配时不改读其他来源。
+`agora library`、网页查询和 `agora_library` 共用异步查询入口 `readLibrary`，普通查询只读本机文件。无指定项目时，正文搜索默认选 `shared`。项目草稿与本机目录均明确标为未发布。缺少绑定、任务副本已清理或版本不匹配时不改读其他来源。
 
-- `shared` 只使用 `$AGORA_HOME/published/.git` 中的 `refs/remotes/origin/published`。每次先固定一个提交，读取该提交根目录的 `library.id` 和 `knowledge/` 下的普通文件对象。列表、摘录和全文都不读取工作区、当前分支或请求者提供的提交。`ref` 绑定库名与完整版本，只能核对当前已同步版本。同步和发布由操作者在独立仓库进行。
+- `shared` 只使用 `$AGORA_HOME/published/.git` 中的 `refs/remotes/origin/published`。每次先固定一个提交，读取该提交根目录的 `library.id` 和 `knowledge/` 下的普通文件对象。列表、摘录和全文都不读取工作区、当前分支或请求者提供的提交。`ref` 绑定库名与完整版本，只能核对当前已同步版本。发布仍在独立仓库完成。执行可写任务的 Chief 可显式调用 `agora_library(action="sync")` 同步本机快照。只拉取已配置的 `origin` 的 `published` 分支，核对快进关系、库名和当前执行权限后按原版本更新跟踪引用。同步不切换分支、不改工作目录、不接收远端地址或提交号。
 - `project` 使用项目根目录的 `.agora/`，同根项目共用资料。模型在任务工作副本内时，以任务、成员和项目匹配登记的副本，结束前再核对绑定。`local` 使用 `AGORA_COMMONS_DIR` 或 `$AGORA_HOME/commons/`。两者可列出和读取 `knowledge/`、`tools/`、`skills/`。文件内容的 SHA-256 用于复核本地引用，不授予权限。
 - `list` 最多展示 200 项。`search` 只查知识正文，按文件路径排序，每篇取首个关键词首次出现的行和摘录。单次最多遍历 4096 项、读取 8 MiB 正文、返回 20 个结果。单文件限 128 KiB 的 UTF-8 文本。跳过项和截断情况随结果返回。进程内最多同时查询 8 次，8 秒超时。断连、任务取消和升级会中断查询。
 
@@ -212,7 +212,7 @@ Chief 对整体交付负责，PM 对项目和整合结果负责，Worker 负责�
 | `agora_collaborate` | 询问、评审、委派、留言和按需增员，普通请求自动等待和恢复 |
 | `agora_context` | 当前任务、可见历史、成员、授权频道、交付引用及构建文件。直接咨询只看指定任务。 |
 | `agora_board` | 草稿、修订与共享材料，显式指定项目或联席看板时核验范围 |
-| `agora_library` | 查询文件资料，普通执行成员仅在有资料目录时加载 |
+| `agora_library` | 查询文件资料，可写任务的 Chief 可显式同步发布快照 |
 | `agora_configure` | Chief 在用户对话中配置团队与模型，协调中的 PM 只管理本项目成员 |
 
 `agora_check` 用于登记的本机检查，`agora_commit` 用于限定目录和独立副本。`agora_handoff` 只在合并验证轮接收当前提交号、检查结果和证据。跨项目问答和评审使用 `agora_collaborate`。
