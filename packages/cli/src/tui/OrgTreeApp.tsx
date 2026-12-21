@@ -104,10 +104,12 @@ function Transcript({ rows }: { rows: TuiViewState['focusedRows'] }) {
 }
 
 function usageRows(progress: NonNullable<TuiViewState['usage']>) {
-  return Object.entries(progress.engines).map(([engine, counts]) =>
-    [engine, '输入 ' + (counts.inputTokens ?? '—'), '输出 ' + (counts.outputTokens ?? '—'),
-      '缓存 ' + (counts.cachedInputTokens ?? '—'), counts.contextUsedTokens != null &&
-      '上下文 ' + counts.contextUsedTokens + '/' + (counts.contextWindowSize ?? '—')].filter(Boolean).join(' · '));
+  return Object.entries(progress.engines).flatMap(([engine,u])=>[
+    [engine,u.elapsedMs!=null && Math.round(u.elapsedMs/1000)+' 秒',
+      u.contextUsedTokens!=null && '上下文 '+u.contextUsedTokens+'/'+(u.contextWindowSize??'—')].filter(Boolean).join(' · '),
+    '新增输入 '+(u.freshInputTokens??'—')+' · 缓存 '+(u.cachedInputTokens??'—'),
+    '输出 '+(u.outputTokens??'—')+' · 推理 '+(u.reasoningOutputTokens??'—'),
+  ]);
 }
 
 export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
@@ -380,12 +382,12 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     if (panel === 'tasks') {
       if (!visibleTasks.length) return <Text dimColor>暂无任务。按 r 下达第一个目标。</Text>;
       return visibleTasks.slice(offset, offset + height).map(t => {
-        const tone = t.status === 'succeeded' ? 'green' : t.status === 'running' ? 'cyan' :
+        const tone = t.status === 'succeeded' ? t.assessment?.some(s=>s!=='passed')?'yellow':'green' : t.status === 'running' ? 'cyan' :
           t.status === 'failed' || t.status === 'needs_reconciliation' ? 'red' : 'yellow';
         return (
           <Box key={t.taskId} height={1} ref={bind({ click: () => { setTaskId(t.taskId); open('task'); } })}>
             <Text wrap="truncate-end"><Text color={tone}>{taskLabel(t)} </Text>
-              {fit(t.assignee + '  ' + (t.queueReason ?? t.title), width - 7)}</Text>
+              {fit(t.assignee + '  ' + (t.status==='running' && state.activity?.[t.assignee] ? state.activity[t.assignee]!.phase+' · '+t.title : t.queueReason ?? t.title), width - 7)}</Text>
           </Box>
         );
       });

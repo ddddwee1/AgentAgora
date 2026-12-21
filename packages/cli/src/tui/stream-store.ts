@@ -196,6 +196,11 @@ export class TuiStreamStore {
     this.scheduler = snapshot.scheduler;
     this.principals = snapshot.principals ?? (merge ? this.principals : []);
     this.residentSet = new Set(snapshot.residentAgentIds ?? []);
+    for (const task of tasks) if (task.status==='running' && task.activity) {
+      this.runningAgents.add(task.assignee);
+      if ((this.activity.get(task.assignee)?.at ?? -1)<=task.activity.at)
+        this.activity.set(task.assignee,task.activity);
+    }
 
     this.pendingApprovals.clear();
     for (const { approvalId, summary, targetKind, allowOptions, decisionState } of snapshot.approvals) {
@@ -341,7 +346,8 @@ export class TuiStreamStore {
     }
 
     if (ev.eventType === 'turn.tool_completed' && agentId) {
-      this.noteProgress(agentId, '工具调用', ev.createdAt);
+      this.noteProgress(agentId, String(p.phase || '工具调用'), ev.createdAt);
+      this.notifyListeners();
       return;
     }
     if (eventType === 'turn.started' || eventType === 'session.opened') {
@@ -416,8 +422,15 @@ export class TuiStreamStore {
   /** Bounded Transient Lane ingestion: coalesced at 30 fps; drops oldest transient delta on overflow. */
   ingestTransientDelta(delta: TransientStreamDelta): void {
     this.metrics.receivedTransientDeltas++;
-    if (delta.deltaType !== 'message.delta' ||
-        this.closedTurns.get(agentIdFromHostSession(delta.hostSessionId)) === delta.turnId) return;
+    const id=agentIdFromHostSession(delta.hostSessionId);
+    if (this.closedTurns.get(id)===delta.turnId) return;
+    if (delta.deltaType!=='message.delta') {
+      if (delta.phase && this.runningAgents.has(id)) {
+        this.noteProgress(id,delta.phase,delta.timestamp);
+        this.notifyListeners();
+      }
+      return;
+    }
     if (this.pendingDeltas.length >= this.maxPendingDeltas) {
       this.pendingDeltas.shift();
       this.metrics.droppedTransientDeltas++;
@@ -440,8 +453,8 @@ export class TuiStreamStore {
     let focused = false;
     for (const d of batch) {
       const agentId = agentIdFromHostSession(d.hostSessionId);
-      if (this.runningAgents.has(agentId)) this.noteProgress(agentId,
-        d.deltaType === 'thinking.delta' ? '思考中' : d.deltaType === 'message.delta' ? '正在回复' : '工具执行', d.timestamp);
+      if (this.runningAgents.has(agentId) && d.timestamp>=(this.activity.get(agentId)?.at??0))
+        this.noteProgress(agentId,'正在回复',d.timestamp);
       const entry = byTurn.get(d.turnId) ?? { agentId, chunks: [] };
       entry.chunks.push(d.delta);
       byTurn.set(d.turnId, entry);

@@ -152,7 +152,7 @@ export class WaveTracker {
   }
 
   /** Compute and persist the authoritative status and headless exit code. */
-  evaluateWaveSummary(waveId: string): WaveRunSummary {
+  evaluateWaveSummary(waveId: string, driving = false): WaveRunSummary {
     required(this.store.getWave(waveId), 'Wave', waveId);
     this.tryFlushPendingClosure(waveId);
     const wave = required(this.store.getWave(waveId), 'Wave', waveId);
@@ -238,6 +238,11 @@ export class WaveTracker {
     }
 
     const modelRequests = (this.store.getSetting<ModelHold[]>('model.holds') ?? []).filter(h => h.waveId === waveId);
+    // The driver can still schedule independent branches. Report the exact
+    // blocker to a stopped driver without disabling healthy agents upstream.
+    if (driving && !wave.cancelledByUser && (modelRequests.length || pendingHumanInputs.length || hasAwaitingHumanTask ||
+        tasks.some(t=>t.status==='awaiting_review')))
+      return finish('running','in_progress',exit.FAILED,{modelRequests});
     if (!wave.cancelledByUser && modelRequests.length) {
       return finish('awaiting_human', 'model_selection', exit.AWAITING_HUMAN, { modelRequests });
     }

@@ -483,7 +483,7 @@ it.each(['clean','dirty','explicit shared'])('only auto-isolates competing write
       if(id==='chief') {
         if(!c.prompt.includes('acceptedResults=')) {
           const token=auth.issue(principal);
-          const request={action:'delegate',members:[{id:'cli/a',text:'write alpha'},{id:'cli/b',text:'write beta'}],text:'write'};
+          const request={action:'delegate',repoWrite:true,members:[{id:'cli/a',text:'write alpha'},{id:'cli/b',text:'write beta'}],text:'write'};
           if(mode==='dirty') expect(()=>router.callTool(token,'agora_collaborate',{...request,worktree:true})).toThrow();
           router.callTool(token,'agora_collaborate',{...request,...(mode==='explicit shared'?{worktree:false}:{})});
         }

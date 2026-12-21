@@ -79,11 +79,20 @@ export abstract class CollaborationStore extends SqlStore {
     });
   }
 
+  // Keep the original message for inspection. The model sees its provenance,
+  // including when delivery falls back from live steering to the next turn.
+  instruction(d: InboxDeliveryRecord): InboxDeliveryRecord {
+    const from = this.one('channel_messages',{messageId:d.messageId})?.fromActor;
+    return from?.startsWith('agent:') ? {...d, body:'[同伴建议] ' + JSON.stringify({from,text:d.body})} : d;
+  }
+
   /** Atomically leases queued inbox deliveries matching `(recipientAgentId, generation, scope)` to `turnLease`. */
   leaseInboxDeliveries(params: {
     readonly recipientAgentId: string;
     readonly generation: number;
     readonly scopes: readonly string[];
+    readonly waveId?: string;
+    readonly consult?: boolean;
     readonly turnLease: string;
     readonly leaseAttemptId: string;
   }): InboxDeliveryRecord[] {
@@ -95,7 +104,12 @@ export abstract class CollaborationStore extends SqlStore {
         recipientAgentId: params.recipientAgentId,
         status: 'queued',
         generation: params.generation,
-      }).filter(item => scopes.includes(item.scope));
+      }).filter(item => {
+        if (!scopes.includes(item.scope)) return false;
+        const m = this.one('channel_messages',{messageId:item.messageId});
+        if (!m?.fromActor?.startsWith('agent:')) return true;
+        return !params.consult && (!m.metadata?.sourceWave || m.metadata.sourceWave === params.waveId);
+      });
       const leased: InboxDeliveryRecord[] = [];
       for (const item of candidates) {
         const updated = this.change(

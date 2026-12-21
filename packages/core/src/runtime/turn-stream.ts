@@ -1,5 +1,6 @@
+import { AssessmentSchema, type Assessment } from '@agora/protocol';
 import { modelFailure } from '../org/models.js';
-import { recordProgress } from './progress.js';
+import { recordProgress, operation, failureCategory } from './progress.js';
 import type {
   AgentPrincipal, AgoraEvent, PersistentWorkspaceEvent, TransientStreamDelta, UserInputRecord,
 } from '@agora/protocol';
@@ -80,14 +81,24 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
   let lastMessage: string | undefined;
   const marker = task && completionLine(task.taskId);
   let confirmed = false;
+  let assessment: Assessment[] | undefined;
   let tail = '';
   function reply(raw: string) {
     if (!marker) return raw;
     const trimmed = raw.trimEnd();
-    const tagged = trimmed === marker || trimmed.endsWith('\n' + marker);
-    const text = tagged ? trimmed.slice(0,-marker.length).trimEnd() : raw;
+    const line = trimmed.slice(trimmed.lastIndexOf('\n')+1);
+    const prefix = marker.slice(0,-2)+'|';
+    const flags = line.startsWith(prefix) && line.endsWith(']]')
+      ? AssessmentSchema.array().nonempty().safeParse(line.slice(prefix.length,-2).split(',')) : undefined;
+    const tagged = line === marker || flags?.success === true;
+    const text = tagged ? trimmed.slice(0,-line.length).trimEnd() : raw;
     confirmed = tagged && !!text.trim();
+    assessment = confirmed && flags?.success ? [...new Set(flags.data)] : undefined;
     return text;
+  }
+  const tools = new Map<string,string>();
+  function progress(phase:string, at:number) {
+    if (task) store.activity.set(task.taskId,{phase,at,since:startedAt});
   }
   for await (const ev of stream) {
     // A separate final message can supply a missing terminal body, but prose
@@ -95,22 +106,34 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     if (ev.type === 'tool.started' || ev.type === 'tool.completed' || ev.type === 'message.delta') {
       lastMessage = undefined;
       confirmed = false;
+      assessment=undefined;
     }
-    if (ev.type === 'message.delta' || ev.type === 'thinking.delta' || ev.type === 'tool.progress') {
-      let chunk = ev.type === 'tool.progress' ? ev.outputDelta : ev.delta;
-      if (marker && ev.type === 'message.delta') {
+    if (ev.type==='tool.started' || ev.type==='tool.progress' || ev.type==='thinking.delta') {
+      if (ev.type==='tool.started') tools.set(ev.toolCallId,operation(ev.toolName,ev.input));
+      const phase=ev.type==='thinking.delta'?'思考中':tools.get(ev.toolCallId) ?? '工具执行';
+      const prior=task && store.activity.get(task.taskId);
+      if (prior && prior.phase===phase && ev.timestamp-prior.at<1000) continue;
+      progress(phase,ev.timestamp);
+      const delta={daemonEpoch,workspaceId,hostSessionId,turnId,phase,timestamp:ev.timestamp,
+        deltaType:ev.type==='thinking.delta'?'thinking.delta' as const:'tool.progress' as const,delta:'',
+        ...(ev.type!=='thinking.delta' && {toolCallId:ev.toolCallId})};
+      for (const sub of subscribers) sub.onTransientDelta?.(delta);
+    } else if (ev.type === 'message.delta') {
+      progress('正在回复',ev.timestamp);
+      let chunk = ev.delta;
+      if (marker) {
         // Buffer only a possible protocol suffix, even when split across tokens.
         const joined = tail + chunk;
-        const split = joined.lastIndexOf('\n') + 1;
+        const split = joined.trimEnd().lastIndexOf('\n') + 1;
         const last = joined.slice(split);
-        tail = last.startsWith('[') && marker.startsWith(last.trimEnd()) ? last : '';
+        tail = last.startsWith('[') && (marker.startsWith(last.trimEnd()) ||
+          (last.startsWith(marker.slice(0,-2)+'|') && last.length<marker.length+96)) ? last : '';
         chunk = tail ? joined.slice(0,split) : joined;
         if (!chunk) continue;
       }
       const delta = {
         daemonEpoch, workspaceId, hostSessionId, turnId, deltaType: ev.type, timestamp: ev.timestamp,
         delta: chunk,
-        ...(ev.type === 'tool.progress' ? { toolCallId: ev.toolCallId } : {}),
       };
       for (const sub of subscribers) sub.onTransientDelta?.(task ? delta : { ...delta });
     } else if (ev.type === 'turn.started') {
@@ -133,8 +156,13 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       lastMessage = reply(ev.text);
       if (lastMessage) store.appendEvent('turn.message_final', { ...context, text: lastMessage });
     } else if (ev.type === 'tool.completed') {
-      const { toolCallId, toolName, status } = ev;
-      store.appendEvent('turn.tool_completed', { ...context, toolCallId, toolName, status });
+      const {toolCallId,status}=ev;
+      const toolName=tools.get(toolCallId) ?? operation(ev.toolName);
+      tools.delete(toolCallId);
+      const reason=status==='error'?failureCategory(ev.errorMessage ?? ev.output):undefined;
+      const phase=tools.values().next().value ?? (toolName + ' · ' + (reason || (status==='ok'?'已返回':'已结束')));
+      progress(phase,ev.timestamp);
+      store.appendEvent('turn.tool_completed',{...context,toolCallId,toolName,status,phase,reason});
     } else if (ev.type === 'turn.completed' || ev.type === 'turn.cancelled' || ev.type === 'turn.failed') {
       if ('finalText' in ev && ev.finalText?.trim()) {
         terminal = {...ev, finalText:reply(ev.finalText)};
@@ -149,6 +177,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
   const outcomeUnknown = (finalEv.type === 'turn.failed' || finalEv.type === 'turn.cancelled') && finalEv.executionOutcomeUnknown === true;
   const issue = finalEv.type === 'turn.failed' && !outcomeUnknown ? modelFailure(finalEv) : undefined;
   function persist() {
+    if (task) store.activity.delete(task.taskId);
     if (outcomeUnknown) store.markInboxLeasesUnknown(turnId,'Turn finished with executionOutcomeUnknown');
     else if (finalEv.type==='turn.completed') store.confirmInboxLeases(turnId);
     else if (issue) store.releaseInboxLeasesForTurn(turnId);
@@ -170,5 +199,5 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       ...(lastMessage && 'finalText' in finalEv && lastMessage === finalEv.finalText ? { mirrorsMessage: true } : {}),
       finalText: 'finalText' in finalEv ? finalEv.finalText ?? '' : '', outcomeUnknown });
   }
-  return { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed };
+  return { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment };
 }

@@ -669,12 +669,13 @@ export class AgoraOrchestrator {
       if (effectiveCaller && recipient.ownerWaveId && this.memberWave(effectiveCaller.agentId) !== recipient.ownerWaveId)
         deny('临时成员只接收所属目标的协作请求');
       if (!effectiveCaller) this.policyGate.assertCanReadChannel(recipient, params.scopeId);
+      const sourceWave = effectiveCaller && this.memberWave(effectiveCaller.agentId);
       const message = this.store.appendChannelMessage({
         scopeId: params.scopeId,
         fromActor: params.fromActor,
         toActor: formatAgentActorKey(recipient.agentId),
         body: params.body,
-        ...(params.metadata ? { metadata: params.metadata } : {}),
+        metadata: {...params.metadata, ...(sourceWave && {sourceWave})},
       });
       const delivery = this.store.enqueueInboxDelivery({
         messageId: message.messageId,
@@ -682,6 +683,11 @@ export class AgoraOrchestrator {
         generation: recipient.generation,
         scope: params.scopeId,
         body: params.body,
+      });
+      // MCP replies must not wait for the receiving turn (AGY may acknowledge
+      // only at its end). A rollback or idempotent replay never sends a steer.
+      if (sourceWave) this.store.onAfterCommit(() => {
+        void this.steerDelivery(this.store.instruction(delivery),sourceWave).catch(() => {});
       });
       return { message, delivery };
     });
@@ -822,128 +828,60 @@ export class AgoraOrchestrator {
     const {delivery} = this.sendChannelMessage({
       scopeId: targetScope, fromActor:actor, toAgentId:agentId, body, expectedRecipientGeneration:target.generation,
     });
-    const targetDelivery = delivery!;
+    return this.steerDelivery(delivery!);
+  }
 
-    const exec = [...this.sessions.activeTaskExecutions.values(), ...this.sessions.activeCoordinationExecutions.values()]
-      .find(turn => turn.agentId === agentId && turn.turnDispatched);
-    let receiptStatus: 'accepted' | 'unknown' | 'next_turn' = 'next_turn';
-    let outcomeNote: string | undefined;
-    if (exec) {
-      const liveTarget = this.store.getPrincipal(agentId);
-      const execScopes = exec.scopes ?? (liveTarget?.allowedScopes ?? []);
-      const execGen = exec.principalGeneration ?? liveTarget?.generation;
-      const canSteer = Boolean(
-        liveTarget?.active &&
-        liveTarget.generation === targetDelivery.generation &&
-        execGen === targetDelivery.generation &&
-        this.canPrincipalReceiveScope(liveTarget, targetScope) &&
-        execScopes.includes(targetScope),
-      );
-      if (canSteer) {
-        const steerPendingLease = `steer-pending:${exec.turnId}`;
-        const leaseAttemptId =
-          'attemptId' in exec && typeof exec.attemptId === 'string' ? exec.attemptId : `coord:${exec.turnId}`;
-        const leased = this.store.leaseSpecificInboxDelivery({
-          messageId: targetDelivery.messageId,
-          recipientAgentId: agentId,
-          generation: targetDelivery.generation,
-          scope: targetScope,
-          turnLease: steerPendingLease,
-          leaseAttemptId,
-        });
-        if (leased) {
-          let steerResult: SteerTurnResult;
-          try {
-            steerResult = await exec.provider.steerTurn(exec.hostSessionId, exec.turnId, body, {
-              awaitDelivery: true,
-            });
-          } catch (err) {
-            steerResult =
-              err && typeof err === 'object' && 'code' in err && err.code === 'SESSION_NOT_FOUND'
-                ? 'stale'
-                : 'unknown';
-          }
-          const finalDelivery = this.store.transaction(() => {
-            if (steerResult === 'stale' || steerResult === 'rejected') {
-              // Definitely NOT sent to the active turn -> release back to `queued` (or `unknown` if generation changed)!
-              this.store.releaseInboxLeasesForTurn(steerPendingLease, {
-                messageId: targetDelivery.messageId,
-                recipientAgentId: agentId,
-              });
-              return this.store.getInboxDelivery(targetDelivery.messageId, agentId);
-            }
-            if (steerResult !== 'accepted') {
-              // `queued` (no native confirmation) or `unknown` -> NEVER promote onto `exec.turnId` and NEVER confirm on turn completion!
-              this.store.promoteInboxDeliveryLease({
-                messageId: targetDelivery.messageId,
-                recipientAgentId: agentId,
-                fromTurnLease: steerPendingLease,
-                toTurnLease: steerPendingLease,
-                nextStatus: 'unknown',
-                outcomeNote:
-                  steerResult === 'queued'
-                    ? 'Live steer queued by provider without native delivery confirmation'
-                    : 'Live steer delivery outcome unknown',
-              });
-              return this.store.getInboxDelivery(targetDelivery.messageId, agentId);
-            }
-            // Strictly natively confirmed (`accepted`) -> bind to turn lifecycle ONLY if turn is still genuinely running & active!
-            const turnRow = this.store.getTurnRecord(exec.turnId);
-            const stillActiveInSession =
-              ('attemptId' in exec && typeof exec.attemptId === 'string'
-                ? this.sessions.activeTaskExecutions.get(exec.attemptId) === exec
-                : this.sessions.activeCoordinationExecutions.get(exec.turnId) === exec) &&
-              this.sessions.isHostSessionOwnedBy(exec.hostSessionId, exec.ownerToken);
-            if (turnRow?.terminalStatus === 'running' && stillActiveInSession) {
-              this.store.promoteInboxDeliveryLease({
-                messageId: targetDelivery.messageId,
-                recipientAgentId: agentId,
-                fromTurnLease: steerPendingLease,
-                toTurnLease: exec.turnId,
-                nextStatus: 'leased',
-              });
-            } else if (turnRow?.terminalStatus === 'completed') {
-              this.store.promoteInboxDeliveryLease({
-                messageId: targetDelivery.messageId,
-                recipientAgentId: agentId,
-                fromTurnLease: steerPendingLease,
-                toTurnLease: exec.turnId,
-                nextStatus: 'confirmed',
-              });
-            } else {
-              this.store.promoteInboxDeliveryLease({
-                messageId: targetDelivery.messageId,
-                recipientAgentId: agentId,
-                fromTurnLease: steerPendingLease,
-                toTurnLease: exec.turnId,
-                nextStatus: 'unknown',
-                outcomeNote: !turnRow
-                  ? 'Target turn record missing when late live steer receipt arrived'
-                  : turnRow.terminalStatus === 'running'
-                    ? 'Target turn exited session before late live steer receipt arrived'
-                    : `Turn ended with status "${turnRow.terminalStatus}" during live steer`,
-              });
-            }
-            return this.store.getInboxDelivery(targetDelivery.messageId, agentId);
-          });
-          // Authoritative external receipt strictly mirrors the committed DB delivery state — NEVER the raw provider return value!
-          if (finalDelivery?.status === 'leased' || finalDelivery?.status === 'confirmed') {
-            receiptStatus = 'accepted';
-          } else if (finalDelivery?.status === 'queued') {
-            receiptStatus = 'next_turn';
-          } else {
-            receiptStatus = 'unknown';
-            outcomeNote = finalDelivery?.outcomeNote ?? 'Live steer delivery outcome unknown; inspect via inbox list/reconcile';
-          }
-        }
-      }
+  private async steerDelivery(d: InboxDeliveryRecord, sourceWave?: string): Promise<{
+    agentId: string; messageId: string; status:'accepted'|'unknown'|'next_turn'; outcomeNote?:string;
+  }> {
+    const {recipientAgentId:agentId,messageId,scope,generation}=d;
+    const recipient=this.store.getPrincipal(agentId);
+    const exec=[...this.sessions.activeTaskExecutions.values(),...this.sessions.activeCoordinationExecutions.values()]
+      .find(turn=>turn.agentId===agentId && turn.turnDispatched && !turn.abortController.signal.aborted &&
+        (!sourceWave || (turn.waveId===sourceWave && 'taskId' in turn && !('settling' in turn && turn.settling) &&
+          !this.store.getSetting('consult:'+turn.taskId))));
+    const receipt={agentId,messageId};
+    const queued={...receipt,status:'next_turn' as const};
+    if (!exec || !recipient?.active || recipient.generation!==generation ||
+        (exec.principalGeneration??recipient.generation)!==generation ||
+        !this.canPrincipalReceiveScope(recipient,scope) || !(exec.scopes??recipient.allowedScopes).includes(scope)) return queued;
+
+    const pending='steer-pending:'+exec.turnId;
+    const target={messageId,recipientAgentId:agentId};
+    const attemptId='attemptId' in exec && typeof exec.attemptId==='string' ? exec.attemptId : undefined;
+    if (!this.store.leaseSpecificInboxDelivery({...target,scope,generation,turnLease:pending,
+      leaseAttemptId:attemptId??'coord:'+exec.turnId})) return queued;
+    let result:SteerTurnResult;
+    try {
+      result=await exec.provider.steerTurn(exec.hostSessionId,exec.turnId,d.body,{awaitDelivery:true});
+    } catch (err) {
+      result=err && typeof err==='object' && 'code' in err && err.code==='SESSION_NOT_FOUND' ? 'stale' : 'unknown';
     }
-    return {
-      agentId,
-      messageId: targetDelivery.messageId,
-      status: receiptStatus,
-      ...(receiptStatus === 'unknown' && outcomeNote ? { outcomeNote } : {}),
-    };
+    const delivery=this.store.transaction(()=>{
+      if (result==='stale'||result==='rejected') {
+        this.store.releaseInboxLeasesForTurn(pending,target);
+      } else {
+        // Only a native receipt can bind the message to this turn. A late
+        // receipt must not auto-retry a message the model may have seen.
+        const row=this.store.getTurnRecord(exec.turnId);
+        const current=attemptId ? this.sessions.activeTaskExecutions.get(attemptId) :
+          this.sessions.activeCoordinationExecutions.get(exec.turnId);
+        const live=row?.terminalStatus==='running' && current===exec &&
+          this.sessions.isHostSessionOwnedBy(exec.hostSessionId,exec.ownerToken);
+        const accepted=result==='accepted';
+        const nextStatus=accepted && live?'leased':accepted && row?.terminalStatus==='completed'?'confirmed':'unknown';
+        const note=result==='queued'?'Live steer queued by provider without native delivery confirmation':
+          !accepted?'Live steer delivery outcome unknown':!row?'Target turn record missing when late live steer receipt arrived':
+          row.terminalStatus==='running'?'Target turn exited session before late live steer receipt arrived':
+          'Turn ended with status "'+row.terminalStatus+'" during live steer';
+        this.store.promoteInboxDeliveryLease({...target,fromTurnLease:pending,toTurnLease:accepted?exec.turnId:pending,
+          nextStatus,outcomeNote:nextStatus==='unknown'?note:null});
+      }
+      return this.store.getInboxDelivery(messageId,agentId);
+    });
+    if (delivery?.status==='leased'||delivery?.status==='confirmed') return {...receipt,status:'accepted' as const};
+    if (delivery?.status==='queued') return queued;
+    return {...receipt,status:'unknown' as const,outcomeNote:delivery?.outcomeNote??'Live steer delivery outcome unknown; inspect via inbox list/reconcile'};
   }
 
   private leasePendingInstructions(params: {
@@ -960,10 +898,11 @@ export class AgoraOrchestrator {
       return this.store.leaseInboxDeliveries({
         recipientAgentId: principal.agentId,
         generation: principal.generation,
-        scopes: allowed,
+        scopes: allowed, waveId: params.waveId,
+        consult: !!this.store.getSetting('consult:' + this.store.getAttempt(attemptId)?.taskId),
         turnLease: turnId,
         leaseAttemptId: attemptId,
-      });
+      }).map(d => this.store.instruction(d));
     });
   }
 
@@ -1018,11 +957,37 @@ export class AgoraOrchestrator {
     return bound && bound.binding === this.agentBindings.get(agentId) ? bound.openResult.confirmedModel : undefined;
   }
 
-  setNextTaskStep(attemptId: string, action: 'continue' | 'blocked', text: string) {
+  notifyOwner(task: StoredTask, owner: StoredTask, question: string) {
+    if (this.getActiveExecutionContextForAgent(owner.assignee)?.taskId !== owner.taskId) return;
+    this.sendChannelMessage({fromActor:formatAgentActorKey(task.assignee),toAgentId:owner.assignee,
+      scopeId:owner.assignee==='chief'?'root':'project:'+owner.projectId,
+      body:'协作求助 ' + task.taskId + '。用 message 回复我并传 taskIds=["' + task.taskId + '"]。' + question});
+  }
+
+  noteReportRead(attemptId:string, ref:string, page?: {offset:number;limit:number;total:number}) {
+    const exec = this.sessions.activeTaskExecutions.get(attemptId);
+    if (!exec || exec.settling || exec.readReports?.has(ref)) return;
+    if (page) {
+      const {offset,limit,total}=page;
+      const ranges: [number,number][]=(exec.pages ??= new Map()).get(ref) ?? [];
+      ranges.push([offset,offset+limit]);
+      exec.pages.set(ref,ranges);
+      let end=0;
+      for (const [a,b] of ranges.sort((x,y)=>x[0]-y[0])) {
+        if (a>end) break;
+        end=Math.max(end,b);
+      }
+      if (end<total) return;
+      exec.pages.delete(ref);
+    }
+    (exec.readReports ??= new Set()).add(ref);
+  }
+
+  setNextTaskStep(attemptId: string, action: 'continue' | 'blocked', text: string, user=false) {
     const exec = this.sessions.activeTaskExecutions.get(attemptId);
     if (!exec || exec.settling || exec.abortController.signal.aborted)
       throw new PolicyForbiddenError('本轮已结束，无法设置下一步');
-    this.store.onAfterCommit(() => { exec.next = {action, text}; });
+    this.store.onAfterCommit(() => { exec.next = {action, text, user}; });
   }
 
   getActiveExecutionContextForAgent(agentId: string): {

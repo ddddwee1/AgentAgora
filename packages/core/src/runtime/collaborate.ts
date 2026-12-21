@@ -5,7 +5,7 @@ import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { selectMembers, requireModel, startAssignment, usesRepository } from '../org/staffing.js';
 import { validName } from '../org/team.js';
-import { delegatedScope } from './write-scope.js';
+import { canLeadProject, delegatedScope, narrowScope } from './write-scope.js';
 import { findTargetTaskInvalidation } from '../waitgroup/waitgroup-engine.js';
 import { reviewMaterial, sharedBoard } from './review-material.js';
 
@@ -64,7 +64,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       wave.cancelledByUser || store.getSetting<string[]>('org.frozen')?.includes(projectId))
     deny('Project or goal is not active');
   const action = String(args.action);
-  if (!['ask','review','delegate','message','wait','continue','blocked'].includes(action)) invalid('INVALID_ACTION','未知协作操作');
+  if (!['ask','review','delegate','message','wait','continue','blocked','adjust'].includes(action)) invalid('INVALID_ACTION','未知协作操作');
   if (args.scopeId !== undefined || args.team !== undefined || args.targetDir !== undefined ||
       (args.projectId && args.projectId!==projectId)) invalid('INVALID_SCOPE','任务内请用完整成员名指定同伴');
   if (args.readOnly !== undefined && typeof args.readOnly!=='boolean') invalid('INVALID_SCOPE','readOnly 应为布尔值');
@@ -76,11 +76,69 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   }
   const { replayed, result } = store.executeIdempotentCommand({ actorKey, commandId, commandType: 'collaborate',
     payload: { ...args, attemptId: active.attemptId }, handler: () => {
+      if (action === 'adjust') {
+        const ids=names(args.taskIds);
+        if (args.pause!==undefined && typeof args.pause!=='boolean') invalid('INVALID_PAUSE','pause 应为布尔值');
+        if (args.repoWrite!==undefined && args.repoWrite!==false) deny('已有任务只可收窄写权限');
+        if (args.agent!==undefined && (typeof args.agent!=='string'||ids.length!==1)) deny('一次只能改派一个任务');
+        for (const id of ids) {
+          const t=required(store.getTask(id),'Task',id);
+          const helper=t.helper;
+          if (!helper || helper.parent!==taskId || helper.parentRevision!==parent.revision || t.waveId!==waveId ||
+              !['ready','waiting_dependency','running','paused','awaiting_human'].includes(t.status) ||
+              store.getSetting('consult:'+id) || store.getProject(t.projectId)?.status!=='active')
+            deny('只能调整本轮自己派出的未完成任务');
+          const key=commandId+'-'+id;
+          if (args.pause===true && t.status!=='paused') {
+            org.waitGroupEngine.pauseTask(actorKey,key,id);
+            store.updateTask(id,{helper:{...helper,pausedBy:taskId}});
+          }
+          if (args.agent || args.scopeDir!==undefined || args.repoWrite===false) {
+            if (t.status==='running'||store.getSetting('autoTree:'+id)||store.listAttempts(id).some(a=>
+              ['running','cancelling','needs_reconciliation'].includes(a.status))) deny('先让该成员结束当前轮次，保留执行现场');
+            if (args.agent) {
+              const member=selectMembers(org,t.projectId,args)[0]!;
+              const runner=store.getPrincipal(member.id);
+              if (!runner?.active || runner.role!=='worker' || runner.projectId!==t.projectId || member.model ||
+                  (runner.ownerWaveId && runner.ownerWaveId!==waveId) || store.listAttempts(id).length ||
+                  (runner.projectEpoch??1)!==(t.projectEpoch??1)) deny('仅可将未启动任务改派给同项目现有成员');
+              for (let ancestor: StoredTask|null=parent;ancestor;ancestor=ancestor.helper?store.getTask(ancestor.helper.parent):null)
+                if (ancestor.assignee===member.id) deny('不能改派给上游成员');
+              if (t.targetDir) narrowScope(runner.fileScope.writableRoots,t.targetDir);
+              store.updateTask(id,{assignee:member.id});
+              for (const d of store.listDependencies({targetTaskId:id}))
+                store.updateDependency(d.requestId,{handlerAgentId:member.id});
+            }
+            if (args.scopeDir!==undefined) {
+              if (t.readOnly||t.repoWrite===false||args.repoWrite===false) deny('只读任务不能申请写入');
+              const runner=store.getPrincipal(store.getTask(id)!.assignee)!;
+              const dir=delegatedScope(store,actor,parent,runner,args.scopeDir)!;
+              if (t.targetDir) narrowScope([t.targetDir],dir);
+              store.setSetting('narrowScope:'+id,dir);
+              store.updateTask(id,{targetDir:dir});
+            }
+            if (args.repoWrite===false) store.restrictToScratch(id);
+          }
+          if (args.pause===false && t.status==='paused') {
+            if (helper.pausedBy!==taskId) deny('用户暂停的任务由用户恢复');
+            org.waitGroupEngine.unpauseTask(actorKey,key,id);
+            store.updateTask(id,{helper:{...helper,pausedBy:undefined}});
+          }
+        }
+        return {taskIds:ids,adjusted:true};
+      }
       if (action === 'continue' || action === 'blocked') {
+        if (action==='continue' && args.repoWrite!==undefined) {
+          if (typeof args.repoWrite!=='boolean'||actor.role!=='chief'||parent.repoWrite===false||
+              org.isReadOnlyTask(parent)||!canLeadProject(actor,project)||!store.getSetting('chiefTask:'+taskId))
+            deny('只有具备项目写权限的 Chief 可切换下一轮写锁');
+          // The current attempt retains its lease until it has stopped.
+          store.updateTask(taskId,{targetDir:args.repoWrite ? project.rootDir : null});
+        }
         const note = messageText(args);
         if (note.length > 2000) invalid('INVALID_ARGUMENT','请简述下一步或需要回答的问题');
-        org.setNextTaskStep(active.attemptId, action, note);
-        return {next:action === 'continue' ? '本轮结束后自动继续。' : parent.helper ? '本轮结束后先请委派人解答，必要时再询问用户。' : '本轮结束后等待用户回答。'};
+        org.setNextTaskStep(active.attemptId, action, note, args.user === true);
+        return {next:action === 'continue' ? '本轮结束后自动继续。' : parent.helper && args.user !== true ? '本轮结束后先请委派人解答，必要时再询问用户。' : '本轮结束后等待用户回答。'};
       }
       if (action === 'wait') {
         const group = store.listWaitGroups({taskId,originTurnId:active.turnId,status:'collecting'})[0];
@@ -93,22 +151,30 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
             deny('只能等待本任务发出的请求');
           return t;
         });
-        if (group) return wait(tasks);
         if (tasks.every(t => (!t.required && ['failed','cancelled','timed_out'].includes(t.status)) ||
             (t.status === 'succeeded' && !findTargetTaskInvalidation(store, t.taskId)))) {
           return {waiting:false, results:tasks.map(t => {
             if (t.status !== 'succeeded') return {taskId:t.taskId, status:t.status};
             const a = store.listArtifacts(t.taskId).at(-1)!;
             // Synchronous pickup needs no future wakeup. Keep optional advice detached.
-            if (t.required && t.helper?.background)
-              store.updateTask(t.taskId,{helper:{...t.helper,background:false}});
+            if (t.required) {
+              store.onAfterCommit(()=>org.noteReportRead(active.attemptId,a.artifactId));
+              if (!group && t.helper?.background) store.updateTask(t.taskId,{helper:{...t.helper,background:false}});
+            }
             return {taskId:t.taskId,author:t.assignee,versionRef:a.versionRef,
+              assessment:store.getSetting('assessment:'+a.attemptId),
               material:reviewMaterial(store,t,a.attemptId),evidence:store.readEvidence(a)};
           })};
         }
+        if (args.taskIds!==undefined) store.setSetting('waitSubset:'+active.turnId,true);
         return wait(tasks);
       }
       const review = action === 'ask' || (action === 'review' && args.fix !== true);
+      if (action==='message' && args.taskIds!==undefined && !args.agent && !args.members) {
+        const target=store.getTask(names(args.taskIds)[0]!);
+        if (!target || target.helper?.parent!==taskId) deny('只能直接答复自己的协作者');
+        args={...args,agent:target.assignee};
+      }
       const selected = selectMembers(org,projectId,args);
       const agents = selected.map(m=>m.id);
       for (const m of selected) {
@@ -139,6 +205,13 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         .map(m => requireModel(org, m, models[m.agentId]));
       const text = messageText(args);
       if (action === 'message') {
+        if (args.taskIds!==undefined) {
+          const ids=names(args.taskIds);
+          const child=ids.length===1 && store.getTask(ids[0]!);
+          if (!child || members.length!==1 || child.assignee!==members[0]!.agentId || !store.replyToHelper(parent,child,text))
+            deny('请仅回复自己尚未解决的求助');
+          return {agents,answered:child.taskId};
+        }
         for (const m of members) org.sendChannelMessage({ fromActor: actorKey, toAgentId: m.agentId,
           scopeId: m.role === 'chief' ? 'root' : 'project:' + m.projectId,
           body: text, expectedRecipientGeneration: m.generation, caller: actor });
@@ -166,7 +239,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         const projectId = m.projectId!;
         if (ancestry.has(m.agentId)) deny('请直接给上游成员留言，避免循环委派');
         const writable = write && !readOnly;
-        const repoWrite = usesRepository(args, selected[index]!.repoWrite, parent.repoWrite !== false);
+        const repoWrite = usesRepository(args,selected[index]!.repoWrite,parent.repoWrite!==false,
+          !writable || !!store.getSetting('narrowScope:'+taskId));
         const targetDir = writable && repoWrite ? delegatedScope(store, actor, parent, m, args.scopeDir) : null;
         if (args.worktree && targetDir) deny('受限范围不可转派为整个仓库的独立副本');
         const goal = selected[index]!.text ?? text;

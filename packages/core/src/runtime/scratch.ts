@@ -1,9 +1,12 @@
-import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { constants, createWriteStream, linkSync, unlinkSync, existsSync, lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { open } from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
+import { basename, isAbsolute, join, resolve, sep } from 'node:path';
 import { deny } from '../support.js';
-import type { WorkspaceStateStore } from '../store/state-store.js';
+import { writeRoot } from './write-scope.js';
+import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 
 // Keep each task's temporary files across yields and daemon restarts. The path is
 // derived locally, never supplied by a model or a command-line directory flag.
@@ -27,14 +30,74 @@ export function openScratch(store: WorkspaceStateStore, taskId: string, source: 
   return dir;
 }
 
+// Files are opt-in, immutable snapshots, shared only for the life of this goal.
+// A hash identifies bytes. The supplied source version is evidence, not approval.
+const buildKey=(t:StoredTask)=>'builds:'+JSON.stringify([t.waveId,t.projectId,t.projectEpoch]);
+type Build = {name:string; taskId:string; revision:number; versionRef:string; sha256:string; bytes:number; path:string};
+export function buildDirectory(store:WorkspaceStateStore,t:StoredTask) {
+  return openScratch(store,buildKey(t),store.getProject(t.projectId)!.rootDir);
+}
+
+export function sharedBuilds(store:WorkspaceStateStore,t:StoredTask) {
+  return (store.getSetting<Build[]>(buildKey(t))??[]).filter(b=>{
+    const source=store.getTask(b.taskId);
+    return source?.revision===b.revision && ['running','succeeded','waiting_dependency'].includes(source.status) && existsSync(b.path);
+  });
+}
+
+export async function shareBuild(store:WorkspaceStateStore,t:StoredTask,file:string,versionRef:string,signal?:AbortSignal) {
+  if (!versionRef.trim() || versionRef.length>160 || !file || isAbsolute(file) ||
+      file.split(sep).some(p=>!p||p.startsWith('.'))) deny('请给出当前工作目录下的构建文件和源码版本 versionRef');
+  const project=store.getProject(t.projectId)!;
+  const base=t.repoWrite===false ? openScratch(store,t.taskId,project.rootDir) :
+    writeRoot(store,store.getPrincipal(t.assignee)!,t);
+  if (!base || t.status!=='running'||t.readOnly || project.status!=='active' || project.epoch!==t.projectEpoch)
+    deny('仅执行中的可写任务能共享自己的构建文件');
+  const input=join(realpathSync(base),file);
+  const stat=lstatSync(input);
+  if (!stat.isFile() || stat.nlink!==1 || realpathSync(input)!==input) deny('请提供普通文件，不支持链接');
+  const folder=buildDirectory(store,t);
+  const tmp=join(folder,'.'+randomUUID());
+  const sha=createHash('sha256');
+  const fd=await open(input,constants.O_RDONLY|constants.O_NOFOLLOW);
+  const opened=await fd.stat();
+  if (stat.ino!==opened.ino || stat.dev!==opened.dev || stat.size!==opened.size) {
+    await fd.close();
+    deny('构建文件已变化');
+  }
+  const reader=fd.createReadStream();
+  reader.on('data',data=>sha.update(data));
+  try {
+    await pipeline(reader,createWriteStream(tmp,{flags:'wx',mode:0o400}),{signal});
+    const sha256=sha.digest('hex');
+    const name=basename(input);
+    const path=join(folder,sha256+'-'+name);
+    const now=store.getTask(t.taskId);
+    if (now?.status!=='running'||now.revision!==t.revision||now.assignee!==t.assignee ||
+        store.getWave(t.waveId)?.cancelledByUser || stat.size!==lstatSync(tmp).size) deny('任务或文件已改变，请重新确认');
+    try { linkSync(tmp,path); } catch (e) { if ((e as NodeJS.ErrnoException).code!=='EEXIST') throw e; }
+    const record={taskId:t.taskId,revision:t.revision,name,path,sha256,versionRef,bytes:stat.size};
+    const entries=store.getSetting<Build[]>(buildKey(t))??[];
+    if (!entries.some(b=>b.path===path && b.taskId===t.taskId && b.revision===t.revision && b.versionRef===versionRef))
+      store.setSetting(buildKey(t),[...entries,record]);
+    return record;
+  } finally { await fd.close(); if (existsSync(tmp)) unlinkSync(tmp); }
+}
+
 export function cleanScratch(store: WorkspaceStateStore, waveId: string) {
-  for (const task of store.listTasks({waveId})) {
-    if (task.repoWrite !== false || !['succeeded','cancelled','failed','timed_out'].includes(task.status)) continue;
-    const {base,id} = location(store,task.taskId);
+  const done=['succeeded','partial_success','cancelled','failed'].includes(store.getWave(waveId)?.status??'');
+  const ids=new Set<string>();
+  for (const t of store.listTasks({waveId})) {
+    if (done) ids.add(buildKey(t));
+    if (t.repoWrite===false && ['succeeded','cancelled','failed','timed_out'].includes(t.status)) ids.add(t.taskId);
+  }
+  for (const taskId of ids) {
+    if (taskId.startsWith('builds:')) store.setSetting(taskId,undefined);
+    const {base,id} = location(store,taskId);
     try {
       if (existsSync(base) && lstatSync(base).isDirectory()) rmSync(join(base,id),{recursive:true,force:true});
     } catch {
-      store.appendEvent('task.scratch_cleanup_failed',{taskId:task.taskId,waveId});
+      store.appendEvent('task.scratch_cleanup_failed',{taskId,waveId});
     }
   }
 }

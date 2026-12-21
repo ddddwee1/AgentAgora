@@ -842,7 +842,7 @@ it('routes @member to a real worker, reports counters per engine and keeps an ex
   const a = await setup();
   a.turns.mockImplementation(async c => {
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'review notes',
-      usage:{turnUsage:{inputTokens:100,outputTokens:10,cachedInputTokens:72},sessionCumulativeUsage:{inputTokens:5000},contextUsedTokens:130}});
+      usage:{turnUsage:{inputTokens:100,outputTokens:10,cachedInputTokens:72,reasoningOutputTokens:6},sessionCumulativeUsage:{inputTokens:5000},contextUsedTokens:130}});
   });
   const r = await a.cli('auto', '@named give me an overview');
   expect(r.code, r.err).toBe(0);
@@ -854,7 +854,7 @@ it('routes @member to a real worker, reports counters per engine and keeps an ex
   expect(request.systemPrompt).toContain('可联网核验');
   expect(request.systemPrompt).not.toContain('BypassSandbox');
   expect(a.org.buildWorkspaceSnapshot().usage).toMatchObject({turns:2,
-    engines:{'codex-app-server':{inputTokens:200,outputTokens:20,cachedInputTokens:144}}});
+    engines:{'codex-app-server':{inputTokens:200,outputTokens:20,cachedInputTokens:144,freshInputTokens:56,reasoningOutputTokens:12}}});
   const unknown = await a.cli('auto','@unknown run');
   expect(unknown.code).not.toBe(0);
   expect(a.turns.mock.calls).toHaveLength(2);
@@ -988,7 +988,7 @@ it('lets a Worker engage another Worker directly, wait later and request fixes i
     const id = c.hostSessionId.split(':')[1]!;
     calls.push(id);
     try {
-      if (calls.length === 1) a.collaborate(id,{action:'delegate',agent:'named',text:'implement'});
+      if (calls.length === 1) a.collaborate(id,{action:'delegate',agent:'named',text:'implement',repoWrite:true});
       else if (id === 'p/named' && calls.length === 2) {
         const bg = a.collaborate(id,{action:'review',agent:'helper',scopeDir:'ui',fix:true,wait:false,text:'fix'});
         expect(() => a.collaborate(id,{action:'wait',taskIds:[a.org.store.listTasks()[0]!.taskId]})).toThrow();
@@ -1461,7 +1461,7 @@ it('rejoins a required background writer after releasing the same checkout and n
     let finalText='done';
     try {
       if (order.length===1) {
-        const bg = a.collaborate(id,{action:'delegate',agent:'partner',text:'batch one',required:true,wait:false});
+        const bg = a.collaborate(id,{action:'delegate',agent:'partner',text:'batch one',required:true,wait:false,repoWrite:true});
         expect(bg.waiting).toBe(false);
         expect(a.org.store.listWaitGroups()).toHaveLength(0);
         finalText='等待回报，随后推进第二批';
@@ -1885,4 +1885,71 @@ it('preserves a paused requester when the delegator answers mid-pause',async()=>
   expect((await a.cli('auto','--wave',wave)).code).toBe(0);
   expect(a.turns.mock.calls.at(-2)![0].prompt).toContain('委派人回复 file-a');
   expect(a.turns).toHaveBeenCalledTimes(5);
+});
+
+it('delivers a mixed outcome exactly once, strips the split marker, and never promotes it to a host check',async()=>{
+  const a=await setup(true,false);
+  const text:string[]=[];
+  const stop=a.org.subscribe({onTransientDelta:d=>text.push(d.delta)});
+  a.turns.mockImplementationOnce(async c=>{
+    const line=c.prompt.match(/\[\[agora:done:task-[\w-]+\]\]/)![0].slice(0,-2)+'|failed,unverified,deferred]]';
+    const common={hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now()};
+    for (const delta of ['summary\n',line.slice(0,-15),line.slice(-15)+'\n'])
+      c.emit({...common,type:'message.delta',delta});
+    c.emit({...common,type:'turn.completed',finalText:'summary\n'+line,
+      usage:{turnUsage:{inputTokens:120,cachedInputTokens:440,reasoningOutputTokens:8,outputTokens:16}}});
+  });
+  const r=await a.cli('auto','report','--chief');
+  stop();
+  expect(text.join('').trim()).toBe('summary');
+  expect(r.data.status).toBe('succeeded');
+  expect(r.data.assessment).toEqual(['failed','unverified','deferred']);
+  expect(r.data.deliveries[0]).toMatchObject({evidence:'summary',assessment:['failed','unverified','deferred']});
+  expect(r.data.deliveries[0].checksPassed).toBeUndefined();
+  expect(commandReceipt(['auto'],r.out,'chief')).toContain('未通过、未验证、搁置');
+  expect(a.org.buildWorkspaceSnapshot().usage?.engines['agy-acp']).toMatchObject({freshInputTokens:120,cachedInputTokens:440});
+  await a.restart();
+  const [task]=a.org.buildWorkspaceSnapshot().tasks;
+  expect(taskLabel(task!)).toBe('交付有例外');
+  expect(task!.assessment).toEqual(['failed','unverified','deferred']);
+});
+
+it('publishes safe, live operations, even on reattach, without echoing tool output',async()=>{
+  const a=await setup(true);
+  const messages:string[]=[],phases:string[]=[];
+  const stop=a.org.subscribe({onTransientDelta:d=>{messages.push(d.delta);if(d.phase)phases.push(d.phase);}});
+  a.turns.mockImplementationOnce(async c=>{
+    const base={hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now()};
+    const tool={...base,toolCallId:'x',toolName:'ssh private-runner pnpm test',source:'native' as const};
+    c.emit({...tool,type:'tool.started'});
+    c.emit({...base,type:'tool.progress',toolCallId:'x',outputDelta:'private output'});
+    await vi.waitFor(()=>expect(a.org.buildWorkspaceSnapshot().tasks[0]?.activity?.phase).toBe('远端运行测试'));
+    c.emit({...tool,type:'tool.completed',status:'error',errorMessage:'permission denied on private-runner'});
+    c.emit({...base,type:'turn.completed',finalText:'report'});
+  });
+  const r=await a.cli('auto','inspect','--chief');
+  stop();
+  expect(r.code).toBe(0);
+  expect(phases).toContain('远端运行测试');
+  expect(messages.join('')).not.toContain('private');
+  const ev=a.org.store.listEventsPage(0,a.org.store.getLatestWorkspaceSeq(),200).events.find(e=>e.eventType==='turn.tool_completed');
+  expect(ev?.payload.reason).toBe('权限受限');
+  expect(JSON.stringify(ev)).not.toContain('private');
+  expect(a.org.buildWorkspaceSnapshot().tasks[0]?.activity).toBeUndefined();
+});
+
+it('can deliver an explicit failure report without passing a failed registered check',async()=>{
+  const a=await setup(true,false);
+  writeFileSync(join(dirname(a.configFile),'package.json'),JSON.stringify({scripts:{test:'node -e "process.exit(1)"'}}));
+  expect((await a.cli('checks','refresh')).data.checks).toEqual(['test']);
+  a.turns.mockImplementationOnce(async c=>{
+    const checked=await a.org.verifyCurrentTask(a.org.store.getPrincipal('chief')!,'test');
+    expect(checked.ok).toBe(false);
+    const marker=c.prompt.match(/\[\[agora:done:task-[\w-]+\]\]/)![0].slice(0,-2)+'|failed]]';
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'failing check\n'+marker});
+  });
+  const r=await a.cli('auto','report failures','--chief');
+  expect(r.data.deliveries[0]).toMatchObject({status:'succeeded',assessment:['failed'],checksPassed:false});
+  expect(commandReceipt(['auto'],r.out,'chief')).toContain('检查失败');
+  expect(a.turns).toHaveBeenCalledTimes(1);
 });

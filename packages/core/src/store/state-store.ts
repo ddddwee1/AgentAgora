@@ -22,13 +22,15 @@ export interface WorkspaceStateStore extends
   InteractionsStore, CollaborationStore, WorkspaceStore, WorktreeStore {}
 
 export class WorkspaceStateStore extends SqlStore {
+  readonly activity = new Map<string,NonNullable<Task['activity']>>();
   // Only the current revision can supply delivery evidence. A review reply
   // records participation, never approval of the parent's final version.
   deliveryFacts(tasks: StoredTask[], waveId?: string) {
     const byId = new Map(tasks.map(t => [t.taskId, t]));
-    const facts = new Map<string, Pick<Task, 'deliveryState' | 'checksPassed' | 'requestedBy' | 'reviewers'> & {artifactId?: string}>();
+    const facts = new Map<string, Pick<Task, 'deliveryState' | 'checksPassed' | 'requestedBy' | 'reviewers' | 'assessment'> & {artifactId?: string}>();
     for (const t of tasks) facts.set(t.taskId, t.helper ? {requestedBy:byId.get(t.helper.parent)?.assignee} : {});
-    const rows = this.db.prepare(`SELECT a.task_id, a.artifact_id, a.verdict, a.checks_passed
+    const rows = this.db.prepare(`SELECT a.task_id, a.artifact_id, a.verdict, a.checks_passed,
+        (SELECT value FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='assessment:' || a.attempt_id) AS assessment
       FROM artifacts a JOIN tasks t ON a.task_id=t.task_id AND a.workspace_id=t.workspace_id
       JOIN attempts e ON e.attempt_id=a.attempt_id AND e.workspace_id=t.workspace_id AND e.task_id=t.task_id
       WHERE t.workspace_id=? AND e.task_revision=t.revision AND t.status='succeeded'
@@ -37,6 +39,7 @@ export class WorkspaceStateStore extends SqlStore {
       const entry = facts.get(String(row.task_id));
       if (!entry) continue;
       entry.artifactId = String(row.artifact_id);
+      entry.assessment = row.assessment ? JSON.parse(String(row.assessment)) : undefined;
       entry.deliveryState = row.verdict as Task['deliveryState'];
       entry.checksPassed = row.checks_passed == null ? undefined : !!row.checks_passed;
     }
@@ -99,6 +102,13 @@ export class WorkspaceStateStore extends SqlStore {
         tasks: tasks.map((stored): Task => {
           const { prePauseStatus: _p, pausedAt: _pa, targetDir: _td, helper: _h, ...task } = stored;
           if (task.status === 'ready' && queueReason) task.queueReason = queueReason(stored);
+          if (task.status==='running') task.activity=this.activity.get(task.taskId);
+          if (task.status==='waiting_dependency') {
+            const pending=tasks.filter(t=>t.helper?.parent===task.taskId && t.helper.parentRevision===task.revision &&
+              !['cancelled','failed','timed_out','succeeded'].includes(t.status)).map(t=>t.assignee);
+            if (stored.helper?.question) task.queueReason='等待委派人解答';
+            else if (pending.length) task.queueReason='等待 '+pending.join('、');
+          }
           task.progress = meta.get('usage:task:' + task.taskId) as Task['progress'];
           const {artifactId: _id, ...delivery} = facts.get(task.taskId)!;
           Object.assign(task, delivery);

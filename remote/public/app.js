@@ -530,11 +530,12 @@ function usageView(stats) {
     el('summary', '', stats.turns + ' 轮 · 累计执行 ' + elapsed(stats.elapsedMs)),
     ...Object.entries(stats.engines).map(([engine, u]) =>
       div('meter', el('strong', '', engine + ' · ' + u.turns + ' 轮'),
-        ...[['输入', u.inputTokens], ['输出', u.outputTokens], ['缓存', u.cachedInputTokens]].map(([label, value]) =>
+        ...[['新增输入', u.freshInputTokens], ['缓存输入', u.cachedInputTokens], ['输出', u.outputTokens], ['推理', u.reasoningOutputTokens]].map(([label, value]) =>
           div('row', label, gap(), el('code', '', quantity(value)))),
+        u.elapsedMs != null && div('row', '执行时间', gap(), el('code','',elapsed(u.elapsedMs))),
         u.contextUsedTokens != null && div('row', '上下文', gap(), el('code', '',
           quantity(u.contextUsedTokens) + ' / ' + quantity(u.contextWindowSize))))),
-    p('计量来自引擎，未报告时显示 —。缓存与输入可能重叠。', 'muted'));
+    p('推理量单列，不重复加入输出。引擎未报告时显示 —。', 'muted'));
 }
 
 function showLiveWork() {
@@ -546,7 +547,7 @@ function showLiveWork() {
     state.tasks?.find(t => t.status === 'ready' && (t.queueReason || t.progress?.turns));
   const active = Object.keys(state.activity ?? {});
   const id = task?.assignee ?? active[0];
-  const detail = id && state.activity?.[id];
+  const detail = id && (state.activity?.[id] ?? task?.activity);
   if (!task && !detail) { strip.hidden = true; return; }
   const since = detail?.since ?? task?.updatedAt;
   const age = Date.now() - (detail?.at ?? since);
@@ -570,6 +571,8 @@ function briefTitle(title) {
 }
 function taskCard(task) {
   const title = briefTitle(task.title);
+  const live=task.status==='running' && (state.activity?.[task.assignee] ?? task.activity);
+  const body=task.acceptanceCriteria && task.acceptanceCriteria.startsWith(task.title.replace(/…$/,'')) ? task.acceptanceCriteria : task.title;
   const showReport = () => {
     requestedReport = crypto.randomUUID();
     if (!send('history', {id: requestedReport, reportTaskId: task.taskId})) requestedReport = undefined;
@@ -577,8 +580,9 @@ function taskCard(task) {
   const taskCmd = (title, verb) => confirmBtn(title, title, task.title, () => action(['task', verb, task.taskId]));
   return div(
     'tile',
-    div('cardHead', tag(taskLabel(task), statusTone(task.status)), el('b', '', title)),
-    task.title !== title && el('details', '', el('summary', '', '完整任务'), p(task.title)),
+    div('cardHead', tag(taskLabel(task), task.assessment?.some(s=>s!=='passed')?'warn':statusTone(task.status)), el('b', '', title)),
+    body !== title && el('details', '', el('summary', '', '完整任务'), p(body)),
+    live && p(live.phase+' · 已运行 '+elapsed(Date.now()-live.since)+' · '+elapsed(Date.now()-live.at)+'前更新'),
     p(task.assignee),
     task.queueReason && p(task.queueReason, 'warn'),
     task.repoWrite === false && !task.readOnly && tag('本地仓库只读 · 独立临时目录'),
@@ -592,7 +596,7 @@ function taskCard(task) {
     task.readOnly && tag('只读任务'),
     task.worktree && p(`${task.worktree.id} · ${WORKTREE_PHASES[task.worktree.phase]}`),
     task.worktree?.issue && p(task.worktree.issue, 'warn'),
-    task.title !== task.acceptanceCriteria && p('验收要求  ' + (task.acceptanceCriteria || '未指定')),
+    body !== task.acceptanceCriteria && p('验收要求  ' + (task.acceptanceCriteria || '未指定')),
     el('small', '', `${task.taskId} · ${task.waveId}`),
     div(
       'actions',
@@ -608,7 +612,7 @@ function taskCard(task) {
 }
 function renderSummary() {
   const s = state.scheduler, tasks = state.tasks || [];
-  if (!dirty('summary', [s, tasks, state.usage])) return;
+  if (!dirty('summary', [s, tasks, state.usage,state.activity])) return;
   const expanded = $('summary').querySelector('details')?.open;
   const activeCount = s.interaction.active + s.execution.active;
   const load = ['interaction', 'execution'].map((pool) => {
@@ -628,7 +632,7 @@ function renderSummary() {
   if (expanded && $('summary').querySelector('details')) $('summary').querySelector('details').open = true;
   $('recent').replaceChildren(...(tasks.length
     ? tasks.slice(-5).reverse().map((t) =>
-        listButton(briefTitle(t.title), `${t.queueReason || taskLabel(t)} · ${t.assignee}`, () => modal('任务详情', taskCard(t)), 'layers', '', statusTone(t.status)),
+        listButton(briefTitle(t.title), `${t.queueReason || (t.status==='running' && state.activity?.[t.assignee]?.phase) || taskLabel(t)} · ${t.assignee}`, () => modal('任务详情', taskCard(t)), 'layers', '', statusTone(t.assessment?.some(s => s !== "passed") ? "attention" : t.status)),
       )
     : [p('新任务将在这里显示。')]));
 }

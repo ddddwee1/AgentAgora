@@ -7,21 +7,24 @@ export const taskLabels: Record<TaskStatus, string> = {
   cancelled: '已取消',
 };
 
-export function taskLabel(t: Pick<Task,'status' | 'progress' | 'checksPassed' | 'deliveryState'>) {
+export function taskLabel(t: Pick<Task,'status' | 'progress' | 'checksPassed' | 'deliveryState' | 'assessment'>) {
+  if (t.status==='succeeded' && t.assessment?.some(s=>s!=='passed')) return '交付有例外';
   if (t.status === 'ready' && t.progress?.turns) return '待继续';
   if (t.status === 'succeeded' && t.checksPassed && (t.deliveryState === 'delivered' || t.deliveryState === 'accepted'))
     return '已验证';
   return taskLabels[t.status];
 }
 
-type Facts = Pick<Task, 'checksPassed' | 'reviewers' | 'requestedBy' | 'deliveryState'> & {verdict?: string};
+const outcome = {passed:'通过',failed:'未通过',unverified:'未验证',deferred:'搁置'};
+type Facts = Pick<Task, 'assessment' | 'checksPassed' | 'reviewers' | 'requestedBy' | 'deliveryState'> & {verdict?: string};
 export function deliveryLabel(d: Facts) {
   const verdict = d.deliveryState ?? d.verdict;
   if (verdict !== 'delivered' && verdict !== 'accepted') return '';
   const checks = d.checksPassed === true ? '检查通过' : d.checksPassed === false ? '检查失败' : '未验证';
   const review = verdict === 'accepted' ? '已独立审核' : d.reviewers?.length ?
     '收到 ' + d.reviewers.join('、') + ' 的评审意见' : '未独立审核';
-  return ['已交付', checks, review].join(' · ');
+  const reported=d.assessment?.length ? '模型报告 '+d.assessment.map(s=>outcome[s]).join('、') : '';
+  return ['已交付',reported,d.checksPassed==null && reported ? '' : checks,review].filter(Boolean).join(' · ');
 }
 
 type Delivery = Facts & { taskId?: string; parentTaskId?: string; optional?: boolean; startupError?: string; turnError?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
@@ -82,18 +85,18 @@ export function commandReceipt(args: string[], output: string, focused?: string)
     // A successful parent has already summarized its helpers. Never copy their prompts and
     // reports into the conversation. Keep failures visible and JSON receipts lossless.
     const visible = deliveries.filter(d => !d.parentTaskId || !completed.has(d.parentTaskId) ||
-      d.status !== 'succeeded' || d.startupError || d.worktreeIssue);
+      d.status !== 'succeeded' || d.assessment?.some(s=>s!=='passed') || d.startupError || d.worktreeIssue);
     const hidden = deliveries.length - visible.length;
     const lines = [(waveLabels[result.status] ?? result.status) + ' · ' + result.waveId];
     for (const d of visible) {
       if (d.assignee === focused && d.evidence && d.verdict === 'delivered' && d.status === 'succeeded' &&
-          !d.startupError && !d.worktreeIssue && !d.review && !args.includes('--wave')) continue;
+          !d.assessment?.some(s=>s!=='passed') && !d.startupError && !d.worktreeIssue && !d.review && !args.includes('--wave')) continue;
       const label = d.title?.replace(/\s+/g, ' ').trim();
       const brief = label?.length > 96 ? label.slice(0, 95) + '…' : label;
       lines.push([d.optional && '可选协作', !d.verdict && taskLabels[d.status], d.assignee, brief, d.version].filter(Boolean).join(' · '));
       const labelText = deliveryLabel(d);
       if (labelText) lines.push('  ' + labelText);
-      if (d.evidence && focused !== d.assignee) lines.push(d.evidence);
+      if (d.evidence && focused !== d.assignee) lines.push(d.evidence.length>650 ? d.evidence.slice(0,600)+'…（任务页可看全文）' : d.evidence);
       if (d.startupError) lines.push('  ' + d.startupError);
       if (d.turnError && (d.assignee !== focused || args.includes('--wave'))) lines.push('  ' + d.turnError);
       if (d.worktreeIssue) lines.push('  工作副本  ' + d.worktreeIssue);

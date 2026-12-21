@@ -63,7 +63,7 @@ export const TransientStreamDeltaSchema = z.object({
   ...nonempty('workspaceId', 'hostSessionId', 'turnId'),
   deltaType: z.enum(['message.delta', 'thinking.delta', 'tool.progress']),
   delta: z.string(),
-  toolCallId: z.string().optional(),
+  toolCallId: z.string().optional(), phase:z.string().optional(),
   timestamp: z.number().int().nonnegative(),
 });
 export type TransientStreamDelta = z.infer<typeof TransientStreamDeltaSchema>;

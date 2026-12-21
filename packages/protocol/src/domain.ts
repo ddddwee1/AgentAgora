@@ -51,12 +51,18 @@ export const WorkProgressSchema = z.object({
   turns: z.number(), elapsedMs: z.number(),
   engines: z.record(z.string(), z.object({
     turns: z.number(), inputTokens: z.number().optional(), outputTokens: z.number().optional(),
+    freshInputTokens:z.number().optional(), reasoningOutputTokens:z.number().optional(), elapsedMs:z.number().optional(),
     cachedInputTokens: z.number().optional(), contextUsedTokens: z.number().optional(), contextWindowSize: z.number().nullable().optional(),
   })),
 });
 export type WorkProgress = z.infer<typeof WorkProgressSchema>;
 
+// Model-reported acceptance is separate from the result of a registered check.
+export const AssessmentSchema = z.enum(['passed','failed','unverified','deferred']);
+export type Assessment = z.infer<typeof AssessmentSchema>;
 export const TaskSchema = z.object({
+  assessment:z.array(AssessmentSchema).optional(),
+  activity:z.object({phase:z.string(),at:z.number(),since:z.number()}).optional(),
   progress: WorkProgressSchema.optional(),
   deliveryState: z.enum(['delivered', 'accepted', 'pending', 'rejected']).optional(),
   checksPassed: z.boolean().optional(),

@@ -32,7 +32,7 @@ function fixture(onTurn:(id:string, call:Call, prompt:string, cancelled:()=>bool
   const router = new RoleScopedMcpRouter(org,auth);
   onTestFinished(async () => { await org.shutdown(); rmSync(root,{force:true,recursive:true}); });
   const user = new UserWorkspace(org);
-  return {org,turns,errors,run:(text:string, readOnly=false) => user.submit('user:local','run',{text,readOnly,chief:true})};
+  return {org,turns,errors,mock,user,root,run:(text:string, readOnly=false) => user.submit('user:local','run',{text,readOnly,chief:true})};
 }
 
 it('runs a nested read-only team sequentially with one worker slot', async () => {
@@ -341,7 +341,7 @@ it('defers the write lease until self-assignment, preserves the user text and re
   const seen:number[]=[];
   const a=fixture((_id,call,prompt)=>{
     seen.push(a.org.store.listDirectoryLocks().length);
-    if(prompt.startsWith('[CHAT]')) call('delegate',{agent:'chief',text:'edit'});
+    if(prompt.startsWith('[CHAT]')) call('delegate',{agent:'chief',text:'edit',repoWrite:true});
     else expect(prompt).toContain('Do not commit.');
   });
   const user=new UserWorkspace(a.org);
@@ -495,4 +495,218 @@ it('collects a PM and a worker from distinct roots without copying a private boa
   expect(result).toMatchObject({status:'succeeded'});
   expect(a.turns).toEqual(['chief','left/pm','right/b','chief']);
   expect(a.org.store.listPrincipals().filter(p=>p.tenure==='ephemeral')).toEqual([]);
+});
+
+it('continues the main branch once while a separate member waits for the user',async()=>{
+  let owner=0;
+  const a=fixture((id,call,prompt)=>{
+    if (id==='chief') {
+      owner++;
+      if (owner===1) call('delegate',{members:[{id:'lab'},{id:'one'},{id:'two'}],text:'probe',wait:false});
+      if (owner===2) {
+        expect(prompt).toContain('done by main/one');
+        expect(prompt).toContain('done by main/two');
+        expect(prompt).not.toContain('done by main/lab');
+        call('review',{agent:'peer',text:'use main results',required:true});
+      }
+    } else if (id==='main/lab' && !prompt.includes('human_answers')) call('blocked',{user:true,text:'which lab?'});
+  });
+  const result=await a.run('independent lab') as {status:string;waveId:string};
+  expect(a.errors).toEqual([]);
+  expect(result.status).toBe('awaiting_human');
+  expect(a.turns.filter(id=>id==='main/peer')).toHaveLength(1);
+  expect(a.org.store.listArtifacts(a.org.store.listTasks()[0]!.taskId)).toHaveLength(0);
+  expect(a.org.store.listDirectoryLocks()).toEqual([]);
+  const count=a.turns.length;
+  await a.user.run(result.waveId);
+  expect(a.turns).toHaveLength(count);
+  const [q]=a.org.store.listUserInputs({status:'pending'});
+  await a.org.answerUserInput('user:local','answer',{inputId:q!.inputId,answers:{answer:['skip lab']}});
+  expect(await a.user.run(result.waveId)).toMatchObject({status:'succeeded'});
+  expect(a.turns.filter(id=>id==='main/one')).toHaveLength(1);
+});
+
+it('routes an active peer note exactly once after commit and never labels it user input',async()=>{
+  let live=false;
+  const a=fixture(async(id,call,prompt)=>{
+    if(id==='chief'&&!prompt.includes('acceptedResults=')){
+      call('delegate',{members:[{id:'a'},{id:'b'}],text:'probe',wait:false});
+    }else if(id==='main/a'){
+      await vi.waitFor(()=>expect(live).toBe(true));
+      const args={agent:'b',text:'adjust columns',commandId:'same-note'};
+      call('message',args);
+      expect(call('message',args)).toMatchObject({replayed:true});
+    }else if(id==='main/b'){
+      live=true;
+      await vi.waitFor(()=>expect(steer).toHaveBeenCalledTimes(1));
+      expect(a.org.store.listDirectoryLocks()).toEqual([]);
+    }
+  },undefined,2);
+  const steer=vi.spyOn(a.mock,'steerTurn');
+  const result=await a.run('peers');
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  const body=steer.mock.calls[0]![2];
+  expect(body).toContain('agent:main/a');
+  expect(body).toContain('adjust columns');
+  expect(body).not.toContain('human_override');
+  expect(a.org.store.listInboxDeliveries({recipientAgentId:'main/b'})).toMatchObject([{status:'confirmed'}]);
+});
+
+it.each(['whole','paged','gap'])('only skips another summary after a complete %s read and confirmation',async mode=>{
+  const a=fixture(async(id,call,prompt)=>{
+    if(id!=='chief'||prompt.includes('acceptedResults='))return;
+    const {taskIds}=call('review',{agent:'one',required:true,wait:false,text:'review'}) as {taskIds:string[]};
+    await vi.waitFor(()=>expect(a.org.store.getTask(taskIds[0]!)?.status).toBe('succeeded'));
+    const {results}=call('context',{view:'results'}) as {results:{evidenceRef:string}[]};
+    const evidenceRef=results[0]!.evidenceRef;
+    if(mode==='whole') expect(call('context',{evidenceRef})).toMatchObject({evidence:'done by main/one'});
+    else {
+      call('context',{evidenceRef,offset:5,limit:30});
+      call('context',{evidenceRef,offset:0,limit:mode==='gap'?4:5});
+    }
+  },undefined,2);
+  const result=await a.run('summarize');
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(a.turns).toEqual(['chief','main/one',...(mode==='gap'?['chief']:[])]);
+  expect(a.org.store.listWaitGroups()).toMatchObject([{status:'satisfied'}]);
+  expect(a.org.store.listResumeIntents()).toHaveLength(mode==='gap'?1:0);
+});
+
+it('versioned build copy is reusable across siblings but cleaned at goal completion',async()=>{
+  let path='';
+  const a=fixture(async(id,call,prompt)=>{
+    if (id==='chief'&&!prompt.includes('acceptedResults=')) {
+      call('delegate',{members:[{id:'build'},{id:'verify'}],text:'test'});
+    } else if(id==='main/build'){
+      const cwd=open.mock.calls.find(([o])=>o.principal.agentId===id)![0].cwd;
+      expect(cwd).not.toBe(a.root);
+      writeFileSync(join(cwd,'single.whl'),'built');
+      symlinkSync(join(cwd,'single.whl'),join(cwd,'link.whl'));
+      for (const file of ['../outside','link.whl',join(cwd,'single.whl')])
+        await expect(call('write',{file,versionRef:'rev-A'})).rejects.toThrow();
+      const asset=await call('write',{file:'single.whl',versionRef:'rev-A'}) as {path:string};
+      path=asset.path;
+      writeFileSync(join(cwd,'single.whl'),'new');
+    } else if(id==='main/verify'){
+      expect(call('context',{view:'results'})).toMatchObject({builds:[{path,versionRef:'rev-A',bytes:5,sha256:expect.stringMatching(/^[a-f0-9]{64}$/)}]});
+      expect(readFileSync(path,'utf8')).toBe('built');
+    }
+  });
+  const open=vi.spyOn(a.mock,'openSession');
+  const result=await a.run('build once');
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(path).not.toBe('');
+  expect(existsSync(path)).toBe(false);
+});
+
+it('lets a delegator pause, narrow, resume and reassign only its own unstarted task',async()=>{
+  const a=fixture((id,call,prompt)=>{
+    if(id==='chief' && !prompt.includes('acceptedResults=')) {
+      const {taskIds}=call('delegate',{agent:'a',repoWrite:true,text:'write'}) as {taskIds:string[]};
+      call('review',{agent:'b',text:'advise'});
+      call('adjust',{taskIds,pause:true,scopeDir:'front',agent:'b'});
+      expect(a.org.store.getTask(taskIds[0]!)).toMatchObject({assignee:'main/b',status:'paused'});
+      expect(()=>call('adjust',{taskIds,scopeDir:'back'})).toThrow();
+      expect(()=>call('adjust',{taskIds:[a.org.store.listTasks()[0]!.taskId],pause:true})).toThrow();
+      call('adjust',{taskIds,pause:false});
+    }
+  });
+  const result=await a.run('adjust');
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(a.turns).toEqual(['chief','main/b','main/b','chief']);
+});
+
+it('allows working consultation while the owner decides how to unblock a peer',async()=>{
+  const a=fixture((id,call,prompt)=>{
+    if(id==='chief' && a.turns.length===1) call('delegate',{agent:'one',text:'probe'});
+    if(id==='main/one' && !prompt.includes('委派人回复')) call('blocked',{text:'what next?'});
+    if(id==='chief' && prompt.includes('本轮只答复协作者') && !prompt.includes('done by main/expert')){
+      if (a.turns.length>5) throw new Error('consultation loop');
+      call('ask',{agent:'expert',text:'give advice'});
+    }
+  });
+  const result=await a.run('unblock');
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(a.turns).toEqual(['chief','main/one','chief','main/expert','chief','main/one','chief']);
+  expect(a.org.store.listUserInputs()).toHaveLength(0);
+});
+
+it('keeps an escalated decision with the one blocked helper, even with a single execution slot',async()=>{
+  const a=fixture((id,call,prompt)=>{
+    if (id==='chief' && a.turns.length===1) call('delegate',{members:[{id:'a'},{id:'b'}],text:'measure'});
+    if (id==='main/a' && !prompt.includes('human_answers')) call('blocked',{text:'access?'});
+    if (id==='chief' && prompt.includes('本轮只答复协作者')) call('blocked',{user:true,text:'user decision?'});
+  });
+  const result=await a.run('owners') as {status:string;waveId:string};
+  expect(a.errors).toEqual([]);
+  expect(result.status).toBe('awaiting_human');
+  expect(a.turns).toContain('main/b');
+  const [q]=a.org.store.listUserInputs({status:'pending'});
+  expect(a.org.store.getTask(q!.taskId)?.assignee).toBe('main/a');
+  await a.org.answerUserInput('user:local','answer',{inputId:q!.inputId,answers:{answer:['ok']}});
+  expect(await a.user.run(result.waveId)).toMatchObject({status:'succeeded'});
+  expect(a.errors).toEqual([]);
+});
+
+it('keeps coordination lock-free and reacquires only when the Chief requests a writing turn',async()=>{
+  const leases:number[]=[];
+  const a=fixture((_id,call,prompt)=>{
+    leases.push(a.org.store.listDirectoryLocks().length);
+    if(prompt.startsWith('[CHAT]')) call('delegate',{agent:'chief',text:'coordinate'});
+    else if(!prompt.includes('write myself')) call('continue',{repoWrite:true,text:'write myself'});
+  });
+  const result=await a.user.submit('user:local','test',{text:'coordinate and implement'});
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(leases).toEqual([0,0,1]);
+});
+
+it('allows a live owner to answer a helper without waiting for a second owner turn',async()=>{
+  const a=fixture(async(id,call,prompt)=>{
+    if(id==='chief' && a.turns.length===1) {
+      const {taskIds}=call('delegate',{agent:'a',wait:false,text:'adjust'}) as {taskIds:string[]};
+      await vi.waitFor(()=>expect(steer).toHaveBeenCalledTimes(1));
+      expect(steer.mock.calls[0]![2]).toContain('which setting?');
+      expect(call('message',{taskIds,text:'use blue'})).toMatchObject({answered:taskIds[0]});
+      await vi.waitFor(()=>expect(a.org.store.getTask(taskIds[0]!)?.status).toBe('succeeded'));
+      expect(call('wait',{taskIds})).toMatchObject({waiting:false});
+    } else if(id==='main/a' && !prompt.includes('委派人回复 use blue')) {
+      if(a.turns.length>2)throw new Error('lost answer');
+      call('blocked',{text:'which setting?'});
+    }
+  },undefined,2);
+  const steer=vi.spyOn(a.mock,'steerTurn');
+  const r=await a.run('respond while active');
+  expect(a.errors).toEqual([]);
+  expect(r).toMatchObject({status:'succeeded'});
+  expect(a.turns).toEqual(['chief','main/a','main/a']);
+  expect(a.org.store.listUserInputs()).toHaveLength(0);
+});
+
+it('keeps a rejected peer steer queued and refuses to deliver it to an unrelated wave',async()=>{
+  let ready=false;
+  const a=fixture(async(id,call,prompt)=>{
+    if(id==='chief' && !prompt.includes('acceptedResults=')) {
+      call('delegate',{members:[{id:'a'},{id:'b'}],text:'start'});
+    } else if (id==='main/a') {
+      await vi.waitFor(()=>expect(ready).toBe(true));
+      call('message',{agent:'b',text:'current goal only'});
+    } else if (id==='main/b') {
+      ready=true;
+      await vi.waitFor(()=>expect(steer).toHaveBeenCalledTimes(1));
+    }
+  },undefined,2);
+  const steer=vi.spyOn(a.mock,'steerTurn').mockResolvedValue('rejected');
+  const result=await a.run('test requeue');
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  const [delivery]=a.org.store.listInboxDeliveries({recipientAgentId:'main/b'});
+  expect(delivery?.status).toBe('queued');
+  expect(a.org.store.leaseInboxDeliveries({recipientAgentId:'main/b',generation:delivery!.generation,
+    scopes:['project:main'],waveId:'other',turnLease:'next',leaseAttemptId:'next'})).toHaveLength(0);
 });

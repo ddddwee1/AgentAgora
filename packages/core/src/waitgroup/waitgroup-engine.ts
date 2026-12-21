@@ -52,7 +52,8 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
     const art = store.listArtifacts(taskId).at(-1);
     if (!art || findTargetTaskInvalidation(store, taskId)) continue;
     const material = reviewMaterial(store,child,art.attemptId);
-    const entry = {taskId,versionRef:art.versionRef,author:child.assignee,...(material && {material})};
+    const entry = {taskId,versionRef:art.versionRef,author:child.assignee,
+      assessment:store.getSetting('assessment:'+art.attemptId),...(material && {material})};
     const size = art.evidence?.length ?? 0;
     const review = child.helper?.action === 'review' || !!material;
     if ((!current && size > 512) || (review && size > 1024) ||
@@ -94,13 +95,15 @@ function invalidTarget(store: WorkspaceStateStore, rows: ReturnType<WorkspaceSta
 
 // The index and full-text read see exactly the same live deliveries, including
 // the same stale-revision and worktree checks as an automatic resume.
-export function visibleResults(store: WorkspaceStateStore, task: StoredTask, evidenceRef?: string) {
+export function visibleResults(store: WorkspaceStateStore, task: StoredTask, evidenceRef?: string, currentOnly=false) {
   const adopted = new Set(store.listDependencies({requesterTaskId:task.taskId})
     .filter(d => d.stage === 'adopted').map(d => d.targetTaskId));
-  return store.readableVersions(task, evidenceRef).flatMap(row => {
+  return store.readableVersions(task, evidenceRef, currentOnly).flatMap(row => {
     if (invalidTarget(store,[row]) || (evidenceRef && row.artifact !== evidenceRef)) return [];
     const taskId = String(row.id);
-    const entry = {taskId, author:row.author, versionRef:row.version, evidenceRef:row.artifact, adopted:adopted.has(taskId)};
+    const entry = {taskId, author:row.author, versionRef:row.version, evidenceRef:row.artifact,
+      assessment:row.assessment ? JSON.parse(String(row.assessment)) : undefined,
+      checksPassed:row.checked===null ? undefined : !!row.checked, adopted:adopted.has(taskId)};
     if (!evidenceRef) return [{...entry,evidence:undefined}];
     const art = store.getArtifact(evidenceRef)!;
     const material = reviewMaterial(store,store.getTask(taskId)!,art.attemptId);
@@ -164,14 +167,19 @@ export class WaitGroupEngine {
     return pending.filter(t => !joined.has(t.taskId));
   }
 
-  markOriginTurnEnded(turnId: string, completedTaskId?: string): WaitGroupEvaluationResult[] {
+  markOriginTurnEnded(turnId: string, completedTaskId?: string, read?: ReadonlySet<string>): WaitGroupEvaluationResult[] {
     return this.store.transaction(() => {
       // Background controls when the caller can work, not whether it owns the result.
       // Join before settling the turn, even when a fast child has already finished.
       const parent = completedTaskId && this.store.getTask(completedTaskId);
       if (parent && (parent.status === 'running' || (parent.status === 'paused' && parent.prePauseStatus === 'running'))) {
         const pending = this.unjoined(parent);
-        if (pending.length) this.join(parent, turnId, pending);
+        // An explicit subset is the current barrier. Remaining required work
+        // is still joined before final delivery, not added to that subset.
+        const subset=this.store.getSetting('waitSubset:'+turnId);
+        if (pending.length && !subset) this.join(parent, turnId, pending);
+        if (pending.length && subset) read=undefined; // unseen required work must still rejoin
+        if (subset) this.store.setSetting('waitSubset:'+turnId,undefined);
       }
       const groups = this.store.listWaitGroups({ originTurnId: turnId });
       const results: WaitGroupEvaluationResult[] = [];
@@ -179,6 +187,18 @@ export class WaitGroupEngine {
         this.store.updateWaitGroup(wg.waitGroupId, { originTurnEnded: true });
         const task = this.store.getTask(wg.taskId);
         if (task && wg.status === 'collecting') {
+          // A confirmed reply may incorporate results retrieved in this very
+          // turn. A list, preview or stale revision is not such a receipt.
+          if (read?.size && parent && task.taskId===parent.taskId && task.status==='running') {
+            const deps = this.store.listDependencies({waitGroupId:wg.waitGroupId});
+            if (deps.length === wg.quorum.threshold && deps.every(d => d.stage === 'adopted' && d.targetTaskId &&
+                read?.has(this.store.listArtifacts(d.targetTaskId).at(-1)?.artifactId ?? '')) &&
+                !findResumeTargetsInvalidation(this.store,{requesterTaskId:task.taskId}) &&
+                !findUnsettledWorktreeOperationForTask(this.store,task)) {
+              results.push({waitGroup:this.store.updateWaitGroup(wg.waitGroupId,{status:'satisfied'}),adoptedCount:deps.length});
+              continue;
+            }
+          }
           if (task.status === 'running') {
             this.store.updateTask(task.taskId, { status: 'waiting_dependency' });
           } else if (task.status === 'paused' && task.prePauseStatus === 'running') {
@@ -386,7 +406,7 @@ export class WaitGroupEngine {
           findResumeTargetsInvalidation(store,{requesterTaskId:task.taskId})) return current;
       const waitGroup = store.updateWaitGroup(waitGroupId,{status:'satisfied'});
       const {intent} = store.insertUniqueResumeIntent(fields(wg,'taskId','waitGroupId','taskRevision'));
-      if (task.status !== 'ready') store.updateTask(task.taskId,{status:'ready'});
+      if (task.status !== 'ready' && task.status !== 'running') store.updateTask(task.taskId,{status:'ready'});
       return {waitGroup,adoptedCount,resumeIntent:intent};
     });
   }

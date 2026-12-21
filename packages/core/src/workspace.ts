@@ -301,6 +301,7 @@ export class UserWorkspace {
         worktreeIssue: org.parallel.state(t.taskId)?.issue,
         worktrees: store.listWorktreeRecords({ taskId: t.taskId }).map(w => ({ id: w.worktreeId, status: w.status })) };
     });
-    return { ...summary, deliveries };
+    const assessment=[...new Set(deliveries.flatMap(d=>d.assessment ?? []))];
+    return { ...summary, deliveries, ...(assessment.length && {assessment}) };
   }
 }

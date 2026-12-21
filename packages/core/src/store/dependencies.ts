@@ -18,7 +18,7 @@ export abstract class DependenciesStore extends SqlStore {
     return this.versions(ids,args);
   }
 
-  readableVersions(reader: StoredTask, ref?: string) {
+  readableVersions(reader: StoredTask, ref?: string, currentOnly=false) {
     // Project identity, not the path on disk, determines who shares a goal.
     // Private consultations and cross-project replies stay with their requester.
     return this.versions(`SELECT t.task_id AS id FROM tasks t
@@ -31,14 +31,16 @@ export abstract class DependenciesStore extends SqlStore {
               AND EXISTS (SELECT 1 FROM dependencies WHERE workspace_id=t.workspace_id
                 AND requester_task_id=? AND target_task_id=t.task_id AND stage='adopted')))`,
       [this.workspaceId,ref ?? null,ref ?? null,reader.projectId,reader.projectEpoch ?? 1,reader.waveId,
-       this.one('principals',{agentId:reader.assignee})?.ownerWaveId ? null : reader.assignee,
+       currentOnly || this.one('principals',{agentId:reader.assignee})?.ownerWaveId ? null : reader.assignee,
        reader.waveId,reader.taskId,reader.taskId]);
   }
 
   private versions(ids: string, args: (string | number | null)[]) {
     return this.db.prepare(`WITH targets AS (${ids})
       SELECT x.id, t.assignee AS author, t.status, t.revision, a.artifact_id AS artifact, a.version_ref AS version,
-        a.verdict, p.task_revision AS produced, p.status AS attempt,
+        a.verdict, a.checks_passed AS checked,
+        (SELECT value FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='assessment:' || a.attempt_id) AS assessment,
+        p.task_revision AS produced, p.status AS attempt,
         EXISTS(SELECT 1 FROM execution_intents WHERE workspace_id=t.workspace_id AND task_id=x.id
           AND status='needs_reconciliation') AS reconciling,
         EXISTS(SELECT 1 FROM worktrees WHERE workspace_id=t.workspace_id AND task_id=x.id AND status='conflict') AS conflict,
@@ -125,10 +127,10 @@ export abstract class DependenciesStore extends SqlStore {
   }
 
   updateDependency(requestId: string, patch: Patch<StoredDependency,
-    'targetTaskId' | 'stage'>): StoredDependency {
+    'targetTaskId' | 'stage' | 'handlerAgentId'>): StoredDependency {
     const current = required(this.getDependency(requestId), 'Dependency', requestId);
     this.patch('dependencies', 'request_id', requestId, patch,
-      ['targetTaskId', 'stage']);
+      ['targetTaskId', 'stage','handlerAgentId']);
     if (patch.stage !== undefined && patch.stage !== current.stage) {
       this.appendEvent('dependency.updated', {
         requestId, waitGroupId: current.waitGroupId, stage: patch.stage,

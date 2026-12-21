@@ -35,6 +35,7 @@ function park(task: StoredTask) {
 }
 
 interface DispatchHost {
+  notifyOwner(task:StoredTask,owner:StoredTask,question:string):void;
   readonly workspaceId: string;
   readonly store: WorkspaceStateStore;
   readonly clock: Clock;
@@ -205,6 +206,7 @@ export class TurnDispatcher {
       readonly resumeIntentId?: string;
       readonly forbidPendingResume?: boolean;
       readonly replyTo?: StoredTask;
+      readonly partial?: string;
       readonly expectedTaskRevision?: number;
       readonly crashPoint?: SimulatedCrashPoint;
       readonly signal?: AbortSignal;
@@ -655,9 +657,9 @@ export class TurnDispatcher {
       const needsConfirmation = !question && !!store.getSetting('root') && !this.host.parallel.state(taskId)?.verify;
       const prompt = appendInboxBodies(resolvedPrompt, leasedInbox) + (question ?
         '\n本轮只答复协作者 ' + question.assignee + ' 的问题 ' + JSON.stringify(question.helper!.question) +
-        '。最终正文将直接回复对方，原任务继续等待。不要重新派单或交付。若必须由用户决定，用 blocked 具体提问，不代替用户授权。' : needsConfirmation ?
+        '。直接用正文答复，原任务继续等待。可用 ask 咨询同伴后再答。需用户决定时用 blocked 加 user:true 提问。不得代替用户授权。' : needsConfirmation ?
         '\n仅当本任务已全部完成，在最终答复末尾另起一行原样写 ' + completionLine(taskId) +
-        '。进度、等待、阻塞时不要写此行。' : '');
+        '。可附验收标记。进度、等待、阻塞时不要写此行。' : '');
       const stream = provider.startTurn(hostSessionId, { turnId, prompt }, activeExec.abortController.signal);
 
       if (input.crashPoint === 'after_dispatch_before_result') {
@@ -666,7 +668,7 @@ export class TurnDispatcher {
         throw new SimulatedCrashError(input.crashPoint);
       }
 
-      const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed } = await consumeTurn(this.host, stream, {
+      const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment } = await consumeTurn(this.host, stream, {
         principal, bound, turnId, attemptId, waveId: wave.waveId,
         startedAt: attempt.startedAt, task: { taskId, pool },
       }, this.hooks.subscribers, this.hooks.userInputPolicy, ev => this.hooks.handleToolApproval(hostSessionId, attemptId, binding, ev));
@@ -719,7 +721,8 @@ export class TurnDispatcher {
               store.updateTask(taskId, { status: 'cancelled' });
             }
           } else {
-            this.host.waitGroupEngine.markOriginTurnEnded(turnId, finalEv.type === 'turn.completed' ? taskId : undefined);
+            this.host.waitGroupEngine.markOriginTurnEnded(turnId, finalEv.type === 'turn.completed' ? taskId : undefined,
+              confirmed && !question && !next ? activeExec?.readReports : undefined);
             // Commit a deliberate yield with the turn. No progress reply can also become a delivery.
             const stepKey = 'nextStep:' + taskId;
             if (next?.action === 'continue') store.setSetting(stepKey, next.text);
@@ -728,11 +731,24 @@ export class TurnDispatcher {
               const current = store.getTask(taskId)!;
               const helper = current.helper;
               const owner = helper && store.getTask(helper.parent);
-              if (helper && owner && owner.waveId === wave.waveId && owner.revision === helper.parentRevision &&
+              const requester=next.user && question && store.getTask(question.taskId);
+              if (requester && requester.helper?.parent===taskId && requester.helper.question &&
+                  requester.revision===question!.revision && requester.status==='waiting_dependency') {
+                // User-only decision about a child belongs to that branch. The
+                // owner can continue other work while the answer is outstanding.
+                const last=store.listAttempts(requester.taskId).at(-1)!;
+                const record=store.getTurnRecord(last.turnId)!;
+                store.createUserInput({inputId:'ui-step-'+attemptId,taskId:requester.taskId,attemptId:last.attemptId,
+                  hostSessionId:record.hostSessionId,isBlocking:true,questions:[{id:'answer',question:next.text}],expiresAt:null,
+                  nativeRef:{...fields(record,'connectionGeneration','turnId'),connectionInstanceId:record.connectionInstanceId ?? bound.openResult.connectionInstanceId,nativeRequestId:'step-'+attemptId}});
+                store.updateTask(requester.taskId,{status:'awaiting_human',helper:{...requester.helper,question:undefined}});
+                if (current.status==='running') store.updateTask(taskId,park(current));
+              } else if (!next.user && helper && owner && owner.waveId === wave.waveId && owner.revision === helper.parentRevision &&
                   ['running','waiting_dependency','ready','paused','awaiting_human'].includes(owner.status) &&
                   (current.required && helper.background || store.listDependencies({targetTaskId:taskId})
                     .some(d => d.requesterTaskId === owner.taskId && d.stage === 'requested'))) {
                 store.updateTask(taskId,{helper:{...helper,question:next.text},...park(current)});
+                if (owner.status==='running') store.onAfterCommit(()=>this.host.notifyOwner(current,owner,next.text));
               } else if (['running','ready','waiting_dependency','paused'].includes(current.status)) {
                 store.createUserInput({inputId:'ui-step-' + attemptId, taskId, attemptId, hostSessionId, isBlocking:true,
                   questions:[{id:'answer', question:next.text}], expiresAt:null,
@@ -746,29 +762,33 @@ export class TurnDispatcher {
             }
 
             if (question && answer && !next && finalEv.type === 'turn.completed') {
-              const child = store.getTask(question.taskId);
               const owner = store.getTask(taskId)!;
-              if (child?.helper?.parent === taskId && child.helper.parentRevision === owner.revision &&
-                  child.revision === question.revision && child.helper.question === question.helper?.question &&
-                  (child.status === 'waiting_dependency' || child.status === 'paused' && child.prePauseStatus === 'waiting_dependency')) {
-                store.setSetting('nextStep:' + child.taskId, '委派人回复 ' + answer);
-                store.updateTask(child.taskId, {helper:{...child.helper,question:undefined},
-                  ...(child.status === 'paused' ? {prePauseStatus:'ready'} : {status:'ready'})});
-              }
+              // A requested consultation must finish before forwarding an answer.
+              const consultation=store.listWaitGroups({originTurnId:turnId})[0];
+              const child=store.getTask(question.taskId);
+              if (consultation && child?.helper?.question && child.helper.parent===owner.taskId)
+                store.updateTask(child.taskId,{helper:{...child.helper,consulting:consultation.waitGroupId}});
+              else if (!consultation) store.replyToHelper(owner,question,answer);
               if (owner.status === 'running' || owner.status === 'paused' && owner.prePauseStatus === 'running')
                 store.updateTask(taskId,park(owner));
             }
-            const task = store.getTask(taskId);
+            if (input.partial && finalEv.type === 'turn.completed')
+              store.setSetting('partial:' + taskId, input.partial);
             const hasRemainingQueuedResume =
               finalEv.type === 'turn.completed' &&
-              task !== null &&
-              store
-                .listResumeIntents('queued')
-                .some((r) => r.taskId === task.taskId && r.taskRevision === task.revision);
+              store.listResumeIntents('queued').some(r => r.taskId === taskId && r.taskRevision === attempt.taskRevision);
+            // A partial result or a question can run the owner before a join is
+            // closed. Never turn its progress into a delivery.
+            if (finalEv.type === 'turn.completed' && !hasRemainingQueuedResume && !next &&
+                store.getTask(taskId)?.status === 'running' &&
+                store.listWaitGroups({taskId,status:'collecting'}).some(g=>g.taskRevision===attempt.taskRevision))
+              store.updateTask(taskId,{status:'waiting_dependency'});
+            const task = store.getTask(taskId);
             const status = finalEv.type === 'turn.failed' ? (issue || finalEv.retriable ? 'ready' : 'failed')
               : finalEv.type === 'turn.cancelled' ? 'cancelled'
               : hasRemainingQueuedResume || next?.action === 'continue' ? 'ready'
-              : activeExec?.checks && [...activeExec.checks.values()].some(c => !c.ok) ? 'failed'
+              : activeExec?.checks && [...activeExec.checks.values()].some(c => !c.ok) &&
+                (!assessment?.includes('failed') || this.host.parallel.state(taskId)) ? 'failed'
               : 'awaiting_review';
             // One clarification for an unconfirmed reply, then leave it visible
             // as missing delivery. Never issue a fresh assignment or spin on silence.
@@ -783,6 +803,8 @@ export class TurnDispatcher {
             const delivery = task && !question && !unconfirmed && !next && status === 'awaiting_review' && finalEv.type === 'turn.completed'
               ? collectDelivery(store, task, activeExec!, answer, observation, this.host.parallel)
               : undefined;
+            if (delivery && assessment && delivery!=='failed')
+              store.setSetting('assessment:'+attemptId,assessment);
             if (delivery === 'delivered') this.host.waitGroupEngine.onTargetTaskSucceeded(taskId);
             else if (!clarify && delivery !== 'integrating' && task?.status === 'running') store.updateTask(taskId, { status: delivery === 'failed' ? 'failed' : status });
             else if (task?.status === 'paused' && task.prePauseStatus === 'running') {

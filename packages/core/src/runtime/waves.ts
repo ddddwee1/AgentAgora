@@ -16,7 +16,7 @@ import { ParallelWorktrees } from '../worktree/parallel-worktrees.js';
 import { type WorktreeManager } from '../worktree/worktree-manager.js';
 import {
   findResumeTargetsInvalidation,
-  acceptedDependencyResults,
+  acceptedDependencyResults, visibleResults,
 } from '../waitgroup/waitgroup-engine.js';
 import { formatHumanAnswersSuffix } from './turn-stream.js';
 import type { SessionRegistry } from './sessions.js';
@@ -50,6 +50,7 @@ export interface WaveHost {
     prompt: (ctx: DispatchPromptContext) => string;
     expectedTaskRevision: number;
     replyTo?: StoredTask;
+    partial?: string;
     resumeIntentId?: string;
     forbidPendingResume?: boolean;
     signal?: AbortSignal;
@@ -98,7 +99,7 @@ export class WaveDriver {
         if (ev.payload.waveId !== waveId) return;
         if ((ev.eventType === 'task.created' && ev.payload.background === true) ||
             (ev.eventType === 'task.updated' && ev.payload.status === 'ready' &&
-              (ev.payload.repoWrite === false || ev.payload.previousStatus === 'paused'))) wake?.();
+              (ev.payload.repoWrite === false || ['paused','awaiting_human','waiting_dependency'].includes(String(ev.payload.previousStatus))))) wake?.();
       }});
       wake = () => { unsubscribe(); wake = undefined; resolve(); };
     });
@@ -137,10 +138,9 @@ export class WaveDriver {
       await this.context.host.sweepTimeouts();
       if (this.context.draining()) break;
 
-      const summaryNow = waveTracker.evaluateWaveSummary(waveId);
-      if (isSettleableSummary(summaryNow) && inFlight.size === 0 && !this.context.host.hasLiveExecutionsForWave(waveId)) {
+      const summaryNow = waveTracker.evaluateWaveSummary(waveId,true);
+      if (isSettleableSummary(summaryNow) && inFlight.size === 0 && !this.context.host.hasLiveExecutionsForWave(waveId))
         return summaryNow;
-      }
       const stopped = summaryNow.status === 'awaiting_human' || summaryNow.status === 'cancelled';
       const wave = stopped ? null : store.getWave(waveId)!;
       if (!wave || wave.cancelledByUser || this.context.cancellingWaves.has(waveId)) {
@@ -171,16 +171,35 @@ export class WaveDriver {
 
       // A question belongs to its existing assignment. No new task, vote or
       // resume intent. A paused owner or an owner awaiting help stays parked.
+      const held = new Set(summaryNow.modelRequests?.map(m=>m.agentId));
+      const blocked = new Set(waveTasks.filter(t=>['awaiting_human','paused','awaiting_review'].includes(t.status) ||
+        held.has(t.assignee)).map(t=>t.taskId));
       const questions = new Map<string,StoredTask>();
       for (const t of waveTasks) {
-        if (t.status === 'waiting_dependency' && t.helper?.question && !questions.has(t.helper.parent))
+        if (t.status === 'waiting_dependency' && t.helper?.question && !questions.has(t.helper.parent) &&
+            (!t.helper.consulting || store.getWaitGroup(t.helper.consulting)?.status!=='collecting'))
           questions.set(t.helper.parent,t);
       }
       const dispatch = (task: StoredTask, resumeIntentId?: string) => {
         const { taskId, revision } = task;
         const child = questions.get(taskId);
         const replyTo = child?.helper?.parentRevision === revision && !task.helper?.question ? child : undefined;
-        if (activeTaskIds.has(taskId) || (task.status !== 'ready' && !(replyTo && task.status === 'waiting_dependency'))) return true;
+        if (activeTaskIds.has(taskId) || held.has(task.assignee) || task.helper?.question) return true;
+        let partial: string | undefined;
+        if (task.status !== 'ready') {
+          if (task.status !== 'waiting_dependency') return true;
+          if (!replyTo) {
+            if (!blocked.size) return true;
+            const groups = new Set(store.listWaitGroups({taskId,status:'collecting'})
+              .filter(g=>g.taskRevision===revision && g.originTurnEnded).map(g=>g.waitGroupId));
+            const deps=store.listDependencies({requesterTaskId:taskId}).filter(d=>groups.has(d.waitGroupId));
+            const available=deps.filter(d=>d.stage==='adopted').map(d=>d.requestId);
+            const pending=deps.filter(d=>d.stage==='requested');
+            if (!available.length || !pending.length || pending.some(d=>!blocked.has(d.targetTaskId!))) return true;
+            partial=available.sort().join(',');
+            if (store.getSetting('partial:'+taskId)===partial) return true;
+          }
+        }
         const tree = this.context.host.parallel.state(taskId);
         if (tree && (!tree.prepared || (tree.verify && tree.prepared !== tree.verify))) return true;
         const readiness = this.checkTaskDispatchReadiness(task, resumeIntentId);
@@ -191,8 +210,11 @@ export class WaveDriver {
         activeTaskIds.add(taskId);
         dispatchedThisTick++;
         track(this.context.host.dispatchTaskAttempt(taskId, {
-          prompt: ctx => this.buildTaskPrompt(task, resumeIntentId ? 'resume' : 'initial', ctx),
-          expectedTaskRevision: revision, replyTo,
+          prompt: ctx => partial ? this.buildTaskPrompt(task,'resume',{...ctx,resumedGroups:
+              new Set(store.listWaitGroups({taskId,status:'collecting'}).map(g=>g.waitGroupId))}) +
+            ' | 其余分支暂不可用，先推进已就绪的独立工作。不能代替用户授权。没有下一步就结束本轮等待。'
+            : this.buildTaskPrompt(task, resumeIntentId ? 'resume' : 'initial', ctx),
+          expectedTaskRevision: revision, replyTo, partial,
           ...(resumeIntentId ? { resumeIntentId } : { forbidPendingResume: true }),
           ...(options.signal ? { signal: options.signal } : {}),
         }).then(() => undefined).catch(err => dispatchError(err)).finally(() => activeTaskIds.delete(taskId)));
@@ -221,7 +243,7 @@ export class WaveDriver {
         if (processedCoordFingerprints.has(job.fingerprint)) continue;
         if (activeCoordAgents.has(job.agentId)) continue;
         const principal = store.getPrincipal(job.agentId);
-        if (!principal?.active || principal.role === 'worker') continue;
+        if (!principal?.active || principal.role === 'worker' || held.has(job.agentId)) continue;
         if (principal.projectId && this.context.isProjectPausedOrArchived(principal.projectId)) continue;
         const binding = this.context.agentBindings.get(job.agentId);
         if (!binding) {
@@ -347,8 +369,10 @@ export class WaveDriver {
     mode: 'initial' | 'resume',
     ctx: DispatchPromptContext,
   ): string {
-    let prompt = '[TASK] ' + task.title;
-    if (task.acceptanceCriteria && task.acceptanceCriteria !== task.title) prompt += ' | criteria: ' + task.acceptanceCriteria;
+    const full=task.acceptanceCriteria;
+    const promptBody=full && full.startsWith(task.title.replace(/…$/,'')) ? full :
+      task.title + (full ? ' | criteria: '+full : '');
+    let prompt = '[TASK] ' + promptBody;
     const next = this.context.host.store.getSetting<string>('nextStep:' + task.taskId);
     if (next) prompt += ' | 接上轮继续执行，避免重复已完成操作。上轮记录 ' + JSON.stringify(next);
     const helper = task.helper;
@@ -368,8 +392,17 @@ export class WaveDriver {
       } else prompt += '。用 agora_board(action=read,itemId) 读原文。回写时核对 revision。';
       if (helper.itemRevision !== revision) prompt += '派单后材料已变化，请核对最新修订再答复。';
     }
-    if (this.context.host.store.getSetting('chiefTask:' + task.taskId))
-      prompt += ' | 项目 ' + task.projectId + '。仅明确要求执行才修改。';
+    const {store}=this.context.host;
+    const actor=task.assignee, consult=store.getSetting('consult:'+task.taskId);
+    if (!consult) {
+      const owner=helper && store.getTask(helper.parent)?.assignee;
+      prompt+=' | 项目 '+task.projectId+' · 目标 '+task.waveId+' · 执行人 '+actor+(owner?' · 委派人 '+owner:'');
+      if (store.getSetting('chiefTask:'+task.taskId)) prompt+='。仅明确要求执行才修改。';
+      if (mode==='initial' && (helper || next)) {
+        const refs=visibleResults(store,task,undefined,true).slice(-6).map(x=>[x.author,x.taskId,x.evidenceRef]);
+        if (refs.length) prompt+=' | 同目标报告（作者、任务、evidenceRef）'+JSON.stringify(refs);
+      }
+    }
     const readOnly = this.context.host.isReadOnlyTask(task);
     if (taskChecks(this.context.host.store,task,readOnly).length) {
       prompt += readOnly ? ' | 只读评审。可用 agora_check 在临时副本验证干净提交，失败时报告原因。' :
@@ -397,7 +430,7 @@ export class WaveDriver {
     }
     if (mode === 'resume' || (ctx.freshSession && (next || ctx.answeredUserInputs.length))) {
       const results = acceptedDependencyResults(this.context.host.store, task, ctx.resumedGroups, ctx.freshSession);
-      if (results.length) prompt += ' | acceptedResults=' + JSON.stringify(results.map(({taskId, ...reply}) => reply));
+      if (results.length) prompt += ' | acceptedResults=' + JSON.stringify(results);
       if (results.some(r => 'material' in r && r.material?.needsReview))
         prompt += ' | needsReview 表示意见针对旧稿或未确认读过当前稿。按各自看板核对，勿当作最新稿已通过。';
       if (results.length && this.context.host.store.getSetting('chiefTask:' + task.taskId)) {

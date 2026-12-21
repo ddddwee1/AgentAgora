@@ -62,9 +62,9 @@ export abstract class ExecutionsStore extends SqlStore {
    * on demand from their exact attempt; keep snapshots and task lists compact. */
   readEvidence(artifact: Artifact) {
     const short = artifact.evidence;
-    if (!short?.includes(clippedReply) || !artifact.versionRef.startsWith('reply-')) return short;
+    if (!short?.includes(clippedReply) || !(artifact.versionRef.startsWith('reply-') || artifact.kind==='git_commit')) return short;
     const [prefix, note] = short.split(clippedReply);
-    if (!prefix || note === undefined || artifact.kind !== 'report') return short;
+    if (!prefix || note === undefined || !['report','git_commit'].includes(artifact.kind)) return short;
     const row = this.db.prepare(`
       SELECT coalesce(json_extract(payload_json,'$.finalText'),json_extract(payload_json,'$.text')) AS reply
       FROM events WHERE workspace_id = ? AND event_type IN ('turn.terminal','turn.message_final')

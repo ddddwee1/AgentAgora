@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { AgentPrincipal } from '@agora/protocol';
 import { formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, catalogChoice, hasLibrary, readLibrary, visibleResults, taskChecks, collaborate, teamInstructions, PolicyForbiddenError, writeBoardItem, messageText, sharedBoard, RevisionConflictError, projectDocument,
+  type AgoraOrchestrator, catalogChoice, hasLibrary, readLibrary, shareBuild, sharedBuilds, visibleResults, taskChecks, collaborate, teamInstructions, PolicyForbiddenError, writeBoardItem, messageText, sharedBoard, RevisionConflictError, projectDocument,
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
 import { sessionCatalog, type McpToolDescriptor } from './catalog.js';
@@ -101,15 +101,15 @@ export class RoleScopedMcpRouter {
         const activeExecution = execution;
         if ((activeConsultTaskId || idleConsultTasks) &&
             Object.keys(args).length) throw new PolicyForbiddenError('仅可读取当前指定任务');
-        const {view} = args;
+        const view=args.view==='results' && args.evidenceRef!==undefined ? undefined : args.view;
         if (view === 'channel') {
           if (args.evidenceRef !== undefined) throw new PolicyForbiddenError('请单独读取交付物');
-          const scopeId = text('scopeId') ?? '';
+          const scopeId = text('scopeId') ?? (principal.projectId ? 'project:'+principal.projectId : 'root');
           policyGate.assertCanReadChannel(principal, scopeId);
           const limit = Number.isSafeInteger(args.limit) ? Math.max(1,Math.min(200,Number(args.limit))) : 20;
           return {scopeId,messages:store.listChannelMessages(scopeId,limit,policyGate.channelStart(scopeId),actorKey)};
         }
-        if (Object.keys(args).some(k => k !== 'view' && k !== 'evidenceRef' &&
+        if (Object.keys(args).some(k => k !== 'view' && k !== 'commandId' && k !== 'evidenceRef' &&
             !(args.evidenceRef !== undefined && (k === 'offset' || k === 'limit'))) ||
             (view !== undefined && (args.evidenceRef !== undefined || typeof view !== 'string' || !['tasks','history','roster','results'].includes(view))))
           throw new PolicyForbiddenError('请选择 tasks、history、roster、results 或单传 evidenceRef');
@@ -118,16 +118,26 @@ export class RoleScopedMcpRouter {
           if (!task || task.status !== 'running' || task.assignee !== principal.agentId ||
               (task.projectEpoch ?? 1) !== store.getProject(task.projectId)?.epoch)
             throw new PolicyForbiddenError('只可查询当前任务的协作记录');
-          if (view === 'results') return {results:visibleResults(store,task)};
+          if (view === 'results') {
+            const builds=sharedBuilds(store,task);
+            return {results:visibleResults(store,task),...(builds.length && {builds})};
+          }
           const ref = text('evidenceRef');
           const result = ref && visibleResults(store,task,ref)[0];
-          if (!result) throw new PolicyForbiddenError('交付物已失效或未共享给当前任务，请用 view=results 核对可见引用');
-          if (args.offset === undefined && args.limit === undefined) return result;
+          if (!result) {
+            const refs=visibleResults(store,task).slice(-8).map(r=>r.evidenceRef);
+            throw new PolicyForbiddenError('该引用不可读或已失效。请用 view=results 查询。可用引用 '+JSON.stringify(refs));
+          }
+          if (args.offset === undefined && args.limit === undefined) {
+            org.noteReportRead(execution!.attemptId,ref!);
+            return result;
+          }
           const {offset=0,limit=6000} = args;
           if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 ||
               typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1)
             throw new PolicyForbiddenError('offset 必须是非负整数，limit 必须是正整数');
           const body = result.evidence ?? '';
+          org.noteReportRead(execution!.attemptId,ref!,{offset,limit,total:body.length});
           return {...result,offset,total:body.length,evidence:body.slice(offset,offset+limit)};
         }
         if (view === 'roster') {
@@ -160,8 +170,8 @@ export class RoleScopedMcpRouter {
             role: principal.role,
             projectId: principal.projectId,
           },
-          activeExecution,
-          tasks,
+          activeExecution, tasks,
+          ...(!activeConsultTaskId && execution && !view && {results:visibleResults(store,store.getTask(execution.taskId)!)}),
         };
       }
 
@@ -175,13 +185,23 @@ export class RoleScopedMcpRouter {
           const scopeId = text('scopeId') ?? (recipient?.projectId ? 'project:'+recipient.projectId :
             recipient?.role==='chief' ? 'root' : undefined);
           if (!scopeId || (toAgentId && !recipient?.active)) throw new PolicyForbiddenError('请指定有效的收件人或频道');
-          const {message,delivery} = org.sendChannelMessage({caller:principal, fromActor:actorKey,scopeId,toAgentId,body:messageText(args)});
+          const {result:{message,delivery}}=store.executeIdempotentCommand({actorKey,commandId,
+            commandType:'message',payload:{...args,turnId:execution?.turnId},
+            handler:()=>org.sendChannelMessage({caller:principal,fromActor:actorKey,scopeId,toAgentId,body:messageText(args)})});
           return delivery ? {message,delivery} : {message};
         }
         return collaborate(org,principal,commandId,args);
       }
 
       case 'agora_board': {
+        if (args.file!==undefined) {
+          const active=execution && store.getTask(execution.taskId);
+          if (!active || active.assignee!==principal.agentId || org.isReadOnlyTask(active) || action!=='write' ||
+              typeof args.file!=='string'||typeof args.versionRef!=='string'||activeConsultTaskId||!execution ||
+              Object.keys(args).some(k=>!['file','versionRef','action','commandId'].includes(k)))
+            throw new PolicyForbiddenError('执行中可单独传 file 和 versionRef 共享构建文件');
+          return shareBuild(store,active,args.file,args.versionRef,signal);
+        }
         const task = execution && (!args.scopeId || args.artifact !== undefined) ? store.getTask(execution.taskId) : null;
         if (task && (task.status!=='running' || task.assignee!==principal.agentId)) throw new PolicyForbiddenError('任务已结束');
         if (action !== 'read' && action !== 'write') throw new PolicyForbiddenError('未知的看板操作');

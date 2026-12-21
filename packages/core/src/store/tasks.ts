@@ -5,6 +5,11 @@ import type { StoredTask, StoredWave } from './records.js';
 import { randomUUID } from 'node:crypto';
 import { SqlStore, type Input, type Patch } from './sql-store.js';
 
+function briefTitle(text:string) {
+  const first=text.trim().split(/\r?\n/,1)[0] || text;
+  return [...first].length<=72 ? first : [...first].slice(0,71).join('')+'…';
+}
+
 export abstract class TasksStore extends SqlStore {
   createWave(params: { readonly waveId?: string; readonly goal: string }): StoredWave {
     const now = this.clock.now();
@@ -52,7 +57,9 @@ export abstract class TasksStore extends SqlStore {
     if (!repoWrite && params.targetDir) throw new Error('本地仓库只读任务不能指定写入目录');
     this.insert('tasks', {
       readOnly, repoWrite, helper: params.helper,
-      ...task, projectEpoch: this.one('projects', { projectId: params.projectId })?.epoch ?? 1, title: params.title, acceptanceCriteria: params.acceptanceCriteria, prePauseStatus: null, pausedAt: null,
+      ...task, projectEpoch: this.one('projects', { projectId: params.projectId })?.epoch ?? 1,
+      title: params.title===params.acceptanceCriteria ? briefTitle(params.title) : params.title,
+      acceptanceCriteria: params.acceptanceCriteria, prePauseStatus: null, pausedAt: null,
       revision: 1, targetDir: params.targetDir ?? null, createdAt: now, updatedAt: now,
     });
     this.appendEvent('task.created', { ...task, readOnly, ...(!repoWrite && {repoWrite}), ...(params.helper?.background && {background: true}) });
@@ -61,6 +68,17 @@ export abstract class TasksStore extends SqlStore {
 
   getTask(taskId: string): StoredTask | null {
     return this.one('tasks', { taskId });
+  }
+
+  replyToHelper(parent:StoredTask, child:StoredTask, answer:string) {
+    const t=this.getTask(child.taskId);
+    if (!t?.helper?.question || t.helper.parent!==parent.taskId || t.helper.parentRevision!==parent.revision ||
+        child.revision!==t.revision || child.helper?.question!==t.helper.question ||
+        t.waveId!==parent.waveId || !(t.status==='waiting_dependency'||(t.status==='paused' && t.prePauseStatus==='waiting_dependency'))) return false;
+    this.setSetting('nextStep:'+t.taskId,'委派人回复 '+answer);
+    this.updateTask(t.taskId,{helper:{...t.helper,question:undefined,consulting:undefined},
+      ...(t.status==='paused'?{prePauseStatus:'ready'}:{status:'ready'})});
+    return true;
   }
 
   restrictToScratch(taskId: string) {

@@ -20,8 +20,9 @@ export function narrowScope(roots: readonly string[], path: string) {
 
 export function writeRoot(store: WorkspaceStateStore, principal: AgentPrincipal, task: StoredTask) {
   if (task.repoWrite === false) return null;
+  if (principal.role==='chief') return task.targetDir;
   const base = principal.fileScope.writableRoots[0];
-  if (task.targetDir || !base || principal.role === 'chief' || store.getSetting('autoTree:' + task.taskId))
+  if (task.targetDir || !base || store.getSetting('autoTree:' + task.taskId))
     return task.targetDir ?? base ?? null;
   return checkoutRoot(store, task.projectId, base);
 }
@@ -41,7 +42,9 @@ function checkoutRoot(store: WorkspaceStateStore, projectId: string, base: strin
 export function delegatedScope(store: WorkspaceStateStore, actor: AgentPrincipal, parent: StoredTask,
   member: AgentPrincipal, scope: unknown) {
   if (store.getSetting('autoTree:' + parent.taskId)) deny('不能从隔离副本转派写入');
-  const limit = writeRoot(store, actor, parent);
+  const project=store.getProject(parent.projectId);
+  const limit = actor.role==='chief' && !parent.targetDir && parent.repoWrite!==false && !parent.readOnly && project &&
+    store.getSetting('chiefTask:'+parent.taskId) && canLeadProject(actor,project) ? project.rootDir : writeRoot(store, actor, parent);
   const roots = member.fileScope.writableRoots;
   if (!limit || !roots.length || !member.projectId) deny('需要双方已授权的写入范围');
   if (scope !== undefined) {

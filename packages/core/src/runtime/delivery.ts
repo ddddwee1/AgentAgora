@@ -43,13 +43,14 @@ export function collectDelivery(store: WorkspaceStateStore, task: StoredTask, ex
     candidate = store.createArtifact({ taskId: task.taskId, attemptId: exec.attemptId,
       versionRef, kind: versionRef === head ? 'git_commit' : 'report',
       evidence: tree ? parallel.evidence(task, {versionRef, evidence, checksPassed:null}) : evidence,
-      checksPassed: exec.checks?.size && head && paths?.size === 0 &&
+      checksPassed: exec.checks && [...exec.checks.values()].some(c=>!c.ok) ? false :
+        exec.checks?.size && head && paths?.size === 0 &&
         [...exec.checks.values()].every(c => c.ok && c.version === head) ? true : null });
   }
 
   if (tree && candidate.verdict === 'pending')
     return parallel.deliver(task, tree, candidate);
-  if (candidate.verdict !== 'pending' || candidate.checksPassed === false) return 'failed';
+  if (candidate.verdict !== 'pending' || (candidate.checksPassed === false && !exec.checks?.size)) return 'failed';
   store.markArtifactDelivered(candidate.artifactId);
   store.updateTask(task.taskId, { status: 'succeeded' });
   return 'delivered';

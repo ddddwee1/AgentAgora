@@ -221,8 +221,10 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
         failure = summary.startupError ?? summary.turnError ?? failed?.startupError ?? failed?.turnError;
         delivered = auto && !!summary.waveId &&
           summary.status === 'succeeded' && summary.exitCode === 0 &&
-          summary.reason === 'completed' && !!summary.deliveries?.some(d => d.status === 'succeeded');
-        completed = delivered && !failure && !!summary.deliveries?.every(d => d.status === 'succeeded' && !d.worktreeIssue);
+          summary.reason === 'completed' && !!summary.deliveries?.some(d => d.status === 'succeeded') &&
+          !summary.deliveries.some(d=>d.checksPassed===false || d.assessment?.includes('failed'));
+        completed = delivered && !failure && !!summary.deliveries?.every(d => d.status === 'succeeded' &&
+          !d.worktreeIssue && !d.assessment?.some(v=>v!=='passed'));
       },
       stdout: value => {
         const receipt = commandReceipt(args, value, target);

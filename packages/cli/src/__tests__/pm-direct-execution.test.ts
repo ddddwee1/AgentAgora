@@ -49,7 +49,7 @@ async function setup() {
   const handoff = (principal: AgentPrincipal, args: Record<string, unknown>) => call(principal, 'agora_handoff', args);
   function delegate(overrides: Record<string, unknown> = {}, caller = chief) {
     const res=call(caller,'agora_collaborate',{
-      action: 'delegate', commandId: 'give', waveId: 'w', projectId: 'p',
+      action: 'delegate', commandId: 'give', waveId: 'w', projectId: 'p', repoWrite:true,
       agent:pm.agentId,text:'Fix one typo',acceptanceCriteria:'Correct spelling',...overrides,
     }) as {replayed:boolean;taskIds:string[]};
     return {replayed:res.replayed,task:store.getTask(res.taskIds[0]!)!};
