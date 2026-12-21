@@ -245,7 +245,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         const goal = selected[index]!.text ?? text;
         const task = store.createTask({ waveId, projectId, title: goal, acceptanceCriteria: goal, targetDir,
           required: typeof args.required === 'boolean' ? args.required : write,
-          helper: { parent: taskId, parentRevision: parent.revision, action, itemId, itemRevision, background: args.wait === false },
+          helper: { parent: taskId, parentRevision: parent.revision, action, itemId, itemRevision,
+            background: args.wait === false, batchId: args.wait === false ? commandId : undefined },
           assignee: m.agentId, repoWrite, readOnly: !writable });
         if (!args.worktree && targetDir && (args.scopeDir || targetDir !== store.getProject(projectId)?.rootDir))
           store.setSetting('narrowScope:' + task.taskId, targetDir);

@@ -46,7 +46,7 @@ function collaboration(role:AgentRole, running:boolean, writable:boolean, repoWr
   const actions = running ? ['ask','review','delegate','message','wait','continue','blocked','adjust'] :
     role==='chief' ? ['ask','review','delegate','message'] : ['delegate','message'];
   return tool('agora_collaborate',
-    (running ? '默认等待。wait:false 后台，wait 指定 taskIds 优先收取。continue 续跑，blocked 向委派人求助，user:true 专问用户。adjust 传 taskIds 和 pause、scopeDir、repoWrite:false 或 agent 调整自己的任务。message 带 taskIds 直接回答求助。' :
+    (running ? '默认等待。全用 wait:false 时按每次派单分批回报，wait 可指定 taskIds 一起收取。continue 续跑，blocked 向委派人求助，user:true 专问用户。adjust 传 taskIds 和 pause、scopeDir、repoWrite:false 或 agent 调整自己的任务。message 带 taskIds 直接回答求助。' :
       role==='chief' ? 'ask 直接返回各自答复，review 由你汇总，delegate 派单或传 agent=chief 自己执行。' : 'delegate 派单。') +
     '用 text 和 agent 或 members 派单。默认共享仓库。实验用 repoWrite:false 临时目录。仅 worktree:true 申请独立副本并授权本地提交。回执只表示已派单，启动查 context。message 实时送达运行中的同伴，空闲时留言。',
     {action:choices(...actions),text:'string',agent:'string',scopeId:'string',

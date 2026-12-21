@@ -188,7 +188,7 @@ export class WaveDriver {
         let partial: string | undefined;
         if (task.status !== 'ready') {
           if (task.status !== 'waiting_dependency') return true;
-          if (!replyTo) {
+          if (!replyTo && !resumeIntentId) {
             if (!blocked.size) return true;
             const groups = new Set(store.listWaitGroups({taskId,status:'collecting'})
               .filter(g=>g.taskRevision===revision && g.originTurnEnded).map(g=>g.waitGroupId));
@@ -431,6 +431,9 @@ export class WaveDriver {
     if (mode === 'resume' || (ctx.freshSession && (next || ctx.answeredUserInputs.length))) {
       const results = acceptedDependencyResults(this.context.host.store, task, ctx.resumedGroups, ctx.freshSession);
       if (results.length) prompt += ' | acceptedResults=' + JSON.stringify(results);
+      if (ctx.resumedGroups?.size && this.context.host.store.listWaitGroups({ taskId:task.taskId, status:'collecting' })
+          .some(g=>g.taskRevision===task.revision && !ctx.resumedGroups!.has(g.waitGroupId)))
+        prompt += ' | 其他批次尚未收齐，结果会自动送达。可先推进已就绪的工作，不重复派单。';
       if (results.some(r => 'material' in r && r.material?.needsReview))
         prompt += ' | needsReview 表示意见针对旧稿或未确认读过当前稿。按各自看板核对，勿当作最新稿已通过。';
       if (results.length && this.context.host.store.getSetting('chiefTask:' + task.taskId)) {

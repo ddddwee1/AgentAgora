@@ -498,6 +498,91 @@ it('collects a PM and a worker from distinct roots without copying a private boa
   expect(a.org.store.listPrincipals().filter(p=>p.tenure==='ephemeral')).toEqual([]);
 });
 
+it('resumes each required background batch as a unit while a separate batch is still working',async()=>{
+  let reviews=0;
+  const reports:string[][]=[];
+  const a=fixture(async(id,call,prompt)=>{
+    if(id==='chief') {
+      const received=['one','two','three','four','reviewer'].filter(agent=>prompt.includes('done by main/'+agent));
+      reports.push(received);
+      if (reports.length===1) {
+        for(const pair of [['one','two'],['three','four']])
+          call('delegate',{members:pair.map(id=>({id})),text:'work',wait:false});
+      } else if (reports.length===2) {
+        expect(received).toEqual(['one','two']);
+        call('review',{agent:'reviewer',text:'check first pair',required:true});
+      } else if (reports.length===3) {
+        expect(received).toContain('reviewer');
+        reviews++;
+      }
+    } else if (id==='main/three' || id==='main/four') {
+      await vi.waitFor(()=>expect(reviews).toBe(1),{timeout:2000});
+      const owner=a.org.store.listTasks().find(t=>t.assignee==='chief')!;
+      expect(a.org.store.listArtifacts(owner.taskId)).toHaveLength(0);
+    }
+  },undefined,4);
+  const result=await a.run('review two teams independently');
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(reports).toHaveLength(4);
+  expect(reports[3]).toEqual(expect.arrayContaining(['three','four']));
+  expect(a.org.store.listDependencies().every(d=>d.stage==='adopted')).toBe(true);
+});
+
+it('delivers a background batch that finished during the owner turn even if a new review is pending',async()=>{
+  let sent=false, received=false;
+  const a=fixture(async(id,call,prompt)=>{
+    if (id==='main/two') await vi.waitFor(()=>expect(sent).toBe(true));
+    if (id==='main/reviewer') await vi.waitFor(()=>expect(received).toBe(true));
+    if (id!=='chief')return;
+    if (!prompt.includes('acceptedResults=')) {
+      for (const agent of ['one','two']) call('delegate',{agent,text:'work',wait:false});
+    } else if (prompt.includes('done by main/two')) {
+      received=true;
+    } else if (prompt.includes('done by main/one')) {
+      call('review',{agent:'reviewer',text:'check first',required:true});
+      sent=true;
+      await vi.waitFor(()=>expect(a.org.store.listTasks().find(t=>t.assignee==='main/two')?.status).toBe('succeeded'));
+    }
+  },undefined,3);
+  expect(await a.run('overlap follow-ups')).toMatchObject({status:'succeeded'});
+  expect(a.errors).toEqual([]);
+  expect(a.turns.filter(id=>id==='chief')).toHaveLength(4);
+});
+
+it('combines completed background batches into one owner turn',async()=>{
+  const a=fixture(async(id,call,prompt)=>{
+    if(id!=='chief')return;
+    if(!prompt.includes('acceptedResults=')){
+      for(const agent of ['one','two'])call('delegate',{agent,text:'work',wait:false});
+      await vi.waitFor(()=>expect(a.org.store.listTasks().filter(t=>t.status==='succeeded')).toHaveLength(2));
+    }else{
+      expect(prompt).toContain('done by main/one');
+      expect(prompt).toContain('done by main/two');
+    }
+  },undefined,2);
+  expect(await a.run('two ready teams')).toMatchObject({status:'succeeded'});
+  expect(a.errors).toEqual([]);
+  expect(a.turns.filter(id=>id==='chief')).toHaveLength(2);
+});
+
+it('respects an explicit wait across required background batches',async()=>{
+  const a=fixture((id,call,prompt)=>{
+    if(id!=='chief')return;
+    if(!prompt.includes('acceptedResults=')){
+      for(const agent of ['one','two'])call('delegate',{agent,text:'work',wait:false});
+      call('wait',{});
+    }else{
+      expect(prompt).toContain('done by main/one');
+      expect(prompt).toContain('done by main/two');
+    }
+  });
+  expect(await a.run('join all')).toMatchObject({status:'succeeded'});
+  expect(a.errors).toEqual([]);
+  expect(a.turns.filter(id=>id==='chief')).toHaveLength(2);
+  expect(a.org.store.listWaitGroups()).toHaveLength(1);
+});
+
 it('continues the main branch once while a separate member waits for the user',async()=>{
   let owner=0;
   const a=fixture((id,call,prompt)=>{

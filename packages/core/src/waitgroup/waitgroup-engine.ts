@@ -131,11 +131,11 @@ export function assertResumeTargetsValid(store: WorkspaceStateStore, params: Tar
 export class WaitGroupEngine {
   constructor(private readonly store:WorkspaceStateStore,private readonly clock:Clock) {}
 
-  join(parent:StoredTask, originTurnId:string, children:StoredTask[]) {
+  join(parent:StoredTask, originTurnId:string, children:StoredTask[], separate = false) {
     const {store} = this;
     return store.transaction(()=>{
       if (!children.length) invalid('EMPTY_JOIN','请指定要等待的成员');
-      const existing = store.listWaitGroups({taskId:parent.taskId,originTurnId,status:'collecting'})
+      const existing = separate ? undefined : store.listWaitGroups({taskId:parent.taskId,originTurnId,status:'collecting'})
         .find(g=>g.taskRevision===parent.revision);
       if (existing?.originTurnEnded) conflict('TURN_ENDED','本轮已结束');
       const seen = new Set(existing ? store.listDependencies({waitGroupId:existing.waitGroupId}).map(d=>d.targetTaskId) : []);
@@ -177,7 +177,19 @@ export class WaitGroupEngine {
         // An explicit subset is the current barrier. Remaining required work
         // is still joined before final delivery, not added to that subset.
         const subset=this.store.getSetting('waitSubset:'+turnId);
-        if (pending.length && !subset) this.join(parent, turnId, pending);
+        if (pending.length && !subset) {
+          // Keep each background call together. Other calls can advance before
+          // this one finishes. Explicit waits still select their own barrier.
+          const explicit = this.store.listWaitGroups({taskId:parent.taskId, originTurnId:turnId, status:'collecting'}).length > 0;
+          const batches = new Map<string | undefined, StoredTask[]>();
+          for (const child of pending) {
+            const id = explicit ? undefined : child.helper?.batchId;
+            const batch = batches.get(id);
+            if (batch) batch.push(child);
+            else batches.set(id, [child]);
+          }
+          for (const children of batches.values()) this.join(parent, turnId, children, !explicit);
+        }
         if (pending.length && subset) read=undefined; // unseen required work must still rejoin
         if (subset) this.store.setSetting('waitSubset:'+turnId,undefined);
       }
