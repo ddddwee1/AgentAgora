@@ -41,13 +41,13 @@ export function buildDirectory(store:WorkspaceStateStore,t:StoredTask) {
 export function sharedBuilds(store:WorkspaceStateStore,t:StoredTask) {
   return (store.getSetting<Build[]>(buildKey(t))??[]).filter(b=>{
     const source=store.getTask(b.taskId);
-    return source?.revision===b.revision && ['running','succeeded','waiting_dependency'].includes(source.status) && existsSync(b.path);
+    return source?.revision===b.revision && ['running','succeeded','waiting_dependency','pending','ready'].includes(source.status) && existsSync(b.path);
   });
 }
 
 export async function shareBuild(store:WorkspaceStateStore,t:StoredTask,file:string,versionRef:string,signal?:AbortSignal) {
   if (!versionRef.trim() || versionRef.length>160 || !file || isAbsolute(file) ||
-      file.split(sep).some(p=>!p||p.startsWith('.'))) deny('请给出当前工作目录下的构建文件和源码版本 versionRef');
+      file.split(sep).some((p,i)=>!p||(p.startsWith('.') && !(i===0 && p==='.local')))) deny('请给出当前工作目录下的构建文件和源码版本 versionRef');
   const project=store.getProject(t.projectId)!;
   const base=t.repoWrite===false ? openScratch(store,t.taskId,project.rootDir) :
     writeRoot(store,store.getPrincipal(t.assignee)!,t);

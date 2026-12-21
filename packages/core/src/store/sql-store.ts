@@ -141,6 +141,13 @@ export abstract class SqlStore {
       this.db.exec('ALTER TABLE tasks DROP COLUMN acceptor');
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='repo_write'").get())
       this.db.exec('ALTER TABLE tasks ADD COLUMN repo_write INTEGER NOT NULL DEFAULT 1');
+    // A checkout can have several live writers. Preserve every outstanding
+    // lease (including protected ones) when resuming a workspace in place.
+    if (this.db.prepare("SELECT 1 FROM pragma_table_info('directory_locks') WHERE name='write_generation' AND pk=0").get()) {
+      this.db.exec('BEGIN IMMEDIATE; ALTER TABLE directory_locks RENAME TO prior_locks; ' +
+        'CREATE TABLE directory_locks ('+schema.directory_locks.ddl+'); '+
+        'INSERT INTO directory_locks SELECT * FROM prior_locks; DROP TABLE prior_locks; COMMIT;');
+    }
     this.db.exec(indexes);
     this.daemonEpoch = this.bumpDaemonEpoch();
   }

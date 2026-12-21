@@ -42,14 +42,14 @@ export class GlobalDirectoryLockCoordinator {
     return `${lock.workspaceId}:${lock.intentId}:${lock.writeGeneration}`;
   }
 
-  inspect(targetDir: string): DirectoryLockRecord | null {
+  inspect(targetDir: string, compatible?: (lock:DirectoryLockRecord)=>boolean): DirectoryLockRecord | null {
     const dir = canonicalizeDir(targetDir);
     let match: DirectoryLockRecord | null = null;
     for (const [root, bucket] of this.holders) {
       if (!overlaps(dir, root)) continue;
       for (const lock of bucket.values()) {
         if (lock.status === 'reconciliation_protected') return lock;
-        match ??= lock;
+        if (!compatible?.(lock)) match ??= lock;
       }
     }
     return match;
@@ -66,9 +66,9 @@ export class GlobalDirectoryLockCoordinator {
     this.holders.set(dir, bucket);
   }
 
-  tryAcquire(lock: DirectoryLockRecord): void {
+  tryAcquire(lock: DirectoryLockRecord, compatible?: (held:DirectoryLockRecord)=>boolean): void {
     const canonical = canonicalizeDir(lock.targetDir);
-    assertAvailable(canonical, this.inspect(canonical));
+    assertAvailable(canonical, this.inspect(canonical,compatible));
     this.record(canonical, lock);
   }
 
@@ -224,7 +224,7 @@ export class DirectoryWriteLockManager {
       for (const intent of intents) {
         if (!intent.targetDir) continue;
         const normalized = resolve(intent.targetDir);
-        const existing = this.store.getDirectoryLock(normalized);
+        const existing = this.store.getDirectoryLock(normalized,intent.writeGeneration);
         const targetStatus: DirectoryLockRecord['status'] =
           intent.status === 'needs_reconciliation' ? 'reconciliation_protected' : 'held';
 
@@ -238,10 +238,10 @@ export class DirectoryWriteLockManager {
             acquiredAt: intent.createdAt,
             updatedAt: this.clock.now(),
           });
-          rebuilt.push(this.store.getDirectoryLock(normalized)!);
+          rebuilt.push(this.store.getDirectoryLock(normalized,intent.writeGeneration)!);
         } else if (existing.writeGeneration === intent.writeGeneration && existing.status !== targetStatus) {
           this.store.updateDirectoryLockStatus(normalized, existing.writeGeneration, targetStatus);
-          rebuilt.push(this.store.getDirectoryLock(normalized)!);
+          rebuilt.push(this.store.getDirectoryLock(normalized,intent.writeGeneration)!);
         } else {
           rebuilt.push(existing);
         }
@@ -289,10 +289,11 @@ export class DirectoryWriteLockManager {
   }
 
   /** Acquire local and daemon-wide ownership atomically. */
-  acquire(input: AcquireLockInput): DirectoryLockRecord {
+  acquire(input: AcquireLockInput, shared = false): DirectoryLockRecord {
     const normalized = resolve(input.targetDir);
     return this.store.transaction(() => {
-      if (!this.globalCoordinator) assertAvailable(normalized, this.inspect(normalized));
+      const requester=shared ? input.taskId : undefined;
+      if (!this.globalCoordinator) assertAvailable(normalized, this.inspect(normalized,requester));
       const writeGeneration = this.store.nextDirectoryWriteGeneration(normalized);
       const now = this.clock.now();
       const record: DirectoryLockRecord = {
@@ -305,24 +306,38 @@ export class DirectoryWriteLockManager {
         updatedAt: now,
       };
       if (this.globalCoordinator) {
-        this.globalCoordinator.tryAcquire(record);
+        this.globalCoordinator.tryAcquire(record,this.compatible(normalized,requester));
         this.store.onRollback(() => {
           this.globalCoordinator?.release(normalized, this.store.workspaceId, writeGeneration, input.intentId);
         });
       }
       this.store.insertDirectoryLock(record);
       this.store.appendEvent('directory_lock.acquired', fields(record, 'targetDir', 'writeGeneration', 'intentId', 'taskId'));
-      return this.store.getDirectoryLock(normalized)!;
+      return record;
     });
   }
 
-  /** Non-throwing availability check (local + Daemon-wide physical directory) used by scheduler before acquiring resources. */
-  inspect(targetDir: string): DirectoryLockRecord | null {
-    if (this.globalCoordinator) return this.globalCoordinator.inspect(targetDir);
+  // Only execution leases at the same physical root may be shared. Keep
+  // explicit subdirectory scopes, protected leases and Git operations exclusive.
+  private compatible(dir:string, requester?:string) {
+    if (!requester || !this.store.getSetting('root')) return;
+    const task=this.store.getTask(requester);
+    const scoped=(id:string)=>this.store.getSetting('narrowScope:'+id) || this.store.getSetting('autoTree:'+id);
+    if (!task || scoped(requester)) return;
+    const root=canonicalizeDir(dir);
+    return (lock:DirectoryLockRecord)=>lock.status==='held' && lock.workspaceId===this.store.workspaceId &&
+      lock.taskId!==requester && canonicalizeDir(lock.targetDir)===root &&
+      this.store.getTask(lock.taskId)?.waveId===task.waveId && !scoped(lock.taskId) &&
+      this.store.getAttempt(lock.attemptId)?.status==='running';
+  }
+
+  inspect(targetDir: string, requester?:string): DirectoryLockRecord | null {
+    const compatible=this.compatible(targetDir,requester);
+    if (this.globalCoordinator) return this.globalCoordinator.inspect(targetDir,compatible);
     const locks = this.store.listDirectoryLocks();
     if (!locks.length) return null;
     const dir = canonicalizeDir(targetDir);
-    const matches = locks.filter(lock => overlaps(dir, canonicalizeDir(lock.targetDir)));
+    const matches = locks.filter(lock => overlaps(dir, canonicalizeDir(lock.targetDir)) && !compatible?.(lock));
     return matches.find(lock => lock.status === 'reconciliation_protected') ?? matches[0] ?? null;
   }
 
@@ -346,7 +361,7 @@ export class DirectoryWriteLockManager {
     owner?: { readonly intentId?: string; readonly holderAgentId?: string },
   ): boolean {
     const normalized = resolve(targetDir);
-    const existing = this.store.getDirectoryLock(normalized);
+    const existing = this.store.getDirectoryLock(normalized,writeGeneration);
     if (
       owner &&
       existing &&

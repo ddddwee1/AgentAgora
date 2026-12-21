@@ -19,7 +19,7 @@ interface TreeRuntime extends Pick<MemberRuntime, 'config' | 'store'> {
   readonly waitGroupEngine: { onTargetTaskSucceeded(taskId: string): unknown };
   readonly policyGate: Pick<MemberRuntime['policyGate'], 'projectCoordinator'>;
   readonly worktreeManager: Pick<WorktreeManager,
-    'assertWorktreeBranch' | 'createWorktree' | 'mergeWorktree' | 'cleanupWorktree' | 'dirtyPaths' |
+    'assertWorktreeBranch' | 'commitAttempt' | 'createWorktree' | 'mergeWorktree' | 'cleanupWorktree' | 'dirtyPaths' |
     'findUnsettledOperation' | 'markOperationActive' | 'markOperationInactive'>;
   readonly lockManager: Pick<DirectoryWriteLockManager, 'inspect' | 'acquire' | 'release' | 'markReconciliationProtected'>;
   isReadOnlyTask(task: StoredTask): boolean;
@@ -127,31 +127,9 @@ export class ParallelWorktrees {
     }
   }
 
-  // Isolate competing writers as one unit. Explicit requests never fall back
-  // to writing in the original checkout. Other tasks keep their normal locks.
+  // A checkout is shared unless the assignment explicitly requests a copy.
   allocate(tasks: StoredTask[], requested: unknown, ownerTaskId?: string) {
-    if (requested === true) {
-      for (const task of tasks) this.isolate(task, ownerTaskId);
-      return;
-    }
-    if (requested !== undefined || tasks.length < 2 || this.org.config.runtime.concurrency.execution < 2) return;
-    const groups = new Map<string, StoredTask[]>();
-    for (const task of tasks) {
-      const root = this.store.getProject(task.projectId)?.rootDir;
-      if (!root || task.repoWrite === false || this.org.isReadOnlyTask(task) || (task.targetDir && task.targetDir !== root) ||
-          this.store.getSetting('narrowScope:' + task.taskId)) continue;
-      const group = groups.get(root) ?? [];
-      group.push(task);
-      groups.set(root, group);
-    }
-    for (const group of groups.values()) {
-      if (group.length < 2) continue;
-      try {
-        this.store.transaction(() => { for (const task of group) this.isolate(task, ownerTaskId); });
-      } catch (e) {
-        if (!(e instanceof AgoraCoreError && ['WORKTREE_DIRTY','LOCK_HELD'].includes(e.code))) throw e;
-      }
-    }
+    if (requested===true) for (const task of tasks) this.isolate(task,ownerTaskId);
   }
 
   isolate(task: StoredTask, ownerTaskId?: string) {
@@ -170,7 +148,7 @@ export class ParallelWorktrees {
     this.store.transaction(() => {
       const owner = this.org.policyGate.projectCoordinator(projectId);
       const { worktree } = this.org.worktreeManager.createWorktree(owner, 'isolate:' + taskId, {projectId, taskId, agentId});
-      this.save(taskId, {id:worktree.worktreeId, branch:branch(root)});
+      this.save(taskId, {id:worktree.worktreeId, branch:branch(root),requested:true});
     });
   }
 
@@ -526,11 +504,18 @@ export class ParallelWorktrees {
   // commits, then fast-forward each clean private branch to the combined version for its checks.
   async advance(wave: StoredWave, signal?: AbortSignal) {
     let waiting = false;
+    // Do not verify an intermediate HEAD while another writer in the same
+    // integration batch is still working. Unrelated work never gates prepare.
+    const writing = new Set(this.store.listTasks({waveId:wave.waveId,status:'running'}).flatMap(t=>{
+      const tree=this.state(t.taskId);
+      return tree ? [this.store.getWorktreeRecord(tree.id)?.repoRoot] : [];
+    }));
     for (const task of this.store.listTasks({waveId:wave.waveId,status:'pending'})) {
       const data = this.state(task.taskId);
       if (!data?.approved || !['active', 'draining'].includes(this.store.getProject(task.projectId)?.status ?? '')) continue;
       try {
         const wt = this.checkout(task, data);
+        if (writing.has(wt.repoRoot)) { waiting=true; continue; }
         const unsettledOp =
           this.org.worktreeManager.findUnsettledOperation({ worktreeId: data.id }) ??
           this.org.worktreeManager.findUnsettledOperation({ targetDir: wt.repoRoot });
@@ -561,6 +546,25 @@ export class ParallelWorktrees {
     for (const task of this.store.listTasks({ waveId: wave.waveId, status: 'ready' })) {
       const data = this.state(task.taskId);
       if (!data || this.store.getTask(task.taskId)?.status !== 'ready') continue;
+      // Before the first dispatch an unrequested, untouched auto-allocation can
+      // return to the checkout. Never migrate an active or modified copy.
+      if (!data.requested && !data.prepared && !data.verify && !data.approved && !data.issue &&
+          task.helper && !this.store.listAttempts(task.taskId).length) {
+        try {
+          const wt=this.checkout(task,data);
+          if (this.org.lockManager.inspect(wt.repoRoot)) {waiting=true;continue;}
+          if (wt.status!=='active' || head(wt.worktreePath)!==wt.baseCommitSha || head(wt.repoRoot)!==wt.baseCommitSha ||
+              branch(wt.repoRoot)!==data.branch || hasGitInProgressOperation(wt.worktreePath) ||
+              runGit(wt.worktreePath,['status','--porcelain','--ignored','--untracked-files=all']))
+            throw new Error('初始副本或目标版本已有变化，保留现场等待核对');
+          const pm=this.org.policyGate.projectCoordinator(task.projectId);
+          this.org.worktreeManager.cleanupWorktree(pm,'unallocated:'+data.id,{worktreeId:data.id});
+          continue;
+        } catch (e) {
+          this.block(task,data,e);
+          continue;
+        }
+      }
       if (data.verify) {
         const root = this.store.getWorktreeRecord(data.id)?.repoRoot;
         if (!root || this.store.getProject(task.projectId)?.status !== 'active') continue;
@@ -673,11 +677,33 @@ export class ParallelWorktrees {
     });
   }
 
+  // Only an explicit copy authorizes saving the final diff. Never use
+  // 'git add -A' or touch the original index. An unsafe copy stays intact.
+  saveChanges(task:StoredTask,attemptId:string,initial:Set<string>|null|undefined,paths:Set<string>) {
+    const data=this.state(task.taskId);
+    if (!data?.requested || data.verify || !data.prepared || !initial) return false;
+    try {
+      const wt=this.checkout(task,data);
+      this.org.worktreeManager.assertWorktreeBranch(wt);
+      if (hasGitInProgressOperation(wt.worktreePath)) throw new Error('工作副本有未完成的 Git 操作');
+      this.org.worktreeManager.commitAttempt(task.assignee,attemptId,wt.worktreePath,initial,
+        [...paths],'agora: save isolated task '+task.taskId);
+      return true;
+    } catch {
+      const issue='独立副本的改动无法安全提交，已保留现场，请核对初始改动、暂存区和分支。';
+      this.save(task.taskId,{...data,issue});
+      this.store.updateTask(task.taskId,{status:'paused',prePauseStatus:'ready',pausedAt:Date.now()});
+      this.store.appendEvent('worktree.blocked',{taskId:task.taskId,agentId:task.assignee,worktreeId:data.id,issue});
+      return false;
+    }
+  }
+
   instructions(task: StoredTask) {
     const data = this.state(task.taskId);
-    if (!data) return '';
-    if (!data.verify) return ' | 只在独立副本内修改并测试，用 agora_commit 提交明确的文件。调度器负责合并。' +
-      '最终回复说明改动和验证即可。';
+    if (!data) return task.repoWrite!==false && !this.org.isReadOnlyTask(task) ?
+      ' | 默认共享目录。按文件分工，改同一文件前先与同伴协调。未经授权不要提交。' : '';
+    if (!data.requested && !data.verify) return ' | 此副本已在使用，请保留已有修改并按原授权交付。';
+    if (!data.verify) return ' | 独立副本。交付时框架仅在此副本保存本任务的本地提交并按序集成。忽略文件需用 agora_board 的 file 显式共享。';
     return ' | [VERIFY_MERGE] 本轮只验证合并版本 ' + data.verify +
       '，不得修改或提交源码。重新执行集成检查 ' + (checks(task.targetDir!).join('、') || '（按项目实际构建与测试入口）') +
       '。用 git_commit 提交验收证据，versionRef 必须为该版本号，checksPassed 按实际结果填写，evidence 列出命令和结果。失败时写清需要修复的问题。';

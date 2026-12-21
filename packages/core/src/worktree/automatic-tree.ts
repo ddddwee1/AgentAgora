@@ -2,6 +2,7 @@
 export interface AutomaticTree {
   id: string;
   branch: string;
+  requested?: boolean;
   prepared?: string;
   approved?: string;
   verify?: string;

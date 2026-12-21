@@ -85,7 +85,7 @@ export const schema = {
   directory_write_generations: table('target_dir', {
     workspace_id: text, target_dir: text, last_generation: zero,
   }),
-  directory_locks: table('target_dir', {
+  directory_locks: table('target_dir, write_generation', {
     workspace_id: text, target_dir: text, write_generation: integer, intent_id: text, attempt_id: text,
     task_id: text, holder_agent_id: text, status: text, acquired_at: integer, updated_at: integer,
   }),

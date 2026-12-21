@@ -147,9 +147,10 @@ export class RoleScopedMcpRouter {
             ({agentId,role,projectId,busy:org.isAgentBusy(agentId)}))};
         }
         const chief = principal.role === 'chief';
-        const mapTask = ({ taskId, waveId, projectId, status, revision, title, assignee }: ReturnType<typeof store.listTasks>[number]) => ({
-          taskId, waveId, projectId, ...(chief ? {} : { title, assignee }), status, revision,
-        });
+        const mapTask = (task:ReturnType<typeof store.listTasks>[number]) => {
+          const {taskId,waveId,projectId,status,revision,title,assignee}=task;
+          return {taskId,waveId,projectId,assignee,...(chief?{}:{title}),status,revision,...org.taskPhase(task)};
+        };
         let tasks;
         if (activeConsultTaskId) {
           // Consult reviewers MUST only see their currently executing review task — never sibling project task metadata.
@@ -207,7 +208,7 @@ export class RoleScopedMcpRouter {
         if (action !== 'read' && action !== 'write') throw new PolicyForbiddenError('未知的看板操作');
         if (args.artifact !== undefined) {
           if (action === 'write' && !org.canSaveDocument(principal.agentId,task))
-            throw new PolicyForbiddenError('仅允许 Chief 在非只读请求中保存共享文档');
+            throw new PolicyForbiddenError('当前只读或非执行会话不能保存报告，可在最终答复中交付');
           return projectDocument(store,principal,task,args,signal);
         }
         if (args.projectId !== undefined) throw new PolicyForbiddenError('projectId 仅用于共享文档');

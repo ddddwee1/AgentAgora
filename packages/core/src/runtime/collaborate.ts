@@ -69,7 +69,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       (args.projectId && args.projectId!==projectId)) invalid('INVALID_SCOPE','任务内请用完整成员名指定同伴');
   if (args.readOnly !== undefined && typeof args.readOnly!=='boolean') invalid('INVALID_SCOPE','readOnly 应为布尔值');
   const actorKey = formatAgentActorKey(actor.agentId);
-  const pending = { waiting:true, next:'结果会自动送达，本轮简短确认即可。' };
+  const pending = { waiting:true, next:'已派单，结果会自动送达。执行情况查 agora_context。' };
   function wait(tasks: StoredTask[]) {
     org.waitGroupEngine.join(parent!, active!.turnId, tasks);
     return pending;
@@ -239,8 +239,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         const projectId = m.projectId!;
         if (ancestry.has(m.agentId)) deny('请直接给上游成员留言，避免循环委派');
         const writable = write && !readOnly;
-        const repoWrite = usesRepository(args,selected[index]!.repoWrite,parent.repoWrite!==false,
-          !writable || !!store.getSetting('narrowScope:'+taskId));
+        const repoWrite = usesRepository(args,selected[index]!.repoWrite,parent.repoWrite!==false);
         const targetDir = writable && repoWrite ? delegatedScope(store, actor, parent, m, args.scopeDir) : null;
         if (args.worktree && targetDir) deny('受限范围不可转派为整个仓库的独立副本');
         const goal = selected[index]!.text ?? text;
@@ -254,8 +253,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       });
       org.parallel.allocate(tasks,args.worktree,taskId);
       const receipt = args.wait === false ? {waiting:false,
-        ...(tasks.some(t=>t.required) && {next:'本轮可继续工作。结束后自动等待必要结果并唤醒你，无需轮询。'})} : wait(tasks);
-      return { ...receipt, taskIds:tasks.map(t=>t.taskId), ...(bindings.length && {members:bindings}) };
+        next:'已派单，开始执行后才算启动。本轮可继续，必要结果自动送达。'} : wait(tasks);
+      return { ...receipt, phase:'assigned', taskIds:tasks.map(t=>t.taskId), ...(bindings.length && {members:bindings}) };
     } });
   return { replayed, ...result };
 }

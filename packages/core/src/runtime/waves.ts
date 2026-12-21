@@ -150,7 +150,7 @@ export class WaveDriver {
 
       let dispatchedThisTick = 0;
       let hadTempResourceContention = false;
-      if (store.getSetting('root') && !inFlight.size && !this.context.host.hasLiveExecutionsForWave(waveId)) {
+      if (store.getSetting('root')) {
         hadTempResourceContention = await this.context.host.parallel.advance(wave, options.signal);
         if (this.context.draining() || options.signal?.aborted || store.getWave(waveId)?.cancelledByUser) break;
       }
@@ -348,7 +348,7 @@ export class WaveDriver {
         (dir ? host.worktreeManager.findUnsettledOperation({ targetDir: dir }) : null);
       if (unsettledOp) return unavailable(false, '等待工作副本操作结束或核对');
     }
-    const lock = dir && lockManager.inspect(dir);
+    const lock = dir && lockManager.inspect(dir,task?.taskId);
     if (lock) {
       const owner = lock.workspaceId === host.workspaceId ? lock.holderAgentId : '其他工作区';
       return lock.status === 'held' ? unavailable(true, '等待 ' + owner + ' 释放目录写锁')

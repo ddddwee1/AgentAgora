@@ -1,13 +1,14 @@
 import type { MemberModel, Task, TaskStatus } from '@agora/protocol';
 
 export const taskLabels: Record<TaskStatus, string> = {
-  pending: '排队中', ready: '待执行', running: '执行中', waiting_dependency: '等待协作',
+  pending: '排队中', ready: '已派单', running: '执行中', waiting_dependency: '等待协作',
   awaiting_human: '等答复', awaiting_review: '待补交付', paused: '已暂停', needs_reconciliation: '待核对',
   succeeded: '已交付', failed: '失败', timed_out: '已超时',
   cancelled: '已取消',
 };
 
-export function taskLabel(t: Pick<Task,'status' | 'progress' | 'checksPassed' | 'deliveryState' | 'assessment'>) {
+export function taskLabel(t: Pick<Task,'status' | 'progress' | 'checksPassed' | 'deliveryState' | 'assessment' | 'activity'>) {
+  if (t.status==='running' && !t.activity) return '启动中';
   if (t.status==='succeeded' && t.assessment?.some(s=>s!=='passed')) return '交付有例外';
   if (t.status === 'ready' && t.progress?.turns) return '待继续';
   if (t.status === 'succeeded' && t.checksPassed && (t.deliveryState === 'delivered' || t.deliveryState === 'accepted'))

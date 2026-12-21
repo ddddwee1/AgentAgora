@@ -1451,7 +1451,7 @@ it('separates check evidence, reviewer replies and delivery across task revision
   expect(commandReceipt(['task','report'],last.out)).toContain('已交付 · 检查通过 · 未独立审核');
 });
 
-it('rejoins a required background writer after releasing the same checkout and never delivers the waiting text', async () => {
+it('rejoins a required shared background writer without a global barrier and never delivers waiting text', async () => {
   const a = await setup(true);
   const order: string[] = [];
   const errors: unknown[] = [];
@@ -1467,8 +1467,7 @@ it('rejoins a required background writer after releasing the same checkout and n
         finalText='等待回报，随后推进第二批';
       } else if (id==='main/partner') {
         const parent=a.org.store.listTasks()[0]!;
-        expect(parent.status).toBe('waiting_dependency');
-        expect(taskLabel(parent)).toBe('等待协作');
+        expect(['running','waiting_dependency']).toContain(parent.status);
         expect(a.org.store.listArtifacts(parent.taskId)).toHaveLength(0);
         finalText='NEEDS_FIX';
       } else {
@@ -1561,7 +1560,9 @@ it('resumes a closed root only on request when a required reply arrived later an
 });
 
 it('shows queued work separately from continued work and verification',()=>{
-  expect(taskLabel({status:'ready'})).toBe('待执行');
+  expect(taskLabel({status:'ready'})).toBe('已派单');
+  expect(taskLabel({status:'running'})).toBe('启动中');
+  expect(taskLabel({status:'running',activity:{phase:'执行中',since:1,at:1}})).toBe('执行中');
   expect(taskLabel({status:'ready',progress:{turns:1,elapsedMs:50,engines:{}}})).toBe('待继续');
   expect(taskLabel({status:'succeeded',deliveryState:'delivered'})).toBe('已交付');
   expect(taskLabel({status:'succeeded',deliveryState:'delivered',checksPassed:true})).toBe('已验证');
@@ -1710,14 +1711,15 @@ it('runs three separately dispatched hardware tasks together with distinct scrat
   for (const dir of running) expect(existsSync(dir)).toBe(false);
 });
 
-it('keeps ordinary writes exclusive, exposes the actual holder, and allows a scratch peer in the same batch',async()=>{
+it('keeps explicit directory scopes exclusive and allows a scratch peer in the same batch',async()=>{
   const a=await setup();
   let release!:()=>void;
   const gate=new Promise<void>(ok=>{release=ok;});
   const {store}=a.org;
   const {waveId}=store.createWave({goal:'mixed'});
-  a.handoff('chief',{action:'delegate',waveId,projectId:'p',worktree:false,text:'run',
-    members:[{id:'pm'},{id:'named'},{id:'probe',repoWrite:false}]});
+  a.handoff('chief',{action:'delegate',waveId,projectId:'p',scopeDir:'.',text:'run',
+    members:[{id:'pm'},{id:'named'}]});
+  a.handoff('chief',{action:'delegate',waveId,projectId:'p',agent:'probe',repoWrite:false,text:'test'});
   a.turns.mockImplementation(async c=>{
     await gate;
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done'});
@@ -1733,10 +1735,7 @@ it('keeps ordinary writes exclusive, exposes the actual holder, and allows a scr
     expect(queued).toHaveLength(1);
     expect(queued[0]!.queueReason).toBe('等待 '+locks[0]!.holderAgentId+' 释放目录写锁');
     expect((await a.cli('task','scratch',locks[0]!.taskId)).code).not.toBe(0);
-    expect((await a.cli('task','scratch',queued[0]!.taskId)).code).toBe(0);
-    await vi.waitFor(()=>expect(a.turns).toHaveBeenCalledTimes(3));
-    expect(store.listDirectoryLocks().map(l=>l.holderAgentId)).toEqual([locks[0]!.holderAgentId]);
-    expect(a.org.buildWorkspaceSnapshot('refresh').tasks.find(t=>t.taskId===queued[0]!.taskId)?.queueReason).toBeUndefined();
+    expect((await a.cli('task','scratch',queued[0]!.taskId)).code).not.toBe(0);
   }finally{release();}
   expect((await result).code).toBe(0);
   expect(store.listDirectoryLocks()).toHaveLength(0);
@@ -1952,4 +1951,48 @@ it('can deliver an explicit failure report without passing a failed registered c
   expect(r.data.deliveries[0]).toMatchObject({status:'succeeded',assessment:['failed'],checksPassed:false});
   expect(commandReceipt(['auto'],r.out,'chief')).toContain('检查失败');
   expect(a.turns).toHaveBeenCalledTimes(1);
+});
+
+it('runs two experiments and two writers together and lets each save a separate report',async()=>{
+  const a=await setup(true);
+  const auth=new AgentTokenAuthority('mixed-wave-local-fixture');
+  const router=new RoleScopedMcpRouter(a.org,auth);
+  const seen=new Set<string>(),errors:unknown[]=[];
+  let dispatched=false;
+  const root=realpathSync(dirname(a.configFile));
+  a.turns.mockImplementation(async c=>{
+    const id=c.hostSessionId.split(':')[1]!;
+    try {
+      if (id==='chief'&&!dispatched) {
+        dispatched=true;
+        for(const [ids,scratch] of [[['probe1','probe2'],true],[['edit1','edit2'],false]] as const){
+          const result=a.collaborate(id,{action:'delegate',members:ids.map(id=>({id})),text:'task',wait:false,
+            ...(scratch?{repoWrite:false}:{})});
+          expect(result).toMatchObject({phase:'assigned'});
+        }
+      } else if (id!=='chief') {
+        const token=auth.issue(a.org.store.getPrincipal(id)!);
+        const name=id.split('/')[1]!;
+        const cwd=a.open.mock.calls.find(([o])=>o.principal.agentId===id)![0].cwd;
+        if(name.startsWith('edit')){
+          expect(cwd).toBe(root);
+          writeFileSync(join(cwd,name),name);
+        }else expect(cwd).not.toBe(root);
+        seen.add(id);
+        await vi.waitFor(()=>expect(seen.size).toBe(4),{timeout:3000});
+        const result=await router.callTool(token,'agora_board',{action:'write',artifact:name+'.md',text:'my report'});
+        expect(result).toMatchObject({path:'.agora/artifacts/'+name+'.md'});
+        await vi.waitFor(()=>expect(router.callTool(token,'agora_context',{view:'tasks'})).toMatchObject({
+          tasks:expect.arrayContaining([expect.objectContaining({assignee:id,phase:'running'})])}));
+      }
+    }catch(e){errors.push(e);throw e;}
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done'});
+  });
+  const result=await a.cli('auto','two teams','--chief');
+  expect(errors).toEqual([]);
+  expect(result.code).toBe(0);
+  expect(a.org.store.listWorktreeRecords()).toHaveLength(0);
+  expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
+  for (const name of ['probe1','probe2','edit1','edit2'])
+    expect(readFileSync(join(root,'.agora/artifacts',name+'.md'),'utf8')).toBe('my report');
 });

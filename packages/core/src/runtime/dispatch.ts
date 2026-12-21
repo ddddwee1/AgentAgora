@@ -42,7 +42,7 @@ interface DispatchHost {
   readonly scheduler: TurnScheduler;
   readonly approvalHub: ApprovalHub;
   readonly models: Pick<MemberModels, 'requireReady' | 'block'>;
-  readonly parallel: Pick<ParallelWorktrees, 'assertBound' | 'state' | 'deliver' | 'evidence' | 'ownership'>;
+  readonly parallel: Pick<ParallelWorktrees, 'assertBound' | 'state' | 'deliver' | 'evidence' | 'ownership' | 'saveChanges'>;
   readonly worktreeManager: Pick<WorktreeManager, 'findUnsettledOperation'>;
   readonly reconciliationManager: Pick<ReconciliationManager, 'markNeedsReconciliation'>;
   readonly waitGroupEngine: Pick<WaitGroupEngine, 'markOriginTurnEnded' | 'onHumanBlockResolved' | 'onTargetTaskSucceeded'>;
@@ -154,13 +154,13 @@ export class TurnDispatcher {
   // Claim the session and pool before waiting for resident capacity. No attempt
   // or turn accounting is consumed while a previous resident is still shutting down.
   private async reserve(hostSessionId: string, task?: {
-    targetDir: string | null; waveId: string;
+    targetDir: string | null; waveId: string; taskId: string;
   }) {
     const { sessions } = this.hooks;
     const { scheduler, lockManager } = this.host;
     if (sessions.isHostSessionTaintedByReconciliation(hostSessionId))
       conflict('HOST_SESSION_RECONCILING', `Host session "${hostSessionId}" is quarantined pending reconciliation stop confirmation`);
-    const lock = task?.targetDir && lockManager.inspect(task.targetDir);
+    const lock = task?.targetDir && lockManager.inspect(task.targetDir,task.taskId);
     if (lock) {
       const code = lock.status === 'reconciliation_protected' ? 'RECONCILIATION_PROTECTED' : 'LOCK_HELD';
       throw new DirectoryLockError(code, lock.targetDir,
@@ -281,7 +281,7 @@ export class TurnDispatcher {
     }
 
     const { leaseId, ownerToken, pool, abandon, unpin } = await this.reserve(hostSessionId, {
-      targetDir, waveId: wave.waveId,
+      targetDir, waveId: wave.waveId, taskId,
     });
     let releaseResidentReservation: (() => void) | null = unpin;
 
@@ -424,7 +424,7 @@ export class TurnDispatcher {
         const ids = { intentId: `ei-${randomUUID().slice(0, 8)}`, taskId, attemptId: att.attemptId };
         const writeGen = targetDir ? this.host.lockManager.acquire({
           ...ids, targetDir, holderAgentId: principal.agentId,
-        }).writeGeneration : 0;
+        },true).writeGeneration : 0;
         const intent = store.createExecutionIntent({ ...ids, targetDir, writeGeneration: writeGen, hostSessionId });
         const prevStatus = freshTask.status;
         setExecutionIntentMetadata(store, intent.intentId, {
@@ -524,6 +524,11 @@ export class TurnDispatcher {
         taskId,
         waveId: wave.waveId,
       };
+      // A checkout-wide Git diff cannot establish which of two live
+      // contributors authored a file. Do not attribute it to either one.
+      if (targetDir) for (const other of sessions.activeTaskExecutions.values()) {
+        if (targetDir===other.targetDir) activeExec.sharedCheckout=other.sharedCheckout=true;
+      }
       sessions.activeTaskExecutions.set(attemptId, activeExec);
       if (targetDir && store.getSetting('root')) {
         const initial = await observeCheckout(targetDir, activeExec.abortController.signal);
@@ -680,15 +685,26 @@ export class TurnDispatcher {
         ? activeExec.next ?? (question && !answer ? {action:'blocked',text:question.helper!.question!} : undefined)
         : undefined;
       const unconfirmed = needsConfirmation && !confirmed;
-      const observation = targetDir && answer && !question && !next && !unconfirmed && !outcomeUnknown &&
+      let observation = targetDir && answer && !question && !next && !unconfirmed && !outcomeUnknown &&
         !store.listArtifacts(taskId).some(a => a.attemptId === attemptId) &&
         !store.listWaitGroups({taskId, status:'collecting'}).length
         ? await observeDelivery(targetDir, activeExec) : null;
+      if (observation?.paths.size && targetDir && this.host.parallel.state(taskId)?.requested && confirmed &&
+          !assessment?.includes('failed') && !activeExec.abortController.signal.aborted &&
+          ![...activeExec.checks?.values() ?? []].some(check=>!check.ok)) {
+        const current=store.getTask(taskId)!;
+        if (current.status==='running' && current.revision===attempt.taskRevision &&
+            !store.getWave(wave.waveId)?.cancelledByUser && !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking) &&
+            !store.listTasks({waveId:wave.waveId}).some(t=>t.helper?.parent===taskId && t.required && t.status!=='succeeded') &&
+            this.host.parallel.saveChanges(current,attemptId,activeExec.initialChanges,observation.paths))
+          observation=await observeDelivery(targetDir,activeExec);
+      }
+      if (activeExec.sharedCheckout) observation=null;
       // Keep the write lease through observation. Recheck ownership before committing.
 
       store.transaction(() => {
-        if (observation && targetDir) {
-          const lock = this.host.lockManager.inspect(targetDir);
+        if (targetDir && finalEv.type==='turn.completed' && !outcomeUnknown) {
+          const lock = store.getDirectoryLock(targetDir,lockWriteGen);
           if (lock?.attemptId !== attemptId || lock.writeGeneration !== lockWriteGen || lock.status !== 'held' ||
               store.getTask(taskId)?.revision !== attempt.taskRevision)
             conflict('STALE_DELIVERY', 'Task or directory lease changed during delivery');

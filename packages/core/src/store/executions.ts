@@ -154,8 +154,8 @@ export abstract class ExecutionsStore extends SqlStore {
     return res;
   }
 
-  getDirectoryLock(targetDir: string): DirectoryLockRecord | null {
-    return this.one('directory_locks', { targetDir });
+  getDirectoryLock(targetDir: string, writeGeneration?: number): DirectoryLockRecord | null {
+    return this.one('directory_locks', writeGeneration===undefined ? {targetDir} : {targetDir,writeGeneration});
   }
 
   listDirectoryLocks(): DirectoryLockRecord[] {

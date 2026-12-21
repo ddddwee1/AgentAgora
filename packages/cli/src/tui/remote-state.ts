@@ -51,7 +51,7 @@ export class RemoteBatch {
       for (const t of tasks) (finished.has(t.status) ? done : active).push(t);
       // Active tasks always take precedence on the first page.
       result = JSON.stringify(done.concat(active).slice(-visible).map(t =>
-        t.deliveryState || (t.status === 'ready' && t.progress?.turns) ?
+        t.deliveryState || t.status==='running' || (t.status === 'ready' && t.progress?.turns) ?
           {...t, statusLabel:taskLabel(t), deliveryLabel:deliveryLabel(t) || undefined} : t));
       pages.set(visible, result);
     }

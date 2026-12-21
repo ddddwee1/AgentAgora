@@ -39,6 +39,7 @@ export function classifyTuiEventRefresh(eventType: string): 'snapshot' | 'status
     eventType.startsWith('org.') ||
     eventType.startsWith('model.') ||
     eventType === 'task.checked' ||
+    eventType === 'turn.started' ||
     eventType === 'task.created' ||
     eventType === 'task.updated' ||
     eventType === 'turn.terminal'

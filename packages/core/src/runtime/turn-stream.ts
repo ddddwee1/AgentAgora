@@ -137,6 +137,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       };
       for (const sub of subscribers) sub.onTransientDelta?.(task ? delta : { ...delta });
     } else if (ev.type === 'turn.started') {
+      progress('执行中',ev.timestamp);
       store.upsertTurnRecord({ ...record, nativeTurnOrRpcId: ev.nativeTurnOrRpcId ?? null, terminalStatus: 'running', endedAt: null });
       store.appendEvent('turn.started', { ...execution, role, scheduler: scheduler.getStatusSnapshot(store) });
     } else if (ev.type === 'approval.requested') {

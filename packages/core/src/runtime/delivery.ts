@@ -36,7 +36,7 @@ export function collectDelivery(store: WorkspaceStateStore, task: StoredTask, ex
     if (paths) store.setSetting('files:' + task.taskId, details.length);
     const checks = exec.checks && [...exec.checks].map(([name, { ok }]) => name + (ok ? ' ✓' : ' ✗')).join(' · ');
     const ownership = !tree && parallel.ownership(task,details);
-    const note = (ownership ? '\n' + ownership.slice(0,1000) : '') + (checks ? '\n检查记录 ' + checks : '') + (details.length ? '\n文件变更（本轮可识别） ' + details.slice(0, 20).join('、').slice(0, 1000) : '');
+    const note = (exec.sharedCheckout ? '\n多人共用目录，变更归属以各自报告为准。' : '') + (ownership ? '\n' + ownership.slice(0,1000) : '') + (checks ? '\n检查记录 ' + checks : '') + (details.length ? '\n文件变更（本轮可识别） ' + details.slice(0, 20).join('、').slice(0, 1000) : '');
     const evidence = text.length + note.length > 8000 ? text.slice(0, 7970 - note.length) + clippedReply + note : text + note;
     const versionRef = (tree || committed) && paths?.size === 0 ? head! :
       'reply-' + createHash('sha256').update(text).update(JSON.stringify([head,details])).digest('hex').slice(0, 20);

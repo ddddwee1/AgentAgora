@@ -36,7 +36,7 @@ function board(frozen:boolean, chief:boolean, saveDocument?:boolean, share=false
   if (frozen) return tool('agora_board','查看看板。',{action:choices('read'),scopeId:'string',itemId:'string'});
   return tool('agora_board','写看板传 itemId、revision（新建 0）和 text、patch 或 content。' +
     'artifact 填文件名.md，* 列目录。' +
-    (share?'write 单传 file（构建文件相对路径）和 versionRef（源码版本）共享到目标结束。':'') +
+    (share?'write 传 file（相对路径，可在 .local/ 下）和 versionRef 共享到目标结束。':'') +
     (saveDocument ? 'write 加 text 或 itemId 和 revision 存文档。多仓传 projectId。' : ''),
     {action:choices('read','write'),...(share?{file:'string',versionRef:'string'}:{}),itemId:'string',artifact:'string',...(chief ? {projectId:'string'} : {}),
       revision:'integer',text:'string',patch:'object',content:'object',scopeId:'string'},['action']);
@@ -48,7 +48,7 @@ function collaboration(role:AgentRole, running:boolean, writable:boolean, repoWr
   return tool('agora_collaborate',
     (running ? '默认等待。wait:false 后台，wait 指定 taskIds 优先收取。continue 续跑，blocked 向委派人求助，user:true 专问用户。adjust 传 taskIds 和 pause、scopeDir、repoWrite:false 或 agent 调整自己的任务。message 带 taskIds 直接回答求助。' :
       role==='chief' ? 'ask 直接返回各自答复，review 由你汇总，delegate 派单或传 agent=chief 自己执行。' : 'delegate 派单。') +
-    '用 text 和 agent 或 members 派单。实验默认用临时目录，改仓传 repoWrite:true 或 scopeDir，Chief 只汇总时省略。message 实时送达运行中的同伴，空闲时留言。',
+    '用 text 和 agent 或 members 派单。默认共享仓库。实验用 repoWrite:false 临时目录。仅 worktree:true 申请独立副本并授权本地提交。回执只表示已派单，启动查 context。message 实时送达运行中的同伴，空闲时留言。',
     {action:choices(...actions),text:'string',agent:'string',scopeId:'string',
       members,required:'boolean',...(running||role==='chief'?{itemId:'string'}:{}),
       ...(running ? {revision:'integer',wait:'boolean',taskIds:strings,pause:'boolean',user:'boolean'} : role==='chief'?{projectId:'string',team:members}:{}),

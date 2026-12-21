@@ -257,6 +257,14 @@ export class AgoraOrchestrator {
     this.sessions.defaultMcpServersFactory = factory;
   }
 
+  taskPhase(task:StoredTask) {
+    if (task.status==='running') return {phase:this.store.activity.has(task.taskId)?'running':'starting'};
+    if (task.status!=='ready') return {};
+    const tree=this.parallel.state(task.taskId);
+    return {phase:tree && (!tree.prepared || tree.verify && tree.verify!==tree.prepared)?'preparing':'queued',
+      queueReason:this.waveDriver().queueReason(task)};
+  }
+
   buildWorkspaceSnapshot(view?: 'tui' | 'refresh'): WorkspaceSnapshot {
     const residentAgentIds = this.scheduler
       .listResidentSessions()
@@ -534,14 +542,15 @@ export class AgoraOrchestrator {
     return !!this.conversation && !this.conversation.readOnly;
   }
 
-  // A review summary has no source write lease. Like a discussion, it can still
-  // save a shared document unless the user explicitly chose read-only.
+  // A report is a create-only document, never a source checkout write.
   canSaveDocument(agentId: string, task?: StoredTask | null) {
-    if (this.store.getPrincipal(agentId)?.role !== 'chief' ||
-        (this.agentBindings.get(agentId)?.permissionMode ?? this.config.runtime.defaultPermissionMode) !== 'yolo') return false;
-    if (!task) return this.userConversationActive && this.conversation?.agentId === agentId;
-    return task.repoWrite !== false && task.assignee === agentId &&
-      !!this.store.getSetting('chiefTask:' + task.taskId) && !this.store.getSetting('readOnly.wave:' + task.waveId);
+    const principal=this.store.getPrincipal(agentId);
+    if (!principal?.active || (this.agentBindings.get(agentId)?.permissionMode ??
+        this.config.runtime.defaultPermissionMode)!=='yolo') return false;
+    if (!task) return principal.role==='chief' && this.userConversationActive && this.conversation?.agentId===agentId;
+    return task.assignee===agentId && this.store.getTask(task.taskId)?.status==='running' && !this.store.getSetting('readOnly.wave:'+task.waveId) &&
+      !this.store.getSetting('consult:'+task.taskId) && (!task.readOnly ||
+        (principal.role==='chief' && !!this.store.getSetting('chiefTask:'+task.taskId)));
   }
 
   // Only a fresh model session needs the last direct exchange. Never substitute
@@ -915,7 +924,7 @@ export class AgoraOrchestrator {
     const copy = canCheckCopy(this.store, task) === true;
     const cwd = copy ? this.store.getSetting<string>('root') : exec.targetDir;
     if (!cwd || task.status !== 'running' || (copy ? !caller.fileScope.writableRoots.includes(cwd) :
-        this.isReadOnlyTask(task) || this.lockManager.inspect(cwd)?.attemptId !== exec.attemptId ||
+        this.isReadOnlyTask(task) || !this.store.listDirectoryLocks().some(lock=>lock.targetDir===cwd && lock.status==='held' && lock.attemptId===exec.attemptId) ||
         !canWriteTask(this.store, task, caller, cwd)))
       throw new PolicyForbiddenError('当前任务不可运行本机检查');
     exec.check = runCheck(this.store, cwd, task.waveId, name, exec.abortController.signal, fresh, copy);

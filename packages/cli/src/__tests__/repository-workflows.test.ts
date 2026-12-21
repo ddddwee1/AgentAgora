@@ -364,7 +364,7 @@ it.each(['repair', 'cancel', 'branch'] as const)('protects the shared integratio
   }
 });
 
-it('uses the shared checkout and serializes overlapping writers by default', async () => {
+it('runs writers concurrently in the shared checkout by default', async () => {
   const a = fixture();
   const {waveId} = a.wave();
   for (const who of ['core/pm','cli/a']) a.task(waveId,who);
@@ -378,7 +378,7 @@ it('uses the shared checkout and serializes overlapping writers by default', asy
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done'});
   });
   expect((await a.org.runWave(waveId)).status).toBe('succeeded');
-  expect(peak).toBe(1);
+  expect(peak).toBe(2);
   expect(dirs).toEqual([a.root,a.root]);
   expect(a.org.store.listWorktreeRecords()).toEqual([]);
 });
@@ -465,9 +465,9 @@ it.each(['cli','collaboration'])('opens a private checkout on %s request, valida
   expect(readFileSync(join(root,'request.txt'),'utf8')).toBe('ok');
 });
 
-it.each(['clean','dirty','explicit shared'])('only auto-isolates competing writers when safe (%s)', async mode => {
+it.each(['clean','dirty','explicit shared','explicit copy'])('isolates writers only on request (%s)', async mode => {
   const a=fixture();
-  if (mode==='clean') {
+  if (mode==='explicit copy'||mode==='clean') {
     execFileSync('pnpm',['install','--offline','--ignore-scripts','--lockfile-only'],{cwd:a.root,stdio:'pipe'});
     git(a.root,'add','pnpm-lock.yaml');
     git(a.root,'commit','-m','lock dependencies');
@@ -483,9 +483,9 @@ it.each(['clean','dirty','explicit shared'])('only auto-isolates competing write
       if(id==='chief') {
         if(!c.prompt.includes('acceptedResults=')) {
           const token=auth.issue(principal);
-          const request={action:'delegate',repoWrite:true,members:[{id:'cli/a',text:'write alpha'},{id:'cli/b',text:'write beta'}],text:'write'};
+          const request={action:'delegate',members:[{id:'cli/a',text:'write alpha'},{id:'cli/b',text:'write beta'}],text:'write'};
           if(mode==='dirty') expect(()=>router.callTool(token,'agora_collaborate',{...request,worktree:true})).toThrow();
-          router.callTool(token,'agora_collaborate',{...request,...(mode==='explicit shared'?{worktree:false}:{})});
+          router.callTool(token,'agora_collaborate',{...request,...(mode==='explicit shared'?{worktree:false}:mode==='explicit copy'?{worktree:true}:{})});
         }
       } else if(c.prompt.includes('[VERIFY_MERGE]')) {
         a.handoff(id,{action:'submit_artifact',versionRef:git(cwd,'rev-parse','HEAD'),kind:'git_commit',
@@ -495,7 +495,7 @@ it.each(['clean','dirty','explicit shared'])('only auto-isolates competing write
         const name=id==='cli/a'?'alpha':'beta';
         expect(c.prompt).toContain('write '+name);
         writeFileSync(join(cwd,name),name);
-        a.org.commitCurrentTask(principal,[name],'save '+name);
+        if (mode!=='explicit copy') a.org.commitCurrentTask(principal,[name],'save '+name);
       }
     } catch(e) { failures.push(e); throw e; }
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'complete'});
@@ -503,7 +503,7 @@ it.each(['clean','dirty','explicit shared'])('only auto-isolates competing write
   const result=await new UserWorkspace(a.org).submit('user:test','batch',{text:'two changes',chief:true});
   expect(failures).toEqual([]);
   expect(result).toMatchObject({status:'succeeded'});
-  if(mode==='clean') {
+  if(mode==='explicit copy') {
     expect(dirs.size).toBe(2);
     expect(dirs.has(a.root)).toBe(false);
     expect(a.org.store.listWorktreeRecords().map(w=>w.status)).toEqual(['removed','removed']);
@@ -514,3 +514,82 @@ it.each(['clean','dirty','explicit shared'])('only auto-isolates competing write
   if(mode==='dirty') expect(readFileSync(join(a.root,'mine.txt'),'utf8')).toBe('untouched');
   for (const name of ['alpha','beta']) expect(readFileSync(join(a.root,name),'utf8')).toBe(name);
 },30000);
+
+it('prepares a newly requested checkout while unrelated temporary work is still executing',async()=>{
+  const a=fixture();
+  const {waveId}=a.wave();
+  const probe=a.task(waveId,'core/pm');
+  a.org.store.restrictToScratch(probe.taskId);
+  let active=false,overlap=false;
+  a.turns.mockImplementation(async c=>{
+    if(c.hostSessionId.endsWith(':core/pm')) {
+      active=true;
+      await vi.waitFor(()=>expect(overlap).toBe(true),{timeout:6000});
+      active=false;
+    } else {
+      overlap=active;
+      expect(a.opened('cli/a').cwd).not.toBe(a.root);
+    }
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done'});
+  });
+  const run=a.org.runWave(waveId);
+  await vi.waitFor(()=>expect(active).toBe(true));
+  a.org.store.transaction(()=>{
+    const work=a.org.store.createTask({waveId,projectId:'cli',assignee:'cli/a',title:'copy',acceptanceCriteria:'ok',
+      helper:{parent:probe.taskId,parentRevision:1,action:'delegate',background:true}});
+    a.org.parallel.isolate(work);
+    expect(a.org.taskPhase(a.org.store.getTask(work.taskId)!)).toMatchObject({phase:'preparing'});
+  });
+  const result=await run;
+  expect(overlap).toBe(true);
+  expect(result.status).toBe('succeeded');
+  expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
+},13000);
+
+it('resumes an unstarted untouched allocation in place, preserving any ignored files',async()=>{
+  const a=fixture();
+  const {waveId}=a.wave();
+  const parent=a.task(waveId,'core/pm',true);
+  const tasks=['cli/pm','cli/a'].map(id=>a.org.store.updateTask(a.task(waveId,id).taskId,{
+    helper:{parent:parent.taskId,parentRevision:1,action:'delegate',background:true}}));
+  for (const t of tasks) {
+    a.org.parallel.isolate(t);
+    const data=a.org.parallel.state(t.taskId)!;
+    a.org.store.setSetting('autoTree:'+t.taskId,{id:data.id,branch:data.branch});
+  }
+  const [empty,used]=tasks.map(t=>a.org.store.getTask(t.taskId)!);
+  const keep=join(used!.targetDir!,'dist');
+  mkdirSync(keep);
+  writeFileSync(join(keep,'mine.txt'),'private');
+  await a.restart();
+  await a.org.parallel.advance(a.org.store.getWave(waveId)!);
+  expect(a.org.parallel.state(empty!.taskId)).toBeUndefined();
+  expect(a.org.store.getTask(empty!.taskId)).toMatchObject({targetDir:a.root,status:'ready'});
+  expect(existsSync(empty!.targetDir!)).toBe(false);
+  expect(a.org.store.getTask(used!.taskId)?.status).toBe('paused');
+  expect(readFileSync(join(keep,'mine.txt'),'utf8')).toBe('private');
+  expect(a.org.store.listAttempts(empty!.taskId)).toHaveLength(0);
+});
+
+it('shares a checkout within one goal without weakening cross-goal or cross-workspace fencing',async()=>{
+  const a=fixture('owner'),b=fixture('other');
+  const global=new GlobalDirectoryLockCoordinator();
+  for(const env of [a,b])env.org.lockManager.attachGlobalCoordinator(global);
+  const {waveId}=a.wave();
+  const store=a.org.store,locks=a.org.lockManager;
+  const [one,two]=['cli/pm','cli/a'].map(id=>{
+    const t=a.task(waveId,id);
+    const attempt=store.createAttempt({taskId:t.taskId,executorAgentId:id,taskRevision:1,turnId:'turn-'+id});
+    return locks.acquire({taskId:t.taskId,targetDir:a.root,attemptId:attempt.attemptId,intentId:'exec-'+id,holderAgentId:id},true);
+  });
+  expect(store.listDirectoryLocks()).toHaveLength(2);
+  expect(locks.inspect(a.root,a.task(a.wave().waveId,'core/pm').taskId)).not.toBeNull();
+  expect(b.org.lockManager.inspect(a.root)).not.toBeNull();
+  expect(locks.release(a.root,two!.writeGeneration,{intentId:one!.intentId})).toBe(false);
+  locks.markReconciliationProtected(a.root,one!.writeGeneration);
+  expect(locks.inspect(a.root,a.task(waveId,'core/pm').taskId)?.status).toBe('reconciliation_protected');
+  expect(locks.release(a.root,two!.writeGeneration,{intentId:two!.intentId})).toBe(true);
+  expect(b.org.lockManager.inspect(a.root)?.intentId).toBe(one!.intentId);
+  locks.release(a.root,one!.writeGeneration);
+  expect(b.org.lockManager.inspect(a.root)).toBeNull();
+});

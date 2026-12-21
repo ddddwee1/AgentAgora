@@ -634,7 +634,7 @@ export class WorktreeManager {
   }
 
   commitAttempt(agentId: string, attemptId: string, cwd: string, initial: Set<string>, files: string[], message: string) {
-    const lock = this.lockManager.inspect(cwd);
+    const lock = this.store.listDirectoryLocks().find(l=>l.attemptId===attemptId && l.targetDir===resolve(cwd));
     if (lock?.status !== 'held' || lock.attemptId !== attemptId || lock.holderAgentId !== agentId ||
         lock.workspaceId !== this.store.workspaceId) throw new PolicyForbiddenError('This attempt does not hold the project lock');
     const task = this.store.getTask(lock.taskId)!;

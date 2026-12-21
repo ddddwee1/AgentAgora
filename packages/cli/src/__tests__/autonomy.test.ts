@@ -395,7 +395,8 @@ it('keeps project documents scoped and respects explicit read-only, links and fi
     if (id !== 'chief') {
       await expect(call('read',{artifact,projectId:'front'})).rejects.toMatchObject({code:'POLICY_FORBIDDEN'});
       expect(await call('read',{artifact:'*'})).toEqual({files:[]});
-      expect(()=>call('write',{artifact,text})).toThrow(/Chief/);
+      await expect(call('write',{artifact,text})).resolves.toMatchObject({projectId:'back'});
+      await expect(call('write',{artifact,text:'replace'})).rejects.toMatchObject({code:'DOCUMENT_EXISTS'});
     } else if (prompt.includes('本次只读')) {
       expect(()=>call('write',{artifact,text,projectId:'back'})).toThrow(/只读/);
     } else {
@@ -415,7 +416,7 @@ it('keeps project documents scoped and respects explicit read-only, links and fi
   expect(a.turns).toEqual(['chief','chief','back/pm']);
   expect(a.errors).toEqual([]);
   expect(existsSync(join(back,'artifacts'))).toBe(false);
-  expect(existsSync(join(back,'.agora'))).toBe(false);
+  expect(readFileSync(join(back,'.agora','artifacts',artifact),'utf8')).toBe(text);
 });
 
 it('hands the only resident slot from Chief to a reviewer and back',async()=>{
@@ -530,7 +531,7 @@ it('routes an active peer note exactly once after commit and never labels it use
   let live=false;
   const a=fixture(async(id,call,prompt)=>{
     if(id==='chief'&&!prompt.includes('acceptedResults=')){
-      call('delegate',{members:[{id:'a'},{id:'b'}],text:'probe',wait:false});
+      call('delegate',{members:[{id:'a'},{id:'b'}],text:'probe',wait:false,repoWrite:false});
     }else if(id==='main/a'){
       await vi.waitFor(()=>expect(live).toBe(true));
       const args={agent:'b',text:'adjust columns',commandId:'same-note'};
@@ -578,7 +579,7 @@ it('versioned build copy is reusable across siblings but cleaned at goal complet
   let path='';
   const a=fixture(async(id,call,prompt)=>{
     if (id==='chief'&&!prompt.includes('acceptedResults=')) {
-      call('delegate',{members:[{id:'build'},{id:'verify'}],text:'test'});
+      call('delegate',{members:[{id:'build'},{id:'verify'}],text:'test',repoWrite:false});
     } else if(id==='main/build'){
       const cwd=open.mock.calls.find(([o])=>o.principal.agentId===id)![0].cwd;
       expect(cwd).not.toBe(a.root);
