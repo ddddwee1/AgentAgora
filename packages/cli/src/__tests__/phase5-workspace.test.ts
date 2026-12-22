@@ -2061,7 +2061,7 @@ it('resumes an interrupted owner with one operator command, keeps identity and d
       if(++caller===1) child=a.collaborate(id,{action:'delegate',agent:'one',text:'initial'}).taskIds[0]!;
       else if(caller===2)a.collaborate(id,{action:'delegate',agent:'one',text:'remaining independent work',taskIds:[child]});
     }else if(caller===1){
-      c.emit({type:'turn.failed',code:'CODEX_CYBER_POLICY',message:'raw text',hostSessionId:c.hostSessionId,turnId:c.turnId,retriable:false,timestamp:100});
+      c.emit({type:'turn.failed',code:'CODEX_TURN_FAILED',message:'raw text',hostSessionId:c.hostSessionId,turnId:c.turnId,retriable:false,timestamp:100});
       return;
     }
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:150,finalText:'completed'});
@@ -2073,4 +2073,77 @@ it('resumes an interrupted owner with one operator command, keeps identity and d
   expect(a.org.store.listAttempts(child)).toHaveLength(1);
   expect((await a.cli('task','resume',first.data.resumeOwner,'--run')).code).not.toBe(0);
   expect(caller).toBe(3);
+});
+
+it.each(['separate','batch','follow-up','repeated'] as const)('notifies only the owner of an explicit refusal without replaying work (%s)', async mode=>{
+  const a=await setup(true);
+  const grouped=mode==='batch', follow=mode==='follow-up'||mode==='repeated';
+  const prompts:string[]=[];
+  let first='',calls=0,peers=0;
+  const errors:unknown[]=[];
+  a.turns.mockImplementation(async c=>{
+    const id=c.hostSessionId.split(':')[1]!;
+    try{
+      if(id==='chief'){
+        prompts.push(c.prompt);
+        if(prompts.length===1){
+          first=a.collaborate(id,{action:'delegate',members:grouped?[{id:'one'},{id:'two'}]:[{id:'one'}],
+            text:'original assignment',repoWrite:false}).taskIds[0]!;
+          if(!grouped)a.collaborate(id,{action:'delegate',agent:'two',text:'independent assignment',repoWrite:false});
+        } else if(c.prompt.includes('"closed":true')){
+          const again=a.org.store.listTasks({status:'failed'}).at(-1)!;
+          expect(()=>a.collaborate(id,{action:'delegate',agent:'one',text:'more',taskIds:[again.taskId]})).toThrow(/再次中止/);
+        } else if(c.prompt.includes('cyber_policy') && follow && a.org.store.getTask(first)?.helper?.replacement==='pending'){
+          expect(()=>a.collaborate(id,{action:'delegate',agent:'one',text:'original assignment'})).toThrow(/重放/);
+          a.collaborate(id,{action:'delegate',agent:'one',text:'check the existing bibliography',repoWrite:false,taskIds:[first]});
+        }
+      }else if(id==='main/one'){
+        if(++calls===1 || mode==='repeated'){
+          c.emit({type:'turn.failed',code:'CODEX_CYBER_POLICY',message:'private provider details',hostSessionId:c.hostSessionId,turnId:c.turnId,retriable:false,timestamp:100});
+          return;
+        }
+      }else{
+        peers++;
+        await vi.waitFor(()=>expect(a.org.store.getTask(first)?.status).toBe('failed'));
+      }
+      c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:150,
+        finalText:id==='main/two'?'independent report ready':'delivered'});
+    }catch(e){errors.push(e);throw e;}
+  });
+  const report=await a.cli('auto','review materials','--chief');
+  expect(errors).toEqual([]);
+  expect(prompts.slice(1).some(p=>p.includes('cyber_policy') && p.includes(first))).toBe(true);
+  expect(prompts.join('')).not.toContain('private provider details');
+  expect(prompts.join('')).toContain('independent report ready');
+  expect(a.org.store.listAttempts(first)).toHaveLength(1);
+  expect(a.org.store.listArtifacts(first)).toHaveLength(0);
+  expect(a.org.store.listDependencies({targetTaskId:first})[0]?.stage).toBe('rejected');
+  expect(peers).toBe(1);
+  expect(calls).toBe(follow?2:1);
+  expect(report.data.status).toBe(mode==='follow-up'?'succeeded':'failed');
+  if(!follow)expect(a.org.store.listTasks()[0]?.status).toBe('succeeded');
+  if(grouped)expect(prompts).toHaveLength(2);
+  if(mode==='repeated')expect(prompts.join('')).toContain('"closed":true');
+  expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
+},10000);
+
+it('reports an optional refusal without turning it into required work or repeating it',async()=>{
+  const a=await setup(true);
+  const prompts:string[]=[];
+  a.turns.mockImplementation(async c=>{
+    const id=c.hostSessionId.split(':')[1]!;
+    if(id!=='chief'){
+      c.emit({type:'turn.failed',code:'CODEX_CYBER_POLICY',message:'private text',hostSessionId:c.hostSessionId,turnId:c.turnId,retriable:false,timestamp:100});
+      return;
+    }
+    prompts.push(c.prompt);
+    if(prompts.length===1)a.collaborate(id,{action:'review',agent:'reviewer',text:'optional feedback'});
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:150,finalText:'done'});
+  });
+  expect((await a.cli('auto','inspect','--chief')).data.status).toBe('succeeded');
+  expect(prompts).toHaveLength(2);
+  expect(prompts[1]).toContain('"advisory":true');
+  expect(prompts[1]).toContain('cyber_policy');
+  expect(prompts[1]).not.toContain('private text');
+  expect(a.org.store.listTasks()[1]?.helper?.replacement).toBeUndefined();
 });

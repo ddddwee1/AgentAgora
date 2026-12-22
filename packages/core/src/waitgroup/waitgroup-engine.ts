@@ -20,11 +20,13 @@ const TERMINAL_FAILED_TASK_STATUSES = new Set<TaskStatus>([
   'cancelled',
 ]);
 
-// A failed optional helper answers its parent, but can never supply an adopted artifact.
-function advisoryFailure(store: WorkspaceStateStore, dep: StoredDependency) {
+// A stopped member can return a notice, never an adopted artifact. Required
+// work is still checked at wave settlement, independently of waking the owner.
+function failureReply(store: WorkspaceStateStore, dep: StoredDependency) {
   if (!dep.targetTaskId || !(open(dep) || dep.stage === 'rejected')) return false;
   const target = store.getTask(dep.targetTaskId);
-  return !!target && !target.required && target.helper?.parent === dep.requesterTaskId &&
+  return !!target && target.helper?.parent === dep.requesterTaskId &&
+    (!target.required || (target.status==='failed' && !!target.helper.replacement)) &&
     TERMINAL_FAILED_TASK_STATUSES.has(target.status);
 }
 
@@ -33,7 +35,7 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
   resumedGroups?: ReadonlySet<string>, recover = false) {
   const targets = new Map<string, boolean>();
   for (const dep of store.listDependencies({ requesterTaskId: task.taskId })) {
-    if (!dep.targetTaskId || (dep.stage !== 'adopted' && !advisoryFailure(store, dep))) continue;
+    if (!dep.targetTaskId || (dep.stage !== 'adopted' && !failureReply(store, dep))) continue;
     const current = !resumedGroups || resumedGroups.has(dep.waitGroupId);
     if (current || recover) targets.set(dep.targetTaskId, current || !!targets.get(dep.targetTaskId));
   }
@@ -46,7 +48,9 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
         (child.projectId !== task.projectId || child.projectEpoch !== task.projectEpoch))) continue;
     if (child.status !== 'succeeded') {
       if (current && !child.required && child.helper?.parent === task.taskId &&
-          TERMINAL_FAILED_TASK_STATUSES.has(child.status)) results.push({taskId,author:child.assignee,status:child.status,advisory:true});
+          TERMINAL_FAILED_TASK_STATUSES.has(child.status)) results.push({taskId,author:child.assignee,status:child.status,
+            advisory:true,reason:store.getSetting<string>('turnError:'+taskId)});
+      // Required stops are described separately, never among accepted results.
       continue;
     }
     const art = store.listArtifacts(taskId).at(-1);
@@ -123,6 +127,34 @@ export function assertResumeTargetsValid(store: WorkspaceStateStore, params: Tar
   const issue = invalidTarget(store,rows);
   if (issue) conflict(issue.code,issue.message);
   return JSON.stringify(rows);
+}
+
+// Only a confirmed, stopped leaf can be returned to its original owner.
+// Notify the owner even if a linked follow-up stops. Never enqueue the child.
+export function returnStoppedHelper(store: WorkspaceStateStore, child: StoredTask) {
+  const helper=child.helper;
+  if (!helper || !child.required || helper.replacement || store.getSetting('autoTree:'+child.taskId) ||
+      store.getSetting('consult:'+child.taskId) || store.getWave(child.waveId)?.cancelledByUser) return;
+  const owner=store.getTask(helper.parent);
+  if (!owner || owner.waveId!==child.waveId || owner.revision!==helper.parentRevision ||
+      !['ready','waiting_dependency','running','paused'].includes(owner.status) ||
+      store.getProject(child.projectId)?.epoch!==child.projectEpoch ||
+      store.listTasks({waveId:child.waveId}).some(t=>t.helper?.parent===child.taskId) ||
+      store.listUserInputs({taskId:child.taskId,status:'pending'}).length ||
+      findUnsettledWorktreeOperationForTask(store,child)) return;
+  store.updateTask(child.taskId,{helper:{...helper,replacement:'pending'}});
+  store.appendEvent('task.helper_interrupted',{waveId:child.waveId,taskId:child.taskId,ownerTaskId:owner.taskId,
+    agentId:child.assignee,owner:owner.assignee});
+}
+
+export function interruptedAssignments(store:WorkspaceStateStore,owner:StoredTask) {
+  const failures=store.listTasks({waveId:owner.waveId,status:'failed'});
+  return failures.filter(t=>t.helper?.parent===owner.taskId &&
+    t.helper.parentRevision===owner.revision && t.helper.replacement==='pending').map(t=>({
+    taskId:t.taskId,agent:t.assignee,action:t.helper!.action,
+    ...(failures.some(p=>p.helper?.replacement===t.taskId) && {closed:true}),
+    reason:store.getSetting<string>('turnError:'+t.taskId) ?? '成员中断，未交付，按受限处理',
+  }));
 }
 
 // Explicit operator recovery hands control back to the owner, never to the
@@ -306,10 +338,7 @@ export class WaitGroupEngine {
             conflict('PROJECT_CHANGED','原项目已改变，无法恢复临时成员');
           store.upsertPrincipal({...p,generation:p.generation+1});
         }
-        store.setSetting('nextStep:'+taskId, '成员本轮中断，未交付：'+JSON.stringify(failures)+
-          '。从已有成果继续，核对已执行操作及实际留存的共享文件。不得重放被拒请求、规避限制、换模型或重复派发已完成任务。'+
-          '原授权、验收条件与必需成员要求不变。仅继续允许的工作。原成员有可独立完成并补足该职责的新交付时，'+
-          '用原 action 单独派发并传 required:true 和 taskIds:[中断任务编号] 明确关联。无关任务不能抵扣，无法满足要求请说明阻塞。');
+        store.setSetting('nextStep:'+taskId,'接续原目标，核对已经完成的工作和仍缺少的交付。');
         store.updateWave(task.waveId,{status:'running'});
         store.appendEvent('wave.status_changed',{waveId:task.waveId,previousStatus:'failed',status:'running'});
         store.updateTask(taskId,{status:'ready'});
@@ -466,7 +495,7 @@ export class WaitGroupEngine {
       let answered = adoptedCount;
       for (const dep of deps) {
         if (dep.stage==='adopted') continue;
-        if (advisoryFailure(store,dep)) {
+        if (failureReply(store,dep)) {
           if (open(dep)) store.updateDependency(dep.requestId,{stage:'rejected'});
           answered++;
           continue;

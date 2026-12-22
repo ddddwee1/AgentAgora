@@ -15,7 +15,7 @@ import { WaveTracker } from '../scheduler/wave-tracker.js';
 import { type InboxDeliveryRecord, type StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import {
   WaitGroupEngine,
-  assertResumeTargetsValid,
+  assertResumeTargetsValid, returnStoppedHelper,
 } from '../waitgroup/waitgroup-engine.js';
 import { ParallelWorktrees } from '../worktree/parallel-worktrees.js';
 import { collectDelivery, observeDelivery } from './delivery.js';
@@ -853,6 +853,11 @@ export class TurnDispatcher {
             if (activeExec?.checks?.size) store.setSetting(checksKey,
               finalEv.type==='turn.completed' && !delivery && (next || hasRemainingQueuedResume || task?.status==='waiting_dependency' || clarify)
                 ? {revision:attempt.taskRevision,results:[...activeExec.checks]} : undefined);
+            // This transaction has already closed the execution intent, released
+            // the lease and ruled out cancellation and unknown execution.
+            if (task?.status==='running' && task.revision===attempt.taskRevision && status==='failed' &&
+                finalEv.type==='turn.failed' && finalEv.code==='CODEX_CYBER_POLICY')
+              returnStoppedHelper(store,task);
             if (delivery === 'delivered') this.host.waitGroupEngine.onTargetTaskSucceeded(taskId);
             else if (!clarify && delivery !== 'integrating' && task?.status === 'running') store.updateTask(taskId, { status: delivery === 'failed' ? 'failed' : status });
             else if (task?.status === 'paused' && task.prePauseStatus === 'running') {

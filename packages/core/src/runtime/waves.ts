@@ -16,7 +16,7 @@ import { ParallelWorktrees } from '../worktree/parallel-worktrees.js';
 import { type WorktreeManager } from '../worktree/worktree-manager.js';
 import {
   findResumeTargetsInvalidation,
-  acceptedDependencyResults, visibleResults, findTargetTaskInvalidation,
+  acceptedDependencyResults, visibleResults, findTargetTaskInvalidation, interruptedAssignments,
 } from '../waitgroup/waitgroup-engine.js';
 import { formatHumanAnswersSuffix } from './turn-stream.js';
 import type { SessionRegistry } from './sessions.js';
@@ -443,8 +443,9 @@ export class WaveDriver {
         .map(p => p.agentId);
       if (workers.length) prompt += ' | currentWorkers=' + JSON.stringify(workers);
     }
-    if (mode === 'resume' || (ctx.freshSession && (next || ctx.answeredUserInputs.length))) {
-      const results = acceptedDependencyResults(this.context.host.store, task, ctx.resumedGroups, ctx.freshSession);
+    const stopped = consult ? [] : interruptedAssignments(store,task);
+    if (stopped.length || mode === 'resume' || (ctx.freshSession && (next || ctx.answeredUserInputs.length))) {
+      const results = acceptedDependencyResults(store, task, ctx.resumedGroups, ctx.freshSession || !!stopped.length);
       if (results.length) prompt += ' | acceptedResults=' + JSON.stringify(results);
       if (ctx.resumedGroups?.size && this.context.host.store.listWaitGroups({ taskId:task.taskId, status:'collecting' })
           .some(g=>g.taskRevision===task.revision && !ctx.resumedGroups!.has(g.waitGroupId)))
@@ -467,6 +468,12 @@ export class WaveDriver {
       if (results.some(r => 'evidenceRef' in r)) {
         prompt += ' | 长报告按需用 agora_context({evidenceRef}) 读取。';
       }
+    }
+    if (stopped.length) {
+      prompt+=' | 必需成员本轮中断，未交付 '+JSON.stringify(stopped)+
+        '。你是原负责人，先告知用户中止和影响。核对已完成操作、已有材料及清理状态。禁止重放被拒请求、规避限制、换人或换模型重试。'+
+        '继续原授权内不受影响的工作，已交付结果不重跑。closed 表示再次中止，不再派发。其余仅原成员另有独立且允许的工作能补足原职责时，'+
+        '用同一 action 单独派单，required:true 与 taskIds:[中断任务编号] 显式关联。无关工作不能替代，未核实项保留标记，无法满足验收就如实列出缺口。';
     }
     prompt += formatHumanAnswersSuffix(ctx.answeredUserInputs);
     return prompt;
