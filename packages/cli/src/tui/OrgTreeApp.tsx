@@ -202,6 +202,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ...(task.fileCount !== undefined ? ['可识别变更文件  ' + task.fileCount] : []),
     ...(task.startupError ? [task.startupError] : []),
     ...(task.turnError ? [task.turnError] : []),
+    ...(task.replacedBy ? ['关联后续任务  '+task.replacedBy] : []),
+    ...(task.resumeOwner ? ['只恢复负责人，保留已交付结果。恢复后执行 /auto --wave '+task.waveId] : []),
     ...(task.readOnly ? ['只读任务'] : []),
     ...(task.worktree ? [task.worktree.id + ' · ' + {
       preparing: '准备依赖', writing: '独立副本', approved: '待合并', verifying: '验证合并版本',
@@ -373,6 +375,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
         {task && <Box height={1} columnGap={1}>
           {task.deliveryState && button('查看交付 ↵', () => submit('/task report ' + task.taskId, focus))}
           {button('查看执行人', () => select(task.assignee))}
+          {task.resumeOwner && button('恢复负责人', () => begin('command', '/task resume ' + task.taskId))}
           {task.status === 'paused' && button('恢复任务', () => begin('command', '/task resume ' + task.taskId))}
           {['pending', 'ready', 'running', 'waiting_dependency', 'awaiting_human', 'awaiting_review'].includes(task.status) &&
             button('暂停任务', () => begin('command', '/task pause ' + task.taskId))}

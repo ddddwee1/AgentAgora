@@ -281,7 +281,20 @@ export class WaveTracker {
     }
 
     // All tasks are settled! Compute terminal verdict.
-    const requiredFailed = tasks.some((t) => t.required && FAILURE_TASK_STATUSES.has(t.status));
+    const requiredFailed = tasks.some(t => {
+      if (!t.required || !FAILURE_TASK_STATUSES.has(t.status)) return false;
+      const replacement = t.helper?.replacement;
+      if (!replacement || t.status!=='failed') return true;
+      const next = tasks.find(n=>n.taskId===replacement);
+      if (!next?.required || next.assignee!==t.assignee || next.helper?.parent!==t.helper?.parent ||
+          next.helper?.action!==t.helper?.action || next.projectId!==t.projectId) return true;
+      // A subsequent failure is checked in its own right. No evidence, no credit.
+      if (next.status==='failed') return !next.helper?.replacement;
+      const report = this.store.listArtifacts(next.taskId).at(-1);
+      return next.status!=='succeeded' || !report || report.checksPassed===false ||
+        this.store.getSetting<string[]>('assessment:'+report.attemptId)?.includes('failed') ||
+        !this.store.listDependencies({targetTaskId:next.taskId}).some(d=>d.stage==='adopted' && d.requesterTaskId===t.helper?.parent);
+    });
     if (requiredFailed) return finish('failed', 'required_failed', exit.FAILED);
 
     // NEVER declare succeeded/partial_success while any unclosed merge reacceptance obligation remains in this Wave!

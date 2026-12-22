@@ -243,11 +243,21 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         const targetDir = writable && repoWrite ? delegatedScope(store, actor, parent, m, args.scopeDir) : null;
         if (args.worktree && targetDir) deny('受限范围不可转派为整个仓库的独立副本');
         const goal = selected[index]!.text ?? text;
+        const interrupted = store.listTasks({waveId,status:'failed'}).filter(t=>
+          t.helper?.parent===taskId && t.helper.replacement==='pending');
+        if (interrupted.some(t=>t.acceptanceCriteria.trim()===goal.trim()))
+          deny('不会重放已中断的请求。仅继续允许的独立工作，保留未完成事项。');
+        const returned = args.taskIds===undefined ? undefined : interrupted.find(t=>names(args.taskIds).includes(t.taskId));
+        if (returned && (members.length!==1 || names(args.taskIds).length!==1 || returned.assignee!==m.agentId ||
+            returned.helper!.action!==action || returned.projectId!==projectId || !(args.required ?? write)))
+          deny('关联中断任务时，须由原成员单独承担同类必需交付');
         const task = store.createTask({ waveId, projectId, title: goal, acceptanceCriteria: goal, targetDir,
           required: typeof args.required === 'boolean' ? args.required : write,
           helper: { parent: taskId, parentRevision: parent.revision, action, itemId, itemRevision,
             background: args.wait === false, batchId: args.wait === false ? commandId : undefined },
           assignee: m.agentId, repoWrite, readOnly: !writable });
+        if (returned && task.required)
+          store.updateTask(returned.taskId,{helper:{...returned.helper!, replacement:task.taskId}});
         if (!args.worktree && targetDir && (args.scopeDir || targetDir !== store.getProject(projectId)?.rootDir))
           store.setSetting('narrowScope:' + task.taskId, targetDir);
         return task;

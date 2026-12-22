@@ -17,6 +17,7 @@ import { EntityNotFoundError } from './errors.js';
 export { validName } from './org/team.js';
 import { validateFocus } from './org/repositories.js';
 import { allowedChecks } from './runtime/checks.js';
+import { interruptedOwner } from './waitgroup/waitgroup-engine.js';
 import { canLeadProject } from './runtime/write-scope.js';
 import { sessionStartFailure } from './runtime/dispatch.js';
 import { turnFailure } from './runtime/turn-stream.js';
@@ -297,11 +298,13 @@ export class UserWorkspace {
         ...(!t.required ? { optional: true } : {}),
         version: a?.versionRef, evidence: a?.evidence, verdict, ...delivery, review: a?.verdictNote,
         turnError: t.status === 'failed' ? store.getSetting<string>('turnError:' + t.taskId) : undefined,
+        ...(helper?.replacement && helper.replacement!=='pending' && {replacedBy:helper.replacement}),
         startupError: t.status === 'failed' ? store.getSetting<string>('startupError:' + t.taskId) : undefined,
         worktreeIssue: org.parallel.state(t.taskId)?.issue,
         worktrees: store.listWorktreeRecords({ taskId: t.taskId }).map(w => ({ id: w.worktreeId, status: w.status })) };
     });
     const assessment=[...new Set(deliveries.flatMap(d=>d.assessment ?? []))];
-    return { ...summary, deliveries, ...(assessment.length && {assessment}) };
+    const recovery = interruptedOwner(store,waveId);
+    return { ...summary, ...(recovery && {resumeOwner:recovery.owner.taskId}), deliveries, ...(assessment.length && {assessment}) };
   }
 }

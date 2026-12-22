@@ -126,6 +126,42 @@ export function assertResumeTargetsValid(store: WorkspaceStateStore, params: Tar
   return JSON.stringify(rows);
 }
 
+// Explicit operator recovery hands control back to the owner, never to the
+// interrupted engine. Only confirmed, stopped leaf failures are eligible.
+export function interruptedOwner(store: WorkspaceStateStore, waveId: string) {
+  const wave = store.getWave(waveId);
+  if (wave?.status!=='failed' || wave.cancelledByUser) return;
+  const tasks = store.listTasks({waveId});
+  const owner = tasks.find(t=>!t.helper && t.status==='failed');
+  if (!owner || !store.getPrincipal(owner.assignee)?.active ||
+      store.listAttempts(owner.taskId).at(-1)?.status!=='succeeded' ||
+      tasks.some(t=>!['failed','succeeded'].includes(t.status) || store.getSetting('autoTree:'+t.taskId) ||
+        store.getProject(t.projectId)?.epoch!==t.projectEpoch || store.getProject(t.projectId)?.status!=='active')) return;
+  const ids = new Set(tasks.map(t=>t.taskId));
+  if (store.listDirectoryLocks().some(l=>ids.has(l.taskId)) ||
+      store.listExecutionIntents().some(i=>ids.has(i.taskId) && ['pending_dispatch','dispatched','needs_reconciliation'].includes(i.status)) ||
+      store.listUnsettledWorktreeOperations().some(o=>o.taskId && ids.has(o.taskId)) ||
+      store.listUserInputs({status:'pending'}).some(u=>u.taskId && ids.has(u.taskId)) ||
+      findResumeTargetsInvalidation(store,{requesterTaskId:owner.taskId})) return;
+  const failed = tasks.filter(t=>t!==owner && t.required && t.status==='failed' && !t.helper?.replacement);
+  if (!failed.length || tasks.some(t=>t.helper?.replacement==='pending')) return;
+  for (const t of failed) {
+    const last = store.listAttempts(t.taskId).at(-1);
+    const member = store.getPrincipal(t.assignee);
+    if (!member || member.role!=='worker' || member.projectId!==t.projectId ||
+        (member.tenure==='ephemeral' ? member.ownerWaveId!==waveId : !member.active) ||
+        t.helper?.parent!==owner.taskId || t.helper.parentRevision!==owner.revision ||
+        tasks.some(other=>other.helper?.parent===t.taskId) ||
+        !last || last.status!=='failed' || last.taskRevision!==t.revision ||
+        store.getTurnRecord(last.turnId)?.terminalStatus!=='failed' ||
+        !store.listExecutionIntents({taskId:t.taskId}).some(i=>i.attemptId===last.attemptId &&
+          i.status==='completed' && i.stopEvidence==='stopped_clean') ||
+        !store.listDependencies({targetTaskId:t.taskId}).some(d=>d.requesterTaskId===owner.taskId &&
+          d.stage==='requested' && store.getWaitGroup(d.waitGroupId)?.unreachableReason==='branch_failed')) return;
+  }
+  return {owner,failed};
+}
+
 // Only a caller can wait on its own children. Child creation rejects ancestor
 // assignments, so waiting cannot introduce a reverse edge or a cycle.
 export class WaitGroupEngine {
@@ -249,6 +285,38 @@ export class WaitGroupEngine {
   ): { readonly replayed: boolean; readonly evaluations: WaitGroupEvaluationResult[] } {
     const { replayed, result } = command(this.store, actorKey, commandId, 'task.unpause', { taskId }, () => {
       const task = required(this.store.getTask(taskId), 'Task', taskId);
+      if (task.status==='failed' && !task.helper && actorKey.startsWith('user:')) {
+        const {store} = this;
+        const recovery = interruptedOwner(store,task.waveId);
+        if (!recovery || recovery.owner.taskId!==taskId)
+          conflict('TASK_NOT_RESUMABLE','仅可接续因成员执行中断、已确认停止的负责人任务');
+        const failures = recovery.failed.map(child=>{
+          store.updateTask(child.taskId,{helper:{...child.helper!,replacement:'pending'}});
+          for (const d of store.listDependencies({targetTaskId:child.taskId}))
+            if (d.requesterTaskId===taskId && d.stage==='requested') store.updateDependency(d.requestId,{stage:'rejected'});
+          return {taskId:child.taskId,agent:child.assignee,action:child.helper!.action,
+            reason:store.getSetting<string>('turnError:'+child.taskId) ?? '引擎中断，原版本未保存具体原因，按受限处理'};
+        });
+        // Reactivate only this goal's retired members. Keep their original
+        // bindings and rotate identities. No child is scheduled by this action.
+        const assigned = new Set(store.listTasks({waveId:task.waveId}).map(t=>t.assignee));
+        for (const p of store.listPrincipals()) {
+          if (!assigned.has(p.agentId)) continue;
+          if (p.active || p.tenure!=='ephemeral' || p.ownerWaveId!==task.waveId) continue;
+          if (!p.projectId || store.getProject(p.projectId)?.epoch!==p.projectEpoch)
+            conflict('PROJECT_CHANGED','原项目已改变，无法恢复临时成员');
+          store.upsertPrincipal({...p,generation:p.generation+1});
+        }
+        store.setSetting('nextStep:'+taskId, '成员本轮中断，未交付：'+JSON.stringify(failures)+
+          '。从已有成果继续，核对已执行操作及实际留存的共享文件。不得重放被拒请求、规避限制、换模型或重复派发已完成任务。'+
+          '原授权、验收条件与必需成员要求不变。仅继续允许的工作。原成员有可独立完成并补足该职责的新交付时，'+
+          '用原 action 单独派发并传 required:true 和 taskIds:[中断任务编号] 明确关联。无关任务不能抵扣，无法满足要求请说明阻塞。');
+        store.updateWave(task.waveId,{status:'running'});
+        store.appendEvent('wave.status_changed',{waveId:task.waveId,previousStatus:'failed',status:'running'});
+        store.updateTask(taskId,{status:'ready'});
+        store.appendEvent('task.owner_resumed',{taskId,waveId:task.waveId,failures});
+        return store.listWaitGroups({taskId,status:'collecting'}).map(g=>this.evaluateWaitGroup(g.waitGroupId));
+      }
       // Only an explicit resume may reopen a root whose required replies arrived
       // after its last turn. Adopt existing results without rerunning their authors.
       if (task.status === 'succeeded' && !task.helper && this.store.getWave(task.waveId)?.status === 'succeeded') {

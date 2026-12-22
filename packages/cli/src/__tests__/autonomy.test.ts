@@ -136,6 +136,54 @@ it('resumes once with both a failed suggestion and a valid deliverable in a mixe
   expect(a.org.store.listDependencies().map(d=>d.stage).sort()).toEqual(['adopted','rejected']);
 });
 
+it.each([true,false])('returns a stopped required helper to the owner without replaying it, follow-up=%s',async follow=>{
+  let count=0;
+  const a=fixture((id,call,prompt)=>{
+    if(id==='main/one' && prompt.includes('original task'))throw new Error('provider interrupted');
+    if(id!=='chief')return;
+    if(++count===1){
+      call('delegate',{agent:'one',text:'original task',wait:false});
+      call('delegate',{agent:'two',text:'other task',wait:false});
+    } else if(count===2){
+      expect(prompt).toContain('成员本轮中断');
+      expect(prompt).toContain('main/one');
+      expect(prompt).toContain('main/two');
+      expect(()=>call('delegate',{agent:'one',text:'original task'})).toThrow(/重放/);
+      const taskIds=[a.org.store.listTasks({status:'failed'})[0]!.taskId];
+      expect(()=>call('delegate',{agent:'two',text:'different member',taskIds})).toThrow(/原成员/);
+      if(follow)call('delegate',{agent:'one',text:'independent validation',taskIds});
+      else call('delegate',{agent:'one',text:'unrelated result'});
+    }
+  });
+  const result=await a.run('coordinate') as {waveId:string;resumeOwner:string};
+  const {org:{store,waitGroupEngine:wg}}=a;
+  const [chief,one,two]=store.listTasks();
+  expect(result).toMatchObject({status:'failed',resumeOwner:chief!.taskId});
+  expect(a.org.buildWorkspaceSnapshot('tui').tasks[0]!.resumeOwner).toBe(true);
+  expect(one!.status).toBe('failed');
+  expect(two!.status).toBe('succeeded');
+  const previous=store.getPrincipal('main/one')!;
+  expect(previous.active).toBe(false);
+  expect(await a.user.run(result.waveId)).toMatchObject({status:'failed'});
+  const n=a.turns.length;
+  const intent=store.listExecutionIntents({taskId:one!.taskId})[0]!;
+  store.updateExecutionIntent(intent.intentId,{stopEvidence:'unknown'});
+  expect(()=>wg.unpauseTask('user:local','unsafe',result.resumeOwner)).toThrow(/确认停止/);
+  store.updateExecutionIntent(intent.intentId,{stopEvidence:'stopped_clean'});
+  wg.unpauseTask('user:local','resume',result.resumeOwner);
+  expect(wg.unpauseTask('user:local','resume',result.resumeOwner).replayed).toBe(true);
+  expect(store.getPrincipal('main/one')!.generation).toBeGreaterThan(previous.generation);
+  expect(store.listTasks({status:'ready'}).map(t=>t.assignee)).toEqual(['chief']);
+  const end=await a.user.run(result.waveId);
+  expect(a.errors.map(e=>(e as Error).message)).toEqual(['provider interrupted']);
+  expect(end).toMatchObject({status:follow?'succeeded':'failed'});
+  expect(a.turns.slice(n)).toEqual(['chief','main/one','chief']);
+  expect(store.getTask(one!.taskId)?.status).toBe('failed');
+  expect(store.listArtifacts(one!.taskId)).toHaveLength(0);
+  expect(store.listAttempts(two!.taskId)).toHaveLength(1);
+  expect(store.listPrincipals().some(p=>p.active&&p.tenure==='ephemeral')).toBe(false);
+});
+
 it('fails the waiting parent if a mandatory advisor fails', async () => {
   const a=fixture((id,call) => {
     if (id !== 'chief') throw new Error('required opinion unavailable');
@@ -681,6 +729,33 @@ it.each(['whole','paged','gap'])('only skips another summary after a complete %s
   expect(a.turns).toEqual(['chief','main/one',...(mode==='gap'?['chief']:[])]);
   expect(a.org.store.listWaitGroups()).toMatchObject([{status:'satisfied'}]);
   expect(a.org.store.listResumeIntents()).toHaveLength(mode==='gap'?1:0);
+});
+
+it('keeps a successful sibling file available until the recovered goal settles',async()=>{
+  let path='', owner=0;
+  const a=fixture(async(id,call,prompt)=>{
+    if(id==='chief'){
+      owner++;
+      if(owner===1)call('delegate',{members:[{id:'build'},{id:'reviewer'}],text:'first',repoWrite:false});
+      if(owner===2){
+        expect(call('context',{view:'results'})).toMatchObject({builds:[{path}]});
+        expect(readFileSync(path,'utf8')).toBe('report');
+        const taskIds=[a.org.store.listTasks({status:'failed'})[0]!.taskId];
+        call('delegate',{agent:'reviewer',text:'verify published evidence',repoWrite:false,taskIds});
+      }
+    } else if(id==='main/build'){
+      const cwd=open.mock.calls.find(([o])=>o.principal.agentId===id)![0].cwd;
+      writeFileSync(join(cwd,'report.txt'),'report');
+      path=(await call('write',{file:'report.txt',versionRef:'one'}) as {path:string}).path;
+    } else if(prompt.includes('first'))throw new Error('stopped');
+  });
+  const open=vi.spyOn(a.mock,'openSession');
+  const r=await a.run('recover evidence') as {waveId:string;resumeOwner:string};
+  expect(existsSync(path)).toBe(true);
+  a.org.waitGroupEngine.unpauseTask('user:local','resume',r.resumeOwner);
+  expect(await a.user.run(r.waveId)).toMatchObject({status:'succeeded'});
+  expect(existsSync(path)).toBe(false);
+  expect(a.errors.map(e=>(e as Error).message)).toEqual(['stopped']);
 });
 
 it('versioned build copy is reusable across siblings but cleaned at goal completion',async()=>{

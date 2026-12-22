@@ -43,7 +43,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   status | attach | reconcile | tui | doctor
 `;
 
-type Result = { status?: string; messageId?: string; startupError?: string; turnError?: string; deliveries?: { status: string; assessment?:string[]; checksPassed?:boolean; worktreeIssue?: string; startupError?: string; turnError?: string }[]; file?: string; preview?: boolean; yaml?: string; missingDeliveries?: string[]; exitCode?: number; modelRequests?: ModelHold[]; waveId?: string; answer?: string; reason?: string };
+type Result = { resumeOwner?: string; status?: string; messageId?: string; startupError?: string; turnError?: string; deliveries?: { status: string; assessment?:string[]; checksPassed?:boolean; worktreeIssue?: string; startupError?: string; turnError?: string }[]; file?: string; preview?: boolean; yaml?: string; missingDeliveries?: string[]; exitCode?: number; modelRequests?: ModelHold[]; waveId?: string; answer?: string; reason?: string };
 export function showResult(io: CliIo, result: Result, json: boolean) {
   if (!result) { io.stdout('null\n'); return 0; }
   io.onResult?.(result);
@@ -59,6 +59,8 @@ export function showResult(io: CliIo, result: Result, json: boolean) {
     io.stderr(hold.message + '\n' + 'agora model set ' + hold.agentId + ' <adapter> <model>' +
       (hold.waveId ? '  →  agora auto --wave ' + hold.waveId : '') + '\n');
   }
+  if (result.resumeOwner && !json)
+    io.stderr('只接续负责人，保留已交付结果。先执行 agora task resume '+result.resumeOwner+'，再执行 agora auto --wave '+result.waveId+'\n');
   if (result.reason === 'no_tasks') io.stderr('Chief 未派发任何任务，本次执行未完成。\n');
   io.stdout(!json && result.answer ? result.answer + '\n' : JSON.stringify(result, null, 2) + '\n');
   return result.exitCode ?? 0;

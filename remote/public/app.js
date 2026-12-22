@@ -593,6 +593,8 @@ function taskCard(task) {
     usageView(task.progress),
     task.startupError && p(task.startupError, 'danger'),
     task.turnError && p(task.turnError, 'danger'),
+    task.replacedBy && p('关联后续任务 '+task.replacedBy),
+    task.resumeOwner && p('只恢复负责人，保留已交付结果。恢复后选择「继续目标」。'),
     task.readOnly && tag('只读任务'),
     task.worktree && p(`${task.worktree.id} · ${WORKTREE_PHASES[task.worktree.phase]}`),
     task.worktree?.issue && p(task.worktree.issue, 'warn'),
@@ -604,9 +606,10 @@ function taskCard(task) {
       button('查看执行人', () => selectAgent(task.assignee)),
       button('补充要求', () => { closeModal(); selectAgent(task.assignee); compose('message'); }, 'secondary'),
       button('查看改动', () => action(['changes', '--project', task.projectId], task.assignee), 'secondary'),
+      task.resumeOwner && taskCmd('恢复负责人', 'resume'),
       task.status === 'paused' && taskCmd('恢复', 'resume'),
       ...(ACTIVE_STATUSES.has(task.status) ? [taskCmd('暂停', 'pause'), taskCmd('取消任务', 'cancel')] : []),
-      !task.startupError && !task.turnError && confirmBtn('继续目标', '继续执行', task.waveId, () => action(['auto', '--wave', task.waveId], 'chief')),
+      !task.resumeOwner && !task.startupError && !task.turnError && confirmBtn('继续目标', '继续执行', task.waveId, () => action(['auto', '--wave', task.waveId], 'chief')),
     ),
   );
 }

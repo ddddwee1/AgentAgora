@@ -28,7 +28,7 @@ export function deliveryLabel(d: Facts) {
   return ['已交付',reported,d.checksPassed==null && reported ? '' : checks,review].filter(Boolean).join(' · ');
 }
 
-type Delivery = Facts & { taskId?: string; parentTaskId?: string; optional?: boolean; startupError?: string; turnError?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
+type Delivery = Facts & { taskId?: string; replacedBy?: string; parentTaskId?: string; optional?: boolean; startupError?: string; turnError?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
 
 const waveLabels: Record<string, string> = {
   ...taskLabels, partial_success: '部分完成', awaiting_human: '等待处理',
@@ -100,11 +100,13 @@ export function commandReceipt(args: string[], output: string, focused?: string)
       if (d.evidence && focused !== d.assignee) lines.push(d.evidence.length>650 ? d.evidence.slice(0,600)+'…（任务页可看全文）' : d.evidence);
       if (d.startupError) lines.push('  ' + d.startupError);
       if (d.turnError && (d.assignee !== focused || args.includes('--wave'))) lines.push('  ' + d.turnError);
+      if (d.replacedBy) lines.push('  后续任务 '+d.replacedBy);
       if (d.worktreeIssue) lines.push('  工作副本  ' + d.worktreeIssue);
       if (d.review) lines.push('  验收意见  ' + d.review);
     }
     if (hidden) lines.push('已汇总 ' + hidden + ' 份协作结果 · 在任务页查看交付');
     if (lines.length === 1 && deliveries.length && result.exitCode === 0) return '';
+    if (result.resumeOwner) lines.push('接续负责人  /task resume '+result.resumeOwner+'  然后 /auto --wave '+result.waveId);
     if (result.exitCode === 2) lines.push('处理后继续  /auto --wave ' + result.waveId);
     return lines.join('\n');
   }

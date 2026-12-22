@@ -57,7 +57,8 @@ export class WorkspaceStateStore extends SqlStore {
 
   /** Captures a consistent point-in-time snapshot (`snapshotSeq = N`) for `agora attach` catch-up. */
   buildSnapshot(scheduler: PoolStatusSnapshot, residentAgentIds: readonly string[] = [],
-    view?: 'tui' | 'refresh', queueReason?: (task:StoredTask)=>string|undefined): WorkspaceSnapshot {
+    view?: 'tui' | 'refresh', queueReason?: (task:StoredTask)=>string|undefined,
+    resumeOwner?: (task:StoredTask)=>boolean): WorkspaceSnapshot {
     return this.readSnapshot(() => {
       const snapshotSeq = this.getLatestWorkspaceSeq();
       const outputRows = view === 'refresh' ? [] : this.db.prepare(
@@ -113,6 +114,8 @@ export class WorkspaceStateStore extends SqlStore {
           const {artifactId: _id, ...delivery} = facts.get(task.taskId)!;
           Object.assign(task, delivery);
           if (task.status === 'failed') {
+            if (!stored.helper && resumeOwner?.(stored)) task.resumeOwner = true;
+            if (stored.helper?.replacement && stored.helper.replacement!=='pending') task.replacedBy=stored.helper.replacement;
             task.startupError = meta.get('startupError:' + task.taskId) as Task['startupError'];
             task.turnError = meta.get('turnError:' + task.taskId) as Task['turnError'];
           }

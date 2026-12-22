@@ -40,6 +40,16 @@ import {
 
 export interface CodexAdapterOptions extends StdioAdapterBaseOptions {}
 
+// A policy stop is terminal. Don't treat text inside the notice as a quota
+// signal or forward provider details, which may include submitted content.
+function policyStop(error: JsonObject | null) {
+  const info = error?.codexErrorInfo ?? error?.codex_error_info;
+  const kind = typeof info === 'string' ? info : Object.keys(asRecord(info) ?? {})[0];
+  return kind === 'cyberPolicy' || kind === 'cyber_policy' ||
+    (typeof error?.message === 'string' && /content was flagged for possible cybersecurity risk/i.test(error.message));
+}
+
+
 interface PendingCodexRequest extends PendingApprovalBase {
   readonly method: string;
   readonly params: JsonObject;
@@ -302,10 +312,11 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
             this.declineBufferedServerRequests(session, activeTurn);
             this.finalizeTurnUsageBaseline(session, activeTurn);
             const isRpc = error instanceof AdapterRpcError;
+            const refused = isRpc && policyStop({message:toErrorMessage(error)});
             if (!isRpc) session.reconciliationRequired = true;
             this.finishWith(hostSessionId, activeTurn, 'turn.failed', {
-              code: isRpc ? 'CODEX_TURN_START_REJECTED' : 'CODEX_TURN_START_OUTCOME_UNKNOWN',
-              message: toErrorMessage(error),
+              code: refused ? 'CODEX_CYBER_POLICY' : isRpc ? 'CODEX_TURN_START_REJECTED' : 'CODEX_TURN_START_OUTCOME_UNKNOWN',
+              message: refused ? 'Codex cyber_policy' : toErrorMessage(error),
               retriable: false,
               nativeStatus: isRpc ? 'rejected' : 'unknown',
               ...(isRpc ? {} : { executionOutcomeUnknown: true }),
@@ -733,9 +744,10 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
         });
       } else if (status === 'failed') {
         const err = asRecord(turn?.error);
+        const refused = policyStop(err);
         this.finishWith(session.hostSessionId, active, 'turn.failed', {
-          code: 'CODEX_TURN_FAILED',
-          message: typeof err?.message === 'string' ? err.message : 'Codex turn failed',
+          code: refused ? 'CODEX_CYBER_POLICY' : 'CODEX_TURN_FAILED',
+          message: refused ? 'Codex cyber_policy' : typeof err?.message === 'string' ? err.message : 'Codex turn failed',
           retriable: false,
           nativeStatus: status,
           ...cancelFlag,

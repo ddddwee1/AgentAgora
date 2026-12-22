@@ -1,6 +1,6 @@
 {
   "name": "@agora/protocol",
-  "version": "0.19.3",
+  "version": "0.19.4",
   "private": true,
   "files": ["dist", "!dist/.tsbuildinfo"],
   "type": "module",

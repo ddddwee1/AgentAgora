@@ -54,6 +54,9 @@ export function cancelled(hostSessionId: string, turnId: string, clock: Clock): 
 // RPC exceptions and subprocess stderr can contain credentials or local paths.
 export function turnFailure(event: AgoraEvent) {
   if (event.type !== 'turn.failed' || event.executionOutcomeUnknown) return;
+  if (event.code === 'CODEX_CYBER_POLICY') return 'Codex 因内容安全策略中止本轮（cyber_policy）。未自动重试或切换模型。';
+  if (event.code === 'CODEX_TURN_FAILED') return 'Codex 执行失败，未获得最终交付。';
+  if (event.code === 'CODEX_TURN_START_REJECTED') return 'Codex 拒绝启动本轮，未执行任务。';
   if (event.code === 'AGY_INVALID_ARGUMENT' || event.code === 'AGY_INCOMPLETE') return event.message;
 }
 

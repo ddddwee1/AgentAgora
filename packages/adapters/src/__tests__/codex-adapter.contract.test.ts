@@ -90,6 +90,30 @@ describe('CodexAppServerAdapter contract tests', () => {
     }
   });
 
+  it.each([
+    {codexErrorInfo:'cyberPolicy',message:'sensitive details and quota'},
+    {codex_error_info:'cyber_policy',message:'sensitive details'},
+    {message:'This content was flagged for possible cybersecurity risk. sensitive details'}
+  ])('keeps policy stops distinct, final, and free of provider text',async error=>{
+    const {spawnFn}=createFakeSpawn((conn,msg)=>{
+      if (msg.method==='initialize')conn.send({id:msg.id,result:{}});
+      if (msg.method==='thread/start')conn.send({id:msg.id,result:threadReply(msg,'example')});
+      if (msg.method==='turn/start'){
+        conn.send({id:msg.id,result:{turn:{id:'sample'}}});
+        conn.send({method:'turn/completed',params:{threadId:'example',turn:{id:'sample',status:'failed',error}}});
+      }
+    });
+    const adapter=new CodexAppServerAdapter({spawnFn});
+    await adapter.openSession({hostSessionId:'policy',principal:makePrincipal(),cwd:'/tmp/proj-a',
+      permissionMode:'yolo',systemPrompt:'',mcpServers:[]});
+    try {
+      const events=[];
+      for await (const event of adapter.startTurn('policy',{turnId:'one',prompt:'fixture'}))events.push(event);
+      expect(events.at(-1)).toMatchObject({type:'turn.failed',code:'CODEX_CYBER_POLICY',retriable:false});
+      expect(JSON.stringify(events)).not.toContain('sensitive');
+    } finally { await adapter.closeSession('policy'); }
+  });
+
   it('refuses an unexpected change to approval policy', async () => {
     const { spawnFn } = createFakeSpawn((conn, msg) => {
       if (msg.method === 'initialize') conn.send({ id: msg.id, result: {} });
