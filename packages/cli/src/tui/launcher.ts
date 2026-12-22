@@ -218,13 +218,13 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
       signal: foreground.signal,
       onResult: summary => {
         intervention = !!summary.messageId && (auto || args[0] === 'message');
-        const failed = summary.deliveries?.find(d => d.startupError || d.turnError);
+        const failed = summary.deliveries?.find(d => !d.replacedBy && (d.startupError || d.turnError));
         failure = summary.startupError ?? summary.turnError ?? failed?.startupError ?? failed?.turnError;
         delivered = auto && !!summary.waveId &&
           summary.status === 'succeeded' && summary.exitCode === 0 &&
           summary.reason === 'completed' && !!summary.deliveries?.some(d => d.status === 'succeeded') &&
-          !summary.deliveries.some(d=>d.checksPassed===false || d.assessment?.includes('failed'));
-        completed = delivered && !failure && !!summary.deliveries?.every(d => d.status === 'succeeded' &&
+          !summary.deliveries.some(d=>!d.replacedBy && (d.checksPassed===false || d.assessment?.includes('failed')));
+        completed = delivered && !failure && !!summary.deliveries?.every(d => d.replacedBy || d.status === 'succeeded' &&
           !d.worktreeIssue && !d.assessment?.some(v=>v!=='passed'));
       },
       stdout: value => {

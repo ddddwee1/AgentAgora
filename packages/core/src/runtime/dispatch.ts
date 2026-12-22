@@ -2,7 +2,7 @@ import { required, conflict, deny, fail, fields } from '../support.js';
 import { randomUUID } from 'node:crypto';
 import { AdapterCapabilityError, IsolationRequirementError, type AgentSessionProvider } from '@agora/adapters';
 import type {
-  AgentPrincipal, AgoraEvent, Attempt, EngineKind, ExecutionIntent, UserInputRecord,
+  AgentPrincipal, AgoraEvent, Assessment, Attempt, EngineKind, ExecutionIntent, UserInputRecord,
 } from '@agora/protocol';
 import { ApprovalHub, type UserInputPolicy } from '../approvals/approval-hub.js';
 import type { Clock } from '../clock.js';
@@ -524,6 +524,11 @@ export class TurnDispatcher {
         taskId,
         waveId: wave.waveId,
       };
+      // Only check receipts survive a yield, never command output. A later
+      // verification of the same name replaces the old result.
+      const checksKey='checkHandoff:'+taskId;
+      const priorChecks=store.getSetting<{revision:number;results:[string,{ok:boolean;version:string|null}][]}>(checksKey);
+      if (priorChecks?.revision===attempt.taskRevision) activeExec.checks=new Map(priorChecks.results);
       // A checkout-wide Git diff cannot establish which of two live
       // contributors authored a file. Do not attribute it to either one.
       if (targetDir) for (const other of sessions.activeTaskExecutions.values()) {
@@ -673,22 +678,46 @@ export class TurnDispatcher {
         throw new SimulatedCrashError(input.crashPoint);
       }
 
-      const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment } = await consumeTurn(this.host, stream, {
+      const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment: reported } = await consumeTurn(this.host, stream, {
         principal, bound, turnId, attemptId, waveId: wave.waveId,
         startedAt: attempt.startedAt, task: { taskId, pool },
       }, this.hooks.subscribers, this.hooks.userInputPolicy, ev => this.hooks.handleToolApproval(hostSessionId, attemptId, binding, ev));
 
       activeExec.settling = true;
-      if (activeExec.check) await activeExec.check.catch(() => {});
+      const background=activeExec.backgroundCheck;
+      if (background && activeExec.check && finalEv.type==='turn.completed') {
+        // Yield ONLY model capacity. The live attempt, cancellation signal,
+        // session, execution intent and directory lease still own the process.
+        safeReleaseLease();
+        const phase='后台检查 · '+background;
+        store.activity.set(taskId,{phase,since:attempt.startedAt,at:clock.now()});
+        store.appendEvent('task.check_waiting',{...context,waveId:wave.waveId,phase});
+      }
+      if (finalEv.type!=='turn.completed' && activeExec.check) activeExec.abortController.abort();
+      const check=await activeExec.check?.catch(()=>undefined);
       const answer = finalEv.type === 'turn.completed' ? finalEv.finalText?.trim() || lastMessage : undefined;
-      const next = finalEv.type === 'turn.completed'
-        ? activeExec.next ?? (question && !answer ? {action:'blocked',text:question.helper!.question!} : undefined)
+      let next = finalEv.type === 'turn.completed'
+        ? activeExec.next ?? (question && !answer ? {action:'blocked' as const,text:question.helper!.question!} : undefined)
         : undefined;
+      if (background && finalEv.type==='turn.completed' && !question && next?.action!=='blocked') {
+        const outcome=check?.ok ? '通过' : '未通过';
+        next={action:'continue',text:'后台检查 '+background+' '+outcome+
+          (check?.reused?'（已复用）':'')+' · '+(check?.version??'未绑定干净版本')+
+          (check?.ok?'。核对结果后继续。':'。请用同名 agora_check 加 offset=0 读本次日志。')+
+          '不要重复启动相同检查。'+(next?.text??'')};
+      }
+      const isolatedReview=taskBefore.readOnly && taskBefore.helper?.action==='review' && activeExec.checks?.size;
+      // A negative test result in a review copy is a valid review finding.
+      // Preserve its delivery; it must never be summarized as passing.
+      const assessment=isolatedReview && [...activeExec.checks!.values()].some(c=>!c.ok)
+        ? [...new Set<Assessment>(['failed',...(reported??[]).filter(v=>v!=='passed')])] : reported;
       const unconfirmed = needsConfirmation && !confirmed;
-      let observation = targetDir && answer && !question && !next && !unconfirmed && !outcomeUnknown &&
+      const observedDir=isolatedReview ? store.getSetting<string>('root') : targetDir;
+      let observation = observedDir && answer && !question && !next && !unconfirmed && !outcomeUnknown &&
         !store.listArtifacts(taskId).some(a => a.attemptId === attemptId) &&
         !store.listWaitGroups({taskId, status:'collecting'}).length
-        ? await observeDelivery(targetDir, activeExec) : null;
+        ? await observeDelivery(observedDir, activeExec) : null;
+      if (isolatedReview && observation?.paths.size) observation=null;
       if (observation?.paths.size && targetDir && this.host.parallel.state(taskId)?.requested && confirmed &&
           !assessment?.includes('failed') && !activeExec.abortController.signal.aborted &&
           ![...activeExec.checks?.values() ?? []].some(check=>!check.ok)) {
@@ -821,6 +850,9 @@ export class TurnDispatcher {
               : undefined;
             if (delivery && assessment && delivery!=='failed')
               store.setSetting('assessment:'+attemptId,assessment);
+            if (activeExec?.checks?.size) store.setSetting(checksKey,
+              finalEv.type==='turn.completed' && !delivery && (next || hasRemainingQueuedResume || task?.status==='waiting_dependency' || clarify)
+                ? {revision:attempt.taskRevision,results:[...activeExec.checks]} : undefined);
             if (delivery === 'delivered') this.host.waitGroupEngine.onTargetTaskSucceeded(taskId);
             else if (!clarify && delivery !== 'integrating' && task?.status === 'running') store.updateTask(taskId, { status: delivery === 'failed' ? 'failed' : status });
             else if (task?.status === 'paused' && task.prePauseStatus === 'running') {

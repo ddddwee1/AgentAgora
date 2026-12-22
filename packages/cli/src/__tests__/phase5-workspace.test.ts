@@ -1053,6 +1053,8 @@ it('allows a trusted ordinary reviewer to test a clean snapshot without writing 
   expect(errors).toEqual([]);
   expect(result.code,result.err).toBe(0);
   expect(seen).toEqual(['chief','main/expert','chief']);
+  expect(result.data.deliveries[1]).toMatchObject({checksPassed:false,assessment:['failed']});
+  expect(result.data.assessment).toEqual(['failed']);
   expect(git('rev-parse','HEAD')).toBe(version);
   expect(a.org.store.listWorktreeRecords()).toHaveLength(0);
 });
@@ -1995,4 +1997,80 @@ it('runs two experiments and two writers together and lets each save a separate 
   expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
   for (const name of ['probe1','probe2','edit1','edit2'])
     expect(readFileSync(join(root,'.agora/artifacts',name+'.md'),'utf8')).toBe('my report');
+});
+
+it.each([true,false])('keeps conflicting review verdicts visible until a linked recheck passes (linked %s)',async linked=>{
+  const a=await setup(true,false);
+  let prior='',last='',calls=0, reviews=0;
+  a.turns.mockImplementation(async c=>{
+    const actor=c.hostSessionId.split(':')[1]!;
+    const id=/\[\[agora:done:(task-[\w-]+)/.exec(c.prompt)![1]!;
+    let body='delivered';
+    if(actor==='chief'){
+      if(++calls<=3){
+        const req=a.collaborate(actor,{action:'review',agent:'expert',required:true,text:'verify version '+calls,
+          ...(calls>1 && linked && {followUp:last})});
+        last=req.taskIds[0]!;
+        if(calls===1)prior=last;
+      }
+    }else body=++reviews<=2?'### 评审结论：**FAIL**（修复输入校验）':'复审结论：PASS';
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:100,
+      finalText:body+'\n[[agora:done:'+id+'|passed]]'});
+  });
+  const r=await a.cli('auto','review changes','--chief');
+  expect(r.data.status).toBe('succeeded');
+  expect(r.data.assessment).toEqual(linked?['passed']:['failed']);
+  expect(r.data.deliveries[1].assessment).toEqual(['failed']);
+  expect(!!r.data.deliveries[1].replacedBy).toBe(linked);
+  expect(!!r.data.deliveries[2].replacedBy).toBe(linked);
+  expect(commandReceipt(['auto'],r.out,'chief').includes('FAIL')).toBe(!linked);
+  expect(a.org.store.listArtifacts(prior)[0]!.evidence).toContain('FAIL');
+});
+
+it('runs only locally registered project recipes and returns bounded output',async()=>{
+  const a=await setup(true);
+  const root=dirname(a.configFile), dir=join(root,'.agora','checks');
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,'small.py'),"print('x'*3000+'OK')");
+  writeFileSync(join(dir,'ci.sh'),"echo 'error: meaningful'; for i in {1..2}; do echo '"+'x'.repeat(2800)+"'; done; exit 1");
+  expect((await a.cli('checks')).data.checks).not.toContain('small.py');
+  expect(new Set((await a.cli('checks','refresh')).data.checks)).toEqual(new Set(['small.py','ci.sh']));
+  const results:unknown[]=[];
+  a.turns.mockImplementation(async c=>{
+    const member=a.org.store.getPrincipal('chief')!;
+    const ok=await a.org.verifyCurrentTask(member,'small.py');
+    results.push(ok);
+    writeFileSync(join(dir,'small.py'),"print('changed')");
+    await expect(a.org.verifyCurrentTask(member,'small.py')).rejects.toThrow();
+    await expect(a.org.verifyCurrentTask(member,'../ci.sh')).rejects.toThrow();
+    results.push(await a.org.verifyCurrentTask(member,'ci.sh'));
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:200,finalText:'failed'});
+  });
+  const r=await a.cli('auto','test','--chief');
+  expect(results).toMatchObject([{ok:true,output:expect.stringMatching(/OK$/)},{ok:false,output:expect.stringContaining('meaningful')}]);
+  expect((results[0] as {output:string}).output.length).toBeLessThan(500);
+  expect(r.data.status).toBe('failed');
+});
+
+it('resumes an interrupted owner with one operator command, keeps identity and does not replay failed work',async()=>{
+  const a=await setup(true);
+  let caller=0,child='';
+  a.turns.mockImplementation(async c=>{
+    const id=c.hostSessionId.split(':')[1]!;
+    if(id==='chief'){
+      if(++caller===1) child=a.collaborate(id,{action:'delegate',agent:'one',text:'initial'}).taskIds[0]!;
+      else if(caller===2)a.collaborate(id,{action:'delegate',agent:'one',text:'remaining independent work',taskIds:[child]});
+    }else if(caller===1){
+      c.emit({type:'turn.failed',code:'CODEX_CYBER_POLICY',message:'raw text',hostSessionId:c.hostSessionId,turnId:c.turnId,retriable:false,timestamp:100});
+      return;
+    }
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:150,finalText:'completed'});
+  });
+  const first=await a.cli('auto','do work','--chief');
+  expect(first.data.resumeOwner).toBeTruthy();
+  const r=await a.cli('task','resume',first.data.resumeOwner,'--run');
+  expect(r.data).toMatchObject({waveId:first.data.waveId,status:'succeeded'});
+  expect(a.org.store.listAttempts(child)).toHaveLength(1);
+  expect((await a.cli('task','resume',first.data.resumeOwner,'--run')).code).not.toBe(0);
+  expect(caller).toBe(3);
 });

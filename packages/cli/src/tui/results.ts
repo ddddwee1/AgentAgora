@@ -85,13 +85,13 @@ export function commandReceipt(args: string[], output: string, focused?: string)
     const completed = new Set(deliveries.filter(d => d.status === 'succeeded' && d.evidence).map(d => d.taskId));
     // A successful parent has already summarized its helpers. Never copy their prompts and
     // reports into the conversation. Keep failures visible and JSON receipts lossless.
-    const visible = deliveries.filter(d => !d.parentTaskId || !completed.has(d.parentTaskId) ||
-      d.status !== 'succeeded' || d.assessment?.some(s=>s!=='passed') || d.startupError || d.worktreeIssue);
+    const visible = deliveries.filter(d => !d.replacedBy && (!d.parentTaskId || !completed.has(d.parentTaskId) ||
+      d.status !== 'succeeded' || d.checksPassed===false || d.assessment?.some(s=>s!=='passed') || d.startupError || d.worktreeIssue));
     const hidden = deliveries.length - visible.length;
     const lines = [(waveLabels[result.status] ?? result.status) + ' · ' + result.waveId];
     for (const d of visible) {
       if (d.assignee === focused && d.evidence && d.verdict === 'delivered' && d.status === 'succeeded' &&
-          !d.assessment?.some(s=>s!=='passed') && !d.startupError && !d.worktreeIssue && !d.review && !args.includes('--wave')) continue;
+          d.checksPassed!==false && !d.assessment?.some(s=>s!=='passed') && !d.startupError && !d.worktreeIssue && !d.review && !args.includes('--wave')) continue;
       const label = d.title?.replace(/\s+/g, ' ').trim();
       const brief = label?.length > 96 ? label.slice(0, 95) + '…' : label;
       lines.push([d.optional && '可选协作', !d.verdict && taskLabels[d.status], d.assignee, brief, d.version].filter(Boolean).join(' · '));
@@ -100,13 +100,12 @@ export function commandReceipt(args: string[], output: string, focused?: string)
       if (d.evidence && focused !== d.assignee) lines.push(d.evidence.length>650 ? d.evidence.slice(0,600)+'…（任务页可看全文）' : d.evidence);
       if (d.startupError) lines.push('  ' + d.startupError);
       if (d.turnError && (d.assignee !== focused || args.includes('--wave'))) lines.push('  ' + d.turnError);
-      if (d.replacedBy) lines.push('  后续任务 '+d.replacedBy);
       if (d.worktreeIssue) lines.push('  工作副本  ' + d.worktreeIssue);
       if (d.review) lines.push('  验收意见  ' + d.review);
     }
     if (hidden) lines.push('已汇总 ' + hidden + ' 份协作结果 · 在任务页查看交付');
     if (lines.length === 1 && deliveries.length && result.exitCode === 0) return '';
-    if (result.resumeOwner) lines.push('接续负责人  /task resume '+result.resumeOwner+'  然后 /auto --wave '+result.waveId);
+    if (result.resumeOwner) lines.push('接续目标  /task resume '+result.resumeOwner+' --run');
     if (result.exitCode === 2) lines.push('处理后继续  /auto --wave ' + result.waveId);
     return lines.join('\n');
   }
@@ -146,4 +145,49 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   if (result.project?.projectId) return '项目 ' + result.project.projectId + ' · ' + result.project.status;
   if (result.worker?.agentId) return '已添加成员 ' + result.worker.agentId;
   return text;
+}
+
+// Derive progress once per task snapshot, before the web view pages history.
+// Never turn the number of assignments into a predicted completion percentage.
+export function goalOverview(tasks:readonly Task[] = []) {
+  const finished=(t:Task)=>['succeeded','cancelled','failed','timed_out'].includes(t.status);
+  let latest:Task | undefined;
+  for (const t of tasks) {
+    if (!latest || (finished(latest) && !finished(t)) ||
+        (finished(latest)===finished(t) && t.updatedAt>=latest.updatedAt)) latest=t;
+  }
+  if (!latest) return;
+  const waveId=latest.waveId;
+  const group=tasks.filter(t=>t.waveId===waveId);
+  const root=group.find(t=>!t.requestedBy) ?? group[0]!;
+  const current=group.filter(t=>!t.replacedBy);
+  const pending=current.filter(t=>!finished(t));
+  const active=pending.filter(t=>t.status==='running');
+  const waiting=pending.filter(t=>t.status!=='running');
+  const attention=pending.some(t=>['awaiting_review','awaiting_human','needs_reconciliation'].includes(t.status));
+  const exceptions=current.filter(t=>t.checksPassed===false || t.assessment?.some(v=>v!=='passed'));
+  const label=attention ? '待处理' : active.length ? '进行中' : pending.length ?
+    (pending.every(t=>t.status==='paused')?'已暂停':'等待中') :
+    current.some(t=>t.required && t.status==='failed') ? '失败' :
+    current.every(t=>t.status==='cancelled') ? '已取消' :
+    current.some(t=>t.status!=='succeeded' && t.required) || exceptions.length ? '有例外' : '已交付';
+  const recent=current.filter(t=>finished(t)).sort((a,b)=>b.updatedAt-a.updatedAt);
+  const highlights=[...active,...waiting,...recent].slice(0,5).map(t=>t.taskId);
+  return {waveId,rootId:root.taskId,label,open:!!pending.length,title:root.title.replace(/\s+/g,' ').slice(0,120),
+    started:group.reduce((v,t)=>Math.min(v,t.createdAt),root.createdAt),
+    updated:group.reduce((v,t)=>Math.max(v,t.updatedAt),root.updatedAt),
+    delivered:current.filter(t=>t.status==='succeeded').length,total:current.length,
+    active:new Set(active.map(t=>t.assignee)).size,members:new Set(group.map(t=>t.assignee)).size,
+    waiting:waiting.length,highlights};
+}
+
+export function goalTime(g:NonNullable<ReturnType<typeof goalOverview>>,tasks:readonly Task[],
+  activity:Record<string,{at:number}> | undefined,now:number) {
+  const age=(ms:number)=>{
+    const sec=Math.max(0,Math.floor(ms/1000));
+    return sec<60 ? sec+'秒' : sec<3600 ? Math.floor(sec/60)+'分' : Math.floor(sec/3600)+'时'+Math.floor(sec%3600/60)+'分';
+  };
+  const updated=tasks.reduce((ts,t)=>t.waveId===g.waveId && t.status==='running' ?
+    Math.max(ts,activity?.[t.assignee]?.at ?? t.activity?.at ?? 0) : ts,g.updated);
+  return age((g.open?now:g.updated)-g.started)+(g.open?' · '+age(now-updated)+'前更新':'');
 }

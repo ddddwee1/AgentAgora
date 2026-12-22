@@ -1,4 +1,4 @@
-import { deliveryLabel, taskLabel } from './results.js';
+import { deliveryLabel, taskLabel, type goalOverview } from './results.js';
 import type { Task } from '@agora/protocol';
 import { randomUUID } from 'node:crypto';
 
@@ -42,15 +42,16 @@ export class RemoteBatch {
     return encoded;
   }
 
-  page(tasks: readonly Task[], visible: number) {
+  page(tasks: readonly Task[], visible: number, goal?: ReturnType<typeof goalOverview>) {
     let pages = this.pages.get(tasks);
     if (!pages) { pages = new Map(); this.pages.set(tasks, pages); }
     let result = pages.get(visible);
     if (!result) {
-      const done: Task[] = [], active: Task[] = [];
-      for (const t of tasks) (finished.has(t.status) ? done : active).push(t);
-      // Active tasks always take precedence on the first page.
-      result = JSON.stringify(done.concat(active).slice(-visible).map(t =>
+      const done: Task[] = [], active: Task[] = [], pinned: Task[] = [];
+      const keep=goal && tasks.length>size ? new Set([goal.rootId,...goal.highlights]) : undefined;
+      for (const t of tasks) (keep?.has(t.taskId) ? pinned : finished.has(t.status) ? done : active).push(t);
+      // Always send the rows that the overview opens, including a long-running owner.
+      result = JSON.stringify(done.concat(active,pinned).slice(-visible).map(t =>
         t.deliveryState || t.status==='running' || (t.status === 'ready' && t.progress?.turns) ?
           {...t, statusLabel:taskLabel(t), deliveryLabel:deliveryLabel(t) || undefined} : t));
       pages.set(visible, result);
@@ -92,7 +93,7 @@ export class RemoteView {
       this.page = undefined;
       this.taskSeq = seq;
     }
-    this.page ??= batch.page(tasks, this.visible);
+    this.page ??= batch.page(tasks, this.visible, current.goal as ReturnType<typeof goalOverview>);
     const fields: string[] = [];
     let changed = false;
     const add = (key: string, json: string) => {

@@ -16,7 +16,7 @@ import { ParallelWorktrees } from '../worktree/parallel-worktrees.js';
 import { type WorktreeManager } from '../worktree/worktree-manager.js';
 import {
   findResumeTargetsInvalidation,
-  acceptedDependencyResults, visibleResults,
+  acceptedDependencyResults, visibleResults, findTargetTaskInvalidation,
 } from '../waitgroup/waitgroup-engine.js';
 import { formatHumanAnswersSuffix } from './turn-stream.js';
 import type { SessionRegistry } from './sessions.js';
@@ -97,7 +97,7 @@ export class WaveDriver {
     const waitForCompletion = () => new Promise<void>(resolve => {
       const unsubscribe = this.context.host.subscribe({onPersistentEvent: ev => {
         if (ev.payload.waveId !== waveId) return;
-        if ((ev.eventType === 'task.created' && ev.payload.background === true) ||
+        if (ev.eventType==='task.check_waiting' || (ev.eventType === 'task.created' && ev.payload.background === true) ||
             (ev.eventType === 'task.updated' && ev.payload.status === 'ready' &&
               (ev.payload.repoWrite === false || ['paused','awaiting_human','waiting_dependency'].includes(String(ev.payload.previousStatus))))) wake?.();
       }});
@@ -372,12 +372,27 @@ export class WaveDriver {
     const full=task.acceptanceCriteria;
     const promptBody=full && full.startsWith(task.title.replace(/…$/,'')) ? full :
       task.title + (full ? ' | criteria: '+full : '');
-    let prompt = '[TASK] ' + promptBody;
     const next = this.context.host.store.getSetting<string>('nextStep:' + task.taskId);
+    const continued=!ctx.freshSession && (mode==='resume' || !!next) && !this.context.host.store.getSetting('consult:'+task.taskId);
+    let prompt = '[TASK] ' + (continued && promptBody.length>1024
+      ? task.title.slice(0,160)+'… | 原验收要求不变，agora_context(view="assignment") 可查完整任务。'
+      : promptBody);
     if (next) prompt += ' | 接上轮继续执行，避免重复已完成操作。上轮记录 ' + JSON.stringify(next);
     const helper = task.helper;
+    if (helper?.followUp) {
+      const previous=this.context.host.store.getTask(helper.followUp);
+      const report=previous && previous.waveId===task.waveId && previous.projectId===task.projectId &&
+        previous.assignee===task.assignee && previous.projectEpoch===task.projectEpoch &&
+        this.context.host.store.listArtifacts(previous.taskId).at(-1);
+      if (report && report.artifactId===helper.priorArtifact && !findTargetTaskInvalidation(this.context.host.store,helper.followUp)) {
+        prompt+=' | 上次交付 '+JSON.stringify({taskId:helper.followUp,evidenceRef:report.artifactId,
+          version:report.versionRef,assessment:this.context.host.store.getSetting('assessment:'+report.attemptId),
+          preview:report.evidence?.slice(0,384)})+'。按本次任务的范围和验收要求执行。';
+        if (helper.action==='review') prompt+='复审核对原问题、修复和影响范围。避免重审无关代码，发现新的实质风险可扩大范围。注明已关闭和仍存在的问题，非阻断建议单列。';
+      } else prompt+=' | 上次引用已变化，请重新核实，勿沿用原结论。';
+    }
     if (helper?.action === 'review') {
-      prompt += ' | 先给结论、依据和未核实项。按指定范围复核变化与分歧。仅审材料时直接依据所给内容，无需查环境或历史。需查实现或全面复审时按需核实。';
+      prompt += ' | 先给验收结论、阻断项的复现依据和未核实项。验收标记反映被审对象，报告已写完不代表通过。可向实现者直接反馈。仅审材料时直接依据所给内容，无需查环境或历史。需查实现或全面复审时按需核实。';
     }
     if (helper?.itemId) {
       const {store} = this.context.host;
@@ -406,7 +421,7 @@ export class WaveDriver {
     const readOnly = this.context.host.isReadOnlyTask(task);
     if (taskChecks(this.context.host.store,task,readOnly).length) {
       prompt += readOnly ? ' | 只读评审。可用 agora_check 在临时副本验证干净提交，失败时报告原因。' :
-        ' | 根目录检查可用 agora_check，同一干净版本可复用。';
+        ' | 根目录已登记的本机检查用 agora_check，长检查可传 background:true，无需轮询。';
     } else if (readOnly) prompt += this.context.host.canSaveDocument(task.assignee, task)
       ? ' | 只读汇总。可用 agora_board 保存共享报告，不修改源码。'
       : ' | 只读任务。不要修改文件或执行写入构建。避免依赖临时文件的脚本，明确区分静态分析、实测和受限未测项。';

@@ -16,7 +16,7 @@ import { AgoraCoreError, EntityNotFoundError, PolicyForbiddenError, StaleGenerat
 import { DirectoryWriteLockManager } from './locks/directory-write-lock.js';
 import { cleanScratch } from './runtime/scratch.js';
 import { canWriteTask, writeRoot } from './runtime/write-scope.js';
-import { canCheckCopy, runCheck } from './runtime/checks.js';
+import { canCheckCopy, runCheck, taskChecks } from './runtime/checks.js';
 import { requireModel } from './org/staffing.js';
 import { queueReviewSummary } from './runtime/collaborate.js';
 import { OrgEvolutionService } from './org/evolution.js';
@@ -89,6 +89,9 @@ export class AgoraOrchestrator {
   private readonly sessions = new SessionRegistry(this, () => this.notifyWaveWakeups());
   private draining?: Set<string>;
   private libraryReads = new AbortController();
+  // Raw output belongs only to the running task. Keep a bounded tail in RAM
+  // across model turns, never in the event stream or workspace snapshots.
+  private readonly checkLogs = new Map<string,{waveId:string; revision:number; name:string; output:string; truncated:boolean}>();
   private readonly activeWaveRuns = new Map<string, { promise: Promise<WaveRunSummary>; controller: AbortController }>();
   private readonly waveWakeupResolvers = new Set<() => void>();
   private readonly cancellingWaves = new Set<string>();
@@ -916,10 +919,11 @@ export class AgoraOrchestrator {
     });
   }
 
-  async verifyCurrentTask(principal: AgentPrincipal, name: string, fresh = false) {
+  async verifyCurrentTask(principal: AgentPrincipal, name: string, fresh = false, background=false,
+    page?:{offset:number;limit:number}) {
     const caller = this.policyGate.assertPrincipalActive(principal);
     const exec = [...this.sessions.activeTaskExecutions.values()].find(e => e.agentId === caller.agentId && e.turnDispatched);
-    if (!exec || exec.settling || exec.check || exec.abortController.signal.aborted || exec.principalGeneration !== caller.generation)
+    if (!exec || exec.settling || exec.abortController.signal.aborted || exec.principalGeneration !== caller.generation)
       throw new PolicyForbiddenError('检查需要当前任务的执行权');
     const task = required(this.store.getTask(exec.taskId), 'Task', exec.taskId);
     const copy = canCheckCopy(this.store, task) === true;
@@ -928,15 +932,49 @@ export class AgoraOrchestrator {
         this.isReadOnlyTask(task) || !this.store.listDirectoryLocks().some(lock=>lock.targetDir===cwd && lock.status==='held' && lock.attemptId===exec.attemptId) ||
         !canWriteTask(this.store, task, caller, cwd)))
       throw new PolicyForbiddenError('当前任务不可运行本机检查');
-    exec.check = runCheck(this.store, cwd, task.waveId, name, exec.abortController.signal, fresh, copy);
-    try {
-      const result = await exec.check;
-      if (!copy) (exec.checks ??= new Map()).set(name, { ok: result.ok, version: result.version });
-      this.store.setSetting('checkResult:' + task.taskId, { name, ok: result.ok, reused: !!result.reused });
-      this.store.appendEvent('task.checked', { taskId: task.taskId, attemptId: exec.attemptId,
-        waveId: task.waveId, name, passed: result.ok, cached: !!result.reused, version: result.version });
+    if (page) {
+      const log=this.checkLogs.get(task.taskId);
+      if (exec.check || !log || log.name!==name || log.revision!==task.revision)
+        deny('当前任务没有这项已结束的检查日志，读取日志不会重新执行。');
+      const {offset,limit}=page;
+      if (background || fresh || !Number.isSafeInteger(offset) || offset<0 || !Number.isSafeInteger(limit) || limit<1)
+        deny('读取日志请只传检查名、非负 offset 和正整数 limit');
+      const end=Math.min(offset+Math.min(limit,4096),log.output.length);
+      return {name,offset,output:log.output.slice(offset,end),total:log.output.length,truncated:log.truncated,
+        ...(end<log.output.length && {nextOffset:end})};
+    }
+    // A foreground call for a running background check collects the same
+    // result. There is at most one process per attempt and no polling loop.
+    if (exec.check) {
+      if (exec.backgroundCheck!==name || fresh || background)
+        throw new PolicyForbiddenError('本轮已有检查在执行');
+      try { return await exec.check; }
+      finally { exec.check=undefined; exec.backgroundCheck=undefined; }
+    }
+    const run = async () => {
+      this.checkLogs.delete(task.taskId);
+      const result=await runCheck(this.store,cwd,task.waveId,name,exec.abortController.signal,fresh,copy,
+        (output,truncated)=>this.checkLogs.set(task.taskId,{waveId:task.waveId,revision:task.revision,name,output,truncated}));
+      (exec.checks ??=new Map()).set(name,{ok:result.ok,version:result.version});
+      this.store.setSetting('checkResult:'+task.taskId,{name,ok:result.ok,reused:!!result.reused});
+      this.store.appendEvent('task.checked',{taskId:task.taskId,attemptId:exec.attemptId,
+        waveId:task.waveId,name,passed:result.ok,cached:!!result.reused,version:result.version});
       return result;
-    } finally { exec.check = undefined; }
+    };
+    if (background) {
+      if (!taskChecks(this.store,task,copy).includes(name) || this.parallel.state(task.taskId)?.verify)
+        throw new PolicyForbiddenError('请选择本任务已登记的检查');
+      exec.backgroundCheck=name;
+      exec.check=run().catch(()=>{
+        (exec.checks ??=new Map()).set(name,{ok:false,version:null});
+        this.store.setSetting('checkResult:'+task.taskId,{name,ok:false,reused:false});
+        return {name,ok:false,version:null,output:'检查未完成，请核对登记、依赖与版本。',isolated:copy};
+      });
+      return {name,background:true,ok:undefined,next:'可并行做无关工作。结束本轮后自动回传结果，或同名同步调用一次收取。'};
+    }
+    exec.check=run();
+    try { return await exec.check; }
+    finally { exec.check=undefined; }
   }
 
   commitCurrentTask(principal: AgentPrincipal, files: string[], message: string) {
@@ -1135,6 +1173,7 @@ export class AgoraOrchestrator {
     }).finally(() => {
       if (this.activeWaveRuns.get(waveId)?.promise === promise) {
         this.activeWaveRuns.delete(waveId);
+        for (const [id,log] of this.checkLogs) if (log.waveId===waveId) this.checkLogs.delete(id);
       }
     });
     this.activeWaveRuns.set(waveId, { promise, controller });

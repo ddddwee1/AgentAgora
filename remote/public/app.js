@@ -521,6 +521,7 @@ function renderRoster() {
 }
 const elapsed = ms => {
   const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec>=3600) return Math.floor(sec/3600)+' 时 '+Math.floor(sec%3600/60)+' 分';
   return sec < 60 ? sec + ' 秒' : Math.floor(sec / 60) + ' 分 ' + sec % 60 + ' 秒';
 };
 const quantity = n => n == null ? '—' : n.toLocaleString();
@@ -552,7 +553,7 @@ function showLiveWork() {
   const since = detail?.since ?? task?.updatedAt;
   const age = Date.now() - (detail?.at ?? since);
   const view = [name(id), detail?.phase ?? task.queueReason ?? taskLabel(task), elapsed(Date.now() - since)];
-  if (detail) view.push(age >= 120000 ? elapsed(age) + '无新进展' : elapsed(age) + '前更新');
+  if (detail) view.push(age >= 120000 ? elapsed(age) + '未收到新事件' : elapsed(age) + '前更新');
   if (task?.title) view.push(task.title.slice(0, 90));
   strip.hidden = false;
   const line = view.join(' · ');
@@ -562,7 +563,7 @@ function showLiveWork() {
     button('详情', () => task ? modal('任务详情', taskCard(task)) : selectAgent(id), 'secondary'));
   strip.classList.toggle('quiet', age >= 120000);
 }
-setInterval(() => { if (!document.hidden && state && host) showLiveWork(); }, 5000);
+setInterval(() => { if (!document.hidden && state && host) {showLiveWork();refreshGoalTime();} }, 5000);
 
 let requestedReport;
 function briefTitle(title) {
@@ -594,7 +595,7 @@ function taskCard(task) {
     task.startupError && p(task.startupError, 'danger'),
     task.turnError && p(task.turnError, 'danger'),
     task.replacedBy && p('关联后续任务 '+task.replacedBy),
-    task.resumeOwner && p('只恢复负责人，保留已交付结果。恢复后选择「继续目标」。'),
+    task.resumeOwner && p('接续时只唤醒负责人，保留已交付结果。'),
     task.readOnly && tag('只读任务'),
     task.worktree && p(`${task.worktree.id} · ${WORKTREE_PHASES[task.worktree.phase]}`),
     task.worktree?.issue && p(task.worktree.issue, 'warn'),
@@ -606,16 +607,50 @@ function taskCard(task) {
       button('查看执行人', () => selectAgent(task.assignee)),
       button('补充要求', () => { closeModal(); selectAgent(task.assignee); compose('message'); }, 'secondary'),
       button('查看改动', () => action(['changes', '--project', task.projectId], task.assignee), 'secondary'),
-      task.resumeOwner && taskCmd('恢复负责人', 'resume'),
+      task.resumeOwner && confirmBtn('接续原目标', '接续原目标', task.title, () => action(['task', 'resume', task.taskId, '--run'], task.assignee)),
       task.status === 'paused' && taskCmd('恢复', 'resume'),
       ...(ACTIVE_STATUSES.has(task.status) ? [taskCmd('暂停', 'pause'), taskCmd('取消任务', 'cancel')] : []),
       !task.resumeOwner && !task.startupError && !task.turnError && confirmBtn('继续目标', '继续执行', task.waveId, () => action(['auto', '--wave', task.waveId], 'chief')),
     ),
   );
 }
+// The desktop computes counts before paging. Only age needs a local clock.
+function refreshGoalTime() {
+  const g=state?.goal, clock=$('summary').querySelector('.goalTime');
+  if (!g || !clock) return;
+  let at=g.updated;
+  for (const task of state.tasks ?? []) {
+    if (task.waveId===g.waveId && task.status==='running')
+      at=Math.max(at,state.activity?.[task.assignee]?.at ?? task.activity?.at ?? 0);
+  }
+  const now=Date.now();
+  clock.textContent=elapsed((g.open?now:g.updated)-g.started)+(g.open?' · '+elapsed(now-at)+'前更新':'');
+}
+function goalCard(g,tasks) {
+  const meter=Object.assign(el('progress','goalMeter'),{max:g.total,value:g.delivered});
+  meter.setAttribute('aria-label','本目标已交付任务');
+  const byId=new Map(tasks.map(t=>[t.taskId,t]));
+  const rows=g.highlights.map(id=>byId.get(id)).filter(Boolean);
+  const tone=['失败','待处理','有例外'].includes(g.label)?'warn':'good';
+  return div('goalCard',
+    div('row',el('b','','目标概览'),gap(),tag(g.label,tone)),
+    byId.has(g.rootId) ? button(g.title,()=>modal('任务详情',taskCard(byId.get(g.rootId))),'goalTitle')
+      : el('h3','goalTitle',g.title),
+    el('small','goalTime'),meter,
+    div('goalNumbers',el('span','','已交付 '+g.delivered+'/'+g.total),
+      el('span','','活跃 '+g.active+'/'+g.members),el('span','','等待 '+g.waiting)),
+    ...rows.map(t=>{
+      const phase=t.status==='running' && (state.activity?.[t.assignee]?.phase ?? t.activity?.phase);
+      const text=phase || t.queueReason || taskLabel(t);
+      return button(div('goalRow',div('row',el('b','',name(t.assignee)),gap(),
+        el('small',statusTone(t.assessment?.some(v=>v!=='passed')?'attention':t.status),text)),
+        el('small','',briefTitle(t.title))),()=>modal('任务详情',taskCard(t)),'goalLink');
+    })
+  );
+}
 function renderSummary() {
   const s = state.scheduler, tasks = state.tasks || [];
-  if (!dirty('summary', [s, tasks, state.usage,state.activity])) return;
+  if (!dirty('summary', [s, tasks, state.goal, state.usage,state.activity])) return;
   const expanded = $('summary').querySelector('details')?.open;
   const activeCount = s.interaction.active + s.execution.active;
   const load = ['interaction', 'execution'].map((pool) => {
@@ -627,17 +662,21 @@ function renderSummary() {
     );
   });
   $('summary').replaceChildren(
-    div('row', el('h2', '', String(activeCount), el('small', '', '轮执行中')), gap(),
+    ...(state.goal ? [goalCard(state.goal,tasks)] : []),
+    div('row', el('h2', '', String(activeCount), el('small', '', '个模型轮次执行中')), gap(),
       tag(s.pendingApprovals ? `${s.pendingApprovals} 待审批` : '已连接', s.pendingApprovals ? 'warn' : 'good')),
     ...load,
     usageView(state.usage) ?? '',
   );
+  refreshGoalTime();
   if (expanded && $('summary').querySelector('details')) $('summary').querySelector('details').open = true;
-  $('recent').replaceChildren(...(tasks.length
-    ? tasks.slice(-5).reverse().map((t) =>
+  const shown=new Set(state.goal?.highlights);
+  const other=tasks.filter(t=>!shown.has(t.taskId));
+  $('recent').replaceChildren(...(other.length
+    ? other.slice(-5).reverse().map((t) =>
         listButton(briefTitle(t.title), `${t.queueReason || (t.status==='running' && state.activity?.[t.assignee]?.phase) || taskLabel(t)} · ${t.assignee}`, () => modal('任务详情', taskCard(t)), 'layers', '', statusTone(t.assessment?.some(s => s !== "passed") ? "attention" : t.status)),
       )
-    : [p('新任务将在这里显示。')]));
+    : [p(state.goal?'暂无其他任务。':'新任务将在这里显示。')]));
 }
 let catalogRequest;
 $('modal').addEventListener('close', () => { catalogRequest = undefined; });

@@ -1,4 +1,5 @@
 import { continuesTurn, conversationPage, dividerIndices, type TranscriptMessage } from './history.js';
+import { goalOverview } from './results.js';
 import { orgTree, type OrgTreeNode } from './org-tree.js';
 export type { OrgTreeNode } from './org-tree.js';
 import type {
@@ -48,6 +49,7 @@ export interface TuiViewState {
   readonly profiles?: WorkspaceSnapshot['profiles'];
   readonly models?: WorkspaceSnapshot['models'];
   readonly tasks?: WorkspaceSnapshot['tasks'];
+  readonly goal?: ReturnType<typeof goalOverview>;
   readonly usage?: WorkspaceSnapshot['usage'];
   readonly activity?: Record<string, { phase: string; at: number; since: number }>;
   readonly workspaceId: string;
@@ -138,6 +140,7 @@ export class TuiStreamStore {
   private renderVersion = 0;
   private flushTimer: ReturnType<typeof setInterval> | null = null;
   private transientDirty = false;
+  private goal?: ReturnType<typeof goalOverview>;
   private cachedViewState: TuiViewState | null = null;
 
   readonly metrics: TuiBackpressureMetrics;
@@ -192,6 +195,7 @@ export class TuiStreamStore {
   private syncSnapshot(snapshot: WorkspaceSnapshot, merge: boolean) {
     const { workspaceId, daemonEpoch, profiles, models, tasks, activeReorg } = snapshot;
     this.snapshot = { workspaceId, daemonEpoch, profiles, models, tasks, activeReorg, usage: snapshot.usage };
+    this.goal=goalOverview(tasks);
     this.lastSeq = Math.max(this.lastSeq, snapshot.snapshotSeq);
     this.scheduler = snapshot.scheduler;
     this.principals = snapshot.principals ?? (merge ? this.principals : []);
@@ -345,7 +349,7 @@ export class TuiStreamStore {
       return this.emitPriority();
     }
 
-    if (ev.eventType === 'turn.tool_completed' && agentId) {
+    if ((ev.eventType === 'turn.tool_completed' || ev.eventType === 'task.check_waiting') && agentId) {
       this.noteProgress(agentId, String(p.phase || '工具调用'), ev.createdAt);
       this.notifyListeners();
       return;
@@ -597,7 +601,7 @@ export class TuiStreamStore {
 
     const { workspaceId, daemonEpoch, profiles, models, tasks, activeReorg } = this.snapshot;
     this.cachedViewState = {
-      usage: this.snapshot.usage, activity: Object.fromEntries(this.activity),
+      goal:this.goal, usage: this.snapshot.usage, activity: Object.fromEntries(this.activity),
       workspaceId, daemonEpoch, profiles, models, tasks, activeReorg, lastSeq: this.lastSeq, scheduler: this.scheduler,
       orgNodes: this.orgNodes,
       retired: this.principals.filter(p => !p.active && p.role === 'worker').map(p => p.agentId),

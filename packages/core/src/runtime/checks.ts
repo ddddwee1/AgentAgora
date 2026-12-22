@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { WorkspaceStateStore } from '../store/state-store.js';
@@ -13,17 +13,35 @@ import { writeRoot } from './write-scope.js';
 
 export const checkNames = ['typecheck', 'build', 'test', 'verify'] as const;
 
-export function allowedChecks(root: string) {
-  const path = join(root, 'package.json');
+const digest = (text:string) => createHash('sha256').update(text).digest('hex');
+const recipe = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}\.(?:py|sh)$/;
+
+// Only an explicit local checks refresh pins additional project scripts.
+// Never execute a path, arguments, or shell text supplied by a tool caller.
+function script(root:string,name:string) {
+  if (!recipe.test(name)) return;
+  const file=join(root,'.agora','checks',name);
+  const st=lstatSync(file,{throwIfNoEntry:false});
+  if (!st?.isFile() || st.size>128*1024 || realpathSync(file)!==file || st.nlink!==1) return;
+  return readFileSync(file,'utf8');
+}
+
+export function allowedChecks(root:string, includeScripts=false) {
+  const checks: Record<string,string> = {};
+  const path = join(root,'package.json');
   try {
-    if (!lstatSync(path).isFile()) return {};
-    const scripts = JSON.parse(readFileSync(path, 'utf8'))?.scripts;
-    return Object.fromEntries(checkNames.filter(name => typeof scripts?.[name] === 'string')
-      .map(name => [name, createHash('sha256').update(scripts[name]).digest('hex')]));
-  } catch {
-    // Missing, inaccessible or incomplete manifests grant no host execution.
-    return {};
-  }
+    if (lstatSync(path).isFile()) {
+      const scripts=JSON.parse(readFileSync(path,'utf8'))?.scripts;
+      for (const name of checkNames) if (typeof scripts?.[name]==='string') checks[name]=digest(scripts[name]);
+    }
+  } catch { /* No valid package manifest. */ }
+  const dir=join(root,'.agora','checks');
+  if (includeScripts && lstatSync(dir,{throwIfNoEntry:false})?.isDirectory() && realpathSync(dir)===dir)
+    for (const name of readdirSync(dir).sort()) {
+      const source=script(root,name);
+      if (source) checks[name]=digest(source);
+    }
+  return checks;
 }
 
 // Reuse only clean, identical committed source in this checkout and this wave.
@@ -39,7 +57,7 @@ export function canCheckCopy(store: WorkspaceStateStore, task: StoredTask) {
   return task.readOnly && !store.getSetting('readOnly.wave:' + task.waveId) &&
     task.helper?.action === 'review' &&
     store.getProject(task.projectId)?.rootDir === store.getSetting('root') &&
-    Object.keys(store.getSetting('local.checks') ?? {}).length > 0;
+    checkNames.some(name=>!!store.getSetting<Record<string,string>>('local.checks')?.[name]);
 }
 
 // Keep the menu and the prompt aligned with the checks allowed for this checkout.
@@ -48,25 +66,33 @@ export function taskChecks(store:WorkspaceStateStore, task:StoredTask, readOnly:
   if (!scripts || task.repoWrite === false) return [];
   const agent=store.getPrincipal(task.assignee);
   if (!agent || (readOnly ? !canCheckCopy(store,task) : writeRoot(store,agent,task)!==store.getSetting('root'))) return [];
-  return checkNames.filter(name=>scripts[name]);
+  return Object.keys(scripts).filter(name=>checkNames.some(k=>k===name) || (!readOnly && recipe.test(name)));
 }
 
 export interface CheckResult { name: string; ok: boolean; output: string; version: string | null; reused?: boolean; isolated?: boolean }
 
 export async function runCheck(store: WorkspaceStateStore, cwd: string, waveId: string,
-  name: string, signal: AbortSignal, fresh: boolean, isolated = false): Promise<CheckResult> {
-  if (!checkNames.some(entry => entry === name)) invalid('UNKNOWN_CHECK', '请选择已登记的检查');
+  name: string, signal: AbortSignal, fresh: boolean, isolated = false,
+  retain?: (log:string, truncated:boolean)=>void): Promise<CheckResult> {
+  const sourceScript = !isolated && recipe.test(name) ? script(cwd,name) : undefined;
+  if (!sourceScript && !checkNames.some(entry=>entry===name)) invalid('UNKNOWN_CHECK','请选择已登记的检查');
   const approved = store.getSetting<Record<string,string>>('local.checks');
   if (!approved?.[name] ||
-      realpathSync(cwd) !== store.getSetting('root') || allowedChecks(cwd)[name] !== approved[name])
+      realpathSync(cwd) !== store.getSetting('root') || (sourceScript ? digest(sourceScript) : allowedChecks(cwd)[name]) !== approved[name])
     deny('本机未授权此项目脚本，或脚本已变化');
   const source = cwd;
   const version = await cleanHead(source, signal);
   if (isolated && (!version || (await gitRead(source, ['rev-parse','--show-toplevel'],signal)).trim() !== source))
     deny('隔离验证需要已提交且干净的仓库根目录，当前改动尚未验证');
-  const key = 'check:' + waveId + ':' + name;
-  const cached = store.getSetting<CheckResult>(key);
-  if (!fresh && version && cached?.version === version && cached.ok) return { ...cached, reused: true };
+  const manager=existsSync(join(source,'pnpm-lock.yaml')) ? 'pnpm' : 'npm';
+  const key = 'check:'+waveId+':'+name;
+  // A script may depend on devices and a Python environment that Git cannot
+  // identify. Only reuse package checks in the same execution environment.
+  const environment=digest(JSON.stringify([source,manager,process.execPath,process.version,process.env.PATH,
+    process.platform,process.arch,isolated,approved[name]]));
+  const cached = store.getSetting<CheckResult & {environment:string}>(key);
+  if (!sourceScript && !fresh && version && cached?.environment===environment && cached.version===version && cached.ok)
+    return {name,ok:true,output:'',version,reused:true,isolated};
   const home = mkdtempSync(join(tmpdir(), 'agora-check-'));
   const env = { PATH: process.env.PATH, HOME: home, TMPDIR: home, CI: 'true', NO_COLOR: '1',
     AGORA_HOME: join(home,'state'), AGORA_COMMONS_DIR: join(home,'commons'), AGORA_RUN_LIVE_PROBES: '0' };
@@ -78,11 +104,14 @@ export async function runCheck(store: WorkspaceStateStore, cwd: string, waveId: 
       if (await cleanHead(cwd, signal) !== version) deny('检查版本已变化，请重试');
       await installDependencies(cwd, signal, undefined, env);
     }
-    if (allowedChecks(cwd)[name] !== approved[name] || signal.aborted) deny('检查已取消或脚本发生变化');
-    const manager = existsSync(join(cwd, 'pnpm-lock.yaml')) ? 'pnpm' : 'npm';
+    if ((!sourceScript && allowedChecks(cwd)[name]!==approved[name]) || signal.aborted) deny('检查已取消或脚本发生变化');
+    const file=join(home,name);
+    if (sourceScript) writeFileSync(file,sourceScript,{mode:0o600,flag:'wx'});
     const result = await new Promise<CheckResult>((resolve, reject) => {
-      let output = '';
-      const child = spawn(manager, ['run', name], { cwd, shell: false, detached: process.platform !== 'win32',
+      let output = '', log = '', truncated = false;
+      let failure = '';
+      const bin=sourceScript ? (name.endsWith('.sh') ? '/bin/sh' : 'python3') : manager;
+      const child = spawn(bin, sourceScript ? [file] : ['run', name], { cwd, shell: false, detached: process.platform !== 'win32',
         env,
         stdio: ['ignore', 'pipe', 'pipe'] });
       const stop = () => {
@@ -90,22 +119,36 @@ export async function runCheck(store: WorkspaceStateStore, cwd: string, waveId: 
         try { process.kill(process.platform === 'win32' ? child.pid : -child.pid, 'SIGKILL'); } catch { /* exited */ }
       };
       const timer = setTimeout(stop, 20 * 60_000);
-      const collect = (chunk: Buffer) => { output = (output + chunk.toString()).slice(-2048); };
-      child.stdout.on('data', collect);
-      child.stderr.on('data', collect);
+      const collect = (part:string) => {
+        if (retain) {
+          const length=256*1024;
+          if (log.length+part.length>length) truncated=true;
+          log=(log+part).slice(-length);
+        }
+        if (!failure) failure=part.split('\n').find(l=>/\b(error|failed|failure|exception|traceback)\b/i.test(l))?.slice(0,380) ?? '';
+        output = (output + part).slice(-2048);
+      };
+      child.stdout.setEncoding('utf8').on('data', collect);
+      child.stderr.setEncoding('utf8').on('data', collect);
       signal.addEventListener('abort', stop, { once: true });
       if (signal.aborted) stop();
       child.on('error', reject);
       child.on('close', code => {
         clearTimeout(timer);
         signal.removeEventListener('abort', stop);
-        resolve({name, ok: code === 0 && !signal.aborted, output, version: null, isolated});
+        const ok=code===0 && !signal.aborted;
+        if (!signal.aborted) retain?.(log,truncated);
+        const tail=ok ? output.trimEnd().slice(-480) : output.trimEnd();
+        resolve({name,ok,output:!ok && failure && !tail.includes(failure) ? failure+'\n…\n'+tail.slice(-1616) : tail,version:null,isolated});
       });
     });
     if (version && await cleanHead(cwd, signal) === version && (!isolated || await cleanHead(source, signal) === version))
       result.version = version;
     if (isolated && !result.version) { result.ok = false; result.output += '\n版本变化，不能据此确认当前版本通过。'; }
-    store.setSetting(key, result.ok && result.version ? { ...result, output: '' } : undefined);
+    if (sourceScript && script(source,name)!==sourceScript) {
+      result.ok=false; result.version=null; result.output='检查脚本已变化，请重新登记并核验。';
+    }
+    if (!sourceScript) store.setSetting(key, result.ok && result.version ? { ...result, output:'',environment } : undefined);
     return result;
   } finally { rmSync(home, {recursive:true,force:true}); }
 }

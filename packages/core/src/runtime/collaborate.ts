@@ -69,7 +69,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       (args.projectId && args.projectId!==projectId)) invalid('INVALID_SCOPE','任务内请用完整成员名指定同伴');
   if (args.readOnly !== undefined && typeof args.readOnly!=='boolean') invalid('INVALID_SCOPE','readOnly 应为布尔值');
   const actorKey = formatAgentActorKey(actor.agentId);
-  const pending = { waiting:true, next:'已派单，结果会自动送达。执行情况查 agora_context。' };
+  const pending = { waiting:true, next:'本轮结束后等待并接续，无需查询进度。' };
   function wait(tasks: StoredTask[]) {
     org.waitGroupEngine.join(parent!, active!.turnId, tasks);
     return pending;
@@ -142,8 +142,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       }
       if (action === 'wait') {
         const group = store.listWaitGroups({taskId,originTurnId:active.turnId,status:'collecting'})[0];
+        const joined = new Set(store.listDependencies({requesterTaskId:taskId}).map(d=>d.targetTaskId));
         const ids = args.taskIds === undefined ? store.listTasks({waveId})
-          .filter(t=>t.helper?.parent===taskId && t.helper.background).map(t=>t.taskId) : names(args.taskIds);
+          .filter(t=>t.helper?.parent===taskId && t.helper.parentRevision===parent.revision && t.helper.background &&
+            !joined.has(t.taskId)).map(t=>t.taskId) : names(args.taskIds);
         if (!ids.length) return group ? pending : {waiting:false,results:[]};
         const tasks = ids.map(id => {
           const t = required(store.getTask(id), 'Task', id);
@@ -157,13 +159,15 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
             if (t.status !== 'succeeded') return {taskId:t.taskId, status:t.status};
             const a = store.listArtifacts(t.taskId).at(-1)!;
             // Synchronous pickup needs no future wakeup. Keep optional advice detached.
-            if (t.required) {
+            const long=(a.evidence?.length??0)>1024;
+            if (t.required && !long) {
               store.onAfterCommit(()=>org.noteReportRead(active.attemptId,a.artifactId));
               if (!group && t.helper?.background) store.updateTask(t.taskId,{helper:{...t.helper,background:false}});
             }
             return {taskId:t.taskId,author:t.assignee,versionRef:a.versionRef,
               assessment:store.getSetting('assessment:'+a.attemptId),
-              material:reviewMaterial(store,t,a.attemptId),evidence:store.readEvidence(a)};
+              material:reviewMaterial(store,t,a.attemptId),...(long ?
+                {evidenceRef:a.artifactId,preview:a.evidence?.slice(0,384)} : {evidence:store.readEvidence(a)})};
           })};
         }
         if (args.taskIds!==undefined) store.setSetting('waitSubset:'+active.turnId,true);
@@ -229,6 +233,21 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       if (args.worktree !== undefined && typeof args.worktree !== 'boolean') invalid('INVALID_WORKTREE','worktree 应为布尔值');
       if (args.scopeDir !== undefined && (readOnly || !write)) deny('scopeDir 仅用于可写委派');
       if (args.worktree && (readOnly || !write || args.scopeDir)) deny('独立副本仅用于整个仓库的可写任务');
+      // Required work can start immediately. Optional answers are collected by
+      // default so they aren't discarded when a short-lived caller finishes.
+      const mandatory = typeof args.required === 'boolean' ? args.required : write;
+      const background = args.wait === false || (args.wait === undefined && mandatory && action !== 'ask');
+      const prior = typeof args.followUp==='string' && store.getTask(args.followUp);
+      if (args.followUp!==undefined && (!prior || members.length!==1 || !prior.helper ||
+          prior.waveId!==waveId || prior.helper.action!==action || prior.helper.itemId!==itemId ||
+          Boolean(prior.readOnly)!==Boolean(!write || readOnly) || (prior.required && !mandatory) ||
+          prior.assignee!==members[0]!.agentId || prior.projectId!==members[0]!.projectId ||
+          prior.projectEpoch!==(members[0]!.projectEpoch??1) || prior.status!=='succeeded' ||
+          !(prior.helper.parent===taskId && prior.helper.parentRevision===parent.revision ||
+            prior.helper.parent===parent.helper?.followUp && store.getTask(prior.helper.parent)?.assignee===actor.agentId) ||
+          findTargetTaskInvalidation(store,prior.taskId)))
+        deny('followUp 只能关联自己在本目标派给同一成员的同类有效交付');
+      if (args.fresh!==undefined && typeof args.fresh!=='boolean') invalid('INVALID_ARGUMENT','fresh 应为布尔值');
       const ancestry = new Set<string>();
       for (let t: StoredTask | null = parent; t;) {
         if (ancestry.has(t.assignee)) deny('检测到协作循环');
@@ -251,10 +270,22 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         if (returned && (members.length!==1 || names(args.taskIds).length!==1 || returned.assignee!==m.agentId ||
             returned.helper!.action!==action || returned.projectId!==projectId || !(args.required ?? write)))
           deny('关联中断任务时，须由原成员单独承担同类必需交付');
+        let follow;
+        if (prior && prior.helper) {
+          const report=store.listArtifacts(prior.taskId).at(-1)!;
+          const usage=store.getSetting<import('@agora/protocol').WorkProgress>('usage:task:'+prior.taskId)?.engines;
+          const full=Object.values(usage ?? {}).some(u=>u.contextWindowSize && (u.contextUsedTokens??0)>=u.contextWindowSize*0.8);
+          const thread=prior.helper.thread ?? prior.taskId;
+          const reusable=action==='delegate' && !args.fresh && !full && writable && !prior.readOnly &&
+            prior.repoWrite!==false && repoWrite && !targetDir && !prior.targetDir && !args.worktree &&
+            !store.getSetting('autoTree:'+prior.taskId) &&
+            !store.listTasks({waveId}).some(t=>t.helper?.followUp===prior.taskId && t.helper.thread===thread);
+          follow={followUp:prior.taskId,priorArtifact:report.artifactId,...(reusable && {thread})};
+        }
         const task = store.createTask({ waveId, projectId, title: goal, acceptanceCriteria: goal, targetDir,
-          required: typeof args.required === 'boolean' ? args.required : write,
+          required: mandatory,
           helper: { parent: taskId, parentRevision: parent.revision, action, itemId, itemRevision,
-            background: args.wait === false, batchId: args.wait === false ? commandId : undefined },
+            background, batchId: background ? commandId : undefined, ...follow },
           assignee: m.agentId, repoWrite, readOnly: !writable });
         if (returned && task.required)
           store.updateTask(returned.taskId,{helper:{...returned.helper!, replacement:task.taskId}});
@@ -263,8 +294,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         return task;
       });
       org.parallel.allocate(tasks,args.worktree,taskId);
-      const receipt = args.wait === false ? {waiting:false,
-        next:'已派单，开始执行后才算启动。本轮可继续，必要结果自动送达。'} : wait(tasks);
+      const receipt = background ? {waiting:false,
+        next:'已派单。可继续其他工作或结束本轮，结果按批送达。仅需合并等待时使用 wait。'} : wait(tasks);
       return { ...receipt, phase:'assigned', taskIds:tasks.map(t=>t.taskId), ...(bindings.length && {members:bindings}) };
     } });
   return { replayed, ...result };

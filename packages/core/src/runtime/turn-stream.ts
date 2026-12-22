@@ -180,6 +180,16 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
   };
   const outcomeUnknown = (finalEv.type === 'turn.failed' || finalEv.type === 'turn.cancelled') && finalEv.executionOutcomeUnknown === true;
   const issue = finalEv.type === 'turn.failed' && !outcomeUnknown ? modelFailure(finalEv) : undefined;
+  // A delivery marker confirms receipt, not the verdict of an independent review.
+  // Only an explicit negative heading can veto a positive label. Never infer a pass.
+  if (confirmed && task && finalEv.type==='turn.completed') {
+    const owner=store.getTask(task.taskId);
+    const review=owner?.helper?.action==='review' || store.getSetting('consult:'+task.taskId);
+    const first=(finalEv.finalText || lastMessage || '').trim().split('\n',1)[0]!.replace(/[*#\x60_]/g,'').trim();
+    if (review && /^(?:(?:(?:评审|审查|复审|终审|验收|审核|签收)?结论|verdict)\s*[:：]\s*)?(?:FAIL(?:ED)?\b|不通过|未通过|不予通过|不予\s*PASS|拒绝通过)/i.test(first))
+      assessment=[...new Set<Assessment>(['failed',...(assessment??[])])];
+    if (assessment?.some(v=>v!=='passed')) assessment=assessment.filter(v=>v!=='passed');
+  }
   function persist() {
     if (task) store.activity.delete(task.taskId);
     if (outcomeUnknown) store.markInboxLeasesUnknown(turnId,'Turn finished with executionOutcomeUnknown');

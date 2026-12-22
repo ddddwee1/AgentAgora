@@ -14,12 +14,13 @@ it('keeps automatic results scoped to adoption and makes valid peer reports avai
   const auth = new AgentTokenAuthority('local-resume-history-test');
   let router!: RoleScopedMcpRouter;
   let token = '', oldRef = '', seen = '', old = '';
-  let index: unknown, page: unknown, sibling = '', own = '', shared = '';
+  let index: unknown, recent:unknown, page: unknown, sibling = '', own = '', shared = '';
   const denied: string[] = [];
   const mock = new ScriptedMockAdapter({ onTurn: async ctx => {
     seen = ctx.prompt;
     const read = (evidenceRef: string) => router.callTool(token, 'agora_context', { evidenceRef }) as { evidence: string };
     old = read(oldRef).evidence;
+    recent=router.callTool(token,'agora_context',{});
     index = router.callTool(token, 'agora_context', {view:'results'});
     sibling = read('unrelated').evidence;
     page = router.callTool(token,'agora_context',{evidenceRef:'unrelated',offset:123,limit:300});
@@ -50,7 +51,7 @@ it('keeps automatic results scoped to adoption and makes valid peer reports avai
     const other = orch.topologyManager.createProject(chief, 'project2', {
       projectId:'q',name:'Second',rootDir:root,engineKind:'scripted-mock',
     }).pmPrincipal;
-    for (const id of ['old','new','unrelated','private','other-wave','other-project','shared','own','stale','superseded']) {
+    for (const id of ['old','new','unrelated','private','other-wave','other-project','shared','own','stale','superseded','a4','a3','a2','a1']) {
       const assignee = id === 'own' ? pm.agentId : ['shared','other-project'].includes(id) ? other.agentId : worker.agentId;
       const child = store.createTask({taskId:id, waveId:['own','other-wave'].includes(id) ? previous : waveId,
         projectId:assignee === other.agentId ? 'q' : 'p',assignee,
@@ -82,18 +83,24 @@ it('keeps automatic results scoped to adoption and makes valid peer reports avai
     const batch = acceptedDependencyResults(store, store.getTask(taskId)!,
       new Set(store.listWaitGroups({taskId}).map(group => group.waitGroupId)));
     expect(batch).toHaveLength(3);
-    expect(batch.filter(row => 'evidenceRef' in row)).toHaveLength(2);
-    expect(JSON.stringify(batch).length).toBeLessThan(8500);
+    expect(batch.filter(row => 'evidenceRef' in row)).toHaveLength(3);
+    expect(JSON.stringify(batch).length).toBeLessThan(1800);
     expect(seen).toContain('"evidenceRef":"old"');
     expect(seen).not.toContain('result-old');
-    expect(seen.match(/result-new/g)).toHaveLength(600);
+    expect(seen).toContain('"evidenceRef":"new"');
+    expect(seen).toContain('result-new');
+    expect(seen.length).toBeLessThan(3000);
     expect(old).toBe('result-old'.repeat(600));
     expect(sibling).toBe('result-unrelated'.repeat(600));
     expect(page).toMatchObject({offset:123,total:sibling.length,evidence:sibling.slice(123,423)});
     expect(own).toBe('result-own'.repeat(600));
     expect(shared).toBe('result-shared'.repeat(600));
     expect(seen).not.toContain('unrelated');
-    expect(index).toEqual({results:['new','old','own','shared','unrelated'].map(evidenceRef =>
+    // Insertion order decides recency, including equal timestamps and non-monotonic task IDs.
+    const order=['old','new','unrelated','shared','own','a4','a3','a2','a1'];
+    expect(recent).toMatchObject({moreResults:'view=results',totalResults:order.length,
+      results:order.slice(-8).map(evidenceRef=>({evidenceRef}))});
+    expect(index).toEqual({results:order.map(evidenceRef =>
       expect.objectContaining({evidenceRef,adopted:['old','new','shared'].includes(evidenceRef)}))});
     expect(JSON.stringify(index)).not.toContain('result-');
     expect(denied).toEqual(['private','other-wave','other-project','stale','superseded','missing']);

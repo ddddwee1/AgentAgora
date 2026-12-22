@@ -111,13 +111,14 @@ export class RoleScopedMcpRouter {
         }
         if (Object.keys(args).some(k => k !== 'view' && k !== 'commandId' && k !== 'evidenceRef' &&
             !(args.evidenceRef !== undefined && (k === 'offset' || k === 'limit'))) ||
-            (view !== undefined && (args.evidenceRef !== undefined || typeof view !== 'string' || !['tasks','history','roster','results'].includes(view))))
-          throw new PolicyForbiddenError('请选择 tasks、history、roster、results 或单传 evidenceRef');
-        if (view === 'results' || args.evidenceRef !== undefined) {
+            (view !== undefined && (args.evidenceRef !== undefined || typeof view !== 'string' || !['assignment','tasks','history','roster','results'].includes(view))))
+          throw new PolicyForbiddenError('请选择 assignment、tasks、history、roster、results 或单传 evidenceRef');
+        if (view === 'assignment' || view === 'results' || args.evidenceRef !== undefined) {
           const task = execution && store.getTask(execution.taskId);
           if (!task || task.status !== 'running' || task.assignee !== principal.agentId ||
               (task.projectEpoch ?? 1) !== store.getProject(task.projectId)?.epoch)
             throw new PolicyForbiddenError('只可查询当前任务的协作记录');
+          if (view==='assignment') return {taskId:task.taskId,title:task.title,revision:task.revision,acceptanceCriteria:task.acceptanceCriteria};
           if (view === 'results') {
             const builds=sharedBuilds(store,task);
             return {results:visibleResults(store,task),...(builds.length && {builds})};
@@ -164,6 +165,9 @@ export class RoleScopedMcpRouter {
             .filter(t => chief || t.projectEpoch === (principal.projectEpoch ?? 1))
             .map(mapTask);
         }
+        const results=!activeConsultTaskId && execution && !view ? visibleResults(store,store.getTask(execution.taskId)!) : undefined;
+        const count=tasks.length;
+        if (!view && count>12) tasks=tasks.filter((t,i)=>i>=count-8 || t.status!=='succeeded');
         return {
           principal: {
             workspaceId: principal.workspaceId,
@@ -172,7 +176,8 @@ export class RoleScopedMcpRouter {
             projectId: principal.projectId,
           },
           activeExecution, tasks,
-          ...(!activeConsultTaskId && execution && !view && {results:visibleResults(store,store.getTask(execution.taskId)!)}),
+          ...(tasks.length<count && {moreTasks:'view=tasks',totalTasks:count}),
+          ...(results && {results:results.slice(-8),...(results.length>8 && {moreResults:'view=results',totalResults:results.length})}),
         };
       }
 
@@ -236,7 +241,15 @@ export class RoleScopedMcpRouter {
         return {replayed,...result};
       }
 
-      case 'agora_check': return org.verifyCurrentTask(principal, String(args.name), args.fresh === true);
+      case 'agora_check': {
+        if (Object.keys(args).some(k=>!['name','background','fresh','offset','limit','commandId'].includes(k)) ||
+            typeof args.name!=='string' || (args.background!==undefined && typeof args.background!=='boolean') ||
+            (args.fresh!==undefined && typeof args.fresh!=='boolean')) throw new PolicyForbiddenError('仅接受已登记的检查名和执行选项');
+        const {offset=0,limit=2048}=args;
+        if (typeof offset!=='number' || typeof limit!=='number') throw new PolicyForbiddenError('日志区间需要整数');
+        return org.verifyCurrentTask(principal,args.name,args.fresh===true,args.background===true,
+          args.offset!==undefined || args.limit!==undefined ? {offset,limit} : undefined);
+      }
       case 'agora_handoff': {
         if (action !== 'submit_artifact' || !execution || !org.parallel.state(execution.taskId)?.verify ||
             (args.taskId !== undefined && args.taskId !== execution.taskId) ||

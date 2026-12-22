@@ -2,10 +2,10 @@ import { confirming } from './delivery-fixture.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { remoteArgs } from '../tui/remote.js';
-import { commandReceipt } from '../tui/results.js';
+import { commandReceipt, goalOverview } from '../tui/results.js';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { ManualClock, openWorkspace, UserWorkspace } from '@agora/core';
+import { ManualClock, openWorkspace, UserWorkspace, allowedChecks } from '@agora/core';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
 
@@ -330,7 +330,7 @@ it('releases the only execution slot and resumes exactly once across a long seri
     if(rounds===32) return;
     rounds++;
     const request=call('review',{agent:'critic',text:'check pass '+rounds,required:true});
-    expect(request).toMatchObject({waiting:true});
+    expect(request).toMatchObject({waiting:false});
     expect(request).toMatchObject({taskIds:[expect.any(String)]});
     expect(call('wait',{})).toMatchObject({waiting:true});
   });
@@ -578,7 +578,7 @@ it('resumes each required background batch as a unit while a separate batch is s
       reports.push(received);
       if (reports.length===1) {
         for(const pair of [['one','two'],['three','four']])
-          call('delegate',{members:pair.map(id=>({id})),text:'work',wait:false});
+          expect(call('delegate',{members:pair.map(id=>({id})),text:'work'})).toMatchObject({waiting:false});
       } else if (reports.length===2) {
         expect(received).toEqual(['one','two']);
         call('review',{agent:'reviewer',text:'check first pair',required:true});
@@ -893,4 +893,165 @@ it('keeps a rejected peer steer queued and refuses to deliver it to an unrelated
   expect(delivery?.status).toBe('queued');
   expect(a.org.store.leaseInboxDeliveries({recipientAgentId:'main/b',generation:delivery!.generation,
     scopes:['project:main'],waveId:'other',turnLease:'next',leaseAttemptId:'next'})).toHaveLength(0);
+});
+
+it.each(['continue','fresh','crowded','review'] as const)('links scoped follow-ups and isolates %s sessions',async mode=>{
+  let previous='', count=0;
+  const a=fixture((id,call,prompt)=>{
+    const action=mode==='review'?'review':'delegate';
+    if(id==='chief'){
+      if(count===0){
+        previous=(call(action,{agent:'expert',text:'first task',required:true}) as {taskIds:string[]}).taskIds[0]!;
+      }else if(count===1){
+        const request={agent:'expert',text:'changed lines',required:true,followUp:previous};
+        if(mode==='crowded')a.org.store.setSetting('usage:task:'+previous,{engines:{test:{contextWindowSize:128,contextUsedTokens:124}}});
+        expect(()=>call(action,{...request,agent:'unrelated'})).toThrow();
+        expect(()=>call(action,{...request,followUp:'other'})).toThrow();
+        call(action,{...request,fresh:mode==='fresh'});
+      }
+    }else {
+      count++;
+      if(count===2){
+        expect(prompt).toContain('changed lines');
+        expect(prompt).toContain('上次交付');
+        if(mode==='review')expect(prompt).toContain('修复和影响范围');
+      }
+    }
+  });
+  const open=vi.spyOn(a.mock,'openSession');
+  const result=await a.run('follow up');
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  const sessions=open.mock.calls.filter(([c])=>c.principal.agentId==='main/expert');
+  expect(sessions).toHaveLength(mode==='continue'?1:2);
+  expect(count).toBe(2);
+  expect(a.org.store.getPrincipal('main/unrelated')).toBeNull();
+});
+
+it('starts a default assignment during the caller turn, then sends only the reports it requested',async()=>{
+  let started=false;
+  const a=fixture(async(id,call,prompt)=>{
+    if(id!=='chief'){started=true;return;}
+    if(prompt.includes('acceptedResults='))return;
+    expect(call('delegate',{agent:'worker',text:'compile'})).toMatchObject({waiting:false});
+    await vi.waitFor(()=>expect(started).toBe(true));
+  },undefined,2);
+  expect(await a.run('parallel')).toMatchObject({status:'succeeded'});
+  expect(a.errors).toEqual([]);
+  expect(a.turns).toEqual(['chief','main/worker','chief']);
+});
+
+it('keeps the lease but frees a single model slot until a background check exits',async()=>{
+  let resumed=0;
+  const a=fixture(async(id,call,prompt)=>{
+    const root=a.root;
+    if(id==='chief' && !prompt.includes('acceptedResults=')){
+      call('delegate',{members:[{id:'builder'},{id:'peer',repoWrite:false}],text:'collaborate'});
+    } else if(id==='main/builder') {
+      if(prompt.includes('后台检查')){
+        expect(prompt).toContain('通过');
+        resumed++;
+        return;
+      }
+      const token=a.auth.issue(a.org.store.getPrincipal(id)!);
+      expect(await a.router.callTool(token,'agora_check',{name:'test',background:true})).toMatchObject({background:true});
+    } else if(id==='main/peer'){
+      expect(a.org.store.listDirectoryLocks().map(l=>l.holderAgentId)).toContain('main/builder');
+      expect(a.org.buildWorkspaceSnapshot().tasks.find(t=>t.assignee==='main/builder')?.activity?.phase).toContain('后台检查');
+      writeFileSync(join(root,'go'),'ready');
+    }
+  });
+  writeFileSync(join(a.root,'package.json'),JSON.stringify({scripts:{test:
+    "node -e \"let n=0;setInterval(()=>{if(require('fs').existsSync('go'))process.exit(0); if(++n>80)process.exit(2)},30)\""}}));
+  a.org.store.setSetting('local.checks',allowedChecks(a.root));
+  expect(await a.run('build while busy')).toMatchObject({status:'succeeded'});
+  expect(a.errors).toEqual([]);
+  expect(a.turns.filter(id=>id!=='chief')).toEqual(['main/builder','main/peer','main/builder']);
+  expect(resumed).toBe(1);
+  expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
+},10000);
+
+it('reads long shared documents in bounded pages without truncating the file', async()=>{
+  const a=fixture(async(id,call)=>{
+    const artifact='notes.md', text='字'.repeat(9012);
+    await call('write',{artifact,text});
+    const first=await call('read',{artifact}) as {text:string;nextOffset:number};
+    expect(first.text.length).toBe(6000);
+    const second=await call('read',{artifact,offset:first.nextOffset}) as {text:string};
+    expect(first.text+second.text).toBe(text);
+    await expect(call('read',{artifact,offset:-1})).rejects.toThrow(/区间/);
+  });
+  await a.run('inspect docs');
+  expect(a.errors).toEqual([]);
+});
+
+it('keeps the full assignment on demand when continuing a long request',async()=>{
+  const goal='Implement the change. '+'long requirement '.repeat(96)+'preserve this final clause';
+  const a=fixture(async(id,call,prompt)=>{
+    if(id!=='chief')return;
+    if(a.turns.length===1){
+      expect(prompt).toContain('preserve this final clause');
+      call('delegate',{agent:'reader',text:'inspect'});
+    }else{
+      expect(prompt).toContain('view="assignment"');
+      expect(prompt).not.toContain('preserve this final clause');
+      expect(await call('context',{view:'assignment'})).toMatchObject({acceptanceCriteria:goal});
+    }
+  });
+  expect(await a.run(goal)).toMatchObject({status:'succeeded'});
+  expect(a.errors).toEqual([]);
+  const tasks=a.org.buildWorkspaceSnapshot().tasks;
+  expect(goalOverview(tasks)).toMatchObject({label:'已交付',delivered:2,total:2,active:0,members:2});
+  expect(goalOverview([...tasks,{...tasks[1]!,taskId:'superseded',assessment:['failed'],replacedBy:tasks[1]!.taskId}]))
+    .toMatchObject({label:'已交付',delivered:2,total:2});
+});
+
+function registerCheck(a:ReturnType<typeof fixture>,shell:string) {
+  const dir=join(a.root,'.agora','checks');
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,'local.sh'),shell);
+  a.org.store.setSetting('local.checks',allowedChecks(a.org.store.getSetting<string>('root')!,true));
+}
+
+it.each([true,false])('collects a failed check once, and reads private log pages after yielding=%s',async yieldTurn=>{
+  const a=fixture(async(id,call,prompt)=>{
+    const token=a.auth.issue(a.org.store.getPrincipal(id)!);
+    const check=(opts:Record<string,unknown>)=>a.router.callTool(token,'agora_check',{name:'local.sh',...opts});
+    if(a.turns.length===1){
+      await expect(check({background:true})).resolves.toMatchObject({background:true});
+      await expect(check({background:true})).rejects.toThrow();
+      if(yieldTurn)return;
+      await expect(check({})).resolves.toMatchObject({ok:false});
+    }else expect(prompt).toContain('后台检查 local.sh 未通过');
+    await expect(check({offset:-1})).rejects.toThrow();
+    await expect(check({offset:0,background:true})).rejects.toThrow();
+    await expect(check({offset:0,limit:5})).resolves.toMatchObject({output:'start',nextOffset:5});
+    await expect(check({offset:5})).resolves.toMatchObject({output:expect.stringContaining('private-output')});
+    expect(JSON.stringify(a.org.buildWorkspaceSnapshot())).not.toContain('private-output');
+  });
+  registerCheck(a,"echo run >> executed; echo 'start private-output'; exit 1");
+  expect(await a.run('do not lose a failed check')).toMatchObject({status:'failed'});
+  expect(a.errors).toEqual([]);
+  expect(a.turns).toHaveLength(yieldTurn?2:1);
+  expect(readFileSync(join(a.root,'executed'),'utf8')).toBe('run\n');
+});
+
+it('cancels the background check process and releases its lease without waking the model',async()=>{
+  const a=fixture(async id=>{
+    const token=a.auth.issue(a.org.store.getPrincipal(id)!);
+    await a.router.callTool(token,'agora_check',{name:'local.sh',background:true});
+  });
+  registerCheck(a,'echo $$ > child.pid; exec sleep 8');
+  const run=a.run('cancel long check');
+  await vi.waitFor(()=>expect(existsSync(join(a.root,'child.pid'))).toBe(true));
+  const pid=Number(readFileSync(join(a.root,'child.pid'),'utf8'));
+  const {waveId}=a.org.store.listTasks()[0]!;
+  expect(a.org.store.listDirectoryLocks()).toHaveLength(1);
+  a.org.cancelWave('user:local','cancel',waveId);
+  await a.org.waitForWaveCancellation(waveId);
+  expect(await run).toMatchObject({status:'cancelled'});
+  expect(a.errors).toEqual([]);
+  expect(a.turns).toEqual(['chief']);
+  expect(()=>process.kill(pid,0)).toThrow();
+  expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
 });

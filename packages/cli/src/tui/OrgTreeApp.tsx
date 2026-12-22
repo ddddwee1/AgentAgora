@@ -3,7 +3,7 @@ import React, { useEffect, useLayoutEffect, useState, useSyncExternalStore } fro
 import { Box, Text, useApp, useInput, usePaste, useWindowSize } from 'ink';
 import { inProgress, type Handoff } from '../upgrade/state.js';
 import { remoteLabels, type RemoteSession } from './remote.js';
-import { deliveryLabel, taskLabel } from './results.js';
+import { deliveryLabel, taskLabel, goalTime } from './results.js';
 import type { OrgTreeNode, TuiStreamStore, TuiViewState } from './stream-store.js';
 import { displayWidth, truncateToDisplayWidth as fit, wrapRows } from './text-width.js';
 import { draftLine, useComposer, type Intent } from './composer.js';
@@ -119,7 +119,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const { columns: cols, rows } = useWindowSize();
   const state = useSyncExternalStore(cb => store.subscribe(cb), () => store.getViewState());
   const [now, setNow] = useState(Date.now);
-  const running = Object.keys(state.activity ?? {}).length > 0;
+  const running = !!state.goal?.open || Object.keys(state.activity ?? {}).length > 0;
   useEffect(() => {
     if (!running) return;
     const interval = setInterval(() => setNow(Date.now()), 5000);
@@ -166,7 +166,15 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const rosterWidth = small ? 0 : Math.max(21, Math.min(36, Math.floor(cols * 0.29)));
   const width = Math.max(10, cols - rosterWidth - 4);
   const height = panelHeight - 4;
-  const visibleTasks = panel === 'tasks' ? [...tasks].reverse() : [];
+  const goal=state.goal;
+  const priority=new Map(goal?.highlights.map((id,i)=>[id,i]));
+  const visibleTasks = panel === 'tasks' ? [...tasks].reverse().sort((a,b)=>
+    (priority.get(a.taskId)??Infinity)-(priority.get(b.taskId)??Infinity)) : [];
+  const overview=panel==='tasks' && goal && height>=4 ? [
+    goal.label+' · '+goal.title,
+    '已交付 '+goal.delivered+'/'+goal.total+' · 活跃 '+goal.active+'/'+goal.members+
+      ' · 等待 '+goal.waiting+' · '+goalTime(goal,tasks,state.activity,now),
+  ] : [];
   const live = state.activity?.[focus];
   const liveText = live && [live.phase, Math.max(0, Math.floor((now - live.since) / 1000)) + 's',
     Math.max(0, Math.floor((now - live.at) / 1000)) + 's 前有进展'].join(' · ');
@@ -203,7 +211,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ...(task.startupError ? [task.startupError] : []),
     ...(task.turnError ? [task.turnError] : []),
     ...(task.replacedBy ? ['关联后续任务  '+task.replacedBy] : []),
-    ...(task.resumeOwner ? ['只恢复负责人，保留已交付结果。恢复后执行 /auto --wave '+task.waveId] : []),
+    ...(task.resumeOwner ? ['接续时只唤醒负责人，保留已交付结果。'] : []),
     ...(task.readOnly ? ['只读任务'] : []),
     ...(task.worktree ? [task.worktree.id + ' · ' + {
       preparing: '准备依赖', writing: '独立副本', approved: '待合并', verifying: '验证合并版本',
@@ -223,7 +231,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ...(state.usage ? ['工作区累计 · ' + state.usage.turns + ' 轮', ...usageRows(state.usage)] : []),
   ].flatMap(line => wrapRows(line, width)) : [];
   const hasActions = task || panel === 'remote';
-  const totalRows = panel === 'profiles' ? presets.length : panel === 'tasks' ? visibleTasks.length : panel === 'model' && member
+  const totalRows = panel === 'profiles' ? presets.length : panel === 'tasks' ? visibleTasks.length + overview.length : panel === 'model' && member
     ? modelRows.length + member.fallbacks.length + 1 : detailRows.length + (hasActions ? 1 : 0);
   const maxPage = Math.max(0, totalRows - height);
   const offset = Math.min(maxPage, page);
@@ -375,7 +383,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
         {task && <Box height={1} columnGap={1}>
           {task.deliveryState && button('查看交付 ↵', () => submit('/task report ' + task.taskId, focus))}
           {button('查看执行人', () => select(task.assignee))}
-          {task.resumeOwner && button('恢复负责人', () => begin('command', '/task resume ' + task.taskId))}
+          {task.resumeOwner && button('接续原目标', () => submit('/task resume ' + task.taskId+' --run',task.assignee), {confirmId:'recover-'+task.taskId})}
           {task.status === 'paused' && button('恢复任务', () => begin('command', '/task resume ' + task.taskId))}
           {['pending', 'ready', 'running', 'waiting_dependency', 'awaiting_human', 'awaiting_review'].includes(task.status) &&
             button('暂停任务', () => begin('command', '/task pause ' + task.taskId))}
@@ -384,7 +392,11 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     }
     if (panel === 'tasks') {
       if (!visibleTasks.length) return <Text dimColor>暂无任务。按 r 下达第一个目标。</Text>;
-      return visibleTasks.slice(offset, offset + height).map(t => {
+      return <>{overview.slice(offset).map((line,i)=><Box key={i} height={1}
+        ref={bind({click:()=>{if (goal) {setTaskId(goal.rootId);open('task');}}})}>
+        <Text bold={i===0} color={i===0?'cyan':'gray'} wrap="truncate-end">{fit(line,width)}</Text>
+      </Box>)}
+      {visibleTasks.slice(Math.max(0,offset-overview.length),offset+height-overview.length).map(t => {
         const tone = t.status === 'succeeded' ? t.assessment?.some(s=>s!=='passed')?'yellow':'green' : t.status === 'running' ? 'cyan' :
           t.status === 'failed' || t.status === 'needs_reconciliation' ? 'red' : 'yellow';
         return (
@@ -393,7 +405,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
               {fit(t.assignee + '  ' + (t.status==='running' && state.activity?.[t.assignee] ? state.activity[t.assignee]!.phase+' · '+t.title : t.queueReason ?? t.title), width - 7)}</Text>
           </Box>
         );
-      });
+      })}</>;
     }
     if (panel === 'model') {
       if (!member) return <Text dimColor>暂无模型信息</Text>;
@@ -513,7 +525,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
             {offset < maxPage && button('↓', () => scroll(-Math.max(1, height - 1)))}
             {(detailRows.length > 0 || panel === 'profiles') && button('返回', back)}
           </Box>
-          <Text dimColor wrap="truncate-end">{fit(panel === 'tasks' ? '全部任务 · ' + tasks.length + ' 项   点击查看' :
+          <Text dimColor wrap="truncate-end">{fit(panel === 'tasks' ? '目标概览 · 全部任务 ' + tasks.length + ' 项   点击查看' :
             panel === 'members' ? '点击选择成员' : panel === 'request' ? requestTitle : panel === 'task' ? '任务详情' :
             panel === 'remote' ? '远程分享' : panel === 'profiles' ? '型号与思考强度 · 点击编辑' :
             panel === 'help' ? 'AgentAgora · 使用帮助' : info, width)}</Text>

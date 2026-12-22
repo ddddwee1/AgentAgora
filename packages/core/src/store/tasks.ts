@@ -121,6 +121,7 @@ export abstract class TasksStore extends SqlStore {
     }
     if (revision !== current.revision) {
       this.setSetting('checkResult:' + taskId, undefined);
+      this.setSetting('checkHandoff:' + taskId, undefined);
       this.setSetting('files:' + taskId, undefined);
       this.setSetting('nextStep:' + taskId, undefined);
       this.change(`UPDATE resume_intents SET status = 'cancelled', updated_at = ?

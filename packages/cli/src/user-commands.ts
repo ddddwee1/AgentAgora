@@ -32,7 +32,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   project add <project> <path> | project pause|resume|archive <project>
   worker add|pause|resume|retire <project> <agent>
   message <agent> "instruction" | inbox list|reconcile <msgId> <agent> --action <confirm|requeue> [--generation <n>]
-  task report|pause|resume|scratch|retry|cancel <task>
+  task report|pause|resume|scratch|retry|cancel <task>   resume --run continues a stopped owner
   cancel <wave> | answer <input> "reply" | approve|deny <approval>
   changes [--project <id>] | commit <file>... --message "summary" [--project <id>]
   worktree list|operations|reconcile <intentId> --action <observe|confirm_completed|confirm_aborted> [--write-gen <n>] [--confirmed-stopped]  (--write-gen required for confirm_completed|confirm_aborted)
@@ -43,7 +43,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   status | attach | reconcile | tui | doctor
 `;
 
-type Result = { resumeOwner?: string; status?: string; messageId?: string; startupError?: string; turnError?: string; deliveries?: { status: string; assessment?:string[]; checksPassed?:boolean; worktreeIssue?: string; startupError?: string; turnError?: string }[]; file?: string; preview?: boolean; yaml?: string; missingDeliveries?: string[]; exitCode?: number; modelRequests?: ModelHold[]; waveId?: string; answer?: string; reason?: string };
+type Result = { resumeOwner?: string; status?: string; messageId?: string; startupError?: string; turnError?: string; deliveries?: { status: string; replacedBy?: string; assessment?:string[]; checksPassed?:boolean; worktreeIssue?: string; startupError?: string; turnError?: string }[]; file?: string; preview?: boolean; yaml?: string; missingDeliveries?: string[]; exitCode?: number; modelRequests?: ModelHold[]; waveId?: string; answer?: string; reason?: string };
 export function showResult(io: CliIo, result: Result, json: boolean) {
   if (!result) { io.stdout('null\n'); return 0; }
   io.onResult?.(result);
@@ -60,7 +60,7 @@ export function showResult(io: CliIo, result: Result, json: boolean) {
       (hold.waveId ? '  →  agora auto --wave ' + hold.waveId : '') + '\n');
   }
   if (result.resumeOwner && !json)
-    io.stderr('只接续负责人，保留已交付结果。先执行 agora task resume '+result.resumeOwner+'，再执行 agora auto --wave '+result.waveId+'\n');
+    io.stderr('只接续负责人，保留已交付结果。执行 agora task resume '+result.resumeOwner+' --run\n');
   if (result.reason === 'no_tasks') io.stderr('Chief 未派发任何任务，本次执行未完成。\n');
   io.stdout(!json && result.answer ? result.answer + '\n' : JSON.stringify(result, null, 2) + '\n');
   return result.exitCode ?? 0;
@@ -173,7 +173,8 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
       });
     case 'task':
       if (!action || !['report', 'pause', 'resume', 'scratch', 'retry', 'cancel'].includes(action) || !id) throw new Error('task report|pause|resume|scratch|retry|cancel <id>');
-      return output('task.' + (action === 'resume' ? 'unpause' : action), { taskId: id });
+      if (flags.run && action!=='resume') throw new Error('--run 仅适用于 task resume');
+      return output('task.' + (action === 'resume' ? 'unpause' : action), { taskId: id, ...(flags.run===true && {run:true}) });
     case 'cancel': return output('wave.cancel', { waveId: action });
     case 'message': return output('workspace.message', { agentId: action, text: args.slice(2).join(' ') });
     case 'approve':

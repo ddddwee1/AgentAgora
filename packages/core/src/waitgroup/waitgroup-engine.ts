@@ -38,7 +38,7 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
     if (current || recover) targets.set(dep.targetTaskId, current || !!targets.get(dep.targetTaskId));
   }
   const results = [];
-  let remaining = 8192;
+  let remaining = 3072;
   // New results get the prompt space first. Keep previous long reports by reference.
   for (const [taskId, current] of [...targets].sort((a,b) => Number(b[1]) - Number(a[1]))) {
     const child = store.getTask(taskId);
@@ -55,8 +55,7 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
     const entry = {taskId,versionRef:art.versionRef,author:child.assignee,
       assessment:store.getSetting('assessment:'+art.attemptId),...(material && {material})};
     const size = art.evidence?.length ?? 0;
-    const review = child.helper?.action === 'review' || !!material;
-    if ((!current && size > 512) || (review && size > 1024) ||
+    if ((!current && size > 384) || size > 1024 ||
         size > remaining || art.evidence?.includes(clippedReply)) {
       const preview = current && remaining > 0 ? art.evidence?.slice(0, Math.min(remaining, 384)) : undefined;
       remaining -= preview?.length ?? 0;

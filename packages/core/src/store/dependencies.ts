@@ -51,7 +51,7 @@ export abstract class DependenciesStore extends SqlStore {
       LEFT JOIN artifacts a ON a.rowid=(SELECT rowid FROM artifacts
         WHERE workspace_id=t.workspace_id AND task_id=x.id ORDER BY created_at DESC, rowid DESC LIMIT 1)
       LEFT JOIN attempts p ON p.workspace_id=t.workspace_id AND p.task_id=x.id AND p.attempt_id=a.attempt_id
-      ORDER BY x.id`).all(...args,this.workspaceId,this.workspaceId);
+      ORDER BY a.rowid,x.id`).all(...args,this.workspaceId,this.workspaceId);
   }
 
   createWaitGroup(params: Input<WaitGroup,

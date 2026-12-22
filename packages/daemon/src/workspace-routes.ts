@@ -31,7 +31,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       if (p.refresh === true) {
         if (store.listPrincipals().some(m => ws.isAgentBusy(m.agentId)) || store.listDirectoryLocks().length)
           throw new Error('请在工作区空闲后刷新检查脚本');
-        store.setSetting('local.checks', allowedChecks(store.getSetting<string>('root')!));
+        store.setSetting('local.checks', allowedChecks(store.getSetting<string>('root')!,true));
       }
       return { workspaceId, checks: Object.keys(store.getSetting('local.checks') ?? {}) };
     }
@@ -245,8 +245,15 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
     case 'task.pause':
       return ws.waitGroupEngine.pauseTask(actorKey, commandId, String(p.taskId));
 
-    case 'task.unpause':
-      return ws.waitGroupEngine.unpauseTask(actorKey, commandId, String(p.taskId));
+    case 'task.unpause': {
+      const id=String(p.taskId);
+      if (p.run!==true) return ws.waitGroupEngine.unpauseTask(actorKey, commandId, id);
+      const owner=store.getTask(id);
+      if (!owner || owner.helper || owner.status!=='failed' || !actorKey.startsWith('user:'))
+        throw new Error('请选择已中断且可接续的负责人任务');
+      ws.waitGroupEngine.unpauseTask(actorKey,commandId,id);
+      return userWorkspace.run(owner.waveId);
+    }
 
     case 'task.cancel':
       return ws.cancelTask(actorKey, commandId, String(p.taskId));

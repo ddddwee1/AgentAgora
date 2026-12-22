@@ -287,23 +287,27 @@ export class UserWorkspace {
     const summary = await org.runWave(waveId);
     const tasks = store.listTasks({ waveId });
     const facts = store.deliveryFacts(tasks, waveId);
+    const joined = new Set(tasks.filter(t=>t.helper?.background &&
+      store.listDependencies({targetTaskId:t.taskId}).some(d=>d.stage==='adopted' && d.requesterTaskId===t.helper!.parent))
+      .map(t=>t.taskId));
     const deliveries = tasks.map(t => {
       const {artifactId, deliveryState: verdict, ...delivery} = facts.get(t.taskId)!;
       const a = artifactId ? store.getArtifact(artifactId) : undefined;
       const { helper } = t;
       // Hide the first round only when Chief also delivered its synthesis.
-      const parentTaskId = helper && !helper.background ? helper.parent : undefined;
+      const parentTaskId = helper && (!helper.background || joined.has(t.taskId)) ? helper.parent : undefined;
       return { ...fields(t, 'taskId', 'title', 'assignee', 'status'),
         ...(parentTaskId ? { parentTaskId } : {}),
         ...(!t.required ? { optional: true } : {}),
         version: a?.versionRef, evidence: a?.evidence, verdict, ...delivery, review: a?.verdictNote,
         turnError: t.status === 'failed' ? store.getSetting<string>('turnError:' + t.taskId) : undefined,
-        ...(helper?.replacement && helper.replacement!=='pending' && {replacedBy:helper.replacement}),
         startupError: t.status === 'failed' ? store.getSetting<string>('startupError:' + t.taskId) : undefined,
         worktreeIssue: org.parallel.state(t.taskId)?.issue,
         worktrees: store.listWorktreeRecords({ taskId: t.taskId }).map(w => ({ id: w.worktreeId, status: w.status })) };
     });
-    const assessment=[...new Set(deliveries.flatMap(d=>d.assessment ?? []))];
+    const flags=new Set(deliveries.filter(d=>!d.replacedBy).flatMap(d=>d.assessment ?? []));
+    if ([...flags].some(v=>v!=='passed')) flags.delete('passed');
+    const assessment=[...flags];
     const recovery = interruptedOwner(store,waveId);
     return { ...summary, ...(recovery && {resumeOwner:recovery.owner.taskId}), deliveries, ...(assessment.length && {assessment}) };
   }

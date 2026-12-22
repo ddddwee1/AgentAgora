@@ -31,7 +31,7 @@ function createFile(path: string, text: string) {
 export async function projectDocument(store: WorkspaceStateStore, actor: AgentPrincipal, task: StoredTask | null,
   args: Record<string, unknown>, signal?: AbortSignal) {
   const write = args.action === 'write';
-  const fields = ['action', 'artifact', 'projectId', 'commandId', ...(write ? ['text', 'itemId', 'revision'] : [])];
+  const fields = ['action', 'artifact', 'projectId', 'commandId', ...(write ? ['text', 'itemId', 'revision'] : ['offset','limit'])];
   if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.artifact !== 'string')
     invalid('INVALID_DOCUMENT', '请单独指定共享文档，保存时传 text 或 itemId 和 revision');
   const name = args.artifact.replace(/^\.agora\/artifacts\//, '');
@@ -80,7 +80,15 @@ export async function projectDocument(store: WorkspaceStateStore, actor: AgentPr
   const file = required(lstatSync(path, { throwIfNoEntry: false }), 'Document', name);
   if (!file.isFile() || file.nlink !== 1) deny('只允许读取独立的普通文件');
   const content = (await localBytes(dir, name, signal ?? new AbortController().signal)).toString('utf8');
-  if (!write) return { ...receipt, text: content };
+  if (!write) {
+    const {offset=0,limit=6000}=args;
+    if (typeof offset!=='number' || !Number.isSafeInteger(offset) || offset<0 ||
+        typeof limit!=='number' || !Number.isSafeInteger(limit) || limit<1)
+      invalid('INVALID_DOCUMENT','offset 和 limit 必须是有效的字符区间');
+    const text=content.slice(offset,offset+limit);
+    return { ...receipt, text, offset, total:content.length,
+      ...(offset+text.length<content.length && {nextOffset:offset+text.length}) };
+  }
   if (content !== text) conflict('DOCUMENT_EXISTS', '同名文档已存在，请使用新的文件名');
   return receipt;
 }
