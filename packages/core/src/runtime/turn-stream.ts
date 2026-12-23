@@ -100,6 +100,13 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     return text;
   }
   const tools = new Map<string,string>();
+  // A background call may span many shorter calls and messages in the same turn.
+  function withPendingTools(label: string, completed?: string) {
+    if (!tools.size) return label;
+    const remaining = tools.size === 1 ? tools.values().next().value : undefined;
+    return label + ' · ' + (remaining && remaining !== completed
+      ? remaining + '中' : `另有 ${tools.size} 项进行中`);
+  }
   function progress(phase:string, at:number) {
     if (task) store.activity.set(task.taskId,{phase,at,since:startedAt});
   }
@@ -113,7 +120,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     }
     if (ev.type==='tool.started' || ev.type==='tool.progress' || ev.type==='thinking.delta') {
       if (ev.type==='tool.started') tools.set(ev.toolCallId,operation(ev.toolName,ev.input));
-      const phase=ev.type==='thinking.delta'?'思考中':tools.get(ev.toolCallId) ?? '工具执行';
+      const phase=ev.type==='thinking.delta'?withPendingTools('思考中'):tools.get(ev.toolCallId) ?? '工具执行';
       const prior=task && store.activity.get(task.taskId);
       if (prior && prior.phase===phase && ev.timestamp-prior.at<1000) continue;
       progress(phase,ev.timestamp);
@@ -122,7 +129,8 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
         ...(ev.type!=='thinking.delta' && {toolCallId:ev.toolCallId})};
       for (const sub of subscribers) sub.onTransientDelta?.(delta);
     } else if (ev.type === 'message.delta') {
-      progress('正在回复',ev.timestamp);
+      const phase = withPendingTools('正在回复');
+      progress(phase,ev.timestamp);
       let chunk = ev.delta;
       if (marker) {
         // Buffer only a possible protocol suffix, even when split across tokens.
@@ -136,7 +144,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       }
       const delta = {
         daemonEpoch, workspaceId, hostSessionId, turnId, deltaType: ev.type, timestamp: ev.timestamp,
-        delta: chunk,
+        delta: chunk, ...(tools.size ? { phase } : {}),
       };
       for (const sub of subscribers) sub.onTransientDelta?.(task ? delta : { ...delta });
     } else if (ev.type === 'turn.started') {
@@ -164,7 +172,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       const toolName=tools.get(toolCallId) ?? operation(ev.toolName);
       tools.delete(toolCallId);
       const reason=status==='error'?failureCategory(ev.errorMessage ?? ev.output):undefined;
-      const phase=tools.values().next().value ?? (toolName + ' · ' + (reason || (status==='ok'?'已返回':'已结束')));
+      const phase = withPendingTools(toolName + ' · ' + (reason ?? (status === 'ok' ? '已返回' : '已结束')), toolName);
       progress(phase,ev.timestamp);
       store.appendEvent('turn.tool_completed',{...context,toolCallId,toolName,status,phase,reason});
     } else if (ev.type === 'turn.completed' || ev.type === 'turn.cancelled' || ev.type === 'turn.failed') {

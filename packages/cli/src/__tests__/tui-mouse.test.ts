@@ -360,12 +360,14 @@ it('keeps only real messages through interleaved tools, corrected streams, termi
   const { store } = t;
   const base = { daemonEpoch: 1, workspaceId: 'demo', hostSessionId: 'demo:chief', turnId: 'first', timestamp: 1 };
   await t.event('turn.started', { agentId: 'chief', turnId: 'first' });
-  store.ingestTransientDelta({ ...base, deltaType: 'message.delta', delta: 'draft' });
+  store.ingestTransientDelta({ ...base, deltaType: 'message.delta', delta: 'draft',
+    phase: '正在回复 · 远端运行测试中', timestamp: Date.now() });
   for (let i = 0; i < 500; i++) {
     store.ingestTransientDelta({ ...base, deltaType: 'tool.progress', delta: 'noisy', toolCallId: String(i) });
     store.ingestTransientDelta({ ...base, deltaType: 'thinking.delta', delta: 'private' });
   }
   store.flushTransientDeltas();
+  expect(store.getViewState().activity?.chief?.phase).toBe('正在回复 · 远端运行测试中');
   expect(store.remoteTranscript('chief').lines.slice(-1)).toEqual(['draft']);
   await t.event('turn.message_final', { agentId: 'chief', turnId: 'first', text: 'progress' });
   store.ingestTransientDelta({ ...base, deltaType: 'message.delta', delta: 'the answer' });

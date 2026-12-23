@@ -571,25 +571,37 @@ it('resumes an unstarted untouched allocation in place, preserving any ignored f
   expect(a.org.store.listAttempts(empty!.taskId)).toHaveLength(0);
 });
 
-it('shares a checkout within one goal without weakening cross-goal or cross-workspace fencing',async()=>{
+it.each(['.', 'packages/cli'])('shares a checkout at %s only within one workspace and goal',async scope=>{
   const a=fixture('owner'),b=fixture('other');
   const global=new GlobalDirectoryLockCoordinator();
   for(const env of [a,b])env.org.lockManager.attachGlobalCoordinator(global);
   const {waveId}=a.wave();
   const store=a.org.store,locks=a.org.lockManager;
+  const dir=join(a.root,scope);
   const [one,two]=['cli/pm','cli/a'].map(id=>{
     const t=a.task(waveId,id);
+    if (scope!=='.') {
+      store.updateTaskTargetDir(t.taskId,dir);
+      store.setSetting('narrowScope:'+t.taskId,dir);
+    }
     const attempt=store.createAttempt({taskId:t.taskId,executorAgentId:id,taskRevision:1,turnId:'turn-'+id});
-    return locks.acquire({taskId:t.taskId,targetDir:a.root,attemptId:attempt.attemptId,intentId:'exec-'+id,holderAgentId:id},true);
+    return locks.acquire({taskId:t.taskId,targetDir:dir,attemptId:attempt.attemptId,intentId:'exec-'+id,holderAgentId:id},true);
   });
   expect(store.listDirectoryLocks()).toHaveLength(2);
-  expect(locks.inspect(a.root,a.task(a.wave().waveId,'core/pm').taskId)).not.toBeNull();
-  expect(b.org.lockManager.inspect(a.root)).not.toBeNull();
-  expect(locks.release(a.root,two!.writeGeneration,{intentId:one!.intentId})).toBe(false);
-  locks.markReconciliationProtected(a.root,one!.writeGeneration);
-  expect(locks.inspect(a.root,a.task(waveId,'core/pm').taskId)?.status).toBe('reconciliation_protected');
-  expect(locks.release(a.root,two!.writeGeneration,{intentId:two!.intentId})).toBe(true);
-  expect(b.org.lockManager.inspect(a.root)?.intentId).toBe(one!.intentId);
-  locks.release(a.root,one!.writeGeneration);
-  expect(b.org.lockManager.inspect(a.root)).toBeNull();
+  expect(locks.inspect(dir,a.task(a.wave().waveId,'core/pm').taskId)).not.toBeNull();
+  const peer=a.task(waveId,'core/pm');
+  const alias=join(a.dir,'alias');
+  symlinkSync(dir,alias);
+  expect(locks.inspect(alias,peer.taskId)).toBeNull();
+  expect(locks.inspect(join(dir,'subdir'),peer.taskId)).not.toBeNull();
+  expect(()=>a.org.worktreeManager.commit('cli',['package.json'],'hold','user:test')).toThrow(/currently held/);
+  b.org.store.createWave({waveId,goal:'same ID in a different workspace'});
+  expect(b.org.lockManager.inspect(alias,b.task(waveId,'cli/a').taskId)).not.toBeNull();
+  expect(locks.release(dir,two!.writeGeneration,{intentId:one!.intentId})).toBe(false);
+  locks.markReconciliationProtected(dir,one!.writeGeneration);
+  expect(locks.inspect(dir,peer.taskId)?.status).toBe('reconciliation_protected');
+  expect(locks.release(dir,two!.writeGeneration,{intentId:two!.intentId})).toBe(true);
+  expect(b.org.lockManager.inspect(dir)?.intentId).toBe(one!.intentId);
+  locks.release(dir,one!.writeGeneration);
+  expect(b.org.lockManager.inspect(dir)).toBeNull();
 });

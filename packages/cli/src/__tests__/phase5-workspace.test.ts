@@ -1713,14 +1713,56 @@ it('runs three separately dispatched hardware tasks together with distinct scrat
   for (const dir of running) expect(existsSync(dir)).toBe(false);
 });
 
-it('keeps explicit directory scopes exclusive and allows a scratch peer in the same batch',async()=>{
+it.each(['.', 'knowledge'])('runs two writers inside the same physical scope %s with separate leases',async scopeDir=>{
+  const a=await setup();
+  const root=realpathSync(a.repo),dir=join(root,scopeDir);
+  mkdirSync(dir,{recursive:true});
+  const {store}=a.org;
+  const {waveId}=store.createWave({goal:'write two different documents'});
+  const writers=['p/named','p/editor'];
+  for (const agent of writers)
+    a.handoff('chief',{action:'delegate',waveId,projectId:'p',agent,scopeDir,text:'write '+agent});
+  let release!:()=>void;
+  const gate=new Promise<void>(ok=>{release=ok;});
+  a.turns.mockImplementation(async c=>{
+    const agent=c.hostSessionId.split(':')[1]!;
+    const {cwd}=a.open.mock.calls.find(([opts])=>opts.principal.agentId===agent)![0];
+    writeFileSync(join(cwd,agent.split('/')[1]+'.md'),agent);
+    await gate;
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done'});
+  });
+  const result=a.cli('auto','--wave',waveId);
+  try{
+    await vi.waitFor(()=>expect(a.turns).toHaveBeenCalledTimes(2),{timeout:2200});
+    const locks=store.listDirectoryLocks();
+    expect(locks.map(l=>l.targetDir)).toEqual([dir,dir]);
+    expect(new Set(locks.map(l=>l.writeGeneration)).size).toBe(2);
+    for (const [opts] of a.open.mock.calls) {
+      expect(opts.cwd).toBe(dir);
+      expect(opts.principal.fileScope.writableRoots).toEqual([dir]);
+    }
+    expect(a.org.buildWorkspaceSnapshot('refresh').tasks.every(t=>t.status==='running' && !t.queueReason)).toBe(true);
+    expect(store.listWorktreeRecords()).toHaveLength(0);
+  } finally {
+    release();
+    await result;
+  }
+  expect((await result).code).toBe(0);
+  for (const agent of writers)expect(readFileSync(join(dir,agent.split('/')[1]+'.md'),'utf8')).toBe(agent);
+  expect(store.listArtifacts()).toHaveLength(2);
+  for (const report of store.listArtifacts()) expect(report.evidence).toContain('多人共用目录');
+  expect(store.listDirectoryLocks()).toHaveLength(0);
+});
+
+it('serializes parent and child scopes while allowing a scratch peer',async()=>{
   const a=await setup();
   let release!:()=>void;
   const gate=new Promise<void>(ok=>{release=ok;});
   const {store}=a.org;
   const {waveId}=store.createWave({goal:'mixed'});
-  a.handoff('chief',{action:'delegate',waveId,projectId:'p',scopeDir:'.',text:'run',
-    members:[{id:'pm'},{id:'named'}]});
+  mkdirSync(join(a.repo,'knowledge'));
+  a.handoff('chief',{action:'delegate',waveId,projectId:'p',scopeDir:'.',text:'run',agent:'pm'});
+  a.handoff('chief',{action:'delegate',waveId,projectId:'p',scopeDir:'knowledge',text:'edit',agent:'named'});
   a.handoff('chief',{action:'delegate',waveId,projectId:'p',agent:'probe',repoWrite:false,text:'test'});
   a.turns.mockImplementation(async c=>{
     await gate;
@@ -1937,6 +1979,36 @@ it('publishes safe, live operations, even on reattach, without echoing tool outp
   expect(ev?.payload.reason).toBe('权限受限');
   expect(JSON.stringify(ev)).not.toContain('private');
   expect(a.org.buildWorkspaceSnapshot().tasks[0]?.activity).toBeUndefined();
+});
+
+it('shows each tool result alongside pending work when calls overlap', async () => {
+  const a = await setup(true);
+  const phases: string[] = [];
+  const stop = a.org.subscribe({onTransientDelta: d => { if (d.phase) phases.push(d.phase); }});
+  a.turns.mockImplementationOnce(async c => {
+    const base = {hostSessionId:c.hostSessionId, turnId:c.turnId, timestamp:Date.now(), source:'native' as const};
+    const remote = {...base, toolCallId:'a', toolName:'ssh private-runner pytest'};
+    const read = {...base, toolCallId:'b', toolName:'read_file'};
+    const git = {...base, toolCallId:'c', toolName:'git status'};
+    for (const tool of [remote, read, git]) c.emit({...tool, type:'tool.started'});
+    c.emit({...read, type:'tool.completed', status:'ok', output:'private contents'});
+    c.emit({...git, type:'tool.completed', status:'error', errorMessage:'permission denied on private path'});
+    c.emit({...base, type:'thinking.delta', delta:'private thought'});
+    c.emit({...base, type:'message.delta', delta:'waiting for results'});
+    c.emit({...remote, type:'tool.completed', status:'ok'});
+    c.emit({...base, type:'turn.completed', finalText:'report'});
+  });
+  await a.cli('auto', 'inspect', '--chief');
+  stop();
+  expect(phases.slice(-2)).toEqual(['思考中 · 远端运行测试中', '正在回复 · 远端运行测试中']);
+  const results = a.org.store.listEventsPage(0, a.org.store.getLatestWorkspaceSeq(), 200).events
+    .filter(e => e.eventType === 'turn.tool_completed').map(e => e.payload);
+  expect(results.map(r => r.phase)).toEqual([
+    '查阅资料 · 已返回 · 另有 2 项进行中',
+    '版本管理 · 权限受限 · 远端运行测试中',
+    '远端运行测试 · 已返回',
+  ]);
+  expect(JSON.stringify({results, phases})).not.toContain('private');
 });
 
 it('can deliver an explicit failure report without passing a failed registered check',async()=>{

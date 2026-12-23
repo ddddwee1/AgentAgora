@@ -317,17 +317,16 @@ export class DirectoryWriteLockManager {
     });
   }
 
-  // Only execution leases at the same physical root may be shared. Keep
-  // explicit subdirectory scopes, protected leases and Git operations exclusive.
+  // scopeDir limits where a member may write. Only ordinary attempts in the
+  // same goal and exact physical directory can share, including subdirectories.
   private compatible(dir:string, requester?:string) {
     if (!requester || !this.store.getSetting('root')) return;
     const task=this.store.getTask(requester);
-    const scoped=(id:string)=>this.store.getSetting('narrowScope:'+id) || this.store.getSetting('autoTree:'+id);
-    if (!task || scoped(requester)) return;
+    if (!task || this.store.getSetting('autoTree:'+requester)) return;
     const root=canonicalizeDir(dir);
     return (lock:DirectoryLockRecord)=>lock.status==='held' && lock.workspaceId===this.store.workspaceId &&
       lock.taskId!==requester && canonicalizeDir(lock.targetDir)===root &&
-      this.store.getTask(lock.taskId)?.waveId===task.waveId && !scoped(lock.taskId) &&
+      this.store.getTask(lock.taskId)?.waveId===task.waveId && !this.store.getSetting('autoTree:'+lock.taskId) &&
       this.store.getAttempt(lock.attemptId)?.status==='running';
   }
 

@@ -458,7 +458,7 @@ export class TuiStreamStore {
     for (const d of batch) {
       const agentId = agentIdFromHostSession(d.hostSessionId);
       if (this.runningAgents.has(agentId) && d.timestamp>=(this.activity.get(agentId)?.at??0))
-        this.noteProgress(agentId,'正在回复',d.timestamp);
+        this.noteProgress(agentId, d.phase ?? '正在回复', d.timestamp);
       const entry = byTurn.get(d.turnId) ?? { agentId, chunks: [] };
       entry.chunks.push(d.delta);
       byTurn.set(d.turnId, entry);
