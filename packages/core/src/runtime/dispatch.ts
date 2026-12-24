@@ -416,6 +416,9 @@ export class TurnDispatcher {
           }
         }
 
+        // No await between this conflict check and creating the execution intent.
+        const busy = store.resourceBlocker(freshTask);
+        if (busy) conflict('RESOURCE_BUSY', busy.reason);
         waveTracker.recordTurnStarted(wave.waveId);
 
         const att = store.createAttempt({
@@ -701,7 +704,7 @@ export class TurnDispatcher {
         : undefined;
       if (background && finalEv.type==='turn.completed' && !question && next?.action!=='blocked') {
         const outcome=check?.ok ? '通过' : '未通过';
-        next={action:'continue',text:'后台检查 '+background+' '+outcome+
+        next={action:'continue',resource:next?.resource,text:'后台检查 '+background+' '+outcome+
           (check?.reused?'（已复用）':'')+' · '+(check?.version??'未绑定干净版本')+
           (check?.ok?'。核对结果后继续。':'。请用同名 agora_check 加 offset=0 读本次日志。')+
           '不要重复启动相同检查。'+(next?.text??'')};
@@ -770,7 +773,10 @@ export class TurnDispatcher {
               confirmed && !question && !next ? activeExec?.readReports : undefined);
             // Commit a deliberate yield with the turn. No progress reply can also become a delivery.
             const stepKey = 'nextStep:' + taskId;
-            if (next?.action === 'continue') store.setSetting(stepKey, next.text);
+            if (next?.action === 'continue') {
+              store.setSetting(stepKey, next.text);
+              if (next.resource) store.setSetting('resource:'+taskId,next.resource);
+            }
             const reminder = '上轮未明确确认交付。核对任务和执行结果，继续未完部分，不重复已做操作。完成后说明结果并附本任务的确认行。';
             if (next?.action === 'blocked' && !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking)) {
               const current = store.getTask(taskId)!;

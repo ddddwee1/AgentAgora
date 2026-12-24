@@ -4,8 +4,8 @@ version: 1
 runtime:
   concurrency:
     interaction: 3
-    execution: 4
-  maxResidentProcesses: 10
+    execution: 12
+  maxResidentProcesses: 16
   idleHibernateSec: 300
   defaultPermissionMode: yolo              # plan | yolo
 

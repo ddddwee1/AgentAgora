@@ -1,3 +1,4 @@
+import { modelLoad, sections, sectionOf, taskGroups } from './work.js';
 import { stateReceiver } from './sync.js';
 import { bindEditor, chatDestination } from './composer.js';
 import { lexer } from './marked.js';
@@ -88,7 +89,7 @@ const TASK_LABELS = {
   succeeded: '已交付', failed: '失败', timed_out: '已超时',
   cancelled: '已取消',
 };
-const taskLabel = (task) => task.statusLabel ?? TASK_LABELS[task.status];
+const taskLabel = (task) => task.status === 'ready' && task.queueReason ? '排队中' : task.statusLabel ?? TASK_LABELS[task.status];
 const ACTIVE_STATUSES = new Set(['running', 'awaiting_human', 'ready', 'pending', 'waiting_dependency', 'awaiting_review']);
 const WORKTREE_PHASES = { preparing: '准备依赖', writing: '独立副本', approved: '待合并', verifying: '验证合并版本' };
 const TURN_EVENTS = { started: '开始处理', completed: '本轮结束', failed: '本轮失败', cancelled: '已取消' };
@@ -259,6 +260,7 @@ function reset() {
   receiveState = stateReceiver();
   host = state = agent = older = receiver = undefined;
   tab = 'chat';
+  taskScope = ''; taskFilter = 'all';
   cache.clear();
   awaiting.clear();
   $('upgrade').hidden = $('upgradeProgress').hidden = $('notice').hidden = $('layout').hidden = true;
@@ -560,10 +562,10 @@ function showLiveWork() {
   if (strip.dataset.text === line) return;
   strip.dataset.text = line;
   strip.replaceChildren(div('pulse'), el('span', '', line),
-    button('详情', () => task ? modal('任务详情', taskCard(task)) : selectAgent(id), 'secondary'));
+    button('详情', () => task ? openTask(task) : selectAgent(id), 'secondary'));
   strip.classList.toggle('quiet', age >= 120000);
 }
-setInterval(() => { if (!document.hidden && state && host) {showLiveWork();refreshGoalTime();} }, 5000);
+setInterval(() => { if (!document.hidden && state && host) {showLiveWork();refreshGoalTime();updateTaskActivity();} }, 5000);
 
 let requestedReport;
 function briefTitle(title) {
@@ -586,6 +588,8 @@ function taskCard(task) {
     live && p(live.phase+' · 已运行 '+elapsed(Date.now()-live.since)+' · '+elapsed(Date.now()-live.at)+'前更新'),
     p(task.assignee),
     task.queueReason && p(task.queueReason, 'warn'),
+    task.resource && p([task.resource.name, task.resource.access==='shared'?'共享':'独占', task.resource.held?'占用中':'未占用'].join(' · ')),
+    task.summary && !task.deliveryState && p(task.summary,'muted'),
     task.repoWrite === false && !task.readOnly && tag('本地仓库只读 · 独立临时目录'),
     task.requestedBy && p('委派人 · ' + task.requestedBy, 'muted'),
     task.deliveryLabel && p(task.deliveryLabel),
@@ -634,7 +638,7 @@ function goalCard(g,tasks) {
   const tone=['失败','待处理','有例外'].includes(g.label)?'warn':'good';
   return div('goalCard',
     div('row',el('b','','目标概览'),gap(),tag(g.label,tone)),
-    byId.has(g.rootId) ? button(g.title,()=>modal('任务详情',taskCard(byId.get(g.rootId))),'goalTitle')
+    byId.has(g.rootId) ? button(g.title,()=>openTask(byId.get(g.rootId)),'goalTitle')
       : el('h3','goalTitle',g.title),
     el('small','goalTime'),meter,
     div('goalNumbers',el('span','','已交付 '+g.delivered+'/'+g.total),
@@ -644,7 +648,7 @@ function goalCard(g,tasks) {
       const text=phase || t.queueReason || taskLabel(t);
       return button(div('goalRow',div('row',el('b','',name(t.assignee)),gap(),
         el('small',statusTone(t.assessment?.some(v=>v!=='passed')?'attention':t.status),text)),
-        el('small','',briefTitle(t.title))),()=>modal('任务详情',taskCard(t)),'goalLink');
+        el('small','',briefTitle(t.title))),()=>openTask(t),'goalLink');
     })
   );
 }
@@ -674,7 +678,7 @@ function renderSummary() {
   const other=tasks.filter(t=>!shown.has(t.taskId));
   $('recent').replaceChildren(...(other.length
     ? other.slice(-5).reverse().map((t) =>
-        listButton(briefTitle(t.title), `${t.queueReason || (t.status==='running' && state.activity?.[t.assignee]?.phase) || taskLabel(t)} · ${t.assignee}`, () => modal('任务详情', taskCard(t)), 'layers', '', statusTone(t.assessment?.some(s => s !== "passed") ? "attention" : t.status)),
+        listButton(briefTitle(t.title), `${t.queueReason || (t.status==='running' && state.activity?.[t.assignee]?.phase) || taskLabel(t)} · ${t.assignee}`, () => openTask(t), 'layers', '', statusTone(t.assessment?.some(s => s !== "passed") ? "attention" : t.status)),
       )
     : [p(state.goal?'暂无其他任务。':'新任务将在这里显示。')]));
 }
@@ -862,7 +866,8 @@ function profiles() {
 function modelCard(m) {
   return div(
     'tile',
-    div('cardHead', el('b', '', name(m.agentId)), tag(m.engineKind === 'agy-acp' ? 'Gemini' : 'Codex')),
+    div('cardHead', el('b', '', name(m.agentId)), tag(ROLE_NAME[nodeFor(m.agentId)?.role] ?? '成员'),
+      tag(m.engineKind === 'agy-acp' ? 'Gemini' : 'Codex')),
     p('请求  ' + (m.requestedModel || '沿用配置')),
     p('绑定  ' + modelLabel(m)),
     p('引擎确认  ' + (m.confirmedModel || '暂无确认'), 'muted'),
@@ -980,22 +985,127 @@ function renderUpgrade() {
   }
 }
 
+let taskScope = '', taskFilter = 'all';
+function openTask(task) {
+  const linked = [
+    ['上级任务', task.parentTaskId], ['上次交付', task.followUp],
+    ...(state.tasks ?? []).filter(t => t.parentTaskId === task.taskId).map(t => ['子任务',t.taskId]),
+  ];
+  const byId = new Map(state.tasks.map(t => [t.taskId,t]));
+  const links = linked.filter(([,id]) => byId.has(id)).map(([label,id]) => {
+    const t = byId.get(id);
+    return listButton(briefTitle(t.title), [label,name(t.assignee),taskLabel(t)].join(' · '), () => openTask(t), 'layers');
+  });
+  modal('任务详情',taskCard(task),...(links.length ? [el('h3','','相关任务'),...links] : []));
+}
+function updateTaskActivity() {
+  if (tab !== 'tasks' || !state) return;
+  const byId = new Map(state.tasks.map(t => [t.taskId,t]));
+  for (const row of $('content').querySelectorAll('[data-task]')) {
+    const t = byId.get(row.dataset.task);
+    if (!t) continue;
+    const live = t.status === 'running' && (state.activity?.[t.assignee] ?? t.activity);
+    const stamp = row.querySelector('time');
+    const since = live?.at ?? t.updatedAt;
+    stamp.textContent = elapsed(Math.max(0,Date.now()-since))+'前';
+    stamp.dateTime = new Date(since).toISOString();
+    stamp.title = new Date(since).toLocaleString();
+    if (live) row.querySelector('.taskInfo').textContent = live.phase;
+  }
+}
+function taskRow(t) {
+  const status = sectionOf(t);
+  const summary = t.summary?.replace(/[*#`]/g,'').replace(/\s+/g,' ').trim();
+  const reason = t.queueReason || t.startupError || t.turnError || modelFor(t.assignee)?.hold?.waveId === t.waveId &&
+    (t.status === 'ready' || t.status === 'awaiting_human') && '等待重选模型';
+  const info = reason || (t.resource?.held && t.resource.name) || t.deliveryLabel || (t.parentTaskId && t.requestedBy && '来自 '+name(t.requestedBy)) || t.projectId;
+  const row = button(div('taskBody',
+    div('taskHeadline',el('b','',briefTitle(t.title)),tag(t.replacedBy?'已接续':taskLabel(t),status)),
+    div('taskLine',el('strong','',name(t.assignee)),el('span','taskInfo',info),el('time')),
+    summary && summary !== t.title && el('span','taskSnippet',summary)),
+    () => openTask(t),'taskRow '+status);
+  row.dataset.task = t.taskId;
+  return row;
+}
+function taskList() {
+  const tasks = state.tasks ?? [];
+  const create = button('新建任务', () => compose('auto'), 'secondary', 'plus');
+  if (!tasks.length) return [heading('任务',create),p('还没有任务。可以在这里下达第一个目标。','muted')];
+  if (taskScope && !tasks.some(t => t.waveId === taskScope)) taskScope = '';
+  const {list,counts} = taskGroups(tasks,state.goal,taskFilter,taskScope);
+  const total = state.taskCount > tasks.length ? tasks.length+' / '+state.taskCount : tasks.length;
+  const goals = select([['全部目标',''],...list.map(g=>[briefTitle(g.title || g.id),g.id])],taskScope);
+  goals.setAttribute('aria-label','筛选目标');
+  goals.onchange = () => { taskScope=goals.value; taskFilter='all'; render(); };
+  const filters = div('workFilters', ...Object.entries({all:'全部',...sections}).map(([key,label]) => {
+    const chip = button(label, () => { taskFilter=key; render(); });
+    chip.append(el('b','',counts[key]));
+    chip.setAttribute('aria-pressed',String(taskFilter===key));
+    return chip;
+  }));
+  const groups = list.filter(g=>g.rows.length).map(g=>div('workGroup',
+    div('groupTitle',icon('layers'),el('strong','',briefTitle(g.title || g.id)),el('small','',g.rows.length+' 项')),
+    ...g.rows.map(taskRow)));
+  return [
+    heading('任务 · '+total, create), div('workTools',goals,filters),
+    ...(groups.length ? groups : [p('当前范围内没有匹配的任务。','muted')]),
+    ...(state.taskCount > tasks.length ? [button('加载更多任务', () => send('history', {
+      id: crypto.randomUUID(), taskPage: true, snapshotSeq: state.taskSnapshotSeq, before: tasks.length,
+    }), 'secondary')] : []),
+  ];
+}
+function capacity(label, used, limit, global) {
+  const meter = Object.assign(el('progress','goalMeter'),{value:used,max:limit});
+  meter.setAttribute('aria-label',label);
+  return div('capacity',el('span','',label),div('loadValue',el('b','',used),el('small','',' / '+limit)),meter,
+    global && el('small','','本机 '+global.active+' / '+global.limit));
+}
+function resourceList() {
+  const s = state.scheduler, d = s.daemon;
+  const resources = (state.tasks ?? []).filter(t => t.resource).sort((a,b)=>
+    a.resource.name.localeCompare(b.resource.name) || Number(b.resource.held)-Number(a.resource.held));
+  const models = modelLoad(state.models,state.orgNodes,state.usage);
+  const queue = (state.tasks ?? []).filter(t=>t.status==='ready' && t.queueReason);
+  return [
+    heading('工作区负载',button('查看任务',()=>setTab('tasks'),'secondary','layers')),
+    div('capacities',
+      capacity('执行轮次',s.execution.active,s.execution.limit,d?.execution),
+      capacity('交互轮次',s.interaction.active,s.interaction.limit,d?.interaction),
+      capacity('本机常驻会话',d?.residents ?? s.residentProcesses,d?.limit ?? s.maxResidentProcesses)),
+    queue.length>0 && p(queue.length+' 项排队 · '+[...new Set(queue.map(t=>t.queueReason))].slice(0,3).join('、'),'muted'),
+    heading('资源占用'),
+    resources.length ? div('workGroup',...resources.map(t=>{
+      const r=t.resource;
+      return button(div('taskBody',
+        div('taskHeadline',el('b','',r.name),tag(r.access==='shared'?'共享':'独占'),
+          tag(r.held ? (t.status==='needs_reconciliation'?'待核对':'占用中') : t.status==='ready'?'排队中':'已释放',r.held && t.status!=='needs_reconciliation'?'good':'warn')),
+        div('taskLine',el('strong','',name(t.assignee)),el('span','',t.queueReason || briefTitle(t.title)))),
+        ()=>openTask(t),'taskRow '+(r.held?'running':'waiting'));
+    })) : p('当前没有任务声明共享或独占资源。','emptyWork'),
+    heading('模型用量',s.quotaWaiting ? tag(s.quotaWaiting+' 位等待重选','warn') : null),
+    p('本工作区从 v0.21 起按型号统计已结束轮次。配额耗尽按暂停重选计次，未报告的用量显示为 —。','muted'),
+    ...models.map(m => {
+      const split = m.id.indexOf('/');
+      const data = [['已结束',quantity(m.turns)+' 轮'],['累计耗时',m.elapsedMs==null?'—':elapsed(m.elapsedMs)],
+        ['新增输入',quantity(m.freshInputTokens)],['缓存输入',quantity(m.cachedInputTokens)],['输出',quantity(m.outputTokens)],
+        ['推理',quantity(m.reasoningOutputTokens)],['配额耗尽',quantity(m.quotaHits??0)+' 次'],['不可用',quantity(m.unavailable??0)+' 次']];
+      return div('tile modelLoad',
+        div('taskHeadline',el('b','',m.id.slice(split+1)),tag(m.id.slice(0,split)),
+          tag(m.active ? m.active+' 活跃':'空闲',m.active?'good':'')),
+        div('usageGrid',...data.map(([k,v])=>div('stack',el('small','',k),el('code','',v)))),
+        ...m.holds.map(h=>listButton(name(h.agentId)+' · '+(h.hold.reason==='quota'?'配额耗尽':'模型不可用'),'选择其他型号',()=>modelForm(h.agentId),'sliders','listBtn','warn')));
+    }),
+  ].filter(Boolean);
+}
+
 const TAB_VIEWS = {
   chat: renderChat,
-  tasks: () => {
-    const tasks = state.tasks || [];
-    return [
-      heading('任务 · ' + tasks.length + (state.taskCount > tasks.length ? ' / ' + state.taskCount : ''), button('新建任务', () => compose('auto'), 'secondary', 'plus')),
-      ...(tasks.length ? tasks.slice().reverse().map(taskCard) : [p('还没有任务。可以在这里下达第一个目标。')]),
-      ...(state.taskCount > tasks.length ? [button('加载更多任务', () => send('history', {
-        id: crypto.randomUUID(), taskPage: true, snapshotSeq: state.taskSnapshotSeq, before: tasks.length,
-      }), 'secondary')] : []),
-    ];
-  },
+  tasks: taskList,
+  resources: resourceList,
   models: () => {
     const models = state.models || [];
     return [
-      heading('成员模型', button('引擎与角色预设', profiles, 'secondary', 'sliders')),
+      heading('团队与模型', button('引擎与角色预设', profiles, 'secondary', 'sliders')),
       ...[...models.filter((x) => x.agentId === agent), ...models.filter((x) => x.agentId !== agent)].map(modelCard),
     ];
   },
@@ -1008,15 +1118,21 @@ function render() {
   renderSummary();
   showLiveWork();
   renderRequests();
+  updateTaskActivity();
   const m = modelFor(agent);
   if (dirty('identity', [n, m])) {
     $('identity').replaceChildren(...memberView(n, m));
     $('identity').title = modelLabel(m);
     $('mobileMember').replaceChildren(...memberView(n, m));
   }
-  for (const t of document.querySelectorAll('[data-tab]')) t.classList.toggle('active', t.dataset.tab === tab);
+  for (const t of document.querySelectorAll('[data-tab]')) {
+    t.classList.toggle('active',t.dataset.tab===tab);
+    t.setAttribute('aria-pressed',String(t.dataset.tab===tab));
+  }
   refreshComposer();
-  const payload = tab === 'chat' ? [n, state.lines, state.dividers] : tab === 'tasks' ? [state.tasks, state.taskCount, state.taskSnapshotSeq] : state.models;
+  const payload = tab === 'chat' ? [n, state.lines, state.dividers] :
+    tab === 'tasks' ? [state.tasks,state.taskCount,state.taskSnapshotSeq,state.goal,state.models,taskScope,taskFilter] :
+    tab === 'resources' ? [state.scheduler,state.tasks,state.models,state.orgNodes,state.usage] : state.models;
   if (!dirty('content', [tab, agent, mobile.matches, payload])) return;
   const area = $('content');
   const viewChanged = area.dataset.view !== tab + agent;
@@ -1026,6 +1142,7 @@ function render() {
   const previousDecision = [...area.querySelectorAll('.message')].at(-1)?.querySelector('.replyDecision')?.textContent;
   const expanded = new Set(viewChanged ? [] : [...area.querySelectorAll('.replyDetails[open]')].map(d => d.replySource));
   area.replaceChildren(...TAB_VIEWS[tab](n));
+  updateTaskActivity();
   if (expanded.size) for (const d of area.querySelectorAll('.replyDetails')) d.open = expanded.has(d.replySource);
   if (tab === 'chat' && (atBottom || viewChanged)) {
     const last = [...area.querySelectorAll('.message')].at(-1);
@@ -1064,6 +1181,7 @@ function refreshComposer() {
   ].filter(Boolean));
 }
 function compose(mode, text) {
+  if (tab !== 'chat') setTab('chat');
   closePanels();
   closeModal();
   $('mode').value = mode;
@@ -1295,6 +1413,7 @@ $('guide').onclick = () => modal(
   '使用帮助',
   p('在本地 TUI 中点击 Remote，再选择「开启分享」。每个 TUI 只分享它所在的工作区。关闭分享或退出 TUI 后，浏览器会断开连接，后台任务继续。'),
   p('\n在顶部切换在线会话，手机上点右上角的概览切换会话。直接输入发给当前成员，@ 可以指定其他人。执行中发送会补充到当前轮，审批和待答问题仍由对应按钮处理。'),
+  p('\n在任务页按目标与状态筛选，点开任务可查看交付和相关任务。团队页设置成员模型，资源页查看并发、共享资源与各型号用量。'),
   p('\n手机回车换行，点发送按钮提交。桌面端 Enter 发送，Shift + Enter 换行。模型和审批操作会直接影响本地任务。使用结束后请退出登录。'),
 );
 

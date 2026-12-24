@@ -1031,11 +1031,38 @@ export class AgoraOrchestrator {
     (exec.readReports ??= new Set()).add(ref);
   }
 
-  setNextTaskStep(attemptId: string, action: 'continue' | 'blocked', text: string, user=false) {
+  changeResource(attemptId:string, request:import('@agora/protocol').Resource, action:'claim'|'release') {
+    const exec = this.sessions.activeTaskExecutions.get(attemptId);
+    if (!exec?.turnDispatched || exec.settling || exec.abortController.signal.aborted)
+      throw new PolicyForbiddenError('只能协调当前执行轮次的资源');
+    const {store} = this;
+    return store.transaction(() => {
+      const task = store.getTask(exec.taskId)!;
+      const key = 'resource:' + task.taskId;
+      const current = store.getSetting<typeof request>(key);
+      if (action === 'release') {
+        if (!current || current.name !== request.name) return {released:false};
+        store.setSetting(key,undefined);
+        store.onAfterCommit(() => this.scheduler.emitCapacityReleased());
+      } else {
+        if (current) {
+          if (current.name===request.name && current.access===request.access) return {acquired:true, ...current};
+          throw new PolicyForbiddenError('先释放本任务已占用的资源，或用 continue 在下一轮切换');
+        }
+        const busy = store.resourceConflict(request,task.taskId,task.projectId);
+        if (busy) return {acquired:false,...busy,next:'可先做其他工作，或用 continue 传 resource、access 和下一步 text 排队，勿轮询'};
+        store.setSetting(key,request);
+      }
+      store.appendEvent('resource.changed',{waveId:task.waveId,taskId:task.taskId,action});
+      return action === 'release' ? {released:true} : {acquired:true,...request};
+    });
+  }
+
+  setNextTaskStep(attemptId: string, action: 'continue' | 'blocked', text: string, user=false, resource?:import('@agora/protocol').Resource) {
     const exec = this.sessions.activeTaskExecutions.get(attemptId);
     if (!exec || exec.settling || exec.abortController.signal.aborted)
       throw new PolicyForbiddenError('本轮已结束，无法设置下一步');
-    this.store.onAfterCommit(() => { exec.next = {action, text, user}; });
+    this.store.onAfterCommit(() => { exec.next = {action, text, user, resource}; });
   }
 
   getActiveExecutionContextForAgent(agentId: string): {

@@ -107,7 +107,9 @@ function restoreRuntime(org: AgoraOrchestrator, path?: string) {
   const fields = AgoraConfigInputSchema.shape.runtime.removeDefault().shape;
   for (const [key, schema] of Object.entries(fields)) {
     const value = readOwnValue(policy, key);
-    if (value === undefined) continue;
+    // A saved snapshot contains resolved defaults. Read capacity from the file
+    // on each boot so an omitted limit follows the installed release.
+    if (value === undefined && key !== 'concurrency' && key !== 'maxResidentProcesses') continue;
     const field = schema.safeParse(value);
     if (field.success) Object.assign(next, { [key]: field.data });
   }

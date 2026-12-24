@@ -107,8 +107,9 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     return label + ' · ' + (remaining && remaining !== completed
       ? remaining + '中' : `另有 ${tools.size} 项进行中`);
   }
+  let summary: string | undefined;
   function progress(phase:string, at:number) {
-    if (task) store.activity.set(task.taskId,{phase,at,since:startedAt});
+    if (task) store.activity.set(task.taskId,{phase,at,since:startedAt,summary});
   }
   for await (const ev of stream) {
     // A separate final message can supply a missing terminal body, but prose
@@ -166,7 +167,12 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     } else if (ev.type === 'message.final') {
       tail = '';
       lastMessage = reply(ev.text);
-      if (lastMessage) store.appendEvent('turn.message_final', { ...context, text: lastMessage });
+      if (lastMessage) {
+        summary = lastMessage.slice(0,180);
+        const activity = task && store.activity.get(task.taskId);
+        if (activity) activity.summary = summary;
+        store.appendEvent('turn.message_final', { ...context, text: lastMessage });
+      }
     } else if (ev.type === 'tool.completed') {
       const {toolCallId,status}=ev;
       const toolName=tools.get(toolCallId) ?? operation(ev.toolName);
@@ -206,7 +212,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     else store.markInboxLeasesUnknown(turnId,'Turn terminated without confirmed completion ('+finalEv.type+')');
 
     recordProgress(store, task?.taskId, bound.binding.engineKind, clock.now() - startedAt,
-      'usage' in finalEv ? finalEv.usage : undefined);
+      'usage' in finalEv ? finalEv.usage : undefined, bound.openResult.confirmedModel ?? bound.binding.model);
     const terminalStatus = outcomeUnknown ? 'unknown' : finalEv.type === 'turn.completed' ? 'completed'
       : finalEv.type === 'turn.cancelled' ? 'cancelled' : 'failed';
     store.upsertTurnRecord({ ...record, terminalStatus, endedAt: clock.now(),

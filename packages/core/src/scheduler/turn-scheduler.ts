@@ -112,7 +112,7 @@ export class TurnScheduler {
     };
   }
 
-  private emitCapacityReleased(): void {
+  emitCapacityReleased(): void {
     const listeners = new Set([...this.capacityListeners, ...this.globalParent?.capacityListeners ?? []]);
     for (const cb of listeners) cb();
   }
@@ -369,6 +369,11 @@ export class TurnScheduler {
     return {
       interaction: {active:this.getUsage('interaction'), limit:this.limits.interaction},
       execution: {active:this.getUsage('execution'), limit:this.limits.execution},
+      daemon: {
+        interaction: {active:residentHost.getUsage('interaction'),limit:residentHost.limits.interaction},
+        execution: {active:residentHost.getUsage('execution'),limit:residentHost.limits.execution},
+        residents: residentHost.residentSessions.size, limit: residentHost.maxResidentProcesses,
+      },
       residentProcesses: residentHost.residentSessions.size,
       maxResidentProcesses: this.getMaxResidentProcesses(),
       waitingDependency: store.listTasks({status:'waiting_dependency'}).length,

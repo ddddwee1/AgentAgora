@@ -4,7 +4,7 @@ import { PermissionModeSchema } from './identity.js';
 
 export const ConcurrencyConfigSchema = z.object({
   interaction: z.number().int().positive().default(3),
-  execution: z.number().int().positive().default(4),
+  execution: z.number().int().positive().default(12),
 });
 export type ConcurrencyConfig = z.infer<typeof ConcurrencyConfigSchema>;
 
@@ -85,7 +85,7 @@ export const AgoraConfigInputSchema = z.object({
   runtime: z
     .object({
       concurrency: ConcurrencyConfigSchema.default({}),
-      maxResidentProcesses: z.number().int().positive().default(10),
+      maxResidentProcesses: z.number().int().positive().default(16),
       idleHibernateSec: z.number().int().positive().default(300),
       defaultPermissionMode: PermissionModeSchema.default('yolo'),
     }).strict()

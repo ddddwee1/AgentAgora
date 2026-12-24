@@ -72,6 +72,10 @@ export const PoolStatusSnapshotSchema = z.object({
   ...properties(() => z.object({
     active: z.number().int().nonnegative(), limit: z.number().int().positive(),
   }), 'interaction', 'execution'),
+  daemon: z.object({
+    ...properties(() => z.object({active:z.number(),limit:z.number()}), 'interaction','execution'),
+    residents: z.number(), limit: z.number(),
+  }).optional(),
   residentProcesses: z.number().int().nonnegative(),
   maxResidentProcesses: z.number().int().positive(),
   waitingDependency: z.number().int().nonnegative(),

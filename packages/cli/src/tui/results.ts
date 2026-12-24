@@ -173,7 +173,7 @@ export function goalOverview(tasks:readonly Task[] = []) {
     current.some(t=>t.status!=='succeeded' && t.required) || exceptions.length ? '有例外' : '已交付';
   const recent=current.filter(t=>finished(t)).sort((a,b)=>b.updatedAt-a.updatedAt);
   const highlights=[...active,...waiting,...recent].slice(0,5).map(t=>t.taskId);
-  return {waveId,rootId:root.taskId,label,open:!!pending.length,title:root.title.replace(/\s+/g,' ').slice(0,120),
+  return {waveId,rootId:root.taskId,label,open:!!pending.length,title:(root.goalTitle || root.title).replace(/\s+/g,' ').slice(0,120),
     started:group.reduce((v,t)=>Math.min(v,t.createdAt),root.createdAt),
     updated:group.reduce((v,t)=>Math.max(v,t.updatedAt),root.updatedAt),
     delivered:current.filter(t=>t.status==='succeeded').length,total:current.length,

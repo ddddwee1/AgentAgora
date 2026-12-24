@@ -3,28 +3,32 @@ import type { WorkspaceStateStore } from '../store/state-store.js';
 
 // Engine-specific counters. A provider's session cumulative value is never summed as a turn.
 export function recordProgress(store: WorkspaceStateStore, taskId: string | undefined, engine: string,
-  elapsedMs: number, usage?: UsageSnapshot) {
+  elapsedMs: number, usage?: UsageSnapshot, modelId?:string) {
   for (const key of ['usage:workspace', ...(taskId ? ['usage:task:' + taskId] : [])]) {
     const data: WorkProgress = store.getSetting<WorkProgress>(key) ?? { turns: 0, elapsedMs: 0, engines: {} };
     data.turns++;
     data.elapsedMs += Math.max(0, elapsedMs);
-    const model = data.engines[engine] ??= { turns: 0 };
-    model.turns++;
-    model.elapsedMs = (model.elapsedMs ?? 0) + Math.max(0,elapsedMs);
-    if (usage?.turnUsage) {
-      const actual: TokenUsageBreakdown = usage.turnUsage;
-      // Codex includes cache hits in input. AGY reports them separately.
-      if (actual.inputTokens != null && (engine!=='codex-app-server' || actual.cachedInputTokens!=null)) {
-        const fresh=actual.inputTokens-(engine==='codex-app-server' ? actual.cachedInputTokens! : 0);
-        if (fresh>=0) model.freshInputTokens=(model.freshInputTokens ?? 0)+fresh;
+    const targets = [data.engines[engine] ??= {turns:0}];
+    if (key === 'usage:workspace' && modelId)
+      targets.push((data.models ??= {})[engine+'/'+modelId] ??= {turns:0});
+    for (const model of targets) {
+      model.turns++;
+      model.elapsedMs = (model.elapsedMs ?? 0) + Math.max(0,elapsedMs);
+      if (usage?.turnUsage) {
+        const actual: TokenUsageBreakdown = usage.turnUsage;
+        // Codex includes cache hits in input. AGY reports them separately.
+        if (actual.inputTokens != null && (engine!=='codex-app-server' || actual.cachedInputTokens!=null)) {
+          const fresh=actual.inputTokens-(engine==='codex-app-server' ? actual.cachedInputTokens! : 0);
+          if (fresh>=0) model.freshInputTokens=(model.freshInputTokens ?? 0)+fresh;
+        }
+        for (const k of ['inputTokens', 'outputTokens', 'cachedInputTokens','reasoningOutputTokens'] as const) {
+          if (actual[k] !== undefined) model[k] = (model[k] ?? 0) + actual[k];
+        }
       }
-      for (const k of ['inputTokens', 'outputTokens', 'cachedInputTokens','reasoningOutputTokens'] as const) {
-        if (actual[k] !== undefined) model[k] = (model[k] ?? 0) + actual[k];
+      if (usage?.contextUsedTokens != null) {
+        model.contextUsedTokens = usage.contextUsedTokens;
+        model.contextWindowSize = usage.contextWindowSize;
       }
-    }
-    if (usage?.contextUsedTokens != null) {
-      model.contextUsedTokens = usage.contextUsedTokens;
-      model.contextWindowSize = usage.contextWindowSize;
     }
     store.setSetting(key, data);
   }

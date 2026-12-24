@@ -1,4 +1,4 @@
-import type { PoolStatusSnapshot, Task, WorkspaceSnapshot, TurnFinalOutputSummary } from '@agora/protocol';
+import type { Resource, PoolStatusSnapshot, Task, WorkspaceSnapshot, TurnFinalOutputSummary } from '@agora/protocol';
 import { nativeAllowOptions } from '@agora/protocol';
 import { SqlStore } from './sql-store.js';
 import { IdentityStore } from './identity.js';
@@ -23,14 +23,45 @@ export interface WorkspaceStateStore extends
   InteractionsStore, CollaborationStore, WorkspaceStore, WorktreeStore {}
 
 export class WorkspaceStateStore extends SqlStore {
-  readonly activity = new Map<string,NonNullable<Task['activity']>>();
+  // Only a live execution can hold a resource. Reuse the same stop evidence
+  // as the scheduler, including uncertain attempts after a daemon restart.
+  resourcePeers?: () => Iterable<WorkspaceStateStore>;
+
+  heldResources() {
+    const rows = this.db.prepare(`SELECT s.value, t.task_id, t.assignee, t.project_id, e.status
+      FROM workspace_settings s JOIN tasks t ON t.workspace_id=s.workspace_id AND t.task_id=substr(s.key,length('resource:')+1)
+      JOIN execution_intents e ON e.workspace_id=t.workspace_id AND e.task_id=t.task_id
+      WHERE s.workspace_id=? AND s.key GLOB 'resource:*' AND
+        (e.status IN ('pending_dispatch','dispatched') OR
+         (e.status='needs_reconciliation' AND e.stop_evidence IN ('unknown','running')))`).all(this.workspaceId);
+    return rows.map(r => ({...JSON.parse(String(r.value)) as Resource, taskId:String(r.task_id),
+      assignee:String(r.assignee), projectId:String(r.project_id), uncertain:r.status==='needs_reconciliation'}));
+  }
+
+  resourceBlocker(task:StoredTask) {
+    const request = this.getSetting<Resource>('resource:' + task.taskId);
+    if (!request) return;
+    const busy = this.resourceConflict(request,task.taskId,task.projectId);
+    if (busy) return {uncertain:busy.uncertain, reason:'等待资源 '+request.name+' · '+busy.owner+(busy.uncertain?' 待核对':' 占用中')};
+  }
+
+  resourceConflict(request: Resource, taskId:string, projectId:string) {
+    for (const peer of this.resourcePeers?.() ?? [this]) {
+      const owner = peer.heldResources().find(r => r.name === request.name &&
+        (peer !== this || r.taskId !== taskId) && (r.access === 'exclusive' || request.access === 'exclusive'));
+      if (owner) return {owner: peer !== this ? '其他工作区' : owner.projectId===projectId ? owner.assignee : '其他项目',
+        uncertain:owner.uncertain};
+    }
+  }
+
+  readonly activity = new Map<string,NonNullable<Task['activity']> & {summary?:string}>();
   // Only the current revision can supply delivery evidence. A review reply
   // records participation, never approval of the parent's final version.
   deliveryFacts(tasks: StoredTask[], waveId?: string) {
     const byId = new Map(tasks.map(t => [t.taskId, t]));
-    const facts = new Map<string, Pick<Task, 'deliveryState' | 'checksPassed' | 'requestedBy' | 'reviewers' | 'assessment' | 'replacedBy'> & {artifactId?: string}>();
+    const facts = new Map<string, Pick<Task, 'deliveryState' | 'checksPassed' | 'requestedBy' | 'reviewers' | 'assessment' | 'replacedBy' | 'summary'> & {artifactId?: string}>();
     for (const t of tasks) facts.set(t.taskId, t.helper ? {requestedBy:byId.get(t.helper.parent)?.assignee} : {});
-    const rows = this.db.prepare(`SELECT a.task_id, a.artifact_id, a.verdict, a.checks_passed,
+    const rows = this.db.prepare(`SELECT a.task_id, a.artifact_id, a.verdict, a.checks_passed, substr(a.evidence,1,180) AS summary,
         (SELECT value FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='assessment:' || a.attempt_id) AS assessment
       FROM artifacts a JOIN tasks t ON a.task_id=t.task_id AND a.workspace_id=t.workspace_id
       JOIN attempts e ON e.attempt_id=a.attempt_id AND e.workspace_id=t.workspace_id AND e.task_id=t.task_id
@@ -40,6 +71,7 @@ export class WorkspaceStateStore extends SqlStore {
       const entry = facts.get(String(row.task_id));
       if (!entry) continue;
       entry.artifactId = String(row.artifact_id);
+      if (row.summary) entry.summary = String(row.summary);
       entry.assessment = row.assessment ? JSON.parse(String(row.assessment)) : undefined;
       entry.deliveryState = row.verdict as Task['deliveryState'];
       entry.checksPassed = row.checks_passed == null ? undefined : !!row.checks_passed;
@@ -118,8 +150,11 @@ export class WorkspaceStateStore extends SqlStore {
       const artifacts = view ? [] : this.listArtifacts();
       const tasks = this.listTasks();
       const facts = this.deliveryFacts(tasks);
+      const held = new Set(this.heldResources().map(r => r.taskId));
+      const titles = new Map(this.db.prepare('SELECT wave_id,substr(goal,1,120) AS title FROM waves WHERE workspace_id=?')
+        .all(this.workspaceId).map(r=>[String(r.wave_id), String(r.title)]));
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
-        WHERE workspace_id = ? AND (key GLOB 'autoTree:*' OR key GLOB 'usage:*'
+        WHERE workspace_id = ? AND (key GLOB 'autoTree:*' OR key GLOB 'usage:*' OR key GLOB 'resource:*'
           OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'startupError:*' OR key GLOB 'checkResult:*')`).all(this.workspaceId)
         .map(row => [String(row.key), JSON.parse(String(row.value)) as unknown]));
       return {
@@ -132,8 +167,22 @@ export class WorkspaceStateStore extends SqlStore {
         waves: view ? [] : this.listWaves().map(({ activeIntervalStartedAt: _a, cancelledByUser: _c, ...w }) => w),
         tasks: tasks.map((stored): Task => {
           const { prePauseStatus: _p, pausedAt: _pa, targetDir: _td, helper: _h, ...task } = stored;
+          if (_h) {
+            task.parentTaskId = _h.parent;
+            task.followUp = _h.followUp;
+          } else task.goalTitle = titles.get(task.waveId);
+          const request = meta.get('resource:' + task.taskId) as Resource | undefined;
+          if (request && (held.has(task.taskId) || !['succeeded','failed','cancelled','timed_out'].includes(task.status)))
+            task.resource = {...request, held:held.has(task.taskId)};
           if (task.status === 'ready' && queueReason) task.queueReason = queueReason(stored);
-          if (task.status==='running') task.activity=this.activity.get(task.taskId);
+          if (task.status==='running') {
+            const current = this.activity.get(task.taskId);
+            if (current) {
+              const {summary,...activity} = current;
+              task.activity = activity;
+              task.summary = summary;
+            }
+          }
           if (task.status==='waiting_dependency') {
             const pending=tasks.filter(t=>t.helper?.parent===task.taskId && t.helper.parentRevision===task.revision &&
               !['cancelled','failed','timed_out','succeeded'].includes(t.status)).map(t=>t.assignee);

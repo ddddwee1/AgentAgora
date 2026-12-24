@@ -1,11 +1,19 @@
 import { randomUUID } from 'node:crypto';
-import { formatAgentActorKey, MembersSchema, type AgentPrincipal } from '@agora/protocol';
+import { formatAgentActorKey, ResourceSchema, MembersSchema, type AgentPrincipal } from '@agora/protocol';
 import { conflict, deny, invalid, required } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { ModelInput } from './runtime.js';
 import { validName } from './team.js';
 import { canLeadProject, narrowScope } from '../runtime/write-scope.js';
 import { catalogChoice } from './model-directory.js';
+
+export function requestedResource(args: Record<string,unknown>) {
+  if (args.resource === undefined && args.access === undefined && !['claim','release'].includes(String(args.action))) return;
+  const parsed = ResourceSchema.safeParse({name:args.resource, access:args.access});
+  if (!parsed.success || !['delegate','continue','claim','release'].includes(String(args.action)))
+    invalid('INVALID_RESOURCE','请使用 1–64 字的资源别名和 shared 或 exclusive，仅在 delegate、continue、claim 或 release 时指定');
+  return {...parsed.data,name:parsed.data.name.normalize('NFC')};
+}
 
 // Validate the entire recipient list before the assignment creates temporary members.
 export function selectMembers(org: AgoraOrchestrator, project: string, args: Record<string,unknown>) {
@@ -87,6 +95,7 @@ export function consult(org: AgoraOrchestrator, chief: AgentPrincipal, args: {
 export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, commandId:string, args:Record<string,unknown>) {
   const {store,policyGate} = org;
   const action = args.action;
+  const resource = requestedResource(args);
   if (actor.role==='worker' || !['ask','review','delegate'].includes(String(action)) ||
       (action!=='delegate' && actor.role!=='chief')) deny('当前成员需要在执行任务中协作');
   const text = typeof args.text==='string' ? args.text.trim() : '';
@@ -114,6 +123,7 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         const task=store.createTask({waveId,projectId:target.projectId,assignee:actor.agentId,
           title:wave.goal,acceptanceCriteria:text,repoWrite,targetDir:args.repoWrite===true ? target.rootDir : null});
         store.setSetting('chiefTask:'+task.taskId,true);
+        if (resource) store.setSetting('resource:'+task.taskId,resource);
         return {taskIds:[task.taskId],members:[requireModel(org,actor)]};
       }
       const selected = selectMembers(org,project,args);
@@ -161,6 +171,7 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         const criteria=String(args.acceptanceCriteria??goal);
         const task=store.createTask({waveId,projectId,title:goal,assignee,acceptanceCriteria:criteria,
           readOnly,repoWrite,required:args.required!==false,targetDir});
+        if (resource) store.setSetting('resource:'+task.taskId,resource);
         if (args.scopeDir) store.setSetting('narrowScope:'+task.taskId,targetDir);
         return {task,member:requireModel(org,target,model)};
       });

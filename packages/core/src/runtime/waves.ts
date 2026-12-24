@@ -91,6 +91,7 @@ export class WaveDriver {
     // Watch each execution once. Racing all promises after every short turn
     // retains one callback per finished sibling on a still-running long task.
     const watched = new WeakSet<Promise<void>>();
+    let waitingForResource = false;
     let wake: (() => void) | undefined;
     // Committed background requests may start during the caller's turn. Ordinary
     // state changes must not advance a still-running coordination turn.
@@ -101,7 +102,8 @@ export class WaveDriver {
             (ev.eventType === 'task.updated' && ev.payload.status === 'ready' &&
               (ev.payload.repoWrite === false || ['paused','awaiting_human','waiting_dependency'].includes(String(ev.payload.previousStatus))))) wake?.();
       }});
-      wake = () => { unsubscribe(); wake = undefined; resolve(); };
+      const off = waitingForResource ? this.context.host.scheduler.onCapacityReleased(() => wake?.()) : undefined;
+      wake = () => { off?.(); unsubscribe(); wake = undefined; resolve(); };
     });
     const watch = (promise: Promise<void>) => {
       if (watched.has(promise)) return;
@@ -180,6 +182,7 @@ export class WaveDriver {
             (!t.helper.consulting || store.getWaitGroup(t.helper.consulting)?.status!=='collecting'))
           questions.set(t.helper.parent,t);
       }
+      waitingForResource = false;
       const dispatch = (task: StoredTask, resumeIntentId?: string) => {
         const { taskId, revision } = task;
         const child = questions.get(taskId);
@@ -204,6 +207,7 @@ export class WaveDriver {
         if (tree && (!tree.prepared || (tree.verify && tree.prepared !== tree.verify))) return true;
         const readiness = this.checkTaskDispatchReadiness(task, resumeIntentId);
         if (!readiness.ready) {
+          if ('resource' in readiness) waitingForResource = true;
           hadTempResourceContention ||= readiness.temporaryContention;
           return true;
         }
@@ -354,6 +358,8 @@ export class WaveDriver {
       return lock.status === 'held' ? unavailable(true, '等待 ' + owner + ' 释放目录写锁')
         : unavailable(false, '等待核对 ' + owner + ' 的写入结果');
     }
+    const busy = task && host.store.resourceBlocker(task);
+    if (busy) return {...unavailable(!busy.uncertain,busy.reason),resource:true};
     const pool = task ? 'execution' as const : 'interaction' as const;
     if (!scheduler.canAcquireSlot(pool)) {
       return unavailable(scheduler.hasActiveExecution(pool), '等待执行名额');
@@ -369,6 +375,7 @@ export class WaveDriver {
     mode: 'initial' | 'resume',
     ctx: DispatchPromptContext,
   ): string {
+    const resource=this.context.host.store.getSetting<import('@agora/protocol').Resource>('resource:'+task.taskId);
     const full=task.acceptanceCriteria;
     const promptBody=full && full.startsWith(task.title.replace(/…$/,'')) ? full :
       task.title + (full ? ' | criteria: '+full : '');
@@ -378,6 +385,7 @@ export class WaveDriver {
       ? task.title.slice(0,160)+'… | 原验收要求不变，agora_context(view="assignment") 可查完整任务。'
       : promptBody);
     if (next) prompt += ' | 接上轮继续执行，避免重复已完成操作。上轮记录 ' + JSON.stringify(next);
+    if (resource) prompt+=' | 已占用资源 '+JSON.stringify(resource)+'，提前用完可 release。';
     const helper = task.helper;
     if (helper?.followUp) {
       const previous=this.context.host.store.getTask(helper.followUp);

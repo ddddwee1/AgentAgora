@@ -47,20 +47,33 @@ export const TaskStatusSchema = z.enum([
 ]);
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;
 
+const UsageCounters = z.object({
+  turns: z.number(), inputTokens: z.number().optional(), outputTokens: z.number().optional(),
+  freshInputTokens:z.number().optional(), reasoningOutputTokens:z.number().optional(), elapsedMs:z.number().optional(),
+  cachedInputTokens: z.number().optional(), contextUsedTokens: z.number().optional(), contextWindowSize: z.number().nullable().optional(),
+  quotaHits: z.number().optional(), unavailable: z.number().optional(),
+});
 export const WorkProgressSchema = z.object({
   turns: z.number(), elapsedMs: z.number(),
-  engines: z.record(z.string(), z.object({
-    turns: z.number(), inputTokens: z.number().optional(), outputTokens: z.number().optional(),
-    freshInputTokens:z.number().optional(), reasoningOutputTokens:z.number().optional(), elapsedMs:z.number().optional(),
-    cachedInputTokens: z.number().optional(), contextUsedTokens: z.number().optional(), contextWindowSize: z.number().nullable().optional(),
-  })),
+  engines: z.record(z.string(), UsageCounters),
+  models: z.record(z.string(), UsageCounters).optional(),
 });
 export type WorkProgress = z.infer<typeof WorkProgressSchema>;
 
 // Model-reported acceptance is separate from the result of a registered check.
 export const AssessmentSchema = z.enum(['passed','failed','unverified','deferred']);
 export type Assessment = z.infer<typeof AssessmentSchema>;
+export const ResourceSchema = z.object({
+  name: z.string().trim().min(1).max(64).regex(/^[\p{L}\p{N}][\p{L}\p{N}_.:-]*$/u),
+  access: z.enum(['shared','exclusive']).default('exclusive'),
+});
+export type Resource = z.infer<typeof ResourceSchema>;
 export const TaskSchema = z.object({
+  goalTitle: z.string().optional(),
+  parentTaskId: z.string().optional(),
+  followUp: z.string().optional(),
+  summary: z.string().optional(),
+  resource: ResourceSchema.extend({held:z.boolean()}).optional(),
   assessment:z.array(AssessmentSchema).optional(),
   activity:z.object({phase:z.string(),at:z.number(),since:z.number()}).optional(),
   progress: WorkProgressSchema.optional(),

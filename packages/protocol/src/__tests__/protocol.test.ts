@@ -12,7 +12,8 @@ import {
 describe('@agora/protocol', () => {
   it('applies role concurrency defaults without a turn or duration cap', () => {
     const cfg = parseAgoraConfig({});
-    expect(cfg.runtime.concurrency).toEqual({ interaction: 3, execution: 4 });
+    expect(cfg.runtime.concurrency).toEqual({ interaction: 3, execution: 12 });
+    expect(cfg.runtime.maxResidentProcesses).toBe(16);
     expect(cfg.runtime).not.toHaveProperty('fileIsolationMode');
     expect(cfg.runtime.defaultPermissionMode).toBe('yolo');
     expect(parseAgoraConfig({ runtime: { defaultPermissionMode: 'plan' } }).runtime.defaultPermissionMode).toBe('plan');

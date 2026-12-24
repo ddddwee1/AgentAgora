@@ -3,7 +3,7 @@ import { RevisionConflictError } from '../errors.js';
 import { deny, invalid, required } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
-import { selectMembers, requireModel, startAssignment, usesRepository } from '../org/staffing.js';
+import { selectMembers, requestedResource, requireModel, startAssignment, usesRepository } from '../org/staffing.js';
 import { validName } from '../org/team.js';
 import { canLeadProject, delegatedScope, narrowScope } from './write-scope.js';
 import { findTargetTaskInvalidation } from '../waitgroup/waitgroup-engine.js';
@@ -64,10 +64,15 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       wave.cancelledByUser || store.getSetting<string[]>('org.frozen')?.includes(projectId))
     deny('Project or goal is not active');
   const action = String(args.action);
-  if (!['ask','review','delegate','message','wait','continue','blocked','adjust'].includes(action)) invalid('INVALID_ACTION','未知协作操作');
+  if (!['ask','review','delegate','message','wait','continue','blocked','adjust','claim','release'].includes(action)) invalid('INVALID_ACTION','未知协作操作');
   if (args.scopeId !== undefined || args.team !== undefined || args.targetDir !== undefined ||
       (args.projectId && args.projectId!==projectId)) invalid('INVALID_SCOPE','任务内请用完整成员名指定同伴');
   if (args.readOnly !== undefined && typeof args.readOnly!=='boolean') invalid('INVALID_SCOPE','readOnly 应为布尔值');
+  const request = requestedResource(args);
+  if (request && (action === 'claim' || action === 'release')) {
+    // Recheck on replay. An old receipt cannot grant a stale hold.
+    return org.changeResource(active.attemptId, request, action);
+  }
   const actorKey = formatAgentActorKey(actor.agentId);
   const pending = { waiting:true, next:'本轮结束后等待并接续，无需查询进度。' };
   function wait(tasks: StoredTask[]) {
@@ -137,7 +142,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         }
         const note = messageText(args);
         if (note.length > 2000) invalid('INVALID_ARGUMENT','请简述下一步或需要回答的问题');
-        org.setNextTaskStep(active.attemptId, action, note, args.user === true);
+        org.setNextTaskStep(active.attemptId, action, note, args.user === true, request);
         return {next:action === 'continue' ? '本轮结束后自动继续。' : parent.helper && args.user !== true ? '本轮结束后先请委派人解答，必要时再询问用户。' : '本轮结束后等待用户回答。'};
       }
       if (action === 'wait') {
@@ -291,6 +296,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
           assignee: m.agentId, repoWrite, readOnly: !writable });
         if (returned && task.required)
           store.updateTask(returned.taskId,{helper:{...returned.helper!, replacement:task.taskId}});
+        if (request) store.setSetting('resource:'+task.taskId,request);
         if (!args.worktree && targetDir && (args.scopeDir || targetDir !== store.getProject(projectId)?.rootDir))
           store.setSetting('narrowScope:' + task.taskId, targetDir);
         return task;

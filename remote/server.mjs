@@ -6,6 +6,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { auth } from './auth.mjs';
 
 const ASSETS = [
+  ['/work.js', 'work.js', 'text/javascript'],
   ['/sync.js', 'sync.js', 'text/javascript'],
   ['/composer.js', 'composer.js', 'text/javascript'],
   ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'],

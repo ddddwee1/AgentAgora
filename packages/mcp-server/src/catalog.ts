@@ -18,8 +18,8 @@ const member = {type:'object',additionalProperties:false,properties:{
   id:{type:'string'},text:{type:'string'},repoWrite:{type:'boolean'},adapter:choices('codex-app-server','agy-acp'),model:{type:'string'},effort:{type:'string'},
 }};
 const members = {type:'array',minItems:1,items:member};
-const context = tool('agora_context','默认当前任务和近期引用。assignment 查本人完整任务，channel 查本频道，results 查交付和构建文件，evidenceRef 取正文，offset 和 limit 可分段。',
-  {view:choices('assignment','tasks','roster','history','channel','results'),scopeId:'string',limit:'integer',offset:'integer',evidenceRef:'string'});
+const context = tool('agora_context','默认当前任务和近期引用。assignment 查本人任务，channel 查本频道，results 查交付和构建，resources 查资源占用，evidenceRef 取正文，offset 和 limit 可分段。',
+  {view:choices('assignment','tasks','roster','history','channel','results','resources'),scopeId:'string',limit:'integer',offset:'integer',evidenceRef:'string'});
 const library = (sync:boolean) => tool('agora_library',
   'shared 查本机发布快照，不自动更新。project 查草稿，local 查本机。用 path 和 ref 核对原文。' +
     (sync ? '获授权发布后用 sync 同步，再用 search 核验。' : ''),
@@ -46,13 +46,13 @@ function board(frozen:boolean, chief:boolean, saveDocument?:boolean, share=false
 }
 
 function collaboration(role:AgentRole, running:boolean, writable:boolean, repoWrite=true) {
-  const actions = running ? ['ask','review','delegate','message','wait','continue','blocked','adjust'] :
+  const actions = running ? ['ask','review','delegate','message','wait','continue','blocked','adjust','claim','release'] :
     role==='chief' ? ['ask','review','delegate','message'] : ['delegate','message'];
   return tool('agora_collaborate',
-    (running ? '必需委派和必需评审默认按次后台回报，同一 members 一起回报。wait:true 同步，wait 指定 taskIds 合并等待。followUp 填同伴上次任务编号，复审聚焦增量，续作可沿用上下文，fresh:true 新开。continue 续跑，blocked 向委派人求助，user:true 专问用户。adjust 传 taskIds 和 pause、scopeDir、repoWrite:false 或 agent 调整自己的任务。message 带 taskIds 直接回答求助。' :
+    (running ? '独立委派分次派、按次回报，同一 members 一起回报。wait:true 同步，wait 加 taskIds 合并等待。followUp 填上次任务编号，fresh:true 新开。continue 续跑，blocked 求助，user:true 问用户。adjust 传 taskIds 和 pause、scopeDir、repoWrite:false 或 agent。message 带 taskIds 答复求助。claim 传 resource 别名，冲突可 continue 带资源和 text 排队，release 提前释放。' :
       role==='chief' ? 'ask 直接返回各自答复，review 由你汇总，delegate 派单或传 agent=chief 自己执行。' : 'delegate 派单。') +
-    '用 text 和 agent 或 members 派单。默认共享仓库。实验用 repoWrite:false 临时目录。仅 worktree:true 申请独立副本并授权本地提交。回执只表示已派单，启动查 context。message 实时送达运行中的同伴，空闲时留言。',
-    {action:choices(...actions),text:'string',agent:'string',scopeId:'string',
+    '用 text 和 agent 或 members 派单。delegate 可传 resource 别名，access 默认 exclusive，可 shared。默认共用仓库，实验用 repoWrite:false 临时目录，独立副本和本地提交用 worktree:true。回执只确认派单。message 忙时实时送达。',
+    {action:choices(...actions),resource:'string',access:choices('shared','exclusive'),text:'string',agent:'string',scopeId:'string',
       members,required:'boolean',...(running||role==='chief'?{itemId:'string'}:{}),
       ...(running ? {revision:'integer',wait:'boolean',followUp:'string',fresh:'boolean',taskIds:strings,pause:'boolean',user:'boolean'} : role==='chief'?{projectId:'string',team:members}:{}),
       ...(writable ? {readOnly:'boolean',...(repoWrite?{repoWrite:'boolean',scopeDir:'string',worktree:'boolean'}:{}),...(running?{fix:'boolean'}:{})} : {})},['action']);

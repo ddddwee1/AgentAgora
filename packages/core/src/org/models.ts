@@ -259,6 +259,12 @@ export class MemberModels {
       const holds = this.holds;
       if (holds.some(h => h.agentId === agentId && h.waveId === hold.waveId)) return;
       store.setSetting('model.holds', [...holds, hold]);
+      const usage = store.getSetting<import('@agora/protocol').WorkProgress>('usage:workspace') ??
+        {turns:0,elapsedMs:0,engines:{},models:{}};
+      const counts = (usage.models ??= {})[current] ??= {turns:0};
+      const field = reason === 'quota' ? 'quotaHits' : 'unavailable';
+      counts[field] = (counts[field] ?? 0) + 1;
+      store.setSetting('usage:workspace',usage);
       store.appendEvent('model.selection_required', hold);
       if (reason === 'quota') store.onAfterCommit(() => this.org.scheduler.setQuotaWaiting(agentId, true));
     });

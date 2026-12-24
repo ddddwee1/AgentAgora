@@ -102,6 +102,9 @@ export class RoleScopedMcpRouter {
         if ((activeConsultTaskId || idleConsultTasks) &&
             Object.keys(args).length) throw new PolicyForbiddenError('仅可读取当前指定任务');
         const view=args.view==='results' && args.evidenceRef!==undefined ? undefined : args.view;
+        if (view === 'resources') {
+          return {holders:store.heldResources().filter(r => principal.role==='chief' || r.projectId===principal.projectId)};
+        }
         if (view === 'channel') {
           if (args.evidenceRef !== undefined) throw new PolicyForbiddenError('请单独读取交付物');
           const scopeId = text('scopeId') ?? (principal.projectId ? 'project:'+principal.projectId : 'root');

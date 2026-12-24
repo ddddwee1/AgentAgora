@@ -199,6 +199,9 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   ] : task ? [
     '执行人  ' + task.assignee + ' · ' + taskLabel(task),
     ...(task.queueReason ? [task.queueReason] : []),
+    ...(task.resource ? ['资源  ' + task.resource.name + ' · ' + (task.resource.access==='shared'?'共享':'独占') +
+      (task.resource.held?' · 占用中':' · 未占用')] : []),
+    ...(task.parentTaskId ? ['上级任务  '+task.parentTaskId] : []),
     ...(task.repoWrite === false && !task.readOnly ? ['本地仓库只读 · 独立临时目录'] : []),
     ...(task.status === 'running' && state.activity?.[task.assignee] ? [
       state.activity[task.assignee]!.phase + ' · 上次进展 ' + Math.max(0, Math.floor((now - state.activity[task.assignee]!.at) / 1000)) + ' 秒前'] : []),

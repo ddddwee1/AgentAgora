@@ -123,6 +123,7 @@ export class AgoraDaemonServer {
       this.globalScheduler.setMaxResidentProcesses(maxResidentProcesses);
     }
     orchestrator.scheduler.attachGlobalScheduler(this.globalScheduler);
+    orchestrator.store.resourcePeers = () => Array.from(this.workspaces.values(), ws => ws.store);
     orchestrator.lockManager.attachGlobalCoordinator(this.globalLockCoordinator);
     const router = new RoleScopedMcpRouter(orchestrator, this.tokenAuthority);
     this.mcpRouters.set(orchestrator.workspaceId, router);

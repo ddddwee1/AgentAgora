@@ -243,6 +243,7 @@ it('blocks on quota, does not retry or switch automatically, and offers the conf
   const held = await a.cli('auto', 'demo', '--project', 'p');
   expect(held.code).toBe(2);
   expect(held.err).toMatch(/配额耗尽.*backup1.*backup2/);
+  expect(a.org.buildWorkspaceSnapshot().usage?.models?.['codex-app-server/lead']).toMatchObject({quotaHits:1,turns:1});
   expect(a.turns).toHaveBeenCalledTimes(1);
   expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
   await a.restart();
@@ -1666,6 +1667,92 @@ it('rejects provisioning without an assignment and rolls back invalid batches be
   expect(a.turns).toHaveBeenCalledTimes(3);
 });
 
+it('admits twelve independent tasks, leaving a thirteenth ready without a write lease', async()=>{
+  const a=await setup(), {store}=a.org;
+  const {waveId}=store.createWave({goal:'independent jobs'});
+  let finish!:()=>void;
+  const gate=new Promise<void>(resolve=>{finish=resolve;});
+  a.collaborate('chief',{action:'delegate',waveId,projectId:'p',text:'work',
+    members:Array.from({length:13},(_,i)=>({id:'peer'+i}))});
+  a.turns.mockImplementation(async c=>{
+    await gate;
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,finalText:'done',timestamp:Date.now()});
+  });
+  const run=a.cli('auto','--wave',waveId);
+  try {
+    await vi.waitFor(()=>expect(a.turns).toHaveBeenCalledTimes(12),{timeout:3500});
+    const s=a.org.buildWorkspaceSnapshot('refresh');
+    expect(s.scheduler).toMatchObject({interaction:{limit:3},execution:{active:12,limit:12},maxResidentProcesses:16,
+      daemon:{execution:{active:12,limit:12}}});
+    expect(s.tasks.filter(t=>t.queueReason==='等待执行名额')).toHaveLength(1);
+    expect(store.listDirectoryLocks()).toHaveLength(12);
+  } finally {finish();}
+  expect((await run).code).toBe(0);
+  expect(a.turns).toHaveBeenCalledTimes(13);
+});
+
+it('shares by alias, wakes the exclusive waiter on early release and leaves unrelated work running',async()=>{
+  const a=await setup(), {store}=a.org;
+  const {waveId}=store.createWave({goal:'use a shared environment'});
+  const assign=(agent:string, resource:string, access?:string)=>a.collaborate('chief',
+    {action:'delegate',waveId,projectId:'p',agent,text:'work',resource,access,repoWrite:false});
+  expect(()=>assign('bad','two words')).toThrow();
+  expect(()=>assign('bad','editor','other')).toThrow();
+  assign('alpha','preview','shared');
+  assign('beta','preview','shared');
+  assign('gamma','preview');
+  assign('delta','build');
+  let finish!:()=>void;
+  const gate=new Promise<void>(resolve=>{finish=resolve;});
+  a.turns.mockImplementation(async c=>{
+    c.emit({type:'message.final',hostSessionId:c.hostSessionId,turnId:c.turnId,text:'sample update',timestamp:Date.now()});
+    await gate;
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,finalText:'done',timestamp:Date.now()});
+  });
+  const run=a.cli('auto','--wave',waveId);
+  const release=(agent:string)=>a.collaborate('p/'+agent,{action:'release',resource:'preview'});
+  try {
+    await vi.waitFor(()=>expect(a.turns).toHaveBeenCalledTimes(3));
+    const snap=a.org.buildWorkspaceSnapshot('refresh');
+    expect(snap.tasks.filter(t=>t.resource?.held)).toHaveLength(3);
+    expect(snap.tasks[0]?.goalTitle).toBe('use a shared environment');
+    const auth = new AgentTokenAuthority('resource-visibility');
+    const router = new RoleScopedMcpRouter(a.org,auth);
+    const actor = auth.issue(store.getPrincipal('p/alpha')!);
+    expect(router.callTool(actor,'agora_context',{view:'resources'})).toMatchObject({
+      holders:expect.arrayContaining([expect.objectContaining({assignee:'p/delta',name:'build'})]),
+    });
+    expect(snap.tasks.find(t=>t.assignee==='p/gamma')).toMatchObject({queueReason:expect.stringContaining('等待资源 preview'),
+      status:'ready',resource:{held:false,access:'exclusive'}});
+    expect(store.listDirectoryLocks()).toHaveLength(0);
+    expect(snap.tasks.find(t=>t.assignee==='p/alpha')?.summary).toBe('sample update');
+    expect(release('delta')).toMatchObject({released:false});
+    expect(release('alpha')).toMatchObject({released:true});
+    expect(a.collaborate('p/alpha',{action:'claim',resource:'preview'})).toMatchObject({acquired:false,owner:'p/beta'});
+    expect(release('beta')).toMatchObject({released:true});
+    await vi.waitFor(()=>expect(a.turns).toHaveBeenCalledTimes(4));
+    expect(store.heldResources().find(r=>r.name==='preview')?.assignee).toBe('p/gamma');
+    expect(a.collaborate('p/alpha',{action:'claim',resource:'workspace-docs'})).toMatchObject({acquired:true});
+  } finally { finish(); }
+  expect((await run).code).toBe(0);
+  expect(store.heldResources()).toEqual([]);
+  expect(a.org.buildWorkspaceSnapshot().tasks.every(t=>!t.resource)).toBe(true);
+});
+
+it('acquires a named resource only for the next step when an owner yields',async()=>{
+  const a=await setup(true);
+  const prompts:string[]=[];
+  a.turns.mockImplementation(async c=>{
+    prompts.push(c.prompt);
+    if (prompts.length===1) a.collaborate('chief',{action:'continue',text:'finish',resource:'review-room'});
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,finalText:'done',timestamp:Date.now()});
+  });
+  expect((await a.cli('auto','work','--chief')).code).toBe(0);
+  expect(prompts).toHaveLength(2);
+  expect(prompts[1]).toContain('review-room');
+  expect(a.org.store.heldResources()).toEqual([]);
+});
+
 it('runs three separately dispatched hardware tasks together with distinct scratch directories and no repository lease', async()=>{
   const a=await setup(true);
   const source=realpathSync(dirname(a.repo));
@@ -1950,7 +2037,11 @@ it('delivers a mixed outcome exactly once, strips the split marker, and never pr
   expect(r.data.deliveries[0]).toMatchObject({evidence:'summary',assessment:['failed','unverified','deferred']});
   expect(r.data.deliveries[0].checksPassed).toBeUndefined();
   expect(commandReceipt(['auto'],r.out,'chief')).toContain('未通过、未验证、搁置');
-  expect(a.org.buildWorkspaceSnapshot().usage?.engines['agy-acp']).toMatchObject({freshInputTokens:120,cachedInputTokens:440});
+  const usage = a.org.buildWorkspaceSnapshot().usage!;
+  expect(usage.engines['agy-acp']).toMatchObject({freshInputTokens:120,cachedInputTokens:440});
+  expect(Object.values(usage.models!)).toEqual([expect.objectContaining({
+    turns:1,freshInputTokens:120,cachedInputTokens:440,reasoningOutputTokens:8,outputTokens:16,
+  })]);
   await a.restart();
   const [task]=a.org.buildWorkspaceSnapshot().tasks;
   expect(taskLabel(task!)).toBe('交付有例外');
