@@ -10,6 +10,8 @@ export interface CliIo {
   onError?(error: unknown): void;
   /** Detach a foreground client when its terminal closes. Daemon tasks keep running. */
   signal?: AbortSignal;
+  /** Who acts, when not the local user: `remote:<browser>` for an operation from Agora Remote. */
+  operator?: string;
 }
 
 export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [--socket <socket>]

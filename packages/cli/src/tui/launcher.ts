@@ -244,7 +244,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     return result.ok;
   };
   const wake = async () => { if (store?.getViewState().offline) await options.startDaemon?.(); };
-  const execute = async (args: string[], target: string) => {
+  const execute = async (args: string[], target: string, operator?: string) => {
     if (!store || closed) return { ok: false };
     await wake();
     let unsent = false;
@@ -258,6 +258,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     const code = await runCli(toArgv(args, [...(auto ? ['--json'] : []), '--socket', options.socketPath,
       '--workspace', store.getViewState().workspaceId]), {
       signal: foreground.signal,
+      operator,
       onResult: summary => {
         intervention = !!summary.messageId && (auto || args[0] === 'message');
         const failed = summary.deliveries?.find(d => !d.replacedBy && (d.startupError || d.turnError));

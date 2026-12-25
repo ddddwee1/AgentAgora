@@ -30,9 +30,10 @@ export function *stateFrames(viewer: string, body: object): Generator<string> {
 }
 
 // One batch per publish. Nothing in this cache outlives the snapshot.
+type Page = { json: string; rows: readonly Task[] };
 export class RemoteBatch {
   private readonly json = new WeakMap<object, string>();
-  private readonly pages = new WeakMap<readonly Task[], Map<number, string>>();
+  private readonly pages = new WeakMap<readonly Task[], Map<number, Page>>();
   encode(value: unknown): string {
     if (typeof value !== 'object' || value === null) return JSON.stringify(value ?? null);
     const cached = this.json.get(value);
@@ -42,7 +43,7 @@ export class RemoteBatch {
     return encoded;
   }
 
-  page(tasks: readonly Task[], visible: number, goal?: ReturnType<typeof goalOverview>) {
+  page(tasks: readonly Task[], visible: number, goal?: ReturnType<typeof goalOverview>): Page {
     let pages = this.pages.get(tasks);
     if (!pages) { pages = new Map(); this.pages.set(tasks, pages); }
     let result = pages.get(visible);
@@ -51,9 +52,10 @@ export class RemoteBatch {
       const keep=goal && tasks.length>size ? new Set([goal.rootId,...goal.highlights]) : undefined;
       for (const t of tasks) (keep?.has(t.taskId) ? pinned : finished.has(t.status) ? done : active).push(t);
       // Always send the rows that the overview opens, including a long-running owner.
-      result = JSON.stringify(done.concat(active,pinned).slice(-visible).map(t =>
+      const rows = done.concat(active,pinned).slice(-visible).map(t =>
         t.interrupted || t.deliveryState || t.status==='running' || (t.status === 'ready' && t.progress?.turns) ?
-          {...t, statusLabel:taskLabel(t), deliveryLabel:deliveryLabel(t) || undefined} : t));
+          {...t, statusLabel:taskLabel(t), deliveryLabel:deliveryLabel(t) || undefined} : t);
+      result = { json: '[' + rows.map(row => this.encode(row)).join(',') + ']', rows };
       pages.set(visible, result);
     }
     return result;
@@ -63,7 +65,10 @@ export class RemoteBatch {
 const empty: readonly Task[] = [];
 export class RemoteView {
   private source?: readonly Task[];
-  private page?: string;
+  private page?: Page;
+  // What the page holds of each task, for a page that takes single rows.
+  private rowsSent = new Map<string, string>();
+  private orderSent = '';
   private taskSeq = 0;
   private visible = size;
   private needsSync = true;
@@ -71,7 +76,7 @@ export class RemoteView {
   private previous = new Map<string, string>();
   private revision = 0;
   private sending?: Generator<string>;
-  constructor(public agent: string, private readonly incremental: boolean) {}
+  constructor(public agent: string, private readonly incremental: boolean, private readonly rows = false) {}
 
   expand(seq?: number, before?: number) {
     if (!this.incremental || seq !== this.taskSeq || before !== this.visible) return false;
@@ -104,7 +109,31 @@ export class RemoteView {
       fields.push(JSON.stringify(key) + ':' + json);
     };
     for (const [key, value] of Object.entries(current)) add(key, batch.encode(value));
-    add('tasks', this.page);
+    const ids = this.page.rows.map(row => row.taskId);
+    if (this.rows && this.incremental && this.revision > 0) {
+      // One task changes at a time. Resending all 200 rows each time outran a slow connection.
+      const set: string[] = [], seen = new Set(ids);
+      for (const row of this.page.rows) {
+        const json = batch.encode(row);
+        if (this.rowsSent.get(row.taskId) === json) continue;
+        this.rowsSent.set(row.taskId, json);
+        set.push(JSON.stringify(row.taskId) + ':' + json);
+      }
+      const removed = [...this.rowsSent.keys()].filter(id => !seen.has(id));
+      for (const id of removed) this.rowsSent.delete(id);
+      const order = JSON.stringify(ids);
+      if (set.length || removed.length || order !== this.orderSent) {
+        this.orderSent = order;
+        changed = true;
+        fields.push('"taskRows":{"set":{' + set.join(',') + '},"remove":' + JSON.stringify(removed) + ',"order":' + order + '}');
+      }
+    } else {
+      add('tasks', this.page.json);
+      if (this.rows) {
+        this.rowsSent = new Map(this.page.rows.map(row => [row.taskId, batch.encode(row)]));
+        this.orderSent = JSON.stringify(ids);
+      }
+    }
     add('taskCount', String(tasks.length));
     add('taskSnapshotSeq', String(this.taskSeq));
     if (!changed) return;

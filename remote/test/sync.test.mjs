@@ -25,6 +25,44 @@ test('old active tasks stay visible, updates have a base and paging is snapshot-
   assert.equal(view.next('a', {lastSeq: 5, agent: 'chief'}, tasks, 5), undefined);
 });
 
+test('a page that takes single rows gets only the tasks that changed, and puts the list together in order', () => {
+  const make = (i, status = 'succeeded') => ({ taskId: 't' + i, status, title: 'task ' + i + ' ' + 'x'.repeat(2000) });
+  let tasks = Array.from({ length: 250 }, (_, i) => make(i));
+  const rows = new RemoteView('chief', true, true), whole = new RemoteView('chief', true), receive = stateReceiver();
+  const frame = (view, n) => view.next('a', { lastSeq: n, agent: 'chief' }, tasks, n);
+  const first = receive(JSON.parse(frame(rows, 1)).body);
+  assert.equal(first.tasks.length, 200);
+  frame(whole, 1);
+  const ids = () => tasks.filter(t => t.status === 'succeeded').slice(-200).map(t => t.taskId);
+
+  // One task changes: a few kilobytes instead of the whole page.
+  tasks = tasks.map((t, i) => i === 240 ? { ...t, title: 'renamed' } : t);
+  const small = frame(rows, 2), large = frame(whole, 2);
+  assert.ok(Buffer.byteLength(small) < 8000, String(Buffer.byteLength(small)));
+  assert.ok(Buffer.byteLength(large) > 400000);
+  const patch = JSON.parse(small).body.changes;
+  assert.deepEqual(Object.keys(patch.taskRows.set), ['t240']);
+  assert.deepEqual(patch.taskRows.remove, []);
+  let state = receive(JSON.parse(small).body);
+  assert.deepEqual(state.tasks.map(t => t.taskId), ids());
+  assert.equal(state.tasks.find(t => t.taskId === 't240').title, 'renamed');
+
+  // A task starts running and moves to the end, an old one leaves the page.
+  tasks = [...tasks.slice(0, 249), make(249, 'running'), make(250)];
+  state = receive(JSON.parse(frame(rows, 3)).body);
+  assert.deepEqual(state.tasks.map(t => t.taskId), [...ids().slice(-199), 't249']);
+  assert.equal(state.tasks.at(-1).statusLabel !== undefined, true);
+  // Nothing changed: nothing sent.
+  assert.equal(frame(rows, 3), undefined);
+  // More rows on request.
+  assert.equal(rows.expand(3, 200), true);
+  state = receive(JSON.parse(frame(rows, 4)).body);
+  assert.equal(state.tasks.length, 251);
+  // A row the page does not know means the page starts over.
+  const broken = { base: state.revision, revision: state.revision + 1, changes: { taskRows: { set: {}, remove: [], order: ['nowhere'] } } };
+  assert.throws(() => receive(broken), /重新同步/);
+});
+
 test('oversize snapshots are split by bytes and reassembled exactly, never partially', () => {
   const input = { lines: ['A' + '换行\n✨'.repeat(220000)], pendingApprovals: [{id:'keep'}] };
   const frames = [...stateFrames('viewer',input)];

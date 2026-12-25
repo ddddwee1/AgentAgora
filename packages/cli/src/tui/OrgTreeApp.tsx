@@ -137,6 +137,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const upgradeNotice = progress && progress.id !== dismissed ? progress : undefined;
   const remoteStatus = useSyncExternalStore(remote?.subscribe ?? (() => () => {}), remote?.snapshot ?? (() => 'off' as const));
   const deployment = useSyncExternalStore(remote?.subscribe ?? (() => () => {}), remote?.settingsSnapshot ?? (() => undefined));
+  const login = useSyncExternalStore(remote?.subscribe ?? (() => () => {}), remote?.loginSnapshot ?? (() => undefined));
+  const loginText = login && new Date(login.at).toLocaleString('zh-CN', { hour12: false }) + ' · ' + login.browser + ' · ' + login.address;
   const automatic = deployment?.automatic;
   const sharing = ['online', 'connecting', 'retrying'].includes(remoteStatus);
   const [picker, setPicker] = useState<PickerTarget>();
@@ -198,6 +200,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       '交付后自动完整升级 · ' + (automatic ? '开' : '关') + '  /upgrade auto on|off',
     ] : []),
     ...(state.retired?.length ? ['已归档或暂停成员  ' + state.retired.length + ' · ' + state.retired.slice(-4).join('、')] : []),
+    ...(loginText ? ['最近登录  ' + loginText, '网页可查看全部登录记录。看到不认识的登录，请关闭分享并更换密码。'] : []),
     '退出 TUI 即断开。按 R 确认，Esc 返回。',
   ] : task ? [
     '执行人  ' + task.assignee + ' · ' + taskLabel(task),
@@ -319,6 +322,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   };
 
   useEffect(() => { onRenderCommit?.(state); }, [state, onRenderCommit]);
+  // A sign-in to Remote while this terminal shares: the owner sees it at once.
+  useEffect(() => { if (login) setNotice((login.ok ? 'Remote 新登录 · ' : 'Remote 登录失败 · ') + loginText); }, [login]);
   useLayoutEffect(() => { store.setViewport(width, height); }, [store, width, height]);
   useInput((input, key) => {
     if (picker || key.eventType === 'release') return;

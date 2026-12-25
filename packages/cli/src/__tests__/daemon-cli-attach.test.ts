@@ -61,6 +61,27 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   });
 
+  it('records who decided: the local user, or the browser that acted through Agora Remote', async () => {
+    const orch = new AgoraOrchestrator({ workspaceId: 'ws-daemon', dbPath, providers: { 'scripted-mock': new ScriptedMockAdapter({ onTurn: async () => {} }) } });
+    const daemon = new AgoraDaemonServer({ socketPath });
+    daemon.registerWorkspace(orch);
+    await daemon.start();
+    const local = new AgoraDaemonClient(socketPath), web = new AgoraDaemonClient(socketPath, 'remote:Safari·iPhone');
+    try {
+      const ask = () => orch.store.createApproval({ targetKind: 'native_tool', expiresAt: null, summary: 'run it' });
+      const first = ask(), second = ask();
+      await local.decideApproval({ workspaceId: 'ws-daemon', approvalId: first.approvalId, decision: 'deny' });
+      await web.decideApproval({ workspaceId: 'ws-daemon', approvalId: second.approvalId, decision: 'deny' });
+      expect(orch.store.getApproval(first.approvalId)!.decidedBy).toBe('user:cli');
+      expect(orch.store.getApproval(second.approvalId)!.decidedBy).toBe('user:remote:Safari·iPhone');
+    } finally {
+      local.close();
+      web.close();
+      await daemon.stop();
+      await orch.shutdown();
+    }
+  });
+
   it('recovers 100% of persistent final answers, approvals, and terminals via snapshot(N) + seq > N even under 100% transient delta loss', async () => {
     const clock = new ManualClock(1_700_000_000_000);
     const mock = new ScriptedMockAdapter({

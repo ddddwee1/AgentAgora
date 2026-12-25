@@ -45,7 +45,10 @@ type Action = {
   refresh?: boolean;
   upgradeAfter?: boolean;
 };
-type Execute = (args: string[], agent: string) => Promise<{ ok: boolean; delivered?: boolean; message?: string }>;
+type Execute = (args: string[], agent: string, operator?: string) => Promise<{ ok: boolean; delivered?: boolean; message?: string }>;
+export type RemoteLogin = { at: number; ok: boolean; address: string; browser: string };
+// Who acted from the web, as the workspace records it: `user:remote:Safari·iPhone`.
+const operatorOf = (device?: string) => 'remote' + (device ? ':' + device.replace(/\s+/g, '-').replace(/[^\p{L}\p{N}·._-]/gu, '').slice(0, 40) : '');
 const verbs = new Set([
   'auto',
   'consult',
@@ -170,7 +173,7 @@ export class RemoteSession {
   private running = 0;
   private generation = 0;
   // Both entry points use the same delivery receipt and the same machine-local target.
-  async perform(args: string[], agent: string, once = false, remote = false) {
+  async perform(args: string[], agent: string, once = false, remote = false, operator?: string) {
     if (switching(this.progress)) throw new Error('正在切换版本，请稍后重试');
     const config = preferences(this.source, this.workspace);
     const mode = config.enabled ? 'full' : 'local';
@@ -195,7 +198,7 @@ export class RemoteSession {
       this.store.getViewState().orgNodes.some(n => n.agentId === agent && n.running);
     const writable = args[0] === 'auto' && !supplement && !own.wave && !own['read-only'];
     if (once && (!this.source || !writable)) throw new Error('此操作不支持交付后升级');
-    if (!writable) return this.execute(args, agent);
+    if (!writable) return this.execute(args, agent, operator);
     const generation = ++this.generation;
     const concurrent = this.running++ > 0;
     const share = this.share;
@@ -207,7 +210,7 @@ export class RemoteSession {
           before = snapshot(this.source);
         } catch (e) { issue = (e as Error).message; }
       }
-      const result = await this.execute(args, agent);
+      const result = await this.execute(args, agent, operator);
       if (!this.source || !(config.automatic || once) || !result.ok || !result.delivered) return result;
       if (remote && (!share || share !== this.share)) return result;
       try {
@@ -233,9 +236,14 @@ export class RemoteSession {
   private timer?: ReturnType<typeof setTimeout>;
   private stream?: ReturnType<typeof setInterval>;
   private readonly viewers = new Map<string, RemoteView>();
+  private readonly devices = new Map<string, string>();
+  private lastLogin?: RemoteLogin;
+  /** The latest sign-in to Remote that the relay reported while this terminal shared. */
+  loginSnapshot = () => this.lastLogin;
   private readonly listeners = new Set<() => void>();
   private attempts = 0;
   private pending = 0;
+  private working = 0;
   /** Actions that run now, with the browser that asked last. */
   private readonly active = new Map<string, { viewer: string; claimed: boolean }>();
   constructor(
@@ -273,6 +281,7 @@ export class RemoteSession {
     clearInterval(this.stream);
     clearTimeout(this.timer);
     this.viewers.clear();
+    this.devices.clear();
     const socket = this.socket;
     this.socket = undefined;
     if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
@@ -352,16 +361,24 @@ export class RemoteSession {
         this.update('online');
         this.stream = setInterval(() => this.publish(), 200);
       }
+      if (msg?.type === 'login' && this.status === 'online' && typeof msg.body?.at === 'number' && typeof msg.body.browser === 'string') {
+        const { at, ok, address, browser } = msg.body;
+        this.lastLogin = { at, ok: ok === true, address: String(address ?? '').slice(0, 64), browser: browser.slice(0, 40) };
+        for (const fn of this.listeners) fn();
+        return;
+      }
       if (this.status !== 'online' || typeof msg?.viewer !== 'string') return;
       const { viewer, type, body } = msg;
       if (type === 'leave') {
         this.viewers.delete(viewer);
+        this.devices.delete(viewer);
         return;
       }
+      if (typeof msg.device === 'string' && msg.device) this.devices.set(viewer, msg.device.slice(0, 40));
       if (type === 'watch' && this.viewers.size < 32) {
         const nodes = this.store.getViewState().orgNodes;
         const agent = nodes.find((n) => n.agentId === body?.agent)?.agentId ?? nodes[0]?.agentId ?? 'chief';
-        this.viewers.set(viewer, new RemoteView(agent, body?.updates === true));
+        this.viewers.set(viewer, new RemoteView(agent, body?.updates === true, body?.rows === true));
         this.publish();
       }
       if ((type === 'action' || type === 'history') && body && this.viewers.has(viewer)) {
@@ -430,12 +447,19 @@ export class RemoteSession {
     const asker = { viewer, claimed: false };
     if (type === 'action') this.active.set(id, asker);
     const share = this.share;
+    // Deciding, stopping, answering and reading never wait behind running goals. Each goal started here holds a place.
+    let words: unknown[] = [];
+    try { words = typeof body.line === 'string' && body.line.length <= 26000 ? parseLine(body.line) : Array.isArray(body.args) ? body.args : []; } catch { /* runs as work */ }
+    const control = type === 'history' || body.catalog !== undefined || !!approvalId ||
+      ['cancel', 'answer', 'approve', 'deny', 'status', 'changes', 'help'].includes(String(words[0])) ||
+      (words[0] === 'task' && ['pause', 'cancel', 'report'].includes(String(words[1])));
     this.pending++;
+    if (!control) this.working++;
     // Until something runs, the browser may put the text back for another try.
     let refused = true;
     try {
       if (switching(this.progress)) throw new Error('正在切换版本，请稍后重试');
-      if (this.pending > 16) throw new Error('请等待其他操作完成');
+      if (this.working > 16 || this.pending > 64) throw new Error('请等待其他操作完成');
       // Reading something is no reason to start a service that was stopped.
       if (type === 'action' && body.catalog === undefined) await this.wake();
       if (type === 'history' && body.library) {
@@ -494,13 +518,13 @@ export class RemoteSession {
               (decision !== 'allow_once' && decision !== 'allow_session' && decision !== 'deny'))
             throw new Error('审批已失效，请刷新');
           refused = false;
-          await this.client.decideApproval({ workspaceId, approvalId, decision });
+          await this.client.decideApproval({ workspaceId, approvalId, decision, operatorId: operatorOf(this.devices.get(asker.viewer)) });
           outcome = { ok: true, message: '已完成' };
         } else {
           if (!state.orgNodes.some(n => n.agentId === target)) throw new Error('目标成员不可用，请刷新');
           const args = Array.isArray(typed) && typed[0] === 'upgrade' ? typed : remoteArgs(typed);
           refused = false;
-          const {ok, message} = await this.perform(args, target, body.upgradeAfter === true, true);
+          const {ok, message} = await this.perform(args, target, body.upgradeAfter === true, true, operatorOf(this.devices.get(asker.viewer)));
           outcome = { ok, message: message ?? (ok ? '已完成' : '请查看会话中的提示') };
         }
       } catch (error) {
@@ -515,6 +539,7 @@ export class RemoteSession {
         message: code === 'ENOENT' || code === 'ECONNREFUSED' ? '后台服务未运行。在本机终端发送消息或运行 agora 可重新启动。' : message });
     } finally {
       this.pending--;
+      if (!control) this.working--;
       if (this.active.get(id) === asker) this.active.delete(id);
     }
   }

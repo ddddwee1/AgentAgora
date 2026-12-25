@@ -1459,3 +1459,5 @@ dialog::backdrop {
   .capacity { padding:9px 6px; }
   .capacity > span { font-size:11px; }
 }
+.loginRow { padding: 8px 0; border-bottom: 1px solid var(--faint); }
+.loginRow.refused b { color: var(--bad); }

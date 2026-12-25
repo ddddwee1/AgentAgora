@@ -13,6 +13,7 @@ const ASSETS = [
   ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'],
   ['/markdown.js', 'markdown.js', 'text/javascript'], ['/marked.js', import.meta.resolve('marked'), 'text/javascript'],
   ['/style.css', 'style.css', 'text/css'], ['/mark.svg', 'mark.svg', 'image/svg+xml'],
+  ['/sw.js', 'sw.js', 'text/javascript'],
 ];
 // Strangers may only occupy pairing places. Signed-in browsers and paired terminals never compete with them.
 const PLACES = 96, PAIRING_PLACES = 32;
@@ -147,7 +148,8 @@ export function createRelay({ origin, config, sessionFile, releaseId, pairingMs 
         send(ws, { type: 'ready' });
         send(ws, { type: 'beat' });
         for (const v of viewers.values()) {
-          if (v.host === id && users.valid(v.session)) send(ws, { type: 'watch', viewer: v.id, body: { agent: v.agent, updates: v.updates } });
+          if (v.host === id && users.valid(v.session))
+            send(ws, { type: 'watch', viewer: v.id, body: { agent: v.agent, updates: v.updates, rows: v.rows } });
         }
         announce();
       },
@@ -168,6 +170,7 @@ export function createRelay({ origin, config, sessionFile, releaseId, pairingMs 
           if (hosts.has(msg.host)) {
             view.host = msg.host;
             view.updates = msg.body?.updates === true;
+            view.rows = msg.body?.rows === true;
             view.agent = typeof msg.body?.agent === 'string' ? msg.body.agent : undefined;
           }
         }
@@ -177,7 +180,9 @@ export function createRelay({ origin, config, sessionFile, releaseId, pairingMs 
           if (msg.type === 'action') send(ws, { type: 'result', host: view.host, body: { id: msg.body?.id, ok: false, undelivered: true, message: '正在重启，操作未发送' } });
           return;
         }
-        send(host.ws, { type: msg.type, viewer: id, body: msg.body });
+        // The computer records which browser acted. A session from before this version has no name.
+        const device = users.label(session)?.browser;
+        send(host.ws, { type: msg.type, viewer: id, body: msg.body, ...(device && { device }) });
       },
     });
     viewers.set(id, view);
@@ -194,6 +199,13 @@ export function createRelay({ origin, config, sessionFile, releaseId, pairingMs 
         return res.end(JSON.stringify(release));
       }
       if (req.url === '/api/session') return reply(users.valid(users.session(req)) ? 204 : 401);
+      if (req.url === '/api/logins') {
+        const session = users.session(req);
+        if (!users.valid(session)) return reply(401);
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        return res.end(JSON.stringify({ logins: users.logins(), current: users.label(session) ?? null }));
+      }
       const file = publicFiles.get(req.url);
       if (!file) return reply(404);
       res.setHeader('Content-Type', file.type);
@@ -216,6 +228,11 @@ export function createRelay({ origin, config, sessionFile, releaseId, pairingMs 
       const status = await users.login(req, res, JSON.parse(data));
       revoke();
       reply(status);
+      // Each sharing computer hears of a new sign-in at once.
+      if (status === 204) {
+        const signin = users.lastSignin();
+        for (const host of hosts.values()) send(host.ws, { type: 'login', body: signin });
+      }
     } catch {
       reply(400);
     }

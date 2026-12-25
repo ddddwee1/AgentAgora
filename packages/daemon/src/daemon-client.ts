@@ -25,7 +25,7 @@ export interface AttachStreamHandlers {
 }
 
 /** NDJSON client over local AgentAgora Unix Domain Socket. */
-type Command = { commandId?: string; workspaceId?: string }
+type Command = { commandId?: string; workspaceId?: string; operatorId?: string }
 type WorktreeCommand = Command & { callerAgentId?: string }
 export class AgoraDaemonClient {
   private socket: Socket | null = null;
@@ -36,7 +36,8 @@ export class AgoraDaemonClient {
   private readonly pending = new Map<number, { socket: Socket; resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private streamHandlers: AttachStreamHandlers = {};
 
-  constructor(private readonly socketPath: string) {}
+  /** `operatorId` names who acts through this client, such as `remote:Safari·iPhone`. The Daemon defaults to `cli`. */
+  constructor(private readonly socketPath: string, private readonly operatorId?: string) {}
 
   connect(): Promise<void> {
     if (!this.connecting && this.socket && !this.socket.destroyed) return Promise.resolve();
@@ -116,7 +117,8 @@ export class AgoraDaemonClient {
 
   async request<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     if (this.connecting || !this.socket || this.socket.destroyed) await this.connect();
-    return this.call<T>(method, params);
+    return this.call<T>(method, this.operatorId && params.operatorId === undefined && params.actorKey === undefined
+      ? { ...params, operatorId: this.operatorId } : params);
   }
 
   private call<T>(method: string, params: Record<string, unknown>): Promise<T> {

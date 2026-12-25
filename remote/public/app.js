@@ -231,6 +231,9 @@ let active = false, tab = 'chat', preview = false, handoff = false;
 
 // A refresh restores the editor and its recipient. What was sent and not confirmed is in the outbox.
 let release, resume, reloaded;
+// Requests already announced, the session they belong to, and the tab's own title.
+const title = document.title, alerted = new Set();
+let alertsReady = false, alertSession;
 const viewKey = 'agora.view';
 try {
   const saved = JSON.parse(sessionStorage.getItem(viewKey));
@@ -238,12 +241,30 @@ try {
   if (saved?.until > Date.now()) {
     resume = saved.view;
     reloaded = saved.web;
+    // A reload for a new version goes on announcing what arrives, and does not announce again what it did.
+    if (saved.web && typeof saved.alerts?.session === 'string' && Array.isArray(saved.alerts.ids)) {
+      for (const id of saved.alerts.ids) alerted.add(String(id));
+      alertSession = saved.alerts.session;
+      alertsReady = true;
+    }
   }
 } catch {}
 function remember() {
   if (!host) return;
   resume = { host, agent, receiver, tab, mode: $('mode').value, draft: $('draft').value };
 }
+// A refresh by hand keeps the draft and its recipient, as a refresh for a new version does.
+let reloading = false;
+addEventListener('pagehide', () => {
+  if (reloading) return;
+  remember();
+  // What is open now, an empty draft included, so that no older draft comes back.
+  if (resume) try { sessionStorage.setItem(viewKey, JSON.stringify({ view: resume, until: Date.now() + 120000 })); } catch {}
+});
+// A page that the browser kept and shows again goes on as it was. What it saved on leaving is not for later.
+addEventListener('pageshow', (event) => {
+  if (event.persisted) try { sessionStorage.removeItem(viewKey); } catch {}
+});
 function updateRelease(next) {
   release = next;
   const web = next?.web;
@@ -254,11 +275,14 @@ function updateRelease(next) {
   }
   remember();
   try {
-    sessionStorage.setItem(viewKey, JSON.stringify({ web, view: resume, until: Date.now() + 120000 }));
+    // The page may be between connections now, with no session open. The alerts belong to the last one announced.
+    sessionStorage.setItem(viewKey, JSON.stringify({ web, view: resume, until: Date.now() + 120000,
+      ...(alertsReady && alertSession && { alerts: { session: alertSession, ids: [...alerted] } }) }));
   } catch {
     notify('浏览器未允许保存草稿，请手动刷新加载新版', true);
     return false;
   }
+  reloading = true;
   location.reload();
   return true;
 }
@@ -280,6 +304,7 @@ function reset() {
   closeModal();
   closePanels();
   for (const id of RESET_IDS) $(id).replaceChildren();
+  document.title = title;
   $('unsent').hidden = true;
   noteUnsent(resume?.host);
   layoutControls();
@@ -340,7 +365,7 @@ const WS_HANDLERS = {
     try { b = receiveState(frame); }
     catch {
       receiveState = stateReceiver();
-      send('watch', { agent, updates: true });
+      send('watch', { agent, updates: true, rows: true });
       return;
     }
     if (!b?.orgNodes?.length) return;
@@ -507,6 +532,10 @@ function send(type, body) {
 const sessionKey = 'agora.session';
 const lastSession = () => { try { return sessionStorage.getItem(sessionKey); } catch {} };
 function selectSession(id) {
+  // Another session's requests are not news: its first state only shows them. The same session again, as after a
+  // reconnect, still announces what arrived in between.
+  if (id !== alertSession) alertsReady = false;
+  alertSession = id;
   reset();
   host = id;
   try { sessionStorage.setItem(sessionKey, id); } catch {}
@@ -521,7 +550,7 @@ function selectSession(id) {
   resume = undefined;
   noteUnsent(id);
   synced = false;
-  send('watch', { agent, updates: true });
+  send('watch', { agent, updates: true, rows: true });
 }
 function selectAgent(id, destination = 'chat') {
   if (!nodeFor(id)) return;
@@ -533,7 +562,7 @@ function selectAgent(id, destination = 'chat') {
     agent = id;
     cache.delete('content');
     $('content').replaceChildren(div('muted', '正在加载对话…'));
-    send('watch', { agent, updates: true });
+    send('watch', { agent, updates: true, rows: true });
   }
   tab = destination;
   if (state.agent === agent) render();
@@ -1306,9 +1335,66 @@ const TAB_VIEWS = {
   },
 };
 
+let heldSince;
+function selecting() {
+  const selection = getSelection();
+  return !!selection && !selection.isCollapsed && selection.rangeCount > 0 && $('content').contains(selection.getRangeAt(0).commonAncestorContainer);
+}
+document.addEventListener('selectionchange', () => {
+  if (heldSince !== undefined && !selecting() && state) render();
+});
+
+// The number of requests waiting in the tab's title, and on request a notice while the page is in the background.
+const alertsOn = () => localStorage.getItem('agora.alerts') === 'on' && globalThis.Notification?.permission === 'granted';
+function announceRequests() {
+  const waiting = [...(state.pendingApprovals ?? []), ...(state.pendingUserInputs ?? [])];
+  document.title = (waiting.length ? '(' + waiting.length + ') ' : '') + title;
+  const fresh = waiting.filter((r) => !alerted.has(r.approvalId ?? r.inputId));
+  // Only what still waits: a request that was answered never comes back. So the list that a reload for a new version
+  // keeps holds every request still waiting, however long ago it came.
+  const ids = new Set(waiting.map((r) => r.approvalId ?? r.inputId));
+  for (const id of alerted) if (!ids.has(id)) alerted.delete(id);
+  for (const r of fresh) alerted.add(r.approvalId ?? r.inputId);
+  // What was already waiting when the page opened is on screen. Nothing on the lock screen names the command.
+  if (!alertsReady) { alertsReady = true; return; }
+  if (!fresh.length || !document.hidden || !alertsOn()) return;
+  const member = asker(fresh[0].summary);
+  const body = (fresh[0].approvalId ? (member ? member + ' 申请执行操作' : '有操作等待审批') : '有问题等待答复') + '，点按查看';
+  showAlert(fresh[0].approvalId ? '等待审批' : '等待答复', body, fresh[0].approvalId ?? fresh[0].inputId);
+}
+// The member who asks, when the summary begins with one, as Agora writes it. No other part of a summary, which may hold
+// the command, reaches the lock screen.
+function asker(summary) {
+  const parts = String(summary ?? '').split(' · ');
+  if (parts[0] === '只读会话申请在沙箱外执行') parts.shift();
+  // A member's name as Agora allows it, optionally after its project: `chief`, `api/pm`, `网页/小李`.
+  return parts.length > 1 && /^[\p{L}\p{N}_-][\p{L}\p{N}._-]{0,39}(\/[\p{L}\p{N}_-][\p{L}\p{N}._-]{0,39})?$/u.test(parts[0]) ? parts[0] : '';
+}
+async function showAlert(heading, body, tag) {
+  try {
+    const registration = await navigator.serviceWorker?.getRegistration('/');
+    if (registration) return await registration.showNotification('Agora · ' + heading, { body, tag, icon: '/mark.svg' });
+    new Notification('Agora · ' + heading, { body, tag, icon: '/mark.svg' });
+  } catch {}
+}
+async function toggleAlerts() {
+  if (alertsOn()) {
+    localStorage.removeItem('agora.alerts');
+    closeModal();
+    return notify('已关闭审批提醒');
+  }
+  if (!globalThis.Notification) return notify('这个浏览器不支持网页提醒。iPhone 需先把本页添加到主屏幕', true);
+  if (await Notification.requestPermission() !== 'granted') return notify('浏览器未允许提醒，可在网站设置中开启', true);
+  try { await navigator.serviceWorker?.register('/sw.js'); } catch {}
+  localStorage.setItem('agora.alerts', 'on');
+  closeModal();
+  notify('已开启审批提醒：页面在后台时，新的审批和问题会弹出提醒');
+}
+
 function render() {
   const n = nodeFor(agent);
   if (!n) return;
+  announceRequests();
   renderRoster();
   renderSummary();
   $('workspace').classList.toggle('globalView',tab!=='chat');
@@ -1327,6 +1413,12 @@ function render() {
   const payload = tab === 'chat' ? [n, state.lines, state.dividers] :
     tab === 'tasks' ? [state.tasks,state.taskCount,state.taskSnapshotSeq,state.goal,state.models,taskScope,taskFilter] :
     tab === 'resources' ? [state.scheduler,state.tasks,state.models,state.orgNodes,state.usage] : [state.models,state.orgNodes];
+  // Rebuilding the view would take away the text being selected. It waits until the selection ends, or half a minute.
+  if ($('content').dataset.view === tab + agent && selecting()) {
+    heldSince ??= Date.now();
+    if (Date.now() - heldSince < 30000) return;
+  }
+  heldSince = undefined;
   if (!dirty('content', [tab, agent, mobile.matches, payload])) {
     updateTaskActivity();
     return;
@@ -1576,7 +1668,10 @@ $('auth').onsubmit = async (e) => {
     const result = await post('login', { username: $('username').value.trim(), password: $('password').value });
     $('password').value = '';
     if (result.ok) connect();
-    else $('error').textContent = result.status === 429 ? '尝试次数过多，请稍后再试' : '用户名或密码不正确';
+    else $('error').textContent = result.status === 429 ? '尝试次数过多，请稍后再试'
+      : result.status === 401 ? '用户名或密码不正确'
+      : result.status === 403 ? '页面地址不符，请从 Agora Remote 的网址重新打开'
+      : '服务暂时无法登录（' + result.status + '），请稍后再试';
   } catch {
     $('error').textContent = '连接失败，请稍后再试';
   } finally {
@@ -1678,12 +1773,32 @@ function upgradePanel(initial) {
     div('actions', gap(), button('取消', closeModal, 'secondary'), start));
 }
 $('upgrade').onclick = () => upgradePanel();
+// Every sign-in and refusal the relay remembers, newest first.
+async function showLogins() {
+  let data;
+  try {
+    const response = await fetch('/api/logins', { cache: 'no-store' });
+    if (!response.ok) throw new Error();
+    data = await response.json();
+  } catch {
+    return notify('无法读取登录记录', true);
+  }
+  const when = (at) => new Date(at).toLocaleString('zh-CN', { hour12: false });
+  const rows = (data.logins ?? []).map((l) => div('loginRow' + (l.ok ? '' : ' refused'),
+    stack((l.ok ? '登录成功' : '密码错误' + (l.count > 1 ? ' × ' + l.count : '')) + ' · ' + l.browser, when(l.at) + ' · ' + l.address)));
+  modal('登录记录',
+    p(data.current ? '当前会话：' + data.current.browser + '，' + when(data.current.at) + ' 登录' : '当前会话在开始记录之前登录'),
+    ...(rows.length ? rows : [p('还没有记录', 'muted')]),
+    p('\n登录和密码错误各保留最近 50 次，同一网络 10 分钟内的密码错误合并为一条。看到不认识的登录，请在本机关闭分享并更换密码。', 'muted'));
+}
 $('guide').onclick = () => modal(
   '使用帮助',
   p('在本地 TUI 中点击 Remote，再选择「开启分享」。每个 TUI 只分享它所在的工作区。关闭分享或退出 TUI 后，浏览器会断开连接，后台任务继续。'),
   p('\n在顶部切换在线会话，手机上点右上角的概览切换会话。直接输入发给当前成员，@ 可以指定其他人。执行中发送会补充到当前轮，审批和待答问题仍由对应按钮处理。'),
   p('\n在任务页按目标与状态筛选，点开任务可查看交付和相关任务。团队页设置成员模型，资源页查看并发、共享资源与各型号用量。'),
   p('\n手机回车换行，点发送按钮提交。桌面端 Enter 发送，Shift + Enter 换行。模型和审批操作会直接影响本地任务。使用结束后请退出登录。'),
+  p('\n开启审批提醒后，页面在后台时，新的审批和问题会弹出系统提醒，提醒中不显示命令内容。关闭页面后不再提醒。'),
+  div('actions', gap(), button(alertsOn() ? '关闭审批提醒' : '开启审批提醒', toggleAlerts, 'secondary'), button('登录记录', showLogins, 'secondary')),
 );
 
 for (const t of document.querySelectorAll('[data-tab]')) t.onclick = () => setTab(t.dataset.tab);

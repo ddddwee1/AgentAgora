@@ -104,7 +104,7 @@ export async function runCli(
   }
 
 
-  const client = new AgoraDaemonClient(socketPath);
+  const client = new AgoraDaemonClient(socketPath, io.operator);
   const disconnect = () => client.close();
   try {
     if (subcommand === 'board') {

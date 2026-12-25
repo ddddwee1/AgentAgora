@@ -21,7 +21,17 @@ export function stateReceiver() {
     if (frame.changes) {
       if (!current || current.revision !== frame.base || frame.revision !== frame.base + 1)
         throw new Error('需要重新同步');
-      current = { ...current, ...frame.changes, revision: frame.revision };
+      const { taskRows, ...changes } = frame.changes;
+      // Single rows: those that changed, those that left, and the order of all of them.
+      let tasks = current.tasks;
+      if (taskRows) {
+        const byId = new Map((current.tasks ?? []).map(task => [task.taskId, task]));
+        for (const id of taskRows.remove ?? []) byId.delete(id);
+        for (const [id, row] of Object.entries(taskRows.set ?? {})) byId.set(id, row);
+        tasks = (taskRows.order ?? []).map(id => byId.get(id));
+        if (tasks.some(task => !task)) throw new Error('需要重新同步');
+      }
+      current = { ...current, ...changes, ...(taskRows && { tasks }), revision: frame.revision };
     } else current = frame;
     return current;
   };
