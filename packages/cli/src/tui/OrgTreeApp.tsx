@@ -1,5 +1,5 @@
 import { ModelPicker, type PickerTarget, type CatalogReader } from './ModelPicker.js';
-import React, { useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Box, Text, useApp, useInput, usePaste, useWindowSize } from 'ink';
 import { inProgress, type Handoff } from '../upgrade/state.js';
 import { remoteLabels, type RemoteSession } from './remote.js';
@@ -297,6 +297,26 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       onDecideApproval?.(approval.approvalId, choice);
     }
   };
+  // A held key repeats, and the next request takes the place of the last. The first repeat may come only after
+  // a second or two, so after a decision by key every approval key is ignored until none has come for 2.5 seconds.
+  // A key decides only on a request that has been on screen for half a second.
+  const quietUntil = useRef(0);
+  const shownAt = useRef(0);
+  useEffect(() => { shownAt.current = performance.now(); }, [approval?.approvalId]);
+  const decideByKey = (choice: 'allow_once' | 'allow_session' | 'deny', repeat: boolean) => {
+    if (!approval) return;
+    const now = performance.now();
+    if (repeat || now < quietUntil.current) {
+      quietUntil.current = Math.max(quietUntil.current, now + 2500);
+      return setNotice('刚处理过一项审批，松开按键稍等再按');
+    }
+    if (now - shownAt.current < 500) {
+      quietUntil.current = now + 400;
+      return setNotice('新的审批请求，请看清后再按键');
+    }
+    quietUntil.current = now + 2500;
+    decide(choice);
+  };
 
   useEffect(() => { onRenderCommit?.(state); }, [state, onRenderCommit]);
   useLayoutEffect(() => { store.setViewport(width, height); }, [store, width, height]);
@@ -337,9 +357,9 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     else if (input === 'h') history();
     else if (input === 'o' && panel === 'chat') store.togglePlans();
     else if (input === 'f' && alert) open('request');
-    else if (input === 'a') decide('allow_once');
-    else if (input === 's') decide('allow_session');
-    else if (input === 'd') decide('deny');
+    else if (input === 'a') decideByKey('allow_once', key.eventType === 'repeat');
+    else if (input === 's') decideByKey('allow_session', key.eventType === 'repeat');
+    else if (input === 'd') decideByKey('deny', key.eventType === 'repeat');
     else if (input === 'b' && question) begin('answer');
     else if (key.return || input === 'i') begin('auto');
     else if (input === '/') begin('command', '/');

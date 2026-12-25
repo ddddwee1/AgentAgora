@@ -8,7 +8,7 @@ import {
 import { randomUUID } from 'node:crypto';
 import {
   allowedChecks, catalogChoice, consult, type AgoraOrchestrator, type InboxDeliveryStatus, type WorktreeOperationPhase, UserWorkspace, validName,
-  readLibrary, EntityNotFoundError,
+  readLibrary, EntityNotFoundError, refuseDiscardedCopy,
 } from '@agora/core';
 import { RoleScopedMcpRouter } from '@agora/mcp-server';
 
@@ -242,6 +242,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
           if (!task || !ws.waveTracker.evaluateWaveSummary(task.waveId).missingDeliveries?.includes(taskId)) {
             throw new Error('Only a finished attempt with a missing deliverable may be retried here');
           }
+          refuseDiscardedCopy(store, taskId);
           return store.updateTask(taskId, { status: 'ready', bumpRevision: true });
         },
       });
@@ -334,6 +335,11 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         ...(typeof p.phase === 'string' ? { phase: p.phase as WorktreeOperationPhase } : {}),
       });
       return { operations };
+    }
+
+    case 'worktree.discard': {
+      if (typeof p.worktreeId !== 'string' || !p.worktreeId) throw new Error('worktreeId is required');
+      return ws.worktreeManager.discardWorktree(operator(), commandId, { worktreeId: p.worktreeId, deleteIgnored: p.deleteIgnored === true });
     }
 
     case 'worktree.reconcile': {

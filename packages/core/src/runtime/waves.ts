@@ -210,6 +210,20 @@ export class WaveDriver {
         const { taskId, revision } = task;
         const child = questions.get(taskId);
         const replyTo = child?.helper?.parentRevision === revision && !task.helper?.question ? child : undefined;
+        // A required branch failed while the owner ran, and that turn ended without settling, for example
+        // through reconciliation. The owner does not run on, or wait for review, as if the branch had delivered.
+        // A retry starts a new revision, which owes nothing to the old branches.
+        const deferred = store.getSetting<{attemptId: string; revision: number}>('branchFailed:' + taskId);
+        const last = deferred && store.listAttempts(taskId).at(-1);
+        if (deferred && (deferred.revision !== revision || last?.attemptId !== deferred.attemptId))
+          store.setSetting('branchFailed:' + taskId, undefined);
+        else if (deferred && last?.status !== 'running' && ['ready','waiting_dependency','awaiting_review'].includes(task.status) &&
+            !activeTaskIds.has(taskId)) {
+          store.setSetting('branchFailed:' + taskId, undefined);
+          store.setSetting('failedWithBranch:' + taskId, deferred.attemptId);
+          store.updateTask(taskId, { status: 'failed' });
+          return true;
+        }
         if (activeTaskIds.has(taskId) || held.has(task.assignee) || task.helper?.question) return true;
         let partial: string | undefined;
         if (task.status !== 'ready') {
@@ -228,6 +242,13 @@ export class WaveDriver {
         }
         const tree = this.context.host.parallel.state(taskId);
         if (tree && (!tree.prepared || (tree.verify && tree.prepared !== tree.verify))) return true;
+        // It would run now, or as soon as its project and member allow. Without its discarded copy it would write to
+        // the project itself, whichever path put it back in the queue.
+        if (store.getSetting('discardedCopy:' + taskId)) {
+          store.setSetting('turnError:' + taskId, '这项任务的副本已丢弃，不再运行。需要时重新提交这项工作');
+          store.updateTask(taskId, { status: 'failed' });
+          return true;
+        }
         const readiness = this.checkTaskDispatchReadiness(task, resumeIntentId);
         if (!readiness.ready) {
           if (readiness.resource || readiness.temporaryContention) contended = true;

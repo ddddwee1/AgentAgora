@@ -246,7 +246,7 @@ export const DaemonRpcRequestSchema = z
       ...methods('org', 'reorg', 'create_project', 'update_project', 'create_worker', 'update_worker'),
       'runtime.hibernate_idle',
       'workspace.library',
-      ...methods('worktree', 'list', 'operations', 'reconcile'),
+      ...methods('worktree', 'list', 'operations', 'reconcile', 'discard'),
       'remote.receipt',
       'workspace.checks',
       ...methods('mcp', 'tools_list', 'tools_call'),

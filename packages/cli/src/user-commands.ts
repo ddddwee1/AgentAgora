@@ -40,6 +40,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   cancel <wave> | answer <input> "reply" | approve|deny <approval>
   changes [--project <id>] | commit <file>... --message "summary" [--project <id>]
   worktree list|operations|reconcile <intentId> --action <observe|confirm_completed|confirm_aborted> [--write-gen <n>] [--confirmed-stopped]  (--write-gen required for confirm_completed|confirm_aborted)
+  worktree discard <副本 ID> [--delete-ignored]  丢弃已结束任务的副本，未合并的改动保存在分支里
   library list [--query filename] | search <words> | read <path> [--ref ref]
     [--scope shared|project|local] [--project id]   Search defaults to the published library
   board list | board export <item> --revision <n>   Local stdout only

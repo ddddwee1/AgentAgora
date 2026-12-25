@@ -43,7 +43,7 @@ const commands: Readonly<Record<string, Command>> = {
   commit: { values: ['message', 'project'] },
   worktree: {
     values: ['project', 'task', 'worktree', 'id', 'phase', 'intent', 'action', 'write-gen', 'note', 'caller'],
-    switches: ['confirmed-stopped'],
+    switches: ['confirmed-stopped', 'delete-ignored'],
   },
   inbox: { values: ['agent', 'status', 'scope', 'turn', 'generation', 'action', 'note', 'message'], switches: ['stale'] },
   reconcile: { values: ['intent', 'action', 'confirmed-stop', 'write-gen'] },

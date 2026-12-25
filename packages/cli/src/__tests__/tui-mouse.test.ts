@@ -230,6 +230,36 @@ describe('terminal pointer and keyboard', () => {
     expect(t.decide).toHaveBeenCalledWith('dir', 'allow_once');
   });
 
+  it('approves one request per fresh key press, never the next one while the key is held', async () => {
+    const t = await terminal();
+    await t.event('approval.requested', { approvalId: 'first', summary: 'core/a · npm test' });
+    await t.event('approval.requested', { approvalId: 'next', summary: 'core/a · rm -rf build' });
+    // Too soon: the request has only just appeared.
+    await t.type('a');
+    expect(t.decide).not.toHaveBeenCalled();
+    expect(t.frame().join('\n')).toContain('新的审批请求，请看清后再按键');
+    await delay(600);
+    const pressedAt = performance.now();
+    await t.type('a');
+    expect(t.decide).toHaveBeenCalledTimes(1);
+    expect(t.decide).toHaveBeenLastCalledWith('first', 'allow_once');
+    await t.event('approval.decided', { approvalId: 'first' });
+    // The key is still held. Its first repeat comes after the keyboard's delay, here 660 ms, then every few dozen,
+    // for as long as the key stays down.
+    await delay(Math.max(0, 660 - (performance.now() - pressedAt)));
+    while (performance.now() - pressedAt < 3200) {
+      await t.type('a');
+      await delay(40);
+    }
+    expect(t.decide).toHaveBeenCalledTimes(1);
+    expect(t.frame().join('\n')).toContain('刚处理过一项审批，松开按键稍等再按');
+    // Released: the next press decides.
+    await delay(2600);
+    await t.type('d');
+    expect(t.decide).toHaveBeenCalledTimes(2);
+    expect(t.decide).toHaveBeenLastCalledWith('next', 'deny');
+  });
+
   it('never approves a different request on release or when the user drags away', async () => {
     const t = await terminal();
     await t.event('approval.requested', { approvalId: 'first', summary: '核对操作' });

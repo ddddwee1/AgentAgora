@@ -94,6 +94,7 @@ const flags = new Set([
   '--write-gen',
   '--confirmed-stop',
   '--worktree',
+  '--delete-ignored',
   '--scope',
   '--query',
   '--ref',

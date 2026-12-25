@@ -1276,7 +1276,7 @@ export class AgoraOrchestrator {
 
   private async handleToolApproval(
     hostSessionId: string, attemptId: string, binding: AgentRuntimeBinding,
-    event: Extract<AgoraEvent, { type: 'approval.requested' }>,
+    event: Extract<AgoraEvent, { type: 'approval.requested' }>, files: string[] = [],
   ) {
     this.scheduler.touchResidentSession(hostSessionId, { hasPendingApproval: true });
     const automatic = (binding.permissionMode ?? this.config.runtime.defaultPermissionMode) === 'yolo';
@@ -1289,8 +1289,7 @@ export class AgoraOrchestrator {
     const approval = this.approvalHub.recordNativeToolApproval({
       attemptId, hostSessionId, nativeRef: event.ref,
       // The user decides about what will run, not about the title that the engine gave it.
-      summary: (outside ? '只读会话申请在沙箱外执行 · ' : '') +
-        (ask && event.command && !event.summary.includes(event.command) ? event.command : event.summary),
+      summary: (outside ? '只读会话申请在沙箱外执行 · ' : '') + (ask ? approvalText(event, files, hostSessionId.slice(this.workspaceId.length + 1)) : event.summary),
       options: event.options, timeoutMs: this.approvalTimeoutMs,
     });
     // Nobody answered the last question of this turn in time. Do not let every further one wait as well.
@@ -1551,4 +1550,20 @@ export class AgoraOrchestrator {
     return project.status === 'paused' || project.status === 'archived' ? project : null;
   }
 
+}
+
+/** What a person needs to decide: who asks, what will run, and the engine's own words beside it. */
+function approvalText(event: Extract<AgoraEvent, { type: 'approval.requested' }>, files: string[], agentId: string): string {
+  const title = event.summary.trim();
+  // The command itself comes first, always: a title may quote it inside something else, such as `echo "rm -rf ~" >> notes`.
+  const main = event.command?.trim() || title;
+  const shown = files.slice(0, 12).join('、') + (files.length > 12 ? ' 等 ' + files.length + ' 个文件' : '');
+  const clip = (text: string, size: number) => text.length > size ? text.slice(0, size - 1) + '…' : text;
+  // The command is shown whole: what runs is what is decided. The engine's own words are kept short.
+  return [(agentId ? agentId + ' · ' : '') + main,
+    main !== title && title !== 'Run command: ' + main && '说明 ' + clip(title, 400),
+    event.cwd && !title.includes(event.cwd) && '目录 ' + clip(event.cwd, 400),
+    event.reason && event.reason !== title && '理由 ' + clip(event.reason, 800),
+    files.length && '文件 ' + clip(shown, 1200),
+  ].filter(Boolean).join('\n');
 }

@@ -19,14 +19,17 @@ export async function observeDelivery(dir: string, exec: ActiveTaskExecution) {
   } catch { return null; }
 }
 
+/** `keepOnly` records the answer without delivering it, for an owner whose required branch failed. */
 export function collectDelivery(store: WorkspaceStateStore, task: StoredTask, exec: ActiveTaskExecution,
   answer: string | undefined, observation: Awaited<ReturnType<typeof observeDelivery>>,
-  parallel: Pick<ParallelWorktrees, 'state' | 'deliver' | 'evidence' | 'ownership'>) {
-  if (task.status !== 'running' ||
-      store.listWaitGroups({taskId: task.taskId}).some(g => g.taskRevision === task.revision && g.status === 'collecting') ||
-      store.listUserInputs({taskId: task.taskId, status: 'pending'}).some(u => u.isBlocking)) return;
+  parallel: Pick<ParallelWorktrees, 'state' | 'deliver' | 'evidence' | 'ownership'>, keepOnly = false) {
+  const live = task.status === 'running' || (keepOnly && task.status === 'paused' && task.prePauseStatus === 'running');
+  if (!live || (!keepOnly &&
+      (store.listWaitGroups({taskId: task.taskId}).some(g => g.taskRevision === task.revision && g.status === 'collecting') ||
+      store.listUserInputs({taskId: task.taskId, status: 'pending'}).some(u => u.isBlocking)))) return;
   const all = store.listArtifacts(task.taskId);
   const tree = parallel.state(task.taskId);
+  if (keepOnly && tree) return 'failed';
   let candidate = all.filter(a => a.attemptId === exec.attemptId).at(-1);
   if (!candidate) {
     const text = answer?.trim();
@@ -46,6 +49,10 @@ export function collectDelivery(store: WorkspaceStateStore, task: StoredTask, ex
       checksPassed: exec.checks && [...exec.checks.values()].some(c=>!c.ok) ? false :
         exec.checks?.size && head && paths?.size === 0 &&
         [...exec.checks.values()].every(c => c.ok && c.version === head) ? true : null });
+  }
+  if (keepOnly) {
+    store.setSetting('keptAnswer:' + task.taskId, { artifactId: candidate.artifactId, revision: task.revision });
+    return 'failed';
   }
 
   if (tree && candidate.verdict === 'pending')

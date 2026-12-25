@@ -105,7 +105,8 @@ for (const during of [false, true]) {
 
     const nextId = await sendForApproval(second);
     assert.ok(await until(() => view().pendingApprovals.some(row => row.approvalId === nextId)));
-    await delay(120);
+    // A key decides only on a request that has been on screen for half a second.
+    await delay(550);
     const dock = view().pendingApprovals.map(row => row.approvalId === oldId ? 'old' : 'next');
     const pending = orch.store.listApprovals({ decisionState: 'pending' });
     assert.deepEqual(pending.map(row => row.approvalId), [nextId]);

@@ -119,7 +119,7 @@ process.stdin.on('end', () => process.exit(0));
 `;
 
 export interface AcpPlan {
-  asks?: { title: string; kind?: string; rawInput?: Record<string, unknown> }[];
+  asks?: { title: string; kind?: string; rawInput?: Record<string, unknown>; locations?: { path: string }[] }[];
   text?: string | string[];
   stopReason?: string;
 }

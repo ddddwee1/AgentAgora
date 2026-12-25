@@ -1,4 +1,5 @@
 import { join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, writeFileSync } from 'node:fs';
 import { followUpgrade, launchUpgrade } from './upgrade/control.js';
 import { modes, preferences, setAutomatic } from './upgrade/targets.js';
@@ -261,6 +262,12 @@ export async function runCli(
             ...(flags['confirmed-stopped'] === true ? { confirmedStopped: true } : {}),
             note: flag('note'),
           }));
+        }
+        case 'discard': {
+          const worktreeId = positionals[2] ?? flag('worktree') ?? flag('id');
+          if (!worktreeId || positionals.length > 3) throw new Error('worktree discard <副本 ID> [--delete-ignored]：丢弃已结束任务的副本，未合并的改动保存在分支里');
+          return print(await client.request('worktree.discard', { ...caller, worktreeId, deleteIgnored: flags['delete-ignored'] === true,
+            commandId: flag('command-id') || 'cmd-' + randomUUID() }));
         }
       }
       io.stderr(`Unknown worktree subcommand: ${action}\n`);

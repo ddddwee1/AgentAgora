@@ -46,7 +46,7 @@ describe('command line options', () => {
       setup: ['dry-run', 'apply'], auto: ['project', 'worker', 'worktree', 'chief', 'read-only', 'no-repo-write', 'create-workers', 'wave'],
       consult: ['model', 'effort', 'item', 'worker'], model: ['refresh', 'effort'], inbox: ['action', 'generation'],
       task: ['message', 'run'], status: ['wave'], changes: ['project'], commit: ['message', 'project'],
-      worktree: ['action', 'write-gen', 'confirmed-stopped'], library: ['query', 'ref', 'scope', 'project'],
+      worktree: ['action', 'write-gen', 'confirmed-stopped', 'delete-ignored'], library: ['query', 'ref', 'scope', 'project'],
       board: ['revision', 'workspace', 'task', 'project', 'scope'],
     };
     const offered = new Set([...help.matchAll(/--([a-z][a-z-]+)/g)].map(match => match[1]!));

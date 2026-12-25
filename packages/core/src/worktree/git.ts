@@ -1,5 +1,5 @@
 import { conflict } from '../support.js';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -10,9 +10,18 @@ import type { WorktreeRecord } from '@agora/protocol';
 import { AgoraCoreError } from '../errors.js';
 import type { WorktreeOperationIntentRecord } from '../store/records.js';
 
+// Variables that tie Git to one repository. A daemon first started from a Git hook inherits them, and every
+// command would then act on that repository, whatever directory it runs in.
+const repositoryVariables = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_PREFIX', 'GIT_IMPLICIT_WORK_TREE', 'GIT_GRAFT_FILE', 'GIT_REPLACE_REF_BASE', 'GIT_SHALLOW_FILE'];
+
 function gitEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const name of repositoryVariables) delete env[name];
+  // File names as they are written, Chinese included. Quoted with octal escapes they were unreadable in messages.
+  if (env.GIT_CONFIG_COUNT === undefined) Object.assign(env, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.quotepath', GIT_CONFIG_VALUE_0: 'false' });
   return {
-    ...process.env,
+    ...env,
     GIT_TERMINAL_PROMPT: '0',
     GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME ?? 'AgentAgora',
     GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL ?? 'agora@local',
@@ -51,17 +60,67 @@ export async function observeCheckout(cwd: string, signal?: AbortSignal) {
   } catch { return null; }
 }
 
-export function runGit(cwd: string, args: readonly string[]): string {
+export function runGit(cwd: string, args: readonly string[], timeout = 20_000): string {
   return execFileSync('git', [...args], {
     cwd,
     env: gitEnv(),
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 20_000,
+    timeout,
   }).trim();
 }
 
-/** What merging `commit` would write: Git's own merge without the checkout, with renames and conflicts. Older Git cannot tell. */
+/**
+ * Output that may be large, such as a diff: read as it comes without blocking, kept up to `limit` bytes and cut at a
+ * line end, and counted up to `count` bytes, past which Git is stopped.
+ */
+export function readGitLimited(cwd: string, args: readonly string[], limit: number, count = 256 * 1024 * 1024, timeout = 60_000) {
+  return new Promise<{ text: string; bytes: number; truncated: boolean; more: boolean }>((resolve, reject) => {
+    // A read takes no optional locks, such as the index lock of `git status`, so it never stands in a commit's way.
+    const child = spawn('git', [...args], { cwd, env: { ...gitEnv(), GIT_OPTIONAL_LOCKS: '0' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const kept: Buffer[] = [];
+    let size = 0, bytes = 0, more = false, late = false, done = false, stderr = '';
+    const finish = (code: number | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      // Output stopped for its size is a result, however late. Otherwise a timeout is reported as one.
+      if (late && !more) return reject(new Error('git ' + args[0] + ' 超过 ' + Math.ceil(timeout / 1000) + ' 秒没有完成，已停止'));
+      if (code !== 0 && !more) return reject(Object.assign(new Error('git ' + args[0] + ' 失败：' + (stderr.trim() || '退出码 ' + code)), { stderr }));
+      const output = Buffer.concat(kept);
+      if (bytes <= limit) return resolve({ text: output.toString('utf8').trimEnd(), bytes, truncated: false, more });
+      const end = output.lastIndexOf(0x0a);
+      // A line longer than half of what is shown is cut where it is, leaving out a character that the cut split.
+      const text = end > output.length / 2 ? output.subarray(0, end).toString('utf8') : new TextDecoder().decode(output, { stream: true });
+      resolve({ text, bytes, truncated: true, more });
+    };
+    // Git tidies its lock files on SIGTERM. What still runs, or still holds the output open, goes 2 seconds later.
+    const stop = () => {
+      child.kill('SIGTERM');
+      setTimeout(() => { child.kill('SIGKILL'); child.stdout.destroy(); child.stderr.destroy(); finish(null); }, 2000).unref();
+    };
+    // Git that has already finished is not late: only something it started holds the output open.
+    // Decided after the poll phase, so that an exit which a busy event loop has not yet seen still counts.
+    const timer = setTimeout(() => setImmediate(() => {
+      if (done) return;
+      if (child.exitCode === null) { late = true; return stop(); }
+      child.stdout.destroy(); child.stderr.destroy(); finish(child.exitCode);
+    }), timeout);
+    child.stdout.on('data', (chunk: Buffer) => {
+      bytes += chunk.length;
+      if (size < limit) { kept.push(chunk.subarray(0, limit - size)); size += Math.min(chunk.length, limit - size); }
+      if (bytes > count && !more) { more = true; stop(); }
+    });
+    child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < 4000) stderr += chunk.toString('utf8'); });
+    child.on('error', (error) => { if (!done) { done = true; clearTimeout(timer); reject(error); } });
+    child.on('close', finish);
+    // Git has finished, but something it started may keep the output open. Its own output is complete by then.
+    child.on('exit', (code) => {
+      setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); finish(code); }, 2000).unref();
+    });
+  });
+}
+
 function mergedTree(root: string, commit: string): string | undefined {
   const { status, stdout } = spawnSync('git', ['merge-tree', '--write-tree', '--no-messages', '--name-only', '-z', 'HEAD', commit], {
     cwd: root, env: gitEnv(), encoding: 'utf8', timeout: 60_000, maxBuffer: 256 * 1024 * 1024 });

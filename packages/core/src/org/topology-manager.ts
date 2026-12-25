@@ -114,10 +114,11 @@ export class TopologyManager {
       const original = this.store.getProject(input.projectId);
       if (original?.status === 'archived' && input.status !== 'archived')
         conflict('PROJECT_ARCHIVED', '归档项目不能恢复旧身份');
+      const copies = this.store.listWorktreeRecords({ projectId: input.projectId }).filter(w => ['active','conflict'].includes(w.status));
       if (input.status === 'archived' && this.store.getSetting('root') &&
           (this.store.listTasks({ projectId: input.projectId }).some(t => !['failed','succeeded','cancelled','timed_out'].includes(t.status)) ||
-          this.store.listWorktreeRecords({ projectId: input.projectId }).some(w => ['active','conflict'].includes(w.status))))
-        conflict('PROJECT_IN_USE', '请先完成当前任务并处理未合并的工作副本');
+          copies.length))
+        conflict('PROJECT_IN_USE', '请先完成当前任务并处理未合并的工作副本' + discardHint(copies));
       const project = this.store.updateProjectStatus(input.projectId, input.status);
       const affectedAgents: string[] = [];
       // Keep project lifecycle (`paused` / `active`) strictly separate from individual member `active` flags (R2b)!
@@ -282,4 +283,10 @@ export class TopologyManager {
     }
     return { replayed, ...result };
   }
+}
+
+/** Copies that keep a project or member in use, and how to let go of those whose task has ended. */
+export function discardHint(copies: readonly { readonly worktreeId: string }[]): string {
+  return copies.length ? '：' + copies.map(w => w.worktreeId).join('、') +
+    '。任务已结束的副本可用 agora worktree discard <副本 ID> 丢弃，未合并的改动会保存在分支里' : '';
 }

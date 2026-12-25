@@ -5,7 +5,7 @@ import { type Clock } from '../clock.js';
 import { reviewMaterial } from '../runtime/review-material.js';
 import { clippedReply, type StoredDependency, type StoredTask, type WorkspaceStateStore } from '../store/state-store.js';
 import { findPendingMergeReacceptanceForTask } from '../worktree/reacceptance.js';
-import { findUnsettledWorktreeOperationForTask } from '../worktree/worktree-manager.js';
+import { findUnsettledWorktreeOperationForTask, refuseDiscardedCopy } from '../worktree/worktree-manager.js';
 export interface WaitGroupEvaluationResult {
   readonly waitGroup: WaitGroup;
   readonly adoptedCount: number;
@@ -167,8 +167,11 @@ export function interruptedOwner(store: WorkspaceStateStore, waveId: string) {
   if (wave?.status!=='failed' || wave.cancelledByUser) return;
   const tasks = store.listTasks({waveId});
   const owner = tasks.find(t=>!t.helper && t.status==='failed');
-  if (!owner || !store.getPrincipal(owner.assignee)?.active ||
-      store.listAttempts(owner.taskId).at(-1)?.status!=='succeeded' ||
+  // Its own last turn finished, or ended otherwise in the turn in which a required branch failed it. An owner that
+  // failed on its own is not resumed here.
+  const lastTurn = owner && store.listAttempts(owner.taskId).at(-1);
+  if (!owner || !store.getPrincipal(owner.assignee)?.active || !lastTurn || (lastTurn.status!=='succeeded' &&
+      !(['cancelled','failed'].includes(lastTurn.status) && store.getSetting('failedWithBranch:'+owner.taskId)===lastTurn.attemptId)) ||
       tasks.some(t=>!['failed','succeeded'].includes(t.status) || store.getSetting('autoTree:'+t.taskId) ||
         store.getProject(t.projectId)?.epoch!==t.projectEpoch || store.getProject(t.projectId)?.status!=='active')) return;
   const ids = new Set(tasks.map(t=>t.taskId));
@@ -324,6 +327,7 @@ export class WaitGroupEngine {
         const recovery = interruptedOwner(store,task.waveId);
         if (!recovery || recovery.owner.taskId!==taskId)
           conflict('TASK_NOT_RESUMABLE','仅可接续因成员执行中断、已确认停止的负责人任务');
+        refuseDiscardedCopy(store, taskId);
         const failures = recovery.failed.map(child=>{
           store.updateTask(child.taskId,{helper:{...child.helper!,replacement:'pending'}});
           for (const d of store.listDependencies({targetTaskId:child.taskId}))
@@ -344,6 +348,8 @@ export class WaitGroupEngine {
         store.setSetting('nextStep:'+taskId,'接续原目标，核对已经完成的工作和仍缺少的交付。');
         store.updateWave(task.waveId,{status:'running'});
         store.appendEvent('wave.status_changed',{waveId:task.waveId,previousStatus:'failed',status:'running'});
+        // The user goes on: what failed the old turns, such as a reconciliation that was aborted, is settled.
+        store.setSetting('branchFailed:'+taskId,undefined);
         store.updateTask(taskId,{status:'ready'});
         store.appendEvent('task.owner_resumed',{taskId,waveId:task.waveId,failures});
         return store.listWaitGroups({taskId,status:'collecting'}).map(g=>this.evaluateWaitGroup(g.waitGroupId));
@@ -356,6 +362,7 @@ export class WaitGroupEngine {
         if (!last?.endedAt || last.status !== 'succeeded' || last.taskRevision !== task.revision ||
             !replies.some(t=>t.updatedAt > last.endedAt!) || replies.some(t=>findTargetTaskInvalidation(this.store,t.taskId)) ||
             this.store.getSetting('autoTree:' + taskId) || !this.store.getPrincipal(task.assignee)?.active) return [];
+        refuseDiscardedCopy(this.store, taskId);
         const group = this.join(task,last.turnId,replies);
         this.store.updateTask(taskId,{status:'waiting_dependency'});
         this.store.updateWaitGroup(group.waitGroupId,{originTurnEnded:true});
@@ -506,8 +513,18 @@ export class WaitGroupEngine {
         const target = dep.targetTaskId && store.getTask(dep.targetTaskId);
         if (open(dep) && target && !TERMINAL_FAILED_TASK_STATUSES.has(target.status)) continue;
         const waitGroup = store.updateWaitGroup(waitGroupId,{status:'unreachable',unreachableReason:'branch_failed'});
-        if (!TERMINAL_FAILED_TASK_STATUSES.has(task.status) && !['succeeded','needs_reconciliation'].includes(task.status))
+        // An owner in the middle of a turn keeps its tools until the turn ends. The dispatcher then keeps
+        // its answer and settles the task as failed. Failed at once, its answer was lost.
+        const attempt = store.listAttempts(task.taskId).at(-1);
+        // A turn whose end is not known yet settles through reconciliation; the wave driver fails it afterwards.
+        if (((task.status==='running' || (task.status==='paused' && task.prePauseStatus==='running')) && attempt?.status==='running') ||
+            (task.status==='needs_reconciliation' && attempt))
+          store.setSetting('branchFailed:'+task.taskId,{attemptId:attempt!.attemptId,revision:task.revision,waitGroupId});
+        else if (!TERMINAL_FAILED_TASK_STATUSES.has(task.status) && !['succeeded','needs_reconciliation'].includes(task.status)) {
+          // Nothing waits for its questions any more.
+          for (const ui of store.listUserInputs({taskId:task.taskId,status:'pending'})) store.expireOrCancelUserInput(ui.inputId,'cancelled');
           store.updateTask(task.taskId,{status:'failed'});
+        }
         store.appendEvent('wait_group.unreachable',{waitGroupId,taskId:task.taskId,reason:'branch_failed',adoptedCount});
         return {waitGroup, adoptedCount};
       }

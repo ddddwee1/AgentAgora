@@ -130,7 +130,7 @@ export class RoleScopedMcpRouter {
           return {scopeId,messages:store.listChannelMessages(scopeId,limit,policyGate.channelStart(scopeId),actorKey)};
         }
         if (Object.keys(args).some(k => k !== 'view' && k !== 'commandId' && k !== 'evidenceRef' &&
-            !(args.evidenceRef !== undefined && (k === 'offset' || k === 'limit'))) ||
+            !((args.evidenceRef !== undefined || view === 'history' || view === 'tasks') && (k === 'offset' || k === 'limit'))) ||
             (view !== undefined && (args.evidenceRef !== undefined || typeof view !== 'string' || !['assignment','tasks','history','roster','results'].includes(view))))
           throw new PolicyForbiddenError('请选择 assignment、tasks、history、roster、results 或单传 evidenceRef');
         if (view === 'assignment' || view === 'results' || args.evidenceRef !== undefined) {
@@ -188,6 +188,19 @@ export class RoleScopedMcpRouter {
         const results=!activeConsultTaskId && execution && !view ? visibleResults(store,store.getTask(execution.taskId)!) : undefined;
         const count=tasks.length;
         if (!view && count>12) tasks=tasks.filter((t,i)=>i>=count-8 || t.status!=='succeeded');
+        // History grows without end: a page at a time, newest first. Offset counts back from the newest task.
+        if ((view === 'history' || view === 'tasks') && (view === 'history' || args.offset !== undefined || args.limit !== undefined)) {
+          const {offset=0,limit=view === 'history' ? 100 : Math.max(count, 1)} = args;
+          if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 ||
+              typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1)
+            throw new PolicyForbiddenError('offset 必须是非负整数，limit 必须是正整数');
+          const size = Math.min(limit, 200), end = Math.max(0, count - offset);
+          return {
+            principal: {workspaceId: principal.workspaceId, agentId: principal.agentId, role: principal.role, projectId: principal.projectId},
+            activeExecution, tasks: tasks.slice(Math.max(0, end - size), end), totalTasks: count, offset, limit: size,
+            ...(end > size && {moreTasks: 'view=' + view + ' offset=' + (offset + size) + ' limit=' + size}),
+          };
+        }
         return {
           principal: {
             workspaceId: principal.workspaceId,

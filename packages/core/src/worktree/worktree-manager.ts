@@ -1,9 +1,9 @@
 import { command } from '../store/command.js';
-import { required, conflict, invalid, deny, fields } from '../support.js';
+import { required, conflict, invalid, deny, fields, plannedPath } from '../support.js';
 import type { AutomaticTree } from './automatic-tree.js';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
+import { join, relative, resolve, sep } from 'node:path';
 import { type ActorKey, type AgentPrincipal, formatAgentActorKey, type WorktreeReconcileAction, type WorktreeRecord } from '@agora/protocol';
 export type { WorktreeReconcileAction };
 import { type Clock, SystemClock } from '../clock.js';
@@ -17,7 +17,7 @@ import type {
 } from '../store/state-store.js';
 import {
   runGit, gitReason, probeGit, readGitBranchState, hasGitInProgressOperation, isAncestor, alreadyMerged, verifyRemoval,
-  verifyPrepareDepsReceipt, isProcessAlive, filesInTheWay, gitWorkingDirectories,
+  verifyPrepareDepsReceipt, isProcessAlive, filesInTheWay, gitWorkingDirectories, readGitLimited,
 } from './git.js';
 import { assertAffectedMergeTargetsValid, requireReacceptance, settled } from './reacceptance.js';
 export { runGit } from './git.js';
@@ -609,16 +609,21 @@ export class WorktreeManager {
       `Worktree "${wt.worktreeId}" is currently on "${current}" instead of assigned branch "refs/heads/${wt.branchName}"`);
   }
 
-  changes(projectId: string) {
+  async changes(projectId: string) {
     const project = required(this.store.getProject(projectId), 'Project', projectId);
     const cwd = project.rootDir;
     const branch = runGit(cwd, ['branch', '--show-current']);
     let head: string | null = null;
     try { head = runGit(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD']); } catch { /* unborn branch */ }
+    // A diff of any size, but no more than a screen and a page can hold. The rest stays a command away.
+    const [status, diff] = await Promise.all([readGitLimited(cwd, ['status', '--porcelain', '-uall', '--', '.'], 256 * 1024),
+      readGitLimited(cwd, ['diff', '--no-ext-diff', ...(head ? ['HEAD'] : []), '--', '.'], 1024 * 1024)]);
+    const size = (part: { bytes: number; more: boolean }) => (part.more ? '超过 ' : '共 ') + part.bytes + ' 字节';
     return {
       projectId, branch, head,
-      status: runGit(cwd, ['status', '--porcelain', '-uall', '--', '.']),
-      diff: runGit(cwd, ['diff', '--no-ext-diff', ...(head ? ['HEAD'] : []), '--', '.']),
+      status: status.text + (status.truncated ? '\n…（' + size(status) + '，完整列表请在项目目录运行 git status）' : ''),
+      diff: diff.text + (diff.truncated ? '\n…（改动' + size(diff) + '，以上只显示前 1 MiB。完整内容请在项目目录运行 git diff' +
+        (head ? ' HEAD' : '') + '）' : ''),
       worktrees: this.store.listWorktreeRecords({ projectId }),
       tasks: this.store.listTasks({ projectId }).map(t => ({
         taskId: t.taskId, status: t.status, version: this.store.listArtifacts(t.taskId).at(-1)?.versionRef,
@@ -690,11 +695,38 @@ export class WorktreeManager {
     if (git('diff', '--cached', '--name-only', '--', ...files))
       conflict('STAGED_CHANGES', 'Selected files contain staged user changes');
     const newFiles = git('ls-files', '--others', '--exclude-standard', '-z', '--', ...files).split('\0').filter(Boolean);
+    const before = probeGit(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD']);
     if (newFiles.length) git('add', '--intent-to-add', '--', ...newFiles);
-    git('commit', '--only', '-m', message, '--', ...files);
+    let note: string | undefined;
+    try {
+      // Git runs synchronously here, so a hook holds up the whole Daemon while it runs. It gets 20 seconds.
+      runGit(cwd, ['--literal-pathspecs', 'commit', '--only', '-m', message, '--', ...files]);
+    } catch (error) {
+      const late = (error as { code?: string; signal?: string }).code === 'ETIMEDOUT' || (error as { signal?: string }).signal === 'SIGTERM';
+      const after = probeGit(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+      // Git may report an error after the commit is made. Then the files belong to it and stay in the index.
+      if (after !== before) {
+        if (!late) throw error;
+        // Ours only when it carries our message on top of what was there. A hook may make a commit of its own.
+        const ours = probeGit(cwd, ['log', '-1', '--format=%B', 'HEAD'])?.trim() === message.trim() &&
+          (probeGit(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD^']) ?? null) === before;
+        if (!ours) conflict('COMMIT_REJECTED', '提交 20 秒内没有完成。其间 Git 钩子改动了 HEAD（现在是 ' + (after ?? '').slice(0, 12) +
+          '），本次提交没有完成。Git 已停止，钩子可能仍在运行。请在项目目录用 git log 和 git status 核对后再提交');
+        note = '提交已完成。提交之后运行的 Git 钩子超过 20 秒，Git 已停止，钩子本身可能仍在运行';
+      } else {
+        // New files go back to untracked. Left as intended additions, they made the user's `git stash` fail.
+        if (newFiles.length) try { git('rm', '--cached', '--quiet', '--ignore-unmatch', '--', ...newFiles); } catch { /* the commit error says more */ }
+        const said = String((error as { stderr?: unknown }).stderr ?? '').trim() || (error instanceof Error ? error.message : String(error));
+        // Only Git is stopped. A hook that it started may still run, and may still change files.
+        conflict('COMMIT_REJECTED', (late
+          ? '提交 20 秒内没有完成，没有提交任何内容。Git 已停止，但它启动的钩子可能仍在运行并改动文件，请稍后用 git status 核对，' +
+            '再在项目目录直接用 git commit 提交。'
+          : '提交没有完成，文件保持原样。') + 'Git 的回复：' + said.slice(0, 2000));
+      }
+    }
     const commit = git('rev-parse', 'HEAD');
     this.store.appendEvent('delivery.committed', { projectId, files, commit, actor });
-    return { projectId, files, commit };
+    return { projectId, files, commit, ...(note && { note }) };
   }
 
   private assertCanManageProjectWorktrees(caller: AgentPrincipal, projectId: string): AgentPrincipal {
@@ -1317,33 +1349,7 @@ export class WorktreeManager {
         if (existsSync(wt.worktreePath)) runGit(wt.repoRoot, ['worktree', 'remove', wt.worktreePath]);
         if (probeGit(wt.repoRoot, ['show-ref', '--verify', '--quiet', 'refs/heads/' + wt.branchName]) !== null)
           runGit(wt.repoRoot, ['branch', '-d', wt.branchName]);
-
-        // Unbind removed directory from task.targetDir and worker principal's writableRoots (W3)!
-        const task = this.store.getTask(wt.taskId);
-        if (task && task.targetDir === wt.worktreePath) {
-          const project = this.store.getProject(wt.projectId);
-          this.store.updateTaskTargetDir(task.taskId, project?.rootDir ?? null);
-        }
-        const worker = this.store.getPrincipal(wt.agentId);
-        if (worker && worker.fileScope.writableRoots.includes(wt.worktreePath)) {
-          this.store.upsertPrincipal(
-            {
-              ...worker,
-              fileScope: {
-                ...worker.fileScope,
-                writableRoots: worker.fileScope.writableRoots.filter((r) => r !== wt.worktreePath),
-              },
-            },
-            worker.active,
-          );
-        }
-
-        // Remove autoTree sandbox metadata on cleanup, while STRICTLY preserving any durable task-level
-        // `mergeReacceptance:<taskId>` obligations so merged commits can never bypass reacceptance after cleanup.
-        if (this.store.getSetting<AutomaticTree>('autoTree:' + wt.taskId)?.id === wt.worktreeId) {
-          this.store.setSetting('autoTree:' + wt.taskId, undefined);
-        }
-        const updated = this.store.updateWorktreeRecord(wt.worktreeId, { status: 'removed' });
+        const updated = this.forgetWorktree(wt);
         this.store.appendEvent('worktree.removed', {
           ...fields(updated, 'worktreeId', 'projectId', 'taskId'),
         });
@@ -1352,4 +1358,179 @@ export class WorktreeManager {
     });
     return { replayed, worktree: result };
   }
+
+  /**
+   * Takes away the copy of a task that has ended, such as a failed `--worktree` task, which otherwise keeps its
+   * project from being archived and its member from leaving. Nothing that Git can keep is lost: uncommitted changes
+   * are committed in the copy first, and every commit the project lacks stays on a branch that the result names.
+   * What Git cannot keep stops the discard instead: nested repositories, submodules, and ignored files other than
+   * rebuildable ones such as `node_modules`, unless `deleteIgnored` says that they may go.
+   */
+  discardWorktree(caller: AgentPrincipal, commandId: string, input: { readonly worktreeId: string; readonly deleteIgnored?: boolean }) {
+    const existing = required(this.store.getWorktreeRecord(input.worktreeId), 'Worktree', input.worktreeId);
+    const verified = this.assertCanManageProjectWorktrees(caller, existing.projectId);
+    const record = (outcome: { keptBranches: string[]; savedChanges: boolean; deletedIgnored: number; workBranch: string | null }) =>
+      this.store.executeIdempotentCommand({
+        actorKey: formatAgentActorKey(verified.agentId), commandId, commandType: 'worktree.discard',
+        payload: { worktreeId: input.worktreeId, deleteIgnored: input.deleteIgnored === true },
+        handler: () => {
+          const wt = required(this.store.getWorktreeRecord(input.worktreeId), 'Worktree', input.worktreeId);
+          const updated = wt.status === 'removed' ? wt : this.forgetWorktree(wt);
+          if (wt.status !== 'removed') {
+            this.store.setSetting('discardedCopy:' + wt.taskId, wt.worktreeId);
+            this.store.appendEvent('worktree.discarded', { ...fields(updated, 'worktreeId', 'projectId', 'taskId'), ...outcome });
+          }
+          return { worktree: updated, keptBranch: outcome.keptBranches[0] ?? null, ...outcome };
+        },
+      });
+    const wt = existing;
+    if (wt.status === 'removed') {
+      const { replayed, result } = record({ keptBranches: [], savedChanges: false, deletedIgnored: 0, workBranch: null });
+      return { replayed, ...result };
+    }
+    const task = this.store.getTask(wt.taskId);
+    if (task && !['failed', 'succeeded', 'cancelled', 'timed_out'].includes(task.status))
+      conflict('WORKTREE_TASK_ACTIVE', `任务 ${task.taskId} 还没有结束（${task.status}），不能丢弃它的副本。需要时先取消任务`);
+    const unsettled = this.findUnsettledOperation({ worktreeId: wt.worktreeId });
+    if (unsettled) conflict('WORKTREE_OPERATION_UNKNOWN', `副本 ${wt.worktreeId} 的操作 ${unsettled.intentId} 结果未知，请先核对`);
+    const lock = this.lockManager.inspect(wt.worktreePath);
+    if (lock) conflict('WORKTREE_IN_USE', `副本 ${wt.worktreeId} 正被任务 ${lock.taskId} 使用`);
+
+    // What Git knows of every checkout of this repository, the copy included, even when its directory is gone.
+    const listed = worktreeList(wt.repoRoot);
+    const same = (path: string) => plannedPath(path) === plannedPath(wt.worktreePath);
+    const entry = listed.find(w => same(w.path));
+    if (entry?.locked) conflict('WORKTREE_LOCKED', `副本 ${wt.worktreeId} 已被 git worktree lock 锁定。确认后运行 git worktree unlock ${wt.worktreePath}，再丢弃`);
+    // The first `-saved` name that no branch has yet.
+    const freeSaved = () => {
+      let name = wt.branchName + '-saved';
+      for (let n = 2; probeGit(wt.repoRoot, ['rev-parse', '--verify', '--quiet', 'refs/heads/' + name]) !== null; n++) name = wt.branchName + '-saved-' + n;
+      return name;
+    };
+    const present = existsSync(wt.worktreePath);
+    let savedChanges = false, deletedIgnored = 0;
+    let tip: string | null = null;
+    if (present) {
+      const busy = hasGitInProgressOperation(wt.worktreePath);
+      if (busy) conflict('WORKTREE_GIT_BUSY', `副本 ${wt.worktreeId} 里有进行中的 Git 操作（${busy}），请先在 ${wt.worktreePath} 处理`);
+      const nested = nestedRepositories(wt.worktreePath);
+      if (nested.length) conflict('WORKTREE_NESTED_REPOSITORY', `副本 ${wt.worktreeId} 里有嵌套仓库或子模块：${nested.slice(0, 8).join('、')}。` +
+        '丢弃会删除其中的提交和改动。请先把它们移到别处或推送到远端，再丢弃');
+      const inCopy = (...args: string[]) => runGit(wt.worktreePath, ['--literal-pathspecs', ...args]);
+      const ignored = inCopy('status', '--porcelain', '-z', '--ignored=matching', '--untracked-files=all').split('\0')
+        .filter(line => line.startsWith('!! ')).map(line => line.slice(3).replace(/\/$/, ''));
+      const keepable = ignored.filter(path => !path.split('/').some(part => rebuildable.has(part)));
+      if (keepable.length && !input.deleteIgnored)
+        conflict('WORKTREE_IGNORED_FILES', `副本 ${wt.worktreeId} 里有被 Git 忽略的文件：${keepable.slice(0, 8).join('、')}` +
+          (keepable.length > 8 ? ' 等 ' + keepable.length + ' 项' : '') + '。丢弃会删除它们。先把需要的移走，确认其余不要后加 --delete-ignored 再丢弃');
+      deletedIgnored = ignored.length;
+      if (inCopy('status', '--porcelain', '--untracked-files=all')) {
+        // Never onto a branch that someone else may use, such as one the member switched to. A branch of its own takes it.
+        if (entry?.branch && entry.branch !== 'refs/heads/' + wt.branchName) inCopy('switch', '-q', '-c', freeSaved());
+        inCopy('add', '-A', '--', '.');
+        inCopy('-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', 'commit', '--no-verify', '--quiet',
+          '-m', `agora: 丢弃副本 ${wt.worktreeId} 时保存的未提交改动`);
+        savedChanges = true;
+      }
+      tip = inCopy('rev-parse', 'HEAD');
+    } else {
+      tip = entry?.head ?? null;
+    }
+    const ref = 'refs/heads/' + wt.branchName;
+    const branchTip = probeGit(wt.repoRoot, ['rev-parse', '--verify', '--quiet', ref + '^{commit}']);
+    const elsewhere = listed.some(w => w.branch === ref && !same(w.path));
+    // The copy's own branches: its branch, and those that an earlier discard saved for it.
+    const own = (name: string) => name === wt.branchName || name === wt.branchName + '-saved' || name.startsWith(wt.branchName + '-saved-');
+    // Full names: a tag of the same name makes Git shorten a branch to `heads/…`. A few names are enough to decide.
+    const holders = (commit: string) =>
+      runGit(wt.repoRoot, ['for-each-ref', '--contains', commit, '--count=64', '--format=%(refname)', 'refs/heads/']).split('\n')
+        .filter(Boolean).map(name => name.slice('refs/heads/'.length));
+    // Safe means on a branch of the project's own. A detached checkout keeps nothing once it moves on.
+    const unmerged = (commit: string | null) => !!commit && !holders(commit).some(name => !own(name));
+    // Everything the project lacks stays on a branch, made before the copy goes. A name in use is never taken over.
+    const kept = new Set<string>();
+    if (branchTip && (unmerged(branchTip) || elsewhere)) kept.add(wt.branchName);
+    if (unmerged(tip) && tip !== branchTip && !holders(tip!).some(name => own(name) && (name !== wt.branchName || kept.has(name))))
+      runGit(wt.repoRoot, ['branch', freeSaved(), tip!]);
+    // Saved branches that still hold work, including one saved by an earlier attempt that stopped halfway.
+    for (const ref of runGit(wt.repoRoot, ['for-each-ref', '--format=%(refname)', 'refs/heads/' + wt.branchName + '-saved*']).split('\n')) {
+      const name = ref.slice('refs/heads/'.length);
+      if (ref && own(name) && unmerged(probeGit(wt.repoRoot, ['rev-parse', '--verify', '--quiet', ref]))) kept.add(name);
+    }
+    // A branch that the member switched to in the copy holds its work. It stays as it is, and the result names it.
+    const workBranch = entry?.branch?.startsWith('refs/heads/') && !own(entry.branch.slice('refs/heads/'.length))
+      ? entry.branch.slice('refs/heads/'.length) : null;
+    if (present) runGit(wt.repoRoot, ['worktree', 'remove', '--force', wt.worktreePath]);
+    else if (entry) runGit(wt.repoRoot, ['worktree', 'prune']);
+    if (branchTip && !kept.has(wt.branchName)) {
+      try { runGit(wt.repoRoot, ['branch', '-D', wt.branchName]); } catch { kept.add(wt.branchName); }
+    }
+    const { replayed, result } = record({ keptBranches: [...kept], savedChanges, deletedIgnored, workBranch });
+    return { replayed, ...result };
+  }
+
+  /** Takes a removed copy out of its task and its member's write scope. */
+  private forgetWorktree(wt: WorktreeRecord): WorktreeRecord {
+    // Unbind removed directory from task.targetDir and worker principal's writableRoots (W3)!
+    const task = this.store.getTask(wt.taskId);
+    if (task && task.targetDir === wt.worktreePath) {
+      const project = this.store.getProject(wt.projectId);
+      this.store.updateTaskTargetDir(task.taskId, project?.rootDir ?? null);
+    }
+    const worker = this.store.getPrincipal(wt.agentId);
+    if (worker && worker.fileScope.writableRoots.includes(wt.worktreePath)) {
+      this.store.upsertPrincipal(
+        {
+          ...worker,
+          fileScope: {
+            ...worker.fileScope,
+            writableRoots: worker.fileScope.writableRoots.filter((r) => r !== wt.worktreePath),
+          },
+        },
+        worker.active,
+      );
+    }
+
+    // Remove autoTree sandbox metadata on cleanup, while STRICTLY preserving any durable task-level
+    // `mergeReacceptance:<taskId>` obligations so merged commits can never bypass reacceptance after cleanup.
+    if (this.store.getSetting<AutomaticTree>('autoTree:' + wt.taskId)?.id === wt.worktreeId) {
+      this.store.setSetting('autoTree:' + wt.taskId, undefined);
+    }
+    return this.store.updateWorktreeRecord(wt.worktreeId, { status: 'removed' });
+  }
+}
+
+/** A task whose copy was discarded never runs again: without its copy it would write to the project itself. */
+export function refuseDiscardedCopy(store: WorkspaceStateStore, taskId: string) {
+  const id = store.getSetting<string>('discardedCopy:' + taskId);
+  if (id) conflict('WORKTREE_DISCARDED', `任务 ${taskId} 的副本 ${id} 已丢弃，不能再重试或接续。需要时重新提交这项工作`);
+}
+
+// Directories that tools rebuild: they may go with a discarded copy without a word.
+const rebuildable = new Set(['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox',
+  '.turbo', '.next', '.parcel-cache', '.gradle']);
+
+/** Every checkout Git has registered for a repository, with its HEAD and branch, including those whose directory is gone. */
+function worktreeList(root: string) {
+  const entries: { path: string; head?: string; branch?: string; locked: boolean }[] = [];
+  for (const block of runGit(root, ['worktree', 'list', '--porcelain']).split(/\n\n+/)) {
+    const lines = block.split('\n'), path = lines.find(l => l.startsWith('worktree '))?.slice(9);
+    if (!path) continue;
+    entries.push({ path, head: lines.find(l => l.startsWith('HEAD '))?.slice(5),
+      branch: lines.find(l => l.startsWith('branch '))?.slice(7), locked: lines.some(l => l === 'locked' || l.startsWith('locked ')) });
+  }
+  return entries;
+}
+
+/** Repositories inside a checkout, submodules included: their history is not in the checkout's own repository. */
+function nestedRepositories(top: string): string[] {
+  const found: string[] = [], pending = [top];
+  while (pending.length && found.length < 20) {
+    const dir = pending.pop()!;
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    if (dir !== top && entries.some(e => e.name === '.git')) { found.push(relative(top, dir)); continue; }
+    for (const e of entries) if (e.isDirectory() && e.name !== '.git' && !rebuildable.has(e.name)) pending.push(join(dir, e.name));
+  }
+  return found.sort();
 }

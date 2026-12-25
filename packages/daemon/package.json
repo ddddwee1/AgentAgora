@@ -1,6 +1,6 @@
 {
   "name": "@agora/daemon",
-  "version": "0.22.6",
+  "version": "0.22.7",
   "private": true,
   "files": ["dist", "!dist/.tsbuildinfo"],
   "type": "module",

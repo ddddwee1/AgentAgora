@@ -58,8 +58,11 @@ test('of many starts at the same moment exactly one gets the lock, also over a l
     console.log(won ? 'won' : 'lost');
     for (let i = 0; won && !own && i < 500 && !existsSync(path + '.done'); i++) await new Promise((r) => setTimeout(r, 20));
   `);
+  // Every start must be over before the directory goes. One that never sees its signal waits ten seconds.
+  const exits = [];
+  const started = (child) => (exits.push(new Promise((resolve) => child.once('exit', resolve))), child);
   const claim = (path) => new Promise((resolve) => {
-    const child = spawn(process.execPath, [claimer, path], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const child = started(spawn(process.execPath, [claimer, path], { stdio: ['ignore', 'pipe', 'inherit'] }));
     let out = '';
     child.stdout.on('data', (chunk) => {
       out += chunk;
@@ -82,8 +85,9 @@ test('of many starts at the same moment exactly one gets the lock, also over a l
   assert.equal(existsSync(join(dir, 'own.pid.done')), false);
   // While a process of an older version runs, the lock is its own.
   const older = join(dir, 'older.pid');
-  const holder = spawn(process.execPath, [claimer, older, 'older'], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const holder = started(spawn(process.execPath, [claimer, older, 'older'], { stdio: ['ignore', 'pipe', 'inherit'] }));
   await new Promise((resolve) => holder.stdout.once('data', resolve));
   assert.equal(await claim(older), 'lost');
   writeFileSync(older + '.done', '');
+  await Promise.all(exits);
 });

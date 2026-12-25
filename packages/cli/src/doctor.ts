@@ -59,6 +59,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       { bin: 'codex', kind: 'codex-app-server', label: 'Codex app-server' },
       { bin: 'agy', kind: 'agy-acp', label: 'AGY ACP' },
     ] as const;
+    let found = 0;
     for (const { bin, kind, label } of engines) {
       const name = 'engine.' + kind;
       const detected = probeBinaryVersion(bin);
@@ -66,6 +67,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
         check(name, 'warn', `${label} CLI ("${bin}") not found on PATH`, { detected: null });
         continue;
       }
+      found++;
       const supported = supportsNativeSandbox(platform);
       const detail = !supported ? `当前平台 ${platform} 尚不支持原生隔离`
         : '已安装。每次新建和恢复会话时检查协议能力和沙箱配置。';
@@ -73,6 +75,8 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
         detected, supported, isolationCheck: 'session', verifiedReadIsolation: supported ? 'advisory' : 'unknown',
       });
     }
+    // One engine is enough, none is not: no member could work.
+    if (!found) check('engine.none', 'error', '没有找到可用的引擎。安装并登录 codex 或 agy 后，再运行 agora doctor');
   }
 
   // Check derived files and pending publications independently of the daemon.

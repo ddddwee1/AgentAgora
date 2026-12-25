@@ -9,6 +9,7 @@ import {
   ProjectConfigSchema, TeamPatchSchema, AgentTemplateConfigSchema, parseAgoraConfig, formatAgentActorKey,
 } from '@agora/protocol';
 import { PolicyForbiddenError } from '../errors.js';
+import { discardHint } from './topology-manager.js';
 import { repositories, validateFocus } from './repositories.js';
 import {
   MAX_YAML_ALIAS_COUNT,
@@ -352,10 +353,10 @@ export class TeamConfiguration {
       for (const key of removed) {
         const agentId = id + '/' + key;
         if (!workers[key] || seen.has(key)) throw new Error('请核对移除成员 ' + agentId);
+        const copies = store.listWorktreeRecords().filter(w => w.agentId === agentId && ['active','conflict'].includes(w.status));
         if (org.isAgentBusy(agentId) || store.listTasks().some(t => t.assignee === agentId &&
-            !['cancelled','failed','succeeded','timed_out'].includes(t.status)) ||
-            store.listWorktreeRecords().some(w => w.agentId === agentId && ['active','conflict'].includes(w.status)))
-          throw new Error('成员仍有未结任务 ' + agentId);
+            !['cancelled','failed','succeeded','timed_out'].includes(t.status)) || copies.length)
+          throw new Error('成员仍有未结任务 ' + agentId + discardHint(copies));
         delete workers[key];
         removals.add(agentId);
       }

@@ -70,7 +70,7 @@ interface Hooks {
     readonly waveId?: string;
   }): InboxDeliveryRecord[];
   handleToolApproval(host: string, attempt: string, binding: AgentRuntimeBinding,
-    event: Extract<AgoraEvent, { type: 'approval.requested' }>): Promise<void>;
+    event: Extract<AgoraEvent, { type: 'approval.requested' }>, files?: string[]): Promise<void>;
 }
 
 function taskTurnScopes(principal: AgentPrincipal, task: StoredTask): string[] {
@@ -329,6 +329,9 @@ export class TurnDispatcher {
       const committed = store.transaction(() => {
         const freshTask = store.getTask(taskId)!;
         const freshWave = store.getWave(freshTask.waveId)!;
+        // Given to another member while this dispatch waited for a slot: the next round starts it there.
+        if (freshTask.assignee !== principal.agentId)
+          conflict('TASK_REASSIGNED', `Task "${taskId}" was reassigned to "${freshTask.assignee}" before claim`);
         const freshPrincipal = store.getPrincipal(freshTask.assignee);
         if (!freshPrincipal || !freshPrincipal.active) {
           deny(`Assignee "${freshTask.assignee}" is no longer active`);
@@ -697,7 +700,7 @@ export class TurnDispatcher {
       const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment: reported } = await consumeTurn(this.host, stream, {
         principal, bound, turnId, attemptId, waveId: wave.waveId,
         startedAt: attempt.startedAt, task: { taskId, pool }, cancelRequested,
-      }, this.hooks.subscribers, this.hooks.userInputPolicy, ev => this.hooks.handleToolApproval(hostSessionId, attemptId, binding, ev));
+      }, this.hooks.subscribers, this.hooks.userInputPolicy, (ev, files) => this.hooks.handleToolApproval(hostSessionId, attemptId, binding, ev, files));
 
       activeExec.settling = true;
       const background=activeExec.backgroundCheck;
@@ -754,7 +757,9 @@ export class TurnDispatcher {
               store.getTask(taskId)?.revision !== attempt.taskRevision)
             conflict('STALE_DELIVERY', 'Task or directory lease changed during delivery');
         }
-        if (issue) this.host.models.block(principal.agentId, wave.waveId, issue, binding);
+        // An owner that fails with its required branch never retries this turn, so it holds no model choice open.
+        if (issue && store.getSetting<{attemptId: string}>('branchFailed:' + taskId)?.attemptId !== attemptId)
+          this.host.models.block(principal.agentId, wave.waveId, issue, binding);
         persist();
         if (outcomeUnknown) {
           executionIntent = this.host.reconciliationManager.markNeedsReconciliation(executionIntent.intentId, 'unknown');
@@ -777,17 +782,22 @@ export class TurnDispatcher {
             if (curTask && curTask.status !== 'succeeded' && curTask.status !== 'needs_reconciliation') {
               store.updateTask(taskId, { status: 'cancelled' });
             }
+            // A stop by the user stays a stop, also when a required branch failed during the turn.
+            if (store.getSetting<{attemptId: string}>('branchFailed:' + taskId)?.attemptId === attemptId) store.setSetting('branchFailed:' + taskId, undefined);
           } else {
             this.host.waitGroupEngine.markOriginTurnEnded(turnId, finalEv.type === 'turn.completed' ? taskId : undefined,
               confirmed && !question && !next ? activeExec?.readReports : undefined);
+            // A required branch failed during this turn. The owner kept its tools until now; it neither asks, nor waits,
+            // nor continues: the task fails, and its answer is kept without counting as a delivery.
+            const branchFailed = store.getSetting<{attemptId: string}>('branchFailed:' + taskId)?.attemptId === attemptId;
             // Commit a deliberate yield with the turn. No progress reply can also become a delivery.
             const stepKey = 'nextStep:' + taskId;
-            if (next?.action === 'continue') {
+            if (!branchFailed && next?.action === 'continue') {
               store.setSetting(stepKey, next.text);
               if (next.resource) store.setSetting('resource:'+taskId,next.resource);
             }
             const reminder = '上轮未明确确认交付。核对任务和执行结果，继续未完部分，不重复已做操作。完成后说明结果并附本任务的确认行。';
-            if (next?.action === 'blocked' && !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking)) {
+            if (!branchFailed && next?.action === 'blocked' && !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking)) {
               const current = store.getTask(taskId)!;
               const helper = current.helper;
               const owner = helper && store.getTask(helper.parent);
@@ -839,12 +849,13 @@ export class TurnDispatcher {
               store.listResumeIntents('queued').some(r => r.taskId === taskId && r.taskRevision === attempt.taskRevision);
             // A partial result or a question can run the owner before a join is
             // closed. Never turn its progress into a delivery.
-            if (finalEv.type === 'turn.completed' && !hasRemainingQueuedResume && !next &&
+            if (!branchFailed && finalEv.type === 'turn.completed' && !hasRemainingQueuedResume && !next &&
                 store.getTask(taskId)?.status === 'running' &&
                 store.listWaitGroups({taskId,status:'collecting'}).some(g=>g.taskRevision===attempt.taskRevision))
               store.updateTask(taskId,{status:'waiting_dependency'});
             const task = store.getTask(taskId);
-            const status = finalEv.type === 'turn.failed' ? (issue || finalEv.retriable ? 'ready' : 'failed')
+            const status = branchFailed && finalEv.type !== 'turn.cancelled' ? 'failed'
+              : finalEv.type === 'turn.failed' ? (issue || finalEv.retriable ? 'ready' : 'failed')
               : finalEv.type === 'turn.cancelled' ? 'cancelled'
               : hasRemainingQueuedResume || next?.action === 'continue' ? 'ready'
               : activeExec?.checks && [...activeExec.checks.values()].some(c => !c.ok) &&
@@ -873,7 +884,24 @@ export class TurnDispatcher {
             if (task?.status==='running' && task.revision===attempt.taskRevision && status==='failed' &&
                 finalEv.type==='turn.failed' && finalEv.code==='CODEX_CYBER_POLICY')
               returnStoppedHelper(store,task);
-            if (delivery === 'delivered') this.host.waitGroupEngine.onTargetTaskSucceeded(taskId);
+            if (branchFailed) {
+              store.setSetting('branchFailed:' + taskId, undefined);
+              const current = store.getTask(taskId)!;
+              const live = current.status === 'running' || (current.status === 'paused' && current.prePauseStatus === 'running');
+              // A stop by the user was handled above. Every other end of the turn fails it like a finished turn: an
+              // interrupt by the engine, a suspension for the engine's own question, a failure.
+              if (!['cancelled', 'failed', 'succeeded', 'timed_out', 'needs_reconciliation'].includes(current.status)) {
+                const kept = live && finalEv.type === 'turn.completed' && answer && !question
+                  ? collectDelivery(store, current, activeExec!, answer, observation, this.host.parallel, true) : undefined;
+                if (finalEv.type !== 'turn.failed') store.setSetting('turnError:' + taskId, '必需的协作任务失败，本任务未完成' +
+                  (kept && store.getSetting('keptAnswer:' + taskId) ? '。负责人本轮的回答已保存，未计为交付' : ''));
+                // Asked, parked or put back in the queue during this turn: it fails all the same, and no question waits for it.
+                for (const ui of store.listUserInputs({ taskId, status: 'pending' })) store.expireOrCancelUserInput(ui.inputId, 'cancelled');
+                store.setSetting('failedWithBranch:' + taskId, attemptId);
+                store.updateTask(taskId, current.status === 'paused' ? { prePauseStatus: 'failed' } : { status: 'failed' });
+              }
+            }
+            else if (delivery === 'delivered') this.host.waitGroupEngine.onTargetTaskSucceeded(taskId);
             else if (!clarify && delivery !== 'integrating' && task?.status === 'running') store.updateTask(taskId, { status: delivery === 'failed' ? 'failed' : status });
             else if (task?.status === 'paused' && task.prePauseStatus === 'running') {
               store.updateTask(taskId, { prePauseStatus: status });
@@ -947,7 +975,9 @@ export class TurnDispatcher {
           // A cancellation that arrived while the engine was starting settles here. No later turn will see it.
           const stoppedByUser = cancelRequested();
           const issue = stoppedByUser ? undefined : modelFailure(error);
-          if (issue) this.host.models.block(principal.agentId, wave.waveId, issue, binding);
+          // An owner that fails with its required branch never starts this turn again.
+          if (issue && store.getSetting<{attemptId: string}>('branchFailed:' + taskId)?.attemptId !== attemptId)
+            this.host.models.block(principal.agentId, wave.waveId, issue, binding);
           // Core errors are scheduling conflicts and settle on their own. Anything else kept the engine from starting.
           const startFailed = !stoppedByUser && !issue && !(error instanceof AgoraCoreError) &&
             !activeExec?.abortController.signal.aborted;
@@ -1226,7 +1256,7 @@ export class TurnDispatcher {
         principal, bound, turnId, attemptId: coordAttemptId, waveId: input.waveId, startedAt,
         cancelRequested: () => !!input.waveId &&
           (cancellingWaves.has(input.waveId) || !!store.getWave(input.waveId)?.cancelledByUser),
-      }, this.hooks.subscribers, this.hooks.userInputPolicy, ev => this.hooks.handleToolApproval(hostSessionId, coordAttemptId, binding, ev));
+      }, this.hooks.subscribers, this.hooks.userInputPolicy, (ev, files) => this.hooks.handleToolApproval(hostSessionId, coordAttemptId, binding, ev, files));
 
       store.transaction(() => {
         persist();

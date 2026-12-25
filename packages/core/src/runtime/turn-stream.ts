@@ -75,7 +75,7 @@ export function turnRecord(bound: BoundSessionRecord, turnId: string, workspaceI
 // that commits the terminal record together with its task or coordination side effects.
 export async function consumeTurn(services: TurnServices, stream: AsyncIterable<AgoraEvent>, turn: Turn,
   subscribers: Set<OrchestratorSubscriber>, policy: UserInputPolicy,
-  approve: (event: Extract<AgoraEvent, { type: 'approval.requested' }>) => Promise<void>) {
+  approve: (event: Extract<AgoraEvent, { type: 'approval.requested' }>, files: string[]) => Promise<void>) {
   const { store, scheduler, approvalHub, clock } = services;
   const { task, turnId, principal, attemptId, bound, startedAt } = turn;
   const { agentId, role } = principal;
@@ -105,6 +105,8 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     return text;
   }
   const tools = new Map<string,string>();
+  // Files of each change, by its tool call. Codex names them when the change starts, not when it asks.
+  const changed = new Map<string,string[]>();
   // A background call may span many shorter calls and messages in the same turn.
   function withPendingTools(label: string, completed?: string) {
     if (!tools.size) return label;
@@ -126,6 +128,8 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     }
     if (ev.type==='tool.started' || ev.type==='tool.progress' || ev.type==='thinking.delta') {
       if (ev.type==='tool.started') tools.set(ev.toolCallId,operation(ev.toolName,ev.input));
+      if (ev.type==='tool.started' && ev.toolName==='file_change' && Array.isArray(ev.input) && changed.size<256)
+        changed.set(ev.toolCallId,ev.input.map(c=>(c as {path?:unknown})?.path).filter((p):p is string=>typeof p==='string'));
       const phase=ev.type==='thinking.delta'?withPendingTools('思考中'):tools.get(ev.toolCallId) ?? '工具执行';
       const prior=task && store.activity.get(task.taskId);
       if (prior && prior.phase===phase && ev.timestamp-prior.at<1000) continue;
@@ -158,7 +162,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       store.upsertTurnRecord({ ...record, nativeTurnOrRpcId: ev.nativeTurnOrRpcId ?? null, terminalStatus: 'running', endedAt: null });
       store.appendEvent('turn.started', { ...execution, role, scheduler: scheduler.getStatusSnapshot(store) });
     } else if (ev.type === 'approval.requested') {
-      await approve(ev);
+      await approve(ev, approvalFiles(ev, changed));
     } else if (ev.type === 'approval.resolved') {
       approvalHub.recordNativeApprovalResolution(ev.ref, ev.deliveryState);
       const pending = store.listApprovals({ decisionState: 'pending' }).some(a => a.hostSessionId === hostSessionId);
@@ -236,4 +240,13 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       finalText: 'finalText' in finalEv ? finalEv.finalText ?? '' : '', outcomeUnknown });
   }
   return { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment };
+}
+
+/** The files that an approval would change, as far as the engine names them. */
+function approvalFiles(ev: Extract<AgoraEvent, { type: 'approval.requested' }>, changed: Map<string, string[]>): string[] {
+  const raw = ev.rawParams as { itemId?: unknown; fileChanges?: unknown; toolCall?: { locations?: unknown } } | undefined;
+  const item = typeof raw?.itemId === 'string' ? changed.get(raw.itemId) ?? [] : [];
+  const locations = Array.isArray(raw?.toolCall?.locations) ? raw.toolCall.locations.map(l => (l as { path?: unknown })?.path) : [];
+  const legacy = raw?.fileChanges && typeof raw.fileChanges === 'object' ? Object.keys(raw.fileChanges) : [];
+  return [...new Set([...item, ...locations, ...legacy].filter((p): p is string => typeof p === 'string' && !!p))];
 }

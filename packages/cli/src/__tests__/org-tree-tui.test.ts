@@ -239,7 +239,8 @@ describe('Phase 3 Org-Tree Ink TUI & Bounded Backpressure', () => {
       expect(approvalLatencies.length).toBe(1);
       expect(approvalLatencies[0]!).toBeLessThanOrEqual(150);
 
-      // Press 'a' in the Ink TUI to allow_once!
+      // Press 'a' in the Ink TUI to allow_once, once the request has been on screen for a moment.
+      await new Promise((r) => setTimeout(r, 550));
       stdin.write('a');
       const turnRes = await turnP;
       expect(turnRes.terminalEvent.type).toBe('turn.completed');

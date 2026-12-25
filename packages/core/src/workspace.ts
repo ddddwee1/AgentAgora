@@ -301,7 +301,9 @@ export class UserWorkspace {
       .map(t=>t.taskId));
     const deliveries = tasks.map(t => {
       const {artifactId, deliveryState: verdict, ...delivery} = facts.get(t.taskId)!;
-      const a = artifactId ? store.getArtifact(artifactId) : undefined;
+      // The answer of an owner whose required branch failed: shown, not delivered.
+      const kept = t.status === 'failed' && !artifactId ? store.getSetting<{artifactId: string; revision: number}>('keptAnswer:' + t.taskId) : undefined;
+      const a = artifactId ? store.getArtifact(artifactId) : kept?.revision === t.revision ? store.getArtifact(kept.artifactId) : undefined;
       const { helper } = t;
       // Hide the first round only when Chief also delivered its synthesis.
       const parentTaskId = helper && (!helper.background || joined.has(t.taskId)) ? helper.parent : undefined;

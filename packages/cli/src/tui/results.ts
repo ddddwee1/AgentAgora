@@ -155,6 +155,13 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   }
   // A question asked in a conversation has no task to continue.
   if (args[0] === 'answer' && result.record?.answers) return '答复已保存 · 随下一条消息送达';
+  if (args[0] === 'worktree' && args[1] === 'discard' && result.worktree?.worktreeId) {
+    const kept: string[] = result.keptBranches ?? (result.keptBranch ? [result.keptBranch] : []);
+    return result.worktree.worktreeId + ' · 副本已丢弃' + (kept.length ? '。未合并的改动' +
+      (result.savedChanges ? '（含未提交的部分）' : '') + '保存在分支 ' + kept.join('、') + '，不需要时运行 git branch -D ' + kept.join(' ')
+      : '，没有未合并的改动') + (result.workBranch ? '。副本最后在分支 ' + result.workBranch + ' 上工作，该分支保持不变' : '') +
+      (result.deletedIgnored ? '。已删除 ' + result.deletedIgnored + ' 项被忽略的文件或目录' : '');
+  }
   if (args[0] === 'changes' && result.projectId) {
     return [result.projectId + ' · ' + (result.branch || '未绑定分支'), result.status || '工作区干净', result.diff]
       .filter(Boolean).join('\n');
