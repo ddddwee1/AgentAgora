@@ -88,7 +88,7 @@ i {
   color: white;
 }
 code {
-  font: 13px var(--mono);
+  font: 12px var(--mono);
   padding: 3px 6px;
   background: #173333;
   border-radius: 5px;
@@ -250,21 +250,21 @@ header, .markdown :is(td, th), #mobileOverview {
 }
 
 /* Typography Scale & Color Roles */
-form label, .field, #error, .sectionTitle, .bottom, .filter input, .tabs button,
-.callout p, .tile p, dialog p, .markdown table, .choices button,
+form label, .field, #error, .sectionTitle, .filter input,
+.callout p, .tile p, dialog p, .choices button,
 .actions button:not(.primary), .callout button {
   font-size: 13px;
 }
 #teamSize, .event, .muted, .privacy, #network, #context, #latest, #upgrade,
 #upgradeProgress :is(p, small, button), #afterTask, .shortcuts button,
-.tile .actions button, #summary .row, #pending, .bubble > strong {
+.bottom, .tabs button, .markdown table, .tile .actions button, #summary .row, #pending, .bubble > strong {
   font-size: 12px;
 }
 .stack small, .tag {
   font-size: 11px;
 }
 .literal, .markdown pre code {
-  font: 13px/1.65 var(--mono);
+  font: 12px/1.65 var(--mono);
 }
 .switcher select, .stack b {
   font-weight: 550;
@@ -401,7 +401,7 @@ form label, .field {
 
 /* Workspace Shell & Header */
 #workspace {
-  font-size: 13px;
+  font-size: 12px;
   grid-template-rows: var(--header-h, 48px) 1fr;
 }
 header {
@@ -554,7 +554,7 @@ main {
   border-bottom: 1px solid var(--faint);
   background: var(--toolbar-bg, transparent);
 }
-#identity { --av: 28px; --icon: 16px; --av-r: 9px; --title-fs: var(--id-fs,15px); flex: var(--id-flex,initial); gap: 10px; }
+#identity { --av: 28px; --icon: 16px; --av-r: 9px; --title-fs: var(--id-fs,14px); flex: var(--id-flex,initial); gap: 10px; }
 #identity .stack { display: flex; align-items: center; gap: 12px; }
 #identity .stack small { color: #a5acba; font-size: 12px; font-weight: 400; }
 .workspaceView { display: none; align-items: center; gap: 9px; color: #d6dbe5; }
@@ -562,7 +562,7 @@ main {
 .globalView #identity { display: none; }
 .globalView .workspaceView { display: flex; }
 .tabs { gap: 12px; padding: 0; border: 0; border-radius: 0; background: transparent; align-self: stretch; }
-.tabs button { gap: 7px; position: relative; min-height: 40px; height: 100%; padding: 0 9px; font-weight: 500; color: #9ca5b3; border-radius: 0; }
+.tabs button { gap: 7px; position: relative; min-height: 40px; height: 100%; padding: 0 10px; font-weight: 500; color: #9ca5b3; border-radius: 0; }
 .tabs button svg { width: 15px; height: 15px; opacity: .8; }
 .tabs button:hover { color: #fff; background: transparent; }
 .tabs button.active { color: #f4f5f8; box-shadow: none; background: none; font-weight: 600; }
@@ -619,8 +619,8 @@ main {
   word-break: break-word;
 }
 .message .bubble { flex: 1; min-width: 0; }
-.bubble > strong { font-size: 13px; color: #e6e9f0; font-weight: 650; margin: 1px 0 10px; }
-.message .markdown { font-size: 14px; line-height: 1.78; color: #d9dde4; font-weight: 400; letter-spacing: .008em; }
+.bubble > strong { color: #e6e9f0; font-weight: 650; margin: 1px 0 10px; }
+.message .markdown { line-height: 1.78; color: #d9dde4; font-weight: 400; letter-spacing: .008em; }
 .message .avatar .presence { display: none; }
 .message.mine {
   justify-content: flex-end;
@@ -660,7 +660,7 @@ main {
 }
 .composer { padding: 10px 12px 8px; background: #191d24; border: 1px solid #313742; border-radius: 17px; box-shadow: 0 8px 20px #05080a36; }
 .composer:focus-within { border-color: #5b687c; box-shadow: 0 0 0 2px #262f3a; }
-#draft { padding: 5px; line-height: 1.57; font-size: 14px; min-height: 34px; max-height: min(200px,28dvh); resize: none; }
+#draft { padding: 5px; line-height: 1.57; font-size: 13px; min-height: 34px; max-height: min(200px,28dvh); resize: none; }
 #draft::placeholder { color: #939dac; }
 .tools { --icon: 17px; gap: 3px; margin-top: 3px; }
 #context { color: #adb5c4; font-weight: 460; min-width: 0; overflow-wrap: anywhere; display: block; }
@@ -725,7 +725,7 @@ main {
 }
 
 /* Overview, Cards, Dialog & Toast */
-#summary button { font-weight: 500; font-size: 13px; text-align: left; }
+#summary button { font-weight: 500; text-align: left; }
 .goalCard { margin: 4px 0 16px; }
 #summary .goalTitle {
   flex: 1;
@@ -736,7 +736,7 @@ main {
   -webkit-box-orient: vertical;
   overflow: hidden;
   overflow-wrap: anywhere;
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--text);
   line-height: 1.55;
@@ -760,7 +760,7 @@ main {
 .needsYou svg { width: 15px; height: 15px; }
 #summary .needsYou .row span { font-size: 11px; color: #c5a783; }
 .needsYou strong { font-weight: 550; }
-#summary .needsYou .row+.row { margin-top: 8px; color: #f5ebdd; font-size: 13px; }
+#summary .needsYou .row+.row { margin-top: 8px; color: #f5ebdd; }
 #summary .needsYou b { font-weight: 540; }
 .needsYou .row+.row svg { color: #eeb567; }
 #summary .needsYou:hover { background: #322a1f; }
@@ -812,7 +812,7 @@ main {
 .tag.warn {
   background: #392e25;
 }
-.heading h3 { font-size: 15px; }
+.heading h3 { font-size: 14px; }
 .heading {
   margin: 10px 0 18px;
 }
@@ -859,6 +859,7 @@ dialog::backdrop {
 
 /* Markdown */
 .markdown {
+  font-size: 13px;
   line-height: 1.75;
 }
 .markdown :is(p, ul, ol, blockquote, h1, h2, h3, h4, h5, h6, hr, .codeBlock, .tableScroll) {
@@ -953,12 +954,12 @@ dialog::backdrop {
   word-break: normal;
   color: #d4d8df;
 }
-.markdown th { background: #1b1f26; font-size: 12.5px; color: #acb6c6; font-weight: 520; }
+.markdown th { background: #1b1f26; color: #acb6c6; font-weight: 520; }
 .markdown tbody tr:nth-child(even) { background: #16191e; }
 .markdown td:first-child { color: var(--text); font-weight: 520; min-width: 6.3em; }
 .group { text-transform: uppercase; overflow-wrap: anywhere; }
 .markdown :is(p, li, blockquote) { line-height: 1.78; max-width: 720px; }
-.message .markdown :is(h2,h3) { font-size: 15px; font-weight: 610; letter-spacing: .01em; }
+.message .markdown :is(h2,h3) { font-size: 14px; font-weight: 610; letter-spacing: .01em; }
 .markdown :is(strong, b) { color: #f0f3fa; }
 .markdown .right {
   text-align: right;
@@ -1026,7 +1027,7 @@ dialog::backdrop {
     --toolbar-gap: 4px;
     --toolbar-bg: var(--bg);
     --id-flex: 1;
-    --id-fs: 13px;
+    --id-fs: 12px;
     --gutter: auto;
     --content-pad: 9px 16px 18px;
     --dock-pad: 2px 11px max(9px, env(safe-area-inset-bottom));
@@ -1057,9 +1058,9 @@ dialog::backdrop {
   .markdown :is(th,td) { padding: 8px 10px; }
   .composer { padding: 7px 9px; border-radius: 16px; }
   #draft { font-size: 16px; line-height: 1.5; padding: 4px 5px; min-height: 32px; }
-  #draft::placeholder { font-size: 13px; }
+  #draft::placeholder { font-size: 12px; }
   .tools { margin-top: 2px; gap: 1px; }
-  .tools button { min-height: 38px; min-width: 38px; padding: 5px 6px; font-size: 13px; }
+  .tools button { min-height: 38px; min-width: 38px; padding: 5px 7px; }
   #context { flex: 0 1 auto; }
   #send { margin-left: 8px; min-height: 36px; min-width: 36px; height: 36px; }
   #content:not([data-view^=chat]) { padding-inline: 13px; }
@@ -1284,7 +1285,7 @@ dialog::backdrop {
 .personInfo { overflow-wrap: anywhere; }
 .personInfo .row { flex-wrap: wrap; gap: 4px 10px; }
 .personInfo .row span { font-size: 11px; color: var(--muted); }
-.personLine .modelName, .personInfo p { margin-top: 4px; font-size: 13px; }
+.personInfo p { margin-top: 4px; }
 .personLine .modelName { color: #bbc5d4; }
 .personLine .smallModel { --icon: 14px; font-size: 12px; margin-top: 4px; }
 .personLine .moreInfo { margin-top: 5px; color: var(--muted); }
@@ -1320,7 +1321,7 @@ dialog::backdrop {
   color: #f5c078;
   font-weight: 600;
   margin: 0 0 4px;
-  font-size: 14px;
+  font-size: 13px;
 }
 .replyDecision > :first-child::before {
   content: "?";
@@ -1418,18 +1419,18 @@ dialog::backdrop {
 .taskHeadline .tag:is(.running,.attention,.waiting) { color:var(--dot); background:color-mix(in srgb, var(--dot) 9%, transparent); }
 .taskLine { margin-top:6px; color:var(--muted); font-size:12px; }
 .taskLine strong { color:#b7c0d2; max-width:43%; flex-shrink:0; font-weight:500; }
-.taskSnippet { display:block; color:var(--muted); line-height:1.65; margin-top:5px; font-size:13px; }
+.taskSnippet { display:block; color:var(--muted); line-height:1.65; margin-top:5px; }
 .capacities, .usageGrid { display:grid; gap:10px; grid-template-columns:repeat(3,minmax(0,1fr)); }
 .capacity { display:grid; gap:6px; align-content:start; padding:14px; border:1px solid #2c303a; background:#15191f; border-radius:13px; }
 .capacity > span, .capacity small, .usageGrid small { color:var(--muted); font-size:12px; }
 .capacity .goalMeter { margin:2px 0; width:100%; min-width:0; }
-.loadValue b { font-size:24px; font-weight:600; }
-.loadValue small { font-size:13px; }
+.loadValue b { font-size:23px; font-weight:600; }
+.loadValue small { font-size:12px; }
 #content[data-view^="resources"] .heading:not(:first-child) { margin-top:28px; margin-bottom:12px; }
-#content[data-view^="resources"] p { margin-block:10px; font-size:13px; overflow-wrap:anywhere; }
+#content[data-view^="resources"] p { margin-block:10px; overflow-wrap:anywhere; }
 .emptyWork { padding:18px; text-align:center; color:var(--muted); border:1px dashed #364257; border-radius:12px; }
 .usageGrid { grid-template-columns:repeat(4,minmax(0,1fr)); margin-top:13px; border-top:1px solid var(--line); padding-top:12px; }
-.usageGrid code { font:inherit; font-size:13px; padding:0; color:var(--text); background:none; overflow-wrap:anywhere; }
+.usageGrid code { font:inherit; padding:0; color:var(--text); background:none; overflow-wrap:anywhere; }
 .modelLoad .listBtn { margin-top:10px; width:100%; }
 @media (max-width:760px) {
   .groupTitle, .taskRow { padding:11px 12px; gap:8px; }
