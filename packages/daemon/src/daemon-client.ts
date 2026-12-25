@@ -5,6 +5,7 @@ import type {
   ExecutionStopEvidence, InboxReconcileAction, PersistentWorkspaceEvent, PoolStatusSnapshot, ReconcileAction,
   TransientStreamDelta, WaveRunSummary, WorkspaceSnapshot, WorktreeReconcileAction,
 } from '@agora/protocol';
+import { giveProof, withdrawProof } from './operator-proof.js';
 
 export class DaemonClientError extends Error {
   constructor(readonly code: string, readonly statusCode: number, message: string) {
@@ -12,6 +13,8 @@ export class DaemonClientError extends Error {
     this.name = 'DaemonClientError';
   }
 }
+
+const disconnected = () => new DaemonClientError('DISCONNECTED', 503, 'Disconnected from AgentAgora daemon');
 
 export interface AttachStreamHandlers {
   readonly onPersistentEvent?: (event: PersistentWorkspaceEvent) => void;
@@ -25,37 +28,79 @@ type WorktreeCommand = Command & { callerAgentId?: string }
 export class AgoraDaemonClient {
   private socket: Socket | null = null;
   private rl: ReadlineInterface | null = null;
+  private connecting: Promise<void> | null = null;
+  private closes = 0;
   private nextId = 1;
-  private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private readonly pending = new Map<number, { socket: Socket; resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private streamHandlers: AttachStreamHandlers = {};
 
   constructor(private readonly socketPath: string) {}
 
-  async connect(): Promise<void> {
-    if (this.socket && !this.socket.destroyed) return;
-    await new Promise<void>((resolve, reject) => {
+  connect(): Promise<void> {
+    if (!this.connecting && this.socket && !this.socket.destroyed) return Promise.resolve();
+    return this.connecting ??= this.open().finally(() => { this.connecting = null; });
+  }
+
+  private async open(): Promise<void> {
+    const { closes } = this;
+    const sock = await new Promise<Socket>((resolve, reject) => {
       const sock = createConnection(this.socketPath);
       sock.once('error', reject);
       sock.once('connect', () => {
         sock.off('error', reject);
         // A controlled daemon replacement may reset an idle attach socket.
         sock.on('error', () => sock.destroy());
-        this.socket = sock;
-        this.rl = createInterface({ input: sock, crlfDelay: Infinity });
-        this.rl.on('error', () => sock.destroy());
-        this.rl.on('line', (line) => this.handleLine(line));
-        sock.on('close', () => {
-          for (const p of this.pending.values()) {
-            p.reject(new DaemonClientError('DISCONNECTED', 503, 'Disconnected from AgentAgora daemon'));
-          }
-          this.pending.clear();
-        });
-        resolve();
+        resolve(sock);
       });
     });
+    if (closes !== this.closes) {
+      sock.destroy();
+      throw disconnected();
+    }
+    this.socket = sock;
+    this.rl = createInterface({ input: sock, crlfDelay: Infinity });
+    this.rl.on('error', () => sock.destroy());
+    this.rl.on('line', (line) => this.handleLine(line));
+    sock.on('close', () => {
+      for (const [id, p] of this.pending) {
+        if (p.socket !== sock) continue;
+        this.pending.delete(id);
+        p.reject(disconnected());
+      }
+    });
+    try {
+      await this.prove();
+    } catch (error) {
+      this.close();
+      throw error;
+    }
+  }
+
+  /** The daemon obeys only a process that can write next to its socket. A command inside an engine sandbox cannot. */
+  private async prove(): Promise<void> {
+    let challenge: string;
+    try {
+      ({ challenge } = await this.call<{ challenge: string }>('daemon.hello', {}));
+    } catch (error) {
+      if (error instanceof DaemonClientError && error.code === 'DISCONNECTED') throw error;
+      return; // A daemon before 0.22.4 does not know the request and asks for no proof.
+    }
+    try {
+      giveProof(this.socketPath, challenge);
+    } catch (cause) {
+      throw new DaemonClientError('OPERATOR_REQUIRED', 403,
+        '当前进程不能写入 Agora 的数据目录，可能正在沙箱中运行，操作未执行。请在本机终端运行此命令。' +
+        (cause instanceof Error ? ' · ' + cause.message : ''));
+    }
+    try {
+      await this.call('daemon.prove', {});
+    } finally {
+      withdrawProof(this.socketPath, challenge);
+    }
   }
 
   close(): void {
+    this.closes++;
     this.rl?.close();
     this.rl = null;
     this.socket?.destroy();
@@ -63,16 +108,17 @@ export class AgoraDaemonClient {
   }
 
   async request<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-    if (!this.socket || this.socket.destroyed) {
-      await this.connect();
-    }
+    if (this.connecting || !this.socket || this.socket.destroyed) await this.connect();
+    return this.call<T>(method, params);
+  }
+
+  private call<T>(method: string, params: Record<string, unknown>): Promise<T> {
+    const { socket } = this;
+    if (!socket) return Promise.reject(disconnected());
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, {
-        resolve: (v) => resolve(v as T),
-        reject,
-      });
-      this.socket!.write(`${JSON.stringify({ id, method, params })}\n`);
+      this.pending.set(id, { socket, resolve: (v) => resolve(v as T), reject });
+      socket.write(`${JSON.stringify({ id, method, params })}\n`);
     });
   }
 
@@ -389,9 +435,11 @@ export class AgoraDaemonClient {
     }
 
     if (typeof frame.id === 'number') {
-      const pending = this.pending.get(frame.id);
+      // A daemon before 0.22.4 answers a request that it cannot read with ID 0.
+      const id = frame.id || [...this.pending.keys()].at(-1)!;
+      const pending = this.pending.get(id);
       if (!pending) return;
-      this.pending.delete(frame.id);
+      this.pending.delete(id);
       if (typeof frame.error === 'object' && frame.error !== null) {
         const err = frame.error as { code?: string; statusCode?: number; message?: string };
         pending.reject(

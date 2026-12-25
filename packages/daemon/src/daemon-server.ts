@@ -3,14 +3,18 @@ import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { createInterface } from 'node:readline';
-import type { ActorKey, ConcurrencyConfig } from '@agora/protocol';
+import type { ActorKey, ConcurrencyConfig, DaemonRpcRequest } from '@agora/protocol';
 import { DaemonRpcRequestSchema, formatUserActorKey } from '@agora/protocol';
 import {
   type AgoraOrchestrator, UserWorkspace, EntityNotFoundError,
   GlobalDirectoryLockCoordinator, TurnScheduler,
 } from '@agora/core';
 import { AgentTokenAuthority, createStdioMcpServerSpec, RoleScopedMcpRouter } from '@agora/mcp-server';
+import { hasProof, newChallenge, prepareProofs, withdrawProof } from './operator-proof.js';
 import { routeWorkspace } from './workspace-routes.js';
+
+/** A connection may operate the daemon only after it has proved that it runs outside an engine sandbox. */
+type Peer = { operator: boolean; challenge?: string };
 
 export interface AgoraDaemonServerOptions {
   readonly openWorkspace?: (id: string, root: string, configFile?: string) => AgoraOrchestrator;
@@ -163,6 +167,7 @@ export class AgoraDaemonServer {
     }
 
     mkdirSync(dirname(this.socketPath), { recursive: true });
+    prepareProofs(this.socketPath);
     if (existsSync(this.socketPath)) {
       unlinkSync(this.socketPath);
     }
@@ -200,11 +205,13 @@ export class AgoraDaemonServer {
   private handleConnection(socket: Socket): void {
     this.activeSockets.add(socket);
     const connection = new AbortController();
+    const peer: Peer = { operator: false };
     let activeAttachCleanup: (() => void) | null = null;
     const rl = createInterface({ input: socket, crlfDelay: Infinity });
 
     const cleanup = () => {
       connection.abort();
+      if (peer.challenge) withdrawProof(this.socketPath, peer.challenge);
       rl.close();
       if (activeAttachCleanup) {
         const fn = activeAttachCleanup;
@@ -285,7 +292,7 @@ export class AgoraDaemonServer {
     rl.on('line', (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
-      void this.handleLine(trimmed, sendFrame, setAttachCleanup, connection.signal);
+      void this.handleLine(trimmed, peer, sendFrame, setAttachCleanup, connection.signal);
     });
 
     socket.on('close', cleanup);
@@ -343,8 +350,17 @@ export class AgoraDaemonServer {
     return { ready: !this.busy(), workspaces: [...this.workspaces.keys()] };
   }
 
+  /** Members call with their own token. Everything else speaks for the user. */
+  private admitted(peer: Peer, { method, params }: DaemonRpcRequest): boolean {
+    if (peer.operator || method === 'daemon.ping' || method === 'mcp.tools_list' || method === 'mcp.tools_call') return true;
+    // The upgrade worker of 0.22.3 and older cannot give a proof. It knows the ID of the candidate that it started.
+    return !!this.staged && ((method === 'daemon.upgrade' && params.action === 'activate' && params.id === this.staged) ||
+      (method === 'daemon.stop' && params.upgradeId === this.staged));
+  }
+
   private async handleLine(
     line: string,
+    peer: Peer,
     sendFrame: (frame: Record<string, unknown>) => void,
     setAttachCleanup: (fn: () => void) => void,
     signal: AbortSignal,
@@ -353,10 +369,29 @@ export class AgoraDaemonServer {
     let reqId: string | number = 0;
     try {
       const raw = JSON.parse(line);
+      // A request that cannot be read still gets its own answer. Otherwise its sender waits forever.
+      if (typeof raw?.id === 'number' || typeof raw?.id === 'string') reqId = raw.id;
       const req = DaemonRpcRequestSchema.parse(raw);
-      reqId = req.id;
       const p = req.params;
 
+      if (req.method === 'daemon.hello') {
+        peer.challenge ??= newChallenge();
+        sendFrame({ id: reqId, result: { challenge: peer.challenge } });
+        return;
+      }
+      if (req.method === 'daemon.prove' && peer.challenge) {
+        peer.operator = hasProof(this.socketPath, peer.challenge);
+        withdrawProof(this.socketPath, peer.challenge);
+        peer.challenge = undefined;
+      }
+      if (!this.admitted(peer, req)) {
+        throw Object.assign(new Error('此连接未通过本机验证，操作未执行。请在本机终端使用当前版本的 agora。'),
+          { code: 'OPERATOR_REQUIRED', statusCode: 403 });
+      }
+      if (req.method === 'daemon.prove') {
+        sendFrame({ id: reqId, result: { ok: true } });
+        return;
+      }
       if (this.stopping) throw new Error('Daemon is stopping');
       if (req.method === 'daemon.upgrade') {
         sendFrame({ id: reqId, result: this.upgrade(p.action, p.id) });

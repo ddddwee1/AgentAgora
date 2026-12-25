@@ -24,7 +24,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ScriptedMockAdapter } from '../../adapters/dist/testing/index.js';
 import { AgoraOrchestrator, SystemClock } from '../../core/dist/index.js';
-import { AgoraDaemonServer } from '../../daemon/dist/index.js';
+import { AgoraDaemonServer, giveProof } from '../../daemon/dist/index.js';
 import { parseAgoraConfig } from '../../protocol/dist/index.js';
 import { startOrgTreeTui } from '../dist/tui/index.js';
 
@@ -455,6 +455,14 @@ async function runScenario(label, streams, durationSec) {
       }
     };
 
+    const call = (id, method) => new Promise((resolve) => {
+      pendingRpc.set(id, resolve);
+      slowSocket.write(`${JSON.stringify({ id, method, params: {} })}\n`);
+    });
+    slowSocket.on('data', processSlowChunk);
+    giveProof(socketPath, (await call(-1, 'daemon.hello')).challenge);
+    await call(-2, 'daemon.prove');
+    slowSocket.off('data', processSlowChunk);
     slowSocket.write(
       `${JSON.stringify({
         id: 1,
