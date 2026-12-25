@@ -1,4 +1,4 @@
-import { modelLoad, sections, sectionOf, taskGroups } from './work.js';
+import { goalWork, modelLoad, rosterGroups, sections, sectionOf, taskGroups, taskTone } from './work.js';
 import { stateReceiver } from './sync.js';
 import { bindEditor, chatDestination } from './composer.js';
 import { lexer } from './marked.js';
@@ -104,7 +104,6 @@ const HINTS = {
   inspect: '描述需要分析或审核的内容，不修改文件…', message: '给选中的成员补充指令…',
   setup: '描述团队分工，留空让 Chief 分析目录…', command: '输入工作区命令，例如 /model list',
 };
-const statusTone = (s) => (s === 'failed' ? 'danger' : s === 'succeeded' || s === 'running' ? 'good' : 'warn');
 const name = (id) => (id === 'chief' ? 'Chief' : id);
 const modelFor = (id) => state.models?.find((m) => m.agentId === id);
 const nodeFor = (id) => state.orgNodes.find((m) => m.agentId === id);
@@ -114,7 +113,7 @@ const nearBottom = (area) => area.scrollHeight - area.scrollTop - area.clientHei
 const modelName = (m) =>
   m.model
     .replace(/^gemini-4-(neon|carbon|hydrogen)-(low|medium|high|xhigh|max)$/, (_, f) => 'Gemini 4 ' + f[0].toUpperCase() + f.slice(1))
-    .replace(/^gpt-6\.2-sol$/, 'GPT-6.2 Sol');
+    .replace(/^gpt-(\d+(?:\.\d+)?)-([a-z]+)$/, (_, v, f) => 'GPT-' + v + ' ' + f[0].toUpperCase() + f.slice(1));
 const modelLabel = (m) => (m?.model ? [modelName(m), m.effort, m.pending && '下轮生效'].filter(Boolean).join(' · ') : '尚未载入');
 
 // ── Sign-In Orb Animation ────────────────────────────────────────────────────
@@ -214,7 +213,7 @@ const dirty = (slot, value) => {
   cache.set(slot, key);
   return true;
 };
-const RESET_IDS = ['content', 'roster', 'summary', 'recent', 'identity', 'mobileMember', 'context', 'request', 'pending', 'modalBody'];
+const RESET_IDS = ['content', 'roster', 'summary', 'liveWork', 'identity', 'mobileMember', 'context', 'request', 'pending', 'modalBody'];
 const awaiting = new Map();
 let receiveState = stateReceiver();
 let socket, reconnect, host, state, agent, receiver, older, dismissedUpgrade;
@@ -267,6 +266,7 @@ function reset() {
   $('waiting').hidden = false;
   $('upgradeAfter').checked = false;
   $('draft').value = $('query').value = $('notice').textContent = '';
+  $('draft').style.height = '';
   $('mode').value = 'auto';
   closeModal();
   closePanels();
@@ -456,7 +456,7 @@ function historyPage(resetCursor = false) {
 
 // ── Responsive Panels ────────────────────────────────────────────────────────
 const mobile = matchMedia('(max-width:760px)');
-const overlay = matchMedia('(max-width:1100px)');
+const overlay = matchMedia('(max-width:1239px)');
 function panelState() {
   const cls = $('layout').classList;
   $('menu').setAttribute('aria-expanded', String(cls.contains('showLeft')));
@@ -490,8 +490,12 @@ const onMediaChange = () => {
 mobile.onchange = overlay.onchange = onMediaChange;
 
 // ── View Renderers ───────────────────────────────────────────────────────────
-const avatar = (n) => div('avatar ' + n.role, icon(n.role), el('span', 'presence ' + (n.running ? '' : n.resident ? 'idle' : 'sleep')));
-const memberView = (n, m) => [avatar(n), stack(name(n.agentId), modelLabel(m))];
+function avatar(n) {
+  const gemini = n.role === 'worker' && modelFor(n.agentId)?.engineKind === 'agy-acp';
+  return div('avatar ' + (gemini ? 'gemini' : n.role), icon(gemini ? 'spark' : n.role),
+    el('span', 'presence ' + (n.running ? '' : n.resident ? 'idle' : 'sleep')));
+}
+const memberView = (n, m, label = name(n.agentId)) => [avatar(n), stack(label, modelLabel(m))];
 const heading = (title, btn) => div('heading', el('h3', '', title), gap(), btn);
 const setTab = (next) => {
   tab = next;
@@ -504,18 +508,21 @@ function renderRoster() {
   if (!dirty('roster', [agent, list, state.models, state.retired])) return;
   $('teamSize').textContent = state.orgNodes.length;
   const rows = [];
-  let project;
-  for (const n of list) {
-    if (n.projectId && project !== n.projectId) {
-      project = n.projectId;
-      rows.push(div('group', icon('folder'), project, n.epoch > 1 && tag('第 ' + n.epoch + ' 代')));
+  for (const [project, members] of rosterGroups(list)) {
+    const epoch = members[0]?.epoch;
+    if (project) rows.push(div('group', icon('folder'), project, epoch > 1 && tag('第 ' + epoch + ' 代')));
+    for (const n of members) {
+      const m = modelFor(n.agentId);
+      const full = name(n.agentId);
+      const label = project && full.startsWith(project + '/') ? full.slice(project.length + 1) : full;
+      const node = button('', () => selectAgent(n.agentId, tab === 'models' ? 'models' : 'chat'),
+        'person' + (agent === n.agentId ? ' active' : ''));
+      node.title = [full, statusText(n), modelLabel(m), n.temporary && '临时'].filter(Boolean).join(' · ');
+      node.setAttribute('aria-label',node.title);
+      node.append(...memberView(n, m, label));
+      if (n.temporary) node.append(tag('临时'));
+      rows.push(node);
     }
-    const m = modelFor(n.agentId);
-    const node = button('', () => selectAgent(n.agentId, tab === 'models' ? 'models' : 'chat'), 'person' + (agent === n.agentId ? ' active' : ''));
-    node.title = `${name(n.agentId)} · ${statusText(n)} · ${modelLabel(m)}`;
-    node.append(...memberView(n, m));
-    if (n.temporary) node.append(tag('临时', 'good'));
-    rows.push(node);
   }
   if (state.retired?.length && !query) rows.push(el('details', 'pastMembers',
     el('summary', '', '已归档或暂停成员 · ' + state.retired.length), ...state.retired.map(id => p(id, 'muted'))));
@@ -541,31 +548,45 @@ function usageView(stats) {
     p('推理量单列，不重复加入输出。引擎未报告时显示 —。', 'muted'));
 }
 
-function showLiveWork() {
-  const strip = $('liveWork');
-  if (!state || !host) { strip.hidden = true; return; }
-  const task = state.tasks?.find(t => t.status === 'running' && t.assignee === agent) ??
-    state.tasks?.find(t => t.status === 'running') ??
-    state.tasks?.find(t => ['needs_reconciliation','awaiting_human','waiting_dependency','awaiting_review'].includes(t.status)) ??
-    state.tasks?.find(t => t.status === 'ready' && (t.queueReason || t.progress?.turns));
-  const active = Object.keys(state.activity ?? {});
-  const id = task?.assignee ?? active[0];
-  const detail = id && (state.activity?.[id] ?? task?.activity);
-  if (!task && !detail) { strip.hidden = true; return; }
-  const since = detail?.since ?? task?.updatedAt;
-  const age = Date.now() - (detail?.at ?? since);
-  const view = [name(id), detail?.phase ?? task.queueReason ?? taskLabel(task), elapsed(Date.now() - since)];
-  if (detail) view.push(age >= 120000 ? elapsed(age) + '未收到新事件' : elapsed(age) + '前更新');
-  if (task?.title) view.push(task.title.slice(0, 90));
-  strip.hidden = false;
-  const line = view.join(' · ');
-  if (strip.dataset.text === line) return;
-  strip.dataset.text = line;
-  strip.replaceChildren(div('pulse'), el('span', '', line),
-    button('详情', () => task ? openTask(task) : selectAgent(id), 'secondary'));
-  strip.classList.toggle('quiet', age >= 120000);
+function showTasks(filter = 'all') {
+  closePanels();
+  taskScope = state.goal?.waveId || '';
+  taskFilter = filter;
+  setTab('tasks');
 }
-setInterval(() => { if (!document.hidden && state && host) {showLiveWork();refreshGoalTime();updateTaskActivity();} }, 5000);
+
+function openRequest(t) {
+  const input = state.pendingUserInputs.find(q => q.taskId === t.taskId);
+  if (input) return openReply(input);
+  if (modelFor(t.assignee)?.hold?.waveId === t.waveId) return selectAgent(t.assignee,'models');
+  openTask(t);
+}
+
+// The narrow layout and a collapsed sidebar share this one-line summary.
+function showLiveWork(work) {
+  const { running, requests, waiting, issues } = work;
+  const strip = $('liveWork'), badge = $('badge');
+  badge.hidden = !requests.length;
+  badge.textContent = requests.length || '';
+  badge.parentElement.setAttribute('aria-label', '任务' + (requests.length ? '，当前目标有 ' + requests.length + ' 项待处理' : ''));
+  const parts = [];
+  if (running.length) parts.push(button(running.length + ' 项执行中', () => showTasks('running'), 'shortLive'));
+  else if (waiting.length) parts.push(button(waiting.length + ' 项等待中', () => showTasks('waiting'), 'shortWait'));
+  if (requests.length) {
+    const label = requests.every(t => t.status === 'awaiting_human') ? ' 项等你答复' : ' 项待处理';
+    parts.push(button(requests.length + label, () => requests.length === 1 ? openRequest(requests[0]) : showTasks('attention'), 'warn'));
+  } else if (issues.length) {
+    const failed = issues.some(t => taskTone(t) === 'danger');
+    parts.push(button(issues.length + ' 项有例外', () => showTasks('attention'), failed ? 'danger' : 'warn'));
+  }
+  const live = !parts.length && Object.keys(state.activity ?? {}).find(id => nodeFor(id));
+  if (live) parts.push(button(name(live)+' · '+state.activity[live].phase, () => selectAgent(live), 'shortLive'));
+  strip.hidden = !parts.length;
+  strip.replaceChildren(...parts, gap(), button('详情 ›', () => live ? selectAgent(live) : showTasks(), 'openWork'));
+}
+setInterval(() => {
+  if (!document.hidden && state && host) { refreshGoalTime(); updateTaskActivity(); }
+}, 5000);
 
 let requestedReport;
 function briefTitle(title) {
@@ -580,10 +601,11 @@ function taskCard(task) {
     requestedReport = crypto.randomUUID();
     if (!send('history', {id: requestedReport, reportTaskId: task.taskId})) requestedReport = undefined;
   };
+  const question = state.pendingUserInputs.find(q => q.taskId === task.taskId);
   const taskCmd = (title, verb) => confirmBtn(title, title, task.title, () => action(['task', verb, task.taskId]));
   return div(
     'tile',
-    div('cardHead', tag(taskLabel(task), task.assessment?.some(s=>s!=='passed')?'warn':statusTone(task.status)), el('b', '', title)),
+    div('cardHead', tag(taskLabel(task), taskTone(task)), el('b', '', title)),
     body !== title && el('details', '', el('summary', '', '完整任务'), p(body)),
     live && p(live.phase+' · 已运行 '+elapsed(Date.now()-live.since)+' · '+elapsed(Date.now()-live.at)+'前更新'),
     p(task.assignee),
@@ -608,6 +630,7 @@ function taskCard(task) {
     el('small', '', `${task.taskId} · ${task.waveId}`),
     div(
       'actions',
+      question && button('回答问题', () => openReply(question), 'warn'),
       task.deliveryState && button('查看交付', showReport),
       button('查看执行人', () => selectAgent(task.assignee)),
       button('补充要求', () => { closeModal(); selectAgent(task.assignee); compose('message'); }, 'secondary'),
@@ -631,58 +654,61 @@ function refreshGoalTime() {
   const now=Date.now();
   clock.textContent=elapsed((g.open?now:g.updated)-g.started)+(g.open?' · '+elapsed(now-at)+'前更新':'');
 }
-function goalCard(g,tasks) {
-  const meter=Object.assign(el('progress','goalMeter'),{max:g.total,value:g.delivered});
+function goalCard(g, tasks) {
+  const root = tasks.find(t => t.taskId === g.rootId);
+  const meter = Object.assign(el('progress','goalMeter'), {max:g.total, value:g.delivered});
   meter.setAttribute('aria-label','本目标已交付任务');
-  const byId=new Map(tasks.map(t=>[t.taskId,t]));
-  const rows=g.highlights.map(id=>byId.get(id)).filter(Boolean);
-  const tone=g.exceptions || ['失败','待处理','有例外'].includes(g.label)?'warn':'good';
+  const tone = g.label === '失败' ? 'danger' : g.exceptions || ['待处理','有例外'].includes(g.label)
+    ? 'warn' : g.open && g.active ? 'good' : '';
   return div('goalCard',
-    div('row',el('b','','目标概览'),gap(),tag(g.label,tone)),
-    byId.has(g.rootId) ? button(g.title,()=>openTask(byId.get(g.rootId)),'goalTitle')
-      : el('h3','goalTitle',g.title),
-    el('small','goalTime'),meter,
-    ...(g.history || g.exceptions ? [el('small','',[g.history,g.exceptions && g.exceptions+' 份验收有例外'].filter(Boolean).join(' · '))] : []),
-    div('goalNumbers',el('span','','已交付 '+g.delivered+'/'+g.total),
-      el('span','','活跃 '+g.active+'/'+g.members),el('span','','等待 '+g.waiting)),
-    ...rows.map(t=>{
-      const phase=t.status==='running' && (state.activity?.[t.assignee]?.phase ?? t.activity?.phase);
-      const text=phase || t.queueReason || taskLabel(t);
-      return button(div('goalRow',div('row',el('b','',name(t.assignee)),gap(),
-        el('small',statusTone(t.assessment?.some(v=>v!=='passed')?'attention':t.status),text)),
-        el('small','',briefTitle(t.title))),()=>openTask(t),'goalLink');
-    })
-  );
+    div('row', root ? button(g.title, () => openTask(root), 'goalTitle') : el('h3','goalTitle',g.title),
+      el('small',tone,g.label)),
+    div('row meterLabel', '已交付', gap(), el('b','',g.delivered+' / '+g.total)), meter,
+    div('row goalMeta', el('small','goalTime'), gap(), button('查看全部 ›', () => showTasks(), 'allWork')),
+    (g.history || g.exceptions) ? el('small','muted',[g.history,g.exceptions && g.exceptions+' 份验收有例外'].filter(Boolean).join(' · ')) : null);
 }
+
+function workLink(t) {
+  const live = t.status === 'running' && (state.activity?.[t.assignee] ?? t.activity);
+  const tone = taskTone(t);
+  const row = button(div('sideInfo',
+    div('row', div('tinyDot '+tone), el('b','',name(t.assignee)), gap(),
+      el('span','phase '+tone, live?.phase || taskLabel(t))),
+    el('small','',t.queueReason || briefTitle(t.title))), () => openTask(t), 'sideItem');
+  row.title = [t.title,t.queueReason].filter(Boolean).join(' · ');
+  if (live) row.dataset.liveTask = t.taskId;
+  return row;
+}
+
 function renderSummary() {
-  const s = state.scheduler, tasks = state.tasks || [];
-  if (!dirty('summary', [s, tasks, state.goal, state.usage,state.activity])) return;
-  const expanded = $('summary').querySelector('details')?.open;
-  const activeCount = s.interaction.active + s.execution.active;
-  const load = ['interaction', 'execution'].map((pool) => {
-    const { active: used, limit } = s[pool];
-    return div(
-      'activity',
-      div('row', pool==='execution' ? '执行' : '交互', gap(), el('b', '', `${used} / ${limit}`)),
-      div('slots', ...Array.from({ length: Math.min(limit, 32) }, (_, i) => el('span', i < used ? 'on' : ''))),
-    );
-  });
+  const {scheduler:s, goal, tasks = [], usage, activity} = state;
+  if (!dirty('summary', [s, tasks, goal, usage, activity, state.models])) return;
+  const work = goalWork(tasks,goal);
+  showLiveWork(work);
+  const {requests, running, rows} = work;
+  const expanded = $('summary').querySelector('.usage')?.open;
+  $('overviewTitle').textContent = goal ? '当前目标' : '工作区概览';
+  const busy = s.daemon?.execution ?? s.execution;
+  const active = running.length ? running.length+' 项执行中' : work.waiting.length ? work.waiting.length+' 项等待中' : '';
+  const items = rows.slice(0,5);
+  const rest = rows.length - items.length;
   $('summary').replaceChildren(
-    ...(state.goal ? [goalCard(state.goal,tasks)] : []),
-    div('row', el('h2', '', String(activeCount), el('small', '', '个模型轮次执行中')), gap(),
-      tag(s.pendingApprovals ? `${s.pendingApprovals} 待审批` : '已连接', s.pendingApprovals ? 'warn' : 'good')),
-    ...load,
-    usageView(state.usage) ?? '',
-  );
+    ...(goal ? [goalCard(goal,tasks)] : []),
+    ...requests.slice(0,2).map(t=>button(div('sideInfo',
+      div('row',icon('chat'),el('strong','',t.status==='awaiting_human'?'等你答复':taskLabel(t)),gap(),el('span','',name(t.assignee))),
+      div('row',el('b','',briefTitle(t.title)),gap(),icon('arrow'))),
+      () => openRequest(t), 'needsYou')),
+    ...(requests.length>2 ? [button('查看全部 '+requests.length+' 项待处理',()=>showTasks('attention'),'moreWork')] : []),
+    ...(items.length ? [div('sectionLabel row',goal?.open ? '协作进度' : '任务记录',gap(),el('small',running.length?'good':'',active)),
+      ...items.map(workLink)] : []),
+    ...(rest ? [button('另有 '+rest+' 项 ›',()=>showTasks(),'moreWork')] : []),
+    button(div('row',icon('sliders'),el('b','',s.daemon?'本机负载':'工作区负载'),gap(),
+      el('span','','执行 '+busy.active+' / '+busy.limit), '›'),
+      ()=>{closePanels();setTab('resources');},'sideLoad'),
+    usageView(usage) ?? '');
   refreshGoalTime();
-  if (expanded && $('summary').querySelector('details')) $('summary').querySelector('details').open = true;
-  const shown=new Set(state.goal?.highlights);
-  const other=tasks.filter(t=>!shown.has(t.taskId));
-  $('recent').replaceChildren(...(other.length
-    ? other.slice(-5).reverse().map((t) =>
-        listButton(briefTitle(t.title), `${t.queueReason || (t.status==='running' && state.activity?.[t.assignee]?.phase) || taskLabel(t)} · ${t.assignee}`, () => openTask(t), 'layers', '', statusTone(t.assessment?.some(s => s !== "passed") ? "attention" : t.status)),
-      )
-    : [p(state.goal?'暂无其他任务。':'新任务将在这里显示。')]));
+  const details = $('summary').querySelector('.usage');
+  if (expanded && details) details.open = true;
 }
 let catalogRequest;
 $('modal').addEventListener('close', () => { catalogRequest = undefined; });
@@ -866,24 +892,30 @@ function profiles() {
   ));
 }
 function modelCard(m) {
-  return div(
-    'tile',
-    div('cardHead', el('b', '', name(m.agentId)), tag(ROLE_NAME[nodeFor(m.agentId)?.role] ?? '成员'),
-      tag(m.engineKind === 'agy-acp' ? 'Gemini' : 'Codex')),
-    p('请求  ' + (m.requestedModel || '沿用配置')),
-    p('绑定  ' + modelLabel(m)),
-    p('引擎确认  ' + (m.confirmedModel || '暂无确认'), 'muted'),
-    m.hold && p(m.hold.message, 'warn'),
-    div(
-      'actions',
-      button('更换型号', () => modelForm(m.agentId), '', 'sliders'),
+  const node = nodeFor(m.agentId);
+  const info = el('details','moreInfo',el('summary','','配置详情'),
+    p('引擎  '+(m.engineKind==='agy-acp'?'Gemini':'Codex')),
+    p('请求  '+(m.requestedModel || '沿用工作区配置')),
+    p('绑定  '+(m.model || '尚未载入')),
+    p('引擎确认  '+(m.confirmedModel || '暂无确认')));
+  info.dataset.agent = m.agentId;
+  return div('personLine', node && avatar(node),
+    div('personInfo',div('row',el('b','',name(m.agentId)), node && node.role !== 'chief' && el('span','',ROLE_NAME[node.role])),
+      p(modelLabel(m),'modelName'), m.hold && p(m.hold.message,'warn'), info),
+    button('更换型号', () => modelForm(m.agentId), 'secondary smallModel', 'sliders'),
+    m.fallbacks.length ? div('actions',
       ...m.fallbacks.map((choice, i) =>
         confirmBtn(`备用 ${i + 1} · ${modelLabel(choice)}`, '切换备用模型', `${m.agentId}\n${modelLabel(m)} → ${modelLabel(choice)}`,
-          () => action(['model', 'backup', m.agentId, String(i + 1)], m.agentId)),
-      ),
-    ),
-  );
+          () => action(['model', 'backup', m.agentId, String(i + 1)], m.agentId)))) : null);
 }
+function openReply(q) {
+  const input = Object.assign(el('textarea'), { rows: 4, placeholder: '输入回答，多条问题可填写 JSON' });
+  modal('回答问题', p(q.summary), field('你的答复', input), div('actions', gap(), button('发送', () => {
+    if (!state.pendingUserInputs.some(i => i.inputId === q.inputId)) return notify('该问题已处理', true);
+    if (input.value.trim() && action(['answer', q.inputId, input.value.trim()])) closeModal();
+  }, 'primary')));
+}
+
 function renderRequests() {
   const a = state.pendingApprovals[0], q = state.pendingUserInputs[0], hold = state.models?.find((m) => m.hold);
   const r = state.activeReorg;
@@ -902,13 +934,7 @@ function renderRequests() {
       decide('拒绝', 'deny', 'danger'),
     ));
   } else if (q) {
-    const openReply = () => {
-      const input = Object.assign(el('textarea'), { rows: 4, placeholder: '输入回答，多条问题可填写 JSON' });
-      modal('回答问题', p(q.summary), field('你的答复', input), div('actions', gap(), button('发送', () => {
-        if (input.value.trim() && action(['answer', q.inputId, input.value.trim()])) closeModal();
-      }, 'primary')));
-    };
-    callout(el('b', '', '需要你的答复'), p(q.summary), button('回答问题', openReply));
+    callout(el('b', '', '需要你的答复'), p(q.summary), button('回答问题', () => openReply(q)));
   } else if (hold) {
     callout(p(hold.hold.message), button('选择模型', () => selectAgent(hold.agentId, 'models')));
   } else if (r) {
@@ -946,6 +972,7 @@ function renderChat(n) {
   // Each entry is a complete logical message or its current streaming draft.
   const dividers = new Set(state.dividers);
   const rows = state.lines.map((line, i) => {
+    if (line.startsWith('── turn.completed') && state.lines[i+1]?.startsWith('[DONE] ')) return document.createDocumentFragment();
     if (line.startsWith('── turn.')) return div('event', TURN_EVENTS[line.match(/turn\.(\w+)/)?.[1]] || '处理结束');
     if (line.startsWith('› ')) return div('message mine', div('bubble', markdown(line.replace(/^› (\[human_override\] )?/, ''))));
     if (line.startsWith('[DONE] ') || line.startsWith('[NOTE] '))
@@ -1001,8 +1028,27 @@ function openTask(task) {
   modal('任务详情',taskCard(task),...(links.length ? [el('h3','','相关任务'),...links] : []));
 }
 function updateTaskActivity() {
-  if (tab !== 'tasks' || !state) return;
-  const byId = new Map(state.tasks.map(t => [t.taskId,t]));
+  const rows = $('summary').querySelectorAll('[data-live-task]');
+  if (!rows.length && tab !== 'tasks') return;
+  const byId = new Map((state.tasks ?? []).map(t => [t.taskId,t]));
+  let quiet = false;
+  for (const row of rows) {
+    const t = byId.get(row.dataset.liveTask);
+    const live = t && (state.activity?.[t.assignee] ?? t.activity);
+    if (!live) continue;
+    const age = Math.max(0,Date.now()-live.at);
+    if (age >= 120000) quiet = true;
+    row.classList.toggle('quiet', age >= 120000);
+    row.querySelector('.phase').textContent = age >= 120000 ? elapsed(age)+'无更新' : live.phase;
+    row.title = t.title+' · '+live.phase+' · '+elapsed(age)+'前更新';
+  }
+  const hint = $('liveWork').querySelector('.openWork');
+  if (hint) {
+    const text = quiet ? '有任务无更新 ›' : '详情 ›';
+    if (hint.textContent !== text) hint.textContent = text;
+    hint.classList.toggle('warn',quiet);
+  }
+  if (tab !== 'tasks') return;
   for (const row of $('content').querySelectorAll('[data-task]')) {
     const t = byId.get(row.dataset.task);
     if (!t) continue;
@@ -1012,7 +1058,11 @@ function updateTaskActivity() {
     stamp.textContent = elapsed(Math.max(0,Date.now()-since))+'前';
     stamp.dateTime = new Date(since).toISOString();
     stamp.title = new Date(since).toLocaleString();
-    if (live) row.querySelector('.taskInfo').textContent = live.phase;
+    if (live) {
+      const stale = Date.now() - live.at >= 120000;
+      row.querySelector('.taskInfo').textContent = live.phase + (stale ? ' · 暂无新事件' : '');
+      row.classList.toggle('quiet',stale);
+    }
   }
 }
 function taskRow(t) {
@@ -1023,10 +1073,11 @@ function taskRow(t) {
   const info = reason || (t.resource?.held && t.resource.name) || t.deliveryLabel || (t.parentTaskId && t.requestedBy && '来自 '+name(t.requestedBy)) || t.projectId;
   const row = button(div('taskBody',
     div('taskHeadline',el('b','',briefTitle(t.title)),tag(taskLabel(t),status)),
-    div('taskLine',el('strong','',name(t.assignee)),el('span','taskInfo',info),el('time')),
+    div('taskLine',el('strong','',name(t.assignee)),el('span','taskInfo',info === t.projectId && t.assignee.startsWith(info+'/') ? '' : info),el('time')),
     summary && summary !== t.title && el('span','taskSnippet',summary)),
     () => openTask(t),'taskRow '+status);
   row.dataset.task = t.taskId;
+  if (taskTone(t) === 'danger') row.classList.add('failed');
   return row;
 }
 function taskList() {
@@ -1085,7 +1136,7 @@ function resourceList() {
         ()=>openTask(t),'taskRow '+(r.held?'running':'waiting'));
     })) : p('当前没有任务声明共享或独占资源。','emptyWork'),
     heading('模型用量',s.quotaWaiting ? tag(s.quotaWaiting+' 位等待重选','warn') : null),
-    p('本工作区从 v0.21 起按型号统计已结束轮次。配额耗尽按暂停重选计次，未报告的用量显示为 —。','muted'),
+    p('仅统计已结束轮次，未报告的用量显示为 —。配额耗尽按暂停重选计次。','muted'),
     ...models.map(m => {
       const split = m.id.indexOf('/');
       const data = [['已结束',quantity(m.turns)+' 轮'],['累计耗时',m.elapsedMs==null?'—':elapsed(m.elapsedMs)],
@@ -1118,9 +1169,8 @@ function render() {
   if (!n) return;
   renderRoster();
   renderSummary();
-  showLiveWork();
+  $('workspace').classList.toggle('globalView',tab!=='chat');
   renderRequests();
-  updateTaskActivity();
   const m = modelFor(agent);
   if (dirty('identity', [n, m])) {
     $('identity').replaceChildren(...memberView(n, m));
@@ -1134,25 +1184,36 @@ function render() {
   refreshComposer();
   const payload = tab === 'chat' ? [n, state.lines, state.dividers] :
     tab === 'tasks' ? [state.tasks,state.taskCount,state.taskSnapshotSeq,state.goal,state.models,taskScope,taskFilter] :
-    tab === 'resources' ? [state.scheduler,state.tasks,state.models,state.orgNodes,state.usage] : state.models;
-  if (!dirty('content', [tab, agent, mobile.matches, payload])) return;
+    tab === 'resources' ? [state.scheduler,state.tasks,state.models,state.orgNodes,state.usage] : [state.models,state.orgNodes];
+  if (!dirty('content', [tab, agent, mobile.matches, payload])) {
+    updateTaskActivity();
+    return;
+  }
   const area = $('content');
   const viewChanged = area.dataset.view !== tab + agent;
   const atBottom = nearBottom(area);
   const y = area.scrollTop;
   area.dataset.view = tab + agent;
-  const previousDecision = [...area.querySelectorAll('.message')].at(-1)?.querySelector('.replyDecision')?.textContent;
-  const expanded = new Set(viewChanged ? [] : [...area.querySelectorAll('.replyDetails[open]')].map(d => d.replySource));
+  if (viewChanged && tab === 'chat') resizeDraft();
+  const previousDecision = [...area.querySelectorAll('.message:has(.markdown)')].at(-1)?.querySelector('.replyDecision')?.textContent;
+  const open = new Set(viewChanged ? [] : [...area.querySelectorAll('details[open]')].map(d => d.dataset.agent || d.replySource));
   area.replaceChildren(...TAB_VIEWS[tab](n));
   updateTaskActivity();
-  if (expanded.size) for (const d of area.querySelectorAll('.replyDetails')) d.open = expanded.has(d.replySource);
+  if (open.size) for (const d of area.querySelectorAll('.replyDetails, .moreInfo'))
+    d.open = open.has(d.dataset.agent || d.replySource);
+  if (viewChanged && !reduced.matches) area.animate([{opacity:.6},{opacity:1}],{duration:140});
   if (tab === 'chat' && (atBottom || viewChanged)) {
-    const last = [...area.querySelectorAll('.message')].at(-1);
-    // Follow ordinary conversation, but start a long decision at its first line.
+    const last = [...area.querySelectorAll('.message:has(.markdown)')].at(-1);
+    // Keep the start of a decision visible even when a receipt follows it.
     const decision = last?.querySelector('.replyDecision');
     if (decision && (viewChanged || decision.textContent !== previousDecision) && last.offsetHeight > area.clientHeight) {
       area.scrollTop += last.getBoundingClientRect().top - area.getBoundingClientRect().top;
-    } else area.scrollTop = area.scrollHeight;
+    } else {
+      // Smooth small streaming increments only. Large jumps must not lose the tail.
+      const distance = area.scrollHeight-area.clientHeight-y;
+      const ease = !viewChanged && !reduced.matches && distance > 0 && distance < 80;
+      area.scrollTo({top:area.scrollHeight,behavior:ease?'smooth':'instant'});
+    }
   } else area.scrollTop = viewChanged ? 0 : y;
   showLatest();
 }
@@ -1172,6 +1233,7 @@ function refreshComposer() {
   if ($('draft').placeholder !== hint) $('draft').placeholder = hint;
   $('context').textContent = ({setup:'配置预览 · 确认后才写入',command:'工作区命令',inspect:'只读分析 · ' + name(target),
     message:'留言给 ' + name(target),auto:(steer ? '补充本轮 · ' : '自动 · ') + name(target)})[mode];
+  $('context').title = $('context').textContent;
   $('send').title = mode === 'setup' ? '预览配置' : steer ? '补充到当前轮次' : '发送';
   $('pending').replaceChildren(...[
     state.deployment?.automatic && mode === 'auto' && !steer && el('span', 'good', '已开启自动完整升级'),
@@ -1188,7 +1250,10 @@ function compose(mode, text) {
   closeModal();
   $('mode').value = mode;
   receiver = mode === 'message' ? agent : undefined;
-  if (text !== undefined) $('draft').value = text;
+  if (text !== undefined) {
+    $('draft').value = text;
+    resizeDraft();
+  }
   refreshComposer();
   $('draft').focus();
 }
@@ -1353,12 +1418,22 @@ $('menu').onclick = () => {
 };
 $('details').onclick = $('closeRight').onclick = toggleRight;
 $('content').onscroll = showLatest;
-$('latest').onclick = () => ($('content').scrollTop = $('content').scrollHeight);
+$('latest').onclick = () => {
+  const area = $('content');
+  const far = area.scrollHeight - area.scrollTop > 2 * area.clientHeight;
+  area.scrollTo({top:area.scrollHeight, behavior:reduced.matches || far ? 'instant' : 'smooth'});
+};
 $('mode').onchange = () => compose($('mode').value);
+function resizeDraft() {
+  const input = $('draft');
+  if (!input.clientWidth) return;
+  input.style.height = '';
+  if (input.value) input.style.height = input.scrollHeight + 'px';
+}
+window.addEventListener('resize', resizeDraft);
 $('draft').oninput = () => {
   const input = $('draft');
-  input.style.height = 'auto';
-  input.style.height = Math.min(input.scrollHeight, 200) + 'px';
+  resizeDraft();
   if (!input.value) receiver = null;
   else if (!receiver) receiver = agent;
   refreshComposer();

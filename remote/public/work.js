@@ -8,6 +8,52 @@ export function sectionOf(t) {
   return t.status === 'succeeded' ? 'closed' : 'waiting';
 }
 
+// The roster stream can interleave projects. Keep the host's order within each group.
+export function rosterGroups(nodes) {
+  const groups = new Map([['', []]]);
+  for (const node of nodes) {
+    const key = node.projectId || '';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(node);
+  }
+  return groups;
+}
+
+// Outcomes stay visible in history, but only open requests should summon the user.
+export function taskTone(t) {
+  switch (sectionOf(t)) {
+    case 'attention':
+      return t.status === 'failed' || t.status === 'timed_out' || t.checksPassed === false ||
+        t.assessment?.includes('failed') ? 'danger' : 'warn';
+    case 'running': return 'good';
+    default: return '';
+  }
+}
+
+export function goalWork(tasks, goal) {
+  const requests = [], running = [], waiting = [], issues = [];
+  for (const t of tasks) {
+    if (t.replacedBy || (goal && t.waveId !== goal.waveId)) continue;
+    switch (sectionOf(t)) {
+      case 'attention':
+        if (['awaiting_human','awaiting_review','needs_reconciliation'].includes(t.status)) requests.push(t);
+        else issues.push(t);
+        break;
+      case 'running': running.push(t); break;
+      case 'waiting': waiting.push(t); break;
+    }
+  }
+  // The owner already has a link in the heading. Show the actual work first.
+  const rows = [...running, ...issues, ...waiting.filter(t => t.taskId !== goal?.rootId)];
+  if (!rows.length && !requests.length) {
+    for (const id of goal?.highlights ?? []) {
+      const task = tasks.find(t => t.taskId === id && id !== goal.rootId && !t.replacedBy);
+      if (task) rows.push(task);
+    }
+  }
+  return { requests, running, waiting, rows, issues };
+}
+
 export function taskGroups(tasks, goal, filter, scope) {
   const groups = new Map(), counts = { all: 0, attention: 0, running: 0, waiting: 0, closed: 0 };
   for (const t of tasks) {
