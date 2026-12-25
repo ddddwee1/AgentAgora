@@ -93,16 +93,24 @@ test('strangers cannot stop the relay or take the places of its owner', { timeou
 
 // A path between two ends that can go dead: both sockets stay open and nothing passes.
 async function path(port) {
-  const pairs = new Set();
-  const link = { dead: false, port: 0, close() { server.close(); for (const socket of pairs) socket.destroy(); } };
+  const pairs = new Set(), connections = new Set();
+  let dead = false;
+  const link = {
+    get dead() { return dead; },
+    // A changed network: what was open on the old path carries nothing again, also what is still on its way.
+    set dead(value) { dead = value; if (value) for (const connection of connections) connection.cut = true; },
+    port: 0,
+    close() { server.close(); for (const socket of pairs) socket.destroy(); },
+  };
   const server = createServer((near) => {
     const far = connect(port, '127.0.0.1');
+    const connection = { cut: dead };
+    connections.add(connection);
     for (const [from, to] of [[near, far], [far, near]]) {
       pairs.add(from);
-      let cut = false;
       from.on('error', () => {});
-      from.on('data', (data) => { cut ||= link.dead; if (!cut) to.write(data); });
-      from.on('close', () => { pairs.delete(from); cut ||= link.dead; if (!cut) to.destroy(); });
+      from.on('data', (data) => { if (!connection.cut) to.write(data); });
+      from.on('close', () => { pairs.delete(from); if (!connection.cut) to.destroy(); });
     }
   });
   server.listen(0, '127.0.0.1');
