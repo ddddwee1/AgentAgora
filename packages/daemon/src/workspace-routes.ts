@@ -210,12 +210,25 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       return ws.waitForWaveCancellation(waveId).then(summary => ({ replayed: res.replayed, summary }));
     }
 
+    case 'task.link': {
+      if (!actorKey.startsWith('user:')) throw new Error('请使用委派人的协作入口关联交付');
+      const {result}=store.executeIdempotentCommand({actorKey,commandId,commandType:method,payload:p,
+        handler:()=>{
+          const link=ws.waveTracker.linkEvidence(actorKey,String(p.taskId),String(p.proofId),typeof p.reason==='string'?p.reason:'');
+          const summary=ws.waveTracker.evaluateWaveSummary(link.waveId);
+          if (!['failed','succeeded','partial_success'].includes(summary.status)) throw new Error('请等待目标结束后再关联交付');
+          return {...link,summary};
+        }});
+      return result;
+    }
     case 'task.report': {
       const id = String(p.taskId);
       const task = store.getTask(id);
       if (!task) throw new EntityNotFoundError('Task', id);
       const {artifactId, deliveryState: verdict, ...facts} = store.deliveryFacts(store.listTasks({waveId:task.waveId}), task.waveId).get(id)!;
       const latest = artifactId && store.getArtifact(artifactId);
+      if (!latest && facts.interrupted) return {report:{taskId:id,assignee:task.assignee,status:task.status,
+        turnError:store.getSetting('turnError:'+id),...facts}};
       if (!latest) throw new Error('此任务尚无交付');
       return {report: {taskId: id, assignee: task.assignee, version: latest.versionRef, verdict, ...facts,
         evidence: store.readEvidence(latest), review: latest.verdictNote}};

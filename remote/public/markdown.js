@@ -1,9 +1,13 @@
-// Only an all-success task receipt carries the completion marker.
-export function completionNote(text, compact, el) {
+// Keep ordinary notices visible. Older unsuccessful receipts used the NOTE marker.
+export function completionNote(line, el) {
+  const text = line.slice(7);
   const body = el('div', 'literal', text);
-  if (!compact || (text.length <= 100 && text.split('\n', 4).length < 4)) return body;
-  const node = el('details', 'replyDetails completion', el('summary', '', '任务已交付 · 执行详情'), body);
-  node.replySource = text;
+  const first = text.split('\n', 1)[0];
+  if (!line.startsWith('[DONE] ') && !/^(失败|部分完成|等待处理|已取消|已暂停|待继续执行) · wave-[\w-]+$/.test(first)) return body;
+  const label = first.replace(/ · wave-[\w-]+$/, '');
+  const tone = label.startsWith('失败') ? ' failed' : /等待|待补交|例外|部分完成/.test(label) ? ' attention' : '';
+  const node = el('details', 'replyDetails completion' + tone, el('summary', '', label + ' · 执行详情'), body);
+  node.replySource = line;
   return node;
 }
 

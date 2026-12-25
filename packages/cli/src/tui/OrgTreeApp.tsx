@@ -33,7 +33,7 @@ const helpRows = [
   '1  对话      2  任务      3  模型      Tab  切换视图',
   '↑ ↓ / k j  切换成员       PgUp / PgDn  滚动',
   'h  加载历史记录      End  回到最新      b  答复问题',
-  'o  在方案重点和全文间切换，从最近一份方案开头阅读',
+  'o  展开或收起执行回执、方案技术细节',
   'a  允许一次       s  本会话允许       d  拒绝',
   '编辑时可点击定位，用 ← →、Home、End 移动光标。',
   'Enter  发送       Ctrl+U  清空       Esc  取消编辑',
@@ -95,12 +95,13 @@ function Roster({ bind, state, width, height, select }: {
   </>;
 }
 
-function Transcript({ rows }: { rows: TuiViewState['focusedRows'] }) {
-  return <>{rows.map((row, index) => (
-    <Text key={index} wrap="truncate-end">
+function Transcript({rows,bind,store}: {rows:TuiViewState['focusedRows'];bind:BindMouse;store:TuiStreamStore}) {
+  return <>{rows.map((row, index) => {
+    const line=<Text key={index} wrap="truncate-end">
       {row.length ? row.map(({ text, ...style }, i) => <Text key={i} {...style}>{text}</Text>) : ' '}
-    </Text>
-  ))}</>;
+    </Text>;
+    return row.fold ? <Box key={index} height={1} ref={bind({click:()=>store.togglePlans(row.fold)})}>{line}</Box> : line;
+  })}</>;
 }
 
 function usageRows(progress: NonNullable<TuiViewState['usage']>) {
@@ -171,7 +172,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const visibleTasks = panel === 'tasks' ? [...tasks].reverse().sort((a,b)=>
     (priority.get(a.taskId)??Infinity)-(priority.get(b.taskId)??Infinity)) : [];
   const overview=panel==='tasks' && goal && height>=4 ? [
-    goal.label+' · '+goal.title,
+    [goal.label,goal.history,goal.title].filter(Boolean).join(' · '),
     '已交付 '+goal.delivered+'/'+goal.total+' · 活跃 '+goal.active+'/'+goal.members+
       ' · 等待 '+goal.waiting+' · '+goalTime(goal,tasks,state.activity,now),
   ] : [];
@@ -214,6 +215,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ...(task.startupError ? [task.startupError] : []),
     ...(task.turnError ? [task.turnError] : []),
     ...(task.replacedBy ? ['关联后续任务  '+task.replacedBy] : []),
+    ...(task.coverageReason ? ['补交依据  '+task.coverageReason] : []),
     ...(task.resumeOwner ? ['接续时只唤醒负责人，保留已交付结果。'] : []),
     ...(task.readOnly ? ['只读任务'] : []),
     ...(task.worktree ? [task.worktree.id + ' · ' + {
@@ -431,7 +433,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
         </Box>
       </>;
     }
-    if (state.focusedRows.length) return <Transcript rows={state.focusedRows.slice(-height)} />;
+    if (state.focusedRows.length) return <Transcript rows={state.focusedRows.slice(-height)} bind={bind} store={store} />;
     if (selected?.running) return <Text color="cyan">● 正在处理，等待输出…</Text>;
     if (focus !== chief) return (
       <Box flexDirection="column" marginTop={height > 5 ? 1 : 0}>

@@ -1,6 +1,6 @@
-import { required } from '../support.js';
+import { required, invalid, deny } from '../support.js';
 import {
-  HEADLESS_EXIT_CODES, type TaskStatus, type ModelHold, type WaveRunSummary, type WaveStatus,
+  HEADLESS_EXIT_CODES, type ActorKey, type TaskStatus, type ModelHold, type WaveRunSummary, type WaveStatus,
 } from '@agora/protocol';
 import { type Clock, SystemClock } from '../clock.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
@@ -151,6 +151,31 @@ export class WaveTracker {
     return next;
   }
 
+  // Both callers are transactional. Never dispatch work, modify a stopped
+  // attempt, or adopt its rejected dependency when recording later evidence.
+  linkEvidence(actor:ActorKey, taskId:string, proofId:string, reason:string, ownerId?:string) {
+    const source=required(this.store.getTask(taskId),'Task',taskId);
+    const {waveId,helper}=source;
+    const wave=required(this.store.getWave(waveId),'Wave',waveId);
+    if (!reason.trim() || reason.length>600) invalid('INVALID_EVIDENCE','请简述覆盖依据，最多 600 字');
+    if (!helper || helper.replacement!=='pending' || source.status!=='failed' || !source.required ||
+        wave.cancelledByUser || (ownerId ? ownerId!==helper.parent : !['failed','succeeded','partial_success'].includes(wave.status)))
+      deny('只能关联自己负责的中止任务，手工关联需等目标结束');
+    const tasks=this.store.listTasks({waveId});
+    const facts=this.store.deliveryFacts(tasks,waveId);
+    const report=facts.get(proofId);
+    if (!report?.artifactId || report.replacedBy || facts.get(taskId)?.replacedBy ||
+        !report.assessment?.includes('passed') || report.assessment.some(a=>a!=='passed'))
+      deny('需要本目标后续明确通过的最新交付，不能重复关联');
+    const coverage={taskId:proofId,artifactId:report.artifactId,reason:reason.trim()};
+    const updated=tasks.map(t=>t.taskId===taskId ? {...t,helper:{...helper,coverage}} : t);
+    if (this.store.deliveryFacts(updated,waveId).get(taskId)?.replacedBy!==proofId)
+      deny('需要同项目、同一委派人、同类必需任务已采纳且仍有效的交付');
+    this.store.recordCoverage(source,coverage);
+    this.store.appendEvent('task.evidence_linked',{actor,waveId,taskId,proofId,artifactId:coverage.artifactId,reason:coverage.reason});
+    return {waveId,taskId,replacedBy:proofId,artifactId:coverage.artifactId};
+  }
+
   /** Compute and persist the authoritative status and headless exit code. */
   evaluateWaveSummary(waveId: string, driving = false): WaveRunSummary {
     required(this.store.getWave(waveId), 'Wave', waveId);
@@ -223,12 +248,13 @@ export class WaveTracker {
     }
 
     const exit = HEADLESS_EXIT_CODES;
+    const settlement:Pick<WaveRunSummary,'interruptions'|'assessment'|'exceptions'>={};
     const finish = (status: WaveStatus, reason: WaveRunSummary['reason'], exitCode: WaveRunSummary['exitCode'],
       details: Partial<Pick<WaveRunSummary, 'modelRequests' | 'missingDeliveries' | 'pendingHumanInputs'>> = {}): WaveRunSummary => {
       this.syncWaveStatus(waveId, wave.status, status);
       return {
         waveId, workspaceId: wave.workspaceId, status, reason, exitCode, pendingHumanInputs, pendingReconciliations,
-        totalTurnsUsed: wave.totalTurnsUsed, activeDurationMs, ...details,
+        totalTurnsUsed: wave.totalTurnsUsed, activeDurationMs, ...settlement, ...details,
       };
     };
 
@@ -281,21 +307,25 @@ export class WaveTracker {
     }
 
     // All tasks are settled! Compute terminal verdict.
-    const requiredFailed = tasks.some(t => {
-      if (!t.required || !FAILURE_TASK_STATUSES.has(t.status)) return false;
-      const replacement = t.helper?.replacement;
-      if (!replacement || t.status!=='failed') return true;
-      const next = tasks.find(n=>n.taskId===replacement);
-      if (!next?.required || next.assignee!==t.assignee || next.helper?.parent!==t.helper?.parent ||
-          next.helper?.action!==t.helper?.action || next.projectId!==t.projectId) return true;
-      // A subsequent failure is checked in its own right. No evidence, no credit.
-      if (next.status==='failed') return !next.helper?.replacement;
-      const report = this.store.listArtifacts(next.taskId).at(-1);
-      return next.status!=='succeeded' || !report || report.checksPassed===false ||
-        this.store.getSetting<string[]>('assessment:'+report.attemptId)?.includes('failed') ||
-        !this.store.listDependencies({targetTaskId:next.taskId}).some(d=>d.stage==='adopted' && d.requesterTaskId===t.helper?.parent);
+    const facts=this.store.deliveryFacts(tasks,waveId);
+    const current=tasks.filter(t=>!facts.get(t.taskId)?.replacedBy);
+    const flags=new Set(current.flatMap(t=>facts.get(t.taskId)?.assessment ?? []));
+    if ([...flags].some(v=>v!=='passed')) flags.delete('passed');
+    if (flags.size) settlement.assessment=[...flags];
+    const exceptions=current.filter(t=>{
+      const report=facts.get(t.taskId)!;
+      return report.checksPassed===false || report.assessment?.some(v=>v!=='passed');
     });
-    if (requiredFailed) return finish('failed', 'required_failed', exit.FAILED);
+    if (exceptions.length) settlement.exceptions=exceptions.map(t=>t.taskId);
+
+    const failures=tasks.filter(t=>t.required && FAILURE_TASK_STATUSES.has(t.status));
+    if (failures.length) {
+      const stopped=failures.filter(t=>facts.get(t.taskId)?.interrupted);
+      const unresolved=stopped.filter(t=>!facts.get(t.taskId)?.replacedBy).map(t=>t.taskId);
+      if (stopped.length) settlement.interruptions={total:stopped.length,covered:stopped.length-unresolved.length,unresolved};
+      if (failures.some(t=>!facts.get(t.taskId)?.interrupted || !facts.get(t.taskId)?.replacedBy))
+        return finish('failed','required_failed',exit.FAILED);
+    }
 
     // NEVER declare succeeded/partial_success while any unclosed merge reacceptance obligation remains in this Wave!
     if (pendingMergeReacceptanceEntries.length > 0) {

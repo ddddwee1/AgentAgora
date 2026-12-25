@@ -52,7 +52,7 @@ export class RemoteBatch {
       for (const t of tasks) (keep?.has(t.taskId) ? pinned : finished.has(t.status) ? done : active).push(t);
       // Always send the rows that the overview opens, including a long-running owner.
       result = JSON.stringify(done.concat(active,pinned).slice(-visible).map(t =>
-        t.deliveryState || t.status==='running' || (t.status === 'ready' && t.progress?.turns) ?
+        t.interrupted || t.deliveryState || t.status==='running' || (t.status === 'ready' && t.progress?.turns) ?
           {...t, statusLabel:taskLabel(t), deliveryLabel:deliveryLabel(t) || undefined} : t));
       pages.set(visible, result);
     }

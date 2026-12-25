@@ -46,7 +46,7 @@ function board(frozen:boolean, chief:boolean, saveDocument?:boolean, share=false
 }
 
 function collaboration(role:AgentRole, running:boolean, writable:boolean, repoWrite=true) {
-  const actions = running ? ['ask','review','delegate','message','wait','continue','blocked','adjust','claim','release'] :
+  const actions = running ? ['ask','review','delegate','message','wait','continue','blocked','adjust','claim','release',...(role==='chief'?['link']:[])] :
     role==='chief' ? ['ask','review','delegate','message'] : ['delegate','message'];
   return tool('agora_collaborate',
     (running ? '独立委派分次派、按次回报，同一 members 一起回报。wait:true 同步，wait 加 taskIds 合并等待。followUp 填上次任务编号，fresh:true 新开。continue 续跑，blocked 求助，user:true 问用户。adjust 传 taskIds 和 pause、scopeDir、repoWrite:false 或 agent。message 带 taskIds 答复求助。claim 传 resource 别名，冲突可 continue 带资源和 text 排队，release 提前释放。' :

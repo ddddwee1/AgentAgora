@@ -9,7 +9,7 @@ interface Style {
   dimColor?: boolean;
   color?: string;
 }
-export type TranscriptRow = Array<Style & { text: string }>;
+export type TranscriptRow = Array<Style & { text: string }> & {fold?:string};
 const accent = { color: 'cyan' };
 const muted = { dimColor: true };
 const code = { color: 'yellow' };
@@ -164,6 +164,10 @@ const events: Record<string, TranscriptRow> = {
 // Only a complete reply can have an optional appendix. Marked keeps examples,
 // fenced code, quotes and list items out of the top-level heading search.
 export function planPreview(message: string): string | undefined {
+  if (message.startsWith('[DONE] ') || /^\[NOTE\] (失败|部分完成|等待处理|已取消|已暂停|待继续执行) · wave-[\w-]+(?:\n|$)/.test(message)) {
+    const label=message.slice(7).split('\n',1)[0]!.replace(/ · wave-[\w-]+$/, '');
+    return '[NOTE] ▸ '+label+' · 按 o 查看执行详情';
+  }
   const prefix = message.match(/^\[(?:FINAL[^\]]*|HIST #\d+)\] /)?.[0];
   if (prefix && message.startsWith('› ', prefix.length)) return;
   if (!prefix || !/(?:技术细节|技术附录|Technical details|需要你决定|需你拍板|Decisions? needed)/i.test(message)) return;

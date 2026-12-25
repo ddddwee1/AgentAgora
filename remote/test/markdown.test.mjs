@@ -77,17 +77,20 @@ test('late decision headings offer a marked excerpt and the original reply', () 
   assert.equal(find(view,'button').length,0);
 });
 
-test('only long successful mobile receipts fold, with the full literal text available', () => {
-  const text = '已完成 · wave-id\n一\n二\n<script>example</script>';
-  for (const message of [text,'明'.repeat(101)]) {
-    const phone = completionNote(message, true, el);
-    assert.equal(phone.tag, 'details');
-    assert.ok(!phone.open);
-    assert.equal(phone.replySource, message);
-    assert.match(find(phone,'summary')[0].text, /任务已交付/);
-    assert.equal(find(phone,'div')[0].text, message);
-    assert.equal(find(phone,'script').length, 0);
-    assert.equal(completionNote(message, false, el).tag, 'div');
+test('task receipts start collapsed on every screen, preserve literal details and distinguish outcomes', () => {
+  for (const [marker,label] of [['DONE','已交付'],['DONE','失败 · 1 项中止待补交'],['NOTE','失败'],
+      ['DONE','等待处理 · 待答复'],['DONE','部分完成'],['NOTE','已取消']]) {
+    const text = label+' · wave-demo-123\n<script>example</script>\n'+'明'.repeat(2000);
+    const line = '['+marker+'] '+text;
+    const node = completionNote(line,el);
+    assert.equal(node.tag, 'details');
+    assert.ok(!node.open);
+    assert.equal(node.replySource, line);
+    assert.equal(find(node,'summary')[0].text, label+' · 执行详情');
+    assert.equal(find(node,'div')[0].text, text);
+    assert.equal(find(node,'script').length, 0);
   }
-  assert.equal(completionNote('已完成', true, el).tag, 'div');
+  assert.equal(completionNote('[DONE] 已交付 · wave-short',el).tag, 'details');
+  for (const note of ['失败 · 无法启动服务','审批未生效','普通通知\n失败 · wave-other'])
+    assert.equal(completionNote('[NOTE] '+note,el).tag, 'div');
 });

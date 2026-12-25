@@ -118,8 +118,8 @@ export class TuiStreamStore {
   private readonly sessionLines = new Map<string, Fragment[]>();
   /** Only keep parsed blocks still present in the current member's viewport buffer. */
   private layoutCache = new Map<string, {rows: TranscriptRow[]; foldable: boolean}>();
-  private fullPlans = false;
-  private lastPlanStart = -1;
+  private expanded?: string;
+  private selectedFold?: string;
   private openedPlan?: string;
   /** Bounded per-agent historical pages loaded via `workspace.events_page` (preserved while browsing history). */
   private readonly sessionHistoryLines = new Map<string, TranscriptMessage[]>();
@@ -534,8 +534,8 @@ export class TuiStreamStore {
     this.emitPriority();
   }
 
-  note(agentId: string, text: string, completed = false): void {
-    this.appendLines(agentId, (completed ? '[DONE] ' : '[NOTE] ') + text);
+  note(agentId: string, text: string, waveReceipt = false): void {
+    this.appendLines(agentId, (waveReceipt ? '[DONE] ' : '[NOTE] ') + text);
     this.emitPriority();
   }
 
@@ -576,13 +576,13 @@ export class TuiStreamStore {
     }
   }
 
-  togglePlans(): void {
+  togglePlans(message?:string): void {
     const agent = this.getFocusedAgentId();
-    if (!agent || !this.getViewState().planView) return;
-    this.fullPlans = !this.fullPlans;
+    if (!agent || !this.getViewState().planView || !this.selectedFold) return;
+    const target=message ?? this.selectedFold;
+    this.expanded = this.expanded===target ? undefined : target;
     this.layoutCache.clear();
-    const rows = this.getCombinedLinesForAgent(agent);
-    this.scrollOffset = Math.max(0, rows.length - this.lastPlanStart - this.viewportHeight);
+    this.getCombinedLinesForAgent(agent,target);
     this.emitPriority();
   }
 
@@ -610,7 +610,7 @@ export class TuiStreamStore {
       scrollOffset: this.scrollOffset,
       focusedLines: focusedRows.map(rowText),
       focusedRows,
-      planView: focusedAgentId && this.lastPlanStart >= 0 ? (this.fullPlans ? 'full' : 'brief') : undefined,
+      planView: focusedAgentId && this.selectedFold ? (this.expanded===this.selectedFold ? 'full' : 'brief') : undefined,
       totalFocusedLines: combined.length,
       pendingApprovals: [...this.pendingApprovals.values()],
       pendingUserInputs: [...this.pendingUserInputs.values()],
@@ -620,12 +620,12 @@ export class TuiStreamStore {
     return this.cachedViewState;
   }
 
-  private getCombinedLinesForAgent(agentId: string): TranscriptRow[] {
+  private getCombinedLinesForAgent(agentId: string, anchor?:string): TranscriptRow[] {
     const history = this.sessionHistoryLines.get(agentId) ?? [];
     const live = this.messages(agentId, this.maxLinesPerSession);
     const next: typeof this.layoutCache = new Map();
     const rows: TranscriptRow[] = [];
-    this.lastPlanStart = -1;
+    const folds:{message:string;start:number;end:number}[]=[];
     const latest = live.at(-1)?.text.startsWith('── turn.') ? live.at(-2) : live.at(-1);
     const messages = [...history, ...live];
     const divider = [{ text: '┄'.repeat(Math.min(48, this.viewportWidth || this.maxCharsPerLine)), dimColor: true }];
@@ -635,11 +635,12 @@ export class TuiStreamStore {
       let layout = this.layoutCache.get(message) ?? next.get(message);
       if (!layout) {
         const preview = planPreview(message);
-        layout = {foldable: !!preview, rows: transcriptRows(!this.fullPlans && preview ? preview : message,
+        layout = {foldable: !!preview, rows: transcriptRows(message!==this.expanded && preview ? preview : message,
           this.viewportWidth || this.maxCharsPerLine)};
       }
       if (layout.foldable) {
-        this.lastPlanStart = rows.length;
+        if (layout.rows[0]) layout.rows[0].fold=message;
+        folds.push({message,start:rows.length,end:rows.length+layout.rows.length});
         if (this.viewportWidth && latest === entry && message !== this.openedPlan) {
           this.openedPlan = message;
           if (!this.scrollOffset) {
@@ -651,6 +652,12 @@ export class TuiStreamStore {
       next.set(message, layout);
       for (const row of layout.rows) rows.push(row);
     }
+    const start=anchor && folds.find(f=>f.message===anchor)?.start;
+    if (typeof start==='number') this.scrollOffset=Math.max(0,rows.length-start-this.viewportHeight);
+    const end=Math.max(1,rows.length-this.scrollOffset);
+    const visible=folds.filter(f=>f.start<end && f.end>end-this.viewportHeight);
+    this.selectedFold=(visible.find(f=>f.message===this.expanded) ?? visible.at(-1) ??
+      folds.reverse().find(f=>f.start<end))?.message;
     this.layoutCache = next;
     return rows;
   }
@@ -719,7 +726,9 @@ export class TuiStreamStore {
       text = tail.text + text;
       join = tail.join;
     }
-    for (const line of text ? text.split('\n') : []) {
+    // Keep the marker and the body together when paging the transcript, even for a long wave.
+    if (text.startsWith('[DONE] ')) lines.push({text,seq,turnId});
+    else for (const line of text ? text.split('\n') : []) {
       for (let start = 0; start < Math.max(1, line.length); start += limit) {
         lines.push({ text: line.slice(start, start + limit), join, seq, turnId });
         join = '';

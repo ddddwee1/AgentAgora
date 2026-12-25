@@ -452,6 +452,33 @@ it('keeps the user decision visible and opens the original report by mouse or ke
   expect(t.decide).not.toHaveBeenCalled();
 });
 
+it('folds each wave receipt without folding other notices or losing long bodies in the web feed', async () => {
+  const t=await terminal();
+  const text='失败 · 2 项中止待补交 · wave-example\n首份报告\n'+'内容\n'.repeat(240)+'最后一份报告';
+  t.store.note('chief','普通错误提示');
+  t.store.note('chief',text,true);
+  await delay(100);
+  expect(t.frame().join('')).toContain('普通错误提示');
+  expect(t.frame().join('')).toContain('失败 · 2 项中止待补交');
+  expect(t.frame().join('')).not.toContain('首份报告');
+  await t.click('o 全文');
+  expect(t.frame().join('')).toContain('首份报告');
+  await t.type('o');
+  expect(t.frame().join('')).not.toContain('首份报告');
+  expect(t.store.remoteTranscript('chief').lines).toEqual(['[NOTE] 普通错误提示','[DONE] '+text]);
+  t.store.note('chief','已交付 · wave-another\n另一份报告',true);
+  t.store.togglePlans();
+  expect(t.store.getViewState().focusedLines.join('')).toContain('另一份报告');
+  expect(t.store.getViewState().focusedLines.join('')).not.toContain('首份报告');
+  await delay(60);
+  await t.click('2 项中止待补交');
+  expect(t.frame().join('')).toContain('首份报告');
+  expect(t.frame().join('')).not.toContain('另一份报告');
+  expect(planPreview('[NOTE] 失败 · wave-123\n历史回执')).toContain('执行详情');
+  expect(planPreview('[NOTE] 失败 · 网络连接已断开')).toBeUndefined();
+  expect(t.send).not.toHaveBeenCalled();
+});
+
 it('extracts an explicit late decision from a long reply without changing history', async () => {
   const t = await terminal();
   const content='背景'.repeat(900)+'\n\n### 二、仍需你拍板的取舍\n\n选择发布版。\n\n### 三、测试\n\n补充材料';

@@ -90,6 +90,8 @@ export const TaskSchema = z.object({
   turnError: z.string().optional(),
   resumeOwner: z.boolean().optional(),
   replacedBy: z.string().optional(),
+  interrupted: z.boolean().optional(),
+  coverageReason: z.string().optional(),
   worktree: z.object({
     id: z.string(), phase: z.enum(['preparing', 'writing', 'approved', 'verifying']), issue: z.string().optional(),
   }).optional(),

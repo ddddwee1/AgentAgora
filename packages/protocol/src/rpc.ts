@@ -146,6 +146,13 @@ export const WaveRunSummarySchema = z.object({
   pendingReconciliations: z.array(z.string()).default([]),
   modelRequests: z.array(ModelHoldSchema).optional(),
   missingDeliveries: z.array(z.string()).optional(),
+  assessment: TaskSchema.shape.assessment,
+  exceptions: z.array(z.string()).optional(),
+  interruptions: z.object({
+    total: z.number().int().nonnegative(),
+    covered: z.number().int().nonnegative(),
+    unresolved: z.array(z.string()),
+  }).optional(),
   totalTurnsUsed: z.number().int().nonnegative(),
   activeDurationMs: z.number().int().nonnegative(),
 });
@@ -230,7 +237,7 @@ export const DaemonRpcRequestSchema = z
       ...methods('delivery', 'changes', 'commit'),
       ...methods('workspace', 'status', 'snapshot', 'events_page', 'attach'),
       ...methods('wave', 'run', 'summary', 'cancel'),
-      ...methods('task', 'report', 'retry', 'scratch', 'pause', 'unpause', 'cancel'),
+      ...methods('task', 'link', 'report', 'retry', 'scratch', 'pause', 'unpause', 'cancel'),
       'approval.decide',
       'user_input.answer',
       'reconcile.execute',

@@ -396,7 +396,7 @@ export class WaveDriver {
         prompt+=' | 上次交付 '+JSON.stringify({taskId:helper.followUp,evidenceRef:report.artifactId,
           version:report.versionRef,assessment:this.context.host.store.getSetting('assessment:'+report.attemptId),
           preview:report.evidence?.slice(0,384)})+'。按本次任务的范围和验收要求执行。';
-        if (helper.action==='review') prompt+='复审核对原问题、修复和影响范围。避免重审无关代码，发现新的实质风险可扩大范围。注明已关闭和仍存在的问题，非阻断建议单列。';
+        if (helper.action==='review') prompt+='复审核对原问题、修复和影响范围。复用未变部分的证据，新增阻断须说明对验收的实质影响和复现依据。注明已关闭和仍存在的问题，非阻断建议单列，不为润色再开一轮。';
       } else prompt+=' | 上次引用已变化，请重新核实，勿沿用原结论。';
     }
     if (helper?.action === 'review') {
@@ -472,6 +472,8 @@ export class WaveDriver {
         })) + '。直接用这里的 revision 改稿，结果中的 author 可直接复邀。';
         prompt += task.readOnly ? ' | 说明分歧，只列现在需要用户决定的问题。' :
           ' | 已收到协作结果。核对问题，继续原任务的剩余工作，完成全部要求再交付。';
+        if (results.some(r=>'assessment' in r && r.assessment))
+          prompt+=' | 区分阻断项和建议。复审沿用 followUp，聚焦未关闭的验收项和改动影响，已有充分证据的部分无需重复派单。';
       }
       if (results.some(r => 'evidenceRef' in r)) {
         prompt += ' | 长报告按需用 agora_context({evidenceRef}) 读取。';
@@ -480,6 +482,7 @@ export class WaveDriver {
     if (stopped.length) {
       prompt+=' | 必需成员本轮中断，未交付 '+JSON.stringify(stopped)+
         '。你是原负责人，先告知用户中止和影响。核对已完成操作、已有材料及清理状态。禁止重放被拒请求、规避限制、换人或换模型重试。'+
+        (role==='chief' ? '若同一职责已有独立完成、通过并采纳的交付，可用 agora_collaborate 的 link，taskIds:[中止编号,交付编号]，text 写明逐项覆盖依据。仅关联现有证据，不派单。' : '')+
         '继续原授权内不受影响的工作，已交付结果不重跑。closed 表示再次中止，不再派发。其余仅原成员另有独立且允许的工作能补足原职责时，'+
         '用同一 action 单独派单，required:true 与 taskIds:[中断任务编号] 显式关联。无关工作不能替代，未核实项保留标记，无法满足验收就如实列出缺口。';
     }

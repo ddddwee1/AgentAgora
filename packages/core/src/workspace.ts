@@ -307,10 +307,7 @@ export class UserWorkspace {
         worktreeIssue: org.parallel.state(t.taskId)?.issue,
         worktrees: store.listWorktreeRecords({ taskId: t.taskId }).map(w => ({ id: w.worktreeId, status: w.status })) };
     });
-    const flags=new Set(deliveries.filter(d=>!d.replacedBy).flatMap(d=>d.assessment ?? []));
-    if ([...flags].some(v=>v!=='passed')) flags.delete('passed');
-    const assessment=[...flags];
     const recovery = interruptedOwner(store,waveId);
-    return { ...summary, ...(recovery && {resumeOwner:recovery.owner.taskId}), deliveries, ...(assessment.length && {assessment}) };
+    return { ...summary, ...(recovery && {resumeOwner:recovery.owner.taskId}), deliveries };
   }
 }

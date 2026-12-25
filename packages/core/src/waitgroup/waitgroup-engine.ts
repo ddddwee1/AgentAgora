@@ -149,8 +149,11 @@ export function returnStoppedHelper(store: WorkspaceStateStore, child: StoredTas
 
 export function interruptedAssignments(store:WorkspaceStateStore,owner:StoredTask) {
   const failures=store.listTasks({waveId:owner.waveId,status:'failed'});
-  return failures.filter(t=>t.helper?.parent===owner.taskId &&
-    t.helper.parentRevision===owner.revision && t.helper.replacement==='pending').map(t=>({
+  const pending=failures.filter(t=>t.helper?.parent===owner.taskId &&
+    t.helper.parentRevision===owner.revision && t.helper.replacement==='pending');
+  if (!pending.length) return [];
+  const facts=store.deliveryFacts(store.listTasks({waveId:owner.waveId}),owner.waveId);
+  return pending.filter(t=>!facts.get(t.taskId)?.replacedBy).map(t=>({
     taskId:t.taskId,agent:t.assignee,action:t.helper!.action,
     ...(failures.some(p=>p.helper?.replacement===t.taskId) && {closed:true}),
     reason:store.getSetting<string>('turnError:'+t.taskId) ?? '成员中断，未交付，按受限处理',

@@ -9,7 +9,7 @@ import { InteractionsStore } from './interactions.js';
 import { CollaborationStore } from './collaboration.js';
 import { WorktreeStore } from './worktrees.js';
 import { WorkspaceStore } from './workspace.js';
-import { reviewMaterial } from '../runtime/review-material.js';
+import { resolveDeliveries, type DeliveryFacts } from './delivery.js';
 import type { StoredTask } from './records.js';
 import type { AutomaticTree } from '../worktree/automatic-tree.js';
 
@@ -59,13 +59,13 @@ export class WorkspaceStateStore extends SqlStore {
   // records participation, never approval of the parent's final version.
   deliveryFacts(tasks: StoredTask[], waveId?: string) {
     const byId = new Map(tasks.map(t => [t.taskId, t]));
-    const facts = new Map<string, Pick<Task, 'deliveryState' | 'checksPassed' | 'requestedBy' | 'reviewers' | 'assessment' | 'replacedBy' | 'summary'> & {artifactId?: string}>();
+    const facts = new Map<string,DeliveryFacts>();
     for (const t of tasks) facts.set(t.taskId, t.helper ? {requestedBy:byId.get(t.helper.parent)?.assignee} : {});
     const rows = this.db.prepare(`SELECT a.task_id, a.artifact_id, a.verdict, a.checks_passed, substr(a.evidence,1,180) AS summary,
         (SELECT value FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='assessment:' || a.attempt_id) AS assessment
       FROM artifacts a JOIN tasks t ON a.task_id=t.task_id AND a.workspace_id=t.workspace_id
       JOIN attempts e ON e.attempt_id=a.attempt_id AND e.workspace_id=t.workspace_id AND e.task_id=t.task_id
-      WHERE t.workspace_id=? AND e.task_revision=t.revision AND t.status='succeeded'
+      WHERE t.workspace_id=? AND e.task_revision=t.revision AND e.status='succeeded' AND t.status='succeeded'
         ${waveId ? 'AND t.wave_id=?' : ''} ORDER BY a.created_at,a.rowid`);
     for (const row of rows.iterate(this.workspaceId, ...(waveId ? [waveId] : []))) {
       const entry = facts.get(String(row.task_id));
@@ -85,35 +85,7 @@ export class WorkspaceStateStore extends SqlStore {
       const reviewers = facts.get(parent.taskId)!.reviewers ??= [];
       if (!reviewers.includes(assignee)) reviewers.push(assignee);
     }
-    // Only a linked, delivered result may supersede a prior assessment.
-    // The original report, checks and attempt remain available in history.
-    for (const task of tasks) {
-      const entry=facts.get(task.taskId)!;
-      const replacement=task.helper?.replacement;
-      if (replacement && replacement!=='pending') {
-        const later=facts.get(replacement);
-        if (later?.artifactId && later.checksPassed!==false && !later.assessment?.includes('failed') &&
-            this.listDependencies({targetTaskId:replacement}).some(d=>d.stage==='adopted' && d.requesterTaskId===task.helper!.parent))
-          entry.replacedBy=replacement;
-      }
-      if (!task.helper?.followUp || !entry.artifactId || !entry.assessment?.length ||
-          entry.assessment.some(a=>a!=='passed') || entry.checksPassed===false ||
-          !['accepted','delivered'].includes(entry.deliveryState??'')) continue;
-      const art=this.getArtifact(entry.artifactId);
-      if (!art || reviewMaterial(this,task,art.attemptId)?.needsReview) continue;
-      // A second failed recheck can itself be followed by a successful one.
-      // Walk only the explicit chain of unchanged receipts for this assignment.
-      let link=task.helper;
-      while (link.followUp && link.priorArtifact) {
-        const previous=byId.get(link.followUp);
-        const prior=facts.get(link.followUp);
-        if (!previous?.helper || prior?.artifactId!==link.priorArtifact || prior.replacedBy ||
-            previous.assignee!==task.assignee || previous.waveId!==task.waveId || previous.projectId!==task.projectId ||
-            (prior.checksPassed===false && entry.checksPassed!==true)) break;
-        prior.replacedBy=task.taskId;
-        link=previous.helper;
-      }
-    }
+    resolveDeliveries(this,byId,facts);
     return facts;
   }
 

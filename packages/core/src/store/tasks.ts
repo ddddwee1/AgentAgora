@@ -93,6 +93,11 @@ export abstract class TasksStore extends SqlStore {
     return this.getTask(taskId)!;
   }
 
+  // Adding evidence is not new work. Preserve the original task's timestamp and position in history.
+  recordCoverage(task: StoredTask, coverage: NonNullable<StoredTask['helper']>['coverage']) {
+    this.patch('tasks','task_id',task.taskId,{helper:{...task.helper!,coverage}},['helper'],task.updatedAt);
+  }
+
   recordReviewRead(task: StoredTask, attemptId: string, revision: number) {
     const {helper} = task;
     if (helper?.action !== 'review' || !helper.itemId ||

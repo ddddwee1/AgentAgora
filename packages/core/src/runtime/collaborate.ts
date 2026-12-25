@@ -64,7 +64,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       wave.cancelledByUser || store.getSetting<string[]>('org.frozen')?.includes(projectId))
     deny('Project or goal is not active');
   const action = String(args.action);
-  if (!['ask','review','delegate','message','wait','continue','blocked','adjust','claim','release'].includes(action)) invalid('INVALID_ACTION','未知协作操作');
+  if (!['ask','review','delegate','message','wait','continue','blocked','adjust','claim','release','link'].includes(action)) invalid('INVALID_ACTION','未知协作操作');
   if (args.scopeId !== undefined || args.team !== undefined || args.targetDir !== undefined ||
       (args.projectId && args.projectId!==projectId)) invalid('INVALID_SCOPE','任务内请用完整成员名指定同伴');
   if (args.readOnly !== undefined && typeof args.readOnly!=='boolean') invalid('INVALID_SCOPE','readOnly 应为布尔值');
@@ -81,6 +81,12 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   }
   const { replayed, result } = store.executeIdempotentCommand({ actorKey, commandId, commandType: 'collaborate',
     payload: { ...args, attemptId: active.attemptId }, handler: () => {
+      if (action === 'link') {
+        if (actor.role!=='chief') deny('仅 Chief 可关联本目标已有交付');
+        const ids=names(args.taskIds);
+        if (ids.length!==2) invalid('INVALID_EVIDENCE','taskIds 依次填写中止任务和后续交付编号');
+        return org.waveTracker.linkEvidence(actorKey,ids[0]!,ids[1]!,messageText(args),taskId);
+      }
       if (action === 'adjust') {
         const ids=names(args.taskIds);
         if (args.pause!==undefined && typeof args.pause!=='boolean') invalid('INVALID_PAUSE','pause 应为布尔值');
@@ -272,7 +278,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         if (interrupted.some(t=>t.acceptanceCriteria.trim()===goal.trim()))
           deny('不会重放已中断的请求。仅继续允许的独立工作，保留未完成事项。');
         const returned = args.taskIds===undefined ? undefined : interrupted.find(t=>names(args.taskIds).includes(t.taskId));
-        if (returned && (returned.helper?.replacement!=='pending' || interrupted.some(t=>t.helper?.replacement===returned.taskId)))
+        if (returned && (returned.helper?.replacement!=='pending' || returned.helper.coverage || interrupted.some(t=>t.helper?.replacement===returned.taskId)))
           deny('已有后续任务或再次中止，不再派发。保留未完成项并向用户说明。');
         if (returned && (members.length!==1 || names(args.taskIds).length!==1 || returned.assignee!==m.agentId ||
             returned.helper!.action!==action || returned.projectId!==projectId || !(args.required ?? write)))

@@ -32,6 +32,8 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   project add <project> <path> | project pause|resume|archive <project>
   worker add|pause|resume|retire <project> <agent>
   message <agent> "instruction" | inbox list|reconcile <msgId> <agent> --action <confirm|requeue> [--generation <n>]
+  task link <interrupted> <delivery> --message "coverage evidence"
+  status --wave <id>             Reassess recorded evidence without running agents
   task report|pause|resume|scratch|retry|cancel <task>   resume --run continues a stopped owner
   cancel <wave> | answer <input> "reply" | approve|deny <approval>
   changes [--project <id>] | commit <file>... --message "summary" [--project <id>]
@@ -172,6 +174,11 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
         retire: action === 'retire',
       });
     case 'task':
+      if (action==='link') {
+        if (!id || !value || args.length!==4 || flags.run || typeof flags.message!=='string')
+          throw new Error('task link <中止任务> <已交付任务> --message "覆盖依据"');
+        return output('task.link',{taskId:id,proofId:value,reason:flags.message});
+      }
       if (!action || !['report', 'pause', 'resume', 'scratch', 'retry', 'cancel'].includes(action) || !id) throw new Error('task report|pause|resume|scratch|retry|cancel <id>');
       if (flags.run && action!=='resume') throw new Error('--run 仅适用于 task resume');
       return output('task.' + (action === 'resume' ? 'unpause' : action), { taskId: id, ...(flags.run===true && {run:true}) });

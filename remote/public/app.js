@@ -599,6 +599,7 @@ function taskCard(task) {
     task.startupError && p(task.startupError, 'danger'),
     task.turnError && p(task.turnError, 'danger'),
     task.replacedBy && p('关联后续任务 '+task.replacedBy),
+    task.coverageReason && p('补交依据  '+task.coverageReason),
     task.resumeOwner && p('接续时只唤醒负责人，保留已交付结果。'),
     task.readOnly && tag('只读任务'),
     task.worktree && p(`${task.worktree.id} · ${WORKTREE_PHASES[task.worktree.phase]}`),
@@ -635,12 +636,13 @@ function goalCard(g,tasks) {
   meter.setAttribute('aria-label','本目标已交付任务');
   const byId=new Map(tasks.map(t=>[t.taskId,t]));
   const rows=g.highlights.map(id=>byId.get(id)).filter(Boolean);
-  const tone=['失败','待处理','有例外'].includes(g.label)?'warn':'good';
+  const tone=g.exceptions || ['失败','待处理','有例外'].includes(g.label)?'warn':'good';
   return div('goalCard',
     div('row',el('b','','目标概览'),gap(),tag(g.label,tone)),
     byId.has(g.rootId) ? button(g.title,()=>openTask(byId.get(g.rootId)),'goalTitle')
       : el('h3','goalTitle',g.title),
     el('small','goalTime'),meter,
+    ...(g.history || g.exceptions ? [el('small','',[g.history,g.exceptions && g.exceptions+' 份验收有例外'].filter(Boolean).join(' · '))] : []),
     div('goalNumbers',el('span','','已交付 '+g.delivered+'/'+g.total),
       el('span','','活跃 '+g.active+'/'+g.members),el('span','','等待 '+g.waiting)),
     ...rows.map(t=>{
@@ -946,8 +948,8 @@ function renderChat(n) {
   const rows = state.lines.map((line, i) => {
     if (line.startsWith('── turn.')) return div('event', TURN_EVENTS[line.match(/turn\.(\w+)/)?.[1]] || '处理结束');
     if (line.startsWith('› ')) return div('message mine', div('bubble', markdown(line.replace(/^› (\[human_override\] )?/, ''))));
-    if (line.startsWith('[DONE] ')) return div('message', completionNote(line.slice(7), mobile.matches, el));
-    if (line.startsWith('[NOTE] ')) return div('message', div('literal', line.slice(7)));
+    if (line.startsWith('[DONE] ') || line.startsWith('[NOTE] '))
+      return div('message', completionNote(line, el));
     const body = markdown(line.replace(/^\[FINAL[^\]]*\] /, ''), line.startsWith('[FINAL'));
     return div(dividers.has(i) ? 'message continuation' : 'message', avatar(n),
       div('bubble', el('strong', '', name(agent)), body));
@@ -1020,7 +1022,7 @@ function taskRow(t) {
     (t.status === 'ready' || t.status === 'awaiting_human') && '等待重选模型';
   const info = reason || (t.resource?.held && t.resource.name) || t.deliveryLabel || (t.parentTaskId && t.requestedBy && '来自 '+name(t.requestedBy)) || t.projectId;
   const row = button(div('taskBody',
-    div('taskHeadline',el('b','',briefTitle(t.title)),tag(t.replacedBy?'已接续':taskLabel(t),status)),
+    div('taskHeadline',el('b','',briefTitle(t.title)),tag(taskLabel(t),status)),
     div('taskLine',el('strong','',name(t.assignee)),el('span','taskInfo',info),el('time')),
     summary && summary !== t.title && el('span','taskSnippet',summary)),
     () => openTask(t),'taskRow '+status);

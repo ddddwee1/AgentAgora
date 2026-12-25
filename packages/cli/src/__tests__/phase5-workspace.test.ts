@@ -7,7 +7,7 @@ import { startOrgTreeTui, inputViewport } from '../tui/index.js';
 import { dirname, join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { AdapterCapabilityError, evaluateIsolationCapabilities } from '@agora/adapters';
-import { commandReceipt, taskLabel } from '../tui/results.js';
+import { commandReceipt, goalOverview, taskLabel } from '../tui/results.js';
 import { conversationPage } from '../tui/history.js';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
 import { allowedChecks, type AgoraOrchestrator, ManualClock, openWorkspace } from '@agora/core';
@@ -2183,6 +2183,9 @@ it.each([true,false])('keeps conflicting review verdicts visible until a linked 
   const r=await a.cli('auto','review changes','--chief');
   expect(r.data.status).toBe('succeeded');
   expect(r.data.assessment).toEqual(linked?['passed']:['failed']);
+  const summary=(await a.cli('status','--wave',r.data.waveId,'--json')).data;
+  expect(summary.exceptions??[]).toHaveLength(linked?0:2);
+  expect(goalOverview(a.org.buildWorkspaceSnapshot().tasks)?.label).toBe(linked?'已交付':'已交付 · 验收有例外');
   expect(r.data.deliveries[1].assessment).toEqual(['failed']);
   expect(!!r.data.deliveries[1].replacedBy).toBe(linked);
   expect(!!r.data.deliveries[2].replacedBy).toBe(linked);
@@ -2288,6 +2291,92 @@ it.each(['separate','batch','follow-up','repeated'] as const)('notifies only the
   if(grouped)expect(prompts).toHaveLength(2);
   if(mode==='repeated')expect(prompts.join('')).toContain('"closed":true');
   expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
+},10000);
+
+it.each(['followUp','chief','operator'] as const)('settles interruptions from the final adopted evidence via %s without replay',async mode=>{
+  const a=await setup(true,false);
+  let stopped='',first='',passed='',review=0,calls=0;
+  const errors:unknown[]=[];
+  a.turns.mockImplementation(async c=>{
+    try {
+      const actor=c.hostSessionId.split(':')[1]!;
+      const id=/\[\[agora:done:(task-[\w-]+)/.exec(c.prompt)![1]!;
+      let verdict='passed';
+      if (actor==='chief') {
+        const assign=(agent:string,text:string,args:Record<string,unknown>={})=>
+          a.collaborate(actor,{action:'review',agent,required:true,text,...args}).taskIds[0]!;
+        if (++calls===1) stopped=assign('reader','review the draft');
+        else if (calls===2) {
+          expect(c.prompt).toContain(stopped);
+          first=mode==='followUp' ? assign('reader','check the revised document',{taskIds:[stopped]})
+            : assign('peer','verify the independent delivery');
+        } else if (calls===3) {
+          if(mode==='chief') expect(()=>a.collaborate(actor,{action:'link',taskIds:[stopped,first],text:'no'})).toThrow(/通过/);
+          passed=assign(mode==='followUp'?'reader':'peer','confirm the fixes',{followUp:first});
+        } else if (mode==='chief') {
+          expect(a.collaborate(actor,{action:'link',taskIds:[stopped,passed],text:'same document and checklist'}))
+            .toMatchObject({taskId:stopped,replacedBy:passed});
+        }
+      } else if (++review===1) {
+        c.emit({type:'turn.failed',code:'CODEX_CYBER_POLICY',message:'private details',hostSessionId:c.hostSessionId,
+          turnId:c.turnId,retriable:false,timestamp:100});
+        return;
+      } else if (review===2) verdict='failed';
+      c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:100,
+        finalText:'report '+review+'\n[[agora:done:'+id+'|'+verdict+']]'});
+    } catch(e){errors.push(e);throw e;}
+  });
+  const run=await a.cli('auto','verify documents','--chief');
+  expect(errors).toEqual([]);
+  const waveId=run.data.waveId;
+  expect(run.data.status).toBe(mode==='operator'?'failed':'succeeded');
+  const before=a.turns.mock.calls.length;
+  const attempt=a.org.store.listAttempts(stopped);
+  const stoppedAt=a.org.store.getTask(stopped)!.updatedAt;
+  if (mode==='operator') {
+    a.clock.advance(60_000);
+    expect(run.data.interruptions).toEqual({total:1,covered:0,unresolved:[stopped]});
+    expect(commandReceipt(['auto'],run.out)).toContain('中止待补交');
+    const link=(id:string,why='same document and checklist')=>a.cli('task','link',stopped,id,'--message',why);
+    expect((await link(first)).code).not.toBe(0);
+    expect((await link(passed,' ')).code).not.toBe(0);
+    expect((await link(run.data.deliveries[0].taskId)).code).not.toBe(0);
+    expect(a.org.waveTracker.evaluateWaveSummary(waveId).status).toBe('failed');
+    expect(a.org.store.getTask(stopped)?.helper?.coverage).toBeUndefined();
+    const linked=await link(passed);
+    expect(linked.data).toMatchObject({replacedBy:passed,summary:{status:'succeeded'}});
+    expect((await link(passed)).code).not.toBe(0);
+    await a.restart();
+  } else {
+    expect(run.data.assessment).toEqual(['passed']);
+    expect(commandReceipt(['auto'],run.out)).toContain('1 项中止已补齐');
+  }
+  const result=await a.cli('status','--wave',waveId,'--json');
+  expect(result.data).toMatchObject({status:'succeeded',exitCode:0,interruptions:{total:1,covered:1,unresolved:[]}});
+  expect(goalOverview(a.org.buildWorkspaceSnapshot().tasks)).toMatchObject({label:'已交付',history:'1 项中止已补齐'});
+  const report=(await a.cli('task','report',stopped)).data.report;
+  expect(report).toMatchObject({interrupted:true,status:'failed',replacedBy:passed});
+  expect(report.turnError).toContain('cyber_policy');
+  if(mode!=='followUp') expect(report.coverageReason).toBe('same document and checklist');
+  const {store}=a.org;
+  expect(store.getTask(stopped)?.updatedAt).toBe(stoppedAt);
+  expect(store.listDependencies({targetTaskId:stopped})[0]!.stage).toBe('rejected');
+  expect(store.listAttempts(stopped)).toEqual(attempt);
+  expect(a.turns.mock.calls.length).toBe(before);
+  const tasks=store.listTasks({waveId});
+  expect(store.deliveryFacts([...tasks].reverse(),waveId).get(stopped)?.replacedBy).toBe(passed);
+  for (const patch of [{required:false},{projectId:'other'},{projectEpoch:2},{waveId:'unrelated'},
+    {helper:{...store.getTask(passed)!.helper!,parentRevision:2}},
+    {helper:{...store.getTask(passed)!.helper!,itemId:'other'}}]) {
+    const changed=tasks.map(t=>t.taskId===passed ? {...t,...patch} : t);
+    expect(store.deliveryFacts(changed,waveId).get(stopped)?.replacedBy).toBeUndefined();
+  }
+  const art=store.listArtifacts(passed)[0]!;
+  store.setSetting('assessment:'+art.attemptId,['unverified']);
+  expect(a.org.waveTracker.evaluateWaveSummary(waveId).status).toBe('failed');
+  store.setSetting('assessment:'+art.attemptId,['passed']);
+  store.updateDependency(store.listDependencies({targetTaskId:passed})[0]!.requestId,{stage:'rejected'});
+  expect(a.org.waveTracker.evaluateWaveSummary(waveId).status).toBe('failed');
 },10000);
 
 it('reports an optional refusal without turning it into required work or repeating it',async()=>{

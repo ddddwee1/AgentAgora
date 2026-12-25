@@ -41,6 +41,8 @@ export function classifyTuiEventRefresh(eventType: string): 'snapshot' | 'status
     eventType === 'resource.changed' ||
     eventType === 'turn.message_final' ||
     eventType === 'task.checked' ||
+    eventType === 'task.evidence_linked' ||
+    eventType === 'wave.status_changed' ||
     eventType === 'turn.started' ||
     eventType === 'task.created' ||
     eventType === 'task.updated' ||
@@ -211,7 +213,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     let delivered = false;
     let failure: string | undefined;
     let intervention = false;
-    let completed = false;
+    let waveReceipt = false;
     let feedback: string | undefined;
     const output = (value: string) => { if (!closed) store?.note(target, value.trimEnd()); };
     const auto = args[0] === 'auto';
@@ -226,13 +228,13 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
           summary.status === 'succeeded' && summary.exitCode === 0 &&
           summary.reason === 'completed' && !!summary.deliveries?.some(d => d.status === 'succeeded') &&
           !summary.deliveries.some(d=>!d.replacedBy && (d.checksPassed===false || d.assessment?.includes('failed')));
-        completed = delivered && !failure && !!summary.deliveries?.every(d => d.replacedBy || d.status === 'succeeded' &&
-          !d.worktreeIssue && !d.assessment?.some(v=>v!=='passed'));
+        waveReceipt = !!summary.waveId && summary.exitCode!==undefined && !summary.answer && !args.includes('--json') &&
+          (auto || args[0]==='status' || args[0]==='task');
       },
       stdout: value => {
         const receipt = commandReceipt(args, value, target);
         if (intervention) feedback = receipt;
-        else if (receipt && !closed) store?.note(target, receipt, completed);
+        else if (receipt && !closed) store?.note(target, receipt, waveReceipt);
       },
       stderr: output,
     });

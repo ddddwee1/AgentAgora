@@ -1372,7 +1372,10 @@ dialog::backdrop {
   color: var(--mint);
 }
 .replyDetails.completion { width: 100%; min-width: 0; margin: 0; border: 0; }
-.replyDetails.completion > summary { color: var(--muted); }
+.replyDetails.completion > summary { color: var(--muted); overflow-wrap: anywhere; }
+.replyDetails.completion.failed > summary { color: var(--bad); }
+.replyDetails.completion.attention > summary { color: var(--amber); }
+.replyDetails.completion[open] > .literal { padding: 4px 0 4px 12px; border-left: 2px solid var(--line); }
 .replyDetails > summary:focus-visible { outline: 2px solid var(--mint); }
 
 .libraryQuery {
