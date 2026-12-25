@@ -1,22 +1,13 @@
-import { fields } from '../support.js';
-import { realpathSync } from 'node:fs';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { fields, placeKey } from '../support.js';
+import { resolve, sep } from 'node:path';
 import { type Clock, SystemClock } from '../clock.js';
 import { DirectoryLockError } from '../errors.js';
 import type { DirectoryLockRecord, WorkspaceStateStore } from '../store/state-store.js';
 
+// A not-yet-created child can still be under a symlinked, locked parent, and `new` is `NEW` where the disk ignores case.
 function canonicalizeDir(targetDir: string): string {
-  let path = resolve(targetDir);
-  const suffix: string[] = [];
-  // A not-yet-created child can still be under a symlinked, locked parent.
-  for (;;) {
-    try { return join(realpathSync(path), ...suffix); }
-    catch {
-      if (dirname(path) === path) return resolve(targetDir);
-      suffix.unshift(basename(path));
-      path = dirname(path);
-    }
-  }
+  try { return placeKey(targetDir); }
+  catch { return resolve(targetDir); }
 }
 
 function overlaps(a: string, b: string) {
@@ -68,7 +59,7 @@ export class GlobalDirectoryLockCoordinator {
 
   tryAcquire(lock: DirectoryLockRecord, compatible?: (held:DirectoryLockRecord)=>boolean): void {
     const canonical = canonicalizeDir(lock.targetDir);
-    assertAvailable(canonical, this.inspect(canonical,compatible));
+    assertAvailable(resolve(lock.targetDir), this.inspect(canonical,compatible));
     this.record(canonical, lock);
   }
 

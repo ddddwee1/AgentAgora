@@ -11,6 +11,7 @@ import {
   isPlainRecord,
   readOwnRecord,
   setYamlPathIsolated,
+  yamlText,
 } from './yaml-config.js';
 import {
   AgentTemplateConfigSchema, EngineKindSchema, EnginesSchema, ModelScopeSchema, parseAgoraConfig,
@@ -188,7 +189,7 @@ export class MemberModels {
       const { model, effort } = concrete(config, choice);
       const fallbacks = getResolvedPath(beforeRaw, [...path, 'fallbacks']);
       setYamlPathIsolated(doc, path, engine ? { model, effort } : { ...choice, ...(fallbacks !== undefined ? { fallbacks } : {}) });
-      updatedContent = doc.toString();
+      updatedContent = yamlText(doc, original);
       effectiveRaw = YAML.parse(updatedContent, { maxAliasCount: MAX_YAML_ALIAS_COUNT });
       assertNonTargetFieldsUnchanged(beforeRaw, effectiveRaw, [path]);
     }

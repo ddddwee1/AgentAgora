@@ -3,7 +3,7 @@ import { required, conflict, invalid, deny, fields } from '../support.js';
 import type { AutomaticTree } from './automatic-tree.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { type ActorKey, type AgentPrincipal, formatAgentActorKey, type WorktreeReconcileAction, type WorktreeRecord } from '@agora/protocol';
 export type { WorktreeReconcileAction };
 import { type Clock, SystemClock } from '../clock.js';
@@ -17,7 +17,7 @@ import type {
 } from '../store/state-store.js';
 import {
   runGit, gitReason, probeGit, readGitBranchState, hasGitInProgressOperation, isAncestor, alreadyMerged, verifyRemoval,
-  verifyPrepareDepsReceipt, isProcessAlive,
+  verifyPrepareDepsReceipt, isProcessAlive, filesInTheWay, gitWorkingDirectories,
 } from './git.js';
 import { assertAffectedMergeTargetsValid, requireReacceptance, settled } from './reacceptance.js';
 export { runGit } from './git.js';
@@ -656,6 +656,28 @@ export class WorktreeManager {
     }
   }
 
+  /**
+   * Releases the directories of commits that the daemon could not see through. No task and no record belongs to them,
+   * so nobody could decide about them, and nobody has to: Git finishes the commit alone or leaves the branch as it was.
+   * Returns whether Git still works on one.
+   */
+  releaseInterruptedCommits(): boolean {
+    let busy = false, working: string[] | undefined | null = null;
+    for (const { intentId, targetDir, writeGeneration } of this.store.listDirectoryLocks()) {
+      if (!intentId.startsWith('commit-') || this.store.getExecutionIntent(intentId)) continue;
+      // A Git process that works there: its hooks may still run, after Git has given up the index. After a power cut
+      // none does, and a leftover index.lock stays for Git to name when it is next used.
+      working ??= gitWorkingDirectories();
+      const top = probeGit(targetDir, ['rev-parse', '--show-toplevel']) ?? resolve(targetDir);
+      const index = probeGit(targetDir, ['rev-parse', '--git-path', 'index.lock']);
+      const running = working ? working.some(dir => dir === top || dir.startsWith(top + sep))
+        : !!index && existsSync(resolve(targetDir, index));
+      if (running) busy = true;
+      else this.lockManager.release(targetDir, writeGeneration, { intentId });
+    }
+    return busy;
+  }
+
   private commitPaths(cwd: string, projectId: string, files: string[], message: string, actor: string) {
     if (!files.length || !message.trim() || files.some(f => typeof f !== 'string' || !f.trim() ||
       f.startsWith('/') || f.split('/').some(s => !s || s === '.' || s === '..' || s === '.git'))) {
@@ -921,6 +943,9 @@ export class WorktreeManager {
       if (wtStatus.length) conflict('WORKTREE_DIRTY', '请先提交副本修改');
       if (!requiredApprovedSha || wtHead !== requiredApprovedSha)
         conflict('APPROVED_SHA_MISMATCH', '副本已改变，不能合并未确认的提交');
+      const files = filesInTheWay(wt.repoRoot, requiredApprovedSha);
+      if (files.length) conflict('MERGE_WOULD_OVERWRITE', '合并会覆盖没有纳入 Git 的文件 ' + files.slice(0, 5).join('、') +
+        (files.length > 5 ? ' 等 ' + files.length + ' 个' : '') + '。请先移走或改名，再继续目标');
       return {
         originalBranch,
         originalHeadSha,

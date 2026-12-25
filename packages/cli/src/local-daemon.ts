@@ -1,5 +1,5 @@
-import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { versionOf } from './upgrade/state.js';
+import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { claimDaemon, versionOf } from './upgrade/state.js';
 import { delimiter, join } from 'node:path';
 import { AgoraDaemonServer } from '@agora/daemon';
 import { AgyAcpAdapter, CodexAppServerAdapter } from '@agora/adapters';
@@ -17,31 +17,27 @@ function installed(binary: string) {
   });
 }
 
-function claim() {
-  try {
-    writeFileSync(lock, String(process.pid), { flag: 'wx' });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-    const pid = Number(readFileSync(lock, 'utf8'));
-    if (!Number.isSafeInteger(pid) || pid < 1) process.exit(0);
-    try { process.kill(pid, 0); process.exit(0); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
-    }
-    rmSync(lock, { force: true });
-    writeFileSync(lock, String(process.pid), { flag: 'wx' });
-  }
-  process.on('exit', () => {
-    if (existsSync(lock) && readFileSync(lock, 'utf8') === String(process.pid)) rmSync(lock, { force: true });
-  });
-}
-
-claim();
+if (!claimDaemon(home)) process.exit(0);
+process.on('exit', () => {
+  if (existsSync(lock) && readFileSync(lock, 'utf8') === String(process.pid)) rmSync(lock, { force: true });
+});
 const noEngine = 'Install codex or agy, then run agora doctor';
 const loaded: AgoraOrchestrator[] = [];
 const database = (workspaceId: string) => join(workspaces, workspaceId, 'state.sqlite');
+/** A database that a rollback moved aside, where the workspace has none any more. A new, empty one would hide it. */
+const leftAside = (workspaceId: string) => {
+  if (existsSync(database(workspaceId))) return;
+  let names: string[];
+  try { names = readdirSync(join(workspaces, workspaceId)).filter((name) => name.endsWith('.replaced')); }
+  catch { return undefined; }
+  // The database itself rather than its -wal or -shm file, which belong next to it under their own names.
+  return names.find((name) => name.startsWith('state.sqlite.')) ?? names[0];
+};
 function load(workspaceId: string, rootDir: string, configFile?: string) {
   const dbPath = database(validName(workspaceId, 'workspace ID'));
-  const existing = existsSync(dbPath);
+  const existing = existsSync(dbPath), aside = leftAside(workspaceId);
+  if (aside) throw new Error(`工作区 ${workspaceId} 没有数据文件，只有升级回滚时移开的 ${join(workspaces, workspaceId, aside)}。` +
+    '确认后把数据库改回 state.sqlite，同一次移开的 -wal 文件改回 state.sqlite-wal，即可继续使用；要从头开始，先移走这些文件。');
   const providers = {
     ...(installed('codex') ? { 'codex-app-server': new CodexAppServerAdapter() } : {}),
     ...(installed('agy') ? { 'agy-acp': new AgyAcpAdapter() } : {}),
@@ -74,7 +70,7 @@ async function shutdown() {
 process.on('SIGTERM', () => void shutdown());
 process.on('SIGINT', () => void shutdown());
 // Rebuild all workspace locks before the first new dispatch.
-const saved = readdirSync(workspaces).filter(id => existsSync(database(id)));
+const saved = readdirSync(workspaces).filter(id => existsSync(database(id)) || leftAside(id));
 // A PATH without engines is a fault of this process, not of a workspace. End here, so that a start from another shell can work.
 if (saved.length && !installed('codex') && !installed('agy')) throw new Error(noEngine);
 for (const id of saved) {

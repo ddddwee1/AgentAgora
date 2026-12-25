@@ -254,14 +254,12 @@ describe('worktree journal', () => {
         taskId: t1.taskId,
         agentId: 'core/pm',
       });
-      // Delete the branch ref after creation -> git merge fails without MERGE_HEAD / conflicted files!
-      // Instead simulate by creating a conflicting file AND making repoRoot un-mergeable via untracked collision!
       writeFileSync(join(wt.worktreePath, 'clash.txt'), 'from worktree\n');
       git(wt.worktreePath, 'add', 'clash.txt');
       git(wt.worktreePath, 'commit', '-m', 'add clash');
       pinCheckout(env.org,wt);
-      // Place an untracked file with the same name in repoRoot -> git merge refuses with non-conflict error (0 unmerged files)!
-      writeFileSync(join(env.root, 'clash.txt'), 'untracked local user file\n');
+      // Git refuses an unsigned commit without leaving a merge or a conflict behind.
+      git(env.root, 'config', 'merge.verifySignatures', 'true');
 
       expect(() =>
         env.org.worktreeManager.mergeWorktree(pm, 'merge-untracked-clash', { worktreeId: wt.worktreeId }),
@@ -273,8 +271,8 @@ describe('worktree journal', () => {
       expect(unknownOp).toBeTruthy();
       expect(env.org.lockManager.inspect(env.root)?.status).toBe('reconciliation_protected');
 
-      // Remove blocking untracked file, inspect, confirm_aborted -> lock releases cleanly!
-      rmSync(join(env.root, 'clash.txt'));
+      // Remove the cause, inspect, confirm_aborted -> lock releases cleanly!
+      git(env.root, 'config', '--unset', 'merge.verifySignatures');
       const rec = env.org.worktreeManager.reconcileWorktreeOperation(pm, 'rec-untracked', {
         intentId: unknownOp.intentId,
         action: 'confirm_aborted',
@@ -314,7 +312,7 @@ describe('worktree journal', () => {
 
       pinCheckout(env.org,wt);
       // Untracked collision in repoRoot forces merge into `unknown`!
-      writeFileSync(join(env.root, 'clash.txt'), 'local untracked\n');
+      git(env.root, 'config', 'merge.verifySignatures', 'true');
       let mergeErr: unknown;
       try {
         env.org.worktreeManager.mergeWorktree(pm, 'manual-merge-clash', { worktreeId: wt.worktreeId });
@@ -352,7 +350,7 @@ describe('worktree journal', () => {
       expect(git(wt.worktreePath, 'write-tree')).toBe(srcTreeBefore);
 
       // Reconcile clean abort -> releases BOTH locks, then verify autoCommit also locks source dir in Phase 1!
-      rmSync(join(env.root, 'clash.txt'));
+      git(env.root, 'config', '--unset', 'merge.verifySignatures');
       const unknownOp = restarted.worktreeManager.listWorktreeOperations({ worktreeId: wt.worktreeId })[0]!;
       const pm2 = restarted.store.getPrincipal('core/pm')!;
       const rec = restarted.worktreeManager.reconcileWorktreeOperation(pm2, 'manual-rec-abort', {
@@ -384,10 +382,10 @@ describe('worktree journal', () => {
       writeFileSync(join(wt.worktreePath, 'clash.txt'), 'a\n');
       git(wt.worktreePath, 'add', 'clash.txt');
       git(wt.worktreePath, 'commit', '-m', 'c');
-      writeFileSync(join(env.root, 'clash.txt'), 'u\n');
+      git(env.root, 'config', 'merge.verifySignatures', 'true');
       pinCheckout(env.org,wt);
       expect(() => env.org.worktreeManager.mergeWorktree(pm, 'p11-merge', { worktreeId: wt.worktreeId })).toThrow();
-      rmSync(join(env.root, 'clash.txt'));
+      git(env.root, 'config', '--unset', 'merge.verifySignatures');
 
       const op = env.org.worktreeManager.listWorktreeOperations({ worktreeId: wt.worktreeId })[0]!;
       expect(op.phase).toBe('unknown');

@@ -11,7 +11,8 @@ import { projectPath, validName } from './team.js';
 import { fingerprint, readConfig, replaceConfig } from './config-file.js';
 import { inspectProject, carryBoard, undoCutover, validateAllocation, type Cutover } from './reorg-assets.js';
 import { validateFocus } from './repositories.js';
-import { required } from '../support.js';
+import { updateYamlPath, yamlText } from './yaml-config.js';
+import { insideGit, required } from '../support.js';
 
 interface RecordState {
   reorgId: string;
@@ -80,7 +81,7 @@ export class OrgEvolutionService {
     for (const { projectId, derivedFrom, ...spec } of plan.targets) {
       const prior = this.store.getProject(projectId);
       const directory = projectPath(root, spec.rootDir ?? prior?.rootDir ?? (spec.focusPaths?.length ? '.' : projectId));
-      if (relative(root, directory).split(sep).includes('.git')) throw new Error('项目不能位于 .git 内');
+      if (insideGit(relative(root, directory))) throw new Error('项目不能位于 .git 内');
       if (prior && !plan.sources.includes(projectId) || (!prior && Object.hasOwn(before, projectId))) throw new Error('目标项目已存在 ' + projectId);
       dirs.set(projectId, directory);
       const config: ProjectConfig = { ...spec, name: spec.name ?? prior?.name ?? projectId, rootDir: relative(dirname(file), directory) || '.' };
@@ -97,8 +98,8 @@ export class OrgEvolutionService {
       }
       projects[projectId] = output[projectId] = config;
     }
-    doc.set('projects', output);
-    const yaml = doc.toString({ lineWidth: 0 });
+    updateYamlPath(doc, ['projects'], raw.projects, output);
+    const yaml = yamlText(doc, original, { lineWidth: 0 });
     parseAgoraConfig(YAML.parse(yaml));
     return { original, yaml, projects, dirs, diff: { removed: plan.sources, added: Object.fromEntries([...dirs.keys()].map(id => [id, projects[id]])) } };
   }

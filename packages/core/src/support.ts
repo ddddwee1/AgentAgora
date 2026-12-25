@@ -1,3 +1,5 @@
+import { realpathSync } from 'node:fs';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { AgoraCoreError, EntityNotFoundError, PolicyForbiddenError } from './errors.js';
 
 export function required<T>(value: T | null | undefined, entity: string, id: string): T {
@@ -8,6 +10,45 @@ export function required<T>(value: T | null | undefined, entity: string, id: str
 export function fail(code: string, status: number, message: string, details?: Record<string, unknown>): never {
   throw new AgoraCoreError(code, status, message, details);
 }
+
+/** A path as the file system spells it. macOS also opens `Packages` for `packages`, and compared as typed the two would pass for different places. */
+export function physicalPath(path: string): string {
+  return realpathSync.native(path);
+}
+
+/** The nearest part of a path that exists, as the file system spells it, and the names below it that do not exist yet. */
+function existingPart(path: string): { real: string; rest: string[] } {
+  const rest: string[] = [];
+  for (let current = resolve(path); ; current = dirname(current)) {
+    try { return { real: physicalPath(current), rest }; }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if ((code !== 'ENOENT' && code !== 'ENOTDIR') || dirname(current) === current) throw error;
+      rest.unshift(basename(current));
+    }
+  }
+}
+
+/**
+ * Where a path leads, also before it exists: its existing part resolved, with links and the spelling on the disk,
+ * and the rest as typed. A link to `.git` or another spelling of it is found here, before a directory is made.
+ */
+export function plannedPath(path: string): string {
+  const { real, rest } = existingPart(path);
+  return join(real, ...rest);
+}
+
+/**
+ * One key for one place, whatever its spelling and whether it exists yet. Upper and lower case always count as the same:
+ * where the disk tells them apart, two directories that differ only in case merely wait for each other. Folding only
+ * some paths could miss that one directory lies inside another, as across a volume mounted inside another one.
+ */
+export function placeKey(path: string): string {
+  return plannedPath(path).normalize('NFC').toLowerCase();
+}
+
+/** A relative path that leads into a Git directory. Git itself takes every spelling of `.git` for its own. */
+export const insideGit = (relativePath: string) => relativePath.split(sep).some(part => part.toLowerCase() === '.git');
 
 export function invalid(code: string, message: string): never {
   fail(code, 400, message);

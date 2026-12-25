@@ -1,12 +1,12 @@
 import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
+  claimUpgrade,
   homePath,
   inProgress,
-  liveUpgrade,
   lockPath,
   readProgress,
   releaseRoot,
@@ -15,13 +15,8 @@ import {
 import type { UpgradeInput } from './prepare.js';
 
 export function acquireLock() {
-  const path = lockPath();
   mkdirSync(homePath(), { recursive: true, mode: 0o700 });
-  if (existsSync(path)) {
-    if (liveUpgrade()) throw new Error('已有升级在运行');
-    unlinkSync(path);
-  }
-  writeFileSync(path, String(process.pid), { flag: 'wx', mode: 0o600 });
+  if (!claimUpgrade()) throw new Error('已有升级在运行');
 }
 
 export async function launchUpgrade(input: UpgradeInput): Promise<string> {

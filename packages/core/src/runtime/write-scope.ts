@@ -1,19 +1,19 @@
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { dirname, join, relative, sep, isAbsolute } from 'node:path';
 import type { AgentPrincipal, ProjectRecord } from '@agora/protocol';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
-import { deny, invalid } from '../support.js';
+import { deny, insideGit, invalid, physicalPath } from '../support.js';
 
 function within(root: string, dir: string) {
   const r = relative(root, dir);
-  return !isAbsolute(r) && r !== '..' && !r.startsWith('..' + sep) && !r.split(sep).includes('.git');
+  return !isAbsolute(r) && r !== '..' && !r.startsWith('..' + sep) && !insideGit(r);
 }
 
 // A scope is a narrower, physical directory. A focusPaths hint alone is not a write boundary.
 export function narrowScope(roots: readonly string[], path: string) {
   if (!path.trim() || !roots.length) invalid('INVALID_SCOPE', '需要一个已授权的目录');
-  const dir = realpathSync(isAbsolute(path) ? path : join(roots[0]!, path));
-  if (!statSync(dir).isDirectory() || !roots.some(root => within(realpathSync(root), dir)))
+  const dir = physicalPath(isAbsolute(path) ? path : join(roots[0]!, path));
+  if (!statSync(dir).isDirectory() || !roots.some(root => within(physicalPath(root), dir)))
     invalid('INVALID_SCOPE', '写入范围必须在项目授权目录内');
   return dir;
 }
@@ -52,13 +52,13 @@ export function delegatedScope(store: WorkspaceStateStore, actor: AgentPrincipal
     return narrowScope([limit], narrowScope(roots, scope));
   }
   const target = checkoutRoot(store, member.projectId, roots[0]!);
-  if (within(realpathSync(limit), realpathSync(target))) return null;
+  if (within(physicalPath(limit), physicalPath(target))) return null;
   return narrowScope(roots, limit);
 }
 
 export function canLeadProject(agent: AgentPrincipal, project: ProjectRecord) {
   return agent.role === 'chief' && project.status === 'active' && agent.fileScope.projectRoots.some(root =>
-    root === project.rootDir || (project.pmAgentId === null && within(realpathSync(root), realpathSync(project.rootDir))));
+    root === project.rootDir || (project.pmAgentId === null && within(physicalPath(root), physicalPath(project.rootDir))));
 }
 
 export function canWriteTask(store: WorkspaceStateStore, task: StoredTask, agent: AgentPrincipal, dir: string) {
@@ -70,5 +70,5 @@ export function canWriteTask(store: WorkspaceStateStore, task: StoredTask, agent
   if (agent.projectId !== task.projectId) return false;
   if (agent.fileScope.writableRoots.includes(dir)) return true;
   if (!task.targetDir) return writeRoot(store, agent, task) === dir;
-  return store.getSetting('narrowScope:' + task.taskId) === dir && narrowScope(agent.fileScope.writableRoots, dir) === dir;
+  return store.getSetting('narrowScope:' + task.taskId) === dir && narrowScope(agent.fileScope.writableRoots, dir) === physicalPath(dir);
 }

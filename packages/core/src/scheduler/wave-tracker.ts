@@ -48,6 +48,12 @@ export class WaveTracker {
           activeIntervalStartedAt: null,
         });
       }
+      // The conversation that was handing out this goal ended with the process. Its tasks decide from here, but what
+      // it had not handed out yet is missing: the goal cannot count as reached.
+      if (this.store.getSetting('planning:' + wave.waveId)) {
+        this.store.setSetting('planning:' + wave.waveId, undefined);
+        this.store.setSetting('planningCut:' + wave.waveId, true);
+      }
       this.pendingIntervalEndByWave.delete(wave.waveId);
       this.activeBranchesByWave.set(wave.waveId, 0);
       this.store.onRollback(() => {
@@ -336,6 +342,10 @@ export class WaveTracker {
         }
       }
       return finish('awaiting_human', 'needs_reconciliation', exit.AWAITING_HUMAN);
+    }
+
+    if (this.store.getSetting<boolean>('planningCut:' + waveId)) {
+      return finish('partial_success', 'planning_interrupted', exit.PARTIAL_SUCCESS);
     }
 
     const optionalFailed = tasks.some(t => !t.required && !t.helper && FAILURE_TASK_STATUSES.has(t.status));

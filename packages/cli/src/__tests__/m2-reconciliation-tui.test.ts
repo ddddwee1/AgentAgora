@@ -212,7 +212,8 @@ describe('M2 R2 CLI boolean switches, worktree operations/reconcile & inbox reco
       cwd: wt.worktreePath,
       env: { ...process.env, GIT_AUTHOR_NAME: 'CliTest', GIT_AUTHOR_EMAIL: 'cli@example.invalid', GIT_COMMITTER_NAME: 'CliTest', GIT_COMMITTER_EMAIL: 'cli@example.invalid' },
     });
-    writeFileSync(join(root, 'clash.txt'), 'untracked\n');
+    // Git refuses an unsigned commit without leaving a merge or a conflict behind.
+    execFileSync('git', ['config', 'merge.verifySignatures', 'true'], { cwd: root });
     let mergeErr: unknown;
     try {
       ws.store.setSetting('autoTree:'+task.taskId, {id:wt.worktreeId,
@@ -238,7 +239,7 @@ describe('M2 R2 CLI boolean switches, worktree operations/reconcile & inbox reco
     const badCli = await exec(['worktree', 'reconcile', intentId, '--action', 'confirm_aborted', '--caller', 'p/pm']);
     expect(badCli.code).toBe(1);
 
-    rmSync(join(root, 'clash.txt'));
+    execFileSync('git', ['config', '--unset', 'merge.verifySignatures'], { cwd: root });
     const abortCli = await exec([
       'worktree', 'reconcile', intentId, '--action', 'confirm_aborted', '--write-gen', String(writeGeneration), '--caller', 'p/pm',
     ]);

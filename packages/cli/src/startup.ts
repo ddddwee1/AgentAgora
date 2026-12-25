@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync } from 'node:fs';
-import { cutOffUpgrade, homePath, readProgress, switching } from './upgrade/state.js';
+import { closeSync, mkdirSync, openSync, realpathSync } from 'node:fs';
+import { daemonOwner, homePath, readProgress, switching, upgradeHold } from './upgrade/state.js';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -15,14 +15,6 @@ export function defaultWorkspace(cwd: string) {
   const root = realpathSync(cwd);
   const label = basename(root).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 36) || 'local';
   return label + '-' + createHash('sha256').update(root).digest('hex').slice(0, 10);
-}
-
-export function daemonOwner() {
-  try { return readFileSync(join(agoraHome(), 'daemon.pid'), 'utf8'); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    return undefined;
-  }
 }
 
 /** The socket closes before native session teardown. Wait for the owning process to release its workspace. */
@@ -48,8 +40,8 @@ export async function startLocalDaemon(socketPath: string, stage?: { id: string;
     if (!['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
   } finally { probe.close(); }
   if (!stage) {
-    const cutOff = cutOffUpgrade();
-    if (cutOff) throw new Error(cutOff);
+    const held = upgradeHold();
+    if (held) throw new Error(held);
     if (switching(readProgress())) throw new Error('正在切换版本，请稍后重试');
   }
   const home = agoraHome();

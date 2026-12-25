@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -148,13 +148,18 @@ describe('a goal with a task whose outcome is unknown', () => {
   it('starts a writer at once when another goal\'s merge of unknown outcome is settled', async () => {
     const { root, org, user, store, task, end, runs, running } = workspace();
     store.createWave({ waveId: 'other', goal: 'other' });
+    mkdirSync(join(root, 'docs'));
+    writeFileSync(join(root, 'docs/readme.md'), 'docs\n');
+    git(root, 'add', '.'); git(root, 'commit', '-m', 'docs');
     const pm = store.getPrincipal('core/pm')!;
     const { worktree } = org.worktreeManager.createWorktree(pm, 'copy', { projectId: 'core', taskId: task('copy', 'other', 'pm').taskId, agentId: 'core/pm' });
-    writeFileSync(join(worktree.worktreePath, 'clash.txt'), 'copy\n');
+    writeFileSync(join(worktree.worktreePath, 'docs/clash.txt'), 'copy\n');
     git(worktree.worktreePath, 'add', '.'); git(worktree.worktreePath, 'commit', '-m', 'clash');
     pinCheckout(org, worktree);
-    // Git refuses to replace a file that it does not know, so nobody can tell whether the merge happened.
-    writeFileSync(join(root, 'clash.txt'), 'mine\n');
+    // Git cannot write the file, and leaves no state behind that tells whether the merge happened.
+    const sealed = join(root, 'docs');
+    chmodSync(sealed, 0o555);
+    onTestFinished(() => chmodSync(sealed, 0o755));
     expect(() => org.worktreeManager.mergeWorktree(pm, 'merge', { worktreeId: worktree.worktreeId })).toThrow();
     const [unknown] = org.worktreeManager.listWorktreeOperations({ worktreeId: worktree.worktreeId }).filter((op) => op.phase === 'unknown');
     store.createWave({ waveId: 'w', goal: 'g' });
@@ -164,7 +169,7 @@ describe('a goal with a task whose outcome is unknown', () => {
     await runs('long');
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect([...running.keys()]).toEqual(['long']);
-    unlinkSync(join(root, 'clash.txt'));
+    chmodSync(sealed, 0o755);
     const settled = Date.now();
     org.worktreeManager.reconcileWorktreeOperation(pm, 'settle', { intentId: unknown!.intentId, action: 'confirm_aborted', expectedWriteGeneration: unknown!.writeGeneration });
     await runs('next');

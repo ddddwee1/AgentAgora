@@ -3,69 +3,20 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
-  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { bin, lab } from './fixtures/upgrade-lab.mjs';
 
-const cli = fileURLToPath(new URL('../packages/cli/', import.meta.url));
-const bin = join(cli, 'dist/bin.js');
 test('managed upgrade keeps multiple workspaces next to a damaged one, skips identical builds and rolls back a failed boot', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'agup-'));
-  const home = join(root, 'h');
-  const cwd = join(root, 'app');
-  mkdirSync(cwd);
-  writeFileSync(join(root, 'codex'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
-  const env = { ...process.env, NODE_NO_WARNINGS: '1', AGORA_HOME: home, PATH: root + ':' + process.env.PATH };
-  const run = (...args) =>
-    spawnSync(process.execPath, [bin, ...args], { env, cwd, encoding: 'utf8', timeout: 12000 });
-  const ok = (...args) => {
-    const r = run(...args);
-    assert.equal(r.status, 0, r.stderr + r.stdout);
-    return r.stdout.trim();
-  };
-  // An engine start that is just being tried refuses the stop for a moment.
-  const stop = () => {
-    for (let i = 0; i < 20 && run('daemon', 'stop').status; i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
-    assert.equal(existsSync(join(home, 'daemon.pid')), false);
-  };
-  t.after(() => {
-    // Never leave a daemon behind, whatever failed above.
-    if (existsSync(join(home, 'daemon.pid'))) process.kill(Number(readFileSync(join(home, 'daemon.pid'), 'utf8')), 'SIGKILL');
-    rmSync(root, { recursive: true, force: true });
-  });
-  // Use the exact compiled CLI, with its test checkout dependencies, in a temporary release.
-  const makeRelease = (version, broken) => {
-    const dir = join(root, 'agent-agora-' + version);
-    mkdirSync(dir);
-    cpSync(join(cli, 'dist'), join(dir, 'dist'), { recursive: true });
-    symlinkSync(join(cli, 'node_modules'), join(dir, 'node_modules'), 'dir');
-    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: '@agora/cli', type: 'module', version }));
-    writeFileSync(
-      join(dir, 'agora-release.json'),
-      JSON.stringify({
-        version,
-        platform: process.platform,
-        arch: process.arch,
-        build: (broken ? 'b' : 'a').repeat(64),
-      }),
-    );
-    if (broken)
-      writeFileSync(join(dir, 'dist/upgrade/probe.js'), 'throw new Error("failed candidate health check")');
-    const archive = dir + '.tar.gz';
-    execFileSync('tar', ['-czf', archive, '-C', root, basename(dir)], { env: { ...env, COPYFILE_DISABLE: '1' } });
-    return archive;
-  };
-
+  const { home, cwd, env, run, ok, stop, makeRelease } = lab(t);
   ok('init', '--workspace', 'one');
   ok('init', '--workspace', 'two');
   ok('model', 'set', 'chief', 'codex-app-server', 'custom', '--effort', 'high', '--workspace', 'two');
@@ -74,7 +25,7 @@ test('managed upgrade keeps multiple workspaces next to a damaged one, skips ide
   writeFileSync(damaged, 'no database header here, only text that somebody would like to keep');
   // The engine above cannot start, so this goal is waiting for its next try when the upgrade begins and when the daemon stops.
   spawnSync(process.execPath, [bin, 'auto', 'work', '--chief', '--workspace', 'one'], { env, cwd, timeout: 2500 });
-  const a = makeRelease('1.0.0', false);
+  const a = makeRelease('1.0.0');
   assert.match(ok('upgrade', '--package', a), /续跑 1 个目标/);
   assert.equal(ok('--version'), '1.0.0');
   const pointer = join(home, 'versions/current');
@@ -83,7 +34,7 @@ test('managed upgrade keeps multiple workspaces next to a damaged one, skips ide
   ok('upgrade', '--package', a);
   assert.equal(readFileSync(join(home, 'daemon.pid'), 'utf8'), pid);
   chmodSync(damaged, 0o444);
-  const b = makeRelease('1.1.0', true);
+  const b = makeRelease('1.1.0', { probe: 'throw new Error("failed candidate health check")' });
   assert.equal(run('upgrade', '--package', b).status, 1);
   assert.match(ok('upgrade', 'status'), /回滚/);
   assert.equal(ok('--version'), '1.0.0');

@@ -1,6 +1,6 @@
-import { invalid } from '../support.js';
+import { insideGit, invalid, physicalPath, plannedPath } from '../support.js';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, realpathSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import YAML from 'yaml';
@@ -18,6 +18,8 @@ import {
   readOwnRecord,
   getResolvedPath,
   setYamlPathIsolated,
+  updateYamlPath,
+  yamlText,
 } from './yaml-config.js';
 import { readConfig, replaceConfig, fingerprint } from './config-file.js';
 export { readConfig, replaceConfig } from './config-file.js';
@@ -102,10 +104,13 @@ export function projectPath(root: string, path: string): string {
   const full = resolve(root, path);
   let parent = full;
   while (!existsSync(parent)) parent = dirname(parent);
-  if (!within(root, full) || !within(root, realpathSync(parent)) || !statSync(parent).isDirectory()) {
+  // Where it leads once made, with every link on the way that exists today.
+  const base = physicalPath(root), planned = plannedPath(full);
+  if (!within(root, full) || !within(base, planned) || !statSync(parent).isDirectory()) {
     throw new PolicyForbiddenError('Project directory must be inside the workspace: ' + path);
   }
-  return existsSync(full) ? realpathSync(full) : full;
+  if (insideGit(relative(base, planned))) throw new PolicyForbiddenError('项目目录不能位于 .git: ' + path);
+  return join(root, relative(base, planned));
 }
 
 export const teamInstructions = [
@@ -238,8 +243,8 @@ export class TeamConfiguration {
       }
       next.projects[id] = rows[id] = spec;
     }
-    doc.set('projects', rows);
-    const content = doc.toString({ lineWidth: 0 });
+    updateYamlPath(doc, ['projects'], before.projects, rows);
+    const content = yamlText(doc, original, { lineWidth: 0 });
     parseAgoraConfig(YAML.parse(content));
     if (readConfig(file) !== original) throw new Error('配置已被其他进程修改');
     store.transaction(() => {
@@ -306,7 +311,7 @@ export class TeamConfiguration {
       if (live && live.status !== 'active') throw new Error('项目已暂停或归档 ' + id);
       const path = input.rootDir ?? live?.rootDir ?? (input.focusPaths?.length ? '.' : id);
       const target = live && resolve(root, path) === live.rootDir ? live.rootDir : projectPath(root, path);
-      if (relative(root, target).split(sep).includes('.git')) throw new Error('项目目录不能位于 .git');
+      if (insideGit(relative(root, target))) throw new Error('项目目录不能位于 .git');
       if (live && live.rootDir !== target) throw new Error('禁止重绑定已有项目目录 ' + id);
       if (existingProjectIds.has(id) && !live) throw new Error('配置文件含工作区外的同名项目 ' + id);
       targets.set(id, target);
@@ -374,7 +379,7 @@ export class TeamConfiguration {
         if (seen.has(name) || !names[key]) set([...base, 'workers', key], template);
       }
     }
-    const content = doc.toString({ lineWidth: 0 });
+    const content = yamlText(doc, original, { lineWidth: 0 });
     const afterRaw = YAML.parse(content, { maxAliasCount: MAX_YAML_ALIAS_COUNT });
     assertNonTargetFieldsUnchanged(beforeRaw, afterRaw, allowedPaths);
     parseAgoraConfig(afterRaw === null || afterRaw === undefined ? {} : afterRaw);

@@ -321,6 +321,7 @@ export class AgoraOrchestrator {
 
     // 1b. Recover unsettled worktree prepare/merge operation intents into `unknown` with protected locks
     const recoveredWorktreeOperations = this.worktreeManager.recoverOperationsOnBoot();
+    this.settleCommits(1000);
 
     // 2. Inspect any in-flight `pending_dispatch` or `dispatched` execution_intents left by a previous daemon epoch
     const recoveredReconciliations: string[] = [];
@@ -1464,6 +1465,12 @@ export class AgoraOrchestrator {
     }
   }
 
+
+  /** A hook of an interrupted commit can still run. Its Git process holds the index until then. */
+  private settleCommits(wait: number) {
+    if (this.shuttingDown || !this.worktreeManager.releaseInterruptedCommits()) return;
+    setTimeout(() => this.settleCommits(Math.min(30_000, wait * 2)), wait).unref();
+  }
 
   private armTimer(kind: 'deadline' | 'hibernate', due: number | null, run: () => Promise<unknown>) {
     const previous = this.timers.get(kind);

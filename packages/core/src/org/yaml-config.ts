@@ -89,6 +89,26 @@ function detach(doc: Doc, node: unknown, state: EditState, subtree: boolean) {
   for (const target of targets) if (!YAML.isAlias(target)) delete target.anchor;
 }
 
+/** The text of a changed document, with the line ends of the file it came from. The library writes only `\n`. */
+export function yamlText(doc: Doc, original: string | undefined, options?: Parameters<Doc['toString']>[0]): string {
+  const text = doc.toString(options);
+  // The ends that most lines of the file have. A single stray one does not decide for the whole file.
+  const windows = (original?.match(/\r\n/g)?.length ?? 0) * 2 > (original?.match(/\n/g)?.length ?? 0);
+  return windows ? text.replace(/\r?\n/g, '\r\n') : text;
+}
+
+/** Writes only what differs between two values, so that comments, anchors and the layout around everything else stay. */
+export function updateYamlPath(doc: Doc, path: Path, before: unknown, after: unknown, state = createYamlIsolationState()): void {
+  if (isDeepStrictEqual(before, after)) return;
+  if (!isPlainRecord(before) || !isPlainRecord(after)) return setYamlPathIsolated(doc, path, after, { state });
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    const next = readOwnValue(after, key);
+    if (next !== undefined) updateYamlPath(doc, [...path, key], readOwnValue(before, key), next, state);
+    else if (Object.hasOwn(before, key)) setYamlPathIsolated(doc, [...path, key], undefined, { state });
+  }
+}
+
+/** Without a value the entry is removed. */
 export function setYamlPathIsolated(doc: Doc, path: Path, value: unknown,
   options: { state?: EditState; replaceableInvalidContainers?: Paths } = {}) {
   if (!path.length) throw new Error('YAML path must not be empty');
@@ -119,7 +139,18 @@ export function setYamlPathIsolated(doc: Doc, path: Path, value: unknown,
     }
     if (i === path.length - 1) {
       detach(doc, pair.value, state, true);
-      pair.value = withComments(pair.value, doc.createNode(value));
+      if (value === undefined) {
+        const index = map.items.indexOf(pair);
+        map.items.splice(index, 1);
+        // The library keeps the comment above the first entry with the mapping. Its last paragraph describes that entry
+        // and goes with it. What a blank line separates from the entry is about the whole list and stays.
+        if (index === 0 && map.commentBefore) {
+          const paragraphs = map.commentBefore.split(/\n[ \t]*\n/);
+          // The trailing empty line keeps the blank line between that comment and the entry that is first now.
+          map.commentBefore = paragraphs.length > 1 ? paragraphs.slice(0, -1).join('\n\n') + '\n' : undefined;
+        }
+      }
+      else pair.value = withComments(pair.value, doc.createNode(value));
     } else {
       map = asMap(pair.value, path.slice(0, i + 1));
       pair.value = map;

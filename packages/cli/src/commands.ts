@@ -83,7 +83,8 @@ export async function runCli(
       return await followUpgrade(id, io.stdout);
     } catch (error) { io.stderr((error as Error).message + '\n'); return 1; }
   }
-  const cutOff = managed && cutOffUpgrade();
+  // Stopping never harms a recovery: it only ends a service that should not run.
+  const cutOff = managed && !(subcommand === 'daemon' && positionals[1] === 'stop') && cutOffUpgrade();
   if (cutOff) {
     io.stderr(cutOff + '\n');
     return 1;

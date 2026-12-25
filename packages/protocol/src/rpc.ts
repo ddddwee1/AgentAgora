@@ -140,6 +140,7 @@ export const WaveRunSummarySchema = z.object({
     'user_input',
     'needs_reconciliation',
     'optional_failed',
+    'planning_interrupted',
     'cancelled',
   ]),
   pendingHumanInputs: z.array(z.string()).default([]),

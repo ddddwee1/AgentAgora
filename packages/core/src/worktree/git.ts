@@ -2,7 +2,8 @@ import { conflict } from '../support.js';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { WorktreeRecord } from '@agora/protocol';
@@ -58,6 +59,98 @@ export function runGit(cwd: string, args: readonly string[]): string {
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 20_000,
   }).trim();
+}
+
+/** What merging `commit` would write: Git's own merge without the checkout, with renames and conflicts. Older Git cannot tell. */
+function mergedTree(root: string, commit: string): string | undefined {
+  const { status, stdout } = spawnSync('git', ['merge-tree', '--write-tree', '--no-messages', '--name-only', '-z', 'HEAD', commit], {
+    cwd: root, env: gitEnv(), encoding: 'utf8', timeout: 60_000, maxBuffer: 256 * 1024 * 1024 });
+  // 1 means conflicts. The tree then holds the files with their conflict markers, where the merge would leave them.
+  const tree = stdout?.split('\0')[0];
+  return (status === 0 || status === 1) && tree && /^[0-9a-f]{40,64}$/.test(tree) ? tree : undefined;
+}
+
+/** A path as it is spelled on the disk. Where the disk ignores case, `local.json` may be the user's `Local.json`. */
+function spelling(root: string, path: string, listed: Map<string, string[]>): string {
+  let dir = root;
+  const parts = path.split('/').map((part) => {
+    let names = listed.get(dir);
+    if (!names) {
+      try { names = readdirSync(dir); } catch { names = []; /* reached a file */ }
+      listed.set(dir, names);
+    }
+    const fold = (name: string) => name.normalize('NFC').toLowerCase();
+    const name = names.includes(part) ? part : names.find((name) => fold(name) === fold(part)) ?? part;
+    dir = join(dir, name);
+    return name;
+  });
+  return parts.join('/');
+}
+
+/**
+ * Files outside Git that merging `commit` into the checkout would replace. Git itself stops for a new file,
+ * but silently overwrites one that `.gitignore` names, such as a local configuration.
+ */
+export function filesInTheWay(root: string, commit: string): string[] {
+  const list = (...args: string[]) => execFileSync('git', args, { cwd: root, env: gitEnv(), encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000, maxBuffer: 256 * 1024 * 1024 }).split('\0').filter(Boolean);
+  const diff = (filter: string, ...range: string[]) => list('diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--diff-filter=' + filter, ...range);
+  const merged = mergedTree(root, commit);
+  // Without the merged result: what the commit adds, of what its side changed.
+  const missing = new Set(diff('A', 'HEAD', merged ?? commit));
+  const written = merged ? [...missing] : diff('d', 'HEAD...' + commit).filter((path) => missing.has(path));
+  const checked = new Map<string, 'free' | 'directory' | 'taken'>();
+  const look = (path: string) => {
+    let state = checked.get(path);
+    if (!state) {
+      const entry = lstatSync(join(root, path), { throwIfNoEntry: false });
+      state = !entry ? 'free' : entry.isDirectory() ? 'directory' : 'taken';
+      checked.set(path, state);
+    }
+    return state;
+  };
+  const taken = new Set<string>();
+  for (const path of written) {
+    const parts = path.split('/');
+    for (let i = 1; i <= parts.length; i++) {
+      const part = parts.slice(0, i).join('/'), state = look(part);
+      // A file where the commit needs a directory is replaced as well, and so is a directory where it needs a file.
+      if (state === 'taken' || (state === 'directory' && i === parts.length && readdirSync(join(root, part)).length)) taken.add(part);
+      if (state !== 'directory') break;
+    }
+  }
+  // Only Git knows whether it tracks a path under another spelling, as after a rename from `readme` to `README`.
+  const listed = new Map<string, string[]>(), found = new Set<string>(), paths = [...taken].map((path) => spelling(root, path, listed));
+  // The identity of a file, or none for one that is not there.
+  const id = (path: string) => lstatSync(join(root, path), { throwIfNoEntry: false })?.ino ?? -1;
+  for (let i = 0; i < paths.length; i += 200) {
+    const part = paths.slice(i, i + 200);
+    // A file that Git tracks under any spelling: `button.tsx` in Git may be the `Button.tsx` on the disk. The same file it
+    // is when both names lead to it.
+    const known = new Set(list('ls-files', '-z', '--cached', '--', ...part.map((path) => ':(literal,icase)' + path)).map(id));
+    known.delete(-1);
+    // Git lists the files of a folder whose case differs on the disk as untracked, although it tracks them.
+    for (const path of list('--literal-pathspecs', 'ls-files', '-z', '--others', '--', ...part)) if (!known.has(id(path))) found.add(path);
+    // A file in a repository of its own, such as a clone in an ignored folder, is not Git's here either.
+    for (const path of part) if (look(path) === 'taken' && !known.has(id(path))) found.add(path);
+  }
+  return [...found];
+}
+
+/**
+ * The directories in which a Git process works now, hooks included: Git waits for them. Undefined where nobody can tell.
+ * Only processes of this user count, and those are the ones that can hold a commit of the daemon.
+ */
+export function gitWorkingDirectories(): string[] | undefined {
+  const lsof = '/usr/sbin/lsof';
+  if (!existsSync(lsof)) return;
+  // Git itself, by its exact name: `gitui` or `gitk` may stay open in a repository for hours. Without a UTF-8 locale lsof
+  // writes other letters as escapes, and such a path would never match.
+  const { status, stdout, error } = spawnSync(lsof, ['-a', '-c', '/^git$/', '-d', 'cwd', '-Fn', '-w'], {
+    encoding: 'utf8', timeout: 10_000, env: { ...process.env, LC_ALL: 'en_US.UTF-8' } });
+  // 1 also means that no such process runs. Then nothing is printed.
+  if (error || (status !== 0 && (status !== 1 || stdout.trim()))) return;
+  return stdout.split('\n').filter(line => line.startsWith('n')).map(line => line.slice(1));
 }
 
 /** What Git or one of its hooks said, short enough for a status line. */

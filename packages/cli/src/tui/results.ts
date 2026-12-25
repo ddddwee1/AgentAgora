@@ -44,6 +44,7 @@ function interruptionLabel(info?: WaveRunSummary['interruptions']) {
 const reasons:Record<string,string>={
   model_selection:'待选模型',missing_delivery:'缺少交付物',user_input:'待答复',needs_reconciliation:'待核对执行状态',
   no_tasks:'未派单',required_failed:'必需任务未交付',optional_failed:'可选任务未交付',
+  planning_interrupted:'派单被重启打断，可能还有任务没有派出',
 };
 
 /** Display concise command receipts. Explicit --json keeps the original output. */
