@@ -24,6 +24,7 @@ import {
 } from './contract.js';
 import { evaluateIsolationCapabilities } from './isolation.js';
 import { type JsonObject, JsonRpcStdioTransport, type SpawnFunction } from './json-rpc-stdio.js';
+import { descendants, killSurvivors } from './process-tree.js';
 import { makeApprovalRef, requestKey } from './protocol-utils.js';
 
 const packageVersion: string = createRequire(import.meta.url)('../package.json').version;
@@ -74,6 +75,11 @@ export abstract class BaseSessionProvider<
 
   closeSession(hostSessionId: string): Promise<void> {
     return this.runSessionOp(hostSessionId, () => this.closeSessionUnlocked(hostSessionId));
+  }
+
+  isSessionReusable(hostSessionId: string): boolean {
+    const session = this.sessions.get(hostSessionId);
+    return !!session && !session.closing && !session.reconciliationRequired;
   }
 
   abstract startTurn(hostSessionId: string, input: StartTurnInput, signal?: AbortSignal): AsyncIterable<AgoraEvent>;
@@ -316,6 +322,10 @@ export abstract class StdioSessionProviderBase<
   protected abstract beforeCloseTransport(session: TSession): Promise<void> | void;
   protected onBeforeTransportExit(_session: TSession, _active: TTurn): void {}
 
+  override isSessionReusable(hostSessionId: string): boolean {
+    return super.isSessionReusable(hostSessionId) && this.sessions.get(hostSessionId)!.transport.isAlive;
+  }
+
   protected clientInfo(): JsonObject {
     return { name: this.options.clientName ?? 'agent-agora', version: this.options.clientVersion ?? packageVersion };
   }
@@ -332,20 +342,26 @@ export abstract class StdioSessionProviderBase<
     const spawnConfig = this.buildSpawnConfig(input, cwd);
 
     let sessionRef: TSession | null = null;
-    const transport = new JsonRpcStdioTransport({
-      command: spawnConfig.command,
-      args: spawnConfig.args,
-      cwd,
-      includeJsonRpcVersionField: spawnConfig.includeJsonRpcVersionField,
-      idStyle: 'number',
-      defaultRequestTimeoutMs: this.options.requestTimeoutMs ?? 120_000,
-      spawnFn: this.options.spawnFn,
-      onEnvelope: (direction, envelope) => this.options.onEnvelope?.(input.hostSessionId, direction, envelope),
-      onNotification: (method, payload) => sessionRef && this.handleNotification(sessionRef, method, payload),
-      onServerRequest: (id, method, payload) => sessionRef && this.handleServerRequest(sessionRef, id, method, payload),
-      onExit: ({ code, signal: exitSignal, stderrTail }) =>
-        sessionRef && this.handleTransportExit(sessionRef, code, exitSignal, stderrTail),
-    });
+    let transport: JsonRpcStdioTransport;
+    try {
+      transport = new JsonRpcStdioTransport({
+        command: spawnConfig.command,
+        args: spawnConfig.args,
+        cwd,
+        includeJsonRpcVersionField: spawnConfig.includeJsonRpcVersionField,
+        idStyle: 'number',
+        defaultRequestTimeoutMs: this.options.requestTimeoutMs ?? 120_000,
+        spawnFn: this.options.spawnFn,
+        onEnvelope: (direction, envelope) => this.options.onEnvelope?.(input.hostSessionId, direction, envelope),
+        onNotification: (method, payload) => sessionRef && this.handleNotification(sessionRef, method, payload),
+        onServerRequest: (id, method, payload) => sessionRef && this.handleServerRequest(sessionRef, id, method, payload),
+        onExit: ({ code, signal: exitSignal, stderrTail }) =>
+          sessionRef && this.handleTransportExit(sessionRef, code, exitSignal, stderrTail),
+      });
+    } catch (error) {
+      spawnConfig.onCleanup?.();
+      throw error;
+    }
 
     try {
       const { session: extra, resumed } = await this.initializeSession(input, cwd, transport, signal);
@@ -508,10 +524,10 @@ export abstract class StdioSessionProviderBase<
     return this.includeUsageOnProcessExit && active.latestUsage ? { usage: active.latestUsage } : {};
   }
 
-  private finishClosedTurn(session: TSession, active: TTurn): void {
+  private finishClosedTurn(session: TSession, active: TTurn, confirmed: boolean): void {
     this.finishWith(session.hostSessionId, active, 'turn.cancelled', {
       reason: 'session_closed',
-      nativeStatus: 'process_terminated',
+      nativeStatus: confirmed ? 'process_terminated' : 'disconnected_unknown',
       cancelRequested: true,
       executionOutcomeUnknown: true,
       ...this.usageOnExit(active),
@@ -525,7 +541,14 @@ export abstract class StdioSessionProviderBase<
     session.closing = true;
     this.sessions.delete(hostSessionId);
 
+    // A running turn can own commands that outlive the engine. A confirmed stop has to cover them too.
+    // Closing the session can already end their parent, and an orphan is no longer found below the engine.
+    const active = session.activeTurn;
+    const { pid } = session.transport;
+    const list = async () => active && active.state !== 'ended' && pid ? descendants(pid) : [];
+    const before = await list();
     await this.beforeCloseTransport(session);
+    const after = await list();
 
     // Wait for confirmed OS exit BEFORE emitting turn.cancelled, cleaning up settings, or allowing reopen.
     const exited = await this.closeTransportOrDefer(
@@ -534,10 +557,16 @@ export abstract class StdioSessionProviderBase<
       session.transport,
       session.onCleanup,
     );
-    if (!exited) throw new SessionCloseTimeoutError(hostSessionId, session.connectionInstanceId);
-    if (session.activeTurn && session.activeTurn.state !== 'ended') {
-      this.finishClosedTurn(session, session.activeTurn);
+    const ended = await killSurvivors([...before ?? [], ...after ?? []]) && before !== null && after !== null;
+    // The terminal event releases the write lock, so it follows the last command, not the engine.
+    const settle = () => {
+      if (active && active.state !== 'ended') this.finishClosedTurn(session, active, ended);
+    };
+    if (!exited) {
+      void session.transport.waitForExit().then(settle);
+      throw new SessionCloseTimeoutError(hostSessionId, session.connectionInstanceId);
     }
+    settle();
   }
 
   protected handleTransportExit(
@@ -551,7 +580,8 @@ export abstract class StdioSessionProviderBase<
     this.onBeforeTransportExit(session, active);
 
     if (session.closing) {
-      this.finishClosedTurn(session, active);
+      // closeSessionUnlocked settles this turn. Detached, its rejected request cannot settle it first.
+      session.activeTurn = null;
     } else if (active.state === 'cancelling' || active.cancelRequested) {
       this.finishWith(session.hostSessionId, active, 'turn.cancelled', {
         reason: `process_exited_during_cancel(code=${String(code)},signal=${String(signal)})`,

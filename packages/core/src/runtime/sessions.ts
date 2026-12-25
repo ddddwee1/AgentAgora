@@ -125,6 +125,9 @@ export function startExecution(agentId: string, hostSessionId: string, turnId: s
   };
 }
 
+// How long an engine may take to honour an interrupt before its process is closed.
+const CANCEL_GRACE_MS = 10_000;
+
 interface SessionHost {
   readonly config: ResolvedAgoraConfig;
   readonly team: Pick<TeamConfiguration, 'setupOnly'>;
@@ -143,6 +146,8 @@ export class SessionRegistry {
   defaultMcpServersFactory:
     | ((principal: AgentPrincipal, engineKind: EngineKind) => readonly McpServerSpec[])
     | null = null;
+
+  cancelGraceMs = CANCEL_GRACE_MS;
 
   constructor(private readonly host: SessionHost, private readonly notifyWaveWakeups: () => void) {}
 
@@ -183,9 +188,32 @@ export class SessionRegistry {
     cancelling.add(id);
     for (const exec of executions) {
       exec.abortController.abort();
-      if (exec.turnDispatched) void exec.provider.cancelTurn(exec.hostSessionId, exec.turnId).catch(() => {});
+      if (!exec.turnDispatched) continue;
+      void exec.provider.cancelTurn(exec.hostSessionId, exec.turnId).catch(() => {});
+      const timer = setTimeout(() => void this.closeUnresponsive(exec), this.cancelGraceMs).unref();
+      void exec.settledPromise.finally(() => clearTimeout(timer));
     }
     void Promise.allSettled(executions.map(e => e.settledPromise)).finally(() => cancelling.delete(id));
+  }
+
+  /** An engine that ignores the interrupt would hold its member and write lock forever. Its exit proves the stop instead. */
+  private async closeUnresponsive(exec: ActiveCoordinationExecution & Pick<Partial<ActiveTaskExecution>, 'settling'>) {
+    const { hostSessionId } = exec;
+    const bound = this.boundSessions.get(hostSessionId);
+    if (!bound || exec.settling || !this.isHostSessionOwnedBy(hostSessionId, exec.ownerToken)) return;
+    this.closingHostSessions.add(hostSessionId);
+    try {
+      await bound.provider.closeSession(hostSessionId);
+      if (this.boundSessions.get(hostSessionId) === bound) {
+        this.boundSessions.delete(hostSessionId);
+        this.host.scheduler.unregisterResidentSession(hostSessionId);
+      }
+    } catch {
+      // Exit not confirmed yet. The turn settles as soon as the process is gone.
+    } finally {
+      this.closingHostSessions.delete(hostSessionId);
+      this.notifyWaveWakeups();
+    }
   }
 
   private findOwnedBoundSession(intent: ExecutionIntent): BoundSessionRecord | null {
@@ -436,7 +464,8 @@ export class SessionRegistry {
         existing.setupOnly === setupOnly &&
         existing.binding === binding &&
         existing.readOnlySession === readOnlySession &&
-        canonicalCwd(existing.cwd) === canonicalDesiredCwd
+        canonicalCwd(existing.cwd) === canonicalDesiredCwd &&
+        existing.provider.isSessionReusable?.(hostSessionId) !== false
       ) {
         // Mark active turn BEFORE releasing pin so concurrent idle-hibernation sweeps NEVER see an unpinned gap (R3b)!
         this.host.scheduler.touchResidentSession(hostSessionId, { hasActiveTurn: true });
@@ -447,6 +476,7 @@ export class SessionRegistry {
 
       // Any change in task/review scope, session profile, policy/scope, cwd, generation, or model binding
       // MUST cleanly tear down the old live session and open an isolated fresh session.
+      // An engine that exited in the meantime takes the same path and resumes its checkpoint below.
       // Atomically convert its resident entry into a pending reservation (zero capacity dip!).
       this.closingHostSessions.add(hostSessionId);
       try {

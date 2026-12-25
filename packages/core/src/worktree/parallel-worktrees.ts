@@ -27,7 +27,7 @@ interface TreeRuntime extends Pick<MemberRuntime, 'config' | 'store'> {
 import type { StoredTask, StoredWave } from '../store/state-store.js';
 import { AgoraCoreError } from '../errors.js';
 import {
-  runGit, probeGit, readGitBranchState, hasGitInProgressOperation, writePrepareDepsReceipt, isProcessAlive,
+  runGit, gitReason, probeGit, readGitBranchState, hasGitInProgressOperation, writePrepareDepsReceipt, isProcessAlive,
 } from './git.js';
 import {
   reconcileMergeReacceptanceOnAcceptance,
@@ -677,20 +677,21 @@ export class ParallelWorktrees {
     });
   }
 
-  // Only an explicit copy authorizes saving the final diff. Never use
+  // Only an explicit copy authorizes saving the final diff. It started clean and
+  // belongs to this task, so changes from its earlier turns are included. Never use
   // 'git add -A' or touch the original index. An unsafe copy stays intact.
-  saveChanges(task:StoredTask,attemptId:string,initial:Set<string>|null|undefined,paths:Set<string>) {
+  saveChanges(task:StoredTask,attemptId:string,paths:Set<string>) {
     const data=this.state(task.taskId);
-    if (!data?.requested || data.verify || !data.prepared || !initial) return false;
+    if (!data?.requested || data.verify || !data.prepared) return false;
     try {
       const wt=this.checkout(task,data);
       this.org.worktreeManager.assertWorktreeBranch(wt);
       if (hasGitInProgressOperation(wt.worktreePath)) throw new Error('工作副本有未完成的 Git 操作');
-      this.org.worktreeManager.commitAttempt(task.assignee,attemptId,wt.worktreePath,initial,
+      this.org.worktreeManager.commitAttempt(task.assignee,attemptId,wt.worktreePath,new Set(),
         [...paths],'agora: save isolated task '+task.taskId);
       return true;
-    } catch {
-      const issue='独立副本的改动无法安全提交，已保留现场，请核对初始改动、暂存区和分支。';
+    } catch (error) {
+      const issue='独立副本的改动无法提交，已保留现场。'+gitReason(error);
       this.save(task.taskId,{...data,issue});
       this.store.updateTask(task.taskId,{status:'paused',prePauseStatus:'ready',pausedAt:Date.now()});
       this.store.appendEvent('worktree.blocked',{taskId:task.taskId,agentId:task.assignee,worktreeId:data.id,issue});

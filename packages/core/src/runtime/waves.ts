@@ -39,6 +39,7 @@ export interface WaveHost {
   cancelTask(actor: 'user:auto', commandId:string, taskId:string): unknown;
   sweepTimeouts(): Promise<unknown>;
   subscribe(sub: {onPersistentEvent(event: import('@agora/protocol').PersistentWorkspaceEvent): void}): () => void;
+  startRetry(taskId: string): { readonly waitMs: number; readonly reason: string } | undefined;
   dispatchCoordinationTurn(agentId: string, input: {
     waveId?: string;
     prompt: string;
@@ -71,6 +72,16 @@ interface DriverOptions {
   lockManager: Pick<DirectoryWriteLockManager, 'inspect'>;
 }
 
+interface Readiness {
+  readonly ready: boolean;
+  readonly temporaryContention: boolean;
+  readonly reason?: string;
+  /** Waits for a shared resource instead of an execution slot. */
+  readonly resource?: boolean;
+  /** Time left until a failed engine start may be repeated. */
+  readonly retryMs?: number;
+}
+
 export class WaveDriver {
   constructor(private readonly context: DriverOptions) {}
 
@@ -92,6 +103,7 @@ export class WaveDriver {
     // retains one callback per finished sibling on a still-running long task.
     const watched = new WeakSet<Promise<void>>();
     let waitingForResource = false;
+    let retryMs = Infinity;
     let wake: (() => void) | undefined;
     // Committed background requests may start during the caller's turn. Ordinary
     // state changes must not advance a still-running coordination turn.
@@ -103,7 +115,9 @@ export class WaveDriver {
               (ev.payload.repoWrite === false || ['paused','awaiting_human','waiting_dependency'].includes(String(ev.payload.previousStatus))))) wake?.();
       }});
       const off = waitingForResource ? this.context.host.scheduler.onCapacityReleased(() => wake?.()) : undefined;
-      wake = () => { off?.(); unsubscribe(); wake = undefined; resolve(); };
+      // A sibling can run for hours. It must not hold back the next start of a failed engine.
+      const timer = retryMs < Infinity ? setTimeout(() => wake?.(), retryMs) : undefined;
+      wake = () => { clearTimeout(timer); off?.(); unsubscribe(); wake = undefined; resolve(); };
     });
     const watch = (promise: Promise<void>) => {
       if (watched.has(promise)) return;
@@ -135,6 +149,8 @@ export class WaveDriver {
     };
 
     for (let tick = 0; tick < maxTicks; tick++) {
+      // Every wait below can settle in microtasks. Let timers and sockets run even when a tick makes no progress.
+      if (tick) await new Promise<void>(resolve => setImmediate(resolve));
       if (options.signal?.aborted || this.context.draining()) break;
 
       await this.context.host.sweepTimeouts();
@@ -165,8 +181,9 @@ export class WaveDriver {
         const parent = store.getTask(t.helper.parent);
         if (parent && ['succeeded','failed','cancelled'].includes(parent.status) &&
             !store.listDependencies({targetTaskId:t.taskId}).some(d=>d.stage==='requested')) {
-          this.context.host.cancelTask('user:auto','release-advice:'+t.taskId,t.taskId);
-          if (t.status !== 'running') released = true;
+          this.context.host.cancelTask('user:auto','release-advice:'+t.taskId+':'+store.listAttempts(t.taskId).length,t.taskId);
+          // A repeated command changes nothing. Counting it as progress would spin here forever.
+          released ||= store.getTask(t.taskId)?.status === 'cancelled';
         }
       }
       if (released) continue;
@@ -183,6 +200,7 @@ export class WaveDriver {
           questions.set(t.helper.parent,t);
       }
       waitingForResource = false;
+      retryMs = Infinity;
       const dispatch = (task: StoredTask, resumeIntentId?: string) => {
         const { taskId, revision } = task;
         const child = questions.get(taskId);
@@ -207,7 +225,8 @@ export class WaveDriver {
         if (tree && (!tree.prepared || (tree.verify && tree.prepared !== tree.verify))) return true;
         const readiness = this.checkTaskDispatchReadiness(task, resumeIntentId);
         if (!readiness.ready) {
-          if ('resource' in readiness) waitingForResource = true;
+          if (readiness.resource) waitingForResource = true;
+          if (readiness.retryMs) retryMs = Math.min(retryMs, readiness.retryMs);
           hadTempResourceContention ||= readiness.temporaryContention;
           return true;
         }
@@ -321,7 +340,7 @@ export class WaveDriver {
     return this.checkTaskDispatchReadiness(task).reason;
   }
 
-  private checkTaskDispatchReadiness(task: StoredTask, resumeIntentId?: string) {
+  private checkTaskDispatchReadiness(task: StoredTask, resumeIntentId?: string): Readiness {
     const ri = resumeIntentId ? this.context.host.store.getResumeIntent(resumeIntentId) : null;
     if (
       findResumeTargetsInvalidation(this.context.host.store, {
@@ -333,12 +352,14 @@ export class WaveDriver {
     }
     if (this.context.isProjectPausedOrArchived(task.projectId))
       return { ready: false, temporaryContention: false, reason:'项目已暂停或归档' };
+    const retry = this.context.host.startRetry(task.taskId);
+    if (retry) return { ready: false, temporaryContention: true, reason:retry.reason, retryMs:retry.waitMs };
     const member = this.context.host.store.getPrincipal(task.assignee);
     if (member?.active) return this.readiness(member, task);
     return { ready: false, temporaryContention: false, reason:'执行成员不可用' };
   }
 
-  private readiness({ agentId }: AgentPrincipal, task?: StoredTask) {
+  private readiness({ agentId }: AgentPrincipal, task?: StoredTask): Readiness {
     const { sessions, host, lockManager } = this.context;
     const { scheduler } = host;
     const unavailable = (temporaryContention: boolean, reason: string) => ({ ready: false, temporaryContention, reason });

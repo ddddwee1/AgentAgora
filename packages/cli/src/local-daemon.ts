@@ -3,7 +3,7 @@ import { versionOf } from './upgrade/state.js';
 import { delimiter, join } from 'node:path';
 import { AgoraDaemonServer } from '@agora/daemon';
 import { AgyAcpAdapter, CodexAppServerAdapter } from '@agora/adapters';
-import { type AgoraOrchestrator, openWorkspace, validName } from '@agora/core';
+import { type AgoraOrchestrator, openWorkspace, reopenWorkspace, validName } from '@agora/core';
 
 const home = process.argv[2]!;
 const lock = join(home, 'daemon.pid');
@@ -36,17 +36,28 @@ function claim() {
 }
 
 claim();
+const noEngine = 'Install codex or agy, then run agora doctor';
 const loaded: AgoraOrchestrator[] = [];
+const database = (workspaceId: string) => join(workspaces, workspaceId, 'state.sqlite');
 function load(workspaceId: string, rootDir: string, configFile?: string) {
-  const dbPath = join(workspaces, validName(workspaceId, 'workspace ID'), 'state.sqlite');
+  const dbPath = database(validName(workspaceId, 'workspace ID'));
+  const existing = existsSync(dbPath);
   const providers = {
     ...(installed('codex') ? { 'codex-app-server': new CodexAppServerAdapter() } : {}),
     ...(installed('agy') ? { 'agy-acp': new AgyAcpAdapter() } : {}),
   };
-  if (!Object.keys(providers).length) throw new Error('Install codex or agy, then run agora doctor');
-  const org = openWorkspace({ workspaceId, dbPath, rootDir, configFile, providers });
-  loaded.push(org);
-  return org;
+  if (!Object.keys(providers).length) throw new Error(noEngine);
+  try {
+    // A data file that is already there is only ever reopened. Its project does not depend on where a command is typed.
+    const org = existing ? reopenWorkspace({ workspaceId, dbPath, providers })
+      : openWorkspace({ workspaceId, dbPath, rootDir, configFile, providers });
+    loaded.push(org);
+    return org;
+  } catch (error) {
+    if (!existing) throw error;
+    throw new Error(`工作区 ${workspaceId} 无法打开 · ${error instanceof Error ? error.message : String(error)} · 数据文件 ${dbPath}。其他工作区不受影响。`,
+      { cause: error });
+  }
 }
 
 let stopping = false;
@@ -63,7 +74,15 @@ async function shutdown() {
 process.on('SIGTERM', () => void shutdown());
 process.on('SIGINT', () => void shutdown());
 // Rebuild all workspace locks before the first new dispatch.
-for (const id of readdirSync(workspaces)) {
-  if (existsSync(join(workspaces, id, 'state.sqlite'))) daemon.registerWorkspace(load(id, home));
+const saved = readdirSync(workspaces).filter(id => existsSync(database(id)));
+// A PATH without engines is a fault of this process, not of a workspace. End here, so that a start from another shell can work.
+if (saved.length && !installed('codex') && !installed('agy')) throw new Error(noEngine);
+for (const id of saved) {
+  try {
+    daemon.registerWorkspace(load(id, home));
+  } catch (error) {
+    daemon.markUnavailable(id, error);
+    console.error(new Date().toISOString() + ' ' + (error instanceof Error ? error.message : String(error)));
+  }
 }
 await daemon.start();

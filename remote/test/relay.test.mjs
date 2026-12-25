@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { connect } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -27,6 +28,67 @@ test('remote commands remain scoped to one foreground workspace', () => {
   assert.throws(() => remoteArgs(['auto', '--workspace', 'other']));
   assert.throws(() => remoteArgs(['project', 'add', 'docs', '/tmp']));
   assert.throws(() => remoteArgs(['status', '--socket', 'new']));
+});
+
+test('strangers cannot stop the relay or take the places of its owner', { timeout: 30000 }, async (t) => {
+  const device = randomKey(), username = randomKey(), password = randomKey();
+  const origin = 'https://example.test';
+  const relay = createRelay({ origin, config: await credentials(username, password, device), pairingMs: 400 });
+  t.after(() => relay.stop());
+  relay.server.listen(0, '127.0.0.1');
+  await once(relay.server, 'listening');
+  const base = '127.0.0.1:' + relay.server.address().port;
+  const login = (body, address) => fetch('http://' + base + '/api/login', {
+    method: 'POST', headers: { origin, 'content-type': 'application/json', 'cf-connecting-ip': address }, body: JSON.stringify(body),
+  });
+  const open = (path, headers) => new Promise((resolve) => {
+    const ws = new WebSocket('ws://' + base + path, { headers });
+    ws.gone = once(ws, 'close');
+    ws.once('open', () => resolve(ws));
+    ws.once('error', () => resolve());
+  });
+
+  // Refused upgrades from clients that hang up before reading the answer.
+  for (let n = 0; n < 200; n++) {
+    await new Promise((done) => {
+      const socket = connect(relay.server.address().port, '127.0.0.1', () => {
+        socket.write('GET /anything HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+        socket.resetAndDestroy();
+      });
+      socket.on('error', () => {}).on('close', done);
+    });
+  }
+  assert.equal((await fetch('http://' + base + '/health')).status, 204);
+
+  // Thousands of empty logins must not close the door for the correct one.
+  for (let n = 0; n < 2100; n += 100) {
+    const replies = await Promise.all(Array.from({ length: 100 }, (_, i) => login({}, `203.0.${(n + i) >> 8}.${(n + i) & 255}`)));
+    assert.ok(replies.every((r) => r.status === 400));
+  }
+  const cookie = (await login({ username, password }, '198.51.100.1')).headers.get('set-cookie').split(';')[0];
+  // Addresses from one IPv6 network share a single allowance.
+  for (let n = 1; n <= 7; n++)
+    assert.equal((await login({ username, password: randomKey() }, `2001:db8:0:${n}::1`)).status, n <= 6 ? 401 : 429);
+  // The owner waits behind other people's wrong guesses instead of being refused.
+  const guesses = Array.from({ length: 8 }, (_, n) => login({ username, password: randomKey() }, `2001:db8:${n + 1}::1`));
+  await delay(50);
+  assert.equal((await login({ username, password }, '2001:db8:20::1')).status, 204);
+  assert.ok((await Promise.all(guesses)).every((r) => r.status === 401));
+
+  // Unpaired sockets only compete with each other.
+  const crowd = (await Promise.all(Array.from({ length: 120 }, () => open('/agent')))).filter(Boolean);
+  assert.ok(await open('/ui', { origin, cookie }));
+  const terminal = await open('/agent');
+  const ready = once(terminal, 'message');
+  terminal.send(JSON.stringify({ type: 'pair', workspace: 'mine', key: device }));
+  assert.deepEqual(JSON.parse((await ready)[0]), { type: 'ready' });
+  // A silent socket is dropped without 4003, which a terminal treats as a refused key.
+  for (const ws of crowd) assert.notEqual((await ws.gone)[0], 4003);
+  await delay(100);
+  assert.equal(terminal.readyState, WebSocket.OPEN);
+  const wrong = await open('/agent');
+  wrong.send(JSON.stringify({ type: 'pair', workspace: 'mine', key: randomKey() }));
+  assert.equal((await wrong.gone)[0], 4003);
 });
 
 test('authenticated viewers follow only shared sessions, including after a relay restart', async (t) => {

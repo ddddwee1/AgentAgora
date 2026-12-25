@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { DaemonRpcRequestSchema, ReconcileExecuteParamsSchema } from '@agora/protocol';
 import { getExecutionIntentMetadata } from '../index.js';
-import { makeSimpleEnv, expectErrorCode } from './reliability-fixtures.js';
+import { makeGitWorkspace, makeSimpleEnv, expectErrorCode } from './reliability-fixtures.js';
 
 describe('session recovery', () => {
     it('retires ephemeral workers online on reconciliation.completed', async () => {
@@ -745,4 +745,27 @@ describe('session recovery', () => {
       expect(env.orch.store.getResumeIntent(ri.intentId)).toMatchObject({ status: 'queued', taskRevision: 1 });
       expect(env.orch.store.getInboxDelivery(msg.message.messageId, 'p1/w1')).toMatchObject({ status: 'queued', turnLease: null });
     });
+});
+
+describe('restart after a crash', () => {
+  it('opens a workspace whose task was settled while its turn was still running', async () => {
+    const env = makeGitWorkspace();
+    const { org } = env;
+    org.store.createWave({ waveId: 'w', goal: 'g' });
+    org.store.createTask({ taskId: 't', waveId: 'w', projectId: 'core', title: 't', assignee: 'core/named', acceptanceCriteria: 'ok' });
+    await expect(org.dispatchTaskAttempt('t', { prompt: 'go', crashPoint: 'after_dispatch_before_result' })).rejects.toThrow();
+    // A required helper failed in the meantime and closed the owner. The daemon died before the owner's turn ended.
+    org.store.updateTask('t', { status: 'failed' });
+
+    const { store, reconciliationManager } = await env.restart();
+    expect(store.getTask('t')!.status).toBe('failed');
+    const [intent] = store.listExecutionIntents({ taskId: 't' });
+    expect(intent).toMatchObject({ status: 'needs_reconciliation', stopEvidence: 'unknown' });
+    // Nobody knows whether the old turn still writes, so the directory stays protected until that is settled.
+    expect(store.listDirectoryLocks()).toMatchObject([{ status: 'reconciliation_protected' }]);
+    const { intentId } = intent!;
+    reconciliationManager.reconcile('user:cli', 'seen', { intentId, action: 'observe', confirmedStopEvidence: 'stopped_partial' });
+    expect(reconciliationManager.reconcile('user:cli', 'done', { intentId, action: 'abort' }))
+      .toMatchObject({ lockReleased: true, resultingTaskStatus: 'failed' });
+  });
 });

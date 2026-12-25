@@ -26,11 +26,17 @@ import { MAX_YAML_ALIAS_COUNT, isPlainRecord, readOwnValue } from './org/yaml-co
 import { readConfig, fingerprint } from './org/config-file.js';
 import { validName } from './org/team.js';
 
-export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: string; configFile?: string }): AgoraOrchestrator {
+/** Reopen only what was set up before. `rootDir` is absent, so a damaged record can never be set up again somewhere else. */
+export function reopenWorkspace(options: AgoraOrchestratorOptions): AgoraOrchestrator {
+  if (!statSync(options.dbPath).size) throw new Error('数据文件为空，请还原备份，要重新初始化请先移走它');
+  return openWorkspace({ ...options, rootDir: null });
+}
+
+export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: string | null; configFile?: string }): AgoraOrchestrator {
   const { dbPath, workspaceId, providers } = options;
   validName(workspaceId, 'workspace ID');
   const firstOpen = !existsSync(dbPath);
-  const root = realpathSync(options.rootDir);
+  const root = realpathSync(options.rootDir ?? dirname(dbPath));
   if (!statSync(root).isDirectory()) throw new Error('Expected a workspace directory');
   const file = options.configFile ?? join(root, 'agora.config.yaml');
   let config = options.config;
@@ -43,6 +49,7 @@ export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: str
   const { store, topologyManager, config: effective } = org;
   try {
     if (!store.getSetting<string>('root')) {
+      if (options.rootDir === null) throw new Error('数据文件缺少项目目录记录，请还原备份，要重新初始化请先移走它');
       const chief: AgentPrincipal = {
         workspaceId, agentId: 'chief', role: 'chief', projectId: null, generation: 1,
         allowedScopes: ['root', 'council'], fileScope: {

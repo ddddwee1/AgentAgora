@@ -16,7 +16,7 @@ import type {
   WorkspaceStateStore,
 } from '../store/state-store.js';
 import {
-  runGit, probeGit, readGitBranchState, hasGitInProgressOperation, isAncestor, alreadyMerged, verifyRemoval,
+  runGit, gitReason, probeGit, readGitBranchState, hasGitInProgressOperation, isAncestor, alreadyMerged, verifyRemoval,
   verifyPrepareDepsReceipt, isProcessAlive,
 } from './git.js';
 import { assertAffectedMergeTargetsValid, requireReacceptance, settled } from './reacceptance.js';
@@ -1104,7 +1104,10 @@ export class WorktreeManager {
         .map((s) => s.trim())
         .filter(Boolean);
 
-      if (conflictedFiles.length > 0) {
+      // A hook or a cancelled signature refuses the commit after Git has prepared the merge. That merge is ours to undo.
+      const prepared = probeGit(wt.repoRoot, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD']) === headCommitSha;
+
+      if (conflictedFiles.length > 0 || prepared) {
         // Attempt clean merge --abort and POSITIVELY VERIFY pre-merge Git state before releasing lock!
         let abortError: unknown = null;
         try {
@@ -1128,6 +1131,24 @@ export class WorktreeManager {
           const reason = `Merge conflict abort could not be verified clean for "${wt.worktreeId}" (inProgress=${postAbortInProgress}, head=${postAbortHead}, expectedHead=${originalHeadSha})`;
           protectUnknown(reason);
           conflict('WORKTREE_OPERATION_UNKNOWN', reason);
+        }
+
+        if (!conflictedFiles.length) {
+          const refusal = gitReason(mergeError);
+          try {
+            this.store.transaction(() => {
+              this.store.updateWorktreeOperationIntent(mergeIntentId, {
+                phase: 'failed_clean',
+                outcomeNote: `Merge commit refused and undone: ${refusal}`,
+              });
+              this.assertAndReleaseIntentLocks(currentIntent());
+            });
+          } catch (settleError) {
+            protectUnknown(`Refused merge state settlement failed after clean abort for "${wt.worktreeId}": ${settleError instanceof Error ? settleError.message : String(settleError)}`);
+            throw settleError;
+          }
+          // No receipt is recorded, so the same command merges again once the cause is gone.
+          conflict('MERGE_REFUSED', `Git 没有完成合并，目标分支已还原。${refusal}`);
         }
 
         try {

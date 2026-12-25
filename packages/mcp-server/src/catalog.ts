@@ -81,3 +81,23 @@ export function sessionCatalog(role:AgentRole, profile:Profile, opts:Options={})
   if(opts.verify) tools.push(proof);
   return tools;
 }
+
+// No longer in any menu. Handlers answer these with their own guidance, or still accept them from sessions opened earlier.
+const retired:Record<string,readonly string[]> = {
+  agora_library:['commitSha','version','root','remote'],
+  agora_handoff:['taskId','attemptId','kind'],
+  agora_collaborate:['waveId','acceptanceCriteria','acceptor','targetDir','review','reviewerWorkerId','model','effort'],
+};
+
+/** Parameters of each tool with their types, across all roles and phases. The menu of one session can be shorter. */
+export const toolParameters:ReadonlyMap<string,ReadonlyMap<string,string|undefined>> = (() => {
+  const all:Options = {repoWrite:true,library:true,checks:['check'],verify:true,configure:true,commit:true,saveDocument:true};
+  const tools = new Map<string,Map<string,string|undefined>>();
+  for (const role of ['chief','pm','worker'] as const) for (const profile of ['normal','idle','readonly','task','consult'] as const)
+    for (const {name,inputSchema} of sessionCatalog(role,profile,all)) {
+      const known = tools.get(name) ?? new Map([['commandId','string'],...(retired[name] ?? []).map(key=>[key,undefined] as [string,undefined])]);
+      for (const [key,field] of Object.entries(inputSchema.properties as Record<string,{type?:string}>)) known.set(key,field.type);
+      tools.set(name,known);
+    }
+  return tools;
+})();

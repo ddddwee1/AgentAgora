@@ -43,6 +43,8 @@ interface Turn {
   waveId?: string;
   startedAt: number;
   task?: { taskId: string; pool: 'execution' | 'interaction' };
+  /** Whether the user asked for this turn to stop. */
+  cancelRequested(): boolean;
 }
 
 export function cancelled(hostSessionId: string, turnId: string, clock: Clock): AgoraEvent {
@@ -192,7 +194,10 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     message: (task ? 'Adapter event' : 'Coordination adapter') + ' stream ended without emitting a terminal event',
     retriable: false, executionOutcomeUnknown: true, timestamp: clock.now(),
   };
-  const outcomeUnknown = (finalEv.type === 'turn.failed' || finalEv.type === 'turn.cancelled') && finalEv.executionOutcomeUnknown === true;
+  // Closing an engine that ignored the user's cancellation is a confirmed stop. There is nothing left to reconcile.
+  const stopped = finalEv.type === 'turn.cancelled' && finalEv.nativeStatus === 'process_terminated' && turn.cancelRequested();
+  const outcomeUnknown = !stopped &&
+    (finalEv.type === 'turn.failed' || finalEv.type === 'turn.cancelled') && finalEv.executionOutcomeUnknown === true;
   const issue = finalEv.type === 'turn.failed' && !outcomeUnknown ? modelFailure(finalEv) : undefined;
   // A delivery marker confirms receipt, not the verdict of an independent review.
   // Only an explicit negative heading can veto a positive label. Never infer a pass.

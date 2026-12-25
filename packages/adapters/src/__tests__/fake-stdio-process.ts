@@ -15,15 +15,21 @@ export interface FakeServerConnection {
 }
 
 class FakeChildProcess extends EventEmitter implements SpawnedProcessLike {
-  readonly pid = 99_999;
+  // Above any PID a system hands out. Closing a running turn looks up the children of this process.
+  readonly pid = 2 ** 30;
   readonly stdin = new PassThrough();
   readonly stdout = new PassThrough();
   readonly stderr = new PassThrough();
   exitCode: number | null = null;
   signalCode: NodeJS.Signals | null = null;
+  onKill?: () => void;
 
   kill(signal: NodeJS.Signals | number = 'SIGTERM'): boolean {
     if (this.exitCode !== null || this.signalCode !== null) return false;
+    if (this.onKill) {
+      this.onKill();
+      return true;
+    }
     this.signalCode = typeof signal === 'string' ? signal : 'SIGTERM';
     queueMicrotask(() => {
       this.stdout.end();
@@ -54,6 +60,8 @@ export function threadReply(request: JsonObject, id: unknown) {
 
 export function createFakeSpawn(
   onMessage: (conn: FakeServerConnection, msg: JsonObject) => void,
+  /** Replaces the immediate exit on a signal. The handler has to call `conn.exit`. */
+  onKill?: (conn: FakeServerConnection) => void,
 ): { spawnFn: SpawnFunction; connections: FakeServerConnection[] } {
   const connections: FakeServerConnection[] = [];
 
@@ -74,6 +82,7 @@ export function createFakeSpawn(
       exit: (code = 0, signal = null) => child.triggerExit(code, signal),
     };
     connections.push(conn);
+    if (onKill) child.onKill = () => onKill(conn);
 
     const rl = createInterface({ input: child.stdin, crlfDelay: Infinity });
     rl.on('line', (line) => {

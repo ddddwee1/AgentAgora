@@ -6,7 +6,7 @@ import type {
 } from '@agora/protocol';
 import { ApprovalHub, type UserInputPolicy } from '../approvals/approval-hub.js';
 import type { Clock } from '../clock.js';
-import { DirectoryLockError, PolicyForbiddenError, StaleGenerationError } from '../errors.js';
+import { AgoraCoreError, DirectoryLockError, PolicyForbiddenError, StaleGenerationError } from '../errors.js';
 import { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 import { MemberModels, modelFailure } from '../org/models.js';
 import { ReconciliationManager, setExecutionIntentMetadata } from '../reconcile/reconciliation-manager.js';
@@ -94,15 +94,20 @@ function appendInboxBodies(prompt: string, deliveries: readonly InboxDeliveryRec
   return [prompt, ...deliveries.map((d) => d.body)].join('\n');
 }
 
+// Pauses between consecutive failed engine starts of one task. A single hiccup retries at once.
+// After the last pause the task stops with a visible reason.
+const START_RETRY_MS = [0, 1000, 2000, 4000, 8000, 15000, 30000];
+const NOT_SENT = '本机已收到请求，本轮未发送给模型。';
+const engineName = (kind: EngineKind) => kind === 'agy-acp' ? 'AGY' : kind === 'codex-app-server' ? 'Codex' : '引擎';
+
 // Never copy raw engine output, shell arguments or local paths into a shared receipt.
 export function sessionStartFailure(error: unknown): string | undefined {
   if (!(error instanceof IsolationRequirementError || error instanceof AdapterCapabilityError)) return;
-  const engine = error.engineKind === 'agy-acp' ? 'AGY' : error.engineKind === 'codex-app-server' ? 'Codex' : '引擎';
-  const start = '本机已收到请求，本轮未发送给模型。';
+  const engine = engineName(error.engineKind);
   if (error instanceof IsolationRequirementError) {
-    return start + engine + ' 未满足工作区文件隔离要求，会话未启动。请运行 agora doctor 核对。';
+    return NOT_SENT + engine + ' 未满足工作区文件隔离要求，会话未启动。请运行 agora doctor 核对。';
   }
-  return start + engine + ' 未能确认所需的协议或权限模式，会话未启动。请检查引擎配置。';
+  return NOT_SENT + engine + ' 未能确认所需的协议或权限模式，会话未启动。请检查引擎配置。';
 }
 
 function isTransientSqliteBusyError(error: unknown): boolean {
@@ -113,7 +118,17 @@ function isTransientSqliteBusyError(error: unknown): boolean {
 }
 
 export class TurnDispatcher {
+  private readonly startRetries = new Map<string, { failures: number; until: number; engine: string }>();
+
   constructor(private readonly host: DispatchHost, private readonly hooks: Hooks) {}
+
+  /** Set while a task whose engine did not start waits for its next try. */
+  startRetry(taskId: string): { readonly waitMs: number; readonly reason: string } | undefined {
+    const retry = this.startRetries.get(taskId);
+    const waitMs = retry ? retry.until - this.host.clock.now() : 0;
+    if (!retry || waitMs <= 0) return;
+    return { waitMs, reason: `${retry.engine} 未能启动，稍后自动重试（第 ${retry.failures}/${START_RETRY_MS.length} 次）` };
+  }
 
   private blocked(task: StoredTask) {
     return this.hooks.cancellingTasks.has(task.taskId) ||
@@ -498,6 +513,9 @@ export class TurnDispatcher {
       }
     };
 
+    const cancelRequested = () => this.hooks.cancellingTasks.has(taskId) || cancellingWaves.has(wave.waveId) ||
+      !!store.getWave(wave.waveId)?.cancelledByUser;
+
     let activeExec: (ActiveTaskExecution & { readonly detach: () => void }) | null = null;
     let boundRecord: BoundSessionRecord | null = null;
     let externallyDispatched = false;
@@ -569,13 +587,7 @@ export class TurnDispatcher {
         : input.prompt + formatHumanAnswersSuffix(deliveredUserInputs);
 
       // Guard: if Wave or Task was cancelled while session was still opening, stop cleanly BEFORE startTurn!
-      const waveNow = store.getWave(wave.waveId);
-      if (
-        activeExec.abortController.signal.aborted ||
-        cancellingWaves.has(wave.waveId) ||
-        this.hooks.cancellingTasks.has(taskId) ||
-        waveNow?.cancelledByUser
-      ) {
+      if (activeExec.abortController.signal.aborted || cancelRequested()) {
         const cancelledEv = cancelled(hostSessionId, turnId, clock);
         store.transaction(() => {
           store.clearUserInputsDeliveredForAttempt(attemptId);
@@ -662,6 +674,7 @@ export class TurnDispatcher {
       if (extraInbox.length) leasedInbox = [...leasedInbox, ...extraInbox];
 
       externallyDispatched = true;
+      this.startRetries.delete(taskId);
       sessions.runningAttempts.set(attemptId, { hostSessionId, turnId, provider });
       activeExec.turnDispatched = true;
       scheduler.touchResidentSession(hostSessionId, { hasActiveTurn: true });
@@ -683,7 +696,7 @@ export class TurnDispatcher {
 
       const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment: reported } = await consumeTurn(this.host, stream, {
         principal, bound, turnId, attemptId, waveId: wave.waveId,
-        startedAt: attempt.startedAt, task: { taskId, pool },
+        startedAt: attempt.startedAt, task: { taskId, pool }, cancelRequested,
       }, this.hooks.subscribers, this.hooks.userInputPolicy, ev => this.hooks.handleToolApproval(hostSessionId, attemptId, binding, ev));
 
       activeExec.settling = true;
@@ -728,7 +741,7 @@ export class TurnDispatcher {
         if (current.status==='running' && current.revision===attempt.taskRevision &&
             !store.getWave(wave.waveId)?.cancelledByUser && !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking) &&
             !store.listTasks({waveId:wave.waveId}).some(t=>t.helper?.parent===taskId && t.required && t.status!=='succeeded') &&
-            this.host.parallel.saveChanges(current,attemptId,activeExec.initialChanges,observation.paths))
+            this.host.parallel.saveChanges(current,attemptId,observation.paths))
           observation=await observeDelivery(targetDir,activeExec);
       }
       if (activeExec.sharedCheckout) observation=null;
@@ -748,19 +761,15 @@ export class TurnDispatcher {
         } else {
           executionIntent = store.updateExecutionIntent(executionIntent.intentId, {
             status: 'completed',
-            stopEvidence: finalEv.type === 'turn.completed' ? 'stopped_complete' : 'stopped_clean',
+            stopEvidence: finalEv.type === 'turn.completed' ? 'stopped_complete'
+              : finalEv.type === 'turn.cancelled' && finalEv.executionOutcomeUnknown ? 'stopped_partial' : 'stopped_clean',
           });
           setExecutionIntentMetadata(store, executionIntent.intentId, undefined);
           const status = finalEv.type === 'turn.completed' ? 'succeeded' : finalEv.type === 'turn.cancelled' ? 'cancelled' : 'failed';
           store.updateAttemptStatus(attemptId, status);
           if (targetDir) this.host.lockManager.release(targetDir, lockWriteGen);
 
-          const latestWave = store.getWave(wave.waveId);
-          const cancelledByUser = Boolean(
-            latestWave?.cancelledByUser || cancellingWaves.has(wave.waveId) || this.hooks.cancellingTasks.has(taskId),
-          );
-
-          if (cancelledByUser) {
+          if (cancelRequested()) {
             for (const ui of store.listUserInputs({ taskId, status: 'pending' })) {
               store.expireOrCancelUserInput(ui.inputId, 'cancelled');
             }
@@ -935,18 +944,31 @@ export class TurnDispatcher {
         } else {
           // Failed BEFORE external dispatch (e.g. onWorkerBranchStarted, prompt builder, openSession, or IsolationRequirementError) ->
           // clean stop, release lock, unmark delivered answers, rollback leased inbox AND keep task & resumeIntent atomic/consistent!
-          const issue = modelFailure(error);
+          // A cancellation that arrived while the engine was starting settles here. No later turn will see it.
+          const stoppedByUser = cancelRequested();
+          const issue = stoppedByUser ? undefined : modelFailure(error);
           if (issue) this.host.models.block(principal.agentId, wave.waveId, issue, binding);
+          // Core errors are scheduling conflicts and settle on their own. Anything else kept the engine from starting.
+          const startFailed = !stoppedByUser && !issue && !(error instanceof AgoraCoreError) &&
+            !activeExec?.abortController.signal.aborted;
+          const failures = startFailed ? (this.startRetries.get(taskId)?.failures ?? 0) + 1 : 0;
+          const exhausted = failures > START_RETRY_MS.length;
           const isPermanentPreDispatchFailure =
-            !issue &&
-            (error instanceof IsolationRequirementError ||
+            !stoppedByUser && !issue &&
+            (exhausted ||
+              error instanceof IsolationRequirementError ||
               error instanceof PolicyForbiddenError ||
               error instanceof AdapterCapabilityError);
-          const revertStatus: StoredTask['status'] = isPermanentPreDispatchFailure
-            ? 'failed'
-            : previousTaskStatus === 'running'
-              ? 'ready'
-              : previousTaskStatus;
+          const engine = engineName(binding.engineKind);
+          if (isPermanentPreDispatchFailure || stoppedByUser) this.startRetries.delete(taskId);
+          else if (failures) this.startRetries.set(taskId, { failures, engine, until: clock.now() + START_RETRY_MS[failures - 1]! });
+          const revertStatus: StoredTask['status'] = stoppedByUser
+            ? 'cancelled'
+            : isPermanentPreDispatchFailure
+              ? 'failed'
+              : previousTaskStatus === 'running'
+                ? 'ready'
+                : previousTaskStatus;
           const runPreDispatchRollback = () => {
             store.transaction(() => {
               if (boundRecord) {
@@ -974,15 +996,16 @@ export class TurnDispatcher {
                 stopEvidence: 'stopped_clean',
               });
               setExecutionIntentMetadata(store, executionIntent.intentId, undefined);
-              store.updateAttemptStatus(attemptId, 'failed');
+              store.updateAttemptStatus(attemptId, stoppedByUser ? 'cancelled' : 'failed');
               const curTask = store.getTask(taskId);
-              const failure = isPermanentPreDispatchFailure && sessionStartFailure(error);
-              if (failure && curTask?.status === 'running') {
+              const failure = isPermanentPreDispatchFailure && (sessionStartFailure(error) ?? (exhausted
+                ? `${NOT_SENT}${engine} 连续 ${failures} 次未能启动，任务已停止。请运行 agora doctor 核对后重新提交。` : undefined));
+              if (failure && (curTask?.status === 'running' || curTask?.prePauseStatus === 'running')) {
                 store.setSetting('startupError:' + taskId, failure);
                 store.appendEvent('task.start_failed', { taskId, attemptId, waveId: wave.waveId,
                   agentId: principal.agentId, message: failure });
               }
-              if (curTask?.status === 'running') {
+              if (curTask?.status === 'running' || (stoppedByUser && curTask?.status === 'paused')) {
                 store.updateTask(taskId, { status: revertStatus });
               } else if (curTask?.status === 'paused' && curTask.prePauseStatus === 'running') {
                 store.updateTask(taskId, { prePauseStatus: revertStatus });
@@ -1201,6 +1224,8 @@ export class TurnDispatcher {
 
       const { finalEv, issue, persist } = await consumeTurn(this.host, stream, {
         principal, bound, turnId, attemptId: coordAttemptId, waveId: input.waveId, startedAt,
+        cancelRequested: () => !!input.waveId &&
+          (cancellingWaves.has(input.waveId) || !!store.getWave(input.waveId)?.cancelledByUser),
       }, this.hooks.subscribers, this.hooks.userInputPolicy, ev => this.hooks.handleToolApproval(hostSessionId, coordAttemptId, binding, ev));
 
       store.transaction(() => {

@@ -16,6 +16,7 @@ export * from './orchestrator.js';
 export { consult, selectMembers, requireModel } from './org/staffing.js';
 export * from './workspace.js';
 export { teamInstructions } from './org/team.js';
+export { closest } from './support.js';
 export { catalogChoice } from './org/model-directory.js';
 export { allowedChecks, canCheckCopy, taskChecks } from './runtime/checks.js';
 export { narrowScope } from './runtime/write-scope.js';

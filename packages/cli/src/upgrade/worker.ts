@@ -52,12 +52,14 @@ const report: Report = (phase, message, to) => {
   atomicFile(join(home, 'upgrade.json'), progress);
 };
 const describe = (err: unknown) => (err instanceof Error ? err.message : String(err));
-type Ping = { release: string; pid: number; staged?: string; workspaces: string[] };
+type Ping = { release: string; pid: number; staged?: string; workspaces: string[]; unavailable?: Record<string, string> };
 type Transaction = {
   id: string;
   from: string;
   to: string;
   workspaces: string[];
+  /** Did not open under the previous version. Backed up as well, because the next one may open and change it. */
+  unavailable?: string[];
   commit?: string;
   phase: 'drained' | 'saved' | 'committed' | 'restored';
 };
@@ -84,9 +86,7 @@ function pointAt(root: string) {
 function checkpoint(tx: Transaction, restore: boolean) {
   const backup = join(home, 'versions', '.backup-' + tx.id);
   if (daemonOwner()) throw new Error('数据库仍由后台进程占用');
-  for (const path of [
-    ...tx.workspaces.map((w) => join('workspaces', w, 'state.sqlite')),
-  ]) {
+  const copy = (path: string) => {
     for (const suffix of ['', '-wal', '-shm', '-journal']) {
       const live = join(home, path + suffix);
       const saved = join(backup, path + suffix);
@@ -100,6 +100,11 @@ function checkpoint(tx: Transaction, restore: boolean) {
     }
     if (!existsSync(join(backup, path)))
       throw new Error('工作区数据库备份不完整');
+  };
+  for (const w of tx.workspaces) copy(join('workspaces', w, 'state.sqlite'));
+  for (const w of tx.unavailable ?? []) {
+    try { copy(join('workspaces', w, 'state.sqlite')); }
+    catch { /* A file that cannot be copied could not be changed either. It must not hold back the others. */ }
   }
 }
 
@@ -134,13 +139,12 @@ async function check(root: string, tx: Transaction) {
     closeSync(log);
   }
   const ping = await withClient((c) => c.request<Ping>('daemon.ping'));
-  if (
-    ping.staged !== tx.id ||
-    ping.release !== versionOf(root) ||
-    JSON.stringify(ping.workspaces.sort()) !== JSON.stringify([...tx.workspaces].sort())
-  ) {
+  const lost = tx.workspaces.find((w) => !ping.workspaces.includes(w));
+  if (lost) throw new Error(ping.unavailable?.[lost] ?? '工作区 ' + lost + ' 未能打开');
+  // One that did not open before may open again under this version.
+  const known = [...tx.workspaces, ...tx.unavailable ?? []];
+  if (ping.staged !== tx.id || ping.release !== versionOf(root) || ping.workspaces.some((w) => !known.includes(w)))
     throw new Error('后台版本或工作区清单不匹配');
-  }
 }
 
 async function activate(tx: Transaction, rollback: boolean) {
@@ -284,6 +288,7 @@ async function upgrade() {
   await withClient(async (client) => {
     const info = await client.request<Ping>('daemon.ping');
     if (info.release !== versionOf()) throw new Error('后台版本与当前终端不匹配，请先重启空闲服务');
+    tx.unavailable = Object.keys(info.unavailable ?? {});
     try {
       for (;;) {
         const drained = await client.request<{ ready: boolean; workspaces: string[] }>('daemon.upgrade', {

@@ -10,6 +10,7 @@ import type { InboxReconcileAction, PoolStatusSnapshot, ReconcileAction, Worktre
 import { AgoraDaemonClient } from '@agora/daemon';
 import { formatDoctorReport, runDoctor } from './doctor.js';
 import { boardOutput } from './board.js';
+import { parseFlags } from './arguments.js';
 import { launchTui } from './tui/launcher.js';
 export type { CliIo } from './user-commands.js';
 
@@ -21,37 +22,18 @@ export function formatStatusLine(status: PoolStatusSnapshot): string {
   );
 }
 
-const switches = new Set([
-  'help', 'json', 'run', 'no-mouse', 'self-dev', 'chief', 'background', 'dry-run', 'read-only', 'no-repo-write', 'apply',
-  'follow', 'no-probe', 'drop-deltas', 'worktree', 'force', 'global',
-  'confirmed-stopped', 'refresh', 'enabled', 'stale',
-]);
-
-export function parseFlags(argv: readonly string[]) {
-  const positionals: string[] = [];
-  const flags: Record<string, string | boolean> = {};
-  for (let i = 0; i < argv.length; i++) {
-    const token = argv[i]!;
-    if (!token.startsWith('--')) {
-      positionals.push(token);
-      continue;
-    }
-    const key = token.slice(2);
-    const next = argv[i + 1];
-    const hasValue = !switches.has(key) && next && !next.startsWith('--');
-    flags[key] = hasValue ? next : true;
-    if (hasValue) i++;
-  }
-  return { positionals, flags };
-}
-
 /** Route headless commands and interactive attachment through the same workspace client. */
 export async function runCli(
   argv: readonly string[],
   io: CliIo = { stdout: (t) => process.stdout.write(t), stderr: (t) => process.stderr.write(t) },
   control?: TerminalControl,
 ): Promise<number> {
-  const { positionals, flags } = parseFlags(argv);
+  if (argv.length === 1 && argv[0] === '--version') { io.stdout(versionOf() + '\n'); return 0; }
+  if (argv.at(-1) === '-h' && argv.length < 3) argv = [...argv.slice(0, -1), '--help'];
+  let parsed: ReturnType<typeof parseFlags>;
+  try { parsed = parseFlags(argv); }
+  catch (error) { io.stderr((error as Error).message + '\n'); return 1; }
+  const { positionals, flags } = parsed;
   const subcommand = positionals[0] ?? 'tui';
   const managed = typeof flags.socket !== 'string';
   const socketPath = typeof flags.socket === 'string' ? flags.socket : join(agoraHome(), 'daemon.sock');
@@ -64,7 +46,6 @@ export async function runCli(
     return code;
   };
   const asJson = flags.json === true;
-  if (argv.length === 1 && argv[0] === '--version') { io.stdout(versionOf() + '\n'); return 0; }
   if (subcommand === 'upgrade' && !flags.help) {
     if (!managed) { io.stderr('升级仅适用于本机托管的服务\n'); return 1; }
     if (positionals[1] === 'status') {
@@ -114,7 +95,7 @@ export async function runCli(
 
   if (subcommand === 'doctor') {
     const report = await runDoctor({
-      socketPath: flag('socket'), workspaceId, probeBinaries: !flags['no-probe'],
+      socketPath: existsSync(socketPath) ? socketPath : flag('socket'), workspaceId, probeBinaries: !flags['no-probe'],
     });
     io.stdout((asJson ? JSON.stringify(report, null, 2) : formatDoctorReport(report)) + '\n');
     return report.healthy ? 0 : 1;
@@ -242,8 +223,7 @@ export async function runCli(
     if (subcommand === 'library') {
       const [, action = 'list', ...rest] = positionals;
       if (!['list','search','read'].includes(action) || (action === 'read' && rest.length !== 1) ||
-          (action === 'list' && rest.length) || (action === 'search' && rest.length && flags.query !== undefined) ||
-          ['scope','query','ref','project'].some(k => flags[k] === true))
+          (action === 'list' && rest.length) || (action === 'search' && rest.length && flags.query !== undefined))
         throw new Error('library list [--query 文件名] | search <关键词> | read <路径> [--ref 版本]');
       return print(await client.request('workspace.library', {workspaceId, action, projectId:flag('project'),
         scope:flag('scope'), ref:flag('ref'), query:flag('query') ?? (action === 'search' ? rest.join(' ') : undefined),

@@ -13,6 +13,8 @@ const ASSETS = [
   ['/markdown.js', 'markdown.js', 'text/javascript'], ['/marked.js', import.meta.resolve('marked'), 'text/javascript'],
   ['/style.css', 'style.css', 'text/css'], ['/mark.svg', 'mark.svg', 'image/svg+xml'],
 ];
+// Strangers may only occupy pairing places. Signed-in browsers and paired terminals never compete with them.
+const PLACES = 96, PAIRING_PLACES = 32;
 const HOST_EVENTS = new Set(['state', 'result', 'history']);
 const VIEWER_EVENTS = new Set(['watch', 'action', 'history']);
 
@@ -22,14 +24,15 @@ function send(socket, object) {
   socket.send(JSON.stringify(object));
 }
 
-export function createRelay({ origin, config, sessionFile, releaseId }) {
+export function createRelay({ origin, config, sessionFile, releaseId, pairingMs = 6000 }) {
   const site = new URL(origin);
   if (site.origin !== origin || (site.protocol !== 'https:' && !/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(origin))) {
     throw new Error('AGORA_ORIGIN must be an HTTPS origin (or a loopback test server)');
   }
   const users = auth(config, site.protocol === 'https:', sessionFile, origin);
   // No transcripts, pending command queues, shell, or daemon ports on the relay.
-  const hosts = new Map(), viewers = new Map();
+  const hosts = new Map(), viewers = new Map(), pairing = new Set();
+  const full = () => hosts.size + viewers.size >= PLACES;
   const base = new URL('./public/', import.meta.url);
   const publicFiles = new Map(ASSETS.map(([route, name, type]) => [route, { type: type + '; charset=utf-8', body: readFileSync(new URL(name, base)) }]));
   const version = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
@@ -84,11 +87,20 @@ export function createRelay({ origin, config, sessionFile, releaseId }) {
   }
   function attachDevice(ws) {
     let id = randomUUID();
-    const timer = setTimeout(() => ws.close(4003), 6000);
+    // The newest caller always gets a place. A real terminal pairs within one round trip.
+    for (const oldest of pairing) {
+      if (pairing.size < PAIRING_PLACES) break;
+      pairing.delete(oldest);
+      oldest.terminate();
+    }
+    pairing.add(ws);
+    // Only a refused key is final. Silence can be a slow link, so let that terminal retry.
+    const timer = setTimeout(() => ws.terminate(), pairingMs);
     wireSocket(ws, {
       maxRate: 250,
       onClose() {
         clearTimeout(timer);
+        pairing.delete(ws);
         const host = hosts.get(id);
         if (host?.ws !== ws) return;
         const expire = () => {
@@ -117,14 +129,16 @@ export function createRelay({ origin, config, sessionFile, releaseId }) {
         if (msg.type !== 'pair' || !users.device(msg.key) || typeof msg.workspace !== 'string' || !msg.workspace || msg.workspace.length > 180) {
           return ws.close(4003, 'Pairing refused');
         }
-        clearTimeout(timer);
+        const prior = hosts.get(msg.share);
         if (msg.share !== undefined) {
-          const prior = hosts.get(msg.share);
           if (typeof msg.share !== 'string' || !/^[0-9a-f-]{36}$/.test(msg.share) || (prior && prior.workspace !== msg.workspace)) return ws.close(4003);
           if (prior && !prior.restarting) return ws.close(1013, 'Previous connection still active');
-          clearTimeout(prior?.timer);
-          id = msg.share;
         }
+        if (!prior && full()) return ws.close(1013, 'No free place');
+        clearTimeout(timer);
+        clearTimeout(prior?.timer);
+        pairing.delete(ws);
+        id = msg.share ?? id;
         hosts.set(id, { ws, workspace: msg.workspace, since: hosts.get(id)?.since ?? Date.now() });
         send(ws, { type: 'ready' });
         for (const v of viewers.values()) {
@@ -203,10 +217,15 @@ export function createRelay({ origin, config, sessionFile, releaseId }) {
   });
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024, perMessageDeflate: false });
   server.on('upgrade', (req, socket, head) => {
+    // Node leaves an upgraded socket without an error listener. A client that hangs up early must not end the process.
+    socket.on('error', () => socket.destroy());
     const device = req.url === '/agent', session = users.session(req);
-    const blocked = sockets.clients.size >= 96 ||
-      (device ? req.headers.origin !== undefined : req.url !== '/ui' || req.headers.origin !== origin || !users.valid(session));
-    if (blocked) return socket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n');
+    const blocked = device ? req.headers.origin !== undefined
+      : req.url !== '/ui' || req.headers.origin !== origin || !users.valid(session) || full();
+    if (blocked) {
+      socket.once('finish', () => socket.destroy());
+      return socket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n');
+    }
     sockets.handleUpgrade(req, socket, head, (ws) => (device ? attachDevice(ws) : attachViewer(ws, session)));
   });
   const ping = setInterval(() => {

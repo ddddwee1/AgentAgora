@@ -1,11 +1,17 @@
+import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { AgentPrincipal, AgoraEvent } from '@agora/protocol';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { AgyAcpAdapter } from '../agy/agy-adapter.js';
 import { CodexAppServerAdapter } from '../codex/codex-adapter.js';
 import { type AgentSessionProvider, IsolationRequirementError, SessionCloseTimeoutError } from '../contract.js';
 import { evaluateIsolationCapabilities } from '../isolation.js';
+import { type JsonObject, JsonRpcStdioTransport, type SpawnFunction, type SpawnedProcessLike } from '../json-rpc-stdio.js';
 import { ScriptedMockAdapter } from '../testing/scripted-mock-adapter.js';
-import { createFakeSpawn, threadReply } from './fake-stdio-process.js';
+import { createFakeSpawn, type FakeServerConnection, threadReply } from './fake-stdio-process.js';
 
 async function collectEvents(iter: AsyncIterable<AgoraEvent>): Promise<AgoraEvent[]> {
   const out: AgoraEvent[] = [];
@@ -780,4 +786,151 @@ it('handles an async stdin failure and clears shutdown timers after confirmed pr
     expect(transport.exitConfirmed).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
   } finally { vi.useRealTimers(); }
+});
+
+// Both engines behind one small script: answers the handshake, keeps turns open and never honours a cancellation.
+const engines = [
+  {
+    name: 'Codex',
+    create: (spawnFn: SpawnFunction) => new CodexAppServerAdapter({ spawnFn }),
+    reply(conn: FakeServerConnection, msg: JsonObject) {
+      const params = msg.params as JsonObject | undefined;
+      if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agora/0.171.0' } });
+      if (msg.method === 'thread/start') conn.send({ id: msg.id, result: threadReply(msg, 'native') });
+      if (msg.method === 'thread/resume') conn.send({ id: msg.id, result: threadReply(msg, params?.threadId) });
+      if (msg.method === 'turn/start') conn.send({ id: msg.id, result: { turn: { id: 'nt', status: 'inProgress' } } });
+    },
+    ask: { id: 'late', method: 'item/commandExecution/requestApproval', params: { threadId: 'native', command: 'ls' } },
+  },
+  {
+    name: 'AGY',
+    create: (spawnFn: SpawnFunction) => new AgyAcpAdapter({ spawnFn }),
+    reply(conn: FakeServerConnection, msg: JsonObject) {
+      const result = msg.method === 'initialize' ? { protocolVersion: 1, agentInfo: { version: '1.5.30' },
+        agentCapabilities: { sessionCapabilities: { resume: {} }, _meta: { antigravity: { systemPrompt: { append: true } } } } }
+        : msg.method === 'session/new' || msg.method === 'session/resume' ? { sessionId: 'native', modes: { currentModeId: 'auto' } }
+        : msg.method === 'session/close' ? {} : undefined;
+      if (result) conn.send({ jsonrpc: '2.0', id: msg.id, result });
+    },
+    ask: { jsonrpc: '2.0', id: 'late', method: 'session/request_permission', params: { sessionId: 'native', options: [] } },
+  },
+];
+
+const sessionInput = (cwd = '/opt/agora-ws/proj-a') => ({
+  hostSessionId: 'host', principal: makePrincipal(cwd), cwd, permissionMode: 'yolo' as const, systemPrompt: 'sys', mcpServers: [],
+});
+
+for (const engine of engines) {
+  describe(engine.name + ' process failures', () => {
+    it('ignores a request that arrives between the shutdown signal and the exit', async () => {
+      let crash: unknown;
+      const { spawnFn, connections } = createFakeSpawn(engine.reply, (conn) => void setTimeout(() => {
+        // An exception in the reader reaches the writer here. With a real pipe it would end the daemon.
+        try { conn.send(engine.ask); } catch (error) { crash = error; }
+        conn.exit(null, 'SIGTERM');
+      }, 5));
+      const adapter = engine.create(spawnFn);
+      await adapter.openSession(sessionInput());
+      await adapter.closeSession('host');
+      expect(crash).toBeUndefined();
+      expect(connections[0]!.received.some((msg) => msg.id === 'late')).toBe(false);
+      await adapter.openSession(sessionInput());
+      expect(connections).toHaveLength(2);
+      await adapter.closeSession('host');
+    });
+
+    it('opens again as soon as a missing command is back', async () => {
+      const { spawnFn, connections } = createFakeSpawn(engine.reply);
+      let missing = true;
+      const adapter = engine.create((command, args, options) => missing
+        ? spawn(join(tmpdir(), 'agora-no-such-engine'), args, { ...options, cwd: tmpdir() }) as unknown as SpawnedProcessLike
+        : spawnFn(command, args, options));
+      await expect(adapter.openSession(sessionInput())).rejects.toThrow(/ENOENT/);
+      missing = false;
+      await expect(adapter.openSession(sessionInput())).resolves.toMatchObject({ nativeSessionId: 'native' });
+      expect(connections).toHaveLength(1);
+      await adapter.closeSession('host');
+    });
+
+    it('reports a session whose engine exited as not reusable and resumes it in a new process', async () => {
+      const { spawnFn, connections } = createFakeSpawn(engine.reply);
+      const adapter = engine.create(spawnFn);
+      expect(adapter.isSessionReusable('host')).toBe(false);
+      await adapter.openSession(sessionInput());
+      expect(adapter.isSessionReusable('host')).toBe(true);
+      connections[0]!.exit(1);
+      expect(adapter.isSessionReusable('host')).toBe(false);
+      await expect(adapter.openSession({ ...sessionInput(), resumeNativeSessionId: 'native' })).resolves.toMatchObject({ resumed: true });
+      expect(adapter.isSessionReusable('host')).toBe(true);
+      await adapter.closeSession('host');
+    });
+  });
+}
+
+describe('stdio transport failures', () => {
+  it('survives a process without pipes that reports its error later', async () => {
+    const child = Object.assign(new EventEmitter(), {
+      pid: undefined, stdin: null, stdout: null, stderr: null, exitCode: null, signalCode: null, kill: () => false,
+    }) as unknown as SpawnedProcessLike & EventEmitter;
+    expect(() => new JsonRpcStdioTransport({ command: 'engine', args: [], cwd: tmpdir(), spawnFn: () => child })).toThrow(/stdio pipes/);
+    expect(() => child.emit('error', new Error('spawn EMFILE'))).not.toThrow();
+  });
+
+  it('keeps the session when a single message cannot be handled', async () => {
+    const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
+      if (msg.method === 'ping') conn.send({ id: msg.id, result: { ok: true } });
+    });
+    const transport = new JsonRpcStdioTransport({
+      command: 'engine', args: [], cwd: tmpdir(), spawnFn,
+      onNotification: () => { throw new Error('unexpected shape'); },
+      onServerRequest: () => { throw new Error('unexpected question'); },
+    });
+    connections[0]!.send({ method: 'odd/notification', params: {} });
+    connections[0]!.send({ id: 'q1', method: 'odd/question', params: {} });
+    await expect(transport.request('ping', {})).resolves.toEqual({ ok: true });
+    expect(connections[0]!.received).toContainEqual({ jsonrpc: '2.0', id: 'q1', error: { code: -32603, message: 'Request could not be handled' } });
+    expect(transport.getStderrTail()).toContain('unexpected shape');
+    await transport.close();
+  });
+
+  it('also ends commands that outlive a running turn', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-stop-')));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const script = join(dir, 'engine.mjs');
+    // The command runs in its own process group, as engines start them, and the engine ignores every polite request.
+    writeFileSync(script, `
+      import { spawn } from 'node:child_process';
+      import { createInterface } from 'node:readline';
+      import { writeFileSync } from 'node:fs';
+      process.on('SIGTERM', () => {});
+      const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+      createInterface({ input: process.stdin }).on('line', (line) => {
+        const { id, method, params } = JSON.parse(line);
+        if (method === 'initialize') send({ id, result: { userAgent: 'agora/0.171.0' } });
+        if (method === 'thread/start') send({ id, result: { thread: { id: 'native' }, approvalPolicy: params.approvalPolicy,
+          sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false } } });
+        if (method === 'turn/start') {
+          const command = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+          writeFileSync(${JSON.stringify(join(dir, 'pid'))}, String(command.pid));
+          send({ id, result: { turn: { id: 'nt', status: 'inProgress' } } });
+        }
+      });
+      setInterval(() => {}, 1000);
+    `);
+    const adapter = new CodexAppServerAdapter({
+      spawnFn: (_command, _args, options) => spawn(process.execPath, [script], options) as unknown as SpawnedProcessLike,
+    });
+    await adapter.openSession(sessionInput(dir));
+    const events: AgoraEvent[] = [];
+    const reading = (async () => {
+      for await (const ev of adapter.startTurn('host', { turnId: 't1', prompt: 'build' })) events.push(ev);
+    })();
+    await vi.waitFor(() => expect(events.some((ev) => ev.type === 'turn.started')).toBe(true));
+    const command = Number(readFileSync(join(dir, 'pid'), 'utf8'));
+    expect(() => process.kill(command, 0)).not.toThrow();
+    await adapter.closeSession('host');
+    await reading;
+    expect(events.at(-1)).toMatchObject({ type: 'turn.cancelled', nativeStatus: 'process_terminated' });
+    await vi.waitFor(() => expect(() => process.kill(command, 0)).toThrow(/ESRCH/));
+  });
 });

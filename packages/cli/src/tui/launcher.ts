@@ -5,6 +5,7 @@ import type { CliIo } from '../user-commands.js';
 import { inProgress, readProgress, type TerminalControl, type Handoff } from '../upgrade/state.js';
 import { RemoteSession } from './remote.js';
 import { commandReceipt } from './results.js';
+import { parseFlags, parseLine, splitText, toArgv } from '../arguments.js';
 import { OrgTreeApp } from './OrgTreeApp.js';
 import { TuiStreamStore, type TuiStreamStoreOptions, type TuiViewState } from './stream-store.js';
 
@@ -198,12 +199,12 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     if (!store || !text.trim()) return false;
     const command = text.trim();
     const target = focused ?? 'chief';
-    const args = command.startsWith('/') ? command.slice(1).match(/"[^"]*"|'[^']*'|[^\s]+/g)
-      ?.map(s => s.replace(/^(['"])(.*)\1$/, '$2')) ?? [] : ['auto', command];
+    const args = command.startsWith('/') ? parseLine(command.slice(1)) : ['auto', '--', command];
     if (['tui', 'daemon', 'attach', 'init'].includes(args[0] ?? '') || !args.length) {
       store.note(target, '请输入 /help 查看工作区命令');
       return false;
     }
+    parseFlags(splitText(args).head); // refuse a mistyped option before anything is sent
     const result = await remote.perform(args, target);
     if (result.ok && result.message && !result.message.startsWith('任务已完成，未升级')) store.note(target, result.message);
     return result.ok;
@@ -217,8 +218,8 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     let feedback: string | undefined;
     const output = (value: string) => { if (!closed) store?.note(target, value.trimEnd()); };
     const auto = args[0] === 'auto';
-    const code = await runCli([...args, ...(auto ? ['--json'] : []), '--socket', options.socketPath,
-      '--workspace', store.getViewState().workspaceId], {
+    const code = await runCli(toArgv(args, [...(auto ? ['--json'] : []), '--socket', options.socketPath,
+      '--workspace', store.getViewState().workspaceId]), {
       signal: foreground.signal,
       onResult: summary => {
         intervention = !!summary.messageId && (auto || args[0] === 'message');

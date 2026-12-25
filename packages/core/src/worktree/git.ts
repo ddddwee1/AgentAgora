@@ -3,6 +3,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { WorktreeRecord } from '@agora/protocol';
 import { AgoraCoreError } from '../errors.js';
@@ -57,6 +58,15 @@ export function runGit(cwd: string, args: readonly string[]): string {
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 20_000,
   }).trim();
+}
+
+/** What Git or one of its hooks said, short enough for a status line. */
+export function gitReason(error: unknown): string {
+  const { code, stderr, stdout } = error as { code?: string; stderr?: unknown; stdout?: unknown };
+  if (code === 'ETIMEDOUT') return 'Git 超过 20 秒没有完成';
+  const said = [stderr, stdout].find(text => typeof text === 'string' && text.trim());
+  const lines = String(said ?? (error instanceof Error ? error.message : error)).split('\n').map(line => line.trim()).filter(Boolean);
+  return lines.slice(-4).join(' ').replaceAll(homedir(), '~').slice(0, 400);
 }
 
 export function probeGit(dir: string, args: readonly string[]): string | null {

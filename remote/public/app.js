@@ -350,8 +350,13 @@ const WS_HANDLERS = {
     if (catalogRequest && b.id === catalogRequest.id) return catalogRequest.done(b.catalog);
     if (b.catalog) return;
     const req = awaiting.get(b.id);
-    if (req?.[0] === 'setup' && b.ok) preview = req.includes('--dry-run');
+    if (req?.args[0] === 'setup' && b.ok) preview = req.args.includes('--dry-run');
     awaiting.delete(b.id);
+    if (b.refused && req?.draft && !$('draft').value) {
+      $('mode').value = req.draft.mode;
+      $('draft').value = req.draft.text;
+      resizeDraft();
+    }
     refreshComposer();
     notify(b.message, !b.ok);
   },
@@ -437,7 +442,7 @@ function selectAgent(id, destination = 'chat') {
   if (state.agent === agent) render();
   else renderRoster();
 }
-function action(args, target = agent, approval) {
+function action(args, target = agent, approval, draft) {
   const id = crypto.randomUUID();
   const body = { id, args, agent: target, ...approval };
   if (new Blob([JSON.stringify(body)]).size > 31200) {
@@ -445,9 +450,14 @@ function action(args, target = agent, approval) {
     return false;
   }
   if (!send('action', body)) return false;
-  awaiting.set(id, args);
+  awaiting.set(id, { args, draft });
   refreshComposer();
   return true;
+}
+// A form whose last word is free text. When it is refused, the text goes to the command editor.
+function actionText(args, target) {
+  const words = args.slice(0, -1).map((word) => /\s/.test(word) ? '"' + word + '"' : word);
+  return action(args, target, { verbatim: true }, { mode: 'command', text: '/' + words.join(' ') + ' -- ' + args.at(-1) });
 }
 function historyPage(resetCursor = false) {
   if (resetCursor) older = undefined;
@@ -722,10 +732,10 @@ function inviteReviewer(choice) {
   const launch = () => {
     const text = instructions.value.trim();
     if (!text) return instructions.focus();
-    const args = ['consult', project.value, text];
+    const args = ['consult', project.value];
     if (choice) args.push('--adapter', choice.adapter, '--model', choice.model, '--effort', choice.effort);
     if (item.value.trim()) args.push('--item', item.value.trim());
-    if (action(args, 'chief')) { closeModal(); selectAgent('chief'); }
+    if (actionText([...args, text], 'chief')) { closeModal(); selectAgent('chief'); }
   };
   modal('邀请审阅者', p('本次只读审阅直接交给 Chief 验收。', 'muted'),
     div('modelPreview', el('code', '', choice?.model ?? '沿用项目预设'), choice && tag(choice.effort, 'good')),
@@ -912,7 +922,7 @@ function openReply(q) {
   const input = Object.assign(el('textarea'), { rows: 4, placeholder: '输入回答，多条问题可填写 JSON' });
   modal('回答问题', p(q.summary), field('你的答复', input), div('actions', gap(), button('发送', () => {
     if (!state.pendingUserInputs.some(i => i.inputId === q.inputId)) return notify('该问题已处理', true);
-    if (input.value.trim() && action(['answer', q.inputId, input.value.trim()])) closeModal();
+    if (input.value.trim() && actionText(['answer', q.inputId, input.value.trim()])) closeModal();
   }, 'primary')));
 }
 
@@ -1268,8 +1278,12 @@ function submit() {
     : mode === 'setup' ? ['setup', '--dry-run', text]
       : mode === 'inspect' ? ['auto', '--read-only', body]
         : [mode, body];
+  let typed = { verbatim: true };
   if (mode === 'command' || (mode === 'auto' && text.startsWith('/'))) {
-    args = text.replace(/^\//, '').match(/"[^"]*"|'[^']*'|[^\s]+/g)?.map((t) => t.replace(/^(['"])(.*)\1$/, '$2')) || [];
+    // The computer that runs the command reads the line itself. An older one still needs these words.
+    const line = text.replace(/^\//, '');
+    typed = state.typed ? { line, args: undefined } : {};
+    args = line.match(/"[^"]*"|'[^']*'|[^\s]+/g)?.map((t) => t.replace(/^(['"])(.*)\1$/, '$2')) || [];
     if (!args.length) return;
     if (args[0] === 'message') target = args[1];
   }
@@ -1277,7 +1291,7 @@ function submit() {
   const upgradeAfter = args[0] === 'auto' && $('upgradeAfter').checked && state.canUpgrade;
   const execute = () => {
     if (args[0] === 'setup') preview = false;
-    if (!action(args, target, { upgradeAfter })) return;
+    if (!action(args, target, { upgradeAfter, ...typed }, { mode, text })) return;
     $('upgradeAfter').checked = false;
     $('draft').value = '';
     $('draft').style.height = '';

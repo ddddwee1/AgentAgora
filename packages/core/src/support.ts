@@ -25,3 +25,25 @@ export function deny(message: string, details?: Record<string, unknown>): never 
 export function fields<T extends object, K extends keyof T>(source: T, ...keys: K[]): Pick<T, K> {
   return Object.fromEntries(keys.map(key => [key, source[key]])) as Pick<T, K>;
 }
+
+/** The known name that a mistyped one most likely meant. Case and separators are not mistakes. */
+export function closest(name: string, known: Iterable<string>): string | undefined {
+  const plain = (text: string) => text.toLowerCase().replace(/[-_]/g, '');
+  const wanted = plain(name);
+  let best: string | undefined, least = Math.min(2, Math.ceil(wanted.length / 3)) + 1;
+  for (const candidate of known) {
+    const other = plain(candidate);
+    let row = Array.from({ length: other.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= wanted.length; i++) {
+      const next = [i];
+      for (let j = 1; j <= other.length; j++)
+        next[j] = Math.min(row[j]! + 1, next[j - 1]! + 1, row[j - 1]! + (wanted[i - 1] === other[j - 1] ? 0 : 1));
+      row = next;
+    }
+    if (row[other.length]! < least) {
+      least = row[other.length]!;
+      best = candidate;
+    }
+  }
+  return best;
+}

@@ -69,7 +69,7 @@ function insert(draft: Draft, value: string): Draft {
 }
 
 export function useComposer(
-  onSubmit: (line: string, agent: string) => void,
+  onSubmit: (line: string, agent: string, restore: () => void) => void,
   chief: string,
   focused: string,
   nodes: readonly OrgTreeNode[],
@@ -94,8 +94,10 @@ export function useComposer(
       auto: target === chief || /^[@/]/.test(text) ? '' : '@' + target + ' ', command: '', message: '/message ' + draft.target + ' ',
       setup: '/setup --dry-run ', answer: '/answer ' + draft.inputId + ' ',
     };
+    // In these modes everything typed is the message, including quotes and words that look like options.
+    const verbatim = prefix[draft.intent].startsWith('/') && /--|^["']/.test(text) ? '-- ' : '';
     cancel();
-    onSubmit(prefix[draft.intent] + text, target);
+    onSubmit(prefix[draft.intent] + verbatim + text, target, () => setDraft(old => old ?? draft));
   };
   const keypress = (input: string, key: Key) => {
     if (key.escape || (key.ctrl && input === 'c')) { cancel(); return; }

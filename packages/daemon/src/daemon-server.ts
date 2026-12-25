@@ -38,6 +38,7 @@ export class AgoraDaemonServer {
   readonly socketPath: string;
   private readonly options: AgoraDaemonServerOptions;
   private readonly workspaces = new Map<string, AgoraOrchestrator>();
+  private readonly unavailable = new Map<string, string>();
   private readonly users = new Map<string, UserWorkspace>();
   private readonly mcpRouters = new Map<string, RoleScopedMcpRouter>();
   private readonly tokenAuthority: AgentTokenAuthority;
@@ -108,8 +109,14 @@ export class AgoraDaemonServer {
     };
   }
 
+  /** A workspace that did not open stays out of the list, with its reason, until it opens again. The others keep working. */
+  markUnavailable(workspaceId: string, error: unknown): void {
+    this.unavailable.set(workspaceId, error instanceof Error ? error.message : String(error));
+  }
+
   registerWorkspace(orchestrator: AgoraOrchestrator): void {
     this.workspaces.set(orchestrator.workspaceId, orchestrator);
+    this.unavailable.delete(orchestrator.workspaceId);
     this.users.set(orchestrator.workspaceId, new UserWorkspace(orchestrator));
     const { concurrency, maxResidentProcesses } = this.computeGlobalLimits();
     if (!this.globalScheduler) {
@@ -298,7 +305,7 @@ export class AgoraDaemonServer {
         ws.store.appendEvent('upgrade.settled', { waveId, status: ws.store.getWave(waveId)?.status });
       }, error => {
         ws.store.appendEvent('upgrade.resume_failed', { waveId, message: String(error) });
-      });
+      }).catch(() => {}); // A stop can close the store before the goal returns.
     }
   }
 
@@ -358,9 +365,9 @@ export class AgoraDaemonServer {
       if (req.method === 'daemon.ping') {
         sendFrame({
           id: reqId,
-          result: { ok: true, workspaces: [...this.workspaces.keys()], ...(this.options.release && {
-            release: this.options.release, pid: process.pid, staged: this.staged,
-          }) },
+          result: { ok: true, workspaces: [...this.workspaces.keys()],
+            ...(this.unavailable.size && { unavailable: Object.fromEntries(this.unavailable) }),
+            ...(this.options.release && { release: this.options.release, pid: process.pid, staged: this.staged }) },
         });
         return;
       }
@@ -396,7 +403,12 @@ export class AgoraDaemonServer {
         if (!this.workspaces.has(workspaceId)) {
           if (!this.options.openWorkspace) throw new EntityNotFoundError('Workspace', workspaceId);
           const config = typeof p.configFile === 'string' ? p.configFile : undefined;
-          this.registerWorkspace(this.options.openWorkspace(workspaceId, String(p.rootDir), config));
+          try {
+            this.registerWorkspace(this.options.openWorkspace(workspaceId, String(p.rootDir), config));
+          } catch (error) {
+            if (this.unavailable.has(workspaceId)) this.markUnavailable(workspaceId, error);
+            throw error;
+          }
         }
         const opened = this.getWorkspace(workspaceId);
         opened.models.refresh();

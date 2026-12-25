@@ -133,6 +133,11 @@ export async function runCheck(store: WorkspaceStateStore, cwd: string, waveId: 
       signal.addEventListener('abort', stop, { once: true });
       if (signal.aborted) stop();
       child.on('error', reject);
+      // A process the script left behind can keep the pipes open, so close would not follow the exit.
+      child.on('exit', () => {
+        const leftover = setTimeout(() => { stop(); child.stdout.destroy(); child.stderr.destroy(); }, 2000);
+        child.on('close', () => clearTimeout(leftover));
+      });
       child.on('close', code => {
         clearTimeout(timer);
         signal.removeEventListener('abort', stop);

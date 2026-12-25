@@ -465,6 +465,68 @@ it.each(['cli','collaboration'])('opens a private checkout on %s request, valida
   expect(readFileSync(join(root,'request.txt'),'utf8')).toBe('ok');
 });
 
+it.each(['delivery','agora_commit'])('includes the earlier turns of a private copy in its %s', async route => {
+  const a = fixture();
+  a.org.store.setSetting('local.checks', {});
+  const auth = new AgentTokenAuthority('private-copy-several-turns');
+  const failures: unknown[] = [];
+  let turn = 0;
+  a.turns.mockImplementation(async c => {
+    const id = c.hostSessionId.split(':')[1]!;
+    const { cwd, principal } = a.opened(id);
+    try {
+      if (c.prompt.includes('[VERIFY_MERGE]')) {
+        a.handoff(id,{action:'submit_artifact',versionRef:git(cwd,'rev-parse','HEAD'),checksPassed:true,evidence:'checked'});
+      } else if (id === 'cli/a' && ++turn === 1) {
+        writeFileSync(join(cwd,'one.txt'),'draft');
+        new RoleScopedMcpRouter(a.org,auth).callTool(auth.issue(principal),'agora_collaborate',{action:'continue',text:'write the second file'});
+      } else if (id === 'cli/a') {
+        writeFileSync(join(cwd,'one.txt'),'final');
+        writeFileSync(join(cwd,'two.txt'),'final');
+        if (route === 'agora_commit') a.org.commitCurrentTask(principal,['one.txt','two.txt'],'save both files');
+      }
+    } catch(e) { failures.push(e); throw e; }
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done'});
+  });
+  const result = await new UserWorkspace(a.org).submit('user:test','two-turns',{text:'write two files',projectId:'cli',worker:'a',worktree:true});
+  expect(failures).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(turn).toBe(2);
+  for (const file of ['one.txt','two.txt']) expect(readFileSync(join(a.root,file),'utf8')).toBe('final');
+  expect(git(a.root,'status','--porcelain')).toBe('');
+});
+
+it('restores the target branch when a hook refuses the merge commit and merges once the hook agrees', async () => {
+  const a = fixture();
+  a.org.store.setSetting('local.checks', {});
+  const hook = join(a.root,'.git/hooks/commit-msg');
+  writeFileSync(hook,'#!/bin/sh\nif grep -q "^Merge" "$1"; then echo "merge commits need a ticket" >&2; exit 1; fi\n',{mode:0o755});
+  const before = git(a.root,'rev-parse','HEAD');
+  a.turns.mockImplementation(async c => {
+    const id = c.hostSessionId.split(':')[1]!;
+    const { cwd } = a.opened(id);
+    if (c.prompt.includes('[VERIFY_MERGE]'))
+      a.handoff(id,{action:'submit_artifact',versionRef:git(cwd,'rev-parse','HEAD'),checksPassed:true,evidence:'checked'});
+    else writeFileSync(join(cwd,'request.txt'),'ok');
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done'});
+  });
+  const user = new UserWorkspace(a.org);
+  const result = await user.submit('user:test','refused',{text:'write a file',projectId:'cli',worker:'a',worktree:true});
+  expect(result).not.toMatchObject({status:'succeeded'});
+  const { taskId, waveId } = a.org.store.listTasks()[0]!;
+  expect(a.org.parallel.state(taskId)?.issue).toContain('merge commits need a ticket');
+  expect(git(a.root,'rev-parse','HEAD')).toBe(before);
+  expect(git(a.root,'status','--porcelain')).toBe('');
+  expect(existsSync(join(a.root,'.git/MERGE_HEAD'))).toBe(false);
+  expect(a.org.store.listDirectoryLocks()).toEqual([]);
+
+  rmSync(hook);
+  a.org.waitGroupEngine.unpauseTask('user:test','again',taskId);
+  expect(await user.run(waveId)).toMatchObject({status:'succeeded'});
+  expect(readFileSync(join(a.root,'request.txt'),'utf8')).toBe('ok');
+  expect(a.org.parallel.state(taskId)?.issue).toBeUndefined();
+});
+
 it.each(['clean','dirty','explicit shared','explicit copy'])('isolates writers only on request (%s)', async mode => {
   const a=fixture();
   if (mode==='explicit copy'||mode==='clean') {

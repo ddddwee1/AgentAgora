@@ -16,7 +16,7 @@ delete env.FORCE_COLOR;
 const isolated = { ...env, HOME: scratch, USERPROFILE: scratch };
 const node = process.execPath;
 const hostSuites = ['autonomous-req01-e2e', 'daemon-cli-attach', 'org-tree-tui',
-  'phase4-cli-and-doctor', 'phase5-workspace', 'pm-direct-execution', 'evolution'];
+  'phase4-cli-and-doctor', 'phase5-workspace', 'pm-direct-execution', 'evolution', 'workspace-isolation'];
 
 function check(label, cmd, args, environment = env, cwd = root) {
   const log = join(scratch, label + '.log');

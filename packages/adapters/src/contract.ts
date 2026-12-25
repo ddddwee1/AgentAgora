@@ -72,6 +72,8 @@ export interface AgentSessionProvider {
     answers: Record<string, string[]>,
   ): Promise<ApprovalDeliveryResult>;
   closeSession(hostSessionId: string): Promise<void>;
+  /** False once an open session cannot take another turn, for example because its process exited. */
+  isSessionReusable?(hostSessionId: string): boolean;
 }
 
 export class IsolationRequirementError extends Error {

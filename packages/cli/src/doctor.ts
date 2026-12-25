@@ -82,15 +82,23 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     const client = new AgoraDaemonClient(socketPath);
     try {
       await client.connect();
-      const status = await client.getStatus(options.workspaceId);
-      checks.push({
-        name: 'daemon.connection',
-        status: status.status.needsReconciliation > 0 ? 'warn' : 'ok',
-        detail:
-          `Connected to Daemon (${status.workspaceId}, epoch=${status.daemonEpoch}) · ` +
-          `reconcile=${status.status.needsReconciliation}, pendingApprovals=${status.status.pendingApprovals}`,
-        metadata: { workspaceId: status.workspaceId, daemonEpoch: status.daemonEpoch, status: status.status },
-      });
+      const { workspaces, unavailable = {} } =
+        await client.request<{ workspaces: string[]; unavailable?: Record<string, string> }>('daemon.ping');
+      for (const [id, reason] of Object.entries(unavailable)) check('workspace.' + id, 'error', reason);
+      const { workspaceId } = options;
+      if (workspaceId && !workspaces.includes(workspaceId)) {
+        check('daemon.connection', 'ok', `Connected to Daemon · workspace "${workspaceId}" is not open`);
+      } else {
+        const status = await client.getStatus(workspaceId);
+        checks.push({
+          name: 'daemon.connection',
+          status: status.status.needsReconciliation > 0 ? 'warn' : 'ok',
+          detail:
+            `Connected to Daemon (${status.workspaceId}, epoch=${status.daemonEpoch}) · ` +
+            `reconcile=${status.status.needsReconciliation}, pendingApprovals=${status.status.pendingApprovals}`,
+          metadata: { workspaceId: status.workspaceId, daemonEpoch: status.daemonEpoch, status: status.status },
+        });
+      }
     } catch (error) {
       check('daemon.connection', 'warn',
         `Daemon socket "${socketPath}" unreachable: ${error instanceof Error ? error.message : String(error)}`);

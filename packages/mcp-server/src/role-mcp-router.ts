@@ -2,11 +2,27 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { AgentPrincipal } from '@agora/protocol';
 import { formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, catalogChoice, hasLibrary, readLibrary, shareBuild, sharedBuilds, visibleResults, taskChecks, collaborate, teamInstructions, PolicyForbiddenError, writeBoardItem, messageText, sharedBoard, RevisionConflictError, projectDocument,
+  type AgoraOrchestrator, catalogChoice, closest, hasLibrary, readLibrary, shareBuild, sharedBuilds, visibleResults, taskChecks, collaborate, teamInstructions, PolicyForbiddenError, writeBoardItem, messageText, sharedBoard, RevisionConflictError, projectDocument,
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
-import { sessionCatalog, type McpToolDescriptor } from './catalog.js';
+import { sessionCatalog, toolParameters, type McpToolDescriptor } from './catalog.js';
 export type { McpToolDescriptor } from './catalog.js';
+
+// Ignoring a misspelled restriction would run the call without it, so refuse the call and name the parameter.
+// Engines do not check arguments against the schema. Some let the model write them freehand.
+function checkParameters(tool: string, args: Record<string, unknown>) {
+  const known = toolParameters.get(tool);
+  if (!known) return;
+  for (const [key, value] of Object.entries(args)) {
+    if (value == null) continue;
+    if (!known.has(key)) {
+      const guess = closest(key, known.keys());
+      throw new PolicyForbiddenError(`不支持参数 ${key.slice(0, 80)}，${guess ? `是否想用 ${guess}` : '可用参数 ' + [...known.keys()].join('、')}。本次调用未执行。`);
+    }
+    if (known.get(key) === 'boolean' && typeof value !== 'boolean')
+      throw new PolicyForbiddenError(`${key} 应为 true 或 false。本次调用未执行。`);
+  }
+}
 
 export class RoleScopedMcpRouter {
   constructor(private readonly orchestrator: AgoraOrchestrator, private readonly tokenAuthority: AgentTokenAuthority) {}
@@ -77,6 +93,7 @@ export class RoleScopedMcpRouter {
 
   callTool(token: string, toolName: string, args: Record<string, unknown> = {}, signal?: AbortSignal): unknown {
     const principal = this.authenticate(token);
+    checkParameters(toolName, args);
     const actorKey = formatAgentActorKey(principal.agentId);
     const commandId = typeof args.commandId === 'string' && args.commandId ? args.commandId : `cmd-${randomUUID().slice(0, 8)}`;
 

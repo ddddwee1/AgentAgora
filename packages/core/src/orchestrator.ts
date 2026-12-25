@@ -54,6 +54,8 @@ export interface AgoraOrchestratorOptions {
   readonly userInputPolicy?: UserInputPolicy;
   /** Explicit native tool approval timeout in ms (defaults to 300_000 ms per Rev 2.3 §7.2; pass `null` to disable). */
   readonly approvalTimeoutMs?: number | null;
+  /** How long an engine may take to honour a cancellation before its process is closed. */
+  readonly cancelGraceMs?: number;
   /** Base directory for private worktrees (defaults to `dirname(dbPath)` or ephemeral dir for `:memory:`). */
   readonly worktreeBaseDir?: string;
   /** Optional factory providing default role-scoped MCP servers whenever a session opens without explicit `binding.mcpServers`. */
@@ -205,6 +207,7 @@ export class AgoraOrchestrator {
     });
 
     this.sessions.defaultMcpServersFactory = options.defaultMcpServersFactory ?? null;
+    if (options.cancelGraceMs !== undefined) this.sessions.cancelGraceMs = options.cancelGraceMs;
     this.ephemeralWorktreeDir = !options.worktreeBaseDir && options.dbPath === ':memory:'
       ? mkdtempSync(join(tmpdir(), 'agora-trees-')) : null;
     const worktreeRoot = options.worktreeBaseDir || this.ephemeralWorktreeDir || dirname(options.dbPath);
@@ -986,7 +989,9 @@ export class AgoraOrchestrator {
         !canWriteTask(this.store, task, caller, exec.targetDir)) {
       throw new PolicyForbiddenError('A writable task in a Git repository is required');
     }
-    return this.worktreeManager.commitAttempt(caller.agentId, exec.attemptId, exec.targetDir, exec.initialChanges, files, message);
+    // A private copy holds nobody else's work. Its earlier turns are part of the same task.
+    const others = this.parallel.state(task.taskId)?.requested ? new Set<string>() : exec.initialChanges;
+    return this.worktreeManager.commitAttempt(caller.agentId, exec.attemptId, exec.targetDir, others, files, message);
   }
 
   hasProvider(kind: EngineKind): boolean {
@@ -1227,6 +1232,10 @@ export class AgoraOrchestrator {
 
   dispatchTaskAttempt(taskId: string, input: Parameters<TurnDispatcher['dispatchTaskAttempt']>[1]) {
     return this.dispatch.dispatchTaskAttempt(taskId, input);
+  }
+
+  startRetry(taskId: string) {
+    return this.dispatch.startRetry(taskId);
   }
 
   dispatchCoordinationTurn(agentId: string, input: Parameters<TurnDispatcher['dispatchCoordinationTurn']>[1]) {

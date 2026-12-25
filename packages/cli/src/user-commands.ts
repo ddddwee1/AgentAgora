@@ -43,6 +43,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   board list | board export <item> --revision <n>   Local stdout only
     --workspace <id> (--task <id> | --project <id> | --scope council)
   status | attach | reconcile | tui | doctor
+  An unknown option stops the command. Quote a message that contains --words, or put it after a lone --
 `;
 
 type Result = { resumeOwner?: string; status?: string; messageId?: string; startupError?: string; turnError?: string; deliveries?: { status: string; replacedBy?: string; assessment?:string[]; checksPassed?:boolean; worktreeIssue?: string; startupError?: string; turnError?: string }[]; file?: string; preview?: boolean; yaml?: string; missingDeliveries?: string[]; exitCode?: number; modelRequests?: ModelHold[]; waveId?: string; answer?: string; reason?: string };
@@ -87,15 +88,13 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
         text: args.slice(1).join(' ') || '请根据当前目录结构配置合适的团队。保留已有设置。独立模块各由一位 PM 负责，简单或空项目用 main，不必创建 Worker。',
       });
     case 'consult': {
-      if (!action || !id || ['worker','effort','model','item','adapter'].some(key => flags[key] === true) ||
-          (!flags.model && (flags.effort || flags.adapter))) throw new Error('consult <项目> "审阅要求" [--model 型号 --effort 强度] [--item 看板条目]');
+      if (!action || !id || (!flags.model && (flags.effort || flags.adapter))) throw new Error('consult <项目> "审阅要求" [--model 型号 --effort 强度] [--item 看板条目]');
       return output('workspace.consult', { projectId: action, text: args.slice(2).join(' '), model: flags.model,
         itemId: flags.item, worker: flags.worker, effort: flags.effort, adapter: flags.adapter });
     }
     case 'auto': {
-      if (flags.review !== undefined) throw new Error('交付自动完成。需要评审时请在消息里说明');
       const workers = flags['create-workers'];
-      if (workers !== undefined && (!projectId || typeof workers !== 'string')) {
+      if (workers !== undefined && !projectId) {
         throw new Error('Expected --project <projectId> --create-workers <id1,id2,...>');
       }
       const requestedWorkerIds = typeof workers === 'string' ? workers.split(',').map(x => x.trim()) : undefined;

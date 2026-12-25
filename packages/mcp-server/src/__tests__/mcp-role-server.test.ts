@@ -169,6 +169,15 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
       expect(()=>router.callTool(pm1Tok,'agora_collaborate', {action:'message',scopeId:'project:p1',text:'private',...args})).toThrow();
     expect(orch.store.listChannelMessages()).toHaveLength(before);
 
+    // A misspelled parameter could be a restriction, so the call is refused instead of running without it.
+    const delegate = (args:Record<string,unknown>)=>()=>router.callTool(chiefTok,'agora_collaborate',{action:'delegate',agent:'p1/w1',text:'look',...args});
+    expect(delegate({read_only:true})).toThrow(/不支持参数 read_only，是否想用 readOnly。本次调用未执行/);
+    expect(delegate({readonly:true})).toThrow(/是否想用 readOnly/);
+    expect(delegate({sandbox:'read-only'})).toThrow(/不支持参数 sandbox，可用参数 .*readOnly/);
+    expect(delegate({readOnly:'true'})).toThrow(/readOnly 应为 true 或 false/);
+    expect(orch.store.listTasks()).toEqual([]);
+    expect(router.callTool(w1Tok,'agora_context',{view:'roster',evidenceRef:undefined})).toMatchObject(roster);
+
     // Stdio JSON-RPC 2.0 round-trip (`initialize`, `tools/list`, `tools/call` OK + 403 error payload)
     const input = new PassThrough();
     const output = new PassThrough();

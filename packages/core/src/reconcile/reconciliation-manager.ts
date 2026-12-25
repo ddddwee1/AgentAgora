@@ -82,19 +82,22 @@ export class ReconciliationManager {
   constructor(private readonly store: WorkspaceStateStore, private readonly lockManager: DirectoryWriteLockManager,
     private readonly hooks: ReconciliationHooks = {}) {}
 
-  /** Transitions an uncertain execution intent into `needs_reconciliation` and protects its directory lock. */
+  /**
+   * Transitions an uncertain execution intent into `needs_reconciliation` and protects its directory lock.
+   * The task may have been settled while this turn was still running. Its verdict stays, only the execution is uncertain.
+   */
   markNeedsReconciliation(intentId: string, stopEvidence: ExecutionStopEvidence): ExecutionIntent {
     return this.store.transaction(() => {
       const intent = required(this.store.getExecutionIntent(intentId), 'ExecutionIntent', intentId);
       const attempt = this.store.getAttempt(intent.attemptId);
       const task = this.store.getTask(intent.taskId);
-      if (!attempt || !task || attempt.taskId !== intent.taskId || attempt.taskRevision !== task.revision ||
-          !RECONCILABLE_ATTEMPT_STATUSES.has(attempt.status) || TERMINAL_TASK_STATUSES.has(task.status)) {
+      if (!attempt || !task || attempt.taskId !== intent.taskId || !RECONCILABLE_ATTEMPT_STATUSES.has(attempt.status)) {
         throw new ReconcileConflictError(
           intentId,
-          `Intent "${intentId}" does not reference a live attempt for the current revision of task "${intent.taskId}"`,
+          `Intent "${intentId}" does not reference a live attempt of task "${intent.taskId}"`,
         );
       }
+      const settled = attempt.taskRevision !== task.revision || TERMINAL_TASK_STATUSES.has(task.status);
       const updated = this.store.updateExecutionIntent(intentId, {
         status: 'needs_reconciliation',
         stopEvidence,
@@ -105,7 +108,7 @@ export class ReconciliationManager {
       if (attempt && attempt.status !== 'needs_reconciliation') {
         this.store.updateAttemptStatus(attempt.attemptId, 'needs_reconciliation');
       }
-      if (task.status !== 'needs_reconciliation') {
+      if (!settled && task.status !== 'needs_reconciliation') {
         this.store.updateTask(task.taskId, { status: 'needs_reconciliation' });
       }
       this.store.appendEvent('reconciliation.required', {

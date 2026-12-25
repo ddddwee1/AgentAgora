@@ -264,7 +264,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const toggleHelp = () => open(panel === 'help' ? 'chat' : 'help');
   const toggleMouse = () => { if (mouse) setEnabled(m => !m); };
 
-  const submit = (line: string, recipient: string) => {
+  const submit = (line: string, recipient: string, restore?: () => void) => {
     if (!onLine) return;
     select(recipient);
     latest();
@@ -273,8 +273,9 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       if (success !== false && line.startsWith('/setup')) setPreview(line.includes('--dry-run'));
       setNotice(success === false ? '操作未完成，请查看输出' : '');
     }).catch(error => {
-      store.note(recipient, String(error));
-      setNotice('操作未完成，请查看输出');
+      store.note(recipient, error instanceof Error ? error.message : String(error));
+      setNotice('操作未执行，请查看输出');
+      restore?.();
     });
   };
   const editor = useComposer(submit, chief, focus, state.orgNodes, question?.inputId, ui?.draft);

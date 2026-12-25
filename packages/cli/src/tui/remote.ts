@@ -1,4 +1,5 @@
 import { deliveryLabel } from './results.js';
+import { parseFlags, parseLine, splitText } from '../arguments.js';
 import { RemoteBatch, RemoteView } from './remote-state.js';
 import type { ModelCatalog, ProductionEngineKind } from '@agora/protocol';
 import { remoteHistory } from './history.js';
@@ -27,6 +28,10 @@ type Action = {
   id?: string;
   agent?: string;
   args?: unknown;
+  /** A command as it was typed. Reading it here keeps one set of rules for terminal and browser. */
+  line?: unknown;
+  /** The last word of `args` is a message, whatever it looks like. */
+  verbatim?: boolean;
   before?: number;
   taskPage?: boolean;
   reportTaskId?: string;
@@ -94,17 +99,15 @@ const flags = new Set([
 
 // Arguments are never passed through a shell. A remote operator cannot choose another
 // workspace, socket, local daemon, configuration path or arbitrary RPC method.
+// Message text is exempt, because the launcher only ever passes it on behind a `--`.
 export function remoteArgs(input: unknown): string[] {
-  if (
-    !Array.isArray(input) ||
-    input.length > 96 ||
-    !verbs.has(input[0]) ||
-    input.some(
-      (a) =>
-        typeof a !== 'string' || a.length > 26000 || a.includes('\0') || (a.startsWith('--') && !flags.has(a)),
-    )
-  )
-    throw new Error('请使用当前工作区的交互命令');
+  const refused = '请使用当前工作区的交互命令';
+  if (!Array.isArray(input) || input.length > 96 ||
+      input.some((a) => typeof a !== 'string' || a.length > 26000 || a.includes('\0')))
+    throw new Error(refused);
+  const { head } = splitText(input);
+  parseFlags(head); // names a mistyped command or option
+  if (!verbs.has(input[0]) || head.some((a) => a.startsWith('--') && !flags.has(a.split('=', 1)[0]!))) throw new Error(refused);
   if (input[0] === 'reorg' && (!['status', 'cancel', 'commit'].includes(input[1]) || input.length > 3))
     throw new Error('请由 Chief 预览或分配重组计划');
   if (input[0] === 'project' && !['pause', 'resume', 'archive'].includes(input[1]))
@@ -184,9 +187,10 @@ export class RemoteSession {
     }
     // A live correction must not invalidate the original task's automatic deployment.
     // The daemon still resolves the actual recipient and turn at submission.
-    const supplement = args[0] === 'auto' && args.length === 2 &&
+    const own = args[0] === 'auto' ? parseFlags(splitText(args).head).flags : {};
+    const supplement = args[0] === 'auto' && !Object.keys(own).length &&
       this.store.getViewState().orgNodes.some(n => n.agentId === agent && n.running);
-    const writable = args[0] === 'auto' && !supplement && !args.some(a => ['--wave', '--read-only', '--dry-run'].includes(a));
+    const writable = args[0] === 'auto' && !supplement && !own.wave && !own['read-only'];
     if (once && (!this.source || !writable)) throw new Error('此操作不支持交付后升级');
     if (!writable) return this.execute(args, agent);
     const generation = ++this.generation;
@@ -369,6 +373,7 @@ export class RemoteSession {
       if (!transcript) { transcript = this.store.remoteTranscript(view.agent); messages.set(view.agent, transcript); }
       const body = {
         version: this.version,
+        typed: true, // reads a typed command itself, see Action.line
         canUpgrade: this.canUpgrade,
         deployment,
         upgrade: this.progress,
@@ -400,6 +405,8 @@ export class RemoteSession {
     const { id, approvalId, decision } = body;
     if (typeof id !== 'string' || !id || id.length > 80) return;
     this.pending++;
+    // Until something runs, the browser may put the text back for another try.
+    let refused = true;
     try {
       if (switching(this.progress)) throw new Error('正在切换版本，请稍后重试');
       if (this.pending > 16) throw new Error('请等待其他操作完成');
@@ -437,7 +444,9 @@ export class RemoteSession {
         return;
       }
       const target = body.agent ?? view.agent;
-      const digest = createHash('sha256').update(JSON.stringify([target, body.args, approvalId, decision, body.upgradeAfter === true])).digest('hex');
+      const typed = typeof body.line === 'string' && body.line.length <= 26000 ? parseLine(body.line)
+        : body.verbatim === true && Array.isArray(body.args) ? [...body.args.slice(0, -1), '--', body.args.at(-1)] : body.args;
+      const digest = createHash('sha256').update(JSON.stringify([target, typed, approvalId, decision, body.upgradeAfter === true])).digest('hex');
       const claim = { workspaceId, operatorId: 'remote', requestId: id, owner: randomUUID(), digest };
       type Result = { ok: boolean; message: string };
       const receipt = await this.client.request<{ claimed: boolean; outcome?: Result }>('remote.receipt', claim);
@@ -454,11 +463,13 @@ export class RemoteSession {
           if (!state.pendingApprovals.some(a => a.approvalId === approvalId) ||
               (decision !== 'allow_once' && decision !== 'allow_session' && decision !== 'deny'))
             throw new Error('审批已失效，请刷新');
+          refused = false;
           await this.client.decideApproval({ workspaceId, approvalId, decision });
           outcome = { ok: true, message: '已完成' };
         } else {
           if (!state.orgNodes.some(n => n.agentId === target)) throw new Error('目标成员不可用，请刷新');
-          const args = Array.isArray(body.args) && body.args[0] === 'upgrade' ? body.args : remoteArgs(body.args);
+          const args = Array.isArray(typed) && typed[0] === 'upgrade' ? typed : remoteArgs(typed);
+          refused = false;
           const {ok, message} = await this.perform(args, target, body.upgradeAfter === true, true);
           outcome = { ok, message: message ?? (ok ? '已完成' : '请查看会话中的提示') };
         }
@@ -467,9 +478,9 @@ export class RemoteSession {
       }
       outcome.message = outcome.message.slice(0, 2000);
       await this.client.request('remote.receipt', { ...claim, outcome });
-      this.reply(ws, viewer, 'result', { id, ...outcome });
+      this.reply(ws, viewer, 'result', { id, ...outcome, ...(refused && { refused }) });
     } catch (e) {
-      this.reply(ws, viewer, 'result', { id, ok: false, message: e instanceof Error ? e.message : '操作失败' });
+      this.reply(ws, viewer, 'result', { id, ok: false, message: e instanceof Error ? e.message : '操作失败', ...(refused && { refused }) });
     } finally {
       this.pending--;
     }

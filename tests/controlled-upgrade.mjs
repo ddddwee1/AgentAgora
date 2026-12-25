@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -13,12 +14,12 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const cli = fileURLToPath(new URL('../packages/cli/', import.meta.url));
 const bin = join(cli, 'dist/bin.js');
-test('managed upgrade keeps multiple workspaces, skips identical builds and rolls back a failed boot', (t) => {
+test('managed upgrade keeps multiple workspaces next to a damaged one, skips identical builds and rolls back a failed boot', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'agup-'));
   const home = join(root, 'h');
   const cwd = join(root, 'app');
@@ -32,8 +33,14 @@ test('managed upgrade keeps multiple workspaces, skips identical builds and roll
     assert.equal(r.status, 0, r.stderr + r.stdout);
     return r.stdout.trim();
   };
+  // An engine start that is just being tried refuses the stop for a moment.
+  const stop = () => {
+    for (let i = 0; i < 20 && run('daemon', 'stop').status; i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    assert.equal(existsSync(join(home, 'daemon.pid')), false);
+  };
   t.after(() => {
-    if (existsSync(join(home, 'daemon.pid'))) run('daemon', 'stop');
+    // Never leave a daemon behind, whatever failed above.
+    if (existsSync(join(home, 'daemon.pid'))) process.kill(Number(readFileSync(join(home, 'daemon.pid'), 'utf8')), 'SIGKILL');
     rmSync(root, { recursive: true, force: true });
   });
   // Use the exact compiled CLI, with its test checkout dependencies, in a temporary release.
@@ -62,24 +69,35 @@ test('managed upgrade keeps multiple workspaces, skips identical builds and roll
   ok('init', '--workspace', 'one');
   ok('init', '--workspace', 'two');
   ok('model', 'set', 'chief', 'codex-app-server', 'custom', '--effort', 'high', '--workspace', 'two');
+  const damaged = join(home, 'workspaces/damaged/state.sqlite');
+  mkdirSync(dirname(damaged));
+  writeFileSync(damaged, 'no database header here, only text that somebody would like to keep');
+  // The engine above cannot start, so this goal is waiting for its next try when the upgrade begins and when the daemon stops.
+  spawnSync(process.execPath, [bin, 'auto', 'work', '--chief', '--workspace', 'one'], { env, cwd, timeout: 2500 });
   const a = makeRelease('1.0.0', false);
-  ok('upgrade', '--package', a);
+  assert.match(ok('upgrade', '--package', a), /续跑 1 个目标/);
   assert.equal(ok('--version'), '1.0.0');
   const pointer = join(home, 'versions/current');
   const before = realpathSync(pointer);
   const pid = readFileSync(join(home, 'daemon.pid'), 'utf8');
   ok('upgrade', '--package', a);
   assert.equal(readFileSync(join(home, 'daemon.pid'), 'utf8'), pid);
+  chmodSync(damaged, 0o444);
   const b = makeRelease('1.1.0', true);
   assert.equal(run('upgrade', '--package', b).status, 1);
   assert.match(ok('upgrade', 'status'), /回滚/);
   assert.equal(ok('--version'), '1.0.0');
   assert.equal(realpathSync(pointer), before);
-  assert.deepEqual(JSON.parse(ok('workspace', 'list')).workspaces.sort(), ['one', 'two']);
+  const list = JSON.parse(ok('workspace', 'list'));
+  assert.deepEqual(list.workspaces.sort(), ['one', 'two']);
+  assert.match(list.unavailable.damaged, /damaged 无法打开/);
+  assert.match(readFileSync(damaged, 'utf8'), /^no database header/);
   const models = JSON.parse(ok('model', 'list', '--workspace', 'two'));
   assert.equal(models.find((m) => m.agentId === 'chief').model, 'custom');
   assert.equal(existsSync(join(home, 'upgrade-transaction.json')), false);
   assert.equal(existsSync(join(home, 'upgrade.lock')), false);
+  stop();
+  assert.doesNotMatch(readFileSync(join(home, 'daemon.log'), 'utf8'), /database is not open/);
 });
 
 test('background submission returns during the build and refuses concurrent requests', async (t) => {

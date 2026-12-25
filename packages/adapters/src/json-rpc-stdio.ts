@@ -52,7 +52,7 @@ const CLOSE_GRACE_MS = 1_500;
  */
 export class JsonRpcStdioTransport {
   private readonly child: SpawnedProcessLike;
-  private readonly readline: ReadlineInterface;
+  private readonly readline?: ReadlineInterface;
   private readonly pending = new Map<string, PendingRpc>();
   private readonly exitPromise: Promise<void>;
   private exitPromiseResolve?: () => void;
@@ -71,13 +71,18 @@ export class JsonRpcStdioTransport {
       env: options.env ?? process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    if (!this.child.stdin || !this.child.stdout) {
-      throw new Error(`Failed to open stdio pipes for command "${options.command}"`);
-    }
-
     this.exitPromise = new Promise<void>((resolve) => {
       this.exitPromiseResolve = resolve;
     });
+    // Listen before anything can throw. A process that could not start reports it on a later tick.
+    this.child.on('error', (error) => {
+      this.rejectAllPending(new Error(`Transport process error (${options.command}): ${error.message}`));
+      // Without a PID nothing was started, so no exit event will ever confirm the stop.
+      if (this.child.pid === undefined) this.finishExit(null, null);
+    });
+    if (!this.child.stdin || !this.child.stdout) {
+      throw new Error(`Failed to open stdio pipes for command "${options.command}"`);
+    }
 
     this.child.stderr?.on('data', (chunk: Buffer | string) => {
       const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
@@ -87,7 +92,13 @@ export class JsonRpcStdioTransport {
     this.readline = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
     this.readline.on('line', (line) => {
       const trimmed = line.trim();
-      if (trimmed) this.handleInboundLine(trimmed);
+      if (!trimmed) return;
+      try {
+        this.handleInboundLine(trimmed);
+      } catch (error) {
+        // One message that cannot be handled must not end the daemon and every other session with it.
+        this.noteError(error);
+      }
     });
 
     // A pipe can fail asynchronously even after write() returned successfully.
@@ -98,22 +109,25 @@ export class JsonRpcStdioTransport {
       // Only an actual child exit confirms that remote execution has stopped.
       void this.close();
     });
-    this.child.on('error', (error) => {
-      this.rejectAllPending(new Error(`Transport process error (${options.command}): ${error.message}`));
-    });
+    this.child.on('exit', (code, signal) => this.finishExit(code, signal));
+  }
 
-    this.child.on('exit', (code, signal) => {
-      this.exited = true;
-      this.closed = true;
-      this.readline.close();
-      const tail = this.stderrTail.trim();
-      const suffix = tail ? ` | stderr: ${tail.slice(-500)}` : '';
-      this.rejectAllPending(
-        new Error(`Transport process exited (code=${String(code)}, signal=${String(signal)})${suffix}`),
-      );
-      this.options.onExit?.({ code, signal, stderrTail: tail });
-      this.exitPromiseResolve?.();
-    });
+  private finishExit(code: number | null, signal: NodeJS.Signals | null): void {
+    if (this.exited) return;
+    this.exited = true;
+    this.closed = true;
+    this.readline?.close();
+    const tail = this.stderrTail.trim();
+    const suffix = tail ? ` | stderr: ${tail.slice(-500)}` : '';
+    this.rejectAllPending(
+      new Error(`Transport process exited (code=${String(code)}, signal=${String(signal)})${suffix}`),
+    );
+    this.options.onExit?.({ code, signal, stderrTail: tail });
+    this.exitPromiseResolve?.();
+  }
+
+  private noteError(error: unknown): void {
+    this.stderrTail = `${this.stderrTail}\n[agora] ${toErrorMessage(error)}\n`.slice(-MAX_STDERR_TAIL);
   }
 
   get pid(): number | undefined {
@@ -253,7 +267,7 @@ export class JsonRpcStdioTransport {
     } finally {
       clearTimeout(timeout);
       clearTimeout(graceTimer);
-      if (this.exited) this.readline.close();
+      if (this.exited) this.readline?.close();
     }
     return this.exited;
   }
@@ -293,8 +307,19 @@ export class JsonRpcStdioTransport {
     const hasId = isNativeRequestId(envelope.id);
     if (hasMethod) {
       const params = asRecord(envelope.params) ?? {};
-      if (hasId) this.options.onServerRequest?.(envelope.id as NativeRequestId, envelope.method as string, params);
-      else this.options.onNotification?.(envelope.method as string, params);
+      if (!hasId) {
+        this.options.onNotification?.(envelope.method as string, params);
+        return;
+      }
+      // An engine may still ask for something while it is being shut down. Nobody is left to answer.
+      if (this.closed) return;
+      const id = envelope.id as NativeRequestId;
+      try {
+        this.options.onServerRequest?.(id, envelope.method as string, params);
+      } catch (error) {
+        this.respondError(id, -32603, 'Request could not be handled');
+        throw error;
+      }
       return;
     }
     if (!hasId) return;
