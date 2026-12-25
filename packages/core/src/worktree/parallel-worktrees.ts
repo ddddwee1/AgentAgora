@@ -504,6 +504,11 @@ export class ParallelWorktrees {
   // commits, then fast-forward each clean private branch to the combined version for its checks.
   async advance(wave: StoredWave, signal?: AbortSignal) {
     let waiting = false;
+    // A directory waits for a check of its last writer. Work of the same goal stays queued until then, unlike a real conflict.
+    const unchecked = (dir?: string) => {
+      const lock = dir && this.org.lockManager.inspect(dir);
+      return !!lock && lock.status !== 'held' && this.store.getTask(lock.taskId ?? '')?.waveId === wave.waveId;
+    };
     // Do not verify an intermediate HEAD while another writer in the same
     // integration batch is still working. Unrelated work never gates prepare.
     const writing = new Set(this.store.listTasks({waveId:wave.waveId,status:'running'}).flatMap(t=>{
@@ -516,9 +521,11 @@ export class ParallelWorktrees {
       try {
         const wt = this.checkout(task, data);
         if (writing.has(wt.repoRoot)) { waiting=true; continue; }
+        if (unchecked(wt.repoRoot)) continue;
         const unsettledOp =
           this.org.worktreeManager.findUnsettledOperation({ worktreeId: data.id }) ??
           this.org.worktreeManager.findUnsettledOperation({ targetDir: wt.repoRoot });
+        if (unsettledOp && this.store.getTask(unsettledOp.taskId)?.waveId === wave.waveId) continue;
         if (unsettledOp) {
           conflict('WORKTREE_OPERATION_UNKNOWN',
             `工作副本操作 "${unsettledOp.intentId}" (${unsettledOp.operationType}) 处于 "${unsettledOp.phase}" 状态，请核对后再合并`);
@@ -546,6 +553,7 @@ export class ParallelWorktrees {
     for (const task of this.store.listTasks({ waveId: wave.waveId, status: 'ready' })) {
       const data = this.state(task.taskId);
       if (!data || this.store.getTask(task.taskId)?.status !== 'ready') continue;
+      if (unchecked(this.store.getWorktreeRecord(data.id)?.repoRoot)) continue;
       // Before the first dispatch an unrequested, untouched auto-allocation can
       // return to the checkout. Never migrate an active or modified copy.
       if (!data.requested && !data.prepared && !data.verify && !data.approved && !data.issue &&

@@ -26,6 +26,8 @@ export const remoteLabels = {
 };
 type Action = {
   id?: string;
+  /** The browser keeps the request until it hears that this computer has it. */
+  ack?: boolean;
   agent?: string;
   args?: unknown;
   /** A command as it was typed. Reading it here keeps one set of rules for terminal and browser. */
@@ -233,12 +235,16 @@ export class RemoteSession {
   private readonly listeners = new Set<() => void>();
   private attempts = 0;
   private pending = 0;
+  /** Actions that run now, with the browser that asked last. */
+  private readonly active = new Map<string, { viewer: string; claimed: boolean }>();
   constructor(
     private readonly store: TuiStreamStore,
     private readonly client: AgoraDaemonClient,
     private readonly execute: Execute,
     private readonly url = process.env.AGORA_REMOTE_URL || 'wss://agora.ddwe.net/agent',
     private readonly source?: string,
+    private readonly silenceMs = 20000,
+    private readonly wake: () => Promise<void> = async () => {},
   ) { this.displaySettings = this.settings(); }
 
   get endpoint() {
@@ -300,16 +306,19 @@ export class RemoteSession {
     }
     this.socket = ws;
     this.update('connecting');
+    let silence: ReturnType<typeof setTimeout> | undefined;
     // Node may emit only an error when the TCP connection never reached OPEN.
     const disconnected = (code?: number) => {
+      clearTimeout(silence);
       if (this.socket !== ws) return;
+      if (code === 4009) return this.disable(); // another terminal carries this session on
       this.clear();
       if (code === 4003) {
         this.update('refused');
         return;
       }
       this.update('retrying');
-      this.timer = setTimeout(() => this.enable(), Math.min(30000, 1000 * 2 ** this.attempts++));
+      this.timer = setTimeout(() => this.enable(), Math.min(10000, 1000 * 2 ** this.attempts++));
     };
     this.timer = setTimeout(disconnected, 12000);
     ws.onopen = () => {
@@ -331,6 +340,11 @@ export class RemoteSession {
       } catch {
         return;
       }
+      // A changed network closes nothing. This relay is heard from every few seconds, so silence means that the path is gone.
+      if (msg?.type === 'beat' || silence) {
+        clearTimeout(silence);
+        silence = setTimeout(disconnected, this.silenceMs).unref();
+      }
       if (msg?.type === 'ready' && this.status === 'connecting') {
         clearTimeout(this.timer);
         this.attempts = 0;
@@ -350,7 +364,7 @@ export class RemoteSession {
         this.publish();
       }
       if ((type === 'action' || type === 'history') && body && this.viewers.has(viewer)) {
-        void this.handle(ws, viewer, type, body);
+        void this.handle(viewer, type, body);
       }
     };
     ws.onerror = () => disconnected();
@@ -374,6 +388,8 @@ export class RemoteSession {
       const body = {
         version: this.version,
         typed: true, // reads a typed command itself, see Action.line
+        acks: true, // see Action.ack
+        offline: current.offline,
         canUpgrade: this.canUpgrade,
         deployment,
         upgrade: this.progress,
@@ -393,36 +409,47 @@ export class RemoteSession {
       if (frame) socket.send(frame);
     }
   }
-  private reply(ws: WebSocket, viewer: string, type: string, body: unknown) {
-    if (ws === this.socket && ws.readyState === WebSocket.OPEN && this.viewers.has(viewer)) {
-      ws.send(JSON.stringify({ type, viewer, body }));
-    }
+  /** Over the present connection. The relay keeps the name of a browser when this computer changes its network. */
+  private reply(viewer: string, type: string, body: unknown) {
+    if (this.socket?.readyState === WebSocket.OPEN && this.viewers.has(viewer)) this.socket.send(JSON.stringify({ type, viewer, body }));
   }
-  private async handle(ws: WebSocket, viewer: string, type: string, body: Action) {
+  private async handle(viewer: string, type: string, body: Action) {
     const view = this.viewers.get(viewer)!;
     const state = this.store.getViewState();
     const workspaceId = state.workspaceId;
     const { id, approvalId, decision } = body;
     if (typeof id !== 'string' || !id || id.length > 80) return;
+    const repeated = type === 'action' && this.active.get(id);
+    if (repeated) {
+      // One of the connections was lost and the browser asks again. It still runs once, and the answer goes to the present one.
+      repeated.viewer = viewer;
+      if (repeated.claimed && body.ack === true) this.reply(viewer, 'result', { id, accepted: true });
+      return;
+    }
+    const asker = { viewer, claimed: false };
+    if (type === 'action') this.active.set(id, asker);
+    const share = this.share;
     this.pending++;
     // Until something runs, the browser may put the text back for another try.
     let refused = true;
     try {
       if (switching(this.progress)) throw new Error('正在切换版本，请稍后重试');
       if (this.pending > 16) throw new Error('请等待其他操作完成');
+      // Reading something is no reason to start a service that was stopped.
+      if (type === 'action' && body.catalog === undefined) await this.wake();
       if (type === 'history' && body.library) {
         const {action, scope, projectId, path, ref, query} = body.library;
         if (action !== 'search' && !(action === 'read' && typeof ref === 'string' && ref))
           throw new Error('请先搜索，再从结果打开原文');
         const library = await this.client.request('workspace.library', {workspaceId, action, scope, projectId, path, ref, query});
-        if (this.viewers.get(viewer) === view) this.reply(ws, viewer, 'result', {id, ok: true, library});
+        if (this.viewers.get(viewer) === view) this.reply(viewer, 'result', {id, ok: true, library});
         return;
       }
       if (type === 'history' && typeof body.reportTaskId === 'string') {
         const taskId = body.reportTaskId;
         if (!state.tasks?.some(t => t.taskId === taskId)) throw new Error('任务不存在，请刷新');
         const {report} = await this.client.request<{report: Parameters<typeof deliveryLabel>[0]}>('task.report', {workspaceId, taskId});
-        if (this.viewers.get(viewer) === view) this.reply(ws, viewer, 'result', {id, ok: true, report: {...report, deliveryLabel:deliveryLabel(report)}});
+        if (this.viewers.get(viewer) === view) this.reply(viewer, 'result', {id, ok: true, report: {...report, deliveryLabel:deliveryLabel(report)}});
         return;
       }
       if (type === 'history' && body.taskPage === true) {
@@ -434,13 +461,13 @@ export class RemoteSession {
         const upToSeq = Math.max(0, Math.min(state.lastSeq, Number(body.before) || state.lastSeq));
         const afterSeq = Math.max(0, upToSeq - 100);
         const page = await this.client.getEventsPage({ workspaceId, upToSeq, afterSeq, limit: 100 });
-        this.reply(ws, viewer, 'history', { id, agent: view.agent, ...remoteHistory(view.agent, page.events, afterSeq) });
+        this.reply(viewer, 'history', { id, agent: view.agent, ...remoteHistory(view.agent, page.events, afterSeq) });
         return;
       }
       if (body.catalog !== undefined) {
         if (body.catalog !== 'agy-acp' && body.catalog !== 'codex-app-server') throw new Error('未知引擎');
         const catalog = await this.loadCatalog(body.catalog, body.refresh === true);
-        this.reply(ws, viewer, 'result', { id, ok: true, catalog });
+        this.reply(viewer, 'result', { id, ok: true, catalog });
         return;
       }
       const target = body.agent ?? view.agent;
@@ -448,17 +475,19 @@ export class RemoteSession {
         : body.verbatim === true && Array.isArray(body.args) ? [...body.args.slice(0, -1), '--', body.args.at(-1)] : body.args;
       const digest = createHash('sha256').update(JSON.stringify([target, typed, approvalId, decision, body.upgradeAfter === true])).digest('hex');
       const claim = { workspaceId, operatorId: 'remote', requestId: id, owner: randomUUID(), digest };
-      type Result = { ok: boolean; message: string };
+      type Result = { ok: boolean; message: string; refused?: boolean };
       const receipt = await this.client.request<{ claimed: boolean; outcome?: Result }>('remote.receipt', claim);
       if (!receipt.claimed) {
-        this.reply(ws, viewer, 'result', { id, ...(receipt.outcome ??
+        this.reply(asker.viewer, 'result', { id, ...(receipt.outcome ??
           { ok: false, message: '操作已受理，结果尚未确认。请查看任务状态，不会自动重发。' }) });
         return;
       }
+      asker.claimed = true;
+      if (body.ack === true) this.reply(asker.viewer, 'result', { id, accepted: true });
       let outcome: Result;
       try {
-        if (ws !== this.socket || this.viewers.get(viewer) !== view || switching(this.progress))
-          throw new Error('会话已切换，操作未发送');
+        // A browser that lost its connection has still sent this. Only a session that was closed here no longer accepts it.
+        if (share !== this.share || switching(this.progress)) throw new Error('会话已切换，操作未发送');
         if (approvalId) {
           if (!state.pendingApprovals.some(a => a.approvalId === approvalId) ||
               (decision !== 'allow_once' && decision !== 'allow_session' && decision !== 'deny'))
@@ -476,13 +505,16 @@ export class RemoteSession {
       } catch (error) {
         outcome = { ok: false, message: error instanceof Error ? error.message : '操作失败' };
       }
-      outcome.message = outcome.message.slice(0, 2000);
+      outcome = { ...outcome, message: outcome.message.slice(0, 2000), ...(refused && { refused }) };
       await this.client.request('remote.receipt', { ...claim, outcome });
-      this.reply(ws, viewer, 'result', { id, ...outcome, ...(refused && { refused }) });
+      this.reply(asker.viewer, 'result', { id, ...outcome });
     } catch (e) {
-      this.reply(ws, viewer, 'result', { id, ok: false, message: e instanceof Error ? e.message : '操作失败', ...(refused && { refused }) });
+      const { code, message = '操作失败' } = e as NodeJS.ErrnoException;
+      this.reply(asker.viewer, 'result', { id, ok: false, ...(refused && { refused }),
+        message: code === 'ENOENT' || code === 'ECONNREFUSED' ? '后台服务未运行。在本机终端发送消息或运行 agora 可重新启动。' : message });
     } finally {
       this.pending--;
+      if (this.active.get(id) === asker) this.active.delete(id);
     }
   }
 }

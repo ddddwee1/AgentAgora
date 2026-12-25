@@ -89,24 +89,33 @@ const rejectedPrompt = {
   message: 'AGY 在生成回复时收到 HTTP 400（INVALID_ARGUMENT），本轮未完成。请先核对已有操作，再重新发送。下次将使用新模型会话。',
 };
 
+const quotaNotice = /^⚠\uFE0F?\s+(?:(?:individual|third-party|model|team|enterprise|gemini|weekly|daily|\d+-hour) ){1,3}quota reached\b[^\r\n]*$/iu;
+/** Its exact words. Only these count after a reply, because a reply can end with a warning that it quotes. */
+const quotaAfterText = /^⚠\uFE0F?\s+(?:Individual|Third-party|Model) quota reached\.(?: Please upgrade your subscription to increase your limits\.)?(?: Resets in [0-9dhms ]+\.)?$/iu;
+
 // AGY can resolve session/prompt successfully and send its transport error as
 // ordinary text chunks. Match the complete provider envelope, never a substring
 // of a model's report. Do not forward the upstream detail to shared clients.
-function promptFailure(text: string, stop: string, error: JsonObject | null) {
-  const limit = /^⚠\uFE0F?\s+Individual quota reached\.(?: Please upgrade your subscription to increase your limits\.)?(?: Resets in ([0-9dhms ]+)\.)?$/u.exec(text.trim());
-  if (limit) return {code:'AGY_RESOURCE_EXHAUSTED', nativeStatus:'quota',
-    message:'AGY 个人配额耗尽，请重新选择模型。' + (limit[1] ? '预计 ' + limit[1] + ' 后恢复。' : '')};
-  const warning = /^⚠\uFE0F?\s+([A-Z][A-Z_]{2,40}) \(code ([45]\d\d)\):[^\r\n]+$/u.exec(text.trim());
+// `text` is what the member had written before, so that it is not lost.
+function promptFailure(reply: string, stop: string, error: JsonObject | null) {
+  const whole = reply.trim(), start = whole.lastIndexOf('\n') + 1, last = whole.slice(start).trim();
+  if (start ? quotaAfterText.test(last) : quotaNotice.test(last)) {
+    const reset = /\bResets in ([0-9dhms ]+)/i.exec(last)?.[1]?.trim();
+    return {code:'AGY_RESOURCE_EXHAUSTED', nativeStatus:'quota', text: whole.slice(0, start).trimEnd(),
+      message:'AGY 配额耗尽，请重新选择模型。' + (reset ? '预计 ' + reset + ' 后恢复。' : '')};
+  }
+  const warning = /^⚠\uFE0F?\s+([A-Z][A-Z_]{2,40}) \(code ([45]\d\d)\):[^\r\n]+$/u.exec(whole);
+  const text = warning ? '' : whole;
   const status = warning?.[1] ?? asNonEmptyString(error?.status);
   const http = Number(warning?.[2] ?? error?.code);
-  if (http === 400 && (!status || status === 'INVALID_ARGUMENT')) return rejectedPrompt;
+  if (http === 400 && (!status || status === 'INVALID_ARGUMENT')) return { ...rejectedPrompt, text };
   if (http === 429) {
-    return { code: 'AGY_RESOURCE_EXHAUSTED', nativeStatus: 'http_429',
+    return { code: 'AGY_RESOURCE_EXHAUSTED', nativeStatus: 'http_429', text,
       message: 'AGY 收到 HTTP 429，请检查配额或请求频率后重新选择模型。' };
   }
-  if (warning || error || ['error', 'failed', 'refusal', 'max_tokens', 'max_turn_requests'].includes(stop)) {
+  if (warning || error || stop !== 'end_turn') {
     const reason = warning ? 'HTTP ' + http : error ? '模型请求失败' : stop;
-    return { code: 'AGY_INCOMPLETE', nativeStatus: reason,
+    return { code: 'AGY_INCOMPLETE', nativeStatus: reason, text,
       message: 'AGY 未完成本轮回复（' + reason + '）。请核对已有操作后再试。' };
   }
 }
@@ -295,8 +304,10 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     }
     const failure = promptFailure(activeTurn.accumulatedText, stopReason, asRecord(response?.error));
     if (failure || activeTurn.awaitingContinuation) {
+      const { text = '', ...reason } = failure ?? {code:'AGY_INCOMPLETE', message:'补充指令后没有收到最终答复，请核对已执行的操作。'};
+      if (text) activeTurn.queue.push({ type: 'message.final', hostSessionId, turnId: activeTurn.turnId, text, timestamp: Date.now() });
       this.finishWith(hostSessionId, activeTurn, 'turn.failed', {
-        ...(failure ?? {code:'AGY_INCOMPLETE', message:'补充指令后没有收到最终答复，请核对已执行的操作。'}),
+        ...reason,
         retriable: false, ...usageField,
       });
       return;

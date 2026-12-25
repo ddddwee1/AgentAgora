@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { Key } from 'ink';
+import { trimMessage } from '@agora/core';
 import type { OrgTreeNode } from './org-tree.js';
 import { charDisplayWidth, displayWidth, truncateToDisplayWidth } from './text-width.js';
 
@@ -40,7 +41,8 @@ export function draftLine(draft: Draft, width: number, nodes: readonly OrgTreeNo
     : draft.intent === 'message' ? '@' + draft.target : labels[draft.intent];
   const prefix = truncateToDisplayWidth(label, Math.min(22, Math.floor(width / 3))) + ' › ';
   const remaining = Math.max(1, width - displayWidth(prefix) - 1);
-  const chars = Array.from(draft.text);
+  // One line on the screen. A line break shows as a sign and counts as one character, like everything else.
+  const chars = Array.from(draft.text, char => char === '\n' ? '↵' : char === '\t' ? ' ' : char);
   let start = draft.cursor;
   let used = 0;
   const widths = (i: number) => charDisplayWidth(chars[i]!.codePointAt(0)!);
@@ -63,13 +65,13 @@ export function draftLine(draft: Draft, width: number, nodes: readonly OrgTreeNo
 
 function insert(draft: Draft, value: string): Draft {
   const chars = Array.from(draft.text);
-  const text = value.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1f\x7f]/g, '');
+  const text = value.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
   const edited = chars.slice(0, draft.cursor).join('') + text + chars.slice(draft.cursor).join('');
   return { ...draft, text: edited, cursor: draft.cursor + Array.from(text).length };
 }
 
 export function useComposer(
-  onSubmit: (line: string, agent: string, restore: () => void) => void,
+  onSubmit: (line: string, agent: string, restore: () => boolean) => void,
   chief: string,
   focused: string,
   nodes: readonly OrgTreeNode[],
@@ -77,6 +79,8 @@ export function useComposer(
   previous?: Draft,
 ) {
   const [draft, setDraft] = useState<Draft | null>(previous ?? null);
+  const latest = useRef(draft);
+  latest.current = draft;
   const begin = (intent: Intent, initial?: string) => {
     setDraft(old => {
       const text = initial ?? (old?.intent === 'command' ? '' : old?.text ?? '');
@@ -87,7 +91,7 @@ export function useComposer(
   const cancel = () => setDraft(null);
   const send = () => {
     if (!draft) return;
-    const text = draft.text.trim();
+    const text = /^\s*[@/]/.test(draft.text) ? draft.text.trim() : trimMessage(draft.text);
     if (!text && draft.intent !== 'setup') { cancel(); return; }
     const target = recipient(draft, nodes);
     const prefix: Record<Intent, string> = {
@@ -95,13 +99,18 @@ export function useComposer(
       setup: '/setup --dry-run ', answer: '/answer ' + draft.inputId + ' ',
     };
     // In these modes everything typed is the message, including quotes and words that look like options.
-    const verbatim = prefix[draft.intent].startsWith('/') && /--|^["']/.test(text) ? '-- ' : '';
+    const verbatim = prefix[draft.intent].startsWith('/') && /--|^["'\s]/.test(text) ? '-- ' : '';
     cancel();
-    onSubmit(prefix[draft.intent] + verbatim + text, target, () => setDraft(old => old ?? draft));
+    onSubmit(prefix[draft.intent] + verbatim + text, target, () => {
+      if (latest.current) return false;
+      setDraft(draft);
+      return true;
+    });
   };
   const keypress = (input: string, key: Key) => {
     if (key.escape || (key.ctrl && input === 'c')) { cancel(); return; }
-    if (key.return) { send(); return; }
+    if (key.return && !key.meta && !key.shift) { send(); return; }
+    if (key.return) input = '\n';
     setDraft(old => {
       if (!old) return null;
       const chars = Array.from(old.text);
@@ -117,7 +126,7 @@ export function useComposer(
         chars.splice(at, 1);
         return { ...old, text: chars.join(''), cursor: at };
       }
-      return input && !key.ctrl && !key.meta ? insert(old, input) : old;
+      return input && (key.return || (!key.ctrl && !key.meta)) ? insert(old, input) : old;
     });
   };
   const paste = (text: string) => setDraft(old =>

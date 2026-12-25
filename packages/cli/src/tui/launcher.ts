@@ -1,5 +1,6 @@
 import React from 'react';
 import { render, type Instance } from 'ink';
+import { trimMessage } from '@agora/core';
 import { AgoraDaemonClient } from '@agora/daemon';
 import type { CliIo } from '../user-commands.js';
 import { inProgress, readProgress, type TerminalControl, type Handoff } from '../upgrade/state.js';
@@ -14,6 +15,8 @@ export interface StartOrgTreeTuiOptions {
   readonly mouse?: boolean;
   readonly control?: TerminalControl;
   readonly selfDevRoot?: string;
+  /** Brings back a service that has ended, once the user sends something. */
+  readonly startDaemon?: () => Promise<void>;
   readonly workspaceId?: string;
   readonly fromSeq?: number;
   readonly storeOptions?: TuiStreamStoreOptions;
@@ -77,8 +80,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
   await client.connect();
 
   let store: TuiStreamStore | null = null;
-  let initialSnapshotSeq = 0;
-  const historyCursorByAgent = new Map<string, number>();
+  const loadingHistory = new Set<string>();
   let closed = false;
   const refreshTimers = new Map<string, NodeJS.Timeout>();
   const reading = new Set<string>();
@@ -121,10 +123,10 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     onCatchupSettled: () => scheduleStatusRefresh(),
   });
 
-  const attached = await client.attach(
+  const attach = (fromSeq?: number) => client.attach(
     {
       ...(options.workspaceId ? { workspaceId: options.workspaceId } : {}),
-      ...(options.fromSeq !== undefined ? { fromSeq: options.fromSeq } : {}),
+      ...(fromSeq !== undefined ? { fromSeq } : {}),
       view: 'tui',
       includeTransientDeltas: true,
       subscribe: true,
@@ -133,13 +135,40 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
       onPersistentEvent: (ev) => orderedStream.onLiveEvent(ev),
       onTransientDelta: (delta) => store?.ingestTransientDelta(delta),
       onCatchupRequired: (info) => orderedStream.onCatchupRequired(info),
+      // Without a first snapshot the start itself fails and says why.
+      onDisconnected: () => { if (store) void reattach(); },
     },
   );
+  const attached = await attach(options.fromSeq);
 
   store = new TuiStreamStore(attached.snapshot, options.storeOptions);
-  initialSnapshotSeq = attached.snapshot.snapshotSeq;
   orderedStream.initialize(attached.snapshot.snapshotSeq, attached.missedEvents);
   store.start();
+
+  // The service was stopped, replaced or has crashed. Requests open a new connection by themselves, the event stream does not.
+  let reattaching = false;
+  const reattach = async () => {
+    if (reattaching || closed) return;
+    reattaching = true;
+    orderedStream.pause();
+    for (let wait = 250; !closed; wait = Math.min(3000, wait * 2)) {
+      try {
+        const { snapshot, missedEvents } = await attach(orderedStream.getState().appliedSeq);
+        if (closed || !client.connected) continue;
+        if (snapshot.daemonEpoch !== store!.getViewState().daemonEpoch) store!.resetTurns();
+        orderedStream.initialize(snapshot.snapshotSeq, missedEvents);
+        store!.mergeAuthoritativeSnapshot(snapshot);
+        store!.setOffline();
+        break;
+      } catch (error) {
+        const { code, message } = error as NodeJS.ErrnoException;
+        store!.setOffline(['ENOENT', 'ECONNREFUSED', 'DISCONNECTED'].includes(code ?? '')
+          ? '后台服务已断开，画面暂停更新，恢复后自动重连' : '后台服务已恢复，但无法打开此工作区 · ' + message);
+      }
+      await new Promise(resolve => setTimeout(resolve, wait).unref());
+    }
+    reattaching = false;
+  };
 
   const deciding = new Set<string>();
   const handleDecideApproval = (approvalId: string, decision: 'allow_once' | 'allow_session' | 'deny') => {
@@ -159,27 +188,32 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
       .finally(() => deciding.delete(approvalId));
   };
 
-  const handleLoadHistoryPage = (agentId: string) => {
-    const currentCursor = historyCursorByAgent.get(agentId) ?? initialSnapshotSeq;
-    if (currentCursor <= 1) { store?.note(agentId, '没有更早的记录'); return; }
-    const upToSeq = currentCursor;
-    const afterSeq = Math.max(0, upToSeq - 100);
-    historyCursorByAgent.set(agentId, afterSeq);
-    void client
-      .getEventsPage({
-        ...(options.workspaceId ? { workspaceId: options.workspaceId } : {}),
-        afterSeq,
-        upToSeq,
-        limit: 100,
-      })
-      .then((page) => {
-        store?.prependHistoryEvents(agentId, page.events);
-      })
-      .catch((error: Error) => {
-        historyCursorByAgent.set(agentId, currentCursor);
-        if (!closed) store?.note(agentId, '加载历史失败 · ' + error.message);
-      });
+  // Other members and routine events fill most pages. Read on until something of this member turns up.
+  const loadHistory = async (agentId: string) => {
+    if (!store || loadingHistory.has(agentId)) return;
+    if (store.historyCursor(agentId) < 1) { store.note(agentId, '没有更早的记录'); return; }
+    loadingHistory.add(agentId);
+    try {
+      for (let pages = 0; pages < 40 && !closed; pages++) {
+        const upToSeq = store.historyCursor(agentId);
+        if (upToSeq < 1) { store.note(agentId, '没有更早的记录'); return; }
+        const afterSeq = Math.max(0, upToSeq - 100);
+        const page = await client.getEventsPage({
+          ...(options.workspaceId ? { workspaceId: options.workspaceId } : {}),
+          afterSeq,
+          upToSeq,
+          limit: 100,
+        });
+        if (closed || store.prependHistoryEvents(agentId, page.events, afterSeq, upToSeq)) return;
+      }
+      if (!closed) store.note(agentId, '这段时间没有该成员的对话，再按 h 继续往前');
+    } catch (error) {
+      if (!closed) store.note(agentId, '加载历史失败 · ' + (error as Error).message);
+    } finally {
+      loadingHistory.delete(agentId);
+    }
   };
+  const handleLoadHistoryPage = (agentId: string) => { void loadHistory(agentId); };
 
   const foreground = new AbortController();
   const cleanup = () => {
@@ -199,7 +233,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     if (!store || !text.trim()) return false;
     const command = text.trim();
     const target = focused ?? 'chief';
-    const args = command.startsWith('/') ? parseLine(command.slice(1)) : ['auto', '--', command];
+    const args = command.startsWith('/') ? parseLine(command.slice(1)) : ['auto', '--', trimMessage(text)];
     if (['tui', 'daemon', 'attach', 'init'].includes(args[0] ?? '') || !args.length) {
       store.note(target, '请输入 /help 查看工作区命令');
       return false;
@@ -209,8 +243,11 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     if (result.ok && result.message && !result.message.startsWith('任务已完成，未升级')) store.note(target, result.message);
     return result.ok;
   };
+  const wake = async () => { if (store?.getViewState().offline) await options.startDaemon?.(); };
   const execute = async (args: string[], target: string) => {
     if (!store || closed) return { ok: false };
+    await wake();
+    let unsent = false;
     let delivered = false;
     let failure: string | undefined;
     let intervention = false;
@@ -237,13 +274,20 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
         if (intervention) feedback = receipt;
         else if (receipt && !closed) store?.note(target, receipt, waveReceipt);
       },
-      stderr: output,
+      stderr: value => { if (!unsent) output(value); },
+      onError: error => {
+        const { code = '', message } = error as NodeJS.ErrnoException;
+        const stopped = code === 'ENOENT' || code === 'ECONNREFUSED';
+        unsent = stopped || code === 'OPERATOR_REQUIRED' || code === 'NOT_ACCEPTED';
+        if (unsent) failure = stopped ? '后台服务未运行，内容未发送。请在终端运行 agora 启动后重试。' : message;
+      },
     });
+    if (unsent) throw new Error(failure);
     scheduleSnapshotRefresh();
     return { ok: code === 0, delivered, message: code === 0 ? feedback : failure };
   };
 
-  const remote = new RemoteSession(store, client, execute, undefined, options.selfDevRoot);
+  const remote = new RemoteSession(store, client, execute, undefined, options.selfDevRoot, undefined, wake);
   if (previous?.agent) store.selectAgent(previous.agent);
   if (initial && (inProgress(initial) || previous?.upgrade === initial.id)) remote.setProgress(initial);
   if (previous?.share) remote.enable(previous.share);

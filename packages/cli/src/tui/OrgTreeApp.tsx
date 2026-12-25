@@ -156,6 +156,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const approval = state.pendingApprovals[0];
   const question = state.pendingUserInputs[0];
   const alert = approval ? approval.summary || '请确认操作' : question ? question.summary || '请答复问题' : hold?.message;
+  // One line. Nothing may hide behind a line break or a row of spaces.
+  const alertLine = alert?.trim().replace(/\s*\n\s*/g, ' ↵ ').replace(/\s+/g, ' ') ?? '';
   const small = cols < 62;
   const tooSmall = cols < 40 || rows < 13;
   const compact = cols < 88;
@@ -264,7 +266,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const toggleHelp = () => open(panel === 'help' ? 'chat' : 'help');
   const toggleMouse = () => { if (mouse) setEnabled(m => !m); };
 
-  const submit = (line: string, recipient: string, restore?: () => void) => {
+  const submit = (line: string, recipient: string, restore?: () => boolean) => {
     if (!onLine) return;
     select(recipient);
     latest();
@@ -275,7 +277,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     }).catch(error => {
       store.note(recipient, error instanceof Error ? error.message : String(error));
       setNotice('操作未执行，请查看输出');
-      restore?.();
+      // The words go back to the editor. While it is in use they stay on the screen.
+      if (restore && !restore()) store.note(recipient, '未发送的内容\n' + line);
     });
   };
   const editor = useComposer(submit, chief, focus, state.orgNodes, question?.inputId, ui?.draft);
@@ -468,7 +471,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const field = draft && draftLine(draft, fieldWidth, state.orgNodes);
   const requestTitle = approval ? '[APPROVAL ' + state.pendingApprovals.length + '] ' + approval.approvalId :
     question ? '待答复 · ' + question.inputId : '等待选择模型';
-  const status = notice || (draft ? 'Enter 发送 · Esc 取消 · Ctrl+U 清空 · ← → 移动光标' :
+  const breaks = draft?.text.split('\n').length ?? 1;
+  const status = notice || (draft ? 'Enter 发送' + (breaks > 1 ? '（' + breaks + ' 行）' : '') + ' · Alt+Enter 换行 · Esc 取消 · Ctrl+U 清空' :
     panel === 'tasks' ? '点击任务查看成员和验收要求' :
     panel === 'help' || panel === 'request' || panel === 'task' ? '滚轮浏览 · Esc 返回' :
     panel === 'profiles' ? '点击预设或按数字选择 · Esc 返回' :
@@ -480,7 +484,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     <Box flexDirection="column" width={cols} height={rows}>
       <Box height={1} columnGap={1}>
         <Text backgroundColor="cyan" color="black" bold> AGORA </Text>
-        <Box flexGrow={1}><Text bold wrap="truncate-end">{!tall && upgradeNotice ? upgradeNotice.message : workspace}</Text></Box>
+        <Box flexGrow={1}><Text bold wrap="truncate-end">{!tall && (upgradeNotice?.message ?? state.offline) || workspace}</Text></Box>
         {remote && button((small ? 'R ' : 'R Remote ') + remoteLabels[remoteStatus], () => open('remote'),
           { tone: remoteStatus === 'online' ? 'green' : remoteStatus === 'off' ? 'cyan' : 'yellow' })}
         {mouse && button(small ? 'v' : enabled ? 'v 鼠标开' : 'v 鼠标关', toggleMouse, { tone: enabled ? 'green' : 'gray' })}
@@ -491,7 +495,10 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
         <Text bold color={upgradeNotice.phase === 'failed' ? 'yellow' : 'cyan'}>{fit(
           '升级 · ' + upgradeNotice.message, cols - 2)}</Text>
       </Box>}
-      {tall && !upgradeNotice && <Box height={1} paddingX={1}>
+      {tall && !upgradeNotice && state.offline && <Box height={1} paddingX={1}>
+        <Text bold color="red" wrap="truncate-end">{fit('● ' + state.offline, cols - 2)}</Text>
+      </Box>}
+      {tall && !upgradeNotice && !state.offline && <Box height={1} paddingX={1}>
         <Text color={busy ? 'green' : 'gray'}>{busy ? '● 运行中' : '○ 就绪'}  </Text>
         <Text wrap="truncate-end">{fit('交互 ' + pool('interaction') + ' · 执行 ' + pool('execution') +
           '    等待协作 ' + scheduler.waitingDependency + ' · 待审批 ' + scheduler.pendingApprovals +
@@ -541,10 +548,10 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       {alert && (
         <Box flexDirection="column" height={dockHeight} paddingX={1}>
           <Box height={1} ref={bind({ click: () => open('request') })}>
-            <Text color="yellow" bold>{fit(requestTitle + (tall ? '  ·  点击查看详情' : ' ' + alert), cols - 2)}</Text>
+            <Text color="yellow" bold>{fit(requestTitle + (tall ? '  ·  点击查看详情' : ' ' + alertLine), cols - 2)}</Text>
           </Box>
           {tall && <Box height={1} ref={bind({ click: () => open('request') })}>
-            <Text>{fit(alert, cols - 2)}</Text>
+            <Text>{fit(alertLine, cols - 2)}</Text>
           </Box>}
           <Box height={1} columnGap={1}>
             {approval ? <>

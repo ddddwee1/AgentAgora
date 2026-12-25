@@ -20,6 +20,8 @@ export interface AttachStreamHandlers {
   readonly onPersistentEvent?: (event: PersistentWorkspaceEvent) => void;
   readonly onTransientDelta?: (delta: TransientStreamDelta) => void;
   readonly onCatchupRequired?: (info: { readonly fromSeq: number }) => void;
+  /** The connection ended without a call to `close()`. The subscription is gone with it. */
+  readonly onDisconnected?: () => void;
 }
 
 /** NDJSON client over local AgentAgora Unix Domain Socket. */
@@ -67,6 +69,7 @@ export class AgoraDaemonClient {
         this.pending.delete(id);
         p.reject(disconnected());
       }
+      if (closes === this.closes) this.streamHandlers.onDisconnected?.();
     });
     try {
       await this.prove();
@@ -97,6 +100,10 @@ export class AgoraDaemonClient {
     } finally {
       withdrawProof(this.socketPath, challenge);
     }
+  }
+
+  get connected(): boolean {
+    return !!this.socket && !this.socket.destroyed;
   }
 
   close(): void {
@@ -189,6 +196,8 @@ export class AgoraDaemonClient {
     readonly onCatchupError?: (error: unknown, state: { readonly appliedSeq: number; readonly targetSeq: number }) => void;
   }): {
     initialize(snapshotSeq: number, missedEvents?: readonly PersistentWorkspaceEvent[]): void;
+    /** Hold back live events until the next `initialize`, which first applies what was missed. */
+    pause(): void;
     onLiveEvent(event: PersistentWorkspaceEvent): void;
     onCatchupRequired(info: { readonly fromSeq: number }): void;
     retryCatchup(): void;
@@ -287,6 +296,7 @@ export class AgoraDaemonClient {
         for (const ev of preInitQueue.splice(0)) live(ev);
         if (catchingUp) ensureCatchupLoop();
       },
+      pause: () => { initialized = false; },
       onLiveEvent: ev => {
         if (closed) return;
         if (!initialized) preInitQueue.push(ev);

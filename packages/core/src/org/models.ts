@@ -100,9 +100,17 @@ export function resolveModel(config: ResolvedAgoraConfig, available: readonly En
   return { engineKind, model, effort, modelInput, fallbacks: selected.fallbacks?.map(f => concrete(config, f)) };
 }
 
+// The adapters name what they know. For the other reasons a different model is no remedy, although their text may mention one.
+const modelIssues = new Map<string | undefined, ModelHold['reason'] | undefined>([
+  ['CODEX_QUOTA', 'quota'], ['AGY_RESOURCE_EXHAUSTED', 'quota'], ['CODEX_MODEL_UNAVAILABLE', 'unavailable'],
+  ['CODEX_CYBER_POLICY', undefined], ['CODEX_CONTEXT_FULL', undefined], ['CODEX_BUSY', undefined], ['CODEX_LOGIN', undefined],
+  ['AGY_INVALID_ARGUMENT', undefined], ['AGY_INCOMPLETE', undefined], ['ENGINE_EXITED', undefined],
+]);
+
 export function modelFailure(error: unknown): ModelHold['reason'] | undefined {
   if (!error || typeof error !== 'object') return;
   const { code, message, statusCode } = error as { code?: string; message?: string; statusCode?: number };
+  if (modelIssues.has(code)) return modelIssues.get(code);
   const text = [code, message].join(' ');
   if (statusCode === 429 || /\b429\b|quota|usage.?limit|rate.?limit|resource.?exhausted|too many requests|配额|额度用尽/i.test(text)) return 'quota';
   if (/model.{0,90}(unavailable|not.?found|not.?supported|does not|invalid|unknown|not available|不可用)|(?:unknown|unsupported|invalid|no such) model|does not offer/i.test(text)) return 'unavailable';

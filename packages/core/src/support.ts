@@ -27,6 +27,9 @@ export function fields<T extends object, K extends keyof T>(source: T, ...keys: 
 }
 
 /** The known name that a mistyped one most likely meant. Case and separators are not mistakes. */
+/** Empty lines around a message say nothing. The first line of pasted code keeps its indentation. */
+export const trimMessage = (text: string) => text.trim().includes('\n') ? text.replace(/^(?:[^\S\n]*\n)+/, '').trimEnd() : text.trim();
+
 export function closest(name: string, known: Iterable<string>): string | undefined {
   const plain = (text: string) => text.toLowerCase().replace(/[-_]/g, '');
   const wanted = plain(name);

@@ -38,6 +38,13 @@ export function liveUpgrade(): boolean {
   }
 }
 
+/**
+ * Why nothing may start: an upgrade ended halfway. Until `agora upgrade` has settled it, the saved databases may still
+ * replace the present ones, and with them everything that a service writes now.
+ */
+export const cutOffUpgrade = () => existsSync(join(homePath(), 'upgrade-transaction.json')) && !liveUpgrade()
+  ? '之前的升级中断，请先运行 agora upgrade 完成恢复' : undefined;
+
 export function readProgress(): UpgradeProgress | undefined {
   try {
     const state: UpgradeProgress = JSON.parse(readFileSync(join(homePath(), 'upgrade.json'), 'utf8'));

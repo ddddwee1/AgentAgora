@@ -9,7 +9,7 @@ export abstract class WorkspaceStore extends SqlStore {
     const { requestId, owner, digest, outcome } = RemoteReceiptSchema.parse(input);
     const commandId = 'remote:' + requestId;
     const key = { actorKey, commandId, commandType: 'remote.action', payload: { digest } };
-    type Receipt = { owner: string; outcome?: { ok: boolean; message: string } };
+    type Receipt = { owner: string; outcome?: { ok: boolean; message: string; refused?: boolean } };
     return this.transaction(() => {
       const entry = this.lookupIdempotentCommand<Receipt>(key);
       if (!entry.found) {

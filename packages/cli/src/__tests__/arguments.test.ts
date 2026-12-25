@@ -76,6 +76,7 @@ describe('typed commands', () => {
     ['auto 解释 --read-only 的作用', '解释 --read-only 的作用'],
     ['auto 推送时不要加 --force', '推送时不要加 --force'],
     ['auto -- 停一下 --read-only', '停一下 --read-only'],
+    ['message core/a --     if a:\n        b', '    if a:\n        b'],
   ])('keeps the message of "%s"', (line, text) => {
     const { positionals, flags } = typed(line);
     expect(positionals.at(-1)).toBe(text);
@@ -117,12 +118,11 @@ it('runs browser commands by the same rules and returns the text of a refused on
     ran.push(toArgv(args, ['--socket', 's']));
     return { ok: true };
   }) as unknown as { socket: object; viewers: Map<string, object>; handle(...args: unknown[]): Promise<void> };
-  const socket = { readyState: 1, send: (text: string) => { replies.push(JSON.parse(text).body); } };
-  remote.socket = socket;
+  remote.socket = { readyState: 1, send: (text: string) => { replies.push(JSON.parse(text).body); } };
   remote.viewers.set('viewer', { agent: 'core/a' });
   let id = 0;
   const act = async (body: object) => {
-    await remote.handle(socket, 'viewer', 'action', { id: 'request-' + ++id, agent: 'core/a', ...body });
+    await remote.handle('viewer', 'action', { id: 'request-' + ++id, agent: 'core/a', ...body });
     return replies.at(-1);
   };
 

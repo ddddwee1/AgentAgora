@@ -202,7 +202,7 @@ aside, #roster, #content, .callout p, .tableScroll {
   content: '';
 }
 #orb, #auth input, #auth .primary, .person, .listBtn, .filter input,
-#draft, #content > *, .composer, #pending, #request > *, #upgradeProgress progress,
+#draft, #content > *, .composer, #pending, #unsent, #request > *, #upgradeProgress progress,
 .markdown table, #mobileOverview .switcher, #mobileOverview #network {
   width: 100%;
 }
@@ -575,11 +575,11 @@ main {
   outline: none;
   overscroll-behavior: contain;
 }
-#content > *, .composer, #pending, #request > * {
+#content > *, .composer, #pending, #unsent, #request > * {
   max-width: 890px;
   margin-inline: auto;
 }
-#content > .message,#content>.event,#content > .historyItem,.composer,#pending,#request>* { max-width: 774px; }
+#content > .message,#content>.event,#content > .historyItem,.composer,#pending,#unsent,#request>* { max-width: 774px; }
 .welcome {
   --h2-fs: var(--welcome-h2, 24px);
   gap: var(--welcome-gap, 12px);
@@ -673,6 +673,13 @@ main {
 #pending:not(:empty) {
   padding-bottom: 8px;
 }
+#unsent { max-height: 30dvh; overflow: auto; }
+.unsentItem { display: flex; align-items: center; gap: 6px; padding: 8px 10px 8px 13px; margin-bottom: 8px; border: 1px solid #5a4532; border-radius: 13px; background: #28231e; }
+.unsentItem .stack { flex: 1; min-width: 0; }
+.unsentItem .stack b { color: #e5d4c0; font-size: 12px; }
+.unsentItem .stack small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; white-space: normal; overflow-wrap: anywhere; font-size: 12.5px; }
+.unsentItem button { flex-shrink: 0; min-height: 32px; padding: 4px 9px; font-size: 12px; }
+#unsentNote { color: #e5d4c0; }
 #request:not(:empty) {
   padding: var(--req-pad, 14px 24px 0);
 }

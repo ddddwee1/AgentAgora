@@ -259,14 +259,15 @@ export class WaveTracker {
     };
 
     // Rule D: Failure + needs_reconciliation / awaiting_human ALWAYS returns exit code 2 until reconciled!
-    if (pendingReconciliations.length > 0 || hasNeedsReconcileTask) {
+    const uncertain = pendingReconciliations.length > 0 || hasNeedsReconcileTask;
+    if (uncertain && !driving) {
       return finish('awaiting_human', 'needs_reconciliation', exit.AWAITING_HUMAN);
     }
 
     const modelRequests = (this.store.getSetting<ModelHold[]>('model.holds') ?? []).filter(h => h.waveId === waveId);
     // The driver can still schedule independent branches. Report the exact
     // blocker to a stopped driver without disabling healthy agents upstream.
-    if (driving && !wave.cancelledByUser && (modelRequests.length || pendingHumanInputs.length || hasAwaitingHumanTask ||
+    if (driving && !wave.cancelledByUser && (uncertain || modelRequests.length || pendingHumanInputs.length || hasAwaitingHumanTask ||
         tasks.some(t=>t.status==='awaiting_review')))
       return finish('running','in_progress',exit.FAILED,{modelRequests});
     if (!wave.cancelledByUser && modelRequests.length) {

@@ -6,6 +6,8 @@ export interface CliIo {
   onResult?(result: Result): void;
   stdout(text: string): void;
   stderr(text: string): void;
+  /** The error behind the message on stderr. */
+  onError?(error: unknown): void;
   /** Detach a foreground client when its terminal closes. Daemon tasks keep running. */
   signal?: AbortSignal;
 }

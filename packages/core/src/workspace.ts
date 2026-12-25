@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { invalid, fields } from './support.js';
+import { fields, invalid, trimMessage } from './support.js';
 import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import YAML from 'yaml';
@@ -173,7 +173,7 @@ export class UserWorkspace {
     const chief = this.chief();
     if (input.setup && input.applyPreview) return org.team.applyPreview(chief, commandId);
     const readOnly = !!input.readOnly || org.config.runtime.defaultPermissionMode !== 'yolo';
-    let text = input.text.trim();
+    let text = trimMessage(input.text);
     if (!text) invalid('EMPTY_GOAL', 'Enter a goal or message');
     if (!input.projectId && (input.worker || input.requestedWorkerIds || input.worktree))
       invalid('PROJECT_REQUIRED', '请用 --project 指定项目');
@@ -191,7 +191,7 @@ export class UserWorkspace {
         return {status:'running',reason:'in_progress',exitCode:2};
       }
 
-      const addressed = /^@([^\s]+)\s+([\s\S]+)$/.exec(text);
+      const addressed = /^\s*@(\S+)(?:[^\S\n]*\n|\s)([\s\S]+)$/.exec(text);
       if (addressed) {
         const name = addressed[1]!.toLowerCase();
         const members = store.listPrincipals().filter(p => p.active);
@@ -199,7 +199,7 @@ export class UserWorkspace {
         const matches = exact ? [exact] : members.filter(p => p.agentId.split('/').at(-1)?.toLowerCase() === name);
         if (matches.length !== 1) invalid('AMBIGUOUS_MEMBER', '请指定唯一成员，例如 @main/gpt');
         recipient = matches[0]!;
-        text = addressed[2]!.trim();
+        text = trimMessage(addressed[2]!);
       }
       if (org.isAgentBusy(recipient.agentId)) {
         if (input.readOnly || input.repoWrite === false) invalid('MEMBER_BUSY', '成员正在执行任务，请稍后发起受限任务');

@@ -502,8 +502,8 @@ it('auto-answers native tool requests in both coordination and execution without
   const a = await setup();
   const results: unknown[] = [];
   a.turns.mockImplementationOnce(async ctx => {
-    results.push(await ctx.waitForApproval('dir', 'ls -la'));
-    results.push(await ctx.waitForApproval('read', 'read project'));
+    results.push(await ctx.waitForApproval('board', 'Run mcp_agora_board'));
+    results.push(await ctx.waitForApproval('more', 'MCP Tool agora_more'));
   });
   expect((await a.cli('auto', 'inspect this project')).code).toBe(0);
   a.turns.mockImplementationOnce(async ctx => {

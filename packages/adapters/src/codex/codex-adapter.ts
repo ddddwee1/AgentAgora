@@ -40,15 +40,25 @@ import {
 
 export interface CodexAdapterOptions extends StdioAdapterBaseOptions {}
 
-// A policy stop is terminal. Don't treat text inside the notice as a quota
-// signal or forward provider details, which may include submitted content.
-function policyStop(error: JsonObject | null) {
+// Codex names the reason of a failed turn. The wording of its message changes between versions.
+const failureCodes = new Map([
+  ['cyberPolicy', 'CODEX_CYBER_POLICY'],
+  ['usageLimitExceeded', 'CODEX_QUOTA'], ['rateLimitExceeded', 'CODEX_QUOTA'],
+  ['modelNotFound', 'CODEX_MODEL_UNAVAILABLE'],
+  ['contextWindowExceeded', 'CODEX_CONTEXT_FULL'],
+  ['serverOverloaded', 'CODEX_BUSY'], ['flexUnavailable', 'CODEX_BUSY'], ['policyCapacityUnavailable', 'CODEX_BUSY'],
+  ['unauthorized', 'CODEX_LOGIN'],
+]);
+function failureCode(error: JsonObject | null): string | undefined {
   const info = error?.codexErrorInfo ?? error?.codex_error_info;
-  const kind = typeof info === 'string' ? info : Object.keys(asRecord(info) ?? {})[0];
-  return kind === 'cyberPolicy' || kind === 'cyber_policy' ||
-    (typeof error?.message === 'string' && /content was flagged for possible cybersecurity risk/i.test(error.message));
+  const [name, detail] = typeof info === 'string' ? [info] : Object.entries(asRecord(info) ?? {})[0] ?? [];
+  const http = asRecord(detail)?.httpStatusCode;
+  const code = failureCodes.get((name ?? '').replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase())) ??
+    (http === 429 ? 'CODEX_QUOTA' : http === 401 ? 'CODEX_LOGIN' : undefined);
+  if (code) return code;
+  // A policy stop is terminal. Text inside its notice is no quota signal, and it may contain submitted content.
+  if (typeof error?.message === 'string' && /content was flagged for possible cybersecurity risk/i.test(error.message)) return 'CODEX_CYBER_POLICY';
 }
-
 
 interface PendingCodexRequest extends PendingApprovalBase {
   readonly method: string;
@@ -312,7 +322,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
             this.declineBufferedServerRequests(session, activeTurn);
             this.finalizeTurnUsageBaseline(session, activeTurn);
             const isRpc = error instanceof AdapterRpcError;
-            const refused = isRpc && policyStop({message:toErrorMessage(error)});
+            const refused = isRpc && failureCode({message:toErrorMessage(error)}) === 'CODEX_CYBER_POLICY';
             if (!isRpc) session.reconciliationRequired = true;
             this.finishWith(hostSessionId, activeTurn, 'turn.failed', {
               code: refused ? 'CODEX_CYBER_POLICY' : isRpc ? 'CODEX_TURN_START_REJECTED' : 'CODEX_TURN_START_OUTCOME_UNKNOWN',
@@ -742,12 +752,13 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
           ...(finalText ? { finalText } : {}),
           ...usageField,
         });
-      } else if (status === 'failed') {
+      } else if (status !== 'completed') {
+        // Only a completed turn is an answer. A status that this version does not know is not one.
         const err = asRecord(turn?.error);
-        const refused = policyStop(err);
+        const code = failureCode(err) ?? 'CODEX_TURN_FAILED';
         this.finishWith(session.hostSessionId, active, 'turn.failed', {
-          code: refused ? 'CODEX_CYBER_POLICY' : 'CODEX_TURN_FAILED',
-          message: refused ? 'Codex cyber_policy' : typeof err?.message === 'string' ? err.message : 'Codex turn failed',
+          code,
+          message: code === 'CODEX_CYBER_POLICY' ? 'Codex cyber_policy' : typeof err?.message === 'string' ? err.message : 'Codex turn ended as ' + status,
           retriable: false,
           nativeStatus: status,
           ...cancelFlag,

@@ -3,7 +3,7 @@ import { existsSync, realpathSync, writeFileSync } from 'node:fs';
 import { followUpgrade, launchUpgrade } from './upgrade/control.js';
 import { modes, preferences, setAutomatic } from './upgrade/targets.js';
 import { isAgoraSource } from './upgrade/prepare.js';
-import { liveUpgrade, readProgress, versionOf, type TerminalControl } from './upgrade/state.js';
+import { cutOffUpgrade, readProgress, versionOf, type TerminalControl } from './upgrade/state.js';
 import { agoraHome, defaultWorkspace, startLocalDaemon, stopLocalDaemon } from './startup.js';
 import { userCommand, help, showResult, type CliIo } from './user-commands.js';
 import type { InboxReconcileAction, PoolStatusSnapshot, ReconcileAction, WorktreeReconcileAction } from '@agora/protocol';
@@ -83,9 +83,9 @@ export async function runCli(
       return await followUpgrade(id, io.stdout);
     } catch (error) { io.stderr((error as Error).message + '\n'); return 1; }
   }
-  if (managed && existsSync(join(agoraHome(), 'upgrade-transaction.json')) &&
-    !liveUpgrade()) {
-    io.stderr('之前的升级中断，请先运行 agora upgrade 完成恢复\n');
+  const cutOff = managed && cutOffUpgrade();
+  if (cutOff) {
+    io.stderr(cutOff + '\n');
     return 1;
   }
   if (flags.help || subcommand === 'help' || (!positionals.length && !process.stdin.isTTY)) {
@@ -153,6 +153,7 @@ export async function runCli(
       const running = await launchTui({
         socketPath, workspaceId, mouse: flags['no-mouse'] !== true,
         control: managed ? control : undefined, selfDevRoot,
+        startDaemon: managed ? () => startLocalDaemon(socketPath) : undefined,
         fromSeq: typeof flags['from-seq'] === 'string' ? Number(flags['from-seq']) : undefined,
       }, runCli);
       await running.waitUntilExit();
@@ -309,6 +310,7 @@ export async function runCli(
     io.stderr(`Unknown command: ${subcommand}\n`);
     return 1;
   } catch (error) {
+    io.onError?.(error);
     io.stderr(`${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   } finally {

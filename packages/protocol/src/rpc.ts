@@ -224,7 +224,7 @@ export const RemoteReceiptSchema = z.object({
   requestId: z.string().min(1).max(80),
   owner: z.string().uuid(),
   digest: z.string().regex(/^[a-f0-9]{64}$/),
-  outcome: z.object({ ok: z.boolean(), message: z.string().max(2000) }).optional(),
+  outcome: z.object({ ok: z.boolean(), message: z.string().max(2000), refused: z.boolean().optional() }).optional(),
 });
 
 export const DaemonRpcRequestSchema = z

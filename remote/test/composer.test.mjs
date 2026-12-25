@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { bindEditor, enterAction, chatDestination } from '../public/composer.js';
+import { bindEditor, enterAction, chatDestination, tidy } from '../public/composer.js';
 
 test('chat follows the selected member or explicit mention, preserving multiline text and commands', () => {
   const agents = ['chief','ui/alice','ui/pm','api/pm'].map(agentId=>({agentId,active:true,running:agentId==='chief'}));
@@ -13,6 +13,11 @@ test('chat follows the selected member or explicit mention, preserving multiline
   assert.equal(send('仅查询','inspect').body,'@ui/alice 仅查询');
   assert.equal(send('留到下轮','message').body,'留到下轮');
   assert.equal(send('配置','setup').target,'chief');
+  // Pasted code keeps the indentation of its first line.
+  assert.equal(tidy('\n  \n    if a:\n        b\n\n'),'    if a:\n        b');
+  assert.equal(chatDestination(agents,'chief','auto','    if a:\n        b').body,'    if a:\n        b');
+  assert.equal(tidy('  one line '),'one line');
+  assert.equal(tidy(' /status\n'),'/status');
 });
 
 test('Enter inserts a newline on phones and during composition, and sends on desktop', () => {

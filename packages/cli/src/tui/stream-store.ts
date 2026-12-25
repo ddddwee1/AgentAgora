@@ -10,11 +10,19 @@ import type {
 } from '@agora/protocol';
 import { planPreview, rowText, transcriptRows, type TranscriptRow } from './markdown.js';
 
-interface Fragment extends TranscriptMessage {
-  // A missing separator starts a message. Internal storage cuts must not add Markdown line breaks.
-  join?: '' | '\n';
+const RUNNING = '…（回复进行中，前文将在完成后显示）';
+// The newest messages stay complete, however long they are. Older ones only count towards the line limit.
+const KEPT_MESSAGES = 12;
+
+interface Message extends TranscriptMessage {
   // Model output has a turnId, and gains a sequence number once finalized.
   seq?: number;
+  /** Its start was cut off. The records hold all of it under the same number. */
+  partial?: boolean;
+}
+interface Fragment extends Message {
+  // A missing separator starts a message. Internal storage cuts must not add Markdown line breaks.
+  join?: '' | '\n';
 }
 
 export interface DockApprovalItem {
@@ -68,12 +76,14 @@ export interface TuiViewState {
   readonly pendingUserInputs: readonly DockUserInputItem[];
   readonly metrics: TuiBackpressureMetrics;
   readonly renderVersion: number;
+  /** Set while the background service cannot be reached. Everything else on the screen is then as old as the disconnect. */
+  readonly offline?: string;
 }
 
 export interface TuiStreamStoreOptions {
   /** Bounded pending transient delta queue cap (drops oldest transient delta when full; NEVER drops persistent events!). */
   readonly maxPendingDeltas?: number;
-  /** Bounded lines retained per agent session in memory. */
+  /** Lines retained per agent session in memory. The newest messages may exceed it tenfold, so that a long reply stays whole. */
   readonly maxLinesPerSession?: number;
   /** Maximum characters kept per line in the ring buffer. */
   readonly maxCharsPerLine?: number;
@@ -122,9 +132,11 @@ export class TuiStreamStore {
   private selectedFold?: string;
   private openedPlan?: string;
   /** Bounded per-agent historical pages loaded via `workspace.events_page` (preserved while browsing history). */
-  private readonly sessionHistoryLines = new Map<string, TranscriptMessage[]>();
-  /** Deduplication set of already-loaded historical `workspaceSeq` per agent. */
-  private readonly loadedHistorySeqs = new Map<string, Set<number>>();
+  private readonly sessionHistoryLines = new Map<string, Message[]>();
+  /** Up to this event the screen may lack messages of an agent. It has everything that is newer. */
+  private readonly historyCursors = new Map<string, number>();
+  private readonly openedAt: number;
+  private get maxHistoryMessages() { return Math.max(this.maxLinesPerSession * 8, 200); }
   /** Bounded transient delta queue flushed on 33ms timer. */
   private readonly pendingDeltas: TransientStreamDelta[] = [];
 
@@ -140,6 +152,7 @@ export class TuiStreamStore {
   private renderVersion = 0;
   private flushTimer: ReturnType<typeof setInterval> | null = null;
   private transientDirty = false;
+  private offline?: string;
   private goal?: ReturnType<typeof goalOverview>;
   private cachedViewState: TuiViewState | null = null;
 
@@ -163,7 +176,7 @@ export class TuiStreamStore {
     };
 
     this.snapshot = initialSnapshot;
-    this.lastSeq = initialSnapshot.snapshotSeq;
+    this.openedAt = this.lastSeq = initialSnapshot.snapshotSeq;
     this.scheduler = initialSnapshot.scheduler;
     this.applySnapshot(initialSnapshot, false);
   }
@@ -241,6 +254,20 @@ export class TuiStreamStore {
     this.syncSnapshot(snapshot, true);
     this.rebuildOrgTree();
     this.emitPriority();
+  }
+
+  setOffline(message?: string): void {
+    if (message === this.offline) return;
+    this.offline = message;
+    this.emitPriority();
+  }
+
+  /** The turns of the service that ended are over. What the new one does follows as events. */
+  resetTurns(): void {
+    this.pendingDeltas.length = 0;
+    this.runningAgents.clear();
+    this.activity.clear();
+    this.closedTurns.clear();
   }
 
   /** Applies an authoritative `workspace.status` PoolStatusSnapshot to the top bar immediately. */
@@ -485,36 +512,48 @@ export class TuiStreamStore {
     return false;
   }
 
-  /** Prepend paginated historical events fetched via `workspace.events_page` into a dedicated bounded history page cache. */
-  prependHistoryEvents(agentId: string, events: readonly PersistentWorkspaceEvent[]): void {
-    const seen = this.loadedHistorySeqs.get(agentId) ?? new Set<number>();
-    this.loadedHistorySeqs.set(agentId, seen);
-    const histLines: TranscriptMessage[] = [];
-    const live = new Set(this.sessionLines.get(agentId)?.map(line => line.seq));
-    for (const { seq, text, turnId } of conversationPage(agentId, events)) {
-      if (seen.has(seq) || live.has(seq)) continue;
-      seen.add(seq);
-      histLines.push({ text: '[HIST #' + seq + '] ' + text, turnId });
+  /** The next page of the history ends with this event. */
+  historyCursor(agentId: string): number {
+    return this.historyCursors.get(agentId) ?? this.openedAt;
+  }
+
+  /**
+   * Puts the messages of a page of `workspace.events_page` into their places, and shows the first of them. The screen can already
+   * hold later ones: it opens with the latest answers only, and the end of an enormous reply stays when its start is removed.
+   */
+  prependHistoryEvents(agentId: string, events: readonly PersistentWorkspaceEvent[], afterSeq?: number, upToSeq = this.historyCursor(agentId)): number {
+    // While the page was on its way, later messages can have left the screen. Then the next one starts there again.
+    if (afterSeq !== undefined && this.historyCursor(agentId) === upToSeq) this.historyCursors.set(agentId, afterSeq);
+    const history = [...this.sessionHistoryLines.get(agentId) ?? []], live = this.sessionLines.get(agentId) ?? [];
+    const known = new Set([...history, ...live].map(({ seq, partial }) => partial ? undefined : seq));
+    const missing = conversationPage(agentId, events).filter(({ seq }) => !known.has(seq));
+    if (!missing.length) return 0;
+    const first = live.find(({ seq }) => seq !== undefined);
+    for (const { seq, text, turnId } of missing) {
+      if (first && (seq > first.seq! || (seq === first.seq && !first.partial))) {
+        const shown = /^(?:› |\[ORG_REORG)/.test(text) ? text : '[FINAL' + (turnId && ' ' + turnId) + '] ' + text;
+        live.splice(placeOf(seq, live), 0, ...this.fragments(shown, { seq, turnId }));
+      } else {
+        const cut = history.findIndex((message) => message.seq === seq);
+        history.splice(cut < 0 ? placeOf(seq, history) : cut, cut < 0 ? 0 : 1, { text: '[HIST #' + seq + '] ' + text, seq, turnId });
+      }
     }
-    if (histLines.length === 0) return;
-    const existingHistory = this.sessionHistoryLines.get(agentId) ?? [];
-    const maxHistoryCache = Math.max(this.maxLinesPerSession * 8, 200);
     // Bound total history storage, keeping whole messages instead of clipping each answer to one line.
-    const merged: TranscriptMessage[] = [];
-    let remaining = maxHistoryCache * this.maxCharsPerLine;
-    for (const message of [...histLines, ...existingHistory]) {
-      if (merged.length === maxHistoryCache || message.text.length > remaining) {
-        if (!merged.length) merged.push({ ...message, text: message.text.slice(0, remaining) + '…（记录过长，已截断）' });
+    const merged: Message[] = [];
+    let remaining = this.maxHistoryMessages * this.maxCharsPerLine;
+    for (const message of history) {
+      if (merged.length === this.maxHistoryMessages || message.text.length > remaining) {
+        merged.push(merged.length ? { text: '[NOTE] …（此处到下方内容之间的记录已从画面移除）' }
+          : { ...message, text: message.text.slice(0, remaining) + '…（记录过长，已截断）' });
         break;
       }
       merged.push(message);
       remaining -= message.text.length;
     }
-    this.sessionHistoryLines.set(agentId, merged);
-    if (this.getFocusedAgentId() === agentId && this.viewportWidth) {
-      this.scrollOffset = Math.max(0, this.getCombinedLinesForAgent(agentId).length - this.viewportHeight);
-    }
+    if (merged.length) this.sessionHistoryLines.set(agentId, merged);
+    if (this.getFocusedAgentId() === agentId && this.viewportWidth) this.getCombinedLinesForAgent(agentId, missing[0]!.seq);
     this.emitPriority();
+    return missing.length;
   }
 
   moveFocus(delta: number): void {
@@ -539,12 +578,14 @@ export class TuiStreamStore {
     this.emitPriority();
   }
 
-  private messages(agentId: string, limit: number): TranscriptMessage[] {
+  private messages(agentId: string, limit = Infinity): Message[] {
     const lines = this.sessionLines.get(agentId) ?? [];
-    const messages: TranscriptMessage[] = [];
-    for (const part of lines.slice(-limit)) {
-      if (part.join === undefined || !messages.length) messages.push({ text: part.text, turnId: part.turnId });
-      else messages[messages.length - 1]!.text += part.join + part.text;
+    const from = Math.max(0, lines.length - limit);
+    const messages = assemble(lines.slice(from));
+    if (from && lines[from]!.join !== undefined) {
+      let start = from;
+      while (start && lines[start]!.join !== undefined) start--;
+      messages[0]!.text = opening(lines.slice(start, from), '…（前文较长，请打开历史查看全文）') + messages[0]!.text;
     }
     return messages;
   }
@@ -616,20 +657,27 @@ export class TuiStreamStore {
       pendingUserInputs: [...this.pendingUserInputs.values()],
       metrics: this.metrics,
       renderVersion: this.renderVersion,
+      offline: this.offline,
     };
     return this.cachedViewState;
   }
 
-  private getCombinedLinesForAgent(agentId: string, anchor?:string): TranscriptRow[] {
+  /** `anchor` is the number of a message or the text of a fold. It moves to the top of the screen. */
+  private getCombinedLinesForAgent(agentId: string, anchor?: string | number): TranscriptRow[] {
     const history = this.sessionHistoryLines.get(agentId) ?? [];
-    const live = this.messages(agentId, this.maxLinesPerSession);
+    // Once the history holds all of a message, its end alone is not repeated.
+    const live = this.messages(agentId).filter((entry) => !entry.partial || !history.some(({ seq }) => seq === entry.seq));
     const next: typeof this.layoutCache = new Map();
     const rows: TranscriptRow[] = [];
     const folds:{message:string;start:number;end:number}[]=[];
+    const spans: typeof this.spans = [];
     const latest = live.at(-1)?.text.startsWith('── turn.') ? live.at(-2) : live.at(-1);
     const messages = [...history, ...live];
+    let start: number | undefined;
     const divider = [{ text: '┄'.repeat(Math.min(48, this.viewportWidth || this.maxCharsPerLine)), dimColor: true }];
     for (const [i, entry] of messages.entries()) {
+      if (entry.seq !== undefined && entry.seq === anchor) start = rows.length;
+      const first = rows.length;
       if (continuesTurn(messages, i)) rows.push(divider);
       const message = entry.text;
       let layout = this.layoutCache.get(message) ?? next.get(message);
@@ -651,9 +699,14 @@ export class TuiStreamStore {
       }
       next.set(message, layout);
       for (const row of layout.rows) rows.push(row);
+      // Blank rows at its end can differ between a running reply and its final text.
+      let body = rows.length;
+      while (body > first && !rowText(rows[body - 1]!).trim()) body--;
+      spans.push({ seq: entry.seq, turnId: entry.turnId, start: first, end: rows.length, body });
     }
-    const start=anchor && folds.find(f=>f.message===anchor)?.start;
-    if (typeof start==='number') this.scrollOffset=Math.max(0,rows.length-start-this.viewportHeight);
+    this.spans = spans;
+    start ??= folds.find(f=>f.message===anchor)?.start;
+    if (start !== undefined) this.scrollOffset=Math.max(0,rows.length-start-this.viewportHeight);
     const end=Math.max(1,rows.length-this.scrollOffset);
     const visible=folds.filter(f=>f.start<end && f.end>end-this.viewportHeight);
     this.selectedFold=(visible.find(f=>f.message===this.expanded) ?? visible.at(-1) ??
@@ -712,12 +765,67 @@ export class TuiStreamStore {
     this.focusedIndex = previous && index >= 0 ? index : Math.min(this.focusedIndex, Math.max(0, this.orgNodes.length - 1));
   }
 
+  private fragments(text: string, { seq, turnId, join }: Omit<Fragment, 'text'>): Fragment[] {
+    // Keep the marker and the body together when paging the transcript, even for a long wave.
+    if (text.startsWith('[DONE] ')) return [{ text, seq, turnId }];
+    const lines: Fragment[] = [], limit = this.maxCharsPerLine;
+    for (const line of text ? text.split('\n') : []) {
+      for (let start = 0; start < Math.max(1, line.length); start += limit) {
+        lines.push({ text: line.slice(start, start + limit), join, seq, turnId });
+        join = '';
+      }
+      join = '\n';
+    }
+    return lines;
+  }
+
+  /** Where each message was laid out last. */
+  private spans: { seq?: number; turnId?: string; start: number; end: number; body: number }[] = [];
+
+  /** The rows at the top of the screen and the message that holds them. */
+  private readingPlace(agentId: string) {
+    const rows = this.getCombinedLinesForAgent(agentId);
+    const top = Math.max(0, rows.length - this.scrollOffset - this.viewportHeight);
+    const span = this.spans.find(({ start, end }) => start <= top && top < end);
+    return { total: rows.length, top, span, sample: rows.slice(top, top + Math.min(4, this.viewportHeight)).map(rowText) };
+  }
+
+  /**
+   * Keeps the text that is read where it is. A running reply grows at its end, and loses its start when it gets very long.
+   * Its final text brings the start back. So the same rows are looked for near both places where they could be now.
+   */
+  private keepReading(agentId: string, { total, top, span, sample }: ReturnType<TuiStreamStore['readingPlace']>): void {
+    const rows = this.getCombinedLinesForAgent(agentId), now = rows.length;
+    // A message with a number is the same message. A running reply continues as the final text of its turn.
+    const same = span?.seq !== undefined ? this.spans.find(({ seq }) => seq === span.seq)
+      : span?.turnId ? [...this.spans].reverse().find(({ turnId }) => turnId === span.turnId) : undefined;
+    if (!span || !same) {
+      // An incoming delta may extend an existing row or close a fence without adding a row.
+      this.scrollOffset = Math.max(0, this.scrollOffset + now - total);
+      return;
+    }
+    const fromStart = same.start + top - span.start, fromEnd = same.body - span.body + top;
+    const distance = (row: number) => Math.min(Math.abs(row - fromStart), Math.abs(row - fromEnd));
+    const texts = rows.slice(same.start, same.end + sample.length).map(rowText);
+    let found: number | undefined;
+    for (let row = same.start; row < same.end; row++)
+      if (sample.every((text, i) => texts[row - same.start + i] === text) && (found === undefined || distance(row) < distance(found))) found = row;
+    // Without the same text, a reply that became final has its old end, and a running one its old start.
+    const next = found ?? Math.max(same.start, span.seq === undefined && same.seq !== undefined ? fromEnd : fromStart);
+    this.scrollOffset = Math.max(0, now - next - this.viewportHeight);
+  }
+
   private appendLines(agentId: string, text: string, { seq, turnId }: Pick<Fragment, 'seq' | 'turnId'> = {}): void {
     let lines = this.sessionLines.get(agentId) ?? [];
-    const limit = this.maxCharsPerLine;
     const browsing = this.scrollOffset > 0 && this.getFocusedAgentId() === agentId;
-    const before = browsing ? this.getCombinedLinesForAgent(agentId).length : 0;
-    if (turnId && seq !== undefined) lines = lines.filter(part => part.turnId !== turnId || part.seq !== undefined);
+    const place = browsing ? this.readingPlace(agentId) : undefined;
+    if (turnId && seq !== undefined) {
+      const settled = (part: Message) => part.turnId !== turnId || part.seq !== undefined;
+      lines = lines.filter(settled);
+      // A message of the user can split a running reply, and its first part can have left the screen since.
+      const history = this.sessionHistoryLines.get(agentId);
+      if (history?.some((part) => !settled(part))) this.sessionHistoryLines.set(agentId, history.filter(settled));
+    }
     let join: Fragment['join'];
     // Complete the last physical line of a streamed message without losing its block boundaries.
     const last = lines.at(-1);
@@ -726,21 +834,89 @@ export class TuiStreamStore {
       text = tail.text + text;
       join = tail.join;
     }
-    // Keep the marker and the body together when paging the transcript, even for a long wave.
-    if (text.startsWith('[DONE] ')) lines.push({text,seq,turnId});
-    else for (const line of text ? text.split('\n') : []) {
-      for (let start = 0; start < Math.max(1, line.length); start += limit) {
-        lines.push({ text: line.slice(start, start + limit), join, seq, turnId });
-        join = '';
-      }
-      join = '\n';
-    }
-    if (lines.length > this.maxLinesPerSession) lines.splice(0, lines.length - this.maxLinesPerSession);
+    for (const line of this.fragments(text, { seq, turnId, join })) lines.push(line);
     this.sessionLines.set(agentId, lines);
-    if (browsing) {
-      // An incoming delta may extend an existing row or close a fence without adding a row.
-      const added = this.getCombinedLinesForAgent(agentId).length - before;
-      this.scrollOffset = Math.max(0, this.scrollOffset + added);
-    }
+    this.evict(agentId, lines, browsing);
+    if (place) this.keepReading(agentId, place);
   }
+
+  /** Drops whole messages from the front. A cut in the middle would hide the start of a reply from the screen and the history alike. */
+  private evict(agentId: string, lines: Fragment[], browsing: boolean): void {
+    const limit = this.maxLinesPerSession, most = limit * 10;
+    if (lines.length <= limit) return;
+    const starts = lines.flatMap((line, i) => line.join === undefined ? i : []);
+    // The message that crosses the limit stays, and so do the newest ones.
+    let first = starts.length - 1;
+    while (first && (lines.length - starts[first]! < limit || starts.length - first < KEPT_MESSAGES)) first--;
+    while (first < starts.length - 1 && lines.length - starts[first]! > most && lines.length - starts[first + 1]! >= limit) first++;
+    const evicted = lines.splice(0, starts[first]);
+    if (browsing || this.sessionHistoryLines.has(agentId)) this.moveToHistory(agentId, evicted);
+    else this.forget(agentId, evicted);
+    const latest = starts.at(-1)! - evicted.length, size = lines.length - latest;
+    // Every word of a running reply lays it out again. Its start returns with the finished text.
+    if (isDraft(lines[latest]!) && !browsing && size > limit) cut(lines, latest, size - limit, RUNNING);
+    if (lines.length <= most) return;
+    // Now the first message alone is that long. Removing a little more than necessary keeps the next lines cheap.
+    const { seq } = lines[0]!;
+    cut(lines, 0, lines.length - most + limit, isDraft(lines[0]!) ? RUNNING : seq === undefined ? '…（前文较长，未保留）' : '…（前文较长，按 h 查看完整记录）');
+    if (seq === undefined) return;
+    for (const line of lines) if (line.seq === seq) line.partial = true;
+    this.forget(agentId, lines.slice(0, 1));
+  }
+
+  /** What is no longer on the screen as a whole has to come from the records. */
+  private forget(agentId: string, messages: readonly Message[]): void {
+    this.historyCursors.set(agentId, messages.reduce((last, { seq }) => Math.max(last, seq ?? 0), this.historyCursor(agentId)));
+  }
+
+  private moveToHistory(agentId: string, lines: readonly Fragment[]): void {
+    const history = this.sessionHistoryLines.get(agentId) ?? [];
+    // Unchanged, so that the text does not move under the eyes of the reader.
+    for (const message of assemble(lines))
+      if (message.seq === undefined || !history.some(({ seq }) => seq === message.seq)) history.push(message);
+    if (history.length <= this.maxHistoryMessages && history.reduce((size, m) => size + m.text.length, 0) <= this.maxHistoryMessages * this.maxCharsPerLine) {
+      this.sessionHistoryLines.set(agentId, history);
+      return;
+    }
+    // Read the records again on request instead of leaving a gap between them and the screen.
+    this.sessionHistoryLines.delete(agentId);
+    this.forget(agentId, history);
+  }
+}
+
+const isDraft = ({ turnId, seq }: Message) => !!turnId && seq === undefined;
+
+/** Behind everything older. Notes and separators have no number and follow the message that they were written after. */
+function placeOf(seq: number, messages: readonly Message[]): number {
+  let at = messages.length;
+  while (at && !(messages[at - 1]!.seq! < seq)) at--;
+  return at;
+}
+
+function assemble(lines: readonly Fragment[]): Message[] {
+  const messages: Message[] = [];
+  for (const { text, join, turnId, seq, partial } of lines) {
+    if (join === undefined || !messages.length) messages.push({ text, turnId, seq, partial });
+    else messages[messages.length - 1]!.text += join + text;
+  }
+  return messages;
+}
+
+/** What replaces the removed start of a message: its marker, a note and the code block that is still open. */
+function opening(removed: readonly Fragment[], note: string): string {
+  const [{ text } = { text: '' }] = assemble(removed);
+  const marker = /^(?:\[(?:FINAL|HIST|NOTE|DONE)[^\]]*\] |› )/.exec(text)?.[0] ?? '';
+  let fence = '';
+  for (const line of text.slice(marker.length).split('\n')) {
+    const found = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (!found) continue;
+    if (!fence) fence = found;
+    else if (found[0] === fence[0] && found.length >= fence.length) fence = '';
+  }
+  return marker + note + '\n\n' + (fence && fence + '\n');
+}
+
+function cut(lines: Fragment[], start: number, count: number, note: string): void {
+  const removed = lines.splice(start, count);
+  lines[start] = { ...lines[start]!, join: undefined, text: opening(removed, note) + lines[start]!.text };
 }

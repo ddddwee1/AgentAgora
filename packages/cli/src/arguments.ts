@@ -1,4 +1,4 @@
-import { closest } from '@agora/core';
+import { closest, trimMessage } from '@agora/core';
 
 interface Command {
   /** Options that need a value. */
@@ -167,7 +167,7 @@ export function parseLine(line: string): string[] {
     if (!dashes(first)) {
       if (++position === spec.text) break;
     } else if (values[first] === '--') {
-      return [...values.slice(0, first + 1), line.slice(tokens[first]!.end).trim()];
+      return [...values.slice(0, first + 1), trimMessage(line.slice(tokens[first]!.end).replace(/^ /, ''))];
     } else if (takesNext(values[first]!, spec)) first++;
   }
   if (first >= tokens.length) return values;

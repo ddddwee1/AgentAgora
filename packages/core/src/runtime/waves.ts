@@ -30,7 +30,7 @@ export interface WaveHost {
   readonly parallel: Pick<ParallelWorktrees, 'advance' | 'instructions' | 'state'>;
   readonly worktreeManager: Pick<WorktreeManager, 'findUnsettledOperation'>;
   readonly scheduler: TurnScheduler;
-  readonly models: Pick<MemberModels, 'block'>;
+  readonly models: Pick<MemberModels, 'block' | 'holds'>;
   readonly waveTracker: WaveTracker;
   hasLiveExecutionsForWave(waveId: string): boolean;
   hasProvider(kind: EngineKind): boolean;
@@ -69,7 +69,7 @@ interface DriverOptions {
   getLiveExecutionPromisesForWave(id: string): Promise<void>[];
   isProjectPausedOrArchived(id: string): unknown;
   resolveEffectiveTargetDir(task: StoredTask): string | null;
-  lockManager: Pick<DirectoryWriteLockManager, 'inspect'>;
+  lockManager: Pick<DirectoryWriteLockManager, 'inspect' | 'onUnlocked'>;
 }
 
 interface Readiness {
@@ -102,22 +102,27 @@ export class WaveDriver {
     // Watch each execution once. Racing all promises after every short turn
     // retains one callback per finished sibling on a still-running long task.
     const watched = new WeakSet<Promise<void>>();
-    let waitingForResource = false;
+    let contended = false;
     let retryMs = Infinity;
     let wake: (() => void) | undefined;
     // Committed background requests may start during the caller's turn. Ordinary
     // state changes must not advance a still-running coordination turn.
     const waitForCompletion = () => new Promise<void>(resolve => {
-      const unsubscribe = this.context.host.subscribe({onPersistentEvent: ev => {
+      const { host, lockManager } = this.context;
+      const unsubscribe = host.subscribe({onPersistentEvent: ev => {
+        // These concern every goal that waited for the member, the directory or the merge.
+        if (['model.changed', 'reconciliation.completed', 'worktree.operation_reconciled'].includes(ev.eventType)) return wake?.();
         if (ev.payload.waveId !== waveId) return;
         if (ev.eventType==='task.check_waiting' || (ev.eventType === 'task.created' && ev.payload.background === true) ||
             (ev.eventType === 'task.updated' && ev.payload.status === 'ready' &&
-              (ev.payload.repoWrite === false || ['paused','awaiting_human','waiting_dependency'].includes(String(ev.payload.previousStatus))))) wake?.();
+              (ev.payload.repoWrite === false || ['paused','awaiting_human','waiting_dependency','needs_reconciliation'].includes(String(ev.payload.previousStatus))))) wake?.();
       }});
-      const off = waitingForResource ? this.context.host.scheduler.onCapacityReleased(() => wake?.()) : undefined;
-      // A sibling can run for hours. It must not hold back the next start of a failed engine.
-      const timer = retryMs < Infinity ? setTimeout(() => wake?.(), retryMs) : undefined;
-      wake = () => { clearTimeout(timer); off?.(); unsubscribe(); wake = undefined; resolve(); };
+      // A sibling can run for hours. It must not hold back a task whose slot, member or directory another goal has freed,
+      // nor the next start of a failed engine. The slow look covers what frees without a signal.
+      const off = contended ? [host.scheduler.onCapacityReleased(() => wake?.()), lockManager.onUnlocked(() => wake?.())] : [];
+      const delay = Math.min(retryMs, contended ? 2000 : Infinity);
+      const timer = delay < Infinity ? setTimeout(() => wake?.(), delay) : undefined;
+      wake = () => { clearTimeout(timer); for (const end of off) end(); unsubscribe(); wake = undefined; resolve(); };
     });
     const watch = (promise: Promise<void>) => {
       if (watched.has(promise)) return;
@@ -172,6 +177,7 @@ export class WaveDriver {
         hadTempResourceContention = await this.context.host.parallel.advance(wave, options.signal);
         if (this.context.draining() || options.signal?.aborted || store.getWave(waveId)?.cancelledByUser) break;
       }
+      contended = hadTempResourceContention;
       const waveTasks = store.listTasks({ waveId });
       // An advisory read with no consumer need not outlive its caller. Never
       // interrupt a writer, an explicit wait or an unresolved execution.
@@ -190,7 +196,7 @@ export class WaveDriver {
 
       // A question belongs to its existing assignment. No new task, vote or
       // resume intent. A paused owner or an owner awaiting help stays parked.
-      const held = new Set(summaryNow.modelRequests?.map(m=>m.agentId));
+      const held = new Set(this.context.host.models.holds.filter(h => h.waveId === waveId).map(h => h.agentId));
       const blocked = new Set(waveTasks.filter(t=>['awaiting_human','paused','awaiting_review'].includes(t.status) ||
         held.has(t.assignee)).map(t=>t.taskId));
       const questions = new Map<string,StoredTask>();
@@ -199,7 +205,6 @@ export class WaveDriver {
             (!t.helper.consulting || store.getWaitGroup(t.helper.consulting)?.status!=='collecting'))
           questions.set(t.helper.parent,t);
       }
-      waitingForResource = false;
       retryMs = Infinity;
       const dispatch = (task: StoredTask, resumeIntentId?: string) => {
         const { taskId, revision } = task;
@@ -225,7 +230,7 @@ export class WaveDriver {
         if (tree && (!tree.prepared || (tree.verify && tree.prepared !== tree.verify))) return true;
         const readiness = this.checkTaskDispatchReadiness(task, resumeIntentId);
         if (!readiness.ready) {
-          if (readiness.resource) waitingForResource = true;
+          if (readiness.resource || readiness.temporaryContention) contended = true;
           if (readiness.retryMs) retryMs = Math.min(retryMs, readiness.retryMs);
           hadTempResourceContention ||= readiness.temporaryContention;
           return true;
@@ -286,6 +291,7 @@ export class WaveDriver {
         }
         const readiness = this.readiness(principal);
         if (!readiness.ready) {
+          contended ||= readiness.temporaryContention;
           hadTempResourceContention ||= readiness.temporaryContention;
           continue;
         }

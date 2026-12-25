@@ -1,7 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { findSecrets } from './secrets.js';
+import { homePath } from './state.js';
 import type { Deployment } from './targets.js';
 
 const identity = {
@@ -33,30 +35,81 @@ export function baseline(source: string, clean = false): Baseline {
   return { head, branch };
 }
 
-// Check new history too: deleting a private file in a later commit doesn't remove it from the push.
-export function checkPublicFile(path: string, text: string, ssh: string) {
+const publishable = /^(?:packages\/|tests\/|docs\/|scripts\/|remote\/|(?:README\.md|LICENSE|\.gitignore|agora\.config\.yaml|package\.json|pnpm-(?:lock|workspace)\.yaml|tsconfig\.base\.json|vitest\.config\.ts)$)/;
+const privateFile = /(?:^|\/)(?:\.env(?:\..*)?|\.agora|\.npmrc|\.netrc|node_modules|remote\.json|agora\.dev\.yaml|deploy\.json|id_(?:rsa|dsa|ecdsa|ed25519)|[^/]+\.(?:sqlite|key|pem|p12|pfx|log))($|\/)/i;
+
+/** What keeps a file from being published. Empty when nothing does. */
+function problems(path: string, text: string, ssh: string): string[] {
+  if (!publishable.test(path) || privateFile.test(path)) return ['不在发布范围内'];
+  if (text.includes('\0')) return ['不是文本文件'];
   const host = ssh.split('@').at(-1)!;
-  if (!/^(?:packages\/|tests\/|docs\/|scripts\/|remote\/|(?:README\.md|LICENSE|\.gitignore|agora\.config\.yaml|package\.json|pnpm-(?:lock|workspace)\.yaml|tsconfig\.base\.json|vitest\.config\.ts)$)/.test(path) ||
-      /(?:^|\/)(?:\.env(?:\..*)?|\.agora|\.npmrc|node_modules|remote\.json|agora\.dev\.yaml|deploy\.json|[^/]+\.(?:sqlite|key|pem|p12|log))($|\/)/i.test(path) ||
-      text.includes('\0') || (host.includes('.') && text.includes(host)) ||
-      /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|github_pat_[\w]{24,}|\bgh[pousr]_[\w]{25,}|\bsk-[\w-]{24,}|https?:\/\/[^/\s:@]+:[^/\s@]+@|\/Users\/[^/\s]+\/|(?:password|token|secret)\s*[:=]\s*['"][^'"\n]{10,}['"])/i.test(text))
-    throw new Error('检测到非发布文件或疑似私密内容，未推送。请在本机核对 ' + path);
+  const keyFile = join(homePath(), 'remote.key'), key = existsSync(keyFile) ? readFileSync(keyFile, 'utf8').trim() : '';
+  const own = ([[host.includes('.') && host, '部署服务器地址'], [key.length > 20 && key, 'Remote 配对密钥']] as const).flatMap(([value, kind]) => {
+    const line = value ? text.split('\n').findIndex((row) => row.includes(value)) + 1 : 0;
+    return line ? [`第 ${line} 行（${kind}）`] : [];
+  });
+  return [...own, ...findSecrets(path, text)];
 }
 
+function refuse(found: string[]): void {
+  if (found.length) throw new Error('检测到非发布文件或疑似私密内容，未推送。请在本机核对 ' + found.slice(0, 5).join('；') +
+    (found.length > 5 ? `，另有 ${found.length - 5} 处` : '') +
+    (found.some((where) => where.startsWith('提交')) ? '。推送会公开每个提交，请整理提交后再发布' : ''));
+}
+
+export function checkPublicFile(path: string, text: string, ssh: string) {
+  refuse(problems(path, text, ssh).slice(0, 5).map((detail) => path + ' ' + detail));
+}
+
+// Check new history too: deleting a private file in a later commit doesn't remove it from the push.
 function audit(root: string, target: Deployment, parent: string, tree: string) {
   const revisions = git(root, ['rev-list', parent + '..HEAD']).split('\n').filter(Boolean);
   const seen = new Set<string>();
-  for (const rev of [...revisions, tree]) {
-    if (rev !== tree) checkPublicFile('README.md', git(root, ['show', '-s', '--format=%B', rev]), target.ssh);
+  const found: string[] = [];
+  const check = (label: string, path: string, text: string) => {
+    const details = problems(path, text, target.ssh);
+    if (details.length) found.push(label + ' ' + details.slice(0, 3).join('、'));
+  };
+  // The present state first, so a file is named without a commit unless only an earlier version is concerned.
+  for (const rev of [tree, ...revisions]) {
+    const commit = rev === tree ? '' : '提交 ' + rev.slice(0, 7) + ' ';
+    if (commit) check(commit + '的说明', 'README.md', git(root, ['show', '-s', '--format=%B', rev]));
     const names = git(root, ['diff', '--no-renames', '--diff-filter=AMT', '--name-only', '-z', parent, rev]).split('\0').filter(Boolean);
     for (const file of names) {
       const digest = git(root, ['rev-parse', rev + ':' + file]);
       const key = digest + ' ' + file;
       if (seen.has(key)) continue;
       seen.add(key);
-      checkPublicFile(file, git(root, ['cat-file', 'blob', digest]), target.ssh);
+      check(commit + file, file, git(root, ['cat-file', 'blob', digest]));
     }
   }
+  refuse(found);
+}
+
+function writeTree(root: string, head: string, index: string) {
+  git(root, ['read-tree', head], index);
+  git(root, ['add', '-A', '--', '.'], index);
+  return git(root, ['write-tree'], index);
+}
+
+/** Everything that would refuse the push later, found before the long build and tests. Pushes nothing. */
+export function reviewPublication({ source: root, branch, ...rest }: Deployment, start: Baseline, automatic?: Baseline) {
+  const previous = published(root, branch, start, automatic);
+  const temp = mkdtempSync(join(tmpdir(), 'agora-index-'));
+  try {
+    audit(root, { source: root, branch, ...rest }, previous, writeTree(root, start.head, join(temp, 'index')));
+  } finally {
+    rmSync(temp, { force: true, recursive: true });
+  }
+}
+
+function published(root: string, branch: string, start: Baseline, automatic?: Baseline) {
+  const previous = git(root, ['ls-remote', '--refs', 'origin', 'refs/heads/' + branch]).split(/\s/)[0];
+  if (!previous || !/^[a-f0-9]{40,64}$/.test(previous)) throw new Error('找不到已登记的远端分支');
+  if (automatic && (automatic.head !== previous || automatic.branch !== start.branch))
+    throw new Error('任务开始时存在未发布的提交或分支已变化，请核对后手动完整升级');
+  git(root, ['merge-base', '--is-ancestor', previous, start.head]);
+  return previous;
 }
 
 export function publish(target: Deployment, start: Baseline, verify: () => void, version: string, automatic?: Baseline) {
@@ -73,17 +126,11 @@ export function publish(target: Deployment, start: Baseline, verify: () => void,
     verify();
   };
   check();
-  const previous = run('ls-remote', '--refs', 'origin', ref).split(/\s/)[0];
-  if (!previous || !/^[a-f0-9]{40,64}$/.test(previous)) throw new Error('找不到已登记的远端分支');
-  if (automatic && (automatic.head !== previous || automatic.branch !== start.branch))
-    throw new Error('任务开始时存在未发布的提交或分支已变化，请核对后手动完整升级');
-  run('merge-base', '--is-ancestor', previous, start.head);
+  const previous = published(root, branch, start, automatic);
   const temp = mkdtempSync(join(tmpdir(), 'agora-index-'));
   const staged = (...args: string[]) => git(root, args, join(temp, 'index'));
   try {
-    staged('read-tree', start.head);
-    staged('add', '-A', '--', '.');
-    const tree = staged('write-tree');
+    const tree = writeTree(root, start.head, join(temp, 'index'));
     audit(root, target, previous, tree);
     check();
     if (tree !== run('rev-parse', 'HEAD^{tree}')) {

@@ -308,8 +308,10 @@ for (const [id, early] of [['34', false], ['35', true]]) {
     const value = 'region-review-73';
     try {
       const ack = await answer(socket, input.inputId, value);
-      assert.equal(ack.action, early ? 'buffered_until_origin_turn_ends' : 'trigger_single_resume');
-      assert.equal(prompts.length, 1);
+      // The answer itself continues the goal. Before its turn has ended, the driver that still runs picks it up.
+      if (early) assert.equal(ack.action, 'buffered_until_origin_turn_ends');
+      else assert.equal(ack.waveId, 'wave');
+      assert.equal(prompts.length, early ? 1 : 2);
     } finally {
       finish.resolve();
     }

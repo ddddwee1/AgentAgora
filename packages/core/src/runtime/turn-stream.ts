@@ -57,6 +57,9 @@ export function cancelled(hostSessionId: string, turnId: string, clock: Clock): 
 export function turnFailure(event: AgoraEvent) {
   if (event.type !== 'turn.failed' || event.executionOutcomeUnknown) return;
   if (event.code === 'CODEX_CYBER_POLICY') return 'Codex 因内容安全策略中止本轮（cyber_policy）。未自动重试或切换模型。';
+  if (event.code === 'CODEX_CONTEXT_FULL') return 'Codex 的会话内容超出模型上限，本轮未完成。请缩小任务范围，或拆成几个任务后重新提交。';
+  if (event.code === 'CODEX_BUSY') return 'Codex 服务繁忙，本轮未完成。请稍后继续。';
+  if (event.code === 'CODEX_LOGIN') return 'Codex 登录已失效，本轮未完成。请在本机运行 codex login 后继续。';
   if (event.code === 'CODEX_TURN_FAILED') return 'Codex 执行失败，未获得最终交付。';
   if (event.code === 'CODEX_TURN_START_REJECTED') return 'Codex 拒绝启动本轮，未执行任务。';
   if (event.code === 'AGY_INVALID_ARGUMENT' || event.code === 'AGY_INCOMPLETE') return event.message;

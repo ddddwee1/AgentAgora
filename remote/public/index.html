@@ -48,6 +48,7 @@
         <div class="radar"><img src="/mark.svg" alt="" /></div>
         <div class="eyebrow">REMOTE SESSIONS</div>
         <h1 id="waitingTitle">等待本机连接</h1>
+        <p id="unsentNote" role="status" hidden></p>
         <p>在项目目录运行 <code>agora</code>，点击顶栏的 <b>Remote</b>，<br />选择「开启分享」。在线会话会自动出现在这里。</p>
       </div>
       <div id="layout" hidden>
@@ -83,6 +84,7 @@
           <div class="dock">
             <button id="latest" class="secondary" hidden>回到最新 ↓</button>
             <div id="liveWork" hidden aria-live="polite"></div>
+            <div id="unsent" role="status" hidden></div>
             <div id="pending"></div>
             <div class="composer">
               <label id="afterTask" hidden><input type="checkbox" id="upgradeAfter" /> 交付成功后升级</label>

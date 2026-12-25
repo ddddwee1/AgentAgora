@@ -11,6 +11,7 @@ import type {
 } from '@agora/protocol';
 import { ConcurrencyConfigSchema, formatAgentActorKey, formatUserActorKey, nativeAllowOptions, parseAgoraConfig } from '@agora/protocol';
 import { ApprovalHub, type UserInputPolicy } from './approvals/approval-hub.js';
+import { isQuery } from './approvals/query-command.js';
 import { type Clock, SystemClock } from './clock.js';
 import { AgoraCoreError, EntityNotFoundError, PolicyForbiddenError, StaleGenerationError } from './errors.js';
 import { DirectoryWriteLockManager } from './locks/directory-write-lock.js';
@@ -1277,13 +1278,25 @@ export class AgoraOrchestrator {
     event: Extract<AgoraEvent, { type: 'approval.requested' }>,
   ) {
     this.scheduler.touchResidentSession(hostSessionId, { hasPendingApproval: true });
+    const automatic = (binding.permissionMode ?? this.config.runtime.defaultPermissionMode) === 'yolo';
+    // A read-only session asks before anything that may change files outside the engine sandbox.
+    // Reading a file and calling a tool stay automatic. Tools check the role and the task themselves.
+    const unclear = event.command !== undefined ? !isQuery(event.command)
+      : event.kind === 'file_change' || (event.kind === 'command' && !/^(?:Run mcp_|MCP Tool )/.test(event.summary));
+    const outside = automatic && unclear && !!this.sessions.boundSessions.get(hostSessionId)?.readOnlySession;
+    const ask = !automatic || outside;
     const approval = this.approvalHub.recordNativeToolApproval({
-      attemptId, hostSessionId, nativeRef: event.ref, summary: event.summary,
+      attemptId, hostSessionId, nativeRef: event.ref,
+      // The user decides about what will run, not about the title that the engine gave it.
+      summary: (outside ? '只读会话申请在沙箱外执行 · ' : '') +
+        (ask && event.command && !event.summary.includes(event.command) ? event.command : event.summary),
       options: event.options, timeoutMs: this.approvalTimeoutMs,
     });
-    if ((binding.permissionMode ?? this.config.runtime.defaultPermissionMode) !== 'yolo') return;
+    // Nobody answered the last question of this turn in time. Do not let every further one wait as well.
+    const unattended = ask && this.store.listApprovals({ decisionState: 'expired' }).some(a => a.attemptId === attemptId);
+    if (ask && !unattended) return;
     // Prefer per-operation consent. Do not persist a grant into the engine's personal profile.
-    const decision = (nativeAllowOptions(event.options) ?? ['allow_once'] as const)[0];
+    const decision = unattended ? 'deny' as const : (nativeAllowOptions(event.options) ?? ['allow_once'] as const)[0];
     if (!decision) return;
     try {
       await this.decideApproval(formatUserActorKey('auto'), 'auto-' + approval.approvalId, {
@@ -1311,13 +1324,16 @@ export class AgoraOrchestrator {
         return bound.provider.respondApproval(hostSessionId, ref, decision);
       },
     );
-    if (res.approval.targetKind === 'native_tool') {
-      const host = this.store.getApproval(input.approvalId)?.hostSessionId;
-      if (host) this.scheduler.touchResidentSession(host, {
-        hasPendingApproval: this.store.listApprovals({ decisionState: 'pending' }).some(a => a.hostSessionId === host),
-      });
-    }
+    if (res.approval.targetKind === 'native_tool') this.approvalSettled(input.approvalId);
     return res;
+  }
+
+  /** A session that waits for a decision is not hibernated. */
+  private approvalSettled(approvalId: string) {
+    const host = this.store.getApproval(approvalId)?.hostSessionId;
+    if (host) this.scheduler.touchResidentSession(host, {
+      hasPendingApproval: this.store.listApprovals({ decisionState: 'pending' }).some(a => a.hostSessionId === host),
+    });
   }
 
   async answerUserInput(
@@ -1353,6 +1369,7 @@ export class AgoraOrchestrator {
       if (!bound) return 'stale';
       return bound.provider.respondApproval(hostSessionId, ref, decision);
     });
+    for (const approvalId of expiredApprovals) this.approvalSettled(approvalId);
     const expiredUserInputs = this.approvalHub.sweepExpiredUserInputs(now);
     if (expiredApprovals.length > 0 || expiredUserInputs.length > 0) {
       this.notifyWaveWakeups();

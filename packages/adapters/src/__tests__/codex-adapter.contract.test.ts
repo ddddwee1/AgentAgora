@@ -114,6 +114,37 @@ describe('CodexAppServerAdapter contract tests', () => {
     } finally { await adapter.closeSession('policy'); }
   });
 
+  it.each([
+    [{ status: 'failed', error: { codexErrorInfo: 'usageLimitExceeded', message: "You're out of credits." } }, 'CODEX_QUOTA'],
+    [{ status: 'failed', error: { codexErrorInfo: 'rateLimitExceeded', message: 'Slow down.' } }, 'CODEX_QUOTA'],
+    [{ status: 'failed', error: { codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } }, message: 'retry limit' } }, 'CODEX_QUOTA'],
+    [{ status: 'failed', error: { codexErrorInfo: 'modelNotFound', message: 'gone' } }, 'CODEX_MODEL_UNAVAILABLE'],
+    [{ status: 'failed', error: { codexErrorInfo: 'contextWindowExceeded', message: 'Too large for this model. The request was invalid.' } }, 'CODEX_CONTEXT_FULL'],
+    [{ status: 'failed', error: { codexErrorInfo: 'serverOverloaded', message: 'Selected model is at capacity.' } }, 'CODEX_BUSY'],
+    [{ status: 'failed', error: { codex_error_info: 'unauthorized', message: 'token expired' } }, 'CODEX_LOGIN'],
+    [{ status: 'failed', error: { codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } }, message: 'stream ended' } }, 'CODEX_TURN_FAILED'],
+    [{ status: 'failed', error: { codexErrorInfo: 'newKind', message: 'something else' } }, 'CODEX_TURN_FAILED'],
+    [{ status: 'failed', error: null }, 'CODEX_TURN_FAILED'],
+    [{ status: 'budgetLimited' }, 'CODEX_TURN_FAILED'],
+  ])('reports the reason that Codex names, and takes only a completed turn as an answer (%j)', async (turn, code) => {
+    const { spawnFn } = createFakeSpawn((conn, msg) => {
+      if (msg.method === 'initialize') conn.send({ id: msg.id, result: {} });
+      if (msg.method === 'thread/start') conn.send({ id: msg.id, result: threadReply(msg, 'thread') });
+      if (msg.method === 'turn/start') {
+        conn.send({ id: msg.id, result: { turn: { id: 'native' } } });
+        conn.send({ method: 'item/agentMessage/delta', params: { threadId: 'thread', turnId: 'native', itemId: 'm', delta: 'half an answer' } });
+        conn.send({ method: 'turn/completed', params: { threadId: 'thread', turn: { id: 'native', ...turn } } });
+      }
+    });
+    const adapter = new CodexAppServerAdapter({ spawnFn });
+    await adapter.openSession({ hostSessionId: 'h', principal: makePrincipal(), cwd: '/tmp/proj-a', permissionMode: 'yolo', systemPrompt: '', mcpServers: [] });
+    try {
+      const events: AgoraEvent[] = [];
+      for await (const event of adapter.startTurn('h', { turnId: 't', prompt: 'x' })) events.push(event);
+      expect(events.at(-1)).toMatchObject({ type: 'turn.failed', code, retriable: false });
+    } finally { await adapter.closeSession('h'); }
+  });
+
   it('refuses an unexpected change to approval policy', async () => {
     const { spawnFn } = createFakeSpawn((conn, msg) => {
       if (msg.method === 'initialize') conn.send({ id: msg.id, result: {} });

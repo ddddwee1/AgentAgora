@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { connect } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -91,6 +91,195 @@ test('strangers cannot stop the relay or take the places of its owner', { timeou
   assert.equal((await wrong.gone)[0], 4003);
 });
 
+// A path between two ends that can go dead: both sockets stay open and nothing passes.
+async function path(port) {
+  const pairs = new Set();
+  const link = { dead: false, port: 0, close() { server.close(); for (const socket of pairs) socket.destroy(); } };
+  const server = createServer((near) => {
+    const far = connect(port, '127.0.0.1');
+    for (const [from, to] of [[near, far], [far, near]]) {
+      pairs.add(from);
+      let cut = false;
+      from.on('error', () => {});
+      from.on('data', (data) => { cut ||= link.dead; if (!cut) to.write(data); });
+      from.on('close', () => { pairs.delete(from); cut ||= link.dead; if (!cut) to.destroy(); });
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  link.port = server.address().port;
+  return link;
+}
+
+test('a request runs once and is answered, although the terminal and the browser both lose their connection', { timeout: 30000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'agora-link-'));
+  const previous = process.env.AGORA_HOME;
+  process.env.AGORA_HOME = home;
+  const device = randomKey(), password = randomKey(), origin = 'https://example.test';
+  writeFileSync(join(home, 'remote.key'), device, { mode: 0o600 });
+  const relay = createRelay({ origin, config: await credentials('owner', password, device), beatMs: 100 });
+  relay.server.listen(0, '127.0.0.1');
+  await once(relay.server, 'listening');
+  const { port } = relay.server.address();
+  const laptop = await path(port);
+  const journal = new WorkspaceStateStore({ workspaceId: 'one', dbPath: ':memory:' });
+  const ran = [];
+  let finish, started = 0;
+  const host = new RemoteSession({
+    getViewState: () => ({ workspaceId: 'one', orgNodes: [{ agentId: 'chief' }], lastSeq: 1, pendingApprovals: [], tasks: [] }),
+    remoteTranscript: () => ({ lines: ['hello', 'x'.repeat(70_000)], dividers: [] }),
+  }, { request: async (_, params) => journal.remoteReceipt('user:remote', params) }, async (args) => {
+    ran.push(args.at(-1));
+    await new Promise((resolve) => { finish = resolve; });
+    return { ok: true, message: 'finished' };
+  }, 'ws://127.0.0.1:' + laptop.port + '/agent', undefined, 600, async () => { started++; });
+  t.after(() => {
+    host.disable();
+    relay.stop();
+    laptop.close();
+    journal.close();
+    if (previous) process.env.AGORA_HOME = previous;
+    else delete process.env.AGORA_HOME;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const login = await fetch('http://127.0.0.1:' + port + '/api/login', { method: 'POST', headers: { origin, 'content-type': 'application/json' },
+    body: JSON.stringify({ username: 'owner', password }) });
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  host.enable();
+  await waitFor(() => host.snapshot() === 'online');
+
+  const open = async () => {
+    const ws = new WebSocket('ws://127.0.0.1:' + port + '/ui', { origin, headers: { cookie } });
+    const frames = [];
+    ws.on('message', (data) => frames.push(JSON.parse(data)));
+    const seen = (type, test = () => true) => frames.filter((frame) => frame.type === type && test(frame.body ?? frame));
+    const [first] = await waitFor(() => { const lists = seen('sessions'); return lists.length && lists; });
+    const id = first.list[0].id;
+    const say = (type, body) => ws.send(JSON.stringify({ type, host: id, body }));
+    say('watch', { updates: true });
+    return { ws, id, say, seen, frames, result: (request) => seen('result', (body) => body.id === request).map((frame) => frame.body) };
+  };
+  const phone = await open();
+  await waitFor(() => phone.seen('state').length);
+  phone.ws.send('{"type":"beat"}');
+  await waitFor(() => phone.seen('beat').length > 2);
+  // On a slow link nothing else arrives for a while, and the browser has to know why.
+  const large = phone.frames.findIndex((frame) => frame.type === 'state');
+  assert.ok(phone.frames[large - 1].type === 'beat' && phone.frames[large - 1].bytes > 70_000);
+
+  // The laptop changes its network. The relay still holds the old connection, and the request goes there.
+  laptop.dead = true;
+  const lost = { id: 'request-1', ack: true, agent: 'chief', args: ['auto', 'first'], verbatim: true };
+  phone.say('action', lost);
+  await waitFor(() => host.snapshot() === 'retrying');
+  laptop.dead = false;
+  const before = Date.now(), states = phone.seen('state').length;
+  await waitFor(() => host.snapshot() === 'online');
+  assert.ok(Date.now() - before < 3000, 'the relay must not keep the place for a dead connection');
+  await waitFor(() => phone.seen('state').length > states);
+  assert.equal(phone.seen('sessions').at(-1).list[0].id, phone.id);
+  assert.deepEqual(ran, []);
+  assert.deepEqual(phone.result('request-1'), []);
+
+  phone.say('action', lost);
+  await waitFor(() => phone.result('request-1').some((body) => body.accepted));
+  await waitFor(() => ran.length === 1);
+  // Now the phone changes its network while the work goes on, and asks again.
+  phone.ws.terminate();
+  const back = await open();
+  back.say('action', lost);
+  await waitFor(() => back.result('request-1').some((body) => body.accepted));
+  finish();
+  await waitFor(() => back.result('request-1').some((body) => body.message === 'finished'));
+  // Even much later the same request only repeats its answer.
+  back.say('action', lost);
+  await waitFor(() => back.result('request-1').filter((body) => body.message === 'finished').length === 2);
+  assert.deepEqual(ran, ['first']);
+
+  // A refusal keeps its mark, so that a page that asks again still gives the words back.
+  for (let i = 1; i <= 2; i++) {
+    back.say('action', { id: 'request-2', ack: true, agent: 'chief', line: 'auto check --readonly' });
+    await waitFor(() => back.result('request-2').filter((body) => body.refused === true && body.ok === false).length === i);
+  }
+  // A page from an earlier version asks for no confirmation and gets none.
+  back.say('action', { id: 'request-3', agent: 'chief', args: ['auto', 'third'], verbatim: true });
+  await waitFor(() => ran.length === 2);
+  finish();
+  await waitFor(() => back.result('request-3').length);
+  assert.deepEqual(back.result('request-3'), [{ id: 'request-3', ok: true, message: 'finished' }]);
+
+  // The laptop moves while the phone stays. The answer takes the new connection.
+  const move = async (meanwhile) => {
+    const views = back.seen('state').length;
+    laptop.dead = true;
+    meanwhile?.();
+    await waitFor(() => host.snapshot() === 'retrying');
+    laptop.dead = false;
+    await waitFor(() => back.seen('state').length > views);
+  };
+  const done = (id) => () => back.result(id).some((body) => body.message === 'finished');
+  const fourth = { id: 'request-4', ack: true, agent: 'chief', args: ['auto', 'fourth'], verbatim: true };
+  back.say('action', fourth);
+  await waitFor(() => ran.length === 3);
+  await move();
+  finish();
+  await waitFor(done('request-4'));
+  // It went into the old connection. The page asks for it again.
+  const fifth = { ...fourth, id: 'request-5' };
+  back.say('action', fifth);
+  await waitFor(() => ran.length === 4);
+  await move(finish);
+  await delay(100);
+  assert.equal(done('request-5')(), false);
+  back.say('action', fifth);
+  await waitFor(done('request-5'));
+  assert.equal(ran.length, 4);
+
+  // Looking something up does not bring back a service that the user has stopped.
+  const startsBefore = started;
+  back.say('history', { id: 'lookup', before: 1 });
+  await waitFor(() => back.result('lookup').length);
+  assert.equal(started, startsBefore);
+});
+
+test('a silent browser gets one interval more than a silent terminal', { timeout: 10000 }, async (t) => {
+  const password = randomKey(), origin = 'https://example.test';
+  const relay = createRelay({ origin, config: await credentials('owner', password, randomKey()), pingMs: 150 });
+  relay.server.listen(0, '127.0.0.1');
+  await once(relay.server, 'listening');
+  t.after(() => relay.stop());
+  const { port } = relay.server.address();
+  const login = await fetch('http://127.0.0.1:' + port + '/api/login', { method: 'POST', headers: { origin, 'content-type': 'application/json' },
+    body: JSON.stringify({ username: 'owner', password }) });
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  const browser = new WebSocket('ws://127.0.0.1:' + port + '/ui', { origin, headers: { cookie }, autoPong: false });
+  const terminal = new WebSocket('ws://127.0.0.1:' + port + '/agent', { autoPong: false });
+  await Promise.all([once(browser, 'open'), once(terminal, 'open')]);
+  await once(terminal, 'close');
+  assert.equal(browser.readyState, WebSocket.OPEN);
+  await once(browser, 'close');
+});
+
+test('a browser stays connected while it can be heard, although an answer to a ping is late', { timeout: 10000 }, async (t) => {
+  const password = randomKey(), origin = 'https://example.test';
+  const relay = createRelay({ origin, config: await credentials('owner', password, randomKey()), pingMs: 100 });
+  relay.server.listen(0, '127.0.0.1');
+  await once(relay.server, 'listening');
+  t.after(() => relay.stop());
+  const { port } = relay.server.address();
+  const login = await fetch('http://127.0.0.1:' + port + '/api/login', { method: 'POST', headers: { origin, 'content-type': 'application/json' },
+    body: JSON.stringify({ username: 'owner', password }) });
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  const open = () => new WebSocket('ws://127.0.0.1:' + port + '/ui', { origin, headers: { cookie }, autoPong: false });
+  const slow = open(), silent = open();
+  await Promise.all([once(slow, 'open'), once(silent, 'open')]);
+  const beats = setInterval(() => slow.send('{"type":"beat"}'), 60);
+  t.after(() => clearInterval(beats));
+  await once(silent, 'close');
+  await delay(400);
+  assert.equal(slow.readyState, WebSocket.OPEN);
+});
+
 test('authenticated viewers follow only shared sessions, including after a relay restart', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'agora-pair-'));
   const previous = process.env.AGORA_HOME;
@@ -127,7 +316,7 @@ test('authenticated viewers follow only shared sessions, including after a relay
       headers: { origin, 'content-type': 'application/json', cookie },
       body: JSON.stringify(data),
     });
-  for (const file of ['/app.js', '/sync.js', '/work.js', '/composer.js', '/markdown.js', '/marked.js']) {
+  for (const file of ['/app.js', '/sync.js', '/work.js', '/composer.js', '/outbox.js', '/markdown.js', '/marked.js']) {
     const asset = await fetch('http://' + base + file);
     assert.equal(asset.status, 200);
     assert.match(asset.headers.get('content-type'), /javascript/);

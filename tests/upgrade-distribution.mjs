@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RemoteSession } from '../packages/cli/dist/tui/remote.js';
 import { deployment, preferences, setAutomatic } from '../packages/cli/dist/upgrade/targets.js';
-import { baseline, publish } from '../packages/cli/dist/upgrade/publish.js';
+import { baseline, checkPublicFile, publish, reviewPublication } from '../packages/cli/dist/upgrade/publish.js';
 import { bundleRemote, verifyRelay } from '../packages/cli/dist/upgrade/relay.js';
 import { snapshot } from '../packages/cli/dist/upgrade/prepare.js';
 
@@ -69,6 +69,72 @@ test('a verified delivery is published once, preserving the index and rejecting 
   git('commit', '-qm', 'revert');
   assert.throws(() => publish(target, baseline(source), () => {}, '1.0.2'), /私密/);
   assert.equal(git('rev-parse', 'origin/main'), next);
+});
+
+test('refuses private content in common forms before anything is built, and names the line but not the value', t => {
+  const { home, git, target, source, write } = fixture(t);
+  // Joined here, so that the check also accepts this file.
+  const r = (n, set = 'aB3dE6gH9jK2mN5pQ8') => Array.from({ length: n }, (_, i) => set[(i * 7 + 3) % set.length]).join('');
+  const hex = n => r(n, '0123456789abcdef'), pass = 'pass' + 'word', tok = 'to' + 'ken', key = 'ke' + 'y';
+  const samples = [
+    ['scripts/a.mjs', `const ${pass} = "${r(16)}";`], ['scripts/a.json', `{"${pass}": "${r(16)}"}`], ['scripts/a.json', `{ "bot_${tok}": "${r(20)}" }`],
+    ['scripts/a.yaml', `  db_${pass}: ${r(16)}`], ['scripts/run.sh', `export API_${tok.toUpperCase()}=${r(32)}`], ['remote/Dockerfile', `ENV SERVICE_API_${key.toUpperCase()}=${r(24)}`],
+    ['scripts/a.mjs', `const api${key[0].toUpperCase() + key.slice(1)} = \`${r(32)}\`;`], ['scripts/a.sh', 'AK' + 'IA' + r(16, 'ABCDEFG234567')], ['scripts/a.mjs', 'AI' + 'za' + r(35)],
+    ['scripts/a.mjs', 'xo' + 'xb-' + r(12, '0123456789') + '-' + r(24)], ['scripts/a.sh', 'np' + 'm_' + r(36)], ['scripts/a.sh', 'gl' + 'pat-' + r(20)], ['scripts/a.sh', 'gh' + 'p_' + r(36)],
+    ['scripts/a.sh', 'ey' + 'J' + r(20) + '.ey' + 'J' + r(30) + '.' + r(43)], ['scripts/a.sh', `curl -H "Authorization: Bea` + `rer ${r(40)}"`],
+    ['scripts/a.sh', 'postgres:' + '//app:' + r(12) + '@db.example/x'], ['docs/a.md', 'pairing ' + r(43)], ['remote/other.json', `{"verifier":` + `"${hex(128)}"}`],
+    ['docs/a.md', '/Us' + 'ers/alice/x'], ['docs/a.md', '/ho' + 'me/alice/x'], ['docs/a.md', '-----BEGIN ' + 'PRIVATE KEY-----'],
+    ['scripts/a.yaml', `${pass}: Tr0ub4dor` + '&3horse'], ['scripts/a.yaml', `${pass}: P@ss` + 'w0rd!2024'], ['scripts/a.sh', `API_${tok.toUpperCase()}=${r(32)} node x.js`],
+    ['scripts/a.sh', `mysql --${pass}=${r(16)} -e 1`], ['scripts/a.mjs', `{ pass: 'P@ss` + `w0rd!2024' }`], ['scripts/a.sh', `curl -u admin:${r(16)} https://db.example`], ['remote/compose.yaml', `      - DB_${pass.toUpperCase()}=${r(16)}`],
+    ['docs/a.md', '-----BEGIN PGP ' + 'PRIVATE KEY BLOCK-----'], ['scripts/a.mjs', `const pwd = '${r(16)}';`], ['scripts/a.mjs', `auth: { pass: '${r(16)}' }`],
+    ['docs/a.md', r(43, 'aB3+E6gH9jK2/N5pQ8') + '='], ['scripts/a.yaml', 'client-ke' + 'y-data: LS0t' + r(60)],
+    ['scripts/a.sh', 'pairing=' + r(43)], ['docs/a.md', 'wss://relay.example/agent?ke' + 'y=' + r(43)],
+  ];
+  for (const [path, line] of samples) {
+    const text = 'first line\n\n' + line + '\n';
+    assert.throws(() => checkPublicFile(path, text, 'demo'), error => {
+      assert.match(error.message, new RegExp('私密.*' + path.replace(/[.]/g, '\\.') + ' 第 3 行（'), line);
+      assert.ok(!error.message.includes(r(12)), 'shows no value');
+      return true;
+    });
+  }
+  for (const text of [`fetch(url, { credentials: 'same-origin' });`, `${tok}_endpoint: 'https://login.example/oauth2/${tok}',`, `const ${tok} = \`user:\${id}:\${session}\`;`,
+    '<Link to="/ho' + 'me/dashboard/">', 'WORKDIR /ho' + 'me/app/', 'convertISO8601DateStringToLocalizedDateTime()', '### Basic\n\npackages/cli/src/tui/launcher.ts', 'Bea' + 'rer authentication-header'])
+    checkPublicFile('scripts/a.mjs', text + '\n', 'demo');
+  for (const text of ['SORT_KEY=created_at_2026 node x.js', 'PRIMARY_KEY=user_id_12345', `curl -u user:${pass}123 http://127.0.0.1:8080/x`,
+    `agora auto --${tok}=abc1234567 x`, `{ pass: 'render-pass-2' }`])
+    checkPublicFile('scripts/a.sh', text + '\n', 'demo');
+  for (const text of [`${tok}: string`, `const ${tok} = authority.issue(member);`, `${pass}: <your ${pass}>`, `API_${tok.toUpperCase()}=$OTHER`, 'usedTo' + 'kens: "estimated_from_last"', 'Bea' + 'rer ${value}'])
+    checkPublicFile('scripts/a.yaml', text + '\n', 'demo');
+
+  const before = git('rev-parse', 'origin/main');
+  write('scripts/a.sh', samples[4][1]);
+  mkdirSync(join(source, 'docs'));
+  write('docs/a.md', 'server.example.com');
+  assert.throws(() => reviewPublication({ ...target, ssh: 'me@server.example.com' }, baseline(source)), /docs\/a\.md 第 1 行（部署服务器地址）；scripts\/a\.sh 第 1 行（密码或令牌）/);
+  assert.equal(git('rev-parse', 'origin/main'), before);
+  assert.equal(git('diff', '--cached', '--name-only'), '');
+
+  // Corrected in a later commit. The earlier one would still be published.
+  git('add', '.');
+  git('commit', '-qm', 'first');
+  const commit = git('rev-parse', '--short=7', 'HEAD');
+  write('scripts/a.sh', 'true');
+  write('docs/a.md', 'fine');
+  git('commit', '-qam', 'second');
+  assert.throws(() => reviewPublication(target, baseline(source)), new RegExp('核对 提交 ' + commit + ' scripts/a\\.sh 第 1 行（密码或令牌）。推送会公开每个提交'));
+  // The pairing key of this computer, whatever it looks like.
+  const own = 'plain-words-that-look-like-nothing-special-at';
+  writeFileSync(join(home, 'remote.key'), own + '\n');
+  assert.throws(() => checkPublicFile('docs/a.md', 'one\nkey ' + own, 'demo'), /docs\/a\.md 第 2 行（Remote 配对密钥）/);
+});
+
+test('accepts every source file of this repository', () => {
+  const files = ['packages', 'tests', 'docs', 'scripts', 'remote'].flatMap(top => readdirSync(join(root, top), { recursive: true, withFileTypes: true })
+    .filter(f => f.isFile()).map(f => relative(root, join(f.parentPath, f.name))))
+    .filter(f => !/(?:^|\/)(?:node_modules|dist|\.[^/]+|_audit)\/|tsbuildinfo$|\.DS_Store$/.test(f));
+  assert.ok(files.length > 200);
+  for (const file of files) checkPublicFile(file, readFileSync(join(root, file), 'utf8'), 'demo');
 });
 
 test('automatic release follows the bound workspace and only a successful new write delivery', async t => {

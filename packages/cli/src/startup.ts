@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readFileSync, realpathSync } from 'node:fs';
-import { homePath, readProgress, switching } from './upgrade/state.js';
+import { cutOffUpgrade, homePath, readProgress, switching } from './upgrade/state.js';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -47,7 +47,11 @@ export async function startLocalDaemon(socketPath: string, stage?: { id: string;
   } catch (error) {
     if (!['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
   } finally { probe.close(); }
-  if (!stage && switching(readProgress())) throw new Error('正在切换版本，请稍后重试');
+  if (!stage) {
+    const cutOff = cutOffUpgrade();
+    if (cutOff) throw new Error(cutOff);
+    if (switching(readProgress())) throw new Error('正在切换版本，请稍后重试');
+  }
   const home = agoraHome();
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const log = join(home, 'daemon.log');
@@ -63,7 +67,10 @@ export async function startLocalDaemon(socketPath: string, stage?: { id: string;
     for (let i = 0; i < (stage ? 300 : 100); i++) {
       await wait(50);
       const test = new AgoraDaemonClient(socketPath);
-      try { await test.connect(); return; } catch { if (failure || child.exitCode !== null || child.signalCode) break; } finally { test.close(); }
+      try { await test.connect(); return; } catch {
+        // Another start at the same moment took the workspaces. Then that one's service is on its way.
+        if (failure || ((child.exitCode !== null || child.signalCode) && (stage || !daemonOwner()))) break;
+      } finally { test.close(); }
     }
     if (stage && child.exitCode === null && !failure) {
       child.kill('SIGTERM');

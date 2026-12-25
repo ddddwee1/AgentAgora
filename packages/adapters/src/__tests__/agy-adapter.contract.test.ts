@@ -564,13 +564,21 @@ it.each([
   ['\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5h34m36s.\n', 'end_turn', 'AGY_RESOURCE_EXHAUSTED'],
   ['⚠️ Individual quota reached.', 'end_turn', 'AGY_RESOURCE_EXHAUSTED'],
   ['说明\n⚠ Individual quota reached.\n这是示例。', 'end_turn', ''],
+  // The limit can be reached in the middle of a reply. AGY then adds the notice to the text so far.
+  ['先看一下构建。\n\n⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5h34m36s.', 'end_turn', 'AGY_RESOURCE_EXHAUSTED', '先看一下构建。'],
+  ['⚠️ Third-party quota reached. Resets in 3d.', 'end_turn', 'AGY_RESOURCE_EXHAUSTED'],
+  // A reply that explains why something stopped can end with such a line as well.
+  ['构建失败，原因如下。\n⚠️ Disk quota reached on the build host.', 'end_turn', ''],
+  ['任务停下的原因：\n⚠️ Weekly quota reached for core/gemini, 请换型号。', 'end_turn', ''],
+  ['日志最后一行是\n⚠ RESOURCE_EXHAUSTED (code 429): too many requests.', 'end_turn', ''],
+  ['partial output', 'timeout', 'AGY_INCOMPLETE', 'partial output'],
   ['\n⚠️ RESOURCE_EXHAUSTED (code 429): private engine detail.\n', 'end_turn', 'AGY_RESOURCE_EXHAUSTED'],
-  ['partial output', 'max_tokens', 'AGY_INCOMPLETE'],
-  ['partial output', 'error', 'AGY_INCOMPLETE'],
+  ['partial output', 'max_tokens', 'AGY_INCOMPLETE', 'partial output'],
+  ['partial output', 'error', 'AGY_INCOMPLETE', 'partial output'],
   ['说明\n' + agyWarning + '\n以上为示例。', 'end_turn', ''],
   ['⚠ 注意事项', 'end_turn', ''],
   ['INVALID_ARGUMENT (code 400): an example', 'end_turn', ''],
-])('classifies AGY terminal envelopes without treating quoted warnings as failures (%s, %s)', async (text, stopReason, code) => {
+])('classifies AGY terminal envelopes without treating quoted warnings as failures (%s, %s)', async (text, stopReason, code, written = '') => {
   const {spawnFn} = createFakeSpawn((conn, msg) => {
     const send = (result: object) => conn.send({jsonrpc:'2.0', id:msg.id, result});
     if (msg.method === 'initialize') send(VALID_AGY_INIT);
@@ -591,7 +599,8 @@ it.each([
   try {
     for await (const event of adapter.startTurn('h', {turnId:'t',prompt:'test'})) events.push(event);
   } finally { await adapter.closeSession('h'); }
-  expect(events.filter(e=>e.type==='message.final')).toHaveLength(code ? 0 : 1);
+  // What the member had written stays visible even when the turn failed.
+  expect(events.flatMap(e=>e.type==='message.final' ? [e.text] : [])).toEqual(code ? [written].filter(Boolean) : [text]);
   const last = events.at(-1);
   expect(last).toMatchObject(code ? {type:'turn.failed', code, retriable:false} : {type:'turn.completed', finalText:text});
   expect(last).toMatchObject({usage:{turnUsage:{inputTokens:125,outputTokens:5}}});

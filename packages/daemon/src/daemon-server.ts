@@ -427,10 +427,12 @@ export class AgoraDaemonServer {
         setImmediate(this.options.onStop);
         return;
       }
-      if (this.staged && req.method !== 'workspace.snapshot') throw new Error('新版本正在自检，请稍后重试');
+      // Nothing has happened yet, so the client can offer the same request again.
+      const busy = (message: string) => { throw Object.assign(new Error(message), { code: 'NOT_ACCEPTED', statusCode: 503 }); };
+      if (this.staged && req.method !== 'workspace.snapshot') busy('新版本正在自检，请稍后重试');
       if (this.drainId && !['workspace.snapshot','workspace.attach','workspace.status','workspace.events_page',
         'wave.summary','wave.cancel','task.cancel','approval.decide','user_input.answer','mcp.tools_call','mcp.tools_list'].includes(req.method)) {
-        throw new Error('正在升级，暂停接收新任务。仍可处理当前轮次的审批。');
+        busy('正在升级，暂停接收新任务。仍可处理当前轮次的审批。');
       }
       counted = true;
       this.requests++;

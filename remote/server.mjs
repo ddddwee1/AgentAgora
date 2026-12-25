@@ -9,6 +9,7 @@ const ASSETS = [
   ['/work.js', 'work.js', 'text/javascript'],
   ['/sync.js', 'sync.js', 'text/javascript'],
   ['/composer.js', 'composer.js', 'text/javascript'],
+  ['/outbox.js', 'outbox.js', 'text/javascript'],
   ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'],
   ['/markdown.js', 'markdown.js', 'text/javascript'], ['/marked.js', import.meta.resolve('marked'), 'text/javascript'],
   ['/style.css', 'style.css', 'text/css'], ['/mark.svg', 'mark.svg', 'image/svg+xml'],
@@ -21,10 +22,13 @@ const VIEWER_EVENTS = new Set(['watch', 'action', 'history']);
 function send(socket, object) {
   if (socket.readyState !== WebSocket.OPEN) return;
   if (socket.bufferedAmount > 2 ** 20) return socket.close(1013, 'Slow connection');
-  socket.send(JSON.stringify(object));
+  const frame = JSON.stringify(object);
+  // Nothing else gets through while a large frame is on its way. The browser must not take that silence for a dead link.
+  if (frame.length > 64_000) socket.send('{"type":"beat","bytes":' + frame.length + '}');
+  socket.send(frame);
 }
 
-export function createRelay({ origin, config, sessionFile, releaseId, pairingMs = 6000 }) {
+export function createRelay({ origin, config, sessionFile, releaseId, pairingMs = 6000, beatMs = 6000, pingMs = 15000 }) {
   const site = new URL(origin);
   if (site.origin !== origin || (site.protocol !== 'https:' && !/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(origin))) {
     throw new Error('AGORA_ORIGIN must be an HTTPS origin (or a loopback test server)');
@@ -62,9 +66,7 @@ export function createRelay({ origin, config, sessionFile, releaseId, pairingMs 
   };
   function wireSocket(ws, { maxRate, maxBytes, onMessage, onClose }) {
     let count = 0, start = Date.now();
-    ws.alive = true;
     ws.on('error', () => ws.terminate());
-    ws.on('pong', () => (ws.alive = true));
     ws.on('close', onClose);
     ws.on('message', (data, binary) => {
       if (ws.readyState !== WebSocket.OPEN) return;
@@ -82,6 +84,7 @@ export function createRelay({ origin, config, sessionFile, releaseId, pairingMs 
         return ws.close(1007);
       }
       if (typeof msg?.type !== 'string') return ws.close(1008);
+      if (msg.type === 'beat') return send(ws, { type: 'beat' });
       onMessage(msg);
     });
   }
@@ -132,7 +135,6 @@ export function createRelay({ origin, config, sessionFile, releaseId, pairingMs 
         const prior = hosts.get(msg.share);
         if (msg.share !== undefined) {
           if (typeof msg.share !== 'string' || !/^[0-9a-f-]{36}$/.test(msg.share) || (prior && prior.workspace !== msg.workspace)) return ws.close(4003);
-          if (prior && !prior.restarting) return ws.close(1013, 'Previous connection still active');
         }
         if (!prior && full()) return ws.close(1013, 'No free place');
         clearTimeout(timer);
@@ -140,7 +142,10 @@ export function createRelay({ origin, config, sessionFile, releaseId, pairingMs 
         pairing.delete(ws);
         id = msg.share ?? id;
         hosts.set(id, { ws, workspace: msg.workspace, since: hosts.get(id)?.since ?? Date.now() });
+        // The terminal changed its network. Its old connection may look alive here for a long time.
+        prior?.ws.close(4009, 'Replaced');
         send(ws, { type: 'ready' });
+        send(ws, { type: 'beat' });
         for (const v of viewers.values()) {
           if (v.host === id && users.valid(v.session)) send(ws, { type: 'watch', viewer: v.id, body: { agent: v.agent, updates: v.updates } });
         }
@@ -169,7 +174,7 @@ export function createRelay({ origin, config, sessionFile, releaseId, pairingMs 
         const host = hosts.get(view.host);
         if (!host || msg.host !== view.host || !VIEWER_EVENTS.has(msg.type)) return;
         if (host.restarting) {
-          if (msg.type === 'action') send(ws, { type: 'result', host: view.host, body: { id: msg.body?.id, ok: false, message: '正在重启，操作未发送' } });
+          if (msg.type === 'action') send(ws, { type: 'result', host: view.host, body: { id: msg.body?.id, ok: false, undelivered: true, message: '正在重启，操作未发送' } });
           return;
         }
         send(host.ws, { type: msg.type, viewer: id, body: msg.body });
@@ -226,23 +231,35 @@ export function createRelay({ origin, config, sessionFile, releaseId, pairingMs 
       socket.once('finish', () => socket.destroy());
       return socket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n');
     }
-    sockets.handleUpgrade(req, socket, head, (ws) => (device ? attachDevice(ws) : attachViewer(ws, session)));
+    sockets.handleUpgrade(req, socket, head, (ws) => {
+      // A browser receives whole workspaces, a terminal only short requests.
+      Object.assign(ws, { raw: socket, patience: device ? 0 : 1 });
+      if (device) attachDevice(ws);
+      else attachViewer(ws, session);
+    });
   });
   const ping = setInterval(() => {
     revoke();
     for (const ws of sockets.clients) {
-      if (!ws.alive) ws.terminate();
-      else {
-        ws.alive = false;
-        if (ws.readyState === WebSocket.OPEN) ws.ping();
-      }
+      // The answer to a ping waits behind a large frame on a slow link. Whatever arrives shows that the link works.
+      const read = ws.raw.bytesRead;
+      ws.silent = read === ws.read ? ws.silent + 1 : 0;
+      ws.read = read;
+      if (ws.silent > ws.patience) ws.terminate();
+      else if (ws.readyState === WebSocket.OPEN) ws.ping();
     }
-  }, 15000).unref();
-  server.on('close', () => clearInterval(ping));
+  }, pingMs).unref();
+  // A dead path closes nothing at either end. Both ends notice it because these stop arriving.
+  const beat = setInterval(() => {
+    // Behind a backlog it would come late and say nothing.
+    for (const ws of sockets.clients) if (ws.bufferedAmount < 64_000) send(ws, { type: 'beat' });
+  }, beatMs).unref();
+  server.on('close', () => { clearInterval(ping); clearInterval(beat); });
   return {
     server,
     stop() {
       clearInterval(ping);
+      clearInterval(beat);
       for (const host of hosts.values()) clearTimeout(host.timer);
       for (const ws of sockets.clients) ws.terminate();
       server.closeAllConnections();

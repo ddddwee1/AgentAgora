@@ -1,6 +1,7 @@
 import { goalWork, modelLoad, rosterGroups, sections, sectionOf, taskGroups, taskTone } from './work.js';
 import { stateReceiver } from './sync.js';
-import { bindEditor, chatDestination } from './composer.js';
+import { bindEditor, chatDestination, tidy } from './composer.js';
+import { createOutbox } from './outbox.js';
 import { lexer } from './marked.js';
 import { createMarkdown, completionNote } from './markdown.js';
 
@@ -213,13 +214,22 @@ const dirty = (slot, value) => {
   cache.set(slot, key);
   return true;
 };
-const RESET_IDS = ['content', 'roster', 'summary', 'liveWork', 'identity', 'mobileMember', 'context', 'request', 'pending', 'modalBody'];
+const RESET_IDS = ['content', 'roster', 'summary', 'liveWork', 'identity', 'mobileMember', 'context', 'request', 'pending', 'unsent', 'modalBody'];
+// Sent and not yet answered, by request ID. Each entry names its session. A lost connection or a restart of the computer
+// keeps them: once the session is back, the page asks again and gets the result, and nothing runs twice.
 const awaiting = new Map();
+const mine = () => [...awaiting.values()].filter((entry) => entry.host === host);
+const outbox = createOutbox({
+  getItem: (key) => sessionStorage.getItem(key),
+  setItem: (key, value) => sessionStorage.setItem(key, value),
+  removeItem: (key) => sessionStorage.removeItem(key),
+});
+let workspaces = new Map();
 let receiveState = stateReceiver();
 let socket, reconnect, host, state, agent, receiver, older, dismissedUpgrade;
 let active = false, tab = 'chat', preview = false, handoff = false;
 
-// A refresh may restore the editor and its recipient, never an action or a pending request.
+// A refresh restores the editor and its recipient. What was sent and not confirmed is in the outbox.
 let release, resume, reloaded;
 const viewKey = 'agora.view';
 try {
@@ -261,7 +271,6 @@ function reset() {
   tab = 'chat';
   taskScope = ''; taskFilter = 'all';
   cache.clear();
-  awaiting.clear();
   $('upgrade').hidden = $('upgradeProgress').hidden = $('notice').hidden = $('layout').hidden = true;
   $('waiting').hidden = false;
   $('upgradeAfter').checked = false;
@@ -271,10 +280,18 @@ function reset() {
   closeModal();
   closePanels();
   for (const id of RESET_IDS) $(id).replaceChildren();
+  $('unsent').hidden = true;
+  noteUnsent(resume?.host);
   layoutControls();
+}
+function noteUnsent(id, others) {
+  const count = outbox.due(id).length;
+  $('unsentNote').hidden = !count;
+  $('unsentNote').textContent = count + ' 项内容尚未送达，' + (others ? '原会话恢复后自动发送。也可在上方选择其他会话，再决定是否重发。' : '连上后自动发送');
 }
 function signIn() {
   resume = undefined;
+  awaiting.clear();
   active = false;
   clearTimeout(reconnect);
   socket?.close();
@@ -294,7 +311,8 @@ function onSessions(list, next) {
   if (host && !list.some(s => s.id === host)) { remember(); reset(); }
   const fmt = (t) => new Date(t).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
   $('sessions').replaceChildren(...list.map((s) => new Option(`${s.workspace}  ·  ${fmt(s.since)}`, s.id)));
-  net('已连接', false);
+  workspaces = new Map(list.map((s) => [s.id, s.workspace]));
+  if (!state?.offline) net('已连接', false);
   $('waitingTitle').textContent = '等待本机连接';
   if (!list.length) {
     $('sessions').append(new Option('暂无在线会话', ''));
@@ -303,16 +321,17 @@ function onSessions(list, next) {
   if (resume && !list.some(s => s.id === resume.host)) {
     $('waitingTitle').textContent = '等待原会话重连';
     $('sessions').prepend(new Option('等待原会话重连', '', true, true));
-    return;
+    return noteUnsent(resume.host, true);
   }
-  if (!host) selectSession(resume?.host || list[0].id);
+  if (!host) selectSession(resume?.host ?? (list.find((s) => s.id === lastSession()) ?? list[0]).id);
   else $('sessions').value = host;
   if (list.find((s) => s.id === host)?.restarting) {
     handoff = true;
     closeModal();
-    awaiting.clear();
     renderUpgrade();
   }
+  // The list changes whenever a computer connects. What went into its old connection, or came out of it, may be lost.
+  flush();
 }
 
 const WS_HANDLERS = {
@@ -327,13 +346,20 @@ const WS_HANDLERS = {
     if (!b?.orgNodes?.length) return;
     if (agent && b.agent !== agent && b.orgNodes.some((n) => n.agentId === agent)) return;
     state = b;
+    // The first state after a restart or a change of session, or the first one over a new connection of the computer.
+    // A result may have gone into the old one. Only now is it known whether the computer confirms requests.
+    const back = handoff || !synced || b.revision === 1;
     handoff = false;
+    synced = true;
+    attempts = 0;
+    net(b.offline ? '后台已断开' : '已连接', !!b.offline);
     agent = b.agent;
     renderUpgrade();
     $('layout').hidden = false;
     $('waiting').hidden = true;
     layoutControls();
     render();
+    if (back) flush(true);
   },
   result(b) {
     if (libraryRequest && b.id === libraryRequest.id) return libraryRequest.done(b);
@@ -350,12 +376,24 @@ const WS_HANDLERS = {
     if (catalogRequest && b.id === catalogRequest.id) return catalogRequest.done(b.catalog);
     if (b.catalog) return;
     const req = awaiting.get(b.id);
-    if (req?.args[0] === 'setup' && b.ok) preview = req.args.includes('--dry-run');
+    if (b.accepted) {
+      outbox.remove(b.id);
+      return refreshComposer();
+    }
     awaiting.delete(b.id);
-    if (b.refused && req?.draft && !$('draft').value) {
-      $('mode').value = req.draft.mode;
-      $('draft').value = req.draft.text;
-      resizeDraft();
+    sentOver.delete(b.id);
+    if (b.undelivered) {
+      // An older computer confirms nothing, so its requests are kept only now that nobody has received this one.
+      if (req && !outbox.has(b.id)) outbox.add(req);
+      refreshComposer();
+      return notify('正在重启，完成后自动发送');
+    }
+    outbox.remove(b.id);
+    if (req?.args[0] === 'setup' && b.ok) preview = req.args.includes('--dry-run');
+    if (b.refused && req?.draft) {
+      // Nothing ran. The words go back to the editor, or stay beside it while it is in use.
+      if ($('draft').value) outbox.add({ ...req, refused: b.message });
+      else edit(req);
     }
     refreshComposer();
     notify(b.message, !b.ok);
@@ -375,33 +413,86 @@ const WS_HANDLERS = {
   },
 };
 
+// ── Connection ───────────────────────────────────────────────────────────────
+// A phone that changes its network keeps a socket that looks open. Only silence shows that the path is gone.
+// How long an answer may take follows from what the link has shown so far: the time for the first full state and for the
+// latest answers. Every loss by silence doubles it. Behind a large frame, which the relay announces, it can take longer.
+const QUIET = 14000, PATIENCE = 3000, LONGEST = 60000, SLOWEST = 20; // bytes per millisecond
+let heard = 0, patience = PATIENCE, attempts = 0, asked = 0, arrival = 0, question, synced;
+const pace = (took) => { patience = Math.min(LONGEST, Math.max(PATIENCE, took * 2, patience / 2)); };
+function check(now) {
+  const ws = socket;
+  if (!active) return;
+  if (!ws) return now === true && connect();
+  // An attempt that began on the old network does not come through.
+  if (now === true && ws.readyState === WebSocket.CONNECTING && Date.now() - heard > 1500) return lost(ws);
+  if (ws.readyState !== WebSocket.OPEN || question || (now !== true && Date.now() - heard < QUIET)) return;
+  asked = Date.now();
+  ws.send('{"type":"beat"}');
+  question = setTimeout(() => {
+    question = undefined;
+    if (ws !== socket) return;
+    patience = Math.min(patience * 2, LONGEST);
+    lost(ws);
+  }, Math.max(patience, state ? 0 : 12000, arrival - asked));
+}
+setInterval(check, 4000);
+window.addEventListener('online', () => check(true));
+window.addEventListener('offline', () => socket && lost(socket));
+document.addEventListener('visibilitychange', () => { if (!document.hidden) check(true); });
+
+async function lost(ws, code) {
+  if (socket !== ws || !active) return;
+  const refused = !ws.opened;
+  socket = ws.onclose = undefined;
+  clearTimeout(question);
+  question = undefined;
+  ws.close();
+  remember();
+  reset();
+  $('sessions').replaceChildren();
+  net('重新连接中', true);
+  $('waitingTitle').textContent = '正在重新连接';
+  if (code === 4001) return signIn();
+  // Only a login that has ended keeps a connection from opening while the relay answers.
+  if (refused) try {
+    if ((await fetch('/api/session', { signal: AbortSignal.timeout?.(5000) })).status === 401) return signIn();
+  } catch {}
+  if (active && !socket) reconnect = setTimeout(connect, attempts++ ? 3000 : 200);
+}
 function connect() {
   active = true;
+  clearTimeout(reconnect);
   $('entry').hidden = true;
   $('workspace').hidden = false;
   cancelAnimationFrame(animation);
   net('连接中', true);
   const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ui');
   socket = ws;
+  const started = heard = Date.now();
+  arrival = 0;
+  // Over a path that is gone even the attempt can hang for minutes.
+  reconnect = setTimeout(() => { if (ws.readyState === WebSocket.CONNECTING) lost(ws); }, 10000);
+  ws.onopen = () => (ws.opened = true);
   ws.onmessage = (e) => {
     if (ws !== socket || !active) return;
+    heard = Date.now();
+    // The relay answers a new connection at once. How fast it did shows what this link can do now, whatever it did before.
+    if (!ws.heard) {
+      ws.heard = true;
+      patience = Math.min(LONGEST, Math.max(PATIENCE, (heard - started) * 2));
+    }
+    if (question) {
+      clearTimeout(question);
+      question = undefined;
+      pace(heard - asked);
+    }
     const msg = JSON.parse(e.data);
+    arrival = msg.bytes ? heard + Math.min(LONGEST, msg.bytes / SLOWEST) : 0;
     if (msg.type === 'sessions') return onSessions(msg.list, msg.release);
     if (msg.host && msg.host === host) WS_HANDLERS[msg.type]?.(msg.body);
   };
-  ws.onclose = async (e) => {
-    if (socket !== ws || !active) return;
-    remember();
-    reset();
-    $('sessions').replaceChildren();
-    net('重新连接中', true);
-    $('waitingTitle').textContent = '正在重新连接';
-    if (e.code === 4001) return signIn();
-    try {
-      if ((await fetch('/api/session')).status === 401) return signIn();
-    } catch {}
-    if (active) reconnect = setTimeout(connect, 3000);
-  };
+  ws.onclose = (e) => lost(ws, e.code);
 }
 function send(type, body) {
   const err = handoff && type !== 'watch' ? '正在重启，操作未发送' : !host || socket?.readyState !== WebSocket.OPEN ? '连接中断，操作未发送' : '';
@@ -412,9 +503,13 @@ function send(type, body) {
   socket.send(JSON.stringify({ type, host, body }));
   return true;
 }
+// A refresh comes back to the session that was open.
+const sessionKey = 'agora.session';
+const lastSession = () => { try { return sessionStorage.getItem(sessionKey); } catch {} };
 function selectSession(id) {
   reset();
   host = id;
+  try { sessionStorage.setItem(sessionKey, id); } catch {}
   $('sessions').value = id;
   if (id === resume?.host) {
     ({ agent, receiver } = resume);
@@ -424,6 +519,8 @@ function selectSession(id) {
     $('draft').dispatchEvent(new Event('input'));
   }
   resume = undefined;
+  noteUnsent(id);
+  synced = false;
   send('watch', { agent, updates: true });
 }
 function selectAgent(id, destination = 'chat') {
@@ -444,15 +541,50 @@ function selectAgent(id, destination = 'chat') {
 }
 function action(args, target = agent, approval, draft) {
   const id = crypto.randomUUID();
-  const body = { id, args, agent: target, ...approval };
+  const body = { id, ack: true, args, agent: target, ...approval };
   if (new Blob([JSON.stringify(body)]).size > 31200) {
     notify('内容过长，请分段发送', true);
     return false;
   }
-  if (!send('action', body)) return false;
-  awaiting.set(id, { args, draft });
+  return transmit({ id, body, args, draft });
+}
+function transmit(request) {
+  if (!sendAction(request)) return false;
+  const entry = { ...request, host, workspace: workspaces.get(host) };
+  // An older computer confirms nothing. Its result is the only answer.
+  if (state?.acks) outbox.add(entry);
+  awaiting.set(entry.id, entry);
   refreshComposer();
+  setTimeout(() => { if (awaiting.has(entry.id) && outbox.has(entry.id)) check(true); }, 4000);
   return true;
+}
+// One that has arrived is only asked for its result, by a computer that knows how to answer that. It does not run again.
+// A few at a time, below the relay's limit, and not again over the same connection within a few seconds.
+let flushing;
+const sentOver = new Map(); // request ID → [socket, time]
+function sendAction(entry) {
+  if (!send('action', entry.body)) return false;
+  sentOver.set(entry.id, [socket, Date.now()]);
+  return true;
+}
+function flush(again = false) {
+  clearTimeout(flushing);
+  const recent = (entry) => { const [over, at] = sentOver.get(entry.id) ?? []; return !again && over === socket && Date.now() - at < 5000; };
+  const asked = [...(state?.acks ? mine() : []), ...outbox.due(host)].filter((entry) => !recent(entry));
+  const target = host, queue = [...new Map(asked.map((entry) => [entry.id, entry])).values()];
+  const next = () => {
+    if (!host || host !== target || handoff) return;
+    for (const entry of queue.splice(0, 8)) if (sendAction(entry)) awaiting.set(entry.id, entry);
+    refreshComposer();
+    if (queue.length) flushing = setTimeout(next, 400);
+  };
+  next();
+}
+function edit({ draft, body }) {
+  $('mode').value = draft.mode;
+  $('draft').value = draft.text;
+  receiver = state?.orgNodes.some((n) => n.agentId === body.agent) ? body.agent : undefined;
+  resizeDraft();
 }
 // A form whose last word is free text. When it is refused, the text goes to the command editor.
 function actionText(args, target) {
@@ -1245,14 +1377,51 @@ function refreshComposer() {
     message:'留言给 ' + name(target),auto:(steer ? '补充本轮 · ' : '自动 · ') + name(target)})[mode];
   $('context').title = $('context').textContent;
   $('send').title = mode === 'setup' ? '预览配置' : steer ? '补充到当前轮次' : '发送';
+  const waiting = mine(), sending = waiting.filter((entry) => outbox.has(entry.id)).length, working = waiting.length - sending;
   $('pending').replaceChildren(...[
     state.deployment?.automatic && mode === 'auto' && !steer && el('span', 'good', '已开启自动完整升级'),
-    awaiting.size && el('span', '', awaiting.size + ' 项操作处理中…'),
+    sending && el('span', '', sending + ' 项发送中…'),
+    working && el('span', '', working + ' 项操作处理中…'),
     preview && confirmBtn('应用已预览的配置', '应用配置', '将最近预览的团队配置写入当前工作区。', () => {
       action(['setup', '--apply'], 'chief');
       selectAgent('chief');
     }, 'warn', 'team'),
   ].filter(Boolean));
+  renderUnsent();
+}
+// Refused while the editor was in use, or sent a while ago or to another session without a confirmation. Of these the
+// confirmation alone may be missing. Sending the same one again is safe, new words are a new message.
+function renderUnsent() {
+  const workspace = workspaces.get(host);
+  // A request to a session that has gone stays awaited there, but here it is the user's to send again.
+  const held = outbox.held(host, workspace).filter((entry) => awaiting.get(entry.id)?.host !== host), elsewhere = outbox.elsewhere(workspace);
+  if (!dirty('unsent', [held, elsewhere, [...workspaces]])) return;
+  $('unsent').hidden = !held.length && !elsewhere.length;
+  $('unsent').replaceChildren(...[...elsewhere, ...held].map((entry) => {
+    const { draft, args, refused, at, body } = entry;
+    const drop = () => { outbox.remove(entry.id); refreshComposer(); };
+    const words = draft?.text ?? '/' + args.join(' ');
+    if (entry.workspace !== workspace) {
+      const [there] = [...workspaces].find(([id, name]) => id === entry.host || name === entry.workspace) ?? [];
+      return div('unsentItem', stack((refused ? '未执行 · ' : '未确认送达 · ') + entry.workspace, words),
+        there && button('打开会话', () => { selectSession(there); flush(); }, 'secondary'), button('删除', drop, 'secondary'));
+    }
+    return div('unsentItem',
+      stack(refused ? '未执行 · ' + refused : '未确认送达 · ' + new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }), words),
+      button('重发', () => {
+        // The computer remembers a refused request. The same words need a new one.
+        const id = refused ? crypto.randomUUID() : entry.id;
+        if (transmit({ id, body: { ...body, id }, args, draft }) && refused) drop();
+      }, 'secondary'),
+      draft && button('编辑', () => {
+        if ($('draft').value.trim()) return notify('请先发送或清空输入框', true);
+        edit(entry);
+        drop();
+        $('draft').focus();
+        if (!refused) notify('原消息可能已经执行，发送前请先查看对话');
+      }, 'secondary'),
+      button('删除', drop, 'secondary'));
+  }));
 }
 function compose(mode, text) {
   if (tab !== 'chat') setTab('chat');
@@ -1269,7 +1438,7 @@ function compose(mode, text) {
 }
 function submit() {
   if (!state || state.agent !== agent || $('send').disabled) return;
-  const mode = $('mode').value, text = $('draft').value.trim();
+  const mode = $('mode').value, text = tidy($('draft').value);
   if (!text && mode !== 'setup') return;
   if (mode === 'auto' && text === '/') return picker();
   if (mode === 'auto' && text === '@') return mention();
@@ -1414,16 +1583,25 @@ $('auth').onsubmit = async (e) => {
     $('login').disabled = false;
   }
 };
+// Signing out leaves nothing behind, in no tab.
+const tabs = globalThis.BroadcastChannel && new BroadcastChannel('agora');
+function forget() {
+  outbox.clear();
+  try { sessionStorage.removeItem(sessionKey); } catch {}
+  signIn();
+}
+if (tabs) tabs.onmessage = forget;
 $('logout').onclick = async () => {
   try {
     if (!(await post('logout', {})).ok) throw new Error();
     $('username').value = '';
-    signIn();
+    forget();
+    tabs?.postMessage('signed out');
   } catch {
     notify('退出失败，请检查网络后重试', true);
   }
 };
-$('sessions').onchange = (e) => selectSession(e.target.value);
+$('sessions').onchange = (e) => { selectSession(e.target.value); flush(); };
 $('query').oninput = renderRoster;
 $('mask').onclick = closePanels;
 $('menu').onclick = () => {

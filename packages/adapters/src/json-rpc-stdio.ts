@@ -119,9 +119,9 @@ export class JsonRpcStdioTransport {
     this.readline?.close();
     const tail = this.stderrTail.trim();
     const suffix = tail ? ` | stderr: ${tail.slice(-500)}` : '';
-    this.rejectAllPending(
-      new Error(`Transport process exited (code=${String(code)}, signal=${String(signal)})${suffix}`),
-    );
+    // The code keeps words in the error output from being read as a reason.
+    this.rejectAllPending(Object.assign(
+      new Error(`Transport process exited (code=${String(code)}, signal=${String(signal)})${suffix}`), { code: 'ENGINE_EXITED' }));
     this.options.onExit?.({ code, signal, stderrTail: tail });
     this.exitPromiseResolve?.();
   }

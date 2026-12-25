@@ -1,3 +1,6 @@
+/** Empty lines around a message say nothing. The first line of pasted code keeps its indentation. */
+export const tidy = (text) => text.trim().includes('\n') && !/^\s*[@/]/.test(text) ? text.replace(/^(?:[^\S\n]*\n)+/, '').trimEnd() : text.trim();
+
 // Pin a draft to its recipient. A leading @ overrides it. Busy/idle here is
 // only a preview; the daemon makes the actual decision at submission.
 export function chatDestination(nodes, selected, mode, text) {
@@ -10,7 +13,7 @@ export function chatDestination(nodes, selected, mode, text) {
     const matches = active.filter(n => n.agentId.split('/').at(-1)?.toLowerCase() === mention);
     target = exact?.agentId ?? (matches.length === 1 ? matches[0].agentId : selected);
   }
-  const body = text.trim();
+  const body = tidy(text);
   return {
     target,
     running: nodes.some(n => n.agentId === target && n.running),

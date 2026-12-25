@@ -17,7 +17,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { AgoraDaemonClient } from '@agora/daemon';
 import { daemonOwner, startLocalDaemon, stopLocalDaemon } from '../startup.js';
 import { acquireLock } from './control.js';
-import { baseline, publish } from './publish.js';
+import { baseline, publish, reviewPublication } from './publish.js';
 import { deployment, preferences, targetKey, upgradeMode, type Deployment } from './targets.js';
 import { stageRelay, switchRelay, verifyRelay, rollbackRelay, type RelayBundle } from './relay.js';
 import { prepare, type Report, type UpgradeInput } from './prepare.js';
@@ -247,6 +247,7 @@ async function upgrade() {
   const dest = 'source' in input && mode !== 'local' ? deployment(input.source) : undefined;
   if (mode !== 'local' && !dest) throw new Error('请先在本机配置当前仓库的 deploy.json');
   const start = dest && mode === 'full' ? baseline(dest.source) : undefined;
+  if (dest && start && 'source' in input) reviewPublication(dest, start, input.baseline);
   const target = prepare(input, report, dest);
   target.verify();
   let authorized = target.verify;

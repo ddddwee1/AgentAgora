@@ -3,13 +3,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import { CodexAppServerAdapter } from '@agora/adapters';
+import { AgyAcpAdapter, CodexAppServerAdapter } from '@agora/adapters';
 import type { AgoraOrchestratorOptions } from '../orchestrator.js';
 import { openWorkspace, UserWorkspace } from '../index.js';
 import { allowedChecks, runCheck } from '../runtime/checks.js';
 import { collaborate } from '../runtime/collaborate.js';
 import { git } from './reliability-fixtures.js';
-import { installEngine } from './stand-in-engine.js';
+import { installAcpEngine, installEngine } from './stand-in-engine.js';
 
 // The real adapter, scheduler and store. Only the model behind the engine process is replaced.
 function workspace(options: Partial<AgoraOrchestratorOptions> = {}) {
@@ -217,3 +217,65 @@ it('returns the result of a check whose script leaves a process behind, and ends
   const pid = Number(/left (\d+)/.exec(output)![1]);
   await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/));
 }, 10_000);
+
+describe('a turn that Codex does not finish', () => {
+  it.each([
+    ['usageLimitExceeded', "You're out of credits. Add credits to continue."],
+    ['modelNotFound', 'gone'],
+  ])('asks for another model after %s, whatever the message says', async (codexErrorInfo, message) => {
+    const { engine, org, user } = workspace();
+    engine.plan({ end: { status: 'failed', error: { codexErrorInfo, message } } });
+    const reply = await user.submit('user:cli', 'go', { text: 'build it', projectId: 'core', worker: 'a' }) as Reply & { reason: string };
+    expect(reply).toMatchObject({ status: 'awaiting_human', reason: 'model_selection' });
+    expect(org.models.holds).toMatchObject([{ agentId: 'core/a', reason: codexErrorInfo === 'modelNotFound' ? 'unavailable' : 'quota' }]);
+  });
+
+  it.each([
+    ['failed', 'contextWindowExceeded', 'The input is too large for this model. The request was invalid.', /会话内容超出模型上限/],
+    ['failed', 'serverOverloaded', 'The selected model is not available at the moment (429).', /服务繁忙/],
+    ['failed', 'unauthorized', 'usage limit unknown', /codex login/],
+    ['budgetLimited', undefined, undefined, /执行失败/],
+  ])('says what happened instead of blaming the model (%s %s)', async (status, codexErrorInfo, message, shown) => {
+    const { engine, org, user } = workspace();
+    engine.plan({ end: { status, ...(codexErrorInfo && { error: { codexErrorInfo, message } }) } });
+    const reply = await user.submit('user:cli', 'go', { text: 'build it', projectId: 'core', worker: 'a' }) as Reply & { deliveries: { turnError?: string }[] };
+    expect(reply.status).toBe('failed');
+    expect(reply.deliveries[0]!.turnError).toMatch(shown);
+    expect(org.models.holds).toEqual([]);
+  });
+
+  it('does not read a reason into the error output of an engine that crashed at start', async () => {
+    const begin = Date.now();
+    const { engine, org, user } = workspace({ clock: { now: () => begin + (Date.now() - begin) * 60 } });
+    engine.plan({ failStart: 'WARN codex_core::client: refreshing rate_limits snapshot\npanicked at src/main.rs: address in use\n' });
+    const run = user.submit('user:cli', 'go', { text: 'build it', projectId: 'core', worker: 'a' }) as Promise<Reply>;
+    await vi.waitFor(() => expect(engine.starts()).toBeGreaterThan(1));
+    expect(org.models.holds).toEqual([]);
+    engine.plan({});
+    expect((await run).status).toBe('succeeded');
+  });
+});
+
+it('keeps what AGY had written when its quota ends in the middle of a reply, and asks for another model', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-quota-')));
+  vi.stubEnv('HOME', dir);
+  const engine = installAcpEngine(dir);
+  engine.plan({ text: ['先看一下', '构建。\n\n⚠️ Individual quota reached. Please upgrade your ', 'subscription to increase your limits. Resets in 5h34m36s.'] });
+  writeFileSync(join(dir, 'agora.config.yaml'), 'chief: { adapter: agy-acp }\n');
+  const org = openWorkspace({ workspaceId: 'quota', rootDir: dir, dbPath: join(dir, 'state.sqlite'), configFile: join(dir, 'agora.config.yaml'),
+    providers: { 'agy-acp': new AgyAcpAdapter({ command: engine.command }) } });
+  onTestFinished(async () => { await org.shutdown(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); });
+  const reply = await new UserWorkspace(org).submit('user:cli', 'go', { text: 'why does it fail?' });
+  expect(reply).toMatchObject({ status: 'turn.failed', exitCode: 2, modelRequests: [{ agentId: 'chief', reason: 'quota' }] });
+  expect(org.models.holds).toMatchObject([{ agentId: 'chief', reason: 'quota' }]);
+  const written = org.store.listEventsAfter(0).filter((event) => event.eventType === 'turn.message_final').map((event) => (event.payload as { text: string }).text);
+  expect(written).toEqual(['先看一下构建。']);
+});
+
+it('keeps the indentation of pasted code, also behind the name of a member', async () => {
+  const { user, store } = workspace();
+  const code = '    if a:\n        return b';
+  for (const [i, text] of ['\n' + code + '\n', '@core/a ' + code, '@core/a\n' + code].entries())
+    await user.submit('user:cli', 'c' + i, { text, ...(i === 0 && { projectId: 'core' }) });
+  expect(store.listWaves().map((wave) => wave.goal)).toEqual([code, code, code]);
+});

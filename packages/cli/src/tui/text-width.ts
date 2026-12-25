@@ -86,17 +86,13 @@ export function truncateToDisplayWidth(input: string, maxCols: number): string {
 
   let width = 0;
   let out = '';
+  let shortened = ''; // leaves a column for the sign
   for (const ch of clean) {
-    const cp = ch.codePointAt(0)!;
-    const w = charDisplayWidth(cp);
-    if (width + w > maxCols) {
-      if (maxCols > 1 && width + 1 <= maxCols) {
-        out += '…';
-      }
-      return out;
-    }
+    const w = charDisplayWidth(ch.codePointAt(0)!);
+    if (width + w > maxCols) return maxCols > 1 ? shortened + '…' : out;
     out += ch;
     width += w;
+    if (width < maxCols) shortened = out;
   }
   return out;
 }

@@ -152,6 +152,8 @@ export function commandReceipt(args: string[], output: string, focused?: string)
             : '状态 ' + String(result.status ?? '未知');
     return result.agentId + ' · ' + when;
   }
+  // A question asked in a conversation has no task to continue.
+  if (args[0] === 'answer' && result.record?.answers) return '答复已保存 · 随下一条消息送达';
   if (args[0] === 'changes' && result.projectId) {
     return [result.projectId + ' · ' + (result.branch || '未绑定分支'), result.status || '工作区干净', result.diff]
       .filter(Boolean).join('\n');

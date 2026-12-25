@@ -4,8 +4,8 @@ import { join } from 'node:path';
 export interface EnginePlan {
   /** Delay before the handshake is answered. */
   startMs?: number;
-  /** Exit during the handshake. */
-  failStart?: boolean;
+  /** Exit during the handshake, with this text as error output. */
+  failStart?: boolean | string;
   /** Finish the turn, then exit without a word while the session is idle. */
   exitAfterTurn?: boolean;
   /** Exit in the middle of a turn. */
@@ -14,6 +14,8 @@ export interface EnginePlan {
   hang?: boolean;
   /** Shell script that runs in the session directory during the turn. A hanging turn leaves it running. */
   run?: string;
+  /** End the turn like this instead of with an answer. */
+  end?: { status: string; error?: Record<string, unknown> };
 }
 
 // Speaks just enough of the Codex app-server protocol for the real adapter, in a real process.
@@ -28,7 +30,7 @@ const note = (text) => appendFileSync(join(dir, 'trace.log'), text + '\\n');
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
 const { startMs = 0, failStart } = plan();
 note('start');
-if (failStart) process.exit(1);
+if (failStart) { process.stderr.write(failStart === true ? '' : failStart); process.exit(1); }
 process.on('SIGTERM', () => plan().hang || process.exit(0));
 let turns = 0;
 createInterface({ input: process.stdin }).on('line', (line) => {
@@ -39,13 +41,14 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     send({ id, result: { thread: { id: params.threadId ?? 'thread-' + process.pid }, model: params.model, approvalPolicy: params.approvalPolicy,
       sandbox: { type: params.sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite', writableRoots: [], networkAccess: false } } });
   } else if (method === 'turn/start') {
-    const { crash, hang, run, exitAfterTurn } = plan();
+    const { crash, hang, run, exitAfterTurn, end } = plan();
     const { threadId } = params, turn = { id: process.pid + '-' + ++turns };
     note('turn ' + JSON.stringify(params.input[0].text));
     send({ id, result: { turn: { ...turn, status: 'inProgress' } } });
     send({ method: 'turn/started', params: { threadId, turn } });
     if (crash) return void setTimeout(() => process.exit(1), 50);
     if (hang) return void (run && spawn('/bin/sh', ['-c', run], { cwd: params.cwd, detached: true, stdio: 'ignore' }));
+    if (end) return send({ method: 'turn/completed', params: { threadId, turn: { ...turn, ...end } } });
     if (run) execFileSync('/bin/sh', ['-c', run], { cwd: params.cwd, stdio: 'ignore' });
     const done = params.input[0].text.match(/\\[\\[agora:done:[^\\]]+\\]\\]/)?.[0];
     setTimeout(() => {
@@ -76,4 +79,59 @@ export function installEngine(dir: string) {
     turns: () => lines().filter((line) => line.startsWith('turn ')).map((line) => JSON.parse(line.slice(5)) as string),
     opened: () => lines().filter((line) => line.startsWith('thread/')),
   };
+}
+
+// The same for AGY: just enough ACP for the real adapter. Each turn makes the planned permission requests, one after the other.
+const acpSource = `#!${process.execPath}
+import { createInterface } from 'node:readline';
+import { appendFileSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+const dir = dirname(process.argv[1]);
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n');
+const waiting = new Map();
+const model = 'gemini-4-neon-xhigh';
+const session = { sessionId: 'native', modes: { currentModeId: 'auto', availableModes: [{ id: 'auto' }, { id: 'plan' }] },
+  models: { currentModelId: model, availableModels: [{ modelId: model }] } };
+let asked = 0;
+createInterface({ input: process.stdin }).on('line', async (line) => {
+  const { id, method, params, result } = JSON.parse(line);
+  if (method === 'initialize') send({ id, result: { protocolVersion: 1, agentInfo: { version: '1.6.4' },
+    agentCapabilities: { sessionCapabilities: { resume: {} }, _meta: { antigravity: { systemPrompt: { append: true } } } } } });
+  else if (method === 'session/new' || method === 'session/resume') send({ id, result: session });
+  else if (method === 'session/prompt') {
+    const { asks = [], text = 'work done', stopReason = 'end_turn' } = JSON.parse(readFileSync(join(dir, 'plan.json'), 'utf8'));
+    for (const toolCall of asks) {
+      const request = 'ask-' + ++asked;
+      const answer = new Promise((resolve) => waiting.set(request, resolve));
+      send({ id: request, method: 'session/request_permission', params: { sessionId: 'native', toolCall: { toolCallId: request, ...toolCall },
+        options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }, { optionId: 'deny', kind: 'reject_once', name: 'Deny' }] } });
+      appendFileSync(join(dir, 'trace.log'), JSON.stringify([toolCall.title, (await answer).outcome.optionId]) + '\\n');
+    }
+    const done = params.prompt[0].text.match(/\\[\\[agora:done:[^\\]]+\\]\\]/)?.[0];
+    for (const part of [text].flat())
+      send({ method: 'session/update', params: { sessionId: 'native', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: part } } } });
+    if (done) send({ method: 'session/update', params: { sessionId: 'native', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n' + done } } } });
+    send({ id, result: { stopReason } });
+  } else if (!method) waiting.get(id)?.(result);
+  else if (id !== undefined) send({ id, result: {} });
+});
+process.stdin.on('end', () => process.exit(0));
+`;
+
+export interface AcpPlan {
+  asks?: { title: string; kind?: string; rawInput?: Record<string, unknown> }[];
+  text?: string | string[];
+  stopReason?: string;
+}
+
+export function installAcpEngine(dir: string) {
+  const home = join(dir, 'acp');
+  const command = join(home, 'agy.mjs');
+  const trace = join(home, 'trace.log');
+  mkdirSync(home, { recursive: true });
+  const plan = (next: AcpPlan) => writeFileSync(join(home, 'plan.json'), JSON.stringify(next));
+  plan({});
+  writeFileSync(command, acpSource);
+  chmodSync(command, 0o755);
+  return { command, plan, answers: () => existsSync(trace) ? readFileSync(trace, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as [string, string]) : [] };
 }
