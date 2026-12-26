@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -200,7 +200,7 @@ it('separates local documents from project drafts and shared results, and report
   for (let i = 0; i < 30; i++) put(root,i + '.md','项目休假');
   const q = {action:'search',query:'休假'};
   await expect(query(q)).rejects.toThrow(/未配置/);
-  expect(await query({...q,scope:'project'})).toMatchObject({truncated:true,scanned:20});
+  expect(await query({...q,scope:'project'})).toMatchObject({truncated:true,scanned:30});
   const local = await query({...q,scope:'local'});
   expect(local).toMatchObject({hits:[{excerpt:'本机休假'}],label:expect.stringContaining('未发布')});
   await expect(query({...q,query:' '})).rejects.toThrow(/搜索内容/);
@@ -251,22 +251,59 @@ it('ranks shared topic cards and matching passages ahead of incidental mentions,
   expect(await query({action:'read',scope:'shared',path,ref})).toMatchObject({contentSha256,version:v.version});
 });
 
-it('shares a single scan budget across sources and rechecks a changed policy during sync', async()=>{
+it('uses FTS5 to skip unrelated blobs while enforcing aggregate scan budget across matching docs and policy recheck during sync', async()=>{
   const {store,query,sync,configure,sources}=await service(['large','small']);
   const full = Buffer.alloc(128 * 1024, 97);
+  full.write('sharedword ');
   const large = Array.from({length:64},(_,n)=>article(n+'.md',full));
   store.publish('large',null,large,'large');
-  const a=store.publish('small',null,[article('hit.md','目标词')],'small');
+  const a=store.publish('small',null,[article('hit.md','sharedword 目标词')],'small');
   await sync('large');
   await sync('small');
-  const result=await query({action:'search',query:'目标词'});
-  expect(result).toMatchObject({truncated:true,partial:false,hits:[{sourceId:'small'}]});
-  if (!('hits' in result)) throw new Error('expected hits');
-  expect(result.bytesRead).toBeLessThanOrEqual(8*1024*1024);
+  const focused=await query({action:'search',query:'目标词'});
+  expect(focused).toMatchObject({truncated:false,partial:false,scanned:1,hits:[{sourceId:'small'}]});
+  const broad=await query({action:'search',query:'sharedword'});
+  expect(broad).toMatchObject({truncated:true,partial:false});
+  if (!('hits' in broad)) throw new Error('expected hits');
+  expect(broad.bytesRead).toBeLessThanOrEqual(8*1024*1024);
   store.publish('small',a.version,[article('hit.md','updated')],'new');
   const pending=sync('small');
   configure([sources[0]]);
   await expect(pending).rejects.toThrow(/配置已改变/);
   configure(sources);
-  expect(await query({action:'read',sourceId:'small',path:'knowledge/hit.md'})).toMatchObject({revision:1,content:'目标词'});
+  expect(await query({action:'read',sourceId:'small',path:'knowledge/hit.md'})).toMatchObject({revision:1,content:'sharedword 目标词'});
+});
+
+it('supports FTS5 Chinese phrase matching, docId read, tag/kind filters, backlinks, delta+gzip sync, multi-lib import and verifyAll', async()=>{
+  const {store,origin,query,sync,home}=await service(['team']);
+  const docA='---\nid: review-handoff\ntitle: 复审交接\nkind: playbook\ntags: [协作, 验收]\nlinks: [lossless-migration]\n---\n# 复审交接\n如何做好复审交接流程。\n';
+  const docB='---\nid: lossless-migration\ntitle: 无损迁移\nkind: guide\ntags: [工程, 迁移]\n---\n# 无损迁移\n保留原件与哈希校验。\n';
+  const v1=store.publish('team',null,[article('a.md',docA),article('b.md',docB)],'v1');
+  await sync('team');
+  const zhHit=await query({action:'search',query:'复审流程'});
+  expect(zhHit).toMatchObject({hits:[{docId:'review-handoff',kind:'playbook',tags:['协作','验收']}]});
+  expect(await query({action:'list',scope:'shared',tag:'工程'})).toMatchObject({total:1,files:['knowledge/b.md']});
+  expect(await query({action:'search',query:'校验',kind:'guide'})).toMatchObject({hits:[{docId:'lossless-migration'}]});
+  expect(await query({action:'search',query:'校验',kind:'playbook'})).toMatchObject({hits:[]});
+  const readB=await query({action:'read',scope:'shared',sourceId:'team',docId:'lossless-migration'});
+  expect(readB).toMatchObject({path:'knowledge/b.md',docId:'lossless-migration',title:'无损迁移',kind:'guide',
+    backlinks:[{path:'knowledge/a.md',docId:'review-handoff'}]});
+  const docC='---\nid: extra\ntitle: 新增\n---\n新内容\n';
+  const v2=store.publish('team',v1.version,[article('a.md',docA),article('b.md',docB),article('c.md',docC)],'v2');
+  const tok=readFileSync(join(home,'tokens','team'),'utf8').trim();
+  const deltaRes=await fetch(origin+'/v1/libraries/team/snapshot',{
+    headers:{Authorization:'Bearer '+tok,'X-Agora-Base':v1.version,'X-Agora-Delta':'1','Accept-Encoding':'gzip'},
+  });
+  expect(deltaRes.status).toBe(200);
+  const deltaJson=await deltaRes.json() as {delta:boolean;bodies:Record<string,string>;manifest:{version:string}};
+  expect(deltaJson.delta).toBe(true);
+  expect(deltaJson.manifest.version).toBe(v2.version);
+  expect(Object.keys(deltaJson.bodies)).toHaveLength(1);
+  expect(await sync('team')).toMatchObject({revision:2,version:v2.version,total:3});
+  expect(await query({action:'read',scope:'shared',sourceId:'team',docId:'extra'})).toMatchObject({content:docC});
+  store.reviews.grant('team','alice','contributor');
+  expect(()=>store.publish('team',v2.version,[article('a.md',docA)],'sealed')).toThrow(/审核/);
+  expect(store.publish('other',null,[article('x.md','# Other\n')],'import').revision).toBe(1);
+  expect(store.libraries().map(l=>l.sourceId)).toEqual(['other','team']);
+  expect(store.verifyAll()).toHaveLength(2);
 });

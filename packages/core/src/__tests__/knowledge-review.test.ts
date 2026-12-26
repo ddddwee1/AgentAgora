@@ -95,8 +95,16 @@ describe('reviewed editions', () => {
       const p=await added.json() as {id:string;fingerprint:string};
       expect((await request(writer,'snapshot')).status).toBe(200);
       expect((await request(reviewer,'proposals?page=0')).status).toBe(200);
+      const pendingList=await (await request(reviewer,'proposals?state=pending&page=0')).json() as {items:unknown[]};
+      expect(pendingList.items).toHaveLength(1);
+      const emptyHistory=await (await request(reviewer,'proposals?state=history&page=0')).json() as {items:unknown[]};
+      expect(emptyHistory.items).toHaveLength(0);
       expect((await request(writer,'proposals/'+p.id,decision(p))).status).toBe(403);
       expect((await request(reviewer,'proposals/'+p.id,decision(p))).status).toBe(200);
+      const doneHistory=await (await request(reviewer,'proposals?state=history&page=0')).json() as {items:unknown[]};
+      expect(doneHistory.items).toHaveLength(1);
+      const afterPending=await (await request(reviewer,'proposals?state=pending&page=0')).json() as {items:unknown[]};
+      expect(afterPending.items).toHaveLength(0);
       queue.revoke('team','alice');
       expect((await request(writer,'snapshot')).status).toBe(403);
       expect((await request(writer,'proposals',item)).status).toBe(403);
@@ -146,4 +154,27 @@ it('migrates old decisions and pending items without rewriting their fingerprint
     newStore.reviews.setRole('team','bea','admin');
     expect(newStore.reviews.decide('team',reviewer,pending.id,decision(pending))).toMatchObject({revision:3,decisionMode:'self'});
   } finally { newStore.close(); }
+});
+
+it('supports proposal descriptions and disjoint rebase while blocking overlapping edits',()=>{
+  const {queue,writer,reviewer,peer,store,v1}=fixture();
+  const a=queue.submit('team',writer,{base:v1.version,title:'新增 A',description:'第一行背景\n第二行依据',
+    changes:[{path:'knowledge/a.md',content:'# A\n'}]});
+  const b=queue.submit('team',reviewer,{base:v1.version,title:'新增 B',
+    changes:[{path:'knowledge/b.md',content:'# B\n'}]});
+  const c=queue.submit('team',writer,{base:v1.version,title:'同时改 A',
+    changes:[{path:'knowledge/a.md',content:'# A2\n'}]});
+  expect(queue.detail('team',reviewer,a.id)).toMatchObject({description:'第一行背景\n第二行依据',rebaseable:false});
+  const pubA=queue.decide('team',reviewer,a.id,decision(a));
+  expect(pubA).toMatchObject({revision:2,state:'approved'});
+  // Disjoint proposal B is rebaseable; overlapping proposal C is NOT.
+  const detailB=queue.detail('team',peer,b.id);
+  const detailC=queue.detail('team',peer,c.id);
+  expect(detailB.rebaseable).toBe(true);
+  expect(detailC.rebaseable).toBe(false);
+  expect(()=>queue.decide('team',peer,b.id,decision(b))).toThrow(/基版本/);
+  expect(()=>queue.decide('team',peer,c.id,{...decision(c),rebase:true})).toThrow(/冲突/);
+  const pubB=queue.decide('team',peer,b.id,{...decision(b),rebase:true});
+  expect(pubB).toMatchObject({revision:3,state:'approved',rebased:true,appliedBase:pubA.version});
+  expect(store.export('team',3).map(f=>f.path)).toEqual(['README.md','knowledge/a.md','knowledge/b.md']);
 });

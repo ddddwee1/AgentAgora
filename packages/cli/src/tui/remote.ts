@@ -39,7 +39,7 @@ type Action = {
   reportTaskId?: string;
   /** A project whose uncommitted changes the page shows. */
   changes?: string;
-  library?: {action?: string; scope?: string; sourceId?: string; prefix?: string; query?: string; projectId?: string; path?: string; ref?: string};
+  library?: {action?: string; scope?: string; sourceId?: string; prefix?: string; tag?: string; kind?: string; docId?: string; query?: string; projectId?: string; path?: string; ref?: string};
   snapshotSeq?: number;
   approvalId?: string;
   decision?: string;
@@ -103,6 +103,9 @@ const flags = new Set([
   '--scope',
   '--source',
   '--prefix',
+  '--tag',
+  '--kind',
+  '--id',
   '--query',
   '--ref',
 ]);
@@ -470,10 +473,10 @@ export class RemoteSession {
       // Reading something is no reason to start a service that was stopped.
       if (type === 'action' && body.catalog === undefined) await this.wake();
       if (type === 'history' && body.library) {
-        const {action, scope, sourceId, prefix, projectId, path, ref, query} = body.library;
+        const {action, scope, sourceId, prefix, tag, kind, docId, projectId, path, ref, query} = body.library;
         if (action !== 'sources' && action !== 'search' && !(action === 'read' && typeof ref === 'string' && ref))
           throw new Error('请先搜索，再从结果打开原文');
-        const library = await this.client.request('workspace.library', {workspaceId, action, scope, sourceId, prefix, projectId, path, ref, query});
+        const library = await this.client.request('workspace.library', {workspaceId, action, scope, sourceId, prefix, tag, kind, docId, projectId, path, ref, query});
         if (this.viewers.get(viewer) === view) this.reply(viewer, 'result', {id, ok: true, library});
         return;
       }

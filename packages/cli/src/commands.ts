@@ -225,11 +225,20 @@ export async function runCli(
     const scope = workspaceId ? { workspaceId } : {};
     if (subcommand === 'library') {
       const [, action = 'list', ...rest] = positionals;
-      const draft = action === 'submit' || action === 'admit';
+      if (action === 'dismiss') {
+        if (io.operator && io.operator !== 'cli') throw new Error('请在本机处理本机候选');
+        if (rest.length !== 1) throw new Error('library dismiss <候选ID> [--project 项目] [--message 理由]');
+        return print(await client.request('workspace.library', {
+          workspaceId, action: 'dismiss', scope: 'project', projectId: flag('project'),
+          candidateId: rest[0], message: flag('message'),
+        }));
+      }
+      const draft = action === 'submit' || action === 'admit' || action === 'delete';
       const decision = ['approve','reject','withdraw'].includes(action);
       const assess=action==='assess';
       const paths=draft || (assess || action==='review') && rest[0]?.startsWith('knowledge/');
       if (!assess && (flags.double || flags.fresh || flags.case!==undefined)) throw new Error('--case、--double 和 --fresh 仅用于 assess');
+      if (flags.rebase && action !== 'approve') throw new Error('--rebase 仅用于 approve');
       if (draft || decision || action === 'review' || action === 'queue' || assess) {
         if (io.operator && io.operator !== 'cli') throw new Error('请在本机操作知识提案');
         if (!flag('source') || (flag('scope') && flag('scope') !== 'shared') ||
@@ -237,10 +246,13 @@ export async function runCli(
             (paths ? !rest.length || rest.length>64 || rest.some(p=>!p.startsWith('knowledge/')) :
               decision || assess ? rest.length!==1 : rest.length>(action==='queue' ? 0 : 1)) ||
             (draft || decision ? !flag('message')?.trim() : flag('message')!==undefined))
-          throw new Error('library review [提案ID] | assess 提案ID或草稿 [--double] [--fresh] | submit|admit knowledge/文档.md --message 说明 | approve|reject|withdraw 提案ID --message 理由，均需 --source 库名');
+          throw new Error('library review [提案ID] | assess 提案ID或草稿 [--double] [--fresh] | submit|admit|delete knowledge/文档.md --message 说明 | approve|reject|withdraw 提案ID --message 理由 [--rebase]，均需 --source 库名');
         const selection = {workspaceId,sourceId:flag('source'),projectId:flag('project')};
         const receipt = await client.request<{proposal:{state?:string;version?:string}}>('workspace.library', {
-          ...selection,action, message:flag('message'),ref:flag('ref'),...(paths ? rest.length===1 ? {path:rest[0]} : {paths:rest} : {proposalId:rest[0]}),
+          ...selection,action, message:flag('message'),ref:flag('ref'),
+          ...(draft && {title:flag('title'),description:flag('description'),candidateId:flag('candidate')}),
+          ...(action==='approve' && flags.rebase && {rebase:true}),
+          ...(paths ? rest.length===1 ? {path:rest[0]} : {paths:rest} : {proposalId:rest[0]}),
           ...(assess && {double:flags.double,fresh:flags.fresh,case:flag('case')})});
         if ((action === 'approve' || action === 'admit') && receipt.proposal.state === 'approved') {
           try {
@@ -253,11 +265,14 @@ export async function runCli(
         }
         return print(receipt);
       }
-      if (flags.message !== undefined || !['sources','sync','list','search','read'].includes(action) || (action === 'read' && rest.length !== 1) ||
+      const readById = action === 'read' && !rest.length && !!flag('id');
+      if (flags.message !== undefined || !['sources','sync','list','search','read'].includes(action) ||
+          (action === 'read' && !readById && rest.length !== 1) ||
           (['list','sync','sources'].includes(action) && rest.length) || (action === 'search' && rest.length && flags.query !== undefined))
-        throw new Error('library sources | sync --source 库名 | list | search <关键词> | read <路径> [--ref 版本]');
+        throw new Error('library sources | sync --source 库名 | list [--all] | search <关键词> [--tag 标签] [--kind 类型] | read <路径|--id 文档ID> [--ref 版本]');
       return print(await client.request('workspace.library', {workspaceId, action, projectId:flag('project'),
-        sourceId:flag('source'), prefix:flag('prefix'),
+        sourceId:flag('source'), prefix:flag('prefix'), tag:flag('tag'), kind:flag('kind'), docId:flag('id'),
+        ...(flags.all && {all:true}),
         scope:flag('scope'), ref:flag('ref'), query:flag('query') ?? (action === 'search' ? rest.join(' ') : undefined),
         path:action === 'read' ? rest[0] : undefined}));
     }

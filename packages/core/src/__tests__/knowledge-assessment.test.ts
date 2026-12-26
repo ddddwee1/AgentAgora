@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -232,11 +232,146 @@ it('does not capture disabled, read-only or unrelated deliveries',async()=>{
 });
 
 it('keeps batch exceptions separate from individual verdicts, including a completely positive array',async()=>{
-  const {draft,run}=await fixture((_,n)=>n===1 ? JSON.stringify([{...pass(0),verdict:'block'},pass(1)]) : answer([0]),'failed,unverified');
+  const {draft,run,call}=await fixture((_,n)=>n===1 ? JSON.stringify([{...pass(0),verdict:'block'},pass(1)]) : answer([0]),'failed,unverified');
   draft('B','knowledge/b.md');
   const mixed=await run({paths:[path,'knowledge/b.md']});
   expect(mixed.assessment).toMatchObject({ready:false,reviewers:[{flags:['failed','unverified']}],
     documents:[{state:'有阻断'},{state:'本篇通过'}]});
   const contradictory=await run();
   expect(contradictory.assessment).toMatchObject({ready:false,documents:[{state:'本篇通过'}]});
+  const admitted=await call('admit',{path,message:'保留批级例外仍由管理员确认直接准入',ref:contradictory.ref});
+  expect(admitted.technical).toContain('整批评审存在例外');
+  expect(admitted.technical).not.toContain('本篇通过');
+});
+
+it('runs verification checks without opening a model session, recovers clipped review JSON and tolerates surrounding prose',async()=>{
+  const longNote='依据详见规范说明，'.repeat(40);
+  const {run,register,org,draft}=await fixture((_,n)=>n===1
+    ? '以下是本批评审结果：\n```json\n'+JSON.stringify([0,1].map(i=>({index:i,verdict:'pass',note:longNote})))+'\n```\n请人工复核。'
+    : '无法输出结构化数组');
+  const openSpy=vi.spyOn(org.getProvider('codex-app-server'),'openSession');
+  register();
+  draft('第二篇内容','knowledge/b.md');
+  const report=await run({paths:[path,'knowledge/b.md']});
+  // Two readers share the same mock provider (2 calls); the verifier opens ZERO model sessions.
+  expect(report.assessment.tests).toMatchObject([{state:'实测通过'}]);
+  expect(openSpy).toHaveBeenCalledTimes(2);
+  expect(openSpy.mock.calls.every(c=>!c[0].hostSessionId.includes('verify-'))).toBe(true);
+  expect(report.assessment.reviewers[0]).not.toHaveProperty('parseError');
+  expect(report.assessment.reviewers[1]).toMatchObject({parseError:expect.stringContaining('JSON')});
+  expect(report.assessment.documents[0].opinions.filter((o:any)=>o.verdict==='pass')).toHaveLength(1);
+});
+
+it('reports exact line numbers for unsafe text, permits standard doc paths and lets submit sanitize previously published text',async()=>{
+  const {call,draft,db,version}=await fixture();
+  draft('参考 /home/ubuntu/app 和 /var/log/syslog 日志排查');
+  await expect(call('submit',{path,message:'允许标准文档路径\n支持换行规范化'})).resolves.toMatchObject({proposal:{state:'pending'}});
+  // Publish an article directly containing a raw trace, then verify CLI submit can sanitize it.
+  const v2=db.reviews.admit('team',JSON.parse(readFileSync(join(process.env.HOME!,'.config','agora-knowledge','team.json'),'utf8')).token,{
+    base:version,title:'seed',reason:'seed',changes:[{path:'knowledge/dirty.md',content:'Traceback (most recent call last)\nold'}],
+  });
+  await call('sync',{});
+  expect(v2.revision).toBe(2);
+  draft('# 已脱敏的新正文','knowledge/dirty.md');
+  await expect(call('submit',{path:'knowledge/dirty.md',message:'清理旧文档中的原始堆栈'})).resolves.toMatchObject({proposal:{state:'pending'}});
+  draft('第一行正常\n/' + ['Users','alice','secret.key'].join('/') + '\n','knowledge/leak.md');
+  await expect(call('submit',{path:'knowledge/leak.md',message:'bad'})).rejects.toThrow(/第 2 行（本机路径）/);
+  draft('# 长理由直准测试','knowledge/long.md');
+  const longReason='管理员已完成全部离线核验并保留实验记录，说明如下：'+'详述'.repeat(90);
+  await expect(call('admit',{path:'knowledge/long.md',message:longReason})).resolves.toMatchObject({proposal:{state:'approved',decisionMode:'direct'}});
+});
+
+it('requires explicit --project in multi-project workspaces for draft actions and locates unique proposal assessments',async()=>{
+  const {org,call,run,rootDir,draft}=await fixture();
+  org.store.upsertProject({projectId:'second',name:'second',rootDir,pmAgentId:null,status:'active'});
+  await expect(call('submit',{path,message:'no project'})).rejects.toThrow(/--project/);
+  await expect(call('assess',{path})).rejects.toThrow(/--project/);
+  const sent=await call('submit',{path,projectId:'main',message:'with project'});
+  const assessed=await run({proposalId:sent.proposal.id,projectId:'main'});
+  expect(assessed.assessment.ready).toBe(true);
+  const lookedUp=await call('review',{proposalId:sent.proposal.id});
+  expect(lookedUp).toMatchObject({projectId:'main',assessment:{ready:true}});
+  draft('second draft','knowledge/s.md');
+});
+
+it('supports compact diff for large edits, structured reviewer configs, multi-lesson lifecycle, delete proposals and boolean/multi-limit receipts',async()=>{
+  const {org,call,run,draft,register,configure,rootDir,store}=await fixture((_,n)=>answer([0]));
+  // 1. Editing a 40 KiB published article stays within 64 KiB via compact diff instead of becoming unassessed.
+  const largeDoc='# 长文档\n'+'内容段落，包含详细工程参数与说明。\n'.repeat(1100);
+  draft(largeDoc);
+  const pub=await call('admit',{path,message:'发布长文档'});
+  await call('sync',{});
+  expect(pub.proposal.state).toBe('approved');
+  draft(largeDoc+'\n## 新增补充\n说明边界条件。\n');
+  const editedReview=await run();
+  expect(editedReview.assessment).toMatchObject({ready:true,documents:[{state:'本篇通过'}]});
+
+  // 2. Structured reviewers on a single engine still achieve double coverage.
+  configure({reviewers:[{adapter:'agy-acp',model:'m1'},{adapter:'agy-acp',model:'m2'}]});
+  const launchedDouble=await call('assess',{path,double:true,fresh:true});
+  await org.runWave(launchedDouble.waveId);
+  const doubled=await call('review',{path});
+  expect(doubled.assessment).toMatchObject({ready:true,required:2,documents:[{coverage:2,state:'本篇通过'}]});
+
+  // 3. CLI/daemon delete proposal + description + disjoint rebase.
+  const del=await call('delete',{path,message:'删除已过时文档',description:'由新版手册替代'});
+  expect(del.proposal.state).toBe('pending');
+  const delDetail=await call('review',{proposalId:del.proposal.id});
+  expect(delDetail.proposal).toMatchObject({description:'由新版手册替代',changes:[{path,content:null}]});
+
+  // 4. Functional receipt without metric/limit + multi-limit receipt + failure diagnostics.
+  const funcSpec={id:'smoke',check:'smoke.sh',resource:'lab',expects:{device:'cpu'},input:'basic'};
+  const multiSpec={id:'bench',check:'bench.sh',resource:'lab',expects:{device:'cpu'},input:'basic',
+    limits:[{metric:'err',op:'<=' as const,value:0.01},{metric:'tflops',op:'>=' as const,value:100}]};
+  const f1=join(rootDir,'.agora','func-receipt.json');
+  writeFileSync(f1,JSON.stringify({caseId:'smoke',status:'passed',env:{device:'cpu'},input:'basic'}));
+  expect(readReceipt(f1,funcSpec)).toMatchObject({caseId:'smoke',status:'passed'});
+  writeFileSync(f1,JSON.stringify({caseId:'bench',status:'passed',env:{device:'cpu'},input:'basic',metrics:{err:0.005,tflops:120}}));
+  expect(readReceipt(f1,multiSpec)).toMatchObject({status:'passed'});
+  writeFileSync(f1,JSON.stringify({caseId:'bench',status:'passed',env:{device:'cpu'},input:'basic',metrics:{err:0.005,tflops:80}}));
+  expect(readReceipt(f1,multiSpec)).toMatchObject({status:'failed'});
+
+  // 5. Diagnostic surfaced on failed check, plus cleanHead ignoring .agora/knowledge/ drafts even without .gitignore.
+  register('echo SKIP\nexit 0');
+  const failedCheck=await run();
+  expect(failedCheck.assessment.tests[0]).toMatchObject({state:'未实测',diagnostic:expect.stringContaining('回执')});
+
+  // 6. Multiple lessons captured per delivery, dismissible and promotable.
+  configure({capture:true});
+  const multi=await fixture(()=>'完成\n[[agora:lesson]] {"claim":"结论1","scope":"范围1"}\n[[agora:lesson]] {"claim":"结论2","scope":"范围2"}');
+  multi.configure({capture:true});
+  const wave=multi.store.createWave({goal:'lessons'});
+  multi.org.ensureRequestedWorkers(wave.waveId,multi.org.policyGate.projectCoordinator('main'),['main/dev'],{},'main');
+  multi.store.createTask({waveId:wave.waveId,projectId:'main',assignee:'main/dev',title:'dev',acceptanceCriteria:'done'});
+  await multi.org.runWave(wave.waveId);
+  const listed=await readLibrary(multi.org,{action:'list',scope:'project'},undefined,undefined,true) as any;
+  expect(listed.candidates).toHaveLength(2);
+  await readLibrary(multi.org,{action:'dismiss',scope:'project',projectId:'main',candidateId:listed.candidates[0].id.slice(0,8),message:'重复'},undefined,undefined,true);
+  const afterDismiss=await readLibrary(multi.org,{action:'list',scope:'project'},undefined,undefined,true) as any;
+  expect(afterDismiss.candidates).toHaveLength(1);
+  const withAll=await readLibrary(multi.org,{action:'list',scope:'project',all:true},undefined,undefined,true) as any;
+  expect(withAll.candidates).toHaveLength(2);
+  // 7. Reading a shared doc surfaces conflicting local candidates referencing its docId, and fresh tasks receive library hints.
+  const linkDoc='---\nid: old-rule\ntitle: 旧规范\n---\n旧规则说明\n';
+  multi.draft(linkDoc,'knowledge/old.md');
+  await multi.call('admit',{path:'knowledge/old.md',message:'发布旧规范'});
+  await multi.call('sync',{});
+  const conflictWave=multi.store.createWave({goal:'check-old'});
+  multi.org.ensureRequestedWorkers(conflictWave.waveId,multi.org.policyGate.projectCoordinator('main'),['main/dev2'],{},'main');
+  multi.store.createTask({waveId:conflictWave.waveId,projectId:'main',assignee:'main/dev2',title:'check',acceptanceCriteria:'done'});
+  // Capture a lesson with relatedId='old-rule' and verify both prompt hint and read warning.
+  const conflictFix=await fixture(()=>'完成\n[[agora:lesson]] {"claim":"旧规则在并发下失效","scope":"并发","counterexample":"双写丢失","relatedId":"old-rule"}');
+  conflictFix.configure({capture:true});
+  conflictFix.draft(linkDoc,'knowledge/old.md');
+  await conflictFix.call('admit',{path:'knowledge/old.md',message:'发布旧规范'});
+  await conflictFix.call('sync',{});
+  const w2=conflictFix.store.createWave({goal:'discover'});
+  conflictFix.org.ensureRequestedWorkers(w2.waveId,conflictFix.org.policyGate.projectCoordinator('main'),['main/dev'],{},'main');
+  conflictFix.store.createTask({waveId:w2.waveId,projectId:'main',assignee:'main/dev',title:'discover',acceptanceCriteria:'done'});
+  await conflictFix.org.runWave(w2.waveId);
+  expect(conflictFix.prompts[0]).toContain('可用共享知识库 team');
+  const readOld=await conflictFix.call('read',{docId:'old-rule'});
+  expect(readOld.localCandidates).toMatchObject([{relatedId:'old-rule',counterexample:'双写丢失'}]);
+  expect(store.workspaceId).toBe('local');
+  expect(org.workspaceId).toBe('local');
 });

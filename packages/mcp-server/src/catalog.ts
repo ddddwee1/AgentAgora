@@ -21,9 +21,11 @@ const members = {type:'array',minItems:1,items:member};
 const context = tool('agora_context','默认当前任务和近期引用。assignment 查本人任务，channel 查本频道，results 查交付和构建，resources 查资源占用，evidenceRef 取正文，offset 和 limit 可分段。',
   {view:choices('assignment','tasks','roster','history','channel','results','resources'),scopeId:'string',limit:'integer',offset:'integer',evidenceRef:'string'});
 const library = (sync:boolean) => tool('agora_library',
-  'sources 查看共享库。search 默认查本机已同步快照，sourceId 选库，prefix 按 knowledge/ 子目录筛选。用命中的 path 和 ref 核对原文。project 查草稿，local 查本机。' +
-    (sync ? '获授权后用 sync 加 sourceId 同步。项目候选用 list、scope=project。用户要求技术评审时用 assess 加 sourceId 和 path 或 paths，可选 double 双评、fresh 重测。提案 ID 请交用户在本机运行 /library assess <ID> --source <库名>。用户明确要求提审时，用 submit 加 sourceId、path（项目 .agora/ 下的 knowledge/文档.md）和 message 说明，只提交待审。' : ''),
-  {action:choices('sources','search','list','read',...(sync ? ['sync','submit','assess'] : [])),...(sync ? {message:'string',paths:strings,double:'boolean',fresh:'boolean',case:'string'} : {}),query:'string',sourceId:'string',prefix:'string',
+  'sources 查看共享库。search 默认查本机已同步快照，sourceId 选库，prefix 按 knowledge/ 子目录筛选，tag/kind 按元数据筛选。read 支持 path 或 docId，并用 ref 核对原文。project 查草稿，local 查本机。' +
+    (sync ? '获授权后用 sync 加 sourceId 同步。项目候选用 list、scope=project（all:true 含已处理）。用户要求技术评审时用 assess 加 sourceId 和 path 或 paths，可选 double 双评、fresh 重测。提案 ID 请交用户在本机运行 /library assess <ID> --source <库名>。用户明确要求提审时，用 submit 加 sourceId、path 或 paths（项目 .agora/ 下的 knowledge/文档.md）和 message 说明，可选 description 补充说明和 candidateId 关联候选，只提交待审。' : ''),
+  {action:choices('sources','search','list','read',...(sync ? ['sync','submit','assess'] : [])),
+    ...(sync ? {message:'string',description:'string',candidateId:'string',paths:strings,double:'boolean',fresh:'boolean',case:'string'} : {}),
+    query:'string',sourceId:'string',prefix:'string',tag:'string',kind:'string',docId:'string',all:'boolean',
     scope:choices('shared','project','local'),path:'string',ref:'string',projectId:'string'});
 const check = (names:string[]) => tool('agora_check','运行已登记的本机检查，干净版本可复用。长检查传 background:true，结束本轮后接续，或同名同步收取。offset=0 读本任务最近检查日志，不重跑。勿轮询。',
   {name:choices(...names),fresh:'boolean',background:'boolean',offset:'integer',limit:'integer'},['name']);

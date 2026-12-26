@@ -55,6 +55,40 @@ export class KnowledgeStore {
       .all(source) as Release[];
   }
 
+  libraries() {
+    const sources = this.db.prepare('SELECT DISTINCT source FROM releases ORDER BY source').all() as {source: string}[];
+    const hasProposals = !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='proposals'").get();
+    return sources.map(({source}) => {
+      const head = this.head(source)!;
+      const latest = this.db.prepare('SELECT publishedAt FROM releases WHERE source=? AND revision=?').get(source, head.revision) as {publishedAt: string};
+      const pending = hasProposals
+        ? Number((this.db.prepare("SELECT count(*) AS n FROM proposals WHERE source=? AND state='pending'").get(source) as {n: number}).n)
+        : 0;
+      return {sourceId: source, revision: head.revision, version: head.version, publishedAt: latest.publishedAt, articles: head.articles.length, pending};
+    });
+  }
+
+  verifyAll(source?: string) {
+    const list = source ? [source] : (this.db.prepare('SELECT DISTINCT source FROM releases ORDER BY source').all() as {source: string}[]).map(r => r.source);
+    const checked: {sourceId: string; revisions: number; files: number; head: string}[] = [];
+    for (const id of list) {
+      const releases = this.history(id);
+      if (!releases.length) invalid('LIBRARY_REVISION', '未找到知识库 ' + id);
+      let prev: string | null = null;
+      let files = 0;
+      for (const rel of releases) {
+        const exported = this.export(id, rel.revision);
+        const row = this.db.prepare('SELECT manifest FROM releases WHERE source=? AND revision=?').get(id, rel.revision) as {manifest: string};
+        const manifest = verifyManifest(JSON.parse(row.manifest), id);
+        if (manifest.parent !== prev) badSnapshot();
+        prev = manifest.version;
+        files += exported.length;
+      }
+      checked.push({sourceId: id, revisions: releases.length, files, head: prev!});
+    }
+    return checked;
+  }
+
   head(source: string) {
     const row = this.db.prepare('SELECT manifest FROM releases WHERE source=? ORDER BY revision DESC LIMIT 1')
       .get(source) as {manifest: string} | undefined;
@@ -100,8 +134,13 @@ export class KnowledgeStore {
   private commit(source: string, base: string | null, files: PublicationFile[], origin: string, importing = false) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      if (importing && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='proposals'").get())
-        conflict('REVIEW_REQUIRED','已启用审核，请提交提案');
+      if (importing) {
+        const hasProposals = !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='proposals'").get();
+        const hasMembers = !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='members'").get();
+        const sealed = (hasProposals && !!this.db.prepare('SELECT 1 FROM proposals WHERE source=? LIMIT 1').get(source)) ||
+          (hasMembers && !!this.db.prepare('SELECT 1 FROM members WHERE source=? LIMIT 1').get(source));
+        if (sealed) conflict('REVIEW_REQUIRED','已启用审核，请提交提案');
+      }
       const release = this.prepare(source,base,files,origin)();
       this.db.exec('COMMIT');
       return release;
@@ -156,6 +195,24 @@ export class KnowledgeStore {
       return verifyBody(article, Buffer.from(row.body)).toString('base64');
     });
     const wire = Buffer.from(JSON.stringify({manifest, bodies}));
+    if (wire.length > wireLimit) badSnapshot();
+    return wire;
+  }
+
+  encodeDelta(baseVersion: string, manifest: Manifest) {
+    const row = this.db.prepare('SELECT manifest FROM releases WHERE source=? AND version=?').get(manifest.sourceId, baseVersion) as {manifest: string} | undefined;
+    if (!row) badSnapshot();
+    const baseManifest = verifyManifest(JSON.parse(row.manifest), manifest.sourceId);
+    const known = new Set(baseManifest.articles.map(a => a.sha256));
+    const get = this.db.prepare('SELECT body FROM blobs WHERE hash=?');
+    const bodies: Record<string, string> = {};
+    for (const article of manifest.articles) {
+      if (known.has(article.sha256) || Object.hasOwn(bodies, article.sha256)) continue;
+      const blob = get.get(article.sha256) as {body: Uint8Array} | undefined;
+      if (!blob) badSnapshot();
+      bodies[article.sha256] = verifyBody(article, Buffer.from(blob.body)).toString('base64');
+    }
+    const wire = Buffer.from(JSON.stringify({manifest, delta: true, base: baseVersion, bodies}));
     if (wire.length > wireLimit) badSnapshot();
     return wire;
   }

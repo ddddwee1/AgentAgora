@@ -1,5 +1,6 @@
 import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
+import { parse } from 'yaml';
 import { LibraryIdSchema } from '@agora/protocol';
 import { entryLimit, fileLimit, validPath } from '../library-files.js';
 import { invalid } from '../support.js';
@@ -11,6 +12,7 @@ export const isText = (bytes: Buffer) => isUtf8(bytes) && !bytes.includes(0);
 export const isArticle = (path: string) => path.startsWith('knowledge/') && path.endsWith('.md') && validPath(path);
 
 export type Article = {path: string; id: string; size: number; sha256: string};
+export type ArticleMeta = {id?: string; title?: string; kind?: string; tags: string[]; links: string[]};
 export type Manifest = {
   schema: 1;
   sourceId: string;
@@ -21,6 +23,19 @@ export type Manifest = {
   articles: Article[];
 };
 export type Snapshot = {manifest: Manifest; bodies: Buffer[]};
+export type DeltaSnapshot = {manifest: Manifest; delta: true; base: string; bodies: Record<string, Buffer>};
+
+export function parseArticleMeta(text: string): ArticleMeta {
+  const front = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
+  if (!front || front[1]!.length > 16384) return {tags: [], links: []};
+  try {
+    const fields = parse(front[1]!, {maxAliasCount: 0});
+    if (!fields || typeof fields !== 'object') return {tags: [], links: []};
+    const str = (v: unknown) => typeof v === 'string' && v.trim() ? v.trim().slice(0, 256) : undefined;
+    const list = (v: unknown) => Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && !!x.trim()).map(x => x.trim().slice(0, 128)).slice(0, 64) : [];
+    return {id: str(fields.id), title: str(fields.title), kind: str(fields.kind), tags: list(fields.tags), links: list(fields.links)};
+  } catch { return {tags: [], links: []}; }
+}
 
 export function badSnapshot(): never {
   invalid('LIBRARY_SNAPSHOT', '知识快照的来源、版本、目录或正文校验失败');
@@ -61,10 +76,24 @@ export function verifyBody(article: Article, bytes: Buffer) {
   return bytes;
 }
 
-export function decodeSnapshot(raw: Buffer, expected: string): Snapshot {
+export function decodeSnapshot(raw: Buffer, expected: string): Snapshot | DeltaSnapshot {
   if (raw.length > wireLimit || !isUtf8(raw)) badSnapshot();
   const value = JSON.parse(raw.toString());
   const manifest = verifyManifest(value?.manifest, expected);
+  if (value.delta === true) {
+    if (typeof value.base !== 'string' || !hash.test(value.base) || !value.bodies || typeof value.bodies !== 'object' || Array.isArray(value.bodies)) badSnapshot();
+    const needed = new Map<string, Article>();
+    for (const article of manifest.articles) needed.set(article.sha256, article);
+    const bodies: Record<string, Buffer> = {};
+    for (const [sha, body] of Object.entries(value.bodies as Record<string, unknown>)) {
+      const article = needed.get(sha);
+      if (!article || typeof body !== 'string') badSnapshot();
+      const bytes = Buffer.from(body, 'base64');
+      if (bytes.toString('base64') !== body) badSnapshot();
+      bodies[sha] = verifyBody(article, bytes);
+    }
+    return {manifest, delta: true, base: value.base, bodies};
+  }
   if (!Array.isArray(value.bodies) || value.bodies.length !== manifest.articles.length) badSnapshot();
   const bodies = manifest.articles.map((article, index) => {
     const body = value.bodies[index];

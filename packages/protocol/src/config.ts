@@ -9,18 +9,29 @@ const libraryAccess = z.array(z.object({
   workspace: z.string().min(1),
   projects: z.array(z.string().min(1)).optional(),
 }).strict()).refine(rows => new Set(rows.map(row => row.workspace)).size === rows.length);
+const knowledgeLimit = z.object({metric:z.string().min(1).max(48),op:z.enum(['<=','>=']),value:z.number().finite()}).strict();
 const knowledgeCase = z.object({
   id: LibraryIdSchema,
   check: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}\.(py|sh)$/),
   resource: z.string().regex(/^[\p{L}\p{N}][\p{L}\p{N}_.:-]{0,63}$/u),
   expects: z.record(z.string().min(1).max(100)).refine(env => Object.keys(env).length > 0),
   input: z.string().min(1).max(128).optional(),
-  limit: z.object({metric:z.string().min(1).max(48),op:z.enum(['<=','>=']),value:z.number().finite()}).strict().optional(),
+  limit: knowledgeLimit.optional(),
+  limits: z.array(knowledgeLimit).min(1).max(8).optional(),
 }).strict();
 export type KnowledgeCase = z.infer<typeof knowledgeCase>;
+const knowledgeReviewer = z.union([
+  ProductionEngineKindSchema,
+  z.object({
+    adapter: ProductionEngineKindSchema,
+    model: z.string().min(1).max(128).optional(),
+    effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
+  }).strict(),
+]);
+export type KnowledgeReviewer = z.infer<typeof knowledgeReviewer>;
 const knowledgePolicy = z.object({
   workspace:z.string().min(1), project:z.string().min(1), capture:z.boolean().optional(),
-  reviewers:z.array(ProductionEngineKindSchema).min(1).max(2).optional(),
+  reviewers:z.array(knowledgeReviewer).min(1).max(4).optional(),
   cases:z.array(knowledgeCase).max(64).refine(cs=>new Set(cs.map(c=>c.id)).size===cs.length).optional(),
 }).strict();
 export type KnowledgePolicy = z.infer<typeof knowledgePolicy>;

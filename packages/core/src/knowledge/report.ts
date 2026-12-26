@@ -5,15 +5,28 @@ import type { Job } from './assessment.js';
 import { verifyRegistration, type Observation, type Verification } from './verification.js';
 
 type Opinion={index:number;verdict:'pass'|'test'|'uncertain'|'block';note:string};
-function parseOpinions(text:string,indices:number[]) {
-  if (text.includes(clippedReply)) return [];
-  try {
-    const rows:Opinion[]=JSON.parse(text.trim().replace(/^\x60{3}(?:json)?\s*([\s\S]+?)\s*\x60{3}$/i,'$1'));
-    if (!Array.isArray(rows) || rows.length>indices.length ||
-        new Set(rows.map(r=>r.index)).size!==rows.length || rows.some(r=>!indices.includes(r.index) ||
-        !['pass','block','test','uncertain'].includes(r.verdict) || typeof r.note!=='string' || !r.note.trim() || r.note.length>500)) return [];
-    return rows;
-  } catch { return []; } // Incomplete or malformed answers give no coverage.
+function validOpinions(rows:unknown,indices:number[]):rows is Opinion[] {
+  return Array.isArray(rows) && rows.length<=indices.length &&
+    new Set(rows.map(r=>(r as Opinion)?.index)).size===rows.length &&
+    rows.every(r=>r && typeof r==='object' && indices.includes((r as Opinion).index) &&
+      ['pass','block','test','uncertain'].includes((r as Opinion).verdict) &&
+      typeof (r as Opinion).note==='string' && !!(r as Opinion).note.trim() && (r as Opinion).note.length<=500);
+}
+function parseOpinions(text:string,indices:number[]):{rows:Opinion[];parseError?:string} {
+  if (text.includes(clippedReply)) return {rows:[],parseError:'评审输出被截断，无法解析'};
+  const trimmed=text.trim();
+  const candidates:string[]=[trimmed.replace(/^\x60{3}(?:json)?\s*([\s\S]+?)\s*\x60{3}$/i,'$1')];
+  const fenced=[...trimmed.matchAll(/\x60{3}(?:json)?\s*(\[[\s\S]*?\])\s*\x60{3}/gi)].map(m=>m[1]!);
+  if (fenced.length===1) candidates.push(fenced[0]!);
+  const first=trimmed.indexOf('['), last=trimmed.lastIndexOf(']');
+  if (first>=0 && last>first) candidates.push(trimmed.slice(first,last+1));
+  for (const raw of new Set(candidates)) {
+    try {
+      const parsed=JSON.parse(raw);
+      if (validOpinions(parsed,indices)) return {rows:parsed};
+    } catch { /* try next candidate */ }
+  }
+  return {rows:[],parseError:'评审输出不是有效的 JSON 裁决数组'};
 }
 
 export function assessmentReport(store:WorkspaceStateStore,job:Job,current:boolean,head:string|null) {
@@ -31,9 +44,11 @@ export function assessmentReport(store:WorkspaceStateStore,job:Job,current:boole
     const art=delivery(taskId);
     const verified=art && store.getSetting('kb.read:'+art.attemptId)===hash && art.checksPassed!==false;
     const flags=facts.get(taskId)?.assessment;
+    const parsed=verified ? parseOpinions(store.readEvidence(art) ?? '',indices) : {rows:[] as Opinion[]};
     return {taskId,agentId,engineKind,model,status:store.getTask(taskId)?.status,flags,
       evidenceRef:art?.artifactId,attemptId:art?.attemptId,indices,
-      rows:verified ? parseOpinions(art.evidence ?? '',indices) : []};
+      ...(parsed.parseError && {parseError:parsed.parseError}),
+      rows:parsed.rows};
   });
   const tests=tasks.flatMap(task=>{
     const v=store.getSetting<Verification>('kb.check:'+task.taskId);
@@ -52,7 +67,8 @@ export function assessmentReport(store:WorkspaceStateStore,job:Job,current:boole
     const state=stale ? '已过期' : waiting || (task.status==='running' ? '实测中' : passed ? '实测通过' :
       receipt?.status==='failed' ? '实测失败' : '未实测');
     return [{state,caseId:v.spec.id,taskId:task.taskId,resource:v.spec.resource,script:v.script,version:v.head,
-      attemptId:observation?.attemptId,evidenceRef:art?.artifactId,receipt}];
+      attemptId:observation?.attemptId,evidenceRef:art?.artifactId,receipt,
+      ...(!passed && observation?.diagnostic && {diagnostic:observation.diagnostic})}];
   });
   // A completion marker covers the whole batch. It can veto readiness, but it
   // cannot identify which particular article has a counterexample.

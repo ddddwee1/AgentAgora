@@ -122,14 +122,16 @@ agora-knowledge revoke "$STATE" general alice
 
 | 目的 | 示例 |
 |---|---|
-| 从当前项目的 `.agora/knowledge/guide.md` 提审 | `/library submit knowledge/guide.md --source general --message "补充验收流程"` |
+| 从当前项目的 `.agora/knowledge/guide.md` 提审 | `/library submit knowledge/guide.md --source general --message "补充验收流程" [--description "详细说明"]` |
+| 提议删除已发布文档 | `/library delete knowledge/old.md --source general --message "已由新版替代"` |
 | 查看提案列表 | `/library review --source general` |
 | 发起技术评审 | `/library assess <提案ID> --source general --double` |
 | 对照原文与新正文 | `/library review <提案ID> --source general` |
-| 批准他人提案或管理员自审 | `/library approve <提案ID> --source general --message "已验证流程"` |
+| 批准他人提案或管理员自审（无文件冲突可加 `--rebase`） | `/library approve <提案ID> --source general --message "已验证流程" [--rebase]` |
 | 驳回 | `/library reject <提案ID> --source general --message "缺少复现步骤"` |
 | 撤回本人的待审提案 | `/library withdraw <提案ID> --source general --message "修订后再提交"` |
 | 管理员直接准入 | `/library admit knowledge/guide.md --source general --message "已核对记录，直接发布"` |
+| 忽略本机已处理的知识候选 | `/library dismiss <候选ID> --project main --message "已归档"` |
 
 `--project` 可以选定项目。提交和直接准入只读取该项目 `.agora/knowledge/` 下的 Markdown 草稿，按相同路径新增或更新整篇正文。提案固定到当前本机快照，版本过期时先同步并核对新正文。`approve`、`reject` 和 `withdraw` 会读取服务端对应提案摘要，还可附加 `--ref <fingerprint>` 核对之前查看的内容。审批完成后本机自动尝试同步，若同步失败，只需重试 `/library sync`，无需重复发布。
 
@@ -145,7 +147,7 @@ agora-knowledge revoke "$STATE" general alice
 /library review <提案ID> --source general --project main
 ```
 
-`review` 只查看材料和本机记录。`assess` 向已配置的模型发送所选文档的路径和前后正文，先检查疑似凭据、本机路径或原始日志。发送前请确认材料可提供给这些模型。普通小批次默认一人，有环境声明、删除或 `--double` 时要求两位。默认依次取开发者、Chief 和项目负责人预设中的不同引擎，可用本机 `reviewers` 限定。缺一位会显示覆盖不足。模型分别审阅，程序逐篇汇总。发现分歧时保留所有意见，可用 `--double --fresh` 再做一轮。一个批次最多 8 篇，编码后最多 64 KiB，一次最多 8 批，超出标为未覆盖，请拆分重试。
+`review` 只查看材料和本机记录。`assess` 向已配置的模型发送所选文档的路径和前后正文（大篇编辑自动改发紧凑差异与新正文），先检查疑似凭据、本机路径或原始日志并指出具体行号。发送前请确认材料可提供给这些模型。普通小批次默认一人，有环境声明、删除或 `--double` 时要求两位。默认依次取开发者、Chief 和项目负责人预设中的不同引擎，可用本机 `reviewers` 限定（支持引擎名或 `{adapter, model, effort}` 结构化配置，便于单引擎双模型双评）。缺一位会显示覆盖不足。模型分别审阅，程序逐篇汇总（自动还原被截断的长答复并标记格式异常）。发现分歧时保留所有意见，可用 `--double --fresh` 再做一轮。一个批次最多 8 篇，编码后最多 64 KiB，一次最多 8 批，超出标为未覆盖，请拆分重试。
 
 重复发起会复用同一评审，结束后加 `--fresh` 可重新跑。评审结束或取消后清理临时材料副本。审阅报告和模型会话按正常任务规则留存。查看时重新对照内容、基版本、项目代次和提案状态。只有评审意见完整、无阻断、必需实测都通过时才可交人工决定。缺少设备或版本不符时保留文档意见。在其他机器或工作区看不到本机评审，外部实测报告可在文首 YAML 中写 `externalEvidence: {source: report-1, input: shapes-v1}`。报告会单列出处和输入，供人工核对。**提案仍整份批准或驳回。评审不会自动发布。**
 
@@ -166,7 +168,7 @@ policies:
         limit: {metric: max_abs_error, op: "<=", value: 0.001}
 ```
 
-正常开发交付可附一条短候选，带结论、适用条件、依据、反例和旧知识 ID。用 `/library list --scope project --project main` 查看当前项目最近 100 条候选中的有效交付。它们只在本机，不会写入草稿或共享库。用 `/task report <任务ID>` 回查依据。可请有写权限的 Chief 将所选候选整理成 `.agora/knowledge/` 下的草稿，遇到与旧结论冲突的证据请保留双方依据。提审前按需评审一篇或多篇。
+正常开发交付可附 0 至 3 条短候选，带结论、适用条件、依据、反例和旧知识 ID。用 `/library list --scope project --project main` 查看当前项目待处理的有效候选（加 `--all` 可查看已忽略或已整理的候选，`/library dismiss <ID>` 忽略，提审时带 `--candidate <ID>` 自动标为已整理）。它们只在本机，不会写入草稿或共享库；阅读带有本机反例候选的旧知识时会自动附带本机提醒。用 `/task report <任务ID>` 回查依据。可请有写权限的 Chief 将所选候选整理成 `.agora/knowledge/` 下的草稿，遇到与旧结论冲突的证据请保留双方依据。提审前按需评审一篇或多篇。
 
 ```text
 /library assess knowledge/a.md knowledge/b.md --source general
@@ -191,7 +193,7 @@ requires: {case: tiling-precision, device: Ascend950, cann: "expected-version", 
 {"caseId":"tiling-precision","status":"passed","env":{"device":"Ascend950","cann":"expected-version"},"input":"shapes-v1","criterion":"max_abs_error <= 0.001","metric":"max_abs_error","value":0.0003}
 ```
 
-回执须为 8 KiB 以内的普通 JSON 文件，状态为 `passed`、`failed` 或 `untested`。主机核对执行结果、环境、输入、判据、版本和脚本。可选的 `limit` 用 `<=` 或 `>=` 限制指标。只有退出码成功、状态和约束匹配、提交及脚本未变才计为通过。脚本正常退出却只打印 SKIP、缺回执、设备不符或结果未知都不算通过。用例本身是否足以证明主张需要审阅者判断。改动脚本后需重新登记并重测。
+回执须为 8 KiB 以内的普通 JSON 文件，状态为 `passed`、`failed` 或 `untested`。主机核对执行结果、环境、输入、判据、版本和脚本。验证任务直接执行已登记脚本，不拉起模型会话，且忽略 `.agora/knowledge/` 下尚未提交的草稿；支持为非根项目目录登记各自脚本。无 `limit` / `limits` 约束的功能用例可省略 `metric` 和 `value`；配置 `limit` 或 `limits` 数组时支持多指标 `<=` / `>=` 校验。只有退出码成功、状态和约束匹配、提交及脚本未变才计为通过。脚本正常退出却只打印 SKIP、缺回执、设备不符或结果未知都不算通过，并在本机报告中给出脱敏后的失败诊断。用例本身是否足以证明主张需要审阅者判断。改动脚本后需重新登记并重测。
 
 ### 网页操作
 
@@ -217,6 +219,8 @@ agora-knowledge approve ./bob-general.json "$ID" "$FINGERPRINT" "已复核证据
 ### 历史与恢复
 
 ```sh
+agora-knowledge libraries "$STATE"
+agora-knowledge verify "$STATE"
 agora-knowledge history "$STATE" general
 agora-knowledge export "$STATE" general 1 ./edition
 ```
@@ -259,6 +263,6 @@ node packages/cli/dist/knowledge.js history "$STATE" ascend
 
 ## 一致性和容量
 
-每库当前版最多 4096 篇，正文共 8 MiB，单篇 128 KiB，传输包最多 16 MiB。版本不变时返回 304，变化时下载整版，客户端核对库名、修订、版本摘要、路径、字节数和每篇 SHA-256 后在事务中切换。版本引用只允许核对本机当前版本，历史复核由维护者导出对应修订。普通检索词和未提交的项目草稿留在本机。主动提交提案时，服务会收到拟议正文和审核意见。
+每库当前版最多 4096 篇，正文共 8 MiB，单篇 128 KiB，传输包最多 16 MiB。版本不变时返回 304，变化时支持 `X-Agora-Delta: 1` 增量拉取变更块与 gzip 压缩，服务端按版本缓存完整快照编码。客户端核对库名、修订、版本摘要、路径、字节数和每篇 SHA-256 后在事务中切换，并同步维护本机 SQLite FTS5 全文索引（含中文双字索引）、元数据表与反向引用表。版本引用只允许核对本机当前版本，历史复核由维护者导出对应修订。普通检索词和未提交的项目草稿留在本机。主动提交提案时，服务会收到拟议正文和审核意见。
 
-跨库查找按库轮流读取，共用 4096 项、8 MiB 和 8 秒预算，最多返回 20 个命中。标题优先，其次是同一行包含所有关键词的段落，再看关键词密度。查看结果中的 `sources`、`partial` 和 `truncated`，必要时用 `--source` 或 `--prefix` 缩小范围。`--prefix knowledge/collaboration` 只匹配该目录下的文档。目录清单每次最多展示 200 项。
+跨库查找按库轮流读取，共用 4096 项、8 MiB 和 8 秒预算，最多返回 20 个命中。支持 `--tag`、`--kind` 按元数据筛选，支持 `read --id <docId>` 按稳定文档 ID 读取并自动附带反向引用与本机反例候选提醒；标题和精准命中优先，其次看关键词密度与 BM25 得分。查看结果中的 `sources`、`partial` 和 `truncated`，必要时用 `--source` 或 `--prefix` 缩小范围。`--prefix knowledge/collaboration` 只匹配该目录下的文档。目录清单每次最多展示 200 项。

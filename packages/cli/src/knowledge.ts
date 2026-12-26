@@ -8,6 +8,8 @@ import { LibraryIdSchema, LibraryRegistrySchema } from '@agora/protocol';
 // Membership and archive export require filesystem administration on the host.
 // A member file is scoped to an origin and a library. Never print its token.
 const help = [
+  'agora-knowledge libraries <state>',
+  'agora-knowledge verify <state> [library]',
   'agora-knowledge init|history|token|members <state> <library>',
   'agora-knowledge export <state> <library> <revision> <new-directory>',
   'agora-knowledge grant <state> <library> <member> contributor|reviewer|admin <origin> <new-key-file>',
@@ -82,6 +84,17 @@ function admin([action, directory, id, arg, target, origin, keyFile, ...extra]: 
     process.once('SIGTERM', stop);
     process.once('SIGINT', stop);
     return;
+  }
+  if (action === 'libraries' && !id) {
+    if (!lstatSync(path).isFile()) throw new Error('知识库不存在');
+    const store = new KnowledgeStore(path, true);
+    try { return print(store.libraries()); } finally { store.close(); }
+  }
+  if (action === 'verify' && !arg) {
+    if (id && !LibraryIdSchema.safeParse(id).success) throw new Error(help);
+    if (!lstatSync(path).isFile()) throw new Error('知识库不存在');
+    const store = new KnowledgeStore(path, true);
+    try { return print(store.verifyAll(id)); } finally { store.close(); }
   }
   if (!id || !LibraryIdSchema.safeParse(id).success) throw new Error(help);
   if (action === 'token' && !arg) {

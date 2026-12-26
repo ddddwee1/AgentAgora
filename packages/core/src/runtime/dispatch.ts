@@ -190,7 +190,7 @@ export class TurnDispatcher {
   // Claim the session and pool before waiting for resident capacity. No attempt
   // or turn accounting is consumed while a previous resident is still shutting down.
   private async reserve(hostSessionId: string, task?: {
-    targetDir: string | null; waveId: string; taskId: string;
+    targetDir: string | null; waveId: string; taskId: string; resident?: boolean;
   }) {
     const { sessions } = this.hooks;
     const { scheduler, lockManager } = this.host;
@@ -223,7 +223,7 @@ export class TurnDispatcher {
       scheduler.releaseSlot(pool, leaseId);
     };
     try {
-      const unpin = await scheduler.reserveResidentSlot(hostSessionId);
+      const unpin = task?.resident === false ? () => {} : await scheduler.reserveResidentSlot(hostSessionId);
       const abandon = () => {
         unpin();
         release();
@@ -288,10 +288,28 @@ export class TurnDispatcher {
 
     const principal = store.getPrincipal(taskBefore.assignee);
     if (!principal || !principal.active) deny(`Assignee "${taskBefore.assignee}" is not an active principal`);
-    this.host.models.requireReady(principal.agentId, wave.waveId);
+    const proof = store.getSetting<import('../knowledge/verification.js').Verification>('kb.check:' + taskId);
+    if (!proof) this.host.models.requireReady(principal.agentId, wave.waveId);
     if (principal.role !== 'chief' && principal.projectId !== taskBefore.projectId)
       deny('执行人不属于当前项目');
-    const { binding, provider } = this.binding(principal.agentId);
+    const localProvider = {
+      engineKind: 'codex-app-server',
+      cancelTurn: async () => {},
+      closeSession: async () => {},
+      steerTurn: async () => 'rejected',
+    } as unknown as AgentSessionProvider;
+    const { binding, provider } = proof
+      ? {
+          binding: this.hooks.agentBindings.get(principal.agentId) ?? {
+            agentId: principal.agentId,
+            engineKind: 'codex-app-server' as const,
+            permissionMode: 'plan' as const,
+            model: undefined,
+            effort: undefined,
+          },
+          provider: localProvider,
+        }
+      : this.binding(principal.agentId);
 
     const hostSessionId = `${this.host.workspaceId}:${principal.agentId}`;
     const targetDir = this.hooks.resolveEffectiveTargetDir(taskBefore, principal);
@@ -317,7 +335,7 @@ export class TurnDispatcher {
     }
 
     const { leaseId, ownerToken, pool, abandon, unpin } = await this.reserve(hostSessionId, {
-      targetDir, waveId: wave.waveId, taskId,
+      targetDir, waveId: wave.waveId, taskId, resident: !proof,
     });
     let releaseResidentReservation: (() => void) | null = unpin;
 
@@ -596,10 +614,40 @@ export class TurnDispatcher {
           `Adopted dependency target state changed before prompt build for task "${taskId}"; rolling back stale initial dispatch`,
         );
       }
-      const prior = sessions.boundSessions.get(hostSessionId);
-      const bound = await sessions.ensureSessionOpenWithReservedSlot(principal, binding, provider,
-        hostSessionId, releaseResidentReservation, activeExec.abortController.signal, activeExec);
+      const prior = proof ? undefined : sessions.boundSessions.get(hostSessionId);
+      const bound: BoundSessionRecord = proof
+        ? {
+            principalGeneration: principal.generation,
+            binding,
+            readOnlySession: false,
+            setupOnly: false,
+            isolationKey: 'local-check:' + taskId,
+            sessionProfile: 'task_exec',
+            hostSessionId,
+            provider,
+            openResult: {
+              nativeSessionId: 'check:' + taskId,
+              connectionInstanceId: 'local-check',
+              connectionGeneration: 0,
+              resumed: false,
+              capabilities: {
+                engineKind: binding.engineKind,
+                engineVersion: 'local-check',
+                platform: process.platform,
+                requestedIsolationMode: 'write-sandboxed',
+                verifiedWriteIsolation: 'enforced',
+                verifiedReadIsolation: 'enforced',
+                steer: false,
+                interactiveApproval: false,
+                degradationNotices: [],
+              },
+            },
+            cwd: targetDir ?? store.getSetting<string>('root') ?? process.cwd(),
+          }
+        : await sessions.ensureSessionOpenWithReservedSlot(principal, binding, provider,
+            hostSessionId, releaseResidentReservation, activeExec.abortController.signal, activeExec);
       boundRecord = bound;
+      releaseResidentReservation?.();
       releaseResidentReservation = null;
       // The engine started while the Daemon began to stop, or to upgrade: the turn waits, and nothing is lost.
       this.hooks.ensureReady();
@@ -713,8 +761,7 @@ export class TurnDispatcher {
         '\n仅当本任务已全部完成，在最终答复末尾另起一行原样写 ' + completionLine(taskId) +
         '。可附验收标记。进度、等待、阻塞时不要写此行。' : '');
       // The verifier uses normal dispatch ownership, cancellation and resource leases.
-      // Only the registered script runs. No model receives the article or the check log here.
-      const proof=store.getSetting<import('../knowledge/verification.js').Verification>('kb.check:'+taskId);
+      // Only the registered script runs. No model session opens and no model sees the article or log.
       const verify=this.host.verifyCurrentTask.bind(this.host);
       async function* checkTurn(name:string):AsyncGenerator<AgoraEvent> {
         let answer='已执行登记用例，请查阅实测回执。';

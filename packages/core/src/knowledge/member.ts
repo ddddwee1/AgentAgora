@@ -3,9 +3,9 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { LibraryMount } from '@agora/protocol';
 import { conflict, deny, invalid } from '../support.js';
-import { type Material, assertRef, checkMaterial, draftMaterial, unsafeKnowledge } from './material.js';
+import { type Material, assertRef, checkMaterial, deleteMaterial, draftMaterial, unsafeKnowledge } from './material.js';
 
-export const memberActions = new Set(['submit','admit','queue','review','approve','reject','withdraw']);
+export const memberActions = new Set(['submit','admit','delete','queue','review','approve','reject','withdraw']);
 
 // The daemon resolves both the origin and the key locally. MCP only gets a
 // separate contributor identity; it cannot open the operator's review profile.
@@ -25,16 +25,22 @@ function credential(home: string, source: LibraryMount, agent: boolean) {
 export async function memberRequest(home: string, sources: LibraryMount[], args: Record<string, unknown>,
   agent: boolean, draftRoot: string | undefined, signal: AbortSignal, check: () => void, onSubmission?:(m:Material,p:Record<string,unknown>)=>void,
   beforeAdmission?:(m:Material)=>Promise<string>) {
-  const {sourceId,action,path,message,proposalId,ref} = args;
+  const {sourceId,action,path,message,proposalId,ref,description,rebase} = args;
   const source = sources.find(s => s.id === sourceId);
   if (!source) invalid('LIBRARY_ID','请用 --source 指定当前可用的库');
-  const draft = action === 'submit' || action === 'admit';
+  const draft = action === 'submit' || action === 'admit' || action === 'delete';
   const decide = action === 'approve' || action === 'reject' || action === 'withdraw';
   if (agent && action !== 'submit') deny('Chief 只可提交待审提案');
   const allowed = ['action','sourceId','scope','commandId',...(agent ? [] : ['workspaceId','projectId','operatorId']),
-    ...(draft ? ['path','paths','ref','message'] : decide ? ['proposalId','ref','message'] : action === 'review' ? ['proposalId'] : [])];
+    ...(draft ? ['path','paths','ref','message','title','description','candidateId'] : decide ? ['proposalId','ref','message',...(action === 'approve' ? ['rebase'] : [])] : action === 'review' ? ['proposalId'] : [])];
   if (Object.keys(args).some(k => !allowed.includes(k))) invalid('INVALID_LIBRARY_ACTION','请检查提审或审核命令的参数');
-  if ((draft || decide) && (typeof message !== 'string' || !message.trim()))
+  if (rebase !== undefined && typeof rebase !== 'boolean') invalid('INVALID_PROPOSAL','rebase 须为布尔值');
+  if (description !== undefined && (typeof description !== 'string' || description.length > 2000))
+    invalid('INVALID_PROPOSAL','提案说明应为 2000 字以内的文本');
+  const note = typeof message === 'string' ? message.replace(/\s+/g, ' ').trim() : '';
+  const explicitTitle = typeof args.title === 'string' ? args.title.replace(/\s+/g, ' ').trim() : '';
+  const desc = typeof description === 'string' && description.trim() ? description.trim() : undefined;
+  if ((draft || decide) && !note)
     invalid('INVALID_PROPOSAL','请用 --message 说明改动或审核理由');
   if ((decide || proposalId !== undefined) && (typeof proposalId !== 'string' ||
       !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(proposalId)))
@@ -57,22 +63,30 @@ export async function memberRequest(home: string, sources: LibraryMount[], args:
   let result: Record<string,unknown>;
   let technical:string|undefined;
   if (draft) {
-    if (!draftRoot || (path!==undefined && args.paths!==undefined)) invalid('INVALID_LIBRARY_PATH','请选择一组项目草稿');
-    const selected = await draftMaterial(home,source,draftRoot,args.paths ?? [path],signal);
+    if (path!==undefined && args.paths!==undefined) invalid('INVALID_LIBRARY_PATH','请选择一组文档路径');
+    let selected: Material;
+    if (action === 'delete') {
+      selected = deleteMaterial(home, source, args.paths ?? [path]);
+    } else {
+      if (!draftRoot) invalid('INVALID_LIBRARY_PATH','请选择一组项目草稿');
+      selected = await draftMaterial(home,source,draftRoot,args.paths ?? [path],signal);
+    }
     assertRef(ref,selected.ref);
     checkMaterial(selected);
-    if (unsafeKnowledge('proposal',String(message))) deny('请先将提案说明脱敏');
+    const title = action === 'admit' ? (explicitTitle || (note.length > 160 ? note.slice(0, 159) + '…' : note)) : (explicitTitle || note);
+    if (unsafeKnowledge('proposal', title) || unsafeKnowledge('proposal', note) || (desc && unsafeKnowledge('proposal', desc)))
+      deny('请先将提案说明脱敏');
     if (action==='admit') technical=await beforeAdmission?.(selected);
-    const body = {base:selected.base,title:message,changes:selected.changes.map(({path,content})=>({path,content}))};
-    result = action === 'admit' ? await request('admissions',{...body,reason:message}) : await request('proposals',body);
-    if (action==='submit') onSubmission?.(selected,result);
+    const body = {base:selected.base,title,...(desc && {description:desc}),changes:selected.changes.map(({path,content})=>({path,content}))};
+    result = action === 'admit' ? await request('admissions',{...body,reason:note}) : await request('proposals',body);
+    if (action==='submit' || action==='delete') onSubmission?.(selected,result);
   } else {
     const route = proposalId ? 'proposals/' + proposalId : 'proposals';
     const detail = await request(route);
     if (proposalId && detail.id!==proposalId) conflict('STALE_DECISION','提案 ID 不一致');
     if (decide) {
       if (ref !== undefined && ref !== detail.fingerprint) conflict('STALE_DECISION','提案摘要不符，请重新核对');
-      result = await request(route,{action,reason:message,fingerprint:detail.fingerprint});
+      result = await request(route,{action,reason:note,fingerprint:detail.fingerprint,...(rebase ? {rebase:true} : {})});
     } else {
       check();
       result = detail;

@@ -1,4 +1,4 @@
-import { readReceipt, type Verification, type Receipt } from '../knowledge/verification.js';
+import { inspectReceipt, registeredChecks, type Verification, type Receipt } from '../knowledge/verification.js';
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -47,9 +47,13 @@ export function allowedChecks(root:string, includeScripts=false) {
 
 // Reuse only clean, identical committed source in this checkout and this wave.
 // Never infer checks from prose, a dirty tree, a previous workspace or an exit signal.
-export async function cleanHead(dir: string, signal: AbortSignal) {
+export async function cleanHead(dir: string, signal: AbortSignal, ignoreKnowledgeDrafts = false) {
   const state = await observeCheckout(dir, signal);
-  return state?.paths.size === 0 ? state.head ?? null : null;
+  if (!state) return null;
+  if (state.paths.size === 0) return state.head ?? null;
+  if (ignoreKnowledgeDrafts && [...state.paths].every(p => p.startsWith('.agora/knowledge/')))
+    return state.head ?? null;
+  return null;
 }
 
 // Only ordinary reviews can run registered checks in a disposable copy.
@@ -70,19 +74,20 @@ export function taskChecks(store:WorkspaceStateStore, task:StoredTask, readOnly:
   return Object.keys(scripts).filter(name=>checkNames.some(k=>k===name) || (!readOnly && recipe.test(name)));
 }
 
-export interface CheckResult { receipt?:Receipt; name: string; ok: boolean; output: string; version: string | null; reused?: boolean; isolated?: boolean }
+export interface CheckResult { receipt?:Receipt; diagnostic?:string; name: string; ok: boolean; output: string; version: string | null; reused?: boolean; isolated?: boolean }
 
 export async function runCheck(store: WorkspaceStateStore, cwd: string, waveId: string,
   name: string, signal: AbortSignal, fresh: boolean, isolated = false,
   retain?: (log:string, truncated:boolean)=>void, proof?:Verification): Promise<CheckResult> {
   const sourceScript = !isolated && recipe.test(name) ? script(cwd,name) : undefined;
   if (!sourceScript && !checkNames.some(entry=>entry===name)) invalid('UNKNOWN_CHECK','请选择已登记的检查');
-  const approved = store.getSetting<Record<string,string>>('local.checks');
+  const canonical = realpathSync(cwd);
+  const approved = proof ? registeredChecks(store, canonical) : store.getSetting<Record<string,string>>('local.checks');
   if (!approved?.[name] ||
-      realpathSync(cwd) !== store.getSetting('root') || (sourceScript ? digest(sourceScript) : allowedChecks(cwd)[name]) !== approved[name])
+      (!proof && canonical !== store.getSetting('root')) || (sourceScript ? digest(sourceScript) : allowedChecks(cwd)[name]) !== approved[name])
     deny('本机未授权此项目脚本，或脚本已变化');
   const source = cwd;
-  const version = await cleanHead(source, signal);
+  const version = await cleanHead(source, signal, !!proof);
   if (proof && (!sourceScript || !fresh || !version || version!==proof.head || approved[name]!==proof.script || name!==proof.spec.check))
     deny('验证要求已登记脚本和未变化的干净提交');
   if (isolated && (!version || (await gitRead(source, ['rev-parse','--show-toplevel'],signal)).trim() !== source))
@@ -153,16 +158,22 @@ export async function runCheck(store: WorkspaceStateStore, cwd: string, waveId: 
         resolve({name,ok,output:!ok && failure && !tail.includes(failure) ? failure+'\n…\n'+tail.slice(-1616) : tail,version:null,isolated});
       });
     });
-    if (version && await cleanHead(cwd, signal) === version && (!isolated || await cleanHead(source, signal) === version))
+    if (version && await cleanHead(cwd, signal, !!proof) === version && (!isolated || await cleanHead(source, signal) === version))
       result.version = version;
     if (isolated && !result.version) { result.ok = false; result.output += '\n版本变化，不能据此确认当前版本通过。'; }
     if (sourceScript && script(source,name)!==sourceScript) {
       result.ok=false; result.version=null; result.output='检查脚本已变化，请重新登记并核验。';
     }
     if (proof) {
-      result.receipt=readReceipt(receipt,proof.spec);
-      result.ok=result.ok && result.version===proof.head && result.receipt?.status==='passed';
-      result.output=result.ok ? '登记用例通过' : result.receipt?.status==='failed' ? '实测失败' : '未实测或回执无效';
+      const exitOk = result.ok;
+      const inspected = inspectReceipt(receipt, proof.spec);
+      result.receipt = inspected.receipt;
+      result.ok = exitOk && result.version === proof.head && result.receipt?.status === 'passed';
+      result.diagnostic = result.ok ? undefined :
+        result.version !== proof.head ? '验证期间工作区提交或草稿外文件发生变化' :
+        !exitOk ? (inspected.reason ? '脚本非零退出 · ' + inspected.reason : '脚本非零退出') :
+        inspected.reason ?? '回执未通过校验';
+      result.output = result.ok ? '登记用例通过' : result.receipt?.status === 'failed' ? '实测失败' : '未实测或回执无效';
     }
     if (!sourceScript) store.setSetting(key, result.ok && result.version ? { ...result, output:'',environment } : undefined);
     return result;

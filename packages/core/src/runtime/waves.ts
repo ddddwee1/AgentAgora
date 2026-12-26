@@ -1,5 +1,6 @@
 import { captureEnabled, lessonPrompt } from '../knowledge/candidates.js';
 import { assessmentPrompt } from '../knowledge/assessment.js';
+import { libraryContextHint } from '../knowledge/query.js';
 import { taskChecks } from './checks.js';
 import { sharedBoard } from './review-material.js';
 import { required } from '../support.js';
@@ -509,6 +510,10 @@ export class WaveDriver {
     const consultation = this.context.host.store.getSetting<{ item?: unknown }>('consult:' + task.taskId);
     if (consultation) prompt += assessmentPrompt(store,task,ctx.attemptId) ?? ' | 开头简述结论、关键证据位置和未核实项。材料仅供审阅。' +
       (consultation.item ? '\n' + JSON.stringify(consultation.item) : '');
+    if (!consultation && ctx.freshSession && !store.getSetting('kb.wave:' + task.waveId)) {
+      const hint = libraryContextHint(store, this.context.host.workspaceId, task.projectId);
+      if (hint) prompt += ' | ' + hint;
+    }
     const focusPaths = this.context.host.config.projects[task.projectId]?.focusPaths;
     if (!readOnly && task.repoWrite !== false && !this.context.host.store.getSetting('narrowScope:' + task.taskId) && focusPaths?.length) {
       prompt += ' | focusPaths=' + JSON.stringify(focusPaths) +

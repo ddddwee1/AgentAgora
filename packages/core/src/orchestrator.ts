@@ -992,7 +992,8 @@ export class AgoraOrchestrator {
         proof ? undefined : (output,truncated)=>this.checkLogs.set(task.taskId,{waveId:task.waveId,revision:task.revision,name,output,truncated}), proof);
       if (proof && !exec.abortController.signal.aborted) {
         verifyRegistration(this.store,task,proof);
-        this.store.setSetting('kb.observation:'+task.taskId,{attemptId:exec.attemptId,ok:result.ok,version:result.version,receipt:result.receipt});
+        this.store.setSetting('kb.observation:'+task.taskId,{attemptId:exec.attemptId,ok:result.ok,version:result.version,receipt:result.receipt,
+          ...(result.diagnostic && {diagnostic:result.diagnostic})});
       }
       (exec.checks ??=new Map()).set(name,{ok:result.ok,version:result.version});
       this.store.setSetting('checkResult:'+task.taskId,{name,ok:result.ok,reused:!!result.reused});

@@ -28,12 +28,24 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
   };
   switch (method) {
     case 'workspace.checks': {
+      const workspaceRoot = store.getSetting<string>('root')!;
       if (p.refresh === true) {
         if (store.listPrincipals().some(m => ws.isAgentBusy(m.agentId)) || store.listDirectoryLocks().length)
           throw new Error('请在工作区空闲后刷新检查脚本');
-        store.setSetting('local.checks', allowedChecks(store.getSetting<string>('root')!,true));
+        store.setSetting('local.checks', allowedChecks(workspaceRoot,true));
+        for (const proj of store.listProjects('active')) {
+          if (proj.rootDir !== workspaceRoot)
+            store.setSetting('local.checks:' + proj.rootDir, allowedChecks(proj.rootDir, true));
+        }
       }
-      return { workspaceId, checks: Object.keys(store.getSetting('local.checks') ?? {}) };
+      const projectChecks: Record<string, string[]> = {};
+      for (const proj of store.listProjects('active')) {
+        if (proj.rootDir === workspaceRoot) continue;
+        const found = Object.keys(store.getSetting<Record<string,string>>('local.checks:' + proj.rootDir) ?? {});
+        if (found.length) projectChecks[proj.projectId] = found;
+      }
+      return { workspaceId, checks: Object.keys(store.getSetting('local.checks') ?? {}),
+        ...(Object.keys(projectChecks).length ? { projectChecks } : {}) };
     }
     case 'remote.receipt': return store.remoteReceipt(actorKey, p);
     case 'workspace.consult': return (async () => {

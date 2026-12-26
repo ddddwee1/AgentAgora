@@ -38,5 +38,19 @@ pre{white-space:pre-wrap;tab-size:4;margin:12px 0 0;padding:15px;background:#f5f
 .compare div:only-child{grid-column:1/-1}
 .compare del,.compare ins{display:block;text-decoration:none;border-radius:4px}
 .compare del{background:#ffe4de}.compare ins{background:#d5f0df}
+.diff{margin-top:12px;border:1px solid var(--line);border-radius:9px;overflow:auto;max-height:65vh;background:#fafbfa;font:13.5px/1.65 ui-monospace,Menlo,monospace}
+.diff-hunk{background:#e7efec;color:var(--green);padding:4px 12px;font-size:.82rem;border-top:1px solid var(--line)}
+.diff-hunk:first-child{border-top:0}
+.diff-line{display:grid;grid-template-columns:24px 1fr;padding:1px 10px;white-space:pre-wrap;overflow-wrap:anywhere}
+.diff-del{background:#ffe8e3;color:#7a2112}.diff-ins{background:#ddf3e4;color:#0e472d}.diff-ctx{color:var(--ink)}
+.diff-sign{user-select:none;opacity:.7}
+.md{margin-top:14px;line-height:1.75;color:var(--ink)}.md h1,.md h2,.md h3,.md h4{margin:16px 0 8px;color:var(--ink)}
+.md p,.md ul,.md blockquote{margin:8px 0;color:var(--ink)}.md ul{padding-left:22px}.md blockquote{border-left:3px solid var(--green);padding-left:12px;color:var(--muted)}
+.md code{background:#edf2ef;padding:1px 5px;border-radius:4px;font:13.5px ui-monospace,Menlo,monospace}.md pre code{background:none;padding:0}
+.md-meta{background:#f1f6f4;border:1px solid var(--line);border-radius:8px;padding:10px 14px;font:13px/1.6 ui-monospace,Menlo,monospace;color:var(--muted);margin-bottom:12px;white-space:pre-wrap}
+.change-card{border:1px solid var(--line);border-radius:11px;padding:16px;margin-top:14px;background:#fbfcfa}
+.change-head{display:flex;justify-content:space-between;align-items:center;gap:10px}.change-head label{margin:0}
+.desc-box{white-space:pre-wrap;background:#f5f8f6;border-left:3px solid var(--green);padding:10px 14px;border-radius:6px;margin-top:12px;color:var(--ink)}
+#description{min-height:84px}
 summary{cursor:pointer;font-weight:600}#reason{min-height:74px}
 @media(max-width:720px){#login{grid-template-columns:1fr;gap:22px;margin-top:48px}.welcome h1{margin:9px 0}.steps{margin-top:18px}.compare{grid-template-columns:1fr}.bar{flex-wrap:wrap}.panel{padding:18px}header{padding:12px 0}.top{margin:26px 0 12px}nav{font-size:.9rem;gap:13px}.row{padding:14px 12px}header .bar{gap:8px}#identity{font-size:.78rem}.brand{font-size:1rem}.top h1{font-size:1.65rem}}

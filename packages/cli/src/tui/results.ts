@@ -69,15 +69,17 @@ export function commandReceipt(args: string[], output: string, focused?: string)
       [result.sourceId,result.author,report.documents.length+' 篇',report.waveId,waveLabels[report.status ?? ''] ?? report.status,
         !report.current ? '材料已过期' : report.ready ? '可交人工决定' : report.status==='running' ? '评审中' : '尚未满足技术条件'].filter(Boolean).join(' · '),
       result.inherited && '沿用本机草稿评审，另请核对提案标题与作者',
-      ...report.reviewers.map(r=>[r.model ?? r.engineKind,r.taskId,r.evidenceRef,
+      ...report.reviewers.map(r=>[r.model ?? r.engineKind,r.taskId,r.evidenceRef,r.parseError,
         r.flags?.length && '整批意见 '+r.flags.map(f=>outcome[f]).join('、')].filter(Boolean).join(' · ')),
       ...report.documents.flatMap(d=>[
         [d.path,d.state,d.coverage+'/'+report.required+' 位已评',d.verification].join(' · '),
         d.external && '外部证据 · '+d.external.source+' · '+d.external.input,
         ...d.opinions.filter(o=>o.note).map(o=>o.taskId+' · '+o.verdict+' · '+o.note)]),
-      ...report.tests.map(t=>[t.caseId,t.resource,t.state,t.receipt && JSON.stringify(t.receipt)].filter(Boolean).join(' · ')),
+      ...report.tests.map(t=>[t.caseId,t.resource,t.state,t.diagnostic,t.receipt && JSON.stringify(t.receipt)].filter(Boolean).join(' · ')),
       '/status --wave '+report.waveId,
     ] : ['本机无评审记录'];
+    if (result.action === 'dismiss' && result.candidate)
+      return ['已忽略本机候选', result.candidate.id.slice(0,8), result.candidate.claim, result.candidate.resolutionNote].filter(Boolean).join(' · ');
     if (!result.proposal && result.assessment!==undefined) {
       const target=result.proposalId ?? result.paths?.map((p:string)=>JSON.stringify(p)).join(' ');
       return [...assessment,'材料摘要 '+result.ref,target && '/library review '+target+options].filter(Boolean).join('\n');
@@ -94,16 +96,19 @@ export function commandReceipt(args: string[], output: string, focused?: string)
         !p.items.length && '暂无提案', p.more && '还有更多提案，可在知识审阅站点翻页',
       ].filter(Boolean).join('\n');
       if (Array.isArray(p.changes)) return [
-        [state(p.state),p.title,p.author,'基于 v'+p.baseRevision,mode].filter(Boolean).join(' · '),
+        [state(p.state),p.title,p.author,'基于 v'+p.baseRevision,mode,p.appliedBase && '已无冲突变基'].filter(Boolean).join(' · '),
+        p.description,
         ...p.changes.flatMap((edit:{path:string; before:string|null; content:string|null})=>
           [edit.path,'原文',edit.before ?? '（新增）','提议正文',edit.content ?? '（删除）']),
         p.reason && [p.reviewer,p.reason].join(' · '),
         ...assessment,
         p.state==='pending' && p.base===p.current && '发起技术评审  /library assess '+p.id+selection+' [--double]',
-        p.state === 'pending' && (p.base !== p.current ? '基版本已变更，请重新提审' :
+        p.state === 'pending' && (p.base !== p.current ? (p.rebaseable
+          ? '基版本已更新但无文件冲突，可用 /library approve ' + p.id + selection + ' --ref ' + p.fingerprint + ' --rebase --message "变基并批准"'
+          : '基版本已变更，请重新提审') :
           '核对后可用 /library approve ' + p.id + selection + ' --ref ' + p.fingerprint + ' --message "审核意见"'),
       ].filter(Boolean).join('\n');
-      return [[result.sourceId,state(p.state),mode,p.revision && 'v'+p.revision,p.id].filter(Boolean).join(' · '),
+      return [[result.sourceId,state(p.state),mode,p.rebased && '无冲突变基',p.revision && 'v'+p.revision,p.id].filter(Boolean).join(' · '),
         p.state === 'pending' && '/library review ' + p.id + selection,
         result.technical, result.syncedRevision && '本机已同步 v' + result.syncedRevision, result.syncWarning].filter(Boolean).join('\n');
     }
@@ -116,7 +121,11 @@ export function commandReceipt(args: string[], output: string, focused?: string)
     if (args[1] === 'sync') return source + ' · 已同步 ' + result.total + ' 篇';
     const coverage = result.partial || libraries.length > 1 ? libraries : [];
     if (result.available === false && !result.candidates?.length) return source + ' · 尚未配置资料目录';
-    if (typeof result.content === 'string') return [source, result.path, result.content].join('\n');
+    if (typeof result.content === 'string') return [source, result.path,
+      result.backlinks?.length && '反向引用 · ' + result.backlinks.map((b: {path:string; docId:string}) => b.docId + '(' + b.path + ')').join('、'),
+      result.localCandidates?.length && '⚠ 本机存在 ' + result.localCandidates.length + ' 条关联候选（含反例或待核对） · ' +
+        result.localCandidates.map((c: {claim:string; counterexample?:string}) => [c.claim, c.counterexample].filter(Boolean).join(' / ')).join('；'),
+      result.content].filter(Boolean).join('\n');
     if (Array.isArray(result.hits)) return [
       source, ...coverage, '已查 ' + result.scanned + ' 篇 · ' + result.hits.length + ' 条结果',
       result.skipped && '已跳过 ' + result.skipped + ' 项', result.truncated && '仅显示部分结果，建议缩小范围',
@@ -133,7 +142,7 @@ export function commandReceipt(args: string[], output: string, focused?: string)
     if (Array.isArray(result.files)) return [
       source + ' · ' + result.total + ' 个文件', ...result.files, result.truncated && '仅显示部分文件，可用 --query 筛选',
       ...(result.candidates as ReturnType<typeof import('@agora/core').candidates> ?? []).map(c=>
-        [c.state,c.claim,c.scope,c.evidence,c.counterexample,c.relatedId,c.taskId,c.evidenceRef].filter(Boolean).join(' · ')),
+        [c.id.slice(0,8),c.state,c.claim,c.scope,c.evidence,c.counterexample,c.relatedId,c.taskId,c.evidenceRef].filter(Boolean).join(' · ')),
       result.total && '/library read <路径>' + scope + (result.ref ? ' --ref ' + result.ref : ''),
     ].filter(Boolean).join('\n');
   }

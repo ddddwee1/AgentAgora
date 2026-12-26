@@ -45,9 +45,10 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   worktree discard <副本 ID> [--delete-ignored]  丢弃已结束任务的副本，未合并的改动保存在分支里
   library review [proposal-id] --source id   List or inspect online proposals
   library assess <proposal-id|knowledge/file.md ...> --source id [--project id] [--double] [--case id] [--fresh]
-  library submit|admit knowledge/file.md ... --source id [--ref digest] --message "summary or admission reason"
-  library approve|reject|withdraw <proposal-id> --source id --message "reason" [--ref fingerprint]
-  library sources | sync --source id | list [--query filename] | search <words> | read <path> [--ref ref]
+  library submit|admit|delete knowledge/file.md ... --source id [--ref digest] --message "summary" [--description "details"] [--candidate id]
+  library approve|reject|withdraw <proposal-id> --source id --message "reason" [--ref fingerprint] [--rebase]
+  library dismiss <candidate-id> [--project id] [--message "reason"]   Dismiss a local project lesson candidate
+  library sources | sync --source id | list [--query filename] [--all] | search <words> [--tag t] [--kind k] | read <path|--id docId> [--ref ref]
     [--source id] [--prefix knowledge/subdir]   Select a published library or a subtree
     [--scope shared|project|local] [--project id]   Search defaults to the published library
   board list | board export <item> --revision <n>   Local stdout only
