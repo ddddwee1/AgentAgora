@@ -2,12 +2,12 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ScriptedTurnHandler } from '@agora/adapters/testing';
 import { collaborate } from '../runtime/collaborate.js';
 import { completionLine } from '../runtime/turn-stream.js';
 import { UserWorkspace } from '../workspace.js';
-import { readGitLimited } from '../worktree/git.js';
+import { gitAsync, gitLimits, readGitLimited, runGit } from '../worktree/git.js';
 import { refuseDiscardedCopy } from '../worktree/worktree-manager.js';
 import { git, makeGitWorkspace } from './reliability-fixtures.js';
 
@@ -20,16 +20,26 @@ const failure = (error: () => unknown) => {
   try { error(); } catch (err) { return err as Error & { code?: string }; }
   throw new Error('expected a failure');
 };
+const failing = async (work: Promise<unknown>) => {
+  try { await work; } catch (err) { return err as Error & { code?: string }; }
+  throw new Error('expected a failure');
+};
+/** A hook that the first run of a new executable, which macOS checks, does not slow down. */
+const hook = (root: string, name: string, ...lines: string[]) => {
+  const file = join(root, '.git/hooks', name);
+  writeFileSync(file, ['#!/bin/sh', '[ -n "$WARM" ] && exit 0', ...lines, ''].join('\n'), { mode: 0o755 });
+  execFileSync(file, { env: { ...process.env, WARM: '1' } });
+};
 
 describe('committing and reading changes', () => {
-  it('leaves new files untracked when a hook refuses the commit, and says what the hook said', () => {
+  it('leaves new files untracked when a hook refuses the commit, and says what the hook said', async () => {
     const env = makeGitWorkspace();
     const hook = join(env.root, '.git/hooks/pre-commit');
     writeFileSync(hook, '#!/bin/sh\necho "lint failed: brand-new.ts" >&2\nexit 1\n');
     chmodSync(hook, 0o755);
     writeFileSync(join(env.root, 'brand-new.ts'), 'export const x = 1;\n');
     writeFileSync(join(env.root, 'README.md'), 'changed by the user\n');
-    const error = failure(() => env.org.worktreeManager.commit('core', ['brand-new.ts'], 'feat: new', 'user:cli'));
+    const error = await failing(env.org.worktreeManager.commit('core', ['brand-new.ts'], 'feat: new', 'user:cli'));
     expect(error.code).toBe('COMMIT_REJECTED');
     expect(error.message).toContain('lint failed: brand-new.ts');
     // Left as an intended addition, the new file made the user's own `git stash` fail.
@@ -40,8 +50,55 @@ describe('committing and reading changes', () => {
     // The directory is free again, and the same commit goes through once the hook allows it.
     expect(env.org.lockManager.inspect(env.root)).toBeNull();
     rmSync(hook);
-    expect(env.org.worktreeManager.commit('core', ['brand-new.ts'], 'feat: new', 'user:cli').files).toEqual(['brand-new.ts']);
+    expect((await env.org.worktreeManager.commit('core', ['brand-new.ts'], 'feat: new', 'user:cli')).files).toEqual(['brand-new.ts']);
     expect(git(env.root, 'status', '--porcelain')).toBe('M README.md');
+  });
+
+  describe('a hook past the time limit', () => {
+    const limit = gitLimits.hooks;
+    beforeEach(() => { gitLimits.hooks = 1500; });
+    afterEach(() => { gitLimits.hooks = limit; });
+
+    it('stops the hook with Git, commits nothing and leaves new files untracked', async () => {
+      const env = makeGitWorkspace();
+      const late = join(env.root, '.git/hook-finished');
+      hook(env.root, 'pre-commit', 'sleep 4', 'touch "$(git rev-parse --git-dir)/hook-finished"');
+      writeFileSync(join(env.root, 'new.txt'), 'agent work\n');
+      const before = git(env.root, 'rev-parse', 'HEAD');
+      const error = await failing(env.org.worktreeManager.commit('core', ['new.txt'], 'add new file', 'user:cli'));
+      expect(error).toMatchObject({ code: 'COMMIT_REJECTED' });
+      expect(error.message).toContain('提交 2 秒内没有完成，没有提交任何内容。Git 和它启动的钩子已停止');
+      expect(git(env.root, 'rev-parse', 'HEAD')).toBe(before);
+      expect(git(env.root, 'status', '--porcelain')).toBe('?? new.txt');
+      expect(env.org.lockManager.inspect(env.root)).toBeNull();
+      // The hook went with Git. Running on, it would have finished by now.
+      await sleep(4500);
+      expect(existsSync(late)).toBe(false);
+    }, 20_000);
+
+    it('does not take a commit that the hook made for its own', async () => {
+      const env = makeGitWorkspace();
+      hook(env.root, 'pre-commit', 'git -c core.hooksPath=/dev/null commit -q --allow-empty -m "hook: bump build number"', 'sleep 4');
+      writeFileSync(join(env.root, 'new.txt'), 'agent work\n');
+      const error = await failing(env.org.worktreeManager.commit('core', ['new.txt'], 'add new file', 'user:cli'));
+      expect(error).toMatchObject({ code: 'COMMIT_REJECTED' });
+      expect(error.message).toContain('其间 Git 钩子改动了 HEAD');
+      expect(git(env.root, 'log', '-1', '--format=%s')).toBe('hook: bump build number');
+      // Git gave the hook its index for the commit, so the hook's commit took the file. The index follows that commit.
+      expect(git(env.root, 'show', 'HEAD:new.txt')).toBe('agent work');
+      expect(git(env.root, 'status', '--porcelain')).toBe('');
+    }, 20_000);
+
+    it('keeps the commit when only a hook after it runs too long', async () => {
+      const env = makeGitWorkspace();
+      hook(env.root, 'post-commit', 'sleep 4');
+      writeFileSync(join(env.root, 'new.txt'), 'agent work\n');
+      const result = await env.org.worktreeManager.commit('core', ['new.txt'], 'add new file', 'user:cli');
+      expect(result).toMatchObject({ files: ['new.txt'], commit: git(env.root, 'rev-parse', 'HEAD'),
+        note: '提交已完成。提交之后运行的 Git 钩子超过 2 秒，已和 Git 一起停止' });
+      expect(git(env.root, 'log', '-1', '--format=%s')).toBe('add new file');
+      expect(git(env.root, 'status', '--porcelain')).toBe('');
+    }, 20_000);
   });
 
   it('shows a diff larger than 1 MiB up to its first MiB, and says where the rest is', async () => {
@@ -110,6 +167,20 @@ describe('committing and reading changes', () => {
     process.env.PATH = bin + ':' + path;
     try {
       expect(await readGitLimited(bin, ['diff'], 1024, 1024 * 1024, 1000)).toMatchObject({ truncated: true, more: true });
+    } finally {
+      process.env.PATH = path;
+    }
+  });
+
+  it('lets Git only look, without taking the index for a moment, so that a commit beside it finds the index free', async () => {
+    const bin = mkdtempSync(join(tmpdir(), 'locks-git-'));
+    writeFileSync(join(bin, 'git'), ['#!/bin/sh', '[ -n "$WARM" ] && exit 0', 'echo "locks=$GIT_OPTIONAL_LOCKS"', ''].join('\n'), { mode: 0o755 });
+    execFileSync(join(bin, 'git'), { env: { ...process.env, WARM: '1' } });
+    const path = process.env.PATH;
+    process.env.PATH = bin + ':' + path;
+    try {
+      expect(runGit(bin, ['status'])).toBe('locks=0');
+      expect(await gitAsync(bin, ['status'])).toBe('locks=0');
     } finally {
       process.env.PATH = path;
     }

@@ -361,12 +361,13 @@ it('allows PM local commits with the task lock and protects edits from before th
   const pm = a.org.store.getPrincipal('p/pm')!;
   const auth = new AgentTokenAuthority('test-local-commit-owner');
   const router = new RoleScopedMcpRouter(a.org, auth);
-  const commit = (file: string) => router.callTool(auth.issue(pm), 'agora_commit', { files: [file], message: 'example' });
-  expect(() => commit('existing.txt')).toThrow();
+  // Git commits beside the Daemon: the tool answers once it has finished.
+  const commit = async (file: string) => router.callTool(auth.issue(pm), 'agora_commit', { files: [file], message: 'example' });
+  await expect(commit('existing.txt')).rejects.toThrow();
   a.turns.mockImplementationOnce(async ctx => {
     writeFileSync(join(a.repo, 'generated.txt'), 'new');
-    expect(() => commit('existing.txt')).toThrow(/already had changes/);
-    const result = commit('generated.txt') as { commit: string };
+    await expect(commit('existing.txt')).rejects.toThrow(/already had changes/);
+    const result = await commit('generated.txt') as { commit: string };
     expect(result.commit).toBe(git('rev-parse', 'HEAD'));
     ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:Date.now(),finalText:'done'});
   });

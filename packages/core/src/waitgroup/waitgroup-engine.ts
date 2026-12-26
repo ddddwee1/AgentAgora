@@ -415,6 +415,9 @@ export class WaitGroupEngine {
           }
         }
       }
+      // What held the copy back is settled, or it shows again on the next try. A later pause is the user's own.
+      const tree = this.store.getSetting<{ issue?: string; blockedAt?: number }>('autoTree:' + taskId);
+      if (tree?.issue || tree?.blockedAt) this.store.setSetting('autoTree:' + taskId, { ...tree, issue: undefined, blockedAt: undefined });
       this.store.updateTask(taskId, {
         status: restoredStatus,
         prePauseStatus: null,

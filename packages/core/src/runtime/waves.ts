@@ -27,8 +27,8 @@ export interface WaveHost {
   readonly workspaceId: string;
   readonly store: WorkspaceStateStore;
   readonly config: ResolvedAgoraConfig;
-  readonly parallel: Pick<ParallelWorktrees, 'advance' | 'instructions' | 'state'>;
-  readonly worktreeManager: Pick<WorktreeManager, 'findUnsettledOperation'>;
+  readonly parallel: Pick<ParallelWorktrees, 'advance' | 'instructions' | 'state' | 'started' | 'checking'>;
+  readonly worktreeManager: Pick<WorktreeManager, 'findUnsettledOperation' | 'isOperationActive'>;
   readonly scheduler: TurnScheduler;
   readonly models: Pick<MemberModels, 'block' | 'holds'>;
   readonly waveTracker: WaveTracker;
@@ -175,6 +175,8 @@ export class WaveDriver {
       let hadTempResourceContention = false;
       if (store.getSetting('root')) {
         hadTempResourceContention = await this.context.host.parallel.advance(wave, options.signal);
+        // A check of a merge runs beside the other work. The goal wakes when it ends, and does not finish before.
+        for (const job of this.context.host.parallel.started(waveId)) track(job);
         if (this.context.draining() || options.signal?.aborted || store.getWave(waveId)?.cancelledByUser) break;
       }
       contended = hadTempResourceContention;
@@ -242,6 +244,8 @@ export class WaveDriver {
         }
         const tree = this.context.host.parallel.state(taskId);
         if (tree && (!tree.prepared || (tree.verify && tree.prepared !== tree.verify))) return true;
+        // Its merged version is being checked beside the goal. The check settles it, or hands it a repair.
+        if (this.context.host.parallel.checking(taskId)) return true;
         // It would run now, or as soon as its project and member allow. Without its discarded copy it would write to
         // the project itself, whichever path put it back in the queue.
         if (store.getSetting('discardedCopy:' + taskId)) {
@@ -398,6 +402,8 @@ export class WaveDriver {
       const unsettledOp =
         host.worktreeManager.findUnsettledOperation({ taskId: task.taskId }) ??
         (dir ? host.worktreeManager.findUnsettledOperation({ targetDir: dir }) : null);
+      // One that Git runs now, such as another goal's merge into the same repository, ends soon. The goal waits for it.
+      if (unsettledOp && host.worktreeManager.isOperationActive(unsettledOp.intentId)) return unavailable(true, '等待工作副本操作结束');
       if (unsettledOp) return unavailable(false, '等待工作副本操作结束或核对');
     }
     const lock = dir && lockManager.inspect(dir,task?.taskId);

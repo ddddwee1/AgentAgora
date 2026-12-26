@@ -233,6 +233,14 @@ export function expectErrorCode(fn: () => unknown, code: string) {
   expect(caught).toMatchObject({ code });
 }
 
+/** As expectErrorCode, for an operation that runs Git beside the Daemon. */
+export async function expectErrorCodeAsync(fn: () => Promise<unknown>, code: string) {
+  let caught: unknown;
+  try { await fn(); } catch (err) { caught = err; }
+  expect(caught).toBeTruthy();
+  expect(caught).toMatchObject({ code });
+}
+
 export function pinCheckout(org:AgoraOrchestrator, wt:{worktreeId:string;taskId:string;repoRoot:string;worktreePath:string}) {
   const ref = git(wt.repoRoot,'rev-parse','--symbolic-full-name','HEAD');
   const approved = git(wt.worktreePath,'rev-parse','HEAD');

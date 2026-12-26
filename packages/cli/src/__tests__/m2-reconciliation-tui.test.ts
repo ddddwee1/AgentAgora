@@ -219,7 +219,7 @@ describe('M2 R2 CLI boolean switches, worktree operations/reconcile & inbox reco
       ws.store.setSetting('autoTree:'+task.taskId, {id:wt.worktreeId,
         branch:execFileSync('git',['symbolic-ref','HEAD'],{cwd:wt.repoRoot,encoding:'utf8'}).trim(),
         approved:execFileSync('git',['rev-parse','HEAD'],{cwd:wt.worktreePath,encoding:'utf8'}).trim()});
-      ws.worktreeManager.mergeWorktree(pm, 'cli-merge-fail', { worktreeId: wt.worktreeId });
+      await ws.worktreeManager.mergeWorktree(pm, 'cli-merge-fail', { worktreeId: wt.worktreeId });
     } catch (err) {
       mergeErr = err;
     }

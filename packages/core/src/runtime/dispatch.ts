@@ -43,7 +43,7 @@ interface DispatchHost {
   readonly approvalHub: ApprovalHub;
   readonly models: Pick<MemberModels, 'requireReady' | 'block'>;
   readonly parallel: Pick<ParallelWorktrees, 'assertBound' | 'state' | 'deliver' | 'evidence' | 'ownership' | 'saveChanges'>;
-  readonly worktreeManager: Pick<WorktreeManager, 'findUnsettledOperation'>;
+  readonly worktreeManager: Pick<WorktreeManager, 'findUnsettledOperation' | 'isOperationActive'>;
   readonly reconciliationManager: Pick<ReconciliationManager, 'markNeedsReconciliation'>;
   readonly waitGroupEngine: Pick<WaitGroupEngine, 'markOriginTurnEnded' | 'onHumanBlockResolved' | 'onTargetTaskSucceeded'>;
   readonly lockManager: Pick<DirectoryWriteLockManager, 'inspect' | 'acquire' | 'release'>;
@@ -146,6 +146,11 @@ export class TurnDispatcher {
         unsettled = worktreeManager.findUnsettledOperation({ worktreeId: wt.worktreeId });
         if (unsettled) break;
       }
+    }
+    // One that Git runs now ends soon: the task stays queued and is tried again.
+    if (unsettled && worktreeManager.isOperationActive(unsettled.intentId)) {
+      conflict('WORKTREE_OPERATION_ACTIVE',
+        `Worktree operation "${unsettled.intentId}" (${unsettled.operationType}) is running; task "${task.taskId}" waits for it`);
     }
     if (unsettled) {
       conflict(
@@ -580,6 +585,8 @@ export class TurnDispatcher {
         hostSessionId, releaseResidentReservation, activeExec.abortController.signal, activeExec);
       boundRecord = bound;
       releaseResidentReservation = null;
+      // The engine started while the Daemon began to stop, or to upgrade: the turn waits, and nothing is lost.
+      this.hooks.ensureReady();
 
       const resolvedPrompt = typeof input.prompt === 'function'
         ? input.prompt({
@@ -744,7 +751,7 @@ export class TurnDispatcher {
         if (current.status==='running' && current.revision===attempt.taskRevision &&
             !store.getWave(wave.waveId)?.cancelledByUser && !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking) &&
             !store.listTasks({waveId:wave.waveId}).some(t=>t.helper?.parent===taskId && t.required && t.status!=='succeeded') &&
-            this.host.parallel.saveChanges(current,attemptId,observation.paths))
+            await this.host.parallel.saveChanges(current,attemptId,observation.paths))
           observation=await observeDelivery(targetDir,activeExec);
       }
       if (activeExec.sharedCheckout) observation=null;
@@ -1204,6 +1211,7 @@ export class TurnDispatcher {
         hostSessionId, releaseResidentReservation, activeCoord.abortController.signal, undefined, isolationContext);
       boundCoord = bound;
       releaseResidentReservation = null;
+      this.hooks.ensureReady();
 
       if (
         activeCoord.abortController.signal.aborted ||

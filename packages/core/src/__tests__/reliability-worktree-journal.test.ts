@@ -66,9 +66,9 @@ describe('worktree journal', () => {
         code: 'WORKTREE_OPERATION_UNKNOWN',
       });
       const pm = restarted.store.getPrincipal('core/pm')!;
-      expect(() =>
+      await expect(
         restarted.worktreeManager.cleanupWorktree(pm, 'cmd-cleanup-blocked', { worktreeId: wt1.worktreeId }),
-      ).toThrow(/unknown|WORKTREE_OPERATION_UNKNOWN/i);
+      ).rejects.toThrow(/unknown|WORKTREE_OPERATION_UNKNOWN/i);
 
       // 4) Stale writeGeneration is rejected
       expect(() =>
@@ -169,7 +169,7 @@ describe('worktree journal', () => {
       const pm = env.org.store.getPrincipal('core/pm')!;
       let mergeIntentId = '';
       try {
-        env.org.worktreeManager.mergeWorktree(pm, 'cmd-merge-1', {
+        await env.org.worktreeManager.mergeWorktree(pm, 'cmd-merge-1', {
           worktreeId: wt1.worktreeId,
           crashPoint: 'after_git_before_commit',
         });
@@ -201,12 +201,12 @@ describe('worktree journal', () => {
 
       // Blind retry (same OR different commandId) MUST fail cleanly without touching Git!
       const pm2 = restarted.store.getPrincipal('core/pm')!;
-      expect(() =>
+      await expect(
         restarted.worktreeManager.mergeWorktree(pm2, 'cmd-merge-1', { worktreeId: wt1.worktreeId }),
-      ).toThrow(/unknown|reconcile/i);
-      expect(() =>
+      ).rejects.toThrow(/unknown|reconcile/i);
+      await expect(
         restarted.worktreeManager.mergeWorktree(pm2, 'cmd-merge-2', { worktreeId: wt1.worktreeId }),
-      ).toThrow(/unknown|reconcile/i);
+      ).rejects.toThrow(/unknown|reconcile/i);
 
       // Wrong reconciliation action `confirm_aborted` MUST be rejected because merge already landed!
       expect(() =>
@@ -261,9 +261,9 @@ describe('worktree journal', () => {
       // Git refuses an unsigned commit without leaving a merge or a conflict behind.
       git(env.root, 'config', 'merge.verifySignatures', 'true');
 
-      expect(() =>
+      await expect(
         env.org.worktreeManager.mergeWorktree(pm, 'merge-untracked-clash', { worktreeId: wt.worktreeId }),
-      ).toThrow(/WORKTREE_OPERATION_UNKNOWN|verifiable/i);
+      ).rejects.toThrow(/WORKTREE_OPERATION_UNKNOWN|verifiable/i);
 
       const unknownOp = env.org.worktreeManager
         .listWorktreeOperations({ worktreeId: wt.worktreeId })
@@ -315,7 +315,7 @@ describe('worktree journal', () => {
       git(env.root, 'config', 'merge.verifySignatures', 'true');
       let mergeErr: unknown;
       try {
-        env.org.worktreeManager.mergeWorktree(pm, 'manual-merge-clash', { worktreeId: wt.worktreeId });
+        await env.org.worktreeManager.mergeWorktree(pm, 'manual-merge-clash', { worktreeId: wt.worktreeId });
       } catch (err) {
         mergeErr = err;
       }
@@ -364,7 +364,7 @@ describe('worktree journal', () => {
 
       // Even a previously pinned source must be clean. The host never commits a dirty checkout.
       writeFileSync(join(wt.worktreePath,'pending.txt'),'preserve');
-      expect(()=>restarted.worktreeManager.mergeWorktree(pm2,'dirty-source',{worktreeId:wt.worktreeId})).toThrow();
+      await expect(restarted.worktreeManager.mergeWorktree(pm2,'dirty-source',{worktreeId:wt.worktreeId})).rejects.toThrow();
       expect(git(wt.worktreePath,'status','--short')).toContain('pending.txt');
       expect(restarted.lockManager.inspect(wt.worktreePath)).toBeNull();
     });
@@ -384,7 +384,7 @@ describe('worktree journal', () => {
       git(wt.worktreePath, 'commit', '-m', 'c');
       git(env.root, 'config', 'merge.verifySignatures', 'true');
       pinCheckout(env.org,wt);
-      expect(() => env.org.worktreeManager.mergeWorktree(pm, 'p11-merge', { worktreeId: wt.worktreeId })).toThrow();
+      await expect(env.org.worktreeManager.mergeWorktree(pm, 'p11-merge', { worktreeId: wt.worktreeId })).rejects.toThrow();
       git(env.root, 'config', '--unset', 'merge.verifySignatures');
 
       const op = env.org.worktreeManager.listWorktreeOperations({ worktreeId: wt.worktreeId })[0]!;

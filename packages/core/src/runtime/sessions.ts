@@ -1,6 +1,6 @@
 import { canWriteTask } from './write-scope.js';
 import { openScratch, buildDirectory } from './scratch.js';
-import { fields } from '../support.js';
+import { conflict, fields } from '../support.js';
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -148,6 +148,12 @@ export class SessionRegistry {
     | null = null;
 
   cancelGraceMs = CANCEL_GRACE_MS;
+  private stopping = false;
+
+  /** The Daemon stops. A session whose engine finishes starting after this is closed at once. */
+  stop(): void {
+    this.stopping = true;
+  }
 
   constructor(private readonly host: SessionHost, private readonly notifyWaveWakeups: () => void) {}
 
@@ -556,6 +562,11 @@ export class SessionRegistry {
         }
       } else {
         openResult = await provider.openSession(openBase, signal);
+      }
+      // Nobody is left to close a session that opens once the Daemon stops.
+      if (this.stopping) {
+        await provider.closeSession(hostSessionId).catch(() => {});
+        conflict('SHUTTING_DOWN', 'Daemon 正在停止，不再开始新轮次');
       }
 
       const record: BoundSessionRecord = {

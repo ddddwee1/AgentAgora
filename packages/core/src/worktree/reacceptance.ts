@@ -222,7 +222,9 @@ export function findPendingMergeReacceptanceForTask(store: WorkspaceStateStore, 
 
 export function requireReacceptance(store: WorkspaceStateStore, wt: WorktreeRecord, sha: string, branch: string | null) {
   const primary = store.getTask(wt.taskId);
-  if (!primary || settled(store.getWave(primary.waveId)?.status)) return;
+  const wave = primary && store.getWave(primary.waveId);
+  // A goal that the user cancelled while Git merged beside the Daemon verifies nothing more.
+  if (!primary || !wave || settled(wave.status) || wave.cancelledByUser) return;
   const target = targetIdentity(canonicalRepoRoot(wt.repoRoot), branch);
   const version = fixedCommit(target.root,sha);
   for (const id of collectAffectedReacceptanceTaskIds(store,wt)) {
@@ -232,6 +234,8 @@ export function requireReacceptance(store: WorkspaceStateStore, wt: WorktreeReco
       if (id === wt.taskId) mismatch('Missing worktree owner');
       continue;
     }
+    // Git merged beside the Daemon, and the task may have been cancelled meanwhile. It stays so.
+    if (['cancelled', 'failed'].includes(task.status)) continue;
     if (id !== wt.taskId && !tree.verify && task.status !== 'succeeded') continue;
     if (target.branch !== tree.branch) mismatch('Automatic worktree target branch changed');
     const checkout = store.getWorktreeRecord(tree.id);
@@ -245,8 +249,13 @@ export function requireReacceptance(store: WorkspaceStateStore, wt: WorktreeReco
       worktreeId:tree.id, repoRoot:target.root, targetBranch:target.branch, mergedCommitSha:version,
       requiredCommitShas:tree.verify ? [tree.verify] : [], forbiddenVersionRefs:[...forbidden],
     });
-    store.updateTask(id,{status:'ready',bumpRevision:true});
-    store.setSetting('autoTree:'+id,{...tree, approved:undefined, issue:undefined, verify:version});
+    // A task that a problem paused goes on to verify the combined version. Any other pause is a person's: it stays, and
+    // the check of the merged version runs all the same.
+    const blocked = task.status === 'paused' && tree.blockedAt !== undefined && tree.blockedAt === task.pausedAt;
+    const userPaused = task.status === 'paused' && !blocked;
+    store.updateTask(id,userPaused ? {prePauseStatus:'ready',bumpRevision:true} :
+      {status:'ready',prePauseStatus:null,pausedAt:null,bumpRevision:true});
+    store.setSetting('autoTree:'+id,{...tree, approved:undefined, issue:undefined, blockedAt:undefined, verify:version});
     store.appendEvent('worktree.validation_required',{taskId:id,worktreeId:tree.id,version});
   }
 }

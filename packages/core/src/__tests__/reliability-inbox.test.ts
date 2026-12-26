@@ -334,9 +334,9 @@ describe('inbox', () => {
           return origUpdateWt(id, patch);
         };
 
-        expect(() =>
+        await expect(
           env.org.worktreeManager.mergeWorktree(pm, 'cmd-cf-fault', { worktreeId: wt.worktreeId }),
-        ).toThrow('injected conflict settlement sqlite failure');
+        ).rejects.toThrow('injected conflict settlement sqlite failure');
         env.org.store.updateWorktreeRecord = origUpdateWt;
 
         // Intent MUST be `unknown` (NOT stuck in `executing`) and locks `reconciliation_protected`!
@@ -382,9 +382,9 @@ describe('inbox', () => {
           return origUpdateOp(id, patch);
         };
 
-        expect(() =>
+        await expect(
           env.org.worktreeManager.mergeWorktree(pm, 'cmd-vf-fault', { worktreeId: wt.worktreeId }),
-        ).toThrow('injected verifying phase sqlite failure');
+        ).rejects.toThrow('injected verifying phase sqlite failure');
         env.org.store.updateWorktreeOperationIntent = origUpdateOp;
 
         const mergedHead = git(env.root, 'rev-parse', 'HEAD');
@@ -404,7 +404,7 @@ describe('inbox', () => {
         expect(env.org.store.getWorktreeRecord(wt.worktreeId)?.status).toBe('merged');
         expect(env.org.lockManager.inspect(env.root)).toBeNull();
         expect(env.org.lockManager.inspect(wt.worktreePath)).toBeNull();
-        const replay = env.org.worktreeManager.mergeWorktree(pm, 'cmd-vf-fault', { worktreeId: wt.worktreeId });
+        const replay = await env.org.worktreeManager.mergeWorktree(pm, 'cmd-vf-fault', { worktreeId: wt.worktreeId });
         expect(replay.replayed).toBe(true);
         expect(replay.mergedCommitSha).toBe(mergedHead);
       }

@@ -227,9 +227,9 @@ test('M2-WT-MERGE · merge 先落意图、Git 后提交前崩溃保护现场、�
 
   const pm = f.org.store.getPrincipal('core/pm');
   let mergeIntentId = '';
-  assert.throws(() => {
+  await assert.rejects(async () => {
     try {
-      f.org.worktreeManager.mergeWorktree(pm, 'cmd-merge-crash', {
+      await f.org.worktreeManager.mergeWorktree(pm, 'cmd-merge-crash', {
         worktreeId: wt1.worktreeId,
         crashPoint: 'after_git_before_commit',
       });
@@ -251,8 +251,7 @@ test('M2-WT-MERGE · merge 先落意图、Git 后提交前崩溃保护现场、�
   assert.equal(restarted.lockManager.inspect(f.root)?.status, 'reconciliation_protected');
 
   const pm2 = restarted.store.getPrincipal('core/pm');
-  assert.throws(
-    () => restarted.worktreeManager.mergeWorktree(pm2, 'cmd-merge-retry', { worktreeId: wt1.worktreeId }),
+  await assert.rejects(async () => restarted.worktreeManager.mergeWorktree(pm2, 'cmd-merge-retry', { worktreeId: wt1.worktreeId }),
     (err) => err?.code === 'WORKTREE_OPERATION_UNKNOWN',
   );
   assert.throws(
@@ -559,9 +558,9 @@ test('M2-R3-REGRESSIONS · 合并中断后必须验证实际版本、observe只�
   f.org.store.setSetting('autoTree:'+task.taskId,{id:wt.worktreeId,branch:git(f.root,'symbolic-ref','HEAD'),approved:shaA});
 
   let mergeIntentId = '';
-  assert.throws(() => {
+  await assert.rejects(async () => {
     try {
-      f.org.worktreeManager.mergeWorktree(pm, 'r3m-merge-cmd', {
+      await f.org.worktreeManager.mergeWorktree(pm, 'r3m-merge-cmd', {
         worktreeId: wt.worktreeId,
         approvedSha: shaA,
         crashPoint: 'after_git_before_commit',
@@ -602,7 +601,7 @@ test('M2-R3-REGRESSIONS · 合并中断后必须验证实际版本、observe只�
   assert.equal(r1.parallel.state(task.taskId).verify,shaM);
   assert.notEqual(r1.waveTracker.evaluateWaveSummary(wave.waveId).status,'succeeded');
   assert.equal(r1.store.listArtifacts(task.taskId).length,0);
-  const replayed = r1.worktreeManager.mergeWorktree(pm1, 'r3m-merge-cmd', { worktreeId: wt.worktreeId, approvedSha: shaA });
+  const replayed = await r1.worktreeManager.mergeWorktree(pm1, 'r3m-merge-cmd', { worktreeId: wt.worktreeId, approvedSha: shaA });
   assert.equal(replayed.replayed, true);
 
   // Directed messages arrive on the recipient's next turn, without an extra dispatch.
@@ -647,7 +646,7 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
     git(wt1.worktreePath, 'add', 'packages/core/r6d1.txt');
     git(wt1.worktreePath, 'commit', '-m', 'r6d1');
     f.org.store.setSetting('autoTree:'+up.taskId,{id:wt1.worktreeId,branch:git(f.root,'symbolic-ref','HEAD'),approved:git(wt1.worktreePath,'rev-parse','HEAD')});
-    const m1 = f.org.worktreeManager.mergeWorktree(pm,'r6d-m1',{worktreeId:wt1.worktreeId});
+    const m1 = await f.org.worktreeManager.mergeWorktree(pm,'r6d-m1',{worktreeId:wt1.worktreeId});
     const shaM1 = m1.mergedCommitSha;
 
     // R7: Switching target to diverged branch `r6-alt` (missing M1) MUST reject second merge BEFORE any Git merge!
@@ -659,8 +658,7 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
     git(wt2.worktreePath, 'add', 'packages/core/r6d2.txt');
     git(wt2.worktreePath, 'commit', '-m', 'r6d2');
     f.org.store.setSetting('autoTree:'+up.taskId,{id:wt2.worktreeId,branch:git(f.root,'symbolic-ref','HEAD'),approved:git(wt2.worktreePath,'rev-parse','HEAD')});
-    assert.throws(
-      () => f.org.worktreeManager.mergeWorktree(pm, 'r6d-m2', { worktreeId: wt2.worktreeId }),
+    await assert.rejects(async () => f.org.worktreeManager.mergeWorktree(pm, 'r6d-m2', { worktreeId: wt2.worktreeId }),
       (e) => e?.code === 'TARGET_BRANCH_CHANGED',
     );
     assert.equal(git(f.root, 'rev-parse', 'HEAD'), baseSha);
@@ -681,12 +679,12 @@ test('M2-R6-REGRESSIONS · 累积复验义务与共用resume断言、预算嵌�
     git(wtAuto.worktreePath, 'commit', '-m', 'r8d auto');
     const shaAutoBr = git(wtAuto.worktreePath, 'rev-parse', 'HEAD');
     f.org.store.setSetting('autoTree:' + tAuto.taskId, { id: wtAuto.worktreeId, branch: branchRef, approved: shaAutoBr });
-    const mAuto = f.org.worktreeManager.mergeWorktree(pm, 'r8d-auto-m', { worktreeId: wtAuto.worktreeId, approvedSha: shaAutoBr });
+    const mAuto = await f.org.worktreeManager.mergeWorktree(pm, 'r8d-auto-m', { worktreeId: wtAuto.worktreeId, approvedSha: shaAutoBr });
     const shaAutoM = mAuto.mergedCommitSha;
     const shaAutoP1 = git(f.root, 'rev-parse', `${shaAutoM}^1`);
     git(f.root, 'worktree', 'remove', '--force', wtAuto.worktreePath);
     git(f.root, 'branch', '-D', wtAuto.branchName);
-    f.org.worktreeManager.cleanupWorktree(pm, 'r8d-auto-cln', { worktreeId: wtAuto.worktreeId });
+    await f.org.worktreeManager.cleanupWorktree(pm, 'r8d-auto-cln', { worktreeId: wtAuto.worktreeId });
     const tAutoNow = f.org.store.getTask(tAuto.taskId);
     assert.ok(findPendingMergeReacceptanceForTask(f.org.store, tAutoNow));
     const aAtt = f.org.store.createAttempt({ taskId: tAuto.taskId, taskRevision: tAutoNow.revision, executorAgentId: 'core/named', turnId: 'r8d-a1' });

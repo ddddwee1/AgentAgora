@@ -105,6 +105,8 @@ export class AgoraOrchestrator {
   private readonly ephemeralWorktreeDir: string | null;
   private readonly timers = new Map<'hibernate' | 'deadline', { timer: NodeJS.Timeout; due: number }>();
   private shuttingDown = false;
+  /** How long a stop waits for a turn whose engine has not let go. Tests shorten it. */
+  turnWaitOnStop = 30_000;
   private booted = false;
 
   constructor(options: AgoraOrchestratorOptions) {
@@ -246,6 +248,7 @@ export class AgoraOrchestrator {
       ensureReady: () => {
         if (!this.booted) this.boot();
         if (this.draining) conflict('UPGRADING', '升级期间暂停新轮次');
+        if (this.shuttingDown) conflict('SHUTTING_DOWN', 'Daemon 正在停止，不再开始新轮次');
       },
       isProjectPausedOrArchived: id => this.isProjectPausedOrArchived(id),
       resolveEffectiveTargetDir: (task, member) => this.resolveEffectiveTargetDir(task, member),
@@ -1199,13 +1202,14 @@ export class AgoraOrchestrator {
     this.draining?.add(waveId);
     const controller = new AbortController();
     const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
-    const promise = this.runWaveInternal(waveId, { ...options, signal }).then(summary => {
-      if (summary.status === 'succeeded' || summary.status === 'partial_success') this.parallel.cleanup(waveId);
+    const promise = this.runWaveInternal(waveId, { ...options, signal }).then(async summary => {
+      if (summary.status === 'succeeded' || summary.status === 'partial_success') await this.parallel.cleanup(waveId);
       cleanScratch(this.store, waveId);
       this.retireTemporary(waveId);
       return summary;
     }).finally(() => {
       if (this.activeWaveRuns.get(waveId)?.promise === promise) {
+        this.parallel.release(waveId);
         this.activeWaveRuns.delete(waveId);
         for (const [id,log] of this.checkLogs) if (log.waveId===waveId) this.checkLogs.delete(id);
       }
@@ -1223,7 +1227,7 @@ export class AgoraOrchestrator {
   private waveDriver() {
     return new WaveDriver({
       host: this, sessions: this.sessions, agentBindings: this.agentBindings, lockManager: this.lockManager,
-      cancellingWaves: this.cancellingWaves, draining: () => !!this.draining,
+      cancellingWaves: this.cancellingWaves, draining: () => !!this.draining || this.shuttingDown,
       notifyWaveWakeups: () => this.notifyWaveWakeups(),
       waitForWaveWakeup: (ms, signal) => this.waitForWaveWakeup(ms, signal),
       getLiveExecutionPromisesForWave: id => this.getLiveExecutionPromisesForWave(id),
@@ -1450,20 +1454,46 @@ export class AgoraOrchestrator {
   async shutdown(): Promise<void> {
     this.libraryReads.abort();
     this.shuttingDown = true;
+    // From here nothing new starts: no turn, merge or commit. Git work under way is waited for below.
+    void this.worktreeManager.stop();
+    this.sessions.stop();
+    this.parallel.stopChecks();
     for (const { timer } of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     this.notifyWaveWakeups();
-    for (const [hostSessionId, bound] of [...this.sessions.boundSessions.entries()]) {
-      this.sessions.boundSessions.delete(hostSessionId);
-      this.scheduler.unregisterResidentSession(hostSessionId);
-      await bound.provider.closeSession(hostSessionId).catch(() => {});
-    }
+    await this.closeSessions();
+    // Turns ended by closing their sessions record how they ended. A turn that has ended in its engine is settling: it
+    // saves its private copy and records its delivery, which is waited for. An engine that does not let go is not
+    // waited for long.
+    const turns = new Set<{ readonly settledPromise: Promise<unknown>; readonly settling?: boolean }>(
+      [...this.sessions.activeTaskExecutions.values(), ...this.sessions.activeCoordinationExecutions.values()]);
+    const settled = Promise.all([...turns].map((exec) => exec.settledPromise.then(() => turns.delete(exec), () => turns.delete(exec))));
+    // A turn that is settling is waited for up to the time limit of Git hooks, with a minute to spare.
+    const until = Date.now() + this.turnWaitOnStop, longest = Date.now() + 11 * 60_000;
+    while (turns.size && Date.now() < longest && (Date.now() < until || [...turns].some((exec) => exec.settling)))
+      await Promise.race([settled, new Promise((done) => setTimeout(done, 100).unref())]);
+    // A session that opened meanwhile is closed as well.
+    await this.closeSessions();
+    // Git merges, commits and removes copies beside the Daemon. Stopped halfway, a merge would need a person to
+    // reconcile it, so the store stays open until Git has finished. Nothing starts after this.
+    await this.worktreeManager.stop(true);
+    // Goals notice the stop at their next step, and record where they stopped before the store closes.
+    const runs = [...this.activeWaveRuns.values()].map((run) => run.promise.then(() => undefined, () => undefined));
+    if (runs.length) await Promise.race([Promise.all(runs), new Promise((done) => setTimeout(done, 5_000).unref())]);
     this.store.close();
     if (this.ephemeralWorktreeDir) {
       rmSync(this.ephemeralWorktreeDir, { recursive: true, force: true });
     }
   }
 
+
+  private async closeSessions() {
+    for (const [hostSessionId, bound] of [...this.sessions.boundSessions.entries()]) {
+      this.sessions.boundSessions.delete(hostSessionId);
+      this.scheduler.unregisterResidentSession(hostSessionId);
+      await bound.provider.closeSession(hostSessionId).catch(() => {});
+    }
+  }
 
   /** A hook of an interrupted commit can still run. Its Git process holds the index until then. */
   private settleCommits(wait: number) {

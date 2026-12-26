@@ -83,9 +83,9 @@ async function setup(t, { onTurn = async () => {}, withGit = false, box = sandbo
   const tree = taskId => orch.worktreeManager.createWorktree(pm, 'create-' + taskId, {
     taskId, agentId: store.getTask(taskId).assignee, projectId: 'p',
   }).worktree;
-  function operate(action, worktreeId) {
+  async function operate(action, worktreeId) {
     try {
-      const data = orch.worktreeManager[action](pm, action + '-' + crypto.randomUUID(), { worktreeId });
+      const data = await orch.worktreeManager[action](pm, action + '-' + crypto.randomUUID(), { worktreeId });
       return { code: 0, data };
     } catch (error) { return { code: 1, err: error.message }; }
   }
@@ -122,7 +122,7 @@ test('W3 · 普通 cleanup 不应直接丢弃未提交的工作成果', async t 
   const wt = await a.tree('edit');
   const draft = join(wt.worktreePath, 'draft.txt');
   writeFileSync(draft, 'only copy');
-  const res = a.operate('cleanupWorktree', wt.worktreeId);
+  const res = await a.operate('cleanupWorktree', wt.worktreeId);
   t.diagnostic(JSON.stringify({ code: res.code, status: a.store.getWorktreeRecord(wt.worktreeId).status,
     draftExists: existsSync(draft), taskDirStillBound: a.store.getTask('edit').targetDir === wt.worktreePath }));
   assert.ok(existsSync(draft) && res.code !== 0);
@@ -137,9 +137,9 @@ test('I3 · 合并冲突保留双方内容且重复请求不重新合并', async
   const approved=git(wt.worktreePath,'rev-parse','HEAD');
   a.store.setSetting('autoTree:branch',{id:wt.worktreeId,approved,branch:git(a.root,'symbolic-ref','HEAD')});
   const merge=()=>a.orch.worktreeManager.mergeWorktree(a.pm,'conflict',{worktreeId:wt.worktreeId,approvedSha:approved});
-  assert.equal(merge().merged,false);
+  assert.equal((await merge()).merged,false);
   assert.equal(readFileSync(join(a.root,'base.txt'),'utf8'),'main\n');
   assert.equal(readFileSync(join(wt.worktreePath,'base.txt'),'utf8'),'branch\n');
-  assert.equal(merge().replayed,true);
+  assert.equal((await merge()).replayed,true);
   assert.equal(git(a.root,'status','--porcelain'),'');
 });

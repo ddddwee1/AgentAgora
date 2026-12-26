@@ -26,7 +26,7 @@ describe('merge acceptance', () => {
         git(wt.worktreePath, 'add', 'packages/core/bud2.txt');
         git(wt.worktreePath, 'commit', '-m', 'bud2');
         pinCheckout(env.org,wt);
-        env.org.worktreeManager.mergeWorktree(pm, 'r6-bud-m2', { worktreeId: wt.worktreeId });
+        await env.org.worktreeManager.mergeWorktree(pm, 'r6-bud-m2', { worktreeId: wt.worktreeId });
         env.org.store.updateTask(task.taskId, {status: 'failed'});
         expect(env.org.store.getTask(task.taskId)?.status).toBe('failed');
 
@@ -64,7 +64,7 @@ describe('merge acceptance', () => {
       }
     });
 
-    it('[R2-NEW-P0 #1] persists task-level merge reacceptance obligation for automatic worktrees AND preserves it across cleanupWorktree(deleteBranch=false, force=false)', () => {
+    it('[R2-NEW-P0 #1] persists task-level merge reacceptance obligation for automatic worktrees AND preserves it across cleanupWorktree(deleteBranch=false, force=false)', async () => {
       const env = makeGitWorkspace();
       const wave = env.org.store.createWave({ goal: 'r8 autoTree cleanup keeps obligation' });
       const task = env.org.store.createTask({
@@ -84,7 +84,7 @@ describe('merge acceptance', () => {
       env.org.store.setSetting('autoTree:' + task.taskId, { id: wt.worktreeId, branch: branchRef, approved: shaBranch });
 
       // Merge automatic worktree -> invokes requireReacceptance(M) inside autoTree branch!
-      const merged = env.org.worktreeManager.mergeWorktree(pm, 'r8-auto-merge', {
+      const merged = await env.org.worktreeManager.mergeWorktree(pm, 'r8-auto-merge', {
         worktreeId: wt.worktreeId, approvedSha: shaBranch,
       });
       expect(merged.merged).toBe(true);
@@ -101,7 +101,7 @@ describe('merge acceptance', () => {
       // Remove disk checkout & private branch, then call cleanupWorktree(deleteBranch=false, force=false)
       git(env.root, 'worktree', 'remove', '--force', wt.worktreePath);
       git(env.root, 'branch', '-D', wt.branchName);
-      const cleaned = env.org.worktreeManager.cleanupWorktree(pm, 'r8-auto-cleanup', {
+      const cleaned = await env.org.worktreeManager.cleanupWorktree(pm, 'r8-auto-cleanup', {
         worktreeId: wt.worktreeId,
       });
       expect(cleaned.worktree.status).toBe('removed');

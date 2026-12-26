@@ -84,9 +84,9 @@ async function setup(t, { onTurn = async () => {}, withGit = false, box = sandbo
   const tree = taskId => orch.worktreeManager.createWorktree(pm, 'create-' + taskId, {
     taskId, agentId: store.getTask(taskId).assignee, projectId: 'p',
   }).worktree;
-  function operate(action, worktreeId) {
+  async function operate(action, worktreeId) {
     try {
-      const data = orch.worktreeManager[action](pm, action + '-' + crypto.randomUUID(), { worktreeId });
+      const data = await orch.worktreeManager[action](pm, action + '-' + crypto.randomUUID(), { worktreeId });
       return { code: 0, data };
     } catch (error) { return { code: 1, err: error.message }; }
   }
@@ -100,7 +100,7 @@ async function firstMerge(t) {
   const wt=await a.tree('work');
   const approved=commit(wt.worktreePath,'answer.txt','draft\n');
   a.store.setSetting('autoTree:work',{id:wt.worktreeId,approved,branch:git(a.root,'symbolic-ref','HEAD')});
-  const merged=a.orch.worktreeManager.mergeWorktree(a.pm,'merge',{worktreeId:wt.worktreeId,approvedSha:approved});
+  const merged=await a.orch.worktreeManager.mergeWorktree(a.pm,'merge',{worktreeId:wt.worktreeId,approvedSha:approved});
   assert.equal(merged.merged,true);
   assert.equal(a.orch.parallel.state('work').verify,merged.mergedCommitSha);
   assert.notEqual(a.orch.waveTracker.evaluateWaveSummary('wave').status,'succeeded');
@@ -110,7 +110,7 @@ async function prepareRework(t,detached) {
   const {a,wt,merged}=await firstMerge(t);
   if(detached) git(wt.worktreePath,'switch','--detach');
   const sha=commit(wt.worktreePath,'answer.txt','revised');
-  const result=a.operate('mergeWorktree',wt.worktreeId);
+  const result=await a.operate('mergeWorktree',wt.worktreeId);
   assert.notEqual(result.code,0);
   assert.equal(git(a.root,'rev-parse','HEAD'),merged.mergedCommitSha);
   return {a,wt,sha};
@@ -118,7 +118,7 @@ async function prepareRework(t,detached) {
 for(const detached of [false,true]) {
   test((detached ? 'W3c · 游离 HEAD' : 'C2 · 保留原分支') + '，普通清理须保留未合入的返工', async t => {
     const { a, wt, sha } = await prepareRework(t, detached);
-    const result = a.operate('cleanupWorktree', wt.worktreeId);
+    const result = await a.operate('cleanupWorktree', wt.worktreeId);
     const tree = existsSync(wt.worktreePath);
     const state = { code: result.code, tree, recorded: a.store.getWorktreeRecord(wt.worktreeId).status,
       headPreserved: tree && git(wt.worktreePath, 'rev-parse', 'HEAD') === sha };

@@ -160,7 +160,7 @@ describe('a goal with a task whose outcome is unknown', () => {
     const sealed = join(root, 'docs');
     chmodSync(sealed, 0o555);
     onTestFinished(() => chmodSync(sealed, 0o755));
-    expect(() => org.worktreeManager.mergeWorktree(pm, 'merge', { worktreeId: worktree.worktreeId })).toThrow();
+    await expect(org.worktreeManager.mergeWorktree(pm, 'merge', { worktreeId: worktree.worktreeId })).rejects.toThrow();
     const [unknown] = org.worktreeManager.listWorktreeOperations({ worktreeId: worktree.worktreeId }).filter((op) => op.phase === 'unknown');
     store.createWave({ waveId: 'w', goal: 'g' });
     task('long', 'w', 'd', { readOnly: true });

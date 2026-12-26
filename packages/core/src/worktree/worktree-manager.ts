@@ -18,6 +18,7 @@ import type {
 import {
   runGit, gitReason, probeGit, readGitBranchState, hasGitInProgressOperation, isAncestor, alreadyMerged, verifyRemoval,
   verifyPrepareDepsReceipt, isProcessAlive, filesInTheWay, gitWorkingDirectories, readGitLimited,
+  gitAsync, gitRaw, probeGitAsync, gitInProgress, readGitBranchStateAsync, type GitFailure, gitLimits, spoken,
 } from './git.js';
 import { assertAffectedMergeTargetsValid, requireReacceptance, settled } from './reacceptance.js';
 export { runGit } from './git.js';
@@ -88,6 +89,15 @@ function isMergeCommitForSource(
   return headSha === originalHeadSha && isAncestor(repoDir, pinnedSourceSha, headSha);
 }
 
+async function mergeCommitForSource(repoDir: string, headSha: string, originalHeadSha: string | null, pinnedSourceSha: string | null) {
+  if (!headSha || !originalHeadSha || !pinnedSourceSha) return false;
+  const parentsLine = await probeGitAsync(repoDir, ['rev-list', '--parents', '-n', '1', headSha]);
+  const parents = parentsLine ? parentsLine.split(/\s+/).slice(1) : [];
+  if (parents.length === 2 && parents[0] === originalHeadSha && parents[1] === pinnedSourceSha) return true;
+  return headSha === originalHeadSha &&
+    await probeGitAsync(repoDir, ['merge-base', '--is-ancestor', pinnedSourceSha, headSha]) !== null;
+}
+
 export interface WorktreeOperationInspection {
   readonly intent: WorktreeOperationIntentRecord;
   readonly lock: DirectoryLockRecord | null;
@@ -133,6 +143,57 @@ export class WorktreeManager {
   private readonly lockManager: DirectoryWriteLockManager;
   private readonly clock: Clock;
   private readonly activeOperations = new Set<string>();
+  /** Copies that Git is removing now. Their records change only when it has finished. */
+  private readonly removing = new Set<string>();
+  /** The last commit queued in each checkout. */
+  private readonly commits = new Map<string, Promise<unknown>>();
+  /** Git that works for the Daemon now: merges, removals and preparations of copies, and commits. */
+  private readonly working = new Set<Promise<unknown>>();
+  private stopping = false;
+  private closing = false;
+
+  /**
+   * Runs Git work of the Daemon, which a stop waits for. Once the Daemon stops, no new work starts, apart from what
+   * finishes a turn that has ended: its save keeps the member's work.
+   */
+  async track<T>(work: () => Promise<T>, finishing = false): Promise<T> {
+    if (this.closing || (this.stopping && !finishing)) conflict('DAEMON_STOPPING', 'Daemon 正在停止，Git 操作留到重新启动以后');
+    const run = work();
+    this.working.add(run);
+    try {
+      return await run;
+    } finally {
+      this.working.delete(run);
+    }
+  }
+
+  /**
+   * Starts no new Git work and resolves when Git has finished what it does. A merge stopped halfway would need a person
+   * to reconcile it, so the store closes only after this. The last stop, just before the store closes, refuses the save
+   * at the end of a turn as well.
+   */
+  async stop(last = false): Promise<void> {
+    this.stopping = true;
+    if (last) this.closing = true;
+    while (this.working.size) await Promise.allSettled([...this.working]);
+  }
+
+  get stopped(): boolean {
+    return this.stopping;
+  }
+
+  /**
+   * Commits in one checkout run one after another. Members that share it may commit at the same moment, and Git takes
+   * the index of the checkout for each commit.
+   */
+  private async inTurn<T>(cwd: string, work: () => Promise<T>): Promise<T> {
+    const key = await probeGitAsync(cwd, ['rev-parse', '--show-toplevel']) ?? resolve(cwd);
+    const run = (this.commits.get(key) ?? Promise.resolve()).then(work, work);
+    const settled = run.then(() => undefined, () => undefined);
+    this.commits.set(key, settled);
+    void settled.then(() => { if (this.commits.get(key) === settled) this.commits.delete(key); });
+    return run;
+  }
 
   constructor(options: WorktreeManagerOptions) {
     this.store = options.store;
@@ -232,18 +293,22 @@ export class WorktreeManager {
           });
         }
         const auto = this.store.getSetting<AutomaticTree>('autoTree:' + op.taskId);
-        if (auto && auto.id === op.worktreeId && !auto.issue) {
+        const task = this.store.getTask(op.taskId);
+        const now = this.clock.now();
+        const pausing = !!task && ['pending', 'ready'].includes(task.status);
+        if (auto && auto.id === op.worktreeId && (!auto.issue || pausing)) {
+          // A pause made here is a problem's, which the next merged version of the goal supersedes.
           this.store.setSetting('autoTree:' + op.taskId, {
             ...auto,
-            issue: `WORKTREE_OPERATION_UNKNOWN · ${note}`,
+            issue: auto.issue ?? `WORKTREE_OPERATION_UNKNOWN · ${note}`,
+            ...(pausing ? { blockedAt: now } : {}),
           });
         }
-        const task = this.store.getTask(op.taskId);
-        if (task && ['pending', 'ready'].includes(task.status)) {
+        if (task && pausing) {
           this.store.updateTask(task.taskId, {
             status: 'paused',
             prePauseStatus: task.status,
-            pausedAt: this.clock.now(),
+            pausedAt: now,
           });
         }
         recovered.push(op.intentId);
@@ -638,24 +703,29 @@ export class WorktreeManager {
     } catch { return null; }
   }
 
-  commitAttempt(agentId: string, attemptId: string, cwd: string, initial: Set<string>, files: string[], message: string) {
+  /**
+   * With `unchanged` the files may have been committed meanwhile, for example by the member while the turn ended: when none
+   * of them has a change left once it is its turn, nothing is committed and the result says so.
+   */
+  async commitAttempt(agentId: string, attemptId: string, cwd: string, initial: Set<string>, files: string[], message: string,
+    options: { readonly unchanged?: boolean; readonly finishing?: boolean } = {}) {
     const lock = this.store.listDirectoryLocks().find(l=>l.attemptId===attemptId && l.targetDir===resolve(cwd));
     if (lock?.status !== 'held' || lock.attemptId !== attemptId || lock.holderAgentId !== agentId ||
         lock.workspaceId !== this.store.workspaceId) throw new PolicyForbiddenError('This attempt does not hold the project lock');
     const task = this.store.getTask(lock.taskId)!;
     if (files.some(f => initial.has(f))) throw new PolicyForbiddenError('Selected files already had changes when the attempt started');
-    return this.commitPaths(cwd, task.projectId, files, message, formatAgentActorKey(agentId));
+    return this.commitPaths(cwd, task.projectId, files, message, formatAgentActorKey(agentId), options);
   }
 
   /** Commit only explicit paths. Unrelated staged and unstaged user changes stay untouched. */
-  commit(projectId: string, files: string[], message: string, actor: string) {
+  async commit(projectId: string, files: string[], message: string, actor: string) {
     const project = required(this.store.getProject(projectId), 'Project', projectId);
     const cwd = project.rootDir;
     const intentId = 'commit-' + randomUUID();
     const lock = this.lockManager.acquire({ targetDir: cwd, intentId, taskId: intentId,
       attemptId: intentId, holderAgentId: actor });
     try {
-      return this.commitPaths(cwd, projectId, files, message, actor);
+      return await this.commitPaths(cwd, projectId, files, message, actor);
     } finally {
       this.lockManager.release(cwd, lock.writeGeneration);
     }
@@ -683,48 +753,86 @@ export class WorktreeManager {
     return busy;
   }
 
-  private commitPaths(cwd: string, projectId: string, files: string[], message: string, actor: string) {
+  private async commitPaths(cwd: string, projectId: string, files: string[], message: string, actor: string,
+    options: { readonly unchanged?: boolean; readonly finishing?: boolean } = {}) {
     if (!files.length || !message.trim() || files.some(f => typeof f !== 'string' || !f.trim() ||
       f.startsWith('/') || f.split('/').some(s => !s || s === '.' || s === '..' || s === '.git'))) {
       invalid('INVALID_COMMIT', 'Specify individual project-relative paths and a commit message');
     }
-    const git = (...args: string[]) => runGit(cwd, ['--literal-pathspecs', ...args]);
-    const paths = git('ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...files).split('\0');
+    return this.track(() => this.inTurn(cwd, () => this.commitNow(cwd, projectId, files, message, actor, options)), options.finishing);
+  }
+
+  private async commitNow(cwd: string, projectId: string, files: string[], message: string, actor: string,
+    options: { readonly unchanged?: boolean } = {}) {
+    const git = (...args: string[]) => gitAsync(cwd, ['--literal-pathspecs', ...args]);
+    if (options.unchanged && !await gitRaw(cwd, ['--literal-pathspecs', 'status', '--porcelain', '-z', '--untracked-files=all', '--', ...files]))
+      return { projectId, files: [] as string[], commit: await git('rev-parse', 'HEAD'), unchanged: true };
+    const paths = (await git('ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...files)).split('\0');
     if (files.some(f => !paths.includes(f)) || paths.some(f => f && !files.includes(f)))
       invalid('INVALID_COMMIT', 'Select individual tracked or untracked files');
-    if (git('diff', '--cached', '--name-only', '--', ...files))
+    if (await git('diff', '--cached', '--name-only', '--', ...files))
       conflict('STAGED_CHANGES', 'Selected files contain staged user changes');
-    const newFiles = git('ls-files', '--others', '--exclude-standard', '-z', '--', ...files).split('\0').filter(Boolean);
-    const before = probeGit(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD']);
-    if (newFiles.length) git('add', '--intent-to-add', '--', ...newFiles);
+    const newFiles = (await git('ls-files', '--others', '--exclude-standard', '-z', '--', ...files)).split('\0').filter(Boolean);
+    const before = await probeGitAsync(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+    if (newFiles.length) await git('add', '--intent-to-add', '--', ...newFiles);
+    // New files that no commit took go back to untracked. Left as intended additions, they made the user's `git stash` fail.
+    const untrack = async () => {
+      let committed = new Set<string>();
+      try { committed = new Set((await git('ls-tree', '--name-only', '-z', 'HEAD', '--', ...newFiles)).split('\0')); } catch { /* no commit yet */ }
+      const back = newFiles.filter((file) => !committed.has(file)), taken = newFiles.filter((file) => committed.has(file));
+      try {
+        if (back.length) await git('rm', '--cached', '--quiet', '--ignore-unmatch', '--', ...back);
+        // A commit that a hook made of its own took them, through the index Git gave the hook. The index follows it.
+        if (taken.length) await git('reset', '-q', '--', ...taken);
+      } catch { /* the commit error says more */ }
+    };
+    // A hook made a commit of its own, through the index Git gave the hook, and took what it found there: these files,
+    // and its own. The index follows HEAD for them, or the user's next commit would undo them. A file the user staged
+    // meanwhile stays as it is.
+    // Paths from the top of the repository, which may hold the project in a folder; a rename counts as both of its paths.
+    const follow = async () => {
+      try {
+        const top = await git('rev-parse', '--show-toplevel');
+        const prefix = await git('rev-parse', '--show-prefix');
+        const list = async (...args: string[]) =>
+          (await gitRaw(top, ['--literal-pathspecs', ...args])).split('\0').filter(Boolean);
+        const changed = before ? await list('diff', '--name-only', '-z', '--no-renames', before, 'HEAD') : [];
+        const staged = new Set(before && changed.length
+          ? await list('diff', '--cached', '--name-only', '-z', '--no-renames', before, '--', ...changed) : []);
+        await gitAsync(top, ['--literal-pathspecs', 'reset', '-q', '--',
+          ...new Set([...files.map((file) => prefix + file), ...changed.filter((file) => !staged.has(file))])]);
+      } catch { /* the commit error says more */ }
+    };
     let note: string | undefined;
     try {
-      // Git runs synchronously here, so a hook holds up the whole Daemon while it runs. It gets 20 seconds.
-      runGit(cwd, ['--literal-pathspecs', 'commit', '--only', '-m', message, '--', ...files]);
+      // A hook may run the project's tests. Git runs beside the Daemon, which serves every workspace meanwhile; past the
+      // limit Git is stopped together with its hooks.
+      await gitAsync(cwd, ['--literal-pathspecs', 'commit', '--only', '-m', message, '--', ...files], gitLimits.hooks);
     } catch (error) {
-      const late = (error as { code?: string; signal?: string }).code === 'ETIMEDOUT' || (error as { signal?: string }).signal === 'SIGTERM';
-      const after = probeGit(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+      const late = (error as GitFailure).code === 'ETIMEDOUT';
+      const after = await probeGitAsync(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD']);
       // Git may report an error after the commit is made. Then the files belong to it and stay in the index.
       if (after !== before) {
         if (!late) throw error;
         // Ours only when it carries our message on top of what was there. A hook may make a commit of its own.
-        const ours = probeGit(cwd, ['log', '-1', '--format=%B', 'HEAD'])?.trim() === message.trim() &&
-          (probeGit(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD^']) ?? null) === before;
-        if (!ours) conflict('COMMIT_REJECTED', '提交 20 秒内没有完成。其间 Git 钩子改动了 HEAD（现在是 ' + (after ?? '').slice(0, 12) +
-          '），本次提交没有完成。Git 已停止，钩子可能仍在运行。请在项目目录用 git log 和 git status 核对后再提交');
-        note = '提交已完成。提交之后运行的 Git 钩子超过 20 秒，Git 已停止，钩子本身可能仍在运行';
+        const ours = (await probeGitAsync(cwd, ['log', '-1', '--format=%B', 'HEAD']))?.trim() === message.trim() &&
+          (await probeGitAsync(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD^'])) === before;
+        if (!ours) {
+          await follow();
+          conflict('COMMIT_REJECTED', '提交 ' + spoken(gitLimits.hooks) + '内没有完成。其间 Git 钩子改动了 HEAD（现在是 ' + (after ?? '').slice(0, 12) +
+            '），本次提交没有完成。Git 和它的钩子已停止。请在项目目录用 git log 和 git status 核对后再提交');
+        }
+        note = '提交已完成。提交之后运行的 Git 钩子超过 ' + spoken(gitLimits.hooks) + '，已和 Git 一起停止';
       } else {
-        // New files go back to untracked. Left as intended additions, they made the user's `git stash` fail.
-        if (newFiles.length) try { git('rm', '--cached', '--quiet', '--ignore-unmatch', '--', ...newFiles); } catch { /* the commit error says more */ }
+        if (newFiles.length) await untrack();
         const said = String((error as { stderr?: unknown }).stderr ?? '').trim() || (error instanceof Error ? error.message : String(error));
-        // Only Git is stopped. A hook that it started may still run, and may still change files.
         conflict('COMMIT_REJECTED', (late
-          ? '提交 20 秒内没有完成，没有提交任何内容。Git 已停止，但它启动的钩子可能仍在运行并改动文件，请稍后用 git status 核对，' +
+          ? '提交 ' + spoken(gitLimits.hooks) + '内没有完成，没有提交任何内容。Git 和它启动的钩子已停止，钩子可能已改动文件，请用 git status 核对，' +
             '再在项目目录直接用 git commit 提交。'
           : '提交没有完成，文件保持原样。') + 'Git 的回复：' + said.slice(0, 2000));
       }
     }
-    const commit = git('rev-parse', 'HEAD');
+    const commit = await git('rev-parse', 'HEAD');
     this.store.appendEvent('delivery.committed', { projectId, files, commit, actor });
     return { projectId, files, commit, ...(note && { note }) };
   }
@@ -859,15 +967,35 @@ export class WorktreeManager {
   }
 
   /** Merge under a persisted intent + root/source locks. Protect unknown outcomes and require fresh acceptance on success. */
-  mergeWorktree(
+  async mergeWorktree(
     caller: AgentPrincipal,
     commandId: string,
     input: {
       readonly worktreeId: string;
       readonly approvedSha?: string;
       readonly crashPoint?: WorktreeOperationCrashPoint;
+      /** Asked under both locks just before Git runs. A reason given holds the merge back: nothing is merged. */
+      readonly hold?: () => string | undefined;
     },
-  ): MergeReceipt & {readonly replayed:boolean} {
+  ): Promise<MergeReceipt & {readonly replayed:boolean}> {
+    return this.track(async () => {
+      const mergeIntentId = `wt-merge-${randomUUID().slice(0, 8)}`;
+      // Git works beside the Daemon now. Until the merge returns, others see it running here, not interrupted.
+      this.activeOperations.add(mergeIntentId);
+      try {
+        return await this.merge(mergeIntentId, caller, commandId, input);
+      } finally {
+        this.activeOperations.delete(mergeIntentId);
+      }
+    });
+  }
+
+  private async merge(
+    mergeIntentId: string,
+    caller: AgentPrincipal,
+    commandId: string,
+    input: Parameters<WorktreeManager['mergeWorktree']>[2],
+  ): Promise<MergeReceipt & {readonly replayed:boolean}> {
     const existing = required(this.store.getWorktreeRecord(input.worktreeId), 'Worktree', input.worktreeId);
     const verified = this.assertCanManageProjectWorktrees(caller, existing.projectId);
     const actorKey = formatAgentActorKey(verified.agentId);
@@ -909,7 +1037,7 @@ export class WorktreeManager {
       return tree.approved;
     };
     const earlyExpectedSha = expectedSource(existing);
-    if (existing.status === 'merged' && existing.mergedIntoCommitSha && alreadyMerged(existing)) {
+    if (existing.status === 'merged' && existing.mergedIntoCommitSha && await alreadyMerged(existing)) {
       if (earlyExpectedSha !== undefined && (!earlyExpectedSha.trim() || existing.headCommitSha !== earlyExpectedSha)) {
         conflict(
           'APPROVED_SHA_MISMATCH',
@@ -943,28 +1071,28 @@ export class WorktreeManager {
       conflict('WORKTREE_IN_USE', `Worktree "${existing.worktreeId}" is currently locked by task "${activeWtLockPre.taskId}"`);
     }
 
-    const repoInProgress = hasGitInProgressOperation(existing.repoRoot);
+    const repoInProgress = await gitInProgress(existing.repoRoot);
     if (repoInProgress) {
       conflict('DIRTY_MERGE_TARGET', `Target repository has in-progress Git operation "${repoInProgress}"; resolve before merging`);
     }
-    const wtInProgress = hasGitInProgressOperation(existing.worktreePath);
+    const wtInProgress = await gitInProgress(existing.worktreePath);
     if (wtInProgress) {
       conflict('WORKTREE_DIRTY', `Worktree "${existing.worktreeId}" has in-progress Git operation "${wtInProgress}"`);
     }
-    if (runGit(existing.repoRoot, ['status', '--porcelain', '--untracked-files=no'])) {
+    if (await gitAsync(existing.repoRoot, ['status', '--porcelain', '--untracked-files=no'])) {
       conflict('DIRTY_MERGE_TARGET', 'Preserve tracked changes in the target branch before merging');
     }
 
-    const validateApprovalAndSource = (wt: WorktreeRecord) => {
+    const validateApprovalAndSource = async (wt: WorktreeRecord) => {
       this.assertWorktreeBranch(wt);
-      const branchState = readGitBranchState(wt.repoRoot);
+      const branchState = await readGitBranchStateAsync(wt.repoRoot);
       if (!branchState.ok) {
         conflict('DIRTY_MERGE_TARGET', `Cannot verify target repository branch state in "${wt.repoRoot}": ${branchState.error}`);
       }
       const originalBranch = branchState.branch;
-      const originalHeadSha = runGit(wt.repoRoot, ['rev-parse', 'HEAD']);
-      const wtHead = runGit(wt.worktreePath, ['rev-parse', 'HEAD']);
-      const wtStatus = runGit(wt.worktreePath, ['status', '--porcelain']);
+      const originalHeadSha = await gitAsync(wt.repoRoot, ['rev-parse', 'HEAD']);
+      const wtHead = await gitAsync(wt.worktreePath, ['rev-parse', 'HEAD']);
+      const wtStatus = await gitAsync(wt.worktreePath, ['status', '--porcelain']);
       assertAffectedMergeTargetsValid(this.store, wt, {
         repoRoot: wt.repoRoot,
         targetBranch: originalBranch,
@@ -975,7 +1103,7 @@ export class WorktreeManager {
       if (wtStatus.length) conflict('WORKTREE_DIRTY', '请先提交副本修改');
       if (!requiredApprovedSha || wtHead !== requiredApprovedSha)
         conflict('APPROVED_SHA_MISMATCH', '副本已改变，不能合并未确认的提交');
-      const files = filesInTheWay(wt.repoRoot, requiredApprovedSha);
+      const files = await filesInTheWay(wt.repoRoot, requiredApprovedSha);
       if (files.length) conflict('MERGE_WOULD_OVERWRITE', '合并会覆盖没有纳入 Git 的文件 ' + files.slice(0, 5).join('、') +
         (files.length > 5 ? ' 等 ' + files.length + ' 个' : '') + '。请先移走或改名，再继续目标');
       return {
@@ -987,8 +1115,9 @@ export class WorktreeManager {
       };
     };
 
-    validateApprovalAndSource(existing);
-    const mergeIntentId = `wt-merge-${randomUUID().slice(0, 8)}`;
+    // Git runs outside SQLite and beside the Daemon. What it sees here is recorded with the intent and seen again under
+    // the locks below.
+    const checked = await validateApprovalAndSource(existing);
 
     // Phase 1 (Committed BEFORE any Git mutation): persist operation intent + acquire BOTH root & source DirectoryWriteLocks atomically!
     const started = this.store.transaction(() => {
@@ -1041,9 +1170,7 @@ export class WorktreeManager {
           })
         : null;
 
-      // Re-validate source HEAD & approval AFTER holding both root and source locks so no concurrent writer can slip in!
-      const lockedState = validateApprovalAndSource(wt);
-
+      const lockedState = checked;
       this.store.createWorktreeOperationIntent({
         intentId: mergeIntentId,
         operationType: 'merge',
@@ -1082,7 +1209,6 @@ export class WorktreeManager {
         wt,
         rootLock,
         sourceLock,
-        lockedState,
         payloadHash: lookup.payloadHash,
       };
     });
@@ -1091,9 +1217,9 @@ export class WorktreeManager {
       return { replayed: true, ...started.receipt };
     }
 
-    const { wt, rootLock, sourceLock, lockedState, payloadHash } = started;
-    const { originalBranch, originalHeadSha } = lockedState;
-    const headCommitSha = lockedState.pinnedSourceSha;
+    const { wt, rootLock, sourceLock, payloadHash } = started;
+    const { originalBranch, originalHeadSha } = checked;
+    const headCommitSha = checked.pinnedSourceSha;
 
     if (input.crashPoint === 'after_intent_before_git') {
       throw new WorktreeSimulatedCrashError('merge', input.crashPoint, mergeIntentId);
@@ -1138,6 +1264,29 @@ export class WorktreeManager {
       }
     };
 
+    // Again under both locks: no writer of Agora can change either checkout now. Whatever changed since the first look
+    // ends the merge before Git changes anything, and the same command may run again.
+    try {
+      const locked = await validateApprovalAndSource(wt);
+      if (locked.originalBranch !== originalBranch || locked.originalHeadSha !== originalHeadSha || locked.pinnedSourceSha !== headCommitSha)
+        conflict('MERGE_TARGET_MOVED', `目标分支或副本在合并前改变了（${wt.worktreeId}），稍后重新合并`);
+      const held = input.hold?.();
+      if (held) conflict('MERGE_HELD', held);
+    } catch (changed) {
+      try {
+        this.store.transaction(() => {
+          this.store.updateWorktreeOperationIntent(mergeIntentId, {
+            phase: 'failed_clean',
+            outcomeNote: 'Merge stopped before Git ran: ' + (changed instanceof Error ? changed.message : String(changed)),
+          });
+          this.assertAndReleaseIntentLocks(currentIntent());
+        });
+      } catch (settleError) {
+        protectUnknown(`Merge could not settle after its checks failed under lock for "${wt.worktreeId}": ${settleError instanceof Error ? settleError.message : String(settleError)}`);
+      }
+      throw changed;
+    }
+
     // Phase 2 (External Git operations OUTSIDE SQLite transaction): execute and verify!
     try {
       this.store.updateWorktreeOperationIntent(mergeIntentId, { phase: 'executing' });
@@ -1152,30 +1301,30 @@ export class WorktreeManager {
 
     try {
       // Strictly merge the pinned immutable commit SHA — never a mutable branch ref!
-      runGit(wt.repoRoot, ['merge', '--no-ff', '--no-edit', headCommitSha]);
-      mergedCommitSha = runGit(wt.repoRoot, ['rev-parse', 'HEAD']);
+      await gitAsync(wt.repoRoot, ['merge', '--no-ff', '--no-edit', headCommitSha], gitLimits.hooks);
+      mergedCommitSha = await gitAsync(wt.repoRoot, ['rev-parse', 'HEAD']);
     } catch (mergeError) {
-      const conflictRaw = probeGit(wt.repoRoot, ['diff', '--name-only', '--diff-filter=U']) ?? '';
+      const conflictRaw = await probeGitAsync(wt.repoRoot, ['diff', '--name-only', '--diff-filter=U']) ?? '';
       conflictedFiles = conflictRaw
         .split('\n')
         .map((s) => s.trim())
         .filter(Boolean);
 
       // A hook or a cancelled signature refuses the commit after Git has prepared the merge. That merge is ours to undo.
-      const prepared = probeGit(wt.repoRoot, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD']) === headCommitSha;
+      const prepared = await probeGitAsync(wt.repoRoot, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD']) === headCommitSha;
 
       if (conflictedFiles.length > 0 || prepared) {
         // Attempt clean merge --abort and POSITIVELY VERIFY pre-merge Git state before releasing lock!
         let abortError: unknown = null;
         try {
-          runGit(wt.repoRoot, ['merge', '--abort']);
+          await gitAsync(wt.repoRoot, ['merge', '--abort'], gitLimits.hooks);
         } catch (err) {
           abortError = err;
         }
-        const postAbortInProgress = hasGitInProgressOperation(wt.repoRoot);
-        const postAbortHead = probeGit(wt.repoRoot, ['rev-parse', 'HEAD']);
-        const postAbortBranchState = readGitBranchState(wt.repoRoot);
-        const postAbortTrackedDirty = probeGit(wt.repoRoot, ['status', '--porcelain', '--untracked-files=no']);
+        const postAbortInProgress = await gitInProgress(wt.repoRoot);
+        const postAbortHead = await probeGitAsync(wt.repoRoot, ['rev-parse', 'HEAD']);
+        const postAbortBranchState = await readGitBranchStateAsync(wt.repoRoot);
+        const postAbortTrackedDirty = await probeGitAsync(wt.repoRoot, ['status', '--porcelain', '--untracked-files=no']);
         const verifiedCleanAbort =
           abortError === null &&
           postAbortInProgress === null &&
@@ -1270,11 +1419,11 @@ export class WorktreeManager {
       throw new WorktreeSimulatedCrashError('merge', input.crashPoint, mergeIntentId);
     }
 
-    const verifyLiveMergedGitState = (): { ok: true } | { ok: false; reason: string } => {
-      const postInProgress = hasGitInProgressOperation(wt.repoRoot);
-      const postTrackedDirty = probeGit(wt.repoRoot, ['status', '--porcelain', '--untracked-files=no']);
-      const postBranchState = readGitBranchState(wt.repoRoot);
-      const postHead = probeGit(wt.repoRoot, ['rev-parse', 'HEAD']);
+    const verifyLiveMergedGitState = async (): Promise<{ ok: true } | { ok: false; reason: string }> => {
+      const postInProgress = await gitInProgress(wt.repoRoot);
+      const postTrackedDirty = await probeGitAsync(wt.repoRoot, ['status', '--porcelain', '--untracked-files=no']);
+      const postBranchState = await readGitBranchStateAsync(wt.repoRoot);
+      const postHead = await probeGitAsync(wt.repoRoot, ['rev-parse', 'HEAD']);
       const ok =
         mergedCommitSha !== null &&
         postHead !== null &&
@@ -1283,7 +1432,7 @@ export class WorktreeManager {
         postTrackedDirty === '' &&
         postBranchState.ok &&
         postBranchState.branch === originalBranch &&
-        isMergeCommitForSource(wt.repoRoot, postHead, originalHeadSha, headCommitSha);
+        await mergeCommitForSource(wt.repoRoot, postHead, originalHeadSha, headCommitSha);
       if (ok) return { ok: true };
       return {
         ok: false,
@@ -1291,21 +1440,16 @@ export class WorktreeManager {
       };
     };
 
-    const preSettleCheck = verifyLiveMergedGitState();
+    // The last look at Git, under both locks. Nothing of the Daemon runs between it and the settlement below.
+    const preSettleCheck = await verifyLiveMergedGitState();
     if (!preSettleCheck.ok) {
       protectUnknown(preSettleCheck.reason, { targetVersion: mergedCommitSha, approvedSha: headCommitSha });
       conflict('WORKTREE_OPERATION_UNKNOWN', preSettleCheck.reason);
     }
 
     try {
-      const finalReceipt = this.store.transaction<MergeReceipt>(() => {
-        // Re-read live HEAD, branch/detached state, and cleanliness inside the settlement transaction before committing & releasing locks!
-        const liveCheck = verifyLiveMergedGitState();
-        if (!liveCheck.ok) {
-          conflict('WORKTREE_OPERATION_UNKNOWN', liveCheck.reason);
-        }
-        return this.settleMerge(currentIntent(), mergedCommitSha!, headCommitSha!).receipt;
-      });
+      const finalReceipt = this.store.transaction<MergeReceipt>(() =>
+        this.settleMerge(currentIntent(), mergedCommitSha!, headCommitSha!).receipt);
       return { replayed: false, ...finalReceipt };
     } catch (settleError) {
       const reason = `Post-merge state settlement failed after Git merge "${mergedCommitSha}": ${settleError instanceof Error ? settleError.message : String(settleError)}`;
@@ -1319,37 +1463,56 @@ export class WorktreeManager {
     caller: AgentPrincipal,
     commandId: string,
     input: { readonly worktreeId: string },
-  ): { readonly replayed: boolean; readonly worktree: WorktreeRecord } {
+  ): Promise<{ readonly replayed: boolean; readonly worktree: WorktreeRecord }> {
+    return this.track(() => this.cleanup(caller, commandId, input));
+  }
+
+  private async cleanup(
+    caller: AgentPrincipal,
+    commandId: string,
+    input: { readonly worktreeId: string },
+  ): Promise<{ readonly replayed: boolean; readonly worktree: WorktreeRecord }> {
     const existing = required(this.store.getWorktreeRecord(input.worktreeId), 'Worktree', input.worktreeId);
     const verified = this.assertCanManageProjectWorktrees(caller, existing.projectId);
     const actorKey = formatAgentActorKey(verified.agentId);
+    const request = { actorKey, commandId, commandType: 'worktree.cleanup', payload: { worktreeId: input.worktreeId } };
+    const earlier = this.store.lookupIdempotentCommand<WorktreeRecord>(request);
+    if (earlier.found) return { replayed: true, worktree: earlier.result };
 
+    const free = (wt: WorktreeRecord) => {
+      const unsettledOp = this.findUnsettledOperation({ worktreeId: wt.worktreeId });
+      if (unsettledOp) {
+        conflict('WORKTREE_OPERATION_UNKNOWN',
+          `Cannot remove worktree "${wt.worktreeId}" while operation "${unsettledOp.intentId}" is in phase "${unsettledOp.phase}"`);
+      }
+      const lock = this.lockManager.inspect(wt.worktreePath);
+      if (lock)
+        conflict('WORKTREE_IN_USE', `Cannot remove worktree "${wt.worktreeId}" while held by task "${lock.taskId}"`);
+      if (this.removing.has(wt.worktreeId)) conflict('WORKTREE_IN_USE', `Worktree "${wt.worktreeId}" is being removed`);
+    };
+    const wt = required(this.store.getWorktreeRecord(input.worktreeId), 'Worktree', input.worktreeId);
+    if (wt.status !== 'removed') {
+      free(wt);
+      // Removing a large checkout takes seconds. Git does it outside SQLite and beside the Daemon, and only then is the
+      // record changed. Interrupted, the same command finishes what Git left.
+      this.removing.add(wt.worktreeId);
+      try {
+        await verifyRemoval(wt, () => this.assertWorktreeBranch(wt));
+        if (existsSync(wt.worktreePath)) await gitAsync(wt.repoRoot, ['worktree', 'remove', wt.worktreePath], 120_000);
+        if (await probeGitAsync(wt.repoRoot, ['show-ref', '--verify', '--quiet', 'refs/heads/' + wt.branchName]) !== null)
+          await gitAsync(wt.repoRoot, ['branch', '-d', wt.branchName]);
+      } finally {
+        this.removing.delete(wt.worktreeId);
+      }
+    }
     const { replayed, result } = this.store.executeIdempotentCommand({
-      actorKey,
-      commandId,
-      commandType: 'worktree.cleanup',
-      payload: {
-        worktreeId: input.worktreeId,
-      },
+      ...request,
       handler: () => {
-        const wt = required(this.store.getWorktreeRecord(input.worktreeId), 'Worktree', input.worktreeId);
-        if (wt.status === 'removed') {
-          return wt;
+        const live = required(this.store.getWorktreeRecord(input.worktreeId), 'Worktree', input.worktreeId);
+        if (live.status === 'removed') {
+          return live;
         }
-        const unsettledOp = this.findUnsettledOperation({ worktreeId: wt.worktreeId });
-        if (unsettledOp) {
-          conflict('WORKTREE_OPERATION_UNKNOWN',
-            `Cannot remove worktree "${wt.worktreeId}" while operation "${unsettledOp.intentId}" is in phase "${unsettledOp.phase}"`);
-        }
-        const lock = this.lockManager.inspect(wt.worktreePath);
-        if (lock)
-          conflict('WORKTREE_IN_USE', `Cannot remove worktree "${wt.worktreeId}" while held by task "${lock.taskId}"`);
-
-        verifyRemoval(wt, () => this.assertWorktreeBranch(wt));
-        if (existsSync(wt.worktreePath)) runGit(wt.repoRoot, ['worktree', 'remove', wt.worktreePath]);
-        if (probeGit(wt.repoRoot, ['show-ref', '--verify', '--quiet', 'refs/heads/' + wt.branchName]) !== null)
-          runGit(wt.repoRoot, ['branch', '-d', wt.branchName]);
-        const updated = this.forgetWorktree(wt);
+        const updated = this.forgetWorktree(live);
         this.store.appendEvent('worktree.removed', {
           ...fields(updated, 'worktreeId', 'projectId', 'taskId'),
         });

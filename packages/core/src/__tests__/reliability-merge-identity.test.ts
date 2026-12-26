@@ -27,8 +27,8 @@ function pair() {
 
 it('binds every pending checkout to the combined commit across restart', async()=>{
   const {env,org,root,base,first,second}=pair();
-  const m1=first.merge().mergedCommitSha!;
-  const m2=second.merge().mergedCommitSha!;
+  const m1=(await first.merge()).mergedCommitSha!;
+  const m2=(await second.merge()).mergedCommitSha!;
   expect(m2).not.toBe(m1);
   expect(git(root,'rev-parse','HEAD')).toBe(m2);
   const bindings=getMergeReacceptanceObligations(org.store,first.task.taskId);
@@ -44,28 +44,28 @@ it('binds every pending checkout to the combined commit across restart', async()
   }
 });
 
-it.each(['different branch','rewound head','detached'])('blocks a sibling merge on a %s and keeps the earlier verification',scenario=>{
+it.each(['different branch','rewound head','detached'])('blocks a sibling merge on a %s and keeps the earlier verification',async scenario=>{
   const {org,root,base,first,second,wave}=pair();
-  const merged=first.merge().mergedCommitSha!;
+  const merged=(await first.merge()).mergedCommitSha!;
   if(scenario==='different branch')git(root,'switch','-c','unexpected');
   else if(scenario==='detached')git(root,'switch','--detach');
   else git(root,'reset','--hard',base);
   const before=git(root,'rev-parse','HEAD');
-  expect(second.merge).toThrow();
+  await expect(second.merge()).rejects.toThrow();
   expect(git(root,'rev-parse','HEAD')).toBe(before);
   expect(org.store.getWorktreeRecord(second.tree.worktreeId)?.status).toBe('active');
   expect(getMergeReacceptanceObligations(org.store,first.task.taskId)[0]?.mergedCommitSha).toBe(merged);
   expect(org.waveTracker.evaluateWaveSummary(wave.waveId).status).not.toBe('succeeded');
 });
 
-it('never auto-commits edits or force-discards dirty worktree files',()=>{
+it('never auto-commits edits or force-discards dirty worktree files',async()=>{
   const {org,first}=pair();
   const path=join(first.tree.worktreePath,'only-copy.txt');
   writeFileSync(path,'keep');
-  expect(first.merge).toThrow();
-  expect(()=>org.worktreeManager.cleanupWorktree(org.store.getPrincipal('core/pm')!,'dirty',{
+  await expect(first.merge()).rejects.toThrow();
+  await expect(org.worktreeManager.cleanupWorktree(org.store.getPrincipal('core/pm')!,'dirty',{
     worktreeId:first.tree.worktreeId,
-  })).toThrow();
+  })).rejects.toThrow();
   expect(git(first.tree.worktreePath,'rev-parse','HEAD')).toBe(first.sha);
   expect(git(first.tree.worktreePath,'status','--short')).toContain('only-copy.txt');
 });

@@ -84,9 +84,9 @@ async function setup(t, { onTurn = async () => {}, withGit = false, box = sandbo
   const tree = taskId => orch.worktreeManager.createWorktree(pm, 'create-' + taskId, {
     taskId, agentId: store.getTask(taskId).assignee, projectId: 'p',
   }).worktree;
-  function operate(action, worktreeId) {
+  async function operate(action, worktreeId) {
     try {
-      const data = orch.worktreeManager[action](pm, action + '-' + crypto.randomUUID(), { worktreeId });
+      const data = await orch.worktreeManager[action](pm, action + '-' + crypto.randomUUID(), { worktreeId });
       return { code: 0, data };
     } catch (error) { return { code: 1, err: error.message }; }
   }
@@ -141,7 +141,7 @@ async function firstMerge(t) {
   const wt=await a.tree('work');
   const approved=commit(wt.worktreePath,'answer.txt','draft\n');
   a.store.setSetting('autoTree:work',{id:wt.worktreeId,approved,branch:git(a.root,'symbolic-ref','HEAD')});
-  const merged=a.orch.worktreeManager.mergeWorktree(a.pm,'merge',{worktreeId:wt.worktreeId,approvedSha:approved});
+  const merged=await a.orch.worktreeManager.mergeWorktree(a.pm,'merge',{worktreeId:wt.worktreeId,approvedSha:approved});
   assert.equal(merged.merged,true);
   assert.equal(a.orch.parallel.state('work').verify,merged.mergedCommitSha);
   assert.notEqual(a.orch.waveTracker.evaluateWaveSummary('wave').status,'succeeded');
@@ -149,7 +149,7 @@ async function firstMerge(t) {
 }
 test('C3 · 清理已合入的副本仅解除目录引用', async t => {
   const { a, wt, merged } = await firstMerge(t);
-  const result = a.operate('cleanupWorktree', wt.worktreeId);
+  const result = await a.operate('cleanupWorktree', wt.worktreeId);
   assert.equal(result.code, 0, result.err);
   assert.equal(existsSync(wt.worktreePath), false);
   assert.notEqual(a.store.getTask('work').targetDir, wt.worktreePath);
@@ -158,7 +158,7 @@ test('C3 · 清理已合入的副本仅解除目录引用', async t => {
 async function prepareRework(t) {
   const {a,wt,merged}=await firstMerge(t);
   const next=commit(wt.worktreePath,'answer.txt','additional');
-  const result=a.operate('mergeWorktree',wt.worktreeId);
+  const result=await a.operate('mergeWorktree',wt.worktreeId);
   assert.notEqual(result.code,0);
   assert.equal(git(a.root,'rev-parse','HEAD'),merged.mergedCommitSha);
   assert.equal(git(wt.worktreePath,'rev-parse','HEAD'),next);
@@ -166,7 +166,7 @@ async function prepareRework(t) {
 }
 test('W3b · 普通 cleanup 必须保留已提交但尚未合入的返工', async t => {
   const { a, wt } = await prepareRework(t);
-  const cleanup = a.operate('cleanupWorktree', wt.worktreeId);
+  const cleanup = await a.operate('cleanupWorktree', wt.worktreeId);
   const state = { blocked: cleanup.code !== 0, tree: existsSync(wt.worktreePath),
     branch: git(a.root, 'branch', '--list', wt.branchName).includes(wt.branchName) };
   t.diagnostic(JSON.stringify(state));

@@ -128,14 +128,16 @@ export async function runCheck(store: WorkspaceStateStore, cwd: string, waveId: 
         if (!failure) failure=part.split('\n').find(l=>/\b(error|failed|failure|exception|traceback)\b/i.test(l))?.slice(0,380) ?? '';
         output = (output + part).slice(-2048);
       };
+      // First of all: a spawn that fails, for example with no file descriptor left, has no pipes and reports here.
+      child.on('error', (error) => { clearTimeout(timer); reject(error); });
+      if (!child.stdout || !child.stderr) return;
       child.stdout.setEncoding('utf8').on('data', collect);
       child.stderr.setEncoding('utf8').on('data', collect);
       signal.addEventListener('abort', stop, { once: true });
       if (signal.aborted) stop();
-      child.on('error', reject);
       // A process the script left behind can keep the pipes open, so close would not follow the exit.
       child.on('exit', () => {
-        const leftover = setTimeout(() => { stop(); child.stdout.destroy(); child.stderr.destroy(); }, 2000);
+        const leftover = setTimeout(() => { stop(); child.stdout?.destroy(); child.stderr?.destroy(); }, 2000);
         child.on('close', () => clearTimeout(leftover));
       });
       child.on('close', code => {

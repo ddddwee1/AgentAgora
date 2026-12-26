@@ -189,7 +189,7 @@ describe('a commit for the user that the daemon did not see through', () => {
     await ended;
     await vi.waitFor(() => expect(org.lockManager.inspect(env.root)).toBeNull(), { timeout: 4000 });
     put(env.root, 'README.md', 'edited again\n');
-    expect(org.worktreeManager.commit('core', ['README.md'], 'docs: update', 'user:cli').commit).toBe(git(env.root, 'rev-parse', 'HEAD'));
+    expect((await org.worktreeManager.commit('core', ['README.md'], 'docs: update', 'user:cli')).commit).toBe(git(env.root, 'rev-parse', 'HEAD'));
 
     // Git had already finished when the daemon came back.
     org.lockManager.acquire({ targetDir: env.root, intentId: 'commit-2', taskId: 'commit-2', attemptId: 'commit-2', holderAgentId: 'user:cli' });
@@ -201,7 +201,7 @@ describe('a commit for the user that the daemon did not see through', () => {
     put(env.root, '.git/index.lock', '');
     org = await env.restart();
     expect(org.lockManager.inspect(env.root)).toBeNull();
-    expect(() => org.worktreeManager.commit('core', ['README.md'], 'docs: again', 'user:cli')).toThrow(/index\.lock/);
+    await expect(org.worktreeManager.commit('core', ['README.md'], 'docs: again', 'user:cli')).rejects.toThrow(/index\.lock/);
   }, 15_000);
 });
 

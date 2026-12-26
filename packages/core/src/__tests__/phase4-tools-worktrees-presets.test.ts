@@ -176,7 +176,7 @@ describe('Phase 4: Multi-Writer Worktrees & Collaboration Presets', () => {
       git(wt.worktreePath, ['add', 'answer.txt']);
       git(wt.worktreePath, ['commit', '-m', 'v1']);
       orch.store.setSetting('autoTree:'+task.taskId,{id:wt.worktreeId,branch:git(repoDir,['symbolic-ref','HEAD']),approved:git(wt.worktreePath,['rev-parse','HEAD'])});
-      const first = orch.worktreeManager.mergeWorktree(pm1, 'cmd-det-merge-1', { worktreeId: wt.worktreeId });
+      const first = await orch.worktreeManager.mergeWorktree(pm1, 'cmd-det-merge-1', { worktreeId: wt.worktreeId });
       expect(first.merged).toBe(true);
 
       // Detach HEAD and commit rework inside worktree
@@ -187,26 +187,26 @@ describe('Phase 4: Multi-Writer Worktrees & Collaboration Presets', () => {
       const detachedSha = git(wt.worktreePath, ['rev-parse', 'HEAD']);
 
       // Merge MUST fail closed with 409 WORKTREE_HEAD_UNBOUND
-      expect(() =>
+      await expect(
         orch.worktreeManager.mergeWorktree(pm1, 'cmd-det-merge-2', { worktreeId: wt.worktreeId }),
-      ).toThrow(/detached|unreadable/i);
+      ).rejects.toThrow(/detached|unreadable/i);
       expect(git(repoDir, ['rev-parse', 'HEAD'])).toBe(first.mergedCommitSha);
 
       // Non-force cleanup MUST fail closed and preserve worktree + detached commit
-      expect(() =>
+      await expect(
         orch.worktreeManager.cleanupWorktree(pm1, 'cmd-det-clean-1', { worktreeId: wt.worktreeId }),
-      ).toThrow(/detached|unreadable/i);
+      ).rejects.toThrow(/detached|unreadable/i);
       expect(existsSync(wt.worktreePath)).toBe(true);
       expect(git(wt.worktreePath, ['rev-parse', 'HEAD'])).toBe(detachedSha);
 
       // Switching to a different branch MUST also fail closed with 409 WORKTREE_BRANCH_CHANGED
       git(wt.worktreePath, ['switch', '-c', 'rogue-branch']);
-      expect(() =>
+      await expect(
         orch.worktreeManager.mergeWorktree(pm1, 'cmd-det-merge-3', { worktreeId: wt.worktreeId }),
-      ).toThrow(/assigned branch/i);
-      expect(() =>
+      ).rejects.toThrow(/assigned branch/i);
+      await expect(
         orch.worktreeManager.cleanupWorktree(pm1, 'cmd-det-clean-2', { worktreeId: wt.worktreeId }),
-      ).toThrow(/assigned branch/i);
+      ).rejects.toThrow(/assigned branch/i);
 
       expect(existsSync(wt.worktreePath)).toBe(true);
     } finally {

@@ -20,14 +20,15 @@ interface TreeRuntime extends Pick<MemberRuntime, 'config' | 'store'> {
   readonly policyGate: Pick<MemberRuntime['policyGate'], 'projectCoordinator'>;
   readonly worktreeManager: Pick<WorktreeManager,
     'assertWorktreeBranch' | 'commitAttempt' | 'createWorktree' | 'mergeWorktree' | 'cleanupWorktree' | 'dirtyPaths' |
-    'findUnsettledOperation' | 'markOperationActive' | 'markOperationInactive'>;
+    'findUnsettledOperation' | 'markOperationActive' | 'markOperationInactive' | 'isOperationActive' | 'track' | 'stopped'>;
   readonly lockManager: Pick<DirectoryWriteLockManager, 'inspect' | 'acquire' | 'release' | 'markReconciliationProtected'>;
   isReadOnlyTask(task: StoredTask): boolean;
 }
 import type { StoredTask, StoredWave } from '../store/state-store.js';
-import { AgoraCoreError } from '../errors.js';
+import { AgoraCoreError, DirectoryLockError } from '../errors.js';
 import {
-  runGit, gitReason, probeGit, readGitBranchState, hasGitInProgressOperation, writePrepareDepsReceipt, isProcessAlive,
+  runGit, gitReason, probeGit, hasGitInProgressOperation, writePrepareDepsReceipt, isProcessAlive,
+  gitAsync, probeGitAsync, gitInProgress, readGitBranchStateAsync, gitLimits,
 } from './git.js';
 import {
   reconcileMergeReacceptanceOnAcceptance,
@@ -36,6 +37,11 @@ import {
 function head(dir: string) { return runGit(dir, ['rev-parse', 'HEAD']); }
 function branch(dir: string) { return runGit(dir, ['symbolic-ref', '--quiet', 'HEAD']); }
 function dirty(dir: string) { return !!runGit(dir, ['status', '--porcelain', '--untracked-files=normal']); }
+// The same, beside the Daemon: in a large repository each of them takes a while.
+function gitHead(dir: string) { return gitAsync(dir, ['rev-parse', 'HEAD']); }
+function gitBranch(dir: string) { return gitAsync(dir, ['symbolic-ref', '--quiet', 'HEAD']); }
+async function gitDirty(dir: string) { return !!await gitAsync(dir, ['status', '--porcelain', '--untracked-files=normal']); }
+
 
 function checks(root: string) {
   const file = join(root, 'package.json');
@@ -53,6 +59,131 @@ function checks(root: string) {
 export class ParallelWorktrees {
   constructor(private readonly org: TreeRuntime) {}
   private get store() { return this.org.store; }
+  /** The repository of each running check, by repository, branch and merged version. */
+  private readonly checks = new Map<string, string>();
+  /** Checks whose process runs now. */
+  private readonly running = new Set<AbortController>();
+  /** The tasks whose merged version is checked, or repaired after a failed check, now. */
+  private readonly checked = new Set<string>();
+
+  /** The task waits for its check: it settles the task when it ends, and a repair may be under way. */
+  checking(taskId: string) {
+    return this.checked.has(taskId);
+  }
+  /** What advance started for each goal since the goal last asked. */
+  private readonly fresh = new Map<string, Promise<void>[]>();
+
+  /** The work advance started beside the goal since the last call. The goal wakes when one of them ends. */
+  started(waveId: string): Promise<void>[] {
+    const jobs = this.fresh.get(waveId) ?? [];
+    this.fresh.delete(waveId);
+    return jobs;
+  }
+
+  /**
+   * Checks a merged version beside the goal, which goes on with its other work: a check may take 20 minutes. Its
+   * result settles the integration, or the repair, when it ends. Cancelling the goal stops it.
+   */
+  private startCheck(key: string, task: StoredTask, data: AutomaticTree, root: string, name: string, signal?: AbortSignal) {
+    this.checks.set(key, root);
+    this.checked.add(task.taskId);
+    const stop = new AbortController();
+    const abort = () => stop.abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) stop.abort();
+    const job = (async () => {
+      try {
+        this.running.add(stop);
+        const result = await runCheck(this.store, root, task.waveId, name, stop.signal, false, true)
+          .finally(() => this.running.delete(stop));
+        if (stop.signal.aborted || this.store.getWave(task.waveId)?.cancelledByUser) return;
+        if (result.version !== data.verify) throw new Error('合并版本已改变');
+        if (result.ok) {
+          this.finishIntegration(task, this.state(task.taskId) ?? data, name + ' ✓ · ' + data.verify, undefined, await this.rootNow(root));
+          return;
+        }
+        // Repair in one checkout on top of the combined commit. A model reply
+        // cannot override a failed registered check on that same version. A task that the user paused meanwhile
+        // takes no turn: the repair goes to one that nobody paused, if the version has one.
+        const group = [...this.integrationGroup(this.store.getTask(task.taskId) ?? task, data)];
+        const fixer = group.find((entry) => entry.task.status !== 'paused')?.task ?? task;
+        const fixed = this.state(fixer.taskId) ?? data;
+        await this.prepare(fixer, fixed, stop.signal);
+        const live = this.store.getTask(fixer.taskId);
+        if (stop.signal.aborted || !live || !this.awaitsCheck(live) || live.revision !== fixer.revision ||
+            this.state(fixer.taskId)?.verify !== data.verify) return;
+        const tree = this.state(fixer.taskId)!;
+        this.store.transaction(() => {
+          this.save(fixer.taskId, {...tree, prepared:data.verify, verify:undefined});
+          this.store.setSetting('revisionFeedback:' + fixer.taskId, {
+            version:data.verify, note:name + ' 失败，请修复并提交新版本。\n' + result.output,
+          });
+          this.store.appendEvent('task.checked', {taskId:fixer.taskId, waveId:fixer.waveId, name,
+            passed:false, version:data.verify});
+        });
+      } catch (e) {
+        if (stop.signal.aborted) return;
+        // A simulated crash ends the goal, as it would have before.
+        if (e instanceof WorktreeSimulatedCrashError) throw e;
+        this.block(task, this.state(task.taskId) ?? data, e);
+      } finally {
+        this.running.delete(stop);
+        this.checks.delete(key);
+        this.checked.delete(task.taskId);
+        signal?.removeEventListener('abort', abort);
+        this.releaseIdle(task.waveId);
+      }
+    })();
+    // The goal watches it and ends on its failure. Run by hand, without a goal, it must not take the Daemon down.
+    job.catch(() => undefined);
+    this.fresh.set(task.waveId, [...this.fresh.get(task.waveId) ?? [], job]);
+  }
+
+  /**
+   * The Daemon stops: a running check has no one left to take its result, and runs again after the next start. A
+   * repair that a failed check has begun to prepare finishes, as other Git work does.
+   */
+  stopChecks() {
+    for (const stop of this.running) stop.abort();
+  }
+
+  /** A merge into this repository would change what a running check holds to be its result. */
+  private checkingIn(root: string) {
+    return [...this.checks.values()].includes(root);
+  }
+
+  /**
+   * The goal that merged into a repository keeps it until the check of what it merged has run: a merge by another goal
+   * would change what that check sees. Taken under the locks of the merge. In memory: after a restart nothing merges or
+   * checks.
+   */
+  private readonly owners = new Map<string, string>();
+
+  /** Gives up the repositories of a goal that has nothing left to check or merge there now. */
+  private releaseIdle(waveId: string) {
+    for (const [root, owner] of [...this.owners]) {
+      if (owner !== waveId || this.checkingIn(root)) continue;
+      // Only a delivery that may merge now: one of a paused project waits for a person.
+      const more = this.store.listTasks({ waveId, status: 'pending' }).some((t) => {
+        const tree = this.state(t.taskId);
+        return !!tree?.approved && this.store.getWorktreeRecord(tree.id)?.repoRoot === root &&
+          ['active', 'draining'].includes(this.store.getProject(t.projectId)?.status ?? '');
+      });
+      if (!more) this.owners.delete(root);
+    }
+  }
+
+  /** The goal's run has ended. */
+  release(waveId: string) {
+    for (const [root, owner] of [...this.owners]) if (owner === waveId) this.owners.delete(root);
+  }
+
+  /** Another operation of this Daemon on the copy or its repository, which ends soon. */
+  private busy(wt: { worktreeId: string; repoRoot: string }) {
+    const op = this.org.worktreeManager.findUnsettledOperation({ worktreeId: wt.worktreeId }) ??
+      this.org.worktreeManager.findUnsettledOperation({ targetDir: wt.repoRoot });
+    return !!op && this.org.worktreeManager.isOperationActive(op.intentId);
+  }
 
   state(id: string) { return this.store.getSetting<AutomaticTree>('autoTree:' + id); }
 
@@ -66,10 +197,18 @@ export class ParallelWorktrees {
     return wt;
   }
 
+  /**
+   * The task waits for the check of its merged version. A pause of the user holds back the work of a model, not the check
+   * of a merge that Git has made: its result is kept.
+   */
+  private awaitsCheck(task: StoredTask) {
+    return task.status === 'ready' || (task.status === 'paused' && task.prePauseStatus === 'ready' && !this.state(task.taskId)?.issue);
+  }
+
   private *integrationGroup(leader: StoredTask, tree: AutomaticTree) {
     const root = this.store.getWorktreeRecord(tree.id)?.repoRoot;
     for (const task of this.store.listTasks({waveId: leader.waveId})) {
-      if ((task.taskId !== leader.taskId && task.status !== 'ready') ||
+      if ((task.taskId !== leader.taskId && !this.awaitsCheck(task)) ||
           this.store.getProject(task.projectId)?.status !== 'active') continue;
       const data = this.state(task.taskId);
       if (data?.verify === tree.verify && data?.branch === tree.branch && root &&
@@ -78,15 +217,21 @@ export class ParallelWorktrees {
   }
 
   private block(task: StoredTask, data: AutomaticTree, error: unknown) {
+    // The Daemon stops and starts no new Git work. Nothing went wrong: the work waits for the next start.
+    if (error instanceof AgoraCoreError && error.code === 'DAEMON_STOPPING') return;
     const issue = error instanceof AgoraCoreError ? error.code + ' · ' + error.message :
       error instanceof Error && !('cmd' in error) ? error.message : 'Git 状态已改变，请检查分支和工作副本';
+    const now = Date.now();
     this.store.transaction(() => {
       const group = data.verify ? this.integrationGroup(task, data) : [{task, data}];
       for (const entry of group) {
         const live = this.store.getTask(entry.task.taskId);
-        if (!live || !['pending', 'ready'].includes(live.status)) continue;
-        this.save(live.taskId, { ...entry.data, issue });
-        this.store.updateTask(live.taskId, {status:'paused', prePauseStatus:live.status, pausedAt:Date.now()});
+        // The user paused it while its check ran: it stays paused, and the reason waits for the resume.
+        const held = !!live && live.status === 'paused' && this.awaitsCheck(live);
+        if (!live || (!held && !['pending', 'ready'].includes(live.status))) continue;
+        // Its reason shows. A pause of the user stays the user's: only a pause made here is marked as a problem's.
+        this.save(live.taskId, held ? { ...entry.data, issue } : { ...entry.data, issue, blockedAt: now });
+        if (!held) this.store.updateTask(live.taskId, {status:'paused', prePauseStatus:live.status, pausedAt:now});
         this.store.appendEvent('worktree.blocked', {taskId:live.taskId, agentId:live.assignee, worktreeId:entry.data.id, issue});
       }
     });
@@ -170,7 +315,21 @@ export class ParallelWorktrees {
     await this.prepare(task, data, options.signal, options);
   }
 
-  private async prepare(
+  private prepare(
+    task: StoredTask,
+    data: AutomaticTree,
+    signal?: AbortSignal,
+    options?: {
+      readonly crashPoint?: WorktreeOperationCrashPoint;
+      readonly installDeps?: (root: string, signal?: AbortSignal) => Promise<void>;
+      readonly writeDepsReceipt?: typeof writePrepareDepsReceipt;
+      readonly simulatedProcessPid?: number;
+    },
+  ) {
+    return this.org.worktreeManager.track(() => this.prepareNow(task, data, signal, options));
+  }
+
+  private async prepareNow(
     task: StoredTask,
     data: AutomaticTree,
     signal?: AbortSignal,
@@ -195,16 +354,16 @@ export class ParallelWorktrees {
     }
     if (data.prepared === version) return;
 
-    const inProgressBefore = hasGitInProgressOperation(dir);
+    const inProgressBefore = await gitInProgress(dir);
     if (inProgressBefore) {
       conflict('WORKTREE_OPERATION_UNKNOWN', `副本存在进行中的 Git 操作 "${inProgressBefore}"，已保留现场`);
     }
-    const initialBranchState = readGitBranchState(dir);
+    const initialBranchState = await readGitBranchStateAsync(dir);
     if (!initialBranchState.ok) {
       conflict('WORKTREE_OPERATION_UNKNOWN', `无法读取工作副本 "${wt.worktreeId}" 分支状态：${initialBranchState.error}`);
     }
     const originalBranch = initialBranchState.branch;
-    const originalHeadSha = head(dir);
+    const originalHeadSha = await gitHead(dir);
     const intentId = 'prepare-' + randomUUID();
 
     // Phase 1 (Committed BEFORE any Git/dependency mutation): acquire lock + persist operation intent!
@@ -322,13 +481,13 @@ export class ParallelWorktrees {
     try {
       // Pre-mutation clean guards (nothing mutated yet -> safe to release lock cleanly on failure,
       // and guarded inside try/catch so git timeouts or failed_clean DB errors transition safely to `unknown`!)
-      if (dirty(dir)) {
+      if (await gitDirty(dir)) {
         const reason = '副本存在未提交修改，已保留现场';
         settleCleanFailure(reason);
         settledCleanly = true;
         throw new Error(reason);
       }
-      if (!data.verify && head(dir) !== version) {
+      if (!data.verify && await gitHead(dir) !== version) {
         const reason = '副本版本与待验证版本不一致';
         settleCleanFailure(reason);
         settledCleanly = true;
@@ -341,8 +500,8 @@ export class ParallelWorktrees {
         ...(trackedChildPid !== null ? { processPid: trackedChildPid } : {}),
       });
       enteredExecuting = true;
-      if (data.verify && head(dir) !== version) runGit(dir, ['merge', '--ff-only', version]);
-      if (head(dir) !== version) throw new Error('副本版本与待验证版本不一致');
+      if (data.verify && await gitHead(dir) !== version) await gitAsync(dir, ['merge', '--ff-only', version], gitLimits.hooks);
+      if (await gitHead(dir) !== version) throw new Error('副本版本与待验证版本不一致');
 
       const installHooks: InstallLifecycleHooks = {
         onBeforeSpawn: () => {
@@ -384,7 +543,7 @@ export class ParallelWorktrees {
       installReturnedCleanly = true;
 
       this.org.worktreeManager.assertWorktreeBranch(wt);
-      if (hasGitInProgressOperation(dir) !== null || head(dir) !== version || dirty(dir)) {
+      if (await gitInProgress(dir) !== null || await gitHead(dir) !== version || await gitDirty(dir)) {
         throw new Error('初始化改变了副本源码，请检查锁文件或忽略规则');
       }
 
@@ -410,19 +569,20 @@ export class ParallelWorktrees {
         throw new WorktreeSimulatedCrashError('prepare', options.crashPoint, intentId);
       }
 
+      // The last look at Git, while this preparation holds the copy. Nothing of the Daemon runs between it and the record.
+      const finalBranchState = await readGitBranchStateAsync(dir);
+      const drifted =
+        await gitInProgress(dir) !== null ||
+        !finalBranchState.ok ||
+        finalBranchState.branch !== originalBranch ||
+        await probeGitAsync(dir, ['rev-parse', 'HEAD']) !== version ||
+        await gitDirty(dir);
       this.store.transaction(() => {
         const liveIntent = this.store.getWorktreeOperationIntent(intentId);
         if (!liveIntent || !isWorktreeOperationUnsettled(liveIntent.phase) || liveIntent.writeGeneration !== lock.writeGeneration) {
           conflict('WORKTREE_OPERATION_UNKNOWN', `工作副本操作 "${intentId}" 状态已被更改`);
         }
-        const finalBranchState = readGitBranchState(dir);
-        if (
-          hasGitInProgressOperation(dir) !== null ||
-          !finalBranchState.ok ||
-          finalBranchState.branch !== originalBranch ||
-          probeGit(dir, ['rev-parse', 'HEAD']) !== version ||
-          dirty(dir)
-        ) {
+        if (drifted) {
           conflict('WORKTREE_OPERATION_UNKNOWN', `工作副本 "${wt.worktreeId}" 在准备落账前发生 Git 漂移或分支状态不可读`);
         }
         this.store.updateWorktreeOperationIntent(intentId, {
@@ -433,7 +593,7 @@ export class ParallelWorktrees {
           processStopped: true,
           outcomeNote: null,
         });
-        this.save(task.taskId, { ...data, prepared: version, issue: undefined });
+        this.save(task.taskId, { ...data, prepared: version, issue: undefined, blockedAt: undefined });
         const released = this.org.lockManager.release(dir, lock.writeGeneration, owner);
         if (!released) {
           conflict('WORKTREE_LOCK_RELEASE_FAILED', `Failed to release prepare lock on "${dir}" for "${intentId}"`);
@@ -465,10 +625,10 @@ export class ParallelWorktrees {
         !childAlive &&
         !options?.installDeps
       ) {
-        const postInProgress = hasGitInProgressOperation(dir);
-        const postBranchState = readGitBranchState(dir);
-        const postHead = probeGit(dir, ['rev-parse', 'HEAD']);
-        const postPorcelain = probeGit(dir, ['status', '--porcelain', '--untracked-files=normal']);
+        const postInProgress = await gitInProgress(dir);
+        const postBranchState = await readGitBranchStateAsync(dir);
+        const postHead = await probeGitAsync(dir, ['rev-parse', 'HEAD']);
+        const postPorcelain = await probeGitAsync(dir, ['status', '--porcelain', '--untracked-files=normal']);
         verifiedCleanUnchanged =
           postInProgress === null &&
           postBranchState.ok &&
@@ -503,6 +663,14 @@ export class ParallelWorktrees {
   // Run at a scheduling boundary, never inside an open SQLite transaction. Serialize published
   // commits, then fast-forward each clean private branch to the combined version for its checks.
   async advance(wave: StoredWave, signal?: AbortSignal) {
+    try {
+      return await this.advanceNow(wave, signal);
+    } finally {
+      this.releaseIdle(wave.waveId);
+    }
+  }
+
+  private async advanceNow(wave: StoredWave, signal?: AbortSignal) {
     let waiting = false;
     // A directory waits for a check of its last writer. Work of the same goal stays queued until then, unlike a real conflict.
     const unchecked = (dir?: string) => {
@@ -515,58 +683,99 @@ export class ParallelWorktrees {
       const tree=this.state(t.taskId);
       return tree ? [this.store.getWorktreeRecord(tree.id)?.repoRoot] : [];
     }));
-    for (const task of this.store.listTasks({waveId:wave.waveId,status:'pending'})) {
-      const data = this.state(task.taskId);
-      if (!data?.approved || !['active', 'draining'].includes(this.store.getProject(task.projectId)?.status ?? '')) continue;
-      try {
-        const wt = this.checkout(task, data);
-        if (writing.has(wt.repoRoot)) { waiting=true; continue; }
-        if (unchecked(wt.repoRoot)) continue;
-        const unsettledOp =
-          this.org.worktreeManager.findUnsettledOperation({ worktreeId: data.id }) ??
-          this.org.worktreeManager.findUnsettledOperation({ targetDir: wt.repoRoot });
-        if (unsettledOp && this.store.getTask(unsettledOp.taskId)?.waveId === wave.waveId) continue;
-        if (unsettledOp) {
-          conflict('WORKTREE_OPERATION_UNKNOWN',
-            `工作副本操作 "${unsettledOp.intentId}" (${unsettledOp.operationType}) 处于 "${unsettledOp.phase}" 状态，请核对后再合并`);
+    // Git merges beside the Daemon, and members may deliver meanwhile. What was delivered by the end is merged in this
+    // tick as well, so that one check covers it.
+    const attempted = new Set<string>();
+    for (;;) {
+      const pending = this.store.listTasks({waveId:wave.waveId,status:'pending'}).filter(t => !attempted.has(t.taskId));
+      if (!pending.length) break;
+      for (const task of pending) {
+        attempted.add(task.taskId);
+        // Git merged beside the Daemon before this one. The goal may have been cancelled meanwhile, or the task paused.
+        if (signal?.aborted || this.org.worktreeManager.stopped || this.store.getWave(wave.waveId)?.cancelledByUser) return waiting;
+        if (this.store.getTask(task.taskId)?.status !== 'pending') continue;
+        const data = this.state(task.taskId);
+        if (!data?.approved || !['active', 'draining'].includes(this.store.getProject(task.projectId)?.status ?? '')) continue;
+        try {
+          const wt = this.checkout(task, data);
+          if (writing.has(wt.repoRoot)) { waiting=true; continue; }
+          if (unchecked(wt.repoRoot)) continue;
+          // A check of what was merged here runs, or another goal is to check what it merged. Another merge would change
+          // what the check sees.
+          if (this.checkingIn(wt.repoRoot)) { waiting = true; continue; }
+          const owner = this.owners.get(wt.repoRoot);
+          if (owner && owner !== wave.waveId) { waiting = true; continue; }
+          const unsettledOp =
+            this.org.worktreeManager.findUnsettledOperation({ worktreeId: data.id }) ??
+            this.org.worktreeManager.findUnsettledOperation({ targetDir: wt.repoRoot });
+          if (unsettledOp && this.store.getTask(unsettledOp.taskId)?.waveId === wave.waveId) continue;
+          // One that runs here now, such as a merge of another goal into the same repository, ends soon.
+          if (unsettledOp && this.org.worktreeManager.isOperationActive(unsettledOp.intentId)) { waiting = true; continue; }
+          if (unsettledOp) {
+            conflict('WORKTREE_OPERATION_UNKNOWN',
+              `工作副本操作 "${unsettledOp.intentId}" (${unsettledOp.operationType}) 处于 "${unsettledOp.phase}" 状态，请核对后再合并`);
+          }
+          const lock = this.org.lockManager.inspect(wt.repoRoot);
+          if (lock?.status === 'held') { waiting = true; continue; }
+          if (lock) throw new Error('目标仓库正在等待核对');
+          if (await gitBranch(wt.repoRoot) !== data.branch || await gitDirty(wt.repoRoot)) throw new Error('目标分支已切换或出现未提交改动');
+          if (await gitHead(wt.worktreePath) !== data.approved || await gitDirty(wt.worktreePath)) throw new Error('副本已不再是审核通过的版本');
+          const pm = this.org.policyGate.projectCoordinator(task.projectId);
+          const root = wt.repoRoot;
+          const result = await this.org.worktreeManager.mergeWorktree(pm, 'integrate:' + task.taskId + ':' + task.revision, {
+            worktreeId: data.id,
+            approvedSha: data.approved,
+            // Under the locks of the merge, just before Git runs: the repository is this goal's until its check has run.
+            hold: () => {
+              const other = this.owners.get(root);
+              if (other && other !== wave.waveId) return '另一个目标正在验证这个仓库的合并结果，稍后再合并';
+              this.owners.set(root, wave.waveId);
+              return undefined;
+            },
+          });
+          if (!result.merged) throw new Error('合并冲突，请处理后再验证：' + result.conflictedFiles.join(', '));
+        } catch (e) {
+          if (e instanceof WorktreeSimulatedCrashError) throw e;
+          // Git ran beside the Daemon, and another writer came first: the repository was taken or moved meanwhile. Nothing
+          // was merged, and the merge waits for it as for a lock seen above.
+          const wt = this.store.getWorktreeRecord(data.id);
+          if ((e instanceof DirectoryLockError && e.code === 'LOCK_HELD') ||
+              (e instanceof AgoraCoreError && ['MERGE_TARGET_MOVED', 'MERGE_HELD'].includes(e.code)) ||
+              (wt && this.busy(wt))) { waiting = true; continue; }
+          this.block(task, data, e);
         }
-        const lock = this.org.lockManager.inspect(wt.repoRoot);
-        if (lock?.status === 'held') { waiting = true; continue; }
-        if (lock) throw new Error('目标仓库正在等待核对');
-        if (branch(wt.repoRoot) !== data.branch || dirty(wt.repoRoot)) throw new Error('目标分支已切换或出现未提交改动');
-        if (head(wt.worktreePath) !== data.approved || dirty(wt.worktreePath)) throw new Error('副本已不再是审核通过的版本');
-        const pm = this.org.policyGate.projectCoordinator(task.projectId);
-        const result = this.org.worktreeManager.mergeWorktree(pm, 'integrate:' + task.taskId + ':' + task.revision, {
-          worktreeId: data.id,
-          approvedSha: data.approved,
-        });
-        if (!result.merged) throw new Error('合并冲突，请处理后再验证：' + result.conflictedFiles.join(', '));
-      } catch (e) {
-        if (e instanceof WorktreeSimulatedCrashError) throw e;
-        this.block(task, data, e);
       }
     }
+    // The Daemon stops: no check starts, and none would be heard. The merged versions are checked after the next start.
+    if (this.org.worktreeManager.stopped) return waiting;
     // All merges for this tick have settled. Only one checkout needs a model to
     // verify an identical integration, and only if there is no trusted host check.
     const ready: StoredTask[] = [];
     const verifying = new Set<string>();
-    for (const task of this.store.listTasks({ waveId: wave.waveId, status: 'ready' })) {
-      const data = this.state(task.taskId);
-      if (!data || this.store.getTask(task.taskId)?.status !== 'ready') continue;
+    // A task that nobody paused leads the check of a version, and takes the repair if it fails.
+    for (const listed of this.store.listTasks({ waveId: wave.waveId }).filter((t) => this.awaitsCheck(t))
+      .sort((a, b) => Number(a.status === 'paused') - Number(b.status === 'paused'))) {
+      const data = this.state(listed.taskId);
+      const task = this.store.getTask(listed.taskId);
+      if (!data || !task || !this.awaitsCheck(task)) continue;
+      // Paused by the user: only the check of what Git merged for it runs. Its other work waits for the resume.
+      const paused = task.status === 'paused';
       if (unchecked(this.store.getWorktreeRecord(data.id)?.repoRoot)) continue;
       // Before the first dispatch an unrequested, untouched auto-allocation can
       // return to the checkout. Never migrate an active or modified copy.
-      if (!data.requested && !data.prepared && !data.verify && !data.approved && !data.issue &&
+      if (!paused && !data.requested && !data.prepared && !data.verify && !data.approved && !data.issue &&
           task.helper && !this.store.listAttempts(task.taskId).length) {
         try {
           const wt=this.checkout(task,data);
           if (this.org.lockManager.inspect(wt.repoRoot)) {waiting=true;continue;}
-          if (wt.status!=='active' || head(wt.worktreePath)!==wt.baseCommitSha || head(wt.repoRoot)!==wt.baseCommitSha ||
-              branch(wt.repoRoot)!==data.branch || hasGitInProgressOperation(wt.worktreePath) ||
-              runGit(wt.worktreePath,['status','--porcelain','--ignored','--untracked-files=all']))
+          if (wt.status!=='active' || await gitHead(wt.worktreePath)!==wt.baseCommitSha || await gitHead(wt.repoRoot)!==wt.baseCommitSha ||
+              await gitBranch(wt.repoRoot)!==data.branch || await gitInProgress(wt.worktreePath) ||
+              await gitAsync(wt.worktreePath,['status','--porcelain','--ignored','--untracked-files=all']))
             throw new Error('初始副本或目标版本已有变化，保留现场等待核对');
+          // Git looked beside the Daemon. A writer that took the repository meanwhile is waited for.
+          if (this.org.lockManager.inspect(wt.repoRoot)) {waiting=true;continue;}
           const pm=this.org.policyGate.projectCoordinator(task.projectId);
-          this.org.worktreeManager.cleanupWorktree(pm,'unallocated:'+data.id,{worktreeId:data.id});
+          await this.org.worktreeManager.cleanupWorktree(pm,'unallocated:'+data.id,{worktreeId:data.id});
           continue;
         } catch (e) {
           this.block(task,data,e);
@@ -577,43 +786,39 @@ export class ParallelWorktrees {
         const root = this.store.getWorktreeRecord(data.id)?.repoRoot;
         if (!root || this.store.getProject(task.projectId)?.status !== 'active') continue;
         const key = JSON.stringify([root, data.branch, data.verify]);
-        if (verifying.has(key)) continue;
-        verifying.add(key);
         const scripts = this.store.getSetting<Record<string,string>>('local.checks');
         const name = scripts?.verify ? 'verify' : scripts?.test ? 'test' : undefined;
-        if (name && root === this.store.getSetting('root')) {
+        const host = !!name && root === this.store.getSetting('root');
+        // A member's verification is a turn, which waits for the resume. The version goes to a task nobody paused.
+        if (paused && !host) continue;
+        if (verifying.has(key)) continue;
+        verifying.add(key);
+        if (host) {
+          // It runs beside the goal and settles the integration itself when it ends.
+          if (this.checks.has(key)) continue;
+          // This version failed its check, and one member repairs it. The others wait: the repair moves the version on.
+          if (this.store.listTasks({waveId:wave.waveId}).some(t => (['ready', 'running', 'pending'].includes(t.status) ||
+              (t.status === 'paused' && ['ready', 'running', 'pending'].includes(t.prePauseStatus ?? ''))) &&
+              this.store.getSetting<{version:string}>('revisionFeedback:' + t.taskId)?.version === data.verify)) continue;
           try {
-            if (branch(root) !== data.branch || head(root) !== data.verify || dirty(root))
+            if (await gitBranch(root) !== data.branch || await gitHead(root) !== data.verify || await gitDirty(root))
               throw new Error('目标分支或合并版本已改变');
-            const result = await runCheck(this.store, root, task.waveId, name, signal ?? new AbortController().signal, false, true);
-            if (signal?.aborted || this.store.getWave(task.waveId)?.cancelledByUser) return false;
-            if (result.version !== data.verify) throw new Error('合并版本已改变');
-            if (result.ok) {
-              this.finishIntegration(task, data, name + ' ✓ · ' + data.verify);
-              continue;
-            }
-            // Repair in one checkout on top of the combined commit. A model reply
-            // cannot override a failed registered check on that same version.
-            await this.prepare(task, data, signal);
-            const live = this.store.getTask(task.taskId);
-            if (signal?.aborted || live?.status !== 'ready' || live.revision !== task.revision ||
-                this.state(task.taskId)?.verify !== data.verify) continue;
-            this.store.transaction(() => {
-              this.save(task.taskId, {...data, prepared:data.verify, verify:undefined});
-              this.store.setSetting('revisionFeedback:' + task.taskId, {
-                version:data.verify, note:name + ' 失败，请修复并提交新版本。\n' + result.output,
-              });
-              this.store.appendEvent('task.checked', {taskId:task.taskId, waveId:wave.waveId, name,
-                passed:false, version:data.verify});
-            });
+            // A member delivered to the same repository while Git looked, after the merges of this tick. Its merge comes
+            // first, in the next tick, and the check covers both.
+            if (this.store.listTasks({waveId:wave.waveId,status:'pending'}).some(t => {
+              const tree = this.state(t.taskId);
+              return !attempted.has(t.taskId) && !!tree?.approved && this.store.getWorktreeRecord(tree.id)?.repoRoot === root;
+            })) { waiting = true; continue; }
+            this.startCheck(key, task, data, root, name, signal);
           } catch (e) {
             if (signal?.aborted) return false;
             if (e instanceof WorktreeSimulatedCrashError) throw e;
             this.block(task, this.state(task.taskId) ?? data, e);
-            continue;
           }
+          continue;
         }
       }
+      if (paused) continue;
       ready.push(task);
     }
     const batch = this.org.config.runtime.concurrency.execution;
@@ -653,15 +858,25 @@ export class ParallelWorktrees {
     return integrate ? 'integrating' : 'delivered';
   }
 
-  private finishIntegration(leader: StoredTask, tree: AutomaticTree, evidence: string, proof?: Artifact) {
+  /** The target as Git shows it now, read beside the Daemon. */
+  private async rootNow(root: string) {
+    return { branch: await gitBranch(root), head: await gitHead(root), dirty: await gitDirty(root) };
+  }
+
+  // `seen` is the target as Git showed it just before, with nothing of the Daemon run since. Without it Git looks here.
+  private finishIntegration(leader: StoredTask, tree: AutomaticTree, evidence: string, proof?: Artifact,
+    seen?: { readonly branch: string; readonly head: string; readonly dirty: boolean }) {
     const {store} = this;
     const versionRef = tree.verify!;
     const root = this.checkout(leader, tree).repoRoot;
+    const target = seen ?? { get branch() { return branch(root); }, get head() { return head(root); }, get dirty() { return dirty(root); } };
     store.transaction(() => {
       const live = store.getTask(leader.taskId);
-      if (!live || live.revision !== leader.revision || live.status !== leader.status ||
+      // A pause or resume of the user meanwhile changes nothing: the check of the merged version holds either way.
+      if (!live || live.revision !== leader.revision ||
+          (live.status !== leader.status && !(this.awaitsCheck(live) && this.awaitsCheck(leader))) ||
           store.getWave(leader.waveId)?.cancelledByUser || this.state(leader.taskId)?.verify !== versionRef ||
-          branch(root) !== tree.branch || head(root) !== versionRef || dirty(root))
+          target.branch !== tree.branch || target.head !== versionRef || target.dirty)
         conflict('STALE_MERGE', '目标分支、任务或合并版本已改变，无法复用验证结果');
       const completed: string[] = [];
       for (const {task, data} of this.integrationGroup(leader, tree)) {
@@ -675,9 +890,10 @@ export class ParallelWorktrees {
         }
         reconcileMergeReacceptanceOnAcceptance(store, task, receipt);
         store.markArtifactDelivered(receipt.artifactId);
-        this.save(task.taskId, {...data, verify:undefined, issue:undefined});
+        this.save(task.taskId, {...data, verify:undefined, issue:undefined, blockedAt:undefined});
         store.setSetting('revisionFeedback:' + task.taskId, undefined);
-        store.updateTask(task.taskId, {status:'succeeded'});
+        // Done: a pause of the user has nothing left to hold back.
+        store.updateTask(task.taskId, task.status === 'paused' ? {status:'succeeded', prePauseStatus:null, pausedAt:null} : {status:'succeeded'});
         completed.push(task.taskId);
       }
       if (!completed.includes(leader.taskId)) conflict('STALE_MERGE', '验证任务已失效');
@@ -688,20 +904,24 @@ export class ParallelWorktrees {
   // Only an explicit copy authorizes saving the final diff. It started clean and
   // belongs to this task, so changes from its earlier turns are included. Never use
   // 'git add -A' or touch the original index. An unsafe copy stays intact.
-  saveChanges(task:StoredTask,attemptId:string,paths:Set<string>) {
+  async saveChanges(task:StoredTask,attemptId:string,paths:Set<string>) {
     const data=this.state(task.taskId);
     if (!data?.requested || data.verify || !data.prepared) return false;
     try {
       const wt=this.checkout(task,data);
       this.org.worktreeManager.assertWorktreeBranch(wt);
-      if (hasGitInProgressOperation(wt.worktreePath)) throw new Error('工作副本有未完成的 Git 操作');
-      this.org.worktreeManager.commitAttempt(task.assignee,attemptId,wt.worktreePath,new Set(),
-        [...paths],'agora: save isolated task '+task.taskId);
+      if (await gitInProgress(wt.worktreePath)) throw new Error('工作副本有未完成的 Git 操作');
+      // The member may have committed them while the turn ended. What is left, if anything, is saved.
+      await this.org.worktreeManager.commitAttempt(task.assignee,attemptId,wt.worktreePath,new Set(),
+        [...paths],'agora: save isolated task '+task.taskId,{unchanged:true,finishing:true});
       return true;
     } catch (error) {
+      // Nothing failed: the Daemon stopped before the save could run. The turn ends as a turn cut off by the stop.
+      if (error instanceof AgoraCoreError && error.code === 'DAEMON_STOPPING') throw error;
       const issue='独立副本的改动无法提交，已保留现场。'+gitReason(error);
-      this.save(task.taskId,{...data,issue});
-      this.store.updateTask(task.taskId,{status:'paused',prePauseStatus:'ready',pausedAt:Date.now()});
+      const now=Date.now();
+      this.save(task.taskId,{...data,issue,blockedAt:now});
+      this.store.updateTask(task.taskId,{status:'paused',prePauseStatus:'ready',pausedAt:now});
       this.store.appendEvent('worktree.blocked',{taskId:task.taskId,agentId:task.assignee,worktreeId:data.id,issue});
       return false;
     }
@@ -750,15 +970,15 @@ export class ParallelWorktrees {
     return [artifact.evidence, '副本 ' + data.id + ' · ' + sha, this.ownership(task, changed)].filter(Boolean).join('\n');
   }
 
-  cleanup(waveId: string) {
+  async cleanup(waveId: string) {
     for (const task of this.store.listTasks({ waveId })) {
       const data = this.state(task.taskId);
       if (!data || task.status !== 'succeeded') continue;
       try {
         const wt = this.checkout(task, data);
-        if (dirty(wt.worktreePath)) continue;
+        if (await gitDirty(wt.worktreePath)) continue;
         const pm = this.org.policyGate.projectCoordinator(task.projectId);
-        this.org.worktreeManager.cleanupWorktree(pm, 'finish:' + data.id, { worktreeId: data.id });
+        await this.org.worktreeManager.cleanupWorktree(pm, 'finish:' + data.id, { worktreeId: data.id });
       } catch {
         this.store.appendEvent('worktree.retained', { taskId: task.taskId, worktreeId: data.id });
       }

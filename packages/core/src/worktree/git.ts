@@ -22,6 +22,9 @@ function gitEnv(): NodeJS.ProcessEnv {
   if (env.GIT_CONFIG_COUNT === undefined) Object.assign(env, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.quotepath', GIT_CONFIG_VALUE_0: 'false' });
   return {
     ...env,
+    // A look such as `git status` would otherwise take the index for a moment to save what it learned. Git now runs
+    // beside the Daemon, and a member's commit in the same checkout would find the index taken.
+    GIT_OPTIONAL_LOCKS: '0',
     GIT_TERMINAL_PROMPT: '0',
     GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME ?? 'AgentAgora',
     GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL ?? 'agora@local',
@@ -70,6 +73,93 @@ export function runGit(cwd: string, args: readonly string[], timeout = 20_000): 
   }).trim();
 }
 
+/** A merge or a commit runs the project's hooks, which may run its tests. Beside the Daemon they may take this long. */
+export const gitLimits = { hooks: 10 * 60_000 };
+
+/** A time limit as a person reads it. */
+export function spoken(ms: number) {
+  return ms >= 60_000 ? Math.round(ms / 60_000) + ' 分钟' : Math.ceil(ms / 1000) + ' 秒';
+}
+
+/** What runGit throws, so that callers tell a refusal by Git from a stop. `timeout` names the limit that stopped it. */
+export type GitFailure = Error & {
+  cmd: string; status: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string; code?: string; timeout?: number;
+};
+
+/**
+ * Git without holding up the Daemon, which serves every workspace: a merge with slow hooks or a checkout of a large
+ * repository takes seconds. Like runGit it gives the trimmed output and throws what runGit would. Past the time limit,
+ * Git is stopped together with what it started, such as a hook.
+ */
+export async function gitAsync(cwd: string, args: readonly string[], timeout = 20_000, maxBuffer = 256 * 1024 * 1024) {
+  return (await gitRaw(cwd, args, timeout, maxBuffer)).trim();
+}
+
+/** As gitAsync, with the output as Git wrote it: a list split by NUL may start with a name that starts with a space. */
+export function gitRaw(cwd: string, args: readonly string[], timeout = 20_000, maxBuffer = 256 * 1024 * 1024): Promise<string> {
+  return new Promise((done, fail) => {
+    const group = process.platform !== 'win32';
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn('git', [...args], { cwd, env: gitEnv(), stdio: ['ignore', 'pipe', 'pipe'], detached: group });
+    } catch (error) {
+      return fail(error);
+    }
+    const out: Buffer[] = [], err: Buffer[] = [];
+    let bytes = 0, errBytes = 0, late = false, overflow = false, settled = false;
+    let hard: ReturnType<typeof setTimeout> | undefined, grace: ReturnType<typeof setTimeout> | undefined;
+    const kill = (signal: NodeJS.Signals) => {
+      try { if (child.pid) process.kill(group ? -child.pid : child.pid, signal); } catch { /* already gone */ }
+    };
+    const stop = () => { kill('SIGTERM'); hard = setTimeout(() => kill('SIGKILL'), 2000); hard.unref(); };
+    // Decided after the exits that waited behind a busy event loop: Git that has already finished is not late. The close
+    // of its output, or the grace after its exit, answers for it.
+    const timer = setTimeout(() => setImmediate(() => {
+      if (settled || child.exitCode !== null || child.signalCode !== null) return;
+      late = true;
+      stop();
+    }), timeout);
+    const finish = (status: number | null, signal: NodeJS.Signals | null, error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer); clearTimeout(grace);
+      // Its hooks get the time to stop that Git got. A hook that ignores the signal goes with the group.
+      if (!late && !overflow) clearTimeout(hard);
+      const stdout = Buffer.concat(out).toString('utf8'), stderr = Buffer.concat(err).toString('utf8');
+      if (!error && !late && !overflow && status === 0) return done(stdout);
+      const cmd = 'git ' + args.join(' ');
+      const failure = (error ?? new Error(late ? cmd + ' 超过 ' + Math.ceil(timeout / 1000) + ' 秒没有完成，已停止'
+        : overflow ? cmd + ' 输出超过 ' + maxBuffer + ' 字节，已停止' : 'Command failed: ' + cmd + '\n' + stderr)) as GitFailure;
+      Object.assign(failure, { cmd, status, signal, stdout, stderr },
+        late ? { code: 'ETIMEDOUT', signal: 'SIGTERM', timeout } : overflow ? { code: 'ENOBUFS' } : {});
+      fail(failure);
+    };
+    // First of all: a spawn that fails, for example with no file descriptor left, has no pipes and reports here.
+    child.on('error', (error) => finish(null, null, error));
+    if (!child.stdout || !child.stderr) return;
+    child.stdout.on('data', (chunk: Buffer) => {
+      bytes += chunk.length;
+      if (bytes <= maxBuffer) out.push(chunk);
+      else if (!overflow) { overflow = true; stop(); }
+    });
+    child.stderr.on('data', (chunk: Buffer) => { if ((errBytes += chunk.length) <= 1024 * 1024) err.push(chunk); });
+    // A process that a hook left behind can hold the pipes open. Git has answered when it exits.
+    child.on('exit', (status, signal) => {
+      grace = setTimeout(() => { child.stdout?.destroy(); child.stderr?.destroy(); finish(status, signal); }, 2000);
+      grace.unref();
+    });
+    child.on('close', (status, signal) => finish(status, signal));
+  });
+}
+
+export async function probeGitAsync(dir: string, args: readonly string[]): Promise<string | null> {
+  try {
+    return await gitAsync(dir, args);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Output that may be large, such as a diff: read as it comes without blocking, kept up to `limit` bytes and cut at a
  * line end, and counted up to `count` bytes, past which Git is stopped.
@@ -97,36 +187,44 @@ export function readGitLimited(cwd: string, args: readonly string[], limit: numb
     // Git tidies its lock files on SIGTERM. What still runs, or still holds the output open, goes 2 seconds later.
     const stop = () => {
       child.kill('SIGTERM');
-      setTimeout(() => { child.kill('SIGKILL'); child.stdout.destroy(); child.stderr.destroy(); finish(null); }, 2000).unref();
+      setTimeout(() => { child.kill('SIGKILL'); child.stdout?.destroy(); child.stderr?.destroy(); finish(null); }, 2000).unref();
     };
     // Git that has already finished is not late: only something it started holds the output open.
     // Decided after the poll phase, so that an exit which a busy event loop has not yet seen still counts.
     const timer = setTimeout(() => setImmediate(() => {
       if (done) return;
       if (child.exitCode === null) { late = true; return stop(); }
-      child.stdout.destroy(); child.stderr.destroy(); finish(child.exitCode);
+      child.stdout?.destroy(); child.stderr?.destroy(); finish(child.exitCode);
     }), timeout);
+    // First of all: a spawn that fails, for example with no file descriptor left, has no pipes and reports here.
+    child.on('error', (error) => { if (!done) { done = true; clearTimeout(timer); reject(error); } });
+    if (!child.stdout || !child.stderr) return;
     child.stdout.on('data', (chunk: Buffer) => {
       bytes += chunk.length;
       if (size < limit) { kept.push(chunk.subarray(0, limit - size)); size += Math.min(chunk.length, limit - size); }
       if (bytes > count && !more) { more = true; stop(); }
     });
     child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < 4000) stderr += chunk.toString('utf8'); });
-    child.on('error', (error) => { if (!done) { done = true; clearTimeout(timer); reject(error); } });
     child.on('close', finish);
     // Git has finished, but something it started may keep the output open. Its own output is complete by then.
     child.on('exit', (code) => {
-      setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); finish(code); }, 2000).unref();
+      setTimeout(() => { child.stdout?.destroy(); child.stderr?.destroy(); finish(code); }, 2000).unref();
     });
   });
 }
 
-function mergedTree(root: string, commit: string): string | undefined {
-  const { status, stdout } = spawnSync('git', ['merge-tree', '--write-tree', '--no-messages', '--name-only', '-z', 'HEAD', commit], {
-    cwd: root, env: gitEnv(), encoding: 'utf8', timeout: 60_000, maxBuffer: 256 * 1024 * 1024 });
-  // 1 means conflicts. The tree then holds the files with their conflict markers, where the merge would leave them.
-  const tree = stdout?.split('\0')[0];
-  return (status === 0 || status === 1) && tree && /^[0-9a-f]{40,64}$/.test(tree) ? tree : undefined;
+async function mergedTree(root: string, commit: string): Promise<string | undefined> {
+  let stdout: string;
+  try {
+    stdout = await gitRaw(root, ['merge-tree', '--write-tree', '--no-messages', '--name-only', '-z', 'HEAD', commit], 60_000);
+  } catch (error) {
+    // 1 means conflicts. The tree then holds the files with their conflict markers, where the merge would leave them.
+    const { status, code, stdout: written } = error as GitFailure;
+    if (status !== 1 || code) return undefined;
+    stdout = written;
+  }
+  const tree = stdout.split('\0')[0];
+  return tree && /^[0-9a-f]{40,64}$/.test(tree) ? tree : undefined;
 }
 
 /** A path as it is spelled on the disk. Where the disk ignores case, `local.json` may be the user's `Local.json`. */
@@ -150,14 +248,13 @@ function spelling(root: string, path: string, listed: Map<string, string[]>): st
  * Files outside Git that merging `commit` into the checkout would replace. Git itself stops for a new file,
  * but silently overwrites one that `.gitignore` names, such as a local configuration.
  */
-export function filesInTheWay(root: string, commit: string): string[] {
-  const list = (...args: string[]) => execFileSync('git', args, { cwd: root, env: gitEnv(), encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000, maxBuffer: 256 * 1024 * 1024 }).split('\0').filter(Boolean);
+export async function filesInTheWay(root: string, commit: string): Promise<string[]> {
+  const list = async (...args: string[]) => (await gitRaw(root, args)).split('\0').filter(Boolean);
   const diff = (filter: string, ...range: string[]) => list('diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--diff-filter=' + filter, ...range);
-  const merged = mergedTree(root, commit);
+  const merged = await mergedTree(root, commit);
   // Without the merged result: what the commit adds, of what its side changed.
-  const missing = new Set(diff('A', 'HEAD', merged ?? commit));
-  const written = merged ? [...missing] : diff('d', 'HEAD...' + commit).filter((path) => missing.has(path));
+  const missing = new Set(await diff('A', 'HEAD', merged ?? commit));
+  const written = merged ? [...missing] : (await diff('d', 'HEAD...' + commit)).filter((path) => missing.has(path));
   const checked = new Map<string, 'free' | 'directory' | 'taken'>();
   const look = (path: string) => {
     let state = checked.get(path);
@@ -186,10 +283,10 @@ export function filesInTheWay(root: string, commit: string): string[] {
     const part = paths.slice(i, i + 200);
     // A file that Git tracks under any spelling: `button.tsx` in Git may be the `Button.tsx` on the disk. The same file it
     // is when both names lead to it.
-    const known = new Set(list('ls-files', '-z', '--cached', '--', ...part.map((path) => ':(literal,icase)' + path)).map(id));
+    const known = new Set((await list('ls-files', '-z', '--cached', '--', ...part.map((path) => ':(literal,icase)' + path))).map(id));
     known.delete(-1);
     // Git lists the files of a folder whose case differs on the disk as untracked, although it tracks them.
-    for (const path of list('--literal-pathspecs', 'ls-files', '-z', '--others', '--', ...part)) if (!known.has(id(path))) found.add(path);
+    for (const path of await list('--literal-pathspecs', 'ls-files', '-z', '--others', '--', ...part)) if (!known.has(id(path))) found.add(path);
     // A file in a repository of its own, such as a clone in an ignored folder, is not Git's here either.
     for (const path of part) if (look(path) === 'taken' && !known.has(id(path))) found.add(path);
   }
@@ -214,8 +311,8 @@ export function gitWorkingDirectories(): string[] | undefined {
 
 /** What Git or one of its hooks said, short enough for a status line. */
 export function gitReason(error: unknown): string {
-  const { code, stderr, stdout } = error as { code?: string; stderr?: unknown; stdout?: unknown };
-  if (code === 'ETIMEDOUT') return 'Git 超过 20 秒没有完成';
+  const { code, stderr, stdout, timeout } = error as { code?: string; stderr?: unknown; stdout?: unknown; timeout?: number };
+  if (code === 'ETIMEDOUT') return 'Git 超过 ' + Math.ceil((timeout ?? 20_000) / 1000) + ' 秒没有完成';
   const said = [stderr, stdout].find(text => typeof text === 'string' && text.trim());
   const lines = String(said ?? (error instanceof Error ? error.message : error)).split('\n').map(line => line.trim()).filter(Boolean);
   return lines.slice(-4).join(' ').replaceAll(homedir(), '~').slice(0, 400);
@@ -248,55 +345,10 @@ export function readGitBranchState(dir: string): GitBranchState {
     }
     return { ok: true, detached: false, branch: ref };
   } catch (err) {
-    const execErr = err as NodeJS.ErrnoException & {
-      status?: number | null;
-      signal?: NodeJS.Signals | null;
-      stdout?: string | Buffer;
-      stderr?: string | Buffer;
-    };
-    const stdout =
-      typeof execErr.stdout === 'string'
-        ? execErr.stdout.trim()
-        : Buffer.isBuffer(execErr.stdout)
-          ? execErr.stdout.toString('utf8').trim()
-          : '';
-    const stderr =
-      typeof execErr.stderr === 'string'
-        ? execErr.stderr.trim()
-        : Buffer.isBuffer(execErr.stderr)
-          ? execErr.stderr.toString('utf8').trim()
-          : '';
-
-    // Only exit status === 1 with zero errno/signal and empty stdout/stderr can indicate detached HEAD.
-    if (
-      execErr.code !== undefined ||
-      execErr.signal != null ||
-      execErr.status !== 1 ||
-      stdout.length > 0 ||
-      stderr.length > 0
-    ) {
-      const detail = [
-        execErr.code ? `code=${execErr.code}` : '',
-        execErr.signal ? `signal=${execErr.signal}` : '',
-        execErr.status != null ? `status=${execErr.status}` : '',
-        stderr || (execErr.message ?? String(err)),
-      ]
-        .filter(Boolean)
-        .join(' ');
-      return { ok: false, error: `Failed to read Git HEAD branch state: ${detail}` };
-    }
-
-    // Positively cross-verify detached HEAD so unreadable/mocked/reattached states cannot masquerade as detached.
+    const failure = branchReadFailure(err);
+    if (failure) return { ok: false, error: failure };
     try {
-      const headSha = runGit(dir, ['rev-parse', '--verify', '--quiet', 'HEAD']);
-      const abbrev = runGit(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
-      if (!headSha || abbrev !== 'HEAD') {
-        return {
-          ok: false,
-          error: `Git HEAD state inconsistent after symbolic-ref exit 1 (head=${headSha || 'none'}, abbrev=${abbrev || 'none'})`,
-        };
-      }
-      return { ok: true, detached: true, branch: null };
+      return detachedState(runGit(dir, ['rev-parse', '--verify', '--quiet', 'HEAD']), runGit(dir, ['rev-parse', '--abbrev-ref', 'HEAD']));
     } catch (verifyErr) {
       const msg = verifyErr instanceof Error ? verifyErr.message : String(verifyErr);
       return { ok: false, error: `Failed to verify detached HEAD state: ${msg}` };
@@ -304,16 +356,99 @@ export function readGitBranchState(dir: string): GitBranchState {
   }
 }
 
+/** readGitBranchState without holding up the Daemon. */
+export async function readGitBranchStateAsync(dir: string): Promise<GitBranchState> {
+  try {
+    const ref = await gitAsync(dir, ['symbolic-ref', '--quiet', 'HEAD']);
+    if (!ref) {
+      return { ok: false, error: 'git symbolic-ref HEAD returned empty ref' };
+    }
+    return { ok: true, detached: false, branch: ref };
+  } catch (err) {
+    const failure = branchReadFailure(err);
+    if (failure) return { ok: false, error: failure };
+    try {
+      return detachedState(await gitAsync(dir, ['rev-parse', '--verify', '--quiet', 'HEAD']),
+        await gitAsync(dir, ['rev-parse', '--abbrev-ref', 'HEAD']));
+    } catch (verifyErr) {
+      const msg = verifyErr instanceof Error ? verifyErr.message : String(verifyErr);
+      return { ok: false, error: `Failed to verify detached HEAD state: ${msg}` };
+    }
+  }
+}
+
+/** Why a failed `git symbolic-ref` shows no detached HEAD, or undefined when it may show one. */
+function branchReadFailure(err: unknown): string | undefined {
+  const execErr = err as NodeJS.ErrnoException & {
+    status?: number | null;
+    signal?: NodeJS.Signals | null;
+    stdout?: string | Buffer;
+    stderr?: string | Buffer;
+  };
+  const stdout =
+    typeof execErr.stdout === 'string'
+      ? execErr.stdout.trim()
+      : Buffer.isBuffer(execErr.stdout)
+        ? execErr.stdout.toString('utf8').trim()
+        : '';
+  const stderr =
+    typeof execErr.stderr === 'string'
+      ? execErr.stderr.trim()
+      : Buffer.isBuffer(execErr.stderr)
+        ? execErr.stderr.toString('utf8').trim()
+        : '';
+
+  // Only exit status === 1 with zero errno/signal and empty stdout/stderr can indicate detached HEAD.
+  if (
+    execErr.code !== undefined ||
+    execErr.signal != null ||
+    execErr.status !== 1 ||
+    stdout.length > 0 ||
+    stderr.length > 0
+  ) {
+    const detail = [
+      execErr.code ? `code=${execErr.code}` : '',
+      execErr.signal ? `signal=${execErr.signal}` : '',
+      execErr.status != null ? `status=${execErr.status}` : '',
+      stderr || (execErr.message ?? String(err)),
+    ]
+      .filter(Boolean)
+      .join(' ');
+    return `Failed to read Git HEAD branch state: ${detail}`;
+  }
+  return undefined;
+}
+
+// Positively cross-verify detached HEAD so unreadable/mocked/reattached states cannot masquerade as detached.
+function detachedState(headSha: string, abbrev: string): GitBranchState {
+  if (!headSha || abbrev !== 'HEAD') {
+    return {
+      ok: false,
+      error: `Git HEAD state inconsistent after symbolic-ref exit 1 (head=${headSha || 'none'}, abbrev=${abbrev || 'none'})`,
+    };
+  }
+  return { ok: true, detached: true, branch: null };
+}
+
 const IN_PROGRESS_GIT_MARKERS = ['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'index.lock'] as const;
+
+// One Git call names the places of every marker, one per line.
+const markerPaths = ['rev-parse', ...IN_PROGRESS_GIT_MARKERS.flatMap((marker) => ['--git-path', marker])];
+
+function markerAt(dir: string, paths: string | null): string | null {
+  const lines = paths?.split('\n');
+  if (lines?.length !== IN_PROGRESS_GIT_MARKERS.length) return 'git_unreadable';
+  return IN_PROGRESS_GIT_MARKERS.find((_, i) => existsSync(resolve(dir, lines[i]!))) ?? null;
+}
 
 /** Returns the active Git in-progress operation marker (e.g. `MERGE_HEAD`, `index.lock`) if present, else `null`. */
 export function hasGitInProgressOperation(dir: string): string | null {
-  for (const marker of IN_PROGRESS_GIT_MARKERS) {
-    const rel = probeGit(dir, ['rev-parse', '--git-path', marker]);
-    if (rel === null) return 'git_unreadable';
-    if (existsSync(resolve(dir, rel))) return marker;
-  }
-  return null;
+  return markerAt(dir, probeGit(dir, markerPaths));
+}
+
+/** hasGitInProgressOperation without holding up the Daemon. */
+export async function gitInProgress(dir: string): Promise<string | null> {
+  return markerAt(dir, await probeGitAsync(dir, markerPaths));
 }
 
 /** True when `ancestorRef` is an ancestor of `descendantRef` (defaults to `HEAD`) in `dir`. */
@@ -321,38 +456,34 @@ export function isAncestor(dir: string, ancestorRef: string, descendantRef = 'HE
   return probeGit(dir, ['merge-base', '--is-ancestor', ancestorRef, descendantRef]) !== null;
 }
 
-function probe(dir: string, args: string[]) {
-  return probeGit(dir, args);
-}
-
-export function alreadyMerged(wt: WorktreeRecord) {
+export async function alreadyMerged(wt: WorktreeRecord) {
   const { repoRoot, worktreePath, branchName, headCommitSha } = wt;
   const present = existsSync(worktreePath);
-  const dirty = present && runGit(worktreePath, ['status', '--porcelain']);
-  const head = probe(present ? worktreePath : repoRoot, ['rev-parse', present ? 'HEAD' : branchName]);
+  const dirty = present && await gitAsync(worktreePath, ['status', '--porcelain']);
+  const head = await probeGitAsync(present ? worktreePath : repoRoot, ['rev-parse', present ? 'HEAD' : branchName]);
   if (present && head === null) return false;
-  const ahead = probe(repoRoot, ['rev-list', '--count', 'HEAD..' + branchName]);
+  const ahead = await probeGitAsync(repoRoot, ['rev-list', '--count', 'HEAD..' + branchName]);
   if (ahead === null || ahead === '') return false;
   const aheadNum = Number(ahead);
   return !dirty && (head ?? headCommitSha) === headCommitSha && Number.isFinite(aheadNum) && aheadNum === 0;
 }
 
-export function verifyRemoval(wt: WorktreeRecord, checkBranch: () => void) {
+export async function verifyRemoval(wt: WorktreeRecord, checkBranch: () => void) {
   const { worktreePath, repoRoot, branchName, worktreeId } = wt;
   const unmerged = (message: string) => new AgoraCoreError('WORKTREE_UNMERGED', 409, message);
   if (existsSync(worktreePath)) {
     checkBranch();
-    if (runGit(worktreePath, ['status', '--porcelain'])) conflict('WORKTREE_DIRTY',
+    if (await gitAsync(worktreePath, ['status', '--porcelain'])) conflict('WORKTREE_DIRTY',
       `Worktree "${worktreeId}" has uncommitted or untracked changes; commit/merge them first or pass force=true to explicitly discard`);
   }
   if (wt.status === 'conflict') {
     throw unmerged(`Worktree "${worktreeId}" has unresolved merge conflicts; resolve/merge or pass force=true to explicitly discard`);
   }
   // Historical merge status is insufficient. Require live Git reachability.
-  const branch = probe(repoRoot, ['show-ref', '--verify', '--quiet', 'refs/heads/' + branchName]) !== null;
+  const branch = await probeGitAsync(repoRoot, ['show-ref', '--verify', '--quiet', 'refs/heads/' + branchName]) !== null;
   if (!branch && !existsSync(worktreePath)) return;
-  const ref = branch ? branchName : probe(worktreePath, ['rev-parse', 'HEAD']);
-  const count = ref === null ? null : probe(repoRoot, ['rev-list', '--count', 'HEAD..' + ref]);
+  const ref = branch ? branchName : await probeGitAsync(worktreePath, ['rev-parse', 'HEAD']);
+  const count = ref === null ? null : await probeGitAsync(repoRoot, ['rev-list', '--count', 'HEAD..' + ref]);
   const ahead = count === null ? -1 : Number(count);
   if (count === null || (branch && (!Number.isFinite(ahead) || ahead < 0))) {
     const subject = branch ? `branch "${branchName}" is fully merged` : 'commits are merged';

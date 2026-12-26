@@ -296,12 +296,16 @@ export class RoleScopedMcpRouter {
         return {replayed,artifactId:artifact.artifactId};
       }
 
-      case 'agora_commit': {
-        return store.executeIdempotentCommand({
-          actorKey, commandId, commandType: 'delivery.commit', payload: args,
-          handler: () => org.commitCurrentTask(principal, Array.isArray(args.files) ? args.files : [], String(args.message ?? '')),
-        }).result;
-      }
+      case 'agora_commit': return (async () => {
+        // Git commits beside the Daemon, hooks included. The receipt is recorded once it has finished.
+        const request = { actorKey, commandId, commandType: 'delivery.commit', payload: args };
+        const earlier = store.lookupIdempotentCommand(request);
+        if (earlier.found) return earlier.result;
+        const result = await org.commitCurrentTask(principal, Array.isArray(args.files) ? args.files : [], String(args.message ?? ''));
+        store.transaction(() => store.recordIdempotentCommand({ actorKey, commandId, commandType: 'delivery.commit',
+          payloadHash: earlier.payloadHash, response: result }));
+        return result;
+      })();
       case 'agora_configure': {
         const chief = principal.role==='chief';
         if (execution || !this.managesTeam(principal.role))

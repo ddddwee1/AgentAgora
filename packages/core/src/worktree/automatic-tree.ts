@@ -7,4 +7,6 @@ export interface AutomaticTree {
   approved?: string;
   verify?: string;
   issue?: string;
+  /** When a problem paused the task: equal to the task's pausedAt while that pause lasts. Any other pause is a person's. */
+  blockedAt?: number;
 }

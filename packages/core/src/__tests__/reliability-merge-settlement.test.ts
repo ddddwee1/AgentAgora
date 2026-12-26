@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { IdempotencyConflictError, WorktreeSimulatedCrashError } from '../index.js';
-import { makeGitWorkspace, git, expectErrorCode } from './reliability-fixtures.js';
+import { makeGitWorkspace, git, expectErrorCode, expectErrorCodeAsync } from './reliability-fixtures.js';
 
 describe('merge settlement', () => {
     it('[P1-3 & P1-8] records only actual merged source SHA when branch advances, rejects drifted root HEAD, and restores original merge command idempotency on confirm_completed', async () => {
@@ -27,7 +27,7 @@ describe('merge settlement', () => {
 
         let intentId = '';
         try {
-          env.org.worktreeManager.mergeWorktree(pm, 'cmd-idem-merge-1', {
+          await env.org.worktreeManager.mergeWorktree(pm, 'cmd-idem-merge-1', {
             worktreeId: wt.worktreeId,
             crashPoint: 'after_git_before_commit',
           });
@@ -63,7 +63,7 @@ describe('merge settlement', () => {
         });
 
         // P1-8: Replay original merge commandId with SAME params -> returns original reacceptanceArtifacts, NEVER reruns Git (even though branch advanced to B)!
-        const replay1 = restarted.worktreeManager.mergeWorktree(pm2, 'cmd-idem-merge-1', {
+        const replay1 = await restarted.worktreeManager.mergeWorktree(pm2, 'cmd-idem-merge-1', {
           worktreeId: wt.worktreeId,
         });
         expect(replay1.replayed).toBe(true);
@@ -73,12 +73,12 @@ describe('merge settlement', () => {
         expect(git(env.root, 'rev-parse', 'HEAD')).toBe(mergedM);
 
         // P1-8: Replay original merge commandId with DIFFERENT params -> MUST throw IdempotencyConflictError!
-        expect(() =>
+        await expect(
           restarted.worktreeManager.mergeWorktree(pm2, 'cmd-idem-merge-1', {
             worktreeId: wt.worktreeId,
             approvedSha: 'stale',
           }),
-        ).toThrow(IdempotencyConflictError);
+        ).rejects.toThrow(IdempotencyConflictError);
         expect(git(env.root, 'rev-parse', 'HEAD')).toBe(mergedM);
       }
 
@@ -100,7 +100,7 @@ describe('merge settlement', () => {
       pinCheckout(env.org,wt);
         let intentId = '';
         try {
-          env.org.worktreeManager.mergeWorktree(pm, 'cmd-drift', {
+          await env.org.worktreeManager.mergeWorktree(pm, 'cmd-drift', {
             worktreeId: wt.worktreeId,
             crashPoint: 'after_git_before_commit',
           });
@@ -158,7 +158,7 @@ describe('merge settlement', () => {
 
         let err: unknown;
         try {
-          env.org.worktreeManager.mergeWorktree(pm, 'cmd-override-b', { worktreeId: wt.worktreeId, approvedSha: shaB });
+          await env.org.worktreeManager.mergeWorktree(pm, 'cmd-override-b', { worktreeId: wt.worktreeId, approvedSha: shaB });
         } catch (e) {
           err = e;
         }
@@ -202,7 +202,7 @@ describe('merge settlement', () => {
           return res;
         };
 
-        expectErrorCode(
+        await expectErrorCodeAsync(
           () => env.org.worktreeManager.mergeWorktree(pm, 'r3-p13-merge', { worktreeId: wt.worktreeId }),
           'WORKTREE_OPERATION_UNKNOWN',
         );
@@ -237,7 +237,7 @@ describe('merge settlement', () => {
         let intentId = '';
       pinCheckout(env.org,wt);
         try {
-          env.org.worktreeManager.mergeWorktree(pm, 'r3-p13-detach-merge', {
+          await env.org.worktreeManager.mergeWorktree(pm, 'r3-p13-detach-merge', {
             worktreeId: wt.worktreeId,
             crashPoint: 'after_git_before_commit',
           });
@@ -300,7 +300,7 @@ describe('merge settlement', () => {
       pinCheckout(env.org,wt);
       let mergeIntentId = '';
       try {
-        env.org.worktreeManager.mergeWorktree(pm, 'cmd-merge-reserved', {
+        await env.org.worktreeManager.mergeWorktree(pm, 'cmd-merge-reserved', {
           worktreeId: wt.worktreeId,
           crashPoint: 'after_git_before_commit',
         });
@@ -324,15 +324,15 @@ describe('merge settlement', () => {
       expect(restarted.store.getIdempotentCommandEntry('agent:core/pm', 'cmd-merge-reserved')).toBeNull();
 
       // 2) Same actor + original merge commandId with DIFFERENT params MUST throw IdempotencyConflictError!
-      expect(() =>
+      await expect(
         restarted.worktreeManager.mergeWorktree(pm2, 'cmd-merge-reserved', {
           worktreeId: wt.worktreeId,
             approvedSha: 'stale',
         }),
-      ).toThrow(IdempotencyConflictError);
+      ).rejects.toThrow(IdempotencyConflictError);
 
       // 3) Same actor + original merge commandId with IDENTICAL params while unsettled -> returns WORKTREE_OPERATION_UNKNOWN!
-      expectErrorCode(
+      await expectErrorCodeAsync(
         () => restarted.worktreeManager.mergeWorktree(pm2, 'cmd-merge-reserved', {
           worktreeId: wt.worktreeId,
         }),
@@ -351,7 +351,7 @@ describe('merge settlement', () => {
       expect(restarted.lockManager.inspect(wt.worktreePath)).toBeNull();
 
       // 5) Replaying original merge commandId with identical params returns replayed receipt + reacceptanceArtifacts!
-      const replay = restarted.worktreeManager.mergeWorktree(pm2, 'cmd-merge-reserved', {
+      const replay = await restarted.worktreeManager.mergeWorktree(pm2, 'cmd-merge-reserved', {
         worktreeId: wt.worktreeId,
       });
       expect(replay.replayed).toBe(true);
@@ -359,7 +359,7 @@ describe('merge settlement', () => {
       expect(replay.mergedCommitSha).toBe(git(env.root,'rev-parse','HEAD'));
     });
 
-    it('[R1-P2-3] isolates post-COMMIT subscriber throw on worktree.merged so settled merge intent, receipt, and zero locks never regress to unknown', () => {
+    it('[R1-P2-3] isolates post-COMMIT subscriber throw on worktree.merged so settled merge intent, receipt, and zero locks never regress to unknown', async () => {
       const env = makeGitWorkspace();
       const wave = env.org.store.createWave({ goal: 'r3 p2-3 subscriber throw' });
       const task = env.org.store.createTask({
@@ -390,7 +390,7 @@ describe('merge settlement', () => {
       });
 
       pinCheckout(env.org,wt);
-      const merged = env.org.worktreeManager.mergeWorktree(pm, 'cmd-p23-sub', { worktreeId: wt.worktreeId });
+      const merged = await env.org.worktreeManager.mergeWorktree(pm, 'cmd-p23-sub', { worktreeId: wt.worktreeId });
       expect(throwingSubCalls).toBe(1);
       expect(healthySubSawMerged).toBe(true);
       expect(merged.merged).toBe(true);
@@ -403,7 +403,7 @@ describe('merge settlement', () => {
       expect(env.org.lockManager.inspect(wt.worktreePath)).toBeNull();
 
       // Original idempotency receipt remains completely intact!
-      const replay = env.org.worktreeManager.mergeWorktree(pm, 'cmd-p23-sub', { worktreeId: wt.worktreeId });
+      const replay = await env.org.worktreeManager.mergeWorktree(pm, 'cmd-p23-sub', { worktreeId: wt.worktreeId });
       expect(replay.replayed).toBe(true);
       expect(replay.mergedCommitSha).toBe(merged.mergedCommitSha);
     });
@@ -467,7 +467,7 @@ describe('merge settlement', () => {
         };
 
         try {
-          expectErrorCode(
+          await expectErrorCodeAsync(
             () => env.org.worktreeManager.mergeWorktree(pm, 'r5-ext-merge1', { worktreeId: wt.worktreeId }),
             'WORKTREE_OPERATION_UNKNOWN',
           );
@@ -503,7 +503,7 @@ describe('merge settlement', () => {
         let intentId = '';
       pinCheckout(env.org,wt);
         try {
-          env.org.worktreeManager.mergeWorktree(pm, 'r5-ext-merge2', {
+          await env.org.worktreeManager.mergeWorktree(pm, 'r5-ext-merge2', {
             worktreeId: wt.worktreeId, crashPoint: 'after_git_before_commit',
           });
           expect.unreachable();

@@ -161,7 +161,7 @@ describe('repository-aware workspaces', () => {
             concurrent = Math.max(concurrent, a.org.store.listDirectoryLocks().length);
             const path = id === 'core/pm' ? 'tests/core.txt' : 'packages/cli/about.txt';
             writeFileSync(join(cwd, path), id);
-            a.org.commitCurrentTask(principal, [path], 'Deliver ' + id);
+            await a.org.commitCurrentTask(principal, [path], 'Deliver ' + id);
           }
           if (verify) a.handoff(id, {action:'submit_artifact',versionRef:git(cwd,'rev-parse','HEAD'),
             checksPassed:true,evidence:'pnpm run test passed'});
@@ -334,7 +334,7 @@ it.each(['repair', 'cancel', 'branch'] as const)('protects the shared integratio
     const {cwd, principal} = a.opened(id);
     const path = c.prompt.includes('previousReview=') ? 'repair.txt' : id.replace('/', '-') + '.txt';
     writeFileSync(join(cwd, path), 'changed');
-    a.org.commitCurrentTask(principal, [path], 'save ' + path);
+    await a.org.commitCurrentTask(principal, [path], 'save ' + path);
     c.emit({type:'turn.completed', hostSessionId:c.hostSessionId, turnId:c.turnId, timestamp:Date.now(), finalText:'done'});
   });
   const work = a.org.runWave(waveId, {maxTicks:15});
@@ -362,6 +362,80 @@ it.each(['repair', 'cancel', 'branch'] as const)('protects the shared integratio
     expect(tasks.every(t => t.status !== 'succeeded')).toBe(true);
     expect(a.org.store.listWorktreeRecords().every(w => w.status !== 'removed')).toBe(true);
   }
+});
+
+describe('a check of a merged version', () => {
+  // A registered check that runs until the test lets it end, and says where it runs.
+  const slowCheck = (a: ReturnType<typeof fixture>) => {
+    const started = join(a.dir, 'check-started'), done = join(a.dir, 'check-done'), pid = join(a.dir, 'check-pid');
+    a.file('tests/check.mjs', [
+      "import {existsSync, appendFileSync, writeFileSync} from 'node:fs';",
+      "import {setTimeout as delay} from 'node:timers/promises';",
+      'writeFileSync(' + JSON.stringify(pid) + ', String(process.pid));',
+      'appendFileSync(' + JSON.stringify(started) + ', "x");',
+      'while (!existsSync(' + JSON.stringify(done) + ')) await delay(25);',
+    ].join('\n'));
+    git(a.root, 'add', 'tests/check.mjs');
+    git(a.root, 'commit', '-m', 'check merged checkout');
+    a.org.store.setSetting('local.checks', allowedChecks(a.root));
+    return { started, done, pid };
+  };
+  const member = (a: ReturnType<typeof fixture>, other: (c: Parameters<Parameters<typeof a.turns.mockImplementation>[0]>[0]) => void) =>
+    a.turns.mockImplementation(async c => {
+      const id = c.hostSessionId.split(':')[1]!;
+      const {cwd, principal} = a.opened(id);
+      if (id === 'core/pm') {
+        writeFileSync(join(cwd, 'core.txt'), 'changed');
+        await a.org.commitCurrentTask(principal, ['core.txt'], 'save core.txt');
+      } else other(c);
+      c.emit({type:'turn.completed', hostSessionId:c.hostSessionId, turnId:c.turnId, timestamp:Date.now(), finalText:'done'});
+    });
+
+  it('lets the rest of the goal go on while it runs', async () => {
+    const a = fixture();
+    const { waveId } = a.wave();
+    const check = slowCheck(a);
+    a.org.parallel.isolate(a.task(waveId, 'core/pm'));
+    // Work of another member in the same goal, which the user resumes once the check runs.
+    const later = a.task(waveId, 'cli/a');
+    a.org.store.updateTask(later.taskId, { status: 'paused', prePauseStatus: 'ready', pausedAt: Date.now() });
+    let startedDuringCheck = false;
+    member(a, () => {
+      startedDuringCheck = existsSync(check.started) && !existsSync(check.done);
+      writeFileSync(check.done, 'end');
+    });
+    const work = a.org.runWave(waveId, {maxTicks: 40});
+    try {
+      await vi.waitFor(() => expect(existsSync(check.started)).toBe(true), {timeout: 10000});
+      a.org.store.updateTask(later.taskId, { status: 'ready' });
+      await vi.waitFor(() => expect(existsSync(check.done)).toBe(true), {timeout: 10000});
+    } finally { writeFileSync(check.done, 'end'); }
+    const summary = await work;
+    expect(startedDuringCheck).toBe(true);
+    expect(summary.status).toBe('succeeded');
+    expect(readFileSync(join(a.root, 'core.txt'), 'utf8')).toBe('changed');
+    expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
+  }, 30000);
+
+  it('stops when the goal is cancelled, without waiting for it to end', async () => {
+    const a = fixture();
+    const { waveId } = a.wave();
+    const check = slowCheck(a);
+    a.org.parallel.isolate(a.task(waveId, 'core/pm'));
+    member(a, () => {});
+    const work = a.org.runWave(waveId, {maxTicks: 40});
+    try {
+      await vi.waitFor(() => expect(existsSync(check.started)).toBe(true), {timeout: 10000});
+      const before = Date.now();
+      a.org.cancelWave('user:test', 'cancel-during-check', waveId);
+      expect((await work).status).toBe('cancelled');
+      expect(Date.now() - before).toBeLessThan(5000);
+      // The check went with the goal.
+      const pid = Number(readFileSync(check.pid, 'utf8'));
+      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), {timeout: 3000});
+      expect(a.org.store.listTasks({waveId}).every(t => t.status !== 'succeeded')).toBe(true);
+    } finally { writeFileSync(check.done, 'end'); }
+  }, 30000);
 });
 
 it('runs writers concurrently in the shared checkout by default', async () => {
@@ -408,7 +482,7 @@ it('keeps shared documents in the registered project across restarts and private
         expect(await call(id,{action:'read',artifact:'*'})).toEqual({files:[artifact]});
         expect(await call(id,{action:'read',artifact})).toMatchObject({text,path});
         writeFileSync(join(cwd,'change.txt'),'done');
-        a.org.commitCurrentTask(principal,['change.txt'],'work from shared document');
+        await a.org.commitCurrentTask(principal,['change.txt'],'work from shared document');
       }
     } catch(e) { failures.push(e); throw e; }
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done'});
@@ -450,7 +524,7 @@ it.each(['cli','collaboration'])('opens a private checkout on %s request, valida
         a.handoff(id,{action:'submit_artifact',versionRef:git(cwd,'rev-parse','HEAD'),kind:'git_commit',checksPassed:true,evidence:'request.txt validated'});
       } else if (id !== 'chief') {
         writeFileSync(join(cwd,'request.txt'),'ok');
-        a.org.commitCurrentTask(principal,['request.txt'],'save request');
+        await a.org.commitCurrentTask(principal,['request.txt'],'save request');
       }
     } catch(e) { failures.push(e); throw e; }
     c.emit({type:'turn.completed', hostSessionId:c.hostSessionId, turnId:c.turnId, timestamp:Date.now(), finalText:'complete'});
@@ -483,7 +557,7 @@ it.each(['delivery','agora_commit'])('includes the earlier turns of a private co
       } else if (id === 'cli/a') {
         writeFileSync(join(cwd,'one.txt'),'final');
         writeFileSync(join(cwd,'two.txt'),'final');
-        if (route === 'agora_commit') a.org.commitCurrentTask(principal,['one.txt','two.txt'],'save both files');
+        if (route === 'agora_commit') await a.org.commitCurrentTask(principal,['one.txt','two.txt'],'save both files');
       }
     } catch(e) { failures.push(e); throw e; }
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done'});
@@ -557,7 +631,7 @@ it.each(['clean','dirty','explicit shared','explicit copy'])('isolates writers o
         const name=id==='cli/a'?'alpha':'beta';
         expect(c.prompt).toContain('write '+name);
         writeFileSync(join(cwd,name),name);
-        if (mode!=='explicit copy') a.org.commitCurrentTask(principal,[name],'save '+name);
+        if (mode!=='explicit copy') await a.org.commitCurrentTask(principal,[name],'save '+name);
       }
     } catch(e) { failures.push(e); throw e; }
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'complete'});
@@ -656,7 +730,7 @@ it.each(['.', 'packages/cli'])('shares a checkout at %s only within one workspac
   symlinkSync(dir,alias);
   expect(locks.inspect(alias,peer.taskId)).toBeNull();
   expect(locks.inspect(join(dir,'subdir'),peer.taskId)).not.toBeNull();
-  expect(()=>a.org.worktreeManager.commit('cli',['package.json'],'hold','user:test')).toThrow(/currently held/);
+  await expect(a.org.worktreeManager.commit('cli',['package.json'],'hold','user:test')).rejects.toThrow(/currently held/);
   b.org.store.createWave({waveId,goal:'same ID in a different workspace'});
   expect(b.org.lockManager.inspect(alias,b.task(waveId,'cli/a').taskId)).not.toBeNull();
   expect(locks.release(dir,two!.writeGeneration,{intentId:one!.intentId})).toBe(false);

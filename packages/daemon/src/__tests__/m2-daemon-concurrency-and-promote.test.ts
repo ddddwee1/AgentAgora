@@ -163,15 +163,15 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     const shaA = git(wtA.worktreePath, 'rev-parse', 'HEAD');
 
     // Direct MCP & RPC merge BEFORE approval -> rejected!
-    const catchErr = (fn: () => unknown): unknown => {
+    const catchErr = async (fn: () => unknown): Promise<unknown> => {
       try {
-        fn();
+        await fn();
         return undefined;
       } catch (err) {
         return err;
       }
     };
-    expect(catchErr(() =>
+    expect(await catchErr(() =>
       ws.worktreeManager.mergeWorktree(auth.verify(pmATok),'direct-merge-'+wtA.worktreeId,{worktreeId:wtA.worktreeId}),
     )).toMatchObject({ code: 'WORKTREE_NOT_APPROVED' });
 
@@ -183,11 +183,11 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     const shaB = git(wtA.worktreePath, 'rev-parse', 'HEAD');
     const rootHeadBefore = git(root, 'rev-parse', 'HEAD');
 
-    expect(catchErr(() =>
+    expect(await catchErr(() =>
       ws.worktreeManager.mergeWorktree(auth.verify(pmATok),'direct-merge-'+wtA.worktreeId,{worktreeId:wtA.worktreeId}),
     )).toMatchObject({ code: 'APPROVED_SHA_MISMATCH' });
     // P1-3 Defect A: Passing caller-supplied `approvedSha: shaB` via RPC or direct merge MUST NOT override `autoTree.approved = shaA`!
-    expect(catchErr(() =>
+    expect(await catchErr(() =>
       ws.worktreeManager.mergeWorktree(pmA, 'direct-sha-override-b', {
         worktreeId: wtA.worktreeId,
         approvedSha: shaB,
@@ -198,7 +198,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     // After resetting back to approved shaA and merging cleanly, reacceptance clears `autoTree.approved`:
     // both cleared-approval AND populated-approval `alreadyMerged` early-exit MUST reject mismatched `approvedSha`!
     git(wtA.worktreePath, 'reset', '--hard', shaA);
-    const mergedRes = ws.worktreeManager.mergeWorktree(pmA, 'merge-approved-a', {
+    const mergedRes = await ws.worktreeManager.mergeWorktree(pmA, 'merge-approved-a', {
       worktreeId: wtA.worktreeId,
       approvedSha: shaA,
     });
@@ -207,7 +207,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     // Even when `autoTree.approved` is still `shaA` on an already-merged worktree, passing `approvedSha: shaB` MUST throw `APPROVED_SHA_MISMATCH`!
     const afterMergeAuto = ws.store.getSetting<{ id: string; branch: string; approved?: string }>('autoTree:' + tA.taskId)!;
     ws.store.setSetting('autoTree:' + tA.taskId, { ...afterMergeAuto, approved: shaA });
-    expect(catchErr(() =>
+    expect(await catchErr(() =>
       ws.worktreeManager.mergeWorktree(pmA, 'direct-already-merged-override-b', {
         worktreeId: wtA.worktreeId,
         approvedSha: shaB,
@@ -531,7 +531,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     cur.ws.store.setSetting('autoTree:'+wt.taskId,{id:wt.worktreeId,branch:null,approved:git(wt.worktreePath,'rev-parse','HEAD')});
     let detachedIntentId = '';
     try {
-      cur.ws.worktreeManager.mergeWorktree(p1Pm, 'r3-detach-merge', {
+      await cur.ws.worktreeManager.mergeWorktree(p1Pm, 'r3-detach-merge', {
         worktreeId: wt.worktreeId,
         crashPoint: 'after_git_before_commit',
       });
