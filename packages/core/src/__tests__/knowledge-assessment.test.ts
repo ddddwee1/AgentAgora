@@ -204,7 +204,9 @@ it('keeps an oversize document unassessed with no incomplete input sent to a rea
   const {draft,prompts,run}=await fixture();
   draft('x'.repeat(67500));
   expect((await run()).assessment).toMatchObject({ready:false,documents:[{state:'未覆盖'}]});
-  expect(prompts).toEqual([]);
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]).toContain('agora_context(offset=0)');
+  expect(prompts[0]).not.toContain('x'.repeat(1000));
 });
 
 it('keeps unregistered requirements out of the check path and prevents unauthorized proposal access',async()=>{
@@ -374,4 +376,213 @@ it('supports compact diff for large edits, structured reviewer configs, multi-le
   expect(readOld.localCandidates).toMatchObject([{relatedId:'old-rule',counterexample:'双写丢失'}]);
   expect(store.workspaceId).toBe('local');
   expect(org.workspaceId).toBe('local');
+});
+
+async function privateFixture() {
+  const f=await fixture();
+  const home=process.env.AGORA_HOME!;
+  const {origin}=JSON.parse(readFileSync(join(home,'libraries.yaml'),'utf8')).sources[0];
+  f.db.initialize('mine',true);
+  const mount={id:'mine',private:true,origin,access:[{workspace:'local',projects:['main']}]};
+  writeFileSync(join(home,'libraries.yaml'),JSON.stringify({version:1,sources:[{id:'team',origin},mount],
+    policies:[{workspace:'local',project:'main',projectLibrary:'mine',imports:['team'],capture:true}]}));
+  writeFileSync(join(home,'tokens','mine'),'m'.repeat(40),{mode:0o600});
+  writeFileSync(join(home,'.config/agora-knowledge/mine.json'),JSON.stringify({sourceId:'mine',origin,token:f.db.reviews.grant('mine','owner','admin')}),{mode:0o600});
+  const local=async(action:string,args:object={})=>await readLibrary(f.org,{action,...args},undefined,undefined,true) as any;
+  const run=async(action:string,args:object={})=>local(action,{sourceId:'mine',...args});
+  await run('sync');
+  async function publish(sourceId:string,content:string) {
+    const before=await local('read',{sourceId,view:'draft',path});
+    await local('save',{path,sourceId,expected:before.rev,ref:before.ref,resolve:before.status==='same-content'?'rebase':undefined,content});
+    const note={path,sourceId,message:'verified'};
+    const {preview}=await local('admit',note);
+    await local('admit',{...note,operation:preview.operation,confirm:preview.confirm});
+    return local('sync',{sourceId});
+  }
+  return {...f,local,run,publish,home,mount};
+}
+
+it('keeps SQL revisions, rejects stale editors, and freezes an exact operator-approved request',async()=>{
+  const {run,db,store}=await privateFixture();
+  const saved=await run('save',{expected:0,path,content:'private',commandId:'save1'});
+  expect(saved.rev).toBe(1);
+  await expect(run('save',{expected:0,path,content:'other'})).rejects.toThrow(/修订/);
+  const note={path,message:'checked'};
+  const {preview}=await run('submit',note);
+  expect(preview.body.changes[0].content).toBe('private');
+  expect(db.libraries().find(s=>s.sourceId==='mine')?.pending).toBe(0);
+  const args={...note,operation:preview.operation,confirm:preview.confirm};
+  await expect(run('submit',{...args,message:'different'})).rejects.toThrow(/预览/);
+  const sent=await run('submit',args);
+  expect(sent.proposal.state).toBe('pending');
+  expect((await run('submit',args)).proposal.id).toBe(sent.proposal.id);
+  const review=await run('review',{proposalId:sent.proposal.id});
+  const approve={proposalId:review.proposal.id,ref:review.proposal.fingerprint,message:'ok'};
+  const pre=(await run('approve',approve)).preview;
+  await run('approve',{...approve,operation:pre.operation,confirm:pre.confirm});
+  await run('sync');
+  expect((await run('review',{operation:preview.operation})).proposal.id).toBe(sent.proposal.id);
+  expect((await run('read',{path,view:'draft'})).status).toBe('same-content');
+  expect((await run('read',{path,view:'raw'})).content).toBe('private');
+  expect(store.listTasks({})).toHaveLength(0);
+});
+
+it('pins a private extension, isolates it on upstream change, and retrieves a single authorised historical document',async()=>{
+  const {run,local,publish}=await privateFixture();
+  await publish('team','upstream');
+  const {anchor}=await local('read',{path,sourceId:'team',view:'raw'});
+  const text='---\ninherit: '+JSON.stringify(anchor)+'\n---\nlocal evidence';
+  await publish('mine',text);
+  const first=await run('read',{path,view:'effective'});
+  expect(first.layers).toHaveLength(2);
+  expect(first.content).toBeUndefined();
+  expect(await local('read',{path,view:'effective'})).toMatchObject({status:'matched',sourceId:'mine'});
+  expect((await local('search',{query:'upstream'})).hits[0]).toMatchObject({sourceId:'mine',matchedIn:'team'});
+  await publish('team','changed');
+  await expect(run('read',{path,view:'effective',ref:first.ref})).rejects.toThrow(/引用/);
+  expect(await run('read',{path,view:'effective'})).toMatchObject({status:'needs-review',isolated:true,layers:[]});
+  const old={sourceId:'team',view:'history',at:anchor.version,uid:anchor.docUid,libraryUid:anchor.libraryUid};
+  expect((await local('read',old)).content).toBe('upstream');
+  await expect(local('read',{...old,sourceId:'mine'})).rejects.toThrow();
+  await expect(local('save',{path:'knowledge/b.md',expected:0,sourceId:'team',content:text})).rejects.toThrow(/私库/);
+});
+
+it('does not send a stale draft, expose a private library to Remote, or serve a revoked cache',async()=>{
+  const {run,org,mount,home}=await privateFixture();
+  await run('save',{path,expected:0,content:'only here'});
+  const {preview}=await run('submit',{path,message:'check'});
+  const d=await run('read',{view:'draft',path});
+  await run('save',{path,content:'second',expected:d.rev,ref:d.ref});
+  await expect(run('submit',{path,message:'check',operation:preview.operation,confirm:preview.confirm})).rejects.toThrow(/预览/);
+  await expect(readLibrary(org,{action:'read',path,sourceId:'mine'})).rejects.toThrow();
+  const {snapshotPath}=await import('../knowledge/cache.js');
+  const old=snapshotPath(home,mount);
+  writeFileSync(join(home,'tokens','mine'),'z'.repeat(40),{mode:0o600});
+  expect(snapshotPath(home,mount)).not.toBe(old);
+  await expect(run('read',{path,view:'raw'})).rejects.toThrow();
+  writeFileSync(join(home,'tokens','mine'),'m'.repeat(40),{mode:0o600});
+  const mock=vi.spyOn(globalThis,'fetch').mockResolvedValueOnce(new Response(null,{status:403}));
+  try {await expect(run('sync')).rejects.toThrow();} finally {mock.mockRestore();}
+  await expect(run('read',{path,view:'raw'})).rejects.toThrow();
+});
+
+it('delivers complete long materials only by ordered, attempt-bound pages',async()=>{
+  const {assessmentPage}=await import('../knowledge/assessment.js');
+  const text='abc证据🌱'.repeat(6900);
+  const collected:string[]=[];
+  let live:ReturnType<typeof openWorkspace>;
+  const {org,draft,run}=await fixture(()=>{
+    const t=live.store.listTasks({}).find(task=>task.status==='running')!;
+    const {attemptId}=live.getActiveExecutionContextForAgent(t.assignee)!;
+    expect(()=>assessmentPage(live.store,t.taskId,attemptId,12000)).toThrow();
+    let offset:number|undefined=0;
+    while(offset!==undefined){
+      const page=assessmentPage(live.store,t.taskId,attemptId,offset);
+      collected.push(page.content);
+      offset=page.nextOffset;
+    }
+    return answer([0]);
+  });
+  live=org;
+  draft(text);
+  expect((await run()).assessment.ready).toBe(true);
+  expect(JSON.parse(collected.join(''))[0].content).toBe(text);
+});
+
+it('preserves the original operation across rejection and assigns a fresh document UID after a deletion',async()=>{
+  const {run,publish,db}=await privateFixture();
+  const {randomUUID}=await import('node:crypto');
+  await publish('mine','old');
+  const before=(await run('read',{view:'raw',path})).anchor;
+  const save=async(resolve:string,content?:string)=>{
+    const prior=await run('read',{view:'draft',path});
+    return run('save',{path,expected:prior.rev,ref:prior.ref,resolve,content,commandId:randomUUID()});
+  };
+  await save('rebase','other');
+  await save('delete');
+  const post=async(action:string,opts:object)=>{
+    const args={...opts,message:'explicit'};
+    const {preview}=await run(action,args);
+    return run(action,{...args,operation:preview.operation,confirm:preview.confirm});
+  };
+  const first=await post('delete',{path});
+  const reviewer=db.reviews.grant('mine','reviewer','reviewer');
+  db.reviews.decide('mine',reviewer,first.proposal.id,{action:'reject',fingerprint:first.proposal.fingerprint,reason:'reviewed'});
+  expect((await run('review',{operation:first.operation})).proposal.id).toBe(first.proposal.id);
+  const again=await post('delete',{path});
+  expect(again.proposal.id).not.toBe(first.proposal.id);
+  await post('approve',{proposalId:again.proposal.id});
+  await run('sync');
+  await save('discard');
+  await publish('mine','old');
+  const after=(await run('read',{view:'raw',path})).anchor;
+  expect(after.docUid).not.toBe(before.docUid);
+});
+
+it('keeps historical and conflicting edits visible without silently rebasing the newer revision',async()=>{
+  const {run}=await privateFixture();
+  const original=await run('save',{path,expected:0,content:'initial'});
+  const opts={path,message:'first release'};
+  const {preview}=await run('admit',opts);
+  await run('admit',{...opts,confirm:preview.confirm,operation:preview.operation});
+  await run('save',{path,expected:1,ref:original.ref,content:'newer'});
+  await run('sync');
+  const view=await run('read',{view:'diff',path});
+  expect(view).toMatchObject({status:'conflict',rev:2,content:'newer',remote:'initial'});
+  await expect(run('submit',{path,message:'stale'})).rejects.toThrow(/核对/);
+  expect((await run('read',{view:'draft',path,revision:1})).content).toBe('initial');
+  const next=await run('save',{path,ref:view.ref,expected:2,resolve:'rebase',content:'newer'});
+  expect(next.rev).toBe(3);
+  expect((await run('read',{view:'diff',path})).status).toBe('editable');
+});
+
+it('rejects shared relations on the server and separates tombstone, missing cache and parent lag',async()=>{
+  const {db,version}=await fixture();
+  const {reconcile,layerState}=await import('../knowledge/working.js');
+  const author=db.reviews.grant('team','contributor','contributor');
+  const parent={source:'other',libraryUid:'00000000-0000-4000-9000-000000000001',
+    docUid:'00000000-0000-4000-9000-000000000002',mode:'extension' as const,revision:3,version:'a'.repeat(64),sha256:'b'.repeat(64)};
+  expect(()=>db.reviews.submit('team',author,{base:version,title:'foreign',changes:[{path,
+    content:'---\ninherit: '+JSON.stringify(parent)+'\n---\ncontent'}]})).toThrow(/私库/);
+  const base={version,path,uid:'1',text:'base',sha:'a'};
+  expect(reconcile(base,'edited',undefined,path)).toBe('unknown');
+  expect(reconcile(base,'edited',null,path)).toBe('conflict');
+  expect(reconcile(base,'edited',{...base,uid:'2'},path)).toBe('replaced');
+  expect(layerState(parent,undefined)).toBe('unavailable');
+  const old={manifest:{revision:2},identity:{uid:parent.libraryUid,private:false}} as any;
+  expect(layerState(parent,old)).toBe('behind');
+});
+
+it('keeps local edits after cache eviction and never treats a missing base as a deletion',async()=>{
+  const {run,home,mount}=await privateFixture();
+  const {snapshotPath}=await import('../knowledge/cache.js');
+  await run('save',{expected:0,path,content:'survives'});
+  rmSync(snapshotPath(home,mount));
+  expect(await run('read',{path,view:'draft'})).toMatchObject({status:'unknown',content:'survives',rev:1});
+  await expect(run('submit',{path,message:'unsafe'})).rejects.toThrow(/同步/);
+  await run('sync');
+  expect(await run('read',{path,view:'draft'})).toMatchObject({status:'editable',content:'survives'});
+});
+
+it('rejects identity substitution on approval and returns the original receipt after an unknown response',async()=>{
+  const {run}=await privateFixture();
+  await run('save',{expected:0,path,content:'first'});
+  const input={path,message:'v1'};
+  const {preview}=await run('submit',input);
+  const fetch0=globalThis.fetch;
+  const mock=vi.spyOn(globalThis,'fetch').mockImplementationOnce(async (address,init)=>{
+    const response=await fetch0(address,init);
+    await response.text();
+    throw new Error('lost reply');
+  });
+  try {await expect(run('submit',{...input,operation:preview.operation,confirm:preview.confirm})).rejects.toThrow();}
+  finally {mock.mockRestore();}
+  const lookup=await run('review',{operation:preview.operation});
+  expect(lookup.proposal.state).toBe('pending');
+  const submitted=(await run('review',{})).proposal.items;
+  expect(submitted).toHaveLength(1);
+  expect(submitted[0].id).toBe(lookup.proposal.id);
+  const decision={proposalId:lookup.proposal.id,message:'checked'};
+  const prepared=(await run('approve',decision)).preview;
+  await expect(run('withdraw',{...decision,operation:prepared.operation,confirm:prepared.confirm})).rejects.toThrow(/预览/);
 });

@@ -1,3 +1,4 @@
+import { uuid } from './identity.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { LibraryIdSchema } from '@agora/protocol';
@@ -64,6 +65,7 @@ export class ReviewQueue {
     // The original table forbids every self-approval. Rebuild it atomically,
     // preserving proposal IDs, fingerprints, audit records and the pending index.
     this.write(() => {
+      db.exec('CREATE TABLE IF NOT EXISTS library_receipts(library TEXT,principal TEXT,op TEXT,request TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(library,principal,op))');
       const columns = db.prepare('PRAGMA table_info(proposals)').all();
       const migrate = columns.length > 0 && !columns.some(col => col.name === 'decisionMode');
       if (migrate) db.exec('ALTER TABLE proposals RENAME TO proposals_v1');
@@ -188,7 +190,31 @@ export class ReviewQueue {
     };
   }
 
+  // Wrap a queue mutation and its independent receipt in the same write transaction.
+  operation(source:string,token:string,op:string,route?:string,body?:unknown,execute?:()=>unknown) {
+    if(!uuid.test(op)) return bad();
+    return this.write(()=>{
+      const actor=this.identify(source,token);
+      const library=this.db.prepare('SELECT uid FROM library_ids WHERE source=?').get(source)?.uid;
+      if(!library) return bad();
+      const principal=digest(JSON.stringify([actor.name,digest(token)]));
+      const hash=digest(JSON.stringify([route,body]));
+      const prior=this.db.prepare('SELECT request,result FROM library_receipts WHERE library=? AND principal=? AND op=?').get(library,principal,op);
+      if(prior) {
+        if(execute && prior.request!==hash) conflict('OPERATION_CHANGED','同一操作不能更换提交内容');
+        const result=JSON.parse(String(prior.result));
+        this.find(source,result.id,actor);
+        return result;
+      }
+      if(!execute) invalid('NO_RECEIPT','尚未确认此操作');
+      const result=execute();
+      this.db.prepare('INSERT INTO library_receipts VALUES(?,?,?,?,?)').run(library,principal,op,hash,JSON.stringify(result));
+      return result;
+    });
+  }
+
   private write<T>(run: () => T): T {
+    if(this.db.isTransaction) return run();
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const result = run();

@@ -1,9 +1,26 @@
+import { existsSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import type { NativeRequestId } from '@agora/protocol';
 import { AdapterRpcError } from './contract.js';
 import { asRecord, isNativeRequestId, requestKey, toErrorMessage } from './protocol-utils.js';
+
+// Keep operator credentials out of local provider processes and their shell children.
+// The trusted host still performs policy-bound library requests over MCP.
+export function providerInvocation(command:string,args:readonly string[]) {
+  const home=resolve(process.env.AGORA_HOME||join(homedir(),'.agora'));
+  if(process.platform!=='darwin'||!existsSync(join(home,'libraries.yaml')))return {command,args};
+  const base=realpathSync(home);
+  const denied=[join(homedir(),'.config','agora-knowledge'),
+    ...['tokens','contributors','libraries','operator','archives','libraries.yaml'].map(n=>join(base,n))];
+  const paths=[...new Set(denied.flatMap(p=>existsSync(p)?[p,realpathSync(p)]:[p]))];
+  const rules=paths.map(p=>'(subpath '+JSON.stringify(p)+')').join(' ');
+  const profile='(version 1)(allow default)(deny file-read-data file-write* '+rules+')';
+  return {command:'/usr/bin/sandbox-exec',args:['-p',profile,command,...args]};
+}
 
 export type JsonObject = Record<string, unknown>;
 
@@ -77,7 +94,8 @@ export class JsonRpcStdioTransport {
       options.spawnFn ??
       ((command, args, spawnOpts) => nodeSpawn(command, args, spawnOpts) as unknown as ChildProcess);
 
-    this.child = spawnFn(options.command, options.args, {
+    const invocation=options.spawnFn?options:providerInvocation(options.command,options.args);
+    this.child = spawnFn(invocation.command, invocation.args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
       stdio: ['pipe', 'pipe', 'pipe'],

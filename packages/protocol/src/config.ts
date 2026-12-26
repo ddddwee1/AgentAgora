@@ -31,6 +31,8 @@ const knowledgeReviewer = z.union([
 export type KnowledgeReviewer = z.infer<typeof knowledgeReviewer>;
 const knowledgePolicy = z.object({
   workspace:z.string().min(1), project:z.string().min(1), capture:z.boolean().optional(),
+  projectLibrary:LibraryIdSchema.optional(),
+  imports:z.array(LibraryIdSchema).max(16).optional(),
   reviewers:z.array(knowledgeReviewer).min(1).max(4).optional(),
   cases:z.array(knowledgeCase).max(64).refine(cs=>new Set(cs.map(c=>c.id)).size===cs.length).optional(),
 }).strict();
@@ -40,6 +42,10 @@ export const LibraryRegistrySchema = z.object({
   version: z.literal(1),
   sources: z.array(z.object({
     id: LibraryIdSchema,
+    private:z.boolean().optional(),
+    libraryUid:z.string().uuid().optional(),
+    reader:LibraryIdSchema.optional(),
+    offlineHours:z.number().positive().max(720).optional(),
     name: z.string().min(1).max(80).regex(/^[^\p{C}]+$/u).optional(),
     origin: z.string().refine(value => {
       if (!URL.canParse(value)) return false;
@@ -51,6 +57,10 @@ export const LibraryRegistrySchema = z.object({
   }).strict()).max(16),
 }).strict().refine(({sources,policies=[]}) =>
   new Set(sources.map(s => s.id)).size === sources.length &&
+  sources.every(s=>!s.private || s.access?.every(a=>a.projects?.length)) &&
+  policies.every(p=>!p.projectLibrary || sources.some(s=>s.private && s.id===p.projectLibrary &&
+    s.access?.some(g=>g.workspace===p.workspace && g.projects?.includes(p.project))) &&
+    (p.imports??[]).every(id=>sources.some(s=>s.id===id && !s.private))) &&
   new Set(policies.map(p=>JSON.stringify([p.workspace,p.project]))).size===policies.length);
 export type LibraryMount = z.infer<typeof LibraryRegistrySchema>['sources'][number];
 

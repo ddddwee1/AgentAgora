@@ -43,14 +43,19 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   changes [--project <id>] | commit <file>... --message "summary" [--project <id>]
   worktree list|operations|reconcile <intentId> --action <observe|confirm_completed|confirm_aborted> [--write-gen <n>] [--confirmed-stopped]  (--write-gen required for confirm_completed|confirm_aborted)
   worktree discard <副本 ID> [--delete-ignored]  丢弃已结束任务的副本，未合并的改动保存在分支里
+  library save knowledge/file.md --expected n [--file text.md] [--ref edit-ref] [--resolve rebase|discard|delete|restore] [--revision n]
+  library list|read [path] --view effective|raw|draft|diff [--source id] [--offset n] [--limit n]
+  library read --view history --source id --id doc --at version --library-uid uid --uid doc-uid
+  library review --source id --operation uuid    Look up an existing submission receipt
   library review [proposal-id] --source id   List or inspect online proposals
   library assess <proposal-id|knowledge/file.md ...> --source id [--project id] [--double] [--case id] [--fresh]
   library submit|admit|delete knowledge/file.md ... --source id [--ref digest] --message "summary" [--description "details"] [--candidate id]
+    [--operation uuid --confirm digest]   Confirm the exact preview before sending
   library approve|reject|withdraw <proposal-id> --source id --message "reason" [--ref fingerprint] [--rebase]
   library dismiss <candidate-id> [--project id] [--message "reason"]   Dismiss a local project lesson candidate
   library sources | sync --source id | list [--query filename] [--all] | search <words> [--tag t] [--kind k] | read <path|--id docId> [--ref ref]
     [--source id] [--prefix knowledge/subdir]   Select a published library or a subtree
-    [--scope shared|project|local] [--project id]   Search defaults to the published library
+    [--scope shared|project|local] [--project id]   Bound projects default to effective knowledge
   board list | board export <item> --revision <n>   Local stdout only
     --workspace <id> (--task <id> | --project <id> | --scope council)
   status | attach | reconcile | tui | doctor

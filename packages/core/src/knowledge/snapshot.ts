@@ -1,3 +1,4 @@
+import { verifyIdentity, type Identity } from './identity.js';
 import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { parse } from 'yaml';
@@ -22,8 +23,8 @@ export type Manifest = {
   version: string;
   articles: Article[];
 };
-export type Snapshot = {manifest: Manifest; bodies: Buffer[]};
-export type DeltaSnapshot = {manifest: Manifest; delta: true; base: string; bodies: Record<string, Buffer>};
+export type Snapshot = {identity:Identity; manifest: Manifest; bodies: Buffer[]};
+export type DeltaSnapshot = {identity:Identity; manifest: Manifest; delta: true; base: string; bodies: Record<string, Buffer>};
 
 export function parseArticleMeta(text: string): ArticleMeta {
   const front = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
@@ -80,6 +81,7 @@ export function decodeSnapshot(raw: Buffer, expected: string): Snapshot | DeltaS
   if (raw.length > wireLimit || !isUtf8(raw)) badSnapshot();
   const value = JSON.parse(raw.toString());
   const manifest = verifyManifest(value?.manifest, expected);
+  const identity=verifyIdentity(manifest,value.identity);
   if (value.delta === true) {
     if (typeof value.base !== 'string' || !hash.test(value.base) || !value.bodies || typeof value.bodies !== 'object' || Array.isArray(value.bodies)) badSnapshot();
     const needed = new Map<string, Article>();
@@ -92,7 +94,7 @@ export function decodeSnapshot(raw: Buffer, expected: string): Snapshot | DeltaS
       if (bytes.toString('base64') !== body) badSnapshot();
       bodies[sha] = verifyBody(article, bytes);
     }
-    return {manifest, delta: true, base: value.base, bodies};
+    return {manifest,identity, delta: true, base: value.base, bodies};
   }
   if (!Array.isArray(value.bodies) || value.bodies.length !== manifest.articles.length) badSnapshot();
   const bodies = manifest.articles.map((article, index) => {
@@ -102,5 +104,5 @@ export function decodeSnapshot(raw: Buffer, expected: string): Snapshot | DeltaS
     if (bytes.toString('base64') !== body) badSnapshot();
     return verifyBody(article, bytes);
   });
-  return {manifest, bodies};
+  return {manifest,identity, bodies};
 }

@@ -9,7 +9,7 @@ import { hasLibrary, readLibrary } from '../library.js';
 import { AgoraOrchestrator } from '../orchestrator.js';
 import { KnowledgeStore } from '../knowledge/store.js';
 import { knowledgeServer } from '../knowledge/transport.js';
-import { localSnapshot, syncSnapshot } from '../knowledge/cache.js';
+import { localSnapshot, syncSnapshot, snapshotPath } from '../knowledge/cache.js';
 
 const article = (name: string, value: string | Buffer) => ({path:'knowledge/' + name, bytes:Buffer.from(value)});
 
@@ -114,7 +114,7 @@ it('rolls back as a new publication, requires the reviewed base and leaves previ
   await sync();
   expect(await query({sourceId:'team',path:file.path})).toMatchObject({revision:3,content:'first'});
   configure([{id:'team',origin:'https://new.invalid'}]);
-  await expect(query({sourceId:'team',path:file.path})).rejects.toThrow(/服务已变更/);
+  await expect(query({sourceId:'team',path:file.path})).rejects.toThrow(/尚未同步/);
 });
 
 it('keeps identical paths separate, verifies refs, filters subtrees and reports incomplete coverage',async()=>{
@@ -138,7 +138,7 @@ it('keeps identical paths separate, verifies refs, filters subtrees and reports 
   await expect(query({sourceId:'c'})).rejects.toThrow(/尚未同步/);
   await expect(query({sourceId:'absent'})).rejects.toThrow(/不可用/);
   await expect(query({sourceId:'b',prefix:'knowledge/../docs'})).rejects.toThrow();
-  const db=new DatabaseSync(join(home,'libraries','b.sqlite'));
+  const db=new DatabaseSync(snapshotPath(home,{id:'b',origin}));
   db.exec("UPDATE articles SET body=x'61'");
   db.close();
   await expect(query({ref,path})).rejects.toThrow(/校验/);
@@ -180,8 +180,11 @@ it('does not serve history, accept writes or follow redirects, and retains the l
   expect((await fetch(endpoint,{method:'POST'})).status).toBe(404);
   await sync();
   const token=join(home,'tokens','team');
+  const original = readFileSync(token);
   writeFileSync(token,'wrong'.repeat(8));
   await expect(sync()).rejects.toThrow(/拒绝/);
+  await expect(query({action:'search',query:'offline'})).rejects.toThrow();
+  writeFileSync(token,original);
   const mock=vi.spyOn(globalThis,'fetch');
   try {
     mock.mockResolvedValueOnce(new Response('{}'));

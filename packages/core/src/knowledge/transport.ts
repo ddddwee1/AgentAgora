@@ -68,10 +68,11 @@ export function knowledgeServer(store: KnowledgeStore, tokenHome: string, static
     if (get && url === '/health') return end(204);
     const asset = get && assets.get(url);
     if (asset) return end(200,asset.data,asset.mime);
-    const match = /^\/v1\/libraries\/([a-z0-9][a-z0-9_-]{0,63})\/(snapshot|admissions|proposals(?:\/([0-9a-f-]{36})|\?([A-Za-z0-9_=&-]{1,64}))?)$/.exec(url);
+    const match = /^\/v1\/libraries\/([a-z0-9][a-z0-9_-]{0,63})\/(snapshot|admissions|receipts\/[a-f0-9-]{36}|history\/[a-f0-9-]{36}\/[a-f0-9]{64}\/[a-f0-9-]{36}|proposals(?:\/([0-9a-f-]{36})|\?([A-Za-z0-9_=&-]{1,64}))?)$/.exec(url);
     if (!match || (!get && request.method !== 'POST')) return end(404);
     const [,source,route,id,query] = match;
-    if (!source || (route === 'admissions' && get) || (route === 'snapshot' && !get) || (!get && query)) return end(404);
+    if (!source || !route || (route === 'admissions' && get) || (route === 'snapshot' && !get) || (!get && query)) return end(404);
+    if (!get && route.includes('/') && !id) return end(404);
     let page = 0, stateFilter: 'pending' | 'history' | undefined;
     if (query) {
       const params = new URLSearchParams(query);
@@ -84,7 +85,7 @@ export function knowledgeServer(store: KnowledgeStore, tokenHome: string, static
     const token = /^Bearer ([A-Za-z0-9_-]{32,128})$/.exec(request.headers.authorization ?? '')?.[1];
     if (!token) return end(403);
     try {
-      if (route === 'snapshot') {
+      if (route === 'snapshot' || route.startsWith('history/')) {
         if (snapshotsInFlight >= 16) return end(429);
         snapshotsInFlight++;
         try {
@@ -94,6 +95,10 @@ export function knowledgeServer(store: KnowledgeStore, tokenHome: string, static
           const given = Buffer.from(token);
           if (!expected || expected.length !== given.length || !timingSafeEqual(expected,given)) {
             if (!store.memberAccess(source,token)) return end(403);
+          }
+          if(route.startsWith('history/')) {
+            const [,uid,version,docUid]=route.split('/');
+            return json(200,store.historical(source,uid!,version!,docUid!));
           }
           const current = store.head(source);
           if (!current) return end(404);
@@ -116,6 +121,7 @@ export function knowledgeServer(store: KnowledgeStore, tokenHome: string, static
         } finally { snapshotsInFlight--; }
       }
       const queue = store.reviews;
+      if(route.startsWith('receipts/'))return json(200,queue.operation(source,token,route.slice(9)));
       if (get) return json(200,id ? queue.detail(source,token,id) : queue.list(source,token,page,stateFilter));
       queue.identify(source,token);
       if (receiving >= 12) return end(429);
@@ -123,8 +129,11 @@ export function knowledgeServer(store: KnowledgeStore, tokenHome: string, static
       try {
         const body = await jsonInput(request);
         if (request.aborted || response.destroyed) return;
-        if (route === 'admissions') return json(201,queue.admit(source,token,body));
-        return id ? json(200,queue.decide(source,token,id,body)) : json(201,queue.submit(source,token,body));
+        const execute=()=>route==='admissions' ? queue.admit(source,token,body) :
+          id ? queue.decide(source,token,id,body) : queue.submit(source,token,body);
+        const op=request.headers['idempotency-key'];
+        if(op!==undefined && typeof op!=='string') return end(400);
+        return json(id?200:201,op===undefined?execute():queue.operation(source,token,op,route,body,execute));
       } finally { receiving--; }
     } catch (error) {
       if (error instanceof AgoraCoreError) return json(error.statusCode,{code:error.code, message:error.message});
@@ -135,7 +144,7 @@ export function knowledgeServer(store: KnowledgeStore, tokenHome: string, static
 }
 
 export async function fetchSnapshot(home: string, source: LibraryMount, base: string | undefined, signal: AbortSignal, allowDelta = false) {
-  const token = libraryToken(home, source.id);
+  const token = libraryToken(home,source.reader ?? source.id);
   const response = await fetch(source.origin + '/v1/libraries/' + source.id + '/snapshot', {
     signal, redirect: 'error', headers: {
       Authorization: 'Bearer ' + token,
@@ -146,7 +155,7 @@ export async function fetchSnapshot(home: string, source: LibraryMount, base: st
   if (response.status === 304 && base) return;
   if (response.status !== 200 || !response.body || Number(response.headers.get('content-length')) > wireLimit) {
     await response.body?.cancel();
-    invalid('LIBRARY_SYNC', '知识服务拒绝或无法提供此版本，请核对授权和来源');
+    invalid(response.status===401 || response.status===403 ? 'READ_REVOKED' : 'LIBRARY_SYNC', '知识服务拒绝或无法提供此版本，请核对授权和来源');
   }
   const chunks: Buffer[] = [];
   let size = 0;

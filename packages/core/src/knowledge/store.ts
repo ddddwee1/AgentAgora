@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { parse } from 'yaml';
+import { Identities, header, parentOf } from './identity.js';
 import { ReviewQueue } from './review.js';
 import { conflict, invalid } from '../support.js';
 import { validPath } from '../library-files.js';
@@ -8,11 +8,12 @@ import { badSnapshot, digest, isArticle, manifestFor, verifyBody, verifyManifest
 export type PublicationFile = {path: string; bytes: Buffer};
 type Release = {revision: number; version: string; origin: string; publishedAt: string};
 
-function metadata(path: string, bytes: Buffer): {id: string; links: string[]} {
-  const front = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(bytes.toString());
-  let fields;
-  try { fields = front && parse(front[1]!, {maxAliasCount: 0}); }
-  catch { invalid('LIBRARY_HEADER', '请检查文档开头的 YAML 格式'); }
+function metadata(path: string, bytes: Buffer, restricted:boolean): {id: string; links: string[]} {
+  const fields=header(bytes.toString());
+  parentOf(fields,restricted);
+  if(!restricted && (fields.scope==='project'||fields.localEvidence!==undefined||fields.evidenceRef!==undefined))
+    invalid('PROJECT_ONLY','共享库不能接收项目私有元数据');
+  if(fields.id!==undefined && typeof fields.id!=='string') badSnapshot();
   const links = fields?.links ?? [];
   if (!Array.isArray(links) || links.some(item => typeof item !== 'string'))
     invalid('LIBRARY_LINKS', 'links 必须列出本库的文档 ID');
@@ -27,6 +28,7 @@ const treeDigest = (files: {path: string; sha256: string}[]) =>
 // committed together. The highest committed revision is the published head.
 export class KnowledgeStore {
   private readonly db: DatabaseSync;
+  readonly identities:Identities;
   private queue?: ReviewQueue;
   get reviews() {
     return this.queue ??= new ReviewQueue(this.db, {
@@ -46,6 +48,7 @@ export class KnowledgeStore {
       'CREATE TABLE IF NOT EXISTS files (' +
         'version TEXT REFERENCES releases(version), path TEXT NOT NULL, docId TEXT, hash TEXT REFERENCES blobs(hash),' +
         'PRIMARY KEY(version,path), UNIQUE(version,docId));');
+    this.identities=new Identities(this.db,readOnly);
   }
 
   close() { this.db.close(); }
@@ -122,7 +125,20 @@ export class KnowledgeStore {
     });
   }
 
-  initialize(source: string) {
+  historical(source:string,uid:string,version:string,docUid:string) {
+    const row=this.db.prepare('SELECT manifest,revision FROM releases WHERE source=? AND version=?').get(source,version);
+    if (!row) invalid('LIBRARY_REVISION','历史版本不存在');
+    const manifest=verifyManifest(JSON.parse(String(row.manifest)),source);
+    const identity=this.identities.get(manifest);
+    const article=manifest.articles[identity.docs.indexOf(docUid)];
+    if(!article || identity.uid!==uid) invalid('LIBRARY_REVISION','该版本没有此身份的文档');
+    const file=this.export(source,Number(row.revision)).find(f=>f.path===article.path);
+    if(!file) badSnapshot();
+    return {manifest,identity,article,content:verifyBody(article,file.bytes).toString()};
+  }
+
+  initialize(source: string, privateLibrary=false) {
+    if(privateLibrary) this.identities.register(source,true);
     return this.commit(source, null, [{path:'README.md',bytes:Buffer.from('# ' + source + '\n')}], 'initialize');
   }
 
@@ -152,11 +168,12 @@ export class KnowledgeStore {
 
   private prepare(source: string, base: string | null, files: PublicationFile[], origin: string) {
     if (!files.length) invalid('LIBRARY_EMPTY', '没有选定发布文件');
+    const registration=this.identities.register(source);
     const ordered = [...files].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
     const entries = ordered.map(({path, bytes}) => {
       if (!['README.md','library.id'].includes(path) && !(path.startsWith('knowledge/') && validPath(path))) badSnapshot();
       const sha256 = digest(bytes), size = bytes.length;
-      const info = isArticle(path) ? metadata(path, bytes) : undefined;
+      const info = isArticle(path) ? metadata(path, bytes,registration.private) : undefined;
       const article = info && {path, id: info.id, sha256, size};
       if (article) verifyBody(article, bytes);
       return {path, bytes, sha256, article, links: info?.links ?? []};
@@ -178,6 +195,7 @@ export class KnowledgeStore {
         blob.run(entry.sha256, entry.bytes);
         item.run(manifest.version, entry.path, entry.article?.id ?? null, entry.sha256);
       }
+      this.identities.record(manifest);
       this.encode(manifest); // Verify the full wire representation before committing it.
       return manifest;
     };
@@ -194,7 +212,7 @@ export class KnowledgeStore {
       if (!row) badSnapshot();
       return verifyBody(article, Buffer.from(row.body)).toString('base64');
     });
-    const wire = Buffer.from(JSON.stringify({manifest, bodies}));
+    const wire = Buffer.from(JSON.stringify({manifest, identity:this.identities.get(manifest), bodies}));
     if (wire.length > wireLimit) badSnapshot();
     return wire;
   }
@@ -212,7 +230,7 @@ export class KnowledgeStore {
       if (!blob) badSnapshot();
       bodies[article.sha256] = verifyBody(article, Buffer.from(blob.body)).toString('base64');
     }
-    const wire = Buffer.from(JSON.stringify({manifest, delta: true, base: baseVersion, bodies}));
+    const wire = Buffer.from(JSON.stringify({manifest, identity:this.identities.get(manifest), delta: true, base: baseVersion, bodies}));
     if (wire.length > wireLimit) badSnapshot();
     return wire;
   }

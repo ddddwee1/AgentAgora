@@ -1,6 +1,6 @@
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { existsSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, realpathSync, writeFileSync, readFileSync, lstatSync } from 'node:fs';
 import { followUpgrade, launchUpgrade } from './upgrade/control.js';
 import { modes, preferences, setAutomatic } from './upgrade/targets.js';
 import { isAgoraSource } from './upgrade/prepare.js';
@@ -225,6 +225,17 @@ export async function runCli(
     const scope = workspaceId ? { workspaceId } : {};
     if (subcommand === 'library') {
       const [, action = 'list', ...rest] = positionals;
+      if(action==='save'){
+        if(io.operator && io.operator!=='cli')throw new Error('请在本机保存草稿');
+        const file=flag('file');
+        if(rest.length!==1||!flag('expected')||file && flag('resolve') && flag('resolve')!=='rebase')
+          throw new Error('library save knowledge/文档.md --expected 修订 --file 草稿文件 [--ref 写入引用]');
+        if(file && (!lstatSync(file).isFile() || lstatSync(file).size>128*1024))throw new Error('仅支持 128 KiB 内的普通文件');
+        const content=file?new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(readFileSync(file)):undefined;
+        return print(await client.request('workspace.library',{workspaceId,action,projectId:flag('project'),sourceId:flag('source'),
+          path:rest[0],content,docId:flag('id'),ref:flag('ref'),expected:Number(flag('expected')),resolve:flag('resolve'),
+          revision:flag('revision'),candidateId:flag('candidate'),commandId:flag('command-id')??randomUUID()}));
+      }
       if (action === 'dismiss') {
         if (io.operator && io.operator !== 'cli') throw new Error('请在本机处理本机候选');
         if (rest.length !== 1) throw new Error('library dismiss <候选ID> [--project 项目] [--message 理由]');
@@ -249,7 +260,7 @@ export async function runCli(
           throw new Error('library review [提案ID] | assess 提案ID或草稿 [--double] [--fresh] | submit|admit|delete knowledge/文档.md --message 说明 | approve|reject|withdraw 提案ID --message 理由 [--rebase]，均需 --source 库名');
         const selection = {workspaceId,sourceId:flag('source'),projectId:flag('project')};
         const receipt = await client.request<{proposal:{state?:string;version?:string}}>('workspace.library', {
-          ...selection,action, message:flag('message'),ref:flag('ref'),
+          ...selection,action, operation:flag('operation'),confirm:flag('confirm'),message:flag('message'),ref:flag('ref'),
           ...(draft && {title:flag('title'),description:flag('description'),candidateId:flag('candidate')}),
           ...(action==='approve' && flags.rebase && {rebase:true}),
           ...(paths ? rest.length===1 ? {path:rest[0]} : {paths:rest} : {proposalId:rest[0]}),
@@ -265,16 +276,20 @@ export async function runCli(
         }
         return print(receipt);
       }
+      const link=action==='read' && rest[0]?.startsWith('agora://')?
+        /^agora:\/\/([a-z0-9_-]+)\/([a-zA-Z0-9._-]+)(?:#[^\s]*)?$/.exec(rest[0]):undefined;
+      if(link && ((flag('source') && flag('source')!==link[1])||flag('id')))throw new Error('引用来源与选择不符');
       const readById = action === 'read' && !rest.length && !!flag('id');
       if (flags.message !== undefined || !['sources','sync','list','search','read'].includes(action) ||
           (action === 'read' && !readById && rest.length !== 1) ||
           (['list','sync','sources'].includes(action) && rest.length) || (action === 'search' && rest.length && flags.query !== undefined))
         throw new Error('library sources | sync --source 库名 | list [--all] | search <关键词> [--tag 标签] [--kind 类型] | read <路径|--id 文档ID> [--ref 版本]');
       return print(await client.request('workspace.library', {workspaceId, action, projectId:flag('project'),
-        sourceId:flag('source'), prefix:flag('prefix'), tag:flag('tag'), kind:flag('kind'), docId:flag('id'),
-        ...(flags.all && {all:true}),
+        sourceId:link?.[1]??flag('source'), prefix:flag('prefix'), tag:flag('tag'), kind:flag('kind'), docId:link?.[2]??flag('id'),
+        ...(flags.all && {all:true}),view:flag('view'),offset:flag('offset'),limit:flag('limit'),revision:flag('revision'),
+        at:flag('at'),uid:flag('uid'),libraryUid:flag('library-uid'),
         scope:flag('scope'), ref:flag('ref'), query:flag('query') ?? (action === 'search' ? rest.join(' ') : undefined),
-        path:action === 'read' ? rest[0] : undefined}));
+        path:action === 'read' && !link ? rest[0] : undefined}));
     }
 
     if (subcommand === 'worktree') {

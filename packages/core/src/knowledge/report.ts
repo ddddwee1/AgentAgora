@@ -40,12 +40,12 @@ export function assessmentReport(store:WorkspaceStateStore,job:Job,current:boole
     if (task && art && !fact.interrupted && !fact.replacedBy && ['accepted','delivered'].includes(art.verdict) &&
         !reviewMaterial(store,task,art.attemptId)?.needsReview) return art;
   };
-  const reviewers=job.readers.map(({taskId,agentId,engineKind,model,hash,indices})=>{
+  const reviewers=job.readers.map(({taskId,agentId,engineKind,model,hash,indices,paged})=>{
     const art=delivery(taskId);
     const verified=art && store.getSetting('kb.read:'+art.attemptId)===hash && art.checksPassed!==false;
     const flags=facts.get(taskId)?.assessment;
     const parsed=verified ? parseOpinions(store.readEvidence(art) ?? '',indices) : {rows:[] as Opinion[]};
-    return {taskId,agentId,engineKind,model,status:store.getTask(taskId)?.status,flags,
+    return {taskId,agentId,engineKind,model,paged,complete:!!verified,status:store.getTask(taskId)?.status,flags,
       evidenceRef:art?.artifactId,attemptId:art?.attemptId,indices,
       ...(parsed.parseError && {parseError:parsed.parseError}),
       rows:parsed.rows};
@@ -82,7 +82,7 @@ export function assessmentReport(store:WorkspaceStateStore,job:Job,current:boole
     const uncertain=opinions.some(o=>o.verdict==='uncertain');
     const needs=!!test || opinions.some(o=>o.verdict==='test');
     const verification=gap ?? measured?.state ?? (needs ? '未实测' : '未要求实测');
-    const state=!current ? '材料已过期' : blocked ? '有阻断' : skipped ? '未覆盖' :
+    const state=!current ? '材料已过期' : blocked ? '有阻断' : skipped||reviewers.some(r=>r.indices.includes(index)&&r.paged&&!r.complete) ? '未覆盖' :
       coverage<required ? '评审未完成' : uncertain ? '待核对' : gap || needs && verification!=='实测通过' ? verification : '本篇通过';
     return {path,state,coverage,opinions,verification,test,external};
   });

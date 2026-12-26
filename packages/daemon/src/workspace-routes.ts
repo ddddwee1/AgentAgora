@@ -19,7 +19,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
   sendFrame: (frame: Params) => void, setAttachCleanup: (unsubscribe: () => void) => void, signal?: AbortSignal): unknown {
   const { params: p, method } = req;
   const { workspaceId, store } = ws;
-  if (method === 'workspace.library') return readLibrary(ws, p, undefined, signal, actorKey === 'user:cli');
+  if (method === 'workspace.library') return readLibrary(ws, p, undefined, signal, actorKey === 'user:cli' && p.remoteRead!==true);
   const operator = () => {
     const id = typeof p.callerAgentId === 'string' ? p.callerAgentId : 'chief';
     const caller = store.getPrincipal(id) ?? store.listPrincipals().find(a => a.active && (a.role === 'chief' || a.role === 'pm'));

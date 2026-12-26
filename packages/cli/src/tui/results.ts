@@ -63,6 +63,31 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   if (result.startupError) return result.startupError;
   if (result.turnError) return focused === 'chief' && !args.includes('--wave') ? '' : result.turnError;
   if (args[0] === 'library') {
+    if(result.preview) return ['仅预览，尚未发送 · '+result.sourceId+' · '+result.preview.action,
+      JSON.stringify(result.preview.body,null,2),result.technical,
+      '确认全部内容后在原命令后附加 --operation '+result.preview.operation+' --confirm '+result.preview.confirm].filter(Boolean).join('\n');
+    if(result.view==='draft'||result.view==='diff'||result.view==='history'||result.view==='effective'||result.view==='raw'){
+      type Row={sourceId:string;docId:string;title?:string;status?:string;ref:string;revision?:number;rev?:number;excerpt?:string;isolated?:boolean};
+      const status:Record<string,string>={matched:'上游匹配',behind:'父库需同步',unavailable:'父库缺失',broken:'引用失效',
+        'needs-review':'上游已变，请复核','same-id':'同 ID 待区分','history-mismatch':'历史不一致',standalone:'独立条目',
+        conflict:'冲突',replaced:'已换代',moved:'路径变化',editable:'草稿',clean:'无修改','same-content':'内容已一致，另查回执',unknown:'基线待核对'};
+      const line=(d:Row)=>[d.sourceId??result.sourceId,d.docId,d.title,d.rev!==undefined?'草稿修订 '+d.rev:d.revision&&'v'+d.revision,
+        d.status&&(status[d.status]??d.status)].filter(Boolean).join(' · ');
+      const rows:Row[]|undefined=result.entries??result.hits??result.drafts;
+      const read=(d:Row)=>'/library read --source '+(d.sourceId??result.sourceId)+' --id '+JSON.stringify(d.docId)+
+        ' --view '+(result.view==='draft'?'draft':'raw')+' --ref '+d.ref;
+      if(rows)return [[result.label??'本机草稿',rows.length+' 项',result.partial&&'来源未齐',result.truncated&&'仅显示部分结果'].filter(Boolean).join(' · '),
+        ...rows.flatMap(r=>[line(r),r.excerpt,read(r)]),
+        ...(result.candidates??[]).map((c:{state:string;id:string;claim:string;evidenceRef:string})=>[c.state,c.id,c.claim,c.evidenceRef].join(' · '))].filter(Boolean).join('\n');
+      return [line(result),result.action==='save' && (result.discard?'已放弃当前草稿，历史保留':'已保存到本机，未发送'),
+        result.dependency&&status[result.dependency],result.ref,
+        ...(result.layers??[]).map((r:Row)=>read(r)),
+        result.isolated&&'本篇与父项分开显示，禁止按新版沿用原证据',
+        result.view==='diff'&&'原始基线',result.base,result.view==='diff'&&'已同步版本',result.remote,
+        result.view==='diff'&&'本机稿件',result.content,result.deleted&&'拟删除',
+        result.localEvidence?.length&&'本机证据 '+result.localEvidence.join('、'),
+        result.nextOffset&&'继续读取请附 --ref '+result.ref+' --offset '+result.nextOffset].filter(Boolean).join('\n');
+    }
     const report:ReturnType<typeof import('@agora/core').assessmentReport>|undefined=result.assessment;
     const options=' --source '+result.sourceId+(result.projectId ? ' --project '+result.projectId : '');
     const assessment=report ? [

@@ -52,7 +52,7 @@ export function checkMaterial(material: Material, includeBefore = false) {
 
 // The content key is stable across submission. A server fingerprint also
 // includes the author, title and serialization order and cannot replace it.
-function material(source:LibraryMount, base:string, changes:Change[], proposal?:Material['proposal']): Material {
+export function material(source:LibraryMount, base:string, changes:Change[], proposal?:Material['proposal']): Material {
   if (!/^[a-f0-9]{64}$/.test(base) || !changes.length || changes.length>64 ||
       new Set(changes.map(c=>c.path)).size!==changes.length) invalid('INVALID_MATERIAL','请指定 1 到 64 篇不同的文档');
   changes.sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0);

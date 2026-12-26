@@ -1131,7 +1131,7 @@ it('cancels the background check process and releases its lease without waking t
   expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
 });
 
-it('lets a writing Chief submit one project draft with an independent contributor key but never approve it',async()=>{
+it('keeps the Chief local even if an old contributor profile exists',async()=>{
   const home=mkdtempSync(join(tmpdir(),'agora-contributor-'));
   vi.stubEnv('AGORA_HOME',home);
   const store=new KnowledgeStore(':memory:');
@@ -1159,9 +1159,10 @@ it('lets a writing Chief submit one project draft with an independent contributo
     if(prompt.includes('acceptedResults='))return;
     const token=a.auth.issue(a.org.store.getPrincipal(id)!);
     const lib=a.router.listToolsForToken(token).find(t=>t.name==='agora_library');
-    expect(JSON.stringify(lib?.inputSchema)).toContain('"submit"');
-    const send=(action:string)=>a.router.callTool(token,'agora_library',{action,sourceId:'general',path:'knowledge/guide.md',message:'复核'});
-    await expect(send('submit')).resolves.toMatchObject({proposal:{state:'pending'}});
+    expect(JSON.stringify(lib?.inputSchema)).not.toContain('"submit"');
+    expect(JSON.stringify(lib?.inputSchema)).toContain('"save"');
+    const send=(action:string)=>a.router.callTool(token,'agora_library',{action,sourceId:'general',path:'knowledge/guide.md'});
+    await expect(send('submit')).rejects.toThrow(/操作人/);
     for (const action of ['admit','approve','review','reject']) await expect(send(action)).rejects.toThrow(/操作人/);
   });
   await readLibrary(a.org,{action:'sync',sourceId:'general'},undefined,undefined,true);
@@ -1170,6 +1171,6 @@ it('lets a writing Chief submit one project draft with an independent contributo
   const result=await a.run('提交知识审核');
   expect(a.errors).toEqual([]);
   expect(result).toMatchObject({status:'succeeded'});
-  expect(store.reviews.list('general',admin).items).toMatchObject([{author:'chief-local',state:'pending'}]);
+  expect(store.reviews.list('general',admin).items).toEqual([]);
   expect(store.head('general')?.articles).toHaveLength(0);
 });

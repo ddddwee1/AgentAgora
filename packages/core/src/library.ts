@@ -1,3 +1,5 @@
+import { editView, sqlMaterial, type Context } from './knowledge/working.js';
+import { historical, projectView } from './knowledge/layers.js';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { AgentPrincipal } from '@agora/protocol';
@@ -59,13 +61,13 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
     (typeof args.ref === 'string' && args.ref.includes('@'));
   const scope = args.scope ?? (dismiss ? 'project' : sharedOnly || (search || args.ref) && !args.projectId ? 'shared' : 'project');
   if (dismiss && scope !== 'project') invalid('INVALID_SCOPE', '候选处理仅适用于项目范围');
-  if (sharedOnly && scope !== 'shared') invalid('INVALID_SCOPE', '这些参数仅适用于共享库');
+
   if (args.commitSha !== undefined || args.version !== undefined || args.root !== undefined || args.remote !== undefined)
     invalid('INVALID_LIBRARY_REF', '共享库只接受已登记来源和搜索结果返回的 ref');
   if (scope !== 'shared' && scope !== 'project' && scope !== 'local') invalid('INVALID_SCOPE','请选择 shared、project 或 local');
   const task = caller && org.getActiveExecutionContextForAgent(caller.agentId);
   const assigned = caller?.projectId ?? (task && org.store.getTask(task.taskId)?.projectId);
-  const choices = !assigned && !args.projectId && (member || dismiss || scope==='project' && action==='list') ? org.store.listProjects('active') : [];
+  const choices = !assigned && !args.projectId ? org.store.listProjects('active') : [];
   const projectId = String(args.projectId ?? assigned ?? (choices.length===1 ? choices[0]!.projectId : ''));
   if (caller && caller.role !== 'chief' && projectId !== (assigned ?? '')) deny('请选择自己的项目');
   const path = typeof args.path === 'string' ? args.path : undefined;
@@ -79,6 +81,48 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
       deny('仅执行可写任务的 Chief 可以同步或提交知识草稿');
     org.policyGate.assertPrincipalActive(caller);
   };
+  const query = String(args.query ?? '').trim().toLowerCase();
+  const terms = query.split(/\s+/);
+  if ((search && !query) || query.length > 256 || (search && terms.length > 12))
+    invalid('INVALID_LIBRARY_QUERY', '请输入搜索内容，最多 256 个字符、12 个关键词');
+
+  const home = libraryHome();
+  const project = projectId ? org.store.getProject(projectId) : undefined;
+  if (projectId && project?.status !== 'active') deny('项目不可用');
+  const registry=libraryRegistry(home,org.workspaceId,projectId);
+  const owner=registry.rules?.projectLibrary;
+  const localAccess=operator || !!actor;
+  const targets=registry.sources.filter(s=>!s.private || localAccess && s.id===owner);
+  const visible=targets.filter(s=>s.id===owner||!registry.rules?.imports||registry.rules.imports.includes(s.id));
+  const guard=()=>{
+    signal.throwIfAborted();
+    registry.check();
+    const current=projectId && org.store.getProject(projectId);
+    if(project && (!current||current.status!=='active'||current.epoch!==project.epoch||current.rootDir!==project.rootDir))stale();
+    if(actor)org.policyGate.assertPrincipalActive(actor);
+  };
+  const sql:Context|undefined=owner && localAccess && project?{home,project:projectId,store:org.store,sources:visible,guard}:undefined;
+  const selected=visible.find(s=>s.id===(args.sourceId??owner));
+  if(action==='save'||args.view==='draft'||args.view==='diff') {
+    if(!sql||!selected)deny('请在已绑定 SQL 私库的本机项目操作');
+    if(!['save','read','list'].includes(String(action)))invalid('INVALID_DRAFT','草稿仅可保存、列出或读取');
+    if(actor||action==='save')assertWriter();
+    if(actor && (assigned!==projectId||projectRoot(org,projectId,actor).checkout==='worktree'))deny('工作副本只能留下候选');
+    if(action==='save' && org.store.getSetting<string[]>('org.frozen')?.includes(projectId))deny('项目已冻结');
+    return editView(sql,selected,args,actor?'agent:'+actor.agentId:'user:cli');
+  }
+  if(args.view==='history'){
+    if(!sql||!selected||action!=='read'||!operator)deny('请在本机读取已授权的历史版本');
+    return historical(sql,selected,args,signal);
+  }
+  if(args.view!==undefined && !['raw','effective'].includes(String(args.view)))invalid('INVALID_VIEW','无此知识视图');
+  const sqlRead=(search||action==='list'||action==='read') && scope!=='local' &&
+    (!path||path.startsWith('knowledge/')) && (scope==='project'||args.view!==undefined||String(args.ref??'').startsWith('layer:')||
+      args.scope===undefined && args.sourceId===undefined && !(typeof args.ref==='string'&&args.ref.includes('@'))||
+      selected?.private && args.sourceId!==undefined);
+  if(sql && sqlRead)return projectView(sql,{...args,action});
+  if(args.view!==undefined)deny('请选择已绑定 SQL 私库的项目');
+  if(sharedOnly && scope!=='shared')invalid('INVALID_SCOPE','这些参数仅适用于共享库');
   if (dismiss) {
     if (!operator && !actor) deny('候选处理仅限本机操作人或项目成员');
     if (actor) assertWriter();
@@ -91,7 +135,7 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
   if (member) {
     if (actor && action==='assess' && (args.proposalId!==undefined || args.projectId!==undefined && args.projectId!==assigned))
       deny('服务端提案请由本机操作人执行 /library assess <提案ID> --source <库名>，Chief 仅可评审当前项目草稿');
-    if (!operator && (!actor || action !== 'submit' && action!=='assess')) deny('审核操作仅限本机操作人');
+    if (!operator && (!actor || action!=='assess')) deny('审核操作仅限本机操作人');
     assertWriter();
   } else if (sync) {
     const allowed = ['action','scope','commandId','sourceId',...(operator ? ['workspaceId','projectId','operatorId'] : [])];
@@ -106,16 +150,11 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
       invalid('INVALID_LIBRARY_PATH', '需要所选资料库中的相对文件名');
   } else if ((!search && action !== 'list') || args.path != null || args.ref != null)
     invalid('INVALID_LIBRARY_ACTION', '请选择 list、search 或 read，只有 read 接受 path 和 ref');
-  const query = String(args.query ?? '').trim().toLowerCase();
-  const terms = query.split(/\s+/);
-  if ((search && !query) || query.length > 256 || (search && terms.length > 12))
-    invalid('INVALID_LIBRARY_QUERY', '请输入搜索内容，最多 256 个字符、12 个关键词');
-
-  const home = libraryHome();
   if (scope === 'shared') {
-    const project = projectId ? org.store.getProject(projectId) : undefined;
-    if (projectId && project?.status !== 'active') deny('项目不可用');
-    const registry = libraryRegistry(home, org.workspaceId, projectId);
+    const sources=sql?visible:targets.filter(s=>!s.private);
+    if(sql && actor && (member||sync) && (assigned!==projectId||projectRoot(org,projectId,actor).checkout==='worktree'))
+      deny('临时副本请通过候选交付');
+    if(sql && actor && action==='assess' && selected?.private)deny('私库评审必须由本机操作人授权');
     const needsProject = action === 'submit' || action === 'admit' || (assessment && (action === 'assess' || args.proposalId === undefined));
     if (needsProject && !projectId && org.store.listProjects('active').length > 1)
       invalid('MISSING_PROJECT', '工作区有多个活跃项目，请用 --project 指定项目');
@@ -135,7 +174,7 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
       if (sync || member) assertWriter();
     };
     if (assessment) {
-      const source=registry.sources.find(s=>s.id===args.sourceId);
+      const source=sources.find(s=>s.id===args.sourceId);
       if (!source) invalid('LIBRARY_ID','请用 --source 指定当前可用的库');
       const allowed=['action','sourceId','scope','commandId','workspaceId','projectId','operatorId',
         ...(draft ? ['paths','path'] : ['proposalId']),...(action==='assess' ? ['case','fresh','double'] : [])];
@@ -144,19 +183,23 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
           args.case!==undefined && (typeof args.case!=='string' || !registry.rules?.cases?.some(c=>c.id===args.case)))
         invalid('INVALID_LIBRARY_ACTION','请选择一个提案或一组草稿及已登记的用例');
       if (draft) {
+        if(sql) {
+          const {selected:m,binding}=sqlMaterial(sql,source,args.paths??[args.path]);
+          return assess(org,m,projectId,binding,registry.rules,args,true,signal,check);
+        }
         const m=await draftMaterial(home,source,draft.root,args.paths ?? [args.path],signal);
         return assess(org,m,projectId,draft.binding,registry.rules,args,true,signal,check);
       }
-      const {proposal}=await memberRequest(home,registry.sources,{action:'review',sourceId:source.id,proposalId:args.proposalId},!!actor,undefined,signal,check);
+      const {proposal}=await memberRequest(home,sources,{action:'review',sourceId:source.id,proposalId:args.proposalId},!!actor,undefined,signal,check);
       const m=proposalMaterial(source,proposal);
       const report=await assess(org,m,projectId,project?.epoch,registry.rules,args,
         proposal.state==='pending' && proposal.current===m.base,signal,check);
       return action==='review' ? {...report,proposal} : {...report,author:m.proposal!.author,proposalId:m.proposal!.id};
     }
     if (member) {
-      const response = await memberRequest(home,registry.sources,args,!!actor,draft?.root,signal,check,
+      const response = await memberRequest(home,sources,args,!!actor,draft?.root,signal,check,
         (m,p)=>linkSubmission(org.store,projectId,m,p),async m=>{
-          const {assessment}=await assess(org,m,projectId,draft?.binding,registry.rules,args,true,signal,check);
+          const {assessment}=await assess(org,m,projectId,sql && selected?sqlMaterial(sql,selected,args.paths??[args.path]).binding:draft?.binding,registry.rules,args,true,signal,check);
           if (!assessment) return '本机无评审记录';
           if (assessment.ready) return '准入前技术评审已完成';
           const gaps=[
@@ -165,15 +208,15 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
             ...(!assessment.current ? ['材料已过期'] : assessment.status!=='succeeded' ? ['评审未完成'] : []),
           ];
           return '管理员直接准入，技术证据仍有缺口 · '+[...new Set(gaps.length ? gaps : ['尚未满足技术条件'])].join('、');
-        });
-      if ((action === 'submit' || action === 'admit') && projectId && typeof args.candidateId === 'string' && args.candidateId.trim()) {
+        },sql);
+      if (!('preview' in response) && (action === 'submit' || action === 'admit') && projectId && typeof args.candidateId === 'string' && args.candidateId.trim()) {
         try {
           resolveCandidate(org.store, projectId, args.candidateId, 'promoted', undefined, String((response.proposal as {id?:unknown})?.id ?? ''));
         } catch { /* Submission already succeeded; never fail it over candidate bookkeeping. */ }
       }
       return response;
     }
-    const sharedResult = await queryShared(home, registry.sources, args, String(action), query, projectId, signal, check);
+    const sharedResult = await queryShared(home, (sync||action==='sources'||args.sourceId)?sources:sources.filter(s=>!s.private), args, String(action), query, projectId, signal, check);
     if (action === 'read' && (operator || actor) && 'docId' in sharedResult && typeof sharedResult.docId === 'string') {
       const targetProjects = projectId ? [projectId] : org.store.listProjects('active').map(p => p.projectId);
       const related = targetProjects.flatMap(pid => candidates(org.store, pid, '').filter(c => c.relatedId === sharedResult.docId));
@@ -181,14 +224,14 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
     }
     return sharedResult;
   }
-  const project = scope === 'project' ? projectRoot(org, projectId, caller) : undefined;
-  const root = await localRoot(project?.root ?? commons(home));
-  const location = project ? {scope, projectId: projectId || undefined, checkout: project.checkout, label: '项目草稿 · 未发布'}
+  const checkout = scope === 'project' ? projectRoot(org, projectId, caller) : undefined;
+  const root = await localRoot(checkout?.root ?? commons(home));
+  const location = checkout ? {scope, projectId: projectId || undefined, checkout: checkout.checkout, label: '项目草稿 · 未发布'}
     : {scope, label: '本机资料 · 未发布'};
   const checkBinding = () => {
-    if (!project) return;
+    if (!checkout) return;
     const current = projectRoot(org, projectId, caller);
-    if (project.root !== current.root || project.binding !== current.binding) stale();
+    if (checkout.root !== current.root || checkout.binding !== current.binding) stale();
   };
   if (path) {
     const bytes = await localBytes(root ?? deny('资料目录不可用'), path, signal);
@@ -205,7 +248,7 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
   if (!search) {
     const filtered = files.filter(f => validPath(f) && f.toLowerCase().includes(query)).sort();
     checkBinding();
-    const lessons=projectId && project && (operator || actor) ? candidates(org.store,projectId,query,args.all === true) : [];
+    const lessons=projectId && checkout && (operator || actor) ? candidates(org.store,projectId,query,args.all === true) : [];
     return {...location, available, ...(lessons.length && {candidates:lessons}), files: filtered.slice(0,200), total: filtered.length, skipped, truncated: truncated || filtered.length > 200};
   }
   const ranked: {path: string; line: number; excerpt: string; contentSha256: string; ref: string; priority: number; density: number}[] = [];

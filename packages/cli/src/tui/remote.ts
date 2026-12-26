@@ -476,7 +476,7 @@ export class RemoteSession {
         const {action, scope, sourceId, prefix, tag, kind, docId, projectId, path, ref, query} = body.library;
         if (action !== 'sources' && action !== 'search' && !(action === 'read' && typeof ref === 'string' && ref))
           throw new Error('请先搜索，再从结果打开原文');
-        const library = await this.client.request('workspace.library', {workspaceId, action, scope, sourceId, prefix, tag, kind, docId, projectId, path, ref, query});
+        const library = await this.client.request('workspace.library', {workspaceId, action, scope, sourceId, prefix, tag, kind, docId, projectId, path, ref, query, remoteRead:true});
         if (this.viewers.get(viewer) === view) this.reply(viewer, 'result', {id, ok: true, library});
         return;
       }

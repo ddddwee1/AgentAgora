@@ -210,6 +210,30 @@ describe('Phase 4 CLI (`doctor`, `library`, `worktree`, `preset`) & `agora_libra
           expect(()=>remoteArgs(['library',action,'--source','general'])).toThrow();
           await expect(router.callTool(token,'agora_library',{action,sourceId:'general'})).rejects.toThrow();
         }
+        store.initialize('work',true);
+        writeFileSync(join(home,'tokens','work'),'w'.repeat(40),{mode:0o600});
+        writeFileSync(join(credentials,'work.json'),JSON.stringify({origin,sourceId:'work',
+          token:store.reviews.grant('work','owner','admin')}),{mode:0o600});
+        writeFileSync(join(home,'libraries.yaml'),JSON.stringify({version:1,sources:[{origin,id:'general'},
+          {origin,id:'work',private:true,access:[{workspace:orch.workspaceId,projects:['p1']}]}],
+          policies:[{workspace:orch.workspaceId,project:'p1',projectLibrary:'work',imports:['general']}]}));
+        const sql=async(...args:string[])=>{
+          const response=await command(...args,'--source','work');
+          expect(response.stderr).toBe('');
+          return JSON.parse(response.stdout);
+        };
+        await sql('sync');
+        const file=join(tempDir,'new.md');
+        writeFileSync(file,'---\nid: test\n---\nprivate draft');
+        expect(await sql('save','knowledge/test.md','--expected','0','--file',file)).toMatchObject({rev:1,local:true});
+        const draftRow=await sql('read','--id','test','--view','draft');
+        expect(draftRow.content).toContain('private draft');
+        const send=['admit','knowledge/test.md','--message','checked'];
+        const {preview}=await sql(...send);
+        expect(store.head('work')!.revision).toBe(1);
+        expect(await sql(...send,'--operation',preview.operation,'--confirm',preview.confirm)).toMatchObject({syncedRevision:2});
+        expect((await sql('read','agora://work/test')).content).toBe(draftRow.content);
+        expect(()=>remoteArgs(['library','save','knowledge/test.md','--file',file])).toThrow();
       } finally {
         await new Promise<void>(resolve => server.close(() => resolve()));
         store.close();

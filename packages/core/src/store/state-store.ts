@@ -1,3 +1,4 @@
+import { KnowledgeEdits } from '../knowledge/edits.js';
 import type { Resource, PoolStatusSnapshot, Task, WorkspaceSnapshot, TurnFinalOutputSummary } from '@agora/protocol';
 import { nativeAllowOptions } from '@agora/protocol';
 import { SqlStore } from './sql-store.js';
@@ -32,6 +33,8 @@ export interface WorkspaceStateStore extends
   InteractionsStore, CollaborationStore, WorkspaceStore, WorktreeStore {}
 
 export class WorkspaceStateStore extends SqlStore {
+  private edits?:KnowledgeEdits;
+  get knowledge() { return this.edits ??= new KnowledgeEdits(this.db); }
   /** The last event written before `time`, or 0. */
   lastSeqBefore(time: number): number {
     const row = this.db.prepare('SELECT COALESCE(MAX(workspace_seq), 0) AS seq FROM events WHERE workspace_id = ? AND created_at < ?')

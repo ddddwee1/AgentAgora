@@ -1,3 +1,4 @@
+import { assessmentPage } from '@agora/core';
 import { createHash, randomUUID } from 'node:crypto';
 import type { AgentPrincipal } from '@agora/protocol';
 import { formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
@@ -57,7 +58,7 @@ export class RoleScopedMcpRouter {
       });
     }
     const verify = !!org.parallel.state(task.taskId)?.verify;
-    if (store.getSetting('consult:' + task.taskId)) return sessionCatalog(role,'consult',{verify});
+    if (store.getSetting('consult:' + task.taskId)) return sessionCatalog(role,'consult',{verify,pages:!!store.getSetting('kb.wave:'+task.waveId)});
     const readOnly = org.isReadOnlyTask(task);
     return sessionCatalog(role,readOnly ? 'readonly' : 'task',{
       library:role!=='chief' && hasLibrary(org.parallel.state(task.taskId) ? task.targetDir ?? undefined :
@@ -117,6 +118,8 @@ export class RoleScopedMcpRouter {
     switch (toolName) {
       case 'agora_context': {
         const activeExecution = execution;
+        if(activeConsultTaskId && execution && args.offset!==undefined && Object.keys(args).length===1)
+          return assessmentPage(store,activeConsultTaskId,execution.attemptId,args.offset);
         if ((activeConsultTaskId || idleConsultTasks) &&
             Object.keys(args).length) throw new PolicyForbiddenError('仅可读取当前指定任务');
         const view=args.view==='results' && args.evidenceRef!==undefined ? undefined : args.view;

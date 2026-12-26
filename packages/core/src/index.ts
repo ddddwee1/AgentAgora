@@ -11,6 +11,7 @@ export * from './scheduler/turn-scheduler.js';
 export * from './org/topology-manager.js';
 export * from './org/models.js';
 export * from './worktree/worktree-manager.js';
+export { assessmentPage } from './knowledge/assessment.js';
 export { readLibrary, hasLibrary } from './library.js';
 export { KnowledgeStore, type PublicationFile } from './knowledge/store.js';
 export { knowledgeServer } from './knowledge/transport.js';

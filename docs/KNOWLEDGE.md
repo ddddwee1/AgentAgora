@@ -2,6 +2,81 @@
 
 投稿人提交修订后，由另一位审核员核对并批准。库管理员还可自审或直接准入。Agora 在各台机器上显式同步，每次查询只读本机。用一个服务可以管理多套独立的知识库。建议把复审、实验、排障等跨项目方法放进 `general`，把硬件和编程经验放进 `ascend`。这些名字都可以自行选择。
 
+## SQL 项目知识
+
+项目资料、共享资料和本地编辑分开保存。每个项目私库有独立的发布历史、读授权与审核员。已有的共享库和未绑定项目仍可使用。升级到 0.27 时先升级服务端，在每个读授权域内重新同步，旧的单文件缓存不会被自动信任。
+
+### 登记和首次同步
+
+空私库在服务主机运行 `agora-knowledge init "$STATE" kernels private`。迁移旧项目时改用下方导入流程。给新库生成独立的同步令牌并通过 `grant` 签发个人凭证。主机操作人在现有 `libraries.yaml` 中登记授权，仓库内容不能自行增加来源。
+
+```yaml
+version: 1
+sources:
+  - id: ascend
+    origin: https://knowledge.example.org
+  - id: kernels
+    private: true
+    name: 内核项目
+    origin: https://knowledge.example.org
+    offlineHours: 168
+    access:
+      - workspace: kernels-dev
+        projects: [main]
+policies:
+  - workspace: kernels-dev
+    project: main
+    projectLibrary: kernels
+    imports: [ascend]
+    capture: true
+```
+
+`workspace` 要用 `agora workspace list` 返回的准确标识。可在来源里用 `libraryUid` 固定服务提供的库实例 UUID。`reader` 可选择本机 `tokens/` 下不同的读身份文件，默认与来源同名。先在该工作区运行 `/library sync --source ascend` 和 `/library sync --source kernels`。数据只会下载到对应的本机读授权域。`/library sources` 查看各库版本。
+
+### 阅读、编辑与审阅
+
+```text
+/library search 矩阵乘法 --scope project
+/library list --scope project
+/library read --id tile-layout --view effective
+/library read --id tile-layout --source kernels --view raw
+/library read --id tile-layout --source ascend --view raw
+/library list --source kernels --view draft
+/library read --id tile-layout --source kernels --view diff
+```
+
+有效视图优先显示来源、适用状态和分层引用。指定 `--source` 可直接读取原文。支持 `/library read agora://kernels/tile-layout`。读取长文时把 `ref` 和 `nextOffset` 分别传入 `--ref`、`--offset`。需要历史原文时使用 `read --source ascend --view history --id <ID> --library-uid <库身份> --uid <文档身份> --at <版本摘要>`，参数来自父项记录。历史按需联网读取，每次检查阅读权限。
+
+```text
+/library save knowledge/new.md --file ./note.md --expected 0 --source kernels
+/library read knowledge/new.md --view draft --source kernels
+/library save knowledge/new.md --file ./updated.md --expected 1 --ref <写入引用> --source kernels
+/library assess knowledge/new.md --source kernels
+/library review knowledge/new.md --source kernels
+/library submit knowledge/new.md --source kernels --ref <材料摘要> --message "补充实测边界"
+```
+
+`--file` 只在本机导入 UTF-8 正文，不会跟踪该文件。`knowledge/new.md` 是库内逻辑路径，卡片可在文首写稳定的 YAML `id`。已有发布版但还没有本地修订时，先读 `--view draft`，用返回的 `rev` 和 `ref` 保存。Chief 通过 `agora_library(action="save", sourceId="kernels", path="knowledge/new.md", expected=0, content="正文")` 直接保存，无需实体文件。可附 `candidateId` 关联有效交付。临时工作副本通过候选交接，不写主项目草稿。
+
+**第一遍提案命令只显示预览。** 在绑定 SQL 私库的项目中，投稿、删除、直接准入和人工决定都要核对发送内容，再于原命令后追加 `--operation <操作ID> --confirm <确认摘要>`。发送身份、动作、正文、基线或说明改变后需重新预览。若断线，先用 `/library review --source kernels --operation <操作ID>` 查原回执。旧请求仅能重试相同内容，已驳回后重新提审需要新的操作 ID。技术评审无权替用户批准。
+
+共享贡献请从目标共享库的正文另建该库的草稿。用 `--source ascend` 贯穿读取、保存、评审和投稿，核对实际增删改和脱敏情况。禁止把私有项目元数据、继承关系和本机证据直接作为共享正文。也要核对评审模型是否获准接收材料。
+
+### 并发、继承与恢复
+
+- 草稿仅存在工作区 `state.sqlite`。旧修订可以用 `read --view draft --revision N` 查阅。写时带当前 `--expected` 和 `--ref`。`save --resolve discard` 放弃草稿，`--resolve restore --revision N` 从历史另建修订，`--resolve delete` 记录删除意图。提议删除需再显式执行 `library delete` 和确认。
+- 同一目标存在不同编辑时，`read --view diff` 展示原基线、本机稿和当前同步版本。核实后用 `save --resolve rebase --file <新稿>` 明确换基或另存。收到旧提案的回执不会清掉新稿。内容相同也要独立核对提案状态。
+- 独立卡无需父项。项目扩展可将共享原文返回的 `anchor` 对象写入项目卡 YAML 的 `inherit`。其字段为 `mode`、`source`、`libraryUid`、`docUid`、`revision`、`version` 和 `sha256`。`mode: extension` 绑定已核对的父项，`mode: reference` 跟随同一身份的最新快照。只允许指向一个直接共享父项。同名无显式关系时按来源区分。
+- 父快照落后先同步。父正文变更后旧扩展隔离，核对证据后显式更新绑定。父项被删或身份改变时停止组合。同库 `links` 仍用于导航。重新绑定不能替代实测。
+- 私库默认离线期为 168 小时，最长 720 小时。到期需联机同步，无法离线即时感知撤权。服务端确认读授权失效后清空对应读缓存。只读缓存和工作区数据库应独立备份，删除工作区前导出未提交的稿件。
+- 在支持的 macOS 主机上，配置知识来源后，Agora 会对标准模型子进程限制个人凭证、同步令牌、缓存和操作人验证目录的直接访问。其他平台需用单独的系统用户或沙箱隔离模型。角色检查不能保护同一账号下任意启动的程序。
+
+### 从项目仓归档历史
+
+在完整、干净的仓库上执行 `node scripts/import-project.mjs <仓库> <新目录> <库名> [整理稿.json]`。先 `pnpm build`。导入器归档知识目录和文档目录下的历史原件、路径、文件模式和提交映射，校验导出字节。历史断链不会成为有效正文。可选整理稿含 `head`、`sourceId` 和 `articles` 数组，每项为 `path`、`content` 和 `sha256`，既有卡须保留 ID 和路径。整理稿只能经审阅后提供。
+
+用 `agora-knowledge export-project <目录> <库名> <原件修订号> <新空目录>` 恢复指定版本的项目文件。用 `verify` 校验服务端发布历史。在独立暂存区配置该库的令牌和管理员。确认数据库已关闭、备份目标服务并验证回滚后，服务主机可执行 `python3 scripts/knowledge/merge-private.py <暂存目录> <服务状态目录> <库名>`。它只接收单个新私库，遇到重名或校验失败即停止。核对实际权限、快照和恢复结果后再退役仓库目录。
+
 ## 选择发布单位
 
 | 边界 | 什么时候用 | 示例 |
@@ -9,7 +84,7 @@
 | 库 | 需要独立的发布权限、版本、同步节奏或使用范围 | `general` 和 `ascend` |
 | 目录 | 同一套发布内容需要按主题浏览 | `knowledge/research/`、`knowledge/engineering/` |
 | 文档 | 一条可以单独引用的结论、方法或经验 | `id: controlled-comparison` |
-| 项目草稿 | 尚未复核、只适用于一个项目的材料 | 看板或项目根目录的 `.agora/knowledge/` |
+| 项目草稿 | 尚未提审的本地编辑 | 工作区 SQLite，未绑定项目可使用文件 |
 
 每库独立提交。查多个库时，结果逐条注明来源和版本。若几个主题必须同时切换版本，就将它们放在一个库的不同目录。目录只用于组织内容，能同步该库的机器会得到该版本全部正文。
 
@@ -122,7 +197,7 @@ agora-knowledge revoke "$STATE" general alice
 
 | 目的 | 示例 |
 |---|---|
-| 从当前项目的 `.agora/knowledge/guide.md` 提审 | `/library submit knowledge/guide.md --source general --message "补充验收流程" [--description "详细说明"]` |
+| 提审目标库的草稿 | `/library submit knowledge/guide.md --source general --message "补充验收流程" [--description "详细说明"]` |
 | 提议删除已发布文档 | `/library delete knowledge/old.md --source general --message "已由新版替代"` |
 | 查看提案列表 | `/library review --source general` |
 | 发起技术评审 | `/library assess <提案ID> --source general --double` |
@@ -133,9 +208,9 @@ agora-knowledge revoke "$STATE" general alice
 | 管理员直接准入 | `/library admit knowledge/guide.md --source general --message "已核对记录，直接发布"` |
 | 忽略本机已处理的知识候选 | `/library dismiss <候选ID> --project main --message "已归档"` |
 
-`--project` 可以选定项目。提交和直接准入只读取该项目 `.agora/knowledge/` 下的 Markdown 草稿，按相同路径新增或更新整篇正文。提案固定到当前本机快照，版本过期时先同步并核对新正文。`approve`、`reject` 和 `withdraw` 会读取服务端对应提案摘要，还可附加 `--ref <fingerprint>` 核对之前查看的内容。审批完成后本机自动尝试同步，若同步失败，只需重试 `/library sync`，无需重复发布。
+`--project` 可以选定项目。提交和直接准入读取选定目标库的 SQL 草稿，未绑定项目读取 `.agora/knowledge/` 文件，按相同路径新增或更新整篇正文。提案固定到当前本机快照，版本过期时先同步并核对新正文。`approve`、`reject` 和 `withdraw` 会读取服务端对应提案摘要，还可附加 `--ref <fingerprint>` 核对之前查看的内容。审批完成后本机自动尝试同步，若同步失败，只需重试 `/library sync`，无需重复发布。
 
-启用 Chief 代为提审时，为本机单独签发 `contributor` 角色的 JSON，放在 `$AGORA_HOME/contributors/<id>.json`，权限为 `0600`。只有执行可写任务且具备文档权限的 Chief 可以调用 `agora_library(action="submit", sourceId="general", path="knowledge/guide.md", message="补充验收流程")`。其身份与个人凭证分离，只提交至待审队列。工作副本中的任务读取该副本的草稿。Agora Remote 不开放个人审批命令，手机可使用独立知识审阅站点。
+可写任务中的 Chief 可用 `save` 在已绑定的 SQL 项目里整理本地稿件。向共享库发送前，操作人核对实际载荷并确认。配置和示例见[SQL 项目知识](KNOWLEDGE.md#sql-项目知识)。
 
 ### 技术评审与开发沉淀
 
@@ -147,7 +222,7 @@ agora-knowledge revoke "$STATE" general alice
 /library review <提案ID> --source general --project main
 ```
 
-`review` 只查看材料和本机记录。`assess` 向已配置的模型发送所选文档的路径和前后正文（大篇编辑自动改发紧凑差异与新正文），先检查疑似凭据、本机路径或原始日志并指出具体行号。发送前请确认材料可提供给这些模型。普通小批次默认一人，有环境声明、删除或 `--double` 时要求两位。默认依次取开发者、Chief 和项目负责人预设中的不同引擎，可用本机 `reviewers` 限定（支持引擎名或 `{adapter, model, effort}` 结构化配置，便于单引擎双模型双评）。缺一位会显示覆盖不足。模型分别审阅，程序逐篇汇总（自动还原被截断的长答复并标记格式异常）。发现分歧时保留所有意见，可用 `--double --fresh` 再做一轮。一个批次最多 8 篇，编码后最多 64 KiB，一次最多 8 批，超出标为未覆盖，请拆分重试。
+`review` 只查看材料和本机记录。`assess` 向已配置的模型发送所选文档的路径和前后正文（大篇编辑使用完整紧凑差异或受限分页），先检查疑似凭据、本机路径或原始日志并指出具体行号。发送前请确认材料可提供给这些模型。普通小批次默认一人，有环境声明、删除或 `--double` 时要求两位。默认依次取开发者、Chief 和项目负责人预设中的不同引擎，可用本机 `reviewers` 限定（支持引擎名或 `{adapter, model, effort}` 结构化配置，便于单引擎双模型双评）。缺一位会显示覆盖不足。模型分别审阅，程序逐篇汇总（自动还原被截断的长答复并标记格式异常）。发现分歧时保留所有意见，可用 `--double --fresh` 再做一轮。单批直接注入最多 8 篇、64 KiB。大篇由只读审阅者用 `agora_context` 连续读完指定材料。漏页不计覆盖。一次最多 8 批，多余篇目请另行评审。
 
 重复发起会复用同一评审，结束后加 `--fresh` 可重新跑。评审结束或取消后清理临时材料副本。审阅报告和模型会话按正常任务规则留存。查看时重新对照内容、基版本、项目代次和提案状态。只有评审意见完整、无阻断、必需实测都通过时才可交人工决定。缺少设备或版本不符时保留文档意见。在其他机器或工作区看不到本机评审，外部实测报告可在文首 YAML 中写 `externalEvidence: {source: report-1, input: shapes-v1}`。报告会单列出处和输入，供人工核对。**提案仍整份批准或驳回。评审不会自动发布。**
 
@@ -168,7 +243,7 @@ policies:
         limit: {metric: max_abs_error, op: "<=", value: 0.001}
 ```
 
-正常开发交付可附 0 至 3 条短候选，带结论、适用条件、依据、反例和旧知识 ID。用 `/library list --scope project --project main` 查看当前项目待处理的有效候选（加 `--all` 可查看已忽略或已整理的候选，`/library dismiss <ID>` 忽略，提审时带 `--candidate <ID>` 自动标为已整理）。它们只在本机，不会写入草稿或共享库；阅读带有本机反例候选的旧知识时会自动附带本机提醒。用 `/task report <任务ID>` 回查依据。可请有写权限的 Chief 将所选候选整理成 `.agora/knowledge/` 下的草稿，遇到与旧结论冲突的证据请保留双方依据。提审前按需评审一篇或多篇。
+正常开发交付可附 0 至 3 条短候选，带结论、适用条件、依据、反例和旧知识 ID。用 `/library list --scope project --project main` 查看当前项目待处理的有效候选（加 `--all` 可查看已忽略或已整理的候选，`/library dismiss <ID>` 忽略，提审时带 `--candidate <ID>` 自动标为已整理）。它们只在本机，不会写入草稿或共享库；阅读带有本机反例候选的旧知识时会自动附带本机提醒。用 `/task report <任务ID>` 回查依据。可请有写权限的 Chief 将所选候选整理成本地 SQL 草稿，遇到与旧结论冲突的证据请保留双方依据。提审前按需评审一篇或多篇。
 
 ```text
 /library assess knowledge/a.md knowledge/b.md --source general

@@ -5,7 +5,9 @@ import type { LibraryMount } from '@agora/protocol';
 import { conflict, invalid } from '../support.js';
 import { AgoraCoreError } from '../errors.js';
 import { badSnapshot, parseArticleMeta, verifyBody, verifyManifest, type Article, type ArticleMeta } from './snapshot.js';
-import { fetchSnapshot } from './transport.js';
+import { digest } from './snapshot.js';
+import { verifyIdentity } from './identity.js';
+import { libraryToken, fetchSnapshot } from './transport.js';
 
 // Expand CJK sequences into 1-char and 2-char tokens so FTS5 unicode61 handles
 // Chinese queries cleanly alongside space-delimited ASCII words.
@@ -51,8 +53,13 @@ export function ftsQueryForTerms(terms: string[]): string | undefined {
   return clauses.length ? clauses.join(' AND ') : undefined;
 }
 
+export function readerDomain(home:string,source:LibraryMount) {
+  return digest(JSON.stringify([source.origin,source.id,source.reader??source.id,libraryToken(home,source.reader??source.id)]));
+}
+export const snapshotPath=(home:string,source:LibraryMount)=>join(home,'libraries',source.id+'-'+readerDomain(home,source)+'.sqlite');
+
 function database(home: string, source: LibraryMount, write: boolean) {
-  const dir = join(home, 'libraries'), path = join(dir, source.id + '.sqlite');
+  const dir = join(home, 'libraries'), path = snapshotPath(home,source);
   if (write) mkdirSync(dir, {recursive: true, mode: 0o700});
   const directory = lstatSync(dir, {throwIfNoEntry: false});
   if (directory && !directory.isDirectory()) badSnapshot();
@@ -77,13 +84,29 @@ function current(db: DatabaseSync, source: LibraryMount) {
 }
 
 // A transaction pins exactly one edition across its index, excerpts and bytes.
-export function localSnapshot(home: string, source: LibraryMount) {
+export function localSnapshot(home: string, source: LibraryMount, syncing=false) {
+  const domain=readerDomain(home,source);
   const db = database(home, source, false);
   if (!db) return;
   try {
     db.exec('BEGIN');
     const manifest = current(db, source);
-    if (!manifest) { db.close(); return; }
+    if (!manifest) {
+      if(!syncing && db.prepare("SELECT 1 FROM sqlite_master WHERE name='grant_state'").get() &&
+        db.prepare('SELECT 1 FROM grant_state WHERE validated=0').get())invalid('READ_REVOKED','阅读权限已撤销，请重新验证');
+      db.close(); return;
+    }
+    const row=db.prepare('SELECT value,validated FROM grant_state WHERE slot=1').get();
+    if(!row) badSnapshot();
+    const identity=verifyIdentity(manifest,JSON.parse(String(row.value)));
+    if(identity.private!==!!source.private||source.libraryUid&&identity.uid!==source.libraryUid) badSnapshot();
+    const hours=source.offlineHours ?? (source.private ? 168 : Infinity);
+    const valid=()=> {
+      if(domain!==readerDomain(home,source)) conflict('READ_CHANGED','读取身份已变化');
+      if(!syncing && Date.now()-Number(row.validated)>=hours*3600000)
+        invalid('LEASE_EXPIRED','离线授权已到期，请重新同步');
+    };
+    valid();
     const readStmt = db.prepare('SELECT body FROM articles WHERE path=?');
     const hasMeta = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").get();
     const hasLinks = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='links'").get();
@@ -93,12 +116,13 @@ export function localSnapshot(home: string, source: LibraryMount) {
     const allMetaStmt = hasMeta ? db.prepare('SELECT path,kind,tags FROM meta') : undefined;
     const ftsStmt = hasFts ? db.prepare('SELECT path, bm25(articles_fts) AS rank FROM articles_fts WHERE articles_fts MATCH ? ORDER BY rank LIMIT 256') : undefined;
     const read = (article: Article) => {
+      if(!syncing) valid();
       const row = readStmt.get(article.path) as {body: Uint8Array} | undefined;
       if (!row) badSnapshot();
       return verifyBody(article, Buffer.from(row.body));
     };
     return {
-      manifest,
+      manifest,identity,domain,valid,
       hasFts,
       read,
       meta(article: Article): ArticleMeta {
@@ -137,7 +161,8 @@ export function localSnapshot(home: string, source: LibraryMount) {
 
 export async function syncSnapshot(home: string, source: LibraryMount, signal: AbortSignal, guard: () => void) {
   guard();
-  const cached = localSnapshot(home, source);
+  const domain=readerDomain(home,source);
+  const cached = localSnapshot(home, source,true);
   const previous = cached?.manifest;
   let repair = false;
   if (cached) {
@@ -151,19 +176,26 @@ export async function syncSnapshot(home: string, source: LibraryMount, signal: A
   let incoming;
   try { incoming = await fetchSnapshot(home, source, repair ? undefined : previous?.version, signal, !repair && !!previous); }
   catch (error) {
+    if (error instanceof AgoraCoreError && error.code==='READ_REVOKED' && domain===readerDomain(home,source)) revokeCache(home,source);
     if (error instanceof AgoraCoreError) throw error;
     invalid('LIBRARY_SYNC', '同步失败，请检查知识服务、网络和本机令牌');
   }
   signal.throwIfAborted();
   guard();
+  if(domain!==readerDomain(home,source)) conflict('READ_CHANGED','读取身份已变化');
   if (!incoming) {
     if (!previous) badSnapshot();
-    const latest = localSnapshot(home, source);
-    if (!latest) badSnapshot();
-    latest.close();
-    return latest.manifest;
+    const db=database(home,source,true)!;
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      if(current(db,source)?.version!==previous.version) conflict('LIBRARY_CHANGED','重试同步');
+      db.prepare('UPDATE grant_state SET validated=? WHERE slot=1').run(Date.now());
+      db.exec('COMMIT');
+      return previous;
+    } finally { db.close(); }
   }
-  const {manifest} = incoming;
+  const {manifest,identity} = incoming;
+  if(identity.private!==!!source.private || source.libraryUid&&identity.uid!==source.libraryUid || cached && identity.uid!==cached.identity.uid) badSnapshot();
   if (previous && !(repair && previous.version === manifest.version) && (manifest.revision <= previous.revision ||
     (manifest.revision === previous.revision + 1 && manifest.parent !== previous.version))) badSnapshot();
   const db = database(home, source, true)!;
@@ -222,6 +254,8 @@ export async function syncSnapshot(home: string, source: LibraryMount, signal: A
         tokenizeForFts(text),
       );
     });
+    db.exec('CREATE TABLE IF NOT EXISTS grant_state(slot INTEGER PRIMARY KEY CHECK(slot=1),value TEXT,validated INTEGER)');
+    db.prepare('INSERT OR REPLACE INTO grant_state VALUES(1,?,?)').run(JSON.stringify(identity),Date.now());
     db.prepare('INSERT OR REPLACE INTO head VALUES(1,?,?)').run(source.origin, JSON.stringify(manifest));
     signal.throwIfAborted();
     guard();
@@ -231,4 +265,14 @@ export async function syncSnapshot(home: string, source: LibraryMount, signal: A
     // Closing without a commit rolls back cancellations, policy changes and failed writes.
     db.close();
   }
+}
+
+export function revokeCache(home:string,source:LibraryMount) {
+  if(!lstatSync(snapshotPath(home,source),{throwIfNoEntry:false})) return;
+  const db=database(home,source,true)!;
+  try {
+    db.exec('BEGIN IMMEDIATE; DELETE FROM head; DELETE FROM articles; DELETE FROM meta; DELETE FROM links; UPDATE grant_state SET validated=0;');
+    if(db.prepare("SELECT 1 FROM sqlite_master WHERE name='articles_fts'").get()) db.exec('DELETE FROM articles_fts');
+    db.exec('COMMIT');
+  } finally { db.close(); }
 }

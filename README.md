@@ -243,7 +243,7 @@ Codex 返回 `cyber_policy` 后，若直接受派的成员已确认停止且没�
 | 范围 | 谁能看到 | 资料位置 |
 |---|---|---|
 | `shared` 已发布 | 本机登记的工作区和项目 | `$AGORA_HOME/libraries/<id>.sqlite`，每库独立同步 |
-| `project` 项目草稿 | 同一项目根目录的成员，独立工作副本查自己的目录 | `.agora/knowledge/` |
+| `project` 项目知识 | 获授权的项目成员 | SQL 私库、引入库的分层视图和工作区本地草稿 |
 | `local` 本机资料 | 此 Agora 服务上的所有工作区，未发布 | `$AGORA_HOME/commons/knowledge/`，可用 `AGORA_COMMONS_DIR` 设置其上级目录 |
 
 `search` 默认跨共享库搜索，空格分隔的词须在同一篇正文中出现。`--source` 选定共享库，`--prefix` 限定其下的目录。`--project` 单独用时查项目草稿，搭配 `--scope shared` 则按该项目选取共享库。`list` 按文件名筛选，`read` 按相对路径打开，两者默认查项目。项目和本机目录还可放 `tools/`、`skills/<名称>/SKILL.md`，仅供列举和读取。
@@ -274,7 +274,7 @@ agora library sources
 
 ### 在 Agora 内提交审核
 
-本机交互终端用 `/library`，命令行用 `agora library`。例如，先把项目草稿保存到 `.agora/knowledge/research/note.md`，提审时的路径从 `knowledge/` 写起。个人凭证放在 `~/.config/agora-knowledge/<库名>.json`。提案和审批操作需要联网。
+本机交互终端用 `/library`，命令行用 `agora library`。已绑定 SQL 私库的项目通过 `/library save` 保存带修订号的草稿，`knowledge/` 表示逻辑路径。发送命令先显示预览，操作人核对后追加 `--operation` 和 `--confirm`。未绑定的旧项目可继续使用 `.agora/knowledge/` 文件。
 
 ```text
 /library list --scope project
@@ -292,7 +292,7 @@ agora library sources
 
 最后一条是管理员直接发布的另一种用法，同一份内容只选一条路径。`submit` 始终进入待审队列，管理员也可对自己的提案执行 `approve`。批准或直接准入后，本机自动尝试同步。驳回用 `reject`，撤回自己的提案用 `withdraw`。
 
-也可以告诉有投稿凭证的 Chief「将项目的 `.agora/knowledge/research/note.md` 提交到 general 待审，返回提案 ID」。Chief 使用独立投稿身份，不能代表你做出审批决定。具体配置见[权限与操作说明](docs/KNOWLEDGE.md#在-agora-内操作)。
+可写任务中的 Chief 可用 `save` 在已绑定的 SQL 项目里整理本地稿件。向共享库发送前，操作人核对实际载荷并确认。配置和示例见[SQL 项目知识](docs/KNOWLEDGE.md#sql-项目知识)。
 
 ### 从看板选一条正文
 

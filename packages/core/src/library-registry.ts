@@ -55,5 +55,6 @@ export function libraryRegistry(home: string, workspace: string, project: string
     sources = parsed.data.sources.filter(s => !s.access || s.access.some(grant =>
       grant.workspace === workspace && (!grant.projects || grant.projects.includes(project))));
   }
+  sources=sources.filter(s=>!s.private || rules?.projectLibrary===s.id);
   return {sources, check, rules};
 }

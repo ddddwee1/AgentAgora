@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { KnowledgeStore, knowledgeServer } from '@agora/core/knowledge';
@@ -10,8 +10,10 @@ import { LibraryIdSchema, LibraryRegistrySchema } from '@agora/protocol';
 const help = [
   'agora-knowledge libraries <state>',
   'agora-knowledge verify <state> [library]',
-  'agora-knowledge init|history|token|members <state> <library>',
+  'agora-knowledge init <state> <library> [private]',
+  'agora-knowledge history|token|members <state> <library>',
   'agora-knowledge export <state> <library> <revision> <new-directory>',
+  'agora-knowledge export-project <state> <library> <archived-revision> <new-directory>',
   'agora-knowledge grant <state> <library> <member> contributor|reviewer|admin <origin> <new-key-file>',
   'agora-knowledge role <state> <library> <member> contributor|reviewer|admin',
   'agora-knowledge revoke <state> <library> <member>',
@@ -104,12 +106,12 @@ function admin([action, directory, id, arg, target, origin, keyFile, ...extra]: 
     console.log('已写入 tokens/' + id);
     return;
   }
-  if (!['init','history','export','grant','role','revoke','members'].includes(action)) throw new Error(help);
+  if (!['init','history','export','export-project','grant','role','revoke','members'].includes(action)) throw new Error(help);
   if (action === 'init') mkdirSync(home, {recursive:true, mode:0o700});
   else if (!lstatSync(path).isFile()) throw new Error('知识库不存在');
-  const store = new KnowledgeStore(path, action === 'history' || action === 'export');
+  const store = new KnowledgeStore(path, action === 'history' || action === 'export' || action==='export-project');
   try {
-    if (action === 'init' && !arg) return print(store.initialize(id));
+    if (action === 'init' && (!arg || arg==='private')) return print(store.initialize(id,arg==='private'));
     if (action === 'history' && !arg) return print(store.history(id));
     if (action === 'members' && !arg) return print(store.reviews.members(id));
     if (action === 'revoke' && arg && !target) {
@@ -129,6 +131,23 @@ function admin([action, directory, id, arg, target, origin, keyFile, ...extra]: 
           {flag:'wx',mode:0o600});
       } catch (error) { store.reviews.revoke(id,arg); throw error; }
       return print({sourceId:id,member:arg,role:target});
+    }
+    if (action==='export-project') {
+      const raw=new Map(store.export(id,Number(arg)).map(f=>[f.path,f.bytes]));
+      const data=raw.get('knowledge/archive/manifest.json');
+      if(!data)throw new Error('该修订没有项目原件');
+      const archive=JSON.parse(data.toString());
+      mkdirSync(target,{mode:0o700});
+      for(const {path,archived,sha256,mode} of archive.raw) {
+        if(typeof path!=='string'|| !/^(?:\.agora\/knowledge|docs\/knowledge|knowledge)\//.test(path)||
+          path.split('/').some(part=>!part||['.','..','.git'].includes(part)||part.includes('\\')))throw new Error('归档路径无效');
+        const bytes=raw.get(archived);
+        if(!bytes||createHash('sha256').update(bytes).digest('hex')!==sha256)throw new Error('原件摘要不一致');
+        const dest=join(target,path);
+        mkdirSync(dirname(dest),{recursive:true,mode:0o700});
+        writeFileSync(dest,bytes,{flag:'wx',mode:mode==='755'?0o700:0o600});
+      }
+      return print({sourceId:id,commit:archive.commit,files:archive.raw.length});
     }
     if (action === 'export') {
       const files = store.export(id, Number(arg));
