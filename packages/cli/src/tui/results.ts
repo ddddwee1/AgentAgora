@@ -69,7 +69,8 @@ export function commandReceipt(args: string[], output: string, focused?: string)
       [result.sourceId,result.author,report.documents.length+' 篇',report.waveId,waveLabels[report.status ?? ''] ?? report.status,
         !report.current ? '材料已过期' : report.ready ? '可交人工决定' : report.status==='running' ? '评审中' : '尚未满足技术条件'].filter(Boolean).join(' · '),
       result.inherited && '沿用本机草稿评审，另请核对提案标题与作者',
-      ...report.reviewers.map(r=>[r.model ?? r.engineKind,r.taskId,r.evidenceRef].filter(Boolean).join(' · ')),
+      ...report.reviewers.map(r=>[r.model ?? r.engineKind,r.taskId,r.evidenceRef,
+        r.flags?.length && '整批意见 '+r.flags.map(f=>outcome[f]).join('、')].filter(Boolean).join(' · ')),
       ...report.documents.flatMap(d=>[
         [d.path,d.state,d.coverage+'/'+report.required+' 位已评',d.verification].join(' · '),
         d.external && '外部证据 · '+d.external.source+' · '+d.external.input,

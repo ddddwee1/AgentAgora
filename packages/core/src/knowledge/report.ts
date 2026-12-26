@@ -54,20 +54,23 @@ export function assessmentReport(store:WorkspaceStateStore,job:Job,current:boole
     return [{state,caseId:v.spec.id,taskId:task.taskId,resource:v.spec.resource,script:v.script,version:v.head,
       attemptId:observation?.attemptId,evidenceRef:art?.artifactId,receipt}];
   });
+  // A completion marker covers the whole batch. It can veto readiness, but it
+  // cannot identify which particular article has a counterexample.
+  const exception=reviewers.some(r=>r.flags?.some(f=>f!=='passed'));
   const documents=job.documents.map(({path,test,gap,skipped,external},index)=>{
     const opinions=reviewers.filter(r=>r.indices.includes(index)).map(r=>({
-      taskId:r.taskId,flags:r.flags,...r.rows.find(row=>row.index===index)}));
+      taskId:r.taskId,...r.rows.find(row=>row.index===index)}));
     const measured=tests.find(t=>t.taskId===test);
     const coverage=opinions.filter(o=>o.verdict).length;
-    const blocked=opinions.some(o=>o.verdict==='block' || o.flags?.includes('failed'));
-    const uncertain=opinions.some(o=>o.verdict==='uncertain' || o.flags?.some(f=>f!=='passed'));
+    const blocked=opinions.some(o=>o.verdict==='block');
+    const uncertain=opinions.some(o=>o.verdict==='uncertain');
     const needs=!!test || opinions.some(o=>o.verdict==='test');
     const verification=gap ?? measured?.state ?? (needs ? '未实测' : '未要求实测');
     const state=!current ? '材料已过期' : blocked ? '有阻断' : skipped ? '未覆盖' :
-      coverage<required ? '评审未完成' : uncertain ? '待核对' : gap || needs && verification!=='实测通过' ? verification : '可交人工决定';
+      coverage<required ? '评审未完成' : uncertain ? '待核对' : gap || needs && verification!=='实测通过' ? verification : '本篇通过';
     return {path,state,coverage,opinions,verification,test,external};
   });
   return {waveId,created:job.created,current,status:wave?.status,required,
-    ready:current && wave?.status==='succeeded' && !wave.cancelledByUser && documents.every(d=>d.state==='可交人工决定'),
+    ready:current && wave?.status==='succeeded' && !wave.cancelledByUser && !exception && documents.every(d=>d.state==='本篇通过'),
     reviewers:reviewers.map(({rows,...reviewer})=>reviewer),tests,documents};
 }

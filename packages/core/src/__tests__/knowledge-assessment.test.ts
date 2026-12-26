@@ -17,7 +17,7 @@ const pass=(index:number)=>({index,verdict:'pass',note:'范围清楚'});
 const answer=(indices:number[])=>JSON.stringify(indices.map(pass));
 const script='printf "%s" \''+JSON.stringify(proof)+'\' > "$AGORA_RECEIPT_FILE"\n';
 
-async function fixture(respond:(prompt:string,n:number)=>string=()=>answer([0])) {
+async function fixture(respond:(prompt:string,n:number)=>string=()=>answer([0]),flags='') {
   const base=realpathSync(mkdtempSync(join(tmpdir(),'agora-assess-')));
   const home=join(base,'home'),rootDir=join(base,'project');
   vi.stubEnv('HOME',home);
@@ -47,7 +47,7 @@ async function fixture(respond:(prompt:string,n:number)=>string=()=>answer([0]))
     prompts.push(c.prompt);
     const marker=c.prompt.match(/\[\[agora:done:task-[\w-]+\]\]/g)?.at(-1);
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),
-      finalText:respond(c.prompt,prompts.length)+'\n'+marker});
+      finalText:respond(c.prompt,prompts.length)+'\n'+(flags ? marker!.replace(']]','|'+flags+']]') : marker)});
   }});
   const org=openWorkspace({workspaceId:'local',rootDir,dbPath:join(base,'workspace.sqlite'),clock:new ManualClock(),
     providers:{'agy-acp':mock,'codex-app-server':mock}});
@@ -229,4 +229,14 @@ it('does not capture disabled, read-only or unrelated deliveries',async()=>{
   }
   expect(prompts.join('')).not.toContain('[[agora:lesson]]');
   expect(await readLibrary(org,{action:'list',scope:'project'},undefined,undefined,true)).not.toHaveProperty('candidates');
+});
+
+it('keeps batch exceptions separate from individual verdicts, including a completely positive array',async()=>{
+  const {draft,run}=await fixture((_,n)=>n===1 ? JSON.stringify([{...pass(0),verdict:'block'},pass(1)]) : answer([0]),'failed,unverified');
+  draft('B','knowledge/b.md');
+  const mixed=await run({paths:[path,'knowledge/b.md']});
+  expect(mixed.assessment).toMatchObject({ready:false,reviewers:[{flags:['failed','unverified']}],
+    documents:[{state:'有阻断'},{state:'本篇通过'}]});
+  const contradictory=await run();
+  expect(contradictory.assessment).toMatchObject({ready:false,documents:[{state:'本篇通过'}]});
 });
