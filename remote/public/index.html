@@ -2,8 +2,8 @@
 <html lang="zh-CN" data-web="__AGORA_WEB__">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-    <meta name="theme-color" content="#0f1115" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content" />
+    <meta name="theme-color" content="#0c0f14" />
     <title>Agora · Remote</title>
     <link rel="icon" href="/mark.svg" />
     <link rel="stylesheet" href="/style.css" />
@@ -14,89 +14,94 @@
       <div class="hero">
         <div class="brand"><img src="/mark.svg" alt="" />Agora <small>Remote</small></div>
         <canvas id="orb" aria-hidden="true"></canvas>
-        <div class="heroFoot"><span>01</span><i></i> AGENT WORKSPACE</div>
+        <p class="heroFoot">一支在你电脑上工作的 AI 团队，随时随地接手。</p>
       </div>
       <div class="signin">
         <form id="auth">
-          <div class="eyebrow"><span class="dot"></span> AGORA REMOTE</div>
           <h1>连接你的工作区</h1>
           <p>登录后即可访问本机已开启远程分享的会话。</p>
-          <label>用户名<input id="username" autocomplete="username" placeholder="输入用户名" required maxlength="128" /></label>
+          <label>用户名<input id="username" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="输入用户名" required maxlength="128" /></label>
           <label>密码<span class="pass">
             <input id="password" type="password" autocomplete="current-password" placeholder="输入密码" required maxlength="512" />
             <button id="reveal" type="button" aria-label="显示密码" data-icon="eye"></button>
           </span></label>
-          <button class="primary" id="login">登录 <i data-icon="arrow"></i></button>
           <output id="error" role="alert"></output>
+          <button class="primary" id="login"><span>登录</span><i data-icon="arrow"></i></button>
         </form>
         <p class="privacy"><i data-icon="lock"></i> 会话由本机发起，关闭分享即断开连接</p>
       </div>
     </section>
     <div id="workspace" hidden>
       <header>
-        <div class="brand"><img src="/mark.svg" alt="" />Agora <small>Remote</small></div>
+        <div class="brand"><img src="/mark.svg" alt="Agora" /><span>Agora <small>Remote</small></span></div>
+        <nav class="tabs" aria-label="工作区视图">
+          <button data-tab="chat"><i data-icon="chat"></i>对话</button>
+          <button data-tab="tasks"><i data-icon="tasks"></i>任务<span id="badge" hidden></span></button>
+          <button data-tab="models"><i data-icon="team"></i>团队</button>
+          <button data-tab="resources"><i data-icon="gauge"></i>资源</button>
+        </nav>
         <div id="controls">
-          <div class="switcher"><i data-icon="layers"></i><select id="sessions" aria-label="选择会话"></select></div>
-          <span class="spacer"></span>
+          <div class="switcher"><select id="sessions" aria-label="选择会话"></select><i data-icon="updown"></i></div>
+          <button id="finder" aria-label="搜索或执行命令" title="搜索或执行命令"><i data-icon="search"></i><span>搜索或执行命令</span><kbd id="finderKey"></kbd></button>
           <button id="upgrade" hidden>升级</button>
           <div id="network"><span class="dot"></span><span id="connection">连接中</span></div>
+          <button id="settings" title="设置" aria-label="设置" data-icon="nut"></button>
           <button id="guide" title="使用帮助" aria-label="使用帮助" data-icon="help"></button>
           <button id="logout" title="退出登录" aria-label="退出登录" data-icon="logout"></button>
         </div>
       </header>
       <div id="waiting" hidden>
         <div class="radar"><img src="/mark.svg" alt="" /></div>
-        <div class="eyebrow">REMOTE SESSIONS</div>
         <h1 id="waitingTitle">等待本机连接</h1>
         <p id="unsentNote" role="status" hidden></p>
-        <p>在项目目录运行 <code>agora</code>，点击顶栏的 <b>Remote</b>，<br />选择「开启分享」。在线会话会自动出现在这里。</p>
+        <ol class="steps">
+          <li>在项目目录运行 <code>agora</code></li>
+          <li>点击终端顶栏的 <b>Remote</b></li>
+          <li>选择「开启分享」，会话会自动出现在这里</li>
+        </ol>
       </div>
       <div id="layout" hidden>
         <div id="mask"></div>
-        <aside id="left">
-          <div class="sectionTitle">
-            团队成员 <span id="teamSize"></span><span class="spacer"></span>
+        <aside id="left" aria-label="团队成员">
+          <div class="rosterHead">
+            <label class="filter"><i data-icon="search"></i><input type="search" id="query" aria-label="筛选成员" placeholder="搜索成员或模型" /></label>
             <button data-action="setup" title="配置团队" aria-label="配置团队" data-icon="plus"></button>
           </div>
-          <label class="filter"><i data-icon="search"></i><input type="search" id="query" aria-label="筛选成员" placeholder="搜索成员或模型" /></label>
-          <nav id="roster"></nav>
+          <nav id="roster" aria-label="成员"></nav>
           <button data-action="profiles" class="bottom"><i data-icon="sliders"></i> 引擎与角色预设</button>
         </aside>
         <main>
           <div id="toolbar">
-            <button id="menu" data-icon="menu" aria-label="成员列表" aria-controls="left" aria-expanded="false"></button>
+            <button id="menu" data-icon="menu" title="成员列表" aria-label="成员列表" aria-controls="left" aria-expanded="false"></button>
             <div id="identity"></div>
-            <div class="workspaceView"><i data-icon="layers"></i>工作区</div>
+            <div id="viewTitle"></div>
             <span class="spacer"></span>
-            <div class="tabs" role="group" aria-label="工作区视图">
-              <button data-tab="chat"><i data-icon="chat"></i>对话</button>
-              <button data-tab="tasks"><i data-icon="layers"></i>任务<span id="badge" hidden></span></button>
-              <button data-tab="models" title="团队与模型配置"><i data-icon="team"></i>团队</button>
-              <button data-tab="resources"><i data-icon="sliders"></i>资源</button>
-            </div>
+            <div id="viewActions"></div>
             <button id="details" aria-controls="right" title="工作区概览" aria-label="工作区概览" data-icon="panel"></button>
           </div>
-          <div>
+          <div id="banners">
+            <div id="linkLost" role="status" hidden><span class="spinner"></span><span>连接中断，正在重新连接。可以继续阅读和输入，恢复后自动同步。</span></div>
             <div id="upgradeProgress" role="status" hidden></div>
             <div id="request"></div>
           </div>
           <div id="content" tabindex="0" role="region" aria-label="会话内容"></div>
           <div class="dock">
-            <button id="latest" class="secondary" hidden>回到最新 ↓</button>
+            <button id="latest" hidden><i data-icon="down"></i><span>回到最新</span></button>
             <div id="liveWork" hidden aria-live="polite"></div>
             <div id="unsent" role="status" hidden></div>
             <div id="pending"></div>
             <div class="composer">
-              <label id="afterTask" hidden><input type="checkbox" id="upgradeAfter" /> 交付成功后升级</label>
-              <textarea enterkeyhint="enter" inputmode="text" rows="1" maxlength="24000" id="draft" aria-label="输入消息" placeholder="与 Chief 讨论，或描述你想完成的工作…"></textarea>
+              <div id="suggest" role="listbox" aria-label="补全" hidden></div>
+              <textarea enterkeyhint="enter" inputmode="text" rows="1" maxlength="24000" id="draft" aria-label="输入消息" aria-autocomplete="list" aria-controls="suggest" placeholder="与 Chief 讨论，或描述你想完成的工作…"></textarea>
               <div class="tools">
                 <input type="hidden" id="mode" value="auto" />
-                <button id="mention" title="指定成员" aria-label="指定成员">@</button>
-                <button id="readOnly" aria-pressed="false" title="只读分析"><i data-icon="eye"></i>只读</button>
-                <button id="clearMode" hidden>回到自动</button>
-                <button data-action="picker" data-icon="command" title="常用命令" aria-label="常用命令"></button>
+                <button id="mention" title="选择收件人" aria-label="选择收件人"></button>
+                <button id="readOnly" aria-pressed="false" title="只读分析：不修改文件"><i data-icon="eye"></i>只读</button>
+                <button data-action="palette" data-icon="command" title="常用命令" aria-label="常用命令"></button>
                 <button data-action="history" data-icon="clock" title="查看历史" aria-label="查看历史"></button>
+                <button id="clearMode" title="回到自动" hidden><span id="modeName"></span><i data-icon="close"></i></button>
                 <span class="spacer"></span>
+                <label id="afterTask" hidden><input type="checkbox" id="upgradeAfter" /> 交付后升级</label>
                 <span id="context"></span>
                 <button type="button" id="send" class="primary" aria-label="发送"><i data-icon="send"></i></button>
               </div>
@@ -104,35 +109,40 @@
           </div>
           <nav id="bottomNav" aria-label="工作区视图">
             <button data-tab="chat"><i data-icon="chat"></i>对话</button>
-            <button data-tab="tasks"><i data-icon="layers"></i>任务<span class="navBadge" hidden></span></button>
+            <button data-tab="tasks"><i data-icon="tasks"></i>任务<span class="navBadge" hidden></span></button>
             <button data-tab="models"><i data-icon="team"></i>团队</button>
-            <button data-tab="resources"><i data-icon="sliders"></i>资源</button>
+            <button data-tab="resources"><i data-icon="gauge"></i>资源</button>
           </nav>
         </main>
-        <aside id="right">
+        <aside id="right" aria-label="工作区概览">
           <div class="sectionTitle">
             <span id="overviewTitle">工作区概览</span><span class="spacer"></span>
-            <button id="closeRight" aria-label="隐藏概览" data-icon="close"></button>
+            <button id="closeRight" title="隐藏概览" aria-label="隐藏概览" data-icon="close"></button>
           </div>
           <div id="mobileOverview"><div id="mobileMember"></div></div>
           <div id="summary"></div>
           <div class="sectionTitle">快捷操作</div>
           <div class="shortcuts">
-            <button data-action="setup"><i data-icon="team"></i> 配置团队</button>
-            <button data-action="auto"><i data-icon="play"></i> 新建任务</button>
+            <button data-action="auto"><i data-icon="plus"></i> 新建任务</button>
             <button data-action="changes"><i data-icon="branch"></i> 查看改动</button>
+            <button data-action="setup"><i data-icon="team"></i> 配置团队</button>
             <button data-action="history"><i data-icon="clock"></i> 读取历史</button>
           </div>
         </aside>
       </div>
     </div>
-    <dialog id="modal">
+    <dialog id="modal" aria-labelledby="modalTitle">
       <div class="dialogHead">
+        <button id="back" title="返回" aria-label="返回" data-icon="back" hidden></button>
         <h2 id="modalTitle"></h2>
-        <button id="dismiss" aria-label="关闭" data-icon="close"></button>
+        <button id="dismiss" title="关闭" aria-label="关闭" data-icon="close"></button>
       </div>
       <div id="modalBody"></div>
     </dialog>
-    <div id="notice" role="status" hidden></div>
+    <dialog id="confirm" aria-labelledby="confirmTitle">
+      <h2 id="confirmTitle"></h2>
+      <div id="confirmBody"></div>
+    </dialog>
+    <div id="notice" role="status" popover="manual" hidden></div>
   </body>
 </html>

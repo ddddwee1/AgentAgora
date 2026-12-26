@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { bindEditor, enterAction, chatDestination, tidy } from '../public/composer.js';
+import { bindEditor, chatDestination, completing, enterAction, onlyReads, search, tidy } from '../public/composer.js';
 
 test('chat follows the selected member or explicit mention, preserving multiline text and commands', () => {
   const agents = ['chief','ui/alice','ui/pm','api/pm'].map(agentId=>({agentId,active:true,running:agentId==='chief'}));
@@ -55,4 +55,39 @@ test('native keyboard editing survives the document listener and touch never sub
   assert.equal(key('Escape'), false);
   assert.equal(sent, 1);
   assert.equal(closed, 1);
+});
+
+test('a leading @ or / asks for a completion, up to the caret and nowhere else', () => {
+  const at = (text, caret = text.length) => completing(text, caret);
+  assert.deepEqual(at('@'), { kind: 'member', query: '', from: 0 });
+  assert.deepEqual(at('  @core/p'), { kind: 'member', query: 'core/p', from: 2 });
+  assert.deepEqual(at('@core/pm 请看', 8), { kind: 'member', query: 'core/pm', from: 0 });
+  assert.deepEqual(at('/status\n下一行', 7), { kind: 'command', query: 'status', from: 0 });
+  assert.deepEqual(at('/model li'), { kind: 'command', query: 'model li', from: 0 });
+  for (const text of ['', '你好', '@core/pm ', '请 @core', 'a/b', '/status\n下一行']) assert.equal(at(text), undefined, text);
+  // Whoever is inside a word, or before the rest of a command, corrects it. Nothing takes the place of what is there.
+  for (const [text, caret] of [['@core/pm 请看', 5], ['@core/pm', 1], ['/model list', 6], ['/model list', 3]]) assert.equal(at(text, caret), undefined, text + ' at ' + caret);
+});
+
+test('a search needs every word, and puts the closest name first', () => {
+  const entries = [
+    { title: '列出所有模型', sub: '/model list' }, { title: '项目资料', sub: '/library list --project core' },
+    { title: 'core/pm', sub: '空闲 · GPT-6.2 Sol' }, { title: 'web/core-helper', sub: '执行中' }, { title: '读取历史', keys: 'history' },
+  ];
+  const found = (query) => search(entries, query).map((entry) => entry.title);
+  assert.deepEqual(found(''), entries.map((entry) => entry.title));
+  assert.deepEqual(found('core'), ['core/pm', 'web/core-helper', '项目资料']);
+  assert.deepEqual(found('LI'), ['项目资料', '列出所有模型'], 'a command that starts so comes before one that holds it');
+  assert.deepEqual(found('list project'), ['项目资料']);
+  assert.deepEqual(found('history'), ['读取历史']);
+  assert.deepEqual(found('没有'), []);
+});
+
+test('only commands that change nothing run without a question', () => {
+  const free = (line) => onlyReads(line.split(' '));
+  for (const line of ['status', 'help', 'changes --project web', 'model list', 'worktree list', 'library search 优惠券', 'task report task-1'])
+    assert.ok(free(line), line);
+  for (const line of ['', 'auto 修复', 'model set core/pm gpt', 'model', 'worktree clean', 'library publish x', 'task retry task-1', 'project pause web',
+    'upgrade', 'setup', 'status --wave wave-1', 'approve a1', 'answer q1 yes'])
+    assert.equal(free(line), false, line);
 });

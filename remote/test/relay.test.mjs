@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import WebSocket from 'ws';
 import { createRelay } from '../server.mjs';
 import { credentials, randomKey } from '../auth.mjs';
+import { stateReceiver } from '../public/sync.js';
 import { RemoteSession, remoteArgs } from '../../packages/cli/dist/tui/remote.js';
 import { WorkspaceStateStore } from '../../packages/core/dist/index.js';
 
@@ -382,6 +383,12 @@ test('authenticated viewers follow only shared sessions, including after a relay
           assert.equal(params.ref, 'team@123');
           return {content:'pinned'};
         }
+        if (method === 'delivery.changes') {
+          assert.equal(params.workspaceId, workspaceId);
+          if (params.projectId === 'gone') throw new Error('项目不存在');
+          const diff = 'diff --git a/a.ts b/a.ts\n@@ -1 +1 @@\n' + '+一行改动，写着 "引号"\n'.repeat(params.projectId === 'large' ? 60_000 : 400);
+          return {projectId:params.projectId, branch:'main', status:' M a.ts', diff, worktrees:[], tasks:[]};
+        }
         if (method === 'task.report') {
           assert.deepEqual(params, {workspaceId, taskId:'local-task'});
           return {report:{taskId:params.taskId,evidence:'report-' + workspaceId}};
@@ -418,6 +425,8 @@ test('authenticated viewers follow only shared sessions, including after a relay
   send('watch', first, { agent: 'web/pm' });
   const s = await waitFor(() => events.find((e) => e.type === 'state'));
   assert.deepEqual(s.body.lines, ['one']);
+  // The page takes a frame with certain fields for an update. A whole state must have none of them.
+  assert.deepEqual(stateReceiver()(s.body).lines, ['one']);
   send('action', second, { id: 'wrong', args: ['model', 'list'] });
   for (let n = 0; n < 2; n++) send('action', first, { id: 'a', args: ['model', 'list'] });
   await waitFor(() => events.find((e) => e.type === 'result'));
@@ -437,6 +446,19 @@ test('authenticated viewers follow only shared sessions, including after a relay
   send('history', first, {id:'report', reportTaskId:'local-task', workspaceId:'two'});
   const report = await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'report'));
   assert.equal(report.body.report.evidence, 'report-one');
+  // Hundreds of lines arrive whole, and what no frame can hold ends with a line and says so. No command runs for it.
+  assert.equal(s.body.diffs, true);
+  const changes = async (projectId) => {
+    send('history', first, {id:'changes ' + projectId, changes:projectId, workspaceId:'two'});
+    return (await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'changes ' + projectId))).body;
+  };
+  const small = await changes('web');
+  assert.match(small.changes, /^web · main\n M a\.ts\ndiff --git /);
+  assert.equal(small.changes.split('\n+').length, 401);
+  const large = await changes('large');
+  assert.ok(Buffer.byteLength(JSON.stringify(large)) < 950_000 && large.changes.length > 300_000);
+  assert.match(large.changes, /\n\+一行改动，写着 "引号"\n…（改动较多，[^\n]+）$/);
+  assert.deepEqual([(await changes('gone')).ok, (await changes('gone')).message], [false, '项目不存在']);
   send('history', first, {id:'gone', reportTaskId:'missing'});
   assert.equal((await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'gone'))).body.ok, false);
   assert.equal(actions.length, 1);

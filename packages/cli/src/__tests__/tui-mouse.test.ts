@@ -7,7 +7,7 @@ import { AgoraOrchestrator } from '@agora/core';
 import { OrgTreeApp, TuiStreamStore, displayWidth, wrapRows } from '../tui/index.js';
 import { mouseDecoder } from '../tui/mouse.js';
 import { planPreview, transcriptRows } from '../tui/markdown.js';
-import { remoteHistory } from '../tui/history.js';
+import { frameText, remoteHistory } from '../tui/history.js';
 import { approvalParts, commandReceipt } from '../tui/results.js';
 
 const mouse = (x: number, y: number, button = 0, up = false) =>
@@ -554,6 +554,22 @@ it('extracts an explicit late decision from a long reply without changing histor
   expect(planPreview('[FINAL] 建议先试用。\n\n## 需要你决定\n\n重要风险。'+'说明'.repeat(900))).toBeUndefined();
   expect(planPreview('[FINAL] '+content.replace('仍需你拍板','无需你拍板'))).toBeUndefined();
   expect(planPreview('[FINAL] 摘要\n\n## 技术细节\n\n证据\n\n## 风险\n\n要点')).toBeUndefined();
+});
+
+it('cuts what one frame cannot hold at the end of a line, and says so', () => {
+  const note = '…（后面省略）', size = (text: string) => Buffer.byteLength(JSON.stringify(text));
+  expect(frameText('a\nb', note)).toBe('a\nb');
+  const line = '+一行 "改动"\n', cut = frameText(line.repeat(60_000), note);
+  expect(size(cut)).toBeGreaterThan(850_000);
+  expect(size(cut)).toBeLessThan(901_000);
+  expect(cut.endsWith('\n' + line + note)).toBe(true);
+  // The start costs less than the rest, and one endless line has no better place to be cut.
+  for (const start of ['', 'x'.repeat(500_000)]) {
+    const endless = frameText(start + '很'.repeat(400_000), note);
+    expect(size(endless)).toBeGreaterThan(850_000);
+    expect(size(endless)).toBeLessThan(901_000);
+    expect(endless.endsWith('很\n' + note)).toBe(true);
+  }
 });
 
 describe('the redesigned screen', () => {

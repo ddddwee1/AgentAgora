@@ -10,6 +10,8 @@ const ASSETS = [
   ['/sync.js', 'sync.js', 'text/javascript'],
   ['/composer.js', 'composer.js', 'text/javascript'],
   ['/outbox.js', 'outbox.js', 'text/javascript'],
+  ['/show.js', 'show.js', 'text/javascript'],
+  ['/format.js', 'format.js', 'text/javascript'],
   ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'],
   ['/markdown.js', 'markdown.js', 'text/javascript'], ['/marked.js', import.meta.resolve('marked'), 'text/javascript'],
   ['/style.css', 'style.css', 'text/css'], ['/mark.svg', 'mark.svg', 'image/svg+xml'],

@@ -40,6 +40,20 @@ export function conversationPage(agentId: string, events: readonly PersistentWor
   return result;
 }
 
+/** As much of a text as one frame to the page can hold, whole lines where there are any, and then the note. */
+export function frameText(text: string, note: string, limit = 900_000): string {
+  const fits = (length: number) => Buffer.byteLength(JSON.stringify(text.slice(0, length))) <= limit;
+  if (fits(text.length)) return text;
+  let room = 0;
+  for (let beyond = text.length; beyond - room > 1;) {
+    const middle = Math.floor((room + beyond) / 2);
+    if (fits(middle)) room = middle;
+    else beyond = middle;
+  }
+  const end = text.lastIndexOf('\n', room);
+  return text.slice(0, end > 0 ? end : room) + '\n' + note;
+}
+
 /** Fit the history frame below the relay's 1 MiB limit. If the page fills up,
  * leave the next whole message for the following request. */
 export function remoteHistory(agent: string, events: readonly PersistentWorkspaceEvent[], afterSeq: number) {

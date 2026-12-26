@@ -1,8 +1,8 @@
-import { deliveryLabel } from './results.js';
+import { changesText, deliveryLabel } from './results.js';
 import { parseFlags, parseLine, splitText } from '../arguments.js';
 import { RemoteBatch, RemoteView } from './remote-state.js';
 import type { ModelCatalog, ProductionEngineKind } from '@agora/protocol';
-import { remoteHistory } from './history.js';
+import { frameText, remoteHistory } from './history.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { snapshot } from '../upgrade/prepare.js';
 import { baseline, type Baseline } from '../upgrade/publish.js';
@@ -37,6 +37,8 @@ type Action = {
   before?: number;
   taskPage?: boolean;
   reportTaskId?: string;
+  /** A project whose uncommitted changes the page shows. */
+  changes?: string;
   library?: {action?: string; scope?: string; query?: string; projectId?: string; path?: string; ref?: string};
   snapshotSeq?: number;
   approvalId?: string;
@@ -407,6 +409,7 @@ export class RemoteSession {
         version: this.version,
         typed: true, // reads a typed command itself, see Action.line
         acks: true, // see Action.ack
+        diffs: true, // see Action.changes. A field named `changes` would make this frame an update.
         offline: current.offline,
         canUpgrade: this.canUpgrade,
         deployment,
@@ -475,6 +478,13 @@ export class RemoteSession {
         if (!state.tasks?.some(t => t.taskId === taskId)) throw new Error('任务不存在，请刷新');
         const {report} = await this.client.request<{report: Parameters<typeof deliveryLabel>[0]}>('task.report', {workspaceId, taskId});
         if (this.viewers.get(viewer) === view) this.reply(viewer, 'result', {id, ok: true, report: {...report, deliveryLabel:deliveryLabel(report)}});
+        return;
+      }
+      if (type === 'history' && typeof body.changes === 'string') {
+        // Not by way of the conversation, which sends the page only the end of a long text, and that with every update.
+        const result = await this.client.request<Parameters<typeof changesText>[0]>('delivery.changes', { workspaceId, projectId: body.changes });
+        if (this.viewers.get(viewer) === view) this.reply(viewer, 'result', { id, ok: true,
+          changes: frameText(changesText(result), '…（改动较多，网页只显示前面的部分。完整内容请在项目目录运行 git diff HEAD）') });
         return;
       }
       if (type === 'history' && body.taskPage === true) {

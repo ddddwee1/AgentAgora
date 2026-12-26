@@ -105,3 +105,44 @@ test('an approval names who asks and keeps the rest word for word', async () => 
   // Only a member of the team counts as the one who asks.
   assert.deepEqual(approvalParts('make · build', ['w1']), { outside: false, member: '', text: 'make · build' });
 });
+
+test('finished messages of one turn stay together, although each is stored like the last', async () => {
+  const { chatLayout } = await import('../public/work.js');
+  const lines = ['› hi', '── turn.started (t1) ──', '[FINAL] first', '[FINAL] second', '[NOTE] sent', '[FINAL] third', '── turn.completed ──', '[FINAL] other turn', 'draft'];
+  assert.deepEqual(chatLayout(lines, [3, 5, 8]).map(({ kind, grouped }) => kind + (grouped ? '+' : '')),
+    ['mine', 'skip', 'member', 'member+', 'note', 'member+', 'skip', 'member', 'member+']);
+});
+
+test('the parts of a goal count each task once, and an exception does not take a delivery away', async () => {
+  const { goalParts } = await import('../public/work.js');
+  const task = (taskId, status, more) => ({ taskId, status, waveId: 'w', updatedAt: 1, ...more });
+  const goal = { waveId: 'w', rootId: 'root', total: 7, delivered: 2 };
+  const tasks = [task('root', 'waiting_dependency'), task('a', 'running'), task('b', 'failed'), task('c', 'awaiting_human'),
+    task('d', 'succeeded', { assessment: ['partial'] }), task('e', 'succeeded'), task('f', 'ready'), task('g', 'running', { waveId: 'other' }), task('h', 'failed', { replacedBy: 'a' })];
+  const parts = goalParts(goal, goalWork(tasks, goal));
+  assert.deepEqual(parts, { total: 7, delivered: 2, running: 1, waiting: 2, attention: 2 });
+  assert.equal(parts.delivered + parts.running + parts.waiting + parts.attention, parts.total);
+});
+
+test('a goal in the list knows how many of its tasks ended, whatever the filter shows', () => {
+  const task = (taskId, status, waveId) => ({ taskId, status, waveId, updatedAt: 1, title: taskId });
+  const tasks = [task('a', 'succeeded', 'w1'), task('b', 'cancelled', 'w1'), task('c', 'running', 'w2'), task('d', 'succeeded', 'w2'),
+    { ...task('e', 'succeeded', 'w2'), replacedBy: 'd' }];
+  const { list } = taskGroups(tasks, undefined, 'running', '');
+  assert.deepEqual(list.map(({ id, size, closed, total, delivered, rows }) => [id, size, closed, total, delivered, rows.length]),
+    [['w1', 2, 2, 2, 1, 0], ['w2', 3, 2, 2, 1, 1]]);
+});
+
+test('a message just sent shows until the transcript holds the same words once more', async () => {
+  const { ownWords, unseen } = await import('../public/work.js');
+  assert.equal(ownWords('› [human_override]  看看\n第二行 '), '看看\n第二行');
+  assert.equal(ownWords('› 继续'), '继续');
+  assert.equal(ownWords('[FINAL] › 继续'), undefined);
+  const before = ['› 继续', '好的', '› 别的'], sent = (seen) => ({ words: '继续', seen });
+  const first = sent(1), second = sent(1);
+  assert.deepEqual(unseen(before, [first, second]), [first, second]);
+  assert.deepEqual(unseen([...before, '› [human_override] 继续'], [first, second]), [second]);
+  assert.deepEqual(unseen([...before, '› 继续', '› 继续'], [first, second]), []);
+  // The transcript keeps only its newest lines. The earlier one has gone, and the new one alone is not proof of more.
+  assert.deepEqual(unseen(['› 继续'], [sent(0)]), []);
+});

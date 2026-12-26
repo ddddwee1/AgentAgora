@@ -47,6 +47,12 @@ const reasons:Record<string,string>={
   planning_interrupted:'派单被重启打断，可能还有任务没有派出',
 };
 
+/** The changes of a project as the terminal and the page read them: where, which files, and the diff. */
+export function changesText(result: { projectId: string; branch?: string | null; status?: string; diff?: string }): string {
+  return [result.projectId + ' · ' + (result.branch || '未绑定分支'), result.status || '工作区干净', result.diff]
+    .filter(Boolean).join('\n');
+}
+
 /** Display concise command receipts. Explicit --json keeps the original output. */
 export function commandReceipt(args: string[], output: string, focused?: string): string {
   const text = output.trimEnd();
@@ -162,10 +168,7 @@ export function commandReceipt(args: string[], output: string, focused?: string)
       : '，没有未合并的改动') + (result.workBranch ? '。副本最后在分支 ' + result.workBranch + ' 上工作，该分支保持不变' : '') +
       (result.deletedIgnored ? '。已删除 ' + result.deletedIgnored + ' 项被忽略的文件或目录' : '');
   }
-  if (args[0] === 'changes' && result.projectId) {
-    return [result.projectId + ' · ' + (result.branch || '未绑定分支'), result.status || '工作区干净', result.diff]
-      .filter(Boolean).join('\n');
-  }
+  if (args[0] === 'changes' && result.projectId) return changesText(result);
   if (args[0] === 'task' && args[1] === 'scratch' && result.repoWrite === false)
     return args[2] + ' · 本地仓库只读';
   if (args[0] === 'task' && args[1] === 'pause' && typeof result.paused === 'boolean') {

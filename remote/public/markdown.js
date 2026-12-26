@@ -1,7 +1,83 @@
+const MARKS = { M: '修改', A: '新增', D: '删除', R: '改名', C: '复制', T: '类型', U: '冲突', '?': '新文件' };
+
+// Git puts a name with a space or a quote in quotes.
+const plain = (name) => /^".*"$/.test(name) ? name.slice(1, -1).replace(/\\(["\\])/g, '$1') : name;
+// Both names of a file are the same, unless it was renamed. The letters before them depend on the settings of Git.
+const diffName = (line) => plain('"' + (/^diff --git "?(?:[a-z]\/)?(.*?)"? "?(?:[a-z]\/)?\1"?$/.exec(line) ?? /^diff --git (?:.* )?"?(?:[a-z]\/)?(.*?)"?$/.exec(line))[1] + '"');
+
+/** What the `changes` command reports: the branch, and each changed file with its part of the diff. Nothing for any other text. */
+export function changeSet(text) {
+  const [head, ...rest] = text.split('\n');
+  const start = rest.findIndex((line) => line.startsWith('diff --git '));
+  const listed = rest.slice(0, start < 0 ? undefined : start).filter(Boolean);
+  if (!/^\S+ · \S/.test(head) || !listed.length) return;
+  const files = new Map(), notes = [];
+  const file = (path, mark = 'M') => {
+    if (!files.has(path)) files.set(path, { path, mark, added: 0, removed: 0, lines: [] });
+    return files.get(path);
+  };
+  for (const line of listed) {
+    if (line === '工作区干净' && listed.length === 1) break;
+    const found = /^([ MADRCTU?!]{1,2}) +(.+)$/.exec(line);
+    if (found) file(plain(found[2].split(' -> ').at(-1)), found[1].trim()[0]);
+    else if (line.startsWith('…（')) notes.push(line);
+    else return;
+  }
+  let current, inside = false;
+  for (const line of start < 0 ? [] : rest.slice(start)) {
+    if (line.startsWith('diff --git ')) {
+      current = file(diffName(line));
+      inside = false;
+    } else if (line.startsWith('…（')) notes.push(line);
+    else if (current && (inside ||= line.startsWith('@@'))) {
+      current.lines.push(line);
+      if (line[0] === '+') current.added++;
+      else if (line[0] === '-') current.removed++;
+    } else if (current && line.startsWith('Binary files ')) current.binary = true;
+  }
+  return { head, files: [...files.values()], notes };
+}
+
+// More lines than this say nothing on a page, and each of them costs a phone some work.
+const MOST_LINES = 1500;
+function diffLines(lines, el) {
+  const parts = [];
+  for (const line of lines.slice(0, MOST_LINES)) {
+    const kind = line.startsWith('@@') ? 'hunk' : line[0] === '+' ? 'added' : line[0] === '-' ? 'removed' : 'same';
+    if (parts.at(-1)?.kind !== kind) parts.push({ kind, text: [] });
+    parts.at(-1).text.push(line);
+  }
+  if (lines.length > MOST_LINES) parts.push({ kind: 'hunk', text: ['另有 ' + (lines.length - MOST_LINES) + ' 行，完整内容请在本机查看'] });
+  return parts.map(({ kind, text }) => el('span', kind, text.join('\n')));
+}
+
+/** The changed files of a project, one line each. Opening one shows its diff, which is built only then. Nothing for any other text. */
+export function changesView(text, el) {
+  const found = changeSet(text);
+  if (!found) return;
+  const { head, files, notes } = found;
+  return el('div', 'changes',
+    el('div', 'changesHead', el('b', '', head), el('span', '', files.length ? files.length + ' 个文件' : '工作区干净')),
+    ...files.map((file) => {
+      const facts = [el('span', 'mark mark' + (file.mark === '?' ? 'N' : file.mark), MARKS[file.mark] ?? file.mark), el('span', 'path', file.path),
+        file.binary ? el('span', 'same', '二进制') : false,
+        file.added ? el('span', 'added', '+' + file.added) : false, file.removed ? el('span', 'removed', '−' + file.removed) : false];
+      if (!file.lines.length) return el('div', 'changedFile', ...facts);
+      return Object.assign(el('details', 'changedFile', el('summary', '', ...facts), el('pre', 'diff')), {
+        ontoggle: ({ currentTarget: node }) => {
+          const body = node.lastChild;
+          if (node.open && !body.childNodes.length) body.append(...diffLines(file.lines, el));
+        },
+      });
+    }),
+    ...notes.map((note) => el('small', 'muted', note)));
+}
+
 // Keep ordinary notices visible. Older unsuccessful receipts used the NOTE marker.
 export function completionNote(line, el) {
   const text = line.slice(7);
-  const body = el('div', 'literal', text);
+  // The output of a command can be long. It scrolls in a box of its own.
+  const body = el('div', text.length > 1500 || text.split('\n').length > 16 ? 'literal long' : 'literal', text);
   const first = text.split('\n', 1)[0];
   if (!line.startsWith('[DONE] ') && !/^(失败|部分完成|等待处理|已取消|已暂停|待继续执行) · wave-[\w-]+$/.test(first)) return body;
   const label = first.replace(/ · wave-[\w-]+$/, '');
@@ -14,16 +90,17 @@ export function completionNote(line, el) {
 // Use Marked's tokens, never HTML. Only create the elements needed for messages.
 export function createMarkdown(lexer, el) {
   function codeBlock(token) {
+    // The handler moves to another button when the view is updated, so it asks the event which one was clicked.
     const copy = Object.assign(el('button', '', '复制'), {
       type: 'button',
-      onclick: async () => {
+      onclick: async ({ currentTarget: button }) => {
         try {
           await navigator.clipboard.writeText(token.text);
-          copy.textContent = '已复制';
+          button.textContent = '已复制';
         } catch {
-          copy.textContent = '请手动复制';
+          button.textContent = '请手动复制';
         }
-        setTimeout(() => (copy.textContent = '复制'), 1800);
+        setTimeout(() => (button.textContent = '复制'), 1800);
       },
     });
     return el(

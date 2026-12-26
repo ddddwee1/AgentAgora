@@ -54,12 +54,25 @@ export function goalWork(tasks, goal) {
   return { requests, running, waiting, rows, issues };
 }
 
+/** How the tasks of a goal divide, each counted once. A delivery with an exception is delivered; the exception is told beside it. */
+export function goalParts(goal, { running, requests, issues, waiting }) {
+  return { total: goal.total, delivered: goal.delivered, running: running.length, waiting: waiting.length,
+    attention: requests.length + issues.filter(t => t.status !== 'succeeded').length };
+}
+
 export function taskGroups(tasks, goal, filter, scope) {
   const groups = new Map(), counts = { all: 0, attention: 0, running: 0, waiting: 0, closed: 0 };
   for (const t of tasks) {
-    if (!groups.has(t.waveId)) groups.set(t.waveId, {id:t.waveId, updated:0, rows:[]});
+    if (!groups.has(t.waveId)) groups.set(t.waveId, {id:t.waveId, updated:0, size:0, closed:0, total:0, delivered:0, rows:[]});
     const group = groups.get(t.waveId);
     group.updated = Math.max(group.updated, t.updatedAt);
+    group.size++;
+    if (sectionOf(t) === 'closed') group.closed++;
+    // Like the overview of the goal: what a later task replaced does not count.
+    if (!t.replacedBy) {
+      group.total++;
+      if (t.status === 'succeeded') group.delivered++;
+    }
     if (t.taskId === goal?.rootId || (!t.parentTaskId && !group.title)) group.title = t.goalTitle || t.title;
     if (scope && t.waveId !== scope) continue;
     const section = sectionOf(t);
@@ -88,17 +101,45 @@ export function modelLoad(models, nodes, usage) {
   return [...rows.values()].sort((a,b) => b.holds.length-a.holds.length || b.active-a.active || b.turns-a.turns);
 }
 
-// What each transcript line shows. A member's message that follows another of its messages in the same turn joins it:
-// one avatar and one name for the run. The final reply of a turn ends the run, as do the user's words and turn events.
-export function chatLayout(lines) {
+// What each transcript line shows. Messages of one turn form a run with one avatar and one name. `continues` holds the
+// indices of those that belong to the turn of the line before them: a member finishes many messages in one turn, and each
+// is stored like the last. The user's words, a receipt and the end of a turn close the run. That a turn began or ended
+// well shows in the messages themselves, so only a failed or cancelled one gets a line.
+export function chatLayout(lines, continues = []) {
+  const same = new Set(continues);
   let open = false;
   return lines.map((line, i) => {
-    if (line.startsWith('── turn.completed') && lines[i + 1]?.startsWith('[DONE] ')) return { kind: 'skip', grouped: false };
+    if (/^── turn\.(?:started|completed)\b/.test(line)) {
+      open = false;
+      return { kind: 'skip', grouped: false };
+    }
     const kind = line.startsWith('── turn.') ? 'event' : line.startsWith('› ') ? 'mine'
       : line.startsWith('[DONE] ') || line.startsWith('[NOTE] ') ? 'note' : 'member';
-    const grouped = kind === 'member' && open;
+    const grouped = kind === 'member' && (open || same.has(i));
     open = kind === 'member' && !line.startsWith('[FINAL');
     return { kind, grouped };
+  });
+}
+
+/** The user's own words in a transcript line. Nothing for any other line. */
+export const ownWords = (line) => /^› (?:\[human_override\] )?([\s\S]*)$/.exec(line)?.[1].trim();
+
+/**
+ * Which of the messages just sent the transcript does not hold yet. `seen` says how often the same words were in it when
+ * the message left. Of two equal messages under way, the first that arrives is the first that was sent.
+ */
+export function unseen(lines, sent) {
+  const count = new Map();
+  for (const line of lines) {
+    const words = ownWords(line);
+    if (words) count.set(words, (count.get(words) ?? 0) + 1);
+  }
+  const taken = new Map();
+  return sent.filter(({ words, seen }) => {
+    const used = taken.get(words) ?? 0;
+    if ((count.get(words) ?? 0) - seen - used <= 0) return true;
+    taken.set(words, used + 1);
+    return false;
   });
 }
 
