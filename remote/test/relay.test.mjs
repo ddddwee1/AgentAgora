@@ -379,7 +379,9 @@ test('authenticated viewers follow only shared sessions, including after a relay
           assert.equal(params.workspaceId, 'one');
           assert.equal(params.scope, 'shared');
           assert.equal(params.repository, undefined);
-          if (params.action === 'search') return {hits:[{path:'knowledge/a.md',ref:'team@123'}]};
+          if (params.action === 'sources') return {sources:[{sourceId:'team'}]};
+          assert.equal(params.sourceId, 'team');
+          if (params.action === 'search') return {hits:[{path:'knowledge/a.md',ref:'team@123',sourceId:'team'}]};
           assert.equal(params.ref, 'team@123');
           return {content:'pinned'};
         }
@@ -434,7 +436,9 @@ test('authenticated viewers follow only shared sessions, including after a relay
   send('action', first, { id: 'catalog', catalog: 'codex-app-server', refresh: true, workspaceId: 'other' });
   const list = await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'catalog'));
   assert.equal(list.body.catalog.models[0].id, 'demo-model');
-  send('history', first, {id:'search', library:{action:'search',scope:'shared',query:'休假',workspaceId:'two',repository:'other'}});
+  send('history', first, {id:'books',library:{action:'sources',scope:'shared'}});
+  const [book] = (await waitFor(() => events.find(e => e.body?.id === 'books'))).body.library.sources;
+  send('history', first, {id:'search', library:{action:'search',scope:'shared',sourceId:book.sourceId,query:'休假',workspaceId:'two',repository:'other'}});
   const hit = (await waitFor(() => events.find(e => e.body?.id === 'search'))).body.library.hits[0];
   send('history', first, {id:'read', library:{action:'read',scope:'shared',...hit}});
   assert.equal((await waitFor(() => events.find(e => e.body?.id === 'read'))).body.library.content,'pinned');

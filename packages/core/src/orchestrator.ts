@@ -1,3 +1,4 @@
+import { verifyRegistration, type Verification } from './knowledge/verification.js';
 import { command } from './store/command.js';
 import { required, invalid, conflict, deny, fields } from './support.js';
 import { randomUUID } from 'node:crypto';
@@ -985,8 +986,14 @@ export class AgoraOrchestrator {
     }
     const run = async () => {
       this.checkLogs.delete(task.taskId);
+      const proof=this.store.getSetting<Verification>('kb.check:'+task.taskId);
+      if (proof) verifyRegistration(this.store,task,proof);
       const result=await runCheck(this.store,cwd,task.waveId,name,exec.abortController.signal,fresh,copy,
-        (output,truncated)=>this.checkLogs.set(task.taskId,{waveId:task.waveId,revision:task.revision,name,output,truncated}));
+        proof ? undefined : (output,truncated)=>this.checkLogs.set(task.taskId,{waveId:task.waveId,revision:task.revision,name,output,truncated}), proof);
+      if (proof && !exec.abortController.signal.aborted) {
+        verifyRegistration(this.store,task,proof);
+        this.store.setSetting('kb.observation:'+task.taskId,{attemptId:exec.attemptId,ok:result.ok,version:result.version,receipt:result.receipt});
+      }
       (exec.checks ??=new Map()).set(name,{ok:result.ok,version:result.version});
       this.store.setSetting('checkResult:'+task.taskId,{name,ok:result.ok,reused:!!result.reused});
       this.store.appendEvent('task.checked',{taskId:task.taskId,attemptId:exec.attemptId,
@@ -1231,6 +1238,8 @@ export class AgoraOrchestrator {
     const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
     const promise = this.runWaveInternal(waveId, { ...options, signal }).then(async summary => {
       if (summary.status === 'succeeded' || summary.status === 'partial_success') await this.parallel.cleanup(waveId);
+      if (['succeeded','partial_success','failed','cancelled'].includes(summary.status))
+        this.store.setSetting('kb.input:'+waveId,undefined);
       cleanScratch(this.store, waveId);
       this.retireTemporary(waveId);
       return summary;
@@ -1449,6 +1458,7 @@ export class AgoraOrchestrator {
     const { replayed, result } = command(this.store, actorKey, commandId, 'wave.cancel', { waveId }, () => {
       required(this.store.getWave(waveId), 'Wave', waveId);
       this.store.updateWave(waveId, { cancelledByUser: true });
+      this.store.setSetting('kb.input:'+waveId,undefined);
       const tasks = this.store.listTasks({ waveId });
       const waveTaskIds = new Set(tasks.map(t => t.taskId));
       for (const task of tasks) {

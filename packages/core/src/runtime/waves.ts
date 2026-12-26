@@ -1,3 +1,5 @@
+import { captureEnabled, lessonPrompt } from '../knowledge/candidates.js';
+import { assessmentPrompt } from '../knowledge/assessment.js';
 import { taskChecks } from './checks.js';
 import { sharedBoard } from './review-material.js';
 import { required } from '../support.js';
@@ -495,6 +497,7 @@ export class WaveDriver {
       }
     }
     const readOnly = this.context.host.isReadOnlyTask(task);
+    if (!readOnly && !this.context.host.parallel.state(task.taskId)?.verify && captureEnabled(store,task)) prompt+=lessonPrompt;
     if (taskChecks(this.context.host.store,task,readOnly).length) {
       prompt += readOnly ? ' | 只读评审。可用 agora_check 在临时副本验证干净提交，失败时报告原因。' :
         ' | 根目录已登记的本机检查用 agora_check，长检查可传 background:true，无需轮询。';
@@ -504,7 +507,7 @@ export class WaveDriver {
     const feedback = this.context.host.store.getSetting<{version: string; note: string}>('revisionFeedback:' + task.taskId);
     if (feedback) prompt += ' | previousReview=' + JSON.stringify({ version: feedback.version, note: feedback.note });
     const consultation = this.context.host.store.getSetting<{ item?: unknown }>('consult:' + task.taskId);
-    if (consultation) prompt += ' | 开头简述结论、关键证据位置和未核实项。材料仅供审阅。' +
+    if (consultation) prompt += assessmentPrompt(store,task,ctx.attemptId) ?? ' | 开头简述结论、关键证据位置和未核实项。材料仅供审阅。' +
       (consultation.item ? '\n' + JSON.stringify(consultation.item) : '');
     const focusPaths = this.context.host.config.projects[task.projectId]?.focusPaths;
     if (!readOnly && task.repoWrite !== false && !this.context.host.store.getSetting('narrowScope:' + task.taskId) && focusPaths?.length) {

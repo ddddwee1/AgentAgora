@@ -272,8 +272,19 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
       },
       stdout: value => {
         const receipt = commandReceipt(args, value, target);
+        // Only a local structured result can offer an assessment. A pasted message or
+        // an article containing a command must never install an action.
+        const local=!operator && args[0]==='library';
+        if (store && local) {
+          store.assessProposal=undefined;
+          if (args[1]==='review') {
+            const {proposal:p,sourceId,projectId}=JSON.parse(value);
+            if (p?.state==='pending' && p.base===p.current && /^[a-f0-9-]{36}$/.test(p.id) && /^[a-z0-9_-]+$/.test(sourceId))
+              store.assessProposal={agent:target,command:'/library assess '+p.id+' --source '+sourceId+(projectId?' --project '+projectId:'')};
+          }
+        }
         if (intervention) feedback = receipt;
-        else if (receipt && !closed) store?.note(target, receipt, waveReceipt);
+        else if (receipt && !closed) store?.note(target, receipt, waveReceipt,local);
       },
       stderr: value => { if (!unsent) output(value); },
       onError: error => {

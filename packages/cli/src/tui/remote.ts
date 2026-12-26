@@ -39,7 +39,7 @@ type Action = {
   reportTaskId?: string;
   /** A project whose uncommitted changes the page shows. */
   changes?: string;
-  library?: {action?: string; scope?: string; query?: string; projectId?: string; path?: string; ref?: string};
+  library?: {action?: string; scope?: string; sourceId?: string; prefix?: string; query?: string; projectId?: string; path?: string; ref?: string};
   snapshotSeq?: number;
   approvalId?: string;
   decision?: string;
@@ -101,6 +101,8 @@ const flags = new Set([
   '--worktree',
   '--delete-ignored',
   '--scope',
+  '--source',
+  '--prefix',
   '--query',
   '--ref',
 ]);
@@ -114,7 +116,9 @@ export function remoteArgs(input: unknown): string[] {
       input.some((a) => typeof a !== 'string' || a.length > 26000 || a.includes('\0')))
     throw new Error(refused);
   const { head } = splitText(input);
-  parseFlags(head); // names a mistyped command or option
+  const {positionals} = parseFlags(head); // names a mistyped command or option
+  if (positionals[0] === 'library' && !['sources','list','search','read'].includes(positionals[1] ?? 'list'))
+    throw new Error('请在本机同步知识库');
   if (!verbs.has(input[0]) || head.some((a) => a.startsWith('--') && !flags.has(a.split('=', 1)[0]!))) throw new Error(refused);
   if (input[0] === 'reorg' && (!['status', 'cancel', 'commit'].includes(input[1]) || input.length > 3))
     throw new Error('请由 Chief 预览或分配重组计划');
@@ -466,10 +470,10 @@ export class RemoteSession {
       // Reading something is no reason to start a service that was stopped.
       if (type === 'action' && body.catalog === undefined) await this.wake();
       if (type === 'history' && body.library) {
-        const {action, scope, projectId, path, ref, query} = body.library;
-        if (action !== 'search' && !(action === 'read' && typeof ref === 'string' && ref))
+        const {action, scope, sourceId, prefix, projectId, path, ref, query} = body.library;
+        if (action !== 'sources' && action !== 'search' && !(action === 'read' && typeof ref === 'string' && ref))
           throw new Error('请先搜索，再从结果打开原文');
-        const library = await this.client.request('workspace.library', {workspaceId, action, scope, projectId, path, ref, query});
+        const library = await this.client.request('workspace.library', {workspaceId, action, scope, sourceId, prefix, projectId, path, ref, query});
         if (this.viewers.get(viewer) === view) this.reply(viewer, 'result', {id, ok: true, library});
         return;
       }

@@ -2131,6 +2131,10 @@ onModalClosed(() => { libraryRequest = undefined; });
 function searchLibrary() {
   const projectId = currentProject();
   const scope = segmented('范围', [['共享库', 'shared'], ['项目草稿 · ' + projectId, 'project'], ['本机资料', 'local']], 'shared');
+  const sourceList = select([['全部可用库', '']], '');
+  const picker = field('知识库', sourceList);
+  picker.hidden = true;
+  const sharedProject = state.orgNodes.some(n => n.projectId === projectId) ? projectId : undefined;
   const query = Object.assign(el('input'), {type: 'search', placeholder: '输入关键词，用空格分隔', maxLength: 256});
   const results = div('libraryResults');
   results.setAttribute('aria-live', 'polite');
@@ -2143,34 +2147,58 @@ function searchLibrary() {
       if (!b.library) results.replaceChildren(p(b.message || '查询超时，请重试', 'danger'));
       else show(b.library);
     };
-    libraryRequest = {id, done};
+    libraryRequest = {id, done, action: params.action};
     results.replaceChildren(div('waitRow', spinner(), '正在读取'));
     if (!send('history', {id, library: params})) done({message: '连接中断，请稍后重试'});
     else setTimeout(() => { if (libraryRequest?.id === id) done({}); }, 12000);
   };
+  const fillSources = sources => {
+    const options = sources.map(s => new Option([s.name, s.sourceId, s.available ? 'v' + s.revision : '不可用'].filter(Boolean).join(' · '), s.sourceId));
+    sourceList.replaceChildren(new Option('全部可用库', ''), ...options);
+    picker.hidden = !options.length;
+  };
   const search = () => {
     if (!query.value.trim()) return query.focus();
     query.blur();
-    const source = {scope: scope.value, projectId: scope.value === 'project' ? projectId : undefined};
-    const caption = data => p([data.label, data.sourceId, data.version?.slice(0,12)].filter(Boolean).join(' · '), 'muted');
+    const source = {scope: scope.value, projectId: scope.value === 'shared' ? sharedProject : scope.value === 'project' ? projectId : undefined,
+      sourceId: scope.value === 'shared' && sourceList.value || undefined};
+    const caption = data => p([data.label, data.sourceId, data.revision && 'v' + data.revision, data.version?.slice(0,12)].filter(Boolean).join(' · '), 'muted');
     const show = data => {
-      const open = hit => request({...source, action: 'read', path: hit.path, ref: hit.ref}, file => {
+      if (picker.hidden && data.sources) fillSources(data.sources);
+      const open = hit => request({...source, action: 'read', sourceId: hit.sourceId, path: hit.path, ref: hit.ref}, file => {
         results.replaceChildren(button('返回搜索结果', () => show(data), 'link', 'back'), caption(file),
           el('h3', '', file.path), div('libraryHit', el('b', '', '第 ' + hit.line + ' 行'), p(hit.excerpt)),
           markdown(file.content));
         $('modalBody').scrollTop = 0;
       });
+      const missing = data.sources?.filter(s => !s.available).map(s => s.name || s.sourceId);
       results.replaceChildren(caption(data),
+        ...(missing?.length ? [p('未能查询 ' + missing.join('、'), 'danger')] : []),
         p(!data.available ? '尚未配置资料目录' : '已查 ' + data.scanned + ' 篇，找到 ' + data.hits.length + ' 条' +
           (data.skipped ? '，跳过 ' + data.skipped + ' 项' : '') + (data.truncated ? '。仅展示部分结果，请缩小范围。' : '')),
-        ...data.hits.map(hit => pressable('listBtn', () => open(hit), icon('file'), stack(hit.path + ' · 第 ' + hit.line + ' 行', hit.excerpt), icon('next'))));
+        ...data.hits.map(hit => pressable('listBtn', () => open(hit), icon('file'),
+          stack([hit.sourceId, hit.revision && 'v' + hit.revision, hit.path, '第 ' + hit.line + ' 行'].filter(Boolean).join(' · '), hit.excerpt), icon('next'))));
     };
     request({...source, action: 'search', query: query.value.trim()}, show);
   };
-  scope.onchange = query.oninput = () => { libraryRequest = undefined; hint(); };
+  sourceList.onchange = query.oninput = () => {
+    if (libraryRequest?.action !== 'sources') libraryRequest = undefined;
+    hint();
+  };
+  scope.onchange = () => {
+    libraryRequest = undefined;
+    sourceList.value = '';
+    picker.hidden = true;
+    hint();
+    if (scope.value === 'shared') request({action: 'sources', scope: 'shared', projectId: sharedProject}, data => {
+      fillSources(data.sources);
+      if (data.sources.length) hint();
+      else results.replaceChildren(p('当前范围尚未登记共享库。', 'muted'));
+    });
+  };
   query.onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); search(); } };
-  hint();
-  openPage({ title: '搜索知识库', cls: 'sheet', body: [scope, div('libraryQuery', query, button('搜索', search, 'primary', 'search')), results] });
+  openPage({ title: '搜索知识库', cls: 'sheet', body: [scope, picker, div('libraryQuery', query, button('搜索', search, 'primary', 'search')), results] });
+  scope.onchange();
   query.focus();
 }
 

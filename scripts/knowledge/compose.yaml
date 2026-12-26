@@ -1,0 +1,27 @@
+services:
+  knowledge:
+    build:
+      context: .
+      network: none
+    image: agent-agora-knowledge:${KNOWLEDGE_RELEASE:?Missing release ID}
+    init: true
+    restart: unless-stopped
+    read_only: true
+    ports:
+      - "127.0.0.1:8789:8789"
+    volumes:
+      - /var/lib/agora-knowledge:/state
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=16m"]
+    mem_limit: 384m
+    pids_limit: 64
+    logging:
+      options: {max-size: 5m, max-file: "3"}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8789/health').then(r=>process.exit(r.status===204?0:1))"]
+      interval: 20s
+      start_period: 5s
+      start_interval: 2s
+      timeout: 4s
+      retries: 3

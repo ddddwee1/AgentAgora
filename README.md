@@ -238,40 +238,61 @@ Codex 返回 `cyber_policy` 后，若直接受派的成员已确认停止且没�
 
 ## 知识、工具和技能
 
-可以直接告诉 Chief「在已发布的共享库里查休假规定，告诉我出处和版本」。自己查询时，在网页的常用命令里点「搜索知识库」，再选范围、输入关键词、点开原文。终端用 `/library search 休假`。这两种查询都不启动模型。共享库搜索在扫描限额内优先返回标题或同一行包含所有关键词的卡片，同等匹配时优先返回关键词密度高的正文。最多显示 20 条结果，原文引用仍指向搜索时的发布版本。
+可以告诉 Chief「查复审流程，给我出处和版本」。自己查询时，在网页的「搜索知识库」里选范围和库，或在终端输入 `/library search 复审`。这两种查询都不启动模型。**共享库只查本机已同步的版本，断网也能用。**
 
 | 范围 | 谁能看到 | 资料位置 |
 |---|---|---|
-| `shared` 已发布 | 使用同一发布库的工作区和机器 | 本机已同步的 `published` 分支 |
+| `shared` 已发布 | 本机登记的工作区和项目 | `$AGORA_HOME/libraries/<id>.sqlite`，每库独立同步 |
 | `project` 项目草稿 | 同一项目根目录的成员，独立工作副本查自己的目录 | `.agora/knowledge/` |
-| `local` 本机资料 | 此 Agora 服务上的所有工作区，未发布 | `$AGORA_HOME/commons/knowledge/`，也可用 `AGORA_COMMONS_DIR` 设置其上级目录 |
+| `local` 本机资料 | 此 Agora 服务上的所有工作区，未发布 | `$AGORA_HOME/commons/knowledge/`，可用 `AGORA_COMMONS_DIR` 设置其上级目录 |
 
-`search` 默认查已发布知识，空格分隔的词需在同一篇正文中出现。指定 `--project` 可直接搜该项目。`list` 按文件名筛选，`read` 按相对路径打开，两者默认查看项目。项目和本机目录还可放 `tools/`、`skills/<名称>/SKILL.md`，仅供列举和读取。成员使用自己的权限执行脚本。
+`search` 默认跨共享库搜索，空格分隔的词须在同一篇正文中出现。`--source` 选定共享库，`--prefix` 限定其下的目录。`--project` 单独用时查项目草稿，搭配 `--scope shared` 则按该项目选取共享库。`list` 按文件名筛选，`read` 按相对路径打开，两者默认查项目。项目和本机目录还可放 `tools/`、`skills/<名称>/SKILL.md`，仅供列举和读取。
 
 ```sh
-agora library search 休假 提前
+agora library sources
+agora library search 复审
+agora library search 实验 --source general --prefix knowledge/research
+agora library list --scope shared --project main
+agora library read knowledge/collaboration/review.md --ref "$REF"
 agora library search 休假 --project main
 agora library search 休假 --scope local
-agora library list --project main --query lint
 agora library read skills/lint/SKILL.md --project main
-agora library read knowledge/leave.md --scope shared --ref "$REF"
 ```
 
-最后一行的 `REF` 取自搜索结果的 `ref`。有引用时，版本变化会要求重新搜索。结果标明命中行、摘录、已查范围与跳过项。没有发布库时仍可显式查项目和本机资料。
+`REF` 取自命中项的 `ref`。跨库同名文件用各自的引用打开。同步改变版本后请重新搜索。若结果标记 `partial` 或 `truncated`，请核对已查库和范围，不能据此推断其他资料中没有答案。
 
 ### 在多台机器上查同一份定稿
 
-使用**独立的知识仓库**。根目录放一个只有库名的 `library.id`（例如 `team-notes`，各机器沿用同一名称），正文放在 `knowledge/`。由维护者核对后用普通 Git 将定稿提交到 `published` 分支。只放已审文件，避免把草稿或业务仓库的历史合并进去。
-
-每台机器首次配置时执行前两行，将 `KB_URL` 设为知识仓库地址。后续可用最后一行手动同步。
+独立的 `agora-knowledge` 服务用 SQLite 管理多库和版本。用户以个人凭证进入知识服务网页，提交新增、修改或删除提案。普通提案交给其他审核员批准。库管理员还可自审或明确选择直接准入。只读同步令牌不能投稿或审核。首次使用请按[知识服务部署和迁移指南](docs/KNOWLEDGE.md)配置 `libraries.yaml` 和各库的只读令牌。原有 Git 发布库需要一次性导入，升级后不会自动读取或修改旧仓。
 
 ```sh
-KB_DIR="${AGORA_HOME:-$HOME/.agora}/published"
-git clone --no-checkout --single-branch --branch published "$KB_URL" "$KB_DIR"
-git -C "$KB_DIR" fetch --prune origin
+agora library sync --source general
+agora library sources
 ```
 
-普通查询离线读取本机快照，不会自动刷新。可以让执行写任务的 Chief 在获授权发布后调用 `agora_library(action="sync")`，再搜索核验。同步只从本机已配置的 `origin/published` 快进同名资料库，不改工作目录、不推送。未同步的机器仍能读上次的内容。需交叉核对时，比较两台机器结果中的库名、版本、相对路径和 `contentSha256`。团队的访问与发布权限由知识仓库管理。Remote 只中继查询结果，不托管仓库。
+本机操作人和执行可写任务的 Chief 可显式同步。Chief 使用 `agora_library(action="sync", sourceId="general")`。网页只中继查询，无法发布或直接同步。跨机器复核时比较 `sourceId`、`version`、`docId`、`path` 和 `contentSha256`。
+
+### 在 Agora 内提交审核
+
+本机交互终端用 `/library`，命令行用 `agora library`。例如，先把项目草稿保存到 `.agora/knowledge/research/note.md`，提审时的路径从 `knowledge/` 写起。个人凭证放在 `~/.config/agora-knowledge/<库名>.json`。提案和审批操作需要联网。
+
+```text
+/library list --scope project
+/library assess knowledge/research/note.md --source general
+/library review knowledge/research/note.md --source general
+/library submit knowledge/research/note.md --source general --ref <材料摘要> --message "补充复现实验的条件"
+/library review --source general
+/library assess <提案ID> --source general --double
+/library review <提案ID> --source general
+/library approve <提案ID> --source general --ref <提案指纹> --message "已核对实验记录"
+/library admit knowledge/research/note.md --source general --ref <材料摘要> --message "管理员核准首次发布"
+```
+
+`review` 只读。选择提案后可点「发起技术评审」，或用 `assess` 组织只读审阅，`--double` 要求两位。收到 `waveId` 后用 `/status --wave <waveId>` 追踪，回到相同工作区用 `review` 查看逐篇意见、反例、实测与缺口。开发任务可按项目[开启候选收集与环境验证](docs/KNOWLEDGE.md#技术评审与开发沉淀)。
+
+最后一条是管理员直接发布的另一种用法，同一份内容只选一条路径。`submit` 始终进入待审队列，管理员也可对自己的提案执行 `approve`。批准或直接准入后，本机自动尝试同步。驳回用 `reject`，撤回自己的提案用 `withdraw`。
+
+也可以告诉有投稿凭证的 Chief「将项目的 `.agora/knowledge/research/note.md` 提交到 general 待审，返回提案 ID」。Chief 使用独立投稿身份，不能代表你做出审批决定。具体配置见[权限与操作说明](docs/KNOWLEDGE.md#在-agora-内操作)。
 
 ### 从看板选一条正文
 

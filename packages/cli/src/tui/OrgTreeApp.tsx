@@ -59,7 +59,13 @@ const helpSections: ReadonlyArray<readonly [string, ReadonlyArray<readonly [stri
   ['常用命令', [
     ['/auto --read-only', '只读分析，不创建工作副本'],
     ['/auto --no-repo-write', '远端实验或临时构建，本地仓库只读'],
-    ['/library search', '查已发布知识，--scope project 查草稿'],
+    ['/library review', '[提案ID] --source 库名，查看提案或原文'],
+    ['/library assess', '提案ID或草稿路径 --source 库名 [--double] [--case 用例] [--fresh]，发起技术评审'],
+    ['/library submit', 'knowledge/文档.md --source 库名 --message 说明'],
+    ['/library approve', '提案ID --source 库名 --message 理由'],
+    ['/library admit', '管理员直接准入，用法同 submit'],
+    ['/library sources', '查看本机可用的共享库和版本'],
+    ['/library search', '--source 选库，--scope project 查草稿'],
     ['/library list', '查看知识、工具和技能文件'],
   ]],
   ['退出', [['q', '退出界面并断开分享，后台任务继续运行']]],
@@ -575,14 +581,16 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ['待核对', scheduler.needsReconciliation, 'red'], ['配额', scheduler.quotaWaiting ?? 0, 'yellow'],
   ];
   // The composer shows what can be started from it, as far as the row allows.
+  const assess=store.assessProposal?.agent===focus && panel==='chat' ? store.assessProposal.command : undefined;
   const starters: Array<[string, () => void, Partial<ButtonProps>]> = [
+    ...(assess ? [['发起技术评审', () => submit(assess,focus), { tone:'cyan' }] as [string, () => void, Partial<ButtonProps>]] : []),
     ...(preview ? [['应用配置', () => begin('command', '/setup --apply'), { tone: 'yellow' }] as [string, () => void, Partial<ButtonProps>]] : []),
     ['i 对话', () => begin('auto'), {}], ['m 消息', () => begin('message'), {}], ['t 配置', () => begin('setup'), {}],
     ['/ 命令', () => begin('command', '/'), {}],
   ];
   const inner = cols - 4;
   // Applying a previewed team has no key of its own: its button stays at any width.
-  const kept = preview ? starters.slice(0, 1) : [];
+  const kept = starters.slice(0,Number(!!preview)+Number(!!assess && !small));
   const optional = starters.slice(kept.length);
   const shown = draft ? [] : [...kept, ...optional.filter((_, i) =>
     buttonsWidth([...kept, ...optional.slice(0, i + 1)].map(s => s[0]), 2, displayWidth) <= inner - 36)];

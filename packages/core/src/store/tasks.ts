@@ -28,7 +28,7 @@ export abstract class TasksStore extends SqlStore {
 
   waitingWaves() {
     return this.db.prepare(`SELECT DISTINCT t.wave_id FROM tasks t JOIN workspace_settings s
-      ON t.workspace_id=s.workspace_id AND s.key='afterWave:'||t.task_id
+      ON t.workspace_id=s.workspace_id AND (s.key='afterWave:'||t.task_id OR s.key='kb.input:'||t.wave_id)
       WHERE t.workspace_id=? AND t.status='ready'`).all(this.workspaceId).map(r=>String(r.wave_id));
   }
 

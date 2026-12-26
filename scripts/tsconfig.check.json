@@ -8,6 +8,7 @@
       "@agora/protocol": ["../packages/protocol/src/index.ts"],
       "@agora/adapters": ["../packages/adapters/src/index.ts"],
       "@agora/adapters/testing": ["../packages/adapters/src/testing/index.ts"],
+      "@agora/core/knowledge": ["../packages/core/src/knowledge/index.ts"],
       "@agora/core": ["../packages/core/src/index.ts"],
       "@agora/mcp-server": ["../packages/mcp-server/src/index.ts"],
       "@agora/daemon": ["../packages/daemon/src/index.ts"]

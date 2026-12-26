@@ -1,6 +1,6 @@
 {
   "name": "agent-agora",
-  "version": "0.25.0",
+  "version": "0.26.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@12.21.0",
@@ -9,6 +9,7 @@
   },
   "scripts": {
     "build": "tsc -b packages/cli",
+    "build:knowledge": "pnpm build && node scripts/knowledge/build.mjs",
     "release:local": "pnpm build && node scripts/release.mjs",
     "typecheck": "tsc -p scripts/tsconfig.check.json",
     "verify": "node scripts/verify.mjs",
@@ -21,6 +22,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "esbuild": "0.28.2",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
     "vitest": "^3.0.5"

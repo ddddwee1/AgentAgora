@@ -1,11 +1,12 @@
 {
   "name": "@agora/cli",
-  "version": "0.25.0",
+  "version": "0.26.0",
   "private": true,
-  "files": ["dist", "!dist/.tsbuildinfo"],
+  "files": ["dist", "knowledge-ui", "!dist/.tsbuildinfo"],
   "type": "module",
   "bin": {
-    "agora": "./dist/bin.js"
+    "agora": "./dist/bin.js",
+    "agora-knowledge": "./dist/knowledge.js"
   },
   "exports": {
     ".": {

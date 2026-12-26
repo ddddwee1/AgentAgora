@@ -2,6 +2,47 @@ import { z } from 'zod';
 import { ProductionEngineKindSchema } from './adapter.js';
 import { PermissionModeSchema } from './identity.js';
 
+// The daemon reads this separate, machine-owned file. Team configuration and
+// repository files cannot add a source or change the visibility of one.
+export const LibraryIdSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/);
+const libraryAccess = z.array(z.object({
+  workspace: z.string().min(1),
+  projects: z.array(z.string().min(1)).optional(),
+}).strict()).refine(rows => new Set(rows.map(row => row.workspace)).size === rows.length);
+const knowledgeCase = z.object({
+  id: LibraryIdSchema,
+  check: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}\.(py|sh)$/),
+  resource: z.string().regex(/^[\p{L}\p{N}][\p{L}\p{N}_.:-]{0,63}$/u),
+  expects: z.record(z.string().min(1).max(100)).refine(env => Object.keys(env).length > 0),
+  input: z.string().min(1).max(128).optional(),
+  limit: z.object({metric:z.string().min(1).max(48),op:z.enum(['<=','>=']),value:z.number().finite()}).strict().optional(),
+}).strict();
+export type KnowledgeCase = z.infer<typeof knowledgeCase>;
+const knowledgePolicy = z.object({
+  workspace:z.string().min(1), project:z.string().min(1), capture:z.boolean().optional(),
+  reviewers:z.array(ProductionEngineKindSchema).min(1).max(2).optional(),
+  cases:z.array(knowledgeCase).max(64).refine(cs=>new Set(cs.map(c=>c.id)).size===cs.length).optional(),
+}).strict();
+export type KnowledgePolicy = z.infer<typeof knowledgePolicy>;
+export const LibraryRegistrySchema = z.object({
+  policies:z.array(knowledgePolicy).max(128).optional(),
+  version: z.literal(1),
+  sources: z.array(z.object({
+    id: LibraryIdSchema,
+    name: z.string().min(1).max(80).regex(/^[^\p{C}]+$/u).optional(),
+    origin: z.string().refine(value => {
+      if (!URL.canParse(value)) return false;
+      const url = new URL(value);
+      return value === url.origin && (url.protocol === 'https:' ||
+        url.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(url.hostname));
+    }),
+    access: libraryAccess.optional(),
+  }).strict()).max(16),
+}).strict().refine(({sources,policies=[]}) =>
+  new Set(sources.map(s => s.id)).size === sources.length &&
+  new Set(policies.map(p=>JSON.stringify([p.workspace,p.project]))).size===policies.length);
+export type LibraryMount = z.infer<typeof LibraryRegistrySchema>['sources'][number];
+
 export const ConcurrencyConfigSchema = z.object({
   interaction: z.number().int().positive().default(3),
   execution: z.number().int().positive().default(12),

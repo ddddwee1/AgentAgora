@@ -21,6 +21,7 @@ interface Message extends TranscriptMessage {
   partial?: boolean;
 }
 interface Fragment extends Message {
+  localOnly?:boolean;
   // A missing separator starts a message. Internal storage cuts must not add Markdown line breaks.
   join?: '' | '\n';
 }
@@ -607,13 +608,15 @@ export class TuiStreamStore {
     this.emitPriority();
   }
 
-  note(agentId: string, text: string, waveReceipt = false): void {
-    this.appendLines(agentId, (waveReceipt ? '[DONE] ' : '[NOTE] ') + text);
+  assessProposal?:{agent:string;command:string};
+  note(agentId: string, text: string, waveReceipt = false, localOnly=false): void {
+    this.appendLines(agentId, (waveReceipt ? '[DONE] ' : '[NOTE] ') + text,{},localOnly);
     this.emitPriority();
   }
 
-  private messages(agentId: string, limit = Infinity): Message[] {
-    const lines = this.sessionLines.get(agentId) ?? [];
+  private messages(agentId: string, limit = Infinity, remote=false): Message[] {
+    const all = this.sessionLines.get(agentId) ?? [];
+    const lines = remote ? all.filter(line=>!line.localOnly) : all;
     const from = Math.max(0, lines.length - limit);
     const messages = assemble(lines.slice(from));
     if (from && lines[from]!.join !== undefined) {
@@ -625,7 +628,7 @@ export class TuiStreamStore {
   }
 
   remoteTranscript(agentId: string) {
-    const messages = this.messages(agentId, 160);
+    const messages = this.messages(agentId, 160,true);
     return {
       lines: messages.map(m => m.text),
       dividers: dividerIndices(messages),
@@ -854,7 +857,7 @@ export class TuiStreamStore {
     this.scrollOffset = Math.max(0, now - next - this.viewportHeight);
   }
 
-  private appendLines(agentId: string, text: string, { seq, turnId }: Pick<Fragment, 'seq' | 'turnId'> = {}): void {
+  private appendLines(agentId: string, text: string, { seq, turnId }: Pick<Fragment, 'seq' | 'turnId'> = {}, localOnly=false): void {
     let lines = this.sessionLines.get(agentId) ?? [];
     const browsing = this.scrollOffset > 0 && this.getFocusedAgentId() === agentId;
     const place = browsing ? this.readingPlace(agentId) : undefined;
@@ -873,7 +876,7 @@ export class TuiStreamStore {
       text = tail.text + text;
       join = tail.join;
     }
-    for (const line of this.fragments(text, { seq, turnId, join })) lines.push(line);
+    for (const line of this.fragments(text, { seq, turnId, join })) lines.push(localOnly ? {...line,localOnly} : line);
     this.sessionLines.set(agentId, lines);
     this.evict(agentId, lines, browsing);
     if (place) this.keepReading(agentId, place);

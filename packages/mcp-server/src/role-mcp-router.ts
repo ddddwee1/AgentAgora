@@ -60,7 +60,8 @@ export class RoleScopedMcpRouter {
     if (store.getSetting('consult:' + task.taskId)) return sessionCatalog(role,'consult',{verify});
     const readOnly = org.isReadOnlyTask(task);
     return sessionCatalog(role,readOnly ? 'readonly' : 'task',{
-      library:role!=='chief' && hasLibrary(org.parallel.state(task.taskId) ? task.targetDir ?? undefined : store.getProject(task.projectId)?.rootDir),
+      library:role!=='chief' && hasLibrary(org.parallel.state(task.taskId) ? task.targetDir ?? undefined :
+        store.getProject(task.projectId)?.rootDir, org.workspaceId, task.projectId),
       repoWrite:task.repoWrite, verify, frozen, checks:taskChecks(store,task,readOnly), saveDocument:org.canSaveDocument(agentId,task),
       commit:!readOnly && task.repoWrite !== false && (verify || !!store.getSetting('narrowScope:'+task.taskId) || !!org.parallel.state(task.taskId)),
     });

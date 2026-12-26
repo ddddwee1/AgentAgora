@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Agora 知识库</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/review.js"></script>
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#164f45"/><path d="M7 10l11 4 11-4v14l-11 4-11-4z" stroke="#fffcf3" stroke-linejoin="round" stroke-width="2" fill="none"/><path d="M18 14v13" stroke="#fffcf3" stroke-width="2"/><circle cx="18" cy="8" r="2.5" fill="#f9b681"/></svg>Agora <span>知识库</span></div>
+  <div class="bar"><span id="identity"></span><button hidden id="leave">退出</button></div>
+</div></header>
+<main class="wrap">
+  <section id="login">
+    <div class="welcome">
+      <div class="eyebrow">AGORA &nbsp; / &nbsp; KNOWLEDGE</div>
+      <h1>知识审阅</h1>
+      <p>查阅已发布的文档，提交修订，或为团队审核新提案。</p>
+      <div class="steps"><span>提交提案</span><i></i><span>独立审核</span><i></i><span>发布新版</span></div>
+    </div>
+    <div class="panel entrance">
+      <h2>进入知识库</h2>
+      <p>请选择管理员为你签发的个人 JSON 凭证。同步令牌仅供 Agora 下载已发布的快照。</p>
+      <button id="choose" class="primary">选择个人凭证</button>
+      <input type="file" accept=".json,application/json" hidden id="credential">
+      <small>凭证仅在当前页面使用，刷新或退出后需重新选择。</small>
+    </div>
+  </section>
+  <section id="work" hidden>
+    <div class="bar top"><div><div class="eyebrow" id="version"></div><h1 id="library"></h1></div><button class="primary" id="compose">＋ 新建提案</button></div>
+    <nav><button id="pending">待审核</button><button id="history">已处理</button><button id="articles">已发布文档</button><button id="refresh">刷新</button></nav>
+  </section>
+  <p id="notice" role="status" hidden></p>
+  <section id="body"></section>
+</main>
+</body>
+</html>

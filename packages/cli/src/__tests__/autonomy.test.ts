@@ -6,7 +6,7 @@ import { remoteArgs } from '../tui/remote.js';
 import { commandReceipt, goalOverview } from '../tui/results.js';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { ManualClock, openWorkspace, UserWorkspace, allowedChecks } from '@agora/core';
+import { KnowledgeStore, knowledgeServer, readLibrary, ManualClock, openWorkspace, UserWorkspace, allowedChecks } from '@agora/core';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
 
@@ -1129,4 +1129,47 @@ it('cancels the background check process and releases its lease without waking t
   expect(a.turns).toEqual(['chief']);
   expect(()=>process.kill(pid,0)).toThrow();
   expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
+});
+
+it('lets a writing Chief submit one project draft with an independent contributor key but never approve it',async()=>{
+  const home=mkdtempSync(join(tmpdir(),'agora-contributor-'));
+  vi.stubEnv('AGORA_HOME',home);
+  const store=new KnowledgeStore(':memory:');
+  store.initialize('general');
+  const author=store.reviews.grant('general','chief-local','contributor');
+  const admin=store.reviews.grant('general','owner','admin');
+  const server=knowledgeServer(store,home);
+  await new Promise<void>(ok=>server.listen(0,'127.0.0.1',ok));
+  onTestFinished(async()=>{
+    await new Promise<void>(ok=>server.close(()=>ok()));
+    store.close();
+    vi.unstubAllEnvs();
+    rmSync(home,{recursive:true,force:true});
+  });
+  const address=server.address();
+  if(!address || typeof address==='string') throw new Error('missing address');
+  const origin='http://127.0.0.1:'+address.port;
+  writeFileSync(join(home,'libraries.yaml'),JSON.stringify({version:1,sources:[{id:'general',origin}]}));
+  for(const folder of ['tokens','contributors']) mkdirSync(join(home,folder));
+  writeFileSync(join(home,'tokens','general'), 'a'.repeat(40),{mode:0o600});
+  writeFileSync(join(home,'contributors','general.json'), JSON.stringify({
+    sourceId:'general',role:'contributor',origin,token:author,
+  }),{mode:0o600});
+  const a=fixture(async(id,_call,prompt)=>{
+    if(prompt.includes('acceptedResults='))return;
+    const token=a.auth.issue(a.org.store.getPrincipal(id)!);
+    const lib=a.router.listToolsForToken(token).find(t=>t.name==='agora_library');
+    expect(JSON.stringify(lib?.inputSchema)).toContain('"submit"');
+    const send=(action:string)=>a.router.callTool(token,'agora_library',{action,sourceId:'general',path:'knowledge/guide.md',message:'复核'});
+    await expect(send('submit')).resolves.toMatchObject({proposal:{state:'pending'}});
+    for (const action of ['admit','approve','review','reject']) await expect(send(action)).rejects.toThrow(/操作人/);
+  });
+  await readLibrary(a.org,{action:'sync',sourceId:'general'},undefined,undefined,true);
+  mkdirSync(join(a.root,'.agora','knowledge'),{recursive:true});
+  writeFileSync(join(a.root,'.agora','knowledge','guide.md'),'候选正文');
+  const result=await a.run('提交知识审核');
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(store.reviews.list('general',admin).items).toMatchObject([{author:'chief-local',state:'pending'}]);
+  expect(store.head('general')?.articles).toHaveLength(0);
 });

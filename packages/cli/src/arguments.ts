@@ -47,7 +47,7 @@ const commands: Readonly<Record<string, Command>> = {
   },
   inbox: { values: ['agent', 'status', 'scope', 'turn', 'generation', 'action', 'note', 'message'], switches: ['stale'] },
   reconcile: { values: ['intent', 'action', 'confirmed-stop', 'write-gen'] },
-  library: { values: ['scope', 'query', 'ref', 'project'] },
+  library: { values: ['scope', 'query', 'ref', 'project', 'source', 'prefix', 'message', 'case'], switches:['double','fresh'] },
   board: { values: ['task', 'project', 'scope', 'revision'] },
 };
 

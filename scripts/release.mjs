@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -41,15 +42,26 @@ try {
   copyFileSync('README.md', join(target, 'README.md'));
   mkdirSync(join(target, 'docs'));
   copyFileSync('docs/ARCHITECTURE.md', join(target, 'docs/ARCHITECTURE.md'));
+  copyFileSync('docs/KNOWLEDGE.md', join(target, 'docs/KNOWLEDGE.md'));
+  cpSync('docs/examples/general', join(target, 'docs/examples/general'), { recursive: true });
   copyFileSync('agora.config.yaml', join(target, 'agora.example.yaml'));
+  for (const file of ['review.js', 'index.html', 'style.css']) {
+    const path = join('knowledge-ui', file);
+    if (!readFileSync(join(target, path)).equals(readFileSync(join('packages/cli', path)))) {
+      throw new Error('发布包中的知识审阅页面与源码不一致');
+    }
+  }
   const bin = join(target, 'bin');
   mkdirSync(bin);
   chmodSync(join(target, 'dist/bin.js'), 0o755);
   symlinkSync('../dist/bin.js', join(bin, 'agora'));
+  chmodSync(join(target, 'dist/knowledge.js'), 0o755);
+  symlinkSync('../dist/knowledge.js', join(bin, 'agora-knowledge'));
   const hash = createHash('sha256');
   for (const file of [
     'package.json',
     'pnpm-lock.yaml',
+    ...readdirSync('packages/cli/knowledge-ui').sort().map(name => join('packages/cli/knowledge-ui', name)),
     ...readdirSync('packages')
       .sort()
       .flatMap((name) => {

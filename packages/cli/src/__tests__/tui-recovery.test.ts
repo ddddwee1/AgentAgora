@@ -16,6 +16,14 @@ import { startLocalDaemon } from '../startup.js';
 
 const lines = (count: number, word = 'line') => Array.from({ length: count }, (_, i) => word + ' ' + (i + 1) + '.').join('\n\n');
 
+it('keeps private proposal details out of the Remote transcript even when a note spans many lines',()=>{
+  const {store,all}=transcript({maxCharsPerLine:60});
+  store.note('chief','public');
+  store.note('chief','private\n'+('draft '.repeat(100))+'\nend private',false,true);
+  expect(all()).toContain('private');
+  expect(store.remoteTranscript('chief').lines).toEqual(['[NOTE] public']);
+});
+
 function transcript(options = {}, earlier?: (org: AgoraOrchestrator) => void) {
   const org = new AgoraOrchestrator({ workspaceId: 'demo', dbPath: ':memory:', providers: {} });
   onTestFinished(() => org.shutdown());

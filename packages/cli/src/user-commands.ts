@@ -43,7 +43,12 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   changes [--project <id>] | commit <file>... --message "summary" [--project <id>]
   worktree list|operations|reconcile <intentId> --action <observe|confirm_completed|confirm_aborted> [--write-gen <n>] [--confirmed-stopped]  (--write-gen required for confirm_completed|confirm_aborted)
   worktree discard <副本 ID> [--delete-ignored]  丢弃已结束任务的副本，未合并的改动保存在分支里
-  library list [--query filename] | search <words> | read <path> [--ref ref]
+  library review [proposal-id] --source id   List or inspect online proposals
+  library assess <proposal-id|knowledge/file.md ...> --source id [--project id] [--double] [--case id] [--fresh]
+  library submit|admit knowledge/file.md ... --source id [--ref digest] --message "summary or admission reason"
+  library approve|reject|withdraw <proposal-id> --source id --message "reason" [--ref fingerprint]
+  library sources | sync --source id | list [--query filename] | search <words> | read <path> [--ref ref]
+    [--source id] [--prefix knowledge/subdir]   Select a published library or a subtree
     [--scope shared|project|local] [--project id]   Search defaults to the published library
   board list | board export <item> --revision <n>   Local stdout only
     --workspace <id> (--task <id> | --project <id> | --scope council)

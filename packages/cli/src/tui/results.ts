@@ -63,19 +63,76 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   if (result.startupError) return result.startupError;
   if (result.turnError) return focused === 'chief' && !args.includes('--wave') ? '' : result.turnError;
   if (args[0] === 'library') {
-    const source = [result.label, result.sourceId, result.version?.slice(0,12), result.projectId,
+    const report:ReturnType<typeof import('@agora/core').assessmentReport>|undefined=result.assessment;
+    const options=' --source '+result.sourceId+(result.projectId ? ' --project '+result.projectId : '');
+    const assessment=report ? [
+      [result.sourceId,result.author,report.documents.length+' 篇',report.waveId,waveLabels[report.status ?? ''] ?? report.status,
+        !report.current ? '材料已过期' : report.ready ? '可交人工决定' : report.status==='running' ? '评审中' : '尚未满足技术条件'].filter(Boolean).join(' · '),
+      result.inherited && '沿用本机草稿评审，另请核对提案标题与作者',
+      ...report.reviewers.map(r=>[r.model ?? r.engineKind,r.taskId,r.evidenceRef].filter(Boolean).join(' · ')),
+      ...report.documents.flatMap(d=>[
+        [d.path,d.state,d.coverage+'/'+report.required+' 位已评',d.verification].join(' · '),
+        d.external && '外部证据 · '+d.external.source+' · '+d.external.input,
+        ...d.opinions.filter(o=>o.note).map(o=>o.taskId+' · '+o.verdict+' · '+o.note)]),
+      ...report.tests.map(t=>[t.caseId,t.resource,t.state,t.receipt && JSON.stringify(t.receipt)].filter(Boolean).join(' · ')),
+      '/status --wave '+report.waveId,
+    ] : ['本机无评审记录'];
+    if (!result.proposal && result.assessment!==undefined) {
+      const target=result.proposalId ?? result.paths?.map((p:string)=>JSON.stringify(p)).join(' ');
+      return [...assessment,'材料摘要 '+result.ref,target && '/library review '+target+options].filter(Boolean).join('\n');
+    }
+    if (result.proposal) {
+      const p = result.proposal;
+      const selection = options;
+      const state = (name: string) => ({pending:'待审',approved:'已发布',withdrawn:'已撤回',rejected:'已驳回'}[name] ?? name);
+      const mode = ({self:'管理员自审',direct:'管理员直接准入',review:'独立审核'} as Record<string,string>)[p.decisionMode];
+      if (Array.isArray(p.items)) return [
+        [result.sourceId, 'v'+p.revision, p.actor.name, p.actor.role].join(' · '),
+        ...p.items.flatMap((x: {id:string; state:string; title:string; author:string}) =>
+          [[state(x.state),x.title,x.author].join(' · '), '/library review ' + x.id + selection]),
+        !p.items.length && '暂无提案', p.more && '还有更多提案，可在知识审阅站点翻页',
+      ].filter(Boolean).join('\n');
+      if (Array.isArray(p.changes)) return [
+        [state(p.state),p.title,p.author,'基于 v'+p.baseRevision,mode].filter(Boolean).join(' · '),
+        ...p.changes.flatMap((edit:{path:string; before:string|null; content:string|null})=>
+          [edit.path,'原文',edit.before ?? '（新增）','提议正文',edit.content ?? '（删除）']),
+        p.reason && [p.reviewer,p.reason].join(' · '),
+        ...assessment,
+        p.state==='pending' && p.base===p.current && '发起技术评审  /library assess '+p.id+selection+' [--double]',
+        p.state === 'pending' && (p.base !== p.current ? '基版本已变更，请重新提审' :
+          '核对后可用 /library approve ' + p.id + selection + ' --ref ' + p.fingerprint + ' --message "审核意见"'),
+      ].filter(Boolean).join('\n');
+      return [[result.sourceId,state(p.state),mode,p.revision && 'v'+p.revision,p.id].filter(Boolean).join(' · '),
+        p.state === 'pending' && '/library review ' + p.id + selection,
+        result.technical, result.syncedRevision && '本机已同步 v' + result.syncedRevision, result.syncWarning].filter(Boolean).join('\n');
+    }
+    const source = [result.label, result.sourceId, result.revision && 'v' + result.revision, result.version?.slice(0,12), result.projectId,
       result.checkout === 'worktree' && '任务工作副本'].filter(Boolean).join(' · ');
     const scope = ' --scope ' + result.scope + (result.projectId ? ' --project ' + result.projectId : '');
-    if (result.available === false) return source + ' · 尚未配置资料目录';
+    const libraries = (result.sources ?? []).map((s: {sourceId:string;name?:string;available:boolean;revision?:number;error?:string}) =>
+      [s.name, s.sourceId, s.available ? 'v' + s.revision : '不可用 · ' + s.error].filter(Boolean).join(' · '));
+    if (args[1] === 'sources') return libraries.join('\n') || '当前范围尚未登记共享库';
+    if (args[1] === 'sync') return source + ' · 已同步 ' + result.total + ' 篇';
+    const coverage = result.partial || libraries.length > 1 ? libraries : [];
+    if (result.available === false && !result.candidates?.length) return source + ' · 尚未配置资料目录';
     if (typeof result.content === 'string') return [source, result.path, result.content].join('\n');
     if (Array.isArray(result.hits)) return [
-      source, '已查 ' + result.scanned + ' 篇 · ' + result.hits.length + ' 条结果',
+      source, ...coverage, '已查 ' + result.scanned + ' 篇 · ' + result.hits.length + ' 条结果',
       result.skipped && '已跳过 ' + result.skipped + ' 项', result.truncated && '仅显示部分结果，建议缩小范围',
-      ...result.hits.flatMap((h: {path:string;line:number;excerpt:string;ref:string}) =>
-        [h.path + ' · 第 ' + h.line + ' 行', h.excerpt, '/library read "' + h.path + '"' + scope + ' --ref ' + h.ref]),
+      ...result.hits.flatMap((h: {path:string;line:number;excerpt:string;ref:string;sourceId?:string}) =>
+        [(h.sourceId ? h.sourceId + ' · ' : '') + h.path + ' · 第 ' + h.line + ' 行', h.excerpt,
+          '/library read ' + JSON.stringify(h.path) + scope + ' --ref ' + h.ref]),
+    ].filter(Boolean).join('\n');
+    if (Array.isArray(result.entries) && !result.files) return [
+      source, ...coverage, result.total + ' 篇',
+      ...result.entries.map((e: {path:string;sourceId:string;ref:string}) =>
+        e.sourceId + ' · /library read ' + JSON.stringify(e.path) + scope + ' --ref ' + e.ref),
+      result.truncated && '仅显示部分文件，可用 --source 或 --prefix 筛选',
     ].filter(Boolean).join('\n');
     if (Array.isArray(result.files)) return [
       source + ' · ' + result.total + ' 个文件', ...result.files, result.truncated && '仅显示部分文件，可用 --query 筛选',
+      ...(result.candidates as ReturnType<typeof import('@agora/core').candidates> ?? []).map(c=>
+        [c.state,c.claim,c.scope,c.evidence,c.counterexample,c.relatedId,c.taskId,c.evidenceRef].filter(Boolean).join(' · ')),
       result.total && '/library read <路径>' + scope + (result.ref ? ' --ref ' + result.ref : ''),
     ].filter(Boolean).join('\n');
   }

@@ -49,6 +49,7 @@ function park(task: StoredTask) {
 }
 
 interface DispatchHost {
+  verifyCurrentTask(principal:AgentPrincipal,name:string,fresh:boolean):Promise<unknown>;
   notifyOwner(task:StoredTask,owner:StoredTask,question:string):void;
   readonly workspaceId: string;
   readonly store: WorkspaceStateStore;
@@ -711,7 +712,20 @@ export class TurnDispatcher {
         '。直接用正文答复，原任务继续等待。可用 ask 咨询同伴后再答。需用户决定时用 blocked 加 user:true 提问。不得代替用户授权。' : needsConfirmation ?
         '\n仅当本任务已全部完成，在最终答复末尾另起一行原样写 ' + completionLine(taskId) +
         '。可附验收标记。进度、等待、阻塞时不要写此行。' : '');
-      const stream = provider.startTurn(hostSessionId, { turnId, prompt }, activeExec.abortController.signal);
+      // The verifier uses normal dispatch ownership, cancellation and resource leases.
+      // Only the registered script runs. No model receives the article or the check log here.
+      const proof=store.getSetting<import('../knowledge/verification.js').Verification>('kb.check:'+taskId);
+      const verify=this.host.verifyCurrentTask.bind(this.host);
+      async function* checkTurn(name:string):AsyncGenerator<AgoraEvent> {
+        let answer='已执行登记用例，请查阅实测回执。';
+        try { await verify(principal!,name,true); }
+        catch (error) {
+          logFailure('knowledge','验证未完成')(error);
+          answer='未实测，请核对版本、脚本或授权。';
+        }
+        yield {type:'turn.completed',hostSessionId,turnId,timestamp:clock.now(),finalText:answer+'\n'+completionLine(taskId)};
+      }
+      const stream = proof ? checkTurn(proof.spec.check) : provider.startTurn(hostSessionId, { turnId, prompt }, activeExec.abortController.signal);
 
       if (input.crashPoint === 'after_dispatch_before_result') {
         clearExecution();

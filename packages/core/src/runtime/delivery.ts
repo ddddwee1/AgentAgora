@@ -1,3 +1,4 @@
+import { captureLesson } from '../knowledge/candidates.js';
 import { createHash } from 'node:crypto';
 import { clippedReply, type StoredTask, type WorkspaceStateStore } from '../store/state-store.js';
 import { gitRead, observeCheckout } from '../worktree/git.js';
@@ -55,6 +56,7 @@ export function collectDelivery(store: WorkspaceStateStore, task: StoredTask, ex
     return 'failed';
   }
 
+  if (!tree?.verify && candidate.verdict==='pending') captureLesson(store,task,answer,candidate);
   if (tree && candidate.verdict === 'pending')
     return parallel.deliver(task, tree, candidate);
   if (candidate.verdict !== 'pending' || (candidate.checksPassed === false && !exec.checks?.size)) return 'failed';

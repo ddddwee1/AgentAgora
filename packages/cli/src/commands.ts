@@ -225,10 +225,39 @@ export async function runCli(
     const scope = workspaceId ? { workspaceId } : {};
     if (subcommand === 'library') {
       const [, action = 'list', ...rest] = positionals;
-      if (!['list','search','read'].includes(action) || (action === 'read' && rest.length !== 1) ||
-          (action === 'list' && rest.length) || (action === 'search' && rest.length && flags.query !== undefined))
-        throw new Error('library list [--query 文件名] | search <关键词> | read <路径> [--ref 版本]');
+      const draft = action === 'submit' || action === 'admit';
+      const decision = ['approve','reject','withdraw'].includes(action);
+      const assess=action==='assess';
+      const paths=draft || (assess || action==='review') && rest[0]?.startsWith('knowledge/');
+      if (!assess && (flags.double || flags.fresh || flags.case!==undefined)) throw new Error('--case、--double 和 --fresh 仅用于 assess');
+      if (draft || decision || action === 'review' || action === 'queue' || assess) {
+        if (io.operator && io.operator !== 'cli') throw new Error('请在本机操作知识提案');
+        if (!flag('source') || (flag('scope') && flag('scope') !== 'shared') ||
+            flag('prefix') !== undefined || flag('query') !== undefined || (!decision && !draft && flag('ref') !== undefined) ||
+            (paths ? !rest.length || rest.length>64 || rest.some(p=>!p.startsWith('knowledge/')) :
+              decision || assess ? rest.length!==1 : rest.length>(action==='queue' ? 0 : 1)) ||
+            (draft || decision ? !flag('message')?.trim() : flag('message')!==undefined))
+          throw new Error('library review [提案ID] | assess 提案ID或草稿 [--double] [--fresh] | submit|admit knowledge/文档.md --message 说明 | approve|reject|withdraw 提案ID --message 理由，均需 --source 库名');
+        const selection = {workspaceId,sourceId:flag('source'),projectId:flag('project')};
+        const receipt = await client.request<{proposal:{state?:string;version?:string}}>('workspace.library', {
+          ...selection,action, message:flag('message'),ref:flag('ref'),...(paths ? rest.length===1 ? {path:rest[0]} : {paths:rest} : {proposalId:rest[0]}),
+          ...(assess && {double:flags.double,fresh:flags.fresh,case:flag('case')})});
+        if ((action === 'approve' || action === 'admit') && receipt.proposal.state === 'approved') {
+          try {
+            const synced = await client.request<{revision:number}>('workspace.library',{...selection,action:'sync'});
+            return print({...receipt, syncedRevision:synced.revision});
+          } catch {
+            // Publishing already succeeded. Never retry the decision to refresh a cache.
+            return print({...receipt, syncWarning:'已发布，本机同步未完成，请运行 /library sync --source ' + selection.sourceId});
+          }
+        }
+        return print(receipt);
+      }
+      if (flags.message !== undefined || !['sources','sync','list','search','read'].includes(action) || (action === 'read' && rest.length !== 1) ||
+          (['list','sync','sources'].includes(action) && rest.length) || (action === 'search' && rest.length && flags.query !== undefined))
+        throw new Error('library sources | sync --source 库名 | list | search <关键词> | read <路径> [--ref 版本]');
       return print(await client.request('workspace.library', {workspaceId, action, projectId:flag('project'),
+        sourceId:flag('source'), prefix:flag('prefix'),
         scope:flag('scope'), ref:flag('ref'), query:flag('query') ?? (action === 'search' ? rest.join(' ') : undefined),
         path:action === 'read' ? rest[0] : undefined}));
     }

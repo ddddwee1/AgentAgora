@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
-import { AgoraOrchestrator } from '@agora/core';
+import { AgoraOrchestrator, KnowledgeStore, knowledgeServer } from '@agora/core';
 import { AgoraDaemonServer } from '@agora/daemon';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
 import { type AgentPrincipal } from '@agora/protocol';
@@ -146,6 +146,75 @@ describe('Phase 4 CLI (`doctor`, `library`, `worktree`, `preset`) & `agora_libra
       const gone = await execCli(['library','read','knowledge/guide.md','--project','p1','--ref',ref,'--socket',socketPath]);
       expect(gone.code).toBe(1);
       expect(gone.stderr).toContain('重新搜索');
+
+      const home = join(tempDir, 'books');
+      const store = new KnowledgeStore(':memory:');
+      const server = knowledgeServer(store, home);
+      try {
+        vi.stubEnv('AGORA_HOME', home);
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+        const address = server.address();
+        if (!address || typeof address === 'string') throw new Error('missing server address');
+        const origin = 'http://127.0.0.1:' + address.port;
+        mkdirSync(join(home, 'tokens'), {recursive:true});
+        writeFileSync(join(home, 'tokens', 'general'), 't'.repeat(40), {mode:0o600});
+        writeFileSync(join(home, 'libraries.yaml'), JSON.stringify({version:1,sources:[{id:'general', origin,
+          access:[{workspace:orch.workspaceId,projects:['p1']}]}]}));
+        const doc = 'knowledge/process/guide.md';
+        store.publish('general', null, [{path:doc, bytes:Buffer.from('# 复审流程')}], 'first');
+        const command = (...args:string[]) => execCli(['library', ...args, '--socket', socketPath,'--project','p1']);
+        expect(JSON.parse((await command('sources')).stdout).sources[0]).toMatchObject({sourceId:'general',available:false});
+        const update = await command('sync','--source','general');
+        expect(update.stderr).toBe('');
+        expect(JSON.parse(update.stdout)).toMatchObject({revision:1,total:1});
+        const search = await command('search','复审','--source','general','--prefix','knowledge/process');
+        const [hit] = JSON.parse(search.stdout).hits;
+        expect(hit).toMatchObject({path:doc,sourceId:'general',revision:1});
+        expect(await router.callTool(token,'agora_library',{action:'read',sourceId:'general',path:doc,ref:hit.ref}))
+          .toMatchObject({content:'# 复审流程'});
+        await expect(router.callTool(token,'agora_library',{action:'sync',sourceId:'general'})).rejects.toThrow(/Chief/);
+        expect(remoteArgs(['library','search','复审','--source','general'])).toContain('general');
+        expect(()=>remoteArgs(['library','sync','--source','general'])).toThrow();
+        expect(()=>remoteArgs(['library','--source','general','sync'])).toThrow();
+        vi.stubEnv('HOME',tempDir);
+        const credentials = join(tempDir,'.config','agora-knowledge');
+        mkdirSync(credentials,{recursive:true});
+        const owner = store.reviews.grant('general','owner','admin');
+        writeFileSync(join(credentials,'general.json'),JSON.stringify({origin,sourceId:'general',token:owner}),{mode:0o600});
+        const local = (...args:string[]) => command(...args,'--source','general');
+        const submitted = await local('submit','knowledge/guide.md','--message','核对休假规则');
+        expect(submitted.stderr).toBe('');
+        const proposal = JSON.parse(submitted.stdout).proposal;
+        expect(proposal.state).toBe('pending');
+        const list = await local('review');
+        expect(commandReceipt(['library','review'],list.stdout)).toContain('/library review '+proposal.id);
+        expect(list.stdout).not.toContain(owner);
+        const opened=await local('review',proposal.id);
+        expect(commandReceipt(['library','review'],opened.stdout)).toContain('/library assess '+proposal.id);
+        const detail=JSON.parse(opened.stdout).proposal;
+        const draft=JSON.parse((await local('review','knowledge/guide.md')).stdout);
+        expect(draft.assessment).toBeNull();
+        expect(draft.ref).toHaveLength(64);
+        expect((await local('admit','knowledge/guide.md','--ref','stale','--message','test')).code).toBe(1);
+        expect(detail.changes[0]).toMatchObject({content:'更新正文',before:null});
+        const bad=await local('approve',proposal.id,'--message','检查','--ref','bad');
+        expect(bad.code).toBe(1);
+        const accepted = await local('approve',proposal.id,'--message','已校对','--ref',proposal.fingerprint);
+        expect(JSON.parse(accepted.stdout)).toMatchObject({proposal:{state:'approved',decisionMode:'self'},syncedRevision:2});
+        writeFileSync(join(notes,'guide.md'),'下一版');
+        const direct = await local('admit','knowledge/guide.md','--message','原件核对完成');
+        expect(JSON.parse(direct.stdout)).toMatchObject({proposal:{decisionMode:'direct'},syncedRevision:3});
+        expect(JSON.parse((await local('search','下一版')).stdout).hits[0].revision).toBe(3);
+        expect((await local('submit','../outside','--message','不可读')).code).toBe(1);
+        for (const action of ['submit','review','assess','approve','admit']) {
+          expect(()=>remoteArgs(['library',action,'--source','general'])).toThrow();
+          await expect(router.callTool(token,'agora_library',{action,sourceId:'general'})).rejects.toThrow();
+        }
+      } finally {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+        store.close();
+        vi.unstubAllEnvs();
+      }
 
       for(const retired of ['run','chat','trust','preset','/peer','/review','/compare','/plan-exec']) {
         expect((await execCli([retired,'--socket',socketPath])).code).toBe(1);
