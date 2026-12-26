@@ -16,8 +16,8 @@ export function lab(t) {
   const home = join(root, 'h');
   const cwd = join(root, 'app');
   mkdirSync(cwd);
-  // Stand-ins for both engines, and a home of its own: no real engine starts, and none sees the user's accounts.
-  for (const engine of ['codex', 'agy']) writeFileSync(join(root, engine), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  // Stand-ins for every engine, and a home of its own: no real engine starts, and none sees the user's accounts.
+  for (const engine of ['codex', 'agy', 'claude']) writeFileSync(join(root, engine), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
   mkdirSync(join(root, 'home'));
   const env = { ...process.env, NODE_NO_WARNINGS: '1', AGORA_HOME: home, HOME: join(root, 'home'), PATH: root + ':' + process.env.PATH };
   const run = (...args) =>

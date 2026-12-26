@@ -25,7 +25,7 @@ export type ScriptedTurnHandler = (ctx: {
 }) => Promise<void>;
 
 export interface ScriptedMockAdapterOptions {
-  readonly emulates?: 'codex-app-server' | 'agy-acp';
+  readonly emulates?: 'codex-app-server' | 'agy-acp' | 'claude-code';
   readonly verifiedReadIsolation?: VerifiedReadIsolation;
   readonly onTurn: ScriptedTurnHandler;
 }

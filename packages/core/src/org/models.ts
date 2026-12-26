@@ -14,8 +14,8 @@ import {
   yamlText,
 } from './yaml-config.js';
 import {
-  AgentTemplateConfigSchema, EngineKindSchema, EnginesSchema, ModelScopeSchema, parseAgoraConfig,
-  type AgoraConfigInput, type ModelScope, type AgentPrincipal, type AgentTemplateConfig, type EngineKind,
+  AgentTemplateConfigSchema, EngineKindSchema, EnginesSchema, ModelScopeSchema, ProductionEngineKindSchema, parseAgoraConfig,
+  type AgoraConfigInput, type ModelScope, type AgentPrincipal, type AgentTemplateConfig, type EngineKind, type ProductionEngineKind,
   type ModelCatalog, type MemberModel, type ModelChoice, type ModelHold, type ResolvedAgoraConfig,
 } from '@agora/protocol';
 import type { AgentRuntimeBinding, MemberRuntime, ModelInput } from './runtime.js';
@@ -38,9 +38,12 @@ export function workspaceModels(source: unknown, engines: readonly EngineKind[])
   const config = parseAgoraConfig(source);
   const raw = source as AgoraConfigInput;
   // Choose an installed provider only for roles left unspecified by the user.
-  if (!raw?.chief && !engines.includes('agy-acp')) config.chief.adapter = 'codex-app-server';
-  if (!raw?.defaults?.pm && !engines.includes('agy-acp')) config.defaults.pm.adapter = 'codex-app-server';
-  if (!raw?.defaults?.worker && !engines.includes('codex-app-server')) config.defaults.worker.default!.adapter = 'agy-acp';
+  const first = (...kinds: ProductionEngineKind[]) => kinds.find(kind => engines.includes(kind));
+  const lead = first('agy-acp', 'codex-app-server', 'claude-code');
+  if (!raw?.chief && lead) config.chief.adapter = lead;
+  if (!raw?.defaults?.pm && lead) config.defaults.pm.adapter = lead;
+  const worker = first('codex-app-server', 'agy-acp', 'claude-code');
+  if (!raw?.defaults?.worker && worker) config.defaults.worker.default!.adapter = worker;
   return config;
 }
 
@@ -56,9 +59,14 @@ function extractModelConfigSource(raw: unknown, projectIds: readonly string[]): 
   return { ...pick(raw, ['engines', 'chief', 'defaults']), projects };
 }
 
+/** The engine default in `engines` that a provider uses. */
+export function profileOf(adapter: ProductionEngineKind): 'codex' | 'gemini' | 'claude' {
+  return adapter === 'agy-acp' ? 'gemini' : adapter === 'claude-code' ? 'claude' : 'codex';
+}
+
 function concrete(config: ResolvedAgoraConfig, choice: ModelChoice) {
-  const engines = config.engines ?? EnginesSchema.parse({});
-  const base = engines[choice.adapter === 'agy-acp' ? 'gemini' : 'codex'];
+  const engine = profileOf(choice.adapter);
+  const base = config.engines?.[engine] ?? EnginesSchema.parse({})[engine];
   let model = choice.model ?? base.model;
   const gemini = choice.adapter === 'agy-acp' && /^gemini-4-(neon|carbon|hydrogen)(?:-(none|low|medium|high|xhigh|max|ultra))?$/.exec(model);
   const suffix = gemini && choice.model ? gemini[2] as ModelChoice['effort'] : undefined;
@@ -106,6 +114,8 @@ const modelIssues = new Map<string | undefined, ModelHold['reason'] | undefined>
   ['CODEX_QUOTA', 'quota'], ['AGY_RESOURCE_EXHAUSTED', 'quota'], ['CODEX_MODEL_UNAVAILABLE', 'unavailable'],
   ['CODEX_CYBER_POLICY', undefined], ['CODEX_CONTEXT_FULL', undefined], ['CODEX_BUSY', undefined], ['CODEX_LOGIN', undefined],
   ['AGY_INVALID_ARGUMENT', undefined], ['AGY_INCOMPLETE', undefined], ['ENGINE_EXITED', undefined],
+  ['CLAUDE_QUOTA', 'quota'], ['CLAUDE_MODEL_UNAVAILABLE', 'unavailable'], ['CLAUDE_LOGIN', undefined], ['CLAUDE_BUSY', undefined],
+  ['CLAUDE_INCOMPLETE', undefined], ['CLAUDE_TURN_FAILED', undefined], ['CLAUDE_TURN_START_REJECTED', undefined],
 ]);
 
 export function modelFailure(error: unknown): ModelHold['reason'] | undefined {
@@ -137,6 +147,7 @@ export class MemberModels {
     return {
       codex: concrete(c, { adapter: 'codex-app-server' }),
       gemini: concrete(c, { adapter: 'agy-acp' }),
+      claude: concrete(c, { adapter: 'claude-code' }),
       chief: concrete(c, c.chief),
       pm: concrete(c, c.defaults.pm),
       worker: concrete(c, c.defaults.worker.default ?? workers.find(t => this.org.hasProvider(t.adapter)) ??
@@ -179,8 +190,8 @@ export class MemberModels {
     if (update) {
       const scope = ModelScopeSchema.parse(update.scope);
       const choice = AgentTemplateConfigSchema.parse(update.choice);
-      const engine = scope === 'gemini' || scope === 'codex';
-      if (engine && choice.adapter !== (scope === 'gemini' ? 'agy-acp' : 'codex-app-server')) {
+      const engine = scope === 'gemini' || scope === 'codex' || scope === 'claude';
+      if (engine && profileOf(choice.adapter) !== scope) {
         throw new Error('引擎和预设不匹配');
       }
       if (engine && !choice.model) throw new Error('请指定引擎的默认型号');
@@ -195,7 +206,7 @@ export class MemberModels {
     }
     const parsed = workspaceModels(
       extractModelConfigSource(effectiveRaw, Object.keys(config.projects)),
-      (['agy-acp', 'codex-app-server'] as const).filter(e => org.hasProvider(e)),
+      ProductionEngineKindSchema.options.filter(e => org.hasProvider(e)),
     );
     const projects = { ...config.projects };
     for (const [key, existing] of Object.entries(projects)) {

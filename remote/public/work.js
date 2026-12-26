@@ -87,3 +87,38 @@ export function modelLoad(models, nodes, usage) {
   }
   return [...rows.values()].sort((a,b) => b.holds.length-a.holds.length || b.active-a.active || b.turns-a.turns);
 }
+
+// What each transcript line shows. A member's message that follows another of its messages in the same turn joins it:
+// one avatar and one name for the run. The final reply of a turn ends the run, as do the user's words and turn events.
+export function chatLayout(lines) {
+  let open = false;
+  return lines.map((line, i) => {
+    if (line.startsWith('── turn.completed') && lines[i + 1]?.startsWith('[DONE] ')) return { kind: 'skip', grouped: false };
+    const kind = line.startsWith('── turn.') ? 'event' : line.startsWith('› ') ? 'mine'
+      : line.startsWith('[DONE] ') || line.startsWith('[NOTE] ') ? 'note' : 'member';
+    const grouped = kind === 'member' && open;
+    open = kind === 'member' && !line.startsWith('[FINAL');
+    return { kind, grouped };
+  });
+}
+
+// A goal of one task often bears the task's own words, or the start of them cut with an ellipsis. Its row then names
+// the task once.
+export function sameTitle(goal = '', task = '') {
+  const plain = (text) => String(text).replace(/\s+/g, ' ').trim();
+  const a = plain(goal), b = plain(task);
+  if (!a || !b) return false;
+  const start = (cut, whole) => cut.endsWith('…') && cut.length > 12 && whole.startsWith(cut.slice(0, -1));
+  return a === b || start(a, b) || start(b, a);
+}
+
+// Who asks, and the rest of the request word for word. Only the opening `member · ` and the read-only notice are
+// taken off: a command of several lines may hold any words, so nothing else of it is read as a label.
+export function approvalParts(summary = '', members = []) {
+  const [first = '', ...rest] = String(summary).split('\n');
+  const parts = first.split(' · ');
+  const outside = parts[0] === '只读会话申请在沙箱外执行';
+  if (outside) parts.shift();
+  const member = parts.length > 1 && members.includes(parts[0]) ? parts.shift() : '';
+  return { outside, member, text: [parts.join(' · '), ...rest].join('\n') };
+}

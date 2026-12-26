@@ -2,6 +2,8 @@ import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
 import { promisify } from 'node:util';
 import { EffortSchema, type ModelCatalog, type CatalogEntry, type ProductionEngineKind } from '@agora/protocol';
+import { claudeEnvironment } from './claude/claude-event-mapper.js';
+import { JsonRpcStdioTransport, type SpawnFunction } from './json-rpc-stdio.js';
 
 const exec = promisify(execFile);
 const validId = (s: unknown): s is string => typeof s === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,139}$/.test(s);
@@ -51,6 +53,46 @@ export function parseAgyCatalog(raw: string): CatalogEntry[] {
   return [...groups.values()];
 }
 
+/**
+ * The models Claude Code offers, as its first answer lists them. An alias such as `opus` and the full name it stands for
+ * are one model, named by the full name, which is also what the engine reports for a session.
+ */
+export function parseClaudeCatalog(raw: string): CatalogEntry[] {
+  const rows: unknown = JSON.parse(raw);
+  if (!Array.isArray(rows)) return [];
+  const result = new Map<string, CatalogEntry>();
+  for (const item of rows) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    if (row.value === 'default') continue;
+    const id = typeof row.resolvedModel === 'string' ? row.resolvedModel : row.value;
+    if (!validId(id) || result.has(id)) continue;
+    const supported = Array.isArray(row.supportedEffortLevels) ? row.supportedEffortLevels : [];
+    result.set(id, { id, label: title(row.displayName, id), efforts: levels.filter(e => supported.includes(e)) });
+  }
+  return [...result.values()];
+}
+
+/** Asks the local `claude` for its models. This starts no model session and sends no prompt. */
+export async function readClaudeModels(binary = 'claude', spawnFn?: SpawnFunction): Promise<string> {
+  const transport = new JsonRpcStdioTransport({
+    command: binary,
+    args: ['-p', '--output-format', 'stream-json', '--verbose', '--input-format', 'stream-json', '--await-initialize',
+      '--no-session-persistence', '--setting-sources', '', '--strict-mcp-config'],
+    cwd: homedir(), env: claudeEnvironment(), wire: 'claude-stream', ...(spawnFn ? { spawnFn } : {}),
+  });
+  try {
+    const answer = await transport.request<Record<string, unknown>>('initialize', {}, { timeoutMs: 15_000 });
+    return JSON.stringify(Array.isArray(answer.models) ? answer.models : []);
+  } finally {
+    await transport.close();
+  }
+}
+
+export function claudeModelCatalog(binary?: string, spawnFn?: SpawnFunction) {
+  return modelDiscovery('claude-code', () => readClaudeModels(binary, spawnFn));
+}
+
 // Cache only normalized metadata. Neither CLI needs a project, model session or prompt.
 export function modelDiscovery(adapter: ProductionEngineKind, read: () => Promise<string>) {
   let cached: ModelCatalog | undefined;
@@ -59,7 +101,8 @@ export function modelDiscovery(adapter: ProductionEngineKind, read: () => Promis
   async function discover(): Promise<ModelCatalog> {
     try {
       const text = await read();
-      const models = (adapter === 'agy-acp' ? parseAgyCatalog(text) : parseCodexCatalog(text)).slice(0, 200);
+      const parse = adapter === 'agy-acp' ? parseAgyCatalog : adapter === 'claude-code' ? parseClaudeCatalog : parseCodexCatalog;
+      const models = parse(text).slice(0, 200);
       if (!models.length) throw new Error('empty catalog');
       expires = Date.now() + 300_000;
       return cached = { adapter, status: 'ready', models };

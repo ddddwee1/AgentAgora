@@ -7,6 +7,7 @@ import type { AgentPrincipal, AgoraEvent } from '@agora/protocol';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { AgyAcpAdapter } from '../agy/agy-adapter.js';
 import { CodexAppServerAdapter } from '../codex/codex-adapter.js';
+import { ClaudeCodeAdapter } from '../claude/claude-adapter.js';
 import { type AgentSessionProvider, IsolationRequirementError, SessionCloseTimeoutError } from '../contract.js';
 import { evaluateIsolationCapabilities } from '../isolation.js';
 import { type JsonObject, JsonRpcStdioTransport, type SpawnFunction, type SpawnedProcessLike } from '../json-rpc-stdio.js';
@@ -132,6 +133,45 @@ function makeProviderHarnesses(): ProviderHarness[] {
         return {
           adapter,
           hostSessionId: 'shared-agy',
+          releaseActiveTurn: () => release?.(),
+        };
+      },
+    },
+    {
+      name: 'ClaudeCodeAdapter',
+      async create() {
+        let release: (() => void) | undefined;
+        const { spawnFn } = createFakeSpawn((conn, msg) => {
+          const request = msg.request as JsonObject | undefined;
+          if (msg.type === 'control_request' && request?.subtype === 'initialize') {
+            conn.send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {
+              claude_code_version: '2.1.358', sandbox_enabled: true,
+              models: [{ value: 'opus', resolvedModel: 'claude-opus-5-6', displayName: 'Opus 5.6', supportedEffortLevels: ['high'] }],
+            } } });
+          } else if (msg.type === 'user') {
+            release = () => {
+              conn.send({ type: 'assistant', message: { content: [{ type: 'text', text: 'ok' }] }, parent_tool_use_id: null });
+              conn.send({ type: 'result', subtype: 'success', is_error: false, result: 'ok', terminal_reason: 'completed',
+                user_message_uuids: [msg.uuid], usage: { input_tokens: 1, output_tokens: 1 } });
+            };
+          } else if (msg.type === 'control_request' && request?.subtype === 'interrupt') {
+            conn.send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { still_queued: [] } } });
+            conn.send({ type: 'result', subtype: 'error_during_execution', is_error: true, usage: { input_tokens: 0, output_tokens: 0 } });
+          }
+        });
+        const adapter = new ClaudeCodeAdapter({ spawnFn, env: {} });
+        await adapter.openSession({
+          hostSessionId: 'shared-claude',
+          principal: makePrincipal(),
+          cwd: '/opt/agora-ws/proj-a',
+          permissionMode: 'yolo',
+          systemPrompt: 'sys',
+          model: 'claude-opus-5-6',
+          mcpServers: [],
+        });
+        return {
+          adapter,
+          hostSessionId: 'shared-claude',
           releaseActiveTurn: () => release?.(),
         };
       },
@@ -788,7 +828,7 @@ it('handles an async stdin failure and clears shutdown timers after confirmed pr
   } finally { vi.useRealTimers(); }
 });
 
-// Both engines behind one small script: answers the handshake, keeps turns open and never honours a cancellation.
+// Each engine behind one small script: answers the handshake, keeps turns open and never honours a cancellation.
 const engines = [
   {
     name: 'Codex',
@@ -814,6 +854,18 @@ const engines = [
     },
     ask: { jsonrpc: '2.0', id: 'late', method: 'session/request_permission', params: { sessionId: 'native', options: [] } },
   },
+  {
+    name: 'Claude Code',
+    create: (spawnFn: SpawnFunction) => new ClaudeCodeAdapter({ spawnFn, env: {} }),
+    reply(conn: FakeServerConnection, msg: JsonObject) {
+      if (msg.type === 'control_request' && (msg.request as JsonObject).subtype === 'initialize')
+        conn.send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id,
+          response: { claude_code_version: '2.1.358', sandbox_enabled: true, models: [] } } });
+    },
+    ask: { type: 'control_request', request_id: 'late', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' } } },
+    // Claude Code takes the ID that Agora gives a new session.
+    native: expect.stringMatching(/^[0-9a-f-]{36}$/),
+  },
 ];
 
 const sessionInput = (cwd = '/opt/agora-ws/proj-a') => ({
@@ -833,7 +885,7 @@ for (const engine of engines) {
       await adapter.openSession(sessionInput());
       await adapter.closeSession('host');
       expect(crash).toBeUndefined();
-      expect(connections[0]!.received.some((msg) => msg.id === 'late')).toBe(false);
+      expect(connections[0]!.received.some((msg) => msg.id === 'late' || (msg.response as JsonObject | undefined)?.request_id === 'late')).toBe(false);
       await adapter.openSession(sessionInput());
       expect(connections).toHaveLength(2);
       await adapter.closeSession('host');
@@ -847,7 +899,7 @@ for (const engine of engines) {
         : spawnFn(command, args, options));
       await expect(adapter.openSession(sessionInput())).rejects.toThrow(/ENOENT/);
       missing = false;
-      await expect(adapter.openSession(sessionInput())).resolves.toMatchObject({ nativeSessionId: 'native' });
+      await expect(adapter.openSession(sessionInput())).resolves.toMatchObject({ nativeSessionId: 'native' in engine ? engine.native : 'native' });
       expect(connections).toHaveLength(1);
       await adapter.closeSession('host');
     });

@@ -6,6 +6,7 @@ import { invalid } from '../support.js';
 const stock = {
   'codex-app-server': ['gpt-6.2-sol', 'gpt-6.3-astra'],
   'agy-acp': ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen'],
+  'claude-code': ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5-2'],
 } as const;
 const normalize = (text: string) => text.toLowerCase().replace(/[\s_-]+/g, '');
 function entries(catalogs: readonly ModelCatalog[]) {

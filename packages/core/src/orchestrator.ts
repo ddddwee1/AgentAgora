@@ -9,7 +9,7 @@ import type {
   ActorKey, AgentPrincipal, AgoraEvent, Artifact, ChannelMessage, EngineKind, InboxReconcileAction,
   McpServerSpec, PersistentWorkspaceEvent, ResolvedAgoraConfig, WaveRunSummary, WorkspaceSnapshot,
 } from '@agora/protocol';
-import { ConcurrencyConfigSchema, formatAgentActorKey, formatUserActorKey, nativeAllowOptions, parseAgoraConfig } from '@agora/protocol';
+import { ConcurrencyConfigSchema, EnginesSchema, formatAgentActorKey, formatUserActorKey, nativeAllowOptions, parseAgoraConfig } from '@agora/protocol';
 import { ApprovalHub, type UserInputPolicy } from './approvals/approval-hub.js';
 import { isQuery } from './approvals/query-command.js';
 import { type Clock, SystemClock } from './clock.js';
@@ -173,7 +173,10 @@ export class AgoraOrchestrator {
         }
       },
     });
-    const config = options.config ?? this.store.getSetting<ResolvedAgoraConfig>('config') ?? parseAgoraConfig({});
+    // A configuration saved by an earlier release lacks the engines added since: they take their defaults.
+    const saved = this.store.getSetting<ResolvedAgoraConfig>('config');
+    const engines = saved && EnginesSchema.safeParse(saved.engines ?? {});
+    const config = options.config ?? (saved ? { ...saved, ...(engines?.success ? { engines: engines.data } : {}) } : parseAgoraConfig({}));
     this.effectiveConfig = {...config, runtime: {...config.runtime, concurrency:ConcurrencyConfigSchema.parse(config.runtime.concurrency)}};
     this.policyGate = new PolicyGate(this.store);
     this.lockManager = new DirectoryWriteLockManager(this.store, this.clock);

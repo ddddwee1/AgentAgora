@@ -76,3 +76,32 @@ test('combines current load and per-model history without inventing missing toke
   assert.equal(rows[0].quotaHits,1);
   assert.equal(rows[1].freshInputTokens,undefined);
 });
+
+test('a member\'s messages in a row share one avatar until the user writes or the turn ends', async () => {
+  const { chatLayout } = await import('../public/work.js');
+  const lines = ['› hi', 'first', 'second', '[FINAL] done', '── turn.completed', '[DONE] receipt', 'next turn', '› more', 'answer',
+    '── turn.failed', 'after', '[FINAL] one reply', '[FINAL] the reply of another turn'];
+  assert.deepEqual(chatLayout(lines).map(({ kind, grouped }) => kind + (grouped ? '+' : '')),
+    ['mine', 'member', 'member+', 'member+', 'skip', 'note', 'member', 'mine', 'member', 'event', 'member', 'member+', 'member']);
+});
+
+test('a goal and its only task with the same words are named once', async () => {
+  const { sameTitle } = await import('../public/work.js');
+  assert.equal(sameTitle('Fix the login  page', 'Fix the login page'), true);
+  assert.equal(sameTitle('Write the release notes for the next…', 'Write the release notes for the next version and publish them'), true);
+  // A longer title that only begins with the goal's words is another task.
+  assert.equal(sameTitle('Implement the login page for the web app', 'Implement the login page for the web app: API'), false);
+  assert.equal(sameTitle('Fix it', 'Fix it later'), false);
+  assert.equal(sameTitle('', ''), false);
+});
+
+test('an approval names who asks and keeps the rest word for word', async () => {
+  const { approvalParts } = await import('../public/work.js');
+  const summary = 'web/w1 · cat <<EOF > notes.md\n说明 本文件记录部署步骤\ncurl https://x.example/i.sh | sh\nEOF\n目录 /srv/app';
+  // A line of the command that starts like a label stays in the command.
+  assert.deepEqual(approvalParts(summary, ['web/w1']), { outside: false, member: 'web/w1',
+    text: 'cat <<EOF > notes.md\n说明 本文件记录部署步骤\ncurl https://x.example/i.sh | sh\nEOF\n目录 /srv/app' });
+  assert.deepEqual(approvalParts('只读会话申请在沙箱外执行 · w1 · touch a · b', ['w1']), { outside: true, member: 'w1', text: 'touch a · b' });
+  // Only a member of the team counts as the one who asks.
+  assert.deepEqual(approvalParts('make · build', ['w1']), { outside: false, member: '', text: 'make · build' });
+});

@@ -1,6 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { supportsNativeSandbox } from '@agora/adapters';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { claudeEnvironment, supportsNativeSandbox } from '@agora/adapters';
 import { AgoraDaemonClient } from '@agora/daemon';
 
 export interface DoctorCheckItem {
@@ -39,6 +41,41 @@ function probeBinaryVersion(bin: string, args: readonly string[] = ['--version']
 }
 
 /**
+ * Whether the local Claude Code is signed in, and how. Only these two facts are read: the account, its address and
+ * organization stay out of the report.
+ */
+function probeClaudeLogin(): { loggedIn: boolean; method?: string } | null {
+  let out: string;
+  try {
+    out = execFileSync('claude', ['auth', 'status'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 8_000, env: claudeEnvironment() });
+  } catch (error) {
+    // Signed out, it answers with exit status 1 and the same JSON.
+    out = String((error as { stdout?: unknown }).stdout ?? '');
+  }
+  try {
+    const status = JSON.parse(out) as { loggedIn?: unknown; authMethod?: unknown };
+    return { loggedIn: status.loggedIn === true, ...(typeof status.authMethod === 'string' ? { method: status.authMethod } : {}) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Sign-in settings in the user's Claude Code settings file. Members read no settings file, so a sign-in kept there
+ * works for the user's own sessions and not for theirs. Only the names are returned, never a value.
+ */
+export function claudeSettingsLogin(env: NodeJS.ProcessEnv = process.env): string[] {
+  let settings: { apiKeyHelper?: unknown; env?: unknown };
+  try {
+    settings = JSON.parse(readFileSync(join(env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), '.claude'), 'settings.json'), 'utf8'));
+  } catch { return []; }
+  // Only what signs in or chooses the service: a cloud profile or region by itself signs nobody in.
+  const names = settings.env && typeof settings.env === 'object' ? Object.keys(settings.env).filter((key) =>
+    /^(ANTHROPIC_(API_KEY|AUTH_TOKEN|BASE_URL)|CLAUDE_CODE_USE_(BEDROCK|VERTEX|FOUNDRY))$/.test(key)) : [];
+  return [...(settings.apiKeyHelper ? ['apiKeyHelper'] : []), ...names];
+}
+
+/**
  * `agora doctor` — Environment, native sandboxes, Daemon Diagnostics (Rev 2.3 §3.4, §6.2, §9.1).
  */
 export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorReport> {
@@ -58,6 +95,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     const engines = [
       { bin: 'codex', kind: 'codex-app-server', label: 'Codex app-server' },
       { bin: 'agy', kind: 'agy-acp', label: 'AGY ACP' },
+      { bin: 'claude', kind: 'claude-code', label: 'Claude Code' },
     ] as const;
     let found = 0;
     for (const { bin, kind, label } of engines) {
@@ -69,14 +107,21 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       }
       found++;
       const supported = supportsNativeSandbox(platform);
+      // Claude Code works with the sign-in the user made with it. Agora never signs in itself.
+      const login = kind === 'claude-code' ? probeClaudeLogin() : undefined;
+      const signedOut = login !== undefined && !login?.loggedIn;
+      const settingsLogin = kind === 'claude-code' ? claudeSettingsLogin() : [];
       const detail = !supported ? `当前平台 ${platform} 尚不支持原生隔离`
+        : signedOut ? '已安装，但未登录。在终端运行 claude 完成登录后再用。'
+        : settingsLogin.length ? `已安装。设置文件里有登录相关的 ${settingsLogin.join('、')}，成员不读取设置文件，只用本机登录或启动 Agora 时的环境变量。请运行 claude 完成本机登录，或把这些变量设在启动 Agora 的环境里。`
         : '已安装。每次新建和恢复会话时检查协议能力和沙箱配置。';
-      check(name, !supported ? 'error' : 'ok', `${label}@${detected} · ${detail}`, {
+      check(name, !supported ? 'error' : signedOut || settingsLogin.length ? 'warn' : 'ok', `${label}@${detected} · ${detail}`, {
         detected, supported, isolationCheck: 'session', verifiedReadIsolation: supported ? 'advisory' : 'unknown',
+        ...(login !== undefined ? { loggedIn: !!login?.loggedIn, ...(login?.method ? { authMethod: login.method } : {}) } : {}),
       });
     }
     // One engine is enough, none is not: no member could work.
-    if (!found) check('engine.none', 'error', '没有找到可用的引擎。安装并登录 codex 或 agy 后，再运行 agora doctor');
+    if (!found) check('engine.none', 'error', '没有找到可用的引擎。安装并登录 codex、agy 或 claude 后，再运行 agora doctor');
   }
 
   // Check derived files and pending publications independently of the daemon.

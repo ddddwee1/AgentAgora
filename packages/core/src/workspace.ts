@@ -43,7 +43,7 @@ export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: str
   if (firstOpen && !config) {
     const supplied = options.configFile || existsSync(file);
     const raw = supplied ? YAML.parse(readFileSync(file, 'utf8'), { maxAliasCount: MAX_YAML_ALIAS_COUNT }) : {};
-    config = workspaceModels(raw, (['agy-acp', 'codex-app-server'] as const).filter(e => providers[e]));
+    config = workspaceModels(raw, (['agy-acp', 'codex-app-server', 'claude-code'] as const).filter(e => providers[e]));
   }
   const org = new AgoraOrchestrator({ ...options, config });
   const { store, topologyManager, config: effective } = org;
@@ -262,10 +262,14 @@ export class UserWorkspace {
         if (input.requestedWorkerIds) org.ensureRequestedWorkers(wave.waveId, manager, input.requestedWorkerIds, {}, id);
         let assignee = manager.agentId;
         if (input.worker || (!input.chief && manager.role === 'chief')) {
-          const selected = input.worker && (input.worker.includes('/') ? input.worker : id + '/' + input.worker);
+          // A member keeps the name it was given: `worker add` and requested members take it as typed, a configuration
+          // file puts the project in front. Either finds the member, its exact name first.
+          const selected = input.worker && (input.worker.includes('/') ? [input.worker] : [input.worker, id + '/' + input.worker]);
           const candidates = store.listPrincipals().filter(p => p.active && p.projectId === id && p.role === 'worker' &&
-            (!p.ownerWaveId || p.ownerWaveId === wave.waveId) && (!selected || p.agentId === selected));
-          if (candidates.length === 1) assignee = candidates[0]!.agentId;
+            (!p.ownerWaveId || p.ownerWaveId === wave.waveId) && (!selected || selected.includes(p.agentId)));
+          const exact = candidates.filter(p => p.agentId === input.worker);
+          const chosen = exact.length === 1 ? exact : candidates;
+          if (chosen.length === 1) assignee = chosen[0]!.agentId;
           else if (selected || input.worktree) invalid('WORKER_REQUIRED', '请指定一位本项目的活跃成员');
         }
         const inline = assignee === chief.agentId;

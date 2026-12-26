@@ -15,7 +15,7 @@ function tool(name:string,description:string,fields:Record<string,Property>,requ
 }
 
 const member = {type:'object',additionalProperties:false,properties:{
-  id:{type:'string'},text:{type:'string'},repoWrite:{type:'boolean'},adapter:choices('codex-app-server','agy-acp'),model:{type:'string'},effort:{type:'string'},
+  id:{type:'string'},text:{type:'string'},repoWrite:{type:'boolean'},adapter:choices('codex-app-server','agy-acp','claude-code'),model:{type:'string'},effort:{type:'string'},
 }};
 const members = {type:'array',minItems:1,items:member};
 const context = tool('agora_context','默认当前任务和近期引用。assignment 查本人任务，channel 查本频道，results 查交付和构建，resources 查资源占用，evidenceRef 取正文，offset 和 limit 可分段。',
@@ -63,7 +63,7 @@ function configure(role:AgentRole) {
   return tool('agora_configure',chief ? '管理团队与模型。用 yaml 预览或应用整体设置。' : '管理本项目成员。',
     {action:choices('list','create','update','remove',...(chief ? ['preview','apply'] : [])),
       ...(chief ? {yaml:'string',projectId:'string',rootDir:'string',name:'string'} : {}),
-      agent:'string',active:'boolean',adapter:choices('codex-app-server','agy-acp'),model:'string',effort:'string'},['action']);
+      agent:'string',active:'boolean',adapter:choices('codex-app-server','agy-acp','claude-code'),model:'string',effort:'string'},['action']);
 }
 
 export function sessionCatalog(role:AgentRole, profile:Profile, opts:Options={}):McpToolDescriptor[] {

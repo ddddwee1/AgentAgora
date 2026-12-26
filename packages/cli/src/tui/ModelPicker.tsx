@@ -3,6 +3,7 @@ import { Box, Text, useInput, usePaste } from 'ink';
 import type { ModelCatalog, ModelChoice, ProductionEngineKind, WorkspaceSnapshot } from '@agora/protocol';
 import type { BindMouse } from './mouse.js';
 import { truncateToDisplayWidth as fit } from './text-width.js';
+import { Brand, Button, Hints, Segment } from './widgets.js';
 
 export type PickerTarget = { id: string; profile: boolean; consult?: boolean; current: ModelChoice };
 export type CatalogReader = (adapter: ProductionEngineKind, refresh?: boolean) => Promise<ModelCatalog>;
@@ -18,12 +19,16 @@ interface Props {
   apply(line: string, edit: boolean): void;
 }
 
-const codex = 'codex-app-server', agy = 'agy-acp';
-const title = (adapter: ProductionEngineKind) => adapter === codex ? 'Codex' : 'Gemini · AGY';
+const codex = 'codex-app-server', agy = 'agy-acp', claude = 'claude-code';
+const engines = [codex, agy, claude] as const;
+const title = (adapter: ProductionEngineKind) => adapter === codex ? 'Codex' : adapter === claude ? 'Claude Code' : 'Gemini · AGY';
+const short = (adapter: ProductionEngineKind) => adapter === codex ? 'Codex' : adapter === claude ? 'Claude' : 'AGY';
+/** The engine default in the workspace's profiles. */
+const scope = (adapter: ProductionEngineKind) => adapter === codex ? 'codex' : adapter === claude ? 'claude' : 'gemini';
 
 export function ModelPicker({ target, profiles, cols, rows, bind, read, close, apply }: Props) {
   const { id, current, profile, consult } = target;
-  const fixed = profile && (id === 'codex' || id === 'gemini');
+  const fixed = profile && (id === 'codex' || id === 'gemini' || id === 'claude');
   const [adapter, setAdapter] = useState(current.adapter);
   const [query, setQuery] = useState('');
   const [choice, setChoice] = useState<string>();
@@ -32,7 +37,7 @@ export function ModelPicker({ target, profiles, cols, rows, bind, read, close, a
   const [catalog, setCatalog] = useState<ModelCatalog>();
   const width = cols - 4;
   const capacity = rows - 11;
-  const initial = current.adapter === adapter ? current : profiles?.[adapter === codex ? 'codex' : 'gemini'];
+  const initial = current.adapter === adapter ? current : profiles?.[scope(adapter)];
 
   useEffect(() => {
     let active = true;
@@ -50,7 +55,7 @@ export function ModelPicker({ target, profiles, cols, rows, bind, read, close, a
     setRefresh(0);
     setChoice(undefined);
     setQuery('');
-    setPreferred(kind === current.adapter ? current.effort : profiles?.[kind === codex ? 'codex' : 'gemini']?.effort);
+    setPreferred(kind === current.adapter ? current.effort : profiles?.[scope(kind)]?.effort);
     setAdapter(kind);
   };
   const reload = () => { if (catalog) { setCatalog(undefined); setRefresh(v => v + 1); } };
@@ -86,7 +91,7 @@ export function ModelPicker({ target, profiles, cols, rows, bind, read, close, a
     else if (key.ctrl && input === 'r') reload();
     else if (key.ctrl && input === 'e') manual();
     else if (key.ctrl && input === 'u') search('');
-    else if (key.tab) selectEngine(adapter === codex ? agy : codex);
+    else if (key.tab) selectEngine(engines[(engines.indexOf(adapter as typeof engines[number]) + 1) % engines.length]!);
     else if (key.upArrow || key.downArrow) move(key.upArrow ? -1 : 1);
     else if (key.pageDown || key.pageUp) move(key.pageDown ? capacity : -capacity);
     else if (key.leftArrow || key.rightArrow) {
@@ -99,49 +104,51 @@ export function ModelPicker({ target, profiles, cols, rows, bind, read, close, a
   });
   usePaste(text => search(query + text));
 
-  const button = (label: string, click: () => void, on = false, confirmId?: string) =>
-    <Box key={label} height={1} flexShrink={0} ref={bind({ click, confirmId })}>
-      <Text color={on ? 'black' : 'cyan'} backgroundColor={on ? 'cyan' : undefined}>
-        {on ? ' ' + label + ' ' : '[' + label + ']'}
-      </Text>
-    </Box>;
+  const button = (label: string, click: () => void, confirmId?: string, tone?: string) =>
+    <Button key={label} bind={bind} label={label} click={click} confirmId={confirmId} tone={tone} />;
+  const segment = (label: string, click: () => void, on: boolean) =>
+    <Segment key={label} bind={bind} label={label} click={click} selected={on} />;
   const hint = !catalog ? '正在读取本机模型目录…' : catalog.status === 'missing' ? '本机未安装此引擎' :
     catalog.status === 'unavailable' ? '目录暂不可用，按 Ctrl+R 重试或 Ctrl+E 手动输入' :
     catalog.status === 'stale' ? '刷新失败，暂时使用上次的目录' : !options.length ? '未找到匹配的模型' :
     !row ? '当前型号未列出，请选择或保留原配置' : needsLevel ? '该型号不支持 ' + preferred + '，请选择强度' : (index + 1) + ' / ' + options.length + ' · ' + row.label;
   return <Box flexDirection="column" width={cols} height={rows} paddingX={1}>
-    <Box height={1}><Text backgroundColor="cyan" color="black" bold> AGORA </Text>
-      <Text bold>{fit('  ' + (consult ? '邀请审阅者' : profile ? '编辑预设' : '更换型号') + ' · ' + id, cols - 10)}</Text>
+    <Box height={1} columnGap={2}><Brand />
+      <Text bold wrap="truncate-end">{fit((consult ? '邀请审阅者' : profile ? '编辑预设' : '更换型号') + ' · ' + id, cols - 12)}</Text>
     </Box>
-    <Box height={1} columnGap={1}>
-      {fixed ? <Text color="cyan">{title(adapter)}</Text> :
-        [codex, agy].map(k => button(k === codex ? 'Codex' : 'AGY', () => selectEngine(k as ProductionEngineKind), k === adapter))}
-      {button('刷新', reload)}{button('手动', manual)}{button('返回', close)}
+    <Box height={1} columnGap={1} overflow="hidden">
+      {fixed ? <Text bold color="cyan">{title(adapter)}</Text> :
+        engines.map(k => segment(short(k), () => selectEngine(k), k === adapter))}
+      <Box flexGrow={1} />
+      {/* Narrow, Ctrl+R and Ctrl+E stand in for the first two. */}
+      <Box height={1} columnGap={2}>{cols >= 56 && button('刷新', reload)}{cols >= 56 && button('手动', manual)}{button('返回', close)}</Box>
     </Box>
     <Text wrap="truncate-end" dimColor>{fit('当前 · ' + [current.model, current.effort].filter(Boolean).join(' · '), width)}</Text>
-    <Text wrap="truncate-end">{fit('搜索 › ' + (query || '直接输入名称或型号'), width)}</Text>
+    <Text wrap="truncate-end"><Text color="cyan">{'搜索 › '}</Text>
+      {query ? fit(query, width - 7) : <Text dimColor>{fit('直接输入名称或型号', width - 7)}</Text>}</Text>
     <Box height={capacity + 2} flexDirection="column" borderStyle="round" borderColor="gray"
       ref={bind({ wheel: direction => move(-direction) })}>
       {options.slice(start, start + capacity).map((m, i) => {
         const on = i + start === index;
         return <Box height={1} key={m.id} ref={bind({ click: () => setChoice(m.id) })}>
           <Text color={on ? 'black' : undefined} backgroundColor={on ? 'cyan' : undefined} bold={on}>
-            {fit((on ? ' › ' : '   ') + m.id + (width > 55 ? '    ' + m.label : ''), width)}
+            {fit((on ? ' › ' : '   ') + m.id, width - (width > 55 ? 24 : 0))}
+            {width > 55 && <Text dimColor={!on}>{fit('  ' + m.label, 24)}</Text>}
           </Text>
         </Box>;
       })}
     </Box>
     <Text color={catalog?.status === 'ready' ? 'gray' : 'yellow'} wrap="truncate-end">{fit(hint, width)}</Text>
-    <Box height={1}>
-      {efforts.length ? efforts.map(e => button(e, () => setPreferred(e), e === level)) :
+    <Box height={1} columnGap={1} overflow="hidden">
+      {efforts.length ? <>{cols >= 50 && <Text dimColor>强度</Text>}{efforts.map(e => segment(e, () => setPreferred(e), e === level))}</> :
         <Text dimColor>{row ? '引擎未列出可选强度' : '思考强度随型号变化'}</Text>}
     </Box>
     <Text color="green" wrap="truncate-end">{fit(exact ? '选定 · ' + [exact, level].filter(Boolean).join(' · ') : '未选择新型号', width)}</Text>
-    <Box height={1} columnGap={1}>
-      {exact && !needsLevel && button(consult ? '写审阅要求' : '保存设置', save, false, prefix + ':' + exact + ':' + level)}
-      {!fixed && button(consult ? '项目预设' : profile ? '跟随引擎' : '跟随预设', inherit, false, 'inherit:' + prefix)}
-      {button('取消', close)}
+    <Box height={1} columnGap={2}>
+      {exact && !needsLevel && button(consult ? 'Enter 写审阅要求' : 'Enter 保存设置', save, prefix + ':' + exact + ':' + level, 'green')}
+      {!fixed && button(consult ? '项目预设' : profile ? '跟随引擎' : '跟随预设', inherit, 'inherit:' + prefix)}
+      {button('Esc 取消', close, undefined, 'gray')}
     </Box>
-    <Text dimColor wrap="truncate-end">{fit('↑↓ 型号  ←→ 强度  Enter ' + (consult ? '继续' : '保存') + '  Esc 返回  Tab 引擎  Ctrl+E 手动', width)}</Text>
+    <Hints width={width} items={[['↑↓', '型号'], ['←→', '强度'], ['Tab', '引擎'], ['Ctrl+E', '手动输入'], ['Ctrl+R', '刷新']]} />
   </Box>;
 }

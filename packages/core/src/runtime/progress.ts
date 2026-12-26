@@ -37,7 +37,7 @@ export function recordProgress(store: WorkspaceStateStore, taskId: string | unde
 // Only these labels reach the timeline. Never retain a shell command, URL,
 // credential, file path, raw tool response or reasoning text for display.
 export function operation(name:string, input?:unknown) {
-  const tool = name.match(/^(?:Run mcp_agora_|agora::|Run )?(agora_(?:board|context|library|collaborate|check|commit|handoff|configure))$/)?.[1];
+  const tool = name.match(/^(?:Run mcp_agora_|agora::|mcp__agora__|Run )?(agora_(?:board|context|library|collaborate|check|commit|handoff|configure))$/)?.[1];
   if (tool) return tool;
   const raw=input && typeof input==='object' ? input as Record<string,unknown> : {};
   const text=[name,raw.command,raw.CommandLine,raw.cmd].filter(x=>typeof x==='string').join(' ');
@@ -48,8 +48,9 @@ export function operation(name:string, input?:unknown) {
     /\b(git)\b/i.test(text) ? '版本管理' : '';
   if (remote) return '远端'+(step||'执行');
   if (step) return step;
-  if (/file_change|apply_patch|write_file|edit_file/i.test(name)) return '修改文件';
-  if (/^(?:file |read_file|view_file|rg |cat |grep )/i.test(name)) return '查阅资料';
+  // Claude Code names its tools by one word.
+  if (/file_change|apply_patch|write_file|edit_file|^(?:Write|Edit|MultiEdit|NotebookEdit)$/i.test(name)) return '修改文件';
+  if (/^(?:file |read_file|view_file|rg |cat |grep )|^(?:Read|Glob|Grep|WebSearch|WebFetch)$/i.test(name)) return '查阅资料';
   return '工具执行';
 }
 

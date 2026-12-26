@@ -79,10 +79,10 @@ export class RoleScopedMcpRouter {
     this.authenticate(token);
     const choices = name==='agora_configure' ? [args] : name==='agora_collaborate'
       ? [args.members,args.team].flatMap(v=>Array.isArray(v)?v:[]) : [];
-    const engines = new Set<'codex-app-server'|'agy-acp'>();
+    const engines = new Set<'codex-app-server'|'agy-acp'|'claude-code'>();
     for (const m of choices) if (typeof m?.model==='string') {
-      if (m.adapter!=='agy-acp') engines.add('codex-app-server');
-      if (m.adapter!=='codex-app-server') engines.add('agy-acp');
+      for (const engine of ['codex-app-server','agy-acp','claude-code'] as const)
+        if (m.adapter===undefined || m.adapter===engine) engines.add(engine);
     }
     if (engines.size) {
       await Promise.allSettled([...engines].map(engine=>this.orchestrator.models.discover(engine)));

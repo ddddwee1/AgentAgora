@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -65,5 +65,44 @@ describe('the receipt of a discarded copy', () => {
       .toBe('wt-1 · 副本已丢弃。未合并的改动（含未提交的部分）保存在分支 agora/core/t/wt-1，不需要时运行 git branch -D agora/core/t/wt-1');
     expect(commandReceipt(['worktree', 'discard', 'wt-1'], JSON.stringify({ worktree, keptBranch: null, savedChanges: false })))
       .toBe('wt-1 · 副本已丢弃，没有未合并的改动');
+  });
+});
+
+describe('agora doctor and Claude Code', () => {
+  it('warns about a Claude Code that is installed but signed out, and names no account', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agora-doctor-'));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    symlinkSync(execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim(), join(dir, 'git'));
+    writeFileSync(join(dir, 'claude'), '#!/bin/sh\n[ "$1" = auth ] && echo \'{"loggedIn":false,"authMethod":"none","email":"someone@example.invalid"}\' && exit 1\necho "2.1.358 (Claude Code)"\n', { mode: 0o700 });
+    vi.stubEnv('PATH', dir);
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const report = await runDoctor({});
+    const claude = report.checks.find((c) => c.name === 'engine.claude-code');
+    expect(claude).toMatchObject({ status: 'warn', metadata: { detected: '2.1.358', loggedIn: false, authMethod: 'none' } });
+    expect(claude?.detail).toContain('未登录');
+    expect(JSON.stringify(report)).not.toContain('someone@example.invalid');
+  });
+
+  it('warns that a sign-in kept in the settings file does not reach members, naming no value', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agora-doctor-'));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    symlinkSync(execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim(), join(dir, 'git'));
+    writeFileSync(join(dir, 'claude'), '#!/bin/sh\n[ "$1" = auth ] && echo \'{"loggedIn":true,"authMethod":"apiKeyHelper"}\' && exit 0\necho "2.1.358 (Claude Code)"\n', { mode: 0o700 });
+    const config = join(dir, 'config');
+    mkdirSync(config);
+    const secret = 'sk-' + Math.random().toString(36).slice(2);
+    writeFileSync(join(config, 'settings.json'), JSON.stringify({ apiKeyHelper: '/srv/bin/key ' + secret,
+      env: { ANTHROPIC_API_KEY: secret, ANTHROPIC_BASE_URL: 'https://gateway.example.invalid', EDITOR: 'vim', AWS_PROFILE: 'work' } }));
+    vi.stubEnv('PATH', dir);
+    vi.stubEnv('CLAUDE_CONFIG_DIR', config);
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const report = await runDoctor({});
+    const claude = report.checks.find((c) => c.name === 'engine.claude-code');
+    expect(claude?.status).toBe('warn');
+    expect(claude?.detail).toContain('apiKeyHelper、ANTHROPIC_API_KEY、ANTHROPIC_BASE_URL');
+    expect(claude?.detail).not.toContain('EDITOR');
+    // A cloud profile by itself signs nobody in.
+    expect(claude?.detail).not.toContain('AWS_PROFILE');
+    expect(JSON.stringify(report)).not.toContain(secret);
   });
 });

@@ -44,10 +44,16 @@ export async function gitRead(cwd: string, args: string[], signal?: AbortSignal)
   return stdout;
 }
 
+/**
+ * Claude Code writes a file through a folder of its own beside the work, and a write it could not finish leaves its
+ * temporary file there. Such a file is no change of the member's.
+ */
+export const ENGINE_SCRATCH = ':(exclude,glob)**/.claude/.cc-writes/**';
+
 export async function observeCheckout(cwd: string, signal?: AbortSignal) {
   try {
     const raw = await gitRead(cwd, ['status', '--porcelain=v2', '--branch', '--no-ahead-behind',
-      '--no-renames', '--untracked-files=all', '-z', '--', '.'], signal);
+      '--no-renames', '--untracked-files=all', '-z', '--', '.', ENGINE_SCRATCH], signal);
     const records = raw.split('\0');
     const oid = records.find(s => s.startsWith('# branch.oid '))?.slice(13);
     const files = records.filter(line => line && !line.startsWith('# '));

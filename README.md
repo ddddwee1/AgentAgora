@@ -1,6 +1,6 @@
 # AgentAgora
 
-在一个终端里管理多个本地项目。Chief 可以亲自执行、直接邀请 Worker，也可以让项目 PM 组织分工。支持 Codex、AGY，也可以只安装其中一种。
+在一个终端里管理多个本地项目。Chief 可以亲自执行、直接邀请 Worker，也可以让项目 PM 组织分工。支持 Codex、AGY 和 Claude Code，安装其中任意一种即可。
 
 要在本仓库开发 Agora 本身，请直接看 [用 Agora 开发 Agora](#用-agora-开发-agora)。要从手机或另一台电脑操作本地会话，请看 [Remote 网页控制](#remote-网页控制)。
 
@@ -52,6 +52,16 @@ agora auto "更新快速入门" --chief
 
 AGY 新建和恢复会话时直接加载 Agora 按角色提供的工具定义，其他 MCP 服务沿用原本的加载方式。
 
+### Claude Code
+
+安装 Claude Code 后，在终端运行一次 `claude` 完成登录，Agora 即可使用它。Agora 不提供 Claude 登录，也不经手账号、令牌或订阅额度：成员会话由你本机已登录的 `claude` 执行，用量计入该账号，并遵循该账号的使用条款。`agora doctor` 检查 Claude Code 是否安装和登录，只读取登录状态与方式，不记录账号信息。
+
+- 成员会话不加载 Claude Code 的设置文件。你的和项目的 `settings.json`、hooks、插件与 MCP 配置都不生效，以免放宽成员的权限。登录方式写在 `settings.json` 里（`apiKeyHelper` 或 `env`）时，成员用不上，`agora doctor` 会提示，请改用本机登录，或把这些环境变量设在启动 Agora 的环境里。项目的 `CLAUDE.md` 和 `.claude/CLAUDE.md`（从仓库根目录到工作目录逐层）由 Agora 读入成员的说明，指向仓库外的链接不读。成员只连接 Agora 的工具服务。
+- 成员用文件工具修改的每个文件都先经 Agora 检查：按链接实际指向的位置判断是否在工作副本内，路径须是规范的绝对路径。副本内的修改直接放行，不需要审批。Git 的内部文件（`.git` 下的配置、钩子等）一律不能用文件工具改写，以免下次运行 Git 时执行被植入的命令。
+- 命令在 Claude Code 的原生沙箱中运行。写入限于本任务的工作副本、`/tmp` 和 `$TMPDIR`，项目不要放在这些临时目录下。沙箱可以访问所有网站，但读不到 SSH、云服务等凭据文件，需要这些凭据的远端操作请交给 Codex 或 AGY 成员。
+- 成员不写入 Claude Code 的自动记忆。会话记录照常保存在 `~/.claude/projects`，Daemon 重启后可以接着原会话继续。
+- 账号用量达到上限时，Agora 暂停并提示预计恢复时间；登录失效时提示重新运行 `claude` 登录。两者都不会自动换模型，除非成员配置了备用模型。
+
 AGY 或 Codex 自动升级后，只要协议和所需权限能力仍然兼容，就可以继续使用，无需同步更新 Agora。`agora doctor` 显示本机安装情况和平台支持，版本号仅用于诊断。新建和恢复会话时会自动检查协议与沙箱设置，不额外发送模型消息。
 
 如果任务提示“本轮未发送给模型”，可在任务详情查看原因。请先确认本机引擎支持当前权限模式和沙箱设置，处理后重新发送一次。Agora 不会自动重发，也不会切换到其他模型。
@@ -96,7 +106,7 @@ AGY 的配额耗尽通知无论单独返回，还是接在半截正文之后，A
 
 **只在你信任的工作区内运行 Agora。** 默认使用 `yolo`，执行成员可以在授权目录内跨包修改和构建。要让整个工作区只读，在配置文件的 `runtime` 中设置 `defaultPermissionMode: plan`。单次只读用 `--read-only`。
 
-两种模式下，Chief、PM、Worker 和审阅者都可以联网核实资料和检查获准的远端环境。Codex 在文件沙箱内联网。AGY 的终端沙箱支持网页访问，SSH 等命令可能需要单次沙箱外执行。Agora 会提示模型首次就申请，默认 `yolo` 可自动批准。此时命令使用本机账号权限。
+两种模式下，Chief、PM、Worker 和审阅者都可以联网核实资料和检查获准的远端环境。Codex 在文件沙箱内联网。AGY 的终端沙箱支持网页访问，SSH 等命令可能需要单次沙箱外执行。Agora 会提示模型首次就申请，默认 `yolo` 可自动批准。此时命令使用本机账号权限。Claude Code 的命令沙箱可以访问所有网站，网页搜索和网页读取无需批准，但不能在沙箱外执行，也读不到 SSH 等凭据。
 
 只读会话申请在沙箱外执行命令时，能确认只做查询的命令（如 `ls`、`rg`、`git status` 和普通的 `ssh`）自动批准，其他命令等你决定。5 分钟无人处理即拒绝，本轮后续的同类申请也直接拒绝，不再逐个等待。工作区设为 `plan` 时，引擎的每项申请都等你决定。`ssh` 在服务器上执行的内容无法从本机判断，远端只读操作还应使用只有查询权限的远端账号。
 
@@ -359,7 +369,7 @@ runtime:
 
 > 请 main/gemini 实现，main/gpt 只读复核。复查聚焦上次阻塞项和新改动，最终版本跑一次完整验证。
 
-在 `yolo` 下，AGY 和 Codex 可自动调用内置 Agora 桥接服务。工具仍受当前角色、任务范围和已登记的脚本约束。只读轮次不授权提交。提交仍需持有该任务的目录写锁。受限环境中的 Unix 套接字测试若报 `listen EPERM`，应记录受限项并在本机复验，不能把它算作通过。发布前可用自开发模式的「升级」在独立目录跑完整测试。
+在 `yolo` 下，AGY、Codex 和 Claude Code 可自动调用内置 Agora 桥接服务。工具仍受当前角色、任务范围和已登记的脚本约束。只读轮次不授权提交。提交仍需持有该任务的目录写锁。受限环境中的 Unix 套接字测试若报 `listen EPERM`，应记录受限项并在本机复验，不能把它算作通过。发布前可用自开发模式的「升级」在独立目录跑完整测试。
 
 ## 工作区和模型
 
@@ -367,9 +377,9 @@ runtime:
 
 模型选择以界面、命令参数和协作请求中的 `members` 为准。用自然语言指定型号时，Chief 负责把要求写入派单。运行时不会根据正文中偶然出现的型号改绑成员。需要锁定选项时请使用模型面板或 `/consult --model`。
 
-网页和 TUI 从本机 Codex、AGY 读取可用模型。先选引擎，再选型号和思考强度。确认前可核对完整的模型 ID。AGY 将不同强度列为多个 ID 时，选择器会将它们合并成一项，并按所选强度提交对应的原始 ID。
+网页和 TUI 从本机 Codex、AGY 和 Claude Code 读取可用模型。先选引擎，再选型号和思考强度。确认前可核对完整的模型 ID。AGY 将不同强度列为多个 ID 时，选择器会将它们合并成一项，并按所选强度提交对应的原始 ID。
 
-- 网页打开「模型」→「更换型号」。可以按名称或 ID 搜索、刷新列表、手动输入，或选择「跟随预设」。在「引擎与角色预设」里可分别配置 Codex、Gemini、Chief、PM 和 Worker。
+- 网页打开「模型」→「更换型号」。可以按名称或 ID 搜索、刷新列表、手动输入，或选择「跟随预设」。在「引擎与角色预设」里可分别配置 Codex、Gemini、Claude、Chief、PM 和 Worker。
 - TUI 按 `3` 选成员，再按 Enter 或点击「更换型号」。按 `p` 后点预设或按对应数字。输入文字筛选，↑↓ 选择型号，←→ 调整强度，Tab 切换引擎，Enter 保存，Esc 取消。Ctrl+R 刷新，Ctrl+E 手动编辑。
 - 只给一次审阅选模型时，网页打开「常用命令」→「直接邀请审阅者」，或在 TUI 选中项目成员后按 `c`。选好模型再填写审阅要求，团队预设保持不变。
 - 命令行可运行 `agora model catalog` 查看型号和支持的强度，追加 `--refresh` 重新查询。`agora model list` 显示成员当前绑定。
@@ -380,6 +390,9 @@ runtime:
 |---|---|---|---|
 | Chief、PM | Gemini / AGY | `gemini-4-neon-xhigh` | `xhigh` |
 | Worker | Codex | `gpt-6.2-sol` | `max` |
+| 只安装 Claude Code 时的全部角色 | Claude Code | `claude-opus-5-6` | `high` |
+
+Chief 和 PM 依次选用已安装的 AGY、Codex、Claude Code，Worker 依次选用 Codex、AGY、Claude Code。Claude Code 的预设型号可以在「引擎与角色预设」或 `agora model default claude` 中修改。
 
 引擎和角色可以分别配置。只填写引擎时，继承该引擎的型号与思考强度。成员从高到低使用显式选择、成员配置、项目配置、角色预设、对应引擎预设。选择「跟随预设」或运行 `agora model inherit <成员 ID>` 可撤销手动选型。只安装一种引擎时，未指定引擎的角色使用已安装的引擎。明确配置的引擎不可用时，系统会要求重选。
 
@@ -387,6 +400,7 @@ runtime:
 engines:
   codex: { model: gpt-6.2-sol, effort: max }
   gemini: { model: gemini-4-neon-xhigh, effort: xhigh }
+  claude: { model: claude-opus-5-6, effort: high }
 chief: { adapter: agy-acp }
 defaults:
   pm: { adapter: agy-acp }
@@ -403,16 +417,18 @@ projects:
     workers:
       editor: { adapter: codex-app-server }
       reviewer: { adapter: agy-acp }
+      critic: { adapter: claude-code, model: claude-sonnet-5-6 }
   api:
     rootDir: ./backend
 ```
 
-项目目录相对配置文件。上例的 `web/editor` 使用 Codex，`web/reviewer` 使用 Gemini。没有 Worker 的项目可以直接由 PM 交付。项目增删和分工变化通过 `agora setup` 或团队命令提交。编辑型号不会重新创建项目。
+项目目录相对配置文件。上例的 `web/editor` 使用 Codex，`web/reviewer` 使用 Gemini，`web/critic` 使用 Claude Code。没有 Worker 的项目可以直接由 PM 交付。项目增删和分工变化通过 `agora setup` 或团队命令提交。编辑型号不会重新创建项目。
 
 ```sh
 agora model default
 agora model default codex gpt-6.2-sol --effort max
 agora model default gemini gemini-4-neon-xhigh --effort xhigh
+agora model default claude claude-opus-5-6 --effort high
 agora model default chief agy-acp
 agora model default pm agy-acp
 agora model default worker codex-app-server
@@ -435,7 +451,7 @@ agora worker resume web web/tester
 发出的消息和操作在本机确认收到前显示「发送中」，并留在当前标签页里。换网络、断线或刷新页面后，10 分钟内的内容自动补发。更早的内容，或本机 `agora` 重新启动过时，会列在输入框上方，由你选择「重发」「编辑」或「删除」。标为「未确认送达」的内容可能已经执行。「重发」不会重复执行，「编辑」后发送的是一条新消息。退出登录会清空这份列表。
 
 1. 在本机项目目录启动 `agora`，点顶栏「Remote」再点「开启分享」。键盘可按两次大写 `R`。每个 TUI 独立选择，初始状态均为关闭。
-2. 在 [Agora Remote](https://agora.ddwe.net) 登录。桌面端在顶部选择会话。手机端点左上角切换成员，点右上角打开「工作区概览」，可切换会话、查看完整模型名和思考强度、升级或退出登录。对话、任务、模型、团队预览、消息、历史、答复、审批及工作区命令都由本机执行。
+2. 在 [Agora Remote](https://agora.ddwe.net) 登录。桌面端在顶部选择会话。手机端用底部的「对话」「任务」「团队」「资源」切换视图，点左上角切换成员，点右上角打开「工作区概览」，可切换会话、查看完整模型名和思考强度、升级或退出登录。对话、任务、模型、团队预览、消息、历史、答复、审批及工作区命令都由本机执行。网页默认跟随系统的深浅色，「使用帮助」里的「外观」可固定为深色或浅色，只保存在当前浏览器。
 3. 在 TUI 中关闭分享或退出该 TUI，浏览器就不再能访问该会话。已提交的本机任务继续运行。临时断网或换网络后，只要仍处于分享状态，TUI 会在约 20 秒内发现并重连，重连后立即接回原会话。浏览器退出登录会关闭对应的网页连接。
 
 手机回车换行，点发送按钮提交。桌面端 Enter 发送、Shift+Enter 换行。对话显示成员消息，工具日志和思考片段不会进入正文。流式草稿在收到定稿时原位收束。
@@ -487,6 +503,8 @@ docker compose -p agent-agora up --build -d --force-recreate
 
 ## 交互与恢复
 
+终端界面分为顶栏、左侧成员、右侧视图、待处理卡片和输入框。顶栏显示工作区、运行状态和待处理数量，窄窗口先缩短工作区名，待审批等计数始终可见。审批和问题以黄色卡片出现在输入框上方，命令单独一行显示。底行列出当前视图可用的按键。界面只使用终端的标准色，跟随终端的深色或浅色配色。
+
 在支持 SGR 鼠标事件的终端里，`agora` 默认开启鼠标操作。点击左侧成员查看对话，窄窗口可先点「成员」。滚轮在成员列表中切换成员，在右侧浏览内容。点击「最新」回到实时输出。
 
 | 界面操作 | 快捷键 | 行为 |
@@ -494,14 +512,15 @@ docker compose -p agent-agora up --build -d --force-recreate
 | 点击输入框或「对话」 | Enter 或 i | 发给选中成员，忙时补充当前轮。输入中切换视图保留原收件人 |
 | 点击「消息」 | m | 只发送消息，空闲时留到下一轮，不启动任务 |
 | 点击「配置」 | t | 让 Chief 预览团队配置，可留空自动分析目录。核对后点击「应用配置」再发送 |
-| 点击上方「对话」「任务」「模型」 | 1 / 2 / 3 或 Tab | 切换视图。点击任务查看执行人和验收要求，点击型号按钮选择模型 |
+| 点击上方「对话」「任务」「模型」 | 1 / 2 / 3 或 Tab | 切换视图。点击型号按钮选择模型 |
+| 点击任务 | 任务视图中 ↑ / ↓ 选择，Enter 查看 | 查看执行人、进展、交付和验收要求，Esc 返回列表 |
 | 滚轮、「历史」「最新」 | ↑ / ↓、PgUp / PgDn、h、End | 切换成员、翻页、加载历史、回到最新 |
 | 点击「全文」「收起」 | o | 展开或收起当前任务回执、方案附录 |
 | 点击提示或「详情」 | f | 展开待处理事项 |
 | 点击审批选项 | a / s / d | 批准一次、会话内批准、拒绝。请求出现半秒后才接受按键。按键处理一项审批后，松开按键 2.5 秒才处理下一项，按住不放只算一次 |
 | 点击「回答问题」 | b | 回复当前业务问题 |
 | 点击顶栏「Remote」 | R | 打开分享面板，再按 R 切换当前会话的远程访问 |
-| 点击「模型」中的「预设」 | p | 编辑引擎和角色的默认型号、思考强度 |
+| 点击「模型」中的「预设」 | p，再按预设前的数字 | 编辑引擎和角色的默认型号、思考强度 |
 | 点击「命令」 | / | 例如 `/model list`、`/task pause task-123`、`/changes --project web` |
 | 点击输入文字、「发送」「取消」 | ← / →、Enter、Esc | 定位光标、发送、放弃编辑。Alt+Enter 换行，Ctrl+U 清空输入 |
 | 点击顶栏「帮助」「退出」 | ?、q | 查看快捷键、退出界面。后台任务继续运行 |

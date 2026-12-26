@@ -98,7 +98,8 @@ function appendInboxBodies(prompt: string, deliveries: readonly InboxDeliveryRec
 // After the last pause the task stops with a visible reason.
 const START_RETRY_MS = [0, 1000, 2000, 4000, 8000, 15000, 30000];
 const NOT_SENT = '本机已收到请求，本轮未发送给模型。';
-const engineName = (kind: EngineKind) => kind === 'agy-acp' ? 'AGY' : kind === 'codex-app-server' ? 'Codex' : '引擎';
+const engineName = (kind: EngineKind) =>
+  kind === 'agy-acp' ? 'AGY' : kind === 'codex-app-server' ? 'Codex' : kind === 'claude-code' ? 'Claude Code' : '引擎';
 
 // Never copy raw engine output, shell arguments or local paths into a shared receipt.
 export function sessionStartFailure(error: unknown): string | undefined {

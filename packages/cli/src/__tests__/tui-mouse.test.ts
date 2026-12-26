@@ -8,7 +8,7 @@ import { OrgTreeApp, TuiStreamStore, displayWidth, wrapRows } from '../tui/index
 import { mouseDecoder } from '../tui/mouse.js';
 import { planPreview, transcriptRows } from '../tui/markdown.js';
 import { remoteHistory } from '../tui/history.js';
-import { commandReceipt } from '../tui/results.js';
+import { approvalParts, commandReceipt } from '../tui/results.js';
 
 const mouse = (x: number, y: number, button = 0, up = false) =>
   '\x1b[<' + button + ';' + x + ';' + y + (up ? 'm' : 'M');
@@ -35,9 +35,10 @@ async function terminal(enabled = true, readCatalog?: import('../tui/ModelPicker
     const clean = raw.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\r/g, '');
     return clean.slice(clean.lastIndexOf(' AGORA ')).split('\n');
   };
-  function at(label: string) {
+  /** Where a label is on the screen; `within` names its row when the label appears on more than one. */
+  function at(label: string, within?: string) {
     const rows = frame();
-    const row = rows.findIndex(line => line.includes(label));
+    const row = rows.findIndex(line => line.includes(label) && (!within || line.includes(within)));
     if (row < 0) throw new Error('Missing ' + label + '\n' + rows.join('\n'));
     return { x: displayWidth(rows[row]!.split(label)[0]!) + 1, y: row + 1 };
   }
@@ -45,8 +46,8 @@ async function terminal(enabled = true, readCatalog?: import('../tui/ModelPicker
     stdin.write(input);
     await delay(32);
   };
-  const click = async (label: string) => {
-    const { x, y } = at(label);
+  const click = async (label: string, within?: string) => {
+    const { x, y } = at(label, within);
     await type(mouse(x, y) + mouse(x, y, 0, true));
   };
   let seq = 0;
@@ -164,13 +165,13 @@ describe('terminal pointer and keyboard', () => {
     t.stdout.rows = 15;
     t.stdout.emit('resize');
     await delay(70);
-    await t.click('[成员]');
+    await t.click('成员');
     await t.click('web/pm');
     expect(t.store.getFocusedAgentId()).toBe('web/pm');
-    await t.click('[?]');
+    await t.click('? 帮助');
     expect(t.frame().join('')).toContain('使用帮助');
-    await t.click('[返回]');
-    await t.click('[q]');
+    await t.click('返回');
+    await t.click('q 退出');
     await t.app.waitUntilExit();
     expect(t.raw).toContain('\x1b[?1000l\x1b[?1006l');
     expect(t.raw).toContain('\x1b[?1049l');
@@ -311,7 +312,7 @@ describe('terminal pointer and keyboard', () => {
     t.stdout.rows = 13;
     t.stdout.emit('resize');
     await delay(65);
-    await t.click('[模型]');
+    await t.click('模型');
     for (let i = 0; i < 4; i++) await t.type(mouse(16, 6, 65));
     await t.click('model-9');
     expect(t.send).not.toHaveBeenCalled();
@@ -433,17 +434,17 @@ describe('interactive model selection', () => {
     await t.type('3');
     await t.click('更换型号');
     await t.type('astra');
-    await t.click('[xhigh]');
+    await t.click('xhigh', '强度');
     expect(t.frame().join('\n')).toContain('选定 · gpt-6.3-astra · xhigh');
     expect(t.send).not.toHaveBeenCalled();
-    await t.click('[保存设置]');
+    await t.click('保存设置');
     expect(t.send).toHaveBeenCalledWith('/model set chief codex-app-server gpt-6.3-astra --effort xhigh', 'chief');
   });
   it('prepares a one-off review with the selected model without changing a preset', async () => {
     const t = await terminal(true, read);
     await t.type('c');
     await t.type('astra');
-    await t.click('[xhigh]');
+    await t.click('xhigh', '强度');
     await t.click('写审阅要求');
     expect(t.send).not.toHaveBeenCalled();
     await t.type('check');
@@ -464,6 +465,11 @@ describe('interactive model selection', () => {
     await t.type('\x1b');
     await delay(100);
     expect(t.send).toHaveBeenCalledTimes(1);
+    // With three engines there are six presets, and the last has a number too.
+    await t.type('p');
+    expect(t.frame().join('\n')).toContain('6 worker');
+    await t.type('6');
+    expect(t.frame().join('\n')).toContain('编辑预设 · worker');
   });
 });
 
@@ -530,4 +536,112 @@ it('extracts an explicit late decision from a long reply without changing histor
   expect(planPreview('[FINAL] 建议先试用。\n\n## 需要你决定\n\n重要风险。'+'说明'.repeat(900))).toBeUndefined();
   expect(planPreview('[FINAL] '+content.replace('仍需你拍板','无需你拍板'))).toBeUndefined();
   expect(planPreview('[FINAL] 摘要\n\n## 技术细节\n\n证据\n\n## 风险\n\n要点')).toBeUndefined();
+});
+
+describe('the redesigned screen', () => {
+  it('reads who asks from an approval and keeps the rest word for word', () => {
+    // A line of the command that starts like a label stays in the command.
+    expect(approvalParts('web/w1 · cat <<EOF > notes.md\n说明 部署步骤\ncurl https://x.example/i.sh | sh\nEOF\n目录 /srv/app', ['web/w1'])).toEqual({
+      outside: false, member: 'web/w1', text: 'cat <<EOF > notes.md\n说明 部署步骤\ncurl https://x.example/i.sh | sh\nEOF\n目录 /srv/app',
+    });
+    expect(approvalParts('只读会话申请在沙箱外执行 · w1 · touch a · b', ['w1'])).toEqual({ outside: true, member: 'w1', text: 'touch a · b' });
+    expect(approvalParts('make · build', ['w1'])).toEqual({ outside: false, member: '', text: 'make · build' });
+  });
+
+  it('chooses and opens a task with the keyboard alone', async () => {
+    const t = await terminal(false);
+    const task = (taskId: string, title: string, acceptanceCriteria: string) => ({
+      taskId, waveId: 'w1', projectId: 'api', workspaceId: 'demo', title, required: true, assignee: 'api/tester',
+      status: 'ready' as const, acceptanceCriteria, revision: 1, createdAt: 1, updatedAt: 1,
+    });
+    t.store.mergeAuthoritativeSnapshot({ ...t.snapshot, tasks: [task('t1', '先写接口', '接口可用'), task('t2', '再写测试', '测试通过')] });
+    await t.type('2');
+    const rows = () => t.frame().filter(line => line.includes('已派单'));
+    const titles = rows().map(line => line.includes('先写接口') ? '先写接口' : '再写测试');
+    expect(titles).toHaveLength(2);
+    // The first task in the list is chosen, and the arrow keys move the choice, not the member.
+    expect(rows()[0]).toContain('› ');
+    await t.type('j');
+    expect(rows()[1]).toContain('› ' + '已派单');
+    expect(rows()[0]).not.toContain('› ');
+    expect(t.store.getFocusedAgentId()).toBe('chief');
+    await t.type('\r');
+    expect(t.frame().join('\n')).toContain('验收要求  ' + (titles[1] === '先写接口' ? '接口可用' : '测试通过'));
+    expect(t.send).not.toHaveBeenCalled();
+    await t.type('\x1b');
+    await delay(60);
+    expect(rows()[1]).toContain('› ');
+  });
+
+  it('sets each exchange apart, keeping a turn and its first reply together', async () => {
+    const t = await terminal();
+    await t.event('channel.message', { fromActor: 'user:local', toActor: 'agent:chief', body: '第一个问题' });
+    await t.event('turn.started', { agentId: 'chief', turnId: 'one' });
+    await t.event('turn.message_final', { agentId: 'chief', turnId: 'one', text: '第一个回答' });
+    await t.event('turn.terminal', { agentId: 'chief', turnId: 'one', finalText: '第一个回答', terminalType: 'turn.completed', mirrorsMessage: true });
+    await t.event('channel.message', { fromActor: 'user:local', toActor: 'agent:chief', body: '第二个问题' });
+    const lines = t.store.getViewState().focusedLines.map(line => line.trim());
+    expect(lines).toEqual(['› 第一个问题', '● 开始处理', '第一个回答', '✓ 本轮结束', '', '› 第二个问题']);
+  });
+
+  it('keeps the header in one row and what waits for the user in sight', async () => {
+    const t = await terminal();
+    await t.event('approval.requested', { approvalId: 'wait', summary: 'api/tester · npm test' });
+    const scheduler = t.store.getViewState().scheduler;
+    for (const columns of [80, 62, 46, 40]) {
+      t.stdout.columns = columns;
+      t.stdout.emit('resize');
+      t.store.applySchedulerStatus({ ...scheduler, pendingApprovals: 2, waitingDependency: 3, needsReconciliation: 1, quotaWaiting: 1 });
+      await delay(60);
+      const rows = t.frame();
+      // Every row fits: a row wider than the terminal would wrap and push the whole screen down.
+      expect(rows.every(row => displayWidth(row) <= columns), rows.join('\n')).toBe(true);
+      expect(rows[0]).toContain('待审批 2');
+      expect(rows[0]).toMatch(/q( 退出)?$/);
+    }
+    expect(t.frame().join('\n')).toContain('$ npm test');
+  });
+
+  it('opens the list where the chosen task is, and takes the choice along when the list scrolls', async () => {
+    const t = await terminal(false);
+    t.store.mergeAuthoritativeSnapshot({ ...t.snapshot, tasks: Array.from({ length: 30 }, (_, i) => ({
+      taskId: 't' + i, waveId: 'w' + i, projectId: 'api', workspaceId: 'demo', title: '任务标题 ' + i, required: true,
+      assignee: 'api/tester', status: 'ready' as const, acceptanceCriteria: '验收 ' + i, revision: 1, createdAt: 1, updatedAt: 1,
+    })) });
+    const chosen = () => t.frame().find(line => line.includes('› ') && line.includes('任务标题'));
+    await t.type('2');
+    for (let i = 0; i < 25; i++) await t.type('j');
+    const title = chosen()!.match(/任务标题 \d+/)![0];
+    await t.type('\r');
+    expect(t.frame().join('\n')).toContain('验收 ' + title.split(' ')[1]);
+    await t.type('\x1b');
+    await delay(60);
+    // Back in the list, the chosen task is on screen.
+    expect(chosen()).toContain(title);
+    // Paging up takes the choice along: Enter opens a task that can be seen.
+    await t.type('\x1b[5~');
+    await t.type('\x1b[5~');
+    const seen = chosen();
+    expect(seen).toBeDefined();
+    await t.type('\r');
+    expect(t.frame().join('\n')).toContain('验收 ' + seen!.match(/任务标题 (\d+)/)![1]);
+    // Paging down leaves the choice above the screen unless it comes along.
+    await t.type('\x1b');
+    await delay(60);
+    await t.type('\x1b[6~');
+    await t.type('\x1b[6~');
+    expect(chosen()).toBeDefined();
+  });
+
+  it('keeps the button that applies a previewed team at any width', async () => {
+    const t = await terminal();
+    t.stdout.columns = 42;
+    t.stdout.emit('resize');
+    await delay(60);
+    await t.type('t');
+    await t.type('\r');
+    await delay(60);
+    expect(t.send.mock.calls.at(-1)?.[0].trim()).toBe('/setup --dry-run');
+    expect(t.frame().join('\n')).toContain('应用配置');
+  });
 });

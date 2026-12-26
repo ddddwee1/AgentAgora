@@ -16,8 +16,11 @@ it('keeps healthy workspaces open next to damaged ones, names the damaged ones a
   const bin = join(home, 'bin'), root = join(home, 'project');
   mkdirSync(bin);
   mkdirSync(root);
-  writeFileSync(join(bin, 'codex'), '#!/bin/sh\nexit 1\n');
-  chmodSync(join(bin, 'codex'), 0o755);
+  // Stand-ins: no real engine on PATH starts.
+  for (const engine of ['codex', 'claude']) {
+    writeFileSync(join(bin, engine), '#!/bin/sh\nexit 1\n');
+    chmodSync(join(bin, engine), 0o755);
+  }
   const file = (id: string) => join(home, 'workspaces', id, 'state.sqlite');
   for (const id of ['good', 'broken']) {
     await openWorkspace({ workspaceId: id, rootDir: root, dbPath: file(id), providers: { 'codex-app-server': new ScriptedMockAdapter({ onTurn: async () => {} }) } }).shutdown();

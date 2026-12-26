@@ -2,7 +2,7 @@ import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync
 import { claimDaemon, versionOf } from './upgrade/state.js';
 import { delimiter, join } from 'node:path';
 import { AgoraDaemonServer } from '@agora/daemon';
-import { AgyAcpAdapter, CodexAppServerAdapter } from '@agora/adapters';
+import { AgyAcpAdapter, ClaudeCodeAdapter, CodexAppServerAdapter } from '@agora/adapters';
 import { type AgoraOrchestrator, openWorkspace, reopenWorkspace, validName } from '@agora/core';
 
 const home = process.argv[2]!;
@@ -21,7 +21,7 @@ if (!claimDaemon(home)) process.exit(0);
 process.on('exit', () => {
   if (existsSync(lock) && readFileSync(lock, 'utf8') === String(process.pid)) rmSync(lock, { force: true });
 });
-const noEngine = 'Install codex or agy, then run agora doctor';
+const noEngine = 'Install codex, agy or claude, then run agora doctor';
 const loaded: AgoraOrchestrator[] = [];
 const database = (workspaceId: string) => join(workspaces, workspaceId, 'state.sqlite');
 /** A database that a rollback moved aside, where the workspace has none any more. A new, empty one would hide it. */
@@ -41,6 +41,8 @@ function load(workspaceId: string, rootDir: string, configFile?: string) {
   const providers = {
     ...(installed('codex') ? { 'codex-app-server': new CodexAppServerAdapter() } : {}),
     ...(installed('agy') ? { 'agy-acp': new AgyAcpAdapter() } : {}),
+    // The local Claude Code, with the user's own sign-in.
+    ...(installed('claude') ? { 'claude-code': new ClaudeCodeAdapter() } : {}),
   };
   if (!Object.keys(providers).length) throw new Error(noEngine);
   try {
@@ -72,7 +74,7 @@ process.on('SIGINT', () => void shutdown());
 // Rebuild all workspace locks before the first new dispatch.
 const saved = readdirSync(workspaces).filter(id => existsSync(database(id)) || leftAside(id));
 // A PATH without engines is a fault of this process, not of a workspace. End here, so that a start from another shell can work.
-if (saved.length && !installed('codex') && !installed('agy')) throw new Error(noEngine);
+if (saved.length && !installed('codex') && !installed('agy') && !installed('claude')) throw new Error(noEngine);
 for (const id of saved) {
   try {
     daemon.registerWorkspace(load(id, home));

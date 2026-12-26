@@ -32,8 +32,12 @@ export const EnginesSchema = z.object({
     model: z.string().trim().min(1).default('gemini-4-neon-xhigh'),
     effort: EffortSchema.default('xhigh'),
   }).default({}),
+  claude: z.object({
+    model: z.string().trim().min(1).default('claude-opus-5-6'),
+    effort: EffortSchema.default('high'),
+  }).default({}),
 });
-export const ModelScopeSchema = z.enum(['codex', 'gemini', 'chief', 'pm', 'worker']);
+export const ModelScopeSchema = z.enum(['codex', 'gemini', 'claude', 'chief', 'pm', 'worker']);
 export type ModelScope = z.infer<typeof ModelScopeSchema>;
 
 export const ModelChoiceSchema = z.object({

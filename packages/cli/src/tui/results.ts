@@ -229,3 +229,16 @@ export function goalTime(g:NonNullable<ReturnType<typeof goalOverview>>,tasks:re
     Math.max(ts,activity?.[t.assignee]?.at ?? t.activity?.at ?? 0) : ts,g.updated);
   return age((g.open?now:g.updated)-g.started)+(g.open?' · '+age(now-updated)+'前更新':'');
 }
+
+/**
+ * Who asks, and the rest of the request word for word. Only the opening `member · ` and the read-only notice are taken
+ * off: a command of several lines may hold any words, so nothing else of it is read as a label.
+ */
+export function approvalParts(summary = '', members: readonly string[] = []) {
+  const [first = '', ...rest] = summary.split('\n');
+  const parts = first.split(' · ');
+  const outside = parts[0] === '只读会话申请在沙箱外执行';
+  if (outside) parts.shift();
+  const member = parts.length > 1 && members.includes(parts[0]!) ? parts.shift()! : '';
+  return { outside, member, text: [parts.join(' · '), ...rest].join('\n') };
+}

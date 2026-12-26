@@ -87,7 +87,7 @@ export class OrgEvolutionService {
       const config: ProjectConfig = { ...spec, name: spec.name ?? prior?.name ?? projectId, rootDir: relative(dirname(file), directory) || '.' };
       validateFocus(directory, config);
       for (const template of [spec.pm, spec.worker, ...Object.values(spec.workers ?? {})]) {
-        const adapter = template && 'adapter' in template ? (template as { adapter: 'codex-app-server' | 'agy-acp' }).adapter : undefined;
+        const adapter = template && 'adapter' in template ? (template as { adapter: 'codex-app-server' | 'agy-acp' | 'claude-code' }).adapter : undefined;
         if (adapter && !org.hasProvider(adapter)) throw new Error('不可用的引擎 ' + adapter);
       }
       const workers = new Set<string>();

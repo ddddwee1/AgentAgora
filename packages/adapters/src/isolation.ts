@@ -50,6 +50,8 @@ export function evaluateIsolationCapabilities(input: EvaluateIsolationInput): Ef
   const degradationNotices: string[] = [];
   if (engineKind === 'codex-app-server' && isUnderSharedTempDir([cwd, ...fileScope.writableRoots]))
     degradationNotices.push('Codex workspace writes include /tmp and $TMPDIR. Keep projects outside shared temp directories.');
+  if (engineKind === 'claude-code' && isUnderSharedTempDir([cwd, ...fileScope.writableRoots]))
+    degradationNotices.push('Claude Code sandbox writes include /tmp and $TMPDIR. Keep projects outside shared temp directories.');
   if (verifiedReadIsolation === 'advisory')
     degradationNotices.push('Read isolation is advisory. Native tools may read outside the project.');
 

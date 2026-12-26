@@ -1,10 +1,10 @@
 import { nonempty, properties } from './shape.js';
 import { z } from 'zod';
 
-export const ProductionEngineKindSchema = z.enum(['codex-app-server', 'agy-acp']);
+export const ProductionEngineKindSchema = z.enum(['codex-app-server', 'agy-acp', 'claude-code']);
 export type ProductionEngineKind = z.infer<typeof ProductionEngineKindSchema>;
 
-export const EngineKindSchema = z.enum(['codex-app-server', 'agy-acp', 'scripted-mock']);
+export const EngineKindSchema = z.enum(['codex-app-server', 'agy-acp', 'claude-code', 'scripted-mock']);
 export type EngineKind = z.infer<typeof EngineKindSchema>;
 
 /** Losslessly preserves both numeric and string JSON-RPC request IDs. */

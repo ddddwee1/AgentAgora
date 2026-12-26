@@ -676,6 +676,11 @@ export class TuiStreamStore {
     let start: number | undefined;
     const divider = [{ text: '┄'.repeat(Math.min(48, this.viewportWidth || this.maxCharsPerLine)), dimColor: true }];
     for (const [i, entry] of messages.entries()) {
+      // A blank row sets each exchange apart. A turn's events and its first reply stay with what started it, and
+      // replies within one turn already have their divider.
+      const previous = messages[i - 1]?.text;
+      if (previous !== undefined && !entry.text.startsWith('── turn.') && !previous.startsWith('── turn.started') &&
+        !continuesTurn(messages, i) && rows.length && rowText(rows.at(-1)!).trim()) rows.push([]);
       if (entry.seq !== undefined && entry.seq === anchor) start = rows.length;
       const first = rows.length;
       if (continuesTurn(messages, i)) rows.push(divider);

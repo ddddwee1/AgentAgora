@@ -5,3 +5,5 @@ export * from './codex/codex-event-mapper.js';
 export * from './codex/codex-adapter.js';
 export * from './agy/agy-event-mapper.js';
 export * from './agy/agy-adapter.js';
+export * from './claude/claude-event-mapper.js';
+export * from './claude/claude-adapter.js';

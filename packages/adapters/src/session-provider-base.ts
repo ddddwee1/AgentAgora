@@ -23,7 +23,7 @@ import {
   type SteerTurnResult,
 } from './contract.js';
 import { evaluateIsolationCapabilities } from './isolation.js';
-import { type JsonObject, JsonRpcStdioTransport, type SpawnFunction } from './json-rpc-stdio.js';
+import { type JsonObject, JsonRpcStdioTransport, type SpawnFunction, type WireFormat } from './json-rpc-stdio.js';
 import { descendants, killSurvivors } from './process-tree.js';
 import { makeApprovalRef, requestKey } from './protocol-utils.js';
 
@@ -268,6 +268,9 @@ export interface StdioSpawnConfig {
   readonly command: string;
   readonly args: readonly string[];
   readonly includeJsonRpcVersionField: boolean;
+  /** The engine's environment. The Daemon's own is used when it is left out. */
+  readonly env?: NodeJS.ProcessEnv;
+  readonly wire?: WireFormat;
   readonly onCleanup?: () => void;
 }
 
@@ -348,6 +351,8 @@ export abstract class StdioSessionProviderBase<
         command: spawnConfig.command,
         args: spawnConfig.args,
         cwd,
+        ...(spawnConfig.env ? { env: spawnConfig.env } : {}),
+        ...(spawnConfig.wire ? { wire: spawnConfig.wire } : {}),
         includeJsonRpcVersionField: spawnConfig.includeJsonRpcVersionField,
         idStyle: 'number',
         defaultRequestTimeoutMs: this.options.requestTimeoutMs ?? 120_000,

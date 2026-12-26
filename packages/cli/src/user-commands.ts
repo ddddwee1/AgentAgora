@@ -29,7 +29,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   auto --wave <id>               Continue a wave
   model catalog [--refresh]     Discover models and reasoning levels on this machine
   model list | model set <agent> <adapter> <model> [--effort <level>]
-  model default [codex|gemini <model> --effort <level>]
+  model default [codex|gemini|claude <model> --effort <level>]
   model default <chief|pm|worker> <adapter> [model] [--effort <level>]
   model inherit <agent> | model backup <agent> <number>
   reorg preview '<JSON>' | status [id] | commit|cancel <id>
@@ -139,8 +139,9 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
       if (action === 'catalog') return output('model.catalog', { refresh: flags.refresh === true });
       if (action === 'default') {
         if (!id) return output('model.default');
-        const engine = id === 'codex' || id === 'gemini';
-        const adapter = engine ? (id === 'codex' ? 'codex-app-server' : 'agy-acp') : value;
+        const engines: Record<string, string> = { codex: 'codex-app-server', gemini: 'agy-acp', claude: 'claude-code' };
+        const engine = id in engines;
+        const adapter = engine ? engines[id] : value;
         if (!value) throw new Error('model default <scope> <adapter or model> [model] [--effort <level>]');
         return output('model.default', { scope: id, adapter, model: engine ? value : args[4], effort: flags.effort });
       }

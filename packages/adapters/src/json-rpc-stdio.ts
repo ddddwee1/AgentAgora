@@ -21,11 +21,22 @@ export interface SpawnedProcessLike {
 
 export type SpawnFunction = (command: string, args: readonly string[], options: SpawnOptions) => SpawnedProcessLike;
 
+/**
+ * How messages are framed. Both are one JSON object per line.
+ * - `json-rpc`: JSON-RPC 2.0 (Codex app-server, AGY ACP).
+ * - `claude-stream`: the stream-json control protocol of Claude Code. A request is a `control_request` whose `request`
+ *   carries the method as `subtype`; the engine answers with a `control_response`. Its own requests arrive as
+ *   `control_request` too. Every other line, such as `assistant` or `result`, is a notification named by its `type`, with
+ *   the whole line as its parameters. `notify(type, fields)` writes `{type, ...fields}`, which is how a user message is sent.
+ */
+export type WireFormat = 'json-rpc' | 'claude-stream';
+
 export interface JsonRpcTransportOptions {
   readonly command: string;
   readonly args: readonly string[];
   readonly cwd: string;
   readonly env?: NodeJS.ProcessEnv;
+  readonly wire?: WireFormat;
   readonly includeJsonRpcVersionField?: boolean;
   readonly idStyle?: 'number' | 'string';
   readonly defaultRequestTimeoutMs?: number;
@@ -172,6 +183,7 @@ export class JsonRpcStdioTransport {
     const key = requestKey(id);
     const timeoutMs = options?.timeoutMs ?? this.options.defaultRequestTimeoutMs ?? 120_000;
 
+    const claude = this.options.wire === 'claude-stream';
     const promise = new Promise<T>((resolve, reject) => {
       let settled = false;
       const settle = (fn: () => void) => {
@@ -207,7 +219,9 @@ export class JsonRpcStdioTransport {
       try {
         // Invoke preWrite BEFORE stdin write so synchronous replies never precede turn.started.
         options?.preWrite?.(id);
-        this.writeEnvelope(this.buildEnvelope({ id, method, params }));
+        this.writeEnvelope(claude
+          ? { type: 'control_request', request_id: String(id), request: { ...params, subtype: method } }
+          : this.buildEnvelope({ id, method, params }));
       } catch (error) {
         settle(() => reject(error instanceof Error ? error : new Error(toErrorMessage(error))));
       }
@@ -225,16 +239,30 @@ export class JsonRpcStdioTransport {
   }
 
   notify(method: string, params?: JsonObject): void {
+    if (this.options.wire === 'claude-stream') {
+      if (this.closed || !this.child.stdin) throw new Error(`Cannot send "${method}": transport is closed`);
+      this.writeEnvelope({ ...params, type: method });
+      return;
+    }
     this.sendMessage({ method, ...(params !== undefined ? { params } : {}) }, `send notification "${method}"`);
   }
 
   /** Responds to an incoming server-initiated request preserving exact string/number ID type. */
   respondResult(id: NativeRequestId, result: JsonObject): void {
+    if (this.options.wire === 'claude-stream') {
+      if (this.closed || !this.child.stdin) throw new Error(`Cannot respond to request ${String(id)}: transport is closed`);
+      this.writeEnvelope({ type: 'control_response', response: { subtype: 'success', request_id: String(id), response: result } });
+      return;
+    }
     this.sendMessage({ id, result }, `respond to request ${String(id)}`);
   }
 
   respondError(id: NativeRequestId, code: number, message: string, data?: unknown): void {
     if (this.closed || !this.child.stdin) return;
+    if (this.options.wire === 'claude-stream') {
+      this.writeEnvelope({ type: 'control_response', response: { subtype: 'error', request_id: String(id), error: message } });
+      return;
+    }
     this.writeEnvelope(this.buildEnvelope({ id, error: { code, message, ...(data !== undefined ? { data } : {}) } }));
   }
 
@@ -274,6 +302,8 @@ export class JsonRpcStdioTransport {
 
   private allocateId(): NativeRequestId {
     const seq = this.nextId++;
+    // Claude Code names requests with strings, and answers with the same string.
+    if (this.options.wire === 'claude-stream') return `agora-${seq}`;
     return this.options.idStyle === 'string' ? `req-${seq}` : seq;
   }
 
@@ -302,6 +332,10 @@ export class JsonRpcStdioTransport {
     const envelope = asRecord(parsed);
     if (!envelope) return;
     this.options.onEnvelope?.('inbound', envelope);
+    if (this.options.wire === 'claude-stream') {
+      this.handleClaudeLine(envelope);
+      return;
+    }
 
     const hasMethod = typeof envelope.method === 'string';
     const hasId = isNativeRequestId(envelope.id);
@@ -359,6 +393,41 @@ export class JsonRpcStdioTransport {
     // Invoke synchronous wire-order hook BEFORE resolving microtask promise.
     pending.onResultSync?.(envelope.result);
     pending.resolve(envelope.result);
+  }
+
+  private handleClaudeLine(envelope: JsonObject): void {
+    const type = typeof envelope.type === 'string' ? envelope.type : 'unknown';
+    if (type === 'control_response') {
+      const response = asRecord(envelope.response);
+      const id = response?.request_id;
+      if (typeof id !== 'string' || !id) return;
+      const pending = this.pending.get(requestKey(id));
+      if (!pending) return;
+      if (response!.subtype === 'success') {
+        const result = asRecord(response!.response) ?? {};
+        pending.onResultSync?.(result);
+        pending.resolve(result);
+        return;
+      }
+      const message = typeof response!.error === 'string' && response!.error.trim() ? response!.error : 'request failed';
+      pending.reject(new AdapterRpcError(pending.method, -32000, message));
+      return;
+    }
+    if (type === 'control_request') {
+      const id = envelope.request_id;
+      const request = asRecord(envelope.request);
+      if (typeof id !== 'string' || !id || !request || typeof request.subtype !== 'string') return;
+      // An engine may still ask for something while it is being shut down. Nobody is left to answer.
+      if (this.closed) return;
+      try {
+        this.options.onServerRequest?.(id, request.subtype, request);
+      } catch (error) {
+        this.respondError(id, -32603, 'Request could not be handled');
+        throw error;
+      }
+      return;
+    }
+    this.options.onNotification?.(type, envelope);
   }
 
   private rejectAllPending(error: Error): void {

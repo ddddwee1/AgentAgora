@@ -1,4 +1,4 @@
-import { goalWork, modelLoad, rosterGroups, sections, sectionOf, taskGroups, taskTone } from './work.js';
+import { approvalParts, chatLayout, goalWork, modelLoad, rosterGroups, sameTitle, sections, sectionOf, taskGroups, taskTone } from './work.js';
 import { stateReceiver } from './sync.js';
 import { bindEditor, chatDestination, tidy } from './composer.js';
 import { createOutbox } from './outbox.js';
@@ -7,6 +7,20 @@ import { createMarkdown, completionNote } from './markdown.js';
 
 // ── DOM & UI Primitives ──────────────────────────────────────────────────────
 const $ = (id) => document.getElementById(id);
+// Dark, light, or as the system says. The address bar follows the page.
+const themeKey = 'agora.theme';
+// The choice also lives here, for a browser that keeps nothing.
+let themeChoice = (() => { try { return localStorage.getItem(themeKey) || 'system'; } catch { return 'system'; } })();
+const savedTheme = () => themeChoice;
+function applyTheme(choice = savedTheme()) {
+  themeChoice = choice;
+  if (choice === 'dark' || choice === 'light') document.documentElement.dataset.theme = choice;
+  else delete document.documentElement.dataset.theme;
+  const color = getComputedStyle(document.documentElement).getPropertyValue('--surface').trim();
+  if (color) document.querySelector('meta[name=theme-color]')?.setAttribute('content', color);
+}
+applyTheme();
+matchMedia('(prefers-color-scheme: light)').addEventListener?.('change', () => applyTheme());
 const markdown = createMarkdown(lexer, el);
 const icons = {
   eye: 'M2 12 Q12 -4 22 12 Q12 28 2 12Z M15 12a3 3 0 1 0-6 0 3 3 0 1 0 6 0',
@@ -33,6 +47,9 @@ const icons = {
   folder: 'M2 5h7l3 3h10v12H2Z',
   chat: 'M3 4h18v13H9l-6 4zM8 9h8M8 13h4',
   spark: 'm11 3 2.5 7 7 2.5-7 2.5L11 22l-2.5-7-7-2.5 7-2.5zM19 2v5m-2.5-2.5h5',
+  claude: 'M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4',
+  shield: 'M12 3 4 6v6c0 4.5 3.4 8.3 8 9 4.6-.7 8-4.5 8-9V6z',
+  sun: 'M17 12a5 5 0 1 0-10 0 5 5 0 1 0 10 0M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4',
 };
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const SVG_ATTRS = { viewBox: '0 0 24 24', 'aria-hidden': 'true', fill: 'none', stroke: 'currentColor', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'stroke-width': '1.7' };
@@ -99,7 +116,10 @@ const STAGE_NAMES = {
   switch: '重启', check: '验证本机', deploy: '切换远端', verify: '核验公网版本',
   rollback: '回滚', done: '完成', failed: '升级未完成',
 };
-const ROLE_NAME = { chief: 'Chief', pm: 'PM', worker: 'Worker', codex: 'Codex', gemini: 'Gemini' };
+const ROLE_NAME = { chief: 'Chief', pm: 'PM', worker: 'Worker', codex: 'Codex', gemini: 'Gemini', claude: 'Claude' };
+const ENGINE_NAME = { 'agy-acp': 'Gemini', 'codex-app-server': 'Codex', 'claude-code': 'Claude' };
+/** The engine default in the workspace's profiles. */
+const profileOf = (adapter) => adapter === 'agy-acp' ? 'gemini' : adapter === 'claude-code' ? 'claude' : 'codex';
 const HINTS = {
   auto: '描述目标，@ 指定成员，/ 查看命令…',
   inspect: '描述需要分析或审核的内容，不修改文件…', message: '给选中的成员补充指令…',
@@ -114,7 +134,8 @@ const nearBottom = (area) => area.scrollHeight - area.scrollTop - area.clientHei
 const modelName = (m) =>
   m.model
     .replace(/^gemini-4-(neon|carbon|hydrogen)-(low|medium|high|xhigh|max)$/, (_, f) => 'Gemini 4 ' + f[0].toUpperCase() + f.slice(1))
-    .replace(/^gpt-(\d+(?:\.\d+)?)-([a-z]+)$/, (_, v, f) => 'GPT-' + v + ' ' + f[0].toUpperCase() + f.slice(1));
+    .replace(/^gpt-(\d+(?:\.\d+)?)-([a-z]+)$/, (_, v, f) => 'GPT-' + v + ' ' + f[0].toUpperCase() + f.slice(1))
+    .replace(/^claude-([a-z]+)-(\d+)(?:-(\d+))?$/, (_, f, major, minor) => f[0].toUpperCase() + f.slice(1) + ' ' + major + (minor ? '.' + minor : ''));
 const modelLabel = (m) => (m?.model ? [modelName(m), m.effort, m.pending && '下轮生效'].filter(Boolean).join(' · ') : '尚未载入');
 
 // ── Sign-In Orb Animation ────────────────────────────────────────────────────
@@ -662,8 +683,10 @@ mobile.onchange = overlay.onchange = onMediaChange;
 
 // ── View Renderers ───────────────────────────────────────────────────────────
 function avatar(n) {
-  const gemini = n.role === 'worker' && modelFor(n.agentId)?.engineKind === 'agy-acp';
-  return div('avatar ' + (gemini ? 'gemini' : n.role), icon(gemini ? 'spark' : n.role),
+  // A worker shows its engine: Gemini and Claude apart from Codex.
+  const engine = n.role === 'worker' ? modelFor(n.agentId)?.engineKind : undefined;
+  const kind = engine === 'agy-acp' ? 'gemini' : engine === 'claude-code' ? 'claude' : n.role;
+  return div('avatar ' + kind, icon(kind === 'gemini' ? 'spark' : kind),
     el('span', 'presence ' + (n.running ? '' : n.resident ? 'idle' : 'sleep')));
 }
 const memberView = (n, m, label = name(n.agentId)) => [avatar(n), stack(label, modelLabel(m))];
@@ -739,6 +762,7 @@ function showLiveWork(work) {
   const strip = $('liveWork'), badge = $('badge');
   badge.hidden = !requests.length;
   badge.textContent = requests.length || '';
+  for (const extra of document.querySelectorAll('.navBadge')) Object.assign(extra, { hidden: !requests.length, textContent: requests.length || '' });
   badge.parentElement.setAttribute('aria-label', '任务' + (requests.length ? '，当前目标有 ' + requests.length + ' 项待处理' : ''));
   const parts = [];
   if (running.length) parts.push(button(running.length + ' 项执行中', () => showTasks('running'), 'shortLive'));
@@ -906,8 +930,8 @@ function inviteReviewer(choice) {
 
 function modelForm(id, profile = false, consult = false) {
   const current = consult ? state.profiles.worker : profile ? state.profiles[id] : modelFor(id);
-  const engine = profile && (id === 'codex' || id === 'gemini');
-  const adapter = select([['Gemini · AGY', 'agy-acp'], ['Codex', 'codex-app-server']], current.adapter ?? current.engineKind, { disabled: engine });
+  const engine = profile && (id === 'codex' || id === 'gemini' || id === 'claude');
+  const adapter = select([['Gemini · AGY', 'agy-acp'], ['Codex', 'codex-app-server'], ['Claude Code', 'claude-code']], current.adapter ?? current.engineKind, { disabled: engine });
   const model = select([], '');
   model.setAttribute('aria-label', '模型');
   const effort = select([], '');
@@ -943,7 +967,8 @@ function modelForm(id, profile = false, consult = false) {
   function renderEfforts() {
     const row = custom.hidden && active();
     const levels = row?.efforts?.length ? row.efforts : adapter.value === 'agy-acp'
-      ? ['none', 'low', 'medium', 'high', 'xhigh', 'max'] : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+      ? ['none', 'low', 'medium', 'high', 'xhigh', 'max'] : adapter.value === 'claude-code'
+      ? ['low', 'medium', 'high', 'xhigh', 'max'] : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
     effort.replaceChildren(...levels.map(v => new Option(v, v)));
     if (row?.efforts.length && preferred && !levels.includes(preferred)) {
       effort.prepend(new Option('请选择强度（不支持 ' + preferred + '）', ''));
@@ -1013,7 +1038,7 @@ function modelForm(id, profile = false, consult = false) {
     setManual(false);
     load();
   }
-  adapter.onchange = () => resetModel(state.profiles?.[adapter.value === 'agy-acp' ? 'gemini' : 'codex']);
+  adapter.onchange = () => resetModel(state.profiles?.[profileOf(adapter.value)]);
   search.oninput = renderOptions;
   model.onchange = () => {
     selected = model.value;
@@ -1065,7 +1090,7 @@ function profiles() {
 function modelCard(m) {
   const node = nodeFor(m.agentId);
   const info = el('details','moreInfo',el('summary','','配置详情'),
-    p('引擎  '+(m.engineKind==='agy-acp'?'Gemini':'Codex')),
+    p('引擎  '+(ENGINE_NAME[m.engineKind] || m.engineKind)),
     p('请求  '+(m.requestedModel || '沿用工作区配置')),
     p('绑定  '+(m.model || '尚未载入')),
     p('引擎确认  '+(m.confirmedModel || '暂无确认')));
@@ -1090,7 +1115,7 @@ function openReply(q) {
 function renderRequests() {
   const a = state.pendingApprovals[0], q = state.pendingUserInputs[0], hold = state.models?.find((m) => m.hold);
   const r = state.activeReorg;
-  if (!dirty('request', [a, q, hold, r])) return;
+  if (!dirty('request', [a, q, hold, r, state.pendingApprovals.length])) return;
   const callout = (...nodes) => $('request').replaceChildren(div('callout', ...nodes));
   if (a) {
     const allowed = (opt) => !a.allowOptions || a.allowOptions.includes(opt);
@@ -1098,14 +1123,19 @@ function renderRequests() {
       if (!state.pendingApprovals.some((v) => v.approvalId === a.approvalId)) return notify('该请求已处理', true);
       action([], agent, { approvalId: a.approvalId, decision });
     }, cls, undefined, label);
-    callout(el('b', '', '等待审批 · ' + a.targetKind), p(a.summary), div(
-      'actions',
-      allowed('allow_once') && decide('允许一次', 'allow_once', 'good'),
-      allowed('allow_session') && decide('本会话允许', 'allow_session', 'warn'),
-      decide('拒绝', 'deny', 'danger'),
-    ));
+    const parts = approvalParts(a.summary, state.orgNodes.map((n) => n.agentId));
+    const more = state.pendingApprovals.length - 1;
+    // The request scrolls inside the card; its buttons stay in view.
+    callout(div('calloutHead', icon('shield'), el('b', '', parts.outside ? '只读会话申请在沙箱外执行' : '等待审批'),
+      parts.member && tag(name(parts.member)), gap(), more > 0 && el('small', '', '另有 ' + more + ' 项')),
+      div('calloutBody', p(parts.text, 'command')),
+      div('actions',
+        allowed('allow_once') && decide('允许一次', 'allow_once', 'good'),
+        allowed('allow_session') && decide('本会话允许', 'allow_session', 'warn'),
+        decide('拒绝', 'deny', 'danger'),
+      ));
   } else if (q) {
-    callout(el('b', '', '需要你的答复'), p(q.summary), button('回答问题', () => openReply(q)));
+    callout(div('calloutHead', icon('chat'), el('b', '', '需要你的答复')), div('calloutBody', p(q.summary)), div('actions', button('回答问题', () => openReply(q), 'primary')));
   } else if (hold) {
     callout(p(hold.hold.message), button('选择模型', () => selectAgent(hold.agentId, 'models')));
   } else if (r) {
@@ -1142,17 +1172,18 @@ function renderChat(n) {
   }
   // Each entry is a complete logical message or its current streaming draft.
   const dividers = new Set(state.dividers);
+  const layout = chatLayout(state.lines);
   const rows = state.lines.map((line, i) => {
-    if (line.startsWith('── turn.completed') && state.lines[i+1]?.startsWith('[DONE] ')) return document.createDocumentFragment();
-    if (line.startsWith('── turn.')) return div('event', TURN_EVENTS[line.match(/turn\.(\w+)/)?.[1]] || '处理结束');
-    if (line.startsWith('› ')) return div('message mine', div('bubble', markdown(line.replace(/^› (\[human_override\] )?/, ''))));
-    if (line.startsWith('[DONE] ') || line.startsWith('[NOTE] '))
-      return div('message', completionNote(line, el));
+    const { kind, grouped } = layout[i];
+    if (kind === 'skip') return document.createDocumentFragment();
+    if (kind === 'event') return div('event', TURN_EVENTS[line.match(/turn\.(\w+)/)?.[1]] || '处理结束');
+    if (kind === 'mine') return div('message mine', div('bubble', markdown(line.replace(/^› (\[human_override\] )?/, ''))));
+    if (kind === 'note') return div('message', completionNote(line, el));
     const body = markdown(line.replace(/^\[FINAL[^\]]*\] /, ''), line.startsWith('[FINAL'));
-    return div(dividers.has(i) ? 'message continuation' : 'message', avatar(n),
+    return div('message' + (dividers.has(i) ? ' continuation' : '') + (grouped ? ' grouped' : ''), avatar(n),
       div('bubble', el('strong', '', name(agent)), body));
   });
-  if (n.running) rows.push(div('event good', '正在处理…'));
+  if (n.running) rows.push(div('typing', el('i', '', el('b'), el('b'), el('b')), name(agent) + ' 正在处理'));
   return rows;
 }
 function renderUpgrade() {
@@ -1236,17 +1267,24 @@ function updateTaskActivity() {
     }
   }
 }
-function taskRow(t) {
+function taskRow(t, goalTitle) {
   const status = sectionOf(t);
+  const repeated = sameTitle(goalTitle, t.title);
   const summary = t.summary?.replace(/[*#`]/g,'').replace(/\s+/g,' ').trim();
   const reason = t.queueReason || t.startupError || t.turnError || modelFor(t.assignee)?.hold?.waveId === t.waveId &&
     (t.status === 'ready' || t.status === 'awaiting_human') && '等待重选模型';
-  const info = reason || (t.resource?.held && t.resource.name) || t.deliveryLabel || (t.parentTaskId && t.requestedBy && '来自 '+name(t.requestedBy)) || t.projectId;
+  const label = taskLabel(t);
+  // A delivery label that begins with the status says it once, beside the status.
+  const delivery = t.deliveryLabel?.startsWith(label + ' · ') ? t.deliveryLabel.slice(label.length + 3) : t.deliveryLabel === label ? '' : t.deliveryLabel;
+  const info = reason || (t.resource?.held && t.resource.name) || delivery || (t.parentTaskId && t.requestedBy && '来自 '+name(t.requestedBy)) || t.projectId;
+  // Under a goal of the same words the row starts with who does it.
   const row = button(div('taskBody',
-    div('taskHeadline',el('b','',briefTitle(t.title)),tag(taskLabel(t),status)),
-    div('taskLine',el('strong','',name(t.assignee)),el('span','taskInfo',info === t.projectId && t.assignee.startsWith(info+'/') ? '' : info),el('time')),
+    !repeated && div('taskHeadline',el('b','',briefTitle(t.title)),tag(taskLabel(t),status)),
+    div('taskLine',el('strong','',name(t.assignee)),repeated && tag(taskLabel(t),status),
+      el('span','taskInfo',info === t.projectId && t.assignee.startsWith(info+'/') ? '' : info),el('time')),
     summary && summary !== t.title && el('span','taskSnippet',summary)),
     () => openTask(t),'taskRow '+status);
+  row.title = t.title;
   row.dataset.task = t.taskId;
   if (taskTone(t) === 'danger') row.classList.add('failed');
   return row;
@@ -1269,7 +1307,7 @@ function taskList() {
   }));
   const groups = list.filter(g=>g.rows.length).map(g=>div('workGroup',
     div('groupTitle',icon('layers'),el('strong','',briefTitle(g.title || g.id)),el('small','',g.rows.length+' 项')),
-    ...g.rows.map(taskRow)));
+    ...g.rows.map(t => taskRow(t, g.rows.length === 1 ? g.title : undefined))));
   return [
     heading('任务 · '+total, create), div('workTools',goals,filters),
     ...(groups.length ? groups : [p('当前范围内没有匹配的任务。','muted')]),
@@ -1726,6 +1764,19 @@ $('draft').oninput = () => {
   refreshComposer();
 };
 $('send').onclick = submit;
+// While the keyboard is up on a phone the bottom navigation steps aside. Focus alone does not say so: a keyboard put
+// away with the back key, or a hardware one, leaves the editor focused with the whole screen free.
+let roomy = 0;
+const viewHeight = () => window.visualViewport?.height ?? innerHeight;
+function followKeyboard() {
+  const editing = document.activeElement === $('draft');
+  if (!editing) roomy = Math.max(roomy, viewHeight());
+  $('workspace').classList.toggle('editing', editing && viewHeight() < (roomy || viewHeight()) - 120);
+}
+for (const type of ['focus', 'blur']) $('draft').addEventListener(type, () => setTimeout(followKeyboard, 250));
+window.visualViewport?.addEventListener('resize', followKeyboard);
+addEventListener('orientationchange', () => { roomy = 0; setTimeout(followKeyboard, 400); });
+followKeyboard();
 bindEditor($('draft'), submit, closePanels, () =>
   mobile.matches || navigator.maxTouchPoints > 0 || matchMedia('(any-pointer: coarse), (hover: none)').matches);
 function upgradePanel(initial) {
@@ -1798,6 +1849,16 @@ $('guide').onclick = () => modal(
   p('\n在任务页按目标与状态筛选，点开任务可查看交付和相关任务。团队页设置成员模型，资源页查看并发、共享资源与各型号用量。'),
   p('\n手机回车换行，点发送按钮提交。桌面端 Enter 发送，Shift + Enter 换行。模型和审批操作会直接影响本地任务。使用结束后请退出登录。'),
   p('\n开启审批提醒后，页面在后台时，新的审批和问题会弹出系统提醒，提醒中不显示命令内容。关闭页面后不再提醒。'),
+  el('h3', '', '外观'),
+  div('themeChoice', ...[['system', '跟随系统'], ['dark', '深色'], ['light', '浅色']].map(([value, label]) => {
+    const choice = button(label, () => {
+      try { if (value === 'system') localStorage.removeItem(themeKey); else localStorage.setItem(themeKey, value); } catch {}
+      applyTheme(value);
+      for (const other of choice.parentElement.children) other.setAttribute('aria-pressed', String(other === choice));
+    }, 'secondary');
+    choice.setAttribute('aria-pressed', String(savedTheme() === value));
+    return choice;
+  })),
   div('actions', gap(), button(alertsOn() ? '关闭审批提醒' : '开启审批提醒', toggleAlerts, 'secondary'), button('登录记录', showLogins, 'secondary')),
 );
 

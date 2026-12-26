@@ -490,7 +490,7 @@ export class RemoteSession {
         return;
       }
       if (body.catalog !== undefined) {
-        if (body.catalog !== 'agy-acp' && body.catalog !== 'codex-app-server') throw new Error('未知引擎');
+        if (body.catalog !== 'agy-acp' && body.catalog !== 'codex-app-server' && body.catalog !== 'claude-code') throw new Error('未知引擎');
         const catalog = await this.loadCatalog(body.catalog, body.refresh === true);
         this.reply(viewer, 'result', { id, ok: true, catalog });
         return;
