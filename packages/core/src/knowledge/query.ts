@@ -237,7 +237,7 @@ export function libraryContextHint(store: WorkspaceStateStore, workspaceId: stri
         const dirs = [...new Set(snap.manifest.articles
           .map(a => a.path.split('/')[1])
           .filter((seg): seg is string => !!seg && !seg.endsWith('.md')))].slice(0, 4);
-        parts.push(`${mount.id}(${mount.name ?? mount.id} v${snap.manifest.revision}, ${snap.manifest.articles.length}篇` +
+        parts.push(`${mount.private?'私库 ':''}${mount.id}(${mount.name ?? mount.id} v${snap.manifest.revision}, ${snap.manifest.articles.length}篇` +
           (dirs.length ? ': ' + dirs.join('/') : '') + ')');
       } finally { snap.close(); }
     } catch { /* Ignore unreadable snapshot during hint generation. */ }
@@ -245,7 +245,7 @@ export function libraryContextHint(store: WorkspaceStateStore, workspaceId: stri
   const openLessons = projectId ? candidates(store, projectId, '').length : 0;
   if (!parts.length && !openLessons) return undefined;
   return [
-    parts.length && '可用共享知识库 ' + parts.join('；'),
+    parts.length && (sources.some(s=>s.private)?'可用知识库（分层查询，私有内容不得转发） ':'可用共享知识库 ') + parts.join('；'),
     openLessons && `本项目有 ${openLessons} 条待整理知识候选`,
   ].filter(Boolean).join('；').slice(0, 320);
 }

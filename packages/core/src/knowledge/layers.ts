@@ -5,7 +5,7 @@ import { candidates } from './candidates.js';
 import { keyOf } from './edits.js';
 import { header, parentOf, uuid, verifyIdentity } from './identity.js';
 import { passage } from './query.js';
-import { parseArticleMeta, verifyBody, verifyManifest, type Article } from './snapshot.js';
+import { verifyBody, verifyManifest, type Article } from './snapshot.js';
 import { libraryToken } from './transport.js';
 import { anchor, domainOf, layerState, type Context } from './working.js';
 type Copy=NonNullable<ReturnType<typeof localSnapshot>>;
@@ -111,27 +111,34 @@ export function projectView(ctx:Context,args:Record<string,unknown>) {
       const item=resolved[0]!;
       return {...common,...describe(item),...(!effective&&page(item.book.read(item.a).toString(),args))};
     }
-    const hits=[];
-    const emitted=new Set<string>();
+    type Result=ReturnType<typeof describe>&{matchedIn:string}&Partial<NonNullable<ReturnType<typeof passage>>>;
+    const ranked=(a:Result,b:Result)=>(b.priority??0)-(a.priority??0)||(b.density??0)-(a.density??0)||
+      (b.bm25Boost??0)-(a.bm25Boost??0);
+    const found=new Map<string,Result>();
+    const scores=new Map([...books].map(([id,book])=>[id,query?book.searchFts(terms):undefined]));
     let bytes=0,truncated=false;
     for(const r of matches) {
       const {s,book,a}=r,info=book.meta(a);
       if(args.kind&&args.kind!==info.kind ||args.tag&&!info.tags.includes(String(args.tag)))continue;
-      if(hits.length>=(action==='search'?20:200)||(bytes+=a.size)>16*1024*1024){truncated=true;break;}
+      if((action==='list'&&found.size>=200)||(bytes+=a.size)>16*1024*1024){truncated=true;break;}
       const text=book.read(a).toString();
-      const hit=query?passage(text,terms):undefined;
+      const hit=query?passage(text,terms,scores.get(s.id)?.get(a.path)):undefined;
       if(query&&!hit)continue;
       const targets=children(r);
       for(const target of targets.length?targets:[r]){
         const item=describe(target);
-        if(emitted.has(item.ref))continue;
-        if(hits.length>=(action==='search'?20:200)){truncated=true;break;}
-        emitted.add(item.ref);
-        hits.push({...item,matchedIn:s.id,...(!item.isolated||!effective?hit:{})});
+        const row={...item,matchedIn:s.id,...(!item.isolated||!effective?hit:{})};
+        const previous=found.get(item.ref);
+        if(!previous||ranked(row,previous)<0)found.set(item.ref,row);
       }
     }
     const lessons=action==='list'?candidates(store,project,query,args.all===true):[];
-    return {...common,truncated,bytesRead:bytes,total:hits.length,...(action==='search'?{hits}:{entries:hits,candidates:lessons})};
+    const entries=[...found.values()];
+    if(action==='search'){
+      const hits=entries.sort(ranked).slice(0,20).map(({priority,density,bm25Boost,...hit})=>hit);
+      return {...common,truncated:truncated||entries.length>hits.length,bytesRead:bytes,total:entries.length,hits};
+    }
+    return {...common,truncated,bytesRead:bytes,total:entries.length,entries,candidates:lessons};
   } finally {
     try {
       ctx.guard();

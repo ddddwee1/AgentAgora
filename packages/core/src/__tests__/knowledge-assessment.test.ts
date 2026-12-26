@@ -586,3 +586,17 @@ it('rejects identity substitution on approval and returns the original receipt a
   const prepared=(await run('approve',decision)).preview;
   await expect(run('withdraw',{...decision,operation:prepared.operation,confirm:prepared.confirm})).rejects.toThrow(/预览/);
 });
+
+it('ranks an exact specialist heading ahead of twenty earlier overview matches',async()=>{
+  const {run,local,db}=await privateFixture();
+  const owner=db.reviews.grant('mine','indexer','admin');
+  const changes=Array.from({length:24},(_,i)=>({path:'knowledge/overview-'+i+'.md',content:'See TARGET_QUERY for more details.'}));
+  changes.push({path:'knowledge/z-guide.md',content:'## TARGET_QUERY\nSpecific instructions.'});
+  db.reviews.admit('mine',owner,{base:db.head('mine')!.version,title:'search',reason:'fixture',changes});
+  await run('sync');
+  const result=await local('search',{query:'TARGET_QUERY'});
+  expect(result.hits).toHaveLength(20);
+  expect(result.hits[0].path).toBe('knowledge/z-guide.md');
+  expect(result.truncated).toBe(true);
+  expect(result.total).toBe(25);
+});
