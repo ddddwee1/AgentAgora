@@ -1,5 +1,5 @@
 import { approvalParts, chatLayout, goalParts, goalWork, modelLoad, ownWords, rosterGroups, sameTitle, sections, sectionOf, taskGroups, taskTone, unseen } from './work.js';
-import { ago, compact, span } from './format.js';
+import { activityInfo, ago, compact, span } from './format.js';
 import { show } from './show.js';
 import { stateReceiver } from './sync.js';
 import { bindEditor, chatDestination, completing, onlyReads, search, tidy } from './composer.js';
@@ -1136,7 +1136,7 @@ function taskPage(task, back) {
       live ? el('span', isQuiet(live) ? 'warn' : '', live.phase) : false, gap(), el('small', '', ago(live?.at ?? task.updatedAt) + '更新'))),
     question && keyed('question', div('alert warn', icon('chat'), el('span', '', question.summary))),
     alert(task.queueReason, 'warn'), alert(task.startupError, 'danger'), alert(task.turnError, 'danger'), alert(task.worktree?.issue, 'warn'),
-    task.summary && keyed('summary', el('section', 'taskSummary', el('h3', '', task.deliveryState ? '交付摘要' : '最近进展'), markdown(task.summary))),
+    task.summary && keyed('summary', el('section', 'taskSummary', el('h3', '', task.deliveryState ? '交付摘要' : live?.lastMessageAt ? '上次发言 · ' + ago(live.lastMessageAt) : '最近进展'), markdown(task.summary))),
     body !== title && keyed('whole', el('section', '', el('h3', '', '完整任务'), p(body))),
     body !== task.acceptanceCriteria && keyed('accept', el('section', '', el('h3', '', '验收要求'), p(task.acceptanceCriteria || '未指定'))),
     keyed('facts', el('dl', 'facts', ...present([
@@ -1149,7 +1149,7 @@ function taskPage(task, back) {
       fact('写入范围', task.readOnly ? '只读任务' : task.repoWrite === false && '本地仓库只读 · 独立临时目录'),
       fact('工作副本', task.worktree && task.worktree.id + ' · ' + WORKTREE_PHASES[task.worktree.phase]),
       fact('资源', task.resource && [task.resource.name, task.resource.access === 'shared' ? '共享' : '独占', task.resource.held ? '占用中' : '未占用'].join(' · ')),
-      fact('补交依据', task.coverageReason),
+      fact(task.interrupted ? '补交依据' : '复审依据', task.coverageReason),
       fact('接续', task.resumeOwner && '只唤醒负责人，保留已交付结果'),
       fact('编号', el('code', '', task.taskId + ' · ' + task.waveId)),
     ]))),
@@ -1622,7 +1622,8 @@ function renderChat(n) {
   // The conversation is on its way. What is there belongs to another member.
   if (loading()) return [keyed('loading', attrs(div('loading', div(), div(), div(), div(), div()), { role: 'status', 'aria-label': '正在加载对话' }))];
   const sent = echoes();
-  if (!state.lines.length && !sent.length) return [welcome(n)];
+  const live = state.chatProgress ?? (n.running && state.activity?.[agent]);
+  if (!state.lines.length && !sent.length && !live) return [welcome(n)];
   // Each entry is a complete logical message or its current streaming draft.
   const layout = chatLayout(state.lines, state.dividers);
   const look = modelFor(agent)?.engineKind + ' ' + n.role;
@@ -1645,10 +1646,19 @@ function renderChat(n) {
     const arrived = !outbox.has(entry.id);
     rows.push(div('message mine echo', div('bubble', markdown(entry.echo.words), !arrived && el('small', 'sending', detached ? '等待连接' : '发送中'))));
   }
-  if (n.running) {
-    const live = state.activity?.[agent];
-    rows.push(keyed('typing', div('typing', el('i', '', el('b'), el('b'), el('b')), el('span', '', name(agent) + ' 正在处理'),
-      live && el('small', '', [live.phase !== '执行中' && live.phase, span(Date.now() - live.since)].filter(Boolean).join(' · ')))));
+  if (live) {
+    const quiet = !live.waiting && isQuiet(live);
+    const who = name(live.agentId || agent);
+    const note = quiet ? span(Date.now() - live.at) + '无新活动' : (live.waiting ? '已等 ' : '用时 ') + span(Date.now() - live.since);
+    const details = el('details', 'typing activity' + (quiet || live.waiting ? ' quiet' : ''),
+      el('summary', '', icon(live.waiting || quiet ? 'clock' : 'spark'), el('b', '', who),
+        el('span', '', live.phase), el('small', '', note), icon('next')),
+      div('activityBody', quiet && el('span', '', '用时 ' + span(Date.now() - live.since)),
+        ...activityInfo(live, state.goal).map((label) => el('span', '', label))));
+    details.open = !mobile.matches;
+    rows.push(keyed('activity ' + agent, details));
+  } else if (n.running) {
+    rows.push(keyed('typing', div('typing', el('i', '', el('b'), el('b'), el('b')), el('span', '', name(agent) + ' 正在处理'))));
   }
   return rows;
 }
@@ -1686,7 +1696,7 @@ function renderUpgrade() {
 // ── Views ────────────────────────────────────────────────────────────────────
 const newTask = () => button('新建任务', () => compose('auto'), 'secondary', 'plus');
 const TAB_VIEWS = {
-  chat: { rows: renderChat, data: (n) => [n, state.agent, state.lines, state.dividers, state.activity?.[agent], modelFor(agent)] },
+  chat: { rows: renderChat, data: (n) => [n, state.agent, state.lines, state.dividers, state.activity?.[agent], state.chatProgress, state.goal, modelFor(agent)] },
   tasks: { title: '任务', count: () => state.taskCount ?? state.tasks?.length ?? 0, actions: () => [newTask()], rows: taskList,
     data: () => [state.tasks, state.taskCount, state.taskSnapshotSeq, state.goal, state.models, state.activity, taskScope, taskFilter] },
   models: { title: '团队', count: () => (state.models?.length ?? 0) + ' 位成员', rows: teamView,

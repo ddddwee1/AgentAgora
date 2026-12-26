@@ -233,7 +233,7 @@ export class RoleScopedMcpRouter {
       }
 
       case 'agora_board': {
-        if (args.file!==undefined) {
+        if (args.file!==undefined && args.artifact===undefined) {
           const active=execution && store.getTask(execution.taskId);
           if (!active || active.assignee!==principal.agentId || org.isReadOnlyTask(active) || action!=='write' ||
               typeof args.file!=='string'||typeof args.versionRef!=='string'||activeConsultTaskId||!execution ||

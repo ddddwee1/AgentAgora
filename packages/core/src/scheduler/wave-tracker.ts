@@ -1,3 +1,4 @@
+import { sharedBoard } from '../runtime/review-material.js';
 import { required, invalid, deny } from '../support.js';
 import {
   HEADLESS_EXIT_CODES, type ActorKey, type TaskStatus, type ModelHold, type WaveRunSummary, type WaveStatus,
@@ -157,29 +158,48 @@ export class WaveTracker {
     return next;
   }
 
-  // Both callers are transactional. Never dispatch work, modify a stopped
-  // attempt, or adopt its rejected dependency when recording later evidence.
-  linkEvidence(actor:ActorKey, taskId:string, proofId:string, reason:string, ownerId?:string) {
-    const source=required(this.store.getTask(taskId),'Task',taskId);
-    const {waveId,helper}=source;
+  // All sources are checked against one snapshot before recording any link.
+  linkEvidence(actor:ActorKey, ids:string[], proof:string | {evidenceRef:string}, reason:string, ownerId?:string) {
+    if (!ids.length || new Set(ids).size!==ids.length || !reason.trim() || reason.length>600)
+      invalid('INVALID_EVIDENCE','请提供不同的原任务和覆盖依据，最多 600 字');
+    const proofId=typeof proof==='string' ? proof :
+      required(this.store.getArtifact(proof.evidenceRef),'Artifact',proof.evidenceRef).taskId;
+    const {waveId}=required(this.store.getTask(proofId),'Task',proofId);
     const wave=required(this.store.getWave(waveId),'Wave',waveId);
-    if (!reason.trim() || reason.length>600) invalid('INVALID_EVIDENCE','请简述覆盖依据，最多 600 字');
-    if (!helper || helper.replacement!=='pending' || source.status!=='failed' || !source.required ||
-        wave.cancelledByUser || (ownerId ? ownerId!==helper.parent : !['failed','succeeded','partial_success'].includes(wave.status)))
-      deny('只能关联自己负责的中止任务，手工关联需等目标结束');
+    if (wave.cancelledByUser || (!ownerId && !['failed','succeeded','partial_success'].includes(wave.status)))
+      deny('手工关联需等目标结束');
     const tasks=this.store.listTasks({waveId});
     const facts=this.store.deliveryFacts(tasks,waveId);
     const report=facts.get(proofId);
-    if (!report?.artifactId || report.replacedBy || facts.get(taskId)?.replacedBy ||
+    if (!report?.artifactId || (report.replacedBy && typeof proof==='string') || report.checksPassed===false ||
+        (typeof proof!=='string' && proof.evidenceRef!==report.artifactId) ||
         !report.assessment?.includes('passed') || report.assessment.some(a=>a!=='passed'))
-      deny('需要本目标后续明确通过的最新交付，不能重复关联');
-    const coverage={taskId:proofId,artifactId:report.artifactId,reason:reason.trim()};
-    const updated=tasks.map(t=>t.taskId===taskId ? {...t,helper:{...helper,coverage}} : t);
-    if (this.store.deliveryFacts(updated,waveId).get(taskId)?.replacedBy!==proofId)
-      deny('需要同项目、同一委派人、同类必需任务已采纳且仍有效的交付');
-    this.store.recordCoverage(source,coverage);
-    this.store.appendEvent('task.evidence_linked',{actor,waveId,taskId,proofId,artifactId:coverage.artifactId,reason:coverage.reason});
-    return {waveId,taskId,replacedBy:proofId,artifactId:coverage.artifactId};
+      deny('需要本目标明确通过的有效交付，不能重复关联');
+    const artifactId=report.artifactId;
+    const sources=ids.map(id=>{
+      const task=tasks.find(t=>t.taskId===id);
+      const old=facts.get(id);
+      if (!task?.helper || !old || (old.replacedBy && (old.interrupted || task.helper.coverage || typeof proof==='string')) || id===proofId ||
+          (ownerId && ownerId!==task.helper.parent) ||
+          (!old.interrupted && !(task.readOnly && task.helper.action==='review' && old.artifactId &&
+            (old.checksPassed===false || old.assessment?.some(v=>v!=='passed')))))
+        deny('只能关联本目标尚未解决的评审例外或中止任务');
+      const item=task.helper.itemId;
+      const sourceRevision=item && !old.interrupted
+        ? required(this.store.getBoardItem(sharedBoard(this.store,task),item),'Board item',item).revision : undefined;
+      const coverage={taskId:proofId,artifactId,reason:reason.trim(),
+        ...(!old.interrupted && {sourceArtifactId:old.artifactId,sourceRevision})};
+      return {...task,helper:{...task.helper,coverage}};
+    });
+    const byId=new Map(sources.map(t=>[t.taskId,t]));
+    const updated=this.store.deliveryFacts(tasks.map(t=>byId.get(t.taskId)??t),waveId);
+    if (ids.some(id=>updated.get(id)?.replacedBy!==proofId))
+      deny('需要同项目、同一委派人的有效后续交付，且复审或补交满足原要求');
+    for (const source of sources) {
+      this.store.recordCoverage(source,source.helper.coverage);
+      this.store.appendEvent('task.evidence_linked',{actor,waveId,taskId:source.taskId,proofId,artifactId,reason:reason.trim()});
+    }
+    return {waveId,taskId:ids[0]!,taskIds:ids,replacedBy:proofId,artifactId};
   }
 
   /** Compute and persist the authoritative status and headless exit code. */

@@ -2056,10 +2056,13 @@ it('publishes safe, live operations, even on reattach, without echoing tool outp
   a.turns.mockImplementationOnce(async c=>{
     const base={hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now()};
     const tool={...base,toolCallId:'x',toolName:'ssh private-runner pnpm test',source:'native' as const};
+    c.emit({...base,type:'message.final',text:'testing'});
     c.emit({...tool,type:'tool.started'});
     c.emit({...base,type:'tool.progress',toolCallId:'x',outputDelta:'private output'});
     await vi.waitFor(()=>expect(a.org.buildWorkspaceSnapshot().tasks[0]?.activity?.phase).toBe('远端运行测试'));
     c.emit({...tool,type:'tool.completed',status:'error',errorMessage:'permission denied on private-runner'});
+    await vi.waitFor(()=>expect(a.org.buildWorkspaceSnapshot().tasks[0]?.activity).toMatchObject({
+      completedTools:1,lastMessageAt:base.timestamp,phase:'远端运行测试 · 权限受限'}));
     c.emit({...base,type:'turn.completed',finalText:'report'});
   });
   const r=await a.cli('auto','inspect','--chief');
@@ -2163,9 +2166,40 @@ it('runs two experiments and two writers together and lets each save a separate 
     expect(readFileSync(join(root,'.agora/artifacts',name+'.md'),'utf8')).toBe('my report');
 });
 
-it.each([true,false])('keeps conflicting review verdicts visible until a linked recheck passes (linked %s)',async linked=>{
+it('recovers a cross-goal wait through a daemon restart without starting the predecessor or a paused task',async()=>{
+  const a=await setup(true);
+  const {store}=a.org;
+  const old=store.createWave({goal:'upstream'}), later=store.createWave({goal:'downstream'});
+  const make=(waveId:string,title:string)=>store.createTask({waveId,projectId:'main',title,acceptanceCriteria:title,assignee:'chief'});
+  make(old.waveId,'old');
+  const current=make(later.waveId,'new');
+  const paused=make(store.createWave({goal:'paused'}).waveId,'paused');
+  store.setSetting('afterWave:'+paused.taskId,old.waveId);
+  store.updateTask(paused.taskId,{status:'paused',prePauseStatus:'ready'});
+  a.turns.mockImplementation(async c=>{
+    if(c.prompt.includes('new') && !c.prompt.includes('read the result'))
+      a.collaborate('chief',{action:'wait',afterWaveId:old.waveId,text:'read the result'});
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:100,finalText:'ok'});
+  });
+  await a.org.runWave(later.waveId,{maxTicks:1});
+  expect(store.waitingWaves()).toEqual([later.waveId]);
+  expect(a.org.buildWorkspaceSnapshot().tasks.find(t=>t.taskId===current.taskId)?.queueReason).toContain(old.waveId);
+  await a.restart();
+  expect(a.turns).toHaveBeenCalledTimes(1);
+  await a.org.runWave(old.waveId);
+  await vi.waitFor(()=>expect(a.org.store.getTask(current.taskId)?.status).toBe('succeeded'));
+  expect(a.org.store.getTask(paused.taskId)?.status).toBe('paused');
+  expect(a.turns).toHaveBeenCalledTimes(3);
+  expect(a.turns.mock.calls[2]![0].prompt).toContain('read the result');
+});
+
+it.each(['context','chief','operator'] as const)('keeps review exceptions until explicitly covered, even with followUp (%s)',async mode=>{
   const a=await setup(true,false);
   let prior='',last='',calls=0, reviews=0;
+  const sources:string[]=[];
+  const errors:unknown[]=[];
+  let evidenceRef='';
+  const longReview='复审结论：PASS\n\n'+ '证据 A 和 B\n'.repeat(2300)+'末尾复核依据';
   a.turns.mockImplementation(async c=>{
     const actor=c.hostSessionId.split(':')[1]!;
     const id=/\[\[agora:done:(task-[\w-]+)/.exec(c.prompt)![1]!;
@@ -2173,25 +2207,60 @@ it.each([true,false])('keeps conflicting review verdicts visible until a linked 
     if(actor==='chief'){
       if(++calls<=3){
         const req=a.collaborate(actor,{action:'review',agent:'expert',required:true,text:'verify version '+calls,
-          ...(calls>1 && linked && {followUp:last})});
+          ...(calls>1 && {followUp:last})});
         last=req.taskIds[0]!;
+        if(calls<=2) sources.push(last);
         if(calls===1)prior=last;
+      } else {
+        evidenceRef=a.org.store.listArtifacts(last)[0]!.artifactId;
+        const link=(taskIds:string[],ref=evidenceRef)=>a.collaborate(actor,{action:'link',taskIds,evidenceRef:ref,text:'both fixes verified'});
+        try {
+          const archived=await a.collaborate(actor,{action:'write',artifact:'verified-review.md',evidenceRef});
+          expect(archived).toMatchObject({bytes:Buffer.byteLength(longReview)});
+          const dir=a.org.store.getProject('main')!.rootDir;
+          expect(readFileSync(join(dir,'.agora/artifacts/verified-review.md'),'utf8')).toBe(longReview);
+          expect(()=>link([...sources,'missing'])).toThrow();
+          expect(()=>link(sources,a.org.store.listArtifacts(prior)[0]!.artifactId)).toThrow();
+          expect(a.org.store.getTask(prior)?.helper?.coverage).toBeUndefined();
+          if(mode==='chief') expect(link(sources)).toMatchObject({taskIds:sources,replacedBy:last});
+        } catch(e){errors.push(e);}
       }
-    }else body=++reviews<=2?'### 评审结论：**FAIL**（修复输入校验）':'复审结论：PASS';
+    }else body=++reviews<=2?'### 评审结论：**FAIL**（修复输入校验）':longReview;
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:100,
       finalText:body+'\n[[agora:done:'+id+'|passed]]'});
   });
   const r=await a.cli('auto','review changes','--chief');
   expect(r.data.status).toBe('succeeded');
-  expect(r.data.assessment).toEqual(linked?['passed']:['failed']);
+  expect(errors).toEqual([]);
+  expect(r.data.assessment).toEqual(mode==='chief'?['passed']:['failed']);
+  const linked=mode!=='context';
+  if(mode==='operator'){
+    const res=await a.cli('task','link',...sources,evidenceRef,'--message','both fixes verified');
+    expect(res.data).toMatchObject({taskIds:sources,replacedBy:last,summary:{assessment:['passed']}});
+    await a.restart();
+  }
   const summary=(await a.cli('status','--wave',r.data.waveId,'--json')).data;
   expect(summary.exceptions??[]).toHaveLength(linked?0:2);
   expect(goalOverview(a.org.buildWorkspaceSnapshot().tasks)?.label).toBe(linked?'已交付':'已交付 · 验收有例外');
   expect(r.data.deliveries[1].assessment).toEqual(['failed']);
-  expect(!!r.data.deliveries[1].replacedBy).toBe(linked);
-  expect(!!r.data.deliveries[2].replacedBy).toBe(linked);
-  expect(commandReceipt(['auto'],r.out,'chief').includes('FAIL')).toBe(!linked);
+  for (const id of sources) {
+    const t=a.org.buildWorkspaceSnapshot().tasks.find(t=>t.taskId===id);
+    expect(t?.replacedBy).toBe(linked?last:undefined);
+    expect(t?.coverageReason).toBe(linked?'both fixes verified':undefined);
+  }
+  expect(commandReceipt(['auto'],r.out,'chief').includes('FAIL')).toBe(mode!=='chief');
   expect(a.org.store.listArtifacts(prior)[0]!.evidence).toContain('FAIL');
+  const tasks=a.org.store.listTasks({waveId:r.data.waveId});
+  if (mode==='context') {
+    // Prior versions persisted a binding to the delivery. Keep that history
+    // readable without turning a new conversation reference into an approval.
+    const recorded=tasks.map(t=>t.helper?.contextRef
+      ? {...t,helper:{...t.helper,priorArtifact:t.helper.contextRef,contextRef:undefined}} : t);
+    expect(a.org.store.deliveryFacts(recorded,r.data.waveId).get(prior)?.replacedBy).toBe(last);
+  } else {
+    const altered=tasks.map(t=>t.taskId===last?{...t,projectEpoch:123}:t);
+    expect(a.org.store.deliveryFacts(altered,r.data.waveId).get(prior)?.replacedBy).toBeUndefined();
+  }
 });
 
 it('runs only locally registered project recipes and returns bounded output',async()=>{
@@ -2314,8 +2383,9 @@ it.each(['followUp','chief','operator'] as const)('settles interruptions from th
         } else if (calls===3) {
           if(mode==='chief') expect(()=>a.collaborate(actor,{action:'link',taskIds:[stopped,first],text:'no'})).toThrow(/通过/);
           passed=assign(mode==='followUp'?'reader':'peer','confirm the fixes',{followUp:first});
-        } else if (mode==='chief') {
-          expect(a.collaborate(actor,{action:'link',taskIds:[stopped,passed],text:'same document and checklist'}))
+        } else if (mode!=='operator') {
+          const evidenceRef=a.org.store.listArtifacts(passed)[0]!.artifactId;
+          expect(a.collaborate(actor,{action:'link',taskIds:[stopped,first],evidenceRef,text:'same document and checklist'}))
             .toMatchObject({taskId:stopped,replacedBy:passed});
         }
       } else if (++review===1) {
@@ -2347,6 +2417,7 @@ it.each(['followUp','chief','operator'] as const)('settles interruptions from th
     const linked=await link(passed);
     expect(linked.data).toMatchObject({replacedBy:passed,summary:{status:'succeeded'}});
     expect((await link(passed)).code).not.toBe(0);
+    expect((await a.cli('task','link',first,passed,'--message','recheck of first')).code).toBe(0);
     await a.restart();
   } else {
     expect(run.data.assessment).toEqual(['passed']);

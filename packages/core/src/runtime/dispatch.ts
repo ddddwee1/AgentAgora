@@ -146,7 +146,7 @@ export class TurnDispatcher {
   }
 
   private blocked(task: StoredTask) {
-    return this.hooks.cancellingTasks.has(task.taskId) ||
+    return this.hooks.cancellingTasks.has(task.taskId) || this.host.store.predecessor(task.taskId)?.waiting ||
       ['paused', 'cancelled', 'succeeded', 'needs_reconciliation'].includes(task.status);
   }
 
@@ -731,7 +731,7 @@ export class TurnDispatcher {
         // session, execution intent and directory lease still own the process.
         safeReleaseLease();
         const phase='后台检查 · '+background;
-        store.activity.set(taskId,{phase,since:attempt.startedAt,at:clock.now()});
+        store.activity.set(taskId,{...store.activity.get(taskId),phase,since:attempt.startedAt,at:clock.now()});
         store.appendEvent('task.check_waiting',{...context,waveId:wave.waveId,phase});
       }
       if (finalEv.type!=='turn.completed' && activeExec.check) activeExec.abortController.abort();
@@ -743,7 +743,7 @@ export class TurnDispatcher {
         : undefined;
       if (background && finalEv.type==='turn.completed' && !question && next?.action!=='blocked') {
         const outcome=check?.ok ? '通过' : '未通过';
-        next={action:'continue',resource:next?.resource,text:'后台检查 '+background+' '+outcome+
+        next={action:'continue',afterWaveId:next?.afterWaveId,resource:next?.resource,text:'后台检查 '+background+' '+outcome+
           (check?.reused?'（已复用）':'')+' · '+(check?.version??'未绑定干净版本')+
           (check?.ok?'。核对结果后继续。':'。请用同名 agora_check 加 offset=0 读本次日志。')+
           '不要重复启动相同检查。'+(next?.text??'')};
@@ -817,6 +817,7 @@ export class TurnDispatcher {
             const stepKey = 'nextStep:' + taskId;
             if (!branchFailed && next?.action === 'continue') {
               store.setSetting(stepKey, next.text);
+              store.setSetting('afterWave:'+taskId,next.afterWaveId);
               if (next.resource) store.setSetting('resource:'+taskId,next.resource);
             }
             const reminder = '上轮未明确确认交付。核对任务和执行结果，继续未完部分，不重复已做操作。完成后说明结果并附本任务的确认行。';
@@ -893,6 +894,7 @@ export class TurnDispatcher {
               store.updateTask(taskId,{status:'ready'});
             } else if (!next && finalEv.type === 'turn.completed' && store.getSetting(stepKey)) {
               store.setSetting(stepKey,undefined);
+              store.setSetting('afterWave:'+taskId,undefined);
             }
             const delivery = task && !question && !unconfirmed && !next && status === 'awaiting_review' && finalEv.type === 'turn.completed'
               ? collectDelivery(store, task, activeExec!, answer, observation, this.host.parallel)

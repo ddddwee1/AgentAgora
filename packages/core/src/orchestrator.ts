@@ -179,6 +179,7 @@ export class AgoraOrchestrator {
           ev.eventType === 'approval.decided' ||
           ev.eventType === 'user_input.requested' ||
           ev.eventType === 'user_input.answered' ||
+          ev.eventType === 'wave.status_changed' ||
           ev.eventType === 'wait_group.created' ||
           ev.eventType === 'wait_group.updated' ||
           ev.eventType === 'task.updated' ||
@@ -1092,11 +1093,13 @@ export class AgoraOrchestrator {
     });
   }
 
-  setNextTaskStep(attemptId: string, action: 'continue' | 'blocked', text: string, user=false, resource?:import('@agora/protocol').Resource) {
+  setNextTaskStep(attemptId: string, action: 'continue' | 'blocked', text: string, user=false, resource?:import('@agora/protocol').Resource, afterWaveId?:string) {
     const exec = this.sessions.activeTaskExecutions.get(attemptId);
     if (!exec || exec.settling || exec.abortController.signal.aborted)
       throw new PolicyForbiddenError('本轮已结束，无法设置下一步');
-    this.store.onAfterCommit(() => { exec.next = {action, text, user, resource}; });
+    if (exec.next?.afterWaveId && afterWaveId!==exec.next.afterWaveId)
+      conflict('STEP_ALREADY_SET','本轮已登记等待前置目标，请结束本轮');
+    this.store.onAfterCommit(() => { exec.next = {action, text, user, resource, afterWaveId}; });
   }
 
   getActiveExecutionContextForAgent(agentId: string): {
@@ -1609,8 +1612,8 @@ export class AgoraOrchestrator {
       };
       this.waveWakeupResolvers.add(finish);
       signal?.addEventListener('abort', finish, { once: true });
-      const timer = setTimeout(finish, maxWaitMs);
-      timer.unref();
+      const timer = Number.isFinite(maxWaitMs) ? setTimeout(finish, maxWaitMs) : undefined;
+      timer?.unref();
     });
   }
 

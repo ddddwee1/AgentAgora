@@ -51,6 +51,35 @@ export interface TuiBackpressureMetrics {
   coalescedFlushes: number;
 }
 
+type Activity = NonNullable<WorkspaceSnapshot['tasks'][number]['activity']>;
+
+// Show an owner's most recently active descendant when the owner has yielded.
+// Never attribute a peer's work or a different goal's counters to this chat.
+export function chatProgress(state:Pick<TuiViewState,'tasks'|'activity'>, focus:string) {
+  const {tasks=[],activity={}}=state;
+  const own=activity[focus];
+  if (own) return {...own,agentId:focus,waveId:tasks.find(t=>t.assignee===focus && t.status==='running')?.waveId};
+  const waiting=tasks.filter(t=>t.assignee===focus && (t.status==='waiting_dependency' || t.status==='ready'));
+  if (!waiting.length) return;
+  const active=tasks.filter(t=>t.status==='running' && activity[t.assignee]);
+  if (active.length) {
+    const byId=new Map(tasks.map(t=>[t.taskId,t]));
+    active.sort((a,b)=>activity[b.assignee]!.at-activity[a.assignee]!.at);
+    for (const task of active) {
+      let parent=task.parentTaskId;
+      while (parent) {
+        const t=byId.get(parent);
+        if (!t || t.waveId!==task.waveId) break;
+        if (waiting.includes(t)) return {...activity[task.assignee]!,agentId:task.assignee,waveId:task.waveId};
+        parent=t.parentTaskId;
+      }
+    }
+  }
+  const queued=waiting.find(t=>t.queueReason?.startsWith('等待前置目标'));
+  if (queued) return {agentId:focus,waveId:queued.waveId,phase:queued.queueReason!,at:queued.updatedAt,
+    since:queued.updatedAt,waiting:true as const,lastMessageAt:undefined,completedTools:undefined};
+}
+
 export interface TuiViewState {
   readonly activeReorg?: WorkspaceSnapshot['activeReorg'];
   readonly retired?: readonly string[];
@@ -59,7 +88,7 @@ export interface TuiViewState {
   readonly tasks?: WorkspaceSnapshot['tasks'];
   readonly goal?: ReturnType<typeof goalOverview>;
   readonly usage?: WorkspaceSnapshot['usage'];
-  readonly activity?: Record<string, { phase: string; at: number; since: number }>;
+  readonly activity?: Record<string, Activity>;
   readonly workspaceId: string;
   readonly daemonEpoch: number;
   readonly lastSeq: number;
@@ -114,11 +143,11 @@ export class TuiStreamStore {
   private principals: WorkspaceSnapshot['principals'] = [];
   private residentSet = new Set<string>();
   private runningAgents = new Set<string>();
-  private activity = new Map<string, { phase: string; at: number; since: number }>();
-  private noteProgress(id: string, phase: string, at: number) {
+  private activity = new Map<string, Activity>();
+  private noteProgress(id: string, phase: string, at: number, counts?:Partial<Activity>) {
     const prior = this.activity.get(id);
-    if (prior && prior.phase === phase && at - prior.at < 1000) return;
-    this.activity.set(id, { phase, at, since: prior?.since ?? at });
+    if (!counts && prior && prior.phase === phase && at - prior.at < 1000) return;
+    this.activity.set(id, { ...prior, phase, at, since: prior?.since ?? at, ...counts });
     this.cachedViewState = null;
   }
   private readonly closedTurns = new Map<string, string>();
@@ -377,7 +406,9 @@ export class TuiStreamStore {
     }
 
     if ((ev.eventType === 'turn.tool_completed' || ev.eventType === 'task.check_waiting') && agentId) {
-      this.noteProgress(agentId, String(p.phase || '工具调用'), ev.createdAt);
+      const count=typeof p.completedTools==='number' ? p.completedTools : (this.activity.get(agentId)?.completedTools??0)+1;
+      this.noteProgress(agentId, String(p.phase || '工具调用'), ev.createdAt,
+        ev.eventType==='turn.tool_completed' ? {completedTools:count} : undefined);
       this.notifyListeners();
       return;
     }
@@ -387,6 +418,7 @@ export class TuiStreamStore {
         this.ensureNodeForAgent(agentId);
         if (eventType === 'turn.started') {
           this.runningAgents.add(agentId);
+          this.activity.delete(agentId);
           this.noteProgress(agentId, '执行中', ev.createdAt);
           this.lastFinal.delete(agentId);
           this.appendLines(agentId, `── turn.started (${String(p.turnId ?? '')}) ──`);
@@ -404,6 +436,8 @@ export class TuiStreamStore {
         const previous = this.lastFinal.get(agentId);
         const turnId = String(p.turnId ?? '');
         if (text) {
+          if (ev.eventType==='turn.message_final' && this.runningAgents.has(agentId))
+            this.noteProgress(agentId,'已发言',ev.createdAt,{lastMessageAt:ev.createdAt,completedTools:0});
           // The final may correct or complete a truncated stream. Replace that
           // draft only, leaving earlier Codex commentary items and user notes intact.
           const duplicate = turnId && previous?.turnId === turnId && previous.text === text;

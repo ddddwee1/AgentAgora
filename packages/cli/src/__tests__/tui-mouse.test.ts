@@ -5,6 +5,7 @@ import { render } from 'ink';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { AgoraOrchestrator } from '@agora/core';
 import { OrgTreeApp, TuiStreamStore, displayWidth, wrapRows } from '../tui/index.js';
+import { chatProgress } from '../tui/stream-store.js';
 import { mouseDecoder } from '../tui/mouse.js';
 import { planPreview, transcriptRows } from '../tui/markdown.js';
 import { frameText, remoteHistory } from '../tui/history.js';
@@ -399,6 +400,31 @@ it('separates adjacent model outputs once, including drafts, final replies and h
   history.prependHistoryEvents('chief', events);
   expect(separators(history)).toEqual(['┄'.repeat(10), '┄'.repeat(10)]);
   expect(remoteHistory('chief', events, 0).dividers).toEqual([1, 2]);
+});
+
+it('updates one live caption, resets the counter at a message and follows waiting parents',async()=>{
+  const t=await terminal();
+  const agentId='chief',turnId='progress';
+  await t.event('turn.started',{agentId,turnId});
+  await t.event('turn.message_final',{agentId,turnId,text:'waiting for build'});
+  for(let i=0;i<3;i++) await t.event('turn.tool_completed',{agentId,turnId,phase:'运行测试 · 已返回'});
+  const live=chatProgress(t.store.getViewState(),agentId)!;
+  expect(live.completedTools).toBe(3);
+  expect(t.frame().join('')).toContain('已返回 3 次');
+  expect(t.store.remoteTranscript(agentId).lines.join('')).not.toContain('运行测试');
+  const task={workspaceId:'demo',waveId:'w',projectId:'api',title:'job',required:true,revision:1,
+    acceptanceCriteria:'work',createdAt:0,updatedAt:1};
+  const tasks=[
+    {...task,taskId:'p',assignee:agentId,status:'waiting_dependency' as const},
+    {...task,taskId:'s',parentTaskId:'p',assignee:'worker',status:'running' as const},
+    {...task,taskId:'other',assignee:'peer',status:'running' as const},
+  ];
+  expect(chatProgress({tasks,activity:{worker:live,peer:{...live,at:live.at+50}}},agentId))
+    .toMatchObject({agentId:'worker',completedTools:3});
+  await t.event('turn.message_final',{agentId,turnId,text:'done'});
+  expect(chatProgress(t.store.getViewState(),agentId)?.completedTools).toBe(0);
+  await t.event('turn.terminal',{agentId,turnId,finalText:'done',terminalType:'turn.completed'});
+  expect(chatProgress(t.store.getViewState(),agentId)).toBeUndefined();
 });
 
 it('keeps only real messages through interleaved tools, corrected streams, terminals and overlapping history', async () => {

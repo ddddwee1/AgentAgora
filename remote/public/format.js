@@ -21,6 +21,19 @@ export function ago(at, now = Date.now()) {
   return (day.getFullYear() === new Date(now).getFullYear() ? '' : day.getFullYear() + ' 年 ') + (day.getMonth() + 1) + ' 月 ' + day.getDate() + ' 日';
 }
 
+/** A tool returning says nothing about how much work remains. */
+export function activityInfo(live, goal, now = Date.now()) {
+  const stats = [];
+  if (!live.waiting) {
+    stats.push('最近活动 ' + ago(live.at, now));
+    if (live.lastMessageAt != null) stats.push('上次发言 ' + ago(live.lastMessageAt, now));
+    if (live.completedTools) stats.push((live.lastMessageAt == null ? '本轮' : '发言后') + '已返回 ' + live.completedTools + ' 次工具调用');
+  }
+  if (goal?.waveId && goal.waveId === live.waveId)
+    stats.push('已交付 ' + goal.delivered + '/' + goal.total, '执行中 ' + goal.active, '等待 ' + goal.waiting);
+  return stats;
+}
+
 /** 1,820,400 reads 182 万. Small amounts stay exact, and what nobody reported is a dash. */
 export function compact(n) {
   if (n == null) return '—';

@@ -26,6 +26,20 @@ export abstract class TasksStore extends SqlStore {
     return this.one('waves', { waveId });
   }
 
+  waitingWaves() {
+    return this.db.prepare(`SELECT DISTINCT t.wave_id FROM tasks t JOIN workspace_settings s
+      ON t.workspace_id=s.workspace_id AND s.key='afterWave:'||t.task_id
+      WHERE t.workspace_id=? AND t.status='ready'`).all(this.workspaceId).map(r=>String(r.wave_id));
+  }
+
+  predecessor(taskId:string) {
+    const id = this.getSetting<string>('afterWave:'+taskId);
+    if (!id) return;
+    const status = this.getWave(id)?.status;
+    return {id, status, waiting:!!status && !['succeeded','partial_success','failed','cancelled'].includes(status)};
+  }
+
+  // Creation order also breaks ties when two goals start in the same millisecond.
   listWaves(): StoredWave[] {
     return this.select('waves', {}, 'created_at, rowid');
   }
@@ -124,6 +138,8 @@ export abstract class TasksStore extends SqlStore {
       this.setSetting('startupError:' + taskId, undefined);
       this.setSetting('turnError:' + taskId, undefined);
     }
+    if (revision !== current.revision || ['succeeded','failed','cancelled','timed_out'].includes(status))
+      this.setSetting('afterWave:'+taskId,undefined);
     if (revision !== current.revision) {
       this.setSetting('checkResult:' + taskId, undefined);
       this.setSetting('checkHandoff:' + taskId, undefined);

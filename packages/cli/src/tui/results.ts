@@ -82,10 +82,11 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   if (args[0] === 'task' && args[1] === 'report' && result.report) {
     const r = result.report;
     if (r.interrupted) return [r.assignee,taskLabel(r),r.turnError,r.replacedBy,r.coverageReason].filter(Boolean).join('\n');
-    return [r.assignee, deliveryLabel(r), r.evidence, r.review].filter(Boolean).join('\n');
+    return [r.assignee, deliveryLabel(r), r.replacedBy && '复审依据 '+r.replacedBy, r.coverageReason, r.evidence, r.review].filter(Boolean).join('\n');
   }
   if (args[0]==='task' && args[1]==='link' && result.replacedBy) {
-    return '已关联 '+result.taskId+' → '+result.replacedBy+' · '+interruptionLabel(result.summary?.interruptions);
+    return ['已关联 '+(result.taskIds??[result.taskId]).join('、')+' → '+result.replacedBy,
+      interruptionLabel(result.summary?.interruptions)].filter(Boolean).join(' · ');
   }
   if (result.reviewer?.agentId) {
     const r = result.reviewer;

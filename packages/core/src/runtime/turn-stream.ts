@@ -118,8 +118,9 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       ? remaining + '中' : `另有 ${tools.size} 项进行中`);
   }
   let summary: string | undefined;
+  let lastMessageAt:number|undefined, completedTools=0;
   function progress(phase:string, at:number) {
-    if (task) store.activity.set(task.taskId,{phase,at,since:startedAt,summary});
+    if (task) store.activity.set(task.taskId,{phase,at,since:startedAt,summary,lastMessageAt,completedTools});
   }
   for await (const ev of stream) {
     // A separate final message can supply a missing terminal body, but prose
@@ -181,8 +182,9 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       lastMessage = reply(ev.text);
       if (lastMessage) {
         summary = lastMessage.slice(0,180);
-        const activity = task && store.activity.get(task.taskId);
-        if (activity) activity.summary = summary;
+        lastMessageAt=ev.timestamp;
+        completedTools=0;
+        progress(withPendingTools('已发言'),ev.timestamp);
         store.appendEvent('turn.message_final', { ...context, text: lastMessage });
       }
     } else if (ev.type === 'tool.completed') {
@@ -191,8 +193,9 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       tools.delete(toolCallId);
       const reason=status==='error'?failureCategory(ev.errorMessage ?? ev.output):undefined;
       const phase = withPendingTools(toolName + ' · ' + (reason ?? (status === 'ok' ? '已返回' : '已结束')), toolName);
+      completedTools++;
       progress(phase,ev.timestamp);
-      store.appendEvent('turn.tool_completed',{...context,toolCallId,toolName,status,phase,reason});
+      store.appendEvent('turn.tool_completed',{...context,toolCallId,toolName,status,phase,reason,completedTools});
     } else if (ev.type === 'turn.completed' || ev.type === 'turn.cancelled' || ev.type === 'turn.failed') {
       if ('finalText' in ev && ev.finalText?.trim()) {
         terminal = {...ev, finalText:reply(ev.finalText)};

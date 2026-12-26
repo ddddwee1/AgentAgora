@@ -103,6 +103,7 @@ export class WaveDriver {
     // retains one callback per finished sibling on a still-running long task.
     const watched = new WeakSet<Promise<void>>();
     let contended = false;
+    const waitingFor = new Set<string>();
     let retryMs = Infinity;
     let wake: (() => void) | undefined;
     // Committed background requests may start during the caller's turn. Ordinary
@@ -112,6 +113,7 @@ export class WaveDriver {
       const unsubscribe = host.subscribe({onPersistentEvent: ev => {
         // These concern every goal that waited for the member, the directory or the merge.
         if (['model.changed', 'reconciliation.completed', 'worktree.operation_reconciled'].includes(ev.eventType)) return wake?.();
+        if (ev.eventType==='wave.status_changed' && waitingFor.has(String(ev.payload.waveId))) return wake?.();
         if (ev.payload.waveId !== waveId) return;
         if (ev.eventType==='task.check_waiting' || (ev.eventType === 'task.created' && ev.payload.background === true) ||
             (ev.eventType === 'task.updated' && ev.payload.status === 'ready' &&
@@ -208,6 +210,7 @@ export class WaveDriver {
           questions.set(t.helper.parent,t);
       }
       retryMs = Infinity;
+      waitingFor.clear();
       const dispatch = (task: StoredTask, resumeIntentId?: string) => {
         const { taskId, revision } = task;
         const child = questions.get(taskId);
@@ -241,6 +244,11 @@ export class WaveDriver {
             partial=available.sort().join(',');
             if (store.getSetting('partial:'+taskId)===partial) return true;
           }
+        }
+        const previous = store.predecessor(taskId);
+        if (previous?.waiting) {
+          waitingFor.add(previous.id);
+          return true;
         }
         const tree = this.context.host.parallel.state(taskId);
         if (tree && (!tree.prepared || (tree.verify && tree.prepared !== tree.verify))) return true;
@@ -353,8 +361,10 @@ export class WaveDriver {
       }
 
       if (dispatchedThisTick) continue;
-      if (hadTempResourceContention) {
-        await this.context.waitForWaveWakeup(500, options.signal);
+      if (hadTempResourceContention || waitingFor.size) {
+        // An external goal owes no report to this one. Its terminal event releases
+        // the existing continuation, without a new agent, turn, timer or dependency.
+        await this.context.waitForWaveWakeup(hadTempResourceContention ? 500 : Infinity, options.signal);
         continue;
       }
       break;
@@ -366,6 +376,8 @@ export class WaveDriver {
 
   queueReason(task: StoredTask) {
     if (this.context.draining()) return '等待升级完成';
+    const previous=this.context.host.store.predecessor(task.taskId);
+    if (previous?.waiting) return '等待前置目标 '+previous.id;
     const tree = this.context.host.parallel.state(task.taskId);
     if (tree && (!tree.prepared || (tree.verify && tree.prepared !== tree.verify))) return '等待工作副本准备';
     return this.checkTaskDispatchReadiness(task).reason;
@@ -438,6 +450,8 @@ export class WaveDriver {
     let prompt = '[TASK] ' + (continued && promptBody.length>1024
       ? task.title.slice(0,160)+'… | 原验收要求不变，agora_context(view="assignment") 可查完整任务。'
       : promptBody);
+    const prior=this.context.host.store.predecessor(task.taskId);
+    if (prior) prompt+=' | 前置目标 '+prior.id+' 状态 '+(prior.status??'未知')+'，先核对实际交付，不推定验收通过。';
     if (next) prompt += ' | 接上轮继续执行，避免重复已完成操作。上轮记录 ' + JSON.stringify(next);
     if (resource) prompt+=' | 已占用资源 '+JSON.stringify(resource)+'，提前用完可 release。';
     const helper = task.helper;
@@ -446,7 +460,7 @@ export class WaveDriver {
       const report=previous && previous.waveId===task.waveId && previous.projectId===task.projectId &&
         previous.assignee===task.assignee && previous.projectEpoch===task.projectEpoch &&
         this.context.host.store.listArtifacts(previous.taskId).at(-1);
-      if (report && report.artifactId===helper.priorArtifact && !findTargetTaskInvalidation(this.context.host.store,helper.followUp)) {
+      if (report && report.artifactId===(helper.contextRef??helper.priorArtifact) && !findTargetTaskInvalidation(this.context.host.store,helper.followUp)) {
         prompt+=' | 上次交付 '+JSON.stringify({taskId:helper.followUp,evidenceRef:report.artifactId,
           version:report.versionRef,assessment:this.context.host.store.getSetting('assessment:'+report.attemptId),
           preview:report.evidence?.slice(0,384)})+'。按本次任务的范围和验收要求执行。';
@@ -527,10 +541,12 @@ export class WaveDriver {
         prompt += task.readOnly ? ' | 说明分歧，只列现在需要用户决定的问题。' :
           ' | 已收到协作结果。核对问题，继续原任务的剩余工作，完成全部要求再交付。';
         if (results.some(r=>'assessment' in r && r.assessment))
-          prompt+=' | 区分阻断项和建议。复审沿用 followUp，聚焦未关闭的验收项和改动影响，已有充分证据的部分无需重复派单。';
+          prompt+=' | 复审聚焦未关闭项和改动影响。followUp 只接续上下文。核实后用 link 传已解决的 taskIds、通过报告的 evidenceRef 和 text 依据，不重复派单。';
       }
       if (results.some(r => 'evidenceRef' in r)) {
         prompt += ' | 长报告按需用 agora_context({evidenceRef}) 读取。';
+        if (this.context.host.canSaveDocument(task.assignee,task))
+          prompt += '原文归档直接用 agora_board({action:"write",artifact,evidenceRef})，无需重抄。';
       }
     }
     if (stopped.length) {

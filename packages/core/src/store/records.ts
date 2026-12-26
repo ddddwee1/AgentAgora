@@ -7,11 +7,11 @@ export const clippedReply = '…（完整回答见会话）';
 export interface StoredTask extends Task {
   readonly helper?: {
     parent: string; parentRevision?: number; action: 'ask' | 'review' | 'delegate'; background?: boolean; batchId?: string;
-    followUp?: string; priorArtifact?: string; thread?: string;
+    followUp?: string; contextRef?: string; priorArtifact?: string; thread?: string;
     // An operator can return an interrupted assignment to its owner. The
     // original attempt stays failed, even after a new assignment delivers.
     replacement?: string;
-    coverage?: {taskId:string; artifactId:string; reason:string};
+    coverage?: {taskId:string; artifactId:string; reason:string; sourceArtifactId?:string; sourceRevision?:number};
     question?: string; consulting?:string; pausedBy?: string; itemId?: string; itemRevision?: number; read?: { attemptId:string; revision:number };
   };
   readonly projectEpoch?: number;

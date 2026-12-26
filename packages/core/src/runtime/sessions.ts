@@ -86,7 +86,7 @@ export interface ActiveCoordinationExecution {
 
 export interface ActiveTaskExecution extends ActiveCoordinationExecution {
   settling?: boolean;
-  next?: { action: 'continue' | 'blocked'; text: string; user?: boolean; resource?: import('@agora/protocol').Resource };
+  next?: { action: 'continue' | 'blocked'; text: string; afterWaveId?: string; user?: boolean; resource?: import('@agora/protocol').Resource };
   readReports?: Set<string>;
   pages?: Map<string, [number,number][]>;
   check?: Promise<import('./checks.js').CheckResult>;

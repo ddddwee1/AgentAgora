@@ -1,6 +1,7 @@
 import { confirming } from './delivery-fixture.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { remoteArgs } from '../tui/remote.js';
 import { commandReceipt, goalOverview } from '../tui/results.js';
 import { join } from 'node:path';
@@ -423,6 +424,80 @@ it('defers the write lease until self-assignment, preserves the user text and re
   expect(a.errors).toEqual([]);
   expect(seen).toEqual([0,1]);
   expect(a.org.store.listTasks().map(t=>t.assignee)).toEqual(['chief']);
+});
+
+it.each(['succeeded','failed','cancelled'])('releases the only Chief and execution slot until an older goal is %s',async status=>{
+  const a = fixture((_,call,prompt)=>{
+    if (prompt.includes('upstream job')) {
+      if (status==='failed') throw new Error('test upstream failure');
+      return;
+    }
+    if (prompt.includes('check actual version')) {
+      expect(prompt).toContain(prior.waveId);
+      expect(prompt).toContain(status);
+      return;
+    }
+    const own=a.org.getActiveExecutionContextForAgent('chief')!.waveId;
+    const later=store.createWave({goal:'later'});
+    for(const id of [own,later.waveId,'not-in-workspace'])
+      expect(()=>call('wait',{afterWaveId:id,text:'wrong'})).toThrow();
+    expect(()=>call('wait',{afterWaveId:prior.waveId,taskIds:['x'],text:'wrong'})).toThrow();
+    expect(call('wait',{afterWaveId:prior.waveId,text:'check actual version'})).toMatchObject({waiting:true});
+  });
+  const {store}=a.org;
+  const prior=store.createWave({goal:'first goal'});
+  store.createTask({waveId:prior.waveId,projectId:'main',assignee:'chief',title:'upstream job',acceptanceCriteria:'upstream job'});
+  const result = a.run('dependent job');
+  await vi.waitFor(()=>expect(store.listTasks().some(t=>store.getSetting('afterWave:'+t.taskId)===prior.waveId)).toBe(true));
+  expect(a.turns).toEqual(['chief']);
+  expect(store.listExecutionIntents().some(x=>x.status==='dispatched')).toBe(false);
+  if (status==='cancelled') await a.org.cancelWave('user:local','cancel-old',prior.waveId);
+  else await a.org.runWave(prior.waveId);
+  expect(await result).toMatchObject({status:'succeeded'});
+  expect(a.errors.length).toBe(status==='failed'?1:0);
+  expect(a.turns.length).toBe(status==='cancelled'?2:3);
+  expect(store.listTasks().some(t=>store.getSetting('afterWave:'+t.taskId))).toBe(false);
+});
+
+it('archives visible evidence and task files without echoing either or widening the write scope', async()=>{
+  const text = '## 检查结果\n' + '记录\n'.repeat(4900);
+  const a = fixture(async (id,call,prompt)=>{
+    if (id !== 'chief') {
+      expect(()=>call('write',{artifact:'bad.md',file:'report.md'})).toThrow(/只读/);
+      return;
+    }
+    if (prompt.includes('acceptedResults=')) {
+      const {results}=call('context',{view:'results'}) as {results:{evidenceRef:string}[]};
+      const evidenceRef=results[0]!.evidenceRef;
+      const args={artifact:'review.md',evidenceRef};
+      const reply=await call('write',args);
+      expect(reply).toMatchObject({path:'.agora/artifacts/review.md', bytes:Buffer.byteLength('done by main/one')});
+      expect(await call('write',args)).toEqual(reply);
+      expect(await call('read',{artifact:'review.md'})).toMatchObject({text:'done by main/one'});
+      await expect(call('write',{...args,evidenceRef:'art-invisible'})).rejects.toThrow();
+      await expect(call('write',{...args,text:'wrong'})).rejects.toThrow();
+      return;
+    }
+    const file='front/report.md', artifact='archive.md';
+    writeFileSync(join(a.root,file),text);
+    const reply=await call('write',{file,artifact});
+    expect(reply).toEqual({projectId:'main',path:'.agora/artifacts/archive.md',bytes:Buffer.byteLength(text),
+      sha256:createHash('sha256').update(text).digest('hex')});
+    expect(readFileSync(join(a.root,'.agora/artifacts/archive.md'),'utf8')).toBe(text);
+    writeFileSync(join(a.root,file),'changed');
+    await expect(call('write',{file,artifact})).rejects.toMatchObject({code:'DOCUMENT_EXISTS'});
+    symlinkSync(file,join(a.root,'sym.md'));
+    linkSync(join(a.root,file),join(a.root,'hard.md'));
+    writeFileSync(join(a.root,'bad.md'),Buffer.from([0xff,0]));
+    writeFileSync(join(a.root,'big.md'),'a'.repeat(131073));
+    for (const file of ['../report.md','sym.md','hard.md','.git/config','bad.md','big.md',join(a.root,'bad.md')])
+      await expect(call('write',{file,artifact:'rejected.md'})).rejects.toThrow();
+    expect(existsSync(join(a.root,'.agora/artifacts/rejected.md'))).toBe(false);
+    call('review',{agent:'one',text:'check',required:true});
+  },'main: {rootDir: ., workers: {one: {adapter: codex-app-server}}}');
+  await a.run('save');
+  expect(a.errors).toEqual([]);
+  expect(a.turns).toEqual(['chief','main/one','chief']);
 });
 
 it('shares a plan across discussion, independent review and summary without granting a source write lease',async()=>{

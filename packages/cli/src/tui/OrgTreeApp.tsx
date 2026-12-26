@@ -4,7 +4,7 @@ import { Box, Text, useApp, useInput, usePaste, useWindowSize } from 'ink';
 import { inProgress, type Handoff } from '../upgrade/state.js';
 import { remoteLabels, type RemoteSession } from './remote.js';
 import { approvalParts, deliveryLabel, taskLabel, goalTime } from './results.js';
-import type { OrgTreeNode, TuiStreamStore, TuiViewState } from './stream-store.js';
+import { chatProgress, type OrgTreeNode, type TuiStreamStore, type TuiViewState } from './stream-store.js';
 import { displayWidth, truncateToDisplayWidth as fit, wrapRows } from './text-width.js';
 import { draftLine, useComposer, type Intent } from './composer.js';
 import { useMouse, type BindMouse } from './mouse.js';
@@ -201,7 +201,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const panelHeight = Math.max(5, rows - 1 - (rule ? 1 : 0) - bannerHeight - dockHeight - 3 - (tall ? 1 : 0));
   const rosterWidth = small ? 0 : Math.max(22, Math.min(36, Math.floor(cols * 0.26)));
   const width = Math.max(10, cols - rosterWidth - 2);
-  const height = panelHeight - 2;
+  const live = panel==='chat' && !state.offline ? chatProgress(state,focus) : undefined;
+  const height = panelHeight - 2 - (live ? 1 : 0);
   const goal=state.goal;
   const priority=new Map(goal?.highlights.map((id,i)=>[id,i]));
   const taskList = [...tasks].reverse().sort((a,b)=>
@@ -214,9 +215,16 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     '已交付 '+goal.delivered+'/'+goal.total+' · 活跃 '+goal.active+'/'+goal.members+
       ' · 等待 '+goal.waiting+' · '+goalTime(goal,tasks,state.activity,now),
   ] : [];
-  const live = state.activity?.[focus];
-  const liveText = live && [live.phase, Math.max(0, Math.floor((now - live.since) / 1000)) + 's',
-    Math.max(0, Math.floor((now - live.at) / 1000)) + 's 前有进展'].join(' · ');
+  const age = (at:number) => {
+    const s=Math.max(0,Math.floor((now-at)/1000));
+    return s<60 ? s+'s' : Math.floor(s/60)+'min';
+  };
+  const liveText = live && [live.agentId!==focus && live.agentId, live.phase,
+    !('waiting' in live) && age(live.at)+' 前有活动',
+    live.completedTools && (live.lastMessageAt!=null?'发言后':'本轮')+'已返回 '+live.completedTools+' 次工具调用',
+    live.lastMessageAt!=null && '上次发言 '+age(live.lastMessageAt)+' 前', '用时 '+age(live.since),
+    goal && goal.waveId===live.waveId && '已交付 '+goal.delivered+'/'+goal.total+'  执行中 '+goal.active+'  等待 '+goal.waiting,
+  ].filter(Boolean).join(' · ');
   const presets = panel === 'profiles' ? Object.entries(state.profiles ?? {}) : [];
   const pickMember = () => {
     if (member && member.engineKind !== 'scripted-mock') setPicker({ id: focus, profile: false,
@@ -255,7 +263,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ...(task.startupError ? [task.startupError] : []),
     ...(task.turnError ? [task.turnError] : []),
     ...(task.replacedBy ? ['关联后续任务  '+task.replacedBy] : []),
-    ...(task.coverageReason ? ['补交依据  '+task.coverageReason] : []),
+    ...(task.coverageReason ? [(task.interrupted?'补交依据  ':'复审依据  ')+task.coverageReason] : []),
     ...(task.resumeOwner ? ['接续时只唤醒负责人，保留已交付结果。'] : []),
     ...(task.readOnly ? ['只读任务'] : []),
     ...(task.worktree ? ['工作副本  ' + task.worktree.id + ' · ' + {
@@ -681,11 +689,11 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
               <Text bold>{focus === chief ? 'Chief' : focus}</Text>
               <Text dimColor>{[engineName(member?.engineKind), member && (member.model ?? '未载入'), member?.effort, member?.pending && '下轮切换']
                 .filter(Boolean).map(part => ' · ' + part).join('')}</Text>
-              {liveText && <Text color="green">{'  ● ' + liveText}</Text>}
               {activeTask && <Text dimColor>{'  ' + activeTask.title}</Text>}
             </Text>}
           </Box>
           <Box flexDirection="column" height={height} overflow="hidden">{content()}</Box>
+          {liveText && <Text wrap="truncate-end" color={live && now-live.at>=120000?'yellow':'green'}>{'● '+oneLine(liveText)}</Text>}
         </Box>
       </Box>
       {alert && (

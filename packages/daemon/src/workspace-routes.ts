@@ -214,7 +214,10 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       if (!actorKey.startsWith('user:')) throw new Error('请使用委派人的协作入口关联交付');
       const {result}=store.executeIdempotentCommand({actorKey,commandId,commandType:method,payload:p,
         handler:()=>{
-          const link=ws.waveTracker.linkEvidence(actorKey,String(p.taskId),String(p.proofId),typeof p.reason==='string'?p.reason:'');
+          const ids=p.taskIds??[p.taskId];
+          if (!Array.isArray(ids) || ids.some(id=>typeof id!=='string' || !id)) throw new Error('请指定原任务');
+          const proof=typeof p.evidenceRef==='string' ? {evidenceRef:p.evidenceRef} : String(p.proofId);
+          const link=ws.waveTracker.linkEvidence(actorKey,ids,proof,typeof p.reason==='string'?p.reason:'');
           const summary=ws.waveTracker.evaluateWaveSummary(link.waveId);
           if (!['failed','succeeded','partial_success'].includes(summary.status)) throw new Error('请等待目标结束后再关联交付');
           return {...link,summary};
@@ -230,7 +233,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       if (!latest && facts.interrupted) return {report:{taskId:id,assignee:task.assignee,status:task.status,
         turnError:store.getSetting('turnError:'+id),...facts}};
       if (!latest) throw new Error('此任务尚无交付');
-      return {report: {taskId: id, assignee: task.assignee, version: latest.versionRef, verdict, ...facts,
+      return {report: {taskId: id, assignee: task.assignee, evidenceRef:artifactId, version: latest.versionRef, verdict, ...facts,
         evidence: store.readEvidence(latest), review: latest.verdictNote}};
     }
     case 'task.retry': {

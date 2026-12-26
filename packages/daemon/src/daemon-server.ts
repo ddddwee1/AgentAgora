@@ -180,6 +180,10 @@ export class AgoraDaemonServer {
         resolve();
       });
     });
+    // Only explicit cross-goal continuations opt in to recovery. A staged
+    // upgrade has its own activation transaction and must stay idle here.
+    if (!this.staged) for (const ws of this.workspaces.values())
+      this.resume(ws, ws.store.waitingWaves(), 'wait');
   }
 
   async stop(): Promise<void> {
@@ -304,14 +308,14 @@ export class AgoraDaemonServer {
     return this.requests > 0 || [...this.workspaces.values()].some(ws => ws.upgradeBusy);
   }
 
-  private resume(ws: AgoraOrchestrator, waves: string[]) {
+  private resume(ws: AgoraOrchestrator, waves: string[], source='upgrade') {
     for (const waveId of waves) {
       if (!ws.canResumeAfterUpgrade(waveId)) continue;
-      ws.store.appendEvent('upgrade.resuming', { waveId });
+      ws.store.appendEvent(source+'.resuming', { waveId });
       void this.users.get(ws.workspaceId)!.run(waveId).then(() => {
-        ws.store.appendEvent('upgrade.settled', { waveId, status: ws.store.getWave(waveId)?.status });
+        ws.store.appendEvent(source+'.settled', { waveId, status: ws.store.getWave(waveId)?.status });
       }, error => {
-        ws.store.appendEvent('upgrade.resume_failed', { waveId, message: String(error) });
+        ws.store.appendEvent(source+'.resume_failed', { waveId, message: String(error) });
       }).catch(() => {}); // A stop can close the store before the goal returns.
     }
   }

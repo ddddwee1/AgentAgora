@@ -1,5 +1,5 @@
 import type { Task } from '@agora/protocol';
-import { reviewMaterial } from '../runtime/review-material.js';
+import { reviewMaterial, sharedBoard } from '../runtime/review-material.js';
 import { findTargetTaskInvalidation } from '../waitgroup/waitgroup-engine.js';
 import type { StoredTask, WorkspaceStateStore } from './state-store.js';
 
@@ -18,7 +18,13 @@ export function resolveDeliveries(store:WorkspaceStateStore, tasks:Map<string,St
       const id=h.coverage?.taskId ?? h.replacement;
       if (id!=='pending') next.set(t.taskId,id);
     }
-    if (!h.followUp || !h.priorArtifact || facts.get(h.followUp)?.artifactId!==h.priorArtifact) continue;
+    if (h.coverage?.sourceArtifactId && t.status==='succeeded' && t.readOnly && h.action==='review' &&
+        h.coverage.sourceArtifactId===facts.get(t.taskId)?.artifactId &&
+        ['accepted','delivered'].includes(facts.get(t.taskId)?.deliveryState??'')) next.set(t.taskId,h.coverage.taskId);
+    // Only previously recorded delivery edges carry priorArtifact. New follow-ups
+    // store a contextRef and never establish or extend an acceptance chain.
+    if (!h.followUp || !h.priorArtifact || facts.get(h.followUp)?.artifactId!==h.priorArtifact ||
+        tasks.get(h.followUp)?.helper?.coverage) continue;
     // Parallel follow-ups are independent. Never choose a winner by iteration order.
     next.set(h.followUp,next.has(h.followUp) ? null : t.taskId);
   }
@@ -34,15 +40,16 @@ export function resolveDeliveries(store:WorkspaceStateStore, tasks:Map<string,St
     const h=t.helper;
     const other=to && tasks.get(to);
     if (!h || !other || !other.helper || t.waveId!==other.waveId || t.projectId!==other.projectId ||
-        t.projectEpoch!==other.projectEpoch || h.action!==other.helper.action || h.itemId!==other.helper.itemId ||
+        t.projectEpoch!==other.projectEpoch || h.action!==other.helper.action ||
+        (!h.coverage?.sourceArtifactId && h.itemId!==other.helper.itemId) ||
         (t.required && !other.required) || !!t.readOnly!==!!other.readOnly ||
         (!h.coverage && t.assignee!==other.assignee) || (h.parentRevision??1)!==tasks.get(h.parent)?.revision ||
         (other.helper.parentRevision??1)!==tasks.get(other.helper.parent)?.revision) return;
     if (h.parent!==other.helper.parent) {
       const owner=tasks.get(other.helper.parent);
-      if (entry.interrupted || owner?.helper?.followUp!==h.parent || owner.assignee!==tasks.get(h.parent)?.assignee) return;
+      if (entry.interrupted || h.coverage || owner?.helper?.followUp!==h.parent || owner.assignee!==tasks.get(h.parent)?.assignee) return;
     }
-    const finalId=next.has(other.taskId) ? resolve(other.taskId) : other.taskId;
+    const finalId=!h.coverage && next.has(other.taskId) ? resolve(other.taskId) : other.taskId;
     if (!finalId) return;
     const final=tasks.get(finalId)!;
     const report=facts.get(finalId)!;
@@ -61,10 +68,13 @@ export function resolveDeliveries(store:WorkspaceStateStore, tasks:Map<string,St
           (h.action==='review' && !final.readOnly) ||
           !store.listDependencies({targetTaskId:finalId}).some(d=>d.stage==='adopted' && d.requesterTaskId===h.parent) ||
           findTargetTaskInvalidation(store,finalId)) return;
-      if (h.coverage) {
-        if (verifiedAt.get(finalId)!<t.updatedAt || h.coverage.artifactId!==report.artifactId || h.coverage.taskId!==finalId) return;
-        entry.coverageReason=h.coverage.reason;
-      }
+    }
+    if (h.coverage) {
+      if (verifiedAt.get(finalId)!<t.updatedAt || h.coverage.artifactId!==report.artifactId || h.coverage.taskId!==finalId ||
+          final.assignee===tasks.get(h.parent)?.assignee || findTargetTaskInvalidation(store,finalId)) return;
+      if (h.coverage.sourceArtifactId && h.itemId &&
+          h.coverage.sourceRevision!==store.getBoardItem(sharedBoard(store,t),h.itemId)?.revision) return;
+      entry.coverageReason=h.coverage.reason;
     }
     return entry.replacedBy=finalId;
   }

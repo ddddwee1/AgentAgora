@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AgoraDaemonClient } from '@agora/daemon';
 import { agoraHome } from '../startup.js';
-import type { TuiStreamStore } from './stream-store.js';
+import { chatProgress, type TuiStreamStore } from './stream-store.js';
 
 export type RemoteStatus = 'off' | 'connecting' | 'online' | 'retrying' | 'unpaired' | 'refused';
 export const remoteLabels = {
@@ -422,7 +422,7 @@ export class RemoteSession {
         orgNodes, activeReorg, retired,
         pendingApprovals,
         pendingUserInputs,
-        agent: view.agent,
+        agent: view.agent, chatProgress:chatProgress(current,view.agent) ?? null,
         ...transcript,
       };
       if (socket.bufferedAmount > 512000) { this.lastPublished = undefined; break; }

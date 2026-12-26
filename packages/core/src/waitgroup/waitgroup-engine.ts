@@ -66,7 +66,7 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
       results.push({ ...entry, evidenceRef: art.artifactId, ...(preview ? { preview } : {}) });
     } else {
       remaining -= size;
-      results.push({ ...entry, evidence: art.evidence });
+      results.push({ ...entry, ...(child.helper?.action==='review' && {evidenceRef:art.artifactId}), evidence: art.evidence });
     }
   }
   return results;

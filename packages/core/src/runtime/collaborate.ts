@@ -53,6 +53,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   const parent = active && store.getTask(active.taskId);
   if (args.review !== undefined || args.reviewerWorkerId !== undefined)
     invalid('INVALID_ACTION','需要同伴评审时直接用 review 发出请求');
+  if (args.evidenceRef!==undefined && (!active || args.action!=='link'))
+    invalid('INVALID_ARGUMENT','请用 link 关联明确通过的交付');
+  if (args.afterWaveId!==undefined && (!active || args.action!=='wait'))
+    invalid('INVALID_ARGUMENT','afterWaveId 只能用于执行中的 wait');
   if (!active) return startAssignment(org,actor,commandId,args);
   if (!parent || parent.status !== 'running' || parent.assignee !== actor.agentId ||
       store.getSetting('consult:' + parent.taskId))
@@ -84,8 +88,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       if (action === 'link') {
         if (actor.role!=='chief') deny('仅 Chief 可关联本目标已有交付');
         const ids=names(args.taskIds);
-        if (ids.length!==2) invalid('INVALID_EVIDENCE','taskIds 依次填写中止任务和后续交付编号');
-        return org.waveTracker.linkEvidence(actorKey,ids[0]!,ids[1]!,messageText(args),taskId);
+        if (typeof args.evidenceRef==='string' && args.evidenceRef)
+          return org.waveTracker.linkEvidence(actorKey,ids,{evidenceRef:args.evidenceRef},messageText(args),taskId);
+        if (args.evidenceRef!==undefined || ids.length!==2) invalid('INVALID_EVIDENCE','请提供 taskIds、evidenceRef 和覆盖依据');
+        return org.waveTracker.linkEvidence(actorKey,[ids[0]!],ids[1]!,messageText(args),taskId);
       }
       if (action === 'adjust') {
         const ids=names(args.taskIds);
@@ -150,6 +156,22 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         if (note.length > 2000) invalid('INVALID_ARGUMENT','请简述下一步或需要回答的问题');
         org.setNextTaskStep(active.attemptId, action, note, args.user === true, request);
         return {next:action === 'continue' ? '本轮结束后自动继续。' : parent.helper && args.user !== true ? '本轮结束后先请委派人解答，必要时再询问用户。' : '本轮结束后等待用户回答。'};
+      }
+      if (action === 'wait' && args.afterWaveId !== undefined) {
+        const id = args.afterWaveId;
+        const waves = store.listWaves().map(w=>w.waveId);
+        if (typeof id !== 'string' || !waves.includes(id) || waves.indexOf(id)>=waves.indexOf(waveId) ||
+            (actor.role!=='chief' && !store.listTasks({waveId:id,projectId}).some(t=>t.projectEpoch===project.epoch)))
+          deny('只能等待本工作区内可见的更早目标');
+        if (Object.keys(args).some(k=>!['action','afterWaveId','text','commandId'].includes(k)))
+          invalid('INVALID_ARGUMENT','跨目标等待只传 afterWaveId 和下一步 text');
+        const note=messageText(args);
+        if (note.length>2000) invalid('INVALID_ARGUMENT','下一步最多 2000 字');
+        const status=store.getWave(id)!.status;
+        if (['succeeded','partial_success','failed','cancelled'].includes(status))
+          return {waiting:false, waveId:id,status,next:'前置目标已结束，请核对实际交付。'};
+        org.setNextTaskStep(active.attemptId,'continue',note,false,undefined,id);
+        return {...pending,afterWaveId:id};
       }
       if (action === 'wait') {
         const group = store.listWaitGroups({taskId,originTurnId:active.turnId,status:'collecting'})[0];
@@ -293,7 +315,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
             prior.repoWrite!==false && repoWrite && !targetDir && !prior.targetDir && !args.worktree &&
             !store.getSetting('autoTree:'+prior.taskId) &&
             !store.listTasks({waveId}).some(t=>t.helper?.followUp===prior.taskId && t.helper.thread===thread);
-          follow={followUp:prior.taskId,priorArtifact:report.artifactId,...(reusable && {thread})};
+          follow={followUp:prior.taskId,contextRef:report.artifactId,...(reusable && {thread})};
         }
         const task = store.createTask({ waveId, projectId, title: goal, acceptanceCriteria: goal, targetDir,
           required: mandatory,

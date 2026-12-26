@@ -243,6 +243,8 @@ describe('a terminal whose background service ends', () => {
   async function open(startDaemon?: (start: () => Promise<void>) => Promise<void>, earlier?: (org: AgoraOrchestrator) => void) {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-back-')));
     vi.stubEnv('AGORA_HOME', dir);
+    // screen() models an interactive terminal even when the test runner has TERM=dumb.
+    vi.stubEnv('TERM', 'xterm-256color');
     const socketPath = join(dir, 'daemon.sock');
     let org!: AgoraOrchestrator, server: AgoraDaemonServer | undefined;
     const start = async () => {

@@ -46,9 +46,9 @@ export function sharedBuilds(store:WorkspaceStateStore,t:StoredTask) {
   });
 }
 
-export async function shareBuild(store:WorkspaceStateStore,t:StoredTask,file:string,versionRef:string,signal?:AbortSignal) {
-  if (!versionRef.trim() || versionRef.length>160 || !file || isAbsolute(file) ||
-      file.split(sep).some((p,i)=>!p||(p.startsWith('.') && !(i===0 && p==='.local')))) deny('请给出当前工作目录下的构建文件和源码版本 versionRef');
+export function taskFile(store:WorkspaceStateStore,t:StoredTask,file:string) {
+  if (!file || isAbsolute(file) || file.includes('\\') ||
+      file.split(sep).some((p,i)=>!p||(p.startsWith('.') && !(i===0 && p==='.local')))) deny('请给出当前工作目录内的文件相对路径');
   const project=store.getProject(t.projectId)!;
   const base=t.repoWrite===false ? openScratch(store,t.taskId,project.rootDir) :
     writeRoot(store,store.getPrincipal(t.assignee)!,t);
@@ -57,6 +57,12 @@ export async function shareBuild(store:WorkspaceStateStore,t:StoredTask,file:str
   const input=join(realpathSync(base),file);
   const stat=lstatSync(input);
   if (!stat.isFile() || stat.nlink!==1 || realpathSync(input)!==input) deny('请提供普通文件，不支持链接');
+  return {input,stat};
+}
+
+export async function shareBuild(store:WorkspaceStateStore,t:StoredTask,file:string,versionRef:string,signal?:AbortSignal) {
+  if (!versionRef.trim() || versionRef.length>160) deny('请给出源码版本 versionRef');
+  const {input,stat}=taskFile(store,t,file);
   const folder=buildDirectory(store,t);
   const tmp=join(folder,'.'+randomUUID());
   const sha=createHash('sha256');

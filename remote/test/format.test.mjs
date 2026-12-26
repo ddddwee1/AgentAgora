@@ -1,8 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ago, compact, span } from '../public/format.js';
+import { activityInfo, ago, compact, span } from '../public/format.js';
 
 const SEC = 1000, MIN = 60 * SEC, HOUR = 60 * MIN, DAY = 24 * HOUR;
+
+test('activity stays scoped to the current goal and counts returns, never estimated completion', () => {
+  const live = {waveId:'b',lastMessageAt:0,at:44*MIN,completedTools:135};
+  const goal = {waveId:'b',delivered:12,total:17,active:2,waiting:3};
+  assert.deepEqual(activityInfo(live,goal,live.at+8000),
+    ['最近活动 8 秒前','上次发言 44 分钟前','发言后已返回 135 次工具调用','已交付 12/17','执行中 2','等待 3']);
+  assert.deepEqual(activityInfo({...live,waiting:true},{...goal,waveId:'a'}),[]);
+  assert.deepEqual(activityInfo({at:10,completedTools:1},null,11),['最近活动 刚刚','本轮已返回 1 次工具调用']);
+});
 
 test('lengths of time name at most two units', () => {
   assert.deepEqual([0, 900, 42 * SEC, MIN, 8 * MIN + 50 * SEC, HOUR, 3 * HOUR + 12 * MIN, DAY, 2 * DAY + 4 * HOUR + 59 * MIN].map(span),

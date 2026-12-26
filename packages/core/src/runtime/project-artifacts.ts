@@ -1,11 +1,14 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { AgentPrincipal } from '@agora/protocol';
 import { RevisionConflictError } from '../errors.js';
 import { fileLimit, localBytes } from '../library-files.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { conflict, deny, invalid, required } from '../support.js';
+import { clippedReply } from '../store/records.js';
+import { visibleResults } from '../waitgroup/waitgroup-engine.js';
+import { taskFile } from './scratch.js';
 import { sharedBoard } from './review-material.js';
 
 const documentName = /^[\p{L}\p{N}_-][\p{L}\p{N}._-]*\.md$/u;
@@ -31,9 +34,9 @@ function createFile(path: string, text: string) {
 export async function projectDocument(store: WorkspaceStateStore, actor: AgentPrincipal, task: StoredTask | null,
   args: Record<string, unknown>, signal?: AbortSignal) {
   const write = args.action === 'write';
-  const fields = ['action', 'artifact', 'projectId', 'commandId', ...(write ? ['text', 'itemId', 'revision'] : ['offset','limit'])];
+  const fields = ['action', 'artifact', 'projectId', 'commandId', ...(write ? ['text', 'itemId', 'revision', 'evidenceRef', 'file'] : ['offset','limit'])];
   if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.artifact !== 'string')
-    invalid('INVALID_DOCUMENT', '请单独指定共享文档，保存时传 text 或 itemId 和 revision');
+    invalid('INVALID_DOCUMENT', '请单独指定共享文档和一种正文来源');
   const name = args.artifact.replace(/^\.agora\/artifacts\//, '');
   const list = !write && name === '*';
   if (!list && (!documentName.test(name) || Buffer.byteLength(name) > 255))
@@ -49,12 +52,37 @@ export async function projectDocument(store: WorkspaceStateStore, actor: AgentPr
   if (write && store.getSetting<string[]>('org.frozen')?.includes(project.projectId)) deny('项目正在重组');
 
   let text = args.text;
-  if (write && (args.itemId !== undefined || args.revision !== undefined)) {
-    if (text !== undefined || typeof args.itemId !== 'string' || !Number.isSafeInteger(args.revision))
+  const board = args.itemId !== undefined || args.revision !== undefined;
+  if (write && [board, text !== undefined, args.file !== undefined, args.evidenceRef !== undefined].filter(Boolean).length !== 1)
+    invalid('INVALID_DOCUMENT', '正文来源只选一种：text、itemId 与 revision、evidenceRef 或 file');
+  if (write && board) {
+    if (typeof args.itemId !== 'string' || !Number.isSafeInteger(args.revision))
       invalid('INVALID_DOCUMENT', '导出当前看板正文时只传 itemId 和 revision');
     const item = required(store.getBoardItem(task ? sharedBoard(store, task) : 'council', args.itemId), 'Board item', args.itemId);
     if (args.revision !== item.revision) throw new RevisionConflictError('board:' + args.itemId, Number(args.revision), item.revision);
     text = item.content.text;
+  } else if (write && args.evidenceRef !== undefined) {
+    if (!task || typeof args.evidenceRef !== 'string' || !args.evidenceRef) deny('需要当前任务可读的交付引用');
+    const report = visibleResults(store,task,args.evidenceRef)[0];
+    if (!report?.evidence || report.material?.needsReview || report.evidence.includes(clippedReply))
+      deny('报告不可读、已失效或缺少原文，请先核实交付');
+    // Archiving is not a read receipt and never adopts the delivery.
+    text = report.evidence;
+  } else if (write && args.file !== undefined) {
+    if (!task || typeof args.file !== 'string') deny('请在执行任务中指定文件');
+    const {input,stat} = taskFile(store,task,args.file);
+    const bytes = await localBytes(dirname(input),basename(input),signal ?? new AbortController().signal);
+    const now = store.getTask(task.taskId);
+    if (!now || now.assignee!==actor.agentId || now.revision!==task.revision ||
+        store.getSetting<string[]>('org.frozen')?.includes(project.projectId) ||
+        store.getWave(task.waveId)?.cancelledByUser || store.getProject(project.projectId)?.rootDir!==project.rootDir)
+      deny('任务已改变，请重新确认');
+    const current = taskFile(store,now,args.file);
+    if (current.input!==input || current.stat.ino!==stat.ino || current.stat.dev!==stat.dev ||
+        current.stat.ctimeMs!==stat.ctimeMs || bytes.length!==stat.size) deny('文件已变化，请重新确认');
+    if (bytes.includes(0) || !Buffer.from(bytes.toString('utf8')).equals(bytes))
+      invalid('INVALID_DOCUMENT','只支持 UTF-8 文本文件');
+    text = bytes.toString('utf8');
   }
   if (write && (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > fileLimit))
     invalid('INVALID_DOCUMENT', '需要非空的 Markdown 正文，最多 128 KiB');
@@ -74,7 +102,8 @@ export async function projectDocument(store: WorkspaceStateStore, actor: AgentPr
   }
   if (list) return { files: readdirSync(dir, { withFileTypes: true })
     .filter(f => f.isFile() && documentName.test(f.name)).map(f => f.name).sort() };
-  const receipt = { projectId: project.projectId, path: '.agora/artifacts/' + name };
+  const receipt = { projectId: project.projectId, path: '.agora/artifacts/' + name,
+    ...(write && typeof text==='string' && {bytes:Buffer.byteLength(text),sha256:createHash('sha256').update(text).digest('hex')}) };
   const path = join(dir, name);
   if (write && typeof text === 'string' && createFile(path, text)) return receipt;
   const file = required(lstatSync(path, { throwIfNoEntry: false }), 'Document', name);
