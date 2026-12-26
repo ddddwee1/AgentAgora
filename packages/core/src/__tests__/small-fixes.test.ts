@@ -10,6 +10,7 @@ import { UserWorkspace } from '../workspace.js';
 import { gitAsync, gitLimits, readGitLimited, runGit } from '../worktree/git.js';
 import { refuseDiscardedCopy } from '../worktree/worktree-manager.js';
 import { git, makeGitWorkspace } from './reliability-fixtures.js';
+import { slowGit } from './slow-git.js';
 
 type Env = ReturnType<typeof makeGitWorkspace>;
 type Turn = Parameters<ScriptedTurnHandler>[0];
@@ -24,78 +25,72 @@ const failing = async (work: Promise<unknown>) => {
   try { await work; } catch (err) { return err as Error & { code?: string }; }
   throw new Error('expected a failure');
 };
-/** A hook that the first run of a new executable, which macOS checks, does not slow down. */
-const hook = (root: string, name: string, ...lines: string[]) => {
-  const file = join(root, '.git/hooks', name);
-  writeFileSync(file, ['#!/bin/sh', '[ -n "$WARM" ] && exit 0', ...lines, ''].join('\n'), { mode: 0o755 });
-  execFileSync(file, { env: { ...process.env, WARM: '1' } });
-};
 
 describe('committing and reading changes', () => {
-  it('leaves new files untracked when a hook refuses the commit, and says what the hook said', async () => {
+  it('leaves new files untracked when Git refuses the commit, and says what Git said', async () => {
     const env = makeGitWorkspace();
-    const hook = join(env.root, '.git/hooks/pre-commit');
-    writeFileSync(hook, '#!/bin/sh\necho "lint failed: brand-new.ts" >&2\nexit 1\n');
-    chmodSync(hook, 0o755);
+    // Git refuses the commit, as a signing key that cannot sign makes it, until the user allows it.
+    const allowed = join(env.dir, 'allowed');
+    slowGit(env.root, { commit: { before: ['[ -e ' + JSON.stringify(allowed) + ' ] && exit 0', 'echo "error: gpg failed to sign the data" >&2', 'exit 1'] } });
     writeFileSync(join(env.root, 'brand-new.ts'), 'export const x = 1;\n');
     writeFileSync(join(env.root, 'README.md'), 'changed by the user\n');
     const error = await failing(env.org.worktreeManager.commit('core', ['brand-new.ts'], 'feat: new', 'user:cli'));
     expect(error.code).toBe('COMMIT_REJECTED');
-    expect(error.message).toContain('lint failed: brand-new.ts');
+    expect(error.message).toContain('gpg failed to sign the data');
     // Left as an intended addition, the new file made the user's own `git stash` fail.
     expect(git(env.root, 'status', '--porcelain')).toBe('M README.md\n?? brand-new.ts');
     git(env.root, 'stash');
     expect(readFileSync(join(env.root, 'README.md'), 'utf8')).toBe('init\n');
     git(env.root, 'stash', 'pop');
-    // The directory is free again, and the same commit goes through once the hook allows it.
+    // The directory is free again, and the same commit goes through once Git allows it.
     expect(env.org.lockManager.inspect(env.root)).toBeNull();
-    rmSync(hook);
+    writeFileSync(allowed, '');
     expect((await env.org.worktreeManager.commit('core', ['brand-new.ts'], 'feat: new', 'user:cli')).files).toEqual(['brand-new.ts']);
     expect(git(env.root, 'status', '--porcelain')).toBe('M README.md');
   });
 
-  describe('a hook past the time limit', () => {
-    const limit = gitLimits.hooks;
-    beforeEach(() => { gitLimits.hooks = 1500; });
-    afterEach(() => { gitLimits.hooks = limit; });
+  describe('a commit past the time limit', () => {
+    const limit = gitLimits.long;
+    beforeEach(() => { gitLimits.long = 1500; });
+    afterEach(() => { gitLimits.long = limit; });
 
-    it('stops the hook with Git, commits nothing and leaves new files untracked', async () => {
+    it('stops Git with what it started, commits nothing and leaves new files untracked', async () => {
       const env = makeGitWorkspace();
-      const late = join(env.root, '.git/hook-finished');
-      hook(env.root, 'pre-commit', 'sleep 4', 'touch "$(git rev-parse --git-dir)/hook-finished"');
+      const late = join(env.dir, 'finished');
+      slowGit(env.root, { commit: { before: ['sleep 4', 'touch ' + JSON.stringify(late)] } });
       writeFileSync(join(env.root, 'new.txt'), 'agent work\n');
       const before = git(env.root, 'rev-parse', 'HEAD');
       const error = await failing(env.org.worktreeManager.commit('core', ['new.txt'], 'add new file', 'user:cli'));
       expect(error).toMatchObject({ code: 'COMMIT_REJECTED' });
-      expect(error.message).toContain('提交 2 秒内没有完成，没有提交任何内容。Git 和它启动的钩子已停止');
+      expect(error.message).toContain('提交 2 秒内没有完成，没有提交任何内容，Git 和它启动的程序已停止');
       expect(git(env.root, 'rev-parse', 'HEAD')).toBe(before);
       expect(git(env.root, 'status', '--porcelain')).toBe('?? new.txt');
       expect(env.org.lockManager.inspect(env.root)).toBeNull();
-      // The hook went with Git. Running on, it would have finished by now.
+      // What Git started went with it. Running on, it would have finished by now.
       await sleep(4500);
       expect(existsSync(late)).toBe(false);
     }, 20_000);
 
-    it('does not take a commit that the hook made for its own', async () => {
+    it('does not take a commit that someone else made meanwhile', async () => {
       const env = makeGitWorkspace();
-      hook(env.root, 'pre-commit', 'git -c core.hooksPath=/dev/null commit -q --allow-empty -m "hook: bump build number"', 'sleep 4');
+      // The user commits in a terminal of their own while Agora's commit waits.
+      slowGit(env.root, { commit: { before: ['git commit -q --allow-empty -m "user: bump build number"', 'sleep 4'] } });
       writeFileSync(join(env.root, 'new.txt'), 'agent work\n');
       const error = await failing(env.org.worktreeManager.commit('core', ['new.txt'], 'add new file', 'user:cli'));
       expect(error).toMatchObject({ code: 'COMMIT_REJECTED' });
-      expect(error.message).toContain('其间 Git 钩子改动了 HEAD');
-      expect(git(env.root, 'log', '-1', '--format=%s')).toBe('hook: bump build number');
-      // Git gave the hook its index for the commit, so the hook's commit took the file. The index follows that commit.
-      expect(git(env.root, 'show', 'HEAD:new.txt')).toBe('agent work');
-      expect(git(env.root, 'status', '--porcelain')).toBe('');
+      expect(error.message).toContain('其间 HEAD 被别的提交改动了');
+      expect(git(env.root, 'log', '-1', '--format=%s')).toBe('user: bump build number');
+      // The other commit did not take the new file: it stays as it was before, untracked, and nothing is left staged.
+      expect(git(env.root, 'status', '--porcelain')).toBe('?? new.txt');
     }, 20_000);
 
-    it('keeps the commit when only a hook after it runs too long', async () => {
+    it('keeps the commit when only Git runs too long after it', async () => {
       const env = makeGitWorkspace();
-      hook(env.root, 'post-commit', 'sleep 4');
+      slowGit(env.root, { commit: { after: ['sleep 4'] } });
       writeFileSync(join(env.root, 'new.txt'), 'agent work\n');
       const result = await env.org.worktreeManager.commit('core', ['new.txt'], 'add new file', 'user:cli');
       expect(result).toMatchObject({ files: ['new.txt'], commit: git(env.root, 'rev-parse', 'HEAD'),
-        note: '提交已完成。提交之后运行的 Git 钩子超过 2 秒，已和 Git 一起停止' });
+        note: '提交已完成。Git 在提交之后超过 2 秒仍未结束，已停止' });
       expect(git(env.root, 'log', '-1', '--format=%s')).toBe('add new file');
       expect(git(env.root, 'status', '--porcelain')).toBe('');
     }, 20_000);

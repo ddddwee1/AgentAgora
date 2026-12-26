@@ -6,6 +6,7 @@ import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { git, makeGitWorkspace } from './reliability-fixtures.js';
+import { slowGit } from './slow-git.js';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const yaml = [
@@ -23,14 +24,12 @@ it('keeps the store open until the save that ends a turn has committed, also pas
   const gb = store.createWave({ goal: 'change in a copy' });
   const b = store.createTask({ waveId: gb.waveId, projectId: 'cli', assignee: 'cli/a', title: 'change', acceptanceCriteria: 'ok' });
   org.parallel.isolate(b);
-  // A pre-commit hook that runs the project's tests, and takes 4 seconds.
-  const done = join(env.dir, 'hook-done');
-  const hook = join(env.root, '.git/hooks/pre-commit');
-  writeFileSync(hook, ['#!/bin/sh', '[ -n "$WARM" ] && exit 0', 'sleep 4', 'touch ' + JSON.stringify(done), ''].join('\n'), { mode: 0o755 });
-  execFileSync(hook, { env: { ...process.env, WARM: '1' } });
+  // A commit that takes 4 seconds, as a large checkout or a signing key can make it.
+  const done = join(env.dir, 'commit-done');
+  slowGit(env.root, { commit: { before: ['sleep 4', 'touch ' + JSON.stringify(done)] } });
   const close = org.store.close.bind(org.store);
-  let closedWhileHookRan: boolean | undefined;
-  org.store.close = () => { if (closedWhileHookRan === undefined) { closedWhileHookRan = !existsSync(done); close(); } };
+  let closedWhileCommitRan: boolean | undefined;
+  org.store.close = () => { if (closedWhileCommitRan === undefined) { closedWhileCommitRan = !existsSync(done); close(); } };
   let stopping: Promise<void> | undefined;
   env.setTurnHandler(async (turn) => {
     const cwd = store.listWorktreeRecords({ taskId: b.taskId })[0]!.worktreePath;
@@ -47,7 +46,7 @@ it('keeps the store open until the save that ends a turn has committed, also pas
   await stopping;
   await sleep(500);
   process.off('unhandledRejection', onRejection);
-  expect(closedWhileHookRan).toBe(false);
+  expect(closedWhileCommitRan).toBe(false);
   expect(errors).toEqual([]);
   const again = await env.restart();
   const copy = again.store.listWorktreeRecords({ taskId: b.taskId })[0]!.worktreePath;
@@ -65,13 +64,11 @@ it('waits for a settling turn that no goal run waits for, until it has saved and
   org.parallel.isolate(b);
   await org.parallel.advance(store.getWave(gb.waveId)!);
   expect(org.parallel.state(b.taskId)?.prepared).toBeTruthy();
-  const done = join(env.dir, 'hook-done');
-  const hook = join(env.root, '.git/hooks/pre-commit');
-  writeFileSync(hook, ['#!/bin/sh', '[ -n "$WARM" ] && exit 0', 'sleep 3', 'touch ' + JSON.stringify(done), ''].join('\n'), { mode: 0o755 });
-  execFileSync(hook, { env: { ...process.env, WARM: '1' } });
+  const done = join(env.dir, 'commit-done');
+  slowGit(env.root, { commit: { before: ['sleep 3', 'touch ' + JSON.stringify(done)] } });
   const close = org.store.close.bind(org.store);
-  let closedWhileHookRan: boolean | undefined;
-  org.store.close = () => { if (closedWhileHookRan === undefined) { closedWhileHookRan = !existsSync(done); close(); } };
+  let closedWhileCommitRan: boolean | undefined;
+  org.store.close = () => { if (closedWhileCommitRan === undefined) { closedWhileCommitRan = !existsSync(done); close(); } };
   let stopping: Promise<void> | undefined;
   env.setTurnHandler(async (turn) => {
     const cwd = store.listWorktreeRecords({ taskId: b.taskId })[0]!.worktreePath;
@@ -84,7 +81,7 @@ it('waits for a settling turn that no goal run waits for, until it has saved and
   const turn = org.dispatchTaskAttempt(b.taskId, { prompt: 'make the change' }).then(() => null, (e) => e);
   await vi.waitFor(() => expect(stopping).toBeDefined(), { timeout: 10_000 });
   await stopping;
-  expect(closedWhileHookRan).toBe(false);
+  expect(closedWhileCommitRan).toBe(false);
   expect(await turn).toBeNull();
   const again = await env.restart();
   const copy = again.store.listWorktreeRecords({ taskId: b.taskId })[0]!.worktreePath;

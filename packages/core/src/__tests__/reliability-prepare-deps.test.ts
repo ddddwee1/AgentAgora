@@ -383,7 +383,8 @@ describe('prepare deps', () => {
             "const { execFileSync } = require('node:child_process');",
             "const fs = require('node:fs');",
             'const args = process.argv.slice(2);',
-            `const isLsFiles = args[0] === 'ls-files' && process.cwd() === ${JSON.stringify(targetDir)};`,
+            // The listing of submodules that Agora reads before a merge (`ls-files -s -z`) is not the one under test.
+            `const isLsFiles = args[0] === 'ls-files' && !(args[1] === '-s' && args[2] === '-z') && process.cwd() === ${JSON.stringify(targetDir)};`,
             ...(failCountRef
               ? [
                   `if (isLsFiles) {`,

@@ -1,5 +1,4 @@
-// The index after a hook commit, in a project that is a directory of a larger repository (a monorepo package).
-import { execFileSync } from 'node:child_process';
+// The index after another commit, in a project that is a directory of a larger repository (a monorepo package).
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,13 +7,14 @@ import { ScriptedMockAdapter } from '@agora/adapters/testing';
 import { openWorkspace } from '../index.js';
 import { gitLimits } from '../worktree/git.js';
 import { git } from './reliability-fixtures.js';
+import { slowGit } from './slow-git.js';
 
 describe('follow() when the project is a directory of the repository', () => {
-  const limit = gitLimits.hooks;
-  beforeEach(() => { gitLimits.hooks = 1500; });
-  afterEach(() => { gitLimits.hooks = limit; });
+  const limit = gitLimits.long;
+  beforeEach(() => { gitLimits.long = 1500; });
+  afterEach(() => { gitLimits.long = limit; });
 
-  it('leaves no staged change behind for a file that the hook commit took', async () => {
+  it('leaves no staged change behind for a file that the other commit took', async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-subdir-')));
     const repo = join(dir, 'mono'), app = join(repo, 'app');
     mkdirSync(app, { recursive: true });
@@ -29,15 +29,12 @@ describe('follow() when the project is a directory of the repository', () => {
     const org = openWorkspace({ workspaceId: 'ws-sub', rootDir: app, dbPath: join(dir, 'state.sqlite'),
       configFile: join(app, 'agora.config.yaml'), providers: { 'codex-app-server': mock, 'agy-acp': mock } });
     onTestFinished(async () => { await org.shutdown(); rmSync(dir, { recursive: true, force: true }); });
-    // The hook bumps a build number in a commit of its own, through the index Git gave it, and runs past the limit.
-    const hook = join(repo, '.git/hooks/pre-commit');
-    writeFileSync(hook, ['#!/bin/sh', '[ -n "$WARM" ] && exit 0', 'echo 2 > app/BUILD', 'git add app/BUILD',
-      'git -c core.hooksPath=/dev/null commit -q -m "hook: bump build number"', 'sleep 4', ''].join('\n'), { mode: 0o755 });
-    execFileSync(hook, { env: { ...process.env, WARM: '1' } });
+    // The user bumps a build number in a commit of their own while Agora's commit waits past the limit.
+    slowGit(repo, { commit: { before: ['export GIT_INDEX_FILE="$(git rev-parse --absolute-git-dir)/other-index"', 'git read-tree HEAD', 'echo 2 > app/BUILD', 'git add app/BUILD', 'git commit -q -m "user: bump build number"', 'sleep 4'] } });
     writeFileSync(join(app, 'README.md'), 'changed by the member\n');
     const error = await org.worktreeManager.commit('app', ['README.md'], 'update readme', 'user:cli').then(() => null, (e) => e);
     expect(error).toMatchObject({ code: 'COMMIT_REJECTED' });
-    // Nothing should be left staged that would undo the hook's commit in the user's next commit.
+    // Nothing should be left staged that would undo the other commit in the user's next commit.
     expect(git(repo, 'diff', '--cached', '--name-status')).toBe('');
   }, 20_000);
 });

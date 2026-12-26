@@ -39,6 +39,8 @@ import {
 } from '../session-provider-base.js';
 import {
   CLAUDE_FILE_TOOLS,
+  CLAUDE_SIGN_IN_VARIABLES,
+  claudeSignIn,
   CLAUDE_OPEN_TOOLS,
   CLAUDE_MEMBER_TOOLS,
   claudeEnvironment,
@@ -154,6 +156,7 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
     const readOnly = input.permissionMode === 'plan';
     const { writableRoots } = input.principal.fileScope;
     const extraRoots = readOnly ? [] : writableRoots.filter((root) => root !== cwd);
+    const signIn = claudeSignIn(this.options.env ?? process.env);
     const agora = input.autoApproveDelivery && input.mcpServers.some((s) =>
       s.name === 'agora' && s.transport === 'stdio' && !!s.env?.AGORA_AGENT_TOKEN);
     const response = await transport.request<JsonObject>('initialize', {
@@ -162,14 +165,20 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
       settings: {
         sandbox: {
           enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, failIfUnavailable: true,
-          filesystem: readOnly ? { denyWrite: [cwd] } : { allowWrite: extraRoots },
+          filesystem: { ...(readOnly ? { denyWrite: [cwd] } : { allowWrite: extraRoots }), denyRead: signIn },
           // The network is open, as it is to Codex: the sandbox keeps a member's writes in its copy, not its requests.
           network: { allowedDomains: ['*'] },
+          // So are credentials such as SSH keys and those of cloud command lines, as with Codex. Claude Code's own sign-in
+          // is not among them: the files above, and the variables that carry it.
+          credentials: { preset: 'none', envVars: CLAUDE_SIGN_IN_VARIABLES.map((name) => ({ name, mode: 'deny' })) },
         },
         permissions: {
           // Reading and the web stay open, as with the other engines; read isolation is advisory.
           allow: [...CLAUDE_OPEN_TOOLS, ...(agora ? ['mcp__agora'] : [])],
-          ...(readOnly ? { deny: ['Edit', 'Write', 'NotebookEdit'] } : { deny: gitRules([cwd, ...extraRoots]), additionalDirectories: extraRoots }),
+          // The file tools run outside the sandbox: they are kept from the sign-in by rules.
+          deny: [...(readOnly ? ['Edit', 'Write', 'NotebookEdit'] : gitRules([cwd, ...extraRoots])),
+            ...signIn.flatMap((path) => ['Read(/' + path + ')', 'Read(/' + path + '/**)'])],
+          ...(readOnly ? {} : { additionalDirectories: extraRoots }),
         },
       },
     }, { signal });

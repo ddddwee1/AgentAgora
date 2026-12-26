@@ -4,6 +4,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { git, makeGitWorkspace, pinCheckout } from './reliability-fixtures.js';
+import { slowGit } from './slow-git.js';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -21,9 +22,7 @@ it('a goal with a shared-checkout task keeps waiting while another goal merges i
   pinCheckout(org, worktree);
   store.updateTask(a.taskId, { status: 'pending' });
   // A post-merge hook that takes a while, as a project's hooks may.
-  const hook = join(env.root, '.git/hooks/post-merge');
-  writeFileSync(hook, '#!/bin/sh\n[ -n "$WARM" ] && exit 0\nsleep 3\n', { mode: 0o755 });
-  execFileSync(hook, { env: { ...process.env, WARM: '1' } });
+  slowGit(env.root, { merge: { after: ['sleep 3'] } });
 
   // Goal 2: an ordinary task of another member in the shared checkout.
   const g2 = store.createWave({ goal: 'shared checkout work' });

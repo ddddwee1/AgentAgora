@@ -28,7 +28,7 @@ import type { StoredTask, StoredWave } from '../store/state-store.js';
 import { AgoraCoreError, DirectoryLockError } from '../errors.js';
 import {
   runGit, gitReason, probeGit, hasGitInProgressOperation, writePrepareDepsReceipt, isProcessAlive,
-  gitAsync, probeGitAsync, gitInProgress, readGitBranchStateAsync, gitLimits,
+  gitAsync, probeGitAsync, gitInProgress, readGitBranchStateAsync, gitLimits, foreignSubmoduleRefusal,
 } from './git.js';
 import {
   reconcileMergeReacceptanceOnAcceptance,
@@ -493,6 +493,12 @@ export class ParallelWorktrees {
         settledCleanly = true;
         throw new Error(reason);
       }
+      const foreign = data.verify ? await foreignSubmoduleRefusal(dir, 'merge') : undefined;
+      if (foreign) {
+        settleCleanFailure(foreign);
+        settledCleanly = true;
+        throw new Error(foreign);
+      }
 
       this.store.updateWorktreeOperationIntent(intentId, {
         phase: 'executing',
@@ -500,7 +506,7 @@ export class ParallelWorktrees {
         ...(trackedChildPid !== null ? { processPid: trackedChildPid } : {}),
       });
       enteredExecuting = true;
-      if (data.verify && await gitHead(dir) !== version) await gitAsync(dir, ['merge', '--ff-only', version], gitLimits.hooks);
+      if (data.verify && await gitHead(dir) !== version) await gitAsync(dir, ['merge', '--ff-only', version], gitLimits.long);
       if (await gitHead(dir) !== version) throw new Error('副本版本与待验证版本不一致');
 
       const installHooks: InstallLifecycleHooks = {

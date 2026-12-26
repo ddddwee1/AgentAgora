@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
 import { allowedChecks, openWorkspace } from '@agora/core';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { slowGit } from '../../../core/src/__tests__/slow-git.js';
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -59,9 +60,7 @@ it('a goal cancelled during a merge ends cancelled, with no task made runnable a
   expect(store.getTask(first.taskId)!.status).toBe('succeeded');
 
   // A post-merge hook that takes a moment, as a project's hooks may.
-  const hook = join(root, '.git/hooks/post-merge');
-  writeFileSync(hook, '#!/bin/sh\n[ -n "$WARM" ] && exit 0\nsleep 3\n', { mode: 0o755 });
-  execFileSync(hook, { env: { ...process.env, WARM: '1' } });
+  slowGit(root, { merge: { after: ['sleep 3'] } });
   org.waitGroupEngine.unpauseTask('user:test', 'resume-second', second.taskId);
   const run = org.runWave(waveId, { maxTicks: 60 });
   await vi.waitFor(() => expect(store.listUnsettledWorktreeOperations()

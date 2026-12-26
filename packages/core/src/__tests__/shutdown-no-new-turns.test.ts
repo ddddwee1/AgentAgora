@@ -5,6 +5,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { git, makeGitWorkspace, pinCheckout } from './reliability-fixtures.js';
+import { slowGit } from './slow-git.js';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const yaml = [
@@ -54,9 +55,7 @@ it('starts no new turn while shutdown waits for a merge', async () => {
   git(worktree.worktreePath, 'commit', '-qm', 'feature');
   pinCheckout(org, worktree);
   store.updateTask(a.taskId, { status: 'pending' });
-  const hook = join(env.root, '.git/hooks/post-merge');
-  writeFileSync(hook, '#!/bin/sh\n[ -n "$WARM" ] && exit 0\nsleep 3\n', { mode: 0o755 });
-  execFileSync(hook, { env: { ...process.env, WARM: '1' } });
+  slowGit(env.root, { merge: { after: ['sleep 3'] } });
 
   // Goal D holds the only execution slot with a long turn. Goal B's task (no repository writes) waits for the slot.
   const gd = store.createWave({ goal: 'long analysis' });

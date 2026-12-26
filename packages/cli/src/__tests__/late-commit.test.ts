@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
 import { openWorkspace } from '@agora/core';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { slowGit } from '../../../core/src/__tests__/slow-git.js';
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -23,10 +24,8 @@ it('keeps the delivery of a private copy whose commit finishes after the turn ha
   git(root, 'config', 'user.name', 'Test');
   git(root, 'add', '.');
   git(root, 'commit', '-m', 'initial');
-  // The project's pre-commit hook runs its tests: here 3 seconds, in a real project often minutes (the new limit is 10).
-  const hook = join(root, '.git/hooks/pre-commit');
-  writeFileSync(hook, '#!/bin/sh\n[ -n "$WARM" ] && exit 0\nsleep 3\n', { mode: 0o755 });
-  execFileSync(hook, { env: { ...process.env, WARM: '1' } });
+  // A commit that takes a while: here 3 seconds. A large checkout or a signing key can make it slower (the limit is 10 minutes).
+  slowGit(root, { commit: { before: ['sleep 3'] } });
   const turns = vi.fn<ScriptedTurnHandler>(async () => {});
   const mock = new ScriptedMockAdapter({ onTurn: confirming(turns) });
   const opens = vi.spyOn(mock, 'openSession');

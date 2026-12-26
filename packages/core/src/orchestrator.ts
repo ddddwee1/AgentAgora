@@ -128,6 +128,10 @@ export class AgoraOrchestrator {
             // Isolate individual subscriber exceptions so committed events still reach all listeners & hooks.
           }
         }
+        // A project added or moved, by setup too: its repository is known before any Git command runs there.
+        if ((ev.eventType === 'org.project_created' || ev.eventType === 'org.project_updated' ||
+          ev.eventType === 'org.reorg_committed') && this.booted)
+          this.worktreeManager.trustRepositories();
         if (
           ['worktree.removed', 'worktree.abandoned', 'worktree.merged', 'worktree.operation_reconciled'].includes(ev.eventType) ||
           ev.eventType === RECONCILIATION_COMPLETED_EVENT
@@ -309,6 +313,8 @@ export class AgoraOrchestrator {
     readonly recoveredWorktreeOperations: string[];
     readonly queuedResumeIntents: number;
   } {
+    // Before any Git command: the repositories it may run in.
+    this.worktreeManager.trustRepositories();
     this.evolution.recover();
     // 0. Reconstruct persisted dynamic agent runtime bindings BEFORE opening scheduler for dispatch (R1)!
     for (const saved of this.store.listAgentRuntimeBindings()) {
@@ -1471,7 +1477,7 @@ export class AgoraOrchestrator {
     const turns = new Set<{ readonly settledPromise: Promise<unknown>; readonly settling?: boolean }>(
       [...this.sessions.activeTaskExecutions.values(), ...this.sessions.activeCoordinationExecutions.values()]);
     const settled = Promise.all([...turns].map((exec) => exec.settledPromise.then(() => turns.delete(exec), () => turns.delete(exec))));
-    // A turn that is settling is waited for up to the time limit of Git hooks, with a minute to spare.
+    // A turn that is settling is waited for up to the time limit of a long Git command, with a minute to spare.
     const until = Date.now() + this.turnWaitOnStop, longest = Date.now() + 11 * 60_000;
     while (turns.size && Date.now() < longest && (Date.now() < until || [...turns].some((exec) => exec.settling)))
       await Promise.race([settled, new Promise((done) => setTimeout(done, 100).unref())]);
@@ -1498,7 +1504,7 @@ export class AgoraOrchestrator {
     }
   }
 
-  /** A hook of an interrupted commit can still run. Its Git process holds the index until then. */
+  /** The Git process of an interrupted commit can still run, waiting for a signing key, say. It holds the index until then. */
   private settleCommits(wait: number) {
     if (this.shuttingDown || !this.worktreeManager.releaseInterruptedCommits()) return;
     setTimeout(() => this.settleCommits(Math.min(30_000, wait * 2)), wait).unref();

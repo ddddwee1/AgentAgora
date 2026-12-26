@@ -9,6 +9,7 @@ import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/t
 import { openWorkspace } from '@agora/core';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { slowGit } from '../../../core/src/__tests__/slow-git.js';
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -30,9 +31,7 @@ function fixture() {
   git(root, 'config', 'user.name', 'Test');
   git(root, 'add', '.');
   git(root, 'commit', '-m', 'initial');
-  const hook = join(root, '.git/hooks/post-merge');
-  writeFileSync(hook, '#!/bin/sh\n[ -n "$WARM" ] && exit 0\nsleep 2\n', { mode: 0o755 });
-  execFileSync(hook, { env: { ...process.env, WARM: '1' } });
+  slowGit(root, { merge: { after: ['sleep 2'] } });
   const turns = vi.fn<ScriptedTurnHandler>(async () => {});
   const mock = new ScriptedMockAdapter({ onTurn: confirming(turns) });
   const opens = vi.spyOn(mock, 'openSession');

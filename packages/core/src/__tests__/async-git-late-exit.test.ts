@@ -27,9 +27,9 @@ describe('a Git that exited while the event loop was busy', () => {
   });
 
   describe('in a merge', () => {
-    const limit = gitLimits.hooks;
-    beforeEach(() => { gitLimits.hooks = 1500; });
-    afterEach(() => { gitLimits.hooks = limit; });
+    const limit = gitLimits.long;
+    beforeEach(() => { gitLimits.long = 1500; });
+    afterEach(() => { gitLimits.long = limit; });
 
     it('leaves a merge that Git completed settled, not unknown', async () => {
       const env = makeGitWorkspace();

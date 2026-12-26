@@ -13,7 +13,8 @@ const identity = {
 
 function git(root: string, args: string[], index?: string) {
   try {
-    return execFileSync('git', args, {
+    // No hook of the repository runs, as with every Git command Agora runs.
+    return execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
       cwd: root, encoding: 'utf8', timeout: 90000, maxBuffer: 64 * 1024 * 1024,
       env: { ...process.env, ...identity, GIT_TERMINAL_PROMPT: '0', ...(index ? { GIT_INDEX_FILE: index } : {}) },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -137,7 +138,7 @@ export function publish(target: Deployment, start: Baseline, verify: () => void,
       staged('diff', '--cached', '--check');
       staged('commit', '-q', '-m', 'chore: publish verified Agora ' + version);
       const next = run('rev-parse', 'HEAD');
-      if (run('rev-parse', 'HEAD^{tree}') !== tree) throw new Error('提交钩子改变了发布内容，请在本机核对');
+      if (run('rev-parse', 'HEAD^{tree}') !== tree) throw new Error('提交改变了发布内容，请在本机核对');
       // A two-tree read carries local index changes forward and refuses conflicting changes.
       run('read-tree', '-i', '-m', start.head, next);
     }

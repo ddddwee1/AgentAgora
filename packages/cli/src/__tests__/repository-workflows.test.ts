@@ -8,6 +8,7 @@ import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/t
 import { allowedChecks, GlobalDirectoryLockCoordinator, openWorkspace, UserWorkspace } from '@agora/core';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { slowGit } from '../../../core/src/__tests__/slow-git.js';
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -570,11 +571,13 @@ it.each(['delivery','agora_commit'])('includes the earlier turns of a private co
   expect(git(a.root,'status','--porcelain')).toBe('');
 });
 
-it('restores the target branch when a hook refuses the merge commit and merges once the hook agrees', async () => {
+it('restores the target branch when Git refuses the merge commit and merges once Git agrees', async () => {
   const a = fixture();
   a.org.store.setSetting('local.checks', {});
-  const hook = join(a.root,'.git/hooks/commit-msg');
-  writeFileSync(hook,'#!/bin/sh\nif grep -q "^Merge" "$1"; then echo "merge commits need a ticket" >&2; exit 1; fi\n',{mode:0o755});
+  // Git merges the files and then refuses to record the merge commit, as a signing key that cannot sign makes it.
+  const agreed = join(a.root,'..','agreed');
+  slowGit(a.root,{merge:{before:['[ -e '+JSON.stringify(agreed)+' ] && exit 0','git "$@" --no-commit >/dev/null 2>&1',
+    'echo "merge commits need a ticket" >&2','exit 1']}});
   const before = git(a.root,'rev-parse','HEAD');
   a.turns.mockImplementation(async c => {
     const id = c.hostSessionId.split(':')[1]!;
@@ -594,7 +597,7 @@ it('restores the target branch when a hook refuses the merge commit and merges o
   expect(existsSync(join(a.root,'.git/MERGE_HEAD'))).toBe(false);
   expect(a.org.store.listDirectoryLocks()).toEqual([]);
 
-  rmSync(hook);
+  writeFileSync(agreed,'');
   a.org.waitGroupEngine.unpauseTask('user:test','again',taskId);
   expect(await user.run(waveId)).toMatchObject({status:'succeeded'});
   expect(readFileSync(join(a.root,'request.txt'),'utf8')).toBe('ok');

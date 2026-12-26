@@ -19,6 +19,9 @@ import {
   runGit, gitReason, probeGit, readGitBranchState, hasGitInProgressOperation, isAncestor, alreadyMerged, verifyRemoval,
   verifyPrepareDepsReceipt, isProcessAlive, filesInTheWay, gitWorkingDirectories, readGitLimited,
   gitAsync, gitRaw, probeGitAsync, gitInProgress, readGitBranchStateAsync, type GitFailure, gitLimits, spoken,
+  trustRepository, forgetRepository, knownRepository, copyGitDir, discoverRepository, populatedSubmodules, populatedSubmodulesNow,
+  refuseForeignSubmodules, NO_REPOSITORY,
+  nestedRepository, ownTop,
 } from './git.js';
 import { assertAffectedMergeTargetsValid, requireReacceptance, settled } from './reacceptance.js';
 export { runGit } from './git.js';
@@ -258,6 +261,52 @@ export class WorktreeManager {
   }
 
   /** Startup recovery check: transitions crash-interrupted worktree operations to `unknown`, preserves protected locks, and pauses bound tasks (manual & automatic). */
+  /**
+   * The Git folders of the projects and their copies, for every Git command Agora runs there. A project's folder is
+   * found once and kept: a member could later put a `.git` of their own into a project that is a directory of its
+   * repository. A copy's folder comes from the repository it belongs to.
+   */
+  trustRepositories(): void {
+    const saved = { ...this.store.getSetting<Record<string, { top: string; gitDir: string }>>('git.repositories') };
+    let changed = false;
+    // Looked for again: a project that had none may be a repository now.
+    for (const project of this.store.listProjects()) {
+      if (project.rootDir && knownRepository(project.rootDir)?.gitDir === NO_REPOSITORY) forgetRepository(project.rootDir);
+    }
+    const fresh: { root: string; found: { top: string; gitDir: string } }[] = [];
+    for (const project of this.store.listProjects()) {
+      const root = project.rootDir;
+      if (!root || !existsSync(root)) continue;
+      const known = saved[root];
+      if (known && existsSync(known.top) && existsSync(known.gitDir)) { trustRepository(known.top, known.gitDir); continue; }
+      // By itself: a project may be a repository of its own inside another project, whose folder is known already.
+      const found = discoverRepository(root);
+      if (found) fresh.push({ root, found });
+    }
+    // Only a repository whose top holds the `.git` naming it, which no setting of the repository can move (ownTop).
+    // Outer ones first. Inside a known repository, a found one counts only when it is one of its own (nestedRepository):
+    // a `.git` that a member put into a folder of the outer repository does not change whose files those are.
+    const owned = fresh.filter(({ root, found }) => ownTop(found, root));
+    for (const { root, found } of owned.sort((a, b) => a.found.top.length - b.found.top.length)) {
+      const outer = knownRepository(root);
+      const known = outer ? nestedRepository(outer, found) ?? outer : found;
+      saved[root] = known;
+      changed = true;
+      trustRepository(known.top, known.gitDir);
+    }
+    if (changed) this.store.setSetting('git.repositories', saved);
+    // A repository found for a project that Agora cannot stand by, such as one whose settings put its work tree where no
+    // `.git` names it: Git finds none there either, rather than that one again. So for a copy of a project without a
+    // known repository, whose own `.git` a member may have rewritten. Not saved: the next start, or a change of the
+    // project, looks again. A project folder that is no repository yet stays as it is, to become one later.
+    for (const { root } of fresh) if (!knownRepository(root)) trustRepository(root, NO_REPOSITORY);
+    for (const wt of this.store.listWorktreeRecords()) {
+      if (wt.status === 'removed' || !existsSync(wt.worktreePath)) continue;
+      const repo = knownRepository(wt.repoRoot);
+      trustRepository(wt.worktreePath, repo && repo.gitDir !== NO_REPOSITORY ? copyGitDir(repo.gitDir, wt.worktreePath) : NO_REPOSITORY);
+    }
+  }
+
   recoverOperationsOnBoot(): string[] {
     return this.store.transaction(() => {
       const recovered: string[] = [];
@@ -765,8 +814,13 @@ export class WorktreeManager {
   private async commitNow(cwd: string, projectId: string, files: string[], message: string, actor: string,
     options: { readonly unchanged?: boolean } = {}) {
     const git = (...args: string[]) => gitAsync(cwd, ['--literal-pathspecs', ...args]);
-    if (options.unchanged && !await gitRaw(cwd, ['--literal-pathspecs', 'status', '--porcelain', '-z', '--untracked-files=all', '--', ...files]))
+    // Asked first: with nothing to commit, Git itself would show what changed, and look into submodules to do so.
+    if (!await gitRaw(cwd, ['--literal-pathspecs', 'status', '--porcelain', '-z', '--untracked-files=all', '--', ...files])) {
+      if (!options.unchanged) invalid('NOTHING_TO_COMMIT', '所选文件没有改动，无需提交');
       return { projectId, files: [] as string[], commit: await git('rev-parse', 'HEAD'), unchanged: true };
+    }
+    // Before the index changes: Git may look into each submodule while it commits.
+    await refuseForeignSubmodules(cwd, 'commit');
     const paths = (await git('ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...files)).split('\0');
     if (files.some(f => !paths.includes(f)) || paths.some(f => f && !files.includes(f)))
       invalid('INVALID_COMMIT', 'Select individual tracked or untracked files');
@@ -782,13 +836,13 @@ export class WorktreeManager {
       const back = newFiles.filter((file) => !committed.has(file)), taken = newFiles.filter((file) => committed.has(file));
       try {
         if (back.length) await git('rm', '--cached', '--quiet', '--ignore-unmatch', '--', ...back);
-        // A commit that a hook made of its own took them, through the index Git gave the hook. The index follows it.
+        // A commit made meanwhile took them. The index follows it.
         if (taken.length) await git('reset', '-q', '--', ...taken);
       } catch { /* the commit error says more */ }
     };
-    // A hook made a commit of its own, through the index Git gave the hook, and took what it found there: these files,
-    // and its own. The index follows HEAD for them, or the user's next commit would undo them. A file the user staged
-    // meanwhile stays as it is.
+    // Someone committed meanwhile, as the user may in a terminal of their own, and the commit took these files or others.
+    // The index follows HEAD for them, or the user's next commit would undo them. A file the user staged meanwhile stays
+    // as it is.
     // Paths from the top of the repository, which may hold the project in a folder; a rename counts as both of its paths.
     const follow = async () => {
       try {
@@ -805,29 +859,29 @@ export class WorktreeManager {
     };
     let note: string | undefined;
     try {
-      // A hook may run the project's tests. Git runs beside the Daemon, which serves every workspace meanwhile; past the
-      // limit Git is stopped together with its hooks.
-      await gitAsync(cwd, ['--literal-pathspecs', 'commit', '--only', '-m', message, '--', ...files], gitLimits.hooks);
+      // Git runs beside the Daemon, which serves every workspace meanwhile. A commit of a large checkout, or one a signing
+      // key waits for, may take long; past the limit Git is stopped together with what it started. No hook runs.
+      await gitAsync(cwd, ['--literal-pathspecs', 'commit', '--only', '-m', message, '--', ...files], gitLimits.long);
     } catch (error) {
       const late = (error as GitFailure).code === 'ETIMEDOUT';
       const after = await probeGitAsync(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD']);
       // Git may report an error after the commit is made. Then the files belong to it and stay in the index.
       if (after !== before) {
         if (!late) throw error;
-        // Ours only when it carries our message on top of what was there. A hook may make a commit of its own.
+        // Ours only when it carries our message on top of what was there. Someone else may have committed meanwhile.
         const ours = (await probeGitAsync(cwd, ['log', '-1', '--format=%B', 'HEAD']))?.trim() === message.trim() &&
           (await probeGitAsync(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD^'])) === before;
         if (!ours) {
           await follow();
-          conflict('COMMIT_REJECTED', '提交 ' + spoken(gitLimits.hooks) + '内没有完成。其间 Git 钩子改动了 HEAD（现在是 ' + (after ?? '').slice(0, 12) +
-            '），本次提交没有完成。Git 和它的钩子已停止。请在项目目录用 git log 和 git status 核对后再提交');
+          conflict('COMMIT_REJECTED', '提交 ' + spoken(gitLimits.long) + '内没有完成。其间 HEAD 被别的提交改动了（现在是 ' + (after ?? '').slice(0, 12) +
+            '），本次提交没有完成，Git 已停止。请在项目目录用 git log 和 git status 核对后再提交');
         }
-        note = '提交已完成。提交之后运行的 Git 钩子超过 ' + spoken(gitLimits.hooks) + '，已和 Git 一起停止';
+        note = '提交已完成。Git 在提交之后超过 ' + spoken(gitLimits.long) + '仍未结束，已停止';
       } else {
         if (newFiles.length) await untrack();
         const said = String((error as { stderr?: unknown }).stderr ?? '').trim() || (error instanceof Error ? error.message : String(error));
         conflict('COMMIT_REJECTED', (late
-          ? '提交 ' + spoken(gitLimits.hooks) + '内没有完成，没有提交任何内容。Git 和它启动的钩子已停止，钩子可能已改动文件，请用 git status 核对，' +
+          ? '提交 ' + spoken(gitLimits.long) + '内没有完成，没有提交任何内容，Git 和它启动的程序已停止。请用 git status 核对，' +
             '再在项目目录直接用 git commit 提交。'
           : '提交没有完成，文件保持原样。') + 'Git 的回复：' + said.slice(0, 2000));
       }
@@ -909,6 +963,7 @@ export class WorktreeManager {
       const worktreePath = join(worktreesDir, worktreeId);
 
       runGit(repoRoot, ['worktree', 'add', '-b', branchName, worktreePath, baseCommitSha]);
+      trustRepository(worktreePath, copyGitDir(knownRepository(repoRoot)?.gitDir ?? runGit(repoRoot, ['rev-parse', '--absolute-git-dir']), worktreePath));
 
       this.store.onRollback(() => {
         // Only remove a branch we just created if it is still clean and unchanged.
@@ -916,6 +971,7 @@ export class WorktreeManager {
           if (runGit(worktreePath, ['rev-parse', 'HEAD']) !== baseCommitSha) return;
           runGit(repoRoot, ['worktree', 'remove', worktreePath]);
           runGit(repoRoot, ['branch', '-d', branchName]);
+          forgetRepository(worktreePath);
         } catch { /* Preserve any changed checkout for inspection. */ }
       });
       const record = this.store.createWorktreeRecord({
@@ -1103,6 +1159,8 @@ export class WorktreeManager {
       if (wtStatus.length) conflict('WORKTREE_DIRTY', '请先提交副本修改');
       if (!requiredApprovedSha || wtHead !== requiredApprovedSha)
         conflict('APPROVED_SHA_MISMATCH', '副本已改变，不能合并未确认的提交');
+      // Before anything is recorded: Git may look into each submodule while it merges.
+      await refuseForeignSubmodules(wt.repoRoot, 'merge');
       const files = await filesInTheWay(wt.repoRoot, requiredApprovedSha);
       if (files.length) conflict('MERGE_WOULD_OVERWRITE', '合并会覆盖没有纳入 Git 的文件 ' + files.slice(0, 5).join('、') +
         (files.length > 5 ? ' 等 ' + files.length + ' 个' : '') + '。请先移走或改名，再继续目标');
@@ -1301,7 +1359,7 @@ export class WorktreeManager {
 
     try {
       // Strictly merge the pinned immutable commit SHA — never a mutable branch ref!
-      await gitAsync(wt.repoRoot, ['merge', '--no-ff', '--no-edit', headCommitSha], gitLimits.hooks);
+      await gitAsync(wt.repoRoot, ['merge', '--no-ff', '--no-edit', headCommitSha], gitLimits.long);
       mergedCommitSha = await gitAsync(wt.repoRoot, ['rev-parse', 'HEAD']);
     } catch (mergeError) {
       const conflictRaw = await probeGitAsync(wt.repoRoot, ['diff', '--name-only', '--diff-filter=U']) ?? '';
@@ -1317,7 +1375,7 @@ export class WorktreeManager {
         // Attempt clean merge --abort and POSITIVELY VERIFY pre-merge Git state before releasing lock!
         let abortError: unknown = null;
         try {
-          await gitAsync(wt.repoRoot, ['merge', '--abort'], gitLimits.hooks);
+          await gitAsync(wt.repoRoot, ['merge', '--abort'], gitLimits.long);
         } catch (err) {
           abortError = err;
         }
@@ -1498,6 +1556,10 @@ export class WorktreeManager {
       this.removing.add(wt.worktreeId);
       try {
         await verifyRemoval(wt, () => this.assertWorktreeBranch(wt));
+        // Git checks a copy for changes before it removes it, looking into submodules too: with their own settings.
+        const submodules = existsSync(wt.worktreePath) ? await populatedSubmodules(wt.worktreePath) : [];
+        if (submodules.length) conflict('WORKTREE_HAS_SUBMODULES', `副本 ${wt.worktreeId} 中检出了子模块 ` +
+          submodules.join('、') + `，Agora 不替你删除。请核对后在项目目录运行 git worktree remove ${wt.worktreePath}`);
         if (existsSync(wt.worktreePath)) await gitAsync(wt.repoRoot, ['worktree', 'remove', wt.worktreePath], 120_000);
         if (await probeGitAsync(wt.repoRoot, ['show-ref', '--verify', '--quiet', 'refs/heads/' + wt.branchName]) !== null)
           await gitAsync(wt.repoRoot, ['branch', '-d', wt.branchName]);
@@ -1576,7 +1638,8 @@ export class WorktreeManager {
     if (present) {
       const busy = hasGitInProgressOperation(wt.worktreePath);
       if (busy) conflict('WORKTREE_GIT_BUSY', `副本 ${wt.worktreeId} 里有进行中的 Git 操作（${busy}），请先在 ${wt.worktreePath} 处理`);
-      const nested = nestedRepositories(wt.worktreePath);
+      // Checked out submodules by the index as well: Git would look into them, with their own settings, to add changes.
+      const nested = [...new Set([...nestedRepositories(wt.worktreePath), ...populatedSubmodulesNow(wt.worktreePath)])].sort();
       if (nested.length) conflict('WORKTREE_NESTED_REPOSITORY', `副本 ${wt.worktreeId} 里有嵌套仓库或子模块：${nested.slice(0, 8).join('、')}。` +
         '丢弃会删除其中的提交和改动。请先把它们移到别处或推送到远端，再丢弃');
       const inCopy = (...args: string[]) => runGit(wt.worktreePath, ['--literal-pathspecs', ...args]);
@@ -1659,6 +1722,7 @@ export class WorktreeManager {
     if (this.store.getSetting<AutomaticTree>('autoTree:' + wt.taskId)?.id === wt.worktreeId) {
       this.store.setSetting('autoTree:' + wt.taskId, undefined);
     }
+    forgetRepository(wt.worktreePath);
     return this.store.updateWorktreeRecord(wt.worktreeId, { status: 'removed' });
   }
 }

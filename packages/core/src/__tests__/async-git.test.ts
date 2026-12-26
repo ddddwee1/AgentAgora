@@ -4,6 +4,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { git, makeGitWorkspace, pinCheckout } from './reliability-fixtures.js';
+import { slowGit } from './slow-git.js';
 
 type Env = ReturnType<typeof makeGitWorkspace>;
 
@@ -80,9 +81,7 @@ describe('Git beside the Daemon', () => {
 
   it('shows a merge that Git still runs as running here, not as interrupted', async () => {
     const { env, org, pm, worktree } = approvedCopy();
-    const hook = join(env.root, '.git/hooks/post-merge');
-    writeFileSync(hook, '#!/bin/sh\n[ -n "$WARM" ] && exit 0\nsleep 1\n', { mode: 0o755 });
-    execFileSync(hook, { env: { ...process.env, WARM: '1' } });
+    slowGit(env.root, { merge: { after: ['sleep 1'] } });
     const merging = org.worktreeManager.mergeWorktree(pm, 'merge', { worktreeId: worktree.worktreeId });
     await vi.waitFor(() => expect(org.worktreeManager.findUnsettledOperation({ targetDir: env.root })?.phase).toBe('executing'));
     const op = org.worktreeManager.findUnsettledOperation({ targetDir: env.root })!;

@@ -2,8 +2,12 @@ import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync
 import { claimDaemon, versionOf } from './upgrade/state.js';
 import { delimiter, join } from 'node:path';
 import { AgoraDaemonServer } from '@agora/daemon';
-import { AgyAcpAdapter, ClaudeCodeAdapter, CodexAppServerAdapter } from '@agora/adapters';
+import { AgyAcpAdapter, ClaudeCodeAdapter, CodexAppServerAdapter, claudeSessionVariables } from '@agora/adapters';
 import { type AgoraOrchestrator, openWorkspace, reopenWorkspace, validName } from '@agora/core';
+
+// Started from a Claude Code session, the service carries that session's id and the socket and token of its messages.
+// Engines, Git and every command a member runs would inherit them: they go.
+for (const name of claudeSessionVariables(process.env)) delete process.env[name];
 
 const home = process.argv[2]!;
 const lock = join(home, 'daemon.pid');

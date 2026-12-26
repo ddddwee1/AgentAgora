@@ -1,4 +1,5 @@
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
   AgoraEvent,
@@ -22,10 +23,23 @@ export const CLAUDE_FILE_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit', 'Mult
  * The environment of the engine. A Daemon started from inside a Claude Code session inherits that session's variables;
  * passed on, they would tie the member to it. NODE_OPTIONS belongs to the Daemon.
  */
+/**
+ * Variables that a Claude Code session sets for what it starts, such as its id, the socket and token of its messages
+ * and the port of an editor it is joined to. They belong to that session: a member's engine, and the commands it runs,
+ * must not see them. The user's own settings for Claude Code stay.
+ */
+const CLAUDE_SESSION =
+  /^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|AI_AGENT|CLAUDE_CODE_(ENTRYPOINT|EXECPATH|EFFORT_LEVEL|SSE_PORT|SESSION_\w+|MESSAGING_\w+|CHILD_\w+|STARTER_\w+|IDE_\w+))$/;
+
+/** The names of the variables in `env` that belong to another Claude Code session. */
+export function claudeSessionVariables(env: NodeJS.ProcessEnv): string[] {
+  return Object.keys(env).filter((key) => CLAUDE_SESSION.test(key));
+}
+
 export function claudeEnvironment(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(base)) {
-    if (/^CLAUDECODE$|^CLAUDE_CODE_(?!USE_|MAX_|DISABLE_|API_|OAUTH_|SKIP_)|^CLAUDE_PID$|^CLAUDE_EFFORT$|^NODE_OPTIONS$/.test(key)) continue;
+    if (CLAUDE_SESSION.test(key) || key === 'NODE_OPTIONS') continue;
     env[key] = value;
   }
   // Members must not write into the user's own memory of Claude Code.
@@ -53,6 +67,28 @@ const within = (root: string, path: string) => {
   const rel = relative(resolve(root), resolve(path));
   return rel === '' || (!!rel && !rel.startsWith('..') && !isAbsolute(rel));
 };
+
+/**
+ * Where Claude Code and Anthropic's command line keep their sign-in: files in their folders and, on macOS, the login
+ * keychain, which also holds the user's other secrets. A member may read other credentials, as with Codex, but not
+ * these. Claude Code's folder stays readable otherwise: each command starts from a snapshot of the shell kept there.
+ */
+export function claudeSignIn(env: NodeJS.ProcessEnv = process.env): string[] {
+  const home = env.HOME || homedir();
+  const config = env.CLAUDE_CONFIG_DIR || join(home, '.claude');
+  return [...new Set([join(config, '.credentials.json'), join(config, '.credentials.json.sealed'),
+    // The account file, and the copies that Claude Code keeps of it.
+    ...[home, config].flatMap((dir) => [join(dir, '.claude.json'), join(dir, '.claude.json.backup')]), join(config, 'backups'),
+    env.ANTHROPIC_CONFIG_DIR || join(home, '.config', 'anthropic'),
+    ...(env.XDG_CONFIG_HOME ? [join(env.XDG_CONFIG_HOME, 'anthropic')] : []),
+    ...(env.ANTHROPIC_IDENTITY_TOKEN_FILE ? [env.ANTHROPIC_IDENTITY_TOKEN_FILE] : []),
+    join(home, 'Library', 'Keychains')])];
+}
+
+/** Variables that sign Claude Code in. The engine needs them; the commands a member runs do not get them. */
+export const CLAUDE_SIGN_IN_VARIABLES = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
+  'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'AWS_BEARER_TOKEN_BEDROCK', 'ANTHROPIC_FOUNDRY_API_KEY', 'ANTHROPIC_FOUNDRY_AUTH_TOKEN',
+  'ANTHROPIC_AWS_API_KEY', 'ANTHROPIC_IDENTITY_TOKEN', 'ANTHROPIC_IDENTITY_TOKEN_FILE', 'ANTHROPIC_CUSTOM_HEADERS'];
 
 /** Not a place: no root contains it. */
 const NOWHERE = '/\0nowhere';

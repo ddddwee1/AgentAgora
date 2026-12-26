@@ -4,6 +4,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { git, makeGitWorkspace, pinCheckout } from './reliability-fixtures.js';
+import { slowGit } from './slow-git.js';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const yaml = [
@@ -38,9 +39,7 @@ it('leaves nothing for a person to reconcile after a normal stop', async () => {
   git(worktree.worktreePath, 'commit', '-qm', 'feature');
   pinCheckout(org, worktree);
   store.updateTask(a.taskId, { status: 'pending' });
-  const hook = join(env.root, '.git/hooks/post-merge');
-  writeFileSync(hook, '#!/bin/sh\n[ -n "$WARM" ] && exit 0\nsleep 3\n', { mode: 0o755 });
-  execFileSync(hook, { env: { ...process.env, WARM: '1' } });
+  slowGit(env.root, { merge: { after: ['sleep 3'] } });
   const gd = store.createWave({ goal: 'long analysis' });
   store.createTask({ waveId: gd.waveId, projectId: 'core', assignee: 'core/named', title: 'analyse', acceptanceCriteria: 'ok', repoWrite: false });
   const gb = store.createWave({ goal: 'short analysis' });

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import type { AgentPrincipal, AgoraEvent, McpServerSpec } from '@agora/protocol';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { ClaudeCodeAdapter } from '../claude/claude-adapter.js';
-import { claudeEnvironment, gitRules, projectInstructions, realTarget, refusal } from '../claude/claude-event-mapper.js';
+import { claudeEnvironment, claudeSessionVariables, gitRules, projectInstructions, realTarget, refusal } from '../claude/claude-event-mapper.js';
 import { AdapterCapabilityError } from '../contract.js';
 import type { JsonObject } from '../json-rpc-stdio.js';
 import { parseClaudeCatalog, readClaudeModels } from '../model-catalog.js';
@@ -106,13 +106,23 @@ describe('ClaudeCodeAdapter', () => {
       mcpServers: { agora: { type: 'stdio', command: '/usr/bin/node', args: ['bridge.js'], env: { AGORA_AGENT_TOKEN: KEY }, alwaysLoad: true } },
       settings: {
         sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, failIfUnavailable: true,
-          network: { allowedDomains: ['*'] } },
-        permissions: { allow: ['Read', 'WebSearch', 'WebFetch', 'mcp__agora'] },
+          network: { allowedDomains: ['*'] },
+          // Credentials are readable, as to Codex, all but Claude Code's own sign-in and the keychain that holds it.
+          credentials: { preset: 'none', envVars: expect.arrayContaining([{ name: 'CLAUDE_CODE_OAUTH_TOKEN', mode: 'deny' },
+            { name: 'ANTHROPIC_API_KEY', mode: 'deny' }]) },
+          filesystem: { allowWrite: [], denyRead: ['/srv/home/.claude/.credentials.json', '/srv/home/.claude/.credentials.json.sealed',
+            '/srv/home/.claude.json', '/srv/home/.claude.json.backup', '/srv/home/.claude/.claude.json', '/srv/home/.claude/.claude.json.backup', '/srv/home/.claude/backups',
+            '/srv/home/.config/anthropic', '/srv/home/Library/Keychains'] } },
+        permissions: { allow: ['Read', 'WebSearch', 'WebFetch', 'mcp__agora'], additionalDirectories: [] },
       },
     });
-    // File tools never write Git's own files, in the copy or below it.
+    // File tools never write Git's own files, in the copy or below it, and never read the sign-in.
     expect(((init.settings as JsonObject).permissions as JsonObject).deny).toEqual(['Edit(**/.[gG][iI][tT])', 'Edit(**/.[gG][iI][tT]/**)',
-      'Edit(/' + CWD + '/**/.[gG][iI][tT])', 'Edit(/' + CWD + '/**/.[gG][iI][tT]/**)']);
+      'Edit(/' + CWD + '/**/.[gG][iI][tT])', 'Edit(/' + CWD + '/**/.[gG][iI][tT]/**)',
+      ...['/srv/home/.claude/.credentials.json', '/srv/home/.claude/.credentials.json.sealed', '/srv/home/.claude.json',
+        '/srv/home/.claude.json.backup', '/srv/home/.claude/.claude.json', '/srv/home/.claude/.claude.json.backup', '/srv/home/.claude/backups',
+        '/srv/home/.config/anthropic', '/srv/home/Library/Keychains']
+        .flatMap((path) => ['Read(/' + path + ')', 'Read(/' + path + '/**)'])]);
     expect(opened).toMatchObject({ confirmedModel: 'claude-opus-5-6', resumed: false,
       capabilities: { engineKind: 'claude-code', engineVersion: '2.1.358', verifiedWriteIsolation: 'configured', verifiedReadIsolation: 'advisory' } });
     await adapter.closeSession('ws-1:core/a');
@@ -120,17 +130,33 @@ describe('ClaudeCodeAdapter', () => {
 
   it('opens a read-only session that may neither edit nor write in its sandbox, and resumes a session', async () => {
     const { spawnFn, connections } = claudeCli();
-    const adapter = new ClaudeCodeAdapter({ spawnFn, env: {} });
+    const adapter = new ClaudeCodeAdapter({ spawnFn, env: { HOME: '/srv/home', CLAUDE_CONFIG_DIR: '/srv/claude' } });
     const opened = await open(adapter, { permissionMode: 'plan', resumeNativeSessionId: 'f2f6c7f4-0000-4000-8000-000000000001', autoApproveDelivery: false });
     const conn = connections[0]!;
     expect(conn.args).toEqual(expect.arrayContaining(['--permission-mode', 'default', '--resume', 'f2f6c7f4-0000-4000-8000-000000000001']));
     expect(conn.args).not.toContain('--session-id');
     expect((conn.received[0]!.request as JsonObject).settings).toMatchObject({
-      sandbox: { filesystem: { denyWrite: [CWD] }, network: { allowedDomains: ['*'] } },
-      permissions: { allow: ['Read', 'WebSearch', 'WebFetch'], deny: ['Edit', 'Write', 'NotebookEdit'] },
+      sandbox: { filesystem: { denyWrite: [CWD], denyRead: ['/srv/claude/.credentials.json', '/srv/claude/.credentials.json.sealed',
+        '/srv/home/.claude.json', '/srv/home/.claude.json.backup', '/srv/claude/.claude.json', '/srv/claude/.claude.json.backup', '/srv/claude/backups',
+        '/srv/home/.config/anthropic', '/srv/home/Library/Keychains'] },
+        network: { allowedDomains: ['*'] }, credentials: { preset: 'none' } },
+      permissions: { allow: ['Read', 'WebSearch', 'WebFetch'], deny: ['Edit', 'Write', 'NotebookEdit',
+        ...['/srv/claude/.credentials.json', '/srv/claude/.credentials.json.sealed', '/srv/home/.claude.json',
+          '/srv/home/.claude.json.backup', '/srv/claude/.claude.json', '/srv/claude/.claude.json.backup', '/srv/claude/backups',
+          '/srv/home/.config/anthropic', '/srv/home/Library/Keychains'].flatMap((path) => ['Read(/' + path + ')', 'Read(/' + path + '/**)'])] },
     });
     expect(opened).toMatchObject({ nativeSessionId: 'f2f6c7f4-0000-4000-8000-000000000001', resumed: true });
     await adapter.closeSession('ws-1:core/a');
+  });
+
+  it('names the variables of another Claude Code session, and keeps the user\'s settings for Claude Code', () => {
+    expect(claudeSessionVariables({ CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 'a', CLAUDE_CODE_MESSAGING_SOCKET: '/s',
+      CLAUDE_CODE_MESSAGING_TOKEN: 't', CLAUDE_CODE_ENTRYPOINT: 'cli', CLAUDE_CODE_EFFORT_LEVEL: 'max', CLAUDE_PID: '1', CLAUDE_EFFORT: 'max',
+      CLAUDE_CODE_SSE_PORT: '1234', CLAUDE_CODE_CHILD_SESSION: '1', AI_AGENT: 'claude-code', CLAUDE_CODE_USE_BEDROCK: '1',
+      CLAUDE_CODE_OAUTH_TOKEN: 'o', CLAUDE_CODE_CLIENT_CERT: '/cert.pem', CLAUDE_CODE_SHELL_PREFIX: 'x', CLAUDE_CONFIG_DIR: '/c',
+      CODEX_HOME: '/x', PATH: '/usr/bin' }).sort()).toEqual(['AI_AGENT', 'CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_EFFORT_LEVEL',
+      'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_SSE_PORT',
+      'CLAUDE_EFFORT', 'CLAUDE_PID']);
   });
 
   it('refuses a session without the sandbox, or with a model Claude Code does not offer', async () => {

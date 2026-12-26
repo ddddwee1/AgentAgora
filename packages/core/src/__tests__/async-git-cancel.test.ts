@@ -4,6 +4,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { git, makeGitWorkspace, pinCheckout } from './reliability-fixtures.js';
+import { slowGit } from './slow-git.js';
 
 it('merges nothing more, and keeps every task cancelled, once the user cancels the goal during a merge', async () => {
   const env = makeGitWorkspace();
@@ -21,9 +22,7 @@ it('merges nothing more, and keeps every task cancelled, once the user cancels t
     return { task, worktree };
   });
   // A project's post-merge hook that takes a moment.
-  const hook = join(env.root, '.git/hooks/post-merge');
-  writeFileSync(hook, '#!/bin/sh\n[ -n "$WARM" ] && exit 0\nsleep 2\n', { mode: 0o755 });
-  execFileSync(hook, { env: { ...process.env, WARM: '1' } });
+  slowGit(env.root, { merge: { after: ['sleep 2'] } });
 
   const run = org.runWave(wave.waveId, { maxTicks: 5 });
   await vi.waitFor(() => expect(org.worktreeManager.findUnsettledOperation({ targetDir: env.root })?.phase).toBe('executing'), { timeout: 5000 });
@@ -47,9 +46,7 @@ it('keeps a task paused that the user paused while Git merged its copy', async (
   git(worktree.worktreePath, 'commit', '-qm', 'one');
   pinCheckout(org, worktree);
   store.updateTask(task.taskId, { status: 'pending' });
-  const hook = join(env.root, '.git/hooks/post-merge');
-  writeFileSync(hook, '#!/bin/sh\n[ -n "$WARM" ] && exit 0\nsleep 2\n', { mode: 0o755 });
-  execFileSync(hook, { env: { ...process.env, WARM: '1' } });
+  slowGit(env.root, { merge: { after: ['sleep 2'] } });
   const advancing = org.parallel.advance(store.getWave(wave.waveId)!);
   await vi.waitFor(() => expect(org.worktreeManager.findUnsettledOperation({ targetDir: env.root })?.phase).toBe('executing'), { timeout: 5000 });
   expect(org.waitGroupEngine.pauseTask('user:test', 'pause-during-merge', task.taskId)).toMatchObject({ paused: true });

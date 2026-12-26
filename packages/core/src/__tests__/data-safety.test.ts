@@ -201,6 +201,7 @@ describe('a commit for the user that the daemon did not see through', () => {
     put(env.root, '.git/index.lock', '');
     org = await env.restart();
     expect(org.lockManager.inspect(env.root)).toBeNull();
+    put(env.root, 'README.md', 'edited a third time\n');
     await expect(org.worktreeManager.commit('core', ['README.md'], 'docs: again', 'user:cli')).rejects.toThrow(/index\.lock/);
   }, 15_000);
 });

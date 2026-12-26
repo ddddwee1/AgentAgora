@@ -4,6 +4,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { git, makeGitWorkspace, pinCheckout } from './reliability-fixtures.js';
+import { slowGit } from './slow-git.js';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -19,9 +20,7 @@ it('a normal stop during a merge leaves the merge settled, not waiting for a per
   git(worktree.worktreePath, 'commit', '-qm', 'feature');
   pinCheckout(org, worktree);
   org.store.updateTask(task.taskId, { status: 'pending' });
-  const hook = join(env.root, '.git/hooks/post-merge');
-  writeFileSync(hook, '#!/bin/sh\n[ -n "$WARM" ] && exit 0\nsleep 2\n', { mode: 0o755 });
-  execFileSync(hook, { env: { ...process.env, WARM: '1' } });
+  slowGit(env.root, { merge: { after: ['sleep 2'] } });
 
   const merging = org.worktreeManager.mergeWorktree(pm, 'merge', { worktreeId: worktree.worktreeId })
     .then((r) => ({ merged: r.merged }), (e) => ({ error: String(e?.message ?? e).slice(0, 120) }));

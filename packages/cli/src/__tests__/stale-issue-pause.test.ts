@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
 import { allowedChecks, openWorkspace } from '@agora/core';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { slowGit } from '../../../core/src/__tests__/slow-git.js';
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -31,9 +32,7 @@ it('keeps the pause of the user during a merge, also for a task that a problem p
   git(root, 'config', 'user.name', 'Test');
   git(root, 'add', '.');
   git(root, 'commit', '-m', 'initial');
-  const hook = join(root, '.git/hooks/post-merge');
-  writeFileSync(hook, '#!/bin/sh\n[ -n "$WARM" ] && exit 0\nsleep 2\n', { mode: 0o755 });
-  execFileSync(hook, { env: { ...process.env, WARM: '1' } });
+  slowGit(root, { merge: { after: ['sleep 2'] } });
   const turns = vi.fn<ScriptedTurnHandler>(async () => {});
   const mock = new ScriptedMockAdapter({ onTurn: confirming(turns) });
   const opens = vi.spyOn(mock, 'openSession');

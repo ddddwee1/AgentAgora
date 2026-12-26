@@ -99,7 +99,7 @@ export async function runCheck(store: WorkspaceStateStore, cwd: string, waveId: 
   try {
     if (isolated) {
       cwd = join(home, 'checkout');
-      await promisify(execFile)('git', ['clone','--no-local','--depth=1','--no-tags','--quiet','--',source,cwd],
+      await promisify(execFile)('git', ['-c','core.hooksPath=/dev/null','clone','--no-local','--depth=1','--no-tags','--quiet','--',source,cwd],
         {env, signal, timeout:60000});
       if (await cleanHead(cwd, signal) !== version) deny('检查版本已变化，请重试');
       await installDependencies(cwd, signal, undefined, env);
@@ -212,7 +212,8 @@ export async function installDependencies(
     const pnpm = file === 'pnpm-lock.yaml';
     const command = pnpm ? 'pnpm' : 'npm';
     const args = pnpm ? ['install', '--frozen-lockfile', '--ignore-scripts', '--ignore-pnpmfile']
-      : ['ci', '--ignore-scripts', '--no-audit', '--no-fund'];
+      // The project's .npmrc may name a program of its own as Git, which npm would run for a Git dependency: it is Git.
+      : ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--git=git'];
     await new Promise<void>((resolveInstall, rejectInstall) => {
       if (signal?.aborted) {
         rejectInstall(new InstallInterruptedError(file + ' 依赖准备已中断'));
