@@ -107,21 +107,23 @@ describe('ClaudeCodeAdapter', () => {
       settings: {
         sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, failIfUnavailable: true,
           network: { allowedDomains: ['*'] },
-          // Credentials are readable, as to Codex, all but Claude Code's own sign-in and the keychain that holds it.
+          // Credentials are readable, as to Codex, the keychain too: all but the files and variables of Claude Code's own sign-in.
           credentials: { preset: 'none', envVars: expect.arrayContaining([{ name: 'CLAUDE_CODE_OAUTH_TOKEN', mode: 'deny' },
             { name: 'ANTHROPIC_API_KEY', mode: 'deny' }]) },
           filesystem: { allowWrite: [], denyRead: ['/srv/home/.claude/.credentials.json', '/srv/home/.claude/.credentials.json.sealed',
             '/srv/home/.claude.json', '/srv/home/.claude.json.backup', '/srv/home/.claude/.claude.json', '/srv/home/.claude/.claude.json.backup', '/srv/home/.claude/backups',
-            '/srv/home/.config/anthropic', '/srv/home/Library/Keychains'] } },
+            '/srv/home/.config/anthropic'] } },
         permissions: { allow: ['Read', 'WebSearch', 'WebFetch', 'mcp__agora'], additionalDirectories: [] },
       },
     });
+    // The keychain stays open, as to Codex: gh and HTTPS Git sign in from it.
+    expect(JSON.stringify(init.settings)).not.toContain('Keychains');
     // File tools never write Git's own files, in the copy or below it, and never read the sign-in.
     expect(((init.settings as JsonObject).permissions as JsonObject).deny).toEqual(['Edit(**/.[gG][iI][tT])', 'Edit(**/.[gG][iI][tT]/**)',
       'Edit(/' + CWD + '/**/.[gG][iI][tT])', 'Edit(/' + CWD + '/**/.[gG][iI][tT]/**)',
       ...['/srv/home/.claude/.credentials.json', '/srv/home/.claude/.credentials.json.sealed', '/srv/home/.claude.json',
         '/srv/home/.claude.json.backup', '/srv/home/.claude/.claude.json', '/srv/home/.claude/.claude.json.backup', '/srv/home/.claude/backups',
-        '/srv/home/.config/anthropic', '/srv/home/Library/Keychains']
+        '/srv/home/.config/anthropic']
         .flatMap((path) => ['Read(/' + path + ')', 'Read(/' + path + '/**)'])]);
     expect(opened).toMatchObject({ confirmedModel: 'claude-opus-5-6', resumed: false,
       capabilities: { engineKind: 'claude-code', engineVersion: '2.1.358', verifiedWriteIsolation: 'configured', verifiedReadIsolation: 'advisory' } });
@@ -138,12 +140,12 @@ describe('ClaudeCodeAdapter', () => {
     expect((conn.received[0]!.request as JsonObject).settings).toMatchObject({
       sandbox: { filesystem: { denyWrite: [CWD], denyRead: ['/srv/claude/.credentials.json', '/srv/claude/.credentials.json.sealed',
         '/srv/home/.claude.json', '/srv/home/.claude.json.backup', '/srv/claude/.claude.json', '/srv/claude/.claude.json.backup', '/srv/claude/backups',
-        '/srv/home/.config/anthropic', '/srv/home/Library/Keychains'] },
+        '/srv/home/.config/anthropic'] },
         network: { allowedDomains: ['*'] }, credentials: { preset: 'none' } },
       permissions: { allow: ['Read', 'WebSearch', 'WebFetch'], deny: ['Edit', 'Write', 'NotebookEdit',
         ...['/srv/claude/.credentials.json', '/srv/claude/.credentials.json.sealed', '/srv/home/.claude.json',
           '/srv/home/.claude.json.backup', '/srv/claude/.claude.json', '/srv/claude/.claude.json.backup', '/srv/claude/backups',
-          '/srv/home/.config/anthropic', '/srv/home/Library/Keychains'].flatMap((path) => ['Read(/' + path + ')', 'Read(/' + path + '/**)'])] },
+          '/srv/home/.config/anthropic'].flatMap((path) => ['Read(/' + path + ')', 'Read(/' + path + '/**)'])] },
     });
     expect(opened).toMatchObject({ nativeSessionId: 'f2f6c7f4-0000-4000-8000-000000000001', resumed: true });
     await adapter.closeSession('ws-1:core/a');

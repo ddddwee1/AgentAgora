@@ -69,9 +69,11 @@ const within = (root: string, path: string) => {
 };
 
 /**
- * Where Claude Code and Anthropic's command line keep their sign-in: files in their folders and, on macOS, the login
- * keychain, which also holds the user's other secrets. A member may read other credentials, as with Codex, but not
- * these. Claude Code's folder stays readable otherwise: each command starts from a snapshot of the shell kept there.
+ * The files where Claude Code and Anthropic's command line keep their sign-in. A member may read other credentials, as
+ * with Codex, but not these. The login keychain stays open, as it is to Codex, so that the tools that sign in from it,
+ * such as gh and HTTPS Git, work. On macOS Claude Code keeps its token there too, so a member can read it: these files
+ * keep the sign-in away only where it lives in them, as on Linux. Claude Code's folder stays readable otherwise: each
+ * command starts from a snapshot of the shell kept there.
  */
 export function claudeSignIn(env: NodeJS.ProcessEnv = process.env): string[] {
   const home = env.HOME || homedir();
@@ -81,8 +83,7 @@ export function claudeSignIn(env: NodeJS.ProcessEnv = process.env): string[] {
     ...[home, config].flatMap((dir) => [join(dir, '.claude.json'), join(dir, '.claude.json.backup')]), join(config, 'backups'),
     env.ANTHROPIC_CONFIG_DIR || join(home, '.config', 'anthropic'),
     ...(env.XDG_CONFIG_HOME ? [join(env.XDG_CONFIG_HOME, 'anthropic')] : []),
-    ...(env.ANTHROPIC_IDENTITY_TOKEN_FILE ? [env.ANTHROPIC_IDENTITY_TOKEN_FILE] : []),
-    join(home, 'Library', 'Keychains')])];
+    ...(env.ANTHROPIC_IDENTITY_TOKEN_FILE ? [env.ANTHROPIC_IDENTITY_TOKEN_FILE] : [])])];
 }
 
 /** Variables that sign Claude Code in. The engine needs them; the commands a member runs do not get them. */
