@@ -4,6 +4,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { claudeEnvironment, supportsNativeSandbox } from '@agora/adapters';
 import { AgoraDaemonClient } from '@agora/daemon';
+import { recentProblems } from './daemon-log.js';
+import { homePath } from './upgrade/state.js';
 
 export interface DoctorCheckItem {
   readonly name: string;
@@ -24,6 +26,9 @@ export interface RunDoctorOptions {
   readonly socketPath?: string;
   readonly workspaceId?: string;
   readonly probeBinaries?: boolean;
+  /** Agora's folder, where daemon.log is. */
+  readonly home?: string;
+  readonly now?: number;
 }
 
 function probeBinaryVersion(bin: string, args: readonly string[] = ['--version']): string | null {
@@ -158,6 +163,16 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     check('daemon.connection', 'warn',
         `Daemon socket "${socketPath}" does not exist (daemon not currently running)`);
   }
+
+  // What the Daemon wrote down over the last day: problems that did not stop the work, but can explain what went wrong.
+  const logFile = join(options.home ?? homePath(), 'daemon.log');
+  const problems = recentProblems(logFile, (options.now ?? Date.now()) - 86_400_000);
+  const count = problems.errors + problems.warnings;
+  check('daemon.log', count ? 'warn' : 'ok', !count ? '最近 24 小时没有记录问题'
+    : `最近 24 小时记录了 ${problems.errors} 条错误、${problems.warnings} 条警告，详见 ${logFile}。各类最近一条：` +
+      problems.latest.map((entry) => '\n      ' + new Date(entry.at).toLocaleString('zh-CN', { hour12: false }) +
+        ' ' + (entry.level === 'error' ? '错误' : '警告') + ' [' + entry.area + '] ' + entry.message).join(''),
+    { errors: problems.errors, warnings: problems.warnings, latest: problems.latest });
 
   const healthy = checks.every((c) => c.status !== 'error');
   return {

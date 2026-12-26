@@ -2,6 +2,7 @@ import { fail } from '../support.js';
 import type { AgentRole, ConcurrencyConfig, PoolStatusSnapshot } from '@agora/protocol';
 import { type Clock, SystemClock } from '../clock.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
+import { logFailure } from '@agora/protocol';
 
 type Pool = keyof ConcurrencyConfig;
 
@@ -200,7 +201,7 @@ export class TurnScheduler {
     const host = this.globalParent ?? this;
     const pendingClose = host.closingSessions.get(hostSessionId);
     if (pendingClose) {
-      await pendingClose.catch(() => {});
+      await pendingClose.catch(() => {}); // The closer reports its failure. Here only its end counts.
     }
     if (host.residentSessions.has(hostSessionId) && !host.closingSessions.has(hostSessionId)) {
       host.pinnedResidentSessions.add(hostSessionId);
@@ -293,8 +294,9 @@ export class TurnScheduler {
       try {
         await host.evictSessionStrict(live);
         hibernated.push(live.hostSessionId);
-      } catch {
+      } catch (error) {
         // Keep failed-to-close worker honestly accounted in residentSessions!
+        logFailure('session', '休眠成员时没能关闭会话')(error);
       }
     }
     if (hibernated.length > 0) {

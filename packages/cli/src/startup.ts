@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, realpathSync } from 'node:fs';
 import { daemonOwner, homePath, readProgress, switching, upgradeHold } from './upgrade/state.js';
+import { rotateLog } from './daemon-log.js';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -47,6 +48,8 @@ export async function startLocalDaemon(socketPath: string, stage?: { id: string;
   const home = agoraHome();
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const log = join(home, 'daemon.log');
+  // Only when no Daemon writes to it: one that is still starting holds its lock before its socket answers.
+  try { if (!daemonOwner()) rotateLog(log); } catch { /* A log that cannot move aside grows on. The start must not fail for it. */ }
   const fd = openSync(log, 'a', 0o600);
   try {
     const entry = stage ? join(stage.root, 'dist/local-daemon.js') : fileURLToPath(new URL('./local-daemon.js', import.meta.url));

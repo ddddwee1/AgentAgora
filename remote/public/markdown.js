@@ -42,7 +42,7 @@ export function createMarkdown(lexer, el) {
           href: url.href, rel: 'noopener noreferrer', target: '_blank', title: token.title || url.href,
         });
       }
-    } catch {}
+    } catch { /* Not a full address: the text stays, without a link. */ }
     return el('span', '', ...label);
   }
 

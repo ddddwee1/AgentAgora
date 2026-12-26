@@ -101,6 +101,7 @@ export abstract class BaseSessionProvider<
 
   protected runSessionOp<T>(hostSessionId: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.sessionOpChains.get(hostSessionId) ?? Promise.resolve();
+    // The previous operation's failure went to its own caller. This one runs after it either way.
     const next = prev.catch(() => {}).then(fn);
     const tail = next.then(() => undefined, () => undefined);
     this.sessionOpChains.set(hostSessionId, tail);

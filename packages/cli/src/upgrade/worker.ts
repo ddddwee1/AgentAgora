@@ -26,6 +26,7 @@ import { baseline, publish, reviewPublication } from './publish.js';
 import { deployment, preferences, targetKey, upgradeMode, type Deployment } from './targets.js';
 import { stageRelay, switchRelay, verifyRelay, rollbackRelay, type RelayBundle } from './relay.js';
 import { prepare, type Report, type UpgradeInput } from './prepare.js';
+import { pruneVersions } from './prune.js';
 import {
   activeRoot,
   atomicFile,
@@ -250,6 +251,16 @@ function forgetReplaced(tx: Transaction) {
   }
 }
 
+/**
+ * Old versions take room that nothing needs: each is a whole install. The new one stays, the one before it as the way
+ * back, and every one that a running program started from. A folder that cannot go is only mentioned.
+ */
+function dropOldVersions(tx: Transaction) {
+  const { removed, failed } = pruneVersions(versions, [tx.to, tx.from]);
+  if (removed.length) notes.push('已删除 ' + removed.length + ' 个不再使用的旧版本');
+  for (const reason of failed) notes.push('未能删除旧版本 ' + reason + '，可以手动删除');
+}
+
 async function stopCandidate(tx: Transaction) {
   const pid = daemonOwner();
   if (!pid) return;
@@ -313,7 +324,10 @@ async function finish(tx: Transaction) {
   // record, though: the workspaces wait for it to go.
   try { if (!kept.length) rmSync(backupOf(tx), { recursive: true, force: true }); }
   catch { notes.push('未能删除备份 ' + backupOf(tx) + '，可以手动删除'); }
-  if (!restored) forgetReplaced(tx);
+  if (!restored) {
+    forgetReplaced(tx);
+    try { dropOldVersions(tx); } catch (error) { notes.push('未能清理旧版本（' + describe(error) + '）'); }
+  }
   report(
     restored ? 'failed' : 'done',
     (restored ? '升级失败，已回滚到 ' : '已升级到 ') + versionOf(root) + detail,
@@ -483,7 +497,10 @@ async function upgrade() {
         await client
           .request('daemon.upgrade', { id, action: 'abort' })
           .then(() => rmSync(journal, { force: true }))
-          .catch(() => {});
+          .catch(() => {
+            // The failure above is what this upgrade reports. Should the abort not get through either, the record
+            // stays, and the next start of the worker finds it and recovers from there.
+          });
       }
       throw error;
     }

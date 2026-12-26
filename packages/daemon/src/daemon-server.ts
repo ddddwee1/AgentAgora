@@ -197,7 +197,7 @@ export class AgoraDaemonServer {
       try {
         unlinkSync(this.socketPath);
       } catch {
-        // ignore
+        // Gone already. A socket file that stays is replaced at the next start.
       }
     }
   }

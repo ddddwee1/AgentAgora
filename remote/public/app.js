@@ -269,7 +269,7 @@ try {
       alertsReady = true;
     }
   }
-} catch {}
+} catch { /* Nothing saved, or storage is off: the page starts fresh. */ }
 function remember() {
   if (!host) return;
   resume = { host, agent, receiver, tab, mode: $('mode').value, draft: $('draft').value };
@@ -280,11 +280,11 @@ addEventListener('pagehide', () => {
   if (reloading) return;
   remember();
   // What is open now, an empty draft included, so that no older draft comes back.
-  if (resume) try { sessionStorage.setItem(viewKey, JSON.stringify({ view: resume, until: Date.now() + 120000 })); } catch {}
+  if (resume) try { sessionStorage.setItem(viewKey, JSON.stringify({ view: resume, until: Date.now() + 120000 })); } catch { /* storage off: a reload starts fresh */ }
 });
 // A page that the browser kept and shows again goes on as it was. What it saved on leaving is not for later.
 addEventListener('pageshow', (event) => {
-  if (event.persisted) try { sessionStorage.removeItem(viewKey); } catch {}
+  if (event.persisted) try { sessionStorage.removeItem(viewKey); } catch { /* storage off: nothing was saved */ }
 });
 function updateRelease(next) {
   release = next;
@@ -503,7 +503,7 @@ async function lost(ws, code) {
   // Only a login that has ended keeps a connection from opening while the relay answers.
   if (refused) try {
     if ((await fetch('/api/session', { signal: AbortSignal.timeout?.(5000) })).status === 401) return signIn();
-  } catch {}
+  } catch { /* The server is out of reach as well. Reconnecting goes on below. */ }
   if (active && !socket) reconnect = setTimeout(connect, attempts++ ? 3000 : 200);
 }
 function connect() {
@@ -551,7 +551,7 @@ function send(type, body) {
 }
 // A refresh comes back to the session that was open.
 const sessionKey = 'agora.session';
-const lastSession = () => { try { return sessionStorage.getItem(sessionKey); } catch {} };
+const lastSession = () => { try { return sessionStorage.getItem(sessionKey); } catch { /* storage off: no session to go back to */ } };
 function selectSession(id) {
   // Another session's requests are not news: its first state only shows them. The same session again, as after a
   // reconnect, still announces what arrived in between.
@@ -559,7 +559,7 @@ function selectSession(id) {
   alertSession = id;
   reset();
   host = id;
-  try { sessionStorage.setItem(sessionKey, id); } catch {}
+  try { sessionStorage.setItem(sessionKey, id); } catch { /* storage off: a reload opens the first session */ }
   $('sessions').value = id;
   if (id === resume?.host) {
     ({ agent, receiver } = resume);
@@ -1413,7 +1413,7 @@ async function showAlert(heading, body, tag) {
     const registration = await navigator.serviceWorker?.getRegistration('/');
     if (registration) return await registration.showNotification('Agora · ' + heading, { body, tag, icon: '/mark.svg' });
     new Notification('Agora · ' + heading, { body, tag, icon: '/mark.svg' });
-  } catch {}
+  } catch { /* The browser took back the permission. The page shows the same news itself. */ }
 }
 async function toggleAlerts() {
   if (alertsOn()) {
@@ -1423,7 +1423,7 @@ async function toggleAlerts() {
   }
   if (!globalThis.Notification) return notify('这个浏览器不支持网页提醒。iPhone 需先把本页添加到主屏幕', true);
   if (await Notification.requestPermission() !== 'granted') return notify('浏览器未允许提醒，可在网站设置中开启', true);
-  try { await navigator.serviceWorker?.register('/sw.js'); } catch {}
+  try { await navigator.serviceWorker?.register('/sw.js'); } catch { /* Then reminders come from the page while it is open. */ }
   localStorage.setItem('agora.alerts', 'on');
   closeModal();
   notify('已开启审批提醒：页面在后台时，新的审批和问题会弹出提醒');
@@ -1720,7 +1720,7 @@ $('auth').onsubmit = async (e) => {
 const tabs = globalThis.BroadcastChannel && new BroadcastChannel('agora');
 function forget() {
   outbox.clear();
-  try { sessionStorage.removeItem(sessionKey); } catch {}
+  try { sessionStorage.removeItem(sessionKey); } catch { /* storage off: nothing was kept */ }
   signIn();
 }
 if (tabs) tabs.onmessage = forget;
@@ -1852,7 +1852,7 @@ $('guide').onclick = () => modal(
   el('h3', '', '外观'),
   div('themeChoice', ...[['system', '跟随系统'], ['dark', '深色'], ['light', '浅色']].map(([value, label]) => {
     const choice = button(label, () => {
-      try { if (value === 'system') localStorage.removeItem(themeKey); else localStorage.setItem(themeKey, value); } catch {}
+      try { if (value === 'system') localStorage.removeItem(themeKey); else localStorage.setItem(themeKey, value); } catch { /* storage off: the choice lasts until the page closes */ }
       applyTheme(value);
       for (const other of choice.parentElement.children) other.setAttribute('aria-pressed', String(other === choice));
     }, 'secondary');

@@ -16,6 +16,10 @@ import { dirname } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { type Clock, SystemClock } from '../clock.js';
 import { ddl, indexes, schema, type Table } from './schema.js';
+import { logFailure } from '@agora/protocol';
+
+const afterCommitFailed = logFailure('store', '提交之后的步骤失败', 'error');
+const subscriberFailed = logFailure('store', '事件的接收方处理失败', 'error');
 
 // Domain writes accept only selected public fields. Optional values have SQLite defaults or are nullable.
 export type Input<T, RequiredKeys extends keyof T, OptionalKeys extends keyof T = never> =
@@ -229,8 +233,9 @@ export abstract class SqlStore {
     } else {
       try {
         cb();
-      } catch {
+      } catch (error) {
         // Post-commit callback failure must never appear as a store failure.
+        afterCommitFailed(error);
       }
     }
   }
@@ -295,15 +300,17 @@ export abstract class SqlStore {
       for (const ev of committedEvents) {
         try {
           this.onEventCommitted?.(ev);
-        } catch {
+        } catch (error) {
           // Subscriber failure must never roll back or fail an already-committed transaction.
+          subscriberFailed(error);
         }
       }
       for (const cb of readyCallbacks) {
         try {
           cb();
-        } catch {
+        } catch (error) {
           // Post-commit callback failure must never fail an already-committed transaction.
+          afterCommitFailed(error);
         }
       }
     }
@@ -462,8 +469,9 @@ export abstract class SqlStore {
     } else {
       try {
         this.onEventCommitted?.(ev);
-      } catch {
+      } catch (error) {
         // Subscriber failure must never fail an already-appended persistent event.
+        subscriberFailed(error);
       }
     }
     return ev;

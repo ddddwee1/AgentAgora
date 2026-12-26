@@ -20,6 +20,7 @@ async function processes(): Promise<ProcessEntry[]> {
 
 /** Everything running below a process. Null when the processes could not be listed. */
 export async function descendants(pid: number): Promise<ProcessEntry[] | null> {
+  // Without a list nothing below the process is known. The caller hears that, and decides.
   const all = await processes().catch(() => null);
   if (!all) return null;
   const found: ProcessEntry[] = [];
@@ -44,6 +45,7 @@ export async function killSurvivors(entries: readonly ProcessEntry[]): Promise<b
   let left = entries;
   for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
     if (!left.length) return true;
+    // Without a list nothing can be stopped for sure. The caller hears that, and decides.
     const all = await processes().catch(() => null);
     if (!all) return false;
     const started = new Map(all.map((entry) => [entry.pid, entry.started]));

@@ -40,18 +40,22 @@ function workspace(options: Partial<AgoraOrchestratorOptions> = {}) {
   return { dir, root, engine, org, store: org.store, user, task, status };
 }
 type Reply = { status: string; answer?: string; deliveries?: { status: string; startupError?: string }[] };
+// What a test waits for happens in other processes and on timers: on a busy machine it may take seconds.
+const patience = { timeout: 15_000 };
 
 describe('engine start', () => {
   it.each(['task', 'wave'] as const)('keeps a %s cancellation that arrives while the engine is starting', async (kind) => {
     const { engine, org, store, task, status } = workspace();
-    engine.plan({ startMs: 700 });
+    // The engine finishes starting only once the cancellation is in, however slowly anything runs.
+    engine.plan({ startGate: true });
     store.createWave({ waveId: 'w', goal: 'g' });
     task('t', 'w');
     const run = org.runWave('w');
-    await vi.waitFor(() => expect(engine.starts()).toBe(1));
+    await vi.waitFor(() => expect(engine.starts()).toBe(1), patience);
     expect(status('t')).toBe('running');
     if (kind === 'task') org.cancelTask('user:cli', 'cancel', 't');
     else org.cancelWave('user:cli', 'cancel', 'w');
+    engine.open();
     await run;
     expect(status('t')).toBe('cancelled');
     expect(store.listAttempts('t').map((attempt) => attempt.status)).toEqual(['cancelled']);
@@ -108,26 +112,29 @@ describe('engine start', () => {
     const { engine, store, user } = workspace();
     renameSync(engine.command, engine.command + '.away');
     const run = user.submit('user:cli', 'go', { text: 'build it', projectId: 'core', worker: 'a' }) as Promise<Reply>;
-    await vi.waitFor(() => expect(store.listTasks()[0] && store.listAttempts(store.listTasks()[0]!.taskId).length).toBeGreaterThan(1));
+    await vi.waitFor(() => expect(store.listTasks()[0] && store.listAttempts(store.listTasks()[0]!.taskId).length).toBeGreaterThan(1), patience);
     renameSync(engine.command + '.away', engine.command);
     expect((await run).status).toBe('succeeded');
     expect(engine.turns()).toHaveLength(1);
   });
 
   it('does not count a pause of one task against a sibling that is running', async () => {
-    const { engine, org, store, task, status } = workspace();
+    const { dir, engine, org, store, task, status } = workspace();
     store.createWave({ waveId: 'w', goal: 'g' });
-    engine.plan({ run: 'sleep 3' });
+    // The sibling runs until the test lets it end. It also ends once the test folder is gone.
+    const done = join(dir, 'slow-done');
+    engine.plan({ run: 'while [ ! -e ' + done + ' ] && [ -d ' + dir + ' ]; do sleep 0.05; done' });
     task('slow', 'w', { assignee: 'core/b', readOnly: true });
     const run = org.runWave('w');
-    await vi.waitFor(() => expect(engine.turns()).toHaveLength(1));
+    await vi.waitFor(() => expect(engine.turns()).toHaveLength(1), patience);
     engine.plan({ failStart: true });
     task('retried', 'w', { readOnly: true });
     store.appendEvent('task.created', { taskId: 'retried', waveId: 'w', background: true });
-    await vi.waitFor(() => expect(store.listAttempts('retried').length).toBeGreaterThan(1));
+    await vi.waitFor(() => expect(store.listAttempts('retried').length).toBeGreaterThan(1), patience);
     engine.plan({});
-    await vi.waitFor(() => expect(engine.turns()).toHaveLength(2), 2500);
+    await vi.waitFor(() => expect(engine.turns()).toHaveLength(2), patience);
     expect(status('slow')).toBe('running');
+    writeFileSync(done, '');
     await run;
   });
 });
@@ -154,7 +161,7 @@ describe('engine exit', () => {
     store.createWave({ waveId: 'w', goal: 'g' });
     task('t', 'w');
     const run = org.runWave('w');
-    await vi.waitFor(() => expect(engine.turns()).toHaveLength(1));
+    await vi.waitFor(() => expect(engine.turns()).toHaveLength(1), patience);
     expect(store.listDirectoryLocks()).toHaveLength(1);
     if (kind === 'task') org.cancelTask('user:cli', 'cancel', 't');
     else org.cancelWave('user:cli', 'cancel', 'w');
@@ -184,7 +191,7 @@ describe('engine exit', () => {
       const found = Number(readFileSync(file('hook-pid'), 'utf8'));
       expect(found).toBeGreaterThan(1);
       return found;
-    }, 5000);
+    }, patience);
     const running = () => { try { return process.kill(pid, 0); } catch { return false; } };
     expect(running()).toBe(true);
     let atRelease: boolean | undefined;
@@ -194,7 +201,7 @@ describe('engine exit', () => {
     expect(status('t')).toBe('cancelled');
     expect(atRelease).toBe(false);
     expect(existsSync(file('index.lock'))).toBe(false);
-  }, 15_000);
+  }, 30_000);
 
   it('still asks for a check when an engine disappears without a cancellation', async () => {
     const { engine, org, store, task, status } = workspace();
@@ -215,8 +222,8 @@ it('returns the result of a check whose script leaves a process behind, and ends
   const { ok, output } = await runCheck(org.store, root, 'wave', 'smoke.sh', new AbortController().signal, true);
   expect(ok).toBe(true);
   const pid = Number(/left (\d+)/.exec(output)![1]);
-  await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/));
-}, 10_000);
+  await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/), patience);
+}, 30_000);
 
 describe('a turn that Codex does not finish', () => {
   it.each([
@@ -247,12 +254,12 @@ describe('a turn that Codex does not finish', () => {
   it('does not read a reason into the error output of an engine that crashed at start', async () => {
     const begin = Date.now();
     const { engine, org, user } = workspace({ clock: { now: () => begin + (Date.now() - begin) * 60 } });
-    engine.plan({ failStart: 'WARN codex_core::client: refreshing rate_limits snapshot\npanicked at src/main.rs: address in use\n' });
-    const run = user.submit('user:cli', 'go', { text: 'build it', projectId: 'core', worker: 'a' }) as Promise<Reply>;
-    await vi.waitFor(() => expect(engine.starts()).toBeGreaterThan(1));
+    // Two starts crash, the third works: however slowly the retries come, never all eight in a row.
+    engine.plan({ failStart: 'WARN codex_core::client: refreshing rate_limits snapshot\npanicked at src/main.rs: address in use\n', failStarts: 2 });
+    const reply = await user.submit('user:cli', 'go', { text: 'build it', projectId: 'core', worker: 'a' }) as Reply;
+    expect(reply.status).toBe('succeeded');
+    expect(engine.starts()).toBe(3);
     expect(org.models.holds).toEqual([]);
-    engine.plan({});
-    expect((await run).status).toBe('succeeded');
   });
 });
 

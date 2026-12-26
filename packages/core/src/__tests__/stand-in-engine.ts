@@ -4,8 +4,12 @@ import { join } from 'node:path';
 export interface EnginePlan {
   /** Delay before the handshake is answered. */
   startMs?: number;
+  /** Answer the handshake only once the test lets the engine finish starting (`open()`), however long that takes. */
+  startGate?: boolean;
   /** Exit during the handshake, with this text as error output. */
   failStart?: boolean | string;
+  /** Fail only this many starts, counting every start so far, and start normally after them. */
+  failStarts?: number;
   /** Finish the turn, then exit without a word while the session is idle. */
   exitAfterTurn?: boolean;
   /** Exit in the middle of a turn. */
@@ -22,20 +26,24 @@ export interface EnginePlan {
 const source = `#!${process.execPath}
 import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 const dir = dirname(process.argv[1]);
 const plan = () => JSON.parse(readFileSync(join(dir, 'plan.json'), 'utf8'));
 const note = (text) => appendFileSync(join(dir, 'trace.log'), text + '\\n');
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
-const { startMs = 0, failStart } = plan();
+const { startMs = 0, startGate, failStart, failStarts = Infinity } = plan();
 note('start');
-if (failStart) { process.stderr.write(failStart === true ? '' : failStart); process.exit(1); }
+const started = readFileSync(join(dir, 'trace.log'), 'utf8').split('\\n').filter((line) => line === 'start').length;
+if (failStart && started <= failStarts) { process.stderr.write(failStart === true ? '' : failStart); process.exit(1); }
 process.on('SIGTERM', () => plan().hang || process.exit(0));
 let turns = 0;
 createInterface({ input: process.stdin }).on('line', (line) => {
   const { id, method, params } = JSON.parse(line);
-  if (method === 'initialize') setTimeout(() => send({ id, result: { userAgent: 'agora/0.171.0' } }), startMs);
+  const answer = () => send({ id, result: { userAgent: 'agora/0.171.0' } });
+  if (method === 'initialize' && startGate) {
+    const gate = setInterval(() => { if (existsSync(join(dir, 'go'))) { clearInterval(gate); answer(); } }, 10);
+  } else if (method === 'initialize') setTimeout(answer, startMs);
   else if (method === 'thread/start' || method === 'thread/resume') {
     note(method);
     send({ id, result: { thread: { id: params.threadId ?? 'thread-' + process.pid }, model: params.model, approvalPolicy: params.approvalPolicy,
@@ -75,6 +83,8 @@ export function installEngine(dir: string) {
   const lines = () => existsSync(trace) ? readFileSync(trace, 'utf8').split('\n').filter(Boolean) : [];
   return {
     command, plan,
+    /** Lets an engine that waits at its start (startGate) finish starting. */
+    open: () => writeFileSync(join(home, 'go'), ''),
     starts: () => lines().filter((line) => line === 'start').length,
     turns: () => lines().filter((line) => line.startsWith('turn ')).map((line) => JSON.parse(line.slice(5)) as string),
     opened: () => lines().filter((line) => line.startsWith('thread/')),

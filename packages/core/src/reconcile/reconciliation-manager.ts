@@ -11,6 +11,7 @@ import {
 import { ReconcileConflictError } from '../errors.js';
 import type { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
+import { logFailure } from '@agora/protocol';
 
 const TERMINAL_TASK_STATUSES = new Set<StoredTask['status']>([
   'succeeded',
@@ -216,7 +217,11 @@ export class ReconciliationManager {
 
     const work = (async (): Promise<ReconcileResult> => {
       // Await real runtime teardown OUTSIDE SQLite transaction so concurrent calls see `unknown` + `reconciliation_protected`!
-      const confirmed = await this.hooks.requestExecutionStopAsync!(precheck.result.intent).catch(() => null);
+      // Without an answer the stop stays unconfirmed, and the intent waits for the next reconciliation.
+      const confirmed = await this.hooks.requestExecutionStopAsync!(precheck.result.intent).catch((error: unknown) => {
+        logFailure('reconcile', '没能确认执行已停止')(error);
+        return null;
+      });
       let latestIntent = this.store.getExecutionIntent(input.intentId) ?? precheck.result.intent;
       if (
         confirmed &&

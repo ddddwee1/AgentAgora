@@ -45,7 +45,8 @@ try {
     console.log('PARTIAL. Host still required: ' + hostSuites.join(', ') + ', regression, remote. Run pnpm verify on the host.');
   } else {
     const files = readdirSync(join(root, 'tests')).filter(f => f.endsWith('.mjs')).sort().map(f => 'tests/' + f);
-    check('regression', node, ['--import', 'tsx', '--test', '--test-concurrency=2', '--test-timeout=25000', ...files], isolated);
+    // Node holds each whole file to this limit, not only each test in it: the longest file takes some 17 s alone.
+    check('regression', node, ['--import', 'tsx', '--test', '--test-concurrency=2', '--test-timeout=120000', ...files], isolated);
     check('remote', 'npm', ['test'], isolated, join(root, 'remote'));
   }
   rmSync(scratch, { recursive: true, force: true });

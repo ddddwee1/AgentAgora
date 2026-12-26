@@ -28,6 +28,7 @@ import type { AgentRuntimeBinding, MemberRuntime, ModelInput } from './runtime.j
 import type { MemberModels } from './models.js';
 import type { ProjectChangedOptions, TopologyManager } from './topology-manager.js';
 import type { AgoraEvent } from '@agora/protocol';
+import { closeFailed } from '../orchestrator.js';
 
 interface TeamRuntime extends MemberRuntime {
   readonly workspaceId: string;
@@ -410,7 +411,7 @@ export class TeamConfiguration {
           if (!p) continue;
           store.upsertPrincipal({ ...p, generation: p.generation + 1 }, false);
           store.clearSessionCheckpoint(store.workspaceId + ':' + agentId);
-          store.onAfterCommit(() => { void org.closeMember(agentId).catch(() => {}); });
+          store.onAfterCommit(() => { void org.closeMember(agentId).catch(closeFailed); });
           store.appendEvent('org.worker_updated', { agentId, active: false });
         }
         for (const [id, target] of targets) {

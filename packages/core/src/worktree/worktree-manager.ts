@@ -24,6 +24,7 @@ import {
   nestedRepository, ownTop,
 } from './git.js';
 import { assertAffectedMergeTargetsValid, requireReacceptance, settled } from './reacceptance.js';
+import { logFailure } from '@agora/protocol';
 export { runGit } from './git.js';
 
 export type WorktreeOperationCrashPoint = 'after_intent_before_git' | 'during_install' | 'after_git_before_commit';
@@ -1317,8 +1318,9 @@ export class WorktreeManager {
             reason,
           });
         });
-      } catch {
-        // Best-effort secondary protection if SQLite is completely unavailable; boot recovery will enforce locks on restart.
+      } catch (error) {
+        // SQLite is unavailable altogether. The next start of the Daemon locks the directory again from its intent.
+        logFailure('worktree', '没能保护待核对的目录', 'error')(error);
       }
     };
 

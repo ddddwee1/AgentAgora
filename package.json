@@ -1,6 +1,6 @@
 {
   "name": "agent-agora",
-  "version": "0.23.1",
+  "version": "0.23.2",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@12.21.0",
@@ -15,7 +15,7 @@
     "verify:worker": "node scripts/verify.mjs --worker",
     "test": "pnpm build && vitest run",
     "test:remote": "pnpm build && npm --prefix remote test",
-    "test:regression": "pnpm build && node --import tsx --test --test-concurrency=2 --test-timeout=25000 tests/*.mjs",
+    "test:regression": "pnpm build && node --import tsx --test --test-concurrency=2 --test-timeout=120000 tests/*.mjs",
     "test:watch": "vitest",
     "test:live": "AGORA_RUN_LIVE_PROBES=1 vitest run packages/adapters/src/__tests__/live-probes.test.ts"
   },

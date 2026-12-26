@@ -7,6 +7,9 @@ import type { AgentPrincipal, AgentTemplateConfig, ProjectRecord, ProjectStatus 
 import { AgentTemplateConfigSchema, formatAgentActorKey } from '@agora/protocol';
 import type { PolicyGate } from '../policy/policy-gate.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
+import { logFailure } from '@agora/protocol';
+
+const closed = logFailure('session', '没能关闭已停用成员的会话');
 
 export interface DynamicAgentRuntimeBinding extends Omit<AgentRuntimeBinding, 'userSelected' | 'runtimeOverride' | 'modelInput'> {}
 type MemberSettings = Partial<Omit<DynamicAgentRuntimeBinding, 'fallbacks'>>;
@@ -129,7 +132,7 @@ export class TopologyManager {
           const { active: _prev, ...base } = p;
           this.store.upsertPrincipal({ ...base, generation: p.generation + 1 }, false);
           this.store.clearSessionCheckpoint(this.store.workspaceId + ':' + p.agentId);
-          this.store.onAfterCommit(() => { void this.hooks.closeAgentSession?.(this.store.workspaceId + ':' + p.agentId).catch(() => {}); });
+          this.store.onAfterCommit(() => { void this.hooks.closeAgentSession?.(this.store.workspaceId + ':' + p.agentId).catch(closed); });
           affectedAgents.push(p.agentId);
         }
       }
@@ -279,7 +282,7 @@ export class TopologyManager {
     });
     if (!replayed && !input.active && this.hooks.closeAgentSession) {
       const hostSessionId = `${this.store.workspaceId}:${input.agentId}`;
-      void this.hooks.closeAgentSession(hostSessionId).catch(() => {});
+      void this.hooks.closeAgentSession(hostSessionId).catch(closed);
     }
     return { replayed, ...result };
   }

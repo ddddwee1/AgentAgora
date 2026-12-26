@@ -13,6 +13,7 @@ import { modelFailure } from '../org/models.js';
 import { TurnScheduler } from '../scheduler/turn-scheduler.js';
 import { type StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import type { AgentRuntimeBinding } from '../org/runtime.js';
+import { logFailure } from '@agora/protocol';
 
 const chatDelivery = '用户只看对话。先用用户的语言简述结论、改动、风险和未通过项，不复述派单或整份上游报告。勿要求打开文件或运行 /artifact。按需在对话展开原文，长细节置于文末「## 技术细节」。';
 
@@ -195,7 +196,8 @@ export class SessionRegistry {
     for (const exec of executions) {
       exec.abortController.abort();
       if (!exec.turnDispatched) continue;
-      void exec.provider.cancelTurn(exec.hostSessionId, exec.turnId).catch(() => {});
+      // An engine that does not take the cancellation is closed when the grace period ends (below).
+      void exec.provider.cancelTurn(exec.hostSessionId, exec.turnId).catch(logFailure('session', '取消轮次的请求失败'));
       const timer = setTimeout(() => void this.closeUnresponsive(exec), this.cancelGraceMs).unref();
       void exec.settledPromise.finally(() => clearTimeout(timer));
     }
@@ -270,7 +272,7 @@ export class SessionRegistry {
     if (active) {
       active.abortController.abort();
       if (active.turnDispatched) {
-        await active.provider.cancelTurn(active.hostSessionId, active.turnId).catch(() => {});
+        await active.provider.cancelTurn(active.hostSessionId, active.turnId).catch(logFailure('session', '取消轮次的请求失败'));
       }
       await active.settledPromise;
     }
@@ -565,7 +567,7 @@ export class SessionRegistry {
       }
       // Nobody is left to close a session that opens once the Daemon stops.
       if (this.stopping) {
-        await provider.closeSession(hostSessionId).catch(() => {});
+        await provider.closeSession(hostSessionId).catch(logFailure('session', '停止时没能关闭会话'));
         conflict('SHUTTING_DOWN', 'Daemon 正在停止，不再开始新轮次');
       }
 

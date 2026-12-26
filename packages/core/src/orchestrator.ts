@@ -42,6 +42,16 @@ import type { OrchestratorSubscriber } from './runtime/turn-stream.js';
 import { WaveDriver } from './runtime/waves.js';
 import { TurnDispatcher } from './runtime/dispatch.js';
 import type { RunWaveOptions } from './runtime/contracts.js';
+import { describeError, log, logFailure } from '@agora/protocol';
+
+/** How long the step records of a task outlive it. */
+export const STEP_RECORDS_KEPT_MS = 14 * 86_400_000;
+
+/** A member that was retired still had its session. A busy one keeps it until its turn ends, and the idle sweep closes it. */
+export function closeFailed(error: unknown): void {
+  const busy = error instanceof Error && error.message.startsWith('成员仍在执行');
+  log(busy ? 'info' : 'warn', 'session', '没能关闭已停用成员的会话 · ' + describeError(error), '没能关闭已停用成员的会话');
+}
 
 export type { AgentRuntimeBinding, OrchestratorSubscriber, RunWaveOptions };
 export { SimulatedCrashError, type SimulatedCrashPoint, type DispatchPromptContext } from './runtime/contracts.js';
@@ -103,7 +113,7 @@ export class AgoraOrchestrator {
   private readonly userInputPolicy: UserInputPolicy;
   private readonly approvalTimeoutMs: number | null;
   private readonly ephemeralWorktreeDir: string | null;
-  private readonly timers = new Map<'hibernate' | 'deadline', { timer: NodeJS.Timeout; due: number }>();
+  private readonly timers = new Map<'hibernate' | 'deadline' | 'prune', { timer: NodeJS.Timeout; due: number }>();
   private shuttingDown = false;
   /** How long a stop waits for a turn whose engine has not let go. Tests shorten it. */
   turnWaitOnStop = 30_000;
@@ -124,8 +134,9 @@ export class AgoraOrchestrator {
         for (const sub of this.subscribers) {
           try {
             sub.onPersistentEvent?.(ev);
-          } catch {
+          } catch (error) {
             // Isolate individual subscriber exceptions so committed events still reach all listeners & hooks.
+            logFailure('events', '事件的订阅方处理失败', 'error')(error);
           }
         }
         // A project added or moved, by setup too: its repository is known before any Git command runs there.
@@ -152,8 +163,9 @@ export class AgoraOrchestrator {
               if (!this.shuttingDown) {
                 try {
                   this.waitGroupEngine.onHumanBlockResolved(taskId);
-                } catch {
-                  // Best-effort post-reconciliation WaitGroup re-evaluation.
+                } catch (error) {
+                  // The next change of the group evaluates it again.
+                  logFailure('wait', '核对之后没能重新评估等待组')(error);
                 }
                 this.notifyWaveWakeups();
               }
@@ -402,6 +414,7 @@ export class AgoraOrchestrator {
     // 6. Arm independent deadline/approval & idle-hibernation timers for SystemClock workspaces
     this.scheduleNextTimeoutSweep();
     this.scheduleNextHibernateSweep();
+    this.schedulePrune(10 * 60_000);
 
     return {
       rebuiltLocks: rebuilt.length,
@@ -507,7 +520,7 @@ export class AgoraOrchestrator {
         store.upsertPrincipal({ ...member, generation: member.generation + 1 }, false);
         store.clearSessionCheckpoint(this.workspaceId + ':' + member.agentId);
         store.appendEvent('org.worker_auto_retired', { agentId: member.agentId, ownerWaveId: owner });
-        store.onAfterCommit(() => { void this.closeMember(member.agentId).catch(() => {}); });
+        store.onAfterCommit(() => { void this.closeMember(member.agentId).catch(closeFailed); });
       });
     }
   }
@@ -717,7 +730,8 @@ export class AgoraOrchestrator {
       // MCP replies must not wait for the receiving turn (AGY may acknowledge
       // only at its end). A rollback or idempotent replay never sends a steer.
       if (sourceWave) this.store.onAfterCommit(() => {
-        void this.steerDelivery(this.store.instruction(delivery),sourceWave).catch(() => {});
+        // The message stays in the inbox. The member reads it at its next turn.
+        void this.steerDelivery(this.store.instruction(delivery),sourceWave).catch(logFailure('delivery','消息没能转入进行中的轮次'));
       });
       return { message, delivery };
     });
@@ -982,7 +996,8 @@ export class AgoraOrchestrator {
       if (!taskChecks(this.store,task,copy).includes(name) || this.parallel.state(task.taskId)?.verify)
         throw new PolicyForbiddenError('请选择本任务已登记的检查');
       exec.backgroundCheck=name;
-      exec.check=run().catch(()=>{
+      exec.check=run().catch((error)=>{
+        log('warn','check','后台检查 '+name+' 没有完成 · '+describeError(error),'后台检查没有完成');
         (exec.checks ??=new Map()).set(name,{ok:false,version:null});
         this.store.setSetting('checkResult:'+task.taskId,{name,ok:false,reused:false});
         return {name,ok:false,version:null,output:'检查未完成，请核对登记、依赖与版本。',isolated:copy};
@@ -1500,7 +1515,7 @@ export class AgoraOrchestrator {
     for (const [hostSessionId, bound] of [...this.sessions.boundSessions.entries()]) {
       this.sessions.boundSessions.delete(hostSessionId);
       this.scheduler.unregisterResidentSession(hostSessionId);
-      await bound.provider.closeSession(hostSessionId).catch(() => {});
+      await bound.provider.closeSession(hostSessionId).catch(logFailure('session', '停止时没能关闭会话'));
     }
   }
 
@@ -1510,7 +1525,7 @@ export class AgoraOrchestrator {
     setTimeout(() => this.settleCommits(Math.min(30_000, wait * 2)), wait).unref();
   }
 
-  private armTimer(kind: 'deadline' | 'hibernate', due: number | null, run: () => Promise<unknown>) {
+  private armTimer(kind: 'deadline' | 'hibernate' | 'prune', due: number | null, run: () => Promise<unknown>) {
     const previous = this.timers.get(kind);
     if (previous && due !== null && previous.due <= due) return;
     clearTimeout(previous?.timer);
@@ -1518,9 +1533,42 @@ export class AgoraOrchestrator {
     if (due === null) return;
     const timer = setTimeout(() => {
       this.timers.delete(kind);
-      if (!this.shuttingDown) void run().catch(() => {});
+      if (!this.shuttingDown) void run().catch(logFailure('timer', { deadline: '检查超时任务失败', hibernate: '休眠空闲成员失败',
+        prune: '清理过程记录失败' }[kind], 'error'));
     }, Math.max(kind === 'deadline' ? 0 : 5, due - this.clock.now()));
     this.timers.set(kind, { timer: timer.unref(), due });
+  }
+
+  /**
+   * Removes the step records of tasks that ended over two weeks ago (STEP_EVENTS), a window at a time while nothing
+   * runs. Stops as soon as work starts, to go on later.
+   */
+  async pruneStepRecords(now = this.clock.now()): Promise<{ removed: number; done: boolean }> {
+    const before = now - STEP_RECORDS_KEPT_MS, end = this.store.lastSeqBefore(before);
+    // From the newest window down: a turn ends after its steps, so its end is known by the time they come.
+    const ended = new Set<string>();
+    let removed = 0;
+    for (let upTo = end; upTo > 0; upTo -= 2000) {
+      if (this.shuttingDown || this.upgradeBusy) return { removed, done: false };
+      removed += this.store.pruneStepWindow(before, Math.max(0, upTo - 2000), upTo, ended);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    return { removed, done: true };
+  }
+
+  private schedulePrune(delay: number) {
+    if (this.clock !== SystemClock || this.shuttingDown || !this.booted) return;
+    this.armTimer('prune', this.clock.now() + delay, async () => {
+      let done = false;
+      try {
+        const result = await this.pruneStepRecords();
+        done = result.done;
+        if (result.removed) log('info', 'retention', '清理了 ' + result.removed + ' 条两周前结束的任务的过程记录');
+      } finally {
+        // Busy now, or a failure that the timer logs: later again, either way.
+        this.schedulePrune(done ? 6 * 3_600_000 : 10 * 60_000);
+      }
+    });
   }
 
   private scheduleNextHibernateSweep() {

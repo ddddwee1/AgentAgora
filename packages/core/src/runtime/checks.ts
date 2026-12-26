@@ -245,12 +245,12 @@ export async function installDependencies(
         else resolveInstall();
       };
       const onAbort = () => {
-        try { child.kill('SIGTERM'); } catch { /* ignore */ }
+        try { child.kill('SIGTERM'); } catch { /* It has exited already. */ }
         done(new InstallInterruptedError(file + ' 依赖准备已中断'));
       };
       signal?.addEventListener('abort', onAbort, { once: true });
       const timer = setTimeout(() => {
-        try { child.kill('SIGTERM'); } catch { /* ignore */ }
+        try { child.kill('SIGTERM'); } catch { /* It has exited already. */ }
         done(new InstallInterruptedError(file + ' 依赖准备超时中断，请检查本机包管理器、网络和锁文件后核对恢复'));
       }, 180_000);
       timer.unref();
@@ -260,7 +260,7 @@ export async function installDependencies(
         try {
           hooks?.onPidSpawned?.(child.pid);
         } catch (pidErr) {
-          try { child.kill('SIGTERM'); } catch { /* ignore */ }
+          try { child.kill('SIGTERM'); } catch { /* It has exited already. */ }
           done(
             new InstallInterruptedError(
               `${file} 依赖准备登记子进程 PID 失败：${pidErr instanceof Error ? pidErr.message : String(pidErr)}`,

@@ -58,6 +58,7 @@ import {
   sessionRules,
   toolOutput,
 } from './claude-event-mapper.js';
+import { logFailure } from '@agora/protocol';
 
 export interface ClaudeCodeAdapterOptions extends StdioAdapterBaseOptions {
   /** The built-in tools of a member. Defaults to CLAUDE_MEMBER_TOOLS. */
@@ -262,7 +263,9 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
     );
     // The engine ends the turn with an error_during_execution result, and keeps the session. Messages sent during the
     // turn that it has not read yet go with it.
-    void session.transport.request('interrupt', { cancel_queued: true }, { timeoutMs: 10_000 }).catch(() => undefined);
+    // Should the request not get through, the turn runs on until the grace period ends and the session is closed.
+    void session.transport.request('interrupt', { cancel_queued: true }, { timeoutMs: 10_000 })
+      .catch(logFailure('claude', '中断轮次的请求没有送达'));
     return 'cancelling';
   }
 

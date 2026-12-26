@@ -29,6 +29,20 @@ import {
 } from './turn-stream.js';
 import { SimulatedCrashError, type SimulatedCrashPoint, type DispatchPromptContext } from './contracts.js';
 import type { ProjectRecord } from '@agora/protocol';
+import { logFailure } from '@agora/protocol';
+
+/**
+ * Tidying up after a turn, which must not undo what is done. A failure is logged all the same: it can leave a slot, a
+ * reservation or a session behind.
+ */
+function tidy(what: string, step: () => unknown): Promise<void> | void {
+  try {
+    const result = step();
+    if (result instanceof Promise) return result.then(() => undefined, logFailure('dispatch', what));
+  } catch (error) {
+    logFailure('dispatch', what)(error);
+  }
+}
 
 function park(task: StoredTask) {
   return task.status === 'paused' ? {prePauseStatus:'waiting_dependency' as const} : {status:'waiting_dependency' as const};
@@ -626,9 +640,9 @@ export class TurnDispatcher {
           }
         });
         finalizationCommitted = true;
-        try { clearExecution(); } catch { /* best-effort post-commit cleanup */ }
+        tidy('清理执行记录失败', () => clearExecution());
         safeReleaseLease();
-        try { await scheduler.reclaimExcessIdleWorkers(); } catch { /* best-effort post-commit cleanup */ }
+        await tidy('回收多余的空闲成员失败', () => scheduler.reclaimExcessIdleWorkers());
         return finish(cancelledEv);
       }
 
@@ -721,6 +735,7 @@ export class TurnDispatcher {
         store.appendEvent('task.check_waiting',{...context,waveId:wave.waveId,phase});
       }
       if (finalEv.type!=='turn.completed' && activeExec.check) activeExec.abortController.abort();
+      // A check that failed has answered its own call, or recorded the failure when it ran in the background.
       const check=await activeExec.check?.catch(()=>undefined);
       const answer = finalEv.type === 'turn.completed' ? finalEv.finalText?.trim() || lastMessage : undefined;
       let next = finalEv.type === 'turn.completed'
@@ -922,12 +937,12 @@ export class TurnDispatcher {
 
       // Release execution lease; if outcomeUnknown, transfer Worker capacity into reconciling reservation (Rev 2.3 §5.1)!
       // Post-commit cleanup is strictly isolated so a cleanup error can NEVER regress an already-committed turn!
-      try { clearExecution(); } catch { /* best-effort post-commit cleanup */ }
+      tidy('清理执行记录失败', () => clearExecution());
       if (outcomeUnknown && pool === 'execution') {
-        try { scheduler.acquireReconcilingSlot(executionIntent.intentId); } catch { /* best-effort */ }
+        tidy('占用核对名额失败', () => scheduler.acquireReconcilingSlot(executionIntent.intentId));
       }
       safeReleaseLease();
-      try { await scheduler.reclaimExcessIdleWorkers(); } catch { /* best-effort post-commit cleanup */ }
+      await tidy('回收多余的空闲成员失败', () => scheduler.reclaimExcessIdleWorkers());
 
       if (input.crashPoint === 'after_commit_before_receipt') {
         throw new SimulatedCrashError(input.crashPoint);
@@ -938,11 +953,11 @@ export class TurnDispatcher {
       if (activeExec?.check) {
         activeExec.settling = true;
         activeExec.abortController.abort();
-        await activeExec.check.catch(() => {});
+        await activeExec.check.catch(() => {}); // Its failure is recorded where it ran; only its end counts here.
       }
       releaseResidentReservation?.();
       if (!(error instanceof SimulatedCrashError)) {
-        try { clearExecution(); } catch { /* best-effort cleanup */ }
+        tidy('清理执行记录失败', () => clearExecution());
 
         if (finalizationCommitted) {
           // Finalization transaction already committed; NEVER regress task/intent to needs_reconciliation!
@@ -1069,8 +1084,9 @@ export class TurnDispatcher {
           if (rollbackErr) {
             try {
               this.host.reconciliationManager.markNeedsReconciliation(executionIntent.intentId, 'stopped_clean');
-            } catch {
-              // Best-effort reconciliation protection when SQLite remains unavailable; finally still releases slot.
+            } catch (error) {
+              // SQLite is still unavailable. The slot is released all the same (finally), and the start checks again.
+              logFailure('dispatch', '没能把执行标为待核对', 'error')(error);
             }
             throw rollbackErr;
           }
@@ -1080,11 +1096,11 @@ export class TurnDispatcher {
       }
       throw error;
     } finally {
-      try { releaseResidentReservation?.(); } catch { /* best-effort */ }
-      try { clearExecution(); } catch { /* best-effort */ }
+      tidy('释放常驻名额失败', () => releaseResidentReservation?.());
+      tidy('清理执行记录失败', () => clearExecution());
       safeReleaseLease();
       activeExec?.detach();
-      try { this.host.closeStaleModelSession(principal.agentId); } catch { /* best-effort */ }
+      tidy('关闭过期的模型会话失败', () => this.host.closeStaleModelSession(principal.agentId));
       activeExec?.markSettled();
     }
   }
@@ -1184,14 +1200,14 @@ export class TurnDispatcher {
       coordExecutionCleared = true;
       sessions.activeCoordinationExecutions.delete(turnId);
       if (sessions.releaseHostSessionBusy(hostSessionId, ownerToken)) {
-        try { scheduler.touchResidentSession(hostSessionId, { hasActiveTurn: false }); } catch { /* best-effort */ }
+        tidy('更新常驻会话状态失败', () => scheduler.touchResidentSession(hostSessionId, { hasActiveTurn: false }));
       }
     };
     let coordSlotReleased = false;
     const releaseCoordSlot = () => {
       if (coordSlotReleased) return;
       coordSlotReleased = true;
-      try { scheduler.releaseSlot('interaction', leaseId); } catch { /* best-effort */ }
+      tidy('释放交互名额失败', () => scheduler.releaseSlot('interaction', leaseId));
     };
 
     try {
@@ -1337,12 +1353,12 @@ export class TurnDispatcher {
       }
       throw error;
     } finally {
-      try { releaseResidentReservation?.(); } catch { /* best-effort */ }
+      tidy('释放常驻名额失败', () => releaseResidentReservation?.());
       clearCoordExecution();
       activeCoord?.detach();
       releaseCoordSlot();
-      try { await scheduler.reclaimExcessIdleWorkers(); } catch { /* best-effort */ }
-      try { this.host.closeStaleModelSession(agentId); } catch { /* best-effort */ }
+      await tidy('回收多余的空闲成员失败', () => scheduler.reclaimExcessIdleWorkers());
+      tidy('关闭过期的模型会话失败', () => this.host.closeStaleModelSession(agentId));
       activeCoord?.markSettled();
     }
   }

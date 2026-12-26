@@ -9,7 +9,7 @@ export function createOutbox(storage, now = Date.now) {
   try {
     const saved = JSON.parse(storage.getItem(KEY));
     if (Array.isArray(saved)) entries = saved.filter((e) => typeof e?.id === 'string' && e.body?.id === e.id);
-  } catch {}
+  } catch { /* Nothing saved that can be read: the list starts empty. */ }
   const save = () => {
     try {
       if (entries.length) storage.setItem(KEY, JSON.stringify(entries));

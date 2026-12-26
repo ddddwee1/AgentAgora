@@ -35,6 +35,14 @@ async function terminal(enabled = true, readCatalog?: import('../tui/ModelPicker
     const clean = raw.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\r/g, '');
     return clean.slice(clean.lastIndexOf(' AGORA ')).split('\n');
   };
+  /**
+   * Until the frame shows everything that happened so far. Input is read on the next ticks, React renders on an
+   * immediate and Ink writes its frame on a timer: on a busy machine a fixed wait may end before any of them.
+   */
+  const settle = async () => {
+    for (let i = 0; i < 2; i++) await app.waitUntilRenderFlush();
+    await new Promise((resolve) => setImmediate(resolve));
+  };
   /** Where a label is on the screen; `within` names its row when the label appears on more than one. */
   function at(label: string, within?: string) {
     const rows = frame();
@@ -45,15 +53,17 @@ async function terminal(enabled = true, readCatalog?: import('../tui/ModelPicker
   const type = async (input: string) => {
     stdin.write(input);
     await delay(32);
+    await settle();
   };
   const click = async (label: string, within?: string) => {
-    const { x, y } = at(label, within);
+    const { x, y } = await vi.waitFor(() => at(label, within), { timeout: 5000, interval: 10 });
     await type(mouse(x, y) + mouse(x, y, 0, true));
   };
   let seq = 0;
   const event = async (eventType: string, payload: Record<string, unknown>) => {
     store.ingestPersistentEvent({ workspaceSeq: ++seq, eventType, payload, daemonEpoch: 1, workspaceId: 'demo', createdAt: Date.now() });
     await delay(32);
+    await settle();
   };
   const decide = vi.fn();
   const send = vi.fn(async (_line: string, _agent: string | null) => true);
@@ -67,7 +77,8 @@ async function terminal(enabled = true, readCatalog?: import('../tui/ModelPicker
     await org.shutdown();
   });
   await delay(50);
-  return { store, snapshot, get raw() { return raw; }, stdin, stdout, app, click, at, frame, type, event, decide, send, history };
+  await settle();
+  return { store, snapshot, get raw() { return raw; }, stdin, stdout, app, click, at, frame, type, event, decide, send, history, settle };
 }
 
 describe('terminal pointer and keyboard', () => {
@@ -165,6 +176,7 @@ describe('terminal pointer and keyboard', () => {
     t.stdout.rows = 15;
     t.stdout.emit('resize');
     await delay(70);
+    await t.settle();
     await t.click('成员');
     await t.click('web/pm');
     expect(t.store.getFocusedAgentId()).toBe('web/pm');
@@ -232,6 +244,9 @@ describe('terminal pointer and keyboard', () => {
   });
 
   it('approves one request per fresh key press, never the next one while the key is held', async () => {
+    // The guards count time by performance.now(): here it moves only when the test says, however slowly the test runs.
+    vi.useFakeTimers({ toFake: ['performance'] });
+    onTestFinished(() => { vi.useRealTimers(); });
     const t = await terminal();
     await t.event('approval.requested', { approvalId: 'first', summary: 'core/a · npm test' });
     await t.event('approval.requested', { approvalId: 'next', summary: 'core/a · rm -rf build' });
@@ -239,23 +254,22 @@ describe('terminal pointer and keyboard', () => {
     await t.type('a');
     expect(t.decide).not.toHaveBeenCalled();
     expect(t.frame().join('\n')).toContain('新的审批请求，请看清后再按键');
-    await delay(600);
-    const pressedAt = performance.now();
+    vi.advanceTimersByTime(600);
     await t.type('a');
     expect(t.decide).toHaveBeenCalledTimes(1);
     expect(t.decide).toHaveBeenLastCalledWith('first', 'allow_once');
     await t.event('approval.decided', { approvalId: 'first' });
     // The key is still held. Its first repeat comes after the keyboard's delay, here 660 ms, then every few dozen,
     // for as long as the key stays down.
-    await delay(Math.max(0, 660 - (performance.now() - pressedAt)));
-    while (performance.now() - pressedAt < 3200) {
+    vi.advanceTimersByTime(660);
+    for (let held = 660; held < 3200; held += 40) {
       await t.type('a');
-      await delay(40);
+      vi.advanceTimersByTime(40);
     }
     expect(t.decide).toHaveBeenCalledTimes(1);
     expect(t.frame().join('\n')).toContain('刚处理过一项审批，松开按键稍等再按');
     // Released: the next press decides.
-    await delay(2600);
+    vi.advanceTimersByTime(2600);
     await t.type('d');
     expect(t.decide).toHaveBeenCalledTimes(2);
     expect(t.decide).toHaveBeenLastCalledWith('next', 'deny');
@@ -312,6 +326,7 @@ describe('terminal pointer and keyboard', () => {
     t.stdout.rows = 13;
     t.stdout.emit('resize');
     await delay(65);
+    await t.settle();
     await t.click('模型');
     for (let i = 0; i < 4; i++) await t.type(mouse(16, 6, 65));
     await t.click('model-9');
@@ -464,6 +479,7 @@ describe('interactive model selection', () => {
     await t.type('astra');
     await t.type('\x1b');
     await delay(100);
+    await t.settle();
     expect(t.send).toHaveBeenCalledTimes(1);
     // With three engines there are six presets, and the last has a number too.
     await t.type('p');
@@ -494,6 +510,7 @@ it('folds each wave receipt without folding other notices or losing long bodies 
   t.store.note('chief','普通错误提示');
   t.store.note('chief',text,true);
   await delay(100);
+  await t.settle();
   expect(t.frame().join('')).toContain('普通错误提示');
   expect(t.frame().join('')).toContain('失败 · 2 项中止待补交');
   expect(t.frame().join('')).not.toContain('首份报告');
@@ -507,6 +524,7 @@ it('folds each wave receipt without folding other notices or losing long bodies 
   expect(t.store.getViewState().focusedLines.join('')).toContain('另一份报告');
   expect(t.store.getViewState().focusedLines.join('')).not.toContain('首份报告');
   await delay(60);
+  await t.settle();
   await t.click('2 项中止待补交');
   expect(t.frame().join('')).toContain('首份报告');
   expect(t.frame().join('')).not.toContain('另一份报告');
@@ -570,6 +588,7 @@ describe('the redesigned screen', () => {
     expect(t.send).not.toHaveBeenCalled();
     await t.type('\x1b');
     await delay(60);
+    await t.settle();
     expect(rows()[1]).toContain('› ');
   });
 
@@ -593,6 +612,7 @@ describe('the redesigned screen', () => {
       t.stdout.emit('resize');
       t.store.applySchedulerStatus({ ...scheduler, pendingApprovals: 2, waitingDependency: 3, needsReconciliation: 1, quotaWaiting: 1 });
       await delay(60);
+      await t.settle();
       const rows = t.frame();
       // Every row fits: a row wider than the terminal would wrap and push the whole screen down.
       expect(rows.every(row => displayWidth(row) <= columns), rows.join('\n')).toBe(true);
@@ -616,6 +636,7 @@ describe('the redesigned screen', () => {
     expect(t.frame().join('\n')).toContain('验收 ' + title.split(' ')[1]);
     await t.type('\x1b');
     await delay(60);
+    await t.settle();
     // Back in the list, the chosen task is on screen.
     expect(chosen()).toContain(title);
     // Paging up takes the choice along: Enter opens a task that can be seen.
@@ -628,6 +649,7 @@ describe('the redesigned screen', () => {
     // Paging down leaves the choice above the screen unless it comes along.
     await t.type('\x1b');
     await delay(60);
+    await t.settle();
     await t.type('\x1b[6~');
     await t.type('\x1b[6~');
     expect(chosen()).toBeDefined();
@@ -638,9 +660,11 @@ describe('the redesigned screen', () => {
     t.stdout.columns = 42;
     t.stdout.emit('resize');
     await delay(60);
+    await t.settle();
     await t.type('t');
     await t.type('\r');
     await delay(60);
+    await t.settle();
     expect(t.send.mock.calls.at(-1)?.[0].trim()).toBe('/setup --dry-run');
     expect(t.frame().join('\n')).toContain('应用配置');
   });

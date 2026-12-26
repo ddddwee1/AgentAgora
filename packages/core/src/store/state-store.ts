@@ -1,6 +1,7 @@
 import type { Resource, PoolStatusSnapshot, Task, WorkspaceSnapshot, TurnFinalOutputSummary } from '@agora/protocol';
 import { nativeAllowOptions } from '@agora/protocol';
 import { SqlStore } from './sql-store.js';
+import { openWorktreePredicate } from './schema.js';
 import { IdentityStore } from './identity.js';
 import { TasksStore } from './tasks.js';
 import { DependenciesStore } from './dependencies.js';
@@ -14,6 +15,14 @@ import type { StoredTask } from './records.js';
 import type { AutomaticTree } from '../worktree/automatic-tree.js';
 
 export * from './records.js';
+
+/**
+ * Records of the steps of a turn: the tools it ran, the locks and intents it took, a check it waited for. Nothing reads
+ * them once their task is long over. The conversation stays: messages, final replies, decisions and the course of
+ * tasks and goals.
+ */
+export const STEP_EVENTS = ['turn.tool_completed', 'turn.started', 'task.check_waiting', 'directory_lock.acquired',
+  'execution_intent.created', 'resume_intent.created', 'wait_group.updated'] as const;
 export { computePayloadHash, type WorkspaceStateStoreOptions } from './sql-store.js';
 
 // Domains contribute stateless methods only. They all run on the same connection,
@@ -23,6 +32,46 @@ export interface WorkspaceStateStore extends
   InteractionsStore, CollaborationStore, WorkspaceStore, WorktreeStore {}
 
 export class WorkspaceStateStore extends SqlStore {
+  /** The last event written before `time`, or 0. */
+  lastSeqBefore(time: number): number {
+    const row = this.db.prepare('SELECT COALESCE(MAX(workspace_seq), 0) AS seq FROM events WHERE workspace_id = ? AND created_at < ?')
+      .get(this.workspaceId, time) as { seq: number };
+    return Number(row.seq);
+  }
+
+  /**
+   * Removes the step records in `(lo, hi]` of the tasks that ended before `before`, and of the turns without a task
+   * whose end `ended` holds. A turn ends after its steps: walking down from the newest window, `ended` gathers the turns
+   * that ended before `before` in this window and those above it. A task has ended once its status is final and nothing
+   * of it is open: no attempt that runs or waits for reconciliation, no execution intent or worktree operation that is
+   * unsettled. Reads only this window, and the tasks that its records name. Returns how many went.
+   */
+  pruneStepWindow(before: number, lo: number, hi: number, ended: Set<string>): number {
+    const types = STEP_EVENTS.map((type) => "'" + type + "'").join(', ');
+    const rows = this.db.prepare(`SELECT workspace_seq AS seq, event_type AS type, created_at AS at,
+        json_extract(payload_json, '$.taskId') AS task, json_extract(payload_json, '$.turnId') AS turn
+      FROM events WHERE workspace_id = ? AND workspace_seq > ? AND workspace_seq <= ? AND event_type IN (${types}, 'turn.terminal')`)
+      .all(this.workspaceId, lo, hi) as { seq: number; type: string; at: number; task: unknown; turn: unknown }[];
+    for (const row of rows) if (row.type === 'turn.terminal' && row.at < before && typeof row.turn === 'string') ended.add(row.turn);
+    const steps = rows.filter((row) => row.type !== 'turn.terminal' && row.at < before);
+    const named = [...new Set(steps.map((row) => row.task).filter((task): task is string => typeof task === 'string'))];
+    const over = new Set(named.length ? (this.db.prepare(`SELECT t.task_id AS id FROM tasks t WHERE t.workspace_id = $ws
+        AND t.task_id IN (SELECT value FROM json_each($ids))
+        AND t.status IN ('succeeded', 'failed', 'cancelled', 'timed_out') AND t.updated_at < $before
+        AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.workspace_id = $ws AND a.task_id = t.task_id
+          AND a.status NOT IN ('succeeded', 'failed', 'cancelled'))
+        AND NOT EXISTS (SELECT 1 FROM execution_intents i WHERE i.workspace_id = $ws AND i.task_id = t.task_id
+          AND i.status NOT IN ('completed', 'reconciled'))
+        AND NOT EXISTS (SELECT 1 FROM worktree_operation_intents w WHERE w.workspace_id = $ws AND w.task_id = t.task_id
+          AND w.${openWorktreePredicate})`)
+      .all({ ws: this.workspaceId, ids: JSON.stringify(named), before }) as { id: string }[]).map((row) => row.id) : []);
+    const gone = steps.filter((row) => typeof row.task === 'string' ? over.has(row.task)
+      : row.task === null && typeof row.turn === 'string' && ended.has(row.turn)).map((row) => row.seq);
+    if (!gone.length) return 0;
+    return Number(this.db.prepare('DELETE FROM events WHERE workspace_id = ? AND workspace_seq IN (SELECT value FROM json_each(?))')
+      .run(this.workspaceId, JSON.stringify(gone)).changes);
+  }
+
   // Only a live execution can hold a resource. Reuse the same stop evidence
   // as the scheduler, including uncertain attempts after a daemon restart.
   resourcePeers?: () => Iterable<WorkspaceStateStore>;

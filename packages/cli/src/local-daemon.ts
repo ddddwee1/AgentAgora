@@ -4,12 +4,15 @@ import { delimiter, join } from 'node:path';
 import { AgoraDaemonServer } from '@agora/daemon';
 import { AgyAcpAdapter, ClaudeCodeAdapter, CodexAppServerAdapter, claudeSessionVariables } from '@agora/adapters';
 import { type AgoraOrchestrator, openWorkspace, reopenWorkspace, validName } from '@agora/core';
+import { describeError, log, setLogSink } from '@agora/protocol';
+import { daemonLogSink } from './daemon-log.js';
 
 // Started from a Claude Code session, the service carries that session's id and the socket and token of its messages.
 // Engines, Git and every command a member runs would inherit them: they go.
 for (const name of claudeSessionVariables(process.env)) delete process.env[name];
 
 const home = process.argv[2]!;
+setLogSink(daemonLogSink(join(home, 'daemon.log')));
 const lock = join(home, 'daemon.pid');
 const workspaces = join(home, 'workspaces');
 process.umask(0o077);
@@ -84,7 +87,7 @@ for (const id of saved) {
     daemon.registerWorkspace(load(id, home));
   } catch (error) {
     daemon.markUnavailable(id, error);
-    console.error(new Date().toISOString() + ' ' + (error instanceof Error ? error.message : String(error)));
+    log('error', 'workspace', describeError(error));
   }
 }
 await daemon.start();
