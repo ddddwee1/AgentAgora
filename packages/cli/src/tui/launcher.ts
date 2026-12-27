@@ -349,7 +349,8 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
   };
 
   const remote = new RemoteSession(store, client, execute, undefined, options.selfDevRoot, undefined, wake,
-    control && options.startDaemon && client.expectedGeneration ? new RemoteReset(agoraHome(),client,finishReset) : undefined);
+    control && options.startDaemon && client.expectedGeneration ? new RemoteReset(agoraHome(),client,finishReset) : undefined,
+    scheduleStatusRefresh);
   if (previous?.agent) store.selectAgent(previous.agent);
   if (initial && (inProgress(initial) || previous?.upgrade === initial.id)) remote.setProgress(initial);
   if (previous?.share) remote.enable(previous.share);

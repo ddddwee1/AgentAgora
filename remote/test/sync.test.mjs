@@ -4,10 +4,61 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { RemoteSession } from '../../packages/cli/dist/tui/remote.js';
 import { RemoteBatch, RemoteView, stateFrames } from '../../packages/cli/dist/tui/remote-state.js';
-import { WorkspaceStateStore } from '../../packages/core/dist/index.js';
+import { TuiStreamStore } from '../../packages/cli/dist/tui/stream-store.js';
+import { AgoraOrchestrator, TurnScheduler, WorkspaceStateStore } from '../../packages/core/dist/index.js';
 import { chooseSession, stateReceiver } from '../public/sync.js';
 import { createOutbox } from '../public/outbox.js';
+
+test('a quiet workspace streams shared execution load without new workspace events', async t => {
+  const limits = { concurrency: { interaction: 2, execution: 4 }, maxResidentProcesses: 8 };
+  const daemon = new TurnScheduler(limits);
+  const other = new TurnScheduler({ ...limits, workspaceId: 'busy' });
+  const quiet = new AgoraOrchestrator({ workspaceId: 'quiet', dbPath: ':memory:', providers: {} });
+  t.after(() => quiet.shutdown());
+  quiet.scheduler.attachGlobalScheduler(daemon);
+  other.attachGlobalScheduler(daemon);
+  const store = new TuiStreamStore(quiet.buildWorkspaceSnapshot('tui'));
+  let now = 0, reads = 0;
+  t.mock.method(performance, 'now', () => now);
+  const refresh = () => {
+    reads++;
+    store.applySchedulerStatus(quiet.scheduler.getStatusSnapshot(quiet.store));
+  };
+  const host = new RemoteSession(store, { connected: true }, async () => {}, undefined, undefined,
+    undefined, undefined, undefined, refresh);
+  const receive = stateReceiver(), frames = [];
+  host.socket = { readyState: 1, bufferedAmount: 0, send: raw => frames.push(JSON.parse(raw).body) };
+  host.publish();
+  assert.equal(reads, 0);
+  host.viewers.set('page', new RemoteView('chief', true, true));
+  host.publish();
+  const first = receive(frames.shift());
+  assert.equal(first.scheduler.daemon.execution.active, 0);
+  const tick = () => { now += 200; host.publish(); };
+  const second = () => { for (let i = 0; i < 5; i++) tick(); };
+  assert.ok(other.tryAcquireSlot({ pool: 'execution', leaseId: 'job' }));
+  second();
+  assert.equal(frames.length, 1);
+  assert.deepEqual(Object.keys(frames[0].changes), ['scheduler']);
+  const busy = receive(frames.shift());
+  assert.equal(busy.lastSeq, first.lastSeq);
+  assert.equal(busy.scheduler.execution.active, 0);
+  assert.equal(busy.scheduler.daemon.execution.active, 1);
+  const cached = store.getViewState();
+  second();
+  assert.equal(store.getViewState(), cached);
+  assert.equal(frames.length, 0);
+  other.releaseSlot('execution', 'job');
+  second();
+  assert.equal(receive(frames.shift()).scheduler.daemon.execution.active, 0);
+  assert.ok(reads <= 4);
+  const previous = reads;
+  host.viewers.clear();
+  second();
+  assert.equal(reads, previous);
+});
 
 test('a removed share cannot pin the selector to a missing ID, even after an empty list or reload', () => {
   const first = { id: 'first', workspace: 'other', since: 1 };

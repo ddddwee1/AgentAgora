@@ -271,6 +271,7 @@ export class RemoteSession {
     private readonly silenceMs = 20000,
     private readonly wake: () => Promise<void> = async () => {},
     private readonly reset?: RemoteReset,
+    private readonly refreshStatus?: () => void,
   ) { this.displaySettings = this.settings(); }
 
   get endpoint() {
@@ -418,10 +419,17 @@ export class RemoteSession {
     ws.onclose = (event) => disconnected(event.code);
   }
   private lastPublished?: ReturnType<TuiStreamStore['getViewState']>;
+  private nextStatusAt = 0;
   private publish() {
     const socket = this.socket;
     if (!this.viewers.size || socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 512000) return;
     const current = this.store.getViewState();
+    // Other workspaces change the shared load without invalidating this workspace's cached view.
+    const now = performance.now();
+    if (!current.offline && this.client.connected && now >= this.nextStatusAt) {
+      this.nextStatusAt = now + 800;
+      this.refreshStatus?.();
+    }
     if (current === this.lastPublished && ![...this.viewers.values()].some(view => view.pending)) return;
     this.lastPublished = current;
     const { lastSeq, scheduler, models, profiles, activeReorg, retired, orgNodes, tasks, pendingApprovals, pendingUserInputs } = current;

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { continuesTurn, conversationPage, dividerIndices, type TranscriptMessage } from './history.js';
 import { goalOverview } from './results.js';
 import { orgTree, type OrgTreeNode } from './org-tree.js';
@@ -302,6 +303,7 @@ export class TuiStreamStore {
 
   /** Applies an authoritative `workspace.status` PoolStatusSnapshot to the top bar immediately. */
   applySchedulerStatus(status: PoolStatusSnapshot): void {
+    if (isDeepStrictEqual(this.scheduler, status)) return;
     this.scheduler = status;
     this.emitPriority();
   }
