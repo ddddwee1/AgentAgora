@@ -1,4 +1,6 @@
 import { fields } from '../support.js';
+import { visibleReport } from '../report-protocol.js';
+import { clippedReply } from './records.js';
 import type {
   ActorKey, AgentPrincipal, ApprovalRecord, Artifact, Attempt, ChannelMessage,
   ExecutionIntent, PersistentWorkspaceEvent, ProjectRecord, ResumeIntent,
@@ -79,7 +81,21 @@ export function decode<K extends keyof Rows>(table: K, row: Record<string, unkno
     if (fields.repoWrite !== false) delete fields.repoWrite;
     if (!fields.helper) delete fields.helper;
   }
-  if (table === 'artifacts' && !fields.evidence) delete fields.evidence;
+  if (table === 'events' && (fields.eventType === 'turn.message_final' || fields.eventType === 'turn.terminal')) {
+    const payload = fields.payload as Record<string, unknown>;
+    const key = fields.eventType === 'turn.message_final' ? 'text' : 'finalText';
+    if (typeof payload[key] === 'string') payload[key] = visibleReport(payload[key], payload.taskId);
+  }
+  if (table === 'artifacts') {
+    if (!fields.evidence) delete fields.evidence;
+    else if (typeof fields.evidence === 'string' && fields.evidence.includes('[[agora:')) {
+      // A legacy reply can end halfway through a lesson. Preserve the clipping
+      // sentinel and the separately appended check/checkout notes for expansion.
+      const cut = fields.evidence.indexOf(clippedReply);
+      const end = cut < 0 ? fields.evidence.length : cut;
+      fields.evidence = visibleReport(fields.evidence.slice(0,end), fields.taskId) + fields.evidence.slice(end);
+    }
+  }
   if (table === 'resume_intents') {
     delete fields.leaseOwner;
     delete fields.updatedAt;

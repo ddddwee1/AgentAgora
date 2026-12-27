@@ -1,4 +1,5 @@
 import { KnowledgeEdits } from '../knowledge/edits.js';
+import { visibleReport } from '../report-protocol.js';
 import type { Resource, PoolStatusSnapshot, Task, WorkspaceSnapshot, TurnFinalOutputSummary } from '@agora/protocol';
 import { nativeAllowOptions } from '@agora/protocol';
 import { SqlStore } from './sql-store.js';
@@ -124,7 +125,13 @@ export class WorkspaceStateStore extends SqlStore {
       const entry = facts.get(String(row.task_id));
       if (!entry) continue;
       entry.artifactId = String(row.artifact_id);
-      if (row.summary) entry.summary = String(row.summary);
+      if (row.summary) {
+        const preview = String(row.summary);
+        // A preview can cut off inside the marker itself. Only fetch the full
+        // evidence for a possible legacy protocol line, then clip the clean text.
+        entry.summary = preview.includes('[[')
+          ? Array.from(this.getArtifact(entry.artifactId)?.evidence ?? '').slice(0,180).join('') : preview;
+      }
       entry.assessment = row.assessment ? JSON.parse(String(row.assessment)) : undefined;
       entry.localPassed=row.local_passed ? true : undefined;
       entry.deliveryState = row.verdict as Task['deliveryState'];
@@ -161,7 +168,7 @@ export class WorkspaceStateStore extends SqlStore {
         const turnId = String(p.turnId ?? '');
         const key = turnId || 'seq:' + row.workspace_seq;
         const explicit = row.event_type === 'turn.message_final';
-        const text = String((explicit ? p.text : p.turnError ?? p.finalText) ?? '');
+        const text = visibleReport(String((explicit ? p.text : p.turnError ?? p.finalText) ?? ''), p.taskId);
         if (!text || (!explicit && byTurn.has(key))) continue;
         byTurn.set(key, {
           workspaceSeq: Number(row.workspace_seq), turnId, text, createdAt: Number(row.created_at),

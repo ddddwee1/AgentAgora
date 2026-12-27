@@ -1,4 +1,5 @@
-import { AssessmentSchema, type Assessment, type ToolActivity } from '@agora/protocol';
+import type { Assessment, ToolActivity } from '@agora/protocol';
+import { parseReport, ReportDeltas } from '../report-protocol.js';
 import { modelFailure } from '../org/models.js';
 import { recordProgress, operation, toolLabel, failureCategory, gitStage } from './progress.js';
 import type {
@@ -32,8 +33,7 @@ interface TurnServices {
   readonly approvalHub: ApprovalHub;
 }
 
-// This is a task-scoped protocol line, never a guess from the wording of a reply.
-export const completionLine = (id: string) => '[[agora:done:' + id + ']]';
+export { completionLine } from '../report-protocol.js';
 
 interface Turn {
   principal: AgentPrincipal;
@@ -90,26 +90,20 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
   const execution = task ? { ...context, pool: task.pool } : context;
   let terminal: AgoraEvent | undefined;
   let lastMessage: string | undefined;
-  const marker = task && completionLine(task.taskId);
+  let deltas: ReportDeltas | undefined;
+  let lessons: string[] = [];
   let confirmed = false;
   let assessment: Assessment[] | undefined;
   let localPassed = false;
-  let tail = '';
   function reply(raw: string) {
-    if (!marker) return raw;
-    const trimmed = raw.trimEnd();
-    const line = trimmed.slice(trimmed.lastIndexOf('\n')+1);
-    const prefix = marker.slice(0,-2)+'|';
-    const tokens = line.startsWith(prefix) && line.endsWith(']]') ? line.slice(prefix.length,-2).split(',') : undefined;
-    const local = tokens?.includes('local_passed') && task && store.getTask(task.taskId)?.helper?.action==='review';
-    const flags = tokens
-      ? AssessmentSchema.array().nonempty().safeParse(local ? tokens.map(t=>t==='local_passed'?'unverified':t) : tokens) : undefined;
-    const tagged = line === marker || flags?.success === true;
-    const text = tagged ? trimmed.slice(0,-line.length).trimEnd() : raw;
-    confirmed = tagged && !!text.trim();
-    assessment = confirmed && flags?.success ? [...new Set(flags.data)] : undefined;
-    localPassed = !!(local && confirmed && !tokens?.includes('passed'));
-    return text;
+    if (!task) return raw;
+    const review = raw.includes('local_passed') && store.getTask(task.taskId)?.helper?.action === 'review';
+    const report = parseReport(raw, task.taskId, review);
+    lessons = report.lessons;
+    confirmed = report.confirmed;
+    assessment = report.assessment;
+    localPassed = !!report.localPassed;
+    return report.text;
   }
   const tools = new Map<string,ToolActivity['running'][number] & {operation:string}>();
   let lastTool:ToolActivity['last'];
@@ -142,6 +136,8 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     // preceding another tool call or a new message is only progress.
     if (ev.type === 'tool.started' || ev.type === 'tool.completed' || ev.type === 'message.delta') {
       lastMessage = undefined;
+      if (ev.type !== 'message.delta') deltas = undefined;
+      if (lessons.length) lessons = [];
       confirmed = false;
       localPassed = false;
       assessment=undefined;
@@ -173,17 +169,8 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     } else if (ev.type === 'message.delta') {
       const phase = withPendingTools('正在回复');
       progress(phase,ev.timestamp);
-      let chunk = ev.delta;
-      if (marker) {
-        // Buffer only a possible protocol suffix, even when split across tokens.
-        const joined = tail + chunk;
-        const split = joined.trimEnd().lastIndexOf('\n') + 1;
-        const last = joined.slice(split);
-        tail = last.startsWith('[') && (marker.startsWith(last.trimEnd()) ||
-          (last.startsWith(marker.slice(0,-2)+'|') && last.length<marker.length+96)) ? last : '';
-        chunk = tail ? joined.slice(0,split) : joined;
-        if (!chunk) continue;
-      }
+      const chunk = task ? (deltas ??= new ReportDeltas(task.taskId)).push(ev.delta) : ev.delta;
+      if (!chunk) continue;
       const delta = {
         daemonEpoch, workspaceId, hostSessionId, turnId, deltaType: ev.type, timestamp: ev.timestamp,
         delta: chunk, ...(tools.size ? { phase } : {}),
@@ -206,7 +193,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       });
       if (ev.isBlocking && policy === 'suspend_for_new_attempt') void provider.cancelTurn(hostSessionId, turnId);
     } else if (ev.type === 'message.final') {
-      tail = '';
+      deltas = undefined;
       lastMessage = reply(ev.text);
       if (lastMessage) {
         summary = lastMessage.slice(0,180);
@@ -288,7 +275,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       ...(lastMessage && 'finalText' in finalEv && lastMessage === finalEv.finalText ? { mirrorsMessage: true } : {}),
       finalText: 'finalText' in finalEv ? finalEv.finalText ?? '' : '', outcomeUnknown });
   }
-  return { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment, localPassed };
+  return { finalEv, outcomeUnknown, issue, persist, lastMessage, lessons, confirmed, assessment, localPassed };
 }
 
 /** The files that an approval would change, as far as the engine names them. */

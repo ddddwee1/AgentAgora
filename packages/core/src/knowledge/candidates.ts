@@ -1,5 +1,6 @@
 import { logFailure, type Artifact } from '@agora/protocol';
 import { libraryHome, libraryRegistry } from '../library-registry.js';
+import { lessonLimit, lessonMarker } from '../report-protocol.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { invalid } from '../support.js';
 import { digest } from './snapshot.js';
@@ -21,22 +22,20 @@ export function captureEnabled(store:WorkspaceStateStore,task:StoredTask) {
   catch { return false; } // Bad local configuration must not prevent normal work.
 }
 
-export const lessonPrompt=' | 如有值得复用的发现，可在最终报告完成标记之前另起一行写 0 至 3 条本机候选。'+
-  '只写短结论，勿含凭据、绝对路径、原始日志。格式 [[agora:lesson]] {"claim":"结论","scope":"边界","evidence":"依据","counterexample":"反例或疑问","relatedId":"旧知识 ID"}，没有发现则省略。';
+export const lessonPrompt=' | 如有值得复用的发现，可在最终报告正文之后、完成标记之前写 0 至 '+lessonLimit+' 条本机候选，每条独占一行，不加代码块。'+
+  '只写短结论，勿含凭据、绝对路径、原始日志。格式 '+lessonMarker+' {"claim":"结论","scope":"边界","evidence":"依据","counterexample":"反例或疑问","relatedId":"旧知识 ID"}，没有发现则省略。';
 
-export function captureLesson(store:WorkspaceStateStore,task:StoredTask,answer:string|undefined,art:Artifact) {
-  if (!answer?.includes('[[agora:lesson]]') || !captureEnabled(store,task)) return;
-  const entries=answer.match(/^\[\[agora:lesson\]\][ \t]+.+$/gm);
-  if (!entries?.length) return;
+export function captureLesson(store:WorkspaceStateStore,task:StoredTask,entries:readonly string[],art:Artifact) {
+  if (!entries.length || !captureEnabled(store,task)) return;
   const name=key(task.projectId,task.projectEpoch);
   const existing=store.getSetting<Candidate[]>(name) ?? [];
   const added:Candidate[]=[];
-  for (const line of entries.slice(0,3)) {
+  for (const line of entries.slice(0,lessonLimit)) {
     if (line.length>2048) { logFailure('knowledge','忽略过长的本机候选')(new Error('length>2048')); continue; }
     const issues=knowledgeIssues('lesson',line);
     if (issues.length) { logFailure('knowledge','忽略未脱敏的本机候选')(new Error(issues.join('、'))); continue; }
     let fields;
-    try { fields=JSON.parse(line.slice('[[agora:lesson]]'.length)); }
+    try { fields=JSON.parse(line.slice(lessonMarker.length)); }
     catch (error) { logFailure('knowledge','忽略格式无效的本机候选')(error); continue; }
     if (!fields || typeof fields!=='object') continue;
     const {claim,scope,evidence='',counterexample='',relatedId=''}=fields as Record<string,unknown>;

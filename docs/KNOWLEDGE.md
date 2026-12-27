@@ -146,6 +146,8 @@ policies:
     capture: true
 ```
 
+开启采集后，每份符合条件的交付最多可附 7 条本机候选。每条记录可复用的结论、适用范围、依据和反例，并可关联已有知识。候选行在采集时与报告正文分开，网页和终端只显示正文。旧会话在读取时也会隐藏这些行。
+
 本机操作人可用 `agora library list --scope project --project main` 查看候选，或 `agora library dismiss "$CANDIDATE" --project main` 处理不适用的候选。交付证据和草稿均不会自动成为共享正文。
 
 ## 举报与管理

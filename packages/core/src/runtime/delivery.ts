@@ -23,7 +23,7 @@ export async function observeDelivery(dir: string, exec: ActiveTaskExecution) {
 /** `keepOnly` records the answer without delivering it, for an owner whose required branch failed. */
 export function collectDelivery(store: WorkspaceStateStore, task: StoredTask, exec: ActiveTaskExecution,
   answer: string | undefined, observation: Awaited<ReturnType<typeof observeDelivery>>,
-  parallel: Pick<ParallelWorktrees, 'state' | 'deliver' | 'evidence' | 'ownership'>, keepOnly = false) {
+  parallel: Pick<ParallelWorktrees, 'state' | 'deliver' | 'evidence' | 'ownership'>, lessons: readonly string[], keepOnly = false) {
   const live = task.status === 'running' || (keepOnly && task.status === 'paused' && task.prePauseStatus === 'running');
   if (!live || (!keepOnly &&
       (store.listWaitGroups({taskId: task.taskId}).some(g => g.taskRevision === task.revision && g.status === 'collecting') ||
@@ -56,7 +56,7 @@ export function collectDelivery(store: WorkspaceStateStore, task: StoredTask, ex
     return 'failed';
   }
 
-  if (!tree?.verify && candidate.verdict==='pending') captureLesson(store,task,answer,candidate);
+  if (!tree?.verify && candidate.verdict==='pending') captureLesson(store,task,lessons,candidate);
   if (tree && candidate.verdict === 'pending')
     return parallel.deliver(task, tree, candidate);
   if (candidate.verdict !== 'pending' || (candidate.checksPassed === false && !exec.checks?.size)) return 'failed';

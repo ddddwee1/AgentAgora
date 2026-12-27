@@ -763,7 +763,7 @@ export class TurnDispatcher {
         (reportOnly ? '\n本轮仅补交一次报告。上轮结束时没有收到报告。只用已有材料，不调用工具、不重跑任务、不改文件。' +
           '说明实际完成的工作、证据和未核实项。缺少上下文也要如实说明，未核实请标记 unverified，不得宣称通过。报告写完后在末尾另起一行原样写 '
           : '\n仅当本任务已全部完成，在最终答复末尾另起一行原样写 ') + completionLine(taskId) +
-        '。可附验收标记。进度、等待、阻塞时不要写此行。' : '');
+        '。如附验收标记，插在最后的 ]] 之前，例如通过时以 |passed]] 结尾，未核实时以 |unverified]] 结尾。进度、等待、阻塞时不要写此行。' : '');
       // The verifier uses normal dispatch ownership, cancellation and resource leases.
       // Only the registered script runs. No model session opens and no model sees the article or log.
       const verify=this.host.verifyCurrentTask.bind(this.host);
@@ -784,7 +784,7 @@ export class TurnDispatcher {
         throw new SimulatedCrashError(input.crashPoint);
       }
 
-      const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment: reported, localPassed } = await consumeTurn(this.host, stream, {
+      const { finalEv, outcomeUnknown, issue, persist, lastMessage, lessons, confirmed, assessment: reported, localPassed } = await consumeTurn(this.host, stream, {
         principal, bound, turnId, attemptId, waveId: wave.waveId,
         startedAt: attempt.startedAt, task: { taskId, pool }, cancelRequested,
       }, this.hooks.subscribers, this.hooks.userInputPolicy, (ev, files) => this.hooks.handleToolApproval(hostSessionId, attemptId, binding, ev, files));
@@ -966,7 +966,7 @@ export class TurnDispatcher {
               store.setSetting('afterWave:'+taskId,undefined);
             }
             const delivery = task && !question && !unconfirmed && !next && status === 'awaiting_review' && finalEv.type === 'turn.completed'
-              ? collectDelivery(store, task, activeExec!, answer, observation, this.host.parallel)
+              ? collectDelivery(store, task, activeExec!, answer, observation, this.host.parallel, lessons)
               : undefined;
             if (delivery && assessment && delivery!=='failed')
               store.setSetting('assessment:'+attemptId,assessment);
@@ -992,7 +992,7 @@ export class TurnDispatcher {
               // interrupt by the engine, a suspension for the engine's own question, a failure.
               if (!['cancelled', 'failed', 'succeeded', 'timed_out', 'needs_reconciliation'].includes(current.status)) {
                 const kept = live && finalEv.type === 'turn.completed' && answer && !question
-                  ? collectDelivery(store, current, activeExec!, answer, observation, this.host.parallel, true) : undefined;
+                  ? collectDelivery(store, current, activeExec!, answer, observation, this.host.parallel, [], true) : undefined;
                 if (finalEv.type !== 'turn.failed') store.setSetting('turnError:' + taskId, '必需的协作任务失败，本任务未完成' +
                   (kept && store.getSetting('keptAnswer:' + taskId) ? '。负责人本轮的回答已保存，未计为交付' : ''));
                 // Asked, parked or put back in the queue during this turn: it fails all the same, and no question waits for it.

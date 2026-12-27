@@ -179,9 +179,28 @@ it('collects an opt-in local lesson before report clipping, without extra turns 
   await org.runWave(wave.waveId);
   expect(prompts).toHaveLength(1);
   expect(prompts[0]).toContain('[[agora:lesson]]');
+  expect(store.readEvidence(store.listArtifacts(task.taskId)[0]!)).toBe('x'.repeat(8500));
   const list=await readLibrary(org,{action:'list',scope:'project'},undefined,undefined,true);
   expect(list).toMatchObject({files:[path],candidates:[{taskId:task.taskId,claim:'avoid stale evidence',state:'需核对旧知识'}]});
   expect(await readLibrary(org,{action:'list',scope:'project'})).not.toHaveProperty('candidates');
+});
+
+it('collects up to seven project lessons but keeps all candidate lines out of the delivery',async()=>{
+  const lines = Array.from({length:8},(_,i) => '[[agora:lesson]] '+JSON.stringify({claim:'结论'+i,scope:'项目'}));
+  const {store,org,prompts,configure} = await fixture(()=>['交付正文',...lines].join('\n'));
+  configure({capture:true});
+  const {waveId}=store.createWave({goal:'develop'});
+  const assignee='main/developer';
+  org.ensureRequestedWorkers(waveId,org.policyGate.projectCoordinator('main'),[assignee],{},'main');
+  const task=store.createTask({waveId,projectId:'main',assignee,title:'develop',acceptanceCriteria:'deliver'});
+  await org.runWave(waveId);
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]).toContain('0 至 7 条本机候选');
+  const [artifact]=store.listArtifacts(task.taskId);
+  expect(artifact?.evidence).toBe('交付正文');
+  expect(org.buildWorkspaceSnapshot().recentTurnOutputs).toMatchObject([{text:'交付正文'}]);
+  const list=await readLibrary(org,{action:'list',scope:'project'},undefined,undefined,true);
+  expect(list).toMatchObject({candidates:Array.from({length:7},(_,i)=>({claim:'结论'+i,evidenceRef:artifact!.artifactId}))});
 });
 
 it('allows readers to finish while a device is busy and clears the private input on cancellation',async()=>{

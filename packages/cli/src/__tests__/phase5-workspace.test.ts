@@ -1826,6 +1826,35 @@ it('accepts a confirmation only with a body and removes the protocol line from s
   }finally{stop();}
 });
 
+it('accepts a trailing assessment once and hides lesson metadata in live updates, replay and delivery',async()=>{
+  const a=await setup(true,false);
+  const chunks:string[]=[], live:string[]=[];
+  const stop=a.org.subscribe({
+    onTransientDelta:d=>chunks.push(d.delta),
+    onPersistentEvent:e=>live.push(JSON.stringify(e.payload)),
+  });
+  try {
+    a.turns.mockImplementationOnce(async c=>{
+      const marker=c.prompt.match(/\[\[agora:done:task-[\w-]+\]\]/)![0];
+      const common={hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now()};
+      const text='已交付\n[[agora:lesson]] {"claim":"候选A","scope":"本机"}\n'+
+        '[[agora:lesson]] {"claim":"候选B","scope":"本机"}\n'+marker+'|passed';
+      for(const delta of [text.slice(0,7),text.slice(7,25),text.slice(25,-5),text.slice(-5)])
+        c.emit({...common,type:'message.delta',delta});
+      c.emit({...common,type:'message.final',text});
+      c.emit({...common,type:'turn.completed',finalText:text});
+    });
+    const r=await a.cli('auto','one delivery','--chief');
+    expect(a.turns).toHaveBeenCalledTimes(1);
+    expect(r.data.deliveries).toMatchObject([{status:'succeeded',evidence:'已交付',assessment:['passed']}]);
+    expect(chunks.join('').trim()).toBe('已交付');
+    expect(live.join('')).not.toMatch(/\[\[agora:|候选[AB]/);
+    const events=a.org.store.listEventsAfter(0);
+    expect(conversationPage('chief',events).filter(e=>e.turnId).map(e=>e.text)).toEqual(['已交付']);
+    expect(a.org.buildWorkspaceSnapshot().tasks[0]?.summary).toBe('已交付');
+  } finally {stop();}
+});
+
 it('rejects provisioning without an assignment and rolls back invalid batches before a single-turn dispatch', async()=>{
   const a=await setup(true);
   const errors:unknown[]=[];
