@@ -270,6 +270,7 @@ export interface StdioSpawnConfig {
   readonly args: readonly string[];
   readonly includeJsonRpcVersionField: boolean;
   readonly codexProfile?: JsonRpcTransportOptions['codexProfile'];
+  readonly claudeSandbox?: true;
   /** The engine's environment. The Daemon's own is used when it is left out. */
   readonly env?: NodeJS.ProcessEnv;
   readonly wire?: WireFormat;
@@ -353,6 +354,7 @@ export abstract class StdioSessionProviderBase<
         command: spawnConfig.command,
         args: spawnConfig.args,
         codexProfile: spawnConfig.codexProfile,
+        claudeSandbox: spawnConfig.claudeSandbox,
         cwd,
         ...(spawnConfig.env ? { env: spawnConfig.env } : {}),
         ...(spawnConfig.wire ? { wire: spawnConfig.wire } : {}),

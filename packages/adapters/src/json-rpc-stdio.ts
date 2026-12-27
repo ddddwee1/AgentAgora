@@ -8,7 +8,7 @@ import type { NativeRequestId } from '@agora/protocol';
 import { AdapterRpcError } from './contract.js';
 import { asRecord, isNativeRequestId, requestKey, toErrorMessage } from './protocol-utils.js';
 
-// Share both the configured names and their real paths between Seatbelt and Codex.
+// Use the same names and real paths for the outer guard and both native sandboxes.
 export function protectedProviderPaths() {
   const home=resolve(process.env.AGORA_HOME||join(homedir(),'.agora'));
   const base=existsSync(home)?realpathSync(home):home;
@@ -54,6 +54,7 @@ export interface JsonRpcTransportOptions {
   readonly command: string;
   readonly args: readonly string[];
   readonly cwd: string;
+  readonly claudeSandbox?: true;
   readonly codexProfile?: { readonly name: string; readonly definition: string };
   readonly env?: NodeJS.ProcessEnv;
   readonly wire?: WireFormat;
@@ -97,15 +98,23 @@ export class JsonRpcStdioTransport {
       options.spawnFn ??
       ((command, args, spawnOpts) => nodeSpawn(command, args, spawnOpts) as unknown as ChildProcess);
 
-    // Codex applies Seatbelt to each command. Wrapping its app-server here would
+    // Codex and Claude Code apply Seatbelt to each command. Wrapping their host would
     // make the second sandbox_apply fail with EPERM before even pwd can run.
     const profile = options.codexProfile;
     if (profile && options.args[0] !== 'app-server') throw new Error('Expected Codex app-server');
+    if (options.claudeSandbox) {
+      const args = options.args;
+      if (profile || options.wire !== 'claude-stream' || args[0] !== '-p' ||
+          !args.includes('--strict-mcp-config') || !args.includes('--await-initialize') ||
+          args[args.indexOf('--setting-sources') + 1] !== '' ||
+          args[args.indexOf('--initialize-fields') + 1] !== 'settings')
+        throw new Error('Expected a managed Claude Code session');
+    }
     const invocation = profile ? {
       command: options.command,
       args: [...options.args, '-c', 'permissions.' + profile.name + '=' + profile.definition,
         '-c', 'default_permissions=' + JSON.stringify(profile.name)],
-    } : options.spawnFn ? options : providerInvocation(options.command,options.args);
+    } : options.spawnFn || options.claudeSandbox ? options : providerInvocation(options.command,options.args);
     this.child = spawnFn(invocation.command, invocation.args, {
       cwd: options.cwd,
       env: options.env ?? process.env,

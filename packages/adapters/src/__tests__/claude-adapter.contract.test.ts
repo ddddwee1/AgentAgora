@@ -9,9 +9,13 @@ import { describe, expect, it, onTestFinished } from 'vitest';
 import { ClaudeCodeAdapter } from '../claude/claude-adapter.js';
 import { claudeEnvironment, claudeSessionVariables, gitRules, projectInstructions, realTarget, refusal } from '../claude/claude-event-mapper.js';
 import { AdapterCapabilityError } from '../contract.js';
-import type { JsonObject } from '../json-rpc-stdio.js';
+import { protectedProviderPaths, type JsonObject } from '../json-rpc-stdio.js';
 import { parseClaudeCatalog, readClaudeModels } from '../model-catalog.js';
 import { createFakeSpawn, type FakeServerConnection } from './fake-stdio-process.js';
+
+const fileGuard = (paths: string[]) => paths.flatMap(p => [
+  'Read(/'+p+')','Read(/'+p+'/**)','Edit(/'+p+')','Edit(/'+p+'/**)',
+]);
 
 const CWD = '/srv/projects/demo/.agora/worktrees/task-1';
 
@@ -101,18 +105,21 @@ describe('ClaudeCodeAdapter', () => {
     // The outer session's variables and the Daemon's NODE_OPTIONS stay behind. The user's own choices pass.
     expect(conn.options.env).toEqual({ PATH: '/usr/bin', HOME: '/srv/home', CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' });
     const init = conn.received[0]!.request as JsonObject;
+    const protectedPaths = ['/srv/home/.claude/.credentials.json', '/srv/home/.claude/.credentials.json.sealed',
+      '/srv/home/.claude.json', '/srv/home/.claude.json.backup', '/srv/home/.claude/.claude.json', '/srv/home/.claude/.claude.json.backup',
+      '/srv/home/.claude/backups', '/srv/home/.config/anthropic', ...protectedProviderPaths()];
     expect(init).toMatchObject({
       subtype: 'initialize', appendSystemPrompt: 'You are core/a.',
-      mcpServers: { agora: { type: 'stdio', command: '/usr/bin/node', args: ['bridge.js'], env: { AGORA_AGENT_TOKEN: KEY }, alwaysLoad: true } },
+      mcpServers: { agora: { type: 'stdio', command: '/usr/bin/sandbox-exec',
+        args: ['-p', expect.stringContaining('/operator'), '/usr/bin/node', 'bridge.js'],
+        env: { AGORA_AGENT_TOKEN: KEY }, alwaysLoad: true } },
       settings: {
         sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, failIfUnavailable: true,
           network: { allowedDomains: ['*'] },
           // Credentials are readable, as to Codex, the keychain too: all but the files and variables of Claude Code's own sign-in.
           credentials: { preset: 'none', envVars: expect.arrayContaining([{ name: 'CLAUDE_CODE_OAUTH_TOKEN', mode: 'deny' },
             { name: 'ANTHROPIC_API_KEY', mode: 'deny' }]) },
-          filesystem: { allowWrite: [], denyRead: ['/srv/home/.claude/.credentials.json', '/srv/home/.claude/.credentials.json.sealed',
-            '/srv/home/.claude.json', '/srv/home/.claude.json.backup', '/srv/home/.claude/.claude.json', '/srv/home/.claude/.claude.json.backup', '/srv/home/.claude/backups',
-            '/srv/home/.config/anthropic'] } },
+          filesystem: { allowWrite: [], denyRead: protectedPaths, denyWrite: protectedPaths } },
         permissions: { allow: ['Read', 'WebSearch', 'WebFetch', 'mcp__agora'], additionalDirectories: [] },
       },
     });
@@ -121,10 +128,7 @@ describe('ClaudeCodeAdapter', () => {
     // File tools never write Git's own files, in the copy or below it, and never read the sign-in.
     expect(((init.settings as JsonObject).permissions as JsonObject).deny).toEqual(['Edit(**/.[gG][iI][tT])', 'Edit(**/.[gG][iI][tT]/**)',
       'Edit(/' + CWD + '/**/.[gG][iI][tT])', 'Edit(/' + CWD + '/**/.[gG][iI][tT]/**)',
-      ...['/srv/home/.claude/.credentials.json', '/srv/home/.claude/.credentials.json.sealed', '/srv/home/.claude.json',
-        '/srv/home/.claude.json.backup', '/srv/home/.claude/.claude.json', '/srv/home/.claude/.claude.json.backup', '/srv/home/.claude/backups',
-        '/srv/home/.config/anthropic']
-        .flatMap((path) => ['Read(/' + path + ')', 'Read(/' + path + '/**)'])]);
+      ...fileGuard(protectedPaths)]);
     expect(opened).toMatchObject({ confirmedModel: 'claude-opus-5-6', resumed: false,
       capabilities: { engineKind: 'claude-code', engineVersion: '2.1.358', verifiedWriteIsolation: 'configured', verifiedReadIsolation: 'advisory' } });
     await adapter.closeSession('ws-1:core/a');
@@ -137,15 +141,13 @@ describe('ClaudeCodeAdapter', () => {
     const conn = connections[0]!;
     expect(conn.args).toEqual(expect.arrayContaining(['--permission-mode', 'default', '--resume', 'f2f6c7f4-0000-4000-8000-000000000001']));
     expect(conn.args).not.toContain('--session-id');
+    const protectedPaths = ['/srv/claude/.credentials.json', '/srv/claude/.credentials.json.sealed',
+      '/srv/home/.claude.json', '/srv/home/.claude.json.backup', '/srv/claude/.claude.json', '/srv/claude/.claude.json.backup',
+      '/srv/claude/backups', '/srv/home/.config/anthropic', ...protectedProviderPaths()];
     expect((conn.received[0]!.request as JsonObject).settings).toMatchObject({
-      sandbox: { filesystem: { denyWrite: [CWD], denyRead: ['/srv/claude/.credentials.json', '/srv/claude/.credentials.json.sealed',
-        '/srv/home/.claude.json', '/srv/home/.claude.json.backup', '/srv/claude/.claude.json', '/srv/claude/.claude.json.backup', '/srv/claude/backups',
-        '/srv/home/.config/anthropic'] },
+      sandbox: { filesystem: { denyWrite: [CWD, ...protectedPaths], denyRead: protectedPaths },
         network: { allowedDomains: ['*'] }, credentials: { preset: 'none' } },
-      permissions: { allow: ['Read', 'WebSearch', 'WebFetch'], deny: ['Edit', 'Write', 'NotebookEdit',
-        ...['/srv/claude/.credentials.json', '/srv/claude/.credentials.json.sealed', '/srv/home/.claude.json',
-          '/srv/home/.claude.json.backup', '/srv/claude/.claude.json', '/srv/claude/.claude.json.backup', '/srv/claude/backups',
-          '/srv/home/.config/anthropic'].flatMap((path) => ['Read(/' + path + ')', 'Read(/' + path + '/**)'])] },
+      permissions: { allow: ['Read', 'WebSearch', 'WebFetch'], deny: ['Edit', 'Write', 'NotebookEdit', ...fileGuard(protectedPaths)] },
     });
     expect(opened).toMatchObject({ nativeSessionId: 'f2f6c7f4-0000-4000-8000-000000000001', resumed: true });
     await adapter.closeSession('ws-1:core/a');

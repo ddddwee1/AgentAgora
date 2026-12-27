@@ -10,7 +10,7 @@ import type {
   TokenUsageBreakdown,
   UserInputQuestion,
 } from '@agora/protocol';
-import type { JsonObject } from '../json-rpc-stdio.js';
+import { providerInvocation, type JsonObject } from '../json-rpc-stdio.js';
 import { asNonEmptyString, asNumber, asRecord, asRecords, asString } from '../protocol-utils.js';
 
 /** Tools a member gets. MCP tools come from the session's MCP servers and need no entry here. */
@@ -52,7 +52,7 @@ export function mapMcpServersToClaude(servers: readonly McpServerSpec[]): JsonOb
   for (const server of servers) {
     if (server.transport === 'stdio') {
       result[server.name] = {
-        type: 'stdio', command: server.command, args: [...server.args], env: { ...server.env },
+        type: 'stdio', ...providerInvocation(server.command, server.args), env: { ...server.env },
         // The Daemon gives a short catalog of its own tools. They are never deferred behind a tool search.
         ...(server.name === 'agora' ? { alwaysLoad: true } : {}),
       };

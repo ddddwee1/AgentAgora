@@ -56,6 +56,7 @@ export function operation(name:string, input?:unknown) {
 
 export function failureCategory(message?:unknown) {
   const s=typeof message==='string'?message:'';
+  if (/sandbox-exec:\s*sandbox_apply:\s*Operation not permitted/i.test(s)) return '系统沙箱启动失败';
   if (/POLICY_FORBIDDEN|permission denied|EACCES|无权限/i.test(s)) return '权限受限';
   if (/not found|ENOENT|未找到/i.test(s)) return '资源缺失';
   if (/INVALID_|invalid argument|参数/i.test(s)) return '参数不符';

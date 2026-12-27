@@ -17,7 +17,7 @@ import {
   type SteerTurnResult,
 } from '../contract.js';
 import { evaluateIsolationCapabilities } from '../isolation.js';
-import type { JsonObject, JsonRpcStdioTransport } from '../json-rpc-stdio.js';
+import { protectedProviderPaths, type JsonObject, type JsonRpcStdioTransport } from '../json-rpc-stdio.js';
 import { claudeModelCatalog } from '../model-catalog.js';
 import {
   addTokenBreakdowns,
@@ -102,7 +102,7 @@ interface ClaudeSessionState extends StdioSessionState<ActiveClaudeTurn, Pending
  *
  * Each session is one `claude -p` process. Its settings, the Agora MCP server and the system prompt reach it on stdin in
  * the first message, so that the member's token never shows in the process list. Bash runs in Claude Code's sandbox;
- * edits outside the task's copy and network access are refused by the session itself, before Agora's approvals.
+ * native file tools have separate rules and stdio MCP processes keep their own Seatbelt guard.
  */
 export class ClaudeCodeAdapter extends StdioSessionProviderBase<
   ClaudeCodeAdapterOptions,
@@ -145,6 +145,7 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
       includeJsonRpcVersionField: false,
       env: claudeEnvironment(this.options.env),
       wire: 'claude-stream',
+      claudeSandbox: true,
     };
   }
 
@@ -157,7 +158,7 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
     const readOnly = input.permissionMode === 'plan';
     const { writableRoots } = input.principal.fileScope;
     const extraRoots = readOnly ? [] : writableRoots.filter((root) => root !== cwd);
-    const signIn = claudeSignIn(this.options.env ?? process.env);
+    const protectedPaths = [...claudeSignIn(this.options.env ?? process.env), ...protectedProviderPaths()];
     const agora = input.autoApproveDelivery && input.mcpServers.some((s) =>
       s.name === 'agora' && s.transport === 'stdio' && !!s.env?.AGORA_AGENT_TOKEN);
     const response = await transport.request<JsonObject>('initialize', {
@@ -166,7 +167,11 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
       settings: {
         sandbox: {
           enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, failIfUnavailable: true,
-          filesystem: { ...(readOnly ? { denyWrite: [cwd] } : { allowWrite: extraRoots }), denyRead: signIn },
+          filesystem: {
+            ...(!readOnly && { allowWrite: extraRoots }),
+            denyRead: protectedPaths,
+            denyWrite: readOnly ? [cwd, ...protectedPaths] : protectedPaths,
+          },
           // The network is open, as it is to Codex: the sandbox keeps a member's writes in its copy, not its requests.
           network: { allowedDomains: ['*'] },
           // So are credentials such as SSH keys and those of cloud command lines, as with Codex. Claude Code's own sign-in
@@ -176,9 +181,10 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
         permissions: {
           // Reading and the web stay open, as with the other engines; read isolation is advisory.
           allow: [...CLAUDE_OPEN_TOOLS, ...(agora ? ['mcp__agora'] : [])],
-          // The file tools run outside the sandbox: they are kept from the sign-in by rules.
+          // Claude runs its own file tools outside the Bash sandbox. Apply the same boundary there.
           deny: [...(readOnly ? ['Edit', 'Write', 'NotebookEdit'] : gitRules([cwd, ...extraRoots])),
-            ...signIn.flatMap((path) => ['Read(/' + path + ')', 'Read(/' + path + '/**)'])],
+            ...protectedPaths.flatMap(path => ['Read','Edit'].flatMap(tool =>
+              [tool + '(/' + path + ')', tool + '(/' + path + '/**)']))],
           ...(readOnly ? {} : { additionalDirectories: extraRoots }),
         },
       },

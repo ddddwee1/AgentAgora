@@ -2189,6 +2189,20 @@ it('publishes safe, live operations, even on reattach, without echoing tool outp
   expect(a.org.buildWorkspaceSnapshot().tasks[0]?.activity).toBeUndefined();
 });
 
+it('distinguishes a sandbox startup failure from a rejected file operation without exposing output', async () => {
+  const a=await setup(true);
+  a.turns.mockImplementationOnce(async c=>{
+    const base={hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now()};
+    c.emit({...base,type:'tool.completed',source:'native',toolName:'Bash',toolCallId:'pwd',status:'error',
+      errorMessage:'Exit code 71\nsandbox-exec: sandbox_apply: Operation not permitted. private details'});
+    c.emit({...base,type:'turn.completed',finalText:'report'});
+  });
+  await a.cli('auto','inspect','--chief');
+  const ev=a.org.store.listEventsPage(0,a.org.store.getLatestWorkspaceSeq(),200).events.find(e=>e.eventType==='turn.tool_completed');
+  expect(ev?.payload.reason).toBe('系统沙箱启动失败');
+  expect(JSON.stringify(ev)).not.toContain('private');
+});
+
 it('shows each tool result alongside pending work when calls overlap', async () => {
   const a = await setup(true);
   const phases: string[] = [];
