@@ -611,6 +611,7 @@ export class AgoraOrchestrator {
     this.conversation = { agentId, goal, waveId, readOnly };
     try {
       const result = await this.dispatchCoordinationTurn(agentId, {
+        readOnly,
         scopes: ['root', 'council'],
         prompt: fresh => '[CHAT] ' + action + ' Projects=' + JSON.stringify(projects) + '\n' +
           (fresh && actor ? this.priorExchange(agentId,actor,goal) : '') + '当前用户消息\n' + goal,
@@ -1322,16 +1323,20 @@ export class AgoraOrchestrator {
   ) {
     this.scheduler.touchResidentSession(hostSessionId, { hasPendingApproval: true });
     const automatic = (binding.permissionMode ?? this.config.runtime.defaultPermissionMode) === 'yolo';
-    // A read-only session asks before anything that may change files outside the engine sandbox.
-    // Reading a file and calling a tool stay automatic. Tools check the role and the task themselves.
-    const unclear = event.command !== undefined ? !isQuery(event.command)
+    const session = this.sessions.boundSessions.get(hostSessionId);
+    // Coordination has no repository lease, even in ordinary yolo chat. That
+    // restricts the engine's file tools independently of per-command consent.
+    const automaticCommand = automatic && (session?.sessionProfile === 'coord' || session?.sessionProfile === 'task_coord') &&
+      (event.kind === 'command' || event.kind === 'other') && !!event.command?.trim();
+    const unclear = event.command !== undefined ? !automaticCommand && !isQuery(event.command)
       : event.kind === 'file_change' || (event.kind === 'command' && !/^(?:Run mcp_|MCP Tool )/.test(event.summary));
-    const outside = automatic && unclear && !!this.sessions.boundSessions.get(hostSessionId)?.readOnlySession;
+    const outside = automatic && unclear && !!session?.readOnlySession;
     const ask = !automatic || outside;
     const approval = this.approvalHub.recordNativeToolApproval({
       attemptId, hostSessionId, nativeRef: event.ref,
       // The user decides about what will run, not about the title that the engine gave it.
-      summary: (outside ? '只读会话申请在沙箱外执行 · ' : '') + (ask ? approvalText(event, files, hostSessionId.slice(this.workspaceId.length + 1)) : event.summary),
+      summary: (outside ? '只读会话申请在沙箱外执行 · ' : '') +
+        (ask || automaticCommand ? approvalText(event, files, hostSessionId.slice(this.workspaceId.length + 1)) : event.summary),
       options: event.options, timeoutMs: this.approvalTimeoutMs,
     });
     // Nobody answered the last question of this turn in time. Do not let every further one wait as well.

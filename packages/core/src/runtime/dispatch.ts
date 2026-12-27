@@ -1173,6 +1173,7 @@ export class TurnDispatcher {
     agentId: string,
     input: {
       readonly waveId?: string;
+      readonly readOnly?: boolean;
       readonly prompt: string | ((freshSession: boolean) => string);
       readonly scope?: string;
       readonly scopes?: readonly string[];
@@ -1282,9 +1283,10 @@ export class TurnDispatcher {
       };
       sessions.activeCoordinationExecutions.set(turnId, activeCoord);
       const prior = sessions.boundSessions.get(hostSessionId);
-      const isReadOnlyWave = Boolean(input.waveId && store.getSetting('readOnly.wave:' + input.waveId));
+      // A direct chat can be explicitly read-only before the first delegation creates a Wave.
+      const isReadOnly = input.readOnly || Boolean(input.waveId && store.getSetting('readOnly.wave:' + input.waveId));
       const isolationContext: SessionIsolationContext = {
-        profile:isReadOnlyWave ? 'coord_readonly' : 'coord',
+        profile:isReadOnly ? 'coord_readonly' : 'coord',
         scopeId:(input.waveId ? 'wave:' + input.waveId : 'direct') + '|scopes:' + [...allowedCoordScopes].sort().join(','),
       };
       const bound = await sessions.ensureSessionOpenWithReservedSlot(principal, binding, provider,

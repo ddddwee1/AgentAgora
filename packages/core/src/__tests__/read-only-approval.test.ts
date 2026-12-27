@@ -29,7 +29,67 @@ function workspace(approvalTimeoutMs = 60_000, runtime = '{}') {
 const command = (line: string) => ({ title: line, kind: 'execute', rawInput: { CommandLine: line, BypassSandbox: true } });
 
 describe('a command outside the engine sandbox', () => {
-  it('runs without a question in a read-only session only when it is plainly a query', async () => {
+  it('allows each command in ordinary Chief chat without granting a permanent permission', async () => {
+    const {engine, say, approvals} = workspace(500);
+    engine.plan({asks:[command('python3 check.py'),command('python3 verify.py')]});
+    expect(await say({})).toMatchObject({status:'turn.completed'});
+    expect(engine.answers()).toEqual([['python3 check.py','allow'],['python3 verify.py','allow']]);
+    expect(approvals()).toHaveLength(2);
+    for (const record of approvals()) expect(record).toMatchObject({
+      decidedBy:'user:auto',decisionState:'decided',decision:'allow_once',
+    });
+  });
+
+  it('honors explicit read-only in the middle of ordinary chats before any wave exists', async () => {
+    const {engine, say, approvals} = workspace(400);
+    engine.plan({asks:[command('python3 check.py')]});
+    await say({});
+    await say({readOnly:true});
+    await say({});
+    expect(engine.answers().map(([,result])=>result)).toEqual(['allow','deny','allow']);
+    expect(approvals().filter(record=>record.decisionState==='expired')).toHaveLength(1);
+  });
+
+  it('applies the same policy when Chief coordinates its own task without a repository lease', async () => {
+    const {engine, org, approvals} = workspace(500);
+    const {waveId} = org.store.createWave({goal:'coordinate'});
+    const task = org.store.createTask({waveId,projectId:'core',assignee:'chief',
+      title:'coordinate',acceptanceCriteria:'report progress',targetDir:null});
+    org.store.setSetting('chiefTask:' + task.taskId,true);
+    engine.plan({asks:[command('python3 check.py')]});
+    await org.runWave(waveId);
+    expect(engine.answers()).toEqual([['python3 check.py','allow']]);
+    expect(approvals()).toMatchObject([{decidedBy:'user:auto',decision:'allow_once'}]);
+    expect(org.store.getTask(task.taskId)?.targetDir).toBeNull();
+  });
+
+  it('keeps read-only wave coordination restricted for other team members', async () => {
+    const {engine, org} = workspace(400);
+    engine.plan({asks:[command('python3 check.py')]});
+    for (const restricted of [false,true]) {
+      const {waveId} = org.store.createWave({goal:'report'});
+      if (restricted) org.store.setSetting('readOnly.wave:' + waveId,true);
+      await org.dispatchCoordinationTurn('core/pm',{waveId,scope:'project:core',prompt:'report'});
+    }
+    expect(engine.answers().map(([,result])=>result)).toEqual(['allow','deny']);
+  });
+
+  it('leaves an ordinary chat in plan mode subject to approval', async () => {
+    const {engine, say} = workspace(400, '{ defaultPermissionMode: plan }');
+    engine.plan({asks:[command('python3 check.py')]});
+    await say({});
+    expect(engine.answers()).toEqual([['python3 check.py','deny']]);
+  });
+
+  it('keeps file edits and requests without a command under review in Chief chat', async () => {
+    const {engine, say} = workspace(400);
+    engine.plan({asks:[{title:'Edit notes',kind:'edit'}, {title:'Missing command',kind:'execute'},
+      command('python3 check.py')]});
+    await say({});
+    expect(engine.answers().map(([,result])=>result)).toEqual(['deny','deny','allow']);
+  });
+
+  it('runs without a question in an explicitly read-only session only when it is plainly a query', async () => {
     const { engine, org, say, approvals } = workspace();
     engine.plan({ asks: [command('git -C ../other status --short'), command("ssh host 'uptime'"),
       { title: 'File ../other/a.txt', kind: 'read', rawInput: { Path: '/other/a.txt' } }, { title: 'Run mcp_agora_agora_context', kind: 'execute', rawInput: { view: 'tasks' } },

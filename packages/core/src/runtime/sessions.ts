@@ -38,6 +38,7 @@ export type SessionProfile =
   | 'setup'
   | 'consult'
   | 'task_exec'
+  | 'task_coord'
   | 'task_readonly'
   | 'coord_readonly'
   | 'coord';
@@ -357,12 +358,16 @@ export class SessionRegistry {
     const desiredCwd = writable ?? fileScope.projectRoots[0]!;
     const canonicalDesiredCwd = canonicalCwd(desiredCwd);
 
+    const coordinatingChief = task && freshPrincipal.role === 'chief' && !task.targetDir && !writable && !task.readOnly &&
+      task.repoWrite !== false && automatic && !isConsultTask && !setupOnly &&
+      !this.host.store.getSetting('readOnly.wave:' + task.waveId) &&
+      this.host.store.getSetting('chiefTask:' + task.taskId) === true;
     const sessionProfile: SessionProfile = setupOnly
       ? 'setup'
       : isolationContext
         ? isolationContext.profile
         : contextTaskId
-          ? (isConsultTask ? 'consult' : readOnlySession ? 'task_readonly' : 'task_exec')
+          ? (isConsultTask ? 'consult' : coordinatingChief ? 'task_coord' : readOnlySession ? 'task_readonly' : 'task_exec')
           : readOnlySession
               ? 'coord_readonly'
               : 'coord';
@@ -381,7 +386,7 @@ export class SessionRegistry {
       ].filter(Boolean).join('\n') : roleInstructions(freshPrincipal, binding.systemPrompt),
       contextTaskId && !isConsultTask && '任务中进度不算交付。未完请在本轮继续做，确需换轮用 agora_collaborate(action=continue,text=下一步)，受阻用 blocked 提问，先由委派人答复。涉及用户决策或授权须逐级询问，不能代替用户同意。taskIds 仅确认派单。只有 agora_context(view=tasks) 返回 phase=running 才能报告已启动。必要结果会自动送达，勿轮询。',
       !isConsultTask && !setupOnly && '独立任务分次派单，谁先交付就先推进，不追加 wait。仅联合验收等确有依赖时一起等。复用同版本调查、构建和检查，复审聚焦改动与遗留风险。共享资源按需声明，别名勿含敏感信息。按文件分工，共用文件先约定一人整合。scopeDir 相同可并行，父子目录排队。远端实验和临时构建传 repoWrite:false。需独立分支且允许本地提交才用 worktree:true。',
-      task && freshPrincipal.role==='chief' && !writable && !task.readOnly && task.repoWrite!==false && automatic &&
+      coordinatingChief &&
         '本轮仅协调，无仓库锁。可以委派写入，亲自改仓时用 continue 加 repoWrite:true 切换下一轮，汇总用 false。',
       scratch && '本地项目只读，源码根目录 ' + JSON.stringify(source) + '。当前目录是本任务专属临时目录，脚本与构建放在这里，任务结束自动清理。可按用户授权执行远端操作。不得修改本地项目、提交、推送或向下授予仓库写权限。',
       contextTaskId && !isConsultTask && '分工只写目标、范围、验收和材料引用。实现者可直接邀同伴 review，发现问题用 message 尽早反馈，修复后用 followUp 指向上次任务复核增量，分歧才请负责人裁决。复用可核实的构建和测量，先小样对照，再完整验收。长命令合批，避免轮询。交付先简述结论、变更、证据与遗留问题，长报告按需引用。',
