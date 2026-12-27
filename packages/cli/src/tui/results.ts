@@ -1,3 +1,4 @@
+import { kbReceipt } from './kb-results.js';
 import type { MemberModel, Task, TaskStatus, WaveRunSummary } from '@agora/protocol';
 
 export const taskLabels: Record<TaskStatus, string> = {
@@ -62,6 +63,7 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   if (!result || typeof result !== 'object') return text;
   if (result.startupError) return result.startupError;
   if (result.turnError) return focused === 'chief' && !args.includes('--wave') ? '' : result.turnError;
+  if (args[0] === 'kb' || (args[0] === 'library' && result.cache)) return kbReceipt(args, result, text);
   if (args[0] === 'library') {
     if(result.preview) return ['仅预览，尚未发送 · '+result.sourceId+' · '+result.preview.action,
       JSON.stringify(result.preview.body,null,2),result.technical,

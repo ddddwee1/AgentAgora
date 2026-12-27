@@ -1,4 +1,4 @@
-import { assessmentPage } from '@agora/core';
+import { assessmentPage, hasExchange } from '@agora/core';
 import { createHash, randomUUID } from 'node:crypto';
 import type { AgentPrincipal } from '@agora/protocol';
 import { formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
@@ -54,17 +54,20 @@ export class RoleScopedMcpRouter {
     if (!task) {
       if (this.idleConsultations(principal)) return sessionCatalog(role,'consult');
       return sessionCatalog(role,role === 'worker' ? 'idle' : 'normal',{
-        configure:this.managesTeam(role), frozen, saveDocument:org.canSaveDocument(agentId),
+        configure:this.managesTeam(role), frozen, saveDocument:org.canSaveDocument(agentId), exchange:hasExchange(),
       });
     }
-    const verify = !!org.parallel.state(task.taskId)?.verify;
+    const parallel = org.parallel.state(task.taskId);
+    const verify = !!parallel?.verify;
     if (store.getSetting('consult:' + task.taskId)) return sessionCatalog(role,'consult',{verify,pages:!!store.getSetting('kb.wave:'+task.waveId)});
     const readOnly = org.isReadOnlyTask(task);
+    const exchange = hasExchange();
     return sessionCatalog(role,readOnly ? 'readonly' : 'task',{
-      library:role!=='chief' && hasLibrary(org.parallel.state(task.taskId) ? task.targetDir ?? undefined :
-        store.getProject(task.projectId)?.rootDir, org.workspaceId, task.projectId),
+      exchange, readOnlyLibrary:exchange && (!!parallel || store.getSetting<string[]>('org.frozen')?.includes(task.projectId)),
+      library:role!=='chief' && (exchange || hasLibrary(parallel ? task.targetDir ?? undefined :
+        store.getProject(task.projectId)?.rootDir, org.workspaceId, task.projectId)),
       repoWrite:task.repoWrite, verify, frozen, checks:taskChecks(store,task,readOnly), saveDocument:org.canSaveDocument(agentId,task),
-      commit:!readOnly && task.repoWrite !== false && (verify || !!store.getSetting('narrowScope:'+task.taskId) || !!org.parallel.state(task.taskId)),
+      commit:!readOnly && task.repoWrite !== false && (verify || !!store.getSetting('narrowScope:'+task.taskId) || !!parallel),
     });
   }
 

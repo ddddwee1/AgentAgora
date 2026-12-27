@@ -6,8 +6,9 @@ import type { AgentPrincipal } from '@agora/protocol';
 import type { AgoraOrchestrator } from './orchestrator.js';
 import { AgoraCoreError } from './errors.js';
 import { conflict, deny, invalid } from './support.js';
+import { runExchange } from './exchange/bridge.js';
 import { localBytes, localIndex, localRoot, projectRoot, validPath } from './library-files.js';
-import { libraryHome, libraryRegistry } from './library-registry.js';
+import { exchangeEnabled, libraryHome, libraryRegistry } from './library-registry.js';
 import { candidates, resolveCandidate } from './knowledge/candidates.js';
 import { assess, linkSubmission } from './knowledge/assessment.js';
 import { draftMaterial, proposalMaterial } from './knowledge/material.js';
@@ -20,19 +21,50 @@ let active = 0;
 
 const commons = (home:string) => resolve(process.env.AGORA_COMMONS_DIR || join(home, 'commons'));
 
+export const hasExchange = () => exchangeEnabled(libraryHome());
+
 // Discovery only. Reads still validate the actual project, checkout and file.
 export function hasLibrary(root?: string, workspace = '', project = '') {
   const home = libraryHome();
+  if (exchangeEnabled(home)) return true;
   if (existsSync(commons(home)) || root && ['knowledge','skills','tools'].some(section => existsSync(join(root,'.agora',section)))) return true;
   try { return libraryRegistry(home, workspace, project).sources.length > 0; }
   catch { return true; } // Let the query report a malformed policy without breaking the entire tool menu.
+}
+
+// Keep model input and Remote navigation separate from local CLI-only operations
+// such as confirming a send, accepting an amendment and restoring a version.
+const agentFields = new Map<string,string[]>([
+  ['search',['query','tag','scope','limit']],
+  ['read',['id','offset','limit','ref','scope']],
+  ['write',['id','expected','title','content','tags','scope','kind','target','base','localOnly']],
+  ['push',['id','expected']],
+  ['feedback',['id','vote','hardware']],
+]);
+
+function exchangeArgs(action:string,args:Record<string,unknown>,localAccess:boolean) {
+  if (action==='sources') return {action};
+  const scope = !localAccess || args.scope==='shared' ? 'shared' : undefined;
+  if (action==='read') {
+    const {id,docId,path,ref,offset,limit,sourceId} = args;
+    const oldPath=typeof path==='string' ? path.replace(/^knowledge\/(.+)\.md$/,'$1') : undefined;
+    const legacy=typeof sourceId==='string' && typeof docId==='string' ? 'agora://'+sourceId+'/'+docId : docId;
+    return {action,id:id ?? legacy ?? oldPath,ref,offset,limit,scope};
+  }
+  if (action==='search' || action==='list') {
+    const {query,tag,limit} = args;
+    return {action,query,tag,limit,scope};
+  }
+  if (!localAccess) deny('远程只可读取共享缓存');
+  const {workspaceId,projectId,operatorId,commandId,exchange,remoteRead,...params} = args;
+  return params;
 }
 
 // The caller chooses a scope and an optional registered library ID.
 export async function readLibrary(org: AgoraOrchestrator, args: Record<string,unknown>, actor?: AgentPrincipal, connection?: AbortSignal, operator = false) {
   if (active >= 8) conflict('LIBRARY_BUSY', '资料查询繁忙，请稍后重试');
   const actionName = String(args.action ?? (args.path != null ? 'read' : 'list'));
-  const network = actionName === 'sync' || actionName === 'assess' || memberActions.has(actionName);
+  const network = args.exchange === true || ['push','feedback','sync','assess'].includes(actionName) || memberActions.has(actionName);
   const signal = AbortSignal.any([org.librarySignal(actor?.agentId), AbortSignal.timeout(network ? 30000 : 8000), ...(connection ? [connection] : [])]);
   active++;
   try {
@@ -62,9 +94,6 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
   const scope = args.scope ?? (dismiss ? 'project' : sharedOnly || (search || args.ref) && !args.projectId ? 'shared' : 'project');
   if (dismiss && scope !== 'project') invalid('INVALID_SCOPE', '候选处理仅适用于项目范围');
 
-  if (args.commitSha !== undefined || args.version !== undefined || args.root !== undefined || args.remote !== undefined)
-    invalid('INVALID_LIBRARY_REF', '共享库只接受已登记来源和搜索结果返回的 ref');
-  if (scope !== 'shared' && scope !== 'project' && scope !== 'local') invalid('INVALID_SCOPE','请选择 shared、project 或 local');
   const task = caller && org.getActiveExecutionContextForAgent(caller.agentId);
   const assigned = caller?.projectId ?? (task && org.store.getTask(task.taskId)?.projectId);
   const choices = !assigned && !args.projectId ? org.store.listProjects('active') : [];
@@ -78,7 +107,7 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
         !org.canSaveDocument(caller.agentId,live) || org.parallel.state(live.taskId)?.verify ||
         org.getActiveExecutionContextForAgent(caller.agentId)?.attemptId!==task.attemptId ||
         org.store.getSetting<string[]>('org.frozen')?.includes(live.projectId))
-      deny('仅执行可写任务的 Chief 可以同步或提交知识草稿');
+      deny('仅执行可写任务的 Chief 可以同步、写稿、推送或反馈');
     org.policyGate.assertPrincipalActive(caller);
   };
   const query = String(args.query ?? '').trim().toLowerCase();
@@ -89,6 +118,69 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
   const home = libraryHome();
   const project = projectId ? org.store.getProject(projectId) : undefined;
   if (projectId && project?.status !== 'active') deny('项目不可用');
+  if (exchangeEnabled(home)) {
+    // Only the authenticated local CLI can use operator actions. No request field
+    // can upgrade a model or a Remote reader to that role.
+    const local = operator && !actor;
+    if (typeof action !== 'string') invalid('INVALID_LIBRARY_ACTION','请指定知识操作');
+    if (caller && assigned && assigned !== projectId) deny('请使用当前任务所属项目');
+    if (local && args.exchange !== true && (dismiss || action === 'list' && args.scope === 'project')) {
+      if (!projectId) invalid('MISSING_PROJECT','请用 --project 选择项目');
+      if (dismiss) {
+        if (typeof args.candidateId !== 'string') invalid('INVALID_CANDIDATE','请指定候选 ID');
+        return {scope,projectId,action,candidate:resolveCandidate(org.store,projectId,args.candidateId,'dismissed',
+          typeof args.message==='string' ? args.message : undefined)};
+      }
+      return {scope,projectId,action,files:[],candidates:candidates(org.store,projectId,query,args.all===true)};
+    }
+    const read = ['sources','search','read','list'].includes(action);
+    if (caller) {
+      if (!task && caller.role !== 'chief') deny('请在当前任务中查阅知识');
+      const fields = agentFields.get(action);
+      if (!fields || Object.keys(args).some(k => !['action','projectId','commandId',...fields].includes(k)))
+        deny('知识工具仅支持 search、read、write、push、feedback，请使用当前动作的参数');
+    } else if (!read && (!local || args.exchange !== true)) {
+      deny('该操作仅可通过本机 agora kb 执行');
+    }
+    if (!local && !actor && (args.scope && args.scope !== 'shared' || args.view != null || args.all != null))
+      deny('远程只可读取共享缓存');
+    if (read && args.scope !== undefined && args.scope !== 'shared')
+      invalid('INVALID_SCOPE','查询已发布版请用 scope=shared，同时查个人稿件请省略 scope');
+    if (args.view !== undefined && !['effective','raw'].includes(String(args.view)))
+      invalid('INVALID_VIEW','请使用 agora kb show 或 history 查看工作稿与历史');
+    const guard = () => {
+      signal.throwIfAborted();
+      const current = projectId && org.store.getProject(projectId);
+      if (!exchangeEnabled(home) || project && (!current || current.status !== 'active' ||
+        project.epoch !== current.epoch || project.rootDir !== current.rootDir)) stale();
+      if (caller) {
+        org.policyGate.assertPrincipalActive(caller);
+        if (task && org.getActiveExecutionContextForAgent(caller.agentId)?.attemptId !== task.attemptId) stale();
+        if (!read) {
+          assertWriter();
+          if (assigned !== projectId || projectRoot(org, projectId, caller).checkout === 'worktree')
+            deny('临时副本请通过本机候选交付');
+        }
+      }
+    };
+    guard();
+    const params = exchangeArgs(action,args,local || !!actor);
+    const result = await runExchange({home,workspace:org.workspaceId,project:projectId,projectEpoch:project?.epoch,
+      operator:local,agent:!!actor,signal,guard},params);
+    guard();
+    if (!result || typeof result !== 'object') invalid('EXCHANGE_RESPONSE','知识服务响应无效');
+    if (action === 'sources') return {...result,exchange:true};
+    if ((local || caller) && args.scope !== 'shared' && projectId && (search || action === 'read')) {
+      const related = search ? candidates(org.store,projectId,query) :
+        candidates(org.store,projectId,'').filter(c=>'id' in result && c.relatedId===result.id);
+      if (related.length) return {...result,localCandidates:related.slice(0,10)};
+    }
+    return result;
+  }
+  if (args.exchange === true) invalid('EXCHANGE_DISABLED','请先配置本机知识交换服务');
+  if (args.commitSha !== undefined || args.version !== undefined || args.root !== undefined || args.remote !== undefined)
+    invalid('INVALID_LIBRARY_REF', '共享库只接受已登记来源和搜索结果返回的 ref');
+  if (scope !== 'shared' && scope !== 'project' && scope !== 'local') invalid('INVALID_SCOPE','请选择 shared、project 或 local');
   const registry=libraryRegistry(home,org.workspaceId,projectId);
   const owner=registry.rules?.projectLibrary;
   const localAccess=operator || !!actor;

@@ -1,11 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
 import { AgoraOrchestrator, ManualClock, PolicyForbiddenError, StaleGenerationError } from '@agora/core';
 import type { AgentPrincipal } from '@agora/protocol';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sessionCatalog } from '../catalog.js';
 import { AgentTokenAuthority, RoleScopedMcpRouter, startStdioMcpServer } from '../index.js';
 
@@ -44,11 +44,50 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
 
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'agora-p2-mcp-'));
+    vi.stubEnv('AGORA_HOME', join(tempDir,'home'));
     dbPath = join(tempDir, 'state.sqlite');
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('switches an existing Chief to the exchange menu and keeps confirmation on the host',async()=>{
+    const orch=new AgoraOrchestrator({workspaceId:'library',dbPath,clock:new ManualClock(),
+      providers:{'scripted-mock':new ScriptedMockAdapter({onTurn:async()=>{}})}});
+    try {
+      const chief=makePrincipal('library','chief','chief',null,tempDir);
+      orch.registerAgent(chief,{engineKind:'scripted-mock',permissionMode:'yolo'});
+      orch.boot();
+      const auth=new AgentTokenAuthority('exchange-menu-fixture');
+      const router=new RoleScopedMcpRouter(orch,auth);
+      const token=auth.issue(chief);
+      const actions=()=> {
+        const schema=router.listToolsForToken(token).find(t=>t.name==='agora_library')!.inputSchema;
+        return (schema.properties as Record<string,{enum?:string[]}>).action!.enum;
+      };
+      expect(actions()).toContain('sources');
+      const dir=join(tempDir,'home','operator');
+      mkdirSync(dir,{recursive:true});
+      writeFileSync(join(dir,'exchange.json'),JSON.stringify({origin:'http://127.0.0.1:1234',
+        account:'test',token:'t'.repeat(43),policy:'ask'}),{mode:0o600});
+      expect(actions()).toEqual(['search','read']);
+      orch.topologyManager.createProject(chief,'create-main',{projectId:'main',name:'Main',rootDir:tempDir,pmAgentId:null});
+      const {waveId}=orch.store.createWave({goal:'save'});
+      const {taskId}=orch.store.createTask({waveId,projectId:'main',assignee:'chief',title:'save',acceptanceCriteria:'ok'});
+      orch.store.updateTask(taskId,{status:'running'});
+      vi.spyOn(orch,'getActiveExecutionContextForAgent').mockReturnValue({taskId,waveId,attemptId:'writing',turnId:'turn'});
+      expect(actions()).toEqual(['search','read','write','push','feedback']);
+      const call=(args:Record<string,unknown>)=>router.callTool(token,'agora_library',args);
+      const {id,rev}=await call({action:'write',title:'sample',expected:0,content:'sample draft',tags:['test']}) as {id:string,rev:number};
+      expect(await call({action:'read',id})).toMatchObject({content:'sample draft'});
+      expect(()=>call({action:'push',id,expected:rev,confirm:'forbidden'})).toThrow(/confirm/);
+      orch.store.setSetting('org.frozen',['main']);
+      expect(actions()).toEqual(['search','read']);
+      await expect(call({action:'push',id,expected:rev})).rejects.toMatchObject({statusCode:403});
+    } finally {await orch.shutdown();}
   });
 
   it('trims tools per role, enforces ACLs on tool calls, and revokes stale tokens immediately after generation bump', async () => {
@@ -302,6 +341,25 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     expect(byId.get(11)?.result).toMatchObject({isError:true});
     await orch.shutdown();
   });
+});
+
+it('only advertises exchange writes to an authorized Chief in an active writing task',()=>{
+  const menu=(role:'chief'|'pm'|'worker',profile:'normal'|'readonly'|'task',opts={})=>{
+    const fields=sessionCatalog(role,profile,{library:true,exchange:true,saveDocument:true,...opts})
+      .find(x=>x.name==='agora_library')!.inputSchema.properties as Record<string,{enum?:string[]}>;
+    expect(fields).not.toHaveProperty('op');
+    expect(fields).not.toHaveProperty('confirm');
+    return fields.action!.enum;
+  };
+  expect(menu('chief','task')).toEqual(['search','read','write','push','feedback']);
+  for (const role of ['worker','pm','chief'] as const) {
+    expect(menu(role,'readonly')).toEqual(['search','read']);
+    expect(menu(role,'task',{repoWrite:false})).toEqual(['search','read']);
+    expect(menu(role,'task',{frozen:true})).toEqual(['search','read']);
+    expect(menu(role,'task',{verify:true})).toEqual(['search','read']);
+  }
+  expect(menu('worker','task')).toEqual(['search','read']);
+  expect(menu('chief','normal')).toEqual(['search','read']);
 });
 
 it('derives the PM and Worker execution menus from the same task rights', () => {

@@ -238,61 +238,23 @@ Codex 返回 `cyber_policy` 后，若直接受派的成员已确认停止且没�
 
 ## 知识、工具和技能
 
-可以告诉 Chief「查复审流程，给我出处和版本」。自己查询时，在网页的「搜索知识库」里选范围和库，或在终端输入 `/library search 复审`。这两种查询都不启动模型。**共享库只查本机已同步的版本，断网也能用。**
-
-| 范围 | 谁能看到 | 资料位置 |
-|---|---|---|
-| `shared` 已发布 | 本机登记的工作区和项目 | `$AGORA_HOME/libraries/<id>.sqlite`，每库独立同步 |
-| `project` 项目知识 | 获授权的项目成员 | SQL 私库、引入库的分层视图和工作区本地草稿 |
-| `local` 本机资料 | 此 Agora 服务上的所有工作区，未发布 | `$AGORA_HOME/commons/knowledge/`，可用 `AGORA_COMMONS_DIR` 设置其上级目录 |
-
-`search` 默认跨共享库搜索，空格分隔的词须在同一篇正文中出现。`--source` 选定共享库，`--prefix` 限定其下的目录。`--project` 单独用时查项目草稿，搭配 `--scope shared` 则按该项目选取共享库。`list` 按文件名筛选，`read` 按相对路径打开，两者默认查项目。项目和本机目录还可放 `tools/`、`skills/<名称>/SKILL.md`，仅供列举和读取。
+Agora 0.28 按条目管理共享知识。在本机完成[个人配置](docs/KNOWLEDGE.md#首次接入)后，先同步一次。以后可以离线查询，也可以请 Chief「查复审流程，列出适用条件、版本和反例」。
 
 ```sh
-agora library sources
-agora library search 复审
-agora library search 实验 --source general --prefix knowledge/research
-agora library list --scope shared --project main
-agora library read knowledge/collaboration/review.md --ref "$REF"
-agora library search 休假 --project main
-agora library search 休假 --scope local
-agora library read skills/lint/SKILL.md --project main
+agora kb pull
+agora kb search 复审
+agora kb show "$ID"
 ```
 
-`REF` 取自命中项的 `ref`。跨库同名文件用各自的引用打开。同步改变版本后请重新搜索。若结果标记 `partial` 或 `truncated`，请核对已查库和范围，不能据此推断其他资料中没有答案。
+`ID` 来自搜索结果，也可以使用 `agora://kb/<编号>#<章节>`。在交互终端把 `agora kb` 换成 `/kb`。本机同时查自己的稿件和共享缓存，Remote 只能查共享内容。搜索和阅读无需启动模型。
 
-### 在多台机器上查同一份定稿
+### 记录与分享
 
-独立的 `agora-knowledge` 服务用 SQLite 管理多库和版本。用户以个人凭证进入知识服务网页，提交新增、修改或删除提案。普通提案交给其他审核员批准。库管理员还可自审或明确选择直接准入。只读同步令牌不能投稿或审核。首次使用请按[知识服务部署和迁移指南](docs/KNOWLEDGE.md)配置 `libraries.yaml` 和各库的只读令牌。原有 Git 发布库需要一次性导入，升级后不会自动读取或修改旧仓。
+1. 用 `agora kb edit --file note.md --title "复核实验结果"` 把正文保存到本机。个人备忘加 `--local-only`。文件只作为本次输入。
+2. 用 `agora kb pending` 查看稿件和未决操作。确认内容适合所有成员阅读后，用 `agora kb push "$ID" --expected "$REV"` 推送指定稿件的本机修订。
+3. 推送通过自动检查后立即共享。重复推送复用原编号，其他人通过附注补充证据或提出更正。设备或软件条件不同，要在条目中写清适用范围。
 
-```sh
-agora library sync --source general
-agora library sources
-```
-
-本机操作人和执行可写任务的 Chief 可显式同步。Chief 使用 `agora_library(action="sync", sourceId="general")`。网页只中继查询，无法发布或直接同步。跨机器复核时比较 `sourceId`、`version`、`docId`、`path` 和 `contentSha256`。
-
-### 在 Agora 内提交审核
-
-本机交互终端用 `/library`，命令行用 `agora library`。已绑定 SQL 私库的项目通过 `/library save` 保存带修订号的草稿，`knowledge/` 表示逻辑路径。发送命令先显示预览，操作人核对后追加 `--operation` 和 `--confirm`。未绑定的旧项目可继续使用 `.agora/knowledge/` 文件。
-
-```text
-/library list --scope project
-/library assess knowledge/research/note.md --source general
-/library review knowledge/research/note.md --source general
-/library submit knowledge/research/note.md --source general --ref <材料摘要> --message "补充复现实验的条件"
-/library review --source general
-/library assess <提案ID> --source general --double
-/library review <提案ID> --source general
-/library approve <提案ID> --source general --ref <提案指纹> --message "已核对实验记录"
-/library admit knowledge/research/note.md --source general --ref <材料摘要> --message "管理员核准首次发布"
-```
-
-`review` 只读。选择提案后可点「发起技术评审」，或用 `assess` 组织只读审阅，`--double` 要求两位。收到 `waveId` 后用 `/status --wave <waveId>` 追踪，回到相同工作区用 `review` 查看逐篇意见、反例、实测与缺口。开发任务可按项目[开启候选收集与环境验证](docs/KNOWLEDGE.md#技术评审与开发沉淀)。
-
-最后一条是管理员直接发布的另一种用法，同一份内容只选一条路径。`submit` 始终进入待审队列，管理员也可对自己的提案执行 `approve`。批准或直接准入后，本机自动尝试同步。驳回用 `reject`，撤回自己的提案用 `withdraw`。
-
-可写任务中的 Chief 可用 `save` 在已绑定的 SQL 项目里整理本地稿件。向共享库发送前，操作人核对实际载荷并确认。配置和示例见[SQL 项目知识](docs/KNOWLEDGE.md#sql-项目知识)。
+**保存工作稿不会上传。** 默认 `allow` 下，执行可写任务的 Chief 可主动推送。需要逐次确认可选 `ask`，关闭共享写入可选 `off`。详见[知识使用、部署与迁移](docs/KNOWLEDGE.md)。未切换的安装仍沿用 [0.27 的多库与审核流程](docs/KNOWLEDGE-0.27.md)，包括旧版工具与技能文件的查询。
 
 ### 从看板选一条正文
 

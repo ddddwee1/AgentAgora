@@ -12,6 +12,7 @@ import { AgoraDaemonClient } from '@agora/daemon';
 import { formatDoctorReport, runDoctor } from './doctor.js';
 import { boardOutput } from './board.js';
 import { parseFlags } from './arguments.js';
+import { kbHelp, kbRequest } from './kb.js';
 import { launchTui } from './tui/launcher.js';
 export type { CliIo } from './user-commands.js';
 
@@ -89,6 +90,10 @@ export async function runCli(
   if (cutOff) {
     io.stderr(cutOff + '\n');
     return 1;
+  }
+  if (subcommand === 'kb' && (flags.help || positionals.length === 1 || positionals[1] === 'help')) {
+    io.stdout(kbHelp);
+    return 0;
   }
   if (flags.help || subcommand === 'help' || (!positionals.length && !process.stdin.isTTY)) {
     io.stdout(help);
@@ -223,6 +228,10 @@ export async function runCli(
     }
 
     const scope = workspaceId ? { workspaceId } : {};
+    if (subcommand === 'kb') {
+      const params = kbRequest(positionals, flags, !!io.operator && io.operator !== 'cli');
+      return print(await client.request('workspace.library', {workspaceId,...params}));
+    }
     if (subcommand === 'library') {
       const [, action = 'list', ...rest] = positionals;
       if(action==='save'){
@@ -285,6 +294,8 @@ export async function runCli(
           (['list','sync','sources'].includes(action) && rest.length) || (action === 'search' && rest.length && flags.query !== undefined))
         throw new Error('library sources | sync --source 库名 | list [--all] | search <关键词> [--tag 标签] [--kind 类型] | read <路径|--id 文档ID> [--ref 版本]');
       return print(await client.request('workspace.library', {workspaceId, action, projectId:flag('project'),
+        // Preserve the old library and fragment for the exchange alias map.
+        ...(link && {id:rest[0]}),
         sourceId:link?.[1]??flag('source'), prefix:flag('prefix'), tag:flag('tag'), kind:flag('kind'), docId:link?.[2]??flag('id'),
         ...(flags.all && {all:true}),view:flag('view'),offset:flag('offset'),limit:flag('limit'),revision:flag('revision'),
         at:flag('at'),uid:flag('uid'),libraryUid:flag('library-uid'),

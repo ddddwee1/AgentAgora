@@ -379,6 +379,15 @@ test('authenticated viewers follow only shared sessions, including after a relay
           assert.equal(params.workspaceId, 'one');
           assert.equal(params.scope, 'shared');
           assert.equal(params.repository, undefined);
+          if (params.exchange) {
+            assert.equal(params.remoteRead,true);
+            assert.equal(params.id,'entry');
+            assert.equal(params.offset,32);
+            assert.equal(params.ref,'kb:ref');
+            assert.equal(params.action,'read');
+            assert.equal(params.confirm,undefined);
+            return {id:'entry',content:'page',ref:params.ref};
+          }
           if (params.action === 'sources') return {sources:[{sourceId:'team'}]};
           assert.equal(params.sourceId, 'team');
           if (params.action === 'search') return {hits:[{path:'knowledge/a.md',ref:'team@123',sourceId:'team'}]};
@@ -442,6 +451,13 @@ test('authenticated viewers follow only shared sessions, including after a relay
   const hit = (await waitFor(() => events.find(e => e.body?.id === 'search'))).body.library.hits[0];
   send('history', first, {id:'read', library:{action:'read',scope:'shared',...hit}});
   assert.equal((await waitFor(() => events.find(e => e.body?.id === 'read'))).body.library.content,'pinned');
+  const readPage = {exchange:true, action:'read',id:'entry',scope:'shared',ref:'kb:ref',offset:32,confirm:'ignored'};
+  send('history', first, {id:'page',library:readPage});
+  assert.equal((await waitFor(() => events.find(e => e.body?.id === 'page'))).body.library.content,'page');
+  for (const [id,params] of [['edit-kb',{action:'write'}],['local-kb',{scope:'project'}],['unpinned-kb',{ref:''}]]) {
+    send('history', first, {id,library:{...readPage,...params}});
+    assert.equal((await waitFor(() => events.find(e => e.body?.id === id))).body.ok,false);
+  }
   send('history', first, {id:'export', library:{action:'export',scope:'council'}});
   assert.equal((await waitFor(() => events.find(e => e.body?.id === 'export'))).body.ok,false);
   send('history', first, {id:'unbound', library:{action:'read',path:hit.path}});

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agora · 知识交换</title>
+<style>
+:root{color-scheme:light dark;--ink:#182c29;--muted:#435f59;--bg:#f6f7f2;--rule:#cddbd3;--accent:#146653;--panel:#e6eee6}
+@media(prefers-color-scheme:dark){:root{--ink:#f2f5eb;--muted:#b2ccc2;--bg:#11201e;--rule:#354a45;--accent:#8fdbc5;--panel:#1d3430}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 system-ui,sans-serif}
+main{margin:auto;width:min(730px,90vw);padding:6vh 0}header,footer{font-size:14px;color:var(--muted)}header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--rule);padding-bottom:18px}
+b{letter-spacing:.06em;font-size:22px;color:var(--accent)}h1{font-size:clamp(30px,5.2vw,46px);line-height:1.25;margin:1.3em 0 .5em}
+p{color:var(--muted);max-width:38em}ol{padding:0;list-style:none;counter-reset:step;margin:2.5em 0}li{counter-increment:step;padding:1.2em 0;border-top:1px solid var(--rule)}li:before{content:'0' counter(step);color:var(--accent);font:14px ui-monospace,monospace;margin-right:16px}code{font:14px/1.7 ui-monospace,monospace;color:var(--accent)}
+li code{display:block;margin:.65em 0 0 34px;padding:10px 16px;background:var(--panel);border-radius:6px;overflow-wrap:anywhere}
+</style>
+<main>
+<header><b>AGORA</b><span>知识交换 · 成员服务</span></header>
+<h1>在本机查阅和分享知识</h1>
+<p>首次使用请向管理员领取个人配置。通过 Agora 同步后，断网也能查阅。查询词留在本机，只有你选择分享的稿件才会发布给全体成员。</p>
+<ol>
+<li>同步已发布的内容<code>agora kb pull</code></li>
+<li>按关键词查找条目<code>agora kb search "关键词"</code></li>
+<li>打开条目，查看适用条件与更正<code>agora kb show &lt;编号&gt;</code></li>
+</ol>
+<footer>本页不收集个人令牌。管理操作与待推送确认请在本机进行，使用 <code>agora kb --help</code> 查看命令。</footer>
+</main>
+</html>

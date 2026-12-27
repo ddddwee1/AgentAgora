@@ -13,6 +13,18 @@ import { localSnapshot, syncSnapshot, snapshotPath } from '../knowledge/cache.js
 
 const article = (name: string, value: string | Buffer) => ({path:'knowledge/' + name, bytes:Buffer.from(value)});
 
+// readLibrary also serves exchange clients. These tests require the legacy
+// snapshot response, including the scan budget and file-level references.
+function expectSnapshotSearch(result: unknown): asserts result is {
+  bytesRead: number; hits: Array<{path: string; ref: string; contentSha256: string}>;
+} {
+  expect(result).toMatchObject({bytesRead: expect.any(Number), hits: expect.any(Array)});
+  if (!result || typeof result !== 'object' || !('hits' in result) || !Array.isArray(result.hits))
+    throw new Error('Expected snapshot search hits');
+  for (const hit of result.hits)
+    expect(hit).toMatchObject({path:expect.any(String),ref:expect.any(String),contentSha256:expect.any(String)});
+}
+
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'agora-library-'));
   const org = new AgoraOrchestrator({workspaceId:'books',dbPath:':memory:',providers:{}});
@@ -127,7 +139,7 @@ it('keeps identical paths separate, verifies refs, filters subtrees and reports 
   const result=await query({action:'search',query:'生效',prefix:'knowledge/docs'});
   expect(result).toMatchObject({partial:true,truncated:true,scanned:2,hits:[{sourceId:'a'},{sourceId:'b'}]});
   expect(JSON.stringify(result)).not.toContain(origin);
-  if (!('hits' in result)) throw new Error('expected hits');
+  expectSnapshotSearch(result);
   const ref=result.hits[1]!.ref;
   expect(await query({ref,path})).toMatchObject({sourceId:'b',content:'b 即时生效'});
   expect(await query({scope:'shared',prefix:'knowledge/docs'})).toMatchObject({total:2,entries:[{sourceId:'a',path},{sourceId:'b',path}]});
@@ -245,7 +257,7 @@ it('ranks shared topic cards and matching passages ahead of incidental mentions,
   await sync();
   const result=await query({action:'search',query:'flushing CACHE',scope:'shared'});
   expect(result).toMatchObject({version:v.version,scanned:26,truncated:true});
-  if (!('hits' in result)) throw new Error('expected search result');
+  expectSnapshotSearch(result);
   expect(result.hits).toHaveLength(20);
   expect(result.hits[0]).toMatchObject({path:'knowledge/z-manual.md',line:2,excerpt:'title: Cache flushing'});
   expect(result.hits[1]).toMatchObject({path:'knowledge/topic.md',line:2,excerpt:'Use Flushing for Cache rollover.'});
@@ -267,7 +279,7 @@ it('uses FTS5 to skip unrelated blobs while enforcing aggregate scan budget acro
   expect(focused).toMatchObject({truncated:false,partial:false,scanned:1,hits:[{sourceId:'small'}]});
   const broad=await query({action:'search',query:'sharedword'});
   expect(broad).toMatchObject({truncated:true,partial:false});
-  if (!('hits' in broad)) throw new Error('expected hits');
+  expectSnapshotSearch(broad);
   expect(broad.bytesRead).toBeLessThanOrEqual(8*1024*1024);
   store.publish('small',a.version,[article('hit.md','updated')],'new');
   const pending=sync('small');

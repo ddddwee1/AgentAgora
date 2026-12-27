@@ -85,9 +85,9 @@ test('a search needs every word, and puts the closest name first', () => {
 
 test('only commands that change nothing run without a question', () => {
   const free = (line) => onlyReads(line.split(' '));
-  for (const line of ['status', 'help', 'changes --project web', 'model list', 'worktree list', 'library sources', 'library search 优惠券', 'task report task-1'])
+  for (const line of ['status', 'help', 'changes --project web', 'model list', 'worktree list', 'kb search 消息', 'kb show id', 'library sources', 'library search 优惠券', 'task report task-1'])
     assert.ok(free(line), line);
-  for (const line of ['', 'auto 修复', 'model set core/pm gpt', 'model', 'worktree clean', 'library publish x', 'task retry task-1', 'project pause web',
+  for (const line of ['', 'auto 修复', 'model set core/pm gpt', 'model', 'worktree clean', 'kb edit', 'kb push', 'kb admin purge', 'library publish x', 'task retry task-1', 'project pause web',
     'upgrade', 'setup', 'status --wave wave-1', 'approve a1', 'answer q1 yes'])
     assert.equal(free(line), false, line);
 });

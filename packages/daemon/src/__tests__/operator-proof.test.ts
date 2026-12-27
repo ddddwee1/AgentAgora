@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { AgoraOrchestrator, ManualClock } from '@agora/core';
 import { AgentTokenAuthority } from '@agora/mcp-server';
 import { type AgentPrincipal, DaemonRpcRequestSchema } from '@agora/protocol';
@@ -132,6 +132,30 @@ it('answers a request that it cannot read, so that nobody waits forever', async 
 });
 
 describe('client', () => {
+  it('keeps local knowledge drafts and operator actions out of Remote sessions', async () => {
+    vi.stubEnv('AGORA_HOME',home);
+    onTestFinished(()=>{ vi.unstubAllEnvs(); });
+    await serve();
+    writeFileSync(join(home,'operator','exchange.json'),JSON.stringify({
+      origin:'http://127.0.0.1:1234',account:'member',token:'t'.repeat(43),policy:'off',
+    }),{mode:0o600});
+    const host=new AgoraDaemonClient(socketPath);
+    const remote=new AgoraDaemonClient(socketPath,'remote:viewer');
+    onTestFinished(()=>{host.close(); remote.close();});
+    const write={exchange:true,action:'write',title:'offline',content:'only me',expected:0};
+    const {id}=await host.request<{id:string}>('workspace.library',write);
+    const read={exchange:true,action:'read',id};
+    expect(await host.request('workspace.library',read)).toMatchObject({content:'only me'});
+    for (const forged of [{actorKey:'user:cli'},{operatorId:'cli',remoteRead:false}]) {
+      await expect(remote.request('workspace.library',{...read,...forged})).rejects.toThrow(/未找到/);
+      await expect(remote.request('workspace.library',{...write,...forged})).rejects.toThrow(/本机/);
+    }
+    await expect(host.request('workspace.library',{...write,remoteRead:true})).rejects.toThrow(/本机/);
+    await expect(host.request('workspace.library',{...read,remoteRead:true})).rejects.toThrow(/未找到/);
+    await expect(host.request('workspace.library',{...write,actorKey:'user:cli'})).rejects.toThrow(/本机/);
+    expect(await remote.request('workspace.library',{action:'sources'})).toMatchObject({exchange:true});
+  });
+
   it('sends nothing before the proof, shares one connection between early requests and proves itself again after a reconnect', async () => {
     await serve();
     const client = new AgoraDaemonClient(socketPath);

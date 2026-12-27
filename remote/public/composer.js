@@ -48,7 +48,7 @@ export function search(entries, query) {
 
 // Commands that only read. Any other one asks before it runs.
 const READING = [['status'], ['help'], ['changes'], ['model', 'list'], ['model', 'catalog'], ['worktree', 'list'],
-  ['library', 'sources'], ['library', 'list'], ['library', 'search'], ['library', 'read'], ['task', 'report']];
+  ['kb', 'search'], ['kb', 'show'], ['library', 'sources'], ['library', 'list'], ['library', 'search'], ['library', 'read'], ['task', 'report']];
 export const onlyReads = (words) => !words.includes('--wave') && READING.some((start) => start.every((word, i) => words[i] === word));
 
 // The keyboard owns deletion, IME composition, undo and newline insertion.

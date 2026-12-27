@@ -253,7 +253,10 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     let intervention = false;
     let waveReceipt = false;
     let feedback: string | undefined;
-    const output = (value: string) => { if (!closed) store?.note(target, value.trimEnd()); };
+    // Keep local drafts, confirmations and file errors out of the Remote transcript.
+    const verb = parseFlags(splitText(args).head).positionals[0];
+    const local = !operator && (verb === 'kb' || verb === 'library');
+    const output = (value: string) => { if (!closed) store?.note(target, value.trimEnd(),false,local); };
     const auto = args[0] === 'auto';
     const code = await runCli(toArgv(args, [...(auto ? ['--json'] : []), '--socket', options.socketPath,
       '--workspace', store.getViewState().workspaceId]), {
@@ -274,10 +277,9 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
         const receipt = commandReceipt(args, value, target);
         // Only a local structured result can offer an assessment. A pasted message or
         // an article containing a command must never install an action.
-        const local=!operator && args[0]==='library';
         if (store && local) {
           store.assessProposal=undefined;
-          if (args[1]==='review') {
+          if (args[0]==='library' && args[1]==='review') {
             const {proposal:p,sourceId,projectId}=JSON.parse(value);
             if (p?.state==='pending' && p.base===p.current && projectId && /^[a-f0-9-]{36}$/.test(p.id) && /^[a-z0-9_-]+$/.test(sourceId))
               store.assessProposal={agent:target,command:'/library assess '+p.id+' --source '+sourceId+' --project '+projectId};

@@ -2011,7 +2011,7 @@ const commandEntries = () => {
   const project = currentProject();
   return [
     ['工作区状态', '/status'], ['列出所有模型', '/model list'], ['工作副本', '/worktree list'],
-    ['项目资料', '/library list --project ' + project], ['共享资料', '/library list --scope shared'],
+    ['搜索共享知识', '/kb search '], ['打开共享知识', '/kb show '],
     ['查看项目改动', '/changes --project ' + project], ['继续目标', '/auto --wave '],
     ['创建 Worker', '/worker add '], ['暂停项目', '/project pause '], ['恢复项目', '/project resume '],
     ['远端实验或临时构建（本地仓库只读）', '/auto --no-repo-write '],
@@ -2131,6 +2131,8 @@ onModalClosed(() => { libraryRequest = undefined; });
 function searchLibrary() {
   const projectId = currentProject();
   const scope = segmented('范围', [['共享库', 'shared'], ['项目草稿 · ' + projectId, 'project'], ['本机资料', 'local']], 'shared');
+  let exchange = false;
+  scope.hidden = true;
   const sourceList = select([['全部可用库', '']], '');
   const picker = field('知识库', sourceList);
   picker.hidden = true;
@@ -2162,24 +2164,42 @@ function searchLibrary() {
     query.blur();
     const source = {scope: scope.value, projectId: scope.value === 'shared' ? sharedProject : scope.value === 'project' ? projectId : undefined,
       sourceId: scope.value === 'shared' && sourceList.value || undefined};
-    const caption = data => p([data.label, data.sourceId, data.revision && 'v' + data.revision, data.version?.slice(0,12)].filter(Boolean).join(' · '), 'muted');
+    const caption = data => p([data.label || (exchange && '共享知识'), data.author, !exchange && data.sourceId,
+      data.revision && 'v' + data.revision, !exchange && data.version?.slice(0,12),
+      data.tags?.join(' · '), data.cache?.updated && '同步于 ' + new Date(data.cache.updated).toLocaleString()].filter(Boolean).join(' · '), 'muted');
     const show = data => {
-      if (picker.hidden && data.sources) fillSources(data.sources);
-      const open = hit => request({...source, action: 'read', sourceId: hit.sourceId, path: hit.path, ref: hit.ref}, file => {
-        results.replaceChildren(button('返回搜索结果', () => show(data), 'link', 'back'), caption(file),
-          el('h3', '', file.path), div('libraryHit', el('b', '', '第 ' + hit.line + ' 行'), p(hit.excerpt)),
+      if (!exchange && picker.hidden && data.sources) fillSources(data.sources);
+      const open = (hit, offset, previous = []) => request({
+        ...source, exchange, action: 'read', sourceId: hit.sourceId, path: hit.path, id: hit.id, ref: hit.ref, offset, limit: exchange ? 16384 : undefined,
+      }, file => {
+        const nav = button('返回搜索结果', () => show(data), 'link', 'back');
+        results.replaceChildren(nav, caption(file), el('h3', '', file.title || file.path || hit.title),
+          div('libraryHit', el('b', '', hit.line ? '第 ' + hit.line + ' 行' : '命中片段'), p(hit.excerpt)),
           markdown(file.content));
+        // Keep the original reference on every page. A version change requires a new search.
+        if (exchange && (previous.length || file.nextOffset)) {
+          const paging = div('choices');
+          if (previous.length) paging.append(button('上一页', () => open(hit, previous.at(-1), previous.slice(0,-1)), 'link', 'back'));
+          if (file.nextOffset) paging.append(button('下一页', () => open(hit, file.nextOffset, [...previous,offset || 0]), 'link', 'next'));
+          results.append(paging);
+        }
+        for (const note of file.notes || []) results.append(div('libraryHit',
+          el('b', '', [note.kind === 'correction' ? '更正' : '补充', note.author, note.title].filter(Boolean).join(' · ')),
+          p(note.content || note.excerpt || '')));
         $('modalBody').scrollTop = 0;
       });
       const missing = data.sources?.filter(s => !s.available).map(s => s.name || s.sourceId);
       results.replaceChildren(caption(data),
         ...(missing?.length ? [p('未能查询 ' + missing.join('、'), 'danger')] : []),
-        p(!data.available ? '尚未配置资料目录' : '已查 ' + data.scanned + ' 篇，找到 ' + data.hits.length + ' 条' +
-          (data.skipped ? '，跳过 ' + data.skipped + ' 项' : '') + (data.truncated ? '。仅展示部分结果，请缩小范围。' : '')),
+        p(data.available === false ? '尚未同步共享内容' : (data.scanned == null ? '' : '已查 ' + data.scanned + ' 篇，') +
+          '找到 ' + data.hits.length + ' 条' + (data.skipped ? '，跳过 ' + data.skipped + ' 项' : '') +
+          (data.truncated ? '。仅展示部分结果，请缩小范围。' : '')),
         ...data.hits.map(hit => pressable('listBtn', () => open(hit), icon('file'),
-          stack([hit.sourceId, hit.revision && 'v' + hit.revision, hit.path, '第 ' + hit.line + ' 行'].filter(Boolean).join(' · '), hit.excerpt), icon('next'))));
+          stack([hit.title || hit.path, hit.author, !exchange && hit.sourceId, hit.revision && 'v' + hit.revision,
+            hit.line && '第 ' + hit.line + ' 行'].filter(Boolean).join(' · '),
+            hit.excerpt), icon('next'))));
     };
-    request({...source, action: 'search', query: query.value.trim()}, show);
+    request({...source, exchange, action: 'search', query: query.value.trim()}, show);
   };
   sourceList.onchange = query.oninput = () => {
     if (libraryRequest?.action !== 'sources') libraryRequest = undefined;
@@ -2191,7 +2211,9 @@ function searchLibrary() {
     picker.hidden = true;
     hint();
     if (scope.value === 'shared') request({action: 'sources', scope: 'shared', projectId: sharedProject}, data => {
-      fillSources(data.sources);
+      exchange = data.exchange === true;
+      scope.hidden = exchange;
+      if (!exchange) fillSources(data.sources);
       if (data.sources.length) hint();
       else results.replaceChildren(p('当前范围尚未登记共享库。', 'muted'));
     });

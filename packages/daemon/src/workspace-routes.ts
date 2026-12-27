@@ -19,7 +19,13 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
   sendFrame: (frame: Params) => void, setAttachCleanup: (unsubscribe: () => void) => void, signal?: AbortSignal): unknown {
   const { params: p, method } = req;
   const { workspaceId, store } = ws;
-  if (method === 'workspace.library') return readLibrary(ws, p, undefined, signal, actorKey === 'user:cli' && p.remoteRead!==true);
+  if (method === 'workspace.library') {
+    // This RPC is only admitted after local proof. Explicit Remote/actor routing
+    // must not acquire operator powers from a caller-supplied actorKey.
+    const operator = actorKey === 'user:cli' && p.actorKey === undefined &&
+      (p.operatorId === undefined || p.operatorId === 'cli') && p.remoteRead !== true;
+    return readLibrary(ws, p, undefined, signal, operator);
+  }
   const operator = () => {
     const id = typeof p.callerAgentId === 'string' ? p.callerAgentId : 'chief';
     const caller = store.getPrincipal(id) ?? store.listPrincipals().find(a => a.active && (a.role === 'chief' || a.role === 'pm'));

@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { isUtf8 } from 'node:buffer';
 import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -7,6 +7,11 @@ import { LibraryRegistrySchema, type LibraryMount, type KnowledgePolicy } from '
 import { conflict, invalid } from './support.js';
 
 export const libraryHome = () => resolve(process.env.AGORA_HOME || join(homedir(), '.agora'));
+
+// Presence selects the exchange even if the file is invalid. Never silently
+// route a configured workspace back to a previous library on a config error.
+export const exchangeEnabled = (home:string) =>
+  !!lstatSync(join(home,'operator','exchange.json'),{throwIfNoEntry:false});
 
 function badRegistry(): never {
   invalid('LIBRARY_CONFIG', '请检查本机 libraries.yaml 的版本、来源、可见范围及重复库名');

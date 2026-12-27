@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { providerInvocation } from '../json-rpc-stdio.js';
 
-it.runIf(process.platform==='darwin')('prevents managed provider children from reading library credentials and writing operator proofs',()=>{
+it.runIf(process.platform==='darwin').each(['libraries.yaml','operator/exchange.json'])('isolates credentials and operator proofs with %s',config=>{
   const home=mkdtempSync(join(tmpdir(),'agora-guard-'));
   try {
     vi.stubEnv('HOME',home);
@@ -15,7 +15,7 @@ it.runIf(process.platform==='darwin')('prevents managed provider children from r
       mkdirSync(join(home,relative),{recursive:true});
       writeFileSync(join(home,relative,'fixture'),'fixture');
     }
-    writeFileSync(join(home,'state','libraries.yaml'),'version: 1\nsources: []\n');
+    writeFileSync(join(home,'state',config),config.endsWith('.json')?'{}':'version: 1\nsources: []\n');
     const invocation=providerInvocation(process.execPath,['-e',`
       const fs=require('node:fs');
       for (const dir of process.argv.slice(1)){

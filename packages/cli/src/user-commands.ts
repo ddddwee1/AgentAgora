@@ -1,4 +1,5 @@
 import { realpathSync } from 'node:fs';
+import { kbHelp } from './kb.js';
 import type { AgoraDaemonClient } from '@agora/daemon';
 import type { ModelHold } from '@agora/protocol';
 
@@ -43,6 +44,8 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   changes [--project <id>] | commit <file>... --message "summary" [--project <id>]
   worktree list|operations|reconcile <intentId> --action <observe|confirm_completed|confirm_aborted> [--write-gen <n>] [--confirmed-stopped]  (--write-gen required for confirm_completed|confirm_aborted)
   worktree discard <副本 ID> [--delete-ignored]  丢弃已结束任务的副本，未合并的改动保存在分支里
+${kbHelp}  library list --scope project | library dismiss <candidate-id>    Local project candidates
+  Legacy library commands for workspaces awaiting migration
   library save knowledge/file.md --expected n [--file text.md] [--ref edit-ref] [--resolve rebase|discard|delete|restore] [--revision n]
   library list|read [path] --view effective|raw|draft|diff [--source id] [--offset n] [--limit n]
   library read --view history --source id --id doc --at version --library-uid uid --uid doc-uid

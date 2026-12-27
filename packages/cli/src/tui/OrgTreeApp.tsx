@@ -59,6 +59,20 @@ const helpSections: ReadonlyArray<readonly [string, ReadonlyArray<readonly [stri
   ['常用命令', [
     ['/auto --read-only', '只读分析，不创建工作副本'],
     ['/auto --no-repo-write', '远端实验或临时构建，本地仓库只读'],
+  ]],
+  ['知识交换', [
+    ['/kb search', '关键词 [--tag 标签]，优先读取本机缓存'],
+    ['/kb show', '编号或旧链接 [--offset 位置 --ref 引用]'],
+    ['/kb edit', '[编号] --file 文稿 --title 标题，修改时带 --expected 本机修订，首次修改共享知识带 --base 版本'],
+    ['/kb push', '[编号 --expected 修订]，无编号时列出待推送内容'],
+    ['/kb pull', '同步共享条目与移除记录'],
+    ['/kb feedback', '编号 useful | unhelpful | wrong | tested'],
+    ['/kb report', '编号 sensitive | incorrect | spam | unsafe'],
+    ['/kb history', '编号，查看有权限读取的版本'],
+    ['/kb admin list', '管理员查看待处置的条目。完整命令见 /kb help'],
+    ['/library list', '--scope project，查看本机项目候选'],
+  ]],
+  ['旧库命令（未切换的工作区）', [
     ['/library review', '[提案ID] --source 库名，查看提案或原文'],
     ['/library save', '知识路径 --file 稿件 --expected 修订号 [--ref 写入引用]，仅保存本地 SQL 稿'],
     ['/library read', '--id 文档ID --view effective | raw | draft | diff'],
@@ -351,10 +365,12 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       if (success !== false && line.startsWith('/setup')) setPreview(line.includes('--dry-run'));
       setNotice(success === false ? '操作未完成，请查看输出' : '');
     }).catch(error => {
-      store.note(recipient, error instanceof Error ? error.message : String(error));
+      // A failed local command can contain a file path, a draft title or a confirmation.
+      const local = line.trimStart().startsWith('/');
+      store.note(recipient, error instanceof Error ? error.message : String(error), false, local);
       setNotice('操作未执行，请查看输出');
       // The words go back to the editor. While it is in use they stay on the screen.
-      if (restore && !restore()) store.note(recipient, '未发送的内容\n' + line);
+      if (restore && !restore()) store.note(recipient, '未发送的内容\n' + line, false, local);
     });
   };
   const editor = useComposer(submit, chief, focus, state.orgNodes, question?.inputId, ui?.draft);

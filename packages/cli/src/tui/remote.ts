@@ -1,5 +1,6 @@
 import { changesText, deliveryLabel } from './results.js';
 import { parseFlags, parseLine, splitText } from '../arguments.js';
+import { kbReads } from '../kb.js';
 import { RemoteBatch, RemoteView } from './remote-state.js';
 import type { ModelCatalog, ProductionEngineKind } from '@agora/protocol';
 import { frameText, remoteHistory } from './history.js';
@@ -39,7 +40,7 @@ type Action = {
   reportTaskId?: string;
   /** A project whose uncommitted changes the page shows. */
   changes?: string;
-  library?: {action?: string; scope?: string; sourceId?: string; prefix?: string; tag?: string; kind?: string; docId?: string; query?: string; projectId?: string; path?: string; ref?: string};
+  library?: {exchange?: boolean; id?: string; offset?: number; limit?: number; action?: string; scope?: string; sourceId?: string; prefix?: string; tag?: string; kind?: string; docId?: string; query?: string; projectId?: string; path?: string; ref?: string};
   snapshotSeq?: number;
   approvalId?: string;
   decision?: string;
@@ -69,6 +70,7 @@ const verbs = new Set([
   'deny',
   'commit',
   'worktree',
+  'kb',
   'library',
   'help',
   'reconcile',
@@ -107,6 +109,8 @@ const flags = new Set([
   '--kind',
   '--id',
   '--query',
+  '--offset',
+  '--limit',
   '--ref',
 ]);
 
@@ -120,6 +124,8 @@ export function remoteArgs(input: unknown): string[] {
     throw new Error(refused);
   const { head } = splitText(input);
   const {positionals} = parseFlags(head); // names a mistyped command or option
+  if (positionals[0] === 'kb' && !kbReads.includes(positionals[1] ?? ''))
+    throw new Error('Remote 只能搜索和阅读共享知识');
   if (positionals[0] === 'library' && !['sources','list','search','read'].includes(positionals[1] ?? 'list'))
     throw new Error('请在本机同步知识库');
   if (!verbs.has(input[0]) || head.some((a) => a.startsWith('--') && !flags.has(a.split('=', 1)[0]!))) throw new Error(refused);
@@ -476,7 +482,12 @@ export class RemoteSession {
         const {action, scope, sourceId, prefix, tag, kind, docId, projectId, path, ref, query} = body.library;
         if (action !== 'sources' && action !== 'search' && !(action === 'read' && typeof ref === 'string' && ref))
           throw new Error('请先搜索，再从结果打开原文');
-        const library = await this.client.request('workspace.library', {workspaceId, action, scope, sourceId, prefix, tag, kind, docId, projectId, path, ref, query, remoteRead:true});
+        const exchange = body.library.exchange === true;
+        if (exchange && (scope !== 'shared' || action === 'sources')) throw new Error('Remote 只能搜索和阅读共享知识');
+        const request = exchange
+          ? {exchange, scope, id:body.library.id, offset:body.library.offset, limit:body.library.limit, ref, tag, query}
+          : {scope, sourceId, prefix, tag, kind, docId, path, ref, query};
+        const library = await this.client.request('workspace.library', {workspaceId, action, projectId, ...request, remoteRead:true});
         if (this.viewers.get(viewer) === view) this.reply(viewer, 'result', {id, ok: true, library});
         return;
       }

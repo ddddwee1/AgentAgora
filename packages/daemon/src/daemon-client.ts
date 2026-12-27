@@ -117,6 +117,8 @@ export class AgoraDaemonClient {
 
   async request<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     if (this.connecting || !this.socket || this.socket.destroyed) await this.connect();
+    if (method === 'workspace.library' && this.operatorId && this.operatorId !== 'cli')
+      return this.call<T>(method,{...params,operatorId:this.operatorId,remoteRead:true});
     return this.call<T>(method, this.operatorId && params.operatorId === undefined && params.actorKey === undefined
       ? { ...params, operatorId: this.operatorId } : params);
   }

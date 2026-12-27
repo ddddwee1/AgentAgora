@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
-import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { KnowledgeStore, knowledgeServer } from '@agora/core/knowledge';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { exchangeAdmin, exchangeHelp } from './exchange.js';
+import { ExchangeStore, exchangeServer, KnowledgeStore, knowledgeServer } from '@agora/core/knowledge';
 import { LibraryIdSchema, LibraryRegistrySchema } from '@agora/protocol';
 
 // Membership and archive export require filesystem administration on the host.
 // A member file is scoped to an origin and a library. Never print its token.
 const help = [
+  exchangeHelp,
   'agora-knowledge libraries <state>',
   'agora-knowledge verify <state> [library]',
   'agora-knowledge init <state> <library> [private]',
@@ -73,12 +75,15 @@ function admin([action, directory, id, arg, target, origin, keyFile, ...extra]: 
   if (action === 'serve') {
     const port = Number(id ?? 8789);
     if (arg || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error(help);
-    if (!lstatSync(path).isFile()) throw new Error('请先初始化知识库');
-    const store = new KnowledgeStore(path);
-    void store.reviews;
+    const exchange = join(home,'exchange.sqlite');
+    const active = existsSync(exchange);
+    if (active && !lstatSync(exchange+'.purges').isFile()) throw new Error('缺少清除清单');
+    if (!lstatSync(active ? exchange : path).isFile()) throw new Error('请先初始化知识库');
+    const store = active ? new ExchangeStore(exchange) : new KnowledgeStore(path);
+    if (store instanceof KnowledgeStore) void store.reviews;
     const container = process.env.AGORA_KNOWLEDGE_CONTAINER === '1';
     const ui = container ? '/srv/public' : join(dirname(realpathSync(process.argv[1]!)), '..', 'knowledge-ui');
-    const server = knowledgeServer(store, home, ui);
+    const server = store instanceof ExchangeStore ? exchangeServer(store,home,ui) : knowledgeServer(store, home, ui);
     server.on('close', () => store.close());
     const host = container ? '0.0.0.0' : '127.0.0.1';
     server.listen(port, host, () => console.log('Listening on ' + host + ':' + port));
@@ -87,6 +92,8 @@ function admin([action, directory, id, arg, target, origin, keyFile, ...extra]: 
     process.once('SIGINT', stop);
     return;
   }
+  if (existsSync(join(home,'exchange.sqlite')) && !['libraries','verify','history','members','export','export-project'].includes(action))
+    throw new Error('已切换到条目服务，原库只读');
   if (action === 'libraries' && !id) {
     if (!lstatSync(path).isFile()) throw new Error('知识库不存在');
     const store = new KnowledgeStore(path, true);
@@ -167,6 +174,7 @@ function admin([action, directory, id, arg, target, origin, keyFile, ...extra]: 
 process.umask(0o077);
 const args = process.argv.slice(2);
 async function main() {
+  if (args[0] === 'exchange') return print(await exchangeAdmin(args.slice(1)));
   if (['queue','show','submit','admit','approve','reject','withdraw'].includes(args[0]!)) return memberCommand(args);
   admin(args);
 }

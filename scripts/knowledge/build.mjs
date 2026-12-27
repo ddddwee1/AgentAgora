@@ -9,7 +9,7 @@ await build({entryPoints:['packages/cli/dist/knowledge.js'], platform:'node', bu
   target:'node24', format:'cjs', outfile:join(out,'knowledge.cjs')});
 for (const file of ['Dockerfile','compose.yaml']) copyFileSync(join('scripts/knowledge',file),join(out,file));
 mkdirSync(join(out,'public'),{recursive:true});
-const assets = ['index.html','style.css','review.js'];
+const assets = ['exchange.html','index.html','style.css','review.js'];
 for (const name of assets) copyFileSync(join('packages/cli/knowledge-ui',name),join(out,'public',name));
 const hash = createHash('sha256');
 for (const name of ['Dockerfile','compose.yaml','knowledge.cjs',...assets.map(n => 'public/' + n)]) hash.update(readFileSync(join(out,name)));

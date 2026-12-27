@@ -1,4 +1,5 @@
 import { closest, trimMessage } from '@agora/core';
+import { kbOptions } from './kb.js';
 
 interface Command {
   /** Options that need a value. */
@@ -47,6 +48,7 @@ const commands: Readonly<Record<string, Command>> = {
   },
   inbox: { values: ['agent', 'status', 'scope', 'turn', 'generation', 'action', 'note', 'message'], switches: ['stale'] },
   reconcile: { values: ['intent', 'action', 'confirmed-stop', 'write-gen'] },
+  kb: kbOptions,
   library: { values: ['scope', 'query', 'ref', 'project', 'source', 'prefix', 'message', 'case', 'description', 'title', 'candidate', 'id', 'tag', 'kind','view','file','expected','resolve','revision','operation','confirm','offset','limit','at','uid','library-uid'], switches:['double','fresh','rebase','all'] },
   board: { values: ['task', 'project', 'scope', 'revision'] },
 };
