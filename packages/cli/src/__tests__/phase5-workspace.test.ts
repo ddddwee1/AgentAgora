@@ -551,7 +551,7 @@ it('passes an explicitly named Astra reviewer a frozen plan, returns directly to
   store.upsertBoardItem({ scopeId: 'council', itemId: 'plan', content: { plan: 'revision-one' }, updatedBy: 'agent:chief' });
   store.upsertBoardItem({ scopeId: 'council', itemId: 'other', content: { plan: 'private-other-item' }, updatedBy: 'agent:chief' });
   a.turns.mockImplementationOnce(async () => {
-    const args = { action: 'ask', projectId: 'p', text: '独立审核', itemId: 'plan', members: [{id:'critic',adapter:'codex-app-server', model:'gpt-6.3-astra', effort:'xhigh'}] };
+    const args = { action: 'ask', wait: false, projectId: 'p', text: '独立审核', itemId: 'plan', members: [{id:'critic',adapter:'codex-app-server', model:'gpt-6.3-astra', effort:'xhigh'}] };
     expect(() => a.handoff('chief', { ...args, members: [{id:'bad id', adapter:'codex-app-server'}] })).toThrow();
     expect(a.handoff('chief', args)).toMatchObject({
       members: [{agentId:'p/critic', model:'gpt-6.3-astra',effort:'xhigh'}],

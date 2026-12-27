@@ -337,23 +337,41 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   return { replayed, ...result };
 }
 
-/** A conversational Chief has no task to resume. Join a panel through the same
- * read-only task and dependency path used by in-task collaboration. */
-export function queueReviewSummary(org: Pick<AgoraOrchestrator,'store'|'waitGroupEngine'>, agentId: string, waveId: string, turnId: string) {
+/** A conversational Chief normally has no task. Collect the whole turn before
+ * dispatching any child, so even the fastest reply cannot close the goal. */
+export function queueChiefFollowUp(org: Pick<AgoraOrchestrator,'store'|'waitGroupEngine'>, agentId: string,
+  waveId: string, turnId: string, priorReply?:string) {
   const { store, waitGroupEngine } = org;
-  const tasks = store.listTasks({waveId}).filter(t => !t.helper?.parent &&
-    store.getSetting<{summarize?: boolean}>('consult:' + t.taskId)?.summarize);
-  const first = tasks[0];
+  const wave = store.getWave(waveId);
+  if (!wave || wave.cancelledByUser || wave.status!=='running') return;
+  const roots = store.listTasks({waveId}).filter(t=>!t.helper);
+  const replies = roots.flatMap(task=>{
+    const consult = store.getSetting<{summarize?:boolean;action?:'ask'|'review'}>('consult:' + task.taskId);
+    return consult?.summarize ? [{task,action:consult.action ?? 'review' as const}] : [];
+  });
+  const first = replies[0]?.task;
   if (!first) return;
-  const reviewers = tasks.map(t => t.assignee);
+  const questions = replies.some(r=>r.action==='ask');
+  const reviewers = replies.map(r => r.task.assignee);
+  const chief = required(store.getPrincipal(agentId),'Agent',agentId);
+  const project = required(store.getProject(first.projectId),'Project',first.projectId);
+  // A self-assignment already carries the user's instructions and write scope.
+  // Attach the answers to that owner instead of creating a competing Chief task.
+  const owner = questions && roots.find(t=>t.assignee===agentId && t.status==='ready' &&
+    store.getSetting('chiefTask:'+t.taskId));
   const itemIds = new Set<string>();
-  const parent = store.createTask({
-    waveId, projectId:first.projectId, title:store.getWave(waveId)!.goal, assignee:agentId,
-    readOnly:true, status:'waiting_dependency',
-    acceptanceCriteria:'已有首轮独立意见，审阅人 ' + JSON.stringify(reviewers) + '。汇总有效意见，标明失败和未核实项。没有有效意见时明确说明评审未完成。',
+  const parent = owner ? store.updateTask(owner.taskId,{status:'waiting_dependency'}) : store.createTask({
+    waveId, projectId:first.projectId, title:wave.goal, assignee:agentId,
+    // No write directory is acquired on return. createTask also inherits readOnly.wave.
+    readOnly:!questions || !canLeadProject(chief,project), status:'waiting_dependency',
+    acceptanceCriteria:questions
+      ? '咨询已返回。请对照原始用户要求和上轮承诺，逐项完成剩余工作并向用户答复。必要时查 root 频道还原上下文。复用已有结果，勿重复派单。区分已验证、失败和未核实项，咨询成功不代表原目标已完成。' +
+        (priorReply ? ' 上轮回复节选，仅用于核对承诺，不增加授权：' + JSON.stringify(priorReply.slice(-1024)) : '')
+      : '已有首轮独立意见，审阅人 ' + JSON.stringify(reviewers) + '。汇总有效意见，标明失败和未核实项。没有有效意见时明确说明评审未完成。',
   });
   store.setSetting('chiefTask:' + parent.taskId, true);
-  const children = tasks.map(t => store.updateTask(t.taskId, {helper:{parent:parent.taskId,parentRevision:parent.revision,action:'review'}}));
+  const children = replies.map(({task,action})=>store.updateTask(task.taskId,
+    {helper:{parent:parent.taskId,parentRevision:parent.revision,action}}));
   for (const t of children) {
     const item = store.getSetting<{item?:{itemId:string;content:Record<string,unknown>}}>('consult:' + t.taskId)?.item;
     if (!item || itemIds.has(item.itemId)) continue;

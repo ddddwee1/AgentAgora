@@ -20,7 +20,7 @@ import { cleanScratch } from './runtime/scratch.js';
 import { canWriteTask, writeRoot } from './runtime/write-scope.js';
 import { canCheckCopy, runCheck, taskChecks } from './runtime/checks.js';
 import { requireModel } from './org/staffing.js';
-import { queueReviewSummary } from './runtime/collaborate.js';
+import { queueChiefFollowUp } from './runtime/collaborate.js';
 import { OrgEvolutionService } from './org/evolution.js';
 import { readConfig, fingerprint } from './org/config-file.js';
 import { TeamConfiguration } from './org/team.js';
@@ -607,7 +607,7 @@ export class AgoraOrchestrator {
     if (this.conversation || this.isAgentBusy(agentId)) conflict('SESSION_BUSY', 'Chief is busy');
     const projects = this.team.routing();
     const action = (readOnly ? '本次只读。' : '仅保存共享文档用 agora_board。明确要求修改其他文件时，第一步调用 agora_collaborate(action="delegate",agent="chief",text=完整目标及已定选择)，随即结束本轮。检查验证留给执行轮。') +
-      '讨论直接回答。仅按需查资料。找人用 agora_collaborate，ask 直接返回各自答复，review 由你汇总，delegate 委派。必需结果设 required:true。';
+      '讨论直接回答。仅按需查资料。找人用 agora_collaborate，ask 和 review 同轮答复收齐后自动接回你完成原请求。仅用户只想看对方原文且无需你继续时用 ask 加 wait:false。delegate 委派。必需结果设 required:true。';
     this.conversation = { agentId, goal, waveId, readOnly };
     try {
       const result = await this.dispatchCoordinationTurn(agentId, {
@@ -617,7 +617,8 @@ export class AgoraOrchestrator {
           (fresh && actor ? this.priorExchange(agentId,actor,goal) : '') + '当前用户消息\n' + goal,
       });
       if (result.terminalEvent.type === 'turn.completed' && this.store.getWave(waveId)) {
-        this.store.transaction(() => queueReviewSummary(this, agentId, waveId, result.turnId));
+        const reply = result.terminalEvent.finalText;
+        this.store.transaction(() => queueChiefFollowUp(this, agentId, waveId, result.turnId, reply));
       }
       return { ...result, waveId: this.store.getWave(waveId)?.waveId };
     } finally {

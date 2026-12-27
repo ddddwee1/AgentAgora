@@ -68,7 +68,8 @@ export function requireModel(org: AgoraOrchestrator, member: AgentPrincipal, cho
 }
 
 export function consult(org: AgoraOrchestrator, chief: AgentPrincipal, args: {
-  waveId:string; projectId:string; agentId:string; text:string; model?:ModelInput; itemId?:string; summarize?:boolean; required?:boolean;
+  waveId:string; projectId:string; agentId:string; text:string; model?:ModelInput; itemId?:string;
+  action?:'ask'|'review'; summarize?:boolean; required?:boolean;
 }) {
   if (chief.role !== 'chief') invalid('CHIEF_ONLY','仅 Chief 可直接邀请审阅者');
   const {store} = org;
@@ -83,7 +84,7 @@ export function consult(org: AgoraOrchestrator, chief: AgentPrincipal, args: {
     title: args.text, acceptanceCriteria: args.text, readOnly: true, required:args.required });
   // Copy just the explicitly selected revision. The reviewer cannot enumerate the council.
   const item = args.itemId ? required(store.getBoardItem('council', String(args.itemId)), 'Board item', String(args.itemId)) : null;
-  store.setSetting('consult:' + task.taskId, { reviewer, summarize:args.summarize, item: item && {
+  store.setSetting('consult:' + task.taskId, { reviewer, action:args.action, summarize:args.summarize, item: item && {
     itemId: item.itemId, revision: item.revision, content: item.content,
   } });
   store.appendEvent('org.review_requested', { waveId, taskId: task.taskId, ...reviewer, itemId: item?.itemId, revision: item?.revision });
@@ -105,6 +106,8 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
   const root = store.getSetting<string>('root');
   const project = id || (projects.length===1 || projects.every(p=>p.rootDir===root) ? projects[0]?.projectId ?? '' : '');
   if (args.required!==undefined && typeof args.required!=='boolean') invalid('INVALID_REQUIRED','required 应为布尔值');
+  if (args.wait!==undefined && (action!=='ask' || typeof args.wait!=='boolean'))
+    invalid('INVALID_WAIT','普通对话只有 ask 可指定布尔值 wait');
   if (args.worktree !== undefined && typeof args.worktree !== 'boolean') invalid('INVALID_SCOPE','worktree 应为布尔值');
   const {replayed,result} = store.executeIdempotentCommand({
     actorKey:formatAgentActorKey(actor.agentId),commandId,commandType:'collaborate.start',payload:args,
@@ -140,9 +143,14 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
               (args.itemId !== undefined || !store.getPrincipal(m.id)?.active))
             deny('跨仓请只邀请已有成员，并明确提供获准分享的材料');
         }
+        // required controls failure accounting. Only an explicit direct-answer
+        // request gives up the conversational Chief's turn after the answers.
+        const purpose = action==='review' ? 'review' : 'ask';
+        const resumeChief = purpose==='review' || args.wait!==false;
         const reviews = selected.map(m=>consult(org,actor,{waveId,projectId:m.projectId,agentId:m.id,model:m.model,
-          text:m.text ?? text,itemId:args.itemId===undefined?undefined:validName(String(args.itemId),'item'),summarize:action==='review',required:args.required===true}));
-        return {taskIds:reviews.map(r=>r.task.taskId),members:reviews.map(r=>r.reviewer)};
+          text:m.text ?? text,itemId:args.itemId===undefined?undefined:validName(String(args.itemId),'item'),
+          action:purpose,summarize:resumeChief,required:args.required===true}));
+        return {taskIds:reviews.map(r=>r.task.taskId),members:reviews.map(r=>r.reviewer),resumeChief};
       }
       if (selected.length > 1 && args.team)
         invalid('INVALID_ASSIGNMENT','指定随行成员时，请选一名负责人');

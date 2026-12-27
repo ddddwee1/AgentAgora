@@ -361,9 +361,9 @@ it.each(['.', 'front'])('takes no write lock and replays an ordinary Chief messa
   await expect(user.submit('user:local','same',{text:'different'})).rejects.toThrow();
 });
 
-it.each(['.', 'front'])('respects required:false and sends a single direct answer in %s',async rootDir=>{
+it.each(['.', 'front'])('respects wait:false and sends a single direct answer in %s',async rootDir=>{
   const a=fixture((id,call)=>{
-    if(id==='chief')call('ask',{agent:'main/critic',text:'help',required:false});
+    if(id==='chief')call('ask',{agent:'main/critic',text:'help',required:false,wait:false});
   },'main: {rootDir: '+rootDir+', workers: {critic: {}}}');
   const user=new UserWorkspace(a.org);
   const request=()=>user.submit('user:local','same',{text:'ask'});
@@ -609,14 +609,109 @@ it.each([false,true])('joins a cross-project review once, separate calls=%s',asy
   expect(a.org.store.listTasks().every(t=>t.readOnly)).toBe(true);
 });
 
-it('lets multiple direct questions return without an implicit summary',async()=>{
+it('lets multiple direct questions opt out of the Chief follow-up',async()=>{
   const a=fixture((id,call)=>{
-    if(id==='chief'&&a.turns.length===1)call('ask',{members:[{id:'main/a'},{id:'main/b'}],text:'check'});
+    if(id==='chief'&&a.turns.length===1)call('ask',{members:[{id:'main/a'},{id:'main/b'}],text:'check',wait:false});
   },'main: {rootDir: ., workers: {a: {}, b: {}}}');
   const result=await new UserWorkspace(a.org).submit('user:test','ask',{text:'ask'});
   expect(result).toMatchObject({status:'succeeded'});
   expect(a.turns).toEqual(['chief','main/a','main/b']);
   expect(a.org.store.listTasks().every(t=>!t.required)).toBe(true);
+});
+
+it('resumes Chief with an existing probe and the complete request before closing a conversational wave',async()=>{
+  const text='核对型号，再给出团队预览和知识沉淀计划';
+  const a=fixture((id,call,prompt)=>{
+    if(id!=='chief')return;
+    if (a.turns.length===1) {
+      const args={commandId:'probe-call',text:'verify model',required:true,
+        members:[{id:'astra-probe',adapter:'codex-app-server',model:'gpt-6.3-astra',effort:'max'}]};
+      const first=call('ask',args);
+      expect(first).toMatchObject({resumeChief:true});
+      expect(call('ask',args)).toMatchObject({replayed:true,resumeChief:true});
+      return;
+    }
+    expect(prompt).toContain(text);
+    expect(prompt).toContain('done by chief');
+    expect(prompt).toContain('acceptedResults=');
+    expect(prompt).toContain('done by main/astra-probe');
+    expect(a.org.store.listWaves()[0]?.status).toBe('running');
+    expect(a.org.store.listDirectoryLocks()).toEqual([]);
+  },undefined,1,1);
+  const send=()=>a.user.submit('user:local','original',{text});
+  expect(await send()).toMatchObject({status:'succeeded'});
+  expect(await send()).toMatchObject({status:'succeeded'});
+  expect(a.errors).toEqual([]);
+  expect(a.turns).toEqual(['chief','main/astra-probe','chief']);
+  const tasks=a.org.store.listTasks();
+  const owner=tasks.find(t=>t.assignee==='chief')!;
+  expect(owner).toMatchObject({required:true,status:'succeeded',targetDir:null});
+  expect(tasks.find(t=>t.assignee==='main/astra-probe')).toMatchObject({
+    readOnly:true,helper:{parent:owner.taskId,action:'ask'}});
+  expect(a.org.store.listWaitGroups({taskId:owner.taskId})).toHaveLength(1);
+  expect(a.org.store.getPrincipal('main/astra-probe')?.active).toBe(false);
+});
+
+it('collects mixed conversational asks and reviews once, including optional failures, within the original read-only scope',async()=>{
+  const a=fixture((id,call,prompt)=>{
+    if(id==='main/offline') throw Error('offline');
+    if(id!=='chief')return;
+    if(a.turns.length===1){
+      call('ask',{agent:'expert',text:'advise'});
+      call('ask',{agent:'offline',text:'advise',required:false});
+      call('review',{agent:'critic',text:'review'});
+    } else {
+      expect(prompt).toContain('done by main/expert');
+      expect(prompt).toContain('done by main/critic');
+      expect(prompt).toContain('failed');
+    }
+  });
+  const result=await a.user.submit('user:local','mixed',{text:'plan only',readOnly:true});
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(a.errors.map(String)).toEqual(['Error: offline']);
+  expect(a.turns.filter(id=>id==='chief')).toHaveLength(2);
+  expect(a.org.store.listTasks().every(t=>t.readOnly)).toBe(true);
+});
+
+it('feeds replies into an existing Chief assignment without creating a second owner', async () => {
+  const a=fixture((id,call,prompt)=>{
+    if(id!=='chief') return;
+    if(a.turns.length===1){
+      call('delegate',{agent:'chief',text:'use the evidence to prepare the plan'});
+      call('ask',{agent:'expert',text:'run probe',required:true});
+    } else {
+      expect(prompt).toContain('use the evidence to prepare the plan');
+      expect(prompt).toContain('done by main/expert');
+    }
+  });
+  const result=await a.user.submit('user:local','own',{text:'verify then plan'});
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(a.errors).toEqual([]);
+  expect(a.turns).toEqual(['chief','main/expert','chief']);
+  expect(a.org.store.listTasks()).toHaveLength(2);
+});
+
+it('keeps a failed required probe from being reported as a successful goal',async()=>{
+  const a=fixture((id,call)=>{
+    if(id==='main/probe')throw new Error('probe failed');
+    if(a.turns.length===1) call('ask',{agent:'probe',required:true,text:'check'});
+  });
+  const result=await a.user.submit('user:local','required',{text:'verify first'});
+  expect(result).toMatchObject({status:'failed',reason:'required_failed'});
+  expect(a.errors.map(String)).toEqual(['Error: probe failed']);
+  expect(a.org.store.listWaitGroups({status:'collecting'})).toHaveLength(0);
+});
+
+it('keeps an unsuccessful Chief follow-up from being hidden by a successful probe',async()=>{
+  const a=fixture((id,call)=>{
+    if(id!=='chief')return;
+    if(a.turns.length>1)throw new Error('incomplete plan');
+    call('ask',{agent:'probe',text:'check',required:true});
+  });
+  const result=await a.user.submit('user:local','finish',{text:'verify then plan'});
+  expect(result).toMatchObject({status:'failed',reason:'required_failed'});
+  expect(a.turns).toEqual(['chief','main/probe','chief']);
+  expect(a.errors.map(String)).toEqual(['Error: incomplete plan']);
 });
 
 it('delivers a human correction only to the addressed member',async()=>{
