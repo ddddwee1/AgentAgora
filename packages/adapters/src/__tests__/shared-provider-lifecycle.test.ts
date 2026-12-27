@@ -959,8 +959,10 @@ describe('stdio transport failures', () => {
       createInterface({ input: process.stdin }).on('line', (line) => {
         const { id, method, params } = JSON.parse(line);
         if (method === 'initialize') send({ id, result: { userAgent: 'agora/0.171.0' } });
+        if (method === 'config/read') send({id,result:{config:{}}});
         if (method === 'thread/start') send({ id, result: { thread: { id: 'native' }, approvalPolicy: params.approvalPolicy,
-          sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false } } });
+          activePermissionProfile:{id:params.permissions,extends:':workspace'},runtimeWorkspaceRoots:params.runtimeWorkspaceRoots,
+          sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: true } } });
         if (method === 'turn/start') {
           const command = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
           writeFileSync(${JSON.stringify(join(dir, 'pid'))}, String(command.pid));

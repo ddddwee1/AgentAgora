@@ -8,16 +8,18 @@ import type { NativeRequestId } from '@agora/protocol';
 import { AdapterRpcError } from './contract.js';
 import { asRecord, isNativeRequestId, requestKey, toErrorMessage } from './protocol-utils.js';
 
-// Keep operator credentials out of local provider processes and their shell children.
-// The trusted host still performs policy-bound library requests over MCP.
-export function providerInvocation(command:string,args:readonly string[]) {
+// Share both the configured names and their real paths between Seatbelt and Codex.
+export function protectedProviderPaths() {
   const home=resolve(process.env.AGORA_HOME||join(homedir(),'.agora'));
-  if(process.platform!=='darwin')return {command,args};
   const base=existsSync(home)?realpathSync(home):home;
   const denied=[join(homedir(),'.config','agora-knowledge'),
     ...['tokens','contributors','libraries','operator','archives','libraries.yaml','remote.key'].map(n=>join(base,n))];
-  const paths=[...new Set(denied.flatMap(p=>existsSync(p)?[p,realpathSync(p)]:[p]))];
-  const rules=paths.map(p=>'(subpath '+JSON.stringify(p)+')').join(' ');
+  return [...new Set(denied.flatMap(p=>existsSync(p)?[p,realpathSync(p)]:[p]))];
+}
+
+export function providerInvocation(command:string,args:readonly string[]) {
+  if(process.platform!=='darwin')return {command,args:[...args]};
+  const rules=protectedProviderPaths().map(p=>'(subpath '+JSON.stringify(p)+')').join(' ');
   const profile='(version 1)(allow default)(deny file-read-data file-write* '+rules+')';
   return {command:'/usr/bin/sandbox-exec',args:['-p',profile,command,...args]};
 }
@@ -52,6 +54,7 @@ export interface JsonRpcTransportOptions {
   readonly command: string;
   readonly args: readonly string[];
   readonly cwd: string;
+  readonly codexProfile?: { readonly name: string; readonly definition: string };
   readonly env?: NodeJS.ProcessEnv;
   readonly wire?: WireFormat;
   readonly includeJsonRpcVersionField?: boolean;
@@ -94,7 +97,15 @@ export class JsonRpcStdioTransport {
       options.spawnFn ??
       ((command, args, spawnOpts) => nodeSpawn(command, args, spawnOpts) as unknown as ChildProcess);
 
-    const invocation=options.spawnFn?options:providerInvocation(options.command,options.args);
+    // Codex applies Seatbelt to each command. Wrapping its app-server here would
+    // make the second sandbox_apply fail with EPERM before even pwd can run.
+    const profile = options.codexProfile;
+    if (profile && options.args[0] !== 'app-server') throw new Error('Expected Codex app-server');
+    const invocation = profile ? {
+      command: options.command,
+      args: [...options.args, '-c', 'permissions.' + profile.name + '=' + profile.definition,
+        '-c', 'default_permissions=' + JSON.stringify(profile.name)],
+    } : options.spawnFn ? options : providerInvocation(options.command,options.args);
     this.child = spawnFn(invocation.command, invocation.args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
@@ -161,6 +172,10 @@ export class JsonRpcStdioTransport {
 
   get pid(): number | undefined {
     return this.child.pid;
+  }
+
+  get codexProfileName() {
+    return this.options.codexProfile?.name;
   }
 
   get isAlive(): boolean {
@@ -349,7 +364,9 @@ export class JsonRpcStdioTransport {
     }
     const envelope = asRecord(parsed);
     if (!envelope) return;
-    this.options.onEnvelope?.('inbound', envelope);
+    // config/read may include credentials from unrelated servers. Never trace its body.
+    if (!this.options.codexProfile || !asRecord(envelope.result)?.config)
+      this.options.onEnvelope?.('inbound', envelope);
     if (this.options.wire === 'claude-stream') {
       this.handleClaudeLine(envelope);
       return;

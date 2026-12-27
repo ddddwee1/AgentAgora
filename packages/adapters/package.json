@@ -1,6 +1,6 @@
 {
   "name": "@agora/adapters",
-  "version": "0.31.5",
+  "version": "0.31.6",
   "private": true,
   "files": ["dist", "!dist/.tsbuildinfo"],
   "type": "module",

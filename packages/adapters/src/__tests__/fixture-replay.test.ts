@@ -49,7 +49,7 @@ describe('Recorded fixture replay & process crash contract tests', () => {
       if (msg.method === 'initialize') {
         conn.send({ id: msg.id, result: initResp });
       } else if (msg.method === 'thread/start') {
-        conn.send({ id: msg.id, result: { ...threadStartResp as object, approvalPolicy:'never' } });
+        conn.send({ id: msg.id, result: { ...threadStartResp as object, ...threadReply(msg,(threadStartResp as {thread:{id:string}}).thread.id) } });
       } else if (msg.method === 'turn/start') {
         conn.send({ id: msg.id, result: turnStartResp });
         for (const notif of turnNotifications) {

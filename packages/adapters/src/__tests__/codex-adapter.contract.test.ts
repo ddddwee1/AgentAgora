@@ -50,7 +50,7 @@ describe('CodexAppServerAdapter contract tests', () => {
   ] as const)('rejects a Codex sandbox mismatch before turn/start (%s)', async (reason, sandbox) => {
     const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
       if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'client/0.171.0' } });
-      if (msg.method === 'thread/resume') conn.send({ id: msg.id, result: { thread: { id: 'thread' }, sandbox } });
+      if (msg.method === 'thread/resume') conn.send({ id: msg.id, result: { ...threadReply(msg,'thread'), sandbox } });
     });
     const adapter = new CodexAppServerAdapter({ spawnFn });
     await expect(adapter.openSession({
@@ -60,12 +60,30 @@ describe('CodexAppServerAdapter contract tests', () => {
     expect(connections[0]!.received.some(m => m.method === 'turn/start')).toBe(false);
   });
 
+  it.each(['missing','other','wrong base','extra root','offline'])('rejects an unconfirmed native profile (%s)', async reason => {
+    const {spawnFn,connections}=createFakeSpawn((conn,msg)=>{
+      if (msg.method==='initialize') conn.send({id:msg.id,result:{}});
+      if (msg.method==='thread/start') {
+        const reply=threadReply(msg,'untrusted');
+        const changed=reason==='missing' ? {activePermissionProfile:undefined}
+          : reason==='other' ? {activePermissionProfile:{...reply.activePermissionProfile,id:'personal'}}
+          : reason==='wrong base' ? {activePermissionProfile:{...reply.activePermissionProfile,extends:':read-only'}}
+          : reason==='extra root' ? {runtimeWorkspaceRoots:['/tmp/proj-a','/outside']}
+          : {sandbox:{...reply.sandbox,networkAccess:false}};
+        conn.send({id:msg.id,result:{...reply,...changed}});
+      }
+    });
+    const adapter=new CodexAppServerAdapter({spawnFn});
+    await expect(adapter.openSession({hostSessionId:'deny',principal:makePrincipal(),cwd:'/tmp/proj-a',
+      permissionMode:'yolo',systemPrompt:'',mcpServers:[]})).rejects.toThrow(IsolationRequirementError);
+    expect(connections[0]!.received.some(m=>m.method==='turn/start')).toBe(false);
+  });
+
   it.each(['plan','yolo'] as const)('enables networking on every %s turn without granting extra writes', async permissionMode => {
     const {spawnFn,connections} = createFakeSpawn((conn,msg) => {
       if (msg.method === 'initialize') conn.send({id:msg.id,result:{}});
       if (msg.method === 'thread/start' || msg.method === 'thread/resume') {
         const reply = threadReply(msg,'online');
-        reply.sandbox.networkAccess = msg.method === 'thread/resume';
         conn.send({id:msg.id,result:reply});
       }
       if (msg.method === 'turn/start') {
@@ -82,10 +100,22 @@ describe('CodexAppServerAdapter contract tests', () => {
         for await (const event of adapter.startTurn('check',{turnId:'net',prompt:'network probe'})) events.push(event);
         expect(events.at(-1)?.type).toBe('turn.completed');
         const turn = connections.at(-1)!.received.find(m=>m.method==='turn/start')!.params;
-        expect(turn).toMatchObject({approvalPolicy:'never',sandboxPolicy:permissionMode==='plan'
-          ? {type:'readOnly',networkAccess:true}
-          : {type:'workspaceWrite',networkAccess:true,writableRoots:['/tmp/proj-a']}});
-        if (permissionMode==='plan') expect(turn).not.toHaveProperty('sandboxPolicy.writableRoots');
+        const connection=connections.at(-1)!;
+        const thread=connection.received.find(m=>m.method=== (resumeNativeSessionId ? 'thread/resume' : 'thread/start'))!.params as Record<string, unknown>;
+        expect(thread).not.toHaveProperty('sandbox');
+        expect(connection.command).toBe('codex');
+        expect(connection.received[0]!.params).toMatchObject({capabilities:{experimentalApi:true}});
+        expect(thread.runtimeWorkspaceRoots).toEqual(['/tmp/proj-a']);
+        expect(thread.permissions).toMatch(permissionMode==='plan'?/^agora-read-/:/^agora-write-/);
+        expect(connection.args).toContain('default_permissions='+JSON.stringify(thread.permissions));
+        const profile=connection.args.find(s=>s.startsWith('permissions.'+thread.permissions+'='))!;
+        expect(profile).toContain('network={enabled=true}');
+        expect(profile).toContain('/operator"="deny"');
+        expect(profile).toContain('/remote.key"="deny"');
+        expect(profile).toContain('/libraries"="deny"');
+        expect(profile).toContain(permissionMode==='plan'?'extends=":read-only"':'extends=":workspace"');
+        expect(turn).toMatchObject({approvalPolicy:'never',permissions:thread.permissions});
+        expect(turn).not.toHaveProperty('sandboxPolicy');
       } finally { await adapter.closeSession('check'); }
     }
   });
@@ -207,8 +237,8 @@ describe('CodexAppServerAdapter contract tests', () => {
     expect((threadStart?.params as Record<string, unknown>)?.config).toEqual({
       mcp_servers: {
         agora: {
-          command: 'node',
-          args: ['mcp.js'],
+          command: '/usr/bin/sandbox-exec',
+          args: ['-p', expect.stringContaining('/operator'), 'node', 'mcp.js'],
           env: { AGORA_AGENT_TOKEN: 'tok-123' },
         },
       },
@@ -987,13 +1017,13 @@ describe('Codex delivery permissions', () => {
     try {
       const params = connections[0]!.received.find(m => m.method === 'thread/start')!.params as {
         config: { mcp_servers: Record<string, { tools?: Record<string, { approval_mode: string }> }> };
-        sandbox: string;
+        permissions: string;
       };
       const { agora, custom } = params.config.mcp_servers;
       expect(Object.keys(agora?.tools ?? {}).sort()).toEqual(expected);
       expect(Object.values(agora?.tools ?? {}).every(v => v.approval_mode === 'approve')).toBe(true);
       expect(custom?.tools).toBeUndefined();
-      expect(params.sandbox).toBe(permissionMode === 'plan' ? 'read-only' : 'workspace-write');
+      expect(params.permissions).toMatch(permissionMode === 'plan' ? /^agora-read-/ : /^agora-write-/);
     } finally {
       await adapter.closeSession('delivery');
     }

@@ -95,7 +95,7 @@ async function replayCodex(t, gap) {
   let i=0
   const {spawnFn} = createFakeSpawn((c,m) => {
     if (m.method === 'initialize') reply(c,m,rows[0].result)
-    if (m.method === 'thread/resume') reply(c,m, {...resumed, approvalPolicy:'never'})
+    if (m.method === 'thread/resume') reply(c,m, {...resumed, ...threadReply(m,resumed.thread.id)})
     if (m.method === 'turn/start') {
       const index = i++
       const batch = batches[index]

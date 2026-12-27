@@ -1,5 +1,5 @@
 import { cliModelCatalog } from '../model-catalog.js';
-import { isAbsolute, resolve } from 'node:path';
+import { codexProfile, codexRoots, codexMcpConfig, confirmCodexProfile } from './permissions.js';
 import type {
   AgoraEvent,
   ApprovalDecision,
@@ -35,7 +35,6 @@ import {
   mapCodexNotificationToEvents,
   mapCodexServerRequestToEvent,
   mapCodexTokenUsage,
-  mapMcpServersToCodexConfig,
 } from './codex-event-mapper.js';
 
 export interface CodexAdapterOptions extends StdioAdapterBaseOptions {}
@@ -90,7 +89,7 @@ interface ActiveCodexTurn extends StdioActiveTurn {
 }
 
 interface CodexSessionState extends StdioSessionState<ActiveCodexTurn, PendingCodexRequest> {
-  readonly sandboxPolicy: JsonObject;
+  readonly permissions: string;
   readonly effort?: import('@agora/protocol').ReasoningEffort;
   readonly model?: string;
   readonly completedNativeTurnIds: Set<string>;
@@ -190,10 +189,12 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
     super(options);
   }
 
-  protected override buildSpawnConfig(): StdioSpawnConfig {
+  protected override buildSpawnConfig(input: OpenSessionInput): StdioSpawnConfig {
     return {
       command: this.options.command ?? 'codex',
-      args: ['app-server', '--listen', 'stdio://', ...(this.options.extraArgs ?? [])],
+      args: ['app-server', '--listen', 'stdio://', ...(this.options.extraArgs ?? []),
+        '--disable', 'hooks', '--disable', 'plugins'],
+      codexProfile: codexProfile(input.permissionMode === 'plan'),
       includeJsonRpcVersionField: false,
     };
   }
@@ -204,7 +205,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
     transport: JsonRpcStdioTransport,
     signal?: AbortSignal,
   ) {
-    const initRaw = await transport.request<JsonObject>('initialize', { clientInfo: this.clientInfo() }, { signal });
+    const initRaw = await transport.request<JsonObject>('initialize', { clientInfo: this.clientInfo(), capabilities: { experimentalApi: true } }, { signal });
     transport.notify('initialized', {});
 
     const capabilities = this.evaluateStdioIsolation(
@@ -213,14 +214,16 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
       extractCodexVersionFromUserAgent(asRecord(initRaw)?.userAgent),
     );
     const readOnly = input.permissionMode === 'plan';
-    const delivery = input.autoApproveDelivery ? readOnly ? 'report' : 'write' : undefined;
-    const mcpConfig = mapMcpServersToCodexConfig(input.mcpServers, delivery);
+    const permissions = transport.codexProfileName;
+    if (!permissions) throw new IsolationRequirementError(this.kind, 'Missing native Codex permissions profile.');
+    const runtimeWorkspaceRoots = codexRoots(input, cwd);
+    const mcpConfig = await codexMcpConfig(input, cwd, transport, signal);
     const threadMethod = input.resumeNativeSessionId ? 'thread/resume' : 'thread/start';
     const threadResp = await transport.request<JsonObject>(
       threadMethod,
       {
         cwd,
-        sandbox: readOnly ? 'read-only' : 'workspace-write',
+        permissions, runtimeWorkspaceRoots,
         approvalPolicy: 'never',
         developerInstructions: input.systemPrompt,
         ...(input.model ? { model: input.model } : {}),
@@ -236,32 +239,14 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
     const returnedId = asNonEmptyString(asRecord(asRecord(threadResp)?.thread)?.id);
     if (!returnedId) throw new AdapterCapabilityError(this.kind, `Codex ${threadMethod} response did not return thread.id`);
 
-    const writableRoots =
-      input.principal.fileScope.writableRoots.length > 0
-        ? input.principal.fileScope.writableRoots.map((r) => resolve(r))
-        : [cwd];
-    // The thread response describes the file boundary. Networking is set on every turn.
-    const policy = asRecord(threadResp.sandbox);
-    const expected = readOnly ? 'readOnly' : 'workspaceWrite';
-    const extraRoots = policy?.writableRoots ?? [];
-    if (policy?.type !== expected ||
-        !Array.isArray(extraRoots) || extraRoots.some(root =>
-          expected === 'readOnly' || typeof root !== 'string' || !isAbsolute(root) || !writableRoots.includes(resolve(root)))) {
-      throw new IsolationRequirementError(this.kind,
-        'Codex did not confirm the requested file sandbox.');
-    }
-    if (threadResp.approvalPolicy !== undefined && threadResp.approvalPolicy !== 'never')
-      throw new AdapterCapabilityError(this.kind, 'Codex did not confirm the requested approval policy.');
+    confirmCodexProfile(threadResp, permissions, readOnly, runtimeWorkspaceRoots);
 
     return {
       resumed: Boolean(input.resumeNativeSessionId && returnedId === input.resumeNativeSessionId),
       session: {
         nativeSessionId: returnedId,
         capabilities,
-        sandboxPolicy: readOnly ? { type: 'readOnly', networkAccess: true } : {
-          type: 'workspaceWrite', networkAccess: true, writableRoots,
-          excludeSlashTmp: false, excludeTmpdirEnvVar: false,
-        },
+        permissions,
         ...(typeof threadResp.model === 'string' ? { confirmedModel: threadResp.model } : {}),
         ...(input.effort ? { effort: input.effort } : {}),
         ...(input.model ? { model: input.model } : {}),
@@ -309,7 +294,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
               input: [{ type: 'text', text: input.prompt }],
               cwd: session.cwd,
               approvalPolicy: 'never',
-              sandboxPolicy: session.sandboxPolicy,
+              permissions: session.permissions,
               ...(session.model ? { model: session.model } : {}),
               ...(session.effort ? { effort: session.effort } : {}),
             },

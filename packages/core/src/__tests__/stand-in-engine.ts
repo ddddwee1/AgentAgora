@@ -44,10 +44,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   if (method === 'initialize' && startGate) {
     const gate = setInterval(() => { if (existsSync(join(dir, 'go'))) { clearInterval(gate); answer(); } }, 10);
   } else if (method === 'initialize') setTimeout(answer, startMs);
+  else if (method === 'config/read') send({id,result:{config:{}}});
   else if (method === 'thread/start' || method === 'thread/resume') {
+    const readOnly=params.permissions.startsWith('agora-read-');
     note(method);
     send({ id, result: { thread: { id: params.threadId ?? 'thread-' + process.pid }, model: params.model, approvalPolicy: params.approvalPolicy,
-      sandbox: { type: params.sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite', writableRoots: [], networkAccess: false } } });
+      activePermissionProfile:{id:params.permissions,extends:readOnly?':read-only':':workspace'},runtimeWorkspaceRoots:params.runtimeWorkspaceRoots,
+      sandbox: { type: readOnly ? 'readOnly' : 'workspaceWrite', writableRoots: [], networkAccess: true } } });
   } else if (method === 'turn/start') {
     const { crash, hang, run, exitAfterTurn, end } = plan();
     const { threadId } = params, turn = { id: process.pid + '-' + ++turns };

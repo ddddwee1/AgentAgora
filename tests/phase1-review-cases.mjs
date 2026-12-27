@@ -90,8 +90,8 @@ test('04 同步回放仓库 Codex 录制样本，应恰好有一个起始事件�
   const incoming = trace.filter(x => x.direction === 'inbound').map(x => x.envelope)
   const { spawnFn } = createFakeSpawn((c, msg) => {
     if (!msg.id) return
-    const result = incoming.find(x => x.id === msg.id).result
-    reply(c, msg, msg.method==='thread/start' ? {...result, approvalPolicy:'never'} : result)
+    const result = incoming.find(x => x.id === (msg.method==='initialize'?1:msg.method==='thread/start'?2:3)).result
+    reply(c, msg, msg.method==='thread/start' ? {...result, ...threadReply(msg,result.thread.id)} : result)
     if (msg.method === 'turn/start') for (const item of incoming) if (item.method) c.send(item)
   })
   const a = new CodexAppServerAdapter({ spawnFn })

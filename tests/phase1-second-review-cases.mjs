@@ -37,7 +37,7 @@ async function codexUsage(t) {
   let i = 0
   const { spawnFn } = createFakeSpawn((c, msg) => {
     if (msg.method === 'initialize') respond(c, msg, rows.find(e => e.result?.userAgent).result)
-    if (msg.method === 'thread/resume') respond(c, msg, {...resumed, approvalPolicy:'never'})
+    if (msg.method === 'thread/resume') respond(c, msg, {...resumed, ...threadReply(msg,resumed.thread.id)})
     if (msg.method === 'turn/start') {
       for (const e of batches[i++]) {
         if (e.result?.turn) respond(c, msg, e.result)
