@@ -56,17 +56,18 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
     const art = store.listArtifacts(taskId).at(-1);
     if (!art || findTargetTaskInvalidation(store, taskId)) continue;
     const material = reviewMaterial(store,child,art.attemptId);
-    const entry = {taskId,versionRef:art.versionRef,author:child.assignee,
-      assessment:store.getSetting('assessment:'+art.attemptId),...(material && {material})};
+    const entry = {taskId,versionRef:art.versionRef,author:child.assignee,evidenceRef:art.artifactId,
+      assessment:store.getSetting('assessment:'+art.attemptId),...(material && {material}),
+      ...(store.getSetting<boolean>('localPass:'+art.attemptId) && {localPassed:true})};
     const size = art.evidence?.length ?? 0;
     if ((!current && size > 384) || size > 1024 ||
         size > remaining || art.evidence?.includes(clippedReply)) {
       const preview = current && remaining > 0 ? art.evidence?.slice(0, Math.min(remaining, 384)) : undefined;
       remaining -= preview?.length ?? 0;
-      results.push({ ...entry, evidenceRef: art.artifactId, ...(preview ? { preview } : {}) });
+      results.push({ ...entry, ...(preview ? { preview } : {}) });
     } else {
       remaining -= size;
-      results.push({ ...entry, ...(child.helper?.action==='review' && {evidenceRef:art.artifactId}), evidence: art.evidence });
+      results.push({ ...entry, evidence: art.evidence });
     }
   }
   return results;
@@ -104,7 +105,8 @@ export function visibleResults(store: WorkspaceStateStore, task: StoredTask, evi
   return store.readableVersions(task, evidenceRef, currentOnly).flatMap(row => {
     if (invalidTarget(store,[row]) || (evidenceRef && row.artifact !== evidenceRef)) return [];
     const taskId = String(row.id);
-    const entry = {taskId, author:row.author, versionRef:row.version, evidenceRef:row.artifact,
+    const entry = {taskId, author:row.author, versionRef:row.version, evidenceRef:String(row.artifact),
+      ...(row.local_passed && {localPassed:true}),
       assessment:row.assessment ? JSON.parse(String(row.assessment)) : undefined,
       checksPassed:row.checked===null ? undefined : !!row.checked, adopted:adopted.has(taskId)};
     if (!evidenceRef) return [{...entry,evidence:undefined}];

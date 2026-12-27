@@ -127,7 +127,10 @@ export class RoleScopedMcpRouter {
           return assessmentPage(store,activeConsultTaskId,execution.attemptId,args.offset);
         if ((activeConsultTaskId || idleConsultTasks) &&
             Object.keys(args).length) throw new PolicyForbiddenError('仅可读取当前指定任务');
-        const view=args.view==='results' && args.evidenceRef!==undefined ? undefined : args.view;
+        if (args.taskId!==undefined && (args.evidenceRef!==undefined || (args.view!==undefined && args.view!=='results') || !text('taskId')?.trim()))
+          throw new PolicyForbiddenError('读取报告时请单传 taskId 或 evidenceRef，可附 offset 和 limit');
+        const lookup=args.evidenceRef!==undefined || args.taskId!==undefined;
+        const view=args.view==='results' && lookup ? undefined : args.view;
         if (view === 'resources') {
           return {holders:store.heldResources().filter(r => principal.role==='chief' || r.projectId===principal.projectId)};
         }
@@ -138,37 +141,45 @@ export class RoleScopedMcpRouter {
           const limit = Number.isSafeInteger(args.limit) ? Math.max(1,Math.min(200,Number(args.limit))) : 20;
           return {scopeId,messages:store.listChannelMessages(scopeId,limit,policyGate.channelStart(scopeId),actorKey)};
         }
-        if (Object.keys(args).some(k => k !== 'view' && k !== 'commandId' && k !== 'evidenceRef' &&
-            !((args.evidenceRef !== undefined || view === 'history' || view === 'tasks') && (k === 'offset' || k === 'limit'))) ||
+        if (Object.keys(args).some(k => k !== 'view' && k !== 'commandId' && k !== 'evidenceRef' && k!=='taskId' &&
+            !((lookup || view === 'history' || view === 'tasks' || view === 'results' || view === 'assignment') && (k === 'offset' || k === 'limit'))) ||
             (view !== undefined && (args.evidenceRef !== undefined || typeof view !== 'string' || !['assignment','tasks','history','roster','results'].includes(view))))
           throw new PolicyForbiddenError('请选择 assignment、tasks、history、roster、results 或单传 evidenceRef');
-        if (view === 'assignment' || view === 'results' || args.evidenceRef !== undefined) {
+        if (view === 'assignment' || view === 'results' || lookup) {
           const task = execution && store.getTask(execution.taskId);
           if (!task || task.status !== 'running' || task.assignee !== principal.agentId ||
               (task.projectEpoch ?? 1) !== store.getProject(task.projectId)?.epoch)
             throw new PolicyForbiddenError('只可查询当前任务的协作记录');
-          if (view==='assignment') return {taskId:task.taskId,title:task.title,revision:task.revision,acceptanceCriteria:task.acceptanceCriteria};
+          const {offset=0,limit=view==='results'?100:6000} = args;
+          if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 ||
+              typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1)
+            throw new PolicyForbiddenError('offset 必须是非负整数，limit 必须是正整数');
+          const paged=args.offset!==undefined || args.limit!==undefined;
+          const page=(total:number)=>paged?{offset,total,...(offset+limit<total&&{nextOffset:offset+limit})}:{};
+          if (view==='assignment') {
+            const body=task.acceptanceCriteria;
+            return {taskId:task.taskId,title:task.title,revision:task.revision,
+              acceptanceCriteria:paged?body.slice(offset,offset+limit):body,...page(body.length)};
+          }
           if (view === 'results') {
             const builds=sharedBuilds(store,task);
-            return {results:visibleResults(store,task),...(builds.length && {builds})};
+            const results=visibleResults(store,task);
+            return {results:paged?results.slice(offset,offset+limit):results,...page(results.length),...(builds.length && {builds})};
           }
-          const ref = text('evidenceRef');
+          const ref = args.taskId===undefined ? text('evidenceRef') :
+            visibleResults(store,task).find(r=>r.taskId===args.taskId)?.evidenceRef;
           const result = ref && visibleResults(store,task,ref)[0];
           if (!result) {
-            const refs=visibleResults(store,task).slice(-8).map(r=>r.evidenceRef);
+            const refs=visibleResults(store,task).slice(-8).map(({taskId,evidenceRef})=>({taskId,evidenceRef}));
             throw new PolicyForbiddenError('该引用不可读或已失效。请用 view=results 查询。可用引用 '+JSON.stringify(refs));
           }
           if (args.offset === undefined && args.limit === undefined) {
             org.noteReportRead(execution!.attemptId,ref!);
             return result;
           }
-          const {offset=0,limit=6000} = args;
-          if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 ||
-              typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1)
-            throw new PolicyForbiddenError('offset 必须是非负整数，limit 必须是正整数');
           const body = result.evidence ?? '';
           org.noteReportRead(execution!.attemptId,ref!,{offset,limit,total:body.length});
-          return {...result,offset,total:body.length,evidence:body.slice(offset,offset+limit)};
+          return {...result,...page(body.length),evidence:body.slice(offset,offset+limit)};
         }
         if (view === 'roster') {
           const wave = org.memberWave(principal.agentId);
@@ -242,6 +253,8 @@ export class RoleScopedMcpRouter {
       }
 
       case 'agora_board': {
+        if (args.versioned!==undefined && (args.artifact===undefined || action!=='write'))
+          throw new PolicyForbiddenError('versioned 仅适用于写入 artifact 文档');
         if (args.file!==undefined && args.artifact===undefined) {
           const active=execution && store.getTask(execution.taskId);
           if (!active || active.assignee!==principal.agentId || org.isReadOnlyTask(active) || action!=='write' ||

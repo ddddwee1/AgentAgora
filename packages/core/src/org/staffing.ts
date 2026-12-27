@@ -135,7 +135,7 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
             (actor.projectId && actor.projectId!==m.projectId)) deny('请选择获准的活跃项目成员');
       }
       if (action!=='delegate') {
-        if (args.targetDir || args.scopeDir || args.worktree || args.readOnly===false || args.fix || args.team)
+        if (args.targetDir || (args.scopeDir!==undefined && (action!=='review'||typeof args.scopeDir!=='string')) || args.worktree || args.readOnly===false || args.fix || args.team)
           deny('直接咨询只能只读');
         for (const m of selected) {
           const source = selected[0]!.projectId;
@@ -148,7 +148,7 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         const purpose = action==='review' ? 'review' : 'ask';
         const resumeChief = purpose==='review' || args.wait!==false;
         const reviews = selected.map(m=>consult(org,actor,{waveId,projectId:m.projectId,agentId:m.id,model:m.model,
-          text:m.text ?? text,itemId:args.itemId===undefined?undefined:validName(String(args.itemId),'item'),
+          text:(m.text ?? text)+(args.scopeDir===undefined?'':'\n只读关注目录 '+JSON.stringify(narrowScope([required(store.getProject(m.projectId),'Project',m.projectId).rootDir],String(args.scopeDir)))+'。不授予写权限。'),itemId:args.itemId===undefined?undefined:validName(String(args.itemId),'item'),
           action:purpose,summarize:resumeChief,required:args.required===true}));
         return {taskIds:reviews.map(r=>r.task.taskId),members:reviews.map(r=>r.reviewer),resumeChief};
       }

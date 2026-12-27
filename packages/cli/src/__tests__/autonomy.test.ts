@@ -1,7 +1,7 @@
 import { confirming } from './delivery-fixture.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { remoteArgs } from '../tui/remote.js';
 import { commandReceipt, goalOverview } from '../tui/results.js';
 import { join } from 'node:path';
@@ -35,6 +35,45 @@ function fixture(onTurn:(id:string, call:Call, prompt:string, cancelled:()=>bool
   const user = new UserWorkspace(org);
   return {org,turns,errors,mock,user,root,auth,router,run:(text:string, readOnly=false) => user.submit('user:local','run',{text,readOnly,chief:true})};
 }
+
+it('pages readable results by task, keeps the review focus read-only and requires an independent reviewer', async()=>{
+  let source='',ref='',count=0;
+  const a=fixture((id,call,prompt)=>{
+    if(id==='main/reader'){
+      expect(call('context',{taskId:source})).toMatchObject({evidence:'done by main/author',evidenceRef:ref});
+      expect(()=>call('context',{taskId:'unknown'})).toThrow(/不可读/);
+      return;
+    }
+    if(id!=='chief') return;
+    if(++count===1){
+      expect(call('context',{view:'assignment',offset:2,limit:3})).toMatchObject({acceptanceCriteria:'dit',offset:2,total:12,nextOffset:5});
+      const issued=call('delegate',{agent:'author',text:'implement',required:true}) as {taskIds:string[]};
+      source=issued.taskIds[0]!;
+      return;
+    }
+    if(count>2) return;
+    const results=call('context',{view:'results',limit:1}) as {results:{evidenceRef:string}[]};
+    ref=results.results[0]!.evidenceRef;
+    expect(prompt).toContain(ref);
+    expect(call('context',{view:'results',offset:1})).toMatchObject({offset:1,total:1,results:[]});
+    expect(call('context',{taskId:source,offset:5,limit:2})).toMatchObject({evidence:'by',evidenceRef:ref,nextOffset:7});
+    expect(()=>call('context',{taskId:source,evidenceRef:ref})).toThrow();
+    expect(()=>call('context',{view:'results',limit:0})).toThrow();
+    expect(()=>call('message',{taskIds:[source],text:'FYI'})).toThrow(/普通留言/);
+    const review={agent:'reader',required:true,text:'inspect',reviewOf:source,scopeDir:'front'};
+    expect(()=>call('review',{...review,scopeDir:'..'})).toThrow();
+    expect(()=>call('review',{...review,agent:'author'})).toThrow(/独立/);
+    expect(()=>call('review',{...review,followUp:source})).toThrow();
+    expect(()=>call('review',{...review,fix:true})).toThrow();
+    call('review',review);
+  });
+  const result=await a.run('audit source');
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  const review=a.org.store.listTasks().find(t=>t.assignee==='main/reader');
+  expect(review).toMatchObject({readOnly:true,targetDir:null,acceptanceCriteria:'inspect',
+    helper:{focusDir:realpathSync(join(a.root,'front')),reviewOf:{taskId:source,evidenceRef:ref,author:'main/author'}}});
+});
 
 it('runs a nested read-only team sequentially with one worker slot', async () => {
   const a = fixture((id, call, prompt) => {
@@ -486,6 +525,13 @@ it('archives visible evidence and task files without echoing either or widening 
     expect(readFileSync(join(a.root,'.agora/artifacts/archive.md'),'utf8')).toBe(text);
     writeFileSync(join(a.root,file),'changed');
     await expect(call('write',{file,artifact})).rejects.toMatchObject({code:'DOCUMENT_EXISTS'});
+    const versioned={file,artifact,versioned:true};
+    const copy=await call('write',versioned) as {path:string};
+    const suffix=createHash('sha256').update('changed').digest('hex').slice(0,12);
+    expect(copy).toMatchObject({previousPath:'.agora/artifacts/archive.md',path:'.agora/artifacts/archive-'+suffix+'.md'});
+    expect(await call('write',versioned)).toEqual(copy);
+    expect(readFileSync(join(a.root,copy.path),'utf8')).toBe('changed');
+    expect(readFileSync(join(a.root,'.agora/artifacts/archive.md'),'utf8')).toBe(text);
     symlinkSync(file,join(a.root,'sym.md'));
     linkSync(join(a.root,file),join(a.root,'hard.md'));
     writeFileSync(join(a.root,'bad.md'),Buffer.from([0xff,0]));
@@ -1020,13 +1066,13 @@ it('keeps coordination lock-free and reacquires only when the Chief requests a w
   expect(leases).toEqual([0,0,1]);
 });
 
-it('allows a live owner to answer a helper without waiting for a second owner turn',async()=>{
+it.each(['message','reply'])('allows a live owner to answer a helper via %s without a second owner turn',async action=>{
   const a=fixture(async(id,call,prompt)=>{
     if(id==='chief' && a.turns.length===1) {
       const {taskIds}=call('delegate',{agent:'a',wait:false,text:'adjust'}) as {taskIds:string[]};
       await vi.waitFor(()=>expect(steer).toHaveBeenCalledTimes(1));
       expect(steer.mock.calls[0]![2]).toContain('which setting?');
-      expect(call('message',{taskIds,text:'use blue'})).toMatchObject({answered:taskIds[0]});
+      expect(call(action,{taskIds,text:'use blue'})).toMatchObject({answered:taskIds[0]});
       await vi.waitFor(()=>expect(a.org.store.getTask(taskIds[0]!)?.status).toBe('succeeded'));
       expect(call('wait',{taskIds})).toMatchObject({waiting:false});
     } else if(id==='main/a' && !prompt.includes('委派人回复 use blue')) {

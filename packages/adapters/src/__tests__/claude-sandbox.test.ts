@@ -12,11 +12,12 @@ import { ClaudeCodeAdapter } from '../claude/claude-adapter.js';
 it.runIf(process.platform==='darwin' && process.env.AGORA_RUN_LIVE_PROBES==='1')(
   'runs Claude Bash in one sandbox and protects Agora from Bash, file tools and MCP', async () => {
     const home=realpathSync(mkdtempSync(join(tmpdir(),'agora-claude-')));
+    const temporaryDirectory=realpathSync(mkdtempSync('/private/tmp/ag-0123456789'));
     const cwd=join(home,'project'), state=join(home,'state'), config=join(home,'.claude');
     const secret=join(state,'operator','fixture'), denied=join(state,'operator','not-created');
     const bash=(command:string)=>({name:'Bash',input:{command,description:'Check the test fixture'}});
     const calls=[bash('pwd'),bash('cat '+JSON.stringify(secret)),{name:'Read',input:{file_path:secret}},
-      {name:'Write',input:{file_path:denied,content:'test'}},bash('touch '+JSON.stringify(denied)),bash('touch in-project')];
+      {name:'Write',input:{file_path:denied,content:'test'}},bash('touch '+JSON.stringify(denied)),bash('touch in-project'),bash('test -d "$TMPDIR"')];
     let index=0;
     const server=createServer((req,res)=>{
       req.resume();
@@ -52,9 +53,11 @@ it.runIf(process.platform==='darwin' && process.env.AGORA_RUN_LIVE_PROBES==='1')
       }});
       for(const mode of ['plan','yolo'] as const) {
         const receipt=join(home,'bridge-'+mode);
+        calls[calls.length-1]=bash(mode==='plan'?'touch "$TMPDIR/test-cache"':'test -d "$TMPDIR"');
         index=0;
         try {
           await adapter.openSession({hostSessionId:mode,cwd,permissionMode:mode,systemPrompt:'Local test',
+            ...(mode==='plan' && {temporaryDirectory}),
             principal:{workspaceId:'test',agentId:'project/a',projectId:'project',generation:1,role:'worker',
               allowedScopes:['project:project'],fileScope:{projectRoots:[cwd],writableRoots:[cwd],sharedReadOnlyDeps:[],runtimeReadOnlyDirs:[]}},
             mcpServers:[{name:'agora',transport:'stdio',command:process.execPath,env:{},
@@ -65,7 +68,9 @@ it.runIf(process.platform==='darwin' && process.env.AGORA_RUN_LIVE_PROBES==='1')
             if(ev.type==='approval.requested') throw Error('unexpected approval '+ev.kind);
             if(ev.type==='tool.completed') results.push(ev);
           }
-          expect(results.map(r=>r.status)).toEqual(['ok','error','error','error','error',mode==='plan'?'error':'ok']);
+          expect(results.map(r=>r.status)).toEqual(['ok','error','error','error','error',mode==='plan'?'error':'ok','ok']);
+          if (mode==='plan')
+            expect(existsSync(join(temporaryDirectory,'claude-'+process.getuid!(),'test-cache'))).toBe(true);
           expect(String(results[0]?.output).trim()).toBe(cwd);
           expect(results.some(r=>String(r.output).includes('sandbox_apply'))).toBe(false);
           expect(existsSync(denied)).toBe(false);
@@ -78,5 +83,6 @@ it.runIf(process.platform==='darwin' && process.env.AGORA_RUN_LIVE_PROBES==='1')
       server.close();
       vi.unstubAllEnvs();
       rmSync(home,{recursive:true,force:true});
+      rmSync(temporaryDirectory,{recursive:true,force:true});
     }
   },30000);

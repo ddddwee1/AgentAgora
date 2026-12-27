@@ -203,6 +203,7 @@ export const AgoraEventSchema = z.discriminatedUnion('type', [
     ...nonempty('toolCallId', 'toolName'),
     source: z.enum(['native', 'mcp', 'unknown']),
     status: z.enum(['ok', 'error', 'cancelled', 'unknown']),
+    providerStatus: z.enum(['ok', 'error', 'cancelled', 'unknown']).optional(),
     output: z.unknown().optional(),
     exitCode: z.number().int().optional(),
     errorMessage: z.string().optional(),

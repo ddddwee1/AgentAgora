@@ -21,7 +21,7 @@ import {
   type StartTurnInput,
   type SteerTurnResult,
 } from '../contract.js';
-import type { JsonObject, JsonRpcStdioTransport } from '../json-rpc-stdio.js';
+import { protectedProviderPaths, type JsonObject, type JsonRpcStdioTransport } from '../json-rpc-stdio.js';
 import {
   addTokenBreakdowns,
   asNonEmptyString,
@@ -143,7 +143,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
   }
 
   protected override buildSpawnConfig(input: OpenSessionInput, cwd: string): StdioSpawnConfig {
-    const args: string[] = ['acp', '--sandbox'];
+    const args: string[] = ['acp', '--sandbox', '--include-default-customizations=false'];
     if (this.options.processPerSession !== false) args.push('--process-per-session');
     if (this.options.disableTelemetry !== false) args.push('--disable-telemetry');
     const isolatedSettingsDir = this.materializeIsolatedSettings(input, cwd, args);
@@ -151,6 +151,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
 
     return {
       command: this.options.command ?? 'agy',
+      nativeSandbox: {engine:this.kind},
       args,
       includeJsonRpcVersionField: true,
       ...(isolatedSettingsDir ? { onCleanup: () => rmSync(isolatedSettingsDir, { recursive: true, force: true }) } : {}),
@@ -413,6 +414,9 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     const cliDirName = `agora-session-${randomUUID().slice(0, 12)}`;
     const isolatedSettingsDir = join(homedir(), '.gemini', 'antigravity-cli', cliDirName);
     const allow = new Set(['read_url(*)']);
+    const deny = protectedProviderPaths().flatMap(path=>['read_file('+path+')','write_file('+path+')']);
+    if (input.permissionMode==='plan') deny.push('write_file('+cwd+')');
+    if (input.temporaryDirectory) allow.add('write_file('+input.temporaryDirectory+')');
     // --add-dir grants workspace writes. Shared dependencies are read-only.
     const { projectRoots, sharedReadOnlyDeps } = input.principal.fileScope;
     for (const path of [...projectRoots, ...sharedReadOnlyDeps]) {
@@ -427,7 +431,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
       enableTerminalSandbox: true,
       allowNonWorkspaceAccess: false,
       trustedWorkspaces: [cwd],
-      permissions: { allow: [...allow], ...(input.permissionMode === 'plan' && {deny: ['write_file(' + cwd + ')']}) },
+      permissions: { allow: [...allow], deny },
     };
     mkdirSync(isolatedSettingsDir, { recursive: true, mode: 0o700 });
     writeFileSync(join(isolatedSettingsDir, 'settings.json'), JSON.stringify(settings) + '\n', { mode: 0o600 });

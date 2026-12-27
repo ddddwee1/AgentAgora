@@ -8,7 +8,7 @@ import type { NativeRequestId } from '@agora/protocol';
 import { AdapterRpcError } from './contract.js';
 import { asRecord, isNativeRequestId, requestKey, toErrorMessage } from './protocol-utils.js';
 
-// Use the same names and real paths for the outer guard and both native sandboxes.
+// Use the same names and real paths for the MCP guard and all three native sandboxes.
 export function protectedProviderPaths() {
   const home=resolve(process.env.AGORA_HOME||join(homedir(),'.agora'));
   const base=existsSync(home)?realpathSync(home):home;
@@ -50,12 +50,18 @@ export type SpawnFunction = (command: string, args: readonly string[], options: 
  */
 export type WireFormat = 'json-rpc' | 'claude-stream';
 
+// Model hosts use exactly one engine-native command sandbox. Only helper
+// processes that do not themselves apply Seatbelt receive our process guard.
+export type NativeSandbox =
+  | { readonly engine: 'codex-app-server'; readonly name: string; readonly definition: string }
+  | { readonly engine: 'claude-code' }
+  | { readonly engine: 'agy-acp' };
+
 export interface JsonRpcTransportOptions {
   readonly command: string;
   readonly args: readonly string[];
   readonly cwd: string;
-  readonly claudeSandbox?: true;
-  readonly codexProfile?: { readonly name: string; readonly definition: string };
+  readonly nativeSandbox?: NativeSandbox;
   readonly env?: NodeJS.ProcessEnv;
   readonly wire?: WireFormat;
   readonly includeJsonRpcVersionField?: boolean;
@@ -98,13 +104,17 @@ export class JsonRpcStdioTransport {
       options.spawnFn ??
       ((command, args, spawnOpts) => nodeSpawn(command, args, spawnOpts) as unknown as ChildProcess);
 
-    // Codex and Claude Code apply Seatbelt to each command. Wrapping their host would
+    // Engine hosts apply Seatbelt to each command. Wrapping them would
     // make the second sandbox_apply fail with EPERM before even pwd can run.
-    const profile = options.codexProfile;
+    const native = options.nativeSandbox;
+    const profile = native?.engine==='codex-app-server' ? native : undefined;
+    if (native?.engine==='agy-acp' && (options.args[0]!=='acp' || !options.args.includes('--sandbox') ||
+        (!options.spawnFn && !options.args.some(a=>a.startsWith('--cli_dir_name=agora-session-')))))
+      throw new Error('Expected a managed AGY sandbox session');
     if (profile && options.args[0] !== 'app-server') throw new Error('Expected Codex app-server');
-    if (options.claudeSandbox) {
+    if (native?.engine==='claude-code') {
       const args = options.args;
-      if (profile || options.wire !== 'claude-stream' || args[0] !== '-p' ||
+      if (options.wire !== 'claude-stream' || args[0] !== '-p' ||
           !args.includes('--strict-mcp-config') || !args.includes('--await-initialize') ||
           args[args.indexOf('--setting-sources') + 1] !== '' ||
           args[args.indexOf('--initialize-fields') + 1] !== 'settings')
@@ -114,7 +124,7 @@ export class JsonRpcStdioTransport {
       command: options.command,
       args: [...options.args, '-c', 'permissions.' + profile.name + '=' + profile.definition,
         '-c', 'default_permissions=' + JSON.stringify(profile.name)],
-    } : options.spawnFn || options.claudeSandbox ? options : providerInvocation(options.command,options.args);
+    } : options.spawnFn || native ? options : providerInvocation(options.command,options.args);
     this.child = spawnFn(invocation.command, invocation.args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
@@ -184,7 +194,7 @@ export class JsonRpcStdioTransport {
   }
 
   get codexProfileName() {
-    return this.options.codexProfile?.name;
+    return this.options.nativeSandbox?.engine==='codex-app-server' ? this.options.nativeSandbox.name : undefined;
   }
 
   get isAlive(): boolean {
@@ -374,7 +384,7 @@ export class JsonRpcStdioTransport {
     const envelope = asRecord(parsed);
     if (!envelope) return;
     // config/read may include credentials from unrelated servers. Never trace its body.
-    if (!this.options.codexProfile || !asRecord(envelope.result)?.config)
+    if (!this.codexProfileName || !asRecord(envelope.result)?.config)
       this.options.onEnvelope?.('inbound', envelope);
     if (this.options.wire === 'claude-stream') {
       this.handleClaudeLine(envelope);

@@ -47,10 +47,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (method === 'config/read') send({id,result:{config:{}}});
   else if (method === 'thread/start' || method === 'thread/resume') {
     const readOnly=params.permissions.startsWith('agora-read-');
+    const temp=readOnly && process.env.TMPDIR && process.argv.some(a=>a.startsWith('permissions.'+params.permissions+'=') &&
+      a.includes(JSON.stringify(process.env.TMPDIR)+'="write"'));
     note(method);
     send({ id, result: { thread: { id: params.threadId ?? 'thread-' + process.pid }, model: params.model, approvalPolicy: params.approvalPolicy,
       activePermissionProfile:{id:params.permissions,extends:readOnly?':read-only':':workspace'},runtimeWorkspaceRoots:params.runtimeWorkspaceRoots,
-      sandbox: { type: readOnly ? 'readOnly' : 'workspaceWrite', writableRoots: [], networkAccess: true } } });
+      sandbox: { type: readOnly && !temp ? 'readOnly' : 'workspaceWrite', writableRoots: temp ? [process.env.TMPDIR] : [], excludeSlashTmp: true, networkAccess: true } } });
   } else if (method === 'turn/start') {
     const { crash, hang, run, exitAfterTurn, end } = plan();
     const { threadId } = params, turn = { id: process.pid + '-' + ++turns };

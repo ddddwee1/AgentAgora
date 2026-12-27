@@ -21,10 +21,35 @@ export function ago(at, now = Date.now()) {
   return (day.getFullYear() === new Date(now).getFullYear() ? '' : day.getFullYear() + ' 年 ') + (day.getMonth() + 1) + ' 月 ' + day.getDate() + ' 日';
 }
 
+export function toolInfo(tools, now = Date.now()) {
+  if (!tools) return [];
+  const rows = tools.running.map(t => {
+    const stage = t.stage === 'downloading' ? '下载对象' : t.stage === 'resolving' ? '整理对象' : '';
+    const output = t.outputAt == null ? '暂无输出回报' : '上次输出 ' + ago(t.outputAt, now);
+    return [t.label, stage, '已运行 ' + span(now - t.startedAt), output].filter(Boolean).join(' · ');
+  });
+  if (tools.count > rows.length) rows.push('另有 ' + (tools.count - rows.length) + ' 项进行中');
+  const end = tools.last;
+  if (end) {
+    const result = end.reason || ({ok:'已返回',cancelled:'已取消',error:'执行失败'})[end.status] || '已结束';
+    rows.push(['上次 ' + end.label, end.gitTransfer && '有 Git 对象传输', end.providerStatus === 'ok' && end.status === 'error' && '工具已返回',
+      result, end.exitCode != null && '退出码 ' + end.exitCode,
+      end.durationMs != null && span(end.durationMs)].filter(Boolean).join(' · '));
+  }
+  return rows;
+}
+
+export function toolSummary(tools, now = Date.now()) {
+  const first = tools?.running?.[0];
+  if (!first) return '';
+  return first.label + ' · ' + span(now - first.startedAt) + (tools.count > 1 ? ' · 并行 ' + tools.count + ' 项' : '');
+}
+
 /** A tool returning says nothing about how much work remains. */
 export function activityInfo(live, goal, now = Date.now()) {
   const stats = [];
   if (!live.waiting) {
+    stats.push(...toolInfo(live.tools, now));
     stats.push('最近活动 ' + ago(live.at, now));
     if (live.lastMessageAt != null) stats.push('上次发言 ' + ago(live.lastMessageAt, now));
     if (live.completedTools) stats.push((live.lastMessageAt == null ? '本轮' : '发言后') + '已返回 ' + live.completedTools + ' 次工具调用');

@@ -471,6 +471,7 @@ export class WaveDriver {
       } else prompt+=' | 上次引用已变化，请重新核实，勿沿用原结论。';
     }
     if (helper?.action === 'review') {
+      if (task.readOnly) prompt+=' | 仅本地缺陷已复核通过、仍缺环境或真机验证时，确认行用 |local_passed 标记，正文列出已关闭与未核实项。仍有失败项不得标本地通过。';
       prompt += ' | 先给验收结论、阻断项的复现依据和未核实项。验收标记反映被审对象，报告已写完不代表通过。可向实现者直接反馈。仅审材料时直接依据所给内容，无需查环境或历史。需查实现或全面复审时按需核实。';
     }
     if (helper?.itemId) {
@@ -549,7 +550,7 @@ export class WaveDriver {
         prompt += task.readOnly ? ' | 说明分歧，只列现在需要用户决定的问题。' :
           ' | 已收到协作结果。核对问题，继续原任务的剩余工作，完成全部要求再交付。';
         if (results.some(r=>'assessment' in r && r.assessment))
-          prompt+=' | 复审聚焦未关闭项和改动影响。followUp 只接续上下文。核实后用 link 传已解决的 taskIds、通过报告的 evidenceRef 和 text 依据，不重复派单。';
+          prompt+=' | 复审聚焦未关闭项和改动影响。followUp 只接续上下文。核实后用 link 传已解决的 taskIds、通过报告的 evidenceRef 和 text 依据，不重复派单。仅 localPassed=true 的复审可加 localOnly:true 关闭本地缺陷，保留未验证项。';
       }
       if (results.some(r => 'evidenceRef' in r)) {
         prompt += ' | 长报告按需用 agora_context({evidenceRef}) 读取。';

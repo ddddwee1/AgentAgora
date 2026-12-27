@@ -783,7 +783,7 @@ export class TurnDispatcher {
         throw new SimulatedCrashError(input.crashPoint);
       }
 
-      const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment: reported } = await consumeTurn(this.host, stream, {
+      const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment: reported, localPassed } = await consumeTurn(this.host, stream, {
         principal, bound, turnId, attemptId, waveId: wave.waveId,
         startedAt: attempt.startedAt, task: { taskId, pool }, cancelRequested,
       }, this.hooks.subscribers, this.hooks.userInputPolicy, (ev, files) => this.hooks.handleToolApproval(hostSessionId, attemptId, binding, ev, files));
@@ -969,6 +969,9 @@ export class TurnDispatcher {
               : undefined;
             if (delivery && assessment && delivery!=='failed')
               store.setSetting('assessment:'+attemptId,assessment);
+            if (delivery==='delivered' && localPassed && task?.readOnly && task.helper?.action==='review' &&
+                assessment?.includes('unverified') && !assessment.includes('failed'))
+              store.setSetting('localPass:'+attemptId,true);
             if (activeExec?.checks?.size) store.setSetting(checksKey,
               finalEv.type==='turn.completed' && !delivery && (next || hasRemainingQueuedResume || task?.status==='waiting_dependency' || clarify || requestReport)
                 ? {revision:attempt.taskRevision,results:[...activeExec.checks]} : undefined);

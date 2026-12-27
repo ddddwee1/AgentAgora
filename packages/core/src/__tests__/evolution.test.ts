@@ -156,6 +156,7 @@ it('checks persistent membership and task retirement after reconciliation and on
 it('reads project and local files without executing them or traversing symlinks', async () => {
   const f = fixture();
   const dir = join(f.root,'.agora'), shared = join(f.root,'shared');
+  vi.stubEnv('AGORA_HOME',join(f.root,'test-state'));
   vi.stubEnv('AGORA_COMMONS_DIR', shared);
   onTestFinished(() => { vi.unstubAllEnvs(); });
   for (const section of ['tools', 'skills/lint', 'knowledge']) mkdirSync(join(dir,section),{recursive:true});
@@ -181,6 +182,8 @@ it('reads project and local files without executing them or traversing symlinks'
 
 it('uses only the assigned worktree for drafts and rejects cleanup during a read', async () => {
   const {org, root, editor} = fixture();
+  vi.stubEnv('AGORA_HOME',join(root,'test-state'));
+  onTestFinished(()=>{vi.unstubAllEnvs();});
   const {store} = org;
   const waveId = store.createWave({goal:'Review a draft'}).waveId;
   const worktreePath = join(root,'copy');

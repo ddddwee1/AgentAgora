@@ -26,7 +26,7 @@ export interface AcpPermissionOption {
 }
 
 export interface AgyUpdateTracker {
-  readonly startedToolCalls: Map<string, { name: string; source: 'native' | 'mcp' | 'unknown' }>;
+  readonly startedToolCalls: Map<string, { name: string; source: 'native' | 'mcp' | 'unknown'; command: boolean }>;
   readonly completedToolCalls: Set<string>;
 }
 
@@ -52,6 +52,18 @@ function extractTextFromAcpContent(value: unknown): string {
   if (!rec) return '';
   if (typeof rec.text === 'string') return rec.text;
   return rec.content !== undefined ? extractTextFromAcpContent(rec.content) : '';
+}
+
+// ACP completion means the tool returned, including a command that exited nonzero.
+// Only parse the engine's preamble. Output below "Command output:" is untrusted text.
+function commandExit(raw: unknown, output: unknown): number | undefined {
+  const record = asRecord(raw);
+  const code = record?.exit_code ?? record?.exitCode;
+  if (typeof code === 'number' && Number.isSafeInteger(code)) return code;
+  const text = asString(record?.output) ?? asString(output);
+  const match = text?.slice(0, 2048).split(/\bCommand output:/,1)[0]?.trim().match(
+    /^(?:The tool's output was truncated[^\n]*\n\s*Here is a preview[^\n]*\n\s*)?(?:Duration: [^\n]+\n\s*)?Command exited with code (-?\d{1,9})\.(?:\s|$)/i);
+  return match ? Number(match[1]) : undefined;
 }
 
 const ACP_TURN_USAGE_ALIASES: TokenFieldAliases = {
@@ -126,10 +138,12 @@ export function mapAcpSessionUpdateToEvents(
       const source: 'native' | 'mcp' | 'unknown' =
         prev?.source ?? (asRecord(inner._meta)?.is_mcp_tool_call === true ? 'mcp' : 'native');
       const statusRaw = asString(inner.status);
+      const command = source === 'native' && (prev?.command || inner.kind === 'execute' ||
+        inner.name === 'run_command' || typeof asRecord(inner.rawInput)?.CommandLine === 'string');
 
       const events: AgoraEvent[] = [];
       if (!prev) {
-        ctx.tracker.startedToolCalls.set(toolCallId, { name: toolName, source });
+        ctx.tracker.startedToolCalls.set(toolCallId, { name: toolName, source, command });
         events.push({
           ...base,
           type: 'tool.started',
@@ -144,13 +158,18 @@ export function mapAcpSessionUpdateToEvents(
         if (!ctx.tracker.completedToolCalls.has(toolCallId)) {
           ctx.tracker.completedToolCalls.add(toolCallId);
           const output = extractTextFromAcpContent(inner.content) || inner.rawOutput;
+          const exitCode = command ? commandExit(inner.rawOutput, output) : undefined;
+          const providerStatus = statusRaw === 'completed' ? 'ok' : statusRaw === 'cancelled' ? 'cancelled' : 'error';
+          const failed = (exitCode !== undefined && exitCode !== 0) || asRecord(inner.rawOutput)?.isError === true;
           events.push({
             ...base,
             type: 'tool.completed',
             toolCallId,
             toolName: prev?.name ?? toolName,
             source,
-            status: statusRaw === 'completed' ? 'ok' : statusRaw === 'cancelled' ? 'cancelled' : 'error',
+            status: providerStatus === 'ok' && failed ? 'error' : providerStatus,
+            providerStatus,
+            ...(exitCode !== undefined && {exitCode}),
             ...(output !== undefined ? { output } : {}),
           });
         }

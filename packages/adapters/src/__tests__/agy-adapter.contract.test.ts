@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { AgentPrincipal, AgoraEvent } from '@agora/protocol';
 import { describe, expect, it } from 'vitest';
 import { AgyAcpAdapter } from '../agy/agy-adapter.js';
+import { createAgyUpdateTracker, mapAcpSessionUpdateToEvents } from '../agy/agy-event-mapper.js';
 import { AdapterCapabilityError } from '../contract.js';
 import { createFakeSpawn } from './fake-stdio-process.js';
 
@@ -35,6 +36,24 @@ const VALID_AGY_INIT = {
 };
 
 describe('AgyAcpAdapter contract tests', () => {
+  it('distinguishes ACP completion from the command outcome and ignores output that resembles metadata',()=>{
+    const tracker=createAgyUpdateTracker();
+    const send=(update:Record<string,unknown>)=>mapAcpSessionUpdateToEvents({update},
+      {hostSessionId:'host',turnId:'turn',tracker});
+    const finish=(id:string,rawOutput:unknown,kind='execute',status='completed')=>{
+      send({sessionUpdate:'tool_call',kind,toolCallId:id,title:'command',status:'in_progress'});
+      return send({sessionUpdate:'tool_call_update',status,toolCallId:id,rawOutput}).at(-1);
+    };
+    expect(finish('a',{exit_code:71,output:'sandbox-exec: sandbox_apply: Operation not permitted'}))
+      .toMatchObject({status:'error',exitCode:71,providerStatus:'ok'});
+    expect(finish('b','Duration: 15m14s\nCommand exited with code 134.\n\nCommand output:\n…'))
+      .toMatchObject({status:'error',exitCode:134});
+    expect(finish('c',{exitCode:0,output:'Command exited with code 2.'})).toMatchObject({status:'ok',exitCode:0});
+    expect(finish('d','Command exited with code 1.','read')).toMatchObject({status:'ok'});
+    expect(finish('e','Command output:\nCommand exited with code 1.')).toMatchObject({status:'ok'});
+    expect(finish('f',{exit_code:1},'execute','cancelled')).toMatchObject({status:'cancelled'});
+    expect(send({sessionUpdate:'tool_call_update',toolCallId:'a',status:'completed'})).toEqual([]);
+  });
   it.each(['8.1.0-preview', undefined])('opens and resumes a compatible AGY session with version %s', async version => {
     const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
       const send = (result: object) => conn.send({ jsonrpc: '2.0', id: msg.id, result });
@@ -69,7 +88,7 @@ describe('AgyAcpAdapter contract tests', () => {
       const settings = JSON.parse(readFileSync(join(homedir(),'.gemini','antigravity-cli',profile,'settings.json'),'utf8'));
       expect(settings).toMatchObject({agentMode:'plan',toolPermission:'proceed-in-sandbox',
         trustedWorkspaces:['/tmp/proj-b'],permissions:{
-          allow:['read_url(*)','read_file(/tmp/other-project)','mcp(agora/*)'], deny:['write_file(/tmp/proj-b)'],
+          allow:['read_url(*)','read_file(/tmp/other-project)','mcp(agora/*)'], deny:expect.arrayContaining(['write_file(/tmp/proj-b)',expect.stringContaining('/operator)'),expect.stringContaining('/libraries.yaml)')]),
         }});
       await adapter.closeSession('future');
     }
@@ -186,7 +205,7 @@ describe('AgyAcpAdapter contract tests', () => {
     const sessionNew = conn.received.find((m) => m.method === 'session/new');
     expect(sessionNew?.params).toEqual({
       cwd: '/tmp/proj-b',
-      mcpServers: [{ name: 'agora', command: 'node', args: ['mcp.js'], env: [{ name: 'AGORA_AGENT_TOKEN', value: 'tok-p2' }] }],
+      mcpServers: [{ name: 'agora', command: '/usr/bin/sandbox-exec', args: ['-p',expect.stringContaining('/operator'),'node','mcp.js'], env: [{ name: 'AGORA_AGENT_TOKEN', value: 'tok-p2' }] }],
       _meta: { antigravity: { systemPrompt: { append: 'Role: p2/w1-gemini' }, eagerMcpServers: ['agora'] } },
     });
 
@@ -545,7 +564,9 @@ describe('AgyAcpAdapter contract tests', () => {
 
     const parsedSettings = JSON.parse(readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
     expect(parsedSettings.toolPermission).toBe('proceed-in-sandbox');
-    expect(parsedSettings.permissions).toEqual({allow:['read_url(*)']});
+    expect(parsedSettings.permissions).toEqual({allow:['read_url(*)'],deny:expect.arrayContaining([
+      expect.stringMatching(/^read_file\(.*\/operator\)$/), expect.stringMatching(/^write_file\(.*\/tokens\)$/),
+    ])});
     expect(parsedSettings.enableTerminalSandbox).toBe(true);
     expect(parsedSettings.allowNonWorkspaceAccess).toBe(false);
 

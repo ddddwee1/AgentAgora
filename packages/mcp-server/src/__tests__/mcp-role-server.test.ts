@@ -396,7 +396,9 @@ it('derives the PM and Worker execution menus from the same task rights', () => 
       continue;
     }
     const properties=pm.find(t=>t.name==='agora_collaborate')!.inputSchema.properties!;
-    for (const field of ['readOnly','scopeDir','worktree','fix']) {
+    // Read-only reviews accept a focus directory and an independently authored reference.
+    expect(properties).toMatchObject({scopeDir:{type:'string'},reviewOf:{type:'string'}});
+    for (const field of ['readOnly','worktree','fix']) {
       expect(Object.hasOwn(properties,field)).toBe(profile==='task');
     }
   }

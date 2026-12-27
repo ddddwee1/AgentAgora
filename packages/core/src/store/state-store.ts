@@ -114,7 +114,8 @@ export class WorkspaceStateStore extends SqlStore {
     const facts = new Map<string,DeliveryFacts>();
     for (const t of tasks) facts.set(t.taskId, t.helper ? {requestedBy:byId.get(t.helper.parent)?.assignee} : {});
     const rows = this.db.prepare(`SELECT a.task_id, a.artifact_id, a.verdict, a.checks_passed, substr(a.evidence,1,180) AS summary,
-        (SELECT value FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='assessment:' || a.attempt_id) AS assessment
+        (SELECT value FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='assessment:' || a.attempt_id) AS assessment,
+        EXISTS(SELECT 1 FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='localPass:' || a.attempt_id AND value='true') AS local_passed
       FROM artifacts a JOIN tasks t ON a.task_id=t.task_id AND a.workspace_id=t.workspace_id
       JOIN attempts e ON e.attempt_id=a.attempt_id AND e.workspace_id=t.workspace_id AND e.task_id=t.task_id
       WHERE t.workspace_id=? AND e.task_revision=t.revision AND e.status='succeeded' AND t.status='succeeded'
@@ -125,6 +126,7 @@ export class WorkspaceStateStore extends SqlStore {
       entry.artifactId = String(row.artifact_id);
       if (row.summary) entry.summary = String(row.summary);
       entry.assessment = row.assessment ? JSON.parse(String(row.assessment)) : undefined;
+      entry.localPassed=row.local_passed ? true : undefined;
       entry.deliveryState = row.verdict as Task['deliveryState'];
       entry.checksPassed = row.checks_passed == null ? undefined : !!row.checks_passed;
     }
@@ -179,7 +181,7 @@ export class WorkspaceStateStore extends SqlStore {
         .all(this.workspaceId).map(r=>[String(r.wave_id), String(r.title)]));
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
         WHERE workspace_id = ? AND (key GLOB 'autoTree:*' OR key GLOB 'usage:*' OR key GLOB 'resource:*'
-          OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'startupError:*' OR key GLOB 'checkResult:*')`).all(this.workspaceId)
+          OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*' OR key GLOB 'checkResult:*')`).all(this.workspaceId)
         .map(row => [String(row.key), JSON.parse(String(row.value)) as unknown]));
       return {
         workspaceId: this.workspaceId,
@@ -222,6 +224,7 @@ export class WorkspaceStateStore extends SqlStore {
             task.turnError = meta.get('turnError:' + task.taskId) as Task['turnError'];
           }
           task.fileCount = meta.get('files:' + task.taskId) as Task['fileCount'];
+          task.lastCommand=meta.get('lastCommand:'+task.taskId) as Task['lastCommand'];
           task.lastCheck = meta.get('checkResult:' + task.taskId) as Task['lastCheck'];
           const data = meta.get('autoTree:' + task.taskId) as AutomaticTree | undefined;
           if (!data || typeof data === 'string') return task;

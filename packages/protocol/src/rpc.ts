@@ -8,7 +8,7 @@ import {
   ExecutionIntentSchema,
   ProjectRecordSchema,
   ReconcileActionSchema,
-  TaskSchema, WorkProgressSchema,
+  TaskSchema, WorkProgressSchema, ToolActivitySchema,
   UserInputRecordSchema,
   WaitGroupSchema,
   WaveSchema,
@@ -64,6 +64,7 @@ export const TransientStreamDeltaSchema = z.object({
   deltaType: z.enum(['message.delta', 'thinking.delta', 'tool.progress']),
   delta: z.string(),
   toolCallId: z.string().optional(), phase:z.string().optional(),
+  tools:ToolActivitySchema.optional(),
   timestamp: z.number().int().nonnegative(),
 });
 export type TransientStreamDelta = z.infer<typeof TransientStreamDeltaSchema>;

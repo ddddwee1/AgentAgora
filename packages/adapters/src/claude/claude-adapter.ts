@@ -143,9 +143,10 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
       command: this.options.command ?? 'claude',
       args,
       includeJsonRpcVersionField: false,
-      env: claudeEnvironment(this.options.env),
+      // Claude appends its own per-user suffix to the base path for sandboxed Bash.
+      env: {...claudeEnvironment(this.options.env),...(input.temporaryDirectory && {CLAUDE_CODE_TMPDIR:input.temporaryDirectory})},
       wire: 'claude-stream',
-      claudeSandbox: true,
+      nativeSandbox: {engine:this.kind},
     };
   }
 
@@ -168,7 +169,7 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
         sandbox: {
           enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, failIfUnavailable: true,
           filesystem: {
-            ...(!readOnly && { allowWrite: extraRoots }),
+            ...(readOnly ? input.temporaryDirectory && {allowWrite:[input.temporaryDirectory]} : { allowWrite: extraRoots }),
             denyRead: protectedPaths,
             denyWrite: readOnly ? [cwd, ...protectedPaths] : protectedPaths,
           },

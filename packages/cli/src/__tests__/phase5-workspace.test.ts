@@ -745,6 +745,12 @@ it('uses an ordinary reply for single-turn delivery and never fabricates a passi
   const a = await setup(true);
   a.turns.mockImplementation(async ctx => {
     expect(ctx.hostSessionId).toBe('test:chief');
+    const opened=a.open.mock.calls.at(-1)![0];
+    if (opened.permissionMode==='plan') {
+      expect(opened.temporaryDirectory).toBeTruthy();
+      expect(opened.temporaryDirectory!.startsWith(opened.cwd+'/')).toBe(false);
+      writeFileSync(join(opened.temporaryDirectory!,'test-cache'),'temporary');
+    } else expect(opened.temporaryDirectory).toBeUndefined();
     ctx.emit({ type:'turn.completed', hostSessionId:ctx.hostSessionId, turnId:ctx.turnId, timestamp: Date.now(), finalText:'finished locally' });
   });
   const out = await a.cli('auto','fix one detail','--chief');
@@ -762,6 +768,7 @@ it('uses an ordinary reply for single-turn delivery and never fabricates a passi
   expect(a.open.mock.calls.at(-1)![0].permissionMode).toBe('plan');
   expect(a.open.mock.calls.at(-1)![0].principal.fileScope.writableRoots).toEqual([]);
   expect(a.open.mock.calls.at(-1)![0].systemPrompt).toContain('只读检查');
+  expect(existsSync(a.open.mock.calls.at(-1)![0].temporaryDirectory!)).toBe(false);
 });
 
 it('registers two questions as one wait, resumes once, and never wakes a recipient just to read a note', async () => {
@@ -953,7 +960,7 @@ it('starts background requests before the caller yields and returns completed wo
         const answer = call({action:'wait', taskIds:bg.taskIds}).results?.[0];
         expect(answer?.evidence).toContain('verified');
         expect(answer).toMatchObject({author:'p/assistant',material:{assigned:1,read:1,current:2,needsReview:true}});
-        expect(answer).not.toHaveProperty('evidenceRef');
+        expect(answer).toMatchObject({taskId:bg.taskIds[0],evidenceRef:a.org.store.listArtifacts(bg.taskIds[0])[0]!.artifactId});
         expect(() => call({action:'write',itemId:'plan',revision:1,patch:{choice:'stale'}})).toThrow();
         expect(call({action:'read',itemId:'plan'})).toMatchObject({revision:2,content:{choice:'B',keep:'kept'}});
         order.push('continued');
@@ -2203,6 +2210,42 @@ it('distinguishes a sandbox startup failure from a rejected file operation witho
   expect(JSON.stringify(ev)).not.toContain('private');
 });
 
+it('keeps safe progress for overlapping commands and separates tool replies from exits',async()=>{
+  const a=await setup(true);
+  const updates:unknown[]=[];
+  const stop=a.org.subscribe({onTransientDelta:d=>{if(d.tools) updates.push(d.tools);}});
+  a.turns.mockImplementationOnce(async c=>{
+    const base={hostSessionId:c.hostSessionId,turnId:c.turnId,source:'native' as const,timestamp:1000};
+    const git={...base,toolCallId:'git',toolName:'run_command'};
+    c.emit({...git,type:'tool.started',input:{CommandLine:'GIT_SSH_COMMAND="ssh private-host" git -C private-dir show --stat HEAD'}});
+    c.emit({...git,type:'tool.progress',timestamp:1050,outputDelta:'Receiving objects: 10% private-output'});
+    for (let i=0;i<5;i++) {
+      const cmd={...base,toolCallId:'cmd'+i,toolName:'Bash'};
+      c.emit({...cmd,type:'tool.started',input:{command:'pytest private-suite'}});
+      c.emit({...cmd,type:'tool.completed',timestamp:1400,status:'ok',exitCode:i===3?71:1,
+        output:['test_invalid_type.py\ninvalid_input_case','timeout=90\nConnectionRefusedError: refused',
+          JSON.stringify({error:'INVALID_ARGUMENT',message:'private path'}),
+          'Command exited with code 71.\nCommand output:\nsandbox-exec: sandbox_apply: Operation not permitted',
+          'test_invalid_options\nFAILED (failures=1)'][i]});
+    }
+    c.emit({...git,type:'tool.progress',timestamp:1600,outputDelta:'Resolving deltas: 100%'});
+    c.emit({...git,type:'tool.completed',timestamp:4500,status:'ok',exitCode:0});
+    c.emit({...base,type:'turn.completed',timestamp:4510,finalText:'done'});
+  });
+  await a.cli('auto','inspect','--chief');
+  stop();
+  const results=a.org.store.listEventsPage(0,a.org.store.getLatestWorkspaceSeq(),200).events
+    .filter(e=>e.eventType==='turn.tool_completed').map(e=>e.payload);
+  expect(results.map(r=>r.reason)).toEqual(['命令非零退出','连接被拒绝','参数不符','系统沙箱启动失败','测试未通过',undefined]);
+  expect(results[3]).toMatchObject({providerStatus:'ok',status:'error',exitCode:71,durationMs:400,tools:{
+    count:1,running:[{label:'Git 提交统计',startedAt:1000,outputAt:1050,stage:'downloading'}]}});
+  expect(updates.at(-1)).toMatchObject({count:1,running:[{stage:'resolving',outputAt:1600}]});
+  expect(results.at(-1)).toMatchObject({tools:{count:0,running:[],last:{label:'Git 提交统计',exitCode:0,durationMs:3500}}});
+  expect(a.org.buildWorkspaceSnapshot().tasks[0]?.lastCommand).toMatchObject({
+    label:'Git 提交统计',exitCode:0,durationMs:3500,gitTransfer:true});
+  expect(JSON.stringify({updates,results})).not.toMatch(/private|--stat|timeout=|invalid_type/);
+});
+
 it('shows each tool result alongside pending work when calls overlap', async () => {
   const a = await setup(true);
   const phases: string[] = [];
@@ -2318,6 +2361,42 @@ it('recovers a cross-goal wait through a daemon restart without starting the pre
   expect(a.org.store.getTask(paused.taskId)?.status).toBe('paused');
   expect(a.turns).toHaveBeenCalledTimes(3);
   expect(a.turns.mock.calls[2]![0].prompt).toContain('read the result');
+});
+
+it.each(['local_passed','unverified','local_passed,failed'])('only covers local review findings with explicit local proof (%s)',async tag=>{
+  const a=await setup(true,false);
+  let prior='',proof='',owner=0;
+  const errors:unknown[]=[];
+  a.turns.mockImplementation(async c=>{
+    const actor=c.hostSessionId.split(':')[1]!;
+    const id=/\[\[agora:done:(task-[\w-]+)/.exec(c.prompt)![1]!;
+    let result='passed';
+    if(actor==='chief') {
+      if (++owner===1) prior=a.collaborate(actor,{action:'review',agent:'expert',text:'check',required:true}).taskIds[0]!;
+      else if(owner===2) proof=a.collaborate(actor,{action:'review',agent:'expert',text:'check fix',required:true,followUp:prior}).taskIds[0]!;
+      else try {
+        const evidenceRef=a.org.store.listArtifacts(proof)[0]!.artifactId;
+        const link=(localOnly:boolean)=>a.collaborate(actor,{action:'link',taskIds:[prior],evidenceRef,localOnly,text:'verified locally'});
+        expect(()=>link(false)).toThrow();
+        if (tag==='local_passed') expect(link(true)).toMatchObject({remaining:['unverified'],localOnly:true});
+        else expect(()=>link(true)).toThrow();
+      } catch(e){errors.push(e);}
+    } else result=id===prior?'failed':tag;
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:100,
+      finalText:'report '+id+'\n[[agora:done:'+id+'|'+result+']]'});
+  });
+  const r=await a.cli('auto','review','--chief');
+  expect(errors).toEqual([]);
+  expect(owner).toBe(3);
+  expect(r.data.assessment).toContain(tag==='local_passed'?'unverified':'failed');
+  expect(r.data.assessment).not.toContain('passed');
+  await a.restart();
+  const tasks=a.org.buildWorkspaceSnapshot().tasks;
+  expect(tasks.find(t=>t.taskId===prior)?.replacedBy).toBe(tag==='local_passed'?proof:undefined);
+  if(tag==='local_passed'){
+    expect(tasks.find(t=>t.taskId===prior)?.coverageLocal).toBe(true);
+    expect(tasks.find(t=>t.taskId===proof)).toMatchObject({localPassed:true,assessment:['unverified']});
+  }
 });
 
 it.each(['context','chief','operator'] as const)('keeps review exceptions until explicitly covered, even with followUp (%s)',async mode=>{

@@ -178,7 +178,7 @@ function resolveCodexItemTool(item: JsonObject) {
       input: item.arguments,
       output: item.result,
       exitCode: undefined as number | undefined,
-      status: mapCodexStatus(statusRaw, { hasErrorMessage: Boolean(errorMessage) }),
+      status: mapCodexStatus(statusRaw, { hasErrorMessage: Boolean(errorMessage) || asRecord(item.result)?.isError === true }),
       errorMessage,
     };
   }
@@ -249,6 +249,7 @@ export function mapCodexNotificationToEvents(
         toolName: prev?.name ?? tool.toolName,
         source: prev?.source ?? tool.source,
         status: tool.status,
+        providerStatus: mapCodexStatus(asString(item.status)),
         ...(tool.output !== undefined ? { output: tool.output } : {}),
         ...(tool.exitCode !== undefined ? { exitCode: tool.exitCode } : {}),
         ...(tool.errorMessage ? { errorMessage: tool.errorMessage } : {}),

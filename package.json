@@ -1,6 +1,6 @@
 {
   "name": "agent-agora",
-  "version": "0.31.7",
+  "version": "0.32.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@12.21.0",

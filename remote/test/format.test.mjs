@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activityInfo, ago, compact, span } from '../public/format.js';
+import { activityInfo, ago, compact, span, toolInfo, toolSummary } from '../public/format.js';
 
 const SEC = 1000, MIN = 60 * SEC, HOUR = 60 * MIN, DAY = 24 * HOUR;
 
@@ -11,6 +11,20 @@ test('activity stays scoped to the current goal and counts returns, never estima
     ['最近活动 8 秒前','上次发言 44 分钟前','发言后已返回 135 次工具调用','已交付 12/17','执行中 2','等待 3']);
   assert.deepEqual(activityInfo({...live,waiting:true},{...goal,waveId:'a'}),[]);
   assert.deepEqual(activityInfo({at:10,completedTools:1},null,11),['最近活动 刚刚','本轮已返回 1 次工具调用']);
+});
+
+test('shows elapsed time, actual output activity, concurrent work and separate exit status', () => {
+  const tools={count:5,running:[{label:'Git 提交统计',startedAt:0,stage:'downloading',outputAt:74*SEC},
+    ...Array.from({length:3},()=>({label:'查阅资料',startedAt:70*SEC}))],
+    last:{label:'运行测试',providerStatus:'ok',status:'error',exitCode:7,reason:'命令非零退出',durationMs:2050}};
+  assert.equal(toolSummary(tools,80*SEC),'Git 提交统计 · 1 分钟 · 并行 5 项');
+  const rows=toolInfo(tools,80*SEC);
+  assert.equal(rows[0],'Git 提交统计 · 下载对象 · 已运行 1 分钟 · 上次输出 6 秒前');
+  assert.match(rows[1],/暂无输出回报/);
+  assert.equal(rows[4],'另有 1 项进行中');
+  assert.equal(rows[5],'上次 运行测试 · 工具已返回 · 命令非零退出 · 退出码 7 · 2 秒');
+  assert.deepEqual(toolInfo(undefined),[]);
+  assert.equal(toolSummary({...tools,running:[],count:0}),'');
 });
 
 test('lengths of time name at most two units', () => {

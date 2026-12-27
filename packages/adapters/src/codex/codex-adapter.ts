@@ -194,7 +194,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
       command: this.options.command ?? 'codex',
       args: ['app-server', '--listen', 'stdio://', ...(this.options.extraArgs ?? []),
         '--disable', 'hooks', '--disable', 'plugins'],
-      codexProfile: codexProfile(input.permissionMode === 'plan'),
+      nativeSandbox: {engine:this.kind,...codexProfile(input.permissionMode === 'plan', input.temporaryDirectory)},
       includeJsonRpcVersionField: false,
     };
   }
@@ -239,7 +239,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
     const returnedId = asNonEmptyString(asRecord(asRecord(threadResp)?.thread)?.id);
     if (!returnedId) throw new AdapterCapabilityError(this.kind, `Codex ${threadMethod} response did not return thread.id`);
 
-    confirmCodexProfile(threadResp, permissions, readOnly, runtimeWorkspaceRoots);
+    confirmCodexProfile(threadResp, permissions, readOnly, runtimeWorkspaceRoots, input.temporaryDirectory);
 
     return {
       resumed: Boolean(input.resumeNativeSessionId && returnedId === input.resumeNativeSessionId),

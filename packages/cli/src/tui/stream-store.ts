@@ -411,7 +411,7 @@ export class TuiStreamStore {
     if ((ev.eventType === 'turn.tool_completed' || ev.eventType === 'task.check_waiting') && agentId) {
       const count=typeof p.completedTools==='number' ? p.completedTools : (this.activity.get(agentId)?.completedTools??0)+1;
       this.noteProgress(agentId, String(p.phase || '工具调用'), ev.createdAt,
-        ev.eventType==='turn.tool_completed' ? {completedTools:count} : undefined);
+        ev.eventType==='turn.tool_completed' ? {completedTools:count,tools:p.tools as Activity['tools']} : undefined);
       this.notifyListeners();
       return;
     }
@@ -494,7 +494,7 @@ export class TuiStreamStore {
     if (this.closedTurns.get(id)===delta.turnId) return;
     if (delta.deltaType!=='message.delta') {
       if (delta.phase && this.runningAgents.has(id)) {
-        this.noteProgress(id,delta.phase,delta.timestamp);
+        this.noteProgress(id,delta.phase,delta.timestamp,delta.tools ? {tools:delta.tools} : undefined);
         this.notifyListeners();
       }
       return;

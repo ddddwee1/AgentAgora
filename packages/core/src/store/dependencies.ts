@@ -40,6 +40,7 @@ export abstract class DependenciesStore extends SqlStore {
       SELECT x.id, t.assignee AS author, t.status, t.revision, a.artifact_id AS artifact, a.version_ref AS version,
         a.verdict, a.checks_passed AS checked,
         (SELECT value FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='assessment:' || a.attempt_id) AS assessment,
+        EXISTS(SELECT 1 FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='localPass:' || a.attempt_id AND value='true') AS local_passed,
         p.task_revision AS produced, p.status AS attempt,
         EXISTS(SELECT 1 FROM execution_intents WHERE workspace_id=t.workspace_id AND task_id=x.id
           AND status='needs_reconciliation') AS reconciling,

@@ -142,6 +142,7 @@ export abstract class TasksStore extends SqlStore {
       this.setSetting('afterWave:'+taskId,undefined);
     if (revision !== current.revision) {
       this.setSetting('checkResult:' + taskId, undefined);
+      this.setSetting('lastCommand:' + taskId, undefined);
       this.setSetting('checkHandoff:' + taskId, undefined);
       this.setSetting('files:' + taskId, undefined);
       this.setSetting('nextStep:' + taskId, undefined);

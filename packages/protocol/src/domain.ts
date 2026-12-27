@@ -68,6 +68,22 @@ export const ResourceSchema = z.object({
   access: z.enum(['shared','exclusive']).default('exclusive'),
 });
 export type Resource = z.infer<typeof ResourceSchema>;
+// Bounded, display-only summaries. No shell arguments, file paths or output.
+export const ToolActivitySchema = z.object({
+  count: z.number().int().nonnegative(),
+  running: z.array(z.object({
+    label:z.string(), startedAt:z.number(), outputAt:z.number().optional(),
+    stage:z.enum(['downloading','resolving']).optional(),
+  })).max(4),
+  last: z.object({
+    label:z.string(), status:z.enum(['ok','error','cancelled','unknown']),
+    providerStatus:z.enum(['ok','error','cancelled','unknown']).optional(),
+    durationMs:z.number().nonnegative().optional(), exitCode:z.number().int().optional(), reason:z.string().optional(),
+    gitTransfer:z.boolean().optional(),
+  }).optional(),
+});
+export type ToolActivity = z.infer<typeof ToolActivitySchema>;
+
 export const TaskSchema = z.object({
   goalTitle: z.string().optional(),
   parentTaskId: z.string().optional(),
@@ -75,7 +91,7 @@ export const TaskSchema = z.object({
   summary: z.string().optional(),
   resource: ResourceSchema.extend({held:z.boolean()}).optional(),
   assessment:z.array(AssessmentSchema).optional(),
-  activity:z.object({phase:z.string(),at:z.number(),since:z.number(),
+  activity:z.object({phase:z.string(),at:z.number(),since:z.number(),tools:ToolActivitySchema.optional(),
     lastMessageAt:z.number().optional(), completedTools:z.number().optional()}).optional(),
   progress: WorkProgressSchema.optional(),
   deliveryState: z.enum(['delivered', 'accepted', 'pending', 'rejected']).optional(),
@@ -83,6 +99,7 @@ export const TaskSchema = z.object({
   reviewers: z.array(z.string()).optional(),
   requestedBy: z.string().optional(),
   fileCount: z.number().optional(),
+  lastCommand: ToolActivitySchema.shape.last,
   lastCheck: z.object({ name: z.string(), ok: z.boolean(), reused: z.boolean() }).optional(),
   readOnly: z.boolean().optional(),
   repoWrite: z.boolean().optional(),
@@ -93,6 +110,8 @@ export const TaskSchema = z.object({
   replacedBy: z.string().optional(),
   interrupted: z.boolean().optional(),
   coverageReason: z.string().optional(),
+  localPassed: z.boolean().optional(),
+  coverageLocal: z.boolean().optional(),
   worktree: z.object({
     id: z.string(), phase: z.enum(['preparing', 'writing', 'approved', 'verifying']), issue: z.string().optional(),
   }).optional(),

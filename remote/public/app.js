@@ -1,5 +1,5 @@
 import { approvalParts, chatLayout, goalParts, goalWork, modelLoad, ownWords, rosterGroups, sameTitle, sections, sectionOf, taskGroups, taskTone, unseen } from './work.js';
-import { activityInfo, ago, compact, span } from './format.js';
+import { activityInfo, ago, compact, span, toolInfo, toolSummary } from './format.js';
 import { show } from './show.js';
 import { chooseSession, stateReceiver } from './sync.js';
 import { bindEditor, chatDestination, completing, onlyReads, search, tidy } from './composer.js';
@@ -1126,7 +1126,7 @@ function workLink(t) {
   const live = liveOf(t), quiet = isQuiet(live), tone = quiet ? 'warn' : taskTone(t);
   const row = pressable('sideItem', () => openTask(t), stateIcon(t), div('sideInfo',
     div('row', el('b', '', name(t.assignee)), el('span', 'phase ' + tone, quiet ? span(Date.now() - live.at) + '无更新' : live?.phase || taskLabel(t))),
-    el('small', '', t.queueReason || briefTitle(t.title))));
+    el('small', '', toolSummary(live?.tools) || t.queueReason || briefTitle(t.title))));
   row.title = [t.title, t.queueReason, live && live.phase + ' · ' + ago(live.at) + '更新'].filter(Boolean).join(' · ');
   return keyed(t.taskId, row);
 }
@@ -1184,6 +1184,7 @@ function openTask(task, back) {
 function taskPage(task, back) {
   const here = () => openTask(task, back);
   const live = liveOf(task), title = briefTitle(task.title);
+  const tools = live?.tools ?? (task.lastCommand && {running:[], count:0, last:task.lastCommand});
   const body = task.acceptanceCriteria && task.acceptanceCriteria.startsWith(task.title.replace(/…$/, '')) ? task.acceptanceCriteria : task.title;
   const question = state.pendingUserInputs.find((q) => q.taskId === task.taskId);
   const member = nodeFor(task.assignee);
@@ -1196,6 +1197,8 @@ function taskPage(task, back) {
   return present([
     keyed('state', div('taskState', stateIcon(task), tag(taskLabel(task), taskTone(task) || sectionOf(task)),
       live ? el('span', isQuiet(live) ? 'warn' : '', live.phase) : false, gap(), el('small', '', ago(live?.at ?? task.updatedAt) + '更新'))),
+    tools && keyed('tool-activity', div('activityBody',
+      ...toolInfo(tools).map(label => el('span', '', label)))),
     question && keyed('question', div('alert warn', icon('chat'), el('span', '', question.summary))),
     alert(task.queueReason, 'warn'), alert(task.startupError, 'danger'), alert(task.turnError, 'danger'), alert(task.worktree?.issue, 'warn'),
     task.summary && keyed('summary', el('section', 'taskSummary', el('h3', '', task.deliveryState ? '交付摘要' : live?.lastMessageAt ? '上次发言 · ' + ago(live.lastMessageAt) : '最近进展'), markdown(task.summary))),
@@ -1211,6 +1214,7 @@ function taskPage(task, back) {
       fact('写入范围', task.readOnly ? '只读任务' : task.repoWrite === false && '本地仓库只读 · 独立临时目录'),
       fact('工作副本', task.worktree && task.worktree.id + ' · ' + WORKTREE_PHASES[task.worktree.phase]),
       fact('资源', task.resource && [task.resource.name, task.resource.access === 'shared' ? '共享' : '独占', task.resource.held ? '占用中' : '未占用'].join(' · ')),
+      fact('本地复审', task.localPassed ? '本地已通过，仍有未验证项' : task.coverageLocal ? '本地问题已关闭，整体验收见后续报告' : ''),
       fact(task.interrupted ? '补交依据' : '复审依据', task.coverageReason),
       fact('接续', task.resumeOwner && '只唤醒负责人，保留已交付结果'),
       fact('编号', el('code', '', task.taskId + ' · ' + task.waveId)),

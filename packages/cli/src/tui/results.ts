@@ -8,9 +8,11 @@ export const taskLabels: Record<TaskStatus, string> = {
   cancelled: '已取消',
 };
 
-export function taskLabel(t: Pick<Task,'status' | 'progress' | 'checksPassed' | 'deliveryState' | 'assessment' | 'activity' | 'interrupted' | 'replacedBy'>) {
+export function taskLabel(t: Pick<Task,'status' | 'progress' | 'checksPassed' | 'deliveryState' | 'assessment' | 'activity' | 'interrupted' | 'replacedBy' | 'localPassed' | 'coverageLocal'>) {
   if (t.interrupted) return t.replacedBy ? '中止已补齐' : '中止待补交';
+  if (t.coverageLocal) return '本地问题已关闭';
   if (t.replacedBy) return '已有后续交付';
+  if (t.localPassed) return '本地通过 · 待验证';
   if (t.status==='running' && !t.activity) return '启动中';
   if (t.status==='succeeded' && t.assessment?.some(s=>s!=='passed')) return '交付有例外';
   if (t.status === 'ready' && t.progress?.turns) return '待继续';

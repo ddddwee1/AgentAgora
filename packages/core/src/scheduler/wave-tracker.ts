@@ -159,7 +159,7 @@ export class WaveTracker {
   }
 
   // All sources are checked against one snapshot before recording any link.
-  linkEvidence(actor:ActorKey, ids:string[], proof:string | {evidenceRef:string}, reason:string, ownerId?:string) {
+  linkEvidence(actor:ActorKey, ids:string[], proof:string | {evidenceRef:string;localOnly?:boolean}, reason:string, ownerId?:string) {
     if (!ids.length || new Set(ids).size!==ids.length || !reason.trim() || reason.length>600)
       invalid('INVALID_EVIDENCE','请提供不同的原任务和覆盖依据，最多 600 字');
     const proofId=typeof proof==='string' ? proof :
@@ -171,15 +171,20 @@ export class WaveTracker {
     const tasks=this.store.listTasks({waveId});
     const facts=this.store.deliveryFacts(tasks,waveId);
     const report=facts.get(proofId);
+    const localOnly=typeof proof!=='string' && proof.localOnly===true;
+    if(localOnly && (!ownerId || !report?.localPassed || !report.assessment?.includes('unverified') ||
+        report.assessment.includes('failed') || report.replacedBy))
+      deny('局部关联需要复审人明确标注 local_passed 的有效报告，失败和中止不能作为本地通过');
     if (!report?.artifactId || (report.replacedBy && typeof proof==='string') || report.checksPassed===false ||
         (typeof proof!=='string' && proof.evidenceRef!==report.artifactId) ||
-        !report.assessment?.includes('passed') || report.assessment.some(a=>a!=='passed'))
-      deny('需要本目标明确通过的有效交付，不能重复关联');
+        (!localOnly && (!report.assessment?.includes('passed') || report.assessment.some(a=>a!=='passed'))))
+      deny('需要本目标明确通过的有效交付，不能重复关联。仅本地通过的复审可用 localOnly:true 保留未验证项。');
     const artifactId=report.artifactId;
     const sources=ids.map(id=>{
       const task=tasks.find(t=>t.taskId===id);
       const old=facts.get(id);
-      if (!task?.helper || !old || (old.replacedBy && (old.interrupted || task.helper.coverage || typeof proof==='string')) || id===proofId ||
+      if (!task?.helper || !old || (localOnly && (old.interrupted || !old.assessment?.includes('failed'))) ||
+          (old.replacedBy && (old.interrupted || task.helper.coverage || typeof proof==='string')) || id===proofId ||
           (ownerId && ownerId!==task.helper.parent) ||
           (!old.interrupted && !(task.readOnly && task.helper.action==='review' && old.artifactId &&
             (old.checksPassed===false || old.assessment?.some(v=>v!=='passed')))))
@@ -187,7 +192,7 @@ export class WaveTracker {
       const item=task.helper.itemId;
       const sourceRevision=item && !old.interrupted
         ? required(this.store.getBoardItem(sharedBoard(this.store,task),item),'Board item',item).revision : undefined;
-      const coverage={taskId:proofId,artifactId,reason:reason.trim(),
+      const coverage={taskId:proofId,artifactId,reason:reason.trim(),...(localOnly && {localOnly:true}),
         ...(!old.interrupted && {sourceArtifactId:old.artifactId,sourceRevision})};
       return {...task,helper:{...task.helper,coverage}};
     });
@@ -197,9 +202,9 @@ export class WaveTracker {
       deny('需要同项目、同一委派人的有效后续交付，且复审或补交满足原要求');
     for (const source of sources) {
       this.store.recordCoverage(source,source.helper.coverage);
-      this.store.appendEvent('task.evidence_linked',{actor,waveId,taskId:source.taskId,proofId,artifactId,reason:reason.trim()});
+      this.store.appendEvent('task.evidence_linked',{actor,waveId,taskId:source.taskId,proofId,artifactId,reason:reason.trim(),localOnly});
     }
-    return {waveId,taskId:ids[0]!,taskIds:ids,replacedBy:proofId,artifactId};
+    return {waveId,taskId:ids[0]!,taskIds:ids,replacedBy:proofId,artifactId,...(localOnly&&{localOnly:true,remaining:report.assessment})};
   }
 
   /** Compute and persist the authoritative status and headless exit code. */

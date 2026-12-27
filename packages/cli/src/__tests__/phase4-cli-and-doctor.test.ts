@@ -58,6 +58,7 @@ describe('Phase 4 CLI (`doctor`, `library`, `worktree`, `preset`) & `agora_libra
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   });
 
@@ -81,6 +82,8 @@ describe('Phase 4 CLI (`doctor`, `library`, `worktree`, `preset`) & `agora_libra
   });
 
   it('runs the file library, retired command checks, `agora worktree`, and MCP `agora_library` end-to-end', async () => {
+    // The local-file fixture must not inherit the operator's exchange configuration.
+    vi.stubEnv('AGORA_HOME', join(tempDir, 'file-library-home'));
     const repoDir = join(tempDir, 'p1-repo');
     mkdirSync(repoDir, { recursive: true });
     git(repoDir, ['init']);

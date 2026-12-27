@@ -1,6 +1,6 @@
-import { AssessmentSchema, type Assessment } from '@agora/protocol';
+import { AssessmentSchema, type Assessment, type ToolActivity } from '@agora/protocol';
 import { modelFailure } from '../org/models.js';
-import { recordProgress, operation, failureCategory } from './progress.js';
+import { recordProgress, operation, toolLabel, failureCategory, gitStage } from './progress.js';
 import type {
   AgentPrincipal, AgoraEvent, PersistentWorkspaceEvent, TransientStreamDelta, UserInputRecord,
 } from '@agora/protocol';
@@ -93,34 +93,49 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
   const marker = task && completionLine(task.taskId);
   let confirmed = false;
   let assessment: Assessment[] | undefined;
+  let localPassed = false;
   let tail = '';
   function reply(raw: string) {
     if (!marker) return raw;
     const trimmed = raw.trimEnd();
     const line = trimmed.slice(trimmed.lastIndexOf('\n')+1);
     const prefix = marker.slice(0,-2)+'|';
-    const flags = line.startsWith(prefix) && line.endsWith(']]')
-      ? AssessmentSchema.array().nonempty().safeParse(line.slice(prefix.length,-2).split(',')) : undefined;
+    const tokens = line.startsWith(prefix) && line.endsWith(']]') ? line.slice(prefix.length,-2).split(',') : undefined;
+    const local = tokens?.includes('local_passed') && task && store.getTask(task.taskId)?.helper?.action==='review';
+    const flags = tokens
+      ? AssessmentSchema.array().nonempty().safeParse(local ? tokens.map(t=>t==='local_passed'?'unverified':t) : tokens) : undefined;
     const tagged = line === marker || flags?.success === true;
     const text = tagged ? trimmed.slice(0,-line.length).trimEnd() : raw;
     confirmed = tagged && !!text.trim();
     assessment = confirmed && flags?.success ? [...new Set(flags.data)] : undefined;
+    localPassed = !!(local && confirmed && !tokens?.includes('passed'));
     return text;
   }
-  const tools = new Map<string,string>();
+  const tools = new Map<string,ToolActivity['running'][number] & {operation:string}>();
+  let lastTool:ToolActivity['last'];
+  let lastCommand:ToolActivity['last'];
+  function toolActivity():ToolActivity {
+    const running:ToolActivity['running']=[];
+    for(const {operation:_,...item} of tools.values()){
+      running.push(item);
+      if(running.length===4) break;
+    }
+    return {count:tools.size,running,last:lastTool};
+  }
   // Files of each change, by its tool call. Codex names them when the change starts, not when it asks.
   const changed = new Map<string,string[]>();
   // A background call may span many shorter calls and messages in the same turn.
   function withPendingTools(label: string, completed?: string) {
     if (!tools.size) return label;
-    const remaining = tools.size === 1 ? tools.values().next().value : undefined;
+    const remaining = tools.size === 1 ? tools.values().next().value?.operation : undefined;
     return label + ' · ' + (remaining && remaining !== completed
       ? remaining + '中' : `另有 ${tools.size} 项进行中`);
   }
   let summary: string | undefined;
   let lastMessageAt:number|undefined, completedTools=0;
   function progress(phase:string, at:number) {
-    if (task) store.activity.set(task.taskId,{phase,at,since:startedAt,summary,lastMessageAt,completedTools});
+    if (task) store.activity.set(task.taskId,{phase,at,since:startedAt,summary,lastMessageAt,completedTools,
+      ...(tools.size || lastTool ? {tools:toolActivity()} : {})});
   }
   for await (const ev of stream) {
     // A separate final message can supply a missing terminal body, but prose
@@ -128,19 +143,32 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     if (ev.type === 'tool.started' || ev.type === 'tool.completed' || ev.type === 'message.delta') {
       lastMessage = undefined;
       confirmed = false;
+      localPassed = false;
       assessment=undefined;
     }
     if (ev.type==='tool.started' || ev.type==='tool.progress' || ev.type==='thinking.delta') {
-      if (ev.type==='tool.started') tools.set(ev.toolCallId,operation(ev.toolName,ev.input));
+      let changedActivity=ev.type==='tool.started';
+      if (ev.type==='tool.started') tools.set(ev.toolCallId,{operation:operation(ev.toolName,ev.input),
+        label:toolLabel(ev.toolName,ev.input),startedAt:ev.timestamp});
+      if (ev.type==='tool.progress' && ev.outputDelta.length) {
+        const tool=tools.get(ev.toolCallId);
+        if(tool) {
+          const oldStage=tool.stage;
+          changedActivity=tool.outputAt===undefined;
+          tool.outputAt=ev.timestamp;
+          tool.stage=gitStage(tool.label,ev.outputDelta) ?? oldStage;
+          changedActivity ||= tool.stage!==oldStage;
+        }
+      }
       if (ev.type==='tool.started' && ev.toolName==='file_change' && Array.isArray(ev.input) && changed.size<256)
         changed.set(ev.toolCallId,ev.input.map(c=>(c as {path?:unknown})?.path).filter((p):p is string=>typeof p==='string'));
-      const phase=ev.type==='thinking.delta'?withPendingTools('思考中'):tools.get(ev.toolCallId) ?? '工具执行';
+      const phase=ev.type==='thinking.delta'?withPendingTools('思考中'):tools.get(ev.toolCallId)?.operation ?? '工具执行';
       const prior=task && store.activity.get(task.taskId);
-      if (prior && prior.phase===phase && ev.timestamp-prior.at<1000) continue;
+      if (!changedActivity && prior?.phase===phase && ev.timestamp-prior.at<1000) continue;
       progress(phase,ev.timestamp);
       const delta={daemonEpoch,workspaceId,hostSessionId,turnId,phase,timestamp:ev.timestamp,
         deltaType:ev.type==='thinking.delta'?'thinking.delta' as const:'tool.progress' as const,delta:'',
-        ...(ev.type!=='thinking.delta' && {toolCallId:ev.toolCallId})};
+        ...(ev.type!=='thinking.delta' && {toolCallId:ev.toolCallId,tools:toolActivity()})};
       for (const sub of subscribers) sub.onTransientDelta?.(delta);
     } else if (ev.type === 'message.delta') {
       const phase = withPendingTools('正在回复');
@@ -188,14 +216,26 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
         store.appendEvent('turn.message_final', { ...context, text: lastMessage });
       }
     } else if (ev.type === 'tool.completed') {
-      const {toolCallId,status}=ev;
-      const toolName=tools.get(toolCallId) ?? operation(ev.toolName);
+      const {toolCallId,exitCode}=ev;
+      const status=ev.status==='ok' && exitCode!==undefined && exitCode!==0 ? 'error' : ev.status;
+      const current=tools.get(toolCallId);
+      const toolName=current?.operation ?? operation(ev.toolName);
       tools.delete(toolCallId);
-      const reason=status==='error'?failureCategory(ev.errorMessage ?? ev.output):undefined;
-      const phase = withPendingTools(toolName + ' · ' + (reason ?? (status === 'ok' ? '已返回' : '已结束')), toolName);
+      const diagnostic=typeof ev.output==='string' && ev.output.startsWith(ev.errorMessage??'') ?
+        ev.output : ev.errorMessage ?? ev.output;
+      const reason=status==='error'?failureCategory(diagnostic,exitCode):undefined;
+      const durationMs=current ? Math.max(0,ev.timestamp-current.startedAt):undefined;
+      const providerStatus=ev.providerStatus??ev.status;
+      const label=current?.label??toolName;
+      lastTool={label,status,providerStatus,exitCode,durationMs,reason,
+        ...((current?.stage || gitStage(label,ev.output)) && {gitTransfer:true})};
+      if (exitCode!==undefined) lastCommand=lastTool;
+      const result=reason ?? (status === 'ok' ? '已返回' : status==='cancelled'?'已取消':'已结束');
+      const phase = withPendingTools(toolName + ' · ' + result + (exitCode ? ' ('+exitCode+')':''), toolName);
       completedTools++;
       progress(phase,ev.timestamp);
-      store.appendEvent('turn.tool_completed',{...context,toolCallId,toolName,status,phase,reason,completedTools});
+      store.appendEvent('turn.tool_completed',{...context,toolCallId,toolName,status,providerStatus,exitCode,durationMs,
+        phase,reason,completedTools,tools:toolActivity()});
     } else if (ev.type === 'turn.completed' || ev.type === 'turn.cancelled' || ev.type === 'turn.failed') {
       if ('finalText' in ev && ev.finalText?.trim()) {
         terminal = {...ev, finalText:reply(ev.finalText)};
@@ -223,7 +263,10 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     if (assessment?.some(v=>v!=='passed')) assessment=assessment.filter(v=>v!=='passed');
   }
   function persist() {
-    if (task) store.activity.delete(task.taskId);
+    if (task) {
+      store.activity.delete(task.taskId);
+      if (lastCommand) store.setSetting('lastCommand:'+task.taskId,lastCommand);
+    }
     if (outcomeUnknown) store.markInboxLeasesUnknown(turnId,'Turn finished with executionOutcomeUnknown');
     else if (finalEv.type==='turn.completed') store.confirmInboxLeases(turnId);
     else if (issue) store.releaseInboxLeasesForTurn(turnId);
@@ -245,7 +288,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       ...(lastMessage && 'finalText' in finalEv && lastMessage === finalEv.finalText ? { mirrorsMessage: true } : {}),
       finalText: 'finalText' in finalEv ? finalEv.finalText ?? '' : '', outcomeUnknown });
   }
-  return { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment };
+  return { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment, localPassed };
 }
 
 /** The files that an approval would change, as far as the engine names them. */

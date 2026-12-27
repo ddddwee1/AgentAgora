@@ -262,7 +262,11 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     const s=Math.max(0,Math.floor((now-at)/1000));
     return s<60 ? s+'s' : Math.floor(s/60)+'min';
   };
+  const tools = live && !('waiting' in live) ? live.tools : undefined;
+  const firstTool = tools?.running[0];
   const liveText = live && [live.agentId!==focus && live.agentId, live.phase,
+    firstTool && firstTool.label+' '+age(firstTool.startedAt)+(tools!.count>1?' · 并行 '+tools!.count+' 项':''),
+    firstTool?.outputAt!=null && '上次输出 '+age(firstTool.outputAt)+' 前',
     !('waiting' in live) && age(live.at)+' 前有活动',
     live.completedTools && (live.lastMessageAt!=null?'发言后':'本轮')+'已返回 '+live.completedTools+' 次工具调用',
     live.lastMessageAt!=null && '上次发言 '+age(live.lastMessageAt)+' 前', '用时 '+age(live.since),
@@ -302,6 +306,9 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       ...usageRows(task.progress)] : []),
     ...(task.requestedBy ? ['委派人  ' + task.requestedBy] : []),
     ...(deliveryLabel(task) ? ['交付  ' + deliveryLabel(task)] : []),
+    ...(task.lastCommand ? [['上次命令  '+task.lastCommand.label,task.lastCommand.reason,
+      '退出码 '+task.lastCommand.exitCode, task.lastCommand.durationMs!=null && Math.floor(task.lastCommand.durationMs/1000)+' 秒',
+      task.lastCommand.gitTransfer && '有 Git 对象传输'].filter(Boolean).join(' · ')] : []),
     ...(task.lastCheck ? ['检查  ' + task.lastCheck.name + (task.lastCheck.ok ? ' 通过' : ' 失败') + (task.lastCheck.reused ? ' · 复用' : '')] : []),
     ...(task.fileCount !== undefined ? ['可识别变更文件  ' + task.fileCount] : []),
     ...(task.startupError ? [task.startupError] : []),

@@ -1,6 +1,6 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { constants, createWriteStream, linkSync, unlinkSync, existsSync, lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { constants, createWriteStream, linkSync, unlinkSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { open } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { basename, isAbsolute, join, resolve, sep } from 'node:path';
@@ -29,6 +29,35 @@ export function openScratch(store: WorkspaceStateStore, taskId: string, source: 
   mkdirSync(dir,{recursive:true,mode:0o700});
   if (!lstatSync(dir).isDirectory() || realpathSync(dir)!==dir) deny('临时目录已被替换');
   return dir;
+}
+
+// Claude falls back to a shared TMPDIR when the inherited path is long.
+// Keep a short private directory across turns. Never remove a replacement.
+type ReviewTemp = {name:string; dev:number; ino:number};
+function reviewBase() {
+  return process.platform==='darwin' ? '/private/tmp' : realpathSync(tmpdir());
+}
+function reviewPath(record:ReviewTemp) {
+  if (!/^ag-[\w-]{16}$/.test(record.name)) deny('临时目录记录无效');
+  const path=join(reviewBase(),record.name);
+  const info=lstatSync(path,{throwIfNoEntry:false});
+  if (!info) return;
+  if (!info.isDirectory() || info.dev!==record.dev || info.ino!==record.ino ||
+      info.uid!==process.getuid?.() || (info.mode & 0o077) || realpathSync(path)!==path)
+    deny('临时目录已被替换');
+  return path;
+}
+export function openReviewTemp(store:WorkspaceStateStore,taskId:string,source:string) {
+  const base=reviewBase(), root=realpathSync(source);
+  if (base===root || base.startsWith(root+sep)) deny('临时目录必须位于项目之外');
+  const key='reviewTemp:'+taskId;
+  const record=store.getSetting<ReviewTemp>(key);
+  const prior=record && reviewPath(record);
+  if (prior) return prior;
+  const path=mkdtempSync(join(base,'ag-'+randomBytes(5).toString('hex')));
+  const {dev,ino}=lstatSync(path);
+  store.setSetting(key,{name:basename(path),dev,ino});
+  return path;
 }
 
 // Files are opt-in, immutable snapshots, shared only for the life of this goal.
@@ -97,7 +126,20 @@ export function cleanScratch(store: WorkspaceStateStore, waveId: string) {
   const ids=new Set<string>();
   for (const t of store.listTasks({waveId})) {
     if (done) ids.add(buildKey(t));
-    if (t.repoWrite===false && ['succeeded','cancelled','failed','timed_out'].includes(t.status)) ids.add(t.taskId);
+    if (['succeeded','cancelled','failed','timed_out'].includes(t.status)) {
+      if (t.repoWrite===false) ids.add(t.taskId);
+      if (t.readOnly) {
+        const key='reviewTemp:'+t.taskId;
+        const record=store.getSetting<ReviewTemp>(key);
+        if (record) try {
+          const path=reviewPath(record);
+          if (path) rmSync(path,{recursive:true,force:true});
+          store.setSetting(key,undefined);
+        } catch {
+          store.appendEvent('task.scratch_cleanup_failed',{taskId:t.taskId,waveId});
+        }
+      }
+    }
   }
   for (const taskId of ids) {
     if (taskId.startsWith('builds:')) store.setSetting(taskId,undefined);

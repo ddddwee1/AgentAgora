@@ -4,7 +4,7 @@ import { findTargetTaskInvalidation } from '../waitgroup/waitgroup-engine.js';
 import type { StoredTask, WorkspaceStateStore } from './state-store.js';
 
 export type DeliveryFacts = Pick<Task,'deliveryState'|'checksPassed'|'requestedBy'|'reviewers'|'assessment'|
-  'replacedBy'|'summary'|'interrupted'|'coverageReason'> & {artifactId?:string};
+  'replacedBy'|'summary'|'interrupted'|'coverageReason'|'localPassed'|'coverageLocal'> & {artifactId?:string};
 
 // Resolve only explicit edges. A successful turn may itself contain a negative
 // review, and a later revision may invalidate a previously usable report.
@@ -53,9 +53,12 @@ export function resolveDeliveries(store:WorkspaceStateStore, tasks:Map<string,St
     if (!finalId) return;
     const final=tasks.get(finalId)!;
     const report=facts.get(finalId)!;
+    const local = h.coverage?.localOnly;
+    if (local && (!h.coverage?.sourceArtifactId || h.action!=='review' || !t.readOnly || entry.interrupted ||
+        !report.localPassed || !report.assessment?.includes('unverified') || report.assessment.includes('failed'))) return;
     if (!report.artifactId || final.status!=='succeeded' || !['accepted','delivered'].includes(report.deliveryState??'') ||
         report.checksPassed===false || (entry.checksPassed===false && report.checksPassed!==true) ||
-        report.assessment?.some(a=>a!=='passed') ||
+        (!local && report.assessment?.some(a=>a!=='passed')) ||
         (!report.assessment?.length && (!entry.interrupted || h.coverage || h.action==='review'))) return;
     // A long chain shares a single final report. Read it once per snapshot.
     if (!verifiedAt.has(finalId)) {
@@ -75,6 +78,7 @@ export function resolveDeliveries(store:WorkspaceStateStore, tasks:Map<string,St
       if (h.coverage.sourceArtifactId && h.itemId &&
           h.coverage.sourceRevision!==store.getBoardItem(sharedBoard(store,t),h.itemId)?.revision) return;
       entry.coverageReason=h.coverage.reason;
+      if (local) entry.coverageLocal=true;
     }
     return entry.replacedBy=finalId;
   }

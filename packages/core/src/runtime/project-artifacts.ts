@@ -34,7 +34,7 @@ function createFile(path: string, text: string) {
 export async function projectDocument(store: WorkspaceStateStore, actor: AgentPrincipal, task: StoredTask | null,
   args: Record<string, unknown>, signal?: AbortSignal) {
   const write = args.action === 'write';
-  const fields = ['action', 'artifact', 'projectId', 'commandId', ...(write ? ['text', 'itemId', 'revision', 'evidenceRef', 'file'] : ['offset','limit'])];
+  const fields = ['action', 'artifact', 'projectId', 'commandId', ...(write ? ['text', 'itemId', 'revision', 'evidenceRef', 'file', 'versioned'] : ['offset','limit'])];
   if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.artifact !== 'string')
     invalid('INVALID_DOCUMENT', '请单独指定共享文档和一种正文来源');
   const scope=store.getSetting<string>('reset.documents');
@@ -121,6 +121,24 @@ export async function projectDocument(store: WorkspaceStateStore, actor: AgentPr
     return { ...receipt, text, offset, total:content.length,
       ...(offset+text.length<content.length && {nextOffset:offset+text.length}) };
   }
-  if (content !== text) conflict('DOCUMENT_EXISTS', '同名文档已存在，请使用新的文件名');
+  if (typeof text==='string' && content !== text) {
+    const sha256=createHash('sha256').update(content).digest('hex');
+    const suffix='-'+receipt.sha256!.slice(0,12)+'.md';
+    let stem=name.slice(0,-3);
+    while(Buffer.byteLength(stem+suffix)>255) stem=Array.from(stem).slice(0,-1).join('');
+    const next=stem+suffix;
+    if (args.versioned!==true)
+      conflict('DOCUMENT_EXISTS','同名文档已存在，原文摘要 '+sha256.slice(0,12)+'。请使用 '+next+' 或传 versioned:true 另存。');
+    signal?.throwIfAborted();
+    if (realpathSync(dir)!==dir) deny('项目文档目录已改变');
+    const target=join(dir,next);
+    if (!createFile(target,text)) {
+      const existing=lstatSync(target);
+      if (!existing.isFile() || existing.nlink!==1 ||
+          (await localBytes(dir,next,signal??new AbortController().signal)).toString('utf8')!==text)
+        conflict('DOCUMENT_EXISTS','版本文件已存在且内容不一致，请换名');
+    }
+    return {...receipt,path:prefix+next,previousPath:receipt.path,previousSha256:sha256};
+  }
   return receipt;
 }
