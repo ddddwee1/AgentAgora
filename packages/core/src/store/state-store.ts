@@ -1,3 +1,5 @@
+import { findPendingMergeReacceptanceForTask } from '../worktree/reacceptance.js';
+import { checkConstraints } from '../reconcile/constraints.js';
 import { KnowledgeEdits } from '../knowledge/edits.js';
 import { visibleReport } from '../report-protocol.js';
 import type { Resource, PoolStatusSnapshot, Task, WorkspaceSnapshot, TurnFinalOutputSummary } from '@agora/protocol';
@@ -150,10 +152,56 @@ export class WorkspaceStateStore extends SqlStore {
     return facts;
   }
 
+  // No command handlers or Git probes on the snapshot path.
+  panelFacts(tasks:StoredTask[],active?:(id:string)=>boolean) {
+    const pending=new Map<string,NonNullable<Task['attention']>>();
+    const waiting=new Map<string,string[]>();
+    const item=(id:string)=>{
+      let row=pending.get(id);
+      if (!row) pending.set(id,row={execution:0,worktree:0,verify:false,other:false,inputs:false});
+      return row;
+    };
+    for (const i of this.listExecutionIntents({status:'needs_reconciliation'})) item(i.taskId).execution++;
+    for (const op of this.listUnsettledWorktreeOperations()) {
+      if (op.phase!=='unknown' && active?.(op.intentId)) continue;
+      const owner=this.getWorktreeRecord(op.worktreeId)?.taskId;
+      item(op.taskId).worktree++;
+      if (owner && owner!==op.taskId) item(owner).worktree++;
+    }
+    const state=new Set(this.db.prepare("SELECT key FROM workspace_settings WHERE workspace_id=? AND (key GLOB 'mergeReacceptance:*' OR key GLOB 'autoTree:*' OR key GLOB 'userLimits:*')")
+      .all(this.workspaceId).map(r=>String(r.key)));
+    for (const task of tasks) {
+      const id=task.taskId;
+      if ((state.has('mergeReacceptance:'+id)||state.has('autoTree:'+id)) && findPendingMergeReacceptanceForTask(this,task)) item(id).verify=true;
+      if ((state.has('userLimits:'+id) || !['succeeded','cancelled','failed','timed_out'].includes(task.status)) &&
+          checkConstraints(this,task)) item(id).inputs=true;
+      if (task.status==='needs_reconciliation'&&!pending.has(id)) item(id).other=true;
+    }
+    const rows=this.db.prepare(`SELECT DISTINCT d.requester_task_id AS id,d.target_task_id AS target
+      FROM dependencies d JOIN wait_groups w USING(workspace_id,wait_group_id)
+      JOIN tasks t ON t.workspace_id=w.workspace_id AND t.task_id=w.task_id AND w.task_revision=t.revision
+      WHERE d.workspace_id=? AND w.status='collecting' AND d.stage='requested' AND d.target_task_id IS NOT NULL`).all(this.workspaceId);
+    for (const row of rows) {
+      const id=String(row.id), ids=waiting.get(id)??[];
+      ids.push(String(row.target)); waiting.set(id,ids);
+    }
+    return {pending,waiting};
+  }
+
+  timeline(taskId:string, before:number) {
+    return this.db.prepare(`SELECT workspace_seq AS seq,created_at AS at,event_type AS type,payload_json AS data
+      FROM events WHERE workspace_id=? AND json_extract(payload_json,'$.taskId')=? AND workspace_seq<?
+      AND event_type IN ('turn.tool_completed','task.checked','reconciliation.required','reconciliation.evidence_updated',
+        'reconciliation.completed','reconciliation.conflict','worktree.merged','worktree.operation_unknown','worktree.operation_reconciled',
+        'task.constraints_reviewed','task.evidence_linked','task.updated','task.source_read')
+      ORDER BY workspace_seq DESC LIMIT 101`).all(this.workspaceId,taskId,before)
+      .map(row=>({seq:Number(row.seq),at:Number(row.at),type:String(row.type),data:JSON.parse(String(row.data)) as Record<string,unknown>}));
+  }
+
   /** Captures a consistent point-in-time snapshot (`snapshotSeq = N`) for `agora attach` catch-up. */
   buildSnapshot(scheduler: PoolStatusSnapshot, residentAgentIds: readonly string[] = [],
     view?: 'tui' | 'refresh', queueReason?: (task:StoredTask)=>string|undefined,
-    resumeOwner?: (task:StoredTask)=>boolean): WorkspaceSnapshot {
+    resumeOwner?: (task:StoredTask)=>boolean,activeOperation?:(id:string)=>boolean): WorkspaceSnapshot {
     return this.readSnapshot(() => {
       const snapshotSeq = this.getLatestWorkspaceSeq();
       const outputRows = view === 'refresh' ? [] : this.db.prepare(
@@ -183,12 +231,13 @@ export class WorkspaceStateStore extends SqlStore {
       const artifacts = view ? [] : this.listArtifacts();
       const tasks = this.listTasks();
       const facts = this.deliveryFacts(tasks);
+      const panel=this.panelFacts(tasks,activeOperation);
       const held = new Set(this.heldResources().map(r => r.taskId));
-      const titles = new Map(this.db.prepare('SELECT wave_id,substr(goal,1,120) AS title FROM waves WHERE workspace_id=?')
-        .all(this.workspaceId).map(r=>[String(r.wave_id), String(r.title)]));
+      const titles = new Map(this.db.prepare('SELECT wave_id,cancelled_by_user,substr(goal,1,120) AS title FROM waves WHERE workspace_id=?')
+        .all(this.workspaceId).map(r=>[String(r.wave_id), {title:String(r.title),cancelled:!!r.cancelled_by_user}]));
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
         WHERE workspace_id = ? AND (key GLOB 'autoTree:*' OR key GLOB 'usage:*' OR key GLOB 'resource:*'
-          OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*' OR key GLOB 'checkResult:*')`).all(this.workspaceId)
+          OR key GLOB 'planningCut:*' OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*' OR key GLOB 'checkResult:*')`).all(this.workspaceId)
         .map(row => [String(row.key), JSON.parse(String(row.value)) as unknown]));
       return {
         workspaceId: this.workspaceId,
@@ -200,10 +249,18 @@ export class WorkspaceStateStore extends SqlStore {
         waves: view ? [] : this.listWaves().map(({ activeIntervalStartedAt: _a, cancelledByUser: _c, ...w }) => w),
         tasks: tasks.map((stored): Task => {
           const { prePauseStatus: _p, pausedAt: _pa, targetDir: _td, helper: _h, ...task } = stored;
+          if (panel.waiting.has(task.taskId)) task.waitsFor=panel.waiting.get(task.taskId);
+          if (panel.pending.has(task.taskId)) task.attention=panel.pending.get(task.taskId);
           if (_h) {
+            task.workKind=_h.action;
             task.parentTaskId = _h.parent;
             task.followUp = _h.followUp;
-          } else task.goalTitle = titles.get(task.waveId);
+          } else {
+            const goal=titles.get(task.waveId);
+            task.goalTitle=goal?.title;
+            if (goal?.cancelled) task.goalIssue='cancelled';
+            else if (meta.get('planningCut:'+task.waveId)) task.goalIssue='planning_interrupted';
+          }
           const request = meta.get('resource:' + task.taskId) as Resource | undefined;
           if (request && (held.has(task.taskId) || !['succeeded','failed','cancelled','timed_out'].includes(task.status)))
             task.resource = {...request, held:held.has(task.taskId)};
@@ -248,6 +305,7 @@ export class WorkspaceStateStore extends SqlStore {
         messages: view ? [] : this.listChannelMessages(undefined, 500),
         recentTurnOutputs,
         principals: this.listPrincipals(),
+        projectIds:this.listProjects('active').map(p=>p.projectId),
         projects: view ? [] : this.listProjects(),
         residentAgentIds: [...residentAgentIds],
       };

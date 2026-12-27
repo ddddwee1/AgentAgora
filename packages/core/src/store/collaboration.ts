@@ -2,9 +2,23 @@ import { fields } from '../support.js';
 import type { ActorKey, ChannelMessage } from '@agora/protocol';
 import type { BoardItemRecord, InboxDeliveryRecord, InboxDeliveryStatus } from './records.js';
 import { randomUUID } from 'node:crypto';
-import { SqlStore, type Input } from './sql-store.js';
+import { decode, SqlStore, type Input } from './sql-store.js';
 
 export abstract class CollaborationStore extends SqlStore {
+  taskUserDeliveries(taskId:string) {
+    return this.db.prepare(`SELECT d.* FROM attempts a
+      JOIN inbox_deliveries d ON d.workspace_id=a.workspace_id AND d.lease_attempt_id=a.attempt_id
+      JOIN channel_messages m ON m.workspace_id=d.workspace_id AND m.message_id=d.message_id
+      WHERE a.workspace_id=? AND a.task_id=? AND m.from_actor LIKE 'user:%'
+      ORDER BY d.created_at,d.rowid`).all(this.workspaceId,taskId).map(row=>decode('inbox_deliveries',row));
+  }
+
+  channelSender(messageId:string) { return this.one('channel_messages',{messageId})?.fromActor; }
+
+  disposed(messageId:string,recipient:string) {
+    return this.getSetting<boolean>('disposed:'+JSON.stringify([messageId,recipient]));
+  }
+
   appendChannelMessage(params: Input<ChannelMessage,
     'scopeId' | 'fromActor' | 'body',
     'toActor' | 'metadata'>): ChannelMessage {
@@ -105,7 +119,7 @@ export abstract class CollaborationStore extends SqlStore {
         status: 'queued',
         generation: params.generation,
       }).filter(item => {
-        if (!scopes.includes(item.scope)) return false;
+        if (!scopes.includes(item.scope) || this.disposed(item.messageId,item.recipientAgentId)) return false;
         const m = this.one('channel_messages',{messageId:item.messageId});
         if (!m?.fromActor?.startsWith('agent:')) return true;
         return !params.consult && (!m.metadata?.sourceWave || m.metadata.sourceWave === params.waveId);
@@ -143,6 +157,7 @@ export abstract class CollaborationStore extends SqlStore {
     readonly turnLease: string;
     readonly leaseAttemptId: string;
   }): InboxDeliveryRecord | null {
+    if (this.disposed(params.messageId,params.recipientAgentId)) return null;
     const now = this.clock.now();
     const updated = this.change(
       `UPDATE inbox_deliveries
@@ -230,6 +245,7 @@ export abstract class CollaborationStore extends SqlStore {
     const now = this.clock.now();
     let requeued = 0;
     for (const item of candidates) {
+      if (this.disposed(item.messageId,item.recipientAgentId)) continue;
       const principal = this.lookupActivePrincipalGeneration(item.recipientAgentId);
       if (principal.active && principal.generation === item.generation) {
         const updated = this.change(
@@ -351,6 +367,7 @@ export abstract class CollaborationStore extends SqlStore {
     nextGeneration?: number,
     options?: { readonly allowStaleQueued?: boolean; readonly expectedGeneration?: number },
   ): InboxDeliveryRecord | null {
+    if (this.disposed(messageId,recipientAgentId)) return null;
     const now = this.clock.now();
     const allowStaleQueued = Boolean(options?.allowStaleQueued && options?.expectedGeneration !== undefined);
     const whereClause = allowStaleQueued
@@ -386,6 +403,7 @@ export abstract class CollaborationStore extends SqlStore {
     note?: string,
     options?: { readonly allowStaleQueued?: boolean; readonly expectedGeneration?: number },
   ): InboxDeliveryRecord | null {
+    if (this.disposed(messageId,recipientAgentId)) return null;
     const allowStaleQueued = Boolean(options?.allowStaleQueued && options?.expectedGeneration !== undefined);
     const updated = allowStaleQueued
       ? this.change(

@@ -1,7 +1,8 @@
+import { checkConstraints } from '../reconcile/constraints.js';
 import { sharedBoard } from '../runtime/review-material.js';
 import { required, invalid, deny } from '../support.js';
 import {
-  HEADLESS_EXIT_CODES, type ActorKey, type TaskStatus, type ModelHold, type WaveRunSummary, type WaveStatus,
+  HEADLESS_EXIT_CODES, type Task, type ActorKey, type TaskStatus, type ModelHold, type WaveRunSummary, type WaveStatus,
 } from '@agora/protocol';
 import { type Clock, SystemClock } from '../clock.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
@@ -15,6 +16,23 @@ const TERMINAL_TASK_STATUSES = new Set<TaskStatus>([
 ]);
 
 const FAILURE_TASK_STATUSES = new Set<TaskStatus>(['failed', 'timed_out', 'cancelled']);
+
+// Share the terminal delivery rules with the read-only execution panel. The
+// panel also shows the verdict when an unresolved writer blocks settlement.
+type Delivery=Pick<Task,'taskId'|'required'|'status'|'checksPassed'|'assessment'|'interrupted'|'replacedBy'|'parentTaskId'>;
+export function deliveryOutcome(tasks:readonly Delivery[]) {
+  const current=tasks.filter(t=>!t.replacedBy);
+  const failures=tasks.filter(t=>t.required && FAILURE_TASK_STATUSES.has(t.status));
+  const stopped=failures.filter(t=>t.interrupted);
+  const unresolved=stopped.filter(t=>!t.replacedBy).map(t=>t.taskId);
+  return {
+    current,
+    exceptions:current.filter(t=>t.checksPassed===false||t.assessment?.some(v=>v!=='passed')).map(t=>t.taskId),
+    interruptions:stopped.length?{total:stopped.length,covered:stopped.length-unresolved.length,unresolved}:undefined,
+    failed:failures.some(t=>!t.interrupted || !t.replacedBy),
+    partial:tasks.some(t=>!t.required && !t.parentTaskId && FAILURE_TASK_STATUSES.has(t.status)),
+  };
+}
 
 /** Count the union of active worker intervals. Human input and reconciliation take precedence over failure. */
 export class WaveTracker {
@@ -243,6 +261,7 @@ export class WaveTracker {
         .filter((i) => taskIds.has(i.taskId))
         .map((i) => i.intentId),
       ...pendingWorktreeReconciliations,
+      ...tasks.filter(t=>!TERMINAL_TASK_STATUSES.has(t.status) && checkConstraints(this.store,t)).map(t=>'inputs:'+t.taskId),
     ];
 
     const pendingHumanInputs = this.store
@@ -340,24 +359,13 @@ export class WaveTracker {
 
     // All tasks are settled! Compute terminal verdict.
     const facts=this.store.deliveryFacts(tasks,waveId);
-    const current=tasks.filter(t=>!facts.get(t.taskId)?.replacedBy);
-    const flags=new Set(current.flatMap(t=>facts.get(t.taskId)?.assessment ?? []));
+    const outcome=deliveryOutcome(tasks.map(t=>({...t,...facts.get(t.taskId),parentTaskId:t.helper?.parent})));
+    const flags=new Set(outcome.current.flatMap(t=>t.assessment??[]));
     if ([...flags].some(v=>v!=='passed')) flags.delete('passed');
     if (flags.size) settlement.assessment=[...flags];
-    const exceptions=current.filter(t=>{
-      const report=facts.get(t.taskId)!;
-      return report.checksPassed===false || report.assessment?.some(v=>v!=='passed');
-    });
-    if (exceptions.length) settlement.exceptions=exceptions.map(t=>t.taskId);
-
-    const failures=tasks.filter(t=>t.required && FAILURE_TASK_STATUSES.has(t.status));
-    if (failures.length) {
-      const stopped=failures.filter(t=>facts.get(t.taskId)?.interrupted);
-      const unresolved=stopped.filter(t=>!facts.get(t.taskId)?.replacedBy).map(t=>t.taskId);
-      if (stopped.length) settlement.interruptions={total:stopped.length,covered:stopped.length-unresolved.length,unresolved};
-      if (failures.some(t=>!facts.get(t.taskId)?.interrupted || !facts.get(t.taskId)?.replacedBy))
-        return finish('failed','required_failed',exit.FAILED);
-    }
+    if (outcome.exceptions.length) settlement.exceptions=outcome.exceptions;
+    if (outcome.interruptions) settlement.interruptions=outcome.interruptions;
+    if (outcome.failed) return finish('failed','required_failed',exit.FAILED);
 
     // NEVER declare succeeded/partial_success while any unclosed merge reacceptance obligation remains in this Wave!
     if (pendingMergeReacceptanceEntries.length > 0) {
@@ -373,8 +381,7 @@ export class WaveTracker {
       return finish('partial_success', 'planning_interrupted', exit.PARTIAL_SUCCESS);
     }
 
-    const optionalFailed = tasks.some(t => !t.required && !t.helper && FAILURE_TASK_STATUSES.has(t.status));
-    if (optionalFailed) {
+    if (outcome.partial) {
       return finish('partial_success', 'optional_failed', exit.PARTIAL_SUCCESS);
     }
 

@@ -124,16 +124,15 @@ describe('inbox', () => {
         action: 'observe',
         confirmedStopEvidence: 'stopped_partial',
       });
-      r2.orch.reconciliationManager.reconcile('user:op', 'retry-unk', {
-        intentId: eiUnk.intentId,
-        action: 'retry-clean',
-        expectedWriteGeneration: eiUnk.writeGeneration,
+      const retry = {intentId:eiUnk.intentId,action:'retry-clean' as const,expectedWriteGeneration:eiUnk.writeGeneration};
+      expect(()=>r2.orch.reconciliationManager.reconcile('user:op','retry-unk',retry)).toThrow(/确认用户补充/);
+      expect(r2.orch.lockManager.inspect(join(env.dir,'p1'))?.status).toBe('reconciliation_protected');
+      r2.orch.reconciliationManager.reconcile('user:op','retry-unk',{
+        ...retry,decisions:[{id:'message:'+sent.messageId,limit:'keep-tests'}],
       });
-      // stopped_partial did NOT auto-requeue; operator explicitly requeues!
+      // The unknown delivery stays unknown. Only the confirmed constraint reaches this revision.
       expect(r2.orch.store.getInboxDelivery(sent.messageId, 'p1/w1')?.status).toBe('unknown');
-      r2.orch.store.requeueInboxDelivery(sent.messageId, 'p1/w1');
-      expect(r2.orch.store.getInboxDelivery(sent.messageId, 'p1/w1')?.status).toBe('queued');
-
+      expect(r2.orch.store.requeueInboxDelivery(sent.messageId,'p1/w1')).toBeNull();
       const seenPrompts: string[] = [];
       env.setTurnHandler(async (ctx) => {
         seenPrompts.push(ctx.prompt);
@@ -145,12 +144,9 @@ describe('inbox', () => {
           timestamp: env.clock.now(),
         });
       });
-      const completed = await r2.orch.dispatchTaskAttempt(task.taskId, { prompt: 'attempt-ok' });
-      expect(seenPrompts.at(-1)).toContain('[human_override] keep-tests');
-      expect(r2.orch.store.getInboxDelivery(sent.messageId, 'p1/w1')).toMatchObject({
-        status: 'confirmed',
-        turnLease: completed.attempt.turnId,
-      });
+      await r2.orch.dispatchTaskAttempt(task.taskId, { prompt: 'attempt-ok' });
+      expect(seenPrompts.at(-1)?.match(/keep-tests/g)).toHaveLength(1);
+      expect(r2.orch.store.getInboxDelivery(sent.messageId,'p1/w1')?.status).toBe('unknown');
 
       // 6) Generation isolation: bump p1/w1 generation from 1 -> 2; gen=1 message MUST NOT be delivered to gen=2!
       const staleMsg = await r2.orch.intervene('user:op', 'p1/w1', 'gen-1-only');

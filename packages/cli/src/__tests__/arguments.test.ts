@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { parseFlags, parseLine, toArgv } from '../arguments.js';
 import { runCli } from '../commands.js';
+import { commandReceipt } from '../tui/results.js';
 import { RemoteSession } from '../tui/remote.js';
 import { help } from '../user-commands.js';
 
@@ -40,12 +41,19 @@ describe('command line options', () => {
     expect(parseFlags([])).toEqual({ positionals: [], flags: {} });
   });
 
+  it('shows a private remember receipt, while normal chat still uses its message event',()=>{
+    const answer='已记住 · main · 设计先评审';
+    expect(commandReceipt(['auto','记住，设计先评审'],JSON.stringify({answer,status:'remembered'}))).toBe(answer);
+    expect(commandReceipt(['auto','问题'],JSON.stringify({answer,status:'turn.completed'}))).toBe('');
+  });
+
   it('accepts every option that the help text offers', () => {
     const samples: Record<string, string[]> = {
       tui: ['no-mouse', 'self-dev', 'workspace', 'config', 'socket'], upgrade: ['local', 'full', 'remote', 'package', 'background'],
       setup: ['dry-run', 'apply'], auto: ['project', 'worker', 'worktree', 'chief', 'read-only', 'no-repo-write', 'create-workers', 'wave'],
       consult: ['model', 'effort', 'item', 'worker'], model: ['refresh', 'effort'], inbox: ['action', 'generation'],
-      task: ['message', 'run'], status: ['wave'], changes: ['project'], commit: ['message', 'project'],
+      task: ['message', 'run', 'seen','decisions','before'], prefs:['project','expected','scope','global'],
+      reconcile:['action','confirmed-stop','seen','write-gen','decisions'], status: ['wave'], changes: ['project'], commit: ['message', 'project'],
       worktree: ['action', 'write-gen', 'confirmed-stopped', 'delete-ignored'], library: ['query', 'ref', 'scope', 'project', 'source', 'prefix', 'case', 'double', 'fresh','expected','view','file','resolve','revision','operation','confirm','offset','limit','at','uid','library-uid', 'description', 'candidate', 'rebase', 'all', 'tag', 'kind', 'id'],
       kb: ['tag','limit','offset','ref','project','title','file','tags','scope','kind','target','expected','base','local-only','shareable','merge','merge-base','accept','hardware','version','to','op','confirm'],
       workspace: ['keep-config','dry-run','confirm'],

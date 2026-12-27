@@ -250,6 +250,23 @@ test('a paired CLI stays private until enabled, scopes receipts and approvals, t
   assert.match(calls[0].operatorId, /^remote:[0-9a-f]{32}$/);
   assert.ok(approvals[0].operatorId.startsWith(calls[0].operatorId + ':'));
   assert.throws(() => remoteArgs(['remote', 'unpair']));
+  assert.throws(() => remoteArgs(['prefs','list','--project','api']));
+  assert.throws(() => remoteArgs(['task','inspect','t1']));
+  assert.throws(() => remoteArgs(['reconcile','i','--action','observe','--confirmed-stop','stopped_clean']));
+  assert.throws(() => remoteArgs(['reconcile','i','--action','retry-clean']));
+  const sendPrivate=async (type,key,body)=>{
+    browser.send(type,{host:id,body:{id:key,...body}});
+    return waitFor(()=>browser.last('result')?.body?.id===key && browser.last('result').body);
+  };
+  const prefs=await sendPrivate('history','prefs',{prefs:{projectId:'api',action:'list'}});
+  assert.equal(prefs.ok,true);
+  assert.ok(calls.some(c=>c.request?.projectId==='api' && c.operatorId===calls[0].operatorId));
+  const invalid=await sendPrivate('history','global',{prefs:{projectId:'api',action:'list',global:true}});
+  assert.equal(invalid.ok,false);
+  const denied=await sendPrivate('action','force',{review:{intentId:'i',seen:'a'.repeat(64),action:'observe',confirmedStopEvidence:'stopped_clean'}});
+  assert.equal(denied.ok,false);
+  assert.ok(!calls.some(c=>c.intentId==='i'||(c.request?.global)));
+  assert.ok(!calls.some(c=>c.requestId==='prefs'||c.requestId==='force'));
   await deviceStatus(url, true);
   await waitFor(() => terminal.snapshot() === 'refused');
   assert.equal(readBinding(origin), undefined);

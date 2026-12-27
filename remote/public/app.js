@@ -1,4 +1,4 @@
-import { approvalParts, chatLayout, goalParts, goalWork, modelLoad, ownWords, rosterGroups, sameTitle, sections, sectionOf, taskGroups, taskTone, unseen } from './work.js';
+import { executionTree, riskLabel, approvalParts, chatLayout, goalParts, goalWork, modelLoad, ownWords, rosterGroups, sameTitle, sections, sectionOf, taskGroups, taskTone, unseen } from './work.js';
 import { activityInfo, ago, compact, span, toolInfo, toolSummary } from './format.js';
 import { show } from './show.js';
 import { chooseSession, stateReceiver } from './sync.js';
@@ -484,7 +484,10 @@ function reset() {
   receiveState = stateReceiver();
   host = state = agent = receiver = undefined;
   tab = 'chat';
-  taskScope = ''; taskFilter = 'all';
+  taskScope = undefined; taskFilter = 'all';
+  selectedTask=executionPage=pendingPanel=pendingFocus=undefined;
+  taskScroll=0;
+  clearPanelRequests();
   cache.clear();
   $('upgrade').hidden = $('upgradeProgress').hidden = $('notice').hidden = $('layout').hidden = true;
   $('waiting').hidden = false;
@@ -601,6 +604,17 @@ const WS_HANDLERS = {
     if (!b?.orgNodes?.length) return;
     if (agent && b.agent !== agent && b.orgNodes.some((n) => n.agentId === agent)) return;
     state = b;
+    if (b.revision===1) {
+      pendingPanel=executionPage=pendingFocus=undefined;
+      clearPanelRequests();
+      if (editingPreferences===openedPages&&$('modal').open) $('modal').close();
+    }
+    if (pendingFocus && pendingFocus.id===selectedTask && taskById(pendingFocus.id)) {
+      const task=taskById(pendingFocus.id), detail=pendingFocus.detail;
+      pendingFocus=undefined;
+      taskScope=task.waveId;
+      if (mobile.matches && detail) openTask(task);
+    }
     // The first state after a restart or a change of session, or the first one over a new connection of the computer.
     // A result may have gone into the old one. Only now is it known whether the computer confirms requests.
     const back = handoff || !synced || b.revision === 1;
@@ -618,6 +632,8 @@ const WS_HANDLERS = {
     if (back) flush(true);
   },
   result(b) {
+    if (requests.has(b.id)) return requests.get(b.id)(b);
+    if (b.panel||b.prefs||b.review) return;
     if (resetRequest && b.id === resetRequest.id) return resetRequest.done(b);
     if (b.reset) return;
     if (libraryRequest && b.id === libraryRequest.id) return libraryRequest.done(b);
@@ -1162,7 +1178,145 @@ function meter(used, limit, label) {
 }
 
 // ── Tasks ────────────────────────────────────────────────────────────────────
-let taskScope = '', taskFilter = 'all';
+// Detail reads are scoped to the selected share. Neither the inspector nor a
+// confirmation belongs to the chat transcript or the offline message outbox.
+let selectedTask, executionPage, pendingPanel, pendingFocus, taskScroll=0;
+const requests=new Map();
+function clearPanelRequests() {
+  for (const callback of requests.values()) clearTimeout(callback.timer);
+  requests.clear();
+}
+function panelRequest(type, body, done) {
+  const id=crypto.randomUUID(), scope=host;
+  if (!send(type,{id,...body})) {
+    queueMicrotask(()=>{if (scope===host) done({ok:false,message:'请求未发送，请重新连接'});});
+    return;
+  }
+  const timer=setTimeout(()=>{
+    if (!requests.delete(id)) return;
+    if (scope===host) done({ok:false,message:'未收到回执，请刷新核实'});
+  },22000);
+  const callback=b=>{clearTimeout(timer);requests.delete(id);if(scope===host)done(b);};
+  callback.timer=timer;
+  requests.set(id,callback);
+}
+function loadPanel(id, before) {
+  const seq=state.taskSnapshotSeq;
+  if (!state.goals || detached || state.offline || pendingPanel?.id===id) return;
+  const request={id,seq};
+  pendingPanel=request;
+  panelRequest('history',{panel:{taskId:id,before}},b=>{
+    if (pendingPanel!==request) return;
+    pendingPanel=undefined;
+    if (selectedTask!==id) {cache.delete('content');render();return;}
+    if (!b.ok) {executionPage={taskId:id,error:b.message,seq};}
+    else if (b.panel?.taskId===id) {
+      const timeline=before&&executionPage?.taskId===id ? [...executionPage.timeline,...b.panel.timeline]:b.panel.timeline;
+      executionPage={...b.panel,timeline,seq};
+    }
+    cache.delete('content');
+    render();
+  });
+}
+
+function focusExecution(id,detail=true) {
+  selectedTask=id; taskFilter='all';
+  pendingFocus=undefined;
+  if (taskById(id)) taskScope=taskById(id).waveId;
+  if (!taskById(id)) {
+    pendingFocus={id,detail};
+    send('history',{id:crypto.randomUUID(),focusTask:id});
+  }
+  else if (mobile.matches && detail) openTask(taskById(id));
+  cache.delete('content');
+  render();
+}
+function selectGoal(id) {
+  taskScope=id;
+  taskFilter='all';
+  selectedTask=undefined;
+  const goal=state.goals?.find(g=>g.waveId===id);
+  if (goal) focusExecution(goal.attention[0]||goal.rootId,false);
+  else render();
+}
+const recoveryActions={observe:'探测停止状态','request-stop':'请求停止',accept:'保留结果，待补交付',
+  'retry-clean':'重新排队，不清理文件',abort:'中止，不回滚改动'};
+const stopLabel={running:'仍在运行',unknown:'未确认停止',stopped_clean:'干净停止',stopped_partial:'部分执行',stopped_complete:'执行完整'};
+function executionHistory(task) {
+  const id=task.taskId;
+  if (!state.goals) return;
+  const data=executionPage?.taskId===id ? executionPage:undefined;
+  if (selectedTask===id && (!data||data.seq!==state.taskSnapshotSeq) && pendingPanel?.id!==id)
+    loadPanel(id);
+  if (!data || data.error) return div('execHistory',p(data?.error||'正在读取执行记录…','muted'),
+    data?.error&&button('重新读取',()=>loadPanel(id),'link'));
+  const current=data.seq===state.taskSnapshotSeq&&!detached&&!state.offline;
+  const review=(r,action)=>confirmAction(recoveryActions[action],
+    [task.title,stopLabel[r.stopEvidence]+' · 证据修订 '+r.evidenceRevision,
+      action==='retry-clean'?'请核实现场及外部回执，确认可安全重做。':'核对仅针对选中的执行尝试。'],()=>{
+      panelRequest('action',{review:{intentId:r.intentId,action,seen:r.seen,expectedWriteGeneration:r.writeGeneration||undefined}},b=>{
+        notify(b.ok?'核对请求已处理':b.message||'请刷新后再试',!b.ok);
+        if (selectedTask===id) loadPanel(id);
+      });
+    },recoveryActions[action],action==='retry-clean'||action==='abort');
+  return keyed('timeline:'+id,div('execHistory',
+    ...data.recovery.map(r=>keyed(r.intentId,div('execRisk',
+      el('strong','',stopLabel[r.stopEvidence]+(r.protected?' · 目录受保护':'')),
+      el('small','',r.attemptId+' · 证据修订 '+r.evidenceRevision),
+      (r.requiresLocal||r.stopEvidence==='unknown')&&p(r.requiresLocal?'涉及用户补充，请在本机核实后重排。':'如需人工确认停止，请在本机核实。'),
+      r.stopping?p('正在等待停止回执'):current&&div('actions',...r.actions.map(a=>button(recoveryActions[a],()=>review(r,a),'secondary')))))),
+    ...data.operations.map(o=>p('工作副本 '+o.kind+' · '+o.id+' · 请在本机核对 Git 现场','warn')),
+    data.merge&&p('合并版本待复验 · '+data.merge.slice(0,12),'warn'),
+    div('sectionLabel','执行时间线',gap(),button('刷新',()=>loadPanel(id),'link')),
+    ...data.timeline.map((e,i)=>keyed(e.seq?'seq:'+e.seq:'t:'+i,div('execEvent',
+      el('time','',new Date(e.at).toLocaleTimeString('zh-CN',{hour12:false})),
+      stack(e.label,e.attemptId||'任务')))),
+    !data.timeline.length&&p('暂无可查记录','muted'),
+    data.before&&button('更早的记录',()=>loadPanel(id,data.before),'link')));
+}
+let editingPreferences;
+function preferencesPage(projectId,back=settingsPage) {
+  const projects=state.projectIds??[];
+  const selected=projects.includes(projectId)?projectId:projects[0];
+  if (!state.canManagePrefs || !selected) return notify('请先在本机配对并选定项目',true);
+  openPage({title:'我的开发偏好',back,body:[p('正在读取…')]});
+  const stamp=editingPreferences=openedPages;
+  function save(req) {
+    panelRequest('action',{prefs:req},b=>{
+      if (!b.ok) return notify(b.message||'偏好未更新',true);
+      if (stamp===openedPages&&$('modal').open) display(b.prefs);
+    });
+  }
+  function display(list) {
+    if (!list || list.projectId!==selected) return;
+    const choose=select(projects.map(id=>[id,id]),selected);
+    choose.onchange=()=>preferencesPage(choose.value,back);
+    function editor(item) {
+      const text=Object.assign(el('input'),{value:item?.body||'',maxLength:600,placeholder:'例如，优先复用现有模块'});
+      return div('prefEditor',text,button('保存',()=>{
+        if(text.value.trim())save({projectId:selected,scope:list.scope,id:item?.id,expected:item?.revision,
+          action:item?'edit':'add',text:text.value.trim()});
+      },'secondary'));
+    }
+    const rows=list.rows.map(item=>{
+      const candidate=item.status==='candidate',enabled=item.status==='active';
+      const change=action=>save({scope:list.scope,projectId:selected,id:item.id,expected:item.revision,action});
+      return div('prefRow',div('row',tag(candidate?'待确认':enabled?'已启用':'已禁用',enabled?'good':''),
+        gap(),el('small','muted',item.source+' · r'+item.revision)),editor(item),
+        div('actions',button(candidate?'确认启用':enabled?'禁用':'启用',
+          ()=>change(candidate?'confirm':enabled?'disable':'enable'),'secondary'),
+          button('删除',()=>confirmAction('删除偏好',item.body,()=>change('delete'),'确认删除',true),'secondary danger')));
+    });
+    $('modalBody').replaceChildren(field('项目',choose),p('仅保存到配对电脑。从下一轮起生效。','muted'),
+      editor(),...rows);
+  }
+  panelRequest('history',{prefs:{projectId:selected,action:'list'}},b=>{
+    if (openedPages!==stamp||!$('modal').open) return;
+    if (b.ok) display(b.prefs); else $('modalBody').replaceChildren(p(b.message||'无法读取偏好','warn'));
+  });
+}
+
+let taskScope, taskFilter = 'all';
 // Goals that the user folded or unfolded against the rule, by goal and filter.
 const folds = new Map();
 let requestedReport;
@@ -1178,6 +1332,7 @@ function reportPage(r, back) {
 
 /** An open task follows the state. `back` leads to the page that it was opened from. */
 function openTask(task, back) {
+  selectedTask=task.taskId;
   const page = () => taskPage(taskById(task.taskId) ?? task, back);
   openPage({ title: briefTitle(task.title), cls: 'sheet', back, body: page(), live: page });
 }
@@ -1195,6 +1350,7 @@ function taskPage(task, back) {
     ...(state.tasks ?? []).filter((t) => t.parentTaskId === task.taskId).map((t) => ['子任务', t.taskId])]
     .map(([label, id]) => [label, taskById(id)]).filter(([, t]) => t);
   return present([
+    riskLabel(task)&&keyed('risk',div('alert warn',riskLabel(task))),
     keyed('state', div('taskState', stateIcon(task), tag(taskLabel(task), taskTone(task) || sectionOf(task)),
       live ? el('span', isQuiet(live) ? 'warn' : '', live.phase) : false, gap(), el('small', '', ago(live?.at ?? task.updatedAt) + '更新'))),
     tools && keyed('tool-activity', div('activityBody',
@@ -1226,13 +1382,14 @@ function taskPage(task, back) {
       question && keyed('answer', button('回答问题', () => openReply(question, here), 'primary')),
       task.deliveryState && keyed('report', button('查看交付', () => showReport(task, here), question ? 'secondary' : 'primary')),
       task.resumeOwner && keyed('continue', confirmBtn('接续原目标', '接续原目标', task.title, () => action(['task', 'resume', task.taskId, '--run'], task.assignee), 'primary', undefined, '接续')),
-      task.status === 'paused' && keyed('resume', command('恢复', 'resume', 'primary')),
+      (task.status === 'paused'||(executionPage?.taskId===task.taskId && executionPage.recovery?.some(i=>i.paused))) && keyed('resume', command('恢复', 'resume', 'primary')),
       member && keyed('add', button('补充要求', () => { if (selectAgent(task.assignee)) compose('message'); }, 'secondary')),
-      keyed('changes', button('查看改动', () => showChanges(task.projectId, task.assignee, here), 'secondary')),
-      !task.resumeOwner && !task.startupError && !task.turnError && keyed('goal',
+      keyed('changes', button('项目差异', () => showChanges(task.projectId, task.assignee, here), 'secondary')),
+      !task.attention && !task.resumeOwner && !task.startupError && !task.turnError && keyed('goal',
         confirmBtn('继续目标', '继续执行', task.waveId, () => action(['auto', '--wave', task.waveId], 'chief'), 'secondary', undefined, '继续')),
       ...(ACTIVE_STATUSES.has(task.status) ? [keyed('pause', command('暂停', 'pause', 'secondary')), keyed('cancel', command('取消任务', 'cancel', 'secondary danger'))] : []),
     ]))),
+    executionHistory(task),
   ]);
 }
 
@@ -1247,7 +1404,7 @@ function taskRow(t) {
   const info = live ? live.phase + (quiet ? ' · 暂无新事件' : '') : reason || (t.resource?.held && t.resource.name) || delivery ||
     (!summary && t.parentTaskId && t.requestedBy && '来自 ' + name(t.requestedBy));
   const row = pressable('taskRow ' + (failed ? 'failed' : section) + (quiet ? ' quiet' : ''), () => openTask(t),
-    stateIcon(t), el('b', 'taskTitle', briefTitle(t.title)),
+    stateIcon(t), el('b', 'taskTitle', (riskLabel(t)?riskLabel(t)+' · ':'') + briefTitle(t.title)),
     el('span', 'taskNote', info && el('span', 'taskInfo', info), info && summary ? ' · ' : false, summary && summary !== t.title && summary),
     el('span', 'taskWho', name(t.assignee)), tag(label, failed ? 'danger' : section),
     Object.assign(el('time', '', ago(since)), { dateTime: new Date(since).toISOString(), title: new Date(since).toLocaleString('zh-CN', { hour12: false }) }));
@@ -1266,22 +1423,76 @@ function taskGroup(g) {
   node.ontoggle = ({ currentTarget: { open } }) => { if (open === standing) folds.delete(id); else folds.set(id, open); };
   return keyed(id, node);
 }
+function executionBoard(goal,rows) {
+  const items=executionTree(rows);
+  const target=rows.find(t=>t.taskId===selectedTask) || rows.find(t=>t.attention) ||
+    rows.find(t=>t.status==='running') || rows[0];
+  if (target && (!selectedTask||taskById(selectedTask))) selectedTask=target.taskId;
+  const metric=(count,label)=>div('execMetric',el('strong','',count),el('small','',label));
+  const overview=div('execOverview',
+    div('goalHead',tag(goal.label,goal.exceptions||goal.attention.length||goal.label==='失败'?'warn':'good'),gap(),el('small','',ago(goal.updated)+'更新')),
+    el('h3','',goal.title),
+    goal.criteria&&p('验收 · '+goal.criteria,'muted'),
+    div('execMetrics',metric(goal.delivered+' / '+goal.total,'已交付'),metric(goal.active,'活跃成员'),
+      metric(goal.waiting,'等待任务'),metric(span((goal.open?Date.now():goal.updated)-goal.started),'用时')),
+    goal.exceptions>0&&p('验收仍有 '+goal.exceptions+' 项例外','warn'),
+    goal.attention.length>0&&div('execAttention',el('b','','待处理'),
+      ...goal.attention.map(id=>button(briefTitle(taskById(id)?.title||id),()=>focusExecution(id),'link'))));
+  const nodes=items.map(({task:t,depth,waits})=>{
+    const live=liveOf(t);
+    const info=riskLabel(t)||t.queueReason||live?.phase||t.deliveryLabel;
+    const b=pressable('execNode'+(t.taskId===target?.taskId?' chosen':''),()=>focusExecution(t.taskId),
+      div('row',stateIcon(t),el('b','',briefTitle(t.title))),
+      div('row',el('span','',name(t.assignee)),gap(),tag(taskLabel(t),taskTone(t)||sectionOf(t))),
+      info&&el('small',t.attention?'warn':'muted',info),
+      el('small','muted',ago(live?.at??t.updatedAt)+'更新'));
+    b.setAttribute('aria-pressed',String(t.taskId===target?.taskId));
+    const branch=div('execBranch'+(depth?' child':''),b,waits.length>0&&div('execWait','等待',
+      ...waits.map(id=>button(briefTitle(taskById(id)?.title||id),()=>focusExecution(id),'link'))));
+    branch.style.marginInlineStart=Math.min(depth,4)*14+'px';
+    return keyed(t.taskId,branch);
+  });
+  const tree=div('execTree',div('sectionLabel','委派与依赖',gap(),el('small','','缩进表示委派')),
+    ...(nodes.length?nodes:[p('当前范围内没有匹配的任务。','muted')]));
+  let details;
+  if (!mobile.matches&&target) {
+    const live=liveOf(target);
+    details=keyed('task:'+target.taskId,div('execDetail',
+      div('row',tag(taskLabel(target),taskTone(target)),gap(),el('small','muted','修订 '+target.revision)),
+      el('h3','',briefTitle(target.title)),
+      p('验收 · '+(target.acceptanceCriteria||'未指定'),'muted'),
+      live&&p(live.phase+' · '+ago(live.at)+'更新'),
+      target.lastCheck&&p('最近检查 · '+target.lastCheck.name+(target.lastCheck.ok?' 通过':' 未通过')),
+      target.summary&&p(target.summary.slice(0,320),'execSummary'),
+      div('actions',button('任务详情',()=>openTask(target),'primary'),button('与 '+name(target.assignee)+' 对话',()=>selectAgent(target.assignee),'secondary'),
+        target.deliveryState&&button('查看交付',()=>showReport(target),'secondary'),
+        button('项目差异',()=>showChanges(target.projectId,target.assignee),'secondary')),
+      executionHistory(target)));
+  }
+  return keyed('execution:'+goal.waveId,div('execBoard',overview,div('execColumns',tree,details)));
+}
+
 function taskList() {
   const tasks = state.tasks ?? [];
   if (!tasks.length) return [keyed('empty', empty('tasks', '还没有任务', '在对话里描述目标，Chief 会拆成任务分给团队，进度会出现在这里。', button('描述第一个目标', () => compose('auto'), 'primary')))];
-  if (taskScope && !tasks.some((t) => t.waveId === taskScope)) taskScope = '';
+  if (taskScope===undefined) taskScope=state.goal?.waveId||'';
+  if (taskScope && !(state.goals?.some(g=>g.waveId===taskScope)||tasks.some(t=>t.waveId===taskScope))) taskScope='';
   const { list, counts } = taskGroups(tasks, state.goal, taskFilter, taskScope);
-  const goals = select([['全部目标', ''], ...list.map((g) => [briefTitle(g.title || g.id), g.id])], taskScope);
+  const options=state.goals?.map(g=>[briefTitle(g.title),g.waveId])??list.map(g=>[briefTitle(g.title||g.id),g.id]);
+  const goals=select([['全部目标',''],...options],taskScope);
   goals.setAttribute('aria-label', '筛选目标');
-  goals.onchange = ({ currentTarget }) => { taskScope = currentTarget.value; taskFilter = 'all'; render(); };
+  goals.onchange=({currentTarget})=>selectGoal(currentTarget.value);
   const filters = div('segmented', ...Object.entries({ all: '全部', ...sections }).map(([key, label]) =>
     keyed(key, attrs(pressable('', () => { taskFilter = key; render(); }, label, el('b', '', counts[key])), { 'aria-pressed': String(taskFilter === key) }))));
-  const groups = list.filter((g) => g.rows.length).map(taskGroup);
+  const goal=state.goals?.find(g=>g.waveId===taskScope);
+  const filtered=list.filter(g=>g.rows.length);
+  const board=goal?executionBoard(goal,filtered.flatMap(g=>g.rows)):undefined;
+  const groups=board?[board]:filtered.map(taskGroup);
   return present([
-    keyed('filters', div('workTools', filters, list.length > 1 && div('pick', goals, icon('updown')))),
+    keyed('filters', div('workTools', filters, div('pick', goals, icon('updown')))),
     ...(groups.length ? groups : [keyed('none', p('当前范围内没有匹配的任务。', 'emptyWork'))]),
     state.taskCount > tasks.length && keyed('more', button('加载更多任务（已显示 ' + tasks.length + ' / ' + state.taskCount + '）', () => send('history', {
-      id: crypto.randomUUID(), taskPage: true, snapshotSeq: state.taskSnapshotSeq, before: state.tasks.length,
+      id: crypto.randomUUID(), taskPage: true, snapshotSeq: state.taskSnapshotSeq, before: state.taskPageSize??state.tasks.length,
     }), 'secondary wide')),
   ]);
 }
@@ -1763,8 +1974,9 @@ function renderUpgrade() {
 const newTask = () => button('新建任务', () => compose('auto'), 'secondary', 'plus');
 const TAB_VIEWS = {
   chat: { rows: renderChat, data: (n) => [n, state.agent, state.lines, state.dividers, state.activity?.[agent], state.chatProgress, state.goal, modelFor(agent)] },
-  tasks: { title: '任务', count: () => state.taskCount ?? state.tasks?.length ?? 0, actions: () => [newTask()], rows: taskList,
-    data: () => [state.tasks, state.taskCount, state.taskSnapshotSeq, state.goal, state.models, state.activity, taskScope, taskFilter] },
+  tasks: { title: '执行面板', count: () => state.taskCount ?? state.tasks?.length ?? 0,
+    actions: () => [state.canManagePrefs&&button('项目偏好',()=>preferencesPage(taskById(selectedTask)?.projectId),'secondary'),newTask()].filter(Boolean), rows: taskList,
+    data: () => [state.tasks,state.goals,state.taskCount,state.taskSnapshotSeq,state.goal,state.models,state.activity,taskScope,taskFilter,selectedTask,executionPage] },
   models: { title: '团队', count: () => (state.models?.length ?? 0) + ' 位成员', rows: teamView,
     actions: () => [button('引擎与角色预设', profiles, 'secondary', 'sliders')], data: () => [state.models, state.orgNodes] },
   resources: { title: '资源', rows: resourceList, data: () => [state.scheduler, state.tasks, state.models, state.orgNodes, state.usage] },
@@ -1845,6 +2057,7 @@ function render() {
   renderRoster();
   renderSummary();
   $('workspace').classList.toggle('globalView', tab !== 'chat');
+  $('workspace').classList.toggle('execution',tab==='tasks');
   renderRequests();
   renderIdentity(n);
   for (const t of document.querySelectorAll('[data-tab]')) {
@@ -1859,6 +2072,7 @@ function renderContent(n) {
   const area = $('content'), chat = tab === 'chat', view = tab + ' ' + agent + (chat && loading() ? ' loading' : ''), changed = area.dataset.view !== view;
   const { rows: build, data } = TAB_VIEWS[tab];
   if (!dirty('content', [view, mobile.matches, detached, data(n), chat && mine().map((entry) => [entry.id, !!entry.echo, outbox.has(entry.id)])])) return;
+  if (changed && area.dataset.view?.startsWith('tasks ')) taskScroll=area.scrollTop;
   if (changed) chatRows = [];
   const rows = build(n);
   // A row that is built anew takes away the text being selected in it. It waits until the selection ends, or half a minute.
@@ -1902,7 +2116,7 @@ function renderContent(n) {
     follow = false;
     pinned = nearBottom(area);
   } else {
-    area.scrollTop = changed ? 0 : y;
+    area.scrollTop = changed ? (tab==='tasks'?taskScroll:0) : y;
     for (const [row, words, top] of marks) {
       const same = row.parentNode === area && said(row) === words ? row : words && [...area.children].find((other) => said(other) === words);
       if (!same) continue;
@@ -2745,6 +2959,7 @@ function settingsPage() {
     div('setting tall', stack('外观', '只保存在当前浏览器'), theme),
     div('setting', stack('审批提醒', '页面在后台时，新的审批和问题会弹出系统提醒，不显示命令内容。关闭页面后不再提醒。'), alerts),
     pressable('setting', () => showLogins(settingsPage), stack('登录记录', '谁在什么时候、从哪里登录过'), icon('next')),
+    state?.canManagePrefs && pressable('setting',()=>preferencesPage(currentProject()),stack('我的开发偏好','按项目管理 · 保存在配对电脑'),icon('next')),
     state?.canReset && pressable('setting resetEntry', resetWorkspacePage,
       stack('重置工作区', '预览并备份当前会话的工作区，可保留团队设置'), icon('next')),
     pressable('setting', () => guide(settingsPage), stack('使用帮助', '切换会话、下达任务和键盘操作'), icon('next')),

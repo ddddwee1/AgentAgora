@@ -1,3 +1,4 @@
+import { deliveryOutcome } from '@agora/core';
 import { kbReceipt } from './kb-results.js';
 import type { MemberModel, Task, TaskStatus, WaveRunSummary } from '@agora/protocol';
 
@@ -236,6 +237,7 @@ export function commandReceipt(args: string[], output: string, focused?: string)
     if (result.exitCode === 2) lines.push('处理后继续  /auto --wave ' + result.waveId);
     return lines.join('\n');
   }
+  if (result.status==='remembered' && typeof result.answer==='string') return result.answer;
   // The persistent stream already displays Chief's answer and the model change event.
   if (typeof result.answer === 'string' && result.answer) return '';
   if (result.agentId && result.from && result.to) return result.pending ? '当前轮次结束后切换型号' : '';
@@ -293,23 +295,22 @@ export function goalOverview(tasks:readonly Task[] = []) {
   const waveId=latest.waveId;
   const group=tasks.filter(t=>t.waveId===waveId);
   const root=group.find(t=>!t.requestedBy) ?? group[0]!;
+  const outcome=deliveryOutcome(group);
   const current=group.filter(t=>!t.replacedBy);
   const pending=current.filter(t=>!finished(t));
   const active=pending.filter(t=>t.status==='running');
-  const waiting=pending.filter(t=>t.status!=='running');
-  const attention=pending.some(t=>['awaiting_review','awaiting_human','needs_reconciliation'].includes(t.status));
-  const exceptions=current.filter(t=>t.checksPassed===false || t.assessment?.some(v=>v!=='passed'));
-  const stopped=group.filter(t=>t.interrupted);
-  const unresolved=stopped.filter(t=>!t.replacedBy).map(t=>t.taskId);
-  const history=interruptionLabel({total:stopped.length,covered:stopped.length-unresolved.length,unresolved});
-  const label=attention ? '待处理' : active.length ? '进行中' : pending.length ?
+  const waiting=pending.filter(t=>t.status!=='running'&&!t.attention&&!['awaiting_review','awaiting_human','needs_reconciliation'].includes(t.status));
+  const attention=group.some(t=>t.attention)||pending.some(t=>['awaiting_review','awaiting_human','needs_reconciliation'].includes(t.status));
+  const {exceptions}=outcome;
+  const history=interruptionLabel(outcome.interruptions);
+  const label=attention && pending.length ? '待处理' : active.length ? '进行中' : pending.length ?
     (pending.every(t=>t.status==='paused')?'已暂停':'等待中') :
-    current.some(t=>t.required && t.status==='failed') ? '失败' :
-    current.every(t=>t.status==='cancelled') ? '已取消' :
-    current.some(t=>t.status!=='succeeded' && t.required) ? '有例外' :
+    root.goalIssue==='cancelled'||current.every(t=>t.status==='cancelled') ? '已取消' :
+    outcome.failed ? '失败' : root.goalIssue==='planning_interrupted' ? '派单中断' :
+    outcome.partial ? '部分交付' : group.some(t=>t.attention?.verify) ? '合并待复验' :
     exceptions.length ? '已交付 · 验收有例外' : '已交付';
   const recent=current.filter(t=>finished(t)).sort((a,b)=>b.updatedAt-a.updatedAt);
-  const highlights=[...new Set([...active,...waiting,...recent.filter(t=>t.required && t.status==='failed'),...exceptions,...recent])]
+  const highlights=[...new Set([...group.filter(t=>t.attention),...active,...pending,...recent.filter(t=>t.required && t.status==='failed'),...recent.filter(t=>exceptions.includes(t.taskId)),...recent])]
     .slice(0,5).map(t=>t.taskId);
   return {waveId,rootId:root.taskId,label,history,exceptions:exceptions.length,open:!!pending.length,title:(root.goalTitle || root.title).replace(/\s+/g,' ').slice(0,120),
     started:group.reduce((v,t)=>Math.min(v,t.createdAt),root.createdAt),

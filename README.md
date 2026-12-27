@@ -8,14 +8,9 @@ AgentAgora 是运行在 Mac 上的多智能体开发工具。它把 **Codex、Ge
 
 ## 当前状态
 
-截至 **2026-12-28**，源码和最近部署的版本号都是 `0.32.1`。判断 Claude Code 的沙箱行为时，需要同时看提交号。
+**0.33.0** 将 TUI 和 Web 的任务页升级为[执行面板](docs/GUIDE.md#执行面板)。可以按目标查看委派、依赖和时间线，任务失败后也能找到仍需保护的写锁。核对时先查看证据，再决定如何处理旧尝试和用户补充。
 
-| 代码状态 | 已包含的变化 |
-| --- | --- |
-| 已部署到本机和 Remote · [`c6f37e4`](https://github.com/ddddwee1/AgentAgora/commit/c6f37e4382f35c9c05b6ba63a6deed898fc1a075) | 三种引擎使用各自的原生沙箱。任务页显示并行工具、耗时、上次输出时间和可用的退出码。只读评审有独立临时目录，复审可单独关闭本地缺陷，获授权的成员可按文件提交之前轮次的改动。 |
-| `main` 新增的 [`4686d88`](https://github.com/ddddwee1/AgentAgora/commit/4686d88af8ef17c49d7a3763500a2bbfcacfa23c) | Claude Code 可以逐次申请在沙箱外运行 SSH 等命令。即使管道末端的 `head` 返回成功，Agora 也能识别典型的 SSH 连接错误。**这项改动已推送，尚未部署到上述环境。** |
-
-**验证记录**　`4686d88` 在 macOS arm64、Node.js 22.22.2 上通过 `pnpm verify`。单元测试 978 项通过、5 项跳过，回归测试 179 项通过，Remote 联调 68 项通过。真实模型在线探测另行运行。
+[我的开发偏好](docs/GUIDE.md#我的开发偏好)按用户和项目保存在本机。明确说“记住”即可保存，重复纠正只进入候选。知识库仍按需查阅，任务引用可在本机核对原版。
 
 用 `agora --version` 查看安装包版本，`agora upgrade status` 查看本机升级进度，`git rev-parse --short HEAD` 查看源码提交。独立知识服务有自己的[部署流程](docs/KNOWLEDGE.md#服务部署)。
 

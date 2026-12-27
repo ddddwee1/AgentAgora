@@ -348,6 +348,8 @@ export class AgoraDaemonClient {
     intentId: string;
     action: ReconcileAction;
     expectedWriteGeneration?: number;
+    seen?: string;
+    decisions?: {id:string;limit:string|null}[];
     confirmedStopEvidence?: Exclude<ExecutionStopEvidence, 'running' | 'unknown'>;
     operatorId?: string;
     note?: string;

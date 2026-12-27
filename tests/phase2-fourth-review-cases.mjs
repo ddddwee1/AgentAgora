@@ -208,7 +208,9 @@ test('68 取消含待核对尝试的 Wave 后，核对操作不能产生永远�
   await rpc(socket, 'wave.cancel', { waveId: 'wave', commandId: 'user-cancel' });
   const reconcile = action => cli(socket, 'reconcile', intent.intentId, '--action', action);
   assert.equal((await reconcile('request-stop')).result.intent.stopEvidence, 'stopped_partial');
-  const retry = await reconcile('retry-clean');
+  const inspection = (await reconcile('inspect')).result;
+  const retry = await cli(socket, 'reconcile', intent.intentId, '--action', 'retry-clean', '--seen', inspection.seen,
+    ...(inspection.writeGeneration ? ['--write-gen', String(inspection.writeGeneration)] : []));
   if (retry.code !== 0) {
     assert.equal(a.store.getExecutionIntent(intent.intentId).status, 'needs_reconciliation');
     return;

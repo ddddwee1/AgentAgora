@@ -41,8 +41,10 @@ function fixture(t) {
         const tokens = {};
         const call = (id, name, args) => router.callTool(tokens[id], name, args);
         const run = () => client.runWave('wave', workspaceId);
-        const reconcile = (intentId, action, extra = {}) =>
-          client.request('reconcile.execute', { workspaceId, intentId, action, ...extra });
+        const reconcile = async (intentId, action, extra = {}) => {
+          const {seen,writeGeneration}=await client.request('reconcile.inspect',{workspaceId,intentId});
+          return client.request('reconcile.execute',{workspaceId,intentId,action,seen,expectedWriteGeneration:writeGeneration||undefined,...extra});
+        };
         const store = orch.store;
         apps[workspaceId]={orch,store,run,reconcile};
         for (const [agentId, role] of [['w', 'worker'], ['pm', 'pm']]) {

@@ -147,7 +147,7 @@ export abstract class InteractionsStore extends SqlStore {
       ...(filter.waveId && { waveId: filter.waveId }),
       ...(filter.hostSessionId && { hostSessionId: filter.hostSessionId }),
       status: 'answered', deliveredAttemptId: null,
-    }, 'created_at, rowid');
+    }, 'created_at, rowid').filter(u=>!this.getSetting('disposedInput:'+u.inputId));
   }
 
   markUserInputsDelivered(inputIds: readonly string[], attemptId: string): void {
@@ -157,8 +157,11 @@ export abstract class InteractionsStore extends SqlStore {
       `UPDATE user_inputs SET delivered_attempt_id = ?, updated_at = ?
        WHERE workspace_id = ? AND input_id = ? AND status = 'answered' AND delivered_attempt_id IS NULL`,
     );
+    const member=this.one('attempts',{attemptId})?.executorAgentId;
+    const generation=member && this.one('principals',{agentId:member})?.generation;
     for (const id of inputIds) {
-      stmt.run(attemptId, now, this.workspaceId, id);
+      const result=stmt.run(attemptId, now, this.workspaceId, id);
+      if (result.changes && generation) this.setSetting('answerRecipient:'+id,{recipient:member,generation});
     }
   }
 

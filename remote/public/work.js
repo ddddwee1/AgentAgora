@@ -1,6 +1,7 @@
 // These are display filters over existing tasks, not additional workflow states.
 export const sections = { attention: '待处理', running: '进行中', waiting: '等待中', closed: '已结束' };
 export function sectionOf(t) {
+  if (t.attention) return 'attention';
   if (t.replacedBy || t.status === 'cancelled') return 'closed';
   if (['failed','timed_out','awaiting_human','needs_reconciliation','awaiting_review'].includes(t.status) ||
       t.checksPassed === false || t.assessment?.some(v => v !== 'passed')) return 'attention';
@@ -36,7 +37,7 @@ export function goalWork(tasks, goal) {
     if (t.replacedBy || (goal && t.waveId !== goal.waveId)) continue;
     switch (sectionOf(t)) {
       case 'attention':
-        if (['awaiting_human','awaiting_review','needs_reconciliation'].includes(t.status)) requests.push(t);
+        if (t.attention || ['awaiting_human','awaiting_review','needs_reconciliation'].includes(t.status)) requests.push(t);
         else issues.push(t);
         break;
       case 'running': running.push(t); break;
@@ -162,4 +163,29 @@ export function approvalParts(summary = '', members = []) {
   if (outside) parts.shift();
   const member = parts.length > 1 && members.includes(parts[0]) ? parts.shift() : '';
   return { outside, member, text: [parts.join(' · '), ...rest].join('\n') };
+}
+
+// The indentation is delegation. Waits are separate links, including links to
+// tasks that are not on this page. A cycle in a stale snapshot must not hide it.
+export function executionTree(tasks) {
+  const children = new Map(), rows = [], seen = new Set();
+  for (const t of tasks) {
+    if (!children.has(t.parentTaskId)) children.set(t.parentTaskId, []);
+    children.get(t.parentTaskId).push(t);
+  }
+  function walk(t, depth) {
+    if (seen.has(t.taskId)) return;
+    seen.add(t.taskId);
+    rows.push({ task: t, depth, waits: t.waitsFor ?? [] });
+    for (const item of children.get(t.taskId) ?? []) walk(item, depth + 1);
+  }
+  for (const root of children.get(undefined) ?? []) walk(root, 0);
+  for (const t of tasks) walk(t, 0);
+  return rows;
+}
+
+export function riskLabel(t) {
+  const r = t.attention;
+  return r ? [r.execution && '旧执行待核对 ×' + r.execution, r.worktree && '工作副本待核对 ×' + r.worktree,
+    r.verify && '合并版本待复验', r.inputs && '需在本机核对用户补充', r.other && '待核对'].filter(Boolean).join(' · ') : '';
 }

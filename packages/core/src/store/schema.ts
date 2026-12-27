@@ -165,6 +165,7 @@ export const ddl = Object.entries(schema).map(([name, { ddl }]) =>
   `CREATE TABLE IF NOT EXISTS ${name} (${ddl});`).join('\n');
 
 export const indexes = `
+  CREATE INDEX IF NOT EXISTS idx_events_task_page ON events(workspace_id,json_extract(payload_json,'$.taskId'),workspace_seq);
   CREATE INDEX IF NOT EXISTS idx_events_ws_seq ON events(workspace_id, workspace_seq);
   CREATE INDEX IF NOT EXISTS idx_tasks_wave ON tasks(workspace_id, wave_id);
   CREATE INDEX IF NOT EXISTS idx_artifacts_review ON artifacts(workspace_id, task_id, verdict, created_at);
@@ -181,5 +182,6 @@ export const indexes = `
   CREATE INDEX IF NOT EXISTS idx_wt_op_intents_wt ON worktree_operation_intents(workspace_id, worktree_id, phase);
   CREATE INDEX IF NOT EXISTS idx_wt_op_intents_idem ON worktree_operation_intents(workspace_id, actor_key, command_id, phase);
   CREATE INDEX IF NOT EXISTS idx_inbox_recipient_status ON inbox_deliveries(workspace_id, recipient_agent_id, status);
+  CREATE INDEX IF NOT EXISTS idx_inbox_attempt ON inbox_deliveries(workspace_id, lease_attempt_id);
   CREATE INDEX IF NOT EXISTS idx_inbox_turn_lease ON inbox_deliveries(workspace_id, turn_lease);
 `;

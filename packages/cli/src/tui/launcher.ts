@@ -1,6 +1,6 @@
 import React from 'react';
 import { render, type Instance } from 'ink';
-import { trimMessage } from '@agora/core';
+import { preferenceText, trimMessage } from '@agora/core';
 import { AgoraDaemonClient } from '@agora/daemon';
 import type { CliIo } from '../user-commands.js';
 import { inProgress, readProgress, type TerminalControl, type Handoff } from '../upgrade/state.js';
@@ -40,10 +40,14 @@ export interface RunningOrgTreeTui {
   readonly close: () => void;
 }
 
-/** Classifies whether a persistent event requires a full snapshot refresh, a scheduler status refresh, or neither. */
-export function classifyTuiEventRefresh(eventType: string): 'snapshot' | 'status' | 'none' {
+/** Rebuild the light projection only when the corresponding facts can change. */
+export function classifyTuiEventRefresh(eventType: string): 'snapshot' | 'none' {
   if (
     eventType.startsWith('worktree.') ||
+    eventType.startsWith('approval.') ||
+    eventType.startsWith('reconciliation.') ||
+    eventType === 'task.constraints_reviewed' ||
+    eventType === 'task.source_read' ||
     eventType.startsWith('upgrade.') ||
     eventType.startsWith('org.') ||
     eventType.startsWith('model.') ||
@@ -58,13 +62,6 @@ export function classifyTuiEventRefresh(eventType: string): 'snapshot' | 'status
     eventType === 'turn.terminal'
   ) {
     return 'snapshot';
-  }
-  if (
-    eventType === 'reconciliation.required' ||
-    eventType === 'reconciliation.completed' ||
-    eventType === 'reconciliation.evidence_updated'
-  ) {
-    return 'status';
   }
   return 'none';
 }
@@ -121,8 +118,6 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
       const refresh = classifyTuiEventRefresh(ev.eventType);
       if (refresh === 'snapshot') {
         scheduleSnapshotRefresh();
-      } else if (refresh === 'status') {
-        scheduleStatusRefresh();
       }
     },
     onCatchupSettled: () => scheduleStatusRefresh(),
@@ -300,9 +295,13 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     let waveReceipt = false;
     let feedback: string | undefined;
     // Keep local drafts, confirmations and file errors out of the Remote transcript.
-    const verb = parseFlags(splitText(args).head).positionals[0];
-    const local = !operator && (verb === 'kb' || verb === 'library');
-    const output = (value: string) => { if (!closed) store?.note(target, value.trimEnd(),false,local); };
+    const {head,text}=splitText(args);
+    const [verb,subcommand] = parseFlags(head).positionals;
+    const remembering=verb==='auto' && !!preferenceText(text.join(' ').trim().replace(/^@\S+\s+/u,''));
+    const local = !operator && (['kb','library','prefs','reconcile'].includes(verb??'') ||
+      (verb==='task'&&['inspect','constraints','reference'].includes(subcommand??'')) || remembering);
+    const output = (value: string) => { if (remembering && operator) failure='请在项目偏好中确认项目和内容';
+      else if (!closed) store?.note(target, value.trimEnd(),false,local); };
     const auto = args[0] === 'auto';
     const code = await runCli(toArgv(args, [...(auto ? ['--json'] : []), '--socket', options.socketPath,
       '--workspace', store.getViewState().workspaceId]), {
@@ -332,7 +331,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
               store.assessProposal={agent:target,command:'/library assess '+p.id+' --source '+sourceId+' --project '+projectId};
           }
         }
-        if (intervention) feedback = receipt;
+        if (intervention || (remembering && operator)) feedback = receipt;
         else if (receipt && !closed) store?.note(target, receipt, waveReceipt,local);
       },
       stderr: value => { if (!unsent) output(value); },
@@ -361,6 +360,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
       store,
       remote,
       ui,
+      panelRequest: (method,params)=>client.request(method,{workspaceId:store?.getViewState().workspaceId,...params}),
       refreshModels: () => {
         void client.request('model.list', { workspaceId: store?.getViewState().workspaceId })
           .then(scheduleSnapshotRefresh)

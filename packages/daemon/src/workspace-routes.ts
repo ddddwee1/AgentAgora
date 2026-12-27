@@ -2,13 +2,13 @@ import type {
   ActorKey, DaemonRpcRequest, ApprovalDecision, PersistentWorkspaceEvent, TransientStreamDelta,
 } from '@agora/protocol';
 import {
-  InboxReconcileParamsSchema, ModelChoiceSchema, ProductionEngineKindSchema, ReconcileExecuteParamsSchema,
+  PreferenceRequestSchema, ReviewChoicesSchema, InboxReconcileParamsSchema, ModelChoiceSchema, ProductionEngineKindSchema, ReconcileExecuteParamsSchema,
   WorktreeReconcileParamsSchema,
 } from '@agora/protocol';
 import { randomUUID } from 'node:crypto';
 import {
   allowedChecks, catalogChoice, consult, type AgoraOrchestrator, type InboxDeliveryStatus, type WorktreeOperationPhase, UserWorkspace, validName,
-  readLibrary, EntityNotFoundError, refuseDiscardedCopy,
+  confirmLimits, inspectTask, preferences, preferenceOwner, reread, readLibrary, EntityNotFoundError, refuseDiscardedCopy,
 } from '@agora/core';
 import { RoleScopedMcpRouter } from '@agora/mcp-server';
 
@@ -19,6 +19,8 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
   sendFrame: (frame: Params) => void, setAttachCleanup: (unsubscribe: () => void) => void, signal?: AbortSignal): unknown {
   const { params: p, method } = req;
   const { workspaceId, store } = ws;
+  const local=actorKey==='user:cli' && p.actorKey===undefined && (p.operatorId===undefined||p.operatorId==='cli') && !p.remoteRead;
+  const localOnly=()=>{if (!local) throw new Error('此操作仅供本机用户使用');};
   if (method === 'workspace.library') {
     // This RPC is only admitted after local proof. Explicit Remote/actor routing
     // must not acquire operator powers from a caller-supplied actorKey.
@@ -53,6 +55,32 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       return { workspaceId, checks: Object.keys(store.getSetting('local.checks') ?? {}),
         ...(Object.keys(projectChecks).length ? { projectChecks } : {}) };
     }
+    case 'workspace.preferences': {
+      const req=PreferenceRequestSchema.parse(p.request);
+      if (!local && (p.actorKey!==undefined || !/^user:remote:[a-f0-9]{32}$/.test(actorKey) ||
+          !preferenceOwner(actorKey,p.pairingOrigin) || req.global || !req.projectId || req.action==='suggest')) throw new Error('仅本人配对的设备可管理当前项目偏好');
+      return preferences(store,req,commandId);
+    }
+    case 'task.inspect':
+    case 'task.panel': {
+      if (method==='task.inspect') localOnly();
+      const before=typeof p.before==='number' && Number.isSafeInteger(p.before) ? p.before:undefined;
+      return inspectTask(ws,String(p.taskId),method==='task.inspect',before);
+    }
+    case 'task.reference':
+      localOnly();
+      return reread(ws,String(p.taskId),String(p.key),signal);
+    case 'task.constraints':
+      localOnly();
+      return store.executeIdempotentCommand({actorKey,commandId,commandType:method,payload:p,
+        handler:()=>{
+          const confirmed=confirmLimits(store,String(p.taskId),String(p.seen),ReviewChoicesSchema.parse(p.decisions));
+          store.onAfterCommit(()=>ws.notifyWaveWakeups());
+          return confirmed;
+        }}).result;
+    case 'reconcile.inspect':
+      localOnly();
+      return ws.reconciliationManager.inspect(String(p.intentId));
     case 'remote.receipt': return store.remoteReceipt(actorKey, p);
     case 'workspace.consult': return (async () => {
       ws.models.refresh();
@@ -90,10 +118,12 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         setup: true, text: String(p.text ?? ''), dryRun: p.dryRun === true, applyPreview: p.applyPreview === true,
       });
     case 'workspace.submit': {
+      if (!local && actorKey==='user:cli') throw new Error('提交用户与来源不符');
       if (p.mode !== undefined || p.review !== undefined) throw new Error('消息自动处理，无需指定模式或验收策略');
       ws.models.refresh();
       return userWorkspace.submit(actorKey, commandId, {
         text: String(p.text ?? ''),
+        ...(!local && !p.actorKey && typeof p.pairingOrigin==='string' && {pairingOrigin:p.pairingOrigin}),
         worktree: p.worktree === true, readOnly: p.readOnly === true, ...(p.repoWrite === false && {repoWrite:false}),
         projectId: typeof p.projectId === 'string' ? p.projectId : undefined,
         requestedWorkerIds: p.requestedWorkerIds as string[] | undefined,
@@ -314,7 +344,13 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
 
     case 'reconcile.execute': {
       const parsed = ReconcileExecuteParamsSchema.parse(p);
-      return ws.reconciliationManager.reconcileAsync(actorKey, commandId, parsed);
+      if (parsed.confirmedStopEvidence!==undefined || parsed.decisions!==undefined) localOnly();
+      if (!actorKey.startsWith('user:')) throw new Error('核对操作需要用户身份');
+      if (!parsed.seen && (!local || parsed.confirmedStopEvidence || !['observe','request-stop'].includes(parsed.action)))
+        throw new Error('缺少核对版本，请先查看当前执行状态和写代次（unknown 时禁止裁决）');
+      const result=ws.reconciliationManager.reconcileAsync(actorKey,commandId,parsed);
+      return local?result:result.then(({action,lockReleased,resultingTaskStatus,replayed})=>
+        ({action,lockReleased,resultingTaskStatus,replayed}));
     }
 
     case 'inbox.list': {

@@ -789,6 +789,26 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
       ).toThrow();
     }
 
+    const actor=formatUserActorKey('remote:'+'a'.repeat(32));
+    const intentId=ei.intentId;
+    const taskId=parent.taskId;
+    const previousSeq=ws.store.getLatestWorkspaceSeq();
+    const web=(method:string,params:Record<string,unknown>)=>routeWorkspace({id:298,method,params} as never,
+      ws,user,actor,'web-'+method,router,()=>{},()=>{});
+    expect(()=>web('task.inspect',{taskId})).toThrow();
+    expect(()=>web('task.reference',{taskId,key:'other'})).toThrow();
+    expect(()=>web('task.constraints',{taskId,decisions:[]})).toThrow();
+    expect(()=>web('reconcile.inspect',{intentId})).toThrow();
+    expect(()=>web('workspace.preferences',{request:{action:'list',projectId:'p1'}})).toThrow();
+    expect(()=>web('reconcile.execute',{intentId,action:'observe',confirmedStopEvidence:'stopped_partial'})).toThrow();
+    expect(()=>web('reconcile.execute',{intentId,action:'retry-clean',decisions:[]})).toThrow();
+    expect(()=>web('reconcile.execute',{intentId,action:'retry-clean'})).toThrow();
+    const panel=web('task.panel',{taskId}) as {recovery:{actions:string[]}[]};
+    expect(panel).not.toHaveProperty('private');
+    expect(panel.recovery[0]!.actions).toContain('retry-clean');
+    expect(JSON.stringify(panel)).not.toContain(p1Dir);
+    expect(ws.store.getLatestWorkspaceSeq()).toBe(previousSeq);
+
     // Assert ZERO state mutation after all invalid routeWorkspace calls!
     expect(ws.store.getExecutionIntent(ei.intentId)?.status).toBe('needs_reconciliation');
     expect(ws.store.getTask(parent.taskId)?.status).toBe('needs_reconciliation');
@@ -797,7 +817,8 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     expect(ws.store.getInboxDelivery(msg.message.messageId, 'p1/w1')?.status).toBe('leased');
 
     // Now invoke routeWorkspace with valid action='retry-clean' -> succeeds & preserves revision=1!
-    const okParams = { intentId: ei.intentId, action: 'retry-clean', expectedWriteGeneration: ei.writeGeneration };
+    const okParams = { intentId: ei.intentId, action: 'retry-clean', expectedWriteGeneration: ei.writeGeneration,
+      seen:ws.reconciliationManager.inspect(ei.intentId).seen };
     expect(DaemonRpcRequestSchema.safeParse({ id: 300, method: 'reconcile.execute', params: okParams }).success).toBe(true);
     const res = await routeWorkspace(
       { id: 300, method: 'reconcile.execute', params: okParams },

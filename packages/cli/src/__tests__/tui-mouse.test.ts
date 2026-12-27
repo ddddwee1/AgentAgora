@@ -14,7 +14,7 @@ import { approvalParts, commandReceipt } from '../tui/results.js';
 const mouse = (x: number, y: number, button = 0, up = false) =>
   '\x1b[<' + button + ';' + x + ';' + y + (up ? 'm' : 'M');
 
-async function terminal(enabled = true, readCatalog?: import('../tui/ModelPicker.js').CatalogReader) {
+async function terminal(enabled = true, readCatalog?: import('../tui/ModelPicker.js').CatalogReader, panelRequest?: import('../tui/Execution.js').ReadPanel) {
   const org = new AgoraOrchestrator({ workspaceId: 'demo', dbPath: ':memory:', providers: {} });
   const binding = { engineKind: 'scripted-mock', model: 'demo-model' } as const;
   for (const id of ['chief', 'api/pm', 'api/tester', 'web/pm']) {
@@ -69,7 +69,7 @@ async function terminal(enabled = true, readCatalog?: import('../tui/ModelPicker
   const decide = vi.fn();
   const send = vi.fn(async (_line: string, _agent: string | null) => true);
   const history = vi.fn();
-  const app = render(React.createElement(OrgTreeApp, { store, readCatalog, mouse: enabled, onLine: send, onDecideApproval: decide, onLoadHistoryPage: history }), {
+  const app = render(React.createElement(OrgTreeApp, { store, readCatalog, panelRequest, mouse: enabled, onLine: send, onDecideApproval: decide, onLoadHistoryPage: history }), {
     stdin, stdout, stderr: stdout, exitOnCtrlC: false, alternateScreen: true, interactive: true, patchConsole: false, maxFps: 60,
   });
   onTestFinished(async () => {
@@ -294,6 +294,33 @@ describe('terminal pointer and keyboard', () => {
     await t.type('选一');
     await t.click('发送');
     expect(t.send).toHaveBeenCalledWith('/answer input-1 选一', 'chief');
+  });
+
+  it('uses keyboard goal selection, wide timeline, local preferences and task-specific recovery',async()=>{
+    const request=vi.fn(async (method:string,params:Record<string,unknown>)=>method==='workspace.preferences'
+      ? {projectId:'api',rows:[{body:'按项目验证',status:'active',revision:1}]} :
+      {taskId:params.taskId,private:{reviews:[],constraints:{},sources:[],locks:[],resources:[]},
+        recovery:[],operations:[],timeline:[{label:'检查已通过',at:1}]});
+    const t=await terminal(true,undefined,request as import('../tui/Execution.js').ReadPanel);
+    t.stdout.columns=130;
+    t.stdout.emit('resize');
+    t.store.mergeAuthoritativeSnapshot({...t.snapshot,tasks:['升级接口','交付文档'].map((title,i)=>({
+      taskId:'t'+i,waveId:'w'+i,projectId:'api',workspaceId:'demo',title,required:true,assignee:'api/tester',
+      status:i?'succeeded':'running',acceptanceCriteria:'用例通过',revision:1,createdAt:i,updatedAt:i+1,
+      ...(i?{attention:{execution:1,worktree:0,verify:false,inputs:false,other:false}}:{}),
+    }))});
+    await t.type('2');
+    await vi.waitFor(()=>expect(t.frame().join('')).toContain('检查已通过'));
+    expect(t.frame().join('')).toContain('升级接口');
+    await t.type(']');
+    await vi.waitFor(()=>expect(t.frame().join('')).toContain('旧执行待核对'));
+    await t.type('x');
+    expect(request).toHaveBeenLastCalledWith('task.inspect',{taskId:'t1'});
+    await t.type('\x1b');
+    await t.type('P');
+    await vi.waitFor(()=>expect(t.frame().join('')).toContain('按项目验证'));
+    expect(t.send).not.toHaveBeenCalled();
+    expect(t.store.getViewState().focusedLines).toHaveLength(0);
   });
 
   it('opens task details without adding chat noise and requires confirmation to pause', async () => {

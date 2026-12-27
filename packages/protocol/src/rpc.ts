@@ -99,6 +99,7 @@ export type TurnFinalOutputSummary = z.infer<typeof TurnFinalOutputSummarySchema
 
 import { ReorgSummarySchema } from './evolution.js';
 export const WorkspaceSnapshotSchema = z.object({
+  projectIds:z.array(z.string()).optional(),
   activeReorg: ReorgSummarySchema.optional(),
   workspaceId: z.string().min(1),
   daemonEpoch: z.number().int().positive(),
@@ -209,7 +210,22 @@ export type InboxReconcileParams = z.infer<typeof InboxReconcileParamsSchema>;
 export const ConfirmedStopEvidenceSchema = z.enum(['stopped_clean', 'stopped_partial', 'stopped_complete']);
 export type ConfirmedStopEvidence = z.infer<typeof ConfirmedStopEvidenceSchema>;
 
+export const PreferenceRequestSchema=z.object({
+  action:z.enum(['list','add','edit','disable','enable','confirm','delete','suggest']),
+  projectId:z.string().min(1).optional(), global:z.boolean().optional(),
+  id:z.string().min(1).max(80).optional(), expected:z.number().int().positive().optional(),
+  text:z.string().trim().min(1).max(600).optional(), scope:z.string().optional(),
+}).strict();
+export type PreferenceRequest=z.infer<typeof PreferenceRequestSchema>;
+export interface PreferenceList {
+  projectId:string; scope:string;
+  rows:{id:string;body:string;revision:number;source:string;status:'active'|'candidate'|'disabled'}[];
+}
+
+export const ReviewChoicesSchema=z.array(z.object({id:z.string().min(1),limit:z.string().trim().min(1).max(2048).nullable()}).strict()).max(256);
 export const ReconcileExecuteParamsSchema = z.object({
+  seen: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  decisions: ReviewChoicesSchema.optional(),
   intentId: z.string().min(1).refine((s) => s.trim().length > 0, 'intentId must be non-empty'),
   action: ReconcileActionSchema,
   expectedWriteGeneration: z
@@ -240,10 +256,10 @@ export const DaemonRpcRequestSchema = z
       ...methods('delivery', 'changes', 'commit'),
       ...methods('workspace', 'status', 'snapshot', 'events_page', 'attach'),
       ...methods('wave', 'run', 'summary', 'cancel'),
-      ...methods('task', 'link', 'report', 'retry', 'scratch', 'pause', 'unpause', 'cancel'),
+      ...methods('task', 'inspect', 'panel', 'constraints', 'reference', 'link', 'report', 'retry', 'scratch', 'pause', 'unpause', 'cancel'),
       'approval.decide',
       'user_input.answer',
-      'reconcile.execute',
+      'reconcile.execute', 'reconcile.inspect', 'workspace.preferences',
       ...methods('inbox', 'list', 'reconcile'),
       ...methods('org', 'reorg', 'create_project', 'update_project', 'create_worker', 'update_worker'),
       'runtime.hibernate_idle',

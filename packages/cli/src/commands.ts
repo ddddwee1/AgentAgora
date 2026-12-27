@@ -189,6 +189,26 @@ export async function runCli(
       await running.waitUntilExit();
       return 0;
     }
+    if (subcommand==='prefs') {
+      const [,action='list',arg,...rest]=positionals;
+      const global=flags.global===true,projectId=flag('project');
+      if (!global && !projectId) throw new Error('请指定 --project 项目，或 --global');
+      if (io.operator && io.operator!=='cli') throw new Error('请从项目设置管理偏好');
+      const create=action==='add'||action==='suggest';
+      const request={action,projectId,global,id:!create?arg:undefined,scope:flag('scope'),
+        expected:flag('expected')?Number(flag('expected')):undefined,
+        text:create?[arg,...rest].join(' '):action==='edit'?rest.join(' '):undefined};
+      if (action!=='list'&&!request.scope) throw new Error('先运行 prefs list 查看当前 scope，保存时传 --scope');
+      return print(await client.request('workspace.preferences',{workspaceId,request,commandId:flag('command-id')}));
+    }
+    if (subcommand==='task' && ['inspect','reference','constraints'].includes(positionals[1]??'')) {
+      if (io.operator && io.operator!=='cli') throw new Error('请在本机查看任务详情');
+      if (!positionals[2]) throw new Error('请指定任务编号');
+      return print(await client.request('task.'+positionals[1],{workspaceId,taskId:positionals[2],key:positionals[3],
+        before:flag('before')?Number(flag('before')):undefined, commandId:flag('command-id'),seen:flag('seen'),
+        decisions:flag('decisions')?JSON.parse(flag('decisions')!):undefined}));
+    }
+
     const handled = await userCommand(client, workspaceId, positionals, flags, io);
     if (handled !== undefined) return handled;
 
@@ -238,12 +258,14 @@ export async function runCli(
       const intentId = positionals[1] ?? (typeof flags.intent === 'string' ? flags.intent : '');
       const action = (typeof flags.action === 'string' ? flags.action : '') as ReconcileAction;
       if (!intentId || !action) {
-        io.stderr('Usage: agora reconcile <intentId> --action <observe|request-stop|accept|abort|retry-clean>\n');
+        io.stderr('Usage: agora reconcile <intentId> --action <inspect|observe|request-stop|accept|abort|retry-clean> [--seen <digest>] [--write-gen <n>]\n');
         return 1;
       }
+      if (flags.action==='inspect') return print(await client.request('reconcile.inspect',{workspaceId,intentId}));
       const evidence = flag('confirmed-stop');
       return print(await client.reconcile({
         workspaceId, intentId, action, commandId: flag('command-id') || undefined,
+        seen:flag('seen'),decisions:flag('decisions')?JSON.parse(flag('decisions')!):undefined,
         expectedWriteGeneration: flag('write-gen') === undefined ? undefined : Number(flags['write-gen']),
         confirmedStopEvidence: evidence === 'stopped_clean' || evidence === 'stopped_partial' || evidence === 'stopped_complete'
           ? evidence : undefined,

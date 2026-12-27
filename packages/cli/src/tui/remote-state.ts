@@ -2,6 +2,10 @@ import { deliveryLabel, taskLabel, type goalOverview } from './results.js';
 import type { Task } from '@agora/protocol';
 import { randomUUID } from 'node:crypto';
 
+function displayRow(t:Task) {
+  return t.interrupted || t.deliveryState || t.status==='running' || (t.status === 'ready' && t.progress?.turns)
+    ? {...t, statusLabel:taskLabel(t), deliveryLabel:deliveryLabel(t) || undefined} : t;
+}
 const finished = new Set(['succeeded', 'failed', 'cancelled', 'timed_out']);
 const size = 200;
 const chunk = 192 * 1024;
@@ -48,13 +52,11 @@ export class RemoteBatch {
     if (!pages) { pages = new Map(); this.pages.set(tasks, pages); }
     let result = pages.get(visible);
     if (!result) {
-      const done: Task[] = [], active: Task[] = [], pinned: Task[] = [];
+      const done: Task[] = [], active: Task[] = [], pinned: Task[] = [], urgent:Task[]=[];
       const keep=goal && tasks.length>size ? new Set([goal.rootId,...goal.highlights]) : undefined;
-      for (const t of tasks) (keep?.has(t.taskId) ? pinned : finished.has(t.status) ? done : active).push(t);
+      for (const t of tasks) (keep?.has(t.taskId) ? pinned : t.attention ? urgent : finished.has(t.status) ? done : active).push(t);
       // Always send the rows that the overview opens, including a long-running owner.
-      const rows = done.concat(active,pinned).slice(-visible).map(t =>
-        t.interrupted || t.deliveryState || t.status==='running' || (t.status === 'ready' && t.progress?.turns) ?
-          {...t, statusLabel:taskLabel(t), deliveryLabel:deliveryLabel(t) || undefined} : t);
+      const rows = done.concat(active,urgent,pinned).slice(-visible).map(displayRow);
       result = { json: '[' + rows.map(row => this.encode(row)).join(',') + ']', rows };
       pages.set(visible, result);
     }
@@ -71,6 +73,12 @@ export class RemoteView {
   private orderSent = '';
   private taskSeq = 0;
   private visible = size;
+  private pin?:string;
+  focusTask(taskId:string) {
+    this.pin=taskId;
+    this.page=undefined;
+    this.needsSync=true;
+  }
   private needsSync = true;
   get pending() { return this.needsSync || !!this.sending; }
   private previous = new Map<string, string>();
@@ -98,7 +106,19 @@ export class RemoteView {
       this.page = undefined;
       this.taskSeq = seq;
     }
-    this.page ??= batch.page(tasks, this.visible, current.goal as ReturnType<typeof goalOverview>);
+    if (!this.page) {
+      const goal=current.goal as ReturnType<typeof goalOverview>;
+      if (this.pin && tasks.length>this.visible) {
+        // A viewer can follow a dependency beyond the page without paging in every
+        // task or moving the current goal on other browsers.
+        const pinned=tasks.find(t=>t.taskId===this.pin);
+        this.page=batch.page(tasks,this.visible,goal);
+        if (pinned&&!this.page.rows.some(t=>t.taskId===this.pin)) {
+          const rows=[...this.page.rows,displayRow(pinned)];
+          this.page={rows,json:'['+rows.map(t=>batch.encode(t)).join(',')+']'};
+        }
+      } else this.page=batch.page(tasks,this.visible,goal);
+    }
     const fields: string[] = [];
     let changed = false;
     const add = (key: string, json: string) => {
@@ -134,6 +154,7 @@ export class RemoteView {
         this.orderSent = JSON.stringify(ids);
       }
     }
+    add('taskPageSize',String(this.visible));
     add('taskCount', String(tasks.length));
     add('taskSnapshotSeq', String(this.taskSeq));
     if (!changed) return;

@@ -1,3 +1,5 @@
+import { computePayloadHash } from '../store/sql-store.js';
+import { deferLimits, resolveLimits, supplements, userPaused, type Decision } from './constraints.js';
 import { command } from '../store/command.js';
 import { invalid, required, fields } from '../support.js';
 import {
@@ -50,7 +52,9 @@ export function setExecutionIntentMetadata(
   store.setSetting(executionIntentMetaKey(intentId), meta);
 }
 
-interface ReconcileInput {
+export interface ReconcileInput {
+  readonly seen?: string;
+  readonly decisions?: Decision[];
   readonly intentId: string;
   readonly action: ReconcileAction;
   readonly expectedWriteGeneration?: number;
@@ -72,6 +76,8 @@ export interface ReconciliationHooks {
   /** Sends cancellation/termination and awaits confirmed teardown (e.g. `closeSession`); returns stopEvidence ONLY when confirmed stopped! */
   readonly requestExecutionStopAsync?: (intent: ExecutionIntent) => Promise<ExecutionStopEvidence | null>;
   /** Invoked when stop evidence transitions to a confirmed stopped state (`stopped_*`), allowing reconciling capacity release. */
+  readonly onStopUncertain?: (intent: ExecutionIntent) => void;
+  readonly stopTimeoutMs?: number;
   readonly onStopConfirmed?: (intent: ExecutionIntent) => void;
   /** Invoked when an intent is finalized (`reconciled`), allowing reconciling capacity release. */
   readonly onReconciled?: (intent: ExecutionIntent) => void;
@@ -79,6 +85,7 @@ export interface ReconciliationHooks {
 
 /** Unknown outcomes retain the write lock. Only confirmed stops can release capacity or permit an operator verdict. */
 export class ReconciliationManager {
+  private readonly stopping = new Set<string>();
   private readonly inFlightAsyncStops = new Map<string, Promise<ReconcileResult>>();
   constructor(private readonly store: WorkspaceStateStore, private readonly lockManager: DirectoryWriteLockManager,
     private readonly hooks: ReconciliationHooks = {}) {}
@@ -98,6 +105,7 @@ export class ReconciliationManager {
           `Intent "${intentId}" does not reference a live attempt of task "${intent.taskId}"`,
         );
       }
+      if (userPaused(this.store,task)) this.store.setSetting('userPaused:'+task.taskId,true);
       const settled = attempt.taskRevision !== task.revision || TERMINAL_TASK_STATUSES.has(task.status);
       const updated = this.store.updateExecutionIntent(intentId, {
         status: 'needs_reconciliation',
@@ -112,6 +120,7 @@ export class ReconciliationManager {
       if (!settled && task.status !== 'needs_reconciliation') {
         this.store.updateTask(task.taskId, { status: 'needs_reconciliation' });
       }
+      this.bumpEvidence(intentId);
       this.store.appendEvent('reconciliation.required', {
         intentId,
         ...fields(intent, 'taskId', 'attemptId', 'targetDir', 'writeGeneration'),
@@ -121,21 +130,75 @@ export class ReconciliationManager {
     });
   }
 
-  /** Updates stop evidence once process exit/inspection confirms the old execution has stopped. */
-  updateStopEvidence(intentId: string, stopEvidence: ExecutionStopEvidence): ExecutionIntent {
-    const updated = this.store.updateExecutionIntent(intentId, { stopEvidence });
-    this.store.appendEvent('reconciliation.evidence_updated', { intentId, stopEvidence });
-    if (stopEvidence === 'stopped_clean' || stopEvidence === 'stopped_partial' || stopEvidence === 'stopped_complete') {
-      this.hooks.onStopConfirmed?.(updated);
-    }
-    return updated;
+  private bumpEvidence(id:string) {
+    const key='evidenceRevision:'+id;
+    const revision=(this.store.getSetting<number>(key)??0)+1;
+    this.store.setSetting(key,revision);
+    return revision;
   }
 
-  private pending({ intentId, expectedWriteGeneration }: ReconcileInput) {
+  inspect(intentId:string) {
+    const store=this.store;
+    return store.readSnapshot(()=>{
+      const intent=required(store.getExecutionIntent(intentId),'ExecutionIntent',intentId);
+      const task=required(store.getTask(intent.taskId),'Task',intent.taskId);
+      const meta=getExecutionIntentMetadata(store,intentId);
+      const evidenceRevision=store.getSetting<number>('evidenceRevision:'+intentId)??0;
+      const {taskId,attemptId,writeGeneration,stopEvidence,status}=intent;
+      const dispatched=meta?.externallyDispatched;
+      const items=supplements(store,intent,task,!!dispatched);
+      const owner=store.getPrincipal(task.assignee);
+      const lock=intent.targetDir ? store.getDirectoryLock(intent.targetDir,writeGeneration):null;
+      const attempt=store.getAttempt(attemptId);
+      const cancelled=!!store.getWave(task.waveId)?.cancelledByUser;
+      const paused=userPaused(store,task);
+      const stopping=this.stopping.has(intentId);
+      const seen=computePayloadHash([store.workspaceId,store.getSetting('reset.generation'),intentId,attemptId,attempt?.status,
+        taskId,task.status,task.revision,task.projectEpoch,task.assignee,owner?.generation,owner?.active,owner?.allowedScopes,
+        writeGeneration,lock?.intentId,lock?.status,lock?.attemptId,stopEvidence,evidenceRevision,status,dispatched,cancelled,paused,items]);
+      const actions:ReconcileAction[]=[];
+      if (status==='needs_reconciliation' && !stopping) {
+        actions.push('observe');
+        if (stopEvidence==='unknown'||stopEvidence==='running') actions.push('request-stop');
+        else if (meta && attempt && attempt.taskId===taskId && (!intent.targetDir ||
+          (lock?.intentId===intentId && lock.attemptId===attemptId && lock.status==='reconciliation_protected'))) {
+          if (!cancelled && !TERMINAL_TASK_STATUSES.has(task.status) && task.revision===attempt.taskRevision &&
+              RECONCILABLE_ATTEMPT_STATUSES.has(attempt.status)) {
+            if (dispatched) actions.push('accept');
+            actions.push('retry-clean');
+          }
+          if (task.status!=='succeeded' && attempt.status!=='succeeded' &&
+              (task.status==='cancelled'||task.revision===attempt.taskRevision)) actions.push('abort');
+        }
+      }
+      return {intentId,taskId,attemptId,stopEvidence,writeGeneration,evidenceRevision,dispatched,paused,stopping,actions,
+        targetDir:intent.targetDir,protected:lock?.intentId===intentId && lock.status==='reconciliation_protected',items,seen};
+    });
+  }
+
+  updateStopEvidence(intentId: string, stopEvidence: ExecutionStopEvidence): ExecutionIntent {
+    return this.store.transaction(()=>{
+      const updated = this.store.updateExecutionIntent(intentId, { stopEvidence });
+      const revision=this.bumpEvidence(intentId);
+      this.store.appendEvent('reconciliation.evidence_updated', { intentId, taskId:updated.taskId, attemptId:updated.attemptId, stopEvidence, revision });
+      this.store.onAfterCommit(()=>{
+        if (this.store.getExecutionIntent(intentId)?.status!=='needs_reconciliation') return;
+        if (stopEvidence.startsWith('stopped_')) this.hooks.onStopConfirmed?.(updated);
+        else this.hooks.onStopUncertain?.(updated);
+      });
+      return updated;
+    });
+  }
+
+  private pending({ intentId, expectedWriteGeneration,seen }: ReconcileInput) {
     const intent = required(this.store.getExecutionIntent(intentId), 'ExecutionIntent', intentId);
     if (intent.status !== 'needs_reconciliation') {
       throw new ReconcileConflictError(intentId, `Intent is in status "${intent.status}", expected "needs_reconciliation"`);
     }
+    if (this.stopping.has(intentId)) throw new ReconcileConflictError(intentId,'停止请求仍在进行');
+    if (seen!==undefined && (this.inspect(intentId).seen!==seen ||
+        (intent.targetDir && expectedWriteGeneration===undefined)))
+      throw new ReconcileConflictError(intentId,'核对版本已过期或缺少写代次，请刷新');
     if (expectedWriteGeneration !== undefined && expectedWriteGeneration !== intent.writeGeneration) {
       throw new ReconcileConflictError(intentId,
         `Stale writeGeneration ${expectedWriteGeneration} (current intent writeGeneration is ${intent.writeGeneration})`);
@@ -184,6 +247,9 @@ export class ReconciliationManager {
         );
       }
     }
+    if (input.confirmedStopEvidence && input.action!=='observe')
+      invalid('INVALID_INPUT','只能在观察时补录停止证据');
+    if (input.decisions && input.action!=='retry-clean') invalid('INVALID_INPUT','仅重排可选择用户补充');
     if (input.note !== undefined && typeof input.note !== 'string') {
       invalid('INVALID_INPUT', 'Reconcile note must be a string');
     }
@@ -200,56 +266,63 @@ export class ReconciliationManager {
       return this.reconcile(actorKey, commandId, input);
     }
 
-    // Validate intent & record request-stop action first without fabricating stop evidence
-    const precheck = command(this.store, actorKey, commandId, 'reconcile.execute', input, () => {
-      return this.recordAction(actorKey, input, this.pending(input));
+    const {intentId}=input;
+    const flightKey=JSON.stringify([actorKey,commandId]);
+    const precheck=command(this.store,actorKey,commandId,'reconcile.execute',input,()=>{
+      const intent=this.pending(input);
+      if (intent.stopEvidence.startsWith('stopped_')) throw new ReconcileConflictError(intentId,'该执行已确认停止');
+      this.stopping.add(intentId);
+      this.store.onRollback(()=>this.stopping.delete(intentId));
+      this.bumpEvidence(intentId);
+      this.store.appendEvent('reconciliation.stopping',{intentId,taskId:intent.taskId});
+      return this.recordAction(actorKey,input,intent);
     });
-
-    const flightKey = `${actorKey}:${commandId}`;
     if (precheck.replayed) {
-      const inflight = this.inFlightAsyncStops.get(flightKey);
-      if (inflight) {
-        const settled = await inflight;
-        return { ...settled, replayed: true };
-      }
-      return { replayed: true, ...precheck.result };
+      const active=this.inFlightAsyncStops.get(flightKey);
+      return {...(active?await active:precheck.result),replayed:true};
     }
-
-    const work = (async (): Promise<ReconcileResult> => {
-      // Await real runtime teardown OUTSIDE SQLite transaction so concurrent calls see `unknown` + `reconciliation_protected`!
-      // Without an answer the stop stays unconfirmed, and the intent waits for the next reconciliation.
-      const confirmed = await this.hooks.requestExecutionStopAsync!(precheck.result.intent).catch((error: unknown) => {
-        logFailure('reconcile', '没能确认执行已停止')(error);
-        return null;
-      });
-      let latestIntent = this.store.getExecutionIntent(input.intentId) ?? precheck.result.intent;
-      if (
-        confirmed &&
-        latestIntent.status === 'needs_reconciliation' &&
-        latestIntent.writeGeneration === precheck.result.intent.writeGeneration &&
-        confirmed !== latestIntent.stopEvidence
-      ) {
-        latestIntent = this.updateStopEvidence(latestIntent.intentId, confirmed);
+    const initial=precheck.result.intent;
+    let timeoutRevision:number|undefined;
+    const settle=(evidence:ExecutionStopEvidence|null,late:boolean)=>this.store.transaction(()=>{
+      const latest=this.store.getExecutionIntent(intentId);
+      if (!latest || latest.status!=='needs_reconciliation' || latest.attemptId!==initial.attemptId ||
+          latest.writeGeneration!==initial.writeGeneration) return latest??initial;
+      if (late && (!evidence || latest.stopEvidence===evidence)) return latest;
+      const overtaken=late && (this.stopping.has(intentId) || latest.stopEvidence==='running' ||
+        this.store.getSetting<number>('evidenceRevision:'+intentId)!==timeoutRevision);
+      const mismatch=latest.stopEvidence.startsWith('stopped_') && latest.stopEvidence!==evidence;
+      if (mismatch || overtaken) this.store.appendEvent('reconciliation.conflict',{
+        intentId,attemptId:latest.attemptId,taskId:latest.taskId,previous:latest.stopEvidence,received:evidence});
+      // A superseded stop can challenge a verdict, never authorize a transfer.
+      // A timeout or unavailable adapter does not negate a live probe.
+      const hold=(overtaken||!evidence||evidence==='unknown') && latest.stopEvidence==='running';
+      return this.updateStopEvidence(intentId,hold?'running':mismatch||overtaken?'unknown':evidence??'unknown');
+    });
+    const work=(async():Promise<ReconcileResult>=>{
+      let timer:ReturnType<typeof setTimeout>|undefined;
+      try {
+        const request=Promise.resolve().then(()=>this.hooks.requestExecutionStopAsync!(initial))
+          .catch(error=>{logFailure('reconcile','没能确认执行已停止')(error);return null;});
+        const result=await Promise.race([request,new Promise<undefined>(resolve=>{
+          timer=setTimeout(()=>resolve(undefined),this.hooks.stopTimeoutMs??10_000);
+        })]);
+        if (result===undefined) void request.then(e=>settle(e,true)).catch(logFailure('reconcile','迟到的停止回执未能入库'));
+        this.stopping.delete(intentId);
+        return this.store.transaction(()=>{
+          const intent=settle(result??null,false);
+          if (result===undefined) timeoutRevision=this.store.getSetting<number>('evidenceRevision:'+intentId);
+          const receipt={...precheck.result,intent,resultingTaskStatus:this.store.getTask(intent.taskId)?.status??precheck.result.resultingTaskStatus};
+          this.store.updateIdempotentCommandResponse(actorKey,commandId,receipt);
+          return {...receipt,replayed:false};
+        });
+      } finally {
+        clearTimeout(timer);
+        this.stopping.delete(intentId);
+        this.inFlightAsyncStops.delete(flightKey);
       }
-
-      const finalReceipt = {
-        ...precheck.result, intent: latestIntent,
-        resultingTaskStatus: this.store.getTask(latestIntent.taskId)?.status ?? precheck.result.resultingTaskStatus,
-      };
-      // Update cached idempotent receipt so replaying the same commandId returns the settled final stopEvidence!
-      this.store.updateIdempotentCommandResponse(actorKey, commandId, finalReceipt);
-      return {
-        replayed: false,
-        ...finalReceipt,
-      };
     })();
-
-    this.inFlightAsyncStops.set(flightKey, work);
-    try {
-      return await work;
-    } finally {
-      this.inFlightAsyncStops.delete(flightKey);
-    }
+    this.inFlightAsyncStops.set(flightKey,work);
+    return work;
   }
 
   /** Apply a generation-fenced reconciliation command. */
@@ -300,6 +373,9 @@ export class ReconciliationManager {
       const intentMeta = getExecutionIntentMetadata(this.store, intent.intentId);
       if (!intentMeta) throw new ReconcileConflictError(intent.intentId, '缺少执行记录，无法确认本次任务的归属');
       const isUndispatched = !intentMeta.externallyDispatched;
+      const items=task?supplements(this.store,intent,task,!isUndispatched):[];
+      if (input.action==='retry-clean' && actorKey.startsWith('user:remote') && (!isUndispatched && items.length || items.some(i=>!i.automatic)))
+        throw new ReconcileConflictError(intent.intentId,'请在本机核对用户补充');
 
       if (input.action === 'accept' && isUndispatched) {
         throw new ReconcileConflictError(
@@ -416,9 +492,10 @@ export class ReconciliationManager {
       }
 
       // Generation-fenced lock release: stale writeGeneration can NEVER release a newer writer's lock
-      const lockReleased = intent.targetDir
-        ? this.lockManager.release(intent.targetDir, intent.writeGeneration)
-        : false;
+      const held=intent.targetDir && this.store.getDirectoryLock(intent.targetDir,intent.writeGeneration);
+      const lockReleased=!!(intent.targetDir && held && held.status==='reconciliation_protected' &&
+        held.attemptId===intent.attemptId && this.lockManager.release(intent.targetDir,intent.writeGeneration,{intentId:intent.intentId}));
+      if (intent.targetDir && !lockReleased) throw new ReconcileConflictError(intent.intentId,'写锁缺失或归属已变化');
 
       const { action } = input;
       const { intentId, taskId, attemptId, writeGeneration } = intent;
@@ -434,6 +511,9 @@ export class ReconciliationManager {
         );
 
         if (retry) {
+          // Reserve manually decided entries before requeueing the clean subset.
+          // Any later failure (including a stale resume lease) rolls this back.
+          resolveLimits(this.store,{...task,revision:task.revision+(isUndispatched?0:1)},items,input.decisions);
           if (intent.stopEvidence === 'stopped_clean' || isUndispatched) {
             this.store.clearUserInputsDeliveredForAttempt(attemptId);
             this.store.requeueInboxDeliveriesForAttempt(attemptId);
@@ -482,9 +562,18 @@ export class ReconciliationManager {
         }
       }
 
+      if (task) {
+        const next=this.store.getTask(taskId)!;
+        if (action!=='retry-clean'&&!isUndispatched) deferLimits(this.store,next,items);
+        if ((action==='retry-clean'||action==='accept') && userPaused(this.store,task)) {
+          this.store.setSetting('userPaused:'+taskId,true);
+          this.store.updateTask(taskId,{status:'paused',prePauseStatus:next.status,pausedAt:task.pausedAt});
+          resultingTaskStatus='paused';
+        }
+      }
       setExecutionIntentMetadata(this.store, intentId, undefined);
       const receipt = { action, lockReleased, resultingTaskStatus };
-      this.store.appendEvent(RECONCILIATION_COMPLETED_EVENT, { intentId, taskId, actorKey, writeGeneration, ...receipt });
+      this.store.appendEvent(RECONCILIATION_COMPLETED_EVENT, { intentId, taskId, attemptId, actorKey, writeGeneration, ...receipt });
       const finalized = this.store.getExecutionIntent(intentId)!;
       this.store.onAfterCommit(() => this.hooks.onReconciled?.(finalized));
       return { intent: finalized, ...receipt };

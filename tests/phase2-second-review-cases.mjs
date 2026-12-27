@@ -110,7 +110,8 @@ async function interrupted(t) {
 
 test('25 公开核对入口在无人确认停止时拒绝重试，人工确认后允许重试', async t => {
   const { socket, intent, orch } = await interrupted(t);
-  const invoke = (...args) => cli(socket, 'reconcile', intent.intentId, '--action', ...args);
+  const invoke = (...args) => cli(socket, 'reconcile', intent.intentId, '--action', ...args,
+    '--seen',orch.reconciliationManager.inspect(intent.intentId).seen,'--write-gen',String(intent.writeGeneration));
   const first = await invoke('retry-clean');
   assert.notEqual(first.code, 0);
   assert.match(first.err, /unknown/);

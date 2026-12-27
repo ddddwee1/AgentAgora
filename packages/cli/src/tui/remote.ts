@@ -1,9 +1,10 @@
+import { remoteBinding } from '@agora/core';
 import type { RemoteReset, ResetRequest } from './remote-reset.js';
-import { changesText, deliveryLabel } from './results.js';
+import { changesText, deliveryLabel, goalOverview } from './results.js';
 import { parseFlags, parseLine, splitText } from '../arguments.js';
 import { kbReads } from '../kb.js';
 import { RemoteBatch, RemoteView } from './remote-state.js';
-import type { ModelCatalog, ProductionEngineKind } from '@agora/protocol';
+import type { ModelCatalog, ProductionEngineKind, Task } from '@agora/protocol';
 import { frameText, remoteHistory } from './history.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { snapshot } from '../upgrade/prepare.js';
@@ -37,6 +38,10 @@ type Action = {
   verbatim?: boolean;
   before?: number;
   taskPage?: boolean;
+  focusTask?:string;
+  panel?: {taskId:string;before?:number};
+  prefs?: Record<string,unknown>;
+  review?: {intentId:string;action:string;seen:string;expectedWriteGeneration?:number};
   reportTaskId?: string;
   /** A project whose uncommitted changes the page shows. */
   changes?: string;
@@ -99,7 +104,7 @@ const flags = new Set([
   '--action',
   '--intent',
   '--write-gen',
-  '--confirmed-stop',
+  '--seen',
   '--worktree',
   '--delete-ignored',
   '--scope',
@@ -124,6 +129,10 @@ export function remoteArgs(input: unknown): string[] {
     throw new Error(refused);
   const { head } = splitText(input);
   const {positionals} = parseFlags(head); // names a mistyped command or option
+  if (positionals[0]==='reconcile')
+    throw new Error('请从任务面板核对执行');
+  if (positionals[0]==='task' && !['link','retry','report','resume','pause','cancel','scratch'].includes(positionals[1]??''))
+    throw new Error('请在本机查看任务详情');
   if (positionals[0] === 'kb' && !kbReads.includes(positionals[1] ?? ''))
     throw new Error('Remote 只能搜索和阅读共享知识');
   if (positionals[0] === 'library' && !['sources','list','search','read'].includes(positionals[1] ?? 'list'))
@@ -136,9 +145,24 @@ export function remoteArgs(input: unknown): string[] {
   return input;
 }
 
+function goalSummaries(tasks:readonly Task[]) {
+  const groups=new Map<string,Task[]>();
+  for (const t of tasks) {
+    if (!t.waveId||!t.title) continue;
+    if (!groups.has(t.waveId)) groups.set(t.waveId,[]);
+    groups.get(t.waveId)!.push(t);
+  }
+  return [...groups.values()].map(group=>{
+    const summary=goalOverview(group)!;
+    return {...summary,attention:group.filter(t=>t.attention || ['awaiting_review','awaiting_human'].includes(t.status)).map(t=>t.taskId),
+      criteria:group.find(t=>t.taskId===summary.rootId)?.acceptanceCriteria?.slice(0,256)};
+  }).sort((a,b)=>Number(b.open)-Number(a.open)||b.updated-a.updated);
+}
+
 /** Owned by exactly one foreground TUI. No credential read, networking or retry before enable(). */
 export class RemoteSession {
   private status: RemoteStatus = 'off';
+  private readonly summaries=new WeakMap<readonly Task[],ReturnType<typeof goalSummaries>>();
   private readonly version = versionOf();
   private share?: string;
   private principal?: string;
@@ -324,7 +348,7 @@ export class RemoteSession {
       binding = readBinding(origin);
       key = binding?.key ?? legacyKey(origin);
       if (!key) throw Error();
-      const principal = binding ? 'remote:' + createHash('sha256').update(JSON.stringify([origin, binding.userId, binding.deviceId])).digest('hex').slice(0, 32) : 'remote';
+      const principal = binding ? remoteBinding.principalOf(binding) : 'remote';
       if (this.principal && this.principal !== principal) return this.disable();
       this.principal = principal;
     } catch {
@@ -435,6 +459,10 @@ export class RemoteSession {
     const { lastSeq, scheduler, models, profiles, activeReorg, retired, orgNodes, tasks, pendingApprovals, pendingUserInputs } = current;
     const deployment = this.settingsSnapshot();
     const batch = new RemoteBatch();
+    const canManagePrefs=!!this.principal?.startsWith('remote:') &&
+      remoteBinding.matchesPairing(this.principal,remoteOrigin(this.url));
+    const goals=tasks?(this.summaries.get(tasks)??goalSummaries(tasks)):[];
+    if (tasks) this.summaries.set(tasks,goals);
     const messages = new Map<string, ReturnType<TuiStreamStore['remoteTranscript']>>();
     for (const [viewer, view] of this.viewers) {
       if (!orgNodes.some((n) => n.agentId === view.agent)) view.agent = orgNodes[0]?.agentId ?? 'chief';
@@ -451,7 +479,8 @@ export class RemoteSession {
         deployment,
         upgrade: this.progress,
         lastSeq,
-        goal: current.goal ?? null, activity: current.activity, usage: current.usage,
+        goals, canManagePrefs,
+        projectIds:current.projectIds??[],goal: current.goal ?? null, activity: current.activity, usage: current.usage,
         scheduler,
         models,
         profiles,
@@ -487,7 +516,15 @@ export class RemoteSession {
     if (type === 'action') this.active.set(id, asker);
     const share = this.share;
     const principal = this.principal ?? 'remote';
-    const operator = () => principal + operatorOf(this.devices.get(asker.viewer)).slice('remote'.length);
+    const operator = () => {
+      const label=operatorOf(this.devices.get(asker.viewer));
+      // A legacy browser name cannot be interpreted as an authenticated pairing ID.
+      if (principal==='remote') return /^remote:[0-9a-f]{32}$/.test(label)?'remote':label;
+      const origin=remoteOrigin(this.url);
+      if (!remoteBinding.matchesPairing(principal,origin))
+        throw new Error('配对已变更，请重新连接');
+      return principal+label.slice('remote'.length);
+    };
     // Deciding, stopping, answering and reading never wait behind running goals. Each goal started here holds a place.
     let words: unknown[] = [];
     try { words = typeof body.line === 'string' && body.line.length <= 26000 ? parseLine(body.line) : Array.isArray(body.args) ? body.args : []; } catch { /* runs as work */ }
@@ -501,6 +538,35 @@ export class RemoteSession {
     try {
       if (switching(this.progress)) throw new Error('正在切换版本，请稍后重试');
       if (this.working > 16 || this.pending > 64) throw new Error('请等待其他操作完成');
+      if (type==='history'&&body.focusTask) {
+        if (!state.tasks?.some(t=>t.taskId===body.focusTask)) throw new Error('任务已变化，请刷新');
+        view.focusTask(body.focusTask);
+        this.publish();
+        return;
+      }
+      if (body.panel || body.prefs || body.review) {
+        if ([body.panel,body.prefs,body.review].filter(Boolean).length!==1) throw new Error('一次只能提交一项操作');
+        if (!share || state.offline || this.viewers.get(viewer)!==view) throw new Error('请重新连接本机');
+        const params={workspaceId,operatorId:principal};
+        let result:Record<string,unknown>;
+        if (body.panel && type==='history') {
+          const {taskId,before}=body.panel;
+          if (!state.tasks?.some(t=>t.taskId===taskId)) throw new Error('任务已变化，请刷新');
+          result={panel:await this.client.request('task.panel',{...params,taskId,before})};
+        } else if (body.prefs) {
+          operator();
+          if (principal==='remote' || (type==='history')!==(body.prefs.action==='list') || !body.prefs.projectId || body.prefs.global)
+            throw new Error('请先在本机配对，再管理本人项目偏好');
+          result={prefs:await this.client.request('workspace.preferences',{...params,commandId:id,request:body.prefs,pairingOrigin:remoteOrigin(this.url)})};
+        } else if (body.review && type==='action') {
+          const {intentId,action,seen,expectedWriteGeneration}=body.review;
+          if (typeof seen!=='string' || !seen || Object.keys(body.review).some(k=>!['intentId','action','seen','expectedWriteGeneration'].includes(k)))
+            throw new Error('请刷新后再核对，不接受远端补录');
+          result={review:await this.client.request('reconcile.execute',{workspaceId,operatorId:operator(),commandId:id,intentId,action,seen,expectedWriteGeneration})};
+        } else throw new Error('无效的面板请求');
+        if (this.share===share && this.viewers.get(viewer)===view) this.reply(viewer,'result',{id,ok:true,...result});
+        return;
+      }
       if(body.reset!==undefined) {
         if(!this.reset || !share || state.offline || inProgress(this.progress) ||
            Object.keys(body).some(k=>k!=='reset' && k!=='id'))
@@ -608,7 +674,10 @@ export class RemoteSession {
       await this.client.request('remote.receipt', { ...claim, outcome });
       this.reply(asker.viewer, 'result', { id, ...outcome });
     } catch (e) {
-      const { code, message = '操作失败' } = e as NodeJS.ErrnoException;
+      const {code,message:reason}=e as NodeJS.ErrnoException;
+      const message=body.review?'核对未完成，状态可能已变化。请刷新或在本机核实':
+        body.prefs?'无法读取或更新偏好，请核对配对、项目状态、内容和版本':
+        body.panel?'无法读取任务摘要，请刷新':reason??'操作失败';
       this.reply(asker.viewer, 'result', { id, ok: false, ...(refused && { refused }),
         message: code === 'ENOENT' || code === 'ECONNREFUSED' ? '后台服务未运行。在本机终端发送消息或运行 agora 可重新启动。' : message });
     } finally {

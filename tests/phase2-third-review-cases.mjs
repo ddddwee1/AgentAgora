@@ -235,7 +235,10 @@ for (const [id, beforeLaunch] of [['51', false], ['52', true]]) {
     if (beforeLaunch) {
       const [old] = a.store.listExecutionIntents({ status: 'needs_reconciliation' });
       assert.equal(old.stopEvidence, 'stopped_clean');
-      const retry = await cli(socket, 'reconcile', old.intentId, '--action', 'retry-clean');
+      const review=await cli(socket,'reconcile',old.intentId,'--action','inspect');
+      assert.equal(review.code,0,review.err);
+      const retry = await cli(socket, 'reconcile', old.intentId, '--action', 'retry-clean',
+        '--seen',review.result.seen,...(old.writeGeneration?['--write-gen',String(old.writeGeneration)]:[]));
       assert.equal(retry.code, 0, retry.err);
     }
     const run = await cli(socket, 'auto', '--wave', 'wave');

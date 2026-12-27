@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import type { AgentPrincipal } from '@agora/protocol';
 import type { AgoraOrchestrator } from './orchestrator.js';
 import { AgoraCoreError } from './errors.js';
-import { conflict, deny, invalid } from './support.js';
+import { conflict, deny, invalid, physicalPath } from './support.js';
 import { cacheStatus, offlineLibrary } from './exchange/offline.js';
 import { exchangeContext, runExchange } from './exchange/bridge.js';
 import { localBytes, localIndex, localRoot, projectRoot, validPath } from './library-files.js';
@@ -71,9 +71,16 @@ export async function readLibrary(org: AgoraOrchestrator, args: Record<string,un
   active++;
   try {
     signal.throwIfAborted();
+    const execution=actor && actionName==='read' && org.getActiveExecutionContextForAgent(actor.agentId);
+    const projectId=execution&&org.store.getTask(execution.taskId)?.projectId;
+    const provenance=projectId?readProvenance(org,projectId):undefined;
     const result = await queryLibrary(org, args, actor, signal, operator);
     signal.throwIfAborted();
     if (actor) org.policyGate.assertPrincipalActive(actor);
+    if (execution && actor && result && typeof result==='object' && 'content' in result && 'ref' in result) {
+      if (org.getActiveExecutionContextForAgent(actor.agentId)?.attemptId!==execution.attemptId) stale();
+      if (provenance) recordRead(org,execution,args,result as Record<string,unknown>,provenance);
+    }
     return result;
   } catch (error) {
     if (signal.aborted) invalid('LIBRARY_CANCELLED', '资料查询已取消或超时，请缩小范围后重试');
@@ -380,4 +387,86 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
   ranked.sort((a, b) => b.priority - a.priority || b.density - a.density);
   const hits = ranked.slice(0, 20).map(({priority, density, ...hit}) => hit);
   return {...location, available, hits, scanned, skipped, bytesRead, truncated: truncated || ranked.length > hits.length};
+}
+
+// A receipt identifies one returned page, never a search, annotation, or a model decision.
+interface ReadReceipt {
+  key:string; taskId:string; revision:number; attemptId:string; projectId:string; epoch:number;
+  source:string; identity:string; id:string; ref:string; offset:number; size:number; sha:string;
+  request:Record<string,unknown>;
+}
+// Snapshot the binding before the read. A source registration unrelated to
+// this page can change without invalidating the reference.
+function readProvenance(org:AgoraOrchestrator,projectId:string) {
+  const home=libraryHome(),project=org.store.getProject(projectId);
+  if (!project || project.status!=='active') return stale();
+  const root=physicalPath(project.rootDir);
+  const enabled=exchangeEnabled(home);
+  const ctx=enabled?exchangeContext({home,workspace:org.workspaceId,project:projectId,
+    operator:true,agent:false,signal:new AbortController().signal,guard:()=>{}}):undefined;
+  const registry=!enabled?libraryRegistry(home,org.workspaceId,projectId):undefined;
+  const base=[org.workspaceId,projectId,project.epoch,root,home];
+  const local=commons(home);
+  return (request:Record<string,unknown>,source:string)=>{
+    const legacy=registry?.sources.find(s=>s.id===source);
+    const origin=request.exchange ? (request.scope==='local'?['offline']:ctx?[ctx.origin,ctx.account]:null)
+      : legacy?[legacy.id,legacy.origin,legacy.libraryUid,legacy.reader]
+      : request.scope==='local'?['local',local]:['project'];
+    return digest(JSON.stringify([...base,source,origin]));
+  };
+}
+
+function recordRead(org:AgoraOrchestrator,execution:{taskId:string;attemptId:string},args:Record<string,unknown>,
+  result:Record<string,unknown>,provenance:ReturnType<typeof readProvenance>) {
+  const {taskId,attemptId}=execution;
+  const task=org.store.getTask(taskId), attempt=org.store.getAttempt(attemptId);
+  const {content,ref}=result;
+  if (!task || !attempt || task.revision!==attempt.taskRevision || attempt.status!=='running' ||
+    typeof content!=='string' || typeof ref!=='string' || !ref || !content || result.target ||
+    (args.projectId && args.projectId!==task.projectId)) return;
+  const projectId=task.projectId;
+  const source=String(result.sourceId??result.scope??'project');
+  const id=String(result.id??result.docId??result.path??'');
+  if (!id) return;
+  const offset=Number(result.offset??0);
+  const request:Record<string,unknown>={projectId,action:'read',ref};
+  if (ref.startsWith('kb:')) {
+    Object.assign(request,{exchange:true,id,offset,limit:content.length,
+      ...(source==='local'?{scope:'local'}:source==='kb'||args.scope==='shared'?{scope:'shared'}:{})});
+  } else {
+    for (const k of ['scope','sourceId','docId','path','view','offset','limit']) {
+      if (['string','number'].includes(typeof args[k])) request[k]=args[k];
+    }
+    if (typeof result.sourceId==='string') request.sourceId=result.sourceId;
+    if (typeof result.offset==='number') request.offset=result.offset;
+    if (result.scope==='shared'||result.scope==='local'||result.scope==='project') request.scope=result.scope;
+  }
+  // A disposable checkout must never be silently substituted with the project root.
+  if (result.checkout==='worktree') return;
+  const identity=provenance(request,source);
+  if (identity!==readProvenance(org,projectId)(request,source)) stale();
+  const sha=digest(content), size=content.length;
+  const key=digest(JSON.stringify([taskId,attemptId,identity,source,id,ref,offset,size,sha]));
+  const slot='readPages:'+taskId;
+  const pages=org.store.getSetting<ReadReceipt[]>(slot)??[];
+  if (pages.some(p=>p.key===key)) return;
+  pages.push({key,taskId,revision:task.revision,attemptId,projectId,epoch:task.projectEpoch??1,source,identity,id,ref,offset,size,sha,request});
+  org.store.setSetting(slot,pages);
+  org.store.appendEvent('task.source_read',{taskId,attemptId});
+}
+
+export function readSources(org:AgoraOrchestrator, taskId:string) {
+  return (org.store.getSetting<ReadReceipt[]>('readPages:'+taskId)??[])
+    .map(({key,attemptId,revision,source,id,ref,offset,size})=>({key,attemptId,revision,source,id,ref,offset,size}));
+}
+
+export async function reread(org:AgoraOrchestrator,taskId:string,key:string,signal?:AbortSignal) {
+  const page=org.store.getSetting<ReadReceipt[]>('readPages:'+taskId)?.find(p=>p.key===key);
+  if (!page || page.taskId!==taskId || org.store.getProject(page.projectId)?.epoch!==page.epoch ||
+    readProvenance(org,page.projectId)(page.request,page.source)!==page.identity) return stale();
+  const result=await readLibrary(org,page.request,undefined,signal,true) as Record<string,unknown>;
+  if (page.identity!==readProvenance(org,page.projectId)(page.request,page.source) || result.ref!==page.ref ||
+    (result.sourceId??result.scope??'project')!==page.source || (result.id??result.docId??result.path)!==page.id ||
+    typeof result.content!=='string' || digest(result.content)!==page.sha || Number(result.offset??0)!==page.offset) return stale();
+  return {id:page.id,ref:page.ref,offset:page.offset,content:result.content};
 }

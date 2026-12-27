@@ -341,6 +341,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       expect(r2.code).toBe(HEADLESS_EXIT_CODES.AWAITING_HUMAN);
 
       const recCli = await captureCli([
+        '--seen',orch.reconciliationManager.inspect(intent.intentId).seen,
         'reconcile',
         intent.intentId,
         '--action',
@@ -398,7 +399,9 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       expect(blockedRec.code).toBe(1);
 
       // Public `observe --confirmed-stop stopped_partial` transitions unknown -> stopped_partial cleanly!
+      const readReview=()=>orch.reconciliationManager.inspect(unkIntent.intentId).seen;
       const obsRec = await captureCli([
+        '--seen',readReview(),'--write-gen',String(unkIntent.writeGeneration),
         'reconcile',
         unkIntent.intentId,
         '--action',
@@ -414,7 +417,9 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       expect(orch.store.getExecutionIntent(unkIntent.intentId)?.stopEvidence).toBe('stopped_partial');
 
       // Now `retry-clean` with explicit --command-id succeeds, replay succeeds, different payload with same commandId fails 409!
+      const seen=readReview();
       const okRec = await captureCli([
+        '--seen',seen,
         'reconcile',
         unkIntent.intentId,
         '--action',
@@ -432,6 +437,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       expect(orch.lockManager.inspect(projADir)).toBeNull();
 
       const replayRec = await captureCli([
+        '--seen',seen,
         'reconcile',
         unkIntent.intentId,
         '--action',
@@ -449,6 +455,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       expect(JSON.parse(replayRec.stdout).replayed).toBe(true);
 
       const conflictRec = await captureCli([
+        '--seen',seen,
         'reconcile',
         unkIntent.intentId,
         '--action',

@@ -1,3 +1,4 @@
+import { remoteOrigin, remoteUrl } from './remote-pair.js';
 import { realpathSync } from 'node:fs';
 import { kbHelp } from './kb.js';
 import type { AgoraDaemonClient } from '@agora/daemon';
@@ -45,6 +46,13 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   task link <source> [<source>...] <delivery|artifact> --message "coverage evidence"
   status --wave <id>             Reassess recorded evidence without running agents
   task report|pause|resume|scratch|retry|cancel <task>   resume --run continues a stopped owner
+  task inspect <task> [--before <seq>] | task reference <task> <key>    Local evidence
+  task constraints <task> --seen <digest> --decisions '<JSON>'          Confirm remaining limits locally
+  reconcile <intentId> --action inspect|observe|request-stop|accept|retry-clean|abort
+    --seen <digest> [--write-gen <n>] [--confirmed-stop stopped_clean|stopped_partial|stopped_complete] [--decisions '<JSON>']
+  prefs list --project <id> | --global
+  prefs add "text" | edit <id> "text" | confirm|disable|enable|delete <id>
+    (--project <id> | --global) --scope <scope> [--expected <revision>]
   cancel <wave> | answer <input> "reply" | approve|deny <approval>
   changes [--project <id>] | commit <file>... --message "summary" [--project <id>]
   worktree list|operations|reconcile <intentId> --action <observe|confirm_completed|confirm_aborted> [--write-gen <n>] [--confirmed-stopped]  (--write-gen required for confirm_completed|confirm_aborted)
@@ -66,7 +74,7 @@ ${kbHelp}  library list --scope project | library dismiss <candidate-id>    Loca
     [--scope shared|project|local] [--project id]   Bound projects default to effective knowledge
   board list | board export <item> --revision <n>   Local stdout only
     --workspace <id> (--task <id> | --project <id> | --scope council)
-  status | attach | reconcile | tui | doctor
+  status | attach | tui | doctor
   An unknown option stops the command. Quote a message that contains --words, or put it after a lone --
 `;
 
@@ -151,7 +159,7 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
         return output('wave.run', { waveId: flags.wave, projectId, requestedWorkerIds });
       }
       if (!action) throw new Error('Enter a message or auto --wave <id>');
-      return output('workspace.submit', { text: args.slice(1).join(' '), projectId, requestedWorkerIds, worker: flags.worker, worktree: flags.worktree === true, chief: flags.chief === true, readOnly: flags['read-only'] === true, ...(flags['no-repo-write'] && {repoWrite:false}) });
+      return output('workspace.submit', { ...(io.operator?.startsWith('remote:') && {pairingOrigin:remoteOrigin(remoteUrl())}), text: args.slice(1).join(' '), projectId, requestedWorkerIds, worker: flags.worker, worktree: flags.worktree === true, chief: flags.chief === true, readOnly: flags['read-only'] === true, ...(flags['no-repo-write'] && {repoWrite:false}) });
     }
     case 'model': {
       if (!action || action === 'list') return output('model.list');

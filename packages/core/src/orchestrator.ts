@@ -1,3 +1,4 @@
+import { preferenceOwner } from './knowledge/preferences.js';
 import { verifyRegistration, type Verification } from './knowledge/verification.js';
 import { command } from './store/command.js';
 import { required, invalid, conflict, deny, fields } from './support.js';
@@ -97,7 +98,7 @@ export class AgoraOrchestrator {
   private readonly providers = new Map<EngineKind, AgentSessionProvider>();
   private readonly agentBindings = new Map<string, AgentRuntimeBinding>();
   readonly models = new MemberModels(this, this.agentBindings);
-  private conversation?: { agentId: string; waveId: string; goal: string; readOnly: boolean };
+  private conversation?: { owner:string; agentId: string; waveId: string; goal: string; readOnly: boolean };
   private readonly dispatch: TurnDispatcher;
   private readonly sessions = new SessionRegistry(this, () => this.notifyWaveWakeups());
   private draining?: Set<string>;
@@ -203,6 +204,7 @@ export class AgoraOrchestrator {
     this.reconciliationManager = new ReconciliationManager(this.store, this.lockManager, {
       probeExecutionStopEvidence: (intent) => this.sessions.probeIntentStopEvidence(intent),
       requestExecutionStopAsync: (intent) => this.sessions.requestIntentStopAsync(intent),
+      onStopUncertain: intent=>this.scheduler.acquireReconcilingSlot(intent.intentId),
       onStopConfirmed: (intent) => {
         this.scheduler.releaseReconcilingSlot(intent.intentId);
         this.notifyWaveWakeups();
@@ -304,7 +306,8 @@ export class AgoraOrchestrator {
     const driver = this.waveDriver();
     return { generationId:this.store.getSetting<string>('reset.generation')??'initial',
       ...this.store.buildSnapshot(scheduler, residentAgentIds, view, task=>driver.queueReason(task),
-      task=>interruptedOwner(this.store,task.waveId)?.owner.taskId===task.taskId), activeReorg: this.evolution.summary(), models: this.models.list(), profiles: this.models.profiles() };
+      task=>interruptedOwner(this.store,task.waveId)?.owner.taskId===task.taskId,
+      id=>this.worktreeManager.isOperationActive(id)), activeReorg: this.evolution.summary(), models: this.models.list(), profiles: this.models.profiles() };
   }
 
   /** Hibernates idle Worker sessions past `idleHibernateSec` (or custom threshold); woken transparently on next turn/resume. */
@@ -602,15 +605,16 @@ export class AgoraOrchestrator {
       JSON.stringify({user:excerpt(question.body,512),reply:excerpt(answer.body,2048)}) + '\n';
   }
 
-  async converse(agentId: string, goal: string, readOnly: boolean, waveId = 'wave-'+randomUUID(), actor?: ActorKey) {
+  async converse(agentId: string, goal: string, readOnly: boolean, waveId = 'wave-'+randomUUID(), actor?: ActorKey, pairingOrigin?:string) {
     if (this.conversation || this.isAgentBusy(agentId)) conflict('SESSION_BUSY', 'Chief is busy');
     const projects = this.team.routing();
     const action = (readOnly ? '本次只读。' : '仅保存共享文档用 agora_board。明确要求修改其他文件时，第一步调用 agora_collaborate(action="delegate",agent="chief",text=完整目标及已定选择)，随即结束本轮。检查验证留给执行轮。') +
       '讨论直接回答。仅按需查资料。找人用 agora_collaborate，ask 和 review 同轮答复收齐后自动接回你完成原请求。仅用户只想看对方原文且无需你继续时用 ask 加 wait:false。delegate 委派。必需结果设 required:true。';
-    this.conversation = { agentId, goal, waveId, readOnly };
+    const owner=preferenceOwner(actor,pairingOrigin);
+    this.conversation = { agentId, goal, waveId, readOnly, owner };
     try {
       const result = await this.dispatchCoordinationTurn(agentId, {
-        readOnly,
+        readOnly, owner,
         scopes: ['root', 'council'],
         prompt: fresh => '[CHAT] ' + action + ' Projects=' + JSON.stringify(projects) + '\n' +
           (fresh && actor ? this.priorExchange(agentId,actor,goal) : '') + '当前用户消息\n' + goal,
@@ -639,6 +643,7 @@ export class AgoraOrchestrator {
     if (requested && requested !== pending.waveId) throw new PolicyForbiddenError('Use the current conversation waveId');
     if (!this.store.getWave(pending.waveId)) {
       this.store.createWave({ waveId: pending.waveId, goal: pending.goal });
+      this.store.setSetting('initiator:'+pending.waveId,pending.owner);
       if (pending.readOnly) this.store.setSetting('readOnly.wave:' + pending.waveId, true);
       this.store.setSetting('planning:' + pending.waveId, true);
       this.waveTracker.recordTurnStarted(pending.waveId);
@@ -791,6 +796,10 @@ export class AgoraOrchestrator {
         'InboxDelivery',
         `${input.messageId}:${input.recipientAgentId}`,
       );
+      if (existing.leaseAttemptId && this.store.channelSender(existing.messageId)?.startsWith('user:') &&
+          (this.store.disposed(existing.messageId,existing.recipientAgentId) ||
+           this.store.listExecutionIntents({status:'needs_reconciliation'}).some(i=>i.attemptId===existing.leaseAttemptId)))
+        conflict('INPUT_REVIEW_REQUIRED','请在本机任务核对中处理这条用户补充');
       const recipient = this.store.getPrincipal(existing.recipientAgentId);
       const isStaleQueued =
         existing.status === 'queued' &&
@@ -1614,7 +1623,7 @@ export class AgoraOrchestrator {
     this.armTimer('deadline', due, () => this.sweepTimeouts());
   }
 
-  private notifyWaveWakeups(): void {
+  notifyWaveWakeups(): void {
     for (const resolve of [...this.waveWakeupResolvers]) {
       this.waveWakeupResolvers.delete(resolve);
       resolve();

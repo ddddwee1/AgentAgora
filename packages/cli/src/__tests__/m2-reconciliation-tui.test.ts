@@ -58,10 +58,10 @@ function makeEvent(seq: number, eventType: string, payload: Record<string, unkno
 }
 
 describe('M2 TUI reconciliation.completed refresh', () => {
-  it('classifies reconciliation.completed and reconciliation.required for status refresh', () => {
-    expect(classifyTuiEventRefresh('reconciliation.required')).toBe('status');
-    expect(classifyTuiEventRefresh('reconciliation.completed')).toBe('status');
-    expect(classifyTuiEventRefresh('reconciliation.evidence_updated')).toBe('status');
+  it('refreshes snapshot evidence, actions and pending counts when control events arrive', () => {
+    for (const event of ['reconciliation.required','reconciliation.completed','reconciliation.evidence_updated',
+      'reconciliation.conflict','reconciliation.stopping','approval.decided','task.constraints_reviewed','task.source_read'])
+      expect(classifyTuiEventRefresh(event)).toBe('snapshot');
     expect(classifyTuiEventRefresh('worktree.operation_unknown')).toBe('snapshot');
     expect(classifyTuiEventRefresh('worktree.operation_reconciled')).toBe('snapshot');
     expect(classifyTuiEventRefresh('channel.message')).toBe('none');

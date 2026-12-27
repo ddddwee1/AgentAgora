@@ -1,6 +1,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { goalWork, modelLoad, rosterGroups, taskGroups, taskTone, sectionOf } from '../public/work.js';
+import { executionTree, riskLabel, goalWork, modelLoad, rosterGroups, taskGroups, taskTone, sectionOf } from '../public/work.js';
+
+test('keeps delegation, blocking dependencies, and terminal execution risk independent', () => {
+  const root={taskId:'root',status:'failed',attention:{execution:1},waitsFor:['outside']};
+  const child={taskId:'child',parentTaskId:'root'};
+  const orphan={taskId:'orphan',parentTaskId:'missing'};
+  const rows=executionTree([child,root,orphan]);
+  assert.deepEqual(rows.map(r=>[r.task.taskId,r.depth,r.waits]),[['root',0,['outside']],['child',1,[]],['orphan',0,[]]]);
+  assert.equal(sectionOf(root),'attention');
+  assert.match(riskLabel(root),/旧执行待核对/);
+  assert.equal(root.status,'failed');
+  assert.equal(executionTree([{taskId:'a',parentTaskId:'b'},{taskId:'b',parentTaskId:'a'}]).length,2);
+});
 
 test('interleaved projects appear only once, with the original member order inside each group', () => {
   const nodes = ['a','b',null,'a','b'].map((projectId,i)=>({projectId,agentId:'member-'+i}));

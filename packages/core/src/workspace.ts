@@ -1,3 +1,4 @@
+import { preferenceOwner, remember } from './knowledge/preferences.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { fields, invalid, trimMessage } from './support.js';
@@ -132,6 +133,7 @@ function restoreRuntime(org: AgoraOrchestrator, path?: string) {
 }
 
 export interface Submission {
+  pairingOrigin?: string;
   text: string;
   setup?: boolean;
   dryRun?: boolean;
@@ -179,6 +181,12 @@ export class UserWorkspace {
       invalid('PROJECT_REQUIRED', '请用 --project 指定项目');
     if (input.worktree && (readOnly || input.chief || input.repoWrite === false)) invalid('WORKTREE_SCOPE', '独立副本需要可写项目任务');
     const request = {actorKey:actor,commandId,commandType:'workspace.submit',payload:input};
+    const saveMemory=(projectId?:string)=>!input.setup && !input.readOnly
+      ? remember(store,actor,commandId,text,projectId,input.pairingOrigin) : undefined;
+    if (input.projectId || input.chief) {
+      const memory=saveMemory(input.projectId);
+      if (memory) return memory;
+    }
     let recipient = chief;
     if (!input.setup && !input.chief && !input.projectId) {
       // Replays must keep the original decision even if the recipient is now idle.
@@ -201,6 +209,8 @@ export class UserWorkspace {
         recipient = matches[0]!;
         text = trimMessage(addressed[2]!);
       }
+      const memory=saveMemory(recipient.projectId??undefined);
+      if (memory) return memory;
       if (org.isAgentBusy(recipient.agentId)) {
         if (input.readOnly || input.repoWrite === false) invalid('MEMBER_BUSY', '成员正在执行任务，请稍后发起受限任务');
         store.executeIdempotentCommand({...request, handler: () => ({})});
@@ -227,7 +237,7 @@ export class UserWorkspace {
         return {waveId:'wave-'+randomUUID()};
       }});
       try {
-        const { terminalEvent: ev, waveId } = await org.converse(chief.agentId,text,readOnly,result.waveId,actor);
+        const { terminalEvent: ev, waveId } = await org.converse(chief.agentId,text,readOnly,result.waveId,actor,input.pairingOrigin);
         const answer = 'finalText' in ev ? ev.finalText ?? '' : '';
         const hold = org.models.holds.find(h => h.agentId === chief.agentId);
         if (answer) store.appendChannelMessage({ scopeId:'root',fromActor:formatAgentActorKey(chief.agentId),toActor:actor,body:answer });
@@ -249,6 +259,7 @@ export class UserWorkspace {
       ...request,
       handler: () => {
         const wave = store.createWave({ goal: text });
+        store.setSetting('initiator:'+wave.waveId,preferenceOwner(actor,input.pairingOrigin));
         store.appendChannelMessage({ scopeId: recipient.projectId ? 'project:' + recipient.projectId : 'root',
           fromActor: actor, toActor: formatAgentActorKey(recipient.agentId), body: text, metadata: { waveId: wave.waveId } });
         if (readOnly) store.setSetting('readOnly.wave:' + wave.waveId, true);

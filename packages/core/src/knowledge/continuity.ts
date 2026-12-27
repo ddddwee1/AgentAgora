@@ -9,17 +9,24 @@ import type { WorkspaceStateStore } from '../store/state-store.js';
 
 // Only a managed workspace owns a project store. A restored database is a consumer,
 // never an authority for knowledge written since that backup.
-function projectStore(home:string, workspace:string) {
+export function projectStore(home:string, workspace:string, global=false, readOnly=false) {
   const dir=join(home,'libraries');
   mkdirSync(dir,{recursive:true,mode:0o700});
-  const file=join(dir,'projects-'+digest(workspace)+'.sqlite');
+  const file=join(dir,global?'preferences.sqlite':'projects-'+digest(workspace)+'.sqlite');
   const stat=lstatSync(file,{throwIfNoEntry:false});
   if(!lstatSync(dir).isDirectory() || stat && (!stat.isFile() || stat.nlink!==1)) throw new Error('本机项目知识库路径无效');
-  const db=new DatabaseSync(file);
+  const db=new DatabaseSync(file,{readOnly});
+  if (readOnly) return db;
   try {
     chmodSync(file,0o600);
     new KnowledgeEdits(db);
     db.exec(`PRAGMA synchronous=FULL;
+      CREATE TABLE IF NOT EXISTS project_preferences(
+        owner TEXT, project TEXT, epoch INTEGER, root TEXT, id TEXT, body TEXT NOT NULL, status TEXT NOT NULL,
+        source TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(owner,project,epoch,root,id));
+      CREATE TABLE IF NOT EXISTS preference_receipts(scope TEXT, op TEXT, digest TEXT, PRIMARY KEY(scope,op));
+      CREATE TABLE IF NOT EXISTS preference_versions(
+        owner TEXT, project TEXT, epoch INTEGER, root TEXT, version TEXT NOT NULL, PRIMARY KEY(owner,project,epoch,root));
       CREATE TABLE IF NOT EXISTS bindings(project TEXT,epoch INTEGER,root TEXT,PRIMARY KEY(project,epoch));
       CREATE TABLE IF NOT EXISTS lessons(project TEXT,epoch INTEGER,id TEXT,data TEXT,source TEXT,verified INTEGER,
         PRIMARY KEY(project,epoch,id));`);

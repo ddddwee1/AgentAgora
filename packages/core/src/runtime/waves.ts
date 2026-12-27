@@ -1,3 +1,4 @@
+import { checkConstraints, userPaused } from '../reconcile/constraints.js';
 import { captureEnabled, lessonPrompt } from '../knowledge/candidates.js';
 import { assessmentPrompt } from '../knowledge/assessment.js';
 import { libraryContextHint } from '../knowledge/query.js';
@@ -387,6 +388,8 @@ export class WaveDriver {
   }
 
   private checkTaskDispatchReadiness(task: StoredTask, resumeIntentId?: string): Readiness {
+    const held=userPaused(this.context.host.store,task)?'用户已暂停':checkConstraints(this.context.host.store,task);
+    if (held) return {ready:false,temporaryContention:false,reason:held};
     const ri = resumeIntentId ? this.context.host.store.getResumeIntent(resumeIntentId) : null;
     if (
       findResumeTargetsInvalidation(this.context.host.store, {

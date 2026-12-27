@@ -320,7 +320,9 @@ test('M2-RECONCILE-EVT · reconciliation.completed 在线回收与 TUI 刷新', 
   await Promise.resolve();
   assert.equal(f.org.store.getPrincipal('core/eph1')?.active, false);
 
-  assert.equal(classifyTuiEventRefresh('reconciliation.completed'), 'status');
+  // The scheduler and the per-task actions have to advance together.
+  assert.equal(classifyTuiEventRefresh('reconciliation.completed'), 'snapshot');
+  assert.equal(f.org.buildWorkspaceSnapshot('refresh').tasks.some(t=>t.attention?.execution), false);
   const snap = f.org.buildWorkspaceSnapshot();
   const tuiStore = new TuiStreamStore({
     ...snap,

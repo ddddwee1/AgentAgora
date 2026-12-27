@@ -89,6 +89,20 @@ test('real reconnects and controlled restarts prefer the original share over a n
   assert.equal(chooseSession([original], {host:'expired'}), original.id);
 });
 
+test('an old failed writer is urgent before paging and a pinned dependency appears only once', () => {
+  const tasks=Array.from({length:325},(_,i)=>({taskId:String(i),status:'succeeded'}));
+  tasks[0]={taskId:'0',status:'failed',attention:{execution:1},deliveryState:'delivered'};
+  const view=new RemoteView('chief',true,true),receive=stateReceiver();
+  const read=n=>receive(JSON.parse(view.next('a',{lastSeq:n,agent:'chief'},tasks,n)).body);
+  assert.equal(read(1).tasks.at(-1).taskId,'0');
+  view.focusTask('1');
+  assert.ok(read(2).tasks.some(t=>t.taskId==='1'));
+  view.focusTask('0');
+  const rows=read(3).tasks;
+  assert.equal(rows.length,200);
+  assert.equal(rows.filter(t=>t.taskId==='0').length,1);
+});
+
 test('old active tasks stay visible, updates have a base and paging is snapshot-bound', () => {
   const tasks = Array.from({length: 325}, (_, i) => ({ taskId: String(i), status: i ? 'succeeded' : 'running' }));
   const view = new RemoteView('chief', true), receive = stateReceiver();

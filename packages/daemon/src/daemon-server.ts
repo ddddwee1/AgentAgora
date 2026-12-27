@@ -486,6 +486,9 @@ export class AgoraDaemonServer {
       }
       const current=this.workspaces.get(workspaceId)?.store.getSetting<string>('reset.generation')??'initial';
       const bound=peer.scopes.get(workspaceId);
+      if (req.method==='workspace.preferences' && p.operatorId!==undefined && p.operatorId!=='cli' &&
+        (!peer.operator || peer.attached!==workspaceId || p.expectedGeneration!==current || bound!==current))
+        busy('请在当前已配对的工作区管理偏好');
       if((bound && bound!==current) || (p.expectedGeneration!==undefined && p.expectedGeneration!==current))
         busy('工作区已重置，请重新连接');
       delete p.expectedGeneration;

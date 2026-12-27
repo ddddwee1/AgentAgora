@@ -1,3 +1,4 @@
+import { carriedPrompt, checkConstraints, userPaused } from '../reconcile/constraints.js';
 import { required, conflict, deny, fail, fields } from '../support.js';
 import { randomUUID } from 'node:crypto';
 import { AdapterCapabilityError, IsolationRequirementError, type AgentSessionProvider } from '@agora/adapters';
@@ -147,7 +148,8 @@ export class TurnDispatcher {
   }
 
   private blocked(task: StoredTask) {
-    return this.hooks.cancellingTasks.has(task.taskId) || this.host.store.predecessor(task.taskId)?.waiting ||
+    return userPaused(this.host.store,task) || !!checkConstraints(this.host.store,task) ||
+      this.hooks.cancellingTasks.has(task.taskId) || this.host.store.predecessor(task.taskId)?.waiting ||
       ['paused', 'cancelled', 'succeeded', 'needs_reconciliation'].includes(task.status);
   }
 
@@ -653,10 +655,11 @@ export class TurnDispatcher {
       // The engine started while the Daemon began to stop, or to upgrade: the turn waits, and nothing is lost.
       this.hooks.ensureReady();
 
+      const freshSession=prior!==bound && !bound.openResult.resumed;
       const resolvedPrompt = typeof input.prompt === 'function'
         ? input.prompt({
             taskId, taskRevision: attempt.taskRevision, attemptId, turnId, answeredUserInputs: deliveredUserInputs,
-            freshSession: prior !== bound && !bound.openResult.resumed,
+            freshSession,
             resumedGroups: new Set(claimedResumeIntentIds.map(id => store.getResumeIntent(id)!.waitGroupId)),
           })
         : input.prompt + formatHumanAnswersSuffix(deliveredUserInputs);
@@ -697,7 +700,12 @@ export class TurnDispatcher {
       }
 
       // Guard principal generation & resume target freshness, then atomically mark dispatched + lease newly arrived inbox messages!
+      let limits='';
       const extraInbox = store.transaction(() => {
+        const current=required(store.getTask(taskId),'Task',taskId);
+        if (current.assignee!==taskBefore.assignee || current.revision!==taskBefore.revision || userPaused(store,current))
+          conflict('TASK_CHANGED','任务已暂停或已变化，不能沿用旧派发');
+        limits=carriedPrompt(store,current,attemptId,freshSession);
         const latestPrincipal = store.getPrincipal(principal.agentId);
         if (!latestPrincipal?.active) {
           deny(`Assignee "${principal.agentId}" became inactive before dispatch`);
@@ -757,7 +765,7 @@ export class TurnDispatcher {
       const question = input.replyTo;
       const needsConfirmation = !question && !!store.getSetting('root') && !this.host.parallel.state(taskId)?.verify;
       const reportOnly = needsConfirmation && store.getSetting<number>('reportRetry:' + taskId) === attempt.taskRevision;
-      const prompt = appendInboxBodies(resolvedPrompt, leasedInbox) + (question ?
+      const prompt = appendInboxBodies(resolvedPrompt+limits, leasedInbox) + (question ?
         '\n本轮只答复协作者 ' + question.assignee + ' 的问题 ' + JSON.stringify(question.helper!.question) +
         '。直接用正文答复，原任务继续等待。可用 ask 咨询同伴后再答。需用户决定时用 blocked 加 user:true 提问。不得代替用户授权。' : needsConfirmation ?
         (reportOnly ? '\n本轮仅补交一次报告。上轮结束时没有收到报告。只用已有材料，不调用工具、不重跑任务、不改文件。' +
@@ -1196,6 +1204,7 @@ export class TurnDispatcher {
     agentId: string,
     input: {
       readonly waveId?: string;
+      readonly owner?: string;
       readonly readOnly?: boolean;
       readonly prompt: string | ((freshSession: boolean) => string);
       readonly scope?: string;
@@ -1309,6 +1318,7 @@ export class TurnDispatcher {
       // A direct chat can be explicitly read-only before the first delegation creates a Wave.
       const isReadOnly = input.readOnly || Boolean(input.waveId && store.getSetting('readOnly.wave:' + input.waveId));
       const isolationContext: SessionIsolationContext = {
+        owner:input.owner??(input.waveId?store.getSetting<string>('initiator:'+input.waveId):undefined),
         profile:isReadOnly ? 'coord_readonly' : 'coord',
         scopeId:(input.waveId ? 'wave:' + input.waveId : 'direct') + '|scopes:' + [...allowedCoordScopes].sort().join(','),
       };

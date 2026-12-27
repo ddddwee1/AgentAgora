@@ -85,7 +85,11 @@ export const ToolActivitySchema = z.object({
 export type ToolActivity = z.infer<typeof ToolActivitySchema>;
 
 export const TaskSchema = z.object({
+  waitsFor:z.array(z.string()).optional(),
+  workKind:z.string().optional(),
+  attention:z.object({execution:z.number(),worktree:z.number(),verify:z.boolean(),other:z.boolean(),inputs:z.boolean()}).optional(),
   goalTitle: z.string().optional(),
+  goalIssue:z.enum(['cancelled','planning_interrupted']).optional(),
   parentTaskId: z.string().optional(),
   followUp: z.string().optional(),
   summary: z.string().optional(),

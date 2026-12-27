@@ -303,11 +303,15 @@ export class WaitGroupEngine {
   pauseTask(actorKey: ActorKey, commandId: string, taskId: string): { readonly replayed: boolean; readonly paused: boolean } {
     const { replayed, result } = command(this.store, actorKey, commandId, 'task.pause', { taskId }, () => {
       const task = required(this.store.getTask(taskId), 'Task', taskId);
-      if (task.status === 'paused') return true;
+      if (task.status === 'paused') {
+        this.store.setSetting('userPaused:'+taskId,true);
+        return true;
+      }
       if (TERMINAL_FAILED_TASK_STATUSES.has(task.status) || task.status === 'succeeded') {
         return false;
       }
       const now = this.clock.now();
+      this.store.setSetting('userPaused:'+taskId,true);
       this.store.updateTask(taskId, {
         status: 'paused',
         prePauseStatus: task.status,
@@ -348,6 +352,7 @@ export class WaitGroupEngine {
             conflict('PROJECT_CHANGED','原项目已改变，无法恢复临时成员');
           store.upsertPrincipal({...p,generation:p.generation+1});
         }
+        store.setSetting('userPaused:'+taskId,undefined);
         store.setSetting('nextStep:'+taskId,'接续原目标，核对已经完成的工作和仍缺少的交付。');
         store.updateWave(task.waveId,{status:'running'});
         store.appendEvent('wave.status_changed',{waveId:task.waveId,previousStatus:'failed',status:'running'});
@@ -371,7 +376,13 @@ export class WaitGroupEngine {
         this.store.updateWaitGroup(group.waitGroupId,{originTurnEnded:true});
         return [this.evaluateWaitGroup(group.waitGroupId)];
       }
+      if (task.status==='needs_reconciliation') {
+        this.store.setSetting('userPaused:'+taskId,false);
+        this.store.updateTask(taskId,{pausedAt:null});
+        return [];
+      }
       if (task.status !== 'paused') return [];
+      this.store.setSetting('userPaused:'+taskId,undefined);
       const taskGroups = this.store.listWaitGroups({ taskId });
       let restoredStatus: TaskStatus = task.prePauseStatus ?? 'ready';
       if (restoredStatus === 'awaiting_human') {
