@@ -1,5 +1,5 @@
 import { executionTree, riskLabel, approvalParts, chatLayout, goalParts, goalWork, modelLoad, ownWords, rosterGroups, sameTitle, sections, sectionOf, taskGroups, taskTone, unseen } from './work.js';
-import { activityInfo, ago, compact, span, toolInfo, toolSummary } from './format.js';
+import { activityInfo, ago, compact, messageTime, span, toolInfo, toolSummary } from './format.js';
 import { show } from './show.js';
 import { chooseSession, stateReceiver } from './sync.js';
 import { bindEditor, chatDestination, completing, onlyReads, search, tidy } from './composer.js';
@@ -1859,6 +1859,13 @@ function welcome(n) {
       : div('choices', button(n.running ? '补充要求' : '开始对话', () => compose('auto'), 'secondary', 'chat'), button('查看模型', () => setTab('models'), 'secondary', 'sliders'))));
 }
 
+function messageStamp(at) {
+  const label = messageTime(at);
+  if (!label) return;
+  const date = new Date(at);
+  return attrs(el('time', 'messageTime', label), { datetime: date.toISOString(), title: date.toLocaleString() });
+}
+
 const copyTool = (text) => iconButton('copy', '复制这条消息', async ({ currentTarget: node }) => {
   try {
     await navigator.clipboard.writeText(text);
@@ -1903,25 +1910,28 @@ function renderChat(n) {
   if (!state.lines.length && !sent.length && !live) return [welcome(n)];
   // Each entry is a complete logical message or its current streaming draft.
   const layout = chatLayout(state.lines, state.dividers);
-  const look = modelFor(agent)?.engineKind + ' ' + n.role;
+  const look = modelFor(agent)?.engineKind + ' ' + n.role + ' ' + new Date().toDateString();
   const rows = reuseRows(state.lines.flatMap((line, i) => {
     const { kind, grouped } = layout[i], flags = grouped ? ' grouped' : '';
     if (kind === 'skip') return [];
-    return { id: kind + flags + look + '\n' + line, build: () => {
+    const at = state.timestamps?.[i];
+    return { id: kind + flags + look + ' ' + at + '\n' + line, build: () => {
+      const stamp = messageStamp(at);
       if (kind === 'event') {
         const [, event] = /turn\.(\w+)/.exec(line) ?? [];
-        return div('event' + (event === 'failed' ? ' failed' : ''), TURN_EVENTS[event] || '处理结束');
+        return div('event' + (event === 'failed' ? ' failed' : ''), TURN_EVENTS[event] || '处理结束', stamp);
       }
-      if (kind === 'mine') return div('message mine', div('bubble', markdown(ownWords(line)), div('messageTools', copyTool(ownWords(line)))));
-      if (kind === 'note') return div('message note', (line.startsWith('[NOTE] ') && changesView(line.slice(7), el)) || completionNote(line, el));
+      if (kind === 'mine') return div('message mine', div('bubble', markdown(ownWords(line)), stamp, div('messageTools', copyTool(ownWords(line)))));
+      if (kind === 'note') return div('message note', (line.startsWith('[NOTE] ') && changesView(line.slice(7), el)) || completionNote(line, el), stamp);
       const text = line.replace(/^\[FINAL[^\]]*\] /, '');
       return div('message theirs' + flags, !grouped && avatar(n),
-        div('bubble', !grouped && el('strong', '', name(agent)), markdown(text, line.startsWith('[FINAL')), div('messageTools', copyTool(text))));
+        div('bubble', !grouped && el('strong', '', name(agent)), markdown(text, line.startsWith('[FINAL')), stamp, div('messageTools', copyTool(text))));
     } };
   }));
   for (const entry of sent) {
     const arrived = !outbox.has(entry.id);
-    rows.push(div('message mine echo', div('bubble', markdown(entry.echo.words), !arrived && el('small', 'sending', detached ? '等待连接' : '发送中'))));
+    rows.push(div('message mine echo', div('bubble', markdown(entry.echo.words), messageStamp(entry.echo.at),
+      !arrived && el('small', 'sending', detached ? '等待连接' : '发送中'))));
   }
   if (live) {
     const quiet = !live.waiting && isQuiet(live);
@@ -1973,7 +1983,7 @@ function renderUpgrade() {
 // ── Views ────────────────────────────────────────────────────────────────────
 const newTask = () => button('新建任务', () => compose('auto'), 'secondary', 'plus');
 const TAB_VIEWS = {
-  chat: { rows: renderChat, data: (n) => [n, state.agent, state.lines, state.dividers, state.activity?.[agent], state.chatProgress, state.goal, modelFor(agent)] },
+  chat: { rows: renderChat, data: (n) => [n, state.agent, state.lines, state.timestamps, state.dividers, state.activity?.[agent], state.chatProgress, state.goal, modelFor(agent)] },
   tasks: { title: '执行面板', count: () => state.taskCount ?? state.tasks?.length ?? 0,
     actions: () => [state.canManagePrefs&&button('项目偏好',()=>preferencesPage(taskById(selectedTask)?.projectId),'secondary'),newTask()].filter(Boolean), rows: taskList,
     data: () => [state.tasks,state.goals,state.taskCount,state.taskSnapshotSeq,state.goal,state.models,state.activity,taskScope,taskFilter,selectedTask,executionPage] },
@@ -3043,7 +3053,7 @@ function takeHistory(b) {
   past.entries.unshift(...b.entries.map((entry, i) => {
     const [mark = ''] = /^#\d+  /.exec(entry) ?? [], line = entry.slice(mark.length), own = ownWords(line);
     return keyed(entry, div('historyItem' + (own === undefined ? '' : ' mine') + (dividers.has(i) ? ' continuation' : ''),
-      el('small', 'muted', mark.trim()), markdown(own ?? line, own === undefined)));
+      el('small', 'muted', mark.trim()), markdown(own ?? line, own === undefined), messageStamp(b.timestamps?.[i])));
   }));
   past.before = b.before;
   past.reading = false;

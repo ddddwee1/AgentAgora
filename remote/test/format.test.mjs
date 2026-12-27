@@ -1,8 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activityInfo, ago, compact, span, toolInfo, toolSummary } from '../public/format.js';
+import { activityInfo, ago, compact, messageTime, span, toolInfo, toolSummary } from '../public/format.js';
 
 const SEC = 1000, MIN = 60 * SEC, HOUR = 60 * MIN, DAY = 24 * HOUR;
+
+test('message times use the device calendar and old clients never get a made-up time', () => {
+  const today = new Date(2026, 0, 1, 3, 4, 5);
+  assert.equal(messageTime(today.getTime(), today), '03:04:05');
+  assert.equal(messageTime(new Date(2025, 11, 31, 23, 59, 59).getTime(), today), '2025-12-31 23:59:59');
+  for (const missing of [undefined, null, NaN, 1e18]) assert.equal(messageTime(missing, today), '');
+});
 
 test('activity stays scoped to the current goal and counts returns, never estimated completion', () => {
   const live = {waveId:'b',lastMessageAt:0,at:44*MIN,completedTools:135};

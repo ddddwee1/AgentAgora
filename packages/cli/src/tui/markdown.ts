@@ -192,7 +192,25 @@ export function planPreview(message: string): string | undefined {
   } catch { /* Fall back to the complete original. */ }
 }
 
-export function transcriptRows(message: string, width: number): TranscriptRow[] {
+// Keep timestamps outside the Markdown parser and measure them before scrolling.
+export function transcriptRows(message: string, width: number, createdAt?: number, today = new Date().toDateString()): TranscriptRow[] {
+  const rows = messageRows(message, width);
+  if (createdAt == null || width < 5) return rows;
+  const date = new Date(createdAt);
+  if (!Number.isFinite(date.getTime())) return rows;
+  const clock = date.toTimeString().slice(0, width < 8 ? 5 : 8);
+  const two = (n: number) => String(n).padStart(2, '0');
+  const stamp = today === date.toDateString() || width < 19 ? clock :
+    `${date.getFullYear()}-${two(date.getMonth()+1)}-${two(date.getDate())} ${clock}`;
+  const last = rows.at(-1)!;
+  const space = last.length ? '  ' : '';
+  if (displayWidth(rowText(last)) + space.length + stamp.length <= width)
+    rows[rows.length - 1] = [...last, {...muted, text: space + stamp}];
+  else rows.push([{...muted, text: stamp}]);
+  return rows;
+}
+
+function messageRows(message: string, width: number): TranscriptRow[] {
   const event = message.match(/^── turn\.(\w+)/)?.[1];
   if (event && events[event]) return [events[event]];
   if (message.startsWith('[NOTE] ') || message.startsWith('[DONE] ')) return wrap([{ text: message.slice(7) }], width);

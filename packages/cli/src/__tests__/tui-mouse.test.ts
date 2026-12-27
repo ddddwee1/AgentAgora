@@ -121,6 +121,38 @@ describe('terminal pointer and keyboard', () => {
     expect(t.store.remoteTranscript('chief').lines).toEqual(['› ' + body, '[FINAL] ' + source]);
   });
 
+  it('renders the original local time once per message across snapshots, drafts, duplicate words and history', async () => {
+    const t = await terminal();
+    const at = new Date(2022, 3, 8, 9, 5, 3).getTime();
+    const entry = {agentId:'chief', turnId:'older', workspaceSeq:3, text:'相同正文', createdAt:at};
+    const store = new TuiStreamStore({...t.snapshot, recentTurnOutputs:[entry]});
+    store.setViewport(56, 20);
+    const base = {workspaceId:'demo', daemonEpoch:1};
+    const user = {...base, workspaceSeq:2, eventType:'channel.message', createdAt:at-1000,
+      payload:{fromActor:'user:cli', toActor:'agent:chief', body:'问题'}};
+    const final = {...base, workspaceSeq:4, eventType:'turn.message_final', createdAt:at+5000,
+      payload:{agentId:'chief',turnId:'later',text:'相同正文'}};
+    store.prependHistoryEvents('chief',[user]);
+    store.scrollViewport(-Infinity);
+    for (const [i,delta] of ['第一段\n','第二段','。'].entries()) {
+      store.ingestTransientDelta({...base,turnId:'later',hostSessionId:'demo:chief',
+        deltaType:'message.delta',delta,timestamp:at+1000*(i+1)});
+      store.flushTransientDeltas();
+      expect(store.remoteTranscript('chief').timestamps).toEqual([at,at+1000]);
+    }
+    expect(store.getViewState().focusedLines.join('\n').match(/09:05:04/g)).toHaveLength(1);
+    store.ingestPersistentEvent(final);
+    const screen = store.getViewState().focusedLines.join('\n');
+    expect(screen).toContain('问题  2022-04-08 09:05:02');
+    expect(screen).toContain('相同正文  2022-04-08 09:05:03');
+    expect(screen).toContain('相同正文  2022-04-08 09:05:08');
+    expect(screen).not.toContain('09:05:04');
+    expect(store.remoteTranscript('chief').lines).toEqual(['[FINAL older] 相同正文','[FINAL] 相同正文']);
+    expect(store.remoteTranscript('chief').timestamps).toEqual([at,at+5000]);
+    expect(remoteHistory('chief',[user,final],0).timestamps).toEqual([at-1000,at+5000]);
+    expect(store.getViewState().focusedRows.at(-1)?.at(-1)?.dimColor).toBe(true);
+  });
+
   it('reassembles split fences, tracks rendered rows through scroll and reflows on resize', async () => {
     const t = await terminal();
     const store = new TuiStreamStore(t.snapshot, { maxCharsPerLine: 18 });
@@ -147,7 +179,7 @@ describe('terminal pointer and keyboard', () => {
     store.setViewport(12, 5);
     store.scrollViewport(-Infinity);
     expect(store.getViewState().focusedLines.every(line => displayWidth(line) <= 12)).toBe(true);
-    expect(store.getViewState().focusedLines.slice(-2)).toEqual(['final!', 'more']);
+    expect(store.getViewState().focusedLines.slice(-3)).toEqual(['final!', 'more', expect.stringMatching(/^\d\d:\d\d:\d\d$/)]);
     store.prependHistoryEvents('chief', [{
       workspaceSeq: 1, eventType: 'turn.message_final', workspaceId: 'demo', daemonEpoch: 1,
       createdAt: 1, payload: { agentId: 'chief', text: '## 记录' },
@@ -598,10 +630,11 @@ it('extracts an explicit late decision from a long reply without changing histor
   t.store.scrollViewport(-Infinity);
   expect(t.store.getViewState().focusedLines.join('')).toContain('补充材料');
   expect(remoteHistory('chief',[event],0).entries).toEqual(['#7  '+content]);
-  const big = {...event,workspaceSeq:8,payload:{...event.payload,turnId:'other',text:'很'.repeat(300000)}};
+  const big = {...event,workspaceSeq:8,createdAt:99,payload:{...event.payload,turnId:'other',text:'很'.repeat(300000)}};
   const page=remoteHistory('chief',[big,{...event,workspaceSeq:9}],0);
   expect(page.before).toBe(8);
   expect(page.entries).toEqual(['#9  '+content]);
+  expect(page.timestamps).toEqual([100]);
   expect(planPreview('[FINAL] ~~~md\n## 技术细节\n~~~')).toBeUndefined();
   expect(planPreview('› '+content)).toBeUndefined();
   expect(planPreview('[FINAL] 建议先试用。\n\n## 需要你决定\n\n重要风险。'+'说明'.repeat(900))).toBeUndefined();
@@ -669,7 +702,11 @@ describe('the redesigned screen', () => {
     await t.event('turn.terminal', { agentId: 'chief', turnId: 'one', finalText: '第一个回答', terminalType: 'turn.completed', mirrorsMessage: true });
     await t.event('channel.message', { fromActor: 'user:local', toActor: 'agent:chief', body: '第二个问题' });
     const lines = t.store.getViewState().focusedLines.map(line => line.trim());
-    expect(lines).toEqual(['› 第一个问题', '● 开始处理', '第一个回答', '✓ 本轮结束', '', '› 第二个问题']);
+    expect(lines).toEqual([
+      expect.stringMatching(/^› 第一个问题  \d\d:\d\d:\d\d$/), '● 开始处理',
+      expect.stringMatching(/^第一个回答  \d\d:\d\d:\d\d$/), '✓ 本轮结束', '',
+      expect.stringMatching(/^› 第二个问题  \d\d:\d\d:\d\d$/),
+    ]);
   });
 
   it('keeps the header in one row and what waits for the user in sight', async () => {

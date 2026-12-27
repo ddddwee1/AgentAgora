@@ -1,6 +1,17 @@
 // How times and amounts read. Whole units only: a label that counts the seconds of an hour draws the eye for nothing.
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 
+// The host sends epoch milliseconds. Use the reader's local calendar, including in history.
+export function messageTime(at, now = new Date()) {
+  if (!Number.isFinite(at)) return '';
+  const date = new Date(at);
+  if (!Number.isFinite(date.getTime())) return '';
+  const clock = date.toTimeString().slice(0, 8);
+  if (date.toDateString() === now.toDateString()) return clock;
+  const two = n => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${two(date.getMonth()+1)}-${two(date.getDate())} ${clock}`;
+}
+
 /** A length of time: 42 秒, 8 分钟, 3 小时 12 分, 2 天 4 小时. */
 export function span(ms) {
   const t = Math.max(0, ms);

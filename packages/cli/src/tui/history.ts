@@ -2,6 +2,7 @@ import type { PersistentWorkspaceEvent } from '@agora/protocol';
 
 export interface TranscriptMessage {
   text: string;
+  createdAt?: number;
   turnId?: string;
 }
 
@@ -19,14 +20,14 @@ export function dividerIndices(messages: readonly TranscriptMessage[]) {
 export function conversationPage(agentId: string, events: readonly PersistentWorkspaceEvent[]) {
   const messages = new Map<string, string>();
   const result: (TranscriptMessage & { seq: number })[] = [];
-  for (const { eventType, payload: p, workspaceSeq: seq } of events) {
+  for (const { eventType, payload: p, workspaceSeq: seq, createdAt } of events) {
     if (eventType === 'channel.message' && p.toActor === 'agent:' + agentId &&
         String(p.fromActor).startsWith('user:') && typeof p.body === 'string') {
-      result.push({ seq, text: '› ' + p.body });
+      result.push({ seq, createdAt, text: '› ' + p.body });
       continue;
     }
     if (eventType === 'channel.message' && p.scopeId === 'project:' + agentId.split('/')[0] &&
-        String(p.body).startsWith('[ORG_REORG')) result.push({ seq, text: String(p.body) });
+        String(p.body).startsWith('[ORG_REORG')) result.push({ seq, createdAt, text: String(p.body) });
     if (p.agentId !== agentId) continue;
     const text = eventType === 'task.start_failed' ? p.message :
       eventType === 'turn.message_final' ? p.text :
@@ -35,7 +36,7 @@ export function conversationPage(agentId: string, events: readonly PersistentWor
     const turn = String(p.turnId ?? '');
     if (turn && messages.get(turn) === text) continue;
     if (turn) messages.set(turn, text);
-    result.push({ seq, text, turnId: turn });
+    result.push({ seq, createdAt, text, turnId: turn });
   }
   return result;
 }
@@ -69,6 +70,6 @@ export function remoteHistory(agent: string, events: readonly PersistentWorkspac
     entries.push(size <= left ? line : line.slice(0, 128_000) + '…（记录过长，已截断）');
     left -= size;
   }
-  const dividers = dividerIndices(page.slice(page.length - entries.length));
-  return {entries: entries.reverse(), dividers, before};
+  const shown = page.slice(page.length - entries.length);
+  return {entries: entries.reverse(), timestamps: shown.map(m => m.createdAt), dividers: dividerIndices(shown), before};
 }

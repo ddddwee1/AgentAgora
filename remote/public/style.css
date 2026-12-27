@@ -1242,6 +1242,17 @@ main {
   background: var(--mine-bg);
 }
 .message.mine .markdown { color: var(--text); }
+.messageTime {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.message.mine .messageTime { text-align: right; }
+.event .messageTime { margin-top: 0; }
 .message.echo .bubble { animation: arrive 0.2s var(--ease); }
 .sending {
   display: block;
@@ -2333,7 +2344,7 @@ dialog::backdrop { background: var(--overlay); animation: fade 0.18s; }
 @media (hover: hover) {
   .replyDetails > summary:hover { background: var(--raised-2); }
 }
-.message.note { padding: 4px 0 8px calc(var(--av) + 12px); }
+.message.note { flex-direction: column; gap: 0; padding: 4px 0 8px calc(var(--av) + 12px); }
 .message.note > .literal:not(.long) { font: 13px/1.6 var(--sans); color: var(--muted); }
 .replyDetails.completion { min-width: 0; margin: 0; }
 .replyDetails.completion > summary { max-width: 100%; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }

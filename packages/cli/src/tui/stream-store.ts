@@ -269,7 +269,7 @@ export class TuiStreamStore {
     for (const out of snapshot.recentTurnOutputs ?? []) {
       const agentId = out.agentId ?? 'system';
       if (!this.sessionLines.get(agentId)?.some(line => line.seq === out.workspaceSeq)) {
-        this.appendLines(agentId, '[FINAL ' + out.turnId + '] ' + out.text, { seq: out.workspaceSeq, turnId: out.turnId });
+        this.appendLines(agentId, '[FINAL ' + out.turnId + '] ' + out.text, { seq: out.workspaceSeq, turnId: out.turnId, createdAt: out.createdAt });
       }
     }
 
@@ -319,28 +319,29 @@ export class TuiStreamStore {
       this.scheduler = p.scheduler as PoolStatusSnapshot;
     }
 
+    const stamp = { seq: ev.workspaceSeq, createdAt: ev.createdAt };
     if (ev.eventType === 'worktree.blocked') {
-      this.note('chief', '工作副本已暂停 · ' + p.taskId + ' · ' + p.worktreeId + ' · ' + p.issue);
+      this.note('chief', '工作副本已暂停 · ' + p.taskId + ' · ' + p.worktreeId + ' · ' + p.issue, false, false, ev.createdAt);
       return;
     }
     if (ev.eventType.startsWith('upgrade.')) {
       const info = ev.eventType === 'upgrade.resuming' ? '升级后继续执行' :
         ev.eventType === 'upgrade.settled' ? '续跑结果 · ' + String(p.status) : '续跑失败 · ' + String(p.message);
-      this.note('chief', info + ' · ' + String(p.waveId));
+      this.note('chief', info + ' · ' + String(p.waveId), false, false, ev.createdAt);
       return;
     }
     if (ev.eventType === 'model.selection_required' || ev.eventType === 'model.changed') {
       const summary = p.message ?? (String(p.from) + ' → ' + String(p.to) + ' · ' + String(p.reason));
-      this.note(String(p.agentId), String(summary));
+      this.note(String(p.agentId), String(summary), false, false, ev.createdAt);
       return;
     }
     if (ev.eventType === 'channel.message' && String(p.body).startsWith('[ORG_REORG') && String(p.scopeId).startsWith('project:')) {
       for (const member of this.principals.filter(m => 'project:' + m.projectId === p.scopeId))
-        this.appendLines(member.agentId, String(p.body), { seq: ev.workspaceSeq });
+        this.appendLines(member.agentId, String(p.body), stamp);
       this.emitPriority();
     }
     if (ev.eventType === 'channel.message' && String(p.fromActor).startsWith('user:')) {
-      this.appendLines(String(p.toActor ?? 'agent:chief').replace(/^agent:/, ''), '› ' + String(p.body), { seq: ev.workspaceSeq });
+      this.appendLines(String(p.toActor ?? 'agent:chief').replace(/^agent:/, ''), '› ' + String(p.body), stamp);
       return this.emitPriority();
     }
     if (ev.eventType === 'org.project_created' || ev.eventType === 'org.worker_created') {
@@ -445,14 +446,15 @@ export class TuiStreamStore {
           // The final may correct or complete a truncated stream. Replace that
           // draft only, leaving earlier Codex commentary items and user notes intact.
           const duplicate = turnId && previous?.turnId === turnId && previous.text === text;
-          this.appendLines(agentId, duplicate ? '' : '[FINAL] ' + text, { seq: ev.workspaceSeq, turnId });
+          this.appendLines(agentId, duplicate ? '' : '[FINAL] ' + text, { ...stamp, turnId });
           this.lastFinal.set(agentId, { turnId, text });
         }
         if (ev.eventType === 'turn.terminal') {
           this.activity.delete(agentId);
           this.closedTurns.set(agentId, turnId);
           this.runningAgents.delete(agentId);
-          this.appendLines(agentId, `── ${String(p.terminalType ?? 'turn.terminal')} ──`);
+          this.appendLines(agentId, `── ${String(p.terminalType ?? 'turn.terminal')} ──`,
+            { createdAt: p.terminalType === 'turn.completed' ? undefined : ev.createdAt });
           const node = this.orgNodes.find((n) => n.agentId === agentId);
           const heldForReconciliation = p.pool === 'execution' && p.outcomeUnknown === true;
           if (node && !p.scheduler && !heldForReconciliation) {
@@ -518,23 +520,23 @@ export class TuiStreamStore {
     const focusedId = this.getFocusedAgentId();
     let treeChanged = false;
 
-    const byTurn = new Map<string, { agentId: string; chunks: string[] }>();
+    const byTurn = new Map<string, { agentId: string; chunks: string[]; createdAt: number }>();
     let focused = false;
     for (const d of batch) {
       const agentId = agentIdFromHostSession(d.hostSessionId);
       if (this.runningAgents.has(agentId) && d.timestamp>=(this.activity.get(agentId)?.at??0))
         this.noteProgress(agentId, d.phase ?? '正在回复', d.timestamp);
-      const entry = byTurn.get(d.turnId) ?? { agentId, chunks: [] };
+      const entry = byTurn.get(d.turnId) ?? { agentId, chunks: [], createdAt: d.timestamp };
       entry.chunks.push(d.delta);
       byTurn.set(d.turnId, entry);
     }
 
-    for (const [turnId, { agentId, chunks }] of byTurn) {
+    for (const [turnId, { agentId, chunks, createdAt }] of byTurn) {
       if (!this.sessionLines.has(agentId) && !this.orgNodes.some(n => n.agentId === agentId)) {
         this.ensureNodeForAgent(agentId);
         treeChanged = true;
       }
-      this.appendLines(agentId, chunks.join(''), { turnId });
+      this.appendLines(agentId, chunks.join(''), { turnId, createdAt });
       focused ||= agentId === focusedId;
     }
 
@@ -567,13 +569,13 @@ export class TuiStreamStore {
     const missing = conversationPage(agentId, events).filter(({ seq }) => !known.has(seq));
     if (!missing.length) return 0;
     const first = live.find(({ seq }) => seq !== undefined);
-    for (const { seq, text, turnId } of missing) {
+    for (const { seq, text, turnId, createdAt } of missing) {
       if (first && (seq > first.seq! || (seq === first.seq && !first.partial))) {
         const shown = /^(?:› |\[ORG_REORG)/.test(text) ? text : '[FINAL' + (turnId && ' ' + turnId) + '] ' + text;
-        live.splice(placeOf(seq, live), 0, ...this.fragments(shown, { seq, turnId }));
+        live.splice(placeOf(seq, live), 0, ...this.fragments(shown, { seq, turnId, createdAt }));
       } else {
         const cut = history.findIndex((message) => message.seq === seq);
-        history.splice(cut < 0 ? placeOf(seq, history) : cut, cut < 0 ? 0 : 1, { text: '[HIST #' + seq + '] ' + text, seq, turnId });
+        history.splice(cut < 0 ? placeOf(seq, history) : cut, cut < 0 ? 0 : 1, { text: '[HIST #' + seq + '] ' + text, seq, turnId, createdAt });
       }
     }
     // Bound total history storage, keeping whole messages instead of clipping each answer to one line.
@@ -612,8 +614,8 @@ export class TuiStreamStore {
   }
 
   assessProposal?:{agent:string;command:string};
-  note(agentId: string, text: string, waveReceipt = false, localOnly=false): void {
-    this.appendLines(agentId, (waveReceipt ? '[DONE] ' : '[NOTE] ') + text,{},localOnly);
+  note(agentId: string, text: string, waveReceipt = false, localOnly=false, createdAt=Date.now()): void {
+    this.appendLines(agentId, (waveReceipt ? '[DONE] ' : '[NOTE] ') + text, {createdAt}, localOnly);
     this.emitPriority();
   }
 
@@ -634,6 +636,7 @@ export class TuiStreamStore {
     const messages = this.messages(agentId, 160,true);
     return {
       lines: messages.map(m => m.text),
+      timestamps: messages.map(m => m.createdAt ?? null),
       dividers: dividerIndices(messages),
     };
   }
@@ -713,6 +716,7 @@ export class TuiStreamStore {
     const spans: typeof this.spans = [];
     const latest = live.at(-1)?.text.startsWith('── turn.') ? live.at(-2) : live.at(-1);
     const messages = [...history, ...live];
+    const today = new Date().toDateString();
     let start: number | undefined;
     const divider = [{ text: '┄'.repeat(Math.min(48, this.viewportWidth || this.maxCharsPerLine)), dimColor: true }];
     for (const [i, entry] of messages.entries()) {
@@ -725,11 +729,12 @@ export class TuiStreamStore {
       const first = rows.length;
       if (continuesTurn(messages, i)) rows.push(divider);
       const message = entry.text;
-      let layout = this.layoutCache.get(message) ?? next.get(message);
+      const key = entry.createdAt == null ? message : today + ':' + entry.createdAt + '\0' + message;
+      let layout = this.layoutCache.get(key) ?? next.get(key);
       if (!layout) {
         const preview = planPreview(message);
         layout = {foldable: !!preview, rows: transcriptRows(message!==this.expanded && preview ? preview : message,
-          this.viewportWidth || this.maxCharsPerLine)};
+          this.viewportWidth || this.maxCharsPerLine, entry.createdAt, today)};
       }
       if (layout.foldable) {
         if (layout.rows[0]) layout.rows[0].fold=message;
@@ -742,7 +747,7 @@ export class TuiStreamStore {
           }
         }
       }
-      next.set(message, layout);
+      next.set(key, layout);
       for (const row of layout.rows) rows.push(row);
       // Blank rows at its end can differ between a running reply and its final text.
       let body = rows.length;
@@ -810,13 +815,13 @@ export class TuiStreamStore {
     this.focusedIndex = previous && index >= 0 ? index : Math.min(this.focusedIndex, Math.max(0, this.orgNodes.length - 1));
   }
 
-  private fragments(text: string, { seq, turnId, join }: Omit<Fragment, 'text'>): Fragment[] {
+  private fragments(text: string, { seq, turnId, join, createdAt }: Omit<Fragment, 'text'>): Fragment[] {
     // Keep the marker and the body together when paging the transcript, even for a long wave.
-    if (text.startsWith('[DONE] ')) return [{ text, seq, turnId }];
+    if (text.startsWith('[DONE] ')) return [{ text, seq, turnId, createdAt }];
     const lines: Fragment[] = [], limit = this.maxCharsPerLine;
     for (const line of text ? text.split('\n') : []) {
       for (let start = 0; start < Math.max(1, line.length); start += limit) {
-        lines.push({ text: line.slice(start, start + limit), join, seq, turnId });
+        lines.push({ text: line.slice(start, start + limit), join, seq, turnId, createdAt });
         join = '';
       }
       join = '\n';
@@ -860,7 +865,7 @@ export class TuiStreamStore {
     this.scrollOffset = Math.max(0, now - next - this.viewportHeight);
   }
 
-  private appendLines(agentId: string, text: string, { seq, turnId }: Pick<Fragment, 'seq' | 'turnId'> = {}, localOnly=false): void {
+  private appendLines(agentId: string, text: string, { seq, turnId, createdAt }: Pick<Fragment, 'seq' | 'turnId' | 'createdAt'> = {}, localOnly=false): void {
     let lines = this.sessionLines.get(agentId) ?? [];
     const browsing = this.scrollOffset > 0 && this.getFocusedAgentId() === agentId;
     const place = browsing ? this.readingPlace(agentId) : undefined;
@@ -878,8 +883,10 @@ export class TuiStreamStore {
       const tail = lines.pop()!;
       text = tail.text + text;
       join = tail.join;
+      // A streaming draft keeps the time of its first chunk until the final event replaces it.
+      createdAt = tail.createdAt ?? createdAt;
     }
-    for (const line of this.fragments(text, { seq, turnId, join })) lines.push(localOnly ? {...line,localOnly} : line);
+    for (const line of this.fragments(text, { seq, turnId, join, createdAt })) lines.push(localOnly ? {...line,localOnly} : line);
     this.sessionLines.set(agentId, lines);
     this.evict(agentId, lines, browsing);
     if (place) this.keepReading(agentId, place);
@@ -940,8 +947,8 @@ function placeOf(seq: number, messages: readonly Message[]): number {
 
 function assemble(lines: readonly Fragment[]): Message[] {
   const messages: Message[] = [];
-  for (const { text, join, turnId, seq, partial } of lines) {
-    if (join === undefined || !messages.length) messages.push({ text, turnId, seq, partial });
+  for (const { text, join, turnId, seq, partial, createdAt } of lines) {
+    if (join === undefined || !messages.length) messages.push({ text, turnId, seq, partial, createdAt });
     else messages[messages.length - 1]!.text += join + text;
   }
   return messages;
