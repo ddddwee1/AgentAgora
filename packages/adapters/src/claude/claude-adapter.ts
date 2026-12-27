@@ -40,6 +40,7 @@ import {
 import {
   CLAUDE_FILE_TOOLS,
   CLAUDE_SIGN_IN_VARIABLES,
+  bashExitCode,
   claudeSignIn,
   CLAUDE_OPEN_TOOLS,
   CLAUDE_MEMBER_TOOLS,
@@ -51,11 +52,13 @@ import {
   contextTokens,
   contextWindow,
   gitRules,
+  isSshPipeline,
   projectInstructions,
   mapSessionUsage,
   mapTurnUsage,
   refusal,
   sessionRules,
+  sshPipelineFailed,
   toolOutput,
 } from './claude-event-mapper.js';
 import { logFailure } from '@agora/protocol';
@@ -80,7 +83,7 @@ interface PendingClaudeRequest extends PendingApprovalBase {
 interface ActiveClaudeTurn extends StdioActiveTurn {
   /** Messages of this turn, by id, that the engine has not settled yet. */
   readonly open: Map<string, string | undefined>;
-  readonly tools: Map<string, { readonly name: string; readonly source: 'native' | 'mcp' }>;
+  readonly tools: Map<string, { readonly name: string; readonly source: 'native' | 'mcp'; readonly sshPipeline: boolean }>;
   usage?: TokenUsageBreakdown;
   /** The last error the engine named, on a reply or a retry. */
   error?: string;
@@ -101,8 +104,8 @@ interface ClaudeSessionState extends StdioSessionState<ActiveClaudeTurn, Pending
  * to nothing: the CLI uses its stored sign-in, as when the user runs it.
  *
  * Each session is one `claude -p` process. Its settings, the Agora MCP server and the system prompt reach it on stdin in
- * the first message, so that the member's token never shows in the process list. Bash runs in Claude Code's sandbox;
- * native file tools have separate rules and stdio MCP processes keep their own Seatbelt guard.
+ * the first message, so that the member's token never shows in the process list. Bash defaults to Claude Code's sandbox.
+ * Native file tools have separate rules and stdio MCP processes keep their own Seatbelt guard.
  */
 export class ClaudeCodeAdapter extends StdioSessionProviderBase<
   ClaudeCodeAdapterOptions,
@@ -167,16 +170,18 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
       mcpServers: mapMcpServersToClaude(input.mcpServers),
       settings: {
         sandbox: {
-          enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, failIfUnavailable: true,
+          // Keep the default permission mode and no blanket Bash grant. Explicit requests to run
+          // outside the sandbox go to the stdio permission callback for an Agora decision.
+          enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: true, failIfUnavailable: true,
           filesystem: {
             ...(readOnly ? input.temporaryDirectory && {allowWrite:[input.temporaryDirectory]} : { allowWrite: extraRoots }),
             denyRead: protectedPaths,
             denyWrite: readOnly ? [cwd, ...protectedPaths] : protectedPaths,
           },
-          // The network is open, as it is to Codex: the sandbox keeps a member's writes in its copy, not its requests.
+          // This opens destinations on the proxy. It does not permit direct SSH sockets.
           network: { allowedDomains: ['*'] },
-          // So are credentials such as SSH keys and those of cloud command lines, as with Codex. Claude Code's own sign-in
-          // is not among them: the files above, and the variables that carry it.
+          // Keep SSH and cloud credentials available in the sandbox, with Claude's own sign-in
+          // files and environment variables protected separately.
           credentials: { preset: 'none', envVars: CLAUDE_SIGN_IN_VARIABLES.map((name) => ({ name, mode: 'deny' })) },
         },
         permissions: {
@@ -280,7 +285,7 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
     const found = this.lookupPendingApproval(hostSessionId, ref);
     if (!found || found.pending.questions) return 'stale';
     const choice = typeof decision === 'string' ? decision : decision.optionId;
-    const rules = sessionRules(found.pending.suggestions);
+    const rules = sessionRules(found.pending.toolName, found.pending.suggestions);
     let result: JsonObject;
     if (choice === 'deny') result = { behavior: 'deny', message: '用户拒绝了这次操作。' };
     else if (choice === 'allow_once') result = { behavior: 'allow', updatedInput: found.pending.input };
@@ -363,7 +368,8 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
             active.accumulatedText = '';
           } else if (block.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string') {
             const source = block.name.startsWith('mcp__') ? 'mcp' as const : 'native' as const;
-            active.tools.set(block.id, { name: block.name, source });
+            active.tools.set(block.id, { name: block.name, source,
+              sshPipeline: block.name === 'Bash' && isSshPipeline(block.input) });
             active.queue.push({ ...base, type: 'tool.started', toolCallId: block.id, toolName: block.name, source, input: block.input });
           }
         }
@@ -377,11 +383,15 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
           if (!tool) continue;
           active.tools.delete(block.tool_use_id);
           const output = toolOutput(block.content);
+          const providerStatus = block.is_error === true ? 'error' : 'ok';
+          const exitCode = tool.name === 'Bash' && providerStatus === 'error' && output ? bashExitCode(output) : undefined;
+          const failed = providerStatus === 'error' || (tool.sshPipeline && output && sshPipelineFailed(output));
           active.queue.push({
             ...base, type: 'tool.completed', toolCallId: block.tool_use_id, toolName: tool.name, source: tool.source,
-            status: block.is_error === true ? 'error' : 'ok',
+            status: failed ? 'error' : 'ok', providerStatus,
+            ...(exitCode !== undefined ? { exitCode } : {}),
             ...(output !== undefined ? { output } : {}),
-            ...(block.is_error === true && output ? { errorMessage: output.slice(0, 500) } : {}),
+            ...(failed && output ? { errorMessage: output.slice(0, 500) } : {}),
           });
         }
         return;
@@ -455,6 +465,10 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
     }
     const toolName = asNonEmptyString(request.tool_name) ?? 'unknown';
     const input = asRecord(request.input) ?? {};
+    if (toolName === 'Bash' && !asString(input.command)?.trim()) {
+      deny('Bash 审批需要完整命令。');
+      return;
+    }
     const refused = refusal(toolName, input, session.cwd, session.writableRoots, session.readOnly);
     if (refused) {
       deny(refused);
@@ -467,9 +481,9 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
     }
     // A host the open network did not cover yet: open for the rest of the session, as Codex sessions are.
     if (toolName === 'SandboxNetworkAccess') {
+      const rules = sessionRules(toolName, asRecords(request.permission_suggestions));
       session.transport.respondResult(id, { behavior: 'allow', updatedInput: input,
-        ...(sessionRules(asRecords(request.permission_suggestions)).length
-          ? { updatedPermissions: sessionRules(asRecords(request.permission_suggestions)) } : {}) });
+        ...(rules.length ? { updatedPermissions: rules } : {}) });
       return;
     }
     const ref = makeApprovalRef(session, active.turnId, id);

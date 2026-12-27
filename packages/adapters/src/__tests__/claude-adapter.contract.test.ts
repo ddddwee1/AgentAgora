@@ -114,7 +114,7 @@ describe('ClaudeCodeAdapter', () => {
         args: ['-p', expect.stringContaining('/operator'), '/usr/bin/node', 'bridge.js'],
         env: { AGORA_AGENT_TOKEN: KEY }, alwaysLoad: true } },
       settings: {
-        sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, failIfUnavailable: true,
+        sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: true, failIfUnavailable: true,
           network: { allowedDomains: ['*'] },
           // Credentials are readable, as to Codex, the keychain too: all but the files and variables of Claude Code's own sign-in.
           credentials: { preset: 'none', envVars: expect.arrayContaining([{ name: 'CLAUDE_CODE_OAUTH_TOKEN', mode: 'deny' },
@@ -195,14 +195,16 @@ describe('ClaudeCodeAdapter', () => {
     await adapter.closeSession('ws-1:core/a');
   });
 
-  it('reports tool calls and lets the user decide a command that needs approval', async () => {
+  it.each([false, true])('limits Bash approvals to one call, including outside the sandbox (%s)', async outside => {
     let decision: JsonObject | undefined;
+    const input = { command: 'ssh build-host uname', description: 'Check the build host',
+      ...(outside && { dangerouslyDisableSandbox: true }) };
     const { spawnFn } = claudeCli((conn, msg) => {
       if (isUser(msg)) {
-        conn.send({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'touch a.txt' } }] }, parent_tool_use_id: null });
+        conn.send({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input }] }, parent_tool_use_id: null });
         conn.send({ type: 'control_request', request_id: 'perm-1', request: { subtype: 'can_use_tool', tool_name: 'Bash',
-          input: { command: 'touch a.txt', description: 'Create a.txt' }, description: 'Create a.txt', tool_use_id: 'toolu_1',
-          permission_suggestions: [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'touch a.txt' }], behavior: 'allow', destination: 'localSettings' }] } });
+          input, description: input.description, tool_use_id: 'toolu_1',
+          permission_suggestions: [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'ssh *' }], behavior: 'allow', destination: 'localSettings' }] } });
         (conn as { uuid?: unknown }).uuid = msg.uuid;
       }
       if (msg.type === 'control_response') {
@@ -213,15 +215,18 @@ describe('ClaudeCodeAdapter', () => {
     });
     const adapter = new ClaudeCodeAdapter({ spawnFn, env: {} });
     await open(adapter);
-    const events = await collect(adapter.startTurn('ws-1:core/a', { turnId: 't1', prompt: 'Make a.txt.' }), (ev) => {
-      if (ev.type === 'approval.requested') void adapter.respondApproval('ws-1:core/a', ev.ref, 'allow_session');
+    let broad: Promise<string> | undefined;
+    const events = await collect(adapter.startTurn('ws-1:core/a', { turnId: 't1', prompt: 'Check the host.' }), (ev) => {
+      if (ev.type !== 'approval.requested') return;
+      broad = adapter.respondApproval('ws-1:core/a', ev.ref, 'allow_session');
+      void adapter.respondApproval('ws-1:core/a', ev.ref, 'allow_once');
     });
     const approval = events.find((e) => e.type === 'approval.requested');
-    expect(approval).toMatchObject({ kind: 'command', command: 'touch a.txt', summary: 'touch a.txt', cwd: CWD,
-      options: [{ id: 'allow_once' }, { id: 'allow_session', scope: 'session' }, { id: 'deny' }] });
-    // A rule for the session only: nothing is written to the user's settings files.
-    expect(decision).toEqual({ behavior: 'allow', updatedInput: { command: 'touch a.txt', description: 'Create a.txt' },
-      updatedPermissions: [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'touch a.txt' }], behavior: 'allow', destination: 'session' }] });
+    expect(approval).toMatchObject({ kind: 'command', command: input.command, summary: input.command, cwd: CWD,
+      options: [{ id: 'allow_once' }, { id: 'deny' }] });
+    expect(!!approval?.outsideSandbox).toBe(outside);
+    expect(await broad).toBe('unmatched_option');
+    expect(decision).toEqual({ behavior: 'allow', updatedInput: input });
     expect(events.filter((e) => e.type.startsWith('tool.'))).toMatchObject([
       { type: 'tool.started', toolCallId: 'toolu_1', toolName: 'Bash', source: 'native' },
       { type: 'tool.completed', toolCallId: 'toolu_1', toolName: 'Bash', status: 'ok' },
@@ -233,7 +238,37 @@ describe('ClaudeCodeAdapter', () => {
     await adapter.closeSession('ws-1:core/a');
   });
 
-  it('refuses by itself an edit outside the copy and any edit in a read-only session, and lets every session go online', async () => {
+  it('recognizes masked SSH failures per call without inventing a pipeline exit code', async () => {
+    const diagnostic = 'ssh: connect to host build-host port 22: Operation not permitted';
+    const warning = 'Control socket connect(socket): Operation not permitted';
+    const cases = [
+      { command: 'ssh build-host uname 2>&1 | head -n 2', content: warning+'\n'+diagnostic },
+      { command: '/usr/bin/ssh build-host pwd | tail', content: warning+'\nconnected' },
+      { command: 'cat test.log | head', content: diagnostic },
+      { command: 'set -o pipefail; ssh build-host pwd | head', content: 'Exit code 255\n'+diagnostic, error: true },
+      { command: 'echo "Exit code 1"', content: 'Exit code 1' },
+      { command: 'ssh build-host true || echo skipped', content: diagnostic+'\nskipped' },
+    ];
+    const { spawnFn } = claudeCli((conn, msg) => {
+      if (!isUser(msg)) return;
+      conn.send({ type:'assistant', message:{content:cases.map(({command}, i)=>
+        ({type:'tool_use', id:String(i), name:'Bash', input:{command}}))} });
+      conn.send({ type:'user', message:{content:cases.map(({content,error}, i)=>
+        ({type:'tool_result', tool_use_id:String(i), content, is_error:!!error})).reverse()} });
+      result(conn,[String(msg.uuid)]);
+    });
+    const adapter = new ClaudeCodeAdapter({ spawnFn, env: {} });
+    await open(adapter);
+    const events=await collect(adapter.startTurn('ws-1:core/a',{turnId:'t1',prompt:'Test reports.'}));
+    const ends=events.filter(e=>e.type==='tool.completed').reverse();
+    expect(ends.map(e=>e.status)).toEqual(['error','ok','ok','error','ok','ok']);
+    expect(ends[0]).toMatchObject({providerStatus:'ok',status:'error'});
+    expect(ends[3]).toMatchObject({providerStatus:'error',exitCode:255});
+    expect(ends.filter(e=>e.exitCode!==undefined)).toHaveLength(1);
+    await adapter.closeSession('ws-1:core/a');
+  });
+
+  it('refuses missing Bash commands and unsafe edits, and lets every session use the proxy', async () => {
     const answers: JsonObject[] = [];
     const ask = (conn: FakeServerConnection, id: string, tool: string, input: JsonObject, suggestions: JsonObject[] = []) =>
       conn.send({ type: 'control_request', request_id: id, request: { subtype: 'can_use_tool', tool_name: tool, input,
@@ -243,13 +278,15 @@ describe('ClaudeCodeAdapter', () => {
         if (isUser(msg)) {
           ask(conn, 'a', 'Write', { file_path: '/srv/elsewhere.txt', content: 'x' });
           ask(conn, 'b', 'SandboxNetworkAccess', { host: 'example.com' }, [{ type: 'addRules', behavior: 'allow', destination: 'localSettings',
-            rules: [{ toolName: 'SandboxNetworkAccess', ruleContent: 'example.com' }] }]);
+            rules: [{ toolName: 'SandboxNetworkAccess', ruleContent: 'example.com' }] },
+            { type: 'addRules', behavior: 'allow', rules: [{toolName:'Bash',ruleContent:'ssh *'}] }]);
           ask(conn, 'c', 'Edit', { file_path: CWD + '/src/a.ts', old_string: 'a', new_string: 'b' });
+          ask(conn, 'd', 'Bash', { command: '  ', description: 'Check host', dangerouslyDisableSandbox: true });
           (conn as { uuid?: unknown }).uuid = msg.uuid;
         }
         if (msg.type === 'control_response') {
           answers.push({ mode, ...(msg.response as JsonObject) });
-          if (answers.filter((a) => a.mode === mode).length === 3) result(conn, [(conn as { uuid?: string }).uuid!]);
+          if (answers.filter((a) => a.mode === mode).length === 4) result(conn, [(conn as { uuid?: string }).uuid!]);
         }
       });
       const adapter = new ClaudeCodeAdapter({ spawnFn, env: {} });
@@ -263,6 +300,7 @@ describe('ClaudeCodeAdapter', () => {
     }
     const denied = (mode: string, id: string) => answers.find((a) => a.mode === mode && a.request_id === id)?.response as JsonObject;
     expect(denied('yolo', 'a')).toMatchObject({ behavior: 'deny', message: expect.stringContaining('工作副本') });
+    for (const mode of ['yolo','plan']) expect(denied(mode,'d')).toMatchObject({behavior:'deny'});
     // The network opens for the session, without asking anybody and without writing the user's settings.
     for (const mode of ['yolo', 'plan']) expect(denied(mode, 'b')).toEqual({ behavior: 'allow', updatedInput: { host: 'example.com' },
       updatedPermissions: [{ type: 'addRules', behavior: 'allow', destination: 'session', rules: [{ toolName: 'SandboxNetworkAccess', ruleContent: 'example.com' }] }] });

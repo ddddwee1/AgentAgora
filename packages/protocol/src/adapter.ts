@@ -213,6 +213,7 @@ export const AgoraEventSchema = z.discriminatedUnion('type', [
     kind: ApprovalKindSchema,
     summary: z.string(),
     ...properties(() => z.string().optional(), 'command', 'cwd', 'reason'),
+    outsideSandbox: z.boolean().optional(),
     options: z.array(ApprovalOptionPreviewSchema).default([]),
     rawParams: z.unknown().optional(),
   }),

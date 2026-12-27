@@ -405,6 +405,7 @@ export class SessionRegistry {
         ? '可联网核验。对本机和获准的远端环境仅做只读检查。项目源码和 Git 禁写，测试临时文件仅使用本任务的 TMPDIR，禁用项目内缓存，不得改动环境。'
         : '可联网核验。对本机和获准的远端环境仅做只读检查，不改文件或环境。'),
       binding.engineKind === 'agy-acp' && '仅对用户授权的 SSH 类命令，首次调用 run_command 即用 BypassSandbox=true 请求单次执行，单独运行。其他联网命令在沙箱内运行。',
+      binding.engineKind === 'claude-code' && '仅对用户已授权的 SSH、SCP、SFTP 或经 SSH 的 rsync，使用 Bash 的 dangerouslyDisableSandbox=true 单独申请本次执行。其他命令留在沙箱内。保留 SSH 退出状态，避免用 head 等管道掩盖失败，必要时先设 set -o pipefail。拒绝后不得重试。',
     ].filter(Boolean).join('\n');
 
     // A worktree is an exclusive execution scope, never a second writable root beside the checkout.

@@ -179,10 +179,13 @@ export function approvalOptions(sessionRules: boolean): ApprovalOptionPreview[] 
   ];
 }
 
-/** Rules that the engine suggests for "allow for session", kept to this session: never written to the user's files. */
-export function sessionRules(suggestions: readonly JsonObject[]): JsonObject[] {
+/** Claude can reuse a Bash allow rule even when the next call opts out of the sandbox.
+ * Only persist suggestions for the specific non-shell tool that requested them. */
+export function sessionRules(toolName: string, suggestions: readonly JsonObject[]): JsonObject[] {
+  if (toolName === 'Bash') return [];
   return suggestions
-    .filter((s) => s.type === 'addRules' && Array.isArray(s.rules) && s.behavior === 'allow')
+    .filter((s) => s.type === 'addRules' && s.behavior === 'allow' && Array.isArray(s.rules) &&
+      s.rules.length > 0 && s.rules.every(rule => asRecord(rule)?.toolName === toolName))
     .map((s) => ({ ...s, destination: 'session' }));
 }
 
@@ -198,6 +201,7 @@ export function mapPermissionRequest(
   const summary = toolName.startsWith('mcp__')
     ? 'MCP Tool ' + toolName.slice(5).replace('__', '.')
     : command ?? (file ? toolName + ' ' + file : title ?? toolName);
+  const outside = toolName === 'Bash' && input.dangerouslyDisableSandbox === true;
   const reason = asNonEmptyString(request.decision_reason);
   return {
     type: 'approval.requested',
@@ -207,9 +211,10 @@ export function mapPermissionRequest(
     kind: approvalKind(toolName),
     summary,
     ...(command !== undefined ? { command } : {}),
+    ...(outside && { outsideSandbox: true }),
     cwd: ctx.cwd,
-    ...(reason ? { reason } : {}),
-    options: approvalOptions(sessionRules(asRecords(request.permission_suggestions)).length > 0),
+    ...(reason && reason !== 'dangerouslyDisableSandbox' ? { reason } : {}),
+    options: approvalOptions(sessionRules(toolName, asRecords(request.permission_suggestions)).length > 0),
     // The core reads the files of a change from these locations.
     rawParams: { toolName, ...(file ? { toolCall: { locations: [{ path: file }] } } : {}) },
     timestamp: Date.now(),
@@ -354,6 +359,25 @@ export function classifyFailure(error: string | undefined, subtype: string, rese
       message: 'Claude Code 达到本轮上限，回复未完成。请核对已有操作后再试。' };
   return { code: 'CLAUDE_TURN_FAILED', nativeStatus: error ?? subtype, retriable: false,
     message: 'Claude Code 未完成本轮回复。请核对已有操作后再试。' };
+}
+
+// Diagnostic only. Remember a boolean, not the command or its arguments.
+export function isSshPipeline(input: unknown): boolean {
+  const command = asString(asRecord(input)?.command);
+  return !!command && /(?:^|[;&\n])\s*(?:\/[\w./-]+\/)?(?:ssh|scp|sftp|rsync)\s[^\n]*(?<!\|)\|(?!\|)/.test(command);
+}
+
+/** A successful head/tail can hide an earlier SSH error. Only recognize a terminal
+ * OpenSSH diagnostic. A control-socket warning alone can precede a successful fallback. */
+export function sshPipelineFailed(output: string): boolean {
+  const last = output.trimEnd().split('\n').at(-1) ?? '';
+  return /^(?:ssh: (?:connect to host \S+ port \d+: .+|Could not resolve hostname \S+: .+)|Connection (?:closed|reset) by \S+ port \d+|\S+@\S+: Permission denied \([^)]+\)\.?)$/.test(last);
+}
+
+/** Only a failed Bash tool carries a trusted exit-code preamble. */
+export function bashExitCode(output: string): number | undefined {
+  const value = /^Exit code ([1-9]\d{0,2})(?:\r?\n|$)/.exec(output)?.[1];
+  return value && Number(value) <= 255 ? Number(value) : undefined;
 }
 
 /** What a tool returned, as text, kept short. */

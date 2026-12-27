@@ -1335,13 +1335,14 @@ export class AgoraOrchestrator {
     const command = (event.kind === 'command' || event.kind === 'other') && !!event.command?.trim();
     const missing = !command && (event.command !== undefined ||
       (event.kind === 'command' && !/^(?:Run mcp_|MCP Tool )/.test(event.summary)));
-    const outside = automatic && !!session?.readOnlySession && (event.kind === 'file_change' || missing);
-    const ask = !automatic || outside;
+    const readOnlyReview = automatic && !!session?.readOnlySession && (event.kind === 'file_change' || missing);
+    const ask = !automatic || readOnlyReview;
     const approval = this.approvalHub.recordNativeToolApproval({
       attemptId, hostSessionId, nativeRef: event.ref,
       // The user decides about what will run, not about the title that the engine gave it.
-      summary: (outside ? '只读会话申请在沙箱外执行 · ' : '') +
-        (ask || (session?.readOnlySession && command) ? approvalText(event, files, hostSessionId.slice(this.workspaceId.length + 1)) : event.summary),
+      summary: (readOnlyReview ? '只读会话申请在沙箱外执行 · ' : '') +
+        (ask || event.outsideSandbox || (session?.readOnlySession && command)
+          ? approvalText(event, files, hostSessionId.slice(this.workspaceId.length + 1)) : event.summary),
       options: event.options, timeoutMs: this.approvalTimeoutMs,
     });
     // Nobody answered the last question of this turn in time. Do not let every further one wait as well.
@@ -1673,6 +1674,7 @@ function approvalText(event: Extract<AgoraEvent, { type: 'approval.requested' }>
   const clip = (text: string, size: number) => text.length > size ? text.slice(0, size - 1) + '…' : text;
   // The command is shown whole: what runs is what is decided. The engine's own words are kept short.
   return [(agentId ? agentId + ' · ' : '') + main,
+    event.outsideSandbox && '执行范围 沙箱外，使用本机账号权限',
     main !== title && title !== 'Run command: ' + main && '说明 ' + clip(title, 400),
     event.cwd && !title.includes(event.cwd) && '目录 ' + clip(event.cwd, 400),
     event.reason && event.reason !== title && '理由 ' + clip(event.reason, 800),

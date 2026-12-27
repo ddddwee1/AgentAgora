@@ -2,23 +2,25 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import { AgyAcpAdapter } from '@agora/adapters';
+import { AgyAcpAdapter, ClaudeCodeAdapter } from '@agora/adapters';
+import { createFakeSpawn } from '../../../adapters/src/__tests__/fake-stdio-process.js';
 import { openWorkspace, UserWorkspace } from '../index.js';
 import { git } from './reliability-fixtures.js';
 import { installAcpEngine } from './stand-in-engine.js';
 
-function workspace(approvalTimeoutMs = 60_000, runtime = '{}') {
+function workspace(approvalTimeoutMs = 60_000, runtime = '{}', claude?: ClaudeCodeAdapter) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-ask-')));
   const root = join(dir, 'repo');
   mkdirSync(root);
+  const worker = claude ? 'claude-code, model: claude-opus-5-6' : 'agy-acp';
   writeFileSync(join(root, 'agora.config.yaml'), 'runtime: ' + runtime + '\nprojects:\n  core:\n    rootDir: .\n    pm: { adapter: agy-acp }\n' +
-    '    workers: { a: { adapter: agy-acp }, b: { adapter: agy-acp } }\nchief: { adapter: agy-acp }\n');
+    '    workers: { a: { adapter: ' + worker + ' }, b: { adapter: agy-acp } }\nchief: { adapter: agy-acp }\n');
   git(root, 'init', '-b', 'dev'); git(root, 'add', '.'); git(root, 'commit', '-m', 'initial');
   // The adapter keeps the settings of each session below the home directory.
   vi.stubEnv('HOME', dir);
   const engine = installAcpEngine(dir);
   const org = openWorkspace({ workspaceId: 'ask', rootDir: root, dbPath: join(dir, 'state.sqlite'), configFile: join(root, 'agora.config.yaml'),
-    providers: { 'agy-acp': new AgyAcpAdapter({ command: engine.command }) }, approvalTimeoutMs });
+    providers: { 'agy-acp': new AgyAcpAdapter({ command: engine.command }), ...(claude && { 'claude-code': claude }) }, approvalTimeoutMs });
   onTestFinished(async () => { await org.shutdown(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); });
   const user = new UserWorkspace(org);
   let n = 0;
@@ -28,6 +30,50 @@ function workspace(approvalTimeoutMs = 60_000, runtime = '{}') {
 const command = (line: string) => ({ title: line, kind: 'execute', rawInput: { CommandLine: line, BypassSandbox: true } });
 
 describe('a command outside the engine sandbox', () => {
+  it.each([
+    { mode: 'yolo', readOnly: false }, { mode: 'yolo', readOnly: true }, { mode: 'plan', readOnly: false },
+  ])('routes Claude SSH through the workspace policy ($mode, readOnly=$readOnly)', async ({ mode, readOnly }) => {
+    const input = { command: 'ssh build-host uname', dangerouslyDisableSandbox: true };
+    let decision: unknown, uuid: unknown, marker = '', prompt = '';
+    const { spawnFn } = createFakeSpawn((conn, msg) => {
+      if (msg.type === 'control_request') {
+        prompt = (msg.request as {appendSystemPrompt:string}).appendSystemPrompt;
+        conn.send({ type:'control_response', response:{ subtype:'success', request_id:msg.request_id,
+          response:{ sandbox_enabled:true, models:[{value:'claude-opus-5-6'}] } } });
+      } else if (msg.type === 'user') {
+        uuid = msg.uuid;
+        marker = (msg.message as {content:string}).content.match(/\[\[agora:done:[^\]]+\]\]/)?.[0] ?? '';
+        conn.send({ type:'assistant', message:{ content:[{type:'tool_use',id:'ssh',name:'Bash',input}] } });
+        conn.send({ type:'control_request', request_id:'permission', request:{
+          subtype:'can_use_tool',tool_name:'Bash',input,tool_use_id:'ssh',decision_reason:'dangerouslyDisableSandbox',
+        } });
+      } else if (msg.type === 'control_response') {
+        decision = (msg.response as {response:unknown}).response;
+        conn.send({ type:'user', message:{content:[{type:'tool_result',tool_use_id:'ssh',is_error:mode==='plan'}]} });
+        conn.send({ type:'result', subtype:'success', result:'done\n'+marker, user_message_uuids:[uuid] });
+      }
+    });
+    const {org,say,approvals}=workspace(60_000, '{defaultPermissionMode: '+mode+'}', new ClaudeCodeAdapter({spawnFn,env:{}}));
+    const turn=say({projectId:'core',worker:'a',readOnly});
+    if (mode==='plan') {
+      await vi.waitFor(()=>expect(approvals()[0]?.decisionState).toBe('pending'));
+      expect(decision).toBeUndefined();
+      await org.decideApproval('user:cli','reject-ssh',{approvalId:approvals()[0]!.approvalId,decision:'deny'});
+    }
+    await turn;
+    expect(prompt).toContain('dangerouslyDisableSandbox=true');
+    expect(prompt).not.toContain('BypassSandbox');
+    expect(prompt).toContain('pipefail');
+    expect(approvals()).toHaveLength(1);
+    expect(approvals()[0]?.summary).toContain(input.command);
+    expect(approvals()[0]?.summary).toContain('沙箱外，使用本机账号权限');
+    if (mode==='plan') expect(decision).toMatchObject({behavior:'deny'});
+    else {
+      expect(approvals()[0]).toMatchObject({decidedBy:'user:auto',decision:'allow_once'});
+      expect(decision).toEqual({behavior:'allow',updatedInput:input});
+    }
+  });
+
   it('allows each command in ordinary Chief chat without granting a permanent permission', async () => {
     const {engine, say, approvals} = workspace(500);
     engine.plan({asks:[command('python3 check.py'),command('python3 verify.py')]});
