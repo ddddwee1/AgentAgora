@@ -69,7 +69,7 @@ export class RoleScopedMcpRouter {
       library:role!=='chief' && (offline || exchange || hasLibrary(parallel ? task.targetDir ?? undefined :
         store.getProject(task.projectId)?.rootDir, org.workspaceId, task.projectId)),
       repoWrite:task.repoWrite, verify, frozen, checks:taskChecks(store,task,readOnly), saveDocument:org.canSaveDocument(agentId,task),
-      commit:!readOnly && task.repoWrite !== false && (verify || !!store.getSetting('narrowScope:'+task.taskId) || !!parallel),
+      commit:!readOnly && task.repoWrite!==false && (role!=='chief' || !!task.targetDir),
     });
   }
 
@@ -319,11 +319,12 @@ export class RoleScopedMcpRouter {
       }
 
       case 'agora_commit': return (async () => {
-        // Git commits beside the Daemon, hooks included. The receipt is recorded once it has finished.
+        // Git commits beside the daemon with hooks disabled. Record the receipt only after it finishes.
         const request = { actorKey, commandId, commandType: 'delivery.commit', payload: args };
         const earlier = store.lookupIdempotentCommand(request);
         if (earlier.found) return earlier.result;
-        const result = await org.commitCurrentTask(principal, Array.isArray(args.files) ? args.files : [], String(args.message ?? ''));
+        const result = await org.commitCurrentTask(principal, Array.isArray(args.files) ? args.files : [],
+          String(args.message ?? ''), {includeExisting:args.includeExisting===true});
         store.transaction(() => store.recordIdempotentCommand({ actorKey, commandId, commandType: 'delivery.commit',
           payloadHash: earlier.payloadHash, response: result }));
         return result;

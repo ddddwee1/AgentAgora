@@ -409,7 +409,8 @@ export async function observeCheckout(cwd: string, signal?: AbortSignal) {
       if (!path || !path.startsWith(prefix)) return null;
       paths.add(path.slice(prefix.length));
     }
-    return {head: oid && /^[0-9a-f]{40,64}$/.test(oid) ? oid : undefined, paths};
+    const branch=records.find(s=>s.startsWith('# branch.head '))?.slice('# branch.head '.length);
+    return {head: oid && /^[0-9a-f]{40,64}$/.test(oid) ? oid : undefined, branch, paths};
   } catch { return null; }
 }
 

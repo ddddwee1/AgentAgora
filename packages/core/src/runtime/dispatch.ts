@@ -601,6 +601,7 @@ export class TurnDispatcher {
       if (targetDir && store.getSetting('root')) {
         const initial = await observeCheckout(targetDir, activeExec.abortController.signal);
         activeExec.baseCommit = initial?.head;
+        if (initial) activeExec.commitBase={head:initial.head,branch:initial.branch};
         activeExec.initialChanges = initial?.paths ?? null;
       }
 

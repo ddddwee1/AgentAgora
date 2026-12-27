@@ -377,6 +377,68 @@ it('allows PM local commits with the task lock and protects edits from before th
   expect(git('status', '--porcelain')).toContain('?? existing.txt');
 });
 
+it.each(['direct','scoped'] as const)('lets a writable %s Worker commit only named reviewed changes from earlier work',async route=>{
+  const a=await setup(route==='scoped');
+  const git=(...args:string[])=>execFileSync('git',args,{cwd:a.repo,encoding:'utf8'}).trim();
+  const write=(path:string,text:string)=>writeFileSync(join(a.repo,path),text);
+  git('init','-b','main');
+  git('config','user.name','Tester');
+  git('config','user.email','qa@example.test');
+  for(const path of ['tracked','remove','user','private'])write(path,'original');
+  git('add','.');
+  git('commit','-qm','baseline');
+  write('tracked','reviewed');
+  rmSync(join(a.repo,'remove'));
+  write('new file','reviewed');
+  write('user','staged');
+  git('add','user');
+  write('private','keep');
+  const auth=new AgentTokenAuthority('test-reviewed-commit');
+  const router=new RoleScopedMcpRouter(a.org,auth);
+  const errors:unknown[]=[];
+  let calls=0;
+  a.turns.mockImplementation(async c=>{
+    const id=c.hostSessionId.split(':')[1]!;
+    if (id==='chief') {
+      if(!c.prompt.includes('acceptedResults=')) a.collaborate(id,{action:'delegate',agent:'owner',scopeDir:'app',
+        text:'commit only the reviewed files',required:true});
+    } else try {
+      calls++;
+      const token=auth.issue(a.org.store.getPrincipal(id)!);
+      const tool=router.listToolsForToken(token).find(t=>t.name==='agora_commit');
+      expect(tool?.inputSchema.properties).toMatchObject({includeExisting:{type:'boolean'}});
+      expect(a.open.mock.calls.at(-1)![0].systemPrompt).toContain('includeExisting:true');
+      const commit=async(files:string[],includeExisting:unknown=true,commandId?:string)=>
+        router.callTool(token,'agora_commit',{files,message:'reviewed',includeExisting,commandId});
+      await expect(commit(['tracked'],false)).rejects.toThrow(/includeExisting/);
+      await expect(commit(['tracked'],'true')).rejects.toThrow(/true/);
+      await expect(commit(['../outside'])).rejects.toThrow();
+      await expect(commit(['.git/config'])).rejects.toThrow();
+      await expect(commit(['tracked','user'])).rejects.toThrow(/staged/);
+      const receipt=await commit(['tracked','remove'],true,'first');
+      expect(receipt).toMatchObject({commit:git('rev-parse','HEAD')});
+      expect(await commit(['tracked','remove'],true,'first')).toEqual(receipt);
+      expect(git('show','--format=','--name-only','HEAD').split('\n').sort()).toEqual(['remove','tracked']);
+      await commit(['new file']);
+      expect(git('show','--format=','--name-only','HEAD')).toBe('new file');
+      git('switch','-qc','other');
+      await expect(commit(['private'])).rejects.toThrow(/HEAD/);
+      git('switch','-q','main');
+      expect(git('show','HEAD:user')).toBe('original');
+      expect(git('diff','--cached','--name-only')).toBe('user');
+      expect(git('diff','--name-only')).toBe('private');
+    } catch(e){errors.push(e);}
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done'});
+  });
+  const result=await a.cli('auto','local commit',...(route==='scoped'?['--chief']:['--project','p','--worker','named']));
+  expect(errors).toEqual([]);
+  expect(result.code,result.err).toBe(0);
+  expect(calls).toBe(1);
+  expect(git('rev-list','--count','HEAD')).toBe('3');
+  const commits=a.org.store.listEventsPage(0,a.org.store.getLatestWorkspaceSeq(),200).events.filter(e=>e.eventType==='delivery.committed');
+  expect(commits.map(e=>e.payload.includeExisting)).toEqual([true,true]);
+});
+
 it('commits only named local changes and keeps unrelated staged work untouched', async () => {
   const a = await setup();
   const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Tester', '-c', 'user.email=qa@example.test', ...args],
@@ -1469,6 +1531,8 @@ it.each(['plan','read-only'] as const)('propagates %s to helper reviews and prot
       expect(a.org.store.listDirectoryLocks()).toEqual([]);
       const tools=router.listToolsForToken(token).map(t=>t.name);
       for (const name of ['agora_configure','agora_commit','agora_check']) expect(tools).not.toContain(name);
+      const commit=async()=>router.callTool(token,'agora_commit',{files:['existing.txt'],message:'no',includeExisting:true});
+      await expect(commit()).rejects.toMatchObject({code:'POLICY_FORBIDDEN'});
       expect(()=>router.callTool(token,'agora_configure',{action:'create',agent:'main/new'})).toThrow();
       if (id==='chief' && !ctx.prompt.includes('acceptedResults=')) {
         a.collaborate(id,{action:'review',members:[{id:'reader',adapter:'codex-app-server'}],text:'inspect',required:true});

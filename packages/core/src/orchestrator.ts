@@ -1020,7 +1020,7 @@ export class AgoraOrchestrator {
     finally { exec.check=undefined; }
   }
 
-  commitCurrentTask(principal: AgentPrincipal, files: string[], message: string) {
+  commitCurrentTask(principal: AgentPrincipal, files: string[], message: string, options:{includeExisting?:boolean}={}) {
     const caller = this.policyGate.assertPrincipalActive(principal);
     const exec = [...this.sessions.activeTaskExecutions.values()].find(e => e.agentId === caller.agentId && e.turnDispatched);
     const task = exec && this.store.getTask(exec.taskId);
@@ -1031,7 +1031,13 @@ export class AgoraOrchestrator {
     }
     // A private copy holds nobody else's work. Its earlier turns are part of the same task.
     const others = this.parallel.state(task.taskId)?.requested ? new Set<string>() : exec.initialChanges;
-    return this.worktreeManager.commitAttempt(caller.agentId, exec.attemptId, exec.targetDir, others, files, message);
+    const include=options.includeExisting===true && files.some(file=>others.has(file));
+    return this.worktreeManager.commitAttempt(caller.agentId,exec.attemptId,exec.targetDir,others,files,message,
+      include ? {existing:exec.commitBase} : {}).then(result=>{
+        // Keep the original base for delivery accounting, even after multiple local commits.
+        if (exec.commitBase) exec.commitBase={...exec.commitBase,head:result.commit};
+        return result;
+      });
   }
 
   hasProvider(kind: EngineKind): boolean {

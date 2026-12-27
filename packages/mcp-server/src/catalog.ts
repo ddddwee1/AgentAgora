@@ -38,7 +38,8 @@ const library = (sync:boolean) => tool('agora_library',
     scope:choices('shared','project','local'),path:'string',ref:'string',projectId:'string'});
 const check = (names:string[]) => tool('agora_check','运行已登记的本机检查，干净版本可复用。长检查传 background:true，结束本轮后接续，或同名同步收取。offset=0 读本任务最近检查日志，不重跑。勿轮询。',
   {name:choices(...names),fresh:'boolean',background:'boolean',offset:'integer',limit:'integer'},['name']);
-const commit = tool('agora_commit','仅提交本任务指定文件，保留已有改动。',{files:strings,message:'string'},['files','message']);
+const commit = tool('agora_commit','已获授权的本地提交直接用此工具，无需 git add。files 逐个列出当前目录相对文件名。默认保护本轮前的改动，已核对且授权纳入时加 includeExisting:true。不含已暂存文件，不推送。',
+  {files:strings,message:'string',includeExisting:'boolean'},['files','message']);
 const proof = tool('agora_handoff','提交本次合并版本的检查结果和证据。',
   {action:choices('submit_artifact'),versionRef:'string',evidence:'string',checksPassed:'boolean'},
   ['action','versionRef','evidence','checksPassed']);

@@ -620,6 +620,16 @@ agora worktree list --project web
 agora worktree discard <副本 ID>
 ```
 
+持有仓库写锁的 Worker、PM 和 Chief 可以直接用 `agora_commit` 完成本地提交，无需先执行 `git add`。独立子仓库可在委派时用 `scopeDir` 指定仓库根目录。
+
+共享目录默认保护本轮开始前的改动。若任务要求提交已经审阅的改动，成员可在核对后传 `includeExisting:true`，同时逐项列出授权文件。例子如下。
+
+```json
+{"files":["src/app.ts","src/app.test.ts"],"message":"Update form validation","includeExisting":true}
+```
+
+该选项在分支或 HEAD 变化时会停止。所选文件含已暂存改动时会拒绝整次提交，其他文件的暂存状态不变。工具不提供推送或改写历史的选项。
+
 独立副本只在本地保存并合并。普通共享目录的提交只处理明确列出的文件。推送远端、创建 PR、覆盖或丢弃用户改动仍需用户明确授权。
 
 `agora changes` 显示改动的前 1 MiB，超出时注明总大小，完整内容在项目目录用 `git diff` 查看。网页最多显示约 900 KB，超出时同样注明。Agora 运行 Git 时不执行仓库的钩子，`.git/hooks`、husky、pre-commit 等都一样：钩子是项目里的脚本，或会调用项目里的脚本，成员能改动它们，而它们会在沙箱外、以 Daemon 的权限运行。提交前要做的检查请登记为检查脚本（见上文），由你确认后运行。`agora commit` 被 Git 拒绝时（例如签名失败），文件保持原样，新文件仍是未跟踪状态，回复中附上 Git 的输出。提交和合并在 Daemon 之外运行，其间其他工作区照常工作。提交和合并最多运行 10 分钟，超时后 Git 和它启动的程序一起停止。提交没有完成时不会提交任何内容，回复会提醒你核对；其间有别的提交改动了 HEAD 时，本次提交不算完成，回复中给出新的 HEAD；提交已完成而 Git 迟迟没有结束时，提交照常有效，回复中注明。同一个目录里的提交依次进行，多位成员同时提交时互不干扰。所选文件没有改动时，`agora commit` 直接说明，不运行 Git。

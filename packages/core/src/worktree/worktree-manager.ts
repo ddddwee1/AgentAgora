@@ -140,6 +140,13 @@ interface MergeReceipt {
   readonly conflictedFiles: readonly string[];
 }
 
+type CommitOptions = {
+  readonly unchanged?: boolean;
+  readonly finishing?: boolean;
+  /** The task explicitly selected previously dirty files. Bind that selection to this checkout. */
+  readonly existing?: {readonly head?:string; readonly branch?:string};
+};
+
 export class WorktreeManager {
   readonly worktreeBaseDir: string;
   private readonly store: WorkspaceStateStore;
@@ -758,12 +765,13 @@ export class WorktreeManager {
    * of them has a change left once it is its turn, nothing is committed and the result says so.
    */
   async commitAttempt(agentId: string, attemptId: string, cwd: string, initial: Set<string>, files: string[], message: string,
-    options: { readonly unchanged?: boolean; readonly finishing?: boolean } = {}) {
+    options: CommitOptions = {}) {
     const lock = this.store.listDirectoryLocks().find(l=>l.attemptId===attemptId && l.targetDir===resolve(cwd));
     if (lock?.status !== 'held' || lock.attemptId !== attemptId || lock.holderAgentId !== agentId ||
         lock.workspaceId !== this.store.workspaceId) throw new PolicyForbiddenError('This attempt does not hold the project lock');
     const task = this.store.getTask(lock.taskId)!;
-    if (files.some(f => initial.has(f))) throw new PolicyForbiddenError('Selected files already had changes when the attempt started');
+    if (!options.existing && files.some(f=>initial.has(f)))
+      throw new PolicyForbiddenError('Selected files already had changes when the attempt started. 已核对且获准提交这些已有改动时，逐项指定 files 并传 includeExisting:true，无需 git add。');
     return this.commitPaths(cwd, task.projectId, files, message, formatAgentActorKey(agentId), options);
   }
 
@@ -804,7 +812,7 @@ export class WorktreeManager {
   }
 
   private async commitPaths(cwd: string, projectId: string, files: string[], message: string, actor: string,
-    options: { readonly unchanged?: boolean; readonly finishing?: boolean } = {}) {
+    options: CommitOptions = {}) {
     if (!files.length || !message.trim() || files.some(f => typeof f !== 'string' || !f.trim() ||
       f.startsWith('/') || f.split('/').some(s => !s || s === '.' || s === '..' || s === '.git'))) {
       invalid('INVALID_COMMIT', 'Specify individual project-relative paths and a commit message');
@@ -813,7 +821,7 @@ export class WorktreeManager {
   }
 
   private async commitNow(cwd: string, projectId: string, files: string[], message: string, actor: string,
-    options: { readonly unchanged?: boolean } = {}) {
+    options: CommitOptions = {}) {
     const git = (...args: string[]) => gitAsync(cwd, ['--literal-pathspecs', ...args]);
     // Asked first: with nothing to commit, Git itself would show what changed, and look into submodules to do so.
     if (!await gitRaw(cwd, ['--literal-pathspecs', 'status', '--porcelain', '-z', '--untracked-files=all', '--', ...files])) {
@@ -829,6 +837,13 @@ export class WorktreeManager {
       conflict('STAGED_CHANGES', 'Selected files contain staged user changes');
     const newFiles = (await git('ls-files', '--others', '--exclude-standard', '-z', '--', ...files)).split('\0').filter(Boolean);
     const before = await probeGitAsync(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+    if (options.existing) {
+      // Inside the checkout's commit queue, before touching the index.
+      const branch=await probeGitAsync(cwd,['symbolic-ref','--quiet','HEAD']);
+      if (!options.existing.branch || branch!=='refs/heads/'+options.existing.branch ||
+          before!==(options.existing.head??null))
+        conflict('COMMIT_BASE_CHANGED','分支或 HEAD 已变化。请重新核对版本和指定文件后再开一轮提交。');
+    }
     if (newFiles.length) await git('add', '--intent-to-add', '--', ...newFiles);
     // New files that no commit took go back to untracked. Left as intended additions, they made the user's `git stash` fail.
     const untrack = async () => {
@@ -888,7 +903,8 @@ export class WorktreeManager {
       }
     }
     const commit = await git('rev-parse', 'HEAD');
-    this.store.appendEvent('delivery.committed', { projectId, files, commit, actor });
+    this.store.appendEvent('delivery.committed', { projectId, files, commit, actor,
+      ...(options.existing && {includeExisting:true}) });
     return { projectId, files, commit, ...(note && { note }) };
   }
 

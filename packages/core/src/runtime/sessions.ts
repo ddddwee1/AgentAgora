@@ -95,6 +95,7 @@ export interface ActiveTaskExecution extends ActiveCoordinationExecution {
   checks?: Map<string, Pick<import('./checks.js').CheckResult, 'ok' | 'version'>>;
   sharedCheckout?: boolean;
   baseCommit?: string;
+  commitBase?: {head?:string; branch?:string};
   initialChanges?: Set<string> | null;
   readonly targetDir: string | null;
   readonly attemptId: string;
@@ -388,6 +389,8 @@ export class SessionRegistry {
       ].filter(Boolean).join('\n') : roleInstructions(freshPrincipal, binding.systemPrompt),
       contextTaskId && !isConsultTask && '任务中进度不算交付。未完请在本轮继续做，确需换轮用 agora_collaborate(action=continue,text=下一步)，受阻用 blocked 提问，先由委派人答复。涉及用户决策或授权须逐级询问，不能代替用户同意。taskIds 仅确认派单。只有 agora_context(view=tasks) 返回 phase=running 才能报告已启动。必要结果会自动送达，勿轮询。',
       !isConsultTask && !setupOnly && '独立任务分次派单，谁先交付就先推进，不追加 wait。仅联合验收等确有依赖时一起等。复用同版本调查、构建和检查，复审聚焦改动与遗留风险。共享资源按需声明，别名勿含敏感信息。按文件分工，共用文件先约定一人整合。scopeDir 相同可并行，父子目录排队。远端实验和临时构建传 repoWrite:false。需独立分支且允许本地提交才用 worktree:true。',
+      task && writeDir && automatic && !readOnlySession &&
+        '授权本地提交用 agora_commit，直接列文件，无需 git add。已获授权并逐项核对本轮前的改动时加 includeExisting:true。不得夹带无关改动。子仓库用 scopeDir 指到仓库根目录。',
       task?.helper?.focusDir && '只读关注目录 '+JSON.stringify(task.helper.focusDir)+'。不授予写权限。',
       task?.helper?.reviewOf && '独立评审材料 '+JSON.stringify(task.helper.reviewOf)+'。请用 agora_context 读取此 evidenceRef 并复核实际版本。',
       coordinatingChief &&
