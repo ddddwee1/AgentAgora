@@ -1,3 +1,22 @@
+// A saved share is a preference, not an extra session. Only the exact ID
+// may restore a draft or delivery state, even if a workspace is shared again.
+export function chooseSession(list, resume, last) {
+  const original = list.find(s => s.id === resume?.host);
+  if (original) return original.id;
+  const available = list.filter(s => !s.restarting);
+  const same = available.filter(s => s.workspace === resume?.workspace);
+  if (same.length === 1) return same[0].id;
+  const previous = list.find(s => s.id === last);
+  if (previous) return previous.id;
+  // Older pages only recorded the ID. Prefer the most recently opened live
+  // share when that ID is gone. First visits retain the relay's ordering.
+  if (resume?.host || last) {
+    const newest = available.reduce((best, s) => !best || s.since > best.since ? s : best, undefined);
+    if (newest) return newest.id;
+  }
+  return (available[0] ?? list[0])?.id;
+}
+
 // Only render a complete snapshot or a patch based on the current revision.
 // A new full snapshot resets the receiver after reconnect or a view switch.
 export function stateReceiver() {

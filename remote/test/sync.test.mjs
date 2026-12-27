@@ -6,7 +6,37 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { RemoteBatch, RemoteView, stateFrames } from '../../packages/cli/dist/tui/remote-state.js';
 import { WorkspaceStateStore } from '../../packages/core/dist/index.js';
-import { stateReceiver } from '../public/sync.js';
+import { chooseSession, stateReceiver } from '../public/sync.js';
+import { createOutbox } from '../public/outbox.js';
+
+test('a removed share cannot pin the selector to a missing ID, even after an empty list or reload', () => {
+  const first = { id: 'first', workspace: 'other', since: 1 };
+  const fresh = { id: 'fresh', workspace: 'project', since: 2 };
+  const next = { id: 'next', workspace: 'third', since: 3 };
+  const resume = { host: 'gone', workspace: 'project', agent: 'main/old', draft: 'for the old share' };
+  assert.equal(chooseSession([], resume, 'gone'), undefined);
+  assert.equal(chooseSession([first], resume, 'gone'), 'first');
+  assert.equal(chooseSession([first, fresh, next], resume, 'gone'), 'fresh');
+  // A pre-fix tab saved only the ID.
+  assert.equal(chooseSession([first, fresh], {host: 'gone'}, 'gone'), 'fresh');
+  assert.equal(chooseSession([first, fresh], undefined, undefined), 'first');
+  assert.equal(chooseSession([first, fresh], undefined, 'fresh'), 'fresh');
+  const box = createOutbox();
+  box.add({ id: 'late', host: 'gone', workspace: 'project', body: {id:'late'} });
+  const selected = chooseSession([first, fresh], resume, 'gone');
+  assert.deepEqual(box.due(selected), []);
+  assert.equal(box.held(selected, 'project')[0].id, 'late');
+});
+
+test('real reconnects and controlled restarts prefer the original share over a newer namesake', () => {
+  const original = {id:'original', workspace:'project', since:1, restarting:true};
+  const newer = {id:'newer', workspace:'project', since:2};
+  const resume = {host:'original', workspace:'project'};
+  assert.equal(chooseSession([newer, original], resume, 'newer'), original.id);
+  assert.equal(chooseSession([newer, {...original,restarting:false}], resume), original.id);
+  assert.equal(chooseSession([original, newer], {host:'expired'}), newer.id);
+  assert.equal(chooseSession([original], {host:'expired'}), original.id);
+});
 
 test('old active tasks stay visible, updates have a base and paging is snapshot-bound', () => {
   const tasks = Array.from({length: 325}, (_, i) => ({ taskId: String(i), status: i ? 'succeeded' : 'running' }));

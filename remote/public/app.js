@@ -1,7 +1,7 @@
 import { approvalParts, chatLayout, goalParts, goalWork, modelLoad, ownWords, rosterGroups, sameTitle, sections, sectionOf, taskGroups, taskTone, unseen } from './work.js';
 import { activityInfo, ago, compact, span } from './format.js';
 import { show } from './show.js';
-import { stateReceiver } from './sync.js';
+import { chooseSession, stateReceiver } from './sync.js';
 import { bindEditor, chatDestination, completing, onlyReads, search, tidy } from './composer.js';
 import { createOutbox, setLoginScope } from './outbox.js';
 import { lexer } from './marked.js';
@@ -370,6 +370,7 @@ let detached = false, patienceEnds, missing;
 
 // A refresh restores the editor and its recipient. What was sent and not confirmed is in the outbox.
 let release, resume, reloaded;
+const parkedDrafts = new Map();
 // Requests already announced, the session they belong to, and the tab's own title.
 const title = document.title, alerted = new Set();
 let alertsReady = false, alertSession;
@@ -396,6 +397,7 @@ function clearLogin() {
   alertsReady = false;
   resetRequest = resetReceipt = undefined;
   alertSession = resume = reloaded = account = loginScope = past = undefined;
+  parkedDrafts.clear();
   awaiting.clear();
   sentOver.clear();
   workspaces.clear();
@@ -421,7 +423,13 @@ function enterLogin(identity) {
 }
 function remember() {
   if (!host) return;
-  resume = { host, agent, receiver, tab, mode: $('mode').value, draft: $('draft').value };
+  if (resetReceipt?.host === host) {
+    resume = undefined;
+    parkedDrafts.delete(host);
+    try { sessionStorage.removeItem(sessionKey); } catch { /* storage is optional */ }
+    return;
+  }
+  resume = { host, workspace: workspaces.get(host), agent, receiver, tab, mode: $('mode').value, draft: $('draft').value };
 }
 // A refresh by hand keeps the draft and its recipient, as a refresh for a new version does.
 let reloading = false;
@@ -495,10 +503,10 @@ function reset() {
   noteUnsent(resume?.host);
   layoutControls();
 }
-function noteUnsent(id, others) {
-  const count = outbox.due(id).length;
+function noteUnsent(id) {
+  const count = id ? outbox.due(id).length : 0;
   $('unsentNote').hidden = !count;
-  $('unsentNote').textContent = count + ' 项内容尚未送达，' + (others ? '原会话恢复后自动发送。也可在上方选择其他会话，再决定是否重发。' : '连上后自动发送');
+  $('unsentNote').textContent = count + ' 项内容尚未送达，原会话恢复后自动发送。';
 }
 // The page stays readable and the draft stays editable while the connection is away.
 function detach() {
@@ -564,14 +572,10 @@ function onSessions(list, next) {
   if (!list.length) {
     $('sessions').append(new Option('暂无在线会话', ''));
     if (host || state || !$('modal').open) reset();
+    $('sessions').disabled = true;
     return;
   }
-  if (resume && !list.some(s => s.id === resume.host)) {
-    $('waitingTitle').textContent = '等待原会话重连';
-    $('sessions').prepend(new Option('等待原会话重连', '', true, true));
-    return noteUnsent(resume.host, true);
-  }
-  if (!host) selectSession(resume?.host ?? (list.find((s) => s.id === lastSession()) ?? list[0]).id);
+  if (!host) selectSession(chooseSession(list, resume, lastSession()));
   else {
     $('sessions').value = host;
     if (detached) watchAgain();
@@ -760,7 +764,15 @@ function send(type, body) {
 const sessionKey = 'agora.session';
 const lastSession = () => { try { return sessionStorage.getItem(sessionKey); } catch { /* storage off: no session to go back to */ } };
 function selectSession(id) {
+  if (!id || !workspaces.has(id) || id === host) return;
   if (detached) return notify('连接恢复后才能切换会话', true);
+  if (host) remember();
+  if (resume?.draft && resume.host !== id) {
+    parkedDrafts.set(resume.host, resume);
+    if (parkedDrafts.size > 24) parkedDrafts.delete(parkedDrafts.keys().next().value);
+  }
+  const view = resume?.host === id ? resume : parkedDrafts.get(id);
+  parkedDrafts.delete(id);
   // Another session's requests are not news: its first state only shows them. The same session again, as after a
   // reconnect, still announces what arrived in between.
   if (id !== alertSession) alertsReady = false;
@@ -769,11 +781,11 @@ function selectSession(id) {
   host = id;
   try { sessionStorage.setItem(sessionKey, id); } catch { /* storage off: a reload opens the first session */ }
   $('sessions').value = id;
-  if (id === resume?.host) {
-    ({ agent, receiver } = resume);
-    tab = Object.hasOwn(TAB_VIEWS, resume.tab) ? resume.tab : 'chat';
-    $('mode').value = resume.mode;
-    $('draft').value = resume.draft;
+  if (view) {
+    ({ agent, receiver } = view);
+    tab = Object.hasOwn(TAB_VIEWS, view.tab) ? view.tab : 'chat';
+    $('mode').value = view.mode;
+    $('draft').value = view.draft;
     $('draft').dispatchEvent(new Event('input'));
   }
   resume = undefined;
@@ -846,7 +858,7 @@ function sendAction(entry) {
 function flush(again = false) {
   clearTimeout(flushing);
   // The first state sends everything that waits.
-  if (detached) return;
+  if (detached || !host) return;
   // Written while the connection was away for long, and never sent: the user may have moved on, and decides.
   const due = new Set(outbox.due(host).map((entry) => entry.id));
   const late = mine().filter(({ id }) => outbox.has(id) && !due.has(id) && !sentOver.has(id));
