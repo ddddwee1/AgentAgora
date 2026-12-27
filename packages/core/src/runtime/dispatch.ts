@@ -755,10 +755,13 @@ export class TurnDispatcher {
 
       const question = input.replyTo;
       const needsConfirmation = !question && !!store.getSetting('root') && !this.host.parallel.state(taskId)?.verify;
+      const reportOnly = needsConfirmation && store.getSetting<number>('reportRetry:' + taskId) === attempt.taskRevision;
       const prompt = appendInboxBodies(resolvedPrompt, leasedInbox) + (question ?
         '\n本轮只答复协作者 ' + question.assignee + ' 的问题 ' + JSON.stringify(question.helper!.question) +
         '。直接用正文答复，原任务继续等待。可用 ask 咨询同伴后再答。需用户决定时用 blocked 加 user:true 提问。不得代替用户授权。' : needsConfirmation ?
-        '\n仅当本任务已全部完成，在最终答复末尾另起一行原样写 ' + completionLine(taskId) +
+        (reportOnly ? '\n本轮仅补交一次报告。上轮结束时没有收到报告。只用已有材料，不调用工具、不重跑任务、不改文件。' +
+          '说明实际完成的工作、证据和未核实项。缺少上下文也要如实说明，未核实请标记 unverified，不得宣称通过。报告写完后在末尾另起一行原样写 '
+          : '\n仅当本任务已全部完成，在最终答复末尾另起一行原样写 ') + completionLine(taskId) +
         '。可附验收标记。进度、等待、阻塞时不要写此行。' : '');
       // The verifier uses normal dispatch ownership, cancellation and resource leases.
       // Only the registered script runs. No model session opens and no model sees the article or log.
@@ -842,7 +845,7 @@ export class TurnDispatcher {
             conflict('STALE_DELIVERY', 'Task or directory lease changed during delivery');
         }
         // An owner that fails with its required branch never retries this turn, so it holds no model choice open.
-        if (issue && store.getSetting<{attemptId: string}>('branchFailed:' + taskId)?.attemptId !== attemptId)
+        if (issue && !reportOnly && store.getSetting<{attemptId: string}>('branchFailed:' + taskId)?.attemptId !== attemptId)
           this.host.models.block(principal.agentId, wave.waveId, issue, binding);
         persist();
         if (outcomeUnknown) {
@@ -940,16 +943,20 @@ export class TurnDispatcher {
               store.updateTask(taskId,{status:'waiting_dependency'});
             const task = store.getTask(taskId);
             const status = branchFailed && finalEv.type !== 'turn.cancelled' ? 'failed'
-              : finalEv.type === 'turn.failed' ? (issue || finalEv.retriable ? 'ready' : 'failed')
+              : finalEv.type === 'turn.failed' ? (!reportOnly && (issue || finalEv.retriable) ? 'ready' : 'failed')
               : finalEv.type === 'turn.cancelled' ? 'cancelled'
               : hasRemainingQueuedResume || next?.action === 'continue' ? 'ready'
               : activeExec?.checks && [...activeExec.checks.values()].some(c => !c.ok) &&
                 (!assessment?.includes('failed') || this.host.parallel.state(taskId)) ? 'failed'
               : 'awaiting_review';
-            // One clarification for an unconfirmed reply, then leave it visible
-            // as missing delivery. Never issue a fresh assignment or spin on silence.
-            const clarify = unconfirmed && answer && !next && status === 'awaiting_review' &&
-              task?.status === 'running' && store.getSetting(stepKey) !== reminder;
+            // An empty Worker turn gets one report request in the same task and session.
+            // Keep the budget on the revision, even across a restart or an explicit yield.
+            const incomplete = unconfirmed && !next && status === 'awaiting_review' && task?.status === 'running';
+            const missing = incomplete && principal.role === 'worker' && task.revision === attempt.taskRevision &&
+              !store.listArtifacts(taskId).some(a => a.attemptId === attemptId) &&
+              !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking);
+            const requestReport = missing && !answer?.trim() && !reportOnly;
+            const clarify = incomplete && answer?.trim() && !reportOnly && store.getSetting(stepKey) !== reminder;
             if (clarify) {
               store.setSetting(stepKey,reminder);
               store.updateTask(taskId,{status:'ready'});
@@ -963,13 +970,16 @@ export class TurnDispatcher {
             if (delivery && assessment && delivery!=='failed')
               store.setSetting('assessment:'+attemptId,assessment);
             if (activeExec?.checks?.size) store.setSetting(checksKey,
-              finalEv.type==='turn.completed' && !delivery && (next || hasRemainingQueuedResume || task?.status==='waiting_dependency' || clarify)
+              finalEv.type==='turn.completed' && !delivery && (next || hasRemainingQueuedResume || task?.status==='waiting_dependency' || clarify || requestReport)
                 ? {revision:attempt.taskRevision,results:[...activeExec.checks]} : undefined);
             // This transaction has already closed the execution intent, released
             // the lease and ruled out cancellation and unknown execution.
-            if (task?.status==='running' && task.revision===attempt.taskRevision && status==='failed' &&
-                finalEv.type==='turn.failed' && finalEv.code==='CODEX_CYBER_POLICY')
-              returnStoppedHelper(store,task);
+            if (!branchFailed && task?.status==='running' && task.revision===attempt.taskRevision && status==='failed' &&
+                finalEv.type==='turn.failed' && (reportOnly || finalEv.code==='CODEX_CYBER_POLICY')) {
+              if (reportOnly && !store.getSetting('turnError:'+taskId))
+                store.setSetting('turnError:'+taskId,'补交报告时引擎中断，未收到有效交付。');
+              returnStoppedHelper(store,task,reportOnly ? 'report_failed' : undefined);
+            }
             if (branchFailed) {
               store.setSetting('branchFailed:' + taskId, undefined);
               const current = store.getTask(taskId)!;
@@ -986,6 +996,15 @@ export class TurnDispatcher {
                 store.setSetting('failedWithBranch:' + taskId, attemptId);
                 store.updateTask(taskId, current.status === 'paused' ? { prePauseStatus: 'failed' } : { status: 'failed' });
               }
+            }
+            else if (requestReport) {
+              store.setSetting('reportRetry:' + taskId, attempt.taskRevision);
+              store.updateTask(taskId,{status:'ready'});
+            }
+            else if (missing && reportOnly && task.helper) {
+              store.setSetting('turnError:' + taskId, '上轮没有报告，补交一次后仍未收到有效交付。请核对已有工作并决定是否重新委派。');
+              returnStoppedHelper(store,task,'missing_report');
+              store.updateTask(taskId,{status:'failed'});
             }
             else if (delivery === 'delivered') this.host.waitGroupEngine.onTargetTaskSucceeded(taskId);
             else if (!clarify && delivery !== 'integrating' && task?.status === 'running') store.updateTask(taskId, { status: delivery === 'failed' ? 'failed' : status });

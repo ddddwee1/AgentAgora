@@ -557,8 +557,16 @@ export class WaveDriver {
           prompt += '原文归档直接用 agora_board({action:"write",artifact,evidenceRef})，无需重抄。';
       }
     }
-    if (stopped.length) {
-      prompt+=' | 必需成员本轮中断，未交付 '+JSON.stringify(stopped)+
+    const missing = stopped.filter(t=>t.missingReport);
+    if (missing.length) {
+      prompt+=' | 成员补报后仍缺少交付 '+JSON.stringify(missing)+
+        '。请明确说明缺口和影响，沿用其他报告。核对已做操作后决定是否重新委派，不自动重跑。'+
+        '如需改派，保留项目、权限和材料，用同一 action、required:true、taskIds:[缺报告的任务编号] 单独委派一名成员，只补缺失部分。'+
+        'closed 表示已改派过，不能再次派发。没有有效证据的事项列为未核实。';
+    }
+    const interrupted = stopped.filter(t=>!t.missingReport);
+    if (interrupted.length) {
+      prompt+=' | 必需成员本轮中断，未交付 '+JSON.stringify(interrupted)+
         '。你是原负责人，先告知用户中止和影响。核对已完成操作、已有材料及清理状态。禁止重放被拒请求、规避限制、换人或换模型重试。'+
         (role==='chief' ? '若同一职责已有独立完成、通过并采纳的交付，可用 agora_collaborate 的 link，taskIds:[中止编号,交付编号]，text 写明逐项覆盖依据。仅关联现有证据，不派单。' : '')+
         '继续原授权内不受影响的工作，已交付结果不重跑。closed 表示再次中止，不再派发。其余仅原成员另有独立且允许的工作能补足原职责时，'+

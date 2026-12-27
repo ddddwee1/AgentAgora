@@ -43,7 +43,7 @@ export function resolveDeliveries(store:WorkspaceStateStore, tasks:Map<string,St
         t.projectEpoch!==other.projectEpoch || h.action!==other.helper.action ||
         (!h.coverage?.sourceArtifactId && h.itemId!==other.helper.itemId) ||
         (t.required && !other.required) || !!t.readOnly!==!!other.readOnly ||
-        (!h.coverage && t.assignee!==other.assignee) || (h.parentRevision??1)!==tasks.get(h.parent)?.revision ||
+        (!h.coverage && !h.missingReport && t.assignee!==other.assignee) || (h.parentRevision??1)!==tasks.get(h.parent)?.revision ||
         (other.helper.parentRevision??1)!==tasks.get(other.helper.parent)?.revision) return;
     if (h.parent!==other.helper.parent) {
       const owner=tasks.get(other.helper.parent);

@@ -131,10 +131,10 @@ export function assertResumeTargetsValid(store: WorkspaceStateStore, params: Tar
 
 // Only a confirmed, stopped leaf can be returned to its original owner.
 // Notify the owner even if a linked follow-up stops. Never enqueue the child.
-export function returnStoppedHelper(store: WorkspaceStateStore, child: StoredTask) {
+export function returnStoppedHelper(store: WorkspaceStateStore, child: StoredTask, reason?: 'missing_report'|'report_failed') {
   const helper=child.helper;
   if (!helper || !child.required || helper.replacement || store.getSetting('autoTree:'+child.taskId) ||
-      store.getSetting('consult:'+child.taskId) || store.getWave(child.waveId)?.cancelledByUser) return;
+      (!reason && store.getSetting('consult:'+child.taskId)) || store.getWave(child.waveId)?.cancelledByUser) return;
   const owner=store.getTask(helper.parent);
   if (!owner || owner.waveId!==child.waveId || owner.revision!==helper.parentRevision ||
       !['ready','waiting_dependency','running','paused'].includes(owner.status) ||
@@ -142,9 +142,9 @@ export function returnStoppedHelper(store: WorkspaceStateStore, child: StoredTas
       store.listTasks({waveId:child.waveId}).some(t=>t.helper?.parent===child.taskId) ||
       store.listUserInputs({taskId:child.taskId,status:'pending'}).length ||
       findUnsettledWorktreeOperationForTask(store,child)) return;
-  store.updateTask(child.taskId,{helper:{...helper,replacement:'pending'}});
+  store.updateTask(child.taskId,{helper:{...helper,replacement:'pending',...(reason==='missing_report' && {missingReport:true})}});
   store.appendEvent('task.helper_interrupted',{waveId:child.waveId,taskId:child.taskId,ownerTaskId:owner.taskId,
-    agentId:child.assignee,owner:owner.assignee});
+    agentId:child.assignee,owner:owner.assignee,reason});
 }
 
 export function interruptedAssignments(store:WorkspaceStateStore,owner:StoredTask) {
@@ -155,6 +155,7 @@ export function interruptedAssignments(store:WorkspaceStateStore,owner:StoredTas
   const facts=store.deliveryFacts(store.listTasks({waveId:owner.waveId}),owner.waveId);
   return pending.filter(t=>!facts.get(t.taskId)?.replacedBy).map(t=>({
     taskId:t.taskId,agent:t.assignee,action:t.helper!.action,
+    ...(t.helper!.missingReport && {missingReport:true}),
     ...(failures.some(p=>p.helper?.replacement===t.taskId) && {closed:true}),
     reason:store.getSetting<string>('turnError:'+t.taskId) ?? '成员中断，未交付，按受限处理',
   }));

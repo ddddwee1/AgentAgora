@@ -297,14 +297,19 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         const goal = selected[index]!.text ?? text;
         const interrupted = store.listTasks({waveId,status:'failed'}).filter(t=>
           t.helper?.parent===taskId && !!t.helper.replacement);
-        if (interrupted.some(t=>t.acceptanceCriteria.trim()===goal.trim()))
-          deny('不会重放已中断的请求。仅继续允许的独立工作，保留未完成事项。');
         const returned = args.taskIds===undefined ? undefined : interrupted.find(t=>names(args.taskIds).includes(t.taskId));
         if (returned && (returned.helper?.replacement!=='pending' || returned.helper.coverage || interrupted.some(t=>t.helper?.replacement===returned.taskId)))
           deny('已有后续任务或再次中止，不再派发。保留未完成项并向用户说明。');
-        if (returned && (members.length!==1 || names(args.taskIds).length!==1 || returned.assignee!==m.agentId ||
+        // Only a missing report may be reassigned. An engine refusal retains its original restrictions.
+        const reassign = returned?.helper?.missingReport;
+        if (interrupted.some(t=>t.acceptanceCriteria.trim()===goal.trim() && !(reassign && t===returned)))
+          deny('不会重放已中断的请求。仅继续允许的独立工作，保留未完成事项。');
+        if (returned && (members.length!==1 || names(args.taskIds).length!==1 || (!reassign && returned.assignee!==m.agentId) ||
             returned.helper!.action!==action || returned.projectId!==projectId || !(args.required ?? write)))
-          deny('关联中断任务时，须由原成员单独承担同类必需交付');
+          deny(reassign ? '补交任务须由同项目一名成员承担同类必需交付' : '关联中断任务时，须由原成员单独承担同类必需交付');
+        if (returned && reassign && (returned.helper!.itemId!==itemId || !!returned.readOnly!==!writable ||
+            (returned.repoWrite===false && repoWrite) || store.getSetting('narrowScope:'+returned.taskId) && returned.targetDir!==targetDir))
+          deny('改派须保留原任务的评审材料和写入范围');
         let follow;
         if (prior && prior.helper) {
           const report=store.listArtifacts(prior.taskId).at(-1)!;

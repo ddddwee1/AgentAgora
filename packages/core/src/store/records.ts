@@ -11,6 +11,7 @@ export interface StoredTask extends Task {
     // An operator can return an interrupted assignment to its owner. The
     // original attempt stays failed, even after a new assignment delivers.
     replacement?: string;
+    missingReport?: boolean;
     coverage?: {taskId:string; artifactId:string; reason:string; sourceArtifactId?:string; sourceRevision?:number};
     question?: string; consulting?:string; pausedBy?: string; itemId?: string; itemRevision?: number; read?: { attemptId:string; revision:number };
   };

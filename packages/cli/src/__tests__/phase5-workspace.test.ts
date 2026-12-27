@@ -1248,6 +1248,119 @@ it('carries only the selected draft into two read-only rounds, then returns the 
   expect(report.data.report.evidence).toBe(longReport);
 });
 
+it.each(['reported','empty','unconfirmed','error','reassigned'] as const)('collects a missing Worker report once before handing the review back to Chief (%s)', async mode=>{
+  const a=await setup('nested',false);
+  const {store}=a.org;
+  const calls:string[]=[], summaries:string[]=[], errors:unknown[]=[];
+  let missing='', reviews=0;
+  a.turns.mockImplementation(async ctx=>{
+    const id=ctx.hostSessionId.split(':')[1]!;
+    const common={hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:100};
+    calls.push(id);
+    const marker=ctx.prompt.match(/\[\[agora:done:task-[\w-]+\]\]/)?.[0];
+    let text='report by '+id;
+    try {
+      if(id==='chief' && !marker){
+        missing=a.collaborate(id,{action:'review',projectId:'main',text:'inspect boundaries',required:true,
+          members:[{id:'peer'},{id:'silent'}]}).taskIds[1]!;
+      } else if(id==='chief'){
+        summaries.push(ctx.prompt);
+        if(mode==='reassigned' && summaries.length===1)
+          a.collaborate(id,{action:'review',agent:'backup',text:'inspect boundaries',required:true,taskIds:[missing]});
+      } else if(id==='main/silent'){
+        if(++reviews===1){
+          ctx.emit({...common,type:'message.final',text:'progress only'});
+          ctx.emit({...common,type:'tool.completed',source:'native',toolCallId:'compare',toolName:'diff',status:'error'});
+          text='';
+        } else {
+          expect(reviews).toBe(2);
+          expect(ctx.prompt).toContain('只用已有材料');
+          expect(ctx.prompt).toContain('未核实');
+          if(mode==='error'){
+            ctx.emit({...common,type:'turn.failed',code:'PROVIDER_FAILED',message:'private details',retriable:true});
+            return;
+          }
+          text=mode==='reported'?'limited findings':mode==='unconfirmed'?'not confirmed':'';
+        }
+      }
+    }catch(e){errors.push(e);throw e;}
+    const verdict=id==='main/silent'?'unverified':'passed';
+    ctx.emit({...common,type:'turn.completed',finalText:text && marker && text!=='not confirmed'
+      ?text+'\n'+marker.replace(']]','|'+verdict+']]'):text});
+  });
+  const result=await a.cli('auto','panel','--json');
+  expect(errors).toEqual([]);
+  expect(reviews).toBe(2);
+  expect(calls.filter(id=>id==='main/peer')).toHaveLength(1);
+  expect(summaries).toHaveLength(mode==='reassigned'?2:1);
+  expect(summaries[0]).toContain('report by main/peer');
+  expect(summaries[0]).not.toContain('progress only');
+  expect(store.listWaitGroups({status:'collecting'})).toHaveLength(0);
+  expect(store.listAttempts(missing)).toHaveLength(2);
+  expect(store.listArtifacts(missing)).toHaveLength(mode==='reported'?1:0);
+  expect(store.listDependencies({targetTaskId:missing})[0]?.stage).toBe(mode==='reported'?'adopted':'rejected');
+  if(mode==='reported'){
+    expect(summaries[0]).toContain('limited findings');
+    expect(summaries[0]).toContain('unverified');
+  } else {
+    expect(summaries[0]).toContain(mode==='error'?'补交报告时引擎中断':'补交一次后仍未收到有效交付');
+    expect(summaries[0]).not.toContain('private details');
+    expect(summaries[0]).toContain(missing);
+    expect(store.getTask(missing)?.status).toBe('failed');
+    if(mode==='reassigned'){
+      expect(summaries[1]).toContain('report by main/backup');
+      expect(result.data).toMatchObject({status:'succeeded',interruptions:{covered:1}});
+    } else expect(result.data).toMatchObject({status:'failed',interruptions:{unresolved:[missing]}});
+  }
+});
+
+it('continues a pre-upgrade missing review from a specific instruction and reuses the other reports',async()=>{
+  const a=await setup('nested',false);
+  let missing='',peer=0;
+  const prompts:string[]=[];
+  a.turns.mockImplementation(async c=>{
+    const agent=c.hostSessionId.split(':')[1]!;
+    const marker=c.prompt.match(/\[\[agora:done:task-[\w-]+\]\]/)?.[0];
+    if(agent==='chief' && !marker)
+      missing=a.collaborate(agent,{action:'review',members:[{id:'peer'},{id:'silent'}],text:'inspect',required:true}).taskIds[1]!;
+    if(agent==='main/peer') peer++;
+    if(marker) prompts.push(c.prompt);
+    const completed=agent!=='main/silent'||c.prompt.includes('continue comparison');
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:100,
+      finalText:completed?'report by '+agent+'\n'+(marker??''):'working'});
+  });
+  const first=await a.cli('auto','inspect','--json');
+  expect(first.data).toMatchObject({reason:'missing_delivery',missingDeliveries:[missing]});
+  await a.restart();
+  expect((await a.cli('task','retry',missing)).code).toBe(0);
+  expect((await a.cli('message','main/silent','continue comparison')).data.status).toBe('next_turn');
+  const result=await a.cli('auto','--wave',first.data.waveId,'--json');
+  expect(result.data.status).toBe('succeeded');
+  expect(prompts.at(-1)).toContain('report by main/peer');
+  expect(prompts.at(-1)).toContain('report by main/silent');
+  expect(peer).toBe(1);
+});
+
+it('asks a writable Worker for a report without starting a new assignment or holding the directory lock',async()=>{
+  const a=await setup(true);
+  const runs:string[]=[];
+  a.turns.mockImplementation(async c=>{
+    const agent=c.hostSessionId.split(':')[1]!;
+    if(agent==='chief' && !runs.length) a.collaborate(agent,{action:'delegate',agent:'writer',text:'implement',required:true,wait:true});
+    if(agent==='main/writer') runs.push(c.prompt);
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:100,
+      finalText:agent==='main/writer' && runs.length===1?'  ':'delivered'});
+  });
+  const result=await a.cli('auto','implement','--chief');
+  expect(result.code).toBe(0);
+  expect(runs).toHaveLength(2);
+  expect(runs[1]).toContain('不重跑任务');
+  const workers=a.org.store.listTasks().filter(t=>t.assignee==='main/writer');
+  expect(workers).toHaveLength(1);
+  expect(workers[0]?.readOnly).toBeFalsy();
+  expect(a.org.store.listDirectoryLocks()).toEqual([]);
+});
+
 it('propagates a failed required panel member without a stuck summary or a false approval', async () => {
   const a=await setup('nested');
   a.turns.mockImplementation(async ctx=>{

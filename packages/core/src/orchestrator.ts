@@ -12,7 +12,6 @@ import type {
 } from '@agora/protocol';
 import { ConcurrencyConfigSchema, EnginesSchema, formatAgentActorKey, formatUserActorKey, nativeAllowOptions, parseAgoraConfig } from '@agora/protocol';
 import { ApprovalHub, type UserInputPolicy } from './approvals/approval-hub.js';
-import { isQuery } from './approvals/query-command.js';
 import { type Clock, SystemClock } from './clock.js';
 import { AgoraCoreError, EntityNotFoundError, PolicyForbiddenError, StaleGenerationError } from './errors.js';
 import { DirectoryWriteLockManager } from './locks/directory-write-lock.js';
@@ -1325,19 +1324,18 @@ export class AgoraOrchestrator {
     this.scheduler.touchResidentSession(hostSessionId, { hasPendingApproval: true });
     const automatic = (binding.permissionMode ?? this.config.runtime.defaultPermissionMode) === 'yolo';
     const session = this.sessions.boundSessions.get(hostSessionId);
-    // Coordination has no repository lease, even in ordinary yolo chat. That
-    // restricts the engine's file tools independently of per-command consent.
-    const automaticCommand = automatic && (session?.sessionProfile === 'coord' || session?.sessionProfile === 'task_coord') &&
-      (event.kind === 'command' || event.kind === 'other') && !!event.command?.trim();
-    const unclear = event.command !== undefined ? !automaticCommand && !isQuery(event.command)
-      : event.kind === 'file_change' || (event.kind === 'command' && !/^(?:Run mcp_|MCP Tool )/.test(event.summary));
-    const outside = automatic && unclear && !!session?.readOnlySession;
+    // In yolo the engine's explicit command gets the same per-call consent in every role.
+    // Keep the separate file-tool boundary and require a real command, not just a title.
+    const command = (event.kind === 'command' || event.kind === 'other') && !!event.command?.trim();
+    const missing = !command && (event.command !== undefined ||
+      (event.kind === 'command' && !/^(?:Run mcp_|MCP Tool )/.test(event.summary)));
+    const outside = automatic && !!session?.readOnlySession && (event.kind === 'file_change' || missing);
     const ask = !automatic || outside;
     const approval = this.approvalHub.recordNativeToolApproval({
       attemptId, hostSessionId, nativeRef: event.ref,
       // The user decides about what will run, not about the title that the engine gave it.
       summary: (outside ? '只读会话申请在沙箱外执行 · ' : '') +
-        (ask || automaticCommand ? approvalText(event, files, hostSessionId.slice(this.workspaceId.length + 1)) : event.summary),
+        (ask || (session?.readOnlySession && command) ? approvalText(event, files, hostSessionId.slice(this.workspaceId.length + 1)) : event.summary),
       options: event.options, timeoutMs: this.approvalTimeoutMs,
     });
     // Nobody answered the last question of this turn in time. Do not let every further one wait as well.
