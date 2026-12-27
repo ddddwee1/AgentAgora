@@ -402,6 +402,39 @@ async function privateFixture() {
   return {...f,local,run,publish,home,mount};
 }
 
+it('allows permanent offline reads only when configured, and still honors revocation',async()=>{
+  const {home,run,publish}=await privateFixture();
+  await publish('mine','offline article');
+  const file=join(home,'libraries.yaml');
+  const policy=JSON.parse(readFileSync(file,'utf8'));
+  const setHours=(value:number|string)=>{
+    policy.sources.find((s:{id:string})=>s.id==='mine').offlineHours=value;
+    writeFileSync(file,JSON.stringify(policy));
+  };
+  const read=()=>run('read',{path,view:'raw'});
+  const now=Date.now();
+  const clock=vi.spyOn(Date,'now').mockReturnValue(now+169*3600000);
+  const network=vi.spyOn(globalThis,'fetch').mockResolvedValue(new Response(null,{status:403}));
+  try {
+    await expect(read()).rejects.toThrow(/到期/);
+    setHours(720);
+    await expect(read()).resolves.toMatchObject({content:'offline article'});
+    clock.mockReturnValue(now+3650*86400000);
+    await expect(read()).rejects.toThrow(/到期/);
+    for(const value of [0,721,'forever']) {
+      setHours(value);
+      await expect(read()).rejects.toThrow(/libraries.yaml/);
+    }
+    setHours('permanent');
+    await expect(read()).resolves.toMatchObject({content:'offline article'});
+    expect(network).not.toHaveBeenCalled();
+    await expect(run('sync')).rejects.toThrow(/拒绝/);
+    await expect(read()).rejects.toThrow(/撤销/);
+  } finally {clock.mockRestore();network.mockRestore();}
+  await run('sync');
+  await expect(read()).resolves.toMatchObject({content:'offline article'});
+});
+
 it('keeps SQL revisions, rejects stale editors, and freezes an exact operator-approved request',async()=>{
   const {run,db,store}=await privateFixture();
   const saved=await run('save',{expected:0,path,content:'private',commandId:'save1'});

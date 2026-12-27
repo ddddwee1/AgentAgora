@@ -74,11 +74,17 @@ function database(home: string, source: LibraryMount, write: boolean) {
   } catch (error) { db.close(); throw error; }
 }
 
-function current(db: DatabaseSync, source: LibraryMount) {
+function current(db: DatabaseSync, source: LibraryMount, syncing: boolean) {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='head'").get()) return;
   const row = db.prepare('SELECT origin,manifest FROM head WHERE slot=1').get() as
     {origin: string; manifest: string} | undefined;
-  if (!row) badSnapshot();
+  if (!row) {
+    // Revocation removes the head. Only an authenticated full sync can restore it.
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='grant_state'").get() ||
+        !db.prepare('SELECT 1 FROM grant_state WHERE slot=1 AND validated=0').get()) badSnapshot();
+    if (!syncing) invalid('READ_REVOKED','阅读权限已撤销，请重新验证');
+    return;
+  }
   if (row.origin !== source.origin) invalid('LIBRARY_ORIGIN', '知识服务已变更，请核对并单独迁移本机快照');
   return verifyManifest(JSON.parse(row.manifest), source.id);
 }
@@ -90,20 +96,16 @@ export function localSnapshot(home: string, source: LibraryMount, syncing=false)
   if (!db) return;
   try {
     db.exec('BEGIN');
-    const manifest = current(db, source);
-    if (!manifest) {
-      if(!syncing && db.prepare("SELECT 1 FROM sqlite_master WHERE name='grant_state'").get() &&
-        db.prepare('SELECT 1 FROM grant_state WHERE validated=0').get())invalid('READ_REVOKED','阅读权限已撤销，请重新验证');
-      db.close(); return;
-    }
+    const manifest = current(db, source, syncing);
+    if (!manifest) { db.close(); return; }
     const row=db.prepare('SELECT value,validated FROM grant_state WHERE slot=1').get();
-    if(!row) badSnapshot();
+    if(!row || !Number.isSafeInteger(row.validated) || Number(row.validated)<=0) badSnapshot();
     const identity=verifyIdentity(manifest,JSON.parse(String(row.value)));
     if(identity.private!==!!source.private||source.libraryUid&&identity.uid!==source.libraryUid) badSnapshot();
-    const hours=source.offlineHours ?? (source.private ? 168 : Infinity);
+    const hours=source.offlineHours ?? (source.private ? 168 : 'permanent');
     const valid=()=> {
       if(domain!==readerDomain(home,source)) conflict('READ_CHANGED','读取身份已变化');
-      if(!syncing && Date.now()-Number(row.validated)>=hours*3600000)
+      if(!syncing && hours!=='permanent' && Date.now()-Number(row.validated)>=hours*3600000)
         invalid('LEASE_EXPIRED','离线授权已到期，请重新同步');
     };
     valid();
@@ -188,7 +190,7 @@ export async function syncSnapshot(home: string, source: LibraryMount, signal: A
     const db=database(home,source,true)!;
     try {
       db.exec('BEGIN IMMEDIATE');
-      if(current(db,source)?.version!==previous.version) conflict('LIBRARY_CHANGED','重试同步');
+      if(current(db,source,true)?.version!==previous.version) conflict('LIBRARY_CHANGED','重试同步');
       db.prepare('UPDATE grant_state SET validated=? WHERE slot=1').run(Date.now());
       db.exec('COMMIT');
       return previous;
@@ -201,7 +203,7 @@ export async function syncSnapshot(home: string, source: LibraryMount, signal: A
   const db = database(home, source, true)!;
   try {
     db.exec('BEGIN IMMEDIATE');
-    const livePrev = current(db, source);
+    const livePrev = current(db, source,true);
     if (livePrev?.version !== previous?.version) conflict('LIBRARY_CHANGED', '本机快照已更新，请重试同步');
     let bodies: Buffer[];
     if ('delta' in incoming) {

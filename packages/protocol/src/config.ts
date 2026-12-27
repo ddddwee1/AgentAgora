@@ -45,7 +45,7 @@ export const LibraryRegistrySchema = z.object({
     private:z.boolean().optional(),
     libraryUid:z.string().uuid().optional(),
     reader:LibraryIdSchema.optional(),
-    offlineHours:z.number().positive().max(720).optional(),
+    offlineHours:z.union([z.number().positive().max(720),z.literal('permanent')]).optional(),
     name: z.string().min(1).max(80).regex(/^[^\p{C}]+$/u).optional(),
     origin: z.string().refine(value => {
       if (!URL.canParse(value)) return false;
