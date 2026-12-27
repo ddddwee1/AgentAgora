@@ -3,7 +3,7 @@ import { activityInfo, ago, compact, span } from './format.js';
 import { show } from './show.js';
 import { stateReceiver } from './sync.js';
 import { bindEditor, chatDestination, completing, onlyReads, search, tidy } from './composer.js';
-import { createOutbox } from './outbox.js';
+import { createOutbox, setLoginScope } from './outbox.js';
 import { lexer } from './marked.js';
 import { changeSet, changesView, completionNote, createMarkdown } from './markdown.js';
 
@@ -354,11 +354,13 @@ const RESET_IDS = ['content', 'roster', 'summary', 'liveWork', 'identity', 'view
 // keeps them: once the session is back, the page asks again and gets the result, and nothing runs twice.
 const awaiting = new Map();
 const mine = () => [...awaiting.values()].filter((entry) => entry.host === host);
-const outbox = createOutbox({
+let account, loginScope;
+const tabStorage = {
   getItem: (key) => sessionStorage.getItem(key),
   setItem: (key, value) => sessionStorage.setItem(key, value),
   removeItem: (key) => sessionStorage.removeItem(key),
-});
+};
+let outbox = createOutbox();
 let workspaces = new Map();
 let receiveState = stateReceiver();
 let socket, reconnect, host, state, agent, receiver, dismissedUpgrade;
@@ -372,6 +374,7 @@ let release, resume, reloaded;
 const title = document.title, alerted = new Set();
 let alertsReady = false, alertSession;
 const viewKey = 'agora.view';
+function restoreView() {
 try {
   const saved = JSON.parse(sessionStorage.getItem(viewKey));
   sessionStorage.removeItem(viewKey);
@@ -386,6 +389,35 @@ try {
     }
   }
 } catch { /* Nothing saved, or storage is off: the page starts fresh. */ }
+}
+function clearLogin() {
+  clearTimeout(flushing);
+  alerted.clear();
+  alertsReady = false;
+  alertSession = resume = reloaded = account = loginScope = past = undefined;
+  awaiting.clear();
+  sentOver.clear();
+  workspaces.clear();
+  $('sessions').replaceChildren();
+  $('myDevices').hidden = $('pairHint').hidden = $('pairHelp').hidden = true;
+  $('myDevices').textContent = '配对电脑与管理设备';
+  outbox.clear();
+  setLoginScope(tabStorage);
+  outbox = createOutbox();
+  reset();
+}
+function enterLogin(identity) {
+  const scope = identity?.scope || 'single';
+  if (loginScope === scope) return;
+  if (loginScope) clearLogin();
+  account = identity;
+  loginScope = scope;
+  setLoginScope(tabStorage, scope);
+  outbox = createOutbox(tabStorage);
+  restoreView();
+  $('myDevices').hidden = $('pairHint').hidden = $('pairHelp').hidden = !identity;
+  if (identity) $('myDevices').textContent = '我的设备 · ' + identity.username;
+}
 function remember() {
   if (!host) return;
   resume = { host, agent, receiver, tab, mode: $('mode').value, draft: $('draft').value };
@@ -400,7 +432,11 @@ addEventListener('pagehide', () => {
 });
 // A page that the browser kept and shows again goes on as it was. What it saved on leaving is not for later.
 addEventListener('pageshow', (event) => {
-  if (event.persisted) try { sessionStorage.removeItem(viewKey); } catch { /* storage off: nothing was saved */ }
+  if (event.persisted) {
+    $('workspace').hidden = true;
+    reloading = true;
+    location.reload();
+  }
 });
 function updateRelease(next) {
   release = next;
@@ -484,7 +520,8 @@ function signIn() {
   active = false;
   clearTimeout(reconnect);
   socket?.close();
-  reset();
+  socket = undefined;
+  clearLogin();
   $('workspace').hidden = true;
   $('entry').hidden = false;
   cancelAnimationFrame(animation);
@@ -513,13 +550,14 @@ function onSessions(list, next) {
   patienceEnds = undefined;
   if (host && !list.some(s => s.id === host)) { remember(); reset(); }
   const fmt = (t) => new Date(t).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-  $('sessions').replaceChildren(...list.map((s) => new Option(`${s.workspace}  ·  ${fmt(s.since)}`, s.id)));
+  $('sessions').replaceChildren(...list.map((s) => new Option((s.device ? s.device + ' · ' : '') + s.workspace + '  ·  ' + fmt(s.since), s.id)));
   workspaces = new Map(list.map((s) => [s.id, s.workspace]));
   if (!state?.offline) net('已连接', false);
   $('waitingTitle').textContent = '等待本机连接';
   if (!list.length) {
     $('sessions').append(new Option('暂无在线会话', ''));
-    return reset();
+    if (host || state || !$('modal').open) reset();
+    return;
   }
   if (resume && !list.some(s => s.id === resume.host)) {
     $('waitingTitle').textContent = '等待原会话重连';
@@ -690,7 +728,10 @@ function connect() {
     }
     const msg = JSON.parse(e.data);
     arrival = msg.bytes ? heard + Math.min(LONGEST, msg.bytes / SLOWEST) : 0;
-    if (msg.type === 'sessions') return onSessions(msg.list, msg.release);
+    if (msg.type === 'sessions') {
+      enterLogin(msg.identity);
+      return onSessions(msg.list, msg.release);
+    }
     if (msg.host && msg.host === host) WS_HANDLERS[msg.type]?.(msg.body);
   };
   ws.onclose = (e) => lost(ws, e.code);
@@ -804,9 +845,9 @@ function flush(again = false) {
   if (late.length && state) render();
   const recent = (entry) => { const [over, at] = sentOver.get(entry.id) ?? []; return !again && over === socket && Date.now() - at < 5000; };
   const asked = [...(state?.acks ? mine() : []), ...outbox.due(host)].filter((entry) => !recent(entry));
-  const target = host, queue = [...new Map(asked.map((entry) => [entry.id, entry])).values()];
+  const target = host, scope = loginScope, queue = [...new Map(asked.map((entry) => [entry.id, entry])).values()];
   const next = () => {
-    if (!host || host !== target || handoff || socket?.readyState !== WebSocket.OPEN) return;
+    if (loginScope !== scope || !host || host !== target || handoff || socket?.readyState !== WebSocket.OPEN) return;
     for (const entry of queue.splice(0, 8)) if (sendAction(entry)) awaiting.set(entry.id, entry);
     refreshComposer();
     if (queue.length) flushing = setTimeout(next, 400);
@@ -2307,16 +2348,45 @@ $('reveal').onclick = () => {
   $('reveal').setAttribute('aria-label', hide ? '显示密码' : '隐藏密码');
   $('reveal').setAttribute('aria-pressed', String(!hide));
 };
+let registering = false;
+function registrationMode(on) {
+  registering = on;
+  $('inviteField').hidden = !on;
+  $('invite').required = on;
+  $('invite').value = $('error').textContent = '';
+  $('authTitle').textContent = on ? '接受邀请' : '连接你的工作区';
+  $('authIntro').textContent = on ? '注册新账号或重置密码。请设置至少 12 位的独立密码。' : '登录后即可访问本机已开启远程分享的会话。';
+  $('registration').textContent = on ? '已有账号，返回登录' : '使用邀请码注册或重置密码';
+  $('login').firstElementChild.textContent = on ? '设置密码并登录' : '登录';
+  $('password').autocomplete = (on ? 'new' : 'current') + '-password';
+  $('password').minLength = on ? 12 : 0;
+}
+$('registration').onclick = () => registrationMode(!registering);
+fetch('/api/features').then(r => r.json()).then(info => { $('registration').hidden = !info.multi; })
+  .catch(() => { /* A legacy relay has no invitation feature. */ });
 $('auth').onsubmit = async (e) => {
   e.preventDefault();
   const label = $('login').firstElementChild;
   $('login').disabled = true;
-  label.textContent = '正在登录';
+  $('registration').disabled = true;
+  label.textContent = registering ? '正在验证邀请' : '正在登录';
   $('error').textContent = '';
   try {
-    const result = await post('login', { username: $('username').value.trim(), password: $('password').value });
+    const credentials = { username: $('username').value.trim(), password: $('password').value };
+    if (registering) {
+      const response = await post('register', { ...credentials, invite: $('invite').value.trim() });
+      if (!response.ok) {
+        $('error').textContent = response.status === 409 ? '用户名已存在，请更换'
+          : response.status === 429 ? '尝试次数过多，请稍后再试'
+          : '请检查邀请码、用户名和密码。用户名限 2–64 位字母、数字、点、@、横线或下划线。';
+        return;
+      }
+      registrationMode(false);
+    }
+    const result = await post('login', credentials);
     if (result.ok) {
       $('password').value = '';
+      tabs?.postMessage('account changed');
       connect();
     } else {
       $('error').textContent = result.status === 429 ? '尝试次数过多，请稍后再试'
@@ -2329,14 +2399,15 @@ $('auth').onsubmit = async (e) => {
     $('error').textContent = '连接失败，请稍后再试';
   } finally {
     $('login').disabled = false;
-    label.textContent = '登录';
+    $('registration').disabled = false;
+    label.textContent = registering ? '设置密码并登录' : '登录';
   }
 };
 // Signing out leaves nothing behind, in no tab.
 const tabs = globalThis.BroadcastChannel && new BroadcastChannel('agora');
 function forget() {
-  outbox.clear();
-  try { sessionStorage.removeItem(sessionKey); } catch { /* storage off: nothing was kept */ }
+  $('username').value = $('password').value = '';
+  registrationMode(false);
   signIn();
 }
 if (tabs) tabs.onmessage = forget;
@@ -2485,12 +2556,71 @@ function setTheme(value) {
   try { if (value === 'system') localStorage.removeItem(themeKey); else localStorage.setItem(themeKey, value); } catch { /* storage off: the choice lasts until the page closes */ }
   applyTheme(value);
 }
+$('myDevices').onclick = () => showDevices();
+async function showDevices(back) {
+  if (!account) return;
+  const { scope, username } = account;
+  const current = () => active && scope === loginScope;
+  const call = async (path, body) => {
+    const response = body ? await post(path, { ...body, scope }) :
+      await fetch('/api/' + path, { cache: 'no-store', headers: { 'X-Agora-Scope': scope } });
+    if (!current()) throw Error();
+    if (!response.ok) throw Error(response.status === 410 ? '配对码无效或已过期，请在本机重新发起'
+      : response.status === 429 ? '尝试过多，请稍后再试' : '操作未完成，请重新打开「我的设备」');
+    const result = response.status === 204 ? {} : await response.json();
+    if (!current()) throw Error();
+    return result;
+  };
+  const failed = error => { if (current()) notify(error.message || '请检查连接后重试', true); };
+  const step = openedPages;
+  const { devices } = await call('devices').catch(error => { failed(error); return {}; });
+  if (!devices || step !== openedPages || !current() || (back && !$('modal').open)) return;
+  const input = Object.assign(el('input'), { placeholder: 'XXXX-XXXX', maxLength: 10, autocomplete: 'off', spellcheck: false });
+  const review = async () => {
+    const code = input.value.replace(/[-\s]/g, '').toUpperCase();
+    if (code.length !== 8) return notify('请输入电脑上显示的 8 位配对码', true);
+    try {
+      const result = await call('pair/review', { code });
+      if (!input.isConnected || !$('modal').open) return;
+      const decide = async approve => {
+        try {
+          await call('pair/approve', { code, request: result.request, approve });
+          closeModal();
+          notify(approve ? '请回到电脑确认账号，再开启分享' : '已拒绝本次配对');
+        } catch (error) { failed(error); }
+      };
+      openPage({ title: '确认配对', back: () => showDevices(back), body: [
+        stack(result.name, '配对码 ' + code.slice(0, 4) + '-' + code.slice(4)),
+        p('将这台电脑绑定至 ' + username + '。请核对电脑上的配对码，只批准本人刚刚发起的请求。'),
+        p('配对后还需在本机单独开启分享。网页可读取已分享的会话、提交任务并审批。', 'muted'),
+        div('actions', button('拒绝', () => decide(false), 'secondary'), button('批准配对', () => decide(true), 'primary')),
+      ] });
+    } catch (error) { failed(error); }
+  };
+  input.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); void review(); } };
+  const revoke = device => confirmAction('撤销设备', '将断开 ' + device.name + ' 的所有分享。已提交的本机任务继续执行。', async () => {
+    try {
+      await call('devices/revoke', { id: device.id });
+      await showDevices(back);
+    } catch (error) { failed(error); }
+  }, '撤销设备', true);
+  openPage({ title: '我的设备 · ' + username, back, body: [
+    p('在电脑的 Remote 面板按 P，或执行 agora remote pair，然后输入配对码。'),
+    field('配对码', input), div('actions', button('核对设备', review, 'primary')),
+    el('h3', '', '已配对的电脑'),
+    devices.length ? null : p('尚未配对电脑', 'muted'),
+    ...devices.map(d => div('setting', stack(d.name, d.id.slice(0, 8) + ' · 最近连接 ' + new Date(d.seen).toLocaleString('zh-CN')),
+      button('撤销', () => revoke(d), 'secondary danger'))),
+  ] });
+}
+
 function settingsPage() {
   const theme = segmented('外观', [['跟随系统', 'system', 'screen'], ['浅色', 'light', 'sun'], ['深色', 'dark', 'moon']], savedTheme());
   theme.onchange = () => setTheme(theme.value);
   const alerts = attrs(button('', async () => alerts.setAttribute('aria-checked', String(await toggleAlerts())), 'switch'),
     { role: 'switch', 'aria-checked': String(alertsOn()), 'aria-label': '审批提醒' });
   modal('设置',
+    account && pressable('setting', () => showDevices(settingsPage), stack('我的设备', account.username + ' · 配对电脑或撤销访问'), icon('next')),
     div('setting tall', stack('外观', '只保存在当前浏览器'), theme),
     div('setting', stack('审批提醒', '页面在后台时，新的审批和问题会弹出系统提醒，不显示命令内容。关闭页面后不再提醒。'), alerts),
     pressable('setting', () => showLogins(settingsPage), stack('登录记录', '谁在什么时候、从哪里登录过'), icon('next')),
@@ -2500,14 +2630,16 @@ function settingsPage() {
 $('settings').onclick = () => { closePanels(); settingsPage(); };
 // Every sign-in and refusal the relay remembers, newest first.
 async function showLogins(back) {
+  const scope = loginScope;
   let data;
   try {
-    const response = await fetch('/api/logins', { cache: 'no-store' });
+    const response = await fetch('/api/logins', { cache: 'no-store', headers: { 'X-Agora-Scope': scope } });
     if (!response.ok) throw new Error();
     data = await response.json();
   } catch {
     return notify('无法读取登录记录', true);
   }
+  if (!active || scope !== loginScope) return;
   const when = (at) => new Date(at).toLocaleString('zh-CN', { hour12: false });
   const rows = (data.logins ?? []).map((l) => div('loginRow' + (l.ok ? '' : ' refused'), icon(l.ok ? 'done' : 'alert'),
     stack((l.ok ? '登录成功' : '密码错误' + (l.count > 1 ? ' × ' + l.count : '')) + ' · ' + l.browser, when(l.at) + ' · ' + l.address)));

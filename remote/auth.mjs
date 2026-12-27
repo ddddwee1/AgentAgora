@@ -5,13 +5,13 @@ import { promisify } from 'node:util';
 
 const derive = promisify(scrypt);
 const digest = (value) => createHash('sha256').update(value).digest();
-const passwordKey = (value, salt) => derive(value, salt, 64, { N: 65536, r: 8, p: 2, maxmem: 96 * 1024 * 1024 });
+export const passwordKey = (value, salt) => derive(value, salt, 64, { N: 65536, r: 8, p: 2, maxmem: 96 * 1024 * 1024 });
 export const randomKey = () => randomBytes(32).toString('base64url');
 
 // One spelling for each address: IPv4 as written, IPv6 lower case and shortened, an IPv4 address in IPv6 dress as
 // IPv4. No zone, which names a network interface of the sender's own and could be anything: the URL parser refuses
 // one. Not an address: ''.
-function canonical(ip = '') {
+export function canonical(ip = '') {
   if (isIPv4(ip)) return ip;
   if (!isIPv6(ip)) return '';
   let host;
@@ -23,7 +23,7 @@ function canonical(ip = '') {
 }
 
 // One customer can hold a whole IPv6 /48, so limit the network instead of each address.
-function network(ip) {
+export function network(ip) {
   if (!isIPv6(ip) || ip.startsWith('::ffff:')) return ip;
   const [head, tail] = ip.split('::').map((part) => part.split(':').filter(Boolean));
   const groups = tail ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail] : head;
@@ -41,7 +41,7 @@ export function browserLabel(agent = '') {
 }
 
 // As a person reads it: an IPv4 address, or the IPv6 network that the limit counts.
-function shown(ip = '') {
+export function shown(ip = '') {
   if (ip.startsWith('::ffff:')) return ip.slice(7);
   if (!isIPv6(ip)) return ip;
   const [head, tail] = ip.split('::').map((part) => part.split(':').filter(Boolean));

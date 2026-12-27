@@ -23,6 +23,7 @@ const commands: Readonly<Record<string, Command>> = {
   init: {},
   workspace: {},
   daemon: {},
+  remote: { values: ['name'] },
   doctor: { switches: ['no-probe'] },
   upgrade: { values: ['package'], switches: ['local', 'full', 'remote', 'background'] },
   checks: {},

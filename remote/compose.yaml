@@ -9,12 +9,14 @@ services:
     environment:
       AGORA_ORIGIN: ${AGORA_ORIGIN:-https://agora.ddwe.net}
       AGORA_AUTH: /run/secrets/agora.json
+      AGORA_ACCOUNTS: ${AGORA_ACCOUNTS:-}
       AGORA_SESSIONS: /var/lib/agora/sessions.json
       AGORA_RELEASE_ID: ${AGORA_RELEASE_ID:-}
       AGORA_BIND: 0.0.0.0
     volumes:
       - login-state:/var/lib/agora
-      - ${AGORA_AUTH_FILE:?Set AGORA_AUTH_FILE to the credentials file outside the repository}:/run/secrets/agora.json:ro
+      - account-state:/var/lib/agora-accounts
+      - ${AGORA_AUTH_FILE:-/dev/null}:/run/secrets/agora.json:ro
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -29,3 +31,4 @@ services:
 
 volumes:
   login-state:
+  account-state:

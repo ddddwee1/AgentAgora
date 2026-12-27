@@ -184,7 +184,7 @@ test('automatic release follows the bound workspace and only a successful new wr
 
 test('remote-only upgrade restores the relay if cutover fails and never alters Git or the local install', t => {
   const { home, tmp, source, git } = fixture(t);
-  for (const file of ['public', 'server.mjs', 'auth.mjs', '.dockerignore', 'Dockerfile', 'package.json', 'package-lock.json', 'compose.yaml'])
+  for (const file of ['public', 'server.mjs', 'auth.mjs', 'accounts.mjs', 'admin.mjs', '.dockerignore', 'Dockerfile', 'package.json', 'package-lock.json', 'compose.yaml'])
     cpSync(join(root, 'remote', file), join(source, 'remote', file), { recursive: true });
   const before = git('rev-parse', 'HEAD');
   writeFileSync(join(tmp, 'pnpm'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });

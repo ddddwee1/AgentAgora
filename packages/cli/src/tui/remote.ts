@@ -10,10 +10,8 @@ import { baseline, type Baseline } from '../upgrade/publish.js';
 import { preferences, setAutomatic, upgradeMode, type UpgradeMode } from '../upgrade/targets.js';
 import { launchUpgrade } from '../upgrade/control.js';
 import { inProgress, switching, versionOf, type UpgradeProgress } from '../upgrade/state.js';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { legacyKey, readBinding, remoteOrigin, remoteUrl } from '../remote-pair.js';
 import type { AgoraDaemonClient } from '@agora/daemon';
-import { agoraHome } from '../startup.js';
 import { chatProgress, type TuiStreamStore } from './stream-store.js';
 
 export type RemoteStatus = 'off' | 'connecting' | 'online' | 'retrying' | 'unpaired' | 'refused';
@@ -141,6 +139,7 @@ export class RemoteSession {
   private status: RemoteStatus = 'off';
   private readonly version = versionOf();
   private share?: string;
+  private principal?: string;
   private progress?: UpgradeProgress;
   get canUpgrade() {
     return !!this.source;
@@ -265,7 +264,7 @@ export class RemoteSession {
     private readonly store: TuiStreamStore,
     private readonly client: AgoraDaemonClient,
     private readonly execute: Execute,
-    private readonly url = process.env.AGORA_REMOTE_URL || 'wss://agora.ddwe.net/agent',
+    readonly url = remoteUrl(),
     private readonly source?: string,
     private readonly silenceMs = 20000,
     private readonly wake: () => Promise<void> = async () => {},
@@ -303,6 +302,9 @@ export class RemoteSession {
   }
   disable() {
     this.share = undefined;
+    this.principal = undefined;
+    this.lastLogin = undefined;
+    this.active.clear();
     this.clear();
     this.attempts = 0;
     this.update('off');
@@ -311,11 +313,18 @@ export class RemoteSession {
     if (this.socket) return;
     this.share ??= resume ?? randomUUID();
     clearTimeout(this.timer);
-    let key: string;
+    let key: string | undefined;
+    let binding: ReturnType<typeof readBinding>;
     try {
-      key = readFileSync(join(agoraHome(), 'remote.key'), 'utf8').trim();
-      if (!/^[a-zA-Z0-9_-]{43}$/.test(key)) throw new Error();
+      const origin = remoteOrigin(this.url);
+      binding = readBinding(origin);
+      key = binding?.key ?? legacyKey(origin);
+      if (!key) throw Error();
+      const principal = binding ? 'remote:' + createHash('sha256').update(JSON.stringify([origin, binding.userId, binding.deviceId])).digest('hex').slice(0, 32) : 'remote';
+      if (this.principal && this.principal !== principal) return this.disable();
+      this.principal = principal;
     } catch {
+      this.disable();
       this.update('unpaired');
       return;
     }
@@ -339,6 +348,7 @@ export class RemoteSession {
       if (code === 4009) return this.disable(); // another terminal carries this session on
       this.clear();
       if (code === 4003) {
+        this.disable();
         this.update('refused');
         return;
       }
@@ -371,6 +381,7 @@ export class RemoteSession {
         silence = setTimeout(disconnected, this.silenceMs).unref();
       }
       if (msg?.type === 'ready' && this.status === 'connecting') {
+        if (binding && (msg.userId !== binding.userId || msg.deviceId !== binding.deviceId)) return disconnected(4003);
         clearTimeout(this.timer);
         this.attempts = 0;
         this.update('online');
@@ -463,6 +474,8 @@ export class RemoteSession {
     const asker = { viewer, claimed: false };
     if (type === 'action') this.active.set(id, asker);
     const share = this.share;
+    const principal = this.principal ?? 'remote';
+    const operator = () => principal + operatorOf(this.devices.get(asker.viewer)).slice('remote'.length);
     // Deciding, stopping, answering and reading never wait behind running goals. Each goal started here holds a place.
     let words: unknown[] = [];
     try { words = typeof body.line === 'string' && body.line.length <= 26000 ? parseLine(body.line) : Array.isArray(body.args) ? body.args : []; } catch { /* runs as work */ }
@@ -527,7 +540,7 @@ export class RemoteSession {
       const typed = typeof body.line === 'string' && body.line.length <= 26000 ? parseLine(body.line)
         : body.verbatim === true && Array.isArray(body.args) ? [...body.args.slice(0, -1), '--', body.args.at(-1)] : body.args;
       const digest = createHash('sha256').update(JSON.stringify([target, typed, approvalId, decision, body.upgradeAfter === true])).digest('hex');
-      const claim = { workspaceId, operatorId: 'remote', requestId: id, owner: randomUUID(), digest };
+      const claim = { workspaceId, operatorId: principal, requestId: id, owner: randomUUID(), digest };
       type Result = { ok: boolean; message: string; refused?: boolean };
       const receipt = await this.client.request<{ claimed: boolean; outcome?: Result }>('remote.receipt', claim);
       if (!receipt.claimed) {
@@ -546,13 +559,13 @@ export class RemoteSession {
               (decision !== 'allow_once' && decision !== 'allow_session' && decision !== 'deny'))
             throw new Error('审批已失效，请刷新');
           refused = false;
-          await this.client.decideApproval({ workspaceId, approvalId, decision, operatorId: operatorOf(this.devices.get(asker.viewer)) });
+          await this.client.decideApproval({ workspaceId, approvalId, decision, operatorId: operator() });
           outcome = { ok: true, message: '已完成' };
         } else {
           if (!state.orgNodes.some(n => n.agentId === target)) throw new Error('目标成员不可用，请刷新');
           const args = Array.isArray(typed) && typed[0] === 'upgrade' ? typed : remoteArgs(typed);
           refused = false;
-          const {ok, message} = await this.perform(args, target, body.upgradeAfter === true, true, operatorOf(this.devices.get(asker.viewer)));
+          const {ok, message} = await this.perform(args, target, body.upgradeAfter === true, true, operator());
           outcome = { ok, message: message ?? (ok ? '已完成' : '请查看会话中的提示') };
         }
       } catch (error) {

@@ -42,6 +42,7 @@ try {
   copyFileSync('README.md', join(target, 'README.md'));
   mkdirSync(join(target, 'docs'));
   copyFileSync('docs/ARCHITECTURE.md', join(target, 'docs/ARCHITECTURE.md'));
+  copyFileSync('docs/REMOTE-MULTIUSER.md', join(target, 'docs/REMOTE-MULTIUSER.md'));
   copyFileSync('docs/KNOWLEDGE.md', join(target, 'docs/KNOWLEDGE.md'));
   copyFileSync('docs/KNOWLEDGE-0.27.md', join(target, 'docs/KNOWLEDGE-0.27.md'));
   cpSync('docs/examples/general', join(target, 'docs/examples/general'), { recursive: true });

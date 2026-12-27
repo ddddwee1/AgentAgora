@@ -18,8 +18,9 @@
       </div>
       <div class="signin">
         <form id="auth">
-          <h1>连接你的工作区</h1>
-          <p>登录后即可访问本机已开启远程分享的会话。</p>
+          <h1 id="authTitle">连接你的工作区</h1>
+          <p id="authIntro">登录后即可访问本机已开启远程分享的会话。</p>
+          <label id="inviteField" hidden>邀请码<input id="invite" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" placeholder="粘贴管理员提供的一次性邀请码" /></label>
           <label>用户名<input id="username" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="输入用户名" required maxlength="128" /></label>
           <label>密码<span class="pass">
             <input id="password" type="password" autocomplete="current-password" placeholder="输入密码" required maxlength="512" />
@@ -27,6 +28,7 @@
           </span></label>
           <output id="error" role="alert"></output>
           <button class="primary" id="login"><span>登录</span><i data-icon="arrow"></i></button>
+          <button id="registration" type="button" hidden>使用邀请码注册或重置密码</button>
         </form>
         <p class="privacy"><i data-icon="lock"></i> 会话由本机发起，关闭分享即断开连接</p>
       </div>
@@ -56,9 +58,11 @@
         <p id="unsentNote" role="status" hidden></p>
         <ol class="steps">
           <li>在项目目录运行 <code>agora</code></li>
-          <li>点击终端顶栏的 <b>Remote</b></li>
+          <li>点击终端顶栏的 <b>Remote</b><span id="pairHint" hidden>，按 P 获取配对码</span></li>
+          <li id="pairHelp" hidden>在下方「我的设备」核对配对码，回到电脑按 P 确认</li>
           <li>选择「开启分享」，会话会自动出现在这里</li>
         </ol>
+        <button id="myDevices" class="primary" hidden>配对电脑与管理设备</button>
       </div>
       <div id="layout" hidden>
         <div id="mask"></div>

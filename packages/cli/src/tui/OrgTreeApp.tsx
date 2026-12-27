@@ -2,6 +2,7 @@ import { ModelPicker, type PickerTarget, type CatalogReader } from './ModelPicke
 import React, { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Box, Text, useApp, useInput, usePaste, useWindowSize } from 'ink';
 import { inProgress, type Handoff } from '../upgrade/state.js';
+import { pairComputer, type PairStep } from '../remote-pair.js';
 import { remoteLabels, type RemoteSession } from './remote.js';
 import { approvalParts, deliveryLabel, taskLabel, goalTime } from './results.js';
 import { chatProgress, type OrgTreeNode, type TuiStreamStore, type TuiViewState } from './stream-store.js';
@@ -186,6 +187,24 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const remoteStatus = useSyncExternalStore(remote?.subscribe ?? (() => () => {}), remote?.snapshot ?? (() => 'off' as const));
   const deployment = useSyncExternalStore(remote?.subscribe ?? (() => () => {}), remote?.settingsSnapshot ?? (() => undefined));
   const login = useSyncExternalStore(remote?.subscribe ?? (() => () => {}), remote?.loginSnapshot ?? (() => undefined));
+  const [pairStep, setPairStep] = useState<PairStep>();
+  const [pairController, setPairController] = useState<AbortController>();
+  useEffect(() => () => pairController?.abort(), [pairController]);
+  const pair = () => {
+    if (!remote || sharing) return;
+    if (pairController) {
+      if (pairStep?.confirm) pairStep.confirm(true);
+      else pairController.abort();
+      return;
+    }
+    const controller = new AbortController();
+    setPairController(controller);
+    setPairStep({ message: '正在申请配对码…' });
+    void pairComputer(remote.url, controller.signal, setPairStep).then(
+      message => setPairStep({ message }),
+      error => setPairStep({ message: controller.signal.aborted ? '已取消配对' : error.message }),
+    ).finally(() => setPairController(undefined));
+  };
   const loginText = login && new Date(login.at).toLocaleString('zh-CN', { hour12: false }) + ' · ' + login.browser + ' · ' + login.address;
   const automatic = deployment?.automatic;
   const sharing = ['online', 'connecting', 'retrying'].includes(remoteStatus);
@@ -257,8 +276,9 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const detail = panel === 'remote' && remote ? [
     'Remote · ' + remoteLabels[remoteStatus] + ' · ' + remote.endpoint,
     '分享范围  ' + state.workspaceId,
-    !sharing && (remoteStatus === 'unpaired' || remoteStatus === 'refused') ? '请检查本机 remote.key 配对文件和服务地址。' :
-      '网页登录后可查看对话、操作任务、改模型并审批。仅向可信用户分享。',
+    ...(!sharing && pairStep ? [pairStep.message] : []),
+    ...(!sharing && !pairStep ? ['首次使用按 P 配对这台电脑，配对后按 R 开启分享。'] : []),
+    '网页可查看对话、操作任务并审批。中继可读取转发内容，仅向可信站点分享。',
     ...(remote.canUpgrade && deployment?.enabled ? [
       '完整升级  推送至 ' + deployment.destination,
       '自动升级  交付后自动完整升级 · ' + (automatic ? '开' : '关') + ' · /upgrade auto on|off',
@@ -350,6 +370,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const toggleRemote = () => {
     if (!remote) return;
     if (panel !== 'remote') { open('remote'); return; }
+    if (pairController) return;
+    setPairStep(undefined);
     if (sharing) remote.disable();
     else remote.enable();
   };
@@ -435,6 +457,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       if (preset) setPicker({ id: preset[0], profile: true, current: preset[1] });
       return;
     }
+    if (panel === 'remote' && input === 'P' && key.eventType !== 'repeat') { pair(); return; }
+    if (panel === 'remote' && key.escape && pairController) { pairController.abort(); return; }
     if (key.escape && panel !== 'chat') { back(); return; }
     if (input === 'q' || (key.ctrl && input === 'c')) { quit(); return; }
     if (key.upArrow || input === 'k') move(-1);
@@ -505,7 +529,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
         {detailRows.slice(offset, offset + height - (hasActions ? 1 : 0)).map(({ row, first }, i) =>
           <Detail key={i} row={row} first={first} bold={offset + i === 0} />)}
         {panel === 'remote' && <Box height={1} columnGap={2}>
-          {button(sharing ? 'R 关闭分享' : 'R 开启分享', toggleRemote, {
+          {!sharing && button(pairController ? (pairStep?.confirm ? 'P 确认绑定' : 'P 取消配对') : 'P 配对', pair)}
+          {!pairController && button(sharing ? 'R 关闭分享' : 'R 开启分享', toggleRemote, {
             confirmId: 'remote-' + sharing, tone: sharing ? 'red' : 'green',
           })}
           {remote?.canUpgrade && !inProgress(progress) && <>

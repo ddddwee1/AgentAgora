@@ -2627,3 +2627,12 @@ div.changedFile { padding-left: 25px; }
     animation: none !important;
   }
 }
+#registration { width: 100%; margin-top: 12px; color: var(--accent); }
+#entry { height: 100%; overflow-y: auto; }
+#waiting { overflow-y: auto; justify-content: safe center; }
+#myDevices { max-width: 100%; overflow-wrap: anywhere; min-height: 42px; padding: 0 20px; }
+#modalBody .setting .stack { min-width: 0; overflow-wrap: anywhere; }
+@media (max-height: 650px) {
+  .signin { padding-block: 28px 66px; }
+  .privacy { bottom: 12px; }
+}

@@ -19,7 +19,7 @@ const hash = (data: Buffer) => createHash('sha256').update(data).digest('hex');
 export function bundleRemote(root: string, target: Deployment): RelayBundle {
   const dir = join(root, 'remote');
   const version: string = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version;
-  const files = ['Dockerfile', '.dockerignore', 'compose.yaml', 'package.json', 'package-lock.json', 'auth.mjs', 'server.mjs'];
+  const files = ['Dockerfile', '.dockerignore', 'compose.yaml', 'package.json', 'package-lock.json', 'auth.mjs', 'server.mjs', 'accounts.mjs', 'admin.mjs'];
   const assets: Record<string, string> = {};
   const digest = createHash('sha256');
   for (const item of readdirSync(join(dir, 'public'), { recursive: true, withFileTypes: true })) {
@@ -59,10 +59,11 @@ function paths(id: string) {
     'base=/opt/agent-agora',
     'next=/opt/agent-agora-next-' + id,
     'old=/opt/agent-agora-before-' + id,
-    'export AGORA_AUTH_FILE=/etc/agent-agora/remote.json',
+    'auth=/etc/agent-agora/remote.json',
+    'accounts=/var/lib/agora-accounts/accounts.sqlite',
     'exec 9>/opt/.agent-agora-deploy.lock',
     'flock -w 25 9',
-    'compose() { docker compose -p agent-agora "$@"; }',
+    'compose() { if grep -qx "AGORA_ACCOUNTS=$accounts" .env; then AGORA_AUTH_FILE=/dev/null docker compose -p agent-agora "$@"; else AGORA_AUTH_FILE="$auth" docker compose -p agent-agora "$@"; fi; }',
     'start() { compose up -d --no-build --no-deps --force-recreate --wait --wait-timeout 60 remote; }',
     'current() { docker inspect -f "{{.Id}}" agent-agora-remote-1; }',
   ].join('\n') + '\n';
@@ -73,20 +74,26 @@ export function stageRelay(target: Deployment, id: string, bundle: RelayBundle) 
   const next = '/opt/agent-agora-next-' + id;
   ssh(target, 'set -e; mkdir -m 755 ' + next + '; cd ' + next + '; tar -xzf -', bundle.archive);
   ssh(target, setup + [
-    'test -r "$AGORA_AUTH_FILE" && test -d "$base" && test ! -e "$old" || exit 41',
+    'test -d "$base" && test ! -e "$old" || exit 41',
+    'mode=$(docker inspect -f \'' + '{{range .Config.Env}}{{println .}}{{end}}' + '\' agent-agora-remote-1 | sed -n "s/^AGORA_ACCOUNTS=//p")',
+    'if test -n "$mode"; then test "$mode" = "$accounts" || exit 41; auth=/dev/null; else test -r "$auth" && ! grep -q "^AGORA_ACCOUNTS=." "$base/.env" || exit 41; fi',
     'cd "$next"',
     'current > .previous',
     'printf "%s\\n" "' + id + '" > .deployment',
     'printf "%s\\n" "AGORA_IMAGE_TAG=release-' + id + '" "AGORA_ORIGIN=' + target.site +
       '" "AGORA_RELEASE_ID=' + bundle.build + '" >.env',
+    'if test -n "$mode"; then printf "%s\\n" "AGORA_ACCOUNTS=$accounts" >>.env; fi',
     'compose config -q',
     'compose build remote > .build.log 2>&1 || exit 42',
     'image=agent-agora-remote:release-' + id,
-    'docker run --rm -i --network none --read-only --cap-drop ALL -v "$AGORA_AUTH_FILE:/run/secrets/agora.json:ro" --entrypoint node "$image" --input-type=module - <<\'JS\'',
+    'docker run --rm -i --network none --read-only --cap-drop ALL --tmpfs /tmp:rw,nosuid,nodev,size=8m -e MODE="$mode" -v "$auth:/run/secrets/agora.json:ro" --entrypoint node "$image" --input-type=module - <<\'JS\'',
     "import { createRelay } from './server.mjs';",
     "import { readFileSync } from 'node:fs';",
     "import { once } from 'node:events';",
-    "const relay = createRelay({origin:'" + target.site + "',config:JSON.parse(readFileSync('/run/secrets/agora.json','utf8'))});",
+    "import { Accounts } from './accounts.mjs';",
+    "const origin='" + target.site + "', database='/tmp/test.sqlite';",
+    "new Accounts(database, origin, true).close();",
+    "const relay = createRelay(process.env.MODE ? {origin,database} : {origin,config:JSON.parse(readFileSync('/run/secrets/agora.json','utf8'))});",
     "relay.server.listen(0,'127.0.0.1'); await once(relay.server,'listening');",
     "const url = 'http://127.0.0.1:' + relay.server.address().port;",
     "try { for (const [p, status] of [['/health',204],['/api/session',401],['/api/version',200],['/app.js',200]]) {",

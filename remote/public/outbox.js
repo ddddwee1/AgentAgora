@@ -4,13 +4,14 @@ const KEY = 'agora.outbox', LIMIT = 30;
 // Later than this the user may have moved on. Such a request waits for a decision.
 const FRESH = 10 * 60_000;
 
-export function createOutbox(storage, now = Date.now) {
+export function createOutbox(storage = null, now = Date.now) {
   let entries = [];
   try {
-    const saved = JSON.parse(storage.getItem(KEY));
+    const saved = storage && JSON.parse(storage.getItem(KEY));
     if (Array.isArray(saved)) entries = saved.filter((e) => typeof e?.id === 'string' && e.body?.id === e.id);
   } catch { /* Nothing saved that can be read: the list starts empty. */ }
   const save = () => {
+    if (!storage) return;
     try {
       if (entries.length) storage.setItem(KEY, JSON.stringify(entries));
       else storage.removeItem(KEY);
@@ -43,4 +44,14 @@ export function createOutbox(storage, now = Date.now) {
       save();
     },
   };
+}
+
+// sessionStorage survives reloads and can be copied to a new tab. Validate
+// its login scope before reading a draft, a recipient or any queued action.
+export function setLoginScope(storage, scope) {
+  try {
+    if (scope && storage.getItem('agora.scope') === scope) return;
+    for (const name of ['agora.scope', 'agora.view', 'agora.session', KEY]) storage.removeItem(name);
+    if (scope) storage.setItem('agora.scope', scope);
+  } catch { /* Browsers that disable storage keep state in memory. */ }
 }

@@ -12,11 +12,10 @@ import { asRecord, isNativeRequestId, requestKey, toErrorMessage } from './proto
 // The trusted host still performs policy-bound library requests over MCP.
 export function providerInvocation(command:string,args:readonly string[]) {
   const home=resolve(process.env.AGORA_HOME||join(homedir(),'.agora'));
-  if(process.platform!=='darwin'||(!existsSync(join(home,'libraries.yaml')) &&
-      !existsSync(join(home,'operator','exchange.json'))))return {command,args};
-  const base=realpathSync(home);
+  if(process.platform!=='darwin')return {command,args};
+  const base=existsSync(home)?realpathSync(home):home;
   const denied=[join(homedir(),'.config','agora-knowledge'),
-    ...['tokens','contributors','libraries','operator','archives','libraries.yaml'].map(n=>join(base,n))];
+    ...['tokens','contributors','libraries','operator','archives','libraries.yaml','remote.key'].map(n=>join(base,n))];
   const paths=[...new Set(denied.flatMap(p=>existsSync(p)?[p,realpathSync(p)]:[p]))];
   const rules=paths.map(p=>'(subpath '+JSON.stringify(p)+')').join(' ');
   const profile='(version 1)(allow default)(deny file-read-data file-write* '+rules+')';

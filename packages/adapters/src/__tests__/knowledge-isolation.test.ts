@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { providerInvocation } from '../json-rpc-stdio.js';
 
-it.runIf(process.platform==='darwin').each(['libraries.yaml','operator/exchange.json'])('isolates credentials and operator proofs with %s',config=>{
+it.runIf(process.platform==='darwin').each(['libraries.yaml','operator/exchange.json','operator/device.json'])('isolates credentials and operator proofs with %s',config=>{
   const home=mkdtempSync(join(tmpdir(),'agora-guard-'));
   try {
     vi.stubEnv('HOME',home);

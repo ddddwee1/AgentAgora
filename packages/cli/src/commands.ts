@@ -12,6 +12,7 @@ import { AgoraDaemonClient } from '@agora/daemon';
 import { formatDoctorReport, runDoctor } from './doctor.js';
 import { boardOutput } from './board.js';
 import { parseFlags } from './arguments.js';
+import { deviceStatus, pairCli, remoteUrl } from './remote-pair.js';
 import { kbHelp, kbRequest } from './kb.js';
 import { launchTui } from './tui/launcher.js';
 export type { CliIo } from './user-commands.js';
@@ -48,6 +49,22 @@ export async function runCli(
     return code;
   };
   const asJson = flags.json === true;
+  if (subcommand === 'remote') {
+    const usage = 'agora remote pair [--name <设备名称>] | status | unpair\n';
+    if (flags.help || positionals.length === 1) { io.stdout(usage); return 0; }
+    const action = positionals[1]!;
+    if (!managed || positionals.length !== 2 || !['status', 'pair', 'unpair'].includes(action) ||
+        (flags.name && action !== 'pair')) { io.stderr(usage); return 1; }
+    try {
+      if (action === 'pair') io.stdout(await pairCli(remoteUrl(), io.stdout, flag('name')) + '\n');
+      else {
+        const info = await deviceStatus(remoteUrl(), action === 'unpair');
+        if (asJson) return print(info);
+        io.stdout([info.paired ? '已配对' : '已撤销', info.origin, info.username, info.name].join(' · ') + '\n');
+      }
+      return 0;
+    } catch (error) { io.stderr((error as Error).message + '\n'); return 1; }
+  }
   if (subcommand === 'upgrade' && !flags.help) {
     if (!managed) { io.stderr('升级仅适用于本机托管的服务\n'); return 1; }
     if (positionals[1] === 'status') {

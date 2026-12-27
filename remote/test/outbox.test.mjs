@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createOutbox } from '../public/outbox.js';
+import { createOutbox, setLoginScope } from '../public/outbox.js';
 
 const MINUTE = 60_000;
 function storage() {
@@ -60,4 +60,25 @@ test('damaged, foreign or refused storage never stops the page', () => {
   assert.equal(box.due('h1').length, 30);
   box.clear();
   assert.equal(box.has('n39'), false);
+});
+
+test('a login change discards previous drafts, receipts and pending approvals before hydration', () => {
+  const tab = storage();
+  const seed = () => {
+    createOutbox(tab).add(request('queued', {}, { approvalId: 'a' }));
+    tab.setItem('agora.view', 'draft');
+    tab.setItem('agora.session', 'h1');
+  };
+  seed();
+  setLoginScope(tab, 'one');
+  assert.deepEqual([...tab.values.keys()], ['agora.scope']);
+  seed();
+  setLoginScope(tab, 'one');
+  assert.equal(createOutbox(tab).due('h1').length, 1);
+  setLoginScope(tab, 'two');
+  assert.equal(createOutbox(tab).due('h1').length, 0);
+  assert.deepEqual([...tab.values.keys()], ['agora.scope']);
+  seed();
+  setLoginScope(tab);
+  assert.equal(tab.values.size, 0);
 });

@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, lstatSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { findSecrets } from './secrets.js';
+import { readBinding } from '../remote-pair.js';
 import { homePath } from './state.js';
 import type { Deployment } from './targets.js';
 
@@ -45,7 +46,18 @@ function problems(path: string, text: string, ssh: string): string[] {
   if (text.includes('\0')) return ['不是文本文件'];
   const host = ssh.split('@').at(-1)!;
   const keyFile = join(homePath(), 'remote.key'), key = existsSync(keyFile) ? readFileSync(keyFile, 'utf8').trim() : '';
-  const own = ([[host.includes('.') && host, '部署服务器地址'], [key.length > 20 && key, 'Remote 配对密钥']] as const).flatMap(([value, kind]) => {
+  const keys = [key];
+  const folder = join(homePath(), 'operator', 'remote');
+  if (existsSync(folder)) for (const file of readdirSync(folder)) {
+    if (!/^[0-9a-f]{64}\.json$/.test(file)) continue;
+    const path = join(folder, file);
+    if (!lstatSync(path).isFile()) throw Error('请检查设备凭证目录');
+    const { origin } = JSON.parse(readFileSync(path, 'utf8'));
+    const binding = readBinding(origin);
+    if (!binding) throw Error('请检查设备凭证');
+    keys.push(binding.key);
+  }
+  const own = ([[host.includes('.') && host, '部署服务器地址'], ...keys.map(value => [value.length > 20 && value, 'Remote 配对密钥'] as const)] as const).flatMap(([value, kind]) => {
     const line = value ? text.split('\n').findIndex((row) => row.includes(value)) + 1 : 0;
     return line ? [`第 ${line} 行（${kind}）`] : [];
   });

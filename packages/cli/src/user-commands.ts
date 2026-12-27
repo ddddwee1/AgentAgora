@@ -18,6 +18,8 @@ export interface CliIo {
 export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [--socket <socket>]
   agora [--no-mouse] [--self-dev]  Open TUI, optionally allow upgrades of this Agora checkout
   upgrade [--local | --full | --remote | --package <archive>] [--background]
+  remote pair [--name <name>]            Pair this computer with your Remote account
+  remote status | remote unpair          Check or revoke its device credential
   upgrade status                         View the last upgrade
   upgrade auto on|off|status             Full upgrade on successful self-dev delivery
   --version                    Active local release

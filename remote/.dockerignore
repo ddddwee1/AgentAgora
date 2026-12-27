@@ -3,5 +3,7 @@
 !package-lock.json
 !server.mjs
 !auth.mjs
+!accounts.mjs
+!admin.mjs
 !public/
 !public/**
