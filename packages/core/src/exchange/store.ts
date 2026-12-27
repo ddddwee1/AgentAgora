@@ -12,7 +12,7 @@ type Head = {
 };
 type Account = Principal & { created: number };
 type Document = Article & Pick<Entry, 'author'|'contributors'|'agent'>;
-type Result = Pick<Receipt, 'id'|'version'|'status'|'seq'>;
+type Result = Pick<Receipt, 'id'|'version'|'status'|'seq'|'agent'>;
 const day = 86400000;
 const unique = (items: string[]) => [...new Set(items)];
 const missing = '条目不可用';
@@ -273,9 +273,14 @@ export class ExchangeStore {
       const items = this.all<Head>(`SELECT * FROM heads WHERE state IN ('live','hidden','withdrawn')
         ORDER BY touch DESC`).map(h => {
         const {title,author,contributors} = this.doc(h);
-        return {id:h.id,state:h.state,version:h.version,author,contributors,title,reports:this.feedback(h.id).reports ?? 0};
+        const reasons = this.all<{reason:string;total:number}>(`SELECT choice AS reason,count(*) AS total FROM
+          (SELECT s.choice,row_number() OVER (PARTITION BY account ORDER BY seq DESC) AS n FROM signals s
+          JOIN heads x ON x.id=s.id WHERE x.root=? AND s.kind='report') WHERE n=1 GROUP BY choice`,h.id);
+        return {id:h.id,state:h.state,version:h.version,author,contributors,title,target:h.target,
+          reports:reasons.reduce((n,r)=>n+r.total,0),reasons};
       });
-      return {items,merges:this.all('SELECT id,source,seq FROM merges')};
+      const maintainers = this.all<{name:string}>('SELECT name FROM users WHERE token IS NOT NULL ORDER BY name').map(u=>u.name);
+      return {items,maintainers,merges:this.all('SELECT id,source,seq FROM merges')};
     }
     const match = /^\/v1\/(entries|receipts)\/([^/]+)$/.exec(url.pathname);
     check(match,'没有这个接口',404);
@@ -295,7 +300,8 @@ export class ExchangeStore {
       ).map(v=>({...JSON.parse(v.doc),version:v.version}));
       return {id:h.id,versions};
     }
-    return this.entry(h);
+    const entry = this.entry(h);
+    return {...entry,state:h.state,canWithdraw:h.state==='live' && !h.accepted && this.soleOwner(h,entry,who.name)};
   }
 
   private receipt(user: string, op: string, digest?: string): (Receipt & {originalEpoch?:string})|undefined {
@@ -485,12 +491,11 @@ export class ExchangeStore {
     check(b.base === version,stale,409);
     check(!h.accepted,'已采纳附注不能直接修改',409);
     if (method === 'DELETE') {
-      check(!b.agent,'撤回需本人发起',403);
       fields('base','agent');
       check(this.soleOwner(h,prior,p.name),'涉及其他贡献者，请联系管理员隐藏或转交',403);
-      const seq = this.event(p.name,'withdraw',id);
+      const seq = this.event(p.name,b.agent ? 'withdraw-agent' : 'withdraw',id);
       this.setState(h,'withdrawn',seq);
-      return {id,version,status:'withdrawn',seq};
+      return {id,version,status:'withdrawn',seq,...(b.agent && {agent:true})};
     }
     fields(...textFields,'base','merge','mergeBase','accept','acceptBase');
     const a = article(b);

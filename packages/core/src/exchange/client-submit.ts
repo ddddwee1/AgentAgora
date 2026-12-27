@@ -129,9 +129,21 @@ function build(db:DatabaseSync,ctx:ClientContext,args:RequestBody,op:string,agen
     }
     return {...common,path:path+'/'+action,method:'POST',body};
   }
-  operator(ctx);
   check(positive(args.base),'请指定当前版本号');
-  if (action==='withdraw') return {...common,path,method:'DELETE',body:{op,base:args.base}};
+  if (action==='withdraw') {
+    if (agent) {
+      // A draft, an alias, or a private entry is never a withdrawal target.
+      // The service checks ownership again, including any newly added or hidden notes.
+      const shared=document(db,cached,id);
+      check(shared,'请先同步并核对共享条目编号',404);
+      check(shared.base===args.base,changed,409);
+      const entry=payload(shared);
+      check(!entry.accepted && entry.author===ctx.account && entry.contributors.every(c=>c===ctx.account),
+        '只能撤回当前账号独立维护的知识',403);
+    } else operator(ctx);
+    return {...common,path,method:'DELETE',body:{op,base:args.base,...(agent && {agent:true})}};
+  }
+  operator(ctx);
   const {command,to,version}=args;
   check(action==='admin' && typeof command==='string' &&
     ['hide','restore','purge','undo','transfer','rollback'].includes(command),'未知的管理操作');
@@ -152,18 +164,37 @@ function freeze(db:DatabaseSync,ctx:ClientContext,args:RequestBody) {
     check(args.op,'确认需要原始请求号');
   }
   const work=args.action==='push' && validId(args.id) ? draft(db,args.id) : undefined;
-  const prior=work && db.prepare('SELECT * FROM pending WHERE draft=?').get(work.id) as Operation|undefined;
+  // Withdrawals have no local draft. Bind repeat calls to the original operation
+  // by canonical ID, even if a pull has already removed the cached row.
+  let prior=work && db.prepare('SELECT * FROM pending WHERE draft=?').get(work.id) as Operation|undefined;
+  if (args.action==='withdraw' && validId(args.id)) {
+    prior=db.prepare(`SELECT * FROM pending WHERE draft IS NULL
+      AND json_extract(frozen,'$.method')='DELETE' AND json_extract(frozen,'$.path')=?
+      AND (phase<>'preview' OR json_extract(frozen,'$.agent')=?)
+      ORDER BY phase='preview',rowid DESC LIMIT 1`).get('/v1/entries/'+args.id,
+        args.op ? null : Number(ctx.agent)) as Operation|undefined;
+  }
   let old=args.op ? operation(db,args.op) : prior;
   if (args.op) check(old && (!prior || prior.op===args.op),'找不到该请求，请重新预览',409);
   // A fresh preview without an explicit operation may replace an unsent one.
   // A request that has reached the network is never superseded this way.
-  if (!args.op && old?.phase==='preview') old=undefined;
+  if (!args.op && old?.phase==='preview') {
+    const previous:Frozen=JSON.parse(old.frozen);
+    if (previous.method!=='DELETE' || ctx.policy!=='ask' ||
+        previous.body.base!==args.base || previous.epoch!==cursor(db).epoch) {
+      db.prepare('DELETE FROM pending WHERE op=?').run(old.op);
+      old=undefined;
+    }
+  }
   const original=old && JSON.parse(old.frozen) as Frozen;
   if (original) {
     check(original.action===args.action && original.draft===work?.id,'不可更换请求目标',409);
     check(!ctx.agent || original.agent,personal,403);
     if (old!.phase!=='preview') {
-      if (!original.draft) {
+      if (original.method==='DELETE') {
+        check(original.path==='/v1/entries/'+args.id && original.body.base===args.base,
+          '请用原编号和版本核对未决撤回',409);
+      } else if (!original.draft) {
         const current=build(db,ctx,args,original.op,original.agent);
         check(current.path===original.path && JSON.stringify(current.body)===JSON.stringify(original.body),
           '不可更换原操作的内容',409);
@@ -198,6 +229,7 @@ export function pending(db:DatabaseSync,ctx:ClientContext) {
     const f=JSON.parse(row.frozen) as Frozen;
     const isolated=f.draft && document(db,working,f.draft)?.isolated;
     return {id:f.draft??f.body.id,op:f.op,phase:row.phase,action:f.action,expected:f.rev,path:f.path,
+      ...(f.method==='DELETE' && {id:f.path.slice('/v1/entries/'.length),base:f.body.base,agent:f.agent}),
       ...(!isolated && row.phase!=='received' && {confirm:confirmation(ctx,row.frozen),body:f.body})};
   });
   return {drafts,requests};
@@ -207,7 +239,8 @@ async function receive(db:DatabaseSync,ctx:ClientContext,op:string,result:Receip
   check(result && result.op===op && validId(result.id) && typeof result.epoch==='string' && result.epoch &&
     Number.isSafeInteger(result.seq) && result.seq>=0 && positive(result.version) &&
     typeof result.status==='string','回执无效，请保留请求号后重新查询',502);
-  const receipt={op,id:result.id,epoch:result.epoch,seq:result.seq,version:result.version,status:result.status};
+  const receipt={op,id:result.id,epoch:result.epoch,seq:result.seq,version:result.version,status:result.status,
+    ...(result.agent===true && {agent:true})};
   const outstanding=atomic(db,()=>{
     db.prepare("UPDATE pending SET result=?,phase='received' WHERE op=? AND phase<>'preview'")
       .run(JSON.stringify(receipt), op);

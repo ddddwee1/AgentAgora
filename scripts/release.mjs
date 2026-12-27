@@ -46,7 +46,7 @@ try {
   copyFileSync('docs/KNOWLEDGE-0.27.md', join(target, 'docs/KNOWLEDGE-0.27.md'));
   cpSync('docs/examples/general', join(target, 'docs/examples/general'), { recursive: true });
   copyFileSync('agora.config.yaml', join(target, 'agora.example.yaml'));
-  for (const file of ['review.js', 'index.html', 'style.css', 'exchange.html']) {
+  for (const file of readdirSync('packages/cli/knowledge-ui')) {
     const path = join('knowledge-ui', file);
     if (!readFileSync(join(target, path)).equals(readFileSync(join('packages/cli', path)))) {
       throw new Error('发布包中的知识审阅页面与源码不一致');

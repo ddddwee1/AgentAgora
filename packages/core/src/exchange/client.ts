@@ -54,7 +54,7 @@ export async function exchangeClient(ctx:ClientContext,args:RequestBody) {
   const action=String(args.action);
   const local=ctx.agent||ctx.operator;
   const read=['sources','search','read'].includes(action);
-  check(read || local && (ctx.operator || ['write','push','feedback'].includes(action)),
+  check(read || local && (ctx.operator || ['write','push','feedback','withdraw'].includes(action)),
     '操作仅限本机本人',403);
   const db=database(ctx.home,profile(ctx));
   try {

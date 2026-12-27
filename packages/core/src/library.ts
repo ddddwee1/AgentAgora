@@ -40,6 +40,7 @@ const agentFields = new Map<string,string[]>([
   ['write',['id','expected','title','content','tags','scope','kind','target','base','localOnly']],
   ['push',['id','expected']],
   ['feedback',['id','vote','hardware']],
+  ['withdraw',['id','base']],
 ]);
 
 function exchangeArgs(action:string,args:Record<string,unknown>,localAccess:boolean) {
@@ -107,7 +108,7 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
         !org.canSaveDocument(caller.agentId,live) || org.parallel.state(live.taskId)?.verify ||
         org.getActiveExecutionContextForAgent(caller.agentId)?.attemptId!==task.attemptId ||
         org.store.getSetting<string[]>('org.frozen')?.includes(live.projectId))
-      deny('仅执行可写任务的 Chief 可以同步、写稿、推送或反馈');
+      deny('仅执行可写任务的 Chief 可以同步、写稿、推送、反馈或撤回');
     org.policyGate.assertPrincipalActive(caller);
   };
   const query = String(args.query ?? '').trim().toLowerCase();
@@ -138,7 +139,7 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
       if (!task && caller.role !== 'chief') deny('请在当前任务中查阅知识');
       const fields = agentFields.get(action);
       if (!fields || Object.keys(args).some(k => !['action','projectId','commandId',...fields].includes(k)))
-        deny('知识工具仅支持 search、read、write、push、feedback，请使用当前动作的参数');
+        deny('知识工具仅支持 search、read、write、push、feedback、withdraw，请使用当前动作的参数');
     } else if (!read && (!local || args.exchange !== true)) {
       deny('该操作仅可通过本机 agora kb 执行');
     }
@@ -158,7 +159,8 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
         if (task && org.getActiveExecutionContextForAgent(caller.agentId)?.attemptId !== task.attemptId) stale();
         if (!read) {
           assertWriter();
-          if (assigned !== projectId || projectRoot(org, projectId, caller).checkout === 'worktree')
+          if (!task || org.parallel.state(task.taskId) || assigned !== projectId ||
+              projectRoot(org, projectId, caller).checkout === 'worktree')
             deny('临时副本请通过本机候选交付');
         }
       }

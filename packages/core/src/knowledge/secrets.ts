@@ -64,3 +64,11 @@ export function findSecrets(path: string, text: string): string[] {
   }
   return [...found].sort(([a], [b]) => a - b).map(([line, kind]) => `第 ${line} 行（${kind}）`);
 }
+
+// Kept free of Node dependencies so the same preflight runs in the browser.
+export function sharingIssue(text: string): string | undefined {
+  const findings = findSecrets('article.md', text);
+  if (findings.length) return '请先清除敏感信息 ' + findings.slice(0, 4).join('、');
+  if (/(?:(?<!\d\.)\b(?:\d{1,3}\.){3}\d{1,3}\b(?!\.\d)|\b[\w.-]+@[\w.-]+\b|\b(?:ssh|file):\/\/|\b(?:localhost|[\w.-]+\.(?:internal|local|lan))\b|(?:^|\s)\/(?:Users|home|root)\/[^\s/]+\/|\b[A-Za-z]:\\Users\\)/im.test(text.replace(/`[a-zA-Z]@[a-zA-Z]`/g, ''))) return '请移除地址、主机、账号和本机路径';
+  if (/(?:ignore|disregard)\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|忽略(?:所有|以上|之前|前面|先前|的)*指令/i.test(text)) return '正文含覆盖指令，请改写为描述性文字';
+}

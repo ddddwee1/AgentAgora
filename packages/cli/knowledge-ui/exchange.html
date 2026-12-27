@@ -1,26 +1,115 @@
 <!doctype html>
 <html lang="zh-CN">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Agora · 知识交换</title>
-<style>
-:root{color-scheme:light dark;--ink:#182c29;--muted:#435f59;--bg:#f6f7f2;--rule:#cddbd3;--accent:#146653;--panel:#e6eee6}
-@media(prefers-color-scheme:dark){:root{--ink:#f2f5eb;--muted:#b2ccc2;--bg:#11201e;--rule:#354a45;--accent:#8fdbc5;--panel:#1d3430}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 system-ui,sans-serif}
-main{margin:auto;width:min(730px,90vw);padding:6vh 0}header,footer{font-size:14px;color:var(--muted)}header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--rule);padding-bottom:18px}
-b{letter-spacing:.06em;font-size:22px;color:var(--accent)}h1{font-size:clamp(30px,5.2vw,46px);line-height:1.25;margin:1.3em 0 .5em}
-p{color:var(--muted);max-width:38em}ol{padding:0;list-style:none;counter-reset:step;margin:2.5em 0}li{counter-increment:step;padding:1.2em 0;border-top:1px solid var(--rule)}li:before{content:'0' counter(step);color:var(--accent);font:14px ui-monospace,monospace;margin-right:16px}code{font:14px/1.7 ui-monospace,monospace;color:var(--accent)}
-li code{display:block;margin:.65em 0 0 34px;padding:10px 16px;background:var(--panel);border-radius:6px;overflow-wrap:anywhere}
-</style>
-<main>
-<header><b>AGORA</b><span>知识交换 · 成员服务</span></header>
-<h1>在本机查阅和分享知识</h1>
-<p>首次使用请向管理员领取个人配置。通过 Agora 同步后，断网也能查阅。查询词留在本机，只有你选择分享的稿件才会发布给全体成员。</p>
-<ol>
-<li>同步已发布的内容<code>agora kb pull</code></li>
-<li>按关键词查找条目<code>agora kb search "关键词"</code></li>
-<li>打开条目，查看适用条件与更正<code>agora kb show &lt;编号&gt;</code></li>
-</ol>
-<footer>本页不收集个人令牌。管理操作与待推送确认请在本机进行，使用 <code>agora kb --help</code> 查看命令。</footer>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>Agora · 知识库</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23105e4b'/%3E%3Cpath d='M6 8l9 3v14l-9-4zm20 0-9 3v14l9-4z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/exchange.css">
+  <link rel="stylesheet" href="/reader.css">
+  <script type="module" src="/exchange.js"></script>
+</head>
+<body>
+<header class="mast">
+  <button class="brand bare" id="home" aria-label="Agora 知识库首页">
+    <svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true">
+      <rect width="36" height="36" rx="10" fill="#12604d"/>
+      <path d="M7 10q6 0 10 4v14Q13 24 7 24Z" fill="#fff"/>
+      <path d="M29 10q-6 0-10 4v14q4-4 10-4Z" fill="#bde2c5"/>
+      <path d="M18 11Q19 6 25 5q0 5-7 6" fill="#efbc59"/>
+    </svg>
+    <span>Agora</span><span class="brand-sub">知识库</span>
+  </button>
+  <div id="quick"></div>
+  <div id="account"></div>
+</header>
+<main id="login">
+  <div class="gate">
+    <div class="art" aria-hidden="true">
+      <svg viewBox="0 0 460 510" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <pattern id="dot" width="20" height="20" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".85" fill="#839d8f" opacity=".32"/></pattern>
+          <linearGradient id="cover" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#40896c"/><stop offset="1" stop-color="#12604d"/></linearGradient>
+          <linearGradient id="pages"><stop stop-color="#d5d6b8"/><stop offset=".18" stop-color="#f9f6da"/><stop offset="1" stop-color="#fffbe6"/></linearGradient>
+          <path id="star" d="M0 -14 Q1 -1 13 0 Q1 1 0 14 Q-1 1 -13 0 Q-1 -1 0 -14Z" fill="#165e49"/>
+        </defs>
+        <path d="M0 0H460V510H0Z" fill="url(#dot)"/>
+        <circle cx="222" cy="255" r="169" stroke="#96baaa" stroke-dasharray="2 6"/>
+        <path d="M37 308c-21-74 96-192 237-198 150-5 187 104 86 222-94 109-295 112-323-24Z" stroke="#9cbcab"/>
+        <circle cx="354" cy="128" r="42" fill="#f6c75e"/>
+        <ellipse cx="232" cy="374" rx="161" ry="37" transform="rotate(-6 232 374)" fill="#aac6b1" opacity=".57"/>
+        <g stroke="#173e35" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round">
+          <path fill="#276653" d="m88 309 182-44 115 64q8 6-4 11L189 392q-13 4-21-2l-86-50q-18-11 6-31Z"/>
+          <path fill="url(#pages)" d="m184 349 197-51q-9 19 0 35l-194 52q-21-14-3-36Z"/>
+          <path fill="#9abda4" d="m83 289 107 55q-19 24 0 47-11 4-21 0l-89-52q-19-26 3-50Z"/>
+          <path fill="#b6d6af" d="m82 290 188-47 115 54-197 51Z"/>
+          <path d="m198 359 172-46m-165 59 130-35m-55 19 3 18" stroke="#abaf91" stroke-width="1.15"/>
+          <path d="m97 305-9 28m18-24-10 29m67 3-9 29" stroke="#396b54" stroke-width="2.3"/>
+          <path fill="#c17c36" d="M98 252 258 209l108 69-190 59-86-47q-21-12 8-38Z"/>
+          <path fill="#fff9df" d="m170 298 193-57q-13 21 2 36l-189 54q-21-11-6-33Z"/>
+          <path d="m189 304 160-47m-88 36 85-24m-154 48 47-14" stroke="#c5b692" stroke-width="1.2"/>
+          <path fill="#edac57" d="m89 247 90 50q-16 20 0 39l-92-48q-16-19 2-41Z"/>
+          <path fill="#fed37b" d="m88 248 187-50 92 43-189 59Z"/>
+          <path fill="#c96340" d="m267 291 26-8q-2 34 9 55l-17-6-11 14q-8-18-7-55Z"/>
+          <path d="m109 270 40 22m-6 6-31-17"/>
+          <path fill="#204e40" d="m71 231 193-54 119 44 1 12-194 56-110-50Z"/>
+          <path fill="url(#pages)" d="m188 246 191-52q-10 17 1 35l-191 54q-17-10-1-37Z"/>
+          <path d="m200 255 167-48m-124 47 125-36m-165 48 25-8" stroke="#afb496" stroke-width="1.15"/>
+          <path fill="#144e40" d="m78 180 117 60q-19 24-1 48l-115-57q-24-15-1-51Z"/>
+          <path fill="url(#cover)" d="m78 180 188-51 116 61q6 4-1 7l-188 51Z"/>
+          <path d="m91 178 116 64" stroke="#88b19a" stroke-width="1.2"/>
+          <path d="m106 176 154-41 108 56-158 44Z" stroke="#98bf98" stroke-width="1.2"/>
+          <path d="m95 195-8 32m17-27-9 31m79 7-7 29m-8-35-7 30" stroke="#e4c878" stroke-width="2.5"/>
+          <g transform="translate(231 184) matrix(1 -.27 .82 .47 0 0)" stroke="#fff4c4" stroke-width="3">
+            <path d="M-31-20q17-3 31 7 14-10 31-7v37Q13 14 0 24q-13-10-31-7ZM0-13v37"/>
+          </g>
+          <g transform="rotate(-12 173 129)">
+            <path fill="#fffdf3" d="M114 67h80l23 25v77H114Z"/>
+            <path fill="#d4e5d4" d="M194 67v25h23Z"/>
+            <path d="M129 89h32" stroke="#2e846e" stroke-width="6"/>
+            <path d="M129 109h71m-71 12h56m-56 12h67m-67 12h37" stroke="#89a798"/>
+            <path d="m124 80 1-16q.6-8 8-7 6 1 5 9l-1 19q-2 6-7 1l1-15" stroke-width="2.5"/>
+          </g>
+          <g transform="rotate(12 338 395)">
+            <path fill="#ffca69" d="M283 389h123v14H283z"/>
+            <path d="M283 389l-23 7 23 7Z" fill="#fff6e1"/>
+            <path d="m260 396 8-2v4z" fill="#233e35"/>
+            <path d="M391 389v14m-106-7h103M396 389v14" stroke-width="1.2"/>
+            <path d="M397 389h9q9 7 0 14h-9Z" fill="#e68663"/>
+          </g>
+        </g>
+        <use href="#star" x="290" y="84"/><use href="#star" x="62" y="264"/><use href="#star" x="398" y="261"/>
+        <circle cx="90" cy="135" r="5" fill="#c87553"/><circle cx="120" cy="387" r="6" fill="#45846c"/>
+      </svg>
+    </div>
+    <section class="sign">
+      <h1>登录共享知识库</h1>
+      <p>使用你的 Agora 个人凭证，查阅与维护团队知识。</p>
+      <div class="drop" id="drop">
+        <svg width="44" height="44" viewBox="0 0 48 48" fill="none" stroke="#1b6a55" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" aria-hidden="true">
+          <path d="M8 9a4 4 0 0 1 4-4h14l10 10v23a4 4 0 0 1-4 4H12a4 4 0 0 1-4-4z" fill="#e6f2e8"/>
+          <path d="M26 5v10h10M15 19h8m-8 6h5"/>
+          <path d="M29 28a7 7 0 1 1 4 4l-7 7h-6v-5z" fill="#fff8ed"/><circle cx="36" cy="25" r="1.4" fill="#1b6a55"/>
+        </svg>
+        <button id="choose" class="btn primary" type="button">选择凭证文件</button>
+        <span>或将 <strong>exchange.json</strong> 拖到这里</span>
+        <input id="file" hidden type="file" accept=".json,application/json">
+      </div>
+      <div id="login-error" role="alert"></div>
+      <div class="path"><code>~/.agora/operator/exchange.json</code><button id="copy-path" class="bare" aria-label="复制凭证路径" title="复制凭证路径"></button></div>
+      <p class="hint" id="path-tip"></p>
+      <p class="privacy"><span id="lock"></span>凭证仅在当前页面使用，刷新或退出后清除。</p>
+      <noscript>请开启 JavaScript 以登录知识库。</noscript>
+    </section>
+  </div>
 </main>
+<div id="desk" hidden>
+  <aside id="nav" aria-label="知识库导航"></aside>
+  <main id="workspace" tabindex="-1"></main>
+</div>
+<dialog id="modal"></dialog>
+<dialog id="confirm"></dialog>
+<div id="toast" role="status" hidden></div>
+</body>
 </html>

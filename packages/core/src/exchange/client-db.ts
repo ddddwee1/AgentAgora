@@ -127,5 +127,10 @@ export function isolateMissing(db:DatabaseSync) {
       )));
     DELETE FROM terms WHERE rowid IN (SELECT rowid FROM docs WHERE isolated=1);
     DELETE FROM pending WHERE phase='preview' AND draft IN (SELECT id FROM docs WHERE isolated=1);
+    DELETE FROM pending WHERE phase='preview' AND json_extract(frozen,'$.method')='DELETE'
+      AND json_extract(frozen,'$.agent')=1 AND NOT EXISTS (
+        SELECT 1 FROM docs WHERE domain='shared' AND '/v1/entries/'||id=json_extract(frozen,'$.path')
+          AND base=json_extract(frozen,'$.body.base') AND (SELECT epoch FROM cursor)=json_extract(frozen,'$.epoch')
+      );
   `);
 }

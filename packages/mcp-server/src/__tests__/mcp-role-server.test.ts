@@ -2,7 +2,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { once } from 'node:events';
+import { randomBytes } from 'node:crypto';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
+import { ExchangeStore, exchangeServer } from '@agora/core/knowledge';
 import { AgoraOrchestrator, ManualClock, PolicyForbiddenError, StaleGenerationError } from '@agora/core';
 import type { AgentPrincipal } from '@agora/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -57,6 +60,8 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
   it('switches an existing Chief to the exchange menu and keeps confirmation on the host',async()=>{
     const orch=new AgoraOrchestrator({workspaceId:'library',dbPath,clock:new ManualClock(),
       providers:{'scripted-mock':new ScriptedMockAdapter({onTurn:async()=>{}})}});
+    const store=new ExchangeStore(':memory:');
+    const server=exchangeServer(store,tempDir);
     try {
       const chief=makePrincipal('library','chief','chief',null,tempDir);
       orch.registerAgent(chief,{engineKind:'scripted-mock',permissionMode:'yolo'});
@@ -69,25 +74,44 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
         return (schema.properties as Record<string,{enum?:string[]}>).action!.enum;
       };
       expect(actions()).toContain('sources');
+      const key=randomBytes(32).toString('base64url');
+      store.grant('test','member',key);
+      server.listen(0,'127.0.0.1');
+      await once(server,'listening');
+      const address=server.address();
+      if (!address || typeof address==='string') throw new Error('Missing HTTP test server');
       const dir=join(tempDir,'home','operator');
       mkdirSync(dir,{recursive:true});
-      writeFileSync(join(dir,'exchange.json'),JSON.stringify({origin:'http://127.0.0.1:1234',
-        account:'test',token:'t'.repeat(43),policy:'ask'}),{mode:0o600});
+      writeFileSync(join(dir,'exchange.json'),JSON.stringify({origin:'http://127.0.0.1:'+address.port,
+        account:'test',token:key,policy:'allow'}),{mode:0o600});
       expect(actions()).toEqual(['search','read']);
       orch.topologyManager.createProject(chief,'create-main',{projectId:'main',name:'Main',rootDir:tempDir,pmAgentId:null});
       const {waveId}=orch.store.createWave({goal:'save'});
       const {taskId}=orch.store.createTask({waveId,projectId:'main',assignee:'chief',title:'save',acceptanceCriteria:'ok'});
       orch.store.updateTask(taskId,{status:'running'});
       vi.spyOn(orch,'getActiveExecutionContextForAgent').mockReturnValue({taskId,waveId,attemptId:'writing',turnId:'turn'});
-      expect(actions()).toEqual(['search','read','write','push','feedback']);
+      expect(actions()).toEqual(['search','read','write','push','feedback','withdraw']);
       const call=(args:Record<string,unknown>)=>router.callTool(token,'agora_library',args);
       const {id,rev}=await call({action:'write',title:'sample',expected:0,content:'sample draft',tags:['test']}) as {id:string,rev:number};
       expect(await call({action:'read',id})).toMatchObject({content:'sample draft'});
       expect(()=>call({action:'push',id,expected:rev,confirm:'forbidden'})).toThrow(/confirm/);
+      expect(()=>call({action:'withdraw',id,base:1,confirm:'forbidden'})).toThrow(/confirm/);
+      await expect(call({action:'withdraw',id,base:1})).rejects.toMatchObject({statusCode:404});
+      const published=await call({action:'push',id,expected:rev}) as {id:string,version:number};
+      const withdraw={action:'withdraw',id:published.id,base:published.version};
       orch.store.setSetting('org.frozen',['main']);
       expect(actions()).toEqual(['search','read']);
       await expect(call({action:'push',id,expected:rev})).rejects.toMatchObject({statusCode:403});
-    } finally {await orch.shutdown();}
+      await expect(call(withdraw)).rejects.toMatchObject({statusCode:403});
+      orch.store.setSetting('org.frozen',[]);
+      expect(await call(withdraw)).toMatchObject({id:published.id,agent:true,status:'withdrawn'});
+      await expect(call({action:'read',id:published.id})).rejects.toMatchObject({statusCode:404});
+      expect(store.stats()).toMatchObject({entries:0,versions:1});
+    } finally {
+      if(server.listening) await new Promise<void>(resolve=>server.close(()=>resolve()));
+      store.close();
+      await orch.shutdown();
+    }
   });
 
   it('trims tools per role, enforces ACLs on tool calls, and revokes stale tokens immediately after generation bump', async () => {
@@ -351,7 +375,7 @@ it('only advertises exchange writes to an authorized Chief in an active writing 
     expect(fields).not.toHaveProperty('confirm');
     return fields.action!.enum;
   };
-  expect(menu('chief','task')).toEqual(['search','read','write','push','feedback']);
+  expect(menu('chief','task')).toEqual(['search','read','write','push','feedback','withdraw']);
   for (const role of ['worker','pm','chief'] as const) {
     expect(menu(role,'readonly')).toEqual(['search','read']);
     expect(menu(role,'task',{repoWrite:false})).toEqual(['search','read']);

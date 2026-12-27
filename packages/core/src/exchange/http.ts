@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage } from 'node:http';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { createRequire } from 'node:module';
 import { gzipSync } from 'node:zlib';
 import { knowledgeServer } from '../knowledge/transport.js';
 import { KnowledgeStore } from '../knowledge/store.js';
@@ -37,7 +38,19 @@ function archive(home: string) {
 
 export function exchangeServer(store: ExchangeStore, home: string, ui?: string) {
   const legacy = archive(home);
-  const landing = ui ? readFileSync(join(ui,'exchange.html')) : undefined;
+  const assets = new Map<string, {data:Buffer; mime:string}>();
+  if (ui) {
+    const local = createRequire(resolve(ui,'exchange.js'));
+    const files = ['exchange.html','exchange.css','exchange.js','session.js','reader.css','reader.js','marked.js','screen.js'];
+    for (const file of files) {
+      let path = join(ui,file);
+      // The CLI uses its installed dependencies. The container only ships static files.
+      if (!existsSync(path) && file === 'marked.js') path = local.resolve('marked');
+      if (!existsSync(path) && file === 'screen.js') path = join(ui,'..','node_modules','@agora','core','dist','knowledge','secrets.js');
+      const mime = file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html';
+      assets.set(file==='exchange.html' ? '/' : '/'+file, {data:readFileSync(path),mime});
+    }
+  }
   let pending = 0;
   const server = createServer({requestTimeout:15000, headersTimeout:10000, connectionsCheckingInterval:2000}, async (req,res) => {
     const url = req.url ?? '';
@@ -45,7 +58,7 @@ export function exchangeServer(store: ExchangeStore, home: string, ui?: string) 
     res.setHeader('cache-control','no-store');
     res.setHeader('x-content-type-options','nosniff');
     res.setHeader('referrer-policy','no-referrer');
-    res.setHeader('content-security-policy',"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+    res.setHeader('content-security-policy',"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
     function send(status: number, value?: unknown) {
       const json = value !== undefined ? Buffer.from(JSON.stringify(value)) : undefined;
       const compress = json && json.length > 4096 && /\bgzip\b/.test(req.headers['accept-encoding'] ?? '');
@@ -61,9 +74,10 @@ export function exchangeServer(store: ExchangeStore, home: string, ui?: string) 
     }
     res.setHeader('x-agora-exchange','1');
     if (method === 'GET' && url === '/health') return send(204);
-    if (method === 'GET' && url === '/' && landing) {
-      res.writeHead(200, {'content-type':'text/html; charset=utf-8'});
-      res.end(landing);
+    const asset = assets.get(url);
+    if ((method === 'GET' || method === 'HEAD') && asset) {
+      res.writeHead(200, {'content-type':asset.mime+'; charset=utf-8'});
+      res.end(method === 'HEAD' ? undefined : asset.data);
       return;
     }
     if (!url.startsWith('/v1/')) return send(404);
@@ -77,6 +91,9 @@ export function exchangeServer(store: ExchangeStore, home: string, ui?: string) 
       res.setHeader('x-agora-account', principal.name);
       if (req.headers['x-agora-account'] && req.headers['x-agora-account'] !== principal.name)
         return send(403, {message:'请核对账号'});
+      if (method === 'GET' && url === '/v1/me') {
+        return send(200,{name:principal.name,role:principal.role,readOnly:existsSync(join(home,'exchange-readonly'))});
+      }
       let body;
       if (method !== 'GET') {
         body = await input(req);

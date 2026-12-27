@@ -203,6 +203,44 @@ describe('knowledge exchange',()=>{
     expect(create(a,'private error').id).not.toBe(own.id);
   });
 
+  it('allows agent withdrawals only for the same independent author and preserves the audit trail',()=>{
+    const path=file();
+    const {store,a,b,admin,create,changes,read,moderate,update}=service(path);
+    const first=create(a,'owner sample');
+    const withdraw=(actor:Principal,id:string,base=1,op=randomUUID())=>
+      store.handle(actor,'DELETE',url(id),{op,base,agent:true}) as Receipt;
+    expect(()=>withdraw(admin,first.id)).toThrow(/自己的条目/);
+    expect(()=>withdraw(b,first.id)).toThrow(/自己的条目/);
+    update(a,first.id,1,'second edition');
+    expect(()=>withdraw(a,first.id)).toThrow(/版本/);
+    const op=randomUUID();
+    const done=withdraw(a,first.id,2,op);
+    expect(done).toMatchObject({id:first.id,agent:true,status:'withdrawn',version:2});
+    expect(withdraw(a,first.id,2,op)).toEqual(done);
+    expect(changes(done.seq-1).changes[0]?.removed).toEqual([first.id]);
+    expect(store.stats()).toMatchObject({entries:0,versions:2,seq:done.seq});
+    const db=new DatabaseSync(path,{readOnly:true});
+    try {
+      expect(db.prepare('SELECT actor,action FROM events WHERE seq=?').get(done.seq))
+        .toMatchObject({actor:a.name,action:'withdraw-agent'});
+    } finally {db.close();}
+
+    const main=create(a,'subject',{agent:true});
+    const note=create(b,'additional evidence',{kind:'note',target:main.id});
+    expect(()=>withdraw(a,main.id)).toThrow(/贡献者/);
+    moderate('hide',note.id,1);
+    expect(()=>withdraw(a,main.id)).toThrow(/贡献者/);
+    moderate('restore',note.id,1);
+    update(a,main.id,1,'updated',{accept:note.id});
+    expect(()=>withdraw(a,main.id,2)).toThrow(/贡献者/);
+    expect(()=>withdraw(b,note.id)).toThrow(/已采纳/);
+    expect(read(main.id).content).toBe('updated');
+    const source=create(a,'independent second');
+    const other=create(a,'source');
+    update(a,source.id,1,'merged',{merge:other.id,mergeBase:1});
+    expect(()=>withdraw(a,other.id,2)).toThrow(/别名/);
+  });
+
   it('delivers contiguous groups even after supersession or a boundary crossed during a pull',()=>{
     const {store,admin,a,changes,update}=service();
     const batch=Array.from({length:260},(_,i)=>({...article(text('topic '+i)),id:'t'+i,aliases:[]}));

@@ -50,7 +50,7 @@ it('switches discovery, hints and reads together, with no legacy write fallback'
 it('never lets Remote change identity, read project material or request administrative actions',async()=>{
   const {org,local}=fixture();
   const spoof={operator:true,agent:true,exchange:true,workspaceId:'elsewhere',account:'admin',remoteRead:false};
-  for(const action of ['push','feedback','admin','pending','write','history','receipt','pull'])
+  for(const action of ['push','feedback','withdraw','admin','pending','write','history','receipt','pull'])
     await expect(readLibrary(org,{action,...spoof})).rejects.toMatchObject({statusCode:403});
   await expect(readLibrary(org,{action:'search',query:'private',scope:'project'})).rejects.toMatchObject({statusCode:403});
   await readLibrary(org,{action:'read',docId:'one',ref:'current',...spoof});
@@ -65,7 +65,9 @@ it('never lets Remote change identity, read project material or request administ
 it('a valid model token cannot authorize a confirmation or mutate during a read-only attempt',async()=>{
   const {org,agent}=fixture();
   const write={action:'write',title:'test',content:'draft',expected:0,scope:'CPU only'};
+  const withdraw={action:'withdraw',id:'entry',base:1};
   await expect(agent(write)).rejects.toThrow(/Chief/);
+  await expect(agent(withdraw)).rejects.toThrow(/Chief/);
   const {waveId}=org.store.createWave({goal:'doc'});
   const {taskId}=org.store.createTask({waveId,projectId:'main',assignee:'chief',title:'write',acceptanceCriteria:'ok'});
   org.store.updateTask(taskId,{status:'running'});
@@ -75,13 +77,22 @@ it('a valid model token cannot authorize a confirmation or mutate during a read-
   const [ctx,params]=vi.mocked(runExchange).mock.calls[0]!;
   expect(ctx).toMatchObject({operator:false,agent:true,project:'main'});
   expect(params).toEqual(write);
+  await agent(withdraw);
+  expect(vi.mocked(runExchange).mock.calls[1]![1]).toEqual(withdraw);
   for (const forbidden of [{action:'push',confirm:'x'},{action:'push',op:'x'},{action:'write',operator:true},
-    {action:'push',merge:'other'},{action:'push',accept:'note'},{action:'admin'},{action:'withdraw'},{action:'receipt'}])
+    {action:'push',merge:'other'},{action:'push',accept:'note'},{action:'admin'},{action:'receipt'},
+    {...withdraw,agent:false},{...withdraw,confirm:'x'},{...withdraw,op:'x'},{...withdraw,command:'purge'}])
     await expect(agent(forbidden)).rejects.toMatchObject({statusCode:403});
+  org.store.setSetting('org.frozen',['main']);
+  await expect(agent(withdraw)).rejects.toMatchObject({statusCode:403});
+  org.store.setSetting('org.frozen',[]);
+  org.store.setSetting('autoTree:'+taskId,{requested:true});
+  await expect(agent(withdraw)).rejects.toMatchObject({statusCode:403});
   const review=org.store.createTask({waveId,projectId:'main',assignee:'chief',title:'review',acceptanceCriteria:'ok',readOnly:true});
   org.store.updateTask(review.taskId,{status:'running'});
   execution.mockReturnValue({waveId,taskId:review.taskId,turnId:'turn2',attemptId:'another'});
   await expect(agent(write)).rejects.toMatchObject({statusCode:403});
+  await expect(agent(withdraw)).rejects.toMatchObject({statusCode:403});
   await expect(agent({action:'feedback',id:'X',vote:'tested'})).rejects.toMatchObject({statusCode:403});
   await agent({action:'search',query:'word',scope:'shared'});
   execution.mockReturnValue(null);

@@ -43,9 +43,11 @@ export function exchangeContext(ctx: ExchangeContext): ClientContext {
     const write = method !== 'GET';
     if (write) {
       check(policy !== 'off' && (ctx.operator || ctx.agent), '未启用共享写入', 403);
-      if (!ctx.operator) {
-        check(method !== 'DELETE' && !path.startsWith('/v1/admin/') && !body?.merge && !body?.accept, '此操作必须由本人发起', 403);
-        if (path === '/v1/entries' || method === 'PUT') body = {...body, agent:true};
+      if (ctx.agent) {
+        check(!path.startsWith('/v1/admin/') && !body?.merge && !body?.accept, '此操作必须由本人发起', 403);
+        if (method === 'DELETE')
+          check(path.startsWith('/v1/entries/') && validId(path.slice('/v1/entries/'.length)), '撤回需要共享条目编号', 403);
+        if (path === '/v1/entries' || method === 'PUT' || method === 'DELETE') body = {...body, agent:true};
       }
     }
     // Do not follow redirects carrying a member credential, including same-site redirects.

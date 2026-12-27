@@ -1,0 +1,135 @@
+.markdown {
+  color: var(--ink);
+  font-size: 15px;
+  line-height: 1.85;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
+.markdown [data-anchor] { scroll-margin-top: 5.5rem; }
+.markdown .md-mark { display: block; }
+.markdown :is(h1,h2,h3,h4,h5,h6) {
+  line-height: 1.45;
+  font-weight: 650;
+  margin: 1.65em 0 .65em;
+  letter-spacing: -.02em;
+  font-size: 1em;
+}
+.markdown h1 { font-size: 1.64em; }
+.markdown h2 { font-size: 1.36em; }
+.markdown h3 { font-size: 1.16em; }
+.markdown :is(p,ul,ol,blockquote,pre) { margin: .85em 0; }
+.markdown :is(ul,ol) { padding-inline-start: 1.6em; }
+.markdown li::marker { color: var(--accent); }
+.markdown li + li { margin-top: .25em; }
+.markdown li :is(p,ul,ol) { margin-block: .28em; }
+.markdown hr { border: 0; border-top: 1px solid var(--line); margin: 1.7em 0; }
+.markdown blockquote {
+  background: var(--soft);
+  border-inline-start: 3px solid var(--accent);
+  border-radius: 0 6px 6px 0;
+  padding: 1px 1.1em;
+}
+.markdown .md-link, .markdown .md-code-head button {
+  display: inline;
+  border: none;
+  box-shadow: none;
+  border-radius: 0;
+  height: auto;
+  min-height: 0;
+  background: none;
+  padding: 0;
+  color: var(--accent);
+  cursor: pointer;
+  font: inherit;
+  text-align: inherit;
+  white-space: inherit;
+  overflow-wrap: anywhere;
+  vertical-align: baseline;
+}
+.markdown .md-link, .markdown .md-code-head button:hover {
+  text-decoration: underline;
+  text-underline-offset: .2em;
+  text-decoration-thickness: 1px;
+}
+.markdown .md-link:hover { text-decoration-thickness: 2px; }
+.markdown .md-image { color: var(--muted); font-style: italic; }
+.markdown :is(code,pre), .line-diff pre {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  tab-size: 4;
+  letter-spacing: 0;
+}
+.markdown :not(pre) > code {
+  background: var(--soft);
+  border: 1px solid var(--line);
+  padding: .08em .28em;
+  border-radius: 4px;
+  font-size: .9em;
+}
+.markdown .md-code, .markdown .md-table, .line-diff {
+  max-width: 100%;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  border-radius: 9px;
+  margin: 1.1em 0;
+  overflow: hidden;
+}
+.markdown .md-code-head, .line-diff .diff-stats, .line-diff .diff-place {
+  background: var(--soft);
+  padding: .55em 1.15em;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.markdown .md-code-head { display: flex; align-items: center; justify-content: space-between; }
+.markdown pre {
+  overflow: auto;
+  padding: 1em 1.15em;
+  font-size: 13px;
+  line-height: 1.7;
+  white-space: pre;
+  color: var(--ink);
+  background: var(--paper);
+  margin: 0;
+}
+.markdown pre code { color: inherit; font-size: inherit; }
+.markdown .md-table { overflow-x: auto; }
+.markdown table { width: 100%; border-collapse: collapse; font-size: .92em; line-height: 1.6; }
+.markdown :is(th,td) {
+  padding: .67em .9em;
+  vertical-align: top;
+  min-width: min(8em, 24vw);
+  text-align: start;
+  overflow-wrap: break-word;
+}
+.markdown th { background: var(--soft); font-weight: 600; }
+.markdown td { border-top: 1px solid var(--line); }
+.markdown td + td, .markdown th + th { border-inline-start: 1px solid var(--line); }
+.markdown .center { text-align: center; }
+.markdown .right { text-align: right; }
+.line-diff { margin: 0; min-width: 0; }
+.line-diff .diff-stats { margin: 0; color: var(--ink); font-size: 13px; font-weight: 600; }
+.line-diff .diff-place { border-block: 1px solid var(--line); }
+.line-diff pre {
+  margin: 0;
+  padding: .24em 1em;
+  line-height: 1.65;
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-radius: 0;
+}
+.line-diff .diff-del { color: #8e302d; background: #fff0ee; }
+.line-diff .diff-add { color: #135938; background: #e5f7ed; }
+.line-diff .diff-ctx { color: var(--muted); background: var(--paper); }
+.line-diff .diff-more {
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  padding: .8em;
+  color: var(--accent);
+  background: var(--soft);
+  cursor: pointer;
+}

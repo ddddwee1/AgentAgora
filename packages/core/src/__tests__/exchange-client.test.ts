@@ -84,12 +84,75 @@ it('does not transmit blocked content, actions, or free text in feedback',async(
   await expect(run('push',{id:sensitive.id,expected:1})).rejects.toMatchObject({status:422});
   for (const action of ['push','feedback','report','admin','withdraw'])
     await expect(run(action,{id:'parent',vote:'wrong',reason:'spam'},{policy:'off'})).rejects.toMatchObject({status:403});
-  for (const action of ['report','admin','withdraw'])
+  for (const action of ['report','admin'])
     await expect(run(action,{id:'parent',reason:'spam',base:1},agent)).rejects.toMatchObject({status:403});
+  await expect(run('withdraw',{id:'parent',base:1},{...agent,policy:'off'})).rejects.toMatchObject({status:403});
+  await expect(run('withdraw',{id:'parent',base:1},remote)).rejects.toMatchObject({status:403});
   await expect(run('feedback',{id:'parent',vote:'wrong',hardware:'invalid'})).rejects.toThrow();
   expect(request).not.toHaveBeenCalled();
   await run('feedback',{id:'parent',vote:'useful',comment:'secret'});
   expect(request.mock.calls[0]![2]).toEqual({op:expect.any(String),vote:'useful'});
+});
+
+it('binds the Chief withdrawal to a canonical shared ID, the operator confirmation and the current version',async()=>{
+  const {run,ctx,request,service}=fixture();
+  ctx.policy='ask';
+  await run('pull');
+  request.mockClear();
+  const args={id:'parent',base:1};
+  await expect(run('withdraw',{...args,id:main.aliases[0]},agent)).rejects.toMatchObject({status:400});
+  await expect(run('withdraw',{...args,base:2},agent)).rejects.toMatchObject({status:409});
+  const waiting=await run('withdraw',args,agent);
+  expect(waiting).toMatchObject({status:'pending'});
+  expect(waiting.confirm).toBeUndefined();
+  expect((await run('withdraw',args,agent)).op).toBe(waiting.op);
+  const [p]=(await run('pending')).requests;
+  expect(p).toMatchObject({...args,action:'withdraw',agent:true,body:{op:waiting.op,base:1,agent:true}});
+  const approved={...args,op:p.op,confirm:p.confirm};
+  await expect(run('withdraw',approved,agent)).rejects.toMatchObject({status:403});
+  await expect(run('withdraw',{...approved,confirm:'changed'})).rejects.toMatchObject({status:409});
+  await expect(run('withdraw',{...approved,base:2})).rejects.toMatchObject({status:409});
+  expect(request).not.toHaveBeenCalled();
+  expect(await run('withdraw',approved)).toMatchObject({id:args.id,agent:true,status:'withdrawn',op:p.op});
+  expect(request.mock.calls[0]).toEqual(['DELETE','/v1/entries/parent',p.body]);
+  expect((await run('pending')).requests).toEqual([]);
+  expect(service.stats()).toMatchObject({entries:0,versions:1,seq:2});
+});
+
+it.each([false,true])('recovers a Chief withdrawal with the original request number, committed=%s',async committed=>{
+  const {run,server,request,service}=fixture();
+  await run('pull');
+  const args={id:'parent',base:1};
+  request.mockImplementationOnce(async(method,path,body)=>{
+    if (committed) server(method,path,body);
+    throw new ExchangeError(503,'connection lost');
+  });
+  await expect(run('withdraw',args,agent)).rejects.toThrow('connection lost');
+  const original=(await run('pending')).requests[0];
+  expect(original.agent).toBe(true);
+  if (committed) await run('pull');
+  await expect(run('withdraw',{...args,base:2},agent)).rejects.toMatchObject({status:409});
+  expect(await run('withdraw',args,agent)).toMatchObject({id:args.id,status:'withdrawn',op:original.op,agent:true});
+  const deletions=request.mock.calls.filter(c=>c[0]==='DELETE');
+  expect(deletions).toHaveLength(committed?1:2);
+  for (const [, , body] of deletions) expect(body).toEqual(original.body);
+  expect((await run('pending')).requests).toEqual([]);
+  expect(service.stats()).toMatchObject({seq:2,versions:1});
+});
+
+it('discards an unsent withdrawal preview when a pull replaces the reviewed version',async()=>{
+  const {run,ctx,server}=fixture();
+  ctx.policy='ask';
+  await run('pull');
+  const args={id:main.id,base:1};
+  await run('withdraw',args,agent);
+  const [preview]=(await run('pending')).requests;
+  const {aliases,id,...body}=main;
+  server('PUT','/v1/entries/'+id,{...body,content:'updated',base:1,op:randomUUID()});
+  await run('pull');
+  expect((await run('pending')).requests).toEqual([]);
+  await expect(run('withdraw',{...args,op:preview.op,confirm:preview.confirm})).rejects.toMatchObject({status:409});
+  expect((await run('read',{id})).version).toBe(2);
 });
 
 it('requires confirmation of exactly the selected revision, preserving agent attribution',async()=>{

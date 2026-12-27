@@ -1,6 +1,6 @@
 // Wire format shared by the service, the offline store and the migration tool.
 import { createHash } from 'node:crypto';
-import { findSecrets } from '../knowledge/secrets.js';
+import { sharingIssue } from '../knowledge/secrets.js';
 
 export type Article = {
   title: string;
@@ -28,7 +28,7 @@ export type Page = {
   more: boolean;
   changes: Change[];
 };
-export type Receipt = { op: string; id: string; version: number; status: string; epoch: string; seq: number };
+export type Receipt = { op: string; id: string; version: number; status: string; epoch: string; seq: number; agent?: boolean };
 export type Principal = { name: string; role: 'admin' | 'member' };
 export type Method = 'GET' | 'POST' | 'PUT' | 'DELETE';
 export type RequestBody = Record<string, unknown>;
@@ -65,12 +65,8 @@ export function article(input: RequestBody): Article {
 
 export function screen(a: Article) {
   const text = [a.title, a.scope, ...a.tags, a.content].join('\n');
-  const findings = findSecrets('article.md', text);
-  check(!findings.length, '请先清除敏感信息 ' + findings.slice(0, 4).join('、'), 422);
-  check(!/(?:(?<!\d\.)\b(?:\d{1,3}\.){3}\d{1,3}\b(?!\.\d)|\b[\w.-]+@[\w.-]+\b|\b(?:ssh|file):\/\/|\b(?:localhost|[\w.-]+\.(?:internal|local|lan))\b|(?:^|\s)\/(?:Users|home|root)\/[^\s/]+\/|\b[A-Za-z]:\\Users\\)/im.test(text.replace(/`[a-zA-Z]@[a-zA-Z]`/g, '')),
-    '请移除地址、主机、账号和本机路径', 422);
-  check(!/(?:ignore|disregard)\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|忽略(?:所有|以上|之前|前面|先前|的)*指令/i.test(text),
-    '正文含覆盖指令，请改写为描述性文字', 422);
+  const issue = sharingIssue(text);
+  if (issue) throw new ExchangeError(422,issue);
 }
 
 export type Seed = Article & { id: string; aliases: string[]; fingerprints?: string[]; contributors?: string[] };
