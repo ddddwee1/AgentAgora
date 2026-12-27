@@ -41,10 +41,9 @@ try {
   }
   copyFileSync('README.md', join(target, 'README.md'));
   mkdirSync(join(target, 'docs'));
-  copyFileSync('docs/ARCHITECTURE.md', join(target, 'docs/ARCHITECTURE.md'));
-  copyFileSync('docs/REMOTE-MULTIUSER.md', join(target, 'docs/REMOTE-MULTIUSER.md'));
-  copyFileSync('docs/KNOWLEDGE.md', join(target, 'docs/KNOWLEDGE.md'));
-  copyFileSync('docs/KNOWLEDGE-0.27.md', join(target, 'docs/KNOWLEDGE-0.27.md'));
+  for (const guide of ['GUIDE.md', 'DEVELOPMENT.md', 'ARCHITECTURE.md', 'REMOTE-MULTIUSER.md', 'KNOWLEDGE.md', 'KNOWLEDGE-0.27.md']) {
+    copyFileSync(join('docs', guide), join(target, 'docs', guide));
+  }
   cpSync('docs/examples/general', join(target, 'docs/examples/general'), { recursive: true });
   copyFileSync('agora.config.yaml', join(target, 'agora.example.yaml'));
   for (const file of readdirSync('packages/cli/knowledge-ui')) {
