@@ -105,7 +105,7 @@ export abstract class WorkspaceStore extends SqlStore {
     const { projectId, name, rootDir, pmAgentId } = input;
     const old = this.getProject(projectId);
     const status = input.status ?? old?.status ?? 'active';
-    const epoch = input.epoch ?? old?.epoch ?? 1;
+    const epoch = input.epoch ?? old?.epoch ?? this.getSetting<number>('reset.epochFloor') ?? 1;
     const epochStartedSeq = input.epochStartedSeq ?? old?.epochStartedSeq ?? 0;
     const focusPaths = input.focusPaths ?? old?.focusPaths ??
       this.getSetting<{projects: Record<string, {focusPaths?: string[]}>}>('config')?.projects?.[projectId]?.focusPaths ?? [];

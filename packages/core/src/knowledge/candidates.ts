@@ -3,6 +3,7 @@ import { libraryHome, libraryRegistry } from '../library-registry.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { invalid } from '../support.js';
 import { digest } from './snapshot.js';
+import { queueLessons } from './continuity.js';
 import { knowledgeIssues } from './material.js';
 
 const key=(id:string,epoch?:number)=>'kb.candidates:'+JSON.stringify([id,epoch]);
@@ -10,12 +11,13 @@ export type CandidateStatus = 'open' | 'dismissed' | 'promoted';
 export type Candidate = {
   id:string; claim:string; scope:string; evidence:string; counterexample:string; relatedId:string;
   taskId:string; revision:number; evidenceRef:string; attemptId:string; version:string;
+  archive?:string; needsReview?:boolean;
   status?:CandidateStatus; resolutionNote?:string; linkedProposal?:string;
 };
 
 export function captureEnabled(store:WorkspaceStateStore,task:StoredTask) {
   if (task.readOnly || task.repoWrite===false || task.helper?.action==='review' || store.getSetting('kb.wave:'+task.waveId)) return false;
-  try { return libraryRegistry(libraryHome(),store.workspaceId,task.projectId).rules?.capture===true; }
+  try { return libraryRegistry(libraryHome(),store.workspaceId,task.projectId).capture; }
   catch { return false; } // Bad local configuration must not prevent normal work.
 }
 
@@ -47,35 +49,40 @@ export function captureLesson(store:WorkspaceStateStore,task:StoredTask,answer:s
       taskId:task.taskId,revision:task.revision,attemptId:art.attemptId,evidenceRef:art.artifactId,version:art.versionRef,status:'open'});
   }
   if (!added.length) return;
+  queueLessons(store,task.projectId,task.projectEpoch??1,added);
   store.setSetting(name,[...added,...existing.filter(c=>c.taskId!==task.taskId || c.revision!==task.revision)].slice(0,100));
 }
 
 export function resolveCandidate(store:WorkspaceStateStore,project:string,idOrPrefix:string,status:CandidateStatus,note?:string,linkedProposal?:string) {
   const name=key(project,store.getProject(project)?.epoch);
   const list=store.getSetting<Candidate[]>(name) ?? [];
+  const retained=name.replace('kb.candidates:','kb.retained:');
+  const history=store.getSetting<Candidate[]>(retained)??[];
   const target=idOrPrefix.trim().toLowerCase();
   if (!target || target.length<6) invalid('INVALID_CANDIDATE','请提供至少 6 位候选 ID');
-  const matches=list.filter(c=>c.id===target || c.id.startsWith(target));
+  const matches=[...list,...history].filter(c=>c.id===target || c.id.startsWith(target));
   if (!matches.length) invalid('CANDIDATE_NOT_FOUND','未找到对应的本机候选');
   if (matches.length>1) invalid('CANDIDATE_AMBIGUOUS','匹配到多条候选，请提供更长的 ID');
   const chosen=matches[0]!;
   const updated:Candidate={...chosen,status,...(note && {resolutionNote:note.slice(0,300)}),...(linkedProposal && {linkedProposal})};
-  store.setSetting(name,list.map(c=>c.id===chosen.id ? updated : c));
+  store.setSetting(chosen.archive?retained:name,(chosen.archive?history:list).map(c=>c.id===chosen.id ? updated : c));
+  queueLessons(store,project,store.getProject(project)?.epoch??1,[updated]);
   return updated;
 }
 
 export function candidates(store:WorkspaceStateStore,project:string,query:string,includeResolved=false) {
-  const list=store.getSetting<Candidate[]>(key(project,store.getProject(project)?.epoch)) ?? [];
+  const name=key(project,store.getProject(project)?.epoch);
+  const list=[...store.getSetting<Candidate[]>(name)??[],...store.getSetting<Candidate[]>(name.replace('kb.candidates:','kb.retained:'))??[]];
   return list.flatMap(c=>{
     const status:CandidateStatus=c.status ?? 'open';
     if (!includeResolved && status!=='open') return [];
     const task=store.getTask(c.taskId), art=store.getArtifact(c.evidenceRef);
-    if (!task || task.projectId!==project || task.status!=='succeeded' || task.revision!==c.revision ||
+    if (!c.archive && (!task || task.projectId!==project || task.status!=='succeeded' || task.revision!==c.revision ||
         !art || art.taskId!==c.taskId || art.attemptId!==c.attemptId || !['accepted','delivered'].includes(art.verdict) ||
-        store.getAttempt(c.attemptId)?.status!=='succeeded' ||
+        store.getAttempt(c.attemptId)?.status!=='succeeded') ||
         ![c.claim,c.scope,c.relatedId,c.counterexample,c.evidence].join(' ').toLowerCase().includes(query)) return [];
     const state=status==='dismissed' ? '已忽略' : status==='promoted' ? '已整理' :
-      c.relatedId && c.counterexample ? '需核对旧知识' : c.evidence ? '候选待核对' : '待补依据';
+      c.needsReview ? '归档证据待核对' : c.relatedId && c.counterexample ? '需核对旧知识' : c.evidence ? '候选待核对' : '待补依据';
     return [{...c,status,state}];
   });
 }

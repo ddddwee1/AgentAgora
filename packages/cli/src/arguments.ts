@@ -21,7 +21,7 @@ const commands: Readonly<Record<string, Command>> = {
   tui: { values: ['from-seq'] },
   attach: { values: ['from-seq'], switches: ['follow', 'drop-deltas'] },
   init: {},
-  workspace: {},
+  workspace: {values:['confirm'],switches:['keep-config','dry-run']},
   daemon: {},
   remote: { values: ['name'] },
   doctor: { switches: ['no-probe'] },

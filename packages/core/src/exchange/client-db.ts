@@ -16,15 +16,16 @@ export type Operation = {
   op:string; frozen:string; phase:'preview'|'sending'|'received'; result:string|null;
 };
 
-export function database(home:string, profile:string) {
+export const profileFile=(home:string,profile:string)=>join(home,'libraries','exchange-'+hash(profile)+'.sqlite');
+export function database(home:string, profile:string, transient=false) {
   const dir = join(home, 'libraries');
-  const file = join(dir, 'exchange-' + hash(profile) + '.sqlite');
-  mkdirSync(dir, {recursive:true, mode:0o700});
+  const file = profileFile(home,profile);
+  if(!transient) mkdirSync(dir, {recursive:true, mode:0o700});
   const stat = lstatSync(file, {throwIfNoEntry:false});
-  check(lstatSync(dir).isDirectory() && (!stat || stat.isFile()), '知识目录或文件类型无效');
-  const db = new DatabaseSync(file);
+  check(transient || lstatSync(dir).isDirectory() && (!stat || stat.isFile() && stat.nlink===1), '知识目录或文件类型无效');
+  const db = new DatabaseSync(transient?':memory:':file);
   try {
-    chmodSync(file, 0o600);
+    if(!transient) chmodSync(file, 0o600);
     db.exec(`
       PRAGMA busy_timeout=2500;
       PRAGMA journal_mode=WAL;

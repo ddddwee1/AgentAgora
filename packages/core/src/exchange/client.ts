@@ -61,7 +61,10 @@ export async function exchangeClient(ctx:ClientContext,args:RequestBody) {
     if (read || action==='list') {
       const result=atomic(db,()=>query(db,ctx,args),true);
       ctx.guard();
-      if (action==='search' && Date.now()-result.cache.updated>5000) refresh(ctx);
+      if (action==='search' && Date.now()-result.cache.updated>5000) {
+        refresh(ctx);
+        if(!result.cache.available && !result.cache.revoked) return {...result,label:'正在尝试首次同步，共享缓存尚未就绪。可用 agora kb pull 核对结果'};
+      }
       return result;
     }
     if (action==='write') return atomic(db,()=>write(db,ctx,args));

@@ -14,10 +14,12 @@ import { hasProof, newChallenge, prepareProofs, withdrawProof } from './operator
 import { routeWorkspace } from './workspace-routes.js';
 
 /** A connection may operate the daemon only after it has proved that it runs outside an engine sandbox. */
-type Peer = { operator: boolean; challenge?: string };
+type Peer = { operator: boolean; challenge?: string; socket:Socket; attached?:string; scopes:Map<string,string> };
 
 export interface AgoraDaemonServerOptions {
   readonly openWorkspace?: (id: string, root: string, configFile?: string) => AgoraOrchestrator;
+  readonly switchWorkspace?: (ws:AgoraOrchestrator,p:Record<string,unknown>,detach:()=>void,
+    attach:(replacement:AgoraOrchestrator)=>void)=>Promise<unknown>;
   readonly onStop?: () => void;
   /** A replacement daemon serves health probes only until the supervisor commits. */
   readonly upgradeId?: string;
@@ -56,6 +58,9 @@ export class AgoraDaemonServer {
   private staged?: string;
   private stopping = false;
   private requests = 0;
+  private readonly peers=new Set<Peer>();
+  private readonly switching=new Map<string,Promise<unknown>>();
+  private readonly active=new Map<string,number>();
   private lease?: NodeJS.Timeout;
   private droppedTransientDeltas = 0;
   private degradedCatchupEvents = 0;
@@ -136,7 +141,10 @@ export class AgoraDaemonServer {
     orchestrator.scheduler.attachGlobalScheduler(this.globalScheduler);
     orchestrator.store.resourcePeers = () => Array.from(this.workspaces.values(), ws => ws.store);
     orchestrator.lockManager.attachGlobalCoordinator(this.globalLockCoordinator);
-    const router = new RoleScopedMcpRouter(orchestrator, this.tokenAuthority);
+    // The same role and principal number can exist before and after a reset.
+    const authority=orchestrator.store.getSetting('reset.generation')
+      ? new AgentTokenAuthority(randomBytes(32).toString('hex')) : this.tokenAuthority;
+    const router = new RoleScopedMcpRouter(orchestrator, authority);
     this.mcpRouters.set(orchestrator.workspaceId, router);
     if (this.options.enableRoleMcp !== false) {
       orchestrator.setDefaultMcpServersFactory((principal, engineKind) => {
@@ -145,7 +153,7 @@ export class AgoraDaemonServer {
         }
         const spec = createStdioMcpServerSpec({
           socketPath: this.socketPath, workspaceId: orchestrator.workspaceId,
-          token: this.tokenAuthority.issue(principal),
+          token: authority.issue(principal),
         });
         return [{...spec, catalogDigest: router.catalogDigest(principal)}];
       });
@@ -187,6 +195,8 @@ export class AgoraDaemonServer {
   }
 
   async stop(): Promise<void> {
+    this.stopping=true;
+    await Promise.allSettled(this.switching.values());
     clearTimeout(this.lease);
     for (const socket of this.activeSockets) {
       socket.destroy();
@@ -209,7 +219,8 @@ export class AgoraDaemonServer {
   private handleConnection(socket: Socket): void {
     this.activeSockets.add(socket);
     const connection = new AbortController();
-    const peer: Peer = { operator: false };
+    const peer: Peer = { operator: false, socket, scopes:new Map() };
+    this.peers.add(peer);
     let activeAttachCleanup: (() => void) | null = null;
     const rl = createInterface({ input: socket, crlfDelay: Infinity });
 
@@ -222,6 +233,7 @@ export class AgoraDaemonServer {
         activeAttachCleanup = null;
         fn();
       }
+      this.peers.delete(peer);
       this.activeSockets.delete(socket);
     };
 
@@ -370,6 +382,7 @@ export class AgoraDaemonServer {
     signal: AbortSignal,
   ): Promise<void> {
     let counted = false;
+    let activeId:string|undefined;
     let reqId: string | number = 0;
     try {
       const raw = JSON.parse(line);
@@ -397,6 +410,8 @@ export class AgoraDaemonServer {
         return;
       }
       if (this.stopping) throw new Error('Daemon is stopping');
+      if(this.switching.size && (req.method==='daemon.upgrade'||req.method==='daemon.stop'))
+        throw new Error('工作区正在切换，请稍后重试');
       if (req.method === 'daemon.upgrade') {
         sendFrame({ id: reqId, result: this.upgrade(p.action, p.id) });
         return;
@@ -440,6 +455,35 @@ export class AgoraDaemonServer {
       }
       counted = true;
       this.requests++;
+      if(this.switching.has(workspaceId)) busy('工作区正在切换，请稍后重试');
+      if(req.method==='workspace.switch'){
+        if(!this.options.switchWorkspace || !peer.operator || !p.workspaceId || p.actorKey!==undefined ||
+           (p.operatorId!==undefined && p.operatorId!=='cli') || p.remoteRead || this.drainId || this.staged)
+          throw new Error('请在本机空闲工作区执行重置或恢复');
+        const ws=this.getWorkspace(workspaceId);
+        if(this.active.has(workspaceId)) busy('工作区仍有操作未结束');
+        const change=this.options.switchWorkspace(ws,p,()=>{
+          this.workspaces.delete(workspaceId);
+          this.users.delete(workspaceId);
+          this.mcpRouters.delete(workspaceId);
+          for(const other of this.peers)
+            if(other!==peer && other.attached===workspaceId) other.socket.destroy();
+        },fresh=>this.registerWorkspace(fresh));
+        this.switching.set(workspaceId,change);
+        try {sendFrame({id:reqId,result:await change});}
+        catch(error){if(!this.workspaces.has(workspaceId))this.markUnavailable(workspaceId,error);throw error;}
+        finally{this.switching.delete(workspaceId);}
+        return;
+      }
+      const current=this.workspaces.get(workspaceId)?.store.getSetting<string>('reset.generation')??'initial';
+      const bound=peer.scopes.get(workspaceId);
+      if((bound && bound!==current) || (p.expectedGeneration!==undefined && p.expectedGeneration!==current))
+        busy('工作区已重置，请重新连接');
+      delete p.expectedGeneration;
+      peer.scopes.set(workspaceId,current);
+      if(req.method==='workspace.attach' && p.subscribe!==false) peer.attached=workspaceId;
+      activeId=workspaceId;
+      this.active.set(workspaceId,(this.active.get(workspaceId)??0)+1);
       if (req.method === 'workspace.open') {
         if (!this.workspaces.has(workspaceId)) {
           if (!this.options.openWorkspace) throw new EntityNotFoundError('Workspace', workspaceId);
@@ -477,6 +521,10 @@ export class AgoraDaemonServer {
       const message = error instanceof Error ? error.message : String(error);
       sendFrame({ id: reqId, error: { code, statusCode, message } });
     } finally {
+      if(activeId!==undefined){
+        const left=(this.active.get(activeId)??1)-1;
+        if(left) this.active.set(activeId,left); else this.active.delete(activeId);
+      }
       if (counted) this.requests--;
     }
   }

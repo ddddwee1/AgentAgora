@@ -213,7 +213,7 @@ export class TeamConfiguration {
         ...prev,
         ...(project.pmAgentId === null && {pm: null}),
         name: project.name,
-        rootDir: relative(dirname(file), project.rootDir) || '.',
+        rootDir: relative(this.org.store.getSetting<string>('configBase')??dirname(file), project.rootDir) || '.',
         workers: {},
       };
       const defaultAdapter = declarativeWorkerAdapter(org, id);
@@ -367,7 +367,7 @@ export class TeamConfiguration {
       }
       if (input.worker && !org.hasProvider(input.worker.adapter)) throw new Error('不可用的引擎 ' + input.worker.adapter);
       const spec: ProjectConfig = { ...previous, ...input, name: input.name ?? live?.name ?? id,
-        rootDir: relative(dirname(file), target) || '.', workers };
+        rootDir: relative(this.org.store.getSetting<string>('configBase')??dirname(file), target) || '.', workers };
       validateFocus(target, spec);
       next.projects[id] = spec;
       const base = ['projects', id];

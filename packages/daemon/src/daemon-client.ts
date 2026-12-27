@@ -37,6 +37,7 @@ export class AgoraDaemonClient {
   private streamHandlers: AttachStreamHandlers = {};
 
   /** `operatorId` names who acts through this client, such as `remote:Safari·iPhone`. The Daemon defaults to `cli`. */
+  expectedGeneration?:string;
   constructor(private readonly socketPath: string, private readonly operatorId?: string) {}
 
   connect(): Promise<void> {
@@ -117,6 +118,8 @@ export class AgoraDaemonClient {
 
   async request<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     if (this.connecting || !this.socket || this.socket.destroyed) await this.connect();
+    if(this.expectedGeneration && method!=='workspace.attach')
+      params={...params,expectedGeneration:this.expectedGeneration};
     if (method === 'workspace.library' && this.operatorId && this.operatorId !== 'cli')
       return this.call<T>(method,{...params,operatorId:this.operatorId,remoteRead:true});
     return this.call<T>(method, this.operatorId && params.operatorId === undefined && params.actorKey === undefined

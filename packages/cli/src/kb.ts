@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
 
-export const kbHelp = `  kb search <words> [--tag name] [--limit n] [--scope shared] | kb list | kb pull
+export const kbHelp = `  kb status [--project id]     Show knowledge sources, cache and capture policy
+  kb search <words> [--tag name] [--limit n] [--scope shared|local] | kb list [--scope local] | kb pull
   kb show <id|agora://kb/id> [--ref ref --offset n --limit n] [--scope shared] | kb history <id>
   kb edit [id] --file draft.md [--title text] [--tags a,b] [--scope text] [--project id]
     [--kind note|correction --target id] [--expected revision] [--base version] [--local-only | --shareable]
@@ -17,7 +18,7 @@ export const kbHelp = `  kb search <words> [--tag name] [--limit n] [--scope sha
 const send = ['op', 'confirm'];
 const edit = ['file','title','tags','scope','kind','target','expected','base','local-only','shareable'];
 const actions: Record<string, string[]> = {
-  search:['tag','limit','scope'], show:['ref','offset','limit','scope'], list:[], pull:[], history:[], edit,
+  status:[], search:['tag','limit','scope'], show:['ref','offset','limit','scope'], list:['scope'], pull:[], history:[], edit,
   pending:[], receipt:[], push:['expected','merge','merge-base','accept',...send],
   feedback:['hardware',...send], report:send, withdraw:['base',...send],
   admin:['base','to','version',...send],
@@ -51,8 +52,8 @@ export function kbRequest(positionals:string[], flags:Record<string,string|boole
   };
   if (remote && !kbReads.includes(command)) throw new Error('Remote 只能搜索和阅读共享知识');
   if (!Object.hasOwn(actions,command)) usage();
-  if (kbReads.includes(command) && flags.scope && flags.scope !== 'shared')
-    throw new Error('查阅范围仅可指定 --scope shared');
+  if ((kbReads.includes(command)||command==='list') && flags.scope && flags.scope !== 'shared' && (remote||flags.scope !== 'local'))
+    throw new Error('请核对查询范围。Remote 只支持 --scope shared');
   for (const name of [...kbOptions.values, ...kbOptions.switches]) {
     if (name !== 'project' && flags[name] !== undefined && !actions[command]!.includes(name))
       throw new Error('kb ' + command + ' 不支持 --' + name);
@@ -72,7 +73,10 @@ export function kbRequest(positionals:string[], flags:Record<string,string|boole
     case 'show':
       if (!id || rest.length !== 1) usage();
       return request({action:'read',id,ref:flag('ref'),offset:number('offset'),limit,scope:flag('scope')});
-    case 'list': case 'pending': case 'pull':
+    case 'list':
+      if(rest.length) usage();
+      return request({scope:flag('scope')});
+    case 'status': case 'pending': case 'pull':
       if (rest.length) usage();
       return request();
     case 'history': case 'receipt':

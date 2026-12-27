@@ -6,7 +6,8 @@ import type { AgentPrincipal } from '@agora/protocol';
 import type { AgoraOrchestrator } from './orchestrator.js';
 import { AgoraCoreError } from './errors.js';
 import { conflict, deny, invalid } from './support.js';
-import { runExchange } from './exchange/bridge.js';
+import { cacheStatus, offlineLibrary } from './exchange/offline.js';
+import { exchangeContext, runExchange } from './exchange/bridge.js';
 import { localBytes, localIndex, localRoot, projectRoot, validPath } from './library-files.js';
 import { exchangeEnabled, libraryHome, libraryRegistry } from './library-registry.js';
 import { candidates, resolveCandidate } from './knowledge/candidates.js';
@@ -119,7 +120,12 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
   const home = libraryHome();
   const project = projectId ? org.store.getProject(projectId) : undefined;
   if (projectId && project?.status !== 'active') deny('项目不可用');
-  if (exchangeEnabled(home)) {
+  const enabled=exchangeEnabled(home);
+  const offline=!enabled || (args.scope==='local' && ['search','read','list'].includes(String(action)));
+  const freshMenu=!!caller && !enabled && ['search','read','write'].includes(String(action)) &&
+    !args.path && !args.sourceId && !args.view && !args.docId &&
+    !hasLibrary(project?.rootDir ?? org.store.getSetting<string>('root'),org.workspaceId,projectId);
+  if (enabled || args.exchange===true || freshMenu) {
     // Only the authenticated local CLI can use operator actions. No request field
     // can upgrade a model or a Remote reader to that role.
     const local = operator && !actor;
@@ -145,14 +151,14 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
     }
     if (!local && !actor && (args.scope && args.scope !== 'shared' || args.view != null || args.all != null))
       deny('远程只可读取共享缓存');
-    if (read && args.scope !== undefined && args.scope !== 'shared')
+    if (read && args.scope !== undefined && args.scope !== 'shared' && args.scope !== 'local')
       invalid('INVALID_SCOPE','查询已发布版请用 scope=shared，同时查个人稿件请省略 scope');
     if (args.view !== undefined && !['effective','raw'].includes(String(args.view)))
       invalid('INVALID_VIEW','请使用 agora kb show 或 history 查看工作稿与历史');
     const guard = () => {
       signal.throwIfAborted();
       const current = projectId && org.store.getProject(projectId);
-      if (!exchangeEnabled(home) || project && (!current || current.status !== 'active' ||
+      if (exchangeEnabled(home)!==enabled || project && (!current || current.status !== 'active' ||
         project.epoch !== current.epoch || project.rootDir !== current.rootDir)) stale();
       if (caller) {
         org.policyGate.assertPrincipalActive(caller);
@@ -167,8 +173,16 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
     };
     guard();
     const params = exchangeArgs(action,args,local || !!actor);
-    const result = await runExchange({home,workspace:org.workspaceId,project:projectId,projectEpoch:project?.epoch,
-      operator:local,agent:!!actor,signal,guard},params);
+    const ctx={home,workspace:org.workspaceId,project:projectId,projectEpoch:project?.epoch,
+      operator:local,agent:!!actor,signal,guard};
+    if (action==='status' && local) {
+      const registry=libraryRegistry(home,org.workspaceId,projectId);
+      return {workspace:org.workspaceId,project:projectId,projectEpoch:project?.epoch,
+        sources:['local',...(enabled?['shared']:registry.sources.map(s=>s.id))],
+        capture:registry.capture,captureSource:registry.captureSource,
+        cache:enabled?cacheStatus(exchangeContext(ctx)):undefined};
+    }
+    const result = offline ? offlineLibrary(ctx,params) : await runExchange(ctx,params);
     guard();
     if (!result || typeof result !== 'object') invalid('EXCHANGE_RESPONSE','知识服务响应无效');
     if (action === 'sources') return {...result,exchange:true};
@@ -179,7 +193,6 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
     }
     return result;
   }
-  if (args.exchange === true) invalid('EXCHANGE_DISABLED','请先配置本机知识交换服务');
   if (args.commitSha !== undefined || args.version !== undefined || args.root !== undefined || args.remote !== undefined)
     invalid('INVALID_LIBRARY_REF', '共享库只接受已登记来源和搜索结果返回的 ref');
   if (scope !== 'shared' && scope !== 'project' && scope !== 'local') invalid('INVALID_SCOPE','请选择 shared、project 或 local');

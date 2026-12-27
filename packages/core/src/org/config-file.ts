@@ -1,3 +1,4 @@
+import YAML from 'yaml';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 
@@ -10,6 +11,15 @@ export function readConfig(path: string): string | undefined {
 
 export function fingerprint(value?: string) {
   return value === undefined ? null : createHash('sha256').update(value).digest('hex');
+}
+
+/** A restore may recover a team but must not silently relax its current permission policy. */
+export function planConfig(text:string|undefined) {
+  const doc=YAML.parseDocument(text?.trim()?text:'version: 1');
+  if(doc.errors.length) throw doc.errors[0];
+  if(doc.getIn(['runtime','defaultPermissionMode'])==='plan') return;
+  doc.setIn(['runtime','defaultPermissionMode'],'plan');
+  return doc.toString();
 }
 
 export function replaceConfig(path: string, content: string): void {

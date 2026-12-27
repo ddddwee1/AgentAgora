@@ -51,10 +51,12 @@ export class RoleScopedMcpRouter {
     const active = org.getActiveExecutionContextForAgent(agentId);
     const task = active && store.getTask(active.taskId);
     const frozen = !!projectId && store.getSetting<string[]>('org.frozen')?.includes(projectId);
+    const root=store.getSetting<string>('root');
+    const offline=!!root && !hasLibrary(task ? store.getProject(task.projectId)?.rootDir : root,org.workspaceId,task?.projectId??projectId??'');
     if (!task) {
       if (this.idleConsultations(principal)) return sessionCatalog(role,'consult');
       return sessionCatalog(role,role === 'worker' ? 'idle' : 'normal',{
-        configure:this.managesTeam(role), frozen, saveDocument:org.canSaveDocument(agentId), exchange:hasExchange(),
+        offline, configure:this.managesTeam(role), frozen, saveDocument:org.canSaveDocument(agentId), exchange:hasExchange(),
       });
     }
     const parallel = org.parallel.state(task.taskId);
@@ -63,8 +65,8 @@ export class RoleScopedMcpRouter {
     const readOnly = org.isReadOnlyTask(task);
     const exchange = hasExchange();
     return sessionCatalog(role,readOnly ? 'readonly' : 'task',{
-      exchange, readOnlyLibrary:exchange && (!!parallel || store.getSetting<string[]>('org.frozen')?.includes(task.projectId)),
-      library:role!=='chief' && (exchange || hasLibrary(parallel ? task.targetDir ?? undefined :
+      offline, exchange, readOnlyLibrary:(exchange||offline) && (!!parallel || store.getSetting<string[]>('org.frozen')?.includes(task.projectId)),
+      library:role!=='chief' && (offline || exchange || hasLibrary(parallel ? task.targetDir ?? undefined :
         store.getProject(task.projectId)?.rootDir, org.workspaceId, task.projectId)),
       repoWrite:task.repoWrite, verify, frozen, checks:taskChecks(store,task,readOnly), saveDocument:org.canSaveDocument(agentId,task),
       commit:!readOnly && task.repoWrite !== false && (verify || !!store.getSetting('narrowScope:'+task.taskId) || !!parallel),

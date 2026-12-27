@@ -5,6 +5,9 @@ import { AgoraDaemonClient } from '@agora/daemon';
 import type { CliIo } from '../user-commands.js';
 import { inProgress, readProgress, type TerminalControl, type Handoff } from '../upgrade/state.js';
 import { RemoteSession } from './remote.js';
+import { describePlan } from '../workspace-command.js';
+import { preview } from '../workspace-files.js';
+import { agoraHome } from '../startup.js';
 import { commandReceipt } from './results.js';
 import { parseFlags, parseLine, splitText, toArgv } from '../arguments.js';
 import { OrgTreeApp } from './OrgTreeApp.js';
@@ -140,10 +143,13 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     },
   );
   const attached = await attach(options.fromSeq);
+  client.expectedGeneration=attached.snapshot.generationId;
+  let pendingReset:ReturnType<typeof preview>|undefined;
 
   store = new TuiStreamStore(attached.snapshot, options.storeOptions);
   orderedStream.initialize(attached.snapshot.snapshotSeq, attached.missedEvents);
   store.start();
+  if(previous?.resetNote) store.note('chief',previous.resetNote,false,true);
 
   // The service was stopped, replaced or has crashed. Requests open a new connection by themselves, the event stream does not.
   let reattaching = false;
@@ -155,6 +161,12 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
       try {
         const { snapshot, missedEvents } = await attach(orderedStream.getState().appliedSeq);
         if (closed || !client.connected) continue;
+        if(snapshot.generationId!==client.expectedGeneration){
+          control?.handoff({upgrade:'reset-'+snapshot.generationId});
+          cleanup();
+          ink.unmount();
+          return;
+        }
         if (snapshot.daemonEpoch !== store!.getViewState().daemonEpoch) store!.resetTurns();
         orderedStream.initialize(snapshot.snapshotSeq, missedEvents);
         store!.mergeAuthoritativeSnapshot(snapshot);
@@ -234,6 +246,34 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     const command = text.trim();
     const target = focused ?? 'chief';
     const args = command.startsWith('/') ? parseLine(command.slice(1)) : ['auto', '--', trimMessage(text)];
+    if(args[0]==='reset') {
+      const note=(text:string)=>store?.note(target,text,false,true);
+      const ws=store.getViewState().workspaceId;
+      try {
+        if(!control || !options.startDaemon) throw new Error('请在本机托管终端使用 /reset');
+        if(args.length===3 && args[1]==='confirm' && pendingReset && args[2]===pendingReset.confirm.slice(0,10)){
+          const plan=pendingReset;
+          pendingReset=undefined;
+          const result=await client.request<{restore:string;configFile:string}>('workspace.switch',
+            {workspaceId:ws,...plan.action,confirm:plan.confirm});
+          control.handoff({upgrade:'reset-'+plan.confirm,
+            resetNote:'已重置工作区。生效配置 '+result.configFile+'\n恢复之前的状态请在本机终端运行 '+result.restore});
+          cleanup();
+          ink.unmount();
+          return true;
+        }
+        pendingReset=undefined;
+        if(args.length===2 && ['all','history'].includes(args[1]!)){
+          const plan=preview(agoraHome(),ws,{kind:'reset',keepConfig:args[1]==='history'});
+          note(describePlan(plan));
+          if(!plan.blockers.length){
+            pendingReset=plan;
+            note('确认执行请输入 /reset confirm '+plan.confirm.slice(0,10)+' · 取消请输入 /reset cancel');
+          }
+        } else note(args[1]==='cancel'?'已取消重置':'/reset all 重置团队和历史 · /reset history 仅清空历史。两者都先预览。');
+      } catch(e) {note((e as Error).message);}
+      return true;
+    }
     if (['tui', 'daemon', 'attach', 'init'].includes(args[0] ?? '') || !args.length) {
       store.note(target, '请输入 /help 查看工作区命令');
       return false;
@@ -261,6 +301,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     const code = await runCli(toArgv(args, [...(auto ? ['--json'] : []), '--socket', options.socketPath,
       '--workspace', store.getViewState().workspaceId]), {
       signal: foreground.signal,
+      generation:client.expectedGeneration,
       operator,
       onResult: summary => {
         intervention = !!summary.messageId && (auto || args[0] === 'message');

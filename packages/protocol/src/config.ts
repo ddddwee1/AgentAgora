@@ -38,6 +38,7 @@ const knowledgePolicy = z.object({
 }).strict();
 export type KnowledgePolicy = z.infer<typeof knowledgePolicy>;
 export const LibraryRegistrySchema = z.object({
+  defaults:z.object({capture:z.boolean().optional()}).strict().optional(),
   policies:z.array(knowledgePolicy).max(128).optional(),
   version: z.literal(1),
   sources: z.array(z.object({

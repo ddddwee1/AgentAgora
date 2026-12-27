@@ -13,6 +13,7 @@ export interface CliIo {
   signal?: AbortSignal;
   /** Who acts, when not the local user: `remote:<browser>` for an operation from Agora Remote. */
   operator?: string;
+  generation?:string;
 }
 
 export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [--socket <socket>]
@@ -24,7 +25,9 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   upgrade auto on|off|status             Full upgrade on successful self-dev delivery
   --version                    Active local release
   checks [refresh]             List or re-register workspace check scripts locally
-  init | workspace list | daemon start|stop
+  init | workspace list|backups | daemon start|stop
+  workspace reset [--keep-config] [--dry-run | --confirm <digest>]
+  workspace restore <backup-id> [--dry-run | --confirm <digest>]
   setup ["team requirements"] [--dry-run]   Ask Chief to configure this workspace
   setup --apply                 Apply the exact preview without a new model call
   auto "message" [--project <id> [--worker <id>] [--worktree]] [--chief] [--read-only | --no-repo-write] [--create-workers <id1,id2,...>]

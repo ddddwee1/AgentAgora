@@ -37,7 +37,10 @@ export async function projectDocument(store: WorkspaceStateStore, actor: AgentPr
   const fields = ['action', 'artifact', 'projectId', 'commandId', ...(write ? ['text', 'itemId', 'revision', 'evidenceRef', 'file'] : ['offset','limit'])];
   if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.artifact !== 'string')
     invalid('INVALID_DOCUMENT', '请单独指定共享文档和一种正文来源');
-  const name = args.artifact.replace(/^\.agora\/artifacts\//, '');
+  const scope=store.getSetting<string>('reset.documents');
+  if(scope && !/^[a-f0-9-]{36}$/.test(scope)) deny('项目文档范围无效');
+  const prefix='.agora/artifacts/'+(scope?scope+'/':'');
+  const name = args.artifact.startsWith(prefix) ? args.artifact.slice(prefix.length) : args.artifact.replace(/^\.agora\/artifacts\//, '');
   const list = !write && name === '*';
   if (!list && (!documentName.test(name) || Buffer.byteLength(name) > 255))
     invalid('INVALID_DOCUMENT', '请使用单个 Markdown 文件名，如 build-plan.md');
@@ -90,7 +93,7 @@ export async function projectDocument(store: WorkspaceStateStore, actor: AgentPr
   signal?.throwIfAborted();
   let dir = project.rootDir;
   if (realpathSync(dir) !== dir) deny('项目目录已改变');
-  for (const part of ['.agora', 'artifacts']) {
+  for (const part of ['.agora', 'artifacts',...(scope?[scope]:[])]) {
     dir = join(dir, part);
     if (write && !lstatSync(dir, { throwIfNoEntry: false })) {
       mkdirSync(dir, { mode: 0o700 });
@@ -102,7 +105,7 @@ export async function projectDocument(store: WorkspaceStateStore, actor: AgentPr
   }
   if (list) return { files: readdirSync(dir, { withFileTypes: true })
     .filter(f => f.isFile() && documentName.test(f.name)).map(f => f.name).sort() };
-  const receipt = { projectId: project.projectId, path: '.agora/artifacts/' + name,
+  const receipt = { projectId: project.projectId, path: prefix + name,
     ...(write && typeof text==='string' && {bytes:Buffer.byteLength(text),sha256:createHash('sha256').update(text).digest('hex')}) };
   const path = join(dir, name);
   if (write && typeof text === 'string' && createFile(path, text)) return receipt;

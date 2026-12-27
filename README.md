@@ -238,7 +238,9 @@ Codex 返回 `cyber_policy` 后，若直接受派的成员已确认停止且没�
 
 ## 知识、工具和技能
 
-Agora 0.29 支持在[独立知识库网页](docs/KNOWLEDGE.md#在网页查阅与维护)查阅、编辑和比较版本。打开个人配置中 `origin` 对应的站点，选择本人的 `exchange.json` 登录。在本机完成[个人配置](docs/KNOWLEDGE.md#首次接入)后，先同步一次。以后可以离线查询，也可以请 Chief「查复审流程，列出适用条件、版本和反例」。
+首次使用可以直接在项目里运行 `agora kb status`、`agora kb edit --file note.md --title "实验结论"` 和 `agora kb search 实验`。未接入服务时，首次保存会创建本机个人库。新工作区自动使用同一 `AGORA_HOME` 的知识设置。接入服务后用 `--scope local` 查原来的本机笔记。个人笔记不会自动上传。采集任务候选的开关与检索、发布权限分别管理，见[默认知识库](docs/KNOWLEDGE.md#默认知识库)。
+
+共享知识可在[独立知识库网页](docs/KNOWLEDGE.md#在网页查阅与维护)查阅、编辑和比较版本。打开个人配置中 `origin` 对应的站点，选择本人的 `exchange.json` 登录。在本机完成[个人配置](docs/KNOWLEDGE.md#首次接入)后，先同步一次。以后可以离线查询，也可以请 Chief「查复审流程，列出适用条件、版本和反例」。
 
 ```sh
 agora kb pull
@@ -331,6 +333,23 @@ agora attach --workspace team
 - 关闭 TUI 只会断开客户端。用 `agora workspace list` 查看工作区，`agora status --wave <id>` 查询结果，`agora auto --wave <id>` 继续执行。使用命名工作区时记得加上对应的 `--workspace`。
 - 默认数据目录为 `~/.agora`。设置 `AGORA_HOME` 可使用独立的 Daemon、工作区和状态目录。用 `agora daemon stop` 停止空闲服务。停止时不再开始新的轮次、合并、提交和副本清理，正在运行的后台检查直接结束，重启后重新运行。被结束的轮次最多等 30 秒收尾；已经结束、正在保存改动的轮次会一直等到保存完成。正在进行的 Git 操作最长等到 10 分钟时限。重启时从 SQLite 恢复成员、审批、任务、写锁和待重选的模型。
 - Daemon 启动时去掉启动它的 Claude Code 会话留下的环境变量，例如会话编号、消息通道的地址和令牌。从 Claude Code 里运行 `agora` 时，各引擎的成员和它们执行的命令都看不到这些变量。
+
+### 在原目录重新开始
+
+在本机项目根目录运行 `agora workspace reset --dry-run` 查看工作区、阻塞原因、知识绑定和备份估算。使用命名工作区时，所有命令都带上原 `--workspace <id>`。下面两种操作任选一种。交互终端会再次预览，输入完整工作区 ID 才执行。
+
+| 目的 | 本机命令 | 本机 TUI |
+| --- | --- | --- |
+| 清空历史，重建 Chief 和空的 main，恢复默认型号 | `agora workspace reset` | `/reset all` |
+| 清空历史，保留项目、常驻团队及模型选择 | `agora workspace reset --keep-config` | `/reset history` |
+
+在 TUI 输入 `/reset` 查看选项，核对预览后输入显示的确认命令或 `/reset cancel`。网页和模型不能重置。若有未结束的目标、待审批项、重组或工作副本，按预览提示处理后再试。切换期间其他工作区继续运行。成功后在原目录运行 `agora`，已连接的本机 TUI 会重新载入，新一轮远程访问需要重新开启分享。
+
+两种操作都会先归档旧数据库和配置。工作树、未提交修改、原 YAML、知识资料和采集策略保留。默认重置后新配置位于本机工作区目录，实际路径见回执。原来使用 `plan` 的工作区不会自动切换到 `yolo`。同一根项目的知识授权继续生效，未保留的其他项目绑定暂停使用。旧版 `.agora/artifacts/` 文件原地保留，新文档另存。重置不会擦除引擎历史和导出文件。
+
+**恢复旧状态。** 在同一工作区用 `agora workspace backups` 找到备份编号，执行 `agora workspace restore <备份编号> --dry-run` 核对。去掉 `--dry-run` 并确认后，系统会先备份当前状态。恢复不会回退之后新增的知识，也不会重新执行旧任务。原配置文件发生变化时，恢复使用本机副本。备份含对话及历史资料，请妥善保管 `$AGORA_HOME/archives/workspaces/`。
+
+脚本可先用 `--dry-run --json` 获取预览，经核对后将同一命令的预览选项改为 `--confirm <confirm 字段值>`。目标、模式、配置或待归档状态改变会使确认失效。遇到中断先重启服务并运行 `agora workspace list`，不要手动删除 `switch.json`、`previous.sqlite` 或 SQLite 日志文件。详见[切换恢复](docs/ARCHITECTURE.md#工作区重置与恢复)。
 
 ### 长任务和审核
 

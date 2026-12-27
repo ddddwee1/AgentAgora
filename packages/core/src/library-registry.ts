@@ -42,6 +42,7 @@ export function libraryRegistry(home: string, workspace: string, project: string
     if (policy(home) !== raw) conflict('LIBRARY_CHANGED', '共享库配置已改变，请重新搜索');
   };
   let sources: LibraryMount[] = [];
+  let defaultCapture:boolean|undefined;
   let rules: KnowledgePolicy | undefined;
   if (raw !== undefined) {
     let doc: unknown;
@@ -56,10 +57,12 @@ export function libraryRegistry(home: string, workspace: string, project: string
     catch { return badRegistry(); }
     const parsed = LibraryRegistrySchema.safeParse(doc);
     if (!parsed.success) badRegistry();
+    defaultCapture=parsed.data.defaults?.capture;
     rules = parsed.data.policies?.find(p=>p.workspace===workspace && p.project===project);
     sources = parsed.data.sources.filter(s => !s.access || s.access.some(grant =>
       grant.workspace === workspace && (!grant.projects || grant.projects.includes(project))));
   }
   sources=sources.filter(s=>!s.private || rules?.projectLibrary===s.id);
-  return {sources, check, rules};
+  return {sources, check, rules,capture:rules?.capture??defaultCapture??false,
+    captureSource:rules?.capture!==undefined?'project':defaultCapture!==undefined?'defaults':'builtin'};
 }

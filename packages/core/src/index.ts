@@ -1,5 +1,8 @@
 export * from './errors.js';
 export * from './clock.js';
+export {preserveKnowledge,loadKnowledge} from './knowledge/continuity.js';
+export { planConfig } from './org/config-file.js';
+export { KnowledgeEdits } from './knowledge/edits.js';
 export * from './store/state-store.js';
 export * from './policy/policy-gate.js';
 export * from './locks/directory-write-lock.js';

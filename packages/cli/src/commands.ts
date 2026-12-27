@@ -11,6 +11,7 @@ import type { InboxReconcileAction, PoolStatusSnapshot, ReconcileAction, Worktre
 import { AgoraDaemonClient } from '@agora/daemon';
 import { formatDoctorReport, runDoctor } from './doctor.js';
 import { boardOutput } from './board.js';
+import { workspaceCommand } from './workspace-command.js';
 import { parseFlags } from './arguments.js';
 import { deviceStatus, pairCli, remoteUrl } from './remote-pair.js';
 import { kbHelp, kbRequest } from './kb.js';
@@ -127,8 +128,13 @@ export async function runCli(
 
 
   const client = new AgoraDaemonClient(socketPath, io.operator);
+  client.expectedGeneration=io.generation;
   const disconnect = () => client.close();
   try {
+    if (subcommand==='workspace') {
+      if(positionals[1]!=='list') return await workspaceCommand(client,socketPath,workspaceId!,positionals,flags,io);
+      if(positionals.length!==2 || flags['keep-config'] || flags.confirm || flags['dry-run']) throw new Error('agora workspace list');
+    }
     if (subcommand === 'board') {
       io.stdout(boardOutput(agoraHome(), positionals, flags));
       return 0;

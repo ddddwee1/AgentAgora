@@ -84,7 +84,7 @@ export class OrgEvolutionService {
       if (insideGit(relative(root, directory))) throw new Error('项目不能位于 .git 内');
       if (prior && !plan.sources.includes(projectId) || (!prior && Object.hasOwn(before, projectId))) throw new Error('目标项目已存在 ' + projectId);
       dirs.set(projectId, directory);
-      const config: ProjectConfig = { ...spec, name: spec.name ?? prior?.name ?? projectId, rootDir: relative(dirname(file), directory) || '.' };
+      const config: ProjectConfig = { ...spec, name: spec.name ?? prior?.name ?? projectId, rootDir: relative(this.store.getSetting<string>('configBase')??dirname(file), directory) || '.' };
       validateFocus(directory, config);
       for (const template of [spec.pm, spec.worker, ...Object.values(spec.workers ?? {})]) {
         const adapter = template && 'adapter' in template ? (template as { adapter: 'codex-app-server' | 'agy-acp' | 'claude-code' }).adapter : undefined;
@@ -217,7 +217,7 @@ export class OrgEvolutionService {
     for (const target of plan.targets) {
       const id = target.projectId;
       const row = store.getProject(id);
-      const epoch = (row?.epoch ?? 0) + 1;
+      const epoch = Math.max((row?.epoch ?? 0) + 1,this.store.getSetting<number>('reset.epochFloor')??1);
       const pm = projection.projects[id]!.pm === null ? null : row?.pmAgentId ?? id + '/pm';
       const rootDir = projection.dirs.get(id)!;
       const from = (target.derivedFrom ?? plan.sources).map(projectId => ({

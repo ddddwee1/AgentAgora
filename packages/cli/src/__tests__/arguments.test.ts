@@ -48,6 +48,7 @@ describe('command line options', () => {
       task: ['message', 'run'], status: ['wave'], changes: ['project'], commit: ['message', 'project'],
       worktree: ['action', 'write-gen', 'confirmed-stopped', 'delete-ignored'], library: ['query', 'ref', 'scope', 'project', 'source', 'prefix', 'case', 'double', 'fresh','expected','view','file','resolve','revision','operation','confirm','offset','limit','at','uid','library-uid', 'description', 'candidate', 'rebase', 'all', 'tag', 'kind', 'id'],
       kb: ['tag','limit','offset','ref','project','title','file','tags','scope','kind','target','expected','base','local-only','shareable','merge','merge-base','accept','hardware','version','to','op','confirm'],
+      workspace: ['keep-config','dry-run','confirm'],
       remote: ['name'],
       board: ['revision', 'workspace', 'task', 'project', 'scope'],
     };

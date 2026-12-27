@@ -44,7 +44,8 @@ it('switches discovery, hints and reads together, with no legacy write fallback'
     await expect(local({action})).rejects.toMatchObject({statusCode:403});
   expect(runExchange).toHaveBeenCalledTimes(1);
   rmSync(config);
-  await expect(local({action:'search',exchange:true,query:'scope'})).rejects.toMatchObject({code:'EXCHANGE_DISABLED'});
+  await expect(local({action:'search',exchange:true,query:'scope'})).resolves.toMatchObject({hits:[],sources:[{sourceId:'local'}]});
+  expect(runExchange).toHaveBeenCalledTimes(1);
 });
 
 it('never lets Remote change identity, read project material or request administrative actions',async()=>{

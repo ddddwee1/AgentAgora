@@ -183,6 +183,7 @@ export function atomicFile(path: string, data: unknown) {
 }
 
 export interface Handoff {
+  resetNote?: string;
   agent?: string;
   share?: string;
   upgrade: string;

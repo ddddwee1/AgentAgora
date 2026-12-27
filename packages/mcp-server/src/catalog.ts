@@ -44,7 +44,7 @@ const proof = tool('agora_handoff','提交本次合并版本的检查结果和�
   ['action','versionRef','evidence','checksPassed']);
 
 type Profile = 'normal' | 'idle' | 'readonly' | 'task' | 'consult';
-type Options = {pages?:boolean; repoWrite?:boolean; library?:boolean; exchange?:boolean; readOnlyLibrary?:boolean; checks?:string[]; verify?:boolean; configure?:boolean; frozen?:boolean; commit?:boolean; saveDocument?:boolean};
+type Options = {offline?:boolean; pages?:boolean; repoWrite?:boolean; library?:boolean; exchange?:boolean; readOnlyLibrary?:boolean; checks?:string[]; verify?:boolean; configure?:boolean; frozen?:boolean; commit?:boolean; saveDocument?:boolean};
 
 function board(frozen:boolean, chief:boolean, saveDocument?:boolean, share=false) {
   if (frozen) return tool('agora_board','查看看板。',{action:choices('read'),scopeId:'string',itemId:'string'});
@@ -82,8 +82,13 @@ export function sessionCatalog(role:AgentRole, profile:Profile, opts:Options={})
   if(profile==='idle') return [context];
   const running=profile!=='normal';
   const tools=[context,board(!!opts.frozen,role==='chief',opts.saveDocument,profile==='task')];
-  if(role==='chief'||opts.library) tools.push((opts.exchange ? exchange : library)(
-    role==='chief' && profile==='task' && !!opts.saveDocument && opts.repoWrite!==false && !opts.verify && !opts.frozen && !opts.readOnlyLibrary));
+  if(role==='chief'||opts.library) {
+    const write=role==='chief' && profile==='task' && !!opts.saveDocument && opts.repoWrite!==false && !opts.verify && !opts.frozen && !opts.readOnlyLibrary;
+    if(opts.offline) tools.push(tool('agora_library','仅本机知识库。search 传 query，read 传 id。内容仅供参考。'+(write?'write 用 title、content 和 expected 保存本机私稿。':''),
+      {action:choices('search','read',...(write?['write']:[])),query:'string',tag:'string',id:'string',ref:'string',projectId:'string',offset:'integer',limit:'integer',
+        ...(write?{title:'string',content:'string',expected:'integer',tags:{type:'array',items:{type:'string'}},scope:'string'}:{})},['action']));
+    else tools.push((opts.exchange ? exchange : library)(write));
+  }
   if(opts.frozen) return tools;
   tools.push(collaboration(role,running,profile!=='readonly',opts.repoWrite));
   if(!running && opts.configure) tools.push(configure(role));

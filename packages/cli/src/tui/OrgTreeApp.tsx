@@ -58,10 +58,12 @@ const helpSections: ReadonlyArray<readonly [string, ReadonlyArray<readonly [stri
     ['/upgrade auto', 'on 或 off：交付成功后自动发布并升级'],
   ]],
   ['常用命令', [
+    ['/reset', 'all 重置团队与历史 · history 仅清空历史（本机先预览）'],
     ['/auto --read-only', '只读分析，不创建工作副本'],
     ['/auto --no-repo-write', '远端实验或临时构建，本地仓库只读'],
   ]],
   ['知识交换', [
+    ['/kb status', '当前知识来源、采集策略和缓存状态'],
     ['/kb search', '关键词 [--tag 标签]，优先读取本机缓存'],
     ['/kb show', '编号或旧链接 [--offset 位置 --ref 引用]'],
     ['/kb edit', '[编号] --file 文稿 --title 标题，修改时带 --expected 本机修订，首次修改共享知识带 --base 版本'],

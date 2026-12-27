@@ -303,7 +303,8 @@ export class AgoraOrchestrator {
       .map((s) => s.agentId);
     const scheduler = this.scheduler.getStatusSnapshot(this.store);
     const driver = this.waveDriver();
-    return { ...this.store.buildSnapshot(scheduler, residentAgentIds, view, task=>driver.queueReason(task),
+    return { generationId:this.store.getSetting<string>('reset.generation')??'initial',
+      ...this.store.buildSnapshot(scheduler, residentAgentIds, view, task=>driver.queueReason(task),
       task=>interruptedOwner(this.store,task.waveId)?.owner.taskId===task.taskId), activeReorg: this.evolution.summary(), models: this.models.list(), profiles: this.models.profiles() };
   }
 

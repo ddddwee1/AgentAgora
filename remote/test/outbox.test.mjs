@@ -10,6 +10,15 @@ function storage() {
 const request = (id, extra = {}, body = {}) => ({ id, host: 'h1', workspace: 'w', args: ['auto', id], body: { id, args: ['auto', id], ...body }, ...extra });
 const ids = (list) => list.map((entry) => entry.id);
 
+test('a new share of a reset workspace replays no commands or approvals from its former share', () => {
+  const tab=storage(), original=createOutbox(tab);
+  original.add(request('former'));
+  original.add(request('approval', {}, {approvalId:'old-decision'}));
+  const next=createOutbox(tab);
+  assert.deepEqual(next.due('replacement'), []);
+  assert.deepEqual(ids(next.held('replacement','w')), ['former']);
+});
+
 test('a sent message survives a reload until the computer has it, and goes out again only to its own session', () => {
   let time = 0;
   const store = storage(), open = () => createOutbox(store, () => time);
