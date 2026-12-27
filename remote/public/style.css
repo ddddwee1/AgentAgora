@@ -2107,6 +2107,20 @@ dialog::backdrop { background: var(--overlay); animation: fade 0.18s; }
   text-align: left;
 }
 .setting .stack { flex: 1; gap: 2px; }
+.setting.resetEntry .stack b { color: var(--bad); }
+.resetPage .resetIdentity { display: block; margin: 0 0 15px; color: var(--text); overflow-wrap: anywhere; user-select: all; }
+.resetPage .segmented { display: flex; width: 100%; }
+.resetPage .segmented button { flex: 1; }
+.resetPage p { margin: 10px 0; font-size: 13px; line-height: 1.6; }
+.resetPage .resetCounts { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 6px; padding: 14px 0; border-block: 1px solid var(--faint); }
+.resetPage .resetCounts b { font-size: 16px; font-variant-numeric: tabular-nums; white-space: normal; }
+.resetPage .resetCounts small { color: var(--dim); }
+.resetPage .field { margin-top: 16px; }
+.resetPage .field input { width: 100%; }
+.resetPage .actions { margin-top: 14px; }
+@media (max-width: 420px) {
+  .resetPage .resetCounts { grid-template-columns: 1fr 1fr; gap: 10px; }
+}
 .setting .stack b { font-size: 14px; }
 .setting .stack small { white-space: normal; font-size: 12.5px; line-height: 1.55; }
 .setting > .segmented { flex: none; }

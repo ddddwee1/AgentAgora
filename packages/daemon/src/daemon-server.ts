@@ -456,13 +456,22 @@ export class AgoraDaemonServer {
       counted = true;
       this.requests++;
       if(this.switching.has(workspaceId)) busy('工作区正在切换，请稍后重试');
-      if(req.method==='workspace.switch'){
+      if(req.method==='workspace.switch' || req.method==='workspace.web_reset'){
+        const web=req.method==='workspace.web_reset';
         if(!this.options.switchWorkspace || !peer.operator || !p.workspaceId || p.actorKey!==undefined ||
-           (p.operatorId!==undefined && p.operatorId!=='cli') || p.remoteRead || this.drainId || this.staged)
-          throw new Error('请在本机空闲工作区执行重置或恢复');
+           (!web && p.operatorId!==undefined && p.operatorId!=='cli') || p.remoteRead || this.drainId || this.staged)
+          throw new Error('请在空闲工作区执行重置或恢复');
         const ws=this.getWorkspace(workspaceId);
+        if(web){
+          const generation=ws.store.getSetting<string>('reset.generation')??'initial';
+          if(peer.attached!==workspaceId || peer.scopes.get(workspaceId)!==generation || p.expectedGeneration!==generation ||
+            typeof p.operatorId!=='string' || !/^remote(?::|$)/.test(p.operatorId) ||
+            typeof p.keepConfig!=='boolean' || typeof p.confirm!=='string' ||
+            Object.keys(p).some(k=>!['workspaceId','operatorId','expectedGeneration','keepConfig','confirm'].includes(k)))
+            throw new Error('请在当前已分享的工作区重新预览');
+        }
         if(this.active.has(workspaceId)) busy('工作区仍有操作未结束');
-        const change=this.options.switchWorkspace(ws,p,()=>{
+        const change=this.options.switchWorkspace(ws,web?{kind:'reset',keepConfig:p.keepConfig,confirm:p.confirm}:p,()=>{
           this.workspaces.delete(workspaceId);
           this.users.delete(workspaceId);
           this.mcpRouters.delete(workspaceId);

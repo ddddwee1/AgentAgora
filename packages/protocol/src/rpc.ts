@@ -251,6 +251,7 @@ export const DaemonRpcRequestSchema = z
       'remote.receipt',
       'workspace.checks',
       'workspace.switch',
+      'workspace.web_reset',
       ...methods('mcp', 'tools_list', 'tools_call'),
     ]),
     params: z.record(z.string(), z.unknown()).default({}),

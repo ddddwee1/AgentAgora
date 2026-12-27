@@ -394,6 +394,7 @@ function clearLogin() {
   clearTimeout(flushing);
   alerted.clear();
   alertsReady = false;
+  resetRequest = resetReceipt = undefined;
   alertSession = resume = reloaded = account = loginScope = past = undefined;
   awaiting.clear();
   sentOver.clear();
@@ -461,6 +462,12 @@ function updateRelease(next) {
 }
 
 function reset() {
+  resetRequest = undefined;
+  if (resetReceipt && resetReceipt.host === host) {
+    const receipt = resetReceipt;
+    resetReceipt = undefined;
+    queueMicrotask(() => { if (loginScope && loginScope === receipt.scope) notify(receipt.message); });
+  }
   requestedReport = catalogRequest = libraryRequest = changesRequest = shownApproval = undefined;
   handoff = preview = follow = news = false;
   attach();
@@ -607,6 +614,8 @@ const WS_HANDLERS = {
     if (back) flush(true);
   },
   result(b) {
+    if (resetRequest && b.id === resetRequest.id) return resetRequest.done(b);
+    if (b.reset) return;
     if (libraryRequest && b.id === libraryRequest.id) return libraryRequest.done(b);
     if (b.library) return;
     if (b.report) {
@@ -2297,6 +2306,7 @@ function paletteEntries() {
     entry('设置', '引擎与角色预设', '各引擎和角色默认的型号', 'sliders', profiles, { asked: true, keys: 'profiles models' }),
     entry('设置', '设置', '外观、审批提醒和登录记录', 'nut', settingsPage, { asked: true, keys: 'settings' }), entry('设置', '使用帮助', '', 'help', guide, { asked: true, keys: 'help' }),
     theme('跟随系统', 'system', 'screen'), theme('浅色', 'light', 'sun'), theme('深色', 'dark', 'moon'),
+    ...(state.canReset ? [entry('设置', '重置工作区', '预览、备份并清空历史，可保留团队', 'clock', resetWorkspacePage, { asked: true, keys: 'reset' })] : []),
     ...(state.canUpgrade ? [entry('设置', '升级 Agora', '当前 ' + state.version, 'layers', () => upgradePanel(), { asked: true, keys: 'upgrade' })] : []),
   ];
 }
@@ -2614,6 +2624,101 @@ async function showDevices(back) {
   ] });
 }
 
+// Reset is deliberately excluded from transmit(), outbox replay and the slash-command parser.
+// This browser only gets a short-lived confirmation for the current share.
+let resetRequest, resetReceipt;
+function resetWorkspacePage() {
+  if (!state?.canReset || !host) return notify('当前会话不支持重置，请更新本机 Agora。', true);
+  const selected = host, workspace = workspaces.get(host);
+  const modes = segmented('重置范围', [['仅清空历史', 'history'], ['重置团队和历史', 'all']], 'history');
+  const details = attrs(div('resetPreview'), { 'aria-live': 'polite' });
+  const input = Object.assign(el('input'), { autocomplete: 'off', autocapitalize: 'off', spellcheck: false, placeholder: '输入完整工作区 ID' });
+  const identity = el('code', 'resetIdentity', workspace);
+  const submit = button('备份并重置', apply, 'primary risky');
+  const cancel = button('取消', closeModal, 'secondary');
+  const retry = button('重新预览', inspect, 'secondary');
+  const typed = field('输入上方工作区 ID 确认', input);
+  const hint = p('', 'muted');
+  let ticket, submitting = false;
+  const live = () => host === selected && $('modal').open && details.isConnected;
+  function fail(message) {
+    ticket = undefined;
+    submitting = false;
+    details.replaceChildren(p(message, 'danger'));
+    modes.disabled = false;
+    input.disabled = false;
+    submit.textContent = '备份并重置';
+    retry.hidden = false;
+    typed.hidden = submit.hidden = true;
+    cancel.disabled = false;
+  }
+  function ask(payload, done) {
+    const id = crypto.randomUUID();
+    const committing = payload.step === 'apply';
+    if (!live() || !state?.canReset || state.offline || !send(committing ? 'action' : 'history', { id, reset: payload })) {
+      return fail('当前连接不可用，请重新连接后再预览。');
+    }
+    resetRequest = { id, done: (reply) => {
+      resetRequest = undefined;
+      if (!live() && !committing) return;
+      if (!reply?.ok || reply.reset?.workspace !== workspace) {
+        if (live()) fail(reply?.message || (committing ? '暂未收到结果。请先核对本机工作区和备份，操作不会自动重发。' : '预览已过期，请重试。'));
+        return;
+      }
+      done(reply.reset);
+    }};
+    setTimeout(() => { if (resetRequest?.id === id) resetRequest.done(); }, committing ? 120000 : 15000);
+  }
+  function inspect() {
+    if (submitting) return;
+    const keepConfig = modes.value === 'history';
+    ticket = undefined;
+    input.value = '';
+    input.disabled = false;
+    submit.disabled = true;
+    submit.hidden = retry.hidden = typed.hidden = true;
+    hint.textContent = keepConfig ? '保留项目、常驻成员和模型设置。' : '重新创建 Chief 和空的 main 项目，模型恢复默认设置。';
+    details.replaceChildren(div('row', spinner(), '正在预览影响范围…'));
+    ask({ step: 'preview', keepConfig }, (plan) => {
+      if (plan.keepConfig !== keepConfig) return fail('重置范围已变化，请重新预览。');
+      const s = plan.stats;
+      const counts = div('resetCounts',
+        stack(s.waves, '目标'), stack(s.tasks, '任务'), stack(s.messages, '消息'), stack(s.members + ' → ' + plan.members, '成员'));
+      const evidence = s.evidence ? '保留 ' + s.evidence + ' 条知识与交付报告的关联。原报告可在恢复备份后查看。' : '';
+      details.replaceChildren(counts,
+        p('先备份约 ' + (plan.estimatedBytes / 1048576).toFixed(1) + ' MiB。会话、任务、审批和原报告随历史归档。'),
+        p('代码和知识正文保留。' + evidence + (plan.inactive ? '有 ' + plan.inactive + ' 个项目的知识绑定将暂停使用。' : '')),
+        p('完成后关闭当前分享。请在本机重新开启分享，恢复备份也需在本机操作。', 'muted'));
+      if (plan.blockers.length || !plan.ticket) {
+        details.append(p(plan.blockers.join('。') || '当前暂不可重置', 'danger'));
+        retry.hidden = false;
+        return;
+      }
+      ticket = plan.ticket;
+      typed.hidden = submit.hidden = false;
+    });
+  }
+  function apply() {
+    if (!ticket || !live() || input.value !== workspace || submitting) return;
+    submitting = true;
+    modes.disabled = submit.disabled = cancel.disabled = input.disabled = true;
+    submit.textContent = '正在备份并重置…';
+    ask({ step: 'apply', workspace, ticket }, ({ backup }) => {
+      if (live()) closeModal();
+      const message = workspace + ' 已重置，分享已关闭。备份编号 ' + backup;
+      resetReceipt = { host: selected, scope: loginScope, message };
+      notify(message);
+    });
+    ticket = undefined;
+  }
+  input.oninput = () => { submit.disabled = submitting || !ticket || input.value !== workspace; };
+  modes.onchange = inspect;
+  openPage({ title: '重置工作区', cls: 'resetPage', back: settingsPage, body: [
+    identity, modes, hint, details, typed, div('actions', cancel, retry, submit),
+  ]});
+  inspect();
+}
+
 function settingsPage() {
   const theme = segmented('外观', [['跟随系统', 'system', 'screen'], ['浅色', 'light', 'sun'], ['深色', 'dark', 'moon']], savedTheme());
   theme.onchange = () => setTheme(theme.value);
@@ -2624,6 +2729,8 @@ function settingsPage() {
     div('setting tall', stack('外观', '只保存在当前浏览器'), theme),
     div('setting', stack('审批提醒', '页面在后台时，新的审批和问题会弹出系统提醒，不显示命令内容。关闭页面后不再提醒。'), alerts),
     pressable('setting', () => showLogins(settingsPage), stack('登录记录', '谁在什么时候、从哪里登录过'), icon('next')),
+    state?.canReset && pressable('setting resetEntry', resetWorkspacePage,
+      stack('重置工作区', '预览并备份当前会话的工作区，可保留团队设置'), icon('next')),
     pressable('setting', () => guide(settingsPage), stack('使用帮助', '切换会话、下达任务和键盘操作'), icon('next')),
     state && p('本机 ' + state.version + ' · Remote ' + (release?.version || '未知') + (release?.web ? ' · 网页 ' + release.web.slice(0, 7) : ''), 'muted small'));
 }

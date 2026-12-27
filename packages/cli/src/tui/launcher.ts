@@ -4,6 +4,8 @@ import { trimMessage } from '@agora/core';
 import { AgoraDaemonClient } from '@agora/daemon';
 import type { CliIo } from '../user-commands.js';
 import { inProgress, readProgress, type TerminalControl, type Handoff } from '../upgrade/state.js';
+import { RemoteReset } from './remote-reset.js';
+import type { Receipt } from '../workspace-prepare.js';
 import { RemoteSession } from './remote.js';
 import { describePlan } from '../workspace-command.js';
 import { preview } from '../workspace-files.js';
@@ -241,6 +243,13 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     client.close();
   };
 
+  const finishReset=(result:Receipt)=>{
+    control?.handoff({upgrade:'reset-'+result.generation,
+      resetNote:'已重置工作区。生效配置 '+result.configFile+'\n恢复之前的状态请在本机终端运行 '+result.restore});
+    cleanup();
+    ink.unmount();
+  };
+
   const onLine = async (text: string, focused: string | null) => {
     if (!store || !text.trim()) return false;
     const command = text.trim();
@@ -254,12 +263,9 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
         if(args.length===3 && args[1]==='confirm' && pendingReset && args[2]===pendingReset.confirm.slice(0,10)){
           const plan=pendingReset;
           pendingReset=undefined;
-          const result=await client.request<{restore:string;configFile:string}>('workspace.switch',
+          const result=await client.request<Receipt>('workspace.switch',
             {workspaceId:ws,...plan.action,confirm:plan.confirm});
-          control.handoff({upgrade:'reset-'+plan.confirm,
-            resetNote:'已重置工作区。生效配置 '+result.configFile+'\n恢复之前的状态请在本机终端运行 '+result.restore});
-          cleanup();
-          ink.unmount();
+          finishReset(result);
           return true;
         }
         pendingReset=undefined;
@@ -342,7 +348,8 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     return { ok: code === 0, delivered, message: code === 0 ? feedback : failure };
   };
 
-  const remote = new RemoteSession(store, client, execute, undefined, options.selfDevRoot, undefined, wake);
+  const remote = new RemoteSession(store, client, execute, undefined, options.selfDevRoot, undefined, wake,
+    control && options.startDaemon && client.expectedGeneration ? new RemoteReset(agoraHome(),client,finishReset) : undefined);
   if (previous?.agent) store.selectAgent(previous.agent);
   if (initial && (inProgress(initial) || previous?.upgrade === initial.id)) remote.setProgress(initial);
   if (previous?.share) remote.enable(previous.share);

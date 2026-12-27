@@ -1,3 +1,4 @@
+import type { RemoteReset, ResetRequest } from './remote-reset.js';
 import { changesText, deliveryLabel } from './results.js';
 import { parseFlags, parseLine, splitText } from '../arguments.js';
 import { kbReads } from '../kb.js';
@@ -24,6 +25,7 @@ export const remoteLabels = {
   refused: '配对失败',
 };
 type Action = {
+  reset?: ResetRequest;
   id?: string;
   /** The browser keeps the request until it hears that this computer has it. */
   ack?: boolean;
@@ -268,6 +270,7 @@ export class RemoteSession {
     private readonly source?: string,
     private readonly silenceMs = 20000,
     private readonly wake: () => Promise<void> = async () => {},
+    private readonly reset?: RemoteReset,
   ) { this.displaySettings = this.settings(); }
 
   get endpoint() {
@@ -436,6 +439,7 @@ export class RemoteSession {
         diffs: true, // see Action.changes. A field named `changes` would make this frame an update.
         offline: current.offline,
         canUpgrade: this.canUpgrade,
+        canReset: !!this.reset,
         deployment,
         upgrade: this.progress,
         lastSeq,
@@ -489,6 +493,27 @@ export class RemoteSession {
     try {
       if (switching(this.progress)) throw new Error('正在切换版本，请稍后重试');
       if (this.working > 16 || this.pending > 64) throw new Error('请等待其他操作完成');
+      if(body.reset!==undefined) {
+        if(!this.reset || !share || state.offline || inProgress(this.progress) ||
+           Object.keys(body).some(k=>k!=='reset' && k!=='id'))
+          throw new Error('请连接到可用的本机工作区后再试');
+        if(type==='history') {
+          let plan;
+          try {plan=this.reset.inspect(view,workspaceId,operator(),body.reset);}
+          catch {throw new Error('无法预览，请在本机检查工作区状态');}
+          this.reply(viewer,'result',{id,ok:true,reset:plan});
+          return;
+        }
+        // Do not persist a destructive action in the ordinary message outbox or replay it on reconnect.
+        let receipt;
+        try {receipt=await this.reset.apply(view,workspaceId,operator(),body.reset);}
+        catch {throw new Error('重置未确认。请检查工作区状态并重新预览，或在本机查看备份');}
+        try {
+          if(share===this.share && this.viewers.get(viewer)===view)
+            this.reply(viewer,'result',{id,ok:true,reset:{workspace:workspaceId,backup:receipt.backup}});
+        } finally {this.reset.complete(receipt);}
+        return;
+      }
       // Reading something is no reason to start a service that was stopped.
       if (type === 'action' && body.catalog === undefined) await this.wake();
       if (type === 'history' && body.library) {
