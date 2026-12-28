@@ -225,7 +225,7 @@ const STAGE_NAMES = {
   switch: '重启', check: '验证本机', deploy: '切换远端', verify: '核验公网版本',
   rollback: '回滚', done: '完成', failed: '升级未完成',
 };
-const ROLE_NAME = { chief: 'Chief', pm: 'PM', worker: 'Worker', codex: 'Codex', gemini: 'Gemini', claude: 'Claude' };
+const ROLE_NAME = { chief: 'Chief', pm: 'PM', worker: 'Worker', codex: 'Codex', gemini: 'Gemini', claude: 'Claude', cyberPolicy: 'cyber_policy 备用' };
 const ENGINE_NAME = { 'agy-acp': 'Gemini', 'codex-app-server': 'Codex', 'claude-code': 'Claude' };
 const LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 /** The engine default in the workspace's profiles. */
@@ -1367,6 +1367,7 @@ function taskPage(task, back) {
       fact('委派人', task.requestedBy && name(task.requestedBy)),
       fact('本轮用时', live && span(Date.now() - live.since)),
       fact('交付', task.deliveryLabel),
+      fact('换引擎', task.engineSwitch && task.engineSwitch.from + ' → ' + task.engineSwitch.to + ' · 原引擎因 cyber_policy 中止'),
       fact('改动', task.fileCount != null && '可识别 ' + task.fileCount + ' 个文件'),
       fact('检查', task.lastCheck && task.lastCheck.name + (task.lastCheck.ok ? ' 通过' : ' 失败') + (task.lastCheck.reused ? ' · 复用' : '')),
       fact('写入范围', task.readOnly ? '只读任务' : task.repoWrite === false && '本地仓库只读 · 独立临时目录'),
@@ -1591,6 +1592,7 @@ function memberCard(m) {
     pressable('memberModel', change, el('span', 'engine ' + profileOf(m.engineKind), ENGINE_NAME[m.engineKind] ?? m.engineKind),
       el('b', '', m.model ? modelName(m) : '尚未载入'), m.effort && effort(m.effort), m.pending && tag('下轮生效', 'warn'), icon('updown')),
     m.hold && p(m.hold.message, 'warn'),
+    m.standInFor && p('暂代 ' + m.standInFor + '，原引擎因 cyber_policy 中止，目标结束后恢复。', 'muted small'),
     m.fallbacks?.length > 0 && div('memberSpare', el('small', '', '备用'), ...m.fallbacks.map((choice, i) =>
       confirmBtn(modelLabel(choice), '切换备用模型', `${m.agentId}\n${modelLabel(m)} → ${modelLabel(choice)}`,
         () => action(['model', 'backup', m.agentId, String(i + 1)], m.agentId), 'secondary', undefined, '切换'))),
@@ -1634,7 +1636,8 @@ function inviteReviewer(choice) {
 }
 
 function modelForm(id, profile = false, consult = false, back) {
-  const current = consult ? state.profiles.worker : profile ? state.profiles[id] : modelFor(id);
+  const refusal = profile && id === 'cyberPolicy', off = refusal && !state.profiles[id];
+  const current = consult ? state.profiles.worker : off ? state.profiles.gemini : profile ? state.profiles[id] : modelFor(id);
   if (!current) return notify('该成员已离开工作区', true);
   const engine = profile && (id === 'codex' || id === 'gemini' || id === 'claude');
   const adapter = segmented('引擎', [['Gemini', 'agy-acp'], ['Codex', 'codex-app-server'], ['Claude Code', 'claude-code']], current.adapter ?? current.engineKind);
@@ -1775,12 +1778,13 @@ function modelForm(id, profile = false, consult = false, back) {
   }
   openPage({
     title: consult ? '选择审阅模型' : (profile ? '编辑预设 · ' + ROLE_NAME[id] : '更换型号 · ' + name(id)), back, body: [
-      p(consult ? '只用于本次审阅，团队预设保持不变。' : profile ? '预设会写入工作区配置。成员独立设置优先。' : '保存后对下一轮生效，当前执行不会中断。', 'muted'),
+      p(consult ? '只用于本次审阅，团队预设保持不变。' : refusal ? (off ? '目前已关闭。' : '') + 'Codex 因 cyber_policy 中止任务时，由这里的引擎接手，目标结束后恢复原引擎。' : profile ? '预设会写入工作区配置。成员独立设置优先。' : '保存后对下一轮生效，当前执行不会中断。', 'muted'),
       div('field', '引擎', adapter),
       div('modelChoices', div('row', '模型', gap(), filter, manual, refresh), find, div('pick', model, icon('updown')), custom, status),
       div('field', '思考强度', levels, unsupported), preview,
       div('actions modelActions',
         profile && !engine && button('跟随引擎', () => save(true), 'secondary'),
+        refusal && !off && button('不换引擎', () => { if (action(['model', 'default', id, 'off'], 'chief')) closeModal(); }, 'secondary'),
         consult && button('沿用项目预设', () => save(true), 'secondary'),
         !consult && !profile && button('跟随预设', () => confirmAction('跟随预设', `取消 ${name(id)} 的单独选择，改用工作区模型配置。`,
           () => { if (action(['model', 'inherit', id], id)) closeModal(); }, '跟随预设'), 'secondary'),
@@ -1791,10 +1795,15 @@ function modelForm(id, profile = false, consult = false, back) {
 function profiles() {
   if (!state.profiles) return notify('请在本机更新 Agora 后台服务', true);
   const row = ([key, m]) => pressable('listBtn', () => modelForm(key, true, false, profiles),
-    div('avatar ' + (key === 'codex' ? 'worker' : key), icon(key === 'gemini' ? 'spark' : key === 'codex' ? 'worker' : key)), stack(ROLE_NAME[key], modelLabel(m)), icon('next'));
-  const all = Object.entries(state.profiles), engines = all.filter(([key]) => ['codex', 'gemini', 'claude'].includes(key));
+    div('avatar ' + (key === 'codex' ? 'worker' : key), icon(key === 'gemini' ? 'spark' : key === 'codex' ? 'worker' : key === 'cyberPolicy' ? 'shield' : key)),
+    stack(ROLE_NAME[key], m ? modelLabel(m) : '已关闭'), icon('next'));
+  // An older computer sends no engine for refused work.
+  const section = (title, ...keys) => {
+    const rows = Object.entries(state.profiles).filter(([key]) => keys.includes(key)).map(row);
+    return rows.length ? [el('h3', '', title), ...rows] : [];
+  };
   modal('引擎与角色预设', p('角色沿用它所用引擎的预设，也可以单独指定。成员自己的设置优先于这里。', 'muted'),
-    el('h3', '', '引擎'), ...engines.map(row), el('h3', '', '角色'), ...all.filter((entry) => !engines.includes(entry)).map(row));
+    ...section('引擎', 'codex', 'gemini', 'claude'), ...section('角色', 'chief', 'pm', 'worker'), ...section('Codex 拒绝任务时', 'cyberPolicy'));
 }
 
 // ── Requests ─────────────────────────────────────────────────────────────────

@@ -511,8 +511,10 @@ export class AgoraOrchestrator {
     });
   }
 
+  /** What ended goals leave behind: their temporary members, and engines that stood in after a refusal. */
   retireTemporary(waveId?: string) {
     const { store } = this;
+    this.models.restore();
     for (const member of store.listPrincipals()) {
       const owner = member.ownerWaveId;
       if (!member.active || member.tenure !== 'ephemeral' || !owner || (waveId && owner !== waveId)) continue;

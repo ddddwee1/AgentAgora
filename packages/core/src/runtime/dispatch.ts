@@ -23,7 +23,7 @@ import { collectDelivery, observeDelivery } from './delivery.js';
 import { observeCheckout } from '../worktree/git.js';
 import { canWriteTask } from './write-scope.js';
 import { WorktreeManager } from '../worktree/worktree-manager.js';
-import type { AgentRuntimeBinding } from '../org/runtime.js';
+import { engineLabel, type AgentRuntimeBinding } from '../org/runtime.js';
 import { SessionRegistry, startExecution, type ActiveCoordinationExecution, type ActiveTaskExecution, type BoundSessionRecord, type SessionIsolationContext } from './sessions.js';
 import {
   completionLine, consumeTurn, turnRecord, cancelled, formatHumanAnswersSuffix, type OrchestratorSubscriber,
@@ -57,7 +57,7 @@ interface DispatchHost {
   readonly clock: Clock;
   readonly scheduler: TurnScheduler;
   readonly approvalHub: ApprovalHub;
-  readonly models: Pick<MemberModels, 'requireReady' | 'block'>;
+  readonly models: Pick<MemberModels, 'requireReady' | 'block' | 'replaceRefused'>;
   readonly parallel: Pick<ParallelWorktrees, 'assertBound' | 'state' | 'deliver' | 'evidence' | 'ownership' | 'saveChanges'>;
   readonly worktreeManager: Pick<WorktreeManager, 'findUnsettledOperation' | 'isOperationActive'>;
   readonly reconciliationManager: Pick<ReconciliationManager, 'markNeedsReconciliation'>;
@@ -114,6 +114,9 @@ function appendInboxBodies(prompt: string, deliveries: readonly InboxDeliveryRec
 // After the last pause the task stops with a visible reason.
 const START_RETRY_MS = [0, 1000, 2000, 4000, 8000, 15000, 30000];
 const NOT_SENT = '本机已收到请求，本轮未发送给模型。';
+// The first thing that the engine which takes over reads. It judges the work by its own rules, so it hears why Codex stopped.
+const TAKEOVER = '原引擎 Codex 因内容安全策略（cyber_policy）中止，任务改由你接手，你看不到它的会话。先核对工作目录、已有交付和已派出的任务（agora_context 的 view=tasks），' +
+  '已完成的不重做，再继续剩余部分。任务中有你不能做的内容就如实说明，不要改写要求来绕过限制。';
 const engineName = (kind: EngineKind) =>
   kind === 'agy-acp' ? 'AGY' : kind === 'codex-app-server' ? 'Codex' : kind === 'claude-code' ? 'Claude Code' : '引擎';
 
@@ -300,10 +303,9 @@ export class TurnDispatcher {
       closeSession: async () => {},
       steerTurn: async () => 'rejected',
     } as unknown as AgentSessionProvider;
-    const { binding, provider } = proof
+    const { binding, provider }: { binding: AgentRuntimeBinding; provider: AgentSessionProvider } = proof
       ? {
           binding: this.hooks.agentBindings.get(principal.agentId) ?? {
-            agentId: principal.agentId,
             engineKind: 'codex-app-server' as const,
             permissionMode: 'plan' as const,
             model: undefined,
@@ -747,6 +749,9 @@ export class TurnDispatcher {
         });
         store.upsertTurnRecord({ ...turnRecord(bound, turnId, this.host.workspaceId, clock.now()),
           nativeTurnOrRpcId: null, terminalStatus: 'running', endedAt: null });
+        // Whoever receives the result must know which engine produced it, for example when it asked for a second opinion.
+        const switched = binding.standIn && { from: engineLabel(binding.standIn.own), to: engineLabel(binding) };
+        if (switched || store.getSetting('engineSwitch:' + taskId)) store.setSetting('engineSwitch:' + taskId, switched);
         return this.hooks.leasePendingInstructions({
           principal: latestPrincipal,
           scopes: allowedTaskScopes,
@@ -855,9 +860,12 @@ export class TurnDispatcher {
             conflict('STALE_DELIVERY', 'Task or directory lease changed during delivery');
         }
         // An owner that fails with its required branch never retries this turn, so it holds no model choice open.
-        if (issue && !reportOnly && store.getSetting<{attemptId: string}>('branchFailed:' + taskId)?.attemptId !== attemptId)
+        const retries = store.getSetting<{attemptId: string}>('branchFailed:' + taskId)?.attemptId !== attemptId;
+        if (issue && !reportOnly && retries)
           this.host.models.block(principal.agentId, wave.waveId, issue, binding);
-        persist();
+        const refusal = finalEv.type === 'turn.failed' && finalEv.code === 'CODEX_CYBER_POLICY' && !outcomeUnknown &&
+          retries && !cancelRequested() ? this.host.models.replaceRefused(principal.agentId, taskBefore, binding) : undefined;
+        persist(refusal);
         if (outcomeUnknown) {
           executionIntent = this.host.reconciliationManager.markNeedsReconciliation(executionIntent.intentId, 'unknown');
         } else {
@@ -893,6 +901,12 @@ export class TurnDispatcher {
               store.setSetting(stepKey, next.text);
               store.setSetting('afterWave:'+taskId,next.afterWaveId);
               if (next.resource) store.setSetting('resource:'+taskId,next.resource);
+            }
+            if (refusal?.switched) {
+              const earlier = store.getSetting<string>(stepKey);
+              store.setSetting(stepKey, TAKEOVER + (earlier ? '原引擎的上轮记录 ' + earlier : ''));
+              // The new engine has no work of its own to report on yet.
+              store.setSetting('reportRetry:' + taskId, undefined);
             }
             const reminder = '上轮未明确确认交付。核对任务和执行结果，继续未完部分，不重复已做操作。完成后说明结果并附本任务的确认行。';
             if (!branchFailed && next?.action === 'blocked' && !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking)) {
@@ -953,7 +967,7 @@ export class TurnDispatcher {
               store.updateTask(taskId,{status:'waiting_dependency'});
             const task = store.getTask(taskId);
             const status = branchFailed && finalEv.type !== 'turn.cancelled' ? 'failed'
-              : finalEv.type === 'turn.failed' ? (!reportOnly && (issue || finalEv.retriable) ? 'ready' : 'failed')
+              : finalEv.type === 'turn.failed' ? (refusal?.switched || !reportOnly && (issue || finalEv.retriable) ? 'ready' : 'failed')
               : finalEv.type === 'turn.cancelled' ? 'cancelled'
               : hasRemainingQueuedResume || next?.action === 'continue' ? 'ready'
               : activeExec?.checks && [...activeExec.checks.values()].some(c => !c.ok) &&
@@ -988,10 +1002,12 @@ export class TurnDispatcher {
             // This transaction has already closed the execution intent, released
             // the lease and ruled out cancellation and unknown execution.
             if (!branchFailed && task?.status==='running' && task.revision===attempt.taskRevision && status==='failed' &&
-                finalEv.type==='turn.failed' && (reportOnly || finalEv.code==='CODEX_CYBER_POLICY')) {
+                finalEv.type==='turn.failed' && (reportOnly || refusal || binding.standIn)) {
               if (reportOnly && !store.getSetting('turnError:'+taskId))
                 store.setSetting('turnError:'+taskId,'补交报告时引擎中断，未收到有效交付。');
-              returnStoppedHelper(store,task,reportOnly ? 'report_failed' : undefined);
+              // Work that two engines refuse stays undone. After any other end the owner may give it to a third one.
+              const reassign = refusal ? refusal.reassign : binding.standIn && finalEv.nativeStatus !== 'refusal';
+              returnStoppedHelper(store,task,reassign ? 'refused' : reportOnly ? 'report_failed' : undefined);
             }
             if (branchFailed) {
               store.setSetting('branchFailed:' + taskId, undefined);
@@ -1152,6 +1168,11 @@ export class TurnDispatcher {
                 store.setSetting('startupError:' + taskId, failure);
                 store.appendEvent('task.start_failed', { taskId, attemptId, waveId: wave.waveId,
                   agentId: principal.agentId, message: failure });
+              }
+              // The engine that should take over from Codex did not start. The owner decides, as after any other refusal.
+              if (curTask?.status === 'running' && revertStatus === 'failed' && binding.standIn) {
+                store.setSetting('turnError:' + taskId, 'Codex 因 cyber_policy 中止后，备用引擎 ' + engineLabel(binding) + ' 未能启动，任务未完成。');
+                returnStoppedHelper(store, curTask, 'refused');
               }
               if (curTask?.status === 'running' || (stoppedByUser && curTask?.status === 'paused')) {
                 store.updateTask(taskId, { status: revertStatus });

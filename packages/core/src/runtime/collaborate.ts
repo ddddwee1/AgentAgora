@@ -206,8 +206,9 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
               store.onAfterCommit(()=>org.noteReportRead(active.attemptId,a.artifactId));
               if (!group && t.helper?.background) store.updateTask(t.taskId,{helper:{...t.helper,background:false}});
             }
+            const engineSwitch=store.getSetting('engineSwitch:'+t.taskId);
             return {taskId:t.taskId,author:t.assignee,versionRef:a.versionRef,evidenceRef:a.artifactId,
-              ...(store.getSetting<boolean>('localPass:'+a.attemptId) && {localPassed:true}),
+              ...(store.getSetting<boolean>('localPass:'+a.attemptId) && {localPassed:true}),...(engineSwitch!==undefined && {engineSwitch}),
               assessment:store.getSetting('assessment:'+a.attemptId),
               material:reviewMaterial(store,t,a.attemptId),...(long ?
                 {preview:a.evidence?.slice(0,384)} : {evidence:store.readEvidence(a)})};
@@ -329,13 +330,16 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         const returned = args.taskIds===undefined ? undefined : interrupted.find(t=>names(args.taskIds).includes(t.taskId));
         if (returned && (returned.helper?.replacement!=='pending' || returned.helper.coverage || interrupted.some(t=>t.helper?.replacement===returned.taskId)))
           deny('已有后续任务或再次中止，不再派发。保留未完成项并向用户说明。');
-        // Only a missing report may be reassigned. An engine refusal retains its original restrictions.
-        const reassign = returned?.helper?.missingReport;
+        // A missing report may be reassigned, and so may work that Codex refused, to a member on another engine.
+        const refused = returned?.helper?.refused;
+        const reassign = returned?.helper?.missingReport || refused;
+        if (refused && requireModel(org,m).engineKind==='codex-app-server')
+          deny('Codex 已拒绝这项任务。请选用其他引擎的成员，或在 members 里为新成员写明 adapter');
         if (interrupted.some(t=>t.acceptanceCriteria.trim()===goal.trim() && !(reassign && t===returned)))
           deny('不会重放已中断的请求。仅继续允许的独立工作，保留未完成事项。');
         if (returned && (members.length!==1 || names(args.taskIds).length!==1 || (!reassign && returned.assignee!==m.agentId) ||
             returned.helper!.action!==action || returned.projectId!==projectId || !(args.required ?? write)))
-          deny(reassign ? '补交任务须由同项目一名成员承担同类必需交付' : '关联中断任务时，须由原成员单独承担同类必需交付');
+          deny(reassign ? '改派须由同项目一名成员承担同类必需交付' : '关联中断任务时，须由原成员单独承担同类必需交付');
         if (returned && reassign && (returned.helper!.itemId!==itemId || !!returned.readOnly!==!writable ||
             returned.helper!.focusDir!==focus || returned.helper!.reviewOf?.evidenceRef!==reviewOf?.evidenceRef ||
             (returned.repoWrite===false && repoWrite) || store.getSetting('narrowScope:'+returned.taskId) && returned.targetDir!==targetDir))

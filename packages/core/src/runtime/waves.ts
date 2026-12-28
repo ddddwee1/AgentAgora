@@ -552,6 +552,8 @@ export class WaveDriver {
       if (ctx.resumedGroups?.size && this.context.host.store.listWaitGroups({ taskId:task.taskId, status:'collecting' })
           .some(g=>g.taskRevision===task.revision && !ctx.resumedGroups!.has(g.waitGroupId)))
         prompt += ' | 其他批次尚未收齐，结果会自动送达。可先推进已就绪的工作，不重复派单。';
+      if (results.some(r => 'engineSwitch' in r))
+        prompt += ' | engineSwitch 表示原引擎因 cyber_policy 中止，结果由 to 所列引擎完成。原定跨引擎独立评审的，先核对独立性是否仍成立，汇报时说明实际引擎。';
       if (results.some(r => 'material' in r && r.material?.needsReview))
         prompt += ' | needsReview 表示意见针对旧稿或未确认读过当前稿。按各自看板核对，勿当作最新稿已通过。';
       if (results.length && this.context.host.store.getSetting('chiefTask:' + task.taskId)) {
@@ -582,7 +584,17 @@ export class WaveDriver {
         '如需改派，保留项目、权限和材料，用同一 action、required:true、taskIds:[缺报告的任务编号] 单独委派一名成员，只补缺失部分。'+
         'closed 表示已改派过，不能再次派发。没有有效证据的事项列为未核实。';
     }
-    const interrupted = stopped.filter(t=>!t.missingReport);
+    const refused = stopped.filter(t=>t.refused);
+    if (refused.length) {
+      const engines = (['agy-acp','claude-code'] as const).filter(kind=>this.context.host.hasProvider(kind));
+      prompt+=' | 成员的任务因 Codex 内容安全策略（cyber_policy）中止，备用引擎也未能完成 '+JSON.stringify(refused)+
+        '。先核对原因、已完成操作和已有材料，已交付结果不重跑。'+(engines.length ?
+        '可换引擎改派一次，用同一 action、required:true、taskIds:[中止任务编号] 单独委派一名成员，保留原项目、权限和材料。'+
+        '由已使用其他引擎的成员接手，或用 members 新建成员并写明 adapter。可用 '+engines.join('、')+'，避开 reason 中已失败的引擎。' :
+        '本机没有其他可用引擎，请向用户说明。')+
+        '如实转述任务和中止原因，不要改写要求来绕过限制。closed 表示已改派过，不能再次派发。无法完成的事项列为缺口。';
+    }
+    const interrupted = stopped.filter(t=>!t.missingReport && !t.refused);
     if (interrupted.length) {
       prompt+=' | 必需成员本轮中断，未交付 '+JSON.stringify(interrupted)+
         '。你是原负责人，先告知用户中止和影响。核对已完成操作、已有材料及清理状态。禁止重放被拒请求、规避限制、换人或换模型重试。'+

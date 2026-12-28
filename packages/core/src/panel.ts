@@ -33,6 +33,7 @@ function line(type:string, data:Record<string,unknown>, local:boolean) {
     case 'task.evidence_linked': return '已关联复审或补交';
     case 'task.constraints_reviewed': return local?'已核对补充要求':undefined;
     case 'task.source_read': return local?'已查阅项目资料':undefined;
+    case 'model.changed': return '换引擎 · '+data.from+' → '+data.to;
   }
 }
 

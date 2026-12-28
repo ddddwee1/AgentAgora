@@ -207,6 +207,8 @@ defaults:
   pm: { adapter: agy-acp }
   worker:
     default: { adapter: codex-app-server }
+  # Codex 因 cyber_policy 中止任务时由它接手。只写 adapter 时使用该引擎的预设，写 false 关闭
+  cyberPolicy: { adapter: agy-acp, model: gemini-4-neon-xhigh, effort: xhigh }
 projects:
   web:
     rootDir: ./frontend
@@ -235,6 +237,8 @@ agora model default claude claude-opus-5-6 --effort high
 agora model default chief agy-acp
 agora model default pm agy-acp
 agora model default worker codex-app-server
+agora model default cyberPolicy agy-acp gemini-4-neon-xhigh --effort xhigh
+agora model default cyberPolicy off
 agora model list
 agora model set web/pm codex-app-server gpt-6.2-sol --effort high
 agora model backup web/pm 1
@@ -250,6 +254,17 @@ agora worker resume web web/tester
 成员处于 `pending` 时，界面展示的新绑定要到下一轮才会生效。如果本轮已经完成任务，Agora 不会为了切换模型再执行一次。接续时，新引擎会得到任务要求、已记录的下一步和可用的交付材料。可通过 `agora_context` 查阅授权报告，通过 `agora_board` 阅读共享文档。完整的旧 CLI 对话和工具输出不会自动转移。
 
 **配额耗尽或模型不可用**时显示受影响的成员、原因、原模型和有序备用列表。即使配置了备用模型，系统也会等待用户重选，不自动退避重试或静默降级。使用 `model set` 指定型号或 `model backup` 选择序号（从 1 开始）。确认返回的 `from`、`to`、`reason` 和 `resumeWaves` 后，继续原 Wave。
+
+**Codex 因 `cyber_policy` 中止任务**时，同一成员改用备用引擎，在原任务中重新执行，负责人继续等待结果。默认由 Gemini 的 `gemini-4-neon-xhigh` 以 `xhigh` 强度接手。
+
+- 工作副本、等待关系和已派出的任务保留。新引擎会得到原任务要求、中止原因和已有交付材料，先核对已完成的操作，再按自己的准则判断能否继续。
+- 成员在这个目标内一直使用备用引擎，目标结束后恢复原来的型号，手动锁定的型号也会恢复。每个目标内每位成员只自动更换一次。
+- 任务详情、成员页和负责人收到的结果都会注明实际引擎。原计划由两种引擎独立评审时，请核对独立性是否仍然成立。
+- 备用引擎不可用、无法启动或没有完成时，负责人会收到原因，可以把任务改派一次给使用其他引擎的成员，包括新建成员。两个引擎都拒绝时不再更换，由你决定下一步。
+- 备用引擎配额耗尽时，与其他成员一样暂停并等待你重选。
+- 与成员直接对话时不会自动重发，请更换型号后再发送。知识库技术评审限定了评审引擎，也不自动更换。
+
+在网页或 TUI 的预设列表中修改「cyber_policy 备用」，也可使用上面的命令或配置文件中的 `defaults.cyberPolicy`。新设置用于之后发生的中止。关闭后，Agora 只通知负责人，不更换引擎。
 
 ## 让成员直接协作
 
@@ -457,11 +472,11 @@ agora status --wave <目标ID> --json
 
 ## 成员中断后的接续
 
-Codex 返回 `cyber_policy` 后，若直接受派的成员已确认停止且没有待核对操作，负责人会自动收到中止通知，继续处理不受影响的工作。其他分支继续运行，已交付结果保留。同批派单仍按批回报。中止通知不算通过。缺少必需证据时，目标仍会显示未完成。
+Codex 返回 `cyber_policy` 后，成员默认[改用备用引擎](#切换正在使用的引擎)继续原任务。关闭了这项设置，或备用引擎也没有完成时，若直接受派的成员已确认停止且没有待核对操作，负责人会自动收到中止通知，继续处理不受影响的工作。其他分支继续运行，已交付结果保留。同批派单仍按批回报。中止通知不算通过。缺少必需证据时，目标仍会显示未完成。
 
 其他引擎中断导致负责人失败时，Agora 保留已交付结果及可恢复目标的共享文件。在终端或网页打开负责人任务，点击「接续原目标」并确认。命令行使用 `agora task resume <负责人任务编号> --run`。取消、执行结果未知和工作副本待核对时不能使用此入口。
 
-接续只唤醒负责人，原失败记录保留。服务商拒绝的请求不会重放或换模型重试。仍须核实未完成的工作和原验收条件，无关交付不能填补缺失结果。
+接续只唤醒负责人，原失败记录保留，不会重新执行失败的任务。仍须核实未完成的工作和原验收条件，无关交付不能填补缺失结果。
 
 引擎没有启动成功时，任务保持排队并自动重试，间隔从立即逐步延长到 30 秒，原因和次数显示在等待说明里。连续 8 次失败后任务停止，请运行 `agora doctor` 核对引擎，再重新提交。引擎进程意外退出后，同一成员的下一条消息会使用新的进程。
 

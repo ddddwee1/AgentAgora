@@ -22,6 +22,12 @@ export function taskLabel(t: Pick<Task,'status' | 'progress' | 'checksPassed' | 
   return taskLabels[t.status];
 }
 
+/** Presets go by their key, except the engine that takes over what Codex refuses. */
+export const presetLabel = (key: string) => key === 'cyberPolicy' ? 'cyber_policy 备用' : key;
+
+/** The engines of a task that did not end where it began. */
+export const engineSwitchLabel = (s: NonNullable<Task['engineSwitch']>) => s.from + ' → ' + s.to + ' · 原引擎因 cyber_policy 中止';
+
 const outcome = {passed:'通过',failed:'未通过',unverified:'未验证',deferred:'搁置'};
 type Facts = Pick<Task, 'assessment' | 'checksPassed' | 'reviewers' | 'requestedBy' | 'deliveryState'> & {verdict?: string};
 export function deliveryLabel(d: Facts) {
@@ -34,7 +40,7 @@ export function deliveryLabel(d: Facts) {
   return ['已交付',reported,d.checksPassed==null && reported ? '' : checks,review].filter(Boolean).join(' · ');
 }
 
-type Delivery = Facts & { taskId?: string; replacedBy?: string; parentTaskId?: string; optional?: boolean; startupError?: string; turnError?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
+type Delivery = Facts & Pick<Task, 'engineSwitch'> & { taskId?: string; replacedBy?: string; parentTaskId?: string; optional?: boolean; startupError?: string; turnError?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string; worktreeIssue?: string };
 
 const waveLabels: Record<string, string> = {
   ...taskLabels, partial_success: '部分完成', awaiting_human: '等待处理',
@@ -189,16 +195,17 @@ export function commandReceipt(args: string[], output: string, focused?: string)
     const r = result.reviewer;
     return ['直接审阅 · ' + r.agentId + ' · ' + [r.model, r.effort].filter(Boolean).join(' · '),
       waveLabels[result.status] ?? result.status, ...((result.deliveries ?? []) as Delivery[]).map(d =>
-        [d.startupError, d.turnError, deliveryLabel(d), d.evidence, d.review].filter(Boolean).join('\n'))].filter(Boolean).join('\n');
+        [d.engineSwitch && engineSwitchLabel(d.engineSwitch), d.startupError, d.turnError, deliveryLabel(d), d.evidence, d.review]
+          .filter(Boolean).join('\n'))].filter(Boolean).join('\n');
   }
   if (Array.isArray(result)) {
     if (args[0] !== 'model') return text;
     return (result as MemberModel[]).map(m => [m.agentId, m.engineKind, m.model ?? '未载入', m.effort ?? '未载入',
-      m.pending && '下轮切换', m.hold?.message].filter(Boolean).join(' · ')).join('\n');
+      m.standInFor && '暂代 ' + m.standInFor, m.pending && '下轮切换', m.hold?.message].filter(Boolean).join(' · ')).join('\n');
   }
   if (args[0] === 'model' && args[1] === 'default') {
-    return Object.entries(result as Record<string, { model: string; effort: string }>)
-      .map(([role, m]) => role + ' · ' + m.model + ' · ' + m.effort).join('\n');
+    return Object.entries(result as Record<string, { model: string; effort: string } | false>)
+      .map(([role, m]) => presetLabel(role) + ' · ' + (m ? m.model + ' · ' + m.effort : '已关闭')).join('\n');
   }
   if (result.waveId && result.exitCode !== undefined) {
     if (result.status === 'running' && result.reason === 'in_progress') return '待继续执行 · ' + result.waveId;
@@ -225,6 +232,7 @@ export function commandReceipt(args: string[], output: string, focused?: string)
       lines.push([d.optional && '可选协作', !d.verdict && taskLabels[d.status], d.assignee, brief, d.version].filter(Boolean).join(' · '));
       const labelText = deliveryLabel(d);
       if (labelText) lines.push('  ' + labelText);
+      if (d.engineSwitch) lines.push('  换引擎  ' + engineSwitchLabel(d.engineSwitch));
       if (d.evidence && focused !== d.assignee) lines.push(d.evidence.length>650 ? d.evidence.slice(0,600)+'…（任务页可看全文）' : d.evidence);
       if (d.startupError) lines.push('  ' + d.startupError);
       if (d.turnError && (d.assignee !== focused || args.includes('--wave'))) lines.push('  ' + d.turnError);

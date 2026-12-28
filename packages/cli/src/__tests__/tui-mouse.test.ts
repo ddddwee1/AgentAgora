@@ -589,11 +589,40 @@ describe('interactive model selection', () => {
     await delay(100);
     await t.settle();
     expect(t.send).toHaveBeenCalledTimes(1);
-    // With three engines there are six presets, and the last has a number too.
+    // Three engines, three roles and the engine after a refusal: the last has a number too.
     await t.type('p');
     expect(t.frame().join('\n')).toContain('6 worker');
     await t.type('6');
     expect(t.frame().join('\n')).toContain('编辑预设 · worker');
+  });
+  it('sets the engine that takes over after a refusal, turns it off and on again', async () => {
+    const t = await terminal(true, read);
+    await t.type('p');
+    expect(t.frame().join('\n')).toContain('7 cyber_policy 备用 · gemini-4-neon-xhigh · xhigh');
+    await t.type('7');
+    expect(t.frame().join('\n')).toContain('编辑预设 · cyber_policy 备用');
+    await t.click('不换引擎');
+    expect(t.send).toHaveBeenLastCalledWith('/model default cyberPolicy off', 'chief');
+    t.store.mergeAuthoritativeSnapshot({ ...t.snapshot, profiles: { ...t.snapshot.profiles, cyberPolicy: false } });
+    await t.type('p');
+    expect(t.frame().join('\n')).toContain('7 cyber_policy 备用 · 已关闭');
+    await t.type('7');
+    expect(t.frame().join('\n')).toContain('当前 · 已关闭');
+    expect(t.frame().join('\n')).not.toContain('不换引擎');
+    await t.click('保存设置');
+    expect(t.send).toHaveBeenLastCalledWith('/model default cyberPolicy agy-acp gemini-4-neon-xhigh --effort xhigh', 'chief');
+  });
+  it('names the engine that a member and a task ended up with', async () => {
+    const t = await terminal();
+    t.store.mergeAuthoritativeSnapshot({ ...t.snapshot, models: [{ agentId: 'chief', engineKind: 'agy-acp', model: 'gemini-4-neon-xhigh', effort: 'xhigh',
+      standInFor: 'codex-app-server/gpt-6.2-sol', pending: false, fallbacks: [] }], tasks: [{ taskId: 't1', waveId: 'w', workspaceId: 'demo', projectId: 'api',
+      title: 'check the kernel', assignee: 'chief', required: true, acceptanceCriteria: 'ok', status: 'succeeded', revision: 1, createdAt: 1, updatedAt: 1,
+      engineSwitch: { from: 'codex-app-server/gpt-6.2-sol', to: 'agy-acp/gemini-4-neon-xhigh' } }] });
+    await t.type('3');
+    expect(t.frame().join('\n')).toContain('暂代      codex-app-server/gpt-6.2-sol · 目标结束后恢复');
+    await t.type('2');
+    await t.type('\r');
+    expect(t.frame().join('\n')).toContain('换引擎  codex-app-server/gpt-6.2-sol → agy-acp/gemini-4-neon-xhigh');
   });
 });
 

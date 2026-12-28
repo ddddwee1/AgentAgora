@@ -8,6 +8,8 @@ export interface AgentRuntimeBinding {
   readonly userSelected?: boolean;
   /** True when the active model comes from a runtime `models.select` override (persisted in SQLite only, never projected to YAML). */
   readonly runtimeOverride?: boolean;
+  /** Codex refused this member's work (`cyber_policy`): another engine stands in until the goal ends. `own` is what the member returns to. */
+  readonly standIn?: { readonly waveId: string; readonly own: Pick<AgentRuntimeBinding, 'engineKind' | 'model' | 'effort'> };
   readonly modelInput?: ModelInput;
   readonly engineKind: EngineKind;
   readonly model?: string;
@@ -17,6 +19,8 @@ export interface AgentRuntimeBinding {
   readonly mcpServers?: readonly McpServerSpec[];
 }
 
+/** Engine and model as messages and records name them. */
+export const engineLabel = (m: Pick<AgentRuntimeBinding, 'engineKind' | 'model'>) => m.engineKind + '/' + (m.model ?? 'default');
 
 export type ModelInput = Partial<Pick<AgentRuntimeBinding, 'engineKind' | 'model' | 'effort' | 'fallbacks'>>;
 

@@ -6,7 +6,7 @@ import { Box, Text, useApp, useInput, usePaste, useWindowSize } from 'ink';
 import { inProgress, type Handoff } from '../upgrade/state.js';
 import { pairComputer, type PairStep } from '../remote-pair.js';
 import { remoteLabels, type RemoteSession } from './remote.js';
-import { approvalParts, deliveryLabel, taskLabel, goalTime } from './results.js';
+import { approvalParts, deliveryLabel, engineSwitchLabel, presetLabel, taskLabel, goalTime } from './results.js';
 import { chatProgress, type OrgTreeNode, type TuiStreamStore, type TuiViewState } from './stream-store.js';
 import { displayWidth, truncateToDisplayWidth as fit, wrapRows } from './text-width.js';
 import { draftLine, useComposer, type Intent } from './composer.js';
@@ -300,6 +300,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     goal && goal.waveId===live.waveId && '已交付 '+goal.delivered+'/'+goal.total+'  执行中 '+goal.active+'  等待 '+goal.waiting,
   ].filter(Boolean).join(' · ');
   const presets = panel === 'profiles' ? Object.entries(state.profiles ?? {}) : [];
+  const pickPreset = ([id, preset]: typeof presets[number]) => setPicker({ id, profile: true, off: !preset,
+    current: preset || state.profiles?.gemini || { adapter: 'agy-acp' } });
   const pickMember = () => {
     if (member && member.engineKind !== 'scripted-mock') setPicker({ id: focus, profile: false,
       current: { adapter: member.engineKind, model: member.model, effort: member.effort as PickerTarget['current']['effort'] } });
@@ -335,6 +337,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       ...usageRows(task.progress)] : []),
     ...(task.requestedBy ? ['委派人  ' + task.requestedBy] : []),
     ...(deliveryLabel(task) ? ['交付  ' + deliveryLabel(task)] : []),
+    ...(task.engineSwitch ? ['换引擎  ' + engineSwitchLabel(task.engineSwitch)] : []),
     ...(task.lastCommand ? [['上次命令  '+task.lastCommand.label,task.lastCommand.reason,
       '退出码 '+task.lastCommand.exitCode, task.lastCommand.durationMs!=null && Math.floor(task.lastCommand.durationMs/1000)+' 秒',
       task.lastCommand.gitTransfer && '有 Git 对象传输'].filter(Boolean).join(' · ')] : []),
@@ -365,6 +368,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ...(!small ? ['引擎      ' + member.engineKind] : []),
     '请求      ' + (member.requestedModel ?? '沿用配置'),
     '绑定      ' + (member.model ?? '未载入'),
+    ...(member.standInFor ? ['暂代      ' + member.standInFor + ' · 目标结束后恢复'] : []),
     '引擎确认  ' + (member.confirmedModel ?? '暂无确认'),
     '推理      ' + (member.effort ?? '未载入') + (member.pending ? ' · 下轮生效' : ''),
     ...(state.usage ? ['', '工作区累计 · ' + state.usage.turns + ' 轮', ...usageRows(state.usage)] : []),
@@ -512,7 +516,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     // Every preset has its number: the engines, then the roles.
     if (panel === 'profiles' && /^[1-9]$/.test(input)) {
       const preset = presets[Number(input) - 1];
-      if (preset) setPicker({ id: preset[0], profile: true, current: preset[1] });
+      if (preset) pickPreset(preset);
       return;
     }
     if (panel === 'remote' && input === 'P' && key.eventType !== 'repeat') { pair(); return; }
@@ -575,8 +579,9 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     if (panel === 'members') return <Roster {...{ bind, state, width, height, select }} />;
     if (panel === 'profiles') {
       if (!presets.length) return <Text>请重启旧的后台服务以载入预设。</Text>;
-      return presets.slice(offset, offset + height).map(([key, m], i) => item(key, () => setPicker({ id: key, profile: true, current: m }),
-        <Text wrap="truncate-end"><Text bold color="cyan">{String(offset + i + 1)}</Text>{fit(' ' + key + ' · ' + m.model + ' · ' + m.effort, width - 2)}</Text>));
+      return presets.slice(offset, offset + height).map((preset, i) => item(preset[0], () => pickPreset(preset),
+        <Text wrap="truncate-end"><Text bold color="cyan">{String(offset + i + 1)}</Text>
+          {fit(' ' + presetLabel(preset[0]) + ' · ' + (preset[1] ? preset[1].model + ' · ' + preset[1].effort : '已关闭'), width - 2)}</Text>));
     }
     if (panel === 'help') {
       return help.slice(offset, offset + height).map((row, i) => row.title

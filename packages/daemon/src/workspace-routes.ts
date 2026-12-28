@@ -154,7 +154,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         ws.models.refresh();
         return ws.models.profiles();
       } else {
-        const choice = ModelChoiceSchema.parse(p);
+        const choice = p.off === true ? false : ModelChoiceSchema.parse(p);
         return ws.models.refresh({ scope: p.scope, choice });
       }
     }

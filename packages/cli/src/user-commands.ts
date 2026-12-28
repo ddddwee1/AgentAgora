@@ -38,6 +38,8 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   model list | model set <agent> <adapter> <model> [--effort <level>]
   model default [codex|gemini|claude <model> --effort <level>]
   model default <chief|pm|worker> <adapter> [model] [--effort <level>]
+  model default cyberPolicy <adapter> [model] [--effort <level>] | model default cyberPolicy off
+                                Engine that takes over work Codex refuses with cyber_policy
   model inherit <agent> | model backup <agent> <number>
   reorg preview '<JSON>' | status [id] | commit|cancel <id>
   project add <project> <path> | project pause|resume|archive <project>
@@ -171,7 +173,10 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
         const engine = id in engines;
         const adapter = engine ? engines[id] : value;
         if (!value) throw new Error('model default <scope> <adapter or model> [model] [--effort <level>]');
-        return output('model.default', { scope: id, adapter, model: engine ? value : args[4], effort: flags.effort });
+        // The configuration spells it like its other keys, the error message like the engine does.
+        const scope = /^cyber[-_]?policy$/i.test(id) ? 'cyberPolicy' : id;
+        if (scope === 'cyberPolicy' && value === 'off') return output('model.default', { scope, off: true });
+        return output('model.default', { scope, adapter, model: engine ? value : args[4], effort: flags.effort });
       }
       if (action === 'inherit' && id && !value) return output('model.set', { agentId: id, inherit: true });
       if (!id || !value) throw new Error('model set <agent> <adapter> <model> or model backup <agent> <number>');

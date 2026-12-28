@@ -2660,8 +2660,58 @@ it('resumes an interrupted owner with one operator command, keeps identity and d
   expect(caller).toBe(3);
 });
 
+it('goes on with another engine after a refusal, and tells the user which one', async () => {
+  const a=await setup(true);
+  const engine=(id:string)=>a.org.models.list().find(m=>m.agentId===id)!;
+  const ran:string[]=[];
+  a.turns.mockImplementation(async c=>{
+    const id=c.hostSessionId.split(':')[1]!;
+    if(id==='chief'){
+      if(!a.org.store.listTasks().some(t=>t.assignee==='main/reader'))
+        a.collaborate(id,{action:'review',agent:'reader',required:true,text:'review the kernel'});
+      c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:150,finalText:'both opinions are in'});
+      return;
+    }
+    ran.push(engine(id).engineKind);
+    if(engine(id).engineKind==='codex-app-server')
+      c.emit({type:'turn.failed',code:'CODEX_CYBER_POLICY',message:'private text',hostSessionId:c.hostSessionId,turnId:c.turnId,retriable:false,timestamp:100});
+    else c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:150,
+      finalText:'no defect found\n'+/\[\[agora:done:task-[\w-]+/.exec(c.prompt)![0]+'|passed]]'});
+  });
+  const run=await a.cli('auto','ship the kernel','--chief');
+  expect(run.data.status).toBe('succeeded');
+  expect(ran).toEqual(['codex-app-server','agy-acp']);
+  const review=run.data.deliveries.find((d:{assignee:string})=>d.assignee==='main/reader');
+  expect(review.engineSwitch).toEqual({from:'codex-app-server/gpt-6.2-sol',to:'agy-acp/gemini-4-neon-xhigh'});
+  const {parentTaskId:_,...alone}=review;
+  expect(commandReceipt(['auto'],JSON.stringify({...run.data,deliveries:[alone]})))
+    .toContain('换引擎  codex-app-server/gpt-6.2-sol → agy-acp/gemini-4-neon-xhigh · 原引擎因 cyber_policy 中止');
+  // Both changes are on record, and a chat with nobody to go on in it still says what to do.
+  expect(a.org.store.listEventsAfter(0).filter(e=>e.eventType==='model.changed').map(e=>e.payload.to)).toEqual(['agy-acp/gemini-4-neon-xhigh','codex-app-server/gpt-6.2-sol']);
+  a.turns.mockImplementation(async c=>c.emit({type:'turn.failed',code:'CODEX_CYBER_POLICY',message:'private text',
+    hostSessionId:c.hostSessionId,turnId:c.turnId,retriable:false,timestamp:200}));
+  expect((await a.cli('auto','hello')).data.turnError).toBe('Codex 因内容安全策略中止本轮（cyber_policy）。可为该成员换引擎后重试。');
+});
+
+it('shows and changes the engine after a refusal from the command line', async () => {
+  const a=await setup(true);
+  const preset=async(...args:string[])=>commandReceipt(['model','default'],(await a.cli('model','default',...args)).out);
+  expect(await preset()).toContain('cyber_policy 备用 · gemini-4-neon-xhigh · xhigh');
+  expect(await preset('cyberPolicy','claude-code','claude-opus-5-6','--effort','max')).toContain('cyber_policy 备用 · claude-opus-5-6 · max');
+  expect(readFileSync(a.configFile,'utf8')).toContain('cyberPolicy');
+  expect(await preset('cyber_policy','off')).toContain('cyber_policy 备用 · 已关闭');
+  expect(await preset()).toContain('cyber_policy 备用 · 已关闭');
+  expect(await preset('cyber-policy','agy-acp')).toContain('cyber_policy 备用 · gemini-4-neon-xhigh · xhigh');
+  expect((await a.cli('model','default','cyberPolicy','gemini')).code).not.toBe(0);
+});
+
+// These three keep the engine after a refusal. refusal-takeover.test.ts covers the default, where another engine goes on.
+const keepEngine=async(a:Awaited<ReturnType<typeof setup>>)=>
+  expect((await a.cli('model','default','cyber_policy','off')).data).toMatchObject({cyberPolicy:false});
+
 it.each(['separate','batch','follow-up','repeated'] as const)('notifies only the owner of an explicit refusal without replaying work (%s)', async mode=>{
   const a=await setup(true);
+  await keepEngine(a);
   const grouped=mode==='batch', follow=mode==='follow-up'||mode==='repeated';
   const prompts:string[]=[];
   let first='',calls=0,peers=0;
@@ -2714,6 +2764,7 @@ it.each(['separate','batch','follow-up','repeated'] as const)('notifies only the
 
 it.each(['followUp','chief','operator'] as const)('settles interruptions from the final adopted evidence via %s without replay',async mode=>{
   const a=await setup(true,false);
+  await keepEngine(a);
   let stopped='',first='',passed='',review=0,calls=0;
   const errors:unknown[]=[];
   a.turns.mockImplementation(async c=>{
@@ -2802,6 +2853,7 @@ it.each(['followUp','chief','operator'] as const)('settles interruptions from th
 
 it('reports an optional refusal without turning it into required work or repeating it',async()=>{
   const a=await setup(true);
+  await keepEngine(a);
   const prompts:string[]=[];
   a.turns.mockImplementation(async c=>{
     const id=c.hostSessionId.split(':')[1]!;

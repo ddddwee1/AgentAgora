@@ -1,6 +1,7 @@
 import type { Assessment, ToolActivity } from '@agora/protocol';
 import { parseReport, ReportDeltas } from '../report-protocol.js';
-import { modelFailure } from '../org/models.js';
+import { modelFailure, type Refusal } from '../org/models.js';
+import { engineLabel } from '../org/runtime.js';
 import { recordProgress, operation, toolLabel, failureCategory, gitStage } from './progress.js';
 import type {
   AgentPrincipal, AgoraEvent, PersistentWorkspaceEvent, TransientStreamDelta, UserInputRecord,
@@ -59,7 +60,7 @@ export function turnFailure(event: AgoraEvent) {
   if (event.code==='AGY_STEER_STALLED') return 'AGY 插话后长时间没有进展，结果未知。请在执行面板核对旧执行和插话送达情况。';
   if (event.code==='AGY_OUTPUT_CLOSED' || event.code==='AGY_PROCESS_EXITED') return 'AGY 连接已断开，未收到终态。请在执行面板核对。';
   if (event.executionOutcomeUnknown) return;
-  if (event.code === 'CODEX_CYBER_POLICY') return 'Codex 因内容安全策略中止本轮（cyber_policy）。未自动重试或切换模型。';
+  if (event.code === 'CODEX_CYBER_POLICY') return 'Codex 因内容安全策略中止本轮（cyber_policy）。可为该成员换引擎后重试。';
   if (event.code === 'CODEX_CONTEXT_FULL') return 'Codex 的会话内容超出模型上限，本轮未完成。请缩小任务范围，或拆成几个任务后重新提交。';
   if (event.code === 'CODEX_BUSY') return 'Codex 服务繁忙，本轮未完成。请稍后继续。';
   if (event.code === 'CODEX_LOGIN') return 'Codex 登录已失效，本轮未完成。请在本机运行 codex login 后继续。';
@@ -252,14 +253,14 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       assessment=[...new Set<Assessment>(['failed',...(assessment??[])])];
     if (assessment?.some(v=>v!=='passed')) assessment=assessment.filter(v=>v!=='passed');
   }
-  function persist() {
+  function persist(refusal?: Refusal) {
     if (task) {
       store.activity.delete(task.taskId);
       if (lastCommand) store.setSetting('lastCommand:'+task.taskId,lastCommand);
     }
     if (outcomeUnknown) store.markInboxLeasesUnknown(turnId,'Turn finished with executionOutcomeUnknown');
     else if (finalEv.type==='turn.completed') store.confirmInboxLeases(turnId);
-    else if (issue) store.releaseInboxLeasesForTurn(turnId);
+    else if (issue || refusal?.switched) store.releaseInboxLeasesForTurn(turnId);
     else store.markInboxLeasesUnknown(turnId,'Turn terminated without confirmed completion ('+finalEv.type+')');
 
     recordProgress(store, task?.taskId, bound.binding.engineKind, clock.now() - startedAt,
@@ -268,7 +269,10 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       : finalEv.type === 'turn.cancelled' ? 'cancelled' : 'failed';
     store.upsertTurnRecord({ ...record, terminalStatus, endedAt: clock.now(),
       ...('usage' in finalEv && finalEv.usage ? { usage: finalEv.usage } : {}) });
-    const turnError = turnFailure(finalEv);
+    // The owner of the task and the user learn from this alone that a different engine was at work.
+    const failure = refusal?.message ?? turnFailure(finalEv);
+    const turnError = task && bound.binding.standIn && finalEv.type === 'turn.failed' && !outcomeUnknown
+      ? 'Codex 因 cyber_policy 中止后，由 ' + engineLabel(bound.binding) + ' 接手，本轮仍未完成。' + (failure ?? '') : failure;
     if (finalEv.type === 'turn.failed' && finalEv.code === 'AGY_INVALID_ARGUMENT' && !outcomeUnknown) {
       // Never resume a rejected provider context, even after a daemon restart.
       store.clearSessionCheckpoint(hostSessionId, record.nativeSessionId);

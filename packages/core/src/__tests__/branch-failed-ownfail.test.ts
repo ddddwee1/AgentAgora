@@ -29,7 +29,7 @@ describe('an owner that failed on its own', () => {
           return done(turn, 'delegated');
         }
         if (ownerTurns === 2) return turn.emit({ type: 'turn.failed', hostSessionId: turn.hostSessionId, turnId: turn.turnId,
-          code: 'CODEX_CYBER_POLICY', message: 'refused by policy', retriable: false, timestamp: Date.now() });
+          code: 'CODEX_TURN_FAILED', message: 'failed on its own', retriable: false, timestamp: Date.now() });
         return done(turn, 'FINAL', 'owner');
       }
       if (who === 'core/b') {

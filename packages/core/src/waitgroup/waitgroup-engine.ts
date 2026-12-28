@@ -1,6 +1,6 @@
 import { command } from '../store/command.js';
 import { required, invalid, deny, conflict, fields } from '../support.js';
-import type { ActorKey, ResumeIntent, TaskStatus, WaitGroup } from '@agora/protocol';
+import type { ActorKey, ResumeIntent, Task, TaskStatus, WaitGroup } from '@agora/protocol';
 import { type Clock } from '../clock.js';
 import { reviewMaterial } from '../runtime/review-material.js';
 import { clippedReply, type StoredDependency, type StoredTask, type WorkspaceStateStore } from '../store/state-store.js';
@@ -56,8 +56,9 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
     const art = store.listArtifacts(taskId).at(-1);
     if (!art || findTargetTaskInvalidation(store, taskId)) continue;
     const material = reviewMaterial(store,child,art.attemptId);
+    const engineSwitch = store.getSetting<Task['engineSwitch']>('engineSwitch:'+taskId);
     const entry = {taskId,versionRef:art.versionRef,author:child.assignee,evidenceRef:art.artifactId,
-      assessment:store.getSetting('assessment:'+art.attemptId),...(material && {material}),
+      assessment:store.getSetting('assessment:'+art.attemptId),...(material && {material}),...(engineSwitch && {engineSwitch}),
       ...(store.getSetting<boolean>('localPass:'+art.attemptId) && {localPassed:true})};
     const size = art.evidence?.length ?? 0;
     if ((!current && size > 384) || size > 1024 ||
@@ -133,7 +134,7 @@ export function assertResumeTargetsValid(store: WorkspaceStateStore, params: Tar
 
 // Only a confirmed, stopped leaf can be returned to its original owner.
 // Notify the owner even if a linked follow-up stops. Never enqueue the child.
-export function returnStoppedHelper(store: WorkspaceStateStore, child: StoredTask, reason?: 'missing_report'|'report_failed') {
+export function returnStoppedHelper(store: WorkspaceStateStore, child: StoredTask, reason?: 'missing_report'|'report_failed'|'refused') {
   const helper=child.helper;
   if (!helper || !child.required || helper.replacement || store.getSetting('autoTree:'+child.taskId) ||
       (!reason && store.getSetting('consult:'+child.taskId)) || store.getWave(child.waveId)?.cancelledByUser) return;
@@ -144,7 +145,8 @@ export function returnStoppedHelper(store: WorkspaceStateStore, child: StoredTas
       store.listTasks({waveId:child.waveId}).some(t=>t.helper?.parent===child.taskId) ||
       store.listUserInputs({taskId:child.taskId,status:'pending'}).length ||
       findUnsettledWorktreeOperationForTask(store,child)) return;
-  store.updateTask(child.taskId,{helper:{...helper,replacement:'pending',...(reason==='missing_report' && {missingReport:true})}});
+  store.updateTask(child.taskId,{helper:{...helper,replacement:'pending',...(reason==='missing_report' && {missingReport:true}),
+    ...(reason==='refused' && {refused:true})}});
   store.appendEvent('task.helper_interrupted',{waveId:child.waveId,taskId:child.taskId,ownerTaskId:owner.taskId,
     agentId:child.assignee,owner:owner.assignee,reason});
 }
@@ -158,6 +160,7 @@ export function interruptedAssignments(store:WorkspaceStateStore,owner:StoredTas
   return pending.filter(t=>!facts.get(t.taskId)?.replacedBy).map(t=>({
     taskId:t.taskId,agent:t.assignee,action:t.helper!.action,
     ...(t.helper!.missingReport && {missingReport:true}),
+    ...(t.helper!.refused && {refused:true}),
     ...(failures.some(p=>p.helper?.replacement===t.taskId) && {closed:true}),
     reason:store.getSetting<string>('turnError:'+t.taskId) ?? '成员中断，未交付，按受限处理',
   }));

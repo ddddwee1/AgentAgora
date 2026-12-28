@@ -14,6 +14,8 @@ export interface StoredTask extends Task {
     // original attempt stays failed, even after a new assignment delivers.
     replacement?: string;
     missingReport?: boolean;
+    // Codex refused the work and no other engine finished it. A member on another engine may take it over once.
+    refused?: boolean;
     coverage?: {taskId:string; artifactId:string; reason:string; sourceArtifactId?:string; sourceRevision?:number; localOnly?:boolean};
     question?: string; consulting?:string; pausedBy?: string; itemId?: string; itemRevision?: number; read?: { attemptId:string; revision:number };
   };

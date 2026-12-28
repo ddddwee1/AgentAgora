@@ -342,6 +342,7 @@ export class UserWorkspace {
         version: a?.versionRef, evidence: a?.evidence, verdict, ...delivery, review: a?.verdictNote,
         turnError: t.status === 'failed' ? store.getSetting<string>('turnError:' + t.taskId) : undefined,
         startupError: t.status === 'failed' ? store.getSetting<string>('startupError:' + t.taskId) : undefined,
+        engineSwitch: store.getSetting('engineSwitch:' + t.taskId),
         worktreeIssue: org.parallel.state(t.taskId)?.issue,
         worktrees: store.listWorktreeRecords({ taskId: t.taskId }).map(w => ({ id: w.worktreeId, status: w.status })) };
     });

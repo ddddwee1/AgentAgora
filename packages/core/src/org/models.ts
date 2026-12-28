@@ -14,11 +14,11 @@ import {
   yamlText,
 } from './yaml-config.js';
 import {
-  AgentTemplateConfigSchema, EngineKindSchema, EnginesSchema, ModelScopeSchema, ProductionEngineKindSchema, parseAgoraConfig,
-  type AgoraConfigInput, type ModelScope, type AgentPrincipal, type AgentTemplateConfig, type EngineKind, type ProductionEngineKind,
-  type ModelCatalog, type MemberModel, type ModelChoice, type ModelHold, type ResolvedAgoraConfig,
+  AgentTemplateConfigSchema, CyberPolicySchema, EngineKindSchema, EnginesSchema, ModelScopeSchema, ProductionEngineKindSchema, parseAgoraConfig,
+  type AgoraConfigInput, type Profiles, type AgentPrincipal, type AgentTemplateConfig, type EngineKind, type ProductionEngineKind,
+  type ModelCatalog, type MemberModel, type ModelChoice, type ModelHold, type ResolvedAgoraConfig, type Task,
 } from '@agora/protocol';
-import type { AgentRuntimeBinding, MemberRuntime, ModelInput } from './runtime.js';
+import { engineLabel, type AgentRuntimeBinding, type MemberRuntime, type ModelInput } from './runtime.js';
 import type { TurnScheduler } from '../scheduler/turn-scheduler.js';
 export type { ModelInput } from './runtime.js';
 import { EntityNotFoundError, PolicyForbiddenError } from '../errors.js';
@@ -75,6 +75,12 @@ function concrete(config: ResolvedAgoraConfig, choice: ModelChoice) {
   return { adapter: choice.adapter, model, effort };
 }
 
+/** The engine that takes over from Codex after a `cyber_policy` refusal, if one shall. A configuration saved by an earlier release lacks the setting. */
+function refusalChoice(config: ResolvedAgoraConfig) {
+  const choice = config.defaults.cyberPolicy ?? CyberPolicySchema.parse(undefined);
+  return choice && concrete(config, choice);
+}
+
 export function resolveModel(config: ResolvedAgoraConfig, available: readonly EngineKind[],
   member: AgentPrincipal, input: ModelInput = {}): AgentRuntimeBinding {
   const project = member.projectId ? config.projects[member.projectId] : undefined;
@@ -127,6 +133,17 @@ export function modelFailure(error: unknown): ModelHold['reason'] | undefined {
   if (/model.{0,90}(unavailable|not.?found|not.?supported|does not|invalid|unknown|not available|不可用)|(?:unknown|unsupported|invalid|no such) model|does not offer/i.test(text)) return 'unavailable';
 }
 
+const ended = new Set(['succeeded', 'partial_success', 'failed', 'cancelled']);
+
+/** What becomes of a task that Codex refused. */
+export interface Refusal {
+  /** The task runs again, on the engine that the member has now. */
+  readonly switched: boolean;
+  /** The owner of the task may give it to a member on another engine. */
+  readonly reassign: boolean;
+  readonly message: string;
+}
+
 export class MemberModels {
   constructor(private readonly org: ModelRuntime, private readonly bindings: Map<string, AgentRuntimeBinding>) {}
 
@@ -141,7 +158,7 @@ export class MemberModels {
     return catalog;
   }
 
-  profiles(): Record<ModelScope, ModelChoice> {
+  profiles(): Profiles {
     const c = this.org.config;
     const workers = Object.values(c.defaults.worker);
     return {
@@ -152,6 +169,7 @@ export class MemberModels {
       pm: concrete(c, c.defaults.pm),
       worker: concrete(c, c.defaults.worker.default ?? workers.find(t => this.org.hasProvider(t.adapter)) ??
         workers[0] ?? { adapter: 'codex-app-server' }),
+      cyberPolicy: refusalChoice(c),
     };
   }
 
@@ -159,6 +177,8 @@ export class MemberModels {
   refresh(update?: { scope: unknown; choice: unknown }) {
     const { org } = this;
     const { store, config } = org;
+    // A member that was paused when its goal ended still has the engine that stood in.
+    this.restore();
     const file = store.getSetting<string>('configFile');
     if (!file) {
       if (update) throw new Error('No workspace configuration');
@@ -189,17 +209,20 @@ export class MemberModels {
     let effectiveRaw: unknown = beforeRaw;
     if (update) {
       const scope = ModelScopeSchema.parse(update.scope);
-      const choice = AgentTemplateConfigSchema.parse(update.choice);
       const engine = scope === 'gemini' || scope === 'codex' || scope === 'claude';
-      if (engine && profileOf(choice.adapter) !== scope) {
-        throw new Error('引擎和预设不匹配');
-      }
-      if (engine && !choice.model) throw new Error('请指定引擎的默认型号');
       const path = engine ? ['engines', scope] : scope === 'chief' ? ['chief'] :
-        scope === 'pm' ? ['defaults', 'pm'] : ['defaults', 'worker', 'default'];
-      const { model, effort } = concrete(config, choice);
-      const fallbacks = getResolvedPath(beforeRaw, [...path, 'fallbacks']);
-      setYamlPathIsolated(doc, path, engine ? { model, effort } : { ...choice, ...(fallbacks !== undefined ? { fallbacks } : {}) });
+        scope === 'worker' ? ['defaults', 'worker', 'default'] : ['defaults', scope];
+      if (scope === 'cyberPolicy') setYamlPathIsolated(doc, path, CyberPolicySchema.parse(update.choice));
+      else {
+        const choice = AgentTemplateConfigSchema.parse(update.choice);
+        if (engine && profileOf(choice.adapter) !== scope) {
+          throw new Error('引擎和预设不匹配');
+        }
+        if (engine && !choice.model) throw new Error('请指定引擎的默认型号');
+        const { model, effort } = concrete(config, choice);
+        const fallbacks = getResolvedPath(beforeRaw, [...path, 'fallbacks']);
+        setYamlPathIsolated(doc, path, engine ? { model, effort } : { ...choice, ...(fallbacks !== undefined ? { fallbacks } : {}) });
+      }
       updatedContent = yamlText(doc, original);
       effectiveRaw = YAML.parse(updatedContent, { maxAliasCount: MAX_YAML_ALIAS_COUNT });
       assertNonTargetFieldsUnchanged(beforeRaw, effectiveRaw, [path]);
@@ -229,7 +252,7 @@ export class MemberModels {
       org.installTeam(next, false);
       for (const [id, old] of this.bindings) {
         const principal = store.getPrincipal(id);
-        if (!principal?.active || old.engineKind === 'scripted-mock' || this.holds.some(h => h.agentId === id)) continue;
+        if (!principal?.active || old.engineKind === 'scripted-mock' || old.standIn || this.holds.some(h => h.agentId === id)) continue;
         const isRuntimeOverride = Boolean(old.userSelected || old.runtimeOverride);
         const proposed = isRuntimeOverride
           ? org.resolveMemberModel(principal, { engineKind: old.engineKind, model: old.model, effort: old.effort, fallbacks: old.fallbacks })
@@ -258,9 +281,10 @@ export class MemberModels {
     const holds = this.holds;
     return Array.from(this.bindings, ([agentId, b]) => ({
       agentId, ...fields(b, 'engineKind', 'model', 'effort'), fallbacks: b.fallbacks ?? [],
-      requestedModel: b.runtimeOverride ? b.model : b.modelInput?.model,
+      requestedModel: b.runtimeOverride ? (b.standIn?.own ?? b).model : b.modelInput?.model,
       confirmedModel: this.org.confirmedModel?.(agentId),
       pending: this.org.isModelPending(agentId),
+      standInFor: b.standIn && engineLabel(b.standIn.own),
       hold: holds.find(h => h.agentId === agentId),
     })).sort((a, b) => a.agentId.localeCompare(b.agentId));
   }
@@ -268,7 +292,7 @@ export class MemberModels {
   block(agentId: string, waveId: string | undefined, reason: ModelHold['reason'], failed?: AgentRuntimeBinding): void {
     const binding = this.bindings.get(agentId);
     if (!binding || (failed && binding !== failed)) return;
-    const current = binding.engineKind + '/' + (binding.model ?? 'default');
+    const current = engineLabel(binding);
     const fallbacks = binding.fallbacks ?? [];
     const why = reason === 'quota' ? '配额耗尽' : '模型不可用';
     const message = agentId + ' · ' + current + ' ' + why + '，请重新选择模型。' +
@@ -290,6 +314,63 @@ export class MemberModels {
     });
   }
 
+  /**
+   * Codex refused this member's work (`cyber_policy`). The member goes on with the goal on the configured engine, in a
+   * new session, and the task runs again instead of failing. One change per goal: what the other engine cannot finish
+   * either goes back to the owner of the task.
+   */
+  replaceRefused(agentId: string, { waveId, taskId }: Pick<Task, 'waveId' | 'taskId'>, refused: AgentRuntimeBinding): Refusal {
+    const { store } = this.org;
+    const result = (text: string, switched = false, reassign = !switched) =>
+      ({ switched, reassign, message: 'Codex 因内容安全策略中止本轮（cyber_policy）。' + text });
+    const next = refusalChoice(this.org.config);
+    if (!next) return result('已关闭自动换引擎，任务未完成。', false, false);
+    const binding = this.bindings.get(agentId);
+    const member = store.getPrincipal(agentId);
+    if (!binding || !member?.active) return result('成员已停用，任务未完成。');
+    // Another model was chosen for the member while this turn ran. The next turn uses that one.
+    if (engineLabel(binding) !== engineLabel(refused)) return result('改用已选定的 ' + engineLabel(binding) + ' 继续。', true);
+    if (binding.standIn) return result('备用引擎同样被拒，任务未完成。', false, false);
+    // The verdict counts only from the engine that was asked for it.
+    if (store.getSetting('kb.wave:' + waveId)) return result('技术评审须由指定引擎完成，未换引擎。', false, false);
+    const to = { engineKind: next.adapter, model: next.model, effort: next.effort };
+    if (!this.org.hasProvider(to.engineKind)) return result('本机没有备用引擎 ' + to.engineKind + '，任务未完成。');
+    if (engineLabel(to) === engineLabel(binding)) return result('备用引擎与当前相同，未切换，任务未完成。');
+    this.rebind(member, { ...binding, ...to, standIn: { waveId, own: fields(binding, 'engineKind', 'model', 'effort') } },
+      'Codex 因 cyber_policy 中止，本目标内由备用引擎接手', taskId);
+    return result('改用 ' + engineLabel(to) + ' 继续。', true);
+  }
+
+  /** A member returns to its own engine once the goal in which Codex refused its work has ended. */
+  restore(): void {
+    const { store, scheduler } = this.org;
+    for (const [agentId, binding] of [...this.bindings]) {
+      if (!binding.standIn) continue;
+      const { standIn, ...rest } = binding;
+      const goal = store.getWave(standIn.waveId);
+      const member = store.getPrincipal(agentId);
+      if (!member?.active || (goal && !ended.has(goal.status))) continue;
+      store.transaction(() => {
+        // What held it concerned the other engine.
+        if (this.holds.some(h => h.agentId === agentId)) {
+          store.setSetting('model.holds', this.holds.filter(h => h.agentId !== agentId));
+          store.onAfterCommit(() => scheduler.setQuotaWaiting(agentId, false));
+        }
+        this.rebind(member, { ...rest, ...standIn.own }, '目标已结束，恢复成员原来的引擎');
+      });
+    }
+  }
+
+  private rebind(member: AgentPrincipal, binding: AgentRuntimeBinding, reason: string, taskId?: string) {
+    const { store, workspaceId } = this.org;
+    const { agentId } = member;
+    const from = engineLabel(this.bindings.get(agentId)!);
+    store.clearSessionCheckpoint(workspaceId + ':' + agentId);
+    this.org.registerAgent(member, binding);
+    store.appendEvent('model.changed', { agentId, taskId, from, to: engineLabel(binding), effort: binding.effort, reason });
+    store.onAfterCommit(() => this.org.closeStaleModelSession(agentId));
+  }
+
   requireReady(agentId: string, waveId?: string): void {
     const binding = this.bindings.get(agentId);
     if (binding && this.org.store.getSetting('root') && !this.org.hasProvider(binding.engineKind)) {
@@ -302,7 +383,8 @@ export class MemberModels {
   }
 
   assertConfigurable(agentId: string, template: AgentTemplateConfig) {
-    const old = this.bindings.get(agentId);
+    const binding = this.bindings.get(agentId);
+    const old = binding && { ...binding, ...binding.standIn?.own };
     if (!old) return;
     if (this.holds.some(h => h.agentId === agentId) || (old.userSelected &&
         (old.engineKind !== template.adapter || (template.model && old.model !== template.model) ||
@@ -321,9 +403,10 @@ export class MemberModels {
       modelInput: undefined,
       runtimeOverride: false,
       userSelected: false,
+      standIn: undefined,
     };
     if (binding.engineKind === old.engineKind && binding.model === old.model && binding.effort === old.effort &&
-        JSON.stringify(old.fallbacks) === JSON.stringify(binding.fallbacks) && !old.runtimeOverride && !old.modelInput) return;
+        JSON.stringify(old.fallbacks) === JSON.stringify(binding.fallbacks) && !old.runtimeOverride && !old.modelInput && !old.standIn) return;
     this.org.store.clearSessionCheckpoint(this.org.workspaceId + ':' + agentId);
     this.org.registerAgent(target, binding);
     this.org.store.appendEvent('model.changed', { agentId, reason: 'setup', from: old.model ?? old.engineKind, to: binding.model ?? binding.engineKind });
@@ -362,10 +445,11 @@ export class MemberModels {
       modelInput: inherited ? undefined : old.modelInput,
       userSelected: !actor && !inherited,
       runtimeOverride: !inherited,
+      standIn: undefined,
       fallbacks: inherited ? inherited.fallbacks : old.fallbacks,
     };
     const result = {
-      agentId, from: old.engineKind + '/' + (old.model ?? 'default'), to: choice.adapter + '/' + resolved.model, effort: resolved.effort,
+      agentId, from: engineLabel(old), to: engineLabel(binding), effort: resolved.effort,
       reason: hold?.reason ?? (inherited ? 'inherit' : 'selection'), fallback, pending: this.org.isAgentBusy(agentId),
       resumeWaves: holds.filter(h => h.agentId === agentId && h.waveId).map(h => h.waveId!),
     };

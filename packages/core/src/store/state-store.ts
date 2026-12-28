@@ -193,7 +193,7 @@ export class WorkspaceStateStore extends SqlStore {
       FROM events WHERE workspace_id=? AND json_extract(payload_json,'$.taskId')=? AND workspace_seq<?
       AND event_type IN ('turn.tool_completed','task.checked','reconciliation.required','reconciliation.evidence_updated',
         'reconciliation.completed','reconciliation.conflict','worktree.merged','worktree.operation_unknown','worktree.operation_reconciled',
-        'task.constraints_reviewed','task.evidence_linked','task.updated','task.source_read')
+        'task.constraints_reviewed','task.evidence_linked','task.updated','task.source_read','model.changed')
       ORDER BY workspace_seq DESC LIMIT 101`).all(this.workspaceId,taskId,before)
       .map(row=>({seq:Number(row.seq),at:Number(row.at),type:String(row.type),data:JSON.parse(String(row.data)) as Record<string,unknown>}));
   }
@@ -243,7 +243,7 @@ export class WorkspaceStateStore extends SqlStore {
         .all(this.workspaceId).map(r=>[String(r.wave_id), {title:String(r.title),cancelled:!!r.cancelled_by_user}]));
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
         WHERE workspace_id = ? AND (key GLOB 'autoTree:*' OR key GLOB 'usage:*' OR key GLOB 'resource:*'
-          OR key GLOB 'goalControl:*' OR key GLOB 'planningCut:*' OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*' OR key GLOB 'checkResult:*')`).all(this.workspaceId)
+          OR key GLOB 'goalControl:*' OR key GLOB 'planningCut:*' OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'engineSwitch:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*' OR key GLOB 'checkResult:*')`).all(this.workspaceId)
         .map(row => [String(row.key), JSON.parse(String(row.value)) as unknown]));
       return {
         workspaceId: this.workspaceId,
@@ -304,6 +304,7 @@ export class WorkspaceStateStore extends SqlStore {
             task.startupError = meta.get('startupError:' + task.taskId) as Task['startupError'];
             task.turnError = meta.get('turnError:' + task.taskId) as Task['turnError'];
           }
+          task.engineSwitch = meta.get('engineSwitch:' + task.taskId) as Task['engineSwitch'];
           task.fileCount = meta.get('files:' + task.taskId) as Task['fileCount'];
           task.lastCommand=meta.get('lastCommand:'+task.taskId) as Task['lastCommand'];
           task.lastCheck = meta.get('checkResult:' + task.taskId) as Task['lastCheck'];

@@ -3,9 +3,10 @@ import { Box, Text, useInput, usePaste } from 'ink';
 import type { ModelCatalog, ModelChoice, ProductionEngineKind, WorkspaceSnapshot } from '@agora/protocol';
 import type { BindMouse } from './mouse.js';
 import { truncateToDisplayWidth as fit } from './text-width.js';
+import { presetLabel } from './results.js';
 import { Brand, Button, Hints, Segment } from './widgets.js';
 
-export type PickerTarget = { id: string; profile: boolean; consult?: boolean; current: ModelChoice };
+export type PickerTarget = { id: string; profile: boolean; consult?: boolean; off?: boolean; current: ModelChoice };
 export type CatalogReader = (adapter: ProductionEngineKind, refresh?: boolean) => Promise<ModelCatalog>;
 
 interface Props {
@@ -27,7 +28,7 @@ const short = (adapter: ProductionEngineKind) => adapter === codex ? 'Codex' : a
 const scope = (adapter: ProductionEngineKind) => adapter === codex ? 'codex' : adapter === claude ? 'claude' : 'gemini';
 
 export function ModelPicker({ target, profiles, cols, rows, bind, read, close, apply }: Props) {
-  const { id, current, profile, consult } = target;
+  const { id, current, profile, consult, off } = target;
   const fixed = profile && (id === 'codex' || id === 'gemini' || id === 'claude');
   const [adapter, setAdapter] = useState(current.adapter);
   const [query, setQuery] = useState('');
@@ -114,7 +115,7 @@ export function ModelPicker({ target, profiles, cols, rows, bind, read, close, a
     !row ? '当前型号未列出，请选择或保留原配置' : needsLevel ? '该型号不支持 ' + preferred + '，请选择强度' : (index + 1) + ' / ' + options.length + ' · ' + row.label;
   return <Box flexDirection="column" width={cols} height={rows} paddingX={1}>
     <Box height={1} columnGap={2}><Brand />
-      <Text bold wrap="truncate-end">{fit((consult ? '邀请审阅者' : profile ? '编辑预设' : '更换型号') + ' · ' + id, cols - 12)}</Text>
+      <Text bold wrap="truncate-end">{fit((consult ? '邀请审阅者' : profile ? '编辑预设' : '更换型号') + ' · ' + (profile ? presetLabel(id) : id), cols - 12)}</Text>
     </Box>
     <Box height={1} columnGap={1} overflow="hidden">
       {fixed ? <Text bold color="cyan">{title(adapter)}</Text> :
@@ -123,7 +124,7 @@ export function ModelPicker({ target, profiles, cols, rows, bind, read, close, a
       {/* Narrow, Ctrl+R and Ctrl+E stand in for the first two. */}
       <Box height={1} columnGap={2}>{cols >= 56 && button('刷新', reload)}{cols >= 56 && button('手动', manual)}{button('返回', close)}</Box>
     </Box>
-    <Text wrap="truncate-end" dimColor>{fit('当前 · ' + [current.model, current.effort].filter(Boolean).join(' · '), width)}</Text>
+    <Text wrap="truncate-end" dimColor>{fit('当前 · ' + (off ? '已关闭' : [current.model, current.effort].filter(Boolean).join(' · ')), width)}</Text>
     <Text wrap="truncate-end"><Text color="cyan">{'搜索 › '}</Text>
       {query ? fit(query, width - 7) : <Text dimColor>{fit('直接输入名称或型号', width - 7)}</Text>}</Text>
     <Box height={capacity + 2} flexDirection="column" borderStyle="round" borderColor="gray"
@@ -147,6 +148,7 @@ export function ModelPicker({ target, profiles, cols, rows, bind, read, close, a
     <Box height={1} columnGap={2}>
       {exact && !needsLevel && button(consult ? 'Enter 写审阅要求' : 'Enter 保存设置', save, prefix + ':' + exact + ':' + level, 'green')}
       {!fixed && button(consult ? '项目预设' : profile ? '跟随引擎' : '跟随预设', inherit, 'inherit:' + prefix)}
+      {profile && id === 'cyberPolicy' && !off && button('不换引擎', () => apply('/model default ' + id + ' off', false), 'off:' + id)}
       {button('Esc 取消', close, undefined, 'gray')}
     </Box>
     <Hints width={width} items={[['↑↓', '型号'], ['←→', '强度'], ['Tab', '引擎'], ['Ctrl+E', '手动输入'], ['Ctrl+R', '刷新']]} />

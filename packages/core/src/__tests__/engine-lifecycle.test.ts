@@ -279,6 +279,31 @@ it('keeps what AGY had written when its quota ends in the middle of a reply, and
   expect(written).toEqual(['先看一下构建。']);
 });
 
+it('hands work that Codex refuses to AGY, in the same task and with the same files', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-refusal-')));
+  vi.stubEnv('HOME', dir);
+  const root = join(dir, 'repo');
+  mkdirSync(root);
+  writeFileSync(join(root, 'agora.config.yaml'), ['projects:', '  core:', '    rootDir: .', '    workers:', '      a: { adapter: codex-app-server }'].join('\n') + '\n');
+  git(root, 'init', '-b', 'dev');
+  git(root, 'add', '.');
+  git(root, 'commit', '-m', 'initial');
+  const codex = installEngine(dir), agy = installAcpEngine(dir);
+  codex.plan({ end: { status: 'failed', error: { codexErrorInfo: 'cyberPolicy', message: 'sensitive details' } } });
+  agy.plan({ text: 'finished by the other engine' });
+  const org = openWorkspace({ workspaceId: 'refusal', rootDir: root, dbPath: join(dir, 'state.sqlite'), configFile: join(root, 'agora.config.yaml'),
+    providers: { 'codex-app-server': new CodexAppServerAdapter({ command: codex.command }), 'agy-acp': new AgyAcpAdapter({ command: agy.command }) } });
+  onTestFinished(async () => { await org.shutdown(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); });
+  const reply = await new UserWorkspace(org).submit('user:cli', 'go', { text: 'check the parser', projectId: 'core', worker: 'a' });
+  expect(reply).toMatchObject({ status: 'succeeded', deliveries: [{ status: 'succeeded',
+    engineSwitch: { from: expect.stringContaining('codex-app-server/'), to: 'agy-acp/gemini-4-neon-xhigh' } }] });
+  const [task] = org.store.listTasks();
+  expect(org.store.listAttempts(task!.taskId).map((attempt) => attempt.status)).toEqual(['failed', 'succeeded']);
+  expect(codex.turns()).toHaveLength(1);
+  expect(org.store.listDirectoryLocks()).toEqual([]);
+  expect(JSON.stringify(org.store.listEventsAfter(0))).not.toContain('sensitive details');
+});
+
 it('keeps the indentation of pasted code, also behind the name of a member', async () => {
   const { user, store } = workspace();
   const code = '    if a:\n        return b';

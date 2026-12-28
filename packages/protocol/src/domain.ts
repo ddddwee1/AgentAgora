@@ -113,6 +113,8 @@ export const TaskSchema = z.object({
   queueReason: z.string().optional(),
   startupError: z.string().optional(),
   turnError: z.string().optional(),
+  // Codex refused the work and another engine did it.
+  engineSwitch: z.object({ from: z.string(), to: z.string() }).optional(),
   resumeOwner: z.boolean().optional(),
   replacedBy: z.string().optional(),
   interrupted: z.boolean().optional(),

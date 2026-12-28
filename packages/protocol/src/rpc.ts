@@ -15,7 +15,7 @@ import {
 } from './domain.js';
 import { AgentPrincipalSchema } from './identity.js';
 import { EngineKindSchema } from './adapter.js';
-import { ModelChoiceSchema, ModelScopeSchema } from './config.js';
+import { ModelChoiceSchema, ProfilesSchema } from './config.js';
 
 export const ModelHoldSchema = z.object({
   agentId: z.string(),
@@ -35,6 +35,8 @@ export const MemberModelSchema = z.object({
   effort: z.string().optional(),
   fallbacks: z.array(ModelChoiceSchema),
   pending: z.boolean(),
+  /** The member's own engine and model, while another engine stands in for it after a `cyber_policy` refusal. */
+  standInFor: z.string().optional(),
   hold: ModelHoldSchema.optional(),
 });
 export type MemberModel = z.infer<typeof MemberModelSchema>;
@@ -123,7 +125,7 @@ export const WorkspaceSnapshotSchema = z.object({
     .default([]),
   projects: z.array(ProjectRecordSchema).default([]),
   residentAgentIds: z.array(z.string()).default([]),
-  profiles: z.record(ModelScopeSchema, ModelChoiceSchema).optional(),
+  profiles: ProfilesSchema.partial().optional(),
   models: z.array(MemberModelSchema).optional(),
 });
 export type WorkspaceSnapshot = z.infer<typeof WorkspaceSnapshotSchema>;
