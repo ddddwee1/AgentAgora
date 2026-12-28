@@ -160,6 +160,19 @@ export class JsonRpcStdioTransport {
       }
     });
 
+    // ACP may lose stdout without its process exiting. Its prompt RPC has no
+    // wall-clock timeout. Reject pending calls without manufacturing an OS exit.
+    if (native?.engine==='agy-acp') {
+      const lost=()=>{
+        if (this.closed || this.exited) return;
+        this.closed=true;
+        this.rejectAllPending(Object.assign(new Error('AGY output stream closed'),{code:'ENGINE_OUTPUT_CLOSED'}));
+      };
+      this.readline.on('error',lost);
+      this.readline.on('close',lost);
+      this.child.stdout.on('close',lost);
+    }
+
     // A pipe can fail asynchronously even after write() returned successfully.
     this.child.stdin.on('error', error => {
       if (this.closed) return;
@@ -198,7 +211,7 @@ export class JsonRpcStdioTransport {
   }
 
   get isAlive(): boolean {
-    return !this.exited && this.child.exitCode === null && this.child.signalCode === null;
+    return !this.closed && !this.exited && this.child.exitCode === null && this.child.signalCode === null;
   }
 
   get exitConfirmed(): boolean {

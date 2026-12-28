@@ -13,6 +13,7 @@ export * from './approvals/approval-hub.js';
 export * from './reconcile/reconciliation-manager.js';
 export * from './reconcile/constraints.js';
 export * from './scheduler/wave-tracker.js';
+export { goalDirective, goalStatus } from './runtime/goal-control.js';
 export * from './scheduler/turn-scheduler.js';
 export * from './org/topology-manager.js';
 export * from './org/models.js';

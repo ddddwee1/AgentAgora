@@ -10,6 +10,7 @@ export interface FakeServerConnection {
   readonly options: SpawnOptions;
   readonly received: JsonObject[];
   send(message: JsonObject): void;
+  endOutput(): void;
   sendStderr(text: string): void;
   exit(code?: number | null, signal?: NodeJS.Signals | null): void;
 }
@@ -79,6 +80,7 @@ export function createFakeSpawn(
       send: (message) => {
         child.stdout.write(`${JSON.stringify(message)}\n`);
       },
+      endOutput: () => { child.stdout.end(); },
       sendStderr: (text) => {
         child.stderr.write(text);
       },

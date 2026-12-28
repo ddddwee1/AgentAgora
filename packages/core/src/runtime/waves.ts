@@ -119,7 +119,7 @@ export class WaveDriver {
         if (['model.changed', 'reconciliation.completed', 'worktree.operation_reconciled'].includes(ev.eventType)) return wake?.();
         if (ev.eventType==='wave.status_changed' && waitingFor.has(String(ev.payload.waveId))) return wake?.();
         if (ev.payload.waveId !== waveId) return;
-        if (ev.eventType==='task.check_waiting' || (ev.eventType === 'task.created' && ev.payload.background === true) ||
+        if (ev.eventType==='wave.control' || ev.eventType==='task.check_waiting' || (ev.eventType === 'task.created' && ev.payload.background === true) ||
             (ev.eventType === 'task.updated' && ev.payload.status === 'ready' &&
               (ev.payload.repoWrite === false || ['paused','awaiting_human','waiting_dependency','needs_reconciliation'].includes(String(ev.payload.previousStatus))))) wake?.();
       }});
@@ -177,6 +177,18 @@ export class WaveDriver {
         return waveTracker.evaluateWaveSummary(waveId);
       }
 
+      // Do not pause individual tasks. In-flight work retains its locks, and
+      // continuations created while finishing wait behind this same gate.
+      if (store.goalControl(waveId).paused) {
+        if (!inFlight.size) return waveTracker.evaluateWaveSummary(waveId);
+        await waitForCompletion();
+        if (fatalDispatchError) {
+          await Promise.allSettled(inFlight);
+          throw fatalDispatchError;
+        }
+        continue;
+      }
+
       let dispatchedThisTick = 0;
       let hadTempResourceContention = false;
       if (store.getSetting('root')) {
@@ -184,6 +196,7 @@ export class WaveDriver {
         // A check of a merge runs beside the other work. The goal wakes when it ends, and does not finish before.
         for (const job of this.context.host.parallel.started(waveId)) track(job);
         if (this.context.draining() || options.signal?.aborted || store.getWave(waveId)?.cancelledByUser) break;
+        if (store.goalControl(waveId).paused) continue;
       }
       contended = hadTempResourceContention;
       const waveTasks = store.listTasks({ waveId });
@@ -379,6 +392,7 @@ export class WaveDriver {
   }
 
   queueReason(task: StoredTask) {
+    if (this.context.host.store.goalControl(task.waveId).paused) return '目标已暂停';
     if (this.context.draining()) return '等待升级完成';
     const previous=this.context.host.store.predecessor(task.taskId);
     if (previous?.waiting) return '等待前置目标 '+previous.id;

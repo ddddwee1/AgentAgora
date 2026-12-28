@@ -1,4 +1,4 @@
-import { remoteBinding } from '@agora/core';
+import { goalDirective, remoteBinding } from '@agora/core';
 import type { RemoteReset, ResetRequest } from './remote-reset.js';
 import { changesText, deliveryLabel, goalOverview } from './results.js';
 import { parseFlags, parseLine, splitText } from '../arguments.js';
@@ -59,6 +59,7 @@ export type RemoteLogin = { at: number; ok: boolean; address: string; browser: s
 const operatorOf = (device?: string) => 'remote' + (device ? ':' + device.replace(/\s+/g, '-').replace(/[^\p{L}\p{N}·._-]/gu, '').slice(0, 40) : '');
 const verbs = new Set([
   'auto',
+  'wave',
   'consult',
   'message',
   'answer',
@@ -129,6 +130,7 @@ export function remoteArgs(input: unknown): string[] {
     throw new Error(refused);
   const { head } = splitText(input);
   const {positionals} = parseFlags(head); // names a mistyped command or option
+  if (positionals[0]==='wave' && !['pause','resume','status'].includes(positionals[1]??'')) throw new Error(refused);
   if (positionals[0]==='reconcile')
     throw new Error('请从任务面板核对执行');
   if (positionals[0]==='task' && !['link','retry','report','resume','pause','cancel','scratch'].includes(positionals[1]??''))
@@ -236,7 +238,8 @@ export class RemoteSession {
     const own = args[0] === 'auto' ? parseFlags(splitText(args).head).flags : {};
     const supplement = args[0] === 'auto' && !Object.keys(own).length &&
       this.store.getViewState().orgNodes.some(n => n.agentId === agent && n.running);
-    const writable = args[0] === 'auto' && !supplement && !own.wave && !own['read-only'];
+    const goalCommand = args[0]==='auto' && goalDirective(splitText(args).text.join(' '));
+    const writable = args[0] === 'auto' && !goalCommand && !supplement && !own.wave && !own['read-only'];
     if (once && (!this.source || !writable)) throw new Error('此操作不支持交付后升级');
     if (!writable) return this.execute(args, agent, operator);
     const generation = ++this.generation;
@@ -529,7 +532,8 @@ export class RemoteSession {
     let words: unknown[] = [];
     try { words = typeof body.line === 'string' && body.line.length <= 26000 ? parseLine(body.line) : Array.isArray(body.args) ? body.args : []; } catch { /* runs as work */ }
     const control = type === 'history' || body.catalog !== undefined || !!approvalId ||
-      ['cancel', 'answer', 'approve', 'deny', 'status', 'changes', 'help'].includes(String(words[0])) ||
+      ['wave','cancel', 'answer', 'approve', 'deny', 'status', 'changes', 'help'].includes(String(words[0])) ||
+      (words[0]==='auto' && !!goalDirective(String(words.at(-1)))) ||
       (words[0] === 'task' && ['pause', 'cancel', 'report'].includes(String(words[1])));
     this.pending++;
     if (!control) this.working++;

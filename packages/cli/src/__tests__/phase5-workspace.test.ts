@@ -501,6 +501,56 @@ it('keeps explicit member and project choices over role presets across restarts'
   ]));
 });
 
+it('pauses one goal during drain, preserves child work on restart and resumes it once on an explicit request', async () => {
+  const a=await setup();
+  let finish!:()=>void;
+  const gate=new Promise<void>(resolve=>{finish=resolve;});
+  a.turns.mockImplementationOnce(async ()=>{
+    await gate;
+    a.collaborate('p/pm',{action:'ask',agent:'named',required:true,text:'finish after pause'});
+  });
+  const running=a.cli('auto','wait for my signal','--project','p','--json');
+  await vi.waitFor(()=>expect(a.turns).toHaveBeenCalledOnce());
+  const waveId=a.org.store.listWaves()[0]!.waveId;
+  const upgrade='pause-upgrade';
+  try {
+    expect(await a.rpc('daemon.upgrade',{action:'drain',id:upgrade})).toMatchObject({ready:false});
+    expect((await a.cli('auto','do not dispatch')).code).toBe(1);
+    expect((await a.cli('auto','暂停当前目标','--project','p')).code).toBe(1);
+    await expect(a.rpc('workspace.submit',{text:'暂停当前目标',actorKey:'user:other',setup:true})).rejects.toThrow(/操作人/);
+    expect(a.org.store.goalControl(waveId).paused).toBe(false);
+    const stop=await a.cli('auto','暂停当前目标','--json','--command-id','hold');
+    expect(stop.data).toMatchObject({changed:true,goals:[{waveId,paused:true,running:['p/pm']}]});
+    expect(stop.data.answer).toContain('等待当前轮次结束');
+    const replay=await a.cli('auto','暂停当前目标','--json','--command-id','hold');
+    expect(replay.data.replayed).toBe(true);
+    expect((await a.cli('wave','resume',waveId,'--json')).code).toBe(1);
+    expect((await a.cli('wave','status',waveId,'--json')).data.goals[0].running).toEqual(['p/pm']);
+    expect(a.org.store.listWaves()).toHaveLength(1);
+    expect(a.org.store.listInboxDeliveries()).toHaveLength(0);
+  } finally { finish(); }
+  expect((await running).data.status).toBe('paused');
+  expect(a.turns).toHaveBeenCalledOnce();
+  expect(a.org.store.listTasks({waveId}).map(t=>t.status)).toEqual(['waiting_dependency','ready']);
+  const reports=a.org.store.listEventsAfter(0,200).filter(e=>e.eventType==='wave.control_report');
+  expect(reports).toHaveLength(2);
+  expect(String(reports[1]?.payload.text)).toContain('目标已暂停');
+  expect(await a.rpc('daemon.upgrade',{action:'drain',id:upgrade})).toMatchObject({ready:true});
+  await a.rpc('daemon.stop',{upgradeId:upgrade});
+  await a.restart(upgrade);
+  expect(await a.rpc('daemon.upgrade',{action:'activate',id:upgrade})).toEqual({resumed:0});
+  expect((await a.cli('auto','--wave',waveId,'--json')).data.status).toBe('paused');
+  expect((await a.cli('wave','resume',waveId,'--seen','0','--json')).code).toBe(1);
+  const snapshot=a.org.buildWorkspaceSnapshot('refresh');
+  expect(goalOverview(snapshot.tasks)).toMatchObject({paused:true,controlRevision:1,label:'已暂停'});
+  const resume=await a.cli('wave','resume',waveId,'--seen','1','--command-id','go','--json');
+  expect(resume.data.changed).toBe(true);
+  const replay=await a.cli('wave','resume',waveId,'--seen','1','--command-id','go','--json');
+  expect(replay.data.replayed).toBe(true);
+  await vi.waitFor(()=>expect(a.org.store.getWave(waveId)?.status).toBe('succeeded'));
+  expect(a.turns.mock.calls.map(([c])=>c.hostSessionId)).toEqual(['test:p/pm','test:p/named','test:p/pm']);
+});
+
 it('finishes the current turn, restores its active wave once and leaves unrelated work untouched', async () => {
   const a = await setup();
   const manual = a.org.store.createWave({ goal: 'not started' });

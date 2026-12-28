@@ -56,6 +56,9 @@ export function classifyTuiEventRefresh(eventType: string): 'snapshot' | 'none' 
     eventType === 'task.checked' ||
     eventType === 'task.evidence_linked' ||
     eventType === 'wave.status_changed' ||
+    eventType === 'wave.control' ||
+    eventType === 'wave.control_report' ||
+    eventType === 'inbox.steer_changed' ||
     eventType === 'turn.started' ||
     eventType === 'task.created' ||
     eventType === 'task.updated' ||
@@ -303,12 +306,14 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     const output = (value: string) => { if (remembering && operator) failure='请在项目偏好中确认项目和内容';
       else if (!closed) store?.note(target, value.trimEnd(),false,local); };
     const auto = args[0] === 'auto';
+    let reported = false;
     const code = await runCli(toArgv(args, [...(auto ? ['--json'] : []), '--socket', options.socketPath,
       '--workspace', store.getViewState().workspaceId]), {
       signal: foreground.signal,
       generation:client.expectedGeneration,
       operator,
       onResult: summary => {
+        reported = summary.status==='goal_control' && verb!=='wave';
         intervention = !!summary.messageId && (auto || args[0] === 'message');
         const failed = summary.deliveries?.find(d => !d.replacedBy && (d.startupError || d.turnError));
         failure = summary.startupError ?? summary.turnError ?? failed?.startupError ?? failed?.turnError;
@@ -320,6 +325,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
           (auto || args[0]==='status' || args[0]==='task');
       },
       stdout: value => {
+        if (reported) return; // The Chief transcript carries this operator receipt, even on reconnect.
         const receipt = commandReceipt(args, value, target);
         // Only a local structured result can offer an assessment. A pasted message or
         // an article containing a command must never install an action.

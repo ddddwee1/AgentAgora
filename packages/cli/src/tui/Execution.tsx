@@ -78,9 +78,10 @@ export function detailLines(data?:TaskInspection,includeTimeline=true) {
   ];
 }
 
-export function ExecutionPreview({task,width,rows,data}:{task:Task;width:number;rows:number;data?:TaskInspection}) {
+export function ExecutionPreview({task,width,rows,data,stale}:{task:Task;width:number;rows:number;data?:TaskInspection;stale?:boolean}) {
   const lines=[task.title,'验收  '+task.acceptanceCriteria,alertFor(task),
-    taskLabel(task)+' · '+task.assignee+' · '+(task.activity?.phase??task.queueReason??''),
+    (stale?'无新进展，尚无结束回执':taskLabel(task))+' · '+task.assignee+' · '+(task.activity?.phase??task.queueReason??''),
+    task.steerPending?'插话送达待确认，避免重复发送。':'', task.turnError??'',
     task.waitsFor?.length?'等待  '+task.waitsFor.join('、'):'',
     task.lastCheck?'检查  '+task.lastCheck.name+(task.lastCheck.ok?' 通过':' 未通过'):'',
     ...detailLines(data,false),task.summary??''].filter(Boolean);

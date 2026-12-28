@@ -269,7 +269,8 @@ export class TuiStreamStore {
     for (const out of snapshot.recentTurnOutputs ?? []) {
       const agentId = out.agentId ?? 'system';
       if (!this.sessionLines.get(agentId)?.some(line => line.seq === out.workspaceSeq)) {
-        this.appendLines(agentId, '[FINAL ' + out.turnId + '] ' + out.text, { seq: out.workspaceSeq, turnId: out.turnId, createdAt: out.createdAt });
+        const prefix=out.turnId.startsWith('wave-control:')?'[NOTE] ':'[FINAL ' + out.turnId + '] ';
+        this.appendLines(agentId, prefix + out.text, { seq: out.workspaceSeq, turnId: out.turnId, createdAt: out.createdAt });
       }
     }
 
@@ -320,6 +321,10 @@ export class TuiStreamStore {
     }
 
     const stamp = { seq: ev.workspaceSeq, createdAt: ev.createdAt };
+    if (ev.eventType === 'wave.control_report') {
+      this.appendLines('chief', '[NOTE] '+String(p.text), stamp);
+      return this.emitPriority();
+    }
     if (ev.eventType === 'worktree.blocked') {
       this.note('chief', '工作副本已暂停 · ' + p.taskId + ' · ' + p.worktreeId + ' · ' + p.issue, false, false, ev.createdAt);
       return;

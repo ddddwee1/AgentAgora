@@ -51,6 +51,8 @@ import {
 } from './agy-event-mapper.js';
 
 export interface AgyAcpAdapterOptions extends StdioAdapterBaseOptions {
+  /** Idle limit for an unacknowledged live steer. Ordinary turns have no time limit. */
+  readonly steerIdleMs?: number;
   readonly processPerSession?: boolean;
   readonly disableTelemetry?: boolean;
   /**
@@ -67,6 +69,9 @@ interface PendingAcpPermission extends PendingApprovalBase {
 
 interface ActiveAgyTurn extends StdioActiveTurn {
   pendingPrompts: number;
+  pendingSteers: number;
+  readonly promptWait: AbortController;
+  idle?: ReturnType<typeof setTimeout>;
   priorUsage?: TokenUsageBreakdown;
   awaitingContinuation?: boolean;
   usageSettled: boolean;
@@ -229,8 +234,17 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
   startTurn(hostSessionId: string, input: StartTurnInput, signal?: AbortSignal): AsyncIterable<AgoraEvent> {
     return this.runTurn(
       hostSessionId, input, signal,
-      (_session, base) => ({ ...base, pendingPrompts: 0, usageSettled: false, tracker: createAgyUpdateTracker(), accumulatedText: '' }),
-      (session, active) => { void this.sendPrompt(session, active, input.prompt, true); },
+      (_session, base) => ({ ...base, pendingPrompts: 0, pendingSteers: 0, promptWait: new AbortController(),
+        usageSettled: false, tracker: createAgyUpdateTracker(), accumulatedText: '' }),
+      (session, active) => {
+        const detach = active.cleanupAbort;
+        active.cleanupAbort = () => {
+          detach?.();
+          clearTimeout(active.idle);
+          active.promptWait.abort();
+        };
+        void this.sendPrompt(session, active, input.prompt, true);
+      },
     );
   }
 
@@ -248,16 +262,44 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     return outcome;
   }
 
+  // A live ACP process can lose its stream and stay idle waiting for a
+  // steered input forever. Stop waiting for its receipts, never infer a stop.
+  private watchSteer(session:AgySessionState, active:ActiveAgyTurn) {
+    if (!active.pendingSteers || active.state!=='running' || session.closing || session.pendingApprovals.size ||
+        active.tracker.startedToolCalls.size>active.tracker.completedToolCalls.size) {
+      clearTimeout(active.idle);
+      active.idle=undefined;
+      return;
+    }
+    if (active.idle) {
+      active.idle.refresh();
+      return;
+    }
+    active.idle=setTimeout(()=>{
+      if (session.activeTurn!==active || session.closing || active.state!=='running' || !active.pendingSteers) return;
+      session.reconciliationRequired=true;
+      this.finishWith(session.hostSessionId,active,'turn.failed',{
+        code:'AGY_STEER_STALLED',nativeStatus:'steer_unconfirmed',retriable:false,executionOutcomeUnknown:true,
+        message:'AGY 插话后长期无进展，无法确认本轮结果。请核对旧执行和插话送达情况。',
+      });
+    },this.options.steerIdleMs??15*60_000);
+    active.idle.unref();
+  }
+
   // AGY can finish the previous RPC as soon as a new prompt takes over. Both
   // requests share one stream, approval channel, write lease and terminal event.
   private async sendPrompt(session: AgySessionState, active: ActiveAgyTurn, text: string, initial: boolean): Promise<'accepted' | 'unknown' | 'rejected'> {
     active.pendingPrompts++;
+    if (!initial) {
+      active.pendingSteers++;
+      this.watchSteer(session,active);
+    }
     let result: JsonObject;
     try {
       result = await session.transport.sendRequestWithId<JsonObject>('session/prompt', {
         sessionId: session.nativeSessionId, prompt: [{ type: 'text', text }],
       }, {
-        timeoutMs: 0,
+        timeoutMs: 0, signal: active.promptWait.signal,
         preWrite: initial ? id => this.emitTurnStarted(session.hostSessionId, active, id) : undefined,
         onResultSync: () => {
           // The next message can arrive in the very same stdout buffer.
@@ -266,13 +308,17 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
       }).promise;
     } catch (error) {
       active.pendingPrompts--;
+      if (!initial) active.pendingSteers--;
+      this.watchSteer(session,active);
       // A refused addition leaves the original prompt in control.
-      if (active.pendingPrompts === 0 && session.activeTurn === active && active.state !== 'ended')
+      if (!session.closing && active.pendingPrompts === 0 && session.activeTurn === active && active.state !== 'ended')
         this.failPrompt(session, active, error);
       return error instanceof AdapterRpcError ? 'rejected' : 'unknown';
     }
 
     active.pendingPrompts--;
+    if (!initial) active.pendingSteers--;
+    this.watchSteer(session,active);
     if (session.activeTurn !== active || active.state === 'ended') return 'unknown';
     if (active.pendingPrompts) {
       const usage = mapAcpTurnUsageBucket(result?.usage);
@@ -336,6 +382,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     const wasCancelling = activeTurn.state === 'cancelling' || activeTurn.cancelRequested;
     const finalUsage = this.settleTurnUsage(session, activeTurn, undefined);
     const isRpc = error instanceof AdapterRpcError;
+    if (!isRpc) session.reconciliationRequired=true;
 
     if (isRpc && !wasCancelling && (error.rpcCode === 400 || /\bINVALID_ARGUMENT \(code 400\)/.test(error.message))) {
       this.finishWith(hostSessionId, activeTurn, 'turn.failed', {
@@ -352,7 +399,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
       });
     } else {
       this.finishWith(hostSessionId, activeTurn, 'turn.failed', {
-        code: 'AGY_PROMPT_FAILED',
+        code: !isRpc && (error as {code?:string})?.code==='ENGINE_OUTPUT_CLOSED' ? 'AGY_OUTPUT_CLOSED' : 'AGY_PROMPT_FAILED',
         message: toErrorMessage(error),
         retriable: false,
         nativeStatus: isRpc ? 'rpc_error' : 'unknown',
@@ -366,6 +413,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     if (!cancel) return 'already_ended';
     if (cancel.alreadyCancelling) return 'cancelling';
     const { session, active } = cancel;
+    clearTimeout(active.idle);
 
     // ACP v1 cancellation protocol: respond cancelled to ALL pending permissions BEFORE session/cancel.
     this.declinePendingApprovals(
@@ -390,9 +438,10 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     const found = this.lookupPendingApproval(hostSessionId, ref);
     if (!found) return 'stale';
     const resolved = resolveAcpPermissionOption(found.pending.options, decision);
-    return resolved.matched
-      ? this.respondPendingApproval(found.session, found.key, found.pending, resolved.payload, true)
-      : 'unmatched_option';
+    if (!resolved.matched) return 'unmatched_option';
+    const outcome=this.respondPendingApproval(found.session,found.key,found.pending,resolved.payload,true);
+    if (found.session.activeTurn) this.watchSteer(found.session,found.session.activeTurn);
+    return outcome;
   }
 
   protected override async beforeCloseTransport(session: AgySessionState): Promise<void> {
@@ -574,6 +623,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
           active.awaitingContinuation = false;
         }
         if (ev.type === 'usage.updated') active.latestUsage = ev.usage;
+        else if (active.pendingSteers && (!('delta' in ev) || ev.delta)) this.watchSteer(session,active);
       },
     );
   }
@@ -608,6 +658,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
       connectionGeneration: session.connectionGeneration,
     });
     session.pendingApprovals.set(requestKey(id), { id, turnId: active.turnId, options, responded: false });
+    this.watchSteer(session,active);
     active.queue.push(event);
   }
 }

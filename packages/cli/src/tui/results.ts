@@ -234,7 +234,8 @@ export function commandReceipt(args: string[], output: string, focused?: string)
     if (hidden) lines.push('已汇总 ' + hidden + ' 份协作结果 · 在任务页查看交付');
     if (lines.length === 1 && !stopped && deliveries.length && result.exitCode === 0) return '';
     if (result.resumeOwner) lines.push('接续目标  /task resume '+result.resumeOwner+' --run');
-    if (result.exitCode === 2) lines.push('处理后继续  /auto --wave ' + result.waveId);
+    if (result.goalPaused) lines.push('恢复目标  /wave resume ' + result.waveId);
+    else if (result.exitCode === 2) lines.push('处理后继续  /auto --wave ' + result.waveId);
     return lines.join('\n');
   }
   if (result.status==='remembered' && typeof result.answer==='string') return result.answer;
@@ -303,7 +304,11 @@ export function goalOverview(tasks:readonly Task[] = []) {
   const attention=group.some(t=>t.attention)||pending.some(t=>['awaiting_review','awaiting_human','needs_reconciliation'].includes(t.status));
   const {exceptions}=outcome;
   const history=interruptionLabel(outcome.interruptions);
-  const label=attention && pending.length ? '待处理' : active.length ? '进行中' : pending.length ?
+  const control=root.goalControl ?? {paused:false,revision:0};
+  const paused=!!pending.length && control.paused;
+  const runningMembers=control.running??[...new Set(active.map(t=>t.assignee))];
+  const uncertainMembers=control.uncertain??[];
+  const label=paused ? (runningMembers.length?'暂停中':uncertainMembers.length?'已暂停 · 停止待核对':'已暂停') : attention && pending.length ? '待处理' : active.length ? '进行中' : pending.length ?
     (pending.every(t=>t.status==='paused')?'已暂停':'等待中') :
     root.goalIssue==='cancelled'||current.every(t=>t.status==='cancelled') ? '已取消' :
     outcome.failed ? '失败' : root.goalIssue==='planning_interrupted' ? '派单中断' :
@@ -312,11 +317,12 @@ export function goalOverview(tasks:readonly Task[] = []) {
   const recent=current.filter(t=>finished(t)).sort((a,b)=>b.updatedAt-a.updatedAt);
   const highlights=[...new Set([...group.filter(t=>t.attention),...active,...pending,...recent.filter(t=>t.required && t.status==='failed'),...recent.filter(t=>exceptions.includes(t.taskId)),...recent])]
     .slice(0,5).map(t=>t.taskId);
-  return {waveId,rootId:root.taskId,label,history,exceptions:exceptions.length,open:!!pending.length,title:(root.goalTitle || root.title).replace(/\s+/g,' ').slice(0,120),
+  return {waveId,rootId:root.taskId,label,history,paused,controlRevision:control.revision,
+    runningMembers,uncertainMembers,exceptions:exceptions.length,open:!!pending.length,title:(root.goalTitle || root.title).replace(/\s+/g,' ').slice(0,120),
     started:group.reduce((v,t)=>Math.min(v,t.createdAt),root.createdAt),
     updated:group.reduce((v,t)=>Math.max(v,t.updatedAt),root.updatedAt),
     delivered:current.filter(t=>t.status==='succeeded').length,total:current.length,
-    active:new Set(active.map(t=>t.assignee)).size,members:new Set(group.map(t=>t.assignee)).size,
+    active:runningMembers.length,members:new Set(group.map(t=>t.assignee)).size,
     waiting:waiting.length,highlights};
 }
 

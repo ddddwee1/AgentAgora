@@ -239,6 +239,13 @@ export const ReconcileExecuteParamsSchema = z.object({
 });
 export type ReconcileExecuteParams = z.infer<typeof ReconcileExecuteParamsSchema>;
 
+export const WaveControlSchema = z.object({
+  action: z.enum(['pause', 'resume', 'status']),
+  waveId: z.string().trim().min(1).max(160).optional(),
+  expected: z.number().int().nonnegative().optional(),
+});
+export type WaveControl = z.infer<typeof WaveControlSchema>;
+
 export const RemoteReceiptSchema = z.object({
   requestId: z.string().min(1).max(80),
   owner: z.string().uuid(),
@@ -255,7 +262,7 @@ export const DaemonRpcRequestSchema = z
       ...methods('model', 'list', 'catalog', 'default', 'set'),
       ...methods('delivery', 'changes', 'commit'),
       ...methods('workspace', 'status', 'snapshot', 'events_page', 'attach'),
-      ...methods('wave', 'run', 'summary', 'cancel'),
+      ...methods('wave', 'run', 'summary', 'cancel', 'control'),
       ...methods('task', 'inspect', 'panel', 'constraints', 'reference', 'link', 'report', 'retry', 'scratch', 'pause', 'unpause', 'cancel'),
       'approval.decide',
       'user_input.answer',

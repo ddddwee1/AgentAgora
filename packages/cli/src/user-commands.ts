@@ -44,6 +44,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   worker add|pause|resume|retire <project> <agent>
   message <agent> "instruction" | inbox list|reconcile <msgId> <agent> --action <confirm|requeue> [--generation <n>]
   task link <source> [<source>...] <delivery|artifact> --message "coverage evidence"
+  wave status [waveId] | wave pause|resume <waveId> [--seen <revision>]
   status --wave <id>             Reassess recorded evidence without running agents
   task report|pause|resume|scratch|retry|cancel <task>   resume --run continues a stopped owner
   task inspect <task> [--before <seq>] | task reference <task> <key>    Local evidence
@@ -205,6 +206,12 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
         active: action === 'resume',
         retire: action === 'retire',
       });
+    case 'wave': {
+      if (!action || !['status','pause','resume'].includes(action) || args.length>3 ||
+          (action!=='status'&&!id) || (flags.seen!==undefined && !/^\d+$/.test(String(flags.seen))))
+        throw new Error('wave status [waveId] | wave pause|resume <waveId> [--seen <版本>]');
+      return output('wave.control',{action,waveId:id,expected:flags.seen===undefined?undefined:Number(flags.seen)});
+    }
     case 'task':
       if (action==='link') {
         if (!id || !value || flags.run || typeof flags.message!=='string')

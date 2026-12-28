@@ -55,7 +55,10 @@ export function cancelled(hostSessionId: string, turnId: string, clock: Clock): 
 // Only adapter-generated notices are safe to surface in history and on Remote.
 // RPC exceptions and subprocess stderr can contain credentials or local paths.
 export function turnFailure(event: AgoraEvent) {
-  if (event.type !== 'turn.failed' || event.executionOutcomeUnknown) return;
+  if (event.type !== 'turn.failed') return;
+  if (event.code==='AGY_STEER_STALLED') return 'AGY 插话后长时间没有进展，结果未知。请在执行面板核对旧执行和插话送达情况。';
+  if (event.code==='AGY_OUTPUT_CLOSED' || event.code==='AGY_PROCESS_EXITED') return 'AGY 连接已断开，未收到终态。请在执行面板核对。';
+  if (event.executionOutcomeUnknown) return;
   if (event.code === 'CODEX_CYBER_POLICY') return 'Codex 因内容安全策略中止本轮（cyber_policy）。未自动重试或切换模型。';
   if (event.code === 'CODEX_CONTEXT_FULL') return 'Codex 的会话内容超出模型上限，本轮未完成。请缩小任务范围，或拆成几个任务后重新提交。';
   if (event.code === 'CODEX_BUSY') return 'Codex 服务繁忙，本轮未完成。请稍后继续。';

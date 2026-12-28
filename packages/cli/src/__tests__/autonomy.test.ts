@@ -36,6 +36,50 @@ function fixture(onTurn:(id:string, call:Call, prompt:string, cancelled:()=>bool
   return {org,turns,errors,mock,user,root,auth,router,run:(text:string, readOnly=false) => user.submit('user:local','run',{text,readOnly,chief:true})};
 }
 
+it('intercepts an explicit pause while Chief is busy and never converts a question into a command', async()=>{
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve;});
+  const a=fixture(async(id,call,prompt)=>{
+    if (prompt.startsWith('[CHAT]')) return;
+    if (id==='chief' && a.turns.length===1) {
+      await gate;
+      call('delegate',{agent:'later',text:'do this later',required:true});
+    }
+  });
+  const running=a.run('work');
+  await vi.waitFor(()=>expect(a.turns).toEqual(['chief']));
+  const waveId=a.org.store.listWaves()[0]!.waveId;
+  try {
+    expect(await a.user.submit('user:local','pause',{text:'@chief 请先暂停当前任务，等我通知后再继续'}))
+      .toMatchObject({changed:true,goals:[{waveId,running:['chief']}]});
+    expect(a.org.store.listInboxDeliveries()).toHaveLength(0);
+  } finally {release();}
+  expect(await running).toMatchObject({status:'paused'});
+  expect(a.turns).toEqual(['chief']);
+  expect(await a.user.submit('user:local','question',{text:'我需要如何恢复目标？'})).toMatchObject({status:'turn.completed'});
+  expect(a.org.store.goalControl(waveId).paused).toBe(true);
+  expect(await a.user.submit('user:local','resume',{text:'恢复刚才暂停的目标'})).toMatchObject({changed:true});
+  await vi.waitFor(()=>expect(a.org.store.getWave(waveId)?.status).toBe('succeeded'));
+  expect(a.turns.filter(t=>t==='main/later')).toHaveLength(1);
+  expect(a.errors).toEqual([]);
+});
+
+it('lets Chief query a different goal in a user conversation without granting a worker cross-goal control',async()=>{
+  let facts:unknown;
+  const a=fixture((_id,call,prompt)=>{
+    if (prompt.startsWith('[CHAT]')) facts=call('context',{view:'goals'});
+  });
+  const {store}=a.org;
+  const {waveId}=store.createWave({goal:'ongoing review'});
+  store.createTask({waveId,title:'job',assignee:'chief',projectId:'main',acceptanceCriteria:'done'});
+  await a.user.submit('user:local','query',{text:'还有哪些工作？'});
+  expect(facts).toMatchObject({goals:[{waveId,paused:false,waiting:['chief']}]});
+  expect(()=>a.org.controlGoal('agent:chief','illegal',{action:'pause',waveId})).toThrow(/操作人/);
+  const token=a.auth.issue(store.getPrincipal('chief')!);
+  expect(()=>a.router.callTool(token,'agora_context',{view:'goals'})).toThrow();
+  expect(store.goalControl(waveId).paused).toBe(false);
+});
+
 it('pages readable results by task, keeps the review focus read-only and requires an independent reviewer', async()=>{
   let source='',ref='',count=0;
   const a=fixture((id,call,prompt)=>{

@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentPrincipal, AgoraEvent } from '@agora/protocol';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AgyAcpAdapter } from '../agy/agy-adapter.js';
 import { createAgyUpdateTracker, mapAcpSessionUpdateToEvents } from '../agy/agy-event-mapper.js';
 import { AdapterCapabilityError } from '../contract.js';
@@ -218,6 +218,60 @@ describe('AgyAcpAdapter contract tests', () => {
     expect((setMode?.params as Record<string, unknown>)?.modeId).toBe('plan');
 
     await adapter.closeSession('agy-1');
+  });
+
+  it.each(['steer','eof'])('settles an orphaned %s without pretending the process stopped or accepting late answers',async mode=>{
+    const prompts:unknown[]=[];
+    const {spawnFn,connections}=createFakeSpawn((conn,msg)=>{
+      const respond=(result:object)=>conn.send({jsonrpc:'2.0',id:msg.id,result});
+      if(msg.method==='initialize') respond(VALID_AGY_INIT);
+      if(msg.method==='session/new') respond({sessionId:'s',modes:{currentModeId:'plan'}});
+      if(msg.method==='session/close') respond({});
+      if(msg.method==='session/prompt') prompts.push(msg.id);
+    });
+    const adapter=new AgyAcpAdapter({spawnFn,steerIdleMs:1000});
+    await adapter.openSession({hostSessionId:'live',principal:makePrincipal(),cwd:'/tmp/proj-b',
+      permissionMode:'plan',systemPrompt:'',mcpServers:[]});
+    const conn=connections[0]!;
+    const send=(update:object)=>conn.send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'s',update}});
+    const events:AgoraEvent[]=[];
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+    try {
+      const read=(async()=>{
+        for await(const event of adapter.startTurn('live',{turnId:'t',prompt:'work'})) events.push(event);
+      })();
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(events.map(e=>e.type)).toEqual(['turn.started']);
+      const steer=adapter.steerTurn('live','t','hold');
+      await new Promise(resolve=>setImmediate(resolve));
+      expect(prompts).toHaveLength(2);
+      if (mode==='eof') conn.endOutput();
+      else {
+        conn.send({jsonrpc:'2.0',id:prompts[0],result:{stopReason:'end_turn'}});
+        send({sessionUpdate:'tool_call',toolCallId:'op',status:'in_progress',title:'review'});
+        await vi.advanceTimersByTimeAsync(2500);
+        send({sessionUpdate:'tool_call_update',toolCallId:'op',status:'completed'});
+        await vi.advanceTimersByTimeAsync(600);
+        send({sessionUpdate:'agent_thought_chunk',content:{text:'progress'}});
+        await vi.advanceTimersByTimeAsync(600);
+        conn.send({jsonrpc:'2.0',id:40,method:'session/request_permission',params:{
+          sessionId:'s',toolCall:{title:'inspect',kind:'execute'},options:[{optionId:'yes',kind:'allow_once',name:'Allow once'}]}});
+        await vi.advanceTimersByTimeAsync(3000);
+        const permission=events.find(e=>e.type==='approval.requested');
+        expect(permission).toBeDefined();
+        await adapter.respondApproval('live',permission!.ref,'allow_once');
+        await vi.advanceTimersByTimeAsync(999);
+        expect(events.some(e=>e.type==='turn.failed')).toBe(false);
+        await vi.advanceTimersByTimeAsync(2);
+        conn.send({jsonrpc:'2.0',id:prompts[1],result:{stopReason:'end_turn'}});
+      }
+      await read;
+      expect(await steer).toBe('unknown');
+      expect(events.filter(e=>e.type.startsWith('turn.')).map(e=>e.type)).toEqual(['turn.started','turn.failed']);
+      expect(events.at(-1)).toMatchObject({code:mode==='steer'?'AGY_STEER_STALLED':'AGY_OUTPUT_CLOSED',executionOutcomeUnknown:true});
+      expect(adapter.isSessionReusable('live')).toBe(false);
+      expect(()=>adapter.startTurn('live',{turnId:'u',prompt:'new'})).toThrow(/reconciliation/);
+    } finally {vi.useRealTimers();await adapter.closeSession('live');}
   });
 
   it('keeps the logical turn and approvals open when AGY ends earlier prompts on steer', async () => {

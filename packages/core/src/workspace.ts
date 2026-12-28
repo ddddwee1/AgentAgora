@@ -1,3 +1,4 @@
+import { goalDirective } from './runtime/goal-control.js';
 import { preferenceOwner, remember } from './knowledge/preferences.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -147,11 +148,20 @@ export interface Submission {
   chief?: boolean;
 }
 
+export function submissionControl(input:Submission) {
+  if (input.setup || input.projectId!=null || input.worker || input.requestedWorkerIds || input.worktree ||
+      input.repoWrite===false || typeof input.text!=='string') return;
+  const directive=goalDirective(input.text);
+  if (directive && input.readOnly && directive.action!=='status')
+    invalid('READ_ONLY','只读请求不能修改目标暂停状态');
+  return directive;
+}
+
 export class UserWorkspace {
   private readonly launches = new Map<string, Promise<unknown>>();
   constructor(private readonly org: Pick<AgoraOrchestrator,
     'store' | 'workspaceId' | 'config' | 'team' | 'models' | 'converse' | 'policyGate' | 'ensureRequestedWorkers' |
-    'isAgentBusy' | 'intervene' | 'runWave' | 'parallel'>) {}
+    'isAgentBusy' | 'intervene' | 'runWave' | 'parallel' | 'controlGoal'>) {}
 
   private chief() {
     const chief = this.org.store.listPrincipals().find(p => p.active && p.role === 'chief');
@@ -180,6 +190,10 @@ export class UserWorkspace {
     if (!input.projectId && (input.worker || input.requestedWorkerIds || input.worktree))
       invalid('PROJECT_REQUIRED', '请用 --project 指定项目');
     if (input.worktree && (readOnly || input.chief || input.repoWrite === false)) invalid('WORKTREE_SCOPE', '独立副本需要可写项目任务');
+    // Handle explicit instructions to Chief before the busy-member path.
+    // A user can pause an older goal while Chief has a turn of its own.
+    const directive = submissionControl(input);
+    if (directive) return org.controlGoal(actor,commandId,directive,text);
     const request = {actorKey:actor,commandId,commandType:'workspace.submit',payload:input};
     const saveMemory=(projectId?:string)=>!input.setup && !input.readOnly
       ? remember(store,actor,commandId,text,projectId,input.pairingOrigin) : undefined;
@@ -332,6 +346,6 @@ export class UserWorkspace {
         worktrees: store.listWorktreeRecords({ taskId: t.taskId }).map(w => ({ id: w.worktreeId, status: w.status })) };
     });
     const recovery = interruptedOwner(store,waveId);
-    return { ...summary, ...(recovery && {resumeOwner:recovery.owner.taskId}), deliveries };
+    return { ...summary, ...(store.goalControl(waveId).paused && summary.exitCode===2 && {goalPaused:true}), ...(recovery && {resumeOwner:recovery.owner.taskId}), deliveries };
   }
 }

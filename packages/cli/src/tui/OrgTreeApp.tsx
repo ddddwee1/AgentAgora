@@ -35,6 +35,7 @@ const helpSections: ReadonlyArray<readonly [string, ReadonlyArray<readonly [stri
   ['浏览', [
     ['↑ ↓  k j', '切换成员；任务页中选择任务，Enter 查看'],
     ['[ ]  0  !', '任务页按目标切换，0 全部任务，! 跳到待核对项'],
+    ['z', '暂停或恢复所选目标，确认后发送。当前轮次会继续至结束'],
     ['P  x', '项目设置与开发偏好，x 查看本机证据与恢复操作'],
     ['1 2 3  Tab', '对话、任务、模型三个视图'],
     ['PgUp PgDn', '滚动；End 回到最新，h 加载历史记录'],
@@ -63,6 +64,7 @@ const helpSections: ReadonlyArray<readonly [string, ReadonlyArray<readonly [stri
     ['/upgrade auto', 'on 或 off：交付成功后自动发布并升级'],
   ]],
   ['常用命令', [
+    ['/wave', 'status 查看目标与在途成员，pause 或 resume 加目标编号'],
     ['/reset', 'all 重置团队与历史 · history 仅清空历史（本机先预览）'],
     ['/auto --read-only', '只读分析，不创建工作副本'],
     ['/auto --no-repo-write', '远端实验或临时构建，本地仓库只读'],
@@ -270,21 +272,26 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const projects=[...new Set([...(state.projectIds??[]),...state.orgNodes.flatMap(n=>n.projectId&&n.active?[n.projectId]:[]),...tasks.map(t=>t.projectId)])];
   const showMenu=(kind:Menu['kind'])=>setMenu({kind,taskId:current?.taskId,
     project:current?.projectId??selected?.projectId??projects[0]??''});
+  const goalVerb=goal?.paused?'恢复目标':'暂停目标';
+  const controlGoal=()=>{if (goal?.open) begin('command','/wave '+(goal.paused?'resume ':'pause ')+goal.waveId+' --seen '+goal.controlRevision);};
   const riskCount=scoped.filter(t=>t.attention || ['awaiting_human','awaiting_review'].includes(t.status)).length;
   const overview=panel==='tasks' && goal && height>=4 ? [
     [goal.label,riskCount?'待处理 '+riskCount+' 项 (!)':'',goal.history,goal.title,goal.exceptions?'验收例外 '+goal.exceptions:''].filter(Boolean).join(' · '),
+    (goal.paused&&goal.active?'仍在执行 '+goal.runningMembers.join('、')+' · ':'')+
     '已交付 '+goal.delivered+'/'+goal.total+' · 活跃 '+goal.active+'/'+goal.members+
       ' · 等待 '+goal.waiting+' · '+goalTime(goal,tasks,state.activity,now),
   ] : [];
   const historyRows=panel==='tasks'&&split&&panelRequest ? Math.min(6,Math.floor(height/3)) : 0;
   const listHeight=height-overview.length-historyRows;
+  const quiet=(t:typeof current)=>t?.status==='running' && now-(state.activity?.[t.assignee]?.at??t.activity?.at??t.updatedAt)>=120_000;
   const age = (at:number) => {
     const s=Math.max(0,Math.floor((now-at)/1000));
     return s<60 ? s+'s' : Math.floor(s/60)+'min';
   };
   const tools = live && !('waiting' in live) ? live.tools : undefined;
   const firstTool = tools?.running[0];
-  const liveText = live && [live.agentId!==focus && live.agentId, live.phase,
+  const liveText = live && [live.agentId!==focus && live.agentId,
+    !live.waiting && now-live.at>=120_000?'无新进展 · 上次 '+live.phase:live.phase,
     firstTool && firstTool.label+' '+age(firstTool.startedAt)+(tools!.count>1?' · 并行 '+tools!.count+' 项':''),
     firstTool?.outputAt!=null && '上次输出 '+age(firstTool.outputAt)+' 前',
     !('waiting' in live) && age(live.at)+' 前有活动',
@@ -315,6 +322,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   ] : task ? [
     task.title,
     '状态  ' + taskLabel(task) + ' · ' + task.assignee,
+    ...(quiet(task)?['已超过 2 分钟无新进展，尚未收到结束回执。']:[]),
+    ...(task.steerPending?['插话送达待确认，避免重复发送。']:[]),
     ...(task.queueReason ? [task.queueReason] : []),
     ...(task.resource ? ['资源  ' + task.resource.name + ' · ' + (task.resource.access==='shared'?'共享':'独占') +
       (task.resource.held?' · 占用中':' · 未占用')] : []),
@@ -484,6 +493,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       setWave(input==='0'?'':waves[(i+(input===']'?1:-1)+waves.length)%waves.length]);
       setCursor(0);setPicked('');setPage(0);return;
     }
+    if (panel==='tasks' && input==='z' && goal?.open) {controlGoal();return;}
     if (panel==='tasks'&&input==='!') {
       const todo=tasks.filter(t=>t.attention||['awaiting_human','awaiting_review'].includes(t.status));
       const next=todo[(todo.findIndex(t=>t.taskId===current?.taskId)+1)%todo.length];
@@ -612,16 +622,16 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       <Box height={listHeight}>
         <Box width={split?Math.floor(width*0.49):width} flexDirection="column">
           {visibleTasks.slice(offset,offset+listHeight).map(t => {
-            const tone=t.attention?'yellow':t.status==='succeeded'?'green':t.status==='running'?'cyan':t.status==='failed'?'red':'yellow';
+            const tone=t.attention||quiet(t)?'yellow':t.status==='succeeded'?'green':t.status==='running'?'cyan':t.status==='failed'?'red':'yellow';
             const on=visibleTasks[chosen]===t;
             const indent=Math.min(6,depth.get(t.taskId)??0);
             return item(t.taskId,()=>{setPicked(t.taskId);openTask(t.taskId);},
               <Text wrap="truncate-end" bold={on}><Text color="cyan">{on?'› ':'  '}</Text>
-                {'  '.repeat(indent)}{indent?'└ ':''}<Text color={tone}>{t.attention?'! ':''}{taskLabel(t)}</Text>
+                {'  '.repeat(indent)}{indent?'└ ':''}<Text color={tone}>{t.attention?'! ':''}{quiet(t)?'无新进展':taskLabel(t)}</Text>
                 {'  '+t.assignee+'  '+oneLine(t.title)}</Text>);
           })}
         </Box>
-        {split&&current&&<ExecutionPreview task={current} data={inspect.data} rows={listHeight}
+        {split&&current&&<ExecutionPreview task={current} stale={quiet(current)} data={inspect.data} rows={listHeight}
           width={width-Math.floor(width*0.49)}/>}
       </Box>
       {historyRows>0 && <Box flexDirection="column" height={historyRows}>
@@ -703,7 +713,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const breaks = draft?.text.split('\n').length ?? 1;
   const hints: Array<readonly [string, string]> = draft ? [['Enter', '发送' + (breaks > 1 ? '（' + breaks + ' 行）' : '')],
     ['Alt+Enter', '换行'], ['Esc', '取消'], ['Ctrl+U', '清空']] :
-    panel === 'tasks' ? [['↑↓','选择'],['Enter','详情'],['[ ]','目标'],['0','全部'],['!','待办'],['P','偏好'],['x','核对'],['g','对话'],['Esc','返回']] :
+    panel === 'tasks' ? [['↑↓','选择'],['Enter','详情'],...(goal?.open?[['z',goalVerb] as const]:[]),['[ ]','目标'],['0','全部'],['!','待办'],['P','偏好'],['x','核对'],['g','对话'],['Esc','返回']] :
     panel === 'task' ? [['x','核对与来源'],['g','对话'],...(task?.deliveryState ? [['Enter', '查看交付'] as const] : []), ['PgUp/PgDn', '浏览'], ['Esc', '返回']] :
     panel === 'help' || panel === 'request' ? [['PgUp/PgDn', '浏览'], ['Esc', '返回']] :
     panel === 'profiles' ? [['1-' + Math.min(9, presets.length || 1), '选择预设'], ['Esc', '返回']] :
@@ -785,6 +795,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
             {tab('chat', width < 48 ? '对话' : '1 对话')}
             {tab('tasks', width < 48 ? '任务' : '2 任务')}
             {tab('model', width < 48 ? '模型' : '3 模型')}
+            {panel==='tasks' && goal?.open && width>44 && button('z '+goalVerb,controlGoal)}
             {panelRequest && width>65 && panel==='tasks' && button('P 项目偏好',()=>showMenu('prefs'))}
             <Box flexGrow={1} />
             <Box height={1} columnGap={2}>

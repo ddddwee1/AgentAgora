@@ -348,7 +348,7 @@ export class WaveTracker {
 
     // Rule D: MUST NOT report succeeded/completed while ANY task (required OR optional) is still non-terminal!
     if (nonTerminalTasks.length > 0) {
-      const allPaused = nonTerminalTasks.every(t => t.status === 'paused');
+      const allPaused = this.store.goalControl(waveId).paused || nonTerminalTasks.every(t => t.status === 'paused');
       const liveStatus: WaveStatus = allPaused ? 'paused' : 'running';
       return finish(liveStatus, allPaused ? 'paused' : 'in_progress', allPaused ? exit.AWAITING_HUMAN : exit.FAILED);
     }

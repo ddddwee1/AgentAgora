@@ -6,12 +6,12 @@ import { createInterface } from 'node:readline';
 import type { ActorKey, ConcurrencyConfig, DaemonRpcRequest } from '@agora/protocol';
 import { DaemonRpcRequestSchema, formatUserActorKey } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, UserWorkspace, EntityNotFoundError,
+  type AgoraOrchestrator, UserWorkspace, EntityNotFoundError, goalDirective, submissionControl,
   GlobalDirectoryLockCoordinator, TurnScheduler,
 } from '@agora/core';
 import { AgentTokenAuthority, createStdioMcpServerSpec, RoleScopedMcpRouter } from '@agora/mcp-server';
 import { hasProof, newChallenge, prepareProofs, withdrawProof } from './operator-proof.js';
-import { routeWorkspace } from './workspace-routes.js';
+import { routeWorkspace, workspaceSubmission } from './workspace-routes.js';
 
 /** A connection may operate the daemon only after it has proved that it runs outside an engine sandbox. */
 type Peer = { operator: boolean; challenge?: string; socket:Socket; attached?:string; scopes:Map<string,string> };
@@ -449,9 +449,17 @@ export class AgoraDaemonServer {
       // Nothing has happened yet, so the client can offer the same request again.
       const busy = (message: string) => { throw Object.assign(new Error(message), { code: 'NOT_ACCEPTED', statusCode: 503 }); };
       if (this.staged && req.method !== 'workspace.snapshot') busy('新版本正在自检，请稍后重试');
-      if (this.drainId && !['workspace.snapshot','workspace.attach','workspace.status','workspace.events_page',
-        'wave.summary','wave.cancel','task.cancel','approval.decide','user_input.answer','mcp.tools_call','mcp.tools_list'].includes(req.method)) {
-        busy('正在升级，暂停接收新任务。仍可处理当前轮次的审批。');
+      if (this.drainId) {
+        // Never start a model during drain. Only accept a complete user control
+        // request, plus the connection/receipt operations needed to deliver it.
+        const directive=req.method==='workspace.submit' && typeof p.text==='string' ?
+          submissionControl(workspaceSubmission(p)) :
+          req.method==='workspace.message' && p.agentId==='chief' && typeof p.text==='string' ? goalDirective(p.text) : undefined;
+        const op=req.method==='wave.control'?p.action:directive?.action;
+        const opening=req.method==='workspace.open' && this.workspaces.has(workspaceId);
+        if (!opening && op!=='pause' && op!=='status' && !['workspace.snapshot','workspace.attach','workspace.status','workspace.events_page',
+          'remote.receipt','wave.summary','wave.cancel','task.pause','task.cancel','approval.decide','user_input.answer','mcp.tools_call','mcp.tools_list'].includes(req.method))
+          busy('正在升级，暂停接收新任务。可暂停目标、查询状态或处理审批，升级后再恢复。');
       }
       counted = true;
       this.requests++;

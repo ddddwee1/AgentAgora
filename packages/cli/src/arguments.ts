@@ -38,6 +38,7 @@ const commands: Readonly<Record<string, Command>> = {
   task: { values: ['message','seen','decisions','before'], switches: ['run'] },
   prefs: { values: ['project','expected','scope'], switches:['global'] },
   status: { values: ['wave'] },
+  wave: { values: ['seen'] },
   cancel: {},
   approve: {},
   deny: {},

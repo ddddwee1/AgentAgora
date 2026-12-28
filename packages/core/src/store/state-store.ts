@@ -201,21 +201,22 @@ export class WorkspaceStateStore extends SqlStore {
   /** Captures a consistent point-in-time snapshot (`snapshotSeq = N`) for `agora attach` catch-up. */
   buildSnapshot(scheduler: PoolStatusSnapshot, residentAgentIds: readonly string[] = [],
     view?: 'tui' | 'refresh', queueReason?: (task:StoredTask)=>string|undefined,
-    resumeOwner?: (task:StoredTask)=>boolean,activeOperation?:(id:string)=>boolean): WorkspaceSnapshot {
+    resumeOwner?: (task:StoredTask)=>boolean,activeOperation?:(id:string)=>boolean,
+    heldMembers?:(waveId:string)=>{running:string[];uncertain:string[]}): WorkspaceSnapshot {
     return this.readSnapshot(() => {
       const snapshotSeq = this.getLatestWorkspaceSeq();
       const outputRows = view === 'refresh' ? [] : this.db.prepare(
         "SELECT workspace_seq, event_type, payload_json, created_at FROM events " +
-        "WHERE workspace_id = ? AND workspace_seq <= ? AND event_type IN ('turn.message_final', 'turn.terminal') " +
+        "WHERE workspace_id = ? AND workspace_seq <= ? AND event_type IN ('turn.message_final', 'turn.terminal', 'wave.control_report') " +
         "ORDER BY workspace_seq DESC LIMIT 400").all(this.workspaceId, snapshotSeq);
 
       // Replay in order so the latest explicit message replaces preliminary progress.
       const byTurn = new Map<string, TurnFinalOutputSummary>();
       for (const row of outputRows.reverse()) {
         const p = JSON.parse(String(row.payload_json)) as Record<string, unknown>;
-        const turnId = String(p.turnId ?? '');
+        const turnId = row.event_type==='wave.control_report' ? 'wave-control:'+row.workspace_seq : String(p.turnId ?? '');
         const key = turnId || 'seq:' + row.workspace_seq;
-        const explicit = row.event_type === 'turn.message_final';
+        const explicit = row.event_type === 'turn.message_final' || row.event_type==='wave.control_report';
         const text = visibleReport(String((explicit ? p.text : p.turnError ?? p.finalText) ?? ''), p.taskId);
         if (!text || (!explicit && byTurn.has(key))) continue;
         byTurn.set(key, {
@@ -233,11 +234,16 @@ export class WorkspaceStateStore extends SqlStore {
       const facts = this.deliveryFacts(tasks);
       const panel=this.panelFacts(tasks,activeOperation);
       const held = new Set(this.heldResources().map(r => r.taskId));
+      const steering = new Set(this.db.prepare(`SELECT DISTINCT a.task_id AS id FROM inbox_deliveries d
+        JOIN attempts a ON a.workspace_id=d.workspace_id AND a.attempt_id=d.lease_attempt_id
+        WHERE d.workspace_id=? AND d.status='leased' AND d.turn_lease LIKE 'steer-pending:%'
+        AND a.status='running'`).all(this.workspaceId).map(r=>String(r.id)));
+      const heldGoals=new Map<string, {running:string[];uncertain:string[]}>();
       const titles = new Map(this.db.prepare('SELECT wave_id,cancelled_by_user,substr(goal,1,120) AS title FROM waves WHERE workspace_id=?')
         .all(this.workspaceId).map(r=>[String(r.wave_id), {title:String(r.title),cancelled:!!r.cancelled_by_user}]));
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
         WHERE workspace_id = ? AND (key GLOB 'autoTree:*' OR key GLOB 'usage:*' OR key GLOB 'resource:*'
-          OR key GLOB 'planningCut:*' OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*' OR key GLOB 'checkResult:*')`).all(this.workspaceId)
+          OR key GLOB 'goalControl:*' OR key GLOB 'planningCut:*' OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*' OR key GLOB 'checkResult:*')`).all(this.workspaceId)
         .map(row => [String(row.key), JSON.parse(String(row.value)) as unknown]));
       return {
         workspaceId: this.workspaceId,
@@ -249,6 +255,16 @@ export class WorkspaceStateStore extends SqlStore {
         waves: view ? [] : this.listWaves().map(({ activeIntervalStartedAt: _a, cancelledByUser: _c, ...w }) => w),
         tasks: tasks.map((stored): Task => {
           const { prePauseStatus: _p, pausedAt: _pa, targetDir: _td, helper: _h, ...task } = stored;
+          const control=meta.get('goalControl:'+task.waveId) as Task['goalControl'];
+          if (steering.has(task.taskId)) task.steerPending=true;
+          if (control) {
+            task.goalControl={paused:control.paused,revision:control.revision};
+            if (control.paused && heldMembers && !_h && !heldGoals.has(task.waveId)) {
+              const {running,uncertain}=heldMembers(task.waveId);
+              heldGoals.set(task.waveId,{running,uncertain});
+              Object.assign(task.goalControl,{running,uncertain});
+            }
+          }
           if (panel.waiting.has(task.taskId)) task.waitsFor=panel.waiting.get(task.taskId);
           if (panel.pending.has(task.taskId)) task.attention=panel.pending.get(task.taskId);
           if (_h) {
@@ -282,6 +298,7 @@ export class WorkspaceStateStore extends SqlStore {
           task.progress = meta.get('usage:task:' + task.taskId) as Task['progress'];
           const {artifactId: _id, ...delivery} = facts.get(task.taskId)!;
           Object.assign(task, delivery);
+          if (task.status==='needs_reconciliation') task.turnError=meta.get('turnError:'+task.taskId) as Task['turnError'];
           if (task.status === 'failed') {
             if (!stored.helper && resumeOwner?.(stored)) task.resumeOwner = true;
             task.startupError = meta.get('startupError:' + task.taskId) as Task['startupError'];

@@ -2,17 +2,28 @@ import type {
   ActorKey, DaemonRpcRequest, ApprovalDecision, PersistentWorkspaceEvent, TransientStreamDelta,
 } from '@agora/protocol';
 import {
-  PreferenceRequestSchema, ReviewChoicesSchema, InboxReconcileParamsSchema, ModelChoiceSchema, ProductionEngineKindSchema, ReconcileExecuteParamsSchema,
+  WaveControlSchema, PreferenceRequestSchema, ReviewChoicesSchema, InboxReconcileParamsSchema, ModelChoiceSchema, ProductionEngineKindSchema, ReconcileExecuteParamsSchema,
   WorktreeReconcileParamsSchema,
 } from '@agora/protocol';
 import { randomUUID } from 'node:crypto';
 import {
   allowedChecks, catalogChoice, consult, type AgoraOrchestrator, type InboxDeliveryStatus, type WorktreeOperationPhase, UserWorkspace, validName,
-  confirmLimits, inspectTask, preferences, preferenceOwner, reread, readLibrary, EntityNotFoundError, refuseDiscardedCopy,
+  goalDirective, submissionControl, confirmLimits, inspectTask, preferences, preferenceOwner, reread, readLibrary, EntityNotFoundError, refuseDiscardedCopy,
 } from '@agora/core';
 import { RoleScopedMcpRouter } from '@agora/mcp-server';
 
 type Params = Record<string, unknown>;
+
+// Drain admission and operator checks must see the same request as UserWorkspace.
+export function workspaceSubmission(p:Params) {
+  if (typeof p.text!=='string') throw new Error('消息必须为文本');
+  return {
+    text:p.text, worktree:p.worktree===true, readOnly:p.readOnly===true, ...(p.repoWrite===false && {repoWrite:false}),
+    projectId:typeof p.projectId==='string'?p.projectId:undefined,
+    requestedWorkerIds:p.requestedWorkerIds as string[]|undefined,
+    worker:typeof p.worker==='string'?p.worker:undefined, chief:p.chief===true,
+  };
+}
 
 export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, userWorkspace: UserWorkspace,
   actorKey: ActorKey, commandId: string, router: RoleScopedMcpRouter | undefined,
@@ -119,20 +130,25 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       });
     case 'workspace.submit': {
       if (!local && actorKey==='user:cli') throw new Error('提交用户与来源不符');
+      const input=workspaceSubmission(p);
+      if (p.actorKey!==undefined && submissionControl(input))
+        throw new Error('目标控制必须由操作人直接发起');
       if (p.mode !== undefined || p.review !== undefined) throw new Error('消息自动处理，无需指定模式或验收策略');
       ws.models.refresh();
       return userWorkspace.submit(actorKey, commandId, {
-        text: String(p.text ?? ''),
+        ...input,
         ...(!local && !p.actorKey && typeof p.pairingOrigin==='string' && {pairingOrigin:p.pairingOrigin}),
-        worktree: p.worktree === true, readOnly: p.readOnly === true, ...(p.repoWrite === false && {repoWrite:false}),
-        projectId: typeof p.projectId === 'string' ? p.projectId : undefined,
-        requestedWorkerIds: p.requestedWorkerIds as string[] | undefined,
-        worker: typeof p.worker === 'string' ? p.worker : undefined,
-        chief: p.chief === true,
       });
     }
-    case 'workspace.message':
-      return ws.intervene(actorKey, String(p.agentId), String(p.text ?? ''));
+    case 'workspace.message': {
+      const message=String(p.text??'');
+      const control=p.agentId==='chief' && goalDirective(message);
+      if (control) {
+        if (p.actorKey!==undefined) throw new Error('目标控制必须由操作人直接发起');
+        return ws.controlGoal(actorKey,commandId,control,message);
+      }
+      return ws.intervene(actorKey,String(p.agentId),message);
+    }
     case 'model.default': {
       if (p.scope === undefined) {
         ws.models.refresh();
@@ -234,6 +250,10 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       return { snapshot, missedEvents };
     }
 
+    case 'wave.control': {
+      if (p.actorKey!==undefined || !actorKey.startsWith('user:')) throw new Error('目标控制必须由操作人直接发起');
+      return ws.controlGoal(actorKey,commandId,WaveControlSchema.parse(p));
+    }
     case 'wave.summary': {
       const waveId = String(p.waveId);
       return ws.waveTracker.evaluateWaveSummary(waveId);

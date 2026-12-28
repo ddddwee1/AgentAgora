@@ -148,7 +148,7 @@ export class TurnDispatcher {
   }
 
   private blocked(task: StoredTask) {
-    return userPaused(this.host.store,task) || !!checkConstraints(this.host.store,task) ||
+    return this.host.store.goalControl(task.waveId).paused || userPaused(this.host.store,task) || !!checkConstraints(this.host.store,task) ||
       this.hooks.cancellingTasks.has(task.taskId) || this.host.store.predecessor(task.taskId)?.waiting ||
       ['paused', 'cancelled', 'succeeded', 'needs_reconciliation'].includes(task.status);
   }
@@ -703,6 +703,7 @@ export class TurnDispatcher {
       let limits='';
       const extraInbox = store.transaction(() => {
         const current=required(store.getTask(taskId),'Task',taskId);
+        if (store.goalControl(current.waveId).paused) conflict('WAVE_PAUSED','目标已暂停，保留待派发任务');
         if (current.assignee!==taskBefore.assignee || current.revision!==taskBefore.revision || userPaused(store,current))
           conflict('TASK_CHANGED','任务已暂停或已变化，不能沿用旧派发');
         limits=carriedPrompt(store,current,attemptId,freshSession);
@@ -1229,6 +1230,7 @@ export class TurnDispatcher {
 
     if (input.waveId) {
       const wave = store.getWave(input.waveId);
+      if (store.goalControl(input.waveId).paused) conflict('WAVE_PAUSED','目标已暂停');
       if (wave?.cancelledByUser || cancellingWaves.has(input.waveId))
         conflict('WAVE_CANCELLED', `Wave "${input.waveId}" is cancelled or cancelling`);
     }
@@ -1265,6 +1267,7 @@ export class TurnDispatcher {
         }
         if (input.waveId) {
           const freshWave = required(store.getWave(input.waveId), 'Wave', input.waveId);
+          if (store.goalControl(input.waveId).paused) conflict('WAVE_PAUSED','目标已暂停');
           if (freshWave.cancelledByUser || cancellingWaves.has(input.waveId))
             conflict('WAVE_CANCELLED', `Wave "${input.waveId}" is cancelled or cancelling`);
           waveTracker.recordTurnStarted(input.waveId);
@@ -1340,6 +1343,7 @@ export class TurnDispatcher {
       }
 
       const extraCoordInbox = store.transaction(() => {
+        if (input.waveId && store.goalControl(input.waveId).paused) conflict('WAVE_PAUSED','目标已暂停');
         const latestPrincipal = store.getPrincipal(principal.agentId);
         if (!latestPrincipal?.active) {
           deny(`Agent "${principal.agentId}" became inactive before coordination dispatch`);

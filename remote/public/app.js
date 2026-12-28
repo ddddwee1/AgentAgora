@@ -1356,6 +1356,8 @@ function taskPage(task, back) {
     tools && keyed('tool-activity', div('activityBody',
       ...toolInfo(tools).map(label => el('span', '', label)))),
     question && keyed('question', div('alert warn', icon('chat'), el('span', '', question.summary))),
+    isQuiet(live)&&alert('超过两分钟无新进展，尚未收到结束回执。','warn'),
+    task.steerPending&&alert('插话送达待确认，避免重复发送。','warn'),
     alert(task.queueReason, 'warn'), alert(task.startupError, 'danger'), alert(task.turnError, 'danger'), alert(task.worktree?.issue, 'warn'),
     task.summary && keyed('summary', el('section', 'taskSummary', el('h3', '', task.deliveryState ? '交付摘要' : live?.lastMessageAt ? '上次发言 · ' + ago(live.lastMessageAt) : '最近进展'), markdown(task.summary))),
     body !== title && keyed('whole', el('section', '', el('h3', '', '完整任务'), p(body))),
@@ -1385,7 +1387,8 @@ function taskPage(task, back) {
       (task.status === 'paused'||(executionPage?.taskId===task.taskId && executionPage.recovery?.some(i=>i.paused))) && keyed('resume', command('恢复', 'resume', 'primary')),
       member && keyed('add', button('补充要求', () => { if (selectAgent(task.assignee)) compose('message'); }, 'secondary')),
       keyed('changes', button('项目差异', () => showChanges(task.projectId, task.assignee, here), 'secondary')),
-      !task.attention && !task.resumeOwner && !task.startupError && !task.turnError && keyed('goal',
+      task.goalControl?.paused && goalButton(state.goals?.find(g=>g.waveId===task.waveId)),
+      !task.goalControl?.paused && !task.attention && !task.resumeOwner && !task.startupError && !task.turnError && keyed('goal',
         confirmBtn('继续目标', '继续执行', task.waveId, () => action(['auto', '--wave', task.waveId], 'chief'), 'secondary', undefined, '继续')),
       ...(ACTIVE_STATUSES.has(task.status) ? [keyed('pause', command('暂停', 'pause', 'secondary')), keyed('cancel', command('取消任务', 'cancel', 'secondary danger'))] : []),
     ]))),
@@ -1423,14 +1426,31 @@ function taskGroup(g) {
   node.ontoggle = ({ currentTarget: { open } }) => { if (open === standing) folds.delete(id); else folds.set(id, open); };
   return keyed(id, node);
 }
+function goalButton(goal) {
+  if (!goal?.open || !Number.isSafeInteger(goal.controlRevision)) return;
+  const verb=goal.paused?'恢复目标':'暂停目标';
+  return button(verb,()=>{
+    if (detached||state.offline) return notify('请重新连接后再操作',true);
+    confirmAction(verb,[goal.title,goal.paused?'按原有依赖继续，单独暂停的任务保持暂停。':
+      '停止这个目标的新派发。当前轮次和检查仍会执行到结束，期间可能继续联网。'],()=>{
+      if (detached||state.offline) return notify('请重新连接后再操作',true);
+      action(['wave',goal.paused?'resume':'pause',goal.waveId,'--seen',String(goal.controlRevision)],'chief');
+    },verb);
+  },'secondary');
+}
+
 function executionBoard(goal,rows) {
   const items=executionTree(rows);
   const target=rows.find(t=>t.taskId===selectedTask) || rows.find(t=>t.attention) ||
     rows.find(t=>t.status==='running') || rows[0];
   if (target && (!selectedTask||taskById(selectedTask))) selectedTask=target.taskId;
   const metric=(count,label)=>div('execMetric',el('strong','',count),el('small','',label));
+  const control=goalButton(goal);
   const overview=div('execOverview',
-    div('goalHead',tag(goal.label,goal.exceptions||goal.attention.length||goal.label==='失败'?'warn':'good'),gap(),el('small','',ago(goal.updated)+'更新')),
+    div('goalHead',tag(goal.label,goal.paused||goal.exceptions||goal.attention.length||goal.label==='失败'?'warn':'good'),
+      el('small','',ago(goal.updated)+'更新'),gap(),control),
+    goal.paused&&p(goal.runningMembers?.length?'暂停新派发，仍在执行 · '+goal.runningMembers.join('、'):'暂停新派发，已保留任务进度。','warn'),
+    goal.paused&&goal.uncertainMembers?.length>0&&p('停止状态待核对 · '+goal.uncertainMembers.join('、'),'warn'),
     el('h3','',goal.title),
     goal.criteria&&p('验收 · '+goal.criteria,'muted'),
     div('execMetrics',metric(goal.delivered+' / '+goal.total,'已交付'),metric(goal.active,'活跃成员'),
@@ -1440,11 +1460,11 @@ function executionBoard(goal,rows) {
       ...goal.attention.map(id=>button(briefTitle(taskById(id)?.title||id),()=>focusExecution(id),'link'))));
   const nodes=items.map(({task:t,depth,waits})=>{
     const live=liveOf(t);
-    const info=riskLabel(t)||t.queueReason||live?.phase||t.deliveryLabel;
+    const info=riskLabel(t)||t.queueReason||(isQuiet(live)?'无新进展 · 等待结束回执':live?.phase)||t.deliveryLabel;
     const b=pressable('execNode'+(t.taskId===target?.taskId?' chosen':''),()=>focusExecution(t.taskId),
       div('row',stateIcon(t),el('b','',briefTitle(t.title))),
       div('row',el('span','',name(t.assignee)),gap(),tag(taskLabel(t),taskTone(t)||sectionOf(t))),
-      info&&el('small',t.attention?'warn':'muted',info),
+      info&&el('small',t.attention||isQuiet(live)?'warn':'muted',info),
       el('small','muted',ago(live?.at??t.updatedAt)+'更新'));
     b.setAttribute('aria-pressed',String(t.taskId===target?.taskId));
     const branch=div('execBranch'+(depth?' child':''),b,waits.length>0&&div('execWait','等待',
@@ -1461,7 +1481,9 @@ function executionBoard(goal,rows) {
       div('row',tag(taskLabel(target),taskTone(target)),gap(),el('small','muted','修订 '+target.revision)),
       el('h3','',briefTitle(target.title)),
       p('验收 · '+(target.acceptanceCriteria||'未指定'),'muted'),
-      live&&p(live.phase+' · '+ago(live.at)+'更新'),
+      live&&p((isQuiet(live)?'无新进展，尚无结束回执 · 上次 ':'')+live.phase+' · '+ago(live.at)+'更新',isQuiet(live)?'warn':''),
+      target.steerPending&&p('插话送达待确认，避免重复发送。','warn'),
+      target.turnError&&p(target.turnError,'warn'),
       target.lastCheck&&p('最近检查 · '+target.lastCheck.name+(target.lastCheck.ok?' 通过':' 未通过')),
       target.summary&&p(target.summary.slice(0,320),'execSummary'),
       div('actions',button('任务详情',()=>openTask(target),'primary'),button('与 '+name(target.assignee)+' 对话',()=>selectAgent(target.assignee),'secondary'),
@@ -1939,7 +1961,7 @@ function renderChat(n) {
     const note = quiet ? span(Date.now() - live.at) + '无新活动' : (live.waiting ? '已等 ' : '用时 ') + span(Date.now() - live.since);
     const details = el('details', 'typing activity' + (quiet || live.waiting ? ' quiet' : ''),
       el('summary', '', icon(live.waiting || quiet ? 'clock' : 'spark'), el('b', '', who),
-        el('span', '', live.phase), el('small', '', note), icon('next')),
+        el('span', '', quiet ? '上次进展 · '+live.phase : live.phase), el('small', '', note), icon('next')),
       div('activityBody', quiet && el('span', '', '用时 ' + span(Date.now() - live.since)),
         ...activityInfo(live, state.goal).map((label) => el('span', '', label))));
     details.open = !mobile.matches;
@@ -2303,6 +2325,7 @@ const commandEntries = () => {
     ['工作区状态', '/status'], ['列出所有模型', '/model list'], ['工作副本', '/worktree list'],
     ['搜索共享知识', '/kb search '], ['打开共享知识', '/kb show '],
     ['查看项目改动', '/changes --project ' + project], ['继续目标', '/auto --wave '],
+    ['查看目标状态', '/wave status'], ['暂停目标', '/wave pause '], ['恢复目标', '/wave resume '],
     ['创建 Worker', '/worker add '], ['暂停项目', '/project pause '], ['恢复项目', '/project resume '],
     ['远端实验或临时构建（本地仓库只读）', '/auto --no-repo-write '],
     ['重试缺少交付物的任务', '/task retry '],

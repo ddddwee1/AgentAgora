@@ -677,6 +677,8 @@ export class ParallelWorktrees {
   }
 
   private async advanceNow(wave: StoredWave, signal?: AbortSignal) {
+    const held=()=>this.store.goalControl(wave.waveId).paused;
+    if (held()) return false;
     let waiting = false;
     // A directory waits for a check of its last writer. Work of the same goal stays queued until then, unlike a real conflict.
     const unchecked = (dir?: string) => {
@@ -698,7 +700,7 @@ export class ParallelWorktrees {
       for (const task of pending) {
         attempted.add(task.taskId);
         // Git merged beside the Daemon before this one. The goal may have been cancelled meanwhile, or the task paused.
-        if (signal?.aborted || this.org.worktreeManager.stopped || this.store.getWave(wave.waveId)?.cancelledByUser) return waiting;
+        if (held() || signal?.aborted || this.org.worktreeManager.stopped || this.store.getWave(wave.waveId)?.cancelledByUser) return waiting;
         if (this.store.getTask(task.taskId)?.status !== 'pending') continue;
         const data = this.state(task.taskId);
         if (!data?.approved || !['active', 'draining'].includes(this.store.getProject(task.projectId)?.status ?? '')) continue;
@@ -728,6 +730,7 @@ export class ParallelWorktrees {
           if (await gitHead(wt.worktreePath) !== data.approved || await gitDirty(wt.worktreePath)) throw new Error('副本已不再是审核通过的版本');
           const pm = this.org.policyGate.projectCoordinator(task.projectId);
           const root = wt.repoRoot;
+          if (held()) return waiting;
           const result = await this.org.worktreeManager.mergeWorktree(pm, 'integrate:' + task.taskId + ':' + task.revision, {
             worktreeId: data.id,
             approvedSha: data.approved,
@@ -761,6 +764,7 @@ export class ParallelWorktrees {
     // A task that nobody paused leads the check of a version, and takes the repair if it fails.
     for (const listed of this.store.listTasks({ waveId: wave.waveId }).filter((t) => this.awaitsCheck(t))
       .sort((a, b) => Number(a.status === 'paused') - Number(b.status === 'paused'))) {
+      if (held()) return waiting;
       const data = this.state(listed.taskId);
       const task = this.store.getTask(listed.taskId);
       if (!data || !task || !this.awaitsCheck(task)) continue;
@@ -781,6 +785,7 @@ export class ParallelWorktrees {
           // Git looked beside the Daemon. A writer that took the repository meanwhile is waited for.
           if (this.org.lockManager.inspect(wt.repoRoot)) {waiting=true;continue;}
           const pm=this.org.policyGate.projectCoordinator(task.projectId);
+          if (held()) return waiting;
           await this.org.worktreeManager.cleanupWorktree(pm,'unallocated:'+data.id,{worktreeId:data.id});
           continue;
         } catch (e) {
@@ -815,6 +820,7 @@ export class ParallelWorktrees {
               const tree = this.state(t.taskId);
               return !attempted.has(t.taskId) && !!tree?.approved && this.store.getWorktreeRecord(tree.id)?.repoRoot === root;
             })) { waiting = true; continue; }
+            if (held()) return waiting;
             this.startCheck(key, task, data, root, name, signal);
           } catch (e) {
             if (signal?.aborted) return false;
@@ -829,6 +835,7 @@ export class ParallelWorktrees {
     }
     const batch = this.org.config.runtime.concurrency.execution;
     for (let i = 0; i < ready.length; i += batch) {
+      if (held()) return waiting;
       await Promise.all(ready.slice(i, i + batch).map(async task => {
         const data = this.state(task.taskId)!;
         if (data.prepared && (!data.verify || data.prepared === data.verify)) return;

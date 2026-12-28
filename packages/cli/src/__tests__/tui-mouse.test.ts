@@ -355,6 +355,29 @@ describe('terminal pointer and keyboard', () => {
     expect(t.store.getViewState().focusedLines).toHaveLength(0);
   });
 
+  it('binds goal controls to the selected ID and revision and waits for confirmation',async()=>{
+    const t=await terminal();
+    const goal=(paused:boolean,revision:number)=>({...t.snapshot,tasks:[{
+      taskId:'t1',waveId:'wave-abcd',projectId:'api',workspaceId:'demo',title:'检查',required:true,
+      assignee:'api/tester',status:'running' as const,acceptanceCriteria:'用例通过',revision:1,createdAt:1,updatedAt:1,
+      goalControl:{paused,revision,running:['api/tester']},activity:{phase:'正在回复',since:1,at:1},steerPending:true,
+    }]});
+    t.store.mergeAuthoritativeSnapshot(goal(false,0));
+    await t.type('2');
+    expect(t.frame().join('')).toContain('无新进展');
+    await t.type('z');
+    expect(t.send).not.toHaveBeenCalled();
+    await t.click('发送');
+    expect(t.send).toHaveBeenCalledWith('/wave pause wave-abcd --seen 0','chief');
+    t.store.mergeAuthoritativeSnapshot(goal(true,1));
+    await t.type('2');
+    expect(t.frame().join('')).toContain('暂停中');
+    expect(t.frame().join('')).toContain('仍在执行 api/tester');
+    await t.click('z 恢复目标');
+    await t.click('发送');
+    expect(t.send).toHaveBeenLastCalledWith('/wave resume wave-abcd --seen 1','chief');
+  });
+
   it('opens task details without adding chat noise and requires confirmation to pause', async () => {
     const t = await terminal();
     t.store.mergeAuthoritativeSnapshot({ ...t.snapshot, tasks: [{

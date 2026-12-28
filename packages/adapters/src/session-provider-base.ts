@@ -571,7 +571,7 @@ export abstract class StdioSessionProviderBase<
     // Closing the session can already end their parent, and an orphan is no longer found below the engine.
     const active = session.activeTurn;
     const { pid } = session.transport;
-    const list = async () => active && active.state !== 'ended' && pid ? descendants(pid) : [];
+    const list = async () => active && (active.state !== 'ended' || session.reconciliationRequired) && pid ? descendants(pid) : [];
     const before = await list();
     await this.beforeCloseTransport(session);
     const after = await list();

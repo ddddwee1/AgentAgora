@@ -1,6 +1,7 @@
 import { preferenceOwner } from './knowledge/preferences.js';
 import { verifyRegistration, type Verification } from './knowledge/verification.js';
 import { command } from './store/command.js';
+import { controlGoal, describeGoal, goalStatus } from './runtime/goal-control.js';
 import { required, invalid, conflict, deny, fields } from './support.js';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -307,7 +308,7 @@ export class AgoraOrchestrator {
     return { generationId:this.store.getSetting<string>('reset.generation')??'initial',
       ...this.store.buildSnapshot(scheduler, residentAgentIds, view, task=>driver.queueReason(task),
       task=>interruptedOwner(this.store,task.waveId)?.owner.taskId===task.taskId,
-      id=>this.worktreeManager.isOperationActive(id)), activeReorg: this.evolution.summary(), models: this.models.list(), profiles: this.models.profiles() };
+      id=>this.worktreeManager.isOperationActive(id),waveId=>goalStatus(this,waveId)[0]!), activeReorg: this.evolution.summary(), models: this.models.list(), profiles: this.models.profiles() };
   }
 
   /** Hibernates idle Worker sessions past `idleHibernateSec` (or custom threshold); woken transparently on next turn/resume. */
@@ -577,6 +578,10 @@ export class AgoraOrchestrator {
       [...this.sessions.activeCoordinationExecutions.values()].find(e => e.agentId === agentId)?.waveId;
   }
 
+  get inChiefChat() {
+    return !!this.conversation;
+  }
+
   get userConversationActive() {
     return !!this.conversation && !this.conversation.readOnly;
   }
@@ -610,13 +615,14 @@ export class AgoraOrchestrator {
     const projects = this.team.routing();
     const action = (readOnly ? '本次只读。' : '仅保存共享文档用 agora_board。明确要求修改其他文件时，第一步调用 agora_collaborate(action="delegate",agent="chief",text=完整目标及已定选择)，随即结束本轮。检查验证留给执行轮。') +
       '讨论直接回答。仅按需查资料。找人用 agora_collaborate，ask 和 review 同轮答复收齐后自动接回你完成原请求。仅用户只想看对方原文且无需你继续时用 ask 加 wait:false。delegate 委派。必需结果设 required:true。';
+    const control='核实跨对话暂停情况用 agora_context(view="goals")，只报告实际状态。用户可直接发送“暂停目标 wave-ID”或“恢复目标 wave-ID”。多个目标先列出选项。不能用成员留言代替暂停。';
     const owner=preferenceOwner(actor,pairingOrigin);
     this.conversation = { agentId, goal, waveId, readOnly, owner };
     try {
       const result = await this.dispatchCoordinationTurn(agentId, {
         readOnly, owner,
         scopes: ['root', 'council'],
-        prompt: fresh => '[CHAT] ' + action + ' Projects=' + JSON.stringify(projects) + '\n' +
+        prompt: fresh => '[CHAT] ' + action + control + ' Projects=' + JSON.stringify(projects) + '\n' +
           (fresh && actor ? this.priorExchange(agentId,actor,goal) : '') + '当前用户消息\n' + goal,
       });
       if (result.terminalEvent.type === 'turn.completed' && this.store.getWave(waveId)) {
@@ -906,8 +912,14 @@ export class AgoraOrchestrator {
     const pending='steer-pending:'+exec.turnId;
     const target={messageId,recipientAgentId:agentId};
     const attemptId='attemptId' in exec && typeof exec.attemptId==='string' ? exec.attemptId : undefined;
-    if (!this.store.leaseSpecificInboxDelivery({...target,scope,generation,turnLease:pending,
-      leaseAttemptId:attemptId??'coord:'+exec.turnId})) return queued;
+    const update=()=>this.store.appendEvent('inbox.steer_changed',{agentId,attemptId});
+    const leased=this.store.transaction(()=>{
+      const lease=this.store.leaseSpecificInboxDelivery({...target,scope,generation,turnLease:pending,
+        leaseAttemptId:attemptId??'coord:'+exec.turnId});
+      if (lease && attemptId) update();
+      return lease;
+    });
+    if (!leased) return queued;
     let result:SteerTurnResult;
     try {
       result=await exec.provider.steerTurn(exec.hostSessionId,exec.turnId,d.body,{awaitDelivery:true});
@@ -934,6 +946,7 @@ export class AgoraOrchestrator {
         this.store.promoteInboxDeliveryLease({...target,fromTurnLease:pending,toTurnLease:accepted?exec.turnId:pending,
           nextStatus,outcomeNote:nextStatus==='unknown'?note:null});
       }
+      if (attemptId) update();
       return this.store.getInboxDelivery(messageId,agentId);
     });
     if (delivery?.status==='leased'||delivery?.status==='confirmed') return {...receipt,status:'accepted' as const};
@@ -1141,6 +1154,36 @@ export class AgoraOrchestrator {
     return null;
   }
 
+  liveGoalMembers(waveId:string) {
+    const members=this.sessions.executions(waveId).map(e=>e.agentId);
+    if (this.conversation?.waveId===waveId) members.push(this.conversation.agentId);
+    return members;
+  }
+
+  controlGoal(actor:ActorKey, commandId:string, input:import('@agora/protocol').WaveControl, message?:string) {
+    if (input.action==='resume' && (this.draining||this.shuttingDown)) conflict('UPGRADING','升级期间暂不能恢复目标');
+    return controlGoal(this,actor,commandId,input,message);
+  }
+
+  // A driver still finishing a pause must exit before another can own this wave.
+  // An active driver sees the changed gate when it wakes and usually continues itself.
+  continueGoal(waveId:string, revision:number) {
+    const run = () => {
+      if (this.shuttingDown || this.draining) return;
+      const state=this.store.goalControl(waveId);
+      const wave=this.store.getWave(waveId);
+      if (state.revision!==revision || state.paused || !wave || wave.cancelledByUser ||
+          ['failed','succeeded','partial_success','cancelled'].includes(wave.status)) return;
+      void this.runWave(waveId).catch(()=>{
+        if (!this.shuttingDown) this.store.appendEvent('wave.control_report',{waveId,agentId:'chief',
+          text:'目标恢复执行失败，请检查执行面板 · '+waveId});
+      });
+    };
+    const active=this.activeWaveRuns.get(waveId);
+    if (!active) run();
+    else void active.promise.then(summary=>{if (summary.status==='paused') run();},()=>{});
+  }
+
   hasLiveExecutionsForWave(waveId: string): boolean {
     return this.sessions.executions(waveId).length > 0;
   }
@@ -1238,7 +1281,7 @@ export class AgoraOrchestrator {
 
   canResumeAfterUpgrade(waveId: string) {
     const wave = this.store.getWave(waveId);
-    if (!wave || wave.cancelledByUser || wave.status !== 'running') return false;
+    if (!wave || wave.cancelledByUser || wave.status !== 'running' || this.store.goalControl(waveId).paused) return false;
     if (this.models.holds.some(h => h.waveId === waveId)) return false;
     const tasks = this.store.listTasks({ waveId });
     if (tasks.some(t => ['needs_reconciliation', 'awaiting_human'].includes(t.status))) return false;
@@ -1260,6 +1303,14 @@ export class AgoraOrchestrator {
         this.store.setSetting('kb.input:'+waveId,undefined);
       cleanScratch(this.store, waveId);
       this.retireTemporary(waveId);
+      const hold=this.store.goalControl(waveId);
+      if (hold.paused && hold.notify) {
+        const goal=goalStatus(this,waveId)[0]!;
+        if (!goal.running.length) this.store.transaction(()=>{
+          this.store.setSetting('goalControl:'+waveId,{...hold,notify:false});
+          this.store.appendEvent('wave.control_report',{waveId,agentId:'chief',text:describeGoal(goal)});
+        });
+      }
       return summary;
     }).finally(() => {
       if (this.activeWaveRuns.get(waveId)?.promise === promise) {

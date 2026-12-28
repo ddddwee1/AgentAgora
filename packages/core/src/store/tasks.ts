@@ -26,6 +26,12 @@ export abstract class TasksStore extends SqlStore {
     return this.one('waves', { waveId });
   }
 
+  // A goal hold gates dispatch independently of the status of any one task.
+  goalControl(waveId: string) {
+    return this.getSetting<{paused: boolean; revision: number; notify?: boolean}>('goalControl:' + waveId)
+      ?? { paused: false, revision: 0 };
+  }
+
   waitingWaves() {
     return this.db.prepare(`SELECT DISTINCT t.wave_id FROM tasks t JOIN workspace_settings s
       ON t.workspace_id=s.workspace_id AND (s.key='afterWave:'||t.task_id OR s.key='kb.input:'||t.wave_id)

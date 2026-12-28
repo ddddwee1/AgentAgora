@@ -1,4 +1,4 @@
-import { assessmentPage, hasExchange } from '@agora/core';
+import { assessmentPage, goalStatus, hasExchange } from '@agora/core';
 import { createHash, randomUUID } from 'node:crypto';
 import type { AgentPrincipal } from '@agora/protocol';
 import { formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
@@ -56,7 +56,7 @@ export class RoleScopedMcpRouter {
     if (!task) {
       if (this.idleConsultations(principal)) return sessionCatalog(role,'consult');
       return sessionCatalog(role,role === 'worker' ? 'idle' : 'normal',{
-        offline, configure:this.managesTeam(role), frozen, saveDocument:org.canSaveDocument(agentId), exchange:hasExchange(),
+        offline, goals:org.inChiefChat, configure:this.managesTeam(role), frozen, saveDocument:org.canSaveDocument(agentId), exchange:hasExchange(),
       });
     }
     const parallel = org.parallel.state(task.taskId);
@@ -131,6 +131,12 @@ export class RoleScopedMcpRouter {
           throw new PolicyForbiddenError('读取报告时请单传 taskId 或 evidenceRef，可附 offset 和 limit');
         const lookup=args.evidenceRef!==undefined || args.taskId!==undefined;
         const view=args.view==='results' && lookup ? undefined : args.view;
+        if (view === 'goals') {
+          if (principal.role!=='chief' || execution || !org.inChiefChat ||
+              Object.keys(args).some(k=>!['view','commandId'].includes(k)))
+            throw new PolicyForbiddenError('只有用户与 Chief 的直接对话可查看跨目标控制状态');
+          return {goals:goalStatus(org),control:'实际暂停和恢复由用户在对话中直接发送“暂停目标 wave-ID”或“恢复目标 wave-ID”。'};
+        }
         if (view === 'resources') {
           return {holders:store.heldResources().filter(r => principal.role==='chief' || r.projectId===principal.projectId)};
         }
