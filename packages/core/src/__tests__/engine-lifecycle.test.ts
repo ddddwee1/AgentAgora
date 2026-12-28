@@ -68,7 +68,7 @@ describe('engine start', () => {
   it('releases optional advice whose engine is still starting without stalling the process', async () => {
     const { engine, org, store, task, status } = workspace();
     store.createWave({ waveId: 'w', goal: 'g' });
-    task('owner', 'w', { readOnly: true });
+    task('owner', 'w', { repoWrite: false });
     let advice = '';
     org.subscribe({ onPersistentEvent: (event) => {
       if (event.eventType !== 'turn.started' || advice) return;
@@ -124,11 +124,11 @@ describe('engine start', () => {
     // The sibling runs until the test lets it end. It also ends once the test folder is gone.
     const done = join(dir, 'slow-done');
     engine.plan({ run: 'while [ ! -e ' + done + ' ] && [ -d ' + dir + ' ]; do sleep 0.05; done' });
-    task('slow', 'w', { assignee: 'core/b', readOnly: true });
+    task('slow', 'w', { assignee: 'core/b', repoWrite: false });
     const run = org.runWave('w');
     await vi.waitFor(() => expect(engine.turns()).toHaveLength(1), patience);
     engine.plan({ failStart: true });
-    task('retried', 'w', { readOnly: true });
+    task('retried', 'w', { repoWrite: false });
     store.appendEvent('task.created', { taskId: 'retried', waveId: 'w', background: true });
     await vi.waitFor(() => expect(store.listAttempts('retried').length).toBeGreaterThan(1), patience);
     engine.plan({});

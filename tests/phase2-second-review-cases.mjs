@@ -330,13 +330,20 @@ test('36 审批到期无需手动调用 sweepTimeouts，等待中的唯一 Worke
   const pending = Promise.withResolvers();
   let decision = null;
   const a = env.app({
-    clock: SystemClock, runtime: { defaultPermissionMode: 'plan' }, options: { approvalTimeoutMs: 30 },
+    clock: SystemClock, options: { approvalTimeoutMs: 30 },
     onTurn: async ctx => {
       const p = ctx.waitForApproval(1, 'test approval');
       pending.resolve();
       decision = await p;
     },
   });
+  // 引擎拒收自动给出的许可，这项审批才会留给用户。
+  const respond = a.mock.respondApproval.bind(a.mock);
+  let refused = false;
+  a.mock.respondApproval = async (...args) => {
+    if (!refused) { refused = true; return 'unmatched_option'; }
+    return respond(...args);
+  };
   a.task();
   const run = cli(await env.serve(a.orch), 'auto', '--wave', 'wave');
   await pending.promise;

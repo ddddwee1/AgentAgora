@@ -278,7 +278,7 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   }
   if (args[0] === 'changes' && result.projectId) return changesText(result);
   if (args[0] === 'task' && args[1] === 'scratch' && result.repoWrite === false)
-    return args[2] + ' · 本地仓库只读';
+    return args[2] + ' · 改用独立临时目录，不改本地仓库';
   if (args[0] === 'task' && args[1] === 'pause' && typeof result.paused === 'boolean') {
     return args[2] + (result.paused ? ' · 已暂停' : ' · 当前状态无法暂停');
   }
@@ -346,14 +346,12 @@ export function goalTime(g:NonNullable<ReturnType<typeof goalOverview>>,tasks:re
 }
 
 /**
- * Who asks, and the rest of the request word for word. Only the opening `member · ` and the read-only notice are taken
- * off: a command of several lines may hold any words, so nothing else of it is read as a label.
+ * Who asks, and the rest of the request word for word. Only the opening `member · ` is taken off: a command of several
+ * lines may hold any words, so nothing else of it is read as a label.
  */
 export function approvalParts(summary = '', members: readonly string[] = []) {
   const [first = '', ...rest] = summary.split('\n');
   const parts = first.split(' · ');
-  const outside = parts[0] === '只读会话申请在沙箱外执行';
-  if (outside) parts.shift();
   const member = parts.length > 1 && members.includes(parts[0]!) ? parts.shift()! : '';
-  return { outside, member, text: [parts.join(' · '), ...rest].join('\n') };
+  return { member, text: [parts.join(' · '), ...rest].join('\n') };
 }

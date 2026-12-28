@@ -33,7 +33,7 @@ function fixture(onTurn:(id:string, call:Call, prompt:string, cancelled:()=>bool
   const router = new RoleScopedMcpRouter(org,auth);
   onTestFinished(async () => { await org.shutdown(); rmSync(root,{force:true,recursive:true}); });
   const user = new UserWorkspace(org);
-  return {org,turns,errors,mock,user,root,auth,router,run:(text:string, readOnly=false) => user.submit('user:local','run',{text,readOnly,chief:true})};
+  return {org,turns,errors,mock,user,root,auth,router,run:(text:string) => user.submit('user:local','run',{text,chief:true})};
 }
 
 it('intercepts an explicit pause while Chief is busy and never converts a question into a command', async()=>{
@@ -80,7 +80,7 @@ it('lets Chief query a different goal in a user conversation without granting a 
   expect(store.goalControl(waveId).paused).toBe(false);
 });
 
-it('pages readable results by task, keeps the review focus read-only and requires an independent reviewer', async()=>{
+it('pages readable results by task, names the review focus and requires an independent reviewer', async()=>{
   let source='',ref='',count=0;
   const a=fixture((id,call,prompt)=>{
     if(id==='main/reader'){
@@ -115,23 +115,27 @@ it('pages readable results by task, keeps the review focus read-only and require
   expect(a.errors).toEqual([]);
   expect(result).toMatchObject({status:'succeeded'});
   const review=a.org.store.listTasks().find(t=>t.assignee==='main/reader');
-  expect(review).toMatchObject({readOnly:true,targetDir:null,acceptanceCriteria:'inspect',
+  expect(review).toMatchObject({targetDir:null,acceptanceCriteria:'inspect',
     helper:{focusDir:realpathSync(join(a.root,'front')),reviewOf:{taskId:source,evidenceRef:ref,author:'main/author'}}});
 });
 
-it('runs a nested read-only team sequentially with one worker slot', async () => {
+it('lets a reviewer hand out experiments but no work in the repository, with one worker slot', async () => {
   const a = fixture((id, call, prompt) => {
     if (prompt.includes('acceptedResults=')) return;
+    if (id === 'chief') return void call('review',{agent:'a',text:'inspect'});
+    expect(a.org.store.listDirectoryLocks()).toEqual([]);
     if (id === 'main/b') return;
-    const agent = id === 'chief' ? 'a' : 'b';
-    expect(() => call('review',{agent,fix:true,text:'edit'})).toThrow();
-    call('delegate',{agent,text:'inspect'});
+    const task = {agent:'b',text:'try it'};
+    expect(() => call('review',{...task,fix:true})).toThrow(/协作修复/);
+    for (const scope of [{repoWrite:true},{worktree:true},{scopeDir:'front'}]) expect(() => call('delegate',{...task,...scope})).toThrow();
+    expect(() => call('delegate',{...task,readOnly:true})).toThrow(/readOnly 已移除/);
+    call('delegate',task);
   });
-  const result = await a.run('read only',true);
+  const result = await a.run('review');
   expect(a.errors).toEqual([]);
   expect(result).toMatchObject({status:'succeeded'});
   expect(a.turns).toEqual(['chief','main/a','main/b','main/a','chief']);
-  expect(a.org.store.listTasks().every(t=>t.readOnly)).toBe(true);
+  expect(a.org.store.listTasks().find(t=>t.assignee==='main/b')).toMatchObject({repoWrite:false,targetDir:null});
   expect(a.org.store.listPrincipals().filter(p=>p.active && p.tenure==='ephemeral')).toEqual([]);
 });
 
@@ -185,7 +189,7 @@ it('routes members across logical projects sharing one physical checkout, includ
       expect(() => call('ask',{agent:'core/research',text:'cycle'})).toThrow();
     }
   },'core: {rootDir: "."}\n  web: {rootDir: "."}');
-  await a.run('coordinate',true);
+  await a.run('coordinate');
   expect(a.errors).toEqual([]);
   expect(a.turns).toEqual(['chief','core/research','web/research','core/research','chief']);
 });
@@ -278,13 +282,13 @@ it('fails the waiting parent if a mandatory advisor fails', async () => {
   expect(a.org.store.listTasks().map(t=>t.status)).toEqual(['failed','failed']);
 });
 
-it.each([false,true])('offers and enforces explicit shared sync for a writing Chief only, readOnly=%s',async readOnly=>{
+it.each([false,true])('offers and enforces explicit shared sync for a Chief with the repository only, repoWrite=%s',async repoWrite=>{
   const a=fixture(async(id,call,prompt)=>{
     if(prompt.includes('acceptedResults='))return;
     const token=a.auth.issue(a.org.store.getPrincipal(id)!);
     const library=a.router.listToolsForToken(token).find(t=>t.name==='agora_library')!;
     const sync=(extra={})=>a.router.callTool(token,'agora_library',{action:'sync',...extra});
-    const canSync=id==='chief' && !readOnly;
+    const canSync=id==='chief' && repoWrite;
     expect(JSON.stringify(library.inputSchema).includes('"sync"')).toBe(canSync);
     if (canSync) {
       await expect(sync({scope:'project'})).rejects.toThrow(/共享库/);
@@ -297,7 +301,7 @@ it.each([false,true])('offers and enforces explicit shared sync for a writing Ch
   vi.stubEnv('AGORA_HOME',home);
   onTestFinished(()=>{vi.unstubAllEnvs();rmSync(home,{recursive:true,force:true});});
   mkdirSync(join(a.root,'.agora','knowledge'),{recursive:true});
-  expect(await a.run('check library',readOnly)).toMatchObject({status:'succeeded'});
+  expect(await a.user.submit('user:local','run',{text:'check library',chief:true,repoWrite})).toMatchObject({status:'succeeded'});
   expect(a.errors).toEqual([]);
 });
 
@@ -327,12 +331,12 @@ it('invites GPT and Gemini reviewers with one request, then resumes the Chief wi
       {agentId:'main/gemini',engineKind:'agy-acp',model:'gemini-4-neon-xhigh',effort:'xhigh'},
     ]});
   });
-  const result = await a.run('design and ask two reviewers',true);
+  const result = await a.run('design and ask two reviewers');
   expect(a.errors).toEqual([]);
   expect(result).toMatchObject({status:'succeeded'});
   expect(calls).toHaveLength(1);
   expect(a.turns).toEqual(['chief','main/gpt','main/gemini','chief']);
-  expect(a.org.store.listTasks().every(t=>t.required && t.readOnly)).toBe(true);
+  expect(a.org.store.listTasks().every(t=>t.required)).toBe(true);
   expect(a.org.store.listPrincipals().filter(p=>p.active && p.tenure==='ephemeral')).toHaveLength(0);
 });
 
@@ -368,7 +372,7 @@ it('bounds cross-root questions and notes by default with just one slot', async 
   expect(a.errors).toEqual([]);
   expect(result).toMatchObject({status:'succeeded'});
   expect(a.turns).toEqual(['front/alice','back/bob','front/alice']);
-  expect(a.org.store.listTasks().filter(t=>t.projectId==='back').every(t=>t.readOnly)).toBe(true);
+  expect(a.org.store.listTasks().filter(t=>t.projectId==='back')).toMatchObject([{targetDir:null,helper:{action:'ask'}}]);
 });
 
 it('resolves a model-only invite and returns the same member without an extra setup turn', async () => {
@@ -398,7 +402,7 @@ it('lets a delegated coordinator reach a sibling and send a suggestion upstream'
       call('ask',{agent:'peer',text:'one more question'});
     }
   });
-  const result=await a.run('team',true);
+  const result=await a.run('team');
   expect(a.errors).toEqual([]);
   expect(result).toMatchObject({status:'succeeded'});
   expect(a.turns.filter(id=>id==='main/peer')).toHaveLength(2);
@@ -419,7 +423,7 @@ it('releases the only execution slot and resumes exactly once across a long seri
     expect(call('wait',{})).toMatchObject({waiting:true});
   });
   const lookups=vi.spyOn(a.org.store,'listWorktreeRecords');
-  const result=await a.run('repeated reviews',true);
+  const result=await a.run('repeated reviews');
   // Listing the task receipts is linear. Checking prior results must not enumerate
   // the entire worktree history for every result on every resume.
   expect(lookups.mock.calls.length).toBeLessThan(8 * a.turns.length);
@@ -444,6 +448,69 @@ it.each(['.', 'front'])('takes no write lock and replays an ordinary Chief messa
   await expect(user.submit('user:local','same',{text:'different'})).rejects.toThrow();
 });
 
+it('works in the project during a conversation, and names the directories that a member writes in now',async()=>{
+  const prompts:string[]=[];
+  let release!:()=>void;
+  const gate=new Promise<void>(ok=>{release=ok;});
+  const a=fixture(async(id,_call,prompt)=>{
+    if (id!=='chief') return gate;
+    prompts.push(prompt);
+    writeFileSync(join(a.root,'note-'+prompts.length+'.md'),'small change');
+  },'main: {rootDir: ., workers: {writer: {}}}',2);
+  const open=vi.spyOn(a.mock,'openSession');
+  const say=(id:string,extra={})=>a.user.submit('user:local',id,{text:'fix the note',...extra});
+  await say('before');
+  const work=say('work',{projectId:'main',worker:'writer'});
+  await vi.waitFor(()=>expect(a.org.store.listDirectoryLocks()).toHaveLength(1));
+  await say('during');
+  release();
+  expect(await work).toMatchObject({status:'succeeded'});
+  await say('after');
+  expect(a.errors).toEqual([]);
+  const root=realpathSync(a.root), chief=open.mock.calls.map(([o])=>o).filter(o=>o.principal.agentId==='chief');
+  for (const {cwd,principal} of chief) expect([cwd,principal.fileScope.writableRoots]).toEqual([root,[root]]);
+  expect(prompts.map(p=>p.includes('正有成员写入'))).toEqual([false,true,false]);
+  expect(prompts[1]).toContain('一律派单 '+JSON.stringify([{dir:root,agent:'main/writer'}]));
+  // Neither the conversation nor its question left a goal or a lock behind.
+  expect(a.org.store.listWaves()).toHaveLength(1);
+  expect(a.org.store.listDirectoryLocks()).toEqual([]);
+});
+
+it.each([true,false])('answers a question from a conversation while a member writes in the same directory, without a lock of its own (wait=%s)',async wait=>{
+  let release!:()=>void, question='';
+  const gate=new Promise<void>(ok=>{release=ok;});
+  const a=fixture((id,call,prompt)=>{
+    if (id==='main/writer') return gate;
+    if (id==='chief') return prompt.includes('acceptedResults=') ? undefined : call('ask',{agent:'main/critic',text:'is this right?',wait});
+    question=prompt;
+    expect(a.org.store.listDirectoryLocks().map(l=>l.holderAgentId)).toEqual(['main/writer']);
+  },'main: {rootDir: ., workers: {writer: {}, critic: {}}}',3);
+  writeFileSync(join(a.root,'package.json'),JSON.stringify({scripts:{test:'true'}}));
+  a.org.store.setSetting('local.checks',allowedChecks(a.root));
+  const work=a.user.submit('user:local','work',{text:'write',projectId:'main',worker:'writer'});
+  await vi.waitFor(()=>expect(a.org.store.listDirectoryLocks()).toHaveLength(1));
+  try {
+    expect(await a.user.submit('user:local','ask',{text:'ask the critic'})).toMatchObject({status:'succeeded'});
+  } finally { release(); }
+  expect(await work).toMatchObject({status:'succeeded'});
+  expect(a.errors).toEqual([]);
+  // It reads what it was given: no checks to run, no files to agree on.
+  expect(question).toContain('只给意见和依据');
+  expect(question).not.toMatch(/agora_check|按文件分工/);
+});
+
+it.each(['conversation','task'])('lets a review that a %s asks for run in a directory of its own',async from=>{
+  const a=fixture((id,call,prompt)=>{
+    if(id==='chief' && !prompt.includes('acceptedResults=')) call('review',{agent:'main/critic',text:'try the script',repoWrite:false});
+  },'main: {rootDir: ., workers: {critic: {}}}');
+  const open=vi.spyOn(a.mock,'openSession');
+  expect(await a.user.submit('user:local','review',{text:'review',chief:from==='task'})).toMatchObject({status:'succeeded'});
+  expect(a.errors).toEqual([]);
+  const {cwd}=open.mock.calls.map(([o])=>o).find(o=>o.principal.agentId==='main/critic')!;
+  expect(cwd.startsWith(realpathSync(a.root))).toBe(false);
+  expect(a.org.store.listTasks().find(t=>t.assignee==='main/critic')).toMatchObject({repoWrite:false});
+});
+
 it.each(['.', 'front'])('respects wait:false and sends a single direct answer in %s',async rootDir=>{
   const a=fixture((id,call)=>{
     if(id==='chief')call('ask',{agent:'main/critic',text:'help',required:false,wait:false});
@@ -454,7 +521,7 @@ it.each(['.', 'front'])('respects wait:false and sends a single direct answer in
   expect(await request()).toMatchObject({status:'succeeded'});
   expect(a.errors).toEqual([]);
   expect(a.turns).toEqual(['chief','main/critic']);
-  expect(a.org.store.listTasks()).toMatchObject([{required:false,readOnly:true}]);
+  expect(a.org.store.listTasks()).toMatchObject([{required:false,targetDir:null}]);
 });
 
 it.each(['sync','wait','auto'])('wakes once with both invites, background join=%s',async mode=>{
@@ -546,7 +613,7 @@ it('archives visible evidence and task files without echoing either or widening 
   const text = '## 检查结果\n' + '记录\n'.repeat(4900);
   const a = fixture(async (id,call,prompt)=>{
     if (id !== 'chief') {
-      expect(()=>call('write',{artifact:'bad.md',file:'report.md'})).toThrow(/只读/);
+      expect(await call('write',{artifact:'opinion.md',text:'## 意见'})).toMatchObject({path:'.agora/artifacts/opinion.md'});
       return;
     }
     if (prompt.includes('acceptedResults=')) {
@@ -601,7 +668,6 @@ it('shares a plan across discussion, independent review and summary without gran
       return;
     }
     if (prompt.includes('acceptedResults=')) {
-      expect(prompt).toContain('保存共享报告');
       expect(await call('read',{artifact:path})).toMatchObject({text});
       await call('write',{artifact:'build-review.md',text:'## 复核\n通过'});
       return;
@@ -622,10 +688,10 @@ it('shares a plan across discussion, independent review and summary without gran
   const root = a.org.store.getProject('main')!.rootDir;
   expect(readFileSync(join(root,path),'utf8')).toBe(text);
   expect(readFileSync(join(root,'.agora/artifacts/build-review.md'),'utf8')).toBe('## 复核\n通过');
-  expect(a.org.store.listTasks().every(t=>t.readOnly)).toBe(true);
+  expect(a.org.store.listTasks().every(t=>!t.targetDir)).toBe(true);
 });
 
-it('keeps project documents scoped and respects explicit read-only, links and filename boundaries', async()=>{
+it('keeps project documents scoped and respects links and filename boundaries', async()=>{
   const artifact='release.md', text='checked';
   const a=fixture(async (id,call,prompt)=>{
     if (id !== 'chief') {
@@ -633,8 +699,6 @@ it('keeps project documents scoped and respects explicit read-only, links and fi
       expect(await call('read',{artifact:'*'})).toEqual({files:[]});
       await expect(call('write',{artifact,text})).resolves.toMatchObject({projectId:'back'});
       await expect(call('write',{artifact,text:'replace'})).rejects.toMatchObject({code:'DOCUMENT_EXISTS'});
-    } else if (prompt.includes('本次只读')) {
-      expect(()=>call('write',{artifact,text,projectId:'back'})).toThrow(/只读/);
     } else {
       await expect(call('write',{artifact,text})).rejects.toMatchObject({code:'PROJECT_REQUIRED'});
       for (const name of ['../x.md','/tmp/out.md','bad.sh','.gitignore','*']) {
@@ -647,9 +711,8 @@ it('keeps project documents scoped and respects explicit read-only, links and fi
   symlinkSync(back,join(front,'.agora'));
   const user=new UserWorkspace(a.org);
   await user.submit('user:test','links',{text:'test'});
-  await user.submit('user:test','readonly',{text:'test',readOnly:true});
   await user.submit('user:test','back',{text:'test',projectId:'back'});
-  expect(a.turns).toEqual(['chief','chief','back/pm']);
+  expect(a.turns).toEqual(['chief','back/pm']);
   expect(a.errors).toEqual([]);
   expect(existsSync(join(back,'artifacts'))).toBe(false);
   expect(readFileSync(join(back,'.agora','artifacts',artifact),'utf8')).toBe(text);
@@ -661,7 +724,7 @@ it('hands the only resident slot from Chief to a reviewer and back',async()=>{
       call('review',{agent:'critic',text:'review',required:true});
     }
   },undefined,1,1);
-  expect(await a.run('review',true)).toMatchObject({status:'succeeded'});
+  expect(await a.run('review')).toMatchObject({status:'succeeded'});
   expect(a.errors).toEqual([]);
   expect(a.turns).toEqual(['chief','main/critic','chief']);
 });
@@ -696,7 +759,7 @@ it.each([false,true])('joins a cross-project review once, separate calls=%s',asy
   expect(a.errors).toEqual([]);
   expect(result).toMatchObject({status:'succeeded'});
   expect(a.turns).toEqual(['chief','left/a','right/b','chief']);
-  expect(a.org.store.listTasks().every(t=>t.readOnly)).toBe(true);
+  expect(a.org.store.listTasks().every(t=>!t.targetDir)).toBe(true);
 });
 
 it('lets multiple direct questions opt out of the Chief follow-up',async()=>{
@@ -737,12 +800,12 @@ it('resumes Chief with an existing probe and the complete request before closing
   const owner=tasks.find(t=>t.assignee==='chief')!;
   expect(owner).toMatchObject({required:true,status:'succeeded',targetDir:null});
   expect(tasks.find(t=>t.assignee==='main/astra-probe')).toMatchObject({
-    readOnly:true,helper:{parent:owner.taskId,action:'ask'}});
+    targetDir:null,helper:{parent:owner.taskId,action:'ask'}});
   expect(a.org.store.listWaitGroups({taskId:owner.taskId})).toHaveLength(1);
   expect(a.org.store.getPrincipal('main/astra-probe')?.active).toBe(false);
 });
 
-it('collects mixed conversational asks and reviews once, including optional failures, within the original read-only scope',async()=>{
+it('collects mixed conversational asks and reviews once, including optional failures',async()=>{
   const a=fixture((id,call,prompt)=>{
     if(id==='main/offline') throw Error('offline');
     if(id!=='chief')return;
@@ -756,11 +819,11 @@ it('collects mixed conversational asks and reviews once, including optional fail
       expect(prompt).toContain('failed');
     }
   });
-  const result=await a.user.submit('user:local','mixed',{text:'plan only',readOnly:true});
+  const result=await a.user.submit('user:local','mixed',{text:'plan only'});
   expect(result).toMatchObject({status:'succeeded'});
   expect(a.errors.map(String)).toEqual(['Error: offline']);
   expect(a.turns.filter(id=>id==='chief')).toHaveLength(2);
-  expect(a.org.store.listTasks().every(t=>t.readOnly)).toBe(true);
+  expect(a.org.store.listTasks().every(t=>!t.targetDir)).toBe(true);
 });
 
 it('feeds replies into an existing Chief assignment without creating a second owner', async () => {
@@ -1167,6 +1230,7 @@ it.each(['continue','fresh','crowded','review'] as const)('links scoped follow-u
         if(mode==='crowded')a.org.store.setSetting('usage:task:'+previous,{engines:{test:{contextWindowSize:128,contextUsedTokens:124}}});
         expect(()=>call(action,{...request,agent:'unrelated'})).toThrow();
         expect(()=>call(action,{...request,followUp:'other'})).toThrow();
+        if(mode==='review') expect(()=>call(action,{...request,fix:true})).toThrow(/followUp/);
         call(action,{...request,fresh:mode==='fresh'});
       }
     }else {

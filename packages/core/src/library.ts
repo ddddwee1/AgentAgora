@@ -112,7 +112,7 @@ async function queryLibrary(org: AgoraOrchestrator, args: Record<string,unknown>
   const assertWriter = () => {
     if (operator && !actor) return;
     const live = task && org.store.getTask(task.taskId);
-    if (!live || !task || !caller || caller.role!=='chief' || org.isReadOnlyTask(live) || live.repoWrite===false ||
+    if (!live || !task || !caller || caller.role!=='chief' || live.repoWrite===false ||
         !org.canSaveDocument(caller.agentId,live) || org.parallel.state(live.taskId)?.verify ||
         org.getActiveExecutionContextForAgent(caller.agentId)?.attemptId!==task.attemptId ||
         org.store.getSetting<string[]>('org.frozen')?.includes(live.projectId))

@@ -94,7 +94,6 @@ interface ActiveClaudeTurn extends StdioActiveTurn {
 
 interface ClaudeSessionState extends StdioSessionState<ActiveClaudeTurn, PendingClaudeRequest> {
   readonly resumed: boolean;
-  readonly readOnly: boolean;
   readonly writableRoots: readonly string[];
   model?: string;
 }
@@ -125,7 +124,6 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
   }
 
   protected override buildSpawnConfig(input: OpenSessionInput, cwd: string): StdioSpawnConfig {
-    const readOnly = input.permissionMode === 'plan';
     const sessionId = input.resumeNativeSessionId ?? randomUUID();
     this.sessionIds.set(input, sessionId);
     const args = [
@@ -146,8 +144,7 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
       command: this.options.command ?? 'claude',
       args,
       includeJsonRpcVersionField: false,
-      // Claude appends its own per-user suffix to the base path for sandboxed Bash.
-      env: {...claudeEnvironment(this.options.env),...(input.temporaryDirectory && {CLAUDE_CODE_TMPDIR:input.temporaryDirectory})},
+      env: claudeEnvironment(this.options.env),
       wire: 'claude-stream',
       nativeSandbox: {engine:this.kind},
     };
@@ -159,9 +156,8 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
     transport: JsonRpcStdioTransport,
     signal?: AbortSignal,
   ) {
-    const readOnly = input.permissionMode === 'plan';
     const { writableRoots } = input.principal.fileScope;
-    const extraRoots = readOnly ? [] : writableRoots.filter((root) => root !== cwd);
+    const extraRoots = writableRoots.filter((root) => root !== cwd);
     const protectedPaths = [...claudeSignIn(this.options.env ?? process.env), ...protectedProviderPaths()];
     const agora = input.autoApproveDelivery && input.mcpServers.some((s) =>
       s.name === 'agora' && s.transport === 'stdio' && !!s.env?.AGORA_AGENT_TOKEN);
@@ -174,9 +170,9 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
           // outside the sandbox go to the stdio permission callback for an Agora decision.
           enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: true, failIfUnavailable: true,
           filesystem: {
-            ...(readOnly ? input.temporaryDirectory && {allowWrite:[input.temporaryDirectory]} : { allowWrite: extraRoots }),
+            allowWrite: extraRoots,
             denyRead: protectedPaths,
-            denyWrite: readOnly ? [cwd, ...protectedPaths] : protectedPaths,
+            denyWrite: protectedPaths,
           },
           // This opens destinations on the proxy. It does not permit direct SSH sockets.
           network: { allowedDomains: ['*'] },
@@ -188,10 +184,10 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
           // Reading and the web stay open, as with the other engines; read isolation is advisory.
           allow: [...CLAUDE_OPEN_TOOLS, ...(agora ? ['mcp__agora'] : [])],
           // Claude runs its own file tools outside the Bash sandbox. Apply the same boundary there.
-          deny: [...(readOnly ? ['Edit', 'Write', 'NotebookEdit'] : gitRules([cwd, ...extraRoots])),
+          deny: [...gitRules([cwd, ...extraRoots]),
             ...protectedPaths.flatMap(path => ['Read','Edit'].flatMap(tool =>
               [tool + '(/' + path + ')', tool + '(/' + path + '/**)']))],
-          ...(readOnly ? {} : { additionalDirectories: extraRoots }),
+          additionalDirectories: extraRoots,
         },
       },
     }, { signal });
@@ -216,8 +212,8 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
     return {
       resumed,
       session: {
-        nativeSessionId, resumed, readOnly, capabilities,
-        writableRoots: readOnly ? [] : [...new Set([cwd, ...writableRoots])],
+        nativeSessionId, resumed, capabilities,
+        writableRoots: [...new Set([cwd, ...writableRoots])],
         ...(confirmedModel ? { confirmedModel, model: confirmedModel } : {}),
       },
     };
@@ -469,7 +465,7 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
       deny('Bash 审批需要完整命令。');
       return;
     }
-    const refused = refusal(toolName, input, session.cwd, session.writableRoots, session.readOnly);
+    const refused = refusal(toolName, input, session.cwd, session.writableRoots);
     if (refused) {
       deny(refused);
       return;

@@ -122,7 +122,10 @@ describe('Phase 3 Org-Tree Ink TUI & Bounded Backpressure', () => {
         }
       },
     });
+    // Requests are allowed by themselves. The engine turns this answer down, which leaves the choice to the user.
+    let refused = false;
     mock.respondApproval = async (_sid, _ref, decision) => {
+      if (!refused) { refused = true; return 'unmatched_option'; }
       approvalGate.resolve(typeof decision === 'string' ? decision : decision.optionId);
       return 'engine_confirmed';
     };
@@ -131,7 +134,7 @@ describe('Phase 3 Org-Tree Ink TUI & Bounded Backpressure', () => {
       workspaceId: 'ws-tui',
       dbPath: join(tempDir, 'tui.sqlite'),
       clock: SystemClock,
-      config: parseAgoraConfig({ runtime: { defaultPermissionMode: 'plan', concurrency: { interaction: 3, execution: 4 } } }),
+      config: parseAgoraConfig({ runtime: { concurrency: { interaction: 3, execution: 4 } } }),
       providers: { 'scripted-mock': mock },
     });
     const chief = makePrincipal('ws-tui', 'chief', 'chief', null, tempDir);

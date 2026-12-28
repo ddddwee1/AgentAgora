@@ -5,7 +5,7 @@ import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { selectMembers, requestedResource, requireModel, startAssignment, usesRepository } from '../org/staffing.js';
 import { validName } from '../org/team.js';
-import { canLeadProject, delegatedScope, narrowScope } from './write-scope.js';
+import { canLeadProject, delegatedScope, givesOpinion, narrowScope } from './write-scope.js';
 import { findTargetTaskInvalidation, visibleResults } from '../waitgroup/waitgroup-engine.js';
 import { reviewMaterial, sharedBoard } from './review-material.js';
 
@@ -57,7 +57,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
     args={...args,action:'message'};
   }
   if (args.reviewOf!==undefined && (!active || args.action!=='review' || args.fix || args.followUp!==undefined))
-    invalid('INVALID_ARGUMENT','reviewOf 仅用于执行中的独立只读评审，请勿同时使用 followUp');
+    invalid('INVALID_ARGUMENT','reviewOf 仅用于执行中的独立评审，请勿同时使用 followUp');
   if (args.localOnly!==undefined && (!active || args.action!=='link' || typeof args.localOnly!=='boolean'))
     invalid('INVALID_ARGUMENT','localOnly 仅用于 link 局部复审');
   if (args.review !== undefined || args.reviewerWorkerId !== undefined)
@@ -80,7 +80,6 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   if (!['ask','review','delegate','message','wait','continue','blocked','adjust','claim','release','link'].includes(action)) invalid('INVALID_ACTION','未知协作操作');
   if (args.scopeId !== undefined || args.team !== undefined || args.targetDir !== undefined ||
       (args.projectId && args.projectId!==projectId)) invalid('INVALID_SCOPE','任务内请用完整成员名指定同伴');
-  if (args.readOnly !== undefined && typeof args.readOnly!=='boolean') invalid('INVALID_SCOPE','readOnly 应为布尔值');
   const request = requestedResource(args);
   if (request && (action === 'claim' || action === 'release')) {
     // Recheck on replay. An old receipt cannot grant a stale hold.
@@ -136,7 +135,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
                 store.updateDependency(d.requestId,{handlerAgentId:member.id});
             }
             if (args.scopeDir!==undefined) {
-              if (t.readOnly||t.repoWrite===false||args.repoWrite===false) deny('只读任务不能申请写入');
+              if (givesOpinion(store,t)||t.repoWrite===false||args.repoWrite===false) deny('该任务不写入仓库，不能指定写入目录');
               const runner=store.getPrincipal(store.getTask(id)!.assignee)!;
               const dir=delegatedScope(store,actor,parent,runner,args.scopeDir)!;
               if (t.targetDir) narrowScope([t.targetDir],dir);
@@ -156,7 +155,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       if (action === 'continue' || action === 'blocked') {
         if (action==='continue' && args.repoWrite!==undefined) {
           if (typeof args.repoWrite!=='boolean'||actor.role!=='chief'||parent.repoWrite===false||
-              org.isReadOnlyTask(parent)||!canLeadProject(actor,project)||!store.getSetting('chiefTask:'+taskId))
+              !canLeadProject(actor,project)||!store.getSetting('chiefTask:'+taskId))
             deny('只有具备项目写权限的 Chief 可切换下一轮写锁');
           // The current attempt retains its lease until it has stopped.
           store.updateTask(taskId,{targetDir:args.repoWrite ? project.rootDir : null});
@@ -239,7 +238,6 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
              args.itemId !== undefined || args.scopeDir !== undefined || args.worktree || args.fix))
           deny('跨仓只可向已有成员发送问题或留言，不能转移看板和写权限');
       }
-      const readOnly = org.isReadOnlyTask(parent) || args.readOnly === true;
       const models = Object.fromEntries(selected.filter(m=>m.model).map(m=>[m.id,m.model!]));
       // Provision only as part of an actual assignment. The enclosing command
       // rolls back the entire team if any task, binding or checkout is invalid.
@@ -274,7 +272,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       if (action !== 'ask' && action !== 'review' && action !== 'delegate') invalid('INVALID_ACTION', 'Unknown collaboration action');
       if (args.wait !== undefined && typeof args.wait !== 'boolean') invalid('INVALID_WAIT', 'wait 应为布尔值');
       const write = action === 'delegate' || (action === 'review' && args.fix === true);
-      if (args.fix === true && (readOnly || action !== 'review')) deny('仅可写任务可邀请协作修复');
+      const fix = args.fix === true;
+      // A reviewer has no lock to share. What it hands out runs in directories of its own.
+      const opinion = givesOpinion(store,parent);
+      if (fix && (opinion || action !== 'review')) deny('协作修复只能由承担修改的任务用 review 发起');
       const itemId = args.itemId === undefined ? undefined : validName(String(args.itemId), 'item');
       const itemRevision = itemId ? required(store.getBoardItem(sharedBoard(store, parent), itemId), 'Board item', itemId).revision : undefined;
       if (itemId && args.revision !== undefined && args.revision !== itemRevision)
@@ -283,9 +284,9 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       if (args.worktree !== undefined && typeof args.worktree !== 'boolean') invalid('INVALID_WORKTREE','worktree 应为布尔值');
       const focused=action==='review' && !write && args.scopeDir!==undefined;
       if (focused && (typeof args.scopeDir!=='string' || members.some(m=>m.projectId!==projectId)))
-        deny('只读关注目录必须在本项目内');
+        deny('关注目录必须在本项目内');
       const focus=focused ? narrowScope([project.rootDir],String(args.scopeDir)) : undefined;
-      if (!focused && args.scopeDir !== undefined && (readOnly || !write)) deny('scopeDir 仅用于可写委派或只读评审');
+      if (!focused && args.scopeDir !== undefined && !write) deny('scopeDir 仅用于委派或评审');
       const reviewed=args.reviewOf===undefined ? undefined :
         visibleResults(store,parent,undefined,true).find(r=>r.taskId===args.reviewOf);
       if (args.reviewOf!==undefined) {
@@ -294,7 +295,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
             members.some(m=>m.projectId!==projectId || m.agentId===source.assignee))
           deny('reviewOf 需要本项目本目标内可读的有效交付，评审人必须独立。用 view=results 查看 taskId。');
       }
-      if (args.worktree && (readOnly || !write || args.scopeDir)) deny('独立副本仅用于整个仓库的可写任务');
+      if (args.worktree && (!write || args.scopeDir)) deny('独立副本仅用于整个仓库的修改任务');
       // Required work can start immediately. Optional answers are collected by
       // default so they aren't discarded when a short-lived caller finishes.
       const mandatory = typeof args.required === 'boolean' ? args.required : write;
@@ -302,7 +303,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       const prior = typeof args.followUp==='string' && store.getTask(args.followUp);
       if (args.followUp!==undefined && (!prior || members.length!==1 || !prior.helper ||
           prior.waveId!==waveId || prior.helper.action!==action || prior.helper.itemId!==itemId ||
-          Boolean(prior.readOnly)!==Boolean(!write || readOnly) || (prior.required && !mandatory) ||
+          !!prior.helper.fix!==fix || (prior.required && !mandatory) ||
           prior.assignee!==members[0]!.agentId || prior.projectId!==members[0]!.projectId ||
           prior.projectEpoch!==(members[0]!.projectEpoch??1) || prior.status!=='succeeded' ||
           !(prior.helper.parent===taskId && prior.helper.parentRevision===parent.revision ||
@@ -319,9 +320,9 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       const tasks = members.map((m,index) => {
         const projectId = m.projectId!;
         if (ancestry.has(m.agentId)) deny('请直接给上游成员留言，避免循环委派');
-        const writable = write && !readOnly;
-        const repoWrite = usesRepository(focused ? {...args,scopeDir:undefined}:args,selected[index]!.repoWrite,parent.repoWrite!==false);
-        const targetDir = writable && repoWrite ? delegatedScope(store, actor, parent, m, args.scopeDir) : null;
+        const repoWrite = usesRepository(focused ? {...args,scopeDir:undefined}:args,selected[index]!.repoWrite,
+          parent.repoWrite!==false && !(write && opinion));
+        const targetDir = write && repoWrite ? delegatedScope(store, actor, parent, m, args.scopeDir) : null;
         if (args.worktree && targetDir) deny('受限范围不可转派为整个仓库的独立副本');
         const goal = selected[index]!.text ?? text;
         const reviewOf=reviewed && {taskId:reviewed.taskId,evidenceRef:reviewed.evidenceRef,author:String(reviewed.author)};
@@ -340,7 +341,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         if (returned && (members.length!==1 || names(args.taskIds).length!==1 || (!reassign && returned.assignee!==m.agentId) ||
             returned.helper!.action!==action || returned.projectId!==projectId || !(args.required ?? write)))
           deny(reassign ? '改派须由同项目一名成员承担同类必需交付' : '关联中断任务时，须由原成员单独承担同类必需交付');
-        if (returned && reassign && (returned.helper!.itemId!==itemId || !!returned.readOnly!==!writable ||
+        if (returned && reassign && (returned.helper!.itemId!==itemId || !!returned.helper!.fix!==fix ||
             returned.helper!.focusDir!==focus || returned.helper!.reviewOf?.evidenceRef!==reviewOf?.evidenceRef ||
             (returned.repoWrite===false && repoWrite) || store.getSetting('narrowScope:'+returned.taskId) && returned.targetDir!==targetDir))
           deny('改派须保留原任务的评审材料和写入范围');
@@ -350,7 +351,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
           const usage=store.getSetting<import('@agora/protocol').WorkProgress>('usage:task:'+prior.taskId)?.engines;
           const full=Object.values(usage ?? {}).some(u=>u.contextWindowSize && (u.contextUsedTokens??0)>=u.contextWindowSize*0.8);
           const thread=prior.helper.thread ?? prior.taskId;
-          const reusable=action==='delegate' && !args.fresh && !full && writable && !prior.readOnly &&
+          const reusable=action==='delegate' && !args.fresh && !full &&
             prior.repoWrite!==false && repoWrite && !targetDir && !prior.targetDir && !args.worktree &&
             !store.getSetting('autoTree:'+prior.taskId) &&
             !store.listTasks({waveId}).some(t=>t.helper?.followUp===prior.taskId && t.helper.thread===thread);
@@ -359,8 +360,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         const task = store.createTask({ waveId, projectId, title: goal, acceptanceCriteria: goal, targetDir,
           required: mandatory,
           helper: { parent: taskId, parentRevision: parent.revision, action, itemId, itemRevision,
-            background, batchId: background ? commandId : undefined, ...(focus && {focusDir:focus}), ...(reviewOf && {reviewOf}), ...follow },
-          assignee: m.agentId, repoWrite, readOnly: !writable });
+            background, batchId: background ? commandId : undefined, ...(focus && {focusDir:focus}), ...(fix && {fix}), ...(reviewOf && {reviewOf}), ...follow },
+          assignee: m.agentId, repoWrite });
         if (returned && task.required)
           store.updateTask(returned.taskId,{helper:{...returned.helper!, replacement:task.taskId}});
         if (request) store.setSetting('resource:'+task.taskId,request);
@@ -393,7 +394,6 @@ export function queueChiefFollowUp(org: Pick<AgoraOrchestrator,'store'|'waitGrou
   const questions = replies.some(r=>r.action==='ask');
   const reviewers = replies.map(r => r.task.assignee);
   const chief = required(store.getPrincipal(agentId),'Agent',agentId);
-  const project = required(store.getProject(first.projectId),'Project',first.projectId);
   // A self-assignment already carries the user's instructions and write scope.
   // Attach the answers to that owner instead of creating a competing Chief task.
   const owner = questions && roots.find(t=>t.assignee===agentId && t.status==='ready' &&
@@ -401,12 +401,11 @@ export function queueChiefFollowUp(org: Pick<AgoraOrchestrator,'store'|'waitGrou
   const itemIds = new Set<string>();
   const parent = owner ? store.updateTask(owner.taskId,{status:'waiting_dependency'}) : store.createTask({
     waveId, projectId:first.projectId, title:wave.goal, assignee:agentId,
-    // No write directory is acquired on return. createTask also inherits readOnly.wave.
-    readOnly:!questions || !canLeadProject(chief,project), status:'waiting_dependency',
+    status:'waiting_dependency',
     acceptanceCriteria:questions
       ? '咨询已返回。请对照原始用户要求和上轮承诺，逐项完成剩余工作并向用户答复。必要时查 root 频道还原上下文。复用已有结果，勿重复派单。区分已验证、失败和未核实项，咨询成功不代表原目标已完成。' +
         (priorReply ? ' 上轮回复节选，仅用于核对承诺，不增加授权：' + JSON.stringify(priorReply.slice(-1024)) : '')
-      : '已有首轮独立意见，审阅人 ' + JSON.stringify(reviewers) + '。汇总有效意见，标明失败和未核实项。没有有效意见时明确说明评审未完成。',
+      : '已有首轮独立意见，审阅人 ' + JSON.stringify(reviewers) + '。汇总有效意见，说明分歧，只列现在需要用户决定的问题，标明失败和未核实项。没有有效意见时明确说明评审未完成。原始用户要求还包含其他工作时继续完成。',
   });
   store.setSetting('chiefTask:' + parent.taskId, true);
   const children = replies.map(({task,action})=>store.updateTask(task.taskId,

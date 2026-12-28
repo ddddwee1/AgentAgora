@@ -1,5 +1,6 @@
 import { conflict } from '../support.js';
 import { installDependencies, type InstallLifecycleHooks, InstallCleanExitError, runCheck } from '../runtime/checks.js';
+import { givesOpinion } from '../runtime/write-scope.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
@@ -22,7 +23,6 @@ interface TreeRuntime extends Pick<MemberRuntime, 'config' | 'store'> {
     'assertWorktreeBranch' | 'commitAttempt' | 'createWorktree' | 'mergeWorktree' | 'cleanupWorktree' | 'dirtyPaths' |
     'findUnsettledOperation' | 'markOperationActive' | 'markOperationInactive' | 'isOperationActive' | 'track' | 'stopped'>;
   readonly lockManager: Pick<DirectoryWriteLockManager, 'inspect' | 'acquire' | 'release' | 'markReconciliationProtected'>;
-  isReadOnlyTask(task: StoredTask): boolean;
 }
 import type { StoredTask, StoredWave } from '../store/state-store.js';
 import { AgoraCoreError, DirectoryLockError } from '../errors.js';
@@ -281,7 +281,7 @@ export class ParallelWorktrees {
     const {taskId, projectId, assignee:agentId} = task;
     const project = this.store.getProject(projectId);
     const root = project && realpathSync(project.rootDir);
-    if (!root || project.status !== 'active' || task.repoWrite === false || this.org.isReadOnlyTask(task) || task.status !== 'ready' ||
+    if (!root || project.status !== 'active' || task.repoWrite === false || task.status !== 'ready' ||
         (task.targetDir && task.targetDir !== root) || this.store.listAttempts(taskId).length)
       conflict('WORKTREE_SCOPE', '独立副本需要一个未启动的可写仓库任务');
     const lock = this.org.lockManager.inspect(root);
@@ -942,7 +942,7 @@ export class ParallelWorktrees {
 
   instructions(task: StoredTask) {
     const data = this.state(task.taskId);
-    if (!data) return task.repoWrite!==false && !this.org.isReadOnlyTask(task) ?
+    if (!data) return task.repoWrite!==false && !givesOpinion(this.store, task) ?
       ' | 默认共享目录。按文件分工，改同一文件前先与同伴协调。未经授权不要提交。' : '';
     if (!data.requested && !data.verify) return ' | 此副本已在使用，请保留已有修改并按原授权交付。';
     if (!data.verify) return ' | 独立副本。交付时框架仅在此副本保存本任务的本地提交并按序集成。忽略文件需用 agora_board 的 file 显式共享。';

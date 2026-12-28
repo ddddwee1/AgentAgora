@@ -8,7 +8,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import YAML from 'yaml';
 import {
   formatAgentActorKey,
-  AgoraConfigInputSchema,
+  RuntimeConfigSchema,
   type AgentPrincipal,
   type ActorKey,
 } from '@agora/protocol';
@@ -99,11 +99,10 @@ export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: str
   }
 }
 
-// Policy and limits are restored independently. A malformed field must not
-// block opening the workspace or change another field.
+// Each limit is restored on its own. A malformed one must not block opening the workspace or change another.
 function restoreRuntime(org: AgoraOrchestrator, path?: string) {
   if (!path) return;
-  const { config, store, workspaceId } = org;
+  const { config, store } = org;
   const { runtime } = config;
   let parsed: unknown;
   const raw = readConfig(path);
@@ -113,7 +112,10 @@ function restoreRuntime(org: AgoraOrchestrator, path?: string) {
   const policy = readOwnValue(parsed, 'runtime') ?? {};
   if (!isPlainRecord(policy)) return;
   const next = { ...runtime };
-  const fields = AgoraConfigInputSchema.shape.runtime.removeDefault().shape;
+  const { defaultPermissionMode: mode, ...fields } = RuntimeConfigSchema.shape;
+  // A file that asks for approvals is not opened as if it did not.
+  const retired = mode.safeParse(readOwnValue(policy, 'defaultPermissionMode'));
+  if (!retired.success) throw new Error(retired.error.issues[0]!.message + '，文件 ' + path);
   for (const [key, schema] of Object.entries(fields)) {
     const value = readOwnValue(policy, key);
     // A saved snapshot contains resolved defaults. Read capacity from the file
@@ -123,12 +125,7 @@ function restoreRuntime(org: AgoraOrchestrator, path?: string) {
     if (field.success) Object.assign(next, { [key]: field.data });
   }
   if (isDeepStrictEqual(next, runtime)) return;
-  store.transaction(() => {
-    org.installTeam({ ...config, runtime: next }, false);
-    if (runtime.defaultPermissionMode !== next.defaultPermissionMode) {
-      for (const p of store.listPrincipals()) store.clearSessionCheckpoint(workspaceId + ':' + p.agentId);
-    }
-  });
+  store.transaction(() => org.installTeam({ ...config, runtime: next }, false));
   org.scheduler.setLimits(next.concurrency);
   org.scheduler.setMaxResidentProcesses(next.maxResidentProcesses);
 }
@@ -138,7 +135,6 @@ export interface Submission {
   text: string;
   setup?: boolean;
   dryRun?: boolean;
-  readOnly?: boolean;
   repoWrite?: boolean;
   worktree?: boolean;
   applyPreview?: boolean;
@@ -151,10 +147,7 @@ export interface Submission {
 export function submissionControl(input:Submission) {
   if (input.setup || input.projectId!=null || input.worker || input.requestedWorkerIds || input.worktree ||
       input.repoWrite===false || typeof input.text!=='string') return;
-  const directive=goalDirective(input.text);
-  if (directive && input.readOnly && directive.action!=='status')
-    invalid('READ_ONLY','只读请求不能修改目标暂停状态');
-  return directive;
+  return goalDirective(input.text);
 }
 
 export class UserWorkspace {
@@ -184,18 +177,17 @@ export class UserWorkspace {
     const { store } = org;
     const chief = this.chief();
     if (input.setup && input.applyPreview) return org.team.applyPreview(chief, commandId);
-    const readOnly = !!input.readOnly || org.config.runtime.defaultPermissionMode !== 'yolo';
     let text = trimMessage(input.text);
     if (!text) invalid('EMPTY_GOAL', 'Enter a goal or message');
     if (!input.projectId && (input.worker || input.requestedWorkerIds || input.worktree))
       invalid('PROJECT_REQUIRED', '请用 --project 指定项目');
-    if (input.worktree && (readOnly || input.chief || input.repoWrite === false)) invalid('WORKTREE_SCOPE', '独立副本需要可写项目任务');
+    if (input.worktree && (input.chief || input.repoWrite === false)) invalid('WORKTREE_SCOPE', '独立副本需要修改仓库的项目任务');
     // Handle explicit instructions to Chief before the busy-member path.
     // A user can pause an older goal while Chief has a turn of its own.
     const directive = submissionControl(input);
     if (directive) return org.controlGoal(actor,commandId,directive,text);
     const request = {actorKey:actor,commandId,commandType:'workspace.submit',payload:input};
-    const saveMemory=(projectId?:string)=>!input.setup && !input.readOnly
+    const saveMemory=(projectId?:string)=>!input.setup
       ? remember(store,actor,commandId,text,projectId,input.pairingOrigin) : undefined;
     if (input.projectId || input.chief) {
       const memory=saveMemory(input.projectId);
@@ -226,7 +218,7 @@ export class UserWorkspace {
       const memory=saveMemory(recipient.projectId??undefined);
       if (memory) return memory;
       if (org.isAgentBusy(recipient.agentId)) {
-        if (input.readOnly || input.repoWrite === false) invalid('MEMBER_BUSY', '成员正在执行任务，请稍后发起受限任务');
+        if (input.repoWrite === false) invalid('MEMBER_BUSY', '成员正在执行任务，请稍后发起受限任务');
         store.executeIdempotentCommand({...request, handler: () => ({})});
         const reply = await org.intervene(actor, recipient.agentId, text);
         store.updateIdempotentCommandResponse(actor,commandId,{reply});
@@ -251,7 +243,7 @@ export class UserWorkspace {
         return {waveId:'wave-'+randomUUID()};
       }});
       try {
-        const { terminalEvent: ev, waveId } = await org.converse(chief.agentId,text,readOnly,result.waveId,actor,input.pairingOrigin);
+        const { terminalEvent: ev, waveId } = await org.converse(chief.agentId,text,result.waveId,actor,input.pairingOrigin);
         const answer = 'finalText' in ev ? ev.finalText ?? '' : '';
         const hold = org.models.holds.find(h => h.agentId === chief.agentId);
         if (answer) store.appendChannelMessage({ scopeId:'root',fromActor:formatAgentActorKey(chief.agentId),toActor:actor,body:answer });
@@ -276,7 +268,6 @@ export class UserWorkspace {
         store.setSetting('initiator:'+wave.waveId,preferenceOwner(actor,input.pairingOrigin));
         store.appendChannelMessage({ scopeId: recipient.projectId ? 'project:' + recipient.projectId : 'root',
           fromActor: actor, toActor: formatAgentActorKey(recipient.agentId), body: text, metadata: { waveId: wave.waveId } });
-        if (readOnly) store.setSetting('readOnly.wave:' + wave.waveId, true);
         const projectId = input.projectId ?? direct?.projectId ?? (projects.length === 1 ? projects[0]?.projectId : undefined);
         const project = projectId && store.getProject(projectId);
         if (!project || project.status !== 'active') invalid('PROJECT_INACTIVE', '请选择活跃项目');
@@ -302,7 +293,7 @@ export class UserWorkspace {
           invalid('CHIEF_SCOPE', '请为工作区外或另有负责人的项目指定项目成员');
         const task = store.createTask({ waveId:wave.waveId, projectId:id, title:text, acceptanceCriteria:text,
           assignee,
-          targetDir:inline && input.repoWrite !== false ? project.rootDir : null, readOnly,repoWrite:input.repoWrite });
+          targetDir:inline && input.repoWrite !== false ? project.rootDir : null, repoWrite:input.repoWrite });
         if (inline) store.setSetting('chiefTask:' + task.taskId, true);
         if (input.worktree) org.parallel.isolate(task);
         return wave.waveId;

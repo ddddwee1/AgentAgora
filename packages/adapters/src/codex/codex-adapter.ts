@@ -194,7 +194,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
       command: this.options.command ?? 'codex',
       args: ['app-server', '--listen', 'stdio://', ...(this.options.extraArgs ?? []),
         '--disable', 'hooks', '--disable', 'plugins'],
-      nativeSandbox: {engine:this.kind,...codexProfile(input.permissionMode === 'plan', input.temporaryDirectory)},
+      nativeSandbox: {engine:this.kind,...codexProfile()},
       includeJsonRpcVersionField: false,
     };
   }
@@ -213,7 +213,6 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
       cwd,
       extractCodexVersionFromUserAgent(asRecord(initRaw)?.userAgent),
     );
-    const readOnly = input.permissionMode === 'plan';
     const permissions = transport.codexProfileName;
     if (!permissions) throw new IsolationRequirementError(this.kind, 'Missing native Codex permissions profile.');
     const runtimeWorkspaceRoots = codexRoots(input, cwd);
@@ -239,7 +238,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
     const returnedId = asNonEmptyString(asRecord(asRecord(threadResp)?.thread)?.id);
     if (!returnedId) throw new AdapterCapabilityError(this.kind, `Codex ${threadMethod} response did not return thread.id`);
 
-    confirmCodexProfile(threadResp, permissions, readOnly, runtimeWorkspaceRoots, input.temporaryDirectory);
+    confirmCodexProfile(threadResp, permissions, runtimeWorkspaceRoots);
 
     return {
       resumed: Boolean(input.resumeNativeSessionId && returnedId === input.resumeNativeSessionId),

@@ -6,18 +6,14 @@ import type {
   EngineKind,
   McpServerSpec,
   NativeApprovalRef,
-  PermissionMode,
 } from '@agora/protocol';
 
 export interface OpenSessionInput {
   readonly hostSessionId: string;
   readonly principal: AgentPrincipal;
   readonly cwd: string;
-  /** Host-created task scratch for a read-only session. Never a project write grant. */
-  readonly temporaryDirectory?: string;
   readonly model?: string;
   readonly effort?: import('@agora/protocol').ReasoningEffort;
-  readonly permissionMode: PermissionMode;
   readonly systemPrompt: string;
   readonly mcpServers: readonly McpServerSpec[];
   /** Set only for the daemon's role-checked stdio bridge, never for a supplied MCP configuration. */

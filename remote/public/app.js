@@ -232,9 +232,11 @@ const LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const profileOf = (adapter) => adapter === 'agy-acp' ? 'gemini' : adapter === 'claude-code' ? 'claude' : 'codex';
 const HINTS = {
   auto: '描述目标，@ 指定成员，/ 查看命令…',
-  inspect: '描述需要分析或审核的内容，不修改文件…', message: '给选中的成员补充指令…',
+  message: '给选中的成员补充指令…',
   setup: '描述团队分工，留空让 Chief 分析目录…', command: '输入工作区命令，例如 /model list',
 };
+// What was saved before an update may name a mode that is gone.
+const knownMode = (mode) => Object.hasOwn(HINTS, mode) ? mode : 'auto';
 const MODE_NAMES = { message: '留言', setup: '配置团队', command: '命令' };
 // Longer than this without a sign of life is worth a look.
 const QUIET_AFTER = 120_000;
@@ -800,7 +802,7 @@ function selectSession(id) {
   if (view) {
     ({ agent, receiver } = view);
     tab = Object.hasOwn(TAB_VIEWS, view.tab) ? view.tab : 'chat';
-    $('mode').value = view.mode;
+    $('mode').value = knownMode(view.mode);
     $('draft').value = view.draft;
     $('draft').dispatchEvent(new Event('input'));
   }
@@ -892,7 +894,7 @@ function flush(again = false) {
   next();
 }
 function edit({ draft, body }) {
-  $('mode').value = draft.mode;
+  $('mode').value = knownMode(draft.mode);
   $('draft').value = draft.text;
   receiver = state?.orgNodes.some((n) => n.agentId === body.agent) ? body.agent : undefined;
   resizeDraft();
@@ -1370,7 +1372,7 @@ function taskPage(task, back) {
       fact('换引擎', task.engineSwitch && task.engineSwitch.from + ' → ' + task.engineSwitch.to + ' · 原引擎因 cyber_policy 中止'),
       fact('改动', task.fileCount != null && '可识别 ' + task.fileCount + ' 个文件'),
       fact('检查', task.lastCheck && task.lastCheck.name + (task.lastCheck.ok ? ' 通过' : ' 失败') + (task.lastCheck.reused ? ' · 复用' : '')),
-      fact('写入范围', task.readOnly ? '只读任务' : task.repoWrite === false && '本地仓库只读 · 独立临时目录'),
+      fact('写入范围', task.repoWrite === false && '不改本地仓库 · 独立临时目录'),
       fact('工作副本', task.worktree && task.worktree.id + ' · ' + WORKTREE_PHASES[task.worktree.phase]),
       fact('资源', task.resource && [task.resource.name, task.resource.access === 'shared' ? '共享' : '独占', task.resource.held ? '占用中' : '未占用'].join(' · ')),
       fact('本地复审', task.localPassed ? '本地已通过，仍有未验证项' : task.coverageLocal ? '本地问题已关闭，整体验收见后续报告' : ''),
@@ -1629,7 +1631,7 @@ function inviteReviewer(choice) {
     if (actionText([...args, text], 'chief')) { closeModal(); selectAgent('chief'); }
   };
   openPage({ title: '邀请审阅者', back: state.profiles?.worker ? () => modelForm('worker', false, true) : undefined, body: [
-    p('本次只读审阅直接交给 Chief 验收。', 'muted'),
+    p('审阅意见直接交给 Chief 验收。', 'muted'),
     div('modelPreview', el('span', 'muted', '审阅模型'), el('code', '', choice?.model ?? '沿用项目预设'), choice && effort(choice.effort)),
     field('项目', div('pick', project, icon('updown'))), field('审阅要求', instructions), field('联席看板条目 ID（可选）', item),
     div('actions', button('取消', closeModal, 'secondary'), button('开始审阅', launch, 'primary'))] });
@@ -1825,7 +1827,6 @@ function approvalCard(list) {
   shownApproval = a.approvalId;
   const parts = approvalParts(a.summary, state.orgNodes.map((n) => n.agentId));
   const allowed = (option) => !a.allowOptions || a.allowOptions.includes(option);
-  const heading = parts.outside ? '只读会话申请在沙箱外执行' : '等待审批';
   const decide = (label, decision, note, cls) => button(label, () => confirmAction(label, [
     p([parts.member && name(parts.member), note].filter(Boolean).join(' · ')), p(parts.text, 'command')], () => {
     if (!state.pendingApprovals.some((v) => v.approvalId === a.approvalId)) return notify('该请求已处理', true);
@@ -1834,7 +1835,7 @@ function approvalCard(list) {
   const turn = (step) => { shownApproval = list[(at + step + list.length) % list.length].approvalId; renderRequests(); };
   // Another request is another card: a click that began on one never counts for the next.
   return keyed('approval ' + a.approvalId, div('callout',
-    div('calloutHead', icon('shield'), el('b', '', heading), parts.member && tag(name(parts.member)), gap(),
+    div('calloutHead', icon('shield'), el('b', '', '等待审批'), parts.member && tag(name(parts.member)), gap(),
       list.length > 1 && div('pager', iconButton('back', '上一项', () => turn(-1)), el('small', '', at + 1 + ' / ' + list.length), iconButton('next', '下一项', () => turn(1)))),
     // The request scrolls inside the card; its buttons stay in view.
     div('calloutBody', p(parts.text, 'command')),
@@ -1871,9 +1872,9 @@ function renderRequests() {
 
 // ── Conversation ─────────────────────────────────────────────────────────────
 const IDEAS = [
-  ['folder', '了解这个项目', '它做什么、怎么运行、先改进什么', 'inspect', '阅读这个仓库，说明它做什么、怎么运行，再列出最值得先改进的三件事。'],
+  ['folder', '了解这个项目', '它做什么、怎么运行、先改进什么', 'auto', '阅读这个仓库，说明它做什么、怎么运行，再列出最值得先改进的三件事。'],
   ['done', '修复失败的测试', '跑一遍测试，找出原因并修好', 'auto', '运行测试，找出失败的用例并修复，最后说明原因。'],
-  ['shield', '审阅最近的改动', '指出风险和遗漏的测试', 'inspect', '审阅最近一次提交，指出风险、遗漏的测试和可以简化的地方。'],
+  ['shield', '审阅最近的改动', '指出风险和遗漏的测试', 'auto', '审阅最近一次提交，指出风险、遗漏的测试和可以简化的地方，先不修改文件。'],
   ['team', '配置团队', '描述分工，预览后再应用', 'setup', ''],
 ];
 // An idea fills the empty editor, or takes the place of another one. The user's own words stay.
@@ -2045,7 +2046,6 @@ function announceRequests() {
 // the command, reaches the lock screen.
 function asker(summary) {
   const parts = String(summary ?? '').split(' · ');
-  if (parts[0] === '只读会话申请在沙箱外执行') parts.shift();
   // A member's name as Agora allows it, optionally after its project: `chief`, `api/pm`, `网页/小李`.
   return parts.length > 1 && /^[\p{L}\p{N}_-][\p{L}\p{N}._-]{0,39}(\/[\p{L}\p{N}_-][\p{L}\p{N}._-]{0,39})?$/u.test(parts[0]) ? parts[0] : '';
 }
@@ -2187,14 +2187,13 @@ function refreshComposer() {
     show($('mention'), present([node && avatar(node), el('span', '', name(target)), icon('updown')]));
     $('mention').title = '发给 ' + name(target) + '，点按更换';
   }
-  $('readOnly').setAttribute('aria-pressed', String(mode === 'inspect'));
   $('clearMode').hidden = !MODE_NAMES[mode];
   $('modeName').textContent = MODE_NAMES[mode] ?? '';
   $('afterTask').hidden = mode !== 'auto' || steer || !state.canUpgrade || handoff || !!state.deployment?.automatic;
   if ($('afterTask').hidden) $('upgradeAfter').checked = false;
   const hint = steer ? '补充当前任务，@ 可指定其他成员…' : HINTS[mode];
   if ($('draft').placeholder !== hint) $('draft').placeholder = hint;
-  $('context').textContent = { setup: '预览后才写入', inspect: '不修改文件', message: '不新开一轮', auto: steer ? '补充本轮' : '' }[mode] ?? '';
+  $('context').textContent = { setup: '预览后才写入', message: '不新开一轮', auto: steer ? '补充本轮' : '' }[mode] ?? '';
   $('send').title = mode === 'setup' ? '预览配置' : steer ? '补充到当前轮次' : '发送';
   // A message shows itself, and a goal shows its progress. Only what has no other sign is counted here.
   const quiet = mine().filter((entry) => !entry.echo || entry.body.agent !== agent), sending = quiet.filter((entry) => outbox.has(entry.id)).length;
@@ -2269,8 +2268,7 @@ function submit() {
   let {target, body} = chatDestination(state.orgNodes, receiver || agent, mode, text);
   let args = mode === 'message' ? ['message', target, text]
     : mode === 'setup' ? ['setup', '--dry-run', text]
-      : mode === 'inspect' ? ['auto', '--read-only', body]
-        : [mode, body];
+      : [mode, body];
   let typed = { verbatim: true };
   const command = mode === 'command' || (mode === 'auto' && text.startsWith('/'));
   if (command) {
@@ -2336,7 +2334,7 @@ const commandEntries = () => {
     ['查看项目改动', '/changes --project ' + project], ['继续目标', '/auto --wave '],
     ['查看目标状态', '/wave status'], ['暂停目标', '/wave pause '], ['恢复目标', '/wave resume '],
     ['创建 Worker', '/worker add '], ['暂停项目', '/project pause '], ['恢复项目', '/project resume '],
-    ['远端实验或临时构建（本地仓库只读）', '/auto --no-repo-write '],
+    ['远端实验或临时构建（不改本地仓库）', '/auto --no-repo-write '],
     ['重试缺少交付物的任务', '/task retry '],
   ].map(([title, cmd]) => ({ title, sub: cmd, cmd, image: () => icon('command') }));
 };
@@ -2344,7 +2342,7 @@ function suggest(asked) {
   const field = $('draft'), mode = $('mode').value;
   asked ??= document.activeElement === field && completing(field.value, field.selectionStart);
   if (!asked) declined = undefined;
-  const fits = asked && state && tab === 'chat' && (asked.kind === 'member' ? mode === 'auto' || mode === 'inspect' : mode === 'auto' || mode === 'command');
+  const fits = asked && state && tab === 'chat' && (mode === 'auto' || (mode === 'command' && asked.kind !== 'member'));
   if (!fits || declined === asked.kind) return closeSuggest();
   const entries = search(asked.kind === 'member' ? memberEntries() : commandEntries(), asked.query);
   // A command that is typed to its end needs no more help, and Enter sends it.
@@ -2383,7 +2381,7 @@ function take(entry) {
 }
 function chooseMember() {
   if (offer) return closeSuggest();
-  if (!['auto', 'inspect'].includes($('mode').value)) $('mode').value = 'auto';
+  $('mode').value = 'auto';
   declined = undefined;
   suggest({ kind: 'member', query: '' });
   // With a keyboard the arrows choose. On a touch screen the list alone is enough, and the screen stays free.
@@ -2409,7 +2407,6 @@ $('draft').addEventListener('keydown', (event) => {
   event.preventDefault();
   event.stopImmediatePropagation();
 });
-$('readOnly').onclick = () => compose($('mode').value === 'inspect' ? 'auto' : 'inspect');
 $('clearMode').onclick = () => {
   if ($('mode').value === 'command') $('draft').value = '';
   compose('auto');

@@ -3,6 +3,7 @@ import { captureEnabled, lessonPrompt } from '../knowledge/candidates.js';
 import { assessmentPrompt } from '../knowledge/assessment.js';
 import { libraryContextHint } from '../knowledge/query.js';
 import { taskChecks } from './checks.js';
+import { givesOpinion } from './write-scope.js';
 import { sharedBoard } from './review-material.js';
 import { required } from '../support.js';
 import type {
@@ -38,7 +39,6 @@ export interface WaveHost {
   readonly waveTracker: WaveTracker;
   hasLiveExecutionsForWave(waveId: string): boolean;
   hasProvider(kind: EngineKind): boolean;
-  isReadOnlyTask(task: StoredTask): boolean;
   canSaveDocument(agentId: string, task: StoredTask): boolean;
   cancelTask(actor: 'user:auto', commandId:string, taskId:string): unknown;
   sweepTimeouts(): Promise<unknown>;
@@ -204,7 +204,7 @@ export class WaveDriver {
       // interrupt a writer, an explicit wait or an unresolved execution.
       let released = false;
       for (const t of waveTasks) {
-        if (!t.helper?.background || t.required || !t.readOnly || !['ready','running','waiting_dependency'].includes(t.status)) continue;
+        if (!t.helper?.background || t.required || !givesOpinion(store,t) || !['ready','running','waiting_dependency'].includes(t.status)) continue;
         const parent = store.getTask(t.helper.parent);
         if (parent && ['succeeded','failed','cancelled'].includes(parent.status) &&
             !store.listDependencies({targetTaskId:t.taskId}).some(d=>d.stage==='requested')) {
@@ -488,7 +488,7 @@ export class WaveDriver {
       } else prompt+=' | 上次引用已变化，请重新核实，勿沿用原结论。';
     }
     if (helper?.action === 'review') {
-      if (task.readOnly) prompt+=' | 仅本地缺陷已复核通过、仍缺环境或真机验证时，确认行用 |local_passed 标记，正文列出已关闭与未核实项。仍有失败项不得标本地通过。';
+      if (!helper.fix) prompt+=' | 仅本地缺陷已复核通过、仍缺环境或真机验证时，确认行用 |local_passed 标记，正文列出已关闭与未核实项。仍有失败项不得标本地通过。';
       prompt += ' | 先给验收结论、阻断项的复现依据和未核实项。验收标记反映被审对象，报告已写完不代表通过。可向实现者直接反馈。仅审材料时直接依据所给内容，无需查环境或历史。需查实现或全面复审时按需核实。';
     }
     if (helper?.itemId) {
@@ -515,14 +515,12 @@ export class WaveDriver {
         if (refs.length) prompt+=' | 同目标报告（作者、任务、evidenceRef）'+JSON.stringify(refs);
       }
     }
-    const readOnly = this.context.host.isReadOnlyTask(task);
-    if (!readOnly && !this.context.host.parallel.state(task.taskId)?.verify && captureEnabled(store,task)) prompt+=lessonPrompt;
-    if (taskChecks(this.context.host.store,task,readOnly).length) {
-      prompt += readOnly ? ' | 只读评审。可用 agora_check 在临时副本验证干净提交，失败时报告原因。' :
-        ' | 根目录已登记的本机检查用 agora_check，长检查可传 background:true，无需轮询。';
-    } else if (readOnly) prompt += this.context.host.canSaveDocument(task.assignee, task)
-      ? ' | 只读汇总。可用 agora_board 保存共享报告，不修改源码。'
-      : ' | 只读任务。不要修改文件或执行写入构建。避免依赖临时文件的脚本，明确区分静态分析、实测和受限未测项。';
+    const opinion = givesOpinion(store,task);
+    if (!this.context.host.parallel.state(task.taskId)?.verify && captureEnabled(store,task)) prompt+=lessonPrompt;
+    if (taskChecks(store,task).length)
+      prompt += ' | 根目录已登记的本机检查用 agora_check，长检查可传 background:true，无需轮询。';
+    if (opinion && !store.getSetting('kb.wave:' + task.waveId))
+      prompt += ' | 只给意见和依据，可以运行测试和构建，不修改源码。需要的改动写进结论或告诉实现者。区分静态分析、实测和未测项。';
     const feedback = this.context.host.store.getSetting<{version: string; note: string}>('revisionFeedback:' + task.taskId);
     if (feedback) prompt += ' | previousReview=' + JSON.stringify({ version: feedback.version, note: feedback.note });
     const consultation = this.context.host.store.getSetting<{ item?: unknown }>('consult:' + task.taskId);
@@ -533,7 +531,7 @@ export class WaveDriver {
       if (hint) prompt += ' | ' + hint;
     }
     const focusPaths = this.context.host.config.projects[task.projectId]?.focusPaths;
-    if (!readOnly && task.repoWrite !== false && !this.context.host.store.getSetting('narrowScope:' + task.taskId) && focusPaths?.length) {
+    if (!opinion && task.repoWrite !== false && !this.context.host.store.getSetting('narrowScope:' + task.taskId) && focusPaths?.length) {
       prompt += ' | focusPaths=' + JSON.stringify(focusPaths) +
         ' 这是主要职责，允许在本仓库内修改必要的关联包、测试和配置。交付时列出跨模块变动、相关负责人和验证结果。';
     }
@@ -566,8 +564,7 @@ export class WaveDriver {
           if (content && (space-=JSON.stringify(content).length)>=0) return {itemId,revision,content};
           return {itemId,revision};
         })) + '。直接用这里的 revision 改稿，结果中的 author 可直接复邀。';
-        prompt += task.readOnly ? ' | 说明分歧，只列现在需要用户决定的问题。' :
-          ' | 已收到协作结果。核对问题，继续原任务的剩余工作，完成全部要求再交付。';
+        prompt += ' | 已收到协作结果。核对问题，继续原任务的剩余工作，完成全部要求再交付。';
         if (results.some(r=>'assessment' in r && r.assessment))
           prompt+=' | 复审聚焦未关闭项和改动影响。followUp 只接续上下文。核实后用 link 传已解决的 taskIds、通过报告的 evidenceRef 和 text 依据，不重复派单。仅 localPassed=true 的复审可加 localOnly:true 关闭本地缺陷，保留未验证项。';
       }

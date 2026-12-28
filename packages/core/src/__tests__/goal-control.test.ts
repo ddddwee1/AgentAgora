@@ -26,7 +26,6 @@ it('only accepts unambiguous explicit control requests from users',async()=>{
   expect(result).toMatchObject({changed:false,answer:expect.stringMatching(/多个目标/)});
   expect(store.goalControl(a.waveId).paused).toBe(false);
   expect(store.goalControl(b.waveId).paused).toBe(false);
-  await expect(user.submit('user:cli','invalid',{text:'暂停目标 wave-one',readOnly:true})).rejects.toThrow(/只读/);
   await expect(user.submit('agent:chief','forbidden',{text:'暂停目标 wave-one'})).rejects.toThrow(/操作人/);
   const stop=await user.submit('user:cli','stop',{text:'暂停目标 wave-one'});
   expect(stop).toMatchObject({changed:true,goals:[{waveId:a.waveId,paused:true,revision:1}]});

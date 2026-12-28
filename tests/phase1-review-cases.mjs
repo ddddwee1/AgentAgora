@@ -12,7 +12,7 @@ const cwd = process.cwd()
 const host = 'review'
 const input = {
   hostSessionId: host, cwd,
-  permissionMode: 'yolo', systemPrompt: 'review', mcpServers: [],
+  systemPrompt: 'review', mcpServers: [],
   principal: {
     workspaceId: 'review-ws', projectId: 'p', agentId: 'w', generation: 1,
     role: 'worker', allowedScopes: ['project:p'],

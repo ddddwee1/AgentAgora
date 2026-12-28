@@ -48,7 +48,7 @@ const helpSections: ReadonlyArray<readonly [string, ReadonlyArray<readonly [stri
     ['t', '预览团队配置'],
     ['/', '输入命令'],
     ['b', '答复问题'],
-    ['c', '邀请只读审阅者，选择型号后输入审阅要求'],
+    ['c', '邀请审阅者，选择型号后输入审阅要求'],
     ['编辑时', 'Enter 发送，Alt+Enter 换行，Ctrl+U 清空，Esc 取消。可点击定位，用 ← →、Home、End 移动光标'],
   ]],
   ['审批', [
@@ -66,8 +66,7 @@ const helpSections: ReadonlyArray<readonly [string, ReadonlyArray<readonly [stri
   ['常用命令', [
     ['/wave', 'status 查看目标与在途成员，pause 或 resume 加目标编号'],
     ['/reset', 'all 重置团队与历史 · history 仅清空历史（本机先预览）'],
-    ['/auto --read-only', '只读分析，不创建工作副本'],
-    ['/auto --no-repo-write', '远端实验或临时构建，本地仓库只读'],
+    ['/auto --no-repo-write', '远端实验或临时构建，不改本地仓库'],
   ]],
   ['知识交换', [
     ['/kb status', '当前知识来源、采集策略和缓存状态'],
@@ -330,7 +329,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ...(task.resource ? ['资源  ' + task.resource.name + ' · ' + (task.resource.access==='shared'?'共享':'独占') +
       (task.resource.held?' · 占用中':' · 未占用')] : []),
     ...(task.parentTaskId ? ['上级任务  '+task.parentTaskId] : []),
-    ...(task.repoWrite === false && !task.readOnly ? ['本地仓库只读 · 独立临时目录'] : []),
+    ...(task.repoWrite === false ? ['不改本地仓库 · 独立临时目录'] : []),
     ...(task.status === 'running' && state.activity?.[task.assignee] ? [
       '进展  ' + state.activity[task.assignee]!.phase + ' · 上次进展 ' + Math.max(0, Math.floor((now - state.activity[task.assignee]!.at) / 1000)) + ' 秒前'] : []),
     ...(task.progress ? ['用量  ' + task.progress.turns + ' 轮 · 累计执行 ' + Math.round(task.progress.elapsedMs / 1000) + ' 秒',
@@ -348,7 +347,6 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ...(task.replacedBy ? ['关联后续任务  '+task.replacedBy] : []),
     ...(task.coverageReason ? [(task.interrupted?'补交依据  ':'复审依据  ')+task.coverageReason] : []),
     ...(task.resumeOwner ? ['接续时只唤醒负责人，保留已交付结果。'] : []),
-    ...(task.readOnly ? ['只读任务'] : []),
     ...(task.worktree ? ['工作副本  ' + task.worktree.id + ' · ' + {
       preparing: '准备依赖', writing: '独立副本', approved: '待合并', verifying: '验证合并版本',
     }[task.worktree.phase]] : []),
@@ -831,7 +829,6 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
             <Box flexGrow={1} flexShrink={1}><Text wrap="truncate-end">
               <Text bold color="yellow">{approval ? '等待审批' : question ? '需要你的答复' : '等待选择模型'}</Text>
               {parts?.member && <Text bold>{' · ' + parts.member}</Text>}
-              {parts?.outside && <Text color="yellow">{tall ? ' · 只读会话申请在沙箱外执行' : ' · 沙箱外'}</Text>}
               {!tall && <Text>{'  ' + (parts ? oneLine(parts.text) : alertLine)}</Text>}
             </Text></Box>
             {state.pendingApprovals.length > 1 && <Text dimColor>{'另有 ' + (state.pendingApprovals.length - 1) + ' 项'}</Text>}

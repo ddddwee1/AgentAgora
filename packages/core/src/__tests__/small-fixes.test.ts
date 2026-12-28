@@ -490,7 +490,7 @@ describe('a task that changes hands or loses a branch', () => {
       done(turn, 'ok', id);
     });
     store.createWave({ waveId: 'w0', goal: 'warm' });
-    store.createTask({ taskId: 'warm', waveId: 'w0', projectId: 'core', title: 'warm', assignee: 'core/b', acceptanceCriteria: 'ok', readOnly: true });
+    store.createTask({ taskId: 'warm', waveId: 'w0', projectId: 'core', title: 'warm', assignee: 'core/b', acceptanceCriteria: 'ok' });
     await org.runWave('w0');
     const close = env.mock.closeSession.bind(env.mock);
     // A normal shutdown of an engine takes this long.

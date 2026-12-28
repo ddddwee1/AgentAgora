@@ -139,8 +139,8 @@ export class WorkspaceStateStore extends SqlStore {
       entry.deliveryState = row.verdict as Task['deliveryState'];
       entry.checksPassed = row.checks_passed == null ? undefined : !!row.checks_passed;
     }
-    for (const {taskId,helper,assignee,readOnly} of tasks) {
-      if (!readOnly || helper?.action !== 'review') continue;
+    for (const {taskId,helper,assignee} of tasks) {
+      if (helper?.action !== 'review' || helper.fix) continue;
       const parent = byId.get(helper.parent);
       const state = facts.get(taskId)?.deliveryState;
       if (!parent || parent.assignee === assignee || (helper.parentRevision ?? 1) !== parent.revision ||

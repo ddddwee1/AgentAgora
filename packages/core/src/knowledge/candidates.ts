@@ -1,6 +1,7 @@
 import { logFailure, type Artifact } from '@agora/protocol';
 import { libraryHome, libraryRegistry } from '../library-registry.js';
 import { lessonLimit, lessonMarker } from '../report-protocol.js';
+import { givesOpinion } from '../runtime/write-scope.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { invalid } from '../support.js';
 import { digest } from './snapshot.js';
@@ -17,7 +18,7 @@ export type Candidate = {
 };
 
 export function captureEnabled(store:WorkspaceStateStore,task:StoredTask) {
-  if (task.readOnly || task.repoWrite===false || task.helper?.action==='review' || store.getSetting('kb.wave:'+task.waveId)) return false;
+  if (task.repoWrite===false || task.helper?.action==='review' || givesOpinion(store,task) || store.getSetting('kb.wave:'+task.waveId)) return false;
   try { return libraryRegistry(libraryHome(),store.workspaceId,task.projectId).capture; }
   catch { return false; } // Bad local configuration must not prevent normal work.
 }

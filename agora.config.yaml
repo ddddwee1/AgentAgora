@@ -7,7 +7,6 @@ runtime:
     execution: 12
   maxResidentProcesses: 16
   idleHibernateSec: 300
-  defaultPermissionMode: yolo              # plan | yolo
 
 engines:
   codex: { model: gpt-6.2-sol, effort: max }

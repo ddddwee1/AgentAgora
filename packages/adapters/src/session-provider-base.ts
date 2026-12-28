@@ -1,7 +1,6 @@
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
-import { lstatSync, realpathSync } from 'node:fs';
-import { resolve, sep } from 'node:path';
+import { resolve } from 'node:path';
 import type {
   AgoraEvent,
   ApprovalDecision,
@@ -24,7 +23,7 @@ import {
   type SteerTurnResult,
 } from './contract.js';
 import { evaluateIsolationCapabilities } from './isolation.js';
-import { type JsonObject, JsonRpcStdioTransport, type NativeSandbox, protectedProviderPaths, providerInvocation, type SpawnFunction, type WireFormat } from './json-rpc-stdio.js';
+import { type JsonObject, JsonRpcStdioTransport, type NativeSandbox, providerInvocation, type SpawnFunction, type WireFormat } from './json-rpc-stdio.js';
 import { descendants, killSurvivors } from './process-tree.js';
 import { makeApprovalRef, requestKey } from './protocol-utils.js';
 
@@ -345,17 +344,6 @@ export abstract class StdioSessionProviderBase<
 
     const { connectionGeneration, connectionInstanceId } = this.allocateConnection(input);
     const cwd = resolve(input.cwd);
-    const temp=input.temporaryDirectory;
-    if (temp!==undefined) {
-      const info=lstatSync(temp);
-      const {projectRoots,sharedReadOnlyDeps}=input.principal.fileScope;
-      const roots=[cwd,...projectRoots,...sharedReadOnlyDeps,...protectedProviderPaths()];
-      if (input.permissionMode!=='plan' || !info.isDirectory() || realpathSync(temp)!==temp ||
-          (info.mode & 0o077)!==0 || info.uid!==process.getuid?.() || roots.some(path=>{
-            const root=lstatSync(path,{throwIfNoEntry:false})?realpathSync(path):resolve(path);
-            return root===temp || root.startsWith(temp+sep) || temp.startsWith(root+sep);
-          })) throw new Error('Expected a private temporary directory outside project and protected paths');
-    }
     // All engines start their stdio servers as separate processes outside the command sandbox.
     input={...input,mcpServers:input.mcpServers.map(server=>server.transport==='stdio'
       ? {...server,...providerInvocation(server.command,server.args)} : server)};
@@ -369,10 +357,7 @@ export abstract class StdioSessionProviderBase<
         args: spawnConfig.args,
         nativeSandbox: spawnConfig.nativeSandbox,
         cwd,
-        env: input.temporaryDirectory ? {
-          ...(spawnConfig.env ?? process.env), TMPDIR:input.temporaryDirectory, TMP:input.temporaryDirectory,
-          TEMP:input.temporaryDirectory, PYTHONDONTWRITEBYTECODE:'1',
-        } : spawnConfig.env,
+        env: spawnConfig.env,
         ...(spawnConfig.wire ? { wire: spawnConfig.wire } : {}),
         includeJsonRpcVersionField: spawnConfig.includeJsonRpcVersionField,
         idStyle: 'number',

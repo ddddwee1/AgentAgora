@@ -73,7 +73,6 @@ function makeProviderHarnesses(): ProviderHarness[] {
           hostSessionId: 'shared-codex',
           principal: makePrincipal(),
           cwd: '/opt/agora-ws/proj-a',
-          permissionMode: 'yolo',
           systemPrompt: 'sys',
           mcpServers: [],
         });
@@ -126,7 +125,6 @@ function makeProviderHarnesses(): ProviderHarness[] {
           hostSessionId: 'shared-agy',
           principal: makePrincipal(),
           cwd: '/opt/agora-ws/proj-a',
-          permissionMode: 'yolo',
           systemPrompt: 'sys',
           mcpServers: [],
         });
@@ -164,7 +162,6 @@ function makeProviderHarnesses(): ProviderHarness[] {
           hostSessionId: 'shared-claude',
           principal: makePrincipal(),
           cwd: '/opt/agora-ws/proj-a',
-          permissionMode: 'yolo',
           systemPrompt: 'sys',
           model: 'claude-opus-5-6',
           mcpServers: [],
@@ -219,7 +216,6 @@ function makeProviderHarnesses(): ProviderHarness[] {
           hostSessionId: 'shared-mock',
           principal: makePrincipal(),
           cwd: '/opt/agora-ws/proj-a',
-          permissionMode: 'yolo',
           systemPrompt: 'sys',
           mcpServers: [],
         });
@@ -293,7 +289,6 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'c-close',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -343,7 +338,6 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'a-close',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -372,7 +366,6 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'c-to',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -433,7 +426,6 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'a-opt',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -511,7 +503,6 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'u-fresh',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -535,7 +526,6 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'u-resumed',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
       resumeNativeSessionId: fresh.nativeSessionId,
@@ -662,7 +652,6 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'c-usage',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
       resumeNativeSessionId: 'th-usage',
@@ -724,7 +713,6 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'mock-life',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -741,7 +729,6 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'mock-life',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -774,7 +761,6 @@ describe('Phase 1 review contract edge cases', () => {
       hostSessionId: 'stuck-host',
       principal: makePrincipal(),
       cwd: '/opt/agora-ws/proj-a',
-      permissionMode: 'yolo' as const,
       systemPrompt: 'sys',
       mcpServers: [],
     };
@@ -869,7 +855,7 @@ const engines = [
 ];
 
 const sessionInput = (cwd = '/opt/agora-ws/proj-a') => ({
-  hostSessionId: 'host', principal: makePrincipal(cwd), cwd, permissionMode: 'yolo' as const, systemPrompt: 'sys', mcpServers: [],
+  hostSessionId: 'host', principal: makePrincipal(cwd), cwd, systemPrompt: 'sys', mcpServers: [],
 });
 
 for (const engine of engines) {

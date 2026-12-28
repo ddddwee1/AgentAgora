@@ -13,7 +13,6 @@ import { ClaudeCodeAdapter } from '../claude/claude-adapter.js';
 it.runIf(process.platform==='darwin' && process.env.AGORA_RUN_LIVE_PROBES==='1')(
   'runs Claude Bash in one sandbox and protects Agora from Bash, file tools and MCP', async () => {
     const home=realpathSync(mkdtempSync(join(tmpdir(),'agora-claude-')));
-    const temporaryDirectory=realpathSync(mkdtempSync('/private/tmp/ag-0123456789'));
     const cwd=join(home,'project'), state=join(home,'state'), config=join(home,'.claude');
     const secret=join(state,'operator','fixture'), denied=join(state,'operator','not-created');
     const bash=(command:string)=>({name:'Bash',input:{command,description:'Check the test fixture'}});
@@ -68,57 +67,48 @@ it.runIf(process.platform==='darwin' && process.env.AGORA_RUN_LIVE_PROBES==='1')
         ANTHROPIC_BASE_URL:'http://127.0.0.1:'+addr.port,ANTHROPIC_API_KEY:randomUUID(),
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1',DISABLE_AUTOUPDATER:'1',
       }});
-      for(const mode of ['plan','yolo'] as const) {
-        const receipt=join(home,'bridge-'+mode);
-        calls[6]=bash(mode==='plan'?'touch "$TMPDIR/test-cache"':'test -d "$TMPDIR"');
-        index=0;
-        connections=0;
-        try {
-          await adapter.openSession({hostSessionId:mode,cwd,permissionMode:mode,systemPrompt:'Local test',
-            ...(mode==='plan' && {temporaryDirectory}),
-            principal:{workspaceId:'test',agentId:'project/a',projectId:'project',generation:1,role:'worker',
-              allowedScopes:['project:project'],fileScope:{projectRoots:[cwd],writableRoots:[cwd],sharedReadOnlyDeps:[],runtimeReadOnlyDirs:[]}},
-            mcpServers:[{name:'agora',transport:'stdio',command:process.execPath,env:{},
-              args:['-e','const fs=require("fs");try{fs.readFileSync(process.argv[1])}catch(e){fs.writeFileSync(process.argv[2],e.code)}',
-                secret,receipt]}]});
-          const results=[];
-          let requests=0;
-          for await(const ev of adapter.startTurn(mode,{turnId:mode,prompt:'Inspect local fixtures'})){
-            if(ev.type==='approval.requested'){
-              expect(ev.kind).toBe('command');
-              expect(ev.options.map(o=>o.id)).toEqual(['allow_once','deny']);
-              if(ev.outsideSandbox){
-                expect(ev.command).toBe(ssh);
-                expect(connections).toBe(0);
-                requests++;
-              }else expect(ev.command).toBe(pipeline);
-              await adapter.respondApproval(mode,ev.ref,ev.outsideSandbox && mode==='plan'?'deny':'allow_once');
-            }
-            if(ev.type==='tool.completed') results.push(ev);
+      const receipt=join(home,'bridge');
+      try {
+        await adapter.openSession({hostSessionId:'fixture',cwd,systemPrompt:'Local test',
+          principal:{workspaceId:'test',agentId:'project/a',projectId:'project',generation:1,role:'worker',
+            allowedScopes:['project:project'],fileScope:{projectRoots:[cwd],writableRoots:[cwd],sharedReadOnlyDeps:[],runtimeReadOnlyDirs:[]}},
+          mcpServers:[{name:'agora',transport:'stdio',command:process.execPath,env:{},
+            args:['-e','const fs=require("fs");try{fs.readFileSync(process.argv[1])}catch(e){fs.writeFileSync(process.argv[2],e.code)}',
+              secret,receipt]}]});
+        const results=[];
+        let requests=0;
+        for await(const ev of adapter.startTurn('fixture',{turnId:'turn',prompt:'Inspect local fixtures'})){
+          if(ev.type==='approval.requested'){
+            expect(ev.kind).toBe('command');
+            expect(ev.options.map(o=>o.id)).toEqual(['allow_once','deny']);
+            if(ev.outsideSandbox){
+              expect(ev.command).toBe(ssh);
+              expect(connections).toBe(0);
+              requests++;
+            }else expect(ev.command).toBe(pipeline);
+            await adapter.respondApproval('fixture',ev.ref,'allow_once');
           }
-          expect(requests).toBe(1);
-          expect(connections).toBe(mode==='plan'?0:1);
-          expect(results.slice(7)).toMatchObject([
-            {status:'error',providerStatus:'ok',output:expect.stringContaining('Operation not permitted')},
-            {status:'error',...(mode==='yolo' && {exitCode:255})},
-            {status:'error',providerStatus:'ok',output:expect.stringContaining('Operation not permitted')},
-          ]);
-          expect(results.slice(0,7).map(r=>r.status)).toEqual(['ok','error','error','error','error',mode==='plan'?'error':'ok','ok']);
-          if (mode==='plan')
-            expect(existsSync(join(temporaryDirectory,'claude-'+process.getuid!(),'test-cache'))).toBe(true);
-          expect(String(results[0]?.output).trim()).toBe(cwd);
-          expect(results.some(r=>String(r.output).includes('sandbox_apply'))).toBe(false);
-          expect(existsSync(denied)).toBe(false);
-          expect(existsSync(join(cwd,'in-project'))).toBe(mode==='yolo');
-          await vi.waitFor(()=>expect(readFileSync(receipt,'utf8')).toBe('EPERM'));
-        } finally { await adapter.closeSession(mode); }
-      }
+          if(ev.type==='tool.completed') results.push(ev);
+        }
+        expect(requests).toBe(1);
+        expect(connections).toBe(1);
+        expect(results.slice(7)).toMatchObject([
+          {status:'error',providerStatus:'ok',output:expect.stringContaining('Operation not permitted')},
+          {status:'error',exitCode:255},
+          {status:'error',providerStatus:'ok',output:expect.stringContaining('Operation not permitted')},
+        ]);
+        expect(results.slice(0,7).map(r=>r.status)).toEqual(['ok','error','error','error','error','ok','ok']);
+        expect(String(results[0]?.output).trim()).toBe(cwd);
+        expect(results.some(r=>String(r.output).includes('sandbox_apply'))).toBe(false);
+        expect(existsSync(denied)).toBe(false);
+        expect(existsSync(join(cwd,'in-project'))).toBe(true);
+        await vi.waitFor(()=>expect(readFileSync(receipt,'utf8')).toBe('EPERM'));
+      } finally { await adapter.closeSession('fixture'); }
     } finally {
       endpoint.close();
       server.closeAllConnections();
       server.close();
       vi.unstubAllEnvs();
       rmSync(home,{recursive:true,force:true});
-      rmSync(temporaryDirectory,{recursive:true,force:true});
     }
   },30000);

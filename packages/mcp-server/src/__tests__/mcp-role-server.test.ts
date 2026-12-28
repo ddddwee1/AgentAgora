@@ -64,7 +64,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     const server=exchangeServer(store,tempDir);
     try {
       const chief=makePrincipal('library','chief','chief',null,tempDir);
-      orch.registerAgent(chief,{engineKind:'scripted-mock',permissionMode:'yolo'});
+      orch.registerAgent(chief,{engineKind:'scripted-mock'});
       orch.boot();
       const auth=new AgentTokenAuthority('exchange-menu-fixture');
       const router=new RoleScopedMcpRouter(orch,auth);
@@ -234,10 +234,11 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
 
     // A misspelled parameter could be a restriction, so the call is refused instead of running without it.
     const delegate = (args:Record<string,unknown>)=>()=>router.callTool(chiefTok,'agora_collaborate',{action:'delegate',agent:'p1/w1',text:'look',...args});
-    expect(delegate({read_only:true})).toThrow(/不支持参数 read_only，是否想用 readOnly。本次调用未执行/);
-    expect(delegate({readonly:true})).toThrow(/是否想用 readOnly/);
-    expect(delegate({sandbox:'read-only'})).toThrow(/不支持参数 sandbox，可用参数 .*readOnly/);
-    expect(delegate({readOnly:'true'})).toThrow(/readOnly 应为 true 或 false/);
+    expect(delegate({repo_write:false})).toThrow(/不支持参数 repo_write，是否想用 repoWrite。本次调用未执行/);
+    expect(delegate({repowrite:false})).toThrow(/是否想用 repoWrite/);
+    expect(delegate({sandbox:'read-only'})).toThrow(/不支持参数 sandbox，可用参数 .*repoWrite/);
+    expect(delegate({repoWrite:'false'})).toThrow(/repoWrite 应为 true 或 false/);
+    expect(delegate({readOnly:true})).toThrow(/readOnly 已移除/);
     expect(orch.store.listTasks()).toEqual([]);
     expect(router.callTool(w1Tok,'agora_context',{view:'roster',evidenceRef:undefined})).toMatchObject(roster);
 
@@ -368,7 +369,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
 });
 
 it('only advertises exchange writes to an authorized Chief in an active writing task',()=>{
-  const menu=(role:'chief'|'pm'|'worker',profile:'normal'|'readonly'|'task',opts={})=>{
+  const menu=(role:'chief'|'pm'|'worker',profile:'normal'|'task',opts={})=>{
     const fields=sessionCatalog(role,profile,{library:true,exchange:true,saveDocument:true,...opts})
       .find(x=>x.name==='agora_library')!.inputSchema.properties as Record<string,{enum?:string[]}>;
     expect(fields).not.toHaveProperty('op');
@@ -377,7 +378,6 @@ it('only advertises exchange writes to an authorized Chief in an active writing 
   };
   expect(menu('chief','task')).toEqual(['search','read','write','push','feedback','withdraw']);
   for (const role of ['worker','pm','chief'] as const) {
-    expect(menu(role,'readonly')).toEqual(['search','read']);
     expect(menu(role,'task',{repoWrite:false})).toEqual(['search','read']);
     expect(menu(role,'task',{frozen:true})).toEqual(['search','read']);
     expect(menu(role,'task',{verify:true})).toEqual(['search','read']);
@@ -387,19 +387,18 @@ it('only advertises exchange writes to an authorized Chief in an active writing 
 });
 
 it('derives the PM and Worker execution menus from the same task rights', () => {
-  for (const profile of ['task','readonly','consult'] as const) {
-    const pm=sessionCatalog('pm',profile,{configure:true});
-    expect(pm).toEqual(sessionCatalog('worker',profile,{configure:true}));
+  for (const [profile,opinion] of [['task',false],['task',true],['consult',true]] as const) {
+    const pm=sessionCatalog('pm',profile,{configure:true,opinion});
+    expect(pm).toEqual(sessionCatalog('worker',profile,{configure:true,opinion}));
     expect(pm.map(t=>t.name)).not.toContain('agora_configure');
     if (profile==='consult') {
       expect(pm.map(t=>t.name)).toEqual(['agora_context']);
       continue;
     }
     const properties=pm.find(t=>t.name==='agora_collaborate')!.inputSchema.properties!;
-    // Read-only reviews accept a focus directory and an independently authored reference.
+    // Everybody can name a focus directory and an independently authored reference. A reviewer has no lock to share.
     expect(properties).toMatchObject({scopeDir:{type:'string'},reviewOf:{type:'string'}});
-    for (const field of ['readOnly','worktree','fix']) {
-      expect(Object.hasOwn(properties,field)).toBe(profile==='task');
-    }
+    for (const field of ['repoWrite','worktree','fix']) expect(Object.hasOwn(properties,field)).toBe(!opinion);
+    expect(properties).not.toHaveProperty('readOnly');
   }
 });

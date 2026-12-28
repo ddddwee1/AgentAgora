@@ -50,7 +50,7 @@ export function usesRepository(args:Record<string,unknown>, member?:boolean, inh
     deny('不能扩大上游任务的仓库写权限');
   const write = inherited && args.repoWrite !== false && member !== false;
   if (!write && (args.scopeDir !== undefined || args.targetDir !== undefined || args.worktree))
-    deny('本地仓库只读不能指定写入目录或独立副本');
+    deny('使用独立临时目录的任务不能指定写入目录或独立副本');
   return write;
 }
 
@@ -69,7 +69,7 @@ export function requireModel(org: AgoraOrchestrator, member: AgentPrincipal, cho
 
 export function consult(org: AgoraOrchestrator, chief: AgentPrincipal, args: {
   waveId:string; projectId:string; agentId:string; text:string; model?:ModelInput; itemId?:string;
-  action?:'ask'|'review'; summarize?:boolean; required?:boolean;
+  action?:'ask'|'review'; summarize?:boolean; required?:boolean; repoWrite?:boolean;
 }) {
   if (chief.role !== 'chief') invalid('CHIEF_ONLY','仅 Chief 可直接邀请审阅者');
   const {store} = org;
@@ -81,7 +81,7 @@ export function consult(org: AgoraOrchestrator, chief: AgentPrincipal, args: {
   if (agentId !== pm.agentId) org.ensureRequestedWorkers(waveId, pm, [agentId], model ? {[agentId]:model} : {}, id);
   const reviewer = requireModel(org, store.getPrincipal(agentId)!, model);
   const task = store.createTask({ waveId, projectId: id, assignee: agentId,
-    title: args.text, acceptanceCriteria: args.text, readOnly: true, required:args.required });
+    title: args.text, acceptanceCriteria: args.text, repoWrite: args.repoWrite, required:args.required });
   // Copy just the explicitly selected revision. The reviewer cannot enumerate the council.
   const item = args.itemId ? required(store.getBoardItem('council', String(args.itemId)), 'Board item', String(args.itemId)) : null;
   store.setSetting('consult:' + task.taskId, { reviewer, action:args.action, summarize:args.summarize, item: item && {
@@ -120,8 +120,8 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         // false is a user-imposed restriction inherited by all descendants.
         const repoWrite = usesRepository(args);
         const target = project ? store.getProject(project) : projects.find(p=>p.rootDir===root);
-        if (!org.userConversationActive || !target || !canLeadProject(actor,target) || store.getSetting('readOnly.wave:'+waveId) ||
-            args.members || args.team || args.scopeDir || args.targetDir || args.worktree || args.readOnly || args.model)
+        if (!org.inChiefChat || !target || !canLeadProject(actor,target) ||
+            args.members || args.team || args.scopeDir || args.targetDir || args.worktree || args.model)
           deny('请指定有写权限的项目成员');
         const task=store.createTask({waveId,projectId:target.projectId,assignee:actor.agentId,
           title:wave.goal,acceptanceCriteria:text,repoWrite,targetDir:args.repoWrite===true ? target.rootDir : null});
@@ -135,8 +135,8 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
             (actor.projectId && actor.projectId!==m.projectId)) deny('请选择获准的活跃项目成员');
       }
       if (action!=='delegate') {
-        if (args.targetDir || (args.scopeDir!==undefined && (action!=='review'||typeof args.scopeDir!=='string')) || args.worktree || args.readOnly===false || args.fix || args.team)
-          deny('直接咨询只能只读');
+        if (args.targetDir || (args.scopeDir!==undefined && (action!=='review'||typeof args.scopeDir!=='string')) || args.worktree || args.fix || args.team)
+          deny('咨询和评审只给意见，需要修改请用 delegate');
         for (const m of selected) {
           const source = selected[0]!.projectId;
           if (!policyGate.sharesCheckout(source,m.projectId) &&
@@ -148,7 +148,8 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         const purpose = action==='review' ? 'review' : 'ask';
         const resumeChief = purpose==='review' || args.wait!==false;
         const reviews = selected.map(m=>consult(org,actor,{waveId,projectId:m.projectId,agentId:m.id,model:m.model,
-          text:(m.text ?? text)+(args.scopeDir===undefined?'':'\n只读关注目录 '+JSON.stringify(narrowScope([required(store.getProject(m.projectId),'Project',m.projectId).rootDir],String(args.scopeDir)))+'。不授予写权限。'),itemId:args.itemId===undefined?undefined:validName(String(args.itemId),'item'),
+          repoWrite:usesRepository({...args,scopeDir:undefined},m.repoWrite),
+          text:(m.text ?? text)+(args.scopeDir===undefined?'':'\n关注目录 '+JSON.stringify(narrowScope([required(store.getProject(m.projectId),'Project',m.projectId).rootDir],String(args.scopeDir)))+'。'),itemId:args.itemId===undefined?undefined:validName(String(args.itemId),'item'),
           action:purpose,summarize:resumeChief,required:args.required===true}));
         return {taskIds:reviews.map(r=>r.task.taskId),members:reviews.map(r=>r.reviewer),resumeChief};
       }
@@ -168,17 +169,16 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         if (!target?.active || target.role==='chief' || target.projectId!==projectId ||
             (target.ownerWaveId && target.ownerWaveId!==waveId) || (target.projectEpoch??1)!==(entry.epoch??1))
           deny('执行人必须是当前项目和目标的活跃成员');
-        const readOnly = args.readOnly===true || !!store.getSetting('readOnly.wave:'+waveId);
-        if (args.worktree && (args.scopeDir || args.targetDir || readOnly)) deny('独立副本不能与目录限制或只读同时指定');
-        if (args.scopeDir !== undefined && (typeof args.scopeDir !== 'string' || !args.scopeDir.trim() || args.targetDir || readOnly))
-          deny('scopeDir 仅用于项目内可写任务');
+        if (args.worktree && (args.scopeDir || args.targetDir)) deny('独立副本不能与目录限制同时指定');
+        if (args.scopeDir !== undefined && (typeof args.scopeDir !== 'string' || !args.scopeDir.trim() || args.targetDir))
+          deny('scopeDir 需要项目内的目录');
         const targetDir = args.scopeDir ? narrowScope(target.fileScope.writableRoots,String(args.scopeDir)) :
           typeof args.targetDir==='string' ? args.targetDir : null;
         if (targetDir && !args.scopeDir && !target.fileScope.writableRoots.includes(targetDir)) deny('目标目录不属于执行人');
         if (args.acceptor !== undefined) deny('普通交付无需指定验收人，请直接邀请评审者');
         const criteria=String(args.acceptanceCriteria??goal);
         const task=store.createTask({waveId,projectId,title:goal,assignee,acceptanceCriteria:criteria,
-          readOnly,repoWrite,required:args.required!==false,targetDir});
+          repoWrite,required:args.required!==false,targetDir});
         if (resource) store.setSetting('resource:'+task.taskId,resource);
         if (args.scopeDir) store.setSetting('narrowScope:'+task.taskId,targetDir);
         return {task,member:requireModel(org,target,model)};

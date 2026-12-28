@@ -83,7 +83,6 @@ const verbs = new Set([
 ]);
 const flags = new Set([
   '--dry-run',
-  '--read-only',
   '--no-repo-write',
   '--apply',
   '--project',
@@ -239,7 +238,7 @@ export class RemoteSession {
     const supplement = args[0] === 'auto' && !Object.keys(own).length &&
       this.store.getViewState().orgNodes.some(n => n.agentId === agent && n.running);
     const goalCommand = args[0]==='auto' && goalDirective(splitText(args).text.join(' '));
-    const writable = args[0] === 'auto' && !goalCommand && !supplement && !own.wave && !own['read-only'];
+    const writable = args[0] === 'auto' && !goalCommand && !supplement && !own.wave;
     if (once && (!this.source || !writable)) throw new Error('此操作不支持交付后升级');
     if (!writable) return this.execute(args, agent, operator);
     const generation = ++this.generation;

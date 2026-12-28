@@ -8,7 +8,7 @@ import {
   type AgentPrincipal,
   type NativeApprovalRef,
 } from '@agora/protocol';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgoraCoreError,
   AgoraOrchestrator,
@@ -372,13 +372,14 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       },
     });
 
+    // Requests are allowed by themselves. The engine turns this answer down, which leaves the choice to the user.
+    vi.spyOn(mock, 'respondApproval').mockResolvedValueOnce('unmatched_option');
     const orch = new AgoraOrchestrator({
       workspaceId: 'ws-apr',
       dbPath,
       clock,
       providers: { 'scripted-mock': mock },
       approvalTimeoutMs: 10_000,
-      config: parseAgoraConfig({ runtime: { defaultPermissionMode: 'plan' } }),
     });
     const pm1 = makePrincipal('ws-apr', 'p1/pm', 'pm', 'p1', projADir);
     const w1 = makePrincipal('ws-apr', 'p1/w1', 'worker', 'p1', projADir);
@@ -630,7 +631,6 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
         hostSessionId: 'parity-open',
         principal: wWs,
         cwd: projADir,
-        permissionMode: 'yolo',
         systemPrompt: 'test',
         mcpServers: [],
       })
@@ -639,7 +639,6 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       hostSessionId: 'parity-resume-ws',
       principal: wWs,
       cwd: projADir,
-      permissionMode: 'yolo',
       systemPrompt: 'test',
       mcpServers: [],
       resumeNativeSessionId: openedNativeSession.nativeSessionId,
@@ -754,9 +753,9 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       return origOpen(input);
     };
 
+    vi.spyOn(mock, 'respondApproval').mockResolvedValueOnce('unmatched_option');
     const orch = new AgoraOrchestrator({
       workspaceId: 'ws-p2r-edge',
-      config: parseAgoraConfig({ runtime: { defaultPermissionMode: 'plan' } }),
       dbPath,
       clock,
       providers: { 'scripted-mock': mock },

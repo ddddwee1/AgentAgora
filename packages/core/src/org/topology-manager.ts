@@ -36,10 +36,10 @@ export class TopologyManager {
     private readonly hooks: TopologyRuntimeHooks) {}
 
   private register(principal: AgentPrincipal, input: MemberSettings) {
-    const { permissionMode, systemPrompt, mcpServers } = input;
+    const { systemPrompt, mcpServers } = input;
     this.hooks.registerAgentRuntime(principal, {
       ...this.hooks.resolveModel(principal, input),
-      ...(permissionMode && { permissionMode }), ...(systemPrompt && { systemPrompt }), ...(mcpServers && { mcpServers }),
+      ...(systemPrompt && { systemPrompt }), ...(mcpServers && { mcpServers }),
     });
   }
 

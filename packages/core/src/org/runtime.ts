@@ -1,4 +1,4 @@
-import type { EngineKind, McpServerSpec, PermissionMode, ResolvedAgoraConfig } from '@agora/protocol';
+import type { EngineKind, McpServerSpec, ResolvedAgoraConfig } from '@agora/protocol';
 import { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 import { PolicyGate } from '../policy/policy-gate.js';
 import { WorkspaceStateStore } from '../store/state-store.js';
@@ -14,7 +14,6 @@ export interface AgentRuntimeBinding {
   readonly engineKind: EngineKind;
   readonly model?: string;
   readonly effort?: import('@agora/protocol').ReasoningEffort;
-  readonly permissionMode?: PermissionMode;
   readonly systemPrompt?: string;
   readonly mcpServers?: readonly McpServerSpec[];
 }

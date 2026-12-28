@@ -6,6 +6,8 @@ interface Command {
   readonly values?: readonly string[];
   /** Options that are either present or not. */
   readonly switches?: readonly string[];
+  /** Options of earlier releases, with what to do instead. They stop the command and never turn into words of the message. */
+  readonly retired?: Readonly<Record<string, string>>;
   /** Position of the free text. From there on the words belong to the user. */
   readonly text?: number;
 }
@@ -28,7 +30,8 @@ const commands: Readonly<Record<string, Command>> = {
   upgrade: { values: ['package'], switches: ['local', 'full', 'remote', 'background'] },
   checks: {},
   setup: { switches: ['dry-run', 'apply'], text: 1 },
-  auto: { values: ['project', 'worker', 'create-workers', 'wave'], switches: ['chief', 'read-only', 'no-repo-write', 'worktree'], text: 1 },
+  auto: { values: ['project', 'worker', 'create-workers', 'wave'], switches: ['chief', 'no-repo-write', 'worktree'], text: 1,
+    retired: { 'read-only': '只读模式已移除，只要分析时在正文中写明不修改文件' } },
   consult: { values: ['model', 'effort', 'adapter', 'item', 'worker'], text: 2 },
   model: { values: ['effort'], switches: ['refresh'] },
   reorg: { text: 2 },
@@ -106,6 +109,8 @@ export function parseFlags(argv: readonly string[]) {
     const option = optionName(token)!;
     const type = anyKind(spec, option);
     if (!type) {
+      const gone = spec.retired && closest(option, Object.keys(spec.retired));
+      if (gone) throw new Error(`${name} 不支持 --${option}。${spec.retired![gone]}。命令未执行。`);
       const guess = closest(option, [spec, common].flatMap(s => [...s.values ?? [], ...s.switches ?? []]));
       throw new Error(`${name} 不支持 --${option}${guess ? `，是否想用 --${guess}` : ''}。命令未执行。` +
         (spec.text === undefined ? '' : '如果它是正文的一部分，请给正文加引号，或把正文放在 -- 之后。'));
@@ -179,7 +184,7 @@ export function parseLine(line: string): string[] {
 
   let end = first + 1;
   if (!tokens[first]!.quoted || !dashes(end)) {
-    const own = [...spec.values ?? [], ...spec.switches ?? []];
+    const own = [...spec.values ?? [], ...spec.switches ?? [], ...Object.keys(spec.retired ?? {})];
     // A near miss counts too. The strict parser then refuses it, instead of running without the restriction.
     const onlyOptions = (from: number) => {
       for (let i = from; i < tokens.length; i++) {

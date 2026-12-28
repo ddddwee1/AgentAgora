@@ -3,7 +3,7 @@ import { constants, readFileSync, copyFileSync, existsSync, mkdirSync, renameSyn
 import { join, dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parentPort, workerData } from 'node:worker_threads';
-import { planConfig, KnowledgeEdits, loadKnowledge, openWorkspace, preserveKnowledge, type AgoraOrchestratorOptions } from '@agora/core';
+import { KnowledgeEdits, loadKnowledge, openWorkspace, preserveKnowledge, withoutApprovalMode, type AgoraOrchestratorOptions } from '@agora/core';
 import { fileHash, inspectBackup, paths, preview, projectFiles, readState, setting, type Change, type Manifest } from './workspace-files.js';
 import { flush, versionOf } from './upgrade/state.js';
 import { installedProviders } from './workspace-providers.js';
@@ -89,9 +89,8 @@ export async function prepare(options:Options, providers:AgoraOrchestratorOption
   const {root}=current.m;
   const config=join(p.dir,'config-'+generation+'.yaml');
   const policy=readState(current.state,id,db=>{
-    const prev=setting<{runtime:{defaultPermissionMode:string}}>(db,'config');
     const main=db.prepare("SELECT epoch FROM projects WHERE project_id='main' AND root_dir=? AND status='active'").get(root);
-    return {permission:prev?.runtime.defaultPermissionMode??'plan',checks:setting(db,'local.checks')??{},
+    return {checks:setting(db,'local.checks')??{},
       main:Number(main?.epoch??0),epoch:Number(db.prepare('SELECT daemon_epoch FROM meta').get()!.daemon_epoch),
       floor:Math.max(Date.now(),(setting<number>(db,'reset.epochFloor')??0)+1,
         Number(db.prepare('SELECT max(epoch) AS n FROM projects').get()!.n)+1)};
@@ -102,8 +101,7 @@ export async function prepare(options:Options, providers:AgoraOrchestratorOption
   for(const ext of ['','-wal','-shm','-journal']) rmSync(p.next+ext,{force:true});
   if(restore) copyFileSync(restore.state,p.next);
   else {
-    writeFileSync(config,JSON.stringify({version:1,runtime:{defaultPermissionMode:policy.permission}})+'\n',
-      {flag:'wx',mode:0o600,flush:true});
+    writeFileSync(config,JSON.stringify({version:1})+'\n',{flag:'wx',mode:0o600,flush:true});
     const blank=openWorkspace({workspaceId:id,rootDir:root,dbPath:p.next,configFile:config,providers});
     await blank.shutdown();
   }
@@ -114,14 +112,9 @@ export async function prepare(options:Options, providers:AgoraOrchestratorOption
     if(restore || action.keepConfig) {
       configFile=setting<string>(db,'configFile')!;
       if(!configFile || setting(db,'root')!==root) throw new Error('配置或根目录不匹配');
-      const restricted=restore && policy.permission==='plan'
-        ?planConfig(restore.m.config?readFileSync(join(restore.dir,'config.yaml'),'utf8'):undefined):undefined;
-      if(restricted) {
-        writeFileSync(config,restricted,{mode:0o600,flag:'wx',flush:true});
-        configFile=config;
-      } else if(restore && (existsSync(configFile)?fileHash(configFile):null)!==restore.m.config){
-        if(restore.m.config) copyFileSync(join(restore.dir,'config.yaml'),config);
-        else writeFileSync(config,'version: 1\n',{mode:0o600,flag:'wx',flush:true});
+      if(restore && (existsSync(configFile)?fileHash(configFile):null)!==restore.m.config){
+        writeFileSync(config,restore.m.config ? withoutApprovalMode(readFileSync(join(restore.dir,'config.yaml'),'utf8')) : 'version: 1\n',
+          {mode:0o600,flag:'wx',flush:true});
         configFile=config;
       }
     }

@@ -286,7 +286,7 @@ describe('a member whose work Codex refuses', () => {
       }
       return engine === CODEX ? refuse(turn) : done(turn, 'opinion of ' + agent, taskId, 'passed');
     });
-    const { waveId } = await w.org.converse('chief', 'ask both', false);
+    const { waveId } = await w.org.converse('chief', 'ask both');
     expect(await w.org.runWave(waveId!)).toMatchObject({ status: 'succeeded' });
     const summary = w.turns.filter((t) => t.agent === 'chief').at(-1)!.prompt;
     for (const text of ['opinion of core/a', 'opinion of core/b', 'engineSwitch 表示']) expect(summary).toContain(text);
@@ -347,7 +347,7 @@ describe('refused work that the other engine cannot finish either', () => {
       }
       return engine === CODEX ? refuse(turn) : engine === AGY ? fail(turn, 'AGY_PROMPT_FAILED') : done(turn, 'none found', taskId, 'passed');
     });
-    const { waveId } = await w.org.converse('chief', 'ask', false);
+    const { waveId } = await w.org.converse('chief', 'ask');
     expect(await w.org.runWave(waveId!)).toMatchObject({ status: 'succeeded' });
     expect(w.turns.at(-1)!.prompt).toContain('none found');
   });

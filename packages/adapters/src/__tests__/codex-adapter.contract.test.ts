@@ -32,7 +32,7 @@ describe('CodexAppServerAdapter contract tests', () => {
       const adapter = new CodexAppServerAdapter({ spawnFn });
       for (const resumeNativeSessionId of [undefined, 'thread']) {
         const opened = await adapter.openSession({
-          hostSessionId: 'future', principal: makePrincipal(), cwd: '/tmp/proj-a', permissionMode: 'plan',
+          hostSessionId: 'future', principal: makePrincipal(), cwd: '/tmp/proj-a',
           systemPrompt: '', mcpServers: [], resumeNativeSessionId,
         });
         expect(opened.capabilities).toMatchObject({ engineVersion: version, verifiedWriteIsolation: 'configured' });
@@ -45,16 +45,16 @@ describe('CodexAppServerAdapter contract tests', () => {
   it.each([
     ['missing', undefined],
     ['wrong policy', { type: 'dangerFullAccess' }],
-    ['unexpected writes', { type: 'workspaceWrite', networkAccess: true }],
+    ['no writes', { type: 'readOnly', networkAccess: true }],
     ['extra directory', { type: 'workspaceWrite', writableRoots: ['/outside'], networkAccess: false }],
-  ] as const)('rejects a Codex sandbox mismatch before turn/start (%s)', async (reason, sandbox) => {
+  ] as const)('rejects a Codex sandbox mismatch before turn/start (%s)', async (_reason, sandbox) => {
     const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
       if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'client/0.171.0' } });
       if (msg.method === 'thread/resume') conn.send({ id: msg.id, result: { ...threadReply(msg,'thread'), sandbox } });
     });
     const adapter = new CodexAppServerAdapter({ spawnFn });
     await expect(adapter.openSession({
-      hostSessionId: 'deny', principal: makePrincipal(), cwd: '/tmp/proj-a', permissionMode: reason==='unexpected writes'?'plan':'yolo',
+      hostSessionId: 'deny', principal: makePrincipal(), cwd: '/tmp/proj-a',
       systemPrompt: '', mcpServers: [], resumeNativeSessionId: 'thread',
     })).rejects.toThrow(IsolationRequirementError);
     expect(connections[0]!.received.some(m => m.method === 'turn/start')).toBe(false);
@@ -75,11 +75,11 @@ describe('CodexAppServerAdapter contract tests', () => {
     });
     const adapter=new CodexAppServerAdapter({spawnFn});
     await expect(adapter.openSession({hostSessionId:'deny',principal:makePrincipal(),cwd:'/tmp/proj-a',
-      permissionMode:'yolo',systemPrompt:'',mcpServers:[]})).rejects.toThrow(IsolationRequirementError);
+     systemPrompt:'',mcpServers:[]})).rejects.toThrow(IsolationRequirementError);
     expect(connections[0]!.received.some(m=>m.method==='turn/start')).toBe(false);
   });
 
-  it.each(['plan','yolo'] as const)('enables networking on every %s turn without granting extra writes', async permissionMode => {
+  it('enables networking on every turn without granting extra writes', async () => {
     const {spawnFn,connections} = createFakeSpawn((conn,msg) => {
       if (msg.method === 'initialize') conn.send({id:msg.id,result:{}});
       if (msg.method === 'thread/start' || msg.method === 'thread/resume') {
@@ -94,7 +94,7 @@ describe('CodexAppServerAdapter contract tests', () => {
     const adapter = new CodexAppServerAdapter({spawnFn});
     for (const resumeNativeSessionId of [undefined,'online']) {
       await adapter.openSession({hostSessionId:'check',principal:makePrincipal(),cwd:'/tmp/proj-a',
-        permissionMode,systemPrompt:'',mcpServers:[],resumeNativeSessionId});
+        systemPrompt:'',mcpServers:[],resumeNativeSessionId});
       try {
         const events = [];
         for await (const event of adapter.startTurn('check',{turnId:'net',prompt:'network probe'})) events.push(event);
@@ -106,14 +106,14 @@ describe('CodexAppServerAdapter contract tests', () => {
         expect(connection.command).toBe('codex');
         expect(connection.received[0]!.params).toMatchObject({capabilities:{experimentalApi:true}});
         expect(thread.runtimeWorkspaceRoots).toEqual(['/tmp/proj-a']);
-        expect(thread.permissions).toMatch(permissionMode==='plan'?/^agora-read-/:/^agora-write-/);
+        expect(thread.permissions).toMatch(/^agora-[0-9a-f-]{36}$/);
         expect(connection.args).toContain('default_permissions='+JSON.stringify(thread.permissions));
         const profile=connection.args.find(s=>s.startsWith('permissions.'+thread.permissions+'='))!;
         expect(profile).toContain('network={enabled=true}');
         expect(profile).toContain('/operator"="deny"');
         expect(profile).toContain('/remote.key"="deny"');
         expect(profile).toContain('/libraries"="deny"');
-        expect(profile).toContain(permissionMode==='plan'?'extends=":read-only"':'extends=":workspace"');
+        expect(profile).toContain('extends=":workspace"');
         expect(turn).toMatchObject({approvalPolicy:'never',permissions:thread.permissions});
         expect(turn).not.toHaveProperty('sandboxPolicy');
       } finally { await adapter.closeSession('check'); }
@@ -135,7 +135,7 @@ describe('CodexAppServerAdapter contract tests', () => {
     });
     const adapter=new CodexAppServerAdapter({spawnFn});
     await adapter.openSession({hostSessionId:'policy',principal:makePrincipal(),cwd:'/tmp/proj-a',
-      permissionMode:'yolo',systemPrompt:'',mcpServers:[]});
+     systemPrompt:'',mcpServers:[]});
     try {
       const events=[];
       for await (const event of adapter.startTurn('policy',{turnId:'one',prompt:'fixture'}))events.push(event);
@@ -167,7 +167,7 @@ describe('CodexAppServerAdapter contract tests', () => {
       }
     });
     const adapter = new CodexAppServerAdapter({ spawnFn });
-    await adapter.openSession({ hostSessionId: 'h', principal: makePrincipal(), cwd: '/tmp/proj-a', permissionMode: 'yolo', systemPrompt: '', mcpServers: [] });
+    await adapter.openSession({ hostSessionId: 'h', principal: makePrincipal(), cwd: '/tmp/proj-a', systemPrompt: '', mcpServers: [] });
     try {
       const events: AgoraEvent[] = [];
       for await (const event of adapter.startTurn('h', { turnId: 't', prompt: 'x' })) events.push(event);
@@ -182,7 +182,7 @@ describe('CodexAppServerAdapter contract tests', () => {
         conn.send({ id: msg.id, result: { ...threadReply(msg, 'thread'), approvalPolicy: 'untrusted' } });
     });
     await expect(new CodexAppServerAdapter({ spawnFn }).openSession({
-      hostSessionId: 'deny', principal: makePrincipal(), cwd: '/tmp/proj-a', permissionMode: 'yolo',
+      hostSessionId: 'deny', principal: makePrincipal(), cwd: '/tmp/proj-a',
       systemPrompt: '', mcpServers: [],
     })).rejects.toThrow(AdapterCapabilityError);
   });
@@ -211,7 +211,6 @@ describe('CodexAppServerAdapter contract tests', () => {
       hostSessionId: 'h-1',
       principal,
       cwd: '/tmp/proj-a',
-      permissionMode: 'yolo',
       model: 'gpt-5.4',
       systemPrompt: 'Role: p1/w1-codex',
       mcpServers: [
@@ -337,7 +336,6 @@ describe('CodexAppServerAdapter contract tests', () => {
       hostSessionId: 'h-stream',
       principal: makePrincipal(),
       cwd: '/tmp/proj-a',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -458,7 +456,6 @@ describe('CodexAppServerAdapter contract tests', () => {
       hostSessionId: 'h-cancel',
       principal: makePrincipal(),
       cwd: '/tmp/proj-a',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -493,7 +490,6 @@ describe('CodexAppServerAdapter contract tests', () => {
       hostSessionId: 'h-res',
       principal: makePrincipal(),
       cwd: '/tmp/proj-a',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
       resumeNativeSessionId: 'thr-existing',
@@ -539,7 +535,6 @@ describe('CodexAppServerAdapter contract tests', () => {
       hostSessionId: 'h-mcp',
       principal: makePrincipal(),
       cwd: '/tmp/proj-a',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -592,7 +587,6 @@ describe('CodexAppServerAdapter contract tests', () => {
         hostSessionId: 'h-preack-ok',
         principal: makePrincipal(),
         cwd: '/tmp/proj-a',
-        permissionMode: 'yolo',
         systemPrompt: 'sys',
         mcpServers: [],
       });
@@ -661,7 +655,6 @@ describe('CodexAppServerAdapter contract tests', () => {
         hostSessionId: 'h-buf-end',
         principal: makePrincipal(),
         cwd: '/tmp/proj-a',
-        permissionMode: 'yolo',
         systemPrompt: 'sys',
         mcpServers: [],
       });
@@ -711,7 +704,6 @@ describe('CodexAppServerAdapter contract tests', () => {
         hostSessionId: 'h-steer-rej',
         principal: makePrincipal(),
         cwd: '/tmp/proj-a',
-        permissionMode: 'yolo',
         systemPrompt: 'sys',
         mcpServers: [],
       });
@@ -755,7 +747,6 @@ describe('CodexAppServerAdapter contract tests', () => {
         hostSessionId: 'h-steer-drop',
         principal: makePrincipal(),
         cwd: '/tmp/proj-a',
-        permissionMode: 'yolo',
         systemPrompt: 'sys',
         mcpServers: [],
       });
@@ -800,7 +791,6 @@ describe('CodexAppServerAdapter contract tests', () => {
         hostSessionId: 'h-steer-empty',
         principal: makePrincipal(),
         cwd: '/tmp/proj-a',
-        permissionMode: 'yolo',
         systemPrompt: 'sys',
         mcpServers: [],
       });
@@ -845,7 +835,6 @@ describe('CodexAppServerAdapter contract tests', () => {
         hostSessionId: 'h-steer-wrong-turn',
         principal: makePrincipal(),
         cwd: '/tmp/proj-a',
-        permissionMode: 'yolo',
         systemPrompt: 'sys',
         mcpServers: [],
       });
@@ -906,7 +895,6 @@ describe('CodexAppServerAdapter contract tests', () => {
         hostSessionId: hostId,
         principal: makePrincipal(),
         cwd: '/tmp/proj-a',
-        permissionMode: 'yolo',
         systemPrompt: 'sys',
         mcpServers: [],
       });
@@ -973,7 +961,6 @@ describe('CodexAppServerAdapter contract tests', () => {
         hostSessionId: hostId,
         principal: makePrincipal(),
         cwd: '/tmp/proj-a',
-        permissionMode: 'yolo',
         systemPrompt: 'sys',
         mcpServers: [],
       });
@@ -997,11 +984,9 @@ describe('CodexAppServerAdapter contract tests', () => {
 
 describe('Codex delivery permissions', () => {
   it.each([
-    ['yolo', true, ['agora_board', 'agora_check', 'agora_collaborate', 'agora_commit', 'agora_context', 'agora_handoff', 'agora_library']],
-    ['plan', true, ['agora_board', 'agora_check', 'agora_collaborate', 'agora_context', 'agora_handoff', 'agora_library']],
-    ['plan', false, []],
-    ['yolo', false, []],
-  ] as const)('maps %s on the trusted bridge (%s) without broadening other servers', async (permissionMode, autoApproveDelivery, expected) => {
+    [true, ['agora_board', 'agora_check', 'agora_collaborate', 'agora_commit', 'agora_context', 'agora_handoff', 'agora_library']],
+    [false, []],
+  ] as const)('approves only the trusted bridge (%s) without broadening other servers', async (autoApproveDelivery, expected) => {
     const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
       if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
       if (msg.method === 'thread/start') conn.send({ id: msg.id, result: threadReply(msg, 'trusted-test') });
@@ -1010,7 +995,7 @@ describe('Codex delivery permissions', () => {
     const cwd = '/tmp/proj-a';
     await adapter.openSession({
       hostSessionId: 'delivery', principal: makePrincipal(cwd), cwd,
-      autoApproveDelivery, permissionMode, systemPrompt: 'test', mcpServers: ['agora', 'custom'].map(name => ({
+      autoApproveDelivery, systemPrompt: 'test', mcpServers: ['agora', 'custom'].map(name => ({
         name, transport: 'stdio' as const, command: 'node', args: ['fixture.js'], env: {},
       })),
     });
@@ -1023,7 +1008,6 @@ describe('Codex delivery permissions', () => {
       expect(Object.keys(agora?.tools ?? {}).sort()).toEqual(expected);
       expect(Object.values(agora?.tools ?? {}).every(v => v.approval_mode === 'approve')).toBe(true);
       expect(custom?.tools).toBeUndefined();
-      expect(params.permissions).toMatch(permissionMode === 'plan' ? /^agora-read-/ : /^agora-write-/);
     } finally {
       await adapter.closeSession('delivery');
     }

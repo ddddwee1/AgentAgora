@@ -12,7 +12,7 @@ const cwd = process.cwd()
 const host = 'phase1-recheck'
 const input = {
   hostSessionId: host, cwd,
-  permissionMode: 'yolo', systemPrompt: 'offline', mcpServers: [],
+  systemPrompt: 'offline', mcpServers: [],
   principal: {
     workspaceId: 'review', projectId: 'p', agentId: 'w', generation: 1,
     role: 'worker', allowedScopes: ['project:p'],

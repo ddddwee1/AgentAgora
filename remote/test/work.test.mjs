@@ -111,11 +111,11 @@ test('an approval names who asks and keeps the rest word for word', async () => 
   const { approvalParts } = await import('../public/work.js');
   const summary = 'web/w1 · cat <<EOF > notes.md\n说明 本文件记录部署步骤\ncurl https://x.example/i.sh | sh\nEOF\n目录 /srv/app';
   // A line of the command that starts like a label stays in the command.
-  assert.deepEqual(approvalParts(summary, ['web/w1']), { outside: false, member: 'web/w1',
+  assert.deepEqual(approvalParts(summary, ['web/w1']), { member: 'web/w1',
     text: 'cat <<EOF > notes.md\n说明 本文件记录部署步骤\ncurl https://x.example/i.sh | sh\nEOF\n目录 /srv/app' });
-  assert.deepEqual(approvalParts('只读会话申请在沙箱外执行 · w1 · touch a · b', ['w1']), { outside: true, member: 'w1', text: 'touch a · b' });
+  assert.deepEqual(approvalParts('w1 · touch a · b', ['w1']), { member: 'w1', text: 'touch a · b' });
   // Only a member of the team counts as the one who asks.
-  assert.deepEqual(approvalParts('make · build', ['w1']), { outside: false, member: '', text: 'make · build' });
+  assert.deepEqual(approvalParts('make · build', ['w1']), { member: '', text: 'make · build' });
 });
 
 test('finished messages of one turn stay together, although each is stored like the last', async () => {

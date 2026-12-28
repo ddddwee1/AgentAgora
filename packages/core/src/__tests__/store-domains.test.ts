@@ -1,4 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, onTestFinished } from 'vitest';
+import { givesOpinion } from '../runtime/write-scope.js';
 import { WorkspaceStateStore } from '../store/state-store.js';
 
 describe('state store domain composition', () => {
@@ -50,19 +55,61 @@ describe('state store domain composition', () => {
     }
   });
 
+  it('takes over the tasks that an earlier release kept read-only', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agora-older-'));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, 'state.sqlite');
+    const before = new WorkspaceStateStore({ workspaceId: 'one', dbPath });
+    const add = (taskId: string, status: 'ready' | 'paused' | 'succeeded', extra = {}) => {
+      before.createTask({ taskId, waveId: 'w', projectId: 'p', title: taskId, assignee: 'a', acceptanceCriteria: 'c', ...extra });
+      before.updateTask(taskId, { status });
+    };
+    const helper = (action: string) => ({ helper: { parent: 'writer', parentRevision: 1, action } });
+    add('writer', 'ready', { targetDir: '/p' });
+    add('repair', 'ready', helper('review'));
+    add('review', 'ready', helper('review'));
+    add('advice', 'ready', helper('ask'));
+    add('consult', 'ready');
+    add('goal', 'paused');
+    add('done', 'succeeded');
+    before.setSetting('consult:consult', { action: 'review' });
+    before.setSetting('readOnly.wave:w', true);
+    before.close();
+    const db = new DatabaseSync(dbPath);
+    db.exec("ALTER TABLE tasks ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0;" +
+      "UPDATE tasks SET read_only=1 WHERE task_id NOT IN ('writer','repair')");
+    db.close();
+    // Once on the first start, and nothing more on the next.
+    for (let start = 0; start < 2; start++) {
+      const store = new WorkspaceStateStore({ workspaceId: 'one', dbPath });
+      try {
+        const own = (id: string) => store.getTask(id)!.repoWrite === false;
+        // Unfinished work that was not to change the project gets a directory of its own. What has ended stays as it was.
+        expect(['writer', 'repair', 'review', 'advice', 'consult', 'goal', 'done'].filter(own)).toEqual(['goal']);
+        // A review that repairs is told apart from one that only gives an opinion.
+        expect(['writer', 'repair', 'review', 'advice', 'consult'].filter((id) => givesOpinion(store, store.getTask(id)!)))
+          .toEqual(['review', 'advice', 'consult']);
+        expect(store.getTask('repair')!.helper).toMatchObject({ action: 'review', fix: true });
+        expect(store.getTask('writer')!.targetDir).toBe('/p');
+        expect(store.getSetting('readOnly.wave:w')).toBeUndefined();
+        expect(store.createTask({ waveId: 'w', projectId: 'p', title: 'next', assignee: 'a', acceptanceCriteria: 'c' }).repoWrite).not.toBe(false);
+      } finally { store.close(); }
+    }
+  });
+
   it('limits patches and filters to declared columns and round-trips nullable fields', () => {
     const store = new WorkspaceStateStore({ workspaceId: 'one', dbPath: ':memory:' });
     try {
       const params = {
         taskId: 't', waveId: 'w', projectId: 'p', title: 'one', assignee: 'a',
-        acceptanceCriteria: 'c', readOnly: true, targetDir: '/p', required: false, revision: 77,
+        acceptanceCriteria: 'c', targetDir: '/p', required: false, revision: 77,
       };
       store.createTask(params);
       const patch = { projectId: 'other', required: true, targetDir: undefined, status: 'paused' as const };
       store.updateTask('t', patch);
       const filter = { projectId: 'p', title: 'ignored', workspaceId: 'other' };
       expect(store.listTasks(filter)).toMatchObject([{
-        revision: 1, projectId: 'p', readOnly: true, required: false, status: 'paused', targetDir: '/p',
+        revision: 1, projectId: 'p', required: false, status: 'paused', targetDir: '/p',
       }]);
       expect(store.updateTask('t', { targetDir: null }).targetDir).toBeNull();
       const nativeRef = { nativeRequestId: 0, connectionGeneration: 1, connectionInstanceId: 'conn', turnId: 'turn' };

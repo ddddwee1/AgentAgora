@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { AgentPrincipal } from '@agora/protocol';
 import { formatAgentActorKey, ModelChoiceSchema } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, catalogChoice, closest, hasLibrary, readLibrary, shareBuild, sharedBuilds, visibleResults, taskChecks, collaborate, teamInstructions, PolicyForbiddenError, writeBoardItem, messageText, sharedBoard, RevisionConflictError, projectDocument,
+  type AgoraOrchestrator, catalogChoice, closest, givesOpinion, hasLibrary, readLibrary, shareBuild, sharedBuilds, visibleResults, taskChecks, collaborate, teamInstructions, PolicyForbiddenError, writeBoardItem, messageText, sharedBoard, RevisionConflictError, projectDocument,
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
 import { sessionCatalog, toolParameters, type McpToolDescriptor } from './catalog.js';
@@ -17,6 +17,8 @@ function checkParameters(tool: string, args: Record<string, unknown>) {
   for (const [key, value] of Object.entries(args)) {
     if (value == null) continue;
     if (!known.has(key)) {
+      // A conversation from before the upgrade has it in its history.
+      if (key === 'readOnly') throw new PolicyForbiddenError('readOnly 已移除。只要意见用 ask 或 review，不改本地仓库用 repoWrite:false。本次调用未执行。');
       const guess = closest(key, known.keys());
       throw new PolicyForbiddenError(`不支持参数 ${key.slice(0, 80)}，${guess ? `是否想用 ${guess}` : '可用参数 ' + [...known.keys()].join('、')}。本次调用未执行。`);
     }
@@ -42,7 +44,7 @@ export class RoleScopedMcpRouter {
   }
 
   private managesTeam(role: AgentPrincipal['role']) {
-    return role === 'pm' || (role === 'chief' && this.orchestrator.userConversationActive);
+    return role === 'pm' || (role === 'chief' && this.orchestrator.inChiefChat);
   }
 
   private menu(principal: AgentPrincipal) {
@@ -62,14 +64,14 @@ export class RoleScopedMcpRouter {
     const parallel = org.parallel.state(task.taskId);
     const verify = !!parallel?.verify;
     if (store.getSetting('consult:' + task.taskId)) return sessionCatalog(role,'consult',{verify,pages:!!store.getSetting('kb.wave:'+task.waveId)});
-    const readOnly = org.isReadOnlyTask(task);
+    const opinion = givesOpinion(store,task);
     const exchange = hasExchange();
-    return sessionCatalog(role,readOnly ? 'readonly' : 'task',{
-      offline, exchange, readOnlyLibrary:(exchange||offline) && (!!parallel || store.getSetting<string[]>('org.frozen')?.includes(task.projectId)),
+    return sessionCatalog(role,'task',{
+      offline, exchange, opinion, frozenLibrary:(exchange||offline) && (!!parallel || store.getSetting<string[]>('org.frozen')?.includes(task.projectId)),
       library:role!=='chief' && (offline || exchange || hasLibrary(parallel ? task.targetDir ?? undefined :
         store.getProject(task.projectId)?.rootDir, org.workspaceId, task.projectId)),
-      repoWrite:task.repoWrite, verify, frozen, checks:taskChecks(store,task,readOnly), saveDocument:org.canSaveDocument(agentId,task),
-      commit:!readOnly && task.repoWrite!==false && (role!=='chief' || !!task.targetDir),
+      repoWrite:task.repoWrite, verify, frozen, checks:taskChecks(store,task), saveDocument:org.canSaveDocument(agentId,task),
+      commit:!opinion && task.repoWrite!==false && (role!=='chief' || !!task.targetDir),
     });
   }
 
@@ -263,7 +265,7 @@ export class RoleScopedMcpRouter {
           throw new PolicyForbiddenError('versioned 仅适用于写入 artifact 文档');
         if (args.file!==undefined && args.artifact===undefined) {
           const active=execution && store.getTask(execution.taskId);
-          if (!active || active.assignee!==principal.agentId || org.isReadOnlyTask(active) || action!=='write' ||
+          if (!active || active.assignee!==principal.agentId || action!=='write' ||
               typeof args.file!=='string'||typeof args.versionRef!=='string'||activeConsultTaskId||!execution ||
               Object.keys(args).some(k=>!['file','versionRef','action','commandId'].includes(k)))
             throw new PolicyForbiddenError('执行中可单独传 file 和 versionRef 共享构建文件');
@@ -274,7 +276,7 @@ export class RoleScopedMcpRouter {
         if (action !== 'read' && action !== 'write') throw new PolicyForbiddenError('未知的看板操作');
         if (args.artifact !== undefined) {
           if (action === 'write' && !org.canSaveDocument(principal.agentId,task))
-            throw new PolicyForbiddenError('当前只读或非执行会话不能保存报告，可在最终答复中交付');
+            throw new PolicyForbiddenError('仅执行中的任务和 Chief 对话可以保存报告，请在最终答复中交付');
           return projectDocument(store,principal,task,args,signal);
         }
         if (args.projectId !== undefined) throw new PolicyForbiddenError('projectId 仅用于共享文档');

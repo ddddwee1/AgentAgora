@@ -47,7 +47,6 @@ describe('ScriptedMockAdapter', () => {
       hostSessionId: 'm1',
       principal,
       cwd: '/tmp/p1',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });

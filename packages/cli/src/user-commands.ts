@@ -31,7 +31,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--config <yaml>] [-
   workspace restore <backup-id> [--dry-run | --confirm <digest>]
   setup ["team requirements"] [--dry-run]   Ask Chief to configure this workspace
   setup --apply                 Apply the exact preview without a new model call
-  auto "message" [--project <id> [--worker <id>] [--worktree]] [--chief] [--read-only | --no-repo-write] [--create-workers <id1,id2,...>]
+  auto "message" [--project <id> [--worker <id>] [--worktree]] [--chief] [--no-repo-write] [--create-workers <id1,id2,...>]
   consult <project> "review instructions" [--model <id> --effort <level>] [--item <council item>] [--worker <id>]
   auto --wave <id>               Continue a wave
   model catalog [--refresh]     Discover models and reasoning levels on this machine
@@ -154,15 +154,14 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
         });
       }
       if (flags.worktree && (flags.wave || !projectId)) throw new Error('Use --worktree with auto --project');
-      if (flags['no-repo-write'] && (flags.wave || flags.worktree || flags['read-only']))
-        throw new Error('--no-repo-write 只适用于新任务，不能与 --worktree 或 --read-only 同用');
-      if (flags['read-only'] && flags.wave) throw new Error('Use --read-only with a new message');
+      if (flags['no-repo-write'] && (flags.wave || flags.worktree))
+        throw new Error('--no-repo-write 只适用于新任务，不能与 --worktree 同用');
       if (typeof flags.wave === 'string') {
         if (action) throw new Error('Provide a goal or --wave, not both');
         return output('wave.run', { waveId: flags.wave, projectId, requestedWorkerIds });
       }
       if (!action) throw new Error('Enter a message or auto --wave <id>');
-      return output('workspace.submit', { ...(io.operator?.startsWith('remote:') && {pairingOrigin:remoteOrigin(remoteUrl())}), text: args.slice(1).join(' '), projectId, requestedWorkerIds, worker: flags.worker, worktree: flags.worktree === true, chief: flags.chief === true, readOnly: flags['read-only'] === true, ...(flags['no-repo-write'] && {repoWrite:false}) });
+      return output('workspace.submit', { ...(io.operator?.startsWith('remote:') && {pairingOrigin:remoteOrigin(remoteUrl())}), text: args.slice(1).join(' '), projectId, requestedWorkerIds, worker: flags.worker, worktree: flags.worktree === true, chief: flags.chief === true, ...(flags['no-repo-write'] && {repoWrite:false}) });
     }
     case 'model': {
       if (!action || action === 'list') return output('model.list');

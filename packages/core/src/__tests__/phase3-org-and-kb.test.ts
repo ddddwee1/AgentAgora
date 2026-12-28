@@ -65,7 +65,7 @@ describe('Phase 3 Dynamic Org, Idle Worker Hibernation/Wakeup', () => {
           if (ctx.prompt.includes('mode=initial')) {
             const parent=orch.store.getTask('t-dyn')!;
             const child=orch.store.createTask({waveId:parent.waveId,projectId:'dyn',title:'api',
-              assignee:'dyn/pm',acceptanceCriteria:'ok',readOnly:true,helper:{parent:parent.taskId,action:'ask'}});
+              assignee:'dyn/pm',acceptanceCriteria:'ok',helper:{parent:parent.taskId,action:'ask'}});
             orch.waitGroupEngine.join(parent,ctx.turnId,[child]);
           } else resumedPrompts.push(ctx.prompt);
         }

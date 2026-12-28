@@ -154,7 +154,7 @@ describe('PM execution and explicit Worker requests', () => {
     expect(a.delegate({}, a.pm).task.assignee).toBe(a.pm.agentId);
   });
 
-  it('shares Worker capacity and directory locks, leaving the coordination pool available and read-only', async () => {
+  it('shares Worker capacity and directory locks, leaving the coordination pool available', async () => {
     const a = await setup();
     const { task } = a.delegate({ team:[{id:'p/w'}] });
     const same = a.delegate({ commandId: 'worker', agent: 'p/w' }, a.pm).task;
@@ -176,8 +176,7 @@ describe('PM execution and explicit Worker requests', () => {
     expect(result.terminalEvent.type).toBe('turn.completed');
     await a.orch.dispatchCoordinationTurn(a.pm.agentId, { prompt });
     const opens = a.sessions.mock.calls.map(([s]) => s).filter(s => s.principal.agentId === a.pm.agentId);
-    expect(opens.map(s => s.permissionMode)).toEqual(['plan', 'yolo', 'plan']);
-    expect(opens.map(s => s.principal.fileScope.writableRoots)).toEqual([[], [a.rootDir], []]);
+    expect(opens.map(s => s.principal.fileScope.writableRoots)).toEqual([[a.rootDir], [a.rootDir], [a.rootDir]]);
     expect(a.store.listExecutionIntents()).toHaveLength(1);
     expect(a.stats()).toMatchObject({ interaction: { active: 0 }, execution: { active: 0 } });
     expect(a.tui.getViewState().scheduler.execution).toEqual(a.stats().execution);

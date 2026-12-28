@@ -41,7 +41,7 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & Turn Scheduler Load Matrix', () => {
           const taskId = ctx.prompt.split(':')[1]!;
           const parent=orch.store.getTask(taskId)!;
           const child=orch.store.createTask({waveId:parent.waveId,projectId:'p2',assignee:'p2/w5',title:'api',
-            acceptanceCriteria:'ok',readOnly:true,helper:{parent:taskId,action:'ask'}});
+            acceptanceCriteria:'ok',helper:{parent:taskId,action:'ask'}});
           orch.waitGroupEngine.join(parent,ctx.turnId,[child]);
           ctx.emit({
             type: 'turn.completed',

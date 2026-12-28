@@ -244,13 +244,31 @@ describe('openWorkspace strict firstOpen and fault-tolerant alias/container rest
     for (const yaml of [
       'mode: &m yolo\nruntime: {defaultPermissionMode: *m}',
       'base: &r { defaultPermissionMode: yolo }\nruntime: *r',
-      'runtime: bad', 'runtime: [invalid]', 'runtime: {defaultPermissionMode: broken}',
-      'runtime: &r {defaultPermissionMode: *r}',
+      'runtime: bad', 'runtime: [invalid]', 'runtime: {maxResidentProcesses: broken}',
+      'runtime: &r {maxResidentProcesses: *r}',
     ]) {
       writeFileSync(env.configFile, yaml);
       const org = env.open();
       expect(org.store.getSessionCheckpoint('ws:chief')?.nativeSessionId).toBe('native-1');
       await env.close(org);
     }
+  });
+
+  it('does not open a workspace whose file still asks for approvals, and opens it once the line is gone', async () => {
+    const env = createTempWorkspace();
+    writeFileSync(env.configFile, 'runtime: {defaultPermissionMode: plan}');
+    expect(() => env.open(env.configFile)).toThrow(/审批模式已移除.*defaultPermissionMode/);
+    expect(existsSync(env.dbPath)).toBe(false);
+    writeFileSync(env.configFile, 'runtime: {defaultPermissionMode: yolo}');
+    const org = env.open(env.configFile);
+    // Saved by an earlier release. Nothing reads it any more.
+    org.store.setSetting('config', { ...org.config, runtime: { ...org.config.runtime, defaultPermissionMode: 'ask' } });
+    await env.close(org);
+    for (const mode of ['plan', 'ask', 'broken']) {
+      writeFileSync(env.configFile, 'runtime: {defaultPermissionMode: ' + mode + '}');
+      expect(() => env.open()).toThrow(env.configFile);
+    }
+    writeFileSync(env.configFile, 'version: 1\n');
+    await env.close(env.open());
   });
 });

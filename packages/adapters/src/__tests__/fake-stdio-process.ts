@@ -50,15 +50,14 @@ class FakeChildProcess extends EventEmitter implements SpawnedProcessLike {
   }
 }
 
-// Minimal success reply for a session with the requested sandbox and approval policy.
+// Minimal success reply for a session with the requested profile and approval policy.
 export function threadReply(request: JsonObject, id: unknown) {
   const params = request.params as JsonObject;
-  const readOnly = String(params.permissions).startsWith('agora-read-');
   return {
     thread: { id }, approvalPolicy: params.approvalPolicy,
-    activePermissionProfile: {id:params.permissions,extends:readOnly ? ':read-only' : ':workspace'},
+    activePermissionProfile: {id:params.permissions,extends:':workspace'},
     runtimeWorkspaceRoots:params.runtimeWorkspaceRoots,
-    sandbox: { type: readOnly ? 'readOnly' : 'workspaceWrite', writableRoots: [], networkAccess: true },
+    sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: true },
   };
 }
 

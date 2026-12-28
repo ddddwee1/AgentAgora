@@ -72,7 +72,7 @@ const text = (msg: JsonObject) => String((msg.message as JsonObject)?.content ??
 
 async function open(adapter: ClaudeCodeAdapter, extra: Partial<Parameters<ClaudeCodeAdapter['openSession']>[0]> = {}) {
   return adapter.openSession({
-    hostSessionId: 'ws-1:core/a', principal: principal(), cwd: CWD, permissionMode: 'yolo', systemPrompt: 'You are core/a.',
+    hostSessionId: 'ws-1:core/a', principal: principal(), cwd: CWD, systemPrompt: 'You are core/a.',
     model: 'claude-opus-5-6', effort: 'high', mcpServers: [AGORA], autoApproveDelivery: true, ...extra,
   });
 }
@@ -134,10 +134,10 @@ describe('ClaudeCodeAdapter', () => {
     await adapter.closeSession('ws-1:core/a');
   });
 
-  it('opens a read-only session that may neither edit nor write in its sandbox, and resumes a session', async () => {
+  it('resumes a session of a member that may not use Agora on its own, with the same boundaries', async () => {
     const { spawnFn, connections } = claudeCli();
     const adapter = new ClaudeCodeAdapter({ spawnFn, env: { HOME: '/srv/home', CLAUDE_CONFIG_DIR: '/srv/claude' } });
-    const opened = await open(adapter, { permissionMode: 'plan', resumeNativeSessionId: 'f2f6c7f4-0000-4000-8000-000000000001', autoApproveDelivery: false });
+    const opened = await open(adapter, { resumeNativeSessionId: 'f2f6c7f4-0000-4000-8000-000000000001', autoApproveDelivery: false });
     const conn = connections[0]!;
     expect(conn.args).toEqual(expect.arrayContaining(['--permission-mode', 'default', '--resume', 'f2f6c7f4-0000-4000-8000-000000000001']));
     expect(conn.args).not.toContain('--session-id');
@@ -145,9 +145,11 @@ describe('ClaudeCodeAdapter', () => {
       '/srv/home/.claude.json', '/srv/home/.claude.json.backup', '/srv/claude/.claude.json', '/srv/claude/.claude.json.backup',
       '/srv/claude/backups', '/srv/home/.config/anthropic', ...protectedProviderPaths()];
     expect((conn.received[0]!.request as JsonObject).settings).toMatchObject({
-      sandbox: { filesystem: { denyWrite: [CWD, ...protectedPaths], denyRead: protectedPaths },
+      sandbox: { filesystem: { allowWrite: [], denyWrite: protectedPaths, denyRead: protectedPaths },
         network: { allowedDomains: ['*'] }, credentials: { preset: 'none' } },
-      permissions: { allow: ['Read', 'WebSearch', 'WebFetch'], deny: ['Edit', 'Write', 'NotebookEdit', ...fileGuard(protectedPaths)] },
+      permissions: { allow: ['Read', 'WebSearch', 'WebFetch'], additionalDirectories: [],
+        deny: ['Edit(**/.[gG][iI][tT])', 'Edit(**/.[gG][iI][tT]/**)', 'Edit(/' + CWD + '/**/.[gG][iI][tT])',
+          'Edit(/' + CWD + '/**/.[gG][iI][tT]/**)', ...fileGuard(protectedPaths)] },
     });
     expect(opened).toMatchObject({ nativeSessionId: 'f2f6c7f4-0000-4000-8000-000000000001', resumed: true });
     await adapter.closeSession('ws-1:core/a');
@@ -268,45 +270,42 @@ describe('ClaudeCodeAdapter', () => {
     await adapter.closeSession('ws-1:core/a');
   });
 
-  it('refuses missing Bash commands and unsafe edits, and lets every session use the proxy', async () => {
-    const answers: JsonObject[] = [];
+  it('refuses missing Bash commands and unsafe edits, and lets the session use the proxy', async () => {
+    const answers = new Map<unknown, JsonObject>();
     const ask = (conn: FakeServerConnection, id: string, tool: string, input: JsonObject, suggestions: JsonObject[] = []) =>
       conn.send({ type: 'control_request', request_id: id, request: { subtype: 'can_use_tool', tool_name: tool, input,
         tool_use_id: 'toolu_' + id, permission_suggestions: suggestions } });
-    for (const mode of ['yolo', 'plan'] as const) {
-      const { spawnFn } = claudeCli((conn, msg) => {
-        if (isUser(msg)) {
-          ask(conn, 'a', 'Write', { file_path: '/srv/elsewhere.txt', content: 'x' });
-          ask(conn, 'b', 'SandboxNetworkAccess', { host: 'example.com' }, [{ type: 'addRules', behavior: 'allow', destination: 'localSettings',
-            rules: [{ toolName: 'SandboxNetworkAccess', ruleContent: 'example.com' }] },
-            { type: 'addRules', behavior: 'allow', rules: [{toolName:'Bash',ruleContent:'ssh *'}] }]);
-          ask(conn, 'c', 'Edit', { file_path: CWD + '/src/a.ts', old_string: 'a', new_string: 'b' });
-          ask(conn, 'd', 'Bash', { command: '  ', description: 'Check host', dangerouslyDisableSandbox: true });
-          (conn as { uuid?: unknown }).uuid = msg.uuid;
-        }
-        if (msg.type === 'control_response') {
-          answers.push({ mode, ...(msg.response as JsonObject) });
-          if (answers.filter((a) => a.mode === mode).length === 4) result(conn, [(conn as { uuid?: string }).uuid!]);
-        }
-      });
-      const adapter = new ClaudeCodeAdapter({ spawnFn, env: {} });
-      await open(adapter, { permissionMode: mode });
-      const events = await collect(adapter.startTurn('ws-1:core/a', { turnId: 't-' + mode, prompt: 'Work.' }), (ev) => {
-        if (ev.type === 'approval.requested') void adapter.respondApproval('ws-1:core/a', ev.ref, 'allow_once');
-      });
-      // No edit reaches the user: the one in the copy is allowed, the others refused, all by the session itself.
-      expect(events.filter((e) => e.type === 'approval.requested')).toEqual([]);
-      await adapter.closeSession('ws-1:core/a');
-    }
-    const denied = (mode: string, id: string) => answers.find((a) => a.mode === mode && a.request_id === id)?.response as JsonObject;
-    expect(denied('yolo', 'a')).toMatchObject({ behavior: 'deny', message: expect.stringContaining('工作副本') });
-    for (const mode of ['yolo','plan']) expect(denied(mode,'d')).toMatchObject({behavior:'deny'});
+    let turn: string | undefined;
+    const { spawnFn } = claudeCli((conn, msg) => {
+      if (isUser(msg)) {
+        ask(conn, 'a', 'Write', { file_path: '/srv/elsewhere.txt', content: 'x' });
+        ask(conn, 'b', 'SandboxNetworkAccess', { host: 'example.com' }, [{ type: 'addRules', behavior: 'allow', destination: 'localSettings',
+          rules: [{ toolName: 'SandboxNetworkAccess', ruleContent: 'example.com' }] },
+          { type: 'addRules', behavior: 'allow', rules: [{toolName:'Bash',ruleContent:'ssh *'}] }]);
+        ask(conn, 'c', 'Edit', { file_path: CWD + '/src/a.ts', old_string: 'a', new_string: 'b' });
+        ask(conn, 'd', 'Bash', { command: '  ', description: 'Check host', dangerouslyDisableSandbox: true });
+        turn = msg.uuid as string;
+      }
+      if (msg.type === 'control_response') {
+        const { request_id, response } = msg.response as { request_id: string; response: JsonObject };
+        answers.set(request_id, response);
+        if (answers.size === 4) result(conn, [turn!]);
+      }
+    });
+    const adapter = new ClaudeCodeAdapter({ spawnFn, env: {} });
+    await open(adapter);
+    const events = await collect(adapter.startTurn('ws-1:core/a', { turnId: 't', prompt: 'Work.' }), (ev) => {
+      if (ev.type === 'approval.requested') void adapter.respondApproval('ws-1:core/a', ev.ref, 'allow_once');
+    });
+    // No edit reaches the user: the one in the copy is allowed, the others refused, all by the session itself.
+    expect(events.filter((e) => e.type === 'approval.requested')).toEqual([]);
+    await adapter.closeSession('ws-1:core/a');
+    expect(answers.get('a')).toMatchObject({ behavior: 'deny', message: expect.stringContaining('工作副本') });
+    expect(answers.get('d')).toMatchObject({ behavior: 'deny' });
     // The network opens for the session, without asking anybody and without writing the user's settings.
-    for (const mode of ['yolo', 'plan']) expect(denied(mode, 'b')).toEqual({ behavior: 'allow', updatedInput: { host: 'example.com' },
+    expect(answers.get('b')).toEqual({ behavior: 'allow', updatedInput: { host: 'example.com' },
       updatedPermissions: [{ type: 'addRules', behavior: 'allow', destination: 'session', rules: [{ toolName: 'SandboxNetworkAccess', ruleContent: 'example.com' }] }] });
-    expect(denied('yolo', 'c')).toEqual({ behavior: 'allow', updatedInput: { file_path: CWD + '/src/a.ts', old_string: 'a', new_string: 'b' } });
-    expect(denied('plan', 'c')).toMatchObject({ behavior: 'deny', message: expect.stringContaining('只读') });
-
+    expect(answers.get('c')).toEqual({ behavior: 'allow', updatedInput: { file_path: CWD + '/src/a.ts', old_string: 'a', new_string: 'b' } });
   });
 
   it('follows links, refuses paths it cannot place, and keeps Git\'s own files out of reach', () => {
@@ -325,7 +324,7 @@ describe('ClaudeCodeAdapter', () => {
     mkdirSync(join(outside, 'inner'));
     symlinkSync(join(outside, 'inner'), join(copy, 'd'));
     symlinkSync('d/..', join(copy, 'x'));
-    const refuse = (file: string, roots = [copy]) => refusal('Write', { file_path: file, content: 'x' }, copy, roots, false);
+    const refuse = (file: string, roots = [copy]) => refusal('Write', { file_path: file, content: 'x' }, copy, roots);
     expect(refuse('~/.zshrc')).toContain('绝对路径');
     expect(refuse('src/a.ts')).toContain('绝对路径');
     for (const odd of [copy + '/src/../src/a.ts', copy + '//src/a.ts', copy + '/src/a.ts ', copy + '/src/', copy + '/src/cafe\u0301.ts'])
@@ -343,7 +342,7 @@ describe('ClaudeCodeAdapter', () => {
     expect(realTarget(join(copy, 'out', 'x', 'y.txt'))).toBe(join(outside, 'x', 'y.txt'));
     // A root reached through a link is the same root.
     symlinkSync(copy, join(root, 'copy-link'));
-    expect(refusal('Edit', { file_path: join(root, 'copy-link', 'src', 'a.ts') }, copy, [copy], false)).toBeUndefined();
+    expect(refusal('Edit', { file_path: join(root, 'copy-link', 'src', 'a.ts') }, copy, [copy])).toBeUndefined();
     expect(gitRules(['/srv/a'])).toEqual(['Edit(**/.[gG][iI][tT])', 'Edit(**/.[gG][iI][tT]/**)',
       'Edit(//srv/a/**/.[gG][iI][tT])', 'Edit(//srv/a/**/.[gG][iI][tT]/**)']);
   });
@@ -533,7 +532,7 @@ describe('the instructions of a Claude Code member', () => {
     writeFileSync(join(root, 'CLAUDE.md'), 'Keep functions short.');
     const { spawnFn, connections } = claudeCli();
     const adapter = new ClaudeCodeAdapter({ spawnFn, env: {} });
-    await adapter.openSession({ hostSessionId: 'h', principal: principal(root), cwd: root, permissionMode: 'yolo',
+    await adapter.openSession({ hostSessionId: 'h', principal: principal(root), cwd: root,
       systemPrompt: 'You are core/a.', mcpServers: [] });
     expect((connections[0]!.received[0]!.request as JsonObject).appendSystemPrompt).toMatch(/^You are core\/a\.\n\n# 项目说明（CLAUDE\.md）\n## .*Keep functions short\.$/s);
     await adapter.closeSession('h');

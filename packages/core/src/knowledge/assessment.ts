@@ -122,13 +122,13 @@ function schedule(org:AgoraOrchestrator,m:Material,projectId:string,binding:stri
   const {changes,...meta}=m;
   const job:Job={...meta,waveId,projectId,binding,choice,created:createdAt,root:store.getProject(projectId)!.rootDir,
     documents:p.documents,required:p.required,readers:[]};
-  if (!p.checks.size) store.setSetting('readOnly.wave:'+waveId,true);
   const chief=store.getPrincipal('chief')!;
   for (const [batch,{indices,text,paged}] of p.groups.entries()) {
     for (const [i,spec] of p.models.entries()) {
       const focus=i ? '独立查找反例、错误前提与遗漏' : '核实准确性、可操作性与适用边界';
       const {task,reviewer}=consult(org,chief,{waveId,projectId,agentId:name('reader',job.readers.length),
-        model:spec,required:true,text:focus+' · 第 '+(batch+1)+' 批'});
+        // The material is not trusted. Its reader works in a directory of its own, where nothing of the project can change.
+        model:spec,required:true,repoWrite:false,text:focus+' · 第 '+(batch+1)+' 批'});
       job.readers.push({...reviewer,taskId:task.taskId,batch,indices,paged,hash:digest(text)});
     }
   }

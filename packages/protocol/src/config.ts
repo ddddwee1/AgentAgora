@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { ProductionEngineKindSchema } from './adapter.js';
-import { PermissionModeSchema } from './identity.js';
 
 // The daemon reads this separate, machine-owned file. Team configuration and
 // repository files cannot add a source or change the visibility of one.
@@ -156,16 +155,20 @@ export const TeamPatchSchema = z.object({
   }).strict()).default({}),
 }).strict();
 
+export const RuntimeConfigSchema = z.object({
+  concurrency: ConcurrencyConfigSchema.default({}),
+  maxResidentProcesses: z.number().int().positive().default(16),
+  idleHibernateSec: z.number().int().positive().default(300),
+  // Written by earlier releases. Every workspace works like `yolo` now, so a file that asks for approvals must not
+  // open as if it had not.
+  defaultPermissionMode: z.literal('yolo', { errorMap: () => ({
+    message: '审批模式已移除，请删除 runtime.defaultPermissionMode 后重试',
+  }) }).optional(),
+}).strict();
+
 export const AgoraConfigInputSchema = z.object({
   version: z.literal(1).default(1),
-  runtime: z
-    .object({
-      concurrency: ConcurrencyConfigSchema.default({}),
-      maxResidentProcesses: z.number().int().positive().default(16),
-      idleHibernateSec: z.number().int().positive().default(300),
-      defaultPermissionMode: PermissionModeSchema.default('yolo'),
-    }).strict()
-    .default({}),
+  runtime: RuntimeConfigSchema.default({}),
   engines: EnginesSchema.default({}),
   chief: AgentTemplateConfigSchema.default({ adapter: 'agy-acp' }),
   defaults: z

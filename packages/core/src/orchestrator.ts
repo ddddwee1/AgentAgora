@@ -6,7 +6,7 @@ import { required, invalid, conflict, deny, fields } from './support.js';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import type { AgentSessionProvider, SteerTurnResult } from '@agora/adapters';
 import type {
   ActorKey, AgentPrincipal, AgoraEvent, Artifact, ChannelMessage, EngineKind, InboxReconcileAction,
@@ -18,8 +18,8 @@ import { type Clock, SystemClock } from './clock.js';
 import { AgoraCoreError, EntityNotFoundError, PolicyForbiddenError, StaleGenerationError } from './errors.js';
 import { DirectoryWriteLockManager } from './locks/directory-write-lock.js';
 import { cleanScratch } from './runtime/scratch.js';
-import { canWriteTask, writeRoot } from './runtime/write-scope.js';
-import { canCheckCopy, runCheck, taskChecks } from './runtime/checks.js';
+import { canWriteTask, givesOpinion, writeRoot } from './runtime/write-scope.js';
+import { runCheck, taskChecks } from './runtime/checks.js';
 import { requireModel } from './org/staffing.js';
 import { queueChiefFollowUp } from './runtime/collaborate.js';
 import { OrgEvolutionService } from './org/evolution.js';
@@ -99,7 +99,7 @@ export class AgoraOrchestrator {
   private readonly providers = new Map<EngineKind, AgentSessionProvider>();
   private readonly agentBindings = new Map<string, AgentRuntimeBinding>();
   readonly models = new MemberModels(this, this.agentBindings);
-  private conversation?: { owner:string; agentId: string; waveId: string; goal: string; readOnly: boolean };
+  private conversation?: { owner:string; agentId: string; waveId: string; goal: string };
   private readonly dispatch: TurnDispatcher;
   private readonly sessions = new SessionRegistry(this, () => this.notifyWaveWakeups());
   private draining?: Set<string>;
@@ -584,19 +584,13 @@ export class AgoraOrchestrator {
     return !!this.conversation;
   }
 
-  get userConversationActive() {
-    return !!this.conversation && !this.conversation.readOnly;
-  }
-
   // A report is a create-only document, never a source checkout write.
   canSaveDocument(agentId: string, task?: StoredTask | null) {
     const principal=this.store.getPrincipal(agentId);
-    if (!principal?.active || (this.agentBindings.get(agentId)?.permissionMode ??
-        this.config.runtime.defaultPermissionMode)!=='yolo') return false;
-    if (!task) return principal.role==='chief' && this.userConversationActive && this.conversation?.agentId===agentId;
-    return task.assignee===agentId && this.store.getTask(task.taskId)?.status==='running' && !this.store.getSetting('readOnly.wave:'+task.waveId) &&
-      !this.store.getSetting('consult:'+task.taskId) && (!task.readOnly ||
-        (principal.role==='chief' && !!this.store.getSetting('chiefTask:'+task.taskId)));
+    if (!principal?.active) return false;
+    if (!task) return principal.role==='chief' && this.conversation?.agentId===agentId;
+    return task.assignee===agentId && this.store.getTask(task.taskId)?.status==='running' &&
+      !this.store.getSetting('consult:'+task.taskId);
   }
 
   // Only a fresh model session needs the last direct exchange. Never substitute
@@ -612,17 +606,22 @@ export class AgoraOrchestrator {
       JSON.stringify({user:excerpt(question.body,512),reply:excerpt(answer.body,2048)}) + '\n';
   }
 
-  async converse(agentId: string, goal: string, readOnly: boolean, waveId = 'wave-'+randomUUID(), actor?: ActorKey, pairingOrigin?:string) {
+  async converse(agentId: string, goal: string, waveId = 'wave-'+randomUUID(), actor?: ActorKey, pairingOrigin?:string) {
     if (this.conversation || this.isAgentBusy(agentId)) conflict('SESSION_BUSY', 'Chief is busy');
     const projects = this.team.routing();
-    const action = (readOnly ? '本次只读。' : '仅保存共享文档用 agora_board。明确要求修改其他文件时，第一步调用 agora_collaborate(action="delegate",agent="chief",text=完整目标及已定选择)，随即结束本轮。检查验证留给执行轮。') +
-      '讨论直接回答。仅按需查资料。找人用 agora_collaborate，ask 和 review 同轮答复收齐后自动接回你完成原请求。仅用户只想看对方原文且无需你继续时用 ask 加 wait:false。delegate 委派。必需结果设 required:true。';
+    // A conversation holds no write lock. Whoever does is named, so that a change in that directory waits its turn as a task.
+    const writing = this.store.listDirectoryLocks().filter(lock => projects.some(p => (lock.targetDir + sep).startsWith(p.rootDir + sep)))
+      .map(lock => ({ dir: lock.targetDir, agent: lock.holderAgentId }));
+    const action = '讨论直接回答，仅按需查资料。用户明确要求的查询、命令和小改动在本轮直接做完。需要提交、登记检查、分工或较长时间的工作，' +
+      '第一步调用 agora_collaborate(action="delegate",agent="chief",text=完整目标及已定选择) 自己接手，亲自改仓时加 repoWrite:true，也可交给成员，随即结束本轮。' +
+      (writing.length ? '以下目录正有成员写入，改动其中的文件一律派单 ' + JSON.stringify(writing) + '。' : '') +
+      '仅保存共享文档用 agora_board。找人用 agora_collaborate，ask 和 review 同轮答复收齐后自动接回你完成原请求。仅用户只想看对方原文且无需你继续时用 ask 加 wait:false。delegate 委派。必需结果设 required:true。';
     const control='核实跨对话暂停情况用 agora_context(view="goals")，只报告实际状态。用户可直接发送“暂停目标 wave-ID”或“恢复目标 wave-ID”。多个目标先列出选项。不能用成员留言代替暂停。';
     const owner=preferenceOwner(actor,pairingOrigin);
-    this.conversation = { agentId, goal, waveId, readOnly, owner };
+    this.conversation = { agentId, goal, waveId, owner };
     try {
       const result = await this.dispatchCoordinationTurn(agentId, {
-        readOnly, owner,
+        owner,
         scopes: ['root', 'council'],
         prompt: fresh => '[CHAT] ' + action + control + ' Projects=' + JSON.stringify(projects) + '\n' +
           (fresh && actor ? this.priorExchange(agentId,actor,goal) : '') + '当前用户消息\n' + goal,
@@ -652,7 +651,6 @@ export class AgoraOrchestrator {
     if (!this.store.getWave(pending.waveId)) {
       this.store.createWave({ waveId: pending.waveId, goal: pending.goal });
       this.store.setSetting('initiator:'+pending.waveId,pending.owner);
-      if (pending.readOnly) this.store.setSetting('readOnly.wave:' + pending.waveId, true);
       this.store.setSetting('planning:' + pending.waveId, true);
       this.waveTracker.recordTurnStarted(pending.waveId);
     }
@@ -985,10 +983,11 @@ export class AgoraOrchestrator {
     if (!exec || exec.settling || exec.abortController.signal.aborted || exec.principalGeneration !== caller.generation)
       throw new PolicyForbiddenError('检查需要当前任务的执行权');
     const task = required(this.store.getTask(exec.taskId), 'Task', exec.taskId);
-    const copy = canCheckCopy(this.store, task) === true;
-    const cwd = copy ? this.store.getSetting<string>('root') : exec.targetDir;
-    if (!cwd || task.status !== 'running' || (copy ? !caller.fileScope.writableRoots.includes(cwd) :
-        this.isReadOnlyTask(task) || !this.store.listDirectoryLocks().some(lock=>lock.targetDir===cwd && lock.status==='held' && lock.attemptId===exec.attemptId) ||
+    // A reviewer checks the same directory without a lock on it.
+    const opinion = givesOpinion(this.store, task);
+    const cwd = opinion ? this.store.getSetting<string>('root') : exec.targetDir;
+    if (!cwd || task.status !== 'running' || (opinion ? !taskChecks(this.store, task).includes(name) :
+        !this.store.listDirectoryLocks().some(lock=>lock.targetDir===cwd && lock.status==='held' && lock.attemptId===exec.attemptId) ||
         !canWriteTask(this.store, task, caller, cwd)))
       throw new PolicyForbiddenError('当前任务不可运行本机检查');
     if (page) {
@@ -1014,7 +1013,7 @@ export class AgoraOrchestrator {
       this.checkLogs.delete(task.taskId);
       const proof=this.store.getSetting<Verification>('kb.check:'+task.taskId);
       if (proof) verifyRegistration(this.store,task,proof);
-      const result=await runCheck(this.store,cwd,task.waveId,name,exec.abortController.signal,fresh,copy,
+      const result=await runCheck(this.store,cwd,task.waveId,name,exec.abortController.signal,fresh,false,
         proof ? undefined : (output,truncated)=>this.checkLogs.set(task.taskId,{waveId:task.waveId,revision:task.revision,name,output,truncated}), proof);
       if (proof && !exec.abortController.signal.aborted) {
         verifyRegistration(this.store,task,proof);
@@ -1028,14 +1027,14 @@ export class AgoraOrchestrator {
       return result;
     };
     if (background) {
-      if (!taskChecks(this.store,task,copy).includes(name) || this.parallel.state(task.taskId)?.verify)
+      if (!taskChecks(this.store,task).includes(name) || this.parallel.state(task.taskId)?.verify)
         throw new PolicyForbiddenError('请选择本任务已登记的检查');
       exec.backgroundCheck=name;
       exec.check=run().catch((error)=>{
         log('warn','check','后台检查 '+name+' 没有完成 · '+describeError(error),'后台检查没有完成');
         (exec.checks ??=new Map()).set(name,{ok:false,version:null});
         this.store.setSetting('checkResult:'+task.taskId,{name,ok:false,reused:false});
-        return {name,ok:false,version:null,output:'检查未完成，请核对登记、依赖与版本。',isolated:copy};
+        return {name,ok:false,version:null,output:'检查未完成，请核对登记、依赖与版本。'};
       });
       return {name,background:true,ok:undefined,next:'可并行做无关工作。结束本轮后自动回传结果，或同名同步调用一次收取。'};
     }
@@ -1049,7 +1048,7 @@ export class AgoraOrchestrator {
     const exec = [...this.sessions.activeTaskExecutions.values()].find(e => e.agentId === caller.agentId && e.turnDispatched);
     const task = exec && this.store.getTask(exec.taskId);
     if (!exec?.targetDir || !exec.initialChanges || !task || exec.settling || exec.check || exec.abortController.signal.aborted ||
-        exec.principalGeneration !== caller.generation || this.isReadOnlyTask(task) ||
+        exec.principalGeneration !== caller.generation ||
         !canWriteTask(this.store, task, caller, exec.targetDir)) {
       throw new PolicyForbiddenError('A writable task in a Git repository is required');
     }
@@ -1386,36 +1385,22 @@ export class AgoraOrchestrator {
   }
 
   private async handleToolApproval(
-    hostSessionId: string, attemptId: string, binding: AgentRuntimeBinding,
+    hostSessionId: string, attemptId: string,
     event: Extract<AgoraEvent, { type: 'approval.requested' }>, files: string[] = [],
   ) {
     this.scheduler.touchResidentSession(hostSessionId, { hasPendingApproval: true });
-    const automatic = (binding.permissionMode ?? this.config.runtime.defaultPermissionMode) === 'yolo';
-    const session = this.sessions.boundSessions.get(hostSessionId);
-    // In yolo the engine's explicit command gets the same per-call consent in every role.
-    // Keep the separate file-tool boundary and require a real command, not just a title.
-    const command = (event.kind === 'command' || event.kind === 'other') && !!event.command?.trim();
-    const missing = !command && (event.command !== undefined ||
-      (event.kind === 'command' && !/^(?:Run mcp_|MCP Tool )/.test(event.summary)));
-    const readOnlyReview = automatic && !!session?.readOnlySession && (event.kind === 'file_change' || missing);
-    const ask = !automatic || readOnlyReview;
     const approval = this.approvalHub.recordNativeToolApproval({
       attemptId, hostSessionId, nativeRef: event.ref,
-      // The user decides about what will run, not about the title that the engine gave it.
-      summary: (readOnlyReview ? '只读会话申请在沙箱外执行 · ' : '') +
-        (ask || event.outsideSandbox || (session?.readOnlySession && command)
-          ? approvalText(event, files, hostSessionId.slice(this.workspaceId.length + 1)) : event.summary),
+      // The record names what runs, not the title that the engine gave it.
+      summary: approvalText(event, files, hostSessionId.slice(this.workspaceId.length + 1)),
       options: event.options, timeoutMs: this.approvalTimeoutMs,
     });
-    // Nobody answered the last question of this turn in time. Do not let every further one wait as well.
-    const unattended = ask && this.store.listApprovals({ decisionState: 'expired' }).some(a => a.attemptId === attemptId);
-    if (ask && !unattended) return;
-    // Prefer per-operation consent. Do not persist a grant into the engine's personal profile.
-    const decision = unattended ? 'deny' as const : (nativeAllowOptions(event.options) ?? ['allow_once'] as const)[0];
-    if (!decision) return;
+    // Every request is allowed, for this one operation if the engine offers that. A grant never enters its own profile:
+    // where only a lasting one is on offer nobody could allow it here, so the member learns at once to go another way.
+    const [allow] = nativeAllowOptions(event.options) ?? ['allow_once'] as const;
     try {
       await this.decideApproval(formatUserActorKey('auto'), 'auto-' + approval.approvalId, {
-        approvalId: approval.approvalId, decision,
+        approvalId: approval.approvalId, decision: allow ?? 'deny',
       });
     } catch (err) {
       // A concurrent human decision wins. A rejected option remains available to the user.
@@ -1706,13 +1691,8 @@ export class AgoraOrchestrator {
     return this.sessions.executions(waveId).map(e => e.settledPromise);
   }
 
-  isReadOnlyTask(task: StoredTask) {
-    return !!task.readOnly || (this.agentBindings.get(task.assignee)?.permissionMode ??
-      this.config.runtime.defaultPermissionMode) !== 'yolo';
-  }
-
   private resolveEffectiveTargetDir(task: StoredTask, principal?: AgentPrincipal | null): string | null {
-    if (task.repoWrite === false || this.isReadOnlyTask(task)) return null;
+    if (task.repoWrite === false || givesOpinion(this.store, task)) return null;
     if (task.targetDir) return task.targetDir;
     const resolvedPrincipal = principal ?? this.store.getPrincipal(task.assignee);
     return resolvedPrincipal ? writeRoot(this.store, resolvedPrincipal, task) : null;

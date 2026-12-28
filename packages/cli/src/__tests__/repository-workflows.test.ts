@@ -45,9 +45,9 @@ function fixture(workspaceId = 'demo') {
   const handoff = (id: string, args: Record<string, unknown>) =>
     new RoleScopedMcpRouter(org, auth).callTool(auth.issue(org.store.getPrincipal(id)!), 'agora_handoff', args);
   const wave = () => org.store.createWave({ goal: 'two independent changes' });
-  function task(waveId: string, id: string, readOnly = false) {
+  function task(waveId: string, id: string) {
     const projectId = id.split('/')[0]!;
-    return org.store.createTask({ projectId, waveId, assignee: id, title: 'test ' + id, readOnly,
+    return org.store.createTask({ projectId, waveId, assignee: id, title: 'test ' + id,
       acceptanceCriteria: 'checked' });
   }
   const opened = (agent: string) => opens.mock.calls.map(c => c[0]).reverse().find(o => o.principal.agentId === agent)!;
@@ -105,22 +105,22 @@ describe('repository-aware workspaces', () => {
     }
   });
 
-  it('uses the full repository directly for a single writer and reopens read-only sessions without locks', async () => {
+  it('uses the full repository directly for a single writer and a directory of its own without locks', async () => {
     const a = fixture();
     const user = new UserWorkspace(a.org);
     const seen: Array<[string, number]> = [];
     a.turns.mockImplementation(async ctx => {
       const id = ctx.hostSessionId.split(':')[1]!;
       if (ctx.prompt.startsWith('[TASK')) {
-        seen.push([a.opened(id).permissionMode, a.org.store.listDirectoryLocks().length]);
+        seen.push([a.opened(id).cwd === a.root ? 'repository' : 'own', a.org.store.listDirectoryLocks().length]);
         if (seen.length === 1) a.file('packages/cli/shared.txt', 'related change');
         ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,finalText:'inspected',timestamp:1});
       }
     });
-    for (const readOnly of [false, true, false]) {
-      await user.submit('user:test', 'run-' + seen.length, { projectId: 'core', text: 'Inspect', readOnly });
+    for (const repoWrite of [true, false, true]) {
+      await user.submit('user:test', 'run-' + seen.length, { projectId: 'core', text: 'Inspect', repoWrite });
     }
-    expect(seen).toEqual([['yolo', 1], ['plan', 0], ['yolo', 1]]);
+    expect(seen).toEqual([['repository', 1], ['own', 0], ['repository', 1]]);
     expect(a.org.store.listWorktreeRecords()).toEqual([]);
     expect(a.opened('core/pm').cwd).toBe(a.root);
     expect(a.turns.mock.calls[0]![0].prompt).toContain('packages/core');
@@ -688,7 +688,7 @@ it('prepares a newly requested checkout while unrelated temporary work is still 
 it('resumes an unstarted untouched allocation in place, preserving any ignored files',async()=>{
   const a=fixture();
   const {waveId}=a.wave();
-  const parent=a.task(waveId,'core/pm',true);
+  const parent=a.task(waveId,'core/pm');
   const tasks=['cli/pm','cli/a'].map(id=>a.org.store.updateTask(a.task(waveId,id).taskId,{
     helper:{parent:parent.taskId,parentRevision:1,action:'delegate',background:true}}));
   for (const t of tasks) {

@@ -28,8 +28,8 @@ it.skipIf(process.env.AGORA_RUN_LIVE_PROBES !== '1')('AGY self-assigns an edit a
     const edit = await cli('auto', '--json', '请亲自新建 proof.txt，仅写入 ' + marker + '。无需提交、联网或请人协助。');
     expect(JSON.parse(edit.stdout)).toMatchObject({status:'succeeded',deliveries:[{assignee:'chief'}]});
     expect(readFileSync(join(cwd,'proof.txt'),'utf8').trim()).toBe(marker);
-    const check = await cli('auto', '--project', 'main', '--worker', 'reviewer', '--read-only', '--json',
-      '只读本地 proof.txt，原样返回文件中的唯一一行。');
+    const check = await cli('auto', '--project', 'main', '--worker', 'reviewer', '--json',
+      '读取本地 proof.txt，原样返回文件中的唯一一行，不修改文件。');
     expect(JSON.parse(check.stdout)).toMatchObject({status:'succeeded',deliveries:[{assignee:'main/reviewer'}]});
     expect(check.stdout).toContain(marker);
     expect(edit.stdout+check.stdout).not.toContain('[[agora:done:');

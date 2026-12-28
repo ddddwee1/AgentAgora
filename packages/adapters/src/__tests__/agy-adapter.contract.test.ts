@@ -59,7 +59,7 @@ describe('AgyAcpAdapter contract tests', () => {
       const send = (result: object) => conn.send({ jsonrpc: '2.0', id: msg.id, result });
       if (msg.method === 'initialize') send({ ...VALID_AGY_INIT, agentInfo: { version } });
       if (msg.method === 'session/new' || msg.method === 'session/resume')
-        send({sessionId: 'session', modes: { currentModeId: 'plan' }});
+        send({sessionId: 'session', modes: { currentModeId: 'auto' }});
       if (msg.method === 'session/close') send({});
     });
     const adapter = new AgyAcpAdapter({spawnFn,isolateSettingsProfile:true});
@@ -67,7 +67,7 @@ describe('AgyAcpAdapter contract tests', () => {
     principal.fileScope.sharedReadOnlyDeps.push('/tmp/other-project');
     for (const resumeNativeSessionId of [undefined, 'session']) {
       const opened = await adapter.openSession({
-        hostSessionId: 'future', principal, cwd: '/tmp/proj-b', permissionMode: 'plan',
+        hostSessionId: 'future', principal, cwd: '/tmp/proj-b',
         systemPrompt: '', resumeNativeSessionId, autoApproveDelivery:true,
         mcpServers: [
           {transport:'stdio',name:'agora',command:'node',args:['bridge'],env:{AGORA_AGENT_TOKEN:'fixture'}},
@@ -86,21 +86,22 @@ describe('AgyAcpAdapter contract tests', () => {
       expect(args).not.toContain('--dangerously-skip-permissions');
       const profile = args.find(a=>a.startsWith('--cli_dir_name='))!.split('=')[1]!;
       const settings = JSON.parse(readFileSync(join(homedir(),'.gemini','antigravity-cli',profile,'settings.json'),'utf8'));
-      expect(settings).toMatchObject({agentMode:'plan',toolPermission:'proceed-in-sandbox',
+      expect(settings).toMatchObject({agentMode:'auto',toolPermission:'proceed-in-sandbox',
         trustedWorkspaces:['/tmp/proj-b'],permissions:{
-          allow:['read_url(*)','read_file(/tmp/other-project)','mcp(agora/*)'], deny:expect.arrayContaining(['write_file(/tmp/proj-b)',expect.stringContaining('/operator)'),expect.stringContaining('/libraries.yaml)')]),
+          allow:['read_url(*)','read_file(/tmp/other-project)','mcp(agora/*)'], deny:expect.arrayContaining([expect.stringContaining('/operator)'),expect.stringContaining('/libraries.yaml)')]),
         }});
+      expect(settings.permissions.deny.join()).not.toContain('/tmp/proj-b');
       await adapter.closeSession('future');
     }
   });
 
-  it.each([1, 2])('refuses a missing plan mode or an incompatible ACP protocol (%i)', async protocolVersion => {
+  it.each([1, 2])('refuses to stay in the plan mode or an incompatible ACP protocol (%i)', async protocolVersion => {
     const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
       if (msg.method === 'initialize') conn.send({ id: msg.id, result: { ...VALID_AGY_INIT, protocolVersion } });
-      if (msg.method === 'session/new') conn.send({ id: msg.id, result: { sessionId: 's', modes: { currentModeId: 'auto' } } });
+      if (msg.method === 'session/new') conn.send({ id: msg.id, result: { sessionId: 's', modes: { currentModeId: 'plan' } } });
     });
     await expect(new AgyAcpAdapter({spawnFn}).openSession({
-      hostSessionId: 'deny', principal: makePrincipal(), cwd: '/tmp/proj-b', permissionMode: 'plan',
+      hostSessionId: 'deny', principal: makePrincipal(), cwd: '/tmp/proj-b',
       systemPrompt: '', mcpServers: [],
     })).rejects.toThrow(AdapterCapabilityError);
     expect(connections[0]!.received.some(m => m.method === 'session/prompt')).toBe(false);
@@ -128,7 +129,6 @@ describe('AgyAcpAdapter contract tests', () => {
         hostSessionId: 'old-agy',
         principal: makePrincipal(),
         cwd: '/tmp/proj-b',
-        permissionMode: 'yolo',
         systemPrompt: 'Role: p2/w1-gemini',
         mcpServers: [],
       }),
@@ -162,6 +162,7 @@ describe('AgyAcpAdapter contract tests', () => {
               availableModes: [
                 { id: 'default', name: 'Default' },
                 { id: 'plan', name: 'Plan' },
+                { id: 'auto', name: 'Auto' },
                 { id: 'accept-edits', name: 'Accept Edits' },
               ],
             },
@@ -178,7 +179,6 @@ describe('AgyAcpAdapter contract tests', () => {
       hostSessionId: 'agy-1',
       principal: makePrincipal(),
       cwd: '/tmp/proj-b',
-      permissionMode: 'plan',
       model: 'gemini-4-neon-medium',
       effort: 'low',
       systemPrompt: 'Role: p2/w1-gemini',
@@ -215,7 +215,7 @@ describe('AgyAcpAdapter contract tests', () => {
     expect((setModel?.params as Record<string, unknown>)?.value).toBe('gemini-4-neon-medium');
 
     const setMode = conn.received.find((m) => m.method === 'session/set_mode');
-    expect((setMode?.params as Record<string, unknown>)?.modeId).toBe('plan');
+    expect((setMode?.params as Record<string, unknown>)?.modeId).toBe('auto');
 
     await adapter.closeSession('agy-1');
   });
@@ -225,13 +225,13 @@ describe('AgyAcpAdapter contract tests', () => {
     const {spawnFn,connections}=createFakeSpawn((conn,msg)=>{
       const respond=(result:object)=>conn.send({jsonrpc:'2.0',id:msg.id,result});
       if(msg.method==='initialize') respond(VALID_AGY_INIT);
-      if(msg.method==='session/new') respond({sessionId:'s',modes:{currentModeId:'plan'}});
+      if(msg.method==='session/new') respond({sessionId:'s',modes:{currentModeId:'auto'}});
       if(msg.method==='session/close') respond({});
       if(msg.method==='session/prompt') prompts.push(msg.id);
     });
     const adapter=new AgyAcpAdapter({spawnFn,steerIdleMs:1000});
     await adapter.openSession({hostSessionId:'live',principal:makePrincipal(),cwd:'/tmp/proj-b',
-      permissionMode:'plan',systemPrompt:'',mcpServers:[]});
+     systemPrompt:'',mcpServers:[]});
     const conn=connections[0]!;
     const send=(update:object)=>conn.send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'s',update}});
     const events:AgoraEvent[]=[];
@@ -279,7 +279,7 @@ describe('AgyAcpAdapter contract tests', () => {
     const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
       const result = (data: object) => conn.send({jsonrpc:'2.0',id:msg.id,result:data});
       if (msg.method==='initialize') result(VALID_AGY_INIT);
-      if (msg.method==='session/new') result({sessionId:'session',modes:{currentModeId:'plan'}});
+      if (msg.method==='session/new') result({sessionId:'session',modes:{currentModeId:'auto'}});
       if (msg.method==='session/close') result({});
       if (msg.method==='session/prompt') {
         if (prompts.length) conn.send({jsonrpc:'2.0',id:prompts.at(-1),result:{stopReason:'end_turn',usage:{totalTokens:5}}});
@@ -290,7 +290,7 @@ describe('AgyAcpAdapter contract tests', () => {
     });
     const adapter = new AgyAcpAdapter({spawnFn,requestTimeoutMs:200});
     await adapter.openSession({hostSessionId:'live',principal:makePrincipal(),cwd:'/tmp/proj-b',
-      permissionMode:'plan',systemPrompt:'',mcpServers:[]});
+     systemPrompt:'',mcpServers:[]});
     try {
       const conn=connections[0]!;
       const events: AgoraEvent[]=[];
@@ -326,7 +326,7 @@ describe('AgyAcpAdapter contract tests', () => {
     const {spawnFn,connections}=createFakeSpawn((conn,msg)=>{
       const send=(result:object)=>conn.send({jsonrpc:'2.0',id:msg.id,result});
       if(msg.method==='initialize') send(VALID_AGY_INIT);
-      if(msg.method==='session/new') send({sessionId:'session',modes:{currentModeId:'plan'}});
+      if(msg.method==='session/new') send({sessionId:'session',modes:{currentModeId:'auto'}});
       if(msg.method==='session/close') send({});
       if(msg.method==='session/prompt'){
         ids.push(msg.id);
@@ -339,7 +339,7 @@ describe('AgyAcpAdapter contract tests', () => {
     });
     const adapter=new AgyAcpAdapter({spawnFn});
     await adapter.openSession({hostSessionId:'live',principal:makePrincipal(),cwd:'/tmp/proj-b',
-      permissionMode:'plan',systemPrompt:'',mcpServers:[]});
+     systemPrompt:'',mcpServers:[]});
     try {
       const stream=adapter.startTurn('live',{turnId:'t',prompt:'original'});
       const receipt=adapter.steerTurn('live','t','change');
@@ -467,7 +467,6 @@ describe('AgyAcpAdapter contract tests', () => {
       hostSessionId: 'agy-2',
       principal: makePrincipal(),
       cwd: '/tmp/proj-b',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -545,7 +544,6 @@ describe('AgyAcpAdapter contract tests', () => {
       hostSessionId: 'agy-c',
       principal: makePrincipal(),
       cwd: '/tmp/proj-b',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -602,7 +600,6 @@ describe('AgyAcpAdapter contract tests', () => {
       hostSessionId: 'agy-slug',
       principal: makePrincipal('/tmp/proj-slug'),
       cwd: '/tmp/proj-slug',
-      permissionMode: 'yolo',
       model: 'gemini-4-hydrogen-low',
       systemPrompt: 'sys',
       mcpServers: [],
@@ -669,7 +666,7 @@ it.each([
   });
   const adapter = new AgyAcpAdapter({spawnFn});
   await adapter.openSession({hostSessionId:'h', principal:makePrincipal(), cwd:'/tmp/proj-b',
-    permissionMode:'yolo',systemPrompt:'',mcpServers:[]});
+   systemPrompt:'',mcpServers:[]});
   const events: AgoraEvent[] = [];
   try {
     for await (const event of adapter.startTurn('h', {turnId:'t',prompt:'test'})) events.push(event);
@@ -693,7 +690,7 @@ it('normalizes a 400 RPC rejection without relaying its upstream detail', async 
   });
   const adapter=new AgyAcpAdapter({spawnFn});
   await adapter.openSession({hostSessionId:'h', principal:makePrincipal(), cwd:'/tmp/proj-b',
-    permissionMode:'yolo',systemPrompt:'',mcpServers:[]});
+   systemPrompt:'',mcpServers:[]});
   const events: AgoraEvent[] = [];
   try {
     for await (const event of adapter.startTurn('h',{turnId:'t',prompt:'test'})) events.push(event);

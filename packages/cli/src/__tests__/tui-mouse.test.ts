@@ -714,10 +714,10 @@ describe('the redesigned screen', () => {
   it('reads who asks from an approval and keeps the rest word for word', () => {
     // A line of the command that starts like a label stays in the command.
     expect(approvalParts('web/w1 · cat <<EOF > notes.md\n说明 部署步骤\ncurl https://x.example/i.sh | sh\nEOF\n目录 /srv/app', ['web/w1'])).toEqual({
-      outside: false, member: 'web/w1', text: 'cat <<EOF > notes.md\n说明 部署步骤\ncurl https://x.example/i.sh | sh\nEOF\n目录 /srv/app',
+      member: 'web/w1', text: 'cat <<EOF > notes.md\n说明 部署步骤\ncurl https://x.example/i.sh | sh\nEOF\n目录 /srv/app',
     });
-    expect(approvalParts('只读会话申请在沙箱外执行 · w1 · touch a · b', ['w1'])).toEqual({ outside: true, member: 'w1', text: 'touch a · b' });
-    expect(approvalParts('make · build', ['w1'])).toEqual({ outside: false, member: '', text: 'make · build' });
+    expect(approvalParts('w1 · touch a · b', ['w1'])).toEqual({ member: 'w1', text: 'touch a · b' });
+    expect(approvalParts('make · build', ['w1'])).toEqual({ member: '', text: 'make · build' });
   });
 
   it('chooses and opens a task with the keyboard alone', async () => {

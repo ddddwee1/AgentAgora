@@ -63,7 +63,6 @@ describe('Recorded fixture replay & process crash contract tests', () => {
       hostSessionId: 'replay-codex',
       principal: makePrincipal(),
       cwd: '/tmp/replay-proj',
-      permissionMode: 'yolo',
       model: 'gpt-6.2-sol',
       effort: 'low',
       systemPrompt: 'codename AGORA_CODEX_739',
@@ -119,7 +118,6 @@ describe('Recorded fixture replay & process crash contract tests', () => {
       hostSessionId: 'replay-agy',
       principal: makePrincipal(),
       cwd: '/tmp/replay-proj',
-      permissionMode: 'yolo',
       model: 'gemini-4-hydrogen-low',
       systemPrompt: 'codename AGORA_AGY_842',
       mcpServers: [],
@@ -167,7 +165,6 @@ describe('Recorded fixture replay & process crash contract tests', () => {
       hostSessionId: 'crash-codex',
       principal: makePrincipal(),
       cwd: '/tmp/replay-proj',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });
@@ -207,7 +204,6 @@ describe('Recorded fixture replay & process crash contract tests', () => {
       hostSessionId: 'crash-agy',
       principal: makePrincipal(),
       cwd: '/tmp/replay-proj',
-      permissionMode: 'yolo',
       systemPrompt: 'sys',
       mcpServers: [],
     });

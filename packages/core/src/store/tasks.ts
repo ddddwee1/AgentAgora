@@ -60,7 +60,7 @@ export abstract class TasksStore extends SqlStore {
 
   createTask(params: Input<StoredTask,
     'waveId' | 'projectId' | 'title' | 'assignee' | 'acceptanceCriteria',
-    'readOnly' | 'repoWrite' | 'taskId' | 'required' | 'status' | 'targetDir' | 'helper'>): StoredTask {
+    'repoWrite' | 'taskId' | 'required' | 'status' | 'targetDir' | 'helper'>): StoredTask {
     const now = this.clock.now();
     if (this.one('projects', { projectId: params.projectId })?.status === 'draining')
       throw new Error('项目正在重组，暂不接受新任务');
@@ -72,17 +72,16 @@ export abstract class TasksStore extends SqlStore {
     const task = {
       taskId, ...fields(params, 'waveId', 'projectId', 'assignee'), required: params.required !== false, status,
     };
-    const readOnly = !!(params.readOnly || this.getSetting<boolean>('readOnly.wave:' + params.waveId));
     const repoWrite = params.repoWrite !== false;
-    if (!repoWrite && params.targetDir) throw new Error('本地仓库只读任务不能指定写入目录');
+    if (!repoWrite && params.targetDir) throw new Error('使用独立临时目录的任务不能指定写入目录');
     this.insert('tasks', {
-      readOnly, repoWrite, helper: params.helper,
+      repoWrite, helper: params.helper,
       ...task, projectEpoch: this.one('projects', { projectId: params.projectId })?.epoch ?? 1,
       title: params.title===params.acceptanceCriteria ? briefTitle(params.title) : params.title,
       acceptanceCriteria: params.acceptanceCriteria, prePauseStatus: null, pausedAt: null,
       revision: 1, targetDir: params.targetDir ?? null, createdAt: now, updatedAt: now,
     });
-    this.appendEvent('task.created', { ...task, readOnly, ...(!repoWrite && {repoWrite}), ...(params.helper?.background && {background: true}) });
+    this.appendEvent('task.created', { ...task, ...(!repoWrite && {repoWrite}), ...(params.helper?.background && {background: true}) });
     return this.getTask(taskId)!;
   }
 
@@ -103,7 +102,7 @@ export abstract class TasksStore extends SqlStore {
 
   restrictToScratch(taskId: string) {
     const task = required(this.getTask(taskId), 'Task', taskId);
-    if (task.readOnly || task.repoWrite === false) return task;
+    if (task.repoWrite === false) return task;
     if (!['ready','paused','awaiting_human'].includes(task.status) || task.targetDir ||
         this.getSetting('autoTree:' + taskId) || this.getSetting('narrowScope:' + taskId) ||
         this.db.prepare("SELECT 1 FROM attempts WHERE workspace_id=? AND task_id=? AND status IN ('running','cancelling','needs_reconciliation')")

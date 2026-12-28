@@ -62,14 +62,14 @@ function workspace(execution = 12) {
 describe('a queued task behind a long sibling', () => {
   it.each(['slot', 'directory', 'member', 'model'] as const)('starts once its %s is free', async (kind) => {
     const { org, store, task, runs, end, running } = workspace(kind === 'slot' ? 2 : 12);
-    const readOnly = kind !== 'directory';
+    const own = { repoWrite: kind === 'directory' };
     store.createWave({ waveId: 'mine', goal: 'mine' });
     store.createWave({ waveId: 'other', goal: 'other' });
-    task('long', 'mine', 'a', { readOnly: true });
-    task('queued', 'mine', 'c', { readOnly });
+    task('long', 'mine', 'a', { repoWrite: false });
+    task('queued', 'mine', 'c', own);
     if (kind === 'model') org.models.block('core/c', 'mine', 'quota');
     else {
-      task('holder', 'other', kind === 'member' ? 'c' : 'b', { readOnly });
+      task('holder', 'other', kind === 'member' ? 'c' : 'b', own);
       void org.runWave('other');
       await runs('holder');
     }
@@ -93,8 +93,8 @@ describe('a goal with a task whose outcome is unknown', () => {
   it('finishes the independent tasks and then asks for the check', async () => {
     const { user, store, task, end, status, started, uncertain } = workspace();
     store.createWave({ waveId: 'w', goal: 'g' });
-    task('lost', 'w', 'a', { readOnly: true });
-    for (const id of ['first', 'second']) task(id, 'w', 'b', { readOnly: true });
+    task('lost', 'w', 'a', { repoWrite: false });
+    for (const id of ['first', 'second']) task(id, 'w', 'b', { repoWrite: false });
     const run = user.run('w');
     await end('lost', 'unknown');
     await uncertain();
@@ -108,8 +108,8 @@ describe('a goal with a task whose outcome is unknown', () => {
   it('starts the task again as soon as it is cleared, while a sibling still runs', async () => {
     const { user, store, task, end, runs, uncertain, settle } = workspace();
     store.createWave({ waveId: 'w', goal: 'g' });
-    task('lost', 'w', 'a', { readOnly: true });
-    task('long', 'w', 'b', { readOnly: true });
+    task('lost', 'w', 'a', { repoWrite: false });
+    task('long', 'w', 'b', { repoWrite: false });
     const run = user.run('w');
     await end('lost', 'unknown');
     await uncertain();
@@ -127,15 +127,15 @@ describe('a goal with a task whose outcome is unknown', () => {
   it.each([['accept', 'directory'], ['abort', 'directory'], ['accept', 'member'], ['abort', 'member']] as const)(
     'starts the next task at once after %s, when both need the same %s', async (action, shared) => {
     const { user, store, task, end, runs, running, uncertain, settle, look } = workspace();
-    const readOnly = shared === 'member';
+    const own = { repoWrite: shared === 'directory' };
     store.createWave({ waveId: 'w', goal: 'g' });
-    task('long', 'w', 'd', { readOnly: true });
-    task('lost', 'w', 'a', { readOnly });
+    task('long', 'w', 'd', { repoWrite: false });
+    task('lost', 'w', 'a', own);
     const run = user.run('w') as Promise<{ status: string }>;
     await runs('long');
     await end('lost', 'unknown');
     await uncertain();
-    task('next', 'w', readOnly ? 'a' : 'b', { readOnly });
+    task('next', 'w', shared === 'member' ? 'a' : 'b', own);
     await look();
     expect([...running.keys()]).toEqual(['long']);
     await settle(action);
@@ -163,7 +163,7 @@ describe('a goal with a task whose outcome is unknown', () => {
     await expect(org.worktreeManager.mergeWorktree(pm, 'merge', { worktreeId: worktree.worktreeId })).rejects.toThrow();
     const [unknown] = org.worktreeManager.listWorktreeOperations({ worktreeId: worktree.worktreeId }).filter((op) => op.phase === 'unknown');
     store.createWave({ waveId: 'w', goal: 'g' });
-    task('long', 'w', 'd', { readOnly: true });
+    task('long', 'w', 'd', { repoWrite: false });
     task('next', 'w', 'a');
     const run = user.run('w') as Promise<{ status: string }>;
     await runs('long');
@@ -182,9 +182,9 @@ describe('a goal with a task whose outcome is unknown', () => {
   it('stops for good when the user cancels it', async () => {
     const { org, user, store, task, end, started, uncertain, settle, look } = workspace();
     store.createWave({ waveId: 'w', goal: 'g' });
-    task('lost', 'w', 'a', { readOnly: true });
-    task('next', 'w', 'a', { readOnly: true });
-    task('other', 'w', 'b', { readOnly: true });
+    task('lost', 'w', 'a', { repoWrite: false });
+    task('next', 'w', 'a', { repoWrite: false });
+    task('other', 'w', 'b', { repoWrite: false });
     const run = user.run('w') as Promise<{ status: string }>;
     await end('lost', 'unknown');
     await uncertain();
@@ -192,7 +192,7 @@ describe('a goal with a task whose outcome is unknown', () => {
     await end('other');
     expect(await run).toMatchObject({ status: 'awaiting_human', reason: 'needs_reconciliation' });
     // Not even a check brings it back.
-    task('later', 'w', 'c', { readOnly: true });
+    task('later', 'w', 'c', { repoWrite: false });
     await settle('abort');
     await look();
     expect(started).not.toContain('next');
@@ -204,7 +204,7 @@ describe('a goal with a task whose outcome is unknown', () => {
     store.createWave({ waveId: 'w', goal: 'g' });
     org.parallel.isolate(task('copy', 'w', 'b'));
     task('lost', 'w', 'a');
-    task('long', 'w', 'd', { readOnly: true });
+    task('long', 'w', 'd', { repoWrite: false });
     void user.run('w').catch(() => undefined);
     await runs('long');
     await runs('copy');
@@ -224,7 +224,7 @@ describe('a goal with a task whose outcome is unknown', () => {
     const { org, user, store, task, end, runs, status, uncertain, settle, started, look } = workspace();
     store.createWave({ waveId: 'w', goal: 'g' });
     task('lost', 'w', 'a');
-    task('long', 'w', 'd', { readOnly: true });
+    task('long', 'w', 'd', { repoWrite: false });
     void user.run('w').catch(() => undefined);
     await runs('long');
     const copy = task('copy', 'w', 'b');

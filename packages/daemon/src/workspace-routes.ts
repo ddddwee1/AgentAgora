@@ -17,8 +17,10 @@ type Params = Record<string, unknown>;
 // Drain admission and operator checks must see the same request as UserWorkspace.
 export function workspaceSubmission(p:Params) {
   if (typeof p.text!=='string') throw new Error('消息必须为文本');
+  // A client that has not been restarted since the upgrade. Its restriction must not get lost on the way.
+  if (p.readOnly===true) throw new Error('只读模式已移除，未执行。请重启客户端，只要分析时直接在消息里写明不修改文件');
   return {
-    text:p.text, worktree:p.worktree===true, readOnly:p.readOnly===true, ...(p.repoWrite===false && {repoWrite:false}),
+    text:p.text, worktree:p.worktree===true, ...(p.repoWrite===false && {repoWrite:false}),
     projectId:typeof p.projectId==='string'?p.projectId:undefined,
     requestedWorkerIds:p.requestedWorkerIds as string[]|undefined,
     worker:typeof p.worker==='string'?p.worker:undefined, chief:p.chief===true,
@@ -110,7 +112,6 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         handler: () => {
           const wave = store.createWave({ goal: title });
           const waveId = wave.waveId;
-          store.setSetting('readOnly.wave:' + waveId, true);
           store.appendChannelMessage({ scopeId: 'root', fromActor: actorKey, toActor: 'agent:' + chief.agentId,
             body: title, metadata: { waveId } });
           const reviewerWorkerId = String(p.worker ?? 'reviewer-' + randomUUID().slice(0, 8));

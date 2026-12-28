@@ -93,7 +93,7 @@ projects:
     .callTool(auth.issue(org.store.getPrincipal(agent)!), ['read','write'].includes(String(args.action))?'agora_board':'agora_collaborate', args) as {
       taskIds: string[]; waiting?: boolean; results?: {evidence:string}[]; revision?:number; content?:Record<string,string>;
     };
-  return { cli, collaborate, repo, socketPath, configFile, clock, propose, get org() { return org; }, open, turns, handoff,
+  return { cli, collaborate, repo, socketPath, configFile, clock, propose, get org() { return org; }, mock, open, turns, handoff,
     async rpc(method: string, params: Record<string, unknown>) {
       const client = new AgoraDaemonClient(socketPath);
       try { return await client.request(method, params); } finally { client.close(); }
@@ -108,13 +108,13 @@ const teamPlan = JSON.stringify({
   } },
 });
 
-it('previews Chief setup in a read-only session then writes YAML and applies the team without creating a wave', async () => {
+it('previews Chief setup in a session without tools, then writes YAML and applies the team without creating a wave', async () => {
   const a = await setup(true);
   a.propose(teamPlan);
   const preview = await a.cli('setup', 'inspect app', '--dry-run', '--json');
   expect(preview.data).toMatchObject({ preview: true, replacedDefault: true, projects: ['web'] });
   expect(a.turns.mock.calls[0]![0].prompt).toContain('"app"');
-  expect(a.open.mock.calls[0]![0]).toMatchObject({ permissionMode: 'plan', mcpServers: [] });
+  expect(a.open.mock.calls[0]![0]).toMatchObject({ mcpServers: [] });
   expect(existsSync(a.configFile)).toBe(false);
   expect(a.org.store.getProject('main')).toBeTruthy();
   const applied = await a.cli('setup', '--apply', '--json');
@@ -192,7 +192,7 @@ it('rejects invalid scope, unsupported policy and self review before writing any
   const a = await setup(true);
   for (const plan of [
     'projects: {outside: {rootDir: ../outside}}',
-    'runtime: {defaultPermissionMode: yolo}',
+    'runtime: {maxResidentProcesses: 3}',
     'projects: {main: {collaboration: {mode: peer, author: a, reviewer: b}}}',
     'projects: {main: {review: required}}',
     'projects: {main: {rootDir: new-dir}}',
@@ -589,8 +589,8 @@ it('finishes the current turn, restores its active wave once and leaves unrelate
 
 it('accepts context while waiting for approval without deciding the request', async () => {
   const a=await setup(true);
-  const chief=a.org.store.getPrincipal('chief')!;
-  a.org.registerAgent(chief,{...a.org.resolveMemberModel(chief),permissionMode:'plan'});
+  // Requests are allowed by themselves. The engine turns this answer down, which leaves the choice to the user.
+  vi.spyOn(a.mock,'respondApproval').mockResolvedValueOnce('unmatched_option');
   const seen:string[]=[];
   a.turns.mockImplementationOnce(async ctx=>{
     const decision = await ctx.waitForApproval('pause','check project');
@@ -632,28 +632,18 @@ it('auto-answers native tool requests in both coordination and execution without
   expect(a.org.buildWorkspaceSnapshot().scheduler.pendingApprovals).toBe(0);
 });
 
-it('picks up an explicit tool permission mode on restart without resetting projects', async () => {
-  const a = await setup(true);
-  const initial = a.org.store.listProjects();
-  writeFileSync(a.configFile, 'runtime: {defaultPermissionMode: plan}\n');
-  await a.restart();
-  expect(a.org.config.runtime.defaultPermissionMode).toBe('plan');
-  writeFileSync(a.configFile, 'runtime: {defaultPermissionMode: yolo}\n');
-  await a.restart();
-  expect(a.org.config.runtime.defaultPermissionMode).toBe('yolo');
-  expect(a.org.store.listProjects()).toEqual(initial);
-});
-
-it('keeps runtime policy outside team patches and restores explicit local permissions', async () => {
+it('keeps runtime settings outside team patches and restores those of the local file without resetting projects', async () => {
   const a = await setup(true);
   const {store,team} = a.org;
   const chief = store.getPrincipal('chief')!;
-  expect(() => team.configure(chief, 'invalid', 'runtime: {defaultPermissionMode: plan}', false)).toThrow();
+  const initial = store.listProjects();
+  expect(() => team.configure(chief, 'invalid', 'runtime: {maxResidentProcesses: 3}', false)).toThrow();
   expect(existsSync(a.configFile)).toBe(false);
-  writeFileSync(a.configFile, 'mode: &mode plan\nruntime:\n  defaultPermissionMode: *mode\n');
+  writeFileSync(a.configFile, 'limit: &limit 3\nruntime:\n  maxResidentProcesses: *limit\n');
   await a.restart();
-  expect(a.org.config.runtime.defaultPermissionMode).toBe('plan');
+  expect(a.org.config.runtime.maxResidentProcesses).toBe(3);
   expect(a.org.config.runtime).not.toHaveProperty('waveBudget');
+  expect(a.org.store.listProjects()).toEqual(initial);
 });
 
 it('passes an explicitly named Astra reviewer a frozen plan, returns directly to Chief and retires it', async () => {
@@ -675,7 +665,7 @@ it('passes an explicitly named Astra reviewer a frozen plan, returns directly to
   expect(store.listTasks()).toHaveLength(1);
   const sessions = a.open.mock.calls.map(([v]) => v);
   expect(sessions.map(s => s.principal.agentId)).not.toContain('p/pm');
-  expect(sessions.find(s => s.principal.agentId === 'p/critic')).toMatchObject({ model: 'gpt-6.3-astra', effort: 'xhigh', permissionMode: 'plan' });
+  expect(sessions.find(s => s.principal.agentId === 'p/critic')).toMatchObject({ model: 'gpt-6.3-astra', effort: 'xhigh' });
   expect(a.turns.mock.calls[1]![0].prompt).toContain('revision-one');
   expect(a.turns.mock.calls[1]![0].prompt).not.toContain('private-other-item');
   expect(store.getPrincipal('p/critic')).toMatchObject({ active: false, generation: 2, tenure: 'ephemeral' });
@@ -687,7 +677,7 @@ it('pins a model by local member name without silently changing delegate to cons
   const { store } = a.org;
   a.turns.mockImplementationOnce(async () => {
     a.handoff('chief', { action: 'delegate', projectId: 'p', agent: 'p/pm', text: '互审计划',
-      readOnly: true, team: [{ id:'reviewer', adapter:'codex-app-server', model:'gpt-6.3-astra', effort:'xhigh' }] });
+      team: [{ id:'reviewer', adapter:'codex-app-server', model:'gpt-6.3-astra', effort:'xhigh' }] });
   });
   const out = await a.cli('auto', '使用 gpt-6.3-astra xhigh 审核');
   expect(out.code, out.err).toBe(0);
@@ -742,7 +732,7 @@ it('routes /consult straight to the requested model', async () => {
   expect(out.data.reviewer).toMatchObject({ model: 'gpt-6.3-astra', effort: 'xhigh' });
   expect(out.data.deliveries).toHaveLength(1);
   expect(out.data.deliveries[0].assignee).toBe(out.data.reviewer.agentId);
-  expect(a.org.store.listTasks()[0]).toMatchObject({ readOnly: true, assignee:out.data.reviewer.agentId });
+  expect(a.org.store.listTasks()[0]).toMatchObject({ targetDir: null, assignee:out.data.reviewer.agentId });
   expect(a.org.store.listWorktreeRecords()).toHaveLength(0);
   expect((await a.cli('consult', 'web', '审查', '--model', 'gpt-6.3-astra', '--item', 'missing')).code).toBe(1);
   expect(a.org.store.listWaves()).toHaveLength(1);
@@ -857,12 +847,6 @@ it('uses an ordinary reply for single-turn delivery and never fabricates a passi
   const a = await setup(true);
   a.turns.mockImplementation(async ctx => {
     expect(ctx.hostSessionId).toBe('test:chief');
-    const opened=a.open.mock.calls.at(-1)![0];
-    if (opened.permissionMode==='plan') {
-      expect(opened.temporaryDirectory).toBeTruthy();
-      expect(opened.temporaryDirectory!.startsWith(opened.cwd+'/')).toBe(false);
-      writeFileSync(join(opened.temporaryDirectory!,'test-cache'),'temporary');
-    } else expect(opened.temporaryDirectory).toBeUndefined();
     ctx.emit({ type:'turn.completed', hostSessionId:ctx.hostSessionId, turnId:ctx.turnId, timestamp: Date.now(), finalText:'finished locally' });
   });
   const out = await a.cli('auto','fix one detail','--chief');
@@ -875,12 +859,6 @@ it('uses an ordinary reply for single-turn delivery and never fabricates a passi
   expect(a.open.mock.calls[0]![0].systemPrompt).toContain('区分方案获认可、已实施、已验证');
   expect(a.open.mock.calls[0]![0].systemPrompt).toContain('授权的 SSH');
   expect(commandReceipt(['auto'], out.out, 'chief')).toBe('');
-  const analysis = await a.cli('auto','inspect one detail','--chief','--read-only');
-  expect(analysis.code, analysis.err).toBe(0);
-  expect(a.open.mock.calls.at(-1)![0].permissionMode).toBe('plan');
-  expect(a.open.mock.calls.at(-1)![0].principal.fileScope.writableRoots).toEqual([]);
-  expect(a.open.mock.calls.at(-1)![0].systemPrompt).toContain('只读检查');
-  expect(existsSync(a.open.mock.calls.at(-1)![0].temporaryDirectory!)).toBe(false);
 });
 
 it('registers two questions as one wait, resumes once, and never wakes a recipient just to read a note', async () => {
@@ -904,7 +882,7 @@ it('registers two questions as one wait, resumes once, and never wakes a recipie
         expect(c.prompt).toContain('result-p/helper');
         expect(c.prompt).toContain('result-p/named');
       } else {
-        expect(c.prompt).toContain('只读');
+        expect(c.prompt).toContain('只给意见和依据');
         expect(() => ask(id,{action:'ask',agent:'pm',text:'recursive'})).toThrow();
       }
       c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'result-' + id});
@@ -940,7 +918,7 @@ it.each([
   const results: unknown[] = [];
   const send = () => a.cli('auto',change,'--command-id','same-correction','--json');
   a.turns.mockImplementationOnce(async ctx=>{
-    const denied=await a.cli('auto','--read-only',change,'--json');
+    const denied=await a.cli('auto','--no-repo-write',change,'--json');
     results.push(denied.code, (await send()).data, (await send()).data);
     corrections.push(...ctx.steeredInputs);
     ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:Date.now(),finalText:'绿色'});
@@ -959,7 +937,14 @@ it.each([
   expect(a.turns).toHaveBeenCalledTimes(2);
 });
 
-it('routes @member to a real worker, reports counters per engine and keeps an explicit read-only boundary', async () => {
+it('refuses the read-only request of a client that is older than the upgrade, instead of running it without the limit', async () => {
+  const a = await setup(true);
+  await expect(a.rpc('workspace.submit', {workspaceId:'test', text:'look around', readOnly:true})).rejects.toThrow(/只读模式已移除，未执行/);
+  expect(a.turns).not.toHaveBeenCalled();
+  expect(await a.rpc('workspace.submit', {workspaceId:'test', text:'look around', readOnly:false})).toMatchObject({exitCode:0});
+});
+
+it('routes @member to a real worker, reports counters per engine and keeps an explicit restriction', async () => {
   const a = await setup();
   a.turns.mockImplementation(async c => {
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'review notes',
@@ -968,11 +953,11 @@ it('routes @member to a real worker, reports counters per engine and keeps an ex
   const r = await a.cli('auto', '@named give me an overview');
   expect(r.code, r.err).toBe(0);
   expect(r.data.deliveries).toMatchObject([{assignee:'p/named', verdict:'delivered'}]);
-  await a.cli('auto','--read-only','@p/named describe the change');
+  await a.cli('auto','--no-repo-write','@p/named describe the change');
   const request = a.open.mock.calls.at(-1)![0];
-  expect(request.permissionMode).toBe('plan');
-  expect(request.principal.fileScope.writableRoots).toEqual([]);
-  expect(request.systemPrompt).toContain('可联网核验');
+  expect(request.principal.fileScope.writableRoots).toEqual([request.cwd]);
+  expect(request.cwd.startsWith(realpathSync(dirname(a.configFile)))).toBe(false);
+  expect(request.systemPrompt).toContain('不得修改本地项目');
   expect(request.systemPrompt).not.toContain('BypassSandbox');
   expect(a.org.buildWorkspaceSnapshot().usage).toMatchObject({turns:2,
     engines:{'codex-app-server':{inputTokens:200,outputTokens:20,cachedInputTokens:144,freshInputTokens:56,reasoningOutputTokens:12}}});
@@ -1011,7 +996,7 @@ it('grants trusted inline Chief work only under its own lock and reuses only app
   const r = await a.cli('auto','perform the change','--chief');
   expect(failures).toEqual([]);
   expect(r.code, r.err).toBe(0);
-  expect(a.open.mock.calls[0]![0]).toMatchObject({permissionMode:'yolo'});
+  expect(a.open.mock.calls[0]![0].principal.fileScope.writableRoots).toEqual([realpathSync(root)]);
   expect(checks).toMatchObject([{ok:true},{ok:true,reused:true}]);
   expect(a.org.store.listArtifacts().at(-1)?.checksPassed).toBeNull();
   expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
@@ -1081,6 +1066,9 @@ it('starts background requests before the caller yields and returns completed wo
         expect(c.prompt).not.toContain('kept');
         const item = a.collaborate(id, {action:'read',itemId:'plan'});
         expect(item.content?.choice).toBe('A');
+        // It works in the same project while the author still holds the lock.
+        expect(a.org.store.listDirectoryLocks().map(l=>l.holderAgentId)).toEqual(['p/named']);
+        expect(a.open.mock.calls.at(-1)![0].principal.fileScope.writableRoots).toEqual([realpathSync(a.repo)]);
         a.collaborate(id,{action:'write',itemId:'plan',revision:item.revision,patch:{choice:'B'}});
         expect(() => a.collaborate(id,{action:'review',agent:'pm',text:'edit',fix:true})).toThrow();
         expect(() => a.collaborate(id,{action:'ask',agent:'named',text:'cycle'})).toThrow();
@@ -1098,7 +1086,7 @@ it('starts background requests before the caller yields and returns completed wo
   await a.restart();
   const tasks = a.org.store.listTasks();
   expect(tasks[1]).toMatchObject({helper:{parent:tasks[0]!.taskId,background:true,action:'review',
-    itemRevision:1,read:{revision:1}},readOnly:true});
+    itemRevision:1,read:{revision:1}},targetDir:null});
 });
 
 it('lets a Worker engage another Worker directly, wait later and request fixes in a narrower directory', async () => {
@@ -1131,14 +1119,14 @@ it('lets a Worker engage another Worker directly, wait later and request fixes i
   expect(a.org.store.listWorktreeRecords()).toHaveLength(0);
 });
 
-it('allows a trusted ordinary reviewer to test a clean snapshot without writing the original checkout', async () => {
+it('lets a reviewer run the registered checks in the project, committed or not, without a write lock', async () => {
   const a = await setup(true);
   const root = dirname(a.configFile);
   const git=(...args:string[])=>execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim();
   git('init','-b','main');
   writeFileSync(join(root,'.gitignore'),'state.sqlite*\n/s\n*.sock\n/dist/\n');
   writeFileSync(join(root,'package.json'),JSON.stringify({scripts:{
-    test:'node -e "require(\'fs\').mkdirSync(\'dist\'); console.log(123)"',
+    test:'node -e "require(\'fs\').mkdirSync(\'dist\',{recursive:true}); console.log(123)"',
     build:'node -e "process.exit(2)"',
   }}));
   git('add','.'); git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','-m','base');
@@ -1160,12 +1148,13 @@ it('allows a trusted ordinary reviewer to test a clean snapshot without writing 
         expect(router.listToolsForToken(token).find(t=>t.name==='agora_check')?.inputSchema)
           .toMatchObject({properties:{name:{enum:['build','test']}}});
         const check=(name:string)=>router.callTool(token,'agora_check',{name}) as Promise<unknown>;
-        await expect(check('test')).resolves.toMatchObject({ok:true,version,isolated:true});
+        await expect(check('test')).resolves.toMatchObject({ok:true,version});
         await expect(check('test')).resolves.toMatchObject({ok:true,version,reused:true});
         await expect(check('build')).resolves.toMatchObject({ok:false,version});
-        expect(existsSync(join(root,'dist'))).toBe(false);
+        expect(existsSync(join(root,'dist'))).toBe(true);
         writeFileSync(join(root,'local-change.txt'),'work in progress');
-        await expect(check('test')).rejects.toThrow('干净');
+        await expect(check('test')).resolves.toMatchObject({ok:true,version:null});
+        expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
       } else expect(c.prompt).toContain('build failed');
     } catch(e) { errors.push(e); throw e; }
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'build failed'});
@@ -1289,15 +1278,15 @@ it('lets a fresh workspace invite a panel atomically from one Chief consult', as
   const result=await a.cli('auto','please review','--json');
   expect(result.data, result.err).toMatchObject({status:'succeeded'});
   expect(a.org.store.listWaves()).toHaveLength(1);
-  expect(a.org.store.listTasks()).toMatchObject([{assignee:'main/gpt',readOnly:true},{assignee:'main/gemini',readOnly:true},
-    {assignee:'chief',readOnly:true,status:'succeeded'}]);
+  expect(a.org.store.listTasks()).toMatchObject([{assignee:'main/gpt',targetDir:null},{assignee:'main/gemini',targetDir:null},
+    {assignee:'chief',targetDir:null,status:'succeeded'}]);
   expect(a.turns).toHaveBeenCalledTimes(4);
   const summary=a.turns.mock.calls.at(-1)![0].prompt;
   expect(summary).toContain('review one');
   expect(summary).toContain('review two');
 });
 
-it('carries only the selected draft into two read-only rounds, then returns the conclusion to Chief', async () => {
+it('carries only the selected draft into two rounds of review, then returns the conclusion to Chief', async () => {
   const a=await setup('nested');
   const {store}=a.org;
   const auth=new AgentTokenAuthority('review-flow-test');
@@ -1356,7 +1345,7 @@ it('carries only the selected draft into two read-only rounds, then returns the 
   const result=await a.cli('auto','review and revisit disagreements','--json');
   expect(errors).toEqual([]);
   expect(result.data).toMatchObject({status:'succeeded',totalTurnsUsed:7});
-  expect(store.listTasks().every(t=>t.readOnly)).toBe(true);
+  expect(store.listTasks().every(t=>!t.targetDir)).toBe(true);
   expect(store.listDirectoryLocks()).toHaveLength(0);
   expect(store.listPrincipals().filter(p=>p.active && p.tenure==='ephemeral')).toHaveLength(0);
   expect(store.listArtifacts().at(-1)?.evidence).toBe('chief round 3');
@@ -1476,7 +1465,6 @@ it('asks a writable Worker for a report without starting a new assignment or hol
   expect(runs[1]).toContain('不重跑任务');
   const workers=a.org.store.listTasks().filter(t=>t.assignee==='main/writer');
   expect(workers).toHaveLength(1);
-  expect(workers[0]?.readOnly).toBeFalsy();
   expect(a.org.store.listDirectoryLocks()).toEqual([]);
 });
 
@@ -1512,7 +1500,7 @@ it('lets Chief continue with exactly one requested reviewer and asks for a decis
   const result = await a.cli('auto','请找一个 GPT 和你互审，再给我建议','--json');
   expect(result.data).toMatchObject({status:'succeeded',totalTurnsUsed:3});
   expect(a.turns.mock.calls.map(([ctx])=>ctx.hostSessionId)).toEqual(['test:chief','test:main/critic','test:chief']);
-  expect(a.org.store.listTasks().every(t => t.readOnly)).toBe(true);
+  expect(a.org.store.listTasks().every(t => !t.targetDir)).toBe(true);
   const first = a.turns.mock.calls[0]![0].prompt;
   expect(first).toContain('agora_collaborate');
   expect(first).not.toContain('id:"gemini"');
@@ -1563,15 +1551,11 @@ it('identifies an updated draft at read time and at resume, without forcing anot
   expect(result.data).toMatchObject({status:'succeeded',totalTurnsUsed:3});
 });
 
-it.each(['plan','read-only'] as const)('propagates %s to helper reviews and protects local configuration', async policy => {
+it('keeps commits, checks and team changes out of the reviews that a conversation asks for', async () => {
   const a=await setup(true);
   writeFileSync(join(dirname(a.configFile),'package.json'),JSON.stringify({scripts:{test:'node -e "process.exit(0)"'}}));
-  if(policy==='plan') {
-    writeFileSync(a.configFile,'runtime: {defaultPermissionMode: plan}\n');
-    await a.restart();
-  }
   expect((await a.cli('checks','refresh')).data.checks).toEqual(['test']);
-  const auth=new AgentTokenAuthority('readonly-configuration-boundary');
+  const auth=new AgentTokenAuthority('review-boundary-fixture');
   const router=new RoleScopedMcpRouter(a.org,auth);
   const errors: unknown[]=[];
   a.turns.mockImplementation(async ctx=>{
@@ -1579,23 +1563,23 @@ it.each(['plan','read-only'] as const)('propagates %s to helper reviews and prot
     const token=auth.issue(a.org.store.getPrincipal(id)!);
     try {
       expect(a.org.store.listDirectoryLocks()).toEqual([]);
-      const tools=router.listToolsForToken(token).map(t=>t.name);
-      for (const name of ['agora_configure','agora_commit','agora_check']) expect(tools).not.toContain(name);
+      const tools=router.listToolsForToken(token).map(t=>t.name), chat=ctx.prompt.startsWith('[CHAT]');
+      for (const name of ['agora_commit','agora_check']) expect(tools).not.toContain(name);
+      expect(tools.includes('agora_configure')).toBe(chat);
       const commit=async()=>router.callTool(token,'agora_commit',{files:['existing.txt'],message:'no',includeExisting:true});
       await expect(commit()).rejects.toMatchObject({code:'POLICY_FORBIDDEN'});
-      expect(()=>router.callTool(token,'agora_configure',{action:'create',agent:'main/new'})).toThrow();
+      if (!chat) expect(()=>router.callTool(token,'agora_configure',{action:'create',agent:'main/new'})).toThrow();
       if (id==='chief' && !ctx.prompt.includes('acceptedResults=')) {
         a.collaborate(id,{action:'review',members:[{id:'reader',adapter:'codex-app-server'}],text:'inspect',required:true});
       }
     } catch(e){errors.push(e);throw e;}
     ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:Date.now(),finalText:'done'});
   });
-  const result=await a.cli('auto','ask for feedback',...(policy==='plan'?[]:['--read-only']));
+  const result=await a.cli('auto','ask for feedback');
   expect(errors).toEqual([]);
   expect(result.code,result.err).toBe(0);
   expect(a.turns).toHaveBeenCalledTimes(3);
-  expect(a.open.mock.calls.every(([input])=>input.permissionMode==='plan')).toBe(true);
-  expect(a.org.store.listTasks().every(t=>t.readOnly)).toBe(true);
+  expect(a.org.store.listTasks().every(t=>!t.targetDir)).toBe(true);
 });
 
 it('starts with Chief alone, honors named workers, and can add a PM in place', async () => {
@@ -1663,7 +1647,7 @@ it('separates check evidence, reviewer replies and delivery across task revision
   const {waveId}=store.createWave({goal:'delivery'});
   const common={waveId,projectId:'p',title:'verify',acceptanceCriteria:'show evidence'};
   const parent=store.createTask({...common,assignee:'p/pm'});
-  const child=store.createTask({...common,assignee:'p/named',readOnly:true,
+  const child=store.createTask({...common,assignee:'p/named',
     helper:{parent:parent.taskId,parentRevision:1,action:'review'}});
   function deliver(task:typeof parent, checksPassed:boolean|null) {
     const {attemptId}=store.createAttempt({taskId:task.taskId,taskRevision:task.revision,executorAgentId:task.assignee,turnId:'t'});
@@ -2031,11 +2015,10 @@ it('runs three separately dispatched hardware tasks together with distinct scrat
         for (const agent of ['a','b','c']) a.collaborate(id,{action:'delegate',agent,text:'probe',wait:false,repoWrite:false});
       } else if(id!=='chief'){
         const opts=a.open.mock.calls.find(([o])=>o.principal.agentId===id)![0];
-        expect(opts.permissionMode).toBe('yolo');
         expect(opts.principal.fileScope.writableRoots).toEqual([opts.cwd]);
         expect(opts.principal.fileScope.sharedReadOnlyDeps).toContain(source);
         expect(opts.cwd.startsWith(source+'/')).toBe(false);
-        expect(opts.systemPrompt).toContain('本地项目只读');
+        expect(opts.systemPrompt).toContain('不得修改本地项目');
         writeFileSync(join(opts.cwd,'check.txt'),id);
         running.add(opts.cwd);
         await gate;
@@ -2137,7 +2120,7 @@ it('serializes parent and child scopes while allowing a scratch peer',async()=>{
   expect(a.org.buildWorkspaceSnapshot().tasks.every(t=>!t.queueReason)).toBe(true);
 });
 
-it('inherits repository restrictions without escalating strict reads or allowing a write worktree',async()=>{
+it('inherits repository restrictions without widening them or allowing a write worktree',async()=>{
   const a=await setup(true);
   const errors:unknown[]=[];
   a.turns.mockImplementation(async c=>{
@@ -2149,7 +2132,7 @@ it('inherits repository restrictions without escalating strict reads or allowing
           expect(()=>a.collaborate(id,{...task,...patch})).toThrow();
         expect(a.org.store.getPrincipal('main/peer')).toBeNull();
         a.collaborate(id,task);
-        a.collaborate(id,{action:'ask',agent:'audit',text:'read only',required:true});
+        a.collaborate(id,{action:'ask',agent:'audit',text:'what do you think',required:true});
       }
       if(id==='main/peer') {
         expect(()=>a.collaborate(id,{action:'delegate',text:'bad',agent:'new',repoWrite:true})).toThrow();
@@ -2163,13 +2146,14 @@ it('inherits repository restrictions without escalating strict reads or allowing
   expect(errors).toEqual([]);
   expect(r.code,r.err).toBe(0);
   const opts=(id:string)=>a.open.mock.calls.find(([o])=>o.principal.agentId===id)![0];
-  expect(opts('chief').permissionMode).toBe('yolo');
-  expect(opts('main/peer').permissionMode).toBe('yolo');
-  expect(opts('main/audit').permissionMode).toBe('plan');
-  expect(opts('main/audit').principal.fileScope.writableRoots).toEqual([]);
+  const members=['chief','main/peer','main/audit'], root=realpathSync(dirname(a.configFile));
+  for (const id of members) {
+    expect(opts(id).principal.fileScope.writableRoots).toEqual([opts(id).cwd]);
+    expect(opts(id).cwd.startsWith(root)).toBe(false);
+  }
+  expect(new Set(members.map(id=>opts(id).cwd)).size).toBe(3);
   expect(a.org.store.listWorktreeRecords()).toHaveLength(0);
   expect((await a.cli('auto','--project','main','--worktree','--no-repo-write','bad')).code).not.toBe(0);
-  expect((await a.cli('auto','--read-only','--no-repo-write','bad')).code).not.toBe(0);
 });
 
 it('can narrow an idle task, keep scratch across handoff, and resume under the same ID',async()=>{
@@ -2839,10 +2823,14 @@ it.each(['followUp','chief','operator'] as const)('settles interruptions from th
   expect(store.deliveryFacts([...tasks].reverse(),waveId).get(stopped)?.replacedBy).toBe(passed);
   for (const patch of [{required:false},{projectId:'other'},{projectEpoch:2},{waveId:'unrelated'},
     {helper:{...store.getTask(passed)!.helper!,parentRevision:2}},
+    {helper:{...store.getTask(passed)!.helper!,fix:true}},
     {helper:{...store.getTask(passed)!.helper!,itemId:'other'}}]) {
     const changed=tasks.map(t=>t.taskId===passed ? {...t,...patch} : t);
     expect(store.deliveryFacts(changed,waveId).get(stopped)?.replacedBy).toBeUndefined();
   }
+  // Nor does an opinion settle a repair that stopped.
+  const repair=tasks.map(t=>t.taskId===stopped ? {...t,helper:{...t.helper!,fix:true}} : t);
+  expect(store.deliveryFacts(repair,waveId).get(stopped)?.replacedBy).toBeUndefined();
   const art=store.listArtifacts(passed)[0]!;
   store.setSetting('assessment:'+art.attemptId,['unverified']);
   expect(a.org.waveTracker.evaluateWaveSummary(waveId).status).toBe('failed');

@@ -4,7 +4,7 @@ export const tidy = (text) => text.trim().includes('\n') && !/^\s*[@/]/.test(tex
 // Pin a draft to its recipient. A leading @ overrides it. Busy/idle here is
 // only a preview; the daemon makes the actual decision at submission.
 export function chatDestination(nodes, selected, mode, text) {
-  const auto = mode === 'auto' || mode === 'inspect';
+  const auto = mode === 'auto';
   const mention = auto && /^@(\S+)\s/.exec(text.trimStart())?.[1]?.toLowerCase();
   let target = mode === 'setup' ? 'chief' : selected;
   if (mention) {

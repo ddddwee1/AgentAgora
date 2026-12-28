@@ -26,7 +26,7 @@ export const DATASET_SPEC = Object.freeze({
   waves: 10,
   tasksPerWave: 25,
   totalTasks: 250,
-  readOnlyTaskModulo: 2,
+  scratchTaskModulo: 2,
   autoTreeTasks: 60, // 60 autoTree:* KV rows
   waitGroups: 50,
   dependenciesPerWaitGroup: 2,
@@ -362,17 +362,17 @@ function populateFixture(orch, rootDir, clock) {
       const projectId = projects[projIdx];
       const worker = workers[projIdx * DATASET_SPEC.workersPerProject + (t % DATASET_SPEC.workersPerProject)];
       const pm = pms[projIdx];
-      const readOnly = globalIdx % DATASET_SPEC.readOnlyTaskModulo === 0;
+      const repoWrite = globalIdx % DATASET_SPEC.scratchTaskModulo !== 0;
       const taskId = `task-${String(globalIdx).padStart(4, '0')}`;
 
       const task = store.createTask({
         taskId,
         waveId,
         projectId,
-        title: `Task ${globalIdx} (${readOnly ? 'RO' : 'RW'}) in ${projectId}`,
+        title: `Task ${globalIdx} (${repoWrite ? 'RW' : 'RO'}) in ${projectId}`,
         assignee: worker.agentId,
         acceptanceCriteria: `Verify deliverable ${globalIdx} meets contract and test criteria`,
-        readOnly,
+        repoWrite,
       });
 
       if (autoTreeAssigned < DATASET_SPEC.autoTreeTasks) {
@@ -399,7 +399,7 @@ function populateFixture(orch, rootDir, clock) {
           intentId: `ei-${String(intentCount).padStart(3, '0')}`,
           taskId,
           attemptId: attempt.attemptId,
-          targetDir: readOnly ? null : join(rootDir, projectId),
+          targetDir: repoWrite ? join(rootDir, projectId) : null,
           writeGeneration: intentCount + 1,
           hostSessionId: `bench-ws:${worker.agentId}`,
         });
@@ -573,7 +573,7 @@ async function measureMcpAndMisinvocation(orch, chief, pms, workers) {
   };
 
   // Match an interactive Chief rather than an idle, unbound token.
-  orch.conversation = {agentId:chief.agentId,waveId:'bench-chat',goal:'benchmark',readOnly:false};
+  orch.conversation = {agentId:chief.agentId,waveId:'bench-chat',goal:'benchmark'};
   const chiefNormal = measureCatalog(chiefToken);
   orch.conversation = undefined;
   const pmNormal = measureCatalog(pmToken);
@@ -598,7 +598,6 @@ async function measureMcpAndMisinvocation(orch, chief, pms, workers) {
     title: 'Benchmark consult review',
     assignee: consultWorker.agentId,
     acceptanceCriteria: 'Independent review',
-    delivery: 'auto', readOnly: true,
   });
   orch.store.setSetting('consult:' + consultTask.taskId, {
     reviewer: { agentId: consultWorker.agentId, engineKind: 'scripted-mock' },

@@ -45,8 +45,8 @@ const proof = tool('agora_handoff','提交本次合并版本的检查结果和�
   {action:choices('submit_artifact'),versionRef:'string',evidence:'string',checksPassed:'boolean'},
   ['action','versionRef','evidence','checksPassed']);
 
-type Profile = 'normal' | 'idle' | 'readonly' | 'task' | 'consult';
-type Options = {goals?:boolean; offline?:boolean; pages?:boolean; repoWrite?:boolean; library?:boolean; exchange?:boolean; readOnlyLibrary?:boolean; checks?:string[]; verify?:boolean; configure?:boolean; frozen?:boolean; commit?:boolean; saveDocument?:boolean};
+type Profile = 'normal' | 'idle' | 'task' | 'consult';
+type Options = {goals?:boolean; offline?:boolean; pages?:boolean; repoWrite?:boolean; opinion?:boolean; library?:boolean; exchange?:boolean; frozenLibrary?:boolean; checks?:string[]; verify?:boolean; configure?:boolean; frozen?:boolean; commit?:boolean; saveDocument?:boolean};
 
 function board(frozen:boolean, chief:boolean, saveDocument?:boolean, share=false) {
   if (frozen) return tool('agora_board','查看看板。',{action:choices('read'),scopeId:'string',itemId:'string'});
@@ -58,17 +58,17 @@ function board(frozen:boolean, chief:boolean, saveDocument?:boolean, share=false
       offset:'integer',limit:'integer',revision:'integer',text:'string',patch:'object',content:'object',scopeId:'string'},['action']);
 }
 
-function collaboration(role:AgentRole, running:boolean, writable:boolean, repoWrite=true) {
+function collaboration(role:AgentRole, running:boolean, opinion=false, repoWrite=true) {
   const actions = running ? ['ask','review','delegate','message','reply','wait','continue','blocked','adjust','claim','release',...(role==='chief'?['link']:[])] :
     role==='chief' ? ['ask','review','delegate','message'] : ['delegate','message'];
   return tool('agora_collaborate',
-    (running ? '独立委派分次派、按次回报，同一 members 一起回报。wait:true 同步，wait 加 taskIds 合并等待；跨目标等更早目标用 wait 加 afterWaveId、下一步 text，结束本轮，无需轮询。followUp 接同类交付上下文。只读 review 可传 reviewOf 引用实施任务、scopeDir 指定关注目录。fresh:true 新开。'+(role==='chief'?'link 用 taskIds 列出已解决的评审或中止，evidenceRef 指定通过报告，text 说明依据。localOnly:true 仅关联本地已通过的复审，保留未验证项。':'')+'continue 续跑，blocked 求助，user:true 问用户。adjust 传 taskIds 和 pause、scopeDir、repoWrite:false 或 agent。message 传 agent 留言，reply 传 taskIds 回答待解决的求助。claim 传 resource 别名，冲突可 continue 带资源和 text 排队，release 提前释放。' :
+    (running ? '独立委派分次派、按次回报，同一 members 一起回报。wait:true 同步，wait 加 taskIds 合并等待；跨目标等更早目标用 wait 加 afterWaveId、下一步 text，结束本轮，无需轮询。followUp 接同类交付上下文。review 可传 reviewOf 引用实施任务、scopeDir 指定关注目录。fresh:true 新开。'+(role==='chief'?'link 用 taskIds 列出已解决的评审或中止，evidenceRef 指定通过报告，text 说明依据。localOnly:true 仅关联本地已通过的复审，保留未验证项。':'')+'continue 续跑，blocked 求助，user:true 问用户。adjust 传 taskIds 和 pause、scopeDir、repoWrite:false 或 agent。message 传 agent 留言，reply 传 taskIds 回答待解决的求助。claim 传 resource 别名，冲突可 continue 带资源和 text 排队，release 提前释放。' :
       role==='chief' ? 'ask 咨询、review 评审。同轮答复收齐后自动接回你一次，继续完成原请求。只有无需后续处理、直接展示原文时才用 ask 加 wait:false。delegate 派单或传 agent=chief 自己执行。' : 'delegate 派单。') +
     '用 text 和 agent 或 members 派单。delegate 可传 resource 别名，access 默认 exclusive，可 shared。默认共用仓库，实验用 repoWrite:false 临时目录，独立副本和本地提交用 worktree:true。回执只确认派单。message 忙时实时送达。',
     {action:choices(...actions),resource:'string',access:choices('shared','exclusive'),text:'string',agent:'string',scopeId:'string',
       members,required:'boolean',...(running||role==='chief'?{itemId:'string'}:{}),
       ...(running ? {revision:'integer',wait:'boolean',afterWaveId:'string',...(role==='chief'?{evidenceRef:'string',localOnly:'boolean'}:{}),reviewOf:'string',followUp:'string',fresh:'boolean',taskIds:strings,pause:'boolean',user:'boolean'} : role==='chief'?{projectId:'string',team:members,wait:'boolean'}:{}),
-      ...((running||role==='chief'||(writable&&repoWrite))?{scopeDir:'string'}:{}),...(writable ? {readOnly:'boolean',...(repoWrite?{repoWrite:'boolean',worktree:'boolean'}:{}),...(running?{fix:'boolean'}:{})} : {})},['action']);
+      ...((running||role==='chief'||repoWrite)?{scopeDir:'string'}:{}),...(opinion ? {} : {...(repoWrite?{repoWrite:'boolean',worktree:'boolean'}:{}),...(running?{fix:'boolean'}:{})})},['action']);
 }
 
 function configure(role:AgentRole) {
@@ -85,14 +85,14 @@ export function sessionCatalog(role:AgentRole, profile:Profile, opts:Options={})
   const running=profile!=='normal';
   const tools=[context(!running && role==='chief' && opts.goals),board(!!opts.frozen,role==='chief',opts.saveDocument,profile==='task')];
   if(role==='chief'||opts.library) {
-    const write=role==='chief' && profile==='task' && !!opts.saveDocument && opts.repoWrite!==false && !opts.verify && !opts.frozen && !opts.readOnlyLibrary;
+    const write=role==='chief' && profile==='task' && !!opts.saveDocument && opts.repoWrite!==false && !opts.verify && !opts.frozen && !opts.frozenLibrary;
     if(opts.offline) tools.push(tool('agora_library','仅本机知识库。search 传 query，read 传 id。内容仅供参考。'+(write?'write 用 title、content 和 expected 保存本机私稿。':''),
       {action:choices('search','read',...(write?['write']:[])),query:'string',tag:'string',id:'string',ref:'string',projectId:'string',offset:'integer',limit:'integer',
         ...(write?{title:'string',content:'string',expected:'integer',tags:{type:'array',items:{type:'string'}},scope:'string'}:{})},['action']));
     else tools.push((opts.exchange ? exchange : library)(write));
   }
   if(opts.frozen) return tools;
-  tools.push(collaboration(role,running,profile!=='readonly',opts.repoWrite));
+  tools.push(collaboration(role,running,opts.opinion,opts.repoWrite));
   if(!running && opts.configure) tools.push(configure(role));
   if(opts.checks?.length) tools.push(check(opts.checks));
   if(opts.commit) tools.push(commit);
@@ -111,7 +111,7 @@ const retired:Record<string,readonly string[]> = {
 export const toolParameters:ReadonlyMap<string,ReadonlyMap<string,string|undefined>> = (() => {
   const all:Options = {repoWrite:true,library:true,checks:['check'],verify:true,configure:true,commit:true,saveDocument:true};
   const tools = new Map<string,Map<string,string|undefined>>();
-  for (const role of ['chief','pm','worker'] as const) for (const profile of ['normal','idle','readonly','task','consult'] as const)
+  for (const role of ['chief','pm','worker'] as const) for (const profile of ['normal','idle','task','consult'] as const)
     // Verification hides the Chief's submit arguments. Include both task menus.
     for (const {name,inputSchema} of [...sessionCatalog(role,profile,all),
       ...(profile === 'task' ? [...sessionCatalog(role,profile,{...all,verify:false}),exchange(true)] : [])]) {

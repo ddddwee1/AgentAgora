@@ -10,7 +10,6 @@ test('chat follows the selected member or explicit mention, preserving multiline
   assert.equal(chatDestination(agents,'chief','auto','@alice 请回复').target,'ui/alice');
   assert.equal(send('@pm 有歧义').body,'@pm 有歧义');
   assert.equal(send('/status').body,'/status');
-  assert.equal(send('仅查询','inspect').body,'@ui/alice 仅查询');
   assert.equal(send('留到下轮','message').body,'留到下轮');
   assert.equal(send('配置','setup').target,'chief');
   // Pasted code keeps the indentation of its first line.

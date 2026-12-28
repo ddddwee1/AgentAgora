@@ -27,7 +27,6 @@ function createEnv(t, { onTurn } = {}) {
     openCalls.push({
       hostSessionId: input.hostSessionId,
       cwd: input.cwd,
-      permissionMode: input.permissionMode,
       resumeNativeSessionId: input.resumeNativeSessionId,
     });
     return origOpen(input, signal);

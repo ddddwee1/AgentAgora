@@ -85,7 +85,7 @@ interface Hooks {
     readonly attemptId: string;
     readonly waveId?: string;
   }): InboxDeliveryRecord[];
-  handleToolApproval(host: string, attempt: string, binding: AgentRuntimeBinding,
+  handleToolApproval(host: string, attempt: string,
     event: Extract<AgoraEvent, { type: 'approval.requested' }>, files?: string[]): Promise<void>;
 }
 
@@ -307,7 +307,6 @@ export class TurnDispatcher {
       ? {
           binding: this.hooks.agentBindings.get(principal.agentId) ?? {
             engineKind: 'codex-app-server' as const,
-            permissionMode: 'plan' as const,
             model: undefined,
             effort: undefined,
           },
@@ -624,7 +623,6 @@ export class TurnDispatcher {
         ? {
             principalGeneration: principal.generation,
             binding,
-            readOnlySession: false,
             setupOnly: false,
             isolationKey: 'local-check:' + taskId,
             sessionProfile: 'task_exec',
@@ -801,7 +799,7 @@ export class TurnDispatcher {
       const { finalEv, outcomeUnknown, issue, persist, lastMessage, lessons, confirmed, assessment: reported, localPassed } = await consumeTurn(this.host, stream, {
         principal, bound, turnId, attemptId, waveId: wave.waveId,
         startedAt: attempt.startedAt, task: { taskId, pool }, cancelRequested,
-      }, this.hooks.subscribers, this.hooks.userInputPolicy, (ev, files) => this.hooks.handleToolApproval(hostSessionId, attemptId, binding, ev, files));
+      }, this.hooks.subscribers, this.hooks.userInputPolicy, (ev, files) => this.hooks.handleToolApproval(hostSessionId, attemptId, ev, files));
 
       activeExec.settling = true;
       const background=activeExec.backgroundCheck;
@@ -827,18 +825,18 @@ export class TurnDispatcher {
           (check?.ok?'。核对结果后继续。':'。请用同名 agora_check 加 offset=0 读本次日志。')+
           '不要重复启动相同检查。'+(next?.text??'')};
       }
-      const isolatedReview=taskBefore.readOnly && taskBefore.helper?.action==='review' && activeExec.checks?.size;
-      // A negative test result in a review copy is a valid review finding.
+      const checkedReview=!targetDir && taskBefore.helper?.action==='review' && activeExec.checks?.size;
+      // A failed check of a reviewer is a valid review finding.
       // Preserve its delivery; it must never be summarized as passing.
-      const assessment=isolatedReview && [...activeExec.checks!.values()].some(c=>!c.ok)
+      const assessment=checkedReview && [...activeExec.checks!.values()].some(c=>!c.ok)
         ? [...new Set<Assessment>(['failed',...(reported??[]).filter(v=>v!=='passed')])] : reported;
       const unconfirmed = needsConfirmation && !confirmed;
-      const observedDir=isolatedReview ? store.getSetting<string>('root') : targetDir;
+      const observedDir=checkedReview ? store.getSetting<string>('root') : targetDir;
       let observation = observedDir && answer && !question && !next && !unconfirmed && !outcomeUnknown &&
         !store.listArtifacts(taskId).some(a => a.attemptId === attemptId) &&
         !store.listWaitGroups({taskId, status:'collecting'}).length
         ? await observeDelivery(observedDir, activeExec) : null;
-      if (isolatedReview && observation?.paths.size) observation=null;
+      if (checkedReview && observation?.paths.size) observation=null;
       if (observation?.paths.size && targetDir && this.host.parallel.state(taskId)?.requested && confirmed &&
           !assessment?.includes('failed') && !activeExec.abortController.signal.aborted &&
           ![...activeExec.checks?.values() ?? []].some(check=>!check.ok)) {
@@ -993,7 +991,7 @@ export class TurnDispatcher {
               : undefined;
             if (delivery && assessment && delivery!=='failed')
               store.setSetting('assessment:'+attemptId,assessment);
-            if (delivery==='delivered' && localPassed && task?.readOnly && task.helper?.action==='review' &&
+            if (delivery==='delivered' && localPassed && task?.helper?.action==='review' && !task.helper.fix &&
                 assessment?.includes('unverified') && !assessment.includes('failed'))
               store.setSetting('localPass:'+attemptId,true);
             if (activeExec?.checks?.size) store.setSetting(checksKey,
@@ -1227,7 +1225,6 @@ export class TurnDispatcher {
     input: {
       readonly waveId?: string;
       readonly owner?: string;
-      readonly readOnly?: boolean;
       readonly prompt: string | ((freshSession: boolean) => string);
       readonly scope?: string;
       readonly scopes?: readonly string[];
@@ -1339,11 +1336,8 @@ export class TurnDispatcher {
       };
       sessions.activeCoordinationExecutions.set(turnId, activeCoord);
       const prior = sessions.boundSessions.get(hostSessionId);
-      // A direct chat can be explicitly read-only before the first delegation creates a Wave.
-      const isReadOnly = input.readOnly || Boolean(input.waveId && store.getSetting('readOnly.wave:' + input.waveId));
       const isolationContext: SessionIsolationContext = {
         owner:input.owner??(input.waveId?store.getSetting<string>('initiator:'+input.waveId):undefined),
-        profile:isReadOnly ? 'coord_readonly' : 'coord',
         scopeId:(input.waveId ? 'wave:' + input.waveId : 'direct') + '|scopes:' + [...allowedCoordScopes].sort().join(','),
       };
       const bound = await sessions.ensureSessionOpenWithReservedSlot(principal, binding, provider,
@@ -1404,7 +1398,7 @@ export class TurnDispatcher {
         principal, bound, turnId, attemptId: coordAttemptId, waveId: input.waveId, startedAt,
         cancelRequested: () => !!input.waveId &&
           (cancellingWaves.has(input.waveId) || !!store.getWave(input.waveId)?.cancelledByUser),
-      }, this.hooks.subscribers, this.hooks.userInputPolicy, (ev, files) => this.hooks.handleToolApproval(hostSessionId, coordAttemptId, binding, ev, files));
+      }, this.hooks.subscribers, this.hooks.userInputPolicy, (ev, files) => this.hooks.handleToolApproval(hostSessionId, coordAttemptId, ev, files));
 
       store.transaction(() => {
         persist();

@@ -63,7 +63,7 @@ it('never lets Remote change identity, read project material or request administ
   expect(vi.mocked(runExchange).mock.calls[1]![0]).toMatchObject({operator:true,agent:false});
 });
 
-it('a valid model token cannot authorize a confirmation or mutate during a read-only attempt',async()=>{
+it('a valid model token cannot authorize a confirmation or mutate from a task without the repository',async()=>{
   const {org,agent}=fixture();
   const write={action:'write',title:'test',content:'draft',expected:0,scope:'CPU only'};
   const withdraw={action:'withdraw',id:'entry',base:1};
@@ -89,7 +89,7 @@ it('a valid model token cannot authorize a confirmation or mutate during a read-
   org.store.setSetting('org.frozen',[]);
   org.store.setSetting('autoTree:'+taskId,{requested:true});
   await expect(agent(withdraw)).rejects.toMatchObject({statusCode:403});
-  const review=org.store.createTask({waveId,projectId:'main',assignee:'chief',title:'review',acceptanceCriteria:'ok',readOnly:true});
+  const review=org.store.createTask({waveId,projectId:'main',assignee:'chief',title:'review',acceptanceCriteria:'ok',repoWrite:false});
   org.store.updateTask(review.taskId,{status:'running'});
   execution.mockReturnValue({waveId,taskId:review.taskId,turnId:'turn2',attemptId:'another'});
   await expect(agent(write)).rejects.toMatchObject({statusCode:403});

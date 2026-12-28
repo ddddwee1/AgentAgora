@@ -46,13 +46,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   } else if (method === 'initialize') setTimeout(answer, startMs);
   else if (method === 'config/read') send({id,result:{config:{}}});
   else if (method === 'thread/start' || method === 'thread/resume') {
-    const readOnly=params.permissions.startsWith('agora-read-');
-    const temp=readOnly && process.env.TMPDIR && process.argv.some(a=>a.startsWith('permissions.'+params.permissions+'=') &&
-      a.includes(JSON.stringify(process.env.TMPDIR)+'="write"'));
     note(method);
     send({ id, result: { thread: { id: params.threadId ?? 'thread-' + process.pid }, model: params.model, approvalPolicy: params.approvalPolicy,
-      activePermissionProfile:{id:params.permissions,extends:readOnly?':read-only':':workspace'},runtimeWorkspaceRoots:params.runtimeWorkspaceRoots,
-      sandbox: { type: readOnly && !temp ? 'readOnly' : 'workspaceWrite', writableRoots: temp ? [process.env.TMPDIR] : [], excludeSlashTmp: true, networkAccess: true } } });
+      activePermissionProfile:{id:params.permissions,extends:':workspace'},runtimeWorkspaceRoots:params.runtimeWorkspaceRoots,
+      sandbox: { type: 'workspaceWrite', writableRoots: [], excludeSlashTmp: true, networkAccess: true } } });
   } else if (method === 'turn/start') {
     const { crash, hang, run, exitAfterTurn, end } = plan();
     const { threadId } = params, turn = { id: process.pid + '-' + ++turns };
@@ -115,11 +112,11 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   else if (method === 'session/new' || method === 'session/resume') send({ id, result: session });
   else if (method === 'session/prompt') {
     const { asks = [], text = 'work done', stopReason = 'end_turn' } = JSON.parse(readFileSync(join(dir, 'plan.json'), 'utf8'));
-    for (const toolCall of asks) {
+    for (const { allow = true, ...toolCall } of asks) {
       const request = 'ask-' + ++asked;
       const answer = new Promise((resolve) => waiting.set(request, resolve));
       send({ id: request, method: 'session/request_permission', params: { sessionId: 'native', toolCall: { toolCallId: request, ...toolCall },
-        options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }, { optionId: 'deny', kind: 'reject_once', name: 'Deny' }] } });
+        options: [...(allow ? [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }] : []), { optionId: 'deny', kind: 'reject_once', name: 'Deny' }] } });
       appendFileSync(join(dir, 'trace.log'), JSON.stringify([toolCall.title, (await answer).outcome.optionId]) + '\\n');
     }
     const done = params.prompt[0].text.match(/\\[\\[agora:done:[^\\]]+\\]\\]/)?.[0];
@@ -134,7 +131,8 @@ process.stdin.on('end', () => process.exit(0));
 `;
 
 export interface AcpPlan {
-  asks?: { title: string; kind?: string; rawInput?: Record<string, unknown>; locations?: { path: string }[] }[];
+  /** `allow: false` leaves out the option that allows the request. */
+  asks?: { title: string; kind?: string; rawInput?: Record<string, unknown>; locations?: { path: string }[]; allow?: boolean }[];
   text?: string | string[];
   stopReason?: string;
 }

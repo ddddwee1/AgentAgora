@@ -10,7 +10,7 @@ import { createFakeSpawn, threadReply } from '../packages/adapters/src/__tests__
 const host = 'round-three'
 const cwd = process.cwd()
 const input = {
-  hostSessionId: host, cwd, permissionMode: 'yolo',
+  hostSessionId: host, cwd,
   principal: {
     workspaceId: 'review', projectId: 'p', agentId: 'w', role: 'worker',
     allowedScopes: ['project:p'], generation: 1,

@@ -9,6 +9,7 @@ export type { WorktreeReconcileAction };
 import { type Clock, SystemClock } from '../clock.js';
 import { EntityNotFoundError, IdempotencyConflictError, PolicyForbiddenError } from '../errors.js';
 import { openWorktreePhases } from '../store/schema.js';
+import { givesOpinion } from '../runtime/write-scope.js';
 import type { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 import type { PolicyGate } from '../policy/policy-gate.js';
 import type {
@@ -958,7 +959,7 @@ export class WorktreeManager {
           `Task "${task.taskId}" has unsettled worktree operation "${unsettledForTask.intentId}" (${unsettledForTask.phase}); reconcile before creating a new worktree`);
       }
       const worker = this.store.getPrincipal(input.agentId);
-      if (task.readOnly || task.repoWrite === false || task.assignee !== input.agentId || task.status === 'running' || task.status === 'needs_reconciliation') {
+      if (givesOpinion(this.store, task) || task.repoWrite === false || task.assignee !== input.agentId || task.status === 'running' || task.status === 'needs_reconciliation') {
         throw new PolicyForbiddenError('Worktree requires an idle writable task owned by this member');
       }
       if (!worker || !worker.active || worker.projectId !== input.projectId)

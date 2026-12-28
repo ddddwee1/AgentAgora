@@ -3,10 +3,6 @@ import { z } from 'zod';
 export const AgentRoleSchema = z.enum(['chief', 'pm', 'worker']);
 export type AgentRole = z.infer<typeof AgentRoleSchema>;
 
-
-export const PermissionModeSchema = z.enum(['plan', 'yolo']);
-export type PermissionMode = z.infer<typeof PermissionModeSchema>;
-
 export const ChannelScopeKindSchema = z.enum(['root', 'council', 'project']);
 export type ChannelScopeKind = z.infer<typeof ChannelScopeKindSchema>;
 

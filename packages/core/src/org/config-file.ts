@@ -1,6 +1,6 @@
-import YAML from 'yaml';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import YAML from 'yaml';
 
 export function readConfig(path: string): string | undefined {
   const stat = lstatSync(path, { throwIfNoEntry: false });
@@ -13,13 +13,12 @@ export function fingerprint(value?: string) {
   return value === undefined ? null : createHash('sha256').update(value).digest('hex');
 }
 
-/** A restore may recover a team but must not silently relax its current permission policy. */
-export function planConfig(text:string|undefined) {
-  const doc=YAML.parseDocument(text?.trim()?text:'version: 1');
-  if(doc.errors.length) throw doc.errors[0];
-  if(doc.getIn(['runtime','defaultPermissionMode'])==='plan') return;
-  doc.setIn(['runtime','defaultPermissionMode'],'plan');
-  return doc.toString();
+/** A backup of an earlier release may name an approval mode. No workspace has one any more, and nobody can edit a backup. */
+export function withoutApprovalMode(content: string): string {
+  const doc = YAML.parseDocument(content);
+  if (doc.errors.length || !doc.hasIn(['runtime', 'defaultPermissionMode'])) return content;
+  doc.deleteIn(['runtime', 'defaultPermissionMode']);
+  return String(doc);
 }
 
 export function replaceConfig(path: string, content: string): void {

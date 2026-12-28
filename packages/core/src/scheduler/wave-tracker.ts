@@ -204,7 +204,7 @@ export class WaveTracker {
       if (!task?.helper || !old || (localOnly && (old.interrupted || !old.assessment?.includes('failed'))) ||
           (old.replacedBy && (old.interrupted || task.helper.coverage || typeof proof==='string')) || id===proofId ||
           (ownerId && ownerId!==task.helper.parent) ||
-          (!old.interrupted && !(task.readOnly && task.helper.action==='review' && old.artifactId &&
+          (!old.interrupted && !(task.helper.action==='review' && !task.helper.fix && old.artifactId &&
             (old.checksPassed===false || old.assessment?.some(v=>v!=='passed')))))
         deny('只能关联本目标尚未解决的评审例外或中止任务');
       const item=task.helper.itemId;

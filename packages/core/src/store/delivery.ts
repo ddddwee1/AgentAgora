@@ -18,7 +18,7 @@ export function resolveDeliveries(store:WorkspaceStateStore, tasks:Map<string,St
       const id=h.coverage?.taskId ?? h.replacement;
       if (id!=='pending') next.set(t.taskId,id);
     }
-    if (h.coverage?.sourceArtifactId && t.status==='succeeded' && t.readOnly && h.action==='review' &&
+    if (h.coverage?.sourceArtifactId && t.status==='succeeded' && h.action==='review' && !h.fix &&
         h.coverage.sourceArtifactId===facts.get(t.taskId)?.artifactId &&
         ['accepted','delivered'].includes(facts.get(t.taskId)?.deliveryState??'')) next.set(t.taskId,h.coverage.taskId);
     // Only previously recorded delivery edges carry priorArtifact. New follow-ups
@@ -42,7 +42,7 @@ export function resolveDeliveries(store:WorkspaceStateStore, tasks:Map<string,St
     if (!h || !other || !other.helper || t.waveId!==other.waveId || t.projectId!==other.projectId ||
         t.projectEpoch!==other.projectEpoch || h.action!==other.helper.action ||
         (!h.coverage?.sourceArtifactId && h.itemId!==other.helper.itemId) ||
-        (t.required && !other.required) || !!t.readOnly!==!!other.readOnly ||
+        (t.required && !other.required) || !h.fix!==!other.helper.fix ||
         (!h.coverage && !h.missingReport && !h.refused && t.assignee!==other.assignee) || (h.parentRevision??1)!==tasks.get(h.parent)?.revision ||
         (other.helper.parentRevision??1)!==tasks.get(other.helper.parent)?.revision) return;
     if (h.parent!==other.helper.parent) {
@@ -54,7 +54,7 @@ export function resolveDeliveries(store:WorkspaceStateStore, tasks:Map<string,St
     const final=tasks.get(finalId)!;
     const report=facts.get(finalId)!;
     const local = h.coverage?.localOnly;
-    if (local && (!h.coverage?.sourceArtifactId || h.action!=='review' || !t.readOnly || entry.interrupted ||
+    if (local && (!h.coverage?.sourceArtifactId || h.action!=='review' || h.fix || entry.interrupted ||
         !report.localPassed || !report.assessment?.includes('unverified') || report.assessment.includes('failed'))) return;
     if (!report.artifactId || final.status!=='succeeded' || !['accepted','delivered'].includes(report.deliveryState??'') ||
         report.checksPassed===false || (entry.checksPassed===false && report.checksPassed!==true) ||
@@ -68,7 +68,7 @@ export function resolveDeliveries(store:WorkspaceStateStore, tasks:Map<string,St
     }
     if (entry.interrupted) {
       if (final.helper?.parent!==h.parent || final.assignee===tasks.get(h.parent)?.assignee ||
-          (h.action==='review' && !final.readOnly) ||
+          (h.action==='review' && final.helper?.fix) ||
           !store.listDependencies({targetTaskId:finalId}).some(d=>d.stage==='adopted' && d.requesterTaskId===h.parent) ||
           findTargetTaskInvalidation(store,finalId)) return;
     }

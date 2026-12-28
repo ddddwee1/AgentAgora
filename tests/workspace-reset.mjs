@@ -58,7 +58,7 @@ test('both reset modes, durable project evidence, stale callers and restore with
   const box=openBox(t);
   const {id,home,cwd,db,file,call,plan,apply,ok,stop,run}=box;
   const yaml=join(cwd,'agora.config.yaml');
-  const original='version: 1\nruntime: {defaultPermissionMode: plan}\nprojects:\n  main: {rootDir: ., workers: {tester: {}}}\n  other: {rootDir: ., pm: null}\n';
+  const original='version: 1\nruntime: {defaultPermissionMode: yolo, maxResidentProcesses: 9}\nprojects:\n  main: {rootDir: ., workers: {tester: {}}}\n  other: {rootDir: ., pm: null}\n';
   writeFileSync(yaml,original);
   writeFileSync(join(cwd,'source.txt'),'uncommitted');
   const artifacts=join(cwd,'.agora','artifacts');
@@ -125,7 +125,7 @@ test('both reset modes, durable project evidence, stale callers and restore with
   assert.equal(readFileSync(yaml,'utf8'),original);
   assert.equal(readFileSync(join(cwd,'source.txt'),'utf8'),'uncommitted');
   assert.equal(readFileSync(join(artifacts,'existing.md'),'utf8'),'another workspace');
-  assert.equal(JSON.parse(readFileSync(second.configFile,'utf8')).runtime.defaultPermissionMode,'plan');
+  assert.deepEqual(JSON.parse(readFileSync(second.configFile,'utf8')),{version:1});
   stop();
   assert.deepEqual(call('init').models.map(m=>m.agentId),['chief']);
   const saved=call('kb','edit','--title','later','--file','source.txt');
@@ -147,6 +147,12 @@ test('both reset modes, durable project evidence, stale callers and restore with
   const latest=apply(plan('restore',third.backup),'restore',third.backup);
   assert.equal(readFileSync(join(artifacts,latest.generation,'new.md'),'utf8'),'archived document');
   assert.equal(readFileSync(join(owned,'new.md'),'utf8'),'newer document');
+  // The project's file changed since the backup. The copy that is restored loses the approval mode, and nothing else.
+  const old=apply(plan('restore',second.backup),'restore',second.backup);
+  assert.notEqual(old.configFile,yaml);
+  assert.match(readFileSync(old.configFile,'utf8'),/maxResidentProcesses: 9/);
+  assert.doesNotMatch(readFileSync(old.configFile,'utf8'),/defaultPermissionMode/);
+  assert.equal(readFileSync(yaml,'utf8'),original+'# edited\n');
 });
 
 test('startup rolls back incomplete replacements and finishes committed ones before accepting commands',t=>{

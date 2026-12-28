@@ -99,6 +99,18 @@ it('pins all three selected documents, schedules one independent pair and leaves
   await expect(call('assess',{proposalId})).rejects.toThrow(/提案已处理/);
 });
 
+it('reads the material in a directory of its own, where nothing of the project can change',async()=>{
+  const {run,org,store,rootDir}=await fixture();
+  const open=vi.spyOn(org.getProvider('codex-app-server'),'openSession');
+  await run();
+  const [reader]=store.listTasks();
+  expect(reader).toMatchObject({repoWrite:false,targetDir:null});
+  const [{cwd,principal}]=open.mock.calls.find(([o])=>o.principal.agentId===reader!.assignee)!;
+  expect(principal.fileScope.writableRoots).toEqual([cwd]);
+  expect(cwd.startsWith(rootDir)).toBe(false);
+  expect(store.listDirectoryLocks()).toEqual([]);
+});
+
 it('rechecks draft bytes and links only the exact submitted proposal to the reviewed batch',async()=>{
   const {call,run,draft}=await fixture();
   const first=await run();
@@ -238,16 +250,18 @@ it('keeps unregistered requirements out of the check path and prevents unauthori
   await expect(readLibrary(org,{action:'assess',path,sourceId:'team'})).rejects.toThrow(/本机/);
 });
 
-it('does not capture disabled, read-only or unrelated deliveries',async()=>{
+it('does not capture disabled deliveries, answers or those without the repository',async()=>{
   const {store,org,prompts,configure}=await fixture(()=> 'done\n[[agora:lesson]] {"claim":"test","scope":"all"}');
-  for(const readOnly of [false,true]) {
-    configure({capture:readOnly});
+  for(const kind of ['disabled','scratch','consult']) {
+    configure({capture:kind!=='disabled'});
     const {waveId}=store.createWave({goal:'skip'});
-    const assignee='main/w'+Number(readOnly);
+    const assignee='main/'+kind;
     org.ensureRequestedWorkers(waveId,org.policyGate.projectCoordinator('main'),[assignee],{},'main');
-    store.createTask({waveId,projectId:'main',assignee,title:'skip',acceptanceCriteria:'answer',readOnly});
+    const task=store.createTask({waveId,projectId:'main',assignee,title:'skip',acceptanceCriteria:'answer',repoWrite:kind!=='scratch'});
+    if(kind==='consult') store.setSetting('consult:'+task.taskId,{action:'ask'});
     await org.runWave(waveId);
   }
+  expect(prompts).toHaveLength(3);
   expect(prompts.join('')).not.toContain('[[agora:lesson]]');
   expect(await readLibrary(org,{action:'list',scope:'project'},undefined,undefined,true)).not.toHaveProperty('candidates');
 });

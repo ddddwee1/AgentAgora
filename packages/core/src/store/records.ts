@@ -9,6 +9,8 @@ export interface StoredTask extends Task {
     parent: string; parentRevision?: number; action: 'ask' | 'review' | 'delegate'; background?: boolean; batchId?: string;
     followUp?: string; contextRef?: string; priorArtifact?: string; thread?: string;
     focusDir?: string;
+    // A review whose author repairs what it finds, with the write lock of any other work.
+    fix?: boolean;
     reviewOf?: {taskId:string; evidenceRef:string; author:string};
     // An operator can return an interrupted assignment to its owner. The
     // original attempt stays failed, even after a new assignment delivers.

@@ -6,7 +6,6 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
 import { openWorkspace } from '../workspace.js';
 import { readLibrary } from '../library.js';
-import { planConfig } from '../org/config-file.js';
 import { projectDocument } from '../runtime/project-artifacts.js';
 
 afterEach(()=>vi.unstubAllEnvs());
@@ -53,10 +52,4 @@ it('isolates new documents from legacy files and prior runs, keeping receipt pat
     expect(await read('*')).toEqual({files:[]});
     await expect(read(receipt.path)).rejects.toThrow();
   } finally {await close();}
-});
-
-it('keeps the stricter permission when restoring an older model configuration',()=>{
-  expect(planConfig('runtime: { defaultPermissionMode: plan }')).toBeUndefined();
-  expect(planConfig('version: 1\nruntime: {defaultPermissionMode: yolo}')).toContain('defaultPermissionMode: plan');
-  expect(planConfig(undefined)).toContain('defaultPermissionMode: plan');
 });

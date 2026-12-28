@@ -8,7 +8,6 @@ import type {
   ApprovalDecision,
   NativeApprovalRef,
   NativeRequestId,
-  PermissionMode,
   TokenUsageBreakdown,
   UsageSnapshot,
 } from '@agora/protocol';
@@ -84,10 +83,8 @@ interface AgySessionState extends StdioSessionState<ActiveAgyTurn, PendingAcpPer
   cumulativeTotals?: TokenUsageBreakdown;
 }
 
-const AGY_PERMISSION_MODES: Record<PermissionMode, string> = {
-  plan: 'plan',
-  yolo: 'auto',
-};
+/** The agent works on its own. Its `plan` mode only drafts, then waits for the user to approve the draft. */
+const AGENT_MODE = 'auto';
 
 const rejectedPrompt = {
   code: 'AGY_INVALID_ARGUMENT', nativeStatus: 'http_400',
@@ -464,8 +461,6 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     const isolatedSettingsDir = join(homedir(), '.gemini', 'antigravity-cli', cliDirName);
     const allow = new Set(['read_url(*)']);
     const deny = protectedProviderPaths().flatMap(path=>['read_file('+path+')','write_file('+path+')']);
-    if (input.permissionMode==='plan') deny.push('write_file('+cwd+')');
-    if (input.temporaryDirectory) allow.add('write_file('+input.temporaryDirectory+')');
     // --add-dir grants workspace writes. Shared dependencies are read-only.
     const { projectRoots, sharedReadOnlyDeps } = input.principal.fileScope;
     for (const path of [...projectRoots, ...sharedReadOnlyDeps]) {
@@ -475,7 +470,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     if (input.autoApproveDelivery && input.mcpServers.some(s =>
       s.name === 'agora' && s.transport === 'stdio' && s.env?.AGORA_AGENT_TOKEN)) allow.add('mcp(agora/*)');
     const settings = {
-      agentMode: AGY_PERMISSION_MODES[input.permissionMode],
+      agentMode: AGENT_MODE,
       toolPermission: 'proceed-in-sandbox',
       enableTerminalSandbox: true,
       allowNonWorkspaceAccess: false,
@@ -584,17 +579,16 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     }
     if (input.effort) await setConfig('thought_level', input.effort, false);
 
-    const desiredMode = AGY_PERMISSION_MODES[input.permissionMode];
     const modesObj = asRecord(sessionResp.modes);
     const availableModes = pickStrings(modesObj?.availableModes, 'id');
-    if (modesObj?.currentModeId === desiredMode) return;
-    if (availableModes.includes(desiredMode)) {
-      const response = await transport.request<JsonObject>('session/set_mode', { sessionId, modeId: desiredMode }, { signal });
+    if (modesObj?.currentModeId === AGENT_MODE) return;
+    if (availableModes.includes(AGENT_MODE)) {
+      const response = await transport.request<JsonObject>('session/set_mode', { sessionId, modeId: AGENT_MODE }, { signal });
       const reported = asRecord(response)?.currentModeId;
-      if (reported !== undefined && reported !== desiredMode)
+      if (reported !== undefined && reported !== AGENT_MODE)
         throw new AdapterCapabilityError(this.kind, 'AGY confirmed a different permission mode.');
     } else {
-      await setConfig('mode', desiredMode, false);
+      await setConfig('mode', AGENT_MODE, false);
     }
   }
 

@@ -40,7 +40,6 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
     const openCalls: Array<{
       hostSessionId: string;
       cwd: string;
-      permissionMode: string;
       resumeNativeSessionId?: string;
       model?: string;
       effort?: string;
@@ -59,7 +58,6 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
       openCalls.push({
         hostSessionId: input.hostSessionId,
         cwd: input.cwd,
-        permissionMode: input.permissionMode,
         ...(input.resumeNativeSessionId ? { resumeNativeSessionId: input.resumeNativeSessionId } : {}),
         ...(input.model ? { model: input.model } : {}),
         ...(input.effort ? { effort: input.effort } : {}),

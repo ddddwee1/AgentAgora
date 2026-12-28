@@ -173,7 +173,7 @@ export class TeamConfiguration {
     try {
       const { terminalEvent: event } = await this.org.dispatchCoordinationTurn(chief.agentId, {
         scope: 'root',
-        prompt: '[SETUP] 直接输出一个 YAML 或 JSON 对象，不要解释或调用工具。\n' +
+        prompt: '[SETUP] 直接输出一个 YAML 或 JSON 对象，不要解释、调用工具或写入文件，由 Agora 校验后写入。\n' +
           JSON.stringify(context) + '\n用户要求\n' + goal,
       });
       if (event.type !== 'turn.completed' || !event.finalText) {

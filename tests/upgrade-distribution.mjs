@@ -164,8 +164,6 @@ test('automatic release follows the bound workspace and only a successful new wr
   await run('auto', 'fail');
   await run('auto', 'pause');
   await run('auto', 'no-change');
-  await run('auto', '--read-only', 'inspect');
-  await run('auto', '--read-only=true', 'inspect');
   await run('auto', '--wave', 'old');
   await run('auto', '--wave=old');
   assert.equal(calls.length, 0);

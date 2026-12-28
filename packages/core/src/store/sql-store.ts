@@ -55,7 +55,7 @@ interface Rows {
 type Filter = Record<string, string | number | null>;
 const flags = new Set([
   'required', 'cancelledByUser', 'active', 'originTurnEnded', 'checksPassed', 'isBlocking', 'consumed',
-  'postMergeChecksPassed', 'processStopped', 'readOnly', 'repoWrite',
+  'postMergeChecksPassed', 'processStopped', 'repoWrite',
 ]);
 
 export function decode<K extends keyof Rows>(table: K, row: Record<string, unknown>): Rows[K] {
@@ -77,7 +77,6 @@ export function decode<K extends keyof Rows>(table: K, row: Record<string, unkno
     return { ...rest, quorum: { mode, threshold: quorumThreshold } } as Rows[K];
   }
   if (table === 'tasks') {
-    if (!fields.readOnly) delete fields.readOnly;
     if (fields.repoWrite !== false) delete fields.repoWrite;
     if (!fields.helper) delete fields.helper;
   }
@@ -161,6 +160,17 @@ export abstract class SqlStore {
       this.db.exec('ALTER TABLE tasks DROP COLUMN acceptor');
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='repo_write'").get())
       this.db.exec('ALTER TABLE tasks ADD COLUMN repo_write INTEGER NOT NULL DEFAULT 1');
+    // Earlier releases marked tasks as read-only. Reviews and answers are told apart by their assignment, and unfinished
+    // work that was not to change the project gets a directory of its own instead.
+    if (this.db.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='read_only'").get())
+      this.db.exec(`BEGIN IMMEDIATE;
+        UPDATE tasks SET helper_json=json_set(helper_json,'$.fix',json('true'))
+          WHERE read_only=0 AND json_extract(helper_json,'$.action')='review';
+        UPDATE tasks SET repo_write=0, target_dir=NULL WHERE read_only=1 AND status NOT IN ('succeeded','failed','cancelled','timed_out')
+          AND coalesce(json_extract(helper_json,'$.action'),'') NOT IN ('ask','review')
+          AND NOT EXISTS (SELECT 1 FROM workspace_settings s WHERE s.workspace_id=tasks.workspace_id AND s.key='consult:'||task_id);
+        DELETE FROM workspace_settings WHERE key GLOB 'readOnly.wave:*';
+        ALTER TABLE tasks DROP COLUMN read_only; COMMIT;`);
     // A checkout can have several live writers. Preserve every outstanding
     // lease (including protected ones) when resuming a workspace in place.
     if (this.db.prepare("SELECT 1 FROM pragma_table_info('directory_locks') WHERE name='write_generation' AND pk=0").get()) {

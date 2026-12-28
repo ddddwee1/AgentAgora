@@ -154,15 +154,13 @@ export function sameTitle(goal = '', task = '') {
   return a === b || start(a, b) || start(b, a);
 }
 
-// Who asks, and the rest of the request word for word. Only the opening `member · ` and the read-only notice are
-// taken off: a command of several lines may hold any words, so nothing else of it is read as a label.
+// Who asks, and the rest of the request word for word. Only the opening `member · ` is taken off: a command of several
+// lines may hold any words, so nothing else of it is read as a label.
 export function approvalParts(summary = '', members = []) {
   const [first = '', ...rest] = String(summary).split('\n');
   const parts = first.split(' · ');
-  const outside = parts[0] === '只读会话申请在沙箱外执行';
-  if (outside) parts.shift();
   const member = parts.length > 1 && members.includes(parts[0]) ? parts.shift() : '';
-  return { outside, member, text: [parts.join(' · '), ...rest].join('\n') };
+  return { member, text: [parts.join(' · '), ...rest].join('\n') };
 }
 
 // The indentation is delegation. Waits are separate links, including links to

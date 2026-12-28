@@ -37,7 +37,7 @@ describe.each(['codex', 'agy'] as const)('closing %s during a turn', (name) => {
 
   async function close() {
     const adapter = engines[name]();
-    await adapter.openSession({ hostSessionId: 'host', principal, cwd, permissionMode: 'yolo', systemPrompt: 'sys', mcpServers: [] });
+    await adapter.openSession({ hostSessionId: 'host', principal, cwd, systemPrompt: 'sys', mcpServers: [] });
     const events = adapter.startTurn('host', { turnId: 't', prompt: 'work' });
     const reading = (async () => {
       for await (const ev of events) if (ev.type === 'turn.cancelled') steps.push(String(ev.nativeStatus));

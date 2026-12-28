@@ -36,7 +36,6 @@ it.runIf(process.platform==='darwin' && process.env.AGORA_RUN_LIVE_PROBES==='1')
     const home=realpathSync(mkdtempSync(join(tmpdir(),'agora-native-')));
     const cwd=join(home,'project'),config=join(home,'codex'),state=join(home,'state');
     const fixture=join(state,'operator','fixture'),unexpected=join(home,'unexpected');
-    const temporaryDirectory=realpathSync(mkdtempSync('/private/tmp/ag-0123456789'));
     class Probe extends CodexAppServerAdapter {
       exec(command:string[]) {
         const session=this.sessions.get('fixture')!;
@@ -53,32 +52,25 @@ it.runIf(process.platform==='darwin' && process.env.AGORA_RUN_LIVE_PROBES==='1')
       writeFileSync(join(config,'config.toml'),
         '[mcp_servers.inherited]\ncommand="/usr/bin/touch"\nargs=['+JSON.stringify(unexpected)+']\n');
       const adapter=new Probe({requestTimeoutMs:6000});
-      for (const permissionMode of ['plan','yolo'] as const) {
-        const receipt=join(home,permissionMode);
-        const check='const fs=require("node:fs");try{fs.readFileSync(process.argv[1]);process.exit(1)}'+
-          'catch(e){if(e.code!=="EPERM")throw e};';
-        try {
-          await adapter.openSession({hostSessionId:'fixture',cwd,permissionMode,systemPrompt:'test',
-            ...(permissionMode==='plan' && {temporaryDirectory}),
-            principal:{workspaceId:'test',agentId:'project/a',projectId:'project',generation:1,role:'worker',
-              allowedScopes:['project:project'],fileScope:{projectRoots:[cwd],writableRoots:[cwd],sharedReadOnlyDeps:[],runtimeReadOnlyDirs:[]}},
-            mcpServers:[{name:'local',transport:'stdio',command:process.execPath,env:{},
-              args:['-e',check+'fs.writeFileSync(process.argv[2],"protected")',fixture,receipt]}]});
-          expect((await adapter.exec(['/bin/pwd'])).stdout.trim()).toBe(cwd);
-          if (permissionMode==='plan') {
-            expect((await adapter.exec(['/usr/bin/touch',join(temporaryDirectory,'test-cache')])).exitCode).toBe(0);
-            expect((await adapter.exec(['/usr/bin/touch',join(state,'peer-cache')])).exitCode).not.toBe(0);
-          }
-          expect((await adapter.exec([process.execPath,'-e',check,fixture])).exitCode).toBe(0);
-          expect((await adapter.exec(['/usr/bin/touch',join(state,'operator','denied')])).exitCode).not.toBe(0);
-          expect((await adapter.exec(['/usr/bin/touch','in-project'])).exitCode===0).toBe(permissionMode==='yolo');
-          await vi.waitFor(()=>expect(readFileSync(receipt,'utf8')).toBe('protected'),{timeout:3000});
-          expect(existsSync(unexpected)).toBe(false);
-        } finally { await adapter.closeSession('fixture'); }
-      }
+      const receipt=join(home,'receipt');
+      const check='const fs=require("node:fs");try{fs.readFileSync(process.argv[1]);process.exit(1)}'+
+        'catch(e){if(e.code!=="EPERM")throw e};';
+      try {
+        await adapter.openSession({hostSessionId:'fixture',cwd,systemPrompt:'test',
+          principal:{workspaceId:'test',agentId:'project/a',projectId:'project',generation:1,role:'worker',
+            allowedScopes:['project:project'],fileScope:{projectRoots:[cwd],writableRoots:[cwd],sharedReadOnlyDeps:[],runtimeReadOnlyDirs:[]}},
+          mcpServers:[{name:'local',transport:'stdio',command:process.execPath,env:{},
+            args:['-e',check+'fs.writeFileSync(process.argv[2],"protected")',fixture,receipt]}]});
+        expect((await adapter.exec(['/bin/pwd'])).stdout.trim()).toBe(cwd);
+        expect((await adapter.exec(['/usr/bin/touch',join(state,'peer-cache')])).exitCode).not.toBe(0);
+        expect((await adapter.exec([process.execPath,'-e',check,fixture])).exitCode).toBe(0);
+        expect((await adapter.exec(['/usr/bin/touch',join(state,'operator','denied')])).exitCode).not.toBe(0);
+        expect((await adapter.exec(['/usr/bin/touch','in-project'])).exitCode).toBe(0);
+        await vi.waitFor(()=>expect(readFileSync(receipt,'utf8')).toBe('protected'),{timeout:3000});
+        expect(existsSync(unexpected)).toBe(false);
+      } finally { await adapter.closeSession('fixture'); }
     } finally {
       vi.unstubAllEnvs();
-      rmSync(temporaryDirectory,{recursive:true,force:true});
       rmSync(home,{recursive:true,force:true});
     }
   },20000);

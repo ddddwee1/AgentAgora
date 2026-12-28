@@ -18,6 +18,14 @@ export function narrowScope(roots: readonly string[], path: string) {
   return dir;
 }
 
+/**
+ * An answer or a review takes no write lock: it neither waits for a writer nor holds one up. Its author works in the
+ * project like everybody else, runs tests there and leaves the changes to the member that holds the lock.
+ */
+export function givesOpinion(store: Pick<WorkspaceStateStore, 'getSetting'>, {taskId, helper}: Pick<StoredTask, 'taskId' | 'helper'>) {
+  return helper?.action === 'ask' || (helper?.action === 'review' && !helper.fix) || !!store.getSetting('consult:' + taskId);
+}
+
 export function writeRoot(store: WorkspaceStateStore, principal: AgentPrincipal, task: StoredTask) {
   if (task.repoWrite === false) return null;
   if (principal.role==='chief') return task.targetDir;
@@ -43,7 +51,7 @@ export function delegatedScope(store: WorkspaceStateStore, actor: AgentPrincipal
   member: AgentPrincipal, scope: unknown) {
   if (store.getSetting('autoTree:' + parent.taskId)) deny('不能从隔离副本转派写入');
   const project=store.getProject(parent.projectId);
-  const limit = actor.role==='chief' && !parent.targetDir && parent.repoWrite!==false && !parent.readOnly && project &&
+  const limit = actor.role==='chief' && !parent.targetDir && parent.repoWrite!==false && project &&
     store.getSetting('chiefTask:'+parent.taskId) && canLeadProject(actor,project) ? project.rootDir : writeRoot(store, actor, parent);
   const roots = member.fileScope.writableRoots;
   if (!limit || !roots.length || !member.projectId) deny('需要双方已授权的写入范围');
@@ -62,7 +70,7 @@ export function canLeadProject(agent: AgentPrincipal, project: ProjectRecord) {
 }
 
 export function canWriteTask(store: WorkspaceStateStore, task: StoredTask, agent: AgentPrincipal, dir: string) {
-  if (task.readOnly || task.repoWrite === false || task.assignee !== agent.agentId) return false;
+  if (givesOpinion(store, task) || task.repoWrite === false || task.assignee !== agent.agentId) return false;
   if (agent.role === 'chief') {
     const project = store.getProject(task.projectId);
     return !!project && store.getSetting('chiefTask:' + task.taskId) === true && project.rootDir === dir && canLeadProject(agent, project);

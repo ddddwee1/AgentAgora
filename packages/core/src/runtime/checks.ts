@@ -56,22 +56,13 @@ export async function cleanHead(dir: string, signal: AbortSignal, ignoreKnowledg
   return null;
 }
 
-// Only ordinary reviews can run registered checks in a disposable copy.
-// Formal verdicts, explicit analysis-only goals and scoped writers keep their existing restrictions.
-export function canCheckCopy(store: WorkspaceStateStore, task: StoredTask) {
-  return task.readOnly && !store.getSetting('readOnly.wave:' + task.waveId) &&
-    task.helper?.action === 'review' &&
-    store.getProject(task.projectId)?.rootDir === store.getSetting('root') &&
-    checkNames.some(name=>!!store.getSetting<Record<string,string>>('local.checks')?.[name]);
-}
-
-// Keep the menu and the prompt aligned with the checks allowed for this checkout.
-export function taskChecks(store:WorkspaceStateStore, task:StoredTask, readOnly:boolean) {
+// Keep the menu and the prompt aligned with the checks allowed for this checkout. A reviewer runs them like the author.
+export function taskChecks(store:WorkspaceStateStore, task:StoredTask) {
   const scripts=store.getSetting<Record<string,string>>('local.checks');
-  if (!scripts || task.repoWrite === false) return [];
+  if (!scripts || task.repoWrite === false || store.getSetting('consult:'+task.taskId)) return [];
   const agent=store.getPrincipal(task.assignee);
-  if (!agent || (readOnly ? !canCheckCopy(store,task) : writeRoot(store,agent,task)!==store.getSetting('root'))) return [];
-  return Object.keys(scripts).filter(name=>checkNames.some(k=>k===name) || (!readOnly && recipe.test(name)));
+  if (!agent || writeRoot(store,agent,task)!==store.getSetting('root')) return [];
+  return Object.keys(scripts).filter(name=>checkNames.some(k=>k===name) || recipe.test(name));
 }
 
 export interface CheckResult { receipt?:Receipt; diagnostic?:string; name: string; ok: boolean; output: string; version: string | null; reused?: boolean; isolated?: boolean }

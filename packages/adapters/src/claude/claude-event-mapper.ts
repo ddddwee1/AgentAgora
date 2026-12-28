@@ -133,10 +133,8 @@ export function refusal(
   input: JsonObject,
   cwd: string,
   writableRoots: readonly string[],
-  readOnly: boolean,
 ): string | undefined {
   if (!CLAUDE_FILE_TOOLS.has(toolName)) return undefined;
-  if (readOnly) return '这是只读会话，不能修改文件。';
   const file = toolFile(toolName, input);
   if (!file) return '没有给出要修改的文件。';
   // Only a plain absolute path names one file for certain. The engine reads `~`, relative paths, `..`, doubled slashes,

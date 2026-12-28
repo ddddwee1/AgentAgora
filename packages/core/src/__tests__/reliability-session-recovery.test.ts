@@ -514,7 +514,7 @@ describe('session recovery', () => {
         taskId: 't-r6-turnB', waveId: wave.waveId, projectId: 'p1', title: 'Turn B', assignee: 'p1/w1', acceptanceCriteria: 'ok',
       });
       const tC = env.orch.store.createTask({
-        taskId: 't-r6-turnC', waveId: wave.waveId, projectId: 'p1', title: 'Turn C intruder', assignee: 'p1/w1', acceptanceCriteria: 'ok', readOnly: true,
+        taskId: 't-r6-turnC', waveId: wave.waveId, projectId: 'p1', title: 'Turn C intruder', assignee: 'p1/w1', acceptanceCriteria: 'ok', repoWrite: false,
       });
 
       let turnBStartedResolve!: () => void;
@@ -621,7 +621,7 @@ describe('session recovery', () => {
           taskId: 't-r6-capB', waveId: wave.waveId, projectId: 'p1', title: 'Cap Turn B', assignee: 'p1/w1', acceptanceCriteria: 'ok',
         });
         const tCapC = env.orch.store.createTask({
-          taskId: 't-r6-capC', waveId: wave.waveId, projectId: 'p1', title: 'Cap Turn C', assignee: 'p1/w1', acceptanceCriteria: 'ok', readOnly: true,
+          taskId: 't-r6-capC', waveId: wave.waveId, projectId: 'p1', title: 'Cap Turn C', assignee: 'p1/w1', acceptanceCriteria: 'ok', repoWrite: false,
         });
         let capBStartedResolve!: () => void;
         const capBStarted = new Promise<void>((r) => { capBStartedResolve = r; });
