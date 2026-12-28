@@ -1,5 +1,4 @@
 import type { UpgradeMode } from './targets.js';
-import { spawnSync } from 'node:child_process';
 import {
   chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, ftruncateSync, linkSync, openSync, readFileSync, realpathSync,
   renameSync, rmSync, statSync, writeFileSync, writeSync,
@@ -7,6 +6,7 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { commandLine } from './processes.js';
 
 export const homePath = () => resolve(process.env.AGORA_HOME ?? join(homedir(), '.agora'));
 export const releaseRoot = dirname(fileURLToPath(new URL('../../package.json', import.meta.url)));
@@ -43,9 +43,9 @@ export function lockOwner(path: string, program: string): number | undefined {
   try { process.kill(pid, 0); }
   catch (error) { if (code(error) === 'ESRCH') return; }
   if (confirmed.has(pid + program)) return pid;
-  const { status, stdout } = spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8', timeout: 5000 });
+  const command = commandLine(pid);
   // Without an answer the owner counts as running. Two of them would be worse than none.
-  if (status === 0 && stdout.trim() && !stdout.includes(program)) return;
+  if (command !== undefined && !command.includes(program)) return;
   confirmed.add(pid + program);
   return pid;
 }

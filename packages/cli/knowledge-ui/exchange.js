@@ -116,7 +116,7 @@ function guide() {
   dialog('使用指南',box('dialog-body guide',
     el('h3','','个人凭证'),para('向管理员领取个人凭证。在已经配置 Agora 的电脑上，默认文件位于'),
     el('code','path-label','~/.agora/operator/exchange.json'),
-    para('在 macOS 选择文件时按 ⇧ ⌘ G，粘贴完整路径。请勿把凭证发给其他人。'),
+    para('在 macOS 选择文件时按 ⇧ ⌘ G，在 Linux 按 Ctrl+L，粘贴完整路径。请勿把凭证发给其他人。'),
     el('h3','','查阅和分享'),para('搜索覆盖标题、正文、标签和附注。可以复制条目链接分享给已授权的成员。本机私稿和受限资料不会出现在这里。'),
     para('在网页发布后，所有成员均可查阅。编辑会创建新版本。其他成员可补充或更正。个人凭证设置为 off 时仅能查阅。'),
     el('h3','','撤回与治理'),para('本人可以撤回独立维护的内容。涉及他人贡献时请联系管理员。管理员可以隐藏、恢复和转交条目，清除正文及历史前需要再次确认。')
@@ -181,7 +181,7 @@ $('drop').ondrop=e=>{ $('drop').classList.remove('drag'); signIn(e.dataTransfer.
 $('lock').append(icon('lock'));
 $('copy-path').append(icon('copy'));
 $('copy-path').onclick=()=>copy('~/.agora/operator/exchange.json');
-$('path-tip').textContent=/Mac/.test(navigator.platform)?'选择文件时按 ⇧ ⌘ G，可粘贴上方路径。':'在 Agora 主目录的 operator 文件夹中找到此文件。';
+$('path-tip').textContent=/Mac/.test(navigator.platform)?'选择文件时按 ⇧ ⌘ G，可粘贴上方路径。':'在 Linux 选择文件时按 Ctrl+L，可粘贴上方路径。Agora 装在 WSL 时，从 \\\\wsl.localhost 打开发行版的主目录。';
 $('home').onclick=()=>{if(session?.me) listView('all');};
 loggedOut();
 

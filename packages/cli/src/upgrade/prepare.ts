@@ -1,5 +1,6 @@
 import type { Deployment, UpgradeMode } from './targets.js';
 import { bundleRemote, type RelayBundle } from './relay.js';
+import { heldBySandbox } from '@agora/core';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -51,7 +52,7 @@ export function snapshot(source: string, target?: string) {
     maxBuffer: 16 * 1024 * 1024,
   })
     .split('\0')
-    .filter(Boolean)
+    .filter((file) => file && !heldBySandbox(join(source, file)))
     .sort();
   const hash = createHash('sha256');
   for (const file of files) {

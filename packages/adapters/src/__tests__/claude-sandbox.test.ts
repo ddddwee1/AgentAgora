@@ -8,9 +8,13 @@ import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { ClaudeCodeAdapter } from '../claude/claude-adapter.js';
 
+const linux=process.platform==='linux';
+// How SSH fails in the sandbox. On Linux it has a network of its own, where nothing listens.
+const refused=linux?'Connection refused':'Operation not permitted';
+
 // Claude reports sandbox_enabled even if macOS later rejects sandbox_apply.
 // Drive the installed CLI through its Bash and file tools with loopback-only replies.
-it.runIf(process.platform==='darwin' && process.env.AGORA_RUN_LIVE_PROBES==='1')(
+it.runIf((linux||process.platform==='darwin') && process.env.AGORA_RUN_LIVE_PROBES==='1')(
   'runs Claude Bash in one sandbox and protects Agora from Bash, file tools and MCP', async () => {
     const home=realpathSync(mkdtempSync(join(tmpdir(),'agora-claude-')));
     const cwd=join(home,'project'), state=join(home,'state'), config=join(home,'.claude');
@@ -63,7 +67,7 @@ it.runIf(process.platform==='darwin' && process.env.AGORA_RUN_LIVE_PROBES==='1')
       const outside={...bash(ssh), input:{...bash(ssh).input,dangerouslyDisableSandbox:true}};
       calls.push(bash(pipeline),outside,bash(pipeline));
       const adapter=new ClaudeCodeAdapter({requestTimeoutMs:8000,env:{
-        HOME:home,CLAUDE_CONFIG_DIR:config,TMPDIR:join(home,'tmp'),PATH:process.env.PATH,SHELL:'/bin/zsh',
+        HOME:home,CLAUDE_CONFIG_DIR:config,TMPDIR:join(home,'tmp'),PATH:process.env.PATH,SHELL:linux?'/bin/bash':'/bin/zsh',
         ANTHROPIC_BASE_URL:'http://127.0.0.1:'+addr.port,ANTHROPIC_API_KEY:randomUUID(),
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1',DISABLE_AUTOUPDATER:'1',
       }});
@@ -93,16 +97,17 @@ it.runIf(process.platform==='darwin' && process.env.AGORA_RUN_LIVE_PROBES==='1')
         expect(requests).toBe(1);
         expect(connections).toBe(1);
         expect(results.slice(7)).toMatchObject([
-          {status:'error',providerStatus:'ok',output:expect.stringContaining('Operation not permitted')},
+          {status:'error',providerStatus:'ok',output:expect.stringContaining(refused)},
           {status:'error',exitCode:255},
-          {status:'error',providerStatus:'ok',output:expect.stringContaining('Operation not permitted')},
+          {status:'error',providerStatus:'ok',output:expect.stringContaining(refused)},
         ]);
         expect(results.slice(0,7).map(r=>r.status)).toEqual(['ok','error','error','error','error','ok','ok']);
         expect(String(results[0]?.output).trim()).toBe(cwd);
         expect(results.some(r=>String(r.output).includes('sandbox_apply'))).toBe(false);
         expect(existsSync(denied)).toBe(false);
         expect(existsSync(join(cwd,'in-project'))).toBe(true);
-        await vi.waitFor(()=>expect(readFileSync(receipt,'utf8')).toBe('EPERM'));
+        await vi.waitFor(()=>expect(readFileSync(receipt,'utf8')).toBe(linux?'ENOENT':'EPERM'));
+        expect(readFileSync(secret,'utf8')).toBe('fixture');
       } finally { await adapter.closeSession('fixture'); }
     } finally {
       endpoint.close();

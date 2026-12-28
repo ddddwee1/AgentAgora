@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import type { SpawnOptions } from 'node:child_process';
+import { expect } from 'vitest';
 import type { JsonObject, SpawnFunction, SpawnedProcessLike } from '../json-rpc-stdio.js';
 
 export interface FakeServerConnection {
@@ -49,6 +50,11 @@ class FakeChildProcess extends EventEmitter implements SpawnedProcessLike {
     this.emit('exit', code, signal);
   }
 }
+
+/** What an engine is told to start for a stdio MCP server: the command behind the process guard of this system. */
+export const guarded = (...command: string[]) => process.platform === 'darwin'
+  ? { command: '/usr/bin/sandbox-exec', args: ['-p', expect.stringContaining('/operator'), ...command] }
+  : { command: expect.stringMatching(/\/bwrap$/), args: expect.arrayContaining(['--unshare-user', ...command]) };
 
 // Minimal success reply for a session with the requested profile and approval policy.
 export function threadReply(request: JsonObject, id: unknown) {

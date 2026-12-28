@@ -478,8 +478,8 @@ describe('Phase 1 review contract edge cases', () => {
         engineVersion, verifiedWriteIsolation: 'configured', verifiedReadIsolation: 'advisory',
       });
     }
+    expect(evaluateIsolationCapabilities({ ...input, platform: 'linux' }).verifiedWriteIsolation).toBe('configured');
     expect(() => evaluateIsolationCapabilities({ ...input, platform: 'win32' })).toThrow(IsolationRequirementError);
-    expect(() => evaluateIsolationCapabilities({ ...input, platform: 'linux' })).toThrow(IsolationRequirementError);
     expect(() => evaluateIsolationCapabilities({ ...input, sandboxRequested: false })).toThrow(IsolationRequirementError);
     if (engineKind === 'agy-acp') {
       expect(() => evaluateIsolationCapabilities({ ...input, settingsProfileIsolated: false })).toThrow(IsolationRequirementError);

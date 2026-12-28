@@ -90,11 +90,11 @@ describe('a queued task behind a long sibling', () => {
     // A missing model is asked for separately.
     expect(org.taskPhase(store.getTask('queued')!)).toEqual({ phase: 'queued', queueReason: kind === 'model' ? undefined : expect.stringMatching(/^等待/) });
     // Each of them sends a signal. Without one the slow look comes after two seconds.
-    const freed = Date.now();
+    const freed = performance.now();
     if (kind === 'model') org.models.select('c', { adapter: 'codex-app-server', model: 'next' });
     else await end('holder');
     await runs('queued');
-    expect(Date.now() - freed).toBeLessThan(1000);
+    expect(performance.now() - freed).toBeLessThan(1000);
     expect([...running.keys()].sort()).toEqual(['long', 'queued']);
     await end('queued');
     await end('long');
@@ -260,10 +260,10 @@ describe('a goal with a task whose outcome is unknown', () => {
     org.cancelTask('user:cli', 'cancel', 'lost');
     await look();
     expect([...running.keys()]).toEqual(['long']);
-    const confirmed = Date.now();
+    const confirmed = performance.now();
     await settle();
     await runs('next');
-    expect(Date.now() - confirmed).toBeLessThan(1000);
+    expect(performance.now() - confirmed).toBeLessThan(1000);
     await end('next');
     await end('long');
     expect(status('lost')).toBe('cancelled');

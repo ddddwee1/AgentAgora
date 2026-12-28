@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { AdapterCapabilityError, IsolationRequirementError, type OpenSessionInput } from '../contract.js';
-import { protectedProviderPaths, type JsonObject, type JsonRpcStdioTransport } from '../json-rpc-stdio.js';
+import { type JsonObject, type JsonRpcStdioTransport } from '../json-rpc-stdio.js';
+import { protectedProviderPaths } from '../process-guard.js';
 import { asRecord } from '../protocol-utils.js';
 import { mapMcpServersToCodexConfig } from './codex-event-mapper.js';
 

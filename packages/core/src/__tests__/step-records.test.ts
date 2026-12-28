@@ -128,14 +128,16 @@ describe('pruning step records in a workspace', () => {
     onTestFinished(() => org.shutdown());
     const { store } = org;
     store.createWave({ waveId: 'w', goal: 'goal' });
-    // More records than one window holds.
-    for (let n = 0; n < 3; n++) {
-      const taskId = 't' + n;
-      store.createTask({ taskId, waveId: 'w', projectId: 'main', title: taskId, assignee: 'chief', acceptanceCriteria: 'ok' });
-      for (let i = 0; i < 1500; i++) store.appendEvent('turn.tool_completed', { taskId, turnId: 'turn-' + taskId, toolCallId: 'c' + i });
-      store.appendEvent('turn.message_final', { taskId, turnId: 'turn-' + taskId, text: 'done' });
-      store.updateTask(taskId, { status: 'succeeded' });
-    }
+    // More records than one window holds. Together, because on Linux each commit waits for the disk.
+    store.transaction(() => {
+      for (let n = 0; n < 3; n++) {
+        const taskId = 't' + n;
+        store.createTask({ taskId, waveId: 'w', projectId: 'main', title: taskId, assignee: 'chief', acceptanceCriteria: 'ok' });
+        for (let i = 0; i < 1500; i++) store.appendEvent('turn.tool_completed', { taskId, turnId: 'turn-' + taskId, toolCallId: 'c' + i });
+        store.appendEvent('turn.message_final', { taskId, turnId: 'turn-' + taskId, text: 'done' });
+        store.updateTask(taskId, { status: 'succeeded' });
+      }
+    });
     clock.advance(15 * DAY);
     const busy = vi.spyOn(org, 'upgradeBusy', 'get').mockReturnValue(true);
     expect(await org.pruneStepRecords()).toEqual({ removed: 0, done: false });

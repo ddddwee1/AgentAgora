@@ -85,11 +85,11 @@ Claude Code（已验证 2.1.358）继续使用原生 Bash 沙箱。沙箱内的 
 
 ### 引擎与兼容性
 
-在 macOS 上，AGY、Claude Code 和 Codex 的普通命令各自使用一层引擎原生沙箱。Agora 信任本机安装的引擎主程序，向引擎传入敏感目录的拒绝规则，单独隔离本地 stdio MCP 服务，并在工具服务端核对成员身份和任务权限。AGY 使用独立的会话设置，关闭默认自定义项。AGY 和 Claude Code 显式申请沙箱外执行时，同样自动允许一次。
+AGY、Claude Code 和 Codex 的普通命令各自使用一层引擎原生沙箱，支持 macOS 和 Linux。Agora 信任本机安装的引擎主程序，向引擎传入敏感目录的拒绝规则，单独隔离本地 stdio MCP 服务，并在工具服务端核对成员身份和任务权限。AGY 使用独立的会话设置，关闭默认自定义项。AGY 和 Claude Code 显式申请沙箱外执行时，同样自动允许一次。
 
 AGY 或 Codex 自动升级后，只要协议和所需权限能力仍然兼容，就可以继续使用，无需同步更新 Agora。`agora doctor` 显示本机安装情况和平台支持，版本号仅用于诊断。新建和恢复会话时会自动检查协议与沙箱设置，不额外发送模型消息。
 
-macOS 上的 Codex 需要支持命名权限配置的 app-server（已验证 CLI 0.171.0）。Agora 使用单层 Codex 原生沙箱，保留工作目录写入限制，同时禁止命令读写 Agora 凭据、知识库和归档。请使用可信来源安装的 Codex 主程序。Agora 启动的 Codex 会话关闭个人钩子、插件和未在任务中指定的 MCP 服务。任务使用的本地 MCP 进程单独隔离。个人 Codex 配置文件保持原样。
+Codex 需要支持命名权限配置的 app-server（已验证 macOS 上的 CLI 0.171.0 和 Linux 上的 0.180.0）。Agora 使用单层 Codex 原生沙箱，保留工作目录写入限制，同时禁止命令读写 Agora 凭据、知识库和归档。请使用可信来源安装的 Codex 主程序。Agora 启动的 Codex 会话关闭个人钩子、插件和未在任务中指定的 MCP 服务。任务使用的本地 MCP 进程单独隔离。个人 Codex 配置文件保持原样。
 
 AGY 新建和恢复会话时直接加载 Agora 按角色提供的工具定义，其他 MCP 服务沿用原本的加载方式。
 
@@ -98,6 +98,37 @@ AGY 的配额耗尽通知无论单独返回，还是接在半截正文之后，A
 如果看到 AGY 生成回复时返回 HTTP 400（`INVALID_ARGUMENT`），本轮已经启动，可能执行过工具。请先核对已有操作再重新发送。Agora 会停用出错的模型会话，保留其他任务的上下文。错误本身不会被计为交付。
 
 如果任务提示“本轮未发送给模型”，可在任务详情查看原因。请先确认本机引擎支持所需的沙箱设置，处理后重新发送一次。Agora 不会自动重发，也不会切换到其他模型。
+
+### 在 Linux 上使用
+
+Linux 和 WSL2 上的沙箱依赖系统程序和内核设置。请先安装 `bubblewrap`，使用 Claude Code 时再加 `socat`。缺少 `bubblewrap` 时所有成员都无法启动，只缺 `socat` 时 Codex 和 AGY 不受影响。
+
+```sh
+sudo apt install bubblewrap socat
+agora doctor
+```
+
+`agora doctor` 会实际启动一次沙箱，失败时在 `sandbox.bubblewrap` 一项说明原因和处理办法。Ubuntu 24.04 及更高版本默认用 AppArmor 限制用户命名空间，需要为 `bwrap` 放行。将以下内容保存为 `/etc/apparmor.d/bwrap`，再运行 `sudo systemctl reload apparmor`。
+
+```
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/bwrap>
+}
+```
+
+AGY 的沙箱由它自己的主程序启动，需要照此单独放行，把配置中的名称和路径换成 `readlink -f "$(command -v agy)"` 显示的位置。也可以运行 `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` 关闭这项限制，重启后失效。
+
+下面几点是 Linux 特有的。
+
+- AGY 的沙箱默认只显示系统目录和项目目录。Agora 让它可以只读访问其余文件，装在主目录里的 Python、Node.js 等工具链能直接使用。`~/.ssh` 仍由 AGY 隐藏，需要 SSH 密钥的命令在沙箱外单次执行。
+- Claude Code 运行命令时，会在工作目录里临时放置 `.bashrc`、`.mcp.json`、`.claude/settings.json` 等空文件占位，命令结束后删除。这期间 `git status` 会列出它们，`agora commit` 和交付记录不会。
+- Claude Code 把登录令牌存在 `~/.claude/.credentials.json`。Claude Code 成员读不到它，Codex 和 AGY 成员可以读到。
+- 取消 Codex 任务后，项目目录和 `/tmp` 里可能留下空的 `.codex`、`.agents`、`.aws` 或 `.git` 目录，可以删除。
+- 在 WSL2 中关闭最后一个窗口后，发行版默认约 15 秒就会停止，Daemon 和正在执行的任务也可能中断。需要离开时继续运行，请保留一个 WSL 窗口，或在 Windows 用户目录的 `.wslconfig` 里将 `[general]` 下的 `instanceIdleTimeout` 设为 `-1`，再运行 `wsl --shutdown` 生效，见[微软的设置说明](https://learn.microsoft.com/en-us/windows/wsl/wsl-config)。
 
 ### Claude Code
 

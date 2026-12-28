@@ -7,7 +7,7 @@ export type VerifiedReadIsolation = EffectiveSessionCapabilities['verifiedReadIs
 
 // Support is scoped to the native sandbox integration. Binary versions are diagnostic only.
 export function supportsNativeSandbox(platform: NodeJS.Platform) {
-  return platform === 'darwin';
+  return platform === 'darwin' || platform === 'linux';
 }
 
 export interface EvaluateIsolationInput {

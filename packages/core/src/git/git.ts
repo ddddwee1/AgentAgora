@@ -1,7 +1,7 @@
 import { conflict } from '../support.js';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 
@@ -301,6 +301,17 @@ export async function gitRead(cwd: string, args: string[], signal?: AbortSignal)
  */
 export const ENGINE_SCRATCH = ':(exclude,glob)**/.claude/.cc-writes/**';
 
+/**
+ * Whether an untracked file only holds its place. While Claude Code runs a command on Linux, its sandbox keeps an empty
+ * file that nobody may write wherever the command must not create one, such as .mcp.json and .claude/settings.json. They
+ * go with the command, and are no change of anyone's.
+ */
+export function heldBySandbox(path: string): boolean {
+  if (process.platform !== 'linux' || !/(?:^|\/)\.[^/]+(?:\/[^/]+)?$/.test(path)) return false;
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  return !stat || (stat.isFile() && !stat.size && !(stat.mode & 0o222));
+}
+
 export async function observeCheckout(cwd: string, signal?: AbortSignal) {
   try {
     const raw = await gitRead(cwd, ['status', '--porcelain=v2', '--branch', '--no-ahead-behind',
@@ -314,7 +325,8 @@ export async function observeCheckout(cwd: string, signal?: AbortSignal) {
       // Porcelain v2 keeps paths NUL-delimited, including embedded spaces and newlines.
       const path = /^(?:1 (?:\S+ ){7}|u (?:\S+ ){9}|\? )([\s\S]+)$/.exec(entry)?.[1];
       if (!path || !path.startsWith(prefix)) return null;
-      paths.add(path.slice(prefix.length));
+      const name = path.slice(prefix.length);
+      if (!entry.startsWith('? ') || !heldBySandbox(join(cwd, name))) paths.add(name);
     }
     const branch=records.find(s=>s.startsWith('# branch.head '))?.slice('# branch.head '.length);
     return {head: oid && /^[0-9a-f]{40,64}$/.test(oid) ? oid : undefined, branch, paths};
@@ -476,10 +488,18 @@ export function readGitLimited(cwd: string, args: readonly string[], limit: numb
  * Only processes of this user count, and those are the ones that can hold a commit of the daemon.
  */
 export function gitWorkingDirectories(): string[] | undefined {
+  // Git itself, by its exact name: `gitui` or `gitk` may stay open in a repository for hours.
+  if (process.platform === 'linux') {
+    let pids: string[];
+    try { pids = readdirSync('/proc').filter((name) => /^\d+$/.test(name)); } catch { return; }
+    return pids.flatMap((pid) => {
+      try { return readFileSync('/proc/' + pid + '/comm', 'utf8') === 'git\n' ? [readlinkSync('/proc/' + pid + '/cwd')] : []; }
+      catch { return []; } // It has ended since, or belongs to another user.
+    });
+  }
   const lsof = '/usr/sbin/lsof';
   if (!existsSync(lsof)) return;
-  // Git itself, by its exact name: `gitui` or `gitk` may stay open in a repository for hours. Without a UTF-8 locale lsof
-  // writes other letters as escapes, and such a path would never match.
+  // Without a UTF-8 locale lsof writes other letters as escapes, and such a path would never match.
   const { status, stdout, error } = spawnSync(lsof, ['-a', '-c', '/^git$/', '-d', 'cwd', '-Fn', '-w'], {
     encoding: 'utf8', timeout: 10_000, env: { ...process.env, LC_ALL: 'en_US.UTF-8' } });
   // 1 also means that no such process runs. Then nothing is printed.

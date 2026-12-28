@@ -182,9 +182,9 @@ test('a request runs once and is answered, although the terminal and the browser
   phone.say('action', lost);
   await waitFor(() => host.snapshot() === 'retrying');
   laptop.dead = false;
-  const before = Date.now(), states = phone.seen('state').length;
+  const before = performance.now(), states = phone.seen('state').length;
   await waitFor(() => host.snapshot() === 'online');
-  assert.ok(Date.now() - before < 3000, 'the relay must not keep the place for a dead connection');
+  assert.ok(performance.now() - before < 3000, 'the relay must not keep the place for a dead connection');
   await waitFor(() => phone.seen('state').length > states);
   assert.equal(phone.seen('sessions').at(-1).list[0].id, phone.id);
   assert.deepEqual(ran, []);

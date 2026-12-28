@@ -1,28 +1,10 @@
-import { existsSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import type { NativeRequestId } from '@agora/protocol';
 import { AdapterRpcError } from './contract.js';
+import { providerInvocation } from './process-guard.js';
 import { asRecord, isNativeRequestId, requestKey, toErrorMessage } from './protocol-utils.js';
-
-// Use the same names and real paths for the MCP guard and all three native sandboxes.
-export function protectedProviderPaths() {
-  const home=resolve(process.env.AGORA_HOME||join(homedir(),'.agora'));
-  const base=existsSync(home)?realpathSync(home):home;
-  const denied=[join(homedir(),'.config','agora-knowledge'),
-    ...['tokens','contributors','libraries','operator','archives','libraries.yaml','remote.key'].map(n=>join(base,n))];
-  return [...new Set(denied.flatMap(p=>existsSync(p)?[p,realpathSync(p)]:[p]))];
-}
-
-export function providerInvocation(command:string,args:readonly string[]) {
-  if(process.platform!=='darwin')return {command,args:[...args]};
-  const rules=protectedProviderPaths().map(p=>'(subpath '+JSON.stringify(p)+')').join(' ');
-  const profile='(version 1)(allow default)(deny file-read-data file-write* '+rules+')';
-  return {command:'/usr/bin/sandbox-exec',args:['-p',profile,command,...args]};
-}
 
 export type JsonObject = Record<string, unknown>;
 
@@ -51,7 +33,7 @@ export type SpawnFunction = (command: string, args: readonly string[], options: 
 export type WireFormat = 'json-rpc' | 'claude-stream';
 
 // Model hosts use exactly one engine-native command sandbox. Only helper
-// processes that do not themselves apply Seatbelt receive our process guard.
+// processes that do not sandbox their commands themselves receive our process guard.
 export type NativeSandbox =
   | { readonly engine: 'codex-app-server'; readonly name: string; readonly definition: string }
   | { readonly engine: 'claude-code' }
@@ -104,7 +86,7 @@ export class JsonRpcStdioTransport {
       options.spawnFn ??
       ((command, args, spawnOpts) => nodeSpawn(command, args, spawnOpts) as unknown as ChildProcess);
 
-    // Engine hosts apply Seatbelt to each command. Wrapping them would
+    // Engine hosts sandbox each command themselves. On macOS, wrapping them would
     // make the second sandbox_apply fail with EPERM before even pwd can run.
     const native = options.nativeSandbox;
     const profile = native?.engine==='codex-app-server' ? native : undefined;
@@ -124,7 +106,7 @@ export class JsonRpcStdioTransport {
       command: options.command,
       args: [...options.args, '-c', 'permissions.' + profile.name + '=' + profile.definition,
         '-c', 'default_permissions=' + JSON.stringify(profile.name)],
-    } : options.spawnFn || native ? options : providerInvocation(options.command,options.args);
+    } : options.spawnFn || native ? options : providerInvocation(options.command,options.args,true);
     this.child = spawnFn(invocation.command, invocation.args, {
       cwd: options.cwd,
       env: options.env ?? process.env,

@@ -15,6 +15,7 @@ import {
   type AgentSessionProvider,
   type ApprovalDeliveryResult,
   type CancelTurnResult,
+  IsolationRequirementError,
   type OpenSessionInput,
   type OpenSessionResult,
   SessionCloseTimeoutError,
@@ -23,7 +24,8 @@ import {
   type SteerTurnResult,
 } from './contract.js';
 import { evaluateIsolationCapabilities } from './isolation.js';
-import { type JsonObject, JsonRpcStdioTransport, type NativeSandbox, providerInvocation, type SpawnFunction, type WireFormat } from './json-rpc-stdio.js';
+import { type JsonObject, JsonRpcStdioTransport, type NativeSandbox, type SpawnFunction, type WireFormat } from './json-rpc-stdio.js';
+import { providerInvocation, sandboxIssue } from './process-guard.js';
 import { descendants, killSurvivors } from './process-tree.js';
 import { makeApprovalRef, requestKey } from './protocol-utils.js';
 
@@ -342,6 +344,8 @@ export abstract class StdioSessionProviderBase<
     await this.ensurePendingShutdownCleared(input.hostSessionId, false);
     if (this.sessions.has(input.hostSessionId)) await this.closeSessionUnlocked(input.hostSessionId);
 
+    const issue = this.options.spawnFn ? undefined : sandboxIssue(this.kind);
+    if (issue) throw new IsolationRequirementError(this.kind, issue);
     const { connectionGeneration, connectionInstanceId } = this.allocateConnection(input);
     const cwd = resolve(input.cwd);
     // All engines start their stdio servers as separate processes outside the command sandbox.

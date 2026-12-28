@@ -2,7 +2,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { observeCheckout } from '../git/git.js';
 
@@ -30,5 +30,18 @@ describe('the changes of a turn', () => {
     writeFileSync(join(dir, '.claude', 'settings.json'), '{}');
     expect([...(await observeCheckout(dir))!.paths].sort()).toEqual(['.claude/settings.json', 'app/a.ts']);
     expect([...(await observeCheckout(join(dir, 'app')))!.paths]).toEqual(['a.ts']);
+  });
+
+  it.runIf(process.platform === 'linux')('leave out the files with which its sandbox holds a place during a command, and nothing else', async () => {
+    const dir = repo();
+    const put = (path: string, mode: number, text = '') => {
+      mkdirSync(dirname(join(dir, path)), { recursive: true });
+      writeFileSync(join(dir, path), text, { mode });
+    };
+    for (const held of ['.mcp.json', '.gitmodules', '.claude/settings.json', '中文/.bashrc', '中文/.claude/agents']) put(held, 0o444);
+    // One can be written, one has contents, one does not lie where the sandbox holds a place.
+    put('中文/.gitkeep', 0o644); put('.claude/settings.local.json', 0o444, '{}'); put('empty.txt', 0o444);
+    expect([...(await observeCheckout(dir))!.paths].sort()).toEqual(['.claude/settings.local.json', 'empty.txt', '中文/.gitkeep']);
+    expect([...(await observeCheckout(join(dir, '中文')))!.paths]).toEqual(['.gitkeep']);
   });
 });

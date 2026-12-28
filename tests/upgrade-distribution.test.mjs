@@ -70,6 +70,15 @@ test('a verified delivery is published once, preserving the index and rejecting 
   assert.equal(git('rev-parse', 'origin/main'), next);
 });
 
+test.runIf(process.platform === 'linux')('a delivery takes no file with which a sandbox holds a place while a command runs', t => {
+  const { git, target, source, write } = fixture(t);
+  const start = baseline(source, true), before = snapshot(source);
+  for (const name of ['.mcp.json', 'scripts/.bashrc']) writeFileSync(join(source, name), '', { mode: 0o444 });
+  assert.equal(snapshot(source), before);
+  write('README.md', 'two');
+  assert.equal(git('show', '--name-only', '--format=', publish(target, start, () => {}, '1.0.1')), 'README.md');
+});
+
 test('refuses private content in common forms before anything is built, and names the line but not the value', t => {
   const { home, git, target, source, write } = fixture(t);
   // Joined here, so that the check also accepts this file.

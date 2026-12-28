@@ -57,7 +57,7 @@ export async function deviceStatus(url: string, unpair = false) {
 
 export type PairStep = { message: string; confirm?: (ok: boolean) => void };
 export async function pairComputer(url: string, signal: AbortSignal, show: (step: PairStep) => void,
-  name = hostname().replace(/\.[^.]+$/, '').slice(0, 60) || 'Mac') {
+  name = hostname().replace(/\.[^.]+$/, '').slice(0, 60) || '电脑') {
   const origin = remoteOrigin(url);
   const existing = readBinding(origin);
   if (existing) {

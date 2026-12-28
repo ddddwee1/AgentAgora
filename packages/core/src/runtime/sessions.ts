@@ -312,6 +312,7 @@ export class SessionRegistry {
       chatDelivery,
       binding.engineKind === 'agy-acp' && '仅对用户授权的 SSH 类命令，首次调用 run_command 即用 BypassSandbox=true 请求单次执行，单独运行。其他联网命令在沙箱内运行。',
       binding.engineKind === 'claude-code' && '仅对用户已授权的 SSH、SCP、SFTP 或经 SSH 的 rsync，使用 Bash 的 dangerouslyDisableSandbox=true 单独申请本次执行。其他命令留在沙箱内。保留 SSH 退出状态，避免用 head 等管道掩盖失败，必要时先设 set -o pipefail。拒绝后不得重试。',
+      binding.engineKind === 'claude-code' && process.platform === 'linux' && '沙箱运行命令时会在工作目录里放占位文件，例如 .bashrc、.gitmodules、.mcp.json 和 .claude/settings.json，git status 会把它们列为未跟踪文件。它们不是项目文件，命令结束后自动消失，不要报告、提交或删除。',
     ].filter(Boolean).join('\n');
 
     const shared = new Set(fileScope.sharedReadOnlyDeps);

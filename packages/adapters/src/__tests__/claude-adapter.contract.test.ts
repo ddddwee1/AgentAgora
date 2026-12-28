@@ -9,9 +9,10 @@ import { describe, expect, it, onTestFinished } from 'vitest';
 import { ClaudeCodeAdapter } from '../claude/claude-adapter.js';
 import { claudeEnvironment, claudeSessionVariables, gitRules, projectInstructions, realTarget, refusal } from '../claude/claude-event-mapper.js';
 import { AdapterCapabilityError } from '../contract.js';
-import { protectedProviderPaths, type JsonObject } from '../json-rpc-stdio.js';
+import { type JsonObject } from '../json-rpc-stdio.js';
 import { parseClaudeCatalog, readClaudeModels } from '../model-catalog.js';
-import { createFakeSpawn, type FakeServerConnection } from './fake-stdio-process.js';
+import { protectedProviderPaths } from '../process-guard.js';
+import { createFakeSpawn, type FakeServerConnection, guarded } from './fake-stdio-process.js';
 
 const fileGuard = (paths: string[]) => paths.flatMap(p => [
   'Read(/'+p+')','Read(/'+p+'/**)','Edit(/'+p+')','Edit(/'+p+'/**)',
@@ -110,8 +111,7 @@ describe('ClaudeCodeAdapter', () => {
       '/srv/home/.claude/backups', '/srv/home/.config/anthropic', ...protectedProviderPaths()];
     expect(init).toMatchObject({
       subtype: 'initialize', appendSystemPrompt: 'You are core/a.',
-      mcpServers: { agora: { type: 'stdio', command: '/usr/bin/sandbox-exec',
-        args: ['-p', expect.stringContaining('/operator'), '/usr/bin/node', 'bridge.js'],
+      mcpServers: { agora: { type: 'stdio', ...guarded('/usr/bin/node', 'bridge.js'),
         env: { AGORA_AGENT_TOKEN: KEY }, alwaysLoad: true } },
       settings: {
         sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: true, failIfUnavailable: true,
@@ -472,6 +472,7 @@ describe('the instructions of a Claude Code member', () => {
     onTestFinished(() => rmSync(root, { recursive: true, force: true }));
     const repo = join(root, 'repo'), app = join(repo, 'packages', 'app');
     mkdirSync(join(repo, '.git'), { recursive: true });
+    writeFileSync(join(repo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
     mkdirSync(join(app, '.claude'), { recursive: true });
     writeFileSync(join(root, 'CLAUDE.md'), 'ABOVE THE REPOSITORY');
     writeFileSync(join(repo, 'CLAUDE.md'), 'Use pnpm.');
@@ -479,7 +480,8 @@ describe('the instructions of a Claude Code member', () => {
     const text = projectInstructions(app)!;
     expect(text.indexOf('Use pnpm.')).toBeLessThan(text.indexOf('Run the app tests.'));
     expect(text).not.toContain('ABOVE THE REPOSITORY');
-    // A folder outside any repository gives its own file only.
+    // A folder outside any repository gives its own file only. An empty .git makes none.
+    mkdirSync(join(root, '.git'));
     expect(projectInstructions(root)).toContain('ABOVE THE REPOSITORY');
     expect(projectInstructions(join(root, 'nothing-here'))).toBeUndefined();
     // A long file is cut, and says where the rest is.
@@ -492,6 +494,7 @@ describe('the instructions of a Claude Code member', () => {
     onTestFinished(() => rmSync(root, { recursive: true, force: true }));
     const repo = join(root, 'repo');
     mkdirSync(join(repo, '.git'), { recursive: true });
+    writeFileSync(join(repo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
     mkdirSync(join(repo, 'docs'));
     writeFileSync(join(root, 'id_ed25519'), 'PRIVATE KEY');
     writeFileSync(join(repo, 'docs', 'AGENTS.md'), 'Shared rules.');

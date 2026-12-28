@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { claudeEnvironment, supportsNativeSandbox } from '@agora/adapters';
+import { claudeEnvironment, namespaceIssue, sandboxIssue, supportsNativeSandbox } from '@agora/adapters';
 import { AgoraDaemonClient } from '@agora/daemon';
 import { recentProblems } from './daemon-log.js';
 import { homePath } from './upgrade/state.js';
@@ -102,6 +102,9 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       { bin: 'agy', kind: 'agy-acp', label: 'AGY ACP' },
       { bin: 'claude', kind: 'claude-code', label: 'Claude Code' },
     ] as const;
+    // On Linux the sandboxes rest on programs and kernel settings that a system may lack.
+    const sandbox = sandboxIssue();
+    if (platform === 'linux') check('sandbox.bubblewrap', sandbox ? 'error' : 'ok', sandbox ?? '可用。引擎命令和本地 MCP 服务可以隔离运行。');
     let found = 0;
     for (const { bin, kind, label } of engines) {
       const name = 'engine.' + kind;
@@ -111,16 +114,21 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
         continue;
       }
       found++;
-      const supported = supportsNativeSandbox(platform);
+      const supported = supportsNativeSandbox(platform) && !sandbox;
+      // What one engine needs besides. Whether AppArmor lets AGY through shows only when a session starts.
+      const unseen = kind === 'agy-acp' && platform === 'linux' ? namespaceIssue('agy') : undefined;
+      const lacking = !supported ? undefined : unseen ? unseen + '已经放行时可以忽略。' : sandboxIssue(kind);
       // Claude Code works with the sign-in the user made with it. Agora never signs in itself.
       const login = kind === 'claude-code' ? probeClaudeLogin() : undefined;
       const signedOut = login !== undefined && !login?.loggedIn;
       const settingsLogin = kind === 'claude-code' ? claudeSettingsLogin() : [];
-      const detail = !supported ? `当前平台 ${platform} 尚不支持原生隔离`
+      const detail = sandbox ? '已安装，但沙箱不可用，成员无法启动。请先处理 sandbox.bubblewrap 一项。'
+        : !supported ? `当前平台 ${platform} 尚不支持原生隔离`
+        : lacking ? '已安装。' + lacking
         : signedOut ? '已安装，但未登录。在终端运行 claude 完成登录后再用。'
         : settingsLogin.length ? `已安装。设置文件里有登录相关的 ${settingsLogin.join('、')}，成员不读取设置文件，只用本机登录或启动 Agora 时的环境变量。请运行 claude 完成本机登录，或把这些变量设在启动 Agora 的环境里。`
         : '已安装。每次新建和恢复会话时检查协议能力和沙箱配置。';
-      check(name, !supported ? 'error' : signedOut || settingsLogin.length ? 'warn' : 'ok', `${label}@${detected} · ${detail}`, {
+      check(name, !supported ? 'error' : lacking || signedOut || settingsLogin.length ? 'warn' : 'ok', `${label}@${detected} · ${detail}`, {
         detected, supported, isolationCheck: 'session', verifiedReadIsolation: supported ? 'advisory' : 'unknown',
         ...(login !== undefined ? { loggedIn: !!login?.loggedIn, ...(login?.method ? { authMethod: login.method } : {}) } : {}),
       });

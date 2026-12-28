@@ -1,6 +1,6 @@
-import { spawnSync } from 'node:child_process';
 import { lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { commandLines } from './processes.js';
 
 /** The name of an installed version: its version, build and the time it was installed, as prepare names it. */
 const installed = /^\d+\.\d+\.\d+[^/]*-[0-9a-f]{6,}-\d{10,}$/;
@@ -10,12 +10,12 @@ const installed = /^\d+\.\d+\.\d+[^/]*-[0-9a-f]{6,}-\d{10,}$/;
  * version names its folder there. Null when the processes could not be listed: then nothing counts as unused.
  */
 export function versionsInUse(versions: string): Set<string> | null {
-  const { status, stdout, error } = spawnSync('ps', ['-axww', '-o', 'command='], { encoding: 'utf8', timeout: 10_000, maxBuffer: 64 << 20 });
-  if (error || status !== 0) return null;
+  const lines = commandLines();
+  if (!lines) return null;
   const roots = new Set([versions]);
   try { roots.add(realpathSync(versions)); } catch { /* The folder is gone: nothing runs from it. */ }
   const used = new Set<string>();
-  for (const line of stdout.split('\n')) {
+  for (const line of lines) {
     for (const root of roots) {
       for (let at = line.indexOf(root + '/'); at >= 0; at = line.indexOf(root + '/', at + 1)) {
         const name = line.slice(at + root.length + 1).split(/[/\s]/)[0];

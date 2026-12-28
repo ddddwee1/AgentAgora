@@ -4,12 +4,15 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { addGoal, cli, goals, lab } from './fixtures/upgrade-lab.mjs';
+import { addGoal, bin, cli, goals, lab } from './fixtures/upgrade-lab.mjs';
 
 const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-// Finder's lock. Not even the owner may rename or delete such a file.
-const lock = (path, on) => spawnSync('/usr/bin/chflags', [on ? 'uchg' : 'nouchg', path]);
+// Not even the owner may rename a file with Finder's lock. On Linux that takes root, but a mount point stays as well.
+const linux = process.platform === 'linux';
+const lock = (path, on) => linux || spawnSync('/usr/bin/chflags', [on ? 'uchg' : 'nouchg', path]);
+const upgradeWith = (box, path) => !linux ? box.run('upgrade') : spawnSync('bwrap', ['--unshare-user', '--dev-bind', '/', '/',
+  '--bind', path, path, process.execPath, bin, 'upgrade'], { env: box.env, cwd: box.cwd, encoding: 'utf8', timeout: 12000 });
 
 test('a restore needs no room, goes on where it stopped, and keeps whole what it cannot restore', (t) => {
   const box = lab(t), { ok, run, file } = box;
@@ -39,12 +42,12 @@ test('a restore needs no room, goes on where it stopped, and keeps whole what it
   lock(saved('walfail', '-wal'), true);
   const inode = statSync(saved('plain')).ino;
   writeFileSync(file('upgrade-transaction.json'), JSON.stringify({ id, from, to: from, workspaces: names, files, phase: 'saved', restored: ['done'] }));
-  const said = run('upgrade');
+  const said = upgradeWith(box, saved('walfail', '-wal'));
   for (const name of ['locked', 'still']) chmodSync(dirname(live(name)), 0o700);
   lock(saved('walfail', '-wal'), false);
   const text = said.stdout + said.stderr;
   assert.match(text, /已回滚到 1\.0\.0，已恢复 3 个工作区/);
-  assert.match(text, /工作区 moved 的备份已损坏或缺失；工作区 locked 无法写入（EACCES）；工作区 walfail 无法写入（EPERM），保留了现有数据库/);
+  assert.match(text, /工作区 moved 的备份已损坏或缺失；工作区 locked 无法写入（EACCES）；工作区 walfail 无法写入（(?:EPERM|EBUSY)），保留了现有数据库/);
   // Nothing had to change in this one, so it is back. It just cannot open in its sealed folder, and waits for nobody.
   assert.match(text, /工作区 still 回滚后未能打开/);
   box.stop();

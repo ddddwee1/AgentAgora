@@ -17,8 +17,9 @@ import {
   type SteerTurnResult,
 } from '../contract.js';
 import { evaluateIsolationCapabilities } from '../isolation.js';
-import { protectedProviderPaths, type JsonObject, type JsonRpcStdioTransport } from '../json-rpc-stdio.js';
+import { type JsonObject, type JsonRpcStdioTransport } from '../json-rpc-stdio.js';
 import { claudeModelCatalog } from '../model-catalog.js';
+import { protectedProviderPaths } from '../process-guard.js';
 import {
   addTokenBreakdowns,
   asNonEmptyString,
@@ -102,7 +103,7 @@ interface ClaudeSessionState extends StdioSessionState<ActiveClaudeTurn, Pending
  *
  * Each session is one `claude -p` process. Its settings, the Agora MCP server and the system prompt reach it on stdin in
  * the first message, so that the member's token never shows in the process list. Bash defaults to Claude Code's sandbox.
- * Native file tools have separate rules and stdio MCP processes keep their own Seatbelt guard.
+ * Native file tools have separate rules and stdio MCP processes keep their own process guard.
  */
 export class ClaudeCodeAdapter extends StdioSessionProviderBase<
   ClaudeCodeAdapterOptions,

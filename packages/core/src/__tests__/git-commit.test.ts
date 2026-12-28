@@ -175,4 +175,12 @@ describe('the changes shown', () => {
     onTestFinished(() => { vi.unstubAllEnvs(); });
     expect(await env.org.git.changes()).toMatchObject({ branch: 'dev', status: '?? 设计说明.md' });
   });
+
+  it.runIf(process.platform === 'linux')('leave out the files with which a sandbox holds a place while a command runs', async () => {
+    const env = makeGitWorkspace();
+    writeFileSync(join(env.root, '.mcp.json'), '', { mode: 0o444 });
+    expect((await env.org.git.changes()).status).toBe('');
+    writeFileSync(join(env.root, 'a.txt'), 'new');
+    expect((await env.org.git.changes()).status).toBe('?? a.txt');
+  });
 });

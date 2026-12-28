@@ -272,7 +272,9 @@ export function projectInstructions(cwd: string, limit = 24_000): string | undef
   let top = false;
   for (let dir = resolve(cwd); chain.length < 16;) {
     chain.push(dir);
-    if (existsSync(join(dir, '.git'))) { top = true; break; }
+    // The empty .git that a stopped Codex command leaves behind on Linux, as in /tmp, makes no repository. Git passes over it.
+    const git = join(dir, '.git');
+    if (existsSync(join(git, 'HEAD')) || statSync(git, { throwIfNoEntry: false })?.isFile()) { top = true; break; }
     const parent = dirname(dir);
     if (parent === dir) break;
     dir = parent;

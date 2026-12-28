@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { resolve, sep } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { formatAgentActorKey } from '@agora/protocol';
 import { PolicyForbiddenError } from '../errors.js';
 import type { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
 import { conflict, invalid } from '../support.js';
 import {
-  runGit, probeGit, probeGitAsync, gitAsync, gitRaw, readGitLimited, type GitFailure, gitLimits, spoken, gitWorkingDirectories,
+  runGit, probeGit, probeGitAsync, gitAsync, gitRaw, readGitLimited, type GitFailure, gitLimits, spoken, gitWorkingDirectories, heldBySandbox,
   trustRepository, forgetRepository, knownRepository, discoverRepository, refuseForeignSubmodules, NO_REPOSITORY, nestedRepository, ownTop,
 } from './git.js';
 
@@ -79,10 +79,13 @@ export class ProjectGit {
     // A diff of any size, but no more than a screen and a page can hold. The rest stays a command away.
     const [status, diff] = await Promise.all([readGitLimited(cwd, ['status', '--porcelain', '-uall', '--', '.'], 256 * 1024),
       readGitLimited(cwd, ['diff', '--no-ext-diff', ...(head ? ['HEAD'] : []), '--', '.'], 1024 * 1024)]);
+    // Porcelain names files from the top of the repository, and quotes unusual names.
+    const top = runGit(cwd, ['rev-parse', '--show-toplevel']);
+    const listed = status.text.split('\n').filter((line) => !/^\?\? [^"]/.test(line) || !heldBySandbox(join(top, line.slice(3)))).join('\n');
     const size = (part: { bytes: number; more: boolean }) => (part.more ? '超过 ' : '共 ') + part.bytes + ' 字节';
     return {
       projectId, branch, head,
-      status: status.text + (status.truncated ? '\n…（' + size(status) + '，完整列表请在项目目录运行 git status）' : ''),
+      status: listed + (status.truncated ? '\n…（' + size(status) + '，完整列表请在项目目录运行 git status）' : ''),
       diff: diff.text + (diff.truncated ? '\n…（改动' + size(diff) + '，以上只显示前 1 MiB。完整内容请在项目目录运行 git diff' +
         (head ? ' HEAD' : '') + '）' : ''),
       tasks: this.store.listTasks().map(t => ({

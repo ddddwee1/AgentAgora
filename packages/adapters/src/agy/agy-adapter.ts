@@ -16,11 +16,13 @@ import {
   AdapterRpcError,
   type ApprovalDeliveryResult,
   type CancelTurnResult,
+  IsolationRequirementError,
   type OpenSessionInput,
   type StartTurnInput,
   type SteerTurnResult,
 } from '../contract.js';
-import { protectedProviderPaths, type JsonObject, type JsonRpcStdioTransport } from '../json-rpc-stdio.js';
+import { type JsonObject, type JsonRpcStdioTransport } from '../json-rpc-stdio.js';
+import { protectedProviderPaths } from '../process-guard.js';
 import {
   addTokenBreakdowns,
   asNonEmptyString,
@@ -460,6 +462,11 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     const cliDirName = `agora-session-${randomUUID().slice(0, 12)}`;
     const isolatedSettingsDir = join(homedir(), '.gemini', 'antigravity-cli', cliDirName);
     const allow = new Set(['read_url(*)']);
+    // On Linux the sandbox hides every path that no rule names, apart from the system folders. Toolchains, dependencies and
+    // Git data often lie elsewhere, and commands of Codex and Claude Code can read them too. The first rule alone would
+    // seal the caches, which commands may otherwise write.
+    if (process.platform === 'linux')
+      allow.add('read_file(*)').add('write_file(' + (process.env.XDG_CACHE_HOME || join(homedir(), '.cache')) + ')');
     const deny = protectedProviderPaths().flatMap(path=>['read_file('+path+')','write_file('+path+')']);
     // --add-dir grants workspace writes. Shared dependencies are read-only.
     const { projectRoots, sharedReadOnlyDeps } = input.principal.fileScope;
@@ -546,7 +553,8 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
       const values = pickStrings(opt.options, 'value');
       const matched = values.find((v) => v.toLowerCase() === desired.toLowerCase());
       if (!matched) {
-        if (configId === 'mode') throw new AdapterCapabilityError(this.kind, 'AGY lacks the requested permission mode.');
+        // AGY hides the mode in which commands run without asking where its own sandbox cannot start.
+        if (configId === 'mode') throw new IsolationRequirementError(this.kind, 'AGY does not offer the requested permission mode. Its sandbox may be unavailable.');
         if (strict) {
           throw new AdapterCapabilityError(
             this.kind,

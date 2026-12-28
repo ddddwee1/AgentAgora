@@ -130,12 +130,12 @@ export function failureCategory(message?:unknown, exitCode?:number, operation?:s
   if (code==='ETIMEDOUT'||code==='TIMEOUT') return '超时';
   // Look at diagnostics, not strings in test names, arguments or source listings.
   const s=text.slice(-8192);
-  if (/(?:^|\n)\s*(?:sandbox-exec:\s*)?sandbox_apply:\s*Operation not permitted/im.test(text.slice(0,2048))) return '系统沙箱启动失败';
+  if (/(?:^|\n)\s*(?:(?:sandbox-exec:\s*)?sandbox_apply:\s*Operation not permitted|bwrap: )/im.test(text.slice(0,2048))) return '系统沙箱启动失败';
   if (/(?:^|\n)(?:FileNotFoundError:.*No usable temporary directory|PermissionError:.*read-only:)/i.test(s)) return '临时目录或写入受限';
   if (/(?:^|\n)(?:ConnectionRefusedError:|[^\n]{0,120}:\s*Connection refused\b)/i.test(s)) return '连接被拒绝';
   if (/(?:^|\n)(?:TimeoutError:|Timeout \(\d+:\d+:\d+\)!|(?:command |operation |request )?timed out\b)/i.test(s)) return '超时';
   if (/(?:^|\n)(?:FAILED \((?:failures|errors)=|\d+ failed(?:,| in )|AssertionError:)/.test(s)) return '测试未通过';
-  if (/(?:^|\n)(?:POLICY_FORBIDDEN\b|PermissionError:|EACCES\b|permission denied\b|无权限|[^\n]{1,150}: (?:permission denied|operation not permitted)\s*$)/im.test(s)) return '权限受限';
+  if (/(?:^|\n)(?:POLICY_FORBIDDEN\b|PermissionError:|EACCES\b|permission denied\b|command denied by sandbox\b|无权限|OSError: \[Errno 30\]|[^\n]{1,150}: (?:permission denied|operation not permitted|read-only file system)\s*$)/im.test(s)) return '权限受限';
   if (/(?:^|\n)(?:ModuleNotFoundError:|FileNotFoundError:|ENOENT\b|file does not exist\b|[^\n]{1,160}: (?:not found|command not found|no such file or directory)\b)/i.test(s)) return '资源缺失';
   if (/(?:^|\n)(?:INVALID_[A-Z_]+[: ]|invalid (?:argument|line range|ByteOffset)\b|[^\n]{0,96}error: (?:unrecognized arguments|the following arguments are required)\b)/.test(s)) return '参数不符';
   return exitCode!==undefined && exitCode!==0 ? '命令非零退出' : '执行失败';

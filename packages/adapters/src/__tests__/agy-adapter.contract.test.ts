@@ -5,8 +5,8 @@ import type { AgentPrincipal, AgoraEvent } from '@agora/protocol';
 import { describe, expect, it, vi } from 'vitest';
 import { AgyAcpAdapter } from '../agy/agy-adapter.js';
 import { createAgyUpdateTracker, mapAcpSessionUpdateToEvents } from '../agy/agy-event-mapper.js';
-import { AdapterCapabilityError } from '../contract.js';
-import { createFakeSpawn } from './fake-stdio-process.js';
+import { AdapterCapabilityError, IsolationRequirementError } from '../contract.js';
+import { createFakeSpawn, guarded } from './fake-stdio-process.js';
 
 function makePrincipal(cwd = '/tmp/proj-b'): AgentPrincipal {
   return {
@@ -34,6 +34,9 @@ const VALID_AGY_INIT = {
     _meta: { antigravity: { tier: true, systemPrompt: { append: true } } },
   },
 };
+
+/** What commands may read, and write besides the project, only by rule on Linux. */
+const shown = process.platform !== 'linux' ? [] : ['read_file(*)', 'write_file(' + (process.env.XDG_CACHE_HOME || join(homedir(), '.cache')) + ')'];
 
 describe('AgyAcpAdapter contract tests', () => {
   it('distinguishes ACP completion from the command outcome and ignores output that resembles metadata',()=>{
@@ -88,7 +91,7 @@ describe('AgyAcpAdapter contract tests', () => {
       const settings = JSON.parse(readFileSync(join(homedir(),'.gemini','antigravity-cli',profile,'settings.json'),'utf8'));
       expect(settings).toMatchObject({agentMode:'auto',toolPermission:'proceed-in-sandbox',
         trustedWorkspaces:['/tmp/proj-b'],permissions:{
-          allow:['read_url(*)','read_file(/tmp/other-project)','mcp(agora/*)'], deny:expect.arrayContaining([expect.stringContaining('/operator)'),expect.stringContaining('/libraries.yaml)')]),
+          allow:['read_url(*)',...shown,'read_file(/tmp/other-project)','mcp(agora/*)'], deny:expect.arrayContaining([expect.stringContaining('/operator)'),expect.stringContaining('/libraries.yaml)')]),
         }});
       expect(settings.permissions.deny.join()).not.toContain('/tmp/proj-b');
       await adapter.closeSession('future');
@@ -106,6 +109,21 @@ describe('AgyAcpAdapter contract tests', () => {
     })).rejects.toThrow(AdapterCapabilityError);
     expect(connections[0]!.received.some(m => m.method === 'session/prompt')).toBe(false);
     expect(connections[0]!.received.some(m => m.method === 'session/new')).toBe(protocolVersion === 1);
+  });
+
+  it('starts no session where AGY hides its automatic mode, as it does when its own sandbox cannot run', async () => {
+    // As AGY 1.6.4 answered on a Linux system without user namespaces.
+    const offered = ['default', 'accept-edits', 'plan'];
+    const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
+      if (msg.method === 'initialize') conn.send({ id: msg.id, result: VALID_AGY_INIT });
+      if (msg.method === 'session/new') conn.send({ id: msg.id, result: { sessionId: 's',
+        modes: { currentModeId: 'default', availableModes: offered.map(id => ({ id })) },
+        configOptions: [{ id: 'mode', category: 'mode', type: 'select', currentValue: 'default', options: offered.map(value => ({ value })) }] } });
+    });
+    await expect(new AgyAcpAdapter({ spawnFn }).openSession({
+      hostSessionId: 'hidden', principal: makePrincipal(), cwd: '/tmp/proj-b', systemPrompt: '', mcpServers: [],
+    })).rejects.toThrow(IsolationRequirementError);
+    expect(connections[0]!.received.some(m => String(m.method).startsWith('session/set'))).toBe(false);
   });
 
   it('fails fast when AGY ACP server does not advertise _meta.antigravity.systemPrompt.append === true', async () => {
@@ -205,7 +223,7 @@ describe('AgyAcpAdapter contract tests', () => {
     const sessionNew = conn.received.find((m) => m.method === 'session/new');
     expect(sessionNew?.params).toEqual({
       cwd: '/tmp/proj-b',
-      mcpServers: [{ name: 'agora', command: '/usr/bin/sandbox-exec', args: ['-p',expect.stringContaining('/operator'),'node','mcp.js'], env: [{ name: 'AGORA_AGENT_TOKEN', value: 'tok-p2' }] }],
+      mcpServers: [{ name: 'agora', ...guarded('node', 'mcp.js'), env: [{ name: 'AGORA_AGENT_TOKEN', value: 'tok-p2' }] }],
       _meta: { antigravity: { systemPrompt: { append: 'Role: p2/w1-gemini' }, eagerMcpServers: ['agora'] } },
     });
 
@@ -615,7 +633,7 @@ describe('AgyAcpAdapter contract tests', () => {
 
     const parsedSettings = JSON.parse(readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
     expect(parsedSettings.toolPermission).toBe('proceed-in-sandbox');
-    expect(parsedSettings.permissions).toEqual({allow:['read_url(*)'],deny:expect.arrayContaining([
+    expect(parsedSettings.permissions).toEqual({allow:['read_url(*)',...shown],deny:expect.arrayContaining([
       expect.stringMatching(/^read_file\(.*\/operator\)$/), expect.stringMatching(/^write_file\(.*\/tokens\)$/),
     ])});
     expect(parsedSettings.enableTerminalSandbox).toBe(true);
