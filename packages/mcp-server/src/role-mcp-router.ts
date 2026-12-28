@@ -142,37 +142,42 @@ export class RoleScopedMcpRouter {
           throw new PolicyForbiddenError('请选择 assignment、tasks、history、roster、results 或单传 evidenceRef');
         if (view === 'assignment' || view === 'results' || lookup) {
           const task = execution && store.getTask(execution.taskId);
-          if (!task || task.status !== 'running' || task.assignee !== principal.agentId)
+          const chat=!execution && principal.role==='chief' && org.inChiefChat && view!=='assignment';
+          if (!chat && (!task || task.status !== 'running' || task.assignee !== principal.agentId))
             throw new PolicyForbiddenError('只可查询当前任务的协作记录');
+          const reader=task ?? {chiefId:principal.agentId};
           const {offset=0,limit=view==='results'?100:6000} = args;
           if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 ||
               typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1)
             throw new PolicyForbiddenError('offset 必须是非负整数，limit 必须是正整数');
           const paged=args.offset!==undefined || args.limit!==undefined;
           const page=(total:number)=>paged?{offset,total,...(offset+limit<total&&{nextOffset:offset+limit})}:{};
-          if (view==='assignment') {
+          if (view==='assignment' && task) {
             const body=task.acceptanceCriteria;
             return {taskId:task.taskId,title:task.title,revision:task.revision,
               acceptanceCriteria:paged?body.slice(offset,offset+limit):body,...page(body.length)};
           }
           if (view === 'results') {
-            const builds=sharedBuilds(store,task);
-            const results=visibleResults(store,task);
+            const builds=task ? sharedBuilds(store,task) : [];
+            const results=visibleResults(store,reader);
+            // A short first page should contain the most recent handoff, even
+            // after months of Chief assignments. Keep worker ordering stable.
+            if (principal.role==='chief') results.reverse();
             return {results:paged?results.slice(offset,offset+limit):results,...page(results.length),...(builds.length && {builds})};
           }
           const ref = args.taskId===undefined ? text('evidenceRef') :
-            visibleResults(store,task).find(r=>r.taskId===args.taskId)?.evidenceRef;
-          const result = ref && visibleResults(store,task,ref)[0];
+            visibleResults(store,reader).find(r=>r.taskId===args.taskId)?.evidenceRef;
+          const result = ref && visibleResults(store,reader,ref)[0];
           if (!result) {
-            const refs=visibleResults(store,task).slice(-8).map(({taskId,evidenceRef})=>({taskId,evidenceRef}));
+            const refs=visibleResults(store,reader).slice(-8).map(({taskId,evidenceRef})=>({taskId,evidenceRef}));
             throw new PolicyForbiddenError('该引用不可读或已失效。请用 view=results 查询。可用引用 '+JSON.stringify(refs));
           }
           if (args.offset === undefined && args.limit === undefined) {
-            org.noteReportRead(execution!.attemptId,ref!);
+            if (execution) org.noteReportRead(execution.attemptId,ref!);
             return result;
           }
           const body = result.evidence ?? '';
-          org.noteReportRead(execution!.attemptId,ref!,{offset,limit,total:body.length});
+          if (execution) org.noteReportRead(execution.attemptId,ref!,{offset,limit,total:body.length});
           return {...result,...page(body.length),evidence:body.slice(offset,offset+limit)};
         }
         if (view === 'roster') {

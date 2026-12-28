@@ -883,6 +883,205 @@ it('keeps a rejected peer steer queued and refuses to deliver it to an unrelated
     scopes:['project:main'],waveId:'other',turnLease:'next',leaseAttemptId:'next'})).toHaveLength(0);
 });
 
+it.each(['snapshot','legacy'] as const)('continues a Chief assignment across goals with only its own report and original model (%s)',async mode=>{
+  let original='',other='',ref='',child='',round=0;
+  const a=fixture((id,call,prompt)=>{
+    if(id==='chief'){
+      if (prompt.startsWith('[CHAT]')) {
+        const {results}=call('context',{view:'results'}) as {results:{taskId:string}[]};
+        expect(results.map(r=>r.taskId)).toContain(original);
+        expect(call('context',{taskId:original,limit:4})).toMatchObject({evidence:'done',evidenceRef:ref});
+        expect(call('context',{evidenceRef:ref})).toMatchObject({taskId:original,adopted:false});
+        expect(()=>call('context',{view:'assignment'})).toThrow();
+        call('delegate',{agent:'chief',text:'finish the earlier tests'});
+      } else if (!prompt.includes('acceptedResults=')) {
+        if (!round) {
+          original=(call('delegate',{members:[{id:'runner',adapter:'agy-acp',model:'gemini-4-neon',effort:'xhigh'}],
+            scopeDir:'front',text:'original work'}) as {taskIds:string[]}).taskIds[0]!;
+          other=(call('delegate',{agent:'second',text:'private to the old goal',scopeDir:'back'}) as {taskIds:string[]}).taskIds[0]!;
+        } else {
+          expect(call('context',{taskId:original})).toMatchObject({author:'main/runner',evidence:'done by main/runner'});
+          const request={followUp:original,text:'test again',commandId:'repeat'};
+          expect(()=>call('delegate',{...request,agent:'impostor'})).toThrow(/原成员/);
+          expect(()=>call('delegate',{...request,scopeDir:'back'})).toThrow(/授权/);
+          expect(()=>call('delegate',{...request,scopeDir:'.'})).toThrow();
+          expect(()=>call('review',{agent:'critic',text:'old',reviewOf:original})).toThrow(/本目标/);
+          const created=call('delegate',request) as {taskIds:string[]};
+          child=created.taskIds[0]!;
+          expect(created).toMatchObject({members:[{agentId:'main/runner',engineKind:'agy-acp',model:'gemini-4-neon-xhigh',effort:'xhigh'}]});
+          expect(call('delegate',request)).toMatchObject({taskIds:[child],replayed:true});
+        }
+      }
+    } else if(id==='main/runner' && round===2) {
+      expect(prompt).toContain('跨目标接续');
+      expect(prompt).toContain('original work');
+      expect(prompt).toContain(ref);
+      expect(call('context',{evidenceRef:ref})).toMatchObject({taskId:original,evidence:'done by main/runner'});
+      expect(()=>call('context',{taskId:other})).toThrow(/不可读/);
+      expect(()=>call('delegate',{agent:'second',followUp:other,text:'not my task'})).toThrow(/Chief/);
+      expect(a.org.store.listDirectoryLocks().map(l=>l.targetDir)).toContain(realpathSync(join(a.root,'front')));
+    }
+  });
+  expect(await a.run('prepare')).toMatchObject({status:'succeeded'});
+  const {store}=a.org;
+  const report=store.listArtifacts(original)[0]!;
+  ref=report.artifactId;
+  expect(store.deliveryModel(report.attemptId)).toMatchObject({engineKind:'agy-acp',effort:'xhigh'});
+  if (mode==='legacy') store.setSetting('attemptModel:'+report.attemptId,undefined);
+  // Another incarnation of the same name is bound to the default engine.
+  round=1;
+  expect(await a.assign('runner','unrelated','rename')).toMatchObject({status:'succeeded'});
+  round=2;
+  const result=await a.user.submit('user:local','continue',{text:'continue testing'});
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(store.getTask(child)).toMatchObject({targetDir:realpathSync(join(a.root,'front')),assignee:'main/runner'});
+  expect(a.org.buildWorkspaceSnapshot('tui').tasks.find(t=>t.taskId===child)?.followUp).toBe(original);
+  expect(store.listArtifacts(original)).toEqual([report]);
+  expect(store.listDependencies({targetTaskId:original}).every(d=>d.requesterTaskId===store.getTask(original)!.helper!.parent)).toBe(true);
+  expect(store.getPrincipal('main/impostor')).toBeNull();
+  const token=a.auth.issue(store.getPrincipal('chief')!);
+  expect(()=>a.router.callTool(token,'agora_context',{taskId:original})).toThrow();
+});
+
+it('continues a direct chat assignment with a fresh scratch directory and no additional write access',async()=>{
+  let source='',child='',phase=0;
+  const a=fixture((id,call,prompt)=>{
+    if(id==='chief') {
+      if (!phase) source=(call('delegate',{agent:'runner',text:'scratch',repoWrite:false}) as {taskIds:string[]}).taskIds[0]!;
+      else {
+        const next={agent:'runner',text:'test again',followUp:source};
+        expect(call('context',{taskId:source})).toMatchObject({repoWrite:false});
+        expect(()=>call('delegate',{...next,repoWrite:true})).toThrow(/写权限/);
+        expect(()=>call('delegate',{...next,scopeDir:'front'})).toThrow(/临时目录/);
+        child=(call('delegate',next) as {taskIds:string[]}).taskIds[0]!;
+      }
+    } else if(phase) {
+      expect(prompt).toContain('跨目标接续');
+      expect(call('context',{taskId:source})).toMatchObject({evidence:'done by main/runner'});
+      expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
+    }
+  });
+  expect(await a.user.submit('user:local','first',{text:'check'})).toMatchObject({status:'succeeded'});
+  phase++;
+  const continued=await a.user.submit('user:local','second',{text:'continue'});
+  expect(a.errors).toEqual([]);
+  expect(continued).toMatchObject({status:'succeeded'});
+  expect(a.org.store.getTask(child)).toMatchObject({repoWrite:false,targetDir:null});
+});
+
+it('continues an old scratch review as an isolated experiment, without adopting the old verdict',async()=>{
+  let first='',continued='',step=0;
+  const a=fixture((id,call,prompt)=>{
+    if (id==='chief') {
+      if (prompt.startsWith('[CHAT]')) {
+        call('delegate',{agent:'chief',text:'verify outstanding cases'});
+      } else if (!prompt.includes('acceptedResults=')) {
+        if (!step) {
+          first=(call('review',{members:[{id:'lab',adapter:'agy-acp',model:'gemini-4-neon',effort:'xhigh'}],
+            text:'first review',repoWrite:false}) as {taskIds:string[]}).taskIds[0]!;
+        } else {
+          const request={followUp:first,agent:'lab',text:'check one more case'};
+          expect(()=>call('delegate',{...request,repoWrite:true})).toThrow(/写权限/);
+          expect(()=>call('delegate',{...request,scopeDir:'front',repoWrite:false})).toThrow(/省略 scopeDir/);
+          const receipt=call('delegate',{...request,repoWrite:false}) as {taskIds:string[]};
+          expect(receipt).toMatchObject({members:[{engineKind:'agy-acp',model:'gemini-4-neon-xhigh'}]});
+          continued=receipt.taskIds[0]!;
+        }
+      }
+    } else if(step) {
+      expect(call('context',{taskId:first})).toMatchObject({adopted:false});
+      expect(a.org.store.listDirectoryLocks()).toEqual([]);
+    }
+  });
+  expect(await a.run('review in scratch')).toMatchObject({status:'succeeded'});
+  step++;
+  const result=await a.user.submit('user:local','retest',{text:'test again'});
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(a.org.store.getTask(continued)).toMatchObject({repoWrite:false,targetDir:null,helper:{action:'delegate'}});
+});
+
+it('limits a Chief to direct historical deliveries and pins the exact report for its new worker',async()=>{
+  let step=0,source='',grandchild='',other='',ref='',nested=false,verified=false;
+  const a=fixture((id,call,prompt)=>{
+    if (!step) {
+      if(id==='main/lead' && !nested) {
+        nested=true;
+        grandchild=(call('delegate',{agent:'sub',text:'not delegated by Chief'}) as {taskIds:string[]}).taskIds[0]!;
+      }
+      return;
+    }
+    if(id==='chief') {
+      expect(()=>call('context',{taskId:grandchild})).toThrow(/不可读/);
+      expect(()=>call('delegate',{followUp:grandchild,text:'inspect'})).toThrow(/直接委派/);
+      expect(call('context',{taskId:source})).toMatchObject({author:'main/lead'});
+      call('delegate',{followUp:source,text:'finish verification'});
+    } else {
+      expect(prompt).toContain(ref);
+      expect(call('context',{taskId:source})).toMatchObject({evidenceRef:ref});
+      expect(()=>call('context',{taskId:grandchild})).toThrow(/不可读/);
+      expect(()=>call('context',{taskId:other})).toThrow(/不可读/);
+      // Neither a stale reference nor a new artifact under the old ID can expand this grant.
+      a.org.store.updateTask(source,{bumpRevision:true});
+      expect(()=>call('context',{taskId:source})).toThrow(/不可读/);
+      expect(()=>call('context',{evidenceRef:ref})).toThrow(/不可读/);
+      verified=true;
+    }
+  });
+  const {store}=a.org;
+  expect(await a.assign('lead','lead assignment')).toMatchObject({status:'succeeded'});
+  source=store.listTasks().find(t=>t.assignee==='main/lead')!.taskId;
+  ref=store.listArtifacts(source)[0]!.artifactId;
+  expect(await a.assign('peer','separate task','other')).toMatchObject({status:'succeeded'});
+  other=store.listTasks().find(t=>t.assignee==='main/peer')!.taskId;
+  step++;
+  const result=await a.user.submit('user:local','repeat-lead',{text:'continue'});
+  expect(a.errors).toEqual([]);
+  expect(verified).toBe(true);
+  expect(result).toMatchObject({status:'succeeded'});
+});
+
+it('advertises only usable report, follow-up and repository controls for each phase',async()=>{
+  const fields=(id:string,name:string)=>a.router.listToolsForToken(a.auth.issue(a.org.store.getPrincipal(id)!))
+    .find(t=>t.name===name)!.inputSchema.properties as Record<string,{enum?:string[]}>;
+  const seen=new Set<string>();
+  const a=fixture((id,call,prompt)=>{
+    const ctx=fields(id,'agora_context'),work=fields(id,'agora_collaborate');
+    if (prompt.startsWith('[CHAT]')) {
+      seen.add('chat');
+      expect(ctx.view!.enum).toContain('goals');
+      expect(ctx.view!.enum).toContain('results');
+      expect(ctx.view!.enum).not.toContain('assignment');
+      expect(ctx).toHaveProperty('evidenceRef');
+      expect(work).toHaveProperty('followUp');
+      expect(work).not.toHaveProperty('reviewOf');
+      call('delegate',{agent:'chief',text:'arrange a check'});
+    } else {
+      expect(ctx.view!.enum).toContain('assignment');
+      expect(ctx.view!.enum).not.toContain('goals');
+      expect(work).toHaveProperty('reviewOf');
+      if(id==='chief'){
+        if(seen.has('owner'))return;
+        seen.add('owner');
+        expect(work).toHaveProperty('scopeDir');
+        call('delegate',{agent:'experiment',text:'stay isolated',repoWrite:false});
+        call('review',{agent:'opinion',text:'check evidence'});
+      } else {
+        seen.add(id);
+        expect(work).not.toHaveProperty('repoWrite');
+        expect(work.scopeDir).toMatchObject({description:expect.stringContaining('仅用于 review')});
+        expect(work.members).not.toHaveProperty('items.properties.repoWrite');
+      }
+    }
+  });
+  expect(fields('chief','agora_context')).not.toHaveProperty('taskId');
+  expect(fields('chief','agora_collaborate')).not.toHaveProperty('followUp');
+  await a.user.submit('user:local','phases',{text:'check'});
+  expect(a.errors).toEqual([]);
+  expect(seen).toEqual(new Set(['chat','owner','main/experiment','main/opinion']));
+});
+
 it.each(['continue','crowded','review'] as const)('links scoped follow-ups and isolates %s sessions',async mode=>{
   let previous='', count=0;
   const a=fixture((id,call,prompt)=>{

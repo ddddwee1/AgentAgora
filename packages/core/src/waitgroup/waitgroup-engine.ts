@@ -1,3 +1,4 @@
+import type { ReportReader } from '../store/dependencies.js';
 import { command } from '../store/command.js';
 import { required, invalid, deny, conflict, fields } from '../support.js';
 import type { ActorKey, ResumeIntent, Task, TaskStatus, WaitGroup } from '@agora/protocol';
@@ -89,13 +90,16 @@ function invalidTarget(rows: ReturnType<WorkspaceStateStore['targetVersions']>) 
 
 // The index and full-text read see exactly the same live deliveries, including
 // the same stale-revision checks as an automatic resume.
-export function visibleResults(store: WorkspaceStateStore, task: StoredTask, evidenceRef?: string, currentOnly=false) {
-  const adopted = new Set(store.listDependencies({requesterTaskId:task.taskId})
+export function visibleResults(store: WorkspaceStateStore, task: ReportReader, evidenceRef?: string, currentOnly=false) {
+  const adopted = new Set(('taskId' in task ? store.listDependencies({requesterTaskId:task.taskId}) : [])
     .filter(d => d.stage === 'adopted').map(d => d.targetTaskId));
   return store.readableVersions(task, evidenceRef, currentOnly).flatMap(row => {
     if (invalidTarget([row]) || (evidenceRef && row.artifact !== evidenceRef)) return [];
     const taskId = String(row.id);
     const entry = {taskId, author:row.author, versionRef:row.version, evidenceRef:String(row.artifact),
+      ...((!('waveId' in task) || row.wave!==task.waveId) &&
+        {waveId:row.wave,repoWrite:!!row.repo_write,
+          ...(row.author!==('chiefId' in task?task.chiefId:task.assignee) && {action:row.action??'delegate'})}),
       ...(row.local_passed && {localPassed:true}),
       assessment:row.assessment ? JSON.parse(String(row.assessment)) : undefined,
       adopted:adopted.has(taskId)};

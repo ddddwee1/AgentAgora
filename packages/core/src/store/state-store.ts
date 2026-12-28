@@ -214,7 +214,7 @@ export class WorkspaceStateStore extends SqlStore {
         .all(this.workspaceId).map(r=>[String(r.wave_id), {title:String(r.title),cancelled:!!r.cancelled_by_user}]));
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
         WHERE workspace_id = ? AND (key GLOB 'usage:*' OR key GLOB 'resource:*'
-          OR key GLOB 'goalControl:*' OR key GLOB 'planningCut:*' OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'engineSwitch:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*')`).all(this.workspaceId)
+          OR key GLOB 'goalControl:*' OR key GLOB 'previousDelivery:*' OR key GLOB 'planningCut:*' OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'engineSwitch:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*')`).all(this.workspaceId)
         .map(row => [String(row.key), JSON.parse(String(row.value)) as unknown]));
       return {
         workspaceId: this.workspaceId,
@@ -238,10 +238,12 @@ export class WorkspaceStateStore extends SqlStore {
           }
           if (panel.waiting.has(task.taskId)) task.waitsFor=panel.waiting.get(task.taskId);
           if (panel.pending.has(task.taskId)) task.attention=panel.pending.get(task.taskId);
+          const previous=meta.get('previousDelivery:'+task.taskId) as {taskId:string}|undefined;
+          if (previous) task.followUp=previous.taskId;
           if (_h) {
             task.workKind=_h.action;
             task.parentTaskId = _h.parent;
-            task.followUp = _h.followUp;
+            task.followUp ??= _h.followUp;
           } else {
             const goal=titles.get(task.waveId);
             task.goalTitle=goal?.title;

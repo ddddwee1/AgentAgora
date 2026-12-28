@@ -4,6 +4,9 @@ import { conflict, deny, invalid, required, validName } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { ModelInput } from './runtime.js';
 import { narrowScope } from '../runtime/write-scope.js';
+import { visibleResults } from '../waitgroup/waitgroup-engine.js';
+import type { PreviousDelivery } from '../store/dependencies.js';
+import type { StoredTask } from '../store/records.js';
 import { catalogChoice } from './model-directory.js';
 
 export function requestedResource(args: Record<string,unknown>) {
@@ -31,9 +34,66 @@ export function selectMembers(org: AgoraOrchestrator, args: Record<string,unknow
     if (seen.has(id)) invalid('DUPLICATE_MEMBER','成员重复 ' + id);
     seen.add(id);
     const choice = m.model ? catalogChoice(m.model,org.models.catalogs,m.adapter,m.effort) : m;
-    const model = choice.adapter ? {engineKind:choice.adapter, model:choice.model, effort:choice.effort} : undefined;
+    const model:ModelInput | undefined = choice.adapter ? {engineKind:choice.adapter, model:choice.model, effort:choice.effort} : undefined;
     return {id, model, text:m.text, repoWrite:m.repoWrite};
   });
+}
+
+/** Explicit cross-goal continuation. Never infer identity or permission from a
+ * reused display name. Same-goal followUp is checked by the active caller. */
+export function assignmentPlan(org:AgoraOrchestrator, actor:AgentPrincipal, waveId:string,
+  args:Record<string,unknown>, parent?:StoredTask) {
+  const {store}=org;
+  const old=typeof args.followUp==='string' ? store.getTask(args.followUp) : null;
+  if (args.followUp===undefined || (parent && old?.waveId===waveId))
+    return {selected:selectMembers(org,args),limits:args,previous:undefined};
+  if (actor.role!=='chief' || (!parent && !org.inChiefChat))
+    deny('只有 Chief 能接续自己在其他目标的委派');
+  if (!old || old.waveId===waveId || old.assignee===actor.agentId || old.projectId!==store.project.projectId ||
+      args.taskIds!==undefined || store.getSetting('consult:'+old.taskId))
+    deny('跨目标接续需要 Chief 直接委派的有效历史交付');
+  const result=visibleResults(store,{chiefId:actor.agentId}).find(r=>r.taskId===old.taskId);
+  if (!result) deny('跨目标接续需要 Chief 直接委派的有效历史交付');
+  const report=required(store.getArtifact(result.evidenceRef),'Artifact',result.evidenceRef);
+  const selected=selectMembers(org,args.agent===undefined && args.members===undefined ? {...args,agent:old.assignee} : args);
+  const member=selected[0]!;
+  if (selected.length!==1 || member.id!==old.assignee)
+    deny('跨目标接续只能交给原成员，省略 agent 可沿用原成员');
+  const binding=store.deliveryModel(report.attemptId);
+  if (!binding?.engineKind || !org.hasProvider(binding.engineKind) ||
+      (binding.engineKind!=='scripted-mock' && !binding.model))
+    conflict('MODEL_UNAVAILABLE','旧交付的模型记录缺失或引擎不可用，请明确选择模型重新派单');
+  if (member.model) {
+    // Normalize aliases (including Gemini's effort suffix) before comparing.
+    const principal=required(store.getPrincipal(old.assignee),'Member',old.assignee);
+    const requested=org.resolveMemberModel(principal,{...binding,...member.model,effort:member.model.effort??binding.effort});
+    if (requested.engineKind!==binding.engineKind || (member.model.model && requested.model!==binding.model) ||
+        (member.model.effort && requested.effort!==binding.effort))
+      conflict('MODEL_MISMATCH','跨目标接续沿用原模型，换模型请另行派单');
+  }
+  member.model=binding;
+  const limits={...args};
+  const wasReview=old.helper?.action==='review';
+  if (args.action!==(wasReview?'review':'delegate') && !(wasReview && old.repoWrite===false && args.action==='delegate'))
+    deny('跨目标接续需要相同的协作类型，独立评审请另行派单');
+  if (old.repoWrite===false) {
+    if (args.repoWrite===true || member.repoWrite===true) deny('接续任务不能扩大原任务的仓库写权限');
+    limits.repoWrite=false;
+  }
+  // Resolve both old and new paths against today's checkout. The normal
+  // delegation path also intersects this with the current parent's lease.
+  if (args.action==='delegate' && old.targetDir && limits.repoWrite!==false &&
+      member.repoWrite!==false && parent?.repoWrite!==false) {
+    const roots=[store.project.rootDir];
+    const original=narrowScope(roots,old.targetDir);
+    if (original!==old.targetDir) deny('原写入目录已改变，请重新确认任务范围');
+    if (args.scopeDir!==undefined) {
+      if (typeof args.scopeDir!=='string') invalid('INVALID_SCOPE','需要项目内目录');
+      limits.scopeDir=narrowScope([original],narrowScope(roots,args.scopeDir));
+    } else limits.scopeDir=original;
+  }
+  const previous:PreviousDelivery={taskId:old.taskId,evidenceRef:report.artifactId};
+  return {selected,limits,previous};
 }
 
 /** Members join a goal when they are first asked, and leave with it. Checks the whole list before anybody joins. */
@@ -73,7 +133,7 @@ export function usesRepository(args:Record<string,unknown>, member?:boolean, inh
   if ((!inherited && args.repoWrite === true) || ((!inherited || args.repoWrite === false) && member === true))
     deny('不能扩大上游任务的仓库写权限');
   const write = inherited && args.repoWrite !== false && member !== false;
-  if (!write && args.scopeDir !== undefined) deny('使用独立临时目录的任务不能指定写入目录');
+  if (!write && args.scopeDir !== undefined) deny('使用独立临时目录的任务不能指定写入目录。请保留 repoWrite:false 并省略 scopeDir。');
   return write;
 }
 
@@ -109,15 +169,15 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         // Omitted means coordination with authority to delegate. Explicit
         // false is a user-imposed restriction inherited by all descendants.
         const repoWrite = usesRepository(args);
-        if (!org.inChiefChat || args.members || args.scopeDir) deny('自己接手时只传 text、resource 和 repoWrite');
+        if (!org.inChiefChat || args.members || args.scopeDir || args.followUp!==undefined) deny('自己接手时只传 text、resource 和 repoWrite');
         const task=store.createTask({waveId,projectId,assignee:actor.agentId,
           title:wave.goal,acceptanceCriteria:text,repoWrite,targetDir:args.repoWrite===true ? rootDir : null});
         store.setSetting('chiefTask:'+task.taskId,true);
         if (resource) store.setSetting('resource:'+task.taskId,resource);
         return {taskIds:[task.taskId],members:[requireModel(org,actor)]};
       }
-      const selected = selectMembers(org,args);
-      const focus = args.scopeDir===undefined ? undefined : narrowScope([rootDir],String(args.scopeDir));
+      const {selected,limits,previous}=assignmentPlan(org,actor,waveId,args);
+      const focus = limits.scopeDir===undefined ? undefined : narrowScope([rootDir],String(limits.scopeDir));
       addMembers(org,waveId,selected);
       const members = selected.map(m=>requireModel(org,store.getPrincipal(m.id)!,m.model));
       if (action==='review') {
@@ -125,7 +185,8 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
           const goal = (m.text ?? text) + (focus ? '\n关注目录 '+JSON.stringify(focus)+'。' : '');
           // Chief goes on with what there is, also when an answer fails.
           const {taskId} = store.createTask({waveId,projectId,assignee:m.id,title:goal,acceptanceCriteria:goal,
-            repoWrite:usesRepository({...args,scopeDir:undefined},m.repoWrite),required:false});
+            repoWrite:usesRepository({...limits,scopeDir:undefined},m.repoWrite),required:false});
+          if (previous) store.setSetting('previousDelivery:'+taskId,previous);
           store.setSetting('consult:'+taskId,{reviewer:members[i]});
           store.appendEvent('org.review_requested',{waveId,taskId,...members[i]});
           return taskId;
@@ -135,7 +196,8 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
       const tasks = selected.map(m=>{
         const goal = m.text ?? text;
         const {taskId} = store.createTask({waveId,projectId,title:goal,assignee:m.id,acceptanceCriteria:goal,
-          repoWrite:usesRepository(args,m.repoWrite),targetDir:focus ?? null});
+          repoWrite:usesRepository(limits,m.repoWrite),targetDir:focus ?? null});
+        if (previous) store.setSetting('previousDelivery:'+taskId,previous);
         if (resource) store.setSetting('resource:'+taskId,resource);
         if (focus) store.setSetting('narrowScope:'+taskId,focus);
         return taskId;

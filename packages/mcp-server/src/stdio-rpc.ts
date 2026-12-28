@@ -34,7 +34,7 @@ export function serve(input: Readable, output: Writable, backend: {
         send({ result: {
           protocolVersion: typeof version === 'string' && version ? version : '2024-11-05',
           capabilities: { tools: {} },
-          instructions: '只用列出的工具。协作传 agent 或 members 数组，成员可指定 id、adapter（GPT 用 codex-app-server，Gemini 用 agy-acp，Claude 用 claude-code）、model、effort。text 保留用户限制。等待时直接结束本轮，系统自动接续。',
+          instructions: '只用列出的工具。新派单传 agent 或 members 数组，显式跨目标接续可只传 followUp、action 和 text。成员可指定 id、adapter（GPT 用 codex-app-server，Gemini 用 agy-acp，Claude 用 claude-code）、model、effort。text 保留用户限制。等待时直接结束本轮，系统自动接续。',
           serverInfo: { name: 'agora-mcp-bridge', version: packageVersion },
         } });
       } else if (method === 'ping') {

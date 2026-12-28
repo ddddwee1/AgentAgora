@@ -209,7 +209,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       tools.delete(toolCallId);
       const diagnostic=typeof ev.output==='string' && ev.output.startsWith(ev.errorMessage??'') ?
         ev.output : ev.errorMessage ?? ev.output;
-      const reason=status==='error'?failureCategory(diagnostic,exitCode):undefined;
+      const reason=status==='error'?failureCategory(diagnostic,exitCode,toolName):undefined;
       const durationMs=current ? Math.max(0,ev.timestamp-current.startedAt):undefined;
       const providerStatus=ev.providerStatus??ev.status;
       const label=current?.label??toolName;
@@ -251,6 +251,10 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
   function persist(refusal?: Refusal) {
     if (task) {
       store.activity.delete(task.taskId);
+      if (attemptId && !outcomeUnknown && finalEv.type==='turn.completed') {
+        const {engineKind,model,effort}=bound.binding;
+        store.setSetting('attemptModel:'+attemptId,{engineKind,model,effort});
+      }
       if (lastCommand) store.setSetting('lastCommand:'+task.taskId,lastCommand);
     }
     if (outcomeUnknown) store.markInboxLeasesUnknown(turnId,'Turn finished with executionOutcomeUnknown');

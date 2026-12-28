@@ -37,7 +37,7 @@ export function recordProgress(store: WorkspaceStateStore, taskId: string | unde
 // Only these labels reach the timeline. Never retain a shell command, URL,
 // credential, file path, raw tool response or reasoning text for display.
 export function operation(name:string, input?:unknown) {
-  const tool = name.match(/^(?:Run mcp_agora_|agora::|mcp__agora__|Run )?(agora_(?:board|context|library|collaborate|check|commit|handoff|configure))$/)?.[1];
+  const tool = name.match(/^(?:Run mcp_agora_|mcp_agora_|agora::|mcp__agora__|Run )?(agora_(?:board|context|library|collaborate|check|commit|handoff|configure))$/)?.[1];
   if (tool) return tool;
   const raw=input && typeof input==='object' ? input as Record<string,unknown> : {};
   if (/^(?:read_file|view_file|Read|Glob|Grep|WebSearch|WebFetch)\b/i.test(name) || !raw.CommandLine && /^file /i.test(name)) return '查阅资料';
@@ -85,14 +85,44 @@ function diagnostic(value:unknown,depth=0):{code?:string;text:string} {
     return {text:value};
   }
   if(!value || typeof value!=='object') return {text:''};
+  if (Array.isArray(value)) return diagnostic(value[0],depth+1);
   const v=value as Record<string,unknown>;
   const code=typeof v.error==='string'?v.error:v.code;
   if(typeof code==='string') return {code,text:typeof v.message==='string'?v.message:code};
   return diagnostic(v.error??v.message??v.output??v.text??(Array.isArray(v.content)?v.content[0]:v.content),depth+1);
 }
 
-export function failureCategory(message?:unknown, exitCode?:number) {
+// Match known diagnostics, but never send a tool's own message, paths or
+// evidence IDs to subscribers. Older engines wrap MCP errors as plain text.
+const hints: [RegExp,string][] = [
+  [/只可查询当前任务的协作记录/, '需要正在执行的任务'],
+  [/该引用不可读或已失效|跨目标接续需要 Chief 直接委派/, '报告不在可读范围或已失效，请查 results'],
+  [/只有 Chief 能接续/, '仅 Chief 可跨目标接续直接委派'],
+  [/跨目标接续只能交给原成员/, '接续请省略 agent，沿用原成员'],
+  [/跨目标接续需要相同|followUp 只能关联/, 'followUp 需匹配原成员、任务类型和有效交付'],
+  [/reviewOf 需要/, 'reviewOf 需本目标的有效交付和独立评审人'],
+  [/使用独立临时目录的任务不能指定写入目录/, '临时目录与 scopeDir 冲突，请省略 scopeDir'],
+  [/不能扩大.*仓库写权限/, '接续或委派不能扩大仓库写权限'],
+  [/原写入目录已改变|写入范围必须在项目授权目录内|需要双方已授权的写入范围/, '目录已变化或超出授权范围'],
+  [/临时成员已绑定其他目标/, '原成员仍在另一目标中执行'],
+  [/旧交付的模型记录缺失/, '原模型不可用，请明确选择模型重新派单'],
+  [/跨目标接续沿用原模型|当前模型与指定值不符/, '指定模型与成员绑定不符'],
+  [/临时成员只接收所属目标/, '只能向同一目标的临时成员留言'],
+  [/只有用户与 Chief 的直接对话|仅在用户与 Chief 的直接对话/, '仅限与 Chief 的直接对话'],
+  [/直接审阅只可|仅可读取当前指定任务/, '独立审阅仅可读取指定材料'],
+  [/unknown tool:.*agora_/i, '工具名不匹配，请使用工具列表中的完整名称'],
+  [/不支持参数|已移除。.*本次调用未执行|应为 true 或 false/, '当前工具不支持该参数或参数类型'],
+];
+export function safeToolHint(reason:unknown) {
+  return hints.find(([,label])=>label===reason)?.[1];
+}
+
+export function failureCategory(message?:unknown, exitCode?:number, operation?:string) {
   const {code,text}=diagnostic(message);
+  if (operation?.startsWith('agora_')) {
+    const hint=hints.find(([pattern])=>pattern.test(text.slice(0,2048)))?.[1];
+    if (hint) return hint;
+  }
   if (code==='DOCUMENT_EXISTS') return '文档重名';
   if (code==='POLICY_FORBIDDEN') return '权限受限';
   if (code?.startsWith('INVALID_')) return '参数不符';

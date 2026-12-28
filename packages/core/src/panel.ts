@@ -1,3 +1,4 @@
+import { safeToolHint } from './runtime/progress.js';
 import type { AgoraOrchestrator } from './orchestrator.js';
 import { required } from './support.js';
 import { readSources } from './library.js';
@@ -16,8 +17,11 @@ const labelOf=(v:unknown)=>states[String(v)]??String(v);
 function line(type:string, data:Record<string,unknown>, local:boolean) {
   switch (type) {
     case 'task.updated': return '任务状态 · '+labelOf(data.status);
-    case 'turn.tool_completed': return (local?data.toolName:'工具')+' · '+data.status+
-      (typeof data.exitCode==='number'?' · 退出码 '+data.exitCode:'');
+    case 'turn.tool_completed': {
+      const hint=safeToolHint(data.reason);
+      const name=local || data.toolName==='agora_context' || data.toolName==='agora_collaborate' ? data.toolName : '工具';
+      return name+' · '+(hint ?? data.status)+(typeof data.exitCode==='number'?' · 退出码 '+data.exitCode:'');
+    }
     case 'reconciliation.required': return '执行中断，待确认停止';
     case 'reconciliation.completed': return data.again===false?'已确认停止':'已确认停止，任务继续';
     case 'approval.answered': return '引擎申请执行 · '+labelOf(data.decision)+(local?' · '+String(data.summary).split('\n',1)[0]:'');

@@ -4,6 +4,9 @@ import type { StoredDependency, StoredTask } from './records.js';
 import { randomUUID } from 'node:crypto';
 import { SqlStore, type Input, type Patch } from './sql-store.js';
 
+export type ReportReader = StoredTask | { chiefId: string };
+export type PreviousDelivery = { taskId:string; evidenceRef:string };
+
 export abstract class DependenciesStore extends SqlStore {
   // One coherent read per dispatch gate, including dependencies adopted in prior turns.
   // A changed attempt can invalidate even a result omitted from the warm prompt.
@@ -17,23 +20,40 @@ export abstract class DependenciesStore extends SqlStore {
     return this.versions(ids,args);
   }
 
-  readableVersions(reader: StoredTask, ref?: string, currentOnly=false) {
-    // Private consultations stay with their requester.
-    return this.versions(`SELECT t.task_id AS id FROM tasks t WHERE t.workspace_id=? AND t.status='succeeded'
+  // A task number in history grants no access by itself. A direct assignment
+  // is proved by its parent or the durable receipt of a Chief chat assignment.
+  readableVersions(reader: ReportReader, ref?: string, currentOnly=false) {
+    const task='taskId' in reader ? reader : undefined;
+    const agentId='chiefId' in reader ? reader.chiefId : reader.assignee;
+    const principal=this.one('principals',{agentId});
+    const chief=!currentOnly && principal?.role==='chief' && principal.active ? agentId : null;
+    const wave=task?.waveId ?? null;
+    const own=!currentOnly && !principal?.ownerWaveId && (task || chief) ? agentId : null;
+    const previous=task && !currentOnly ? this.getSetting<PreviousDelivery>('previousDelivery:'+task.taskId) : undefined;
+    const rows=this.versions(`SELECT t.task_id AS id FROM tasks t WHERE t.workspace_id=? AND t.status='succeeded'
         AND (? IS NULL OR t.task_id=(SELECT task_id FROM artifacts WHERE workspace_id=t.workspace_id AND artifact_id=?))
-        AND (((t.wave_id=? OR t.assignee=?)
+        AND (((t.wave_id=? OR t.assignee=? OR (t.task_id=? AND t.assignee=?)
+              OR (? IS NOT NULL AND (
+                EXISTS (SELECT 1 FROM tasks owner WHERE owner.workspace_id=t.workspace_id
+                  AND owner.wave_id=t.wave_id AND owner.task_id=json_extract(t.helper_json,'$.parent')
+                  AND owner.assignee=?)
+                OR t.task_id IN (SELECT ids.value FROM idempotency_keys k, json_each(k.response_json,'$.taskIds') ids
+                  WHERE k.workspace_id=? AND k.actor_key=? AND k.command_type='collaborate.start'))))
               AND NOT EXISTS (SELECT 1 FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='consult:' || t.task_id))
           OR (t.wave_id=? AND json_extract(t.helper_json,'$.parent')=?
               AND EXISTS (SELECT 1 FROM dependencies WHERE workspace_id=t.workspace_id
                 AND requester_task_id=? AND target_task_id=t.task_id AND stage='adopted')))`,
-      [this.workspaceId,ref ?? null,ref ?? null,reader.waveId,
-       currentOnly || this.one('principals',{agentId:reader.assignee})?.ownerWaveId ? null : reader.assignee,
-       reader.waveId,reader.taskId,reader.taskId]);
+      [this.workspaceId,ref ?? null,ref ?? null,wave,own,previous?.taskId??null,agentId,
+        chief,chief,this.workspaceId,chief && 'agent:'+chief,wave,task?.taskId??null,task?.taskId??null]);
+    // A continuation grants its worker one exact artifact, never a replacement
+    // report or the rest of the previous goal.
+    return previous ? rows.filter(r=>r.id!==previous.taskId || r.artifact===previous.evidenceRef) : rows;
   }
 
   private versions(ids: string, args: (string | number | null)[]) {
     return this.db.prepare(`WITH targets AS (${ids})
-      SELECT x.id, t.assignee AS author, t.status, t.revision, a.artifact_id AS artifact, a.version_ref AS version,
+      SELECT x.id, t.assignee AS author, t.status, t.revision, t.wave_id AS wave,
+        json_extract(t.helper_json,'$.action') AS action, t.repo_write AS repo_write, a.artifact_id AS artifact, a.version_ref AS version,
         a.verdict,
         (SELECT value FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='assessment:' || a.attempt_id) AS assessment,
         EXISTS(SELECT 1 FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='localPass:' || a.attempt_id AND value='true') AS local_passed,

@@ -27,6 +27,7 @@ function roleInstructions(principal: AgentPrincipal, custom?: string): string {
     '保留已有改动。仅清理本任务资源。推送、创建 PR、覆盖或丢弃改动须明确授权。',
     '优先自办，协作有益时复用已有成员。遵守指定人数、型号、分工和复审要求。派出的协作会等到结果并自动接续。',
     '完成全部要求再给最终交付，区分已测、未测、失败和待完成项。独立评审须有他人意见。',
+    principal.role === 'chief' && '续做旧目标先用 agora_context(view=results) 查自己和直接委派的报告。用 followUp 指定旧 taskId 接续原成员及模型，不能靠重用名字选择模型。新派单按需在 members 显式指定模型。',
     principal.role === 'chief' && '跨会话文档按需用 agora_board 保存到 .agora/artifacts/，路径仅供成员交接。',
     '共享文档用 agora_board 读取，勿跨会话引用引擎私有目录。',
   ].filter(Boolean).join('\n');
@@ -295,7 +296,8 @@ export class SessionRegistry {
         '你是独立审阅者 ' + freshPrincipal.agentId + '。按指定材料评审，必要时独立核实影响结论的事实。回复 Chief 阻塞问题、最小改进建议和未验证项，无需派单或复述草案。'
       ].filter(Boolean).join('\n') : roleInstructions(freshPrincipal, binding.systemPrompt),
       contextTaskId && !isConsultTask && '任务中进度不算交付。未完请在本轮继续做，确需换轮用 agora_collaborate(action=continue,text=下一步)，受阻用 blocked 提问，先由委派人答复。涉及用户决策或授权须逐级询问，不能代替用户同意。taskIds 仅确认派单。只有 agora_context(view=tasks) 返回 phase=running 才能报告已启动。必要结果会自动送达，勿轮询。',
-      !isConsultTask && '独立任务分次派单，谁先交付就先推进，不追加 wait。仅联合验收等确有依赖时一起等。复用同版本调查、构建和检查，复审聚焦改动与遗留风险。共享资源按需声明，别名勿含敏感信息。按文件分工，共用文件先约定一人整合。scopeDir 相同可并行，父子目录排队。远端实验和临时构建传 repoWrite:false。',
+      !isConsultTask && '独立任务分次派单，谁先交付就先推进，不追加 wait。仅联合验收等确有依赖时一起等。复用同版本调查、构建和检查，复审聚焦改动与遗留风险。共享资源按需声明，别名勿含敏感信息。按文件分工，共用文件先约定一人整合。scopeDir 相同可并行，父子目录排队。远端实验和临时构建传 repoWrite:false，省略 scopeDir。',
+      binding.engineKind==='agy-acp' && !isConsultTask && '下文的 agora_ 工具名是简称。调用时使用当前工具列表里的完整名称（含 MCP 前缀），例如 mcp_agora_agora_collaborate。',
       task && writeDir &&
         '授权本地提交用 agora_commit，直接列文件，无需 git add。已获授权并逐项核对本轮前的改动时加 includeExisting:true。不得夹带无关改动。子仓库用 scopeDir 指到仓库根目录。',
       task?.helper?.focusDir && '关注目录 '+JSON.stringify(task.helper.focusDir)+'。',

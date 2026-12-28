@@ -3,7 +3,7 @@ import { RevisionConflictError } from '../errors.js';
 import { deny, invalid, required, validName } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
-import { addMembers, selectMembers, requestedResource, requireModel, startAssignment, usesRepository } from '../org/staffing.js';
+import { addMembers, assignmentPlan, selectMembers, requestedResource, requireModel, startAssignment, usesRepository } from '../org/staffing.js';
 import { delegatedScope, givesOpinion, narrowScope } from './write-scope.js';
 import { findTargetTaskInvalidation, visibleResults } from '../waitgroup/waitgroup-engine.js';
 
@@ -54,6 +54,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   const parent = active && store.getTask(active.taskId);
   const action = String(args.action);
   if (!actions.includes(action)) invalid('INVALID_ACTION','未知协作操作，可用 '+actions.join('、'));
+  if (args.followUp!==undefined && !['delegate','review'].includes(action))
+    invalid('INVALID_ARGUMENT','followUp 只能用于 delegate 或 review');
   if (args.reviewOf!==undefined && (!active || action!=='review' || args.followUp!==undefined))
     invalid('INVALID_ARGUMENT','reviewOf 仅用于执行中的独立评审，请勿同时使用 followUp');
   if (args.localOnly!==undefined && (!active || action!=='link' || typeof args.localOnly!=='boolean'))
@@ -160,7 +162,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       if (action !== 'review' && action !== 'delegate') invalid('INVALID_ACTION','未知协作操作');
       const write = action === 'delegate';
       const text = messageText(args);
-      const selected = selectMembers(org,args);
+      const {selected,limits,previous}=assignmentPlan(org,actor,waveId,args,parent);
       const ancestry = new Set<string>();
       for (let t: StoredTask | null = parent; t;) {
         if (ancestry.has(t.assignee)) deny('检测到协作循环');
@@ -183,8 +185,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
           deny('reviewOf 需要本目标内可读的有效交付，评审人必须独立。用 view=results 查看 taskId。');
       }
       const reviewOf = reviewed && {taskId:reviewed.taskId,evidenceRef:reviewed.evidenceRef,author:String(reviewed.author)};
-      const prior = typeof args.followUp==='string' && store.getTask(args.followUp);
-      if (args.followUp!==undefined && (!prior || members.length!==1 || !prior.helper ||
+      const prior = !previous && typeof args.followUp==='string' && store.getTask(args.followUp);
+      if (!previous && args.followUp!==undefined && (!prior || members.length!==1 || !prior.helper ||
           prior.waveId!==waveId || prior.helper.action!==action ||
           prior.assignee!==members[0]!.agentId || prior.status!=='succeeded' ||
           !(prior.helper.parent===taskId && prior.helper.parentRevision===parent.revision ||
@@ -192,9 +194,9 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
           findTargetTaskInvalidation(store,prior.taskId)))
         deny('followUp 只能关联自己在本目标派给同一成员的同类有效交付。独立评审请去掉 followUp，传 reviewOf=被审任务编号。');
       const tasks = members.map((m,index) => {
-        const repoWrite = usesRepository(focus ? {...args,scopeDir:undefined}:args,selected[index]!.repoWrite,
+        const repoWrite = usesRepository(focus ? {...limits,scopeDir:undefined}:limits,selected[index]!.repoWrite,
           parent.repoWrite!==false && !(write && opinion));
-        const targetDir = write && repoWrite ? delegatedScope(store, actor, parent, m, args.scopeDir) : null;
+        const targetDir = write && repoWrite ? delegatedScope(store, actor, parent, m, limits.scopeDir) : null;
         const goal = selected[index]!.text ?? text;
         const interrupted = store.listTasks({waveId,status:'failed'}).filter(t=>
           t.helper?.parent===taskId && !!t.helper.replacement);
@@ -230,9 +232,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
           helper: { parent: taskId, parentRevision: parent.revision, action,
             background: true, batchId: commandId, ...(focus && {focusDir:focus}), ...(reviewOf && {reviewOf}), ...follow },
           assignee: m.agentId, repoWrite });
+        if (previous) store.setSetting('previousDelivery:'+task.taskId,previous);
         if (returned) store.updateTask(returned.taskId,{helper:{...returned.helper!, replacement:task.taskId}});
         if (request) store.setSetting('resource:'+task.taskId,request);
-        if (targetDir && (args.scopeDir || targetDir !== rootDir)) store.setSetting('narrowScope:' + task.taskId, targetDir);
+        if (targetDir && (limits.scopeDir || targetDir !== rootDir)) store.setSetting('narrowScope:' + task.taskId, targetDir);
         return task;
       });
       return { waiting:false, next:'已派单。可继续其他工作或结束本轮，结果会自动送达。仅需合并等待时使用 wait。',

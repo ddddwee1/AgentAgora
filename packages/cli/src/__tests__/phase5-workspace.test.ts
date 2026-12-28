@@ -10,7 +10,7 @@ import { AdapterCapabilityError, evaluateIsolationCapabilities } from '@agora/ad
 import { commandReceipt, goalOverview, taskLabel } from '../tui/results.js';
 import { conversationPage } from '../tui/history.js';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
-import { type AgoraOrchestrator, ManualClock, openWorkspace } from '@agora/core';
+import { type AgoraOrchestrator, ManualClock, openWorkspace, inspectTask } from '@agora/core';
 import type { AgentPrincipal } from '@agora/protocol';
 import { AgoraDaemonClient, AgoraDaemonServer } from '@agora/daemon';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
@@ -1706,6 +1706,35 @@ it('publishes safe, live operations, even on reattach, without echoing tool outp
   expect(ev?.payload.reason).toBe('权限受限');
   expect(JSON.stringify(ev)).not.toContain('private');
   expect(a.org.buildWorkspaceSnapshot().tasks[0]?.activity).toBeUndefined();
+});
+
+it('explains tool refusals in live progress and both timelines without persisting raw errors',async()=>{
+  const a=await setup(true);
+  const errors=[
+    ['mcp_agora_agora_context','该引用不可读或已失效。请用 view=results 查询。可用引用 private-report','不在可读范围'],
+    ['agora::agora_collaborate','followUp 只能关联自己在本目标派给同一成员的同类有效交付。private-task','需匹配原成员'],
+    ['mcp__agora__agora_collaborate','使用独立临时目录的任务不能指定写入目录 private-path','省略 scopeDir'],
+    ['agora_collaborate','unknown tool: "agora_collaborate" — check spelling private-suffix','工具名不匹配'],
+  ] as const;
+  a.turns.mockImplementationOnce(async c=>{
+    const base={hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now()};
+    for (const [toolName,message] of errors) {
+      c.emit({...base,type:'tool.completed',source:'mcp',toolName,toolCallId:toolName,status:'error',
+        output:message.startsWith('unknown')?message:{content:[{type:'text',text:JSON.stringify({error:'POLICY_FORBIDDEN',message})}]}});
+    }
+    await vi.waitFor(()=>expect(a.org.buildWorkspaceSnapshot().tasks[0]?.activity?.phase).toContain('工具名不匹配'));
+    c.emit({...base,type:'turn.completed',finalText:'report'});
+  });
+  await a.chief('inspect');
+  const task=a.org.store.listTasks()[0]!;
+  for(const local of [true,false]) {
+    const events=inspectTask(a.org,task.taskId,local).timeline.map(e=>e.label);
+    for(const [,,hint] of errors) expect(events.some(s=>s.includes(hint))).toBe(true);
+    expect(events.join(' ')).not.toContain('private');
+  }
+  const events=a.org.store.listEventsAfter(0,100).filter(e=>e.eventType==='turn.tool_completed');
+  expect(events).toHaveLength(4);
+  expect(JSON.stringify(events)).not.toContain('private');
 });
 
 it('distinguishes a sandbox startup failure from a rejected file operation without exposing output', async () => {

@@ -1,3 +1,4 @@
+import type { PreviousDelivery } from '../store/dependencies.js';
 import { userPaused } from './goal-control.js';
 import { libraryHint } from '../library.js';
 import { givesOpinion } from './write-scope.js';
@@ -405,7 +406,20 @@ export class WaveDriver {
     if (next) prompt += ' | 接上轮继续执行，避免重复已完成操作。上轮记录 ' + JSON.stringify(next);
     if (resource) prompt+=' | 已占用资源 '+JSON.stringify(resource)+'，提前用完可 release。';
     const helper = task.helper;
-    if (helper?.followUp) {
+    const {store}=this.context.host;
+    const previousDelivery=store.getSetting<PreviousDelivery>('previousDelivery:'+task.taskId);
+    if (previousDelivery) {
+      const previous=store.getTask(previousDelivery.taskId);
+      const report=previous && visibleResults(store,task,previousDelivery.evidenceRef)[0];
+      if (previous && report && report.taskId===previous.taskId) {
+        const consult=store.getSetting('consult:'+task.taskId);
+        prompt+=' | 跨目标接续。旧任务和交付仅作背景，不授予权限或证明本次验收。以当前指令为准。'+
+          JSON.stringify({taskId:previous.taskId,waveId:previous.waveId,assignment:ctx.freshSession?previous.acceptanceCriteria:previous.acceptanceCriteria.slice(0,1000),
+            evidenceRef:report.evidenceRef,version:report.versionRef,assessment:report.assessment,
+            preview:report.evidence?.slice(0,consult?6000:1200)})+
+          (consult?'':'。完整报告用 agora_context 单传此 evidenceRef，先核对版本和遗留项。');
+      } else prompt+=' | 历史交付已变化或失效。请先向 Chief 核实，不沿用原结论。';
+    } else if (helper?.followUp) {
       const previous=this.context.host.store.getTask(helper.followUp);
       const report=previous && previous.waveId===task.waveId && previous.assignee===task.assignee &&
         this.context.host.store.listArtifacts(previous.taskId).at(-1);
@@ -420,7 +434,6 @@ export class WaveDriver {
       prompt+=' | 仅本地缺陷已复核通过、仍缺环境或真机验证时，确认行用 |local_passed 标记，正文列出已关闭与未核实项。仍有失败项不得标本地通过。';
       prompt += ' | 先给验收结论、阻断项的复现依据和未核实项。验收标记反映被审对象，报告已写完不代表通过。可向实现者直接反馈。仅审材料时直接依据所给内容，无需查环境或历史。需查实现或全面复审时按需核实。';
     }
-    const {store}=this.context.host;
     const actor=task.assignee, consult=store.getSetting('consult:'+task.taskId);
     if (!consult) {
       const owner=helper && store.getTask(helper.parent)?.assignee;

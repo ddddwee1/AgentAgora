@@ -277,6 +277,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ...(task.resource ? ['资源  ' + task.resource.name + ' · ' + (task.resource.access==='shared'?'共享':'独占') +
       (task.resource.held?' · 占用中':' · 未占用')] : []),
     ...(task.parentTaskId ? ['上级任务  '+task.parentTaskId] : []),
+    ...(task.followUp ? ['上次交付  '+task.followUp] : []),
     ...(task.repoWrite === false ? ['不改本地仓库 · 独立临时目录'] : []),
     ...(task.status === 'running' && state.activity?.[task.assignee] ? [
       '进展  ' + state.activity[task.assignee]!.phase + ' · 上次进展 ' + Math.max(0, Math.floor((now - state.activity[task.assignee]!.at) / 1000)) + ' 秒前'] : []),
