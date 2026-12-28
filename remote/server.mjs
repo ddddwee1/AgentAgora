@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { auth } from './auth.mjs';
@@ -14,7 +15,7 @@ const ASSETS = [
   ['/show.js', 'show.js', 'text/javascript'],
   ['/format.js', 'format.js', 'text/javascript'],
   ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'],
-  ['/markdown.js', 'markdown.js', 'text/javascript'], ['/marked.js', import.meta.resolve('marked'), 'text/javascript'],
+  ['/markdown.js', 'markdown.js', 'text/javascript'], ['/marked.js', pathToFileURL(createRequire(import.meta.url).resolve('marked')).href, 'text/javascript'],
   ['/style.css', 'style.css', 'text/css'], ['/mark.svg', 'mark.svg', 'image/svg+xml'],
   ['/sw.js', 'sw.js', 'text/javascript'],
 ];

@@ -1,24 +1,27 @@
-// A member added under its bare name, as `agora worker add <project> <name>` does, can be named in a submission.
-import { describe, expect, it } from 'vitest';
+// A member named in a submission: by its whole name, or by the last part of a name like `main/gpt`.
+import { describe, expect, it, vi } from 'vitest';
 import { UserWorkspace } from '../workspace.js';
-import { makeGitWorkspace } from './reliability-fixtures.js';
+import { addWorker, makeGitWorkspace } from './reliability-fixtures.js';
 
 describe('naming the member of a submission', () => {
-  it('finds a member by its bare name and one from the configuration by its short name', async () => {
-    const assignees: string[] = [];
-    const env = makeGitWorkspace({ onTurn: async (turn) => {
-      const task = env.org.store.listTasks().find((t) => t.status === 'running')!;
-      assignees.push(task.assignee);
-      turn.emit({ type: 'turn.completed', hostSessionId: turn.hostSessionId, turnId: turn.turnId,
-        finalText: 'Done.\n[[agora:done:' + task.taskId + '|passed]]', timestamp: 1 });
-    } });
-    const pm = env.org.policyGate.projectCoordinator('core');
-    env.org.topologyManager.createWorker(pm, 'add-bare', { agentId: 'bare', projectId: 'core' });
+  it('finds a member by its whole name and one named by Chief by its short name', async () => {
+    const env = makeGitWorkspace();
+    addWorker(env.org, 'bare');
+    addWorker(env.org, 'main/named');
+    vi.spyOn(env.org, 'isAgentBusy').mockReturnValue(true);
+    const told: string[] = [];
+    vi.spyOn(env.org, 'intervene').mockImplementation(async (_actor, agentId, text) => {
+      told.push(agentId + ': ' + text);
+      return { status: 'accepted' } as never;
+    });
     const user = new UserWorkspace(env.org);
-    await user.submit('user:cli', 'one', { text: 'check it', projectId: 'core', worker: 'bare' });
-    await user.submit('user:cli', 'two', { text: 'check it', projectId: 'core', worker: 'named' });
-    expect(assignees).toEqual(['bare', 'core/named']);
-    await expect(user.submit('user:cli', 'three', { text: 'check it', projectId: 'core', worker: 'nobody' }))
-      .rejects.toThrow('请指定一位本项目的活跃成员');
+    await user.submit('user:cli', 'one', { text: '@bare check it' });
+    await user.submit('user:cli', 'two', { text: '@named check it' });
+    await user.submit('user:cli', 'three', { text: '@main/named check it' });
+    expect(told).toEqual(['bare: check it', 'main/named: check it', 'main/named: check it']);
+    await expect(user.submit('user:cli', 'four', { text: '@nobody check it' })).rejects.toMatchObject({ code: 'AMBIGUOUS_MEMBER' });
+    addWorker(env.org, 'other/named');
+    await expect(user.submit('user:cli', 'five', { text: '@named check it' })).rejects.toMatchObject({ code: 'AMBIGUOUS_MEMBER' });
+    expect(told).toHaveLength(3);
   });
 });

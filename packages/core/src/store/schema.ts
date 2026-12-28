@@ -1,15 +1,8 @@
-import type { WorktreeOperationPhase } from './records.js';
-
-// Keep the scheduler query and its partial index identical, including uncertain operations.
-export const openWorktreePhases = ['prepared_intent', 'executing', 'verifying', 'unknown'] as const satisfies readonly WorktreeOperationPhase[];
-export const openWorktreePredicate = "phase IN ('" + openWorktreePhases.join("','") + "')";
-
 // One definition drives DDL, field projection and the SQLite codecs. Column order
 // matches existing files. Only declared columns are visible through the store.
 const text = 'TEXT NOT NULL', integer = 'INTEGER NOT NULL';
 const optionalText = 'TEXT', optionalInt = 'INTEGER';
 const zero = integer + ' DEFAULT 0', one = integer + ' DEFAULT 1';
-const emptyList = text + " DEFAULT '[]'";
 const timestamps = { created_at: integer, updated_at: integer };
 const nativeFields = { connection_instance_id: text, connection_generation: integer, turn_id: text, native_request_id_json: text };
 
@@ -34,14 +27,14 @@ export const schema = {
   principals: table('agent_id', {
     workspace_id: text, agent_id: text, role: text, project_id: optionalText, generation: integer,
     allowed_scopes_json: text, file_scope_json: text, active: one,
-    tenure: text + " DEFAULT 'persistent'", owner_wave_id: optionalText, project_epoch: one,
+    tenure: text + " DEFAULT 'persistent'", owner_wave_id: optionalText,
   }),
   waves: table('wave_id', {
     wave_id: text, workspace_id: text, goal: text, status: text, active_duration_ms: zero,
     active_interval_started_at: optionalInt, total_turns_used: zero, cancelled_by_user: zero, ...timestamps,
   }),
   tasks: table('task_id', {
-    task_id: text, wave_id: text, workspace_id: text, project_id: text, project_epoch: one, title: text, required: one,
+    task_id: text, wave_id: text, workspace_id: text, project_id: text, title: text, required: one,
     assignee: text, acceptance_criteria: text, status: text, pre_pause_status: optionalText,
     paused_at: optionalInt, revision: one, target_dir: optionalText, ...timestamps,
     repo_write: one, helper_json: optionalText,
@@ -72,14 +65,14 @@ export const schema = {
   }),
   artifacts: table('artifact_id', {
     artifact_id: text, workspace_id: text, task_id: text, attempt_id: text, kind: text, version_ref: text,
-    evidence: optionalText, checks_passed: optionalInt, verdict: text, verdict_by: optionalText,
+    evidence: optionalText, verdict: text, verdict_by: optionalText,
     verdict_note: optionalText, created_at: integer,
   }),
   execution_intents: table('intent_id', {
     intent_id: text, workspace_id: text, task_id: text, attempt_id: text, target_dir: optionalText,
-    write_generation: integer, pid: optionalInt, host_session_id: optionalText,
+    write_generation: integer, host_session_id: optionalText,
     connection_instance_id: optionalText, connection_generation: optionalInt, native_session_id: optionalText,
-    status: text, stop_evidence: "TEXT NOT NULL DEFAULT 'unknown'", workspace_digest_before: optionalText,
+    status: text, stop_evidence: "TEXT NOT NULL DEFAULT 'unknown'",
     ...timestamps,
   }),
   directory_write_generations: table('target_dir', {
@@ -89,21 +82,11 @@ export const schema = {
     workspace_id: text, target_dir: text, write_generation: integer, intent_id: text, attempt_id: text,
     task_id: text, holder_agent_id: text, status: text, acquired_at: integer, updated_at: integer,
   }),
-  approvals: table('approval_id', {
-    approval_id: text, workspace_id: text, target_kind: text, attempt_id: optionalText,
-    host_session_id: optionalText, connection_instance_id: optionalText, connection_generation: optionalInt,
-    turn_id: optionalText, native_request_id_json: optionalText, summary: text,
-    options_json: text, decision_state: text, decision_json: optionalText, decided_by: optionalText,
-    delivery_state: text, expires_at: optionalInt, ...timestamps,
-  }),
   user_inputs: table('input_id', {
     input_id: text, workspace_id: text, wave_id: optionalText, task_id: text, attempt_id: text,
     host_session_id: text, ...nativeFields, is_blocking: integer, questions_json: text, status: text,
     answers_json: optionalText, answered_by: optionalText, consumed: zero, delivered_attempt_id: optionalText,
     expires_at: optionalInt, ...timestamps,
-  }),
-  org_reorgs: table('reorg_id', {
-    workspace_id: text, reorg_id: text, phase: text, record_json: text, ...timestamps,
   }),
   channel_messages: table('message_id', {
     message_id: text, workspace_id: text, scope_id: text, from_actor: text, to_actor: optionalText, body: text,
@@ -122,9 +105,7 @@ export const schema = {
     event_type: text, payload_json: text, created_at: integer,
   }),
   projects: table('project_id', {
-    workspace_id: text, project_id: text, name: text, root_dir: text, pm_agent_id: text, status: text,
-    epoch: one, epoch_started_seq: zero, focus_paths_json: emptyList, lineage_json: optionalText,
-    ...timestamps,
+    workspace_id: text, project_id: text, name: text, root_dir: text, epoch: one, ...timestamps,
   }),
   workspace_settings: table('key', {
     workspace_id: text, key: text, value: text,
@@ -135,22 +116,6 @@ export const schema = {
   session_checkpoints: table('host_session_id', {
     workspace_id: text, host_session_id: text, agent_id: text, engine_kind: text, native_session_id: text,
     principal_generation: integer, last_task_id: optionalText, cwd: optionalText, updated_at: integer,
-  }),
-  worktrees: table('worktree_id', {
-    worktree_id: text, workspace_id: text, project_id: text, task_id: text, agent_id: text, repo_root: text,
-    worktree_path: text, branch_name: text, base_commit_sha: text, head_commit_sha: optionalText,
-    merged_into_commit_sha: optionalText, conflicted_files_json: emptyList, status: text, ...timestamps,
-  }),
-  worktree_operation_intents: table('intent_id', {
-    intent_id: text, workspace_id: text, operation_type: text, worktree_id: text, task_id: text,
-    project_id: text, target_dir: text, write_generation: integer, holder_agent_id: text,
-    original_branch: optionalText, original_head_sha: optionalText, approved_sha: optionalText,
-    target_version: optionalText, phase: text, outcome_note: optionalText,
-    actor_key: optionalText, command_id: optionalText,
-    source_target_dir: optionalText, source_write_generation: optionalInt,
-    command_type: optionalText, payload_hash: optionalText, post_merge_checks_passed: optionalInt,
-    deps_receipt: optionalText, process_pid: optionalInt, process_stopped: one,
-    ...timestamps,
   }),
   inbox_deliveries: table('message_id, recipient_agent_id', {
     message_id: text, workspace_id: text, recipient_agent_id: text, generation: integer,
@@ -177,10 +142,6 @@ export const indexes = `
   CREATE INDEX IF NOT EXISTS idx_deps_target ON dependencies(workspace_id, target_task_id);
   CREATE INDEX IF NOT EXISTS idx_artifacts_latest ON artifacts(workspace_id, task_id, created_at);
   CREATE INDEX IF NOT EXISTS idx_deps_wg ON dependencies(workspace_id, wait_group_id);
-  CREATE INDEX IF NOT EXISTS idx_wt_ops_open ON worktree_operation_intents(workspace_id, created_at) WHERE ${openWorktreePredicate};
-  CREATE INDEX IF NOT EXISTS idx_worktrees_task ON worktrees(workspace_id, task_id, status);
-  CREATE INDEX IF NOT EXISTS idx_wt_op_intents_wt ON worktree_operation_intents(workspace_id, worktree_id, phase);
-  CREATE INDEX IF NOT EXISTS idx_wt_op_intents_idem ON worktree_operation_intents(workspace_id, actor_key, command_id, phase);
   CREATE INDEX IF NOT EXISTS idx_inbox_recipient_status ON inbox_deliveries(workspace_id, recipient_agent_id, status);
   CREATE INDEX IF NOT EXISTS idx_inbox_attempt ON inbox_deliveries(workspace_id, lease_attempt_id);
   CREATE INDEX IF NOT EXISTS idx_inbox_turn_lease ON inbox_deliveries(workspace_id, turn_lease);

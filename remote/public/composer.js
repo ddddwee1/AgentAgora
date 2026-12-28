@@ -6,7 +6,7 @@ export const tidy = (text) => text.trim().includes('\n') && !/^\s*[@/]/.test(tex
 export function chatDestination(nodes, selected, mode, text) {
   const auto = mode === 'auto';
   const mention = auto && /^@(\S+)\s/.exec(text.trimStart())?.[1]?.toLowerCase();
-  let target = mode === 'setup' ? 'chief' : selected;
+  let target = selected;
   if (mention) {
     const active = nodes.filter(n => n.active);
     const exact = active.find(n => n.agentId.toLowerCase() === mention);
@@ -46,10 +46,10 @@ export function search(entries, query) {
   return entries.map((entry) => [rank(entry), entry]).filter(([at]) => at >= 0).sort(([a], [b]) => a - b).map(([, entry]) => entry);
 }
 
-// Commands that only read. Any other one asks before it runs.
-const READING = [['status'], ['help'], ['changes'], ['model', 'list'], ['model', 'catalog'], ['worktree', 'list'],
-  ['kb', 'search'], ['kb', 'show'], ['library', 'sources'], ['library', 'list'], ['library', 'search'], ['library', 'read'], ['task', 'report'], ['wave', 'status']];
-export const onlyReads = (words) => !words.includes('--wave') && READING.some((start) => start.every((word, i) => words[i] === word));
+// Commands that only read. Any other one asks before it runs. Alone, a commit lists the changes and a model lists the models.
+const READING = [['status'], ['help'], ['model', 'catalog'], ['kb', 'search'], ['kb', 'show']];
+export const onlyReads = (words) => (words.length === 1 && ['commit', 'model'].includes(words[0])) ||
+  READING.some((start) => start.every((word, i) => words[i] === word));
 
 // The keyboard owns deletion, IME composition, undo and newline insertion.
 // Only an unmodified desktop Enter is a submit shortcut.

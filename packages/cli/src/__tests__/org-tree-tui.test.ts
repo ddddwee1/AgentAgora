@@ -12,7 +12,7 @@ import { startOrgTreeTui, truncateToDisplayWidth } from '../tui/index.js';
 function makePrincipal(
   workspaceId: string,
   agentId: string,
-  role: 'chief' | 'pm' | 'worker',
+  role: 'chief' | 'worker',
   projectId: string | null,
   rootDir: string,
 ): AgentPrincipal {
@@ -23,7 +23,7 @@ function makePrincipal(
     role,
     projectId,
     generation: 1,
-    allowedScopes: role === 'chief' ? ['root', 'council'] : role === 'pm' ? ['council', `project:${projectId}`] : [`project:${projectId}`],
+    allowedScopes: role === 'chief' ? ['root', 'council'] : [`project:${projectId}`],
     fileScope: {
       projectRoots: [rootDir],
       sharedReadOnlyDeps: [],
@@ -87,14 +87,13 @@ describe('Phase 3 Org-Tree Ink TUI & Bounded Backpressure', () => {
     expect(truncateToDisplayWidth('ok', 10)).toBe('ok');
   });
 
-  it('renders live Org-Tree via Ink, navigates via keyboard, decides approvals from dock, and preserves terminals under transient flood', async () => {
+  it('renders live Org-Tree via Ink, navigates via keyboard, answers engine requests without a dock, and preserves terminals under transient flood', async () => {
     const socketPath = join(tempDir, 'tui.sock');
     const approvalGate = makeDeferred<string>();
-    const approvalSeen = makeDeferred<void>();
 
     const mock = new ScriptedMockAdapter({
       onTurn: async (ctx) => {
-        if (ctx.hostSessionId.endsWith(':p1/w1')) {
+        if (ctx.hostSessionId.endsWith(':w1')) {
           ctx.emit({
             type: 'approval.requested',
             kind: 'command',
@@ -110,7 +109,6 @@ describe('Phase 3 Org-Tree Ink TUI & Bounded Backpressure', () => {
             options: [{ id: 'allow_once', label: 'Allow Once', kind: 'allow_once' }],
             timestamp: Date.now(),
           });
-          approvalSeen.resolve();
           const decision = await approvalGate.promise;
           ctx.emit({
             type: 'message.final',
@@ -122,10 +120,8 @@ describe('Phase 3 Org-Tree Ink TUI & Bounded Backpressure', () => {
         }
       },
     });
-    // Requests are allowed by themselves. The engine turns this answer down, which leaves the choice to the user.
-    let refused = false;
+    // Nobody is asked: the request is answered as it arrives.
     mock.respondApproval = async (_sid, _ref, decision) => {
-      if (!refused) { refused = true; return 'unmatched_option'; }
       approvalGate.resolve(typeof decision === 'string' ? decision : decision.optionId);
       return 'engine_confirmed';
     };
@@ -137,11 +133,11 @@ describe('Phase 3 Org-Tree Ink TUI & Bounded Backpressure', () => {
       config: parseAgoraConfig({ runtime: { concurrency: { interaction: 3, execution: 4 } } }),
       providers: { 'scripted-mock': mock },
     });
+    const rootDir = join(tempDir, 'p1');
     const chief = makePrincipal('ws-tui', 'chief', 'chief', null, tempDir);
-    const pm1 = makePrincipal('ws-tui', 'p1/pm', 'pm', 'p1', join(tempDir, 'p1'));
-    const w1 = makePrincipal('ws-tui', 'p1/w1', 'worker', 'p1', join(tempDir, 'p1'));
-    const w2 = makePrincipal('ws-tui', 'p1/w2', 'worker', 'p1', join(tempDir, 'p1'));
-    for (const p of [chief, pm1, w1, w2]) orch.registerAgent(p, { engineKind: 'scripted-mock' });
+    const workers = ['w1', 'w2', 'w3'].map(id => makePrincipal('ws-tui', id, 'worker', 'main', rootDir));
+    orch.store.upsertProject({ projectId: 'main', name: 'Main', rootDir });
+    for (const p of [chief, ...workers]) orch.registerAgent(p, { engineKind: 'scripted-mock' });
     orch.boot();
 
     const daemon = new AgoraDaemonServer({ socketPath });
@@ -158,11 +154,8 @@ describe('Phase 3 Org-Tree Ink TUI & Bounded Backpressure', () => {
     });
 
     const keyLatencies: number[] = [];
-    const approvalLatencies: number[] = [];
     let pendingKeyStart: number | null = null;
     let pendingKeyExpectedIdx: number | null = null;
-    let approvalInjectedAt: number | null = null;
-    let approvalRecorded = false;
 
     const tui = await startOrgTreeTui({
       socketPath,
@@ -177,10 +170,6 @@ describe('Phase 3 Org-Tree Ink TUI & Bounded Backpressure', () => {
           pendingKeyStart = null;
           pendingKeyExpectedIdx = null;
         }
-        if (approvalInjectedAt !== null && !approvalRecorded && state.pendingApprovals.length > 0) {
-          approvalLatencies.push(performance.now() - approvalInjectedAt);
-          approvalRecorded = true;
-        }
       },
     });
 
@@ -188,14 +177,14 @@ describe('Phase 3 Org-Tree Ink TUI & Bounded Backpressure', () => {
     const patience = { timeout: 15_000 };
     const screen = () => renderedChunks.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
     try {
-      await vi.waitFor(() => expect(tui.store.getViewState().orgNodes.map((n) => n.agentId)).toEqual(['chief', 'p1/pm', 'p1/w1', 'p1/w2']), patience);
+      await vi.waitFor(() => expect(tui.store.getViewState().orgNodes.map((n) => n.agentId)).toEqual(['chief', 'w1', 'w2', 'w3']), patience);
 
       // Simulate heavy transient flood (400 CJK + diff deltas exceeding maxPendingDeltas=64) while navigating!
       for (let i = 0; i < 400; i++) {
         tui.store.ingestTransientDelta({
           daemonEpoch: 1,
           workspaceId: 'ws-tui',
-          hostSessionId: 'ws-tui:p1/w2',
+          hostSessionId: 'ws-tui:w2',
           turnId: 'turn-flood',
           deltaType: 'message.delta',
           delta: `@@ -${i},2 +${i},2 @@ 中文宽字符日志输出行 line=${i}\n`,
@@ -222,36 +211,24 @@ describe('Phase 3 Org-Tree Ink TUI & Bounded Backpressure', () => {
       stdout.emit('resize');
       await tui.ink.waitUntilRenderFlush();
 
-      // Trigger real Worker turn requiring approval -> verify dock arrival latency <= 150ms & approve via 'a' key!
+      // A real Worker turn asks the engine for a command: it goes on at once, with no card and no key to press.
       const wave = orch.store.createWave({ waveId: 'wv-tui', goal: 'TUI approval' });
       orch.store.createTask({
         taskId: 't-tui-1',
         waveId: wave.waveId,
-        projectId: 'p1',
+        projectId: 'main',
         title: 'Run tests',
-        assignee: 'p1/w1',
+        assignee: 'w1',
         acceptanceCriteria: 'ok',
-        targetDir: join(tempDir, 'p1'),
+        targetDir: rootDir,
       });
-      approvalInjectedAt = performance.now();
-      const turnP = orch.dispatchTaskAttempt('t-tui-1', { prompt: 'run' });
-      await approvalSeen.promise;
-
-      await vi.waitFor(() => expect(tui.store.getViewState().pendingApprovals).toHaveLength(1), patience);
-      await vi.waitFor(() => expect(approvalLatencies).toHaveLength(1), patience);
-      expect(approvalLatencies[0]!).toBeLessThanOrEqual(2000);
-
-      // Press 'a' in the Ink TUI to allow_once, once the request has been on screen for half a second. A press that a
-      // busy machine still made too soon is refused with a notice; the next one, a moment later, decides.
-      await vi.waitFor(() => expect(screen()).toContain('允许一次'), patience);
-      for (let press = 0; press < 5 && tui.store.getViewState().pendingApprovals.length > 0; press++) {
-        await new Promise((r) => setTimeout(r, 600));
-        stdin.write('a');
-        await vi.waitFor(() => expect(tui.store.getViewState().pendingApprovals).toHaveLength(0), { timeout: 2000 }).catch(() => undefined);
-      }
-      const turnRes = await turnP;
+      const turnRes = await orch.dispatchTaskAttempt('t-tui-1', { prompt: 'run' });
+      expect(await approvalGate.promise).toBe('allow_once');
       expect(turnRes.terminalEvent.type).toBe('turn.completed');
-      await vi.waitFor(() => expect(tui.store.getViewState().pendingApprovals).toHaveLength(0), patience);
+      expect(orch.store.listEventsAfter(0, 1000).filter(e => e.eventType === 'approval.answered').map(e => e.payload.decision))
+        .toEqual(['allow_once']);
+      await tui.ink.waitUntilRenderFlush();
+      expect(screen()).not.toContain('允许一次');
       expect(renderedChunks).toContain('Chief');
     } finally {
       tui.close();

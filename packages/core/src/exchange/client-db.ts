@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { tokenizeForFts } from '../knowledge/cache.js';
+import { tokenizeForFts } from '../knowledge/text.js';
 import { check, hash, type Article, type Entry, type Receipt, type Method, type RequestBody } from './model.js';
 
 export type Cursor = {epoch:string; seq:number; updated:number; stamp:number; revoked:number};

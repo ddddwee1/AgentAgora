@@ -3,9 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
+import type { AgentPrincipal } from '@agora/protocol';
 import { openWorkspace } from '../workspace.js';
-import { hasExchange, hasLibrary, readLibrary } from '../library.js';
-import { libraryContextHint } from '../knowledge/query.js';
+import { hasExchange, readLibrary } from '../library.js';
 import { runExchange } from '../exchange/bridge.js';
 
 vi.mock('../exchange/bridge.js', () => ({runExchange:vi.fn()}));
@@ -33,18 +33,14 @@ function fixture() {
   return {org,local,agent,config};
 }
 
-it('switches discovery, hints and reads together, with no legacy write fallback', async()=>{
-  const {org,local,config}=fixture();
+it('switches discovery and reads together', async()=>{
+  const {local,config}=fixture();
   expect(hasExchange()).toBe(true);
-  expect(hasLibrary()).toBe(true);
-  expect(libraryContextHint(org.store,'fixture','main')).toContain('agora_library');
-  expect(await local({action:'sources'})).toMatchObject({exchange:true});
-  expect(await local({action:'list',scope:'project'})).toMatchObject({candidates:[]});
-  for(const action of ['sync','save','submit','admit','approve','assess','withdraw'])
-    await expect(local({action})).rejects.toMatchObject({statusCode:403});
+  expect(await local({action:'sources'})).toEqual({sources:[]});
   expect(runExchange).toHaveBeenCalledTimes(1);
   rmSync(config);
-  await expect(local({action:'search',exchange:true,query:'scope'})).resolves.toMatchObject({hits:[],sources:[{sourceId:'local'}]});
+  expect(hasExchange()).toBe(false);
+  await expect(local({action:'search',query:'scope'})).resolves.toMatchObject({hits:[],sources:[{sourceId:'local'}]});
   expect(runExchange).toHaveBeenCalledTimes(1);
 });
 
@@ -53,49 +49,41 @@ it('never lets Remote change identity, read project material or request administ
   const spoof={operator:true,agent:true,exchange:true,workspaceId:'elsewhere',account:'admin',remoteRead:false};
   for(const action of ['push','feedback','withdraw','admin','pending','write','history','receipt','pull'])
     await expect(readLibrary(org,{action,...spoof})).rejects.toMatchObject({statusCode:403});
-  await expect(readLibrary(org,{action:'search',query:'private',scope:'project'})).rejects.toMatchObject({statusCode:403});
-  await readLibrary(org,{action:'read',docId:'one',ref:'current',...spoof});
+  await expect(readLibrary(org,{action:'search',query:'private',scope:'local'})).rejects.toMatchObject({statusCode:403});
+  await readLibrary(org,{action:'read',id:'one',ref:'current',...spoof});
   const [ctx,args]=vi.mocked(runExchange).mock.calls[0]!;
   expect(ctx).toMatchObject({operator:false,agent:false,workspace:'fixture',project:'main',projectEpoch:org.store.getProject('main')?.epoch});
-  expect(args).toMatchObject({id:'one',ref:'current',scope:'shared'});
-  expect(args).not.toHaveProperty('operator');
-  await local({exchange:true,action:'admin',command:'list'});
+  expect(args).toEqual({action:'read',id:'one',ref:'current',scope:'shared'});
+  await local({exchange:true,action:'pull'});
   expect(vi.mocked(runExchange).mock.calls[1]![0]).toMatchObject({operator:true,agent:false});
 });
 
-it('a valid model token cannot authorize a confirmation or mutate from a task without the repository',async()=>{
+it('lets every member at work write and push, and none of them confirm, merge or administer',async()=>{
   const {org,agent}=fixture();
   const write={action:'write',title:'test',content:'draft',expected:0,scope:'CPU only'};
   const withdraw={action:'withdraw',id:'entry',base:1};
-  await expect(agent(write)).rejects.toThrow(/Chief/);
-  await expect(agent(withdraw)).rejects.toThrow(/Chief/);
-  const {waveId}=org.store.createWave({goal:'doc'});
-  const {taskId}=org.store.createTask({waveId,projectId:'main',assignee:'chief',title:'write',acceptanceCriteria:'ok'});
+  // Chief also writes in the conversation with the user.
+  await agent(write);
+  const {waveId}=org.store.createWave({goal:'measure'});
+  const worker:AgentPrincipal={...org.store.getPrincipal('chief')!,agentId:'main/w1',role:'worker',projectId:'main',allowedScopes:['project:main']};
+  org.registerAgent(worker,{engineKind:'agy-acp',model:'any'});
+  const member=(args:Record<string,unknown>)=>readLibrary(org,args,org.store.getPrincipal('main/w1')!);
+  await expect(member(write)).rejects.toThrow(/任务/);
+  const {taskId}=org.store.createTask({waveId,projectId:'main',assignee:'main/w1',title:'measure',acceptanceCriteria:'ok',repoWrite:false});
   org.store.updateTask(taskId,{status:'running'});
   const execution=vi.spyOn(org,'getActiveExecutionContextForAgent')
     .mockReturnValue({waveId,taskId,turnId:'turn',attemptId:'current'});
-  await agent(write);
+  vi.mocked(runExchange).mockClear();
+  await member(write);
   const [ctx,params]=vi.mocked(runExchange).mock.calls[0]!;
   expect(ctx).toMatchObject({operator:false,agent:true,project:'main'});
   expect(params).toEqual(write);
-  await agent(withdraw);
+  await member(withdraw);
   expect(vi.mocked(runExchange).mock.calls[1]![1]).toEqual(withdraw);
   for (const forbidden of [{action:'push',confirm:'x'},{action:'push',op:'x'},{action:'write',operator:true},
     {action:'push',merge:'other'},{action:'push',accept:'note'},{action:'admin'},{action:'receipt'},
     {...withdraw,agent:false},{...withdraw,confirm:'x'},{...withdraw,op:'x'},{...withdraw,command:'purge'}])
-    await expect(agent(forbidden)).rejects.toMatchObject({statusCode:403});
-  org.store.setSetting('org.frozen',['main']);
-  await expect(agent(withdraw)).rejects.toMatchObject({statusCode:403});
-  org.store.setSetting('org.frozen',[]);
-  org.store.setSetting('autoTree:'+taskId,{requested:true});
-  await expect(agent(withdraw)).rejects.toMatchObject({statusCode:403});
-  const review=org.store.createTask({waveId,projectId:'main',assignee:'chief',title:'review',acceptanceCriteria:'ok',repoWrite:false});
-  org.store.updateTask(review.taskId,{status:'running'});
-  execution.mockReturnValue({waveId,taskId:review.taskId,turnId:'turn2',attemptId:'another'});
-  await expect(agent(write)).rejects.toMatchObject({statusCode:403});
-  await expect(agent(withdraw)).rejects.toMatchObject({statusCode:403});
-  await expect(agent({action:'feedback',id:'X',vote:'tested'})).rejects.toMatchObject({statusCode:403});
-  await agent({action:'search',query:'word',scope:'shared'});
+    await expect(member(forbidden)).rejects.toMatchObject({statusCode:403});
   execution.mockReturnValue(null);
   expect(ctx.guard).toThrow(/改变/);
 });

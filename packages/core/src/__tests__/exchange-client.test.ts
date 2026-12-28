@@ -82,10 +82,11 @@ it('does not transmit blocked content, actions, or free text in feedback',async(
   await expect(run('write',{...inputs,id:blocked.id,expected:1,localOnly:false},agent)).rejects.toMatchObject({status:403});
   const sensitive=await run('write',{...inputs,tags:['localhost']});
   await expect(run('push',{id:sensitive.id,expected:1})).rejects.toMatchObject({status:422});
-  for (const action of ['push','feedback','report','admin','withdraw'])
-    await expect(run(action,{id:'parent',vote:'wrong',reason:'spam'},{policy:'off'})).rejects.toMatchObject({status:403});
-  for (const action of ['report','admin'])
-    await expect(run(action,{id:'parent',reason:'spam',base:1},agent)).rejects.toMatchObject({status:403});
+  for (const action of ['push','feedback','withdraw'])
+    await expect(run(action,{id:'parent',vote:'wrong'},{policy:'off'})).rejects.toMatchObject({status:403});
+  // Reports, merging and moderation are on the web page. This client sends none of them.
+  for (const action of ['report','admin','history','receipt'])
+    await expect(run(action,{id:'parent',reason:'spam',command:'purge',base:1})).rejects.toThrow('未知的知识操作');
   await expect(run('withdraw',{id:'parent',base:1},{...agent,policy:'off'})).rejects.toMatchObject({status:403});
   await expect(run('withdraw',{id:'parent',base:1},remote)).rejects.toMatchObject({status:403});
   await expect(run('feedback',{id:'parent',vote:'wrong',hardware:'invalid'})).rejects.toThrow();
@@ -209,7 +210,7 @@ it.each([true,false])('does not resurrect purged entries on a late receipt, modi
   server('POST','/v1/admin/purge',{id:post.id,op:randomUUID(),base:1});
   const {seq}=await run('pull');
   expect(seq).toBeGreaterThan(post.seq);
-  expect(await run('receipt',{op})).toMatchObject(post);
+  expect(await run('push',{id,expected:changed?2:1})).toMatchObject({...post,op});
   const res=await run('search',{query:inputs.content});
   expect(res.cache.seq).toEqual(seq);
   expect(res.hits).toEqual([]);
@@ -271,32 +272,30 @@ it('does not send search terms, block local reads or apply paged changes partial
   } finally { release(); }
 });
 
-it('links notes to a single result and requires a person to accept a specific revision',async()=>{
-  const {run,request}=fixture();
+it('links notes to a single result, and hides one that was accepted',async()=>{
+  const {run,server}=fixture();
   await run('pull');
   const local=await run('write',{...inputs,kind:'correction',target:'parent',content:'scope limits apply'},agent);
   const note=await run('push',{id:local.id,expected:1},agent);
   expect((await run('search',{query:'limits'})).hits).toMatchObject([{id:'parent',matchedNote:note.id}]);
   expect((await run('read',{id:'parent'})).notes).toMatchObject([{id:note.id}]);
-  await run('write',{id:'parent',base:1,expected:0,content:main.content+'\nscope limits apply'});
-  const push={id:'parent',expected:1,accept:note.id};
-  await expect(run('push',push,agent)).rejects.toMatchObject({status:403});
-  request.mockClear();
-  expect(await run('push',push)).toMatchObject({id:'parent',version:2,status:'accepted'});
-  expect(request.mock.calls[0]![2]).toMatchObject({accept:note.id,acceptBase:1});
-  expect((await run('search',{query:'limits'})).hits).toHaveLength(1);
+  const {aliases,id,...body}=main;
+  expect(server('PUT','/v1/entries/'+id,{...body,content:main.content+'\nscope limits apply',base:1,op:randomUUID(),accept:note.id,acceptBase:1}))
+    .toMatchObject({version:2,status:'accepted'});
+  await run('pull');
+  expect((await run('search',{query:'limits'})).hits).toMatchObject([{id:'parent',version:2}]);
 });
 
 it('reports similar titles before sharing and resolves an absorbed id including old URI fragments',async()=>{
-  const {run}=fixture();
+  const {run,server}=fixture();
   await run('pull');
   const work=await run('write',{...inputs,title:main.title});
   expect(work.similar).toMatchObject([{id:'parent'}]);
   const other=await run('push',{id:work.id,expected:1});
-  await run('write',{id:'parent',base:1,expected:0,content:main.content+'\n'+inputs.content});
-  const push={id:'parent',expected:1,merge:other.id,mergeBase:1};
-  await expect(run('push',push,agent)).rejects.toMatchObject({status:403});
-  expect(await run('push',push)).toMatchObject({id:'parent',version:2,status:'merged'});
+  const {aliases,id:parent,...body}=main;
+  expect(server('PUT','/v1/entries/'+parent,{...body,content:main.content+'\n'+inputs.content,base:1,op:randomUUID(),merge:other.id,mergeBase:1}))
+    .toMatchObject({version:2,status:'merged'});
+  await run('pull');
   for (const id of [other.id,'agora://kb/'+other.id,work.id,'agora://old/x#first'])
     expect((await run('read',{id})).id).toBe('parent');
   expect((await run('list')).entries).toHaveLength(1);
@@ -313,8 +312,11 @@ it('requires a receipt validated against the restored epoch before clearing a dr
   const r=await run('push',{id,expected:1});
   expect(r.syncWarning).toBeTruthy();
   expect((await run('pending')).drafts).toHaveLength(1);
-  const verified=await run('receipt',{op:r.op});
+  // The same command again asks for the receipt first, and sends nothing twice.
+  const verified=await run('push',{id,expected:1});
+  expect(verified).toMatchObject({op:r.op,id:r.id,version:1});
   expect(verified.epoch).not.toBe(r.epoch);
+  expect(request.mock.calls.filter(([method])=>method==='POST')).toHaveLength(1);
   expect(await run('pending')).toEqual({requests:[],drafts:[]});
 });
 

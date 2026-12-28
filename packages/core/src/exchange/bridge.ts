@@ -6,7 +6,7 @@ import { check, ExchangeError, validId, type ClientContext, type ExchangeContext
 
 const configPath = (home: string) => join(home, 'operator', 'exchange.json');
 
-export { exchangeEnabled } from '../library-registry.js';
+export { exchangeEnabled } from '../knowledge/home.js';
 
 function readConfig(home: string) {
   const invalid = '请检查 operator/exchange.json 和文件权限（0600）';
@@ -44,7 +44,6 @@ export function exchangeContext(ctx: ExchangeContext): ClientContext {
     if (write) {
       check(policy !== 'off' && (ctx.operator || ctx.agent), '未启用共享写入', 403);
       if (ctx.agent) {
-        check(!path.startsWith('/v1/admin/') && !body?.merge && !body?.accept, '此操作必须由本人发起', 403);
         if (method === 'DELETE')
           check(path.startsWith('/v1/entries/') && validId(path.slice('/v1/entries/'.length)), '撤回需要共享条目编号', 403);
         if (path === '/v1/entries' || method === 'PUT' || method === 'DELETE') body = {...body, agent:true};

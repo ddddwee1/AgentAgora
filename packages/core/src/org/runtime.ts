@@ -4,9 +4,8 @@ import { PolicyGate } from '../policy/policy-gate.js';
 import { WorkspaceStateStore } from '../store/state-store.js';
 
 export interface AgentRuntimeBinding {
-  readonly fallbacks?: import('@agora/protocol').ModelChoice[];
   readonly userSelected?: boolean;
-  /** True when the active model comes from a runtime `models.select` override (persisted in SQLite only, never projected to YAML). */
+  /** The model comes from an explicit choice for this member. It stays in the database and never enters the configuration file. */
   readonly runtimeOverride?: boolean;
   /** Codex refused this member's work (`cyber_policy`): another engine stands in until the goal ends. `own` is what the member returns to. */
   readonly standIn?: { readonly waveId: string; readonly own: Pick<AgentRuntimeBinding, 'engineKind' | 'model' | 'effort'> };
@@ -21,14 +20,14 @@ export interface AgentRuntimeBinding {
 /** Engine and model as messages and records name them. */
 export const engineLabel = (m: Pick<AgentRuntimeBinding, 'engineKind' | 'model'>) => m.engineKind + '/' + (m.model ?? 'default');
 
-export type ModelInput = Partial<Pick<AgentRuntimeBinding, 'engineKind' | 'model' | 'effort' | 'fallbacks'>>;
+export type ModelInput = Partial<Pick<AgentRuntimeBinding, 'engineKind' | 'model' | 'effort'>>;
 
 export interface MemberRuntime {
   readonly store: WorkspaceStateStore;
   readonly config: ResolvedAgoraConfig;
   readonly lockManager: Pick<DirectoryWriteLockManager, 'inspect'>;
-  readonly policyGate: Pick<PolicyGate, 'assertPrincipalActive' | 'resolveProjectPm' | 'projectCoordinator'>;
+  readonly policyGate: Pick<PolicyGate, 'assertPrincipalActive'>;
   hasProvider(kind: EngineKind): boolean;
   isAgentBusy(agentId: string): boolean;
-  installTeam(next: ResolvedAgoraConfig, replaceDefault: boolean): void;
+  applyConfig(next: ResolvedAgoraConfig): void;
 }

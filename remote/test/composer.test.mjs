@@ -1,4 +1,4 @@
-import test from 'node:test';
+import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { bindEditor, chatDestination, completing, enterAction, onlyReads, search, tidy } from '../public/composer.js';
 
@@ -11,7 +11,6 @@ test('chat follows the selected member or explicit mention, preserving multiline
   assert.equal(send('@pm 有歧义').body,'@pm 有歧义');
   assert.equal(send('/status').body,'/status');
   assert.equal(send('留到下轮','message').body,'留到下轮');
-  assert.equal(send('配置','setup').target,'chief');
   // Pasted code keeps the indentation of its first line.
   assert.equal(tidy('\n  \n    if a:\n        b\n\n'),'    if a:\n        b');
   assert.equal(chatDestination(agents,'chief','auto','    if a:\n        b').body,'    if a:\n        b');
@@ -84,9 +83,9 @@ test('a search needs every word, and puts the closest name first', () => {
 
 test('only commands that change nothing run without a question', () => {
   const free = (line) => onlyReads(line.split(' '));
-  for (const line of ['status', 'help', 'changes --project web', 'model list', 'worktree list', 'kb search 消息', 'kb show id', 'library sources', 'library search 优惠券', 'task report task-1'])
+  for (const line of ['status', 'status task-1', 'help', 'commit', 'model', 'model catalog', 'kb search 消息', 'kb show id'])
     assert.ok(free(line), line);
-  for (const line of ['', 'auto 修复', 'model set core/pm gpt', 'model', 'worktree clean', 'kb edit', 'kb push', 'kb admin purge', 'library publish x', 'task retry task-1', 'project pause web',
-    'upgrade', 'setup', 'status --wave wave-1', 'approve a1', 'answer q1 yes'])
+  for (const line of ['', 'auto 修复', 'model set main/w1 gpt', 'commit a.txt', 'commit a.txt --message x', 'kb edit', 'kb push',
+    'kb', 'pause wave-1', 'resume task-1', 'cancel wave-1', 'upgrade', 'answer q1 yes', 'workspace'])
     assert.equal(free(line), false, line);
 });

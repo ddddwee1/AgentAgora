@@ -143,7 +143,7 @@ export function refusal(
     return '请用规范的绝对路径指明要修改的文件。';
   const target = realTarget(file);
   const root = [cwd, ...writableRoots].map(realTarget).find((dir) => within(dir, target));
-  if (!root) return '只能修改本任务工作副本内的文件：' + cwd;
+  if (!root) return '只能修改本任务工作目录内的文件：' + cwd;
   if (gitInternal(root, target)) return '不能直接修改 Git 的内部文件。';
   return undefined;
 }
@@ -219,11 +219,9 @@ export function mapPermissionRequest(
   };
 }
 
-export function mapQuestions(input: JsonObject): { questions: UserInputQuestion[]; texts: string[] } {
-  const texts: string[] = [];
-  const questions = asRecords(input.questions).map((q, index): UserInputQuestion => {
+export function mapQuestions(input: JsonObject): UserInputQuestion[] {
+  return asRecords(input.questions).map((q, index) => {
     const question = asString(q.question) ?? '';
-    texts.push(question);
     const options = asRecords(q.options).map((o) => {
       const description = asNonEmptyString(o.description);
       return { label: asString(o.label) ?? '', ...(description ? { description } : {}) };
@@ -231,7 +229,6 @@ export function mapQuestions(input: JsonObject): { questions: UserInputQuestion[
     const header = asNonEmptyString(q.header);
     return { id: 'q' + index, question, ...(header ? { header } : {}), ...(options.length ? { options } : {}) };
   });
-  return { questions, texts };
 }
 
 /** Claude Code reports input it served from its prompt cache apart from fresh input, as AGY does. */

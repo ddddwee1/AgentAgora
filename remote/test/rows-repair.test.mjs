@@ -1,4 +1,4 @@
-import test from 'node:test';
+import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -32,7 +32,7 @@ test('a page that asked for single rows keeps getting them after its terminal re
   await once(relay.server, 'listening');
   const base = '127.0.0.1:' + relay.server.address().port;
   const hosts = [];
-  t.after(() => {
+  t.onTestFinished(() => {
     hosts.forEach((h) => h.disable());
     relay.stop();
     if (previous) process.env.AGORA_HOME = previous; else delete process.env.AGORA_HOME;
@@ -64,7 +64,7 @@ test('a page that asked for single rows keeps getting them after its terminal re
     if (msg.type === 'state') frames.push({ body: msg.body, bytes: text.length });
     else if (msg.type === 'sessions') page.sessions = msg.list;
   });
-  t.after(() => page.close());
+  t.onTestFinished(() => page.close());
   const share = (await waitFor(() => page.sessions?.[0], 'session list')).id;
   page.send(JSON.stringify({ type: 'watch', host: share, body: { agent: 'chief', updates: true, rows: true } }));
   await waitFor(() => frames.length, 'first snapshot');

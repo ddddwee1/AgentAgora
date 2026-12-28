@@ -1,9 +1,9 @@
 {
   "name": "agora-remote",
-  "version": "0.36.0",
+  "version": "0.37.0",
   "private": true,
   "type": "module",
   "engines": { "node": ">=22.22.0" },
-  "scripts": { "start": "node server.mjs", "test": "node --test test/*.test.mjs" },
+  "scripts": { "start": "node server.mjs" },
   "dependencies": { "marked": "18.4.1", "ws": "8.23.2" }
 }

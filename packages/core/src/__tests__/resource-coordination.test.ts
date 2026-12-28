@@ -22,7 +22,7 @@ it('keeps an uncertain claim across restart and hides the holder in a different 
   const env=makeSimpleEnv(), peer=makeSimpleEnv();
   const {store}=env.orch;
   const {waveId}=store.createWave({goal:'review'});
-  const task=store.createTask({waveId,projectId:'p1',title:'hold',assignee:'p1/w1',acceptanceCriteria:'done',repoWrite:false});
+  const task=store.createTask({waveId,projectId:'main',title:'hold',assignee:'w1',acceptanceCriteria:'done',repoWrite:false});
   const claim = {name:'preview',access:'exclusive'} as const;
   store.setSetting('resource:'+task.taskId,claim);
   env.setTurnHandler(async c=>c.emit({type:'turn.failed',hostSessionId:c.hostSessionId,turnId:c.turnId,
@@ -32,11 +32,12 @@ it('keeps an uncertain claim across restart and hides the holder in a different 
   await env.restart();
   const reopened=env.orch.store, other=peer.orch.store;
   other.resourcePeers=()=>[other,reopened];
-  expect(other.resourceConflict(claim,task.taskId,'p1')).toEqual({owner:'其他工作区',uncertain:true});
+  expect(other.resourceConflict(claim,task.taskId)).toEqual({owner:'其他工作区',uncertain:true});
   expect(other.heldResources()).toEqual([]);
-  expect(reopened.resourceConflict(claim,'next','p2')).toEqual({owner:'其他项目',uncertain:true});
-  env.orch.reconciliationManager.reconcile('user:op','stop',{intentId:executionIntent.intentId,action:'observe',confirmedStopEvidence:'stopped_clean'});
-  expect(other.resourceConflict(claim,task.taskId,'p1')).toBeUndefined();
+  expect(reopened.resourceConflict(claim,'next')).toEqual({owner:'w1',uncertain:true});
+  expect(reopened.getExecutionIntent(executionIntent.intentId)?.status).toBe('needs_reconciliation');
+  await env.orch.reconciliationManager.confirmStopped('user:op','stop',task.taskId);
+  expect(other.resourceConflict(claim,task.taskId)).toBeUndefined();
 });
 
 it('does not keep a named resource after a confirmed cancellation',async()=>{
@@ -44,7 +45,7 @@ it('does not keep a named resource after a confirmed cancellation',async()=>{
     turnId:c.turnId,timestamp:clock.now(),reason:'cancelled',cancelRequested:true,executionOutcomeUnknown:false}));
   const {store}=orch;
   const {waveId}=store.createWave({goal:'preview'});
-  const t=store.createTask({waveId,projectId:'p1',title:'preview',assignee:'p1/w1',acceptanceCriteria:'done',repoWrite:false});
+  const t=store.createTask({waveId,projectId:'main',title:'preview',assignee:'w1',acceptanceCriteria:'done',repoWrite:false});
   store.setSetting('resource:'+t.taskId,{name:'preview',access:'shared'});
   await orch.dispatchTaskAttempt(t.taskId,{prompt:'preview'});
   expect(store.heldResources()).toEqual([]);

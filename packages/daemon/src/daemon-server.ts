@@ -188,10 +188,6 @@ export class AgoraDaemonServer {
         resolve();
       });
     });
-    // Only explicit cross-goal continuations opt in to recovery. A staged
-    // upgrade has its own activation transaction and must stay idle here.
-    if (!this.staged) for (const ws of this.workspaces.values())
-      this.resume(ws, ws.store.waitingWaves(), 'wait');
   }
 
   async stop(): Promise<void> {
@@ -458,8 +454,8 @@ export class AgoraDaemonServer {
         const op=req.method==='wave.control'?p.action:directive?.action;
         const opening=req.method==='workspace.open' && this.workspaces.has(workspaceId);
         if (!opening && op!=='pause' && op!=='status' && !['workspace.snapshot','workspace.attach','workspace.status','workspace.events_page',
-          'remote.receipt','wave.summary','wave.cancel','task.pause','task.cancel','approval.decide','user_input.answer','mcp.tools_call','mcp.tools_list'].includes(req.method))
-          busy('正在升级，暂停接收新任务。可暂停目标、查询状态或处理审批，升级后再恢复。');
+          'remote.receipt','wave.summary','wave.cancel','task.pause','task.cancel','user_input.answer','mcp.tools_call','mcp.tools_list'].includes(req.method))
+          busy('正在升级，暂停接收新任务。可暂停目标、查询状态或回答问题，升级后再恢复。');
       }
       counted = true;
       this.requests++;
@@ -494,9 +490,6 @@ export class AgoraDaemonServer {
       }
       const current=this.workspaces.get(workspaceId)?.store.getSetting<string>('reset.generation')??'initial';
       const bound=peer.scopes.get(workspaceId);
-      if (req.method==='workspace.preferences' && p.operatorId!==undefined && p.operatorId!=='cli' &&
-        (!peer.operator || peer.attached!==workspaceId || p.expectedGeneration!==current || bound!==current))
-        busy('请在当前已配对的工作区管理偏好');
       if((bound && bound!==current) || (p.expectedGeneration!==undefined && p.expectedGeneration!==current))
         busy('工作区已重置，请重新连接');
       delete p.expectedGeneration;
@@ -518,7 +511,7 @@ export class AgoraDaemonServer {
         const opened = this.getWorkspace(workspaceId);
         opened.models.refresh();
         sendFrame({ id: reqId, result: { workspaceId, rootDir: opened.store.getSetting('root'),
-          projects: opened.store.listProjects(), models: opened.models.list() } });
+          models: opened.models.list() } });
         return;
       }
       const ws = this.getWorkspace(workspaceId);

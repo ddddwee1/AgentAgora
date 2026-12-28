@@ -1,12 +1,9 @@
-import { checkConstraints } from '../reconcile/constraints.js';
-import { sharedBoard } from '../runtime/review-material.js';
 import { required, invalid, deny } from '../support.js';
 import {
   HEADLESS_EXIT_CODES, type Task, type ActorKey, type TaskStatus, type ModelHold, type WaveRunSummary, type WaveStatus,
 } from '@agora/protocol';
 import { type Clock, SystemClock } from '../clock.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
-import { findPendingMergeReacceptanceForTask } from '../worktree/reacceptance.js';
 
 const TERMINAL_TASK_STATUSES = new Set<TaskStatus>([
   'succeeded',
@@ -19,7 +16,7 @@ const FAILURE_TASK_STATUSES = new Set<TaskStatus>(['failed', 'timed_out', 'cance
 
 // Share the terminal delivery rules with the read-only execution panel. The
 // panel also shows the verdict when an unresolved writer blocks settlement.
-type Delivery=Pick<Task,'taskId'|'required'|'status'|'checksPassed'|'assessment'|'interrupted'|'replacedBy'|'parentTaskId'>;
+type Delivery=Pick<Task,'taskId'|'required'|'status'|'assessment'|'interrupted'|'replacedBy'|'parentTaskId'>;
 export function deliveryOutcome(tasks:readonly Delivery[]) {
   const current=tasks.filter(t=>!t.replacedBy);
   const failures=tasks.filter(t=>t.required && FAILURE_TASK_STATUSES.has(t.status));
@@ -27,7 +24,7 @@ export function deliveryOutcome(tasks:readonly Delivery[]) {
   const unresolved=stopped.filter(t=>!t.replacedBy).map(t=>t.taskId);
   return {
     current,
-    exceptions:current.filter(t=>t.checksPassed===false||t.assessment?.some(v=>v!=='passed')).map(t=>t.taskId),
+    exceptions:current.filter(t=>t.assessment?.some(v=>v!=='passed')).map(t=>t.taskId),
     interruptions:stopped.length?{total:stopped.length,covered:stopped.length-unresolved.length,unresolved}:undefined,
     failed:failures.some(t=>!t.interrupted || !t.replacedBy),
     partial:tasks.some(t=>!t.required && !t.parentTaskId && FAILURE_TASK_STATUSES.has(t.status)),
@@ -39,18 +36,15 @@ export class WaveTracker {
   private readonly activeBranchesByWave = new Map<string, number>();
   private readonly pendingIntervalEndByWave = new Map<string, { readonly endedAt: number }>();
   private hasLiveWaveExecution?: (waveId: string) => boolean;
-  private isWorktreeOperationActive?: (intentId: string) => boolean;
 
   constructor(
     private readonly store: WorkspaceStateStore,
     private readonly clock: Clock = SystemClock,
     options?: {
       readonly hasLiveWaveExecution?: (waveId: string) => boolean;
-      readonly isWorktreeOperationActive?: (intentId: string) => boolean;
     },
   ) {
     this.hasLiveWaveExecution = options?.hasLiveWaveExecution;
-    this.isWorktreeOperationActive = options?.isWorktreeOperationActive;
   }
 
   /** Flushes any unclosed interval left open prior to a Daemon crash/restart. */
@@ -193,7 +187,7 @@ export class WaveTracker {
     if(localOnly && (!ownerId || !report?.localPassed || !report.assessment?.includes('unverified') ||
         report.assessment.includes('failed') || report.replacedBy))
       deny('局部关联需要复审人明确标注 local_passed 的有效报告，失败和中止不能作为本地通过');
-    if (!report?.artifactId || (report.replacedBy && typeof proof==='string') || report.checksPassed===false ||
+    if (!report?.artifactId || (report.replacedBy && typeof proof==='string') ||
         (typeof proof!=='string' && proof.evidenceRef!==report.artifactId) ||
         (!localOnly && (!report.assessment?.includes('passed') || report.assessment.some(a=>a!=='passed'))))
       deny('需要本目标明确通过的有效交付，不能重复关联。仅本地通过的复审可用 localOnly:true 保留未验证项。');
@@ -204,14 +198,11 @@ export class WaveTracker {
       if (!task?.helper || !old || (localOnly && (old.interrupted || !old.assessment?.includes('failed'))) ||
           (old.replacedBy && (old.interrupted || task.helper.coverage || typeof proof==='string')) || id===proofId ||
           (ownerId && ownerId!==task.helper.parent) ||
-          (!old.interrupted && !(task.helper.action==='review' && !task.helper.fix && old.artifactId &&
-            (old.checksPassed===false || old.assessment?.some(v=>v!=='passed')))))
+          (!old.interrupted && !(task.helper.action==='review' && old.artifactId &&
+            old.assessment?.some(v=>v!=='passed'))))
         deny('只能关联本目标尚未解决的评审例外或中止任务');
-      const item=task.helper.itemId;
-      const sourceRevision=item && !old.interrupted
-        ? required(this.store.getBoardItem(sharedBoard(this.store,task),item),'Board item',item).revision : undefined;
       const coverage={taskId:proofId,artifactId,reason:reason.trim(),...(localOnly && {localOnly:true}),
-        ...(!old.interrupted && {sourceArtifactId:old.artifactId,sourceRevision})};
+        ...(!old.interrupted && {sourceArtifactId:old.artifactId})};
       return {...task,helper:{...task.helper,coverage}};
     });
     const byId=new Map(sources.map(t=>[t.taskId,t]));
@@ -234,35 +225,8 @@ export class WaveTracker {
     const tasks = this.store.listTasks({ waveId });
     const taskIds = new Set(tasks.map((t) => t.taskId));
     const activeDurationMs = this.getEffectiveActiveDurationMs(waveId);
-    const mergeCheckIds = this.store.listMergeCheckTaskIds(waveId);
-    const pendingMergeReacceptanceEntries = tasks.flatMap((t) => {
-      if (!mergeCheckIds.has(t.taskId)) return [];
-      const pending = findPendingMergeReacceptanceForTask(this.store, t);
-      if (!pending) return [];
-      const refs = ['merge-reacceptance:' + t.taskId + ':' + pending.mergedCommitSha];
-      return [{ task: t, pending, refs }];
-    });
-
-    const unsettledWorktreeOps = this.store.listUnsettledWorktreeOperations().filter(op => {
-      if (taskIds.has(op.taskId)) return true;
-      const checkout = this.store.getWorktreeRecord(op.worktreeId);
-      return !!checkout && taskIds.has(checkout.taskId);
-    });
-    const hasActiveWorktreeOp = unsettledWorktreeOps.some(
-      (op) => op.phase !== 'unknown' && Boolean(this.isWorktreeOperationActive?.(op.intentId)),
-    );
-    const pendingWorktreeReconciliations = unsettledWorktreeOps
-      .filter((op) => op.phase === 'unknown' || !this.isWorktreeOperationActive?.(op.intentId))
-      .map((op) => op.intentId);
-
-    const pendingReconciliations = [
-      ...this.store
-        .listExecutionIntents({ status: 'needs_reconciliation' })
-        .filter((i) => taskIds.has(i.taskId))
-        .map((i) => i.intentId),
-      ...pendingWorktreeReconciliations,
-      ...tasks.filter(t=>!TERMINAL_TASK_STATUSES.has(t.status) && checkConstraints(this.store,t)).map(t=>'inputs:'+t.taskId),
-    ];
+    const pendingReconciliations = this.store.listExecutionIntents({ status: 'needs_reconciliation' })
+      .filter((i) => taskIds.has(i.taskId)).map((i) => i.intentId);
 
     const pendingHumanInputs = this.store
       .listUserInputs({ status: 'pending' })
@@ -272,25 +236,10 @@ export class WaveTracker {
     const hasAwaitingHumanTask = tasks.some((t) => t.status === 'awaiting_human');
     const hasNeedsReconcileTask = tasks.some((t) => t.status === 'needs_reconciliation');
 
-    // Check for any in-flight executions (active Attempts, unsettled ExecutionIntents, live worktree ops, or active coordination turns)
-    const hasLiveExec = Boolean(this.store.hasLiveWaveExecution(waveId) ||
-      hasActiveWorktreeOp || this.hasLiveWaveExecution?.(waveId));
+    // Check for any in-flight executions (active Attempts, unsettled ExecutionIntents, or active coordination turns)
+    const hasLiveExec = Boolean(this.store.hasLiveWaveExecution(waveId) || this.hasLiveWaveExecution?.(waveId));
     const nonTerminalTasks = tasks.filter((t) => !TERMINAL_TASK_STATUSES.has(t.status));
 
-    if (!wave.cancelledByUser && pendingMergeReacceptanceEntries.length > 0) {
-      const mergeReaccBlockedForHuman =
-        nonTerminalTasks.length === 0 ||
-        pendingMergeReacceptanceEntries.some(
-          (e) => FAILURE_TASK_STATUSES.has(e.task.status),
-        );
-      if (mergeReaccBlockedForHuman) {
-        for (const entry of pendingMergeReacceptanceEntries) {
-          for (const ref of entry.refs) {
-            if (!pendingReconciliations.includes(ref)) pendingReconciliations.push(ref);
-          }
-        }
-      }
-    }
     if (hasNeedsReconcileTask && pendingReconciliations.length === 0) {
       for (const t of tasks) {
         if (t.status === 'needs_reconciliation') pendingReconciliations.push(`task:${t.taskId}`);
@@ -366,16 +315,6 @@ export class WaveTracker {
     if (outcome.exceptions.length) settlement.exceptions=outcome.exceptions;
     if (outcome.interruptions) settlement.interruptions=outcome.interruptions;
     if (outcome.failed) return finish('failed','required_failed',exit.FAILED);
-
-    // NEVER declare succeeded/partial_success while any unclosed merge reacceptance obligation remains in this Wave!
-    if (pendingMergeReacceptanceEntries.length > 0) {
-      for (const entry of pendingMergeReacceptanceEntries) {
-        for (const ref of entry.refs) {
-          if (!pendingReconciliations.includes(ref)) pendingReconciliations.push(ref);
-        }
-      }
-      return finish('awaiting_human', 'needs_reconciliation', exit.AWAITING_HUMAN);
-    }
 
     if (this.store.getSetting<boolean>('planningCut:' + waveId)) {
       return finish('partial_success', 'planning_interrupted', exit.PARTIAL_SUCCESS);

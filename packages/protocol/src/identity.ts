@@ -1,10 +1,7 @@
 import { z } from 'zod';
 
-export const AgentRoleSchema = z.enum(['chief', 'pm', 'worker']);
+export const AgentRoleSchema = z.enum(['chief', 'worker']);
 export type AgentRole = z.infer<typeof AgentRoleSchema>;
-
-export const ChannelScopeKindSchema = z.enum(['root', 'council', 'project']);
-export type ChannelScopeKind = z.infer<typeof ChannelScopeKindSchema>;
 
 export const ProjectFileScopeSchema = z.object({
   projectRoots: z.array(z.string().min(1)).min(1),
@@ -22,7 +19,6 @@ export const AgentPrincipalSchema = z.object({
   generation: z.number().int().nonnegative(),
   tenure: z.enum(['persistent', 'ephemeral']).optional(),
   ownerWaveId: z.string().nullable().optional(),
-  projectEpoch: z.number().int().positive().optional(),
   allowedScopes: z.array(z.string().min(1)).min(1),
   fileScope: ProjectFileScopeSchema,
 });
@@ -48,11 +44,3 @@ export function formatUserActorKey(operatorId: string): ActorKey {
   }
   return `user:${trimmed}`;
 }
-
-export const ScopedChannelRefSchema = z.object({
-  workspaceId: z.string().min(1),
-  kind: ChannelScopeKindSchema,
-  scopeId: z.string().min(1),
-  projectId: z.string().min(1).nullable().optional(),
-});
-export type ScopedChannelRef = z.infer<typeof ScopedChannelRefSchema>;

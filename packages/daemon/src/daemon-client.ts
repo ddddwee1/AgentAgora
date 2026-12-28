@@ -1,10 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createConnection, type Socket } from 'node:net';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
-import type {
-  ExecutionStopEvidence, InboxReconcileAction, PersistentWorkspaceEvent, PoolStatusSnapshot, ReconcileAction,
-  TransientStreamDelta, WaveRunSummary, WorkspaceSnapshot, WorktreeReconcileAction,
-} from '@agora/protocol';
+import type { PersistentWorkspaceEvent, PoolStatusSnapshot, TransientStreamDelta, WaveRunSummary, WorkspaceSnapshot } from '@agora/protocol';
 import { giveProof, withdrawProof } from './operator-proof.js';
 
 export class DaemonClientError extends Error {
@@ -26,7 +23,6 @@ export interface AttachStreamHandlers {
 
 /** NDJSON client over local AgentAgora Unix Domain Socket. */
 type Command = { commandId?: string; workspaceId?: string; operatorId?: string }
-type WorktreeCommand = Command & { callerAgentId?: string }
 export class AgoraDaemonClient {
   private socket: Socket | null = null;
   private rl: ReadlineInterface | null = null;
@@ -332,36 +328,12 @@ export class AgoraDaemonClient {
     return this.request('wave.summary', { waveId, ...(workspaceId ? { workspaceId } : {}) });
   }
 
-  runWave(
-    waveId: string,
-    workspaceId?: string,
-    staffing?: { projectId: string; requestedWorkerIds: readonly string[] },
-  ): Promise<WaveRunSummary> {
-    return this.request('wave.run', { waveId, ...(workspaceId ? { workspaceId } : {}), ...staffing });
+  runWave(waveId: string, workspaceId?: string): Promise<WaveRunSummary> {
+    return this.request('wave.run', { waveId, ...(workspaceId ? { workspaceId } : {}) });
   }
 
   private command(method: string, params: Command & Record<string, unknown>) {
     return this.request(method, { ...params, commandId: params.commandId ?? 'cmd-' + randomUUID() });
-  }
-
-  reconcile(params: Command & {
-    intentId: string;
-    action: ReconcileAction;
-    expectedWriteGeneration?: number;
-    seen?: string;
-    decisions?: {id:string;limit:string|null}[];
-    confirmedStopEvidence?: Exclude<ExecutionStopEvidence, 'running' | 'unknown'>;
-    operatorId?: string;
-    note?: string;
-  }): Promise<unknown> {
-    return this.command('reconcile.execute', params);
-  }
-
-  decideApproval(params: Command & {
-    approvalId: string;
-    decision: 'allow_once' | 'allow_session' | 'deny' | { optionId: string };
-  }): Promise<unknown> {
-    return this.command('approval.decide', params);
   }
 
   answerUserInput(params: Command & {
@@ -369,64 +341,6 @@ export class AgoraDaemonClient {
     answers: Record<string, string[]>;
   }): Promise<unknown> {
     return this.command('user_input.answer', params);
-  }
-
-  listWorktrees(params?: { workspaceId?: string; projectId?: string; taskId?: string }): Promise<unknown> {
-    return this.request('worktree.list', { workspaceId: params?.workspaceId || undefined, projectId: params?.projectId || undefined, taskId: params?.taskId || undefined });
-  }
-
-  listWorktreeOperations(params?: {
-    workspaceId?: string;
-    worktreeId?: string;
-    taskId?: string;
-    phase?: string;
-  }): Promise<unknown> {
-    return this.request('worktree.operations', {
-      workspaceId: params?.workspaceId || undefined,
-      worktreeId: params?.worktreeId || undefined,
-      taskId: params?.taskId || undefined,
-      phase: params?.phase || undefined,
-    });
-  }
-
-  reconcileWorktreeOperation(params: WorktreeCommand & {
-    intentId: string;
-    action: WorktreeReconcileAction;
-    expectedWriteGeneration?: number;
-    confirmedStopped?: boolean;
-    note?: string;
-  }): Promise<unknown> {
-    return this.command('worktree.reconcile', params);
-  }
-
-  listInboxDeliveries(params?: {
-    workspaceId?: string;
-    recipientAgentId?: string;
-    status?: string;
-    scope?: string;
-    turnLease?: string;
-    generation?: number;
-    staleOnly?: boolean;
-  }): Promise<unknown> {
-    return this.request('inbox.list', {
-      workspaceId: params?.workspaceId || undefined,
-      recipientAgentId: params?.recipientAgentId || undefined,
-      status: params?.status || undefined,
-      scope: params?.scope || undefined,
-      turnLease: params?.turnLease || undefined,
-      ...(params?.generation !== undefined ? { generation: params.generation } : {}),
-      ...(params?.staleOnly === true ? { staleOnly: true } : {}),
-    });
-  }
-
-  reconcileInboxDelivery(params: Command & {
-    messageId: string;
-    recipientAgentId: string;
-    action: InboxReconcileAction;
-    targetGeneration?: number;
-    note?: string;
-  }): Promise<unknown> {
-    return this.command('inbox.reconcile', params);
   }
 
   private handleLine(line: string): void {

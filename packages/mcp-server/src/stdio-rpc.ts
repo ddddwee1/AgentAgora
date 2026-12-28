@@ -11,7 +11,6 @@ const content = (value: unknown, isError = false) => ({
 });
 
 export function serve(input: Readable, output: Writable, backend: {
-  bridge: boolean;
   list(): unknown[] | Promise<unknown[]>;
   call(name: string, args: Params): unknown;
 }) {
@@ -33,12 +32,12 @@ export function serve(input: Readable, output: Writable, backend: {
       if (method === 'initialize') {
         const version = params.protocolVersion;
         send({ result: {
-          protocolVersion: backend.bridge && typeof version === 'string' && version ? version : '2024-11-05',
+          protocolVersion: typeof version === 'string' && version ? version : '2024-11-05',
           capabilities: { tools: {} },
           instructions: '只用列出的工具。协作传 agent 或 members 数组，成员可指定 id、adapter（GPT 用 codex-app-server，Gemini 用 agy-acp，Claude 用 claude-code）、model、effort。text 保留用户限制。等待时直接结束本轮，系统自动接续。',
-          serverInfo: { name: backend.bridge ? 'agora-mcp-bridge' : 'agora-mcp-server', version: packageVersion },
+          serverInfo: { name: 'agora-mcp-bridge', version: packageVersion },
         } });
-      } else if (method === 'ping' && backend.bridge) {
+      } else if (method === 'ping') {
         send({ result: {} });
       } else if (method === 'tools/list') {
         send({ result: { tools: await backend.list() } });

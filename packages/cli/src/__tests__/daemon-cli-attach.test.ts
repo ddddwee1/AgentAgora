@@ -10,7 +10,6 @@ import {
   parseAgoraConfig,
   type AgentPrincipal,
   type PersistentWorkspaceEvent,
-  type TransientStreamDelta,
 } from '@agora/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { formatStatusLine, runCli } from '../index.js';
@@ -18,16 +17,11 @@ import { formatStatusLine, runCli } from '../index.js';
 function makePrincipal(
   workspaceId: string,
   agentId: string,
-  role: 'chief' | 'pm' | 'worker',
+  role: 'chief' | 'worker',
   projectId: string | null,
   rootDir: string,
 ): AgentPrincipal {
-  const allowedScopes =
-    role === 'chief'
-      ? ['root', 'council']
-      : role === 'pm'
-        ? ['council', `project:${projectId}`]
-        : [`project:${projectId}`];
+  const allowedScopes = role === 'chief' ? ['root', 'council'] : [`project:${projectId}`];
   return {
     workspaceId,
     agentId,
@@ -61,157 +55,14 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it('records who decided: the local user, or the browser that acted through Agora Remote', async () => {
-    const orch = new AgoraOrchestrator({ workspaceId: 'ws-daemon', dbPath, providers: { 'scripted-mock': new ScriptedMockAdapter({ onTurn: async () => {} }) } });
-    const daemon = new AgoraDaemonServer({ socketPath });
-    daemon.registerWorkspace(orch);
-    await daemon.start();
-    const local = new AgoraDaemonClient(socketPath), web = new AgoraDaemonClient(socketPath, 'remote:Safari·iPhone');
-    try {
-      const ask = () => orch.store.createApproval({ targetKind: 'native_tool', expiresAt: null, summary: 'run it' });
-      const first = ask(), second = ask();
-      await local.decideApproval({ workspaceId: 'ws-daemon', approvalId: first.approvalId, decision: 'deny' });
-      await web.decideApproval({ workspaceId: 'ws-daemon', approvalId: second.approvalId, decision: 'deny' });
-      expect(orch.store.getApproval(first.approvalId)!.decidedBy).toBe('user:cli');
-      expect(orch.store.getApproval(second.approvalId)!.decidedBy).toBe('user:remote:Safari·iPhone');
-    } finally {
-      local.close();
-      web.close();
-      await daemon.stop();
-      await orch.shutdown();
-    }
-  });
-
-  it('recovers 100% of persistent final answers, approvals, and terminals via snapshot(N) + seq > N even under 100% transient delta loss', async () => {
+  it('exercises Headless CLI (`status`, `resume`) and verifies all Rev 2.3 exit codes (0/1/2/3/130)', async () => {
     const clock = new ManualClock(1_700_000_000_000);
-    const mock = new ScriptedMockAdapter({
-      onTurn: async (ctx) => {
-        // Emit many transient deltas that will be 100% dropped on disconnect / --drop-deltas!
-        for (let i = 0; i < 20; i++) {
-          ctx.emit({
-            type: 'message.delta',
-            hostSessionId: ctx.hostSessionId,
-            turnId: ctx.turnId,
-            delta: `chunk-${i} `,
-            timestamp: clock.now(),
-          });
-        }
-        ctx.emit({
-          type: 'message.final',
-          hostSessionId: ctx.hostSessionId,
-          turnId: ctx.turnId,
-          text: 'FINAL_PERSISTED_ANSWER_42',
-          timestamp: clock.now(),
-        });
-        ctx.emit({
-          type: 'turn.completed',
-          hostSessionId: ctx.hostSessionId,
-          turnId: ctx.turnId,
-          finalText: 'FINAL_PERSISTED_ANSWER_42',
-          timestamp: clock.now(),
-        });
-      },
-    });
-
-    const orch = new AgoraOrchestrator({
-      workspaceId: 'ws-daemon',
-      dbPath,
-      clock,
-      providers: { 'scripted-mock': mock },
-    });
-    const pm1 = makePrincipal('ws-daemon', 'p1/pm', 'pm', 'p1', projADir);
-    const w1 = makePrincipal('ws-daemon', 'p1/w1', 'worker', 'p1', projADir);
-    orch.registerAgent(pm1, { engineKind: 'scripted-mock' });
-    orch.registerAgent(w1, { engineKind: 'scripted-mock' });
-
-    const daemon = new AgoraDaemonServer({ socketPath });
-    daemon.registerWorkspace(orch);
-    await daemon.start();
-
-    try {
-      const wave = orch.store.createWave({
-        waveId: 'wave-attach',
-        goal: 'Attach delta loss recovery',
-      });
-      const task = orch.store.createTask({
-        taskId: 'task-attach',
-        waveId: wave.waveId,
-        projectId: 'p1',
-        title: 'Delta stream task',
-        assignee: 'p1/w1',
-        acceptanceCriteria: 'ok',
-        targetDir: projADir,
-      });
-
-      // Client 1 attaches BEFORE the turn, then disconnects (missing 100% of deltas AND events during the turn!)
-      const client1 = new AgoraDaemonClient(socketPath);
-      await client1.connect();
-      const initialAttach = await client1.attach({ workspaceId: 'ws-daemon', includeTransientDeltas: false });
-      const seqBeforeDisconnect = initialAttach.snapshot.snapshotSeq;
-      client1.close();
-
-      // Client 2 stays attached WITH transient deltas disabled (`includeTransientDeltas: false`) to verify live persistent delivery without deltas
-      const liveEvents: PersistentWorkspaceEvent[] = [];
-      const liveDeltas: TransientStreamDelta[] = [];
-      const client2 = new AgoraDaemonClient(socketPath);
-      await client2.connect();
-      await client2.attach(
-        { workspaceId: 'ws-daemon', includeTransientDeltas: false },
-        {
-          onPersistentEvent: (ev) => liveEvents.push(ev),
-          onTransientDelta: (d) => liveDeltas.push(d),
-        },
-      );
-
-      // Run the turn + create and decide an approval while Client 1 is disconnected!
-      await orch.dispatchTaskAttempt(task.taskId, { prompt: 'EMIT_DELTAS_AND_FINAL' });
-      const apr = orch.store.createApproval({
-        targetKind:'native_tool', expiresAt:null,
-        summary: 'Promote asset-1',
-      });
-      await orch.decideApproval(formatUserActorKey('operator'), 'cmd-apr-attach', {
-        approvalId: apr.approvalId,
-        decision: 'allow_once',
-      });
-
-      // Wait briefly for socket frames to flush to Client 2
-      await new Promise((r) => setTimeout(r, 30));
-      client2.close();
-
-      // Client 2 received ZERO transient deltas, yet received 100% of persistent events with strictly increasing unique seq!
-      expect(liveDeltas).toHaveLength(0);
-      const liveSeqs = liveEvents.map((e) => e.workspaceSeq);
-      expect(new Set(liveSeqs).size).toBe(liveSeqs.length);
-      expect(liveEvents.some((e) => e.eventType === 'turn.message_final')).toBe(true);
-      expect(liveEvents.some((e) => e.eventType === 'approval.decided')).toBe(true);
-      expect(liveEvents.some((e) => e.eventType === 'turn.terminal')).toBe(true);
-
-      // Client 1 reconnects with `fromSeq = seqBeforeDisconnect` -> snapshot(N) + seq > N catches up 100% with ZERO duplicates!
-      const client1Reconnect = new AgoraDaemonClient(socketPath);
-      await client1Reconnect.connect();
-      const caughtUp = await client1Reconnect.attach({
-        workspaceId: 'ws-daemon',
-        fromSeq: seqBeforeDisconnect,
-        includeTransientDeltas: false,
-      });
-      client1Reconnect.close();
-
-      const caughtSeqs = caughtUp.missedEvents.map((e) => e.workspaceSeq);
-      expect(new Set(caughtSeqs).size).toBe(caughtSeqs.length);
-      expect(caughtSeqs.every((s) => s > seqBeforeDisconnect)).toBe(true);
-      const finalMsg = caughtUp.missedEvents.find((e) => e.eventType === 'turn.message_final');
-      expect((finalMsg?.payload as { text?: string })?.text).toBe('FINAL_PERSISTED_ANSWER_42');
-      expect(caughtUp.missedEvents.some((e) => e.eventType === 'approval.decided')).toBe(true);
-      expect(caughtUp.missedEvents.some((e) => e.eventType === 'turn.terminal')).toBe(true);
-    } finally {
-      await daemon.stop();
-      await orch.shutdown();
-    }
-  });
-
-  it('exercises Headless CLI (`status`, `run`, `attach`, `reconcile`) and verifies all Rev 2.3 exit codes (0/1/2/3/130)', async () => {
-    const clock = new ManualClock(1_700_000_000_000);
-    const mock = new ScriptedMockAdapter({ onTurn: async () => {} });
+    // A task started again reports its delivery. The crash fixtures below never reach a task prompt.
+    const mock = new ScriptedMockAdapter({ onTurn: async (ctx) => {
+      if (!ctx.prompt.startsWith('[TASK]')) return;
+      const marker = /\[\[agora:done:[^\]]+\]\]/.exec(ctx.prompt)?.[0] ?? '';
+      ctx.emit({ type: 'turn.completed', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, finalText: 'done\n' + marker, timestamp: clock.now() });
+    } });
     const config = parseAgoraConfig({ runtime: { concurrency: { interaction: 3, execution: 4 } } });
     const orch = new AgoraOrchestrator({
       workspaceId: 'ws-cli',
@@ -220,9 +71,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       clock,
       providers: { 'scripted-mock': mock },
     });
-    const pm1 = makePrincipal('ws-cli', 'p1/pm', 'pm', 'p1', projADir);
     const w1 = makePrincipal('ws-cli', 'p1/w1', 'worker', 'p1', projADir);
-    orch.registerAgent(pm1, { engineKind: 'scripted-mock' });
     orch.registerAgent(w1, { engineKind: 'scripted-mock' });
 
     const daemon = new AgoraDaemonServer({ socketPath });
@@ -250,7 +99,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       expect(statusOut.stdout).toContain(formatStatusLine(orch.scheduler.getStatusSnapshot(orch.store)));
 
       // 2. Exit code 0 (`succeeded`)
-      const wOk = orch.store.createWave({ waveId: 'w-ok', goal: 'OK' });
+      const wOk = orch.store.createWave({ waveId: 'wave-ok', goal: 'OK' });
       orch.store.createTask({
         taskId: 't-ok',
         waveId: wOk.waveId,
@@ -260,11 +109,11 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         acceptanceCriteria: 'ok',
         status: 'succeeded',
       });
-      const r0 = await captureCli(['auto', '--wave', wOk.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
+      const r0 = await captureCli(['resume', wOk.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
       expect(r0.code).toBe(HEADLESS_EXIT_CODES.SUCCEEDED);
 
       // 3. Exit code 1 (`failed`)
-      const wFail = orch.store.createWave({ waveId: 'w-fail', goal: 'Fail' });
+      const wFail = orch.store.createWave({ waveId: 'wave-fail', goal: 'Fail' });
       orch.store.createTask({
         taskId: 't-fail',
         waveId: wFail.waveId,
@@ -274,11 +123,11 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         acceptanceCriteria: 'ok',
         status: 'failed',
       });
-      const r1 = await captureCli(['auto', '--wave', wFail.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
+      const r1 = await captureCli(['resume', wFail.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
       expect(r1.code).toBe(HEADLESS_EXIT_CODES.FAILED);
 
       // 4. Exit code 3 (`partial_success`)
-      const wPartial = orch.store.createWave({ waveId: 'w-partial', goal: 'Partial' });
+      const wPartial = orch.store.createWave({ waveId: 'wave-partial', goal: 'Partial' });
       orch.store.createTask({
         taskId: 't-p-req',
         waveId: wPartial.waveId,
@@ -299,11 +148,11 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         acceptanceCriteria: 'ok',
         status: 'failed',
       });
-      const r3 = await captureCli(['auto', '--wave', wPartial.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
+      const r3 = await captureCli(['resume', wPartial.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
       expect(r3.code).toBe(HEADLESS_EXIT_CODES.PARTIAL_SUCCESS);
 
       // 5. Exit code 130 (`cancelled`)
-      const wCancel = orch.store.createWave({ waveId: 'w-cancel', goal: 'Cancel' });
+      const wCancel = orch.store.createWave({ waveId: 'wave-cancel', goal: 'Cancel' });
       orch.store.createTask({
         taskId: 't-cancel',
         waveId: wCancel.waveId,
@@ -314,13 +163,13 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         status: 'ready',
       });
       orch.cancelWave(formatUserActorKey('operator'), 'cmd-cli-cancel', wCancel.waveId);
-      const r130 = await captureCli(['auto', '--wave', wCancel.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
+      const r130 = await captureCli(['resume', wCancel.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
       expect(r130.code).toBe(HEADLESS_EXIT_CODES.CANCELLED);
 
       // 6. Exit code 2 (`needs_reconciliation`) + `agora reconcile` CLI unlocks it!
-      const wRec = orch.store.createWave({ waveId: 'w-rec', goal: 'Reconcile' });
+      const wRec = orch.store.createWave({ waveId: 'wave-rec', goal: 'Reconcile' });
       const tRec = orch.store.createTask({
-        taskId: 't-rec',
+        taskId: 'task-rec',
         waveId: wRec.waveId,
         projectId: 'p1',
         title: 'Crash task',
@@ -337,38 +186,20 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       const intent = orch.store.listExecutionIntents({ taskId: tRec.taskId })[0]!;
       orch.reconciliationManager.markNeedsReconciliation(intent.intentId, 'stopped_clean');
 
-      const r2 = await captureCli(['auto', '--wave', wRec.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
+      const r2 = await captureCli(['resume', wRec.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
       expect(r2.code).toBe(HEADLESS_EXIT_CODES.AWAITING_HUMAN);
 
-      const recCli = await captureCli([
-        '--seen',orch.reconciliationManager.inspect(intent.intentId).seen,
-        'reconcile',
-        intent.intentId,
-        '--action',
-        'retry-clean',
-        '--write-gen',
-        String(intent.writeGeneration),
-        '--command-id',
-        'cmd-cli-rec-1',
-        '--socket',
-        socketPath,
-        '--workspace',
-        'ws-cli',
-      ]);
-      expect(recCli.code).toBe(0);
+      // `agora resume <task>` confirms that the interrupted execution stopped, and follows the goal to its end.
+      const recCli = await captureCli(['resume', tRec.taskId, '--command-id', 'cmd-cli-rec-1', '--socket', socketPath, '--workspace', 'ws-cli']);
+      expect(recCli.code, recCli.stderr).toBe(0);
+      expect(orch.store.getExecutionIntent(intent.intentId)?.status).toBe('reconciled');
       expect(orch.lockManager.inspect(projADir)).toBeNull();
 
-      // 7. `agora attach --drop-deltas` returns valid snapshot JSON
-      const attCli = await captureCli(['attach', '--drop-deltas', '--socket', socketPath, '--workspace', 'ws-cli']);
-      expect(attCli.code).toBe(0);
-      const parsedAtt = JSON.parse(attCli.stdout) as { snapshot: { workspaceId: string } };
-      expect(parsedAtt.snapshot.workspaceId).toBe('ws-cli');
-
-      // 8. Public CLI reconciliation from `unknown` -> `request-stop` / `observe --confirmed-stop` -> `retry-clean`,
-      //    plus distinct default commandIds, idempotent replay, and 409 conflict on same commandId with different payload!
-      const wUnk = orch.store.createWave({ waveId: 'w-unk', goal: 'Public reconcile' });
+      // 7. An execution whose end nobody saw: `resume` asks the engine to stop it, settles it once, and a replay of the
+      //    same command changes nothing. Another command under the same id is refused.
+      const wUnk = orch.store.createWave({ waveId: 'wave-unk', goal: 'Public reconcile' });
       const tUnk = orch.store.createTask({
-        taskId: 't-unk',
+        taskId: 'task-unk',
         waveId: wUnk.waveId,
         projectId: 'p1',
         title: 'Unknown crash task',
@@ -384,91 +215,19 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       ).rejects.toThrow(SimulatedCrashError);
       const unkIntent = orch.store.listExecutionIntents({ taskId: tUnk.taskId })[0]!;
       orch.reconciliationManager.markNeedsReconciliation(unkIntent.intentId, 'unknown');
-
-      // Unlocking while unknown MUST fail
-      const blockedRec = await captureCli([
-        'reconcile',
-        unkIntent.intentId,
-        '--action',
-        'retry-clean',
-        '--socket',
-        socketPath,
-        '--workspace',
-        'ws-cli',
-      ]);
-      expect(blockedRec.code).toBe(1);
-
-      // Public `observe --confirmed-stop stopped_partial` transitions unknown -> stopped_partial cleanly!
-      const readReview=()=>orch.reconciliationManager.inspect(unkIntent.intentId).seen;
-      const obsRec = await captureCli([
-        '--seen',readReview(),'--write-gen',String(unkIntent.writeGeneration),
-        'reconcile',
-        unkIntent.intentId,
-        '--action',
-        'observe',
-        '--confirmed-stop',
-        'stopped_partial',
-        '--socket',
-        socketPath,
-        '--workspace',
-        'ws-cli',
-      ]);
-      expect(obsRec.code).toBe(0);
-      expect(orch.store.getExecutionIntent(unkIntent.intentId)?.stopEvidence).toBe('stopped_partial');
-
-      // Now `retry-clean` with explicit --command-id succeeds, replay succeeds, different payload with same commandId fails 409!
-      const seen=readReview();
-      const okRec = await captureCli([
-        '--seen',seen,
-        'reconcile',
-        unkIntent.intentId,
-        '--action',
-        'retry-clean',
-        '--write-gen',
-        String(unkIntent.writeGeneration),
-        '--command-id',
-        'cmd-pub-rec-final',
-        '--socket',
-        socketPath,
-        '--workspace',
-        'ws-cli',
-      ]);
-      expect(okRec.code).toBe(0);
+      const r2b = await captureCli(['resume', wUnk.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
+      expect(r2b.code).toBe(HEADLESS_EXIT_CODES.AWAITING_HUMAN);
+      const resume = ['resume', tUnk.taskId, '--command-id', 'cmd-pub-rec-final', '--socket', socketPath, '--workspace', 'ws-cli'];
+      const okRec = await captureCli(resume);
+      expect(okRec.code, okRec.stderr).toBe(0);
+      expect(orch.store.getExecutionIntent(unkIntent.intentId)?.status).toBe('reconciled');
       expect(orch.lockManager.inspect(projADir)).toBeNull();
-
-      const replayRec = await captureCli([
-        '--seen',seen,
-        'reconcile',
-        unkIntent.intentId,
-        '--action',
-        'retry-clean',
-        '--write-gen',
-        String(unkIntent.writeGeneration),
-        '--command-id',
-        'cmd-pub-rec-final',
-        '--socket',
-        socketPath,
-        '--workspace',
-        'ws-cli',
-      ]);
+      const attempts = orch.store.listAttempts(tUnk.taskId).length;
+      const replayRec = await captureCli(resume);
       expect(replayRec.code).toBe(0);
-      expect(JSON.parse(replayRec.stdout).replayed).toBe(true);
-
-      const conflictRec = await captureCli([
-        '--seen',seen,
-        'reconcile',
-        unkIntent.intentId,
-        '--action',
-        'accept',
-        '--write-gen',
-        String(unkIntent.writeGeneration),
-        '--command-id',
-        'cmd-pub-rec-final',
-        '--socket',
-        socketPath,
-        '--workspace',
-        'ws-cli',
-      ]);
+      expect(JSON.parse(replayRec.stdout)).toMatchObject({ waveId: wUnk.waveId, status: 'succeeded' });
+      expect(orch.store.listAttempts(tUnk.taskId)).toHaveLength(attempts);
+      const conflictRec = await captureCli(['pause', tUnk.taskId, '--command-id', 'cmd-pub-rec-final', '--socket', socketPath, '--workspace', 'ws-cli']);
       expect(conflictRec.code).toBe(1);
     } finally {
       await daemon.stop();
@@ -502,9 +261,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       clock,
       providers: { 'scripted-mock': mock },
     });
-    const pm1 = makePrincipal('ws-page', 'p1/pm', 'pm', 'p1', projADir);
     const w1 = makePrincipal('ws-page', 'p1/w1', 'worker', 'p1', projADir);
-    orch.registerAgent(pm1, { engineKind: 'scripted-mock' });
     orch.registerAgent(w1, { engineKind: 'scripted-mock' });
 
     const daemon = new AgoraDaemonServer({ socketPath });
@@ -525,18 +282,13 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
 
       const cursorStart = orch.store.getLatestWorkspaceSeq();
 
-      // Append exact 1-page (500) + extra 750 = 1,250 progress events, then run final turn + approval!
+      // Append exact 1-page (500) + extra 750 = 1,250 progress events, then run the final turn!
       orch.store.transaction(() => {
         for (let i = 0; i < 1250; i++) {
           orch.store.appendEvent('progress.tick', { i });
         }
       });
       await orch.dispatchTaskAttempt(task.taskId, { prompt: 'produce final' });
-      const apr = orch.store.createApproval({
-        targetKind:'native_tool', expiresAt:null,
-        summary: 'Page approval',
-      });
-      await orch.decideApproval(formatUserActorKey('operator'), 'cmd-pg-apr', { approvalId: apr.approvalId, decision: 'allow_once' });
 
       const client = new AgoraDaemonClient(socketPath);
       await client.connect();
@@ -577,7 +329,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         expect(combined[i]!.workspaceSeq).toBe(combined[i - 1]!.workspaceSeq + 1);
       }
       expect(combined.some((e) => e.eventType === 'turn.message_final')).toBe(true);
-      expect(combined.some((e) => e.eventType === 'approval.decided')).toBe(true);
       expect(combined.some((e) => e.eventType === 'turn.terminal')).toBe(true);
 
       // 4. Mid-stream reconnect from last received workspaceSeq -> receives ONLY new post-disconnect events, zero overlap!
@@ -625,8 +376,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
     });
     const w1 = makePrincipal('ws-rec-cap', 'p1/w1', 'worker', 'p1', projADir);
     const w2 = makePrincipal('ws-rec-cap', 'p2/w2', 'worker', 'p2', projBDir);
-    const pm1 = makePrincipal('ws-rec-cap', 'p1/pm', 'pm', 'p1', projADir);
-    orch1.registerAgent(pm1, { engineKind: 'scripted-mock' });
     orch1.registerAgent(w1, { engineKind: 'scripted-mock' });
     orch1.registerAgent(w2, { engineKind: 'scripted-mock' });
     orch1.boot();
@@ -658,15 +407,13 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
     crashMock.closeSession = async () => {
       throw new Error('simulated close failure');
     };
-    const stopRes = await orch1.reconciliationManager.reconcileAsync(formatUserActorKey('op'), 'cmd-stop-fail', {
-      intentId: run1.executionIntent.intentId,
-      action: 'request-stop',
-    });
-    expect(stopRes.intent.stopEvidence).toBe('unknown');
+    await expect(orch1.reconciliationManager.confirmStopped(formatUserActorKey('op'), 'cmd-stop-fail', 't1'))
+      .rejects.toThrow(/旧执行仍在运行/);
+    expect(orch1.store.getExecutionIntent(run1.executionIntent.intentId)?.stopEvidence).toBe('unknown');
     expect(orch1.lockManager.inspect(projADir)?.status).toBe('reconciliation_protected');
 
     // Also add an expiring user_input before restart so we test post-restart expiry!
-    const uiExp = orch1.approvalHub.recordUserInputRequest({
+    const uiExp = orch1.userInputs.record({
       waveId: wv.waveId,
       taskId: 't2',
       attemptId: 'att-old',
@@ -687,7 +434,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       clock,
       providers: { 'scripted-mock': new ScriptedMockAdapter({ onTurn: async () => {} }) },
     });
-    orch2.registerAgent(pm1, { engineKind: 'scripted-mock' });
     orch2.registerAgent(w1, { engineKind: 'scripted-mock' });
     orch2.registerAgent(w2, { engineKind: 'scripted-mock' });
     orch2.boot();
@@ -699,11 +445,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       statusCode: 429,
     });
     // Confirm stop -> releases reconciling slot -> t2 runs cleanly!
-    orch2.reconciliationManager.reconcile(formatUserActorKey('op'), 'cmd-obs-stop', {
-      intentId: run1.executionIntent.intentId,
-      action: 'observe',
-      confirmedStopEvidence: 'stopped_partial',
-    });
+    await orch2.reconciliationManager.confirmStopped(formatUserActorKey('op'), 'cmd-obs-stop', 't1');
     const t2Res = await orch2.dispatchTaskAttempt('t2', { prompt: 'runs-now' });
     expect(t2Res.terminalEvent.type).toBe('turn.completed');
     await orch2.shutdown();
@@ -742,9 +484,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       clock,
       providers: { 'scripted-mock': concMock },
     });
-    const limPm = makePrincipal('ws-lim', 'p1/pm', 'pm', 'p1', projADir);
     const limW = makePrincipal('ws-lim', 'p1/w1', 'worker', 'p1', projADir);
-    limitedOrch.registerAgent(limPm, { engineKind: 'scripted-mock' });
     limitedOrch.registerAgent(limW, { engineKind: 'scripted-mock' });
 
     // Register limited(2) FIRST, then big(6) SECOND -> global cap expands to 6 while limited stays capped at 2!
@@ -812,7 +552,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         }),
       },
     });
-    orchA1.registerAgent(makePrincipal('ws-a', 'p1/pm', 'pm', 'p1', sharedDir), { engineKind: 'scripted-mock' });
     orchA1.registerAgent(makePrincipal('ws-a', 'p1/w1', 'worker', 'p1', sharedDir), { engineKind: 'scripted-mock' });
     orchA1.boot();
     const waveA = orchA1.store.createWave({ waveId: 'w-a', goal: 'A' });
@@ -836,7 +575,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       clock,
       providers: { 'scripted-mock': new ScriptedMockAdapter({ onTurn: async () => {} }) },
     });
-    orchA2.registerAgent(makePrincipal('ws-a', 'p1/pm', 'pm', 'p1', sharedDir), { engineKind: 'scripted-mock' });
     orchA2.registerAgent(makePrincipal('ws-a', 'p1/w1', 'worker', 'p1', sharedDir), { engineKind: 'scripted-mock' });
 
     const orchB = new AgoraOrchestrator({
@@ -845,7 +583,6 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       clock,
       providers: { 'scripted-mock': new ScriptedMockAdapter({ onTurn: async () => {} }) },
     });
-    orchB.registerAgent(makePrincipal('ws-b', 'p1/pm', 'pm', 'p1', sharedDir), { engineKind: 'scripted-mock' });
     orchB.registerAgent(makePrincipal('ws-b', 'p1/w1', 'worker', 'p1', sharedDir), { engineKind: 'scripted-mock' });
 
     const daemon = new AgoraDaemonServer({ socketPath });
@@ -871,15 +608,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       });
 
       // After reconciling ws-a's intent, sharedDir unlocks globally and ws-b succeeds cleanly!
-      orchA2.reconciliationManager.reconcile(formatUserActorKey('op'), 'cmd-obs', {
-        intentId: resA.executionIntent.intentId,
-        action: 'observe',
-        confirmedStopEvidence: 'stopped_partial',
-      });
-      orchA2.reconciliationManager.reconcile(formatUserActorKey('op'), 'cmd-abort', {
-        intentId: resA.executionIntent.intentId,
-        action: 'abort',
-      });
+      await orchA2.reconciliationManager.confirmStopped(formatUserActorKey('op'), 'cmd-obs', 't-a');
 
       const resB = await orchB.dispatchTaskAttempt('t-b', { prompt: 'write-b-now' });
       expect(resB.terminalEvent.type).toBe('turn.completed');

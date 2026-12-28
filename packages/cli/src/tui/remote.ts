@@ -7,9 +7,7 @@ import { RemoteBatch, RemoteView } from './remote-state.js';
 import type { ModelCatalog, ProductionEngineKind, Task } from '@agora/protocol';
 import { frameText, remoteHistory } from './history.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { snapshot } from '../upgrade/prepare.js';
-import { baseline, type Baseline } from '../upgrade/publish.js';
-import { preferences, setAutomatic, upgradeMode, type UpgradeMode } from '../upgrade/targets.js';
+import { preferences, upgradeMode, type UpgradeMode } from '../upgrade/targets.js';
 import { launchUpgrade } from '../upgrade/control.js';
 import { inProgress, switching, versionOf, type UpgradeProgress } from '../upgrade/state.js';
 import { legacyKey, readBinding, remoteOrigin, remoteUrl } from '../remote-pair.js';
@@ -40,83 +38,21 @@ type Action = {
   taskPage?: boolean;
   focusTask?:string;
   panel?: {taskId:string;before?:number};
-  prefs?: Record<string,unknown>;
-  review?: {intentId:string;action:string;seen:string;expectedWriteGeneration?:number};
   reportTaskId?: string;
-  /** A project whose uncommitted changes the page shows. */
-  changes?: string;
-  library?: {exchange?: boolean; id?: string; offset?: number; limit?: number; action?: string; scope?: string; sourceId?: string; prefix?: string; tag?: string; kind?: string; docId?: string; query?: string; projectId?: string; path?: string; ref?: string};
+  /** Asks for the uncommitted changes in the directory. Older pages name the project. */
+  changes?: boolean | string;
+  library?: {id?: string; offset?: number; limit?: number; action?: string; scope?: string; tag?: string; query?: string; ref?: string};
   snapshotSeq?: number;
-  approvalId?: string;
-  decision?: string;
   catalog?: ProductionEngineKind;
   refresh?: boolean;
-  upgradeAfter?: boolean;
 };
-type Execute = (args: string[], agent: string, operator?: string) => Promise<{ ok: boolean; delivered?: boolean; message?: string }>;
+type Execute = (args: string[], agent: string, operator?: string) => Promise<{ ok: boolean; message?: string }>;
 export type RemoteLogin = { at: number; ok: boolean; address: string; browser: string };
 // Who acted from the web, as the workspace records it: `user:remote:Safari·iPhone`.
 const operatorOf = (device?: string) => 'remote' + (device ? ':' + device.replace(/\s+/g, '-').replace(/[^\p{L}\p{N}·._-]/gu, '').slice(0, 40) : '');
-const verbs = new Set([
-  'auto',
-  'wave',
-  'consult',
-  'message',
-  'answer',
-  'setup',
-  'model',
-  'task',
-  'project',
-  'worker',
-  'reorg',
-  'changes',
-  'status',
-  'cancel',
-  'approve',
-  'deny',
-  'commit',
-  'worktree',
-  'kb',
-  'library',
-  'help',
-  'reconcile',
-]);
+const verbs = new Set(['auto', 'pause', 'resume', 'cancel', 'answer', 'model', 'status', 'commit', 'kb', 'help']);
 const flags = new Set([
-  '--dry-run',
-  '--no-repo-write',
-  '--apply',
-  '--project',
-  '--wave',
-  '--run',
-  '--create-workers',
-  '--effort',
-  '--model',
-  '--adapter',
-  '--item',
-  '--message',
-  '--json',
-  '--worker',
-  '--chief',
-  '--task',
-  '--branch',
-  '--agent',
-  '--base',
-  '--action',
-  '--intent',
-  '--write-gen',
-  '--seen',
-  '--worktree',
-  '--delete-ignored',
-  '--scope',
-  '--source',
-  '--prefix',
-  '--tag',
-  '--kind',
-  '--id',
-  '--query',
-  '--offset',
-  '--limit',
-  '--ref',
+  '--no-repo-write', '--effort', '--message', '--json', '--task', '--scope', '--tag', '--id', '--query', '--offset', '--limit', '--ref',
 ]);
 
 // Arguments are never passed through a shell. A remote operator cannot choose another
@@ -129,20 +65,9 @@ export function remoteArgs(input: unknown): string[] {
     throw new Error(refused);
   const { head } = splitText(input);
   const {positionals} = parseFlags(head); // names a mistyped command or option
-  if (positionals[0]==='wave' && !['pause','resume','status'].includes(positionals[1]??'')) throw new Error(refused);
-  if (positionals[0]==='reconcile')
-    throw new Error('请从任务面板核对执行');
-  if (positionals[0]==='task' && !['link','retry','report','resume','pause','cancel','scratch'].includes(positionals[1]??''))
-    throw new Error('请在本机查看任务详情');
   if (positionals[0] === 'kb' && !kbReads.includes(positionals[1] ?? ''))
     throw new Error('Remote 只能搜索和阅读共享知识');
-  if (positionals[0] === 'library' && !['sources','list','search','read'].includes(positionals[1] ?? 'list'))
-    throw new Error('请在本机同步知识库');
   if (!verbs.has(input[0]) || head.some((a) => a.startsWith('--') && !flags.has(a.split('=', 1)[0]!))) throw new Error(refused);
-  if (input[0] === 'reorg' && (!['status', 'cancel', 'commit'].includes(input[1]) || input.length > 3))
-    throw new Error('请由 Chief 预览或分配重组计划');
-  if (input[0] === 'project' && !['pause', 'resume', 'archive'].includes(input[1]))
-    throw new Error('请在本机登记目录，或使用团队预览');
   return input;
 }
 
@@ -185,10 +110,9 @@ export class RemoteSession {
     return catalog;
   };
   settings() {
-    const { enabled, automatic, destination, site, problem } = preferences(this.source, this.workspace);
-    return { enabled, automatic, destination, site, problem };
+    const { enabled, destination, site, problem } = preferences(this.source, this.workspace);
+    return { enabled, destination, site, problem };
   }
-  automatic = () => this.settings().automatic;
   private displaySettings: ReturnType<RemoteSession['settings']>;
   private settingsTimer?: ReturnType<typeof setInterval>;
   settingsSnapshot = () => this.displaySettings;
@@ -199,75 +123,22 @@ export class RemoteSession {
     this.lastPublished = undefined;
     for (const fn of this.listeners) fn();
   }
-  async upgrade(mode: UpgradeMode, task?: { baseline: Baseline; expected: string; key: string; automatic: boolean }) {
+  async upgrade(mode: UpgradeMode) {
     if (!this.source) throw new Error('请在本机用 agora --self-dev 开启源码升级');
     if (inProgress(this.progress)) throw new Error('已有升级在运行');
     const config = preferences(this.source, this.workspace);
     if (mode !== 'local' && !config.enabled) throw new Error(config.problem ?? '请先在本机配置部署目标');
-    if (task && (task.key !== config.key || (task.automatic && !config.automatic))) throw new Error('升级设置已更改');
-    await launchUpgrade({
-      source: this.source, workspace: this.workspace, mode, targetKey: config.key,
-      baseline: task?.baseline, expected: task?.expected, automatic: task?.automatic,
-    });
+    await launchUpgrade({ source: this.source, workspace: this.workspace, mode, targetKey: config.key });
   }
 
-  private running = 0;
-  private generation = 0;
-  // Both entry points use the same delivery receipt and the same machine-local target.
-  async perform(args: string[], agent: string, once = false, remote = false, operator?: string) {
+  async perform(args: string[], agent: string, operator?: string) {
     if (switching(this.progress)) throw new Error('正在切换版本，请稍后重试');
-    const config = preferences(this.source, this.workspace);
-    const mode = config.enabled ? 'full' : 'local';
-    if (args[0] === 'upgrade') {
-      if (!this.source) throw new Error('请在本机用 agora --self-dev 开启源码升级');
-      if (args.length === 3 && args[1] === 'auto' && (args[2] === 'on' || args[2] === 'off')) {
-        setAutomatic(this.source, this.workspace, args[2] === 'on');
-        this.generation++;
-        this.lastPublished = undefined;
-        this.refreshSettings();
-        this.publish();
-        return { ok: true, message: '交付后自动完整升级已' + (args[2] === 'on' ? '开启' : '关闭') };
-      }
-      if (args.length > 2) throw new Error('仅支持 /upgrade full、local、remote 或 auto on/off');
-      await this.upgrade(args.length === 1 ? mode : upgradeMode(args[1]));
-      return { ok: true, message: '已提交升级请求' };
-    }
-    // A live correction must not invalidate the original task's automatic deployment.
-    // The daemon still resolves the actual recipient and turn at submission.
-    const own = args[0] === 'auto' ? parseFlags(splitText(args).head).flags : {};
-    const supplement = args[0] === 'auto' && !Object.keys(own).length &&
-      this.store.getViewState().orgNodes.some(n => n.agentId === agent && n.running);
-    const goalCommand = args[0]==='auto' && goalDirective(splitText(args).text.join(' '));
-    const writable = args[0] === 'auto' && !goalCommand && !supplement && !own.wave;
-    if (once && (!this.source || !writable)) throw new Error('此操作不支持交付后升级');
-    if (!writable) return this.execute(args, agent, operator);
-    const generation = ++this.generation;
-    const concurrent = this.running++ > 0;
-    const share = this.share;
-    try {
-      let start: Baseline | undefined, before: string | undefined, issue: string | undefined;
-      if (this.source && (config.automatic || once) && !concurrent) {
-        try {
-          if (mode === 'full') start = baseline(this.source, true);
-          before = snapshot(this.source);
-        } catch (e) { issue = (e as Error).message; }
-      }
-      const result = await this.execute(args, agent, operator);
-      if (!this.source || !(config.automatic || once) || !result.ok || !result.delivered) return result;
-      if (remote && (!share || share !== this.share)) return result;
-      try {
-        if (concurrent || generation !== this.generation) throw new Error('存在并行任务或升级设置已更改');
-        if (issue) throw new Error(issue);
-        const expected = snapshot(this.source);
-        if (expected === before) return { ok: true, message: '任务完成，源码未变化，跳过升级' };
-        await this.upgrade(mode, start ? { baseline: start, expected, key: config.key!, automatic: !once } : undefined);
-        return { ok: true, message: '任务交付成功，已提交升级请求' };
-      } catch (e) {
-        const message = '任务已完成，未升级 · ' + (e as Error).message;
-        this.store.note(agent, message);
-        return { ok: true, message };
-      }
-    } finally { this.running--; }
+    if (args[0] !== 'upgrade') return this.execute(args, agent, operator);
+    if (!this.source) throw new Error('请在本机用 agora --self-dev 开启源码升级');
+    if (args[1] === 'status') return { ok: true, message: this.progress?.message ?? '暂无升级记录' };
+    if (args.length > 2) throw new Error('/upgrade [full | remote | status]');
+    await this.upgrade(upgradeMode(args[1] ?? 'local'));
+    return { ok: true, message: '已提交升级请求' };
   }
   handoff() {
     if (!['online', 'retrying', 'connecting'].includes(this.status)) return;
@@ -458,11 +329,9 @@ export class RemoteSession {
     }
     if (current === this.lastPublished && ![...this.viewers.values()].some(view => view.pending)) return;
     this.lastPublished = current;
-    const { lastSeq, scheduler, models, profiles, activeReorg, retired, orgNodes, tasks, pendingApprovals, pendingUserInputs } = current;
+    const { lastSeq, scheduler, models, profiles, retired, orgNodes, tasks, pendingUserInputs } = current;
     const deployment = this.settingsSnapshot();
     const batch = new RemoteBatch();
-    const canManagePrefs=!!this.principal?.startsWith('remote:') &&
-      remoteBinding.matchesPairing(this.principal,remoteOrigin(this.url));
     const goals=tasks?(this.summaries.get(tasks)??goalSummaries(tasks)):[];
     if (tasks) this.summaries.set(tasks,goals);
     const messages = new Map<string, ReturnType<TuiStreamStore['remoteTranscript']>>();
@@ -481,13 +350,12 @@ export class RemoteSession {
         deployment,
         upgrade: this.progress,
         lastSeq,
-        goals, canManagePrefs,
-        projectIds:current.projectIds??[],goal: current.goal ?? null, activity: current.activity, usage: current.usage,
+        goals,
+        goal: current.goal ?? null, activity: current.activity, usage: current.usage,
         scheduler,
         models,
         profiles,
-        orgNodes, activeReorg, retired,
-        pendingApprovals,
+        orgNodes, retired,
         pendingUserInputs,
         agent: view.agent, chatProgress:chatProgress(current,view.agent) ?? null,
         ...transcript,
@@ -505,7 +373,7 @@ export class RemoteSession {
     const view = this.viewers.get(viewer)!;
     const state = this.store.getViewState();
     const workspaceId = state.workspaceId;
-    const { id, approvalId, decision } = body;
+    const { id } = body;
     if (typeof id !== 'string' || !id || id.length > 80) return;
     const repeated = type === 'action' && this.active.get(id);
     if (repeated) {
@@ -527,13 +395,12 @@ export class RemoteSession {
         throw new Error('配对已变更，请重新连接');
       return principal+label.slice('remote'.length);
     };
-    // Deciding, stopping, answering and reading never wait behind running goals. Each goal started here holds a place.
+    // Stopping, answering and reading never wait behind running goals. Each goal started here holds a place.
     let words: unknown[] = [];
     try { words = typeof body.line === 'string' && body.line.length <= 26000 ? parseLine(body.line) : Array.isArray(body.args) ? body.args : []; } catch { /* runs as work */ }
-    const control = type === 'history' || body.catalog !== undefined || !!approvalId ||
-      ['wave','cancel', 'answer', 'approve', 'deny', 'status', 'changes', 'help'].includes(String(words[0])) ||
-      (words[0]==='auto' && !!goalDirective(String(words.at(-1)))) ||
-      (words[0] === 'task' && ['pause', 'cancel', 'report'].includes(String(words[1])));
+    const control = type === 'history' || body.catalog !== undefined ||
+      ['pause', 'cancel', 'answer', 'status', 'commit', 'help'].includes(String(words[0])) ||
+      (words[0]==='auto' && !!goalDirective(String(words.at(-1))));
     this.pending++;
     if (!control) this.working++;
     // Until something runs, the browser may put the text back for another try.
@@ -547,27 +414,12 @@ export class RemoteSession {
         this.publish();
         return;
       }
-      if (body.panel || body.prefs || body.review) {
-        if ([body.panel,body.prefs,body.review].filter(Boolean).length!==1) throw new Error('一次只能提交一项操作');
+      if (body.panel && type==='history') {
         if (!share || state.offline || this.viewers.get(viewer)!==view) throw new Error('请重新连接本机');
-        const params={workspaceId,operatorId:principal};
-        let result:Record<string,unknown>;
-        if (body.panel && type==='history') {
-          const {taskId,before}=body.panel;
-          if (!state.tasks?.some(t=>t.taskId===taskId)) throw new Error('任务已变化，请刷新');
-          result={panel:await this.client.request('task.panel',{...params,taskId,before})};
-        } else if (body.prefs) {
-          operator();
-          if (principal==='remote' || (type==='history')!==(body.prefs.action==='list') || !body.prefs.projectId || body.prefs.global)
-            throw new Error('请先在本机配对，再管理本人项目偏好');
-          result={prefs:await this.client.request('workspace.preferences',{...params,commandId:id,request:body.prefs,pairingOrigin:remoteOrigin(this.url)})};
-        } else if (body.review && type==='action') {
-          const {intentId,action,seen,expectedWriteGeneration}=body.review;
-          if (typeof seen!=='string' || !seen || Object.keys(body.review).some(k=>!['intentId','action','seen','expectedWriteGeneration'].includes(k)))
-            throw new Error('请刷新后再核对，不接受远端补录');
-          result={review:await this.client.request('reconcile.execute',{workspaceId,operatorId:operator(),commandId:id,intentId,action,seen,expectedWriteGeneration})};
-        } else throw new Error('无效的面板请求');
-        if (this.share===share && this.viewers.get(viewer)===view) this.reply(viewer,'result',{id,ok:true,...result});
+        const {taskId,before}=body.panel;
+        if (!state.tasks?.some(t=>t.taskId===taskId)) throw new Error('任务已变化，请刷新');
+        const panel=await this.client.request('task.panel',{workspaceId,operatorId:principal,taskId,before});
+        if (this.share===share && this.viewers.get(viewer)===view) this.reply(viewer,'result',{id,ok:true,panel});
         return;
       }
       if(body.reset!==undefined) {
@@ -594,15 +446,12 @@ export class RemoteSession {
       // Reading something is no reason to start a service that was stopped.
       if (type === 'action' && body.catalog === undefined) await this.wake();
       if (type === 'history' && body.library) {
-        const {action, scope, sourceId, prefix, tag, kind, docId, projectId, path, ref, query} = body.library;
-        if (action !== 'sources' && action !== 'search' && !(action === 'read' && typeof ref === 'string' && ref))
+        const {action, scope, id: entry, offset, limit, ref, tag, query} = body.library;
+        if (action !== 'search' && !(action === 'read' && typeof ref === 'string' && ref))
           throw new Error('请先搜索，再从结果打开原文');
-        const exchange = body.library.exchange === true;
-        if (exchange && (scope !== 'shared' || action === 'sources')) throw new Error('Remote 只能搜索和阅读共享知识');
-        const request = exchange
-          ? {exchange, scope, id:body.library.id, offset:body.library.offset, limit:body.library.limit, ref, tag, query}
-          : {scope, sourceId, prefix, tag, kind, docId, path, ref, query};
-        const library = await this.client.request('workspace.library', {workspaceId, action, projectId, ...request, remoteRead:true});
+        if (scope !== 'shared') throw new Error('Remote 只能搜索和阅读共享知识');
+        const library = await this.client.request('workspace.library',
+          {workspaceId, action, scope, id: entry, offset, limit, ref, tag, query, remoteRead:true});
         if (this.viewers.get(viewer) === view) this.reply(viewer, 'result', {id, ok: true, library});
         return;
       }
@@ -613,11 +462,11 @@ export class RemoteSession {
         if (this.viewers.get(viewer) === view) this.reply(viewer, 'result', {id, ok: true, report: {...report, deliveryLabel:deliveryLabel(report)}});
         return;
       }
-      if (type === 'history' && typeof body.changes === 'string') {
+      if (type === 'history' && body.changes !== undefined) {
         // Not by way of the conversation, which sends the page only the end of a long text, and that with every update.
-        const result = await this.client.request<Parameters<typeof changesText>[0]>('delivery.changes', { workspaceId, projectId: body.changes });
+        const result = await this.client.request<Parameters<typeof changesText>[0]>('delivery.changes', { workspaceId });
         if (this.viewers.get(viewer) === view) this.reply(viewer, 'result', { id, ok: true,
-          changes: frameText(changesText(result), '…（改动较多，网页只显示前面的部分。完整内容请在项目目录运行 git diff HEAD）') });
+          changes: frameText(changesText(result), '…（改动较多，网页只显示前面的部分。完整内容请在工作区目录运行 git diff HEAD）') });
         return;
       }
       if (type === 'history' && body.taskPage === true) {
@@ -641,7 +490,7 @@ export class RemoteSession {
       const target = body.agent ?? view.agent;
       const typed = typeof body.line === 'string' && body.line.length <= 26000 ? parseLine(body.line)
         : body.verbatim === true && Array.isArray(body.args) ? [...body.args.slice(0, -1), '--', body.args.at(-1)] : body.args;
-      const digest = createHash('sha256').update(JSON.stringify([target, typed, approvalId, decision, body.upgradeAfter === true])).digest('hex');
+      const digest = createHash('sha256').update(JSON.stringify([target, typed])).digest('hex');
       const claim = { workspaceId, operatorId: principal, requestId: id, owner: randomUUID(), digest };
       type Result = { ok: boolean; message: string; refused?: boolean };
       const receipt = await this.client.request<{ claimed: boolean; outcome?: Result }>('remote.receipt', claim);
@@ -656,20 +505,11 @@ export class RemoteSession {
       try {
         // A browser that lost its connection has still sent this. Only a session that was closed here no longer accepts it.
         if (share !== this.share || switching(this.progress)) throw new Error('会话已切换，操作未发送');
-        if (approvalId) {
-          if (!state.pendingApprovals.some(a => a.approvalId === approvalId) ||
-              (decision !== 'allow_once' && decision !== 'allow_session' && decision !== 'deny'))
-            throw new Error('审批已失效，请刷新');
-          refused = false;
-          await this.client.decideApproval({ workspaceId, approvalId, decision, operatorId: operator() });
-          outcome = { ok: true, message: '已完成' };
-        } else {
-          if (!state.orgNodes.some(n => n.agentId === target)) throw new Error('目标成员不可用，请刷新');
-          const args = Array.isArray(typed) && typed[0] === 'upgrade' ? typed : remoteArgs(typed);
-          refused = false;
-          const {ok, message} = await this.perform(args, target, body.upgradeAfter === true, true, operator());
-          outcome = { ok, message: message ?? (ok ? '已完成' : '请查看会话中的提示') };
-        }
+        if (!state.orgNodes.some(n => n.agentId === target)) throw new Error('目标成员不可用，请刷新');
+        const args = Array.isArray(typed) && typed[0] === 'upgrade' ? typed : remoteArgs(typed);
+        refused = false;
+        const {ok, message} = await this.perform(args, target, operator());
+        outcome = { ok, message: message ?? (ok ? '已完成' : '请查看会话中的提示') };
       } catch (error) {
         outcome = { ok: false, message: error instanceof Error ? error.message : '操作失败' };
       }
@@ -678,9 +518,7 @@ export class RemoteSession {
       this.reply(asker.viewer, 'result', { id, ...outcome });
     } catch (e) {
       const {code,message:reason}=e as NodeJS.ErrnoException;
-      const message=body.review?'核对未完成，状态可能已变化。请刷新或在本机核实':
-        body.prefs?'无法读取或更新偏好，请核对配对、项目状态、内容和版本':
-        body.panel?'无法读取任务摘要，请刷新':reason??'操作失败';
+      const message=body.panel?'无法读取任务摘要，请刷新':reason??'操作失败';
       this.reply(asker.viewer, 'result', { id, ok: false, ...(refused && { refused }),
         message: code === 'ENOENT' || code === 'ECONNREFUSED' ? '后台服务未运行。在本机终端发送消息或运行 agora 可重新启动。' : message });
     } finally {

@@ -1,13 +1,13 @@
 import React from 'react';
 import { render, type Instance } from 'ink';
-import { preferenceText, trimMessage } from '@agora/core';
+import { trimMessage } from '@agora/core';
 import { AgoraDaemonClient } from '@agora/daemon';
 import type { CliIo } from '../user-commands.js';
 import { inProgress, readProgress, type TerminalControl, type Handoff } from '../upgrade/state.js';
 import { RemoteReset } from './remote-reset.js';
 import type { Receipt } from '../workspace-prepare.js';
 import { RemoteSession } from './remote.js';
-import { describePlan } from '../workspace-command.js';
+import { describePlan, typedChange } from '../workspace-command.js';
 import { preview } from '../workspace-files.js';
 import { agoraHome } from '../startup.js';
 import { commandReceipt } from './results.js';
@@ -23,7 +23,6 @@ export interface StartOrgTreeTuiOptions {
   /** Brings back a service that has ended, once the user sends something. */
   readonly startDaemon?: () => Promise<void>;
   readonly workspaceId?: string;
-  readonly fromSeq?: number;
   readonly storeOptions?: TuiStreamStoreOptions;
   readonly stdin?: NodeJS.ReadStream;
   readonly stdout?: NodeJS.WriteStream;
@@ -142,9 +141,8 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
       onDisconnected: () => { if (store) void reattach(); },
     },
   );
-  const attached = await attach(options.fromSeq);
+  const attached = await attach();
   client.expectedGeneration=attached.snapshot.generationId;
-  let pendingReset:ReturnType<typeof preview>|undefined;
 
   store = new TuiStreamStore(attached.snapshot, options.storeOptions);
   orderedStream.initialize(attached.snapshot.snapshotSeq, attached.missedEvents);
@@ -180,24 +178,6 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
       await new Promise(resolve => setTimeout(resolve, wait).unref());
     }
     reattaching = false;
-  };
-
-  const deciding = new Set<string>();
-  const handleDecideApproval = (approvalId: string, decision: 'allow_once' | 'allow_session' | 'deny') => {
-    if (deciding.has(approvalId)) return;
-    deciding.add(approvalId);
-    void client
-      .decideApproval({
-        approvalId,
-        decision,
-        ...(options.workspaceId ? { workspaceId: options.workspaceId } : {}),
-      })
-      .catch((error: Error) => {
-        if (closed) return;
-        store?.note(store.getFocusedAgentId() ?? 'chief', '审批未生效 · ' + error.message);
-        scheduleSnapshotRefresh();
-      })
-      .finally(() => deciding.delete(approvalId));
   };
 
   // Other members and routine events fill most pages. Read on until something of this member turns up.
@@ -253,38 +233,29 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     const command = text.trim();
     const target = focused ?? 'chief';
     const args = command.startsWith('/') ? parseLine(command.slice(1)) : ['auto', '--', trimMessage(text)];
-    if(args[0]==='reset') {
-      const note=(text:string)=>store?.note(target,text,false,true);
-      const ws=store.getViewState().workspaceId;
-      try {
-        if(!control || !options.startDaemon) throw new Error('请在本机托管终端使用 /reset');
-        if(args.length===3 && args[1]==='confirm' && pendingReset && args[2]===pendingReset.confirm.slice(0,10)){
-          const plan=pendingReset;
-          pendingReset=undefined;
-          const result=await client.request<Receipt>('workspace.switch',
-            {workspaceId:ws,...plan.action,confirm:plan.confirm});
-          finishReset(result);
-          return true;
-        }
-        pendingReset=undefined;
-        if(args.length===2 && ['all','history'].includes(args[1]!)){
-          const plan=preview(agoraHome(),ws,{kind:'reset',keepConfig:args[1]==='history'});
-          note(describePlan(plan));
-          if(!plan.blockers.length){
-            pendingReset=plan;
-            note('确认执行请输入 /reset confirm '+plan.confirm.slice(0,10)+' · 取消请输入 /reset cancel');
-          }
-        } else note(args[1]==='cancel'?'已取消重置':'/reset all 重置团队和历史 · /reset history 仅清空历史。两者都先预览。');
-      } catch(e) {note((e as Error).message);}
-      return true;
-    }
-    if (['tui', 'daemon', 'attach', 'init'].includes(args[0] ?? '') || !args.length) {
-      store.note(target, '请输入 /help 查看工作区命令');
+    if (['daemon', 'remote'].includes(args[0] ?? '') || !args.length) {
+      store.note(target, args.length ? '请在本机终端运行 agora ' + args.join(' ') : '请输入 /help 查看命令');
       return false;
     }
-    parseFlags(splitText(args).head); // refuse a mistyped option before anything is sent
+    const { positionals, flags } = parseFlags(splitText(args).head); // refuse a mistyped option before anything is sent
+    // A reset replaces this very session. The digest covers all that the preview shows, so an outdated one is refused.
+    if (args[0] === 'workspace' && positionals.length > 1) {
+      const note = (text: string) => store?.note(target, text, false, true);
+      const workspaceId = store.getViewState().workspaceId;
+      try {
+        if (!control || !options.startDaemon) throw new Error('请在本机终端运行 agora ' + args.join(' '));
+        const plan = preview(agoraHome(), workspaceId, typedChange(positionals, flags));
+        const code = plan.confirm.slice(0, 10);
+        if (!flags.confirm) {
+          note(describePlan(plan));
+          if (!plan.blockers.length && !flags['dry-run']) note('确认执行请输入 ' + command + ' --confirm ' + code);
+        } else if (flags.confirm !== code) throw new Error('确认码不符或状态已变化，请重新预览');
+        else finishReset(await client.request<Receipt>('workspace.switch', { workspaceId, ...plan.action, confirm: plan.confirm }));
+      } catch (e) { note((e as Error).message); }
+      return true;
+    }
     const result = await remote.perform(args, target);
-    if (result.ok && result.message && !result.message.startsWith('任务已完成，未升级')) store.note(target, result.message);
+    if (result.ok && result.message) store.note(target, result.message);
     return result.ok;
   };
   const wake = async () => { if (store?.getViewState().offline) await options.startDaemon?.(); };
@@ -292,19 +263,14 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     if (!store || closed) return { ok: false };
     await wake();
     let unsent = false;
-    let delivered = false;
     let failure: string | undefined;
     let intervention = false;
     let waveReceipt = false;
     let feedback: string | undefined;
     // Keep local drafts, confirmations and file errors out of the Remote transcript.
-    const {head,text}=splitText(args);
-    const [verb,subcommand] = parseFlags(head).positionals;
-    const remembering=verb==='auto' && !!preferenceText(text.join(' ').trim().replace(/^@\S+\s+/u,''));
-    const local = !operator && (['kb','library','prefs','reconcile'].includes(verb??'') ||
-      (verb==='task'&&['inspect','constraints','reference'].includes(subcommand??'')) || remembering);
-    const output = (value: string) => { if (remembering && operator) failure='请在项目偏好中确认项目和内容';
-      else if (!closed) store?.note(target, value.trimEnd(),false,local); };
+    const [verb] = parseFlags(splitText(args).head).positionals;
+    const local = !operator && (verb === 'kb' || verb === 'workspace');
+    const output = (value: string) => { if (!closed) store?.note(target, value.trimEnd(),false,local); };
     const auto = args[0] === 'auto';
     let reported = false;
     const code = await runCli(toArgv(args, [...(auto ? ['--json'] : []), '--socket', options.socketPath,
@@ -313,31 +279,18 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
       generation:client.expectedGeneration,
       operator,
       onResult: summary => {
-        reported = summary.status==='goal_control' && verb!=='wave';
-        intervention = !!summary.messageId && (auto || args[0] === 'message');
+        // A goal paused or resumed from the conversation is answered in Chief's transcript.
+        reported = summary.status==='goal_control' && auto;
+        intervention = !!summary.messageId && auto;
         const failed = summary.deliveries?.find(d => !d.replacedBy && (d.startupError || d.turnError));
         failure = summary.startupError ?? summary.turnError ?? failed?.startupError ?? failed?.turnError;
-        delivered = auto && !!summary.waveId &&
-          summary.status === 'succeeded' && summary.exitCode === 0 &&
-          summary.reason === 'completed' && !!summary.deliveries?.some(d => d.status === 'succeeded') &&
-          !summary.deliveries.some(d=>!d.replacedBy && (d.checksPassed===false || d.assessment?.includes('failed')));
         waveReceipt = !!summary.waveId && summary.exitCode!==undefined && !summary.answer && !args.includes('--json') &&
-          (auto || args[0]==='status' || args[0]==='task');
+          (auto || args[0]==='status' || args[0]==='resume');
       },
       stdout: value => {
         if (reported) return; // The Chief transcript carries this operator receipt, even on reconnect.
         const receipt = commandReceipt(args, value, target);
-        // Only a local structured result can offer an assessment. A pasted message or
-        // an article containing a command must never install an action.
-        if (store && local) {
-          store.assessProposal=undefined;
-          if (args[0]==='library' && args[1]==='review') {
-            const {proposal:p,sourceId,projectId}=JSON.parse(value);
-            if (p?.state==='pending' && p.base===p.current && projectId && /^[a-f0-9-]{36}$/.test(p.id) && /^[a-z0-9_-]+$/.test(sourceId))
-              store.assessProposal={agent:target,command:'/library assess '+p.id+' --source '+sourceId+' --project '+projectId};
-          }
-        }
-        if (intervention || (remembering && operator)) feedback = receipt;
+        if (intervention) feedback = receipt;
         else if (receipt && !closed) store?.note(target, receipt, waveReceipt,local);
       },
       stderr: value => { if (!unsent) output(value); },
@@ -350,7 +303,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     });
     if (unsent) throw new Error(failure);
     scheduleSnapshotRefresh();
-    return { ok: code === 0, delivered, message: code === 0 ? feedback : failure };
+    return { ok: code === 0, message: code === 0 ? feedback : failure };
   };
 
   const remote = new RemoteSession(store, client, execute, undefined, options.selfDevRoot, undefined, wake,
@@ -374,7 +327,6 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
       },
       mouse: terminal && options.mouse !== false,
       onLine,
-      onDecideApproval: handleDecideApproval,
       onLoadHistoryPage: handleLoadHistoryPage,
       ...(options.onRenderCommit ? { onRenderCommit: options.onRenderCommit } : {}),
       onExit: cleanup,

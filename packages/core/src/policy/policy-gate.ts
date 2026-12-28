@@ -1,9 +1,9 @@
 import { deny } from '../support.js';
 import type { AgentPrincipal } from '@agora/protocol';
-import { EntityNotFoundError, PolicyForbiddenError, StaleGenerationError } from '../errors.js';
+import { StaleGenerationError } from '../errors.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
 
-/** Validate live generations, project membership, scoped channels and project access at the daemon boundary. */
+/** Members act under their present identity, and read the channels that they belong to. */
 export class PolicyGate {
 
   constructor(private readonly store: WorkspaceStateStore) {}
@@ -23,81 +23,17 @@ export class PolicyGate {
     return stored;
   }
 
-  projectCoordinator(projectId: string): AgentPrincipal {
-    if (this.store.getProject(projectId)?.pmAgentId !== null) return this.resolveProjectPm(projectId);
-    const chief = this.store.listPrincipals().find(p => p.active && p.role === 'chief');
-    if (!chief) throw new EntityNotFoundError('Chief', projectId);
-    return chief;
-  }
-
-  resolveProjectPm(projectId: string): AgentPrincipal {
-    const project = this.store.getProject(projectId);
-    const pm = project
-      ? (project.pmAgentId ? this.store.getPrincipal(project.pmAgentId) : null)
-      : this.store.listPrincipals().find(p => p.active && p.role === 'pm' && p.projectId === projectId);
-    if (!pm?.active || pm.role !== 'pm' || pm.projectId !== projectId) {
-      throw new EntityNotFoundError('ProjectPM', projectId);
-    }
-    return pm;
-  }
-
-  // A physical checkout may have several logical projects. Directed requests
-  // between them do not grant access to one another's channel history.
-  sharesCheckout(from?: string | null, to?: string | null) {
-    if (!from || !to) return false;
-    const a = this.store.getProject(from), b = this.store.getProject(to);
-    return a?.status === 'active' && b?.status === 'active' && a.rootDir === b.rootDir;
-  }
-
-  // A directed exchange shares only its question and answer. It never grants a
-  // channel subscription, another project's board, its files or write rights.
-  canContact(from?:string|null,to?:string|null) {
-    if (!from || !to) return false;
-    const frozen = this.store.getSetting<string[]>('org.frozen') ?? [];
-    if (frozen.includes(from) || frozen.includes(to)) return false;
-    return this.store.getProject(from)?.status === 'active' && this.store.getProject(to)?.status === 'active';
-  }
-
-  filterVisibleRoster(caller: AgentPrincipal): AgentPrincipal[] {
-    const { role, projectId } = this.assertPrincipalActive(caller);
-    return this.store.listPrincipals().filter(p => p.active &&
-      (role === 'chief' || p.role === 'chief' || p.projectId === projectId || this.canContact(projectId, p.projectId) || (role === 'pm' && p.role === 'pm')));
-  }
-
-  /** Enforces channel read permissions per Rev 2.3 §3.3 & §7.3. */
+  /** Chief reads its conversation with the user and the notes from before a goal, members read the channel they share. */
   assertCanReadChannel(caller: AgentPrincipal, scopeId: string): void {
-    const verified = this.assertPrincipalActive(caller);
-
-    if (verified.role === 'chief') {
-      if (scopeId === 'root' || scopeId === 'council') return;
-      deny(`Chief "${verified.agentId}" cannot read channel "${scopeId}"`);
-    }
-
-    if (verified.role === 'pm') {
-      if (scopeId === 'council' || scopeId === `project:${verified.projectId}`) return;
-      throw new PolicyForbiddenError(`PM "${verified.agentId}" cannot read channel "${scopeId}"`);
-    }
-
-    // Worker
-    if (scopeId === `project:${verified.projectId}`) return;
-    deny(`Worker "${verified.agentId}" (project=${verified.projectId}) is forbidden from reading channel "${scopeId}"`);
+    const { agentId, role, projectId } = this.assertPrincipalActive(caller);
+    if (role === 'chief' ? scopeId === 'root' || scopeId === 'council' : scopeId === 'project:' + projectId) return;
+    deny(`"${agentId}" cannot read channel "${scopeId}"`);
   }
 
-  /** Enforces channel / agent-to-agent send permissions per Rev 2.3 §3.3 matrix. */
-  channelStart(scopeId: string) {
-    return scopeId.startsWith('project:') ? this.store.getProject(scopeId.slice(8))?.epochStartedSeq ?? 0 : 0;
-  }
-
-  assertCanSendMessage(caller: AgentPrincipal, scopeId: string, recipientAgentId?: string): void {
-    const sender = this.assertPrincipalActive(caller);
-    const recipient = recipientAgentId ? this.store.getPrincipal(recipientAgentId) ?? undefined : undefined;
-    if (recipientAgentId && !recipient?.active) deny('Unknown or inactive recipient ' + recipientAgentId);
-
-    // Direct notes never grant the sender access to the recipient's channel history.
-    if (recipient?.role === 'chief' && scopeId === 'root') return;
-    if (recipient?.projectId && scopeId === 'project:' + recipient.projectId &&
-        (sender.role === 'chief' || this.canContact(sender.projectId, recipient.projectId))) return;
-    this.assertCanReadChannel(sender, scopeId);
-    if (recipient) this.assertCanReadChannel(recipient, scopeId);
+  /** A direct message opens its question and answer to the other side, never the rest of the channel. */
+  assertCanSendMessage(caller: AgentPrincipal, scopeId: string, recipient: AgentPrincipal): void {
+    this.assertPrincipalActive(caller);
+    if (recipient.role === 'chief' ? scopeId === 'root' : scopeId === 'project:' + recipient.projectId) return;
+    deny(`"${recipient.agentId}" does not receive channel "${scopeId}"`);
   }
 }

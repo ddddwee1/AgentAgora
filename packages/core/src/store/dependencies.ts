@@ -1,4 +1,3 @@
-import { openWorktreePredicate } from './schema.js';
 import { required, fields } from '../support.js';
 import type { ResumeIntent, WaitGroup, WaitGroupStatus } from '@agora/protocol';
 import type { StoredDependency, StoredTask } from './records.js';
@@ -7,7 +6,7 @@ import { SqlStore, type Input, type Patch } from './sql-store.js';
 
 export abstract class DependenciesStore extends SqlStore {
   // One coherent read per dispatch gate, including dependencies adopted in prior turns.
-  // A changed attempt or merge can invalidate even a result omitted from the warm prompt.
+  // A changed attempt can invalidate even a result omitted from the warm prompt.
   targetVersions(input: { requesterTaskId?: string; waitGroupId?: string; targetTaskId?: string }) {
     const ids = input.targetTaskId ? 'SELECT ? AS id' :
       `SELECT DISTINCT target_task_id AS id FROM dependencies
@@ -19,18 +18,15 @@ export abstract class DependenciesStore extends SqlStore {
   }
 
   readableVersions(reader: StoredTask, ref?: string, currentOnly=false) {
-    // Project identity, not the path on disk, determines who shares a goal.
-    // Private consultations and cross-project replies stay with their requester.
-    return this.versions(`SELECT t.task_id AS id FROM tasks t
-      JOIN projects p ON p.workspace_id=t.workspace_id AND p.project_id=t.project_id AND p.epoch=t.project_epoch
-      WHERE t.workspace_id=? AND t.status='succeeded' AND p.status='active'
+    // Private consultations stay with their requester.
+    return this.versions(`SELECT t.task_id AS id FROM tasks t WHERE t.workspace_id=? AND t.status='succeeded'
         AND (? IS NULL OR t.task_id=(SELECT task_id FROM artifacts WHERE workspace_id=t.workspace_id AND artifact_id=?))
-        AND ((t.project_id=? AND t.project_epoch=? AND (t.wave_id=? OR t.assignee=?)
+        AND (((t.wave_id=? OR t.assignee=?)
               AND NOT EXISTS (SELECT 1 FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='consult:' || t.task_id))
           OR (t.wave_id=? AND json_extract(t.helper_json,'$.parent')=?
               AND EXISTS (SELECT 1 FROM dependencies WHERE workspace_id=t.workspace_id
                 AND requester_task_id=? AND target_task_id=t.task_id AND stage='adopted')))`,
-      [this.workspaceId,ref ?? null,ref ?? null,reader.projectId,reader.projectEpoch ?? 1,reader.waveId,
+      [this.workspaceId,ref ?? null,ref ?? null,reader.waveId,
        currentOnly || this.one('principals',{agentId:reader.assignee})?.ownerWaveId ? null : reader.assignee,
        reader.waveId,reader.taskId,reader.taskId]);
   }
@@ -38,21 +34,17 @@ export abstract class DependenciesStore extends SqlStore {
   private versions(ids: string, args: (string | number | null)[]) {
     return this.db.prepare(`WITH targets AS (${ids})
       SELECT x.id, t.assignee AS author, t.status, t.revision, a.artifact_id AS artifact, a.version_ref AS version,
-        a.verdict, a.checks_passed AS checked,
+        a.verdict,
         (SELECT value FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='assessment:' || a.attempt_id) AS assessment,
         EXISTS(SELECT 1 FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='localPass:' || a.attempt_id AND value='true') AS local_passed,
         p.task_revision AS produced, p.status AS attempt,
         EXISTS(SELECT 1 FROM execution_intents WHERE workspace_id=t.workspace_id AND task_id=x.id
-          AND status='needs_reconciliation') AS reconciling,
-        EXISTS(SELECT 1 FROM worktrees WHERE workspace_id=t.workspace_id AND task_id=x.id AND status='conflict') AS conflict,
-        EXISTS(SELECT 1 FROM worktree_operation_intents WHERE workspace_id=? AND ${openWorktreePredicate}) AS unsettled,
-        EXISTS(SELECT 1 FROM workspace_settings WHERE workspace_id=t.workspace_id AND
-          key IN ('mergeReacceptance:' || x.id,'autoTree:' || x.id)) AS integration
+          AND status='needs_reconciliation') AS reconciling
       FROM targets x LEFT JOIN tasks t ON t.workspace_id=? AND t.task_id=x.id
       LEFT JOIN artifacts a ON a.rowid=(SELECT rowid FROM artifacts
         WHERE workspace_id=t.workspace_id AND task_id=x.id ORDER BY created_at DESC, rowid DESC LIMIT 1)
       LEFT JOIN attempts p ON p.workspace_id=t.workspace_id AND p.task_id=x.id AND p.attempt_id=a.attempt_id
-      ORDER BY a.rowid,x.id`).all(...args,this.workspaceId,this.workspaceId);
+      ORDER BY a.rowid,x.id`).all(...args,this.workspaceId);
   }
 
   createWaitGroup(params: Input<WaitGroup,

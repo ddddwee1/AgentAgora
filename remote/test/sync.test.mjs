@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, vi } from 'vitest';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -16,12 +16,13 @@ test('a quiet workspace streams shared execution load without new workspace even
   const daemon = new TurnScheduler(limits);
   const other = new TurnScheduler({ ...limits, workspaceId: 'busy' });
   const quiet = new AgoraOrchestrator({ workspaceId: 'quiet', dbPath: ':memory:', providers: {} });
-  t.after(() => quiet.shutdown());
+  t.onTestFinished(() => quiet.shutdown());
   quiet.scheduler.attachGlobalScheduler(daemon);
   other.attachGlobalScheduler(daemon);
   const store = new TuiStreamStore(quiet.buildWorkspaceSnapshot('tui'));
   let now = 0, reads = 0;
-  t.mock.method(performance, 'now', () => now);
+  vi.spyOn(performance, 'now').mockImplementation(() => now);
+  t.onTestFinished(() => vi.restoreAllMocks());
   const refresh = () => {
     reads++;
     store.applySchedulerStatus(quiet.scheduler.getStatusSnapshot(quiet.store));
@@ -176,7 +177,7 @@ test('write receipts survive restart and cannot be reused with a different paylo
   const dir = mkdtempSync(join(tmpdir(), 'agora-receipts-'));
   const open = () => new WorkspaceStateStore({ workspaceId: 'test', dbPath: join(dir, 'state.sqlite') });
   let store = open();
-  t.after(() => {store.close(); rmSync(dir, {recursive:true,force:true});});
+  t.onTestFinished(() => {store.close(); rmSync(dir, {recursive:true,force:true});});
   const claim = { requestId: 'req', owner: randomUUID(), digest: 'a'.repeat(64) };
   const outcome = { ok: true, message: 'done' };
   const call = patch => store.remoteReceipt('user:remote', {...claim, ...patch});

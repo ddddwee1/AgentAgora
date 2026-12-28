@@ -143,8 +143,7 @@ export class DirectoryWriteLockManager {
   rebuildLocksFromPendingIntents(): DirectoryLockRecord[] {
     return this.store.transaction(() => {
       const confirmedStopped = new Set(['stopped_complete', 'stopped_clean', 'stopped_partial']);
-      const settledWorktreePhases = new Set(['completed', 'failed_clean', 'reconciled']);
-      // 1. Cross-check all persisted directory_locks against their execution_intents / worktree_operation_intents
+      // 1. Cross-check all persisted directory_locks against their execution_intents
       for (const existingLock of this.store.listDirectoryLocks()) {
         const intent = this.store.getExecutionIntent(existingLock.intentId);
         if (
@@ -165,34 +164,8 @@ export class DirectoryWriteLockManager {
           this.store.appendEvent('directory_lock.reclaimed_completed', fields(existingLock, 'targetDir', 'intentId', 'writeGeneration'));
           continue;
         }
-        const wtOp = this.store.getWorktreeOperationIntent(existingLock.intentId);
-        const matchesWtOpGeneration =
-          wtOp !== null &&
-          ((resolve(wtOp.targetDir) === resolve(existingLock.targetDir) &&
-            wtOp.writeGeneration === existingLock.writeGeneration) ||
-            (wtOp.sourceTargetDir !== null &&
-              wtOp.sourceWriteGeneration !== null &&
-              resolve(wtOp.sourceTargetDir) === resolve(existingLock.targetDir) &&
-              wtOp.sourceWriteGeneration === existingLock.writeGeneration));
-        if (wtOp && matchesWtOpGeneration && settledWorktreePhases.has(wtOp.phase)) {
-          this.store.deleteDirectoryLock(existingLock.targetDir, existingLock.writeGeneration, {
-            intentId: existingLock.intentId,
-            holderAgentId: existingLock.holderAgentId,
-          });
-          this.store.onAfterCommit(() => {
-            this.globalCoordinator?.release(
-              existingLock.targetDir,
-              this.store.workspaceId,
-              existingLock.writeGeneration,
-              existingLock.intentId,
-            );
-          });
-          this.store.appendEvent('directory_lock.reclaimed_completed', fields(existingLock, 'targetDir', 'intentId', 'writeGeneration'));
-          continue;
-        }
-        // Orphaned lock with missing intent or unsettled execution/worktree operation stays reconciliation_protected
+        // Orphaned lock with missing intent or unsettled execution stays reconciliation_protected
         if (
-          wtOp ||
           !intent ||
           intent.status === 'needs_reconciliation' ||
           !confirmedStopped.has(intent.stopEvidence)
@@ -238,40 +211,6 @@ export class DirectoryWriteLockManager {
         }
       }
 
-      // 2b. Ensure every unsettled worktree_operation_intent retains reconciliation_protected lock(s) (target + source dir)
-      for (const wtOp of this.store.listWorktreeOperationIntents()) {
-        if (settledWorktreePhases.has(wtOp.phase)) continue;
-        const lockSpecs: Array<{ readonly dir: string; readonly gen: number }> = [
-          { dir: wtOp.targetDir, gen: wtOp.writeGeneration },
-        ];
-        if (wtOp.sourceTargetDir && wtOp.sourceWriteGeneration !== null) {
-          lockSpecs.push({ dir: wtOp.sourceTargetDir, gen: wtOp.sourceWriteGeneration });
-        }
-        for (const spec of lockSpecs) {
-          const normalized = resolve(spec.dir);
-          const existing = this.store.getDirectoryLock(normalized);
-          if (!existing) {
-            this.store.insertDirectoryLock({
-              targetDir: normalized,
-              writeGeneration: spec.gen,
-              intentId: wtOp.intentId,
-              attemptId: `wt-op:${wtOp.intentId}`,
-              taskId: wtOp.taskId,
-              holderAgentId: wtOp.holderAgentId,
-              status: 'reconciliation_protected',
-              acquiredAt: wtOp.createdAt,
-              updatedAt: this.clock.now(),
-            });
-            rebuilt.push(this.store.getDirectoryLock(normalized)!);
-          } else if (existing.writeGeneration === spec.gen && existing.status !== 'reconciliation_protected') {
-            this.store.updateDirectoryLockStatus(normalized, existing.writeGeneration, 'reconciliation_protected');
-            rebuilt.push(this.store.getDirectoryLock(normalized)!);
-          } else {
-            rebuilt.push(existing);
-          }
-        }
-      }
-
       for (const lock of this.store.listDirectoryLocks()) {
         this.globalCoordinator?.registerRecoveredLock(lock);
       }
@@ -313,11 +252,11 @@ export class DirectoryWriteLockManager {
   private compatible(dir:string, requester?:string) {
     if (!requester || !this.store.getSetting('root')) return;
     const task=this.store.getTask(requester);
-    if (!task || this.store.getSetting('autoTree:'+requester)) return;
+    if (!task) return;
     const root=canonicalizeDir(dir);
     return (lock:DirectoryLockRecord)=>lock.status==='held' && lock.workspaceId===this.store.workspaceId &&
       lock.taskId!==requester && canonicalizeDir(lock.targetDir)===root &&
-      this.store.getTask(lock.taskId)?.waveId===task.waveId && !this.store.getSetting('autoTree:'+lock.taskId) &&
+      this.store.getTask(lock.taskId)?.waveId===task.waveId &&
       this.store.getAttempt(lock.attemptId)?.status==='running';
   }
 

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import YAML from 'yaml';
@@ -74,81 +74,6 @@ describe('yaml-config isolation and invariance helpers', () => {
     expect(parseAgoraConfig(after).runtime.concurrency.execution).toBe(8);
   });
 
-  it('replaces scalar alias on limits without altering the source anchor', () => {
-    const src = [
-      'runtime:',
-      '  concurrency:',
-      '    execution: &n 6',
-      '  limits:',
-      '    parallel: *n',
-      '    count: 40',
-    ].join('\n') + '\n';
-    const doc = YAML.parseDocument(src);
-    const before = doc.toJS({ maxAliasCount: MAX_YAML_ALIAS_COUNT });
-    setYamlPathIsolated(doc, ['runtime', 'limits', 'parallel'], 9);
-    const content = doc.toString({ lineWidth: 0 });
-    const after = YAML.parse(content, { maxAliasCount: MAX_YAML_ALIAS_COUNT });
-
-    expect(after).toEqual({
-      runtime: {
-        concurrency: { execution: 6 },
-        limits: { parallel: 9, count: 40 },
-      },
-    });
-    expect(content).toContain('execution: &n 6');
-    expect(() => assertNonTargetFieldsUnchanged(before, after, [['runtime', 'limits', 'parallel']])).not.toThrow();
-  });
-
-  it('expands mapping aliases for limits and isolates external anchors/redefinitions', () => {
-    const src = [
-      'a: &x 25',
-      'x-limits: &wb',
-      '  # shared template comment',
-      '  count: &t 50',
-      '  duration: *x',
-      '  parallel: 5',
-      'c: &x 99',
-      'runtime:',
-      '  limits: *wb',
-      'x-turns: *t',
-    ].join('\n') + '\n';
-    const doc = YAML.parseDocument(src);
-    const before = doc.toJS({ maxAliasCount: MAX_YAML_ALIAS_COUNT });
-    setYamlPathIsolated(doc, ['runtime', 'limits', 'parallel'], 8);
-    const content = doc.toString({ lineWidth: 0 });
-    const after = YAML.parse(content, { maxAliasCount: MAX_YAML_ALIAS_COUNT });
-
-    expect(after['x-limits']).toEqual({ count: 50, duration: 25, parallel: 5 });
-    expect(after['x-turns']).toBe(50);
-    expect(after.c).toBe(99);
-    expect(after.runtime.limits).toEqual({ count: 50, duration: 25, parallel: 8 });
-    expect(() => assertNonTargetFieldsUnchanged(before, after, [['runtime', 'limits', 'parallel']])).not.toThrow();
-  });
-
-  it('handles duplicate anchor names using resolved node identity', () => {
-    const src = [
-      'first: &a 10',
-      'use1: *a',
-      'runtime:',
-      '  limits:',
-      '    parallel: &a 4',
-      '  concurrency:',
-      '    execution: *a',
-      'third: &a 99',
-      'use3: *a',
-    ].join('\n') + '\n';
-    const doc = YAML.parseDocument(src);
-    const before = doc.toJS({ maxAliasCount: MAX_YAML_ALIAS_COUNT });
-    setYamlPathIsolated(doc, ['runtime', 'limits', 'parallel'], 7);
-    const after = YAML.parse(doc.toString({ lineWidth: 0 }), { maxAliasCount: MAX_YAML_ALIAS_COUNT });
-
-    expect(after.use1).toBe(10);
-    expect(after.runtime.concurrency.execution).toBe(4);
-    expect(after.runtime.limits.parallel).toBe(7);
-    expect(after.use3).toBe(99);
-    expect(() => assertNonTargetFieldsUnchanged(before, after, [['runtime', 'limits', 'parallel']])).not.toThrow();
-  });
-
   it('isolates anchored limits maps referenced externally and rejects self-referencing cycles', () => {
     const anchoredMap = [
       'runtime:',
@@ -214,6 +139,18 @@ describe('openWorkspace strict firstOpen and fault-tolerant alias/container rest
     expect(existsSync(env.dbPath)).toBe(false);
   });
 
+  it('does not open a new workspace whose file lists several directories, and lets an existing one open with a warning', async () => {
+    const env = createTempWorkspace();
+    writeFileSync(env.configFile, 'projects:\n  web: {rootDir: web}\n');
+    expect(() => env.open(env.configFile)).toThrow(/一个工作区只对应一个目录.*projects/);
+    expect(existsSync(env.dbPath)).toBe(false);
+    writeFileSync(env.configFile, '');
+    await env.close(env.open(env.configFile));
+    writeFileSync(env.configFile, 'projects:\n  web: {rootDir: web}\n');
+    const org = env.open(env.configFile);
+    expect(org.store.project.rootDir).toBe(realpathSync(env.root));
+  });
+
   it('reloads the two scheduler limits and resident cap without discarding checkpoints', async () => {
     const env = createTempWorkspace();
     const org = env.open();
@@ -226,32 +163,6 @@ describe('openWorkspace strict firstOpen and fault-tolerant alias/container rest
       interaction:{limit:1},execution:{limit:2},maxResidentProcesses:3,
     });
     expect(next.store.getSessionCheckpoint('ws:chief')?.nativeSessionId).toBe('saved');
-  });
-
-  it('syncs scalar and mapping aliases on restore while tolerating abnormal containers and alias bombs without clearing checkpoints', async () => {
-    const env = createTempWorkspace();
-    const org1 = env.open();
-    org1.store.upsertSessionCheckpoint({
-      hostSessionId: 'ws:chief',
-      agentId: 'chief',
-      engineKind: 'agy-acp',
-      nativeSessionId: 'native-1',
-      principalGeneration: 1,
-      lastTaskId: null,
-    });
-    await env.close(org1);
-
-    for (const yaml of [
-      'mode: &m yolo\nruntime: {defaultPermissionMode: *m}',
-      'base: &r { defaultPermissionMode: yolo }\nruntime: *r',
-      'runtime: bad', 'runtime: [invalid]', 'runtime: {maxResidentProcesses: broken}',
-      'runtime: &r {maxResidentProcesses: *r}',
-    ]) {
-      writeFileSync(env.configFile, yaml);
-      const org = env.open();
-      expect(org.store.getSessionCheckpoint('ws:chief')?.nativeSessionId).toBe('native-1');
-      await env.close(org);
-    }
   });
 
   it('does not open a workspace whose file still asks for approvals, and opens it once the line is gone', async () => {

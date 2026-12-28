@@ -83,20 +83,6 @@ export function wrapRows(text: string, columns: number): string[] {
   return rows;
 }
 
-/** Keep the caret visible while composing a long command, including wide characters. */
-export function inputViewport(text: string, columns: number): string {
-  const all = [...cells(text.replace(/[\r\n\x00-\x1f\x7f]/g, ' '))], chars = all.map(([char]) => char);
-  let width = 0;
-  let start = chars.length;
-  while (start > 0) {
-    const next = all[start - 1]![1];
-    if (width + next > columns - 3) break;
-    width += next;
-    start--;
-  }
-  return (start ? '… ' : '› ') + chars.slice(start).join('') + '▏';
-}
-
 /** Strips ANSI control escapes and truncates safely to `maxCols` display columns. */
 export function truncateToDisplayWidth(input: string, maxCols: number): string {
   if (maxCols <= 0) return '';

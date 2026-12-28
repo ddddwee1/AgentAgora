@@ -1,6 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { ftsQueryForTerms } from '../knowledge/cache.js';
-import { passage } from '../knowledge/query.js';
+import { ftsQueryForTerms, passage } from '../knowledge/text.js';
 import { check, hash, validId, type ClientContext, type Entry, type RequestBody } from './model.js';
 import { cached, document, draft, links, working, type Doc } from './client-db.js';
 import { status } from './client-sync.js';

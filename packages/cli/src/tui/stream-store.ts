@@ -27,14 +27,6 @@ interface Fragment extends Message {
   join?: '' | '\n';
 }
 
-export interface DockApprovalItem {
-  readonly approvalId: string;
-  readonly summary: string;
-  readonly targetKind: string;
-  readonly allowOptions?: readonly string[];
-  readonly receivedAtMs: number;
-}
-
 export interface DockUserInputItem {
   readonly inputId: string;
   readonly taskId: string;
@@ -77,18 +69,13 @@ export function chatProgress(state:Pick<TuiViewState,'tasks'|'activity'>, focus:
       }
     }
   }
-  const queued=waiting.find(t=>t.queueReason?.startsWith('等待前置目标'));
-  if (queued) return {agentId:focus,waveId:queued.waveId,phase:queued.queueReason!,at:queued.updatedAt,
-    since:queued.updatedAt,waiting:true as const,lastMessageAt:undefined,completedTools:undefined};
 }
 
 export interface TuiViewState {
-  readonly activeReorg?: WorkspaceSnapshot['activeReorg'];
   readonly retired?: readonly string[];
   readonly profiles?: WorkspaceSnapshot['profiles'];
   readonly models?: WorkspaceSnapshot['models'];
   readonly tasks?: WorkspaceSnapshot['tasks'];
-  readonly projectIds?:string[];
   readonly goal?: ReturnType<typeof goalOverview>;
   readonly usage?: WorkspaceSnapshot['usage'];
   readonly activity?: Record<string, Activity>;
@@ -104,7 +91,6 @@ export interface TuiViewState {
   readonly focusedRows: readonly TranscriptRow[];
   readonly planView?: 'brief' | 'full';
   readonly totalFocusedLines: number;
-  readonly pendingApprovals: readonly DockApprovalItem[];
   readonly pendingUserInputs: readonly DockUserInputItem[];
   readonly metrics: TuiBackpressureMetrics;
   readonly renderVersion: number;
@@ -140,7 +126,7 @@ export class TuiStreamStore {
   private readonly maxCharsPerLine: number;
   private readonly flushIntervalMs: number;
 
-  private snapshot: Pick<WorkspaceSnapshot, 'workspaceId' | 'daemonEpoch' | 'profiles' | 'models' | 'tasks' | 'projectIds' | 'activeReorg' | 'usage'>;
+  private snapshot: Pick<WorkspaceSnapshot, 'workspaceId' | 'daemonEpoch' | 'profiles' | 'models' | 'tasks' | 'usage'>;
   private lastSeq: number;
   private scheduler: PoolStatusSnapshot;
   private principals: WorkspaceSnapshot['principals'] = [];
@@ -172,7 +158,6 @@ export class TuiStreamStore {
   /** Bounded transient delta queue flushed on 33ms timer. */
   private readonly pendingDeltas: TransientStreamDelta[] = [];
 
-  private readonly pendingApprovals = new Map<string, DockApprovalItem>();
   private readonly pendingUserInputs = new Map<string, DockUserInputItem>();
   private readonly listeners = new Set<() => void>();
 
@@ -238,8 +223,8 @@ export class TuiStreamStore {
   }
 
   private syncSnapshot(snapshot: WorkspaceSnapshot, merge: boolean) {
-    const { workspaceId, daemonEpoch, profiles, models, tasks, activeReorg } = snapshot;
-    this.snapshot = { workspaceId, daemonEpoch, profiles, models, tasks, projectIds:snapshot.projectIds,activeReorg, usage: snapshot.usage };
+    const { workspaceId, daemonEpoch, profiles, models, tasks } = snapshot;
+    this.snapshot = { workspaceId, daemonEpoch, profiles, models, tasks, usage: snapshot.usage };
     this.goal=goalOverview(tasks);
     this.lastSeq = Math.max(this.lastSeq, snapshot.snapshotSeq);
     this.scheduler = snapshot.scheduler;
@@ -251,11 +236,6 @@ export class TuiStreamStore {
         this.activity.set(task.assignee,task.activity);
     }
 
-    this.pendingApprovals.clear();
-    for (const { approvalId, summary, targetKind, allowOptions, decisionState } of snapshot.approvals) {
-      if (decisionState !== 'pending') continue;
-      this.pendingApprovals.set(approvalId, { approvalId, summary, targetKind, allowOptions, receivedAtMs: performance.now() });
-    }
     this.pendingUserInputs.clear();
     for (const { inputId, taskId, status, isBlocking, questions } of snapshot.userInputs) {
       if (status !== 'pending' || !isBlocking) continue;
@@ -282,7 +262,7 @@ export class TuiStreamStore {
     }
   }
 
-  /** Refreshes authoritative scheduler/org/approval/input snapshot without duplicating already-buffered terminal outputs. */
+  /** Refreshes authoritative scheduler/org/input snapshot without duplicating already-buffered terminal outputs. */
   mergeAuthoritativeSnapshot(snapshot: WorkspaceSnapshot): void {
     this.syncSnapshot(snapshot, true);
     this.rebuildOrgTree();
@@ -310,7 +290,7 @@ export class TuiStreamStore {
     this.emitPriority();
   }
 
-  /** Priority Lane ingestion: approvals, errors, terminals, and org updates flush IMMEDIATELY! */
+  /** Priority Lane ingestion: questions, errors, terminals, and org updates flush IMMEDIATELY! */
   ingestPersistentEvent(ev: PersistentWorkspaceEvent): void {
     this.metrics.receivedPersistentEvents++;
     this.lastSeq = Math.max(this.lastSeq, ev.workspaceSeq);
@@ -340,18 +320,12 @@ export class TuiStreamStore {
       this.note(String(p.agentId), String(summary), false, false, ev.createdAt);
       return;
     }
-    if (ev.eventType === 'channel.message' && String(p.body).startsWith('[ORG_REORG') && String(p.scopeId).startsWith('project:')) {
-      for (const member of this.principals.filter(m => 'project:' + m.projectId === p.scopeId))
-        this.appendLines(member.agentId, String(p.body), stamp);
-      this.emitPriority();
-    }
     if (ev.eventType === 'channel.message' && String(p.fromActor).startsWith('user:')) {
       this.appendLines(String(p.toActor ?? 'agent:chief').replace(/^agent:/, ''), '› ' + String(p.body), stamp);
       return this.emitPriority();
     }
-    if (ev.eventType === 'org.project_created' || ev.eventType === 'org.worker_created') {
-      const member = (ev.eventType === 'org.project_created' ? p.pmPrincipal : p.principal) as
-        WorkspaceSnapshot['principals'][number] | undefined;
+    if (ev.eventType === 'org.worker_created') {
+      const member = p.principal as WorkspaceSnapshot['principals'][number] | undefined;
       if (member && typeof member.agentId === 'string') {
         this.upsertPrincipalRecord(member);
         this.rebuildOrgTree();
@@ -360,28 +334,10 @@ export class TuiStreamStore {
       return;
     }
 
-    if (ev.eventType === 'org.worker_updated') {
+    if (ev.eventType === 'org.worker_auto_retired') {
       const agentId = String(p.agentId ?? '');
       if (agentId) {
-        this.principals = this.principals.map((pr) =>
-          pr.agentId === agentId
-            ? {
-                ...pr,
-                ...(typeof p.active === 'boolean' ? { active: p.active } : {}),
-                ...(typeof p.generation === 'number' ? { generation: p.generation } : {}),
-              }
-            : pr,
-        );
-        this.rebuildOrgTree();
-        this.emitPriority();
-      }
-      return;
-    }
-
-    if (ev.eventType === 'org.project_updated') {
-      const projectId = String(p.projectId ?? '');
-      if (projectId && p.status === 'archived') {
-        this.principals = this.principals.map((pr) => (pr.projectId === projectId ? { ...pr, active: false } : pr));
+        this.principals = this.principals.map((pr) => pr.agentId === agentId ? { ...pr, active: false } : pr);
         this.rebuildOrgTree();
         this.emitPriority();
       }
@@ -390,18 +346,6 @@ export class TuiStreamStore {
 
     const { eventType, workspaceSeq } = ev;
     const agentId = String(p.agentId ?? '');
-    if (eventType === 'approval.requested' || eventType === 'approval.decided' || eventType === 'approval.expired') {
-      if (eventType === 'approval.requested') {
-        const approvalId = String(p.approvalId ?? `apr-${workspaceSeq}`);
-        this.pendingApprovals.set(approvalId, {
-          approvalId, summary: String(p.summary ?? 'Approval required'), targetKind: String(p.targetKind ?? 'native_tool'),
-          allowOptions: Array.isArray(p.allowOptions) ? p.allowOptions.map(String) : undefined, receivedAtMs: performance.now(),
-        });
-      } else if (String(p.approvalId ?? '')) this.pendingApprovals.delete(String(p.approvalId));
-      this.scheduler = { ...this.scheduler, pendingApprovals: this.pendingApprovals.size };
-      return this.emitPriority();
-    }
-
     if (eventType === 'user_input.requested' || eventType === 'user_input.answered' || eventType === 'user_input.expired') {
       if (eventType === 'user_input.requested') {
         if (p.isBlocking === false) return;
@@ -576,7 +520,7 @@ export class TuiStreamStore {
     const first = live.find(({ seq }) => seq !== undefined);
     for (const { seq, text, turnId, createdAt } of missing) {
       if (first && (seq > first.seq! || (seq === first.seq && !first.partial))) {
-        const shown = /^(?:› |\[ORG_REORG)/.test(text) ? text : '[FINAL' + (turnId && ' ' + turnId) + '] ' + text;
+        const shown = text.startsWith('› ') ? text : '[FINAL' + (turnId && ' ' + turnId) + '] ' + text;
         live.splice(placeOf(seq, live), 0, ...this.fragments(shown, { seq, turnId, createdAt }));
       } else {
         const cut = history.findIndex((message) => message.seq === seq);
@@ -618,7 +562,6 @@ export class TuiStreamStore {
     this.emitPriority();
   }
 
-  assessProposal?:{agent:string;command:string};
   note(agentId: string, text: string, waveReceipt = false, localOnly=false, createdAt=Date.now()): void {
     this.appendLines(agentId, (waveReceipt ? '[DONE] ' : '[NOTE] ') + text, {createdAt}, localOnly);
     this.emitPriority();
@@ -688,10 +631,10 @@ export class TuiStreamStore {
     const startIdx = Math.max(0, endIdx - this.maxLinesPerSession);
     const focusedRows = combined.slice(startIdx, endIdx);
 
-    const { workspaceId, daemonEpoch, profiles, models, tasks, activeReorg } = this.snapshot;
+    const { workspaceId, daemonEpoch, profiles, models, tasks } = this.snapshot;
     this.cachedViewState = {
-      goal:this.goal,projectIds:this.snapshot.projectIds, usage: this.snapshot.usage, activity: Object.fromEntries(this.activity),
-      workspaceId, daemonEpoch, profiles, models, tasks, activeReorg, lastSeq: this.lastSeq, scheduler: this.scheduler,
+      goal:this.goal, usage: this.snapshot.usage, activity: Object.fromEntries(this.activity),
+      workspaceId, daemonEpoch, profiles, models, tasks, lastSeq: this.lastSeq, scheduler: this.scheduler,
       orgNodes: this.orgNodes,
       retired: this.principals.filter(p => !p.active && p.role === 'worker').map(p => p.agentId),
       focusedAgentId,
@@ -701,7 +644,6 @@ export class TuiStreamStore {
       focusedRows,
       planView: focusedAgentId && this.selectedFold ? (this.expanded===this.selectedFold ? 'full' : 'brief') : undefined,
       totalFocusedLines: combined.length,
-      pendingApprovals: [...this.pendingApprovals.values()],
       pendingUserInputs: [...this.pendingUserInputs.values()],
       metrics: this.metrics,
       renderVersion: this.renderVersion,
@@ -794,10 +736,8 @@ export class TuiStreamStore {
 
   private ensureNodeForAgent(agentId: string): void {
     if (this.principals.some((p) => p.agentId === agentId)) return;
-    const slash = agentId.indexOf('/');
-    const role: 'chief' | 'pm' | 'worker' =
-      agentId === 'chief' ? 'chief' : agentId.endsWith('/pm') || agentId === 'pm' ? 'pm' : 'worker';
-    const projectId = role === 'chief' ? null : slash > 0 ? agentId.slice(0, slash) : 'default';
+    const role = agentId === 'chief' ? 'chief' as const : 'worker' as const;
+    const projectId = role === 'chief' ? null : 'main';
     this.principals = [
       ...this.principals,
       {

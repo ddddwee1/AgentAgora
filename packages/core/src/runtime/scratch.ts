@@ -33,14 +33,14 @@ export function openScratch(store: WorkspaceStateStore, taskId: string, source: 
 
 // Files are opt-in, immutable snapshots, shared only for the life of this goal.
 // A hash identifies bytes. The supplied source version is evidence, not approval.
-const buildKey=(t:StoredTask)=>'builds:'+JSON.stringify([t.waveId,t.projectId,t.projectEpoch]);
+const buildKey=(store:WorkspaceStateStore,t:StoredTask)=>'builds:'+JSON.stringify([t.waveId,t.projectId,store.getProject(t.projectId)?.epoch??1]);
 type Build = {name:string; taskId:string; revision:number; versionRef:string; sha256:string; bytes:number; path:string};
 export function buildDirectory(store:WorkspaceStateStore,t:StoredTask) {
-  return openScratch(store,buildKey(t),store.getProject(t.projectId)!.rootDir);
+  return openScratch(store,buildKey(store,t),store.getProject(t.projectId)!.rootDir);
 }
 
 export function sharedBuilds(store:WorkspaceStateStore,t:StoredTask) {
-  return (store.getSetting<Build[]>(buildKey(t))??[]).filter(b=>{
+  return (store.getSetting<Build[]>(buildKey(store,t))??[]).filter(b=>{
     const source=store.getTask(b.taskId);
     return source?.revision===b.revision && ['running','succeeded','waiting_dependency','pending','ready'].includes(source.status) && existsSync(b.path);
   });
@@ -51,8 +51,8 @@ export function taskFile(store:WorkspaceStateStore,t:StoredTask,file:string) {
       file.split(sep).some((p,i)=>!p||(p.startsWith('.') && !(i===0 && p==='.local')))) deny('请给出当前工作目录内的文件相对路径');
   const project=store.getProject(t.projectId)!;
   const base=t.repoWrite===false ? openScratch(store,t.taskId,project.rootDir) :
-    writeRoot(store,store.getPrincipal(t.assignee)!,t);
-  if (!base || t.status!=='running' || project.status!=='active' || project.epoch!==t.projectEpoch)
+    writeRoot(store.getPrincipal(t.assignee)!,t);
+  if (!base || t.status!=='running')
     deny('仅执行中的任务能共享自己目录里的构建文件');
   const input=join(realpathSync(base),file);
   const stat=lstatSync(input);
@@ -84,9 +84,9 @@ export async function shareBuild(store:WorkspaceStateStore,t:StoredTask,file:str
         store.getWave(t.waveId)?.cancelledByUser || stat.size!==lstatSync(tmp).size) deny('任务或文件已改变，请重新确认');
     try { linkSync(tmp,path); } catch (e) { if ((e as NodeJS.ErrnoException).code!=='EEXIST') throw e; }
     const record={taskId:t.taskId,revision:t.revision,name,path,sha256,versionRef,bytes:stat.size};
-    const entries=store.getSetting<Build[]>(buildKey(t))??[];
+    const key=buildKey(store,t), entries=store.getSetting<Build[]>(key)??[];
     if (!entries.some(b=>b.path===path && b.taskId===t.taskId && b.revision===t.revision && b.versionRef===versionRef))
-      store.setSetting(buildKey(t),[...entries,record]);
+      store.setSetting(key,[...entries,record]);
     return record;
   } finally { await fd.close(); if (existsSync(tmp)) unlinkSync(tmp); }
 }
@@ -96,7 +96,7 @@ export function cleanScratch(store: WorkspaceStateStore, waveId: string) {
     !interruptedOwner(store,waveId);
   const ids=new Set<string>();
   for (const t of store.listTasks({waveId})) {
-    if (done) ids.add(buildKey(t));
+    if (done) ids.add(buildKey(store,t));
     if (['succeeded','cancelled','failed','timed_out'].includes(t.status)) {
       if (t.repoWrite===false) ids.add(t.taskId);
     }

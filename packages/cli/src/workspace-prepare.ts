@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { constants, readFileSync, copyFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync, realpathSync, lstatSync } from 'node:fs';
+import { constants, readFileSync, copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync, realpathSync, lstatSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parentPort, workerData } from 'node:worker_threads';
-import { KnowledgeEdits, loadKnowledge, openWorkspace, preserveKnowledge, withoutApprovalMode, type AgoraOrchestratorOptions } from '@agora/core';
+import { openWorkspace, withoutApprovalMode, type AgoraOrchestratorOptions } from '@agora/core';
 import { fileHash, inspectBackup, paths, preview, projectFiles, readState, setting, type Change, type Manifest } from './workspace-files.js';
 import { flush, versionOf } from './upgrade/state.js';
 import { installedProviders } from './workspace-providers.js';
@@ -75,10 +75,9 @@ function keepTeam(db:DatabaseSync,source:string) {
     const columns=db.prepare('PRAGMA main.table_info('+table+')').all().map(c=>c.name).join(',');
     db.exec('DELETE FROM main.'+table+'; INSERT INTO main.'+table+' SELECT '+columns+' FROM prior.'+table+' WHERE '+where);
   }
-  db.exec(`UPDATE projects SET epoch_started_seq=0;
-    DELETE FROM workspace_settings;
+  db.exec(`DELETE FROM workspace_settings;
     INSERT INTO workspace_settings SELECT * FROM prior.workspace_settings WHERE key IN
-      ('root','config','configFile','configBase','config.fingerprint','config.version','implicitMain','local.checks','git.repositories');
+      ('root','config','configFile','configBase','git.repositories');
     DELETE FROM events; DELETE FROM idempotency_keys;`);
 }
 
@@ -88,16 +87,12 @@ export async function prepare(options:Options, providers:AgoraOrchestratorOption
   const current=archive(options,backup);
   const {root}=current.m;
   const config=join(p.dir,'config-'+generation+'.yaml');
-  const policy=readState(current.state,id,db=>{
-    const main=db.prepare("SELECT epoch FROM projects WHERE project_id='main' AND root_dir=? AND status='active'").get(root);
-    return {checks:setting(db,'local.checks')??{},
-      main:Number(main?.epoch??0),epoch:Number(db.prepare('SELECT daemon_epoch FROM meta').get()!.daemon_epoch),
-      floor:Math.max(Date.now(),(setting<number>(db,'reset.epochFloor')??0)+1,
-        Number(db.prepare('SELECT max(epoch) AS n FROM projects').get()!.n)+1)};
+  const epochs=readState(current.state,id,db=>{
+    return {project:Number(db.prepare('SELECT epoch FROM projects').get()!.epoch),
+      daemon:Number(db.prepare('SELECT daemon_epoch FROM meta').get()!.daemon_epoch)};
   });
   const restore=action.backup?inspectBackup(home,id,action.backup):undefined;
   if(restore && restore.m.root!==root) throw new Error('备份属于不同根目录');
-  preserveKnowledge(home,id,current.state,backup);
   for(const ext of ['','-wal','-shm','-journal']) rmSync(p.next+ext,{force:true});
   if(restore) copyFileSync(restore.state,p.next);
   else {
@@ -121,7 +116,6 @@ export async function prepare(options:Options, providers:AgoraOrchestratorOption
     if(action.keepConfig) rmSync(config);
     const receipt:Receipt={action,confirm,workspace:id,backup,generation,configFile,
       restore:'agora workspace restore '+backup+' --workspace '+id};
-    new KnowledgeEdits(db);
     db.exec('BEGIN IMMEDIATE');
     const put=(key:string,v:unknown)=>db.prepare('INSERT OR REPLACE INTO workspace_settings VALUES(?,?,?)').run(id,key,JSON.stringify(v));
     if(restore){
@@ -134,12 +128,12 @@ export async function prepare(options:Options, providers:AgoraOrchestratorOption
         throw new Error('备份中存在未结束目标');
     } else {
       if(!action.keepConfig){
-        db.prepare("UPDATE projects SET epoch=? WHERE project_id='main'").run(policy.main||policy.floor);
+        db.prepare('UPDATE projects SET epoch=?').run(epochs.project);
         put('configBase',root);
       }
       put('reset.documents',generation);
     }
-    for(const row of db.prepare("SELECT root_dir FROM projects WHERE status='active'").all())
+    for(const row of db.prepare('SELECT root_dir FROM projects').all())
       if(realpathSync(String(row.root_dir))!==row.root_dir) throw new Error('原项目目录已变更');
     if(restore && setting(db,'reset.documents')){
       // Restore owned files into a new namespace. Old shares and newer files keep their own directories.
@@ -164,12 +158,9 @@ export async function prepare(options:Options, providers:AgoraOrchestratorOption
     }
     if(configFile===config && restore) put('configBase',setting(db,'configBase')??dirname(setting<string>(db,'configFile')!));
     put('configFile',configFile);
-    put('local.checks',policy.checks);
     put('reset.generation',generation);
-    put('reset.epochFloor',policy.floor);
     put('reset.receipt',receipt);
-    db.prepare('UPDATE meta SET daemon_epoch=?').run(policy.epoch);
-    loadKnowledge(home,id,db);
+    db.prepare('UPDATE meta SET daemon_epoch=?').run(epochs.daemon);
     db.exec('COMMIT');
     check(db);
     return receipt;

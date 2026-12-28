@@ -46,14 +46,13 @@ export abstract class ExecutionsStore extends SqlStore {
   }
 
   createArtifact(params: Input<Artifact,
-    'taskId' | 'attemptId' | 'kind' | 'versionRef' | 'checksPassed',
+    'taskId' | 'attemptId' | 'kind' | 'versionRef',
     'artifactId' | 'evidence'>): Artifact {
     const now = this.clock.now();
     const artifactId = params.artifactId ?? `art-${randomUUID().slice(0, 8)}`;
-    const event = { artifactId, ...fields(params, 'taskId', 'attemptId', 'kind', 'versionRef', 'checksPassed') };
+    const event = { artifactId, ...fields(params, 'taskId', 'attemptId', 'kind', 'versionRef') };
     this.insert('artifacts', {
-      ...event, checksPassed: params.checksPassed === null ? null : Boolean(params.checksPassed),
-      evidence: params.evidence, verdict: 'pending', verdictBy: null, verdictNote: null, createdAt: now,
+      ...event, evidence: params.evidence, verdict: 'pending', verdictBy: null, verdictNote: null, createdAt: now,
     });
     this.appendEvent('artifact.created', event);
     return this.getArtifact(artifactId)!;
@@ -91,15 +90,6 @@ export abstract class ExecutionsStore extends SqlStore {
         AND i.status IN ('pending_dispatch', 'dispatched'))) LIMIT 1`).get(this.workspaceId, waveId);
   }
 
-  // Only these tasks can have pending merge evidence. The full check still
-  // decides eligibility, including after a checkout has been removed.
-  listMergeCheckTaskIds(waveId: string): Set<string> {
-    const rows = this.db.prepare(`SELECT t.task_id FROM tasks t WHERE t.workspace_id = ? AND t.wave_id = ? AND
-      EXISTS (SELECT 1 FROM workspace_settings s WHERE s.workspace_id = t.workspace_id AND
-        s.key IN ('mergeReacceptance:' || t.task_id, 'autoTree:' || t.task_id))`).all(this.workspaceId, waveId);
-    return new Set(rows.map(row => String(row.task_id)));
-  }
-
   markArtifactDelivered(artifactId: string) {
     const changed = this.change(`UPDATE artifacts SET verdict = 'delivered'
       WHERE workspace_id = ? AND artifact_id = ? AND verdict = 'pending'`, this.workspaceId, artifactId);
@@ -110,14 +100,13 @@ export abstract class ExecutionsStore extends SqlStore {
 
   createExecutionIntent(params: Input<ExecutionIntent,
     'taskId' | 'attemptId' | 'targetDir' | 'writeGeneration',
-    'intentId' | 'hostSessionId' | 'connectionInstanceId' | 'connectionGeneration' | 'nativeSessionId' |
-    'pid' | 'workspaceDigestBefore'>): ExecutionIntent {
+    'intentId' | 'hostSessionId' | 'connectionInstanceId' | 'connectionGeneration' | 'nativeSessionId'>): ExecutionIntent {
     const now = this.clock.now();
     const intentId = params.intentId ?? `ei-${randomUUID().slice(0, 8)}`;
     const event = { intentId, ...fields(params, 'taskId', 'attemptId', 'targetDir', 'writeGeneration') };
     this.insert('execution_intents', {
-      ...event, ...fields(params, 'pid', 'hostSessionId', 'connectionInstanceId', 'connectionGeneration', 'nativeSessionId'),
-      status: 'pending_dispatch', stopEvidence: 'unknown', workspaceDigestBefore: params.workspaceDigestBefore,
+      ...event, ...fields(params, 'hostSessionId', 'connectionInstanceId', 'connectionGeneration', 'nativeSessionId'),
+      status: 'pending_dispatch', stopEvidence: 'unknown',
       createdAt: now, updatedAt: now,
     });
     this.appendEvent('execution_intent.created', event);
@@ -133,11 +122,11 @@ export abstract class ExecutionsStore extends SqlStore {
   }
 
   updateExecutionIntent(intentId: string, patch: Patch<ExecutionIntent,
-    'status' | 'stopEvidence' | 'pid' | 'nativeSessionId' | 'hostSessionId' |
+    'status' | 'stopEvidence' | 'nativeSessionId' | 'hostSessionId' |
     'connectionInstanceId' | 'connectionGeneration'>): ExecutionIntent {
     if (!this.getExecutionIntent(intentId)) throw new EntityNotFoundError('ExecutionIntent', intentId);
     this.patch('execution_intents', 'intent_id', intentId, patch,
-      ['status', 'stopEvidence', 'pid', 'nativeSessionId', 'hostSessionId', 'connectionInstanceId', 'connectionGeneration']);
+      ['status', 'stopEvidence', 'nativeSessionId', 'hostSessionId', 'connectionInstanceId', 'connectionGeneration']);
     return this.getExecutionIntent(intentId)!;
   }
 

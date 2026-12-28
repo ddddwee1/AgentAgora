@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict';
+import { test, vi } from 'vitest';
+import { join } from 'node:path';
+import { writeFileSync } from 'node:fs';
+import { lab, addGoal, goals } from './fixtures/upgrade-lab.mjs';
+import { AgoraDaemonClient } from '../packages/daemon/dist/index.js';
+import { RemoteReset } from '../packages/cli/dist/tui/remote-reset.js';
+import { RemoteSession, remoteArgs } from '../packages/cli/dist/tui/remote.js';
+
+test('only the attached Web viewer can confirm the displayed reset, once, for the same workspace', async t=>{
+  const box=lab(t), id='example';
+  const db=box.file('workspaces',id,'state.sqlite');
+  const cfg=join(box.cwd,'agora.config.yaml');
+  const yaml='version: 1\n';
+  writeFileSync(cfg,yaml);
+  box.ok('status','--workspace',id);
+  box.ok('status','--workspace','other');
+  box.stop();
+  addGoal(db,'before');
+  box.ok('workspace');
+  const client=new AgoraDaemonClient(box.file('daemon.sock'));
+  t.onTestFinished(()=>client.close());
+  await client.connect();
+  const args={workspaceId:id,operatorId:'remote:browser',confirm:'fake',keepConfig:true};
+  await assert.rejects(client.request('workspace.web_reset',args),/分享/);
+  const {snapshot}=await client.attach({workspaceId:id,subscribe:true,view:'tui'});
+  client.expectedGeneration=snapshot.generationId;
+  await assert.rejects(client.request('workspace.web_reset',{...args,workspaceId:'other'}),/分享/);
+  await assert.rejects(client.request('workspace.web_reset',{...args,backup:'no',kind:'restore'}),/分享/);
+  client.expectedGeneration='other';
+  await assert.rejects(client.request('workspace.web_reset',args),/分享/);
+  client.expectedGeneration=snapshot.generationId;
+  assert.throws(()=>remoteArgs(['workspace']));
+  assert.throws(()=>remoteArgs(['workspace','reset']));
+  assert.throws(()=>remoteArgs(['workspace','restore','any']));
+
+  const receipts=[],replies=[];
+  const cap=new RemoteReset(box.home,client,r=>receipts.push(r));
+  const view={agent:'chief'};
+  const request={step:'preview',keepConfig:true};
+  const offer=()=>cap.inspect(view,id,'remote:browser',request);
+  const apply=(plan)=>({step:'apply',workspace:id,ticket:plan.ticket});
+  const first=offer();
+  assert(!JSON.stringify(first).includes(box.cwd));
+  assert(!('confirm' in first));
+  assert.equal(first.stats.waves,1);
+  assert.throws(()=>cap.apply({},id,'remote:browser',apply(first)),/失效/);
+  assert.throws(()=>cap.apply(view,id,'remote:someone',apply(first)),/失效/);
+  const old=offer(),fresh=offer();
+  assert.throws(()=>cap.apply(view,id,'remote:browser',apply(old)),/失效/);
+  assert.throws(()=>cap.apply(view,id,'remote:browser',apply(fresh)),/失效/);
+  const expired=offer();
+  const time=vi.spyOn(Date,'now').mockReturnValue(Number.MAX_SAFE_INTEGER);
+  assert.throws(()=>cap.apply(view,id,'remote:browser',apply(expired)),/失效/);
+  time.mockRestore();
+  const stale=offer();
+  writeFileSync(cfg,yaml+'# updated\n');
+  await assert.rejects(cap.apply(view,id,'remote:browser',apply(stale)),/变化/);
+  assert.deepEqual(goals(db),['before']);
+
+  // Wire handler must bypass queued messages and send a redacted receipt before sharing is closed.
+  const session=new RemoteSession({getViewState:()=>({workspaceId:id})},client,async()=>assert.fail('no shell command'),
+    undefined,undefined,undefined,undefined,cap);
+  session.share='share';
+  session.socket={readyState:1,send:s=>replies.push(JSON.parse(s).body)};
+  session.viewers.set('viewer',view);
+  await session.handle('viewer','history',{id:'preview',reset:request});
+  const offered=replies.at(-1).reset;
+  const confirmation=apply(offered);
+  // Chief alone: members come and go with the goals that need them.
+  assert.equal(offered.members,1);
+  await session.handle('viewer','action',{id:'mixed',reset:confirmation,args:['workspace','restore']});
+  assert.equal(replies.at(-1).ok,false);
+  await session.handle('viewer','action',{id:'confirm',reset:confirmation});
+  assert.equal(receipts.length,1);
+  assert.deepEqual(replies.at(-1),{id:'confirm',ok:true,reset:{workspace:id,backup:receipts[0].backup}});
+  await session.handle('viewer','action',{id:'replay',reset:confirmation});
+  assert.equal(replies.at(-1).ok,false);
+  assert.equal(receipts.length,1);
+  assert.deepEqual(goals(db),[]);
+  assert.deepEqual(JSON.parse(box.ok('model','--workspace',id)).members.map(m=>m.agentId),['chief']);
+  assert.equal(JSON.parse(box.ok('workspace','--workspace',id)).backups.length,1);
+});

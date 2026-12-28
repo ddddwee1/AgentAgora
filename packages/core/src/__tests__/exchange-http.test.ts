@@ -5,20 +5,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { KnowledgeStore } from '../knowledge/store.js';
 import { ExchangeStore } from '../exchange/store.js';
 import { exchangeServer } from '../exchange/http.js';
 import { runExchange, exchangeContext } from '../exchange/bridge.js';
 import { importPrivate } from '../exchange/client.js';
 import { screen, type ExchangeContext } from '../exchange/model.js';
 
-async function fixture(expired = false) {
+async function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'agora-exchange-'));
-  const old = new KnowledgeStore(join(home,'knowledge.sqlite'));
-  old.initialize('general');
-  const key = old.reviews.grant('general','prior','admin');
-  old.close();
-  writeFileSync(join(home,'legacy-until'),new Date(Date.now() + (expired?-1:1)*600000).toISOString());
+  // A key of the knowledge service that came before the exchange.
+  const key = randomBytes(32).toString('base64url');
   const store = new ExchangeStore(join(home,'exchange.sqlite'));
   const token = randomBytes(32).toString('base64url');
   store.grant('tester','admin',token);
@@ -38,17 +34,8 @@ async function fixture(expired = false) {
   return {home,key,token,store,api,origin};
 }
 
-it('only serves previously authorized reads during the legacy window', async()=>{
-  const {api,token,key} = await fixture();
-  expect((await api('libraries/general/snapshot', key)).status).toBe(200);
-  expect((await api('libraries/general/proposals', key)).status).toBe(200);
-  expect((await api('libraries/general/proposals', key, {})).status).toBe(405);
-  expect((await api('libraries/general/snapshot', token)).status).toBe(403);
-  expect((await api('changes?since=0', key)).status).toBe(401);
-});
-
-it('expires the old route and honors the operator freeze even for valid new members', async()=>{
-  const {api,token,key,home,store,origin} = await fixture(true);
+it('has retired the old route and honors the operator freeze even for valid new members', async()=>{
+  const {api,token,key,home,store,origin} = await fixture();
   expect((await api('libraries/general/snapshot',key)).status).toBe(410);
   const check = await fetch(origin+'/health');
   expect(check.status).toBe(204);
@@ -75,7 +62,7 @@ it('expires the old route and honors the operator freeze even for valid new memb
 });
 
 it('exercises two real clients, confirmation, offline aliases, scoped notes, purge and revocation',async()=>{
-  const {home,origin,token,store} = await fixture();
+  const {home,origin,token,store,api} = await fixture();
   function profile(name:string, key:string, policy='allow') {
     const dir=join(home,name);
     mkdirSync(join(dir,'operator'),{recursive:true});
@@ -119,7 +106,7 @@ it('exercises two real clients, confirmation, offline aliases, scoped notes, pur
   expect(submitted).toMatchObject({seq:2});
   await call(a,'pull');
   expect((await call(a,'read',{id:'topic'})).notes).toHaveLength(1);
-  await call(a,'admin',{command:'purge',id:'topic',base:1});
+  expect((await api('admin/purge',token,{op:randomUUID(),id:'topic',base:1})).status).toBe(200);
   await call(b,'pull');
   await expect(call(b,'read',{id:old})).rejects.toMatchObject({statusCode:404});
   store.revoke('reader');

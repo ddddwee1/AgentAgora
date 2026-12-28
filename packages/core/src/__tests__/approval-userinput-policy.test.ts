@@ -6,11 +6,9 @@ import {
   formatUserActorKey,
   parseAgoraConfig,
   type AgentPrincipal,
-  type NativeApprovalRef,
 } from '@agora/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  AgoraCoreError,
   AgoraOrchestrator,
   AlreadyDecidedError,
   ManualClock,
@@ -21,17 +19,12 @@ import {
 function makePrincipal(
   workspaceId: string,
   agentId: string,
-  role: 'chief' | 'pm' | 'worker',
+  role: 'chief' | 'worker',
   projectId: string | null,
   rootDir: string,
   generation = 1,
 ): AgentPrincipal {
-  const allowedScopes =
-    role === 'chief'
-      ? ['root', 'council']
-      : role === 'pm'
-        ? ['council', `project:${projectId}`]
-        : [`project:${projectId}`];
+  const allowedScopes = role === 'chief' ? ['root', 'council'] : [`project:${projectId}`];
   return {
     workspaceId,
     agentId,
@@ -58,7 +51,7 @@ function deferred<T = void>() {
   return { promise, resolve, reject };
 }
 
-describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & PolicyGate ACLs', () => {
+describe('Rule C1 awaiting_human, automatic answers to engine requests, isolation parity & PolicyGate ACLs', () => {
   let tempDir = '';
   let dbPath = '';
   let projADir = '';
@@ -218,13 +211,11 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       config,
       clock,
       providers: { 'scripted-mock': mock },
-      userInputPolicy: 'suspend_for_new_attempt',
     });
-    const w1 = makePrincipal('ws-c1', 'p1/w1', 'worker', 'p1', projADir);
-    const w2 = makePrincipal('ws-c1', 'p2/w2', 'worker', 'p2', projBDir);
-    const pm1 = makePrincipal('ws-c1', 'p1/pm', 'pm', 'p1', projADir);
-    const pm2 = makePrincipal('ws-c1', 'p2/pm', 'pm', 'p2', projBDir);
-    for (const p of [pm1, pm2, w1, w2]) {
+    orch.store.upsertProject({ projectId: 'main', name: 'Main', rootDir: projADir });
+    const w1 = makePrincipal('ws-c1', 'w1', 'worker', 'main', projADir);
+    const w2 = makePrincipal('ws-c1', 'w2', 'worker', 'main', projBDir);
+    for (const p of [w1, w2]) {
       orch.registerAgent(p, { engineKind: 'scripted-mock' });
     }
     orch.boot();
@@ -236,18 +227,18 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     const taskA = orch.store.createTask({
       taskId: 'task-a',
       waveId: wave.waveId,
-      projectId: 'p1',
+      projectId: 'main',
       title: 'Case A task',
-      assignee: 'p1/w1',
+      assignee: 'w1',
       acceptanceCriteria: 'ok',
       targetDir: projADir,
     });
     const taskOther = orch.store.createTask({
       taskId: 'task-other',
       waveId: wave.waveId,
-      projectId: 'p2',
+      projectId: 'main',
       title: 'Other worker task',
-      assignee: 'p2/w2',
+      assignee: 'w2',
       acceptanceCriteria: 'ok',
       targetDir: projBDir,
     });
@@ -287,9 +278,9 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     const taskB = orch.store.createTask({
       taskId: 'task-b',
       waveId: wave.waveId,
-      projectId: 'p1',
+      projectId: 'main',
       title: 'Case B task',
-      assignee: 'p1/w1',
+      assignee: 'w1',
       acceptanceCriteria: 'ok',
       targetDir: projADir,
     });
@@ -329,9 +320,9 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     const taskC = orch.store.createTask({
       taskId: 'task-c',
       waveId: wave.waveId,
-      projectId: 'p1',
+      projectId: 'main',
       title: 'Case C non-blocking',
-      assignee: 'p1/w1',
+      assignee: 'w1',
       acceptanceCriteria: 'ok',
       targetDir: projADir,
     });
@@ -342,377 +333,155 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     await orch.shutdown();
   });
 
-  it('verifies multi-terminal approval competition, unmatched ACP option guard, cancel-race closed_unknown, unattended expiry across all 3 categories, and persisted connectionGeneration anti-collision', async () => {
+  it.each([false, true])('ends a question that nobody answered in time, so that its goal does not wait for good (paused meanwhile: %s)', async (paused) => {
     const clock = new ManualClock(1_700_000_000_000);
-    let receivedDecision: unknown = null;
-    const approvalRequested = deferred<void>();
+    const mock = new ScriptedMockAdapter({ onTurn: async (ctx) => {
+      const { hostSessionId, turnId, connectionInstanceId, connectionGeneration } = ctx;
+      ctx.emit({ type: 'user_input.requested', hostSessionId, turnId, isBlocking: true, autoResolutionMs: 100, timestamp: clock.now(),
+        ref: { connectionInstanceId, connectionGeneration, turnId, nativeRequestId: 'q' }, questions: [{ id: 'q', question: 'Which region?' }] });
+    } });
+    const orch = new AgoraOrchestrator({ workspaceId: 'ws-late', dbPath, clock, providers: { 'scripted-mock': mock } });
+    orch.store.upsertProject({ projectId: 'main', name: 'Main', rootDir: projADir });
+    orch.registerAgent(makePrincipal('ws-late', 'w1', 'worker', 'main', projADir), { engineKind: 'scripted-mock' });
+    orch.boot();
+    const { waveId } = orch.store.createWave({ goal: 'a question' });
+    const { taskId } = orch.store.createTask({ waveId, projectId: 'main', title: 'ask', assignee: 'w1', acceptanceCriteria: 'ok' });
+    const user = formatUserActorKey('operator');
+    await orch.dispatchTaskAttempt(taskId, { prompt: 'ask' });
+    expect(orch.store.getTask(taskId)?.status).toBe('awaiting_human');
+    const { inputId } = orch.store.listUserInputs({ status: 'pending' })[0]!;
+    if (paused) orch.waitGroupEngine.pauseTask(user, 'pause', taskId);
+    clock.advance(99);
+    expect(await orch.sweepTimeouts()).toEqual([]);
+    clock.advance(1);
+    expect(await orch.sweepTimeouts()).toEqual([inputId]);
+    if (paused) orch.waitGroupEngine.unpauseTask(user, 'go on', taskId);
+    expect(orch.store.getTask(taskId)?.status).toBe('timed_out');
+    expect(orch.waveTracker.evaluateWaveSummary(waveId)).toMatchObject({ pendingHumanInputs: [], exitCode: 1 });
+    await expect(orch.answerUserInput(user, 'late', { inputId, answers: { q: ['west'] } })).rejects.toThrow(AlreadyDecidedError);
+    await orch.shutdown();
+  });
 
+  it('counts a question of Chief for the goal it coordinates, and hands the answer to its next turn that starts, once', async () => {
+    const prompts: string[] = [];
+    const mock = new ScriptedMockAdapter({ onTurn: async ({ prompt, emit, hostSessionId, turnId, connectionInstanceId, connectionGeneration }) => {
+      prompts.push(prompt);
+      if (prompts.length === 1) emit({ type: 'user_input.requested', hostSessionId, turnId, isBlocking: true, timestamp: 1,
+        ref: { connectionInstanceId, connectionGeneration, turnId, nativeRequestId: 'q' }, questions: [{ id: 'q', question: 'Which region?' }] });
+    } });
+    const orch = new AgoraOrchestrator({ workspaceId: 'ws-ask', dbPath, clock: new ManualClock(), providers: { 'scripted-mock': mock } });
+    orch.registerAgent(makePrincipal('ws-ask', 'chief', 'chief', null, tempDir), { engineKind: 'scripted-mock' });
+    orch.boot();
+    const { waveId } = orch.store.createWave({ goal: 'plan' });
+    const turn = () => orch.dispatchCoordinationTurn('chief', { waveId, prompt: 'plan' });
+    await turn();
+    const { inputId } = orch.store.listUserInputs({ status: 'pending' })[0]!;
+    expect(orch.waveTracker.evaluateWaveSummary(waveId)).toMatchObject({ status: 'awaiting_human', pendingHumanInputs: [inputId] });
+    await orch.answerUserInput(formatUserActorKey('operator'), 'answer', { inputId, answers: { q: ['west'] } });
+    // The engine is gone, and does not start at the first attempt.
+    vi.spyOn(mock, 'isSessionReusable').mockReturnValueOnce(false);
+    vi.spyOn(mock, 'openSession').mockRejectedValue(new Error('not now'));
+    await expect(turn()).rejects.toThrow('not now');
+    vi.mocked(mock.openSession).mockRestore();
+    await turn();
+    await turn();
+    expect(prompts.map((prompt) => prompt.includes('west'))).toEqual([false, true, false]);
+    await orch.shutdown();
+  });
+
+  it('answers a request of an engine by itself: records approval.answered before it allows once, and refuses what could only be allowed for good', async () => {
+    const clock = new ManualClock(1_700_000_000_000);
+    const turnDecisions: unknown[] = [];
+    const calls: Array<{ request: string; decision: unknown; recorded: unknown[] }> = [];
+    let orch!: AgoraOrchestrator;
+    const answered = () => orch.store.listEventsAfter(0).filter((e) => e.eventType === 'approval.answered')
+      .map((e) => e.payload as { agentId: string; taskId?: string; summary: string; decision: unknown });
     const mock = new ScriptedMockAdapter({
       onTurn: async (ctx) => {
-        if (ctx.prompt === 'NEED_APPROVAL') {
-          const waitP = ctx.waitForApproval('req-cmd-1', 'Run destructive migration');
-          approvalRequested.resolve();
-          receivedDecision = await waitP;
+        if (ctx.prompt === 'ALWAYS_ONLY') {
           ctx.emit({
-            type: 'turn.completed',
-            hostSessionId: ctx.hostSessionId,
-            turnId: ctx.turnId,
-            finalText: `Decision=${String(receivedDecision)}`,
+            type: 'approval.requested', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, kind: 'command', summary: 'Trust this folder',
+            ref: { connectionInstanceId: ctx.connectionInstanceId, connectionGeneration: ctx.connectionGeneration, turnId: ctx.turnId, nativeRequestId: 'always' },
+            options: [{ id: 'always', kind: 'allow_always', scope: 'engine_managed', label: 'Always allow' },
+              { id: 'deny', kind: 'deny', scope: 'once', label: 'Deny' }],
             timestamp: clock.now(),
           });
-          return;
-        }
-        ctx.emit({
-          type: 'turn.completed',
-          hostSessionId: ctx.hostSessionId,
-          turnId: ctx.turnId,
-          finalText: 'ok',
-          timestamp: clock.now(),
-        });
+          await vi.waitFor(() => expect(calls.some((c) => c.request === 'always')).toBe(true));
+        } else turnDecisions.push(await ctx.waitForApproval('once', 'python3 check.py'));
+        ctx.emit({ type: 'turn.completed', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, finalText: 'ok', timestamp: clock.now() });
       },
     });
-
-    // Requests are allowed by themselves. The engine turns this answer down, which leaves the choice to the user.
-    vi.spyOn(mock, 'respondApproval').mockResolvedValueOnce('unmatched_option');
-    const orch = new AgoraOrchestrator({
-      workspaceId: 'ws-apr',
-      dbPath,
-      clock,
-      providers: { 'scripted-mock': mock },
-      approvalTimeoutMs: 10_000,
+    const respond = mock.respondApproval.bind(mock);
+    vi.spyOn(mock, 'respondApproval').mockImplementation(async (host, ref, decision) => {
+      calls.push({ request: String(ref.nativeRequestId), decision, recorded: answered().map((a) => a.decision) });
+      return respond(host, ref, decision);
     });
-    const pm1 = makePrincipal('ws-apr', 'p1/pm', 'pm', 'p1', projADir);
-    const w1 = makePrincipal('ws-apr', 'p1/w1', 'worker', 'p1', projADir);
-    orch.registerAgent(pm1, { engineKind: 'scripted-mock' });
-    orch.registerAgent(w1, { engineKind: 'scripted-mock' });
+    orch = new AgoraOrchestrator({ workspaceId: 'ws-auto', dbPath, clock, providers: { 'scripted-mock': mock } });
+    orch.store.upsertProject({ projectId: 'main', name: 'Main', rootDir: projADir });
+    orch.registerAgent(makePrincipal('ws-auto', 'w1', 'worker', 'main', projADir), { engineKind: 'scripted-mock' });
     orch.boot();
+    const wave = orch.store.createWave({ goal: 'automatic answers' });
+    const once = orch.store.createTask({ waveId: wave.waveId, projectId: 'main', title: 'once', assignee: 'w1', acceptanceCriteria: 'ok' });
+    const always = orch.store.createTask({ waveId: wave.waveId, projectId: 'main', title: 'always', assignee: 'w1', acceptanceCriteria: 'ok' });
 
-    const wave = orch.store.createWave({
-      waveId: 'wave-apr',
-      goal: 'Approvals test',
-    });
-    const task = orch.store.createTask({
-      taskId: 'task-apr',
-      waveId: wave.waveId,
-      projectId: 'p1',
-      title: 'Needs approval',
-      assignee: 'p1/w1',
-      acceptanceCriteria: 'ok',
-      targetDir: projADir,
-    });
+    expect((await orch.dispatchTaskAttempt(once.taskId, { prompt: 'ONCE' })).terminalEvent.type).toBe('turn.completed');
+    // The record comes first, then the answer that the engine takes.
+    expect(calls).toEqual([{ request: 'once', decision: 'allow_once', recorded: ['allow_once'] }]);
+    expect(turnDecisions).toEqual(['allow_once']);
+    expect(answered()).toMatchObject([{ agentId: 'w1', taskId: once.taskId, summary: 'python3 check.py', decision: 'allow_once' }]);
 
-    const turnPromise = orch.dispatchTaskAttempt(task.taskId, { prompt: 'NEED_APPROVAL' });
-    await approvalRequested.promise;
-
-    let pendingApr = orch.store.listApprovals({ decisionState: 'pending' })[0];
-    for (let i = 0; i < 20 && !pendingApr; i++) {
-      await new Promise((r) => setTimeout(r, 5));
-      pendingApr = orch.store.listApprovals({ decisionState: 'pending' })[0];
-    }
-    expect(pendingApr).toBeDefined();
-
-    // 1. Unmatched ACP option MUST throw 400 WITHOUT locking decisionState as 'decided'!
-    await expect(
-      orch.decideApproval(formatUserActorKey('term-A'), 'cmd-bad-opt', {
-        approvalId: pendingApr!.approvalId,
-        decision: { optionId: 'non_existent_option' },
-      }),
-    ).rejects.toThrow(AgoraCoreError);
-    expect(orch.store.getApproval(pendingApr!.approvalId)?.decisionState).toBe('pending');
-
-    // AGY can offer only allow_once/reject_once for a command. Never consume a session vote.
-    await expect(orch.decideApproval(formatUserActorKey('term-A'), 'unsupported-session', {
-      approvalId: pendingApr!.approvalId, decision: 'allow_session',
-    })).rejects.toMatchObject({ code: 'UNMATCHED_APPROVAL_OPTION' });
-    expect(orch.store.getApproval(pendingApr!.approvalId)).toMatchObject({ decisionState: 'pending', deliveryState: 'not_sent' });
-    expect(orch.buildWorkspaceSnapshot().approvals.find(a => a.approvalId === pendingApr!.approvalId)?.allowOptions)
-      .toEqual(['allow_once']);
-
-    // A changed provider option set can still reject delivery after preview.
-    await expect(orch.approvalHub.decideApproval(formatUserActorKey('term-A'), 'option-changed', {
-      approvalId: pendingApr!.approvalId, decision: 'allow_once',
-    }, async () => 'unmatched_option')).rejects.toMatchObject({ code: 'UNMATCHED_APPROVAL_OPTION' });
-    expect(orch.store.getApproval(pendingApr!.approvalId)).toMatchObject({ decisionState: 'pending', deliveryState: 'not_sent' });
-
-    // 2. Multi-terminal first-win: Terminal A wins; Terminal A replay returns replayed=true; Terminal B gets 409 AlreadyDecidedError!
-    const win = await orch.decideApproval(formatUserActorKey('term-A'), 'cmd-allow-1', {
-      approvalId: pendingApr!.approvalId,
-      decision: 'allow_once',
-    });
-    expect(win.replayed).toBe(false);
-    expect(win.approval.decisionState).toBe('decided');
-    expect(win.approval.deliveryState).toBe('engine_confirmed');
-
-    const replay = await orch.decideApproval(formatUserActorKey('term-A'), 'cmd-allow-1', {
-      approvalId: pendingApr!.approvalId,
-      decision: 'allow_once',
-    });
-    expect(replay.replayed).toBe(true);
-
-    await expect(
-      orch.decideApproval(formatUserActorKey('term-B'), 'cmd-deny-2', {
-        approvalId: pendingApr!.approvalId,
-        decision: 'deny',
-      }),
-    ).rejects.toThrow(AlreadyDecidedError);
-
-    await turnPromise;
-    expect(receivedDecision).toBe('allow_once');
-
-    // 3. Cancel/close race -> delivery throws / closes -> persisted deliveryState becomes `closed_unknown` (never falsely confirmed!)
-    const raceApr = orch.approvalHub.recordNativeToolApproval({
-      attemptId: 'att-race',
-      hostSessionId: 'ws-apr:p1/w1',
-      nativeRef: {
-        connectionInstanceId: 'ci-old',
-        connectionGeneration: 1,
-        turnId: 'turn-race',
-        nativeRequestId: 'req-race',
-      },
-      summary: 'Race command',
-      timeoutMs: 10_000,
-    });
-    const raceRes = await orch.approvalHub.decideApproval(
-      formatUserActorKey('term-A'),
-      'cmd-race',
-      { approvalId: raceApr.approvalId, decision: 'allow_once' },
-      async () => {
-        throw new Error('Transport closed mid-flight');
-      },
-    );
-    expect(raceRes.approval.decisionState).toBe('decided');
-    expect(raceRes.approval.deliveryState).toBe('closed_unknown');
-
-    // 4. Unattended expiry across ALL 3 categories: native_tool (fail-closed deny), user_input (expired), plan approval (expired)
-    const expDeliveries: Array<{ ref: NativeApprovalRef; decision: unknown }> = [];
-    const expNative = orch.approvalHub.recordNativeToolApproval({
-      attemptId: 'att-exp',
-      hostSessionId: 'ws-apr:p1/w1',
-      nativeRef: {
-        connectionInstanceId: 'ci-exp',
-        connectionGeneration: 1,
-        turnId: 'turn-exp',
-        nativeRequestId: 'req-exp',
-      },
-      summary: 'Unattended tool',
-      timeoutMs: 5_000,
-    });
-    const expUi = orch.approvalHub.recordUserInputRequest({
-      taskId: task.taskId,
-      attemptId: 'att-exp',
-      hostSessionId: 'ws-apr:p1/w1',
-      nativeRef: {
-        connectionInstanceId: 'ci-exp',
-        connectionGeneration: 1,
-        turnId: 'turn-exp',
-        nativeRequestId: 'ui-exp',
-      },
-      isBlocking: true,
-      questions: [{ id: 'q', header: 'Q', question: 'Answer?' }],
-      timeoutMs: 5_000,
-    });
-
-    clock.advance(6_000);
-    const expiredAprs = await orch.approvalHub.sweepExpiredApprovals(clock.now(), async (_sid, ref, dec) => {
-      expDeliveries.push({ ref, decision: dec });
-      return 'engine_confirmed';
-    });
-    const expiredUis = orch.approvalHub.sweepExpiredUserInputs(clock.now());
-
-    expect(expiredAprs).toContain(expNative.approvalId);
-    expect(expiredUis).toContain(expUi.inputId);
-    // Native tool sent fail-closed deny!
-    expect(expDeliveries).toHaveLength(1);
-    expect(expDeliveries[0]?.decision).toBe('deny');
-    expect(orch.store.getApproval(expNative.approvalId)?.decisionState).toBe('expired');
-    expect(orch.store.getUserInput(expUi.inputId)?.status).toBe('expired');
-
-    // Late human answer to expired user_input is rejected!
-    await expect(
-      orch.answerUserInput(formatUserActorKey('operator'), 'cmd-late-ui', {
-        inputId: expUi.inputId,
-        answers: { q: ['too late'] },
-      }),
-    ).rejects.toThrow(AlreadyDecidedError);
-
-    // 5. Persisted `connectionGeneration` monotonically increments across Daemon restarts!
-    const genBefore = orch.store.listEventsAfter(0).find((e) => e.eventType === 'session.opened');
-    expect((genBefore?.payload as { connectionGeneration?: number })?.connectionGeneration).toBe(1);
+    // An engine that could only allow it for good is refused, and its turn goes on.
+    expect((await orch.dispatchTaskAttempt(always.taskId, { prompt: 'ALWAYS_ONLY' })).terminalEvent.type).toBe('turn.completed');
+    expect(calls[1]).toEqual({ request: 'always', decision: 'deny', recorded: ['allow_once', 'deny'] });
+    expect(answered()[1]).toMatchObject({ agentId: 'w1', taskId: always.taskId, summary: 'Trust this folder', decision: 'deny' });
+    // Nothing waits for a person.
+    expect(orch.store.getTask(always.taskId)?.status).not.toBe('awaiting_human');
     await orch.shutdown();
-
-    const orch2 = new AgoraOrchestrator({
-      workspaceId: 'ws-apr',
-      dbPath,
-      clock,
-      providers: { 'scripted-mock': mock },
-    });
-    orch2.registerAgent(pm1, { engineKind: 'scripted-mock' });
-    orch2.registerAgent(w1, { engineKind: 'scripted-mock' });
-    orch2.boot();
-    orch2.store.updateTask(task.taskId,{status:'ready'});
-    await orch2.dispatchTaskAttempt(task.taskId, { prompt: 'SECOND_EPOCH_RUN' });
-    const sessionOpens = orch2.store.listEventsAfter(0).filter((e) => e.eventType === 'session.opened');
-    expect(sessionOpens).toHaveLength(2);
-    expect((sessionOpens[1]?.payload as { connectionGeneration?: number })?.connectionGeneration).toBe(2);
-
-    // Old ref from connectionGeneration=1 is rejected as stale!
-    const staleResult = await mock.respondApproval(
-      'ws-apr:p1/w1',
-      {
-        connectionInstanceId: String((sessionOpens[0]?.payload as { connectionInstanceId?: string })?.connectionInstanceId),
-        connectionGeneration: 1,
-        turnId: 'any',
-        nativeRequestId: 'req-cmd-1',
-      },
-      'allow_once',
-    );
-    expect(staleResult).toBe('stale');
-
-    await orch2.shutdown();
   });
 
-  it('preserves write sandbox and read advisory on session resume', async () => {
-    const clock = new ManualClock(1_700_000_000_000);
-    const advisoryMock = new ScriptedMockAdapter({
-      verifiedReadIsolation: 'advisory',
-      onTurn: async (ctx) => {
-        ctx.emit({
-          type: 'turn.completed',
-          hostSessionId: ctx.hostSessionId,
-          turnId: ctx.turnId,
-          finalText: 'ran under write-sandboxed',
-          timestamp: clock.now(),
-        });
-      },
-    });
-
-    // write-sandboxed mode MUST succeed with enforced write + advisory read notice!
-    const wsOrch = new AgoraOrchestrator({
-      workspaceId: 'ws-iso-ws',
-      dbPath: join(tempDir, 'ws.sqlite'),
-      config: parseAgoraConfig({}),
-      clock,
-      providers: { 'scripted-mock': advisoryMock },
-    });
-    const wWs = makePrincipal('ws-iso-ws', 'p1/w1', 'worker', 'p1', projADir);
-    wsOrch.registerAgent(wWs, { engineKind: 'scripted-mock' });
-    wsOrch.boot();
-    const wv2 = wsOrch.store.createWave({
-      waveId: 'wv-2',
-      goal: 'Write-sandboxed check',
-    });
-    const t2 = wsOrch.store.createTask({
-      taskId: 't-ws',
-      waveId: wv2.waveId,
-      projectId: 'p1',
-      title: 'WS task',
-      assignee: 'p1/w1',
-      acceptanceCriteria: 'ok',
-      targetDir: projADir,
-    });
-    const res = await wsOrch.dispatchTaskAttempt(t2.taskId, { prompt: 'run ws' });
-    expect(res.terminalEvent.type).toBe('turn.completed');
-    const openEv = wsOrch.store.listEventsAfter(0).find((e) => e.eventType === 'session.opened');
-    const caps = (
-      openEv?.payload as {
-        capabilities?: {
-          verifiedWriteIsolation: string;
-          verifiedReadIsolation: string;
-          degradationNotices: string[];
-        };
-      }
-    )?.capabilities;
-    expect(caps?.verifiedWriteIsolation).toBe('enforced');
-    expect(caps?.verifiedReadIsolation).toBe('advisory');
-    expect(caps?.degradationNotices.length).toBeGreaterThan(0);
-
-    const openedNativeSession = (
-      await advisoryMock.openSession({
-        hostSessionId: 'parity-open',
-        principal: wWs,
-        cwd: projADir,
-        systemPrompt: 'test',
-        mcpServers: [],
-      })
-    );
-    const resumedWriteSandboxed = await advisoryMock.openSession({
-      hostSessionId: 'parity-resume-ws',
-      principal: wWs,
-      cwd: projADir,
-      systemPrompt: 'test',
-      mcpServers: [],
-      resumeNativeSessionId: openedNativeSession.nativeSessionId,
-    });
-    expect(resumedWriteSandboxed.resumed).toBe(true);
-    expect(resumedWriteSandboxed.capabilities.verifiedWriteIsolation).toBe(openedNativeSession.capabilities.verifiedWriteIsolation);
-    expect(resumedWriteSandboxed.capabilities.verifiedReadIsolation).toBe(openedNativeSession.capabilities.verifiedReadIsolation);
-    expect(resumedWriteSandboxed.capabilities.degradationNotices).toEqual(openedNativeSession.capabilities.degradationNotices);
-
-    await wsOrch.shutdown();
-  });
-
-  it('enforces full PolicyGate ACL matrix: cross-workspace, roster visibility, channels, boards/L1, Chief audit flag, and stale generation revocation', async () => {
+  it('enforces the PolicyGate ACLs: cross-workspace, identity, channels, direct messages and stale generation revocation', async () => {
     const clock = new ManualClock(1_700_000_000_000);
     const mock = new ScriptedMockAdapter({ onTurn: async () => {} });
-    const orch = new AgoraOrchestrator({
-      workspaceId: 'ws-acl',
-      dbPath,
-      clock,
-      providers: { 'scripted-mock': mock },
-    });
+    const orch = new AgoraOrchestrator({ workspaceId: 'ws-acl', dbPath, clock, providers: { 'scripted-mock': mock } });
+    orch.store.upsertProject({ projectId: 'main', name: 'Main', rootDir: projADir });
     const chief = makePrincipal('ws-acl', 'chief', 'chief', null, tempDir);
-    const pm1 = makePrincipal('ws-acl', 'p1/pm', 'pm', 'p1', projADir);
-    const pm2 = makePrincipal('ws-acl', 'p2/pm', 'pm', 'p2', projBDir);
-    const w1 = makePrincipal('ws-acl', 'p1/w1', 'worker', 'p1', projADir);
-    const w2 = makePrincipal('ws-acl', 'p2/w2', 'worker', 'p2', projBDir);
-
-    for (const p of [chief, pm1, pm2, w1, w2]) {
-      orch.registerAgent(p, { engineKind: 'scripted-mock' });
-    }
+    const w1 = makePrincipal('ws-acl', 'w1', 'worker', 'main', projADir);
+    const w2 = makePrincipal('ws-acl', 'w2', 'worker', 'main', projADir);
+    for (const p of [chief, w1, w2]) orch.registerAgent(p, { engineKind: 'scripted-mock' });
     orch.boot();
-
     const gate = orch.policyGate;
 
-    // Cross-workspace caller -> 403
-    const intruder = makePrincipal('ws-other', 'p1/w1', 'worker', 'p1', projADir);
-    expect(() => gate.assertPrincipalActive(intruder)).toThrow(PolicyForbiddenError);
+    // Cross-workspace caller, an unknown member, and a changed role or project -> 403
+    expect(() => gate.assertPrincipalActive(makePrincipal('ws-other', 'w1', 'worker', 'main', projADir))).toThrow(PolicyForbiddenError);
+    expect(() => gate.assertPrincipalActive(makePrincipal('ws-acl', 'ghost', 'worker', 'main', projADir))).toThrow(PolicyForbiddenError);
+    expect(() => gate.assertPrincipalActive({ ...w1, role: 'chief' })).toThrow(PolicyForbiddenError);
+    expect(() => gate.assertPrincipalActive({ ...w1, projectId: 'other' })).toThrow(PolicyForbiddenError);
 
-    // Roster visibility strictly partitioned
-    const chiefRoster = gate.filterVisibleRoster(chief).map((a) => a.agentId).sort();
-    expect(chiefRoster).toEqual(['chief', 'p1/pm', 'p1/w1', 'p2/pm', 'p2/w2']);
+    // Channel ACLs: Chief reads its conversation and the council, a member the channel of its directory.
+    for (const scope of ['root', 'council']) expect(() => gate.assertCanReadChannel(chief, scope)).not.toThrow();
+    expect(() => gate.assertCanReadChannel(chief, 'project:main')).toThrow(PolicyForbiddenError);
+    expect(() => gate.assertCanReadChannel(w1, 'project:main')).not.toThrow();
+    for (const scope of ['root', 'council', 'project:other']) expect(() => gate.assertCanReadChannel(w1, scope)).toThrow(PolicyForbiddenError);
 
-    const pm1Roster = gate.filterVisibleRoster(pm1).map((a) => a.agentId).sort();
-    expect(pm1Roster).toEqual(['chief', 'p1/pm', 'p1/w1', 'p2/pm']);
-
-    const w1Roster = gate.filterVisibleRoster(w1).map((a) => a.agentId).sort();
-    expect(w1Roster).toEqual(['chief', 'p1/pm', 'p1/w1']);
-    expect(() => gate.assertCanSendMessage(chief, 'project:p1', 'p1/w1')).not.toThrow();
-    expect(() => gate.assertCanSendMessage(w1, 'root', 'chief')).not.toThrow();
-    expect(() => gate.assertCanSendMessage(w1, 'root')).toThrow(PolicyForbiddenError);
-    expect(() => gate.assertCanSendMessage(chief, 'project:p1', 'p2/w2')).toThrow(PolicyForbiddenError);
-
-    // Channel ACLs
-    expect(() => gate.assertCanReadChannel(w1, 'root')).toThrow(PolicyForbiddenError);
-    expect(() => gate.assertCanReadChannel(w1, 'council')).toThrow(PolicyForbiddenError);
-    expect(() => gate.assertCanReadChannel(w1, 'project:p2')).toThrow(PolicyForbiddenError);
-    expect(() => gate.assertCanSendMessage(w1, 'project:p1', 'p2/w2')).toThrow(PolicyForbiddenError);
-    expect(() => gate.assertCanSendMessage(w1, 'project:p1', 'p1/pm')).not.toThrow();
-
-    expect(() => gate.assertCanReadChannel(chief, 'project:p1')).toThrow(PolicyForbiddenError);
-    expect(() => gate.assertCanReadChannel(pm1, 'project:p2')).toThrow(PolicyForbiddenError);
-
+    // Direct messages go to the channel that the recipient reads.
+    expect(() => gate.assertCanSendMessage(chief, 'project:main', w1)).not.toThrow();
+    expect(() => gate.assertCanSendMessage(w1, 'root', chief)).not.toThrow();
+    expect(() => gate.assertCanSendMessage(w1, 'project:main', w2)).not.toThrow();
+    expect(() => gate.assertCanSendMessage(w1, 'project:main', chief)).toThrow(PolicyForbiddenError);
+    expect(() => gate.assertCanSendMessage(chief, 'root', w1)).toThrow(PolicyForbiddenError);
+    expect(() => gate.assertCanSendMessage(chief, 'council', w1)).toThrow(PolicyForbiddenError);
 
     // Stale generation revocation after bumpPrincipalGeneration -> 403 StaleGenerationError
-    const newGen = orch.store.bumpPrincipalGeneration('p1/w1');
-    expect(newGen).toBe(2);
+    expect(orch.store.bumpPrincipalGeneration('w1')).toBe(2);
     expect(() => gate.assertPrincipalActive(w1)).toThrow(StaleGenerationError);
-    const refreshedW1 = { ...w1, generation: 2 };
-    expect(() => gate.assertPrincipalActive(refreshedW1)).not.toThrow();
+    expect(() => gate.assertCanSendMessage(w1, 'root', chief)).toThrow(StaleGenerationError);
+    expect(() => gate.assertCanReadChannel(w1, 'project:main')).toThrow(StaleGenerationError);
+    expect(() => gate.assertPrincipalActive({ ...w1, generation: 2 })).not.toThrow();
 
     await orch.shutdown();
   });
 
-  it('cancels cleanly while openSession is still pending, unblocks PM tool approval publicly, and preserves monotonic approval delivery states', async () => {
+  it('cancels cleanly while openSession is still pending, and refuses a request of Chief\'s engine that does not take the allow', async () => {
     const clock = new ManualClock(1_700_000_000_000);
     const openEntered = deferred<void>();
     const releaseOpen = deferred<void>();
@@ -760,9 +529,10 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
       clock,
       providers: { 'scripted-mock': mock },
     });
-    const pm1 = makePrincipal('ws-p2r-edge', 'p1/pm', 'pm', 'p1', projADir);
-    const w1 = makePrincipal('ws-p2r-edge', 'p1/w1', 'worker', 'p1', projADir);
-    orch.registerAgent(pm1, { engineKind: 'scripted-mock' });
+    orch.store.upsertProject({ projectId: 'main', name: 'Main', rootDir: projADir });
+    const chief = makePrincipal('ws-p2r-edge', 'chief', 'chief', null, tempDir);
+    const w1 = makePrincipal('ws-p2r-edge', 'w1', 'worker', 'main', projADir);
+    orch.registerAgent(chief, { engineKind: 'scripted-mock' });
     orch.registerAgent(w1, { engineKind: 'scripted-mock' });
     orch.boot();
 
@@ -773,9 +543,9 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     const task = orch.store.createTask({
       taskId: 't-open-cancel',
       waveId: wave.waveId,
-      projectId: 'p1',
+      projectId: 'main',
       title: 'Will cancel during open',
-      assignee: 'p1/w1',
+      assignee: 'w1',
       acceptanceCriteria: 'ok',
       targetDir: projADir,
     });
@@ -791,52 +561,13 @@ describe('Phase 2 ApprovalHub, Rule C1 awaiting_human, Isolation Parity & Policy
     expect(orch.lockManager.inspect(projADir)).toBeNull();
     expect(orch.waveTracker.evaluateWaveSummary(wave.waveId).exitCode).toBe(130);
 
-    // 2. Public PM approval unblock: PM requests approval -> enters ApprovalHub -> public decideApproval unblocks PM!
-    const pmWave = orch.store.createWave({
-      waveId: 'wave-pm-apr',
-      goal: 'PM approval unblock',
-    });
-    const pmTurnP = orch.dispatchCoordinationTurn('p1/pm', { waveId: pmWave.waveId, prompt: 'PM_APPROVAL' });
-    let pmApr = orch.store.listApprovals({ decisionState: 'pending' })[0];
-    for (let i = 0; i < 30 && !pmApr; i++) {
-      await new Promise((r) => setTimeout(r, 5));
-      pmApr = orch.store.listApprovals({ decisionState: 'pending' })[0];
-    }
-    expect(pmApr).toBeDefined();
-    await orch.decideApproval(formatUserActorKey('operator'), 'cmd-pm-allow', {
-      approvalId: pmApr!.approvalId,
-      decision: 'allow_once',
-    });
-    const pmResult = await pmTurnP;
+    // 2. Chief's engine asks to run something. It does not take the allow, so it is refused, and the turn ends.
+    const pmWave = orch.store.createWave({ waveId: 'wave-pm-apr', goal: 'Chief approval' });
+    const pmResult = await orch.dispatchCoordinationTurn('chief', { waveId: pmWave.waveId, scope: 'root', prompt: 'PM_APPROVAL' });
     expect(pmResult.terminalEvent.type).toBe('turn.completed');
-    expect('finalText' in pmResult.terminalEvent ? pmResult.terminalEvent.finalText : '').toContain('allow_once');
-
-    // 3. Monotonic approval delivery states across all 3 orderings:
-    //    (a) confirm before send resolves -> stays engine_confirmed
-    //    (b) send first then confirm -> upgrades sent_unconfirmed -> engine_confirmed
-    //    (c) confirm then close -> stays engine_confirmed (never downgraded to closed_unknown)
-    const refA: NativeApprovalRef = { connectionInstanceId: 'c1', connectionGeneration: 1, turnId: 'ta', nativeRequestId: 'rA' };
-    const apA = orch.approvalHub.recordNativeToolApproval({ attemptId: 'a1', hostSessionId: 'ws:w', nativeRef: refA, summary: 'A' });
-    await orch.approvalHub.decideApproval(formatUserActorKey('u1'), 'cmd-m-a', { approvalId: apA.approvalId, decision: 'allow_once' }, async () => {
-      orch.approvalHub.recordNativeApprovalResolution(refA, 'engine_confirmed');
-      return 'sent_unconfirmed';
-    });
-    expect(orch.store.getApproval(apA.approvalId)?.deliveryState).toBe('engine_confirmed');
-
-    const refB: NativeApprovalRef = { connectionInstanceId: 'c1', connectionGeneration: 1, turnId: 'tb', nativeRequestId: 'rB' };
-    const apB = orch.approvalHub.recordNativeToolApproval({ attemptId: 'a2', hostSessionId: 'ws:w', nativeRef: refB, summary: 'B' });
-    await orch.approvalHub.decideApproval(formatUserActorKey('u1'), 'cmd-m-b', { approvalId: apB.approvalId, decision: 'allow_once' }, async () => 'sent_unconfirmed');
-    expect(orch.store.getApproval(apB.approvalId)?.deliveryState).toBe('sent_unconfirmed');
-    orch.approvalHub.recordNativeApprovalResolution(refB, 'engine_confirmed');
-    expect(orch.store.getApproval(apB.approvalId)?.deliveryState).toBe('engine_confirmed');
-
-    const refC: NativeApprovalRef = { connectionInstanceId: 'c1', connectionGeneration: 1, turnId: 'tc', nativeRequestId: 'rC' };
-    const apC = orch.approvalHub.recordNativeToolApproval({ attemptId: 'a3', hostSessionId: 'ws:w', nativeRef: refC, summary: 'C' });
-    await orch.approvalHub.decideApproval(formatUserActorKey('u1'), 'cmd-m-c', { approvalId: apC.approvalId, decision: 'allow_once' }, async () => {
-      orch.approvalHub.recordNativeApprovalResolution(refC, 'engine_confirmed');
-      throw new Error('socket closed after confirm');
-    });
-    expect(orch.store.getApproval(apC.approvalId)?.deliveryState).toBe('engine_confirmed');
+    expect('finalText' in pmResult.terminalEvent ? pmResult.terminalEvent.finalText : '').toContain('deny');
+    expect(orch.store.listEventsAfter(0).filter((e) => e.eventType === 'approval.answered').map((e) => e.payload))
+      .toMatchObject([{ agentId: 'chief', decision: 'allow_once', summary: 'PM inspect command' }, { agentId: 'chief', decision: 'deny' }]);
 
     await orch.shutdown();
   });

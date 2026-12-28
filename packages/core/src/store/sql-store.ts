@@ -2,21 +2,22 @@ import { fields } from '../support.js';
 import { visibleReport } from '../report-protocol.js';
 import { clippedReply } from './records.js';
 import type {
-  ActorKey, AgentPrincipal, ApprovalRecord, Artifact, Attempt, ChannelMessage,
+  ActorKey, AgentPrincipal, Artifact, Attempt, ChannelMessage,
   ExecutionIntent, PersistentWorkspaceEvent, ProjectRecord, ResumeIntent,
-  TurnRecord, UserInputRecord, WaitGroup, WorktreeRecord,
+  TurnRecord, UserInputRecord, WaitGroup,
 } from '@agora/protocol';
-import { AgoraCoreError, IdempotencyConflictError } from '../errors.js';
+import { IdempotencyConflictError } from '../errors.js';
 import type {
   StoredTask, StoredWave, StoredDependency,
   DirectoryLockRecord, BoardItemRecord, PersistedSessionCheckpoint,
-  WorktreeOperationIntentRecord, InboxDeliveryRecord,
+  InboxDeliveryRecord,
 } from './records.js';
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { type Clock, SystemClock } from '../clock.js';
+import { migrate } from './migrate.js';
 import { ddl, indexes, schema, type Table } from './schema.js';
 import { logFailure } from '@agora/protocol';
 
@@ -39,10 +40,7 @@ interface Rows {
   artifacts: Artifact;
   execution_intents: ExecutionIntent;
   directory_locks: DirectoryLockRecord;
-  approvals: ApprovalRecord & { hostSessionId: string | null; options: unknown[] };
   user_inputs: UserInputRecord;
-  worktrees: WorktreeRecord;
-  worktree_operation_intents: WorktreeOperationIntentRecord;
   inbox_deliveries: InboxDeliveryRecord;
   principals: AgentPrincipal & { active: boolean };
   projects: ProjectRecord;
@@ -54,8 +52,7 @@ interface Rows {
 
 type Filter = Record<string, string | number | null>;
 const flags = new Set([
-  'required', 'cancelledByUser', 'active', 'originTurnEnded', 'checksPassed', 'isBlocking', 'consumed',
-  'postMergeChecksPassed', 'processStopped', 'repoWrite',
+  'required', 'cancelledByUser', 'active', 'originTurnEnded', 'isBlocking', 'consumed', 'repoWrite',
 ]);
 
 export function decode<K extends keyof Rows>(table: K, row: Record<string, unknown>): Rows[K] {
@@ -64,14 +61,10 @@ export function decode<K extends keyof Rows>(table: K, row: Record<string, unkno
     const value = row[name];
     fields[field] = value == null ? null : json ? JSON.parse(String(value)) : flags.has(field) ? value === 1 : value;
   }
-  if (table === 'approvals' || table === 'user_inputs') {
+  if (table === 'user_inputs') {
     const { connectionInstanceId, connectionGeneration, turnId, nativeRequestId, ...rest } = fields;
-    const nativeRef = table === 'approvals' && (connectionInstanceId === null || row.native_request_id_json === null)
-      ? null : { connectionInstanceId, connectionGeneration, turnId, nativeRequestId };
-    return { ...rest, nativeRef } as Rows[K];
+    return { ...rest, nativeRef: { connectionInstanceId, connectionGeneration, turnId, nativeRequestId } } as Rows[K];
   }
-  // Agent IDs cannot be empty. The storage column remains NOT NULL.
-  if (table === 'projects' && fields.pmAgentId === '') fields.pmAgentId = null;
   if (table === 'wait_groups') {
     const { quorumMode: mode, quorumThreshold, ...rest } = fields;
     return { ...rest, quorum: { mode, threshold: quorumThreshold } } as Rows[K];
@@ -89,7 +82,7 @@ export function decode<K extends keyof Rows>(table: K, row: Record<string, unkno
     if (!fields.evidence) delete fields.evidence;
     else if (typeof fields.evidence === 'string' && fields.evidence.includes('[[agora:')) {
       // A legacy reply can end halfway through a lesson. Preserve the clipping
-      // sentinel and the separately appended check/checkout notes for expansion.
+      // sentinel and the notes appended after it for expansion.
       const cut = fields.evidence.indexOf(clippedReply);
       const end = cut < 0 ? fields.evidence.length : cut;
       fields.evidence = visibleReport(fields.evidence.slice(0,end), fields.taskId) + fields.evidence.slice(end);
@@ -155,29 +148,7 @@ export abstract class SqlStore {
     this.db = new DatabaseSync(options.dbPath);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
     this.db.exec(ddl);
-    // Existing workspaces have a NOT NULL column for a role that never signed off.
-    if (this.db.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='acceptor'").get())
-      this.db.exec('ALTER TABLE tasks DROP COLUMN acceptor');
-    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='repo_write'").get())
-      this.db.exec('ALTER TABLE tasks ADD COLUMN repo_write INTEGER NOT NULL DEFAULT 1');
-    // Earlier releases marked tasks as read-only. Reviews and answers are told apart by their assignment, and unfinished
-    // work that was not to change the project gets a directory of its own instead.
-    if (this.db.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='read_only'").get())
-      this.db.exec(`BEGIN IMMEDIATE;
-        UPDATE tasks SET helper_json=json_set(helper_json,'$.fix',json('true'))
-          WHERE read_only=0 AND json_extract(helper_json,'$.action')='review';
-        UPDATE tasks SET repo_write=0, target_dir=NULL WHERE read_only=1 AND status NOT IN ('succeeded','failed','cancelled','timed_out')
-          AND coalesce(json_extract(helper_json,'$.action'),'') NOT IN ('ask','review')
-          AND NOT EXISTS (SELECT 1 FROM workspace_settings s WHERE s.workspace_id=tasks.workspace_id AND s.key='consult:'||task_id);
-        DELETE FROM workspace_settings WHERE key GLOB 'readOnly.wave:*';
-        ALTER TABLE tasks DROP COLUMN read_only; COMMIT;`);
-    // A checkout can have several live writers. Preserve every outstanding
-    // lease (including protected ones) when resuming a workspace in place.
-    if (this.db.prepare("SELECT 1 FROM pragma_table_info('directory_locks') WHERE name='write_generation' AND pk=0").get()) {
-      this.db.exec('BEGIN IMMEDIATE; ALTER TABLE directory_locks RENAME TO prior_locks; ' +
-        'CREATE TABLE directory_locks ('+schema.directory_locks.ddl+'); '+
-        'INSERT INTO directory_locks SELECT * FROM prior_locks; DROP TABLE prior_locks; COMMIT;');
-    }
+    migrate(this.db);
     this.db.exec(indexes);
     this.daemonEpoch = this.bumpDaemonEpoch();
   }
@@ -388,37 +359,6 @@ export abstract class SqlStore {
         throw new IdempotencyConflictError(params.actorKey, params.commandId);
       }
       return { found: true, result: JSON.parse(existing.response_json) as T, payloadHash };
-    }
-
-    // Reserve `(actorKey, commandId)` while a multi-phase worktree operation intent is unsettled so
-    // no other command (e.g. `worktree.reconcile` observe) or mismatched replay can hijack the key.
-    const reserved = this.db
-      .prepare(
-        `SELECT intent_id, operation_type, phase, command_type, payload_hash
-         FROM worktree_operation_intents
-         WHERE workspace_id = ? AND actor_key = ? AND command_id = ?
-           AND phase IN ('prepared_intent', 'executing', 'verifying', 'unknown')
-         LIMIT 1`,
-      )
-      .get(this.workspaceId, params.actorKey, params.commandId) as
-      | {
-          intent_id: string;
-          operation_type: string;
-          phase: string;
-          command_type: string | null;
-          payload_hash: string | null;
-        }
-      | undefined;
-
-    if (reserved) {
-      if (reserved.command_type !== params.commandType || reserved.payload_hash !== payloadHash) {
-        throw new IdempotencyConflictError(params.actorKey, params.commandId);
-      }
-      throw new AgoraCoreError(
-        'WORKTREE_OPERATION_UNKNOWN',
-        409,
-        `Command "${params.commandId}" has unsettled worktree ${reserved.operation_type} operation "${reserved.intent_id}" (phase="${reserved.phase}"); inspect and reconcile before replaying`,
-      );
     }
 
     return { found: false, payloadHash };

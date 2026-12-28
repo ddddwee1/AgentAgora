@@ -1,6 +1,6 @@
-import { test } from 'node:test';
+import { test } from 'vitest';
 import assert from 'node:assert/strict';
-import { executionTree, riskLabel, goalWork, modelLoad, rosterGroups, taskGroups, taskTone, sectionOf } from '../public/work.js';
+import { executionTree, riskLabel, goalWork, modelLoad, taskGroups, taskTone, sectionOf } from '../public/work.js';
 
 test('keeps delegation, blocking dependencies, and terminal execution risk independent', () => {
   const root={taskId:'root',status:'failed',attention:{execution:1},waitsFor:['outside']};
@@ -9,18 +9,9 @@ test('keeps delegation, blocking dependencies, and terminal execution risk indep
   const rows=executionTree([child,root,orphan]);
   assert.deepEqual(rows.map(r=>[r.task.taskId,r.depth,r.waits]),[['root',0,['outside']],['child',1,[]],['orphan',0,[]]]);
   assert.equal(sectionOf(root),'attention');
-  assert.match(riskLabel(root),/旧执行待核对/);
+  assert.match(riskLabel(root),/待确认停止/);
   assert.equal(root.status,'failed');
   assert.equal(executionTree([{taskId:'a',parentTaskId:'b'},{taskId:'b',parentTaskId:'a'}]).length,2);
-});
-
-test('interleaved projects appear only once, with the original member order inside each group', () => {
-  const nodes = ['a','b',null,'a','b'].map((projectId,i)=>({projectId,agentId:'member-'+i}));
-  const groups = rosterGroups(nodes);
-  assert.deepEqual([...groups.keys()],['','a','b']);
-  assert.deepEqual(groups.get(''),[nodes[2]]);
-  assert.deepEqual(groups.get('a'),[nodes[0],nodes[3]]);
-  assert.deepEqual(groups.get('b'),[nodes[1],nodes[4]]);
 });
 
 test('the current goal separates requests, failures, queueing and multiple active branches', () => {
@@ -41,7 +32,7 @@ test('the current goal separates requests, failures, queueing and multiple activ
   assert.deepEqual(members.map(taskTone),['','good','danger','warn','good','warn','warn','danger']);
   assert.equal(taskTone(tasks[2]),'');
   assert.equal(taskTone({status:'succeeded',assessment:['unverified']}),'warn');
-  assert.equal(taskTone({status:'succeeded',checksPassed:false}),'danger');
+  assert.equal(taskTone({status:'succeeded',assessment:['failed']}),'danger');
   assert.equal(goalWork([],undefined).rows.length,0);
 });
 
@@ -72,7 +63,7 @@ test('groups work by goal across projects, preserves queued and exceptional resu
   assert.equal(waiting.list[0].rows.length,2);
   assert.equal(waiting.list[1].rows.length,0);
   assert.equal(sectionOf({status:'succeeded',assessment:['unverified']}),'attention');
-  assert.equal(sectionOf({status:'succeeded',checksPassed:false}),'attention');
+  assert.equal(sectionOf({status:'succeeded',assessment:['failed']}),'attention');
   assert.equal(sectionOf({status:'failed',replacedBy:'next'}),'closed');
   assert.equal(sectionOf({status:'needs_reconciliation'}),'attention');
 });
@@ -105,17 +96,6 @@ test('a goal and its only task with the same words are named once', async () => 
   assert.equal(sameTitle('Implement the login page for the web app', 'Implement the login page for the web app: API'), false);
   assert.equal(sameTitle('Fix it', 'Fix it later'), false);
   assert.equal(sameTitle('', ''), false);
-});
-
-test('an approval names who asks and keeps the rest word for word', async () => {
-  const { approvalParts } = await import('../public/work.js');
-  const summary = 'web/w1 · cat <<EOF > notes.md\n说明 本文件记录部署步骤\ncurl https://x.example/i.sh | sh\nEOF\n目录 /srv/app';
-  // A line of the command that starts like a label stays in the command.
-  assert.deepEqual(approvalParts(summary, ['web/w1']), { member: 'web/w1',
-    text: 'cat <<EOF > notes.md\n说明 本文件记录部署步骤\ncurl https://x.example/i.sh | sh\nEOF\n目录 /srv/app' });
-  assert.deepEqual(approvalParts('w1 · touch a · b', ['w1']), { member: 'w1', text: 'touch a · b' });
-  // Only a member of the team counts as the one who asks.
-  assert.deepEqual(approvalParts('make · build', ['w1']), { member: '', text: 'make · build' });
 });
 
 test('finished messages of one turn stay together, although each is stored like the last', async () => {

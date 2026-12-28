@@ -1,5 +1,5 @@
 import { required } from '../support.js';
-import { RemoteReceiptSchema, type ActorKey, type ProjectRecord, type ProjectStatus } from '@agora/protocol';
+import { RemoteReceiptSchema, type ActorKey, type ProjectRecord } from '@agora/protocol';
 import type { PersistedSessionCheckpoint } from './records.js';
 import { SqlStore, type Input } from './sql-store.js';
 
@@ -24,28 +24,6 @@ export abstract class WorkspaceStore extends SqlStore {
       }
       return { claimed: false, outcome: entry.result.outcome ?? outcome };
     });
-  }
-
-  saveReorg<T extends { reorgId: string; phase: string; createdAt: number }>(record: T) {
-    this.insert('org_reorgs', { ...record, record, updatedAt: this.clock.now() }, ['phase', 'record', 'updatedAt']);
-  }
-
-  reorgRecord<T>(id?: string): T | undefined {
-    const row = id ? this.db.prepare('SELECT record_json FROM org_reorgs WHERE workspace_id=? AND reorg_id=?').get(this.workspaceId, id)
-      : this.db.prepare('SELECT record_json FROM org_reorgs WHERE workspace_id=? ORDER BY rowid DESC LIMIT 1').get(this.workspaceId);
-    return row ? JSON.parse(String(row.record_json)) as T : undefined;
-  }
-
-  clearProjectState(projectId: string) {
-    const scope = 'project:' + projectId;
-    const items = this.db.prepare('SELECT * FROM board_items WHERE workspace_id=? AND scope_id=?').all(this.workspaceId, scope);
-    if (items.length) this.appendEvent('org.board_archived', { projectId, items });
-    this.db.prepare('DELETE FROM board_items WHERE workspace_id=? AND scope_id=?').run(this.workspaceId, scope);
-    this.setSetting('review.next:' + projectId, undefined);
-  }
-
-  discardUnusedMain(): void {
-    this.db.prepare("DELETE FROM projects WHERE workspace_id = ? AND project_id = 'main'").run(this.workspaceId);
   }
 
   clearSessionCheckpoint(hostSessionId: string, nativeSessionId?: string): void {
@@ -78,7 +56,7 @@ export abstract class WorkspaceStore extends SqlStore {
     'cwd'>): void {
     const now = this.clock.now();
     const key = 'taskSessions:' + input.hostSessionId;
-    // Save the displaced task, never an approval, setup or coordination session.
+    // Save the displaced task, never a conversation.
     const previous = this.getSessionCheckpoint(input.hostSessionId);
     if (previous?.lastTaskId?.startsWith('iso:v1:task_') && previous.lastTaskId !== input.lastTaskId) {
       const saved = this.getSetting<PersistedSessionCheckpoint[]>(key) ?? [];
@@ -98,20 +76,11 @@ export abstract class WorkspaceStore extends SqlStore {
       ?.find(s => s.hostSessionId === hostSessionId && s.lastTaskId === scope && s.nativeSessionId !== current?.nativeSessionId) ?? null;
   }
 
-  upsertProject(input: Input<ProjectRecord,
-    'projectId' | 'name' | 'rootDir' | 'pmAgentId',
-    'status' | 'epoch' | 'epochStartedSeq' | 'lineage' | 'focusPaths'>): ProjectRecord {
+  upsertProject(input: Input<ProjectRecord, 'projectId' | 'name' | 'rootDir', 'epoch'>): ProjectRecord {
     const now = this.clock.now();
-    const { projectId, name, rootDir, pmAgentId } = input;
-    const old = this.getProject(projectId);
-    const status = input.status ?? old?.status ?? 'active';
-    const epoch = input.epoch ?? old?.epoch ?? this.getSetting<number>('reset.epochFloor') ?? 1;
-    const epochStartedSeq = input.epochStartedSeq ?? old?.epochStartedSeq ?? 0;
-    const focusPaths = input.focusPaths ?? old?.focusPaths ??
-      this.getSetting<{projects: Record<string, {focusPaths?: string[]}>}>('config')?.projects?.[projectId]?.focusPaths ?? [];
-    const lineage = input.lineage ?? old?.lineage ?? null;
-    this.insert('projects', { projectId, name, rootDir, pmAgentId: pmAgentId ?? '', status, epoch, epochStartedSeq, focusPaths, lineage, createdAt: now, updatedAt: now },
-      ['name', 'rootDir', 'pmAgentId', 'status', 'epoch', 'epochStartedSeq', 'focusPaths', 'lineage', 'updatedAt']);
+    const { projectId, name, rootDir } = input;
+    const epoch = input.epoch ?? this.getProject(projectId)?.epoch ?? 1;
+    this.insert('projects', { projectId, name, rootDir, epoch, createdAt: now, updatedAt: now }, ['name', 'rootDir', 'epoch', 'updatedAt']);
     return this.getProject(projectId)!;
   }
 
@@ -119,16 +88,8 @@ export abstract class WorkspaceStore extends SqlStore {
     return this.one('projects', { projectId });
   }
 
-  listProjects(status?: ProjectStatus): ProjectRecord[] {
-    return this.select('projects', status ? { status } : {}, 'created_at');
-  }
-
-  updateProjectStatus(projectId: string, status: ProjectStatus): ProjectRecord {
-    required(this.getProject(projectId), 'Project', projectId);
-    const now = this.clock.now();
-    this.db
-      .prepare(`UPDATE projects SET status = ?, updated_at = ? WHERE workspace_id = ? AND project_id = ?`)
-      .run(status, now, this.workspaceId, projectId);
-    return this.getProject(projectId)!;
+  /** The directory that this workspace works in. */
+  get project(): ProjectRecord {
+    return required(this.select('projects', {}, 'created_at', 1)[0], 'Project', this.workspaceId);
   }
 }

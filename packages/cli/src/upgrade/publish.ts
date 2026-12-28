@@ -106,8 +106,8 @@ function writeTree(root: string, head: string, index: string) {
 }
 
 /** Everything that would refuse the push later, found before the long build and tests. Pushes nothing. */
-export function reviewPublication({ source: root, branch, ...rest }: Deployment, start: Baseline, automatic?: Baseline) {
-  const previous = published(root, branch, start, automatic);
+export function reviewPublication({ source: root, branch, ...rest }: Deployment, start: Baseline) {
+  const previous = published(root, branch, start);
   const temp = mkdtempSync(join(tmpdir(), 'agora-index-'));
   try {
     audit(root, { source: root, branch, ...rest }, previous, writeTree(root, start.head, join(temp, 'index')));
@@ -116,16 +116,14 @@ export function reviewPublication({ source: root, branch, ...rest }: Deployment,
   }
 }
 
-function published(root: string, branch: string, start: Baseline, automatic?: Baseline) {
+function published(root: string, branch: string, start: Baseline) {
   const previous = git(root, ['ls-remote', '--refs', 'origin', 'refs/heads/' + branch]).split(/\s/)[0];
   if (!previous || !/^[a-f0-9]{40,64}$/.test(previous)) throw new Error('找不到已登记的远端分支');
-  if (automatic && (automatic.head !== previous || automatic.branch !== start.branch))
-    throw new Error('任务开始时存在未发布的提交或分支已变化，请核对后手动完整升级');
   git(root, ['merge-base', '--is-ancestor', previous, start.head]);
   return previous;
 }
 
-export function publish(target: Deployment, start: Baseline, verify: () => void, version: string, automatic?: Baseline) {
+export function publish(target: Deployment, start: Baseline, verify: () => void, version: string) {
   const { source: root, repository, branch } = target;
   const ref = 'refs/heads/' + branch;
   const run = (...args: string[]) => git(root, args);
@@ -139,7 +137,7 @@ export function publish(target: Deployment, start: Baseline, verify: () => void,
     verify();
   };
   check();
-  const previous = published(root, branch, start, automatic);
+  const previous = published(root, branch, start);
   const temp = mkdtempSync(join(tmpdir(), 'agora-index-'));
   const staged = (...args: string[]) => git(root, args, join(temp, 'index'));
   try {

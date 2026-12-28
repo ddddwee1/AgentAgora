@@ -1,11 +1,12 @@
-import { carriedPrompt, checkConstraints, userPaused } from '../reconcile/constraints.js';
+import { carriedPrompt } from './carried.js';
+import { userPaused } from './goal-control.js';
 import { required, conflict, deny, fail, fields } from '../support.js';
 import { randomUUID } from 'node:crypto';
 import { AdapterCapabilityError, IsolationRequirementError, type AgentSessionProvider } from '@agora/adapters';
 import type {
-  AgentPrincipal, AgoraEvent, Assessment, Attempt, EngineKind, ExecutionIntent, UserInputRecord,
+  AgentPrincipal, AgoraEvent, Attempt, EngineKind, ExecutionIntent, UserInputRecord,
 } from '@agora/protocol';
-import { ApprovalHub, type UserInputPolicy } from '../approvals/approval-hub.js';
+import type { UserInputs } from './user-inputs.js';
 import type { Clock } from '../clock.js';
 import { AgoraCoreError, DirectoryLockError, PolicyForbiddenError, StaleGenerationError } from '../errors.js';
 import { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
@@ -18,18 +19,15 @@ import {
   WaitGroupEngine,
   assertResumeTargetsValid, returnStoppedHelper,
 } from '../waitgroup/waitgroup-engine.js';
-import { ParallelWorktrees } from '../worktree/parallel-worktrees.js';
 import { collectDelivery, observeDelivery } from './delivery.js';
-import { observeCheckout } from '../worktree/git.js';
+import { observeCheckout } from '../git/git.js';
 import { canWriteTask } from './write-scope.js';
-import { WorktreeManager } from '../worktree/worktree-manager.js';
 import { engineLabel, type AgentRuntimeBinding } from '../org/runtime.js';
-import { SessionRegistry, startExecution, type ActiveCoordinationExecution, type ActiveTaskExecution, type BoundSessionRecord, type SessionIsolationContext } from './sessions.js';
+import { SessionRegistry, startExecution, type ActiveCoordinationExecution, type ActiveTaskExecution, type BoundSessionRecord } from './sessions.js';
 import {
   completionLine, consumeTurn, turnRecord, cancelled, formatHumanAnswersSuffix, type OrchestratorSubscriber,
 } from './turn-stream.js';
 import { SimulatedCrashError, type SimulatedCrashPoint, type DispatchPromptContext } from './contracts.js';
-import type { ProjectRecord } from '@agora/protocol';
 import { logFailure } from '@agora/protocol';
 
 /**
@@ -50,16 +48,13 @@ function park(task: StoredTask) {
 }
 
 interface DispatchHost {
-  verifyCurrentTask(principal:AgentPrincipal,name:string,fresh:boolean):Promise<unknown>;
   notifyOwner(task:StoredTask,owner:StoredTask,question:string):void;
   readonly workspaceId: string;
   readonly store: WorkspaceStateStore;
   readonly clock: Clock;
   readonly scheduler: TurnScheduler;
-  readonly approvalHub: ApprovalHub;
+  readonly userInputs: UserInputs;
   readonly models: Pick<MemberModels, 'requireReady' | 'block' | 'replaceRefused'>;
-  readonly parallel: Pick<ParallelWorktrees, 'assertBound' | 'state' | 'deliver' | 'evidence' | 'ownership' | 'saveChanges'>;
-  readonly worktreeManager: Pick<WorktreeManager, 'findUnsettledOperation' | 'isOperationActive'>;
   readonly reconciliationManager: Pick<ReconciliationManager, 'markNeedsReconciliation'>;
   readonly waitGroupEngine: Pick<WaitGroupEngine, 'markOriginTurnEnded' | 'onHumanBlockResolved' | 'onTargetTaskSucceeded'>;
   readonly lockManager: Pick<DirectoryWriteLockManager, 'inspect' | 'acquire' | 'release'>;
@@ -74,9 +69,7 @@ interface Hooks {
   cancellingWaves: ReadonlySet<string>;
   agentBindings: ReadonlyMap<string, AgentRuntimeBinding>;
   subscribers: Set<OrchestratorSubscriber>;
-  userInputPolicy: UserInputPolicy;
   ensureReady(): void;
-  isProjectPausedOrArchived(id: string): ProjectRecord | null;
   resolveEffectiveTargetDir(task: StoredTask, member: AgentPrincipal): string | null;
   leasePendingInstructions(params: {
     readonly principal: AgentPrincipal;
@@ -85,24 +78,17 @@ interface Hooks {
     readonly attemptId: string;
     readonly waveId?: string;
   }): InboxDeliveryRecord[];
-  handleToolApproval(host: string, attempt: string,
+  handleToolApproval(host: string, execution: Record<string, unknown>,
     event: Extract<AgoraEvent, { type: 'approval.requested' }>, files?: string[]): Promise<void>;
 }
 
 function taskTurnScopes(principal: AgentPrincipal, task: StoredTask): string[] {
-  if (principal.role === 'chief') return ['root', 'council'];
-  return task.projectId ? ['project:' + task.projectId] : ['root'];
+  return principal.role === 'chief' ? ['root', 'council'] : ['project:' + task.projectId];
 }
 
-function coordTurnScopes(
-  principal: AgentPrincipal,
-  explicitScope?: string,
-  explicitScopes?: readonly string[],
-): string[] {
+function coordTurnScopes(explicitScope?: string, explicitScopes?: readonly string[]): string[] {
   if (explicitScopes && explicitScopes.length > 0) return [...new Set(explicitScopes.filter(Boolean))];
-  if (explicitScope) return [explicitScope];
-  if (principal.role === 'chief') return ['root', 'council'];
-  return principal.projectId ? ['project:' + principal.projectId] : ['root'];
+  return explicitScope ? [explicitScope] : ['root', 'council'];
 }
 
 function appendInboxBodies(prompt: string, deliveries: readonly InboxDeliveryRecord[]): string {
@@ -151,34 +137,9 @@ export class TurnDispatcher {
   }
 
   private blocked(task: StoredTask) {
-    return this.host.store.goalControl(task.waveId).paused || userPaused(this.host.store,task) || !!checkConstraints(this.host.store,task) ||
-      this.hooks.cancellingTasks.has(task.taskId) || this.host.store.predecessor(task.taskId)?.waiting ||
+    return this.host.store.goalControl(task.waveId).paused || userPaused(this.host.store,task) ||
+      this.hooks.cancellingTasks.has(task.taskId) ||
       ['paused', 'cancelled', 'succeeded', 'needs_reconciliation'].includes(task.status);
-  }
-
-  private assertNoUnsettledWorktreeOperation(task: StoredTask, targetDir: string | null): void {
-    const { store, worktreeManager } = this.host;
-    let unsettled =
-      worktreeManager.findUnsettledOperation({ taskId: task.taskId }) ??
-      (targetDir ? worktreeManager.findUnsettledOperation({ targetDir }) : null);
-    if (!unsettled) {
-      for (const wt of store.listWorktreeRecords({ taskId: task.taskId })) {
-        if (wt.status === 'removed') continue;
-        unsettled = worktreeManager.findUnsettledOperation({ worktreeId: wt.worktreeId });
-        if (unsettled) break;
-      }
-    }
-    // One that Git runs now ends soon: the task stays queued and is tried again.
-    if (unsettled && worktreeManager.isOperationActive(unsettled.intentId)) {
-      conflict('WORKTREE_OPERATION_ACTIVE',
-        `Worktree operation "${unsettled.intentId}" (${unsettled.operationType}) is running; task "${task.taskId}" waits for it`);
-    }
-    if (unsettled) {
-      conflict(
-        'WORKTREE_OPERATION_UNKNOWN',
-        `Worktree operation "${unsettled.intentId}" (${unsettled.operationType}) is in phase "${unsettled.phase}"; reconcile before dispatching task "${task.taskId}"`,
-      );
-    }
   }
 
   private deliverAnswers(attemptId: string, filter: { taskId?: string; hostSessionId?: string; waveId?: string }) {
@@ -195,7 +156,7 @@ export class TurnDispatcher {
   // Claim the session and pool before waiting for resident capacity. No attempt
   // or turn accounting is consumed while a previous resident is still shutting down.
   private async reserve(hostSessionId: string, task?: {
-    targetDir: string | null; waveId: string; taskId: string; resident?: boolean;
+    targetDir: string | null; waveId: string; taskId: string;
   }) {
     const { sessions } = this.hooks;
     const { scheduler, lockManager } = this.host;
@@ -228,7 +189,7 @@ export class TurnDispatcher {
       scheduler.releaseSlot(pool, leaseId);
     };
     try {
-      const unpin = task?.resident === false ? () => {} : await scheduler.reserveResidentSlot(hostSessionId);
+      const unpin = await scheduler.reserveResidentSlot(hostSessionId);
       const abandon = () => {
         unpin();
         release();
@@ -287,40 +248,17 @@ export class TurnDispatcher {
     if (wave.cancelledByUser || cancellingWaves.has(wave.waveId))
       conflict('WAVE_CANCELLED', `Wave "${wave.waveId}" is cancelled or cancelling`);
 
-    const blockedProject = this.hooks.isProjectPausedOrArchived(taskBefore.projectId);
-    if (blockedProject) conflict('PROJECT_PAUSED',
-      `Project "${blockedProject.projectId}" is "${blockedProject.status}" and cannot dispatch task "${taskId}"`);
-
     const principal = store.getPrincipal(taskBefore.assignee);
     if (!principal || !principal.active) deny(`Assignee "${taskBefore.assignee}" is not an active principal`);
-    const proof = store.getSetting<import('../knowledge/verification.js').Verification>('kb.check:' + taskId);
-    if (!proof) this.host.models.requireReady(principal.agentId, wave.waveId);
+    this.host.models.requireReady(principal.agentId, wave.waveId);
     if (principal.role !== 'chief' && principal.projectId !== taskBefore.projectId)
       deny('执行人不属于当前项目');
-    const localProvider = {
-      engineKind: 'codex-app-server',
-      cancelTurn: async () => {},
-      closeSession: async () => {},
-      steerTurn: async () => 'rejected',
-    } as unknown as AgentSessionProvider;
-    const { binding, provider }: { binding: AgentRuntimeBinding; provider: AgentSessionProvider } = proof
-      ? {
-          binding: this.hooks.agentBindings.get(principal.agentId) ?? {
-            engineKind: 'codex-app-server' as const,
-            model: undefined,
-            effort: undefined,
-          },
-          provider: localProvider,
-        }
-      : this.binding(principal.agentId);
+    const { binding, provider } = this.binding(principal.agentId);
 
     const hostSessionId = `${this.host.workspaceId}:${principal.agentId}`;
     const targetDir = this.hooks.resolveEffectiveTargetDir(taskBefore, principal);
-    this.assertNoUnsettledWorktreeOperation(taskBefore, targetDir);
-    if (targetDir && store.getSetting('root')) {
-      if (!canWriteTask(store, taskBefore, principal, targetDir)) deny('Task target is not an authorized write root');
-      this.host.parallel.assertBound(taskBefore, targetDir);
-    }
+    if (targetDir && store.getSetting('root') && !canWriteTask(store, taskBefore, principal, targetDir))
+      deny('Task target is not an authorized write root');
 
     // Capture pre-reserve dependency target snapshot (including empty `[]`) and same-revision queued ResumeIntents
     // BEFORE waiting on `reserve(...)` so 0->1 dependency adoption or queued resume arrival during reserve yields cleanly!
@@ -338,7 +276,7 @@ export class TurnDispatcher {
     }
 
     const { leaseId, ownerToken, pool, abandon, unpin } = await this.reserve(hostSessionId, {
-      targetDir, waveId: wave.waveId, taskId, resident: !proof,
+      targetDir, waveId: wave.waveId, taskId,
     });
     let releaseResidentReservation: (() => void) | null = unpin;
 
@@ -366,7 +304,7 @@ export class TurnDispatcher {
     const allowedTaskScopes = taskTurnScopes(principal, taskBefore);
 
     try {
-      // Atomic pre-dispatch transaction: claim resume_intent + recheck worktree safety + create Attempt + acquire DirectoryWriteLock
+      // Atomic pre-dispatch transaction: claim resume_intent + create Attempt + acquire DirectoryWriteLock
       // + persist ExecutionIntent + bind undelivered human answers + lease matching inbox deliveries + record turn accounting!
       const committed = store.transaction(() => {
         const freshTask = store.getTask(taskId)!;
@@ -381,9 +319,6 @@ export class TurnDispatcher {
         if (freshPrincipal.generation !== principal.generation) {
           throw new StaleGenerationError(principal.agentId, principal.generation, freshPrincipal.generation);
         }
-        const blockedAfterWait = this.hooks.isProjectPausedOrArchived(freshTask.projectId);
-        if (blockedAfterWait) conflict('PROJECT_PAUSED',
-          `Project "${blockedAfterWait.projectId}" became "${blockedAfterWait.status}" before claim for task "${taskId}"`);
         if (freshWave.cancelledByUser || cancellingWaves.has(freshWave.waveId) || this.blocked(freshTask)) {
           conflict('TASK_NOT_RUNNABLE', `Task "${taskId}" became "${freshTask.status}" before claim`);
         }
@@ -394,13 +329,8 @@ export class TurnDispatcher {
         if (freshTargetDir !== targetDir) {
           conflict('TARGET_DIR_CHANGED', `Task "${taskId}" targetDir changed before claim`);
         }
-        this.assertNoUnsettledWorktreeOperation(freshTask, freshTargetDir);
-        if (freshTargetDir && store.getSetting('root')) {
-          if (!canWriteTask(store, freshTask, freshPrincipal, freshTargetDir)) {
-            deny('Task target is not an authorized write root');
-          }
-          this.host.parallel.assertBound(freshTask, freshTargetDir);
-        }
+        if (freshTargetDir && store.getSetting('root') && !canWriteTask(store, freshTask, freshPrincipal, freshTargetDir))
+          deny('Task target is not an authorized write root');
         let claimedWaitGroupId: string | null = null;
         const claimedResumeIds: string[] = [];
         if (input.resumeIntentId) {
@@ -590,11 +520,6 @@ export class TurnDispatcher {
         taskId,
         waveId: wave.waveId,
       };
-      // Only check receipts survive a yield, never command output. A later
-      // verification of the same name replaces the old result.
-      const checksKey='checkHandoff:'+taskId;
-      const priorChecks=store.getSetting<{revision:number;results:[string,{ok:boolean;version:string|null}][]}>(checksKey);
-      if (priorChecks?.revision===attempt.taskRevision) activeExec.checks=new Map(priorChecks.results);
       // A checkout-wide Git diff cannot establish which of two live
       // contributors authored a file. Do not attribute it to either one.
       if (targetDir) for (const other of sessions.activeTaskExecutions.values()) {
@@ -618,37 +543,9 @@ export class TurnDispatcher {
           `Adopted dependency target state changed before prompt build for task "${taskId}"; rolling back stale initial dispatch`,
         );
       }
-      const prior = proof ? undefined : sessions.boundSessions.get(hostSessionId);
-      const bound: BoundSessionRecord = proof
-        ? {
-            principalGeneration: principal.generation,
-            binding,
-            setupOnly: false,
-            isolationKey: 'local-check:' + taskId,
-            sessionProfile: 'task_exec',
-            hostSessionId,
-            provider,
-            openResult: {
-              nativeSessionId: 'check:' + taskId,
-              connectionInstanceId: 'local-check',
-              connectionGeneration: 0,
-              resumed: false,
-              capabilities: {
-                engineKind: binding.engineKind,
-                engineVersion: 'local-check',
-                platform: process.platform,
-                requestedIsolationMode: 'write-sandboxed',
-                verifiedWriteIsolation: 'enforced',
-                verifiedReadIsolation: 'enforced',
-                steer: false,
-                interactiveApproval: false,
-                degradationNotices: [],
-              },
-            },
-            cwd: targetDir ?? store.getSetting<string>('root') ?? process.cwd(),
-          }
-        : await sessions.ensureSessionOpenWithReservedSlot(principal, binding, provider,
-            hostSessionId, releaseResidentReservation, activeExec.abortController.signal, activeExec);
+      const prior = sessions.boundSessions.get(hostSessionId);
+      const bound = await sessions.ensureSessionOpenWithReservedSlot(principal, binding, provider,
+        hostSessionId, releaseResidentReservation, activeExec.abortController.signal, activeExec);
       boundRecord = bound;
       releaseResidentReservation?.();
       releaseResidentReservation = null;
@@ -767,28 +664,16 @@ export class TurnDispatcher {
       scheduler.touchResidentSession(hostSessionId, { hasActiveTurn: true });
 
       const question = input.replyTo;
-      const needsConfirmation = !question && !!store.getSetting('root') && !this.host.parallel.state(taskId)?.verify;
+      const needsConfirmation = !question && !!store.getSetting('root');
       const reportOnly = needsConfirmation && store.getSetting<number>('reportRetry:' + taskId) === attempt.taskRevision;
       const prompt = appendInboxBodies(resolvedPrompt+limits, leasedInbox) + (question ?
         '\n本轮只答复协作者 ' + question.assignee + ' 的问题 ' + JSON.stringify(question.helper!.question) +
-        '。直接用正文答复，原任务继续等待。可用 ask 咨询同伴后再答。需用户决定时用 blocked 加 user:true 提问。不得代替用户授权。' : needsConfirmation ?
+        '。直接用正文答复，原任务继续等待。可用 review 征求同伴意见后再答。需用户决定时用 blocked 加 user:true 提问。不得代替用户授权。' : needsConfirmation ?
         (reportOnly ? '\n本轮仅补交一次报告。上轮结束时没有收到报告。只用已有材料，不调用工具、不重跑任务、不改文件。' +
           '说明实际完成的工作、证据和未核实项。缺少上下文也要如实说明，未核实请标记 unverified，不得宣称通过。报告写完后在末尾另起一行原样写 '
           : '\n仅当本任务已全部完成，在最终答复末尾另起一行原样写 ') + completionLine(taskId) +
         '。如附验收标记，插在最后的 ]] 之前，例如通过时以 |passed]] 结尾，未核实时以 |unverified]] 结尾。进度、等待、阻塞时不要写此行。' : '');
-      // The verifier uses normal dispatch ownership, cancellation and resource leases.
-      // Only the registered script runs. No model session opens and no model sees the article or log.
-      const verify=this.host.verifyCurrentTask.bind(this.host);
-      async function* checkTurn(name:string):AsyncGenerator<AgoraEvent> {
-        let answer='已执行登记用例，请查阅实测回执。';
-        try { await verify(principal!,name,true); }
-        catch (error) {
-          logFailure('knowledge','验证未完成')(error);
-          answer='未实测，请核对版本、脚本或授权。';
-        }
-        yield {type:'turn.completed',hostSessionId,turnId,timestamp:clock.now(),finalText:answer+'\n'+completionLine(taskId)};
-      }
-      const stream = proof ? checkTurn(proof.spec.check) : provider.startTurn(hostSessionId, { turnId, prompt }, activeExec.abortController.signal);
+      const stream = provider.startTurn(hostSessionId, { turnId, prompt }, activeExec.abortController.signal);
 
       if (input.crashPoint === 'after_dispatch_before_result') {
         clearExecution();
@@ -796,57 +681,21 @@ export class TurnDispatcher {
         throw new SimulatedCrashError(input.crashPoint);
       }
 
-      const { finalEv, outcomeUnknown, issue, persist, lastMessage, lessons, confirmed, assessment: reported, localPassed } = await consumeTurn(this.host, stream, {
+      const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment, localPassed } = await consumeTurn(this.host, stream, {
         principal, bound, turnId, attemptId, waveId: wave.waveId,
         startedAt: attempt.startedAt, task: { taskId, pool }, cancelRequested,
-      }, this.hooks.subscribers, this.hooks.userInputPolicy, (ev, files) => this.hooks.handleToolApproval(hostSessionId, attemptId, ev, files));
+      }, this.hooks.subscribers, (ev, files, execution) => this.hooks.handleToolApproval(hostSessionId, execution, ev, files));
 
       activeExec.settling = true;
-      const background=activeExec.backgroundCheck;
-      if (background && activeExec.check && finalEv.type==='turn.completed') {
-        // Yield ONLY model capacity. The live attempt, cancellation signal,
-        // session, execution intent and directory lease still own the process.
-        safeReleaseLease();
-        const phase='后台检查 · '+background;
-        store.activity.set(taskId,{...store.activity.get(taskId),phase,since:attempt.startedAt,at:clock.now()});
-        store.appendEvent('task.check_waiting',{...context,waveId:wave.waveId,phase});
-      }
-      if (finalEv.type!=='turn.completed' && activeExec.check) activeExec.abortController.abort();
-      // A check that failed has answered its own call, or recorded the failure when it ran in the background.
-      const check=await activeExec.check?.catch(()=>undefined);
       const answer = finalEv.type === 'turn.completed' ? finalEv.finalText?.trim() || lastMessage : undefined;
-      let next = finalEv.type === 'turn.completed'
+      const next = finalEv.type === 'turn.completed'
         ? activeExec.next ?? (question && !answer ? {action:'blocked' as const,text:question.helper!.question!} : undefined)
         : undefined;
-      if (background && finalEv.type==='turn.completed' && !question && next?.action!=='blocked') {
-        const outcome=check?.ok ? '通过' : '未通过';
-        next={action:'continue',afterWaveId:next?.afterWaveId,resource:next?.resource,text:'后台检查 '+background+' '+outcome+
-          (check?.reused?'（已复用）':'')+' · '+(check?.version??'未绑定干净版本')+
-          (check?.ok?'。核对结果后继续。':'。请用同名 agora_check 加 offset=0 读本次日志。')+
-          '不要重复启动相同检查。'+(next?.text??'')};
-      }
-      const checkedReview=!targetDir && taskBefore.helper?.action==='review' && activeExec.checks?.size;
-      // A failed check of a reviewer is a valid review finding.
-      // Preserve its delivery; it must never be summarized as passing.
-      const assessment=checkedReview && [...activeExec.checks!.values()].some(c=>!c.ok)
-        ? [...new Set<Assessment>(['failed',...(reported??[]).filter(v=>v!=='passed')])] : reported;
       const unconfirmed = needsConfirmation && !confirmed;
-      const observedDir=checkedReview ? store.getSetting<string>('root') : targetDir;
-      let observation = observedDir && answer && !question && !next && !unconfirmed && !outcomeUnknown &&
+      let observation = targetDir && answer && !question && !next && !unconfirmed && !outcomeUnknown &&
         !store.listArtifacts(taskId).some(a => a.attemptId === attemptId) &&
         !store.listWaitGroups({taskId, status:'collecting'}).length
-        ? await observeDelivery(observedDir, activeExec) : null;
-      if (checkedReview && observation?.paths.size) observation=null;
-      if (observation?.paths.size && targetDir && this.host.parallel.state(taskId)?.requested && confirmed &&
-          !assessment?.includes('failed') && !activeExec.abortController.signal.aborted &&
-          ![...activeExec.checks?.values() ?? []].some(check=>!check.ok)) {
-        const current=store.getTask(taskId)!;
-        if (current.status==='running' && current.revision===attempt.taskRevision &&
-            !store.getWave(wave.waveId)?.cancelledByUser && !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking) &&
-            !store.listTasks({waveId:wave.waveId}).some(t=>t.helper?.parent===taskId && t.required && t.status!=='succeeded') &&
-            await this.host.parallel.saveChanges(current,attemptId,observation.paths))
-          observation=await observeDelivery(targetDir,activeExec);
-      }
+        ? await observeDelivery(targetDir, activeExec) : null;
       if (activeExec.sharedCheckout) observation=null;
       // Keep the write lease through observation. Recheck ownership before committing.
 
@@ -897,7 +746,6 @@ export class TurnDispatcher {
             const stepKey = 'nextStep:' + taskId;
             if (!branchFailed && next?.action === 'continue') {
               store.setSetting(stepKey, next.text);
-              store.setSetting('afterWave:'+taskId,next.afterWaveId);
               if (next.resource) store.setSetting('resource:'+taskId,next.resource);
             }
             if (refusal?.switched) {
@@ -936,7 +784,7 @@ export class TurnDispatcher {
                 store.updateTask(taskId,current.status === 'paused' ? {prePauseStatus:'awaiting_human'} : {status:'awaiting_human'});
               }
             }
-            const uiOutcome = this.host.approvalHub.onOriginTurnConfirmedEnded(taskId, attemptId);
+            const uiOutcome = this.host.userInputs.onOriginTurnConfirmedEnded(taskId, attemptId);
             if (uiOutcome.action === 'consume_buffered_answer_and_resume') {
               this.host.waitGroupEngine.onHumanBlockResolved(taskId);
             }
@@ -968,8 +816,6 @@ export class TurnDispatcher {
               : finalEv.type === 'turn.failed' ? (refusal?.switched || !reportOnly && (issue || finalEv.retriable) ? 'ready' : 'failed')
               : finalEv.type === 'turn.cancelled' ? 'cancelled'
               : hasRemainingQueuedResume || next?.action === 'continue' ? 'ready'
-              : activeExec?.checks && [...activeExec.checks.values()].some(c => !c.ok) &&
-                (!assessment?.includes('failed') || this.host.parallel.state(taskId)) ? 'failed'
               : 'awaiting_review';
             // An empty Worker turn gets one report request in the same task and session.
             // Keep the budget on the revision, even across a restart or an explicit yield.
@@ -984,19 +830,15 @@ export class TurnDispatcher {
               store.updateTask(taskId,{status:'ready'});
             } else if (!next && finalEv.type === 'turn.completed' && store.getSetting(stepKey)) {
               store.setSetting(stepKey,undefined);
-              store.setSetting('afterWave:'+taskId,undefined);
             }
             const delivery = task && !question && !unconfirmed && !next && status === 'awaiting_review' && finalEv.type === 'turn.completed'
-              ? collectDelivery(store, task, activeExec!, answer, observation, this.host.parallel, lessons)
+              ? collectDelivery(store, task, activeExec!, answer, observation)
               : undefined;
             if (delivery && assessment && delivery!=='failed')
               store.setSetting('assessment:'+attemptId,assessment);
-            if (delivery==='delivered' && localPassed && task?.helper?.action==='review' && !task.helper.fix &&
+            if (delivery==='delivered' && localPassed && task?.helper?.action==='review' &&
                 assessment?.includes('unverified') && !assessment.includes('failed'))
               store.setSetting('localPass:'+attemptId,true);
-            if (activeExec?.checks?.size) store.setSetting(checksKey,
-              finalEv.type==='turn.completed' && !delivery && (next || hasRemainingQueuedResume || task?.status==='waiting_dependency' || clarify || requestReport)
-                ? {revision:attempt.taskRevision,results:[...activeExec.checks]} : undefined);
             // This transaction has already closed the execution intent, released
             // the lease and ruled out cancellation and unknown execution.
             if (!branchFailed && task?.status==='running' && task.revision===attempt.taskRevision && status==='failed' &&
@@ -1015,7 +857,7 @@ export class TurnDispatcher {
               // interrupt by the engine, a suspension for the engine's own question, a failure.
               if (!['cancelled', 'failed', 'succeeded', 'timed_out', 'needs_reconciliation'].includes(current.status)) {
                 const kept = live && finalEv.type === 'turn.completed' && answer && !question
-                  ? collectDelivery(store, current, activeExec!, answer, observation, this.host.parallel, [], true) : undefined;
+                  ? collectDelivery(store, current, activeExec!, answer, observation, true) : undefined;
                 if (finalEv.type !== 'turn.failed') store.setSetting('turnError:' + taskId, '必需的协作任务失败，本任务未完成' +
                   (kept && store.getSetting('keptAnswer:' + taskId) ? '。负责人本轮的回答已保存，未计为交付' : ''));
                 // Asked, parked or put back in the queue during this turn: it fails all the same, and no question waits for it.
@@ -1034,7 +876,7 @@ export class TurnDispatcher {
               store.updateTask(taskId,{status:'failed'});
             }
             else if (delivery === 'delivered') this.host.waitGroupEngine.onTargetTaskSucceeded(taskId);
-            else if (!clarify && delivery !== 'integrating' && task?.status === 'running') store.updateTask(taskId, { status: delivery === 'failed' ? 'failed' : status });
+            else if (!clarify && task?.status === 'running') store.updateTask(taskId, { status: delivery === 'failed' ? 'failed' : status });
             else if (task?.status === 'paused' && task.prePauseStatus === 'running') {
               store.updateTask(taskId, { prePauseStatus: status });
             }
@@ -1059,11 +901,6 @@ export class TurnDispatcher {
 
       return finish(finalEv);
     } catch (error) {
-      if (activeExec?.check) {
-        activeExec.settling = true;
-        activeExec.abortController.abort();
-        await activeExec.check.catch(() => {}); // Its failure is recorded where it ran; only its end counts here.
-      }
       releaseResidentReservation?.();
       if (!(error instanceof SimulatedCrashError)) {
         tidy('清理执行记录失败', () => clearExecution());
@@ -1224,7 +1061,6 @@ export class TurnDispatcher {
     agentId: string,
     input: {
       readonly waveId?: string;
-      readonly owner?: string;
       readonly prompt: string | ((freshSession: boolean) => string);
       readonly scope?: string;
       readonly scopes?: readonly string[];
@@ -1238,11 +1074,6 @@ export class TurnDispatcher {
     const principal = store.getPrincipal(agentId);
     if (!principal?.active) deny(`Agent "${agentId}" is not active`);
     if (principal.role === 'worker') deny('Worker collaboration belongs to an active task');
-    if (principal.projectId) {
-      const blockedProject = this.hooks.isProjectPausedOrArchived(principal.projectId);
-      if (blockedProject) conflict('PROJECT_PAUSED',
-        `Project "${blockedProject.projectId}" is "${blockedProject.status}" and cannot dispatch coordination turn for "${agentId}"`);
-    }
     this.host.models.requireReady(agentId, input.waveId);
     const { binding, provider } = this.binding(agentId);
 
@@ -1268,7 +1099,7 @@ export class TurnDispatcher {
     }
 
     const coordAttemptId = `coord:${turnId}`;
-    const allowedCoordScopes = coordTurnScopes(principal, input.scope, input.scopes);
+    const allowedCoordScopes = coordTurnScopes(input.scope, input.scopes);
     let undeliveredCoordAnswers: UserInputRecord[] = [];
     let leasedCoordInbox: InboxDeliveryRecord[] = [];
     try {
@@ -1277,11 +1108,6 @@ export class TurnDispatcher {
         if (!freshPrincipal?.active) deny(`Agent "${agentId}" is no longer active`);
         if (freshPrincipal.generation !== principal.generation) {
           throw new StaleGenerationError(agentId, principal.generation, freshPrincipal.generation);
-        }
-        if (principal.projectId) {
-          const blockedAfterWait = this.hooks.isProjectPausedOrArchived(principal.projectId);
-          if (blockedAfterWait) conflict('PROJECT_PAUSED',
-            `Project "${blockedAfterWait.projectId}" became "${blockedAfterWait.status}" before dispatch for "${agentId}"`);
         }
         if (input.waveId) {
           const freshWave = required(store.getWave(input.waveId), 'Wave', input.waveId);
@@ -1336,12 +1162,9 @@ export class TurnDispatcher {
       };
       sessions.activeCoordinationExecutions.set(turnId, activeCoord);
       const prior = sessions.boundSessions.get(hostSessionId);
-      const isolationContext: SessionIsolationContext = {
-        owner:input.owner??(input.waveId?store.getSetting<string>('initiator:'+input.waveId):undefined),
-        scopeId:(input.waveId ? 'wave:' + input.waveId : 'direct') + '|scopes:' + [...allowedCoordScopes].sort().join(','),
-      };
+      const isolation = (input.waveId ? 'wave:' + input.waveId : 'direct') + '|scopes:' + [...allowedCoordScopes].sort().join(',');
       const bound = await sessions.ensureSessionOpenWithReservedSlot(principal, binding, provider,
-        hostSessionId, releaseResidentReservation, activeCoord.abortController.signal, undefined, isolationContext);
+        hostSessionId, releaseResidentReservation, activeCoord.abortController.signal, undefined, isolation);
       boundCoord = bound;
       releaseResidentReservation = null;
       this.hooks.ensureReady();
@@ -1398,7 +1221,7 @@ export class TurnDispatcher {
         principal, bound, turnId, attemptId: coordAttemptId, waveId: input.waveId, startedAt,
         cancelRequested: () => !!input.waveId &&
           (cancellingWaves.has(input.waveId) || !!store.getWave(input.waveId)?.cancelledByUser),
-      }, this.hooks.subscribers, this.hooks.userInputPolicy, (ev, files) => this.hooks.handleToolApproval(hostSessionId, coordAttemptId, ev, files));
+      }, this.hooks.subscribers, (ev, files, execution) => this.hooks.handleToolApproval(hostSessionId, execution, ev, files));
 
       store.transaction(() => {
         persist();

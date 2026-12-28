@@ -32,19 +32,6 @@ export abstract class TasksStore extends SqlStore {
       ?? { paused: false, revision: 0 };
   }
 
-  waitingWaves() {
-    return this.db.prepare(`SELECT DISTINCT t.wave_id FROM tasks t JOIN workspace_settings s
-      ON t.workspace_id=s.workspace_id AND (s.key='afterWave:'||t.task_id OR s.key='kb.input:'||t.wave_id)
-      WHERE t.workspace_id=? AND t.status='ready'`).all(this.workspaceId).map(r=>String(r.wave_id));
-  }
-
-  predecessor(taskId:string) {
-    const id = this.getSetting<string>('afterWave:'+taskId);
-    if (!id) return;
-    const status = this.getWave(id)?.status;
-    return {id, status, waiting:!!status && !['succeeded','partial_success','failed','cancelled'].includes(status)};
-  }
-
   // Creation order also breaks ties when two goals start in the same millisecond.
   listWaves(): StoredWave[] {
     return this.select('waves', {}, 'created_at, rowid');
@@ -62,8 +49,6 @@ export abstract class TasksStore extends SqlStore {
     'waveId' | 'projectId' | 'title' | 'assignee' | 'acceptanceCriteria',
     'repoWrite' | 'taskId' | 'required' | 'status' | 'targetDir' | 'helper'>): StoredTask {
     const now = this.clock.now();
-    if (this.one('projects', { projectId: params.projectId })?.status === 'draining')
-      throw new Error('项目正在重组，暂不接受新任务');
     const assignee = this.one('principals', { agentId: params.assignee });
     if (assignee?.tenure === 'ephemeral' && assignee.ownerWaveId !== params.waveId)
       throw new Error('临时成员仅可参与所属目标');
@@ -76,8 +61,7 @@ export abstract class TasksStore extends SqlStore {
     if (!repoWrite && params.targetDir) throw new Error('使用独立临时目录的任务不能指定写入目录');
     this.insert('tasks', {
       repoWrite, helper: params.helper,
-      ...task, projectEpoch: this.one('projects', { projectId: params.projectId })?.epoch ?? 1,
-      title: params.title===params.acceptanceCriteria ? briefTitle(params.title) : params.title,
+      ...task, title: params.title===params.acceptanceCriteria ? briefTitle(params.title) : params.title,
       acceptanceCriteria: params.acceptanceCriteria, prePauseStatus: null, pausedAt: null,
       revision: 1, targetDir: params.targetDir ?? null, createdAt: now, updatedAt: now,
     });
@@ -100,28 +84,9 @@ export abstract class TasksStore extends SqlStore {
     return true;
   }
 
-  restrictToScratch(taskId: string) {
-    const task = required(this.getTask(taskId), 'Task', taskId);
-    if (task.repoWrite === false) return task;
-    if (!['ready','paused','awaiting_human'].includes(task.status) || task.targetDir ||
-        this.getSetting('autoTree:' + taskId) || this.getSetting('narrowScope:' + taskId) ||
-        this.db.prepare("SELECT 1 FROM attempts WHERE workspace_id=? AND task_id=? AND status IN ('running','cancelling','needs_reconciliation')")
-          .get(this.workspaceId,taskId)) throw new Error('只能收窄未在执行且未绑定工作副本的任务权限');
-    this.patch('tasks','task_id',taskId,{repoWrite:false},['repoWrite'],this.clock.now());
-    this.appendEvent('task.updated', {taskId, waveId:task.waveId, assignee:task.assignee, status:task.status, repoWrite:false});
-    return this.getTask(taskId)!;
-  }
-
   // Adding evidence is not new work. Preserve the original task's timestamp and position in history.
   recordCoverage(task: StoredTask, coverage: NonNullable<StoredTask['helper']>['coverage']) {
     this.patch('tasks','task_id',task.taskId,{helper:{...task.helper!,coverage}},['helper'],task.updatedAt);
-  }
-
-  recordReviewRead(task: StoredTask, attemptId: string, revision: number) {
-    const {helper} = task;
-    if (helper?.action !== 'review' || !helper.itemId ||
-        (helper.read?.attemptId === attemptId && helper.read.revision === revision)) return;
-    this.patch('tasks','task_id',task.taskId,{helper:{...helper,read:{attemptId,revision}}},['helper']);
   }
 
   listTasks(filter?: { waveId?: string; projectId?: string; status?: TaskStatus }): StoredTask[] {
@@ -132,8 +97,6 @@ export abstract class TasksStore extends SqlStore {
     'status' | 'prePauseStatus' | 'pausedAt' | 'assignee' | 'targetDir' | 'helper'> & { bumpRevision?: boolean }): StoredTask {
     const current = required(this.getTask(taskId), 'Task', taskId);
     const now = this.clock.now();
-    if (patch.status && current.projectEpoch !== (this.one('projects', { projectId: current.projectId })?.epoch ?? 1))
-      throw new Error('历史任务不能在新一代项目中重新执行');
     const status = patch.status ?? current.status;
     const assignee = patch.assignee ?? current.assignee;
     const revision = current.revision + (patch.bumpRevision ? 1 : 0);
@@ -143,12 +106,8 @@ export abstract class TasksStore extends SqlStore {
       this.setSetting('startupError:' + taskId, undefined);
       this.setSetting('turnError:' + taskId, undefined);
     }
-    if (revision !== current.revision || ['succeeded','failed','cancelled','timed_out'].includes(status))
-      this.setSetting('afterWave:'+taskId,undefined);
     if (revision !== current.revision) {
-      this.setSetting('checkResult:' + taskId, undefined);
       this.setSetting('lastCommand:' + taskId, undefined);
-      this.setSetting('checkHandoff:' + taskId, undefined);
       this.setSetting('files:' + taskId, undefined);
       this.setSetting('nextStep:' + taskId, undefined);
       this.change(`UPDATE resume_intents SET status = 'cancelled', updated_at = ?

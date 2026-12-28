@@ -64,11 +64,6 @@ export interface AgentSessionProvider {
     ref: NativeApprovalRef,
     decision: ApprovalDecision,
   ): Promise<ApprovalDeliveryResult>;
-  respondUserInput?(
-    hostSessionId: string,
-    ref: NativeApprovalRef,
-    answers: Record<string, string[]>,
-  ): Promise<ApprovalDeliveryResult>;
   closeSession(hostSessionId: string): Promise<void>;
   /** False once an open session cannot take another turn, for example because its process exited. */
   isSessionReusable?(hostSessionId: string): boolean;

@@ -36,6 +36,7 @@ async function raw() {
 
 async function serve(options: Partial<AgoraDaemonServerOptions> = {}) {
   const ws = new AgoraOrchestrator({ workspaceId: 'ws', dbPath: ':memory:', providers: {}, clock: new ManualClock() });
+  ws.store.upsertProject({ projectId: 'main', name: 'Main', rootDir: home });
   const daemon = new AgoraDaemonServer({ socketPath, onStop: () => { stopped++; }, mcpTokenSecret: issuer, ...options });
   daemon.registerWorkspace(ws);
   await daemon.start();
@@ -54,11 +55,11 @@ describe('a connection without a proof', () => {
   it('cannot operate the daemon through any request', async () => {
     const ws = await serve();
     const { call } = await raw();
-    const methods = DaemonRpcRequestSchema.innerType().shape.method.options;
+    const methods = DaemonRpcRequestSchema.shape.method.options;
     const open = ['daemon.hello', 'daemon.ping'];
     for (const method of methods.filter((name) => !open.includes(name))) {
-      const params = { workspaceId: 'ws', text: 'do it', intentId: 'i', action: 'retry_clean', confirmedStopEvidence: 'not_started',
-        messageId: 'm', recipientAgentId: 'chief', actorKey: 'user:cli', upgradeId: 'u', refresh: true };
+      const params = { workspaceId: 'ws', text: 'do it', taskId: 't', messageId: 'm', recipientAgentId: 'chief', actorKey: 'user:cli',
+        upgradeId: 'u', refresh: true };
       const { result, error } = await call(method, params);
       expect(result, method).toBeUndefined();
       if (!method.startsWith('mcp.')) expect(error!.message, method).toMatch(/未通过本机验证|invalid|Invalid/);
@@ -148,12 +149,12 @@ describe('client', () => {
     expect(await host.request('workspace.library',read)).toMatchObject({content:'only me'});
     for (const forged of [{actorKey:'user:cli'},{operatorId:'cli',remoteRead:false}]) {
       await expect(remote.request('workspace.library',{...read,...forged})).rejects.toThrow(/未找到/);
-      await expect(remote.request('workspace.library',{...write,...forged})).rejects.toThrow(/本机/);
+      await expect(remote.request('workspace.library',{...write,...forged})).rejects.toThrow(/本机|只可读取/);
     }
-    await expect(host.request('workspace.library',{...write,remoteRead:true})).rejects.toThrow(/本机/);
+    await expect(host.request('workspace.library',{...write,remoteRead:true})).rejects.toThrow(/本机|只可读取/);
     await expect(host.request('workspace.library',{...read,remoteRead:true})).rejects.toThrow(/未找到/);
-    await expect(host.request('workspace.library',{...write,actorKey:'user:cli'})).rejects.toThrow(/本机/);
-    expect(await remote.request('workspace.library',{action:'sources'})).toMatchObject({exchange:true});
+    await expect(host.request('workspace.library',{...write,actorKey:'user:cli'})).rejects.toThrow(/本机|只可读取/);
+    expect(await remote.request('workspace.library',{action:'sources'})).toMatchObject({action:'sources'});
   });
 
   it('sends nothing before the proof, shares one connection between early requests and proves itself again after a reconnect', async () => {

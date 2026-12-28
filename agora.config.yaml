@@ -12,11 +12,8 @@ engines:
   codex: { model: gpt-6.2-sol, effort: max }
   gemini: { model: gemini-4-neon-xhigh, effort: xhigh }
 
-# Each role inherits its engine's model and effort unless specified here.
+# Chief and the members it asks for use their engine's model and effort unless specified here.
 chief: { adapter: agy-acp }
 defaults:
-  pm: { adapter: agy-acp }
   worker:
     default: { adapter: codex-app-server }
-
-projects: {}

@@ -1,7 +1,7 @@
 import { article, check, validId, type ClientContext, type RequestBody, type Seed } from './model.js';
 import { atomic, database, document, put } from './client-db.js';
 import { query, restricted } from './client-query.js';
-import { pull, request } from './client-sync.js';
+import { pull } from './client-sync.js';
 import { pending, submit, write } from './client-submit.js';
 
 const profile = (ctx:ClientContext) => JSON.stringify([ctx.origin,ctx.account]);
@@ -48,7 +48,7 @@ function refresh(ctx:ClientContext) {
   }).finally(()=>refreshing.delete(key));
 }
 
-export async function exchangeClient(ctx:ClientContext,args:RequestBody) {
+export async function exchangeClient(ctx:ClientContext,args:RequestBody):Promise<RequestBody> {
   ctx.guard();
   ctx.signal.throwIfAborted();
   const action=String(args.action);
@@ -70,11 +70,6 @@ export async function exchangeClient(ctx:ClientContext,args:RequestBody) {
     if (action==='write') return atomic(db,()=>write(db,ctx,args));
     if (action==='pull') return await pull(db,ctx);
     if (action==='pending') return atomic(db,()=>pending(db,ctx),true);
-    if (action==='history') {
-      check(validId(args.id),'请指定共享条目编号');
-      return await request(db,ctx,'GET','/v1/entries/'+args.id+'?history=1') as RequestBody;
-    }
-    if (action==='admin' && args.command==='list') return await request(db,ctx,'GET','/v1/admin/list') as RequestBody;
     return await submit(db,ctx,args);
   } finally { db.close(); }
 }

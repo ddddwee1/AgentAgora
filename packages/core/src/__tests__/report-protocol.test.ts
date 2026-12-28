@@ -5,6 +5,7 @@ import { makeGitWorkspace } from './reliability-fixtures.js';
 
 const taskId = 'task-test';
 const marker = completionLine(taskId);
+// Reports of earlier releases can hold lines like this one.
 const lesson = '[[agora:lesson]] {"claim":"test","scope":"workspace"}';
 
 it('requires actual body text and a validated final marker for this task',()=>{
@@ -18,16 +19,16 @@ it('requires actual body text and a validated final marker for this task',()=>{
     expect(report.assessment).toBeUndefined();
   }
   expect(parseReport('text\r\n'+lesson+'\r\n'+marker+'|failed,unverified\r\n',taskId))
-    .toMatchObject({text:'text',confirmed:true,lessons:[lesson],assessment:['failed','unverified']});
+    .toMatchObject({text:'text',confirmed:true,assessment:['failed','unverified']});
   expect(parseReport('text\n'+marker+'|local_passed',taskId,true))
     .toMatchObject({confirmed:true,localPassed:true,assessment:['unverified']});
 });
 
 it('preserves prose and fenced examples, filtering split markers at every chunk boundary',()=>{
-  const body = ['关于 [[agora:lesson]] 的用法','[[agora:lesson]] 表示候选', '~~~json',lesson,'~~~',
-    '```',marker,lesson,'```','    '+lesson,'已完成'].join('\n');
-  const raw = [body,lesson,'  '+lesson,marker+'|passed'].join('\n');
-  expect(parseReport(raw,taskId)).toMatchObject({text:body,lessons:[lesson,lesson],confirmed:true});
+  const body = ['关于 '+marker+' 的用法','~~~json',marker,'~~~','```',marker,'```','    '+marker,'已完成'].join('\n');
+  const raw = body+'\n'+marker+'|passed';
+  expect(parseReport(raw,taskId)).toMatchObject({text:body,confirmed:true});
+  expect(parseReport([body,lesson,'  '+lesson,marker].join('\n'),taskId)).toMatchObject({text:body,confirmed:true});
   const stream = new ReportDeltas(taskId);
   expect([...raw].map(c=>stream.push(c)).join('').trimEnd()).toBe(body);
   for (let i=0;i<=raw.length;i++) {
@@ -40,14 +41,14 @@ it('cleans legacy events, summaries and clipped reports on read, leaving user me
   const env = makeGitWorkspace();
   const store = env.org.store;
   const {waveId} = store.createWave({goal:'legacy'});
-  store.createTask({taskId,waveId,projectId:'core',title:'report',assignee:'chief',acceptanceCriteria:'done'});
+  store.createTask({taskId,waveId,projectId:'main',title:'report',assignee:'chief',acceptanceCriteria:'done'});
   const {attemptId,turnId} = store.createAttempt({taskId,taskRevision:1,executorAgentId:'chief',turnId:'turn-old'});
   const context = {taskId,attemptId,turnId,agentId:'chief'};
   const raw = 'report\n'+lesson+'\n'+marker+'|passed';
   store.appendEvent('channel.message',{body:lesson,fromActor:'user:cli',toActor:'agent:chief'});
   store.appendEvent('turn.message_final',{...context,text:raw});
   store.appendEvent('turn.terminal',{...context,finalText:raw});
-  const artifact = store.createArtifact({taskId,attemptId,kind:'report',versionRef:'reply-1',checksPassed:null,
+  const artifact = store.createArtifact({taskId,attemptId,kind:'report',versionRef:'reply-1',
     evidence:'report\n'+lesson.slice(0,-8)+clippedReply+'\n检查记录 ok'});
   store.markArtifactDelivered(artifact.artifactId);
   store.updateAttemptStatus(attemptId,'succeeded');

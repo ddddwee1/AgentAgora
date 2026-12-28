@@ -91,17 +91,12 @@ export function backups(home:string,id:string) {
 const checks=[
   ['waves',"status NOT IN ('succeeded','partial_success','failed','cancelled')",'请完成或取消未结束的目标'],
   ['tasks',"status NOT IN ('succeeded','failed','timed_out','cancelled')",'请处理未结束的任务'],
-  ['approvals',"decision_state='pending'",'请处理审批'],
   ['user_inputs',"status='pending'",'请处理待答问题'],
   ['execution_intents',"status NOT IN ('completed','reconciled')",'请核对执行状态'],
   ['attempts',"status IN ('running','cancelling','needs_reconciliation')",'请核对执行尝试'],
   ['directory_locks','1','请等待目录写锁释放'],
-  ['worktrees',"status <> 'removed'",'请用 agora worktree list 核对并处理工作副本'],
-  ['worktree_operation_intents',"phase IN ('prepared_intent','executing','verifying','unknown')",'请用 agora worktree operations 核对 Git 操作'],
-  ['org_reorgs',"phase IN ('previewed','committing')",'请先完成或取消团队重组'],
 ] as const;
 
-type Project={project_id:string;root_dir:string;epoch:number;status:string};
 export function projectFiles(db:DatabaseSync) {
   const roots=db.prepare('SELECT DISTINCT root_dir FROM projects ORDER BY root_dir').all();
   const scope=setting<string>(db,'reset.documents');
@@ -133,27 +128,16 @@ export function preview(home:string,id:string,action:Change) {
       return n ? [msg+' ('+n+')'] : [];
     });
     const generation=setting<string>(db,'reset.generation')??'initial';
-    const projects=db.prepare('SELECT project_id,root_dir,status,epoch FROM projects ORDER BY project_id').all() as Project[];
     const docs=projectFiles(db);
     const stats={members:count('principals','active=1'),sessions:count('session_checkpoints'),turns:count('turns'),
-      waves:count('waves'),tasks:count('tasks'),messages:count('channel_messages'),documents:docs.length,
-      candidates:Number(db.prepare("SELECT coalesce(sum(json_array_length(value)),0) AS n FROM workspace_settings WHERE key LIKE 'kb.candidates:%' OR key LIKE 'kb.retained:%'").get()!.n),
-      drafts:count('kb_edit'),evidence:count('kb_evidence_link')};
-    const after=restore ? readState(restore.state,id,src=>({
-      projects:src.prepare('SELECT project_id, root_dir, epoch FROM projects').all() as Project[],
-      members:Number(src.prepare('SELECT count(*) AS n FROM principals WHERE active=1').get()!.n)
-    })) : action.keepConfig ? {projects,members:count('principals',"active=1 AND tenure='persistent'")} :
-      {projects:projects.filter(row=>row.project_id==='main' && row.root_dir===root && row.status==='active'),members:1};
-    const bindings=projects.map(row=>({project:row.project_id,epoch:row.epoch,
-      retained:after.projects.some(next=>row.project_id===next.project_id && row.root_dir===next.root_dir && row.epoch===next.epoch)}));
-    const state={workspace:id,root,configFile,generation,action,stats,bindings,blockers,
-      after:{members:after.members,projects:restore||action.keepConfig ? after.projects.map(p=>p.project_id):['main'],
-        config:restore?'备份配置':action.keepConfig?configFile:'独立本机配置，模型恢复默认'}};
+      waves:count('waves'),tasks:count('tasks'),messages:count('channel_messages'),documents:docs.length};
+    const members=restore ? readState(restore.state,id,src=>Number(src.prepare('SELECT count(*) AS n FROM principals WHERE active=1').get()!.n)) :
+      action.keepConfig ? count('principals',"active=1 AND tenure='persistent'") : 1;
+    const state={workspace:id,root,configFile,generation,action,stats,blockers,
+      after:{members,config:restore?'备份配置':action.keepConfig?configFile:'独立本机配置，模型恢复默认'}};
     const sql=(statement:string)=>db.prepare(statement).all();
     // Opening a daemon bumps its epoch and appends a boot event. Neither changes what is being archived.
-    const confirm=digest([state,projects,docs,restore?.m,existsSync(configFile)?fileHash(configFile):null,
-      existsSync(join(home,'libraries.yaml'))?fileHash(join(home,'libraries.yaml')):null,
-      lstatSync(join(home,'operator','exchange.json'),{throwIfNoEntry:false})?.mtimeMs,
+    const confirm=digest([state,docs,restore?.m,existsSync(configFile)?fileHash(configFile):null,
       sql("SELECT max(workspace_seq) FROM events WHERE event_type <> 'daemon.booted'"),
       sql("SELECT * FROM workspace_settings WHERE key NOT LIKE 'usage:%' ORDER BY key"),
       sql('SELECT agent_id,binding_json FROM agent_runtime_bindings ORDER BY agent_id'),

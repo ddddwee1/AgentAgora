@@ -12,7 +12,7 @@ export const exchangeHelp = [
   'agora-knowledge exchange user list <state>',
   'agora-knowledge exchange user revoke|quarantine <state> <name>',
   'agora-knowledge exchange seed <state> <owner> <shared.json>',
-  'agora-knowledge exchange private <workspace> <project> <private.json>',
+  'agora-knowledge exchange private <workspace> <private.json>',
 ].join('\n');
 
 function fromFile(file: string): Seed[] {
@@ -23,13 +23,14 @@ function fromFile(file: string): Seed[] {
   return rows;
 }
 
-function importLocal(workspace: string, project: string, file: string) {
-  if (!validId(workspace) || !validId(project)) throw new Error('需要工作区与项目标识');
+function importLocal(workspace: string, file: string) {
+  if (!validId(workspace)) throw new Error('需要工作区标识');
+  const project = 'main';
   const home = resolve(process.env.AGORA_HOME || join(homedir(),'.agora'));
   const db = new DatabaseSync(join(home,'workspaces',workspace,'state.sqlite'), {readOnly:true});
   try {
-    const row = db.prepare("SELECT epoch FROM projects WHERE workspace_id=? AND project_id=? AND status='active'").get(workspace,project);
-    if (!row) throw new Error('没有该工作区的活动项目');
+    const row = db.prepare('SELECT epoch FROM projects WHERE workspace_id=? AND project_id=?').get(workspace,project);
+    if (!row) throw new Error('没有该工作区');
     const ctx = exchangeContext({home,workspace,project,projectEpoch:Number(row.epoch),operator:true,
       agent:false,guard:()=>{},signal:AbortSignal.timeout(30000)});
     return importPrivate(ctx,fromFile(file));
@@ -57,7 +58,7 @@ export async function exchangeAdmin(args: string[]) {
   const [action,directory,name,role,origin,file,...extra] = user ? args.slice(1) : args;
   if (!directory || !action || extra.length || (user ? !['list','add','revoke','quarantine'].includes(action) :
       !['private','init','status','backup','seed','restore'].includes(action))) throw new Error(exchangeHelp);
-  if (action === 'private' && name && role && !origin) return importLocal(directory,name,role);
+  if (action === 'private' && name && !role) return importLocal(directory,name);
   const state = resolve(directory);
   const path = join(state,'exchange.sqlite');
   if (action === 'init' && !name) {

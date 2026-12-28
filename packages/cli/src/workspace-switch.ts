@@ -51,7 +51,7 @@ export function workspaceSwitch(home:string,load:(id:string,root:string)=>AgoraO
     const {confirm,blockers,root,generation:before}=preview(home,id,action);
     if(blockers.length) throw new Error(blockers.join(' · '));
     if(confirm!==input.confirm) throw new Error('工作区已变化，请重新预览');
-    if(ws.upgradeBusy || ws.team.setupOnly) throw new Error('工作区仍在执行，请先等待任务结束');
+    if(ws.upgradeBusy) throw new Error('工作区仍在执行，请先等待任务结束');
     detach();
     loaded.delete(id);
     let next:AgoraOrchestrator|undefined;

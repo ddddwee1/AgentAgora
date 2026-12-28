@@ -13,12 +13,6 @@ export abstract class CollaborationStore extends SqlStore {
       ORDER BY d.created_at,d.rowid`).all(this.workspaceId,taskId).map(row=>decode('inbox_deliveries',row));
   }
 
-  channelSender(messageId:string) { return this.one('channel_messages',{messageId})?.fromActor; }
-
-  disposed(messageId:string,recipient:string) {
-    return this.getSetting<boolean>('disposed:'+JSON.stringify([messageId,recipient]));
-  }
-
   appendChannelMessage(params: Input<ChannelMessage,
     'scopeId' | 'fromActor' | 'body',
     'toActor' | 'metadata'>): ChannelMessage {
@@ -75,7 +69,6 @@ export abstract class CollaborationStore extends SqlStore {
     readonly leaseAttemptId?: string;
     readonly scope?: string;
     readonly generation?: number;
-    readonly staleOnly?: boolean;
   }): InboxDeliveryRecord[] {
     const where: Record<string, string | number | null> = {};
     if (filter?.recipientAgentId) where.recipientAgentId = filter.recipientAgentId;
@@ -84,13 +77,7 @@ export abstract class CollaborationStore extends SqlStore {
     if (filter?.leaseAttemptId) where.leaseAttemptId = filter.leaseAttemptId;
     if (filter?.scope) where.scope = filter.scope;
     if (filter?.generation !== undefined) where.generation = filter.generation;
-    const rows = this.select('inbox_deliveries', where, 'created_at, rowid');
-    if (!filter?.staleOnly) return rows;
-    return rows.filter((item) => {
-      if (item.status !== 'queued' && item.status !== 'unknown') return false;
-      const principal = this.lookupActivePrincipalGeneration(item.recipientAgentId);
-      return !principal.active || principal.generation !== item.generation;
-    });
+    return this.select('inbox_deliveries', where, 'created_at, rowid');
   }
 
   // Keep the original message for inspection. The model sees its provenance,
@@ -119,7 +106,7 @@ export abstract class CollaborationStore extends SqlStore {
         status: 'queued',
         generation: params.generation,
       }).filter(item => {
-        if (!scopes.includes(item.scope) || this.disposed(item.messageId,item.recipientAgentId)) return false;
+        if (!scopes.includes(item.scope)) return false;
         const m = this.one('channel_messages',{messageId:item.messageId});
         if (!m?.fromActor?.startsWith('agent:')) return true;
         return !params.consult && (!m.metadata?.sourceWave || m.metadata.sourceWave === params.waveId);
@@ -157,7 +144,6 @@ export abstract class CollaborationStore extends SqlStore {
     readonly turnLease: string;
     readonly leaseAttemptId: string;
   }): InboxDeliveryRecord | null {
-    if (this.disposed(params.messageId,params.recipientAgentId)) return null;
     const now = this.clock.now();
     const updated = this.change(
       `UPDATE inbox_deliveries
@@ -245,7 +231,6 @@ export abstract class CollaborationStore extends SqlStore {
     const now = this.clock.now();
     let requeued = 0;
     for (const item of candidates) {
-      if (this.disposed(item.messageId,item.recipientAgentId)) continue;
       const principal = this.lookupActivePrincipalGeneration(item.recipientAgentId);
       if (principal.active && principal.generation === item.generation) {
         const updated = this.change(
@@ -262,7 +247,7 @@ export abstract class CollaborationStore extends SqlStore {
       } else {
         const reason = !principal.active
           ? `Recipient "${item.recipientAgentId}" is inactive or missing; retained as unknown instead of requeueing at generation ${item.generation}`
-          : `Recipient "${item.recipientAgentId}" generation changed (${item.generation} -> ${principal.generation}); retained as unknown for explicit inbox.reconcile`;
+          : `Recipient "${item.recipientAgentId}" generation changed (${item.generation} -> ${principal.generation}); retained as unknown`;
         this.change(
           `UPDATE inbox_deliveries
            SET status = 'unknown', outcome_note = ?, updated_at = ?
@@ -346,90 +331,6 @@ export abstract class CollaborationStore extends SqlStore {
     );
   }
 
-  /** Confirms leased/unknown inbox deliveries bound to an attempt (e.g. reconciliation `accept`), excluding unacknowledged `steer-pending:` leases. */
-  confirmInboxDeliveriesForAttempt(attemptId: string): number {
-    return Number(
-      this.db
-        .prepare(
-          `UPDATE inbox_deliveries
-           SET status = 'confirmed', outcome_note = NULL, updated_at = ?
-           WHERE workspace_id = ? AND lease_attempt_id = ? AND status IN ('leased', 'unknown')
-             AND (turn_lease IS NULL OR turn_lease NOT LIKE 'steer-pending:%')`,
-        )
-        .run(this.clock.now(), this.workspaceId, attemptId).changes,
-    );
-  }
-
-  /** Operator recovery: requeues an `unknown` (or explicitly validated stale-generation `queued`) inbox delivery back to `queued` (never modifies `confirmed`). */
-  requeueInboxDelivery(
-    messageId: string,
-    recipientAgentId: string,
-    nextGeneration?: number,
-    options?: { readonly allowStaleQueued?: boolean; readonly expectedGeneration?: number },
-  ): InboxDeliveryRecord | null {
-    if (this.disposed(messageId,recipientAgentId)) return null;
-    const now = this.clock.now();
-    const allowStaleQueued = Boolean(options?.allowStaleQueued && options?.expectedGeneration !== undefined);
-    const whereClause = allowStaleQueued
-      ? `WHERE workspace_id = ? AND message_id = ? AND recipient_agent_id = ? AND status = 'queued' AND generation = ?`
-      : `WHERE workspace_id = ? AND message_id = ? AND recipient_agent_id = ? AND status = 'unknown'`;
-    const whereArgs = allowStaleQueued
-      ? [this.workspaceId, messageId, recipientAgentId, options!.expectedGeneration!]
-      : [this.workspaceId, messageId, recipientAgentId];
-    const updated =
-      nextGeneration !== undefined
-        ? this.change(
-            `UPDATE inbox_deliveries
-             SET status = 'queued', generation = ?, turn_lease = NULL, lease_attempt_id = NULL, outcome_note = NULL, updated_at = ?
-             ${whereClause}`,
-            nextGeneration,
-            now,
-            ...whereArgs,
-          )
-        : this.change(
-            `UPDATE inbox_deliveries
-             SET status = 'queued', turn_lease = NULL, lease_attempt_id = NULL, outcome_note = NULL, updated_at = ?
-             ${whereClause}`,
-            now,
-            ...whereArgs,
-          );
-    return updated ? this.getInboxDelivery(messageId, recipientAgentId) : null;
-  }
-
-  /** Operator recovery: explicitly confirms an `unknown` (or explicitly validated stale-generation `queued`) inbox delivery as delivered. */
-  confirmInboxDelivery(
-    messageId: string,
-    recipientAgentId: string,
-    note?: string,
-    options?: { readonly allowStaleQueued?: boolean; readonly expectedGeneration?: number },
-  ): InboxDeliveryRecord | null {
-    if (this.disposed(messageId,recipientAgentId)) return null;
-    const allowStaleQueued = Boolean(options?.allowStaleQueued && options?.expectedGeneration !== undefined);
-    const updated = allowStaleQueued
-      ? this.change(
-          `UPDATE inbox_deliveries
-           SET status = 'confirmed', outcome_note = ?, updated_at = ?
-           WHERE workspace_id = ? AND message_id = ? AND recipient_agent_id = ? AND status = 'queued' AND generation = ?`,
-          note ?? null,
-          this.clock.now(),
-          this.workspaceId,
-          messageId,
-          recipientAgentId,
-          options!.expectedGeneration!,
-        )
-      : this.change(
-          `UPDATE inbox_deliveries
-           SET status = 'confirmed', outcome_note = ?, updated_at = ?
-           WHERE workspace_id = ? AND message_id = ? AND recipient_agent_id = ? AND status = 'unknown'`,
-          note ?? null,
-          this.clock.now(),
-          this.workspaceId,
-          messageId,
-          recipientAgentId,
-        );
-    return updated ? this.getInboxDelivery(messageId, recipientAgentId) : null;
-  }
-
   upsertBoardItem(params: {
     readonly scopeId: string;
     readonly itemId: string;
@@ -474,24 +375,10 @@ export abstract class CollaborationStore extends SqlStore {
       .all(this.workspaceId, scopeId);
   }
 
-  /** Returns the earliest pending deadline timestamp across approvals, user_inputs, and non-paused WaitGroups. */
+  /** Returns the earliest pending deadline timestamp of the questions to the user. */
   getNextDeadlineAt(): number | null {
-    let earliest: number | null = null;
-    const consider = (ts: number | null | undefined) => {
-      if (ts === null || ts === undefined) return;
-      if (earliest === null || ts < earliest) earliest = ts;
-    };
-
-    const aprRow = this.db
-      .prepare(`SELECT MIN(expires_at) AS ts FROM approvals WHERE workspace_id = ? AND decision_state = 'pending' AND expires_at IS NOT NULL`)
+    const row = this.db.prepare("SELECT MIN(expires_at) AS ts FROM user_inputs WHERE workspace_id = ? AND status = 'pending'")
       .get(this.workspaceId) as { ts: number | null } | undefined;
-    consider(aprRow?.ts);
-
-    const uiRow = this.db
-      .prepare(`SELECT MIN(expires_at) AS ts FROM user_inputs WHERE workspace_id = ? AND status = 'pending' AND expires_at IS NOT NULL`)
-      .get(this.workspaceId) as { ts: number | null } | undefined;
-    consider(uiRow?.ts);
-
-    return earliest;
+    return row?.ts ?? null;
   }
 }

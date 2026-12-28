@@ -1,4 +1,4 @@
-import test from 'node:test';
+import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { connect, createServer } from 'node:net';
@@ -24,7 +24,7 @@ async function waitFor(read) {
 }
 
 test('remote commands remain scoped to one foreground workspace', () => {
-  assert.deepEqual(remoteArgs(['model', 'list']), ['model', 'list']);
+  assert.deepEqual(remoteArgs(['model']), ['model']);
   assert.throws(() => remoteArgs(['daemon', 'stop']));
   assert.throws(() => remoteArgs(['auto', '--workspace', 'other']));
   assert.throws(() => remoteArgs(['project', 'add', 'docs', '/tmp']));
@@ -35,7 +35,7 @@ test('strangers cannot stop the relay or take the places of its owner', { timeou
   const device = randomKey(), username = randomKey(), password = randomKey();
   const origin = 'https://example.test';
   const relay = createRelay({ origin, config: await credentials(username, password, device), pairingMs: 400 });
-  t.after(() => relay.stop());
+  t.onTestFinished(() => relay.stop());
   relay.server.listen(0, '127.0.0.1');
   await once(relay.server, 'listening');
   const base = '127.0.0.1:' + relay.server.address().port;
@@ -142,7 +142,7 @@ test('a request runs once and is answered, although the terminal and the browser
     await new Promise((resolve) => { finish = resolve; });
     return { ok: true, message: 'finished' };
   }, 'ws://127.0.0.1:' + laptop.port + '/agent', undefined, 600, async () => { started++; });
-  t.after(() => {
+  t.onTestFinished(() => {
     host.disable();
     relay.stop();
     laptop.close();
@@ -256,7 +256,7 @@ test('a silent browser gets one interval more than a silent terminal', { timeout
   const relay = createRelay({ origin, config: await credentials('owner', password, randomKey()), pingMs: 150 });
   relay.server.listen(0, '127.0.0.1');
   await once(relay.server, 'listening');
-  t.after(() => relay.stop());
+  t.onTestFinished(() => relay.stop());
   const { port } = relay.server.address();
   const login = await fetch('http://127.0.0.1:' + port + '/api/login', { method: 'POST', headers: { origin, 'content-type': 'application/json' },
     body: JSON.stringify({ username: 'owner', password }) });
@@ -274,7 +274,7 @@ test('a browser stays connected while it can be heard, although an answer to a p
   const relay = createRelay({ origin, config: await credentials('owner', password, randomKey()), pingMs: 100 });
   relay.server.listen(0, '127.0.0.1');
   await once(relay.server, 'listening');
-  t.after(() => relay.stop());
+  t.onTestFinished(() => relay.stop());
   const { port } = relay.server.address();
   const login = await fetch('http://127.0.0.1:' + port + '/api/login', { method: 'POST', headers: { origin, 'content-type': 'application/json' },
     body: JSON.stringify({ username: 'owner', password }) });
@@ -283,7 +283,7 @@ test('a browser stays connected while it can be heard, although an answer to a p
   const slow = open(), silent = open();
   await Promise.all([once(slow, 'open'), once(silent, 'open')]);
   const beats = setInterval(() => slow.send('{"type":"beat"}'), 60);
-  t.after(() => clearInterval(beats));
+  t.onTestFinished(() => clearInterval(beats));
   await once(silent, 'close');
   await delay(400);
   assert.equal(slow.readyState, WebSocket.OPEN);
@@ -308,7 +308,7 @@ test('authenticated viewers follow only shared sessions, including after a relay
   execFileSync('git', ['init', '-q'], { cwd: source });
   const hosts = [];
   let relay = createRelay({ origin, config, sessionFile });
-  t.after(() => {
+  t.onTestFinished(() => {
     hosts.forEach((h) => h.disable());
     relay.stop();
     if (previous) process.env.AGORA_HOME = previous;
@@ -357,16 +357,15 @@ test('authenticated viewers follow only shared sessions, including after a relay
   await waitFor(sessions);
   assert.equal(sessions().length, 0);
   const actions = [];
-  let upgrades = 0;
+  let upgrades = 0, changeCase = 'small';
   for (const workspaceId of ['one', 'two']) {
     const journal = new WorkspaceStateStore({ workspaceId, dbPath: ':memory:' });
-    t.after(() => journal.close());
+    t.onTestFinished(() => journal.close());
     const store = {
       getViewState: () => ({
         workspaceId,
-        orgNodes: [{ agentId: 'chief' }, { agentId: 'web/pm' }],
+        orgNodes: [{ agentId: 'chief' }, { agentId: 'main/w1' }],
         lastSeq: 1,
-        pendingApprovals: [],
         tasks: [{taskId: 'local-task', status: 'succeeded'}],
       }),
       remoteTranscript: () => ({ lines: [workspaceId], dividers: [] }),
@@ -378,27 +377,23 @@ test('authenticated viewers follow only shared sessions, including after a relay
           assert.equal(workspaceId, 'one');
           assert.equal(params.workspaceId, 'one');
           assert.equal(params.scope, 'shared');
+          assert.equal(params.remoteRead, true);
           assert.equal(params.repository, undefined);
-          if (params.exchange) {
-            assert.equal(params.remoteRead,true);
-            assert.equal(params.id,'entry');
-            assert.equal(params.offset,32);
-            assert.equal(params.ref,'kb:ref');
-            assert.equal(params.action,'read');
-            assert.equal(params.confirm,undefined);
-            return {id:'entry',content:'page',ref:params.ref};
+          assert.equal(params.confirm, undefined);
+          if (params.action === 'search') {
+            assert.equal(params.query, '休假');
+            return {hits:[{id:'entry',ref:'kb:ref',title:'休假'}]};
           }
-          if (params.action === 'sources') return {sources:[{sourceId:'team'}]};
-          assert.equal(params.sourceId, 'team');
-          if (params.action === 'search') return {hits:[{path:'knowledge/a.md',ref:'team@123',sourceId:'team'}]};
-          assert.equal(params.ref, 'team@123');
-          return {content:'pinned'};
+          assert.equal(params.action, 'read');
+          assert.equal(params.id, 'entry');
+          assert.equal(params.ref, 'kb:ref');
+          return {id:'entry',content:params.offset === 32 ? 'page' : 'start',ref:params.ref};
         }
         if (method === 'delivery.changes') {
-          assert.equal(params.workspaceId, workspaceId);
-          if (params.projectId === 'gone') throw new Error('项目不存在');
-          const diff = 'diff --git a/a.ts b/a.ts\n@@ -1 +1 @@\n' + '+一行改动，写着 "引号"\n'.repeat(params.projectId === 'large' ? 60_000 : 400);
-          return {projectId:params.projectId, branch:'main', status:' M a.ts', diff, worktrees:[], tasks:[]};
+          assert.deepEqual(params, { workspaceId });
+          if (changeCase === 'gone') throw new Error('目录不可读');
+          const diff = 'diff --git a/a.ts b/a.ts\n@@ -1 +1 @@\n' + '+一行改动，写着 "引号"\n'.repeat(changeCase === 'large' ? 60_000 : 400);
+          return {projectId:'main', branch:'main', status:' M a.ts', diff, tasks:[]};
         }
         if (method === 'task.report') {
           assert.deepEqual(params, {workspaceId, taskId:'local-task'});
@@ -413,7 +408,7 @@ test('authenticated viewers follow only shared sessions, including after a relay
         actions.push([workspaceId, args]);
         if (args[1] === 'cannot-start') return { ok: false, message: 'AGY 会话未启动，本轮未发送给模型。' };
         if (args[1] === 'successful-task') writeFileSync(join(source, 'README.md'), 'changes');
-        return { ok: args[1] !== 'failed-task', delivered: args[0] === 'auto' };
+        return { ok: args[1] !== 'failed-task' };
       },
       'ws://' + base + '/agent',
       workspaceId === 'two' ? source : undefined,
@@ -433,34 +428,32 @@ test('authenticated viewers follow only shared sessions, including after a relay
   const first = sessions().find((v) => v.workspace === 'one').id;
   const second = sessions().find((v) => v.workspace === 'two').id;
   const send = (type, host, body) => viewer.send(JSON.stringify({ type, host, body }));
-  send('watch', first, { agent: 'web/pm' });
+  send('watch', first, { agent: 'main/w1' });
   const s = await waitFor(() => events.find((e) => e.type === 'state'));
   assert.deepEqual(s.body.lines, ['one']);
   // The page takes a frame with certain fields for an update. A whole state must have none of them.
   assert.deepEqual(stateReceiver()(s.body).lines, ['one']);
-  send('action', second, { id: 'wrong', args: ['model', 'list'] });
-  for (let n = 0; n < 2; n++) send('action', first, { id: 'a', args: ['model', 'list'] });
+  send('action', second, { id: 'wrong', args: ['model'] });
+  for (let n = 0; n < 2; n++) send('action', first, { id: 'a', args: ['model'] });
   await waitFor(() => events.find((e) => e.type === 'result'));
-  assert.deepEqual(actions, [['one', ['model', 'list']]]);
+  assert.deepEqual(actions, [['one', ['model']]]);
   send('action', first, { id: 'catalog', catalog: 'codex-app-server', refresh: true, workspaceId: 'other' });
   const list = await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'catalog'));
   assert.equal(list.body.catalog.models[0].id, 'demo-model');
-  send('history', first, {id:'books',library:{action:'sources',scope:'shared'}});
-  const [book] = (await waitFor(() => events.find(e => e.body?.id === 'books'))).body.library.sources;
-  send('history', first, {id:'search', library:{action:'search',scope:'shared',sourceId:book.sourceId,query:'休假',workspaceId:'two',repository:'other'}});
+  send('history', first, {id:'search', library:{action:'search',scope:'shared',query:'休假',workspaceId:'two',repository:'other'}});
   const hit = (await waitFor(() => events.find(e => e.body?.id === 'search'))).body.library.hits[0];
-  send('history', first, {id:'read', library:{action:'read',scope:'shared',...hit}});
-  assert.equal((await waitFor(() => events.find(e => e.body?.id === 'read'))).body.library.content,'pinned');
-  const readPage = {exchange:true, action:'read',id:'entry',scope:'shared',ref:'kb:ref',offset:32,confirm:'ignored'};
+  send('history', first, {id:'read', library:{action:'read',scope:'shared',id:hit.id,ref:hit.ref}});
+  assert.equal((await waitFor(() => events.find(e => e.body?.id === 'read'))).body.library.content,'start');
+  const readPage = {action:'read',id:'entry',scope:'shared',ref:'kb:ref',offset:32,confirm:'ignored'};
   send('history', first, {id:'page',library:readPage});
   assert.equal((await waitFor(() => events.find(e => e.body?.id === 'page'))).body.library.content,'page');
-  for (const [id,params] of [['edit-kb',{action:'write'}],['local-kb',{scope:'project'}],['unpinned-kb',{ref:''}]]) {
+  for (const [id,params] of [['edit-kb',{action:'write'}],['local-kb',{scope:'project'}],['unpinned-kb',{ref:''}],['sources',{action:'sources'}]]) {
     send('history', first, {id,library:{...readPage,...params}});
     assert.equal((await waitFor(() => events.find(e => e.body?.id === id))).body.ok,false);
   }
   send('history', first, {id:'export', library:{action:'export',scope:'council'}});
   assert.equal((await waitFor(() => events.find(e => e.body?.id === 'export'))).body.ok,false);
-  send('history', first, {id:'unbound', library:{action:'read',path:hit.path}});
+  send('history', first, {id:'unbound', library:{action:'read',scope:'shared',path:'knowledge/a.md'}});
   assert.equal((await waitFor(() => events.find(e => e.body?.id === 'unbound'))).body.ok,false);
   assert.equal(actions.length,1);
   send('history', first, {id:'report', reportTaskId:'local-task', workspaceId:'two'});
@@ -468,17 +461,20 @@ test('authenticated viewers follow only shared sessions, including after a relay
   assert.equal(report.body.report.evidence, 'report-one');
   // Hundreds of lines arrive whole, and what no frame can hold ends with a line and says so. No command runs for it.
   assert.equal(s.body.diffs, true);
-  const changes = async (projectId) => {
-    send('history', first, {id:'changes ' + projectId, changes:projectId, workspaceId:'two'});
-    return (await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'changes ' + projectId))).body;
+  const changes = async (name) => {
+    changeCase = name;
+    // An older page names a project. It is the same directory all the same.
+    send('history', first, {id:'changes ' + name, changes:name === 'small' ? true : name, workspaceId:'two'});
+    return (await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'changes ' + name))).body;
   };
-  const small = await changes('web');
-  assert.match(small.changes, /^web · main\n M a\.ts\ndiff --git /);
+  const small = await changes('small');
+  assert.match(small.changes, /^(main · )?main\n M a\.ts\ndiff --git /);
   assert.equal(small.changes.split('\n+').length, 401);
   const large = await changes('large');
   assert.ok(Buffer.byteLength(JSON.stringify(large)) < 950_000 && large.changes.length > 300_000);
   assert.match(large.changes, /\n\+一行改动，写着 "引号"\n…（改动较多，[^\n]+）$/);
-  assert.deepEqual([(await changes('gone')).ok, (await changes('gone')).message], [false, '项目不存在']);
+  const gone = await changes('gone');
+  assert.deepEqual([gone.ok, gone.message], [false, '目录不可读']);
   send('history', first, {id:'gone', reportTaskId:'missing'});
   assert.equal((await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'gone'))).body.ok, false);
   assert.equal(actions.length, 1);
@@ -496,7 +492,7 @@ test('authenticated viewers follow only shared sessions, including after a relay
   await waitFor(() => events.filter((e) => e.type === 'state').length > 1);
   const restored = events.filter((e) => e.type === 'state').at(-1);
   assert.equal(restored.host, first);
-  assert.equal(restored.body.agent, 'web/pm');
+  assert.equal(restored.body.agent, 'main/w1');
   assert.equal(actions.length, 1);
   assert.equal(sessions().length, 2);
   hosts[0].disable();
@@ -506,11 +502,12 @@ test('authenticated viewers follow only shared sessions, including after a relay
   send('watch', second, { agent: 'chief' });
   send('action', second, { id: 'bad-mode', args: ['upgrade', '--package', '/tmp/file'] });
   assert.equal((await waitFor(() => events.find(e => e.type === 'result' && e.body.id === 'bad-mode'))).body.ok, false);
-  for (const goal of ['failed-task', 'no-edit', 'successful-task']) {
+  // A page of an earlier version may still ask for an upgrade after the task. Nothing upgrades by itself any more.
+  for (const goal of ['failed-task', 'successful-task']) {
     send('action', second, { id: goal, args: ['auto', goal], upgradeAfter: true });
     await waitFor(() => events.find((e) => e.type === 'result' && e.body.id === goal));
-    assert.equal(upgrades, goal === 'successful-task' ? 1 : 0);
   }
+  assert.equal(upgrades, 0);
   const rejected = { id: 'startup-failure', args: ['auto', 'cannot-start'] };
   for (let n = 1; n <= 2; n++) {
     send('action', second, rejected);
@@ -519,7 +516,7 @@ test('authenticated viewers follow only shared sessions, including after a relay
     assert.equal(reply.body.message, 'AGY 会话未启动，本轮未发送给模型。');
   }
   assert.equal(actions.filter(([, args]) => args[1] === 'cannot-start').length, 1);
-  assert.equal(upgrades, 1);
+  assert.equal(upgrades, 0);
   const closed = once(viewer, 'close');
   assert.equal((await post('logout', {}, cookie)).status, 204);
   assert.equal((await closed)[0], 4001);

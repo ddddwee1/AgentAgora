@@ -1,16 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, linkSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { AgentPrincipal } from '@agora/protocol';
 import { RevisionConflictError } from '../errors.js';
-import { fileLimit, localBytes } from '../library-files.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { conflict, deny, invalid, required } from '../support.js';
 import { clippedReply } from '../store/records.js';
 import { visibleResults } from '../waitgroup/waitgroup-engine.js';
 import { taskFile } from './scratch.js';
-import { sharedBoard } from './review-material.js';
+import { sharedBoard } from './collaborate.js';
 
+const fileLimit = 128 * 1024;
 const documentName = /^[\p{L}\p{N}_-][\p{L}\p{N}._-]*\.md$/u;
 
 // Publish complete files only. Concurrent writers and repeated calls never replace a document.
@@ -30,11 +31,37 @@ function createFile(path: string, text: string) {
   }
 }
 
+// Reads a regular file whose path does not lead through a link, and that does not change meanwhile.
+async function localBytes(root: string, path: string, signal: AbortSignal) {
+  const file = join(root, path);
+  signal.throwIfAborted();
+  if (await realpath(dirname(file)) !== dirname(file) || !(await lstat(file)).isFile())
+    deny('只允许读取目录内的普通文件');
+  const fd = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await fd.stat();
+    if (!stat.isFile() || stat.size > fileLimit) deny('文件必须在 128 KiB 以内');
+    const current = await lstat(file);
+    if (stat.dev !== current.dev || stat.ino !== current.ino || await realpath(file) !== file)
+      deny('文件路径发生变化，请重试');
+    const bytes = Buffer.allocUnsafe(stat.size + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      signal.throwIfAborted();
+      const {bytesRead} = await fd.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    if (offset !== stat.size) deny('文件大小已改变，请重试');
+    return bytes.subarray(0, offset);
+  } finally { await fd.close(); }
+}
+
 // A project document belongs to the registered checkout, not the agent's temporary cwd.
 export async function projectDocument(store: WorkspaceStateStore, actor: AgentPrincipal, task: StoredTask | null,
   args: Record<string, unknown>, signal?: AbortSignal) {
   const write = args.action === 'write';
-  const fields = ['action', 'artifact', 'projectId', 'commandId', ...(write ? ['text', 'itemId', 'revision', 'evidenceRef', 'file', 'versioned'] : ['offset','limit'])];
+  const fields = ['action', 'artifact', 'commandId', ...(write ? ['text', 'itemId', 'revision', 'evidenceRef', 'file', 'versioned'] : ['offset','limit'])];
   if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.artifact !== 'string')
     invalid('INVALID_DOCUMENT', '请单独指定共享文档和一种正文来源');
   const scope=store.getSetting<string>('reset.documents');
@@ -45,15 +72,7 @@ export async function projectDocument(store: WorkspaceStateStore, actor: AgentPr
   if (!list && (!documentName.test(name) || Buffer.byteLength(name) > 255))
     invalid('INVALID_DOCUMENT', '请使用单个 Markdown 文件名，如 build-plan.md');
 
-  const bound = task?.projectId ?? actor.projectId;
-  if (bound && args.projectId !== undefined && args.projectId !== bound) deny('只可访问当前项目文档');
-  const projects = store.listProjects('active');
-  const id = bound ?? args.projectId;
-  const project = id === undefined && new Set(projects.map(p => p.rootDir)).size === 1
-    ? projects[0] : projects.find(p => p.projectId === id);
-  if (!project) invalid('PROJECT_REQUIRED', '请用 projectId 指定一个活跃项目');
-  if (write && store.getSetting<string[]>('org.frozen')?.includes(project.projectId)) deny('项目正在重组');
-
+  const { project } = store;
   let text = args.text;
   const board = args.itemId !== undefined || args.revision !== undefined;
   if (write && [board, text !== undefined, args.file !== undefined, args.evidenceRef !== undefined].filter(Boolean).length !== 1)
@@ -67,7 +86,7 @@ export async function projectDocument(store: WorkspaceStateStore, actor: AgentPr
   } else if (write && args.evidenceRef !== undefined) {
     if (!task || typeof args.evidenceRef !== 'string' || !args.evidenceRef) deny('需要当前任务可读的交付引用');
     const report = visibleResults(store,task,args.evidenceRef)[0];
-    if (!report?.evidence || report.material?.needsReview || report.evidence.includes(clippedReply))
+    if (!report?.evidence || report.evidence.includes(clippedReply))
       deny('报告不可读、已失效或缺少原文，请先核实交付');
     // Archiving is not a read receipt and never adopts the delivery.
     text = report.evidence;
@@ -77,8 +96,7 @@ export async function projectDocument(store: WorkspaceStateStore, actor: AgentPr
     const bytes = await localBytes(dirname(input),basename(input),signal ?? new AbortController().signal);
     const now = store.getTask(task.taskId);
     if (!now || now.assignee!==actor.agentId || now.revision!==task.revision ||
-        store.getSetting<string[]>('org.frozen')?.includes(project.projectId) ||
-        store.getWave(task.waveId)?.cancelledByUser || store.getProject(project.projectId)?.rootDir!==project.rootDir)
+        store.getWave(task.waveId)?.cancelledByUser)
       deny('任务已改变，请重新确认');
     const current = taskFile(store,now,args.file);
     if (current.input!==input || current.stat.ino!==stat.ino || current.stat.dev!==stat.dev ||
@@ -105,7 +123,7 @@ export async function projectDocument(store: WorkspaceStateStore, actor: AgentPr
   }
   if (list) return { files: readdirSync(dir, { withFileTypes: true })
     .filter(f => f.isFile() && documentName.test(f.name)).map(f => f.name).sort() };
-  const receipt = { projectId: project.projectId, path: prefix + name,
+  const receipt = { path: prefix + name,
     ...(write && typeof text==='string' && {bytes:Buffer.byteLength(text),sha256:createHash('sha256').update(text).digest('hex')}) };
   const path = join(dir, name);
   if (write && typeof text === 'string' && createFile(path, text)) return receipt;

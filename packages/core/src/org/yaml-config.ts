@@ -21,15 +21,6 @@ export function readOwnValue(record: Record<string, unknown> | undefined, key: s
   return record && Object.hasOwn(record, key) ? record[key] : undefined;
 }
 
-export function readOwnRecord(record: Record<string, unknown> | undefined, key: string) {
-  const value = readOwnValue(record, key);
-  return isPlainRecord(value) ? value : undefined;
-}
-
-export function getResolvedPath(root: unknown, path: Path) {
-  return path.reduce<unknown>((node, key) => isPlainRecord(node) ? readOwnValue(node, key) : undefined, root);
-}
-
 function withComments<T extends YAML.Node>(from: unknown, to: T): T {
   if (YAML.isNode(from)) {
     to.comment ??= from.comment;

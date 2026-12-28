@@ -2,10 +2,7 @@ import { command } from '../store/command.js';
 import { required, invalid, deny, conflict, fields } from '../support.js';
 import type { ActorKey, ResumeIntent, Task, TaskStatus, WaitGroup } from '@agora/protocol';
 import { type Clock } from '../clock.js';
-import { reviewMaterial } from '../runtime/review-material.js';
 import { clippedReply, type StoredDependency, type StoredTask, type WorkspaceStateStore } from '../store/state-store.js';
-import { findPendingMergeReacceptanceForTask } from '../worktree/reacceptance.js';
-import { findUnsettledWorktreeOperationForTask, refuseDiscardedCopy } from '../worktree/worktree-manager.js';
 export interface WaitGroupEvaluationResult {
   readonly waitGroup: WaitGroup;
   readonly adoptedCount: number;
@@ -44,8 +41,7 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
   // New results get the prompt space first. Keep previous long reports by reference.
   for (const [taskId, current] of [...targets].sort((a,b) => Number(b[1]) - Number(a[1]))) {
     const child = store.getTask(taskId);
-    if (!child || child.waveId !== task.waveId || (child.helper?.parent !== task.taskId &&
-        (child.projectId !== task.projectId || child.projectEpoch !== task.projectEpoch))) continue;
+    if (!child || child.waveId !== task.waveId) continue;
     if (child.status !== 'succeeded') {
       if (current && !child.required && child.helper?.parent === task.taskId &&
           TERMINAL_FAILED_TASK_STATUSES.has(child.status)) results.push({taskId,author:child.assignee,status:child.status,
@@ -55,10 +51,9 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
     }
     const art = store.listArtifacts(taskId).at(-1);
     if (!art || findTargetTaskInvalidation(store, taskId)) continue;
-    const material = reviewMaterial(store,child,art.attemptId);
     const engineSwitch = store.getSetting<Task['engineSwitch']>('engineSwitch:'+taskId);
     const entry = {taskId,versionRef:art.versionRef,author:child.assignee,evidenceRef:art.artifactId,
-      assessment:store.getSetting('assessment:'+art.attemptId),...(material && {material}),...(engineSwitch && {engineSwitch}),
+      assessment:store.getSetting('assessment:'+art.attemptId),...(engineSwitch && {engineSwitch}),
       ...(store.getSetting<boolean>('localPass:'+art.attemptId) && {localPassed:true})};
     const size = art.evidence?.length ?? 0;
     if ((!current && size > 384) || size > 1024 ||
@@ -76,17 +71,11 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
 
 type TargetQuery = Parameters<WorkspaceStateStore['targetVersions']>[0];
 
-function invalidTarget(store: WorkspaceStateStore, rows: ReturnType<WorkspaceStateStore['targetVersions']>) {
+function invalidTarget(rows: ReturnType<WorkspaceStateStore['targetVersions']>) {
   for (const row of rows) {
     const id = String(row.id);
     const error = (code:string, reason:string) => ({targetTaskId:id, code, message:'Target '+id+' '+reason});
     if (row.status === null) return error('TARGET_TASK_INVALID','does not exist');
-    if (row.conflict || (row.unsettled && findUnsettledWorktreeOperationForTask(store,store.getTask(id)!)))
-      return error('WORKTREE_OPERATION_UNKNOWN','has an unsettled worktree or merge conflict');
-    if (row.integration) {
-      const pending = findPendingMergeReacceptanceForTask(store, store.getTask(id)!);
-      if (pending) return error('MERGE_REACCEPTANCE_REQUIRED',pending.reason);
-    }
     if (row.reconciling || row.status === 'needs_reconciliation')
       return error('TARGET_TASK_RECONCILING','requires reconciliation');
     if (TERMINAL_FAILED_TASK_STATUSES.has(row.status as TaskStatus))
@@ -99,35 +88,33 @@ function invalidTarget(store: WorkspaceStateStore, rows: ReturnType<WorkspaceSta
 }
 
 // The index and full-text read see exactly the same live deliveries, including
-// the same stale-revision and worktree checks as an automatic resume.
+// the same stale-revision checks as an automatic resume.
 export function visibleResults(store: WorkspaceStateStore, task: StoredTask, evidenceRef?: string, currentOnly=false) {
   const adopted = new Set(store.listDependencies({requesterTaskId:task.taskId})
     .filter(d => d.stage === 'adopted').map(d => d.targetTaskId));
   return store.readableVersions(task, evidenceRef, currentOnly).flatMap(row => {
-    if (invalidTarget(store,[row]) || (evidenceRef && row.artifact !== evidenceRef)) return [];
+    if (invalidTarget([row]) || (evidenceRef && row.artifact !== evidenceRef)) return [];
     const taskId = String(row.id);
     const entry = {taskId, author:row.author, versionRef:row.version, evidenceRef:String(row.artifact),
       ...(row.local_passed && {localPassed:true}),
       assessment:row.assessment ? JSON.parse(String(row.assessment)) : undefined,
-      checksPassed:row.checked===null ? undefined : !!row.checked, adopted:adopted.has(taskId)};
+      adopted:adopted.has(taskId)};
     if (!evidenceRef) return [{...entry,evidence:undefined}];
-    const art = store.getArtifact(evidenceRef)!;
-    const material = reviewMaterial(store,store.getTask(taskId)!,art.attemptId);
-    return [{...entry, ...(material && {material}), evidence:store.readEvidence(art)}];
+    return [{...entry, evidence:store.readEvidence(store.getArtifact(evidenceRef)!)}];
   });
 }
 
 export function findTargetTaskInvalidation(store: WorkspaceStateStore, targetTaskId: string) {
-  return invalidTarget(store,store.targetVersions({targetTaskId}));
+  return invalidTarget(store.targetVersions({targetTaskId}));
 }
 
 export function findResumeTargetsInvalidation(store: WorkspaceStateStore, params: TargetQuery) {
-  return invalidTarget(store, store.targetVersions(params));
+  return invalidTarget(store.targetVersions(params));
 }
 
 export function assertResumeTargetsValid(store: WorkspaceStateStore, params: TargetQuery) {
   const rows = store.targetVersions(params);
-  const issue = invalidTarget(store,rows);
+  const issue = invalidTarget(rows);
   if (issue) conflict(issue.code,issue.message);
   return JSON.stringify(rows);
 }
@@ -136,15 +123,13 @@ export function assertResumeTargetsValid(store: WorkspaceStateStore, params: Tar
 // Notify the owner even if a linked follow-up stops. Never enqueue the child.
 export function returnStoppedHelper(store: WorkspaceStateStore, child: StoredTask, reason?: 'missing_report'|'report_failed'|'refused') {
   const helper=child.helper;
-  if (!helper || !child.required || helper.replacement || store.getSetting('autoTree:'+child.taskId) ||
+  if (!helper || !child.required || helper.replacement ||
       (!reason && store.getSetting('consult:'+child.taskId)) || store.getWave(child.waveId)?.cancelledByUser) return;
   const owner=store.getTask(helper.parent);
   if (!owner || owner.waveId!==child.waveId || owner.revision!==helper.parentRevision ||
       !['ready','waiting_dependency','running','paused'].includes(owner.status) ||
-      store.getProject(child.projectId)?.epoch!==child.projectEpoch ||
       store.listTasks({waveId:child.waveId}).some(t=>t.helper?.parent===child.taskId) ||
-      store.listUserInputs({taskId:child.taskId,status:'pending'}).length ||
-      findUnsettledWorktreeOperationForTask(store,child)) return;
+      store.listUserInputs({taskId:child.taskId,status:'pending'}).length) return;
   store.updateTask(child.taskId,{helper:{...helper,replacement:'pending',...(reason==='missing_report' && {missingReport:true}),
     ...(reason==='refused' && {refused:true})}});
   store.appendEvent('task.helper_interrupted',{waveId:child.waveId,taskId:child.taskId,ownerTaskId:owner.taskId,
@@ -178,12 +163,10 @@ export function interruptedOwner(store: WorkspaceStateStore, waveId: string) {
   const lastTurn = owner && store.listAttempts(owner.taskId).at(-1);
   if (!owner || !store.getPrincipal(owner.assignee)?.active || !lastTurn || (lastTurn.status!=='succeeded' &&
       !(['cancelled','failed'].includes(lastTurn.status) && store.getSetting('failedWithBranch:'+owner.taskId)===lastTurn.attemptId)) ||
-      tasks.some(t=>!['failed','succeeded'].includes(t.status) || store.getSetting('autoTree:'+t.taskId) ||
-        store.getProject(t.projectId)?.epoch!==t.projectEpoch || store.getProject(t.projectId)?.status!=='active')) return;
+      tasks.some(t=>!['failed','succeeded'].includes(t.status))) return;
   const ids = new Set(tasks.map(t=>t.taskId));
   if (store.listDirectoryLocks().some(l=>ids.has(l.taskId)) ||
       store.listExecutionIntents().some(i=>ids.has(i.taskId) && ['pending_dispatch','dispatched','needs_reconciliation'].includes(i.status)) ||
-      store.listUnsettledWorktreeOperations().some(o=>o.taskId && ids.has(o.taskId)) ||
       store.listUserInputs({status:'pending'}).some(u=>u.taskId && ids.has(u.taskId)) ||
       findResumeTargetsInvalidation(store,{requesterTaskId:owner.taskId})) return;
   const failed = tasks.filter(t=>t!==owner && t.required && t.status==='failed' && !t.helper?.replacement);
@@ -284,8 +267,7 @@ export class WaitGroupEngine {
             const deps = this.store.listDependencies({waitGroupId:wg.waitGroupId});
             if (deps.length === wg.quorum.threshold && deps.every(d => d.stage === 'adopted' && d.targetTaskId &&
                 read?.has(this.store.listArtifacts(d.targetTaskId).at(-1)?.artifactId ?? '')) &&
-                !findResumeTargetsInvalidation(this.store,{requesterTaskId:task.taskId}) &&
-                !findUnsettledWorktreeOperationForTask(this.store,task)) {
+                !findResumeTargetsInvalidation(this.store,{requesterTaskId:task.taskId})) {
               results.push({waitGroup:this.store.updateWaitGroup(wg.waitGroupId,{status:'satisfied'}),adoptedCount:deps.length});
               continue;
             }
@@ -337,7 +319,6 @@ export class WaitGroupEngine {
         const recovery = interruptedOwner(store,task.waveId);
         if (!recovery || recovery.owner.taskId!==taskId)
           conflict('TASK_NOT_RESUMABLE','仅可接续因成员执行中断、已确认停止的负责人任务');
-        refuseDiscardedCopy(store, taskId);
         const failures = recovery.failed.map(child=>{
           store.updateTask(child.taskId,{helper:{...child.helper!,replacement:'pending'}});
           for (const d of store.listDependencies({targetTaskId:child.taskId}))
@@ -351,8 +332,6 @@ export class WaitGroupEngine {
         for (const p of store.listPrincipals()) {
           if (!assigned.has(p.agentId)) continue;
           if (p.active || p.tenure!=='ephemeral' || p.ownerWaveId!==task.waveId) continue;
-          if (!p.projectId || store.getProject(p.projectId)?.epoch!==p.projectEpoch)
-            conflict('PROJECT_CHANGED','原项目已改变，无法恢复临时成员');
           store.upsertPrincipal({...p,generation:p.generation+1});
         }
         store.setSetting('userPaused:'+taskId,undefined);
@@ -372,8 +351,7 @@ export class WaitGroupEngine {
         const replies = this.unjoined(task);
         if (!last?.endedAt || last.status !== 'succeeded' || last.taskRevision !== task.revision ||
             !replies.some(t=>t.updatedAt > last.endedAt!) || replies.some(t=>findTargetTaskInvalidation(this.store,t.taskId)) ||
-            this.store.getSetting('autoTree:' + taskId) || !this.store.getPrincipal(task.assignee)?.active) return [];
-        refuseDiscardedCopy(this.store, taskId);
+            !this.store.getPrincipal(task.assignee)?.active) return [];
         const group = this.join(task,last.turnId,replies);
         this.store.updateTask(taskId,{status:'waiting_dependency'});
         this.store.updateWaitGroup(group.waitGroupId,{originTurnEnded:true});
@@ -432,9 +410,6 @@ export class WaitGroupEngine {
           }
         }
       }
-      // What held the copy back is settled, or it shows again on the next try. A later pause is the user's own.
-      const tree = this.store.getSetting<{ issue?: string; blockedAt?: number }>('autoTree:' + taskId);
-      if (tree?.issue || tree?.blockedAt) this.store.setSetting('autoTree:' + taskId, { ...tree, issue: undefined, blockedAt: undefined });
       this.store.updateTask(taskId, {
         status: restoredStatus,
         prePauseStatus: null,
@@ -550,7 +525,6 @@ export class WaitGroupEngine {
       }
       if (!wg.originTurnEnded || answered!==deps.length ||
           !['waiting_dependency','running','awaiting_review','ready'].includes(task.status) ||
-          findUnsettledWorktreeOperationForTask(store,task) ||
           findResumeTargetsInvalidation(store,{requesterTaskId:task.taskId})) return current;
       const waitGroup = store.updateWaitGroup(waitGroupId,{status:'satisfied'});
       const {intent} = store.insertUniqueResumeIntent(fields(wg,'taskId','waitGroupId','taskRevision'));

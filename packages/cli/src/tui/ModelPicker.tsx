@@ -6,7 +6,7 @@ import { truncateToDisplayWidth as fit } from './text-width.js';
 import { presetLabel } from './results.js';
 import { Brand, Button, Hints, Segment } from './widgets.js';
 
-export type PickerTarget = { id: string; profile: boolean; consult?: boolean; off?: boolean; current: ModelChoice };
+export type PickerTarget = { id: string; profile: boolean; off?: boolean; current: ModelChoice };
 export type CatalogReader = (adapter: ProductionEngineKind, refresh?: boolean) => Promise<ModelCatalog>;
 
 interface Props {
@@ -28,7 +28,7 @@ const short = (adapter: ProductionEngineKind) => adapter === codex ? 'Codex' : a
 const scope = (adapter: ProductionEngineKind) => adapter === codex ? 'codex' : adapter === claude ? 'claude' : 'gemini';
 
 export function ModelPicker({ target, profiles, cols, rows, bind, read, close, apply }: Props) {
-  const { id, current, profile, consult, off } = target;
+  const { id, current, profile, off } = target;
   const fixed = profile && (id === 'codex' || id === 'gemini' || id === 'claude');
   const [adapter, setAdapter] = useState(current.adapter);
   const [query, setQuery] = useState('');
@@ -79,13 +79,13 @@ export function ModelPicker({ target, profiles, cols, rows, bind, read, close, a
   const needsLevel = !!preferred && !!efforts.length && !efforts.includes(preferred);
   const level = needsLevel ? undefined : preferred && efforts.includes(preferred) ? preferred : row?.defaultEffort ?? efforts[0] ?? initial?.effort;
   const exact = row && (level ? row.variants?.[level] ?? row.id : row.id);
-  const prefix = consult ? '/consult ' + id + ' --adapter ' + adapter + ' --model' : '/model ' + (profile ? 'default ' : 'set ') + id + (fixed ? '' : ' ' + adapter);
+  const prefix = '/model set ' + id + (fixed ? '' : ' ' + adapter);
   const save = () => {
     if (!exact || needsLevel) return;
-    apply(prefix + ' ' + exact + (level ? ' --effort ' + level : '') + (consult ? ' ' : ''), !!consult);
+    apply(prefix + ' ' + exact + (level ? ' --effort ' + level : ''), false);
   };
   const manual = () => apply(prefix + ' ' + (exact ?? initial?.model ?? '') + (level ? ' --effort ' + level : ''), true);
-  const inherit = () => apply(consult ? '/consult ' + id + ' ' : profile ? prefix : '/model inherit ' + id, !!consult);
+  const inherit = () => apply(profile ? prefix : '/model set ' + id + ' preset', false);
   useInput((input, key) => {
     if (key.eventType === 'release') return;
     if (key.escape || (key.ctrl && input === 'c')) close();
@@ -115,7 +115,7 @@ export function ModelPicker({ target, profiles, cols, rows, bind, read, close, a
     !row ? '当前型号未列出，请选择或保留原配置' : needsLevel ? '该型号不支持 ' + preferred + '，请选择强度' : (index + 1) + ' / ' + options.length + ' · ' + row.label;
   return <Box flexDirection="column" width={cols} height={rows} paddingX={1}>
     <Box height={1} columnGap={2}><Brand />
-      <Text bold wrap="truncate-end">{fit((consult ? '邀请审阅者' : profile ? '编辑预设' : '更换型号') + ' · ' + (profile ? presetLabel(id) : id), cols - 12)}</Text>
+      <Text bold wrap="truncate-end">{fit((profile ? '编辑预设' : '更换型号') + ' · ' + (profile ? presetLabel(id) : id), cols - 12)}</Text>
     </Box>
     <Box height={1} columnGap={1} overflow="hidden">
       {fixed ? <Text bold color="cyan">{title(adapter)}</Text> :
@@ -146,9 +146,9 @@ export function ModelPicker({ target, profiles, cols, rows, bind, read, close, a
     </Box>
     <Text color="green" wrap="truncate-end">{fit(exact ? '选定 · ' + [exact, level].filter(Boolean).join(' · ') : '未选择新型号', width)}</Text>
     <Box height={1} columnGap={2}>
-      {exact && !needsLevel && button(consult ? 'Enter 写审阅要求' : 'Enter 保存设置', save, prefix + ':' + exact + ':' + level, 'green')}
-      {!fixed && button(consult ? '项目预设' : profile ? '跟随引擎' : '跟随预设', inherit, 'inherit:' + prefix)}
-      {profile && id === 'cyberPolicy' && !off && button('不换引擎', () => apply('/model default ' + id + ' off', false), 'off:' + id)}
+      {exact && !needsLevel && button('Enter 保存设置', save, prefix + ':' + exact + ':' + level, 'green')}
+      {!fixed && button(profile ? '跟随引擎' : '跟随预设', inherit, 'inherit:' + prefix)}
+      {profile && id === 'cyberPolicy' && !off && button('不换引擎', () => apply('/model set ' + id + ' off', false), 'off:' + id)}
       {button('Esc 取消', close, undefined, 'gray')}
     </Box>
     <Hints width={width} items={[['↑↓', '型号'], ['←→', '强度'], ['Tab', '引擎'], ['Ctrl+E', '手动输入'], ['Ctrl+R', '刷新']]} />

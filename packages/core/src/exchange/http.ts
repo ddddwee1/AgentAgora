@@ -3,8 +3,6 @@ import { createServer, type IncomingMessage } from 'node:http';
 import { join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { gzipSync } from 'node:zlib';
-import { knowledgeServer } from '../knowledge/transport.js';
-import { KnowledgeStore } from '../knowledge/store.js';
 import { check, ExchangeError, type RequestBody } from './model.js';
 import type { ExchangeStore } from './store.js';
 
@@ -25,19 +23,7 @@ async function input(req: IncomingMessage): Promise<RequestBody> {
   return body;
 }
 
-// An optional bridge to the *read-only* previous service. It expires even if
-// the container isn't restarted. It never accepts an exchange credential.
-function archive(home: string) {
-  const file = join(home, 'legacy-until');
-  if (!existsSync(file)) return;
-  const expires = Date.parse(readFileSync(file, 'utf8').trim());
-  if (!(Date.now() < expires)) return;
-  const db = new KnowledgeStore(join(home,'knowledge.sqlite'), true);
-  return {expires, server:knowledgeServer(db,home), close:()=>db.close()};
-}
-
 export function exchangeServer(store: ExchangeStore, home: string, ui?: string) {
-  const legacy = archive(home);
   const assets = new Map<string, {data:Buffer; mime:string}>();
   if (ui) {
     const local = createRequire(resolve(ui,'exchange.js'));
@@ -66,12 +52,7 @@ export function exchangeServer(store: ExchangeStore, home: string, ui?: string) 
         ...(compress && {'content-encoding':'gzip',vary:'Accept-Encoding'})});
       res.end(compress ? gzipSync(json, {level:3}) : json);
     }
-    if (url.startsWith('/v1/libraries/')) {
-      if (!legacy || Date.now() >= legacy.expires) return send(410);
-      if (method !== 'GET') return send(405, {message:'旧库只读，请改用 agora kb'});
-      legacy.server.emit('request',req,res);
-      return;
-    }
+    if (url.startsWith('/v1/libraries/')) return send(410);
     res.setHeader('x-agora-exchange','1');
     if (method === 'GET' && url === '/health') return send(204);
     const asset = assets.get(url);
@@ -108,6 +89,5 @@ export function exchangeServer(store: ExchangeStore, home: string, ui?: string) 
       send(500,{message:'知识操作未完成，请核对回执'});
     } finally { pending--; }
   });
-  server.once('close',()=>legacy?.close());
   return server;
 }

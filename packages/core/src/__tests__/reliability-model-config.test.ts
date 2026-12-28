@@ -1,245 +1,98 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import YAML from 'yaml';
-import { makeGitWorkspace } from './reliability-fixtures.js';
+import type { AgoraOrchestrator } from '../orchestrator.js';
+import { addMembers } from '../org/staffing.js';
+import { addWorker, makeGitWorkspace } from './reliability-fixtures.js';
+
+const model = (org: AgoraOrchestrator, agentId: string) => org.models.list().find((m) => m.agentId === agentId);
+const codexPreset = { scope: 'codex', choice: { adapter: 'codex-app-server', model: 'gpt-next', effort: 'medium' } };
 
 describe('model config', () => {
-    it('prevents runtime models.select (user and actor) from leaking into YAML on projectChanged or configure', async () => {
-      const env = makeGitWorkspace();
-      const chief = env.org.store.getPrincipal('chief')!;
-      const pm = env.org.store.getPrincipal('core/pm')!;
-      const cliPm = env.org.store.getPrincipal('cli/pm')!;
+  it('keeps a runtime model choice of the user or of Chief out of the configuration file, also when an engine preset changes, and across a restart', async () => {
+    const env = makeGitWorkspace();
+    const chief = env.org.store.getPrincipal('chief')!;
+    addWorker(env.org, 'named');
+    addWorker(env.org, 'other');
+    expect(model(env.org, 'named')).toMatchObject({ engineKind: 'codex-app-server', model: 'projectWorker', effort: 'max' });
 
-      // Switch models at runtime:
-      // 1) User selects runtime override for core/pm (which has declared YAML pm)
-      env.org.models.select('core/pm', { adapter: 'agy-acp', model: 'gemini-4-neon-low', effort: 'low' });
-      // 2) Chief (actor) selects runtime override for cli/pm (which has NO declared YAML pm!)
-      env.org.models.select('cli/pm', { adapter: 'agy-acp', model: 'gemini-4-carbon-medium', effort: 'medium' }, chief);
-      // 3) User selects runtime override for core/named (which has declared YAML worker)
-      env.org.models.select('core/named', { adapter: 'agy-acp', model: 'gemini-4-neon-high', effort: 'high' });
+    env.org.models.select('named', { adapter: 'agy-acp', model: 'gemini-4-neon-high', effort: 'high' });
+    env.org.models.select('other', { adapter: 'agy-acp', model: 'gemini-4-carbon-medium', effort: 'medium' }, chief);
+    expect(readFileSync(env.configFile, 'utf8')).not.toContain('gemini-4');
 
-      const yamlAfterSelect = readFileSync(env.configFile, 'utf8');
-      expect(yamlAfterSelect).not.toContain('gemini-4-neon-low');
-      expect(yamlAfterSelect).not.toContain('gemini-4-carbon-medium');
-      expect(yamlAfterSelect).not.toContain('gemini-4-neon-high');
-
-      // Trigger projectChanged on BOTH projects via permanent worker add!
-      env.org.topologyManager.createWorker(pm, 'add-core-w2', { agentId: 'core/w2' });
-      env.org.topologyManager.createWorker(cliPm, 'add-cli-b', { agentId: 'cli/b' });
-
-      const parsed = YAML.parse(readFileSync(env.configFile, 'utf8')) as {
-        projects: Record<string, { pm?: Record<string, unknown>; workers?: Record<string, Record<string, unknown>> }>;
-      };
-
-      // Declared YAML stays completely unpolluted by runtime switches!
-      expect(parsed.projects.core?.pm).toEqual({ adapter: 'codex-app-server', model: 'lead', effort: 'high' });
-      expect(parsed.projects.core?.workers?.named).toEqual({ adapter: 'codex-app-server', model: 'specialist', effort: 'max' });
-      expect(parsed.projects.core?.workers?.w2).toEqual({ adapter: 'codex-app-server' });
-      expect(parsed.projects.cli?.pm).toBeUndefined();
-      expect(parsed.projects.cli?.workers?.b).toEqual({ adapter: 'codex-app-server' });
-
-      // Trigger team.configure (rename project) -> still NEVER leaks runtime override to YAML!
-      env.org.team.configure(chief, 'rename-core', 'projects: { core: { name: CoreRenamed } }', false);
-      const yamlAfterConfigure = readFileSync(env.configFile, 'utf8');
-      expect(yamlAfterConfigure).not.toContain('gemini-4-neon-low');
-      expect(yamlAfterConfigure).not.toContain('gemini-4-neon-high');
-
-      // SQLite still retains effective runtime overrides + config version/fingerprint across refresh & restart!
-      expect(env.org.store.getSetting<number>('config.version')).toBeGreaterThanOrEqual(2);
-      expect(env.org.store.getSetting<string>('config.fingerprint')).toMatch(/^[a-f0-9]{64}$/);
-      env.org.models.refresh();
-      expect(env.org.models.list().find((m) => m.agentId === 'core/pm')).toMatchObject({
-        engineKind: 'agy-acp',
-        model: 'gemini-4-neon-low',
-        effort: 'low',
-      });
-      expect(env.org.models.list().find((m) => m.agentId === 'cli/pm')).toMatchObject({
-        engineKind: 'agy-acp',
-        model: 'gemini-4-carbon-medium',
-        effort: 'medium',
-      });
-
-      const restarted = await env.restart();
-      expect(restarted.models.list().find((m) => m.agentId === 'core/pm')?.model).toBe('gemini-4-neon-low');
-      // Inherit cleanly reverts back to original YAML declaration!
-      restarted.models.select('core/pm', 'inherit');
-      expect(restarted.models.list().find((m) => m.agentId === 'core/pm')).toMatchObject({
-        engineKind: 'codex-app-server',
-        model: 'lead',
-        effort: 'high',
-      });
+    // A change of the Codex preset writes that preset, and nothing of the members.
+    env.org.models.refresh(codexPreset);
+    const text = readFileSync(env.configFile, 'utf8');
+    expect(text).not.toContain('gemini-4');
+    const parsed = YAML.parse(text) as Record<string, unknown>;
+    expect(parsed).toEqual({
+      chief: { adapter: 'codex-app-server', model: 'lead', effort: 'high' },
+      defaults: { worker: { default: { adapter: 'codex-app-server', model: 'projectWorker', effort: 'max' } } },
+      engines: { codex: { model: 'gpt-next', effort: 'medium' } },
     });
 
-    it('inherits defaults or uses explicit templates when keeping helpers', async () => {
-      const env = makeGitWorkspace();
-      const chief = env.org.store.getPrincipal('chief')!;
-      const pm = env.org.store.getPrincipal('core/pm')!;
-      const wave = env.org.store.createWave({ goal: 'ephemeral helpers' });
+    // The database keeps both choices through a refresh and a restart.
+    env.org.models.refresh();
+    expect(model(env.org, 'named')).toMatchObject({ engineKind: 'agy-acp', model: 'gemini-4-neon-high', effort: 'high' });
+    expect(model(env.org, 'other')).toMatchObject({ engineKind: 'agy-acp', model: 'gemini-4-carbon-medium', effort: 'medium' });
+    const restarted = await env.restart();
+    expect(model(restarted, 'named')).toMatchObject({ engineKind: 'agy-acp', model: 'gemini-4-neon-high', effort: 'high' });
+    expect(model(restarted, 'other')?.model).toBe('gemini-4-carbon-medium');
+    // Chief may not overrule what the user chose.
+    expect(() => restarted.models.select('named', { adapter: 'codex-app-server', model: 'lead', effort: 'high' },
+      restarted.store.getPrincipal('chief')!)).toThrow('A user model selection is required');
+    // Inherit returns to the preset of the workspace.
+    restarted.models.select('named', 'inherit');
+    expect(model(restarted, 'named')).toMatchObject({ engineKind: 'codex-app-server', model: 'projectWorker', effort: 'max' });
+    expect(readFileSync(env.configFile, 'utf8')).toBe(text);
+  });
 
-      env.org.ensureRequestedWorkers(wave.waveId, pm, ['core/h-default', 'core/h-persist', 'core/h-pin'], {
-        'core/h-default': { engineKind: 'agy-acp', model: 'gemini-4-neon-low', effort: 'low' },
-        'core/h-persist': { engineKind: 'agy-acp', model: 'gemini-4-carbon-high', effort: 'high' },
-        'core/h-pin': { engineKind: 'agy-acp', model: 'gemini-4-neon-medium', effort: 'medium' },
-      });
-      // Also apply runtime `models.select` on h-default before promoting!
-      env.org.models.select('core/h-default', { adapter: 'agy-acp', model: 'gemini-4-hydrogen-low', effort: 'low' });
+  it('gives a temporary member the model Chief names, or the preset, and lets a preset change reach only the members that follow it', () => {
+    const env = makeGitWorkspace();
+    const wave = env.org.store.createWave({ goal: 'helpers' });
+    addMembers(env.org, wave.waveId, [
+      { id: 'main/h-default' },
+      { id: 'main/h-gemini', model: { engineKind: 'agy-acp' } },
+      { id: 'main/h-pin', model: { engineKind: 'agy-acp', model: 'gemini-4-neon-medium', effort: 'medium' } },
+    ]);
+    expect(model(env.org, 'main/h-default')).toMatchObject({ engineKind: 'codex-app-server', model: 'projectWorker', effort: 'max' });
+    expect(model(env.org, 'main/h-pin')).toMatchObject({ engineKind: 'agy-acp', model: 'gemini-4-neon-medium', effort: 'medium' });
+    expect(model(env.org, 'main/h-gemini')?.engineKind).toBe('agy-acp');
 
-      env.org.team.configure(chief, 'members', JSON.stringify({ projects: { core: { workers: {
-        'h-default': {},
-        'h-persist': { adapter: 'agy-acp', model: 'gemini-4-carbon-high', effort: 'high' },
-        'h-pin': { adapter: 'agy-acp', model: 'gemini-4-neon-medium', effort: 'medium' },
-      } } } }), false);
-      const pDef = env.org.store.getPrincipal('core/h-default');
-      expect(pDef).toMatchObject({ tenure: 'persistent', ownerWaveId: null });
-      // A user's runtime selection still outranks the team template. It does not leak into YAML.
-      expect(env.org.models.list().find((m) => m.agentId === 'core/h-default')).toMatchObject({
-        engineKind: 'agy-acp', model: 'gemini-4-hydrogen-low', effort: 'low',
-      });
+    // Named again with the same model, a member stays. Another model needs a new member or a selection.
+    addMembers(env.org, wave.waveId, [{ id: 'main/h-pin', model: { engineKind: 'agy-acp', model: 'gemini-4-neon-medium' } }]);
+    expect(() => addMembers(env.org, wave.waveId, [{ id: 'main/h-pin', model: { engineKind: 'codex-app-server' } }]))
+      .toThrow(expect.objectContaining({ code: 'MODEL_MISMATCH' }));
 
-      const parsed = YAML.parse(readFileSync(env.configFile, 'utf8')) as {
-        projects: { core: { workers: Record<string, Record<string, unknown>> } };
-      };
-      expect(parsed.projects.core.workers['h-default']).toEqual({});
-      expect(parsed.projects.core.workers['h-persist']).toEqual({
-        adapter: 'agy-acp',
-        model: 'gemini-4-carbon-high',
-        effort: 'high',
-      });
-      expect(parsed.projects.core.workers['h-pin']).toEqual({
-        adapter: 'agy-acp',
-        model: 'gemini-4-neon-medium',
-        effort: 'medium',
-      });
+    env.org.models.refresh({ scope: 'gemini', choice: { adapter: 'agy-acp', model: 'gemini-4-carbon-high', effort: 'high' } });
+    expect(model(env.org, 'main/h-gemini')).toMatchObject({ engineKind: 'agy-acp', model: 'gemini-4-carbon-high', effort: 'high' });
+    expect(model(env.org, 'main/h-pin')).toMatchObject({ model: 'gemini-4-neon-medium', effort: 'medium' });
+    expect(model(env.org, 'main/h-default')).toMatchObject({ engineKind: 'codex-app-server', model: 'projectWorker' });
+    expect(readFileSync(env.configFile, 'utf8')).not.toContain('gemini-4-neon-medium');
+  });
 
-      // Restart preserves both inherited and pinned members deterministically!
-      const restarted = await env.restart();
-      expect(restarted.models.list().find((m) => m.agentId === 'core/h-default')).toMatchObject({
-        engineKind: 'agy-acp', model: 'gemini-4-hydrogen-low', effort: 'low',
-      });
-      expect(restarted.models.list().find((m) => m.agentId === 'core/h-persist')).toMatchObject({
-        engineKind: 'agy-acp',
-        model: 'gemini-4-carbon-high',
-        effort: 'high',
-      });
-      expect(restarted.models.list().find((m) => m.agentId === 'core/h-pin')).toMatchObject({
-        engineKind: 'agy-acp',
-        model: 'gemini-4-neon-medium',
-        effort: 'medium',
-      });
-    });
-
-    it('[P1-7] prevents legacy DB actor model switches from leaking into YAML after upgrade and keeps defaults.worker={} default promote free of ephemeral adapter pinning', async () => {
-      // 1) Old DB upgrade: pre-M2 actor model switch stored with modelInput + userSelected=false + NO runtimeOverride
-      {
-        const env = makeGitWorkspace();
-        const legacyBinding = {
-          engineKind: 'agy-acp',
-          model: 'gemini-4-carbon-medium',
-          effort: 'medium',
-          modelInput: { engineKind: 'agy-acp', model: 'gemini-4-carbon-medium', effort: 'medium' },
-          userSelected: false,
-        };
-        // Overwrite SQLite row directly to simulate a pre-M2 upgraded database!
-        env.org.store.upsertAgentRuntimeBinding('cli/pm', legacyBinding);
-        const restarted = await env.restart();
-        const cliPm = restarted.store.getPrincipal('cli/pm')!;
-        const chief = restarted.store.getPrincipal('chief')!;
-
-        // Trigger projectChanged & team.configure on `cli` (which has NO declared `pm` in YAML!)
-        restarted.topologyManager.createWorker(cliPm, 'add-cli-upg', { agentId: 'cli/upg' });
-        restarted.team.configure(chief, 'rename-cli-upg', 'projects: { cli: { name: CliUpgraded } }', false);
-
-        const parsed = YAML.parse(readFileSync(env.configFile, 'utf8')) as {
-          projects: { cli: { pm?: unknown; workers?: Record<string, unknown> } };
-        };
-        expect(parsed.projects.cli.pm).toBeUndefined();
-        expect(readFileSync(env.configFile, 'utf8')).not.toContain('gemini-4-carbon-medium');
-        // SQLite runtime override stays intact until explicitly inherited
-        expect(restarted.models.list().find((m) => m.agentId === 'cli/pm')?.model).toBe('gemini-4-carbon-medium');
-      }
-
-      // 2) Empty `defaults.worker: {}` with no project worker template + cross-engine promote!
-      {
-        const env = makeGitWorkspace({
-          yaml: ['defaults:', '  worker: {}', 'projects:', '  core:', '    rootDir: .', '    focusPaths: [packages/core]'].join('\n') + '\n',
-        });
-        const chief = env.org.store.getPrincipal('chief')!;
-        const pm = env.org.store.getPrincipal('core/pm')!;
-        const wave = env.org.store.createWave({ goal: 'empty defaults worker promote' });
-
-        env.org.ensureRequestedWorkers(wave.waveId, pm, ['core/cross-def', 'core/cross-pin'], {
-          'core/cross-def': { engineKind: 'agy-acp', model: 'gemini-4-neon-low', effort: 'low' },
-          'core/cross-pin': { engineKind: 'agy-acp', model: 'gemini-4-carbon-high', effort: 'high' },
-        });
-
-        env.org.team.configure(chief, 'members', JSON.stringify({ projects: { core: { workers: {
-          'cross-def': {}, 'cross-pin': { adapter: 'agy-acp', model: 'gemini-4-carbon-high', effort: 'high' },
-        } } } }), false);
-        const parsed = YAML.parse(readFileSync(env.configFile, 'utf8')) as {
-          defaults: { worker: Record<string, unknown> };
-          projects: { core: { workers: Record<string, Record<string, unknown>> } };
-        };
-        expect(parsed.defaults.worker).toEqual({});
-        expect(parsed.projects.core.workers['cross-def']).toEqual({});
-        expect(parsed.projects.core.workers['cross-pin']).toEqual({
-          adapter: 'agy-acp',
-          model: 'gemini-4-carbon-high',
-          effort: 'high',
-        });
-        // Default promoted worker adopts workspace fallback (`codex-app-server`), NOT ephemeral `agy-acp`!
-        expect(env.org.models.list().find((m) => m.agentId === 'core/cross-def')?.engineKind).toBe('codex-app-server');
-        expect(env.org.models.list().find((m) => m.agentId === 'core/cross-pin')).toMatchObject({
-          engineKind: 'agy-acp',
-          model: 'gemini-4-carbon-high',
-        });
-
-        // Survives team.configure and restart without leaking!
-        env.org.team.configure(chief, 'rename-empty-def', 'projects: { core: { name: CoreEmptyDef } }', false);
-        const restarted = await env.restart();
-        const parsedAfter = YAML.parse(readFileSync(env.configFile, 'utf8')) as {
-          projects: { core: { workers: Record<string, Record<string, unknown>> } };
-        };
-        expect(parsedAfter.projects.core.workers['cross-def']).toEqual({});
-        expect(restarted.models.list().find((m) => m.agentId === 'core/cross-def')?.engineKind).toBe('codex-app-server');
-      }
-    });
-
-    it('[R3-NEW-P1-2] rolls back on-disk YAML byte-for-byte when config.fingerprint write throws SQLITE_BUSY during team.configure', () => {
-      const env = makeGitWorkspace();
-      const chief = env.org.store.getPrincipal('chief')!;
-      const yamlBefore = readFileSync(env.configFile, 'utf8');
-      const fpBefore = env.org.store.getSetting<string>('config.fingerprint');
-      const cfgVersionBefore = env.org.store.getSetting<number>('config.version');
-
-      const patchYaml = 'projects: { core: { name: NewName } }';
-
-      // Preview first so apply matches expected preview fingerprint
-      env.org.team.configure(chief, 'r4-p12-preview', patchYaml, true);
-
-      // Inject SQLITE_BUSY strictly on the post-replaceConfig `config.fingerprint` write!
-      const origSetSetting = env.org.store.setSetting.bind(env.org.store);
-      let fpWriteCount = 0;
-      env.org.store.setSetting = (key, value) => {
-        if (key === 'config.fingerprint') {
-          fpWriteCount++;
-          // 1st call is inside installTeam (old fingerprint); 2nd call is immediately after replaceConfig(file, content)!
-          if (fpWriteCount === 2) {
-            throw new Error('SQLITE_BUSY: database is locked on config.fingerprint');
-          }
-        }
-        return origSetSetting(key, value);
-      };
-
-      try {
-        expect(() => env.org.team.configure(chief, 'r4-p12-apply', patchYaml, false)).toThrow(/SQLITE_BUSY/);
-      } finally {
-        env.org.store.setSetting = origSetSetting;
-      }
-
-      expect(fpWriteCount).toBe(2);
-      // Disk YAML MUST be byte-for-byte identical to before, AND DB + runtime config MUST NOT diverge!
-      expect(readFileSync(env.configFile, 'utf8')).toBe(yamlBefore);
-      expect(env.org.store.getSetting<string>('config.fingerprint')).toBe(fpBefore);
-      expect(env.org.store.getSetting<number>('config.version')).toBe(cfgVersionBefore);
-    });
+  it('puts the configuration file back byte for byte when the preset change cannot be recorded', () => {
+    const env = makeGitWorkspace();
+    const before = readFileSync(env.configFile, 'utf8');
+    const profiles = env.org.models.profiles();
+    const setSetting = env.org.store.setSetting.bind(env.org.store);
+    let writes = 0;
+    // The write of the new configuration, right after the file has been replaced.
+    env.org.store.setSetting = (key, value) => {
+      if (key === 'config' && ++writes === 1) throw new Error('SQLITE_BUSY: database is locked');
+      return setSetting(key, value);
+    };
+    try {
+      expect(() => env.org.models.refresh(codexPreset)).toThrow(/SQLITE_BUSY/);
+    } finally {
+      env.org.store.setSetting = setSetting;
+    }
+    expect(writes).toBe(1);
+    expect(readFileSync(env.configFile, 'utf8')).toBe(before);
+    expect(env.org.models.profiles()).toEqual(profiles);
+    expect(env.org.store.getSetting<{ engines?: unknown }>('config')?.engines).toEqual(env.org.config.engines);
+    // Tried again, it goes through.
+    env.org.models.refresh(codexPreset);
+    expect(env.org.models.profiles().codex).toMatchObject({ model: 'gpt-next', effort: 'medium' });
+  });
 });

@@ -433,15 +433,15 @@ async function upgrade() {
   const dest = 'source' in input && mode !== 'local' ? deployment(input.source) : undefined;
   if (mode !== 'local' && !dest) throw new Error('请先在本机配置当前仓库的 deploy.json');
   const start = dest && mode === 'full' ? baseline(dest.source) : undefined;
-  if (dest && start && 'source' in input) reviewPublication(dest, start, input.baseline);
+  if (dest && start) reviewPublication(dest, start);
   const target = prepare(input, report, dest);
   target.verify();
   let authorized = target.verify;
   if (dest && target.bundle && 'source' in input) {
     authorized = () => {
       const current = preferences(input.source, input.workspace);
-      if (!current.enabled || current.key !== (input.targetKey ?? targetKey(dest, input.workspace ?? '')) ||
-          (input.automatic && !current.automatic)) throw new Error('部署设置已更改，本次未继续发布');
+      if (!current.enabled || current.key !== (input.targetKey ?? targetKey(dest, input.workspace ?? '')))
+        throw new Error('部署设置已更改，本次未继续发布');
       target.verify();
     };
     authorized();
@@ -450,7 +450,7 @@ async function upgrade() {
     authorized();
     if (start) {
       report('publish', '正在检查待发布文件、提交并推送 GitHub');
-      progress.commit = publish(dest, start, authorized, target.version, input.baseline);
+      progress.commit = publish(dest, start, authorized, target.version);
     }
   }
   if (!target.local) {

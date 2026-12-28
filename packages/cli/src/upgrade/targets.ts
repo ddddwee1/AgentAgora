@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { atomicFile, homePath } from './state.js';
+import { homePath } from './state.js';
 
 export const modes = ['full', 'local', 'remote'] as const;
 export type UpgradeMode = typeof modes[number];
@@ -44,18 +44,7 @@ export function targetKey(target: Deployment, workspace: string) {
 export function preferences(source?: string, workspace = '') {
   let target: Deployment | undefined;
   try { target = source ? deployment(source) : undefined; }
-  catch { return { enabled: false, automatic: false, problem: '请在本机检查 deploy.json 配置及权限' }; }
-  if (!target) return { enabled: false, automatic: false };
-  const key = targetKey(target, workspace);
-  const path = join(homePath(), 'preferences', key + '.json');
-  let automatic = false;
-  try { automatic = JSON.parse(readFileSync(path, 'utf8')).automatic === true; } catch { /* off by default */ }
-  return { enabled: true, automatic, key, path, site: target.site, destination: target.repository + ' · ' + target.branch };
-}
-
-export function setAutomatic(source: string, workspace: string, automatic: boolean) {
-  const config = preferences(source, workspace);
-  if (!config.path) throw new Error('请先在本机配置部署目标');
-  mkdirSync(join(homePath(), 'preferences'), { mode: 0o700, recursive: true });
-  atomicFile(config.path, { automatic });
+  catch { return { enabled: false, problem: '请在本机检查 deploy.json 配置及权限' }; }
+  if (!target) return { enabled: false };
+  return { enabled: true, key: targetKey(target, workspace), site: target.site, destination: target.repository + ' · ' + target.branch };
 }

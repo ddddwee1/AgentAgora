@@ -91,15 +91,12 @@ describe('step records', () => {
     store.updateAttemptStatus(reconciling.attempt.attemptId, 'needs_reconciliation');
     const unsettled = task('unsettled');
     store.updateExecutionIntent(unsettled.intent.intentId, { status: 'needs_reconciliation' });
-    task('merging');
-    store.createWorktreeOperationIntent({ intentId: 'op', phase: 'executing', operationType: 'merge', worktreeId: 'wt',
-      taskId: 'merging', projectId: 'p', targetDir: '/repo', writeGeneration: 1, holderAgentId: 'p/merging' });
     chat('chat-open', false);
     task('done');
     clock.advance(30 * DAY);
     expect(prune(clock.now())).toBe(6);
     expect(steps('taskId', 'done')).toBe(0);
-    for (const taskId of ['running', 'paused', 'reconciling', 'unsettled', 'merging']) expect(steps('taskId', taskId)).toBe(6);
+    for (const taskId of ['running', 'paused', 'reconciling', 'unsettled']) expect(steps('taskId', taskId)).toBe(6);
     expect(steps('turnId', 'chat-open')).toBe(2);
   });
 
@@ -121,7 +118,7 @@ describe('pruning step records in a workspace', () => {
   it('goes through the whole log while nothing runs, and stops as soon as work starts', async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-prune-')));
     onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
-    writeFileSync(join(dir, 'agora.config.yaml'), ['projects:', '  core:', '    rootDir: .'].join('\n') + '\n');
+    writeFileSync(join(dir, 'agora.config.yaml'), 'version: 1\n');
     git(dir, 'init', '-q', '-b', 'dev');
     git(dir, 'add', '.');
     git(dir, 'commit', '-qm', 'initial');
@@ -134,7 +131,7 @@ describe('pruning step records in a workspace', () => {
     // More records than one window holds.
     for (let n = 0; n < 3; n++) {
       const taskId = 't' + n;
-      store.createTask({ taskId, waveId: 'w', projectId: 'core', title: taskId, assignee: 'core/pm', acceptanceCriteria: 'ok' });
+      store.createTask({ taskId, waveId: 'w', projectId: 'main', title: taskId, assignee: 'chief', acceptanceCriteria: 'ok' });
       for (let i = 0; i < 1500; i++) store.appendEvent('turn.tool_completed', { taskId, turnId: 'turn-' + taskId, toolCallId: 'c' + i });
       store.appendEvent('turn.message_final', { taskId, turnId: 'turn-' + taskId, text: 'done' });
       store.updateTask(taskId, { status: 'succeeded' });

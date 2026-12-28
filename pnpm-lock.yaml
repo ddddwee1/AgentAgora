@@ -181,9 +181,6 @@ importers:
       esbuild:
         specifier: 0.28.2
         version: 0.28.2
-      tsx:
-        specifier: ^4.19.2
-        version: 4.23.16
       typescript:
         specifier: ^5.7.2
         version: 5.9.3
@@ -1536,6 +1533,7 @@ snapshots:
       esbuild: 0.28.2
     optionalDependencies:
       fsevents: 2.3.3
+    optional: true
 
   type-fest@5.10.0:
     dependencies:

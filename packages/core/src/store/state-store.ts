@@ -1,43 +1,34 @@
-import { findPendingMergeReacceptanceForTask } from '../worktree/reacceptance.js';
-import { checkConstraints } from '../reconcile/constraints.js';
-import { KnowledgeEdits } from '../knowledge/edits.js';
 import { visibleReport } from '../report-protocol.js';
 import type { Resource, PoolStatusSnapshot, Task, WorkspaceSnapshot, TurnFinalOutputSummary } from '@agora/protocol';
-import { nativeAllowOptions } from '@agora/protocol';
 import { SqlStore } from './sql-store.js';
-import { openWorktreePredicate } from './schema.js';
 import { IdentityStore } from './identity.js';
 import { TasksStore } from './tasks.js';
 import { DependenciesStore } from './dependencies.js';
 import { ExecutionsStore } from './executions.js';
 import { InteractionsStore } from './interactions.js';
 import { CollaborationStore } from './collaboration.js';
-import { WorktreeStore } from './worktrees.js';
 import { WorkspaceStore } from './workspace.js';
 import { resolveDeliveries, type DeliveryFacts } from './delivery.js';
 import type { StoredTask } from './records.js';
-import type { AutomaticTree } from '../worktree/automatic-tree.js';
 
 export * from './records.js';
 
 /**
- * Records of the steps of a turn: the tools it ran, the locks and intents it took, a check it waited for. Nothing reads
- * them once their task is long over. The conversation stays: messages, final replies, decisions and the course of
+ * Records of the steps of a turn: the tools it ran, the locks and intents it took. Nothing reads them once their task is
+ * long over. The conversation stays: messages, final replies, decisions and the course of
  * tasks and goals.
  */
-export const STEP_EVENTS = ['turn.tool_completed', 'turn.started', 'task.check_waiting', 'directory_lock.acquired',
-  'execution_intent.created', 'resume_intent.created', 'wait_group.updated'] as const;
+export const STEP_EVENTS = ['turn.tool_completed', 'turn.started', 'directory_lock.acquired',
+  'execution_intent.created', 'resume_intent.created', 'wait_group.updated', 'approval.answered'] as const;
 export { computePayloadHash, type WorkspaceStateStoreOptions } from './sql-store.js';
 
 // Domains contribute stateless methods only. They all run on the same connection,
 // transaction stack and event queue. Keep the original prototype API for callers.
 export interface WorkspaceStateStore extends
   IdentityStore, TasksStore, DependenciesStore, ExecutionsStore,
-  InteractionsStore, CollaborationStore, WorkspaceStore, WorktreeStore {}
+  InteractionsStore, CollaborationStore, WorkspaceStore {}
 
 export class WorkspaceStateStore extends SqlStore {
-  private edits?:KnowledgeEdits;
-  get knowledge() { return this.edits ??= new KnowledgeEdits(this.db); }
   /** The last event written before `time`, or 0. */
   lastSeqBefore(time: number): number {
     const row = this.db.prepare('SELECT COALESCE(MAX(workspace_seq), 0) AS seq FROM events WHERE workspace_id = ? AND created_at < ?')
@@ -49,8 +40,7 @@ export class WorkspaceStateStore extends SqlStore {
    * Removes the step records in `(lo, hi]` of the tasks that ended before `before`, and of the turns without a task
    * whose end `ended` holds. A turn ends after its steps: walking down from the newest window, `ended` gathers the turns
    * that ended before `before` in this window and those above it. A task has ended once its status is final and nothing
-   * of it is open: no attempt that runs or waits for reconciliation, no execution intent or worktree operation that is
-   * unsettled. Reads only this window, and the tasks that its records name. Returns how many went.
+   * of it is open: no attempt that runs or waits for reconciliation, no execution intent that is unsettled. Reads only this window, and the tasks that its records name. Returns how many went.
    */
   pruneStepWindow(before: number, lo: number, hi: number, ended: Set<string>): number {
     const types = STEP_EVENTS.map((type) => "'" + type + "'").join(', ');
@@ -67,9 +57,7 @@ export class WorkspaceStateStore extends SqlStore {
         AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.workspace_id = $ws AND a.task_id = t.task_id
           AND a.status NOT IN ('succeeded', 'failed', 'cancelled'))
         AND NOT EXISTS (SELECT 1 FROM execution_intents i WHERE i.workspace_id = $ws AND i.task_id = t.task_id
-          AND i.status NOT IN ('completed', 'reconciled'))
-        AND NOT EXISTS (SELECT 1 FROM worktree_operation_intents w WHERE w.workspace_id = $ws AND w.task_id = t.task_id
-          AND w.${openWorktreePredicate})`)
+          AND i.status NOT IN ('completed', 'reconciled'))`)
       .all({ ws: this.workspaceId, ids: JSON.stringify(named), before }) as { id: string }[]).map((row) => row.id) : []);
     const gone = steps.filter((row) => typeof row.task === 'string' ? over.has(row.task)
       : row.task === null && typeof row.turn === 'string' && ended.has(row.turn)).map((row) => row.seq);
@@ -83,29 +71,28 @@ export class WorkspaceStateStore extends SqlStore {
   resourcePeers?: () => Iterable<WorkspaceStateStore>;
 
   heldResources() {
-    const rows = this.db.prepare(`SELECT s.value, t.task_id, t.assignee, t.project_id, e.status
+    const rows = this.db.prepare(`SELECT s.value, t.task_id, t.assignee, e.status
       FROM workspace_settings s JOIN tasks t ON t.workspace_id=s.workspace_id AND t.task_id=substr(s.key,length('resource:')+1)
       JOIN execution_intents e ON e.workspace_id=t.workspace_id AND e.task_id=t.task_id
       WHERE s.workspace_id=? AND s.key GLOB 'resource:*' AND
         (e.status IN ('pending_dispatch','dispatched') OR
          (e.status='needs_reconciliation' AND e.stop_evidence IN ('unknown','running')))`).all(this.workspaceId);
     return rows.map(r => ({...JSON.parse(String(r.value)) as Resource, taskId:String(r.task_id),
-      assignee:String(r.assignee), projectId:String(r.project_id), uncertain:r.status==='needs_reconciliation'}));
+      assignee:String(r.assignee), uncertain:r.status==='needs_reconciliation'}));
   }
 
   resourceBlocker(task:StoredTask) {
     const request = this.getSetting<Resource>('resource:' + task.taskId);
     if (!request) return;
-    const busy = this.resourceConflict(request,task.taskId,task.projectId);
+    const busy = this.resourceConflict(request,task.taskId);
     if (busy) return {uncertain:busy.uncertain, reason:'等待资源 '+request.name+' · '+busy.owner+(busy.uncertain?' 待核对':' 占用中')};
   }
 
-  resourceConflict(request: Resource, taskId:string, projectId:string) {
+  resourceConflict(request: Resource, taskId:string) {
     for (const peer of this.resourcePeers?.() ?? [this]) {
       const owner = peer.heldResources().find(r => r.name === request.name &&
         (peer !== this || r.taskId !== taskId) && (r.access === 'exclusive' || request.access === 'exclusive'));
-      if (owner) return {owner: peer !== this ? '其他工作区' : owner.projectId===projectId ? owner.assignee : '其他项目',
-        uncertain:owner.uncertain};
+      if (owner) return {owner: peer !== this ? '其他工作区' : owner.assignee, uncertain:owner.uncertain};
     }
   }
 
@@ -116,7 +103,7 @@ export class WorkspaceStateStore extends SqlStore {
     const byId = new Map(tasks.map(t => [t.taskId, t]));
     const facts = new Map<string,DeliveryFacts>();
     for (const t of tasks) facts.set(t.taskId, t.helper ? {requestedBy:byId.get(t.helper.parent)?.assignee} : {});
-    const rows = this.db.prepare(`SELECT a.task_id, a.artifact_id, a.verdict, a.checks_passed, substr(a.evidence,1,180) AS summary,
+    const rows = this.db.prepare(`SELECT a.task_id, a.artifact_id, a.verdict, substr(a.evidence,1,180) AS summary,
         (SELECT value FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='assessment:' || a.attempt_id) AS assessment,
         EXISTS(SELECT 1 FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='localPass:' || a.attempt_id AND value='true') AS local_passed
       FROM artifacts a JOIN tasks t ON a.task_id=t.task_id AND a.workspace_id=t.workspace_id
@@ -137,10 +124,9 @@ export class WorkspaceStateStore extends SqlStore {
       entry.assessment = row.assessment ? JSON.parse(String(row.assessment)) : undefined;
       entry.localPassed=row.local_passed ? true : undefined;
       entry.deliveryState = row.verdict as Task['deliveryState'];
-      entry.checksPassed = row.checks_passed == null ? undefined : !!row.checks_passed;
     }
     for (const {taskId,helper,assignee} of tasks) {
-      if (helper?.action !== 'review' || helper.fix) continue;
+      if (helper?.action !== 'review') continue;
       const parent = byId.get(helper.parent);
       const state = facts.get(taskId)?.deliveryState;
       if (!parent || parent.assignee === assignee || (helper.parentRevision ?? 1) !== parent.revision ||
@@ -153,30 +139,16 @@ export class WorkspaceStateStore extends SqlStore {
   }
 
   // No command handlers or Git probes on the snapshot path.
-  panelFacts(tasks:StoredTask[],active?:(id:string)=>boolean) {
+  panelFacts(tasks:StoredTask[]) {
     const pending=new Map<string,NonNullable<Task['attention']>>();
     const waiting=new Map<string,string[]>();
     const item=(id:string)=>{
       let row=pending.get(id);
-      if (!row) pending.set(id,row={execution:0,worktree:0,verify:false,other:false,inputs:false});
+      if (!row) pending.set(id,row={execution:0,other:false});
       return row;
     };
     for (const i of this.listExecutionIntents({status:'needs_reconciliation'})) item(i.taskId).execution++;
-    for (const op of this.listUnsettledWorktreeOperations()) {
-      if (op.phase!=='unknown' && active?.(op.intentId)) continue;
-      const owner=this.getWorktreeRecord(op.worktreeId)?.taskId;
-      item(op.taskId).worktree++;
-      if (owner && owner!==op.taskId) item(owner).worktree++;
-    }
-    const state=new Set(this.db.prepare("SELECT key FROM workspace_settings WHERE workspace_id=? AND (key GLOB 'mergeReacceptance:*' OR key GLOB 'autoTree:*' OR key GLOB 'userLimits:*')")
-      .all(this.workspaceId).map(r=>String(r.key)));
-    for (const task of tasks) {
-      const id=task.taskId;
-      if ((state.has('mergeReacceptance:'+id)||state.has('autoTree:'+id)) && findPendingMergeReacceptanceForTask(this,task)) item(id).verify=true;
-      if ((state.has('userLimits:'+id) || !['succeeded','cancelled','failed','timed_out'].includes(task.status)) &&
-          checkConstraints(this,task)) item(id).inputs=true;
-      if (task.status==='needs_reconciliation'&&!pending.has(id)) item(id).other=true;
-    }
+    for (const {taskId,status} of tasks) if (status==='needs_reconciliation' && !pending.has(taskId)) item(taskId).other=true;
     const rows=this.db.prepare(`SELECT DISTINCT d.requester_task_id AS id,d.target_task_id AS target
       FROM dependencies d JOIN wait_groups w USING(workspace_id,wait_group_id)
       JOIN tasks t ON t.workspace_id=w.workspace_id AND t.task_id=w.task_id AND w.task_revision=t.revision
@@ -191,17 +163,16 @@ export class WorkspaceStateStore extends SqlStore {
   timeline(taskId:string, before:number) {
     return this.db.prepare(`SELECT workspace_seq AS seq,created_at AS at,event_type AS type,payload_json AS data
       FROM events WHERE workspace_id=? AND json_extract(payload_json,'$.taskId')=? AND workspace_seq<?
-      AND event_type IN ('turn.tool_completed','task.checked','reconciliation.required','reconciliation.evidence_updated',
-        'reconciliation.completed','reconciliation.conflict','worktree.merged','worktree.operation_unknown','worktree.operation_reconciled',
-        'task.constraints_reviewed','task.evidence_linked','task.updated','task.source_read','model.changed')
+      AND event_type IN ('turn.tool_completed','reconciliation.required',
+        'reconciliation.completed','task.evidence_linked','task.updated','task.source_read','model.changed','approval.answered')
       ORDER BY workspace_seq DESC LIMIT 101`).all(this.workspaceId,taskId,before)
       .map(row=>({seq:Number(row.seq),at:Number(row.at),type:String(row.type),data:JSON.parse(String(row.data)) as Record<string,unknown>}));
   }
 
-  /** Captures a consistent point-in-time snapshot (`snapshotSeq = N`) for `agora attach` catch-up. */
+  /** Captures a consistent point-in-time snapshot (`snapshotSeq = N`) for the catch-up of a client that attaches. */
   buildSnapshot(scheduler: PoolStatusSnapshot, residentAgentIds: readonly string[] = [],
     view?: 'tui' | 'refresh', queueReason?: (task:StoredTask)=>string|undefined,
-    resumeOwner?: (task:StoredTask)=>boolean,activeOperation?:(id:string)=>boolean,
+    resumeOwner?: (task:StoredTask)=>boolean,
     heldMembers?:(waveId:string)=>{running:string[];uncertain:string[]}): WorkspaceSnapshot {
     return this.readSnapshot(() => {
       const snapshotSeq = this.getLatestWorkspaceSeq();
@@ -232,7 +203,7 @@ export class WorkspaceStateStore extends SqlStore {
       const artifacts = view ? [] : this.listArtifacts();
       const tasks = this.listTasks();
       const facts = this.deliveryFacts(tasks);
-      const panel=this.panelFacts(tasks,activeOperation);
+      const panel=this.panelFacts(tasks);
       const held = new Set(this.heldResources().map(r => r.taskId));
       const steering = new Set(this.db.prepare(`SELECT DISTINCT a.task_id AS id FROM inbox_deliveries d
         JOIN attempts a ON a.workspace_id=d.workspace_id AND a.attempt_id=d.lease_attempt_id
@@ -242,8 +213,8 @@ export class WorkspaceStateStore extends SqlStore {
       const titles = new Map(this.db.prepare('SELECT wave_id,cancelled_by_user,substr(goal,1,120) AS title FROM waves WHERE workspace_id=?')
         .all(this.workspaceId).map(r=>[String(r.wave_id), {title:String(r.title),cancelled:!!r.cancelled_by_user}]));
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
-        WHERE workspace_id = ? AND (key GLOB 'autoTree:*' OR key GLOB 'usage:*' OR key GLOB 'resource:*'
-          OR key GLOB 'goalControl:*' OR key GLOB 'planningCut:*' OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'engineSwitch:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*' OR key GLOB 'checkResult:*')`).all(this.workspaceId)
+        WHERE workspace_id = ? AND (key GLOB 'usage:*' OR key GLOB 'resource:*'
+          OR key GLOB 'goalControl:*' OR key GLOB 'planningCut:*' OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'engineSwitch:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*')`).all(this.workspaceId)
         .map(row => [String(row.key), JSON.parse(String(row.value)) as unknown]));
       return {
         workspaceId: this.workspaceId,
@@ -307,24 +278,16 @@ export class WorkspaceStateStore extends SqlStore {
           task.engineSwitch = meta.get('engineSwitch:' + task.taskId) as Task['engineSwitch'];
           task.fileCount = meta.get('files:' + task.taskId) as Task['fileCount'];
           task.lastCommand=meta.get('lastCommand:'+task.taskId) as Task['lastCommand'];
-          task.lastCheck = meta.get('checkResult:' + task.taskId) as Task['lastCheck'];
-          const data = meta.get('autoTree:' + task.taskId) as AutomaticTree | undefined;
-          if (!data || typeof data === 'string') return task;
-          return { ...task, worktree: { id: data.id, issue: data.issue,
-            phase: data.approved ? 'approved' : data.verify ? 'verifying' : data.prepared ? 'writing' : 'preparing' } };
+          return task;
         }),
         waitGroups: view ? [] : this.listWaitGroups(),
         dependencies: view ? [] : this.listDependencies().map(({ targetTaskId: _tt, summary: _s, ...d }) => d),
         artifacts,
-        approvals: this.listApprovals(view ? { decisionState: 'pending' } : undefined).map(({ hostSessionId: _h, options, ...a }) =>
-          ({ ...a, allowOptions: nativeAllowOptions(options) })),
         userInputs: this.listUserInputs(view ? { status: 'pending' } : undefined),
         executionIntents: view ? [] : this.listExecutionIntents(),
         messages: view ? [] : this.listChannelMessages(undefined, 500),
         recentTurnOutputs,
         principals: this.listPrincipals(),
-        projectIds:this.listProjects('active').map(p=>p.projectId),
-        projects: view ? [] : this.listProjects(),
         residentAgentIds: [...residentAgentIds],
       };
     });
@@ -334,7 +297,7 @@ export class WorkspaceStateStore extends SqlStore {
 
 for (const domain of [
   IdentityStore, TasksStore, DependenciesStore, ExecutionsStore,
-  InteractionsStore, CollaborationStore, WorkspaceStore, WorktreeStore,
+  InteractionsStore, CollaborationStore, WorkspaceStore,
 ]) {
   for (const key of Object.getOwnPropertyNames(domain.prototype)) {
     if (key === 'constructor') continue;

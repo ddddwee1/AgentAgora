@@ -4,28 +4,16 @@ export function sectionOf(t) {
   if (t.attention) return 'attention';
   if (t.replacedBy || t.status === 'cancelled') return 'closed';
   if (['failed','timed_out','awaiting_human','needs_reconciliation','awaiting_review'].includes(t.status) ||
-      t.checksPassed === false || t.assessment?.some(v => v !== 'passed')) return 'attention';
+      t.assessment?.some(v => v !== 'passed')) return 'attention';
   if (t.status === 'running') return 'running';
   return t.status === 'succeeded' ? 'closed' : 'waiting';
-}
-
-// The roster stream can interleave projects. Keep the host's order within each group.
-export function rosterGroups(nodes) {
-  const groups = new Map([['', []]]);
-  for (const node of nodes) {
-    const key = node.projectId || '';
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(node);
-  }
-  return groups;
 }
 
 // Outcomes stay visible in history, but only open requests should summon the user.
 export function taskTone(t) {
   switch (sectionOf(t)) {
     case 'attention':
-      return t.status === 'failed' || t.status === 'timed_out' || t.checksPassed === false ||
-        t.assessment?.includes('failed') ? 'danger' : 'warn';
+      return t.status === 'failed' || t.status === 'timed_out' || t.assessment?.includes('failed') ? 'danger' : 'warn';
     case 'running': return 'good';
     default: return '';
   }
@@ -154,15 +142,6 @@ export function sameTitle(goal = '', task = '') {
   return a === b || start(a, b) || start(b, a);
 }
 
-// Who asks, and the rest of the request word for word. Only the opening `member · ` is taken off: a command of several
-// lines may hold any words, so nothing else of it is read as a label.
-export function approvalParts(summary = '', members = []) {
-  const [first = '', ...rest] = String(summary).split('\n');
-  const parts = first.split(' · ');
-  const member = parts.length > 1 && members.includes(parts[0]) ? parts.shift() : '';
-  return { member, text: [parts.join(' · '), ...rest].join('\n') };
-}
-
 // The indentation is delegation. Waits are separate links, including links to
 // tasks that are not on this page. A cycle in a stale snapshot must not hide it.
 export function executionTree(tasks) {
@@ -184,6 +163,5 @@ export function executionTree(tasks) {
 
 export function riskLabel(t) {
   const r = t.attention;
-  return r ? [r.execution && '旧执行待核对 ×' + r.execution, r.worktree && '工作副本待核对 ×' + r.worktree,
-    r.verify && '合并版本待复验', r.inputs && '需在本机核对用户补充', r.other && '待核对'].filter(Boolean).join(' · ') : '';
+  return r ? [r.execution && '执行中断，待确认停止 ×' + r.execution, r.other && '待确认停止'].filter(Boolean).join(' · ') : '';
 }

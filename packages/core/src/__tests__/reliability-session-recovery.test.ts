@@ -1,22 +1,22 @@
-import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { DaemonRpcRequestSchema, ReconcileExecuteParamsSchema } from '@agora/protocol';
-import { getExecutionIntentMetadata } from '../index.js';
-import { makeGitWorkspace, makeSimpleEnv, expectErrorCode } from './reliability-fixtures.js';
+import { addMembers } from '../org/staffing.js';
+import { addWorker, makeGitWorkspace, makeSimpleEnv } from './reliability-fixtures.js';
+
+const metadata = (env: ReturnType<typeof makeSimpleEnv>, intentId: string) => env.orch.store.getSetting('executionIntentMeta:' + intentId);
 
 describe('session recovery', () => {
-    it('retires ephemeral workers online on reconciliation.completed', async () => {
+    it('retires temporary members online on reconciliation.completed', async () => {
       const env = makeSimpleEnv();
       const wave1 = env.orch.store.createWave({ waveId: 'wv-rec-1', goal: 'online retire' });
-      env.orch.ensureRequestedWorkers(wave1.waveId, env.p1Pm, ['p1/temp1']);
+      addMembers(env.orch, wave1.waveId, [{ id: 'main/temp1', model: { engineKind: 'scripted-mock' } }]);
       const task1 = env.orch.store.createTask({
         taskId: 't-rec-1',
         waveId: wave1.waveId,
-        projectId: 'p1',
+        projectId: 'main',
         title: 'Crash task',
-        assignee: 'p1/temp1',
+        assignee: 'main/temp1',
         acceptanceCriteria: 'ok',
-        targetDir: join(env.dir, 'p1'),
+        targetDir: env.projectDir,
       });
 
       env.setTurnHandler(async (ctx) => {
@@ -35,22 +35,14 @@ describe('session recovery', () => {
       const res = await env.orch.dispatchTaskAttempt(task1.taskId, { prompt: 'do work' });
       expect(res.executionIntent.status).toBe('needs_reconciliation');
 
-      // Cancel wave: ephemeral worker MUST stay active while reconciliation intent is unresolved!
+      // Cancel wave: the temporary member MUST stay active while reconciliation intent is unresolved!
       env.orch.store.updateWave(wave1.waveId, { status: 'cancelled', cancelledByUser: true });
       env.orch.retireTemporary(wave1.waveId);
-      expect(env.orch.store.getPrincipal('p1/temp1')?.active).toBe(true);
+      expect(env.orch.store.getPrincipal('main/temp1')?.active).toBe(true);
 
-      // Observe stopped_clean -> reconcile(abort) emits `reconciliation.completed` -> online microtask retires p1/temp1!
-      env.orch.reconciliationManager.reconcile('user:op', 'obs-1', {
-        intentId: res.executionIntent.intentId,
-        action: 'observe',
-        confirmedStopEvidence: 'stopped_clean',
-      });
-      env.orch.reconciliationManager.reconcile('user:op', 'abort-1', {
-        intentId: res.executionIntent.intentId,
-        action: 'abort',
-        expectedWriteGeneration: res.executionIntent.writeGeneration,
-      });
+      // The user confirms the stop -> `reconciliation.completed` -> online microtask retires main/temp1!
+      await expect(env.orch.reconciliationManager.confirmStopped('user:op', 'confirm-1', task1.taskId))
+        .resolves.toEqual({ taskId: task1.taskId, status: 'cancelled' });
 
       // Flush microtask queue
       await Promise.resolve();
@@ -58,19 +50,19 @@ describe('session recovery', () => {
 
       const completedEvents = env.orch.store.listEventsAfter(0).filter((e) => e.eventType === 'reconciliation.completed');
       expect(completedEvents.length).toBeGreaterThanOrEqual(1);
-      expect(env.orch.store.getPrincipal('p1/temp1')).toMatchObject({ active: false, generation: 2 });
+      expect(env.orch.store.getPrincipal('main/temp1')).toMatchObject({ active: false, generation: 2 });
     });
 
     it('[P1-4] cleans up lock, busy session, concurrency slot, task status, and inbox leases when prompt builder throws after claim', async () => {
       const env = makeSimpleEnv();
       const wave = env.orch.store.createWave({ waveId: 'wv-p14', goal: 'prompt throw cleanup' });
-      const targetDir = join(env.dir, 'p1');
+      const targetDir = env.projectDir;
       const task = env.orch.store.createTask({
-        taskId: 't-p14', waveId: wave.waveId, projectId: 'p1', title: 'Prompt throw', assignee: 'p1/w1',
+        taskId: 't-p14', waveId: wave.waveId, projectId: 'main', title: 'Prompt throw', assignee: 'w1',
         acceptanceCriteria: 'ok', targetDir,
       });
 
-      const sent = await env.orch.intervene('user:op', 'p1/w1', 'deliver-after-prompt-throw');
+      const sent = await env.orch.intervene('user:op', 'w1', 'deliver-after-prompt-throw');
       await expect(
         env.orch.dispatchTaskAttempt(task.taskId, {
           prompt: () => {
@@ -81,10 +73,10 @@ describe('session recovery', () => {
 
       // Immediately after throw (NO restart!): lock, session, slot, task status, and inbox MUST all be cleanly restored!
       expect(env.orch.lockManager.inspect(targetDir)).toBeNull();
-      expect(env.orch.isAgentBusy('p1/w1')).toBe(false);
+      expect(env.orch.isAgentBusy('w1')).toBe(false);
       expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
       expect(env.orch.store.getTask(task.taskId)?.status).toBe('ready');
-      expect(env.orch.store.getInboxDelivery(sent.messageId, 'p1/w1')).toMatchObject({
+      expect(env.orch.store.getInboxDelivery(sent.messageId, 'w1')).toMatchObject({
         status: 'queued',
         turnLease: null,
       });
@@ -98,101 +90,42 @@ describe('session recovery', () => {
       const ok = await env.orch.dispatchTaskAttempt(task.taskId, { prompt: 'second-try' });
       expect(ok.terminalEvent.type).toBe('turn.completed');
       expect(seen.at(-1)).toContain('deliver-after-prompt-throw');
-      expect(env.orch.store.getInboxDelivery(sent.messageId, 'p1/w1')?.status).toBe('confirmed');
+      expect(env.orch.store.getInboxDelivery(sent.messageId, 'w1')?.status).toBe('confirmed');
     });
 
-    it('[R1-P1-4] rolls back on onWorkerBranchStarted failure AND un-claims resumeIntentId when pre-dispatch prompt throws', async () => {
-      // (1) onWorkerBranchStarted DB write error -> full cleanup, immediate retry without restart succeeds & delivers inbox!
-      {
-        const env = makeSimpleEnv();
-        const wave = env.orch.store.createWave({ waveId: 'wv-p14-branch', goal: 'branch start error' });
-        const task = env.orch.store.createTask({
-          taskId: 't-p14-branch',
-          waveId: wave.waveId,
-          projectId: 'p1',
-          title: 'Branch start fail',
-          assignee: 'p1/w1',
-          acceptanceCriteria: 'ok',
-          targetDir: join(env.dir, 'p1'),
-        });
-        const msg = env.orch.sendChannelMessage({
-          scopeId: 'project:p1',
-          fromActor: 'agent:p1/pm',
-          toAgentId: 'p1/w1',
-          body: '[P14_INBOX_MUST_SURVIVE]',
-        });
-
-        let providerCalls = 0;
-        let seenPrompt = '';
-        env.setTurnHandler(async (ctx) => {
-          providerCalls++;
-          seenPrompt = ctx.prompt;
-          ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ok', timestamp: 1 });
-        });
-
-        const origUpdateWave = env.orch.store.updateWave.bind(env.orch.store);
-        let failedOnce = false;
-        env.orch.store.updateWave = (id, patch) => {
-          if (!failedOnce && patch.activeIntervalStartedAt !== undefined && patch.activeIntervalStartedAt !== null) {
-            failedOnce = true;
-            throw new Error('injected updateWave failure in onWorkerBranchStarted');
-          }
-          return origUpdateWave(id, patch);
-        };
-
-        await expect(env.orch.dispatchTaskAttempt(task.taskId, { prompt: 'work' })).rejects.toThrow(
-          'injected updateWave failure in onWorkerBranchStarted',
-        );
-        env.orch.store.updateWave = origUpdateWave;
-
-        expect(providerCalls).toBe(0);
-        expect(env.orch.store.getTask(task.taskId)?.status).toBe('ready');
-        expect(env.orch.lockManager.inspect(join(env.dir, 'p1'))).toBeNull();
-        expect(env.orch.isAgentBusy('p1/w1')).toBe(false);
-        expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
-        expect(env.orch.waveTracker.getActiveBranchCount(wave.waveId)).toBe(0);
-        expect(env.orch.store.getInboxDelivery(msg.message.messageId, 'p1/w1')?.status).toBe('queued');
-
-        // Retry immediately WITHOUT restart!
-        const retried = await env.orch.dispatchTaskAttempt(task.taskId, { prompt: 'work retry' });
-        expect(retried.terminalEvent.type).toBe('turn.completed');
-        expect(providerCalls).toBe(1);
-        expect(seenPrompt).toContain('[P14_INBOX_MUST_SURVIVE]');
-        expect(env.orch.store.getInboxDelivery(msg.message.messageId, 'p1/w1')?.status).toBe('confirmed');
-      }
-
-      // (2) Dispatch with resumeIntentId when prompt(ctx) throws -> resumeIntent requeued & same ID retry gets full acceptedResults!
+    it('[R1-P1-4] gives a claimed resumption back when the prompt cannot be built, so that the goal goes on', async () => {
+      // Dispatch with resumeIntentId when prompt(ctx) throws -> resumeIntent requeued & same ID retry gets full acceptedResults!
       {
         const env = makeSimpleEnv();
         const wave = env.orch.store.createWave({ waveId: 'wv-p14-res', goal: 'resume rollback' });
         const parentTask = env.orch.store.createTask({
           taskId: 't-p14-parent',
           waveId: wave.waveId,
-          projectId: 'p1',
+          projectId: 'main',
           title: 'Parent task',
-          assignee: 'p1/w1',
+          assignee: 'w1',
           acceptanceCriteria: 'ok',
-          targetDir: join(env.dir, 'p1'),
+          targetDir: env.projectDir,
         });
         const childTask = env.orch.store.createTask({
           taskId: 't-p14-child',
           waveId: wave.waveId,
-          projectId: 'p1',
+          projectId: 'main',
           title: 'Child dep',
-          assignee: 'p1/pm',
+          assignee: 'w2',
           acceptanceCriteria: 'ok',
         });
 
         // Register dependency parent -> child, mark origin turn ended, complete & accept child -> creates queued ResumeIntent!
         env.orch.store.updateTask(parentTask.taskId, { status: 'waiting_dependency' });
-        env.orch.waitGroupEngine.join(parentTask,'turn-parent-orig',[env.orch.store.updateTask(childTask.taskId,{helper:{parent:parentTask.taskId,action:'ask'}})]);
+        env.orch.waitGroupEngine.join(parentTask,'turn-parent-orig',[env.orch.store.updateTask(childTask.taskId,{helper:{parent:parentTask.taskId,action:'review'}})]);
         env.orch.waitGroupEngine.markOriginTurnEnded('turn-parent-orig');
         const childAtt = env.orch.store.createAttempt({
-          taskId: childTask.taskId, taskRevision: childTask.revision, executorAgentId: 'p1/pm', turnId: 'turn-child-1',
+          taskId: childTask.taskId, taskRevision: childTask.revision, executorAgentId: 'w2', turnId: 'turn-child-1',
         });
         env.orch.store.updateAttemptStatus(childAtt.attemptId, 'succeeded');
         const childArt=env.orch.store.createArtifact({taskId:childTask.taskId,attemptId:childAtt.attemptId,
-          kind:'report',versionRef:'child-v1',evidence:'CHILD_ACCEPTED_EVIDENCE',checksPassed:true});
+          kind:'report',versionRef:'child-v1',evidence:'CHILD_ACCEPTED_EVIDENCE'});
         env.orch.store.markArtifactDelivered(childArt.artifactId);
         env.orch.store.updateTask(childTask.taskId,{status:'succeeded'});
         env.orch.waitGroupEngine.onTargetTaskSucceeded(childTask.taskId);
@@ -215,7 +148,7 @@ describe('session recovery', () => {
         // ResumeIntent MUST be atomically restored to `queued` (NOT stuck `claimed`)!
         expect(env.orch.store.getResumeIntent(ri.intentId)?.status).toBe('queued');
         expect(env.orch.store.getTask(parentTask.taskId)?.status).toBe('ready');
-        expect(env.orch.lockManager.inspect(join(env.dir, 'p1'))).toBeNull();
+        expect(env.orch.lockManager.inspect(env.projectDir)).toBeNull();
 
         // Retry via production runWave (which claims the SAME resumeIntentId and builds resume prompt with acceptedResults!)
         let resumedPrompt = '';
@@ -232,7 +165,7 @@ describe('session recovery', () => {
       }
     });
 
-    it('[R2-NEW-P1] transitions turns to unknown on coordination stream exception so a late steer accepted receipt becomes unknown (not leaked leased/running)', async () => {
+    it('[R2-NEW-P1] transitions turns to unknown on a Chief coordination stream exception so a late steer accepted receipt becomes unknown (not leaked leased/running)', async () => {
       const env = makeSimpleEnv();
       const wave = env.orch.store.createWave({ waveId: 'wv-r2-p1', goal: 'late steer race' });
 
@@ -269,15 +202,15 @@ describe('session recovery', () => {
         return lateSteerPromise;
       };
 
-      const coordPromise = env.orch.dispatchCoordinationTurn('p1/pm', {
+      const coordPromise = env.orch.dispatchCoordinationTurn('chief', {
         waveId: wave.waveId,
-        scope: 'project:p1',
+        scope: 'root',
         prompt: '[COORD:STREAM_CRASH]',
       });
       await streamStarted;
 
       // Kick off live intervene steer while coordination turn is running (holds steer-pending lease)
-      const intervenePromise = env.orch.intervene('user:op', 'p1/pm', 'late-steer-body');
+      const intervenePromise = env.orch.intervene('user:op', 'chief', 'late-steer-body');
       await steerCalled;
 
       // Stream throws & exits coordination turn FIRST!
@@ -286,7 +219,7 @@ describe('session recovery', () => {
       env.mock.startTurn = origStartTurn;
 
       // Verify turn exited cleanly BEFORE late steer receipt arrives!
-      expect(env.orch.isAgentBusy('p1/pm')).toBe(false);
+      expect(env.orch.isAgentBusy('chief')).toBe(false);
       const turnAfterThrow = env.orch.store.getTurnRecord(capturedTurnId)!;
       expect(turnAfterThrow.terminalStatus).toBe('unknown');
       expect(turnAfterThrow.endedAt).not.toBeNull();
@@ -302,27 +235,20 @@ describe('session recovery', () => {
       expect(steerRes.outcomeNote).toBeTruthy();
 
       // Assertions: busy=false, turn NOT running, delivery MUST be `unknown` (NEVER `leased`)!
-      expect(env.orch.isAgentBusy('p1/pm')).toBe(false);
+      expect(env.orch.isAgentBusy('chief')).toBe(false);
       expect(env.orch.store.getTurnRecord(capturedTurnId)?.terminalStatus).toBe('unknown');
-      const del = env.orch.store.getInboxDelivery(steerRes.messageId, 'p1/pm')!;
+      const del = env.orch.store.getInboxDelivery(steerRes.messageId, 'chief')!;
       expect(del.status).toBe('unknown');
 
-      // Online public reconcile works immediately WITHOUT restart!
-      const req = env.orch.reconcileInboxDelivery('user:op', 'r2-p1-online-req', {
-        messageId: steerRes.messageId,
-        recipientAgentId: 'p1/pm',
-        action: 'requeue',
-      });
-      expect(req.delivery.status).toBe('queued');
-
-      let deliveredOnNextTurn = '';
+      // Nobody knows whether Chief saw it: it is not handed over a second time.
+      let nextPrompt = '';
       env.setTurnHandler(async (ctx) => {
-        deliveredOnNextTurn = ctx.prompt;
+        nextPrompt = ctx.prompt;
         ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ok', timestamp: 5 });
       });
-      await env.orch.dispatchCoordinationTurn('p1/pm', { waveId: wave.waveId, scope: 'project:p1', prompt: 'next coord' });
-      expect(deliveredOnNextTurn).toContain('late-steer-body');
-      expect(env.orch.store.getInboxDelivery(steerRes.messageId, 'p1/pm')?.status).toBe('confirmed');
+      await env.orch.dispatchCoordinationTurn('chief', { waveId: wave.waveId, scope: 'root', prompt: 'next coord' });
+      expect(nextPrompt).not.toContain('late-steer-body');
+      expect(env.orch.store.getInboxDelivery(steerRes.messageId, 'chief')?.status).toBe('unknown');
     });
 
     it('[R1-P1-4] handles pauseTask during openSession rollback, SQLITE_BUSY rollback retry + slot release, and zero idle billing on activeIntervalStartedAt=null failure', async () => {
@@ -331,19 +257,19 @@ describe('session recovery', () => {
         const env = makeSimpleEnv();
         const wave = env.orch.store.createWave({ waveId: 'wv-r5-p14-pause', goal: 'pause during openSession' });
         const child = env.orch.store.createTask({
-          taskId: 't-r5-p14-child', waveId: wave.waveId, projectId: 'p1', title: 'Child', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'succeeded',
+          taskId: 't-r5-p14-child', waveId: wave.waveId, projectId: 'main', title: 'Child', assignee: 'w1', acceptanceCriteria: 'ok', status: 'succeeded',
         });
-        const childAtt = env.orch.store.createAttempt({ taskId: child.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: 'turn-c1' });
+        const childAtt = env.orch.store.createAttempt({ taskId: child.taskId, taskRevision: 1, executorAgentId: 'w1', turnId: 'turn-c1' });
         env.orch.store.updateAttemptStatus(childAtt.attemptId, 'succeeded');
         const childArt = env.orch.store.createArtifact({
-          taskId: child.taskId, attemptId: childAtt.attemptId, kind: 'report', versionRef: 'v1', evidence: 'R5_PAUSED_CHILD_RESULT', checksPassed: true,
+          taskId: child.taskId, attemptId: childAtt.attemptId, kind: 'report', versionRef: 'v1', evidence: 'R5_PAUSED_CHILD_RESULT',
         });
         env.orch.store.markArtifactDelivered(childArt.artifactId);
 
         const parent = env.orch.store.createTask({
-          taskId: 't-r5-p14-parent', waveId: wave.waveId, projectId: 'p1', title: 'Parent paused', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'running',
+          taskId: 't-r5-p14-parent', waveId: wave.waveId, projectId: 'main', title: 'Parent paused', assignee: 'w1', acceptanceCriteria: 'ok', status: 'running',
         });
-        env.orch.waitGroupEngine.join(parent,'turn-p14-pause-orig',[env.orch.store.updateTask(child.taskId,{helper:{parent:parent.taskId,action:'ask'}})]);
+        env.orch.waitGroupEngine.join(parent,'turn-p14-pause-orig',[env.orch.store.updateTask(child.taskId,{helper:{parent:parent.taskId,action:'review'}})]);
         env.orch.waitGroupEngine.markOriginTurnEnded('turn-p14-pause-orig');
         env.orch.waitGroupEngine.onTargetTaskSucceeded(child.taskId);
         const ri = env.orch.store.listResumeIntents('queued').find((r) => r.taskId === parent.taskId)!;
@@ -394,10 +320,10 @@ describe('session recovery', () => {
         const env = makeSimpleEnv();
         const wave = env.orch.store.createWave({ waveId: 'wv-r5-p14-busy', goal: 'rollback SQLITE_BUSY' });
         const task = env.orch.store.createTask({
-          taskId: 't-r5-p14-busy', waveId: wave.waveId, projectId: 'p1', title: 'Rollback busy', assignee: 'p1/w1', acceptanceCriteria: 'ok', targetDir: join(env.dir, 'p1'),
+          taskId: 't-r5-p14-busy', waveId: wave.waveId, projectId: 'main', title: 'Rollback busy', assignee: 'w1', acceptanceCriteria: 'ok', targetDir: env.projectDir,
         });
         const msg = env.orch.sendChannelMessage({
-          scopeId: 'project:p1', fromActor: 'agent:p1/pm', toAgentId: 'p1/w1', body: '[R5_BUSY_ROLLBACK_MSG]',
+          scopeId: 'project:main', fromActor: 'agent:chief', toAgentId: 'w1', body: '[R5_BUSY_ROLLBACK_MSG]',
         });
 
         const origUpdateEi = env.orch.store.updateExecutionIntent.bind(env.orch.store);
@@ -419,9 +345,9 @@ describe('session recovery', () => {
 
         expect(busyInjections).toBe(1);
         expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
-        expect(env.orch.lockManager.inspect(join(env.dir, 'p1'))).toBeNull();
+        expect(env.orch.lockManager.inspect(env.projectDir)).toBeNull();
         expect(env.orch.store.getTask(task.taskId)?.status).toBe('ready');
-        expect(env.orch.store.getInboxDelivery(msg.message.messageId, 'p1/w1')?.status).toBe('queued');
+        expect(env.orch.store.getInboxDelivery(msg.message.messageId, 'w1')?.status).toBe('queued');
 
         // Immediate retry succeeds cleanly!
         let deliveredPrompt = '';
@@ -436,7 +362,7 @@ describe('session recovery', () => {
 
         // Persistent SQLITE_BUSY (all 3 rollback retries fail) -> concurrency slot STILL unconditionally released in finally!
         const task2 = env.orch.store.createTask({
-          taskId: 't-r5-p14-busy-perm', waveId: wave.waveId, projectId: 'p1', title: 'Perm busy', assignee: 'p1/w1', acceptanceCriteria: 'ok',
+          taskId: 't-r5-p14-busy-perm', waveId: wave.waveId, projectId: 'main', title: 'Perm busy', assignee: 'w1', acceptanceCriteria: 'ok',
         });
         env.orch.store.updateExecutionIntent = (id, patch) => {
           if (patch.status === 'completed') {
@@ -449,7 +375,7 @@ describe('session recovery', () => {
         ).rejects.toThrow(/SQLITE_BUSY/);
         env.orch.store.updateExecutionIntent = origUpdateEi;
         expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
-        expect(env.orch.isAgentBusy('p1/w1')).toBe(false);
+        expect(env.orch.isAgentBusy('w1')).toBe(false);
       }
 
       // (3) activeIntervalStartedAt=null write fails on branch end -> advancing clock 1050ms (> 1000ms limit) while idle MUST NOT bill idle time or exhaust Wave budget!
@@ -460,10 +386,10 @@ describe('session recovery', () => {
           goal: 'zero idle billing',
         });
         const t1 = env.orch.store.createTask({
-          taskId: 't-r5-p14-idle-1', waveId: wave.waveId, projectId: 'p1', title: 'Short active turn', assignee: 'p1/w1', acceptanceCriteria: 'ok',
+          taskId: 't-r5-p14-idle-1', waveId: wave.waveId, projectId: 'main', title: 'Short active turn', assignee: 'w1', acceptanceCriteria: 'ok',
         });
         const t2 = env.orch.store.createTask({
-          taskId: 't-r5-p14-idle-2', waveId: wave.waveId, projectId: 'p1', title: 'Later turn', assignee: 'p1/w1', acceptanceCriteria: 'ok',
+          taskId: 't-r5-p14-idle-2', waveId: wave.waveId, projectId: 'main', title: 'Later turn', assignee: 'w1', acceptanceCriteria: 'ok',
         });
 
         env.setTurnHandler(async (ctx) => {
@@ -497,10 +423,11 @@ describe('session recovery', () => {
         env.orch.store.updateWave = origUpdateWave;
         const summary = env.orch.waveTracker.evaluateWaveSummary(wave.waveId);
         expect(summary.activeDurationMs).toBe(50);
-        expect(env.orch.store.getWave(wave.waveId)).toMatchObject({
-          activeDurationMs: 50,
-          activeIntervalStartedAt: null,
-        });
+        const settled = { activeDurationMs: 50, activeIntervalStartedAt: null };
+        expect(env.orch.store.getWave(wave.waveId)).toMatchObject(settled);
+        // Nor does the time that the Daemon was away count.
+        env.clock.advance(1050);
+        expect((await env.restart()).orch.store.getWave(wave.waveId)).toMatchObject(settled);
       }
     });
 
@@ -508,13 +435,13 @@ describe('session recovery', () => {
       const env = makeSimpleEnv();
       const wave = env.orch.store.createWave({ waveId: 'wv-r6-owner-token', goal: 'session mutex ownerToken' });
       const tA = env.orch.store.createTask({
-        taskId: 't-r6-turnA', waveId: wave.waveId, projectId: 'p1', title: 'Turn A', assignee: 'p1/w1', acceptanceCriteria: 'ok',
+        taskId: 't-r6-turnA', waveId: wave.waveId, projectId: 'main', title: 'Turn A', assignee: 'w1', acceptanceCriteria: 'ok',
       });
       const tB = env.orch.store.createTask({
-        taskId: 't-r6-turnB', waveId: wave.waveId, projectId: 'p1', title: 'Turn B', assignee: 'p1/w1', acceptanceCriteria: 'ok',
+        taskId: 't-r6-turnB', waveId: wave.waveId, projectId: 'main', title: 'Turn B', assignee: 'w1', acceptanceCriteria: 'ok',
       });
       const tC = env.orch.store.createTask({
-        taskId: 't-r6-turnC', waveId: wave.waveId, projectId: 'p1', title: 'Turn C intruder', assignee: 'p1/w1', acceptanceCriteria: 'ok', repoWrite: false,
+        taskId: 't-r6-turnC', waveId: wave.waveId, projectId: 'main', title: 'Turn C intruder', assignee: 'w1', acceptanceCriteria: 'ok', repoWrite: false,
       });
 
       let turnBStartedResolve!: () => void;
@@ -552,8 +479,8 @@ describe('session recovery', () => {
         expect(turnBPromise).toBeTruthy();
 
         // CRITICAL: Turn A's second clearExecution() MUST NOT have cleared Turn B's session mutex or hasActiveTurn!
-        expect(env.orch.isAgentBusy('p1/w1')).toBe(true);
-        const residentB = env.orch.scheduler.listResidentSessions().find((s) => s.agentId === 'p1/w1');
+        expect(env.orch.isAgentBusy('w1')).toBe(true);
+        const residentB = env.orch.scheduler.listResidentSessions().find((s) => s.agentId === 'w1');
         expect(residentB?.hasActiveTurn).toBe(true);
 
         // Concurrent Turn C on the same session MUST be strictly rejected with SESSION_BUSY (429)!
@@ -562,13 +489,13 @@ describe('session recovery', () => {
         ).rejects.toMatchObject({ code: 'SESSION_BUSY', statusCode: 429 });
 
         // Live steer onto Turn B MUST observe Turn B as owning the active session (accepted, NOT unknown)!
-        const steerB = await env.orch.intervene('user:op', 'p1/w1', 'steer-turn-B');
+        const steerB = await env.orch.intervene('user:op', 'w1', 'steer-turn-B');
         expect(steerB.status).toBe('accepted');
 
         // Now let Turn B finish cleanly
         releaseTurnB();
         await turnBPromise;
-        expect(env.orch.isAgentBusy('p1/w1')).toBe(false);
+        expect(env.orch.isAgentBusy('w1')).toBe(false);
         expect(env.orch.scheduler.getStatusSnapshot(env.orch.store).execution.active).toBe(0);
       } finally {
         env.orch.scheduler.reclaimExcessIdleWorkers = origReclaim;
@@ -592,21 +519,21 @@ describe('session recovery', () => {
       env.orch.scheduler.reclaimExcessIdleWorkers = async () => {
         if (!coordHooked) {
           coordHooked = true;
-          coordBPromise = env.orch.dispatchCoordinationTurn('p1/pm', { scope: 'project:p1', prompt: 'coord-B' });
+          coordBPromise = env.orch.dispatchCoordinationTurn('chief', { scope: 'root', prompt: 'coord-B' });
           await coordBStarted;
         }
         return origReclaim();
       };
       try {
-        await env.orch.dispatchCoordinationTurn('p1/pm', { scope: 'project:p1', prompt: 'coord-A' });
+        await env.orch.dispatchCoordinationTurn('chief', { scope: 'root', prompt: 'coord-A' });
         expect(coordHooked).toBe(true);
-        expect(env.orch.isAgentBusy('p1/pm')).toBe(true);
+        expect(env.orch.isAgentBusy('chief')).toBe(true);
         await expect(
-          env.orch.dispatchCoordinationTurn('p1/pm', { scope: 'project:p1', prompt: 'coord-C-intruder' }),
+          env.orch.dispatchCoordinationTurn('chief', { scope: 'root', prompt: 'coord-C-intruder' }),
         ).rejects.toMatchObject({ code: 'SESSION_BUSY', statusCode: 429 });
         releaseCoordB();
         await coordBPromise;
-        expect(env.orch.isAgentBusy('p1/pm')).toBe(false);
+        expect(env.orch.isAgentBusy('chief')).toBe(false);
       } finally {
         env.orch.scheduler.reclaimExcessIdleWorkers = origReclaim;
         releaseCoordB();
@@ -615,13 +542,13 @@ describe('session recovery', () => {
       // Also cover the public `scheduler.onCapacityReleased` trigger: Turn B starts immediately when Turn A releases its slot (before Turn A's finally) and MUST complete as `turn.completed`!
       {
         const tCapA = env.orch.store.createTask({
-          taskId: 't-r6-capA', waveId: wave.waveId, projectId: 'p1', title: 'Cap Turn A', assignee: 'p1/w1', acceptanceCriteria: 'ok',
+          taskId: 't-r6-capA', waveId: wave.waveId, projectId: 'main', title: 'Cap Turn A', assignee: 'w1', acceptanceCriteria: 'ok',
         });
         const tCapB = env.orch.store.createTask({
-          taskId: 't-r6-capB', waveId: wave.waveId, projectId: 'p1', title: 'Cap Turn B', assignee: 'p1/w1', acceptanceCriteria: 'ok',
+          taskId: 't-r6-capB', waveId: wave.waveId, projectId: 'main', title: 'Cap Turn B', assignee: 'w1', acceptanceCriteria: 'ok',
         });
         const tCapC = env.orch.store.createTask({
-          taskId: 't-r6-capC', waveId: wave.waveId, projectId: 'p1', title: 'Cap Turn C', assignee: 'p1/w1', acceptanceCriteria: 'ok', repoWrite: false,
+          taskId: 't-r6-capC', waveId: wave.waveId, projectId: 'main', title: 'Cap Turn C', assignee: 'w1', acceptanceCriteria: 'ok', repoWrite: false,
         });
         let capBStartedResolve!: () => void;
         const capBStarted = new Promise<void>((r) => { capBStartedResolve = r; });
@@ -638,7 +565,7 @@ describe('session recovery', () => {
         let triggeredCap = false;
         const unsubCap = env.orch.scheduler.onCapacityReleased(() => {
           // Ignore the earlier resident-reservation unpin emitted while Turn A is still busy; fire right on Turn A's post-turn capacity release!
-          if (triggeredCap || env.orch.isAgentBusy('p1/w1')) return;
+          if (triggeredCap || env.orch.isAgentBusy('w1')) return;
           triggeredCap = true;
           capBPromise = env.orch.dispatchTaskAttempt(tCapB.taskId, { prompt: 'cap-run-B' });
         });
@@ -650,8 +577,8 @@ describe('session recovery', () => {
           await capBStarted;
 
           // Turn A has fully exited its `finally`; Turn B MUST still own the busy mutex & hasActiveTurn!
-          expect(env.orch.isAgentBusy('p1/w1')).toBe(true);
-          expect(env.orch.scheduler.listResidentSessions().find((s) => s.agentId === 'p1/w1')?.hasActiveTurn).toBe(true);
+          expect(env.orch.isAgentBusy('w1')).toBe(true);
+          expect(env.orch.scheduler.listResidentSessions().find((s) => s.agentId === 'w1')?.hasActiveTurn).toBe(true);
           await expect(
             env.orch.dispatchTaskAttempt(tCapC.taskId, { prompt: 'cap-run-C' }),
           ).rejects.toMatchObject({ code: 'SESSION_BUSY', statusCode: 429 });
@@ -659,7 +586,7 @@ describe('session recovery', () => {
           releaseCapB();
           const resCapB = await capBPromise!;
           expect(resCapB.terminalEvent.type).toBe('turn.completed');
-          expect(env.orch.isAgentBusy('p1/w1')).toBe(false);
+          expect(env.orch.isAgentBusy('w1')).toBe(false);
         } finally {
           unsubCap();
           releaseCapB();
@@ -667,27 +594,27 @@ describe('session recovery', () => {
       }
     });
 
-    it('[R6-NEW-P1-1] strictly validates reconcile.execute action, confirmedStopEvidence, and expectedWriteGeneration at schema and core layers with zero mutation on invalid input', async () => {
+    it('[R6-NEW-P1-1] refuses to confirm the stop of no task or of one without an uncertain execution, records nothing then, and settles what the failed rollback left behind', async () => {
       const env = makeSimpleEnv();
       const wave = env.orch.store.createWave({ waveId: 'wv-r7-rec-val', goal: 'r7 reconcile validation' });
       const child = env.orch.store.createTask({
-        taskId: 't-r7-rv-c', waveId: wave.waveId, projectId: 'p1', title: 'C', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'succeeded',
+        taskId: 't-r7-rv-c', waveId: wave.waveId, projectId: 'main', title: 'C', assignee: 'w1', acceptanceCriteria: 'ok', status: 'succeeded',
       });
-      const cAtt = env.orch.store.createAttempt({ taskId: child.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: 't-rv-c' });
+      const cAtt = env.orch.store.createAttempt({ taskId: child.taskId, taskRevision: 1, executorAgentId: 'w1', turnId: 't-rv-c' });
       env.orch.store.updateAttemptStatus(cAtt.attemptId, 'succeeded');
-      const cArt = env.orch.store.createArtifact({ taskId: child.taskId, attemptId: cAtt.attemptId, kind: 'report', versionRef: 'v1', evidence: 'RV_EV', checksPassed: true });
+      const cArt = env.orch.store.createArtifact({ taskId: child.taskId, attemptId: cAtt.attemptId, kind: 'report', versionRef: 'v1', evidence: 'RV_EV' });
       env.orch.store.markArtifactDelivered(cArt.artifactId);
 
       const task = env.orch.store.createTask({
-        taskId: 't-r7-rv-p', waveId: wave.waveId, projectId: 'p1', title: 'P', assignee: 'p1/w1', acceptanceCriteria: 'ok',
-        status: 'running', targetDir: join(env.dir, 'p1'),
+        taskId: 't-r7-rv-p', waveId: wave.waveId, projectId: 'main', title: 'P', assignee: 'w1', acceptanceCriteria: 'ok',
+        status: 'running', targetDir: env.projectDir,
       });
-      env.orch.waitGroupEngine.join(task,'t-rv-orig',[env.orch.store.updateTask(child.taskId,{helper:{parent:task.taskId,action:'ask'}})]);
+      env.orch.waitGroupEngine.join(task,'t-rv-orig',[env.orch.store.updateTask(child.taskId,{helper:{parent:task.taskId,action:'review'}})]);
       env.orch.waitGroupEngine.markOriginTurnEnded('t-rv-orig');
       env.orch.waitGroupEngine.onTargetTaskSucceeded(child.taskId);
       const ri = env.orch.store.listResumeIntents('queued').find((r) => r.taskId === task.taskId)!;
       const msg = env.orch.sendChannelMessage({
-        scopeId: 'project:p1', fromActor: 'agent:p1/pm', toAgentId: 'p1/w1', body: '[R7_REC_VAL_MSG]',
+        scopeId: 'project:main', fromActor: 'agent:chief', toAgentId: 'w1', body: '[R7_REC_VAL_MSG]',
       });
 
       // Trigger 3x SQLITE_BUSY -> needs_reconciliation(stopped_clean) with protected lock + metadata + claimed resume + leased inbox!
@@ -702,48 +629,30 @@ describe('session recovery', () => {
       env.orch.store.updateExecutionIntent = origUpdateEi;
       const ei = env.orch.store.listExecutionIntents({ taskId: task.taskId, status: 'needs_reconciliation' })[0]!;
 
-      // Layer 1 (Protocol Schema): rejects misspelled action, bad confirmedStopEvidence, non-integer/non-positive expectedWriteGeneration, blank intentId
-      const badPayloads: Array<Record<string, unknown>> = [
-        { intentId: ei.intentId, action: 'retry_clean', expectedWriteGeneration: ei.writeGeneration },
-        { intentId: ei.intentId, action: 'observe', confirmedStopEvidence: 'done' },
-        { intentId: ei.intentId, action: 'retry-clean', expectedWriteGeneration: 1.5 },
-        { intentId: ei.intentId, action: 'retry-clean', expectedWriteGeneration: 0 },
-        { intentId: ei.intentId, action: 'retry-clean', expectedWriteGeneration: -1 },
-        { intentId: ei.intentId, action: 'retry-clean', expectedWriteGeneration: '1' },
-        { intentId: '   ', action: 'retry-clean' },
-      ];
-      for (const bad of badPayloads) {
-        expect(ReconcileExecuteParamsSchema.safeParse(bad).success).toBe(false);
-        expect(DaemonRpcRequestSchema.safeParse({ id: 1, method: 'reconcile.execute', params: bad }).success).toBe(false);
-      }
-
-      // Layer 3 (Core ReconciliationManager.reconcile & reconcileAsync): rejects all invalid inputs with INVALID_INPUT(400) & ZERO state mutation!
-      for (const [idx, bad] of badPayloads.entries()) {
-        expectErrorCode(
-          () => env.orch.reconciliationManager.reconcile('user:op', `r7-bad-sync-${idx}`, bad as never),
-          'INVALID_INPUT',
-        );
-        await expect(
-          env.orch.reconciliationManager.reconcileAsync('user:op', `r7-bad-async-${idx}`, bad as never),
-        ).rejects.toMatchObject({ code: 'INVALID_INPUT', statusCode: 400 });
-      }
-      // Verify ZERO mutation: intent still needs_reconciliation, lock still protected, metadata intact, resume still claimed, inbox still leased!
-      expect(env.orch.store.getExecutionIntent(ei.intentId)?.status).toBe('needs_reconciliation');
+      // A task that is not there, and one without an uncertain execution: refused, and nothing changes.
+      await expect(env.orch.reconciliationManager.confirmStopped('user:op', 'r7-confirm', 'no-such-task'))
+        .rejects.toMatchObject({ code: 'NOT_FOUND', statusCode: 404 });
+      await expect(env.orch.reconciliationManager.confirmStopped('user:op', 'r7-confirm', child.taskId))
+        .rejects.toMatchObject({ code: 'NOTHING_TO_CONFIRM', statusCode: 409 });
+      expect(env.orch.store.getExecutionIntent(ei.intentId)).toMatchObject({ status: 'needs_reconciliation', stopEvidence: 'stopped_clean' });
       expect(env.orch.store.getTask(task.taskId)?.status).toBe('needs_reconciliation');
-      expect(env.orch.lockManager.inspect(join(env.dir, 'p1'))?.status).toBe('reconciliation_protected');
-      expect(getExecutionIntentMetadata(env.orch.store, ei.intentId)).not.toBeNull();
+      expect(env.orch.lockManager.inspect(env.projectDir)?.status).toBe('reconciliation_protected');
+      expect(metadata(env, ei.intentId)).toBeTruthy();
       expect(env.orch.store.getResumeIntent(ri.intentId)?.status).toBe('claimed');
-      expect(env.orch.store.getInboxDelivery(msg.message.messageId, 'p1/w1')?.status).toBe('leased');
+      expect(env.orch.store.getInboxDelivery(msg.message.messageId, 'w1')?.status).toBe('leased');
 
-      // Reusing the SAME commandId with the corrected action='retry-clean' succeeds because validation ran BEFORE idempotency persistence!
-      const recovered = env.orch.reconciliationManager.reconcile('user:op', 'r7-bad-sync-0', {
-        intentId: ei.intentId, action: 'retry-clean', expectedWriteGeneration: ei.writeGeneration,
-      });
-      expect(recovered.lockReleased).toBe(true);
-      expect(recovered.resultingTaskStatus).toBe('ready');
+      // The SAME commandId confirms the real task, because nothing was recorded for the refused ones. The turn never reached
+      // its engine, so the task keeps its revision and everything it was to see is handed over again.
+      await expect(env.orch.reconciliationManager.confirmStopped('user:op', 'r7-confirm', task.taskId))
+        .resolves.toEqual({ taskId: task.taskId, status: 'ready' });
+      expect(env.orch.lockManager.inspect(env.projectDir)).toBeNull();
+      expect(metadata(env, ei.intentId)).toBeUndefined();
       expect(env.orch.store.getTask(task.taskId)?.revision).toBe(1);
       expect(env.orch.store.getResumeIntent(ri.intentId)).toMatchObject({ status: 'queued', taskRevision: 1 });
-      expect(env.orch.store.getInboxDelivery(msg.message.messageId, 'p1/w1')).toMatchObject({ status: 'queued', turnLease: null });
+      expect(env.orch.store.getInboxDelivery(msg.message.messageId, 'w1')).toMatchObject({ status: 'queued', turnLease: null });
+      // Asked again with that commandId, it answers the same and does nothing more.
+      await expect(env.orch.reconciliationManager.confirmStopped('user:op', 'r7-confirm', task.taskId))
+        .resolves.toEqual({ taskId: task.taskId, status: 'ready' });
     });
 });
 
@@ -751,8 +660,9 @@ describe('restart after a crash', () => {
   it('opens a workspace whose task was settled while its turn was still running', async () => {
     const env = makeGitWorkspace();
     const { org } = env;
+    addWorker(org, 'named');
     org.store.createWave({ waveId: 'w', goal: 'g' });
-    org.store.createTask({ taskId: 't', waveId: 'w', projectId: 'core', title: 't', assignee: 'core/named', acceptanceCriteria: 'ok' });
+    org.store.createTask({ taskId: 't', waveId: 'w', projectId: 'main', title: 't', assignee: 'named', acceptanceCriteria: 'ok' });
     await expect(org.dispatchTaskAttempt('t', { prompt: 'go', crashPoint: 'after_dispatch_before_result' })).rejects.toThrow();
     // A required helper failed in the meantime and closed the owner. The daemon died before the owner's turn ended.
     org.store.updateTask('t', { status: 'failed' });
@@ -763,9 +673,9 @@ describe('restart after a crash', () => {
     expect(intent).toMatchObject({ status: 'needs_reconciliation', stopEvidence: 'unknown' });
     // Nobody knows whether the old turn still writes, so the directory stays protected until that is settled.
     expect(store.listDirectoryLocks()).toMatchObject([{ status: 'reconciliation_protected' }]);
-    const { intentId } = intent!;
-    reconciliationManager.reconcile('user:cli', 'seen', { intentId, action: 'observe', confirmedStopEvidence: 'stopped_partial' });
-    expect(reconciliationManager.reconcile('user:cli', 'done', { intentId, action: 'abort' }))
-      .toMatchObject({ lockReleased: true, resultingTaskStatus: 'failed' });
+    // Confirmed, it lets go of the directory and leaves the verdict as it was.
+    await expect(reconciliationManager.confirmStopped('user:cli', 'done', 't')).resolves.toEqual({ taskId: 't', status: 'failed' });
+    expect(store.listDirectoryLocks()).toEqual([]);
+    expect(store.getExecutionIntent(intent!.intentId)).toMatchObject({ status: 'reconciled', stopEvidence: 'stopped_partial' });
   });
 });

@@ -25,11 +25,10 @@ export class RemoteReset {
     const ticket=randomUUID();
     if(!plan.blockers.length) this.offers.set(view,{workspace,principal,ticket,keepConfig,
       expires:Date.now()+5*60_000,confirm:plan.confirm});
-    // Paths, config files, private library content and the actual confirmation digest stay on the device.
-    const {members,waves,tasks,messages,evidence}=plan.stats;
-    return {workspace,keepConfig,stats:{members,waves,tasks,messages,evidence},blockers:plan.blockers,estimatedBytes:plan.estimatedBytes,
-      members:plan.after.members,retained:plan.bindings.filter(b=>b.retained).length,
-      inactive:plan.bindings.filter(b=>!b.retained).length,
+    // Paths, config files and the actual confirmation digest stay on the device.
+    const {members,waves,tasks,messages}=plan.stats;
+    return {workspace,keepConfig,stats:{members,waves,tasks,messages},blockers:plan.blockers,estimatedBytes:plan.estimatedBytes,
+      members:plan.after.members,
       ...(!plan.blockers.length && {ticket})};
   }
 

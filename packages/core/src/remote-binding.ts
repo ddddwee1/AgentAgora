@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { libraryHome as homePath } from './library-registry.js';
+import { libraryHome as homePath } from './knowledge/home.js';
 
 // Both the paired TUI and the daemon use the current, protected device record.
 // Browser names and client-supplied operator IDs are not proof of a pairing.

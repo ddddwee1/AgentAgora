@@ -1,4 +1,4 @@
-import test from 'node:test';
+import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { lexer } from 'marked';
 import { changeSet, changesView, completionNote, createMarkdown } from '../public/markdown.js';

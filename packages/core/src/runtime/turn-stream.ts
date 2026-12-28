@@ -1,4 +1,4 @@
-import type { Assessment, ToolActivity } from '@agora/protocol';
+import { logFailure, type Assessment, type ToolActivity } from '@agora/protocol';
 import { parseReport, ReportDeltas } from '../report-protocol.js';
 import { modelFailure, type Refusal } from '../org/models.js';
 import { engineLabel } from '../org/runtime.js';
@@ -6,11 +6,11 @@ import { recordProgress, operation, toolLabel, failureCategory, gitStage } from 
 import type {
   AgentPrincipal, AgoraEvent, PersistentWorkspaceEvent, TransientStreamDelta, UserInputRecord,
 } from '@agora/protocol';
-import { ApprovalHub, type UserInputPolicy } from '../approvals/approval-hub.js';
 import type { Clock } from '../clock.js';
 import { TurnScheduler } from '../scheduler/turn-scheduler.js';
 import { WorkspaceStateStore } from '../store/state-store.js';
 import type { BoundSessionRecord } from './sessions.js';
+import type { UserInputs } from './user-inputs.js';
 
 export interface OrchestratorSubscriber {
   readonly onPersistentEvent?: (event: PersistentWorkspaceEvent) => void;
@@ -31,7 +31,7 @@ interface TurnServices {
   readonly store: WorkspaceStateStore;
   readonly clock: Clock;
   readonly scheduler: TurnScheduler;
-  readonly approvalHub: ApprovalHub;
+  readonly userInputs: UserInputs;
 }
 
 export { completionLine } from '../report-protocol.js';
@@ -81,9 +81,9 @@ export function turnRecord(bound: BoundSessionRecord, turnId: string, workspaceI
 // Both execution pools share event handling. The caller owns the transaction
 // that commits the terminal record together with its task or coordination side effects.
 export async function consumeTurn(services: TurnServices, stream: AsyncIterable<AgoraEvent>, turn: Turn,
-  subscribers: Set<OrchestratorSubscriber>, policy: UserInputPolicy,
-  approve: (event: Extract<AgoraEvent, { type: 'approval.requested' }>, files: string[]) => Promise<void>) {
-  const { store, scheduler, approvalHub, clock } = services;
+  subscribers: Set<OrchestratorSubscriber>,
+  approve: (event: Extract<AgoraEvent, { type: 'approval.requested' }>, files: string[], execution: Record<string, unknown>) => Promise<void>) {
+  const { store, scheduler, userInputs, clock } = services;
   const { task, turnId, principal, attemptId, bound, startedAt } = turn;
   const { agentId, role } = principal;
   const { hostSessionId, provider } = bound;
@@ -95,7 +95,6 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
   let terminal: AgoraEvent | undefined;
   let lastMessage: string | undefined;
   let deltas: ReportDeltas | undefined;
-  let lessons: string[] = [];
   let confirmed = false;
   let assessment: Assessment[] | undefined;
   let localPassed = false;
@@ -103,7 +102,6 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     if (!task) return raw;
     const review = raw.includes('local_passed') && store.getTask(task.taskId)?.helper?.action === 'review';
     const report = parseReport(raw, task.taskId, review);
-    lessons = report.lessons;
     confirmed = report.confirmed;
     assessment = report.assessment;
     localPassed = !!report.localPassed;
@@ -141,7 +139,6 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     if (ev.type === 'tool.started' || ev.type === 'tool.completed' || ev.type === 'message.delta') {
       lastMessage = undefined;
       if (ev.type !== 'message.delta') deltas = undefined;
-      if (lessons.length) lessons = [];
       confirmed = false;
       localPassed = false;
       assessment=undefined;
@@ -185,17 +182,15 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       store.upsertTurnRecord({ ...record, nativeTurnOrRpcId: ev.nativeTurnOrRpcId ?? null, terminalStatus: 'running', endedAt: null });
       store.appendEvent('turn.started', { ...execution, role, scheduler: scheduler.getStatusSnapshot(store) });
     } else if (ev.type === 'approval.requested') {
-      await approve(ev, approvalFiles(ev, changed));
-    } else if (ev.type === 'approval.resolved') {
-      approvalHub.recordNativeApprovalResolution(ev.ref, ev.deliveryState);
-      const pending = store.listApprovals({ decisionState: 'pending' }).some(a => a.hostSessionId === hostSessionId);
-      scheduler.touchResidentSession(hostSessionId, { hasPendingApproval: pending });
+      // An engine that is gone cannot be answered. Its turn ends on its own.
+      await approve(ev, approvalFiles(ev, changed), context).catch(logFailure('approval', '没能答复引擎的执行申请'));
     } else if (ev.type === 'user_input.requested') {
-      approvalHub.recordUserInputRequest({
+      userInputs.record({
         waveId: turn.waveId ?? null, taskId: task?.taskId ?? attemptId, attemptId, hostSessionId,
         nativeRef: ev.ref, isBlocking: ev.isBlocking, questions: ev.questions, timeoutMs: ev.autoResolutionMs ?? null,
       });
-      if (ev.isBlocking && policy === 'suspend_for_new_attempt') void provider.cancelTurn(hostSessionId, turnId);
+      // The answer goes to the next attempt.
+      if (ev.isBlocking) void provider.cancelTurn(hostSessionId, turnId);
     } else if (ev.type === 'message.final') {
       deltas = undefined;
       lastMessage = reply(ev.text);
@@ -282,7 +277,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       ...(lastMessage && 'finalText' in finalEv && lastMessage === finalEv.finalText ? { mirrorsMessage: true } : {}),
       finalText: 'finalText' in finalEv ? finalEv.finalText ?? '' : '', outcomeUnknown });
   }
-  return { finalEv, outcomeUnknown, issue, persist, lastMessage, lessons, confirmed, assessment, localPassed };
+  return { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment, localPassed };
 }
 
 /** The files that an approval would change, as far as the engine names them. */

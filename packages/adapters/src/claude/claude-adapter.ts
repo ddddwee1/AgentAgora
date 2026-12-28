@@ -74,8 +74,6 @@ interface PendingClaudeRequest extends PendingApprovalBase {
   readonly toolName: string;
   readonly input: JsonObject;
   readonly suggestions: readonly JsonObject[];
-  /** A question to the user, with the text of each question by its id. */
-  readonly questions?: readonly string[];
   /** The tool call it decides. Its result shows that the engine has the answer. */
   readonly toolUseId?: string;
 }
@@ -279,7 +277,7 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
 
   async respondApproval(hostSessionId: string, ref: NativeApprovalRef, decision: ApprovalDecision): Promise<ApprovalDeliveryResult> {
     const found = this.lookupPendingApproval(hostSessionId, ref);
-    if (!found || found.pending.questions) return 'stale';
+    if (!found) return 'stale';
     const choice = typeof decision === 'string' ? decision : decision.optionId;
     const rules = sessionRules(found.pending.toolName, found.pending.suggestions);
     let result: JsonObject;
@@ -290,18 +288,6 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
     else return 'unmatched_option';
     // Kept until the result of its tool call confirms the answer.
     return this.respondPendingApproval(found.session, found.key, found.pending, result, !found.pending.toolUseId);
-  }
-
-  async respondUserInput(hostSessionId: string, ref: NativeApprovalRef, answers: Record<string, string[]>): Promise<ApprovalDeliveryResult> {
-    const found = this.lookupPendingApproval(hostSessionId, ref);
-    if (!found?.pending.questions) return 'stale';
-    const given: Record<string, string> = {};
-    found.pending.questions.forEach((question, index) => {
-      const answer = answers['q' + index] ?? answers[question];
-      if (answer?.length) given[question] = answer.join(', ');
-    });
-    return this.respondPendingApproval(found.session, found.key, found.pending,
-      { behavior: 'allow', updatedInput: { ...found.pending.input, answers: given } }, !found.pending.toolUseId);
   }
 
   protected override beforeCloseTransport(session: ClaudeSessionState): void {
@@ -484,19 +470,13 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
     }
     const ref = makeApprovalRef(session, active.turnId, id);
     const key = requestKey(id);
-    if (toolName === 'AskUserQuestion') {
-      const { questions, texts } = mapQuestions(input);
-      session.pendingApprovals.set(key, { id, turnId: active.turnId, responded: false, toolName, input, suggestions: [], questions: texts,
-        toolUseId: asNonEmptyString(request.tool_use_id) });
-      active.queue.push({ type: 'user_input.requested', hostSessionId: session.hostSessionId, turnId: active.turnId,
-        ref, isBlocking: true, questions, timestamp: Date.now() });
-      return;
-    }
     session.pendingApprovals.set(key, {
       id, turnId: active.turnId, responded: false, toolName, input, suggestions: asRecords(request.permission_suggestions),
       toolUseId: asNonEmptyString(request.tool_use_id),
     });
-    active.queue.push(mapPermissionRequest(request, { hostSessionId: session.hostSessionId, turnId: active.turnId, cwd: session.cwd, ref }));
+    if (toolName === 'AskUserQuestion') active.queue.push({ type: 'user_input.requested', hostSessionId: session.hostSessionId,
+      turnId: active.turnId, ref, isBlocking: true, questions: mapQuestions(input), timestamp: Date.now() });
+    else active.queue.push(mapPermissionRequest(request, { hostSessionId: session.hostSessionId, turnId: active.turnId, cwd: session.cwd, ref }));
   }
 
   /**

@@ -1,10 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { formatAgentActorKey, ResourceSchema, MembersSchema, type AgentPrincipal } from '@agora/protocol';
-import { conflict, deny, invalid, required } from '../support.js';
+import { conflict, deny, invalid, required, validName } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { ModelInput } from './runtime.js';
-import { validName } from './team.js';
-import { canLeadProject, narrowScope } from '../runtime/write-scope.js';
+import { narrowScope } from '../runtime/write-scope.js';
 import { catalogChoice } from './model-directory.js';
 
 export function requestedResource(args: Record<string,unknown>) {
@@ -16,29 +15,54 @@ export function requestedResource(args: Record<string,unknown>) {
 }
 
 // Validate the entire recipient list before the assignment creates temporary members.
-export function selectMembers(org: AgoraOrchestrator, project: string, args: Record<string,unknown>) {
+export function selectMembers(org: AgoraOrchestrator, args: Record<string,unknown>) {
   if (args.agent !== undefined && args.members !== undefined)
     invalid('INVALID_MEMBERS','请选择单一 agent 或 members 列表');
   const parsed = MembersSchema.safeParse(args.agent === undefined ? args.members : [{id:args.agent}]);
-  if (!parsed.success || args.model !== undefined || args.effort !== undefined)
-    invalid('INVALID_MEMBERS','指定 agent 或非空 members 数组，成员可指定 id、adapter、model、effort');
+  if (!parsed.success) invalid('INVALID_MEMBERS','指定 agent 或非空 members 数组，成员可指定 id、adapter、model、effort、text、repoWrite');
+  const prefix = org.store.project.projectId + '/';
   const seen = new Set<string>();
   return parsed.data.map(m => {
     const name = m.id ?? 'helper-' + randomUUID().slice(0,8);
-    const parts = name.split('/');
-    if (parts.length > 2) invalid('INVALID_MEMBER','成员名应为 项目/成员');
-    const projectId = parts.length === 2 ? validName(parts[0]!, 'project') : project;
-    const exact = org.store.getPrincipal(name);
-    const id = ((name === 'chief' && args.action === 'message') || (exact && exact.projectId===projectId)) ? name :
-      projectId + '/' + validName(parts.at(-1)!, 'member');
-    if (args.action !== 'message' && !org.store.getPrincipal(id)?.active &&
-        ['chief','pm'].includes(parts.at(-1)!.toLowerCase()))
-      deny('请指定已有负责人或使用其他临时成员名称');
+    const known = org.store.getPrincipal(name);
+    const id = known ? name : prefix + validName(name.startsWith(prefix) ? name.slice(prefix.length) : name, 'member');
+    if (args.action !== 'message' && (known?.role === 'chief' || id.toLowerCase() === prefix + 'chief'))
+      deny('请指定 Chief 以外的成员');
     if (seen.has(id)) invalid('DUPLICATE_MEMBER','成员重复 ' + id);
     seen.add(id);
     const choice = m.model ? catalogChoice(m.model,org.models.catalogs,m.adapter,m.effort) : m;
     const model = choice.adapter ? {engineKind:choice.adapter, model:choice.model, effort:choice.effort} : undefined;
-    return {id, projectId, model, text:m.text, repoWrite:m.repoWrite};
+    return {id, model, text:m.text, repoWrite:m.repoWrite};
+  });
+}
+
+/** Members join a goal when they are first asked, and leave with it. Checks the whole list before anybody joins. */
+export function addMembers(org: AgoraOrchestrator, waveId: string, members: readonly { readonly id: string; readonly model?: ModelInput }[]) {
+  const { store } = org;
+  const { projectId, rootDir } = store.project;
+  const missing = members.filter(({id, model}) => {
+    const current = store.getPrincipal(id);
+    if (!current || (!current.active && current.tenure === 'ephemeral')) return true;
+    if (current.role !== 'worker' || !current.active) conflict('WORKER_ID_CONFLICT', '成员名 ' + id + ' 已被占用或停用，请换一个名称');
+    if (current.tenure === 'ephemeral' && current.ownerWaveId !== waveId) conflict('WORKER_BUSY', '临时成员已绑定其他目标 ' + id);
+    if (model) requireModel(org, current, model);
+    return false;
+  });
+  if (!missing.length) return;
+  const wave = required(store.getWave(waveId), 'Wave', waveId);
+  if (wave.status !== 'running' || wave.cancelledByUser) conflict('WAVE_INACTIVE', '目标已结束，不能再加入成员');
+  store.transaction(() => {
+    for (const { id: agentId, model } of missing) {
+      const member: AgentPrincipal = {
+        workspaceId: store.workspaceId, agentId, role: 'worker', projectId, generation: (store.getPrincipal(agentId)?.generation ?? 0) + 1,
+        tenure: 'ephemeral', ownerWaveId: waveId, allowedScopes: ['project:' + projectId],
+        fileScope: { projectRoots: [rootDir], sharedReadOnlyDeps: [], runtimeReadOnlyDirs: [], writableRoots: [rootDir] },
+      };
+      const binding = org.resolveMemberModel(member, model);
+      org.registerAgent(member, binding);
+      store.appendEvent('org.worker_created', { agentId, projectId, generation: member.generation, model: binding.model, effort: binding.effort,
+        engineKind: binding.engineKind, principal: { ...member, active: true } });
+    }
   });
 }
 
@@ -49,8 +73,7 @@ export function usesRepository(args:Record<string,unknown>, member?:boolean, inh
   if ((!inherited && args.repoWrite === true) || ((!inherited || args.repoWrite === false) && member === true))
     deny('不能扩大上游任务的仓库写权限');
   const write = inherited && args.repoWrite !== false && member !== false;
-  if (!write && (args.scopeDir !== undefined || args.targetDir !== undefined || args.worktree))
-    deny('使用独立临时目录的任务不能指定写入目录或独立副本');
+  if (!write && args.scopeDir !== undefined) deny('使用独立临时目录的任务不能指定写入目录');
   return write;
 }
 
@@ -67,125 +90,57 @@ export function requireModel(org: AgoraOrchestrator, member: AgentPrincipal, cho
   return { agentId: member.agentId, engineKind: binding.engineKind, model: binding.model, effort: binding.effort };
 }
 
-export function consult(org: AgoraOrchestrator, chief: AgentPrincipal, args: {
-  waveId:string; projectId:string; agentId:string; text:string; model?:ModelInput; itemId?:string;
-  action?:'ask'|'review'; summarize?:boolean; required?:boolean; repoWrite?:boolean;
-}) {
-  if (chief.role !== 'chief') invalid('CHIEF_ONLY','仅 Chief 可直接邀请审阅者');
-  const {store} = org;
-  const {waveId,projectId:id,agentId,model} = args;
-  required(store.getWave(waveId),'Wave',waveId);
-  const pm = org.policyGate.projectCoordinator(id);
-  if (!agentId.startsWith(id + '/') || store.getProject(id)?.status !== 'active')
-    conflict('PROJECT_INACTIVE','请选择活跃项目内的审阅者');
-  if (agentId !== pm.agentId) org.ensureRequestedWorkers(waveId, pm, [agentId], model ? {[agentId]:model} : {}, id);
-  const reviewer = requireModel(org, store.getPrincipal(agentId)!, model);
-  const task = store.createTask({ waveId, projectId: id, assignee: agentId,
-    title: args.text, acceptanceCriteria: args.text, repoWrite: args.repoWrite, required:args.required });
-  // Copy just the explicitly selected revision. The reviewer cannot enumerate the council.
-  const item = args.itemId ? required(store.getBoardItem('council', String(args.itemId)), 'Board item', String(args.itemId)) : null;
-  store.setSetting('consult:' + task.taskId, { reviewer, action:args.action, summarize:args.summarize, item: item && {
-    itemId: item.itemId, revision: item.revision, content: item.content,
-  } });
-  store.appendEvent('org.review_requested', { waveId, taskId: task.taskId, ...reviewer, itemId: item?.itemId, revision: item?.revision });
-  return { task, reviewer };
-}
-
-/** Start the first assignment of a conversation or a coordinator turn.
- * The model uses the same action and recipient shape as a running task. */
+/** Starts the work of a conversation: a task for Chief itself, tasks for members, or opinions that come back to Chief. */
 export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, commandId:string, args:Record<string,unknown>) {
-  const {store,policyGate} = org;
-  const action = args.action;
+  const {store} = org;
+  const {action} = args;
   const resource = requestedResource(args);
-  if (actor.role==='worker' || !['ask','review','delegate'].includes(String(action)) ||
-      (action!=='delegate' && actor.role!=='chief')) deny('当前成员需要在执行任务中协作');
+  if (actor.role!=='chief' || (action!=='review' && action!=='delegate')) deny('当前成员需要在执行任务中协作');
   const text = typeof args.text==='string' ? args.text.trim() : '';
   if (!text) invalid('MISSING_MESSAGE','请提供 text');
-  const id = String(args.projectId ?? actor.projectId ?? '');
-  const projects = store.listProjects('active');
-  const root = store.getSetting<string>('root');
-  const project = id || (projects.length===1 || projects.every(p=>p.rootDir===root) ? projects[0]?.projectId ?? '' : '');
-  if (args.required!==undefined && typeof args.required!=='boolean') invalid('INVALID_REQUIRED','required 应为布尔值');
-  if (args.wait!==undefined && (action!=='ask' || typeof args.wait!=='boolean'))
-    invalid('INVALID_WAIT','普通对话只有 ask 可指定布尔值 wait');
-  if (args.worktree !== undefined && typeof args.worktree !== 'boolean') invalid('INVALID_SCOPE','worktree 应为布尔值');
   const {replayed,result} = store.executeIdempotentCommand({
     actorKey:formatAgentActorKey(actor.agentId),commandId,commandType:'collaborate.start',payload:args,
     handler:()=>{
-      const waveId = org.delegationWave(actor,args.waveId);
-      const wave=required(store.getWave(waveId),'Wave',waveId);
+      const waveId = org.delegationWave(actor);
+      const wave = required(store.getWave(waveId),'Wave',waveId);
       if (wave.cancelledByUser || wave.status!=='running') deny('当前目标不可派单');
-      if (action==='delegate' && args.agent===actor.agentId && actor.role==='chief') {
+      const {projectId, rootDir} = store.project;
+      if (action==='delegate' && args.agent===actor.agentId) {
         // Omitted means coordination with authority to delegate. Explicit
         // false is a user-imposed restriction inherited by all descendants.
         const repoWrite = usesRepository(args);
-        const target = project ? store.getProject(project) : projects.find(p=>p.rootDir===root);
-        if (!org.inChiefChat || !target || !canLeadProject(actor,target) ||
-            args.members || args.team || args.scopeDir || args.targetDir || args.worktree || args.model)
-          deny('请指定有写权限的项目成员');
-        const task=store.createTask({waveId,projectId:target.projectId,assignee:actor.agentId,
-          title:wave.goal,acceptanceCriteria:text,repoWrite,targetDir:args.repoWrite===true ? target.rootDir : null});
+        if (!org.inChiefChat || args.members || args.scopeDir) deny('自己接手时只传 text、resource 和 repoWrite');
+        const task=store.createTask({waveId,projectId,assignee:actor.agentId,
+          title:wave.goal,acceptanceCriteria:text,repoWrite,targetDir:args.repoWrite===true ? rootDir : null});
         store.setSetting('chiefTask:'+task.taskId,true);
         if (resource) store.setSetting('resource:'+task.taskId,resource);
         return {taskIds:[task.taskId],members:[requireModel(org,actor)]};
       }
-      const selected = selectMembers(org,project,args);
-      for (const m of selected) {
-        if (!m.projectId || (id && m.projectId!==id) || store.getProject(m.projectId)?.status!=='active' ||
-            (actor.projectId && actor.projectId!==m.projectId)) deny('请选择获准的活跃项目成员');
+      const selected = selectMembers(org,args);
+      const focus = args.scopeDir===undefined ? undefined : narrowScope([rootDir],String(args.scopeDir));
+      addMembers(org,waveId,selected);
+      const members = selected.map(m=>requireModel(org,store.getPrincipal(m.id)!,m.model));
+      if (action==='review') {
+        const tasks = selected.map((m,i)=>{
+          const goal = (m.text ?? text) + (focus ? '\n关注目录 '+JSON.stringify(focus)+'。' : '');
+          // Chief goes on with what there is, also when an answer fails.
+          const {taskId} = store.createTask({waveId,projectId,assignee:m.id,title:goal,acceptanceCriteria:goal,
+            repoWrite:usesRepository({...args,scopeDir:undefined},m.repoWrite),required:false});
+          store.setSetting('consult:'+taskId,{reviewer:members[i]});
+          store.appendEvent('org.review_requested',{waveId,taskId,...members[i]});
+          return taskId;
+        });
+        return {taskIds:tasks,members};
       }
-      if (action!=='delegate') {
-        if (args.targetDir || (args.scopeDir!==undefined && (action!=='review'||typeof args.scopeDir!=='string')) || args.worktree || args.fix || args.team)
-          deny('咨询和评审只给意见，需要修改请用 delegate');
-        for (const m of selected) {
-          const source = selected[0]!.projectId;
-          if (!policyGate.sharesCheckout(source,m.projectId) &&
-              (args.itemId !== undefined || !store.getPrincipal(m.id)?.active))
-            deny('跨仓请只邀请已有成员，并明确提供获准分享的材料');
-        }
-        // required controls failure accounting. Only an explicit direct-answer
-        // request gives up the conversational Chief's turn after the answers.
-        const purpose = action==='review' ? 'review' : 'ask';
-        const resumeChief = purpose==='review' || args.wait!==false;
-        const reviews = selected.map(m=>consult(org,actor,{waveId,projectId:m.projectId,agentId:m.id,model:m.model,
-          repoWrite:usesRepository({...args,scopeDir:undefined},m.repoWrite),
-          text:(m.text ?? text)+(args.scopeDir===undefined?'':'\n关注目录 '+JSON.stringify(narrowScope([required(store.getProject(m.projectId),'Project',m.projectId).rootDir],String(args.scopeDir)))+'。'),itemId:args.itemId===undefined?undefined:validName(String(args.itemId),'item'),
-          action:purpose,summarize:resumeChief,required:args.required===true}));
-        return {taskIds:reviews.map(r=>r.task.taskId),members:reviews.map(r=>r.reviewer),resumeChief};
-      }
-      if (selected.length > 1 && args.team)
-        invalid('INVALID_ASSIGNMENT','指定随行成员时，请选一名负责人');
-      const assignments = selected.map(member => {
-        const {id:assignee,projectId,model} = member;
-        const repoWrite = usesRepository(args,member.repoWrite);
-        const goal = member.text ?? text;
-        const team = args.team===undefined ? [] : selectMembers(org,projectId,{members:args.team});
-        if (team.some(m=>m.projectId!==projectId)) deny('增员仅限目标项目');
-        if (!store.getPrincipal(assignee)?.active && !team.some(t=>t.id===assignee)) team.push(member);
-        if (team.length) org.ensureRequestedWorkers(waveId,policyGate.projectCoordinator(projectId),
-          team.map(m=>m.id),Object.fromEntries(team.filter(m=>m.model).map(m=>[m.id,m.model!])),projectId);
-        const target = store.getPrincipal(assignee);
-        const entry = store.getProject(projectId)!;
-        if (!target?.active || target.role==='chief' || target.projectId!==projectId ||
-            (target.ownerWaveId && target.ownerWaveId!==waveId) || (target.projectEpoch??1)!==(entry.epoch??1))
-          deny('执行人必须是当前项目和目标的活跃成员');
-        if (args.worktree && (args.scopeDir || args.targetDir)) deny('独立副本不能与目录限制同时指定');
-        if (args.scopeDir !== undefined && (typeof args.scopeDir !== 'string' || !args.scopeDir.trim() || args.targetDir))
-          deny('scopeDir 需要项目内的目录');
-        const targetDir = args.scopeDir ? narrowScope(target.fileScope.writableRoots,String(args.scopeDir)) :
-          typeof args.targetDir==='string' ? args.targetDir : null;
-        if (targetDir && !args.scopeDir && !target.fileScope.writableRoots.includes(targetDir)) deny('目标目录不属于执行人');
-        if (args.acceptor !== undefined) deny('普通交付无需指定验收人，请直接邀请评审者');
-        const criteria=String(args.acceptanceCriteria??goal);
-        const task=store.createTask({waveId,projectId,title:goal,assignee,acceptanceCriteria:criteria,
-          repoWrite,required:args.required!==false,targetDir});
-        if (resource) store.setSetting('resource:'+task.taskId,resource);
-        if (args.scopeDir) store.setSetting('narrowScope:'+task.taskId,targetDir);
-        return {task,member:requireModel(org,target,model)};
+      const tasks = selected.map(m=>{
+        const goal = m.text ?? text;
+        const {taskId} = store.createTask({waveId,projectId,title:goal,assignee:m.id,acceptanceCriteria:goal,
+          repoWrite:usesRepository(args,m.repoWrite),targetDir:focus ?? null});
+        if (resource) store.setSetting('resource:'+taskId,resource);
+        if (focus) store.setSetting('narrowScope:'+taskId,focus);
+        return taskId;
       });
-      const tasks = assignments.map(a=>a.task);
-      org.parallel.allocate(tasks,args.worktree);
-      return {taskIds:tasks.map(t=>t.taskId), members:assignments.map(a=>a.member)};
+      return {taskIds:tasks,members};
     }});
   return {replayed,phase:'assigned',...result};
 }

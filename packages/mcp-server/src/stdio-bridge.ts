@@ -106,7 +106,6 @@ function runBridgeProcess(): void {
   };
 
   const rl = serve(process.stdin, process.stdout, {
-    bridge: true,
     list: async () => (await rpc<{ tools: unknown[] }>('mcp.tools_list', { workspaceId, token })).tools,
     call: async (name, args) => {
       const response = await rpc<{ result: unknown }>('mcp.tools_call', { workspaceId, token, name, arguments: args });

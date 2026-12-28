@@ -1,4 +1,4 @@
-import test from 'node:test';
+import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
@@ -50,7 +50,7 @@ async function setup(t, local = false) {
     base = '127.0.0.1:' + relay.server.address().port;
   }
   await restart();
-  t.after(() => { relay.stop(); admin.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.onTestFinished(() => { relay.stop(); admin.close(); rmSync(dir, { recursive: true, force: true }); });
   async function api(path, body, cookie = '', status = 200, scope = '') {
     const res = await fetch('http://' + base + '/api/' + path, { method: body ? 'POST' : 'GET',
       headers: { origin, cookie, 'x-agora-scope': scope, 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -122,7 +122,7 @@ test('two accounts, three devices and the same share and workspace remain indepe
   await api('logins', undefined, b, 401, scopeA);
   const id = list.find(s => s.device === 'one').id, other = listB[0].id;
   vb.send('watch', { host: id });
-  vb.send('action', { host: id, body: { approvalId: 'approval' } });
+  vb.send('action', { host: id, body: { id: 'foreign', args: ['cancel', 'wave-1'] } });
   vb.send('history', { host: id });
   vb.send('watch', { host: other });
   await waitFor(() => hb.last('watch'));
@@ -198,22 +198,20 @@ test('migration preserves login, retires legacy pairing, and invitation/reset ra
     assert.equal(readFileSync(copy).includes(value), false);
 });
 
-test('a paired CLI stays private until enabled, scopes receipts and approvals, then unpairs', { timeout: 20000 }, async t => {
+test('a paired CLI stays private until enabled, scopes receipts and operators, then unpairs', { timeout: 20000 }, async t => {
   const { api, user, connect, origin, dir } = await setup(t, true);
   const previous = process.env.AGORA_HOME;
   process.env.AGORA_HOME = dir;
   const controller = new AbortController();
   const url = origin.replace(/^http/, 'ws') + '/agent';
-  const calls = [], approvals = [];
+  const calls = [], operators = [];
   const terminal = new RemoteSession({
-    getViewState: () => ({ workspaceId: 'qa', orgNodes: [{ agentId: 'chief' }], lastSeq: 1, tasks: [],
-      pendingApprovals: [{ approvalId: 'qa-approval' }], pendingUserInputs: [] }),
+    getViewState: () => ({ workspaceId: 'qa', orgNodes: [{ agentId: 'chief' }], lastSeq: 1, tasks: [], pendingUserInputs: [] }),
     remoteTranscript: () => ({ lines: [], dividers: [] }),
   }, {
     request: async (method, params) => { calls.push(params); return { claimed: true }; },
-    decideApproval: async value => approvals.push(value),
-  }, async () => ({ ok: true }), url);
-  t.after(() => {
+  }, async (args, agent, operator) => { operators.push(operator); return { ok: true }; }, url);
+  t.onTestFinished(() => {
     controller.abort();
     terminal.disable();
     if (previous === undefined) delete process.env.AGORA_HOME;
@@ -245,28 +243,17 @@ test('a paired CLI stays private until enabled, scopes receipts and approvals, t
   const id = await waitFor(() => browser.last('sessions').list[0]?.id);
   browser.send('watch', { host: id });
   await waitFor(() => browser.last('state'));
-  browser.send('action', { host: id, body: { id: 'decision', approvalId: 'qa-approval', decision: 'deny' } });
-  await waitFor(() => approvals.length);
+  browser.send('action', { host: id, body: { id: 'pause', args: ['pause', 'wave-1'] } });
+  await waitFor(() => operators.length);
+  // The receipt names the pairing, the operation also the browser that sent it.
   assert.match(calls[0].operatorId, /^remote:[0-9a-f]{32}$/);
-  assert.ok(approvals[0].operatorId.startsWith(calls[0].operatorId + ':'));
+  assert.ok(operators[0].startsWith(calls[0].operatorId + ':'));
   assert.throws(() => remoteArgs(['remote', 'unpair']));
-  assert.throws(() => remoteArgs(['prefs','list','--project','api']));
-  assert.throws(() => remoteArgs(['task','inspect','t1']));
-  assert.throws(() => remoteArgs(['reconcile','i','--action','observe','--confirmed-stop','stopped_clean']));
-  assert.throws(() => remoteArgs(['reconcile','i','--action','retry-clean']));
-  const sendPrivate=async (type,key,body)=>{
-    browser.send(type,{host:id,body:{id:key,...body}});
-    return waitFor(()=>browser.last('result')?.body?.id===key && browser.last('result').body);
-  };
-  const prefs=await sendPrivate('history','prefs',{prefs:{projectId:'api',action:'list'}});
-  assert.equal(prefs.ok,true);
-  assert.ok(calls.some(c=>c.request?.projectId==='api' && c.operatorId===calls[0].operatorId));
-  const invalid=await sendPrivate('history','global',{prefs:{projectId:'api',action:'list',global:true}});
-  assert.equal(invalid.ok,false);
-  const denied=await sendPrivate('action','force',{review:{intentId:'i',seen:'a'.repeat(64),action:'observe',confirmedStopEvidence:'stopped_clean'}});
-  assert.equal(denied.ok,false);
-  assert.ok(!calls.some(c=>c.intentId==='i'||(c.request?.global)));
-  assert.ok(!calls.some(c=>c.requestId==='prefs'||c.requestId==='force'));
+  for (const gone of [['prefs','list'],['task','inspect','t1'],['reconcile','i','--action','observe'],['approve','a1'],['worktree','list'],
+    ['setup','--apply'],['wave','status'],['library','sources']])
+    assert.throws(() => remoteArgs(gone), /已移除|交互命令/, gone.join(' '));
+  for (const allowed of [['pause','wave-1'],['resume','task-1'],['cancel','wave-1'],['status'],['commit'],['kb','search','x'],['model']])
+    assert.deepEqual(remoteArgs(allowed), allowed);
   await deviceStatus(url, true);
   await waitFor(() => terminal.snapshot() === 'refused');
   assert.equal(readBinding(origin), undefined);

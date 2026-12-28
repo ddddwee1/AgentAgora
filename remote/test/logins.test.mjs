@@ -1,4 +1,4 @@
-import test from 'node:test';
+import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -38,7 +38,7 @@ test('the relay keeps a record of sign-ins, tells the sharing computer, and name
   const origin = 'https://example.test', sessionFile = join(home, 'sessions.json');
   let relay = createRelay({ origin, config, sessionFile });
   const hosts = [];
-  t.after(() => {
+  t.onTestFinished(() => {
     hosts.forEach((h) => h.disable());
     relay.stop();
     if (previous) process.env.AGORA_HOME = previous;
@@ -57,15 +57,14 @@ test('the relay keeps a record of sign-ins, tells the sharing computer, and name
   const logins = (cookie) => fetch('http://' + base + '/api/logins', { headers: cookie ? { cookie } : {} });
 
   // A computer shares its workspace.
-  const decided = [], executed = [];
+  const executed = [];
   const journal = new WorkspaceStateStore({ workspaceId: 'one', dbPath: ':memory:' });
-  t.after(() => journal.close());
+  t.onTestFinished(() => journal.close());
   const store = {
-    getViewState: () => ({ workspaceId: 'one', orgNodes: [{ agentId: 'chief' }], lastSeq: 1, tasks: [], pendingApprovals: [{ approvalId: 'ap-1' }], pendingUserInputs: [] }),
+    getViewState: () => ({ workspaceId: 'one', orgNodes: [{ agentId: 'chief' }], lastSeq: 1, tasks: [], pendingUserInputs: [] }),
     remoteTranscript: () => ({ lines: [], dividers: [] }),
   };
-  const client = { request: async (method, params) => method === 'remote.receipt' ? journal.remoteReceipt('user:remote', params) : {},
-    decideApproval: async (params) => { decided.push(params); } };
+  const client = { request: async (method, params) => method === 'remote.receipt' ? journal.remoteReceipt('user:remote', params) : {} };
   const connectHost = () => {
     const host = new RemoteSession(store, client, async (args, agent, operator) => { executed.push([args, operator]); return { ok: true }; }, 'ws://' + base + '/agent');
     hosts.push(host);
@@ -109,11 +108,11 @@ test('the relay keeps a record of sign-ins, tells the sharing computer, and name
   const send = (type, body) => viewer.send(JSON.stringify({ type, host: share, body }));
   send('watch', { agent: 'chief', updates: true });
   await waitFor(() => events.find((e) => e.type === 'state'));
-  send('action', { id: 'decide', approvalId: 'ap-1', decision: 'deny' });
-  send('action', { id: 'look', args: ['model', 'list'] });
+  send('action', { id: 'stop', args: ['cancel', 'wave-1'] });
+  send('action', { id: 'look', args: ['model'] });
   await waitFor(() => events.filter((e) => e.type === 'result' && e.body.accepted === undefined).length >= 2);
-  assert.deepEqual(decided, [{ workspaceId: 'one', approvalId: 'ap-1', decision: 'deny', operatorId: 'remote:Chrome·macOS' }]);
-  assert.deepEqual(executed, [[['model', 'list'], 'remote:Chrome·macOS']]);
+  assert.deepEqual(executed.map(([args, operator]) => [args.join(' '), operator]).sort(),
+    [['cancel wave-1', 'remote:Chrome·macOS'], ['model', 'remote:Chrome·macOS']]);
   viewer.close();
 });
 
@@ -126,7 +125,7 @@ test('refusals never push a sign-in out of the record, and only a real address i
   relay.server.listen(0, '127.0.0.1');
   await once(relay.server, 'listening');
   const base = '127.0.0.1:' + relay.server.address().port;
-  t.after(() => { relay.stop(); rmSync(home, { recursive: true, force: true }); });
+  t.onTestFinished(() => { relay.stop(); rmSync(home, { recursive: true, force: true }); });
   const login = (pw, address) => fetch('http://' + base + '/api/login', { method: 'POST',
     headers: { origin, 'content-type': 'application/json', 'cf-connecting-ip': address }, body: JSON.stringify({ username, password: pw }) });
   const signedIn = await login(password, '198.51.100.20');
@@ -145,8 +144,8 @@ test('refusals never push a sign-in out of the record, and only a real address i
   // An IPv4 address written as IPv6 is that IPv4 address.
   assert.equal((await login('wrong', '::FFFF:203.0.113.9')).status, 401);
   assert.equal((await records())[0].address, '203.0.113.9');
-  // A hundred refusals from as many networks, without signing in.
-  for (let i = 0; i < 100; i += 10)
+  // Refusals from fifty more networks, without signing in: more than the record keeps.
+  for (let i = 0; i < 50; i += 10)
     await Promise.all(Array.from({ length: 10 }, (_, j) => login('wrong', '2001:db8:' + (i + j + 1).toString(16) + '::1')));
   const after = await records();
   assert.deepEqual(after.filter((l) => l.ok).map((l) => l.address), ['198.51.100.20']);
@@ -155,7 +154,7 @@ test('refusals never push a sign-in out of the record, and only a real address i
 
 test('the record keeps the order of arrival, and the newest sign-in is the one just made, whatever the clock says', { timeout: 30000 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'agora-order-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  t.onTestFinished(() => rmSync(home, { recursive: true, force: true }));
   const username = 'owner', password = randomKey();
   const config = await credentials(username, password, randomKey());
   const users = auth(config, false, join(home, 'sessions.json'));

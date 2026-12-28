@@ -300,7 +300,7 @@ describe('ClaudeCodeAdapter', () => {
     // No edit reaches the user: the one in the copy is allowed, the others refused, all by the session itself.
     expect(events.filter((e) => e.type === 'approval.requested')).toEqual([]);
     await adapter.closeSession('ws-1:core/a');
-    expect(answers.get('a')).toMatchObject({ behavior: 'deny', message: expect.stringContaining('工作副本') });
+    expect(answers.get('a')).toMatchObject({ behavior: 'deny', message: expect.stringContaining('工作目录') });
     expect(answers.get('d')).toMatchObject({ behavior: 'deny' });
     // The network opens for the session, without asking anybody and without writing the user's settings.
     expect(answers.get('b')).toEqual({ behavior: 'allow', updatedInput: { host: 'example.com' },
@@ -329,10 +329,10 @@ describe('ClaudeCodeAdapter', () => {
     expect(refuse('src/a.ts')).toContain('绝对路径');
     for (const odd of [copy + '/src/../src/a.ts', copy + '//src/a.ts', copy + '/src/a.ts ', copy + '/src/', copy + '/src/cafe\u0301.ts'])
       expect(refuse(odd), odd).toContain('规范');
-    expect(refuse(join(copy, 'x', 'new.txt'))).toContain('工作副本');
-    expect(refuse(join(copy, 'out', 'new.txt'))).toContain('工作副本');
-    expect(refuse(join(copy, 'later'))).toContain('工作副本');
-    expect(refuse(join(copy, 'loop-a'))).toContain('工作副本');
+    expect(refuse(join(copy, 'x', 'new.txt'))).toContain('工作目录');
+    expect(refuse(join(copy, 'out', 'new.txt'))).toContain('工作目录');
+    expect(refuse(join(copy, 'later'))).toContain('工作目录');
+    expect(refuse(join(copy, 'loop-a'))).toContain('工作目录');
     expect(refuse(join(copy, '.git', 'config'))).toContain('Git');
     expect(refuse(join(copy, '.git', 'hooks', 'pre-commit'))).toContain('Git');
     // macOS ignores case by default: `.GIT` is the same folder.
@@ -345,34 +345,6 @@ describe('ClaudeCodeAdapter', () => {
     expect(refusal('Edit', { file_path: join(root, 'copy-link', 'src', 'a.ts') }, copy, [copy])).toBeUndefined();
     expect(gitRules(['/srv/a'])).toEqual(['Edit(**/.[gG][iI][tT])', 'Edit(**/.[gG][iI][tT]/**)',
       'Edit(//srv/a/**/.[gG][iI][tT])', 'Edit(//srv/a/**/.[gG][iI][tT]/**)']);
-  });
-
-  it('asks the user the questions of AskUserQuestion and gives the answers back', async () => {
-    let given: JsonObject | undefined;
-    const input = { questions: [{ question: 'Do you prefer red or blue?', header: 'Color', multiSelect: false,
-      options: [{ label: 'Red', description: 'Choose red.' }, { label: 'Blue', description: 'Choose blue.' }] }] };
-    const { spawnFn } = claudeCli((conn, msg) => {
-      if (isUser(msg)) {
-        conn.send({ type: 'control_request', request_id: 'q-1', request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion',
-          input, tool_use_id: 'toolu_q', requires_user_interaction: true } });
-        (conn as { uuid?: unknown }).uuid = msg.uuid;
-      }
-      if (msg.type === 'control_response') {
-        given = (msg.response as JsonObject).response as JsonObject;
-        conn.send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_q', content: 'Your questions have been answered.' }] }, parent_tool_use_id: null });
-        result(conn, [(conn as { uuid?: string }).uuid!]);
-      }
-    });
-    const adapter = new ClaudeCodeAdapter({ spawnFn, env: {} });
-    await open(adapter);
-    const events = await collect(adapter.startTurn('ws-1:core/a', { turnId: 't1', prompt: 'Ask me.' }), (ev) => {
-      if (ev.type === 'user_input.requested') void adapter.respondUserInput('ws-1:core/a', ev.ref, { q0: ['Blue'] });
-    });
-    expect(events.find((e) => e.type === 'user_input.requested')).toMatchObject({ isBlocking: true,
-      questions: [{ id: 'q0', question: 'Do you prefer red or blue?', header: 'Color', options: [{ label: 'Red' }, { label: 'Blue' }] }] });
-    expect(given).toEqual({ behavior: 'allow', updatedInput: { ...input, answers: { 'Do you prefer red or blue?': 'Blue' } } });
-    expect(events.filter((e) => e.type === 'approval.resolved')).toMatchObject([{ deliveryState: 'engine_confirmed' }]);
-    await adapter.closeSession('ws-1:core/a');
   });
 
   it('keeps one turn open across a message sent while the engine works', async () => {
@@ -411,12 +383,17 @@ describe('ClaudeCodeAdapter', () => {
     await adapter.closeSession('ws-1:core/a');
   });
 
-  it('interrupts a turn, declines its open approvals and drops messages the engine has not read', async () => {
+  it.each([
+    ['an approval', 'Bash', { command: 'rm -rf build' }, { type: 'approval.requested', kind: 'command' }],
+    // The turn ends for a question to the user. The answer goes to the next one.
+    ['a question', 'AskUserQuestion', { questions: [{ question: 'Red or blue?', header: 'Color', options: [{ label: 'Red', description: 'Warm.' }, { label: 'Blue' }] }] },
+      { type: 'user_input.requested', isBlocking: true, questions: [{ id: 'q0', question: 'Red or blue?', header: 'Color', options: [{ label: 'Red', description: 'Warm.' }, { label: 'Blue' }] }] }],
+  ])('interrupts a turn that waits for %s, declines it and drops messages the engine has not read', async (_what, tool, input, asked) => {
     const sent: JsonObject[] = [];
     const { spawnFn } = claudeCli((conn, msg) => {
       sent.push(msg);
-      if (isUser(msg)) conn.send({ type: 'control_request', request_id: 'perm-1', request: { subtype: 'can_use_tool', tool_name: 'Bash',
-        input: { command: 'rm -rf build' }, tool_use_id: 'toolu_1' } });
+      if (isUser(msg)) conn.send({ type: 'control_request', request_id: 'perm-1', request: { subtype: 'can_use_tool', tool_name: tool,
+        input, tool_use_id: 'toolu_1' } });
       if (msg.type === 'control_request' && (msg.request as JsonObject).subtype === 'interrupt') {
         conn.send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { still_queued: [] } } });
         conn.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] }, parent_tool_use_id: null });
@@ -426,8 +403,9 @@ describe('ClaudeCodeAdapter', () => {
     const adapter = new ClaudeCodeAdapter({ spawnFn, env: {} });
     await open(adapter);
     const events = await collect(adapter.startTurn('ws-1:core/a', { turnId: 't1', prompt: 'Clean.' }), (ev) => {
-      if (ev.type === 'approval.requested') void adapter.cancelTurn('ws-1:core/a', 't1');
+      if (ev.type === asked.type) void adapter.cancelTurn('ws-1:core/a', 't1');
     });
+    expect(events.find((ev) => ev.type === asked.type)).toMatchObject(asked);
     expect(sent.find((m) => m.type === 'control_response')).toMatchObject({ response: { request_id: 'perm-1', response: { behavior: 'deny', interrupt: true } } });
     expect(sent.find((m) => m.type === 'control_request' && (m.request as JsonObject).subtype === 'interrupt'))
       .toMatchObject({ request: { subtype: 'interrupt', cancel_queued: true } });

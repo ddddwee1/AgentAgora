@@ -188,6 +188,16 @@ describe('a long reply in the terminal', () => {
     expect(all().split('first part of the reply')).toHaveLength(2);
   });
 
+  it('shows the first of the messages that an earlier page added', () => {
+    const { say, reply, older, store } = transcript();
+    for (let i = 0; i < 90; i++) { say('question ' + i + ' end'); reply('turn-' + i, 'answer ' + i + ' end\n' + lines(6)); }
+    const top = () => Number(/question (\d+) end/.exec(store.getViewState().focusedLines.slice(-20).join('\n'))?.[1]);
+    older(60);
+    const first = top();
+    older(60);
+    expect(top()).toBe(first - 20);
+  });
+
   it('does not skip what leaves the screen while a page is on its way', () => {
     const { say, reply, all, older, store, events } = transcript();
     const add = (i: number) => { say('question ' + i + ' end'); reply('turn-' + i, 'answer ' + i + ' end\n' + lines(6)); };
@@ -199,30 +209,6 @@ describe('a long reply in the terminal', () => {
     const text = all();
     for (let i = 0; i < 90; i++) for (const kind of ['question', 'answer'])
       expect(text.split(kind + ' ' + i + ' end').length, kind + ' ' + i).toBe(2);
-  });
-
-  it('shows the first of the messages that were added', () => {
-    const { say, reply, older, store } = transcript();
-    for (let i = 0; i < 90; i++) { say('question ' + i + ' end'); reply('turn-' + i, 'answer ' + i + ' end\n' + lines(6)); }
-    const top = () => store.getViewState().focusedLines.slice(-20).join('\n');
-    older(60);
-    const first = /question (\d+) end/.exec(top())?.[1];
-    older(60);
-    expect(Number(/question (\d+) end/.exec(top())?.[1])).toBe(Number(first) - 20);
-  });
-
-  it('does not move while it is read and new text arrives', () => {
-    const { say, reply, stream, store } = transcript();
-    for (let i = 0; i < 60; i++) { say('question ' + i); reply('turn-' + i, lines(6, 'answer ' + i + ' line')); }
-    store.scrollViewport(150);
-    const before = store.getViewState().focusedLines.slice(-20);
-    for (let i = 60; i < 90; i++) { say('question ' + i); reply('turn-' + i, lines(6, 'answer ' + i + ' line')); }
-    expect(store.getViewState().focusedLines.slice(-20)).toEqual(before);
-    // A running reply grows past the limit.
-    for (let i = 0; i < 90; i++) stream('long', lines(8, 'part ' + i) + '\n\n');
-    expect(store.getViewState().focusedLines.slice(-20)).toEqual(before);
-    reply('long', Array.from({ length: 90 }, (_, i) => lines(8, 'part ' + i)).join('\n\n'));
-    expect(store.getViewState().focusedLines.slice(-20)).toEqual(before);
   });
 
   it('tells the browser where the rest is', () => {

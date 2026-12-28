@@ -14,7 +14,7 @@ docker exec agent-agora-remote-1 node admin.mjs invite
 2. 在用户电脑上运行 `agora remote pair`，也可在 TUI 打开 Remote，按 `P`。可用 `agora remote pair --name 办公电脑` 指定设备名，默认取本机主机名的第一部分。短码 5 分钟有效。
 3. 在网页「我的设备」输入短码，核对设备名称和短码后批准。再在本机确认站点和账号。配对流程参考 [RFC 8628 的设备授权交互](https://www.rfc-editor.org/rfc/rfc8628.html#section-3.3)，额外要求在本机确认账号。
 4. 在目标 TUI 的 Remote 面板按 `R` 开启分享。手机与电脑均可登录同一站点。停止该 TUI 的分享不影响同账号的其他 TUI。
-5. 用户可运行 `agora remote status` 核对设备，或用 `agora remote unpair` 撤销这台电脑的全部分享。丢失设备时使用网页「设置 → 我的设备」撤销。停用账号或重置密码后需重新配对。
+5. 用户可运行 `agora remote` 核对设备，或用 `agora remote unpair` 撤销这台电脑的全部分享。丢失设备时使用网页「设置 → 我的设备」撤销。停用账号或重置密码后需重新配对。
 
 用户电脑上的凭证保存在 `$AGORA_HOME/operator/remote/`，目录权限 `0700`，文件权限 `0600`。凭证按站点区分，不要复制给其他人。自建站点在运行 CLI 或 TUI 前设置 `AGORA_REMOTE_URL=wss://你的域名/agent`，网页、配对和分享使用同一个站点。
 
@@ -82,4 +82,4 @@ docker cp "agent-agora-remote-1:/var/lib/agora-accounts/$snapshot" "$BACKUP_DIR/
 - 中继按账号、设备和分享编号定位当前连接。用户名和工作区名不参与授权。每次转发核对双方身份与当前订阅。授权和撤销的设计参考 [OWASP WebSocket 指南](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html#message-level-authorization)。
 - 登录会话有效期 8 小时。草稿、通知记录和待发操作只在同一次登录中恢复。断网后原分享恢复可补发，换账号或退出时清除旧状态。两个不同的人不应共用操作系统账号或同一个本机工作区。
 - 每账号最多 16 台有效设备、24 个在线连接。单实例共 96 个已认证连接，另有 32 个待配对位置。会话列表和登录通知只发到本人设备。中继能看到转发内容，不持久化任务和对话。使用者应信任站点运营者。
-- 执行 `pnpm test:remote` 验证双账号同名工作区、消息和审批转发、设备撤销、重连、配对、旧版迁移与恢复。发布前执行 `pnpm verify`。在测试站点用两套独立浏览器登录，实测相互不可见、换号不恢复旧草稿、网页发一条消息只执行一次、撤销一台设备不影响其他设备。
+- 执行 `pnpm test remote/test` 验证双账号同名工作区、消息和答复转发、设备撤销、重连、配对、旧版迁移与恢复。发布前执行 `pnpm verify`。在测试站点用两套独立浏览器登录，实测相互不可见、换号不恢复旧草稿、网页发一条消息只执行一次、撤销一台设备不影响其他设备。

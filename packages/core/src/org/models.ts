@@ -7,15 +7,13 @@ import { readConfig, replaceConfig } from './config-file.js';
 import {
   MAX_YAML_ALIAS_COUNT,
   assertNonTargetFieldsUnchanged,
-  getResolvedPath,
   isPlainRecord,
-  readOwnRecord,
   setYamlPathIsolated,
   yamlText,
 } from './yaml-config.js';
 import {
-  AgentTemplateConfigSchema, CyberPolicySchema, EngineKindSchema, EnginesSchema, ModelScopeSchema, ProductionEngineKindSchema, parseAgoraConfig,
-  type AgoraConfigInput, type Profiles, type AgentPrincipal, type AgentTemplateConfig, type EngineKind, type ProductionEngineKind,
+  CyberPolicySchema, EngineKindSchema, EnginesSchema, ModelChoiceSchema, ModelScopeSchema, ProductionEngineKindSchema, parseAgoraConfig,
+  type AgoraConfigInput, type Profiles, type AgentPrincipal, type EngineKind, type ProductionEngineKind,
   type ModelCatalog, type MemberModel, type ModelChoice, type ModelHold, type ResolvedAgoraConfig, type Task,
 } from '@agora/protocol';
 import { engineLabel, type AgentRuntimeBinding, type MemberRuntime, type ModelInput } from './runtime.js';
@@ -37,26 +35,19 @@ interface ModelRuntime extends MemberRuntime {
 export function workspaceModels(source: unknown, engines: readonly EngineKind[]) {
   const config = parseAgoraConfig(source);
   const raw = source as AgoraConfigInput;
-  // Choose an installed provider only for roles left unspecified by the user.
+  // Choose an installed engine only where the file names none.
   const first = (...kinds: ProductionEngineKind[]) => kinds.find(kind => engines.includes(kind));
   const lead = first('agy-acp', 'codex-app-server', 'claude-code');
   if (!raw?.chief && lead) config.chief.adapter = lead;
-  if (!raw?.defaults?.pm && lead) config.defaults.pm.adapter = lead;
   const worker = first('codex-app-server', 'agy-acp', 'claude-code');
   if (!raw?.defaults?.worker && worker) config.defaults.worker.default!.adapter = worker;
   return config;
 }
 
-function extractModelConfigSource(raw: unknown, projectIds: readonly string[]): Record<string, unknown> {
+/** Only the model fields of a configuration. Another part may be wrong or incomplete while the user edits the file. */
+function modelFields(raw: unknown): Record<string, unknown> {
   if (!isPlainRecord(raw)) return {};
-  const pick = (row: Record<string, unknown>, fields: string[]) =>
-    Object.fromEntries(Object.entries(row).filter(([key, value]) => fields.includes(key) && value !== undefined));
-  const entries = readOwnRecord(raw, 'projects');
-  const projects = Object.fromEntries(projectIds.flatMap(id => {
-    const row = readOwnRecord(entries, id);
-    return row ? [[id, pick(row, ['pm', 'worker', 'workers'])]] : [];
-  }));
-  return { ...pick(raw, ['engines', 'chief', 'defaults']), projects };
+  return Object.fromEntries(['engines', 'chief', 'defaults'].filter(key => raw[key] !== undefined).map(key => [key, raw[key]]));
 }
 
 /** The engine default in `engines` that a provider uses. */
@@ -83,36 +74,21 @@ function refusalChoice(config: ResolvedAgoraConfig) {
 
 export function resolveModel(config: ResolvedAgoraConfig, available: readonly EngineKind[],
   member: AgentPrincipal, input: ModelInput = {}): AgentRuntimeBinding {
-  const project = member.projectId ? config.projects[member.projectId] : undefined;
-  const id = member.agentId;
-  const localId = member.projectId && id.startsWith(member.projectId + '/') ? id.slice(member.projectId.length + 1) : id;
-  const rawSpecific = member.role === 'pm' ? project?.pm : project?.workers?.[id] ?? project?.workers?.[localId];
-  const specific = rawSpecific && 'adapter' in rawSpecific ? rawSpecific : undefined;
-  const projectDefault = member.role === 'worker' ? project?.worker : undefined;
-  const workers = Object.values(config.defaults.worker);
-  const global = member.role === 'chief' ? config.chief : member.role === 'pm' ? config.defaults.pm
-    : config.defaults.worker.default ?? workers.find(t => available.includes(t.adapter)) ?? workers[0];
-  const fallbackAvailable =
-    member.role === 'worker' && available.includes('codex-app-server') ? 'codex-app-server' : available[0];
-  const engineKind = EngineKindSchema.parse(input.engineKind ?? specific?.adapter ?? projectDefault?.adapter ??
-    (available.length === 1 && available[0] === 'scripted-mock' ? available[0] : global?.adapter ?? fallbackAvailable));
+  const { worker } = config.defaults;
+  const own = member.role === 'chief' ? config.chief : worker.default ?? Object.values(worker)[0];
+  const engineKind = EngineKindSchema.parse(input.engineKind ??
+    (available.length === 1 && available[0] === 'scripted-mock' ? available[0] : own?.adapter ?? available[0]));
   if (engineKind === 'scripted-mock') {
     if (!available.includes(engineKind)) throw new EntityNotFoundError('Provider', engineKind);
-    return { engineKind, model: input.model, effort: input.effort, fallbacks: input.fallbacks };
+    return { engineKind, model: input.model, effort: input.effort };
   }
   // Never transfer a model name to a different engine.
-  const layers = [specific, projectDefault, global, ...(member.role === 'worker' ? workers : [])]
-    .filter((m): m is AgentTemplateConfig => m?.adapter === engineKind);
-  const selected = AgentTemplateConfigSchema.parse({
-    adapter: engineKind,
-    model: input.model ?? layers.find(t => t.model)?.model,
-    effort: input.effort ?? layers.find(t => t.effort)?.effort,
-    fallbacks: input.fallbacks ?? layers.find(t => t.fallbacks)?.fallbacks,
-  });
-  const { model, effort } = concrete(config, selected);
-  const modelInput = input.engineKind || input.model || input.effort || input.fallbacks
-    ? { engineKind: input.engineKind, model: input.model, effort: input.effort, fallbacks: input.fallbacks } : undefined;
-  return { engineKind, model, effort, modelInput, fallbacks: selected.fallbacks?.map(f => concrete(config, f)) };
+  const base = own?.adapter === engineKind ? own : undefined;
+  const { model, effort } = concrete(config, ModelChoiceSchema.parse({
+    adapter: engineKind, model: input.model ?? base?.model, effort: input.effort ?? base?.effort }));
+  const modelInput = input.engineKind || input.model || input.effort
+    ? { engineKind: input.engineKind, model: input.model, effort: input.effort } : undefined;
+  return { engineKind, model, effort, modelInput };
 }
 
 // The adapters name what they know. For the other reasons a different model is no remedy, although their text may mention one.
@@ -160,20 +136,15 @@ export class MemberModels {
 
   profiles(): Profiles {
     const c = this.org.config;
-    const workers = Object.values(c.defaults.worker);
     return {
       codex: concrete(c, { adapter: 'codex-app-server' }),
       gemini: concrete(c, { adapter: 'agy-acp' }),
       claude: concrete(c, { adapter: 'claude-code' }),
-      chief: concrete(c, c.chief),
-      pm: concrete(c, c.defaults.pm),
-      worker: concrete(c, c.defaults.worker.default ?? workers.find(t => this.org.hasProvider(t.adapter)) ??
-        workers[0] ?? { adapter: 'codex-app-server' }),
       cyberPolicy: refusalChoice(c),
     };
   }
 
-  /** Read only model fields. Changing defaults never rewrites the project topology or runtime policy. */
+  /** Reads the model fields of the configuration file, or changes one of them there. The rest of the file stays as it is. */
   refresh(update?: { scope: unknown; choice: unknown }) {
     const { org } = this;
     const { store, config } = org;
@@ -182,10 +153,6 @@ export class MemberModels {
     const file = store.getSetting<string>('configFile');
     if (!file) {
       if (update) throw new Error('No workspace configuration');
-      return;
-    }
-    if (store.getSetting('org.active')) {
-      if (update) throw new Error('重组期间不能更新模型配置文件');
       return;
     }
     const original = readConfig(file);
@@ -209,36 +176,22 @@ export class MemberModels {
     let effectiveRaw: unknown = beforeRaw;
     if (update) {
       const scope = ModelScopeSchema.parse(update.scope);
-      const engine = scope === 'gemini' || scope === 'codex' || scope === 'claude';
-      const path = engine ? ['engines', scope] : scope === 'chief' ? ['chief'] :
-        scope === 'worker' ? ['defaults', 'worker', 'default'] : ['defaults', scope];
+      const path = scope === 'cyberPolicy' ? ['defaults', scope] : ['engines', scope];
       if (scope === 'cyberPolicy') setYamlPathIsolated(doc, path, CyberPolicySchema.parse(update.choice));
       else {
-        const choice = AgentTemplateConfigSchema.parse(update.choice);
-        if (engine && profileOf(choice.adapter) !== scope) {
-          throw new Error('引擎和预设不匹配');
-        }
-        if (engine && !choice.model) throw new Error('请指定引擎的默认型号');
+        const choice = ModelChoiceSchema.parse(update.choice);
+        if (profileOf(choice.adapter) !== scope) throw new Error('引擎和预设不匹配');
+        if (!choice.model) throw new Error('请指定引擎的默认型号');
         const { model, effort } = concrete(config, choice);
-        const fallbacks = getResolvedPath(beforeRaw, [...path, 'fallbacks']);
-        setYamlPathIsolated(doc, path, engine ? { model, effort } : { ...choice, ...(fallbacks !== undefined ? { fallbacks } : {}) });
+        setYamlPathIsolated(doc, path, { model, effort });
       }
       updatedContent = yamlText(doc, original);
       effectiveRaw = YAML.parse(updatedContent, { maxAliasCount: MAX_YAML_ALIAS_COUNT });
       assertNonTargetFieldsUnchanged(beforeRaw, effectiveRaw, [path]);
     }
-    const parsed = workspaceModels(
-      extractModelConfigSource(effectiveRaw, Object.keys(config.projects)),
-      ProductionEngineKindSchema.options.filter(e => org.hasProvider(e)),
-    );
-    const projects = { ...config.projects };
-    for (const [key, existing] of Object.entries(projects)) {
-      const source = parsed.projects[key] ?? {};
-      const { pm, worker, workers, ...project } = existing;
-      projects[key] = { ...project, ...(source.pm !== undefined && { pm: source.pm }), ...(source.worker && { worker: source.worker }),
-        ...(source.workers && { workers: source.workers }) };
-    }
-    const next = { ...config, chief: parsed.chief, defaults: parsed.defaults, engines: parsed.engines, projects };
+    const { chief, defaults, engines } = workspaceModels(modelFields(effectiveRaw),
+      ProductionEngineKindSchema.options.filter(e => org.hasProvider(e)));
+    const next = { ...config, chief, defaults, engines };
     if (!update && isDeepStrictEqual(config, next) &&
         !this.list().some(m => m.engineKind !== 'scripted-mock' && (!m.model || !m.effort))) return;
     store.transaction(() => {
@@ -247,18 +200,16 @@ export class MemberModels {
         if (readConfig(file) !== original) throw new Error('配置文件已经发生变化，请重试');
         replaceConfig(file, updatedContent!);
         store.onRollback(() => original === undefined ? unlinkSync(file) : replaceConfig(file, original));
-        store.setSetting('team.preview', undefined);
       }
-      org.installTeam(next, false);
+      org.applyConfig(next);
       for (const [id, old] of this.bindings) {
         const principal = store.getPrincipal(id);
         if (!principal?.active || old.engineKind === 'scripted-mock' || old.standIn || this.holds.some(h => h.agentId === id)) continue;
         const isRuntimeOverride = Boolean(old.userSelected || old.runtimeOverride);
         const proposed = isRuntimeOverride
-          ? org.resolveMemberModel(principal, { engineKind: old.engineKind, model: old.model, effort: old.effort, fallbacks: old.fallbacks })
+          ? org.resolveMemberModel(principal, { engineKind: old.engineKind, model: old.model, effort: old.effort })
           : org.resolveMemberModel(principal, old.modelInput);
-        if (old.engineKind === proposed.engineKind && old.model === proposed.model && old.effort === proposed.effort &&
-            isDeepStrictEqual(old.fallbacks, proposed.fallbacks)) continue;
+        if (old.engineKind === proposed.engineKind && old.model === proposed.model && old.effort === proposed.effort) continue;
         store.clearSessionCheckpoint(org.workspaceId + ':' + id);
         const nextBinding: AgentRuntimeBinding = isRuntimeOverride
           ? { ...old, ...proposed, modelInput: old.modelInput, userSelected: old.userSelected, runtimeOverride: old.runtimeOverride }
@@ -280,7 +231,7 @@ export class MemberModels {
   list(): MemberModel[] {
     const holds = this.holds;
     return Array.from(this.bindings, ([agentId, b]) => ({
-      agentId, ...fields(b, 'engineKind', 'model', 'effort'), fallbacks: b.fallbacks ?? [],
+      agentId, ...fields(b, 'engineKind', 'model', 'effort'),
       requestedModel: b.runtimeOverride ? (b.standIn?.own ?? b).model : b.modelInput?.model,
       confirmedModel: this.org.confirmedModel?.(agentId),
       pending: this.org.isModelPending(agentId),
@@ -293,11 +244,9 @@ export class MemberModels {
     const binding = this.bindings.get(agentId);
     if (!binding || (failed && binding !== failed)) return;
     const current = engineLabel(binding);
-    const fallbacks = binding.fallbacks ?? [];
     const why = reason === 'quota' ? '配额耗尽' : '模型不可用';
-    const message = agentId + ' · ' + current + ' ' + why + '，请重新选择模型。' +
-      (fallbacks.length ? '可选备用模型（按顺序）' + fallbacks.map((f, i) => (i + 1) + '. ' + f.adapter + '/' + f.model).join('、') : '');
-    const hold = { agentId, waveId: waveId ?? null, current, fallbacks, reason, message };
+    const message = agentId + ' · ' + current + ' ' + why + '，请重新选择模型。';
+    const hold = { agentId, waveId: waveId ?? null, current, reason, message };
     const store = this.org.store;
     store.transaction(() => {
       const holds = this.holds;
@@ -331,8 +280,6 @@ export class MemberModels {
     // Another model was chosen for the member while this turn ran. The next turn uses that one.
     if (engineLabel(binding) !== engineLabel(refused)) return result('改用已选定的 ' + engineLabel(binding) + ' 继续。', true);
     if (binding.standIn) return result('备用引擎同样被拒，任务未完成。', false, false);
-    // The verdict counts only from the engine that was asked for it.
-    if (store.getSetting('kb.wave:' + waveId)) return result('技术评审须由指定引擎完成，未换引擎。', false, false);
     const to = { engineKind: next.adapter, model: next.model, effort: next.effort };
     if (!this.org.hasProvider(to.engineKind)) return result('本机没有备用引擎 ' + to.engineKind + '，任务未完成。');
     if (engineLabel(to) === engineLabel(binding)) return result('备用引擎与当前相同，未切换，任务未完成。');
@@ -382,38 +329,8 @@ export class MemberModels {
     conflict('MODEL_SELECTION_REQUIRED', hold.message);
   }
 
-  assertConfigurable(agentId: string, template: AgentTemplateConfig) {
-    const binding = this.bindings.get(agentId);
-    const old = binding && { ...binding, ...binding.standIn?.own };
-    if (!old) return;
-    if (this.holds.some(h => h.agentId === agentId) || (old.userSelected &&
-        (old.engineKind !== template.adapter || (template.model && old.model !== template.model) ||
-          (template.effort && old.effort !== template.effort)))) {
-      throw new PolicyForbiddenError('请使用 agora model set 明确调整已锁定或待重选的成员 ' + agentId);
-    }
-  }
-
-  applyTemplate(agentId: string) {
-    const old = this.bindings.get(agentId);
-    if (!old || old.userSelected) return;
-    const target = this.org.store.getPrincipal(agentId)!;
-    const binding: AgentRuntimeBinding = {
-      ...old,
-      ...this.org.resolveMemberModel(target),
-      modelInput: undefined,
-      runtimeOverride: false,
-      userSelected: false,
-      standIn: undefined,
-    };
-    if (binding.engineKind === old.engineKind && binding.model === old.model && binding.effort === old.effort &&
-        JSON.stringify(old.fallbacks) === JSON.stringify(binding.fallbacks) && !old.runtimeOverride && !old.modelInput && !old.standIn) return;
-    this.org.store.clearSessionCheckpoint(this.org.workspaceId + ':' + agentId);
-    this.org.registerAgent(target, binding);
-    this.org.store.appendEvent('model.changed', { agentId, reason: 'setup', from: old.model ?? old.engineKind, to: binding.model ?? binding.engineKind });
-    this.org.store.onAfterCommit(() => this.org.closeStaleModelSession(agentId));
-  }
-
-  select(agentId: string, requested: ModelChoice | number | 'inherit', actor?: AgentPrincipal) {
+  /** Gives a member a model of its own, or takes it back (`inherit`). Chief may not overrule what the user chose. */
+  select(agentId: string, requested: ModelChoice | 'inherit', actor?: AgentPrincipal) {
     const store = this.org.store;
     const target = store.getPrincipal(agentId);
     const old = this.bindings.get(agentId);
@@ -422,21 +339,13 @@ export class MemberModels {
     const hold = holds.find(h => h.agentId === agentId);
     if (actor) {
       const caller = this.org.policyGate.assertPrincipalActive(actor);
-      const allowed = (caller.role === 'chief' && (target.role === 'pm' || target.role === 'worker')) ||
-        (caller.role === 'pm' && target.role === 'worker' && caller.projectId === target.projectId);
-      if (!allowed || hold || old.userSelected) throw new PolicyForbiddenError('A user model selection is required');
+      if (caller.role !== 'chief' || target.role !== 'worker' || hold || old.userSelected) throw new PolicyForbiddenError('A user model selection is required');
     }
-    const fallback = typeof requested === 'number';
-    if (fallback && (!Number.isInteger(requested) || !old.fallbacks?.[requested - 1]))
-      invalid('INVALID_BACKUP', 'Choose a backup number shown by model list, starting at 1');
     const inherited = requested === 'inherit' ? this.org.resolveMemberModel(target) : undefined;
-    const choice = AgentTemplateConfigSchema.parse(inherited ? { ...inherited, adapter: inherited.engineKind } :
-      fallback ? old.fallbacks?.[requested - 1] : requested);
+    const choice = ModelChoiceSchema.parse(inherited ? { ...inherited, adapter: inherited.engineKind } : requested);
     if (!choice.model) invalid('MODEL_REQUIRED', 'Specify the model ID');
     this.org.getProvider(choice.adapter);
     const resolved = concrete(this.org.config, choice);
-    // Runtime model switches are persisted strictly in SQLite (`runtimeOverride` / `userSelected`),
-    // NEVER mutating declarative creation `modelInput` or leaking back to `agora.config.yaml`.
     const binding: AgentRuntimeBinding = {
       ...old,
       engineKind: choice.adapter,
@@ -446,11 +355,10 @@ export class MemberModels {
       userSelected: !actor && !inherited,
       runtimeOverride: !inherited,
       standIn: undefined,
-      fallbacks: inherited ? inherited.fallbacks : old.fallbacks,
     };
     const result = {
       agentId, from: engineLabel(old), to: engineLabel(binding), effort: resolved.effort,
-      reason: hold?.reason ?? (inherited ? 'inherit' : 'selection'), fallback, pending: this.org.isAgentBusy(agentId),
+      reason: hold?.reason ?? (inherited ? 'inherit' : 'selection'), pending: this.org.isAgentBusy(agentId),
       resumeWaves: holds.filter(h => h.agentId === agentId && h.waveId).map(h => h.waveId!),
     };
     store.transaction(() => {

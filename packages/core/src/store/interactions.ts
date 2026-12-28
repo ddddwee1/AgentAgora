@@ -1,105 +1,9 @@
 import { fields } from '../support.js';
-import type {
-  ActorKey, ApprovalDecision, ApprovalDecisionState, ApprovalDeliveryState, ApprovalRecord,
-  UserInputRecord,
-} from '@agora/protocol';
-import { nativeAllowOptions } from '@agora/protocol';
+import type { ActorKey, UserInputRecord } from '@agora/protocol';
 import { randomUUID } from 'node:crypto';
 import { SqlStore, type Input } from './sql-store.js';
 
 export abstract class InteractionsStore extends SqlStore {
-  createApproval(params: {
-    readonly approvalId?: string;
-    readonly targetKind: 'native_tool';
-    readonly attemptId?: string | null;
-    readonly hostSessionId?: string | null;
-    readonly nativeRef?: ApprovalRecord['nativeRef'];
-    readonly summary: string;
-    readonly options?: unknown[];
-    readonly expiresAt: number | null;
-  }): ApprovalRecord {
-    const now = this.clock.now();
-    const approvalId = params.approvalId ?? `apr-${randomUUID().slice(0, 8)}`;
-    this.insert('approvals', {
-      approvalId, targetKind: params.targetKind, attemptId: params.attemptId ?? null,
-      hostSessionId: params.hostSessionId ?? null,
-      connectionInstanceId: params.nativeRef?.connectionInstanceId ?? null,
-      connectionGeneration: params.nativeRef?.connectionGeneration ?? null,
-      turnId: params.nativeRef?.turnId ?? null, nativeRequestId: params.nativeRef?.nativeRequestId,
-      summary: params.summary, options: params.options ?? [],
-      decisionState: 'pending', decision: null, decidedBy: null, deliveryState: 'not_sent',
-      expiresAt: params.expiresAt, createdAt: now, updatedAt: now,
-    });
-    this.appendEvent('approval.requested', {
-      approvalId,
-      targetKind: params.targetKind,
-      attemptId: params.attemptId ?? null,
-      allowOptions: nativeAllowOptions(params.options ?? []),
-      summary: params.summary,
-      expiresAt: params.expiresAt,
-    });
-    return this.getApproval(approvalId)!;
-  }
-
-  getApproval(approvalId: string): (ApprovalRecord & { hostSessionId: string | null; options: unknown[] }) | null {
-    return this.one('approvals', { approvalId });
-  }
-
-  listApprovals(filter?: {
-    decisionState?: ApprovalDecisionState;
-  }): Array<ApprovalRecord & { hostSessionId: string | null; options: unknown[] }> {
-    return this.filtered('approvals', filter, ['decisionState']);
-  }
-
-  /** Only a confirmed option mismatch may restore a still-live, unsent request. */
-  reopenUnsentApproval(approvalId: string): boolean {
-    return this.transaction(() => {
-      const row = this.getApproval(approvalId);
-      if (!row || row.targetKind !== 'native_tool' || row.decisionState !== 'decided' || row.deliveryState !== 'not_sent') return false;
-      this.db.prepare(`UPDATE approvals SET decision_state = 'pending', decision_json = NULL,
-        decided_by = NULL, updated_at = ? WHERE workspace_id = ? AND approval_id = ?`)
-        .run(this.clock.now(), this.workspaceId, approvalId);
-      this.appendEvent('approval.requested', { approvalId, ...fields(row, 'targetKind', 'attemptId', 'summary', 'expiresAt'),
-        allowOptions: nativeAllowOptions(row.options) });
-      return true;
-    });
-  }
-
-  /** Atomic first-win approval decision transition. */
-  decideApprovalAtomic(
-    approvalId: string,
-    decisionState: Exclude<ApprovalDecisionState, 'pending'>,
-    decision: ApprovalDecision | null,
-    decidedBy: ActorKey | null,
-  ): boolean {
-    const now = this.clock.now();
-    const res = this.change(`UPDATE approvals
-      SET decision_state = ?, decision_json = ?, decided_by = ?, updated_at = ?
-      WHERE workspace_id = ? AND approval_id = ? AND decision_state = 'pending'`,
-      decisionState, decision !== null ? JSON.stringify(decision) : null, decidedBy, now, this.workspaceId,
-      approvalId);
-    return this.changed('approval.decided', { approvalId, decisionState, decision, decidedBy }, res);
-  }
-
-  /** Compare the previous delivery state atomically so late notifications cannot downgrade terminal evidence. */
-  updateApprovalDeliveryState(approvalId: string, deliveryState: ApprovalDeliveryState): boolean {
-    const allowedFrom: Record<ApprovalDeliveryState, readonly ApprovalDeliveryState[]> = {
-      not_sent: [],
-      sent_unconfirmed: ['not_sent'],
-      closed_unknown: ['not_sent', 'sent_unconfirmed'],
-      stale_rejected: ['not_sent', 'sent_unconfirmed', 'closed_unknown'],
-      engine_confirmed: ['not_sent', 'sent_unconfirmed', 'closed_unknown'],
-    };
-    const validPredecessors = allowedFrom[deliveryState];
-    if (validPredecessors.length === 0) return false;
-    const placeholders = validPredecessors.map(() => '?').join(', ');
-    const res = this.change(`UPDATE approvals
-      SET delivery_state = ?, updated_at = ?
-      WHERE workspace_id = ? AND approval_id = ? AND delivery_state IN (${placeholders})`,
-      deliveryState, this.clock.now(), this.workspaceId, approvalId, ...validPredecessors);
-    return this.changed('approval.delivery_updated', { approvalId, deliveryState }, res);
-  }
-
   createUserInput(params: Input<UserInputRecord,
     'taskId' | 'attemptId' | 'hostSessionId' | 'nativeRef' | 'isBlocking' | 'questions' | 'expiresAt',
     'inputId' | 'waveId'>): UserInputRecord {
@@ -147,7 +51,7 @@ export abstract class InteractionsStore extends SqlStore {
       ...(filter.waveId && { waveId: filter.waveId }),
       ...(filter.hostSessionId && { hostSessionId: filter.hostSessionId }),
       status: 'answered', deliveredAttemptId: null,
-    }, 'created_at, rowid').filter(u=>!this.getSetting('disposedInput:'+u.inputId));
+    }, 'created_at, rowid');
   }
 
   markUserInputsDelivered(inputIds: readonly string[], attemptId: string): void {
@@ -157,25 +61,12 @@ export abstract class InteractionsStore extends SqlStore {
       `UPDATE user_inputs SET delivered_attempt_id = ?, updated_at = ?
        WHERE workspace_id = ? AND input_id = ? AND status = 'answered' AND delivered_attempt_id IS NULL`,
     );
-    const member=this.one('attempts',{attemptId})?.executorAgentId;
-    const generation=member && this.one('principals',{agentId:member})?.generation;
-    for (const id of inputIds) {
-      const result=stmt.run(attemptId, now, this.workspaceId, id);
-      if (result.changes && generation) this.setSetting('answerRecipient:'+id,{recipient:member,generation});
-    }
-  }
-
-  private clearDelivery(field: 'input_id' | 'delivered_attempt_id', value: string) {
-    this.change(`UPDATE user_inputs SET delivered_attempt_id = NULL, updated_at = ?
-      WHERE workspace_id = ? AND ${field} = ?`, this.clock.now(), this.workspaceId, value);
-  }
-
-  clearUserInputDelivered(inputId: string): void {
-    this.clearDelivery('input_id', inputId);
+    for (const id of inputIds) stmt.run(attemptId, now, this.workspaceId, id);
   }
 
   clearUserInputsDeliveredForAttempt(attemptId: string): void {
-    this.clearDelivery('delivered_attempt_id', attemptId);
+    this.change(`UPDATE user_inputs SET delivered_attempt_id = NULL, updated_at = ?
+      WHERE workspace_id = ? AND delivered_attempt_id = ?`, this.clock.now(), this.workspaceId, attemptId);
   }
 
   answerUserInputAtomic(inputId: string, answers: Record<string, string[]>, answeredBy: ActorKey): boolean {

@@ -1,4 +1,4 @@
-import { executionTree, riskLabel, approvalParts, chatLayout, goalParts, goalWork, modelLoad, ownWords, rosterGroups, sameTitle, sections, sectionOf, taskGroups, taskTone, unseen } from './work.js';
+import { executionTree, riskLabel, chatLayout, goalParts, goalWork, modelLoad, ownWords, sameTitle, sections, sectionOf, taskGroups, taskTone, unseen } from './work.js';
 import { activityInfo, ago, compact, messageTime, span, toolInfo, toolSummary } from './format.js';
 import { show } from './show.js';
 import { chooseSession, stateReceiver } from './sync.js';
@@ -43,7 +43,6 @@ const icons = {
   team: 'M15 8a4 4 0 1 0-8 0 4 4 0 1 0 8 0M3 21v-2a5 5 0 0 1 5-5h5a5 5 0 0 1 5 5v2M18 5q5 3 0 6m1 4q3 1 3 5',
   branch: 'M6 3v13m3 2a3 3 0 1 0-6 0 3 3 0 1 0 6 0M20 6a3 3 0 1 0-6 0 3 3 0 1 0 6 0m-3 3q0 9-8 9',
   chief: 'm3 6 4 5 5-8 5 8 4-5-3 11H6zm3 15h12',
-  pm: 'M4 6h16v14H4zM9 6V3h6v3M4 12h16M12 11v3',
   worker: 'm7 6-6 6 6 6m10-12 6 6-6 6M14 3l-4 18',
   folder: 'M2 5h7l3 3h10v12H2Z',
   chat: 'M3 4h18v13H9l-6 4zM8 9h8M8 13h4',
@@ -212,40 +211,35 @@ for (const box of [$('modal'), $('confirm')]) {
 // ── Static Maps & Formatters ─────────────────────────────────────────────────
 const TASK_LABELS = {
   pending: '排队中', ready: '已派单', running: '执行中', waiting_dependency: '等待协作',
-  awaiting_human: '等答复', awaiting_review: '待补交付', paused: '已暂停', needs_reconciliation: '待核对',
+  awaiting_human: '等答复', awaiting_review: '待补交付', paused: '已暂停', needs_reconciliation: '待确认停止',
   succeeded: '已交付', failed: '失败', timed_out: '已超时',
   cancelled: '已取消',
 };
 const taskLabel = (task) => task.status === 'ready' && task.queueReason ? '排队中' : task.statusLabel ?? TASK_LABELS[task.status];
 const ACTIVE_STATUSES = new Set(['running', 'awaiting_human', 'ready', 'pending', 'waiting_dependency', 'awaiting_review']);
-const WORKTREE_PHASES = { preparing: '准备依赖', writing: '独立副本', approved: '待合并', verifying: '验证合并版本' };
 const TURN_EVENTS = { failed: '本轮失败', cancelled: '已取消' };
 const STAGE_NAMES = {
   build: '构建', test: '测试', package: '打包', stage: '验证镜像', publish: '发布代码', drain: '等待轮次结束',
   switch: '重启', check: '验证本机', deploy: '切换远端', verify: '核验公网版本',
   rollback: '回滚', done: '完成', failed: '升级未完成',
 };
-const ROLE_NAME = { chief: 'Chief', pm: 'PM', worker: 'Worker', codex: 'Codex', gemini: 'Gemini', claude: 'Claude', cyberPolicy: 'cyber_policy 备用' };
+const ROLE_NAME = { chief: 'Chief', worker: 'Worker', codex: 'Codex', gemini: 'Gemini', claude: 'Claude', cyberPolicy: 'cyber_policy 备用' };
 const ENGINE_NAME = { 'agy-acp': 'Gemini', 'codex-app-server': 'Codex', 'claude-code': 'Claude' };
 const LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 /** The engine default in the workspace's profiles. */
 const profileOf = (adapter) => adapter === 'agy-acp' ? 'gemini' : adapter === 'claude-code' ? 'claude' : 'codex';
-const HINTS = {
-  auto: '描述目标，@ 指定成员，/ 查看命令…',
-  message: '给选中的成员补充指令…',
-  setup: '描述团队分工，留空让 Chief 分析目录…', command: '输入工作区命令，例如 /model list',
-};
+const HINTS = { auto: '描述目标，@ 指定成员，/ 查看命令…', command: '输入工作区命令，例如 /status' };
 // What was saved before an update may name a mode that is gone.
 const knownMode = (mode) => Object.hasOwn(HINTS, mode) ? mode : 'auto';
-const MODE_NAMES = { message: '留言', setup: '配置团队', command: '命令' };
+const MODE_NAMES = { command: '命令' };
 // Longer than this without a sign of life is worth a look.
 const QUIET_AFTER = 120_000;
-const name = (id) => (id === 'chief' ? 'Chief' : id);
+// Members carry the name of the directory before their own, as `main/w1`. A workspace has one directory, so it is left out.
+const name = (id) => (id === 'chief' ? 'Chief' : String(id).replace(/^[^/]+\//, ''));
 const modelFor = (id) => state.models?.find((m) => m.agentId === id);
 const nodeFor = (id) => state.orgNodes.find((m) => m.agentId === id);
 const phaseOf = (n) => n.running ? state.activity?.[n.agentId]?.phase ?? '执行中' : '';
 const statusText = (n) => (!n.active ? '停用' : n.running ? '执行中' : n.resident ? '空闲' : '休眠');
-const currentProject = () => nodeFor(agent)?.projectId || state.orgNodes.find((n) => n.projectId)?.projectId || 'main';
 const nearBottom = (area) => area.scrollHeight - area.scrollTop - area.clientHeight < 85;
 const modelName = (m) =>
   m.model
@@ -366,7 +360,7 @@ let outbox = createOutbox();
 let workspaces = new Map();
 let receiveState = stateReceiver();
 let socket, reconnect, host, state, agent, receiver, dismissedUpgrade;
-let active = false, tab = 'chat', preview = false, handoff = false;
+let active = false, tab = 'chat', handoff = false;
 // The connection is lost and the page goes on showing what it had. Nothing is sent meanwhile, except what waits for it.
 let detached = false, patienceEnds, missing;
 
@@ -478,8 +472,8 @@ function reset() {
     resetReceipt = undefined;
     queueMicrotask(() => { if (loginScope && loginScope === receipt.scope) notify(receipt.message); });
   }
-  requestedReport = catalogRequest = libraryRequest = changesRequest = shownApproval = undefined;
-  handoff = preview = follow = news = false;
+  requestedReport = catalogRequest = libraryRequest = changesRequest = undefined;
+  handoff = follow = news = false;
   attach();
   chatRows = [];
   folds.clear();
@@ -493,7 +487,6 @@ function reset() {
   cache.clear();
   $('upgrade').hidden = $('upgradeProgress').hidden = $('notice').hidden = $('layout').hidden = true;
   $('waiting').hidden = false;
-  $('upgradeAfter').checked = false;
   $('draft').value = $('query').value = $('notice').textContent = '';
   $('draft').style.height = '';
   $('mode').value = 'auto';
@@ -609,7 +602,6 @@ const WS_HANDLERS = {
     if (b.revision===1) {
       pendingPanel=executionPage=pendingFocus=undefined;
       clearPanelRequests();
-      if (editingPreferences===openedPages&&$('modal').open) $('modal').close();
     }
     if (pendingFocus && pendingFocus.id===selectedTask && taskById(pendingFocus.id)) {
       const task=taskById(pendingFocus.id), detail=pendingFocus.detail;
@@ -635,7 +627,7 @@ const WS_HANDLERS = {
   },
   result(b) {
     if (requests.has(b.id)) return requests.get(b.id)(b);
-    if (b.panel||b.prefs||b.review) return;
+    if (b.panel) return;
     if (resetRequest && b.id === resetRequest.id) return resetRequest.done(b);
     if (b.reset) return;
     if (libraryRequest && b.id === libraryRequest.id) return libraryRequest.done(b);
@@ -667,7 +659,6 @@ const WS_HANDLERS = {
     }
     awaiting.delete(b.id);
     outbox.remove(b.id);
-    if (req?.args[0] === 'setup' && b.ok) preview = req.args.includes('--dry-run');
     if (b.refused && req?.draft) {
       // Nothing ran. The words go back to the editor, or stay beside it while it is in use.
       if ($('draft').value) outbox.add({ ...req, refused: b.message });
@@ -836,9 +827,9 @@ function selectAgent(id, destination = 'chat') {
   return true;
 }
 /** `words` are the user's own, for the conversation. They show at once, until the transcript holds them. */
-function action(args, target = agent, approval, draft, words) {
+function action(args, target = agent, extra, draft, words) {
   const id = crypto.randomUUID();
-  const body = { id, ack: true, args, agent: target, ...approval };
+  const body = { id, ack: true, args, agent: target, ...extra };
   if (new Blob([JSON.stringify(body)]).size > 31200) {
     notify('内容过长，请分段发送', true);
     return false;
@@ -1020,20 +1011,15 @@ function renderRoster() {
   if (!dirty('roster', [agent, list, state.models, state.retired, phases])) return;
   $('query').placeholder = '搜索 ' + state.orgNodes.length + ' 位成员或模型';
   const rows = [];
-  for (const [project, members] of rosterGroups(list)) {
-    const epoch = members[0]?.epoch;
-    if (project) rows.push(keyed('project ' + project, div('group', el('span', '', project), epoch > 1 && el('small', '', '第 ' + epoch + ' 代'))));
-    for (const n of members) {
-      const m = modelFor(n.agentId), phase = phaseOf(n), full = name(n.agentId);
-      const label = project && full.startsWith(project + '/') ? full.slice(project.length + 1) : full;
-      const row = pressable('person' + (agent === n.agentId ? ' active' : ''), () => selectAgent(n.agentId, tab === 'models' ? 'models' : 'chat'),
-        avatar(n), div('stack', el('b', '', label), el('small', phase ? 'doing' : '', phase || modelLabel(m))), n.temporary && tag('临时'));
-      const about = [full, phase || statusText(n), modelLabel(m), n.temporary && '临时'].filter(Boolean).join(' · ');
-      rows.push(keyed(n.agentId, attrs(row, { title: about, 'aria-label': about, 'aria-current': String(agent === n.agentId) })));
-    }
+  for (const n of list) {
+    const m = modelFor(n.agentId), phase = phaseOf(n), label = name(n.agentId);
+    const row = pressable('person' + (agent === n.agentId ? ' active' : ''), () => selectAgent(n.agentId, tab === 'models' ? 'models' : 'chat'),
+      avatar(n), div('stack', el('b', '', label), el('small', phase ? 'doing' : '', phase || modelLabel(m))), n.temporary && tag('临时'));
+    const about = [label, phase || statusText(n), modelLabel(m), n.temporary && '临时'].filter(Boolean).join(' · ');
+    rows.push(keyed(n.agentId, attrs(row, { title: about, 'aria-label': about, 'aria-current': String(agent === n.agentId) })));
   }
   if (state.retired?.length && !query) rows.push(keyed('retired', el('details', 'pastMembers',
-    el('summary', '', '已归档或暂停成员 · ' + state.retired.length), ...state.retired.map((id) => p(id, 'muted')))));
+    el('summary', '', '已归档或暂停成员 · ' + state.retired.length), ...state.retired.map((id) => p(name(id), 'muted')))));
   show($('roster'), rows.length ? rows : [p('没有匹配的成员', 'noMatch')]);
 }
 
@@ -1241,9 +1227,6 @@ function selectGoal(id) {
   if (goal) focusExecution(goal.attention[0]||goal.rootId,false);
   else render();
 }
-const recoveryActions={observe:'探测停止状态','request-stop':'请求停止',accept:'保留结果，待补交付',
-  'retry-clean':'重新排队，不清理文件',abort:'中止，不回滚改动'};
-const stopLabel={running:'仍在运行',unknown:'未确认停止',stopped_clean:'干净停止',stopped_partial:'部分执行',stopped_complete:'执行完整'};
 function executionHistory(task) {
   const id=task.taskId;
   if (!state.goals) return;
@@ -1252,23 +1235,12 @@ function executionHistory(task) {
     loadPanel(id);
   if (!data || data.error) return div('execHistory',p(data?.error||'正在读取执行记录…','muted'),
     data?.error&&button('重新读取',()=>loadPanel(id),'link'));
-  const current=data.seq===state.taskSnapshotSeq&&!detached&&!state.offline;
-  const review=(r,action)=>confirmAction(recoveryActions[action],
-    [task.title,stopLabel[r.stopEvidence]+' · 证据修订 '+r.evidenceRevision,
-      action==='retry-clean'?'请核实现场及外部回执，确认可安全重做。':'核对仅针对选中的执行尝试。'],()=>{
-      panelRequest('action',{review:{intentId:r.intentId,action,seen:r.seen,expectedWriteGeneration:r.writeGeneration||undefined}},b=>{
-        notify(b.ok?'核对请求已处理':b.message||'请刷新后再试',!b.ok);
-        if (selectedTask===id) loadPanel(id);
-      });
-    },recoveryActions[action],action==='retry-clean'||action==='abort');
+  // Only the person at the computer can say that an interrupted turn has stopped. Until then its directory stays locked.
   return keyed('timeline:'+id,div('execHistory',
-    ...data.recovery.map(r=>keyed(r.intentId,div('execRisk',
-      el('strong','',stopLabel[r.stopEvidence]+(r.protected?' · 目录受保护':'')),
-      el('small','',r.attemptId+' · 证据修订 '+r.evidenceRevision),
-      (r.requiresLocal||r.stopEvidence==='unknown')&&p(r.requiresLocal?'涉及用户补充，请在本机核实后重排。':'如需人工确认停止，请在本机核实。'),
-      r.stopping?p('正在等待停止回执'):current&&div('actions',...r.actions.map(a=>button(recoveryActions[a],()=>review(r,a),'secondary')))))),
-    ...data.operations.map(o=>p('工作副本 '+o.kind+' · '+o.id+' · 请在本机核对 Git 现场','warn')),
-    data.merge&&p('合并版本待复验 · '+data.merge.slice(0,12),'warn'),
+    ...(data.interrupted??[]).map(r=>keyed(r.intentId,div('execRisk',
+      el('strong','','执行中断，结果未知 · 写锁保留'),
+      el('small','',r.attemptId+' · '+new Date(r.at).toLocaleTimeString('zh-CN',{hour12:false})),
+      p('请在本机核对文件和外部操作，确认旧执行已停止后任务继续：终端里在任务页按 x，或运行 agora resume '+id+'。')))),
     div('sectionLabel','执行时间线',gap(),button('刷新',()=>loadPanel(id),'link')),
     ...data.timeline.map((e,i)=>keyed(e.seq?'seq:'+e.seq:'t:'+i,div('execEvent',
       el('time','',new Date(e.at).toLocaleTimeString('zh-CN',{hour12:false})),
@@ -1276,48 +1248,6 @@ function executionHistory(task) {
     !data.timeline.length&&p('暂无可查记录','muted'),
     data.before&&button('更早的记录',()=>loadPanel(id,data.before),'link')));
 }
-let editingPreferences;
-function preferencesPage(projectId,back=settingsPage) {
-  const projects=state.projectIds??[];
-  const selected=projects.includes(projectId)?projectId:projects[0];
-  if (!state.canManagePrefs || !selected) return notify('请先在本机配对并选定项目',true);
-  openPage({title:'我的开发偏好',back,body:[p('正在读取…')]});
-  const stamp=editingPreferences=openedPages;
-  function save(req) {
-    panelRequest('action',{prefs:req},b=>{
-      if (!b.ok) return notify(b.message||'偏好未更新',true);
-      if (stamp===openedPages&&$('modal').open) display(b.prefs);
-    });
-  }
-  function display(list) {
-    if (!list || list.projectId!==selected) return;
-    const choose=select(projects.map(id=>[id,id]),selected);
-    choose.onchange=()=>preferencesPage(choose.value,back);
-    function editor(item) {
-      const text=Object.assign(el('input'),{value:item?.body||'',maxLength:600,placeholder:'例如，优先复用现有模块'});
-      return div('prefEditor',text,button('保存',()=>{
-        if(text.value.trim())save({projectId:selected,scope:list.scope,id:item?.id,expected:item?.revision,
-          action:item?'edit':'add',text:text.value.trim()});
-      },'secondary'));
-    }
-    const rows=list.rows.map(item=>{
-      const candidate=item.status==='candidate',enabled=item.status==='active';
-      const change=action=>save({scope:list.scope,projectId:selected,id:item.id,expected:item.revision,action});
-      return div('prefRow',div('row',tag(candidate?'待确认':enabled?'已启用':'已禁用',enabled?'good':''),
-        gap(),el('small','muted',item.source+' · r'+item.revision)),editor(item),
-        div('actions',button(candidate?'确认启用':enabled?'禁用':'启用',
-          ()=>change(candidate?'confirm':enabled?'disable':'enable'),'secondary'),
-          button('删除',()=>confirmAction('删除偏好',item.body,()=>change('delete'),'确认删除',true),'secondary danger')));
-    });
-    $('modalBody').replaceChildren(field('项目',choose),p('仅保存到配对电脑。从下一轮起生效。','muted'),
-      editor(),...rows);
-  }
-  panelRequest('history',{prefs:{projectId:selected,action:'list'}},b=>{
-    if (openedPages!==stamp||!$('modal').open) return;
-    if (b.ok) display(b.prefs); else $('modalBody').replaceChildren(p(b.message||'无法读取偏好','warn'));
-  });
-}
-
 let taskScope, taskFilter = 'all';
 // Goals that the user folded or unfolded against the rule, by goal and filter.
 const folds = new Map();
@@ -1328,7 +1258,7 @@ function showReport(task, back) {
 }
 function reportPage(r, back) {
   openPage({ title: '任务交付', cls: 'sheet', back, body: [
-    p([r.assignee, r.version].filter(Boolean).join(' · '), 'muted'), r.deliveryLabel && p(r.deliveryLabel), markdown(r.evidence || '暂无正文', true),
+    p([r.assignee && name(r.assignee), r.version].filter(Boolean).join(' · '), 'muted'), r.deliveryLabel && p(r.deliveryLabel), markdown(r.evidence || '暂无正文', true),
     r.review && el('h3', '', '验收意见'), r.review && markdown(r.review)] });
 }
 
@@ -1345,7 +1275,7 @@ function taskPage(task, back) {
   const body = task.acceptanceCriteria && task.acceptanceCriteria.startsWith(task.title.replace(/…$/, '')) ? task.acceptanceCriteria : task.title;
   const question = state.pendingUserInputs.find((q) => q.taskId === task.taskId);
   const member = nodeFor(task.assignee);
-  const command = (label, verb, cls) => confirmBtn(label, label, task.title, () => action(['task', verb, task.taskId]), cls, undefined, label);
+  const command = (label, verb, cls) => confirmBtn(label, label, task.title, () => action([verb, task.taskId]), cls, undefined, label);
   const fact = (label, value) => value && keyed(label, div('fact', el('dt', '', label), el('dd', '', value)));
   const alert = (text, tone) => text && keyed(tone + text, div('alert ' + tone, icon('alert'), el('span', '', text)));
   const linked = [['上级任务', task.parentTaskId], ['上次交付', task.followUp], ['后续任务', task.replacedBy],
@@ -1360,7 +1290,7 @@ function taskPage(task, back) {
     question && keyed('question', div('alert warn', icon('chat'), el('span', '', question.summary))),
     isQuiet(live)&&alert('超过两分钟无新进展，尚未收到结束回执。','warn'),
     task.steerPending&&alert('插话送达待确认，避免重复发送。','warn'),
-    alert(task.queueReason, 'warn'), alert(task.startupError, 'danger'), alert(task.turnError, 'danger'), alert(task.worktree?.issue, 'warn'),
+    alert(task.queueReason, 'warn'), alert(task.startupError, 'danger'), alert(task.turnError, 'danger'),
     task.summary && keyed('summary', el('section', 'taskSummary', el('h3', '', task.deliveryState ? '交付摘要' : live?.lastMessageAt ? '上次发言 · ' + ago(live.lastMessageAt) : '最近进展'), markdown(task.summary))),
     body !== title && keyed('whole', el('section', '', el('h3', '', '完整任务'), p(body))),
     body !== task.acceptanceCriteria && keyed('accept', el('section', '', el('h3', '', '验收要求'), p(task.acceptanceCriteria || '未指定'))),
@@ -1371,9 +1301,7 @@ function taskPage(task, back) {
       fact('交付', task.deliveryLabel),
       fact('换引擎', task.engineSwitch && task.engineSwitch.from + ' → ' + task.engineSwitch.to + ' · 原引擎因 cyber_policy 中止'),
       fact('改动', task.fileCount != null && '可识别 ' + task.fileCount + ' 个文件'),
-      fact('检查', task.lastCheck && task.lastCheck.name + (task.lastCheck.ok ? ' 通过' : ' 失败') + (task.lastCheck.reused ? ' · 复用' : '')),
       fact('写入范围', task.repoWrite === false && '不改本地仓库 · 独立临时目录'),
-      fact('工作副本', task.worktree && task.worktree.id + ' · ' + WORKTREE_PHASES[task.worktree.phase]),
       fact('资源', task.resource && [task.resource.name, task.resource.access === 'shared' ? '共享' : '独占', task.resource.held ? '占用中' : '未占用'].join(' · ')),
       fact('本地复审', task.localPassed ? '本地已通过，仍有未验证项' : task.coverageLocal ? '本地问题已关闭，整体验收见后续报告' : ''),
       fact(task.interrupted ? '补交依据' : '复审依据', task.coverageReason),
@@ -1386,13 +1314,13 @@ function taskPage(task, back) {
     keyed('actions', div('actions', ...present([
       question && keyed('answer', button('回答问题', () => openReply(question, here), 'primary')),
       task.deliveryState && keyed('report', button('查看交付', () => showReport(task, here), question ? 'secondary' : 'primary')),
-      task.resumeOwner && keyed('continue', confirmBtn('接续原目标', '接续原目标', task.title, () => action(['task', 'resume', task.taskId, '--run'], task.assignee), 'primary', undefined, '接续')),
-      (task.status === 'paused'||(executionPage?.taskId===task.taskId && executionPage.recovery?.some(i=>i.paused))) && keyed('resume', command('恢复', 'resume', 'primary')),
-      member && keyed('add', button('补充要求', () => { if (selectAgent(task.assignee)) compose('message'); }, 'secondary')),
-      keyed('changes', button('项目差异', () => showChanges(task.projectId, task.assignee, here), 'secondary')),
+      task.resumeOwner && keyed('continue', confirmBtn('接续原目标', '接续原目标', task.title, () => action(['resume', task.taskId], task.assignee), 'primary', undefined, '接续')),
+      task.status === 'paused' && keyed('resume', command('恢复', 'resume', 'primary')),
+      member && keyed('add', button('补充要求', () => { if (selectAgent(task.assignee)) compose('auto'); }, 'secondary')),
+      keyed('changes', button('目录改动', () => showChanges(task.assignee, here), 'secondary')),
       task.goalControl?.paused && goalButton(state.goals?.find(g=>g.waveId===task.waveId)),
       !task.goalControl?.paused && !task.attention && !task.resumeOwner && !task.startupError && !task.turnError && keyed('goal',
-        confirmBtn('继续目标', '继续执行', task.waveId, () => action(['auto', '--wave', task.waveId], 'chief'), 'secondary', undefined, '继续')),
+        confirmBtn('继续目标', '继续执行', task.waveId, () => action(['resume', task.waveId], 'chief'), 'secondary', undefined, '继续')),
       ...(ACTIVE_STATUSES.has(task.status) ? [keyed('pause', command('暂停', 'pause', 'secondary')), keyed('cancel', command('取消任务', 'cancel', 'secondary danger'))] : []),
     ]))),
     executionHistory(task),
@@ -1452,8 +1380,8 @@ function executionBoard(goal,rows) {
   const overview=div('execOverview',
     div('goalHead',tag(goal.label,goal.paused||goal.exceptions||goal.attention.length||goal.label==='失败'?'warn':'good'),
       el('small','',ago(goal.updated)+'更新'),gap(),control),
-    goal.paused&&p(goal.runningMembers?.length?'暂停新派发，仍在执行 · '+goal.runningMembers.join('、'):'暂停新派发，已保留任务进度。','warn'),
-    goal.paused&&goal.uncertainMembers?.length>0&&p('停止状态待核对 · '+goal.uncertainMembers.join('、'),'warn'),
+    goal.paused&&p(goal.runningMembers?.length?'暂停新派发，仍在执行 · '+goal.runningMembers.map(name).join('、'):'暂停新派发，已保留任务进度。','warn'),
+    goal.paused&&goal.uncertainMembers?.length>0&&p('待确认停止 · '+goal.uncertainMembers.map(name).join('、'),'warn'),
     el('h3','',goal.title),
     goal.criteria&&p('验收 · '+goal.criteria,'muted'),
     div('execMetrics',metric(goal.delivered+' / '+goal.total,'已交付'),metric(goal.active,'活跃成员'),
@@ -1487,11 +1415,10 @@ function executionBoard(goal,rows) {
       live&&p((isQuiet(live)?'无新进展，尚无结束回执 · 上次 ':'')+live.phase+' · '+ago(live.at)+'更新',isQuiet(live)?'warn':''),
       target.steerPending&&p('插话送达待确认，避免重复发送。','warn'),
       target.turnError&&p(target.turnError,'warn'),
-      target.lastCheck&&p('最近检查 · '+target.lastCheck.name+(target.lastCheck.ok?' 通过':' 未通过')),
       target.summary&&p(target.summary.slice(0,320),'execSummary'),
       div('actions',button('任务详情',()=>openTask(target),'primary'),button('与 '+name(target.assignee)+' 对话',()=>selectAgent(target.assignee),'secondary'),
         target.deliveryState&&button('查看交付',()=>showReport(target),'secondary'),
-        button('项目差异',()=>showChanges(target.projectId,target.assignee),'secondary')),
+        button('目录改动',()=>showChanges(target.assignee),'secondary')),
       executionHistory(target)));
   }
   return keyed('execution:'+goal.waveId,div('execBoard',overview,div('execColumns',tree,details)));
@@ -1595,51 +1522,21 @@ function memberCard(m) {
       el('b', '', m.model ? modelName(m) : '尚未载入'), m.effort && effort(m.effort), m.pending && tag('下轮生效', 'warn'), icon('updown')),
     m.hold && p(m.hold.message, 'warn'),
     m.standInFor && p('暂代 ' + m.standInFor + '，原引擎因 cyber_policy 中止，目标结束后恢复。', 'muted small'),
-    m.fallbacks?.length > 0 && div('memberSpare', el('small', '', '备用'), ...m.fallbacks.map((choice, i) =>
-      confirmBtn(modelLabel(choice), '切换备用模型', `${m.agentId}\n${modelLabel(m)} → ${modelLabel(choice)}`,
-        () => action(['model', 'backup', m.agentId, String(i + 1)], m.agentId), 'secondary', undefined, '切换'))),
     el('details', 'moreInfo', el('summary', '', '配置详情'), el('dl', 'facts', ...[
       ['请求', m.requestedModel || '沿用工作区配置'], ['绑定', m.model || '尚未载入'], ['引擎确认', m.confirmedModel || '暂无确认']]
       .map(([label, value]) => div('fact', el('dt', '', label), el('dd', '', el('code', '', value))))))));
 }
 function teamView() {
-  const rows = [];
-  for (const [project, members] of rosterGroups((state.models ?? []).map((m) => ({ ...m, projectId: nodeFor(m.agentId)?.projectId })))) {
-    if (!members.length) continue;
-    if (project) rows.push(keyed('project ' + project, div('sectionLabel', project, gap(), el('small', '', members.length + ' 位'))));
-    rows.push(keyed('members ' + project, div('members', ...members.map(memberCard))));
-  }
-  return rows;
+  const members = state.models ?? [];
+  return members.length ? [keyed('members', div('members', ...members.map(memberCard)))] : [];
 }
 
 // ── Models ───────────────────────────────────────────────────────────────────
 let catalogRequest;
 onModalClosed(() => { catalogRequest = undefined; });
-function inviteReviewer(choice) {
-  const projects = [...new Set(state.orgNodes.filter((n) => n.projectId && n.active).map((n) => n.projectId))].map((id) => [id, id]);
-  if (!projects.length) return modal('邀请审阅者', p('请先配置活跃的项目。'));
-  const project = select(projects, currentProject());
-  if (!project.value) project.selectedIndex = 0;
-  const item = Object.assign(el('input'), { placeholder: '例如 design-plan', maxLength: 200 });
-  const instructions = Object.assign(el('textarea'), { rows: 4, maxLength: 8000, placeholder: '请检查方案的风险并给出改进建议…' });
-  const launch = () => {
-    const text = instructions.value.trim();
-    if (!text) return instructions.focus();
-    const args = ['consult', project.value];
-    if (choice) args.push('--adapter', choice.adapter, '--model', choice.model, '--effort', choice.effort);
-    if (item.value.trim()) args.push('--item', item.value.trim());
-    if (actionText([...args, text], 'chief')) { closeModal(); selectAgent('chief'); }
-  };
-  openPage({ title: '邀请审阅者', back: state.profiles?.worker ? () => modelForm('worker', false, true) : undefined, body: [
-    p('审阅意见直接交给 Chief 验收。', 'muted'),
-    div('modelPreview', el('span', 'muted', '审阅模型'), el('code', '', choice?.model ?? '沿用项目预设'), choice && effort(choice.effort)),
-    field('项目', div('pick', project, icon('updown'))), field('审阅要求', instructions), field('联席看板条目 ID（可选）', item),
-    div('actions', button('取消', closeModal, 'secondary'), button('开始审阅', launch, 'primary'))] });
-}
-
-function modelForm(id, profile = false, consult = false, back) {
+function modelForm(id, profile = false, back) {
   const refusal = profile && id === 'cyberPolicy', off = refusal && !state.profiles[id];
-  const current = consult ? state.profiles.worker : off ? state.profiles.gemini : profile ? state.profiles[id] : modelFor(id);
+  const current = off ? state.profiles.gemini : profile ? state.profiles[id] : modelFor(id);
   if (!current) return notify('该成员已离开工作区', true);
   const engine = profile && (id === 'codex' || id === 'gemini' || id === 'claude');
   const adapter = segmented('引擎', [['Gemini', 'agy-acp'], ['Codex', 'codex-app-server'], ['Claude Code', 'claude-code']], current.adapter ?? current.engineKind);
@@ -1655,7 +1552,7 @@ function modelForm(id, profile = false, consult = false, back) {
   const status = el('small', 'muted');
   status.setAttribute('role', 'status');
   const preview = div('modelPreview');
-  const saveButton = button(consult ? '下一步' : '保存设置', () => save(false), 'primary');
+  const saveButton = button('保存设置', () => save(false), 'primary');
   const refresh = button('刷新', () => load(true), 'link');
   const filter = button('搜索', () => {
     find.hidden = !find.hidden;
@@ -1772,31 +1669,29 @@ function modelForm(id, profile = false, consult = false, back) {
   };
   function save(inherit) {
     if (!inherit && saveButton.disabled) return;
-    if (consult) return inviteReviewer(inherit ? undefined : { adapter: adapter.value, model: exactId(), effort: levels.value });
-    const args = ['model', profile ? 'default' : 'set', id];
+    const args = ['model', 'set', id];
     if (!engine) args.push(adapter.value);
     if (!inherit) args.push(exactId(), '--effort', levels.value);
     if (action(args, profile ? 'chief' : id)) closeModal();
   }
   openPage({
-    title: consult ? '选择审阅模型' : (profile ? '编辑预设 · ' + ROLE_NAME[id] : '更换型号 · ' + name(id)), back, body: [
-      p(consult ? '只用于本次审阅，团队预设保持不变。' : refusal ? (off ? '目前已关闭。' : '') + 'Codex 因 cyber_policy 中止任务时，由这里的引擎接手，目标结束后恢复原引擎。' : profile ? '预设会写入工作区配置。成员独立设置优先。' : '保存后对下一轮生效，当前执行不会中断。', 'muted'),
+    title: profile ? '编辑预设 · ' + ROLE_NAME[id] : '更换型号 · ' + name(id), back, body: [
+      p(refusal ? (off ? '目前已关闭。' : '') + 'Codex 因 cyber_policy 中止任务时，由这里的引擎接手，目标结束后恢复原引擎。' : profile ? '预设会写入工作区配置。成员独立设置优先。' : '保存后对下一轮生效，当前执行不会中断。', 'muted'),
       div('field', '引擎', adapter),
       div('modelChoices', div('row', '模型', gap(), filter, manual, refresh), find, div('pick', model, icon('updown')), custom, status),
       div('field', '思考强度', levels, unsupported), preview,
       div('actions modelActions',
         profile && !engine && button('跟随引擎', () => save(true), 'secondary'),
-        refusal && !off && button('不换引擎', () => { if (action(['model', 'default', id, 'off'], 'chief')) closeModal(); }, 'secondary'),
-        consult && button('沿用项目预设', () => save(true), 'secondary'),
-        !consult && !profile && button('跟随预设', () => confirmAction('跟随预设', `取消 ${name(id)} 的单独选择，改用工作区模型配置。`,
-          () => { if (action(['model', 'inherit', id], id)) closeModal(); }, '跟随预设'), 'secondary'),
+        refusal && !off && button('不换引擎', () => { if (action(['model', 'set', id, 'off'], 'chief')) closeModal(); }, 'secondary'),
+        !profile && button('跟随预设', () => confirmAction('跟随预设', `取消 ${name(id)} 的单独选择，改用工作区模型配置。`,
+          () => { if (action(['model', 'set', id, 'preset'], id)) closeModal(); }, '跟随预设'), 'secondary'),
         gap(), button('取消', back ?? closeModal, 'secondary'), saveButton)],
   });
   resetModel(current);
 }
 function profiles() {
   if (!state.profiles) return notify('请在本机更新 Agora 后台服务', true);
-  const row = ([key, m]) => pressable('listBtn', () => modelForm(key, true, false, profiles),
+  const row = ([key, m]) => pressable('listBtn', () => modelForm(key, true, profiles),
     div('avatar ' + (key === 'codex' ? 'worker' : key), icon(key === 'gemini' ? 'spark' : key === 'codex' ? 'worker' : key === 'cyberPolicy' ? 'shield' : key)),
     stack(ROLE_NAME[key], m ? modelLabel(m) : '已关闭'), icon('next'));
   // An older computer sends no engine for refused work.
@@ -1804,8 +1699,8 @@ function profiles() {
     const rows = Object.entries(state.profiles).filter(([key]) => keys.includes(key)).map(row);
     return rows.length ? [el('h3', '', title), ...rows] : [];
   };
-  modal('引擎与角色预设', p('角色沿用它所用引擎的预设，也可以单独指定。成员自己的设置优先于这里。', 'muted'),
-    ...section('引擎', 'codex', 'gemini', 'claude'), ...section('角色', 'chief', 'pm', 'worker'), ...section('Codex 拒绝任务时', 'cyberPolicy'));
+  modal('引擎预设', p('成员按所用引擎取这里的预设。成员自己的设置优先于这里。', 'muted'),
+    ...section('引擎', 'codex', 'gemini', 'claude'), ...section('Codex 拒绝任务时', 'cyberPolicy'));
 }
 
 // ── Requests ─────────────────────────────────────────────────────────────────
@@ -1821,52 +1716,14 @@ function openReply(q, back) {
   input.focus();
 }
 
-let shownApproval;
-function approvalCard(list) {
-  const at = Math.max(0, list.findIndex((v) => v.approvalId === shownApproval)), a = list[at];
-  shownApproval = a.approvalId;
-  const parts = approvalParts(a.summary, state.orgNodes.map((n) => n.agentId));
-  const allowed = (option) => !a.allowOptions || a.allowOptions.includes(option);
-  const decide = (label, decision, note, cls) => button(label, () => confirmAction(label, [
-    p([parts.member && name(parts.member), note].filter(Boolean).join(' · ')), p(parts.text, 'command')], () => {
-    if (!state.pendingApprovals.some((v) => v.approvalId === a.approvalId)) return notify('该请求已处理', true);
-    action([], agent, { approvalId: a.approvalId, decision });
-  }, label, decision === 'deny'), cls);
-  const turn = (step) => { shownApproval = list[(at + step + list.length) % list.length].approvalId; renderRequests(); };
-  // Another request is another card: a click that began on one never counts for the next.
-  return keyed('approval ' + a.approvalId, div('callout',
-    div('calloutHead', icon('shield'), el('b', '', '等待审批'), parts.member && tag(name(parts.member)), gap(),
-      list.length > 1 && div('pager', iconButton('back', '上一项', () => turn(-1)), el('small', '', at + 1 + ' / ' + list.length), iconButton('next', '下一项', () => turn(1)))),
-    // The request scrolls inside the card; its buttons stay in view.
-    div('calloutBody', p(parts.text, 'command')),
-    div('actions',
-      allowed('allow_once') && decide('允许一次', 'allow_once', '只执行这一次', 'primary'),
-      allowed('allow_session') && decide('本会话允许', 'allow_session', '本会话中同类操作不再询问', 'secondary'),
-      decide('拒绝', 'deny', '不执行，成员会收到拒绝', 'secondary danger'))));
-}
-function reorgCard(r) {
-  const phases = { previewed: '待确认', committing: '切换中' };
-  const title = r.sources.join('、') + ' → ' + (r.targets.join('、') || '归档');
-  const execute = (verb) => { closeModal(); action(['reorg', verb, r.reorgId], 'chief'); };
-  const inspect = () => modal('团队重组 · ' + phases[r.phase], p(title),
-    r.error && p(r.error, 'warn'),
-    p('阻塞 ' + r.blockers.length),
-    ...[...r.warnings, ...r.blockers].map((text) => p(text, 'muted')),
-    r.details && markdown(r.details),
-    div('actions', r.phase !== 'committing' && button('取消重组', () => execute('cancel'), 'secondary'),
-      r.phase === 'previewed' && !r.blockers.length && button('确认切换团队', () => execute('commit'), 'primary')));
-  return keyed('reorg ' + r.reorgId, div('callout slim', icon('team'), stack('团队重组 · ' + (phases[r.phase] || r.phase), title + ' · 阻塞 ' + r.blockers.length),
-    button('查看', inspect, 'secondary')));
-}
 function renderRequests() {
-  const { pendingApprovals: approvals, pendingUserInputs: inputs, activeReorg } = state, q = inputs[0], hold = state.models?.find((m) => m.hold);
-  if (!dirty('request', [approvals, shownApproval, q, inputs.length, hold, activeReorg])) return;
-  const card = approvals.length ? approvalCard(approvals)
-    : q ? keyed('question ' + q.inputId, div('callout',
+  const { pendingUserInputs: inputs } = state, q = inputs[0], hold = state.models?.find((m) => m.hold);
+  if (!dirty('request', [q, inputs.length, hold])) return;
+  const card = q ? keyed('question ' + q.inputId, div('callout',
       div('calloutHead', icon('chat'), el('b', '', '需要你的答复'), gap(), inputs.length > 1 && el('small', '', '另有 ' + (inputs.length - 1) + ' 项')),
       div('calloutBody', p(q.summary)), div('actions', button('回答问题', () => openReply(q), 'primary'))))
     : hold ? keyed('hold ' + hold.agentId, div('callout slim', icon('alert'), stack('等待选择型号', hold.hold.message), button('选择型号', () => modelForm(hold.agentId), 'primary')))
-    : activeReorg ? reorgCard(activeReorg) : undefined;
+    : undefined;
   show($('request'), present([card]));
 }
 
@@ -1875,7 +1732,6 @@ const IDEAS = [
   ['folder', '了解这个项目', '它做什么、怎么运行、先改进什么', 'auto', '阅读这个仓库，说明它做什么、怎么运行，再列出最值得先改进的三件事。'],
   ['done', '修复失败的测试', '跑一遍测试，找出原因并修好', 'auto', '运行测试，找出失败的用例并修复，最后说明原因。'],
   ['shield', '审阅最近的改动', '指出风险和遗漏的测试', 'auto', '审阅最近一次提交，指出风险、遗漏的测试和可以简化的地方，先不修改文件。'],
-  ['team', '配置团队', '描述分工，预览后再应用', 'setup', ''],
 ];
 // An idea fills the empty editor, or takes the place of another one. The user's own words stay.
 function suggestIdea(mode, text) {
@@ -1987,7 +1843,7 @@ function renderUpgrade() {
   $('send').disabled = !!(handoff || (up && ['switch', 'check', 'deploy', 'verify', 'rollback'].includes(up.phase)));
   Object.assign($('upgrade'), {
     hidden: !state?.canUpgrade,
-    textContent: busy || handoff ? '升级中' : state?.deployment?.automatic ? '升级 · 自动' : '升级',
+    textContent: busy || handoff ? '升级中' : '升级',
     disabled: !!(busy || handoff),
     title: '当前版本 ' + (state?.version || ''),
   });
@@ -2017,37 +1873,28 @@ const newTask = () => button('新建任务', () => compose('auto'), 'secondary',
 const TAB_VIEWS = {
   chat: { rows: renderChat, data: (n) => [n, state.agent, state.lines, state.timestamps, state.dividers, state.activity?.[agent], state.chatProgress, state.goal, modelFor(agent)] },
   tasks: { title: '执行面板', count: () => state.taskCount ?? state.tasks?.length ?? 0,
-    actions: () => [state.canManagePrefs&&button('项目偏好',()=>preferencesPage(taskById(selectedTask)?.projectId),'secondary'),newTask()].filter(Boolean), rows: taskList,
+    actions: () => [newTask()], rows: taskList,
     data: () => [state.tasks,state.goals,state.taskCount,state.taskSnapshotSeq,state.goal,state.models,state.activity,taskScope,taskFilter,selectedTask,executionPage] },
   models: { title: '团队', count: () => (state.models?.length ?? 0) + ' 位成员', rows: teamView,
-    actions: () => [button('引擎与角色预设', profiles, 'secondary', 'sliders')], data: () => [state.models, state.orgNodes] },
+    actions: () => [button('引擎预设', profiles, 'secondary', 'sliders')], data: () => [state.models, state.orgNodes] },
   resources: { title: '资源', rows: resourceList, data: () => [state.scheduler, state.tasks, state.models, state.orgNodes, state.usage] },
 };
 
 // The number of requests waiting in the tab's title, and on request a notice while the page is in the background.
 const alertsOn = () => localStorage.getItem('agora.alerts') === 'on' && globalThis.Notification?.permission === 'granted';
 function announceRequests() {
-  const waiting = [...(state.pendingApprovals ?? []), ...(state.pendingUserInputs ?? [])];
+  const waiting = state.pendingUserInputs ?? [];
   document.title = (waiting.length ? '(' + waiting.length + ') ' : '') + title;
-  const fresh = waiting.filter((r) => !alerted.has(r.approvalId ?? r.inputId));
+  const fresh = waiting.filter((r) => !alerted.has(r.inputId));
   // Only what still waits: a request that was answered never comes back. So the list that a reload for a new version
   // keeps holds every request still waiting, however long ago it came.
-  const ids = new Set(waiting.map((r) => r.approvalId ?? r.inputId));
+  const ids = new Set(waiting.map((r) => r.inputId));
   for (const id of alerted) if (!ids.has(id)) alerted.delete(id);
-  for (const r of fresh) alerted.add(r.approvalId ?? r.inputId);
+  for (const r of fresh) alerted.add(r.inputId);
   // What was already waiting when the page opened is on screen. Nothing on the lock screen names the command.
   if (!alertsReady) { alertsReady = true; return; }
   if (!fresh.length || !document.hidden || !alertsOn()) return;
-  const member = asker(fresh[0].summary);
-  const body = (fresh[0].approvalId ? (member ? member + ' 申请执行操作' : '有操作等待审批') : '有问题等待答复') + '，点按查看';
-  showAlert(fresh[0].approvalId ? '等待审批' : '等待答复', body, fresh[0].approvalId ?? fresh[0].inputId);
-}
-// The member who asks, when the summary begins with one, as Agora writes it. No other part of a summary, which may hold
-// the command, reaches the lock screen.
-function asker(summary) {
-  const parts = String(summary ?? '').split(' · ');
-  // A member's name as Agora allows it, optionally after its project: `chief`, `api/pm`, `网页/小李`.
-  return parts.length > 1 && /^[\p{L}\p{N}_-][\p{L}\p{N}._-]{0,39}(\/[\p{L}\p{N}_-][\p{L}\p{N}._-]{0,39})?$/u.test(parts[0]) ? parts[0] : '';
+  showAlert('等待答复', '有问题等待答复，点按查看', fresh[0].inputId);
 }
 async function showAlert(heading, body, tag) {
   try {
@@ -2060,14 +1907,14 @@ async function showAlert(heading, body, tag) {
 async function toggleAlerts() {
   if (alertsOn()) {
     localStorage.removeItem('agora.alerts');
-    notify('已关闭审批提醒');
+    notify('已关闭答复提醒');
     return false;
   }
   if (!globalThis.Notification) return notify('这个浏览器不支持网页提醒。iPhone 需先把本页添加到主屏幕', true), false;
   if (await Notification.requestPermission() !== 'granted') return notify('浏览器未允许提醒，可在网站设置中开启', true), false;
   try { await navigator.serviceWorker?.register('/sw.js'); } catch { /* Then reminders come from the page while it is open. */ }
   localStorage.setItem('agora.alerts', 'on');
-  notify('已开启审批提醒：页面在后台时，新的审批和问题会弹出提醒');
+  notify('已开启答复提醒：页面在后台时，成员的新问题会弹出提醒');
   return true;
 }
 
@@ -2189,23 +2036,16 @@ function refreshComposer() {
   }
   $('clearMode').hidden = !MODE_NAMES[mode];
   $('modeName').textContent = MODE_NAMES[mode] ?? '';
-  $('afterTask').hidden = mode !== 'auto' || steer || !state.canUpgrade || handoff || !!state.deployment?.automatic;
-  if ($('afterTask').hidden) $('upgradeAfter').checked = false;
   const hint = steer ? '补充当前任务，@ 可指定其他成员…' : HINTS[mode];
   if ($('draft').placeholder !== hint) $('draft').placeholder = hint;
-  $('context').textContent = { setup: '预览后才写入', message: '不新开一轮', auto: steer ? '补充本轮' : '' }[mode] ?? '';
-  $('send').title = mode === 'setup' ? '预览配置' : steer ? '补充到当前轮次' : '发送';
+  $('context').textContent = mode === 'auto' && steer ? '补充本轮' : '';
+  $('send').title = steer ? '补充到当前轮次' : '发送';
   // A message shows itself, and a goal shows its progress. Only what has no other sign is counted here.
   const quiet = mine().filter((entry) => !entry.echo || entry.body.agent !== agent), sending = quiet.filter((entry) => outbox.has(entry.id)).length;
   const working = quiet.filter((entry) => !outbox.has(entry.id) && entry.args[0] !== 'auto').length;
   show($('pending'), present([
-    state.deployment?.automatic && mode === 'auto' && !steer && keyed('auto', el('span', 'good', '已开启自动完整升级')),
     sending > 0 && keyed('sending', el('span', '', spinner(), sending + (detached ? ' 项等待连接' : ' 项发送中'))),
     working > 0 && keyed('working', el('span', '', spinner(), working + ' 项操作处理中')),
-    preview && keyed('preview', confirmBtn('应用已预览的配置', '应用配置', '将最近预览的团队配置写入当前工作区。', () => {
-      action(['setup', '--apply'], 'chief');
-      selectAgent('chief');
-    }, 'primary', undefined, '应用')),
   ]));
   renderUnsent();
 }
@@ -2248,7 +2088,7 @@ function compose(mode, text) {
   closePanels();
   closeModal();
   $('mode').value = mode;
-  receiver = mode === 'message' ? agent : undefined;
+  receiver = undefined;
   const field = $('draft');
   if (text !== undefined) {
     field.value = text;
@@ -2262,13 +2102,11 @@ function compose(mode, text) {
 function submit() {
   if (!state || $('send').disabled) return;
   const mode = $('mode').value, text = tidy($('draft').value);
-  if (!text && mode !== 'setup') return;
+  if (!text) return;
   if (mode === 'auto' && text === '/') return palette();
   if (mode === 'auto' && text === '@') return chooseMember();
   let {target, body} = chatDestination(state.orgNodes, receiver || agent, mode, text);
-  let args = mode === 'message' ? ['message', target, text]
-    : mode === 'setup' ? ['setup', '--dry-run', text]
-      : [mode, body];
+  let args = [mode, body];
   let typed = { verbatim: true };
   const command = mode === 'command' || (mode === 'auto' && text.startsWith('/'));
   if (command) {
@@ -2277,12 +2115,9 @@ function submit() {
     typed = state.typed ? { line, args: undefined } : {};
     args = line.match(/"[^"]*"|'[^']*'|[^\s]+/g)?.map((t) => t.replace(/^(['"])(.*)\1$/, '$2')) || [];
     if (!args.length) return;
-    if (args[0] === 'message') target = args[1];
   }
   if (!nodeFor(target)) return notify('收件人已离开该工作区', true);
-  const upgradeAfter = args[0] === 'auto' && $('upgradeAfter').checked && state.canUpgrade;
   const clear = () => {
-    $('upgradeAfter').checked = false;
     $('draft').value = '';
     $('draft').style.height = '';
     $('mode').value = 'auto';
@@ -2291,32 +2126,22 @@ function submit() {
     refreshComposer();
   };
   // On a page of its own the whole answer fits.
-  if (command && state.diffs && args[0] === 'changes' && (args.length === 1 || (args.length === 3 && args[1] === '--project'))) {
-    if (showChanges(args[2] ?? 'main')) clear(); // the same project as in the terminal
+  // A commit without files shows what there is to commit.
+  if (command && state.diffs && args[0] === 'commit' && args.length === 1) {
+    if (showChanges()) clear();
     return;
   }
   const execute = () => {
-    if (args[0] === 'setup') preview = false;
-    const words = command || mode === 'setup' ? undefined : text.replace(/^@\S+\s+/, '').trim();
-    if (!action(args, target, { upgradeAfter, ...typed }, { mode, text }, words)) return;
+    const words = command ? undefined : text.replace(/^@\S+\s+/, '').trim();
+    if (!action(args, target, typed, { mode, text }, words)) return;
     clear();
     // What was just sent comes into view, wherever the conversation was.
     follow = true;
     if (!detached || target === agent) selectAgent(target);
   };
-  if (upgradeAfter) {
-    confirmAction('交付成功后升级', state.deployment?.enabled
-      ? '仅本次任务成功后，自动测试、提交并推送到 ' + state.deployment.destination + '，然后部署远端并更新本机。'
-      : '本次任务成功后，自动测试并升级本机 Agora。所有共享此后台的工作区都将短暂重启。', execute, '提交任务');
-  } else if (args[0] === 'upgrade') {
-    if (args[1] === 'auto' && ['on', 'off'].includes(args[2]) && args.length === 3) {
-      const config = state.deployment;
-      if (!config?.enabled) return notify('请先在本机配置部署目标', true);
-      confirmAction('自动完整升级', args[2] === 'on' ? '后续任务成功交付后将持续自动推送到 ' + config.destination +
-        ' 并更新远端和本机。' : '关闭当前工作区的自动完整升级。', execute);
-    } else if (args.length === 1 || (args.length === 2 && ['local', 'full', 'remote'].includes(args[1]))) {
-      upgradePanel(args[1]);
-    } else notify('请使用升级面板选择操作', true);
+  if (args[0] === 'upgrade') {
+    if (args.length === 1 || (args.length === 2 && ['local', 'full', 'remote'].includes(args[1]))) upgradePanel(args[1]);
+    else notify('请使用升级面板选择操作', true);
   }
   else if (command && !onlyReads(args)) confirmAction('执行工作区命令', p(text, 'command'), execute, '执行');
   else execute();
@@ -2326,18 +2151,12 @@ function submit() {
 let offer, declined;
 const memberEntries = () => state.orgNodes.filter((n) => n.active && (!n.temporary || n.running)).map((n) => ({
   id: n.agentId, title: name(n.agentId), sub: (phaseOf(n) || statusText(n)) + ' · ' + modelLabel(modelFor(n.agentId)), image: () => avatar(n) }));
-const commandEntries = () => {
-  const project = currentProject();
-  return [
-    ['工作区状态', '/status'], ['列出所有模型', '/model list'], ['工作副本', '/worktree list'],
-    ['搜索共享知识', '/kb search '], ['打开共享知识', '/kb show '],
-    ['查看项目改动', '/changes --project ' + project], ['继续目标', '/auto --wave '],
-    ['查看目标状态', '/wave status'], ['暂停目标', '/wave pause '], ['恢复目标', '/wave resume '],
-    ['创建 Worker', '/worker add '], ['暂停项目', '/project pause '], ['恢复项目', '/project resume '],
-    ['远端实验或临时构建（不改本地仓库）', '/auto --no-repo-write '],
-    ['重试缺少交付物的任务', '/task retry '],
-  ].map(([title, cmd]) => ({ title, sub: cmd, cmd, image: () => icon('command') }));
-};
+const commandEntries = () => [
+  ['工作区状态', '/status'], ['成员型号与引擎预设', '/model'],
+  ['搜索共享知识', '/kb search '], ['打开共享知识', '/kb show '], ['查看目录改动', '/commit'],
+  ['暂停目标或任务', '/pause '], ['恢复目标或任务', '/resume '], ['取消目标或任务', '/cancel '],
+  ['远端实验或临时构建（不改本地仓库）', '/auto --no-repo-write '],
+].map(([title, cmd]) => ({ title, sub: cmd, cmd, image: () => icon('command') }));
 function suggest(asked) {
   const field = $('draft'), mode = $('mode').value;
   asked ??= document.activeElement === field && completing(field.value, field.selectionStart);
@@ -2415,17 +2234,17 @@ $('clearMode').onclick = () => {
 let changesRequest;
 onModalClosed(() => { changesRequest = undefined; });
 /** What a project has not committed yet, on a page of its own. Returns whether it was asked for. */
-function showChanges(projectId, member = agent, back) {
+function showChanges(member = agent, back) {
   if (!state.diffs) {
     // An older computer writes them into the conversation.
-    if (!action(['changes', '--project', projectId], member)) return false;
+    if (!action(['commit'], member)) return false;
     follow = true;
     return selectAgent(member);
   }
   const id = crypto.randomUUID();
-  if (!send('history', { id, changes: projectId })) return false;
-  const page = (...body) => openPage({ title: '项目改动 · ' + projectId, cls: 'sheet', back, body });
-  const again = div('actions', button('刷新', () => showChanges(projectId, member, back), 'secondary'));
+  if (!send('history', { id, changes: true })) return false;
+  const page = (...body) => openPage({ title: '目录改动', cls: 'sheet', back, body });
+  const again = div('actions', button('刷新', () => showChanges(member, back), 'secondary'));
   page(div('waitRow', spinner(), '正在读取尚未提交的改动'));
   const shown = openedPages;
   const done = (b) => {
@@ -2448,18 +2267,10 @@ function showChanges(projectId, member = agent, back) {
 let libraryRequest;
 onModalClosed(() => { libraryRequest = undefined; });
 function searchLibrary() {
-  const projectId = currentProject();
-  const scope = segmented('范围', [['共享库', 'shared'], ['项目草稿 · ' + projectId, 'project'], ['本机资料', 'local']], 'shared');
-  let exchange = false;
-  scope.hidden = true;
-  const sourceList = select([['全部可用库', '']], '');
-  const picker = field('知识库', sourceList);
-  picker.hidden = true;
-  const sharedProject = state.orgNodes.some(n => n.projectId === projectId) ? projectId : undefined;
   const query = Object.assign(el('input'), {type: 'search', placeholder: '输入关键词，用空格分隔', maxLength: 256});
   const results = div('libraryResults');
   results.setAttribute('aria-live', 'polite');
-  const hint = () => results.replaceChildren(p(scope.value === 'shared' ? '只查本机已同步的发布版本，不含草稿。' : '这里的内容尚未发布。', 'muted'));
+  const hint = () => results.replaceChildren(p('只查本机已同步的发布版本，不含草稿。', 'muted'));
   const request = (params, show) => {
     const id = crypto.randomUUID();
     const done = b => {
@@ -2470,33 +2281,22 @@ function searchLibrary() {
     };
     libraryRequest = {id, done, action: params.action};
     results.replaceChildren(div('waitRow', spinner(), '正在读取'));
-    if (!send('history', {id, library: params})) done({message: '连接中断，请稍后重试'});
+    if (!send('history', {id, library: {...params, scope: 'shared'}})) done({message: '连接中断，请稍后重试'});
     else setTimeout(() => { if (libraryRequest?.id === id) done({}); }, 12000);
-  };
-  const fillSources = sources => {
-    const options = sources.map(s => new Option([s.name, s.sourceId, s.available ? 'v' + s.revision : '不可用'].filter(Boolean).join(' · '), s.sourceId));
-    sourceList.replaceChildren(new Option('全部可用库', ''), ...options);
-    picker.hidden = !options.length;
   };
   const search = () => {
     if (!query.value.trim()) return query.focus();
     query.blur();
-    const source = {scope: scope.value, projectId: scope.value === 'shared' ? sharedProject : scope.value === 'project' ? projectId : undefined,
-      sourceId: scope.value === 'shared' && sourceList.value || undefined};
-    const caption = data => p([data.label || (exchange && '共享知识'), data.author, !exchange && data.sourceId,
-      data.revision && 'v' + data.revision, !exchange && data.version?.slice(0,12),
+    const caption = data => p([data.label || '共享知识', data.author, data.revision && 'v' + data.revision,
       data.tags?.join(' · '), data.cache?.updated && '同步于 ' + new Date(data.cache.updated).toLocaleString()].filter(Boolean).join(' · '), 'muted');
     const show = data => {
-      if (!exchange && picker.hidden && data.sources) fillSources(data.sources);
-      const open = (hit, offset, previous = []) => request({
-        ...source, exchange, action: 'read', sourceId: hit.sourceId, path: hit.path, id: hit.id, ref: hit.ref, offset, limit: exchange ? 16384 : undefined,
-      }, file => {
+      const open = (hit, offset, previous = []) => request({ action: 'read', id: hit.id, ref: hit.ref, offset, limit: 16384 }, file => {
         const nav = button('返回搜索结果', () => show(data), 'link', 'back');
-        results.replaceChildren(nav, caption(file), el('h3', '', file.title || file.path || hit.title),
-          div('libraryHit', el('b', '', hit.line ? '第 ' + hit.line + ' 行' : '命中片段'), p(hit.excerpt)),
+        results.replaceChildren(nav, caption(file), el('h3', '', file.title || hit.title),
+          div('libraryHit', el('b', '', '命中片段'), p(hit.excerpt)),
           markdown(file.content));
         // Keep the original reference on every page. A version change requires a new search.
-        if (exchange && (previous.length || file.nextOffset)) {
+        if (previous.length || file.nextOffset) {
           const paging = div('choices');
           if (previous.length) paging.append(button('上一页', () => open(hit, previous.at(-1), previous.slice(0,-1)), 'link', 'back'));
           if (file.nextOffset) paging.append(button('下一页', () => open(hit, file.nextOffset, [...previous,offset || 0]), 'link', 'next'));
@@ -2507,39 +2307,18 @@ function searchLibrary() {
           p(note.content || note.excerpt || '')));
         $('modalBody').scrollTop = 0;
       });
-      const missing = data.sources?.filter(s => !s.available).map(s => s.name || s.sourceId);
       results.replaceChildren(caption(data),
-        ...(missing?.length ? [p('未能查询 ' + missing.join('、'), 'danger')] : []),
-        p(data.available === false ? '尚未同步共享内容' : (data.scanned == null ? '' : '已查 ' + data.scanned + ' 篇，') +
-          '找到 ' + data.hits.length + ' 条' + (data.skipped ? '，跳过 ' + data.skipped + ' 项' : '') +
+        p(data.available === false ? '尚未同步共享内容' : '找到 ' + data.hits.length + ' 条' +
           (data.truncated ? '。仅展示部分结果，请缩小范围。' : '')),
         ...data.hits.map(hit => pressable('listBtn', () => open(hit), icon('file'),
-          stack([hit.title || hit.path, hit.author, !exchange && hit.sourceId, hit.revision && 'v' + hit.revision,
-            hit.line && '第 ' + hit.line + ' 行'].filter(Boolean).join(' · '),
-            hit.excerpt), icon('next'))));
+          stack([hit.title, hit.author, hit.revision && 'v' + hit.revision].filter(Boolean).join(' · '), hit.excerpt), icon('next'))));
     };
-    request({...source, exchange, action: 'search', query: query.value.trim()}, show);
+    request({action: 'search', query: query.value.trim()}, show);
   };
-  sourceList.onchange = query.oninput = () => {
-    if (libraryRequest?.action !== 'sources') libraryRequest = undefined;
-    hint();
-  };
-  scope.onchange = () => {
-    libraryRequest = undefined;
-    sourceList.value = '';
-    picker.hidden = true;
-    hint();
-    if (scope.value === 'shared') request({action: 'sources', scope: 'shared', projectId: sharedProject}, data => {
-      exchange = data.exchange === true;
-      scope.hidden = exchange;
-      if (!exchange) fillSources(data.sources);
-      if (data.sources.length) hint();
-      else results.replaceChildren(p('当前范围尚未登记共享库。', 'muted'));
-    });
-  };
+  query.oninput = () => { libraryRequest = undefined; hint(); };
   query.onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); search(); } };
-  openPage({ title: '搜索知识库', cls: 'sheet', body: [scope, picker, div('libraryQuery', query, button('搜索', search, 'primary', 'search')), results] });
-  scope.onchange();
+  openPage({ title: '搜索知识库', cls: 'sheet', body: [div('libraryQuery', query, button('搜索', search, 'primary', 'search')), results] });
+  hint();
   query.focus();
 }
 
@@ -2558,24 +2337,21 @@ function paletteEntries() {
   const theme = (label, value, image) => entry('设置', '外观：' + label, '', image, () => setTheme(value), { asked: true, keys: 'theme dark light 主题 颜色' });
   return [
     entry('操作', '新建任务', '描述目标，交给 Chief', 'plus', () => compose('auto'), { keys: 'new task' }),
-    entry('操作', '查看项目改动', currentProject() + ' 中尚未提交的文件', 'branch', () => showChanges(currentProject()), { keys: 'diff changes git' }),
-    entry('操作', '搜索知识库', '查找原文、来源和发布版本', 'search', searchLibrary, { keys: 'library' }),
-    entry('操作', '给当前成员留言', '补充上下文，不新开一轮', 'send', () => compose('message'), { keys: 'message' }),
-    entry('操作', '配置团队', '描述分工，预览后应用', 'team', () => compose('setup'), { keys: 'setup team' }),
-    entry('操作', '直接邀请审阅者', '选择本次模型和思考强度', 'shield', () => state.profiles?.worker ? modelForm('worker', false, true) : inviteReviewer(), { keys: 'review consult' }),
+    entry('操作', '查看目录改动', '尚未提交的文件', 'branch', () => showChanges(), { keys: 'diff changes git commit' }),
+    entry('操作', '搜索知识库', '查找共享知识的发布版本', 'search', searchLibrary, { keys: 'library kb' }),
     entry('操作', '读取历史', '当前成员更早的对话', 'clock', openHistory, { keys: 'history' }),
     entry('前往', '对话', '', 'chat', () => setTab('chat'), { keys: 'chat' }), entry('前往', '任务', '', 'tasks', () => setTab('tasks'), { keys: 'tasks' }),
     entry('前往', '团队', '', 'team', () => setTab('models'), { keys: 'team models 模型' }), entry('前往', '资源', '', 'gauge', () => setTab('resources'), { keys: 'resources usage 用量' }),
-    // The changes of a project are among the actions already.
-    ...commandEntries().filter((c) => !c.cmd.startsWith('/changes')).map((c) => ({ ...c, group: '命令', run: () => runCommand(c.cmd) })),
+    // The changes in the directory are among the actions already.
+    ...commandEntries().filter((c) => c.cmd !== '/commit').map((c) => ({ ...c, group: '命令', run: () => runCommand(c.cmd) })),
     ...memberEntries().map((m) => ({ ...m, group: '成员', run: () => selectAgent(m.id) })),
     ...[...workspaces].filter(([id]) => id !== host).map(([id, label]) => entry('会话', label, '切换到这个会话', 'layers', () => { selectSession(id); flush(); })),
     ...[...state.tasks ?? []].reverse().map((t) => ({ group: '任务', title: briefTitle(t.title), sub: [name(t.assignee), taskLabel(t)].join(' · '), keys: t.taskId,
       image: () => stateIcon(t), run: () => openTask(t), asked: true })),
-    entry('设置', '引擎与角色预设', '各引擎和角色默认的型号', 'sliders', profiles, { asked: true, keys: 'profiles models' }),
-    entry('设置', '设置', '外观、审批提醒和登录记录', 'nut', settingsPage, { asked: true, keys: 'settings' }), entry('设置', '使用帮助', '', 'help', guide, { asked: true, keys: 'help' }),
+    entry('设置', '引擎预设', '各引擎默认的型号', 'sliders', profiles, { asked: true, keys: 'profiles models' }),
+    entry('设置', '设置', '外观、答复提醒和登录记录', 'nut', settingsPage, { asked: true, keys: 'settings' }), entry('设置', '使用帮助', '', 'help', guide, { asked: true, keys: 'help' }),
     theme('跟随系统', 'system', 'screen'), theme('浅色', 'light', 'sun'), theme('深色', 'dark', 'moon'),
-    ...(state.canReset ? [entry('设置', '重置工作区', '预览、备份并清空历史，可保留团队', 'clock', resetWorkspacePage, { asked: true, keys: 'reset' })] : []),
+    ...(state.canReset ? [entry('设置', '重置工作区', '预览、备份并清空历史，可保留配置', 'clock', resetWorkspacePage, { asked: true, keys: 'reset' })] : []),
     ...(state.canUpgrade ? [entry('设置', '升级 Agora', '当前 ' + state.version, 'layers', () => upgradePanel(), { asked: true, keys: 'upgrade' })] : []),
   ];
 }
@@ -2814,19 +2590,12 @@ function upgradePanel(initial) {
     choices.append(item);
   }
   selectMode(selected);
-  const toggle = button(config.automatic ? '关闭' : '开启', () => {
-    const set = () => { closeModal(); action(['upgrade', 'auto', config.automatic ? 'off' : 'on']); };
-    if (config.automatic) set();
-    else confirmAction('开启自动完整升级', '在此自开发工作区中，每次成功交付源码修改后都将自动测试、提交并推送到 ' +
-      config.destination + '，部署到 ' + config.site + ' 并更新本机。设置将持续生效，直到你关闭它。', set, '确认开启');
-  }, 'secondary');
   modal('升级 Agora',
     div('row releaseInfo', tag('本机 ' + state.version), tag('Remote ' + (release?.version || '未知')),
       release?.web && tag('网页 ' + release.web.slice(0, 7))),
     choices,
     summary,
-    config.enabled ? div('setting', stack('交付成功后自动完整升级', config.automatic ? '已开启 · 仅此工作区' : '已关闭 · 开启后持续生效'), toggle)
-      : p(config.problem || '如需完整升级或远端部署，请先在本机配置 deploy.json。', 'muted'),
+    !config.enabled && p(config.problem || '如需完整升级或远端部署，请先在本机配置 deploy.json。', 'muted'),
     div('actions', button('取消', closeModal, 'secondary'), start));
 }
 $('upgrade').onclick = () => upgradePanel();
@@ -2871,7 +2640,7 @@ async function showDevices(back) {
       openPage({ title: '确认配对', back: () => showDevices(back), body: [
         stack(result.name, '配对码 ' + code.slice(0, 4) + '-' + code.slice(4)),
         p('将这台电脑绑定至 ' + username + '。请核对电脑上的配对码，只批准本人刚刚发起的请求。'),
-        p('配对后还需在本机单独开启分享。网页可读取已分享的会话、提交任务并审批。', 'muted'),
+        p('配对后还需在本机单独开启分享。网页可读取已分享的会话并提交任务。', 'muted'),
         div('actions', button('拒绝', () => decide(false), 'secondary'), button('批准配对', () => decide(true), 'primary')),
       ] });
     } catch (error) { failed(error); }
@@ -2899,7 +2668,7 @@ let resetRequest, resetReceipt;
 function resetWorkspacePage() {
   if (!state?.canReset || !host) return notify('当前会话不支持重置，请更新本机 Agora。', true);
   const selected = host, workspace = workspaces.get(host);
-  const modes = segmented('重置范围', [['仅清空历史', 'history'], ['重置团队和历史', 'all']], 'history');
+  const modes = segmented('重置范围', [['仅清空历史', 'history'], ['重置配置和历史', 'all']], 'history');
   const details = attrs(div('resetPreview'), { 'aria-live': 'polite' });
   const input = Object.assign(el('input'), { autocomplete: 'off', autocapitalize: 'off', spellcheck: false, placeholder: '输入完整工作区 ID' });
   const identity = el('code', 'resetIdentity', workspace);
@@ -2946,17 +2715,16 @@ function resetWorkspacePage() {
     input.disabled = false;
     submit.disabled = true;
     submit.hidden = retry.hidden = typed.hidden = true;
-    hint.textContent = keepConfig ? '保留项目、常驻成员和模型设置。' : '重新创建 Chief 和空的 main 项目，模型恢复默认设置。';
+    hint.textContent = keepConfig ? '保留配置和模型设置。' : '只留 Chief，配置和模型恢复默认设置。';
     details.replaceChildren(div('row', spinner(), '正在预览影响范围…'));
     ask({ step: 'preview', keepConfig }, (plan) => {
       if (plan.keepConfig !== keepConfig) return fail('重置范围已变化，请重新预览。');
       const s = plan.stats;
       const counts = div('resetCounts',
         stack(s.waves, '目标'), stack(s.tasks, '任务'), stack(s.messages, '消息'), stack(s.members + ' → ' + plan.members, '成员'));
-      const evidence = s.evidence ? '保留 ' + s.evidence + ' 条知识与交付报告的关联。原报告可在恢复备份后查看。' : '';
       details.replaceChildren(counts,
-        p('先备份约 ' + (plan.estimatedBytes / 1048576).toFixed(1) + ' MiB。会话、任务、审批和原报告随历史归档。'),
-        p('代码和知识正文保留。' + evidence + (plan.inactive ? '有 ' + plan.inactive + ' 个项目的知识绑定将暂停使用。' : '')),
+        p('先备份约 ' + (plan.estimatedBytes / 1048576).toFixed(1) + ' MiB。会话、任务和原报告随历史归档。'),
+        p('代码和知识正文保留。'),
         p('完成后关闭当前分享。请在本机重新开启分享，恢复备份也需在本机操作。', 'muted'));
       if (plan.blockers.length || !plan.ticket) {
         details.append(p(plan.blockers.join('。') || '当前暂不可重置', 'danger'));
@@ -2992,15 +2760,14 @@ function settingsPage() {
   const theme = segmented('外观', [['跟随系统', 'system', 'screen'], ['浅色', 'light', 'sun'], ['深色', 'dark', 'moon']], savedTheme());
   theme.onchange = () => setTheme(theme.value);
   const alerts = attrs(button('', async () => alerts.setAttribute('aria-checked', String(await toggleAlerts())), 'switch'),
-    { role: 'switch', 'aria-checked': String(alertsOn()), 'aria-label': '审批提醒' });
+    { role: 'switch', 'aria-checked': String(alertsOn()), 'aria-label': '答复提醒' });
   modal('设置',
     account && pressable('setting', () => showDevices(settingsPage), stack('我的设备', account.username + ' · 配对电脑或撤销访问'), icon('next')),
     div('setting tall', stack('外观', '只保存在当前浏览器'), theme),
-    div('setting', stack('审批提醒', '页面在后台时，新的审批和问题会弹出系统提醒，不显示命令内容。关闭页面后不再提醒。'), alerts),
+    div('setting', stack('答复提醒', '页面在后台时，成员的新问题会弹出系统提醒，不显示问题内容。关闭页面后不再提醒。'), alerts),
     pressable('setting', () => showLogins(settingsPage), stack('登录记录', '谁在什么时候、从哪里登录过'), icon('next')),
-    state?.canManagePrefs && pressable('setting',()=>preferencesPage(currentProject()),stack('我的开发偏好','按项目管理 · 保存在配对电脑'),icon('next')),
     state?.canReset && pressable('setting resetEntry', resetWorkspacePage,
-      stack('重置工作区', '预览并备份当前会话的工作区，可保留团队设置'), icon('next')),
+      stack('重置工作区', '预览并备份当前会话的工作区，可保留配置'), icon('next')),
     pressable('setting', () => guide(settingsPage), stack('使用帮助', '切换会话、下达任务和键盘操作'), icon('next')),
     state && p('本机 ' + state.version + ' · Remote ' + (release?.version || '未知') + (release?.web ? ' · 网页 ' + release.web.slice(0, 7) : ''), 'muted small'));
 }
@@ -3030,14 +2797,14 @@ function guide(back) {
   const topic = (image, title, text) => div('topic', icon(image), div('', el('h3', '', title), p(text)));
   openPage({ title: '使用帮助', back: typeof back === 'function' ? back : undefined, body: [
     topic('screen', '连接', '在本地 TUI 中点击 Remote，再选择「开启分享」。每个 TUI 只分享它所在的工作区。关闭分享或退出 TUI 后，浏览器会断开连接，后台任务继续。'),
-    topic('chat', '对话', '直接输入发给当前成员，@ 可以指定其他人，/ 查看命令。执行中发送会补充到当前轮，审批和待答问题由对应的按钮处理。'),
+    topic('chat', '对话', '直接输入发给当前成员，@ 可以指定其他人，/ 查看命令。执行中发送会补充到当前轮，成员的问题用「回答问题」答复。'),
     topic('tasks', '任务', '按目标与状态筛选，点开可查看进展、交付和相关任务。团队页设置成员的型号，资源页查看并发、共享资源与用量。'),
     topic('layers', '切换会话', '桌面端在左上角切换，手机上点右上角打开概览后切换。断线时画面会保留，恢复后自动同步。'),
     // A phone has none of these keys.
     !mobile.matches && el('h3', '', '键盘'),
     !mobile.matches && el('dl', 'shortcutList', ...[['搜索命令、成员或任务', key(apple ? '⌘' : 'Ctrl', 'K')], ['发送', key('Enter')], ['换行', key('Shift', 'Enter')], ['关闭弹窗或列表', key('Esc')]]
       .map(([label, keys]) => div('fact', el('dt', '', label), el('dd', '', keys)))),
-    p('手机回车换行，点发送按钮提交。模型和审批操作会直接影响本地任务，使用结束后请退出登录。', 'muted small'),
+    p('手机回车换行，点发送按钮提交。页面上的操作会直接影响本地任务，使用结束后请退出登录。', 'muted small'),
   ] });
 }
 $('guide').onclick = () => { closePanels(); guide(); };
@@ -3091,7 +2858,7 @@ function takeHistory(b) {
 }
 
 for (const t of document.querySelectorAll('[data-tab]')) t.onclick = () => setTab(t.dataset.tab);
-const QUICK_ACTIONS = { profiles, palette, history: openHistory, changes: () => showChanges(currentProject()) };
+const QUICK_ACTIONS = { profiles, palette, history: openHistory, changes: () => showChanges() };
 for (const b of document.querySelectorAll('[data-action]')) {
   b.onclick = () => {
     closePanels();

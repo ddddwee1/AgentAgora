@@ -149,7 +149,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
           status: status.status.needsReconciliation > 0 ? 'warn' : 'ok',
           detail:
             `Connected to Daemon (${status.workspaceId}, epoch=${status.daemonEpoch}) · ` +
-            `reconcile=${status.status.needsReconciliation}, pendingApprovals=${status.status.pendingApprovals}`,
+            `reconcile=${status.status.needsReconciliation}`,
           metadata: { workspaceId: status.workspaceId, daemonEpoch: status.daemonEpoch, status: status.status },
         });
       }

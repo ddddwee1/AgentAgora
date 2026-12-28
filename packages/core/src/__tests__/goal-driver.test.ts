@@ -1,62 +1,69 @@
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
 import { openWorkspace, UserWorkspace } from '../index.js';
 import { completionLine } from '../runtime/turn-stream.js';
-import { git, pinCheckout } from './reliability-fixtures.js';
+import { addWorker, git } from './reliability-fixtures.js';
 
 type Turn = Parameters<ScriptedTurnHandler>[0];
 
 // Every turn runs until the test ends it, so that no result depends on how long something takes.
-function workspace(execution = 12) {
+function workspace(execution = 12, runtime = '') {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-goal-')));
   const root = join(dir, 'repo');
   mkdirSync(root);
-  writeFileSync(join(root, 'agora.config.yaml'), [
-    'runtime: { concurrency: { interaction: 3, execution: ' + execution + ' } }',
-    'projects:', '  core:', '    rootDir: .', '    pm: { adapter: codex-app-server }', '    workers:',
-    ...['a', 'b', 'c', 'd'].map((name) => '      ' + name + ': { adapter: codex-app-server }'),
-  ].join('\n') + '\n');
+  writeFileSync(join(root, 'agora.config.yaml'), 'runtime: { concurrency: { interaction: 3, execution: ' + execution + ' }' + runtime + ' }\n' +
+    'defaults: { worker: { default: { adapter: codex-app-server } } }\n');
   git(root, 'init', '-b', 'dev'); git(root, 'add', '.'); git(root, 'commit', '-m', 'initial');
-  const running = new Map<string, (end: 'done' | 'unknown') => void>();
-  const started: string[] = [];
+  type End = 'done' | 'unknown' | 'ask';
+  const running = new Map<string, (end: End) => void>();
+  const started: string[] = [], told: string[] = [];
   const engine = new ScriptedMockAdapter({ onTurn: async (turn: Turn) => {
     const { taskId } = org.getActiveExecutionContextForAgent(turn.hostSessionId.split(':')[1]!)!;
     started.push(taskId);
-    const end = await new Promise<'done' | 'unknown'>((resolve) => running.set(taskId, resolve));
+    const end = await new Promise<End>((resolve) => running.set(taskId, resolve));
     running.delete(taskId);
-    const { hostSessionId, turnId } = turn;
-    if (end === 'unknown') turn.emit({ type: 'turn.failed', hostSessionId, turnId, code: 'CODEX_PROCESS_EXITED', message: 'gone',
+    if (turn.isCancelled()) told.push(taskId);
+    const { hostSessionId, turnId, connectionInstanceId, connectionGeneration } = turn;
+    if (end === 'ask') turn.emit({ type: 'user_input.requested', hostSessionId, turnId, isBlocking: true, timestamp: Date.now(),
+      ref: { connectionInstanceId, connectionGeneration, turnId, nativeRequestId: 'q' }, questions: [{ id: 'q', question: 'Which region?' }] });
+    else if (end === 'unknown') turn.emit({ type: 'turn.failed', hostSessionId, turnId, code: 'CODEX_PROCESS_EXITED', message: 'gone',
       retriable: true, executionOutcomeUnknown: true, timestamp: Date.now() });
     else turn.emit({ type: 'turn.completed', hostSessionId, turnId, finalText: 'ok\n' + completionLine(taskId), timestamp: Date.now() });
   } });
-  const org = openWorkspace({ workspaceId: 'goal', rootDir: root, dbPath: join(dir, 'state.sqlite'), configFile: join(root, 'agora.config.yaml'),
+  const open = () => openWorkspace({ workspaceId: 'goal', rootDir: root, dbPath: join(dir, 'state.sqlite'), configFile: join(root, 'agora.config.yaml'),
     providers: { 'codex-app-server': engine } });
+  let org = open();
+  const restart = async () => {
+    await org.shutdown();
+    return org = open();
+  };
   onTestFinished(async () => {
     for (const end of running.values()) end('done');
     await org.shutdown();
     rmSync(dir, { recursive: true, force: true });
   });
+  for (const member of ['a', 'b', 'c', 'd']) addWorker(org, member);
   const { store } = org;
   const task = (taskId: string, waveId: string, member: string, extra = {}) => store.createTask({
-    taskId, waveId, projectId: 'core', title: taskId, assignee: 'core/' + member, acceptanceCriteria: 'ok', ...extra });
+    taskId, waveId, projectId: 'main', title: taskId, assignee: member, acceptanceCriteria: 'ok', ...extra });
   const runs = (taskId: string) => vi.waitFor(() => expect([...running.keys()]).toContain(taskId), { timeout: 1500, interval: 5 });
-  const end = async (taskId: string, how: 'done' | 'unknown' = 'done') => { await runs(taskId); running.get(taskId)!(how); };
+  const end = async (taskId: string, how: End = 'done') => { await runs(taskId); running.get(taskId)!(how); };
   const status = (taskId: string) => store.getTask(taskId)!.status;
   const uncertain = () => vi.waitFor(() => expect(store.listExecutionIntents({ status: 'needs_reconciliation' })).toHaveLength(1));
-  const settle = async (action: 'retry-clean' | 'accept' | 'abort') => {
-    const { intentId } = store.listExecutionIntents({ status: 'needs_reconciliation' })[0]!;
-    await org.reconciliationManager.reconcileAsync('user:cli', 'stop', { intentId, action: 'request-stop' });
-    return org.reconciliationManager.reconcileAsync('user:cli', 'verdict', { intentId, action });
+  // The user confirms that the uncertain turn has stopped.
+  const settle = () => {
+    const { taskId } = store.listExecutionIntents({ status: 'needs_reconciliation' })[0]!;
+    return org.reconciliationManager.confirmStopped('user:cli', 'confirm', taskId);
   };
   // Any change of a model makes the driver look at all tasks. Afterwards it has decided about each of them.
   const look = async () => {
-    store.appendEvent('model.changed', { agentId: 'core/pm', reason: 'look again' });
+    store.appendEvent('model.changed', { agentId: 'chief', reason: 'look again' });
     await new Promise((resolve) => setTimeout(resolve, 150));
   };
-  return { root, org, store, user: new UserWorkspace(org), task, runs, end, status, running, started, uncertain, settle, look };
+  return { root, engine, org, restart, store, user: new UserWorkspace(org), task, runs, end, status, running, started, told, uncertain, settle, look };
 }
 
 describe('a queued task behind a long sibling', () => {
@@ -67,7 +74,7 @@ describe('a queued task behind a long sibling', () => {
     store.createWave({ waveId: 'other', goal: 'other' });
     task('long', 'mine', 'a', { repoWrite: false });
     task('queued', 'mine', 'c', own);
-    if (kind === 'model') org.models.block('core/c', 'mine', 'quota');
+    if (kind === 'model') org.models.block('c', 'mine', 'quota');
     else {
       task('holder', 'other', kind === 'member' ? 'c' : 'b', own);
       void org.runWave('other');
@@ -76,9 +83,15 @@ describe('a queued task behind a long sibling', () => {
     const mine = org.runWave('mine');
     await runs('long');
     expect([...running.keys()]).not.toContain('queued');
+    expect(org.taskPhase(store.getTask('long')!)).toEqual({ phase: 'running' });
+    // What a screen shows of a running turn comes with this event.
+    expect(store.listEventsAfter(0).find((e) => e.eventType === 'turn.started' && e.payload.taskId === 'long')?.payload)
+      .toMatchObject({ agentId: 'a', scheduler: { execution: { active: expect.any(Number) } } });
+    // A missing model is asked for separately.
+    expect(org.taskPhase(store.getTask('queued')!)).toEqual({ phase: 'queued', queueReason: kind === 'model' ? undefined : expect.stringMatching(/^等待/) });
     // Each of them sends a signal. Without one the slow look comes after two seconds.
     const freed = Date.now();
-    if (kind === 'model') org.models.select('core/c', { adapter: 'codex-app-server', model: 'next' });
+    if (kind === 'model') org.models.select('c', { adapter: 'codex-app-server', model: 'next' });
     else await end('holder');
     await runs('queued');
     expect(Date.now() - freed).toBeLessThan(1000);
@@ -87,6 +100,114 @@ describe('a queued task behind a long sibling', () => {
     await end('long');
     expect(await mine).toMatchObject({ status: 'succeeded' });
   });
+});
+
+it.each(['its goal', 'itself'])('tells the running turns of a cancelled goal to stop, and calls it cancelled only once they have (a turn started by %s)', async (by) => {
+  const { org, user, store, task, end, runs, told } = workspace();
+  store.createWave({ waveId: 'w', goal: 'g' });
+  task('long', 'w', 'a', { repoWrite: false });
+  const summary = () => org.waveTracker.evaluateWaveSummary('w');
+  const run = by === 'itself' ? org.dispatchTaskAttempt('long', { prompt: 'go' }) : user.run('w');
+  await runs('long');
+  org.cancelWave('user:cli', 'cancel', 'w');
+  expect(summary()).toMatchObject({ status: 'running' });
+  await end('long');
+  await run;
+  expect(summary()).toMatchObject({ status: 'cancelled', exitCode: 130 });
+  expect(told).toEqual(['long']);
+});
+
+it('stops only the task that a command names, and nothing when that command was already used for another', async () => {
+  const { org, user, store, task, end, runs, told, status } = workspace();
+  store.createWave({ waveId: 'w', goal: 'g' });
+  for (const member of ['a', 'b']) task('of-' + member, 'w', member, { repoWrite: false });
+  const run = user.run('w');
+  await runs('of-a');
+  await runs('of-b');
+  org.cancelTask('user:cli', 'stop', 'of-a');
+  expect(() => org.cancelTask('user:cli', 'stop', 'of-b')).toThrow(expect.objectContaining({ statusCode: 409 }));
+  await end('of-a');
+  await end('of-b');
+  await run;
+  expect(told).toEqual(['of-a']);
+  expect([status('of-a'), status('of-b')]).toEqual(['cancelled', 'succeeded']);
+});
+
+describe('a question to the user', () => {
+  it('is withdrawn when the user cancels the goal', async () => {
+    const { org, user, store, task, end } = workspace();
+    store.createWave({ waveId: 'w', goal: 'g' });
+    task('asks', 'w', 'a', { repoWrite: false });
+    const run = user.run('w');
+    await end('asks', 'ask');
+    expect(await run).toMatchObject({ status: 'awaiting_human', pendingHumanInputs: [expect.any(String)] });
+    org.cancelWave('user:cli', 'cancel', 'w');
+    expect(org.waveTracker.evaluateWaveSummary('w')).toMatchObject({ status: 'cancelled', exitCode: 130, pendingHumanInputs: [] });
+    expect(store.listUserInputs()).toMatchObject([{ status: 'cancelled' }]);
+  });
+
+  it('is answered in the session that asked, or in a new one when the engine cannot resume that, which is recorded', async () => {
+    const { engine, org, user, store, task, end } = workspace();
+    store.createWave({ waveId: 'w', goal: 'g' });
+    task('asks', 'w', 'a', { repoWrite: false });
+    const open = engine.openSession.bind(engine), resumed: unknown[] = [];
+    engine.openSession = async (input, signal) => {
+      resumed.push(input.resumeNativeSessionId);
+      if (resumed.length === 3) throw new Error('no such session');
+      return open(input, signal);
+    };
+    for (const how of ['ask', 'ask', 'done'] as const) {
+      const run = user.run('w');
+      await end('asks', how);
+      await run;
+      if (how === 'done') break;
+      expect(await org.hibernateIdleWorkers(Date.now() + 3_600_000)).toEqual(['goal:a']);
+      const { inputId } = store.listUserInputs({ status: 'pending' })[0]!;
+      await org.answerUserInput('user:cli', inputId, { inputId, answers: { q: ['west'] } });
+    }
+    expect(org.waveTracker.evaluateWaveSummary('w')).toMatchObject({ status: 'succeeded' });
+    // First a new session, then the same one again, then a refusal and a new one.
+    expect(resumed).toEqual([undefined, expect.any(String), resumed[1], undefined]);
+    expect(store.listEventsAfter(0).map((e) => e.eventType).filter((type) => type.startsWith('session.'))).toEqual([
+      'session.opened', 'session.hibernated', 'session.opened', 'session.hibernated', 'session.resume_fallback', 'session.opened']);
+  });
+});
+
+it('puts an idle member to sleep by itself', async () => {
+  const { user, store, task, end } = workspace(12, ', idleHibernateSec: 1');
+  store.createWave({ waveId: 'w', goal: 'g' });
+  task('short', 'w', 'a', { repoWrite: false });
+  const run = user.run('w');
+  await end('short');
+  await run;
+  await vi.waitFor(() => expect(store.listEventsAfter(0).find((e) => e.eventType === 'session.hibernated')?.payload)
+    .toMatchObject({ hostSessionId: 'goal:a' }), { timeout: 5000 });
+});
+
+it.each(['ends without a word', 'breaks off'])('keeps the directory and the slot of a turn whose stream %s, also after a restart, until the user confirms its end', async (how) => {
+  const { engine, org, restart, store, task, user, started } = workspace(1);
+  store.createWave({ waveId: 'w', goal: 'g' });
+  task('lost', 'w', 'a');
+  task('next', 'w', 'b', { repoWrite: false });
+  const start = engine.startTurn.bind(engine);
+  engine.startTurn = async function* (hostSessionId, { turnId }) {
+    yield { type: 'turn.started', hostSessionId, turnId, timestamp: Date.now() };
+    if (how === 'breaks off') throw new Error('the pipe is gone');
+  };
+  expect(await user.run('w')).toMatchObject({ status: 'awaiting_human', reason: 'needs_reconciliation' });
+  engine.startTurn = start;
+  const held = (now: typeof org) => {
+    expect(now.store.listDirectoryLocks()).toMatchObject([{ taskId: 'lost', status: 'reconciliation_protected' }]);
+    expect(now.scheduler.canAcquireSlot('execution')).toBe(false);
+  };
+  held(org);
+  const again = await restart();
+  held(again);
+  expect(await new UserWorkspace(again).run('w')).toMatchObject({ status: 'awaiting_human' });
+  expect(started).toEqual([]);
+  await again.reconciliationManager.confirmStopped('user:cli', 'confirm', 'lost');
+  expect(again.store.listDirectoryLocks()).toEqual([]);
+  expect(again.scheduler.canAcquireSlot('execution')).toBe(true);
 });
 
 describe('a goal with a task whose outcome is unknown', () => {
@@ -113,7 +234,7 @@ describe('a goal with a task whose outcome is unknown', () => {
     const run = user.run('w');
     await end('lost', 'unknown');
     await uncertain();
-    await settle('retry-clean');
+    await settle();
     // The user asks to continue and joins the run that is already going.
     const again = user.run('w');
     await runs('lost');
@@ -124,9 +245,34 @@ describe('a goal with a task whose outcome is unknown', () => {
     expect(await again).toMatchObject({ status: 'succeeded' });
   });
 
-  it.each([['accept', 'directory'], ['abort', 'directory'], ['accept', 'member'], ['abort', 'member']] as const)(
-    'starts the next task at once after %s, when both need the same %s', async (action, shared) => {
-    const { user, store, task, end, runs, running, uncertain, settle, look } = workspace();
+  it.each(['directory', 'member'] as const)(
+    'starts the next task at once once the user has cancelled the uncertain one and confirms its stop, when both need the same %s', async (shared) => {
+    const { org, user, store, task, end, runs, running, status, uncertain, settle, look } = workspace();
+    const own = { repoWrite: shared === 'directory' };
+    store.createWave({ waveId: 'w', goal: 'g' });
+    task('long', 'w', 'd', { repoWrite: false });
+    task('lost', 'w', 'a', own);
+    const run = user.run('w') as Promise<{ status: string }>;
+    await runs('long');
+    await end('lost', 'unknown');
+    await uncertain();
+    task('next', 'w', shared === 'member' ? 'a' : 'b', own);
+    org.cancelTask('user:cli', 'cancel', 'lost');
+    await look();
+    expect([...running.keys()]).toEqual(['long']);
+    const confirmed = Date.now();
+    await settle();
+    await runs('next');
+    expect(Date.now() - confirmed).toBeLessThan(1000);
+    await end('next');
+    await end('long');
+    expect(status('lost')).toBe('cancelled');
+    expect((await run).status).toBe('failed');
+  });
+
+  it.each(['directory', 'member'] as const)(
+    'goes on with the uncertain task in a new revision once the user confirms its stop, and with the next one that needs the same %s', async (shared) => {
+    const { user, store, task, end, runs, running, started, uncertain, settle, look } = workspace();
     const own = { repoWrite: shared === 'directory' };
     store.createWave({ waveId: 'w', goal: 'g' });
     task('long', 'w', 'd', { repoWrite: false });
@@ -138,44 +284,19 @@ describe('a goal with a task whose outcome is unknown', () => {
     task('next', 'w', shared === 'member' ? 'a' : 'b', own);
     await look();
     expect([...running.keys()]).toEqual(['long']);
-    await settle(action);
+    await settle();
+    expect(store.getTask('lost')).toMatchObject({ status: 'ready', revision: 2 });
+    await runs('lost');
+    if (shared === 'member') {
+      // A member runs one turn at a time. Writers of one goal share the directory once nothing in it is uncertain.
+      expect([...running.keys()].sort()).toEqual(['long', 'lost']);
+      await end('lost');
+    }
     await runs('next');
+    if (shared === 'directory') await end('lost');
     await end('next');
     await end('long');
-    expect((await run).status).toBe(action === 'abort' ? 'failed' : 'awaiting_human');
-  });
-
-  it('starts a writer at once when another goal\'s merge of unknown outcome is settled', async () => {
-    const { root, org, user, store, task, end, runs, running } = workspace();
-    store.createWave({ waveId: 'other', goal: 'other' });
-    mkdirSync(join(root, 'docs'));
-    writeFileSync(join(root, 'docs/readme.md'), 'docs\n');
-    git(root, 'add', '.'); git(root, 'commit', '-m', 'docs');
-    const pm = store.getPrincipal('core/pm')!;
-    const { worktree } = org.worktreeManager.createWorktree(pm, 'copy', { projectId: 'core', taskId: task('copy', 'other', 'pm').taskId, agentId: 'core/pm' });
-    writeFileSync(join(worktree.worktreePath, 'docs/clash.txt'), 'copy\n');
-    git(worktree.worktreePath, 'add', '.'); git(worktree.worktreePath, 'commit', '-m', 'clash');
-    pinCheckout(org, worktree);
-    // Git cannot write the file, and leaves no state behind that tells whether the merge happened.
-    const sealed = join(root, 'docs');
-    chmodSync(sealed, 0o555);
-    onTestFinished(() => chmodSync(sealed, 0o755));
-    await expect(org.worktreeManager.mergeWorktree(pm, 'merge', { worktreeId: worktree.worktreeId })).rejects.toThrow();
-    const [unknown] = org.worktreeManager.listWorktreeOperations({ worktreeId: worktree.worktreeId }).filter((op) => op.phase === 'unknown');
-    store.createWave({ waveId: 'w', goal: 'g' });
-    task('long', 'w', 'd', { repoWrite: false });
-    task('next', 'w', 'a');
-    const run = user.run('w') as Promise<{ status: string }>;
-    await runs('long');
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect([...running.keys()]).toEqual(['long']);
-    chmodSync(sealed, 0o755);
-    const settled = Date.now();
-    org.worktreeManager.reconcileWorktreeOperation(pm, 'settle', { intentId: unknown!.intentId, action: 'confirm_aborted', expectedWriteGeneration: unknown!.writeGeneration });
-    await runs('next');
-    expect(Date.now() - settled).toBeLessThan(1000);
-    await end('next');
-    await end('long');
+    expect(started.filter((id) => id === 'lost')).toHaveLength(2);
     expect((await run).status).toBe('succeeded');
   });
 
@@ -193,75 +314,10 @@ describe('a goal with a task whose outcome is unknown', () => {
     expect(await run).toMatchObject({ status: 'awaiting_human', reason: 'needs_reconciliation' });
     // Not even a check brings it back.
     task('later', 'w', 'c', { repoWrite: false });
-    await settle('abort');
+    await settle();
+    expect(store.getTask('lost')?.status).toBe('cancelled');
     await look();
     expect(started).not.toContain('next');
     expect(started).not.toContain('later');
-  });
-
-  it.each(['accept', 'abort'] as const)('merges an approved copy after %s, although a sibling still runs', async (action) => {
-    const { root, org, user, store, task, end, runs, status, uncertain, settle } = workspace();
-    store.createWave({ waveId: 'w', goal: 'g' });
-    org.parallel.isolate(task('copy', 'w', 'b'));
-    task('lost', 'w', 'a');
-    task('long', 'w', 'd', { repoWrite: false });
-    void user.run('w').catch(() => undefined);
-    await runs('long');
-    await runs('copy');
-    await end('lost', 'unknown');
-    await uncertain();
-    const { worktreePath, worktreeId } = store.listWorktreeRecords({ taskId: 'copy' })[0]!;
-    writeFileSync(join(worktreePath, 'new.txt'), 'new\n');
-    git(worktreePath, 'add', '.'); git(worktreePath, 'commit', '-m', 'new');
-    await end('copy');
-    await vi.waitFor(() => expect(status('copy')).toBe('pending'));
-    await settle(action);
-    await vi.waitFor(() => expect(store.getWorktreeRecord(worktreeId)?.status).toBe('merged'), 1500);
-    expect(git(root, 'show', 'HEAD:new.txt')).toBe('new');
-  });
-
-  it('prepares a copy only after the checkout is cleared', async () => {
-    const { org, user, store, task, end, runs, status, uncertain, settle, started, look } = workspace();
-    store.createWave({ waveId: 'w', goal: 'g' });
-    task('lost', 'w', 'a');
-    task('long', 'w', 'd', { repoWrite: false });
-    void user.run('w').catch(() => undefined);
-    await runs('long');
-    const copy = task('copy', 'w', 'b');
-    org.parallel.isolate(copy, 'lost');
-    await end('lost', 'unknown');
-    await uncertain();
-    await look();
-    expect(started).not.toContain('copy');
-    expect(status('copy')).toBe('ready');
-    expect(org.parallel.state('copy')?.issue).toBeUndefined();
-    await settle('accept');
-    await runs('copy');
-  });
-
-  it('keeps an approved copy queued until the checkout is cleared, then merges it', async () => {
-    const { root, org, user, store, task, end, runs, status, uncertain, settle } = workspace();
-    store.createWave({ waveId: 'w', goal: 'g' });
-    const copy = task('copy', 'w', 'b');
-    org.parallel.isolate(copy);
-    task('lost', 'w', 'a');
-    const run = user.run('w');
-    await runs('copy');
-    await end('lost', 'unknown');
-    await uncertain();
-    const { worktreePath, worktreeId } = store.listWorktreeRecords({ taskId: 'copy' })[0]!;
-    writeFileSync(join(worktreePath, 'new.txt'), 'new\n');
-    git(worktreePath, 'add', '.'); git(worktreePath, 'commit', '-m', 'new');
-    await end('copy');
-    expect(await run).toMatchObject({ status: 'awaiting_human', reason: 'needs_reconciliation' });
-    expect(status('copy')).toBe('pending');
-    expect(org.parallel.state('copy')?.issue).toBeUndefined();
-    expect(git(root, 'log', '--format=%s', '-1')).toBe('initial');
-
-    await settle('accept');
-    // The merged version waits for its verification when the test ends.
-    void user.run('w').catch(() => undefined);
-    await vi.waitFor(() => expect(store.getWorktreeRecord(worktreeId)?.status).toBe('merged'), 3000);
-    expect(git(root, 'show', 'HEAD:new.txt')).toBe('new');
   });
 });

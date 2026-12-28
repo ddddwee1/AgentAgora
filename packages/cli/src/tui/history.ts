@@ -26,8 +26,6 @@ export function conversationPage(agentId: string, events: readonly PersistentWor
       result.push({ seq, createdAt, text: '› ' + p.body });
       continue;
     }
-    if (eventType === 'channel.message' && p.scopeId === 'project:' + agentId.split('/')[0] &&
-        String(p.body).startsWith('[ORG_REORG')) result.push({ seq, createdAt, text: String(p.body) });
     if (p.agentId !== agentId) continue;
     const text = eventType === 'wave.control_report' ? p.text :
       eventType === 'task.start_failed' ? p.message :

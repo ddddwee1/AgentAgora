@@ -1,11 +1,12 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
 import { parseAgoraConfig, type AgentPrincipal } from '@agora/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ManualClock } from '../clock.js';
 import { AgoraOrchestrator } from '../orchestrator.js';
+import { addWorker } from './reliability-fixtures.js';
 
 function makeChief(workspaceId: string, rootDir: string): AgentPrincipal {
   return {
@@ -75,84 +76,34 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
     const orch = new AgoraOrchestrator({
       workspaceId: 'ws-m1',
       dbPath,
-      worktreeBaseDir: join(tempDir, 'vault'),
       config,
       clock,
       providers: { 'scripted-mock': mock },
     });
+    const p1Dir = join(tempDir, 'p1');
+    mkdirSync(p1Dir);
+    orch.store.upsertProject({ projectId: 'main', name: 'Main', rootDir: p1Dir });
     const chief = makeChief('ws-m1', tempDir);
     orch.registerAgent(chief, { engineKind: 'scripted-mock' });
+    const w1 = addWorker(orch, 'w1', { engineKind: 'scripted-mock' });
+    const w2 = addWorker(orch, 'w2', { engineKind: 'scripted-mock' });
     orch.boot();
-
-    const p1Dir = join(tempDir, 'p1');
-    const pm1 = orch.topologyManager.createProject(chief, 'create-p1', {
-      projectId: 'p1',
-      name: 'Project 1',
-      rootDir: p1Dir,
-      engineKind: 'scripted-mock',
-    }).pmPrincipal;
-    const w1 = orch.topologyManager.createWorker(pm1, 'create-w1', {
-      agentId: 'p1/w1',
-      engineKind: 'scripted-mock',
-    }).worker;
-    const w2 = orch.topologyManager.createWorker(pm1, 'create-w2', {
-      agentId: 'p1/w2',
-      engineKind: 'scripted-mock',
-    }).worker;
     const wave = orch.store.createWave({
       waveId: 'wave-m1',
       goal: 'M1 regression wave',
     });
 
-    return { orch, clock, mock, chief, pm1, w1, w2, wave, p1Dir, dbPath, openCalls, closeCalls };
+    return { orch, clock, mock, chief, w1, w2, wave, p1Dir, dbPath, openCalls, closeCalls };
   }
-
-  describe('1. Baseline Snapshot Artifact Integrity', () => {
-    it('records v0.5.2 baseline snapshot with all 5 required quantitative metric dimensions', () => {
-      const baselinePath = resolve(process.cwd(), 'docs/benchmarks/v052-baseline.json');
-      const data = JSON.parse(readFileSync(baselinePath, 'utf8')) as {
-        git: { shortCommit: string };
-        metrics: {
-          sql: {
-            buildWorkspaceSnapshot: { sqlCount: number; estimatedRowsVisited: number };
-            evaluateWaveSummary: { sqlCount: number; estimatedRowsVisited: number };
-            waveSchedulingReadCycle: { sqlCount: number; estimatedRowsVisited: number };
-          };
-          snapshot: { workspaceSnapshotBytes: number; remoteStateFrameBytes: number };
-          paging: { eventsPage100: { p95Ms: number }; remoteHistoryPage100: { p95Ms: number } };
-          mcpSchema: { weightedPerTurnAvgTokensBytesDiv4: number; profiles: Record<string, { schemaBytes: number }> };
-          misinvocationAndRetry: {
-            consultCatalogExposureMisalignment: { forbiddenAdvertisedToolRate: number };
-            scriptedProbeSuite: { misinvocationRate: number; retryRate: number };
-          };
-        };
-      };
-
-      expect(data.git.shortCommit).toBe('2b90791');
-      expect(data.metrics.sql.buildWorkspaceSnapshot.sqlCount).toBeGreaterThan(0);
-      expect(data.metrics.sql.buildWorkspaceSnapshot.estimatedRowsVisited).toBeGreaterThan(0);
-      expect(data.metrics.sql.evaluateWaveSummary.sqlCount).toBeGreaterThan(0);
-      expect(data.metrics.sql.waveSchedulingReadCycle.estimatedRowsVisited).toBeGreaterThan(0);
-      expect(data.metrics.snapshot.workspaceSnapshotBytes).toBeGreaterThan(0);
-      expect(data.metrics.snapshot.remoteStateFrameBytes).toBeGreaterThan(0);
-      expect(data.metrics.paging.eventsPage100.p95Ms).toBeGreaterThanOrEqual(0);
-      expect(data.metrics.paging.remoteHistoryPage100.p95Ms).toBeGreaterThanOrEqual(0);
-      expect(data.metrics.mcpSchema.weightedPerTurnAvgTokensBytesDiv4).toBeGreaterThan(0);
-      expect(data.metrics.mcpSchema.profiles.chief_normal?.schemaBytes).toBeGreaterThan(0);
-      expect(data.metrics.misinvocationAndRetry.consultCatalogExposureMisalignment.forbiddenAdvertisedToolRate).toBeGreaterThan(0);
-      expect(data.metrics.misinvocationAndRetry.scriptedProbeSuite.misinvocationRate).toBeGreaterThan(0);
-      expect(data.metrics.misinvocationAndRetry.scriptedProbeSuite.retryRate).toBeGreaterThan(0);
-    });
-  });
 
   describe('3. Session Isolation: No Cross-Task Hot Reuse & No __review__ Cold Resume Sharing', () => {
     it('closes and reopens a fresh session instead of hot-reusing across different tasks in the same cwd', async () => {
-      const { orch, pm1, w1, wave, openCalls, closeCalls } = createFixture();
+      const { orch, w1, wave, openCalls, closeCalls } = createFixture();
       try {
         const tA = orch.store.createTask({
           taskId: 'task-iso-a',
           waveId: wave.waveId,
-          projectId: 'p1',
+          projectId: 'main',
           title: 'Task A',
           assignee: w1.agentId,
           acceptanceCriteria: 'A',
@@ -160,7 +111,7 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
         const tB = orch.store.createTask({
           taskId: 'task-iso-b',
           waveId: wave.waveId,
-          projectId: 'p1',
+          projectId: 'main',
           title: 'Task B',
           assignee: w1.agentId,
           acceptanceCriteria: 'B',
@@ -171,15 +122,15 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
 
         // Must NOT hot-reuse task-A's live session for task-B!
         expect(openCalls).toHaveLength(2);
-        expect(closeCalls).toContain('ws-m1:p1/w1');
+        expect(closeCalls).toContain('ws-m1:w1');
         expect(openCalls[1]?.resumeNativeSessionId).toBeUndefined();
 
-        const saved = orch.store.getSessionCheckpoint('ws-m1:p1/w1');
+        const saved = orch.store.getSessionCheckpoint('ws-m1:w1');
         orch.store.updateTask(tA.taskId,{status:'ready'});
         await orch.dispatchTaskAttempt(tA.taskId, { prompt: 'return to A' });
         expect(openCalls[2]?.resumeNativeSessionId).toBeTruthy();
         expect(openCalls[2]?.resumeNativeSessionId).not.toBe(saved?.nativeSessionId);
-        orch.store.clearSessionCheckpoint('ws-m1:p1/w1');
+        orch.store.clearSessionCheckpoint('ws-m1:w1');
         orch.store.updateTask(tB.taskId,{status:'ready'});
         await orch.dispatchTaskAttempt(tB.taskId, { prompt: 'after reset' });
         expect(openCalls[3]?.resumeNativeSessionId).toBeUndefined();
@@ -189,12 +140,12 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
     });
 
     it('isolates sessions when scope/policy changes and still resumes identical task continuation', async () => {
-      const { orch, pm1, w1, wave, clock, openCalls } = createFixture();
+      const { orch, w1, wave, clock, openCalls } = createFixture();
       try {
         const task = orch.store.createTask({
           taskId: 'task-iso-same',
           waveId: wave.waveId,
-          projectId: 'p1',
+          projectId: 'main',
           title: 'Resumable task',
           assignee: w1.agentId,
           acceptanceCriteria: 'ok',
@@ -212,12 +163,12 @@ describe('M1 Fault Regressions: Baseline + CE2 + Session Isolation + Fixed-Versi
         expect(openCalls).toHaveLength(2);
         expect(openCalls[1]?.resumeNativeSessionId).toBeTruthy();
 
-        // Hibernate again, then change policy dimension (org.frozen includes p1) -> MUST NOT cold-resume!
+        // Hibernate again, then change a policy dimension (the member's reasoning effort) -> MUST NOT cold-resume!
         clock.advance(400_000);
         await orch.hibernateIdleWorkers(clock.now(), 60_000);
-        orch.store.setSetting('org.frozen', ['p1']);
+        orch.registerAgent(w1, { engineKind: 'scripted-mock', effort: 'high' });
         orch.store.updateTask(task.taskId, { status: 'ready' });
-        await orch.dispatchTaskAttempt(task.taskId, { prompt: 'step 3 frozen' });
+        await orch.dispatchTaskAttempt(task.taskId, { prompt: 'step 3 other effort' });
         expect(openCalls).toHaveLength(3);
         expect(openCalls[2]?.resumeNativeSessionId).toBeUndefined();
       } finally {

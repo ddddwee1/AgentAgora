@@ -32,7 +32,7 @@ export function lab(t) {
     for (let i = 0; i < 20 && run('daemon', 'stop').status; i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
     assert.equal(existsSync(join(home, 'daemon.pid')), false);
   };
-  t.after(() => {
+  t.onTestFinished(() => {
     // Never leave a daemon behind, whatever failed above.
     if (existsSync(home)) chmodSync(home, 0o700);
     // Whatever a test locked or sealed, nothing may stay behind.

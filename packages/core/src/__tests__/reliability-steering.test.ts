@@ -9,7 +9,7 @@ import { describe, expect, it, onTestFinished } from 'vitest';
 import { CodexAppServerAdapter, type JsonObject, type SpawnFunction, type SpawnedProcessLike } from '@agora/adapters';
 import { parseAgoraConfig, type AgentPrincipal } from '@agora/protocol';
 import { AgoraOrchestrator, ManualClock } from '../index.js';
-import { makeSimpleEnv } from './reliability-fixtures.js';
+import { addWorker, makeSimpleEnv } from './reliability-fixtures.js';
 
 describe('steering', () => {
     function createFakeCodexSpawn(
@@ -65,7 +65,7 @@ describe('steering', () => {
         const env = makeSimpleEnv();
         const wave = env.orch.store.createWave({ waveId: 'wv-p02-q', goal: 'queued steer' });
         const task = env.orch.store.createTask({
-          taskId: 't-p02-q', waveId: wave.waveId, projectId: 'p1', title: 'Q', assignee: 'p1/w1',
+          taskId: 't-p02-q', waveId: wave.waveId, projectId: 'main', title: 'Q', assignee: 'w1',
           acceptanceCriteria: 'ok', targetDir: join(env.dir, 'p1'),
         });
         let releaseTurn!: () => void;
@@ -81,12 +81,12 @@ describe('steering', () => {
 
         const turnP = env.orch.dispatchTaskAttempt(task.taskId, { prompt: 'run' });
         await startedGate;
-        const steerRes = await env.orch.intervene('user:op', 'p1/w1', 'unconfirmed-queued-steer');
+        const steerRes = await env.orch.intervene('user:op', 'w1', 'unconfirmed-queued-steer');
         expect(steerRes.status).toBe('unknown');
         releaseTurn();
         await turnP;
         // Original turn completed, yet unconfirmed 'queued' steer MUST remain 'unknown', NEVER 'confirmed'!
-        expect(env.orch.store.getInboxDelivery(steerRes.messageId, 'p1/w1')?.status).toBe('unknown');
+        expect(env.orch.store.getInboxDelivery(steerRes.messageId, 'w1')?.status).toBe('unknown');
       }
 
       // B. Real CodexAppServerAdapter: pre-ack steer + buffered turn/completed arrives first -> requeued to 'queued' & delivered next turn!
@@ -150,183 +150,50 @@ describe('steering', () => {
         };
         orch.registerAgent(chief, { engineKind: 'codex-app-server' });
         orch.boot();
-        const pm = orch.topologyManager.createProject(chief, 'p1', { projectId: 'p1', name: 'P1', rootDir: p1Dir, engineKind: 'codex-app-server' }).pmPrincipal;
-        orch.topologyManager.createWorker(pm, 'w1', { agentId: 'p1/w1', engineKind: 'codex-app-server' });
+        orch.store.upsertProject({ projectId: 'main', name: 'Main', rootDir: p1Dir });
+        addWorker(orch, 'w1', { engineKind: 'codex-app-server' });
 
         const wave = orch.store.createWave({ waveId: 'wv-c', goal: 'codex steer' });
         const t1 = orch.store.createTask({
-          taskId: 't-c1', waveId: wave.waveId, projectId: 'p1', title: 'C1', assignee: 'p1/w1',
+          taskId: 't-c1', waveId: wave.waveId, projectId: 'main', title: 'C1', assignee: 'w1',
           acceptanceCriteria: 'ok', targetDir: p1Dir,
         });
 
         const turn1P = orch.dispatchTaskAttempt(t1.taskId, { prompt: 'turn-1' });
         await firstStartSentGate;
         // Pre-ack steer while turn/start hasn't acked yet; buffered turn/completed wins!
-        const steer1P = orch.intervene('user:op', 'p1/w1', 'must-not-be-lost-buffered');
+        const steer1P = orch.intervene('user:op', 'w1', 'must-not-be-lost-buffered');
         releaseFirstAck();
         const [res1, steer1] = await Promise.all([turn1P, steer1P]);
         expect(res1.terminalEvent.type).toBe('turn.completed');
         expect(steer1.status).toBe('next_turn');
-        expect(orch.store.getInboxDelivery(steer1.messageId, 'p1/w1')?.status).toBe('queued');
+        expect(orch.store.getInboxDelivery(steer1.messageId, 'w1')?.status).toBe('queued');
 
         // Next turn (turn 2) delivers steer1, and a delayed turn/steer RPC rejection on turn 2 ALSO requeues steer2!
         const t2 = orch.store.createTask({
-          taskId: 't-c2', waveId: wave.waveId, projectId: 'p1', title: 'C2', assignee: 'p1/w1',
+          taskId: 't-c2', waveId: wave.waveId, projectId: 'main', title: 'C2', assignee: 'w1',
           acceptanceCriteria: 'ok', targetDir: p1Dir,
         });
         const turn2P = orch.dispatchTaskAttempt(t2.taskId, { prompt: 'turn-2' });
         // Wait briefly for turn 2 to enter dispatched state, then steer (triggers RPC error on turn/steer)
         await new Promise((r) => setTimeout(r, 20));
-        const steer2 = await orch.intervene('user:op', 'p1/w1', 'must-not-be-lost-rpc-rej');
+        const steer2 = await orch.intervene('user:op', 'w1', 'must-not-be-lost-rpc-rej');
         const res2 = await turn2P;
         expect(res2.terminalEvent.type).toBe('turn.completed');
         expect(promptsSeen[1]).toContain('must-not-be-lost-buffered');
-        expect(orch.store.getInboxDelivery(steer1.messageId, 'p1/w1')?.status).toBe('confirmed');
+        expect(orch.store.getInboxDelivery(steer1.messageId, 'w1')?.status).toBe('confirmed');
         expect(steer2.status).toBe('next_turn');
-        expect(orch.store.getInboxDelivery(steer2.messageId, 'p1/w1')?.status).toBe('queued');
+        expect(orch.store.getInboxDelivery(steer2.messageId, 'w1')?.status).toBe('queued');
 
         // Turn 3 delivers steer2 and confirms it!
         const t3 = orch.store.createTask({
-          taskId: 't-c3', waveId: wave.waveId, projectId: 'p1', title: 'C3', assignee: 'p1/w1',
+          taskId: 't-c3', waveId: wave.waveId, projectId: 'main', title: 'C3', assignee: 'w1',
           acceptanceCriteria: 'ok', targetDir: p1Dir,
         });
         await orch.dispatchTaskAttempt(t3.taskId, { prompt: 'turn-3' });
         expect(promptsSeen[2]).toContain('must-not-be-lost-rpc-rej');
-        expect(orch.store.getInboxDelivery(steer2.messageId, 'p1/w1')?.status).toBe('confirmed');
+        expect(orch.store.getInboxDelivery(steer2.messageId, 'w1')?.status).toBe('confirmed');
       }
-    });
-
-    it('[R1-P0-2] keeps Codex steer unknown (never confirmed on turn.completed and never requeued) for malformed result/error payloads and mismatched turnId', async () => {
-      type SteerFrameMode =
-        | 'missing_result_error'
-        | 'wrong_turn_id'
-        | 'accepted_string_false'
-        | 'accepted_number_0'
-        | 'embedded_error'
-        | 'malformed_rpc_error_empty';
-      const runSteerFrameCase = async (mode: SteerFrameMode) => {
-        const dir = realpathSync(mkdtempSync(join(tmpdir(), `agora-r3-p02-${mode}-`)));
-        const dbPath = join(dir, 'state.sqlite');
-        const clock = new ManualClock(1_760_600_000_000);
-        let releaseTurnEnd!: () => void;
-        const turnEndGate = new Promise<void>((r) => { releaseTurnEnd = r; });
-        let steerReceivedResolve!: () => void;
-        const steerReceived = new Promise<void>((r) => { steerReceivedResolve = r; });
-
-        const spawnFn: SpawnFunction = () => {
-          const stdin = new PassThrough();
-          const stdout = new PassThrough();
-          const stderr = new PassThrough();
-          const raw = Object.assign(new EventEmitter(), {
-            stdin,
-            stdout,
-            stderr,
-            pid: 99123,
-            exitCode: null as number | null,
-            signalCode: null as NodeJS.Signals | null,
-            kill: (signal: NodeJS.Signals | number = 'SIGTERM') => {
-              if (raw.exitCode !== null || raw.signalCode !== null) return false;
-              raw.signalCode = typeof signal === 'string' ? signal : 'SIGTERM';
-              queueMicrotask(() => {
-                stdout.end();
-                stderr.end();
-                raw.emit('exit', null, raw.signalCode);
-              });
-              return true;
-            },
-          });
-          const send = (obj: JsonObject) => stdout.write(JSON.stringify(obj) + '\n');
-          createInterface({ input: stdin }).on('line', (line) => {
-            if (!line.trim()) return;
-            const msg = JSON.parse(line) as JsonObject;
-            if (msg.method === 'initialize') send({ id: msg.id, result: { userAgent: 'agent-agora/0.171.0' } });
-            else if (msg.method === 'config/read') send({id:msg.id,result:{config:{}}});
-            else if (msg.method === 'thread/start') send({ id: msg.id, result: threadReply(msg,'thr-p02') });
-            else if (msg.method === 'turn/start') {
-              send({ id: msg.id, result: { turn: { id: 'codex-real-turn-1' } } });
-              send({ method: 'turn/started', params: { threadId: 'thr-p02', turn: { id: 'codex-real-turn-1' } } });
-              void turnEndGate.then(() => {
-                send({ method: 'turn/completed', params: { threadId: 'thr-p02', turn: { id: 'codex-real-turn-1', status: 'completed' } } });
-              });
-            } else if (msg.method === 'turn/steer') {
-              if (mode === 'missing_result_error') {
-                send({ id: msg.id });
-              } else if (mode === 'wrong_turn_id') {
-                send({ id: msg.id, result: { turnId: 'codex-unrelated-turn-99' } });
-              } else if (mode === 'accepted_string_false') {
-                send({ id: msg.id, result: { accepted: 'false' } });
-              } else if (mode === 'accepted_number_0') {
-                send({ id: msg.id, result: { accepted: 0 } });
-              } else if (mode === 'embedded_error') {
-                send({ id: msg.id, result: { error: 'rejected' } });
-              } else {
-                send({ id: msg.id, error: {} });
-              }
-              steerReceivedResolve();
-            }
-          });
-          return raw as SpawnedProcessLike;
-        };
-
-        const codex = new CodexAppServerAdapter({ spawnFn });
-        const orch = new AgoraOrchestrator({
-          workspaceId: `ws-p02-${mode}`,
-          dbPath,
-          worktreeBaseDir: join(dir, 'vault'),
-          config: parseAgoraConfig({}),
-          clock,
-          providers: { 'codex-app-server': codex },
-        });
-        const chief: AgentPrincipal = {
-          workspaceId: `ws-p02-${mode}`,
-          agentId: 'chief',
-          role: 'chief',
-          projectId: null,
-          generation: 1,
-          allowedScopes: ['root', 'council'],
-          fileScope: { projectRoots: [dir], writableRoots: [], sharedReadOnlyDeps: [], runtimeReadOnlyDirs: [] },
-        };
-        orch.registerAgent(chief, { engineKind: 'codex-app-server' });
-        orch.boot();
-        const p1Dir = join(dir, 'p1');
-        mkdirSync(p1Dir, { recursive: true });
-        const pm = orch.topologyManager.createProject(chief, 'init-p1', {
-          projectId: 'p1', name: 'P1', rootDir: p1Dir, engineKind: 'codex-app-server',
-        }).pmPrincipal;
-        const w1 = orch.topologyManager.createWorker(pm, 'init-w1', {
-          agentId: 'p1/w1', engineKind: 'codex-app-server',
-        }).worker;
-        const wave = orch.store.createWave({ goal: 'p02 frame validation' });
-        const task = orch.store.createTask({
-          waveId: wave.waveId, projectId: 'p1', title: 'Steer task', assignee: w1.agentId, acceptanceCriteria: 'ok', targetDir: p1Dir,
-        });
-
-        try {
-          const turnP = orch.dispatchTaskAttempt(task.taskId, { prompt: 'start turn' });
-          await new Promise((r) => setTimeout(r, 30));
-          const steerRes = await orch.intervene('user:op', w1.agentId, `must-stay-unknown-${mode}`);
-          await steerReceived;
-          expect(steerRes.status).toBe('unknown');
-
-          // Now let original turn complete cleanly -> delivery MUST STILL be `unknown`, NEVER `confirmed` and NEVER `queued`!
-          releaseTurnEnd();
-          const done = await turnP;
-          expect(done.terminalEvent.type).toBe('turn.completed');
-          const delivery = orch.store.getInboxDelivery(steerRes.messageId, w1.agentId)!;
-          expect(delivery.status).toBe('unknown');
-          expect(delivery.turnLease).toContain('steer-pending:');
-        } finally {
-          await orch.shutdown();
-          rmSync(dir, { recursive: true, force: true });
-        }
-      };
-
-      await runSteerFrameCase('missing_result_error');
-      await runSteerFrameCase('wrong_turn_id');
-      await runSteerFrameCase('accepted_string_false');
-      await runSteerFrameCase('accepted_number_0');
-      await runSteerFrameCase('embedded_error');
-      await runSteerFrameCase('malformed_rpc_error_empty');
     });
 
     it('[R1-P0-2] enforces strict allowlist on Codex turn/steer responses across all 4 malformed frames plus unknown/completed fields, keeping delivery unknown after turn.completed', async () => {
@@ -402,7 +269,6 @@ describe('steering', () => {
         const orch = new AgoraOrchestrator({
           workspaceId: `ws-r5-p02-${mode}`,
           dbPath,
-          worktreeBaseDir: join(dir, 'vault'),
           config: parseAgoraConfig({}),
           clock,
           providers: { 'codex-app-server': codex },
@@ -416,15 +282,11 @@ describe('steering', () => {
         orch.boot();
         const p1Dir = join(dir, 'p1');
         mkdirSync(p1Dir, { recursive: true });
-        const pm = orch.topologyManager.createProject(chief, 'init-p1', {
-          projectId: 'p1', name: 'P1', rootDir: p1Dir, engineKind: 'codex-app-server',
-        }).pmPrincipal;
-        const w1 = orch.topologyManager.createWorker(pm, 'init-w1', {
-          agentId: 'p1/w1', engineKind: 'codex-app-server',
-        }).worker;
+        orch.store.upsertProject({ projectId: 'main', name: 'Main', rootDir: p1Dir });
+        const w1 = addWorker(orch, 'w1', { engineKind: 'codex-app-server' });
         const wave = orch.store.createWave({ goal: `r5 p02 ${mode}` });
         const task = orch.store.createTask({
-          waveId: wave.waveId, projectId: 'p1', title: 'Steer target', assignee: w1.agentId, acceptanceCriteria: 'ok', targetDir: p1Dir,
+          waveId: wave.waveId, projectId: 'main', title: 'Steer target', assignee: w1.agentId, acceptanceCriteria: 'ok', targetDir: p1Dir,
         });
 
         try {

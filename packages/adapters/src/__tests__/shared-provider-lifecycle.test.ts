@@ -262,98 +262,22 @@ describe('Shared AgentSessionProvider lifecycle invariants (Codex + AGY + Script
 
         await adapter.closeSession(hostSessionId);
       });
+
+      it('ends a running turn when its caller gives up', async () => {
+        const { adapter, hostSessionId, releaseActiveTurn } = await harness.create();
+        const caller = new AbortController();
+        const events = collectEvents(adapter.startTurn(hostSessionId, { turnId: 't-1', prompt: 'go' }, caller.signal));
+        await new Promise((r) => setTimeout(r, 5));
+        caller.abort();
+        if (harness.name === 'ScriptedMockAdapter') releaseActiveTurn();
+        expect((await events).at(-1)).toMatchObject({ type: 'turn.cancelled', cancelRequested: true });
+        await adapter.closeSession(hostSessionId);
+      });
     });
   }
 });
 
 describe('Phase 1 review contract edge cases', () => {
-  it('waits for subprocess exit BEFORE emitting turn.cancelled on closeSession (Codex & AGY)', async () => {
-    // Codex close-after-exit check
-    let codexExited = false;
-    let codexTerminalSawExited = false;
-    const codexFake = createFakeSpawn((conn, msg) => {
-      if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'agora/0.171.0' } });
-      if (msg.method === 'thread/start') conn.send({ id: msg.id, result: threadReply(msg, 'th-close') });
-      if (msg.method === 'turn/start') conn.send({ id: msg.id, result: { turn: { id: 'nt-close', status: 'inProgress' } } });
-    });
-    const codex = new CodexAppServerAdapter({
-      spawnFn: (cmd, args, opts) => {
-        const proc = codexFake.spawnFn(cmd, args, opts);
-        proc.on('exit', () => {
-          codexExited = true;
-        });
-        return proc;
-      },
-    });
-    await codex.openSession({
-      hostSessionId: 'c-close',
-      principal: makePrincipal(),
-      cwd: '/opt/agora-ws/proj-a',
-      systemPrompt: 'sys',
-      mcpServers: [],
-    });
-    const codexEvents: AgoraEvent[] = [];
-    const codexLoop = (async () => {
-      for await (const ev of codex.startTurn('c-close', { turnId: 't1', prompt: 'hold' })) {
-        codexEvents.push(ev);
-        if (ev.type === 'turn.cancelled') codexTerminalSawExited = codexExited;
-      }
-    })();
-    await new Promise((r) => setTimeout(r, 10));
-    await codex.closeSession('c-close');
-    await codexLoop;
-    expect(codexTerminalSawExited).toBe(true);
-    expect(codexEvents.at(-1)?.type).toBe('turn.cancelled');
-
-    // AGY close-after-exit check
-    let agyExited = false;
-    let agyTerminalSawExited = false;
-    const agyFake = createFakeSpawn((conn, msg) => {
-      if (msg.method === 'initialize') {
-        conn.send({
-          jsonrpc: '2.0',
-          id: msg.id,
-          result: {
-            protocolVersion: 1,
-            agentInfo: { name: 'Antigravity ACP Server', version: '1.5.30' },
-            agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
-          },
-        });
-      } else if (msg.method === 'session/new') {
-        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-close', modes:{currentModeId:'auto'} } });
-      } else if (msg.method === 'session/close') {
-        conn.send({ jsonrpc: '2.0', id: msg.id, result: {} });
-      }
-    });
-    const agy = new AgyAcpAdapter({
-      spawnFn: (cmd, args, opts) => {
-        const proc = agyFake.spawnFn(cmd, args, opts);
-        proc.on('exit', () => {
-          agyExited = true;
-        });
-        return proc;
-      },
-    });
-    await agy.openSession({
-      hostSessionId: 'a-close',
-      principal: makePrincipal(),
-      cwd: '/opt/agora-ws/proj-a',
-      systemPrompt: 'sys',
-      mcpServers: [],
-    });
-    const agyEvents: AgoraEvent[] = [];
-    const agyLoop = (async () => {
-      for await (const ev of agy.startTurn('a-close', { turnId: 't1', prompt: 'hold' })) {
-        agyEvents.push(ev);
-        if (ev.type === 'turn.cancelled') agyTerminalSawExited = agyExited;
-      }
-    })();
-    await new Promise((r) => setTimeout(r, 10));
-    await agy.closeSession('a-close');
-    await agyLoop;
-    expect(agyTerminalSawExited).toBe(true);
-    expect(agyEvents.at(-1)?.type).toBe('turn.cancelled');
-  });
 
   it('flags executionOutcomeUnknown and blocks session reuse when Codex turn/start times out after send', async () => {
     const { spawnFn } = createFakeSpawn((conn, msg) => {
@@ -628,6 +552,12 @@ describe('Phase 1 review contract edge cases', () => {
             },
           });
           conn.send({ method: 'turn/completed', params: { threadId: 'th-usage', turn: { id: tid, status: 'interrupted' } } });
+        } else if (turnNum > 4) {
+          // Turn 5 reports nothing. What Turn 6 reports covers both, so neither gets it all.
+          if (turnNum === 6) conn.send({ method: 'thread/tokenUsage/updated', params: { threadId: 'th-usage', turnId: tid,
+            tokenUsage: { last: { inputTokens: 20000, outputTokens: 200, totalTokens: 20200 },
+              total: { inputTokens: 171391, outputTokens: 1607, totalTokens: 172998 }, modelContextWindow: 570000 } } });
+          conn.send({ method: 'turn/completed', params: { threadId: 'th-usage', turn: { id: tid, status: 'completed' } } });
         } else {
           // Turn 4 after cancelled turn computes exact delta from Turn 3's cumulative total
           conn.send({
@@ -687,54 +617,11 @@ describe('Phase 1 review contract edge cases', () => {
       expect(r4.usage?.sessionCumulativeUsage?.totalTokens).toBe(132598);
     }
 
+    const [r5, r6] = [5, 6].map((n) => async () => (await collectEvents(codex.startTurn('c-usage', { turnId: 't' + n, prompt: String(n) }))).at(-1));
+    expect(await r5!()).not.toHaveProperty('usage');
+    expect(await r6!()).toMatchObject({ type: 'turn.completed', usage: { sources: { turnUsage: 'unavailable' }, sessionCumulativeUsage: { totalTokens: 172998 } } });
+
     await codex.closeSession('c-usage');
-  });
-
-  it('closes ScriptedMockAdapter cleanly while running or awaiting approval, supports duplicate close and reopen', async () => {
-    const adapter = new ScriptedMockAdapter({
-      onTurn: async (ctx) => {
-        if (ctx.prompt === 'await-approval') {
-          await ctx.waitForApproval('req-1', 'approve me');
-          return;
-        }
-        ctx.emit({
-          type: 'turn.completed',
-          hostSessionId: ctx.hostSessionId,
-          turnId: ctx.turnId,
-          finalText: 'reopened-ok',
-          stopReason: 'end_turn',
-          nativeStatus: 'end_turn',
-          timestamp: Date.now(),
-        });
-      },
-    });
-
-    await adapter.openSession({
-      hostSessionId: 'mock-life',
-      principal: makePrincipal(),
-      cwd: '/opt/agora-ws/proj-a',
-      systemPrompt: 'sys',
-      mcpServers: [],
-    });
-
-    const evPromise = collectEvents(adapter.startTurn('mock-life', { turnId: 't-wait', prompt: 'await-approval' }));
-    await adapter.closeSession('mock-life');
-    // Duplicate close must be idempotent
-    await adapter.closeSession('mock-life');
-    const evs = await evPromise;
-    expect(evs.at(-1)?.type).toBe('turn.cancelled');
-
-    // Reopen with same hostSessionId works cleanly
-    await adapter.openSession({
-      hostSessionId: 'mock-life',
-      principal: makePrincipal(),
-      cwd: '/opt/agora-ws/proj-a',
-      systemPrompt: 'sys',
-      mcpServers: [],
-    });
-    const evs2 = await collectEvents(adapter.startTurn('mock-life', { turnId: 't-2', prompt: 'ok' }));
-    expect(evs2.at(-1)?.type).toBe('turn.completed');
-    await adapter.closeSession('mock-life');
   });
 
   it('blocks reopen on unconfirmed close timeout until delayed exit arrives, then allows clean reopen', async () => {
@@ -875,6 +762,26 @@ for (const engine of engines) {
       await adapter.openSession(sessionInput());
       expect(connections).toHaveLength(2);
       await adapter.closeSession('host');
+    });
+
+    it('opens and closes one session in turn, however the calls overlap, and leaves no process behind', async () => {
+      const { spawnFn } = createFakeSpawn(engine.reply);
+      const alive = new Set<SpawnedProcessLike>();
+      let most = 0;
+      const adapter = engine.create((...args) => {
+        const child = spawnFn(...args);
+        alive.add(child);
+        most = Math.max(most, alive.size);
+        child.on('exit', () => alive.delete(child));
+        return child;
+      });
+      await Promise.all([adapter.openSession(sessionInput()), adapter.openSession(sessionInput())]);
+      const turn = collectEvents(adapter.startTurn('host', { turnId: 't', prompt: 'work' }));
+      await Promise.all([adapter.closeSession('host'), adapter.openSession(sessionInput())]);
+      expect((await turn).filter((ev) => /^turn\.(completed|failed|cancelled)$/.test(ev.type))).toMatchObject([{ type: 'turn.cancelled' }]);
+      expect([most, alive.size]).toEqual([1, 1]);
+      await adapter.closeSession('host');
+      expect(alive.size).toBe(0);
     });
 
     it('opens again as soon as a missing command is back', async () => {

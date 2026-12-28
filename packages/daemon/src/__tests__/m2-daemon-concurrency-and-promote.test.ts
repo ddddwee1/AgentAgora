@@ -1,12 +1,11 @@
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
-import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
-import { AgoraOrchestrator, ManualClock, SimulatedCrashError, UserWorkspace, openWorkspace } from '@agora/core';
+import { ScriptedMockAdapter } from '@agora/adapters/testing';
+import { AgoraOrchestrator, ManualClock, UserWorkspace, openWorkspace } from '@agora/core';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
-import { DaemonRpcRequestSchema, formatUserActorKey, parseAgoraConfig, type ConcurrencyConfig } from '@agora/protocol';
+import { formatUserActorKey, parseAgoraConfig, type AgentPrincipal, type ConcurrencyConfig } from '@agora/protocol';
 import { AgoraDaemonServer } from '../daemon-server.js';
 import { routeWorkspace } from '../workspace-routes.js';
 
@@ -25,45 +24,6 @@ function makeWorkspace(id: string, concurrency: ConcurrencyConfig, maxResidentPr
 }
 
 describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
-  it('aggregates global concurrency and resident process caps identically across all registration permutations', () => {
-    const specs: Array<{ id: string; concurrency: ConcurrencyConfig; maxResident: number }> = [
-      { id: 'ws-a', concurrency: { interaction: 2, execution: 2 }, maxResident: 3 },
-      { id: 'ws-b', concurrency: { interaction: 6, execution: 3 }, maxResident: 8 },
-      { id: 'ws-c', concurrency: { interaction: 3, execution: 6 }, maxResident: 5 },
-    ];
-    const perms = [
-      [0, 1, 2],
-      [0, 2, 1],
-      [1, 0, 2],
-      [1, 2, 0],
-      [2, 0, 1],
-      [2, 1, 0],
-    ];
-
-    for (const order of perms) {
-      const daemon = new AgoraDaemonServer({ socketPath: '/tmp/unused-m2-perm.sock' });
-      const instances = order.map((idx) => {
-        const s = specs[idx]!;
-        const ws = makeWorkspace(s.id, s.concurrency, s.maxResident);
-        daemon.registerWorkspace(ws);
-        return { spec: s, ws };
-      });
-      const global = daemon.getGlobalScheduler()!;
-      expect(global.getLimits()).toEqual({ interaction: 6, execution: 6 });
-      expect(global.getMaxResidentProcesses()).toBe(8);
-
-      // Each workspace still enforces its own tighter local limits while global allows up to aggregated max!
-      const wsA = instances.find((x) => x.spec.id === 'ws-a')!.ws;
-      const wsC = instances.find((x) => x.spec.id === 'ws-c')!.ws;
-      expect(wsA.scheduler.getMaxResidentProcesses()).toBe(3);
-      expect(wsC.scheduler.getMaxResidentProcesses()).toBe(5);
-      // ws-c can acquire up to 6 worker slots regardless of whether ws-a registered first!
-      for (let i = 0; i < 6; i++) {
-        expect(wsC.scheduler.tryAcquireSlot({ pool: 'execution', leaseId: `w-${i}` })).toBe(true);
-      }
-      expect(wsC.scheduler.tryAcquireSlot({ pool: 'execution', leaseId: 'w-over' })).toBe(false);
-    }
-  });
 
   it('gives explicit globalConcurrency and globalMaxResidentProcesses strict priority regardless of registration order', () => {
     for (const reversed of [false, true]) {
@@ -92,675 +52,78 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
       expect(large.scheduler.tryAcquireSlot({ pool: 'execution', leaseId: 'l2' })).toBe(true);
       expect(large.scheduler.tryAcquireSlot({ pool: 'execution', leaseId: 'l3' })).toBe(true);
       expect(large.scheduler.tryAcquireSlot({ pool: 'execution', leaseId: 'l4' })).toBe(false);
+
+      // A directory has one writer, whichever workspace it works for.
+      const targetDir = join(tmpdir(), 'agora-one-writer');
+      const write = { targetDir, intentId: 'i', attemptId: 'a', taskId: 't', holderAgentId: 'w' };
+      const { writeGeneration } = large.lockManager.acquire(write);
+      expect(small.lockManager.inspect(targetDir)).toMatchObject({ workspaceId: 'ws-large', status: 'held' });
+      expect(() => small.lockManager.acquire(write)).toThrow();
+      large.lockManager.release(targetDir, writeGeneration);
+      expect(small.lockManager.inspect(targetDir)).toBeNull();
     }
   });
 
-  it('validates worktree.reconcile params strictly at RPC schema and route layers and enforces approval SHA on direct manager/RPC merge (P1-1, P1-3)', async () => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-m2-rpc-wt-')));
-    const root = join(dir, 'repo');
-    const configFile = join(root, 'agora.config.yaml');
-    mkdirSync(join(root, 'a'), { recursive: true });
-    mkdirSync(join(root, 'b'), { recursive: true });
-    writeFileSync(
-      configFile,
-      ['projects:', '  a: { rootDir: ., focusPaths: [a] }', '  b: { rootDir: ., focusPaths: [b] }'].join('\n') + '\n',
-    );
-    writeFileSync(join(root, 'a/f.txt'), 'a\n');
-    writeFileSync(join(root, 'b/f.txt'), 'b\n');
-    const git = (cwd: string, ...args: string[]) =>
-      execFileSync('git', args, {
-        cwd,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          GIT_AUTHOR_NAME: 'Test',
-          GIT_AUTHOR_EMAIL: 'test@example.invalid',
-          GIT_COMMITTER_NAME: 'Test',
-          GIT_COMMITTER_EMAIL: 'test@example.invalid',
-        },
-      }).trim();
-    git(root, 'init', '-b', 'dev');
-    git(root, 'add', '.');
-    git(root, 'commit', '-m', 'init');
-
-    const mock = new ScriptedMockAdapter({ onTurn: async () => {} });
-    const ws = openWorkspace({
-      workspaceId: 'ws-rpc-wt',
-      rootDir: root,
-      dbPath: join(dir, 'state.sqlite'),
-      configFile,
-      clock: new ManualClock(),
-      providers: { 'codex-app-server': mock, 'agy-acp': mock },
-    });
-    onTestFinished(async () => {
-      await ws.shutdown();
-      rmSync(dir, { recursive: true, force: true });
-    });
-
-    const user = new UserWorkspace(ws);
-    const auth = new AgentTokenAuthority('rpc-wt-secret-0123456789');
-    const router = new RoleScopedMcpRouter(ws, auth);
-    const pmA = ws.store.getPrincipal('a/pm')!;
-    const pmATok = auth.issue(pmA);
-    const wave = ws.store.createWave({ goal: 'wt rpc checks' });
-    const tA = ws.store.createTask({
-      waveId: wave.waveId, projectId: 'a', title: 'A', assignee: 'a/pm', acceptanceCriteria: 'ok',
-    });
-    const tB = ws.store.createTask({
-      waveId: wave.waveId, projectId: 'b', title: 'B', assignee: 'b/pm', acceptanceCriteria: 'ok',
-    });
-    ws.parallel.isolate(tA);
-    ws.parallel.isolate(tB);
-    await ws.parallel.advance(wave);
-    ws.cancelTask('user:op', 'stop-b', tB.taskId);
-
-    const autoA = ws.parallel.state(tA.taskId)!;
-    const wtA = ws.store.getWorktreeRecord(autoA.id)!;
-    writeFileSync(join(wtA.worktreePath, 'a/x.txt'), 'commit A\n');
-    git(wtA.worktreePath, 'add', 'a/x.txt');
-    git(wtA.worktreePath, 'commit', '-m', 'commit A');
-    const shaA = git(wtA.worktreePath, 'rev-parse', 'HEAD');
-
-    // Direct MCP & RPC merge BEFORE approval -> rejected!
-    const catchErr = async (fn: () => unknown): Promise<unknown> => {
-      try {
-        await fn();
-        return undefined;
-      } catch (err) {
-        return err;
-      }
-    };
-    expect(await catchErr(() =>
-      ws.worktreeManager.mergeWorktree(auth.verify(pmATok),'direct-merge-'+wtA.worktreeId,{worktreeId:wtA.worktreeId}),
-    )).toMatchObject({ code: 'WORKTREE_NOT_APPROVED' });
-
-    // Approve A, then advance worktree to B -> direct MCP & RPC merge MUST reject APPROVED_SHA_MISMATCH!
-    ws.store.setSetting('autoTree:' + tA.taskId, { ...autoA, approved: shaA });
-    writeFileSync(join(wtA.worktreePath, 'a/y.txt'), 'commit B\n');
-    git(wtA.worktreePath, 'add', 'a/y.txt');
-    git(wtA.worktreePath, 'commit', '-m', 'commit B');
-    const shaB = git(wtA.worktreePath, 'rev-parse', 'HEAD');
-    const rootHeadBefore = git(root, 'rev-parse', 'HEAD');
-
-    expect(await catchErr(() =>
-      ws.worktreeManager.mergeWorktree(auth.verify(pmATok),'direct-merge-'+wtA.worktreeId,{worktreeId:wtA.worktreeId}),
-    )).toMatchObject({ code: 'APPROVED_SHA_MISMATCH' });
-    // P1-3 Defect A: Passing caller-supplied `approvedSha: shaB` via RPC or direct merge MUST NOT override `autoTree.approved = shaA`!
-    expect(await catchErr(() =>
-      ws.worktreeManager.mergeWorktree(pmA, 'direct-sha-override-b', {
-        worktreeId: wtA.worktreeId,
-        approvedSha: shaB,
-      }),
-    )).toMatchObject({ code: 'APPROVED_SHA_MISMATCH' });
-    expect(git(root, 'rev-parse', 'HEAD')).toBe(rootHeadBefore);
-
-    // After resetting back to approved shaA and merging cleanly, reacceptance clears `autoTree.approved`:
-    // both cleared-approval AND populated-approval `alreadyMerged` early-exit MUST reject mismatched `approvedSha`!
-    git(wtA.worktreePath, 'reset', '--hard', shaA);
-    const mergedRes = await ws.worktreeManager.mergeWorktree(pmA, 'merge-approved-a', {
-      worktreeId: wtA.worktreeId,
-      approvedSha: shaA,
-    });
-    expect(mergedRes.merged).toBe(true);
-
-    // Even when `autoTree.approved` is still `shaA` on an already-merged worktree, passing `approvedSha: shaB` MUST throw `APPROVED_SHA_MISMATCH`!
-    const afterMergeAuto = ws.store.getSetting<{ id: string; branch: string; approved?: string }>('autoTree:' + tA.taskId)!;
-    ws.store.setSetting('autoTree:' + tA.taskId, { ...afterMergeAuto, approved: shaA });
-    expect(await catchErr(() =>
-      ws.worktreeManager.mergeWorktree(pmA, 'direct-already-merged-override-b', {
-        worktreeId: wtA.worktreeId,
-        approvedSha: shaB,
-      }),
-    )).toMatchObject({ code: 'APPROVED_SHA_MISMATCH' });
-
-    // P1-1: Protocol RPC schema & route layer MUST reject missing/invalid action and missing/non-numeric expectedWriteGeneration!
-    for (const badParams of [
-      { intentId: 'wt-1' },
-      { intentId: 'wt-1', action: 'typo', expectedWriteGeneration: 1 },
-      { intentId: 'wt-1', action: 'confirm_aborted' },
-      { intentId: 'wt-1', action: 'confirm_completed', expectedWriteGeneration: '1' },
-      { intentId: 'wt-1', action: 'confirm_aborted', expectedWriteGeneration: 0 },
-      { intentId: 'wt-1', action: 'confirm_aborted', expectedWriteGeneration: -2 },
-      { intentId: 'wt-1', action: 'confirm_aborted', expectedWriteGeneration: 1.5 },
-      { intentId: 'wt-1', action: 'observe', expectedWriteGeneration: 'bad' },
-    ]) {
-      expect(DaemonRpcRequestSchema.safeParse({ id: 3, method: 'worktree.reconcile', params: badParams }).success).toBe(false);
-      expect(() =>
-        routeWorkspace(
-          { id: 3, method: 'worktree.reconcile', params: badParams } as unknown as ReturnType<typeof DaemonRpcRequestSchema.parse>,
-          ws, user, formatUserActorKey('op'), `cmd-bad-${Math.random()}`, router, () => {}, () => {},
-        ),
-      ).toThrow();
-    }
+  it.each([['first', false], ['last', true]])('takes the widest limits of its workspaces, also when the widest comes %s', (_, reversed) => {
+    const daemon = new AgoraDaemonServer({ socketPath: '/tmp/unused-m2-widest.sock' });
+    const wide = makeWorkspace('ws-wide', { interaction: 2, execution: 6 }, 8), narrow = makeWorkspace('ws-narrow', { interaction: 6, execution: 2 }, 3);
+    for (const workspace of reversed ? [narrow, wide] : [wide, narrow]) daemon.registerWorkspace(workspace);
+    expect(daemon.getGlobalScheduler()!.getLimits()).toEqual({ interaction: 6, execution: 6 });
+    expect(daemon.getGlobalScheduler()!.getMaxResidentProcesses()).toBe(8);
+    // Each keeps its own limits all the same.
+    const taken = [wide, narrow].map(({ scheduler }, w) => Array.from({ length: 7 }, (_, i) => scheduler.tryAcquireSlot({ pool: 'execution', leaseId: `${w}-${i}` })).filter(Boolean).length);
+    expect(taken).toEqual([6, 0]);
+    expect(narrow.scheduler.getMaxResidentProcesses()).toBe(3);
   });
 
-  it('delivers real MCP channel directed messages via inbox atomically, preserves pure broadcasts, rolls back on 2nd write failure, and reconciles unknown deliveries via public RPC across restart (P1-5, P2-1)', async () => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-m2-mcp-inbox-')));
+  it('lets only the operator at this machine confirm that an interrupted turn stopped, and changes nothing for anyone else', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-daemon-confirm-')));
     const root = join(dir, 'repo');
-    const dbPath = join(dir, 'state.sqlite');
-    const configFile = join(root, 'agora.config.yaml');
-    mkdirSync(join(root, 'p1'), { recursive: true });
-    mkdirSync(join(root, 'p2'), { recursive: true });
-    writeFileSync(
-      configFile,
-      [
-        'projects:',
-        '  p1: { rootDir: p1, workers: { w1: { adapter: codex-app-server } } }',
-        '  p2: { rootDir: p2 }',
-      ].join('\n') + '\n',
-    );
-
-    const seenPrompts: Array<{ turnId: string; prompt: string }> = [];
-    let turnHandler: ScriptedTurnHandler = async (ctx) => {
-      seenPrompts.push({ turnId: ctx.turnId, prompt: ctx.prompt });
-      ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ok', timestamp: 1 });
-    };
-    const open = () => {
-      const mock = new ScriptedMockAdapter({ onTurn: (ctx) => turnHandler(ctx) });
-      const ws = openWorkspace({
-        workspaceId: 'ws-mcp-inbox',
-        rootDir: root,
-        dbPath,
-        configFile,
-        clock: new ManualClock(),
-        providers: { 'codex-app-server': mock, 'agy-acp': mock },
-      });
-      return { mock, ws, user: new UserWorkspace(ws) };
-    };
-
-    let cur = open();
-    onTestFinished(async () => {
-      await cur.ws.shutdown();
-      rmSync(dir, { recursive: true, force: true });
-    });
-
-    const auth = new AgentTokenAuthority('mcp-inbox-secret');
-    let router = new RoleScopedMcpRouter(cur.ws, auth);
-    const chief = cur.ws.store.getPrincipal('chief')!;
-    const p1Pm = cur.ws.store.getPrincipal('p1/pm')!;
-    const p1W1 = cur.ws.store.getPrincipal('p1/w1')!;
-    const p1PmTok = auth.issue(p1Pm);
-    const chiefTok = auth.issue(chief);
-
-    // 1) Real MCP message directed to p1/w1 -> atomically writes event + channel_messages + inbox_deliveries!
-    const sent = router.callTool(p1PmTok, 'agora_collaborate', {action:'message',
-      scopeId: 'project:p1',
-      agent: 'p1/w1',
-      text: 'mcp-directed-hello',
-    }) as { message: { messageId: string }; delivery: { status: string; recipientAgentId: string; generation: number; scope: string } };
-    expect(sent.delivery).toMatchObject({
-      recipientAgentId: 'p1/w1',
-      generation: p1W1.generation,
-      scope: 'project:p1',
-      status: 'queued',
-    });
-
-    // 2) Pure broadcast (no toAgentId) -> writes channel_messages ONLY, zero inbox_deliveries!
-    const inboxCountBeforeBroadcast = cur.ws.listInboxDeliveries().length;
-    const bcast = router.callTool(p1PmTok, 'agora_collaborate', {action:'message',
-      scopeId: 'project:p1',
-      text: 'mcp-broadcast-only',
-    }) as { message: { messageId: string }; delivery?: unknown };
-    expect(bcast.delivery).toBeUndefined();
-    expect(cur.ws.listInboxDeliveries().length).toBe(inboxCountBeforeBroadcast);
-    expect(cur.ws.store.listChannelMessages('project:p1').some((m) => m.messageId === bcast.message.messageId)).toBe(true);
-
-    // A note to the PM shares the channel, but the worker only sees their own note and the broadcast.
-    router.callTool(chiefTok, 'agora_collaborate', {action:'message', agent:'p1/pm',text:'private note'});
-    const history = (token:string) => router.callTool(token,'agora_context',{view:'channel',scopeId:'project:p1'}) as {messages:{body:string}[]};
-    expect(history(auth.issue(p1W1)).messages.map(m=>m.body)).toEqual(['mcp-directed-hello','mcp-broadcast-only']);
-    expect(history(p1PmTok).messages.at(-1)?.body).toBe('private note');
-
-    // 3) Directed send into a scope the recipient CANNOT read -> rejected, zero rows written!
-    const eventsBeforeDeny = cur.ws.store.listEventsAfter(0).length;
-    const msgsBeforeDeny = cur.ws.store.listChannelMessages().length;
-    const inboxBeforeDeny = cur.ws.listInboxDeliveries().length;
-    expect(() =>
-      router.callTool(p1PmTok, 'agora_collaborate', {action:'message', scopeId: 'project:p1', agent: 'p2/pm', text: 'cross-scope' }),
-    ).toThrow();
-    expect(() =>
-      router.callTool(chiefTok, 'agora_collaborate', {action:'message', scopeId: 'root', agent: 'p1/pm', text: 'root-to-pm' }),
-    ).toThrow();
-    expect(cur.ws.store.listEventsAfter(0).length).toBe(eventsBeforeDeny);
-    expect(cur.ws.store.listChannelMessages().length).toBe(msgsBeforeDeny);
-    expect(cur.ws.listInboxDeliveries().length).toBe(inboxBeforeDeny);
-
-    // 4) Fault injection on 2nd write (`enqueueInboxDelivery`) inside real MCP channel -> ALL writes (event/channel/inbox) roll back!
-    const eventsBeforeFault = cur.ws.store.listEventsAfter(0).length;
-    const msgsBeforeFault = cur.ws.store.listChannelMessages().length;
-    const inboxBeforeFault = cur.ws.listInboxDeliveries().length;
-    const origEnqueue = cur.ws.store.enqueueInboxDelivery.bind(cur.ws.store);
-    cur.ws.store.enqueueInboxDelivery = () => {
-      throw new Error('injected 2nd write sqlite failure');
-    };
-    expect(() =>
-      router.callTool(p1PmTok, 'agora_collaborate', {action:'message', scopeId: 'project:p1', agent: 'p1/w1', text: 'should-rollback' }),
-    ).toThrow('injected 2nd write sqlite failure');
-    cur.ws.store.enqueueInboxDelivery = origEnqueue;
-    expect(cur.ws.store.listEventsAfter(0).length).toBe(eventsBeforeFault);
-    expect(cur.ws.store.listChannelMessages().length).toBe(msgsBeforeFault);
-    expect(cur.ws.listInboxDeliveries().length).toBe(inboxBeforeFault);
-
-    // 5) Next turn of p1/w1 leases & confirms the directed MCP message!
-    const wave = cur.ws.store.createWave({ goal: 'mcp inbox delivery' });
-    const tW1 = cur.ws.store.createTask({
-      waveId: wave.waveId, projectId: 'p1', title: 'W1 work', assignee: 'p1/w1', acceptanceCriteria: 'ok',
-    });
-    await cur.ws.dispatchTaskAttempt(tW1.taskId, { prompt: 'do work' });
-    expect(seenPrompts.at(-1)?.prompt).toContain('mcp-directed-hello');
-    expect(seenPrompts.at(-1)?.prompt).not.toContain('mcp-broadcast-only');
-    expect(cur.ws.store.getInboxDelivery(sent.message.messageId, 'p1/w1')?.status).toBe('confirmed');
-
-    // 6) P2-1: Unknown inbox deliveries from (A) crashed coordination turn AND (B) deterministically failed regular turn ->
-    //    public RPC `inbox.list` & `inbox.reconcile` safely handle both after restart!
-    const coordMsg = router.callTool(chiefTok, 'agora_collaborate', {action:'message',
-      scopeId: 'council',
-      agent: 'p1/pm',
-      text: 'coord-crash-msg',
-    }) as { message: { messageId: string } };
-    await expect(
-      cur.ws.dispatchCoordinationTurn('p1/pm', {
-        waveId: wave.waveId,
-        scope: 'council',
-        prompt: '[COORD:TEST] crash',
-        crashPoint: 'after_dispatch_before_result',
-      }),
-    ).rejects.toBeInstanceOf(SimulatedCrashError);
-
-    const failTask = cur.ws.store.createTask({
-      waveId: wave.waveId, projectId: 'p1', title: 'Failed turn', assignee: 'p1/w1', acceptanceCriteria: 'ok',
-    });
-    const failMsg = router.callTool(p1PmTok, 'agora_collaborate', {action:'message',
-      scopeId: 'project:p1',
-      agent: 'p1/w1',
-      text: 'failed-turn-msg',
-    }) as { message: { messageId: string } };
-    turnHandler = async (ctx) => {
-      ctx.emit({
-        type: 'turn.failed',
-        hostSessionId: ctx.hostSessionId,
-        turnId: ctx.turnId,
-        code: 'DETERMINISTIC_FAIL',
-        message: 'non-retriable failure',
-        retriable: false,
-        timestamp: 2,
-      });
-    };
-    const failedRes = await cur.ws.dispatchTaskAttempt(failTask.taskId, { prompt: 'fail deterministically' });
-    expect(failedRes.executionIntent.status).toBe('completed');
-    expect(cur.ws.store.getInboxDelivery(failMsg.message.messageId, 'p1/w1')?.status).toBe('unknown');
-
-    // Restart daemon/workspace!
-    await cur.ws.shutdown();
-    turnHandler = async (ctx) => {
-      seenPrompts.push({ turnId: ctx.turnId, prompt: ctx.prompt });
-      ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'recovered', timestamp: 3 });
-    };
-    cur = open();
-    router = new RoleScopedMcpRouter(cur.ws, auth);
-
-    const rpc = (method: string, params: Record<string, unknown>, commandId: string) => {
-      const req = DaemonRpcRequestSchema.parse({ id: 9, method, params });
-      return routeWorkspace(req, cur.ws, cur.user, formatUserActorKey('op'), commandId, router, () => {}, () => {});
-    };
-
-    // Public RPC lists BOTH unknown deliveries across restart!
-    const listed = rpc('inbox.list', { status: 'unknown' }, 'list-unk') as {
-      deliveries: Array<{ messageId: string; recipientAgentId: string; status: string }>;
-    };
-    expect(listed.deliveries.map((d) => d.messageId).sort()).toEqual(
-      [coordMsg.message.messageId, failMsg.message.messageId].sort(),
-    );
-
-    // Requeue crashed coordination message via public RPC -> next council turn delivers & confirms it!
-    const reqRes = rpc(
-      'inbox.reconcile',
-      { messageId: coordMsg.message.messageId, recipientAgentId: 'p1/pm', action: 'requeue' },
-      'rec-coord-req',
-    ) as { replayed: boolean; delivery: { status: string } };
-    expect(reqRes.delivery.status).toBe('queued');
-    await cur.ws.dispatchCoordinationTurn('p1/pm', { waveId: wave.waveId, scope: 'council', prompt: '[COORD:RECOVERED]' });
-    expect(seenPrompts.at(-1)?.prompt).toContain('coord-crash-msg');
-    expect(cur.ws.store.getInboxDelivery(coordMsg.message.messageId, 'p1/pm')?.status).toBe('confirmed');
-
-    // Confirm failed regular turn message via public RPC -> becomes confirmed, idempotent replay works, second new cmd rejects!
-    const confRes = rpc(
-      'inbox.reconcile',
-      { messageId: failMsg.message.messageId, recipientAgentId: 'p1/w1', action: 'confirm', note: 'verified out-of-band' },
-      'rec-fail-conf',
-    ) as { replayed: boolean; delivery: { status: string } };
-    expect(confRes.replayed).toBe(false);
-    expect(confRes.delivery.status).toBe('confirmed');
-    const confReplay = rpc(
-      'inbox.reconcile',
-      { messageId: failMsg.message.messageId, recipientAgentId: 'p1/w1', action: 'confirm', note: 'verified out-of-band' },
-      'rec-fail-conf',
-    ) as { replayed: boolean; delivery: { status: string } };
-    expect(confReplay.replayed).toBe(true);
-    expect(() =>
-      rpc(
-        'inbox.reconcile',
-        { messageId: failMsg.message.messageId, recipientAgentId: 'p1/w1', action: 'requeue' },
-        'rec-fail-already-confirmed',
-      ),
-    ).toThrow(/INBOX_DELIVERY_NOT_UNKNOWN|expected "unknown"/i);
-  });
-
-  it('[R3: R1-P1-1, R1-P1-3, R1-P1-5, R1-P2-1] enforces read-only observe, detached HEAD drift rejection, and explicit generation on requeue via daemon RPC', async () => {
-    const git = (cwd: string, ...args: string[]) =>
-      execFileSync('git', args, {
-        cwd,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          GIT_AUTHOR_NAME: 'Test',
-          GIT_AUTHOR_EMAIL: 'test@example.invalid',
-          GIT_COMMITTER_NAME: 'Test',
-          GIT_COMMITTER_EMAIL: 'test@example.invalid',
-        },
-      }).trim();
-
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-m2-r3-daemon-')));
-    const root = join(dir, 'repo');
-    const dbPath = join(dir, 'state.sqlite');
-    const configFile = join(root, 'agora.config.yaml');
-    mkdirSync(join(root, 'p1'), { recursive: true });
-    mkdirSync(join(root, 'p2'), { recursive: true });
-    writeFileSync(
-      configFile,
-      [
-        'projects:',
-        '  p1: { rootDir: ., focusPaths: [p1], workers: { w1: { adapter: codex-app-server } } }',
-        '  p2: { rootDir: ., focusPaths: [p2] }',
-      ].join('\n') + '\n',
-    );
-    writeFileSync(join(root, 'p1/a.txt'), 'a\n');
-    writeFileSync(join(root, 'p2/b.txt'), 'b\n');
-    git(root, 'init', '-b', 'dev');
-    git(root, 'add', '.');
-    git(root, 'commit', '-m', 'init');
-
-    const promptsByAgent: Array<{ agent: string; prompt: string }> = [];
-    let turnHandler: ScriptedTurnHandler = async (ctx) => {
-      const agent = ctx.hostSessionId.split(':').slice(1).join(':');
-      promptsByAgent.push({ agent, prompt: ctx.prompt });
-      ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ok', timestamp: 1 });
-    };
-    const open = () => {
-      const mock = new ScriptedMockAdapter({ onTurn: (ctx) => turnHandler(ctx) });
-      const ws = openWorkspace({
-        workspaceId: 'ws-r3-daemon',
-        rootDir: root,
-        dbPath,
-        configFile,
-        clock: new ManualClock(),
-        providers: { 'codex-app-server': mock, 'agy-acp': mock },
-      });
-      return { mock, ws, user: new UserWorkspace(ws) };
-    };
-
-    let cur = open();
-    onTestFinished(async () => {
-      await cur.ws.shutdown();
-      rmSync(dir, { recursive: true, force: true });
-    });
-
-    const auth = new AgentTokenAuthority('r3-daemon-secret');
-    let router = new RoleScopedMcpRouter(cur.ws, auth);
-    const rpc = (method: string, params: Record<string, unknown>, commandId: string) => {
-      const req = DaemonRpcRequestSchema.parse({ id: 99, method, params });
-      return routeWorkspace(req, cur.ws, cur.user, formatUserActorKey('op'), commandId, router, () => {}, () => {});
-    };
-
-    // 1) R1-P1-1: Daemon RPC schema + route MUST reject `observe + confirmedStopped: true` and never mutate `processStopped`
-    const wave = cur.ws.store.createWave({ goal: 'r3 daemon tests' });
-    const tWt = cur.ws.store.createTask({
-      waveId: wave.waveId, projectId: 'p1', title: 'Detached merge', assignee: 'p1/w1', acceptanceCriteria: 'ok',
-    });
-    const p1Pm = cur.ws.store.getPrincipal('p1/pm')!;
-    // Detach root HEAD for R1-P1-3 detached branch drift test as well!
-    git(root, 'checkout', '--detach', 'HEAD');
-    const { worktree: wt } = cur.ws.worktreeManager.createWorktree(p1Pm, 'r3-wt-create', {
-      projectId: 'p1', taskId: tWt.taskId, agentId: 'p1/w1',
-    });
-    writeFileSync(join(wt.worktreePath, 'p1/feat.txt'), 'detached feature\n');
-    git(wt.worktreePath, 'add', 'p1/feat.txt');
-    git(wt.worktreePath, 'commit', '-m', 'detached feat');
-    cur.ws.store.setSetting('autoTree:'+wt.taskId,{id:wt.worktreeId,branch:null,approved:git(wt.worktreePath,'rev-parse','HEAD')});
-    let detachedIntentId = '';
-    try {
-      await cur.ws.worktreeManager.mergeWorktree(p1Pm, 'r3-detach-merge', {
-        worktreeId: wt.worktreeId,
-        crashPoint: 'after_git_before_commit',
-      });
-      expect.unreachable();
-    } catch (err) {
-      detachedIntentId = (err as { intentId: string }).intentId;
-    }
-
-    // Restart to put intent into unknown
-    await cur.ws.shutdown();
-    cur = open();
-    router = new RoleScopedMcpRouter(cur.ws, auth);
-    cur.ws.store.updateWorktreeOperationIntent(detachedIntentId, { processStopped: false });
-    const opUnknown = cur.ws.store.getWorktreeOperationIntent(detachedIntentId)!;
-    expect(opUnknown.originalBranch).toBeNull();
-    expect(opUnknown.processStopped).toBe(false);
-
-    // Schema rejects observe + confirmedStopped: true (without lock or gen, and even WITH gen!)
-    expect(
-      DaemonRpcRequestSchema.safeParse({
-        id: 1,
-        method: 'worktree.reconcile',
-        params: { intentId: detachedIntentId, action: 'observe', confirmedStopped: true },
-      }).success,
-    ).toBe(false);
-    expect(
-      DaemonRpcRequestSchema.safeParse({
-        id: 2,
-        method: 'worktree.reconcile',
-        params: {
-          intentId: detachedIntentId,
-          action: 'observe',
-          expectedWriteGeneration: opUnknown.writeGeneration,
-          confirmedStopped: true,
-        },
-      }).success,
-    ).toBe(false);
-    // Direct route call bypassing DaemonRpcRequestSchema also rejects via WorktreeReconcileParamsSchema.parse!
-    expect(() =>
-      routeWorkspace(
-        { id: 3, method: 'worktree.reconcile', params: { intentId: detachedIntentId, action: 'observe', confirmedStopped: true } } as never,
-        cur.ws,
-        cur.user,
-        formatUserActorKey('op'),
-        'r3-obs-route-reject',
-        router,
-        () => {},
-        () => {},
-      ),
-    ).toThrow();
-    expect(cur.ws.store.getWorktreeOperationIntent(detachedIntentId)?.processStopped).toBe(false);
-
-    // 2) R1-P1-3: Target repo was detached HEAD; switch it onto a branch at the same merged commit M -> RPC confirm_completed MUST reject!
-    const mergedSha = git(root, 'rev-parse', 'HEAD');
-    git(root, 'checkout', '-b', 'unexpected-branch');
-    expect(() =>
-      rpc(
-        'worktree.reconcile',
-        { intentId: detachedIntentId, action: 'confirm_completed', expectedWriteGeneration: opUnknown.writeGeneration },
-        'r3-detach-drift-reject',
-      ),
-    ).toThrow(/WORKTREE_RECONCILE_MISMATCH|un-drifted/i);
-    expect(cur.ws.lockManager.inspect(root)?.status).toBe('reconciliation_protected');
-    // Detach back to M -> confirm_completed now succeeds!
-    git(root, 'checkout', '--detach', mergedSha);
-    const recDone = rpc(
-      'worktree.reconcile',
-      { intentId: detachedIntentId, action: 'confirm_completed', expectedWriteGeneration: opUnknown.writeGeneration },
-      'r3-detach-ok',
-    ) as { lockReleased: boolean };
-    expect(recDone.lockReleased).toBe(true);
-    expect(cur.ws.lockManager.inspect(root)).toBeNull();
-    git(root, 'checkout', 'dev');
-
-    // 3) R1-P2-1: Recipient generation 1 -> 2, RPC requeue omitting targetGeneration MUST fail & keep unknown; explicit targetGeneration=2 succeeds!
-    const p1PmLive = cur.ws.store.getPrincipal('p1/pm')!;
-    const p1PmTok = auth.issue(p1PmLive);
-    const genMsg = router.callTool(p1PmTok, 'agora_collaborate', {action:'message',
-      scopeId: 'project:p1',
-      agent: 'p1/w1',
-      text: 'gen-upgrade-msg',
-    }) as { message: { messageId: string } };
-    const tFail = cur.ws.store.createTask({
-      waveId: wave.waveId, projectId: 'p1', title: 'Gen fail', assignee: 'p1/w1', acceptanceCriteria: 'ok',
-    });
-    turnHandler = async (ctx) => {
-      ctx.emit({ type: 'turn.failed', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, code: 'FAIL', message: 'fail', retriable: false, timestamp: 1 });
-    };
-    await cur.ws.dispatchTaskAttempt(tFail.taskId, { prompt: 'fail once' });
-    expect(cur.ws.store.getInboxDelivery(genMsg.message.messageId, 'p1/w1')?.status).toBe('unknown');
-
-    // Bump p1/w1 generation from 1 -> 2
-    const w1Before = cur.ws.store.getPrincipal('p1/w1')!;
-    cur.ws.store.upsertPrincipal({ ...w1Before, generation: w1Before.generation + 1 }, true);
-    const nextGen = w1Before.generation + 1;
-
-    // Omitting targetGeneration MUST reject and keep delivery in unknown!
-    expect(() =>
-      rpc('inbox.reconcile', { messageId: genMsg.message.messageId, recipientAgentId: 'p1/w1', action: 'requeue' }, 'r3-req-omit'),
-    ).toThrow(/generation/i);
-    expect(cur.ws.store.getInboxDelivery(genMsg.message.messageId, 'p1/w1')?.status).toBe('unknown');
-    expect(cur.ws.store.getInboxDelivery(genMsg.message.messageId, 'p1/w1')?.generation).toBe(w1Before.generation);
-
-    // Explicit targetGeneration=nextGen succeeds and 2nd-gen recipient consumes it!
-    const reqGen = rpc(
-      'inbox.reconcile',
-      { messageId: genMsg.message.messageId, recipientAgentId: 'p1/w1', action: 'requeue', targetGeneration: nextGen },
-      'r3-req-explicit',
-    ) as { delivery: { status: string; generation: number } };
-    expect(reqGen.delivery).toMatchObject({ status: 'queued', generation: nextGen });
-
-    turnHandler = async (ctx) => {
-      const agent = ctx.hostSessionId.split(':').slice(1).join(':');
-      promptsByAgent.push({ agent, prompt: ctx.prompt });
-      ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ok', timestamp: 2 });
-    };
-    const tGen2 = cur.ws.store.createTask({
-      waveId: wave.waveId, projectId: 'p1', title: 'Gen 2 consume', assignee: 'p1/w1', acceptanceCriteria: 'ok',
-    });
-    await cur.ws.dispatchTaskAttempt(tGen2.taskId, { prompt: 'gen2 run' });
-    expect(promptsByAgent.at(-1)?.prompt).toContain('gen-upgrade-msg');
-    expect(cur.ws.store.getInboxDelivery(genMsg.message.messageId, 'p1/w1')?.status).toBe('confirmed');
-
-    const worker = auth.issue(cur.ws.store.getPrincipal('p1/w1')!);
-    for (const action of ['review_artifact','request','resolve_internal','submit_artifact'])
-      expect(()=>router.callTool(worker,'agora_handoff',{action,versionRef:mergedSha})).toThrow();
-
-    // [R5: R1-P2-1-EXT] Stale-generation queued/1 delivery is discoverable via inbox.list(staleOnly/generation)
-    // and explicitly reconcilable via inbox.reconcile RPC without breaking active current-generation queued guards!
-    const gen1Before = cur.ws.store.getPrincipal('p1/w1')!.generation;
-    const staleQueued = cur.ws.sendChannelMessage({
-      scopeId: 'project:p1', fromActor: 'agent:p1/pm', toAgentId: 'p1/w1', body: 'rpc-stale-queued-msg',
-    });
-    expect(staleQueued.delivery).toMatchObject({ status: 'queued', generation: gen1Before });
-    const r5NextGen = cur.ws.store.bumpPrincipalGeneration('p1/w1');
-    expect(r5NextGen).toBe(gen1Before + 1);
-
-    const listedStale = routeWorkspace(
-      { id: 80, method: 'inbox.list', params: { recipientAgentId: 'p1/w1', staleOnly: true, generation: gen1Before } },
-      cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-list-stale', router, () => {}, () => {},
-    ) as { deliveries: Array<{ messageId: string; status: string; generation: number }> };
-    expect(listedStale.deliveries.some((d) => d.messageId === staleQueued.message.messageId && d.status === 'queued' && d.generation === gen1Before)).toBe(true);
-
-    // Omitting targetGeneration via RPC rejects with STALE_GENERATION
-    expect(() =>
-      routeWorkspace(
-        { id: 81, method: 'inbox.reconcile', params: { messageId: staleQueued.message.messageId, recipientAgentId: 'p1/w1', action: 'requeue' } },
-        cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-stale-omit', router, () => {}, () => {},
-      ),
-    ).toThrow(/generation/i);
-
-    // Explicit targetGeneration=r5NextGen via RPC succeeds & migrates to queued/r5NextGen
-    const migrated = routeWorkspace(
-      { id: 82, method: 'inbox.reconcile', params: { messageId: staleQueued.message.messageId, recipientAgentId: 'p1/w1', action: 'requeue', targetGeneration: r5NextGen } },
-      cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-stale-migrate', router, () => {}, () => {},
-    ) as { delivery: { status: string; generation: number } };
-    expect(migrated.delivery).toMatchObject({ status: 'queued', generation: r5NextGen });
-
-    // Once migrated to active current generation, inbox.reconcile rejects with INBOX_DELIVERY_NOT_UNKNOWN
-    expect(() =>
-      routeWorkspace(
-        { id: 83, method: 'inbox.reconcile', params: { messageId: staleQueued.message.messageId, recipientAgentId: 'p1/w1', action: 'confirm' } },
-        cur.ws, cur.user, formatUserActorKey('op'), 'cmd-r5-active-reject', router, () => {}, () => {},
-      ),
-    ).toThrow(/INBOX_DELIVERY_NOT_UNKNOWN|expected "unknown"/i);
-  });
-
-  it('[R7: R6-NEW-P1-1] rejects invalid reconcile.execute params across DaemonRpcRequestSchema and routeWorkspace with zero state/lock/metadata mutation, then recovers on valid retry-clean', async () => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-daemon-r7-rec-')));
-    const root = join(dir, 'repo');
-    const p1Dir = join(root, 'p1');
-    mkdirSync(p1Dir, { recursive: true });
-    const configFile = join(root, 'agora.config.yaml');
-    writeFileSync(
-      configFile,
-      [
-        'projects:',
-        '  p1:',
-        '    rootDir: p1',
-        '    pm: { adapter: codex-app-server, model: lead }',
-        '    worker: { adapter: codex-app-server, model: dev }',
-        '    workers:',
-        '      w1: {}',
-      ].join('\n') + '\n',
-      'utf8',
-    );
+    mkdirSync(root, { recursive: true });
     const mock = new ScriptedMockAdapter({
       onTurn: async (ctx) => {
         ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ok', timestamp: Date.now() });
       },
     });
     const ws = openWorkspace({
-      workspaceId: 'ws-r7-rec',
-      rootDir: root,
-      dbPath: join(dir, 'state.sqlite'),
-      configFile,
-      clock: new ManualClock(),
+      workspaceId: 'ws-confirm', rootDir: root, dbPath: join(dir, 'state.sqlite'), clock: new ManualClock(),
       providers: { 'codex-app-server': mock, 'agy-acp': mock },
     });
     const user = new UserWorkspace(ws);
+    // The goal would go on in the background after the confirmation. Here only the confirmation is looked at.
+    let resumed = 0;
+    user.run = (async () => { resumed++; return {}; }) as unknown as UserWorkspace['run'];
     onTestFinished(async () => {
       await ws.shutdown();
       rmSync(dir, { recursive: true, force: true });
     });
-    const router = new RoleScopedMcpRouter(ws, new AgentTokenAuthority('r7-reconcile-validation-secret'));
+    const router = new RoleScopedMcpRouter(ws, new AgentTokenAuthority('confirm-stopped-secret'));
+    const { projectId, rootDir } = ws.store.project;
+    const member: AgentPrincipal = {
+      workspaceId: ws.workspaceId, agentId: 'w1', role: 'worker', projectId, generation: 1, allowedScopes: ['project:' + projectId],
+      fileScope: { projectRoots: [rootDir], sharedReadOnlyDeps: [], runtimeReadOnlyDirs: [], writableRoots: [rootDir] },
+    };
+    ws.registerAgent(member, ws.resolveMemberModel(member));
 
-    const wave = ws.store.createWave({ waveId: 'wv-r7-rec', goal: 'r7 rpc reconcile validation' });
+    const wave = ws.store.createWave({ waveId: 'wv-confirm', goal: 'confirm a stop' });
     const child = ws.store.createTask({
-      taskId: 't-r7-rpc-c', waveId: wave.waveId, projectId: 'p1', title: 'Child', assignee: 'p1/w1', acceptanceCriteria: 'ok', status: 'succeeded',
+      taskId: 't-confirm-c', waveId: wave.waveId, projectId, title: 'Child', assignee: 'w1', acceptanceCriteria: 'ok', status: 'succeeded',
     });
-    const cAtt = ws.store.createAttempt({ taskId: child.taskId, taskRevision: 1, executorAgentId: 'p1/w1', turnId: 't-rpc-c' });
+    const cAtt = ws.store.createAttempt({ taskId: child.taskId, taskRevision: 1, executorAgentId: 'w1', turnId: 't-confirm-c' });
     ws.store.updateAttemptStatus(cAtt.attemptId, 'succeeded');
-    const cArt = ws.store.createArtifact({ taskId: child.taskId, attemptId: cAtt.attemptId, kind: 'report', versionRef: 'v1', evidence: 'RPC_EV', checksPassed: true });
+    const cArt = ws.store.createArtifact({ taskId: child.taskId, attemptId: cAtt.attemptId, kind: 'report', versionRef: 'v1', evidence: 'EV' });
     ws.store.markArtifactDelivered(cArt.artifactId);
-
     const parent = ws.store.createTask({
-      taskId: 't-r7-rpc-p', waveId: wave.waveId, projectId: 'p1', title: 'Parent', assignee: 'p1/w1', acceptanceCriteria: 'ok',
-      status: 'running', targetDir: p1Dir,
+      taskId: 't-confirm-p', waveId: wave.waveId, projectId, title: 'Parent', assignee: 'w1', acceptanceCriteria: 'ok',
+      status: 'running', targetDir: rootDir,
     });
-
-    ws.waitGroupEngine.join(parent,'t-rpc-orig',[ws.store.updateTask(child.taskId,{helper:{parent:parent.taskId,action:'ask'}})]);
-    ws.waitGroupEngine.markOriginTurnEnded('t-rpc-orig');
+    ws.waitGroupEngine.join(parent, 't-confirm-orig', [ws.store.updateTask(child.taskId, { helper: { parent: parent.taskId, action: 'delegate' } })]);
+    ws.waitGroupEngine.markOriginTurnEnded('t-confirm-orig');
     ws.waitGroupEngine.onTargetTaskSucceeded(child.taskId);
     const ri = ws.store.listResumeIntents('queued').find((r) => r.taskId === parent.taskId)!;
-    const msg = ws.sendChannelMessage({
-      scopeId: 'project:p1', fromActor: 'agent:p1/pm', toAgentId: 'p1/w1', body: '[R7_RPC_MSG]',
-    });
+    const msg = ws.sendChannelMessage({ scopeId: 'project:' + projectId, fromActor: 'agent:chief', toAgentId: 'w1', body: '[CONFIRM_MSG]' });
 
-    // Trigger 3x SQLITE_BUSY pre-dispatch rollback -> needs_reconciliation(stopped_clean) with protected lock + metadata!
+    // The store refuses to record the end of the dispatch: the task is held with its directory protected.
     const origUpdateEi = ws.store.updateExecutionIntent.bind(ws.store);
     ws.store.updateExecutionIntent = (id, patch) => {
       if (patch.status === 'completed') throw Object.assign(new Error('SQLITE_BUSY'), { code: 'SQLITE_BUSY' });
@@ -771,64 +134,49 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     ).rejects.toThrow(/SQLITE_BUSY/);
     ws.store.updateExecutionIntent = origUpdateEi;
     const ei = ws.store.listExecutionIntents({ taskId: parent.taskId, status: 'needs_reconciliation' })[0]!;
+    const held = () => {
+      expect(ws.store.getExecutionIntent(ei.intentId)?.status).toBe('needs_reconciliation');
+      expect(ws.store.getTask(parent.taskId)?.status).toBe('needs_reconciliation');
+      expect(ws.lockManager.inspect(rootDir)?.status).toBe('reconciliation_protected');
+      expect(ws.store.getResumeIntent(ri.intentId)?.status).toBe('claimed');
+      expect(ws.store.getInboxDelivery(msg.message.messageId, 'w1')?.status).toBe('leased');
+    };
+    held();
 
-    const invalidCases: Array<Record<string, unknown>> = [
-      { intentId: ei.intentId, action: 'retry_clean', expectedWriteGeneration: ei.writeGeneration },
-      { intentId: ei.intentId, action: 'observe', confirmedStopEvidence: 'bogus_evidence' },
-      { intentId: ei.intentId, action: 'retry-clean', expectedWriteGeneration: 1.5 },
-      { intentId: ei.intentId, action: 'retry-clean', expectedWriteGeneration: 0 },
-      { intentId: ei.intentId, action: 'retry-clean', expectedWriteGeneration: '1' },
-    ];
-    for (const [idx, params] of invalidCases.entries()) {
-      expect(DaemonRpcRequestSchema.safeParse({ id: 200 + idx, method: 'reconcile.execute', params }).success).toBe(false);
-      expect(() =>
-        routeWorkspace(
-          { id: 200 + idx, method: 'reconcile.execute', params },
-          ws, user, formatUserActorKey('op'), `cmd-r7-bad-${idx}`, router, () => {}, () => {},
-        ),
-      ).toThrow();
+    const taskId = parent.taskId;
+    const previousSeq = ws.store.getLatestWorkspaceSeq();
+    for (const actor of [formatUserActorKey('remote:' + 'a'.repeat(32)), formatUserActorKey('op')]) {
+      const call = (method: string, params: Record<string, unknown>) => routeWorkspace({ id: 298, method, params } as never,
+        ws, user, actor, 'web-' + method, router, () => {}, () => {});
+      expect(() => call('task.inspect', { taskId })).toThrow(/本机/);
+      expect(() => call('task.reference', { taskId, key: 'other' })).toThrow();
+      expect(() => call('task.unpause', { taskId })).toThrow(/本机/);
+      const panel = call('task.panel', { taskId }) as { interrupted: { intentId: string }[] };
+      expect(panel).not.toHaveProperty('private');
+      expect(panel.interrupted.map((i) => i.intentId)).toEqual([ei.intentId]);
+      expect(JSON.stringify(panel)).not.toContain(rootDir);
     }
-
-    const actor=formatUserActorKey('remote:'+'a'.repeat(32));
-    const intentId=ei.intentId;
-    const taskId=parent.taskId;
-    const previousSeq=ws.store.getLatestWorkspaceSeq();
-    const web=(method:string,params:Record<string,unknown>)=>routeWorkspace({id:298,method,params} as never,
-      ws,user,actor,'web-'+method,router,()=>{},()=>{});
-    expect(()=>web('task.inspect',{taskId})).toThrow();
-    expect(()=>web('task.reference',{taskId,key:'other'})).toThrow();
-    expect(()=>web('task.constraints',{taskId,decisions:[]})).toThrow();
-    expect(()=>web('reconcile.inspect',{intentId})).toThrow();
-    expect(()=>web('workspace.preferences',{request:{action:'list',projectId:'p1'}})).toThrow();
-    expect(()=>web('reconcile.execute',{intentId,action:'observe',confirmedStopEvidence:'stopped_partial'})).toThrow();
-    expect(()=>web('reconcile.execute',{intentId,action:'retry-clean',decisions:[]})).toThrow();
-    expect(()=>web('reconcile.execute',{intentId,action:'retry-clean'})).toThrow();
-    const panel=web('task.panel',{taskId}) as {recovery:{actions:string[]}[]};
-    expect(panel).not.toHaveProperty('private');
-    expect(panel.recovery[0]!.actions).toContain('retry-clean');
-    expect(JSON.stringify(panel)).not.toContain(p1Dir);
     expect(ws.store.getLatestWorkspaceSeq()).toBe(previousSeq);
+    held();
+    expect(resumed).toBe(0);
 
-    // Assert ZERO state mutation after all invalid routeWorkspace calls!
-    expect(ws.store.getExecutionIntent(ei.intentId)?.status).toBe('needs_reconciliation');
-    expect(ws.store.getTask(parent.taskId)?.status).toBe('needs_reconciliation');
-    expect(ws.lockManager.inspect(p1Dir)?.status).toBe('reconciliation_protected');
-    expect(ws.store.getResumeIntent(ri.intentId)?.status).toBe('claimed');
-    expect(ws.store.getInboxDelivery(msg.message.messageId, 'p1/w1')?.status).toBe('leased');
-
-    // Now invoke routeWorkspace with valid action='retry-clean' -> succeeds & preserves revision=1!
-    const okParams = { intentId: ei.intentId, action: 'retry-clean', expectedWriteGeneration: ei.writeGeneration,
-      seen:ws.reconciliationManager.inspect(ei.intentId).seen };
-    expect(DaemonRpcRequestSchema.safeParse({ id: 300, method: 'reconcile.execute', params: okParams }).success).toBe(true);
-    const res = await routeWorkspace(
-      { id: 300, method: 'reconcile.execute', params: okParams },
-      ws, user, formatUserActorKey('op'), 'cmd-r7-ok', router, () => {}, () => {},
-    ) as { lockReleased: boolean; resultingTaskStatus: string };
-    expect(res.lockReleased).toBe(true);
-    expect(res.resultingTaskStatus).toBe('ready');
-    expect(ws.lockManager.inspect(p1Dir)).toBeNull();
-    expect(ws.store.getTask(parent.taskId)?.revision).toBe(1);
+    const cli = formatUserActorKey('cli');
+    const confirm = (commandId: string) => routeWorkspace({ id: 300, method: 'task.unpause', params: { taskId } } as never,
+      ws, user, cli, commandId, router, () => {}, () => {}) as Promise<{ taskId: string; status: string }>;
+    // Nothing had reached the engine: the task keeps its revision, and the resume and the message are handed over again.
+    await expect(confirm('cmd-confirm')).resolves.toEqual({ taskId, status: 'ready' });
+    expect(ws.store.getExecutionIntent(ei.intentId)?.status).toBe('reconciled');
+    expect(ws.lockManager.inspect(rootDir)).toBeNull();
+    expect(ws.store.getTask(taskId)).toMatchObject({ status: 'ready', revision: 1 });
     expect(ws.store.getResumeIntent(ri.intentId)).toMatchObject({ status: 'queued', taskRevision: 1 });
-    expect(ws.store.getInboxDelivery(msg.message.messageId, 'p1/w1')).toMatchObject({ status: 'queued', turnLease: null });
+    expect(ws.store.getInboxDelivery(msg.message.messageId, 'w1')).toMatchObject({ status: 'queued', turnLease: null });
+    const settled = ws.store.listEventsAfter(previousSeq).filter((e) => e.eventType === 'reconciliation.completed');
+    expect(settled.map((e) => e.payload)).toEqual([expect.objectContaining({ intentId: ei.intentId, taskId, again: true, actorKey: cli })]);
+    expect(resumed).toBe(1);
+    // The same command answers as before and starts nothing again. Nothing is left to confirm.
+    await expect(confirm('cmd-confirm')).resolves.toEqual({ taskId, status: 'ready' });
+    expect(resumed).toBe(1);
+    await expect(ws.reconciliationManager.confirmStopped(cli, 'cmd-direct', taskId)).rejects.toThrow(/NOTHING_TO_CONFIRM|没有待确认/);
+    expect(ws.store.listEventsAfter(previousSeq).filter((e) => e.eventType === 'reconciliation.completed')).toHaveLength(1);
   });
 });

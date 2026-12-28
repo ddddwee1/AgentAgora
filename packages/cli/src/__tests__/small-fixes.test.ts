@@ -4,8 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { formatDoctorReport, runDoctor } from '../index.js';
-import { commandReceipt } from '../tui/results.js';
-import { displayWidth, inputViewport, truncateToDisplayWidth, wrapRows } from '../tui/text-width.js';
+import { displayWidth, truncateToDisplayWidth, wrapRows } from '../tui/text-width.js';
 
 describe('the width of a row on screen', () => {
   it('counts check marks, crosses and other emoji as the two columns that terminals draw', () => {
@@ -28,7 +27,7 @@ describe('the width of a row on screen', () => {
     }
     expect(displayWidth(truncateToDisplayWidth(text, 12))).toBeLessThanOrEqual(12);
     expect(truncateToDisplayWidth('✅✅✅', 5)).toBe('✅✅…');
-    expect(displayWidth(inputViewport('✅'.repeat(40), 20))).toBeLessThanOrEqual(20);
+    expect(wrapRows('AB中文C', 4)).toEqual(['AB中', '文C']);
   });
 });
 
@@ -55,16 +54,6 @@ describe('agora doctor', () => {
     const report = await runDoctor({});
     expect(report.checks.some((c) => c.name === 'engine.none')).toBe(false);
     expect(report.checks.find((c) => c.name === 'engine.agy-acp')?.status).toBe('warn');
-  });
-});
-
-describe('the receipt of a discarded copy', () => {
-  const worktree = { worktreeId: 'wt-1', status: 'removed' };
-  it('names the branch that keeps what the project does not have', () => {
-    expect(commandReceipt(['worktree', 'discard', 'wt-1'], JSON.stringify({ worktree, keptBranch: 'agora/core/t/wt-1', savedChanges: true })))
-      .toBe('wt-1 · 副本已丢弃。未合并的改动（含未提交的部分）保存在分支 agora/core/t/wt-1，不需要时运行 git branch -D agora/core/t/wt-1');
-    expect(commandReceipt(['worktree', 'discard', 'wt-1'], JSON.stringify({ worktree, keptBranch: null, savedChanges: false })))
-      .toBe('wt-1 · 副本已丢弃，没有未合并的改动');
   });
 });
 

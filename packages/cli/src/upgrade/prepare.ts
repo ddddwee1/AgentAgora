@@ -1,5 +1,4 @@
 import type { Deployment, UpgradeMode } from './targets.js';
-import type { Baseline } from './publish.js';
 import { bundleRemote, type RelayBundle } from './relay.js';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -26,9 +25,6 @@ export type Report = (phase: UpgradeProgress['phase'], message: string, to?: str
 export type UpgradeInput = {
   source: string;
   mode?: UpgradeMode;
-  baseline?: Baseline;
-  automatic?: boolean;
-  expected?: string;
   workspace?: string;
   targetKey?: string;
 } | { archive: string };
@@ -105,7 +101,6 @@ export function prepare(input: UpgradeInput, report: Report, deployment?: Deploy
   const env = {
     ...process.env,
     AGORA_HOME: join(scratch, 'home'),
-    AGORA_COMMONS_DIR: join(scratch, 'commons'),
     AGORA_RUN_LIVE_PROBES: '0',
     CI: 'true',
     NODE_NO_WARNINGS: '1',
@@ -126,7 +121,6 @@ export function prepare(input: UpgradeInput, report: Report, deployment?: Deploy
     if ('source' in input) {
       const root = join(scratch, 'source');
       const fingerprint = snapshot(input.source, root);
-      if (input.expected && fingerprint !== input.expected) throw new Error('任务交付后源码已改变，请重新核对');
       if (deployment) bundle = bundleRemote(root, deployment);
       verify = () => {
         if (snapshot(input.source) !== fingerprint)
@@ -142,7 +136,7 @@ export function prepare(input: UpgradeInput, report: Report, deployment?: Deploy
         const marked = createRequire(join(root, 'remote/package.json')).resolve('marked');
         bundle.assets['marked.js'] = createHash('sha256').update(readFileSync(marked)).digest('hex');
       }
-      report('test', '正在检查类型、构建并运行单元测试、回归测试和远程联调测试');
+      report('test', '正在检查类型、构建并运行全部测试');
       pnpm('verify');
       if (input.mode === 'remote') return { root: releaseRoot, version, verify, bundle, local: false };
       report('package', '测试通过，正在生成发布包');

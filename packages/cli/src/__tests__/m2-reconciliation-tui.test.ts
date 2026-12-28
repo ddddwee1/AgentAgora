@@ -7,9 +7,7 @@ import { ScriptedMockAdapter } from '@agora/adapters/testing';
 import { ManualClock, UserWorkspace, openWorkspace } from '@agora/core';
 import { AgoraDaemonClient, routeWorkspace } from '@agora/daemon';
 import { DaemonRpcRequestSchema, formatUserActorKey, type PersistentWorkspaceEvent, type WorkspaceSnapshot } from '@agora/protocol';
-import { parseFlags } from '../arguments.js';
 import { runCli } from '../commands.js';
-import { help } from '../user-commands.js';
 import { classifyTuiEventRefresh, TuiStreamStore } from '../tui/index.js';
 import { commandReceipt } from '../tui/results.js';
 
@@ -25,7 +23,6 @@ function makeSnapshot(needsReconciliation = 0): WorkspaceSnapshot {
       residentProcesses: 0,
       maxResidentProcesses: 10,
       waitingDependency: 0,
-      pendingApprovals: 0,
       pendingUserInputs: 0,
       quotaWaiting: 0,
       needsReconciliation,
@@ -35,13 +32,11 @@ function makeSnapshot(needsReconciliation = 0): WorkspaceSnapshot {
     waitGroups: [],
     dependencies: [],
     artifacts: [],
-    approvals: [],
     userInputs: [],
     executionIntents: [],
     messages: [],
     recentTurnOutputs: [],
     principals: [],
-    projects: [],
     residentAgentIds: [],
   };
 }
@@ -60,10 +55,8 @@ function makeEvent(seq: number, eventType: string, payload: Record<string, unkno
 describe('M2 TUI reconciliation.completed refresh', () => {
   it('refreshes snapshot evidence, actions and pending counts when control events arrive', () => {
     for (const event of ['reconciliation.required','reconciliation.completed','reconciliation.evidence_updated',
-      'reconciliation.conflict','reconciliation.stopping','approval.decided','task.constraints_reviewed','task.source_read'])
+      'reconciliation.conflict','reconciliation.stopping','approval.answered','task.source_read'])
       expect(classifyTuiEventRefresh(event)).toBe('snapshot');
-    expect(classifyTuiEventRefresh('worktree.operation_unknown')).toBe('snapshot');
-    expect(classifyTuiEventRefresh('worktree.operation_reconciled')).toBe('snapshot');
     expect(classifyTuiEventRefresh('channel.message')).toBe('none');
   });
 
@@ -98,75 +91,41 @@ describe('M2 TUI reconciliation.completed refresh', () => {
   });
 });
 
-describe('M2 R2 CLI boolean switches, worktree operations/reconcile & inbox reconcile entries (P2-1, P2-2)', () => {
-  it('parses  addreconcile boolean switches before or after positional arguments and documents them in help', () => {
-    expect(help).toContain('operations|reconcile');
-    expect(help).toContain('--write-gen');
-    expect(help).toContain('--confirmed-stopped');
-    expect(help).toContain('inbox list|reconcile');
-    expect(help).toContain('--generation');
-
-    const recFlags = parseFlags([
-      'worktree', 'reconcile', '--confirmed-stopped', 'wt-intent-1', '--action', 'confirm_aborted', '--write-gen', '3',
-    ]);
-    expect(recFlags.positionals).toEqual(['worktree', 'reconcile', 'wt-intent-1']);
-    expect(recFlags.flags['confirmed-stopped']).toBe(true);
-    expect(recFlags.flags.action).toBe('confirm_aborted');
-    expect(recFlags.flags['write-gen']).toBe('3');
-  });
-
-  it('routes worker add, worktree operations/reconcile, and inbox list/reconcile end-to-end via runCli', async () => {
+describe('pause, resume, cancel and status in the command line', () => {
+  it('routes each by the prefix of the number, end to end', async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-m2-cli-')));
     const root = join(dir, 'repo');
-    const configFile = join(dir, 'agora.config.yaml');
-    mkdirSync(join(root, 'app'), { recursive: true });
-    writeFileSync(
-      configFile,
-      ['projects:', '  p:', '    rootDir: ./repo', '    worker: { adapter: codex-app-server, model: declaredW, effort: max }'].join('\n') + '\n',
-    );
-    writeFileSync(join(root, 'app/init.txt'), 'init\n');
-    const git = (...args: string[]) =>
-      execFileSync('git', args, {
-        cwd: root,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          GIT_AUTHOR_NAME: 'CliTest',
-          GIT_AUTHOR_EMAIL: 'cli@example.invalid',
-          GIT_COMMITTER_NAME: 'CliTest',
-          GIT_COMMITTER_EMAIL: 'cli@example.invalid',
-        },
-      }).trim();
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, 'init.txt'), 'init\n');
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, GIT_AUTHOR_NAME: 'CliTest', GIT_AUTHOR_EMAIL: 'cli@example.invalid',
+        GIT_COMMITTER_NAME: 'CliTest', GIT_COMMITTER_EMAIL: 'cli@example.invalid' } }).trim();
     git('init', '-b', 'dev');
     git('add', '.');
     git('commit', '-m', 'init');
-
+    const turns: string[] = [];
     const mock = new ScriptedMockAdapter({
       onTurn: async (ctx) => {
-        ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'ok', timestamp: 1 });
+        turns.push(ctx.hostSessionId.split(':')[1]!);
+        const marker = /\[\[agora:done:[^\]]+\]\]/.exec(ctx.prompt)?.[0] ?? '';
+        ctx.emit({ type: 'turn.completed', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, finalText: 'ok\n' + marker, timestamp: 1 });
       },
     });
     const ws = openWorkspace({
-      workspaceId: 'ws-cli-m2',
-      rootDir: root,
-      dbPath: join(dir, 'state.sqlite'),
-      configFile,
-      clock: new ManualClock(),
-      providers: { 'codex-app-server': mock, 'agy-acp': mock },
+      workspaceId: 'ws-cli-m2', rootDir: root, dbPath: join(dir, 'state.sqlite'), clock: new ManualClock(),
+      providers: { 'codex-app-server': mock, 'agy-acp': mock, 'claude-code': mock },
     });
     const user = new UserWorkspace(ws);
-
+    const methods: string[] = [];
     const connectSpy = vi.spyOn(AgoraDaemonClient.prototype, 'connect').mockResolvedValue();
     const closeSpy = vi.spyOn(AgoraDaemonClient.prototype, 'close').mockImplementation(() => {});
-    const requestSpy = vi
-      .spyOn(AgoraDaemonClient.prototype, 'request')
+    const requestSpy = vi.spyOn(AgoraDaemonClient.prototype, 'request')
       .mockImplementation(async (method: string, params: Record<string, unknown> = {}) => {
+        methods.push(method);
         const req = DaemonRpcRequestSchema.parse({ id: 1, method, params });
         const cmdId = typeof params.commandId === 'string' ? params.commandId : `cli-${Math.random().toString(36).slice(2)}`;
         return await routeWorkspace(req, ws, user, formatUserActorKey('cli'), cmdId, undefined, () => {}, () => {});
       });
-
     onTestFinished(async () => {
       connectSpy.mockRestore();
       closeSpy.mockRestore();
@@ -174,126 +133,83 @@ describe('M2 R2 CLI boolean switches, worktree operations/reconcile & inbox reco
       await ws.shutdown();
       rmSync(dir, { recursive: true, force: true });
     });
-
-    const exec = async (argv: string[]) => {
-      let stdout = '';
-      let stderr = '';
+    const exec = async (...argv: string[]) => {
+      let stdout = '', stderr = '';
+      methods.length = 0;
       const code = await runCli([...argv, '--socket', '/tmp/mock.sock', '--workspace', 'ws-cli-m2'], {
         stdout: (t) => { stdout += t; },
         stderr: (t) => { stderr += t; },
       });
-      return { code, stdout, stderr };
+      return { code, stdout, stderr, methods: [...methods] };
+    };
+    const goal = (title: string) => {
+      const wave = ws.store.createWave({ goal: title });
+      const task = ws.store.createTask({ waveId: wave.waveId, projectId: 'main', title, assignee: 'chief', acceptanceCriteria: 'ok' });
+      return { waveId: wave.waveId, taskId: task.taskId };
     };
 
-    const pm = ws.store.getPrincipal('p/pm')!;
-    const wave = ws.store.createWave({ goal: 'keep helper' });
-    ws.ensureRequestedWorkers(wave.waveId, pm, ['p/h-pre']);
-    const add = await exec(['worker', 'add', 'p', 'p/h-pre']);
-    expect(add.code, add.stderr).toBe(0);
-    expect(ws.store.getPrincipal('p/h-pre')).toMatchObject({ tenure: 'persistent', ownerWaveId: null });
-    expect(ws.config.projects.p?.workers?.['h-pre']).toEqual({});
+    // A task: paused, then resumed and followed to the end of its goal.
+    const one = goal('one');
+    expect(await exec('pause', one.taskId)).toMatchObject({ code: 0, methods: ['task.pause'] });
+    expect(ws.store.getTask(one.taskId)?.status).toBe('paused');
+    const resumed = await exec('resume', one.taskId);
+    expect(resumed.code, resumed.stderr).toBe(0);
+    expect(resumed.methods).toEqual(['task.unpause']);
+    expect(JSON.parse(resumed.stdout)).toMatchObject({ waveId: one.waveId, status: 'succeeded', exitCode: 0 });
+    expect(turns).toEqual(['chief']);
+    expect(await exec('status', one.taskId)).toMatchObject({ code: 0, methods: ['task.report'] });
+    const summary = await exec('status', one.waveId);
+    expect(summary.methods).toEqual(['wave.summary']);
+    expect(JSON.parse(summary.stdout)).toMatchObject({ waveId: one.waveId, status: 'succeeded' });
 
-    // 2) worktree operations + worktree reconcile via CLI
-    const task = ws.store.createTask({
-      waveId: wave.waveId,
-      projectId: 'p',
-      title: 'CLI worktree reconcile',
-      assignee: 'p/pm',
-      acceptanceCriteria: 'ok',
-    });
-    const { worktree: wt } = ws.worktreeManager.createWorktree(pm, 'cli-wt-1', {
-      projectId: 'p',
-      taskId: task.taskId,
-      agentId: 'p/pm',
-    });
-    writeFileSync(join(wt.worktreePath, 'clash.txt'), 'wt\n');
-    execFileSync('git', ['add', 'clash.txt'], { cwd: wt.worktreePath });
-    execFileSync('git', ['commit', '-m', 'clash'], {
-      cwd: wt.worktreePath,
-      env: { ...process.env, GIT_AUTHOR_NAME: 'CliTest', GIT_AUTHOR_EMAIL: 'cli@example.invalid', GIT_COMMITTER_NAME: 'CliTest', GIT_COMMITTER_EMAIL: 'cli@example.invalid' },
-    });
-    // Git refuses an unsigned commit without leaving a merge or a conflict behind.
-    execFileSync('git', ['config', 'merge.verifySignatures', 'true'], { cwd: root });
-    let mergeErr: unknown;
-    try {
-      ws.store.setSetting('autoTree:'+task.taskId, {id:wt.worktreeId,
-        branch:execFileSync('git',['symbolic-ref','HEAD'],{cwd:wt.repoRoot,encoding:'utf8'}).trim(),
-        approved:execFileSync('git',['rev-parse','HEAD'],{cwd:wt.worktreePath,encoding:'utf8'}).trim()});
-      await ws.worktreeManager.mergeWorktree(pm, 'cli-merge-fail', { worktreeId: wt.worktreeId });
-    } catch (err) {
-      mergeErr = err;
+    // A goal: paused as a whole, then resumed and followed.
+    const two = goal('two');
+    expect(await exec('pause', two.waveId)).toMatchObject({ code: 0, methods: ['wave.control'] });
+    expect(ws.store.goalControl(two.waveId).paused).toBe(true);
+    const going = await exec('resume', two.waveId);
+    expect(going.code, going.stderr).toBe(0);
+    expect(going.methods).toEqual(['wave.control', 'wave.run']);
+    expect(ws.store.goalControl(two.waveId).paused).toBe(false);
+    expect(JSON.parse(going.stdout)).toMatchObject({ waveId: two.waveId, status: 'succeeded' });
+    expect(turns).toEqual(['chief', 'chief']);
+
+    // Cancelling a task, then a goal.
+    const three = goal('three');
+    expect(await exec('cancel', three.taskId)).toMatchObject({ code: 0, methods: ['task.cancel'] });
+    expect(ws.store.getTask(three.taskId)?.status).toBe('cancelled');
+    const four = goal('four');
+    expect(await exec('cancel', four.waveId)).toMatchObject({ code: 0, methods: ['wave.cancel'] });
+    expect(ws.store.getWave(four.waveId)?.status).toBe('cancelled');
+    expect(turns).toHaveLength(2);
+
+    // Anything but one number of either kind is refused before a request goes out.
+    for (const args of [['pause', 'abc'], ['resume', one.waveId, one.taskId], ['cancel'], ['status', 'goal-1'], ['resume', 'wave-']]) {
+      const refused = await exec(...args);
+      expect(refused).toMatchObject({ code: 1, methods: [] });
+      expect(refused.stderr).toContain('<目标编号 wave-…|任务编号 task-…>');
     }
-    expect(mergeErr).toMatchObject({ code: 'WORKTREE_OPERATION_UNKNOWN' });
-
-    const opsCli = await exec(['worktree', 'operations', wt.worktreeId, '--phase', 'unknown']);
-    expect(opsCli.code).toBe(0);
-    const opsJson = JSON.parse(opsCli.stdout) as { operations: Array<{ intentId: string; writeGeneration: number }> };
-    expect(opsJson.operations).toHaveLength(1);
-    const { intentId, writeGeneration } = opsJson.operations[0]!;
-
-    const obsCli = await exec(['worktree', 'reconcile', intentId, '--action', 'observe', '--caller', 'p/pm']);
-    expect(obsCli.code).toBe(0);
-    expect(JSON.parse(obsCli.stdout).lockReleased).toBe(false);
-
-    // Invalid action or missing write-gen MUST fail cleanly through CLI -> RPC!
-    const badCli = await exec(['worktree', 'reconcile', intentId, '--action', 'confirm_aborted', '--caller', 'p/pm']);
-    expect(badCli.code).toBe(1);
-
-    execFileSync('git', ['config', '--unset', 'merge.verifySignatures'], { cwd: root });
-    const abortCli = await exec([
-      'worktree', 'reconcile', intentId, '--action', 'confirm_aborted', '--write-gen', String(writeGeneration), '--caller', 'p/pm',
-    ]);
-    expect(abortCli.code).toBe(0);
-    expect(JSON.parse(abortCli.stdout).lockReleased).toBe(true);
-    expect(ws.lockManager.inspect(root)).toBeNull();
-    expect(ws.lockManager.inspect(wt.worktreePath)).toBeNull();
-
-    // 3) inbox list + inbox reconcile via CLI
-    const { message } = ws.sendChannelMessage({
-      scopeId: 'project:p',
-      fromActor: formatUserActorKey('cli'),
-      toAgentId: 'p/pm',
-      body: 'cli-unknown-note',
-    });
-    ws.store.leaseSpecificInboxDelivery({
-      messageId: message.messageId,
-      recipientAgentId: 'p/pm',
-      generation: 1,
-      scope: 'project:p',
-      turnLease: 'turn-lost',
-      leaseAttemptId: 'coord:turn-lost',
-    });
-    ws.store.markInboxLeasesUnknown('turn-lost', 'simulated crash');
-
-    const inboxListCli = await exec(['inbox', 'list', '--agent', 'p/pm', '--status', 'unknown']);
-    expect(inboxListCli.code).toBe(0);
-    expect(JSON.parse(inboxListCli.stdout).deliveries).toHaveLength(1);
-
-    const inboxRecCli = await exec(['inbox', 'reconcile', message.messageId, 'p/pm', '--action', 'requeue']);
-    expect(inboxRecCli.code).toBe(0);
-    expect(JSON.parse(inboxRecCli.stdout).delivery.status).toBe('queued');
   });
 
-  it('[R3-NEW-P1-3] renders message unknown delivery status with pending-reconciliation semantics and messageId (never 已送达)', () => {
+  it('[R3-NEW-P1-3] renders an unknown delivery to a member with pending-reconciliation semantics and messageId (never 已送达)', () => {
     const unknownOut = commandReceipt(
-      ['message', 'p1/pm', 'late-override'],
-      JSON.stringify({ agentId: 'p1/pm', status: 'unknown', messageId: 'msg-unk-42' }),
+      ['auto', '@p1/lead late-override'],
+      JSON.stringify({ agentId: 'p1/lead', status: 'unknown', messageId: 'msg-unk-42' }),
     );
-    expect(unknownOut).toContain('p1/pm');
+    expect(unknownOut).toContain('p1/lead');
     expect(unknownOut).toMatch(/未知|待核对/);
     expect(unknownOut).toContain('msg-unk-42');
     expect(unknownOut).not.toContain('已通知');
     expect(unknownOut).not.toContain('已送达');
 
     const acceptedOut = commandReceipt(
-      ['message', 'p1/pm', 'ok'],
-      JSON.stringify({ agentId: 'p1/pm', status: 'accepted', messageId: 'msg-acc-1' }),
+      ['auto', '@p1/lead ok'],
+      JSON.stringify({ agentId: 'p1/lead', status: 'accepted', messageId: 'msg-acc-1' }),
     );
     expect(acceptedOut).toContain('已送达');
 
     const nextTurnOut = commandReceipt(
-      ['message', 'p1/pm', 'later'],
-      JSON.stringify({ agentId: 'p1/pm', status: 'next_turn', messageId: 'msg-next-1' }),
+      ['auto', '@p1/lead later'],
+      JSON.stringify({ agentId: 'p1/lead', status: 'next_turn', messageId: 'msg-next-1' }),
     );
     expect(nextTurnOut).toContain('将在下一轮送达');
     expect(nextTurnOut).not.toContain('已送达');

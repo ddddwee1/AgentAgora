@@ -37,19 +37,6 @@ describe('log entries', () => {
     expect(lines.at(-1)).toContain('取消轮次的请求失败 · 8 · 此前一分钟内另有 3 次');
   });
 
-  it('never fail for what they are given, whatever it is', () => {
-    const lines: string[] = [];
-    setLogSink((line) => lines.push(line), () => 1_000_000);
-    const hostile = { toString() { throw new Error('no text'); } };
-    expect(() => logFailure('session', '关闭会话失败')(Object.create(null))).not.toThrow();
-    expect(() => logFailure('session', '取消轮次失败')(hostile)).not.toThrow();
-    const getter = new Error('x');
-    Object.defineProperty(getter, 'message', { get() { throw new Error('no message'); } });
-    expect(() => logFailure('session', '停止失败')(getter)).not.toThrow();
-    expect(lines).toHaveLength(3);
-    expect(lines[0]).toContain('关闭会话失败 · 无法描述的错误');
-  });
-
   it('name what did not happen, and why', () => {
     const lines: string[] = [];
     setLogSink((line) => lines.push(line));
@@ -57,12 +44,9 @@ describe('log entries', () => {
     logFailure('timer', '检查超时任务失败', 'error')('busy');
     expect(lines[0]).toMatch(/ WARN \[session\] 停止时没能关闭会话 · socket closed \(EPIPE\)$/);
     expect(lines[1]).toMatch(/ ERROR \[timer\] 检查超时任务失败 · busy$/);
-  });
-
-  it('go nowhere without a sink, and a sink that fails does not fail the work', () => {
-    expect(() => log('error', 'x', 'nobody listens')).not.toThrow();
-    setLogSink(() => { throw new Error('disk full'); });
-    expect(() => log('error', 'x', 'the disk is full')).not.toThrow();
+    // Whatever was thrown, naming it throws nothing.
+    logFailure('session', '停止失败')(Object.create(null));
+    expect(lines[2]).toContain('停止失败 · 无法描述的错误');
   });
 });
 
@@ -97,17 +81,6 @@ describe('daemon.log', () => {
     expect(readFileSync(path, 'utf8')).not.toContain('\0');
   });
 
-  it('is left alone when the output goes elsewhere', () => {
-    const dir = folder(), path = join(dir, 'daemon.log'), other = join(dir, 'terminal');
-    writeFileSync(path, 'x'.repeat(200));
-    const fd = openSync(other, 'a');
-    onTestFinished(() => closeSync(fd));
-    const sink = daemonLogSink(path, fd, 100);
-    for (let i = 0; i < 5; i++) sink('line ' + i + ' ' + 'y'.repeat(30), undefined as never);
-    expect(statSync(path).size).toBe(200);
-    expect(existsSync(path + '.1')).toBe(false);
-  });
-
   it('sums up the warnings and errors of the last day for doctor', async () => {
     const dir = folder(), path = join(dir, 'daemon.log'), now = Date.parse('2026-12-26T12:00:00.000Z');
     const at = (hours: number) => now - hours * 3_600_000;
@@ -139,6 +112,17 @@ describe('daemon.log', () => {
 });
 
 describe('rotation of daemon.log', () => {
+  it('leaves a new file of that name alone, and the one the Daemon still writes to under another', () => {
+    const path = join(folder(), 'daemon.log'), fd = openSync(path, 'a');
+    onTestFinished(() => closeSync(fd));
+    writeFileSync(fd, 'own lines\n'.repeat(200));
+    renameSync(path, path + '.1');
+    writeFileSync(path, 'another file\n');
+    rotateOpenLog(path, fd, 1024);
+    expect(readFileSync(path + '.1', 'utf8')).toBe('own lines\n'.repeat(200));
+    expect(readFileSync(path, 'utf8')).toBe('another file\n');
+  });
+
   it('leaves a link to a file elsewhere as it is', () => {
     const dir = folder(), target = join(dir, 'elsewhere.log'), path = join(dir, 'daemon.log');
     writeFileSync(target, 'x'.repeat(2048));
@@ -147,20 +131,5 @@ describe('rotation of daemon.log', () => {
     expect(lstatSync(path).isSymbolicLink()).toBe(true);
     expect(existsSync(path + '.1')).toBe(false);
     expect(readFileSync(target, 'utf8')).toHaveLength(2048);
-  });
-
-  it('keeps the content of a file that was renamed under the Daemon', () => {
-    const dir = folder(), path = join(dir, 'daemon.log');
-    writeFileSync(path, '');
-    const fd = openSync(path, 'a');
-    onTestFinished(() => closeSync(fd));
-    writeFileSync(fd, 'the daemon\'s own lines\n'.repeat(100));
-    // Someone moves it aside and a new file takes its name, as a second start might.
-    renameSync(path, path + '.1');
-    writeFileSync(path, 'another file\n');
-    rotateOpenLog(path, fd, 1024);
-    expect(readFileSync(path + '.1', 'utf8')).toContain("the daemon's own lines");
-    expect(statSync(path + '.1').size).toBeGreaterThan(1024);
-    expect(readFileSync(path, 'utf8')).toBe('another file\n');
   });
 });

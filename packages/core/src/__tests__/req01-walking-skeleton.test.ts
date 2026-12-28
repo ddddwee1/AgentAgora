@@ -13,23 +13,17 @@ import {
   AgoraOrchestrator,
   DirectoryLockError,
   ManualClock,
-  ReconcileConflictError,
   SimulatedCrashError,
 } from '../index.js';
 
 function makePrincipal(
   workspaceId: string,
   agentId: string,
-  role: 'chief' | 'pm' | 'worker',
+  role: 'chief' | 'worker',
   projectId: string | null,
   rootDir: string,
 ): AgentPrincipal {
-  const allowedScopes =
-    role === 'chief'
-      ? ['root', 'council']
-      : role === 'pm'
-        ? ['council', `project:${projectId}`]
-        : [`project:${projectId}`];
+  const allowedScopes = role === 'chief' ? ['root', 'council'] : [`project:${projectId}`];
   return {
     workspaceId,
     agentId,
@@ -50,13 +44,11 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
   let tempDir = '';
   let dbPath = '';
   let projADir = '';
-  let projBDir = '';
 
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'agora-p2-req01-'));
     dbPath = join(tempDir, 'state.sqlite');
     projADir = join(tempDir, 'proj-a');
-    projBDir = join(tempDir, 'proj-b');
   });
 
   afterEach(() => {
@@ -80,19 +72,18 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
       clock,
       providers: { 'scripted-mock': mockAdapter },
     });
+    orch.store.upsertProject({ projectId: 'main', name: 'Main', rootDir: projADir });
     const chief = makePrincipal('ws-req01', 'chief', 'chief', null, tempDir);
-    const pm1 = makePrincipal('ws-req01', 'p1/pm', 'pm', 'p1', projADir);
-    const w1 = makePrincipal('ws-req01', 'p1/w1', 'worker', 'p1', projADir);
-    const pm2 = makePrincipal('ws-req01', 'p2/pm', 'pm', 'p2', projBDir);
-    const w2 = makePrincipal('ws-req01', 'p2/w2', 'worker', 'p2', projBDir);
+    const w1 = makePrincipal('ws-req01', 'w1', 'worker', 'main', projADir);
+    const w2 = makePrincipal('ws-req01', 'w2', 'worker', 'main', projADir);
 
-    for (const p of [chief, pm1, w1, pm2, w2]) {
+    for (const p of [chief, w1, w2]) {
       orch.registerAgent(p, { engineKind: 'scripted-mock' });
     }
-    return { orch, chief, pm1, w1, pm2, w2 };
+    return { orch, chief, w1, w2 };
   }
 
-  it('verifies all 4 crash-recovery points, Rule C2 reconciliation competition, and writeGeneration lock fencing', async () => {
+  it('verifies all 4 crash-recovery points, a confirmed stop that only its first terminal settles, and writeGeneration lock fencing', async () => {
     const clock = new ManualClock(1_700_000_000_000);
     const makeMock = () =>
       new ScriptedMockAdapter({
@@ -117,9 +108,9 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
     const task0 = env0.orch.store.createTask({
       taskId: 'task-c1',
       waveId: wave0.waveId,
-      projectId: 'p1',
+      projectId: 'main',
       title: 'Protected write task',
-      assignee: 'p1/w1',
+      assignee: 'w1',
       acceptanceCriteria: 'ok',
       targetDir: projADir,
     });
@@ -159,7 +150,7 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
     const wave = env1.orch.store.getWave(wave0.waveId)!;
     const task = env1.orch.store.getTask(task0.taskId)!;
 
-    // 1. Crash Point 2: after execution_intent committed BEFORE external dispatch -> boot rebuilds lock + marks stopped_clean
+    // 1. Crash Point 2: after execution_intent committed BEFORE external dispatch -> the turn never reached its engine
     await expect(
       env1.orch.dispatchTaskAttempt(task.taskId, {
         prompt: 'crash-point-2',
@@ -169,21 +160,18 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
     ).rejects.toThrow(SimulatedCrashError);
     await env1.orch.shutdown();
 
-    // Restart Daemon -> lock rebuilt BEFORE scheduling, intent marked needs_reconciliation(stopped_clean)
+    // Restart Daemon -> lock rebuilt BEFORE scheduling, then the intent settles by itself (stopped_clean): nobody has to confirm
+    // anything, the lock is released and the task waits for its next turn, its resume handed over again.
     const env2 = createOrchestrator(clock, makeMock());
     const boot2 = env2.orch.boot();
     expect(boot2.rebuiltLocks).toBe(1);
+    expect(boot2.recoveredReconciliations).toEqual([]);
     const intent1 = env2.orch.store.listExecutionIntents()[0]!;
-    expect(intent1.status).toBe('needs_reconciliation');
+    expect(intent1.status).toBe('reconciled');
     expect(intent1.stopEvidence).toBe('stopped_clean');
-
-    // Retry-clean unlocks & allows fresh attempt
-    const rec1 = env2.orch.reconciliationManager.reconcile(formatUserActorKey('op1'), 'cmd-rec-clean', {
-      intentId: intent1.intentId,
-      action: 'retry-clean',
-    });
-    expect(rec1.lockReleased).toBe(true);
-    expect(rec1.resultingTaskStatus).toBe('ready');
+    expect(env2.orch.lockManager.inspect(projADir)).toBeNull();
+    expect(env2.orch.store.getTask(task.taskId)?.status).toBe('ready');
+    expect(env2.orch.store.getResumeIntent(ri0.intentId)?.status).toBe('queued');
 
     // 2. Crash Point 3: after external dispatch BEFORE result -> restart marks stopEvidence='unknown' & blocks unlock!
     await expect(
@@ -195,26 +183,20 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
     await env2.orch.shutdown();
 
     const env3 = createOrchestrator(clock, makeMock());
-    env3.orch.boot();
+    const boot3 = env3.orch.boot();
     const intent2 = env3.orch.store.listExecutionIntents({ status: 'needs_reconciliation' })[0]!;
     expect(intent2.stopEvidence).toBe('unknown');
+    expect(boot3.recoveredReconciliations).toEqual([intent2.intentId]);
 
-    // While stopEvidence === 'unknown': accept/abort/retry-clean MUST be rejected, AND new writer MUST be blocked!
-    expect(() =>
-      env3.orch.reconciliationManager.reconcile(formatUserActorKey('op1'), 'cmd-forbid-accept', {
-        intentId: intent2.intentId,
-        action: 'accept',
-      }),
-    ).toThrow(ReconcileConflictError);
-
+    // While nobody has confirmed that the turn stopped, a new writer MUST be blocked!
     await expect(
       env3.orch.dispatchTaskAttempt(
         env3.orch.store.createTask({
           taskId: 'task-intruder',
           waveId: wave.waveId,
-          projectId: 'p1',
+          projectId: 'main',
           title: 'Second writer on protected dir',
-          assignee: 'p1/w1',
+          assignee: 'w1',
           acceptanceCriteria: 'ok',
           targetDir: projADir,
         }).taskId,
@@ -226,10 +208,10 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
     env3.orch.store.createTask({
       taskId: 'task-failed-req',
       waveId: wave.waveId,
-      projectId: 'p2',
+      projectId: 'main',
       title: 'Failed required task',
       required: true,
-      assignee: 'p2/w2',
+      assignee: 'w2',
       acceptanceCriteria: 'ok',
       status: 'failed',
     });
@@ -237,32 +219,18 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
     expect(summaryWithReconcile.exitCode).toBe(HEADLESS_EXIT_CODES.AWAITING_HUMAN);
     expect(summaryWithReconcile.reason).toBe('needs_reconciliation');
 
-    // Confirm stop -> two terminals race with different commandId (`accept` vs `retry-clean`) -> ONLY first wins!
-    env3.orch.reconciliationManager.updateStopEvidence(intent2.intentId, 'stopped_partial');
-    const win = env3.orch.reconciliationManager.reconcile(formatUserActorKey('term-A'), 'cmd-win', {
-      intentId: intent2.intentId,
-      action: 'retry-clean',
-      expectedWriteGeneration: intent2.writeGeneration,
-    });
-    expect(win.replayed).toBe(false);
-    expect(win.lockReleased).toBe(true);
+    // Confirm stop -> two terminals race with different commandIds -> ONLY the first settles it!
+    const win = await env3.orch.reconciliationManager.confirmStopped(formatUserActorKey('term-A'), 'cmd-win', task.taskId);
+    expect(win).toEqual({ taskId: task.taskId, status: 'ready' });
+    expect(env3.orch.lockManager.inspect(projADir)).toBeNull();
+    expect(env3.orch.store.getExecutionIntent(intent2.intentId)).toMatchObject({ status: 'reconciled', stopEvidence: 'stopped_partial' });
 
     // Same commandId replays original receipt
-    const replayWin = env3.orch.reconciliationManager.reconcile(formatUserActorKey('term-A'), 'cmd-win', {
-      intentId: intent2.intentId,
-      action: 'retry-clean',
-      expectedWriteGeneration: intent2.writeGeneration,
-    });
-    expect(replayWin.replayed).toBe(true);
+    await expect(env3.orch.reconciliationManager.confirmStopped(formatUserActorKey('term-A'), 'cmd-win', task.taskId)).resolves.toEqual(win);
 
-    // Competing terminal with different commandId loses with 409 RECONCILE_CONFLICT
-    expect(() =>
-      env3.orch.reconciliationManager.reconcile(formatUserActorKey('term-B'), 'cmd-lose', {
-        intentId: intent2.intentId,
-        action: 'accept',
-        expectedWriteGeneration: intent2.writeGeneration,
-      }),
-    ).toThrow(ReconcileConflictError);
+    // Competing terminal with different commandId finds nothing left to confirm
+    await expect(env3.orch.reconciliationManager.confirmStopped(formatUserActorKey('term-B'), 'cmd-lose', task.taskId))
+      .rejects.toMatchObject({ code: 'NOTHING_TO_CONFIRM' });
 
     // Generation fencing: acquire newer lock (writeGen = intent2.writeGeneration + 1); releasing old writeGeneration MUST NOT unlock it!
     const newLock = env3.orch.lockManager.acquire({
@@ -270,7 +238,7 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
       intentId: 'ei-new',
       attemptId: 'att-new',
       taskId: 'task-intruder',
-      holderAgentId: 'p1/w1',
+      holderAgentId: 'w1',
     });
     expect(newLock.writeGeneration).toBeGreaterThan(intent2.writeGeneration);
     expect(env3.orch.lockManager.release(projADir, intent2.writeGeneration)).toBe(false);
@@ -327,20 +295,20 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
     const reqTask = orch.store.createTask({
       taskId: 't-req',
       waveId: wave.waveId,
-      projectId: 'p1',
+      projectId: 'main',
       title: 'Required',
       required: true,
-      assignee: 'p1/w1',
+      assignee: 'w1',
       acceptanceCriteria: 'ok',
       status: 'succeeded',
     });
     const optTask = orch.store.createTask({
       taskId: 't-opt',
       waveId: wave.waveId,
-      projectId: 'p2',
+      projectId: 'main',
       title: 'Optional',
       required: false,
-      assignee: 'p2/w2',
+      assignee: 'w2',
       acceptanceCriteria: 'ok',
       status: 'running',
     });
@@ -364,9 +332,9 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
     orch.store.createTask({
       taskId: 't-c',
       waveId: wave2.waveId,
-      projectId: 'p1',
+      projectId: 'main',
       title: 'Will cancel',
-      assignee: 'p1/w1',
+      assignee: 'w1',
       acceptanceCriteria: 'ok',
       status: 'ready',
     });

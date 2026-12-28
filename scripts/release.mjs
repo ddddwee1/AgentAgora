@@ -41,7 +41,7 @@ try {
   }
   copyFileSync('README.md', join(target, 'README.md'));
   mkdirSync(join(target, 'docs'));
-  for (const guide of ['GUIDE.md', 'DEVELOPMENT.md', 'ARCHITECTURE.md', 'REMOTE-MULTIUSER.md', 'KNOWLEDGE.md', 'KNOWLEDGE-0.27.md']) {
+  for (const guide of ['GUIDE.md', 'DEVELOPMENT.md', 'ARCHITECTURE.md', 'REMOTE-MULTIUSER.md', 'KNOWLEDGE.md']) {
     copyFileSync(join('docs', guide), join(target, 'docs', guide));
   }
   cpSync('docs/examples/general', join(target, 'docs/examples/general'), { recursive: true });

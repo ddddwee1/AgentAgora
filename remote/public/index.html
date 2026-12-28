@@ -69,10 +69,9 @@
         <aside id="left" aria-label="团队成员">
           <div class="rosterHead">
             <label class="filter"><i data-icon="search"></i><input type="search" id="query" aria-label="筛选成员" placeholder="搜索成员或模型" /></label>
-            <button data-action="setup" title="配置团队" aria-label="配置团队" data-icon="plus"></button>
           </div>
           <nav id="roster" aria-label="成员"></nav>
-          <button data-action="profiles" class="bottom"><i data-icon="sliders"></i> 引擎与角色预设</button>
+          <button data-action="profiles" class="bottom"><i data-icon="sliders"></i> 引擎预设</button>
         </aside>
         <main>
           <div id="toolbar">
@@ -104,7 +103,6 @@
                 <button data-action="history" data-icon="clock" title="查看历史" aria-label="查看历史"></button>
                 <button id="clearMode" title="回到自动" hidden><span id="modeName"></span><i data-icon="close"></i></button>
                 <span class="spacer"></span>
-                <label id="afterTask" hidden><input type="checkbox" id="upgradeAfter" /> 交付后升级</label>
                 <span id="context"></span>
                 <button type="button" id="send" class="primary" aria-label="发送"><i data-icon="send"></i></button>
               </div>
@@ -128,7 +126,6 @@
           <div class="shortcuts">
             <button data-action="auto"><i data-icon="plus"></i> 新建任务</button>
             <button data-action="changes"><i data-icon="branch"></i> 查看改动</button>
-            <button data-action="setup"><i data-icon="team"></i> 配置团队</button>
             <button data-action="history"><i data-icon="clock"></i> 读取历史</button>
           </div>
         </aside>

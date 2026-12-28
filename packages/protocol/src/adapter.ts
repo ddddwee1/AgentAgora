@@ -51,9 +51,6 @@ export const ApprovalDecisionSchema = z.union([
 ]);
 export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
 
-export const ApprovalDecisionStateSchema = z.enum(['pending', 'decided', 'expired', 'cancelled']);
-export type ApprovalDecisionState = z.infer<typeof ApprovalDecisionStateSchema>;
-
 export const ApprovalDeliveryStateSchema = z.enum([
   'not_sent',
   'sent_unconfirmed',
@@ -61,7 +58,6 @@ export const ApprovalDeliveryStateSchema = z.enum([
   'closed_unknown',
   'stale_rejected',
 ]);
-export type ApprovalDeliveryState = z.infer<typeof ApprovalDeliveryStateSchema>;
 
 export const NativeApprovalRefSchema = z.object({
   connectionInstanceId: z.string().min(1),
@@ -75,7 +71,6 @@ export const ApprovalKindSchema = z.enum(['command', 'file_change', 'permissions
 export type ApprovalKind = z.infer<typeof ApprovalKindSchema>;
 
 export const ApprovalOptionScopeSchema = z.enum(['once', 'session', 'engine_managed', 'unknown']);
-export type ApprovalOptionScope = z.infer<typeof ApprovalOptionScopeSchema>;
 
 export const ApprovalOptionPreviewSchema = z.object({
   id: z.string().min(1),
@@ -128,7 +123,6 @@ export const UsageValueSourceSchema = z.enum([
   'estimated_from_last_input',
   'unavailable',
 ]);
-export type UsageValueSource = z.infer<typeof UsageValueSourceSchema>;
 
 /** Explicitly separates per-turn, last-step, session-cumulative, and current context window fill. */
 export const UsageSnapshotSchema = z.object({

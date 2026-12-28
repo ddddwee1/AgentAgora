@@ -26,7 +26,7 @@ it('keeps automatic results scoped to adoption and makes valid peer reports avai
     page = router.callTool(token,'agora_context',{evidenceRef:'unrelated',offset:123,limit:300});
     own = read('own').evidence;
     shared = read('shared').evidence;
-    for (const ref of ['private','other-wave','other-project','stale','superseded','missing']) {
+    for (const ref of ['private','other-wave','stale','superseded','missing']) {
       try { read(ref); } catch (err) { if (err instanceof PolicyForbiddenError) denied.push(ref); }
     }
     ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'done', timestamp: clock.now() });
@@ -37,41 +37,39 @@ it('keeps automatic results scoped to adoption and makes valid peer reports avai
       allowedScopes: ['root', 'council'], fileScope: { projectRoots: [root], writableRoots: [], sharedReadOnlyDeps: [], runtimeReadOnlyDirs: [] } };
     orch.registerAgent(chief, { engineKind: 'scripted-mock' });
     orch.boot();
-    const pm = orch.topologyManager.createProject(chief, 'project', {
-      projectId: 'p', name: 'Project', rootDir: root, engineKind: 'scripted-mock',
-    }).pmPrincipal;
-    const worker = orch.topologyManager.createWorker(pm, 'worker', { agentId: 'p/w', engineKind: 'scripted-mock' }).worker;
+    orch.store.upsertProject({ projectId: 'main', name: 'Main', rootDir: root });
+    const member = (agentId: string): AgentPrincipal => ({ workspaceId, agentId, role: 'worker', projectId: 'main', generation: 1,
+      allowedScopes: ['project:main'], fileScope: { projectRoots: [root], writableRoots: [root], sharedReadOnlyDeps: [], runtimeReadOnlyDirs: [] } });
+    const [reader, worker, other] = ['w1', 'w2', 'w3'].map(member);
+    for (const m of [reader!, worker!, other!]) orch.registerAgent(m, { engineKind: 'scripted-mock' });
     const store = orch.store;
     router = new RoleScopedMcpRouter(orch, auth);
-    token = auth.issue(pm);
+    token = auth.issue(reader!);
     const { waveId } = store.createWave({ goal: 'resume' });
-    const { taskId } = store.createTask({ waveId, projectId: 'p', assignee: pm.agentId,
+    const { taskId } = store.createTask({ waveId, projectId: 'main', assignee: reader!.agentId,
       title: 'resume', acceptanceCriteria: 'ok' });
     const previous = store.createWave({goal:'earlier'}).waveId;
-    const other = orch.topologyManager.createProject(chief, 'project2', {
-      projectId:'q',name:'Second',rootDir:root,engineKind:'scripted-mock',
-    }).pmPrincipal;
-    for (const id of ['old','new','unrelated','private','other-wave','other-project','shared','own','stale','superseded','a4','a3','a2','a1']) {
-      const assignee = id === 'own' ? pm.agentId : ['shared','other-project'].includes(id) ? other.agentId : worker.agentId;
+    for (const id of ['old','new','unrelated','private','other-wave','shared','own','stale','superseded','a4','a3','a2','a1']) {
+      const assignee = id === 'own' ? reader!.agentId : id === 'shared' ? other!.agentId : worker!.agentId;
       const child = store.createTask({taskId:id, waveId:['own','other-wave'].includes(id) ? previous : waveId,
-        projectId:assignee === other.agentId ? 'q' : 'p',assignee,
+        projectId:'main',assignee,
         helper:id === 'shared' ? {parent:taskId,parentRevision:1,action:'review'} : undefined,
         title: id, status: 'succeeded', acceptanceCriteria: 'ok' });
       const att = store.createAttempt({ taskId: id, taskRevision: child.revision, executorAgentId: assignee, turnId: id });
       store.updateAttemptStatus(att.attemptId, 'succeeded');
       const art = store.createArtifact({ artifactId: id, taskId: id, attemptId: att.attemptId, kind: 'report',
-        versionRef: 'version-' + id, evidence: ('result-' + id).repeat(600), checksPassed: true });
+        versionRef: 'version-' + id, evidence: ('result-' + id).repeat(600) });
       store.markArtifactDelivered(art.artifactId);
       if (id === 'private') store.setSetting('consult:' + id,{summarize:true});
       if (id === 'stale') store.updateTask(id,{bumpRevision:true});
-      if (id === 'superseded') store.createArtifact({taskId:id,attemptId:att.attemptId,kind:'report',versionRef:'replacement',evidence:'pending',checksPassed:null});
+      if (id === 'superseded') store.createArtifact({taskId:id,attemptId:att.attemptId,kind:'report',versionRef:'replacement',evidence:'pending'});
       if (!['old','new','shared'].includes(id)) continue;
       const { waitGroupId } = store.createWaitGroup({ taskId, taskRevision: 1, originTurnId: 'origin-' + id,
         originTurnEnded: true, quorum: { mode: 'all', threshold: 1 }, });
       store.updateWaitGroup(waitGroupId, { status: 'satisfied' });
       for (let i = 0; i < 2; i++) {
         const dep = store.createDependency({ waitGroupId, requesterTaskId: taskId, targetTaskId: id,
-          requesterAgentId: pm.agentId, handlerAgentId: pm.agentId, });
+          requesterAgentId: reader!.agentId, handlerAgentId: reader!.agentId, });
         store.updateDependency(dep.requestId, { stage: 'adopted' });
       }
       if (id === 'old') oldRef = art.artifactId;
@@ -103,7 +101,7 @@ it('keeps automatic results scoped to adoption and makes valid peer reports avai
     expect(index).toEqual({results:order.map(evidenceRef =>
       expect.objectContaining({evidenceRef,adopted:['old','new','shared'].includes(evidenceRef)}))});
     expect(JSON.stringify(index)).not.toContain('result-');
-    expect(denied).toEqual(['private','other-wave','other-project','stale','superseded','missing']);
+    expect(denied).toEqual(['private','other-wave','stale','superseded','missing']);
     expect(() => router.callTool(token, 'agora_context', { evidenceRef: oldRef })).toThrow(PolicyForbiddenError);
   } finally {
     await orch.shutdown();

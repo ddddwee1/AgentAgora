@@ -6,11 +6,9 @@ export const clippedReply = '…（完整回答见会话）';
 
 export interface StoredTask extends Task {
   readonly helper?: {
-    parent: string; parentRevision?: number; action: 'ask' | 'review' | 'delegate'; background?: boolean; batchId?: string;
+    parent: string; parentRevision?: number; action: 'review' | 'delegate'; background?: boolean; batchId?: string;
     followUp?: string; contextRef?: string; priorArtifact?: string; thread?: string;
     focusDir?: string;
-    // A review whose author repairs what it finds, with the write lock of any other work.
-    fix?: boolean;
     reviewOf?: {taskId:string; evidenceRef:string; author:string};
     // An operator can return an interrupted assignment to its owner. The
     // original attempt stays failed, even after a new assignment delivers.
@@ -18,10 +16,9 @@ export interface StoredTask extends Task {
     missingReport?: boolean;
     // Codex refused the work and no other engine finished it. A member on another engine may take it over once.
     refused?: boolean;
-    coverage?: {taskId:string; artifactId:string; reason:string; sourceArtifactId?:string; sourceRevision?:number; localOnly?:boolean};
-    question?: string; consulting?:string; pausedBy?: string; itemId?: string; itemRevision?: number; read?: { attemptId:string; revision:number };
+    coverage?: {taskId:string; artifactId:string; reason:string; sourceArtifactId?:string; localOnly?:boolean};
+    question?: string; consulting?:string;
   };
-  readonly projectEpoch?: number;
   readonly prePauseStatus: TaskStatus | null;
   readonly pausedAt: number | null;
   readonly targetDir: string | null;
@@ -69,46 +66,6 @@ export interface PersistedSessionCheckpoint {
   readonly principalGeneration: number;
   readonly lastTaskId: string | null;
   readonly cwd: string | null;
-  readonly updatedAt: number;
-}
-
-export type WorktreeOperationType = 'prepare' | 'merge';
-export type WorktreeOperationPhase =
-  | 'prepared_intent'
-  | 'executing'
-  | 'verifying'
-  | 'completed'
-  | 'failed_clean'
-  | 'unknown'
-  | 'reconciled';
-
-export interface WorktreeOperationIntentRecord {
-  readonly intentId: string;
-  readonly workspaceId: string;
-  readonly operationType: WorktreeOperationType;
-  readonly worktreeId: string;
-  readonly taskId: string;
-  readonly projectId: string;
-  readonly targetDir: string;
-  readonly writeGeneration: number;
-  readonly holderAgentId: string;
-  readonly originalBranch: string | null;
-  readonly originalHeadSha: string | null;
-  readonly approvedSha: string | null;
-  readonly targetVersion: string | null;
-  readonly phase: WorktreeOperationPhase;
-  readonly outcomeNote: string | null;
-  readonly actorKey: string | null;
-  readonly commandId: string | null;
-  readonly sourceTargetDir: string | null;
-  readonly sourceWriteGeneration: number | null;
-  readonly commandType: string | null;
-  readonly payloadHash: string | null;
-  readonly postMergeChecksPassed: boolean | null;
-  readonly depsReceipt: string | null;
-  readonly processPid: number | null;
-  readonly processStopped: boolean;
-  readonly createdAt: number;
   readonly updatedAt: number;
 }
 

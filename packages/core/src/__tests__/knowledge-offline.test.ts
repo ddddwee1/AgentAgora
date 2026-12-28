@@ -13,24 +13,22 @@ function workspace() {
   const root=realpathSync(mkdtempSync(join(tmpdir(),'offline-kb-')));
   const home=join(root,'home');
   vi.stubEnv('AGORA_HOME',home);
-  vi.stubEnv('AGORA_COMMONS_DIR',join(home,'empty'));
   const org=openWorkspace({rootDir:root,workspaceId:'demo',dbPath:join(home,'workspaces/demo/state.sqlite'),
     providers:{'codex-app-server':new ScriptedMockAdapter({onTurn:async()=>{}})}});
   const chief=org.store.getPrincipal('chief')!;
   const call=(args:Record<string,unknown>)=>readLibrary(org,{exchange:true,...args},undefined,undefined,true);
   return {org,chief,call,root,home,close:async()=>{await org.shutdown();rmSync(root,{recursive:true,force:true});}};
 }
-it('lets a fresh Chief retrieve local knowledge without opening it to Remote or granting write permissions',async()=>{
+it('lets Chief read and write the notes of this machine without a service, and opens none of them to Remote',async()=>{
   const {org,chief,call,close,home}=workspace();
   try {
     expect(await call({action:'search',query:'tiling'})).toMatchObject({hits:[]});
     expect(existsSync(join(home,'libraries'))).toBe(false);
     const note=await call({action:'write',title:'test',content:'tiling',expected:0}) as {id:string};
     expect(await readLibrary(org,{action:'read',id:note.id},chief)).toMatchObject({sourceId:'local',content:'tiling',localOnly:true});
-    await expect(readLibrary(org,{action:'write',content:'late',expected:1,id:note.id},chief)).rejects.toMatchObject({statusCode:403});
     await expect(readLibrary(org,{action:'search',query:'tiling',exchange:true,remoteRead:true})).rejects.toMatchObject({statusCode:403});
     await expect(call({action:'push',expected:1,id:note.id})).rejects.toThrow(/配置/);
-    expect(await call({action:'write',id:note.id,expected:1,content:'new'})).toMatchObject({rev:2});
+    expect(await readLibrary(org,{action:'write',id:note.id,expected:1,content:'new'},chief)).toMatchObject({rev:2,localOnly:true});
     await expect(call({action:'write',id:note.id,expected:1,content:'stale'})).rejects.toMatchObject({statusCode:409});
   } finally {await close();}
 });

@@ -406,18 +406,6 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
     return result ? this.respondPendingApproval(found.session, found.key, found.pending, result) : 'unmatched_option';
   }
 
-  async respondUserInput(
-    hostSessionId: string,
-    ref: NativeApprovalRef,
-    answers: Record<string, string[]>,
-  ): Promise<ApprovalDeliveryResult> {
-    const found = this.lookupPendingApproval(hostSessionId, ref);
-    if (!found || found.pending.method !== 'item/tool/requestUserInput') return 'stale';
-    const formatted: JsonObject = {};
-    for (const [qId, vals] of Object.entries(answers)) formatted[qId] = { answers: [...vals] };
-    return this.respondPendingApproval(found.session, found.key, found.pending, { answers: formatted });
-  }
-
   protected override beforeCloseTransport(session: CodexSessionState): void {
     if (session.activeTurn) {
       this.resolvePendingSteers(session.activeTurn, 'stale');

@@ -1,5 +1,4 @@
 import { expect,it,vi } from 'vitest';
-import { join } from 'node:path';
 import { UserWorkspace, goalDirective, goalStatus } from '../index.js';
 import { makeSimpleEnv } from './reliability-fixtures.js';
 
@@ -10,14 +9,14 @@ function fixture() {
   const user=new UserWorkspace(orch);
   const make=(name:string)=>{
     const {waveId}=store.createWave({waveId:'wave-'+name,goal:name});
-    return store.createTask({waveId,assignee:'p1/w1',projectId:'p1',title:name,acceptanceCriteria:'ok',targetDir:join(env.dir,'p1')});
+    return store.createTask({waveId,assignee:'w1',projectId:'main',title:name,acceptanceCriteria:'ok',targetDir:env.projectDir});
   };
   return {env,orch,store,user,make};
 }
 
 it('only accepts unambiguous explicit control requests from users',async()=>{
   for (const text of ['能暂停吗？','怎么暂停当前任务','不要暂停','请解释暂停目标 wave-one','暂停后继续处理这个文件',
-    '我说“暂停”时是什么意思？','@p1/w1 暂停当前任务','暂停目标 wave-one 和 wave-two','继续开发']) {
+    '我说“暂停”时是什么意思？','@w1 暂停当前任务','暂停目标 wave-one 和 wave-two','继续开发']) {
     expect(goalDirective(text)).toBeUndefined();
   }
   const {store,user,orch,make}=fixture();
@@ -72,7 +71,7 @@ it('halts a reserved turn before the provider can start without losing the origi
   try {
     await vi.waitFor(()=>expect(opening).toHaveBeenCalled());
     const result=orch.controlGoal('user:cli','stop',{action:'pause',waveId});
-    expect(result.goals[0]?.running).toContain('p1/w1');
+    expect(result.goals[0]?.running).toContain('w1');
     expect(store.listDirectoryLocks()).toHaveLength(1);
   } finally {release();}
   expect(await run).toMatchObject({status:'paused'});
@@ -91,14 +90,14 @@ it('keeps uncertain outcomes and their directory protection visible across a goa
     timestamp:env.clock.now(),code:'AGY_STEER_STALLED',message:'private',retriable:false,executionOutcomeUnknown:true}));
   await orch.dispatchTaskAttempt(taskId,{prompt:'unknown'});
   const result=orch.controlGoal('user:cli','pause',{action:'pause',waveId});
-  expect(result.answer).toContain('停止状态待核对');
-  expect(result.goals[0]).toMatchObject({uncertain:['p1/w1'],running:[]});
+  expect(result.answer).toContain('有执行待确认停止');
+  expect(result.goals[0]).toMatchObject({uncertain:['w1'],running:[]});
   expect(orch.buildWorkspaceSnapshot('refresh').tasks[0]).toMatchObject({
-    turnError:expect.stringContaining('插话'),goalControl:{uncertain:['p1/w1']}});
+    turnError:expect.stringContaining('插话'),goalControl:{uncertain:['w1']}});
   expect(JSON.stringify(result)).not.toContain('private');
   orch.controlGoal('user:cli','go',{action:'resume',waveId});
   expect(await orch.runWave(waveId)).toMatchObject({reason:'needs_reconciliation'});
-  expect(goalStatus(orch,waveId)[0]?.uncertain).toEqual(['p1/w1']);
+  expect(goalStatus(orch,waveId)[0]?.uncertain).toEqual(['w1']);
   expect(store.listDirectoryLocks()[0]?.status).toEqual('reconciliation_protected');
   expect(store.listAttempts(taskId)).toHaveLength(1);
 });

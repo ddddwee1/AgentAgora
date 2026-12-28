@@ -226,13 +226,6 @@ export function resolveAcpPermissionOption(
     : { matched: decision === 'deny', payload: CANCELLED_OUTCOME };
 }
 
-export function selectAcpPermissionOption(
-  options: readonly AcpPermissionOption[],
-  decision: ApprovalDecision,
-): AcpPermissionOutcomePayload {
-  return resolveAcpPermissionOption(options, decision).payload;
-}
-
 const ACP_APPROVAL_KIND_MAP: Record<string, ApprovalKind> = {
   execute: 'command',
   command: 'command',

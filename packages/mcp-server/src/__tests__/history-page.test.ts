@@ -20,12 +20,12 @@ it('hands out the task history a page at a time, newest first, however long it g
       allowedScopes: ['root', 'council'], fileScope: { projectRoots: [root], writableRoots: [], sharedReadOnlyDeps: [], runtimeReadOnlyDirs: [] } };
     orch.registerAgent(chief, { engineKind: 'scripted-mock' });
     orch.boot();
-    orch.topologyManager.createProject(chief, 'project', { projectId: 'core', name: 'Core', rootDir: root, engineKind: 'scripted-mock' });
+    orch.store.upsertProject({ projectId: 'main', name: 'Main', rootDir: root });
     const ids: string[] = [];
     for (let wave = 0; wave < 5; wave++) {
       const { waveId } = orch.store.createWave({ goal: 'goal ' + wave });
       for (let i = 0; i < 50; i++) {
-        ids.push(orch.store.createTask({ waveId, projectId: 'core', assignee: 'core/pm', title: 'task ' + ids.length + ' ' + 'x'.repeat(120),
+        ids.push(orch.store.createTask({ waveId, projectId: 'main', assignee: 'w1', title: 'task ' + ids.length + ' ' + 'x'.repeat(120),
           acceptanceCriteria: 'ok' }).taskId);
         clock.advance(1);
       }

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { article, check, ExchangeError, hash, reports, screen, validId, votes,
+import { article, check, ExchangeError, hash, screen, validId, votes,
   type ClientContext, type Receipt, type RequestBody } from './model.js';
 import { atomic, cached, cursor, document, draft, isolateMissing, links, operation, put, settle,
   working, type Doc, type Frozen, type Operation } from './client-db.js';
@@ -94,63 +94,32 @@ function build(db:DatabaseSync,ctx:ClientContext,args:RequestBody,op:string,agen
       check(!agent || payload(shared).author===ctx.account, '请提交补充或更正',403);
       body.base=work.base;
     }
-    if (args.merge!==undefined || args.accept!==undefined || args.mergeBase!==undefined) {
-      operator(ctx);
-      check(work.remote && !agent,'此操作需要本人编辑已发布的条目');
-      if (args.merge!==undefined) {
-        check(validId(args.merge) && positive(args.mergeBase) && args.accept===undefined,'请指定来源和版本');
-        check(document(db,cached,args.merge)?.base===args.mergeBase,changed,409);
-        Object.assign(body,{merge:args.merge,mergeBase:args.mergeBase});
-      } else {
-        check(validId(args.accept) && args.mergeBase===undefined,'请选择附注编号');
-        const note=document(db,cached,args.accept);
-        check(note && payload(note).target===work.remote,'未找到此条目的附注',409);
-        body.accept=args.accept;
-        body.acceptBase=note.base;
-      }
-    }
     return {...common,draft:work.id,rev:work.rev,body,
       method:work.remote?'PUT':'POST',path:'/v1/entries'+(work.remote?'/'+work.remote:'')};
   }
-  if (action==='feedback' || action==='report') {
+  if (action==='feedback') {
     check(document(db,cached,id),'请先同步再反馈',404);
-    const body:RequestBody={op};
-    if (action==='feedback') {
-      check(votes.some(v=>v===args.vote),'请选择有效的投票选项');
-      body.vote=args.vote;
-      if (args.hardware!==undefined) {
-        check(args.vote==='tested' && ['ascend910','ascend950','cpu','gpu'].some(h=>h===args.hardware),'请使用预设硬件型号');
-        body.hardware=args.hardware;
-      }
-    } else {
-      operator(ctx);
-      check(reports.some(r=>r===args.reason),'请选择预设的举报原因');
-      body.reason=args.reason;
+    check(votes.some(v=>v===args.vote),'请选择有效的投票选项');
+    const body:RequestBody={op,vote:args.vote};
+    if (args.hardware!==undefined) {
+      check(args.vote==='tested' && ['ascend910','ascend950','cpu','gpu'].some(h=>h===args.hardware),'请使用预设硬件型号');
+      body.hardware=args.hardware;
     }
-    return {...common,path:path+'/'+action,method:'POST',body};
+    return {...common,path:path+'/feedback',method:'POST',body};
   }
+  check(action==='withdraw','未知的知识操作');
   check(positive(args.base),'请指定当前版本号');
-  if (action==='withdraw') {
-    if (agent) {
-      // A draft, an alias, or a private entry is never a withdrawal target.
-      // The service checks ownership again, including any newly added or hidden notes.
-      const shared=document(db,cached,id);
-      check(shared,'请先同步并核对共享条目编号',404);
-      check(shared.base===args.base,changed,409);
-      const entry=payload(shared);
-      check(!entry.accepted && entry.author===ctx.account && entry.contributors.every(c=>c===ctx.account),
-        '只能撤回当前账号独立维护的知识',403);
-    } else operator(ctx);
-    return {...common,path,method:'DELETE',body:{op,base:args.base,...(agent && {agent:true})}};
-  }
-  operator(ctx);
-  const {command,to,version}=args;
-  check(action==='admin' && typeof command==='string' &&
-    ['hide','restore','purge','undo','transfer','rollback'].includes(command),'未知的管理操作');
-  const body:RequestBody={op,id,base:args.base};
-  if (command==='transfer') { check(validId(to),'请选择账号'); body.to=to; }
-  if (command==='rollback') { check(positive(version),'请选择版本'); body.version=version; }
-  return {...common,path:'/v1/admin/'+command,method:'POST',body};
+  if (agent) {
+    // A draft, an alias, or a private entry is never a withdrawal target.
+    // The service checks ownership again, including any newly added or hidden notes.
+    const shared=document(db,cached,id);
+    check(shared,'请先同步并核对共享条目编号',404);
+    check(shared.base===args.base,changed,409);
+    const entry=payload(shared);
+    check(!entry.accepted && entry.author===ctx.account && entry.contributors.every(c=>c===ctx.account),
+      '只能撤回当前账号独立维护的知识',403);
+  } else operator(ctx);
+  return {...common,path,method:'DELETE',body:{op,base:args.base,...(agent && {agent:true})}};
 }
 
 const confirmation = (ctx:ClientContext, frozen:string) => hash(JSON.stringify([ctx.origin,ctx.account,frozen]));
@@ -198,8 +167,7 @@ function freeze(db:DatabaseSync,ctx:ClientContext,args:RequestBody) {
         const current=build(db,ctx,args,original.op,original.agent);
         check(current.path===original.path && JSON.stringify(current.body)===JSON.stringify(original.body),
           '不可更换原操作的内容',409);
-      } else check(args.merge===original.body.merge && args.accept===original.body.accept &&
-        args.mergeBase===original.body.mergeBase,'不可更换原操作的内容',409);
+      }
       return {f:original,retry:true};
     }
   }
@@ -212,7 +180,7 @@ function freeze(db:DatabaseSync,ctx:ClientContext,args:RequestBody) {
   const phase=ask && !args.confirm?'preview':'sending';
   db.prepare('INSERT OR REPLACE INTO pending VALUES(?,?,?,?,NULL)').run(f.op,f.draft??null,raw,phase);
   if (phase==='preview') {
-    if (ctx.agent) return {op:f.op,status:'pending',message:'仅留在本机，请本人用 agora kb pending 核对'};
+    if (ctx.agent) return {op:f.op,status:'pending',message:'仅留在本机，请本人用 agora kb 核对'};
     const preview={op:f.op,method:f.method,path:f.path,body:f.body,confirm,
       ...(work && {similar:related(db,payload(work).title,work.remote)})};
     return {preview,op:f.op,confirm};
@@ -254,26 +222,17 @@ async function receive(db:DatabaseSync,ctx:ClientContext,op:string,result:Receip
     if (error instanceof ExchangeError && error.status===401) throw error;
     return {...receipt,syncWarning:'本机同步暂未完成，请执行 kb pull。保留原回执，不必重新推送。'};
   }
-  if (operation(db,op)) return {...receipt,syncWarning:'回执与当前代次或位置不符，请核对历史。已保留工作稿。'};
+  if (operation(db,op)) return {...receipt,syncWarning:'回执与当前代次或位置不符，已保留工作稿。请重新执行原命令核对。'};
   return receipt;
 }
 
-function lookup(db:DatabaseSync,ctx:ClientContext,op:string) {
-  return request(db,ctx,'GET','/v1/receipts/'+op);
-}
-
 export async function submit(db:DatabaseSync,ctx:ClientContext,args:RequestBody) {
-  if (args.action==='receipt') {
-    operator(ctx);
-    check(uuid(args.op),'请选择有效的请求号');
-    return receive(db,ctx,args.op,await lookup(db,ctx,args.op));
-  }
   const step=atomic(db,()=>freeze(db,ctx,args));
   if (!step.f) return step;
   const f=step.f;
   if (step.retry) {
     let result:Receipt|undefined;
-    try { result=await lookup(db,ctx,f.op); }
+    try { result=await request(db,ctx,'GET','/v1/receipts/'+f.op); }
     catch (error) {
       if (!(error instanceof ExchangeError) || error.status!==404) throw error;
       // A lookup can race a request still committing. Never mint a new op.

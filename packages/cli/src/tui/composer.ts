@@ -4,7 +4,7 @@ import { trimMessage } from '@agora/core';
 import type { OrgTreeNode } from './org-tree.js';
 import { charDisplayWidth, displayWidth, truncateToDisplayWidth } from './text-width.js';
 
-export type Intent = 'auto' | 'message' | 'setup' | 'answer' | 'command';
+export type Intent = 'auto' | 'answer' | 'command';
 
 export interface Draft {
   intent: Intent;
@@ -15,13 +15,11 @@ export interface Draft {
 }
 
 const labels: Record<Intent, string> = {
-  auto: 'Chief', message: '消息', setup: '配置', answer: '回答', command: '命令',
+  auto: 'Chief', answer: '回答', command: '命令',
 };
 
 const hints: Record<Intent, string> = {
   auto: '输入要求，@ 可指定其他成员',
-  message: '给这位成员补充指令',
-  setup: '描述团队分工，留空则自动分析目录',
   answer: '输入答复',
   command: '输入命令',
 };
@@ -38,7 +36,7 @@ export function draftLine(draft: Draft, width: number, nodes: readonly OrgTreeNo
   const target = recipient(draft, nodes);
   const busy = nodes.some(n => n.agentId === target && n.running);
   const label = draft.intent === 'auto' ? (busy ? '补充 · ' : '') + (target === 'chief' ? 'Chief' : target)
-    : draft.intent === 'message' ? '@' + draft.target : labels[draft.intent];
+    : labels[draft.intent];
   const prefix = truncateToDisplayWidth(label, Math.min(22, Math.floor(width / 3))) + ' › ';
   const remaining = Math.max(1, width - displayWidth(prefix) - 1);
   // One line on the screen. A line break shows as a sign and counts as one character, like everything else.
@@ -84,19 +82,18 @@ export function useComposer(
   const begin = (intent: Intent, initial?: string) => {
     setDraft(old => {
       const text = initial ?? (old?.intent === 'command' ? '' : old?.text ?? '');
-      const target = intent === 'setup' ? chief : focused;
-      return { intent, target, text, cursor: Array.from(text).length, inputId: intent === 'answer' ? question : undefined };
+      return { intent, target: focused, text, cursor: Array.from(text).length, inputId: intent === 'answer' ? question : undefined };
     });
   };
   const cancel = () => setDraft(null);
   const send = () => {
     if (!draft) return;
     const text = /^\s*[@/]/.test(draft.text) ? draft.text.trim() : trimMessage(draft.text);
-    if (!text && draft.intent !== 'setup') { cancel(); return; }
+    if (!text) { cancel(); return; }
     const target = recipient(draft, nodes);
     const prefix: Record<Intent, string> = {
-      auto: target === chief || /^[@/]/.test(text) ? '' : '@' + target + ' ', command: '', message: '/message ' + draft.target + ' ',
-      setup: '/setup --dry-run ', answer: '/answer ' + draft.inputId + ' ',
+      auto: target === chief || /^[@/]/.test(text) ? '' : '@' + target + ' ', command: '',
+      answer: '/answer ' + draft.inputId + ' ',
     };
     // In these modes everything typed is the message, including quotes and words that look like options.
     const verbatim = prefix[draft.intent].startsWith('/') && /--|^["'\s]/.test(text) ? '-- ' : '';

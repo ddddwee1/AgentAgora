@@ -11,12 +11,9 @@ describe('state store domain composition', () => {
     const store = new WorkspaceStateStore({ workspaceId: 'one', dbPath: ':memory:' });
     try {
       expect(() => Reflect.apply(store.listBoardItems, store, [undefined])).toThrow();
-      for (const checksPassed of [null, false, true]) {
-        const artifact = store.createArtifact({
-          taskId: 't', attemptId: 'a', kind: 'report', versionRef: 'ref', checksPassed,
-        });
-        expect(store.getArtifact(artifact.artifactId)?.checksPassed).toBe(checksPassed);
-      }
+      const artifact = store.createArtifact({ taskId: 't', attemptId: 'a', kind: 'report', versionRef: 'ref' });
+      expect(store.getArtifact(artifact.artifactId)).toMatchObject({ taskId: 't', attemptId: 'a', kind: 'report', versionRef: 'ref' });
+      expect(store.listArtifacts('other')).toEqual([]);
     } finally {
       store.close();
     }
@@ -32,7 +29,7 @@ describe('state store domain composition', () => {
         store.appendEvent('outer', {});
         store.onAfterCommit(() => log.push('committed'));
         expect(() => store.transaction(() => {
-          store.upsertProject({ projectId: 'p', name: 'P', rootDir: '/p', pmAgentId: 'p/pm' });
+          store.upsertProject({ projectId: 'p', name: 'P', rootDir: '/p' });
           store.setSetting('rollback', true);
           store.allocateConnectionGeneration('host');
           store.nextDirectoryWriteGeneration('/p');
@@ -44,7 +41,7 @@ describe('state store domain composition', () => {
         })).toThrow('rollback nested');
         expect(log).toEqual(['second', 'first']);
         expect(store.getSetting('rollback')).toBeUndefined();
-        expect(store.listProjects()).toEqual([]);
+        expect(store.getProject('p')).toBeNull();
         expect(store.allocateConnectionGeneration('host')).toBe(1);
         expect(store.nextDirectoryWriteGeneration('/p')).toBe(1);
       });
@@ -61,7 +58,7 @@ describe('state store domain composition', () => {
     const dbPath = join(dir, 'state.sqlite');
     const before = new WorkspaceStateStore({ workspaceId: 'one', dbPath });
     const add = (taskId: string, status: 'ready' | 'paused' | 'succeeded', extra = {}) => {
-      before.createTask({ taskId, waveId: 'w', projectId: 'p', title: taskId, assignee: 'a', acceptanceCriteria: 'c', ...extra });
+      before.createTask({ taskId, waveId: 'w', projectId: 'main', title: taskId, assignee: 'a', acceptanceCriteria: 'c', ...extra });
       before.updateTask(taskId, { status });
     };
     const helper = (action: string) => ({ helper: { parent: 'writer', parentRevision: 1, action } });
@@ -75,9 +72,12 @@ describe('state store domain composition', () => {
     before.setSetting('consult:consult', { action: 'review' });
     before.setSetting('readOnly.wave:w', true);
     before.close();
+    // Releases with read-only tasks also had several projects, each with a manager.
     const db = new DatabaseSync(dbPath);
     db.exec("ALTER TABLE tasks ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0;" +
-      "UPDATE tasks SET read_only=1 WHERE task_id NOT IN ('writer','repair')");
+      "UPDATE tasks SET read_only=1 WHERE task_id NOT IN ('writer','repair');" +
+      "ALTER TABLE projects ADD COLUMN pm_agent_id TEXT NOT NULL DEFAULT '';" +
+      "ALTER TABLE projects ADD COLUMN status TEXT NOT NULL DEFAULT 'active'");
     db.close();
     // Once on the first start, and nothing more on the next.
     for (let start = 0; start < 2; start++) {
@@ -86,13 +86,16 @@ describe('state store domain composition', () => {
         const own = (id: string) => store.getTask(id)!.repoWrite === false;
         // Unfinished work that was not to change the project gets a directory of its own. What has ended stays as it was.
         expect(['writer', 'repair', 'review', 'advice', 'consult', 'goal', 'done'].filter(own)).toEqual(['goal']);
-        // A review that repairs is told apart from one that only gives an opinion.
+        // A review that repairs is told apart from one that only gives an opinion: it is a delegation now, and a question a review.
         expect(['writer', 'repair', 'review', 'advice', 'consult'].filter((id) => givesOpinion(store, store.getTask(id)!)))
           .toEqual(['review', 'advice', 'consult']);
-        expect(store.getTask('repair')!.helper).toMatchObject({ action: 'review', fix: true });
+        expect(store.getTask('repair')!.helper).toEqual({ parent: 'writer', parentRevision: 1, action: 'delegate' });
+        expect(store.getTask('advice')!.helper).toEqual({ parent: 'writer', parentRevision: 1, action: 'review' });
+        // Nothing of it stops.
+        expect(store.listTasks().filter((t) => store.getSetting('turnError:' + t.taskId))).toEqual([]);
         expect(store.getTask('writer')!.targetDir).toBe('/p');
         expect(store.getSetting('readOnly.wave:w')).toBeUndefined();
-        expect(store.createTask({ waveId: 'w', projectId: 'p', title: 'next', assignee: 'a', acceptanceCriteria: 'c' }).repoWrite).not.toBe(false);
+        expect(store.createTask({ waveId: 'w', projectId: 'main', title: 'next', assignee: 'a', acceptanceCriteria: 'c' }).repoWrite).not.toBe(false);
       } finally { store.close(); }
     }
   });
@@ -112,31 +115,10 @@ describe('state store domain composition', () => {
         revision: 1, projectId: 'p', required: false, status: 'paused', targetDir: '/p',
       }]);
       expect(store.updateTask('t', { targetDir: null }).targetDir).toBeNull();
-      const nativeRef = { nativeRequestId: 0, connectionGeneration: 1, connectionInstanceId: 'conn', turnId: 'turn' };
-      const { approvalId } = store.createApproval({
-        summary: 'operation', nativeRef, targetKind: 'native_tool', expiresAt: null,
-      });
-      const approval = store.getApproval(approvalId);
-      expect(approval?.nativeRef).toEqual(nativeRef);
-      expect(approval).not.toHaveProperty('nativeRequestId');
-      expect(approval?.decision).toBeNull();
     } finally {
       store.close();
     }
   });
-});
-
-it('schedules only unsettled worktree operations in original order without losing completed history', () => {
-  const s = new WorkspaceStateStore({workspaceId:'worktrees',dbPath:':memory:'});
-  try {
-    const phases = ['completed','prepared_intent','failed_clean','executing','unknown','verifying','reconciled'] as const;
-    for (const phase of phases) s.createWorktreeOperationIntent({intentId:phase, phase, operationType:'merge',
-      worktreeId:'wt', taskId:'task', projectId:'p', targetDir:'/repo', writeGeneration:1,holderAgentId:'w'});
-    expect(s.listUnsettledWorktreeOperations().map(op => op.phase)).toEqual(['prepared_intent','executing','unknown','verifying']);
-    expect(s.listWorktreeOperationIntents()).toHaveLength(phases.length);
-    s.updateWorktreeOperationIntent('unknown', {phase:'reconciled'});
-    expect(s.listUnsettledWorktreeOperations()).toHaveLength(3);
-  } finally {s.close();}
 });
 
 it('drops a rejected provider session from both the current and saved scopes only', () => {

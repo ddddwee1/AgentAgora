@@ -6,6 +6,21 @@ import { expect, onTestFinished } from 'vitest';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
 import { parseAgoraConfig, type AgentPrincipal } from '@agora/protocol';
 import { AgoraOrchestrator, ManualClock, openWorkspace } from '../index.js';
+import type { ModelInput } from '../org/runtime.js';
+
+/**
+ * A member of the workspace's one directory that stays after its goals, as tests set one up directly. Its model is
+ * resolved as for a member that Chief names with a model of its own.
+ */
+export function addWorker(org: AgoraOrchestrator, agentId: string, model?: ModelInput): AgentPrincipal {
+  const { projectId, rootDir } = org.store.project;
+  const principal: AgentPrincipal = {
+    workspaceId: org.workspaceId, agentId, role: 'worker', projectId, generation: 1, allowedScopes: ['project:' + projectId],
+    fileScope: { projectRoots: [rootDir], sharedReadOnlyDeps: [], runtimeReadOnlyDirs: [], writableRoots: [rootDir] },
+  };
+  org.registerAgent(principal, org.resolveMemberModel(principal, model));
+  return principal;
+}
 
 export function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, {
@@ -33,19 +48,10 @@ export function makeGitWorkspace(options: { yaml?: string; onTurn?: ScriptedTurn
     configFile,
     options.yaml ??
       [
-        'projects:',
-        '  core:',
-        '    rootDir: .',
-        '    focusPaths: [packages/core]',
-        '    pm: { adapter: codex-app-server, model: lead, effort: high }',
-        '    worker: { adapter: codex-app-server, model: projectWorker, effort: max }',
-        '    workers:',
-        '      named: { adapter: codex-app-server, model: specialist, effort: max }',
-        '  cli:',
-        '    rootDir: .',
-        '    focusPaths: [packages/cli]',
-        '    workers:',
-        '      a: { adapter: codex-app-server }',
+        'chief: { adapter: codex-app-server, model: lead, effort: high }',
+        'defaults:',
+        '  worker:',
+        '    default: { adapter: codex-app-server, model: projectWorker, effort: max }',
       ].join('\n') + '\n',
   );
   writeFileSync(join(root, 'README.md'), 'init\n');
@@ -133,7 +139,8 @@ export function makeGitWorkspace(options: { yaml?: string; onTurn?: ScriptedTurn
 export function makeSimpleEnv(onTurn?: ScriptedTurnHandler) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-m2-core-')));
   const dbPath = join(dir, 'state.sqlite');
-  const worktreeBaseDir = join(dir, 'vault');
+  const projectDir = join(dir, 'p1');
+  mkdirSync(projectDir, { recursive: true });
   const clock = new ManualClock(1_760_100_000_000);
   let turnHandler: ScriptedTurnHandler =
     onTurn ??
@@ -153,7 +160,6 @@ export function makeSimpleEnv(onTurn?: ScriptedTurnHandler) {
     new AgoraOrchestrator({
       workspaceId: 'ws-core-m2',
       dbPath,
-      worktreeBaseDir,
       config: parseAgoraConfig({}),
       clock,
       providers: { 'scripted-mock': mock },
@@ -167,29 +173,13 @@ export function makeSimpleEnv(onTurn?: ScriptedTurnHandler) {
     projectId: null,
     generation: 1,
     allowedScopes: ['root', 'council'],
-    fileScope: { projectRoots: [dir], writableRoots: [], sharedReadOnlyDeps: [], runtimeReadOnlyDirs: [] },
+    fileScope: { projectRoots: [projectDir], writableRoots: [], sharedReadOnlyDeps: [], runtimeReadOnlyDirs: [] },
   };
+  orch.store.upsertProject({ projectId: 'main', name: 'Main', rootDir: projectDir });
   orch.registerAgent(chief, { engineKind: 'scripted-mock' });
+  const w1 = addWorker(orch, 'w1', { engineKind: 'scripted-mock' });
+  const w2 = addWorker(orch, 'w2', { engineKind: 'scripted-mock' });
   orch.boot();
-
-  const p1Dir = join(dir, 'p1');
-  const p2Dir = join(dir, 'p2');
-  const p1Pm = orch.topologyManager.createProject(chief, 'init-p1', {
-    projectId: 'p1',
-    name: 'P1',
-    rootDir: p1Dir,
-    engineKind: 'scripted-mock',
-  }).pmPrincipal;
-  const p2Pm = orch.topologyManager.createProject(chief, 'init-p2', {
-    projectId: 'p2',
-    name: 'P2',
-    rootDir: p2Dir,
-    engineKind: 'scripted-mock',
-  }).pmPrincipal;
-  const w1 = orch.topologyManager.createWorker(p1Pm, 'init-w1', {
-    agentId: 'p1/w1',
-    engineKind: 'scripted-mock',
-  }).worker;
 
   onTestFinished(async () => {
     try {
@@ -201,12 +191,12 @@ export function makeSimpleEnv(onTurn?: ScriptedTurnHandler) {
 
   return {
     dir,
+    projectDir,
     dbPath,
     clock,
     chief,
-    p1Pm,
-    p2Pm,
     w1,
+    w2,
     setTurnHandler(fn: ScriptedTurnHandler) {
       turnHandler = fn;
     },
@@ -239,11 +229,4 @@ export async function expectErrorCodeAsync(fn: () => Promise<unknown>, code: str
   try { await fn(); } catch (err) { caught = err; }
   expect(caught).toBeTruthy();
   expect(caught).toMatchObject({ code });
-}
-
-export function pinCheckout(org:AgoraOrchestrator, wt:{worktreeId:string;taskId:string;repoRoot:string;worktreePath:string}) {
-  const ref = git(wt.repoRoot,'rev-parse','--symbolic-full-name','HEAD');
-  const approved = git(wt.worktreePath,'rev-parse','HEAD');
-  org.store.setSetting('autoTree:'+wt.taskId,{id:wt.worktreeId,branch:ref==='HEAD'?null:ref,approved});
-  return approved;
 }

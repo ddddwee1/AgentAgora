@@ -13,7 +13,6 @@ export interface ResidentSessionEntry {
   readonly role: AgentRole;
   lastUsedAt: number;
   hasActiveTurn: boolean;
-  hasPendingApproval: boolean;
   readonly close: () => Promise<void>;
 }
 
@@ -253,7 +252,7 @@ export class TurnScheduler {
   private idle(entry: ResidentSessionEntry, workspace?: string) {
     const id = entry.hostSessionId;
     return (!workspace || inferWorkspaceId(id, entry.workspaceId) === workspace) &&
-      !entry.hasActiveTurn && !entry.hasPendingApproval && !this.closingSessions.has(id) && !this.pinnedResidentSessions.has(id);
+      !entry.hasActiveTurn && !this.closingSessions.has(id) && !this.pinnedResidentSessions.has(id);
   }
 
   private canHibernate(entry: ResidentSessionEntry) {
@@ -315,14 +314,13 @@ export class TurnScheduler {
     });
   }
 
-  touchResidentSession(hostSessionId: string, patch?: { hasActiveTurn?: boolean; hasPendingApproval?: boolean }): void {
+  touchResidentSession(hostSessionId: string, patch?: { hasActiveTurn?: boolean }): void {
     const host = this.globalParent ?? this;
     const entry = host.residentSessions.get(hostSessionId);
     if (!entry) return;
     entry.lastUsedAt = this.clock.now();
     const becameIdle = entry.hasActiveTurn && patch?.hasActiveTurn === false;
     if (patch?.hasActiveTurn !== undefined) entry.hasActiveTurn = patch.hasActiveTurn;
-    if (patch?.hasPendingApproval !== undefined) entry.hasPendingApproval = patch.hasPendingApproval;
     if (becameIdle) {
       this.emitCapacityReleased();
     }
@@ -379,7 +377,6 @@ export class TurnScheduler {
       residentProcesses: residentHost.residentSessions.size,
       maxResidentProcesses: this.getMaxResidentProcesses(),
       waitingDependency: store.listTasks({status:'waiting_dependency'}).length,
-      pendingApprovals: store.listApprovals({ decisionState: 'pending' }).length,
       pendingUserInputs: store.listUserInputs({ status: 'pending' }).filter((u) => u.isBlocking).length,
       quotaWaiting: this.quotaWaiting.size,
       needsReconciliation: store.listExecutionIntents({ status: 'needs_reconciliation' }).length,
