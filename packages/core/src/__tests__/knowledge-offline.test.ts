@@ -33,6 +33,30 @@ it('lets Chief read and write the notes of this machine without a service, and o
   } finally {await close();}
 });
 
+it('reports personal counts only in Chief chat or a live Chief task, without creating a library',async()=>{
+  const {org,chief,call,close,home}=workspace();
+  const status=(args={})=>readLibrary(org,{action:'status',...args},chief);
+  try {
+    await expect(status()).rejects.toMatchObject({statusCode:403});
+    const chat=vi.spyOn(org,'inChiefChat','get').mockReturnValue(true);
+    await expect(readLibrary(org,{action:'search',query:''},chief)).rejects.toThrow('action="status"');
+    expect(await status()).toMatchObject({configured:false,policy:'off',personalCount:0,cache:{available:false},
+      requestCount:0,drafts:[],requests:[]});
+    expect(existsSync(join(home,'libraries'))).toBe(false);
+    const note=await call({action:'write',title:'private title',expected:0,content:'private contents'}) as {id:string};
+    const result=await status();
+    expect(result).toMatchObject({personalCount:1,localOnlyCount:1,draftCount:0,drafts:[]});
+    expect(JSON.stringify(result)).not.toMatch(/private title|private contents/);
+    expect(JSON.stringify(result)).not.toContain(note.id);
+    for (const args of [{limit:201},{offset:-1},{limit:0},{offset:0.5},{scope:'local'},{op:'x'},{confirm:'x'},{id:'x'}])
+      await expect(status(args)).rejects.toThrow();
+    await expect(readLibrary(org,{action:'status',operator:true,agent:true})).rejects.toMatchObject({statusCode:403});
+    chat.mockReturnValue(false);
+    vi.spyOn(org,'getActiveExecutionContextForAgent').mockReturnValue({taskId:'t',waveId:'w',turnId:'u',attemptId:'a'});
+    expect(await status()).toMatchObject({personalCount:1});
+  } finally {vi.restoreAllMocks();await close();}
+});
+
 it('isolates new documents from legacy files and prior runs, keeping receipt paths usable',async()=>{
   const {org,chief,close,root}=workspace();
   try {

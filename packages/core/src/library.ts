@@ -1,6 +1,7 @@
 import type { AgentPrincipal } from '@agora/protocol';
 import { AgoraCoreError } from './errors.js';
 import { exchangeContext, runExchange } from './exchange/bridge.js';
+import { chiefStatus } from './exchange/client-status.js';
 import { cacheStatus, offlineLibrary } from './exchange/offline.js';
 import { exchangeEnabled, libraryHome } from './knowledge/home.js';
 import { digest } from './knowledge/text.js';
@@ -19,6 +20,7 @@ export const libraryHint = '可用 agora_library 的 search、read 查询本机�
 
 // What a member may pass with each action. Only the user confirms a send, accepts an amendment or restores a version.
 const agentFields = new Map<string, string[]>([
+  ['status', ['offset', 'limit']],
   ['search', ['query', 'tag', 'scope', 'limit']],
   ['read', ['id', 'offset', 'limit', 'ref', 'scope']],
   ['write', ['id', 'expected', 'title', 'content', 'tags', 'scope', 'kind', 'target', 'base', 'localOnly']],
@@ -36,7 +38,7 @@ export async function readLibrary(org: AgoraOrchestrator, args: Record<string, u
   if (active >= 8) conflict('LIBRARY_BUSY', '资料查询繁忙，请稍后重试');
   const action = String(args.action);
   // A member waits for the answer in the middle of its turn. What these three need is on this machine.
-  const limit = actor && ['search', 'read', 'write'].includes(action) ? 8000 : 30000;
+  const limit = actor && ['status', 'search', 'read', 'write'].includes(action) ? 8000 : 30000;
   const signal = AbortSignal.any([org.librarySignal(actor?.agentId), AbortSignal.timeout(limit), ...(connection ? [connection] : [])]);
   active++;
   try {
@@ -68,16 +70,20 @@ async function query(org: AgoraOrchestrator, action: string, args: Record<string
   const project = store.project;
   const text = String(args.query ?? '').trim().toLowerCase();
   if (action === 'search' && (!text || text.length > 256 || text.split(/\s+/).length > 12))
-    invalid('INVALID_LIBRARY_QUERY', '请输入搜索内容，最多 256 个字符、12 个关键词');
+    invalid('INVALID_LIBRARY_QUERY', !text && caller?.role==='chief'
+      ? '搜索需要 query。盘点本机稿件和未决请求请用 action="status"'
+      : '请输入搜索内容，最多 256 个字符、12 个关键词');
   const read = reads.includes(action);
   if (read && args.scope !== undefined && args.scope !== 'shared' && args.scope !== 'local')
     invalid('INVALID_SCOPE', '查询已发布版请用 scope=shared，同时查个人稿件请省略 scope');
   const task = caller && org.getActiveExecutionContextForAgent(caller.agentId);
   if (caller) {
     if (!task && caller.role !== 'chief') deny('请在当前任务中使用知识库');
+    if (action==='status' && (caller.role!=='chief' || (!task && !org.inChiefChat)))
+      deny('知识库状态仅供与用户对话或执行任务中的 Chief 查询');
     const fields = agentFields.get(action);
     if (!fields || Object.keys(params).some(k => k !== 'action' && !fields.includes(k)))
-      deny('知识工具仅支持 search、read、write、push、feedback、withdraw，请使用当前动作的参数');
+      deny('请使用当前知识工具菜单中列出的动作和对应参数');
   } else if (!local && (!read || args.scope === 'local')) deny('远程只可读取共享缓存');
   const home = libraryHome(), enabled = exchangeEnabled(home);
   const guard = () => {
@@ -90,6 +96,15 @@ async function query(org: AgoraOrchestrator, action: string, args: Record<string
   guard();
   const ctx = { home, workspace: org.workspaceId, project: project.projectId, projectEpoch: project.epoch, operator: local,
     agent: !!actor, signal, guard };
+  if (caller && action==='status') {
+    const {offset=0,limit=50}=args;
+    if (typeof offset!=='number' || !Number.isSafeInteger(offset) || offset<0 ||
+        typeof limit!=='number' || !Number.isSafeInteger(limit) || limit<1 || limit>200)
+      invalid('INVALID_LIBRARY_QUERY','offset 应为非负整数，limit 应为 1 至 200 的整数');
+    const summary=chiefStatus(home,enabled?exchangeContext(ctx):undefined,offset,limit);
+    guard();
+    return summary;
+  }
   if (local && action === 'status') return { workspace: org.workspaceId, sources: ['local', ...(enabled ? ['shared'] : [])],
     cache: enabled ? cacheStatus(exchangeContext(ctx)) : undefined,
     ...await (enabled ? runExchange(ctx, { action: 'pending' }) : offlineLibrary(ctx, { action: 'pending' })) };

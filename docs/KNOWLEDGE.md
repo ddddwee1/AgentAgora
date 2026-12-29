@@ -11,6 +11,17 @@ Agora 0.29 在本机保存私稿和共享缓存，服务器用 SQLite 按条目�
 
 **共享服务配置位于本机的 `$AGORA_HOME/operator/exchange.json`。** 缺省主目录为 `~/.agora`。稿件先保存在本机，主动推送经自动检查后即对全部成员可见。
 
+## 由 Chief 盘点稿件
+
+Chief 在用户对话和执行任务时可调用 `agora_library(action="status")`。该动作只读本机快照，既不联网也不创建知识库。需要确认服务端最新状态时，先在本机执行 `agora kb pull`。
+
+- `cache` 提供共享数量、可用状态、撤权标志和上次同步时间。未接入时 `configured=false`，共享缓存不可用。
+- `personalCount`、`restrictedCount` 和 `localOnlyDraftCount` 分别统计本机个人笔记、当前项目受限条目和仅限本机的工作稿，三者之和是 `localOnlyCount`。已隔离的工作稿单列 `isolatedDraftCount`。这些类别只返回数量。
+- `draftCount` 是可列出元数据的稿件总数。`drafts` 每页默认 50 条，`limit` 为 1 至 200，后续页传 `offset=nextOffset`。每条列出编号、标题、本机修订、共享基准版本及状态。`new` 为新稿，`edited` 为已有共享正文的本机修改，`conflict` 需比对共享版本。
+- `requestCount` 统计未决请求，`requests` 按动作和阶段汇总。同一修订有未决推送时稿件也会显示该阶段。`preview` 等本人确认，`sending` 发送中或结果未知，`received` 已收到回执、等待同步。若未决的是旧修订，`earlierPush` 单列其修订和阶段。不要把稿件数和请求数相加。
+
+该动作不提供正文、预览、请求号或确认摘要。查看完整待发内容和确认操作仍用本机 `agora kb`。Worker 和 Remote 的知识检索入口没有这个动作。
+
 ## 首次接入
 
 向管理员取得本人的独立凭证文件。管理员可先按[服务部署](#服务部署)创建账号。把文件安全放到本机的 `operator/exchange.json`，目录权限设为 `0700`，文件权限设为 `0600`。文件包含 `origin`、`account`、`token` 和 `policy`。不要提交到仓库、发给智能体或贴在命令行中。每台机器单独配置，私稿不跨机同步。

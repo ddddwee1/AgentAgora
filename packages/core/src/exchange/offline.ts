@@ -7,7 +7,7 @@ import { pending, write } from './client-submit.js';
 import { check, ExchangeError, type ClientContext, type ExchangeContext, type RequestBody } from './model.js';
 
 // Never manufacture credentials or fall back from a damaged account to a different profile.
-const localProfile='personal-local-v1';
+export const localProfile='personal-local-v1';
 export function cacheStatus(ctx:ClientContext) {
   const profile=JSON.stringify([ctx.origin,ctx.account]);
   if (!existsSync(profileFile(ctx.home,profile))) return {available:false,total:0};

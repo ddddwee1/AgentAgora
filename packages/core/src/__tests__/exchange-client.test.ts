@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { exchangeClient, importPrivate } from '../exchange/client.js';
 import { ExchangeError, type ClientContext, type Method, type RequestBody, type Seed } from '../exchange/model.js';
+import { chiefStatus } from '../exchange/client-status.js';
 import { ExchangeStore } from '../exchange/store.js';
 
 const cleanups:Array<()=>void>=[];
@@ -30,6 +31,76 @@ function fixture(seed=true) {
 }
 const agent={operator:false,agent:true};
 const remote={operator:false,agent:false};
+
+it('summarizes drafts and outstanding actions without exposing previews or private titles',async()=>{
+  const {run,ctx,request}=fixture();
+  ctx.policy='ask';
+  await run('pull');
+  importPrivate(ctx,[{...main,id:'hidden-guide',title:'hidden title',content:'hidden content'}]);
+  const note=await run('write',{...inputs,localOnly:true,title:'personal title',content:'local scratch note'});
+  const draft=await run('write',inputs,agent);
+  await run('write',{...inputs,id:'parent',base:1,title:'edit'});
+  const preview=await run('push',{id:draft.id,expected:1},agent);
+  await run('feedback',{id:main.id,vote:'useful'},agent);
+  const before=await run('pending');
+  expect(before.requests).toHaveLength(2);
+  request.mockClear();
+  const page=chiefStatus(ctx.home,ctx,0,1);
+  const next=chiefStatus(ctx.home,ctx,page.nextOffset!,1);
+  expect(page).toMatchObject({configured:true,policy:'ask',cache:{available:true,total:1,updated:expect.any(Number)},
+    restrictedCount:1,localOnlyDraftCount:1,personalCount:0,localOnlyCount:2,draftCount:2,nextOffset:1,
+    requestCount:2,requests:[{action:'feedback',phase:'preview',count:1},{action:'push',phase:'preview',count:1}]});
+  expect(next.nextOffset).toBeUndefined();
+  expect([...page.drafts,...next.drafts]).toEqual(expect.arrayContaining([
+    {id:draft.id,title:inputs.title,rev:1,base:0,state:'preview'},
+    {id:'parent',title:'edit',rev:1,base:1,state:'edited',currentVersion:1},
+  ]));
+  const visible=JSON.stringify([page,next]);
+  for (const value of [note.id,preview.op,before.requests[0].confirm,ctx.origin,ctx.account,inputs.content,'hidden','personal title',
+    '"path":','"confirm":','"op":','"body":','"content":','"frozen":','"result":'])
+    expect(visible).not.toContain(value);
+  expect(chiefStatus(ctx.home,{...ctx,workspace:'elsewhere'},0,30).restrictedCount).toBe(0);
+  expect(chiefStatus(ctx.home,{...ctx,projectEpoch:2},0,30).restrictedCount).toBe(0);
+  expect(chiefStatus(ctx.home,{...ctx,account:'other'},0,30)).toMatchObject({
+    cache:{available:false,total:0},drafts:[],requests:[]});
+  expect(await run('pending')).toEqual(before);
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('distinguishes unresolved delivery, a newer working revision and receipt awaiting sync',async()=>{
+  const {run,ctx,request,server}=fixture(false);
+  const {id}=await run('write',inputs);
+  const summary=()=>chiefStatus(ctx.home,ctx,0,10);
+  expect(summary().drafts).toMatchObject([{state:'new'}]);
+  request.mockRejectedValueOnce(new ExchangeError(503,'offline'));
+  await expect(run('push',{id,expected:1})).rejects.toThrow('offline');
+  expect(summary().drafts).toMatchObject([{state:'sending'}]);
+  await run('write',{id,content:'second revision',expected:1});
+  expect(summary().drafts).toMatchObject([{state:'new',rev:2,earlierPush:{rev:1,phase:'sending'}}]);
+  await run('push',{id,expected:2});
+  expect(summary().drafts).toMatchObject([{state:'edited',rev:2}]);
+  request.mockImplementationOnce(async(method,path,body)=>server(method,path,body))
+    .mockRejectedValueOnce(new ExchangeError(503,'cannot sync'));
+  await run('push',{id,expected:2});
+  expect(summary()).toMatchObject({requests:[{action:'push',phase:'received',count:1}],drafts:[{state:'received'}]});
+  await run('pull');
+  expect(summary()).toMatchObject({requestCount:0,draftCount:0,drafts:[],cache:{total:1}});
+});
+
+it('counts isolated and stale drafts without disclosing isolated metadata', async()=>{
+  const {run,ctx,server,request}=fixture();
+  await run('pull');
+  await run('write',{...inputs,id:'parent',base:1,title:'changed'});
+  const {id,aliases,...body}=main;
+  server('PUT','/v1/entries/'+id,{...body,content:'updated',base:1,op:randomUUID()});
+  await run('pull');
+  expect(chiefStatus(ctx.home,ctx,0,5).drafts).toMatchObject([{state:'conflict',base:1,currentVersion:2}]);
+  request.mockRejectedValueOnce(new ExchangeError(401,'expired'));
+  await expect(run('pull')).rejects.toThrow('expired');
+  const view=chiefStatus(ctx.home,ctx,0,5);
+  expect(view).toMatchObject({cache:{available:false,revoked:true,total:0},drafts:[],isolatedDraftCount:1});
+  expect(JSON.stringify(view)).not.toContain('changed');
+});
 
 it('imports project-only knowledge idempotently and scopes old aliases and anchors',async()=>{
   const {run,ctx}=fixture();

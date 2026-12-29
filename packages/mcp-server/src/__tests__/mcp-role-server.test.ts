@@ -57,6 +57,53 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   });
 
+  it('offers status to an active Chief only and leaves the full confirmation request on the host',async()=>{
+    const org=new AgoraOrchestrator({workspaceId:'inventory',dbPath,clock:new ManualClock(),
+      providers:{'scripted-mock':new ScriptedMockAdapter({onTurn:async()=>{}})}});
+    try {
+      for(const m of [makePrincipal('inventory','chief','chief',null,tempDir),makePrincipal('inventory','runner','worker','main',tempDir)])
+        org.registerAgent(m,{engineKind:'scripted-mock'});
+      org.boot();
+      org.store.upsertProject({projectId:'main',name:'Main',rootDir:tempDir});
+      const auth=new AgentTokenAuthority('test-knowledge-inventory'),router=new RoleScopedMcpRouter(org,auth);
+      const chief=auth.issue(org.store.getPrincipal('chief')!),worker=auth.issue(org.store.getPrincipal('runner')!);
+      const actions=(token:string)=>{
+        const schema=router.listToolsForToken(token).find(t=>t.name==='agora_library')!.inputSchema;
+        return (schema.properties as Record<string,{enum?:string[]}>).action!.enum;
+      };
+      const call=(args:Record<string,unknown>)=>router.invoke(chief,'agora_library',args);
+      expect(actions(chief)).not.toContain('status');
+      await expect(call({action:'status'})).rejects.toMatchObject({statusCode:403});
+      const chat=vi.spyOn(org,'inChiefChat','get').mockReturnValue(true);
+      expect(actions(chief)).toContain('status');
+      await expect(call({action:'status'})).resolves.toMatchObject({configured:false,personalCount:0});
+      const {waveId}=org.store.createWave({goal:'test'});
+      const {taskId}=org.store.createTask({waveId,projectId:'main',assignee:'runner',title:'check',acceptanceCriteria:'test'});
+      org.store.updateTask(taskId,{status:'running'});
+      vi.spyOn(org,'getActiveExecutionContextForAgent').mockImplementation(agentId=>
+        agentId==='runner'?{waveId,taskId,attemptId:'working',turnId:'turn'}:null);
+      expect(actions(worker)).not.toContain('status');
+      await expect(router.invoke(worker,'agora_library',{action:'status'})).rejects.toMatchObject({statusCode:403});
+      const dir=join(tempDir,'home','operator');
+      mkdirSync(dir,{recursive:true});
+      const token=randomBytes(32).toString('base64url');
+      writeFileSync(join(dir,'exchange.json'),JSON.stringify({origin:'http://127.0.0.1:1',account:'fixture',
+        token,policy:'ask'}),{mode:0o600});
+      const network=vi.spyOn(globalThis,'fetch').mockRejectedValue(new Error('unexpected network'));
+      expect(actions(chief)).toContain('status');
+      expect(actions(worker)).not.toContain('status');
+      const draft=await call({action:'write',title:'Example',content:'private example body',expected:0}) as {id:string};
+      const pending=await call({action:'push',id:draft.id,expected:1}) as {op:string};
+      const info=await call({action:'status'});
+      expect(info).toMatchObject({configured:true,draftCount:1,drafts:[{id:draft.id,title:'Example',rev:1,state:'preview'}],
+        requests:[{action:'push',phase:'preview',count:1}]});
+      for(const value of ['private example body','confirm',pending.op,token,'127.0.0.1']) expect(JSON.stringify(info)).not.toContain(value);
+      expect(network).not.toHaveBeenCalled();
+      chat.mockReturnValue(false);
+      await expect(call({action:'status'})).rejects.toMatchObject({statusCode:403});
+    } finally {await org.shutdown();}
+  });
+
   it('lets a member at work write and push through the service, and keeps confirmation on the host',async()=>{
     const orch=new AgoraOrchestrator({workspaceId:'library',dbPath,clock:new ManualClock(),
       providers:{'scripted-mock':new ScriptedMockAdapter({onTurn:async()=>{}})}});
