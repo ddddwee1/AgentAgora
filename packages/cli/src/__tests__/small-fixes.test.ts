@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { formatDoctorReport, runDoctor } from '../index.js';
+import { nodeNetworkFlags } from '../node-flags.js';
 import { displayWidth, truncateToDisplayWidth, wrapRows } from '../tui/text-width.js';
 
 describe('the width of a row on screen', () => {
@@ -103,5 +104,25 @@ describe('agora doctor and Claude Code', () => {
     // A cloud profile by itself signs nobody in.
     expect(claude?.detail).not.toContain('AWS_PROFILE');
     expect(JSON.stringify(report)).not.toContain(secret);
+  });
+});
+
+describe('nodeNetworkFlags', () => {
+  const both = new Set(['--use-env-proxy', '--use-system-ca']);
+
+  it('enables env proxy and system CA flags when supported and not overridden', () => {
+    expect(nodeNetworkFlags({}, both)).toEqual(['--use-env-proxy', '--use-system-ca']);
+    expect(nodeNetworkFlags({}, new Set())).toEqual([]);
+    expect(nodeNetworkFlags({ NODE_USE_ENV_PROXY: '0' }, both)).toEqual(['--use-system-ca']);
+    expect(nodeNetworkFlags({ NODE_USE_ENV_PROXY: '1' }, both)).toEqual(['--use-system-ca']);
+    expect(nodeNetworkFlags({ NODE_OPTIONS: '--use-bundled-ca --no-use-env-proxy' }, both)).toEqual([]);
+    expect(nodeNetworkFlags({ NODE_OPTIONS: '--use-openssl-ca' }, both)).toEqual(['--use-env-proxy']);
+    expect(nodeNetworkFlags({ NODE_OPTIONS: '--use-system-ca --use-env-proxy' }, both)).toEqual([]);
+  });
+
+  it('only produces flags accepted by the current Node runtime', () => {
+    const flags = nodeNetworkFlags({});
+    const out = execFileSync(process.execPath, [...flags, '-e', 'process.stdout.write("ok")'], { encoding: 'utf8' });
+    expect(out).toBe('ok');
   });
 });

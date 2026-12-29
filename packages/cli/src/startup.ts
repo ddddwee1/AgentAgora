@@ -7,6 +7,7 @@ import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
 import { AgoraDaemonClient } from '@agora/daemon';
+import { nodeNetworkFlags } from './node-flags.js';
 
 export function agoraHome() {
   return homePath();
@@ -53,7 +54,7 @@ export async function startLocalDaemon(socketPath: string, stage?: { id: string;
   const fd = openSync(log, 'a', 0o600);
   try {
     const entry = stage ? join(stage.root, 'dist/local-daemon.js') : fileURLToPath(new URL('./local-daemon.js', import.meta.url));
-    const child = spawn(process.execPath, [entry, home, ...(stage ? [stage.id] : [])], {
+    const child = spawn(process.execPath, [...nodeNetworkFlags(), entry, home, ...(stage ? [stage.id] : [])], {
       cwd: home, detached: true, stdio: ['ignore', fd, fd],
     });
     let failure: Error | undefined;

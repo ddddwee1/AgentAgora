@@ -2,6 +2,7 @@
 import { fork } from 'node:child_process';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { nodeNetworkFlags } from './node-flags.js';
 import { activeRoot, releaseRoot, type Handoff } from './upgrade/state.js';
 
 const args = process.argv.slice(2);
@@ -13,7 +14,7 @@ if (process.stdin.isTTY && process.stdout.isTTY && !args.includes('--socket')) {
   do {
     const child = fork(join(runtime(), 'dist/terminal.js'), args, {
       stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
-      execArgv: [],
+      execArgv: nodeNetworkFlags(),
     });
     child.send({ previous });
     previous = undefined;

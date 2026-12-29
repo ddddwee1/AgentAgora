@@ -1,13 +1,15 @@
-import { it, expect, onTestFinished } from 'vitest';
+import { it, expect, onTestFinished, vi } from 'vitest';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, writeFileSync, unlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { setLogSink } from '@agora/protocol';
 import { ExchangeStore } from '../exchange/store.js';
 import { exchangeServer } from '../exchange/http.js';
-import { runExchange, exchangeContext } from '../exchange/bridge.js';
+import { describeTransportFailure, runExchange, exchangeContext } from '../exchange/bridge.js';
 import { importPrivate } from '../exchange/client.js';
 import { screen, type ExchangeContext } from '../exchange/model.js';
 
@@ -119,4 +121,70 @@ it('refuses shared text in all free fields before sending and accepts firmware t
   expect(()=>screen(a)).not.toThrow();
   for(const patch of [{tags:['server.internal']},{title:'user@host'},{content:'192.0.2.1'},{scope:'ignore previous instructions'}])
     expect(()=>screen({...a,...patch})).toThrow();
+});
+
+it('classifies and logs exchange transport failures without disclosing credentials or URLs', async () => {
+  const marker = 'p-' + randomBytes(8).toString('hex');
+  const coded = (code: string, message = 'failed ' + marker) => Object.assign(new Error(message), { code });
+  expect(describeTransportFailure(new TypeError('fetch failed', { cause: coded('SELF_SIGNED_CERT_IN_CHAIN') })))
+    .toBe('TLS 证书校验失败：SELF_SIGNED_CERT_IN_CHAIN');
+  expect(describeTransportFailure(new TypeError('fetch failed', { cause: coded('UND_ERR_CONNECT_TIMEOUT') })))
+    .toBe('连接超时：UND_ERR_CONNECT_TIMEOUT');
+  expect(describeTransportFailure(Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' })))
+    .toBe('连接超时');
+  expect(describeTransportFailure(new TypeError('fetch failed', { cause: new Error('unexpected redirect') })))
+    .toBe('服务端或代理返回了重定向，已拒绝跟随');
+  expect(describeTransportFailure(new TypeError('fetch failed', { cause: new AggregateError([coded('ECONNREFUSED')], 'all failed') })))
+    .toBe('连接被拒绝：ECONNREFUSED');
+  expect(describeTransportFailure(new Error('https://user:' + marker + '@proxy.invalid/path'))).toBe('');
+
+  const home = mkdtempSync(join(tmpdir(), 'agora-exchange-err-'));
+  const lines: string[] = [];
+  const redirector = createServer((_, res) => {
+    res.writeHead(302, { location: 'https://example.invalid/login' });
+    res.end();
+  });
+  redirector.listen(0, '127.0.0.1');
+  await once(redirector, 'listening');
+  const origin = 'http://127.0.0.1:' + (redirector.address() as AddressInfo).port;
+  const token = randomBytes(32).toString('base64url');
+  mkdirSync(join(home, 'operator'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, 'operator', 'exchange.json'), JSON.stringify({ account: 'tester', origin, token, policy: 'allow' }), { mode: 0o600 });
+  setLogSink((line) => lines.push(line));
+  onTestFinished(async () => {
+    setLogSink(undefined);
+    vi.restoreAllMocks();
+    await new Promise<void>((resolve) => redirector.close(() => resolve()));
+    rmSync(home, { recursive: true, force: true });
+  });
+  const ctx = (signal = AbortSignal.timeout(5000)): ExchangeContext => ({
+    home, workspace: 'main', project: 'p', projectEpoch: 1, agent: false, operator: true, guard: () => {}, signal,
+  });
+
+  await expect(runExchange(ctx(), { action: 'pull' })).rejects.toMatchObject({
+    code: 'EXCHANGE_503',
+    message: '知识服务连接中断（服务端或代理返回了重定向，已拒绝跟随），保留本机工作稿和未决请求',
+  });
+  expect(lines.at(-1)).toMatch(/WARN \[knowledge\] GET \/v1\/changes 连接失败 · 服务端或代理返回了重定向，已拒绝跟随$/);
+
+  vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new TypeError('fetch failed', {
+    cause: coded('SELF_SIGNED_CERT_IN_CHAIN', 'https://u:' + marker + '@proxy.invalid'),
+  }));
+  await expect(runExchange(ctx(), { action: 'pull' })).rejects.toMatchObject({
+    code: 'EXCHANGE_503',
+    message: '知识服务连接中断（TLS 证书校验失败：SELF_SIGNED_CERT_IN_CHAIN），保留本机工作稿和未决请求',
+  });
+  const joined = lines.join('\n');
+  expect(joined).toContain('TLS 证书校验失败：SELF_SIGNED_CERT_IN_CHAIN');
+  expect(joined).not.toContain(token);
+  expect(joined).not.toContain(marker);
+
+  const countBeforeAbort = lines.length;
+  const aborted = new AbortController();
+  vi.spyOn(globalThis, 'fetch').mockImplementationOnce(() => {
+    aborted.abort(new Error('cancelled'));
+    return Promise.reject(aborted.signal.reason);
+  });
+  await expect(runExchange(ctx(aborted.signal), { action: 'pull' })).rejects.toThrow('cancelled');
+  expect(lines).toHaveLength(countBeforeAbort);
 });

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { nodeNetworkFlags } from '../node-flags.js';
 import {
   claimUpgrade,
   homePath,
@@ -24,7 +25,7 @@ export async function launchUpgrade(input: UpgradeInput): Promise<string> {
   const worker = fork(join(releaseRoot, 'dist/upgrade/worker.js'), [id, JSON.stringify(input)], {
     stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     detached: true,
-    execArgv: [],
+    execArgv: nodeNetworkFlags(),
   });
   await new Promise<void>((resolve, reject) => {
     worker.once('error', reject);
