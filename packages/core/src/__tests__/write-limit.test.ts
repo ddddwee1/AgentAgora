@@ -1,4 +1,4 @@
-// A member may write anywhere. A task with a folder of its own writes only there, as far as the project goes.
+// Every member runs directly on the host without a worker engine sandbox, while keeping task cwd and prompt guidance.
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
@@ -28,8 +28,8 @@ function project(root = 'repo', prepare: (dir: string) => void = (dir) => reposi
       ...(scopeDir && { targetDir: join(at, scopeDir) }), ...task });
     if (scopeDir) org.store.setSetting('narrowScope:' + taskId, join(at, scopeDir));
     await new UserWorkspace(org).run(waveId);
-    const { cwd, readOnlyRoots, systemPrompt } = open.mock.lastCall![0];
-    return { cwd: relative(dir, cwd), readOnly: readOnlyRoots?.map((path) => relative(dir, path)), systemPrompt };
+    const input = open.mock.lastCall![0];
+    return { cwd: relative(dir, input.cwd), input, systemPrompt: input.systemPrompt };
   };
   return { dir, session };
 }
@@ -40,40 +40,25 @@ function repository(top: string) {
 }
 
 describe('the session of a task', () => {
-  it('keeps the project as it is where the task has a folder of its own, and says so', async () => {
+  it('runs every worker session directly without a sandbox while preserving cwd and scope guidance', async () => {
     const { session } = project();
     const whole = await session();
-    expect(whole).toMatchObject({ cwd: 'repo', readOnly: undefined });
-    expect(whole.systemPrompt).toContain('命令直接以用户账号的权限在本机运行，可用 conda、GPU、Docker 和 SSH');
+    expect(whole.cwd).toBe('repo');
+    expect(whole.input).not.toHaveProperty('readOnlyRoots');
+    expect(whole.systemPrompt).toContain('命令直接以用户账号的权限在本机运行，可用 conda、GPU、NPU、Docker 和 SSH');
     expect(whole.systemPrompt).not.toContain('只读');
+    expect(whole.systemPrompt).not.toContain('不要改动其余部分');
+
     const part = await session({}, 'app');
-    expect(part).toMatchObject({ cwd: 'repo/app', readOnly: ['repo', 'repo', 'repo/.git'] });
-    expect(part.systemPrompt).toContain('项目中只有当前目录可写，其余部分只读');
+    expect(part.cwd).toBe('repo/app');
+    expect(part.input).not.toHaveProperty('readOnlyRoots');
+    expect(part.systemPrompt).toContain('项目中只修改当前目录内的文件，不要改动其余部分');
+    expect(part.systemPrompt).not.toContain('其余部分只读');
+
     const scratch = await session({ repoWrite: false });
     expect(scratch.cwd).toMatch(/scratch\/[0-9a-f]{64}$/);
-    expect(scratch.readOnly).toEqual(part.readOnly);
+    expect(scratch.input).not.toHaveProperty('readOnlyRoots');
     expect(scratch.systemPrompt).toContain('只供查阅');
-  });
-
-  it('covers the repository around the project, and a Git folder that lies elsewhere', async () => {
-    const inside = project('repo/packages/one', (dir) => repository(join(dir, 'repo')));
-    expect((await inside.session({ repoWrite: false })).readOnly).toEqual(['repo/packages/one', 'repo', 'repo/.git']);
-    const linked = project('linked', (dir) => {
-      repository(join(dir, 'main'));
-      rmSync(join(dir, 'linked'), { recursive: true });
-      git(join(dir, 'main'), 'worktree', 'add', '-b', 'other', join(dir, 'linked'));
-    });
-    expect((await linked.session({ repoWrite: false })).readOnly).toEqual(['linked', 'linked', 'main/.git']);
-    const none = project('plain', () => {});
-    expect((await none.session({}, 'app')).readOnly?.[0]).toBe('plain');
-  });
-
-  it('leaves the home of the user open, where the engine keeps its own state', async () => {
-    const home = (dir: string) => vi.stubEnv('HOME', dir);
-    // Some keep their settings in a repository around their home.
-    const settings = project('work/repo', (dir) => { home(dir); repository(dir); });
-    expect((await settings.session({}, 'app')).readOnly).toEqual(['work/repo', '.git']);
-    const all = project('home', (dir) => { home(join(dir, 'home')); repository(join(dir, 'home')); });
-    expect((await all.session({}, 'app')).readOnly).toEqual(['home/.git']);
+    expect(scratch.systemPrompt).not.toContain('其余部分只读');
   });
 });

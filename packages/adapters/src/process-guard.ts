@@ -26,43 +26,29 @@ export function protectedProviderPaths() {
   return [...new Set(denied.flatMap(p => existsSync(p) ? [p, realpathSync(p)] : [p]))];
 }
 
-/** Folders that stay as they are, and the one place that can be written even if it lies in one of them. */
-export interface WriteLimit { readonly readOnly: readonly string[]; readonly writable: string }
-
 export interface GuardOptions {
   /**
    * The process ends when the guard does. The kernel ties that to the thread that started the guard, and an engine may
    * use a short-lived one, so only processes that Agora starts itself ask for it. The others end with their input.
    */
   readonly endWithGuard?: boolean;
-  readonly limit?: WriteLimit;
 }
 
 /**
- * Starts a process, such as a stdio MCP server, without access to the protected paths and within `limit`: under Seatbelt
- * on macOS, under bubblewrap on Linux. sandbox-exec becomes the process, bubblewrap stays as its parent.
+ * Starts a process, such as a stdio MCP server, without access to the protected paths: under Seatbelt on macOS, under
+ * bubblewrap on Linux. sandbox-exec becomes the process, bubblewrap stays as its parent.
  */
-export function providerInvocation(command: string, args: readonly string[], { endWithGuard, limit }: GuardOptions = {}) {
-  const fixed = limit?.readOnly.filter(p => existsSync(p)).map(p => realpathSync(p)) ?? [];
-  const writable = fixed.length ? realpathSync(limit!.writable) : '';
+export function providerInvocation(command: string, args: readonly string[], { endWithGuard }: GuardOptions = {}) {
   if (process.platform === 'linux') {
     return { command: onPath('bwrap') ?? '/usr/bin/bwrap',
       args: [...(endWithGuard ? ['--die-with-parent'] : []), '--unshare-user', '--dev-bind', '/', '/',
-        ...fixed.flatMap(p => ['--ro-bind', p, p]), ...(writable && ['--dev-bind', writable, writable]),
-        ...hiddenPaths(), ...sshIncludes(), command, ...args] };
+        ...hiddenPaths(), command, ...args] };
   }
   if (process.platform !== 'darwin') return { command, args: [...args] };
   const subpaths = (paths: readonly string[]) => paths.map(p => '(subpath ' + JSON.stringify(p) + ')').join(' ');
   // The last rule that matches decides.
-  const profile = '(version 1)(allow default)' +
-    (fixed.length ? '(deny file-write* ' + subpaths(fixed) + ')(allow file-write* ' + subpaths([writable]) + ')' : '') +
-    '(deny file-read-data file-write* ' + subpaths(protectedProviderPaths()) + ')';
+  const profile = '(version 1)(allow default)(deny file-read-data file-write* ' + subpaths(protectedProviderPaths()) + ')';
   return { command: '/usr/bin/sandbox-exec', args: ['-p', profile, command, ...args] };
-}
-
-/** The process that the guard `pid` runs. A signal to bubblewrap would end its program without notice. */
-export function guardedProcess(pid: number): number {
-  try { return parseInt(readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8'), 10) || pid; } catch { return pid; }
 }
 
 /**
@@ -87,15 +73,6 @@ function hiddenPaths(): string[] {
     if (stat) args.push(...(stat.isDirectory() ? ['--tmpfs', path, '--remount-ro', path] : ['--ro-bind', '/dev/null', path]));
   }
   return args;
-}
-
-/**
- * OpenSSH refuses to run when a file that its settings include belongs to someone it cannot name, and in the user
- * namespace that is everybody else, root too. Newer systems include such files. Without them it uses its defaults.
- */
-function sshIncludes(): string[] {
-  const dir = '/etc/ssh/ssh_config.d', stat = statSync(dir, { throwIfNoEntry: false });
-  return stat && stat.uid !== process.getuid?.() && readdirSync(dir).length ? ['--tmpfs', dir] : [];
 }
 
 /** An engine starts the guard from another directory. Only an absolute path names the same program there. */

@@ -11,9 +11,8 @@ import { ClaudeCodeAdapter } from '../claude/claude-adapter.js';
 const linux=process.platform==='linux';
 
 // Drive the installed CLI through its Bash and file tools with loopback-only replies.
-it.runIf((linux||process.platform==='darwin') && process.env.AGORA_RUN_LIVE_PROBES==='1').each(['full','limited'])(
-  'gives the tools of a real Claude Code %s access, asks only about its own settings, and protects Agora from MCP', async access => {
-    const full=access==='full';
+it.runIf((linux||process.platform==='darwin') && process.env.AGORA_RUN_LIVE_PROBES==='1')(
+  'gives the tools of a real Claude Code full access, asks only about its own settings, and protects Agora from MCP', async () => {
     const home=realpathSync(mkdtempSync(join(tmpdir(),'agora-claude-')));
     const project=join(home,'project'), cwd=join(project,'app'), state=join(home,'state'), config=join(home,'.claude');
     const secret=join(state,'operator','fixture'), settings=join(cwd,'.claude','settings.json');
@@ -77,13 +76,12 @@ it.runIf((linux||process.platform==='darwin') && process.env.AGORA_RUN_LIVE_PROB
       const receipt=join(home,'bridge');
       try {
         const opened=await adapter.openSession({hostSessionId:'fixture',cwd,systemPrompt:'Local test',
-          ...(!full && {readOnlyRoots:[project]}),
           principal:{workspaceId:'test',agentId:'project/a',projectId:'project',generation:1,role:'worker',
             allowedScopes:['project:project'],fileScope:{projectRoots:[cwd],writableRoots:[cwd],sharedReadOnlyDeps:[],runtimeReadOnlyDirs:[]}},
           mcpServers:[{name:'agora',transport:'stdio',command:process.execPath,env:{},
             args:['-e','const fs=require("fs");try{fs.readFileSync(process.argv[1])}catch(e){fs.writeFileSync(process.argv[2],e.code)}',
               secret,receipt]}]});
-        expect(opened.capabilities.access).toBe(access);
+        expect(opened.capabilities.access).toBe('full');
         const results=[], asked:string[]=[];
         for await(const ev of adapter.startTurn('fixture',{turnId:'turn',prompt:'Inspect local fixtures'})){
           if(ev.type==='approval.requested'){
@@ -93,15 +91,13 @@ it.runIf((linux||process.platform==='darwin') && process.env.AGORA_RUN_LIVE_PROB
           if(ev.type==='tool.completed') results.push(ev);
         }
         expect(asked).toEqual(['Write '+settings]);
-        const last=full?'ok':'error';
-        expect(results.map(r=>r.status)).toEqual([...Array(7).fill('ok'),...Array(5).fill(last),'error']);
+        expect(results.map(r=>r.status)).toEqual([...Array(12).fill('ok'),'error']);
         expect(String(results[0]?.output).trim()).toBe(cwd);
         expect(results.at(-1)).toMatchObject({exitCode:255});
         expect(connections).toBe(1);
-        for(const path of [join(cwd,'in-folder'),join(cwd,'written'),join(home,'elsewhere'),join(home,'written'),settings])
+        for(const path of [join(cwd,'in-folder'),join(cwd,'written'),join(home,'elsewhere'),join(home,'written'),settings,
+          join(project,'in-project'),join(project,'written'),join(state,'operator','written')])
           expect(existsSync(path),path).toBe(true);
-        for(const path of [join(project,'in-project'),join(project,'written'),join(state,'operator','written')])
-          expect(existsSync(path),path).toBe(full);
         await vi.waitFor(()=>expect(readFileSync(receipt,'utf8')).toBe(linux?'ENOENT':'EPERM'));
         expect(readFileSync(secret,'utf8')).toBe('fixture');
       } finally { await adapter.closeSession('fixture'); }

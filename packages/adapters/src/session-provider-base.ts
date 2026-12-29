@@ -349,10 +349,8 @@ export abstract class StdioSessionProviderBase<
     if (issue) throw new IsolationRequirementError(this.kind, issue);
     const { connectionGeneration, connectionInstanceId } = this.allocateConnection(input);
     const cwd = resolve(input.cwd);
-    const limit = input.readOnlyRoots?.length ? { readOnly: input.readOnlyRoots, writable: cwd } : undefined;
-    // An engine behind the guard has its stdio servers there too. macOS allows no second guard inside the first.
-    if (!limit) input={...input,mcpServers:input.mcpServers.map(server=>server.transport==='stdio'
-      ? {...server,...providerInvocation(server.command,server.args)} : server)};
+    input = { ...input, mcpServers: input.mcpServers.map(server => server.transport === 'stdio'
+      ? { ...server, ...providerInvocation(server.command, server.args) } : server) };
     const spawnConfig = this.buildSpawnConfig(input, cwd);
 
     let sessionRef: TSession | null = null;
@@ -361,7 +359,7 @@ export abstract class StdioSessionProviderBase<
       transport = new JsonRpcStdioTransport({
         command: spawnConfig.command,
         args: spawnConfig.args,
-        engine: { kind: this.kind, limit, profile: spawnConfig.profile },
+        engine: { kind: this.kind, profile: spawnConfig.profile },
         cwd,
         env: memberEnvironment(spawnConfig.env),
         ...(spawnConfig.wire ? { wire: spawnConfig.wire } : {}),

@@ -210,7 +210,7 @@ it('lets an older upgrade worker finish with the candidate that it started, and 
   expect(stopped).toBe(0);
 });
 
-it.skipIf(!supportedPlatform(process.platform) || !!sandboxIssue())('refuses a command behind the process guard, where a member with a limit works', async () => {
+it.skipIf(!supportedPlatform(process.platform) || !!sandboxIssue())('refuses a command behind the process guard, such as a stdio MCP server', async () => {
   const project = join(home, 'project');
   mkdirSync(project);
   vi.stubEnv('AGORA_HOME', home);
@@ -231,7 +231,7 @@ client.close();
     child.on('close', () => resolve(out));
   });
   expect(await run(process.execPath, [script, socketPath])).toMatch(/^GOT .*"workspaceId":"ws"/m);
-  const guarded = providerInvocation(process.execPath, [script, socketPath], { limit: { readOnly: [home], writable: project } });
+  const guarded = providerInvocation(process.execPath, [script, socketPath]);
   const refused = await run(guarded.command, guarded.args);
   expect(refused).toMatch(/^OPERATOR_REQUIRED 当前进程不能写入 Agora 的数据目录/m);
   expect(refused).not.toContain('GOT');

@@ -2,7 +2,7 @@ import { isAbsolute } from 'node:path';
 import type { EffectiveSessionCapabilities } from '@agora/protocol';
 import { IsolationRequirementError, type AgentSessionProvider, type OpenSessionInput } from './contract.js';
 
-/** Where the process guard exists, and with it the MCP servers and the tasks with a limit. */
+/** Where the process guard exists, and with it the MCP servers. */
 export function supportedPlatform(platform: NodeJS.Platform) {
   return platform === 'darwin' || platform === 'linux';
 }
@@ -16,7 +16,7 @@ export function sessionCapabilities(engineKind: AgentSessionProvider['kind'], en
     throw new IsolationRequirementError(engineKind, 'Unsupported platform.');
   return {
     engineKind, engineVersion: engineVersion || 'unknown', platform,
-    access: input.knowledgeReview ? 'none' : input.readOnlyRoots?.length ? 'limited' : 'full',
+    access: input.knowledgeReview ? 'none' : 'full',
     steer: true, interactiveApproval: true,
   };
 }

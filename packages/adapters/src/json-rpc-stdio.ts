@@ -3,7 +3,7 @@ import { createInterface, type Interface as ReadlineInterface } from 'node:readl
 import type { Readable, Writable } from 'node:stream';
 import type { EngineKind, NativeRequestId } from '@agora/protocol';
 import { AdapterRpcError } from './contract.js';
-import { guardedProcess, providerInvocation, type WriteLimit } from './process-guard.js';
+import { providerInvocation } from './process-guard.js';
 import { asRecord, isNativeRequestId, requestKey, toErrorMessage } from './protocol-utils.js';
 
 export type JsonObject = Record<string, unknown>;
@@ -33,12 +33,11 @@ export type SpawnFunction = (command: string, args: readonly string[], options: 
 export type WireFormat = 'json-rpc' | 'claude-stream';
 
 /**
- * The engine of a session. It runs with everything the user may do, unless `limit` keeps it from writing somewhere: then
- * it starts behind the process guard, as the other processes that Agora starts always do.
+ * The engine of a session. It runs directly with everything the user may do; other processes that Agora starts (such as
+ * quota or model probes) start behind the process guard.
  */
 export interface SessionEngine {
   readonly kind: EngineKind;
-  readonly limit?: WriteLimit;
   /** Codex alone: the permissions of a knowledge review, which only thinks. */
   readonly profile?: { readonly name: string; readonly definition: string };
 }
@@ -90,7 +89,7 @@ export class JsonRpcStdioTransport {
       options.spawnFn ??
       ((command, args, spawnOpts) => nodeSpawn(command, args, spawnOpts) as unknown as ChildProcess);
 
-    const { kind, limit, profile } = options.engine ?? {};
+    const { kind, profile } = options.engine ?? {};
     if (kind==='agy-acp' && (options.args[0]!=='acp' ||
         (!options.spawnFn && !options.args.some(a=>a.startsWith('--cli_dir_name=agora-session-')))))
       throw new Error('Expected a managed AGY session');
@@ -105,8 +104,8 @@ export class JsonRpcStdioTransport {
     }
     const args = !profile ? options.args : [...options.args, '-c', 'permissions.' + profile.name + '=' + profile.definition,
       '-c', 'default_permissions=' + JSON.stringify(profile.name)];
-    const invocation = limit || !(kind || options.spawnFn)
-      ? providerInvocation(options.command, args, { endWithGuard: true, limit }) : { command: options.command, args };
+    const invocation = !(kind || options.spawnFn)
+      ? providerInvocation(options.command, args, { endWithGuard: true }) : { command: options.command, args };
     this.child = spawnFn(invocation.command, invocation.args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
@@ -328,9 +327,7 @@ export class JsonRpcStdioTransport {
       }
     };
     ignore(() => this.child.stdin?.end());
-    // Behind the guard the engine itself gets the signal, so that it can end its commands and save its session.
-    const { pid } = this.child, inner = this.options.engine?.limit && pid !== undefined ? guardedProcess(pid) : pid;
-    ignore(() => inner !== undefined && inner !== pid ? process.kill(inner, 'SIGTERM') : this.child.kill('SIGTERM'));
+    ignore(() => this.child.kill('SIGTERM'));
 
     const graceTimer = setTimeout(() => {
       if (!this.exited) ignore(() => this.child.kill('SIGKILL'));

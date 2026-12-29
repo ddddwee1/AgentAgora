@@ -104,7 +104,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     ] as const;
     // On Linux the process guard rests on a program and kernel settings that a system may lack.
     const sandbox = sandboxIssue();
-    if (platform === 'linux') check('sandbox.bubblewrap', sandbox ? 'error' : 'ok', sandbox ?? '可用。本机 MCP 服务和限定写入范围的任务由它隔离。');
+    if (platform === 'linux') check('sandbox.bubblewrap', sandbox ? 'error' : 'ok', sandbox ?? '可用。本机 MCP 服务由它隔离。');
     let found = 0;
     for (const { bin, kind, label } of engines) {
       const name = 'engine.' + kind;

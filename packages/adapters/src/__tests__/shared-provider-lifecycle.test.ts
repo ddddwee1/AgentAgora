@@ -470,10 +470,10 @@ describe('Phase 1 review contract edge cases', () => {
     const input = sessionInput('/opt/proj-a');
     for (const engineVersion of ['0.1.0', '1.5.9999', '12.0.0-preview.3', 'nightly', 'unknown'])
       expect(sessionCapabilities('agy-acp', engineVersion, input, 'linux')).toMatchObject({ engineVersion, access: 'full' });
-    expect(sessionCapabilities('codex-app-server', '', { ...input, readOnlyRoots: ['/opt'] }, 'darwin'))
-      .toMatchObject({ engineVersion: 'unknown', access: 'limited' });
+    expect(sessionCapabilities('codex-app-server', '', input, 'darwin'))
+      .toMatchObject({ engineVersion: 'unknown', access: 'full' });
     expect(sessionCapabilities('claude-code', '2.0.0', { ...input, knowledgeReview: true }, 'linux').access).toBe('none');
-    // Without the process guard nobody could keep a limit or guard an MCP server.
+    // Without the process guard nobody could guard an MCP server.
     expect(() => sessionCapabilities('claude-code', '2.0.0', input, 'win32')).toThrow(IsolationRequirementError);
     expect(() => sessionCapabilities('claude-code', '2.0.0', { ...input, cwd: 'relative' }, 'linux')).toThrow(IsolationRequirementError);
   });
@@ -735,22 +735,21 @@ const sessionInput = (cwd = '/opt/agora-ws/proj-a') => ({
 });
 
 for (const engine of engines) {
-  it(engine.name + ' starts behind the guard, with its servers, for a task that may write less than the project', async () => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-limited-')));
+  it(engine.name + ' starts directly with full access while keeping stdio MCP servers behind the guard', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-full-')));
     onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
     const { spawnFn, connections } = createFakeSpawn(engine.reply);
     const adapter = engine.create(spawnFn);
     const input = { ...sessionInput(dir), mcpServers: [{ name: 'agora', transport: 'stdio' as const, command: 'node', args: ['bridge.js'], env: {} }] };
-    for (const readOnlyRoots of [undefined, [dir]]) {
-      const { capabilities } = await adapter.openSession(readOnlyRoots ? { ...input, readOnlyRoots } : input);
-      const { command, args, received } = connections.at(-1)!;
-      expect(capabilities.access).toBe(readOnlyRoots ? 'limited' : 'full');
-      expect(/(?:bwrap|sandbox-exec)$/.test(command)).toBe(!!readOnlyRoots);
-      expect(args.join(' ').includes(dir)).toBe(!!readOnlyRoots);
-      // macOS allows no second guard inside the first, and none is needed there.
-      expect(JSON.stringify(received).includes('"command":"node"')).toBe(!!readOnlyRoots);
-      await adapter.closeSession('host');
+    const { capabilities } = await adapter.openSession(input);
+    const { command, received } = connections.at(-1)!;
+    expect(capabilities.access).toBe('full');
+    expect(/(?:bwrap|sandbox-exec)$/.test(command)).toBe(false);
+    expect(JSON.stringify(received)).not.toContain('"command":"node"');
+    if (process.platform === 'linux' || process.platform === 'darwin') {
+      expect(JSON.stringify(received)).toMatch(/bwrap|sandbox-exec/);
     }
+    await adapter.closeSession('host');
   });
 
   describe(engine.name + ' process failures', () => {

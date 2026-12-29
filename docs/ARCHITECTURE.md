@@ -284,8 +284,8 @@ Chief 对整体交付负责，成员负责当前任务和验证。成员按用�
 
 - AGY 对内置的 Agora 角色工具设置 `eagerMcpServers`，在新建或恢复会话时直接声明工具。其他 MCP 服务仍由引擎决定加载方式。AGY 使用独立设置，协商 ACP 协议，检查系统指令追加能力及所需权限模式。生成结束时先处理取消和错误。回复是完整的 AGY 错误提示、末行是 AGY 固定格式的配额通知，或终止状态不是 `end_turn` 时，按失败结算。通知之前的正文照常保存。HTTP 400 参数错误会使对应的原生会话失效，保留其他任务的检查点，等待用户自行重发。
 - AGY 输出流关闭时立即拒绝未完成的 RPC。插话回执未到且无在途工具时，连续 15 分钟无进展也会终止本地等待。两种情形均按结果未知处理。进程停止和插话送达需分别核实。
-- 会话的权限记在能力字段 `access`，分三档。`full` 是普通会话，引擎自带的沙箱关闭，命令和文件工具拥有本机账号权限。`limited` 用于工作目录不是项目根目录的任务，即 `repoWrite: false` 的临时目录和 `scopeDir`。引擎同样放开，整个引擎进程由 Agora 隔离，见下一条。`none` 用于知识复盘，引擎不提供工具。`SessionRegistry` 决定哪些目录只读（`readOnlyRoots`）：项目目录、仓库顶层和仓库的 Git 目录（链接工作树的 Git 目录在别处）。主目录及其上级不在其内，引擎自己的状态也存在主目录里。只读目录变化时重建会话。
-- 隔离由 `process-guard.ts` 实现，macOS 上用 `sandbox-exec`，Linux 上用 `bwrap`。它把只读目录之外的一切留给进程，只隐藏 Agora 的敏感路径。`bwrap` 把数据目录换成只读的空目录，再挂回其中不受保护的部分，运行期间新建或替换的敏感文件同样不可见。用户命名空间里 root 拥有的文件显示为 `nobody`，OpenSSH 因此拒绝读取 `/etc/ssh/ssh_config.d` 中的设置并退出，隔离层用空目录盖住它。停止时信号发给隔离层里的引擎，让它来得及收尾。`full` 会话里每个 stdio MCP 进程各自隔离。`limited` 会话里它们随引擎一起隔离，不再嵌套，`sandbox-exec` 也不支持嵌套。
+- 会话的权限记在能力字段 `access`。普通成员会话（包括带 `scopeDir` 或 `repoWrite: false` 的 worker）统一为 `full`，引擎自带的沙箱关闭，引擎进程也不再包进 `bwrap`/`sandbox-exec`，命令和文件工具直接拥有本机账号权限（可直接访问 NPU/GPU、conda、Docker 和 SSH）。`none` 用于知识复盘，引擎不提供工具。（协议仍兼容旧日志中的 `limited`。）`scopeDir` 与 `repoWrite: false` 仍通过工作目录、写锁调度、`agora_commit` 范围校验和系统提示区分。
+- 隔离由 `process-guard.ts` 实现，macOS 上用 `sandbox-exec`，Linux 上用 `bwrap`，仅用于隔离本地 stdio MCP 服务以及查询型号/额度的辅助进程，不包装成员引擎本身。它隐藏 Agora 的敏感路径，`bwrap` 把数据目录换成只读的空目录，再挂回其中不受保护的部分，运行期间新建或替换的敏感文件同样不可见。每个 stdio MCP 进程各自隔离。
 - AGY 使用独立配置，关闭默认自定义项。会话设置为 `toolPermission: always-proceed`、`enableTerminalSandbox: false` 和 `allowNonWorkspaceAccess: true`，启动时不带 `--sandbox`，ACP 模式为 `default`，引擎不提供该模式时拒绝会话。知识复盘改用 `strict`，并用拒绝规则关掉命令、文件、网页读取和 MCP。规则名必须是 AGY 定义的名称，写错的规则会被它忽略。网页搜索没有对应的规则，复盘中一旦出现工具事件，本次结果作废。工具服务端始终检查角色和任务。工具之后出现新的正文时，前一段进度单独保存，最后一段作为交付文本。
 - Claude Code 以 stream-json 控制协议驱动本机的 `claude -p`，使用本机登录。会话不加载任何设置文件，设置全部由 `initialize` 传入：关闭原生沙箱，把全部内置工具和 Agora 的 MCP 服务写进允许规则。权限模式用 `default`，因为 Claude Code 在 root 账号下拒绝以 `bypassPermissions` 启动。所选型号须在引擎目录中，否则拒绝启动。引擎改动自己的设置、Git 内部文件和 shell 启动文件前仍经 `can_use_tool` 询问，由 Agora 自动答复，答复在对应的工具结果返回后才算送达。Bash 申请缺少命令时拒绝，拒绝后不重放。`AskUserQuestion` 不进允许规则，提问因此总会到达并转为用户输入。Agora 角色工具在会话开始时加载，其他 MCP 配置不生效。项目的 CLAUDE.md 由适配器读入附加说明，链接的实际位置须在仓库内。子进程去掉外层 Claude Code 会话的环境变量，并关闭自动记忆。Daemon 启动时也从自身环境去掉这些变量，其他引擎、Git 和成员的命令都不再继承。失败按引擎给出的错误类别区分登录失效、额度上限（带恢复时间）、型号不可用和服务繁忙，提示文字由适配器给出，不转述 API 原文。重试中报告的错误在引擎随后成功回复时清除，不会把之后无关的失败误判为额度上限。
 - Codex app-server 的会话以 `danger-full-access` 和 `never` 审批策略建立，建连时核对应答确认的权限和审批策略，不匹配即拒绝会话。知识复盘改用临时命名权限，继承 `:read-only`，断网，受保护路径及其实际位置设为 `deny`，并关闭命令和网页工具。协议初始化声明 `experimentalApi`，复盘会话和其中每次 `turn/start` 指定同一个权限名，建连时核对配置名、继承来源、实际根目录、网络和文件权限。启动时禁用钩子和插件，根据 `config/read` 禁用任务以外的 MCP 服务，配置响应不记入协议跟踪。`turn/interrupt` 不会结束正在运行的命令，因此轮次中断后再请求 `thread/backgroundTerminals/clean`，得到答复才报告取消，此时写锁才可以释放。只有状态为 `completed` 的轮次算作回答。失败原因取自 `codexErrorInfo`，据此区分配额、型号不可用、上下文超限、服务繁忙和登录失效，缺少时才参考错误文字。查询 Claude 型号和各引擎额度的进程也由 `process-guard.ts` 隔离。
@@ -295,7 +295,7 @@ Chief 对整体交付负责，成员负责当前任务和验证。成员按用�
 
 **本机连接**。Daemon 的套接字对同一系统用户开放。Daemon 为每个连接指定一个随机文件名，客户端在 `operator/` 目录创建该文件后，这个连接才能代表用户操作。文件名只对提出它的连接有效，核对后立即删除。未验证的连接只能调用 `daemon.ping`，或凭成员令牌调用 `mcp.*`。升级期间，0.22.3 及更早的升级进程可以凭升级编号激活或停止它启动的候选版本。
 
-隔离层里的进程看不到 `operator/`，限定写入范围的成员和 MCP 服务因此不能代表用户操作。普通成员的命令拥有本机账号权限，不在这道边界之内。为防止误操作，引擎的环境带有 `AGORA_MEMBER_OF`，值为所属 Agora 的主目录，由成员的命令继承。`agora` 要操作的主目录与它相同时拒绝执行，`help`、`doctor`、`upgrade status` 和带 `--background` 的升级除外。成员开发 Agora 时使用独立的 `AGORA_HOME`，不受影响。
+隔离层里的进程看不到 `operator/`，本机 stdio MCP 服务因此不能代表用户操作。所有成员的命令均直接拥有本机账号权限，不在这道边界之内。为防止误操作，引擎的环境带有 `AGORA_MEMBER_OF`，值为所属 Agora 的主目录，由成员的命令继承。`agora` 要操作的主目录与它相同时拒绝执行，`help`、`doctor`、`upgrade status` 和带 `--background` 的升级除外。成员开发 Agora 时使用独立的 `AGORA_HOME`，不受影响。
 
 工作区采用自主协作，所有会话都可联网。同一目录的不同目标由写锁协调，评审者不改源码由任务说明约束，远端写入边界由远端账号控制。
 

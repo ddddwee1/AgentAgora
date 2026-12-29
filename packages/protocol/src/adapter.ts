@@ -57,7 +57,7 @@ export type McpServerSpec = z.infer<typeof McpServerSpecSchema>;
 export const EffectiveSessionCapabilitiesSchema = z.object({
   engineKind: EngineKindSchema,
   ...nonempty('engineVersion', 'platform'),
-  /** `full`: whatever the user may do. `limited`: the same, except that the rest of the project stays as it is. `none`: only thinks. */
+  /** `full`: whatever the user may do. `limited`: legacy value from older sessions. `none`: only thinks. */
   access: z.enum(['full', 'limited', 'none']),
   steer: z.boolean(),
   interactiveApproval: z.boolean(),

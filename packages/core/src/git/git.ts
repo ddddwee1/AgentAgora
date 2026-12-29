@@ -151,12 +151,6 @@ function commonGitDir(gitDir: string): string {
   try { return resolve(gitDir, readFileSync(join(gitDir, 'commondir'), 'utf8').trim()); } catch { return gitDir; }
 }
 
-/** The folders of the repository that holds `dir`: its work tree, and its Git folder, which may lie elsewhere. */
-export function repositoryFolders(dir: string): string[] {
-  const known = knownRepository(dir);
-  return known ? [known.top, commonGitDir(known.gitDir)] : [];
-}
-
 /**
  * `status` and `diff` look into each submodule for changes by starting another Git there, which takes the settings of
  * whatever repository the submodule's `.git` names: one a member may have put there, with a filter that runs a program.

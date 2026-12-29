@@ -16,8 +16,6 @@ export interface OpenSessionInput {
   readonly effort?: import('@agora/protocol').ReasoningEffort;
   readonly systemPrompt: string;
   readonly mcpServers: readonly McpServerSpec[];
-  /** Folders the session must not change, except for `cwd`. Set when the task may write less than the whole project. */
-  readonly readOnlyRoots?: readonly string[];
   /** Set only for the daemon's role-checked stdio bridge, never for a supplied MCP configuration. */
   readonly autoApproveDelivery?: boolean;
   /** One isolated synthesis turn. No project, MCP server, native grants or resumed session. */
