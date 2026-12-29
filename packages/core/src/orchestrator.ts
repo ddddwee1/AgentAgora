@@ -914,7 +914,7 @@ export class AgoraOrchestrator {
   }
 
   /**
-   * An engine asks before it leaves its sandbox, say. Nobody waits for a person: the operation is allowed once. Where only
+   * An engine may still ask, as before it changes a Git hook. Nobody waits for a person: the operation is allowed once. Where only
    * a lasting permission is on offer the answer is no, so that no rule enters the engine's own profile.
    */
   private async handleToolApproval(hostSessionId: string, execution: Record<string, unknown>,
@@ -1175,7 +1175,6 @@ function approvalText(event: Extract<AgoraEvent, { type: 'approval.requested' }>
   const clip = (text: string, size: number) => text.length > size ? text.slice(0, size - 1) + '…' : text;
   // The command is kept whole, the engine's own words short.
   return [main,
-    event.outsideSandbox && '执行范围 沙箱外，使用本机账号权限',
     main !== title && title !== 'Run command: ' + main && '说明 ' + clip(title, 400),
     event.cwd && !title.includes(event.cwd) && '目录 ' + clip(event.cwd, 400),
     event.reason && event.reason !== title && '理由 ' + clip(event.reason, 800),

@@ -5,7 +5,7 @@ import type { AgentPrincipal, AgoraEvent } from '@agora/protocol';
 import { describe, expect, it, vi } from 'vitest';
 import { AgyAcpAdapter } from '../agy/agy-adapter.js';
 import { createAgyUpdateTracker, mapAcpSessionUpdateToEvents } from '../agy/agy-event-mapper.js';
-import { AdapterCapabilityError, IsolationRequirementError } from '../contract.js';
+import { AdapterCapabilityError } from '../contract.js';
 import { createFakeSpawn, guarded } from './fake-stdio-process.js';
 
 function makePrincipal(cwd = '/tmp/proj-b'): AgentPrincipal {
@@ -35,9 +35,6 @@ const VALID_AGY_INIT = {
   },
 };
 
-/** What commands may read, and write besides the project, only by rule on Linux. */
-const shown = process.platform !== 'linux' ? [] : ['read_file(*)', 'write_file(' + (process.env.XDG_CACHE_HOME || join(homedir(), '.cache')) + ')'];
-
 describe('AgyAcpAdapter contract tests', () => {
   it('distinguishes ACP completion from the command outcome and ignores output that resembles metadata',()=>{
     const tracker=createAgyUpdateTracker();
@@ -57,11 +54,11 @@ describe('AgyAcpAdapter contract tests', () => {
     expect(finish('f',{exit_code:1},'execute','cancelled')).toMatchObject({status:'cancelled'});
     expect(send({sessionUpdate:'tool_call_update',toolCallId:'a',status:'completed'})).toEqual([]);
   });
-  it('disables tools in the isolated profile for knowledge review',async()=>{
+  it('denies a knowledge review every tool that a rule can name, and asks for the rest',async()=>{
     const {spawnFn,connections}=createFakeSpawn((conn,msg)=>{
       const send=(result:object)=>conn.send({jsonrpc:'2.0',id:msg.id,result});
       if(msg.method==='initialize') send(VALID_AGY_INIT);
-      if(msg.method==='session/new') send({sessionId:'review',modes:{currentModeId:'auto'}});
+      if(msg.method==='session/new') send({sessionId:'review',modes:{currentModeId:'default'}});
       if(msg.method==='session/close') send({});
     });
     const adapter=new AgyAcpAdapter({spawnFn,isolateSettingsProfile:true});
@@ -71,8 +68,9 @@ describe('AgyAcpAdapter contract tests', () => {
     try {
       const profile=connections[0]!.args.find(a=>a.startsWith('--cli_dir_name='))!.split('=')[1]!;
       const settings=JSON.parse(readFileSync(join(homedir(),'.gemini','antigravity-cli',profile,'settings.json'),'utf8'));
-      expect(settings.permissions).toEqual({allow:[],deny:expect.arrayContaining([
-        'run_command(*)','read_file(*)','write_file(*)','read_url(*)','mcp(*)'])});
+      // These are the names in the documentation of AGY. It passes over a rule with another name without a word.
+      expect(settings).toMatchObject({toolPermission:'strict',allowNonWorkspaceAccess:false,permissions:{allow:[],
+        deny:['command(*)','read_file(*)','write_file(*)','read_url(*)','execute_url(*)','mcp(*)']}});
     } finally {await adapter.closeSession('review');}
   });
 
@@ -81,7 +79,7 @@ describe('AgyAcpAdapter contract tests', () => {
       const send = (result: object) => conn.send({ jsonrpc: '2.0', id: msg.id, result });
       if (msg.method === 'initialize') send({ ...VALID_AGY_INIT, agentInfo: { version } });
       if (msg.method === 'session/new' || msg.method === 'session/resume')
-        send({sessionId: 'session', modes: { currentModeId: 'auto' }});
+        send({sessionId: 'session', modes: { currentModeId: 'default' }});
       if (msg.method === 'session/close') send({});
     });
     const adapter = new AgyAcpAdapter({spawnFn,isolateSettingsProfile:true});
@@ -96,23 +94,18 @@ describe('AgyAcpAdapter contract tests', () => {
           {transport:'stdio',name:'other',command:'node',args:['extra'],env:{}},
         ],
       });
-      expect(opened.capabilities).toMatchObject({ engineVersion: version ?? 'unknown', verifiedWriteIsolation: 'configured' });
+      expect(opened.capabilities).toMatchObject({ engineVersion: version ?? 'unknown', access: 'full' });
       expect(opened.resumed).toBe(!!resumeNativeSessionId);
       const method = resumeNativeSessionId ? 'session/resume' : 'session/new';
       expect(connections.at(-1)!.received.find(r=>r.method===method)?.params).toMatchObject({
         _meta:{antigravity:{eagerMcpServers:['agora']}},
       });
-      expect(connections.at(-1)!.args).toContain('--sandbox');
       const args = connections.at(-1)!.args;
-      expect(args).not.toContain('--add-dir');
-      expect(args).not.toContain('--dangerously-skip-permissions');
+      expect(args).not.toContain('--sandbox');
       const profile = args.find(a=>a.startsWith('--cli_dir_name='))!.split('=')[1]!;
       const settings = JSON.parse(readFileSync(join(homedir(),'.gemini','antigravity-cli',profile,'settings.json'),'utf8'));
-      expect(settings).toMatchObject({agentMode:'auto',toolPermission:'proceed-in-sandbox',
-        trustedWorkspaces:['/tmp/proj-b'],permissions:{
-          allow:['read_url(*)',...shown,'read_file(/tmp/other-project)','mcp(agora/*)'], deny:expect.arrayContaining([expect.stringContaining('/operator)'),expect.stringContaining('/libraries.yaml)')]),
-        }});
-      expect(settings.permissions.deny.join()).not.toContain('/tmp/proj-b');
+      expect(settings).toEqual({agentMode:'',toolPermission:'always-proceed',enableTerminalSandbox:false,
+        allowNonWorkspaceAccess:true,trustedWorkspaces:['/tmp/proj-b'],permissions:{allow:[],deny:[]}});
       await adapter.closeSession('future');
     }
   });
@@ -130,7 +123,7 @@ describe('AgyAcpAdapter contract tests', () => {
     expect(connections[0]!.received.some(m => m.method === 'session/new')).toBe(protocolVersion === 1);
   });
 
-  it('starts no session where AGY hides its automatic mode, as it does when its own sandbox cannot run', async () => {
+  it('starts where AGY hides its automatic mode, as it does when its own sandbox cannot run', async () => {
     // As AGY 1.6.4 answered on a Linux system without user namespaces.
     const offered = ['default', 'accept-edits', 'plan'];
     const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
@@ -138,11 +131,15 @@ describe('AgyAcpAdapter contract tests', () => {
       if (msg.method === 'session/new') conn.send({ id: msg.id, result: { sessionId: 's',
         modes: { currentModeId: 'default', availableModes: offered.map(id => ({ id })) },
         configOptions: [{ id: 'mode', category: 'mode', type: 'select', currentValue: 'default', options: offered.map(value => ({ value })) }] } });
+      if (msg.method === 'session/close') conn.send({ id: msg.id, result: {} });
     });
-    await expect(new AgyAcpAdapter({ spawnFn }).openSession({
+    const adapter = new AgyAcpAdapter({ spawnFn });
+    const opened = await adapter.openSession({
       hostSessionId: 'hidden', principal: makePrincipal(), cwd: '/tmp/proj-b', systemPrompt: '', mcpServers: [],
-    })).rejects.toThrow(IsolationRequirementError);
+    });
+    expect(opened.capabilities.access).toBe('full');
     expect(connections[0]!.received.some(m => String(m.method).startsWith('session/set'))).toBe(false);
+    await adapter.closeSession('hidden');
   });
 
   it('fails fast when AGY ACP server does not advertise _meta.antigravity.systemPrompt.append === true', async () => {
@@ -195,7 +192,7 @@ describe('AgyAcpAdapter contract tests', () => {
               },
             ],
             modes: {
-              currentModeId: 'default',
+              currentModeId: 'auto',
               availableModes: [
                 { id: 'default', name: 'Default' },
                 { id: 'plan', name: 'Plan' },
@@ -232,12 +229,9 @@ describe('AgyAcpAdapter contract tests', () => {
 
     expect(opened.nativeSessionId).toBe('acp-sess-1');
     expect(opened.capabilities.engineVersion).toBe('1.5.30');
-    expect(opened.capabilities.verifiedWriteIsolation).toBe('configured');
-    expect(opened.capabilities.verifiedReadIsolation).toBe('advisory');
 
     const conn = connections[0]!;
     expect(conn.args).toContain('--process-per-session');
-    expect(conn.args).toContain('--sandbox');
 
     const sessionNew = conn.received.find((m) => m.method === 'session/new');
     expect(sessionNew?.params).toEqual({
@@ -252,7 +246,7 @@ describe('AgyAcpAdapter contract tests', () => {
     expect((setModel?.params as Record<string, unknown>)?.value).toBe('gemini-4-neon-medium');
 
     const setMode = conn.received.find((m) => m.method === 'session/set_mode');
-    expect((setMode?.params as Record<string, unknown>)?.modeId).toBe('auto');
+    expect((setMode?.params as Record<string, unknown>)?.modeId).toBe('default');
 
     await adapter.closeSession('agy-1');
   });
@@ -262,7 +256,7 @@ describe('AgyAcpAdapter contract tests', () => {
     const {spawnFn,connections}=createFakeSpawn((conn,msg)=>{
       const respond=(result:object)=>conn.send({jsonrpc:'2.0',id:msg.id,result});
       if(msg.method==='initialize') respond(VALID_AGY_INIT);
-      if(msg.method==='session/new') respond({sessionId:'s',modes:{currentModeId:'auto'}});
+      if(msg.method==='session/new') respond({sessionId:'s',modes:{currentModeId:'default'}});
       if(msg.method==='session/close') respond({});
       if(msg.method==='session/prompt') prompts.push(msg.id);
     });
@@ -316,7 +310,7 @@ describe('AgyAcpAdapter contract tests', () => {
     const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
       const result = (data: object) => conn.send({jsonrpc:'2.0',id:msg.id,result:data});
       if (msg.method==='initialize') result(VALID_AGY_INIT);
-      if (msg.method==='session/new') result({sessionId:'session',modes:{currentModeId:'auto'}});
+      if (msg.method==='session/new') result({sessionId:'session',modes:{currentModeId:'default'}});
       if (msg.method==='session/close') result({});
       if (msg.method==='session/prompt') {
         if (prompts.length) conn.send({jsonrpc:'2.0',id:prompts.at(-1),result:{stopReason:'end_turn',usage:{totalTokens:5}}});
@@ -363,7 +357,7 @@ describe('AgyAcpAdapter contract tests', () => {
     const {spawnFn,connections}=createFakeSpawn((conn,msg)=>{
       const send=(result:object)=>conn.send({jsonrpc:'2.0',id:msg.id,result});
       if(msg.method==='initialize') send(VALID_AGY_INIT);
-      if(msg.method==='session/new') send({sessionId:'session',modes:{currentModeId:'auto'}});
+      if(msg.method==='session/new') send({sessionId:'session',modes:{currentModeId:'default'}});
       if(msg.method==='session/close') send({});
       if(msg.method==='session/prompt'){
         ids.push(msg.id);
@@ -403,7 +397,7 @@ describe('AgyAcpAdapter contract tests', () => {
       if (msg.method === 'initialize') {
         conn.send({ jsonrpc: '2.0', id: msg.id, result: VALID_AGY_INIT });
       } else if (msg.method === 'session/new') {
-        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-sess-2', modes:{currentModeId:'auto'} } });
+        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-sess-2', modes:{currentModeId:'default'} } });
       } else if (msg.method === 'session/prompt') {
         const promptBlocks = ((msg.params as Record<string, unknown>).prompt as Array<{ text: string }>)[0]!.text;
         if (promptBlocks === 'steer note') {
@@ -553,7 +547,7 @@ describe('AgyAcpAdapter contract tests', () => {
       if (msg.method === 'initialize') {
         conn.send({ jsonrpc: '2.0', id: msg.id, result: VALID_AGY_INIT });
       } else if (msg.method === 'session/new') {
-        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-cancel', modes:{currentModeId:'auto'} } });
+        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-cancel', modes:{currentModeId:'default'} } });
       } else if (msg.method === 'session/prompt') {
         promptRpcId = msg.id;
         conn.send({
@@ -610,7 +604,7 @@ describe('AgyAcpAdapter contract tests', () => {
           id: msg.id,
           result: {
             sessionId: 'acp-slug-1',
-            modes: {currentModeId:'auto'},
+            modes: {currentModeId:'default'},
             models: {
               currentModelId: 'gemini-4-neon-high',
               availableModels: [
@@ -651,12 +645,7 @@ describe('AgyAcpAdapter contract tests', () => {
     expect(existsSync(settingsPath)).toBe(true);
 
     const parsedSettings = JSON.parse(readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
-    expect(parsedSettings.toolPermission).toBe('proceed-in-sandbox');
-    expect(parsedSettings.permissions).toEqual({allow:['read_url(*)',...shown],deny:expect.arrayContaining([
-      expect.stringMatching(/^read_file\(.*\/operator\)$/), expect.stringMatching(/^write_file\(.*\/tokens\)$/),
-    ])});
-    expect(parsedSettings.enableTerminalSandbox).toBe(true);
-    expect(parsedSettings.allowNonWorkspaceAccess).toBe(false);
+    expect(parsedSettings.toolPermission).toBe('always-proceed');
 
     const setModel = conn.received.find((m) => m.method === 'session/set_model');
     expect(setModel?.params).toEqual({ sessionId: 'acp-slug-1', modelId: 'gemini-4-hydrogen-low' });
@@ -691,7 +680,7 @@ it.each([
   const {spawnFn} = createFakeSpawn((conn, msg) => {
     const send = (result: object) => conn.send({jsonrpc:'2.0', id:msg.id, result});
     if (msg.method === 'initialize') send(VALID_AGY_INIT);
-    if (msg.method === 'session/new') send({sessionId:'s',modes:{currentModeId:'auto'}});
+    if (msg.method === 'session/new') send({sessionId:'s',modes:{currentModeId:'default'}});
     if (msg.method === 'session/prompt') {
       for (const chunk of [text.slice(0,9),text.slice(9)]) conn.send({
         jsonrpc:'2.0', method:'session/update', params:{sessionId:'s',
@@ -720,7 +709,7 @@ it('normalizes a 400 RPC rejection without relaying its upstream detail', async 
   const {spawnFn} = createFakeSpawn((conn, msg) => {
     const send = (result: object) => conn.send({jsonrpc:'2.0', id:msg.id, result});
     if (msg.method === 'initialize') send(VALID_AGY_INIT);
-    if (msg.method === 'session/new') send({sessionId:'demo',modes:{currentModeId:'auto'}});
+    if (msg.method === 'session/new') send({sessionId:'demo',modes:{currentModeId:'default'}});
     if (msg.method === 'session/prompt') conn.send({jsonrpc:'2.0', id:msg.id,
       error:{code:400,message:'private upstream detail'}});
     if (msg.method === 'session/close') send({});

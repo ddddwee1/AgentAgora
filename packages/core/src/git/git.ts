@@ -1,7 +1,7 @@
 import { conflict } from '../support.js';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 
@@ -14,8 +14,8 @@ const repositoryVariables = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_
 export const GIT_SETTINGS: readonly (readonly [string, string])[] = [
   // File names as they are written, Chinese included. Quoted with octal escapes they were unreadable in messages.
   ['core.quotepath', 'false'],
-  // No hook of the repository runs. A hook is a script of the project, or runs one, and a member may have written it:
-  // it would run outside the member's sandbox, with all the Daemon may reach.
+  // No hook of the repository runs. A hook is a script of the project, or runs one, and a member may have written it: with
+  // one, a member that may write to a single folder would reach the whole project.
   ['core.hooksPath', '/dev/null'],
   // A file system monitor is a program that Git starts. The settings above reach every Git that this one starts, also
   // the one that looks into a submodule with that submodule's settings.
@@ -47,8 +47,9 @@ export function withGitSettings(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 /**
- * Repositories whose Git folder Agora knows from the user's own repository. Git runs in them with that folder named. Left to look for itself, Git would take a `.git` that a member put in
- * the work tree, and the settings of that repository can make Git run programs, outside the member's sandbox.
+ * Repositories whose Git folder Agora knows from the user's own repository. Git runs in them with that folder named. Left
+ * to look for itself, Git would take a `.git` that a member put in the work tree, and the settings of that repository can
+ * make Git run programs, past the limit on what the member may write.
  */
 const repositories = new Map<string, string>();
 
@@ -148,6 +149,12 @@ function checkedOut(dir: string, listing: string): string[] {
 /** The common folder of a repository: it holds the folders of the linked work trees. */
 function commonGitDir(gitDir: string): string {
   try { return resolve(gitDir, readFileSync(join(gitDir, 'commondir'), 'utf8').trim()); } catch { return gitDir; }
+}
+
+/** The folders of the repository that holds `dir`: its work tree, and its Git folder, which may lie elsewhere. */
+export function repositoryFolders(dir: string): string[] {
+  const known = knownRepository(dir);
+  return known ? [known.top, commonGitDir(known.gitDir)] : [];
 }
 
 /**
@@ -301,17 +308,6 @@ export async function gitRead(cwd: string, args: string[], signal?: AbortSignal)
  */
 export const ENGINE_SCRATCH = ':(exclude,glob)**/.claude/.cc-writes/**';
 
-/**
- * Whether an untracked file only holds its place. While Claude Code runs a command on Linux, its sandbox keeps an empty
- * file that nobody may write wherever the command must not create one, such as .mcp.json and .claude/settings.json. They
- * go with the command, and are no change of anyone's.
- */
-export function heldBySandbox(path: string): boolean {
-  if (process.platform !== 'linux' || !/(?:^|\/)\.[^/]+(?:\/[^/]+)?$/.test(path)) return false;
-  const stat = lstatSync(path, { throwIfNoEntry: false });
-  return !stat || (stat.isFile() && !stat.size && !(stat.mode & 0o222));
-}
-
 export async function observeCheckout(cwd: string, signal?: AbortSignal) {
   try {
     const raw = await gitRead(cwd, ['status', '--porcelain=v2', '--branch', '--no-ahead-behind',
@@ -325,8 +321,7 @@ export async function observeCheckout(cwd: string, signal?: AbortSignal) {
       // Porcelain v2 keeps paths NUL-delimited, including embedded spaces and newlines.
       const path = /^(?:1 (?:\S+ ){7}|u (?:\S+ ){9}|\? )([\s\S]+)$/.exec(entry)?.[1];
       if (!path || !path.startsWith(prefix)) return null;
-      const name = path.slice(prefix.length);
-      if (!entry.startsWith('? ') || !heldBySandbox(join(cwd, name))) paths.add(name);
+      paths.add(path.slice(prefix.length));
     }
     const branch=records.find(s=>s.startsWith('# branch.head '))?.slice('# branch.head '.length);
     return {head: oid && /^[0-9a-f]{40,64}$/.test(oid) ? oid : undefined, branch, paths};

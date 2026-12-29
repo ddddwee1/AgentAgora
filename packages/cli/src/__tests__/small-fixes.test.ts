@@ -40,12 +40,12 @@ function onlyOnPath(programs: Record<string, string>) {
   vi.stubEnv('PATH', dir);
   return dir;
 }
-/** What the sandboxes need on Linux. */
-const sandbox = { bwrap: 'exit 0', socat: 'exit 0' };
+/** What the process guard needs on Linux. */
+const guard = { bwrap: 'exit 0' };
 
 describe('agora doctor', () => {
   it('fails when no engine is installed, since no member could work', async () => {
-    onlyOnPath(sandbox);
+    onlyOnPath(guard);
     const report = await runDoctor({});
     expect(report.healthy).toBe(false);
     expect(report.checks.find((c) => c.name === 'engine.none')).toMatchObject({ status: 'error' });
@@ -53,37 +53,33 @@ describe('agora doctor', () => {
   });
 
   it('is content with one engine', async () => {
-    onlyOnPath({ ...sandbox, codex: 'echo "test 1.2.3"' });
+    onlyOnPath({ ...guard, codex: 'echo "test 1.2.3"' });
     const report = await runDoctor({});
     expect(report.checks.some((c) => c.name === 'engine.none')).toBe(false);
     expect(report.checks.find((c) => c.name === 'engine.agy-acp')?.status).toBe('warn');
   });
 
-  it.runIf(process.platform === 'linux')('names what the sandboxes lack on Linux, for all engines or for Claude Code alone', async () => {
-    const engines = { codex: 'echo "test 1.2.3"', claude: '[ "$1" = auth ] && echo \'{"loggedIn":true}\' && exit 0\necho "test 1.2.3"' };
+  it.runIf(process.platform === 'linux')('names what the process guard lacks on Linux, without which no member starts', async () => {
+    const engines = { codex: 'echo "test 1.2.3"' };
     const state = async (programs: Record<string, string>) => {
       onlyOnPath(programs);
       const { healthy, checks } = await runDoctor({});
       const of = (name: string) => checks.find((c) => c.name === name)!;
-      return { healthy, sandbox: of('sandbox.bubblewrap'), codex: of('engine.codex-app-server'), claude: of('engine.claude-code') };
+      return { healthy, guard: of('sandbox.bubblewrap'), codex: of('engine.codex-app-server') };
     };
     const none = await state(engines);
-    expect(none).toMatchObject({ healthy: false, sandbox: { status: 'error' }, codex: { status: 'error' }, claude: { status: 'error' } });
-    expect(none.sandbox.detail).toContain('sudo apt install bubblewrap');
-    const refused = await state({ ...engines, ...sandbox, bwrap: 'echo "bwrap: No permissions to create new namespace" >&2; exit 1' });
+    expect(none).toMatchObject({ healthy: false, guard: { status: 'error' }, codex: { status: 'error', metadata: { supported: false } } });
+    expect(none.guard.detail).toContain('sudo apt install bubblewrap');
+    const refused = await state({ ...engines, bwrap: 'echo "bwrap: No permissions to create new namespace" >&2; exit 1' });
     expect(refused).toMatchObject({ healthy: false, codex: { status: 'error' } });
-    expect(refused.sandbox.detail).toContain('No permissions to create new namespace');
-    // The other engines do without it.
-    const socat = await state({ ...engines, bwrap: sandbox.bwrap });
-    expect(socat).toMatchObject({ healthy: true, sandbox: { status: 'ok' }, codex: { status: 'ok' }, claude: { status: 'warn' } });
-    expect(socat.claude.detail).toContain('sudo apt install socat');
-    expect(await state({ ...engines, ...sandbox })).toMatchObject({ healthy: true, codex: { status: 'ok' }, claude: { status: 'ok' } });
+    expect(refused.guard.detail).toContain('No permissions to create new namespace');
+    expect(await state({ ...engines, ...guard })).toMatchObject({ healthy: true, guard: { status: 'ok' }, codex: { status: 'ok' } });
   });
 });
 
 describe('agora doctor and Claude Code', () => {
   it('warns about a Claude Code that is installed but signed out, and names no account', async () => {
-    onlyOnPath({ ...sandbox, claude: '[ "$1" = auth ] && echo \'{"loggedIn":false,"authMethod":"none","email":"someone@example.invalid"}\' && exit 1\necho "2.1.358 (Claude Code)"' });
+    onlyOnPath({ ...guard, claude: '[ "$1" = auth ] && echo \'{"loggedIn":false,"authMethod":"none","email":"someone@example.invalid"}\' && exit 1\necho "2.1.358 (Claude Code)"' });
     const report = await runDoctor({});
     const claude = report.checks.find((c) => c.name === 'engine.claude-code');
     expect(claude).toMatchObject({ status: 'warn', metadata: { detected: '2.1.358', loggedIn: false, authMethod: 'none' } });
@@ -92,7 +88,7 @@ describe('agora doctor and Claude Code', () => {
   });
 
   it('warns that a sign-in kept in the settings file does not reach members, naming no value', async () => {
-    const dir = onlyOnPath({ ...sandbox, claude: '[ "$1" = auth ] && echo \'{"loggedIn":true,"authMethod":"apiKeyHelper"}\' && exit 0\necho "2.1.358 (Claude Code)"' });
+    const dir = onlyOnPath({ ...guard, claude: '[ "$1" = auth ] && echo \'{"loggedIn":true,"authMethod":"apiKeyHelper"}\' && exit 0\necho "2.1.358 (Claude Code)"' });
     const config = join(dir, 'config');
     mkdirSync(config);
     const secret = 'sk-' + Math.random().toString(36).slice(2);

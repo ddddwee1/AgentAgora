@@ -1,5 +1,5 @@
 import { cliModelCatalog } from '../model-catalog.js';
-import { codexProfile, codexRoots, codexMcpConfig, confirmCodexProfile } from './permissions.js';
+import { codexMcpConfig, confirmCodexAccess, NO_TOOLS, reviewProfile } from './permissions.js';
 import type {
   AgoraEvent,
   ApprovalDecision,
@@ -10,13 +10,13 @@ import type {
 import {
   AdapterRpcError,
   AdapterCapabilityError,
-  IsolationRequirementError,
   type ApprovalDeliveryResult,
   type CancelTurnResult,
   type OpenSessionInput,
   type StartTurnInput,
   type SteerTurnResult,
 } from '../contract.js';
+import { sessionCapabilities } from '../isolation.js';
 import type { JsonObject, JsonRpcStdioTransport } from '../json-rpc-stdio.js';
 import { asNonEmptyString, asRecord, isNativeRequestId, requestKey, toErrorMessage } from '../protocol-utils.js';
 import {
@@ -89,7 +89,8 @@ interface ActiveCodexTurn extends StdioActiveTurn {
 }
 
 interface CodexSessionState extends StdioSessionState<ActiveCodexTurn, PendingCodexRequest> {
-  readonly permissions: string;
+  /** The profile of a knowledge review. */
+  readonly permissions?: string;
   readonly effort?: import('@agora/protocol').ReasoningEffort;
   readonly model?: string;
   readonly completedNativeTurnIds: Set<string>;
@@ -194,7 +195,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
       command: this.options.command ?? 'codex',
       args: ['app-server', '--listen', 'stdio://', ...(this.options.extraArgs ?? []),
         '--disable', 'hooks', '--disable', 'plugins'],
-      nativeSandbox: {engine:this.kind,...codexProfile(input.knowledgeReview)},
+      ...(input.knowledgeReview ? { profile: reviewProfile() } : {}),
       includeJsonRpcVersionField: false,
     };
   }
@@ -208,25 +209,19 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
     const initRaw = await transport.request<JsonObject>('initialize', { clientInfo: this.clientInfo(), capabilities: { experimentalApi: true } }, { signal });
     transport.notify('initialized', {});
 
-    const capabilities = this.evaluateStdioIsolation(
-      input,
-      cwd,
-      extractCodexVersionFromUserAgent(asRecord(initRaw)?.userAgent),
-    );
-    const permissions = transport.codexProfileName;
-    if (!permissions) throw new IsolationRequirementError(this.kind, 'Missing native Codex permissions profile.');
-    const runtimeWorkspaceRoots = codexRoots(input, cwd);
-    const mcpConfig = await codexMcpConfig(input, cwd, transport, signal);
+    const capabilities = sessionCapabilities(this.kind, extractCodexVersionFromUserAgent(asRecord(initRaw)?.userAgent), input);
+    const permissions = transport.profileName;
+    const config = { ...await codexMcpConfig(input, cwd, transport, signal), ...(permissions ? NO_TOOLS : {}) };
     const threadMethod = input.resumeNativeSessionId ? 'thread/resume' : 'thread/start';
     const threadResp = await transport.request<JsonObject>(
       threadMethod,
       {
         cwd,
-        permissions, runtimeWorkspaceRoots,
+        ...(permissions ? { permissions, runtimeWorkspaceRoots: [cwd] } : { sandbox: 'danger-full-access' }),
         approvalPolicy: 'never',
         developerInstructions: input.systemPrompt,
         ...(input.model ? { model: input.model } : {}),
-        ...(mcpConfig ? { config: mcpConfig } : {}),
+        ...(Object.keys(config).length ? { config } : {}),
         ...(input.resumeNativeSessionId ? { threadId: input.resumeNativeSessionId } : {}),
       },
       { signal },
@@ -238,14 +233,14 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
     const returnedId = asNonEmptyString(asRecord(asRecord(threadResp)?.thread)?.id);
     if (!returnedId) throw new AdapterCapabilityError(this.kind, `Codex ${threadMethod} response did not return thread.id`);
 
-    confirmCodexProfile(threadResp, permissions, runtimeWorkspaceRoots,input.knowledgeReview);
+    confirmCodexAccess(threadResp, cwd, permissions);
 
     return {
       resumed: Boolean(input.resumeNativeSessionId && returnedId === input.resumeNativeSessionId),
       session: {
         nativeSessionId: returnedId,
         capabilities,
-        permissions,
+        ...(permissions ? { permissions } : {}),
         ...(typeof threadResp.model === 'string' ? { confirmedModel: threadResp.model } : {}),
         ...(input.effort ? { effort: input.effort } : {}),
         ...(input.model ? { model: input.model } : {}),
@@ -293,7 +288,7 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
               input: [{ type: 'text', text: input.prompt }],
               cwd: session.cwd,
               approvalPolicy: 'never',
-              permissions: session.permissions,
+              ...(session.permissions ? { permissions: session.permissions } : {}),
               ...(session.model ? { model: session.model } : {}),
               ...(session.effort ? { effort: session.effort } : {}),
             },
@@ -717,13 +712,17 @@ export class CodexAppServerAdapter extends StdioSessionProviderBase<
       const cancelFlag = active.cancelRequested ? { cancelRequested: true } : {};
 
       if (status === 'interrupted' || status === 'cancelled') {
-        this.finishWith(session.hostSessionId, active, 'turn.cancelled', {
-          reason: status,
-          nativeStatus: status,
-          cancelRequested: active.cancelRequested,
-          ...(finalText ? { finalText } : {}),
-          ...usageField,
-        });
+        // Codex lets a command that was running go on in the background. The terminal event releases the write lock, so it
+        // follows the end of that command. A session that is closed meanwhile settles the turn itself.
+        void session.transport.request('thread/backgroundTerminals/clean', { threadId: session.nativeSessionId })
+          .catch(() => { /* A Codex without this request, or one that is gone. */ })
+          .then(() => active.state !== 'ended' && !session.closing && this.finishWith(session.hostSessionId, active, 'turn.cancelled', {
+            reason: status,
+            nativeStatus: status,
+            cancelRequested: active.cancelRequested,
+            ...(finalText ? { finalText } : {}),
+            ...usageField,
+          }));
       } else if (status !== 'completed') {
         // Only a completed turn is an answer. A status that this version does not know is not one.
         const err = asRecord(turn?.error);

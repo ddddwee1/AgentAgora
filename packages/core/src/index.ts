@@ -23,4 +23,3 @@ export { shareBuild, sharedBuilds } from './runtime/scratch.js';
 export { projectDocument } from './runtime/project-artifacts.js';
 export { collaborate, writeBoardItem, sharedBoard, messageText } from './runtime/collaborate.js';
 export { findSecrets } from './knowledge/secrets.js';
-export { heldBySandbox } from './git/git.js';

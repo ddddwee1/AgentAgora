@@ -7,16 +7,11 @@ import { join } from 'node:path';
 import type { AgentPrincipal, AgoraEvent, McpServerSpec } from '@agora/protocol';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { ClaudeCodeAdapter } from '../claude/claude-adapter.js';
-import { claudeEnvironment, claudeSessionVariables, gitRules, projectInstructions, realTarget, refusal } from '../claude/claude-event-mapper.js';
+import { claudeEnvironment, claudeSessionVariables, projectInstructions } from '../claude/claude-event-mapper.js';
 import { AdapterCapabilityError } from '../contract.js';
 import { type JsonObject } from '../json-rpc-stdio.js';
 import { parseClaudeCatalog, readClaudeModels } from '../model-catalog.js';
-import { protectedProviderPaths } from '../process-guard.js';
 import { createFakeSpawn, type FakeServerConnection, guarded } from './fake-stdio-process.js';
-
-const fileGuard = (paths: string[]) => paths.flatMap(p => [
-  'Read(/'+p+')','Read(/'+p+'/**)','Edit(/'+p+')','Edit(/'+p+'/**)',
-]);
 
 const CWD = '/srv/projects/demo/.agora/worktrees/task-1';
 
@@ -45,7 +40,7 @@ function claudeCli(then: Responder = () => {}, init: JsonObject = {}) {
   return createFakeSpawn((conn, msg) => {
     if (msg.type === 'control_request' && (msg.request as JsonObject)?.subtype === 'initialize') {
       conn.send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {
-        claude_code_version: '2.1.358', sandbox_enabled: true, models: MODELS,
+        claude_code_version: '2.1.358', models: MODELS,
         account: { email: 'someone@example.invalid', subscriptionType: 'Claude Max' }, ...init,
       } } });
       return;
@@ -68,6 +63,9 @@ const reply = (conn: FakeServerConnection, text: string) => {
   conn.send({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }],
     usage: { input_tokens: 2, cache_creation_input_tokens: 100, cache_read_input_tokens: 2000, output_tokens: 30 } }, parent_tool_use_id: null });
 };
+/** Every tool runs without asking. Only a question to the user has to reach Agora. */
+const FULL_ACCESS = { sandbox: { enabled: false }, permissions: {
+  allow: ['Bash', 'Read', 'Edit', 'Write', 'NotebookEdit', 'WebSearch', 'WebFetch', 'mcp__agora'] } };
 const isUser = (msg: JsonObject) => msg.type === 'user';
 const text = (msg: JsonObject) => String((msg.message as JsonObject)?.content ?? '');
 
@@ -118,53 +116,27 @@ describe('ClaudeCodeAdapter', () => {
     expect(conn.args.join(' ')).not.toContain(KEY);
     expect(opened.nativeSessionId).toBe(session(conn));
     // The outer session's variables and the Daemon's NODE_OPTIONS stay behind. The user's own choices pass.
-    expect(conn.options.env).toEqual({ PATH: '/usr/bin', HOME: '/srv/home', CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' });
-    const init = conn.received[0]!.request as JsonObject;
-    const protectedPaths = ['/srv/home/.claude/.credentials.json', '/srv/home/.claude/.credentials.json.sealed',
-      '/srv/home/.claude.json', '/srv/home/.claude.json.backup', '/srv/home/.claude/.claude.json', '/srv/home/.claude/.claude.json.backup',
-      '/srv/home/.claude/backups', '/srv/home/.config/anthropic', ...protectedProviderPaths()];
-    expect(init).toMatchObject({
+    expect(conn.options.env).toEqual({ PATH: '/usr/bin', HOME: '/srv/home', CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+      AGORA_MEMBER_OF: expect.any(String) });
+    expect(conn.received[0]!.request).toMatchObject({
       subtype: 'initialize', appendSystemPrompt: 'You are core/a.',
       mcpServers: { agora: { type: 'stdio', ...guarded('/usr/bin/node', 'bridge.js'),
         env: { AGORA_AGENT_TOKEN: KEY }, alwaysLoad: true } },
-      settings: {
-        sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: true, failIfUnavailable: true,
-          network: { allowedDomains: ['*'] },
-          // Credentials are readable, as to Codex, the keychain too: all but the files and variables of Claude Code's own sign-in.
-          credentials: { preset: 'none', envVars: expect.arrayContaining([{ name: 'CLAUDE_CODE_OAUTH_TOKEN', mode: 'deny' },
-            { name: 'ANTHROPIC_API_KEY', mode: 'deny' }]) },
-          filesystem: { allowWrite: [], denyRead: protectedPaths, denyWrite: protectedPaths } },
-        permissions: { allow: ['Read', 'WebSearch', 'WebFetch', 'mcp__agora'], additionalDirectories: [] },
-      },
+      settings: FULL_ACCESS,
     });
-    // The keychain stays open, as to Codex: gh and HTTPS Git sign in from it.
-    expect(JSON.stringify(init.settings)).not.toContain('Keychains');
-    // File tools never write Git's own files, in the copy or below it, and never read the sign-in.
-    expect(((init.settings as JsonObject).permissions as JsonObject).deny).toEqual(['Edit(**/.[gG][iI][tT])', 'Edit(**/.[gG][iI][tT]/**)',
-      'Edit(/' + CWD + '/**/.[gG][iI][tT])', 'Edit(/' + CWD + '/**/.[gG][iI][tT]/**)',
-      ...fileGuard(protectedPaths)]);
     expect(opened).toMatchObject({ confirmedModel: 'claude-opus-5-6', resumed: false,
-      capabilities: { engineKind: 'claude-code', engineVersion: '2.1.358', verifiedWriteIsolation: 'configured', verifiedReadIsolation: 'advisory' } });
+      capabilities: { engineKind: 'claude-code', engineVersion: '2.1.358', access: 'full' } });
     await adapter.closeSession('ws-1:core/a');
   });
 
-  it('resumes a session of a member that may not use Agora on its own, with the same boundaries', async () => {
+  it('resumes a session with the same rights', async () => {
     const { spawnFn, connections } = claudeCli();
     const adapter = new ClaudeCodeAdapter({ spawnFn, env: { HOME: '/srv/home', CLAUDE_CONFIG_DIR: '/srv/claude' } });
-    const opened = await open(adapter, { resumeNativeSessionId: 'f2f6c7f4-0000-4000-8000-000000000001', autoApproveDelivery: false });
+    const opened = await open(adapter, { resumeNativeSessionId: 'f2f6c7f4-0000-4000-8000-000000000001' });
     const conn = connections[0]!;
     expect(conn.args).toEqual(expect.arrayContaining(['--permission-mode', 'default', '--resume', 'f2f6c7f4-0000-4000-8000-000000000001']));
     expect(conn.args).not.toContain('--session-id');
-    const protectedPaths = ['/srv/claude/.credentials.json', '/srv/claude/.credentials.json.sealed',
-      '/srv/home/.claude.json', '/srv/home/.claude.json.backup', '/srv/claude/.claude.json', '/srv/claude/.claude.json.backup',
-      '/srv/claude/backups', '/srv/home/.config/anthropic', ...protectedProviderPaths()];
-    expect((conn.received[0]!.request as JsonObject).settings).toMatchObject({
-      sandbox: { filesystem: { allowWrite: [], denyWrite: protectedPaths, denyRead: protectedPaths },
-        network: { allowedDomains: ['*'] }, credentials: { preset: 'none' } },
-      permissions: { allow: ['Read', 'WebSearch', 'WebFetch'], additionalDirectories: [],
-        deny: ['Edit(**/.[gG][iI][tT])', 'Edit(**/.[gG][iI][tT]/**)', 'Edit(/' + CWD + '/**/.[gG][iI][tT])',
-          'Edit(/' + CWD + '/**/.[gG][iI][tT]/**)', ...fileGuard(protectedPaths)] },
-    });
+    expect((conn.received[0]!.request as JsonObject).settings).toEqual(FULL_ACCESS);
     expect(opened).toMatchObject({ nativeSessionId: 'f2f6c7f4-0000-4000-8000-000000000001', resumed: true });
     await adapter.closeSession('ws-1:core/a');
   });
@@ -179,12 +151,9 @@ describe('ClaudeCodeAdapter', () => {
       'CLAUDE_EFFORT', 'CLAUDE_PID']);
   });
 
-  it('refuses a session without the sandbox, or with a model Claude Code does not offer', async () => {
-    for (const [init, model] of [[{ sandbox_enabled: false }, 'claude-opus-5-6'], [{}, 'claude-unknown-1']] as const) {
-      const { spawnFn } = claudeCli(undefined, init);
-      const adapter = new ClaudeCodeAdapter({ spawnFn, env: {} });
-      await expect(open(adapter, { model })).rejects.toBeInstanceOf(AdapterCapabilityError);
-    }
+  it('refuses a session with a model Claude Code does not offer', async () => {
+    const { spawnFn } = claudeCli();
+    await expect(open(new ClaudeCodeAdapter({ spawnFn, env: {} }), { model: 'claude-unknown-1' })).rejects.toBeInstanceOf(AdapterCapabilityError);
   });
 
   it('streams a reply and ends the turn with its usage', async () => {
@@ -211,16 +180,15 @@ describe('ClaudeCodeAdapter', () => {
     await adapter.closeSession('ws-1:core/a');
   });
 
-  it.each([false, true])('limits Bash approvals to one call, including outside the sandbox (%s)', async outside => {
+  it('hands over a command that Claude Code asks about, and passes on the answer', async () => {
     let decision: JsonObject | undefined;
-    const input = { command: 'ssh build-host uname', description: 'Check the build host',
-      ...(outside && { dangerouslyDisableSandbox: true }) };
+    const input = { command: 'cp check.sh .git/hooks/pre-commit', description: 'Install the hook' };
     const { spawnFn } = claudeCli((conn, msg) => {
       if (isUser(msg)) {
         conn.send({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input }] }, parent_tool_use_id: null });
         conn.send({ type: 'control_request', request_id: 'perm-1', request: { subtype: 'can_use_tool', tool_name: 'Bash',
           input, description: input.description, tool_use_id: 'toolu_1',
-          permission_suggestions: [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'ssh *' }], behavior: 'allow', destination: 'localSettings' }] } });
+          permission_suggestions: [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'cp *' }], behavior: 'allow', destination: 'localSettings' }] } });
         (conn as { uuid?: unknown }).uuid = msg.uuid;
       }
       if (msg.type === 'control_response') {
@@ -231,17 +199,16 @@ describe('ClaudeCodeAdapter', () => {
     });
     const adapter = new ClaudeCodeAdapter({ spawnFn, env: {} });
     await open(adapter);
-    let broad: Promise<string> | undefined;
-    const events = await collect(adapter.startTurn('ws-1:core/a', { turnId: 't1', prompt: 'Check the host.' }), (ev) => {
+    let unknown: Promise<string> | undefined;
+    const events = await collect(adapter.startTurn('ws-1:core/a', { turnId: 't1', prompt: 'Install the hook.' }), (ev) => {
       if (ev.type !== 'approval.requested') return;
-      broad = adapter.respondApproval('ws-1:core/a', ev.ref, 'allow_session');
+      unknown = adapter.respondApproval('ws-1:core/a', ev.ref, { optionId: 'allow_always' });
       void adapter.respondApproval('ws-1:core/a', ev.ref, 'allow_once');
     });
     const approval = events.find((e) => e.type === 'approval.requested');
     expect(approval).toMatchObject({ kind: 'command', command: input.command, summary: input.command, cwd: CWD,
-      options: [{ id: 'allow_once' }, { id: 'deny' }] });
-    expect(!!approval?.outsideSandbox).toBe(outside);
-    expect(await broad).toBe('unmatched_option');
+      options: [{ id: 'allow_once' }, { id: 'allow_session' }, { id: 'deny' }] });
+    expect(await unknown).toBe('unmatched_option');
     expect(decision).toEqual({ behavior: 'allow', updatedInput: input });
     expect(events.filter((e) => e.type.startsWith('tool.'))).toMatchObject([
       { type: 'tool.started', toolCallId: 'toolu_1', toolName: 'Bash', source: 'native' },
@@ -284,7 +251,7 @@ describe('ClaudeCodeAdapter', () => {
     await adapter.closeSession('ws-1:core/a');
   });
 
-  it('refuses missing Bash commands and unsafe edits, and lets the session use the proxy', async () => {
+  it('keeps a lasting answer to the tool that asked and to the session, and refuses a command it cannot show', async () => {
     const answers = new Map<unknown, JsonObject>();
     const ask = (conn: FakeServerConnection, id: string, tool: string, input: JsonObject, suggestions: JsonObject[] = []) =>
       conn.send({ type: 'control_request', request_id: id, request: { subtype: 'can_use_tool', tool_name: tool, input,
@@ -292,73 +259,30 @@ describe('ClaudeCodeAdapter', () => {
     let turn: string | undefined;
     const { spawnFn } = claudeCli((conn, msg) => {
       if (isUser(msg)) {
-        ask(conn, 'a', 'Write', { file_path: '/srv/elsewhere.txt', content: 'x' });
-        ask(conn, 'b', 'SandboxNetworkAccess', { host: 'example.com' }, [{ type: 'addRules', behavior: 'allow', destination: 'localSettings',
-          rules: [{ toolName: 'SandboxNetworkAccess', ruleContent: 'example.com' }] },
-          { type: 'addRules', behavior: 'allow', rules: [{toolName:'Bash',ruleContent:'ssh *'}] }]);
-        ask(conn, 'c', 'Edit', { file_path: CWD + '/src/a.ts', old_string: 'a', new_string: 'b' });
-        ask(conn, 'd', 'Bash', { command: '  ', description: 'Check host', dangerouslyDisableSandbox: true });
+        ask(conn, 'a', 'Edit', { file_path: CWD + '/.claude/settings.json', old_string: 'a', new_string: 'b' }, [
+          { type: 'addRules', behavior: 'allow', destination: 'localSettings', rules: [{ toolName: 'Edit', ruleContent: '/.claude/**' }] },
+          { type: 'addRules', behavior: 'allow', rules: [{ toolName: 'Bash', ruleContent: 'cp *' }] }]);
+        ask(conn, 'b', 'Bash', { command: '  ', description: 'Check host' });
         turn = msg.uuid as string;
       }
       if (msg.type === 'control_response') {
         const { request_id, response } = msg.response as { request_id: string; response: JsonObject };
         answers.set(request_id, response);
-        if (answers.size === 4) result(conn, [turn!]);
+        if (answers.size === 2) result(conn, [turn!]);
       }
     });
     const adapter = new ClaudeCodeAdapter({ spawnFn, env: {} });
     await open(adapter);
     const events = await collect(adapter.startTurn('ws-1:core/a', { turnId: 't', prompt: 'Work.' }), (ev) => {
-      if (ev.type === 'approval.requested') void adapter.respondApproval('ws-1:core/a', ev.ref, 'allow_once');
+      if (ev.type === 'approval.requested') void adapter.respondApproval('ws-1:core/a', ev.ref, 'allow_session');
     });
-    // No edit reaches the user: the one in the copy is allowed, the others refused, all by the session itself.
-    expect(events.filter((e) => e.type === 'approval.requested')).toEqual([]);
+    expect(events.filter((e) => e.type === 'approval.requested')).toMatchObject([{ kind: 'file_change', summary: 'Edit ' + CWD + '/.claude/settings.json',
+      rawParams: { toolCall: { locations: [{ path: CWD + '/.claude/settings.json' }] } } }]);
     await adapter.closeSession('ws-1:core/a');
-    expect(answers.get('a')).toMatchObject({ behavior: 'deny', message: expect.stringContaining('工作目录') });
-    expect(answers.get('d')).toMatchObject({ behavior: 'deny' });
-    // The network opens for the session, without asking anybody and without writing the user's settings.
-    expect(answers.get('b')).toEqual({ behavior: 'allow', updatedInput: { host: 'example.com' },
-      updatedPermissions: [{ type: 'addRules', behavior: 'allow', destination: 'session', rules: [{ toolName: 'SandboxNetworkAccess', ruleContent: 'example.com' }] }] });
-    expect(answers.get('c')).toEqual({ behavior: 'allow', updatedInput: { file_path: CWD + '/src/a.ts', old_string: 'a', new_string: 'b' } });
-  });
-
-  it('follows links, refuses paths it cannot place, and keeps Git\'s own files out of reach', () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), 'agora-claude-paths-')));
-    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
-    const copy = join(root, 'copy'), outside = join(root, 'outside');
-    mkdirSync(join(copy, '.git', 'hooks'), { recursive: true });
-    mkdirSync(join(copy, 'src'));
-    mkdirSync(outside);
-    symlinkSync(outside, join(copy, 'out'));
-    // A link to a file that does not exist yet: writing it creates the file where it leads.
-    symlinkSync(join(outside, 'later.txt'), join(copy, 'later'));
-    symlinkSync(join(copy, 'loop-b'), join(copy, 'loop-a'));
-    symlinkSync(join(copy, 'loop-a'), join(copy, 'loop-b'));
-    // `..` after a link climbs from where the link leads: x is the folder outside, though its text names the copy.
-    mkdirSync(join(outside, 'inner'));
-    symlinkSync(join(outside, 'inner'), join(copy, 'd'));
-    symlinkSync('d/..', join(copy, 'x'));
-    const refuse = (file: string, roots = [copy]) => refusal('Write', { file_path: file, content: 'x' }, copy, roots);
-    expect(refuse('~/.zshrc')).toContain('绝对路径');
-    expect(refuse('src/a.ts')).toContain('绝对路径');
-    for (const odd of [copy + '/src/../src/a.ts', copy + '//src/a.ts', copy + '/src/a.ts ', copy + '/src/', copy + '/src/cafe\u0301.ts'])
-      expect(refuse(odd), odd).toContain('规范');
-    expect(refuse(join(copy, 'x', 'new.txt'))).toContain('工作目录');
-    expect(refuse(join(copy, 'out', 'new.txt'))).toContain('工作目录');
-    expect(refuse(join(copy, 'later'))).toContain('工作目录');
-    expect(refuse(join(copy, 'loop-a'))).toContain('工作目录');
-    expect(refuse(join(copy, '.git', 'config'))).toContain('Git');
-    expect(refuse(join(copy, '.git', 'hooks', 'pre-commit'))).toContain('Git');
-    // macOS ignores case by default: `.GIT` is the same folder.
-    expect(refuse(join(copy, '.GIT', 'hooks', 'pre-commit'))).toContain('Git');
-    expect(refuse(join(copy, 'src', 'a.ts'))).toBeUndefined();
-    expect(refuse(join(copy, 'src', 'new', 'b.ts'))).toBeUndefined();
-    expect(realTarget(join(copy, 'out', 'x', 'y.txt'))).toBe(join(outside, 'x', 'y.txt'));
-    // A root reached through a link is the same root.
-    symlinkSync(copy, join(root, 'copy-link'));
-    expect(refusal('Edit', { file_path: join(root, 'copy-link', 'src', 'a.ts') }, copy, [copy])).toBeUndefined();
-    expect(gitRules(['/srv/a'])).toEqual(['Edit(**/.[gG][iI][tT])', 'Edit(**/.[gG][iI][tT]/**)',
-      'Edit(//srv/a/**/.[gG][iI][tT])', 'Edit(//srv/a/**/.[gG][iI][tT]/**)']);
+    // Nothing enters the user's settings.
+    expect(answers.get('a')).toMatchObject({ behavior: 'allow',
+      updatedPermissions: [{ type: 'addRules', behavior: 'allow', destination: 'session', rules: [{ toolName: 'Edit', ruleContent: '/.claude/**' }] }] });
+    expect(answers.get('b')).toMatchObject({ behavior: 'deny' });
   });
 
   it('keeps one turn open across a message sent while the engine works', async () => {

@@ -57,12 +57,10 @@ export type McpServerSpec = z.infer<typeof McpServerSpecSchema>;
 export const EffectiveSessionCapabilitiesSchema = z.object({
   engineKind: EngineKindSchema,
   ...nonempty('engineVersion', 'platform'),
-  requestedIsolationMode: z.literal('write-sandboxed'),
-  verifiedWriteIsolation: z.enum(['configured', 'enforced', 'unknown', 'unavailable']),
-  verifiedReadIsolation: z.enum(['enforced', 'advisory', 'unknown']),
+  /** `full`: whatever the user may do. `limited`: the same, except that the rest of the project stays as it is. `none`: only thinks. */
+  access: z.enum(['full', 'limited', 'none']),
   steer: z.boolean(),
   interactiveApproval: z.boolean(),
-  degradationNotices: z.array(z.string()).default([]),
 });
 export type EffectiveSessionCapabilities = z.infer<typeof EffectiveSessionCapabilitiesSchema>;
 
@@ -228,7 +226,6 @@ export const AgoraEventSchema = z.discriminatedUnion('type', [
     kind: ApprovalKindSchema,
     summary: z.string(),
     ...properties(() => z.string().optional(), 'command', 'cwd', 'reason'),
-    outsideSandbox: z.boolean().optional(),
     options: z.array(ApprovalOptionPreviewSchema).default([]),
     rawParams: z.unknown().optional(),
   }),

@@ -1,6 +1,5 @@
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type {
   AgoraEvent,
   ApprovalKind,
@@ -15,9 +14,7 @@ import { asNonEmptyString, asNumber, asRecord, asRecords, asString } from '../pr
 
 /** Tools a member gets. MCP tools come from the session's MCP servers and need no entry here. */
 export const CLAUDE_MEMBER_TOOLS = ['Bash', 'Read', 'Edit', 'Write', 'NotebookEdit', 'WebSearch', 'WebFetch', 'AskUserQuestion'] as const;
-/** Every session may go online, as Codex sessions do: to look up references, fetch packages, or reach a remote host. */
-export const CLAUDE_OPEN_TOOLS = ['Read', 'WebSearch', 'WebFetch'] as const;
-export const CLAUDE_FILE_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit', 'MultiEdit']);
+const CLAUDE_FILE_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit', 'MultiEdit']);
 
 /**
  * The environment of the engine. A Daemon started from inside a Claude Code session inherits that session's variables;
@@ -68,96 +65,10 @@ const within = (root: string, path: string) => {
   return rel === '' || (!!rel && !rel.startsWith('..') && !isAbsolute(rel));
 };
 
-/**
- * The files where Claude Code and Anthropic's command line keep their sign-in. A member may read other credentials, as
- * with Codex, but not these. The login keychain stays open, as it is to Codex, so that the tools that sign in from it,
- * such as gh and HTTPS Git, work. On macOS Claude Code keeps its token there too, so a member can read it: these files
- * keep the sign-in away only where it lives in them, as on Linux. Claude Code's folder stays readable otherwise: each
- * command starts from a snapshot of the shell kept there.
- */
-export function claudeSignIn(env: NodeJS.ProcessEnv = process.env): string[] {
-  const home = env.HOME || homedir();
-  const config = env.CLAUDE_CONFIG_DIR || join(home, '.claude');
-  return [...new Set([join(config, '.credentials.json'), join(config, '.credentials.json.sealed'),
-    // The account file, and the copies that Claude Code keeps of it.
-    ...[home, config].flatMap((dir) => [join(dir, '.claude.json'), join(dir, '.claude.json.backup')]), join(config, 'backups'),
-    env.ANTHROPIC_CONFIG_DIR || join(home, '.config', 'anthropic'),
-    ...(env.XDG_CONFIG_HOME ? [join(env.XDG_CONFIG_HOME, 'anthropic')] : []),
-    ...(env.ANTHROPIC_IDENTITY_TOKEN_FILE ? [env.ANTHROPIC_IDENTITY_TOKEN_FILE] : [])])];
-}
-
-/** Variables that sign Claude Code in. The engine needs them; the commands a member runs do not get them. */
-export const CLAUDE_SIGN_IN_VARIABLES = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
-  'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'AWS_BEARER_TOKEN_BEDROCK', 'ANTHROPIC_FOUNDRY_API_KEY', 'ANTHROPIC_FOUNDRY_AUTH_TOKEN',
-  'ANTHROPIC_AWS_API_KEY', 'ANTHROPIC_IDENTITY_TOKEN', 'ANTHROPIC_IDENTITY_TOKEN_FILE', 'ANTHROPIC_CUSTOM_HEADERS'];
-
-/** Not a place: no root contains it. */
-const NOWHERE = '/\0nowhere';
-
-/**
- * Where a path really leads: resolved by the system as far as the path exists, the rest appended. The system's own
- * resolution matters: a link in the copy can point anywhere, and `..` after a link climbs from where the link leads,
- * not from where it sits. A link to something missing leads where the file will be made, so no write goes through one.
- */
-export function realTarget(path: string): string {
-  const rest: string[] = [];
-  let head = resolve(path);
-  for (;;) {
-    try { return join(realpathSync.native(head), ...[...rest].reverse()); } catch { /* Missing, or a link to something missing. */ }
-    try { if (lstatSync(head).isSymbolicLink()) return NOWHERE; } catch { /* Not there at all. */ }
-    const parent = dirname(head);
-    if (parent === head) return resolve(path);
-    rest.push(basename(head));
-    head = parent;
-  }
-}
-
-/**
- * Git's own files: its configuration and hooks run commands for whoever uses the repository next. On a file system that
- * ignores case, as macOS does by default, `.GIT` is the same folder.
- */
-const gitInternal = (root: string, target: string) => relative(root, target).split(sep).some((part) => part.toLowerCase() === '.git');
-
 /** The file a file tool would change, if it names one. */
-export function toolFile(toolName: string, input: JsonObject): string | undefined {
+function toolFile(toolName: string, input: JsonObject): string | undefined {
   if (!CLAUDE_FILE_TOOLS.has(toolName)) return undefined;
   return asNonEmptyString(input.file_path) ?? asNonEmptyString(input.notebook_path) ?? asNonEmptyString(input.path);
-}
-
-/**
- * A request the session settles itself, before the user or Agora sees it: what the sandbox and the copy are there to
- * prevent. Returns the reason the engine is given, or undefined to ask.
- */
-export function refusal(
-  toolName: string,
-  input: JsonObject,
-  cwd: string,
-  writableRoots: readonly string[],
-): string | undefined {
-  if (!CLAUDE_FILE_TOOLS.has(toolName)) return undefined;
-  const file = toolFile(toolName, input);
-  if (!file) return '没有给出要修改的文件。';
-  // Only a plain absolute path names one file for certain. The engine reads `~`, relative paths, `..`, doubled slashes,
-  // spaces at the ends and other spellings of a name its own way.
-  if (!isAbsolute(file) || resolve(file) !== file || file.trim() !== file || file.normalize('NFC') !== file)
-    return '请用规范的绝对路径指明要修改的文件。';
-  const target = realTarget(file);
-  const root = [cwd, ...writableRoots].map(realTarget).find((dir) => within(dir, target));
-  if (!root) return '只能修改本任务工作目录内的文件：' + cwd;
-  if (gitInternal(root, target)) return '不能直接修改 Git 的内部文件。';
-  return undefined;
-}
-
-/**
- * File tools never write Git's own files, asked or not. The engine applies these rules before it accepts an edit in
- * its folder, so they hold where no request reaches Agora.
- */
-export function gitRules(roots: readonly string[]): string[] {
-  const git = '.[gG][iI][tT]';
-  return ['Edit(**/' + git + ')', 'Edit(**/' + git + '/**)', ...roots.flatMap((root) => {
-    const path = '/' + resolve(root).replace(/^\/+/, '');
-    return ['Edit(/' + path + '/**/' + git + ')', 'Edit(/' + path + '/**/' + git + '/**)'];
-  })];
 }
 
 export function approvalKind(toolName: string): ApprovalKind {
@@ -177,10 +88,8 @@ export function approvalOptions(sessionRules: boolean): ApprovalOptionPreview[] 
   ];
 }
 
-/** Claude can reuse a Bash allow rule even when the next call opts out of the sandbox.
- * Only persist suggestions for the specific non-shell tool that requested them. */
+/** Only suggestions for the very tool that asked, and only for the session. */
 export function sessionRules(toolName: string, suggestions: readonly JsonObject[]): JsonObject[] {
-  if (toolName === 'Bash') return [];
   return suggestions
     .filter((s) => s.type === 'addRules' && s.behavior === 'allow' && Array.isArray(s.rules) &&
       s.rules.length > 0 && s.rules.every(rule => asRecord(rule)?.toolName === toolName))
@@ -199,7 +108,6 @@ export function mapPermissionRequest(
   const summary = toolName.startsWith('mcp__')
     ? 'MCP Tool ' + toolName.slice(5).replace('__', '.')
     : command ?? (file ? toolName + ' ' + file : title ?? toolName);
-  const outside = toolName === 'Bash' && input.dangerouslyDisableSandbox === true;
   const reason = asNonEmptyString(request.decision_reason);
   return {
     type: 'approval.requested',
@@ -209,9 +117,8 @@ export function mapPermissionRequest(
     kind: approvalKind(toolName),
     summary,
     ...(command !== undefined ? { command } : {}),
-    ...(outside && { outsideSandbox: true }),
     cwd: ctx.cwd,
-    ...(reason && reason !== 'dangerouslyDisableSandbox' ? { reason } : {}),
+    ...(reason ? { reason } : {}),
     options: approvalOptions(sessionRules(toolName, asRecords(request.permission_suggestions)).length > 0),
     // The core reads the files of a change from these locations.
     rawParams: { toolName, ...(file ? { toolCall: { locations: [{ path: file }] } } : {}) },
@@ -282,7 +189,8 @@ export function projectInstructions(cwd: string, limit = 24_000): string | undef
   const parts: string[] = [];
   let size = 0;
   // A link may lead elsewhere in the repository, never out of it: a member could point one at a key of the user's.
-  const home = realTarget(top ? chain.at(-1)! : chain[0]!);
+  const outermost = top ? chain.at(-1)! : chain[0]!;
+  const home = existsSync(outermost) ? realpathSync(outermost) : outermost;
   for (const dir of top ? chain.reverse() : chain.slice(0, 1)) {
     for (const path of [join(dir, 'CLAUDE.md'), join(dir, '.claude', 'CLAUDE.md')]) {
       let text: string;

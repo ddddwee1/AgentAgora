@@ -2,7 +2,6 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, lstatSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { heldBySandbox } from '@agora/core';
 import { findSecrets } from './secrets.js';
 import { readBinding } from '../remote-pair.js';
 import { homePath } from './state.js';
@@ -26,10 +25,6 @@ function git(root: string, args: string[], index?: string) {
   }
 }
 
-/** All files of the checkout, without those that a sandbox only holds the place of. */
-const everything = (root: string) => ['--', '.', ...git(root, ['ls-files', '-o', '--exclude-standard', '-z']).split('\0')
-  .filter((file) => file && heldBySandbox(join(root, file))).map((file) => ':(exclude,literal)' + file)];
-
 export interface Baseline { head: string; branch: string }
 
 export function baseline(source: string, clean = false): Baseline {
@@ -37,7 +32,7 @@ export function baseline(source: string, clean = false): Baseline {
     throw new Error('完整升级需要在仓库根目录运行');
   const branch = git(source, ['symbolic-ref', '--quiet', 'HEAD']);
   const head = git(source, ['rev-parse', 'HEAD']);
-  if (git(source, ['diff', '--cached', '--name-only']) || (clean && git(source, ['status', '--porcelain', '-uall', ...everything(source)])))
+  if (git(source, ['diff', '--cached', '--name-only']) || (clean && git(source, ['status', '--porcelain'])))
     throw new Error('已有本机改动，请先整理工作区再自动发布');
   return { head, branch };
 }
@@ -106,7 +101,7 @@ function audit(root: string, target: Deployment, parent: string, tree: string) {
 
 function writeTree(root: string, head: string, index: string) {
   git(root, ['read-tree', head], index);
-  git(root, ['add', '-A', ...everything(root)], index);
+  git(root, ['add', '-A', '--', '.'], index);
   return git(root, ['write-tree'], index);
 }
 

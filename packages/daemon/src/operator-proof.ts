@@ -2,9 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-// An engine sandbox lets a command read the data folder and open its socket, but never write there.
-// So a client shows that it runs outside of one by creating a file. The daemon chooses the name for each connection,
-// which makes a file seen by someone else useless. A secret would prove nothing, because a sandboxed command can read it.
+// Behind the process guard a program can open the socket, as the MCP servers of a member have to, but this folder is out
+// of its reach. So a client shows that it runs outside by creating a file. The daemon chooses the name for each connection,
+// which makes a file seen by someone else useless.
 const folder = (socketPath: string) => join(dirname(socketPath), 'operator');
 
 export function prepareProofs(socketPath: string): void {

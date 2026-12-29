@@ -77,7 +77,7 @@ export class AgoraDaemonClient {
     }
   }
 
-  /** The daemon obeys only a process that can write next to its socket. A command inside an engine sandbox cannot. */
+  /** The daemon obeys only a process that can write next to its socket. One behind Agora's process guard cannot. */
   private async prove(): Promise<void> {
     let challenge: string;
     try {
@@ -90,7 +90,7 @@ export class AgoraDaemonClient {
       giveProof(this.socketPath, challenge);
     } catch (cause) {
       throw new DaemonClientError('OPERATOR_REQUIRED', 403,
-        '当前进程不能写入 Agora 的数据目录，可能正在沙箱中运行，操作未执行。请在本机终端运行此命令。' +
+        '当前进程不能写入 Agora 的数据目录，可能运行在受限环境中，操作未执行。请在本机终端运行此命令。' +
         (cause instanceof Error ? ' · ' + cause.message : ''));
     }
     try {

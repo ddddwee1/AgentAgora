@@ -27,7 +27,7 @@ const engines = {
   agy: () => new AgyAcpAdapter({ spawnFn: createFakeSpawn((conn, { id, method }) => {
     if (method === 'initialize') conn.send({ jsonrpc: '2.0', id, result: { protocolVersion: 1, agentInfo: { version: '1.5.30' },
       agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } } });
-    else if (method === 'session/new') conn.send({ jsonrpc: '2.0', id, result: { sessionId: 'native', modes: { currentModeId: 'auto' } } });
+    else if (method === 'session/new') conn.send({ jsonrpc: '2.0', id, result: { sessionId: 'native', modes: { currentModeId: 'default' } } });
     else if (method === 'session/close') { steps.push('session closed'); conn.send({ jsonrpc: '2.0', id, result: {} }); }
   }).spawnFn }),
 };

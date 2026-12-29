@@ -2,7 +2,7 @@ import { cliModelCatalog } from '../model-catalog.js';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import type {
   AgoraEvent,
   ApprovalDecision,
@@ -16,13 +16,12 @@ import {
   AdapterRpcError,
   type ApprovalDeliveryResult,
   type CancelTurnResult,
-  IsolationRequirementError,
   type OpenSessionInput,
   type StartTurnInput,
   type SteerTurnResult,
 } from '../contract.js';
+import { sessionCapabilities } from '../isolation.js';
 import { type JsonObject, type JsonRpcStdioTransport } from '../json-rpc-stdio.js';
-import { protectedProviderPaths } from '../process-guard.js';
 import {
   addTokenBreakdowns,
   asNonEmptyString,
@@ -85,8 +84,11 @@ interface AgySessionState extends StdioSessionState<ActiveAgyTurn, PendingAcpPer
   cumulativeTotals?: TokenUsageBreakdown;
 }
 
-/** The agent works on its own. Its `plan` mode only drafts, then waits for the user to approve the draft. */
-const AGENT_MODE = 'auto';
+/**
+ * AGY always offers this mode, while `auto` needs its own sandbox. With the settings below nothing asks in it. Its `plan`
+ * mode only drafts, then waits for the user to approve the draft.
+ */
+const AGENT_MODE = 'default';
 
 const rejectedPrompt = {
   code: 'AGY_INVALID_ARGUMENT', nativeStatus: 'http_400',
@@ -147,7 +149,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
   }
 
   protected override buildSpawnConfig(input: OpenSessionInput, cwd: string): StdioSpawnConfig {
-    const args: string[] = ['acp', '--sandbox', '--include-default-customizations=false'];
+    const args: string[] = ['acp', '--include-default-customizations=false'];
     if (this.options.processPerSession !== false) args.push('--process-per-session');
     if (this.options.disableTelemetry !== false) args.push('--disable-telemetry');
     const isolatedSettingsDir = this.materializeIsolatedSettings(input, cwd, args);
@@ -155,7 +157,6 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
 
     return {
       command: this.options.command ?? 'agy',
-      nativeSandbox: {engine:this.kind},
       args,
       includeJsonRpcVersionField: true,
       ...(isolatedSettingsDir ? { onCleanup: () => rmSync(isolatedSettingsDir, { recursive: true, force: true }) } : {}),
@@ -186,9 +187,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
       );
     }
 
-    const capabilities = this.evaluateStdioIsolation(input, cwd, engineVersion, {
-      settingsProfileIsolated: this.options.isolateSettingsProfile !== false,
-    });
+    const capabilities = sessionCapabilities(this.kind, engineVersion, input);
 
     const sessionParams: JsonObject = {
       cwd,
@@ -461,32 +460,15 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
 
     const cliDirName = `agora-session-${randomUUID().slice(0, 12)}`;
     const isolatedSettingsDir = join(homedir(), '.gemini', 'antigravity-cli', cliDirName);
-    const allow = new Set(['read_url(*)']);
-    // On Linux the sandbox hides every path that no rule names, apart from the system folders. Toolchains, dependencies and
-    // Git data often lie elsewhere, and commands of Codex and Claude Code can read them too. The first rule alone would
-    // seal the caches, which commands may otherwise write.
-    if (process.platform === 'linux')
-      allow.add('read_file(*)').add('write_file(' + (process.env.XDG_CACHE_HOME || join(homedir(), '.cache')) + ')');
-    const deny = protectedProviderPaths().flatMap(path=>['read_file('+path+')','write_file('+path+')']);
-    // --add-dir grants workspace writes. Shared dependencies are read-only.
-    const { projectRoots, sharedReadOnlyDeps } = input.principal.fileScope;
-    for (const path of [...projectRoots, ...sharedReadOnlyDeps]) {
-      const root = resolve(path);
-      if (root !== cwd) allow.add('read_file(' + root + ')');
-    }
-    if (input.autoApproveDelivery && input.mcpServers.some(s =>
-      s.name === 'agora' && s.transport === 'stdio' && s.env?.AGORA_AGENT_TOKEN)) allow.add('mcp(agora/*)');
-    if (input.knowledgeReview) {
-      allow.clear();
-      deny.push('run_command(*)','read_file(*)','write_file(*)','read_url(*)','mcp(*)');
-    }
+    // A knowledge review only thinks. Any other session does what the user may do, without asking.
+    const review = !!input.knowledgeReview;
     const settings = {
-      agentMode: AGENT_MODE,
-      toolPermission: 'proceed-in-sandbox',
-      enableTerminalSandbox: true,
-      allowNonWorkspaceAccess: false,
+      agentMode: '', // The settings know the default mode by this name.
+      toolPermission: review ? 'strict' : 'always-proceed',
+      enableTerminalSandbox: false,
+      allowNonWorkspaceAccess: !review,
       trustedWorkspaces: [cwd],
-      permissions: { allow: [...allow], deny },
+      permissions: { allow: [], deny: review ? ['command(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)', 'mcp(*)'] : [] },
     };
     mkdirSync(isolatedSettingsDir, { recursive: true, mode: 0o700 });
     writeFileSync(join(isolatedSettingsDir, 'settings.json'), JSON.stringify(settings) + '\n', { mode: 0o600 });
@@ -557,8 +539,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
       const values = pickStrings(opt.options, 'value');
       const matched = values.find((v) => v.toLowerCase() === desired.toLowerCase());
       if (!matched) {
-        // AGY hides the mode in which commands run without asking where its own sandbox cannot start.
-        if (configId === 'mode') throw new IsolationRequirementError(this.kind, 'AGY does not offer the requested permission mode. Its sandbox may be unavailable.');
+        if (configId === 'mode') throw new AdapterCapabilityError(this.kind, 'AGY does not offer the requested permission mode.');
         if (strict) {
           throw new AdapterCapabilityError(
             this.kind,

@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { providerInvocation, sandboxIssue, supportedPlatform } from '@agora/adapters';
 import { AgoraOrchestrator, ManualClock } from '@agora/core';
 import { AgentTokenAuthority } from '@agora/mcp-server';
 import { type AgentPrincipal, DaemonRpcRequestSchema } from '@agora/protocol';
@@ -209,15 +210,11 @@ it('lets an older upgrade worker finish with the candidate that it started, and 
   expect(stopped).toBe(0);
 });
 
-/** The command inside a sandbox like those of the engines: it may read everything, use the network and write only `project`. */
-const confined = (project: string, ...command: string[]): [string, string[]] => process.platform === 'linux'
-  ? ['bwrap', ['--unshare-user', '--ro-bind', '/', '/', '--dev', '/dev', '--bind', project, project, ...command]]
-  : ['/usr/bin/sandbox-exec', ['-p', `(version 1)(allow default)(deny file-write*)(allow file-write* (subpath ${JSON.stringify(project)}) (literal "/dev/null"))`, ...command]];
-const sandboxed = spawnSync(...confined(realpathSync(tmpdir()), '/usr/bin/true'), { timeout: 15_000 }).status === 0;
-
-it.skipIf(!sandboxed)('refuses a command inside a sandbox that may read everything, use the network and write only its project', async () => {
+it.skipIf(!supportedPlatform(process.platform) || !!sandboxIssue())('refuses a command behind the process guard, where a member with a limit works', async () => {
   const project = join(home, 'project');
   mkdirSync(project);
+  vi.stubEnv('AGORA_HOME', home);
+  onTestFinished(() => { vi.unstubAllEnvs(); });
   await serve();
   const script = join(project, 'attack.mjs');
   writeFileSync(script, `
@@ -234,7 +231,8 @@ client.close();
     child.on('close', () => resolve(out));
   });
   expect(await run(process.execPath, [script, socketPath])).toMatch(/^GOT .*"workspaceId":"ws"/m);
-  const refused = await run(...confined(project, process.execPath, script, socketPath));
+  const guarded = providerInvocation(process.execPath, [script, socketPath], { limit: { readOnly: [home], writable: project } });
+  const refused = await run(guarded.command, guarded.args);
   expect(refused).toMatch(/^OPERATOR_REQUIRED 当前进程不能写入 Agora 的数据目录/m);
   expect(refused).not.toContain('GOT');
 }, 20_000);

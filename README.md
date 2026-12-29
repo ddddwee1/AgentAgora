@@ -8,13 +8,15 @@ AgentAgora 是运行在 Mac 和 Linux 上的多智能体开发工具。它把 **
 
 ## 当前状态
 
-**0.42.0** 按 `4` 打开终端的「额度」，或在网页「资源」页查看[当前账号的剩余额度和重置时间](docs/GUIDE.md#查看账号额度)。也可运行 `agora quota`。各 CLI 独立查询，缺少额度接口仍能正常启动。
+**0.43.0** 成员的命令以你的账号权限直接在本机运行，Codex、AGY 和 Claude Code 自带的沙箱全部关闭。成员可以新建和使用 conda 环境、安装依赖、使用 GPU 和 SSH，也能读写项目以外的文件，请只在信任的项目中使用。不希望项目被改动时，用 `--no-repo-write` 让项目保持只读，见[成员权限](docs/GUIDE.md#工作区与工具权限)。取消任务时，Codex 正在运行的命令会一并结束。
+
+按 `4` 打开终端的「额度」，或在网页「资源」页查看[当前账号的剩余额度和重置时间](docs/GUIDE.md#查看账号额度)。也可运行 `agora quota`。各 CLI 独立查询，缺少额度接口仍能正常启动。
 
 目标结束后，Chief 会在空闲时从有验证依据的报告中[整理项目知识](docs/KNOWLEDGE.md#目标结束后的自动整理)，默认只存本机稿。打开执行面板的「知识沉淀」查看结果，或问 Chief “最近三个目标留下了哪些结论，依据是什么？”
 
 还可以直接问 Chief “还有哪些知识没推送，哪些请求等我确认？” Chief 从本机读取[知识库摘要](docs/KNOWLEDGE.md#由-chief-盘点稿件)，不发送请求，也不能代替你确认。
 
-支持[在 Linux 上使用](docs/GUIDE.md#在-linux-上使用)，包括 WSL2。三种引擎的命令各自在原生沙箱里运行，`agora doctor` 会检查沙箱依赖并说明怎么安装。
+支持[在 Linux 上使用](docs/GUIDE.md#在-linux-上使用)，包括 WSL2。系统依赖只剩 `bubblewrap`，不再需要 `socat`，`agora doctor` 会检查并说明怎么安装。
 
 支持[跨目标接续](docs/GUIDE.md#跨目标接续)。Chief 可以查阅自己直接委派的历史报告，并按原成员和模型接续指定交付。终端和网页会说明报告不可读、模型不匹配和目录冲突等原因。
 
@@ -28,12 +30,12 @@ AgentAgora 是运行在 Mac 和 Linux 上的多智能体开发工具。它把 **
 
 ## 启动
 
-成员的原生沙箱支持 **macOS** 和 **Linux**（包括 WSL2）。请准备 Git 和 Node.js（建议 22.22 或更高版本），并至少安装和登录一种本机 CLI（`codex`、`agy` 或 `claude`）。从源码构建时使用仓库指定的 `pnpm@12.21.0`。
+支持 **macOS** 和 **Linux**（包括 WSL2）。请准备 Git 和 Node.js（建议 22.22 或更高版本），并至少安装和登录一种本机 CLI（`codex`、`agy` 或 `claude`）。从源码构建时使用仓库指定的 `pnpm@12.21.0`。
 
-Linux 还需要 `bubblewrap`，使用 Claude Code 时再加 `socat`。在 Debian 和 Ubuntu 上运行下面的命令，其他发行版使用各自的包管理器。Ubuntu 24.04 及更高版本还要放行用户命名空间，见[在 Linux 上使用](docs/GUIDE.md#在-linux-上使用)。
+Linux 还需要 `bubblewrap`。在 Debian 和 Ubuntu 上运行下面的命令，其他发行版使用各自的包管理器。Ubuntu 24.04 及更高版本还要放行用户命名空间，见[在 Linux 上使用](docs/GUIDE.md#在-linux-上使用)。
 
 ```sh
-sudo apt install bubblewrap socat
+sudo apt install bubblewrap
 ```
 
 ### 从源码安装
@@ -56,7 +58,7 @@ export PATH="$HOME/.local/opt/$pkg/bin:$PATH"
 
 ### 打开已有项目
 
-> **先确认信任范围。** 成员可以修改授权目录内的文件。引擎申请在沙箱外执行命令时，Agora 会自动批准，获准的命令拥有本机账号权限。请只在信任的项目中使用。详见[权限与沙箱](docs/GUIDE.md#工作区与工具权限)。
+> **先确认信任范围。** 成员的命令以你的账号权限直接运行，没有沙箱，可以读写项目以外的文件，包括 SSH 密钥和其他项目。请只在信任的项目中使用。详见[成员权限](docs/GUIDE.md#工作区与工具权限)。
 
 将目录换成你自己的项目根目录。
 
@@ -66,7 +68,7 @@ agora doctor
 agora
 ```
 
-`doctor` 检查本机平台、沙箱依赖和引擎。`agora` 把当前目录登记为工作区并打开终端界面，首次打开只有 Chief。下次在同一目录运行 `agora` 即可接回。
+`doctor` 检查本机平台、系统依赖和引擎。`agora` 把当前目录登记为工作区并打开终端界面，首次打开只有 Chief。下次在同一目录运行 `agora` 即可接回。
 
 其余操作见 `agora help`，共 15 个命令。在终端界面里把 `agora` 换成 `/` 就能执行同一个命令，例如 `/status`。
 

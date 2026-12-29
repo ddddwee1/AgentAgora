@@ -9,7 +9,7 @@ import { AgyAcpAdapter } from '../agy/agy-adapter.js';
 import { CodexAppServerAdapter } from '../codex/codex-adapter.js';
 import { ClaudeCodeAdapter } from '../claude/claude-adapter.js';
 import { type AgentSessionProvider, IsolationRequirementError, SessionCloseTimeoutError } from '../contract.js';
-import { evaluateIsolationCapabilities } from '../isolation.js';
+import { sessionCapabilities } from '../isolation.js';
 import { type JsonObject, JsonRpcStdioTransport, type SpawnFunction, type SpawnedProcessLike } from '../json-rpc-stdio.js';
 import { ScriptedMockAdapter } from '../testing/scripted-mock-adapter.js';
 import { createFakeSpawn, type FakeServerConnection, threadReply } from './fake-stdio-process.js';
@@ -100,7 +100,7 @@ function makeProviderHarnesses(): ProviderHarness[] {
               },
             });
           } else if (msg.method === 'session/new') {
-            conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-shared', modes:{currentModeId:'auto'} } });
+            conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-shared', modes:{currentModeId:'default'} } });
           } else if (msg.method === 'session/prompt') {
             promptId = msg.id;
             release = () => {
@@ -143,7 +143,7 @@ function makeProviderHarnesses(): ProviderHarness[] {
           const request = msg.request as JsonObject | undefined;
           if (msg.type === 'control_request' && request?.subtype === 'initialize') {
             conn.send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {
-              claude_code_version: '2.1.358', sandbox_enabled: true,
+              claude_code_version: '2.1.358',
               models: [{ value: 'opus', resolvedModel: 'claude-opus-5-6', displayName: 'Opus 5.6', supportedEffortLevels: ['high'] }],
             } } });
           } else if (msg.type === 'user') {
@@ -321,7 +321,7 @@ describe('Phase 1 review contract edge cases', () => {
           },
         });
       } else if (msg.method === 'session/new') {
-        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-opt', modes:{currentModeId:'auto'} } });
+        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-opt', modes:{currentModeId:'default'} } });
       } else if (msg.method === 'session/prompt') {
         promptId = msg.id;
         conn.send({
@@ -397,9 +397,9 @@ describe('Phase 1 review contract edge cases', () => {
           },
         });
       } else if (msg.method === 'session/new') {
-        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-usage', modes:{currentModeId:'auto'} } });
+        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-usage', modes:{currentModeId:'default'} } });
       } else if (msg.method === 'session/resume') {
-        conn.send({ jsonrpc: '2.0', id: msg.id, result: {modes:{currentModeId:'auto'}} });
+        conn.send({ jsonrpc: '2.0', id: msg.id, result: {modes:{currentModeId:'default'}} });
       } else if (msg.method === 'session/prompt') {
         callCount++;
         const used = callCount * 1000;
@@ -466,27 +466,16 @@ describe('Phase 1 review contract edge cases', () => {
     await agy.closeSession('u-resumed');
   });
 
-  it.each(['agy-acp', 'codex-app-server'] as const)('checks the sandbox independently of the %s version', engineKind => {
-    const cwd = '/opt/proj-a';
-    const input = {
-      engineKind, platform: 'darwin', engineVersion: 'unknown', cwd, fileScope: makePrincipal(cwd).fileScope,
-      sandboxRequested: true, settingsProfileIsolated: true,
-      steer: true, interactiveApproval: true,
-    } as const;
-    for (const engineVersion of ['0.1.0', '1.5.9999', '12.0.0-preview.3', 'nightly', 'unknown']) {
-      expect(evaluateIsolationCapabilities({ ...input, engineVersion })).toMatchObject({
-        engineVersion, verifiedWriteIsolation: 'configured', verifiedReadIsolation: 'advisory',
-      });
-    }
-    expect(evaluateIsolationCapabilities({ ...input, platform: 'linux' }).verifiedWriteIsolation).toBe('configured');
-    expect(() => evaluateIsolationCapabilities({ ...input, platform: 'win32' })).toThrow(IsolationRequirementError);
-    expect(() => evaluateIsolationCapabilities({ ...input, sandboxRequested: false })).toThrow(IsolationRequirementError);
-    if (engineKind === 'agy-acp') {
-      expect(() => evaluateIsolationCapabilities({ ...input, settingsProfileIsolated: false })).toThrow(IsolationRequirementError);
-    } else {
-      const tmpCaps = evaluateIsolationCapabilities({ ...input, cwd: '/tmp/proj-a', fileScope: makePrincipal('/tmp/proj-a').fileScope });
-      expect(tmpCaps.degradationNotices.some(n => n.includes('$TMPDIR'))).toBe(true);
-    }
+  it('says what a session may do, whatever the version of the engine', () => {
+    const input = sessionInput('/opt/proj-a');
+    for (const engineVersion of ['0.1.0', '1.5.9999', '12.0.0-preview.3', 'nightly', 'unknown'])
+      expect(sessionCapabilities('agy-acp', engineVersion, input, 'linux')).toMatchObject({ engineVersion, access: 'full' });
+    expect(sessionCapabilities('codex-app-server', '', { ...input, readOnlyRoots: ['/opt'] }, 'darwin'))
+      .toMatchObject({ engineVersion: 'unknown', access: 'limited' });
+    expect(sessionCapabilities('claude-code', '2.0.0', { ...input, knowledgeReview: true }, 'linux').access).toBe('none');
+    // Without the process guard nobody could keep a limit or guard an MCP server.
+    expect(() => sessionCapabilities('claude-code', '2.0.0', input, 'win32')).toThrow(IsolationRequirementError);
+    expect(() => sessionCapabilities('claude-code', '2.0.0', { ...input, cwd: 'relative' }, 'linux')).toThrow(IsolationRequirementError);
   });
 
   it('computes exact Codex multi-step, duplicate-snapshot, cancelled, and resumed-missing-baseline turnUsage', async () => {
@@ -721,7 +710,7 @@ const engines = [
     reply(conn: FakeServerConnection, msg: JsonObject) {
       const result = msg.method === 'initialize' ? { protocolVersion: 1, agentInfo: { version: '1.5.30' },
         agentCapabilities: { sessionCapabilities: { resume: {} }, _meta: { antigravity: { systemPrompt: { append: true } } } } }
-        : msg.method === 'session/new' || msg.method === 'session/resume' ? { sessionId: 'native', modes: { currentModeId: 'auto' } }
+        : msg.method === 'session/new' || msg.method === 'session/resume' ? { sessionId: 'native', modes: { currentModeId: 'default' } }
         : msg.method === 'session/close' ? {} : undefined;
       if (result) conn.send({ jsonrpc: '2.0', id: msg.id, result });
     },
@@ -733,7 +722,7 @@ const engines = [
     reply(conn: FakeServerConnection, msg: JsonObject) {
       if (msg.type === 'control_request' && (msg.request as JsonObject).subtype === 'initialize')
         conn.send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id,
-          response: { claude_code_version: '2.1.358', sandbox_enabled: true, models: [] } } });
+          response: { claude_code_version: '2.1.358', models: [] } } });
     },
     ask: { type: 'control_request', request_id: 'late', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' } } },
     // Claude Code takes the ID that Agora gives a new session.
@@ -746,6 +735,24 @@ const sessionInput = (cwd = '/opt/agora-ws/proj-a') => ({
 });
 
 for (const engine of engines) {
+  it(engine.name + ' starts behind the guard, with its servers, for a task that may write less than the project', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-limited-')));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const { spawnFn, connections } = createFakeSpawn(engine.reply);
+    const adapter = engine.create(spawnFn);
+    const input = { ...sessionInput(dir), mcpServers: [{ name: 'agora', transport: 'stdio' as const, command: 'node', args: ['bridge.js'], env: {} }] };
+    for (const readOnlyRoots of [undefined, [dir]]) {
+      const { capabilities } = await adapter.openSession(readOnlyRoots ? { ...input, readOnlyRoots } : input);
+      const { command, args, received } = connections.at(-1)!;
+      expect(capabilities.access).toBe(readOnlyRoots ? 'limited' : 'full');
+      expect(/(?:bwrap|sandbox-exec)$/.test(command)).toBe(!!readOnlyRoots);
+      expect(args.join(' ').includes(dir)).toBe(!!readOnlyRoots);
+      // macOS allows no second guard inside the first, and none is needed there.
+      expect(JSON.stringify(received).includes('"command":"node"')).toBe(!!readOnlyRoots);
+      await adapter.closeSession('host');
+    }
+  });
+
   describe(engine.name + ' process failures', () => {
     it('ignores a request that arrives between the shutdown signal and the exit', async () => {
       let crash: unknown;
@@ -854,8 +861,7 @@ describe('stdio transport failures', () => {
         if (method === 'initialize') send({ id, result: { userAgent: 'agora/0.171.0' } });
         if (method === 'config/read') send({id,result:{config:{}}});
         if (method === 'thread/start') send({ id, result: { thread: { id: 'native' }, approvalPolicy: params.approvalPolicy,
-          activePermissionProfile:{id:params.permissions,extends:':workspace'},runtimeWorkspaceRoots:params.runtimeWorkspaceRoots,
-          sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: true } } });
+          sandbox: { type: 'dangerFullAccess' } } });
         if (method === 'turn/start') {
           const command = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
           writeFileSync(${JSON.stringify(join(dir, 'pid'))}, String(command.pid));

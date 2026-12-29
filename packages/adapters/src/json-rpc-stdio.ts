@@ -1,9 +1,9 @@
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
-import type { NativeRequestId } from '@agora/protocol';
+import type { EngineKind, NativeRequestId } from '@agora/protocol';
 import { AdapterRpcError } from './contract.js';
-import { providerInvocation } from './process-guard.js';
+import { guardedProcess, providerInvocation, type WriteLimit } from './process-guard.js';
 import { asRecord, isNativeRequestId, requestKey, toErrorMessage } from './protocol-utils.js';
 
 export type JsonObject = Record<string, unknown>;
@@ -32,18 +32,22 @@ export type SpawnFunction = (command: string, args: readonly string[], options: 
  */
 export type WireFormat = 'json-rpc' | 'claude-stream';
 
-// Model hosts use exactly one engine-native command sandbox. Only helper
-// processes that do not sandbox their commands themselves receive our process guard.
-export type NativeSandbox =
-  | { readonly engine: 'codex-app-server'; readonly name: string; readonly definition: string }
-  | { readonly engine: 'claude-code' }
-  | { readonly engine: 'agy-acp' };
+/**
+ * The engine of a session. It runs with everything the user may do, unless `limit` keeps it from writing somewhere: then
+ * it starts behind the process guard, as the other processes that Agora starts always do.
+ */
+export interface SessionEngine {
+  readonly kind: EngineKind;
+  readonly limit?: WriteLimit;
+  /** Codex alone: the permissions of a knowledge review, which only thinks. */
+  readonly profile?: { readonly name: string; readonly definition: string };
+}
 
 export interface JsonRpcTransportOptions {
   readonly command: string;
   readonly args: readonly string[];
   readonly cwd: string;
-  readonly nativeSandbox?: NativeSandbox;
+  readonly engine?: SessionEngine;
   readonly env?: NodeJS.ProcessEnv;
   readonly wire?: WireFormat;
   readonly includeJsonRpcVersionField?: boolean;
@@ -86,15 +90,12 @@ export class JsonRpcStdioTransport {
       options.spawnFn ??
       ((command, args, spawnOpts) => nodeSpawn(command, args, spawnOpts) as unknown as ChildProcess);
 
-    // Engine hosts sandbox each command themselves. On macOS, wrapping them would
-    // make the second sandbox_apply fail with EPERM before even pwd can run.
-    const native = options.nativeSandbox;
-    const profile = native?.engine==='codex-app-server' ? native : undefined;
-    if (native?.engine==='agy-acp' && (options.args[0]!=='acp' || !options.args.includes('--sandbox') ||
+    const { kind, limit, profile } = options.engine ?? {};
+    if (kind==='agy-acp' && (options.args[0]!=='acp' ||
         (!options.spawnFn && !options.args.some(a=>a.startsWith('--cli_dir_name=agora-session-')))))
-      throw new Error('Expected a managed AGY sandbox session');
-    if (profile && options.args[0] !== 'app-server') throw new Error('Expected Codex app-server');
-    if (native?.engine==='claude-code') {
+      throw new Error('Expected a managed AGY session');
+    if (kind==='codex-app-server' && options.args[0] !== 'app-server') throw new Error('Expected Codex app-server');
+    if (kind==='claude-code') {
       const args = options.args;
       if (options.wire !== 'claude-stream' || args[0] !== '-p' ||
           !args.includes('--strict-mcp-config') || !args.includes('--await-initialize') ||
@@ -102,11 +103,10 @@ export class JsonRpcStdioTransport {
           args[args.indexOf('--initialize-fields') + 1] !== 'settings')
         throw new Error('Expected a managed Claude Code session');
     }
-    const invocation = profile ? {
-      command: options.command,
-      args: [...options.args, '-c', 'permissions.' + profile.name + '=' + profile.definition,
-        '-c', 'default_permissions=' + JSON.stringify(profile.name)],
-    } : options.spawnFn || native ? options : providerInvocation(options.command,options.args,true);
+    const args = !profile ? options.args : [...options.args, '-c', 'permissions.' + profile.name + '=' + profile.definition,
+      '-c', 'default_permissions=' + JSON.stringify(profile.name)];
+    const invocation = limit || !(kind || options.spawnFn)
+      ? providerInvocation(options.command, args, { endWithGuard: true, limit }) : { command: options.command, args };
     this.child = spawnFn(invocation.command, invocation.args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
@@ -144,7 +144,7 @@ export class JsonRpcStdioTransport {
 
     // ACP may lose stdout without its process exiting. Its prompt RPC has no
     // wall-clock timeout. Reject pending calls without manufacturing an OS exit.
-    if (native?.engine==='agy-acp') {
+    if (kind==='agy-acp') {
       const lost=()=>{
         if (this.closed || this.exited) return;
         this.closed=true;
@@ -188,8 +188,8 @@ export class JsonRpcStdioTransport {
     return this.child.pid;
   }
 
-  get codexProfileName() {
-    return this.options.nativeSandbox?.engine==='codex-app-server' ? this.options.nativeSandbox.name : undefined;
+  get profileName(): string | undefined {
+    return this.options.engine?.profile?.name;
   }
 
   get isAlive(): boolean {
@@ -328,7 +328,9 @@ export class JsonRpcStdioTransport {
       }
     };
     ignore(() => this.child.stdin?.end());
-    ignore(() => this.child.kill('SIGTERM'));
+    // Behind the guard the engine itself gets the signal, so that it can end its commands and save its session.
+    const { pid } = this.child, inner = this.options.engine?.limit && pid !== undefined ? guardedProcess(pid) : pid;
+    ignore(() => inner !== undefined && inner !== pid ? process.kill(inner, 'SIGTERM') : this.child.kill('SIGTERM'));
 
     const graceTimer = setTimeout(() => {
       if (!this.exited) ignore(() => this.child.kill('SIGKILL'));
@@ -379,7 +381,7 @@ export class JsonRpcStdioTransport {
     const envelope = asRecord(parsed);
     if (!envelope) return;
     // config/read may include credentials from unrelated servers. Never trace its body.
-    if (!this.codexProfileName || !asRecord(envelope.result)?.config)
+    if (this.options.engine?.kind !== 'codex-app-server' || !asRecord(envelope.result)?.config)
       this.options.onEnvelope?.('inbound', envelope);
     if (this.options.wire === 'claude-stream') {
       this.handleClaudeLine(envelope);

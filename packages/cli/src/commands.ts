@@ -1,4 +1,4 @@
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { existsSync, realpathSync, writeFileSync } from 'node:fs';
 import { followUpgrade, launchUpgrade } from './upgrade/control.js';
 import { upgradeMode } from './upgrade/targets.js';
@@ -7,6 +7,7 @@ import { cutOffUpgrade, readProgress, versionOf, type TerminalControl } from './
 import { agoraHome, defaultWorkspace, startLocalDaemon, stopLocalDaemon } from './startup.js';
 import { userCommand, help, type CliIo } from './user-commands.js';
 import type { PoolStatusSnapshot } from '@agora/protocol';
+import { startedByMember } from '@agora/adapters';
 import { AgoraDaemonClient } from '@agora/daemon';
 import { formatDoctorReport, runDoctor } from './doctor.js';
 import { workspaceCommand } from './workspace-command.js';
@@ -50,6 +51,14 @@ export async function runCli(
     return code;
   };
   const asJson = flags.json === true;
+  const wantsHelp = flags.help || subcommand === 'help' || (!subcommand && !process.stdin.isTTY);
+  // A member may look, and may start an upgrade that the user asked for. That one waits for the turns at work to end.
+  const forMembers = wantsHelp || subcommand === 'doctor' || (subcommand === 'upgrade' && (action === 'status' || flags.background));
+  if (!forMembers && startedByMember(dirname(socketPath))) {
+    io.stderr(subcommand === 'upgrade' ? '升级会等待执行中的轮次结束，未执行。用户要求成员升级时，请追加 --background，然后结束本轮。\n'
+      : '这条命令由 Agora 的成员运行，不能代替用户操作 Agora，未执行。请使用 agora_ 开头的工具。如果你就是用户，请换到自己打开的终端运行。\n');
+    return 1;
+  }
   if (subcommand === 'remote') {
     const usage = 'agora remote | remote pair [--name <设备名称>] | remote unpair\n';
     if (flags.help) { io.stdout(usage); return 0; }
@@ -91,7 +100,7 @@ export async function runCli(
     io.stderr(cutOff + '\n');
     return 1;
   }
-  if (flags.help || subcommand === 'help' || (!subcommand && !process.stdin.isTTY)) {
+  if (wantsHelp) {
     io.stdout(subcommand === 'kb' ? kbHelp : help);
     return 0;
   }

@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream';
 import { startOrgTreeTui } from '../tui/index.js';
 import { dirname, join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { AdapterCapabilityError, evaluateIsolationCapabilities } from '@agora/adapters';
+import { AdapterCapabilityError, IsolationRequirementError } from '@agora/adapters';
 import { commandReceipt, goalOverview, taskLabel } from '../tui/results.js';
 import { conversationPage } from '../tui/history.js';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
@@ -546,16 +546,9 @@ it('passes an explicitly named Astra reviewer the plan, returns directly to Chie
   expect(readFileSync(a.configFile, 'utf8')).not.toContain('critic');
 });
 
-it('explains a missing AGY sandbox to a trusted Chief and persists the reason without starting a turn', async () => {
+it('explains a missing process guard to a trusted Chief and persists the reason without starting a turn', async () => {
   const a = await setup(true);
-  a.open.mockImplementationOnce(async input => {
-    evaluateIsolationCapabilities({
-      engineKind: 'agy-acp', engineVersion: '1.5.9999', platform: 'darwin', sandboxRequested: false, settingsProfileIsolated: true,
-      cwd: input.cwd, fileScope: input.principal.fileScope,
-      steer: true, interactiveApproval: true,
-    });
-    throw new Error('Expected disabled sandbox to be rejected');
-  });
+  a.open.mockRejectedValueOnce(new IsolationRequirementError('agy-acp', '缺少 bubblewrap。'));
   const result = await a.cli('auto', 'test startup', '--no-repo-write', '--json');
   expect(result.code, result.err).toBe(1);
   const {startupError} = result.data.deliveries[0];
@@ -644,7 +637,7 @@ it('uses an ordinary reply for single-turn delivery', async () => {
   const root = a.org.store.getSetting('root');
   expect(a.open.mock.calls[0]![0].principal.fileScope.writableRoots).toEqual([root]);
   expect(a.open.mock.calls[0]![0].systemPrompt).toContain('区分方案获认可、已实施、已验证');
-  expect(a.open.mock.calls[0]![0].systemPrompt).toContain('授权的 SSH');
+  expect(a.open.mock.calls[0]![0].systemPrompt).toContain('远端操作只限用户已授权的主机');
   expect(commandReceipt(['auto'], out.out, 'chief')).toBe('');
 });
 

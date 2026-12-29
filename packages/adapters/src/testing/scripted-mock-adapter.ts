@@ -7,7 +7,7 @@ import type {
   StartTurnInput,
   SteerTurnResult,
 } from '../contract.js';
-import { evaluateIsolationCapabilities, type VerifiedReadIsolation } from '../isolation.js';
+import { sessionCapabilities } from '../isolation.js';
 import { makeApprovalRef, requestKey, toErrorMessage } from '../protocol-utils.js';
 import { type BaseActiveTurn, BaseSessionProvider, type BaseSessionState } from '../session-provider-base.js';
 
@@ -26,7 +26,6 @@ export type ScriptedTurnHandler = (ctx: {
 
 export interface ScriptedMockAdapterOptions {
   readonly emulates?: 'codex-app-server' | 'agy-acp' | 'claude-code';
-  readonly verifiedReadIsolation?: VerifiedReadIsolation;
   readonly onTurn: ScriptedTurnHandler;
 }
 
@@ -59,15 +58,7 @@ export class ScriptedMockAdapter extends BaseSessionProvider<MockSession, MockAc
     if (this.sessions.has(input.hostSessionId)) await this.closeSessionUnlocked(input.hostSessionId);
 
     const { connectionGeneration, connectionInstanceId } = this.allocateConnection(input);
-    const capabilities = evaluateIsolationCapabilities({
-      engineKind: this.kind,
-      engineVersion: `mock-1.0.0(${this.options.emulates ?? 'generic'})`,
-      cwd: input.cwd,
-      fileScope: input.principal.fileScope,
-      verifiedReadIsolation: this.options.verifiedReadIsolation ?? 'advisory',
-      steer: true,
-      interactiveApproval: true,
-    });
+    const capabilities = sessionCapabilities(this.kind, `mock-1.0.0(${this.options.emulates ?? 'generic'})`, input);
 
     const session: MockSession = {
       hostSessionId: input.hostSessionId,

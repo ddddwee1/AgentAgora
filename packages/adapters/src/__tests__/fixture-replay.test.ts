@@ -193,7 +193,7 @@ describe('Recorded fixture replay & process crash contract tests', () => {
           },
         });
       } else if (msg.method === 'session/new') {
-        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-crash', modes:{currentModeId:'auto'} } });
+        conn.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-crash', modes:{currentModeId:'default'} } });
       } else if (msg.method === 'session/prompt') {
         conn.sendStderr('fatal: simulated worker crash\n');
         conn.exit(1, null);

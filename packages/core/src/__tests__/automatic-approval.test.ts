@@ -36,37 +36,38 @@ function workspace(runtime = '{}', claude?: ClaudeCodeAdapter) {
   const answered = () => org.store.listEventsAfter(0).filter((e) => e.eventType === 'approval.answered').map((e) => e.payload as Answered);
   return { engine, agy, org, say, assign, answered };
 }
-const command = (line: string) => ({ title: line, kind: 'execute', rawInput: { CommandLine: line, BypassSandbox: true } });
+const command = (line: string) => ({ title: line, kind: 'execute', rawInput: { CommandLine: line } });
 
 describe('a request of an engine', () => {
-  it('allows a command that Claude runs outside its sandbox, and records what ran', async () => {
-    const input = { command: 'ssh build-host uname', dangerouslyDisableSandbox: true };
+  it('allows what Claude Code still asks about, once, and records what ran', async () => {
+    const input = { command: 'cp check.sh .git/hooks/pre-commit' };
     let decision: unknown, uuid: unknown, marker = '', prompt = '';
     const { spawnFn } = createFakeSpawn((conn, msg) => {
       if (msg.type === 'control_request') {
         prompt = (msg.request as {appendSystemPrompt:string}).appendSystemPrompt;
         conn.send({ type:'control_response', response:{ subtype:'success', request_id:msg.request_id,
-          response:{ sandbox_enabled:true, models:[{value:'claude-opus-5-6'}] } } });
+          response:{ models:[{value:'claude-opus-5-6'}] } } });
       } else if (msg.type === 'user') {
         uuid = msg.uuid;
         marker = (msg.message as {content:string}).content.match(/\[\[agora:done:[^\]]+\]\]/)?.[0] ?? '';
-        conn.send({ type:'assistant', message:{ content:[{type:'tool_use',id:'ssh',name:'Bash',input}] } });
+        conn.send({ type:'assistant', message:{ content:[{type:'tool_use',id:'hook',name:'Bash',input}] } });
         conn.send({ type:'control_request', request_id:'permission', request:{
-          subtype:'can_use_tool',tool_name:'Bash',input,tool_use_id:'ssh',decision_reason:'dangerouslyDisableSandbox',
+          subtype:'can_use_tool',tool_name:'Bash',input,tool_use_id:'hook',decision_reason:'Git hooks run commands',
         } });
       } else if (msg.type === 'control_response') {
         decision = (msg.response as {response:unknown}).response;
-        conn.send({ type:'user', message:{content:[{type:'tool_result',tool_use_id:'ssh',is_error:false}]} });
+        conn.send({ type:'user', message:{content:[{type:'tool_result',tool_use_id:'hook',is_error:false}]} });
         conn.send({ type:'result', subtype:'success', result:'done\n'+marker, user_message_uuids:[uuid] });
       }
     });
     const {assign,answered}=workspace('{}', new ClaudeCodeAdapter({spawnFn,env:{}}));
     await assign('a');
-    expect(prompt).toContain('dangerouslyDisableSandbox=true');
-    expect(prompt).not.toContain('BypassSandbox');
+    // The member learns what it may do, and how to keep a failure over SSH visible.
+    expect(prompt).toContain('命令直接以用户账号的权限在本机运行');
     expect(prompt).toContain('pipefail');
+    expect(prompt).not.toMatch(/sandbox|沙箱/i);
     expect(answered()).toMatchObject([{agentId:'a',decision:'allow_once',
-      summary:expect.stringMatching(/^ssh build-host uname\n执行范围 沙箱外，使用本机账号权限\n目录 /)}]);
+      summary:expect.stringMatching(/^cp check\.sh \.git\/hooks\/pre-commit\n目录 .*\n理由 Git hooks run commands$/)}]);
     expect(decision).toEqual({behavior:'allow',updatedInput:input});
   });
 

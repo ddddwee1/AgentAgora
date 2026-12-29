@@ -14,7 +14,7 @@ import { AgentTokenAuthority, createStdioMcpServerSpec, RoleScopedMcpRouter } fr
 import { hasProof, newChallenge, prepareProofs, withdrawProof } from './operator-proof.js';
 import { routeWorkspace, workspaceSubmission } from './workspace-routes.js';
 
-/** A connection may operate the daemon only after it has proved that it runs outside an engine sandbox. */
+/** A connection may operate the daemon only after it has proved that it does not run behind the process guard. */
 type Peer = { operator: boolean; challenge?: string; socket:Socket; attached?:string; scopes:Map<string,string> };
 
 export interface AgoraDaemonServerOptions {

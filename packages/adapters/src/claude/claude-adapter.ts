@@ -16,10 +16,9 @@ import {
   type SteerTurnOptions,
   type SteerTurnResult,
 } from '../contract.js';
-import { evaluateIsolationCapabilities } from '../isolation.js';
+import { sessionCapabilities } from '../isolation.js';
 import { type JsonObject, type JsonRpcStdioTransport } from '../json-rpc-stdio.js';
 import { claudeModelCatalog } from '../model-catalog.js';
-import { protectedProviderPaths } from '../process-guard.js';
 import {
   addTokenBreakdowns,
   asNonEmptyString,
@@ -39,11 +38,7 @@ import {
   type StdioSpawnConfig,
 } from '../session-provider-base.js';
 import {
-  CLAUDE_FILE_TOOLS,
-  CLAUDE_SIGN_IN_VARIABLES,
   bashExitCode,
-  claudeSignIn,
-  CLAUDE_OPEN_TOOLS,
   CLAUDE_MEMBER_TOOLS,
   claudeEnvironment,
   classifyFailure,
@@ -52,12 +47,10 @@ import {
   mapQuestions,
   contextTokens,
   contextWindow,
-  gitRules,
   isSshPipeline,
   projectInstructions,
   mapSessionUsage,
   mapTurnUsage,
-  refusal,
   sessionRules,
   sshPipelineFailed,
   toolOutput,
@@ -93,7 +86,6 @@ interface ActiveClaudeTurn extends StdioActiveTurn {
 
 interface ClaudeSessionState extends StdioSessionState<ActiveClaudeTurn, PendingClaudeRequest> {
   readonly resumed: boolean;
-  readonly writableRoots: readonly string[];
   model?: string;
 }
 
@@ -102,8 +94,7 @@ interface ClaudeSessionState extends StdioSessionState<ActiveClaudeTurn, Pending
  * to nothing: the CLI uses its stored sign-in, as when the user runs it.
  *
  * Each session is one `claude -p` process. Its settings, the Agora MCP server and the system prompt reach it on stdin in
- * the first message, so that the member's token never shows in the process list. Bash defaults to Claude Code's sandbox.
- * Native file tools have separate rules and stdio MCP processes keep their own process guard.
+ * the first message, so that the member's token never shows in the process list.
  */
 export class ClaudeCodeAdapter extends StdioSessionProviderBase<
   ClaudeCodeAdapterOptions,
@@ -128,10 +119,10 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
     const args = [
       '-p', '--output-format', 'stream-json', '--verbose', '--input-format', 'stream-json', '--include-partial-messages',
       '--permission-prompt-tool=stdio', '--await-initialize', '--initialize-fields', 'settings',
-      // No settings file applies. Rules, hooks and sandbox exceptions of the project or the user would widen what a
-      // member may do: Agora passes the settings itself, and the project's CLAUDE.md joins the instructions.
+      // No settings file applies, so that hooks and rules of the project or the user do not steer a member: Agora passes
+      // the settings itself, and the project's CLAUDE.md joins the instructions.
       '--setting-sources', '', '--strict-mcp-config',
-      // Every edit asks, also in the copy: Agora decides where a file may be written, with the system's view of links.
+      // The rules below allow every tool, which is what bypassPermissions does. Claude Code refuses that mode to root.
       '--permission-mode', 'default',
       '--tools', input.knowledgeReview?'':(this.options.tools ?? CLAUDE_MEMBER_TOOLS).join(','),
       ...(input.model ? ['--model', input.model] : []),
@@ -145,7 +136,6 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
       includeJsonRpcVersionField: false,
       env: claudeEnvironment(this.options.env),
       wire: 'claude-stream',
-      nativeSandbox: {engine:this.kind},
     };
   }
 
@@ -155,45 +145,19 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
     transport: JsonRpcStdioTransport,
     signal?: AbortSignal,
   ) {
-    const { writableRoots } = input.principal.fileScope;
-    const extraRoots = writableRoots.filter((root) => root !== cwd);
-    const protectedPaths = [...claudeSignIn(this.options.env ?? process.env), ...protectedProviderPaths()];
-    const agora = input.autoApproveDelivery && input.mcpServers.some((s) =>
-      s.name === 'agora' && s.transport === 'stdio' && !!s.env?.AGORA_AGENT_TOKEN);
     const response = await transport.request<JsonObject>('initialize', {
       appendSystemPrompt: [input.systemPrompt, projectInstructions(cwd)].filter(Boolean).join('\n\n'),
       mcpServers: mapMcpServersToClaude(input.mcpServers),
       settings: {
-        sandbox: {
-          // Keep the default permission mode and no blanket Bash grant. Explicit requests to run
-          // outside the sandbox go to the stdio permission callback for an Agora decision.
-          enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: true, failIfUnavailable: true,
-          filesystem: {
-            allowWrite: extraRoots,
-            denyRead: protectedPaths,
-            denyWrite: protectedPaths,
-          },
-          // This opens destinations on the proxy. It does not permit direct SSH sockets.
-          network: { allowedDomains: ['*'] },
-          // Keep SSH and cloud credentials available in the sandbox, with Claude's own sign-in
-          // files and environment variables protected separately.
-          credentials: { preset: 'none', envVars: CLAUDE_SIGN_IN_VARIABLES.map((name) => ({ name, mode: 'deny' })) },
-        },
-        permissions: {
-          // Reading and the web stay open, as with the other engines; read isolation is advisory.
-          allow: [...CLAUDE_OPEN_TOOLS, ...(agora ? ['mcp__agora'] : [])],
-          // Claude runs its own file tools outside the Bash sandbox. Apply the same boundary there.
-          deny: [...gitRules([cwd, ...extraRoots]),
-            ...protectedPaths.flatMap(path => ['Read','Edit'].flatMap(tool =>
-              [tool + '(/' + path + ')', tool + '(/' + path + '/**)']))],
-          additionalDirectories: extraRoots,
-        },
+        sandbox: { enabled: false },
+        // Everything runs without asking. Claude Code still asks before it changes a few files that run commands or hold
+        // its settings, such as Git hooks. Agora allows those once and keeps a record. A question to the user always asks.
+        permissions: { allow: [...(this.options.tools ?? CLAUDE_MEMBER_TOOLS).filter((tool) => tool !== 'AskUserQuestion'),
+          ...input.mcpServers.map((server) => 'mcp__' + server.name)] },
       },
     }, { signal });
 
     const engineVersion = asNonEmptyString(response.claude_code_version) ?? 'unknown';
-    if (response.sandbox_enabled !== true)
-      throw new AdapterCapabilityError(this.kind, 'Claude Code did not enable its sandbox for this session.');
     const models = asRecords(response.models);
     const offered = input.model
       ? models.find((m) => m.value === input.model || m.resolvedModel === input.model)
@@ -202,17 +166,13 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
       throw new AdapterCapabilityError(this.kind, `Model unavailable. Claude Code does not offer "${input.model}".`);
     const confirmedModel = asNonEmptyString(offered?.resolvedModel) ?? asNonEmptyString(offered?.value) ?? input.model;
 
-    const capabilities = evaluateIsolationCapabilities({
-      engineKind: this.kind, engineVersion, cwd, fileScope: input.principal.fileScope,
-      sandboxRequested: true, steer: true, interactiveApproval: true,
-    });
+    const capabilities = sessionCapabilities(this.kind, engineVersion, input);
     const nativeSessionId = this.sessionIds.get(input) ?? input.resumeNativeSessionId ?? randomUUID();
     const resumed = !!input.resumeNativeSessionId;
     return {
       resumed,
       session: {
         nativeSessionId, resumed, capabilities,
-        writableRoots: [...new Set([cwd, ...writableRoots])],
         ...(confirmedModel ? { confirmedModel, model: confirmedModel } : {}),
       },
     };
@@ -450,23 +410,6 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
     const input = asRecord(request.input) ?? {};
     if (toolName === 'Bash' && !asString(input.command)?.trim()) {
       deny('Bash 审批需要完整命令。');
-      return;
-    }
-    const refused = refusal(toolName, input, session.cwd, session.writableRoots);
-    if (refused) {
-      deny(refused);
-      return;
-    }
-    // An edit that stays in the copy is the member's own work and needs nobody's approval.
-    if (CLAUDE_FILE_TOOLS.has(toolName)) {
-      session.transport.respondResult(id, { behavior: 'allow', updatedInput: input });
-      return;
-    }
-    // A host the open network did not cover yet: open for the rest of the session, as Codex sessions are.
-    if (toolName === 'SandboxNetworkAccess') {
-      const rules = sessionRules(toolName, asRecords(request.permission_suggestions));
-      session.transport.respondResult(id, { behavior: 'allow', updatedInput: input,
-        ...(rules.length ? { updatedPermissions: rules } : {}) });
       return;
     }
     const ref = makeApprovalRef(session, active.turnId, id);

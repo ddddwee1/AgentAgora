@@ -12,7 +12,7 @@ const run = promisify(execFile);
 const unsupported = Symbol('unsupported');
 
 async function agy(args: string[], signal: AbortSignal) {
-  const cmd = providerInvocation('agy', args, true);
+  const cmd = providerInvocation('agy', args, { endWithGuard: true });
   const { stdout, stderr } = await run(cmd.command, cmd.args, {
     cwd: homedir(), encoding: 'utf8', env: { ...process.env, NO_COLOR: '1' },
     signal, killSignal: 'SIGKILL', maxBuffer: 512 * 1024,

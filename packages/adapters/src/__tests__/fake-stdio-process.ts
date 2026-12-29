@@ -56,14 +56,14 @@ export const guarded = (...command: string[]) => process.platform === 'darwin'
   ? { command: '/usr/bin/sandbox-exec', args: ['-p', expect.stringContaining('/operator'), ...command] }
   : { command: expect.stringMatching(/\/bwrap$/), args: expect.arrayContaining(['--unshare-user', ...command]) };
 
-// Minimal success reply for a session with the requested profile and approval policy.
+/** What Codex answers when it grants what the request asks for: full access, or the profile of a knowledge review. */
 export function threadReply(request: JsonObject, id: unknown) {
-  const params = request.params as JsonObject;
+  const { permissions, approvalPolicy, runtimeWorkspaceRoots } = request.params as JsonObject;
   return {
-    thread: { id }, approvalPolicy: params.approvalPolicy,
-    activePermissionProfile: {id:params.permissions,extends:':workspace'},
-    runtimeWorkspaceRoots:params.runtimeWorkspaceRoots,
-    sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: true },
+    thread: { id }, approvalPolicy, runtimeWorkspaceRoots,
+    ...(permissions
+      ? { activePermissionProfile: { id: permissions, extends: ':read-only' }, sandbox: { type: 'readOnly', networkAccess: false } }
+      : { activePermissionProfile: null, sandbox: { type: 'dangerFullAccess' } }),
   };
 }
 
@@ -71,6 +71,8 @@ export function createFakeSpawn(
   onMessage: (conn: FakeServerConnection, msg: JsonObject) => void,
   /** Replaces the immediate exit on a signal. The handler has to call `conn.exit`. */
   onKill?: (conn: FakeServerConnection) => void,
+  /** Requests that get the same plain answer in every test. One that has to time an answer itself leaves it out. */
+  routine: Record<string, JsonObject> = { 'config/read': { config: {} }, 'thread/backgroundTerminals/clean': {} },
 ): { spawnFn: SpawnFunction; connections: FakeServerConnection[] } {
   const connections: FakeServerConnection[] = [];
 
@@ -100,7 +102,8 @@ export function createFakeSpawn(
       if (!trimmed) return;
       const msg = JSON.parse(trimmed) as JsonObject;
       received.push(msg);
-      if (msg.method === 'config/read') conn.send({id:msg.id,result:{config:{}}});
+      const result = routine[String(msg.method)];
+      if (result) conn.send({ id: msg.id, result });
       else onMessage(conn, msg);
     });
 

@@ -28,14 +28,14 @@ node packages/cli/dist/bin.js help
 pnpm test packages/mcp-server
 ```
 
-全部测试由同一个 `vitest` 运行，分三处存放。单元测试在各包的 `src/__tests__/`，启动完整进程的升级、重置和锁文件测试在 `tests/`，网页和中继的测试在 `remote/test/`。最终版本用 `pnpm verify` 检查类型、构建并运行全部测试，升级流程在独立目录执行同一条命令。沙箱会限制监听端口和套接字，成员遇到这类失败时，请在宿主机复核。在 Linux 上运行测试需要 `bubblewrap`。
+全部测试由同一个 `vitest` 运行，分三处存放。单元测试在各包的 `src/__tests__/`，启动完整进程的升级、重置和锁文件测试在 `tests/`，网页和中继的测试在 `remote/test/`。最终版本用 `pnpm verify` 检查类型、构建并运行全部测试，升级流程在独立目录执行同一条命令。在 Linux 上运行测试需要 `bubblewrap`。
 
 ```sh
 npm --prefix remote ci --ignore-scripts
 pnpm verify
 ```
 
-更换 Claude Code 或 Codex 版本后，可以单独核对它们的真实沙箱。这两项检查需要本机已安装对应引擎，Linux 上还需要 `bubblewrap` 和 `socat`，使用临时主目录，不登录账号，也不调用模型。
+更换 Claude Code 或 Codex 版本后，可以单独核对它们的实际权限，包括普通任务和限定写入范围的任务。这些检查需要本机已安装这两种引擎，使用临时主目录，不登录账号，也不调用模型。
 
 ```sh
 AGORA_RUN_LIVE_PROBES=1 pnpm test packages/adapters

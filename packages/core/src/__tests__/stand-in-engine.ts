@@ -48,8 +48,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (method === 'thread/start' || method === 'thread/resume') {
     note(method);
     send({ id, result: { thread: { id: params.threadId ?? 'thread-' + process.pid }, model: params.model, approvalPolicy: params.approvalPolicy,
-      activePermissionProfile:{id:params.permissions,extends:':workspace'},runtimeWorkspaceRoots:params.runtimeWorkspaceRoots,
-      sandbox: { type: 'workspaceWrite', writableRoots: [], excludeSlashTmp: true, networkAccess: true } } });
+      sandbox: { type: 'dangerFullAccess' } } });
   } else if (method === 'turn/start') {
     const { crash, hang, run, exitAfterTurn, end } = plan();
     const { threadId } = params, turn = { id: process.pid + '-' + ++turns };
@@ -102,7 +101,7 @@ const dir = dirname(process.argv[1]);
 const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n');
 const waiting = new Map();
 const model = 'gemini-4-neon-xhigh';
-const session = { sessionId: 'native', modes: { currentModeId: 'auto', availableModes: [{ id: 'auto' }, { id: 'plan' }] },
+const session = { sessionId: 'native', modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'plan' }] },
   models: { currentModelId: model, availableModels: [{ modelId: model }] } };
 let asked = 0;
 createInterface({ input: process.stdin }).on('line', async (line) => {

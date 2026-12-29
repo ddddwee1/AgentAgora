@@ -23,14 +23,25 @@ function makePrincipal(cwd = '/tmp/proj-a'): AgentPrincipal {
 }
 
 describe('CodexAppServerAdapter contract tests', () => {
-  it.each([true,false])('requires native read-only isolation for knowledge reviews (confirmed=%s)',async confirmed=>{
+  it.each(['confirmed','no profile','other profile','wrong base','extra root','online','full access'])(
+    'gives a knowledge review no tools, writes or network, and starts none that Codex does not confirm (%s)',async answer=>{
     const {spawnFn,connections}=createFakeSpawn((conn,msg)=>{
       if(msg.method==='initialize') conn.send({id:msg.id,result:{userAgent:'client/0.171.0'}});
       if(msg.method==='thread/start') {
         const reply=threadReply(msg,'review');
-        conn.send({id:msg.id,result:confirmed?{...reply,
-          activePermissionProfile:{...reply.activePermissionProfile,extends:':read-only'},
-          sandbox:{type:'readOnly',networkAccess:false}}:reply});
+        const changed:Record<string,object>={
+          'no profile':{activePermissionProfile:undefined},
+          'other profile':{activePermissionProfile:{...reply.activePermissionProfile,id:'personal'}},
+          'wrong base':{activePermissionProfile:{...reply.activePermissionProfile,extends:':workspace'}},
+          'extra root':{runtimeWorkspaceRoots:['/tmp/proj-a','/outside']},
+          online:{sandbox:{...reply.sandbox,networkAccess:true}},
+          'full access':{sandbox:{type:'dangerFullAccess'}},
+        };
+        conn.send({id:msg.id,result:{...reply,...changed[answer]}});
+      }
+      if(msg.method==='turn/start') {
+        conn.send({id:msg.id,result:{turn:{id:'t'}}});
+        conn.send({method:'turn/completed',params:{threadId:'review',turn:{id:'t',status:'completed'}}});
       }
     });
     const adapter=new CodexAppServerAdapter({spawnFn});
@@ -39,12 +50,22 @@ describe('CodexAppServerAdapter contract tests', () => {
     const input={hostSessionId:'review',principal,cwd:'/tmp/proj-a',systemPrompt:'',mcpServers:[],knowledgeReview:true};
     expect(()=>adapter.openSession({...input,resumeNativeSessionId:'ordinary'})).toThrow(/isolated/);
     expect(connections).toHaveLength(0);
-    if (!confirmed) await expect(adapter.openSession(input)).rejects.toThrow(IsolationRequirementError);
-    else {
-      await adapter.openSession(input);
-      expect(connections[0]!.args.join(' ')).toContain('extends=":read-only",network={enabled=false}');
-      await adapter.closeSession('review');
-    }
+    if (answer!=='confirmed') return expect(adapter.openSession(input)).rejects.toThrow(IsolationRequirementError);
+    expect((await adapter.openSession(input)).capabilities.access).toBe('none');
+    for await (const _ of adapter.startTurn('review',{turnId:'turn',prompt:'judge'})) { /* Only the request matters here. */ }
+    const {args,received}=connections[0]!;
+    const sent=(method:string)=>received.find(m=>m.method===method)!.params as {permissions:string};
+    const {permissions}=sent('thread/start');
+    expect(permissions).toMatch(/^agora-[0-9a-f-]{36}$/);
+    expect(args).toContain('default_permissions='+JSON.stringify(permissions));
+    const profile=args.find(s=>s.startsWith('permissions.'+permissions+'='));
+    expect(profile).toContain('extends=":read-only",network={enabled=false}');
+    for (const name of ['operator','remote.key','libraries']) expect(profile).toContain('/'+name+'"="deny"');
+    expect(sent('thread/start')).toMatchObject({approvalPolicy:'never',runtimeWorkspaceRoots:['/tmp/proj-a'],
+      config:{web_search:'disabled',features:{shell_tool:false}}});
+    expect(sent('thread/start')).not.toHaveProperty('sandbox');
+    expect(sent('turn/start')).toMatchObject({approvalPolicy:'never',permissions});
+    await adapter.closeSession('review');
   });
 
   it.each([['client/8.0.0-rc.1', '8.0.0-rc.1'], ['custom build', 'unknown']])(
@@ -60,7 +81,7 @@ describe('CodexAppServerAdapter contract tests', () => {
           hostSessionId: 'future', principal: makePrincipal(), cwd: '/tmp/proj-a',
           systemPrompt: '', mcpServers: [], resumeNativeSessionId,
         });
-        expect(opened.capabilities).toMatchObject({ engineVersion: version, verifiedWriteIsolation: 'configured' });
+        expect(opened.capabilities).toMatchObject({ engineVersion: version, access: 'full' });
         expect(opened.resumed).toBe(!!resumeNativeSessionId);
         await adapter.closeSession('future');
       }
@@ -69,10 +90,9 @@ describe('CodexAppServerAdapter contract tests', () => {
 
   it.each([
     ['missing', undefined],
-    ['wrong policy', { type: 'dangerFullAccess' }],
     ['no writes', { type: 'readOnly', networkAccess: true }],
-    ['extra directory', { type: 'workspaceWrite', writableRoots: ['/outside'], networkAccess: false }],
-  ] as const)('rejects a Codex sandbox mismatch before turn/start (%s)', async (_reason, sandbox) => {
+    ['project only', { type: 'workspaceWrite', writableRoots: [], networkAccess: true }],
+  ] as const)('starts no turn when Codex grants less than full access (%s)', async (_reason, sandbox) => {
     const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
       if (msg.method === 'initialize') conn.send({ id: msg.id, result: { userAgent: 'client/0.171.0' } });
       if (msg.method === 'thread/resume') conn.send({ id: msg.id, result: { ...threadReply(msg,'thread'), sandbox } });
@@ -81,30 +101,11 @@ describe('CodexAppServerAdapter contract tests', () => {
     await expect(adapter.openSession({
       hostSessionId: 'deny', principal: makePrincipal(), cwd: '/tmp/proj-a',
       systemPrompt: '', mcpServers: [], resumeNativeSessionId: 'thread',
-    })).rejects.toThrow(IsolationRequirementError);
+    })).rejects.toThrow(AdapterCapabilityError);
     expect(connections[0]!.received.some(m => m.method === 'turn/start')).toBe(false);
   });
 
-  it.each(['missing','other','wrong base','extra root','offline'])('rejects an unconfirmed native profile (%s)', async reason => {
-    const {spawnFn,connections}=createFakeSpawn((conn,msg)=>{
-      if (msg.method==='initialize') conn.send({id:msg.id,result:{}});
-      if (msg.method==='thread/start') {
-        const reply=threadReply(msg,'untrusted');
-        const changed=reason==='missing' ? {activePermissionProfile:undefined}
-          : reason==='other' ? {activePermissionProfile:{...reply.activePermissionProfile,id:'personal'}}
-          : reason==='wrong base' ? {activePermissionProfile:{...reply.activePermissionProfile,extends:':read-only'}}
-          : reason==='extra root' ? {runtimeWorkspaceRoots:['/tmp/proj-a','/outside']}
-          : {sandbox:{...reply.sandbox,networkAccess:false}};
-        conn.send({id:msg.id,result:{...reply,...changed}});
-      }
-    });
-    const adapter=new CodexAppServerAdapter({spawnFn});
-    await expect(adapter.openSession({hostSessionId:'deny',principal:makePrincipal(),cwd:'/tmp/proj-a',
-     systemPrompt:'',mcpServers:[]})).rejects.toThrow(IsolationRequirementError);
-    expect(connections[0]!.received.some(m=>m.method==='turn/start')).toBe(false);
-  });
-
-  it('enables networking on every turn without granting extra writes', async () => {
+  it('gives a member whatever the user may do, on every turn', async () => {
     const {spawnFn,connections} = createFakeSpawn((conn,msg) => {
       if (msg.method === 'initialize') conn.send({id:msg.id,result:{}});
       if (msg.method === 'thread/start' || msg.method === 'thread/resume') {
@@ -127,20 +128,16 @@ describe('CodexAppServerAdapter contract tests', () => {
         const turn = connections.at(-1)!.received.find(m=>m.method==='turn/start')!.params;
         const connection=connections.at(-1)!;
         const thread=connection.received.find(m=>m.method=== (resumeNativeSessionId ? 'thread/resume' : 'thread/start'))!.params as Record<string, unknown>;
-        expect(thread).not.toHaveProperty('sandbox');
         expect(connection.command).toBe('codex');
+        expect(connection.args.join(' ')).not.toContain('permissions');
         expect(connection.received[0]!.params).toMatchObject({capabilities:{experimentalApi:true}});
-        expect(thread.runtimeWorkspaceRoots).toEqual(['/tmp/proj-a']);
-        expect(thread.permissions).toMatch(/^agora-[0-9a-f-]{36}$/);
-        expect(connection.args).toContain('default_permissions='+JSON.stringify(thread.permissions));
-        const profile=connection.args.find(s=>s.startsWith('permissions.'+thread.permissions+'='))!;
-        expect(profile).toContain('network={enabled=true}');
-        expect(profile).toContain('/operator"="deny"');
-        expect(profile).toContain('/remote.key"="deny"');
-        expect(profile).toContain('/libraries"="deny"');
-        expect(profile).toContain('extends=":workspace"');
-        expect(turn).toMatchObject({approvalPolicy:'never',permissions:thread.permissions});
-        expect(turn).not.toHaveProperty('sandboxPolicy');
+        expect(thread).toMatchObject({sandbox:'danger-full-access',approvalPolicy:'never'});
+        // A profile beside the sandbox is an error to Codex, and nothing here takes tools away.
+        for (const name of ['permissions','runtimeWorkspaceRoots','config']) expect(thread).not.toHaveProperty(name);
+        // Its commands know whose they are, so that `agora` can refuse them.
+        expect(connection.options.env).toMatchObject({PATH:process.env.PATH,AGORA_MEMBER_OF:expect.stringMatching(/^\//)});
+        expect(turn).toMatchObject({approvalPolicy:'never'});
+        for (const name of ['permissions','sandboxPolicy']) expect(turn).not.toHaveProperty(name);
       } finally { await adapter.closeSession('check'); }
     }
   });
@@ -209,7 +206,7 @@ describe('CodexAppServerAdapter contract tests', () => {
     })).rejects.toThrow(AdapterCapabilityError);
   });
 
-  it('completes handshake, maps MCP config, enforces write-sandboxed', async () => {
+  it('completes the handshake and maps the MCP configuration', async () => {
     const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
       if (msg.method === 'initialize') {
         conn.send({
@@ -228,7 +225,6 @@ describe('CodexAppServerAdapter contract tests', () => {
     const adapter = new CodexAppServerAdapter({ spawnFn });
     const principal = makePrincipal();
 
-    // write-sandboxed succeeds and reports explicit advisory degradation notice
     const opened = await adapter.openSession({
       hostSessionId: 'h-1',
       principal,
@@ -249,9 +245,7 @@ describe('CodexAppServerAdapter contract tests', () => {
     expect(opened.nativeSessionId).toBe('thr-1');
     expect(opened.resumed).toBe(false);
     expect(opened.capabilities.engineVersion).toBe('0.171.0');
-    expect(opened.capabilities.verifiedWriteIsolation).toBe('configured');
-    expect(opened.capabilities.verifiedReadIsolation).toBe('advisory');
-    expect(opened.capabilities.degradationNotices.length).toBeGreaterThan(0);
+    expect(opened.capabilities.access).toBe('full');
 
     const threadStart = connections[0]!.received.find((m) => m.method === 'thread/start');
     expect((threadStart?.params as Record<string, unknown>)?.developerInstructions).toBe('Role: p1/w1-codex');
@@ -488,6 +482,38 @@ describe('CodexAppServerAdapter contract tests', () => {
     await adapter.closeSession('h-cancel');
   });
 
+  it.each(['answer', 'refusal', 'exit', 'close'])('ends the commands of a cancelled turn before the turn itself (%s)', async (reply) => {
+    // Codex keeps a command that was running in the background, and the end of the turn lets the next member write.
+    let asked: JsonObject | undefined;
+    const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
+      if (msg.method === 'initialize') conn.send({ id: msg.id, result: {} });
+      if (msg.method === 'thread/start') conn.send({ id: msg.id, result: threadReply(msg, 'thread') });
+      if (msg.method === 'turn/start') conn.send({ id: msg.id, result: { turn: { id: 'native' } } });
+      if (msg.method === 'turn/interrupt') {
+        conn.send({ id: msg.id, result: {} });
+        conn.send({ method: 'turn/completed', params: { threadId: 'thread', turn: { id: 'native', status: 'interrupted' } } });
+      }
+      if (msg.method === 'thread/backgroundTerminals/clean') asked = msg;
+    }, undefined, { 'config/read': { config: {} } });
+    const adapter = new CodexAppServerAdapter({ spawnFn });
+    await adapter.openSession({ hostSessionId: 'host', principal: makePrincipal(), cwd: '/tmp/proj-a', systemPrompt: '', mcpServers: [] });
+    const events: AgoraEvent[] = [];
+    const turn = (async () => { for await (const ev of adapter.startTurn('host', { turnId: 't', prompt: 'work' })) events.push(ev); })();
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'turn.started')).toBe(true));
+    await adapter.cancelTurn('host', 't');
+    await vi.waitFor(() => expect(asked?.params).toEqual({ threadId: 'thread' }));
+    expect(events.some((e) => e.type === 'turn.cancelled')).toBe(false);
+    if (reply === 'answer') connections[0]!.send({ id: asked!.id, result: {} });
+    if (reply === 'refusal') connections[0]!.send({ id: asked!.id, error: { code: -32601, message: 'unknown method' } });
+    if (reply === 'exit') connections[0]!.exit(1);
+    const closed = reply === 'close' && adapter.closeSession('host');
+    await turn;
+    await closed;
+    expect(events.filter((e) => e.type === 'turn.cancelled')).toMatchObject([{ cancelRequested: true,
+      nativeStatus: { answer: 'interrupted', refusal: 'interrupted', exit: 'disconnected_unknown', close: 'process_terminated' }[reply] }]);
+    await adapter.closeSession('host');
+  });
+
   it('supports thread/resume and distinguishes exact match vs fresh replacement', async () => {
     const { spawnFn } = createFakeSpawn((conn, msg) => {
       if (msg.method === 'initialize') {
@@ -701,7 +727,6 @@ describe('Codex delivery permissions', () => {
     try {
       const params = connections[0]!.received.find(m => m.method === 'thread/start')!.params as {
         config: { mcp_servers: Record<string, { tools?: Record<string, { approval_mode: string }> }> };
-        permissions: string;
       };
       const { agora, custom } = params.config.mcp_servers;
       expect(Object.keys(agora?.tools ?? {}).sort()).toEqual(expected);

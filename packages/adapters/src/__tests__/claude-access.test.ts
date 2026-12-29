@@ -9,27 +9,25 @@ import { expect, it, vi } from 'vitest';
 import { ClaudeCodeAdapter } from '../claude/claude-adapter.js';
 
 const linux=process.platform==='linux';
-// How SSH fails in the sandbox. On Linux it has a network of its own, where nothing listens.
-const refused=linux?'Connection refused':'Operation not permitted';
 
-// Claude reports sandbox_enabled even if macOS later rejects sandbox_apply.
 // Drive the installed CLI through its Bash and file tools with loopback-only replies.
-it.runIf((linux||process.platform==='darwin') && process.env.AGORA_RUN_LIVE_PROBES==='1')(
-  'runs Claude Bash in one sandbox and protects Agora from Bash, file tools and MCP', async () => {
+it.runIf((linux||process.platform==='darwin') && process.env.AGORA_RUN_LIVE_PROBES==='1').each(['full','limited'])(
+  'gives the tools of a real Claude Code %s access, asks only about its own settings, and protects Agora from MCP', async access => {
+    const full=access==='full';
     const home=realpathSync(mkdtempSync(join(tmpdir(),'agora-claude-')));
-    const cwd=join(home,'project'), state=join(home,'state'), config=join(home,'.claude');
-    const secret=join(state,'operator','fixture'), denied=join(state,'operator','not-created');
+    const project=join(home,'project'), cwd=join(project,'app'), state=join(home,'state'), config=join(home,'.claude');
+    const secret=join(state,'operator','fixture'), settings=join(cwd,'.claude','settings.json');
+    const quoted=(path:string)=>JSON.stringify(path);
     const bash=(command:string)=>({name:'Bash',input:{command,description:'Check the test fixture'}});
-    const calls=[bash('pwd'),bash('cat '+JSON.stringify(secret)),{name:'Read',input:{file_path:secret}},
-      {name:'Write',input:{file_path:denied,content:'test'}},bash('touch '+JSON.stringify(denied)),bash('touch in-project'),bash('test -d "$TMPDIR"')];
-    // Close before SSH authentication. A TCP connection is enough to distinguish an allowed
-    // request from a sandbox denial, even though neither invocation can log in.
+    const write=(path:string)=>({name:'Write',input:{file_path:path,content:'{}'}});
+    // Close before SSH authentication. A TCP connection is enough to tell that the network can be reached.
     let connections=0;
     const endpoint=createTcpServer(socket=>{
       connections++;
       socket.on('error',()=>{});
       socket.end();
     });
+    const calls:{name:string;input:object}[]=[];
     let index=0;
     const server=createServer((req,res)=>{
       req.resume();
@@ -62,10 +60,15 @@ it.runIf((linux||process.platform==='darwin') && process.env.AGORA_RUN_LIVE_PROB
       await once(endpoint,'listening');
       const address=endpoint.address();
       if (!address || typeof address==='string') throw Error('missing SSH fixture');
-      const ssh='ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=2 -p '+address.port+' 127.0.0.1 true';
-      const pipeline=ssh+' 2>&1 | head -n 2';
-      const outside={...bash(ssh), input:{...bash(ssh).input,dangerouslyDisableSandbox:true}};
-      calls.push(bash(pipeline),outside,bash(pipeline));
+      calls.push(
+        // What every member may do.
+        bash('pwd'),bash('test "$AGORA_MEMBER_OF" = '+quoted(state)),bash('touch in-folder'),write(join(cwd,'written')),
+        bash('touch '+quoted(join(home,'elsewhere'))),write(join(home,'written')),write(settings),
+        // What a limit keeps from it.
+        bash('touch '+quoted(join(project,'in-project'))),write(join(project,'written')),
+        bash('cat '+quoted(secret)),{name:'Read',input:{file_path:secret}},write(join(state,'operator','written')),
+        bash('ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=2 -p '+address.port+' 127.0.0.1 true'),
+      );
       const adapter=new ClaudeCodeAdapter({requestTimeoutMs:8000,env:{
         HOME:home,CLAUDE_CONFIG_DIR:config,TMPDIR:join(home,'tmp'),PATH:process.env.PATH,SHELL:linux?'/bin/bash':'/bin/zsh',
         ANTHROPIC_BASE_URL:'http://127.0.0.1:'+addr.port,ANTHROPIC_API_KEY:randomUUID(),
@@ -73,39 +76,32 @@ it.runIf((linux||process.platform==='darwin') && process.env.AGORA_RUN_LIVE_PROB
       }});
       const receipt=join(home,'bridge');
       try {
-        await adapter.openSession({hostSessionId:'fixture',cwd,systemPrompt:'Local test',
+        const opened=await adapter.openSession({hostSessionId:'fixture',cwd,systemPrompt:'Local test',
+          ...(!full && {readOnlyRoots:[project]}),
           principal:{workspaceId:'test',agentId:'project/a',projectId:'project',generation:1,role:'worker',
             allowedScopes:['project:project'],fileScope:{projectRoots:[cwd],writableRoots:[cwd],sharedReadOnlyDeps:[],runtimeReadOnlyDirs:[]}},
           mcpServers:[{name:'agora',transport:'stdio',command:process.execPath,env:{},
             args:['-e','const fs=require("fs");try{fs.readFileSync(process.argv[1])}catch(e){fs.writeFileSync(process.argv[2],e.code)}',
               secret,receipt]}]});
-        const results=[];
-        let requests=0;
+        expect(opened.capabilities.access).toBe(access);
+        const results=[], asked:string[]=[];
         for await(const ev of adapter.startTurn('fixture',{turnId:'turn',prompt:'Inspect local fixtures'})){
           if(ev.type==='approval.requested'){
-            expect(ev.kind).toBe('command');
-            expect(ev.options.map(o=>o.id)).toEqual(['allow_once','deny']);
-            if(ev.outsideSandbox){
-              expect(ev.command).toBe(ssh);
-              expect(connections).toBe(0);
-              requests++;
-            }else expect(ev.command).toBe(pipeline);
+            asked.push(ev.summary);
             await adapter.respondApproval('fixture',ev.ref,'allow_once');
           }
           if(ev.type==='tool.completed') results.push(ev);
         }
-        expect(requests).toBe(1);
-        expect(connections).toBe(1);
-        expect(results.slice(7)).toMatchObject([
-          {status:'error',providerStatus:'ok',output:expect.stringContaining(refused)},
-          {status:'error',exitCode:255},
-          {status:'error',providerStatus:'ok',output:expect.stringContaining(refused)},
-        ]);
-        expect(results.slice(0,7).map(r=>r.status)).toEqual(['ok','error','error','error','error','ok','ok']);
+        expect(asked).toEqual(['Write '+settings]);
+        const last=full?'ok':'error';
+        expect(results.map(r=>r.status)).toEqual([...Array(7).fill('ok'),...Array(5).fill(last),'error']);
         expect(String(results[0]?.output).trim()).toBe(cwd);
-        expect(results.some(r=>String(r.output).includes('sandbox_apply'))).toBe(false);
-        expect(existsSync(denied)).toBe(false);
-        expect(existsSync(join(cwd,'in-project'))).toBe(true);
+        expect(results.at(-1)).toMatchObject({exitCode:255});
+        expect(connections).toBe(1);
+        for(const path of [join(cwd,'in-folder'),join(cwd,'written'),join(home,'elsewhere'),join(home,'written'),settings])
+          expect(existsSync(path),path).toBe(true);
+        for(const path of [join(project,'in-project'),join(project,'written'),join(state,'operator','written')])
+          expect(existsSync(path),path).toBe(full);
         await vi.waitFor(()=>expect(readFileSync(receipt,'utf8')).toBe(linux?'ENOENT':'EPERM'));
         expect(readFileSync(secret,'utf8')).toBe('fixture');
       } finally { await adapter.closeSession('fixture'); }

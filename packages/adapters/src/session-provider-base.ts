@@ -23,9 +23,8 @@ import {
   type StartTurnInput,
   type SteerTurnResult,
 } from './contract.js';
-import { evaluateIsolationCapabilities } from './isolation.js';
-import { type JsonObject, JsonRpcStdioTransport, type NativeSandbox, type SpawnFunction, type WireFormat } from './json-rpc-stdio.js';
-import { providerInvocation, sandboxIssue } from './process-guard.js';
+import { type JsonObject, JsonRpcStdioTransport, type SessionEngine, type SpawnFunction, type WireFormat } from './json-rpc-stdio.js';
+import { memberEnvironment, providerInvocation, sandboxIssue } from './process-guard.js';
 import { descendants, killSurvivors } from './process-tree.js';
 import { makeApprovalRef, requestKey } from './protocol-utils.js';
 
@@ -273,7 +272,7 @@ export interface StdioSpawnConfig {
   readonly command: string;
   readonly args: readonly string[];
   readonly includeJsonRpcVersionField: boolean;
-  readonly nativeSandbox: NativeSandbox;
+  readonly profile?: SessionEngine['profile'];
   /** The engine's environment. The Daemon's own is used when it is left out. */
   readonly env?: NodeJS.ProcessEnv;
   readonly wire?: WireFormat;
@@ -346,12 +345,13 @@ export abstract class StdioSessionProviderBase<
     await this.ensurePendingShutdownCleared(input.hostSessionId, false);
     if (this.sessions.has(input.hostSessionId)) await this.closeSessionUnlocked(input.hostSessionId);
 
-    const issue = this.options.spawnFn ? undefined : sandboxIssue(this.kind);
+    const issue = this.options.spawnFn ? undefined : sandboxIssue();
     if (issue) throw new IsolationRequirementError(this.kind, issue);
     const { connectionGeneration, connectionInstanceId } = this.allocateConnection(input);
     const cwd = resolve(input.cwd);
-    // All engines start their stdio servers as separate processes outside the command sandbox.
-    input={...input,mcpServers:input.mcpServers.map(server=>server.transport==='stdio'
+    const limit = input.readOnlyRoots?.length ? { readOnly: input.readOnlyRoots, writable: cwd } : undefined;
+    // An engine behind the guard has its stdio servers there too. macOS allows no second guard inside the first.
+    if (!limit) input={...input,mcpServers:input.mcpServers.map(server=>server.transport==='stdio'
       ? {...server,...providerInvocation(server.command,server.args)} : server)};
     const spawnConfig = this.buildSpawnConfig(input, cwd);
 
@@ -361,9 +361,9 @@ export abstract class StdioSessionProviderBase<
       transport = new JsonRpcStdioTransport({
         command: spawnConfig.command,
         args: spawnConfig.args,
-        nativeSandbox: spawnConfig.nativeSandbox,
+        engine: { kind: this.kind, limit, profile: spawnConfig.profile },
         cwd,
-        env: spawnConfig.env,
+        env: memberEnvironment(spawnConfig.env),
         ...(spawnConfig.wire ? { wire: spawnConfig.wire } : {}),
         includeJsonRpcVersionField: spawnConfig.includeJsonRpcVersionField,
         idStyle: 'number',
@@ -401,24 +401,6 @@ export abstract class StdioSessionProviderBase<
       await this.closeTransportOrDefer(input.hostSessionId, connectionInstanceId, transport, spawnConfig.onCleanup);
       throw error;
     }
-  }
-
-  protected evaluateStdioIsolation(
-    input: OpenSessionInput,
-    cwd: string,
-    engineVersion: string,
-    extra: { readonly settingsProfileIsolated?: boolean } = {},
-  ): EffectiveSessionCapabilities {
-    return evaluateIsolationCapabilities({
-      engineKind: this.kind,
-      engineVersion,
-      cwd,
-      fileScope: input.principal.fileScope,
-      sandboxRequested: true,
-      settingsProfileIsolated: extra.settingsProfileIsolated,
-      steer: true,
-      interactiveApproval: true,
-    });
   }
 
   protected lookupPendingApproval(hostSessionId: string, ref: NativeApprovalRef) {
