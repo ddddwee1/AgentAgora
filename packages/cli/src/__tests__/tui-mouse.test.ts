@@ -397,6 +397,36 @@ describe('terminal pointer and keyboard', () => {
     expect(t.send).toHaveBeenLastCalledWith('/resume wave-abcd','chief');
   });
 
+  it('opens the missing delivery from the dock and confirms retry and cancellation against different IDs',async()=>{
+    const t=await terminal();
+    const waveId='wave-01234567-89ab-cdef-0123-456789abcdef';
+    const parent={waveId,taskId:'task-parent',projectId:'main',workspaceId:'demo',title:'汇总',required:true,
+      assignee:'main/lead',status:'waiting_dependency' as const,acceptanceCriteria:'完成',revision:1,createdAt:1,updatedAt:1};
+    const child={...parent,taskId:'task-12345678',parentTaskId:parent.taskId,title:'复核',assignee:'main/tester',status:'awaiting_review' as const};
+    t.store.mergeAuthoritativeSnapshot({...t.snapshot,tasks:[parent,child]});
+    await vi.waitFor(()=>expect(t.frame().join('\n')).toContain('/resume '+child.taskId+' · /cancel '+waveId));
+    expect(t.frame().join('')).toContain('未收到有效的交付确认');
+    await t.type('f');
+    expect(t.frame().join('')).toContain('待补交付 · tester');
+    await t.click('r 重试补交');
+    expect(t.send).not.toHaveBeenCalled();
+    await t.type('\r');
+    expect(t.send).toHaveBeenCalledWith('/resume '+child.taskId,'chief');
+    await t.click('f 查看任务');
+    await t.type('C');
+    expect(t.frame().join('')).toContain('确认取消目标');
+    await t.type('\x1b');
+    await t.type('\x1b');
+    expect(t.frame().join('')).toContain('待处理 1');
+    await t.click('C 取消目标');
+    expect(t.send).toHaveBeenCalledTimes(1);
+    await t.click('发送');
+    expect(t.send).toHaveBeenLastCalledWith('/cancel '+waveId,'chief');
+    t.store.mergeAuthoritativeSnapshot({...t.snapshot,tasks:[parent,child].map(task=>({...task,status:'cancelled'}))});
+    await t.type('2');
+    expect(t.frame().join('')).not.toMatch(/重试补交|取消目标|待补交付/);
+  });
+
   it('opens task details without adding chat noise and requires confirmation to pause', async () => {
     const t = await terminal();
     t.store.mergeAuthoritativeSnapshot({ ...t.snapshot, tasks: [{

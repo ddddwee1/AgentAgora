@@ -1,4 +1,4 @@
-import { deliveryOutcome } from '@agora/core';
+import { deliveryOutcome, missingDeliveryActions } from '@agora/core';
 import { kbReceipt } from './kb-results.js';
 import type { MemberModel, ModelCatalog, Task, TaskStatus, WaveRunSummary } from '@agora/protocol';
 
@@ -96,6 +96,7 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   }
   if (args[0] === 'model' && !result.agentId) return modelReceipt(result);
   if (args[0] === 'workspace' && result.workspaces) return workspaceReceipt(result);
+  if (args[0] === 'cancel' && result.summary?.waveId) result = result.summary;
   if (result.waveId && result.exitCode !== undefined) {
     if (result.status === 'running' && result.reason === 'in_progress') return '待继续执行 · ' + result.waveId;
     const deliveries: Delivery[] = result.deliveries ?? [];
@@ -130,8 +131,9 @@ export function commandReceipt(args: string[], output: string, focused?: string)
     if (hidden) lines.push('已汇总 ' + hidden + ' 份协作结果 · 在任务页查看交付');
     if (lines.length === 1 && !stopped && deliveries.length && result.exitCode === 0) return '';
     if (result.resumeOwner) lines.push('接续目标  /resume '+result.resumeOwner);
+    if (result.missingDeliveries?.length) lines.push(...missingDeliveryActions(result.waveId,result.missingDeliveries));
     if (result.goalPaused) lines.push('恢复目标  /resume ' + result.waveId);
-    else if (result.exitCode === 2) lines.push('处理后继续  /resume ' + result.waveId);
+    else if (result.exitCode === 2 && !result.missingDeliveries?.length) lines.push('处理后继续  /resume ' + result.waveId);
     return lines.join('\n');
   }
   if (result.status==='remembered' && typeof result.answer==='string') return result.answer;
@@ -181,6 +183,7 @@ export function goalOverview(tasks:readonly Task[] = []) {
   const current=group.filter(t=>!t.replacedBy);
   const pending=current.filter(t=>!finished(t));
   const active=pending.filter(t=>t.status==='running');
+  const missing=pending.filter(t=>t.status==='awaiting_review');
   const waiting=pending.filter(t=>t.status!=='running'&&!t.attention&&!['awaiting_review','awaiting_human','needs_reconciliation'].includes(t.status));
   const attention=group.some(t=>t.attention)||pending.some(t=>['awaiting_review','awaiting_human','needs_reconciliation'].includes(t.status));
   const {exceptions}=outcome;
@@ -196,9 +199,10 @@ export function goalOverview(tasks:readonly Task[] = []) {
     outcome.partial ? '部分交付' :
     exceptions.length ? '已交付 · 验收有例外' : '已交付';
   const recent=current.filter(t=>finished(t)).sort((a,b)=>b.updatedAt-a.updatedAt);
-  const highlights=[...new Set([...group.filter(t=>t.attention),...active,...pending,...recent.filter(t=>t.required && t.status==='failed'),...recent.filter(t=>exceptions.includes(t.taskId)),...recent])]
+  const highlights=[...new Set([...group.filter(t=>t.attention),...missing,...active,...pending,...recent.filter(t=>t.required && t.status==='failed'),...recent.filter(t=>exceptions.includes(t.taskId)),...recent])]
     .slice(0,5).map(t=>t.taskId);
   return {waveId,rootId:root.taskId,label,history,paused,controlRevision:control.revision,
+    missingDeliveries:missing.map(t=>t.taskId),
     capture:root.capture??group.find(t=>t.capture)?.capture,
     runningMembers,uncertainMembers,exceptions:exceptions.length,open:!!pending.length,title:(root.goalTitle || root.title).replace(/\s+/g,' ').slice(0,120),
     started:group.reduce((v,t)=>Math.min(v,t.createdAt),root.createdAt),

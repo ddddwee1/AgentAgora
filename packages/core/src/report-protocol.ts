@@ -7,9 +7,10 @@ const retired = /^ {0,3}\[\[agora:lesson\]\][ \t]*\{/;
 
 class Fences {
   private open?: string;
+  get inside() { return !!this.open; }
   inCode(line: string) {
     const run = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-    if (!run) return !!this.open;
+    if (!run) return this.inside;
     if (!this.open) this.open = run;
     else if (run.startsWith(this.open) && line.trim() === run) this.open = undefined;
     return true;
@@ -30,6 +31,11 @@ function completion(line: string, marker: string, review: boolean) {
   if (parsed.success) return { assessment: [...new Set(parsed.data)], localPassed: local && !tokens.includes('passed') };
 }
 
+// The last token can start at a chunk boundary, in the middle of the marker.
+function finalToken(text: string) {
+  return /(?:^|\s)(\[\S*)$/.exec(text)?.[1];
+}
+
 interface Report {
   text: string;
   confirmed: boolean;
@@ -44,13 +50,21 @@ export function parseReport(raw: string, taskId: string, review = false): Report
   const lines = raw.trimEnd().split('\n');
   const fences = new Fences();
   let done: ReturnType<typeof completion>;
-  const body = lines.filter((line, i) => {
-    if (fences.inCode(line)) return true;
-    if (retired.test(line)) return false;
-    if (i === lines.length - 1) done = completion(line, completionLine(taskId), review);
-    return !done;
-  });
-  const text = body.length < lines.length ? body.join('\n').trimEnd() : raw;
+  const body: string[] = [];
+  for (let [i, line] of lines.entries()) {
+    const code = fences.inCode(line);
+    if (!code && retired.test(line)) continue;
+    if (!code && i === lines.length - 1) {
+      const token = finalToken(line);
+      // Indentation alone must not turn a code example into a confirmation.
+      if (token && (token === line || line.slice(0, -token.length).trim())) {
+        done = completion(token, completionLine(taskId), review);
+        if (done) line = line.slice(0, -token.length);
+      }
+    }
+    body.push(line);
+  }
+  const text = done || body.length < lines.length ? body.join('\n').trimEnd() : raw;
   return done && text ? { text, confirmed: true, ...done } : { text, confirmed: false };
 }
 
@@ -60,35 +74,70 @@ export function visibleReport(text: string, taskId: unknown) {
   return typeof taskId === 'string' && text.includes('[[agora:') ? parseReport(text, taskId, true).text : text;
 }
 
-/** Forwards ordinary text at once. What may be the start of the completion line is held until it can be told apart. */
+/** Hold only a possible final token. Further prose, even on a later line, makes it visible again. */
 export class ReportDeltas {
   private readonly fences = new Fences();
   private readonly marker: string;
   private pending = '';
-  private mode: 'start' | 'pass' | 'hide' = 'start';
+  private prefix: string | undefined = '';
+  private position: 'start' | 'indent' | 'word' | 'gap' | 'code' = 'start';
 
-  constructor(taskId: string) {
+  constructor(taskId: string, private readonly review = false) {
     this.marker = completionLine(taskId);
   }
 
-  push(delta: string) {
-    let output = '';
-    for (const part of delta.split(/(?<=\n)/)) {
-      const line = this.pending + part;
-      this.pending = '';
-      const end = part.endsWith('\n');
-      if (this.mode === 'start') {
-        if (!end && (/^ {0,3}(`+|~+)[ \t]*\r?$/.test(line) || this.marker.startsWith(line))) {
-          this.pending = line;
+  private advance(text: string) {
+    if (!text) return;
+    for (const part of text.split(/(?<=\n)/)) {
+      if (this.prefix !== undefined) {
+        const line = this.prefix + part;
+        // A fence can span chunks. Forward its characters now but decide its effect only once.
+        if (!part.endsWith('\n') && /^ {0,3}(?:`{1,2}|~{1,2}|(?:`{3,}|~{3,})[ \t]*\r?)?$/.test(line)) {
+          this.prefix = line;
+          this.position = line.trim() ? 'word' : 'indent';
           continue;
         }
-        const done = line.trimEnd() === this.marker || line.startsWith(this.marker + '|') ||
-          line.startsWith(this.marker.slice(0,-2) + '|');
-        this.mode = !this.fences.inCode(line) && done ? 'hide' : 'pass';
+        if (this.fences.inCode(line)) this.position = 'code';
+        this.prefix = undefined;
       }
-      if (this.mode === 'pass') output += line;
-      if (end) this.mode = 'start';
+      if (part.endsWith('\n')) {
+        this.prefix = '';
+        this.position = this.fences.inside ? 'code' : 'start';
+      } else if (this.position !== 'code') {
+        if (part.trim()) this.position = 'word';
+        if (/\s$/.test(part)) this.position = this.position === 'word' || this.position === 'gap' ? 'gap' : 'indent';
+      }
     }
-    return output;
+  }
+
+  private possible(token: string) {
+    if (this.marker.startsWith(token)) return true;
+    const inside = this.marker.slice(0, -2) + '|';
+    const prefix = token.startsWith(inside) ? inside : this.marker + '|';
+    if (!token.startsWith(prefix)) return false;
+    const flags = token.slice(prefix.length);
+    if (flags.includes(']')) return prefix === inside &&
+      !!completion(token.endsWith(']]') ? token : token + ']', this.marker, this.review);
+    const words = flags.split(',');
+    const last = words.pop()!;
+    const options: string[] = this.review ? [...AssessmentSchema.options, 'local_passed'] : AssessmentSchema.options;
+    return words.every(w => options.includes(w)) && options.some(w => w.startsWith(last));
+  }
+
+  push(delta: string) {
+    const text = this.pending + delta;
+    this.pending = '';
+    const trimmed = text.trimEnd();
+    const token = finalToken(trimmed);
+    if (token && (text === trimmed ? this.possible(token) : completion(token, this.marker, this.review))) {
+      const before = trimmed.slice(0, -token.length);
+      this.advance(before);
+      if (this.position === 'start' || this.position === 'gap') {
+        this.pending = text.slice(before.length);
+        return before;
+      }
+      this.advance(text.slice(before.length));
+    } else this.advance(text);
+    return text;
   }
 }

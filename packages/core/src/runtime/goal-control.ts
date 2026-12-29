@@ -62,6 +62,7 @@ function describe(host:Host, wave:StoredWave, tasks:StoredTask[]) {
     paused:paused && canControl, revision, running:[...running], quiet:[...quiet], uncertain:[...uncertain],
     waiting:[...deferred].filter(inactive), ended:[...completed].filter(id=>inactive(id)&&!deferred.has(id)),
     individuallyPaused:[...individual],
+    missingDeliveries:tasks.filter(t=>t.status==='awaiting_review').map(t=>t.taskId),
   };
 }
 
@@ -83,8 +84,17 @@ export function goalStatus(host:Host, waveId?:string) {
 }
 
 type Goal = ReturnType<typeof describe>;
+export function missingDeliveryActions(waveId:string, taskIds:readonly string[]) {
+  return [
+    '未收到有效的交付确认。请先核对已有改动。',
+    ...taskIds.map(id=>'重试补交  /resume '+id),
+    '取消目标  /cancel '+waveId,
+  ];
+}
+
 export function describeGoal(g:Goal) {
-  const state = !g.canControl ? '目标已结束' : !g.paused ? '未设置目标级暂停' :
+  const missing = g.canControl && g.missingDeliveries.length > 0;
+  const state = !g.canControl ? '目标已结束' : !g.paused ? (missing ? '待补交付' : '未设置目标级暂停') :
     g.running.length ? '已暂停新派发，等待当前轮次结束' : g.uncertain.length ? '已暂停新派发，有执行待确认停止' : '目标已暂停';
   return [
     state+' · '+g.title+' · '+g.waveId,
@@ -94,6 +104,7 @@ export function describeGoal(g:Goal) {
     g.waiting.length && '当前未执行  '+g.waiting.join('、'),
     g.ended.length && '已结束  '+g.ended.join('、'),
     g.individuallyPaused.length && '单独暂停的任务  '+g.individuallyPaused.join('、'),
+    ...(missing ? missingDeliveryActions(g.waveId,g.missingDeliveries) : []),
     g.canControl && g.paused && '恢复目标  /resume '+g.waveId,
   ].filter(Boolean).join('\n');
 }
@@ -116,6 +127,10 @@ export function controlGoal(host:Controller, actorKey:ActorKey, commandId:string
     };
     if (action==='status') return reply(goals.map(describeGoal).join('\n\n')||'当前没有未结束的目标');
     if (!waveId && options.length!==1) {
+      if (action==='resume' && !options.length) {
+        const blocked=goals.filter(g=>g.missingDeliveries.length);
+        if (blocked.length) return reply(blocked.map(describeGoal).join('\n\n'),false,blocked);
+      }
       if (!options.length) return reply(action==='pause'?'没有可暂停的目标':'没有由你暂停的目标');
       return reply('有多个目标，请指定一个。尚未改变任何目标。\n'+
         options.map(g=>g.title+'  /'+action+' '+g.waveId).join('\n'));

@@ -1,6 +1,22 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
-import { executionTree, riskLabel, goalWork, modelLoad, taskGroups, taskTone, sectionOf } from '../public/work.js';
+import { executionTree, riskLabel, goalWork, modelLoad, taskGroups, taskResume, taskTone, sectionOf } from '../public/work.js';
+
+test('retries a missing delivery by task and never offers a blocked goal as a shortcut', () => {
+  const parent = { taskId: 'task-owner', waveId: 'wave-one', status: 'waiting_dependency' };
+  const child = { ...parent, taskId: 'task-worker', status: 'awaiting_review' };
+  const tasks = [parent, child];
+  const goal = { waveId: parent.waveId, missingDeliveries: [child.taskId] };
+  assert.deepEqual(goalWork(tasks, goal).requests, [child]);
+  assert.match(riskLabel(child), /未收到有效的交付确认/);
+  assert.deepEqual(taskResume(child, goal, tasks), { label: '重试补交', id: child.taskId });
+  assert.equal(taskResume(parent, goal, [parent]), undefined);
+  assert.equal(taskResume(parent, undefined, tasks), undefined);
+  assert.equal(taskResume({ ...child, attention: { execution: 1 } }, goal, tasks), undefined);
+  assert.equal(taskResume(child, { ...goal, open: false }, []), undefined);
+  assert.deepEqual(taskResume({ ...parent, status: 'paused' }, goal, tasks), { label: '恢复', id: parent.taskId });
+  assert.deepEqual(taskResume({ ...parent, waveId: 'wave-two' }, undefined, tasks), { label: '继续目标', id: 'wave-two' });
+});
 
 test('keeps delegation, blocking dependencies, and terminal execution risk independent', () => {
   const root={taskId:'root',status:'failed',attention:{execution:1},waitsFor:['outside']};

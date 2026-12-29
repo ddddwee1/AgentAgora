@@ -19,6 +19,17 @@ export function taskTone(t) {
   }
 }
 
+// A missing report belongs to the assignment. Resuming the whole goal leaves that assignment blocked.
+export function taskResume(task, goal, tasks = []) {
+  if (task.attention || task.resumeOwner || goal?.open === false || task.status === 'cancelled') return;
+  if (task.status === 'awaiting_review') return { label: '重试补交', id: task.taskId };
+  if (task.status === 'paused') return { label: '恢复', id: task.taskId };
+  if (task.goalControl?.paused || goal?.paused || task.startupError || task.turnError) return;
+  // Older computers send task rows without a list of missing deliveries.
+  if (goal?.missingDeliveries?.length ?? tasks.some(t => t.waveId === task.waveId && t.status === 'awaiting_review')) return;
+  return { label: '继续目标', id: task.waveId };
+}
+
 export function goalWork(tasks, goal) {
   const requests = [], running = [], waiting = [], issues = [];
   for (const t of tasks) {
@@ -163,5 +174,6 @@ export function executionTree(tasks) {
 
 export function riskLabel(t) {
   const r = t.attention;
-  return r ? [r.execution && '执行中断，待确认停止 ×' + r.execution, r.other && '待确认停止'].filter(Boolean).join(' · ') : '';
+  if (r) return [r.execution && '执行中断，待确认停止 ×' + r.execution, r.other && '待确认停止'].filter(Boolean).join(' · ');
+  return t.status === 'awaiting_review' ? '未收到有效的交付确认。请先核对已有改动，再决定是否重试补交。' : '';
 }

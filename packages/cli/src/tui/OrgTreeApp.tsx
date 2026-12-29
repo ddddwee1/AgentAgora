@@ -1,5 +1,6 @@
 import { OperatorMenu,ExecutionPreview,timelineLines,detailLines,type Menu,alertFor,taskTree,useInspection,type ReadPanel } from './Execution.js';
 import { goalOverview, captureLabel } from './results.js';
+import { missingDeliveryActions } from '@agora/core';
 import { lowQuota, quotaRows } from '../quota.js';
 import { ModelPicker, type PickerTarget, type CatalogReader } from './ModelPicker.js';
 import React, { useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
@@ -38,6 +39,7 @@ const helpSections: ReadonlyArray<readonly [string, ReadonlyArray<readonly [stri
     ['1 2 3 4  Tab', '切换对话、任务、模型和账号额度，额度页按 r 刷新'],
     ['[ ]  0  !', '任务页按目标切换，0 全部任务，! 跳到待处理项'],
     ['z', '暂停或恢复所选目标。当前轮次会继续至结束'],
+    ['r  C', '在待补交付的任务详情按 r 重试补交，按 C 取消目标。核对命令后按 Enter 确认'],
     ['x', '本机核对：确认中断的执行已停止，重查成员读过的资料'],
     ['g', '任务页中打开执行人的对话；对话中打开它正在执行的任务'],
     ['PgUp PgDn', '滚动；End 回到最新，h 加载历史记录，o 展开或收起回执'],
@@ -195,8 +197,17 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const tasks = state.tasks ?? [];
   const activeTask = tasks.find(t => t.assignee === focus && t.status === 'running');
   const task = panel === 'task' ? tasks.find(t => t.taskId === taskId) : undefined;
+  const waves=[...new Set(tasks.map(t=>t.waveId))];
+  const waveId=wave!==undefined && (!wave||waves.includes(wave))?wave:state.goal?.waveId;
+  const scoped=waveId?tasks.filter(t=>t.waveId===waveId):tasks;
+  const goal=panel==='tasks'?(waveId?goalOverview(scoped):undefined):state.goal;
   const question = state.pendingUserInputs[0];
-  const alert = question ? question.summary || '请答复问题' : hold?.message;
+  const retry = task?.status === 'awaiting_review' && !task.attention;
+  const alertTasks = panel === 'tasks' ? scoped : tasks;
+  const missing = question || hold ? undefined : retry ? task :
+    alertTasks.find(t=>t.status==='awaiting_review' && !t.attention && (!task || t.waveId===task.waveId));
+  const alert = question ? question.summary || '请答复问题' : hold?.message ??
+    (missing && '/resume '+missing.taskId+' · /cancel '+missing.waveId);
   // One line. Nothing may hide behind a line break or a row of spaces.
   const alertLine = alert ? oneLine(alert) : '';
   const small = cols < 62;
@@ -213,10 +224,6 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const width = Math.max(10, cols - rosterWidth - 2);
   const live = panel==='chat' && !state.offline ? chatProgress(state,focus) : undefined;
   const height = panelHeight - 2 - (live ? 1 : 0);
-  const waves=[...new Set(tasks.map(t=>t.waveId))];
-  const waveId=wave!==undefined && (!wave||waves.includes(wave))?wave:state.goal?.waveId;
-  const scoped=waveId?tasks.filter(t=>t.waveId===waveId):tasks;
-  const goal=panel==='tasks'?(waveId?goalOverview(scoped):undefined):state.goal;
   const {result:taskList,depth}=taskTree([...scoped].reverse());
   const visibleTasks=panel==='tasks'?taskList:[];
   const pos=picked?taskList.findIndex(t=>t.taskId===picked):-1;
@@ -231,6 +238,9 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const showMenu=()=>{if (current) setMenu({taskId:current.taskId});};
   const goalVerb=goal?.paused?'恢复目标':'暂停目标';
   const controlGoal=()=>{if (goal?.open) begin('command',(goal.paused?'/resume ':'/pause ')+goal.waveId);};
+  const retryDelivery=()=>{if (retry) begin('command','/resume '+task.taskId);};
+  const cancelId=retry ? task.waveId : panel==='tasks' && goal?.open ? goal.waveId : undefined;
+  const cancelGoal=()=>{if (cancelId) begin('command','/cancel '+cancelId);};
   const riskCount=scoped.filter(t=>t.attention || ['awaiting_human','awaiting_review'].includes(t.status)).length;
   const overview=panel==='tasks' && goal && height>=4 ? [
     [goal.label,riskCount?'待处理 '+riskCount+' 项 (!)':'',goal.history,goal.title,goal.exceptions?'验收例外 '+goal.exceptions:''].filter(Boolean).join(' · '),
@@ -278,6 +288,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   ] : task ? [
     task.title,
     '状态  ' + taskLabel(task) + ' · ' + who(task.assignee),
+    ...(retry ? missingDeliveryActions(task.waveId,[task.taskId]) : []),
     ...(capture?[captureLabel(capture),...lessons.map((l,i)=>
       (l===chosenLesson?'› ':'  ')+(i+1)+'. '+(l.title??'原修订已变化')+' · '+l.taskId+' · '+(l.publication==='published'?'已分享':l.publication?'本机核对':'本机稿')),
       ...(chosenLesson?['K 切换条目 · E 查看依据'+(chosenLesson.title?' · V 查看正文':'')+(chosenLesson.canShare?' · S 分享':'')]:[])]:[]),
@@ -341,6 +352,12 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const select = (id: string) => { store.selectAgent(id); open(panel === 'model' ? 'model' : 'chat'); };
   const move = (delta: number) => { store.moveFocus(delta); setPage(0); };
   const openTask = (id: string) => { setLessonIndex(0); setTaskId(id); open('task'); };
+  const openAlert = () => {
+    if (!missing) return open('request');
+    setWave(missing.waveId);
+    setPicked(missing.taskId);
+    openTask(missing.taskId);
+  };
   // The chosen task stays on screen as the choice moves.
   const choose = (delta: number) => {
     if (!visibleTasks.length) return;
@@ -428,6 +445,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       setCursor(0);setPicked('');setPage(0);return;
     }
     if (panel==='tasks' && input==='z' && goal?.open) {controlGoal();return;}
+    if (input==='C' && !key.ctrl && cancelId) {cancelGoal();return;}
+    if (input==='r' && retry) {retryDelivery();return;}
     if (panel==='tasks'&&input==='!') {
       const todo=tasks.filter(t=>t.attention||['awaiting_human','awaiting_review'].includes(t.status));
       const next=todo[(todo.findIndex(t=>t.taskId===current?.taskId)+1)%todo.length];
@@ -474,7 +493,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     else if (input === 'p') open('profiles');
     else if (input === 'h') history();
     else if (input === 'o' && panel === 'chat') store.togglePlans();
-    else if (input === 'f' && alert) open('request');
+    else if (input === 'f' && alert) openAlert();
     else if (input === 'b' && question) begin('answer');
     else if (key.return || input === 'i') begin('auto');
     else if (input === '/') begin('command', '/');
@@ -538,6 +557,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
           </>}
         </Box>}
         {task && <Box height={1} columnGap={2}>
+          {retry && button('r 重试补交',retryDelivery,{tone:'green'})}
+          {retry && button('C 取消目标',cancelGoal,{tone:'red'})}
           {task.deliveryState && button('Enter 查看交付', () => submit('/status ' + task.taskId, focus))}
           {chosenLesson && button('K 切换条目',()=>setLessonIndex(i=>(i+1)%lessons.length))}
           {chosenLesson?.title && button('V 查看正文',()=>submit('/kb show '+chosenLesson.id,focus))}
@@ -633,9 +654,9 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const fieldWidth = inner - controlsWidth;
   const field = draft && draftLine(draft, fieldWidth, state.orgNodes);
   const breaks = draft?.text.split('\n').length ?? 1;
-  const hints: Array<readonly [string, string]> = draft ? [['Enter', '发送' + (breaks > 1 ? '（' + breaks + ' 行）' : '')],
+  const hints: Array<readonly [string, string]> = draft ? [['Enter', draft.text.startsWith('/cancel wave-') ? '确认取消目标' : '发送' + (breaks > 1 ? '（' + breaks + ' 行）' : '')],
     ['Alt+Enter', '换行'], ['Esc', '取消'], ['Ctrl+U', '清空']] :
-    panel === 'tasks' ? [['↑↓','选择'],['Enter','详情'],...(goal?.open?[['z',goalVerb] as const]:[]),['[ ]','目标'],['0','全部'],['!','待办'],['x','核对'],['g','对话'],['Esc','返回']] :
+    panel === 'tasks' ? [['↑↓','选择'],['Enter','详情'],...(goal?.open?[['z',goalVerb] as const,['C','取消目标'] as const]:[]),['[ ]','目标'],['0','全部'],['!','待办'],['x','核对'],['g','对话'],['Esc','返回']] :
     panel === 'task' ? [['x','核对与来源'],['g','对话'],...(task?.deliveryState ? [['Enter', '查看交付'] as const] : []), ['PgUp/PgDn', '浏览'], ['Esc', '返回']] :
     panel === 'help' || panel === 'request' ? [['PgUp/PgDn', '浏览'], ['Esc', '返回']] :
     panel === 'profiles' ? [['1-' + Math.min(9, presets.length || 1), '选择预设'], ['Esc', '返回']] :
@@ -646,7 +667,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     [['Enter', '输入'], ['↑↓', '切换成员'], ['Tab', '切换视图'], ...(enabled ? [['滚轮', '浏览'], ['v', '关闭鼠标以复制文字']] as const
       : [['PgUp/PgDn', '滚动']] as const), ['?', '帮助']];
   const subtitle = panel === 'tasks' ? '执行面板 · '+(goal?'目标 '+(waves.indexOf(goal.waveId)+1)+'/'+waves.length:'全部任务')+
-    ' · '+scoped.length+' 项 · 待处理 '+scoped.filter(t=>t.attention).length :
+    ' · '+scoped.length+' 项 · 待处理 '+riskCount :
     panel === 'members' ? '点击选择成员' : panel === 'request' ? requestTitle : panel === 'task' ? '任务详情' :
     panel === 'quota' ? '账号额度 · 本地时间 · 每 5 分钟刷新' :
     panel === 'remote' ? '远程分享' : panel === 'profiles' ? '引擎预设 · 点击编辑' :
@@ -716,6 +737,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
             {panel === 'quota' && (state.quotaLoading ? <Text dimColor>刷新中</Text> :
               refreshQuota && button('r 刷新', () => refreshQuota()))}
             {panel==='tasks' && goal?.open && width>44 && button('z '+goalVerb,controlGoal)}
+            {panel==='tasks' && cancelId && width>=60 && button('C 取消目标',cancelGoal,{tone:'red'})}
             <Box flexGrow={1} />
             <Box height={1} columnGap={2}>
               {panel === 'chat' && state.planView && button(state.planView === 'full' ? 'o 收起' : 'o 全文',
@@ -741,19 +763,19 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       </Box>
       {alert && (
         <Box flexDirection="column" height={dockHeight} paddingX={1} borderStyle={card ? 'round' : undefined} borderColor="yellow">
-          <Box height={1} columnGap={1} ref={bind({ click: () => open('request') })}>
+          <Box height={1} columnGap={1} ref={bind({ click: openAlert })}>
             <Box flexGrow={1} flexShrink={1}><Text wrap="truncate-end">
-              <Text bold color="yellow">{question ? '需要你的答复' : '等待选择模型'}</Text>
+              <Text bold color="yellow">{question ? '需要你的答复' : missing ? '待补交付 · 未收到有效的交付确认' : '等待选择模型'}</Text>
               {!tall && <Text>{'  ' + alertLine}</Text>}
             </Text></Box>
           </Box>
-          {tall && <Box height={1} ref={bind({ click: () => open('request') })}>
+          {tall && <Box height={1} ref={bind({ click: openAlert })}>
             <Text wrap="truncate-end">{fit(alertLine, cols - (card ? 4 : 2))}</Text>
           </Box>}
           <Box height={1} columnGap={3} overflow="hidden">
             {question ? button('b 回答问题', () => begin('answer')) :
               hold && button('选择模型', () => { store.selectAgent(hold.agentId); open('model'); })}
-            {!small && button('f 详情', () => open('request'), { tone: 'gray' })}
+            {missing ? button('f 查看任务 '+missing.taskId,openAlert) : !small && button('f 详情', openAlert, { tone: 'gray' })}
           </Box>
         </Box>
       )}

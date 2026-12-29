@@ -1588,6 +1588,7 @@ main {
   gap: 8px;
 }
 .goalHead small, .goalFoot small { color: var(--dim); font-variant-numeric: tabular-nums; }
+.execOverview .goalHead, .goalFoot { flex-wrap: wrap; }
 .goalTitle {
   display: -webkit-box;
   -webkit-box-orient: vertical;

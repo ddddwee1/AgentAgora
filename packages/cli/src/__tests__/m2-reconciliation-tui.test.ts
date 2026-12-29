@@ -164,9 +164,12 @@ describe('pause, resume, cancel and status in the command line', () => {
 
     // A goal: paused as a whole, then resumed and followed.
     const two = goal('two');
-    expect(await exec('pause', two.waveId)).toMatchObject({ code: 0, methods: ['wave.control'] });
+    expect(await exec('pause', two.waveId, '--seen', '0')).toMatchObject({ code: 0, methods: ['wave.control'] });
+    expect(await exec('resume', two.waveId, '--seen', '0')).toMatchObject({ code: 1, methods: ['wave.control'] });
+    expect(await exec('resume', two.waveId, '--seen', '-1')).toMatchObject({ code: 1, methods: [] });
+    expect(await exec('resume', two.taskId, '--seen', '1')).toMatchObject({ code: 1, methods: [] });
     expect(ws.store.goalControl(two.waveId).paused).toBe(true);
-    const going = await exec('resume', two.waveId);
+    const going = await exec('resume', two.waveId, '--seen', '1');
     expect(going.code, going.stderr).toBe(0);
     expect(going.methods).toEqual(['wave.control', 'wave.run']);
     expect(ws.store.goalControl(two.waveId).paused).toBe(false);

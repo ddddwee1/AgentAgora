@@ -63,6 +63,11 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
     if (args.length !== 2 || !/^(wave|task)-./.test(action ?? '')) throw new Error(name + ' <目标编号 wave-…|任务编号 task-…>');
     return action!.startsWith('wave-') ? 'wave' : 'task';
   };
+  // The web confirmation refers to the pause state that was on screen when it opened.
+  const seen = flags.seen;
+  if (seen !== undefined && (kind() !== 'wave' || typeof seen !== 'string' || !/^\d+$/.test(seen) || !Number.isSafeInteger(Number(seen))))
+    throw new Error('--seen 需要目标的暂停状态版本号');
+  const revision = seen === undefined ? {} : { expected: Number(seen) };
   switch (name) {
     case 'auto': {
       if (!action) throw new Error('请输入消息');
@@ -71,12 +76,12 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
       });
       return output('workspace.submit', { text: args.slice(1).join(' '), ...(flags['no-repo-write'] && {repoWrite:false}) });
     }
-    case 'pause': return kind() === 'wave' ? output('wave.control', { action: 'pause', waveId: action }) : output('task.pause', { taskId: action });
+    case 'pause': return kind() === 'wave' ? output('wave.control', { action: 'pause', waveId: action, ...revision }) : output('task.pause', { taskId: action });
     case 'cancel': return kind() === 'wave' ? output('wave.cancel', { waveId: action }) : output('task.cancel', { taskId: action });
     // Like auto, it follows the goal to its end.
     case 'resume':
       if (kind() === 'task') return output('task.unpause', { taskId: action, run: true });
-      await request('wave.control', { action: 'resume', waveId: action });
+      await request('wave.control', { action: 'resume', waveId: action, ...revision });
       return showResult(io, await request('wave.run', { waveId: action }, undefined), flags.json === true);
     case 'status':
       if (!action) return;

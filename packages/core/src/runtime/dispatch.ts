@@ -683,7 +683,7 @@ export class TurnDispatcher {
 
       const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment, localPassed } = await consumeTurn(this.host, stream, {
         principal, bound, turnId, attemptId, waveId: wave.waveId,
-        startedAt: attempt.startedAt, task: { taskId, pool }, cancelRequested,
+        startedAt: attempt.startedAt, task: { taskId, pool, review: taskBefore.helper?.action === 'review' }, cancelRequested,
       }, this.hooks.subscribers, (ev, files, execution) => this.hooks.handleToolApproval(hostSessionId, execution, ev, files));
 
       activeExec.settling = true;

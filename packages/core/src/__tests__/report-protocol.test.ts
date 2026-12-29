@@ -37,6 +37,46 @@ it('preserves prose and fenced examples, filtering split markers at every chunk 
   }
 });
 
+it('accepts a separate final token after prose, including a split assessment',()=>{
+  const body='已完成本地状态复核，未重复执行写操作。]]';
+  for (const [suffix,assessment] of [
+    [marker,undefined],
+    [marker.slice(0,-2)+'|passed]]',['passed']],
+    [marker+'|failed,unverified',['failed','unverified']],
+  ] as const) {
+    const raw=body+'  \t'+suffix+'\r\n\n';
+    const report=parseReport(raw,taskId);
+    expect(report).toMatchObject({text:body,confirmed:true});
+    expect(report.assessment).toEqual(assessment);
+    const stream=new ReportDeltas(taskId);
+    expect([...raw].map(c=>stream.push(c)).join('').trimEnd()).toBe(body);
+    for (let i=0;i<=raw.length;i++) {
+      const deltas=new ReportDeltas(taskId);
+      expect((deltas.push(raw.slice(0,i))+deltas.push(raw.slice(i))).trimEnd()).toBe(body);
+    }
+  }
+  const local=body+' '+marker+'|local_passed';
+  expect(parseReport(local,taskId,true))
+    .toMatchObject({text:body,confirmed:true,localPassed:true,assessment:['unverified']});
+  const review=new ReportDeltas(taskId,true);
+  expect([...local].map(c=>review.push(c)).join('').trimEnd()).toBe(body);
+  expect(new ReportDeltas(taskId).push('~~ '+marker).trimEnd()).toBe('~~');
+});
+
+it('keeps examples and invalid inline markers visible even across chunks',()=>{
+  for (const raw of [
+    'text'+marker, 'text '+marker+' and more', 'text '+marker+'\r\n\nnext',
+    'text '+completionLine('other'), 'text '+marker+'|unknown', 'text '+marker+'|local_passed',
+    'text\n    '+marker, '   ```md\ntext '+marker, '~~~\ntext '+marker+'\n~~~',
+  ]) {
+    expect(parseReport(raw,taskId)).toEqual({text:raw,confirmed:false});
+    const stream=new ReportDeltas(taskId);
+    expect([...raw].map(c=>stream.push(c)).join('')).toBe(raw);
+  }
+  for (const raw of [marker,'   '+marker,' \r\n'+marker,lesson+' '+marker])
+    expect(parseReport(raw,taskId).confirmed).toBe(false);
+});
+
 it('cleans legacy events, summaries and clipped reports on read, leaving user messages and notes intact',async()=>{
   const env = makeGitWorkspace();
   const store = env.org.store;

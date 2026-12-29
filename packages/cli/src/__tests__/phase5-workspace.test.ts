@@ -1267,6 +1267,68 @@ it('requires a scoped completion line and offers just one correction before stop
   expect(a.org.store.listDirectoryLocks()).toEqual([]);
 });
 
+it('accepts the inline confirmation on the one correction and delivers just the report',async()=>{
+  const a=await setup(false,false);
+  const body='已完成本地状态复核，未重复执行写操作。]]';
+  a.propose('完成复核。');
+  a.turns.mockImplementationOnce(async c=>{
+    const marker=c.prompt.match(/\[\[agora:done:task-[\w-]+\]\]/g)!.at(-1)!;
+    const common={hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now()};
+    const text=body+' '+marker.slice(0,-2)+'|passed]]';
+    c.emit({...common,type:'message.final',text});
+    c.emit({...common,type:'turn.completed',finalText:text});
+  });
+  const result=await a.assign('lead','check the changes');
+  expect(a.turns).toHaveBeenCalledTimes(2);
+  expect(result.data).toMatchObject({status:'succeeded',deliveries:[{evidence:body,assessment:['passed']}]});
+  expect(a.org.store.listArtifacts()).toHaveLength(1);
+  expect(JSON.stringify(a.org.store.listEventsAfter(0))).not.toContain('[[agora:done:');
+});
+
+it.each(['resume','cancel'])('directs a blocked goal to the missing child and settles it on %s',async action=>{
+  const a=await setup(false,false);
+  a.turns.mockImplementationOnce(async ()=>{
+    a.collaborate('lead',{action:'review',agent:'named',required:true,text:'verify the fix'});
+  });
+  a.propose('已检查');
+  a.propose('还未确认');
+  const result=await a.assign('lead','finish after the review');
+  const {waveId,missingDeliveries}=result.data;
+  expect(result.data).toMatchObject({status:'awaiting_human',reason:'missing_delivery',exitCode:2});
+  const [child]=missingDeliveries;
+  expect(a.org.store.listTasks()).toMatchObject([{status:'waiting_dependency'},{taskId:child,status:'awaiting_review'}]);
+  expect(goalOverview(a.org.buildWorkspaceSnapshot().tasks)).toMatchObject({open:true,missingDeliveries:[child]});
+  if (action==='cancel') {
+    const cancelled=await a.cli('cancel',waveId);
+    expect(cancelled.data.summary).toMatchObject({waveId,status:'cancelled'});
+    expect(commandReceipt(['cancel',waveId],cancelled.out)).toBe('已取消 · '+waveId);
+    expect(goalOverview(a.org.buildWorkspaceSnapshot().tasks)).toMatchObject({open:false,missingDeliveries:[],label:'已取消'});
+    expect(a.turns).toHaveBeenCalledTimes(3);
+    return;
+  }
+  const receipt=commandReceipt(['auto'],result.out);
+  for (const text of ['恢复目标 '+waveId,'查看目标状态','继续当前目标']) {
+    const control=await a.cli('auto',text,'--json');
+    expect(control.data).toMatchObject({changed:false,goals:[{waveId,missingDeliveries:[child]}]});
+    for (const reply of [receipt,control.data.answer]) {
+      expect(reply).toContain('/resume '+child);
+      expect(reply).toContain('/cancel '+waveId);
+      expect(reply).not.toContain('/resume '+waveId);
+    }
+  }
+  expect(a.turns).toHaveBeenCalledTimes(3);
+  a.turns.mockImplementation(async c=>{
+    const marker=c.prompt.match(/\[\[agora:done:task-[\w-]+\]\]/g)!.at(-1)!;
+    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),
+      finalText:'checked by '+c.hostSessionId+'\n'+marker});
+  });
+  const resumed=await a.cli('resume',child);
+  expect(resumed.data,resumed.err).toMatchObject({status:'succeeded',exitCode:0});
+  expect(a.turns.mock.calls.map(([c])=>c.hostSessionId)).toEqual(['test:lead','test:named','test:named','test:named','test:lead']);
+  expect(a.turns.mock.calls.at(-1)![0].prompt).toContain('checked by test:named');
+  expect(goalOverview(a.org.buildWorkspaceSnapshot().tasks)?.open).toBe(false);
+});
+
 it('accepts a confirmation only with a body and removes the protocol line from streaming and history',async()=>{
   const a=await setup(true,false);
   const chunks:string[]=[];

@@ -1,4 +1,4 @@
-import { executionTree, riskLabel, chatLayout, goalParts, goalWork, modelLoad, ownWords, sameTitle, sections, sectionOf, taskGroups, taskTone, unseen } from './work.js';
+import { executionTree, riskLabel, chatLayout, goalParts, goalWork, modelLoad, ownWords, sameTitle, sections, sectionOf, taskGroups, taskResume, taskTone, unseen } from './work.js';
 import { activityInfo, ago, compact, messageTime, span, toolInfo, toolSummary } from './format.js';
 import { show } from './show.js';
 import { chooseSession, stateReceiver } from './sync.js';
@@ -1087,6 +1087,7 @@ function briefTitle(title = '') {
   return line.length > 100 ? line.slice(0, 99) + '…' : line;
 }
 const taskById = (id) => state.tasks?.find((t) => t.taskId === id);
+const goalById = (id) => state.goals?.find(g => g.waveId === id) ?? (state.goal?.waveId === id ? state.goal : undefined);
 // The state of a task as a sign. Its color never stands alone: the words are beside it.
 function stateIcon(t) {
   const section = sectionOf(t);
@@ -1124,7 +1125,7 @@ function goalCard(g, tasks, work) {
     root ? button(g.title, () => openTask(root), 'goalTitle') : el('h3', 'goalTitle', g.title),
     ...goalBar(goalParts(g, work)),
     notes && el('small', 'goalNotes', notes),
-    div('goalFoot', g.open && el('small', '', ago(at) + '更新'), gap(), button('全部任务 ›', () => showTasks(), 'link'))));
+    div('goalFoot', g.open && el('small', '', ago(at) + '更新'), gap(), cancelGoalButton(g, 'link danger'), button('全部任务 ›', () => showTasks(), 'link'))));
 }
 function workLink(t) {
   const live = liveOf(t), quiet = isQuiet(live), tone = quiet ? 'warn' : taskTone(t);
@@ -1268,6 +1269,19 @@ function openTask(task, back) {
   const page = () => taskPage(taskById(task.taskId) ?? task, back);
   openPage({ title: briefTitle(task.title), cls: 'sheet', back, body: page(), live: page });
 }
+function resumeButton(task, goal) {
+  const option = taskResume(task, goal, state.tasks);
+  if (!option) return;
+  const { label, id } = option;
+  if (id === task.waveId) return keyed('goal', confirmBtn(label, '继续执行', id,
+    () => action(['resume', id], 'chief'), 'secondary', undefined, '继续'));
+  return keyed('resume', confirmBtn(label, label, [task.title, id], () => {
+    const latest = taskById(id);
+    if (latest?.status !== task.status || latest.revision !== task.revision || latest.attention)
+      return notify('任务已变化，请重新查看', true);
+    action(['resume', id]);
+  }, 'primary', undefined, label));
+}
 function taskPage(task, back) {
   const here = () => openTask(task, back);
   const live = liveOf(task), title = briefTitle(task.title);
@@ -1275,6 +1289,7 @@ function taskPage(task, back) {
   const body = task.acceptanceCriteria && task.acceptanceCriteria.startsWith(task.title.replace(/…$/, '')) ? task.acceptanceCriteria : task.title;
   const question = state.pendingUserInputs.find((q) => q.taskId === task.taskId);
   const member = nodeFor(task.assignee);
+  const goal = goalById(task.waveId);
   const command = (label, verb, cls) => confirmBtn(label, label, task.title, () => action([verb, task.taskId]), cls, undefined, label);
   const fact = (label, value) => value && keyed(label, div('fact', el('dt', '', label), el('dd', '', value)));
   const alert = (text, tone) => text && keyed(tone + text, div('alert ' + tone, icon('alert'), el('span', '', text)));
@@ -1283,9 +1298,9 @@ function taskPage(task, back) {
     .map(([label, id]) => [label, taskById(id)]).filter(([, t]) => t);
   return present([
     task.capture&&keyed('capture',captureSummary(task.capture)),
-    riskLabel(task)&&keyed('risk',div('alert warn',riskLabel(task))),
     keyed('state', div('taskState', stateIcon(task), tag(taskLabel(task), taskTone(task) || sectionOf(task)),
       live ? el('span', isQuiet(live) ? 'warn' : '', live.phase) : false, gap(), el('small', '', ago(live?.at ?? task.updatedAt) + '更新'))),
+    alert(riskLabel(task), 'warn'),
     tools && keyed('tool-activity', div('activityBody',
       ...toolInfo(tools).map(label => el('span', '', label)))),
     question && keyed('question', div('alert warn', icon('chat'), el('span', '', question.summary))),
@@ -1316,13 +1331,12 @@ function taskPage(task, back) {
       question && keyed('answer', button('回答问题', () => openReply(question, here), 'primary')),
       task.deliveryState && keyed('report', button('查看交付', () => showReport(task, here), question ? 'secondary' : 'primary')),
       task.resumeOwner && keyed('continue', confirmBtn('接续原目标', '接续原目标', task.title, () => action(['resume', task.taskId], task.assignee), 'primary', undefined, '接续')),
-      task.status === 'paused' && keyed('resume', command('恢复', 'resume', 'primary')),
+      resumeButton(task, goal),
       member && keyed('add', button('补充要求', () => { if (selectAgent(task.assignee)) compose('auto'); }, 'secondary')),
       keyed('changes', button('目录改动', () => showChanges(task.assignee, here), 'secondary')),
-      task.goalControl?.paused && goalButton(state.goals?.find(g=>g.waveId===task.waveId)),
-      !task.goalControl?.paused && !task.attention && !task.resumeOwner && !task.startupError && !task.turnError && keyed('goal',
-        confirmBtn('继续目标', '继续执行', task.waveId, () => action(['resume', task.waveId], 'chief'), 'secondary', undefined, '继续')),
+      task.goalControl?.paused && goalButton(goal),
       ...(ACTIVE_STATUSES.has(task.status) ? [keyed('pause', command('暂停', 'pause', 'secondary')), keyed('cancel', command('取消任务', 'cancel', 'secondary danger'))] : []),
+      task.status === 'awaiting_review' && cancelGoalButton(goal),
     ]))),
     executionHistory(task),
   ]);
@@ -1358,6 +1372,15 @@ function taskGroup(g) {
   node.ontoggle = ({ currentTarget: { open } }) => { if (open === standing) folds.delete(id); else folds.set(id, open); };
   return keyed(id, node);
 }
+function cancelGoalButton(goal, cls = 'secondary danger') {
+  if (!goal?.open) return;
+  return keyed('cancel-goal', confirmBtn('取消目标', '确认取消整个目标？',
+    [goal.title, goal.waveId, '将停止此目标下所有未结束的任务。已有文件改动会保留。'], () => {
+      if (detached || state.offline) return notify('请重新连接后再操作', true);
+      if (!goalById(goal.waveId)?.open) return notify('目标已结束，请刷新后查看');
+      action(['cancel', goal.waveId], 'chief');
+    }, cls, undefined, '确认取消目标'));
+}
 function goalButton(goal) {
   if (!goal?.open || !Number.isSafeInteger(goal.controlRevision)) return;
   const verb=goal.paused?'恢复目标':'暂停目标';
@@ -1366,7 +1389,7 @@ function goalButton(goal) {
     confirmAction(verb,[goal.title,goal.paused?'按原有依赖继续，单独暂停的任务保持暂停。':
       '停止这个目标的新派发。当前轮次和检查仍会执行到结束，期间可能继续联网。'],()=>{
       if (detached||state.offline) return notify('请重新连接后再操作',true);
-      action(['wave',goal.paused?'resume':'pause',goal.waveId,'--seen',String(goal.controlRevision)],'chief');
+      action([goal.paused?'resume':'pause',goal.waveId,'--seen',String(goal.controlRevision)],'chief');
     },verb);
   },'secondary');
 }
@@ -1389,10 +1412,9 @@ function executionBoard(goal,rows) {
     rows.find(t=>t.status==='running') || rows[0];
   if (target && (!selectedTask||taskById(selectedTask))) selectedTask=target.taskId;
   const metric=(count,label)=>div('execMetric',el('strong','',count),el('small','',label));
-  const control=goalButton(goal);
   const overview=div('execOverview',
     div('goalHead',tag(goal.label,goal.paused||goal.exceptions||goal.attention.length||goal.label==='失败'?'warn':'good'),
-      el('small','',ago(goal.updated)+'更新'),gap(),control),
+      el('small','',ago(goal.updated)+'更新'),gap(),goal.open&&div('row',goalButton(goal),cancelGoalButton(goal))),
     goal.paused&&p(goal.runningMembers?.length?'暂停新派发，仍在执行 · '+goal.runningMembers.map(name).join('、'):'暂停新派发，已保留任务进度。','warn'),
     goal.paused&&goal.uncertainMembers?.length>0&&p('待确认停止 · '+goal.uncertainMembers.map(name).join('、'),'warn'),
     el('h3','',goal.title),
@@ -1428,9 +1450,12 @@ function executionBoard(goal,rows) {
       p('验收 · '+(target.acceptanceCriteria||'未指定'),'muted'),
       live&&p((isQuiet(live)?'无新进展，尚无结束回执 · 上次 ':'')+live.phase+' · '+ago(live.at)+'更新',isQuiet(live)?'warn':''),
       target.steerPending&&p('插话送达待确认，避免重复发送。','warn'),
+      target.status==='awaiting_review'&&p(riskLabel(target),'warn'),
       target.turnError&&p(target.turnError,'warn'),
       target.summary&&p(target.summary.slice(0,320),'execSummary'),
-      div('actions',button('任务详情',()=>openTask(target),'primary'),button('与 '+name(target.assignee)+' 对话',()=>selectAgent(target.assignee),'secondary'),
+      div('actions',target.status==='awaiting_review'&&resumeButton(target,goal),
+        button('任务详情',()=>openTask(target),target.status==='awaiting_review'?'secondary':'primary'),
+        button('与 '+name(target.assignee)+' 对话',()=>selectAgent(target.assignee),'secondary'),
         target.deliveryState&&button('查看交付',()=>showReport(target),'secondary'),
         button('目录改动',()=>showChanges(target.assignee),'secondary')),
       executionHistory(target)));

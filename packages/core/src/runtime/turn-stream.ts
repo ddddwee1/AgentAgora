@@ -43,7 +43,7 @@ interface Turn {
   attemptId: string;
   waveId?: string;
   startedAt: number;
-  task?: { taskId: string; pool: 'execution' | 'interaction' };
+  task?: { taskId: string; pool: 'execution' | 'interaction'; review: boolean };
   /** Whether the user asked for this turn to stop. */
   cancelRequested(): boolean;
 }
@@ -100,8 +100,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
   let localPassed = false;
   function reply(raw: string) {
     if (!task) return raw;
-    const review = raw.includes('local_passed') && store.getTask(task.taskId)?.helper?.action === 'review';
-    const report = parseReport(raw, task.taskId, review);
+    const report = parseReport(raw, task.taskId, task.review);
     confirmed = report.confirmed;
     assessment = report.assessment;
     localPassed = !!report.localPassed;
@@ -170,7 +169,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     } else if (ev.type === 'message.delta') {
       const phase = withPendingTools('正在回复');
       progress(phase,ev.timestamp);
-      const chunk = task ? (deltas ??= new ReportDeltas(task.taskId)).push(ev.delta) : ev.delta;
+      const chunk = task ? (deltas ??= new ReportDeltas(task.taskId, task.review)).push(ev.delta) : ev.delta;
       if (!chunk) continue;
       const delta = {
         daemonEpoch, workspaceId, hostSessionId, turnId, deltaType: ev.type, timestamp: ev.timestamp,

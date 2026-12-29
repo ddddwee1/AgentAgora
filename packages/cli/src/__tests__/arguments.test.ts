@@ -239,7 +239,8 @@ describe('the one set of commands', () => {
 
   it('lets Remote run only the commands of this set, without the options of earlier releases', () => {
     for (const args of [['auto', '检查'], ['auto', '--no-repo-write', '--', '检查'], ['pause', 'wave-1'], ['resume', 'task-1'],
-      ['cancel', 'wave-1'], ['answer', 'input-1', '--', '好'], ['model'], ['model', 'catalog'], ['model', 'set', 'codex', 'gpt'], ['model', 'set', 'lead', 'codex-app-server', 'gpt', '--effort', 'high'],
+      ['pause', 'wave-1', '--seen', '0'], ['resume', 'wave-1', '--seen', '1'], ['cancel', 'wave-1'],
+      ['answer', 'input-1', '--', '好'], ['model'], ['model', 'catalog'], ['model', 'set', 'codex', 'gpt'], ['model', 'set', 'lead', 'codex-app-server', 'gpt', '--effort', 'high'],
       ['status'], ['status', 'task-1'], ['commit'], ['commit', 'a.ts', '--message', '说明'], ['kb', 'search'], ['kb', 'search', '规则'], ['kb', 'show', 'a'], ['help']])
       expect(remoteArgs(args)).toEqual(args);
     for (const name of gone) expect(() => remoteArgs([name, 'list'])).toThrow(name + ' 命令已移除');
