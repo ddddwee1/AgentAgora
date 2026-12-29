@@ -1,5 +1,6 @@
 import { OperatorMenu,ExecutionPreview,timelineLines,detailLines,type Menu,alertFor,taskTree,useInspection,type ReadPanel } from './Execution.js';
 import { goalOverview, captureLabel } from './results.js';
+import { lowQuota, quotaRows } from '../quota.js';
 import { ModelPicker, type PickerTarget, type CatalogReader } from './ModelPicker.js';
 import React, { useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { Box, Text, useApp, useInput, usePaste, useWindowSize } from 'ink';
@@ -21,19 +22,20 @@ export interface OrgTreeAppProps {
   readonly ui?: Partial<Handoff>;
   readonly readCatalog?: CatalogReader;
   readonly refreshModels?: () => void;
+  readonly refreshQuota?: () => void;
   readonly onLine?: (text: string, focused: string | null) => Promise<boolean | void>;
   readonly onLoadHistoryPage?: (agentId: string) => void;
   readonly onRenderCommit?: (state: TuiViewState) => void;
   readonly onExit?: () => void;
 }
 
-type Panel = 'chat' | 'tasks' | 'task' | 'model' | 'help' | 'members' | 'request' | 'remote' | 'profiles';
+type Panel = 'chat' | 'tasks' | 'task' | 'model' | 'help' | 'members' | 'request' | 'remote' | 'profiles' | 'quota';
 type HelpRow = { title?: string; key?: string; text: string };
 
 const helpSections: ReadonlyArray<readonly [string, ReadonlyArray<readonly [string, string]>]> = [
   ['浏览', [
     ['↑ ↓  k j', '切换成员；任务页中选择任务，Enter 查看'],
-    ['1 2 3  Tab', '对话、任务、模型三个视图'],
+    ['1 2 3 4  Tab', '切换对话、任务、模型和账号额度，额度页按 r 刷新'],
     ['[ ]  0  !', '任务页按目标切换，0 全部任务，! 跳到待处理项'],
     ['z', '暂停或恢复所选目标。当前轮次会继续至结束'],
     ['x', '本机核对：确认中断的执行已停止，重查成员读过的资料'],
@@ -130,7 +132,7 @@ const engineName = (kind?: string) => kind === 'agy-acp' ? 'AGY' : kind === 'cod
 const oneLine = (text: string) => text.trim().replace(/\s*\n\s*/g, ' ↵ ').replace(/\s+/g, ' ');
 
 export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
-  store, mouse = false, remote, ui, panelRequest, readCatalog, refreshModels, onLine, onLoadHistoryPage, onRenderCommit, onExit,
+  store, mouse = false, remote, ui, panelRequest, readCatalog, refreshModels, refreshQuota, onLine, onLoadHistoryPage, onRenderCommit, onExit,
 }) => {
   const { exit } = useApp();
   const { columns: cols, rows } = useWindowSize();
@@ -323,8 +325,10 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     '推理      ' + (member.effort ?? '未载入') + (member.pending ? ' · 下轮生效' : ''),
     ...(state.usage ? ['', '工作区累计 · ' + state.usage.turns + ' 轮', ...usageRows(state.usage)] : []),
   ].flatMap(line => wrapRows(line, width)) : [];
+  const quotaLines = panel === 'quota' ? quotaRows(state.quotas ?? [], state.quotaLoading)
+    .flatMap(row => wrapRows(row.text, width).map(text => ({ ...row, text }))) : [];
   const hasActions = task || panel === 'remote';
-  const totalRows = panel === 'profiles' ? presets.length : panel === 'tasks' ? visibleTasks.length + overview.length + historyRows : panel === 'model' && member
+  const totalRows = panel === 'quota' ? quotaLines.length : panel === 'profiles' ? presets.length : panel === 'tasks' ? visibleTasks.length + overview.length + historyRows : panel === 'model' && member
     ? modelRows.length + 1 : panel === 'help' ? help.length : detailRows.length + (hasActions ? 1 : 0);
   const maxPage = Math.max(0, totalRows - height);
   const offset = Math.min(maxPage, page);
@@ -412,6 +416,11 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     }
     if (key.pageUp || key.pageDown) { scroll((key.pageUp ? 1 : -1) * Math.max(1, height - 1)); return; }
     if (draft) { editor.keypress(input, key); return; }
+    if (panel === 'quota') {
+      if (input === 'r') { refreshQuota?.(); return; }
+      if (key.upArrow || input === 'k') { scroll(1); return; }
+      if (key.downArrow || input === 'j') { scroll(-1); return; }
+    }
     if (panelRequest && input==='x' && current) {showMenu();return;}
     if (panel==='tasks' && (input==='['||input===']'||input==='0')) {
       const i=waves.indexOf(waveId??'');
@@ -454,10 +463,11 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     else if (key.downArrow || input === 'j') move(1);
     else if (key.home) scroll(Infinity);
     else if (key.end) latest();
-    else if (key.tab) open(panel === 'chat' ? 'tasks' : panel === 'tasks' ? 'model' : 'chat');
+    else if (key.tab) open(panel === 'chat' ? 'tasks' : panel === 'tasks' ? 'model' : panel === 'model' ? 'quota' : 'chat');
     else if (input === '1') open('chat');
     else if (input === '2') open('tasks');
     else if (input === '3') open('model');
+    else if (input === '4') open('quota');
     else if (input === '?') toggleHelp();
     else if (input === 'v') toggleMouse();
     else if (input === 'R' && key.eventType !== 'repeat') toggleRemote();
@@ -499,6 +509,10 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       return presets.slice(offset, offset + height).map((preset, i) => item(preset[0], () => pickPreset(preset),
         <Text wrap="truncate-end"><Text bold color="cyan">{String(offset + i + 1)}</Text>
           {fit(' ' + presetLabel(preset[0]) + ' · ' + (preset[1] ? preset[1].model + ' · ' + preset[1].effort : '已关闭'), width - 2)}</Text>));
+    }
+    if (panel === 'quota') {
+      return quotaLines.slice(offset, offset + height).map(({ text, tone }, i) =>
+        <Text key={i} wrap="truncate-end" bold={tone === 'cyan'} color={tone}>{text}</Text>);
     }
     if (panel === 'help') {
       return help.slice(offset, offset + height).map((row, i) => row.title
@@ -625,6 +639,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     panel === 'task' ? [['x','核对与来源'],['g','对话'],...(task?.deliveryState ? [['Enter', '查看交付'] as const] : []), ['PgUp/PgDn', '浏览'], ['Esc', '返回']] :
     panel === 'help' || panel === 'request' ? [['PgUp/PgDn', '浏览'], ['Esc', '返回']] :
     panel === 'profiles' ? [['1-' + Math.min(9, presets.length || 1), '选择预设'], ['Esc', '返回']] :
+    panel === 'quota' ? [['r', '刷新额度'], ['↑↓', '浏览'], ['Esc', '返回']] :
     panel === 'remote' ? [['R', '切换分享状态'], ['Esc', '返回']] :
     panel === 'model' ? [['Enter', '更换型号'], ['p', '引擎预设'], ['Esc', '返回']] :
     panel === 'members' ? [['↑↓', '选择成员'], ['Esc', '返回']] :
@@ -633,6 +648,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const subtitle = panel === 'tasks' ? '执行面板 · '+(goal?'目标 '+(waves.indexOf(goal.waveId)+1)+'/'+waves.length:'全部任务')+
     ' · '+scoped.length+' 项 · 待处理 '+scoped.filter(t=>t.attention).length :
     panel === 'members' ? '点击选择成员' : panel === 'request' ? requestTitle : panel === 'task' ? '任务详情' :
+    panel === 'quota' ? '账号额度 · 本地时间 · 每 5 分钟刷新' :
     panel === 'remote' ? '远程分享' : panel === 'profiles' ? '引擎预设 · 点击编辑' :
     panel === 'help' ? 'AgentAgora · 使用帮助' : undefined;
   // The header keeps to one row. What does not fit gives way in turn: the pools, the mouse switch, the word Remote,
@@ -696,6 +712,9 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
             {tab('chat', width < 48 ? '对话' : '1 对话')}
             {tab('tasks', width < 48 ? '任务' : '2 任务')}
             {tab('model', width < 48 ? '模型' : '3 模型')}
+            {tab('quota', (width < 48 ? '额度' : '4 额度') + (state.quotas?.some(lowQuota) ? ' !' : ''))}
+            {panel === 'quota' && (state.quotaLoading ? <Text dimColor>刷新中</Text> :
+              refreshQuota && button('r 刷新', () => refreshQuota()))}
             {panel==='tasks' && goal?.open && width>44 && button('z '+goalVerb,controlGoal)}
             <Box flexGrow={1} />
             <Box height={1} columnGap={2}>

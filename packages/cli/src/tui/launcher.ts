@@ -11,6 +11,7 @@ import { describePlan, typedChange } from '../workspace-command.js';
 import { preview } from '../workspace-files.js';
 import { agoraHome } from '../startup.js';
 import { commandReceipt } from './results.js';
+import { loadQuotas } from '../quota.js';
 import { parseFlags, parseLine, splitText, toArgv } from '../arguments.js';
 import { OrgTreeApp } from './OrgTreeApp.js';
 import { TuiStreamStore, type TuiStreamStoreOptions, type TuiViewState } from './stream-store.js';
@@ -150,6 +151,23 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
   store.start();
   if(previous?.resetNote) store.note('chief',previous.resetNote,false,true);
 
+  let quotaTimer: NodeJS.Timeout | undefined;
+  let readingQuota = false;
+  const refreshQuota = (force = true) => {
+    if (closed || !store || readingQuota || store.getViewState().offline) return;
+    clearTimeout(quotaTimer);
+    readingQuota = true;
+    store.applyQuota(true);
+    void loadQuotas(client, force, q => {
+      if (!closed && !reattaching) store?.applyQuota(true, q);
+    }).finally(() => {
+      readingQuota = false;
+      if (closed) return;
+      store?.applyQuota(false);
+      quotaTimer = setTimeout(() => refreshQuota(false), 300_000).unref();
+    });
+  };
+
   // The service was stopped, replaced or has crashed. Requests open a new connection by themselves, the event stream does not.
   let reattaching = false;
   const reattach = async () => {
@@ -170,6 +188,8 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
         orderedStream.initialize(snapshot.snapshotSeq, missedEvents);
         store!.mergeAuthoritativeSnapshot(snapshot);
         store!.setOffline();
+        clearTimeout(quotaTimer);
+        quotaTimer = setTimeout(() => refreshQuota(false), 250).unref();
         break;
       } catch (error) {
         const { code, message } = error as NodeJS.ErrnoException;
@@ -213,6 +233,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     if (closed) return;
     closed = true;
     clearInterval(timer);
+    clearTimeout(quotaTimer);
     remote.disable();
     foreground.abort();
     for (const timer of refreshTimers.values()) clearTimeout(timer);
@@ -270,7 +291,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     let feedback: string | undefined;
     // Keep local drafts, confirmations and file errors out of the Remote transcript.
     const [verb] = parseFlags(splitText(args).head).positionals;
-    const local = !operator && (verb === 'kb' || verb === 'workspace');
+    const local = !operator && (verb === 'kb' || verb === 'workspace' || verb === 'quota');
     const output = (value: string) => { if (!closed) store?.note(target, value.trimEnd(),false,local); };
     const auto = args[0] === 'auto';
     let reported = false;
@@ -309,7 +330,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
 
   const remote = new RemoteSession(store, client, execute, undefined, options.selfDevRoot, undefined, wake,
     control && options.startDaemon && client.expectedGeneration ? new RemoteReset(agoraHome(),client,finishReset) : undefined,
-    scheduleStatusRefresh);
+    scheduleStatusRefresh, refreshQuota);
   if (previous?.agent) store.selectAgent(previous.agent);
   if (initial && (inProgress(initial) || previous?.upgrade === initial.id)) remote.setProgress(initial);
   if (previous?.share) remote.enable(previous.share);
@@ -321,6 +342,7 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
       remote,
       ui,
       panelRequest: (method,params)=>client.request(method,{workspaceId:store?.getViewState().workspaceId,...params}),
+      refreshQuota,
       refreshModels: () => {
         void client.request('model.list', { workspaceId: store?.getViewState().workspaceId })
           .then(scheduleSnapshotRefresh)
@@ -343,6 +365,8 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
     },
   );
 
+  // Render and attach first. A missing or hung CLI must never delay startup.
+  quotaTimer = setTimeout(() => refreshQuota(false), 250).unref();
   if (control) {
     timer = setInterval(() => {
       if (closed) return;

@@ -15,6 +15,7 @@ import { parseFlags } from './arguments.js';
 import { deviceStatus, pairCli, remoteUrl } from './remote-pair.js';
 import { kbHelp, kbRequest } from './kb.js';
 import { launchTui } from './tui/launcher.js';
+import { loadQuotas, quotaRows } from './quota.js';
 export type { CliIo } from './user-commands.js';
 
 export function formatStatusLine(status: PoolStatusSnapshot): string {
@@ -125,6 +126,13 @@ export async function runCli(
     if (io.signal?.aborted) return 130;
     io.signal?.addEventListener('abort', disconnect, { once: true });
     if (subcommand === 'daemon') return print(managed ? await stopLocalDaemon(client) : await client.request('daemon.stop'));
+    if (subcommand === 'quota') {
+      if (positionals.length !== 1) throw new Error('agora quota [--refresh] [--json]');
+      const quotas = await loadQuotas(client, flags.refresh === true);
+      if (asJson) return print(quotas);
+      io.stdout('账号额度 · 本地时间\n' + quotaRows(quotas).map(row => row.text).join('\n') + '\n');
+      return 0;
+    }
     if (subcommand === 'workspace')
       return print({ ...await client.request<object>('daemon.ping'), backups: workspaceId ? backups(agoraHome(), workspaceId) : [] });
     let selfDevRoot: string | undefined;

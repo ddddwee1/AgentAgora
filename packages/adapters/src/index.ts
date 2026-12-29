@@ -1,4 +1,5 @@
 export * from './contract.js';
+export * from './account-quota.js';
 export * from './isolation.js';
 export * from './json-rpc-stdio.js';
 export * from './process-guard.js';

@@ -4,6 +4,27 @@ import { z } from 'zod';
 export const ProductionEngineKindSchema = z.enum(['codex-app-server', 'agy-acp', 'claude-code']);
 export type ProductionEngineKind = z.infer<typeof ProductionEngineKindSchema>;
 
+// The quota channel carries only normalized counters. The native responses also
+// contain identity, billing and session details which must stay out of snapshots.
+export const QuotaWindowSchema = z.object({
+  label: z.string().min(1).max(64),
+  remainingPercent: z.number().finite().min(0).max(100).optional(),
+  remainingCount: z.number().int().nonnegative().optional(),
+  resetsAt: z.number().int().positive().optional(),
+}).strict().refine(w => w.remainingPercent !== undefined || w.remainingCount !== undefined);
+export type QuotaWindow = z.infer<typeof QuotaWindowSchema>;
+
+export const AccountQuotaSchema = z.object({
+  adapter: ProductionEngineKindSchema,
+  status: z.enum(['ready','missing','unsupported','signed_out','not_applicable','timeout','unavailable']),
+  checkedAt: z.number().int().nonnegative(),
+  windows: z.array(QuotaWindowSchema).max(24),
+  credits: z.number().finite().nonnegative().optional(),
+  unlimitedCredits: z.literal(true).optional(),
+  blocked: z.literal(true).optional(),
+}).strict();
+export type AccountQuota = z.infer<typeof AccountQuotaSchema>;
+
 export const EngineKindSchema = z.enum(['codex-app-server', 'agy-acp', 'claude-code', 'scripted-mock']);
 export type EngineKind = z.infer<typeof EngineKindSchema>;
 

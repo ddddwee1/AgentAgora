@@ -3,6 +3,7 @@ import type { RemoteReset, ResetRequest } from './remote-reset.js';
 import { changesText, deliveryLabel, goalOverview } from './results.js';
 import { parseFlags, parseLine, splitText } from '../arguments.js';
 import { kbReads } from '../kb.js';
+import { lowQuota } from '../quota.js';
 import { RemoteBatch, RemoteView } from './remote-state.js';
 import type { ModelCatalog, ProductionEngineKind, Task } from '@agora/protocol';
 import { frameText, remoteHistory } from './history.js';
@@ -43,6 +44,7 @@ type Action = {
   changes?: boolean | string;
   library?: {id?: string; offset?: number; limit?: number; action?: string; scope?: string; tag?: string; query?: string; ref?: string};
   snapshotSeq?: number;
+  quota?: boolean;
   catalog?: ProductionEngineKind;
   refresh?: boolean;
 };
@@ -169,6 +171,7 @@ export class RemoteSession {
     private readonly wake: () => Promise<void> = async () => {},
     private readonly reset?: RemoteReset,
     private readonly refreshStatus?: () => void,
+    private readonly refreshQuota?: () => void,
   ) { this.displaySettings = this.settings(); }
 
   get endpoint() {
@@ -353,6 +356,7 @@ export class RemoteSession {
         goals,
         goal: current.goal ?? null, activity: current.activity, usage: current.usage,
         scheduler,
+        quotas: current.quotas, quotaLoading: current.quotaLoading, quotaAlert: current.quotas?.some(lowQuota),
         models,
         profiles,
         orgNodes, retired,
@@ -408,6 +412,10 @@ export class RemoteSession {
     try {
       if (switching(this.progress)) throw new Error('正在切换版本，请稍后重试');
       if (this.working > 16 || this.pending > 64) throw new Error('请等待其他操作完成');
+      if (type === 'history' && body.quota === true) {
+        if (share && !state.offline && this.viewers.get(viewer) === view) this.refreshQuota?.();
+        return;
+      }
       if (type==='history'&&body.focusTask) {
         if (!state.tasks?.some(t=>t.taskId===body.focusTask)) throw new Error('任务已变化，请刷新');
         view.focusTask(body.focusTask);

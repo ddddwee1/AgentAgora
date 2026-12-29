@@ -23,9 +23,9 @@ export const help = `AgentAgora · agora [--workspace <id>] [--no-mouse] [--self
   model [catalog [--refresh]]             Members and engine presets, or what the engines offer
   model set <agent> <adapter> <model> [--effort <level>] | model set <agent> preset
   model set codex|gemini|claude <model> [--effort <level>] | model set cyberPolicy <adapter> [<model>] | model set cyberPolicy off
+  quota [--refresh] [--json]              Current account limits across local CLIs
   kb                                      Knowledge, see agora kb --help
-  workspace                               All workspaces, and the backups of this one
-  workspace reset [--keep-config] | workspace restore <backup>   (--dry-run, then --confirm <digest>)
+  workspace [reset [--keep-config] | restore <backup>]    List workspaces and backups, or use --dry-run then --confirm <digest>
   remote [pair [--name <name>] | unpair]  This computer in Agora Remote
   upgrade [full | remote | status | --package <archive>] [--background]
   doctor | daemon stop | help | --version

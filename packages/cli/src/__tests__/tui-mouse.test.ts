@@ -68,7 +68,8 @@ async function terminal(enabled = true, readCatalog?: import('../tui/ModelPicker
   };
   const send = vi.fn(async (_line: string, _agent: string | null) => true);
   const history = vi.fn();
-  const app = render(React.createElement(OrgTreeApp, { store, readCatalog, panelRequest, mouse: enabled, onLine: send, onLoadHistoryPage: history }), {
+  const refreshQuota = vi.fn();
+  const app = render(React.createElement(OrgTreeApp, { store, refreshQuota, readCatalog, panelRequest, mouse: enabled, onLine: send, onLoadHistoryPage: history }), {
     stdin, stdout, stderr: stdout, exitOnCtrlC: false, alternateScreen: true, interactive: true, patchConsole: false, maxFps: 60,
   });
   onTestFinished(async () => {
@@ -78,7 +79,7 @@ async function terminal(enabled = true, readCatalog?: import('../tui/ModelPicker
   });
   await delay(50);
   await settle();
-  return { store, snapshot, get raw() { return raw; }, stdin, stdout, app, click, at, frame, type, event, send, history, settle };
+  return { store, snapshot, refreshQuota, get raw() { return raw; }, stdin, stdout, app, click, at, frame, type, event, send, history, settle };
 }
 
 describe('terminal pointer and keyboard', () => {
@@ -185,6 +186,23 @@ describe('terminal pointer and keyboard', () => {
     }]);
     expect(store.getViewState().focusedLines).toContain('▌ 记录');
     expect(store.remoteTranscript('chief').lines).toHaveLength(1);
+  });
+
+  it('opens the quota tab by mouse and keeps the display separate from model usage',async()=>{
+    const t=await terminal();
+    t.store.applyQuota(false,{adapter:'codex-app-server',status:'ready',checkedAt:Date.now(),credits:8.5,
+      windows:[{label:'7 天',remainingPercent:0,resetsAt:Date.now()+60000}]});
+    t.store.applyQuota(false,{adapter:'agy-acp',status:'missing',checkedAt:Date.now(),windows:[]});
+    t.store.applyQuota(false,{adapter:'claude-code',status:'timeout',checkedAt:Date.now(),windows:[]});
+    t.store.mergeAuthoritativeSnapshot(t.snapshot);
+    await t.click('4 额度');
+    const text=t.frame().join('\n');
+    for(const label of ['账号额度','7 天','剩余 0%','重置','已用尽','剩余点数 8.5','未安装','查询超时']) expect(text).toContain(label);
+    await t.click('r 刷新');
+    expect(t.refreshQuota).toHaveBeenCalledOnce();
+    expect(t.send).not.toHaveBeenCalled();
+    await t.click('1 对话');
+    expect(t.frame().join('')).not.toContain('剩余点数');
   });
 
   it('uses actual layout positions, scrolls each pane independently and recalculates after resize', async () => {

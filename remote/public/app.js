@@ -1491,6 +1491,39 @@ function usageTable(models) {
       ...USAGE_COLUMNS.map(([label, text, exact]) => cell('td', label, text(m), exact?.(m)))));
     })))));
 }
+const quotaReasons = {
+  missing: '未安装', unsupported: '当前 CLI 不支持额度查询', signed_out: '请先在本机登录',
+  not_applicable: '当前账号不提供套餐额度', timeout: '查询超时', unavailable: '暂时无法查询',
+};
+const quotaTime = (ms, full = false) => new Date(ms).toLocaleString('zh-CN', {
+  ...(full && { month: '2-digit', day: '2-digit' }), hour: '2-digit', minute: '2-digit', hour12: false,
+});
+function quotaCard(adapter, name) {
+  const info = state.quotas.find(q => q.adapter === adapter);
+  const data = info?.windows ?? [];
+  const left = w => w.remainingPercent ?? w.remainingCount;
+  const empty = info?.blocked || data.some(w => left(w) === 0);
+  const low = data.some(w => w.remainingPercent <= 20);
+  const title = div('row', el('b', '', name), gap(),
+    empty ? tag(info.blocked ? '受限' : '有额度用尽', 'danger') : low && tag('偏低', 'warn'));
+  const rows = data.map(w => {
+    const pct = w.remainingPercent;
+    const display = pct == null ? left(w) + ' 次' : pct > 0 && pct < 0.1 ? '<0.1%' : pct + '%';
+    const style = left(w) === 0 ? 'full' : pct <= 20 ? 'high' : '';
+    const bar = pct == null ? null : attrs(el('progress', 'meterBar ' + style), {
+      max: 100, value: pct, 'aria-label': name + ' ' + w.label + ' 剩余 ' + display,
+    });
+    return div('quotaWindow', div('row', el('span', '', w.label), gap(), el('b', style, display)),
+      bar, w.resetsAt && el('small', '', quotaTime(w.resetsAt, true) + ' 重置'));
+  });
+  return keyed(adapter, div('quotaCard', title, ...rows,
+    !info && p(state.quotaLoading ? '查询中…' : '暂无数据', 'muted'),
+    info && info.status !== 'ready' && p(quotaReasons[info.status] ?? '暂时无法查询', 'muted'),
+    (info?.unlimitedCredits || info?.credits != null) && div('row quotaBalance', '剩余点数', gap(),
+      el('b', '', info.unlimitedCredits ? '不限' : info.credits.toLocaleString('zh-CN', { maximumFractionDigits: 2 }))),
+    info && el('small', 'quotaAsOf', quotaTime(info.checkedAt) + ' 查询')));
+}
+
 function resourceList() {
   const s = state.scheduler, d = s.daemon;
   const resources = (state.tasks ?? []).filter((t) => t.resource).sort((a, b) =>
@@ -1500,6 +1533,13 @@ function resourceList() {
   const queue = (state.tasks ?? []).filter((t) => t.status === 'ready' && t.queueReason);
   const title = (text, extra) => keyed(text, div('heading', el('h3', '', text), gap(), extra));
   return present([
+    Array.isArray(state.quotas) && title('账号额度', state.quotaLoading ? tag('刷新中') :
+      button('刷新额度', () => {
+        if (!send('history', { id: crypto.randomUUID(), quota: true })) notify('请先连接本机', true);
+      }, 'link')),
+    Array.isArray(state.quotas) && keyed('quotas', div('quotaGrid',
+      quotaCard('codex-app-server', 'Codex'), quotaCard('agy-acp', 'Gemini (AGY)'), quotaCard('claude-code', 'Claude Code'))),
+    Array.isArray(state.quotas) && keyed('quota note', p('显示各 CLI 当前账号的剩余额度，每 5 分钟刷新。重置时间按本地时区显示。', 'muted small')),
     title('并发与会话'),
     keyed('capacities', div('capacities',
       capacity('执行轮次', s.execution.active, s.execution.limit, d?.execution),
@@ -1891,7 +1931,7 @@ const TAB_VIEWS = {
     data: () => [state.tasks,state.goals,state.taskCount,state.taskSnapshotSeq,state.goal,state.models,state.activity,taskScope,taskFilter,selectedTask,executionPage] },
   models: { title: '团队', count: () => (state.models?.length ?? 0) + ' 位成员', rows: teamView,
     actions: () => [button('引擎预设', profiles, 'secondary', 'sliders')], data: () => [state.models, state.orgNodes] },
-  resources: { title: '资源', rows: resourceList, data: () => [state.scheduler, state.tasks, state.models, state.orgNodes, state.usage] },
+  resources: { title: '资源', rows: resourceList, data: () => [state.scheduler, state.tasks, state.models, state.orgNodes, state.usage, state.quotas, state.quotaLoading] },
 };
 
 // The number of requests waiting in the tab's title, and on request a notice while the page is in the background.
@@ -1964,6 +2004,10 @@ function render() {
   renderIdentity(n);
   for (const t of document.querySelectorAll('[data-tab]')) {
     t.classList.toggle('active', t.dataset.tab === tab);
+    if (t.dataset.tab === 'resources') {
+      t.classList.toggle('quotaAlert', !!state.quotaAlert);
+      t.setAttribute('aria-label', state.quotaAlert ? '资源，账号额度偏低或受限' : '资源');
+    }
     t.setAttribute('aria-pressed', String(t.dataset.tab === tab));
   }
   refreshComposer();
@@ -2355,7 +2399,7 @@ function paletteEntries() {
     entry('操作', '搜索知识库', '查找共享知识的发布版本', 'search', searchLibrary, { keys: 'library kb' }),
     entry('操作', '读取历史', '当前成员更早的对话', 'clock', openHistory, { keys: 'history' }),
     entry('前往', '对话', '', 'chat', () => setTab('chat'), { keys: 'chat' }), entry('前往', '任务', '', 'tasks', () => setTab('tasks'), { keys: 'tasks' }),
-    entry('前往', '团队', '', 'team', () => setTab('models'), { keys: 'team models 模型' }), entry('前往', '资源', '', 'gauge', () => setTab('resources'), { keys: 'resources usage 用量' }),
+    entry('前往', '团队', '', 'team', () => setTab('models'), { keys: 'team models 模型' }), entry('前往', '资源', '', 'gauge', () => setTab('resources'), { keys: 'resources usage quota 用量 账号额度' }),
     // The changes in the directory are among the actions already.
     ...commandEntries().filter((c) => c.cmd !== '/commit').map((c) => ({ ...c, group: '命令', run: () => runCommand(c.cmd) })),
     ...memberEntries().map((m) => ({ ...m, group: '成员', run: () => selectAgent(m.id) })),

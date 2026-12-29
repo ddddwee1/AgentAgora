@@ -28,6 +28,7 @@ const commands: Readonly<Record<string, Command>> = {
   daemon: { moved: { start: '运行其他命令时会自动启动' } },
   remote: { values: ['name'], moved: { status: '直接运行 agora remote' } },
   doctor: { switches: ['no-probe'] },
+  quota: { switches: ['refresh'] },
   upgrade: { values: ['package'], switches: ['background'],
     retired: { local: '默认只升级本机', full: '请用 agora upgrade full', remote: '请用 agora upgrade remote' } },
   auto: { switches: ['no-repo-write'], text: 1, retired: {

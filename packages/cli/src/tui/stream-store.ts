@@ -4,6 +4,7 @@ import { goalOverview } from './results.js';
 import { orgTree, type OrgTreeNode } from './org-tree.js';
 export type { OrgTreeNode } from './org-tree.js';
 import type {
+  AccountQuota,
   PersistentWorkspaceEvent,
   PoolStatusSnapshot,
   TransientStreamDelta,
@@ -82,6 +83,8 @@ export interface TuiViewState {
   readonly workspaceId: string;
   readonly daemonEpoch: number;
   readonly lastSeq: number;
+  readonly quotas?: readonly AccountQuota[];
+  readonly quotaLoading?: boolean;
   readonly scheduler: PoolStatusSnapshot;
   readonly orgNodes: readonly OrgTreeNode[];
   readonly focusedAgentId: string | null;
@@ -129,6 +132,8 @@ export class TuiStreamStore {
   private snapshot: Pick<WorkspaceSnapshot, 'workspaceId' | 'daemonEpoch' | 'profiles' | 'models' | 'tasks' | 'usage'>;
   private lastSeq: number;
   private scheduler: PoolStatusSnapshot;
+  private quotas: readonly AccountQuota[] = [];
+  private quotaLoading = false;
   private principals: WorkspaceSnapshot['principals'] = [];
   private residentSet = new Set<string>();
   private runningAgents = new Set<string>();
@@ -281,6 +286,14 @@ export class TuiStreamStore {
     this.runningAgents.clear();
     this.activity.clear();
     this.closedTurns.clear();
+  }
+
+  // Quotas are short-lived host state. Workspace refreshes and transcripts
+  // must not persist, replace or duplicate them.
+  applyQuota(loading: boolean, quota?: AccountQuota) {
+    if (quota) this.quotas = [...this.quotas.filter(q => q.adapter !== quota.adapter), quota];
+    this.quotaLoading = loading;
+    this.emitPriority();
   }
 
   /** Applies an authoritative `workspace.status` PoolStatusSnapshot to the top bar immediately. */
@@ -633,6 +646,7 @@ export class TuiStreamStore {
 
     const { workspaceId, daemonEpoch, profiles, models, tasks } = this.snapshot;
     this.cachedViewState = {
+      quotas: this.quotas, quotaLoading: this.quotaLoading,
       goal:this.goal, usage: this.snapshot.usage, activity: Object.fromEntries(this.activity),
       workspaceId, daemonEpoch, profiles, models, tasks, lastSeq: this.lastSeq, scheduler: this.scheduler,
       orgNodes: this.orgNodes,

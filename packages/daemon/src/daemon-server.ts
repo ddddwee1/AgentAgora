@@ -4,7 +4,8 @@ import { createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { ActorKey, ConcurrencyConfig, DaemonRpcRequest } from '@agora/protocol';
-import { DaemonRpcRequestSchema, formatUserActorKey } from '@agora/protocol';
+import { AccountQuotaSchema, DaemonRpcRequestSchema, formatUserActorKey, ProductionEngineKindSchema,
+  type AccountQuota, type ProductionEngineKind } from '@agora/protocol';
 import {
   type AgoraOrchestrator, UserWorkspace, EntityNotFoundError, goalDirective, submissionControl,
   GlobalDirectoryLockCoordinator, TurnScheduler,
@@ -21,6 +22,7 @@ export interface AgoraDaemonServerOptions {
   readonly switchWorkspace?: (ws:AgoraOrchestrator,p:Record<string,unknown>,detach:()=>void,
     attach:(replacement:AgoraOrchestrator)=>void)=>Promise<unknown>;
   readonly onStop?: () => void;
+  readonly accountQuota?: (adapter: ProductionEngineKind, refresh: boolean) => Promise<AccountQuota>;
   /** A replacement daemon serves health probes only until the supervisor commits. */
   readonly upgradeId?: string;
   readonly release?: string;
@@ -458,6 +460,14 @@ export class AgoraDaemonServer {
         if (!opening && op!=='pause' && op!=='status' && !['workspace.snapshot','workspace.attach','workspace.status','workspace.events_page',
           'remote.receipt','wave.summary','wave.cancel','task.pause','task.cancel','user_input.answer','mcp.tools_call','mcp.tools_list'].includes(req.method))
           busy('正在升级，暂停接收新任务。可暂停目标、查询状态或回答问题，升级后再恢复。');
+      }
+      // Optional host telemetry is operator-only and never opens or locks a workspace.
+      if (req.method === 'daemon.quota') {
+        const adapter = ProductionEngineKindSchema.parse(p.adapter);
+        const result = await this.options.accountQuota?.(adapter, p.refresh === true) ??
+          { adapter, status: 'unsupported', checkedAt: Date.now(), windows: [] };
+        sendFrame({ id: reqId, result: AccountQuotaSchema.parse(result) });
+        return;
       }
       counted = true;
       this.requests++;

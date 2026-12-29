@@ -8,7 +8,7 @@ import { PassThrough } from 'node:stream';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { AgoraOrchestrator } from '@agora/core';
 import { AgoraDaemonServer } from '@agora/daemon';
-import type { PersistentWorkspaceEvent } from '@agora/protocol';
+import type { AccountQuota, PersistentWorkspaceEvent, ProductionEngineKind } from '@agora/protocol';
 import { TuiStreamStore } from '../tui/index.js';
 import { launchTui } from '../tui/launcher.js';
 import { runCli } from '../commands.js';
@@ -234,7 +234,8 @@ function screen() {
 }
 
 describe('a terminal whose background service ends', () => {
-  async function open(startDaemon?: (start: () => Promise<void>) => Promise<void>, earlier?: (org: AgoraOrchestrator) => void) {
+  async function open(startDaemon?: (start: () => Promise<void>) => Promise<void>, earlier?: (org: AgoraOrchestrator) => void,
+      accountQuota?: (adapter: ProductionEngineKind, refresh: boolean) => Promise<AccountQuota>) {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-back-')));
     vi.stubEnv('AGORA_HOME', dir);
     // screen() models an interactive terminal even when the test runner has TERM=dumb.
@@ -245,7 +246,7 @@ describe('a terminal whose background service ends', () => {
       org = new AgoraOrchestrator({ workspaceId: 'demo', dbPath: join(dir, 'state.sqlite'), providers: {} });
       if (!org.store.getPrincipal('chief')) org.registerAgent({ agentId: 'chief', role: 'chief', workspaceId: 'demo', projectId: null, generation: 1, allowedScopes: ['root'],
         fileScope: { projectRoots: [dir], writableRoots: [], runtimeReadOnlyDirs: [], sharedReadOnlyDeps: [] } }, { engineKind: 'scripted-mock', model: 'm' });
-      server = new AgoraDaemonServer({ socketPath, onStop: () => {}, release: 'test' });
+      server = new AgoraDaemonServer({ socketPath, onStop: () => {}, release: 'test', accountQuota });
       server.registerWorkspace(org);
       await server.start();
     };
@@ -259,8 +260,55 @@ describe('a terminal whose background service ends', () => {
     const event = (text: string) => org.store.appendChannelMessage({ scopeId: 'root', fromActor: 'user:cli', toActor: 'agent:chief', body: text });
     const shown = (text: string) => vi.waitFor(() => expect(tui.store.getViewState().focusedLines.join('\n')).toContain(text), 5000);
     const type = async (text: string) => { stdin.write(text); await new Promise((resolve) => setTimeout(resolve, 40)); };
-    return { start, stop, event, shown, type, frame, tui, get org() { return org; } };
+    return { start, stop, event, shown, type, frame, tui, socketPath, get org() { return org; } };
   }
+
+  it('starts and accepts input with unavailable quota APIs and a stalled CLI, then updates each result independently', async () => {
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const quota = vi.fn(async (adapter: ProductionEngineKind, refresh: boolean): Promise<AccountQuota> => {
+      if (adapter === 'agy-acp') await hold;
+      if (adapter === 'claude-code') return { adapter, status:'unsupported', checkedAt:Date.now(), windows:[] };
+      return { adapter, status:'ready', checkedAt:Date.now(), windows:[{label:'7 天',remainingPercent:refresh ? 42 : 16.5}] };
+    });
+    const t = await open(undefined, undefined, quota);
+    try {
+      expect(quota).not.toHaveBeenCalled();
+      await t.type('4');
+      await vi.waitFor(() => {
+        expect(t.frame()).toContain('剩余 16.5%');
+        expect(t.frame()).toContain('偏低');
+        expect(t.frame()).toContain('当前 CLI 不支持额度查询');
+        expect(t.frame()).toContain('查询中');
+      }, {timeout:4000});
+      expect(t.tui.store.getViewState().quotaLoading).toBe(true);
+      await t.type('1');
+      t.event('active during quota check');
+      await t.shown('active during quota check');
+    } finally { release(); }
+    await vi.waitFor(() => expect(t.tui.store.getViewState().quotaLoading).toBe(false));
+    await t.type('4');
+    await t.type('r');
+    await vi.waitFor(() => expect(t.frame()).toContain('剩余 42%'));
+    expect(quota.mock.calls.filter(call=>call[1])).toHaveLength(3);
+    expect(t.tui.store.remoteTranscript('chief').lines.join('')).not.toContain('16.5%');
+    expect(t.org.store.listWaves()).toEqual([]);
+    expect(t.org.models.holds).toHaveLength(0);
+  });
+
+  it('keeps a terminal and the CLI usable without any quota reader', async () => {
+    const t = await open();
+    await t.type('4');
+    await vi.waitFor(()=>expect(t.frame()).toContain('当前 CLI 不支持额度查询'),{timeout:3000});
+    let text='';
+    const result = await runCli(['quota','--refresh','--json','--socket',t.socketPath],
+      {stdout:s=>{text+=s;},stderr:s=>{throw new Error(s);}});
+    expect(result).toBe(0);
+    expect(JSON.parse(text).map((q:AccountQuota)=>q.status)).toEqual(['unsupported','unsupported','unsupported']);
+    await t.type('1');
+    t.event('still running');
+    await t.shown('still running');
+  });
 
   it('says so, and shows what happened meanwhile once the service is back', async () => {
     const w = await open();

@@ -2,10 +2,10 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:f
 import { claimDaemon, versionOf } from './upgrade/state.js';
 import { join } from 'node:path';
 import { AgoraDaemonServer } from '@agora/daemon';
-import { claudeSessionVariables } from '@agora/adapters';
+import { claudeSessionVariables, QuotaMonitor } from '@agora/adapters';
 import { type AgoraOrchestrator, openWorkspace, reopenWorkspace, validName } from '@agora/core';
 import { describeError, log, setLogSink } from '@agora/protocol';
-import { installedProviders } from './workspace-providers.js';
+import { installed, installedProviders } from './workspace-providers.js';
 import { recoverSwitch, workspaceSwitch } from './workspace-switch.js';
 import { daemonLogSink } from './daemon-log.js';
 
@@ -59,15 +59,19 @@ function load(workspaceId: string, rootDir: string, configFile?: string, switchi
   }
 }
 
+const quota = new QuotaMonitor(adapter => installed({
+  'codex-app-server': 'codex', 'agy-acp': 'agy', 'claude-code': 'claude',
+}[adapter]));
 let stopping = false;
 const daemon = new AgoraDaemonServer({
-  upgradeId: process.argv[3], release: versionOf(),
+  upgradeId: process.argv[3], release: versionOf(), accountQuota: quota.get,
   switchWorkspace:workspaceSwitch(home,(id,root)=>load(id,root,undefined,true),loaded),
   socketPath: join(home, 'daemon.sock'), openWorkspace: load, onStop: () => void shutdown(),
 });
 async function shutdown() {
   if (stopping) return;
   stopping = true;
+  quota.close();
   await daemon.stop();
   await Promise.all([...loaded.values()].map(ws => ws.shutdown()));
 }
