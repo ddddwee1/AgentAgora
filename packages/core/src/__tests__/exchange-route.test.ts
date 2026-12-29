@@ -80,6 +80,17 @@ it('lets every member at work write and push, and none of them confirm, merge or
   expect(params).toEqual(write);
   await member(withdraw);
   expect(vi.mocked(runExchange).mock.calls[1]![1]).toEqual(withdraw);
+  await expect(member({...write,hardware:'ascend950'})).rejects.toMatchObject({
+    code:'INVALID_LIBRARY_ARGS', statusCode:400,
+    message:expect.stringMatching(/action="write" 不支持参数 hardware.*feedback.*可用参数：.*title/),
+  });
+  await expect(member({action:'search',query:'npu',title:'extra'})).rejects.toMatchObject({
+    code:'INVALID_LIBRARY_ARGS', statusCode:400,
+    message:expect.stringMatching(/action="search" 不支持参数 title.*可用参数：query、tag、scope、limit/),
+  });
+  vi.mocked(runExchange).mockClear();
+  await member({...write,hardware:null});
+  expect(vi.mocked(runExchange).mock.calls[0]![1]).toEqual(write);
   for (const forbidden of [{action:'push',confirm:'x'},{action:'push',op:'x'},{action:'write',operator:true},
     {action:'push',merge:'other'},{action:'push',accept:'note'},{action:'admin'},{action:'receipt'},
     {...withdraw,agent:false},{...withdraw,confirm:'x'},{...withdraw,op:'x'},{...withdraw,command:'purge'}])

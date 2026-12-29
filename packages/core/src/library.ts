@@ -28,6 +28,7 @@ const agentFields = new Map<string, string[]>([
   ['feedback', ['id', 'vote', 'hardware']],
   ['withdraw', ['id', 'base']],
 ]);
+const allAgentFields = new Set([...agentFields.values()].flat());
 
 /**
  * The notes of this account: its own on this machine and the shared ones it has synchronised.
@@ -82,8 +83,18 @@ async function query(org: AgoraOrchestrator, action: string, args: Record<string
     if (action==='status' && (caller.role!=='chief' || (!task && !org.inChiefChat)))
       deny('知识库状态仅供与用户对话或执行任务中的 Chief 查询');
     const fields = agentFields.get(action);
-    if (!fields || Object.keys(params).some(k => k !== 'action' && !fields.includes(k)))
+    if (!fields) deny('请使用当前知识工具菜单中列出的动作和对应参数');
+    const extras = Object.keys(params).filter(k => k !== 'action' && !fields.includes(k));
+    if (extras.some(k => !allAgentFields.has(k)))
       deny('请使用当前知识工具菜单中列出的动作和对应参数');
+    const mismatched = extras.filter(k => params[k] != null);
+    if (mismatched.length) {
+      const hint = action === 'write' && mismatched.includes('hardware')
+        ? '（hardware 仅用于 feedback 且 vote=tested，写条目请将硬件写在 tags、scope 或 content 中）' : '';
+      invalid('INVALID_LIBRARY_ARGS',
+        `action="${action}" 不支持参数 ${mismatched.join('、')}${hint}；可用参数：${fields.join('、')}。本次调用未执行。`);
+    }
+    for (const k of extras) delete params[k];
   } else if (!local && (!read || args.scope === 'local')) deny('远程只可读取共享缓存');
   const home = libraryHome(), enabled = exchangeEnabled(home);
   const guard = () => {

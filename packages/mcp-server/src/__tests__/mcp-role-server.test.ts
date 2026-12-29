@@ -144,7 +144,13 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
       writeFileSync(join(dir,'exchange.json'),JSON.stringify({origin:'http://127.0.0.1:'+address.port,
         account:'test',token:key,policy:'allow'}),{mode:0o600});
       expect(actions()).toEqual(['search','read','write','push','feedback','withdraw']);
+      const libTool=router.listToolsForToken(token).find(t=>t.name==='agora_library')!;
+      expect(libTool.description).toMatch(/vote=tested.*hardware/);
+      expect((libTool.inputSchema.properties as Record<string,{description?:string}>).hardware?.description).toMatch(/feedback.*write 勿传/);
       const call=(args:Record<string,unknown>)=>router.callTool(token,'agora_library',args);
+      await expect(call({action:'write',title:'sample',expected:0,content:'sample draft',hardware:'ascend950'})).rejects.toMatchObject({
+        code:'INVALID_LIBRARY_ARGS',statusCode:400,message:expect.stringContaining('hardware'),
+      });
       const {id,rev}=await call({action:'write',title:'sample',expected:0,content:'sample draft',tags:['test']}) as {id:string,rev:number};
       expect(await call({action:'read',id})).toMatchObject({content:'sample draft'});
       expect(()=>call({action:'push',id,expected:rev,confirm:'forbidden'})).toThrow(/confirm/);
