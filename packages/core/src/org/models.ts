@@ -12,7 +12,7 @@ import {
   yamlText,
 } from './yaml-config.js';
 import {
-  CyberPolicySchema, EngineKindSchema, EnginesSchema, ModelChoiceSchema, ModelScopeSchema, ProductionEngineKindSchema, parseAgoraConfig,
+  KnowledgeConfigSchema, CyberPolicySchema, EngineKindSchema, EnginesSchema, ModelChoiceSchema, ModelScopeSchema, ProductionEngineKindSchema, parseAgoraConfig,
   type AgoraConfigInput, type Profiles, type AgentPrincipal, type EngineKind, type ProductionEngineKind,
   type ModelCatalog, type MemberModel, type ModelChoice, type ModelHold, type ResolvedAgoraConfig, type Task,
 } from '@agora/protocol';
@@ -191,7 +191,9 @@ export class MemberModels {
     }
     const { chief, defaults, engines } = workspaceModels(modelFields(effectiveRaw),
       ProductionEngineKindSchema.options.filter(e => org.hasProvider(e)));
-    const next = { ...config, chief, defaults, engines };
+    const capture=KnowledgeConfigSchema.safeParse(isPlainRecord(effectiveRaw)?effectiveRaw.knowledge??{}:{});
+    const knowledge=capture.success?capture.data:KnowledgeConfigSchema.parse({autoCapture:false});
+    const next = { ...config, chief, defaults, engines, knowledge };
     if (!update && isDeepStrictEqual(config, next) &&
         !this.list().some(m => m.engineKind !== 'scripted-mock' && (!m.model || !m.effort))) return;
     store.transaction(() => {

@@ -69,9 +69,18 @@ export const RuntimeConfigSchema = z.object({
   }) }).optional(),
 }).strict();
 
+export const KnowledgeConfigSchema=z.object({
+  autoCapture:z.boolean().default(true),
+  includeFailures:z.boolean().default(true),
+  autoPublish:z.boolean().default(false),
+  maxEntriesPerGoal:z.number().int().min(1).max(20).default(5),
+}).strict();
+export type KnowledgeConfig=z.output<typeof KnowledgeConfigSchema>;
+
 export const AgoraConfigInputSchema = z.object({
   version: z.literal(1).default(1),
   runtime: RuntimeConfigSchema.default({}),
+  knowledge: KnowledgeConfigSchema.default({}),
   engines: EnginesSchema.default({}),
   chief: ModelChoiceSchema.default({ adapter: 'agy-acp' }),
   defaults: z

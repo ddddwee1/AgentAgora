@@ -72,10 +72,14 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
         return (schema.properties as Record<string,{enum?:string[]}>).action!.enum;
       };
       const call=(args:Record<string,unknown>)=>router.invoke(chief,'agora_library',args);
+      const captures=(token:string,limit=3)=>router.invoke(token,'agora_context',{view:'knowledge',limit});
+      await expect(captures(chief)).rejects.toMatchObject({statusCode:403});
       expect(actions(chief)).not.toContain('status');
       await expect(call({action:'status'})).rejects.toMatchObject({statusCode:403});
       const chat=vi.spyOn(org,'inChiefChat','get').mockReturnValue(true);
       expect(actions(chief)).toContain('status');
+      await expect(captures(chief)).resolves.toEqual({captures:[]});
+      await expect(captures(chief,21)).rejects.toMatchObject({statusCode:403});
       await expect(call({action:'status'})).resolves.toMatchObject({configured:false,personalCount:0});
       const {waveId}=org.store.createWave({goal:'test'});
       const {taskId}=org.store.createTask({waveId,projectId:'main',assignee:'runner',title:'check',acceptanceCriteria:'test'});
@@ -83,6 +87,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
       vi.spyOn(org,'getActiveExecutionContextForAgent').mockImplementation(agentId=>
         agentId==='runner'?{waveId,taskId,attemptId:'working',turnId:'turn'}:null);
       expect(actions(worker)).not.toContain('status');
+      await expect(captures(worker)).rejects.toMatchObject({statusCode:403});
       await expect(router.invoke(worker,'agora_library',{action:'status'})).rejects.toMatchObject({statusCode:403});
       const dir=join(tempDir,'home','operator');
       mkdirSync(dir,{recursive:true});

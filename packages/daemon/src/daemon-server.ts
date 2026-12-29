@@ -146,6 +146,7 @@ export class AgoraDaemonServer {
       ? new AgentTokenAuthority(randomBytes(32).toString('hex')) : this.tokenAuthority;
     const router = new RoleScopedMcpRouter(orchestrator, authority);
     this.mcpRouters.set(orchestrator.workspaceId, router);
+    if(!this.staged && !this.drainId) orchestrator.knowledge.start();
     if (this.options.enableRoleMcp !== false) {
       orchestrator.setDefaultMcpServersFactory((principal, engineKind) => {
         if (this.options.enableRoleMcp !== true && engineKind === 'scripted-mock') {
@@ -344,6 +345,7 @@ export class AgoraDaemonServer {
       this.staged = undefined;
       for (const { ws, waves } of plans) {
         ws.store.setSetting('upgrade.resume', undefined);
+        ws.knowledge.start();
         this.resume(ws, waves);
       }
       return { resumed: plans.reduce((n, p) => n + p.waves.length, 0) };

@@ -84,5 +84,7 @@ export interface ClientContext extends ExchangeContext {
   origin: string;
   account: string;
   policy: 'allow' | 'ask' | 'off';
+  /** Trusted local opt-in to sending generated drafts without a preview. */
+  autoPublish?:boolean;
   request: (method: Method, path: string, body?: RequestBody) => Promise<any>;
 }

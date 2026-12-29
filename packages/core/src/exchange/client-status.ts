@@ -9,7 +9,7 @@ import { localProfile } from './offline.js';
 
 // The Chief reads existing data only. In particular, do not initialise a new
 // profile, refresh the cache, settle a receipt or construct an operator preview.
-function snapshot<T>(home:string, profile:string, read:(db:DatabaseSync)=>T) {
+export function profileSnapshot<T>(home:string, profile:string, read:(db:DatabaseSync)=>T) {
   const path=profileFile(home,profile);
   const dir=lstatSync(dirname(path),{throwIfNoEntry:false});
   if (!dir) return;
@@ -61,9 +61,9 @@ function accountSummary(db:DatabaseSync, ctx:ClientContext, offset:number, limit
 
 export function chiefStatus(home:string, ctx:ClientContext|undefined, offset:number, limit:number) {
   ctx?.guard();
-  const personalCount=snapshot(home,localProfile,db=>
+  const personalCount=profileSnapshot(home,localProfile,db=>
     Number(db.prepare("SELECT count(*) n FROM docs WHERE domain='draft' AND isolated=0").get()!.n))??0;
-  const summary=ctx && snapshot(home,JSON.stringify([ctx.origin,ctx.account]),db=>accountSummary(db,ctx,offset,limit));
+  const summary=ctx && profileSnapshot(home,JSON.stringify([ctx.origin,ctx.account]),db=>accountSummary(db,ctx,offset,limit));
   ctx?.guard();
   const data=summary??{cache:{total:0,updated:0,available:false,revoked:false},
     restrictedCount:0,localOnlyDraftCount:0,isolatedDraftCount:0,draftCount:0,drafts:[],requests:[]};

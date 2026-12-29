@@ -1282,6 +1282,7 @@ function taskPage(task, back) {
     ...(state.tasks ?? []).filter((t) => t.parentTaskId === task.taskId).map((t) => ['子任务', t.taskId])]
     .map(([label, id]) => [label, taskById(id)]).filter(([, t]) => t);
   return present([
+    task.capture&&keyed('capture',captureSummary(task.capture)),
     riskLabel(task)&&keyed('risk',div('alert warn',riskLabel(task))),
     keyed('state', div('taskState', stateIcon(task), tag(taskLabel(task), taskTone(task) || sectionOf(task)),
       live ? el('span', isQuiet(live) ? 'warn' : '', live.phase) : false, gap(), el('small', '', ago(live?.at ?? task.updatedAt) + '更新'))),
@@ -1370,6 +1371,18 @@ function goalButton(goal) {
   },'secondary');
 }
 
+function captureSummary(c) {
+  if (!c) return;
+  const status={queued:'待整理',reviewing:'整理中',saved:'已完成',skipped:'已跳过',failed:'整理失败'}[c.state];
+  const stats=[['新增',c.created],['更新',c.updated],['附注',c.notes],['更正',c.corrections],['重复',c.duplicates],
+    ['证据不足',c.insufficient],['已分享',c.published],['待核对',c.pending]].filter(([,n])=>n);
+  return div('execCapture',div('row',el('b','','知识沉淀'),tag(status,c.state==='failed'?'warn':c.state==='saved'?'good':'')),
+    stats.length>0&&p(stats.map(([k,n])=>k+' '+n).join(' · ')),
+    c.reason&&p(c.reason,'muted'),
+    c.sources?.length>0&&div('execAttention',el('small','','查看依据'),
+      ...c.sources.map(id=>button(name(taskById(id)?.assignee||id),()=>focusExecution(id),'link'))),
+    c.state==='saved'&&el('small','muted','工作稿与分享操作请在本机查看'));
+}
 function executionBoard(goal,rows) {
   const items=executionTree(rows);
   const target=rows.find(t=>t.taskId===selectedTask) || rows.find(t=>t.attention) ||
@@ -1386,6 +1399,7 @@ function executionBoard(goal,rows) {
     goal.criteria&&p('验收 · '+goal.criteria,'muted'),
     div('execMetrics',metric(goal.delivered+' / '+goal.total,'已交付'),metric(goal.active,'活跃成员'),
       metric(goal.waiting,'等待任务'),metric(span((goal.open?Date.now():goal.updated)-goal.started),'用时')),
+    captureSummary(goal.capture),
     goal.exceptions>0&&p('验收仍有 '+goal.exceptions+' 项例外','warn'),
     goal.attention.length>0&&div('execAttention',el('b','','待处理'),
       ...goal.attention.map(id=>button(briefTitle(taskById(id)?.title||id),()=>focusExecution(id),'link'))));

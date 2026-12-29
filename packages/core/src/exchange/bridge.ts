@@ -37,7 +37,7 @@ export function exchangeContext(ctx: ExchangeContext): ClientContext {
     ctx.guard();
     check(readConfig(ctx.home) === raw, '知识身份或分享策略已变更，请重新操作', 409);
   }
-  return {...ctx, origin, account, policy, guard, async request(method, path, body) {
+  return {...ctx, origin, account, policy, autoPublish:config.autoPublish===true, guard, async request(method, path, body) {
     guard();
     check(path.startsWith('/v1/') && !path.includes('..'), '无效的知识操作');
     const write = method !== 'GET';

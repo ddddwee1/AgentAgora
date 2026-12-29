@@ -2676,6 +2676,9 @@ div.changedFile { padding-left: 25px; }
 .execNode .row:nth-child(2), .execNode small { color:var(--muted); font-size:12px; }
 .execNode.chosen, .execNode:hover { border-color:var(--accent); background:var(--accent-soft); }
 .execSummary { white-space:pre-wrap; background:var(--raised-2); padding:12px; border-radius:var(--r-ctl); }
+.execCapture { margin-top:12px; border-top:1px solid var(--line); padding-top:12px; font-size:13px; }
+.execCapture p { margin:6px 0 0; overflow-wrap:anywhere; }
+.execCapture > small { display:block; margin-top:6px; }
 .execWait,.execAttention { display:flex; gap:4px 10px; flex-wrap:wrap; align-items:center; margin-top:6px; color:var(--warn); font-size:12px; }
 .execAttention .link, .execWait .link { height:auto; min-height:24px; padding:2px 0; text-align:left; white-space:normal; overflow-wrap:anywhere; }
 .execHistory { margin-top:18px; border-top:1px solid var(--line); padding-top:14px; }

@@ -9,10 +9,10 @@ import { mapMcpServersToCodexConfig } from './codex-event-mapper.js';
 
 // Start from Codex's built-ins so its own .git and workspace protections survive.
 // A fresh name prevents a user or project config layer from extending these grants.
-export function codexProfile() {
+export function codexProfile(review=false) {
   const name = 'agora-' + randomUUID();
   const rules = protectedProviderPaths().map(p => JSON.stringify(p) + '="deny"');
-  return { name, definition: `{extends=":workspace",network={enabled=true},filesystem={${rules.join(',')}}}` };
+  return { name, definition: `{extends="${review?':read-only':':workspace'}",network={enabled=${!review}},filesystem={${rules.join(',')}}}` };
 }
 
 function canonical(path: string) {
@@ -36,15 +36,15 @@ export async function codexMcpConfig(input: OpenSessionInput, cwd: string, trans
     ...asRecord(explicit?.mcp_servers)}};
 }
 
-export function confirmCodexProfile(response: JsonObject, name: string, roots: string[]) {
+export function confirmCodexProfile(response: JsonObject, name: string, roots: string[],review=false) {
   const active = asRecord(response.activePermissionProfile);
   const policy = asRecord(response.sandbox);
   const extra = policy?.writableRoots ?? [];
   const runtime = response.runtimeWorkspaceRoots;
   const allowed = (root: unknown) => typeof root === 'string' && isAbsolute(root) && roots.includes(canonical(root));
-  if (active?.id !== name || active.extends !== ':workspace' ||
-      policy?.type !== 'workspaceWrite' || policy.networkAccess !== true ||
-      !Array.isArray(extra) || !extra.every(allowed) ||
+  if (active?.id !== name || active.extends !== (review?':read-only':':workspace') ||
+      policy?.type !== (review?'readOnly':'workspaceWrite') || policy.networkAccess !== !review ||
+      !Array.isArray(extra) || (review?extra.length>0:!extra.every(allowed)) ||
       !Array.isArray(runtime) || !runtime.every(allowed) || !roots.every(r => runtime.some(p => canonical(p) === r))) {
     throw new IsolationRequirementError('codex-app-server',
       'Codex 未确认 Agora 的原生权限配置和工作目录。请更新支持命名权限配置的 Codex CLI。');

@@ -44,6 +44,9 @@ export function database(home:string, profile:string, transient=false) {
       CREATE TABLE IF NOT EXISTS pending(op TEXT PRIMARY KEY, draft TEXT UNIQUE,
         frozen TEXT NOT NULL, phase TEXT NOT NULL, result TEXT);
       CREATE TABLE IF NOT EXISTS links(local TEXT PRIMARY KEY, remote TEXT NOT NULL, rev INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS capture_receipts(batch TEXT PRIMARY KEY, result TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS capture_entries(fingerprint TEXT PRIMARY KEY, owner TEXT NOT NULL, draft TEXT NOT NULL, rev INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS capture_draft ON capture_entries(owner,draft,rev);
     `);
     return db;
   } catch (error) { db.close(); throw error; }

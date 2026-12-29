@@ -61,6 +61,7 @@ export function inspectTask(ws:AgoraOrchestrator,taskId:string,local:boolean,bef
     };
     if (!local) return panel;
     return {...panel,private:{
+      capture:ws.knowledge.history(task.waveId,1)[0],
       sources:readSources(ws,taskId),
       locks:store.listDirectoryLocks().filter(l=>l.taskId===taskId).map(l=>({target:l.targetDir,generation:l.writeGeneration,status:l.status})),
       resources:store.heldResources().filter(r=>r.taskId===taskId).map(r=>r.name),

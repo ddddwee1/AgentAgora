@@ -138,6 +138,31 @@ export class WorkspaceStateStore extends SqlStore {
     return facts;
   }
 
+  failedReport(taskId:string,attemptId:string) {
+    const row=this.db.prepare(`SELECT json_extract(payload_json,'$.finalText') AS body FROM events
+      WHERE workspace_id=? AND event_type='turn.terminal' AND json_extract(payload_json,'$.taskId')=?
+        AND json_extract(payload_json,'$.attemptId')=? AND NOT json_extract(payload_json,'$.outcomeUnknown')
+      ORDER BY workspace_seq DESC LIMIT 1`).get(this.workspaceId,taskId,attemptId);
+    return typeof row?.body==='string'?visibleReport(row.body,taskId):'';
+  }
+
+  armedCaptures() {
+    return this.db.prepare("SELECT key FROM workspace_settings WHERE workspace_id=? AND key GLOB 'kb.armed:*'")
+      .all(this.workspaceId).map(r=>String(r.key).slice('kb.armed:'.length));
+  }
+
+  nextCapture<T>() {
+    const row=this.db.prepare(`SELECT value FROM workspace_settings WHERE workspace_id=? AND key GLOB 'kb.capture:*'
+      AND json_extract(value,'$.summary.state') IN ('queued','reviewing') ORDER BY rowid LIMIT 1`).get(this.workspaceId);
+    return row && JSON.parse(String(row.value)) as T;
+  }
+
+  recentCaptures<T>(limit:number) {
+    return this.db.prepare(`SELECT value FROM workspace_settings WHERE workspace_id=? AND key GLOB 'kb.capture:*'
+      ORDER BY json_extract(value,'$.at') DESC, rowid DESC LIMIT ?`).all(this.workspaceId,limit)
+      .map(r=>JSON.parse(String(r.value)) as T);
+  }
+
   // No command handlers or Git probes on the snapshot path.
   panelFacts(tasks:StoredTask[]) {
     const pending=new Map<string,NonNullable<Task['attention']>>();
@@ -214,7 +239,7 @@ export class WorkspaceStateStore extends SqlStore {
         .all(this.workspaceId).map(r=>[String(r.wave_id), {title:String(r.title),cancelled:!!r.cancelled_by_user}]));
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
         WHERE workspace_id = ? AND (key GLOB 'usage:*' OR key GLOB 'resource:*'
-          OR key GLOB 'goalControl:*' OR key GLOB 'previousDelivery:*' OR key GLOB 'planningCut:*' OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'engineSwitch:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*')`).all(this.workspaceId)
+          OR key GLOB 'kb.capture:*' OR key GLOB 'goalControl:*' OR key GLOB 'previousDelivery:*' OR key GLOB 'planningCut:*' OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'engineSwitch:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*')`).all(this.workspaceId)
         .map(row => [String(row.key), JSON.parse(String(row.value)) as unknown]));
       return {
         workspaceId: this.workspaceId,
@@ -247,6 +272,8 @@ export class WorkspaceStateStore extends SqlStore {
           } else {
             const goal=titles.get(task.waveId);
             task.goalTitle=goal?.title;
+            const capture=meta.get('kb.capture:'+task.waveId) as {summary:Task['capture']}|undefined;
+            if(capture) task.capture=capture.summary;
             if (goal?.cancelled) task.goalIssue='cancelled';
             else if (meta.get('planningCut:'+task.waveId)) task.goalIssue='planning_interrupted';
           }

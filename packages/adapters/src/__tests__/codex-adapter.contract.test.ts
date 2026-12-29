@@ -23,6 +23,30 @@ function makePrincipal(cwd = '/tmp/proj-a'): AgentPrincipal {
 }
 
 describe('CodexAppServerAdapter contract tests', () => {
+  it.each([true,false])('requires native read-only isolation for knowledge reviews (confirmed=%s)',async confirmed=>{
+    const {spawnFn,connections}=createFakeSpawn((conn,msg)=>{
+      if(msg.method==='initialize') conn.send({id:msg.id,result:{userAgent:'client/0.171.0'}});
+      if(msg.method==='thread/start') {
+        const reply=threadReply(msg,'review');
+        conn.send({id:msg.id,result:confirmed?{...reply,
+          activePermissionProfile:{...reply.activePermissionProfile,extends:':read-only'},
+          sandbox:{type:'readOnly',networkAccess:false}}:reply});
+      }
+    });
+    const adapter=new CodexAppServerAdapter({spawnFn});
+    const principal=makePrincipal();
+    principal.fileScope.writableRoots.length=0;
+    const input={hostSessionId:'review',principal,cwd:'/tmp/proj-a',systemPrompt:'',mcpServers:[],knowledgeReview:true};
+    expect(()=>adapter.openSession({...input,resumeNativeSessionId:'ordinary'})).toThrow(/isolated/);
+    expect(connections).toHaveLength(0);
+    if (!confirmed) await expect(adapter.openSession(input)).rejects.toThrow(IsolationRequirementError);
+    else {
+      await adapter.openSession(input);
+      expect(connections[0]!.args.join(' ')).toContain('extends=":read-only",network={enabled=false}');
+      await adapter.closeSession('review');
+    }
+  });
+
   it.each([['client/8.0.0-rc.1', '8.0.0-rc.1'], ['custom build', 'unknown']])(
     'uses the negotiated policy on start and resume for %s', async (userAgent, version) => {
       const { spawnFn } = createFakeSpawn((conn, msg) => {

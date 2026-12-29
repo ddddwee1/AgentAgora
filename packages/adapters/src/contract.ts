@@ -18,6 +18,8 @@ export interface OpenSessionInput {
   readonly mcpServers: readonly McpServerSpec[];
   /** Set only for the daemon's role-checked stdio bridge, never for a supplied MCP configuration. */
   readonly autoApproveDelivery?: boolean;
+  /** One isolated synthesis turn. No project, MCP server, native grants or resumed session. */
+  readonly knowledgeReview?: boolean;
   readonly resumeNativeSessionId?: string;
   /** Optional Daemon-persisted monotonic generation to guarantee uniqueness across process restarts. */
   readonly connectionGeneration?: number;

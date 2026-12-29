@@ -1,5 +1,5 @@
 import { OperatorMenu,ExecutionPreview,timelineLines,detailLines,type Menu,alertFor,taskTree,useInspection,type ReadPanel } from './Execution.js';
-import { goalOverview } from './results.js';
+import { goalOverview, captureLabel } from './results.js';
 import { ModelPicker, type PickerTarget, type CatalogReader } from './ModelPicker.js';
 import React, { useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { Box, Text, useApp, useInput, usePaste, useWindowSize } from 'ink';
@@ -177,6 +177,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const [picker, setPicker] = useState<PickerTarget>();
   const [panel, setPanel] = useState<Panel>('chat');
   const [taskId, setTaskId] = useState('');
+  const [lessonIndex,setLessonIndex]=useState(0);
   const [cursor, setCursor] = useState(0);
   const [wave,setWave]=useState<string>();
   const [picked,setPicked]=useState('');
@@ -222,6 +223,9 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const split=width>=94&&height>=10;
   const inspect=useInspection(panelRequest,panel==='task'||(panel==='tasks'&&split)?current?.taskId:undefined,
     state.lastSeq+inspectionTick);
+  const capture=inspect.data?.private.capture;
+  const lessons=capture?.entries??[];
+  const chosenLesson=lessons[lessonIndex%lessons.length];
   const showMenu=()=>{if (current) setMenu({taskId:current.taskId});};
   const goalVerb=goal?.paused?'恢复目标':'暂停目标';
   const controlGoal=()=>{if (goal?.open) begin('command',(goal.paused?'/resume ':'/pause ')+goal.waveId);};
@@ -231,6 +235,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     (goal.paused&&goal.active?'仍在执行 '+goal.runningMembers.map(who).join('、')+' · ':'')+
     '已交付 '+goal.delivered+'/'+goal.total+' · 活跃 '+goal.active+'/'+goal.members+
       ' · 等待 '+goal.waiting+' · '+goalTime(goal,tasks,state.activity,now),
+    ...(goal.capture&&height>=7?[captureLabel(goal.capture)]:[]),
   ] : [];
   const historyRows=panel==='tasks'&&split&&panelRequest ? Math.min(6,Math.floor(height/3)) : 0;
   const listHeight=height-overview.length-historyRows;
@@ -271,6 +276,9 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   ] : task ? [
     task.title,
     '状态  ' + taskLabel(task) + ' · ' + who(task.assignee),
+    ...(capture?[captureLabel(capture),...lessons.map((l,i)=>
+      (l===chosenLesson?'› ':'  ')+(i+1)+'. '+(l.title??'原修订已变化')+' · '+l.taskId+' · '+(l.publication==='published'?'已分享':l.publication?'本机核对':'本机稿')),
+      ...(chosenLesson?['K 切换条目 · E 查看依据'+(chosenLesson.title?' · V 查看正文':'')+(chosenLesson.canShare?' · S 分享':'')]:[])]:[]),
     ...(quiet(task)?['已超过 2 分钟无新进展，尚未收到结束回执。']:[]),
     ...(task.steerPending?['插话送达待确认，避免重复发送。']:[]),
     ...(task.queueReason ? [task.queueReason] : []),
@@ -328,7 +336,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   };
   const select = (id: string) => { store.selectAgent(id); open(panel === 'model' ? 'model' : 'chat'); };
   const move = (delta: number) => { store.moveFocus(delta); setPage(0); };
-  const openTask = (id: string) => { setTaskId(id); open('task'); };
+  const openTask = (id: string) => { setLessonIndex(0); setTaskId(id); open('task'); };
   // The chosen task stays on screen as the choice moves.
   const choose = (delta: number) => {
     if (!visibleTasks.length) return;
@@ -419,6 +427,12 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     }
     if (current&&input==='g') {select(current.assignee);return;}
     if (panel==='chat'&&input==='g'&&activeTask) {setWave(activeTask.waveId);setPicked(activeTask.taskId);openTask(activeTask.taskId);return;}
+    if (task && chosenLesson) {
+      if (input==='K') {setLessonIndex(i=>(i+1)%lessons.length);setPage(0);return;}
+      if (input==='E') {submit('/status '+chosenLesson.taskId,focus);return;}
+      if (input==='V' && chosenLesson.title) {submit('/kb show '+chosenLesson.id,focus);return;}
+      if (input==='S' && chosenLesson.canShare) {begin('command','/kb push '+chosenLesson.id+' --expected '+chosenLesson.rev);return;}
+    }
     if (task?.deliveryState && key.return) { submit('/status ' + task.taskId, focus); return; }
     if (panel === 'model' && member && key.return) { pickMember(); return; }
     if (panel === 'tasks' && (key.upArrow || key.downArrow || input === 'k' || input === 'j')) {
@@ -511,7 +525,11 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
         </Box>}
         {task && <Box height={1} columnGap={2}>
           {task.deliveryState && button('Enter 查看交付', () => submit('/status ' + task.taskId, focus))}
-          {button('查看执行人', () => select(task.assignee))}
+          {chosenLesson && button('K 切换条目',()=>setLessonIndex(i=>(i+1)%lessons.length))}
+          {chosenLesson?.title && button('V 查看正文',()=>submit('/kb show '+chosenLesson.id,focus))}
+          {chosenLesson && button('E 依据',()=>submit('/status '+chosenLesson.taskId,focus))}
+          {chosenLesson?.canShare && button('S 分享',()=>begin('command','/kb push '+chosenLesson.id+' --expected '+chosenLesson.rev))}
+          {!chosenLesson && button('查看执行人', () => select(task.assignee))}
           {panelRequest&&button(task.status==='needs_reconciliation'?'x 确认已停止':'x 核对',showMenu,
             task.status==='needs_reconciliation'?{tone:'yellow'}:{})}
           {task.resumeOwner && button('接续原目标', () => submit('/resume ' + task.taskId,task.assignee), {confirmId:'recover-'+task.taskId})}

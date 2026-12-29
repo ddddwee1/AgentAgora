@@ -120,6 +120,16 @@ export class RoleScopedMcpRouter {
           throw new PolicyForbiddenError('读取报告时请单传 taskId 或 evidenceRef，可附 offset 和 limit');
         const lookup=args.evidenceRef!==undefined || args.taskId!==undefined;
         const view=args.view==='results' && lookup ? undefined : args.view;
+        if (view==='knowledge') {
+          const {waveId,limit=3}=args;
+          if (principal.role!=='chief'||(!execution&&!org.inChiefChat)||
+              Object.keys(args).some(k=>!['view','waveId','limit','commandId'].includes(k))||
+              waveId!==undefined && (typeof waveId!=='string'||!waveId.trim())||
+              typeof limit!=='number'||!Number.isInteger(limit)||limit<1||limit>20)
+            throw new PolicyForbiddenError('仅 Chief 可查询知识沉淀，选传 waveId 和 limit（1 至 20）');
+          return {captures:org.knowledge.history(waveId,limit)};
+        }
+        if (args.waveId!==undefined) throw new PolicyForbiddenError('waveId 仅用于 knowledge 视图');
         if (view === 'goals') {
           if (principal.role!=='chief' || execution || !org.inChiefChat ||
               Object.keys(args).some(k=>!['view','commandId'].includes(k)))

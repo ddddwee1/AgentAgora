@@ -72,6 +72,8 @@ export abstract class BaseSessionProvider<
   private nextConnectionGeneration = 1;
 
   openSession(input: OpenSessionInput, signal?: AbortSignal): Promise<OpenSessionResult> {
+    if (input.knowledgeReview && (input.resumeNativeSessionId || input.mcpServers.length || input.autoApproveDelivery ||
+        input.principal.fileScope.writableRoots.length)) throw new Error('Knowledge review must be isolated');
     return this.runSessionOp(input.hostSessionId, () => this.openSessionUnlocked(input, signal));
   }
 

@@ -57,6 +57,25 @@ describe('AgyAcpAdapter contract tests', () => {
     expect(finish('f',{exit_code:1},'execute','cancelled')).toMatchObject({status:'cancelled'});
     expect(send({sessionUpdate:'tool_call_update',toolCallId:'a',status:'completed'})).toEqual([]);
   });
+  it('disables tools in the isolated profile for knowledge review',async()=>{
+    const {spawnFn,connections}=createFakeSpawn((conn,msg)=>{
+      const send=(result:object)=>conn.send({jsonrpc:'2.0',id:msg.id,result});
+      if(msg.method==='initialize') send(VALID_AGY_INIT);
+      if(msg.method==='session/new') send({sessionId:'review',modes:{currentModeId:'auto'}});
+      if(msg.method==='session/close') send({});
+    });
+    const adapter=new AgyAcpAdapter({spawnFn,isolateSettingsProfile:true});
+    const principal=makePrincipal();
+    principal.fileScope.writableRoots.length=0;
+    await adapter.openSession({hostSessionId:'review',principal,cwd:'/tmp/proj-b',systemPrompt:'',mcpServers:[],knowledgeReview:true});
+    try {
+      const profile=connections[0]!.args.find(a=>a.startsWith('--cli_dir_name='))!.split('=')[1]!;
+      const settings=JSON.parse(readFileSync(join(homedir(),'.gemini','antigravity-cli',profile,'settings.json'),'utf8'));
+      expect(settings.permissions).toEqual({allow:[],deny:expect.arrayContaining([
+        'run_command(*)','read_file(*)','write_file(*)','read_url(*)','mcp(*)'])});
+    } finally {await adapter.closeSession('review');}
+  });
+
   it.each(['8.1.0-preview', undefined])('opens and resumes a compatible AGY session with version %s', async version => {
     const { spawnFn, connections } = createFakeSpawn((conn, msg) => {
       const send = (result: object) => conn.send({ jsonrpc: '2.0', id: msg.id, result });

@@ -273,6 +273,30 @@ describe('terminal pointer and keyboard', () => {
     expect(t.send).toHaveBeenCalledWith('/answer input-1 选一', 'chief');
   });
 
+  it('shows capture counts and lets the operator inspect a selected source or prepare a revision-bound share',async()=>{
+    const capture={state:'saved' as const,created:1,updated:0,notes:0,corrections:0,duplicates:2,insufficient:1,
+      sources:['t1'],published:0,pending:0};
+    const request=vi.fn(async()=>({taskId:'t1',private:{sources:[],locks:[],resources:[],inputs:[],
+      capture:{...capture,entries:[{taskId:'t1',id:'draft-sample',title:'样例计时',rev:3,canShare:true}]}},
+      interrupted:[],timeline:[]}));
+    const t=await terminal(true,undefined,request as import('../tui/Execution.js').ReadPanel);
+    t.stdout.columns=142;
+    t.stdout.emit('resize');
+    t.store.mergeAuthoritativeSnapshot({...t.snapshot,tasks:[
+      {taskId:'t1',waveId:'w',projectId:'main',workspaceId:'demo',title:'试验结论',required:true,assignee:'chief',
+       status:'succeeded',acceptanceCriteria:'报告',revision:1,createdAt:10,updatedAt:20,capture}]});
+    await t.type('2');
+    await vi.waitFor(()=>expect(t.frame().join('')).toContain('知识沉淀 · 已完成 · 新增 1 · 重复 2'));
+    await t.type('\r');
+    await vi.waitFor(()=>expect(t.frame().join('')).toContain('样例计时'));
+    await t.type('S');
+    expect(t.frame().join('')).toContain('/kb push draft-sample --expected 3');
+    expect(t.send).not.toHaveBeenCalled();
+    await t.type('\x1b');
+    await t.type('V');
+    expect(t.send.mock.calls[0]?.[0]).toBe('/kb show draft-sample');
+  });
+
   it('uses keyboard goal selection, wide timeline and task-specific recovery',async()=>{
     const request=vi.fn(async (_method:string,params:Record<string,unknown>)=>
       ({taskId:params.taskId,private:{sources:[],locks:[],resources:[],inputs:[]},interrupted:[],timeline:[{label:'已确认停止',at:1}]}));

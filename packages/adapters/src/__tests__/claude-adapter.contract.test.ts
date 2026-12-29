@@ -88,6 +88,20 @@ async function collect(stream: AsyncIterable<AgoraEvent>, onEvent?: (ev: AgoraEv
 }
 
 describe('ClaudeCodeAdapter', () => {
+  it('removes built-in tools and disallows inherited MCP during knowledge review',async()=>{
+    const {spawnFn,connections}=claudeCli();
+    const adapter=new ClaudeCodeAdapter({spawnFn});
+    const member=principal();
+    member.fileScope.writableRoots.length=0;
+    const review={knowledgeReview:true,principal:member,autoApproveDelivery:false};
+    await expect(open(adapter,review)).rejects.toThrow(/isolated/);
+    await open(adapter,{...review,mcpServers:[]});
+    const args=connections[0]!.args;
+    expect(args).toContain('--tools');
+    expect(args[args.indexOf('--tools')+1]).toBe('');
+    await adapter.closeSession('ws-1:core/a');
+  });
+
   it('starts claude with its settings and the member token on stdin, never on the command line', async () => {
     const { spawnFn, connections } = claudeCli();
     const env = { PATH: '/usr/bin', CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 'outer', CLAUDE_CODE_MESSAGING_TOKEN: randomUUID(),

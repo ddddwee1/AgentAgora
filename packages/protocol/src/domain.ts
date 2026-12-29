@@ -80,11 +80,22 @@ export const ToolActivitySchema = z.object({
 });
 export type ToolActivity = z.infer<typeof ToolActivitySchema>;
 
+// Public progress never includes unpublished text, titles or knowledge IDs.
+export const CaptureSummarySchema=z.object({
+  state:z.enum(['queued','reviewing','saved','skipped','failed']),
+  created:z.number().int(),updated:z.number().int(),notes:z.number().int(),corrections:z.number().int(),
+  duplicates:z.number().int(),insufficient:z.number().int(),published:z.number().int(),pending:z.number().int(),
+  sources:z.array(z.string()).max(20),
+  reason:z.string().optional(),
+});
+export type CaptureSummary=z.infer<typeof CaptureSummarySchema>;
+
 export const TaskSchema = z.object({
   waitsFor:z.array(z.string()).optional(),
   workKind:z.string().optional(),
   attention:z.object({execution:z.number(),other:z.boolean()}).optional(),
   goalTitle: z.string().optional(),
+  capture:CaptureSummarySchema.optional(),
   goalControl: z.object({paused:z.boolean(), revision:z.number().int().nonnegative(),
     running:z.array(z.string()).optional(),uncertain:z.array(z.string()).optional()}).optional(),
   steerPending:z.boolean().optional(),

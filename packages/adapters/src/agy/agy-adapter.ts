@@ -476,6 +476,10 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     }
     if (input.autoApproveDelivery && input.mcpServers.some(s =>
       s.name === 'agora' && s.transport === 'stdio' && s.env?.AGORA_AGENT_TOKEN)) allow.add('mcp(agora/*)');
+    if (input.knowledgeReview) {
+      allow.clear();
+      deny.push('run_command(*)','read_file(*)','write_file(*)','read_url(*)','mcp(*)');
+    }
     const settings = {
       agentMode: AGENT_MODE,
       toolPermission: 'proceed-in-sandbox',

@@ -1,3 +1,4 @@
+import { KnowledgeCapture } from './knowledge/capture.js';
 import { command } from './store/command.js';
 import { controlGoal, describeGoal, goalStatus } from './runtime/goal-control.js';
 import { required, invalid, conflict, deny, fields } from './support.js';
@@ -7,7 +8,7 @@ import type { AgentSessionProvider, SteerTurnResult } from '@agora/adapters';
 import type {
   ActorKey, AgentPrincipal, AgoraEvent, ChannelMessage, EngineKind, McpServerSpec, PersistentWorkspaceEvent, ResolvedAgoraConfig, WaveRunSummary, WorkspaceSnapshot,
 } from '@agora/protocol';
-import { ConcurrencyConfigSchema, EnginesSchema, formatAgentActorKey, nativeAllowOptions, parseAgoraConfig } from '@agora/protocol';
+import { KnowledgeConfigSchema, ConcurrencyConfigSchema, EnginesSchema, formatAgentActorKey, nativeAllowOptions, parseAgoraConfig } from '@agora/protocol';
 import { type Clock, SystemClock } from './clock.js';
 import { EntityNotFoundError, PolicyForbiddenError, StaleGenerationError } from './errors.js';
 import { DirectoryWriteLockManager } from './locks/directory-write-lock.js';
@@ -72,6 +73,7 @@ export class AgoraOrchestrator {
 
   private readonly providers = new Map<EngineKind, AgentSessionProvider>();
   private readonly agentBindings = new Map<string, AgentRuntimeBinding>();
+  readonly knowledge = new KnowledgeCapture(this);
   readonly models = new MemberModels(this, this.agentBindings);
   private conversation?: { agentId: string; waveId: string; goal: string };
   private readonly dispatch: TurnDispatcher;
@@ -133,7 +135,7 @@ export class AgoraOrchestrator {
     const saved = this.store.getSetting<ResolvedAgoraConfig>('config');
     const engines = saved && EnginesSchema.safeParse(saved.engines ?? {});
     const config = options.config ?? (saved ? { ...saved, ...(engines?.success ? { engines: engines.data } : {}) } : parseAgoraConfig({}));
-    this.effectiveConfig = {...config, runtime: {...config.runtime, concurrency:ConcurrencyConfigSchema.parse(config.runtime.concurrency)}};
+    this.effectiveConfig = {...config, knowledge:KnowledgeConfigSchema.parse(config.knowledge??{}), runtime: {...config.runtime, concurrency:ConcurrencyConfigSchema.parse(config.runtime.concurrency)}};
     this.policyGate = new PolicyGate(this.store);
     this.lockManager = new DirectoryWriteLockManager(this.store, this.clock);
     this.lockManager.onUnlocked(() => this.notifyWaveWakeups());
@@ -429,6 +431,7 @@ export class AgoraOrchestrator {
   }
 
   async converse(agentId: string, goal: string, waveId = 'wave-'+randomUUID(), actor?: ActorKey) {
+    this.knowledge.yieldToUser();
     if (this.conversation || this.isAgentBusy(agentId)) conflict('SESSION_BUSY', 'Chief is busy');
     // A conversation holds no write lock. Whoever does is named, so that a change in that directory waits its turn as a task.
     const { rootDir } = this.store.project;
@@ -625,6 +628,8 @@ export class AgoraOrchestrator {
     return this.providers.has(kind);
   }
 
+  chiefBinding() { return this.agentBindings.get('chief'); }
+
   getProvider(kind: EngineKind): AgentSessionProvider {
     const provider = this.providers.get(kind);
     if (!provider) throw new EntityNotFoundError('Provider', kind);
@@ -815,13 +820,14 @@ export class AgoraOrchestrator {
 
   /** Freeze new turns during upgrades. Existing attempts keep their locks until they finish. */
   beginUpgrade() {
+    this.knowledge.pause();
     this.libraryReads.abort();
     this.draining ??= new Set(this.activeWaveRuns.keys());
     this.notifyWaveWakeups();
   }
 
   get upgradeBusy() {
-    return this.sessions.busyHostSessionCount > 0 || this.activeWaveRuns.size > 0 || this.sessions.closingHostSessions.size > 0;
+    return this.knowledge.busy || this.sessions.busyHostSessionCount > 0 || this.activeWaveRuns.size > 0 || this.sessions.closingHostSessions.size > 0;
   }
 
   collectUpgradeWaves() {
@@ -831,6 +837,7 @@ export class AgoraOrchestrator {
   cancelUpgrade() {
     const interrupted = this.collectUpgradeWaves();
     this.draining = undefined;
+    this.knowledge.start();
     this.libraryReads = new AbortController();
     this.notifyWaveWakeups();
     return interrupted;
@@ -850,11 +857,13 @@ export class AgoraOrchestrator {
     if (existing) {
       return existing.promise;
     }
+    this.knowledge.arm(waveId);
     // A Chief turn already in flight can hand off a new Wave during the drain.
     this.draining?.add(waveId);
     const controller = new AbortController();
     const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
     const promise = this.runWaveInternal(waveId, { ...options, signal }).then(async summary => {
+      this.knowledge.settle(waveId);
       cleanScratch(this.store, waveId);
       this.retireTemporary(waveId);
       const hold=this.store.goalControl(waveId);
@@ -1014,6 +1023,7 @@ export class AgoraOrchestrator {
   async shutdown(): Promise<void> {
     this.libraryReads.abort();
     this.shuttingDown = true;
+    await this.knowledge.stop();
     // From here nothing new starts: no turn and no commit. A commit under way is waited for below.
     void this.git.stop();
     this.sessions.stop();

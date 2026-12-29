@@ -199,12 +199,21 @@ export function goalOverview(tasks:readonly Task[] = []) {
   const highlights=[...new Set([...group.filter(t=>t.attention),...active,...pending,...recent.filter(t=>t.required && t.status==='failed'),...recent.filter(t=>exceptions.includes(t.taskId)),...recent])]
     .slice(0,5).map(t=>t.taskId);
   return {waveId,rootId:root.taskId,label,history,paused,controlRevision:control.revision,
+    capture:root.capture??group.find(t=>t.capture)?.capture,
     runningMembers,uncertainMembers,exceptions:exceptions.length,open:!!pending.length,title:(root.goalTitle || root.title).replace(/\s+/g,' ').slice(0,120),
     started:group.reduce((v,t)=>Math.min(v,t.createdAt),root.createdAt),
     updated:group.reduce((v,t)=>Math.max(v,t.updatedAt),root.updatedAt),
     delivered:current.filter(t=>t.status==='succeeded').length,total:current.length,
     active:runningMembers.length,members:new Set(group.map(t=>t.assignee)).size,
     waiting:waiting.length,highlights};
+}
+
+export function captureLabel(data:NonNullable<Task['capture']>) {
+  const state={queued:'待整理',reviewing:'整理中',saved:'已完成',skipped:'已跳过',failed:'整理失败'};
+  return ['知识沉淀',state[data.state],data.created&&'新增 '+data.created,data.updated&&'更新 '+data.updated,
+    data.notes&&'附注 '+data.notes,data.corrections&&'更正 '+data.corrections,data.duplicates&&'重复 '+data.duplicates,
+    data.insufficient&&'证据不足 '+data.insufficient,data.published&&'已分享 '+data.published,
+    data.pending&&'待核对 '+data.pending,data.reason].filter(Boolean).join(' · ');
 }
 
 export function goalTime(g:NonNullable<ReturnType<typeof goalOverview>>,tasks:readonly Task[],

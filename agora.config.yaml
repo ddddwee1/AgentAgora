@@ -1,6 +1,12 @@
 # AgentAgora default configuration
 version: 1
 
+knowledge:
+  autoCapture: true
+  includeFailures: true
+  autoPublish: false
+  maxEntriesPerGoal: 5
+
 runtime:
   concurrency:
     interaction: 3

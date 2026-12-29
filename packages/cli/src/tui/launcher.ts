@@ -47,6 +47,7 @@ export function classifyTuiEventRefresh(eventType: string): 'snapshot' | 'none' 
     eventType.startsWith('reconciliation.') ||
     eventType === 'task.constraints_reviewed' ||
     eventType === 'task.source_read' ||
+    eventType === 'knowledge.capture' ||
     eventType.startsWith('upgrade.') ||
     eventType.startsWith('org.') ||
     eventType.startsWith('model.') ||

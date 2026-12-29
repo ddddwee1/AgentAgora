@@ -133,7 +133,7 @@ export class ClaudeCodeAdapter extends StdioSessionProviderBase<
       '--setting-sources', '', '--strict-mcp-config',
       // Every edit asks, also in the copy: Agora decides where a file may be written, with the system's view of links.
       '--permission-mode', 'default',
-      '--tools', (this.options.tools ?? CLAUDE_MEMBER_TOOLS).join(','),
+      '--tools', input.knowledgeReview?'':(this.options.tools ?? CLAUDE_MEMBER_TOOLS).join(','),
       ...(input.model ? ['--model', input.model] : []),
       ...(input.effort ? ['--effort', input.effort] : []),
       ...(input.resumeNativeSessionId ? ['--resume', sessionId] : ['--session-id', sessionId]),

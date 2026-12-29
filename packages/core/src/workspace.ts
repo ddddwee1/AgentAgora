@@ -3,7 +3,7 @@ import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:f
 import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import YAML from 'yaml';
-import { formatAgentActorKey, log, RuntimeConfigSchema, type ActorKey } from '@agora/protocol';
+import { formatAgentActorKey, log, KnowledgeConfigSchema, RuntimeConfigSchema, type ActorKey } from '@agora/protocol';
 import { EntityNotFoundError } from './errors.js';
 import { readConfig } from './org/config-file.js';
 import { workspaceModels } from './org/models.js';
@@ -94,8 +94,10 @@ function restoreRuntime(org: AgoraOrchestrator, path?: string) {
     const field = schema.safeParse(value);
     if (field.success) Object.assign(next, { [key]: field.data });
   }
-  if (isDeepStrictEqual(next, runtime)) return;
-  store.transaction(() => org.applyConfig({ ...config, runtime: next }));
+  const parsedKnowledge=KnowledgeConfigSchema.safeParse(readOwnValue(parsed,'knowledge')??{});
+  const knowledge=parsedKnowledge.success?parsedKnowledge.data:KnowledgeConfigSchema.parse({autoCapture:false});
+  if (isDeepStrictEqual(next, runtime) && isDeepStrictEqual(knowledge,config.knowledge)) return;
+  store.transaction(() => org.applyConfig({ ...config, knowledge, runtime: next }));
   org.scheduler.setLimits(next.concurrency);
   org.scheduler.setMaxResidentProcesses(next.maxResidentProcesses);
 }

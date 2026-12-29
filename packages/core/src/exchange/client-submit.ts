@@ -27,7 +27,7 @@ function related(db:DatabaseSync,title:string,except?:string|null) {
     .slice(0,5);
 }
 
-function checkPrivate(db:DatabaseSync,body:RequestBody) {
+export function checkPrivate(db:DatabaseSync,body:RequestBody) {
   const a=article(body);
   screen(a);
   const text=a.content.trim();

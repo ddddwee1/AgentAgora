@@ -25,15 +25,15 @@ function recipients(canWrite:boolean) {
 function context(running=false, chat=false, chief=false) {
   const reports=running || chat;
   const views=['tasks','roster','history','channel','resources',
-    ...(running?['assignment']:[]),...(reports?['results']:[]),...(chat?['goals']:[])];
+    ...(running?['assignment']:[]),...(reports?['results']:[]),...(chat?['goals']:[]),...(reports&&chief?['knowledge']:[])];
   return tool('agora_context',[
     'tasks 查当前目标，history 仅列历史任务，channel 查本频道，resources 查资源。',
     running && 'assignment 查本人任务。',
     reports && 'results 列可读交付。history 的编号不保证可读。单传 taskId 或 evidenceRef 读正文。offset 和 limit 分页。',
-    reports && chief && '可读自己和自己直接委派的有效历史报告。跨目标接续请用 followUp。',
+    reports && chief && '可读自己和自己直接委派的有效历史报告。跨目标接续用 followUp。knowledge 查近期知识沉淀与来源，传 waveId 查某目标，limit 默认 3。',
     chat && 'goals 查未结束目标和暂停状态。',
   ].filter(Boolean).join(' '),{
-    view:choices(...views),limit:'integer',offset:'integer',...(reports && {evidenceRef:'string',taskId:'string'}),
+    view:choices(...views),limit:'integer',offset:'integer',...(reports && {evidenceRef:'string',taskId:'string'}),...(reports&&chief&&{waveId:'string'}),
   });
 }
 const lesson = 'write 直接存下值得复用的结论，不必等人批准。传 title、content（结论、依据、适用边界，勿含凭据、绝对路径和原始日志）和 expected（新建 0，修订填 rev）。';
