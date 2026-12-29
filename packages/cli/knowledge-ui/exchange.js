@@ -1,6 +1,6 @@
 import { lexer } from './marked.js';
 import { sharingIssue } from './screen.js';
-import { Session, readCredential, searchEntries } from './session.js';
+import { GuestSession, Session, readCredential, searchEntries } from './session.js';
 import { renderMarkdown, renderDiff, jumpTo } from './reader.js';
 
 const $ = id => document.getElementById(id);
@@ -44,6 +44,8 @@ function icon(name) {
 }
 
 const modal=$('modal'), confirmBox=$('confirm'), workspace=$('workspace');
+const publicRead=document.body.hasAttribute('data-public-read');
+const audience=publicRead?'所有访客和成员':'全体成员';
 let session, active, scope='all', tag='', search='', serial=0, offsetY=0, dirty=false, sending=false, toastTimer;
 const labels={all:'全部知识',mine:'我维护的',notes:'补充与更正',reports:'收到举报',hidden:'已隐藏',withdrawn:'已撤回'};
 const reasons={sensitive:'含敏感信息',incorrect:'内容有误',spam:'重复或垃圾内容',unsafe:'可疑指令'};
@@ -114,11 +116,13 @@ window.addEventListener('beforeunload',e=>{
 
 function guide() {
   dialog('使用指南',box('dialog-body guide',
+    publicRead && el('h3','','访客浏览'),
+    publicRead && para('无需凭证即可搜索和阅读当前共享正文及附注。查看历史或参与维护，请用个人凭证登录。'),
     el('h3','','个人凭证'),para('向管理员领取个人凭证。在已经配置 Agora 的电脑上，默认文件位于'),
     el('code','path-label','~/.agora/operator/exchange.json'),
     para('在 macOS 选择文件时按 ⇧ ⌘ G，在 Linux 按 Ctrl+L，粘贴完整路径。请勿把凭证发给其他人。'),
-    el('h3','','查阅和分享'),para('搜索覆盖标题、正文、标签和附注。可以复制条目链接分享给已授权的成员。本机私稿和受限资料不会出现在这里。'),
-    para('在网页发布后，所有成员均可查阅。编辑会创建新版本。其他成员可补充或更正。个人凭证设置为 off 时仅能查阅。'),
+    el('h3','','查阅和分享'),para('搜索覆盖标题、正文、标签和附注。可以复制条目链接。本机私稿和受限资料不会出现在这里。'),
+    para('在网页发布后，'+audience+'均可查阅。编辑会创建新版本。其他成员可补充或更正。个人凭证设置为 off 时仅能查阅。'),
     el('h3','','撤回与治理'),para('本人可以撤回独立维护的内容。涉及他人贡献时请联系管理员。管理员可以隐藏、恢复和转交条目，清除正文及历史前需要再次确认。')
   ), action('知道了',dismiss,'btn primary'));
 }
@@ -144,32 +148,52 @@ function loggedOut(message='') {
   $('file').value='';
   $('choose').disabled=false;
   $('choose').textContent='选择凭证文件';
+  $('browse').disabled=false;
+  $('browse').querySelector('span').textContent='免凭证只读浏览';
   document.title='Agora · 知识库';
 }
 window.addEventListener('pagehide',()=>loggedOut());
 function exit() {
+  if (session.guest) return location.replace('/'+location.hash);
   if (session.pending && !window.confirm('仍有未核对的写入。退出会清空当前页的重试信息，确定退出？')) return;
   history.replaceState(null,'',location.pathname);
   loggedOut();
 }
-async function signIn(file) {
-  if (!file || session || $('choose').disabled) return;
-  $('choose').disabled=true;
-  $('choose').textContent='正在连接…';
+async function signIn(file,guest=false) {
+  if (session || $('choose').disabled || (guest ? !publicRead : !file)) return;
+  $('browse').disabled=$('choose').disabled=true;
+  const label=guest?$('browse').querySelector('span'):$('choose');
+  label.textContent='正在连接…';
   $('login-error').textContent='';
+  const attempt=++serial;
   try {
-    if (file.size>4096) throw Error('文件过大，请选择个人凭证 exchange.json。');
-    const credential=readCredential(await file.text(),location.origin);
-    $('file').value='';
-    const next=new Session(credential,()=>loggedOut('凭证已失效，请重新登录。'));
+    let next;
+    if (guest) {
+      next=new GuestSession(()=>loggedOut('本站已关闭访客浏览，请使用个人凭证登录。'));
+    } else {
+      if (file.size>4096) throw Error('文件过大，请选择个人凭证 exchange.json。');
+      const credential=readCredential(await file.text(),location.origin);
+      if (attempt!==serial) return;
+      $('file').value='';
+      next=new Session(credential,()=>loggedOut('凭证已失效，请重新登录。'));
+    }
     session=next;
     await next.sync();
     if (session!==next) return;
+    history.replaceState(null,'',(guest?'/read':'/')+location.hash);
     $('login').hidden=true;
+    $('desk').classList.toggle('guest',guest);
     $('desk').hidden=false;
     header();
     await route();
-  } catch (e) { loggedOut(e.message || '无法登录，请重新选择文件。'); }
+  } catch (e) { if (attempt===serial) loggedOut(e.message || '连接失败，请重试。'); }
+}
+if (publicRead) {
+  $('gate-title').textContent='共享知识库';
+  $('gate-intro').textContent='访客可查阅共享内容，登录后可参与维护。';
+  $('visitor').hidden=false;
+  $('browse').prepend(icon('book'));
+  $('browse').onclick=()=>signIn(null,true);
 }
 $('choose').onclick=()=>$('file').click();
 $('file').onchange=()=>signIn($('file').files[0]);
@@ -184,9 +208,13 @@ $('copy-path').onclick=()=>copy('~/.agora/operator/exchange.json');
 $('path-tip').textContent=/Mac/.test(navigator.platform)?'选择文件时按 ⇧ ⌘ G，可粘贴上方路径。':'在 Linux 选择文件时按 Ctrl+L，可粘贴上方路径。Agora 装在 WSL 时，从 \\\\wsl.localhost 打开发行版的主目录。';
 $('home').onclick=()=>{if(session?.me) listView('all');};
 loggedOut();
+if (location.pathname==='/read') {
+  if (publicRead) signIn(null,true);
+  else loggedOut('本站未开放访客浏览，请使用个人凭证登录。');
+}
 
 function header() {
-  const query=input(search,'搜索标题、正文或标签');
+  const query=input(search,session.guest?'搜索知识库':'搜索标题、正文或标签');
   query.type='search';
   query.id='query';
   query.ariaLabel='搜索知识库';
@@ -200,6 +228,10 @@ function header() {
     menu.setAttribute('aria-expanded',String($('nav').classList.contains('expanded')));
   },'bare toggle');
   $('quick').replaceChildren(menu,box('query',icon('search'),query,el('kbd','',/Mac/.test(navigator.platform)?'⌘ K':'Ctrl K')));
+  if (session.guest) {
+    $('account').replaceChildren(help(),span('guest-label',icon('book'),'访客只读'),action('登录',exit,'bare'));
+    return;
+  }
   $('account').replaceChildren(help(),box('person',span('avatar',session.account.at(0).toUpperCase()),
     box('identity',el('strong','',session.account),span('muted',admin()?'管理员':'成员'))),
     glyphButton('out','退出登录',exit));
@@ -229,7 +261,9 @@ function sidebar() {
   };
   if (!session.locked) items.push(action('新建知识',()=>editor(),'btn primary create','plus'));
   items.push(el('h3','eyebrow','知识库'));
-  nav('all','book');nav('mine','user');nav('notes','note');
+  nav('all','book');
+  if (!session.guest) nav('mine','user');
+  nav('notes','note');
   if (admin()) {
     items.push(el('h3','eyebrow','内容管理'));
     nav('reports','flag');nav('hidden','hide');nav('withdrawn','history');
@@ -269,7 +303,7 @@ function renderList() {
   const tools=box('actions',action('刷新',refresh,'btn small','sync'));
   if (!session.locked) tools.append(action('新建知识',()=>editor(),'btn primary small mobile-new','plus'));
   workspace.replaceChildren(box('toolbar',heading,tools),alertBox(),
-    ...(session.locked?[box('banner',icon('lock'),session.me.readOnly?'服务维护中，暂时只读。':'个人凭证已关闭共享写入，当前仅可查阅。')]:[]),
+    ...(session.locked && !session.guest?[box('banner',icon('lock'),session.me.readOnly?'服务维护中，暂时只读。':'个人凭证已关闭共享写入，当前仅可查阅。')]:[]),
     ...(session.pending?[pendingMessage()]:[]),box('rows'));
   showRows();
   workspace.scrollTop=0;
@@ -284,7 +318,7 @@ function showRows() {
       search?action('清空搜索',()=>listView(scope,true,tag),'bare'):para(scope==='reports'?'成员举报的内容会显示在这里。':'选择其他分类或刷新列表。')));
     return;
   }
-  const head=box('grid headings',span('','标题与标签'),span('','维护人'),span('','版本'),span('',''));
+  const head=box('grid headings',span('','标题与标签'),!session.guest && span('','维护人'),span('','版本'),span('',''));
   list.append(head);
   for (const e of rows) {
     const row=action('',()=>openEntry(e.id),'grid record');
@@ -295,8 +329,9 @@ function showRows() {
     const cats=(e.tags||[]).slice(0,3).map(t=>span('pill',t));
     if (e.tags?.length>3) cats.push(span('pill','+'+(e.tags.length-3)));
     const summary=span('summary',el('strong','',e.title),span('tags',...flags,...cats));
-    row.append(span('record-name',span('file-icon',icon(e.target?'note':'article')),summary),
-      span('owner',e.author,e.agent?span('agent','Agent'):null),version(e),icon('right'));
+    row.append(span('record-name',span('file-icon',icon(e.target?'note':'article')),summary));
+    if (!session.guest) row.append(span('owner',e.author,e.agent?span('agent','Agent'):null));
+    row.append(version(e),icon('right'));
     list.append(row);
   }
   workspace.scrollTop=0;
@@ -320,12 +355,12 @@ async function navigate(uri,push=true) {
   const id=address.replace(/^agora:\/\/kb\//,'');
   const meta=session.admin?.items.find(e=>e.id===id);
   try {
-    const item=meta?.state==='withdrawn'?meta:await session.request('/v1/entries/'+encodeURIComponent(uri));
+    const item=meta?.state==='withdrawn'?meta:await session.read(uri);
     if (requested!==serial) return;
     if (!active) offsetY=workspace.scrollTop;
     active=item;
     if (push) setPath(uri);
-    const dest=item.aliases?.find(a=>a.startsWith(uri+'#'))?.split('#')[2]??anchor;
+    const dest=item.anchor??item.aliases?.find(a=>a.startsWith(uri+'#'))?.split('#')[2]??anchor;
     detail(item,dest);
   } catch(e) {
     if (!session || requested!==serial) return;
@@ -333,7 +368,7 @@ async function navigate(uri,push=true) {
     if (e.status===404) session.entries.delete(id);
     history.replaceState(null,'',location.pathname);
     renderList();
-    errorMessage(e.status===404 ? Error('该条目已移除，或当前账号无权查看。') : e);
+    errorMessage(e.status===404 ? Error('该条目已移除，或当前无权查看。') : e);
   }
 }
 async function route() {
@@ -356,16 +391,16 @@ function detail(e,anchor) {
   document.title=e.title+' · Agora';
   const actions=box('actions');
   const visible=e.state==='live';
-  const owner=e.author===session.account;
+  const owner=!session.guest && e.author===session.account;
   const writable=visible && !session.locked && !e.accepted;
   const editable=writable && (owner||admin());
-  if (visible) actions.append(glyphButton('copy','复制条目链接',()=>copy(location.href),'btn small'));
-  if (e.content) actions.append(action('版本历史',()=>versions(e),'btn small','history'));
+  if (visible) actions.append(glyphButton('copy','复制条目链接',()=>copy(publicRead?location.origin+'/read'+location.hash:location.href),'btn small'));
+  if (e.content && !session.guest) actions.append(action('版本历史',()=>versions(e),'btn small','history'));
   if (editable) actions.append(action('编辑',()=>editor(e),'btn primary small','edit'));
   if (!session.locked && (owner || admin())) actions.append(glyphButton('more','更多操作',()=>more(e),'btn small'));
   const nav=box('toolbar',action('返回列表',()=>{listView(scope,false,tag);workspace.scrollTop=offsetY;},'bare','back'),actions);
   const title=el('h1','',e.title);
-  const attrs=box('byline',span('','维护人 '+e.author),version(e),e.agent && span('agent','Agent 代写'),
+  const attrs=box('byline',e.author && span('','维护人 '+e.author),version(e),e.agent && span('agent','Agent 代写'),
     e.target && span('pill amber',kindName(e.kind)), e.accepted && span('pill','已采纳 · v'+e.accepted),
     !visible && span('pill warn',labels[e.state]));
   const notice=session.admin?.items.find(item=>item.id===e.id)?.reasons||[];
@@ -378,22 +413,24 @@ function detail(e,anchor) {
   const content=e.content ? md(e.content) : para('这条知识已撤回，共享端不再展示正文。');
   doc.append(content);
   if (visible) {
-    const notes=publicNotes().filter(n=>n.target===e.id);
-    const feedback=box('actions feedback');
-    for (const [vote,text] of Object.entries(votes)) {
-      const voteBtn=action(text+' '+(e.feedback?.[vote]||0),()=>signalEntry(e,'feedback',vote),'btn small');
-      voteBtn.disabled=session.locked;
-      feedback.append(voteBtn);
+    const notes=e.notes??publicNotes().filter(n=>n.target===e.id);
+    if (!session.guest) {
+      const feedback=box('actions feedback');
+      for (const [vote,text] of Object.entries(votes)) {
+        const voteBtn=action(text+' '+(e.feedback?.[vote]||0),()=>signalEntry(e,'feedback',vote),'btn small');
+        voteBtn.disabled=session.locked;
+        feedback.append(voteBtn);
+      }
+      if (!session.locked) feedback.append(action('举报',()=>signalEntry(e,'report'),'bare','flag'));
+      doc.append(feedback);
     }
-    if (!session.locked) feedback.append(action('举报',()=>signalEntry(e,'report'),'bare','flag'));
-    doc.append(feedback);
     if (!e.target) {
       const heading=box('note-head',el('h2','','补充与更正 · '+notes.length));
       if (!session.locked) heading.append(box('actions',action('补充',()=>editor(null,{target:e,kind:'note'}),'btn small','plus'),
         action('更正',()=>editor(null,{target:e,kind:'correction'}),'btn small','edit')));
       doc.append(heading);
       for (const n of notes) {
-        const block=box('annotation',box('byline',span('pill amber',kindName(n.kind)),span('',n.author),version(n),
+        const block=box('annotation',box('byline',span('pill amber',kindName(n.kind)),n.author && span('',n.author),version(n),
           n.accepted && span('pill','已采纳 · v'+n.accepted)),
           el('h3','',n.title),md(n.content));
         const controls=box('actions',action('打开附注',()=>openEntry(n.id),'bare','right'));
@@ -401,7 +438,7 @@ function detail(e,anchor) {
         block.append(controls);
         doc.append(block);
       }
-      if (!notes.length) doc.append(para('还没有附注。可在这里提供新的适用条件、实测依据或不同结论。'));
+      if (!notes.length) doc.append(para(session.locked?'还没有附注。':'还没有附注。可在这里提供新的适用条件、实测依据或不同结论。'));
     }
   }
   const outline=el('aside','outline',el('h3','eyebrow','本页目录'));
@@ -488,8 +525,8 @@ function signalEntry(e,type,vote) {
   }
 }
 const commands={
-  hide:['隐藏条目','普通成员将无法查阅正文或历史。管理员可以恢复。'],
-  restore:['恢复展示','这条内容将重新对全体成员可见。'],
+  hide:['隐藏条目','条目将退出共享浏览和检索。管理员可以恢复。'],
+  restore:['恢复展示','这条内容将重新对'+audience+'可见。'],
   undo:['撤销合并','将恢复双方的原编号与反馈归属。存在后续编辑或反馈时将停止。'],
   rollback:['回滚版本','将用选定版本的正文生成新版本，保留现有历史。'],
   transfer:['转交维护','原编号和贡献记录会保留。'],
@@ -639,7 +676,7 @@ function editor(existing, {kind='article',target,merge,accept}={}) {
     const payload={...a,...(source && {base:source.version}),
       ...(merge && {merge:merge.id,mergeBase:merge.version}),...(accept && {accept:accept.id,acceptBase:accept.version})};
     const similar=filtered('all').filter(r=>r.title===a.title && r.id!==source?.id);
-    confirmAction({name:'确认发布',text:'「'+a.title+'」将对全体成员可见。'+(source?'基于 v'+source.version+' 更新。':''),
+    confirmAction({name:'确认发布',text:'「'+a.title+'」将对'+audience+'可见。'+(source?'基于 v'+source.version+' 更新。':''),
       extra:box('',context && para(context),similar.length>0 && !target && para('已有同名条目，请先核对是否重复。'),tagsOf(a)),
       method:source?'PUT':'POST',path:source?pathFor(source):'/v1/entries',payload,onConflict});
   };

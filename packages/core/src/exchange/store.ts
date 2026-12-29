@@ -228,6 +228,44 @@ export class ExchangeStore {
       ...(h.target && {target:this.byName(h.target)!.id}),...(h.accepted && {accepted:h.accepted})};
   }
 
+  // Project only the current text. Member records also contain account names,
+  // moderation signals and the complete alias list.
+  private guestRow(h: Head) {
+    const {title,content,scope,tags,kind} = this.doc(h);
+    return {id:h.id,version:h.version,title,content,scope,tags,kind,
+      ...(h.target && {target:this.byName(h.target)!.id}),...(h.accepted && {accepted:h.accepted})};
+  }
+
+  guestPage(after = '') {
+    return this.transaction(() => {
+      const entries = [];
+      let bytes = 0;
+      const rows = this.db.prepare("SELECT * FROM heads WHERE state='live' AND id>? ORDER BY id");
+      for (const row of rows.iterate(after)) {
+        const h = row as Head;
+        if (!this.publicHead(h)) continue;
+        if (entries.length >= 128 || bytes >= 2*1024*1024) return {entries,next:entries.at(-1)!.id};
+        const item = this.guestRow(h);
+        bytes += Buffer.byteLength(JSON.stringify(item));
+        entries.push(item);
+      }
+      return {entries,next:null};
+    },true);
+  }
+
+  guestEntry(key: string) {
+    return this.transaction(() => {
+      const h = this.byName(key);
+      check(h && this.publicHead(h),missing,404);
+      // Recheck annotations with the article, even if the browser's search
+      // index was downloaded before a moderation or merge.
+      const notes = h.target ? [] : this.all<Head>(`SELECT * FROM heads WHERE state='live'
+        AND target IN (SELECT id FROM heads WHERE root=?) ORDER BY touch`,h.id).map(n=>this.guestRow(n));
+      const alias = key.includes('#') && this.scopedAlias(key);
+      return {...this.guestRow(h),state:h.state,notes,anchor:alias ? alias.alias.split('#')[2] : undefined};
+    },true);
+  }
+
   private get clock() {
     return this.get<{seq:number}>('SELECT coalesce(max(seq),0) AS seq FROM events')!.seq;
   }

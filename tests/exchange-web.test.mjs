@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { ExchangeStore, exchangeServer } from '../packages/core/dist/knowledge/index.js';
-import { readCredential, Session, searchEntries } from '../packages/cli/knowledge-ui/session.js';
+import { GuestSession, readCredential, Session, searchEntries } from '../packages/cli/knowledge-ui/session.js';
 
 // Exercise the same request and receipt code the browser imports, against a
 // loopback-only service and generated disposable credentials.
@@ -38,7 +38,7 @@ async function setup(t) {
   return {send,home,db,users,origin};
 }
 
-test('only the login app is anonymous and credentials are bound to the exact service',async t=>{
+test('guest access defaults off and credentials are bound to the exact service',async t=>{
   const {users,send,origin}=await setup(t);
   const {json,session}=users('alice');
   assert.throws(()=>readCredential(json,origin+'/different'));
@@ -47,7 +47,10 @@ test('only the login app is anonymous and credentials are bound to the exact ser
   const page=await send('/');
   assert.equal(page.status,200);
   assert.match(page.headers.get('content-security-policy'),/script-src 'self'/);
-  assert.match(await page.text(),/登录共享知识库/);
+  const html=await page.text();
+  assert.match(html,/登录共享知识库/);
+  assert.doesNotMatch(html,/data-public-read/);
+  assert.equal((await send('/v1/public/entries')).status,403);
   for(const asset of ['exchange.js','screen.js','marked.js','reader.js','reader.css','session.js','exchange.css']) {
     const res=await send('/'+asset);
     assert.equal(res.status,200,asset);
@@ -62,6 +65,112 @@ test('only the login app is anonymous and credentials are bound to the exact ser
   assert.equal(JSON.stringify(session).includes(JSON.parse(json).token),false);
   session.close();
   await assert.rejects(session.sync());
+});
+
+test('guest access is GET-only and never grants access to member APIs, history or account data',async t=>{
+  const {users,home,send,db}=await setup(t);
+  const admin=users('maintainer','admin').session;
+  const draft={title:'数据复核',tags:['review'],scope:'测试集',content:'早期版本'};
+  const {id,op}=await admin.publish('POST','/v1/entries',draft);
+  const path='/v1/entries/'+id;
+  await admin.publish('PUT',path,{...draft,base:1,content:'最终版本'});
+  await admin.publish('POST',path+'/report',{reason:'incorrect'});
+  const before=db.stats();
+  const marker=join(home,'exchange-public-read');
+  writeFileSync(marker,'');
+  for (const route of ['/','/read']) {
+    const html=await (await send(route)).text();
+    assert.match(html,/data-public-read/);
+    assert.match(html,/免凭证只读浏览/);
+  }
+  const pub='/v1/public/entries';
+  for (const url of ['/v1/me','/v1/changes?since=0',path,path+'?history=1','/v1/admin/list','/v1/receipts/'+op])
+    assert.equal((await send(url)).status,401,url);
+  for (const url of [pub+'?history=1',pub+'/'+id+'?history=1','/v1/public/admin/list','/v1/public/receipts/'+op])
+    assert.equal((await send(url)).status,404,url);
+  for (const method of ['POST','PUT','DELETE']) {
+    assert.equal((await send(pub+'/'+id,{method})).status,405);
+    assert.equal((await send(path,{method})).status,401);
+  }
+  for (const url of ['/v1/entries',path+'/feedback',path+'/report','/v1/admin/hide'])
+    assert.equal((await send(url,{method:'POST'})).status,401,url);
+  assert.equal((await send(pub,{headers:{authorization:'Bearer invalid'}})).status,400);
+  const row={id,version:2,title:draft.title,tags:draft.tags,scope:draft.scope,kind:'article',content:'最终版本'};
+  const guest=new GuestSession();
+  globalThis.fetch=async (url,opts)=>{
+    assert.equal(opts.method,'GET');
+    assert.equal(opts.credentials,'omit');
+    assert.equal(opts.redirect,'error');
+    assert.equal(opts.headers,undefined);
+    assert.ok(url.startsWith(pub));
+    const res=await send(url,opts);
+    assert.equal(res.headers.get('cache-control'),'no-store');
+    assert.equal(res.headers.has('x-agora-account'),false);
+    return res;
+  };
+  await guest.sync();
+  assert.equal(guest.locked,true);
+  assert.equal(guest.publish,undefined);
+  assert.deepEqual([...guest.entries.values()],[row]);
+  assert.deepEqual(await guest.read('agora://kb/'+id),{...row,state:'live',notes:[]});
+  rmSync(marker);
+  await assert.rejects(guest.read(id),{status:403});
+  assert.equal(guest.entries.size,0);
+  await assert.rejects(guest.sync(),{name:'AbortError'});
+  assert.deepEqual(db.stats(),before);
+});
+
+test('guests follow old links and merged notes, and lose hidden, withdrawn and purged text',async t=>{
+  const {users,home,db}=await setup(t);
+  const admin=users('curator','admin').session;
+  const article={id:'topic',kind:'article',tags:['kb'],title:'主题',content:'原文',scope:''};
+  db.seed('curator',[{...article,aliases:['agora://old/topic#prior#now']}]);
+  const {id:src}=await admin.publish('POST','/v1/entries',{title:'旧条目',content:'合并前'});
+  const {id:note}=await admin.publish('POST','/v1/entries',{title:'更正',content:'新证据',kind:'correction',target:src});
+  await admin.publish('PUT','/v1/entries/topic',{title:'主题',content:'整合',tags:['kb'],base:1,merge:src,mergeBase:1});
+  writeFileSync(join(home,'exchange-public-read'),'');
+  const guest=new GuestSession();
+  await guest.sync();
+  const rows=[...guest.entries.values()];
+  assert.equal(rows.length,2);
+  assert.deepEqual(searchEntries(rows.filter(r=>!r.target),'新证据','kb',rows.filter(r=>r.target)).map(r=>r.id),['topic']);
+  assert.equal((await guest.read('agora://old/topic#prior')).anchor,'now');
+  const detail=await guest.read('agora://kb/'+src);
+  assert.equal(detail.content,'整合');
+  assert.equal(detail.notes[0].target,'topic');
+  assert.deepEqual(detail.notes,[guest.entries.get(note)]);
+  await admin.publish('POST','/v1/admin/hide',{id:note,base:1});
+  assert.deepEqual((await guest.read('topic')).notes,[]);
+  await admin.publish('POST','/v1/admin/restore',{id:note,base:1});
+  await admin.publish('POST','/v1/admin/hide',{id:'topic',base:2});
+  for (const id of ['topic',note,src,'agora://old/topic#prior']) await assert.rejects(guest.read(id),{status:404});
+  await guest.sync();
+  assert.equal(guest.entries.size,0);
+  await admin.publish('POST','/v1/admin/restore',{id:'topic',base:2});
+  await admin.publish('DELETE','/v1/entries/'+note,{base:1});
+  await assert.rejects(guest.read(note),{status:404});
+  await admin.publish('POST','/v1/admin/purge',{id:'topic',base:2});
+  await assert.rejects(guest.read('topic'),{status:404});
+  await guest.sync();
+  assert.equal(guest.entries.size,0);
+});
+
+test('guest search refreshes across bounded pages without retaining retired items',async t=>{
+  const {users,home,db}=await setup(t);
+  const admin=users('curator','admin').session;
+  db.seed('curator',Array.from({length:131},(_,i)=>({
+    id:'topic-'+i,kind:'article',tags:[],title:'主题 '+i,content:'正文 '+i,scope:'',aliases:[]
+  })));
+  writeFileSync(join(home,'exchange-public-read'),'');
+  const guest=new GuestSession();
+  await guest.sync();
+  assert.equal(guest.entries.size,131);
+  await admin.publish('DELETE','/v1/entries/topic-1',{base:1});
+  await guest.sync();
+  assert.equal(guest.entries.has('topic-1'),false);
+  assert.equal(guest.entries.size,130);
+  guest.close();
+  assert.equal(guest.entries.size,0);
 });
 
 test('two members edit, compare history, report, moderate and withdraw without stale overwrites',async t=>{

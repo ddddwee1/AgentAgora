@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage } from 'node:http';
 import { join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { gzipSync } from 'node:zlib';
-import { check, ExchangeError, type RequestBody } from './model.js';
+import { check, ExchangeError, validId, type RequestBody } from './model.js';
 import type { ExchangeStore } from './store.js';
 
 const limit = 1024 * 1024;
@@ -25,6 +25,7 @@ async function input(req: IncomingMessage): Promise<RequestBody> {
 
 export function exchangeServer(store: ExchangeStore, home: string, ui?: string) {
   const assets = new Map<string, {data:Buffer; mime:string}>();
+  const publicRead = () => !!ui && existsSync(join(home,'exchange-public-read'));
   if (ui) {
     const local = createRequire(resolve(ui,'exchange.js'));
     const files = ['exchange.html','exchange.css','exchange.js','session.js','reader.css','reader.js','marked.js','screen.js'];
@@ -36,6 +37,8 @@ export function exchangeServer(store: ExchangeStore, home: string, ui?: string) 
       const mime = file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html';
       assets.set(file==='exchange.html' ? '/' : '/'+file, {data:readFileSync(path),mime});
     }
+    const page = assets.get('/')!;
+    assets.set('/read',{...page,data:Buffer.from(page.data.toString().replace('<body>','<body data-public-read>'))});
   }
   let pending = 0;
   const server = createServer({requestTimeout:15000, headersTimeout:10000, connectionsCheckingInterval:2000}, async (req,res) => {
@@ -55,7 +58,7 @@ export function exchangeServer(store: ExchangeStore, home: string, ui?: string) 
     if (url.startsWith('/v1/libraries/')) return send(410);
     res.setHeader('x-agora-exchange','1');
     if (method === 'GET' && url === '/health') return send(204);
-    const asset = assets.get(url);
+    const asset = assets.get(url === '/' || url === '/read' ? (publicRead() ? '/read' : '/') : url);
     if ((method === 'GET' || method === 'HEAD') && asset) {
       res.writeHead(200, {'content-type':asset.mime+'; charset=utf-8'});
       res.end(method === 'HEAD' ? undefined : asset.data);
@@ -63,11 +66,23 @@ export function exchangeServer(store: ExchangeStore, home: string, ui?: string) 
     }
     if (!url.startsWith('/v1/')) return send(404);
     if (method !== 'GET' && method !== 'POST' && method !== 'PUT' && method !== 'DELETE') return send(405);
-    const token = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization ?? '')?.[1];
-    if (!token) return send(401);
     if (pending >= 16) return send(429);
     pending++;
     try {
+      if (url.startsWith('/v1/public/')) {
+        if (!publicRead()) return send(403,{message:'本站未开放访客浏览。'});
+        if (method !== 'GET') return send(405,{message:'访客仅可浏览。'});
+        if (req.headers.authorization || req.headers['x-agora-account']) return send(400,{message:'访客请求无需凭证。'});
+        const page = /^\/v1\/public\/entries(?:\?after=([\w.-]+))?$/.exec(url);
+        if (page && (!page[1] || validId(page[1]))) return send(200,store.guestPage(page[1]));
+        const detail = /^\/v1\/public\/entries\/([^/?]+)$/.exec(url);
+        if (!detail) return send(404,{message:'没有这个接口'});
+        let key;
+        try { key = decodeURIComponent(detail[1]!); } catch { throw new ExchangeError(400,'编号格式错误'); }
+        return send(200,store.guestEntry(key));
+      }
+      const token = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization ?? '')?.[1];
+      if (!token) return send(401);
       let principal = store.identify(token);
       res.setHeader('x-agora-account', principal.name);
       if (req.headers['x-agora-account'] && req.headers['x-agora-account'] !== principal.name)

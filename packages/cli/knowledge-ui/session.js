@@ -10,6 +10,68 @@ export function readCredential(text, origin) {
   return data;
 }
 
+function exchangeFetch(path, signal, options) {
+  return fetch(path, {
+    cache:'no-store', credentials:'omit', redirect:'error',
+    signal:AbortSignal.any([signal,AbortSignal.timeout(20000)]), ...options
+  });
+}
+
+// Guests have no account, credential, general-purpose request or write API.
+export class GuestSession {
+  #cancel = new AbortController();
+  #syncId = 0;
+  entries = new Map();
+  guest = true;
+  locked = true;
+
+  constructor(onDisabled) { this.onDisabled = onDisabled; }
+
+  close() {
+    this.#cancel.abort();
+    this.entries.clear();
+  }
+
+  async #get(suffix) {
+    const {signal} = this.#cancel;
+    signal.throwIfAborted();
+    let res, data;
+    try {
+      res = await exchangeFetch('/v1/public/entries'+suffix,signal,{method:'GET'});
+      data = await res.json();
+    } catch {
+      signal.throwIfAborted();
+      throw Error('连接中断，请检查网络后重试。');
+    }
+    signal.throwIfAborted();
+    if (res.status === 403) {
+      this.close();
+      this.onDisabled?.();
+    }
+    if (!res.ok) throw Object.assign(Error(data?.message || '暂时无法浏览知识库。'),{status:res.status});
+    return data;
+  }
+
+  async sync() {
+    const ticket = ++this.#syncId;
+    const next = new Map();
+    let after = '';
+    for (;;) {
+      const page = await this.#get(after ? '?after='+encodeURIComponent(after) : '');
+      for (const row of page.entries) next.set(row.id,row);
+      if (!page.next) break;
+      if (page.next <= after || page.next !== page.entries.at(-1)?.id) throw Error('无法读取下一页。');
+      after = page.next;
+    }
+    this.#cancel.signal.throwIfAborted();
+    if (ticket !== this.#syncId) throw Error('同步状态已变化，请刷新。');
+    this.entries = next;
+    this.me = {role:'guest',readOnly:true};
+  }
+
+  read(uri) { return this.#get('/'+encodeURIComponent(uri)); }
+}
+
 export class Session {
   #key;
   #cancel = new AbortController();
@@ -35,15 +97,15 @@ export class Session {
 
   get pending() { return this.#unresolved?.op; }
   get locked() { return this.policy === 'off' || this.me?.readOnly; }
+  read(uri) { return this.request('/v1/entries/'+encodeURIComponent(uri)); }
 
   async request(path, method='GET', body) {
     if (!this.#key || !path.startsWith('/v1/') || path.includes('..')) throw Error('请重新登录。');
     const signal = this.#cancel.signal;
     let res, data;
     try {
-      res = await fetch(path, {
-        method, cache:'no-store', credentials:'omit', redirect:'error',
-        signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
+      res = await exchangeFetch(path, signal, {
+        method,
         headers:{authorization:'Bearer '+this.#key, 'x-agora-account':this.account, 'content-type':'application/json'},
         body: body && JSON.stringify(body)
       });

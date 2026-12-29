@@ -84,8 +84,12 @@
       </svg>
     </div>
     <section class="sign">
-      <h1>登录共享知识库</h1>
-      <p>使用你的 Agora 个人凭证，查阅与维护团队知识。</p>
+      <h1 id="gate-title">登录共享知识库</h1>
+      <p id="gate-intro">使用你的 Agora 个人凭证，查阅与维护团队知识。</p>
+      <div id="visitor" hidden>
+        <button id="browse" class="btn" type="button"><span>免凭证只读浏览</span></button>
+        <div class="divider">或使用个人凭证登录</div>
+      </div>
       <div class="drop" id="drop">
         <svg width="44" height="44" viewBox="0 0 48 48" fill="none" stroke="#1b6a55" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" aria-hidden="true">
           <path d="M8 9a4 4 0 0 1 4-4h14l10 10v23a4 4 0 0 1-4 4H12a4 4 0 0 1-4-4z" fill="#e6f2e8"/>
@@ -100,7 +104,7 @@
       <div class="path"><code>~/.agora/operator/exchange.json</code><button id="copy-path" class="bare" aria-label="复制凭证路径" title="复制凭证路径"></button></div>
       <p class="hint" id="path-tip"></p>
       <p class="privacy"><span id="lock"></span>凭证仅在当前页面使用，刷新或退出后清除。</p>
-      <noscript>请开启 JavaScript 以登录知识库。</noscript>
+      <noscript>请开启 JavaScript 以访问知识库。</noscript>
     </section>
   </div>
 </main>

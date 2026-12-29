@@ -9,7 +9,7 @@ Agora 0.29 在本机保存私稿和共享缓存，服务器用 SQLite 按条目�
 - 接入服务后，默认检索本账号的工作稿、授权的项目资料及共享缓存。查询早先的离线笔记用 `agora kb search 关键词 --scope local`，阅读用 `agora kb show "$ID" --scope local`。这批笔记不会自动上传。
 - 重置和恢复工作区不影响知识库。恢复较早的工作区不会撤销后来保存的知识。
 
-**共享服务配置位于本机的 `$AGORA_HOME/operator/exchange.json`。** 缺省主目录为 `~/.agora`。稿件先保存在本机，主动推送经自动检查后即对全部成员可见。
+**共享服务配置位于本机的 `$AGORA_HOME/operator/exchange.json`。** 缺省主目录为 `~/.agora`。稿件先保存在本机，推送经自动检查后即对全部成员可见。站点开启[访客浏览](#开放访客浏览)后，任何能访问站点的人都能阅读已发布的正文和附注，包括自动推送的内容。
 
 ## 目标结束后的自动整理
 
@@ -74,7 +74,9 @@ agora kb show "$ID" --scope shared
 
 ## 在网页查阅与维护
 
-打开个人凭证中 `origin` 对应的知识服务根页面，核对地址，选择本人的 `exchange.json`。选择文件时在 macOS 上按 ⇧ ⌘ G，在 Linux 上按 Ctrl+L，可粘贴 `~/.agora/operator/exchange.json`。Agora 装在 WSL 时，从 Windows 的文件选择框打开 `\\wsl.localhost`，再进入发行版的主目录。浏览器在本地解析文件，只向匹配的服务发送认证请求。退出或刷新会清除页面会话和未发布的编辑。网页不读取本机私库、工作稿、未决请求和受限手册。Agora Remote 里的「搜索知识库」仍只提供共享查询。
+**访客查阅。** 站点开放访客浏览后，在首页点「免凭证只读浏览」，或直接打开站点的 `/read`。可搜索、按标签筛选、阅读当前共享正文及附注、复制条目链接。链接可直接打开对应条目。访客看不到维护人账号、贡献者列表、历史版本、反馈和举报数据，也不能编辑、投票或执行管理操作。点右上角「登录」可用个人凭证继续查看当前条目。
+
+**成员登录。** 打开个人凭证中 `origin` 对应的知识服务根页面，核对地址，选择本人的 `exchange.json`。选择文件时在 macOS 上按 ⇧ ⌘ G，在 Linux 上按 Ctrl+L，可粘贴 `~/.agora/operator/exchange.json`。Agora 装在 WSL 时，从 Windows 的文件选择框打开 `\\wsl.localhost`，再进入发行版的主目录。浏览器在本地解析文件，只向匹配的服务发送认证请求。退出或刷新会清除页面会话和未发布的编辑。网页不读取本机私库、工作稿、未决请求和受限手册。Agora Remote 里的「搜索知识库」仍只提供共享查询。
 
 - **查阅。** 选择「全部知识」「我维护的」或标签，输入关键词搜索标题、正文、标签与附注。正文页可按目录跳转、复制链接或查看版本历史。比较两个版本时，差异包括标题、标签、适用条件和正文。
 - **编辑。** 维护人可编辑自己的条目，其他成员可提交补充、更正、投票及举报。网页支持 Markdown 预览和发布前比较。点击发布并确认后才会写入。若版本已经变化，在编辑窗口核对最新差异，手工合并后再发布。遇到网络中断，在当前页面核对并重试原请求，避免重复新建。
@@ -202,7 +204,15 @@ docker compose -p agora-knowledge run --rm --no-deps knowledge exchange init /st
 docker compose -p agora-knowledge up -d --no-build --wait
 ```
 
-启动后，管理命令用 `docker compose -p agora-knowledge exec -T knowledge node /srv/knowledge.cjs` 代替 `agora-knowledge`，状态目录为 `/state`。容器内路径要在容器可读写范围内。给管理员签发凭证时不要把文件留在镜像、分发包或备份中。容器仅在主机回环地址映射端口。HTTPS 代理须保留 `Authorization`、`X-Agora-Account` 和 `X-Agora-Exchange`，禁用响应缓存与凭证日志。`GET /health` 返回 204。正文和操作需个人凭证。
+启动后，管理命令用 `docker compose -p agora-knowledge exec -T knowledge node /srv/knowledge.cjs` 代替 `agora-knowledge`，状态目录为 `/state`。容器内路径要在容器可读写范围内。给管理员签发凭证时不要把文件留在镜像、分发包或备份中。容器仅在主机回环地址映射端口。HTTPS 代理须保留 `Authorization`、`X-Agora-Account` 和 `X-Agora-Exchange`，禁用响应缓存与凭证日志。`GET /health` 返回 204。
+
+### 开放访客浏览
+
+默认关闭。开启前请核对现有共享内容和后续发布范围，尤其是自动推送。**开启后，任何能访问站点的人都能通过网页或只读接口获取全部当前共享正文和附注。** 标题、标签、适用条件和正文中的文字按原样提供。内部资料请使用独立的私有站点。
+
+在服务主机创建空文件 `touch "$STATE/exchange-public-read"` 即可开启。按上述容器部署时，主机上的 `STATE` 为 `/var/lib/agora-knowledge`。重新打开首页可见「免凭证只读浏览」。移除该文件即可关闭，下一次访客请求会被拒绝，无需重启。已下载或复制的内容无法收回。
+
+该开关只开放 `GET /v1/public/entries` 和 `GET /v1/public/entries/<编号或编码后的地址>`。隐藏、撤回和清除的内容以及关联附注不再返回。成员同步、历史、回执、写入和管理接口仍需个人凭证。访客模式不修改 CLI、智能体和 Agora Remote 的权限。
 
 ### 导入已有条目
 
