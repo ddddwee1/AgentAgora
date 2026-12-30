@@ -10,10 +10,8 @@ type Head = {
   id: string; version: number; root: string; state: 'live'|'hidden'|'withdrawn'|'merged'|'purged';
   target: string|null; touch: number; fp: string; accepted: number|null;
 };
-type Account = Principal & { created: number };
 type Document = Article & Pick<Entry, 'author'|'contributors'|'agent'>;
 type Result = Pick<Receipt, 'id'|'version'|'status'|'seq'|'agent'>;
-const day = 86400000;
 const unique = (items: string[]) => [...new Set(items)];
 const missing = '条目不可用';
 const stale = '版本已变化，请核对最新内容';
@@ -30,7 +28,6 @@ const schema = `
   CREATE TABLE IF NOT EXISTS receipts(
     account TEXT, op TEXT, digest TEXT NOT NULL, result TEXT NOT NULL, at INTEGER NOT NULL,
     PRIMARY KEY(account,op));
-  CREATE INDEX IF NOT EXISTS daily ON receipts(account,at);
   -- The current body is the latest revision. Neither delivery nor dedup stores a second copy.
   CREATE TABLE IF NOT EXISTS heads(
     id TEXT PRIMARY KEY, version INTEGER NOT NULL, root TEXT NOT NULL, state TEXT NOT NULL,
@@ -360,7 +357,7 @@ export class ExchangeStore {
 
   handle(principal: Principal, method: Method, path: string, body: RequestBody = {}): unknown {
     return this.transaction(() => {
-      const actor = this.get<Account>('SELECT name,role,created FROM users WHERE name=? AND token IS NOT NULL',principal.name);
+      const actor = this.get<Principal>('SELECT name,role FROM users WHERE name=? AND token IS NOT NULL',principal.name);
       check(actor && actor.role === principal.role, '账号已停用或权限已变更',401);
       if (method === 'GET') return this.read(actor,path);
       const {op} = body;
@@ -368,19 +365,9 @@ export class ExchangeStore {
       const digest = hash(JSON.stringify([method,path,Object.keys(body).sort().map(k=>[k,body[k]])]));
       const prior = this.receipt(actor.name,op,digest);
       if (prior) return prior;
-      const now = Date.now();
-      // The same publishing limits apply to administrators. The operator can
-      // always withdraw a mistake or moderate the service, even at the limit.
-      if (method !== 'DELETE' && !path.startsWith('/v1/admin/')) {
-        const used = this.get<{n:number}>(`SELECT count(*) AS n FROM receipts WHERE account=? AND at>=?
-          AND json_extract(result,'$.status') IN
-          ('created','updated','merged','accepted','reused','incorporated','feedback','report')`,
-          actor.name,now-now%day)!.n;
-        check(used < (now-actor.created < 7*day ? 20 : 200),'已达到每日提交上限',429);
-      }
       const result = this.write(actor,method,path,body);
       const receipt: Receipt = {...result,op,epoch:this.epoch};
-      this.run('INSERT INTO receipts VALUES(?,?,?,?,?)',actor.name,op,digest,JSON.stringify(receipt),now);
+      this.run('INSERT INTO receipts VALUES(?,?,?,?,?)',actor.name,op,digest,JSON.stringify(receipt),Date.now());
       return receipt;
     },method==='GET');
   }

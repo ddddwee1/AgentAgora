@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ExchangeStore } from '../exchange/store.js';
 import { article, fingerprint, type Entry, type Page, type Principal, type Receipt, type RequestBody } from '../exchange/model.js';
 
@@ -60,7 +60,7 @@ describe('knowledge exchange',()=>{
     expect(store.stats()).toEqual(before);
   });
 
-  it('deduplicates across connections, replays original receipts before checking quota or version',()=>{
+  it('deduplicates across connections and replays original receipts before checking versions',()=>{
     const path=file();
     const {store,a,b,create,read,update}=service(path);
     const peer=new ExchangeStore(path);
@@ -79,9 +79,6 @@ describe('knowledge exchange',()=>{
     expect(create(b,'first',{scope:'other'}).id).not.toBe(first.id);
     expect(read(next.id)).toMatchObject({author:a.name,content:'new'});
     expect(store.stats()).toMatchObject({entries:2,versions:3,seq:3});
-    for(let i=0;i<18;i++)create(a,'t'+i);
-    expect(()=>create(a,'too many')).toThrow(/上限/);
-    expect(create(a,'first',{op:first.op})).toEqual(first);
   });
 
   it('normalizes line endings and preserves new metadata instead of acknowledging a partial duplicate',()=>{
@@ -93,15 +90,25 @@ describe('knowledge exchange',()=>{
     expect(store.stats()).toMatchObject({entries:2,seq:2});
   });
 
-  it('rate limits administrators as publishers but keeps operator actions available',()=>{
-    const {admin,create,moderate}=service();
-    const first=create(admin,'first');
-    moderate('hide',first.id,1);
-    for(let i=0;i<19;i++) create(admin,'more'+i);
-    expect(()=>create(admin,'extra')).toThrow(/上限/);
-    moderate('restore',first.id,1);
-    moderate('purge',first.id,1);
-  });
+  it.each([['member',0,20],['member',8,200],['admin',0,20],['admin',8,200]] as const)(
+    'has no daily publishing quota for %s accounts aged %i days', (role,age,previousLimit)=>{
+      const {store,a,admin,create,update,read,moderate}=service();
+      const who=role==='admin'?admin:a;
+      const clock=vi.spyOn(Date,'now').mockReturnValue(Date.now()+age*86_400_000);
+      try {
+        const first=create(who,'first');
+        for (let i=1;i<=previousLimit;i++) create(who,'entry '+i);
+        expect(update(who,first.id,1,'revised')).toMatchObject({version:2,status:'updated'});
+        expect(create(who,'first',{op:first.op})).toEqual(first);
+        expect(store.stats().entries).toBe(previousLimit+1);
+        expect(read(first.id).content).toBe('revised');
+        if (role==='admin') {
+          moderate('hide',first.id,2);
+          moderate('restore',first.id,2);
+          moderate('purge',first.id,2);
+        }
+      } finally { clock.mockRestore(); }
+    });
 
   it('refuses authority from payload and isolates revoked identities',()=>{
     const {store,admin,a,b,post,create,update}=service();
