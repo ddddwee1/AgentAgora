@@ -181,7 +181,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       if (action === 'continue' || action === 'blocked') {
         if (action==='continue' && args.repoWrite!==undefined) {
           if (typeof args.repoWrite!=='boolean'||actor.role!=='chief'||parent.repoWrite===false||!store.getSetting('chiefTask:'+taskId))
-            deny('只有具备项目写权限的 Chief 可切换下一轮写锁');
+            deny('只有具备项目写权限的 Chief 可调整下一轮写入权限');
           // The current attempt retains its lease until it has stopped.
           store.updateTask(taskId,{targetDir:args.repoWrite ? rootDir : null});
         }

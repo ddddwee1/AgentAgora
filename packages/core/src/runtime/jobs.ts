@@ -32,12 +32,14 @@ function save(store:WorkspaceStateStore,job:Job,state:Job['status']) {
   });
 }
 export function reconcileJobs(store:WorkspaceStateStore,taskId:string,attemptId:string,state:'unknown'|'exited',actor?:string|null) {
-  const receipt=actor?.startsWith('user:remote')?'网页已核对停止':'本机已核对停止';
+  const receipt=actor===null?'守护进程已核实停止':actor?.startsWith('user:remote')?'网页已核对停止':'本机已核对停止';
   for(const job of taskJobs(store,taskId))if(job.attemptId===attemptId && job.status!=='exited' && job.status!==state)
     save(store,state==='exited'?{...job,receipt}:job,state);
 }
 
-function groupAlive(pid:number) {
+// Signal zero only probes existence. Never send a stop signal to a persisted PID.
+export function groupAlive(pid:number) {
+  if(!Number.isSafeInteger(pid) || pid<=1 || process.platform==='win32')return true;
   try {process.kill(-pid,0);return true}
   catch(e){return (e as NodeJS.ErrnoException).code!=='ESRCH'}
 }

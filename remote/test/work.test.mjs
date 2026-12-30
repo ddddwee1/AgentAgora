@@ -15,7 +15,7 @@ test('keeps delegation, blocking dependencies, and terminal execution risk indep
   const rows=executionTree([child,root,orphan]);
   assert.deepEqual(rows.map(r=>[r.task.taskId,r.depth,r.waits]),[['root',0,['outside']],['child',1,[]],['orphan',0,[]]]);
   assert.equal(sectionOf(root),'attention');
-  assert.match(riskLabel(root),/待确认停止/);
+  assert.match(riskLabel(root),/核验停止中/);
   assert.equal(root.status,'failed');
   assert.equal(executionTree([{taskId:'a',parentTaskId:'b'},{taskId:'b',parentTaskId:'a'}]).length,2);
 });

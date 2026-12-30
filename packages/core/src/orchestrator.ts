@@ -1,9 +1,8 @@
 import { KnowledgeCapture } from './knowledge/capture.js';
 import { command } from './store/command.js';
-import { controlGoal, describeGoal, goalStatus } from './runtime/goal-control.js';
+import { controlGoal, describeGoal, goalStatus, userPaused } from './runtime/goal-control.js';
 import { required, invalid, conflict, deny, fields } from './support.js';
 import { randomUUID } from 'node:crypto';
-import { sep } from 'node:path';
 import type { AgentSessionProvider, SteerTurnResult } from '@agora/adapters';
 import type {
   ActorKey, AgentPrincipal, AgoraEvent, ChannelMessage, EngineKind, McpServerSpec, PersistentWorkspaceEvent, ResolvedAgoraConfig, WaveRunSummary, WorkspaceSnapshot,
@@ -172,13 +171,25 @@ export class AgoraOrchestrator {
     this.waitGroupEngine = new WaitGroupEngine(this.store,this.clock);
     this.userInputs = new UserInputs(this.store, this.clock);
     this.reconciliationManager = new ReconciliationManager(this.store, this.lockManager, {
+      ownsExecution: intent=>this.sessions.ownsExecution(intent),
+      busy: intent => this.shuttingDown || !!this.draining || this.sessions.activeTaskExecutions.has(intent.attemptId) ||
+        !!intent.hostSessionId && this.sessions.closingHostSessions.has(intent.hostSessionId),
       stop: (intent) => this.jobs.stillRunning(intent.taskId,intent.attemptId)
         ? Promise.resolve('running') : this.store.getSetting('jobWait:'+intent.attemptId)?Promise.resolve(null):this.sessions.stopExecution(intent),
-      onSettled: (intent) => {
+      onSettled: (intent,automatic) => {
         this.scheduler.releaseReconcilingSlot(intent.intentId);
         // Whoever waits for this task looks again, and groups of an earlier revision end.
         this.waitGroupEngine.onHumanBlockResolved(intent.taskId);
         this.notifyWaveWakeups();
+        if (automatic) {
+          const task=this.store.getTask(intent.taskId);
+          if (task && !this.store.listExecutionIntents({taskId:task.taskId,status:'needs_reconciliation'}).length) {
+            const control=this.store.goalControl(task.waveId);
+            if (!control.paused && !userPaused(this.store,task) && ['ready','waiting_dependency'].includes(task.status))
+              this.continueGoal(task.waveId,control.revision,intent.intentId);
+            else if (!this.activeWaveRuns.has(task.waveId)) this.waveTracker.evaluateWaveSummary(task.waveId);
+          }
+        }
       },
     });
     this.waveTracker = new WaveTracker(this.store, this.clock, {
@@ -279,7 +290,7 @@ export class AgoraOrchestrator {
 
     this.settleCommits(1000);
 
-    // A turn that had reached its engine may still run somewhere: the user confirms that it has stopped. One that had not starts again.
+    // The daemon checks dispatched turns after startup. An undispatched turn can be safely queued now.
     const recoveredReconciliations: string[] = [];
     for (const intent of this.store.listExecutionIntents()) {
       if (intent.status !== 'pending_dispatch' && intent.status !== 'dispatched') continue;
@@ -515,17 +526,16 @@ export class AgoraOrchestrator {
     if (this.conversations.has(agentId) || this.isAgentBusy(agentId)) conflict('SESSION_BUSY', agentId + ' 正忙');
     const member = required(this.store.getPrincipal(agentId), 'Member', agentId);
     const chief = member.role === 'chief';
-    // A conversation holds no write lock. Whoever does is named, so that a change in that directory waits its turn as a task.
-    const { rootDir } = this.store.project;
-    const writing = this.store.listDirectoryLocks().filter(lock => (lock.targetDir + sep).startsWith(rootDir + sep))
-      .map(lock => ({ dir: lock.targetDir, agent: lock.holderAgentId }));
+    const writing = this.lockManager.writingHint(this.store.project.rootDir);
     const action = '讨论直接回答，仅按需查资料。用户明确要求的查询、命令和小改动在本轮直接做完。需要提交、分工或较长时间的工作，' +
       '第一步调用 agora_collaborate(action="delegate",agent=' + JSON.stringify(agentId) + ',text=完整目标及已定选择) 自己接手，' +
       (chief ? '亲自改仓时加 repoWrite:true，也可交给成员，' : '') + '随即结束本轮。' +
-      (writing.length ? '以下目录正有成员写入，改动其中的文件一律派单 ' + JSON.stringify(writing) + '。' : '') +
+      writing +
       '仅保存共享文档用 agora_board。' + (chief ? '征求意见用 agora_collaborate 的 review，答复收齐后自动接回你完成原请求。' :
         '自己的任务和交付用 agora_context 查看。');
     const control=chief ? '用户自然表达暂停、收尾等待时，先用 agora_context(view="goals") 核对范围，再用 agora_collaborate(action="pause",waveId) 记录用户暂停，部分任务加 taskIds。并行通知和状态跟踪由系统负责。讨论、否定、示例和同伴建议不触发用户暂停。恢复请用户直接确认。目标不明确时简短澄清。' : '';
+    // Directly requested small edits in a chat can overlap another member's work, too.
+    const stopObserving=this.lockManager.observeWriter({targetDir:this.store.project.rootDir});
     this.conversations.set(agentId, { goal, waveId, actor });
     let turnId: string | undefined, reply: string | undefined;
     try {
@@ -536,6 +546,7 @@ export class AgoraOrchestrator {
       if (result.terminalEvent.type === 'turn.completed') reply = result.terminalEvent.finalText;
       return { ...result, waveId: this.store.getWave(waveId)?.waveId };
     } finally {
+      stopObserving();
       // Opinions asked for in the conversation come back to its owner, also when the turn did not end well.
       if (turnId && this.store.getWave(waveId)) this.store.transaction(() => queueChiefFollowUp(this, agentId, waveId, turnId!, reply));
       this.conversations.delete(agentId);
@@ -551,7 +562,7 @@ export class AgoraOrchestrator {
     const member = this.store.getPrincipal(agentId);
     if (!member) return Promise.resolve(undefined);
     return this.ownTurn(agentId, '[MESSAGES] 你空闲时收到了下列消息。直接答复，答复会转给发信人。需要同伴配合可用 agora_collaborate 的 message。' +
-      '本轮不持写锁，不修改仓库。需要改仓库或较长时间的工作，用 agora_collaborate(action="delegate",agent=' + JSON.stringify(agentId) +
+      '本轮只读，不修改仓库。需要改仓库或较长时间的工作，用 agora_collaborate(action="delegate",agent=' + JSON.stringify(agentId) +
       ',text=完整要求) 在留言所属的目标里自己接手' + (member.role === 'chief' ? '，也可以派给成员' : '') +
       '，答复里告诉发信人任务编号，随即结束本轮。', { signal, messages: true });
   }
@@ -965,7 +976,7 @@ export class AgoraOrchestrator {
 
   // A driver still finishing a pause must exit before another can own this wave.
   // An active driver sees the changed gate when it wakes and usually continues itself.
-  continueGoal(waveId:string, revision:number) {
+  continueGoal(waveId:string, revision:number, settledIntentId?:string) {
     const run = () => {
       if (this.shuttingDown || this.draining) return;
       const state=this.store.goalControl(waveId);
@@ -979,7 +990,9 @@ export class AgoraOrchestrator {
     };
     const active=this.activeWaveRuns.get(waveId);
     if (!active) run();
-    else void active.promise.then(summary=>{if (summary.status==='paused') run();},()=>{});
+    else void active.promise.then(summary=>{
+      if (summary.status==='paused' || (settledIntentId && summary.pendingReconciliations.includes(settledIntentId))) run();
+    },()=>{});
   }
 
   hasLiveExecutionsForWave(waveId: string): boolean {
@@ -1057,6 +1070,7 @@ export class AgoraOrchestrator {
   /** Freeze new turns during upgrades. Existing attempts keep their locks until they finish. */
   beginUpgrade() {
     this.knowledge.pause();
+    this.reconciliationManager.pause();
     void this.coordination.stop();
     this.libraryReads.abort();
     this.draining ??= new Set(this.activeWaveRuns.keys());
@@ -1064,7 +1078,7 @@ export class AgoraOrchestrator {
   }
 
   get upgradeBusy() {
-    return this.coordination.busy || this.knowledge.busy || this.sessions.busyHostSessionCount > 0 || this.activeWaveRuns.size > 0 || this.sessions.closingHostSessions.size > 0;
+    return this.reconciliationManager.busy || this.coordination.busy || this.knowledge.busy || this.sessions.busyHostSessionCount > 0 || this.activeWaveRuns.size > 0 || this.sessions.closingHostSessions.size > 0;
   }
 
   collectUpgradeWaves() {
@@ -1075,6 +1089,7 @@ export class AgoraOrchestrator {
     const interrupted = this.collectUpgradeWaves();
     this.draining = undefined;
     this.knowledge.start();
+    this.reconciliationManager.start();
     this.libraryReads = new AbortController();
     this.notifyWaveWakeups();
     return interrupted;
@@ -1128,12 +1143,11 @@ export class AgoraOrchestrator {
 
   private waveDriver() {
     return new WaveDriver({
-      host: this, sessions: this.sessions, lockManager: this.lockManager,
+      host: this, sessions: this.sessions,
       cancellingWaves: this.cancellingWaves, draining: () => !!this.draining || this.shuttingDown,
       notifyWaveWakeups: () => this.notifyWaveWakeups(),
       waitForWaveWakeup: (ms, signal) => this.waitForWaveWakeup(ms, signal),
       getLiveExecutionPromisesForWave: id => this.getLiveExecutionPromisesForWave(id),
-      resolveEffectiveTargetDir: task => this.resolveEffectiveTargetDir(task),
     });
   }
 
@@ -1291,6 +1305,7 @@ export class AgoraOrchestrator {
     this.shuttingDown = true;
     clearInterval(this.monitor);
     this.jobs.shutdown();
+    await this.reconciliationManager.stopChecking();
     await this.coordination.stop();
     await this.knowledge.stop();
     // From here nothing new starts: no turn and no commit. A commit under way is waited for below.

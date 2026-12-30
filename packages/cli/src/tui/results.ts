@@ -15,7 +15,7 @@ export function messageReceiptLabel(receipt: MessageReceipt): string {
 
 export const taskLabels: Record<TaskStatus, string> = {
   pending: '排队中', ready: '已派单', running: '执行中', waiting_dependency: '等待协作',
-  awaiting_human: '等答复', paused: '已暂停', needs_reconciliation: '待确认停止',
+  awaiting_human: '等答复', paused: '已暂停', needs_reconciliation: '核验停止中',
   succeeded: '已交付', failed: '失败', timed_out: '已超时',
   cancelled: '已取消',
 };
@@ -50,7 +50,7 @@ const waveLabels: Record<string, string> = {
 };
 
 const reasons:Record<string,string>={
-  model_selection:'待选模型',user_input:'待答复',needs_reconciliation:'待确认停止',
+  model_selection:'待选模型',user_input:'待答复',needs_reconciliation:'核验停止中',
   no_tasks:'未派单',required_failed:'必需任务未交付',optional_failed:'可选任务未交付',
   planning_interrupted:'派单被重启打断，可能还有任务没有派出',
 };
@@ -188,7 +188,7 @@ export function goalOverview(tasks:readonly Task[] = []) {
   const paused=!!pending.length && control.paused;
   const runningMembers=control.running??[...new Set(active.map(t=>t.assignee))];
   const uncertainMembers=control.uncertain??[];
-  const label=paused ? (runningMembers.length?'暂停中':uncertainMembers.length?'已暂停 · 待确认停止':'已暂停') : attention && pending.length ? '待处理' : active.length ? '进行中' : pending.length ?
+  const label=paused ? (runningMembers.length?'暂停中':uncertainMembers.length?'已暂停 · 核验停止中':'已暂停') : attention && pending.length ? '待处理' : active.length ? '进行中' : pending.length ?
     (pending.every(t=>t.status==='paused')?'已暂停':'等待中') :
     root.goalIssue==='cancelled'||current.every(t=>t.status==='cancelled') ? '已取消' :
     outcome.failed ? '失败' : root.goalIssue==='planning_interrupted' ? '派单中断' :

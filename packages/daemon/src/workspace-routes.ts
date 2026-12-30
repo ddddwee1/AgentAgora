@@ -38,7 +38,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       if (method==='task.inspect') localOnly();
       const before=typeof p.before==='number' && Number.isSafeInteger(p.before) ? p.before:undefined;
       const panel=inspectTask(ws,String(p.taskId),method==='task.inspect',before);
-      return method==='task.panel' && panel.interrupted.length ? {...panel,canConfirmStopped:true} : panel;
+      return method==='task.panel' && panel.interrupted.length && !panel.automaticStop ? {...panel,canConfirmStopped:true} : panel;
     }
     case 'task.reference':
       localOnly();

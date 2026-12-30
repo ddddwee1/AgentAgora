@@ -63,12 +63,12 @@ export function goalStatus(host:Host, waveId?:string) {
 type Goal = ReturnType<typeof describe>;
 export function describeGoal(g:Goal) {
   const state = !g.canControl ? '目标已结束' : !g.paused ? '未设置目标级暂停' :
-    g.running.length ? '已暂停新派发，等待当前轮次结束' : g.uncertain.length ? '已暂停新派发，有执行待确认停止' : '目标已暂停';
+    g.running.length ? '已暂停新派发，等待当前轮次结束' : g.uncertain.length ? '已暂停新派发，正在核验执行是否停止' : '目标已暂停';
   return [
     state+' · '+g.title+' · '+g.waveId,
     '本目标仍在执行  '+(g.running.join('、')||'无'),
     g.quiet.length && '超过两分钟无新进展，尚无停止回执  '+g.quiet.join('、'),
-    g.uncertain.length && '待确认停止  '+g.uncertain.join('、'),
+    g.uncertain.length && '核验停止中  '+g.uncertain.join('、'),
     g.waiting.length && '当前未执行  '+g.waiting.join('、'),
     g.ended.length && '已结束  '+g.ended.join('、'),
     g.individuallyPaused.length && '单独暂停的任务  '+g.individuallyPaused.join('、'),

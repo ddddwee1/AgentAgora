@@ -9,7 +9,6 @@ import type {
 import {
   AgoraCoreError, EntityNotFoundError, PolicyForbiddenError,
 } from '../errors.js';
-import { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { StoredTask } from '../store/state-store.js';
 import {
@@ -23,7 +22,7 @@ import { SimulatedCrashError, type RunWaveOptions, type DispatchPromptContext } 
 
 type WaveHost = Pick<AgoraOrchestrator,
   'workspaceId' | 'store' | 'config' | 'scheduler' | 'models' | 'waveTracker' | 'hasLiveExecutionsForWave' |
-  'hasProvider' | 'canSaveDocument' | 'cancelTask' | 'sweepTimeouts' | 'subscribe' | 'startRetry' |
+  'hasProvider' | 'reconciliationManager' | 'canSaveDocument' | 'cancelTask' | 'sweepTimeouts' | 'subscribe' | 'startRetry' |
   'dispatchCoordinationTurn' | 'dispatchTaskAttempt'>;
 
 interface DriverOptions {
@@ -34,8 +33,6 @@ interface DriverOptions {
   notifyWaveWakeups(): void;
   waitForWaveWakeup(maxWaitMs: number, signal?: AbortSignal): Promise<void>;
   getLiveExecutionPromisesForWave(id: string): Promise<void>[];
-  resolveEffectiveTargetDir(task: StoredTask): string | null;
-  lockManager: Pick<DirectoryWriteLockManager, 'inspect' | 'onUnlocked' | 'pendingDirectory'>;
 }
 
 interface Readiness {
@@ -60,6 +57,7 @@ export class WaveDriver {
     const activeTaskIds = new Set<string>();
     const activeCoordAgents = new Set<string>();
     const processedAnswers = new Set<string>();
+    const checkedStops = new Set<string>();
     let fatalDispatchError: Error | null = null;
 
     const isSettleableSummary = (s: WaveRunSummary) =>
@@ -74,18 +72,18 @@ export class WaveDriver {
     // Committed background requests may start during the caller's turn. Ordinary
     // state changes must not advance a still-running coordination turn.
     const waitForCompletion = () => new Promise<void>(resolve => {
-      const { host, lockManager } = this.context;
+      const { host } = this.context;
       const unsubscribe = host.subscribe({onPersistentEvent: ev => {
-        // These concern every goal that waited for the member or the directory.
+        // These concern every goal that waited for the member or a resource.
         if (['model.changed', 'reconciliation.completed'].includes(ev.eventType)) return wake?.();
         if (ev.payload.waveId !== waveId) return;
         if (ev.eventType==='wave.control' || (ev.eventType === 'task.created' && ev.payload.background === true) ||
             (ev.eventType === 'task.updated' && ev.payload.status === 'ready' &&
               (ev.payload.repoWrite === false || ['paused','awaiting_human','waiting_dependency','needs_reconciliation'].includes(String(ev.payload.previousStatus))))) wake?.();
       }});
-      // A sibling can run for hours. It must not hold back a task whose slot, member or directory another goal has freed,
+      // A sibling can run for hours. It must not hold back a task whose slot, member or device another goal has freed,
       // nor the next start of a failed engine. The slow look covers what frees without a signal.
-      const off = contended ? [host.scheduler.onCapacityReleased(() => wake?.()), lockManager.onUnlocked(() => wake?.())] : [];
+      const off = contended ? [host.scheduler.onCapacityReleased(() => wake?.())] : [];
       const delay = Math.min(retryMs, contended ? 2000 : Infinity);
       const timer = delay < Infinity ? setTimeout(() => wake?.(), delay) : undefined;
       wake = () => { clearTimeout(timer); for (const end of off) end(); unsubscribe(); wake = undefined; resolve(); };
@@ -137,7 +135,7 @@ export class WaveDriver {
         return waveTracker.evaluateWaveSummary(waveId);
       }
 
-      // Do not pause individual tasks. In-flight work retains its locks, and
+      // Do not pause individual tasks. In-flight work retains its resources, and
       // continuations created while finishing wait behind this same gate.
       if (store.goalControl(waveId).paused) {
         if (!inFlight.size) return waveTracker.evaluateWaveSummary(waveId);
@@ -258,6 +256,16 @@ export class WaveDriver {
       }
 
       if (dispatchedThisTick) continue;
+      // Give an immediately verifiable interruption one chance to continue in
+      // this run. Repeated losses and slow exits use the daemon's backoff.
+      const manager=this.context.host.reconciliationManager;
+      const probes=summaryNow.pendingReconciliations.flatMap(id=>{
+        const intent=store.getExecutionIntent(id);
+        if (!intent || checkedStops.has(intent.taskId) || !manager.canVerify(intent)) return [];
+        checkedStops.add(intent.taskId);
+        return [manager.check(id)];
+      });
+      if (probes.length && (await Promise.all(probes)).some(result=>result==='stopped' || result==='changed')) continue;
       if (hadTempResourceContention) {
         await this.context.waitForWaveWakeup(500, options.signal);
         continue;
@@ -289,20 +297,12 @@ export class WaveDriver {
   }
 
   private readiness({ agentId }: AgentPrincipal, task?: StoredTask): Readiness {
-    const { sessions, host, lockManager } = this.context;
+    const { sessions, host } = this.context;
     const { scheduler } = host;
     const unavailable = (temporaryContention: boolean, reason: string) => ({ ready: false, temporaryContention, reason });
     const id = host.workspaceId + ':' + agentId;
     if (sessions.isHostSessionTaintedByReconciliation(id)) return unavailable(sessions.closingHostSessions.has(id), '等待会话状态核对');
     if (sessions.isHostSessionBusy(id)) return unavailable(true, '等待 ' + agentId + ' 结束当前轮次');
-    const dir = task && this.context.resolveEffectiveTargetDir(task);
-    if(dir && lockManager.pendingDirectory(dir))return unavailable(false,'归档前的写入待本机核对');
-    const lock = dir && lockManager.inspect(dir,task?.taskId);
-    if (lock) {
-      const owner = lock.workspaceId === host.workspaceId ? lock.holderAgentId : '其他工作区';
-      return lock.status === 'held' ? unavailable(true, '等待 ' + owner + ' 释放目录写锁')
-        : unavailable(false, '等待核对 ' + owner + ' 的写入结果');
-    }
     const busy = task && host.store.resourceBlocker(task);
     if (busy) return {...unavailable(!busy.uncertain,busy.reason),resource:true};
     const pool = task ? 'execution' as const : 'interaction' as const;

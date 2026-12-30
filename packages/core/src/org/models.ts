@@ -1,5 +1,4 @@
 import { conflict, invalid, fields } from '../support.js';
-import { dirname } from 'node:path';
 import { unlinkSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import YAML from 'yaml';
@@ -200,7 +199,7 @@ export class MemberModels {
         !this.list().some(m => m.engineKind !== 'scripted-mock' && (!m.model || !m.effort))) return;
     store.transaction(() => {
       if (update) {
-        if (org.lockManager.inspect(dirname(file))) throw new Error('配置目录正在写入，请稍后重试');
+        // Writers elsewhere in the checkout do not prevent changing this file. Recheck its actual contents.
         if (readConfig(file) !== original) throw new Error('配置文件已经发生变化，请重试');
         replaceConfig(file, updatedContent!);
         store.onRollback(() => original === undefined ? unlinkSync(file) : replaceConfig(file, original));

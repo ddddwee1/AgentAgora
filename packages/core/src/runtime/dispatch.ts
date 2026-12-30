@@ -8,8 +8,7 @@ import type {
   AgentPrincipal, AgoraEvent, Attempt, EngineKind, ExecutionIntent, UserInputRecord,
 } from '@agora/protocol';
 import type { AgoraOrchestrator } from '../orchestrator.js';
-import { AgoraCoreError, DirectoryLockError, PolicyForbiddenError, StaleGenerationError } from '../errors.js';
-import { directoriesOverlap } from '../locks/directory-write-lock.js';
+import { AgoraCoreError, PolicyForbiddenError, StaleGenerationError } from '../errors.js';
 import { modelFailure } from '../org/models.js';
 import { setExecutionIntentMetadata } from '../reconcile/reconciliation-manager.js';
 import type { InboxDeliveryRecord, StoredTask } from '../store/state-store.js';
@@ -144,15 +143,9 @@ export class TurnDispatcher {
     targetDir: string | null; waveId: string; taskId: string;
   }) {
     const { sessions } = this.hooks;
-    const { scheduler, lockManager } = this.host;
+    const { scheduler } = this.host;
     if (sessions.isHostSessionTaintedByReconciliation(hostSessionId))
-      conflict('HOST_SESSION_RECONCILING', `Host session "${hostSessionId}" is quarantined pending reconciliation stop confirmation`);
-    const lock = task?.targetDir && lockManager.inspect(task.targetDir,task.taskId);
-    if (lock) {
-      const code = lock.status === 'reconciliation_protected' ? 'RECONCILIATION_PROTECTED' : 'LOCK_HELD';
-      throw new DirectoryLockError(code, lock.targetDir,
-        `Directory "${lock.targetDir}" is currently ${lock.status} by intent "${lock.intentId}"`);
-    }
+      conflict('HOST_SESSION_RECONCILING', `Host session "${hostSessionId}" is checking the previous execution`);
     if (sessions.isHostSessionBusy(hostSessionId))
       fail('SESSION_BUSY', 429, `Host session "${hostSessionId}" already has an active turn${task ? ' in progress' : ''}`);
     const pool = task ? 'execution' as const : 'interaction' as const;
@@ -319,7 +312,7 @@ export class TurnDispatcher {
     const allowedTaskScopes = taskTurnScopes(principal, taskBefore);
 
     try {
-      // Atomic pre-dispatch transaction: claim resume_intent + create Attempt + acquire DirectoryWriteLock
+      // Atomic pre-dispatch transaction: claim resume_intent + create Attempt + record write scope
       // + persist ExecutionIntent + bind undelivered human answers + lease matching inbox deliveries + record turn accounting!
       const committed = store.transaction(() => {
         const freshTask = store.getTask(taskId)!;
@@ -432,12 +425,14 @@ export class TurnDispatcher {
       if (sessions.releaseHostSessionBusy(hostSessionId, ownerToken))
         scheduler.touchResidentSession(hostSessionId,{hasActiveTurn:false});
     };
+    let stopObserving: (() => void) | undefined;
     let executionCleared = false;
     const clearExecution = () => {
       if (executionCleared) return;
       executionCleared = true;
       releaseModel();
       sessions.activeTaskExecutions.delete(attemptId);
+      stopObserving?.();
     };
     let workerBranchStarted = false;
     let leaseReleased = false;
@@ -493,11 +488,7 @@ export class TurnDispatcher {
         taskId,
         waveId: wave.waveId,
       };
-      // A checkout-wide Git diff cannot establish which of two live
-      // contributors authored a file. Do not attribute it to either one.
-      if (targetDir) for (const other of sessions.activeTaskExecutions.values()) {
-        if (other.targetDir && directoriesOverlap(targetDir, other.targetDir)) activeExec.sharedCheckout=other.sharedCheckout=true;
-      }
+      if (targetDir) stopObserving = this.host.lockManager.observeWriter(activeExec);
       sessions.activeTaskExecutions.set(attemptId, activeExec);
       if (targetDir && store.getSetting('root')) {
         const initial = await observeCheckout(targetDir, activeExec.abortController.signal);
@@ -593,7 +584,8 @@ export class TurnDispatcher {
         });
         setExecutionIntentMetadata(store, executionIntent.intentId, {
           externallyDispatched: true,
-            resumeIntentIds: claimedResumeIntentIds,
+          processGroupId: bound.openResult.processGroupId,
+          resumeIntentIds: claimedResumeIntentIds,
           leaseId,
           previousTaskStatus,
         });
@@ -615,7 +607,9 @@ export class TurnDispatcher {
       activeExec.turnDispatched = true;
       scheduler.touchResidentSession(hostSessionId, { hasActiveTurn: true });
 
-      const prompt = appendInboxBodies(resolvedPrompt+limits, leasedInbox) + (question ?
+      const writers = targetDir ? this.host.lockManager.writingHint(targetDir, attemptId) : '';
+      if (writers) activeExec.sharedCheckout = true;
+      const prompt = appendInboxBodies(resolvedPrompt+limits+writers, leasedInbox) + (question ?
         '\n本轮只答复协作者 ' + question.assignee + ' 的问题 ' + JSON.stringify(question.helper!.question) +
         '。直接用正文答复，原任务继续等待。可用 review 征求同伴意见后再答。需用户决定时用 blocked 加 user:true 提问。不得代替用户授权。' : needsConfirmation ?
         '\n完成任务 '+taskId+' 时调用 agora_collaborate(action="report",text=交付正文,assessment=结论数组)，然后结束本轮。' : '');

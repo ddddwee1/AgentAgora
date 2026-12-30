@@ -330,7 +330,7 @@ describe('terminal pointer and keyboard', () => {
     await vi.waitFor(()=>expect(t.frame().join('')).toContain('已确认停止'));
     expect(t.frame().join('')).toContain('升级接口');
     await t.type(']');
-    await vi.waitFor(()=>expect(t.frame().join('')).toContain('执行中断，待确认停止 ×1'));
+    await vi.waitFor(()=>expect(t.frame().join('')).toContain('执行中断，核验停止中 ×1'));
     await t.type('x');
     expect(request).toHaveBeenLastCalledWith('task.inspect',{taskId:'t1'});
     await t.type('\x1b');
@@ -354,7 +354,7 @@ describe('terminal pointer and keyboard', () => {
       attention:{execution:1,other:false},
     }]});
     await t.type('2');
-    await vi.waitFor(()=>expect(t.frame().join('')).toContain('! 待确认停止  tester  升级接口'));
+    await vi.waitFor(()=>expect(t.frame().join('')).toContain('! 核验停止中  tester  升级接口'));
     await t.type('x');
     await vi.waitFor(()=>expect(t.frame().join('\n')).toContain('确认旧执行已停止，保持暂停'));
     expect(t.frame().join('\n')).toContain('本机核对与证据 · task-1');

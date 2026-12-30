@@ -12,7 +12,7 @@ type Line={ at:number; label:string; attemptId?:string; seq?:number };
 // is not proof of execution, and a project diff is not per-attempt evidence.
 const states: Record<string,string>={
   pending:'排队',ready:'可执行',running:'执行中',waiting_dependency:'等待协作',awaiting_human:'等答复',
-  paused:'已暂停',needs_reconciliation:'待确认停止',succeeded:'成功',cancelled:'取消',
+  paused:'已暂停',needs_reconciliation:'核验停止中',succeeded:'成功',cancelled:'取消',
   timed_out:'超时',failed:'失败',deny:'拒绝',allow_once:'允许一次',allow_session:'本会话允许',
   delivered:'已交付',accepted:'已接纳',rejected:'未接纳',
 };
@@ -36,8 +36,10 @@ function line(type:string, data:Record<string,unknown>, local:boolean) {
       const name=local || data.toolName==='agora_context' || data.toolName==='agora_collaborate' ? data.toolName : '工具';
       return name+' · '+(hint ?? data.status)+(typeof data.exitCode==='number'?' · 退出码 '+data.exitCode:'');
     }
-    case 'reconciliation.required': return '执行中断，待确认停止';
-    case 'reconciliation.completed': return data.resultingTaskStatus==='paused'?'已确认停止，任务保持暂停':
+    case 'reconciliation.required': return '执行中断，正在核验停止状态';
+    case 'reconciliation.completed': return data.automatic ?
+      '已自动核实停止 · '+labelOf(data.resultingTaskStatus) :
+      data.resultingTaskStatus==='paused'?'已确认停止，任务保持暂停':
       data.again===false?'已确认停止':'已确认停止，任务继续';
     case 'approval.answered': return '引擎申请执行 · '+labelOf(data.decision)+(local?' · '+String(data.summary).split('\n',1)[0]:'');
     case 'task.source_read': return local?'已查阅项目资料':undefined;
@@ -71,6 +73,7 @@ export function inspectTask(ws:AgoraOrchestrator,taskId:string,local:boolean,bef
       timeline:timeline.sort((a,b)=>b.at-a.at||(b.seq??0)-(a.seq??0)),
       before:events.length>100?events[99]?.seq:undefined,
       // Expose only the identifiers and time needed to review these executions.
+      ...(open.length && open.every(i=>ws.reconciliationManager.canVerify(i)) ? {automaticStop:true} : {}),
       interrupted:open.map(i=>({intentId:i.intentId,attemptId:i.attemptId,at:i.updatedAt})),
     };
     if (!local) return panel;

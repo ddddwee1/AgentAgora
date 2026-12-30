@@ -86,7 +86,7 @@ it('keeps uncertain outcomes and their directory protection visible across a goa
     timestamp:env.clock.now(),code:'AGY_STEER_STALLED',message:'private',retriable:false,executionOutcomeUnknown:true}));
   await orch.dispatchTaskAttempt(taskId,{prompt:'unknown'});
   const result=orch.controlGoal('user:cli','pause',{action:'pause',waveId});
-  expect(result.answer).toContain('有执行待确认停止');
+  expect(result.answer).toContain('正在核验执行是否停止');
   expect(result.goals[0]).toMatchObject({uncertain:['w1'],running:[]});
   expect(orch.buildWorkspaceSnapshot('refresh').tasks[0]).toMatchObject({
     turnError:expect.stringContaining('插话'),goalControl:{uncertain:['w1']}});

@@ -256,8 +256,10 @@ it('works in the project during a conversation, and names the directories that a
   expect(a.errors).toEqual([]);
   const root=realpathSync(a.root), chief=open.mock.calls.map(([o])=>o).filter(o=>o.principal.agentId==='chief');
   for (const {cwd,principal} of chief) expect([cwd,principal.fileScope.writableRoots]).toEqual([root,[root]]);
-  expect(prompts.map(p=>p.includes('正有成员写入'))).toEqual([false,true,false]);
-  expect(prompts[1]).toContain('一律派单 '+JSON.stringify([{dir:root,agent:'main/writer'}]));
+  expect(prompts.map(p=>p.includes('写入范围可能重叠'))).toEqual([false,true,false]);
+  expect(prompts[1]).toContain('"agent":"main/writer"');
+  expect(prompts[1]).toContain('"dir":'+JSON.stringify(root));
+  expect(prompts[1]).not.toContain('一律派单');
   // Neither the conversation nor its question left a goal or a lock behind.
   expect(a.org.store.listWaves()).toHaveLength(1);
   expect(a.org.store.listDirectoryLocks()).toEqual([]);

@@ -148,7 +148,10 @@ export class AgoraDaemonServer {
       ? new AgentTokenAuthority(randomBytes(32).toString('hex')) : this.tokenAuthority;
     const router = new RoleScopedMcpRouter(orchestrator, authority);
     this.mcpRouters.set(orchestrator.workspaceId, router);
-    if(!this.staged && !this.drainId) orchestrator.knowledge.start();
+    if(!this.staged && !this.drainId) {
+      orchestrator.knowledge.start();
+      if (this.server?.listening && !this.stopping) orchestrator.reconciliationManager.start();
+    }
     if (this.options.enableRoleMcp !== false) {
       orchestrator.setDefaultMcpServersFactory((principal, engineKind) => {
         if (this.options.enableRoleMcp !== true && engineKind === 'scripted-mock') {
@@ -191,10 +194,13 @@ export class AgoraDaemonServer {
         resolve();
       });
     });
+    // A resumed engine needs the daemon socket and its role-scoped MCP server.
+    if (!this.staged && !this.drainId) for (const ws of this.workspaces.values()) ws.reconciliationManager.start();
   }
 
   async stop(): Promise<void> {
     this.stopping=true;
+    for (const ws of this.workspaces.values()) ws.reconciliationManager.pause();
     await Promise.allSettled(this.switching.values());
     clearTimeout(this.lease);
     for (const socket of this.activeSockets) {
@@ -348,6 +354,7 @@ export class AgoraDaemonServer {
       for (const { ws, waves } of plans) {
         ws.store.setSetting('upgrade.resume', undefined);
         ws.knowledge.start();
+        ws.reconciliationManager.start();
         this.resume(ws, waves);
       }
       return { resumed: plans.reduce((n, p) => n + p.waves.length, 0) };

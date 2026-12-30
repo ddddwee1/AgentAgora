@@ -19,8 +19,7 @@ export function narrowScope(roots: readonly string[], path: string) {
 }
 
 /**
- * A review takes no write lock: it neither waits for a writer nor holds one up. Its author works in the project like
- * everybody else, runs tests there and leaves the changes to the member that holds the lock.
+ * A review runs in the project alongside writers. Its author tests the work and leaves edits to the implementer.
  */
 export function givesOpinion(store: Pick<WorkspaceStateStore, 'getSetting'>, {taskId, helper}: Pick<StoredTask, 'taskId' | 'helper'>) {
   // Asked for in a conversation, a review is one from the start, although it has no owner before the turn ends.

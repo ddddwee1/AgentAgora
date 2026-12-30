@@ -1,6 +1,6 @@
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 
-/** Whether the last turn of a task broke off with an unknown result, and the user confirmed that it has stopped. */
+/** Whether the last turn of a task broke off with an unknown result, and its stop has since been confirmed. */
 function brokeOff(store: WorkspaceStateStore, taskId: string, attemptId: string) {
   const last = store.listAttempts(taskId).filter(a => a.attemptId !== attemptId).at(-1);
   return !!last && store.listExecutionIntents({ taskId }).some(i => i.attemptId === last.attemptId && i.status === 'reconciled' &&

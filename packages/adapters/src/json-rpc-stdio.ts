@@ -86,7 +86,7 @@ export class JsonRpcStdioTransport {
   constructor(private readonly options: JsonRpcTransportOptions) {
     const spawnFn: SpawnFunction =
       options.spawnFn ??
-      ((command, args, spawnOpts) => nodeSpawn(command, args, spawnOpts) as unknown as ChildProcess);
+      ((command, args, spawnOpts) => nodeSpawn(command, args, { ...spawnOpts, detached: !!options.engine && process.platform !== 'win32' }) as unknown as ChildProcess);
 
     const { kind, profile } = options.engine ?? {};
     if (kind==='agy-acp' && (options.args[0]!=='acp' ||

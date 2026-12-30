@@ -130,6 +130,10 @@ describe('engine exit', () => {
     const run = org.runWave('w');
     await vi.waitFor(() => expect(engine.turns()).toHaveLength(1), patience);
     expect(store.listDirectoryLocks()).toHaveLength(1);
+    const [dispatched]=store.listExecutionIntents({status:'dispatched'});
+    const group=store.getSetting<{processGroupId:number}>('executionIntentMeta:'+dispatched!.intentId)!.processGroupId;
+    expect(group).toBeGreaterThan(1);
+    expect(process.kill(-group,0)).toBe(true);
     org.cancelTask('user:cli', 'cancel', 't');
     await run;
     expect(status('t')).toBe('cancelled');
@@ -169,7 +173,7 @@ describe('engine exit', () => {
     expect(existsSync(file('index.lock'))).toBe(false);
   }, 30_000);
 
-  it('still asks for a check when an engine disappears without a cancellation', async () => {
+  it('verifies a crashed native engine and continues in a new process when automatic checks start', async () => {
     const { engine, org, store, task, status } = workspace();
     engine.plan({ crash: true });
     store.createWave({ waveId: 'w', goal: 'g' });
@@ -177,7 +181,16 @@ describe('engine exit', () => {
     await org.runWave('w');
     expect(status('t')).toBe('needs_reconciliation');
     expect(store.listDirectoryLocks()).toMatchObject([{ status: 'reconciliation_protected' }]);
-  });
+    const [lost]=store.listExecutionIntents({status:'needs_reconciliation'});
+    const group=store.getSetting<{processGroupId:number}>('executionIntentMeta:'+lost!.intentId)?.processGroupId;
+    expect(group).toBeGreaterThan(1);
+    engine.plan({});
+    org.reconciliationManager.start();
+    await vi.waitFor(()=>expect(status('t')).toBe('succeeded'),patience);
+    expect(engine.starts()).toBe(2);
+    expect(store.getExecutionIntent(lost!.intentId)?.stopEvidence).toBe('stopped_partial');
+    expect(store.listDirectoryLocks()).toEqual([]);
+  },30_000);
 });
 
 describe('a turn that Codex does not finish', () => {

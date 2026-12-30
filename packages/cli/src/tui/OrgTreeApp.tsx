@@ -622,7 +622,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const busy = scheduler.interaction.active + (scheduler.activeModels??scheduler.execution.active);
   const counters: Array<[string, number, string]> = [
     ['后台作业',scheduler.waitingJobs??0,'cyan'], ['等待协作', scheduler.waitingDependency, 'yellow'],
-    ['待确认停止', scheduler.needsReconciliation, 'red'], ['配额', scheduler.quotaWaiting ?? 0, 'yellow'],
+    ['核验停止中', scheduler.needsReconciliation, 'red'], ['配额', scheduler.quotaWaiting ?? 0, 'yellow'],
   ];
   // The composer shows what can be started from it, as far as the row allows.
   const starters: Array<[string, () => void, Partial<ButtonProps>]> = [

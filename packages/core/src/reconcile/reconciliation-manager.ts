@@ -3,7 +3,7 @@ import { logFailure } from '@agora/protocol';
 import { ReconcileConflictError } from '../errors.js';
 import type { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 import { checkpoint, parkCheckpoint } from '../runtime/checkpoints.js';
-import { reconcileJobs } from '../runtime/jobs.js';
+import { groupAlive, reconcileJobs, taskJobs } from '../runtime/jobs.js';
 import { userPaused } from '../runtime/goal-control.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { conflict, fields, required } from '../support.js';
@@ -16,6 +16,7 @@ export const RECONCILIATION_COMPLETED_EVENT = 'reconciliation.completed' as cons
 
 export interface ExecutionIntentMetadata {
   readonly externallyDispatched: boolean;
+  readonly processGroupId?: number;
   readonly resumeIntentIds: readonly string[];
   readonly leaseId: string | null;
   readonly previousTaskStatus: StoredTask['status'] | null;
@@ -32,21 +33,112 @@ export interface ReconciliationHooks {
   readonly stop?: (intent: ExecutionIntent) => Promise<ExecutionStopEvidence | null>;
   readonly stopTimeoutMs?: number;
   /** The execution is settled: the slot that it kept is free, and its task may go on. */
-  readonly onSettled?: (intent: ExecutionIntent) => void;
+  readonly onSettled?: (intent: ExecutionIntent, automatic: boolean) => void;
+  readonly busy?: (intent: ExecutionIntent) => boolean;
+  readonly ownsExecution?: (intent:ExecutionIntent) => boolean;
 }
 
-/**
- * A turn whose end nobody saw may still write. Its directory stays locked and its task waits until the user confirms
- * that it has stopped. The task then goes on with a new turn.
- */
+type Check = 'stopped' | 'waiting' | 'unverified' | 'changed';
+
+/** An interrupted execution keeps its resources until its engine and jobs have stopped. */
 export class ReconciliationManager {
+  private enabled = false;
+  private readonly timers = new Map<string, NodeJS.Timeout>();
+  private readonly checks = new Map<string, Promise<Check>>();
+  private readonly probes = new Map<string, Promise<ExecutionStopEvidence | null>>();
+
   constructor(private readonly store: WorkspaceStateStore, private readonly lockManager: DirectoryWriteLockManager,
     private readonly hooks: ReconciliationHooks = {}) {}
 
-  /**
-   * Marks the end of an execution as unknown and protects the lock on its directory. The task may have been settled
-   * while the turn was still running. Its verdict stays, only the execution is uncertain.
-   */
+  /** Start after the daemon is listening, including after an upgrade. */
+  start() {
+    this.enabled = true;
+    for (const intent of this.store.listExecutionIntents({status:'needs_reconciliation'})) this.schedule(intent.intentId);
+  }
+
+  pause() {
+    this.enabled = false;
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
+  }
+
+  get busy() { return this.checks.size > 0; }
+
+  canVerify(intent:ExecutionIntent) {
+    if (!this.enabled) return false;
+    if (taskJobs(this.store,intent.taskId).some(j=>j.attemptId===intent.attemptId && j.status!=='exited' && (j.external || !j.pid))) return false;
+    return stopped(intent.stopEvidence) || !!this.hooks.ownsExecution?.(intent) ||
+      !!this.store.getSetting('jobWait:'+intent.attemptId) ||
+      !!this.store.getSetting<ExecutionIntentMetadata>(metaKey(intent.intentId))?.processGroupId;
+  }
+
+  async stopChecking() {
+    this.pause();
+    await Promise.allSettled(this.checks.values());
+  }
+
+  private schedule(id:string, delay?:number) {
+    if (!this.enabled || this.timers.has(id)) return;
+    // Back off repeated losses on the same task as well as inconclusive probes.
+    if (delay===undefined) {
+      const taskId=this.store.getExecutionIntent(id)?.taskId;
+      let failures=0;
+      if (taskId) for (const intent of this.store.listExecutionIntents({taskId}).reverse()) {
+        if (intent.intentId===id) continue;
+        if (intent.status!=='reconciled' || intent.stopEvidence!=='stopped_partial') break;
+        if (++failures===6) break;
+      }
+      delay=Math.min(30_000,500 * 2**failures);
+    }
+    const timer = setTimeout(async () => {
+      this.timers.delete(id);
+      try {
+        const state = await this.check(id);
+        if (state==='stopped' || state==='changed') return;
+      } catch (error) {
+        logFailure('reconcile','自动核验中断执行失败，稍后重试')(error);
+      }
+      this.schedule(id, Math.min(30_000, delay * 2));
+    }, delay).unref();
+    this.timers.set(id,timer);
+  }
+
+  /** Chief and the background timer use exactly the same evidence and share a concurrent check. */
+  check(id:string):Promise<Check> {
+    const previous = this.checks.get(id);
+    if (previous) return previous;
+    const pending = this.verify(id).finally(() => this.checks.delete(id));
+    this.checks.set(id, pending);
+    return pending;
+  }
+
+  private async verify(id:string):Promise<Check> {
+    const { store } = this;
+    const intent = store.getExecutionIntent(id);
+    if (intent?.status !== 'needs_reconciliation') return 'changed';
+    if (this.hooks.busy?.(intent)) return 'waiting';
+    const managed=this.enabled;
+    const evidence = stopped(intent.stopEvidence) ? intent.stopEvidence : await this.stop(intent);
+    if (managed && !this.enabled) return 'waiting';
+    const latest = store.getExecutionIntent(id);
+    if (latest?.status !== 'needs_reconciliation' || latest.writeGeneration !== intent.writeGeneration ||
+        latest.attemptId !== intent.attemptId) return 'changed';
+    if (evidence==='running' || this.hooks.busy?.(latest)) return 'waiting';
+    // A missing connection after a restart proves nothing. A known engine group
+    // with no survivors, or a turn already ended before waiting on jobs, does.
+    const group = store.getSetting<ExecutionIntentMetadata>(metaKey(id))?.processGroupId;
+    const jobs = taskJobs(store, latest.taskId).filter(j=>j.attemptId===latest.attemptId && j.status!=='exited');
+    if (jobs.some(j=>j.pid && groupAlive(j.pid))) return 'waiting';
+    if (jobs.some(j=>j.external || !j.pid) ||
+        (!(evidence && stopped(evidence)) && !group && !store.getSetting('jobWait:'+latest.attemptId))) return 'unverified';
+    return store.transaction(() => {
+      const confirmed = store.updateExecutionIntent(id, {stopEvidence:evidence && stopped(evidence) ? evidence : 'stopped_partial'});
+      this.settle(confirmed,null,true);
+      return 'stopped' as const;
+    });
+  }
+
+  /** Protect only this attempt. A verdict already reached by its task stays in force. */
   markNeedsReconciliation(intentId: string, stopEvidence: ExecutionStopEvidence): ExecutionIntent {
     return this.store.transaction(() => {
       const intent = required(this.store.getExecutionIntent(intentId), 'ExecutionIntent', intentId);
@@ -60,10 +152,11 @@ export class ReconciliationManager {
       if (intent.targetDir) this.lockManager.markReconciliationProtected(intent.targetDir, intent.writeGeneration);
       if (attempt.status !== 'needs_reconciliation') this.store.updateAttemptStatus(attempt.attemptId, 'needs_reconciliation');
       if (attempt.taskRevision === task.revision && !OVER.has(task.status) && task.status !== 'needs_reconciliation')
-        this.store.updateTask(task.taskId, { status: 'needs_reconciliation' });
+        this.store.updateTask(task.taskId, { status: attempt.status==='cancelling' ? 'cancelled' : 'needs_reconciliation' });
       this.store.appendEvent('reconciliation.required', {
         intentId, ...fields(intent, 'taskId', 'attemptId', 'targetDir', 'writeGeneration'), stopEvidence,
       });
+      this.store.onAfterCommit(() => this.schedule(intentId));
       return updated;
     });
   }
@@ -74,10 +167,7 @@ export class ReconciliationManager {
     this.store.transaction(() => this.settle(this.markNeedsReconciliation(intent.intentId, 'stopped_clean'), null));
   }
 
-  /**
-   * The user says that the turns of a task are over. What can still be ended is ended first: an engine that runs on
-   * keeps its write lock, whatever anybody says.
-   */
+  /** A human can attest to an unobservable external stop, never override a known live process. */
   async confirmStopped(actorKey: ActorKey, commandId: string, taskId: string, hold=false,
       seen?: {revision:number; intentIds:readonly string[]}): Promise<{ readonly taskId: string; readonly status: string }> {
     const { store } = this;
@@ -97,13 +187,15 @@ export class ReconciliationManager {
     for (const intent of pending) {
       if (stopped(intent.stopEvidence)) continue;
       const evidence = await this.stop(intent);
-      if (evidence === 'running') conflict('STILL_RUNNING', '旧执行仍在运行，已请求停止，写锁保留。请等它结束后再确认');
-      if (seen) open();
+      if (evidence === 'running') conflict('STILL_RUNNING', '旧执行仍在运行，系统会自动复查');
+      if (!open().some(i=>i.intentId===intent.intentId)) conflict('STALE_CONFIRMATION','执行已核验，请刷新任务');
       store.updateExecutionIntent(intent.intentId, { stopEvidence: evidence && stopped(evidence) ? evidence : 'stopped_partial' });
     }
     return store.executeIdempotentCommand({ ...receipt, handler: () => {
       // The stop probe is asynchronous. A newer interruption needs a fresh confirmation.
       const intents = open();
+      if (!intents.length || pending.length!==intents.length || pending.some(i=>!intents.some(j=>i.intentId===j.intentId)))
+        conflict('STALE_CONFIRMATION','待确认的执行已变化，请刷新任务');
       if (hold && !OVER.has(store.getTask(taskId)!.status)) store.setSetting('userPaused:'+taskId,true);
       for (const intent of intents) this.settle(intent, actorKey);
       return { taskId, status: store.getTask(taskId)!.status };
@@ -111,11 +203,23 @@ export class ReconciliationManager {
   }
 
   /** An engine that is there but does not confirm its end in time counts as running. */
-  private async stop(intent: ExecutionIntent): Promise<ExecutionStopEvidence | null> {
+  private stop(intent: ExecutionIntent) {
+    const id = intent.intentId;
+    const previous = this.probes.get(id);
+    if (previous) return previous;
+    const probe = this.probe(intent).finally(()=>this.probes.delete(id));
+    this.probes.set(id,probe);
+    return probe;
+  }
+
+  private async probe(intent: ExecutionIntent): Promise<ExecutionStopEvidence | null> {
     let timer: NodeJS.Timeout | undefined;
     try {
-      return await Promise.race([this.hooks.stop?.(intent) ?? null,
+      const result = await Promise.race([this.hooks.stop?.(intent) ?? null,
         new Promise<'running'>(resolve => { timer = setTimeout(() => resolve('running'), this.hooks.stopTimeoutMs ?? 10_000); })]);
+      const group = this.store.getSetting<ExecutionIntentMetadata>(metaKey(intent.intentId))?.processGroupId;
+      // A completed engine may stay resident while a registered job is being awaited.
+      return group && !this.store.getSetting('jobWait:'+intent.attemptId) && groupAlive(group) ? 'running' : result;
     } catch (error) {
       logFailure('reconcile', '没能确认执行已停止')(error);
       return 'running';
@@ -125,7 +229,7 @@ export class ReconciliationManager {
   }
 
   /** Lets go of the directory. The task goes on, unless it was cancelled, finished or started again in the meantime. */
-  private settle(intent: ExecutionIntent, actorKey: ActorKey | null): void {
+  private settle(intent: ExecutionIntent, actorKey: ActorKey | null, automatic=false): void {
     const { store } = this;
     const { intentId, taskId, attemptId, targetDir, writeGeneration, stopEvidence } = intent;
     const task = required(store.getTask(taskId), 'Task', taskId);
@@ -145,6 +249,8 @@ export class ReconciliationManager {
     if (lock && lock.attemptId === attemptId && lock.status === 'reconciliation_protected')
       this.lockManager.release(targetDir, writeGeneration, { intentId });
     if (OPEN_ATTEMPT.has(attempt.status)) store.updateAttemptStatus(attemptId, again || cancelled ? 'cancelled' : 'failed');
+    const turn = store.getTurnRecord(attempt.turnId);
+    if (turn?.terminalStatus==='running') store.upsertTurnRecord({...turn,terminalStatus:'unknown',endedAt:store.now()});
     // What the engine never saw is handed over again. The rest comes along as history (carriedPrompt).
     if (!sent || (again && stopEvidence === 'stopped_clean')) {
       store.clearUserInputsDeliveredForAttempt(attemptId);
@@ -174,8 +280,12 @@ export class ReconciliationManager {
     } else if (cancelled && !OVER.has(task.status)) store.updateTask(taskId, { status: 'cancelled' });
     setExecutionIntentMetadata(store, intentId, undefined);
     store.appendEvent(RECONCILIATION_COMPLETED_EVENT, { intentId, taskId, attemptId, actorKey, writeGeneration,
-      again, resultingTaskStatus: store.getTask(taskId)!.status });
+      again, ...(automatic && {automatic}), resultingTaskStatus: store.getTask(taskId)!.status });
     const settled = store.getExecutionIntent(intentId)!;
-    store.onAfterCommit(() => this.hooks.onSettled?.(settled));
+    store.onAfterCommit(() => {
+      clearTimeout(this.timers.get(intentId));
+      this.timers.delete(intentId);
+      this.hooks.onSettled?.(settled,automatic);
+    });
   }
 }

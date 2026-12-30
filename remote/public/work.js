@@ -165,6 +165,6 @@ export function executionTree(tasks) {
 
 export function riskLabel(t) {
   const r = t.attention;
-  if (r) return [r.execution && '执行中断，待确认停止 ×' + r.execution, r.other && '待确认停止'].filter(Boolean).join(' · ');
+  if (r) return [r.execution && '执行中断，核验停止中 ×' + r.execution, r.other && '核验停止中'].filter(Boolean).join(' · ');
   return '';
 }

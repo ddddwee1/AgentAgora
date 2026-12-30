@@ -389,7 +389,9 @@ export abstract class StdioSessionProviderBase<
       } as unknown as TSession;
       sessionRef = session;
       this.sessions.set(input.hostSessionId, session);
-      return this.makeOpenResult(session, resumed);
+      const opened = this.makeOpenResult(session, resumed);
+      return !this.options.spawnFn && process.platform !== 'win32' && transport.pid
+        ? { ...opened, processGroupId: transport.pid } : opened;
     } catch (error) {
       await this.closeTransportOrDefer(input.hostSessionId, connectionInstanceId, transport, spawnConfig.onCleanup);
       throw error;

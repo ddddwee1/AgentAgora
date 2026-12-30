@@ -64,7 +64,11 @@ describe('model config', () => {
     expect(() => addMembers(env.org, wave.waveId, [{ id: 'main/h-pin', model: { engineKind: 'codex-app-server' } }]))
       .toThrow(expect.objectContaining({ code: 'MODEL_MISMATCH' }));
 
+    // Another writer in this checkout need not block Chief's configuration update.
+    const record=env.org.lockManager.acquire({targetDir:env.org.store.project.rootDir,
+      intentId:'writer',taskId:'writer',attemptId:'attempt',holderAgentId:'main/h-default'},true);
     env.org.models.refresh({ scope: 'gemini', choice: { adapter: 'agy-acp', model: 'gemini-4-carbon-high', effort: 'high' } });
+    env.org.lockManager.release(record.targetDir,record.writeGeneration);
     expect(model(env.org, 'main/h-gemini')).toMatchObject({ engineKind: 'agy-acp', model: 'gemini-4-carbon-high', effort: 'high' });
     expect(model(env.org, 'main/h-pin')).toMatchObject({ model: 'gemini-4-neon-medium', effort: 'medium' });
     expect(model(env.org, 'main/h-default')).toMatchObject({ engineKind: 'codex-app-server', model: 'projectWorker' });

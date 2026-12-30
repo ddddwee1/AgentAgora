@@ -3,7 +3,6 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
 import { GlobalDirectoryLockCoordinator, openWorkspace, UserWorkspace } from '@agora/core';
 import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
@@ -124,21 +123,25 @@ describe('one directory per workspace', () => {
   });
 });
 
-it('lets the writers of two goals take turns in the same checkout', async () => {
+it('lets the writers of two goals work concurrently in the same checkout', async () => {
   const a = fixture();
   const first = a.wave(), second = a.wave();
   a.task(first.waveId,'a');
   a.task(second.waveId,'b');
-  let active = 0, peak = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
   a.turns.mockImplementation(async c => {
-    peak = Math.max(++active,peak);
-    await delay(30);
-    active--;
+    await gate;
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done'});
   });
-  const results = await Promise.all([a.org.runWave(first.waveId), a.org.runWave(second.waveId)]);
+  const waves = Promise.all([a.org.runWave(first.waveId), a.org.runWave(second.waveId)]);
+  try {
+    await vi.waitFor(() => expect(a.turns).toHaveBeenCalledTimes(2));
+    expect(a.org.store.listDirectoryLocks()).toHaveLength(2);
+    expect(a.turns.mock.calls.some(([c])=>c.prompt.includes('写入范围可能重叠'))).toBe(true);
+  } finally { release(); }
+  const results = await waves;
   expect(results.map(r => r.status)).toEqual(['succeeded','succeeded']);
-  expect(peak).toBe(1);
   expect(a.org.store.listDirectoryLocks()).toEqual([]);
 });
 
@@ -181,76 +184,51 @@ it('keeps shared documents in the project across restarts', async () => {
   expect(git(a.root,'status','--porcelain')).toBe('');
 });
 
-it('shares a checkout only within one workspace and goal',async()=>{
+it('tracks overlapping writers across goals and workspaces without revealing another workspace’s tasks', async () => {
   const a=fixture('owner'),b=fixture('other');
   const global=new GlobalDirectoryLockCoordinator();
   for(const env of [a,b])env.org.lockManager.attachGlobalCoordinator(global);
-  const {waveId}=a.wave();
-  const store=a.org.store,locks=a.org.lockManager;
   const dir=join(a.root,'packages/cli');
-  const [one,two]=['a','b'].map(id=>{
-    const t=a.task(waveId,id);
-    store.updateTaskTargetDir(t.taskId,dir);
-    store.setSetting('narrowScope:'+t.taskId,dir);
-    const attempt=store.createAttempt({taskId:t.taskId,executorAgentId:id,taskRevision:1,turnId:'turn-'+id});
-    return locks.acquire({taskId:t.taskId,targetDir:dir,attemptId:attempt.attemptId,intentId:'exec-'+id,holderAgentId:id},true);
-  });
-  expect(store.listDirectoryLocks()).toHaveLength(2);
-  a.member('c');
-  expect(locks.inspect(dir,a.task(a.wave().waveId,'c').taskId)).not.toBeNull();
-  const peer=a.task(waveId,'c');
   const alias=join(a.dir,'alias');
   symlinkSync(dir,alias);
-  expect(locks.inspect(alias,peer.taskId)).toBeNull();
-  expect(locks.inspect(join(dir,'subdir'),peer.taskId)).not.toBeNull();
+  const write=(env:typeof a, agent:string, targetDir:string)=>{
+    const t=env.task(env.wave().waveId,agent);
+    const attempt=env.org.store.createAttempt({taskId:t.taskId,executorAgentId:agent,taskRevision:1,turnId:'turn-'+agent});
+    return env.org.lockManager.acquire({taskId:t.taskId,targetDir,attemptId:attempt.attemptId,intentId:'exec-'+agent,holderAgentId:agent},true);
+  };
+  const locks=a.org.lockManager;
+  const one=write(a,'a',dir);
+  locks.markReconciliationProtected(dir,one.writeGeneration);
+  const two=write(a,'b',dir);
+  const other=write(b,'a',join(alias,'nested'));
+  expect(locks.inspect(a.root)?.status).toBe('reconciliation_protected');
+  expect(locks.writingHint(alias,two.attemptId)).toContain(one.taskId);
+  expect(locks.writingHint(alias,two.attemptId)).toContain('"interrupted":true');
+  expect(locks.writingHint(alias,two.attemptId)).not.toContain(other.taskId);
+  const hint=b.org.lockManager.writingHint(alias,other.attemptId);
+  expect(hint).toContain('"otherWorkspaces":1');
+  expect(hint).not.toContain(one.taskId);
+  expect(locks.release(dir,two.writeGeneration,{intentId:one.intentId})).toBe(false);
+  expect(locks.release(dir,one.writeGeneration,{intentId:one.intentId})).toBe(true);
   await expect(a.org.git.commit(['package.json'],'hold','user:test')).rejects.toThrow(/currently held/);
-  b.org.store.createWave({waveId,goal:'same ID in a different workspace'});
-  expect(b.org.lockManager.inspect(alias,b.task(waveId,'a').taskId)).not.toBeNull();
-  expect(locks.release(dir,two!.writeGeneration,{intentId:one!.intentId})).toBe(false);
-  locks.markReconciliationProtected(dir,one!.writeGeneration);
-  expect(locks.inspect(dir,peer.taskId)?.status).toBe('reconciliation_protected');
-  expect(locks.release(dir,two!.writeGeneration,{intentId:two!.intentId})).toBe(true);
-  expect(b.org.lockManager.inspect(dir)?.intentId).toBe(one!.intentId);
-  locks.release(dir,one!.writeGeneration);
-  expect(b.org.lockManager.inspect(dir)).toBeNull();
+  expect(locks.release(dir,two.writeGeneration,{intentId:two.intentId})).toBe(true);
+  expect(locks.inspect(dir)?.intentId).toBe(other.intentId);
+  b.org.lockManager.release(other.targetDir,other.writeGeneration);
+  expect(locks.inspect(dir)).toBeNull();
 });
 
-it('lets the goal Chief coexist with active subdirectory writers in the same wave without weakening isolation',()=>{
-  const a=fixture('owner');
+it('remembers overlap on both writers after the first one finishes, including across workspaces',()=>{
+  const a=fixture('owner'),b=fixture('other');
   const global=new GlobalDirectoryLockCoordinator();
-  a.org.lockManager.attachGlobalCoordinator(global);
-  const {waveId}=a.wave();
-  const otherWave=a.wave().waveId;
-  const store=a.org.store,locks=a.org.lockManager;
-  const sub=join(a.root,'packages/cli');
-  const workerTask=a.task(waveId,'a');
-  store.updateTaskTargetDir(workerTask.taskId,sub);
-  store.setSetting('narrowScope:'+workerTask.taskId,sub);
-  const workerAtt=store.createAttempt({taskId:workerTask.taskId,executorAgentId:'a',taskRevision:1,turnId:'turn-w'});
-  const workerLock=locks.acquire({taskId:workerTask.taskId,targetDir:sub,attemptId:workerAtt.attemptId,intentId:'exec-w',holderAgentId:'a'},true);
-
-  const chiefTask=store.createTask({projectId:'main',waveId,assignee:'chief',title:'lead',acceptanceCriteria:'lead',targetDir:a.root,repoWrite:true});
-  store.setSetting('chiefTask:'+chiefTask.taskId,true);
-  const otherChief=store.createTask({projectId:'main',waveId:otherWave,assignee:'chief',title:'other',acceptanceCriteria:'other',targetDir:a.root,repoWrite:true});
-  store.setSetting('chiefTask:'+otherChief.taskId,true);
-
-  // Same-wave Chief can inspect and acquire rootDir while worker holds packages/cli.
-  expect(locks.inspect(a.root,chiefTask.taskId)).toBeNull();
-  // Cross-wave Chief is still blocked.
-  expect(locks.inspect(a.root,otherChief.taskId)?.intentId).toBe('exec-w');
-  // Ordinary worker requesting a nested subdirectory is still blocked.
-  const nestedWorker=a.task(waveId,'b');
-  expect(locks.inspect(join(sub,'nested'),nestedWorker.taskId)?.intentId).toBe('exec-w');
-
-  const chiefAtt=store.createAttempt({taskId:chiefTask.taskId,executorAgentId:'chief',taskRevision:1,turnId:'turn-c'});
-  const chiefLock=locks.acquire({taskId:chiefTask.taskId,targetDir:a.root,attemptId:chiefAtt.attemptId,intentId:'exec-c',holderAgentId:'chief'},true);
-  // Another same-wave subdirectory writer can start while Chief holds rootDir.
-  const sibling=a.task(waveId,'b');
-  expect(locks.inspect(join(a.root,'packages/core'),sibling.taskId)).toBeNull();
-
-  // Reconciliation-protected subdirectory lock MUST still block same-wave Chief.
-  locks.release(a.root,chiefLock.writeGeneration,{intentId:chiefLock.intentId});
-  locks.markReconciliationProtected(sub,workerLock.writeGeneration);
-  expect(locks.inspect(a.root,chiefTask.taskId)?.status).toBe('reconciliation_protected');
-  locks.release(sub,workerLock.writeGeneration,{intentId:workerLock.intentId});
+  for(const env of [a,b])env.org.lockManager.attachGlobalCoordinator(global);
+  const parent={targetDir:a.root,sharedCheckout:false};
+  const child={targetDir:join(a.root,'packages/cli'),sharedCheckout:false};
+  const left=a.org.lockManager.observeWriter(parent);
+  const right=b.org.lockManager.observeWriter(child);
+  left();
+  expect(parent.sharedCheckout && child.sharedCheckout).toBe(true);
+  right();
+  const later={targetDir:a.root,sharedCheckout:false};
+  a.org.lockManager.observeWriter(later)();
+  expect(later.sharedCheckout).toBe(false);
 });

@@ -78,7 +78,7 @@ const checks=[
   ['user_inputs',"status='pending'",'请处理待答问题'],
   ['execution_intents',"status NOT IN ('completed','reconciled')",'请核对执行状态'],
   ['attempts',"status IN ('running','cancelling','needs_reconciliation')",'请核对执行尝试'],
-  ['directory_locks','1','请等待目录写锁释放'],
+  ['directory_locks','1','请等待写入任务和停止核验结束'],
 ] as const;
 
 export function projectFiles(db:DatabaseSync) {

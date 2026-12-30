@@ -37,7 +37,7 @@ it('shows a turn whose end nobody saw, keeps its directory, and lets the task go
   expect(panel.interrupted).toMatchObject([{ intentId, attemptId }]);
   expect(panel.private.locks).toMatchObject([{ target: targetDir, status: 'reconciliation_protected' }]);
   expect(panel.private.resources).toEqual(['device']);
-  expect(panel.timeline.map((l) => l.label)).toContain('执行中断，待确认停止');
+  expect(panel.timeline.map((l) => l.label)).toContain('执行中断，正在核验停止状态');
   expect(inspectTask(orch, taskId, false)).not.toHaveProperty('private');
   expect(store.getTask(taskId)?.status).toBe('needs_reconciliation');
   // Nobody else writes there meanwhile.
@@ -132,4 +132,58 @@ it.each(['task', 'goal'])('leaves the work of a cancelled %s cancelled, frees it
   expect(completed()).toMatchObject([{ again: false, resultingTaskStatus: 'cancelled' }]);
   await orch.runWave(waveId, { maxTicks: 2 });
   expect(turns).toEqual([]);
+});
+
+it('shares one automatic stop probe and respects a pause made while it was running',async()=>{
+  const {orch,store,taskId,intentId,completed}=await interrupted();
+  let finish!:(value:ExecutionStopEvidence)=>void;
+  const stop=vi.fn(()=>new Promise<ExecutionStopEvidence>(resolve=>{finish=resolve}));
+  const manager=new ReconciliationManager(store,orch.lockManager,{stop});
+  const first=manager.check(intentId), second=manager.check(intentId);
+  orch.waitGroupEngine.pauseTask('user:cli','hold',taskId);
+  finish('stopped_partial');
+  expect(await Promise.all([first,second])).toEqual(['stopped','stopped']);
+  expect(stop).toHaveBeenCalledOnce();
+  expect(store.getTask(taskId)?.status).toBe('paused');
+  expect(completed()).toMatchObject([{automatic:true,resultingTaskStatus:'paused'}]);
+  expect(await manager.check(intentId)).toBe('changed');
+});
+
+it('does not turn missing, timed out, live, or external stop evidence into success',async()=>{
+  const {orch,store,taskId,intentId,attemptId,turns,completed}=await interrupted();
+  const check=(stop:()=>Promise<ExecutionStopEvidence|null>)=>
+    new ReconciliationManager(store,orch.lockManager,{stop,stopTimeoutMs:5}).check(intentId);
+  expect(await check(async()=>null)).toBe('unverified');
+  expect(await check(async()=>'running')).toBe('waiting');
+  expect(await check(()=>new Promise(()=>{}))).toBe('waiting');
+  store.setSetting('jobWait:'+attemptId,true);
+  store.setSetting('job:'+taskId,[{id:'outside',external:'remote',attemptId,taskId,status:'unknown'}]);
+  expect(await check(async()=>'stopped_partial')).toBe('unverified');
+  expect(store.getTask(taskId)?.status).toBe('needs_reconciliation');
+  expect(store.heldResources()).toHaveLength(1);
+  expect(completed()).toEqual([]);
+  expect(turns).toEqual([]);
+});
+
+it('checks a persisted engine group after restart and closes the lost turn without fabricating delivery',async()=>{
+  const {orch,store,taskId,intentId,turns,completed}=await interrupted();
+  store.upsertTurnRecord({turnId:'first',workspaceId:orch.workspaceId,hostSessionId:'w1',nativeSessionId:'old',
+    connectionGeneration:1,terminalStatus:'running',startedAt:1,endedAt:null});
+  const setGroup=(processGroupId:number)=>setExecutionIntentMetadata(store,intentId,{
+    externallyDispatched:true,resumeIntentIds:[],leaseId:null,previousTaskStatus:'ready',processGroupId});
+  const {spawn}=await import('node:child_process');
+  const child=spawn(process.execPath,['-e','process.stdin.resume()'],{detached:true,stdio:['pipe','ignore','ignore']});
+  const ended=new Promise<void>(done=>child.once('exit',()=>done()));
+  try {
+    setGroup(child.pid!);
+    expect(await orch.reconciliationManager.check(intentId)).toBe('waiting');
+    expect(store.getTask(taskId)?.status).toBe('needs_reconciliation');
+    expect(turns).toEqual([]);
+  } finally {child.stdin.end();await ended;}
+  expect(await orch.reconciliationManager.check(intentId)).toBe('stopped');
+  await vi.waitFor(()=>expect(store.getTask(taskId)?.status).toBe('succeeded'));
+  expect(store.getTurnRecord('first')).toMatchObject({terminalStatus:'unknown',endedAt:expect.any(Number)});
+  expect(turns).toHaveLength(1);
+  expect(turns[0]).toContain('先核对文件');
+  expect(completed()).toMatchObject([{automatic:true,actorKey:null}]);
 });

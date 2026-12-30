@@ -10,7 +10,7 @@ import type {BindMouse} from './mouse.js';
 export type ReadPanel=<T>(method:string,params:Record<string,unknown>)=>Promise<T>;
 export function alertFor(task:Task) {
   const r=task.attention;
-  return r?[r.execution&&'执行中断，待确认停止 ×'+r.execution,r.other&&'待确认停止'].filter(Boolean).join(' · '):'';
+  return r?[r.execution&&'执行中断，核验停止中 ×'+r.execution,r.other&&'核验停止中'].filter(Boolean).join(' · '):'';
 }
 export function taskTree(tasks:Task[]) {
   const children=new Map<string,Task[]>(),result:Task[]=[],depth=new Map<string,number>();
@@ -67,8 +67,8 @@ export function detailLines(data?:TaskInspection,includeTimeline=true) {
     ...(data.private.checkpoint?['进度记录 '+data.private.checkpoint.text,
       ...(data.private.checkpoint.decision?['协调决定 '+data.private.checkpoint.decision]:[])]:[]),
     ...(data.private.jobs??[]).flatMap(j=>['作业 '+(j.external??j.id)+' · '+j.status,...(j.log?['日志 '+j.log]:[])]),
-    ...data.interrupted.map(i=>'执行中断，结果未知 · '+i.attemptId+' · 写锁保留到确认停止'),
-    ...data.private.locks.map(l=>'写锁 '+l.target+' · '+l.status),
+    ...data.interrupted.map(i=>'执行中断，结果未知 · '+i.attemptId+(data.automaticStop?' · 正在自动核验':' · 缺少停止依据')),
+    ...data.private.locks.map(l=>'写入范围 '+l.target+' · '+l.status),
     ...data.private.resources.map(r=>'占用资源 '+r),
     ...data.private.sources.map(s=>'查阅 '+s.source+' / '+s.id+' · '+s.offset+'–'+(s.offset+s.size)),
     ...(includeTimeline?timelineLines(data):[]),
@@ -88,7 +88,7 @@ export function ExecutionPreview({task,width,rows,data,stale}:{task:Task;width:n
 
 type Entry={label:string;go?:()=>void};
 export type Menu={taskId:string};
-/** What only the person at this machine can settle: that an interrupted turn has stopped. And the pages a member read. */
+/** Show stop checks, exceptional manual review and the pages a member read. */
 export function OperatorMenu({menu,api,close,width,height,bind}:{
   menu:Menu;api:ReadPanel;close:()=>void;width:number;height:number;bind:BindMouse;
 }) {
@@ -119,8 +119,10 @@ export function OperatorMenu({menu,api,close,width,height,bind}:{
   const add=(label:string,go?:()=>void)=>entries.push({label,go});
   const ask=(label:string,go:()=>void)=>add(label,()=>setConfirm({label,go}));
   if (data) {
-    if (data.interrupted.length) {
-      add('上一轮中途断开，结果未知。旧执行停止前，它的目录写锁一直保留。');
+    if (data.automaticStop) {
+      add('系统正在核验原会话和作业。停止后自动接续，保留已有的暂停和取消决定。');
+    } else if (data.interrupted.length) {
+      add('缺少原会话或外部作业的停止依据。请核实进程和作业是否已经退出。');
       add('先核对文件、Git 和外部操作的实际状态。确认后只归还资源，需要继续时再恢复任务。');
       ask('确认旧执行已停止，保持暂停',()=>run(()=>api('task.confirm_stopped',{taskId,commandId:'cmd-'+randomUUID()})));
     }

@@ -66,9 +66,9 @@ function workspace(execution = 12, runtime = '') {
 }
 
 describe('a queued task behind a long sibling', () => {
-  it.each(['slot', 'directory', 'member', 'model'] as const)('starts once its %s is free', async (kind) => {
+  it.each(['slot', 'member', 'model'] as const)('starts once its %s is free', async (kind) => {
     const { org, store, task, runs, end, running } = workspace(kind === 'slot' ? 2 : 12);
-    const own = { repoWrite: kind === 'directory' };
+    const own = { repoWrite: false };
     store.createWave({ waveId: 'mine', goal: 'mine' });
     store.createWave({ waveId: 'other', goal: 'other' });
     task('long', 'mine', 'a', { repoWrite: false });
@@ -245,7 +245,7 @@ describe('a goal with a task whose outcome is unknown', () => {
   });
 
   it.each(['directory', 'member'] as const)(
-    'starts the next task at once once the user has cancelled the uncertain one and confirms its stop, when both need the same %s', async (shared) => {
+    'only waits for the cancelled execution to stop when reusing a member, sharing a %s', async (shared) => {
     const { org, user, store, task, end, runs, running, status, uncertain, settle, look } = workspace();
     const own = { repoWrite: shared === 'directory' };
     store.createWave({ waveId: 'w', goal: 'g' });
@@ -258,7 +258,8 @@ describe('a goal with a task whose outcome is unknown', () => {
     task('next', 'w', shared === 'member' ? 'a' : 'b', own);
     org.cancelTask('user:cli', 'cancel', 'lost');
     await look();
-    expect([...running.keys()]).toEqual(['long']);
+    if (shared === 'directory') await runs('next');
+    else expect([...running.keys()]).toEqual(['long']);
     const confirmed = performance.now();
     await settle();
     await runs('next');
@@ -282,12 +283,13 @@ describe('a goal with a task whose outcome is unknown', () => {
     await uncertain();
     task('next', 'w', shared === 'member' ? 'a' : 'b', own);
     await look();
-    expect([...running.keys()]).toEqual(['long']);
+    if (shared === 'directory') await runs('next');
+    else expect([...running.keys()]).toEqual(['long']);
     await settle();
     expect(store.getTask('lost')).toMatchObject({ status: 'ready', revision: 2 });
     await runs('lost');
     if (shared === 'member') {
-      // A member runs one turn at a time. Writers of one goal share the directory once nothing in it is uncertain.
+      // A member runs one turn at a time.
       expect([...running.keys()].sort()).toEqual(['long', 'lost']);
       await end('lost');
     }
@@ -320,3 +322,33 @@ describe('a goal with a task whose outcome is unknown', () => {
     expect(started).not.toContain('later');
   });
 });
+
+it.each(['none','pause','goal pause','cancel','cancel while running','goal cancel'])(
+  'rechecks a lost execution and resumes only eligible work (%s)',async action=>{
+    const {org,store,task,runs,end,status,uncertain,started}=workspace();
+    const {waveId}=store.createWave({waveId:'automatic',goal:'recover'});
+    task('lost',waveId,'a',{repoWrite:false});
+    const run=org.runWave(waveId);
+    await runs('lost');
+    if(action==='cancel while running')org.cancelTask('user:test','cancel','lost');
+    await end('lost','unknown');
+    await uncertain();
+    await run;
+    if(action==='cancel')org.cancelTask('user:test','cancel','lost');
+    if(action==='goal cancel')org.cancelWave('user:test','cancel',waveId);
+    if(action==='pause')org.waitGroupEngine.pauseTask('user:test','pause','lost');
+    if(action==='goal pause')org.controlGoal('user:test','pause',{action:'pause',waveId});
+    const [intent]=store.listExecutionIntents({status:'needs_reconciliation'});
+    expect(await org.reconciliationManager.check(intent!.intentId)).toBe('stopped');
+    expect(store.listExecutionIntents({status:'needs_reconciliation'})).toEqual([]);
+    if(action==='none'){
+      await runs('lost');
+      await end('lost');
+      await vi.waitFor(()=>expect(status('lost')).toBe('succeeded'));
+      expect(started).toEqual(['lost','lost']);
+    }else {
+      expect(status('lost')).toBe(action==='pause'?'paused':action==='goal pause'?'ready':'cancelled');
+      expect(store.goalControl(waveId).paused).toBe(action==='goal pause');
+      expect(started).toEqual(['lost']);
+    }
+  });

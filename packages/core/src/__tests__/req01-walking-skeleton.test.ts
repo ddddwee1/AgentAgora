@@ -188,21 +188,9 @@ describe('Phase 2 REQ-01 Walking Skeleton + Rules B / C2 / D', () => {
     expect(intent2.stopEvidence).toBe('unknown');
     expect(boot3.recoveredReconciliations).toEqual([intent2.intentId]);
 
-    // While nobody has confirmed that the turn stopped, a new writer MUST be blocked!
-    await expect(
-      env3.orch.dispatchTaskAttempt(
-        env3.orch.store.createTask({
-          taskId: 'task-intruder',
-          waveId: wave.waveId,
-          projectId: 'main',
-          title: 'Second writer on protected dir',
-          assignee: 'w1',
-          acceptanceCriteria: 'ok',
-          targetDir: projADir,
-        }).taskId,
-        { prompt: 'try write' },
-      ),
-    ).rejects.toThrow(DirectoryLockError);
+    // Administrative operations requiring exclusive access still see the interrupted attempt.
+    expect(() => env3.orch.lockManager.acquire({targetDir:projADir,attemptId:'admin',taskId:'admin',
+      holderAgentId:'w1',intentId:'admin'})).toThrow(DirectoryLockError);
 
     // Headless summary MUST return exit code 2 (needs_reconciliation) even if another required task failed!
     env3.orch.store.createTask({

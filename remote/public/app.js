@@ -211,7 +211,7 @@ for (const box of [$('modal'), $('confirm')]) {
 // ── Static Maps & Formatters ─────────────────────────────────────────────────
 const TASK_LABELS = {
   pending: '排队中', ready: '已派单', running: '执行中', waiting_dependency: '等待协作',
-  awaiting_human: '等答复', paused: '已暂停', needs_reconciliation: '待确认停止',
+  awaiting_human: '等答复', paused: '已暂停', needs_reconciliation: '核验停止中',
   succeeded: '已交付', failed: '失败', timed_out: '已超时',
   cancelled: '已取消',
 };
@@ -1233,6 +1233,10 @@ function stopReview(task, data) {
   if (!data.interrupted?.length) return;
   const {taskId, revision, stopTicket:ticket} = data;
   const attempts = data.interrupted.map(r => r.attemptId).join('、');
+  if (data.automaticStop) return keyed('stop:'+taskId, div('execRisk',
+    el('strong','','执行中断，正在自动核验原会话和作业'),
+    p('核实停止后自动接续，已暂停或取消的任务保持原状态。'),
+    el('small','',attempts)));
   const busy = pendingStop === taskId;
   const confirm = () => {
     if (pendingStop || detached || handoff || state.offline || selectedTask !== taskId ||
@@ -1252,11 +1256,11 @@ function stopReview(task, data) {
   const control = ticket && button(busy ? '核验中…' : '确认旧执行已停止', () =>
     confirmAction('确认旧执行已停止？', [
       briefTitle(task.title), name(task.assignee) + ' · ' + taskId, '本次核对 ' + attempts,
-      '请先核实有关进程、文件改动和外部作业。确认后将释放对应写锁和资源，任务不会自动恢复。',
+      '请先核实有关进程、文件改动和外部作业。手动确认后将归还资源，任务不会自动恢复。',
     ], confirm, '我已核对，确认停止', true), 'secondary', 'check');
   if (control) control.disabled = !!pendingStop || detached || handoff || !!state.offline || task.revision !== revision;
   return keyed('stop:'+taskId, div('execRisk',
-    el('strong','','执行中断，结果未知 · 保留写锁和资源'),
+    el('strong','','执行中断，缺少原会话或外部作业的停止依据'),
     ...data.interrupted.map(r => keyed(r.intentId, el('small','',r.attemptId+' · '+new Date(r.at).toLocaleTimeString('zh-CN',{hour12:false})))),
     control ? p('核对旧执行和外部作业已停止后再确认。需要继续时，请单独恢复任务。') :
       p('请在本机任务页按 x 确认，或运行 agora confirm-stopped '+taskId+'。'),
@@ -1444,7 +1448,7 @@ function executionBoard(goal,rows) {
     div('goalHead',tag(goal.label,goal.paused||goal.exceptions||goal.attention.length||goal.label==='失败'?'warn':'good'),
       el('small','',ago(goal.updated)+'更新'),gap(),goal.open&&div('row',goalButton(goal),cancelGoalButton(goal))),
     goal.paused&&p(goal.runningMembers?.length?'暂停新派发，仍在执行 · '+goal.runningMembers.map(name).join('、'):'暂停新派发，已保留任务进度。','warn'),
-    goal.paused&&goal.uncertainMembers?.length>0&&p('待确认停止 · '+goal.uncertainMembers.map(name).join('、'),'warn'),
+    goal.paused&&goal.uncertainMembers?.length>0&&p('核验停止中 · '+goal.uncertainMembers.map(name).join('、'),'warn'),
     el('h3','',goal.title),
     goal.criteria&&p('验收 · '+goal.criteria,'muted'),
     div('execMetrics',metric(goal.delivered+' / '+goal.total,'已交付'),metric(goal.active,'活跃成员'),

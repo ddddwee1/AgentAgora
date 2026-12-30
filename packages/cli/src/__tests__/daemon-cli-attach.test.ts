@@ -11,7 +11,7 @@ import {
   type AgentPrincipal,
   type PersistentWorkspaceEvent,
 } from '@agora/protocol';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { formatStatusLine, runCli } from '../index.js';
 
 function makePrincipal(
@@ -165,7 +165,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       const r130 = await captureCli(['resume', wCancel.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
       expect(r130.code).toBe(HEADLESS_EXIT_CODES.CANCELLED);
 
-      // 6. Exit code 2 (`needs_reconciliation`) + `agora reconcile` CLI unlocks it!
+      // 6. A confirmed clean interruption continues in the same headless run.
       const wRec = orch.store.createWave({ waveId: 'wave-rec', goal: 'Reconcile' });
       const tRec = orch.store.createTask({
         taskId: 'task-rec',
@@ -186,16 +186,13 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       orch.reconciliationManager.markNeedsReconciliation(intent.intentId, 'stopped_clean');
 
       const r2 = await captureCli(['resume', wRec.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
-      expect(r2.code).toBe(HEADLESS_EXIT_CODES.AWAITING_HUMAN);
-
-      // Confirmation frees the lease without restarting work.
-      const recCli = await captureCli(['confirm-stopped', tRec.taskId, '--command-id', 'cmd-cli-rec-1', '--socket', socketPath, '--workspace', 'ws-cli']);
-      expect(recCli.code, recCli.stderr).toBe(0);
+      expect(r2.code,r2.stderr).toBe(HEADLESS_EXIT_CODES.SUCCEEDED);
+      expect(orch.store.getTask(tRec.taskId)?.status).toBe('succeeded');
       expect(orch.store.getExecutionIntent(intent.intentId)?.status).toBe('reconciled');
       expect(orch.lockManager.inspect(projADir)).toBeNull();
 
-      // 7. An execution whose end nobody saw: `resume` asks the engine to stop it, settles it once, and a replay of the
-      //    same command changes nothing. Another command under the same id is refused.
+      // 7. Without a matching connection or a persisted group there is no automatic proof.
+      // A human attestation stays idempotent and requires a separate resume.
       const wUnk = orch.store.createWave({ waveId: 'wave-unk', goal: 'Public reconcile' });
       const tUnk = orch.store.createTask({
         taskId: 'task-unk',
@@ -213,6 +210,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         }),
       ).rejects.toThrow(SimulatedCrashError);
       const unkIntent = orch.store.listExecutionIntents({ taskId: tUnk.taskId })[0]!;
+      orch.store.updateExecutionIntent(unkIntent.intentId,{connectionInstanceId:'lost-connection'});
       orch.reconciliationManager.markNeedsReconciliation(unkIntent.intentId, 'unknown');
       const r2b = await captureCli(['resume', wUnk.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
       expect(r2b.code).toBe(HEADLESS_EXIT_CODES.AWAITING_HUMAN);
@@ -529,7 +527,45 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
     }
   });
 
-  it('aggregates reconciliation_protected directory locks across workspaces on Daemon restart so a second workspace cannot write until reconciled', async () => {
+  it.each(['headless','background'])('automatically verifies the original connection and continues once through a fresh one (%s)',async mode=>{
+    const clock=new ManualClock(1_700_000_000_000);
+    const connections:string[]=[];
+    const engine=new ScriptedMockAdapter({onTurn:async ctx=>{
+      connections.push(ctx.connectionInstanceId);
+      const fields={hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:clock.now()};
+      if (connections.length===1) ctx.emit({...fields,type:'turn.failed',code:'UNKNOWN',message:'lost',
+        executionOutcomeUnknown:true,retriable:false});
+      else ctx.emit({...fields,type:'turn.completed',finalText:'verified',report:{}});
+    }});
+    const org=new AgoraOrchestrator({workspaceId:'auto',dbPath,clock,providers:{'scripted-mock':engine}});
+    org.registerAgent(makePrincipal('auto','w1','worker','main',tempDir),{engineKind:'scripted-mock'});
+    const daemon=new AgoraDaemonServer({socketPath});
+    daemon.registerWorkspace(org);
+    await daemon.start();
+    try {
+      const {store}=org;
+      store.upsertProject({projectId:'main',name:'Main',rootDir:tempDir});
+      const {waveId}=store.createWave({goal:'resume unpaused work'});
+      const {taskId}=store.createTask({waveId,assignee:'w1',projectId:'main',title:'execute',acceptanceCriteria:'ok',targetDir:tempDir});
+      if (mode==='background') {
+        await org.dispatchTaskAttempt(taskId,{prompt:'work'});
+        expect(org.reconciliationManager.canVerify(store.listExecutionIntents({status:'needs_reconciliation'})[0]!)).toBe(true);
+        org.beginUpgrade();
+        expect(store.listExecutionIntents({status:'needs_reconciliation'})).toHaveLength(1);
+        org.cancelUpgrade();
+      } else {
+        expect(await org.runWave(waveId)).toMatchObject({status:'succeeded',pendingReconciliations:[]});
+      }
+      await vi.waitFor(()=>expect(store.getTask(taskId)).toMatchObject({status:'succeeded',revision:2}),{timeout:4000});
+      expect(new Set(connections).size).toBe(2);
+      expect(store.listAttempts(taskId).map(a=>a.status)).toEqual(['cancelled','succeeded']);
+      expect(store.listDirectoryLocks()).toEqual([]);
+      expect(store.listExecutionIntents({status:'needs_reconciliation'})).toEqual([]);
+      expect(store.listEventsAfter(0).filter(e=>e.eventType==='reconciliation.completed')).toHaveLength(1);
+    }finally{await daemon.stop();await org.shutdown();}
+  });
+
+  it('keeps recovered records visible across workspaces without blocking another writer', async () => {
     const clock = new ManualClock(1_700_000_000_000);
     const sharedDir = join(tempDir, 'shared-repo');
     const dbA = join(tempDir, 'ws-a.sqlite');
@@ -606,17 +642,12 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
         targetDir: sharedDir,
       });
 
-      // ws-b MUST see ws-a's recovered reconciliation_protected lock and refuse to write!
       expect(orchB.lockManager.inspect(sharedDir)?.status).toBe('reconciliation_protected');
-      await expect(orchB.dispatchTaskAttempt('t-b', { prompt: 'write-b' })).rejects.toMatchObject({
-        code: 'RECONCILIATION_PROTECTED',
-      });
-
-      // After reconciling ws-a's intent, sharedDir unlocks globally and ws-b succeeds cleanly!
-      await orchA2.reconciliationManager.confirmStopped(formatUserActorKey('op'), 'cmd-obs', 't-a');
-
       const resB = await orchB.dispatchTaskAttempt('t-b', { prompt: 'write-b-now' });
       expect(resB.terminalEvent.type).toBe('turn.completed');
+      expect(orchB.lockManager.inspect(sharedDir)?.taskId).toBe('t-a');
+      await orchA2.reconciliationManager.confirmStopped(formatUserActorKey('op'), 'cmd-obs', 't-a');
+      expect(orchB.lockManager.inspect(sharedDir)).toBeNull();
     } finally {
       await daemon.stop();
       await orchA2.shutdown();

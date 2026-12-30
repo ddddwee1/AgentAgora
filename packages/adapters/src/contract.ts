@@ -26,6 +26,8 @@ export interface OpenSessionInput {
 }
 
 export interface OpenSessionResult {
+  /** Dedicated local engine group. Used only to check for survivors after a lost connection. */
+  readonly processGroupId?: number;
   readonly confirmedModel?: string;
   readonly nativeSessionId: string;
   readonly connectionInstanceId: string;

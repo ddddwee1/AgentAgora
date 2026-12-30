@@ -1467,7 +1467,7 @@ it('runs two writers inside the same directory with separate leases',async()=>{
   expect(store.listDirectoryLocks()).toHaveLength(0);
 });
 
-it('serializes parent and child scopes while allowing a scratch peer',async()=>{
+it('runs parent, child and scratch tasks together and tells writers about overlap',async()=>{
   const a=await setup();
   let release!:()=>void;
   const gate=new Promise<void>(ok=>{release=ok;});
@@ -1483,14 +1483,12 @@ it('serializes parent and child scopes while allowing a scratch peer',async()=>{
     a.handoff('chief',{action:'delegate',agent:'probe',repoWrite:false,text:'test'});
   });
   try{
-    await vi.waitFor(()=>expect(a.turns.mock.calls.length).toBe(2),{timeout:3000});
+    await vi.waitFor(()=>expect(a.turns.mock.calls.length).toBe(3),{timeout:3000});
     const snap=a.org.buildWorkspaceSnapshot('refresh');
     expect(snap.tasks.find(t=>t.assignee==='main/probe')).toMatchObject({status:'running',repoWrite:false});
-    const locks=store.listDirectoryLocks();
-    expect(locks).toHaveLength(1);
-    const queued=snap.tasks.filter(t=>t.status==='ready');
-    expect(queued).toHaveLength(1);
-    expect(queued[0]!.queueReason).toBe('等待 '+locks[0]!.holderAgentId+' 释放目录写锁');
+    expect(store.listDirectoryLocks()).toHaveLength(2);
+    expect(snap.tasks.filter(t=>t.status==='ready')).toHaveLength(0);
+    expect(a.turns.mock.calls.some(([c])=>c.prompt.includes('写入范围可能重叠'))).toBe(true);
   }finally{release();}
   expect((await result).code).toBe(0);
   expect(store.listDirectoryLocks()).toHaveLength(0);

@@ -17,7 +17,7 @@ type CommitBase = { readonly head?: string; readonly branch?: string };
 /** Git in the project directories: which repositories count, what changed there, and commits of named files. */
 export class ProjectGit {
   /** The last commit queued in each checkout. */
-  private readonly commits = new Map<string, Promise<unknown>>();
+  private static readonly commits = new Map<string, Promise<unknown>>();
   /** Commits that Git makes now. */
   private readonly working = new Set<Promise<unknown>>();
   private stopping = false;
@@ -64,10 +64,10 @@ export class ProjectGit {
    */
   private async inTurn<T>(cwd: string, work: () => Promise<T>): Promise<T> {
     const key = await probeGitAsync(cwd, ['rev-parse', '--show-toplevel']) ?? resolve(cwd);
-    const run = (this.commits.get(key) ?? Promise.resolve()).then(work, work);
+    const run = (ProjectGit.commits.get(key) ?? Promise.resolve()).then(work, work);
     const settled = run.then(() => undefined, () => undefined);
-    this.commits.set(key, settled);
-    void settled.then(() => { if (this.commits.get(key) === settled) this.commits.delete(key); });
+    ProjectGit.commits.set(key, settled);
+    void settled.then(() => { if (ProjectGit.commits.get(key) === settled) ProjectGit.commits.delete(key); });
     return run;
   }
 

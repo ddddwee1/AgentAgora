@@ -178,7 +178,7 @@ export class SessionRegistry {
     void Promise.allSettled(executions.map(e => e.settledPromise)).finally(() => cancelling.delete(id));
   }
 
-  /** An engine that ignores the interrupt would hold its member and write lock forever. Its exit proves the stop instead. */
+  /** An engine that ignores the interrupt would hold its member and resources forever. Its exit proves the stop instead. */
   private async closeUnresponsive(exec: ActiveCoordinationExecution & Pick<Partial<ActiveTaskExecution>, 'settling'>) {
     const { hostSessionId } = exec;
     const bound = this.boundSessions.get(hostSessionId);
@@ -216,6 +216,10 @@ export class SessionRegistry {
     return null;
   }
 
+  ownsExecution(intent:ExecutionIntent) {
+    return !!this.findOwnedBoundSession(intent);
+  }
+
   isHostSessionTaintedByReconciliation(hostSessionId: string): boolean {
     if (this.closingHostSessions.has(hostSessionId)) return true;
     const bound = this.boundSessions.get(hostSessionId);
@@ -243,7 +247,7 @@ export class SessionRegistry {
     if (!bound) return null;
     const { hostSessionId } = bound;
     // Another turn of the member is at work in this session. It is never ended for the sake of an old one.
-    if (this.isHostSessionBusy(hostSessionId)) return 'running';
+    if (this.isHostSessionBusy(hostSessionId) || this.closingHostSessions.has(hostSessionId)) return 'running';
     // No turn may start here until the engine is gone.
     this.closingHostSessions.add(hostSessionId);
     try {
@@ -282,7 +286,7 @@ export class SessionRegistry {
     const canonicalDesiredCwd = canonicalCwd(desiredCwd);
     // Every member runs directly on the host with the user's account permissions so devices such as NPU/GPU,
     // conda, Docker and SSH work without namespace isolation. `scopeDir` and `repoWrite: false` still set cwd,
-    // write locks, commit bounds and prompt instructions.
+    // write scopes, commit bounds and prompt instructions.
     const narrowedScope = !scratch && canonicalDesiredCwd !== canonicalCwd(source);
 
     const coordinatingChief = task && freshPrincipal.role === 'chief' && !task.targetDir && task.repoWrite !== false &&
@@ -296,14 +300,14 @@ export class SessionRegistry {
       roleInstructions(freshPrincipal, binding.systemPrompt),
       contextTaskId && '同目标成员可直接群发 message、讨论、分工和复验。重大缺陷先止损，通知受影响成员并同步 Chief，不必等批次结束。可以接受同伴的收尾建议或说明为何不受影响。同伴不能解除用户暂停。用户要求收尾时优先于原验收，立刻停止开新批次，只保留必要写入。用 checkpoint 加 text 保存断点、证据、版本、作业状态和下一步，随后立即结束本轮。可用 wakeBy 约定唤醒人，或 agent 提议移交，接手方核对后使用 accept 或 decline。长作业使用 job 异步管理。多设备用 resources 或 resourceType 和 count，遵守实际分配。不要轮询。',
       contextTaskId && '任务中进度不算交付。未完请在本轮继续做，确需换轮用 agora_collaborate(action=continue,text=下一步)，受阻用 blocked 提问，先由委派人答复。涉及用户决策或授权须逐级询问，不能代替用户同意。taskIds 仅确认派单。只有 agora_context(view=tasks) 返回 phase=running 才能报告已启动。显式 required:true 等待必需结果，默认不等待。',
-      '需要合并等待时用 wait 加 taskIds。复用同版本调查、构建和检查，复审聚焦改动与遗留风险。共享资源按需声明，别名勿含敏感信息。按文件分工，共用文件先约定一人整合。scopeDir 相同可并行，父子目录排队。远端实验和临时构建传 repoWrite:false，省略 scopeDir。',
+      '需要合并等待时用 wait 加 taskIds。复用同版本调查、构建和检查，复审聚焦改动与遗留风险。共享资源按需声明，别名勿含敏感信息。目录范围重叠也会并行。自行核对 Git 状态和并行改动，按文件分工，共用文件先约定一人整合，写入前复查最新内容。远端实验和临时构建传 repoWrite:false，省略 scopeDir。',
       binding.engineKind==='agy-acp' && '下文的 agora_ 工具名是简称。调用时使用当前工具列表里的完整名称（含 MCP 前缀），例如 mcp_agora_agora_collaborate。',
       task && writeDir &&
         '授权本地提交用 agora_commit，直接列文件，无需 git add。已获授权并逐项核对本轮前的改动时加 includeExisting:true。不得夹带无关改动。子仓库用 scopeDir 指到仓库根目录。',
       task?.helper?.focusDir && '关注目录 '+JSON.stringify(task.helper.focusDir)+'。',
       task?.helper?.reviewOf && '独立评审材料 '+JSON.stringify(task.helper.reviewOf)+'。请用 agora_context 读取此 evidenceRef 并复核实际版本。',
       coordinatingChief &&
-        '本轮仅协调，无仓库锁。可以委派写入，亲自改仓时用 continue 加 repoWrite:true 切换下一轮，汇总用 false。',
+        '本轮仅协调，不写仓库。可以委派写入，亲自改仓时用 continue 加 repoWrite:true 切换下一轮，汇总用 false。',
       scratch && '当前目录是本任务专属临时目录，脚本与构建放在这里，任务结束自动清理。源码根目录 ' + JSON.stringify(source) + ' 只供查阅，项目约定见其中的 AGENTS.md 或 CLAUDE.md。可按用户授权执行远端操作。不得修改本地项目、提交、推送或向下授予仓库写权限。',
       contextTaskId && '分工只写目标、范围、验收和材料引用。实现者可直接邀同伴 review，发现问题用 message 尽早反馈，修复后用 followUp 指向上次任务复核增量，分歧才请负责人裁决。复用可核实的构建和测量，先小样对照，再完整验收。部分克隆先用 git --no-lazy-fetch show --no-patch 核对提交摘要，按需获取差异。长命令合批，避免轮询。交付先简述结论、变更、证据与遗留问题，长报告按需引用。',
       contextTaskId && '完成工作后用 agora_collaborate 的 report 提交 text 正文，assessment 数组填写 passed、failed、unverified 或 deferred，evidenceRefs 可引用可读的报告。进度、暂停和问题无需交付。',

@@ -437,7 +437,7 @@ export class RemoteSession {
           reply(true, result.status === 'paused' ? '已确认停止，任务保持暂停' : '已确认停止，未启动新执行');
         } catch (error) {
           const code = (error as NodeJS.ErrnoException).code;
-          reply(false, code === 'STILL_RUNNING' ? '旧执行仍在运行，写锁保留。请等它结束后再确认' :
+          reply(false, code === 'STILL_RUNNING' ? '旧执行仍在运行，系统会自动复查' :
             code === 'STALE_CONFIRMATION' || code === 'NOTHING_TO_CONFIRM' ? '待确认的执行已变化，请重新核对' :
               '未能确认停止，请刷新任务核对状态');
         }

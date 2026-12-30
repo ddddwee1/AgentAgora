@@ -28,8 +28,11 @@ function assertAvailable(dir: string, holder: DirectoryLockRecord | null) {
     'Directory "' + dir + '" is ' + reason + ' in workspace "' + workspaceId + '" (writeGeneration=' + writeGeneration + ')');
 }
 
-/** Index every recovered holder by physical directory. Protected locks take priority across workspaces. */
+type Writer = {readonly targetDir:string|null; sharedCheckout?:boolean};
+
+/** Shared model writers are observed, never serialized. Administrative operations can still require exclusive access. */
 export class GlobalDirectoryLockCoordinator {
+  readonly writers = new Set<Writer>();
   private readonly holders = new Map<string, Map<string, DirectoryLockRecord>>();
   private readonly unlockListeners = new Set<(canonicalDir: string) => void>();
 
@@ -37,17 +40,17 @@ export class GlobalDirectoryLockCoordinator {
     return `${lock.workspaceId}:${lock.intentId}:${lock.writeGeneration}`;
   }
 
-  inspect(targetDir: string, compatible?: (lock:DirectoryLockRecord)=>boolean): DirectoryLockRecord | null {
+  overlapping(targetDir: string) {
     const dir = canonicalizeDir(targetDir);
-    let match: DirectoryLockRecord | null = null;
-    for (const [root, bucket] of this.holders) {
-      if (!overlaps(dir, root)) continue;
-      for (const lock of bucket.values()) {
-        if (lock.status === 'reconciliation_protected') return lock;
-        if (!compatible?.(lock)) match ??= lock;
-      }
-    }
-    return match;
+    const found: DirectoryLockRecord[] = [];
+    for (const [root, bucket] of this.holders)
+      if (overlaps(dir, root)) found.push(...bucket.values());
+    return found;
+  }
+
+  inspect(targetDir: string): DirectoryLockRecord | null {
+    const matches = this.overlapping(targetDir);
+    return matches.find(lock => lock.status === 'reconciliation_protected') ?? matches[0] ?? null;
   }
 
   registerRecoveredLock(lock: DirectoryLockRecord): void {
@@ -61,9 +64,9 @@ export class GlobalDirectoryLockCoordinator {
     this.holders.set(dir, bucket);
   }
 
-  tryAcquire(lock: DirectoryLockRecord, compatible?: (held:DirectoryLockRecord)=>boolean): void {
+  tryAcquire(lock: DirectoryLockRecord, shared = false): void {
     const canonical = canonicalizeDir(lock.targetDir);
-    assertAvailable(resolve(lock.targetDir), this.inspect(canonical,compatible));
+    if (!shared) assertAvailable(resolve(lock.targetDir), this.inspect(canonical));
     this.record(canonical, lock);
   }
 
@@ -113,6 +116,7 @@ export interface LockWaiter {
 
 /** Fence persistent write locks by generation and notify local and global waiters only after commit. */
 export class DirectoryWriteLockManager {
+  private readonly localWriters = new Set<Writer>();
   private readonly waiters = new Map<string, LockWaiter[]>();
   private readonly unlockListeners = new Set<(dir: string) => void>();
   private globalCoordinator: GlobalDirectoryLockCoordinator | null = null;
@@ -120,7 +124,7 @@ export class DirectoryWriteLockManager {
 
   constructor(private readonly store: WorkspaceStateStore, private readonly clock: Clock = SystemClock) {}
 
-  /** Attaches a Daemon-wide coordinator so physical directories are mutually exclusive across all workspaces. */
+  /** Share writer observations and administrative reservations across the daemon. */
   attachGlobalCoordinator(coordinator: GlobalDirectoryLockCoordinator): void {
     if (this.globalCoordinator === coordinator) return;
     this.detachGlobalListener?.();
@@ -228,13 +232,15 @@ export class DirectoryWriteLockManager {
     return false;
   }
 
-  /** Acquire local and daemon-wide ownership atomically. */
+  /** Each attempt gets a generation for cleanup and Git attribution, even when other members write here. */
   acquire(input: AcquireLockInput, shared = false): DirectoryLockRecord {
     const normalized = resolve(input.targetDir);
     return this.store.transaction(() => {
-      if(this.pendingDirectory(normalized))throw new DirectoryLockError('RECONCILIATION_PROTECTED',normalized,'归档前有未确认停止的写入');
-      const requester=shared ? input.taskId : undefined;
-      if (!this.globalCoordinator) assertAvailable(normalized, this.inspect(normalized,requester));
+      if (!shared) {
+        if (this.pendingDirectory(normalized))
+          throw new DirectoryLockError('RECONCILIATION_PROTECTED',normalized,'归档前有未确认停止的写入');
+        if (!this.globalCoordinator) assertAvailable(normalized, this.inspect(normalized));
+      }
       const writeGeneration = this.store.nextDirectoryWriteGeneration(normalized);
       const now = this.clock.now();
       const record: DirectoryLockRecord = {
@@ -247,7 +253,7 @@ export class DirectoryWriteLockManager {
         updatedAt: now,
       };
       if (this.globalCoordinator) {
-        this.globalCoordinator.tryAcquire(record,this.compatible(normalized,requester));
+        this.globalCoordinator.tryAcquire(record,shared);
         this.store.onRollback(() => {
           this.globalCoordinator?.release(normalized, this.store.workspaceId, writeGeneration, input.intentId);
         });
@@ -258,36 +264,41 @@ export class DirectoryWriteLockManager {
     });
   }
 
-  // scopeDir limits where a member may write. Ordinary attempts in the same
-  // goal share the exact physical directory; the goal's Chief task never blocks
-  // or waits behind its own goal's active writers so orchestration and resumes
-  // stay responsive while workers hold subdirectory locks.
-  private compatible(dir:string, requester?:string) {
-    if (!requester || !this.store.getSetting('root')) return;
-    const task=this.store.getTask(requester);
-    if (!task) return;
-    const root=canonicalizeDir(dir);
-    const isChief=(t:{readonly taskId:string;readonly assignee:string})=>
-      this.store.getSetting('chiefTask:'+t.taskId)===true ||
-      this.store.getPrincipal(t.assignee)?.role==='chief';
-    const requesterIsChief=isChief(task);
-    return (lock:DirectoryLockRecord)=>{
-      if (lock.status!=='held' || lock.workspaceId!==this.store.workspaceId || lock.taskId===requester) return false;
-      if(this.store.getSetting('jobWait:'+lock.attemptId))return false;
-      const holder=this.store.getTask(lock.taskId);
-      if (!holder || holder.waveId!==task.waveId || this.store.getAttempt(lock.attemptId)?.status!=='running') return false;
-      return canonicalizeDir(lock.targetDir)===root || requesterIsChief || isChief(holder);
-    };
+  private overlapping(targetDir:string) {
+    if (this.globalCoordinator) return this.globalCoordinator.overlapping(targetDir);
+    const dir = canonicalizeDir(targetDir);
+    return this.store.listDirectoryLocks().filter(l => overlaps(dir, canonicalizeDir(l.targetDir)));
   }
 
-  inspect(targetDir: string, requester?:string): DirectoryLockRecord | null {
-    const compatible=this.compatible(targetDir,requester);
-    if (this.globalCoordinator) return this.globalCoordinator.inspect(targetDir,compatible);
-    const locks = this.store.listDirectoryLocks();
-    if (!locks.length) return null;
-    const dir = canonicalizeDir(targetDir);
-    const matches = locks.filter(lock => overlaps(dir, canonicalizeDir(lock.targetDir)) && !compatible?.(lock));
+  inspect(targetDir: string): DirectoryLockRecord | null {
+    const matches = this.overlapping(targetDir);
     return matches.find(lock => lock.status === 'reconciliation_protected') ?? matches[0] ?? null;
+  }
+
+  // Remember the overlap on both attempts even if one finishes first. A checkout
+  // diff from that interval cannot be attributed to either member individually.
+  observeWriter(writer:Writer) {
+    const writers = this.globalCoordinator?.writers ?? this.localWriters;
+    if (writer.targetDir) for (const other of writers) {
+      if (other.targetDir && directoriesOverlap(writer.targetDir, other.targetDir))
+        writer.sharedCheckout = other.sharedCheckout = true;
+    }
+    writers.add(writer);
+    return () => writers.delete(writer);
+  }
+
+  writingHint(dir:string, attemptId?:string) {
+    const local = [], foreign = new Set<string>();
+    for (const lock of this.overlapping(dir)) {
+      if (lock.workspaceId !== this.store.workspaceId) foreign.add(lock.workspaceId);
+      else if (lock.attemptId !== attemptId)
+        local.push({agent:lock.holderAgentId,taskId:lock.taskId,dir:lock.targetDir,
+          ...(lock.status==='reconciliation_protected' && {interrupted:true})});
+    }
+    const archived = this.pendingDirectory(dir);
+    if (!local.length && !foreign.size && !archived) return '';
+    return '\n写入范围可能重叠。先核对文件现状，与同伴约定分工，同一文件协商由一人整合，不覆盖已有改动。'+
+      JSON.stringify({members:local,otherWorkspaces:foreign.size,archived});
   }
 
   /** Upgrades a held lock to `reconciliation_protected` when stop state is unknown or partial writes exist. */
