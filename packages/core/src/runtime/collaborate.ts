@@ -109,14 +109,14 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         args.waveId!==undefined && (typeof args.waveId!=='string'||!args.waveId))invalid('INVALID_TARGET','请明确指定目标与一名任务接收人');
     if (members.some(m=>m.agentId===actor.agentId)) invalid('INVALID_MEMBERS','请选择其他成员');
     const receipts=members.map(m=>{
-      // Read while idle, a message reaches the others at their next turn. It wakes nobody, so that no two idle members
-      // keep each other busy.
-      const {message}=org.sendChannelMessage({ fromActor:actorKey,toAgentId:m.agentId,
+      // A member reading its inbox can steer a busy peer, but must not wake
+      // another idle reader and start an endless exchange.
+      const {message,mode}=org.sendChannelMessage({ fromActor:actorKey,toAgentId:m.agentId,
         scopeId:m.role==='chief'?'root':'project:'+m.projectId,body,contact:!org.chatOf(actor.agentId)?.contact,
         waveId:args.waveId as string|undefined,targetTaskId:args.taskId as string|undefined,expectedRecipientGeneration:m.generation,caller:actor });
-      return {agent:m.agentId,messageId:message.messageId};
+      return {agent:m.agentId,messageId:message.messageId,mode};
     });
-    return { agents:members.map(m=>m.agentId), queued:true,receipts };
+    return { agents:members.map(m=>m.agentId), queued:receipts.some(r=>r.mode==='queue'),receipts };
   };
   if (!active) {
     if (action==='accept' || action==='decline' || action==='resume') return decideOutside(org,actor,commandId,args,action);

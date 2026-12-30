@@ -312,7 +312,11 @@ export async function launchTui(options: StartOrgTreeTuiOptions,
       stdout: value => {
         if (reported) return; // The Chief transcript carries this operator receipt, even on reconnect.
         const receipt = commandReceipt(args, value, target);
-        if (intervention) feedback = receipt;
+        // A separate local "pending" note would outlive the live receipt under
+        // the user's message. Remote still needs a response for its outbox.
+        if (intervention) {
+          if (operator || args.includes('--json') || !attached.snapshot.messageReceipts) feedback = receipt;
+        }
         else if (receipt && !closed) store?.note(target, receipt, waveReceipt,local);
       },
       stderr: value => { if (!unsent) output(value); },

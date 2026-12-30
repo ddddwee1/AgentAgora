@@ -638,7 +638,7 @@ export class AgoraOrchestrator {
     readonly targetTaskId?:string;
     readonly waveId?:string;
     readonly contact?:boolean;
-  }): { readonly message: ChannelMessage; readonly delivery: InboxDeliveryRecord } {
+  }): { readonly message: ChannelMessage; readonly delivery: InboxDeliveryRecord; readonly mode: 'steer' | 'queue' } {
     return this.store.transaction(() => {
       const { fromActor, scopeId, body, toAgentId } = params;
       const sender = fromActor.startsWith('agent:') ? fromActor.slice('agent:'.length) : undefined;
@@ -670,61 +670,70 @@ export class AgoraOrchestrator {
       if(selected && ['failed','succeeded','cancelled','timed_out'].includes(selected.status))deny('任务已结束，可直接给成员留言');
       const receiver=target && [...this.sessions.activeTaskExecutions.values()].find(e=>e.taskId===target.taskId);
       const sourceWave=target?.waveId??scoped;
+      // A conversation can have no goal yet. During a contact turn, only goals
+      // from messages already being read there may send scoped follow-ups.
+      const turn = target ? receiver : [...this.sessions.activeCoordinationExecutions.values()].find(e =>
+        e.agentId === toAgentId && (!sourceWave || e.waveId === sourceWave ||
+          this.conversations.get(toAgentId)?.waveId === sourceWave ||
+          this.turnMessages(toAgentId).some(m => m.wave === sourceWave)));
+      const steerTurn = turn?.turnDispatched && !turn.abortController.signal.aborted && !receiver?.settling && !receiver?.waitingJob &&
+        (turn.scopes ?? recipient.allowedScopes).includes(scopeId) && (turn.principalGeneration ?? recipient.generation) === recipient.generation
+        ? turn.turnId : undefined;
       const standalone=!!params.contact && !target && (!!scoped || !this.isAgentBusy(toAgentId));
       const message = this.store.appendChannelMessage({ scopeId, fromActor, toActor: formatAgentActorKey(toAgentId), body,
-        metadata: { ...(standalone && {standalone:true}), ...(sourceWave && {sourceWave}), ...(target && {targetTask:target.taskId,
+        metadata: { ...(steerTurn && {steerTurn}), ...(standalone && {standalone:true}), ...(sourceWave && {sourceWave}), ...(target && {targetTask:target.taskId,
           targetWave:target.waveId,targetRevision:target.revision,targetAttempt:receiver?.attemptId}) } });
       const delivery = this.store.enqueueInboxDelivery({ messageId: message.messageId, recipientAgentId: toAgentId,
         generation: recipient.generation, scope: scopeId, body });
       // MCP replies must not wait for the receiving turn (AGY may acknowledge
       // only at its end). A rollback or idempotent replay never sends a steer.
-      if(standalone)this.store.onAfterCommit(()=>this.notifyWaveWakeups());
-      else if(caller && sourceWave) this.store.onAfterCommit(() => {
-        // The message stays in the inbox. The member reads it at its next turn.
-        // A task without a turn under way: its member hears the words in its own session once it is free.
-        if (target && !receiver) return this.notifyWaveWakeups();
-        void this.steerDelivery(this.store.instruction(delivery),sourceWave).catch(logFailure('delivery','消息没能转入进行中的轮次'));
+      if(caller && steerTurn) this.store.onAfterCommit(() => {
+        void this.steerDelivery(this.store.instruction(delivery)).catch(logFailure('delivery','消息没能转入进行中的轮次'));
       });
-      return { message, delivery };
+      else if (standalone || (target && !steerTurn)) this.store.onAfterCommit(()=>this.notifyWaveWakeups());
+      return { message, delivery, mode:steerTurn?'steer':'queue' };
     });
   }
 
   /** The user writes to a member that is busy: the words go into its turn under way, or wait for its next one. */
   async intervene(actor: ActorKey, agentId: string, text: string):Promise<{
-    agentId:string;messageId:string;status:'pending'|'accepted'|'unknown'|'next_turn';outcomeNote?:string;answer?:string;
+    agentId:string;messageId:string;mode:'steer'|'queue';status:'pending'|'accepted'|'unknown'|'next_turn';outcomeNote?:string;answer?:string;
   }> {
     const target = this.store.getPrincipal(agentId);
     if (!target?.active || !text.trim()) invalid('INVALID_MESSAGE', 'Choose an active member and enter a message');
     const targetScope = target.projectId ? 'project:' + target.projectId : 'root';
     const body = '[human_override] ' + text;
-    const {delivery} = this.sendChannelMessage({
+    const {delivery,message,mode} = this.sendChannelMessage({
       scopeId: targetScope, fromActor:actor, toAgentId:agentId, body,contact:true, expectedRecipientGeneration:target.generation,
     });
-    const meta=this.store.message(delivery.messageId)?.metadata;
-    if(meta?.standalone)return {agentId,messageId:delivery.messageId,status:'pending'};
-    if(meta?.targetTask && !meta.targetAttempt)
-      return {agentId,messageId:delivery.messageId,status:'next_turn'};
+    if (mode === 'queue') {
+      this.store.appendEvent('inbox.steer_changed', {agentId, messageId:message.messageId});
+      return {agentId,messageId:message.messageId,mode,status:message.metadata.standalone?'pending':'next_turn'};
+    }
     const pending=this.steerDelivery(delivery);
     // An AGY acknowledgement may take as long as the underlying command.
     // Keep tracking it in the background, without blocking the user's receipt.
-    return Promise.race([pending,new Promise<{agentId:string;messageId:string;status:'pending'}>(resolve=>{
+    const reply = await Promise.race([pending,new Promise<{agentId:string;messageId:string;status:'pending'}>(resolve=>{
       const timer=setTimeout(()=>resolve({agentId,messageId:delivery.messageId,status:'pending'}),350).unref();
       void pending.then(()=>clearTimeout(timer),()=>clearTimeout(timer));
     })]);
+    return {...reply, mode:reply.status === 'next_turn' ? 'queue' : 'steer'};
   }
 
-  private async steerDelivery(d: InboxDeliveryRecord, sourceWave?: string): Promise<{
+  private async steerDelivery(d: InboxDeliveryRecord): Promise<{
     agentId: string; messageId: string; status:'accepted'|'unknown'|'next_turn'; outcomeNote?:string;
   }> {
     const {recipientAgentId:agentId,messageId,scope,generation}=d;
     const recipient=this.store.getPrincipal(agentId);
-    const targetAttempt=this.store.message(messageId)?.metadata?.targetAttempt;
-    const exec=[...this.sessions.activeTaskExecutions.values(),...this.sessions.activeCoordinationExecutions.values()]
-      .find(turn=>(!targetAttempt || ('attemptId' in turn && turn.attemptId===targetAttempt)) && turn.agentId===agentId && turn.turnDispatched && !turn.abortController.signal.aborted &&
-        (!sourceWave || (turn.waveId===sourceWave && 'taskId' in turn && !('settling' in turn && turn.settling))));
+    // Commit callbacks may find a new turn on the same host. Never redirect a
+    // live message to that turn, even when the principal generation is unchanged.
+    const meta=this.store.message(messageId)?.metadata;
+    const exec=typeof meta?.targetAttempt==='string' ? this.sessions.activeTaskExecutions.get(meta.targetAttempt) :
+      typeof meta?.steerTurn==='string' ? this.sessions.activeCoordinationExecutions.get(meta.steerTurn) : undefined;
     const receipt={agentId,messageId};
     const queued={...receipt,status:'next_turn' as const};
-    if (!exec || ('settling' in exec && exec.settling) || !recipient?.active || recipient.generation!==generation ||
+    if (!exec || exec.turnId!==meta?.steerTurn || exec.agentId!==agentId || !exec.turnDispatched ||
+        exec.abortController.signal.aborted || ('settling' in exec && exec.settling) || !recipient?.active || recipient.generation!==generation ||
         (exec.principalGeneration??recipient.generation)!==generation ||
         !this.canPrincipalReceiveScope(recipient,scope) || !(exec.scopes??recipient.allowedScopes).includes(scope)) return queued;
     // A task that waits for its job has no turn to steer into. Its member hears the words in its own session once it is free.
@@ -736,11 +745,11 @@ export class AgoraOrchestrator {
     const pending='steer-pending:'+exec.turnId;
     const target={messageId,recipientAgentId:agentId};
     const attemptId='attemptId' in exec && typeof exec.attemptId==='string' ? exec.attemptId : undefined;
-    const update=()=>this.store.appendEvent('inbox.steer_changed',{agentId,attemptId});
+    const update=()=>this.store.appendEvent('inbox.steer_changed',{agentId,attemptId,messageId});
     const leased=this.store.transaction(()=>{
       const lease=this.store.leaseSpecificInboxDelivery({...target,scope,generation,turnLease:pending,
         leaseAttemptId:attemptId??'coord:'+exec.turnId});
-      if (lease && attemptId) update();
+      if (lease) update();
       return lease;
     });
     if (!leased) return queued;
@@ -769,8 +778,8 @@ export class AgoraOrchestrator {
         this.store.promoteInboxDeliveryLease({...target,fromTurnLease:pending,toTurnLease:accepted?exec.turnId:pending,
           nextStatus,outcomeNote:nextStatus==='unknown'?note:null});
       }
+      update();
       if (attemptId) {
-        update();
         this.store.appendEvent('task.message',{taskId:this.store.getAttempt(attemptId)?.taskId,attemptId,
           agentId,messageId,state:result});
       }

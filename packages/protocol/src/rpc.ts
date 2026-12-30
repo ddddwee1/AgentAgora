@@ -91,6 +91,15 @@ export const TurnFinalOutputSummarySchema = z.object({
 });
 export type TurnFinalOutputSummary = z.infer<typeof TurnFinalOutputSummarySchema>;
 
+export const MessageReceiptSchema = z.object({
+  ...nonempty('messageId', 'agentId'),
+  workspaceSeq: z.number().int().positive(),
+  mode: z.enum(['steer','queue']).optional(),
+  status: z.enum(['queued', 'steering', 'sending', 'accepted', 'confirmed', 'unknown']),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type MessageReceipt = z.infer<typeof MessageReceiptSchema>;
+
 export const WorkspaceSnapshotSchema = z.object({
   workspaceId: z.string().min(1),
   daemonEpoch: z.number().int().positive(),
@@ -107,6 +116,7 @@ export const WorkspaceSnapshotSchema = z.object({
   userInputs: z.array(UserInputRecordSchema),
   executionIntents: z.array(ExecutionIntentSchema),
   messages: z.array(ChannelMessageSchema),
+  messageReceipts: z.array(MessageReceiptSchema).optional(),
   recentTurnOutputs: z.array(TurnFinalOutputSummarySchema).default([]),
   principals: z
     .array(AgentPrincipalSchema.extend({ active: z.boolean().default(true) }))
@@ -173,6 +183,7 @@ export const DaemonRpcRequestSchema = z
       ...methods('model', 'list', 'catalog', 'default', 'set'),
       ...methods('delivery', 'changes', 'commit'),
       ...methods('workspace', 'status', 'snapshot', 'events_page', 'attach'),
+      'message.status',
       ...methods('wave', 'run', 'summary', 'cancel', 'control'),
       ...methods('job','status'),
       ...methods('task','confirm_stopped', 'inspect', 'panel', 'reference', 'report', 'pause', 'unpause', 'cancel'),

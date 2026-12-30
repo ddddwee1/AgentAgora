@@ -1,6 +1,17 @@
 import { deliveryOutcome } from '@agora/core';
 import { kbReceipt } from './kb-results.js';
-import type { MemberModel, ModelCatalog, Task, TaskStatus } from '@agora/protocol';
+import type { MemberModel, MessageReceipt, ModelCatalog, Task, TaskStatus } from '@agora/protocol';
+
+export function messageReceiptLabel(receipt: MessageReceipt): string {
+  switch (receipt.status) {
+    case 'steering': return '本轮插话 · 等待引擎确认';
+    case 'accepted': return '本轮插话已送达';
+    case 'confirmed': return receipt.mode === 'steer' ? '本轮插话已送达' : '消息已送达';
+    case 'queued': return '已排队 · 等待下一轮';
+    case 'sending': return '随本轮发送 · 等待引擎确认';
+    case 'unknown': return '投递结果未知 · 请先核对，避免重复发送';
+  }
+}
 
 export const taskLabels: Record<TaskStatus, string> = {
   pending: '排队中', ready: '已派单', running: '执行中', waiting_dependency: '等待协作',
@@ -79,6 +90,8 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   if (result.startupError) return result.startupError;
   if (result.turnError) return focused === 'chief' && args[0] !== 'status' ? '' : result.turnError;
   if (args[0] === 'kb') return kbReceipt(args, result, text);
+  if (args[0] === 'status' && result.messageId && result.agentId)
+    return [result.agentId, messageReceiptLabel(result), result.messageId].join(' · ');
   if (args[0] === 'status' && result.report) {
     const r = result.report;
     if (!r.evidenceRef) return [r.assignee,taskLabel(r),r.turnError].filter(Boolean).join('\n');
@@ -124,7 +137,7 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   if (typeof result.answer === 'string' && result.answer) return '';
   if (result.agentId && result.from && result.to) return result.pending ? '当前轮次结束后切换型号' : '';
   if (args[0] === 'auto' && result.messageId && result.agentId) {
-    if (result.status==='pending') return '已送达 Agora，等待引擎确认插话。';
+    if (result.status==='pending') return result.mode==='queue' ? '已排队，等待成员读取。' : '本轮插话已提交，等待引擎确认。';
     if (result.status === 'unknown') {
       return [
         result.agentId + ' · 投递状态未知（待核对）',

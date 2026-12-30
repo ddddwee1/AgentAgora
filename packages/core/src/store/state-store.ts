@@ -327,6 +327,7 @@ export class WorkspaceStateStore extends SqlStore {
         userInputs: this.listUserInputs(view ? { status: 'pending' } : undefined),
         executionIntents: view ? [] : this.listExecutionIntents(),
         messages: view ? [] : this.listChannelMessages(undefined, 500),
+        messageReceipts: this.messageReceipts(),
         recentTurnOutputs,
         principals: this.listPrincipals(),
         residentAgentIds: [...residentAgentIds],

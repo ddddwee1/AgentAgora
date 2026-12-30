@@ -499,6 +499,58 @@ it('addresses an existing task from a new Chief conversation, and idle members a
   expect(org.store.listChannelMessages('project:main').map(m=>m.body)).toEqual(expect.arrayContaining(['确认一下','已确认']));
 });
 
+it('steers a peer into an ongoing conversation without a goal, and replays the original routes only once',async()=>{
+  const {env,handler}=setup(),{org}=env,{store}=org;
+  const user=new UserWorkspace(org);
+  let busy=false;
+  handler(async t=>{
+    if(t.hostSessionId.endsWith(':b')){
+      busy=true;
+      await vi.waitFor(()=>expect(t.steeredInputs).toHaveLength(1));
+      expect(t.steeredInputs[0]).toContain('[同伴建议]');
+      expect(t.steeredInputs[0]).toContain('补充检查');
+      return end(t,'已检查');
+    }
+    if(t.hostSessionId.endsWith(':c'))return end(t);
+    const send=()=>collaborate(org,store.getPrincipal('chief')!,'note',{
+      action:'message',members:[{id:'b'},{id:'c'}],text:'补充检查',
+    });
+    expect(()=>store.transaction(()=>{send();throw Error('rollback')})).toThrow('rollback');
+    const first=send();
+    expect(first).toMatchObject({receipts:[{agent:'b',mode:'steer'},{agent:'c',mode:'queue'}]});
+    expect(send()).toEqual({...first,replayed:true});
+    end(t,'已转达');
+  });
+  const first=user.submit('user:cli','ask',{text:'@b 检查'});
+  await vi.waitFor(()=>expect(busy).toBe(true));
+  await user.submit('user:cli','tell',{text:'转给同伴'});
+  await first;
+  expect(store.listInboxDeliveries({recipientAgentId:'b'})).toMatchObject([{status:'confirmed'}]);
+  expect(store.listWaves()).toHaveLength(0);
+});
+
+it('steers a follow-up from the same goal while the recipient is reading the first message',async()=>{
+  const {env,handler,add,call}=setup(),{org}=env;
+  add('work');
+  let reading=false,reads=0;
+  handler(async t=>{
+    if(t.hostSessionId.endsWith(':a')){
+      call('a',{action:'message',agent:'b',text:'请核对'});
+      await vi.waitFor(()=>expect(reading).toBe(true));
+      expect(call('a',{action:'message',agent:'b',text:'再看一次'}))
+        .toMatchObject({queued:false,receipts:[{agent:'b',mode:'steer'}]});
+      return deliver(t,'work');
+    }
+    reads++;
+    reading=true;
+    await vi.waitFor(()=>expect(t.steeredInputs.join('')).toContain('再看一次'));
+    end(t,'已核对');
+  });
+  await org.runWave('wave-work');
+  await vi.waitFor(()=>expect(org.store.listInboxDeliveries({recipientAgentId:'b',status:'confirmed'})).toHaveLength(2));
+  expect(reads).toBe(1);
+});
+
 it('answers the user too when its words reach Chief while Chief reads a message, and lets Chief pause on them',async()=>{
   const {env,add,handler,call}=setup(),{org}=env,{store}=org;
   add('x');

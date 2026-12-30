@@ -1,10 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
 import { continuesTurn, conversationPage, dividerIndices, type TranscriptMessage } from './history.js';
-import { goalOverview } from './results.js';
+import { goalOverview, messageReceiptLabel } from './results.js';
 import { orgTree, type OrgTreeNode } from './org-tree.js';
 export type { OrgTreeNode } from './org-tree.js';
 import type {
   AccountQuota,
+  MessageReceipt,
   PersistentWorkspaceEvent,
   PoolStatusSnapshot,
   TransientStreamDelta,
@@ -149,6 +150,7 @@ export class TuiStreamStore {
 
   /** Bounded per-agent live line buffer (oldest lines evicted past `maxLinesPerSession`). */
   private readonly sessionLines = new Map<string, Fragment[]>();
+  private receipts = new Map<number, MessageReceipt>();
   /** Only keep parsed blocks still present in the current member's viewport buffer. */
   private layoutCache = new Map<string, {rows: TranscriptRow[]; foldable: boolean}>();
   private expanded?: string;
@@ -230,6 +232,7 @@ export class TuiStreamStore {
   private syncSnapshot(snapshot: WorkspaceSnapshot, merge: boolean) {
     const { workspaceId, daemonEpoch, profiles, models, tasks } = snapshot;
     this.snapshot = { workspaceId, daemonEpoch, profiles, models, tasks, usage: snapshot.usage };
+    this.receipts = new Map(snapshot.messageReceipts?.map(r => [r.workspaceSeq, r]));
     this.goal=goalOverview(tasks);
     this.lastSeq = Math.max(this.lastSeq, snapshot.snapshotSeq);
     this.scheduler = snapshot.scheduler;
@@ -578,8 +581,18 @@ export class TuiStreamStore {
     return messages;
   }
 
+  // Tie the label to the original event, even across reconnects and repeated
+  // messages with identical text. Keep it out of the user's copyable words.
+  receiptLabel(agentId: string, seq?: number) {
+    const receipt = seq === undefined ? undefined : this.receipts.get(seq);
+    return receipt?.agentId === agentId ? messageReceiptLabel(receipt) : undefined;
+  }
+
   remoteTranscript(agentId: string) {
-    const messages = this.messages(agentId, 160,true);
+    const messages = this.messages(agentId, 160,true).flatMap(m => {
+      const label = this.receiptLabel(agentId, m.seq);
+      return label ? [m, {text:'[NOTE] ' + label}] : [m];
+    });
     return {
       lines: messages.map(m => m.text),
       timestamps: messages.map(m => m.createdAt ?? null),
@@ -695,6 +708,11 @@ export class TuiStreamStore {
       }
       next.set(key, layout);
       for (const row of layout.rows) rows.push(row);
+      const label = this.receiptLabel(agentId, entry.seq);
+      if (label) {
+        for (const row of transcriptRows('[NOTE] ' + label, this.viewportWidth || this.maxCharsPerLine))
+          rows.push(row.map(span => ({...span, dimColor:true})));
+      }
       // Blank rows at its end can differ between a running reply and its final text.
       let body = rows.length;
       while (body > first && !rowText(rows[body - 1]!).trim()) body--;

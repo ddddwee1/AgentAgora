@@ -1,11 +1,33 @@
 import { fields } from '../support.js';
-import type { ActorKey, ChannelMessage } from '@agora/protocol';
+import type { ActorKey, ChannelMessage, MessageReceipt } from '@agora/protocol';
 import type { InboxDeliveryRecord, InboxDeliveryStatus } from './records.js';
 import { randomUUID } from 'node:crypto';
 import { decode, SqlStore, type Input } from './sql-store.js';
 
 export abstract class CollaborationStore extends SqlStore {
   message(id:string) { return this.one('channel_messages',{messageId:id}); }
+
+  // The transcript already has the words. Only project delivery state, keyed by
+  // the original channel event. A lease for a new prompt is not a native receipt.
+  messageReceipts(messageId?: string): MessageReceipt[] {
+    const rows = this.db.prepare(`
+      SELECT c.workspace_seq, d.message_id, d.recipient_agent_id, d.status, d.turn_lease, d.updated_at,
+        json_extract(c.metadata_json,'$.steerTurn') AS steer_turn
+      FROM inbox_deliveries d JOIN channel_messages c
+        ON c.workspace_id=d.workspace_id AND c.message_id=d.message_id
+      WHERE d.workspace_id=? AND ${messageId === undefined ? "c.from_actor LIKE 'user:%'" : 'd.message_id=?'}
+      ORDER BY d.rowid DESC LIMIT 200`).all(this.workspaceId, ...(messageId === undefined ? [] : [messageId]));
+    return rows.map(row => {
+      const lease = row.turn_lease;
+      const stored = row.status as InboxDeliveryStatus;
+      const pending = typeof lease === 'string' && lease.startsWith('steer-pending:');
+      const steered = typeof lease === 'string' && lease === row.steer_turn;
+      const status = stored !== 'leased' ? stored : pending ? 'steering' : steered ? 'accepted' : 'sending';
+      return {messageId:String(row.message_id), agentId:String(row.recipient_agent_id),
+        workspaceSeq:Number(row.workspace_seq), status, updatedAt:Number(row.updated_at),
+        ...(pending || steered ? {mode:'steer' as const} : stored==='queued' ? {mode:'queue' as const} : {})};
+    });
+  }
 
   taskUserDeliveries(taskId:string) {
     return this.db.prepare(`SELECT d.* FROM attempts a

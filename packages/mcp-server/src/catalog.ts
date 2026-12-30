@@ -75,13 +75,14 @@ const between=['accept','decline','resume','checkpoint','job'];
 const betweenText='accept、decline 传 taskIds 单项、checkpointId 和 text，决定是否接手移交。resume 同样传参，继续自己保存了进度的任务。'+
   '等作业时 job 加 jobAction=status 或 stop、taskId 和 jobId 查看或停止作业，checkpoint 加 taskId 和 text 保存进度并停止作业。';
 const betweenFields={taskIds:strings,checkpointId:'string',jobAction:choices('status','stop','receipt'),jobId:'string',wakeBy:'string'};
+const messageHelp='message 传 agent 或 members 和 text，可指定 waveId、taskId。逐人查看回执 mode，steer 尝试插入当前轮，queue 等待可用轮次。回执仅表示投递方式，勿重复发送。';
 function collaboration(role:AgentRole, running:boolean, opinion=false, repoWrite=true, chat=false) {
   const canWrite=!opinion && repoWrite;
   const chief = role==='chief';
   const actions = running ? ['invite','report',...(opinion?[]:['job']),'checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release',...(chief?['pause']:[])] :
     !chief && chat ? ['delegate','message',...between] : ['review','delegate','message',...(chat?['invite','archive','pause',...between]:[])];
   if (!chief && !running) return tool('agora_collaborate',
-    'delegate 传 agent=你自己的名字和 text，把需要较长时间或改仓库的工作交给自己，随即结束本轮。接着做自己以前的交付时加 followUp=旧 taskId。message 传 agent 或 members 和 text 留言，回执只表示入队。'+
+    'delegate 传 agent=你自己的名字和 text，把需要较长时间或改仓库的工作交给自己，随即结束本轮。接着做自己以前的交付时加 followUp=旧 taskId。'+messageHelp+
       (chat?betweenText:''),
     {action:choices(...actions),text:'string',agent:'string',members:recipients(false),waveId:'string',taskId:'string',...(chat && betweenFields),
       ...(chat && {followUp:{type:'string',description:'接着做自己以前的一份有效交付'}}),
@@ -90,7 +91,7 @@ function collaboration(role:AgentRole, running:boolean, opinion=false, repoWrite
     (running ? 'report 提交 text 正文（上限 128 KiB）、assessment 结论数组和可选 evidenceRefs，同一轮再交以最后一次为准，未完成时用 continue 或 blocked。review 复审，delegate 派单。默认不阻塞，required:true 将每个结果列为必需，wait 加 taskIds 等待本目标内任意任务的结果。reviewOf 仅引用本目标内另一成员的交付。continue 续跑，blocked 求助，user:true 问用户。message 传 agent 留言，加 taskIds 回答成员的求助。claim 传 resource 别名，冲突可 continue 带资源和 text 排队，release 提前释放。' :
       'review 征求意见，答复收齐后自动接回你，继续完成原请求。delegate 派单，或传 agent=chief 自己执行。') +
     (chief && (running || chat)?'用户在本轮明确要求暂停时先查询 goals，pause 传 waveId，部分收尾可加 taskIds。':'')+
-    'invite 可邀请同事，用户要求归档空闲成员时由 Chief 用 archive。用 text 和 agent 或 members 派单，成员名称不决定模型。材料写进 text 或写明文件路径。message 传 agent 或 members，可指定 waveId、taskId。回执只表示入队。'+
+    'invite 可邀请同事，用户要求归档空闲成员时由 Chief 用 archive。用 text 和 agent 或 members 派单，成员名称不决定模型。材料写进 text 或写明文件路径。'+messageHelp+
     (running&&!opinion?'job 加 jobAction=start 和 argv 启动可中断本地长命令，结束本轮后自动接续，暂停会通知进程组退出。status 查状态，stop 加 jobId 停止。远端作业用 external 加 externalId 登记，核实停止后 receipt 加 jobId 和 text。':'')+
     (running?'checkpoint 用 text 保存进度并等待，可用 wakeBy 指定同伴唤醒，或 agent 提议移交。accept、decline、resume 传 taskIds 单项、checkpointId 和 text 依据。':chat?betweenText:'')+
     (running?'followUp 接续本目标内任一有效交付，原成员接着做时沿用原会话。':'')+

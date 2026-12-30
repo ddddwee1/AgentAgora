@@ -81,6 +81,11 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       return ws.git.changes();
     case 'delivery.commit':
       return ws.git.commit(Array.isArray(p.files) ? p.files : [], String(p.message ?? ''), actorKey);
+    case 'message.status': {
+      const [receipt] = store.messageReceipts(String(p.messageId));
+      if (!receipt) throw new EntityNotFoundError('Message', String(p.messageId));
+      return receipt;
+    }
     case 'workspace.status': {
       const status = ws.scheduler.getStatusSnapshot(store);
       return { workspaceId, daemonEpoch: store.daemonEpoch, status };

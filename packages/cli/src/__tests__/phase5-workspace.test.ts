@@ -9,6 +9,7 @@ import { expect, it, onTestFinished, vi } from 'vitest';
 import { AdapterCapabilityError, IsolationRequirementError } from '@agora/adapters';
 import { commandReceipt, goalOverview, taskLabel } from '../tui/results.js';
 import { conversationPage } from '../tui/history.js';
+import { TuiStreamStore } from '../tui/stream-store.js';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
 import { type AgoraOrchestrator, ManualClock, openWorkspace, inspectTask } from '@agora/core';
 import type { AgentPrincipal } from '@agora/protocol';
@@ -753,6 +754,63 @@ it.each([
   a.propose('新的回合');
   expect((await begin()).code).toBe(0);
   expect(a.turns).toHaveBeenCalledTimes(2);
+});
+
+it('tracks a late steer receipt beside the right message in the TUI, Remote and status, including after reconnect', async () => {
+  const a = await setup(true);
+  const view = new TuiStreamStore(a.org.buildWorkspaceSnapshot('tui'));
+  const off = a.org.subscribe({onPersistentEvent: ev => view.ingestPersistentEvent(ev)});
+  onTestFinished(off);
+  let release!: () => void, acknowledge!: () => void;
+  const done = new Promise<void>(resolve => { release = resolve; });
+  const ack = new Promise<'accepted'>(resolve => { acknowledge = () => resolve('accepted'); });
+  const steer = vi.spyOn(a.mock, 'steerTurn').mockReturnValueOnce(ack).mockResolvedValueOnce('rejected')
+    .mockResolvedValueOnce('unknown');
+  a.turns.mockImplementationOnce(async ctx => {
+    await done;
+    ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,finalText:'done',timestamp:a.clock.now()});
+  });
+  const running = a.cli('auto', 'begin', '--json');
+  const snapshot = async () => {
+    const client = new AgoraDaemonClient(a.socketPath);
+    try { return await client.getSnapshot('test','tui'); } finally { client.close(); }
+  };
+  let id = '';
+  try {
+    await vi.waitFor(() => expect(a.turns).toHaveBeenCalledOnce());
+    const send = () => a.cli('auto','相同的补充','--json');
+    const first = (await send()).data;
+    id = first.messageId;
+    expect(first).toMatchObject({mode:'steer',status:'pending'});
+    expect((await send()).data).toMatchObject({mode:'queue',status:'next_turn'});
+    expect((await send()).data).toMatchObject({mode:'steer',status:'unknown'});
+    const receipt = (await a.cli('status',id,'--json')).data;
+    expect(receipt).toMatchObject({agentId:'chief',messageId:id,mode:'steer',status:'steering'});
+    expect(receipt).not.toHaveProperty('body');
+    const before = await snapshot();
+    view.mergeAuthoritativeSnapshot(before);
+    const words = '› [human_override] 相同的补充';
+    const waiting = view.remoteTranscript('chief').lines;
+    expect(waiting.slice(-6)).toEqual([words, '[NOTE] 本轮插话 · 等待引擎确认',
+      words, '[NOTE] 已排队 · 等待下一轮', words, '[NOTE] 投递结果未知 · 请先核对，避免重复发送']);
+    expect(view.getViewState().focusedLines.join('')).toContain('等待引擎确认');
+    acknowledge();
+    await vi.waitFor(async () => expect((await a.cli('status',id)).data.status).toBe('accepted'));
+    view.mergeAuthoritativeSnapshot(await snapshot());
+    expect(view.remoteTranscript('chief').lines.slice(-6)).toEqual([words, '[NOTE] 本轮插话已送达', ...waiting.slice(-4)]);
+    expect(view.getViewState().focusedLines.join('')).not.toContain('等待引擎确认');
+  } finally {
+    acknowledge();
+    release();
+    await running;
+  }
+  expect((await a.cli('status',id)).data).toMatchObject({mode:'steer',status:'confirmed'});
+  expect((await a.cli('status','msg-nonexistent')).code).toBe(1);
+  const restored = new TuiStreamStore(await snapshot());
+  restored.prependHistoryEvents('chief',a.org.store.listEventsAfter(0,100));
+  expect(restored.getViewState().focusedLines.join('')).toContain('本轮插话已送达');
+  expect(steer).toHaveBeenCalledTimes(3);
+  expect(a.turns).toHaveBeenCalledOnce();
 });
 
 it('refuses the read-only request of a client that is older than the upgrade, instead of running it without the limit', async () => {

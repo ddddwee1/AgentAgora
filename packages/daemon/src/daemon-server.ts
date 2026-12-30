@@ -455,7 +455,7 @@ export class AgoraDaemonServer {
         const op=req.method==='wave.control'?p.action:undefined;
         const opening=req.method==='workspace.open' && this.workspaces.has(workspaceId);
         if (!opening && op!=='pause' && op!=='status' && !['workspace.snapshot','workspace.attach','workspace.status','workspace.events_page',
-          'remote.receipt','wave.summary','wave.cancel','task.pause','task.cancel','user_input.answer','mcp.tools_call','mcp.tools_list'].includes(req.method))
+          'remote.receipt','message.status','wave.summary','wave.cancel','task.pause','task.cancel','user_input.answer','mcp.tools_call','mcp.tools_list'].includes(req.method))
           busy('正在升级，暂停接收新任务。可暂停目标、查询状态或回答问题，升级后再恢复。');
       }
       // Optional host telemetry is operator-only and never opens or locks a workspace.
