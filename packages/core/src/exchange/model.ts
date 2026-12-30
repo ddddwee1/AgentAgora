@@ -13,6 +13,9 @@ export type Article = {
 export type Entry = Article & {
   id: string;
   version: number;
+  /** Server time in milliseconds. An original, unedited entry has no editedAt time. */
+  createdAt: number | null;
+  editedAt: number | null;
   author: string;
   contributors: string[];
   aliases: string[];

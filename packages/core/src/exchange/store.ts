@@ -48,6 +48,7 @@ const schema = `
     branch TEXT NOT NULL, seq INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS events(
     seq INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT, action TEXT, id TEXT, at INTEGER);
+  CREATE INDEX IF NOT EXISTS entry_events ON events(id,seq);
 `;
 
 // Bodies never enter the change log, receipts or the separate purge ledger. Projections
@@ -217,11 +218,21 @@ export class ExchangeStore {
     return Object.fromEntries(rows.map(r=>[r.choice,r.total])) as Record<string,number>;
   }
 
+  // The event log covers existing entries too. A sync touch can be a vote, a
+  // moderation action or a change to a separate note, not an edit to this text.
+  private entryTimes(id: string) {
+    return this.get<Pick<Entry,'createdAt'|'editedAt'>>(`SELECT
+      (SELECT at FROM events WHERE id=? AND action IN ('create','import')
+        ORDER BY seq LIMIT 1) AS createdAt,
+      (SELECT at FROM events WHERE id=? AND action IN ('updated','accepted','merged','undo','rollback')
+        ORDER BY seq DESC LIMIT 1) AS editedAt`,id,id)!;
+  }
+
   private entry(h: Head): Entry {
     const doc = this.doc(h);
     const aliases = this.all<{alias:string}>(`SELECT a.alias FROM aliases a JOIN heads h ON h.id=a.id WHERE h.root=?
       UNION SELECT id FROM heads WHERE root=? AND id<>? ORDER BY 1`,h.id,h.id,h.id);
-    return {...doc,id:h.id,version:h.version,aliases:aliases.map(a=>a.alias),feedback:this.feedback(h.id),
+    return {...doc,id:h.id,version:h.version,...this.entryTimes(h.id),aliases:aliases.map(a=>a.alias),feedback:this.feedback(h.id),
       ...(h.target && {target:this.byName(h.target)!.id}),...(h.accepted && {accepted:h.accepted})};
   }
 
@@ -229,7 +240,7 @@ export class ExchangeStore {
   // moderation signals and the complete alias list.
   private guestRow(h: Head) {
     const {title,content,scope,tags,kind} = this.doc(h);
-    return {id:h.id,version:h.version,title,content,scope,tags,kind,
+    return {id:h.id,version:h.version,...this.entryTimes(h.id),title,content,scope,tags,kind,
       ...(h.target && {target:this.byName(h.target)!.id}),...(h.accepted && {accepted:h.accepted})};
   }
 
@@ -311,7 +322,7 @@ export class ExchangeStore {
         const reasons = this.all<{reason:string;total:number}>(`SELECT choice AS reason,count(*) AS total FROM
           (SELECT s.choice,row_number() OVER (PARTITION BY account ORDER BY seq DESC) AS n FROM signals s
           JOIN heads x ON x.id=s.id WHERE x.root=? AND s.kind='report') WHERE n=1 GROUP BY choice`,h.id);
-        return {id:h.id,state:h.state,version:h.version,author,contributors,title,target:h.target,
+        return {id:h.id,state:h.state,version:h.version,...this.entryTimes(h.id),author,contributors,title,target:h.target,
           reports:reasons.reduce((n,r)=>n+r.total,0),reasons};
       });
       const maintainers = this.all<{name:string}>('SELECT name FROM users WHERE token IS NOT NULL ORDER BY name').map(u=>u.name);

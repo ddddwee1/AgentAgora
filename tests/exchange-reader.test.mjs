@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { afterAll, test } from 'vitest';
-import { renderMarkdown, jumpTo, renderDiff } from '../packages/cli/knowledge-ui/reader.js';
+import { renderMarkdown, jumpTo, renderDiff, renderEntryTimes } from '../packages/cli/knowledge-ui/reader.js';
 
 const { lexer } = createRequire(new URL('../packages/cli/package.json', import.meta.url))('marked');
 
@@ -28,6 +28,17 @@ class Node {
 }
 globalThis.document = {createElement: tag => new Node(tag)};
 afterAll(() => { delete globalThis.document; });
+
+test('entry times use local calendar dates, preserve exact instants and distinguish missing edits', () => {
+  const createdAt=new Date(2026,0,9,8,5,4).getTime(), editedAt=new Date(2026,1,2,19,1,7).getTime();
+  const row=renderEntryTimes({createdAt,editedAt},true);
+  assert.deepEqual(row.querySelectorAll('time').map(n=>n.textContent),['2026-01-09 08:05','2026-02-02 19:01']);
+  const detail=renderEntryTimes({createdAt,editedAt});
+  assert.deepEqual(detail.querySelectorAll('time').map(n=>n.dateTime),[createdAt,editedAt].map(t=>new Date(t).toISOString()));
+  assert.match(detail.textContent,/入库时间2026-01-09 08:05:04编辑时间2026-02-02 19:01:07/);
+  assert.match(renderEntryTimes({createdAt,editedAt:null}).textContent,/编辑时间未编辑/);
+  assert.equal(renderEntryTimes({createdAt:null,editedAt:NaN}).textContent,'入库时间—编辑时间—');
+});
 
 test('heading navigation stays inside the current article and supports old references', () => {
   const arrived = [];

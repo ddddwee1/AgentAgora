@@ -41,6 +41,44 @@ function service(path = ':memory:') {
 }
 
 describe('knowledge exchange',()=>{
+  it('keeps the first publication and latest edit separate from sync and moderation activity',()=>{
+    const {store,admin,a,b,create,update,read,changes,moderate,vote,post}=service();
+    const createdAt=Date.UTC(2026,11,1), editedAt=Date.UTC(2026,11,2);
+    const clock=vi.spyOn(Date,'now').mockReturnValue(createdAt);
+    try {
+      const {id}=create(a,'original');
+      const seed={...article(text('seed')),id:'imported',aliases:[]};
+      store.seed(admin.name,[seed]);
+      clock.mockReturnValue(editedAt);
+      store.seed(admin.name,[seed]);
+      expect(read(seed.id)).toMatchObject({createdAt,editedAt:null});
+      expect(read(id)).toMatchObject({createdAt,editedAt:null});
+      update(a,id,1,'revised');
+      clock.mockReturnValue(editedAt+1000);
+      update(a,id,2,'revised');
+      vote(b,id,'useful');
+      post(b,url(id)+'/report',{reason:'incorrect'});
+      const note=create(b,'addition',{kind:'note',target:id});
+      expect(store.guestEntry(id).notes[0]).toMatchObject({createdAt:editedAt+1000,editedAt:null});
+      moderate('hide',id,2);
+      moderate('restore',id,2);
+      moderate('transfer',id,2,{to:b.name});
+      const expected={id,createdAt,editedAt};
+      expect(read(id)).toMatchObject(expected);
+      expect(store.guestEntry(id)).toMatchObject(expected);
+      expect(changes().changes.at(-1)!.entries[0]).toMatchObject(expected);
+      expect(store.handle(admin,'GET','/v1/admin/list')).toMatchObject({
+        items:expect.arrayContaining([expect.objectContaining(expected)])
+      });
+      update(b,id,3,'with note',{accept:note.id});
+      expect(read(id).editedAt).toBe(editedAt+1000);
+      expect(read(note.id).editedAt).toBeNull();
+      clock.mockReturnValue(editedAt+2000);
+      moderate('rollback',id,4,{version:1});
+      expect(read(id)).toMatchObject({createdAt,editedAt:editedAt+2000});
+    } finally { clock.mockRestore(); }
+  });
+
   it('keeps seed identity, aliases, source fingerprints and rollback atomic',()=>{
     const {store,a,admin,create,read}=service();
     const source=article(text('clean source'));

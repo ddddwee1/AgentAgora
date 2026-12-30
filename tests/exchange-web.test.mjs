@@ -95,7 +95,9 @@ test('guest access is GET-only and never grants access to member APIs, history o
   for (const url of ['/v1/entries',path+'/feedback',path+'/report','/v1/admin/hide'])
     assert.equal((await send(url,{method:'POST'})).status,401,url);
   assert.equal((await send(pub,{headers:{authorization:'Bearer invalid'}})).status,400);
-  const row={id,version:2,title:draft.title,tags:draft.tags,scope:draft.scope,kind:'article',content:'最终版本'};
+  const {createdAt,editedAt}=await admin.read(id);
+  assert.ok(Number.isSafeInteger(createdAt) && Number.isSafeInteger(editedAt));
+  const row={id,version:2,createdAt,editedAt,title:draft.title,tags:draft.tags,scope:draft.scope,kind:'article',content:'最终版本'};
   const guest=new GuestSession();
   globalThis.fetch=async (url,opts)=>{
     assert.equal(opts.method,'GET');

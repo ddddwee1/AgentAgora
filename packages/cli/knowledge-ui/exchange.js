@@ -1,7 +1,7 @@
 import { lexer } from './marked.js';
 import { sharingIssue } from './screen.js';
 import { GuestSession, Session, readCredential, searchEntries } from './session.js';
-import { renderMarkdown, renderDiff, jumpTo } from './reader.js';
+import { renderMarkdown, renderDiff, renderEntryTimes, jumpTo } from './reader.js';
 
 const $ = id => document.getElementById(id);
 function el(tag, cls='', ...children) {
@@ -318,7 +318,8 @@ function showRows() {
       search?action('清空搜索',()=>listView(scope,true,tag),'bare'):para(scope==='reports'?'成员举报的内容会显示在这里。':'选择其他分类或刷新列表。')));
     return;
   }
-  const head=box('grid headings',span('','标题与标签'),!session.guest && span('','维护人'),span('','版本'),span('',''));
+  const head=box('grid headings',span('','标题与标签'),!session.guest && span('','维护人'),span('','版本'),
+    span('time-head','入库时间'),span('time-head','编辑时间'),span('',''));
   list.append(head);
   for (const e of rows) {
     const row=action('',()=>openEntry(e.id),'grid record');
@@ -331,7 +332,7 @@ function showRows() {
     const summary=span('summary',el('strong','',e.title),span('tags',...flags,...cats));
     row.append(span('record-name',span('file-icon',icon(e.target?'note':'article')),summary));
     if (!session.guest) row.append(span('owner',e.author,e.agent?span('agent','Agent'):null));
-    row.append(version(e),icon('right'));
+    row.append(version(e),renderEntryTimes(e,true),icon('right'));
     list.append(row);
   }
   workspace.scrollTop=0;
@@ -402,7 +403,7 @@ function detail(e,anchor) {
   const title=el('h1','',e.title);
   const attrs=box('byline',e.author && span('','维护人 '+e.author),version(e),e.agent && span('agent','Agent 代写'),
     e.target && span('pill amber',kindName(e.kind)), e.accepted && span('pill','已采纳 · v'+e.accepted),
-    !visible && span('pill warn',labels[e.state]));
+    !visible && span('pill warn',labels[e.state]),renderEntryTimes(e));
   const notice=session.admin?.items.find(item=>item.id===e.id)?.reasons||[];
   const doc=el('article','document',title,attrs,tagsOf(e),
     box('id-line',el('code','',e.id),glyphButton('copy','复制编号',()=>copy(e.id))),
@@ -431,7 +432,7 @@ function detail(e,anchor) {
       doc.append(heading);
       for (const n of notes) {
         const block=box('annotation',box('byline',span('pill amber',kindName(n.kind)),n.author && span('',n.author),version(n),
-          n.accepted && span('pill','已采纳 · v'+n.accepted)),
+          n.accepted && span('pill','已采纳 · v'+n.accepted),renderEntryTimes(n)),
           el('h3','',n.title),md(n.content));
         const controls=box('actions',action('打开附注',()=>openEntry(n.id),'bare','right'));
         if (!n.accepted && editable) controls.append(action('采纳到正文',()=>editor(e,{accept:n}),'btn small'));

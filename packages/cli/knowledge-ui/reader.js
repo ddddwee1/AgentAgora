@@ -7,6 +7,30 @@ function el(tag, cls = '', text = '') {
   return node;
 }
 
+const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const twoDigits = value => String(value).padStart(2, '0');
+
+export function renderEntryTimes({createdAt, editedAt}, compact = false) {
+  const times = el('span', 'entry-times');
+  function stamp(label, value, empty) {
+    const field = el('span', 'entry-time');
+    field.append(el('span', 'time-label', label));
+    const date = new Date(value);
+    if (Number.isFinite(value) && Number.isFinite(date.getTime())) {
+      const day = [date.getFullYear(), twoDigits(date.getMonth()+1), twoDigits(date.getDate())].join('-');
+      const clock = [date.getHours(), date.getMinutes(), date.getSeconds()].map(twoDigits).join(':');
+      const time = el('time', '', day+' '+(compact ? clock.slice(0,5) : clock));
+      time.dateTime = date.toISOString();
+      time.title = label+' '+day+' '+clock+' ('+localZone+')';
+      field.append(time);
+    } else field.append(el('span', '', empty));
+    times.append(field);
+  }
+  stamp('入库时间', createdAt, '—');
+  stamp('编辑时间', editedAt, editedAt === null ? '未编辑' : '—');
+  return times;
+}
+
 const slug = text => text.toLowerCase().trim().replace(/[^\p{L}\p{N}_ -]/gu, '').replace(/\s+/g, '-');
 
 export function jumpTo(root, anchor) {
