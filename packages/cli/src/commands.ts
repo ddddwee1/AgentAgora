@@ -56,7 +56,7 @@ export async function runCli(
   const forMembers = wantsHelp || subcommand === 'doctor' || (subcommand === 'upgrade' && (action === 'status' || flags.background));
   if (!forMembers && startedByMember(dirname(socketPath))) {
     io.stderr(subcommand === 'upgrade' ? '升级会等待执行中的轮次结束，未执行。用户要求成员升级时，请追加 --background，然后结束本轮。\n'
-      : '这条命令由 Agora 的成员运行，不能代替用户操作 Agora，未执行。请使用 agora_ 开头的工具。如果你就是用户，请换到自己打开的终端运行。\n');
+      : '这条命令由 Agora 的成员运行，不能代替用户操作 Agora，未执行。请使用 agora_ 开头的工具。Chief 排障可用 agora_task 的 status 和 recover。如果你就是用户，请换到自己打开的终端运行。\n');
     return 1;
   }
   if (subcommand === 'remote') {

@@ -709,7 +709,7 @@ describe('a message sent into a running Codex turn', () => {
 
 describe('Codex delivery permissions', () => {
   it.each([
-    [true, ['agora_board', 'agora_collaborate', 'agora_commit', 'agora_configure', 'agora_context', 'agora_library']],
+    [true, ['agora_board', 'agora_collaborate', 'agora_commit', 'agora_configure', 'agora_context', 'agora_library', 'agora_task']],
     [false, []],
   ] as const)('approves only the trusted bridge (%s) without broadening other servers', async (autoApproveDelivery, expected) => {
     const { spawnFn, connections } = createFakeSpawn((conn, msg) => {

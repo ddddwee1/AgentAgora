@@ -111,6 +111,9 @@ export function sessionCatalog(role:AgentRole, profile:Profile, opts:Options={})
   const canCheck=role==='chief' && (running || chat);
   const tools=[context(running,chat,role==='chief'),board(opts.saveDocument,profile==='task'),
     opts.exchange ? exchange(canCheck) : offline(canCheck),collaboration(role,running,opts.opinion,opts.repoWrite,chat)];
+  if(canCheck && !opts.opinion && (running || opts.configure)) tools.push(tool('agora_task',
+    'Chief 任务排障。用 agora_context(view=goals) 找 taskId，status 查阻塞、作业和 revision。recover 加 revision 立即核验旧执行并接续，或重新检查依赖和调度。stop_job 加 revision、jobId 请求停止受管本地作业。执行中只管本目标。不能解除用户暂停、取消或代替用户确认。检查返回的 task 状态，requested 仅表示已受理。',
+    {action:choices('status','recover','stop_job'),taskId:'string',revision:'integer',jobId:'string'},['action','taskId']));
   if(!running && opts.configure) tools.push(configure);
   if(opts.commit) tools.push(commit);
   return tools;

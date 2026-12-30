@@ -61,9 +61,7 @@ export class Jobs {
       const job=jobs.find(j=>j.id===jobId);
       if(!job)deny('请指定本任务作业编号');
       if(jobAction==='receipt')return this.receipt(job,args.text);
-      if(job.external || !this.live.has(job.id))deny('只能停止当前后台管理的本地作业');
-      store.onAfterCommit(()=>this.signal(this.live.get(job.id)));
-      return {requested:true,jobId};
+      return this.stopLocal(job);
     }
     const job:Job={id:'job-'+randomUUID(),taskId:t.taskId,attemptId:exec.attemptId,revision:t.revision,
       startedAt:store.now(),at:store.now(),status:'starting'};
@@ -84,6 +82,14 @@ export class Jobs {
 
   list() {return this.store.listTasks().flatMap(t=>taskJobs(this.store,t.taskId))}
   get busy(){return !!this.live.size}
+
+  stopLocal(job:Job) {
+    const item=this.live.get(job.id);
+    if(job.external || !item || item.job.attemptId!==job.attemptId || item.job.taskId!==job.taskId)
+      deny('只能停止当前后台管理的本地作业');
+    this.store.onAfterCommit(()=>this.signal(item));
+    return {requested:true,jobId:job.id};
+  }
 
   receipt(job:Job,text:unknown) {
     if(!job.external || !this.live.has(job.id) || typeof text!=='string'||!text.trim())deny('须提供外部作业编号和停止依据，重启后请在本机核对');

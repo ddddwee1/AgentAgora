@@ -36,6 +36,7 @@ function line(type:string, data:Record<string,unknown>, local:boolean) {
       const name=local || data.toolName==='agora_context' || data.toolName==='agora_collaborate' ? data.toolName : '工具';
       return name+' · '+(hint ?? data.status)+(typeof data.exitCode==='number'?' · 退出码 '+data.exitCode:'');
     }
+    case 'task.chief_action': return data.action==='stop_job'?'Chief 已请求停止本地作业':'Chief 已请求核验和调度';
     case 'reconciliation.required': return '执行中断，正在核验停止状态';
     case 'reconciliation.completed': return data.automatic ?
       '已自动核实停止 · '+labelOf(data.resultingTaskStatus) :

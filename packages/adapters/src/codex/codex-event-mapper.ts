@@ -42,6 +42,7 @@ export function mapMcpServersToCodexConfig(servers: readonly McpServerSpec[], ap
             args: [...server.args],
             ...(approve && server.name === 'agora' ? { tools: {
               agora_collaborate: { approval_mode: 'approve' },
+              agora_task: { approval_mode: 'approve' },
               agora_context: { approval_mode: 'approve' },
               agora_board: { approval_mode: 'approve' },
               agora_library: { approval_mode: 'approve' },

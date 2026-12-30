@@ -192,3 +192,31 @@ it('yields the member and model slot while several jobs retain the original leas
   for(const id of open)expect(returned).toContain(id);
   expect(store.heldResources()).toHaveLength(0);
 });
+
+it('lets Chief stop only the selected local job with a live handle and a matching task revision',async()=>{
+  const {env,store,org,run}=lab();
+  const {chiefTask}=await import('../runtime/chief-task.js');
+  const chief=store.getPrincipal('chief')!;
+  const chat=vi.spyOn(org,'inChat').mockReturnValue(true);
+  const call=(args:Record<string,unknown>)=>chiefTask(org,chief,'stop-test',{action:'stop_job',taskId:'task-work',revision:1,...args});
+  let id='';
+  env.setTurnHandler(async t=>{
+    if(!id)id=run({jobAction:'start',argv:[process.execPath,'-e','setTimeout(()=>{},60000)']}).jobId;
+    t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',finalText:'ok。',report:{}});
+  });
+  const pending=org.runWave('wave-job');
+  try {
+    await vi.waitFor(()=>expect(currentJob(store,'task-work')?.status).toBe('running'));
+    expect(()=>call({jobId:id,revision:99})).toThrow(/revision/);
+    expect(()=>call({jobId:'other'})).toThrow(/jobId/);
+    expect(call({action:'status'})).toMatchObject({jobs:[{jobId:id,status:'running',external:false}]});
+    expect(call({jobId:id})).toMatchObject({requested:true});
+    expect(call({jobId:id})).toMatchObject({requested:true});
+    await vi.waitFor(()=>expect(currentJob(store,'task-work')?.status).toBe('exited'));
+    expect(store.listEventsAfter(0).filter(e=>e.eventType==='task.chief_action')).toHaveLength(1);
+  }finally{
+    chat.mockRestore();
+    org.jobs.shutdown();
+    await pending;
+  }
+});

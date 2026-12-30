@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { AgentPrincipal } from '@agora/protocol';
 import { formatAgentActorKey, ModelChoiceSchema, ModelScopeSchema } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, catalogChoice, closest, givesOpinion, readLibrary, shareBuild, sharedBuilds, visibleResults, collaborate,
+  type AgoraOrchestrator, catalogChoice, closest, givesOpinion, readLibrary, shareBuild, sharedBuilds, visibleResults, collaborate, chiefTask,
   PolicyForbiddenError, projectDocument,
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
@@ -48,7 +48,7 @@ export class RoleScopedMcpRouter {
       // Talking with the user or reading its messages, a member has one menu: both go on in the same session.
       const chat = !!org.chatOf(agentId);
       return sessionCatalog(role,role === 'worker' && !chat ? 'idle' : 'normal',{
-        exchange, chat, configure:chat && role === 'chief', saveDocument:chat,
+        exchange, chat, configure:org.inChat(agentId) && role === 'chief', saveDocument:chat,
       });
     }
     const opinion = givesOpinion(store,task);
@@ -221,6 +221,7 @@ export class RoleScopedMcpRouter {
         };
       }
 
+      case 'agora_task': return chiefTask(org,principal,commandId,args);
       case 'agora_collaborate': return collaborate(org,principal,commandId,args);
 
       case 'agora_board': {

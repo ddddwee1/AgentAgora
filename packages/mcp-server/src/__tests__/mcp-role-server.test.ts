@@ -57,6 +57,69 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   });
 
+  it('lets Chief diagnose and recover scoped tasks without granting host powers or overriding user choices',async()=>{
+    const clock=new ManualClock(),workspaceId='tasks';
+    let fail=true;
+    const engine=new ScriptedMockAdapter({onTurn:async ctx=>{
+      const fields={hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:clock.now()};
+      if(fail)ctx.emit({...fields,type:'turn.failed',code:'LOST',message:'lost',executionOutcomeUnknown:true,retriable:false});
+      else ctx.emit({...fields,type:'turn.completed',finalText:'done',report:{}});
+    }});
+    const org=new AgoraOrchestrator({workspaceId,dbPath,clock,providers:{'scripted-mock':engine}});
+    try {
+      const {store}=org;
+      const auth=new AgentTokenAuthority('test-chief-task-control'),router=new RoleScopedMcpRouter(org,auth);
+      const chief=makePrincipal(workspaceId,'chief','chief',null,tempDir);
+      const worker=makePrincipal(workspaceId,'worker','worker','main',tempDir);
+      for(const m of [chief,worker])org.registerAgent(m,{engineKind:'scripted-mock'});
+      org.boot();
+      store.upsertProject({projectId:'main',name:'Main',rootDir:tempDir});
+      const token=auth.issue(chief), other=auth.issue(worker);
+      const {waveId}=store.createWave({goal:'diagnosis'});
+      const make=(owner:string,goal=waveId)=>store.createTask({waveId:goal,projectId:'main',title:'check',
+        acceptanceCriteria:'check',assignee:owner,targetDir:tempDir});
+      const {taskId,revision}=make('worker');
+      const call=(args:Record<string,unknown>)=>router.invoke(token,'agora_task',{taskId,...args});
+      const menu=(id:string)=>router.listToolsForToken(id).map(t=>t.name);
+      expect(menu(token)).not.toContain('agora_task');
+      await expect(call({action:'status'})).rejects.toMatchObject({statusCode:403});
+      const chat=vi.spyOn(org,'inChat').mockImplementation(id=>id==='chief');
+      vi.spyOn(org,'chatOf').mockImplementation(id=>id==='chief'?{goal:'',actor:'user:test'}:undefined);
+      expect(menu(token)).toContain('agora_task');
+      expect(menu(other)).not.toContain('agora_task');
+      await expect(router.invoke(other,'agora_task',{action:'recover',taskId,revision})).rejects.toMatchObject({statusCode:403});
+      const result=await org.dispatchTaskAttempt(taskId,{prompt:'work'});
+      await expect(call({action:'status'})).resolves.toMatchObject({status:'needs_reconciliation',revision,
+        interrupted:[{attemptId:result.attempt.attemptId,evidence:'unknown'}]});
+      await expect(call({action:'recover',revision:revision+1})).rejects.toMatchObject({code:'STALE_TASK'});
+      await expect(call({action:'confirm_stopped',revision})).rejects.toMatchObject({statusCode:403});
+      await expect(call({action:'recover',revision,hold:false})).rejects.toMatchObject({statusCode:403});
+      await expect(call({action:'stop_job',revision,jobId:'missing'})).rejects.toMatchObject({statusCode:403});
+      fail=false;
+      const recover={action:'recover',revision,commandId:'check-stop'};
+      await expect(call(recover)).resolves.toMatchObject({checks:['stopped'],task:{revision:2}});
+      await vi.waitFor(()=>expect(store.getTask(taskId)?.status).toBe('succeeded'));
+      await expect(call(recover)).resolves.toMatchObject({requested:true});
+      expect(store.listAttempts(taskId)).toHaveLength(2);
+      expect(store.listEventsAfter(0).filter(e=>e.eventType==='task.chief_action')).toHaveLength(1);
+      const next=store.createWave({goal:'new'}).waveId;
+      const parent=make('chief',next), child=make('worker',next);
+      store.updateTask(parent.taskId,{status:'running'});
+      chat.mockReturnValue(false);
+      vi.spyOn(org,'getActiveExecutionContextForAgent').mockImplementation(id=>id==='chief'?
+        {waveId:next,taskId:parent.taskId,attemptId:'live',turnId:'turn'}:null);
+      expect(menu(token)).toContain('agora_task');
+      await expect(call({action:'status'})).rejects.toMatchObject({statusCode:403});
+      await expect(call({action:'recover',taskId:parent.taskId,revision:1})).rejects.toMatchObject({statusCode:403});
+      org.waitGroupEngine.pauseTask('user:cli','pause',child.taskId);
+      await expect(call({action:'status',taskId:child.taskId})).resolves.toMatchObject({userPaused:true});
+      await expect(call({action:'recover',taskId:child.taskId,revision:child.revision})).rejects.toMatchObject({statusCode:403});
+      org.cancelTask('user:cli','cancel',child.taskId);
+      await expect(call({action:'recover',taskId:child.taskId,revision:store.getTask(child.taskId)!.revision})).rejects.toMatchObject({statusCode:403});
+      expect(store.getTask(child.taskId)?.status).toBe('cancelled');
+    }finally{await org.shutdown();}
+  });
+
   it('offers status to an active Chief only and leaves the full confirmation request on the host',async()=>{
     const org=new AgoraOrchestrator({workspaceId:'inventory',dbPath,clock:new ManualClock(),
       providers:{'scripted-mock':new ScriptedMockAdapter({onTurn:async()=>{}})}});

@@ -23,5 +23,6 @@ export { shareBuild, sharedBuilds } from './runtime/scratch.js';
 export { projectDocument } from './runtime/project-artifacts.js';
 export { observeDevices } from './runtime/resources.js';
 export { coordinationSummary } from './runtime/observations.js';
+export { chiefTask } from './runtime/chief-task.js';
 export { collaborate, messageText } from './runtime/collaborate.js';
 export { findSecrets } from './knowledge/secrets.js';
