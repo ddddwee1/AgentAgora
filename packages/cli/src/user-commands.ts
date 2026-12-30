@@ -18,7 +18,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--no-mouse] [--self
   auto "message" [--no-repo-write]        Tell Chief. --no-repo-write keeps the work out of the project
   answer <input> "reply"                  Answer a question from a member
   status [<wave>|<task>]                  Workspace, goal or task
-  pause|resume|cancel <wave>|<task>       resume also goes on after an interrupted turn or a missing delivery
+  pause|resume|cancel <wave>|<task>       pause requests wrap-up. Use --drain to gate dispatch or --interrupt to stop the turn
   commit [<file>... --message "summary"]  Without files, show the changes
   model [catalog [--refresh]]             Members and engine presets, or what the engines offer
   model set <agent> <adapter> <model> [--effort <level>] | model set <agent> preset
@@ -76,7 +76,11 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
       });
       return output('workspace.submit', { text: args.slice(1).join(' '), ...(flags['no-repo-write'] && {repoWrite:false}) });
     }
-    case 'pause': return kind() === 'wave' ? output('wave.control', { action: 'pause', waveId: action, ...revision }) : output('task.pause', { taskId: action });
+    case 'pause': {
+      if (flags.drain && flags.interrupt) throw new Error('只可选择 --drain 或 --interrupt 其中一项');
+      const mode=flags.interrupt?'interrupt':flags.drain?'drain':'finish';
+      return kind() === 'wave' ? output('wave.control', { action: 'pause', mode, waveId: action, ...revision }) : output('task.pause', { taskId: action,mode });
+    }
     case 'cancel': return kind() === 'wave' ? output('wave.cancel', { waveId: action }) : output('task.cancel', { taskId: action });
     // Like auto, it follows the goal to its end.
     case 'resume':

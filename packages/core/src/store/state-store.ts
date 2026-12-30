@@ -1,3 +1,5 @@
+import { coordinationSummary } from '../runtime/observations.js';
+import { allocation } from '../runtime/resources.js';
 import { visibleReport } from '../report-protocol.js';
 import type { Resource, PoolStatusSnapshot, Task, WorkspaceSnapshot, TurnFinalOutputSummary } from '@agora/protocol';
 import { SqlStore } from './sql-store.js';
@@ -68,6 +70,7 @@ export class WorkspaceStateStore extends SqlStore {
 
   // Only a live execution can hold a resource. Reuse the same stop evidence
   // as the scheduler, including uncertain attempts after a daemon restart.
+  now() { return this.clock.now(); }
   resourcePeers?: () => Iterable<WorkspaceStateStore>;
 
   heldResources() {
@@ -77,23 +80,32 @@ export class WorkspaceStateStore extends SqlStore {
       WHERE s.workspace_id=? AND s.key GLOB 'resource:*' AND
         (e.status IN ('pending_dispatch','dispatched') OR
          (e.status='needs_reconciliation' AND e.stop_evidence IN ('unknown','running')))`).all(this.workspaceId);
-    return rows.map(r => ({...JSON.parse(String(r.value)) as Resource, taskId:String(r.task_id),
-      assignee:String(r.assignee), uncertain:r.status==='needs_reconciliation'}));
+    return rows.flatMap(r=>{
+      // Before 0.45 the request was also the single allocation.
+      const claim=this.getSetting<Resource>('allocation:'+r.task_id) ?? JSON.parse(String(r.value)) as Resource;
+      return (claim.names??[claim.name]).map(name=>({name,access:claim.access,taskId:String(r.task_id),
+        assignee:String(r.assignee),uncertain:r.status==='needs_reconciliation'}));
+    });
   }
 
-  resourceBlocker(task:StoredTask) {
+  resourceBlocker(task:StoredTask, reserve=false) {
+    const key='allocation:'+task.taskId;
     const request = this.getSetting<Resource>('resource:' + task.taskId);
-    if (!request) return;
-    const busy = this.resourceConflict(request,task.taskId);
-    if (busy) return {uncertain:busy.uncertain, reason:'等待资源 '+request.name+' · '+busy.owner+(busy.uncertain?' 待核对':' 占用中')};
+    if (!request) {
+      if (reserve && this.getSetting(key)) this.setSetting(key,undefined);
+      return;
+    }
+    const {value,busy}=allocation(this,request,task.taskId);
+    if (busy) return {uncertain:busy.uncertain || !!busy.unavailable,
+      reason:'等待资源 '+(request.names?.join('、')??request.name)+' · '+busy.owner+(busy.uncertain?' 待核对':'')};
+    if (reserve) {
+      this.setSetting(key,value);
+      this.appendEvent('resource.assigned',{taskId:task.taskId,waveId:task.waveId,names:value.names??[value.name]});
+    }
   }
 
   resourceConflict(request: Resource, taskId:string) {
-    for (const peer of this.resourcePeers?.() ?? [this]) {
-      const owner = peer.heldResources().find(r => r.name === request.name &&
-        (peer !== this || r.taskId !== taskId) && (r.access === 'exclusive' || request.access === 'exclusive'));
-      if (owner) return {owner: peer !== this ? '其他工作区' : owner.assignee, uncertain:owner.uncertain};
-    }
+    return allocation(this,request,taskId).busy;
   }
 
   readonly activity = new Map<string,NonNullable<Task['activity']> & {summary?:string}>();
@@ -189,6 +201,7 @@ export class WorkspaceStateStore extends SqlStore {
     return this.db.prepare(`SELECT workspace_seq AS seq,created_at AS at,event_type AS type,payload_json AS data
       FROM events WHERE workspace_id=? AND json_extract(payload_json,'$.taskId')=? AND workspace_seq<?
       AND event_type IN ('turn.tool_completed','reconciliation.required','task.report_requested','task.engine_retry','task.helper_interrupted',
+        'task.checkpoint','task.job','task.pause_notice','task.failure_notice','task.inactive','resource.assigned','task.message',
         'reconciliation.completed','task.evidence_linked','task.updated','task.source_read','model.changed','approval.answered')
       ORDER BY workspace_seq DESC LIMIT 101`).all(this.workspaceId,taskId,before)
       .map(row=>({seq:Number(row.seq),at:Number(row.at),type:String(row.type),data:JSON.parse(String(row.data)) as Record<string,unknown>}));
@@ -238,7 +251,7 @@ export class WorkspaceStateStore extends SqlStore {
       const titles = new Map(this.db.prepare('SELECT wave_id,cancelled_by_user,substr(goal,1,120) AS title FROM waves WHERE workspace_id=?')
         .all(this.workspaceId).map(r=>[String(r.wave_id), {title:String(r.title),cancelled:!!r.cancelled_by_user}]));
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
-        WHERE workspace_id = ? AND (key GLOB 'usage:*' OR key GLOB 'resource:*'
+        WHERE workspace_id = ? AND (key GLOB 'checkpoint:*' OR key GLOB 'job:*' OR key GLOB 'pauseNotice:*' OR key GLOB 'usage:*' OR key GLOB 'resource:*' OR key GLOB 'allocation:*'
           OR key GLOB 'kb.capture:*' OR key GLOB 'goalControl:*' OR key GLOB 'previousDelivery:*' OR key GLOB 'planningCut:*' OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'engineSwitch:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*')`).all(this.workspaceId)
         .map(row => [String(row.key), JSON.parse(String(row.value)) as unknown]));
       return {
@@ -251,6 +264,8 @@ export class WorkspaceStateStore extends SqlStore {
         waves: view ? [] : this.listWaves().map(({ activeIntervalStartedAt: _a, cancelledByUser: _c, ...w }) => w),
         tasks: tasks.map((stored): Task => {
           const { prePauseStatus: _p, pausedAt: _pa, targetDir: _td, helper: _h, ...task } = stored;
+          const coordination=coordinationSummary(this,stored,meta);
+          if (coordination) task.coordination=coordination;
           const control=meta.get('goalControl:'+task.waveId) as Task['goalControl'];
           if (steering.has(task.taskId)) task.steerPending=true;
           if (control) {
@@ -279,7 +294,7 @@ export class WorkspaceStateStore extends SqlStore {
           }
           const request = meta.get('resource:' + task.taskId) as Resource | undefined;
           if (request && (held.has(task.taskId) || !['succeeded','failed','cancelled','timed_out'].includes(task.status)))
-            task.resource = {...request, held:held.has(task.taskId)};
+            task.resource = {...(held.has(task.taskId) ? (meta.get('allocation:'+task.taskId) as Resource | undefined) ?? request : request), held:held.has(task.taskId)};
           if (task.status === 'ready' && queueReason) task.queueReason = queueReason(stored);
           if (task.status==='running') {
             const current = this.activity.get(task.taskId);

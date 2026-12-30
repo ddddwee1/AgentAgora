@@ -21,6 +21,8 @@ export function requestReport(store: WorkspaceStateStore, task: StoredTask, answ
     store.setSetting('reportTool:'+task.taskId,{label,status,exitCode,reason});
   }
   // The original execution has stopped. Reporting does not need a device.
+  const resource=store.getSetting('resource:'+task.taskId);
+  if (resource) store.setSetting('reportResource:'+task.taskId,resource);
   store.setSetting('resource:' + task.taskId, undefined);
   store.appendEvent('task.report_requested', { taskId: task.taskId, waveId: task.waveId, revision: task.revision });
   store.updateTask(task.taskId, task.status === 'paused' ? { prePauseStatus: 'ready' } : { status: 'ready' });
@@ -33,7 +35,7 @@ export function reportPrompt(store: WorkspaceStateStore, task: StoredTask) {
     JSON.stringify({ assignment: task.acceptanceCriteria, draft: draft || null, lastTool:store.getSetting('reportTool:'+task.taskId) }) +
     '\n如果材料只有进度、存在阻塞或没有足够依据交付，请直接说明原因和未完成项，不要写确认行。' +
     '如果报告已完成，保留结果、证据、失败和未核实项，末尾另起一行原样写 ' + completionLine(task.taskId) +
-    '。在最后的 ]] 前按实际情况加 |failed、|unverified、|deferred 或 |passed。不得把未验证项改为通过。';
+    '。在最后的 ]] 前按实际情况加 |failed、|unverified 或 |deferred。补报不能新增通过结论。';
 }
 
 export async function observeDelivery(dir: string, exec: ActiveTaskExecution) {
@@ -54,7 +56,7 @@ export async function observeDelivery(dir: string, exec: ActiveTaskExecution) {
 /** `keepOnly` records the answer without delivering it, for an owner whose required branch failed. */
 export function collectDelivery(store: WorkspaceStateStore, task: StoredTask, exec: ActiveTaskExecution,
   answer: string | undefined, observation: Awaited<ReturnType<typeof observeDelivery>>, keepOnly = false) {
-  const live = task.status === 'running' || (keepOnly && task.status === 'paused' && task.prePauseStatus === 'running');
+  const live = task.status === 'running' || (task.status === 'paused' && task.prePauseStatus === 'running');
   if (!live || (!keepOnly &&
       (store.listWaitGroups({taskId: task.taskId}).some(g => g.taskRevision === task.revision && g.status === 'collecting') ||
       store.listUserInputs({taskId: task.taskId, status: 'pending'}).some(u => u.isBlocking)))) return;
@@ -79,6 +81,7 @@ export function collectDelivery(store: WorkspaceStateStore, task: StoredTask, ex
 
   if (candidate.verdict !== 'pending') return 'failed';
   store.markArtifactDelivered(candidate.artifactId);
-  store.updateTask(task.taskId, { status: 'succeeded' });
+  store.updateTask(task.taskId, { status: 'succeeded', prePauseStatus:null, pausedAt:null });
+  store.setSetting('userPaused:'+task.taskId,undefined);
   return 'delivered';
 }

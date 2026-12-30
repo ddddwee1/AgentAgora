@@ -59,6 +59,9 @@ describe('command line options', () => {
     expect(parseFlags(['commit', 'a.ts', '--message', '--amend 不可用'])).toEqual({ positionals: ['commit', 'a.ts'], flags: { message: '--amend 不可用' } });
     expect(parseFlags(['auto', '--no-repo-write', '--', '--force', '是什么'])).toEqual({ positionals: ['auto', '--force', '是什么'], flags: { 'no-repo-write': true } });
     expect(parseFlags(['model', 'set', 'codex', 'gpt', '--effort=high'])).toEqual({ positionals: ['model', 'set', 'codex', 'gpt'], flags: { effort: 'high' } });
+    expect(parseFlags(['pause','wave-1','--drain'])).toEqual({positionals:['pause','wave-1'],flags:{drain:true}});
+    expect(parseFlags(['pause','task-2','--interrupt'])).toEqual({positionals:['pause','task-2'],flags:{interrupt:true}});
+    expect(() => parseFlags(['resume','task-2','--interrupt'])).toThrow();
     expect(parseFlags([])).toEqual({ positionals: [], flags: {} });
     expect(parseFlags(['--no-mouse', '--workspace', 'demo'])).toEqual({ positionals: [], flags: { 'no-mouse': true, workspace: 'demo' } });
     expect(() => parseFlags(['status', '--no-mouse'])).toThrow(/^status 不支持 --no-mouse/);
@@ -81,7 +84,7 @@ describe('command line options', () => {
   it('accepts every option that the help text offers', () => {
     const samples: Record<string, string[]> = {
       '': ['no-mouse', 'self-dev', 'workspace', 'config', 'socket', 'help'], upgrade: ['package', 'background'],
-      auto: ['no-repo-write'], model: ['refresh', 'effort'], quota: ['refresh', 'json'], commit: ['message'],
+      auto: ['no-repo-write'], pause: ['drain','interrupt'], model: ['refresh', 'effort'], quota: ['refresh', 'json'], commit: ['message'],
       kb: ['tag','limit','offset','ref','title','file','tags','scope','kind','target','expected','base','local-only','shareable','hardware','op','confirm'],
       workspace: ['keep-config','dry-run','confirm'],
       remote: ['name'],

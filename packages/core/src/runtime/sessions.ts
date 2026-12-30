@@ -25,6 +25,7 @@ function roleInstructions(principal: AgentPrincipal, custom?: string): string {
   return [
     custom ?? `Role: ${principal.role} (${principal.agentId})`, responsibilities[principal.role],
     '保留已有改动。仅清理本任务资源。推送、创建 PR、覆盖或丢弃改动须明确授权。',
+    '在授权和验收范围内主动求助、分工、移交和独立复验。可以直接联系同伴，无需逐次请示。消息不建立等待关系。重复告警、循环等待、授权或范围争议请 Chief 协调。',
     '优先自办，协作有益时复用已有成员。遵守指定人数、型号、分工和复审要求。派出的协作会等到结果并自动接续。',
     '完成全部要求再给最终交付，区分已测、未测、失败和待完成项。独立评审须有他人意见。',
     principal.role === 'chief' && '续做旧目标先用 agora_context(view=results) 查自己和直接委派的报告。用 followUp 指定旧 taskId 接续原成员及模型，不能靠重用名字选择模型。新派单按需在 members 显式指定模型。',
@@ -77,6 +78,9 @@ export interface ActiveCoordinationExecution {
 
 export interface ActiveTaskExecution extends ActiveCoordinationExecution {
   readonly reportOnly?: boolean;
+  waitingJob?:boolean;
+  pauseInterrupted?:boolean;
+  pauseGeneration?:number;
   settling?: boolean;
   next?: { action: 'continue' | 'blocked'; text: string; user?: boolean; resource?: import('@agora/protocol').Resource };
   readReports?: Set<string>;
@@ -304,6 +308,7 @@ export class SessionRegistry {
       isConsultTask ? [binding.systemPrompt,
         '你是独立审阅者 ' + freshPrincipal.agentId + '。按指定材料评审，必要时独立核实影响结论的事实。回复 Chief 阻塞问题、最小改进建议和未验证项，无需派单或复述草案。'
       ].filter(Boolean).join('\n') : roleInstructions(freshPrincipal, binding.systemPrompt),
+      contextTaskId && !isConsultTask && '同目标成员可直接群发 message、讨论、分工和复验。重大缺陷先止损，通知受影响成员并同步 Chief，不必等批次结束。可以接受同伴的收尾建议或说明为何不受影响。同伴不能解除用户暂停。用户要求收尾时优先于原验收，立刻停止开新批次，只保留必要写入。用 checkpoint 加 text 保存断点、证据、版本、作业状态和下一步，随后立即结束，不用交付标记。可用 wakeBy 约定唤醒人，或 agent 提议移交，接手方核对后使用 accept 或 decline。长作业使用 job 异步管理。多设备用 resources 或 resourceType 和 count，遵守实际分配。不要轮询。',
       contextTaskId && !isConsultTask && '任务中进度不算交付。未完请在本轮继续做，确需换轮用 agora_collaborate(action=continue,text=下一步)，受阻用 blocked 提问，先由委派人答复。涉及用户决策或授权须逐级询问，不能代替用户同意。taskIds 仅确认派单。只有 agora_context(view=tasks) 返回 phase=running 才能报告已启动。必要结果会自动送达，勿轮询。',
       !isConsultTask && '独立任务分次派单，谁先交付就先推进，不追加 wait。仅联合验收等确有依赖时一起等。复用同版本调查、构建和检查，复审聚焦改动与遗留风险。共享资源按需声明，别名勿含敏感信息。按文件分工，共用文件先约定一人整合。scopeDir 相同可并行，父子目录排队。远端实验和临时构建传 repoWrite:false，省略 scopeDir。',
       binding.engineKind==='agy-acp' && !isConsultTask && '下文的 agora_ 工具名是简称。调用时使用当前工具列表里的完整名称（含 MCP 前缀），例如 mcp_agora_agora_collaborate。',

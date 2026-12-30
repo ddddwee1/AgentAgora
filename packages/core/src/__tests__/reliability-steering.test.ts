@@ -169,7 +169,7 @@ describe('steering', () => {
         expect(steer1.status).toBe('next_turn');
         expect(orch.store.getInboxDelivery(steer1.messageId, 'w1')?.status).toBe('queued');
 
-        // Next turn (turn 2) delivers steer1, and a delayed turn/steer RPC rejection on turn 2 ALSO requeues steer2!
+        // A different assignment in the same wave must not receive steer1.
         const t2 = orch.store.createTask({
           taskId: 't-c2', waveId: wave.waveId, projectId: 'main', title: 'C2', assignee: 'w1',
           acceptanceCriteria: 'ok', targetDir: p1Dir,
@@ -180,18 +180,18 @@ describe('steering', () => {
         const steer2 = await orch.intervene('user:op', 'w1', 'must-not-be-lost-rpc-rej');
         const res2 = await turn2P;
         expect(res2.terminalEvent.type).toBe('turn.completed');
-        expect(promptsSeen[1]).toContain('must-not-be-lost-buffered');
-        expect(orch.store.getInboxDelivery(steer1.messageId, 'w1')?.status).toBe('confirmed');
+        expect(promptsSeen[1]).not.toContain('must-not-be-lost-buffered');
+        expect(orch.store.getInboxDelivery(steer1.messageId, 'w1')?.status).toBe('queued');
         expect(steer2.status).toBe('next_turn');
         expect(orch.store.getInboxDelivery(steer2.messageId, 'w1')?.status).toBe('queued');
 
-        // Turn 3 delivers steer2 and confirms it!
-        const t3 = orch.store.createTask({
-          taskId: 't-c3', waveId: wave.waveId, projectId: 'main', title: 'C3', assignee: 'w1',
-          acceptanceCriteria: 'ok', targetDir: p1Dir,
-        });
-        await orch.dispatchTaskAttempt(t3.taskId, { prompt: 'turn-3' });
-        expect(promptsSeen[2]).toContain('must-not-be-lost-rpc-rej');
+        // Both rejected messages reach the next turn of their respective assignments.
+        await orch.dispatchTaskAttempt(t1.taskId, { prompt: 'turn-3' });
+        expect(promptsSeen[2]).toContain('must-not-be-lost-buffered');
+        expect(promptsSeen[2]).not.toContain('must-not-be-lost-rpc-rej');
+        expect(orch.store.getInboxDelivery(steer1.messageId, 'w1')?.status).toBe('confirmed');
+        await orch.dispatchTaskAttempt(t2.taskId, { prompt: 'turn-4' });
+        expect(promptsSeen[3]).toContain('must-not-be-lost-rpc-rej');
         expect(orch.store.getInboxDelivery(steer2.messageId, 'w1')?.status).toBe('confirmed');
       }
     });

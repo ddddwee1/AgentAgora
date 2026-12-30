@@ -28,7 +28,7 @@ export function taskTree(tasks:Task[]) {
   return {result,depth};
 }
 
-export function useInspection(api:ReadPanel|undefined,taskId:string|undefined,seq:number) {
+export function useInspection(api:ReadPanel|undefined,taskId:string|undefined,seq:number):{data?:TaskInspection;error:string} {
   const [data,setData]=useState<TaskInspection>();
   const [error,setError]=useState('');
   const refresh=useRef<()=>void>(()=>{});
@@ -64,6 +64,10 @@ export function timelineLines(data?:TaskInspection) {
 export function detailLines(data?:TaskInspection,includeTimeline=true) {
   if (!data) return [];
   return [
+    ...(data.private.checkpoint?['进度记录 '+data.private.checkpoint.text,
+      ...(data.private.checkpoint.decision?['协调决定 '+data.private.checkpoint.decision]:[])]:[]),
+    ...(data.private.job?['作业 '+(data.private.job.external??data.private.job.id),
+      ...(data.private.job.log?['日志 '+data.private.job.log]:[])]:[]),
     ...data.interrupted.map(i=>'执行中断，结果未知 · '+i.attemptId+' · 写锁保留到确认停止'),
     ...data.private.locks.map(l=>'写锁 '+l.target+' · '+l.status),
     ...data.private.resources.map(r=>'占用资源 '+r),

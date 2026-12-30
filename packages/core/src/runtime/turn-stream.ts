@@ -44,6 +44,7 @@ interface Turn {
   waveId?: string;
   startedAt: number;
   task?: { taskId: string; pool: 'execution' | 'interaction'; review: boolean };
+  waitForJob?:()=>Promise<import('./jobs.js').Job|undefined>;
   /** Whether the user asked for this turn to stop. */
   cancelRequested(): boolean;
 }
@@ -57,6 +58,7 @@ export function cancelled(hostSessionId: string, turnId: string, clock: Clock): 
 // RPC exceptions and subprocess stderr can contain credentials or local paths.
 export function turnFailure(event: AgoraEvent) {
   if (event.type !== 'turn.failed') return;
+  if (event.code==='JOB_OUTCOME_UNKNOWN') return '未收到作业停止依据，请先核对本地进程组或远端作业。';
   if (event.code==='AGY_STEER_STALLED') return 'AGY 插话后长时间没有进展，结果未知。请在执行面板核对旧执行和插话送达情况。';
   if (event.code==='AGY_OUTPUT_CLOSED' || event.code==='AGY_PROCESS_EXITED') return 'AGY 连接已断开，未收到终态。请在执行面板核对。';
   if (event.executionOutcomeUnknown) return;
@@ -234,6 +236,13 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       } else terminal = ev;
     }
   }
+  const job=await turn.waitForJob?.();
+  if(job) {
+    usedTools=true;
+    if (!job.external) confirmed=false;
+    if (job.status!=='exited') terminal={type:'turn.failed',code:'JOB_OUTCOME_UNKNOWN',hostSessionId,turnId,
+      message:'作业停止情况待核对',executionOutcomeUnknown:true,retriable:false,timestamp:clock.now()};
+  }
   const finalEv = terminal ?? {
     type: 'turn.failed' as const, hostSessionId, turnId, code: 'STREAM_ENDED_WITHOUT_TERMINAL',
     message: (task ? 'Adapter event' : 'Coordination adapter') + ' stream ended without emitting a terminal event',
@@ -252,6 +261,13 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     const first=(finalEv.finalText || lastMessage || '').trim().split('\n',1)[0]!.replace(/[*#\x60_]/g,'').trim();
     if (review && /^(?:(?:(?:评审|审查|复审|终审|验收|审核|签收)?结论|verdict)\s*[:：]\s*)?(?:FAIL(?:ED)?\b|不通过|未通过|不予通过|不予\s*PASS|拒绝通过)/i.test(first))
       assessment=[...new Set<Assessment>(['failed',...(assessment??[])])];
+    // A text-only correction supplies no new proof. Never upgrade the original verdict.
+    if (bound.sessionProfile==='report') {
+      const original=store.getSetting<string>('reportDraft:'+task.taskId)??'';
+      const negative=/(?:^|\n)\s*(?:[\s#*]*(?:结论|验收|复审|verdict)\s*[:：]?\s*)?(?:未通过|失败|不通过|FAIL(?:ED)?\b)/i.test(original);
+      assessment=[...new Set<Assessment>([...(assessment??[]).filter(a=>a!=='passed'),negative?'failed':'unverified'])];
+      localPassed=false;
+    }
     if (assessment?.some(v=>v!=='passed')) assessment=assessment.filter(v=>v!=='passed');
   }
   function persist(refusal?: Refusal) {
@@ -287,7 +303,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       ...(lastMessage && 'finalText' in finalEv && lastMessage === finalEv.finalText ? { mirrorsMessage: true } : {}),
       finalText: 'finalText' in finalEv ? finalEv.finalText ?? '' : '', outcomeUnknown });
   }
-  return { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment, localPassed, usedTools, lastTool };
+  return { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment, localPassed, usedTools, lastTool, job };
 }
 
 /** The files that an approval would change, as far as the engine names them. */

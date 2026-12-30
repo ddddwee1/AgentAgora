@@ -38,7 +38,7 @@ const helpSections: ReadonlyArray<readonly [string, ReadonlyArray<readonly [stri
     ['↑ ↓  k j', '切换成员；任务页中选择任务，Enter 查看'],
     ['1 2 3 4  Tab', '切换对话、任务、模型和账号额度，额度页按 r 刷新'],
     ['[ ]  0  !', '任务页按目标切换，0 全部任务，! 跳到待处理项'],
-    ['z', '暂停或恢复所选目标。当前轮次会继续至结束'],
+    ['z', '暂停并通知成员收尾，或恢复所选目标'],
     ['r  C', '在待补交付的任务详情按 r 重试补交，按 C 取消目标。核对命令后按 Enter 确认'],
     ['x', '本机核对：确认中断的执行已停止，重查成员读过的资料'],
     ['g', '任务页中打开执行人的对话；对话中打开它正在执行的任务'],
@@ -295,7 +295,11 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ...(quiet(task)?['已超过 2 分钟无新进展，尚未收到结束回执。']:[]),
     ...(task.steerPending?['插话送达待确认，避免重复发送。']:[]),
     ...(task.queueReason ? [task.queueReason] : []),
-    ...(task.resource ? ['资源  ' + task.resource.name + ' · ' + (task.resource.access==='shared'?'共享':'独占') +
+    ...(task.coordination ? [task.coordination.progress,task.coordination.pause,task.coordination.job,task.coordination.activity,
+      task.coordination.recipient && '拟接手  '+task.coordination.recipient,task.coordination.wakeBy && '约定唤醒  '+task.coordination.wakeBy,
+      task.coordination.decisionBy && '决定  '+task.coordination.decisionBy,
+      task.coordination.notified && '异常回报  '+task.coordination.notified].filter((x):x is string=>!!x):[]),
+    ...(task.resource ? ['资源  ' + (task.resource.names?.join('、')??task.resource.name) + ' · ' + (task.resource.access==='shared'?'共享':'独占') +
       (task.resource.held?' · 占用中':' · 未占用')] : []),
     ...(task.parentTaskId ? ['上级任务  '+task.parentTaskId] : []),
     ...(task.followUp ? ['上次交付  '+task.followUp] : []),

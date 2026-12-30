@@ -54,6 +54,8 @@ export const ProfilesSchema = z.object({
 } satisfies Record<ModelScope, z.ZodTypeAny>);
 export type Profiles = z.infer<typeof ProfilesSchema>;
 export const MembersSchema = ModelChoiceSchema.partial().extend({
+  resource:z.string().optional(),resources:z.array(z.string()).optional(),resourceType:z.enum(['npu','gpu']).optional(),
+  count:z.number().int().positive().optional(),access:z.enum(['exclusive','shared']).optional(),
   id: z.string().trim().min(1).optional(), text: z.string().trim().min(1).optional(), repoWrite: z.boolean().optional(),
 })
   .strict().refine(m => (m.id || m.adapter || m.model) && (!m.effort || m.adapter || m.model)).array().nonempty();

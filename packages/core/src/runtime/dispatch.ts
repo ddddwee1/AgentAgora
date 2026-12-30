@@ -1,3 +1,4 @@
+import { checkpoint, parkCheckpoint, saveCheckpoint, markSaved } from './checkpoints.js';
 import { carriedPrompt } from './carried.js';
 import { userPaused } from './goal-control.js';
 import { required, conflict, deny, fail, fields } from '../support.js';
@@ -48,6 +49,7 @@ function park(task: StoredTask) {
 }
 
 interface DispatchHost {
+  readonly jobs:import('./jobs.js').Jobs;
   notifyOwner(task:StoredTask,owner:StoredTask,question:string):void;
   readonly workspaceId: string;
   readonly store: WorkspaceStateStore;
@@ -410,7 +412,7 @@ export class TurnDispatcher {
         }
 
         // No await between this conflict check and creating the execution intent.
-        const busy = store.resourceBlocker(freshTask);
+        const busy = store.resourceBlocker(freshTask,true);
         if (busy) conflict('RESOURCE_BUSY', busy.reason);
         waveTracker.recordTurnStarted(wave.waveId);
 
@@ -681,17 +683,21 @@ export class TurnDispatcher {
         throw new SimulatedCrashError(input.crashPoint);
       }
 
-      const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment, localPassed, usedTools, lastTool } = await consumeTurn(this.host, stream, {
+      const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment, localPassed, usedTools, lastTool, job } = await consumeTurn(this.host, stream, {
         principal, bound, turnId, attemptId, waveId: wave.waveId,
         startedAt: attempt.startedAt, task: { taskId, pool, review: taskBefore.helper?.action === 'review' }, cancelRequested,
+        waitForJob:()=>this.host.jobs.wait(activeExec!),
       }, this.hooks.subscribers, (ev, files, execution) => this.hooks.handleToolApproval(hostSessionId, execution, ev, files));
 
       activeExec.settling = true;
       const answer = finalEv.type === 'turn.completed' ? finalEv.finalText?.trim() || lastMessage : undefined;
+      const jobComplete=job && !job.external && checkpoint(store,taskId)?.attemptId!==attemptId &&
+        !userPaused(store,taskBefore) && !store.goalControl(wave.waveId).paused;
       const next = finalEv.type === 'turn.completed'
-        ? activeExec.next ?? (question && !answer ? {action:'blocked' as const,text:question.helper!.question!} : undefined)
+        ? activeExec.next ?? (jobComplete ? {action:'continue' as const,text:'后台作业已退出，请查看日志并核对结果，勿重复启动。'+JSON.stringify(job)} : undefined) ?? (question && !answer ? {action:'blocked' as const,text:question.helper!.question!} : undefined)
         : undefined;
-      const unconfirmed = needsConfirmation && (!confirmed || (reportOnly && usedTools));
+      const unsupported = reportOnly && !store.getSetting('reportDraft:'+taskId) && !store.getSetting('reportTool:'+taskId);
+      const unconfirmed = needsConfirmation && (!confirmed || (reportOnly && usedTools) || unsupported);
       let observation = targetDir && answer && !question && !next && !unconfirmed && !outcomeUnknown &&
         !store.listArtifacts(taskId).some(a => a.attemptId === attemptId) &&
         !store.listWaitGroups({taskId, status:'collecting'}).length
@@ -816,9 +822,26 @@ export class TurnDispatcher {
             const transient = !branchFailed && !issue && !refusal && !reportOnly && finalEv.type === 'turn.failed' &&
               (finalEv.retriable || finalEv.code === 'CODEX_BUSY');
             const retryTurn = transient && !usedTools && store.getSetting('engineRetry:'+taskId) !== attempt.taskRevision;
-            if (retryTurn) {
+            if (retryTurn && !activeExec?.pauseInterrupted && !userPaused(store,taskBefore) && !store.goalControl(wave.waveId).paused) {
               store.setSetting('engineRetry:'+taskId, attempt.taskRevision);
               store.appendEvent('task.engine_retry', {taskId, attemptId, waveId:wave.waveId});
+            }
+            const point=checkpoint(store,taskId);
+            const saved=point?.attemptId===attemptId && point.revision===attempt.taskRevision;
+            const pausing=task && (activeExec?.pauseInterrupted || userPaused(store,task) || store.goalControl(wave.waveId).paused);
+            if(task && !branchFailed && task.revision===attempt.taskRevision &&
+                !['succeeded','cancelled','failed','needs_reconciliation','awaiting_human'].includes(task.status) &&
+                !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking) &&
+                (saved || (pausing && !question && !next && (unconfirmed || finalEv.type==='turn.cancelled') &&
+                  !store.listWaitGroups({taskId,status:'collecting'}).length))) {
+              const pointToKeep=saved?point:saveCheckpoint(store,task,attemptId,
+                (answer?.trim()||'本轮应暂停请求收尾。继续前请先核对已有操作。').slice(-8000));
+              if (saved && (point.recipient || point.wakeBy || !pausing)) parkCheckpoint(store,task,pointToKeep);
+              else {
+                markSaved(store,task,pointToKeep);
+                store.updateTask(taskId,task.status==='paused'?{prePauseStatus:'ready'}:{status:'ready'});
+              }
+              return;
             }
             const status = branchFailed && finalEv.type !== 'turn.cancelled' ? 'failed'
               : finalEv.type === 'turn.failed' ? (refusal?.switched || !reportOnly && issue || retryTurn ? 'ready' : 'failed')
@@ -835,6 +858,16 @@ export class TurnDispatcher {
               !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking);
             if (!next && finalEv.type === 'turn.completed' && store.getSetting(stepKey)) {
               store.setSetting(stepKey,undefined);
+            }
+            const lateInput=live && reportOnly && !next && finalEv.type==='turn.completed' && !branchFailed &&
+              store.pendingTaskInputs(taskId,task.revision,task.assignee).length>0;
+            if (lateInput) {
+              store.setSetting('nextStep:'+taskId,'补报期间收到用户新指示，先核对已有工作，禁止重做。上轮记录 '+
+                JSON.stringify((answer || store.getSetting<string>('reportDraft:'+taskId) || '').slice(-2000)));
+              store.setSetting('resource:'+taskId,store.getSetting('reportResource:'+taskId));
+              store.setSetting('reportRetry:'+taskId,undefined);
+              store.updateTask(taskId,task.status==='paused'?{prePauseStatus:'ready'}:{status:'ready'});
+              return;
             }
             const delivery = task && !question && !unconfirmed && !next && status === 'awaiting_review' && finalEv.type === 'turn.completed'
               ? collectDelivery(store, task, activeExec!, answer, observation)
@@ -854,6 +887,10 @@ export class TurnDispatcher {
               // Work that two engines refuse stays undone. After any other end the owner may give it to a third one.
               const reassign = refusal ? refusal.reassign : binding.standIn && finalEv.nativeStatus !== 'refusal';
               returnStoppedHelper(store,task,reassign ? 'refused' : undefined);
+            } else if (live && !branchFailed && !task.helper && !transient && status==='failed' && finalEv.type==='turn.failed' &&
+                store.getSetting('delegatedBy:'+taskId)) {
+              if(!store.getSetting('turnError:'+taskId)) store.setSetting('turnError:'+taskId,'引擎中断，本轮未交付。');
+              returnStoppedHelper(store,task,'engine_failed');
             } else if (live && transient && !retryTurn) {
               const reason = turnFailure(finalEv) ?? '引擎暂时不可用。';
               store.setSetting('turnError:'+taskId, reason + (usedTools
@@ -881,7 +918,7 @@ export class TurnDispatcher {
             else if (missing && !reportOnly) requestReport(store, task, answer, lastTool);
             else if (missing) {
               store.setSetting('turnError:' + taskId, '补交一次后仍未收到有效交付。请核对已有工作和阻塞原因。');
-              if (answer?.trim()) store.setSetting('reportDraft:'+taskId,answer.trim().slice(-768));
+              if (answer?.trim()) store.setSetting('reportReason:'+taskId,answer.trim().slice(-768));
               returnStoppedHelper(store,task,'missing_report');
               store.updateTask(taskId,task.status === 'paused' ? {prePauseStatus:'failed'} : {status:'failed'});
             }
@@ -925,6 +962,7 @@ export class TurnDispatcher {
         }
 
         if (externallyDispatched) {
+          this.host.jobs.stop(attemptId);
           // Rule C2: exception AFTER external dispatch without confirmed clean stop -> NEVER release write lock & hold reconciling capacity!
           if (pool === 'execution') {
             scheduler.acquireReconcilingSlot(executionIntent.intentId);
@@ -1024,6 +1062,10 @@ export class TurnDispatcher {
               } else if (curTask?.status === 'running' && revertStatus === 'failed' && binding.standIn) {
                 store.setSetting('turnError:' + taskId, 'Codex 因 cyber_policy 中止后，备用引擎 ' + engineLabel(binding) + ' 未能启动，任务未完成。');
                 returnStoppedHelper(store, curTask, 'refused');
+              }
+              else if (curTask?.status==='running' && revertStatus==='failed' && !curTask.helper && store.getSetting('delegatedBy:'+taskId)) {
+                store.setSetting('turnError:'+taskId,failure||'成员引擎未启动。');
+                returnStoppedHelper(store,curTask,'engine_failed');
               }
               if (curTask?.status === 'running' || (stoppedByUser && curTask?.status === 'paused')) {
                 store.updateTask(taskId, { status: revertStatus });

@@ -2,6 +2,8 @@ import type { ActorKey, ExecutionIntent, ExecutionStopEvidence } from '@agora/pr
 import { logFailure } from '@agora/protocol';
 import { ReconcileConflictError } from '../errors.js';
 import type { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
+import { checkpoint, parkCheckpoint } from '../runtime/checkpoints.js';
+import { confirmJobStopped } from '../runtime/jobs.js';
 import { userPaused } from '../runtime/goal-control.js';
 import { returnStoppedHelper } from '../waitgroup/waitgroup-engine.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
@@ -124,6 +126,8 @@ export class ReconciliationManager {
     // A lost correction consumed the one report attempt. A fresh revision
     // here would accidentally start the original work with full tools again.
     const lostReport = current && sent && meta?.reportOnly;
+    const point = checkpoint(store,taskId);
+    const parked = current && sent && !lostReport && point?.attemptId===attemptId && point.revision===task.revision;
     const again = current && !lostReport;
     // An attempt of another task is never settled here: its deliveries and its lock are not this task's to release.
     if (attempt.taskId !== taskId || !stopped(stopEvidence) || !store.transitionReconcilingIntent(intentId, writeGeneration, 'reconciled'))
@@ -144,7 +148,12 @@ export class ReconciliationManager {
       if (!again) store.cancelResumeIntent(id, meta!.leaseId ?? undefined);
       else if (!meta!.leaseId || !store.requeueResumeIntent(id, meta!.leaseId)) restart = true;
     }
-    if (lostReport) {
+    confirmJobStopped(store,taskId,attemptId);
+    if (parked) {
+      // Coordination and progress outlive loss of the original stop receipt.
+      // Only the confirmed stop above permits a pending handoff to take effect.
+      parkCheckpoint(store,task,point);
+    } else if (lostReport) {
       store.setSetting('turnError:'+taskId,'补交报告时连接中断，已确认停止，原任务未重跑。');
       returnStoppedHelper(store,task,'report_failed');
       store.updateTask(taskId,{status:'failed'});

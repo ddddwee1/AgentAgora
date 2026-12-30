@@ -62,6 +62,10 @@ export type Assessment = z.infer<typeof AssessmentSchema>;
 export const ResourceSchema = z.object({
   name: z.string().trim().min(1).max(64).regex(/^[\p{L}\p{N}][\p{L}\p{N}_.:-]*$/u),
   access: z.enum(['shared','exclusive']).default('exclusive'),
+  names: z.array(z.string()).nonempty().optional(),
+  resourceType: z.enum(['npu','gpu']).optional(),
+  count: z.number().int().positive().optional(),
+  devices: z.array(z.object({physical:z.number(),visible:z.number().nullable()})).optional(),
 });
 export type Resource = z.infer<typeof ResourceSchema>;
 // Bounded, display-only summaries. No shell arguments, file paths or output.
@@ -99,6 +103,11 @@ export const TaskSchema = z.object({
   goalControl: z.object({paused:z.boolean(), revision:z.number().int().nonnegative(),
     running:z.array(z.string()).optional(),uncertain:z.array(z.string()).optional()}).optional(),
   steerPending:z.boolean().optional(),
+  coordination:z.object({
+    progress:z.string().optional(), checkpointId:z.string().optional(),author:z.string().optional(),recipient:z.string().optional(),
+    decisionBy:z.string().optional(),wakeBy:z.string().optional(),pause:z.string().optional(),job:z.string().optional(),
+    activity:z.string().optional(),notified:z.string().optional(),updated:z.number().optional(),
+  }).optional(),
   goalIssue:z.enum(['cancelled','planning_interrupted']).optional(),
   parentTaskId: z.string().optional(),
   followUp: z.string().optional(),

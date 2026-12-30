@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { formatAgentActorKey, ResourceSchema, MembersSchema, type AgentPrincipal } from '@agora/protocol';
+import { formatAgentActorKey, MembersSchema, type AgentPrincipal } from '@agora/protocol';
 import { conflict, deny, invalid, required, validName } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { ModelInput } from './runtime.js';
@@ -9,13 +9,8 @@ import type { PreviousDelivery } from '../store/dependencies.js';
 import type { StoredTask } from '../store/records.js';
 import { catalogChoice } from './model-directory.js';
 
-export function requestedResource(args: Record<string,unknown>) {
-  if (args.resource === undefined && args.access === undefined && !['claim','release'].includes(String(args.action))) return;
-  const parsed = ResourceSchema.safeParse({name:args.resource, access:args.access});
-  if (!parsed.success || !['delegate','continue','claim','release'].includes(String(args.action)))
-    invalid('INVALID_RESOURCE','请使用 1–64 字的资源别名和 shared 或 exclusive，仅在 delegate、continue、claim 或 release 时指定');
-  return {...parsed.data,name:parsed.data.name.normalize('NFC')};
-}
+import { requestedResource, requirement } from '../runtime/resources.js';
+export { requestedResource };
 
 // Validate the entire recipient list before the assignment creates temporary members.
 export function selectMembers(org: AgoraOrchestrator, args: Record<string,unknown>) {
@@ -35,7 +30,9 @@ export function selectMembers(org: AgoraOrchestrator, args: Record<string,unknow
     seen.add(id);
     const choice = m.model ? catalogChoice(m.model,org.models.catalogs,m.adapter,m.effort) : m;
     const model:ModelInput | undefined = choice.adapter ? {engineKind:choice.adapter, model:choice.model, effort:choice.effort} : undefined;
-    return {id, model, text:m.text, repoWrite:m.repoWrite};
+    const resource=requestedResource({...m,action:args.action});
+    if (resource && requestedResource(args)) invalid('INVALID_RESOURCE','设备需求请在 members 中分别指定，或使用统一声明');
+    return {id, model, text:m.text, repoWrite:m.repoWrite, resource};
   });
 }
 
@@ -201,7 +198,8 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         // delegator so an unsuccessful report can be returned to it once.
         if (org.inChiefChat) store.setSetting('delegatedBy:'+taskId,actor.agentId);
         if (previous) store.setSetting('previousDelivery:'+taskId,previous);
-        if (resource) store.setSetting('resource:'+taskId,resource);
+        const device=m.resource??resource??(previous && requirement(store,previous.taskId));
+        if (device) store.setSetting('resource:'+taskId,device);
         if (focus) store.setSetting('narrowScope:'+taskId,focus);
         return taskId;
       });

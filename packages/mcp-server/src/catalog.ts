@@ -15,9 +15,11 @@ function tool(name:string,description:string,fields:Record<string,Property>,requ
   return {name,description,inputSchema:{type:'object',properties,...(required.length ? {required} : {})}};
 }
 
+const devices = {resource:{type:'string'},resources:strings,resourceType:choices('npu','gpu'),
+  count:{type:'integer',minimum:1,maximum:256},access:choices('shared','exclusive')};
 function recipients(canWrite:boolean) {
   return {type:'array',minItems:1,items:{type:'object',additionalProperties:false,properties:{
-    id:{type:'string'},text:{type:'string'},...(canWrite && {repoWrite:{type:'boolean'}}),
+    ...devices,id:{type:'string'},text:{type:'string'},...(canWrite && {repoWrite:{type:'boolean'}}),
     adapter:engines,model:{type:'string'},effort:{type:'string'},
   }}};
 }
@@ -71,18 +73,21 @@ function board(saveDocument?:boolean, share=false) {
 function collaboration(role:AgentRole, running:boolean, opinion=false, repoWrite=true, chat=false) {
   const canWrite=!opinion && repoWrite;
   const chief = role==='chief';
-  const actions = running ? ['review','delegate','message','wait','continue','blocked','claim','release',...(chief?['link']:[])] :
-    ['review','delegate','message'];
+  const actions = running ? [...(opinion?[]:['job']),'checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release',...(chief?['link']:[])] :
+    ['review','delegate','message',...(chat?['pause']:[])];
   return tool('agora_collaborate',
     (running ? 'review 征求意见，delegate 派单，结果自动送达并接续，勿轮询。同一 members 一起回报，独立工作分次派单。wait 加 taskIds 只合并等待其中几项。reviewOf 仅引用本目标内另一成员的交付。'+(chief?'link 用 taskIds 列出已解决的评审或中止，evidenceRef 指定通过报告，text 说明依据。localOnly:true 仅关联本地已通过的复审，保留未验证项。':'')+'continue 续跑，blocked 求助，user:true 问用户。message 传 agent 留言，加 taskIds 回答成员的求助。claim 传 resource 别名，冲突可 continue 带资源和 text 排队，release 提前释放。' :
       'review 征求意见，答复收齐后自动接回你，继续完成原请求。delegate 派单，或传 agent=chief 自己执行。') +
+    (chat?'用户明确要求暂停时先查询 goals，pause 传 waveId，部分收尾可加 taskIds。':'')+
     '用 text 和 agent 或 members 派单，成员名称不决定模型。材料写进 text 或写明文件路径。message 忙时实时送达。'+
+    (running&&!opinion?'job 加 jobAction=start 和 argv 启动可中断本地长命令，结束本轮后自动接续，暂停会通知进程组退出。status 查状态，stop 加 jobId 停止。远端作业用 external 加 externalId 登记，核实停止后 receipt 加 jobId 和 text。':'')+
+    (running?'checkpoint 用 text 保存进度并等待，可用 wakeBy 指定同伴唤醒，或 agent 提议移交。accept、decline、resume 传 taskIds 单项、checkpointId 和 text 依据。':'' )+
     (running?'同目标 followUp 续接自己派出的同类任务。':'')+
     (chief && (running || chat)?'跨目标接续直接委派的交付，传 followUp=旧 taskId 和 text，沿用原成员、模型与写入限制，省略 agent。旧验收不自动生效。':'')+
-    (canWrite?'delegate 可传 resource，access 默认 exclusive。默认共用仓库，repoWrite:false 使用临时目录，须省略 scopeDir。':'派出的实验只用临时目录。'),
-    {action:choices(...actions),text:'string',agent:'string',members:recipients(canWrite),resource:'string',access:choices('shared','exclusive'),
+    (canWrite?'delegate/claim 可传 resource 单资源、resources 指定多卡或 resourceType=npu/gpu 加 count 自动分配。members 可逐人指定。access 默认 exclusive。默认共用仓库，repoWrite:false 使用临时目录，须省略 scopeDir。':'派出的实验只用临时目录。'),
+    {action:choices(...actions),...(chat && {waveId:'string',taskIds:strings}),text:'string',agent:'string',members:recipients(canWrite),...devices,
       ...((running || chat) && {followUp:{type:'string',description:'接续一份有效交付的 taskId，与 reviewOf 互斥'}}),
-      ...(running ? {taskIds:strings,reviewOf:'string',user:'boolean',...(chief?{evidenceRef:'string',localOnly:'boolean'}:{})} : {}),
+      ...(running ? {taskIds:strings,jobAction:choices('start','status','stop','external','receipt'),argv:strings,externalId:'string',jobId:'string',checkpointId:'string',wakeBy:'string',reviewOf:'string',user:'boolean',...(chief?{evidenceRef:'string',localOnly:'boolean'}:{})} : {}),
       scopeDir:{type:'string',description:canWrite?'delegate 的仓库写入范围，或 review 的关注目录。临时目录派单省略。':'仅用于 review 的关注目录，delegate 不可指定。'},
       ...(canWrite && {repoWrite:{type:'boolean',description:'false 使用临时目录，不得同时指定仓库写入范围'}})},['action']);
 }

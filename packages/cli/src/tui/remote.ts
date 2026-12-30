@@ -54,7 +54,7 @@ export type RemoteLogin = { at: number; ok: boolean; address: string; browser: s
 const operatorOf = (device?: string) => 'remote' + (device ? ':' + device.replace(/\s+/g, '-').replace(/[^\p{L}\p{N}·._-]/gu, '').slice(0, 40) : '');
 const verbs = new Set(['auto', 'pause', 'resume', 'cancel', 'answer', 'model', 'status', 'commit', 'kb', 'help']);
 const flags = new Set([
-  '--no-repo-write', '--effort', '--message', '--json', '--task', '--scope', '--tag', '--id', '--query', '--offset', '--limit', '--ref', '--seen',
+  '--drain','--interrupt','--no-repo-write', '--effort', '--message', '--json', '--task', '--scope', '--tag', '--id', '--query', '--offset', '--limit', '--ref', '--seen',
 ]);
 
 // Arguments are never passed through a shell. A remote operator cannot choose another

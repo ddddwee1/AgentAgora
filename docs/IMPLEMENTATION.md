@@ -1,8 +1,21 @@
 # AgentAgora 开发计划
 
+## 0.45 · 多 Agent 自主协作与动态调度
+
+[0.45 规划与验收场景](ROADMAP-0.45.md)以 0.44.3 为基线。Worker 在授权范围内直接协商分工、收尾、接手和复验。Chief 负责目标、优先级与争议裁决。Daemon 负责消息、执行状态、资源互斥和恢复。
+
+| 阶段 | 主要改动位置 |
+|---|---|
+| 1. 保住任务现场 | [收件箱](../packages/core/src/store/collaboration.ts)、[交付](../packages/core/src/runtime/delivery.ts)、[结算](../packages/core/src/runtime/dispatch.ts)、[恢复](../packages/core/src/reconcile/reconciliation-manager.ts) |
+| 2. 让忙碌成员可响应 | [协调](../packages/core/src/runtime/coordination.ts)、[收尾](../packages/core/src/runtime/pause.ts)、[作业](../packages/core/src/runtime/jobs.ts)、[会话](../packages/core/src/runtime/sessions.ts)、[引擎协议](../packages/adapters/src/contract.ts)、[目标控制](../packages/core/src/runtime/goal-control.ts) |
+| 3. 打通自主协作 | [断点与移交](../packages/core/src/runtime/checkpoints.ts)、[协作工具](../packages/mcp-server/src/catalog.ts)、[成员分工](../packages/core/src/runtime/collaborate.ts)、[等待与回传](../packages/core/src/waitgroup/waitgroup-engine.ts)、[目标结算](../packages/core/src/scheduler/wave-tracker.ts) |
+| 4. 联合调度与发布验证 | [设备分配](../packages/core/src/runtime/resources.ts)、[资源冲突](../packages/core/src/store/state-store.ts)、[调度](../packages/core/src/runtime/waves.ts)、[跨工作区协调](../packages/daemon/src/daemon-server.ts)、[终端](../packages/cli/src/tui/OrgTreeApp.tsx)、[网页](../remote/public/app.js) |
+
+## 历史计划 · 以 0.32.1 为基线
+
 范围以[设计提案](AgentAgora_Design_Proposal.md)为准。以 0.32.1 为基线，交付同一版 Core、Daemon、CLI 与 Remote。保持本机单写、按工作区隔离及既有知识服务协议。
 
-## 实施顺序
+### 实施顺序
 
 1. **核对与重试。** 用持久元数据记录证据修订、用户暂停和输入处置，旧库按缺省值读取。每个执行意图串行请求停止，超时保留保护，冲突回执退回未知。新裁决先验身份、工作区代次和回执，再在一个事务内核对所见版本、锁归属、尝试和任务、输入清单。锁释放失败回滚。处理用户插话、答复与历次约束，按来源去重并绑定重排修订，保留暂停直到明确恢复。独立工作副本和收件箱沿用原入口。
 2. **项目记忆。** 本机用户设置和独立项目库按用户、项目代次及实际根目录管理偏好，支持显式记住和仅经用户确认的候选。任务发起人贯穿派单、跨项目委派及恢复，按项目重新计算，影响会话复用。知识读取仅保存可定位版本的来源和页码，重查走原权限和来源校验。
@@ -10,7 +23,7 @@
 4. **两端交互。** TUI 和 Web 将任务页升级为目标执行面板，支持目标切换、依赖与时间线联动、待办定位、证据与恢复操作、对话往返、偏好管理。适配宽窄终端和手机。Web 只允许已验证的个人绑定管理本人项目偏好，不能确认停止、选择重投内容或获取本机详情。
 5. **验证与交付。** 用临时工作区和模拟引擎验证崩溃切点、竞态、重启、身份和知识版本切换。检查长列表、键盘、桌面及移动布局。两轮独立实现评审及交叉复核后运行全量验证。仅提交本次改动，快进推送，按仓库受控升级流程部署本机与 Remote，核实版本、服务和网页。异常时保留现场，按升级回执核查回退。
 
-## 审查中明确的接口约束
+### 审查中明确的接口约束
 
 - `reconcile.execute` 的人工确认和最终裁决必须提交查看时的版本。版本绑定工作区运行代次、意图、尝试、任务状态与修订、证据修订、写代次和输入清单。缺失或过期时提示重查。幂等重放先验证原载荷，成功回执不受后续状态变化影响。
 - 暂停与停止证据分开。停止超时后仍保护写锁；迟到且矛盾的证据使旧决定失效。保留未知投递原状，处置只控制后续能否重投。只在适用任务修订向同一授权成员交付确认的限制。
@@ -23,7 +36,7 @@
 - Web 偏好请求不占普通命令的未决回执。拒绝和冲突返回明确结果。核对事件刷新待办计数、详情和网页版本。偏好变更导致换会话时保留已确认的任务约束。
 - 仅在候选服务尚未接受新写入时允许回滚备份。激活后如发现问题，停止新派发并保留新库和未决意图。
 
-## 验收依据
+### 验收依据
 
 - 未确认停止时不能移交写权。重放同一命令不重复派发，旧证据与跨代操作失败且不改变现场。
 - 用户暂停、未决输入与自动重排互不覆盖。曾经送达的限制可核对，不重复投递，不继承审批。

@@ -1,0 +1,163 @@
+import { randomUUID } from 'node:crypto';
+import type { AgentPrincipal } from '@agora/protocol';
+import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
+import { conflict, deny, invalid, required } from '../support.js';
+import { canWriteTask, givesOpinion, writeRoot } from './write-scope.js';
+import { currentJob } from './jobs.js';
+import { requirement } from './resources.js';
+
+type State = 'saving'|'saved'|'waiting'|'offered'|'accepted'|'declined'|'resumed'|'transferred'|'completed';
+export type Checkpoint = {
+  id:string; taskId:string; revision:number; attemptId:string; author:string; at:number; text:string;
+  state:State; recipient?:string; generation?:number; wakeBy?:string;
+  decision?:string; decidedBy?:string; decidedAt?:number;
+};
+export const checkpoint = (store:WorkspaceStateStore,id:string)=>store.getSetting<Checkpoint>('checkpoint:'+id);
+
+function record(store:WorkspaceStateStore,t:StoredTask,point:Checkpoint) {
+  store.setSetting('checkpoint:'+t.taskId,point);
+  store.appendEvent('task.checkpoint',{waveId:t.waveId,taskId:t.taskId,attemptId:point.attemptId,
+    checkpointId:point.id,state:point.state,author:point.author,recipient:point.recipient,decidedBy:point.decidedBy});
+  return point;
+}
+
+function validateRecipient(store:WorkspaceStateStore,t:StoredTask,who:string) {
+  const recipient=required(store.getPrincipal(who),'Member',who);
+  if (recipient.role!=='worker'||!recipient.active||who===t.assignee||recipient.projectId!==t.projectId||
+      (recipient.ownerWaveId && recipient.ownerWaveId!==t.waveId)) deny('接手人须为本目标可用的另一名项目成员');
+  if (store.getPrincipal(t.assignee)?.role!=='worker' || store.getSetting('consult:'+t.taskId) ||
+      store.listTasks({waveId:t.waveId}).some(child=>child.helper?.parent===t.taskId))
+    deny('只有没有下游任务的普通成员可以移交执行权');
+  if (t.helper?.reviewOf?.author===who) deny('复审人必须独立');
+  const visited=new Set<string>();
+  for(let ancestor=t.helper?.parent;ancestor;) {
+    if(visited.has(ancestor))deny('已有循环等待，请负责人协调');
+    visited.add(ancestor);
+    const parent=store.getTask(ancestor);
+    if (parent?.assignee===who) deny('接手会造成循环等待，请负责人协调');
+    ancestor=parent?.helper?.parent;
+  }
+  if (t.repoWrite!==false && !givesOpinion(store,t)) {
+    const source=required(store.getPrincipal(t.assignee),'Member',t.assignee);
+    const dir=writeRoot(source,t);
+    const transfer={...t,assignee:who};
+    if (!dir || dir!==writeRoot(recipient,transfer)||!canWriteTask(store,transfer,recipient,dir))
+      deny('接手不得改变原目录授权');
+  }
+  return recipient;
+}
+
+export function saveCheckpoint(store:WorkspaceStateStore,task:StoredTask,attemptId:string,text:string,
+    recipient?:string,wakeBy?:string) {
+  if (!text.trim()||text.length>8000) invalid('INVALID_PROGRESS','请用 1 至 8000 字记录进度、证据、外部作业和下一步');
+  if (checkpoint(store,task.taskId)?.attemptId===attemptId) conflict('ALREADY_SAVED','本轮已保存进度，请结束本轮');
+  if (recipient && wakeBy) invalid('INVALID_PROGRESS','移交和约定唤醒人只能选择一项');
+  const target=recipient ? validateRecipient(store,task,recipient) : undefined;
+  if (wakeBy) {
+    const actor=store.getPrincipal(wakeBy);
+    if (!actor?.active || actor.agentId===task.assignee || (actor.role!=='chief' &&
+        !store.listTasks({waveId:task.waveId}).some(t=>t.assignee===wakeBy))) deny('只能由同目标同伴或 Chief 通知继续');
+  }
+  return record(store,task,{id:'cp-'+randomUUID(),taskId:task.taskId,revision:task.revision,attemptId,
+    author:task.assignee,text:text.trim(),at:store.now(),state:'saving',recipient,wakeBy,generation:target?.generation});
+}
+
+export function checkpointPrompt(store:WorkspaceStateStore,t:StoredTask) {
+  const point=checkpoint(store,t.taskId);
+  if (!point || point.revision!==t.revision) return '';
+  const job=currentJob(store,t.taskId);
+  return ' | 原进度与接手记录（不是新授权）'+JSON.stringify({from:point.author,progress:point.text,
+    instruction:point.decision,by:point.decidedBy,resources:requirement(store,t.taskId),
+    job:job?.attemptId===point.attemptId ? job : undefined})+
+    '。先核对实际版本、外部作业及未完成项，只继续剩余工作。';
+}
+
+function settle(store:WorkspaceStateStore,task:StoredTask,p:Checkpoint) {
+  // A peer can accept while the outgoing member is finishing. Ownership only
+  // changes inside the transaction that has proved the old writer stopped.
+  if (store.listExecutionIntents({taskId:task.taskId}).some(i=>
+      ['dispatched','pending_dispatch','needs_reconciliation'].includes(i.status)) ||
+      store.listDirectoryLocks().some(l=>l.taskId===task.taskId)) return p;
+  if (p.state==='accepted' && p.recipient) {
+    const next=validateRecipient(store,task,p.recipient);
+    if (next.generation!==p.generation) conflict('STALE_MEMBER','接手人已变化');
+    if (store.listUserInputs({taskId:task.taskId,status:'pending'}).length ||
+        store.pendingTaskInputs(task.taskId,task.revision,task.assignee).length) deny('先处理原任务未收到的用户指示');
+    const t=store.updateTask(task.taskId,{assignee:p.recipient,bumpRevision:true});
+    p=record(store,t,{...p,state:'transferred',revision:t.revision});
+  } else if (p.state==='accepted') p=record(store,task,{...p,state:'resumed'});
+  if (p.state==='transferred' || p.state==='resumed') {
+    const held=store.getSetting('userPaused:'+task.taskId);
+    const status=task.prePauseStatus==='waiting_dependency'?'waiting_dependency':'ready';
+    store.updateTask(task.taskId,held?{prePauseStatus:status}:{status,prePauseStatus:null,pausedAt:null});
+  }
+  return p;
+}
+
+export function markSaved(store:WorkspaceStateStore,t:StoredTask,p:Checkpoint) {
+  return record(store,t,{...p,state:'saved'});
+}
+
+// Waiting for a colleague is voluntary. Report a cycle without changing
+// anyone's assignment or clearing either member's reason for waiting.
+function reportCycle(store:WorkspaceStateStore,task:StoredTask,point:Checkpoint) {
+  const first=point.wakeBy??point.recipient;
+  if(!first)return;
+  const links=new Map<string,string[]>();
+  for (const t of store.listTasks({waveId:task.waveId,status:'paused'})) {
+    const other=checkpoint(store,t.taskId);
+    if(!other || other.revision!==t.revision || !['waiting','offered'].includes(other.state)) continue;
+    const next=other.wakeBy??other.recipient;
+    if(next) links.set(t.assignee,[...(links.get(t.assignee)??[]),next]);
+  }
+  const queue=[first],seen=new Set<string>();
+  for(const member of queue) {
+    if(member===point.author) {
+      store.appendEvent('wave.control_report',{agentId:'chief',waveId:task.waveId,
+        text:point.author+' 与同伴互相等待，进度已保留。请协调 '+task.taskId+' 的复验或接手人。'});
+      return;
+    }
+    if(seen.has(member))continue;
+    seen.add(member);
+    queue.push(...(links.get(member)??[]));
+  }
+}
+
+export function parkCheckpoint(store:WorkspaceStateStore,task:StoredTask,p:Checkpoint) {
+  const waiting=store.listWaitGroups({taskId:task.taskId,status:'collecting'}).some(g=>g.taskRevision===task.revision);
+  const t=store.updateTask(task.taskId,{status:'paused',pausedAt:task.pausedAt,
+    prePauseStatus:waiting?'waiting_dependency':'ready'});
+  if (p.state==='saving') p=record(store,t,{...p,state:p.recipient?'offered':'waiting'});
+  if(p.state==='waiting' || p.state==='offered')reportCycle(store,t,p);
+  if(p.state==='accepted') {
+    // Losing an assignee or receiving an instruction cannot undo a known stop.
+    try { return store.transaction(()=>settle(store,t,p)); }
+    catch { return record(store,t,{...p,state:'declined',decision:'接手条件已改变，需负责人重新核对'}); }
+  }
+  return p;
+}
+
+export function decideCheckpoint(store:WorkspaceStateStore,actor:AgentPrincipal,waveId:string,id:string,
+    checkpointId:string,action:'accept'|'decline'|'resume',note:string) {
+  const t=required(store.getTask(id),'Task',id);
+  const p=checkpoint(store,id);
+  if (!p || p.id!==checkpointId || p.revision!==t.revision || p.author!==t.assignee ||
+      t.waveId!==waveId || store.getWave(waveId)?.cancelledByUser ||
+      !['running','paused'].includes(t.status) || !['saving','waiting','offered','declined'].includes(p.state))
+    conflict('STALE_CHECKPOINT','进度记录已失效或不属于当前目标');
+  if(action==='resume') {
+    if (p.recipient && p.state!=='declined') deny('请先由接手人决定是否接受');
+    if (actor.agentId!==p.author && actor.agentId!==p.wakeBy && actor.role!=='chief') deny('只有约定的唤醒人或 Chief 可以通知继续');
+  } else if (!p.recipient || p.recipient!==actor.agentId || p.generation!==actor.generation || p.state==='declined')
+    deny('只有本次受邀的成员可决定是否接手');
+  if (!note.trim() || note.length>2000) invalid('INVALID_PROGRESS','请简述决定和依据');
+  const accepted=record(store,t,{...p,state:action==='decline'?'declined':'accepted',decision:note,
+    ...(action==='resume' && {recipient:undefined}),decidedBy:actor.agentId,decidedAt:store.now()});
+  return settle(store,t,accepted);
+}
+
+export function resumeCheckpoint(store:WorkspaceStateStore,t:StoredTask) {
+  const p=checkpoint(store,t.taskId);
+  if(!p || p.revision!==t.revision || !['offered','waiting','declined'].includes(p.state)) return;
+  record(store,t,{...p,state:'resumed',decidedAt:store.now(),decidedBy:'用户'});
+}

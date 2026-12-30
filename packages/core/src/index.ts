@@ -21,5 +21,6 @@ export { withoutApprovalMode } from './org/config-file.js';
 export { givesOpinion, narrowScope } from './runtime/write-scope.js';
 export { shareBuild, sharedBuilds } from './runtime/scratch.js';
 export { projectDocument } from './runtime/project-artifacts.js';
+export { coordinationSummary } from './runtime/observations.js';
 export { collaborate, writeBoardItem, sharedBoard, messageText } from './runtime/collaborate.js';
 export { findSecrets } from './knowledge/secrets.js';

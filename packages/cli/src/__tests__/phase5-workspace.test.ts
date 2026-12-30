@@ -1289,7 +1289,7 @@ it('accepts the inline confirmation on the one correction and delivers just the 
   expect(repair.resumeNativeSessionId).toBeUndefined();
   expect(repair.cwd).not.toBe(a.repo);
   expect(a.org.store.listExecutionIntents().at(-1)?.targetDir).toBeNull();
-  expect(result.data).toMatchObject({status:'succeeded',deliveries:[{evidence:body,assessment:['passed']}]});
+  expect(result.data).toMatchObject({status:'succeeded',deliveries:[{evidence:body,assessment:['unverified']}]});
   expect(a.org.store.listArtifacts()).toHaveLength(1);
   expect(JSON.stringify(a.org.store.listEventsAfter(0))).not.toContain('[[agora:done:');
 });

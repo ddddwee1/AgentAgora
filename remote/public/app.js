@@ -1318,7 +1318,11 @@ function taskPage(task, back) {
       fact('换引擎', task.engineSwitch && task.engineSwitch.from + ' → ' + task.engineSwitch.to + ' · 原引擎因 cyber_policy 中止'),
       fact('改动', task.fileCount != null && '可识别 ' + task.fileCount + ' 个文件'),
       fact('写入范围', task.repoWrite === false && '不改本地仓库 · 独立临时目录'),
-      fact('资源', task.resource && [task.resource.name, task.resource.access === 'shared' ? '共享' : '独占', task.resource.held ? '占用中' : '未占用'].join(' · ')),
+      fact('进度交接', [task.coordination?.progress,task.coordination?.recipient,task.coordination?.decisionBy].filter(Boolean).join(' · ')),
+      fact('收尾', task.coordination?.pause),fact('作业',task.coordination?.job),
+      fact('等待指示',task.coordination?.wakeBy),fact('活动核对',task.coordination?.activity),
+      fact('异常已通知',task.coordination?.notified),
+      fact('资源', task.resource && [task.resource.names?.join('、') ?? task.resource.name, task.resource.access === 'shared' ? '共享' : '独占', task.resource.held ? '占用中' : '未占用'].join(' · ')),
       fact('本地复审', task.localPassed ? '本地已通过，仍有未验证项' : task.coverageLocal ? '本地问题已关闭，整体验收见后续报告' : ''),
       fact(task.interrupted ? '补交依据' : '复审依据', task.coverageReason),
       fact('接续', task.resumeOwner && '只唤醒负责人，保留已交付结果'),
@@ -1350,7 +1354,7 @@ function taskRow(t) {
   const label = taskLabel(t), since = live?.at ?? t.updatedAt;
   // A delivery label that begins with the status says it once, beside the status.
   const delivery = t.deliveryLabel?.startsWith(label + ' · ') ? t.deliveryLabel.slice(label.length + 3) : t.deliveryLabel === label ? '' : t.deliveryLabel;
-  const info = live ? live.phase + (quiet ? ' · 暂无新事件' : '') : reason || (t.resource?.held && t.resource.name) || delivery ||
+  const info = live ? live.phase + (quiet ? ' · 暂无新事件' : '') : reason || (t.resource?.held && (t.resource.names?.join('、') ?? t.resource.name)) || delivery ||
     (!summary && t.parentTaskId && t.requestedBy && '来自 ' + name(t.requestedBy));
   const row = pressable('taskRow ' + (failed ? 'failed' : section) + (quiet ? ' quiet' : ''), () => openTask(t),
     stateIcon(t), el('b', 'taskTitle', (riskLabel(t)?riskLabel(t)+' · ':'') + briefTitle(t.title)),
@@ -1387,7 +1391,7 @@ function goalButton(goal) {
   return button(verb,()=>{
     if (detached||state.offline) return notify('请重新连接后再操作',true);
     confirmAction(verb,[goal.title,goal.paused?'按原有依赖继续，单独暂停的任务保持暂停。':
-      '停止这个目标的新派发。当前轮次和检查仍会执行到结束，期间可能继续联网。'],()=>{
+      '暂停新派发并通知成员保存进度。已启动的作业仍需确认停止，请留意设备归还情况。'],()=>{
       if (detached||state.offline) return notify('请重新连接后再操作',true);
       action([goal.paused?'resume':'pause',goal.waveId,'--seen',String(goal.controlRevision)],'chief');
     },verb);
@@ -1575,7 +1579,7 @@ function resourceList() {
     title('资源占用'),
     resources.length ? keyed('resources', div('workGroup', ...resources.map((t) => {
       const r = t.resource, unsure = t.status === 'needs_reconciliation';
-      return keyed(t.taskId, pressable('taskRow plain', () => openTask(t), icon('lock'), el('b', 'taskTitle', r.name),
+      return keyed(t.taskId, pressable('taskRow plain', () => openTask(t), icon('lock'), el('b', 'taskTitle', r.names?.join('、')??r.name),
         el('span', 'taskNote', name(t.assignee) + ' · ' + (t.queueReason || briefTitle(t.title))), el('span', 'taskWho', r.access === 'shared' ? '共享' : '独占'),
         tag(r.held ? unsure ? '待核对' : '占用中' : t.status === 'ready' ? '排队中' : '已释放', r.held && !unsure ? 'good' : r.held || t.status === 'ready' ? 'warn' : '')));
     }))) : keyed('no resources', p('当前没有任务声明共享或独占资源。', 'emptyWork')),

@@ -7,7 +7,12 @@ import { addMembers, assignmentPlan, selectMembers, requestedResource, requireMo
 import { delegatedScope, givesOpinion, narrowScope } from './write-scope.js';
 import { findTargetTaskInvalidation, visibleResults } from '../waitgroup/waitgroup-engine.js';
 
-const actions = ['review','delegate','message','wait','continue','blocked','claim','release','link'];
+import { checkpoint, decideCheckpoint, saveCheckpoint } from './checkpoints.js';
+import { isDeepStrictEqual } from 'node:util';
+import { currentJob } from './jobs.js';
+import { requirement } from './resources.js';
+
+const actions = ['pause','job','checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release','link'];
 
 function names(input: unknown): string[] {
   if (!Array.isArray(input) || !input.length || input.some(x => typeof x !== 'string' || !x.trim()))
@@ -62,26 +67,39 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
     invalid('INVALID_ARGUMENT','localOnly 仅用于 link 局部复审');
   if (args.evidenceRef!==undefined && (!active || action!=='link'))
     invalid('INVALID_ARGUMENT','请用 link 关联明确通过的交付');
+  if (action==='pause') {
+    if(active || actor.role!=='chief' || !org.inChiefChat || typeof args.waveId!=='string')
+      deny('仅 Chief 可在当前用户对话中记录指定目标的暂停');
+    return org.pauseForUser(args.waveId,commandId,args.taskIds===undefined?undefined:names(args.taskIds));
+  }
   // A message says something and hands out nothing. Each recipient gets it as its own.
   const send = () => {
     const body = messageText(args);
     const members = selectMembers(org,args).map(m=>required(store.getPrincipal(m.id),'Member',m.id));
     if (members.some(m=>m.agentId===actor.agentId)) invalid('INVALID_MEMBERS','请选择其他成员');
-    for (const m of members) org.sendChannelMessage({ fromActor: actorKey, toAgentId: m.agentId,
-      scopeId: m.role === 'chief' ? 'root' : 'project:' + m.projectId, body, expectedRecipientGeneration: m.generation, caller: actor });
-    return { agents: members.map(m=>m.agentId), queued: true };
+    const receipts=members.map(m=>{
+      const {message}=org.sendChannelMessage({ fromActor:actorKey,toAgentId:m.agentId,
+        scopeId:m.role==='chief'?'root':'project:'+m.projectId,body,expectedRecipientGeneration:m.generation,caller:actor });
+      return {agent:m.agentId,messageId:message.messageId};
+    });
+    return { agents:members.map(m=>m.agentId), queued:true,receipts };
   };
   if (!active) {
     if (action!=='message') return startAssignment(org,actor,commandId,args);
     const { replayed, result } = store.executeIdempotentCommand({ actorKey, commandId, commandType: 'message', payload: args, handler: send });
     return { replayed, ...result };
   }
-  if (!parent || parent.status !== 'running' || parent.assignee !== actor.agentId ||
+  const jobCleanup=action==='job' && ['status','stop','receipt'].includes(String(args.jobAction));
+  if (!parent || !(parent.status==='running'|| (parent.status==='paused' && parent.prePauseStatus==='running' &&
+      (jobCleanup || ['checkpoint','message','release'].includes(action)))) || parent.assignee !== actor.agentId ||
       store.getSetting('consult:' + parent.taskId))
     deny('Collaboration requires an active project task');
   const {projectId, waveId, taskId} = parent;
   const { rootDir } = store.project;
   if (required(store.getWave(waveId), 'Wave', waveId).cancelledByUser) deny('目标已取消');
+  const finishing=checkpoint(store,taskId)?.attemptId===active.attemptId ||
+    (store.goalControl(waveId).paused && !['delegate','review'].includes(action));
+  if (finishing && !jobCleanup && !['checkpoint','message','release'].includes(action)) deny('正在收尾，只可留言、保存进度或归还已停用的资源');
   const request = requestedResource(args);
   if (request && (action === 'claim' || action === 'release')) {
     // Recheck on replay. An old receipt cannot grant a stale hold.
@@ -89,6 +107,28 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   }
   const { replayed, result } = store.executeIdempotentCommand({ actorKey, commandId, commandType: 'collaborate',
     payload: { ...args, attemptId: active.attemptId }, handler: () => {
+      if (action==='job') return org.manageJob(active.attemptId,args);
+      if (action==='checkpoint') {
+        const name=(arg:unknown)=>{
+          if (arg===undefined) return;
+          if(typeof arg!=='string'||!arg.trim())invalid('INVALID_MEMBER','需要成员编号');
+          return store.getPrincipal(arg)?arg:projectId+'/'+arg;
+        };
+        const point=saveCheckpoint(store,parent,active.attemptId,messageText(args),name(args.agent),name(args.wakeBy));
+        if(point.recipient) {
+          const invite=point.recipient;
+          org.sendChannelMessage({fromActor:actorKey,toAgentId:invite,scopeId:'project:'+projectId,caller:actor,
+            body:'请求移交。核对进度，用 accept 或 decline，传 taskIds、checkpointId 和 text。'+
+              JSON.stringify({taskIds:[taskId],checkpointId:point.id,progress:point.text,criteria:parent.acceptanceCriteria})});
+        }
+        return {checkpointId:point.id,taskId,waiting:true,next:'进度已保存，请立即结束本轮，无需交付确认。'};
+      }
+      if (action==='accept'||action==='decline'||action==='resume') {
+        const ids=names(args.taskIds);
+        if(ids.length!==1 || typeof args.checkpointId!=='string') invalid('INVALID_PROGRESS','请提供一个任务编号和 checkpointId');
+        const point=decideCheckpoint(store,actor,waveId,ids[0]!,args.checkpointId,action,messageText(args));
+        return {taskId:point.taskId,state:point.state};
+      }
       if (action === 'link') {
         if (actor.role!=='chief') deny('仅 Chief 可关联本目标已有交付');
         const ids=names(args.taskIds);
@@ -234,7 +274,20 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
           assignee: m.agentId, repoWrite });
         if (previous) store.setSetting('previousDelivery:'+task.taskId,previous);
         if (returned) store.updateTask(returned.taskId,{helper:{...returned.helper!, replacement:task.taskId}});
-        if (request) store.setSetting('resource:'+task.taskId,request);
+        const original=returned || prior || (previous && store.getTask(previous.taskId));
+        const inherited=original ? requirement(store,original.taskId) : undefined;
+        const device=selected[index]!.resource ?? request ?? inherited;
+        if (returned && inherited && !isDeepStrictEqual(inherited,device)) deny('改派须保留原设备需求');
+        if (device) store.setSetting('resource:'+task.taskId,device);
+        if (returned?.helper?.missingReport) {
+          store.setSetting('nextStep:'+task.taskId, '接手任务，核实原结果，只补缺失工作。'+JSON.stringify({
+            taskId:returned.taskId,criteria:returned.acceptanceCriteria,
+            reason:store.getSetting('turnError:'+returned.taskId),
+            job:currentJob(store,returned.taskId),device,
+            progress:store.getSetting('checkpoint:'+returned.taskId),
+            unconfirmed:store.getSetting<string>('reportDraft:'+returned.taskId)?.slice(-2000),
+          }));
+        }
         if (targetDir && (limits.scopeDir || targetDir !== rootDir)) store.setSetting('narrowScope:' + task.taskId, targetDir);
         return task;
       });

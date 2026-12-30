@@ -134,7 +134,9 @@ export class RoleScopedMcpRouter {
           if (principal.role!=='chief' || execution || !org.inChiefChat ||
               Object.keys(args).some(k=>!['view','commandId'].includes(k)))
             throw new PolicyForbiddenError('只有用户与 Chief 的直接对话可查看跨目标控制状态');
-          return {goals:goalStatus(org),control:'实际暂停和恢复由用户在对话中直接发送“暂停目标 wave-ID”或“恢复目标 wave-ID”。'};
+          return {goals:goalStatus(org).map(g=>({...g,tasks:store.listTasks({waveId:g.waveId}).map(t=>({
+            taskId:t.taskId,member:t.assignee,status:t.status,revision:t.revision,
+          }))})),control:'仅当前用户明确要求暂停时可调用 pause，指定 waveId。恢复需由用户本人确认。'};
         }
         if (view === 'resources') {
           return {holders:store.heldResources()};
@@ -198,7 +200,11 @@ export class RoleScopedMcpRouter {
         const chief = principal.role === 'chief';
         const mapTask = (task:ReturnType<typeof store.listTasks>[number]) => {
           const {taskId,waveId,status,revision,title,assignee}=task;
-          return {taskId,waveId,assignee,...(chief?{}:{title}),status,revision,...org.taskPhase(task)};
+          const current=!!execution && execution.waveId===waveId && !activeConsultTaskId;
+          return {taskId,waveId,assignee,...(chief?{}:{title}),status,revision,...org.taskPhase(task),
+            ...(current && {checkpoint:store.getSetting('checkpoint:'+taskId),
+              devices:store.heldResources().filter(h=>h.taskId===taskId).map(h=>h.name),
+              pauseNotice:store.getSetting('pauseNotice:'+taskId)})};
         };
         let tasks;
         if (activeConsultTaskId) {

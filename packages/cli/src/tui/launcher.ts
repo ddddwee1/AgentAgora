@@ -52,7 +52,8 @@ export function classifyTuiEventRefresh(eventType: string): 'snapshot' | 'none' 
     eventType.startsWith('upgrade.') ||
     eventType.startsWith('org.') ||
     eventType.startsWith('model.') ||
-    eventType === 'resource.changed' ||
+    eventType.startsWith('resource.') ||
+    ['task.job','task.checkpoint','task.pause_notice','task.failure_notice','task.inactive','task.message'].includes(eventType) ||
     eventType === 'turn.message_final' ||
     eventType === 'task.checked' ||
     eventType === 'task.evidence_linked' ||

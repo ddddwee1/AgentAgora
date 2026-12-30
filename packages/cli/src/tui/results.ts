@@ -138,9 +138,11 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   }
   if (result.status==='remembered' && typeof result.answer==='string') return result.answer;
   // The persistent stream already displays Chief's answer and the model change event.
+  if (result.status==='coordinating') return '已送达 Agora，Chief 正在协调。';
   if (typeof result.answer === 'string' && result.answer) return '';
   if (result.agentId && result.from && result.to) return result.pending ? '当前轮次结束后切换型号' : '';
   if (args[0] === 'auto' && result.messageId && result.agentId) {
+    if (result.status==='pending') return '已送达 Agora，等待引擎确认插话。';
     if (result.status === 'unknown') {
       return [
         result.agentId + ' · 投递状态未知（待核对）',

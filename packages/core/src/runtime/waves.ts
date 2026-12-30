@@ -18,6 +18,7 @@ import {
   findResumeTargetsInvalidation,
   acceptedDependencyResults, visibleResults, findTargetTaskInvalidation, interruptedAssignments,
 } from '../waitgroup/waitgroup-engine.js';
+import { checkpointPrompt } from './checkpoints.js';
 import { formatHumanAnswersSuffix } from './turn-stream.js';
 import type { SessionRegistry } from './sessions.js';
 import type { AgentRuntimeBinding } from '../org/runtime.js';
@@ -394,7 +395,7 @@ export class WaveDriver {
     mode: 'initial' | 'resume',
     ctx: DispatchPromptContext,
   ): string {
-    const resource=this.context.host.store.getSetting<import('@agora/protocol').Resource>('resource:'+task.taskId);
+    const resource=this.context.host.store.getSetting<import('@agora/protocol').Resource>('allocation:'+task.taskId);
     const full=task.acceptanceCriteria;
     const promptBody=full && full.startsWith(task.title.replace(/…$/,'')) ? full :
       task.title + (full ? ' | criteria: '+full : '');
@@ -404,7 +405,7 @@ export class WaveDriver {
       ? task.title.slice(0,160)+'… | 原验收要求不变，agora_context(view="assignment") 可查完整任务。'
       : promptBody);
     if (next) prompt += ' | 接上轮继续执行，避免重复已完成操作。上轮记录 ' + JSON.stringify(next);
-    if (resource) prompt+=' | 已占用资源 '+JSON.stringify(resource)+'，提前用完可 release。';
+    if (resource) prompt+=' | 已占用资源 '+JSON.stringify(resource)+'，devices 的 physical 为物理编号，visible 为当前运行时编号，未知时先核对。只用分配的设备，用完可 release。';
     const helper = task.helper;
     const {store}=this.context.host;
     const previousDelivery=store.getSetting<PreviousDelivery>('previousDelivery:'+task.taskId);
@@ -504,6 +505,7 @@ export class WaveDriver {
         '继续原授权内不受影响的工作，已交付结果不重跑。closed 表示再次中止，不再派发。其余仅原成员另有独立且允许的工作能补足原职责时，'+
         '用同一 action 单独派单，以 taskIds:[中断任务编号] 显式关联。无关工作不能替代，未核实项保留标记，无法满足验收就如实列出缺口。';
     }
+    prompt += checkpointPrompt(store,task);
     prompt += formatHumanAnswersSuffix(ctx.answeredUserInputs);
     return prompt;
   }

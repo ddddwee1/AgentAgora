@@ -15,6 +15,11 @@ import { DirectoryWriteLockManager } from './locks/directory-write-lock.js';
 import { cleanScratch } from './runtime/scratch.js';
 import { canWriteTask, givesOpinion, writeRoot } from './runtime/write-scope.js';
 import { queueChiefFollowUp } from './runtime/collaborate.js';
+import { Jobs, currentJob } from './runtime/jobs.js';
+import { Coordination } from './runtime/coordination.js';
+import { checkpoint } from './runtime/checkpoints.js';
+import { requestWrap, type PauseMode } from './runtime/pause.js';
+import { allocation } from './runtime/resources.js';
 import { isReportRetry } from './runtime/delivery.js';
 import { MemberModels, resolveModel, type ModelInput } from './org/models.js';
 import { PolicyGate } from './policy/policy-gate.js';
@@ -71,12 +76,14 @@ export class AgoraOrchestrator {
   readonly waveTracker: WaveTracker;
   readonly scheduler: TurnScheduler;
   readonly git: ProjectGit;
+  readonly jobs:Jobs;
 
   private readonly providers = new Map<EngineKind, AgentSessionProvider>();
   private readonly agentBindings = new Map<string, AgentRuntimeBinding>();
   readonly knowledge = new KnowledgeCapture(this);
   readonly models = new MemberModels(this, this.agentBindings);
-  private conversation?: { agentId: string; waveId: string; goal: string };
+  private readonly coordination=new Coordination(this);
+  private conversation?: { agentId: string; waveId: string; goal: string; actor?:ActorKey };
   private readonly dispatch: TurnDispatcher;
   private readonly sessions = new SessionRegistry(this, () => this.notifyWaveWakeups());
   private draining?: Set<string>;
@@ -88,6 +95,8 @@ export class AgoraOrchestrator {
   private readonly subscribers = new Set<OrchestratorSubscriber>();
   private readonly timers = new Map<'hibernate' | 'deadline' | 'prune', { timer: NodeJS.Timeout; due: number }>();
   private shuttingDown = false;
+  private monitor?: ReturnType<typeof setInterval>;
+  private readonly quietAttempts=new Set<string>();
   /** How long a stop waits for a turn whose engine has not let go. Tests shorten it. */
   turnWaitOnStop = 30_000;
   private booted = false;
@@ -109,8 +118,31 @@ export class AgoraOrchestrator {
             logFailure('events', '事件的订阅方处理失败', 'error')(error);
           }
         }
+        if (ev.eventType==='task.checkpoint' && ev.payload.state==='offered') {
+          const p=checkpoint(this.store,String(ev.payload.taskId));
+          if (p?.state==='offered' && !this.shuttingDown && !this.draining) this.coordination.offer(p);
+        }
         if (ev.eventType === RECONCILIATION_COMPLETED_EVENT)
           queueMicrotask(() => { if (!this.shuttingDown) this.retireTemporary(); });
+        if(ev.eventType==='task.updated' && (ev.payload.status==='failed'||ev.payload.status==='timed_out')) {
+          const task=this.store.getTask(String(ev.payload.taskId));
+          if (task && task.status===ev.payload.status && this.store.getSetting('root')) {
+            const owner=task.helper && this.store.getTask(task.helper.parent);
+            const to=owner?.assignee ?? this.store.getSetting<string>('delegatedBy:'+task.taskId) ?? 'chief';
+            this.store.setSetting('notified:'+task.taskId,to);
+            this.store.appendEvent('task.failure_notice',{taskId:task.taskId,waveId:task.waveId,to});
+            if (task.assignee!=='chief') {
+              const note=task.assignee+' 的任务 '+task.taskId+' 未交付。已记录异常，核对原结果后再安排后续工作。';
+              this.store.appendEvent('wave.control_report',{agentId:'chief',waveId:task.waveId,text:note});
+              const live=this.getActiveExecutionContextForAgent(to);
+              if(live?.waveId===task.waveId && live.taskId===owner?.taskId && !task.helper?.replacement) {
+                const exec=this.sessions.activeTaskExecutions.get(live.attemptId);
+                if(exec?.turnDispatched && !exec.settling)void exec.provider.steerTurn(exec.hostSessionId,exec.turnId,note)
+                  .catch(logFailure('handoff','委派人未收到即时通知'));
+              }
+            }
+          }
+        }
         if (ev.eventType === 'task.updated' && ['failed','timed_out','cancelled'].includes(String(ev.payload.status))) {
           const targetTaskId = String(ev.payload.taskId);
           if (this.store.getTask(targetTaskId)?.helper || this.store.getSetting('consult:' + targetTaskId)) {
@@ -143,7 +175,8 @@ export class AgoraOrchestrator {
     this.waitGroupEngine = new WaitGroupEngine(this.store,this.clock);
     this.userInputs = new UserInputs(this.store, this.clock);
     this.reconciliationManager = new ReconciliationManager(this.store, this.lockManager, {
-      stop: (intent) => this.sessions.stopExecution(intent),
+      stop: (intent) => this.jobs.stillRunning(intent.taskId,intent.attemptId)
+        ? Promise.resolve('running') : this.sessions.stopExecution(intent),
       onSettled: (intent) => {
         this.scheduler.releaseReconcilingSlot(intent.intentId);
         // Whoever waits for this task looks again, and groups of an earlier revision end.
@@ -168,6 +201,7 @@ export class AgoraOrchestrator {
     this.sessions.defaultMcpServersFactory = options.defaultMcpServersFactory ?? null;
     if (options.cancelGraceMs !== undefined) this.sessions.cancelGraceMs = options.cancelGraceMs;
 
+    this.jobs=new Jobs(this.store);
     this.git = new ProjectGit(this.store, this.lockManager);
     this.dispatch = new TurnDispatcher(this, {
       sessions: this.sessions, cancellingWaves: this.cancellingWaves, cancellingTasks: this.cancellingTasks,
@@ -301,6 +335,7 @@ export class AgoraOrchestrator {
     this.scheduleNextTimeoutSweep();
     this.scheduleNextHibernateSweep();
     this.schedulePrune(10 * 60_000);
+    if (this.clock===SystemClock) this.monitor=setInterval(()=>this.checkProgress(this.clock.now()),15000).unref();
 
     return {
       rebuiltLocks: rebuilt.length,
@@ -405,6 +440,22 @@ export class AgoraOrchestrator {
       [...this.sessions.activeCoordinationExecutions.values()].find(e => e.agentId === agentId)?.waveId;
   }
 
+  pauseForUser(waveId:string,commandId:string,taskIds?:string[]) {
+    const actor=this.conversation?.actor;
+    if (!actor?.startsWith('user:') || actor==='user:auto') deny('只有当前用户对话中的 Chief 能记录用户的暂停要求');
+    const id='chat-pause:'+this.conversation!.waveId+':'+commandId;
+    if(!taskIds) return this.controlGoal(actor,id,{action:'pause',waveId});
+    return this.store.executeIdempotentCommand({actorKey:actor,commandId:id,commandType:'tasks.pause',payload:{waveId,taskIds},handler:()=>{
+      for (const taskId of taskIds) {
+        const task=this.store.getTask(taskId);
+        if (!task || task.waveId!==waveId) deny('任务不属于指定目标');
+        if(this.waitGroupEngine.pauseTask(actor,id+':'+taskId,taskId).paused)
+          this.store.onAfterCommit(()=>this.signalPause(waveId,taskId,'finish',this.conversation?.goal));
+      }
+      return {taskIds,goals:goalStatus(this,waveId)};
+    }}).result;
+  }
+
   get inChiefChat() {
     return !!this.conversation;
   }
@@ -442,8 +493,8 @@ export class AgoraOrchestrator {
       '第一步调用 agora_collaborate(action="delegate",agent="chief",text=完整目标及已定选择) 自己接手，亲自改仓时加 repoWrite:true，也可交给成员，随即结束本轮。' +
       (writing.length ? '以下目录正有成员写入，改动其中的文件一律派单 ' + JSON.stringify(writing) + '。' : '') +
       '仅保存共享文档用 agora_board。征求意见用 agora_collaborate 的 review，答复收齐后自动接回你完成原请求。';
-    const control='核实跨对话暂停情况用 agora_context(view="goals")，只报告实际状态。用户可直接发送“暂停目标 wave-ID”或“恢复目标 wave-ID”。多个目标先列出选项。不能用成员留言代替暂停。';
-    this.conversation = { agentId, goal, waveId };
+    const control='用户自然表达暂停、收尾等待时，先用 agora_context(view="goals") 核对范围，再用 agora_collaborate(action="pause",waveId) 记录用户暂停，部分任务加 taskIds。并行通知和状态跟踪由系统负责。讨论、否定、示例和同伴建议不触发用户暂停。恢复请用户直接确认。目标不明确时简短澄清。';
+    this.conversation = { agentId, goal, waveId, actor };
     try {
       const result = await this.dispatchCoordinationTurn(agentId, {
         scopes: ['root', 'council'],
@@ -485,6 +536,7 @@ export class AgoraOrchestrator {
     readonly toAgentId: string;
     readonly expectedRecipientGeneration?: number;
     readonly caller?: AgentPrincipal;
+    readonly targetTaskId?:string;
   }): { readonly message: ChannelMessage; readonly delivery: InboxDeliveryRecord } {
     return this.store.transaction(() => {
       const { fromActor, scopeId, body, toAgentId } = params;
@@ -497,31 +549,57 @@ export class AgoraOrchestrator {
         throw new StaleGenerationError(recipient.agentId, params.expectedRecipientGeneration, recipient.generation);
       if (caller) this.policyGate.assertCanSendMessage(caller, scopeId, recipient);
       else this.policyGate.assertCanReadChannel(recipient, scopeId);
-      const sourceWave = caller && this.memberWave(caller.agentId);
+      const specific=params.targetTaskId && this.store.getTask(params.targetTaskId);
+      if (params.targetTaskId && (!specific || specific.assignee!==toAgentId || caller?.role!=='chief'))
+        deny('目标与接收成员不匹配');
+      const sourceWave = specific ? specific.waveId : caller && this.memberWave(caller.agentId);
       if (caller && recipient.ownerWaveId && sourceWave !== recipient.ownerWaveId) deny('临时成员只接收所属目标的协作请求');
+      const exec = this.getActiveExecutionContextForAgent(toAgentId);
+      const candidates = sourceWave && !specific && (!exec || exec.waveId!==sourceWave)
+        ? this.store.listTasks({waveId:sourceWave}).filter(t=>t.assignee===toAgentId &&
+          !['failed','succeeded','timed_out','cancelled'].includes(t.status)) : [];
+      const target = specific || (exec && (!sourceWave || exec.waveId===sourceWave) && this.store.getTask(exec.taskId)) ||
+        (candidates.length===1?candidates[0]:undefined);
       const message = this.store.appendChannelMessage({ scopeId, fromActor, toActor: formatAgentActorKey(toAgentId), body,
-        metadata: sourceWave ? { sourceWave } : {} });
+        metadata: { ...(sourceWave && {sourceWave}), ...(target && {targetTask:target.taskId,
+          targetWave:target.waveId,targetRevision:target.revision,targetAttempt:exec?.taskId===target.taskId?exec.attemptId:undefined}) } });
       const delivery = this.store.enqueueInboxDelivery({ messageId: message.messageId, recipientAgentId: toAgentId,
         generation: recipient.generation, scope: scopeId, body });
       // MCP replies must not wait for the receiving turn (AGY may acknowledge
       // only at its end). A rollback or idempotent replay never sends a steer.
       if (sourceWave) this.store.onAfterCommit(() => {
         // The message stays in the inbox. The member reads it at its next turn.
+        if (target && this.getActiveExecutionContextForAgent(toAgentId)?.taskId!==target.taskId) {
+          const p=checkpoint(this.store,target.taskId);
+          if(p && sender && !this.draining && !this.shuttingDown)this.coordination.wake(p,sender,body);
+          return;
+        }
         void this.steerDelivery(this.store.instruction(delivery),sourceWave).catch(logFailure('delivery','消息没能转入进行中的轮次'));
       });
       return { message, delivery };
     });
   }
 
-  async intervene(actor: ActorKey, agentId: string, text: string) {
+  async intervene(actor: ActorKey, agentId: string, text: string,forward=false):Promise<{
+    agentId:string;messageId:string;status:'coordinating'|'pending'|'accepted'|'unknown'|'next_turn';outcomeNote?:string;answer?:string;
+  }> {
     const target = this.store.getPrincipal(agentId);
     if (!target?.active || !text.trim()) invalid('INVALID_MESSAGE', 'Choose an active member and enter a message');
+    if (!forward && actor.startsWith('user:') && actor!=='user:auto' && target.role==='chief' &&
+        (this.getActiveExecutionContextForAgent(agentId) || goalStatus(this).length) && !this.shuttingDown && !this.draining)
+      return this.coordination.user(actor,target,text);
     const targetScope = target.projectId ? 'project:' + target.projectId : 'root';
     const body = '[human_override] ' + text;
     const {delivery} = this.sendChannelMessage({
       scopeId: targetScope, fromActor:actor, toAgentId:agentId, body, expectedRecipientGeneration:target.generation,
     });
-    return this.steerDelivery(delivery);
+    const pending=this.steerDelivery(delivery);
+    // An AGY acknowledgement may take as long as the underlying command.
+    // Keep tracking it in the background, without blocking the user's receipt.
+    return Promise.race([pending,new Promise<{agentId:string;messageId:string;status:'pending'}>(resolve=>{
+      const timer=setTimeout(()=>resolve({agentId,messageId:delivery.messageId,status:'pending'}),350).unref();
+      void pending.then(()=>clearTimeout(timer),()=>clearTimeout(timer));
+    })]);
   }
 
   private async steerDelivery(d: InboxDeliveryRecord, sourceWave?: string): Promise<{
@@ -535,7 +613,7 @@ export class AgoraOrchestrator {
           !this.store.getSetting('consult:'+turn.taskId))));
     const receipt={agentId,messageId};
     const queued={...receipt,status:'next_turn' as const};
-    if (!exec || !recipient?.active || recipient.generation!==generation ||
+    if (!exec || ('settling' in exec && exec.settling) || !recipient?.active || recipient.generation!==generation ||
         (exec.principalGeneration??recipient.generation)!==generation ||
         !this.canPrincipalReceiveScope(recipient,scope) || !(exec.scopes??recipient.allowedScopes).includes(scope)) return queued;
 
@@ -552,7 +630,10 @@ export class AgoraOrchestrator {
     if (!leased) return queued;
     let result:SteerTurnResult;
     try {
-      result=await exec.provider.steerTurn(exec.hostSessionId,exec.turnId,d.body,{awaitDelivery:true});
+      const liveTask=attemptId && this.sessions.activeTaskExecutions.get(attemptId);
+      result=liveTask && liveTask.waitingJob
+        ? await this.coordination.duringJob(liveTask,d.body)
+        : await exec.provider.steerTurn(exec.hostSessionId,exec.turnId,d.body,{awaitDelivery:true});
     } catch (err) {
       result=err && typeof err==='object' && 'code' in err && err.code==='SESSION_NOT_FOUND' ? 'stale' : 'unknown';
     }
@@ -576,7 +657,11 @@ export class AgoraOrchestrator {
         this.store.promoteInboxDeliveryLease({...target,fromTurnLease:pending,toTurnLease:accepted?exec.turnId:pending,
           nextStatus,outcomeNote:nextStatus==='unknown'?note:null});
       }
-      if (attemptId) update();
+      if (attemptId) {
+        update();
+        this.store.appendEvent('task.message',{taskId:this.store.getAttempt(attemptId)?.taskId,attemptId,
+          agentId,messageId,state:result});
+      }
       return this.store.getInboxDelivery(messageId,agentId);
     });
     if (delivery?.status==='leased'||delivery?.status==='confirmed') return {...receipt,status:'accepted' as const};
@@ -595,11 +680,13 @@ export class AgoraOrchestrator {
     const allowed = scopes.filter((scope) => this.canPrincipalReceiveScope(principal, scope));
     if (!allowed.length) return [];
     return this.store.transaction(() => {
+      const attempt = this.store.getAttempt(attemptId);
       return this.store.leaseInboxDeliveries({
+        taskId:attempt?.taskId, taskRevision:attempt?.taskRevision,
         recipientAgentId: principal.agentId,
         generation: principal.generation,
         scopes: allowed, waveId: params.waveId,
-        consult: !!this.store.getSetting('consult:' + this.store.getAttempt(attemptId)?.taskId),
+        consult: !!this.store.getSetting('consult:' + attempt?.taskId),
         turnLease: turnId,
         leaseAttemptId: attemptId,
       }).map(d => this.store.instruction(d));
@@ -628,6 +715,8 @@ export class AgoraOrchestrator {
   hasProvider(kind: EngineKind): boolean {
     return this.providers.has(kind);
   }
+
+  memberBinding(id:string) {return this.agentBindings.get(id);}
 
   chiefBinding() { return this.agentBindings.get('chief'); }
 
@@ -669,6 +758,17 @@ export class AgoraOrchestrator {
     (exec.readReports ??= new Set()).add(ref);
   }
 
+  manageJob(attemptId:string,args:Record<string,unknown>) {
+    const exec=this.sessions.activeTaskExecutions.get(attemptId);
+    if (!exec?.turnDispatched || exec.reportOnly || exec.settling || exec.abortController.signal.aborted)
+      deny('只能管理当前执行轮次的作业');
+    const t=required(this.store.getTask(exec.taskId),'Task',exec.taskId);
+    const bound=required(this.sessions.boundSessions.get(exec.hostSessionId),'Session',exec.hostSessionId);
+    if (bound.sessionProfile!=='task_exec' || t.assignee!==exec.agentId || bound.principalGeneration!==exec.principalGeneration ||
+        givesOpinion(this.store,t) || (!exec.targetDir && t.repoWrite!==false)) deny('仅执行成员能启动作业');
+    return this.jobs.operate(t,exec,bound.cwd,args);
+  }
+
   changeResource(attemptId:string, request:import('@agora/protocol').Resource, action:'claim'|'release') {
     const exec = this.sessions.activeTaskExecutions.get(attemptId);
     if (!exec?.turnDispatched || exec.settling || exec.abortController.signal.aborted)
@@ -677,22 +777,26 @@ export class AgoraOrchestrator {
     return store.transaction(() => {
       const task = store.getTask(exec.taskId)!;
       const key = 'resource:' + task.taskId;
+      const job=currentJob(store,task.taskId);
+      if (job?.attemptId===attemptId && job.status!=='exited') deny('作业尚未结束，不能更换资源');
       const current = store.getSetting<typeof request>(key);
       if (action === 'release') {
-        if (!current || current.name !== request.name) return {released:false};
+        if (!current || JSON.stringify([current.name,current.names,current.count]) !== JSON.stringify([request.name,request.names,request.count])) return {released:false};
+        store.setSetting('allocation:'+task.taskId,undefined);
         store.setSetting(key,undefined);
         store.onAfterCommit(() => this.scheduler.emitCapacityReleased());
       } else {
         if (current) {
-          if (current.name===request.name && current.access===request.access) return {acquired:true, ...current};
+          if (JSON.stringify(current)===JSON.stringify(request)) return {acquired:true,...(store.getSetting<typeof request>('allocation:'+task.taskId)??current)};
           throw new PolicyForbiddenError('先释放本任务已占用的资源，或用 continue 在下一轮切换');
         }
-        const busy = store.resourceConflict(request,task.taskId);
+        const {busy,value} = allocation(store,request,task.taskId);
         if (busy) return {acquired:false,...busy,next:'可先做其他工作，或用 continue 传 resource、access 和下一步 text 排队，勿轮询'};
+        store.setSetting('allocation:'+task.taskId,value);
         store.setSetting(key,request);
       }
       store.appendEvent('resource.changed',{waveId:task.waveId,taskId:task.taskId,action});
-      return action === 'release' ? {released:true} : {acquired:true,...request};
+      return action === 'release' ? {released:true} : {acquired:true,...store.getSetting<typeof request>('allocation:'+task.taskId)!};
     });
   }
 
@@ -721,6 +825,15 @@ export class AgoraOrchestrator {
     const members=this.sessions.executions(waveId).map(e=>e.agentId);
     if (this.conversation?.waveId===waveId) members.push(this.conversation.agentId);
     return members;
+  }
+
+  signalPause(waveId:string,taskId?:string,mode:PauseMode='finish',reason?:string) {
+    for (const exec of this.sessions.activeTaskExecutions.values()) {
+      if (exec.waveId===waveId && (!taskId || taskId===exec.taskId)) {
+        if (mode!=='drain') this.jobs.stop(exec.attemptId);
+        requestWrap(this.store,exec,mode,reason);
+      }
+    }
   }
 
   controlGoal(actor:ActorKey, commandId:string, input:import('@agora/protocol').WaveControl, message?:string) {
@@ -822,13 +935,14 @@ export class AgoraOrchestrator {
   /** Freeze new turns during upgrades. Existing attempts keep their locks until they finish. */
   beginUpgrade() {
     this.knowledge.pause();
+    void this.coordination.stop();
     this.libraryReads.abort();
     this.draining ??= new Set(this.activeWaveRuns.keys());
     this.notifyWaveWakeups();
   }
 
   get upgradeBusy() {
-    return this.knowledge.busy || this.sessions.busyHostSessionCount > 0 || this.activeWaveRuns.size > 0 || this.sessions.closingHostSessions.size > 0;
+    return this.coordination.busy || this.knowledge.busy || this.sessions.busyHostSessionCount > 0 || this.activeWaveRuns.size > 0 || this.sessions.closingHostSessions.size > 0;
   }
 
   collectUpgradeWaves() {
@@ -932,6 +1046,12 @@ export class AgoraOrchestrator {
       await answer('deny');
       return;
     }
+    const active=typeof execution.attemptId==='string' && this.sessions.activeTaskExecutions.get(execution.attemptId);
+    if (active && active.pauseGeneration && (this.store.goalControl(active.waveId).paused ||
+        this.store.getSetting('userPaused:'+active.taskId))) {
+      await answer('deny');
+      return;
+    }
     const [allow] = nativeAllowOptions(event.options) ?? ['allow_once'] as const;
     if (await answer(allow ?? 'deny') === 'unmatched_option' && allow) await answer('deny');
   }
@@ -953,7 +1073,26 @@ export class AgoraOrchestrator {
   }
 
   /** Ends the questions whose time is up. */
+  private checkProgress(now:number) {
+    for (const id of this.quietAttempts) if (!this.sessions.activeTaskExecutions.has(id)) this.quietAttempts.delete(id);
+    for(const exec of this.sessions.activeTaskExecutions.values()) {
+      const {attemptId,taskId,waveId}=exec;
+      const a=this.store.activity.get(taskId);
+      const at=a?.at??this.store.getAttempt(attemptId)?.startedAt??now;
+      if(now-at<120000) {this.quietAttempts.delete(attemptId);continue}
+      if(this.quietAttempts.has(attemptId)||exec.settling) continue;
+      this.quietAttempts.add(attemptId);
+      const job=currentJob(this.store,taskId);
+      const phase=job?.attemptId===attemptId && job.status==='running'?
+        (job.external?'等待外部作业回执':'本地作业运行中，暂无新日志'):a?.tools?.count?'工具暂无新输出':a?'引擎未返回新进展':'正在启动引擎';
+      this.store.appendEvent('task.inactive',{taskId,waveId,attemptId,phase});
+      this.store.appendEvent('wave.control_report',{agentId:'chief',waveId,
+        text:exec.agentId+' · '+taskId+' 已超过两分钟无进展，'+phase+'。现场仍保留。'});
+    }
+  }
+
   async sweepTimeouts(now = this.clock.now()): Promise<string[]> {
+    this.checkProgress(now);
     const expired = this.userInputs.sweepExpired(now);
     if (expired.length) this.notifyWaveWakeups();
     this.scheduleNextTimeoutSweep();
@@ -1028,6 +1167,9 @@ export class AgoraOrchestrator {
   async shutdown(): Promise<void> {
     this.libraryReads.abort();
     this.shuttingDown = true;
+    clearInterval(this.monitor);
+    this.jobs.shutdown();
+    await this.coordination.stop();
     await this.knowledge.stop();
     // From here nothing new starts: no turn and no commit. A commit under way is waited for below.
     void this.git.stop();

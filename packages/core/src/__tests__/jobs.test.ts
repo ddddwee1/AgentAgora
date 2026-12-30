@@ -1,0 +1,111 @@
+import {expect,it,vi} from 'vitest';
+import {readFileSync} from 'node:fs';
+import {makeGitWorkspace,addWorker} from './reliability-fixtures.js';
+import {currentJob} from '../runtime/jobs.js';
+import {collaborate} from '../runtime/collaborate.js';
+import {completionLine} from '../report-protocol.js';
+
+function lab(){
+  const env=makeGitWorkspace();
+  const {org}=env,{store}=org;
+  const who=addWorker(org,'worker');
+  store.createWave({waveId:'wave-job',goal:'long'});
+  store.createTask({waveId:'wave-job',taskId:'task-work',assignee:'worker',projectId:'main',title:'run',acceptanceCriteria:'check'});
+  store.setSetting('resource:task-work',{name:'board',access:'exclusive'});
+  const run=(args:Record<string,unknown>,id='run')=>collaborate(org,who,id,{action:'job',...args}) as {jobId:string};
+  return {env,org,store,run};
+}
+
+it('starts an owned command once, waits without polling a model, and resumes with its actual log',async()=>{
+  const {env,store,org,run}=lab();
+  let calls=0,receipt='',replayed=false;
+  env.setTurnHandler(async t=>{
+    if(++calls===1) {
+      const args={jobAction:'start',argv:[process.execPath,'-e','console.log("measured");setTimeout(()=>{},300)']};
+      const job=run(args);
+      replayed=run(args).jobId===job.jobId;
+    } else receipt=t.prompt;
+    t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',
+      finalText:calls===1?'job started':'done。'+completionLine('task-work')});
+  });
+  const running=org.runWave('wave-job',{maxTicks:5});
+  await vi.waitFor(()=>expect(currentJob(store,'task-work')?.status).toBe('running'));
+  expect(store.heldResources()).toHaveLength(1);
+  expect(store.listDirectoryLocks()).toHaveLength(1);
+  expect((await running).status).toBe('succeeded');
+  expect(calls).toBe(2);
+  expect(replayed).toBe(true);
+  const job=currentJob(store,'task-work')!;
+  expect(job).toMatchObject({exitCode:0,status:'exited'});
+  expect(readFileSync(job.log!,'utf8')).toContain('measured');
+  expect(receipt).toContain(job.id);
+  expect(store.heldResources()).toHaveLength(0);
+});
+
+it('pauses an hours-long command without waiting for normal completion or claiming delivery',async()=>{
+  const {env,store,org,run}=lab();
+  env.setTurnHandler(async t=>{
+    run({jobAction:'start',argv:[process.execPath,'-e','setTimeout(()=>{},36000000)']});
+    t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',finalText:''});
+  });
+  const pending=org.runWave('wave-job',{maxTicks:4});
+  await vi.waitFor(()=>expect(store.activity.get('task-work')?.phase).toBe('后台作业执行中'));
+  org.controlGoal('user:cli','pause',{action:'pause',waveId:'wave-job'});
+  const outcome=await pending;
+  expect(outcome.status).toBe('paused');
+  expect(currentJob(store,'task-work')?.status).toBe('exited');
+  expect(store.listAttempts('task-work')).toHaveLength(1);
+  expect(store.listArtifacts()).toHaveLength(0);
+  expect(store.listDirectoryLocks()).toEqual([]);
+  expect(store.heldResources()).toEqual([]);
+});
+
+it('keeps the original lease when an external job has no stop receipt',async()=>{
+  const {env,store,org,run}=lab();
+  env.setTurnHandler(async t=>{
+    run({jobAction:'external',externalId:'compute-42'});
+    t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',finalText:'ok。'+completionLine('task-work')});
+  });
+  expect(await org.runWave('wave-job')).toMatchObject({reason:'needs_reconciliation'});
+  expect(store.listArtifacts()).toEqual([]);
+  expect(store.listDirectoryLocks()[0]?.status).toBe('reconciliation_protected');
+  expect(store.heldResources()[0]?.uncertain).toBe(true);
+  const restored=await env.restart();
+  expect(restored.store.heldResources()[0]?.uncertain).toBe(true);
+});
+
+it('processes a new user instruction during a local job and saves a recoverable checkpoint',async()=>{
+  const {env,store,org,run}=lab();
+  env.setTurnHandler(async t=>{
+    const control=t.hostSessionId.includes(':coord-');
+    if(!control) run({jobAction:'start',argv:[process.execPath,'-e','setTimeout(()=>{},36000000)']});
+    t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',
+      finalText:control?JSON.stringify([{action:'checkpoint',text:'批次 4 已保存'}]):''});
+  });
+  const pending=org.runWave('wave-job',{maxTicks:4});
+  try{
+    await vi.waitFor(()=>expect(store.activity.get('task-work')?.phase).toBe('后台作业执行中'));
+    await org.intervene('user:cli','worker','保存当前进度');
+    await vi.waitFor(()=>expect(currentJob(store,'task-work')?.status).toBe('exited'));
+  } finally {org.jobs.shutdown()}
+  expect((await pending).status).toBe('paused');
+  expect(store.getSetting('checkpoint:task-work')).toMatchObject({state:'waiting',text:'批次 4 已保存'});
+  expect(store.listDirectoryLocks()).toEqual([]);
+});
+
+it('retains a saved checkpoint across a lost external stop receipt and daemon restart',async()=>{
+  const {env,org,run,store}=lab();
+  env.setTurnHandler(async t=>{
+    run({jobAction:'external',externalId:'batch-75'});
+    collaborate(org,store.getPrincipal('worker')!,'progress',{action:'checkpoint',text:'第 4 批已保存，待确认外部结果'});
+    t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',finalText:''});
+  });
+  expect(await org.runWave('wave-job')).toMatchObject({reason:'needs_reconciliation'});
+  const restored=await env.restart();
+  expect(restored.store.heldResources()).toHaveLength(1);
+  expect(await restored.reconciliationManager.confirmStopped('user:cli','verified','task-work')).toMatchObject({status:'paused'});
+  expect(restored.store.getSetting('checkpoint:task-work')).toMatchObject({revision:1,state:'waiting',text:'第 4 批已保存，待确认外部结果'});
+  expect(currentJob(restored.store,'task-work')).toMatchObject({status:'exited',external:'batch-75'});
+  expect(restored.store.listAttempts('task-work')).toHaveLength(1);
+  expect(restored.store.heldResources()).toHaveLength(0);
+});

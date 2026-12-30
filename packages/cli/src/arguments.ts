@@ -40,7 +40,7 @@ const commands: Readonly<Record<string, Command>> = {
     list: '直接运行 agora model', inherit: '用 agora model set <成员> preset',
     default: '用 agora model set codex|gemini|claude|cyberPolicy' } },
   status: { retired: { wave: '查看目标请用 agora status <目标编号>' } },
-  pause: { values: ['seen'] },
+  pause: { values: ['seen'], switches:['drain','interrupt'] },
   resume: { values: ['seen'], retired: { run: 'resume 会一直跟到目标结束' } },
   cancel: {},
   answer: { text: 2 },

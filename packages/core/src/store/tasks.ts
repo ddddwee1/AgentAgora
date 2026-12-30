@@ -109,6 +109,7 @@ export abstract class TasksStore extends SqlStore {
     if (revision !== current.revision) {
       this.setSetting('reportDraft:' + taskId, undefined);
       this.setSetting('reportTool:' + taskId, undefined);
+      this.setSetting('reportReason:' + taskId, undefined);
       this.setSetting('lastCommand:' + taskId, undefined);
       this.setSetting('files:' + taskId, undefined);
       this.setSetting('nextStep:' + taskId, undefined);

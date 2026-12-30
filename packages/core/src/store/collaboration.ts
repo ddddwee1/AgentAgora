@@ -87,12 +87,21 @@ export abstract class CollaborationStore extends SqlStore {
     return from?.startsWith('agent:') ? {...d, body:'[同伴建议] ' + JSON.stringify({from,text:d.body})} : d;
   }
 
+  pendingTaskInputs(taskId:string,revision:number,agent:string) {
+    return this.listInboxDeliveries({recipientAgentId:agent,status:'queued'}).filter(item=>{
+      const msg=this.one('channel_messages',{messageId:item.messageId});
+      return msg?.fromActor.startsWith('user:') && msg.metadata?.targetTask===taskId && msg.metadata.targetRevision===revision;
+    });
+  }
+
   /** Atomically leases queued inbox deliveries matching `(recipientAgentId, generation, scope)` to `turnLease`. */
   leaseInboxDeliveries(params: {
     readonly recipientAgentId: string;
     readonly generation: number;
     readonly scopes: readonly string[];
     readonly waveId?: string;
+    readonly taskId?: string;
+    readonly taskRevision?: number;
     readonly consult?: boolean;
     readonly turnLease: string;
     readonly leaseAttemptId: string;
@@ -108,6 +117,9 @@ export abstract class CollaborationStore extends SqlStore {
       }).filter(item => {
         if (!scopes.includes(item.scope)) return false;
         const m = this.one('channel_messages',{messageId:item.messageId});
+        const target=m?.metadata;
+        if (target?.targetTask && (target.targetTask!==params.taskId || target.targetRevision!==params.taskRevision ||
+            target.targetWave!==params.waveId)) return false;
         if (!m?.fromActor?.startsWith('agent:')) return true;
         return !params.consult && (!m.metadata?.sourceWave || m.metadata.sourceWave === params.waveId);
       });

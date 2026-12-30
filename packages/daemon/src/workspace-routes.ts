@@ -1,7 +1,7 @@
 import type { ActorKey, DaemonRpcRequest, PersistentWorkspaceEvent, TransientStreamDelta } from '@agora/protocol';
 import { logFailure, ModelChoiceSchema, ProductionEngineKindSchema, WaveControlSchema } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, UserWorkspace, goalDirective, submissionControl, inspectTask, reread, readLibrary, EntityNotFoundError,
+  coordinationSummary, type AgoraOrchestrator, UserWorkspace, goalDirective, submissionControl, inspectTask, reread, readLibrary, EntityNotFoundError,
 } from '@agora/core';
 import { RoleScopedMcpRouter } from '@agora/mcp-server';
 
@@ -126,7 +126,10 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
     }
     case 'wave.summary': {
       const waveId = String(p.waveId);
-      return ws.waveTracker.evaluateWaveSummary(waveId);
+      const summary=ws.waveTracker.evaluateWaveSummary(waveId);
+      const tasks=ws.buildWorkspaceSnapshot('refresh').tasks.filter(t=>t.waveId===waveId);
+      return {...summary,team:tasks.map(({taskId,assignee,status,resource,queueReason,coordination,deliveryState,assessment})=>
+        ({taskId,assignee,status,resource,queueReason,coordination,deliveryState,assessment}))};
     }
 
     case 'wave.run':
@@ -145,14 +148,22 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       if (!task) throw new EntityNotFoundError('Task', id);
       const {artifactId, deliveryState: verdict, ...facts} = store.deliveryFacts(store.listTasks({waveId:task.waveId}), task.waveId).get(id)!;
       const latest = artifactId && store.getArtifact(artifactId);
+      const coordination=coordinationSummary(store,task);
+      if(!latest && coordination)return {report:{taskId:id,assignee:task.assignee,status:task.status,coordination,
+        turnError:store.getSetting('turnError:'+id),...facts}};
       if (!latest && facts.interrupted) return {report:{taskId:id,assignee:task.assignee,status:task.status,
         turnError:store.getSetting('turnError:'+id),...facts}};
       if (!latest) throw new Error('此任务尚无交付');
-      return {report: {taskId: id, assignee: task.assignee, evidenceRef:artifactId, version: latest.versionRef, verdict, ...facts,
+      return {report: {taskId: id, assignee: task.assignee, coordination, evidenceRef:artifactId, version: latest.versionRef, verdict, ...facts,
         evidence: store.readEvidence(latest), review: latest.verdictNote}};
     }
-    case 'task.pause':
-      return ws.waitGroupEngine.pauseTask(actorKey, commandId, String(p.taskId));
+    case 'task.pause': {
+      const mode=WaveControlSchema.shape.mode.parse(p.mode);
+      const id=String(p.taskId);
+      const receipt=ws.waitGroupEngine.pauseTask(actorKey,commandId,id);
+      if (receipt.paused && !receipt.replayed) ws.signalPause(store.getTask(id)!.waveId,id,mode);
+      return receipt;
+    }
 
     // Whatever holds a task back: a pause by the user, a turn whose end nobody saw, a missing delivery, a failed branch.
     case 'task.unpause': {

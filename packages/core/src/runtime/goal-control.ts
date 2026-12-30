@@ -109,7 +109,7 @@ export function describeGoal(g:Goal) {
   ].filter(Boolean).join('\n');
 }
 
-type Controller = Host & Pick<AgoraOrchestrator,'notifyWaveWakeups'|'continueGoal'|'waveTracker'>;
+type Controller = Host & Pick<AgoraOrchestrator,'notifyWaveWakeups'|'continueGoal'|'waveTracker'|'signalPause'>;
 export function controlGoal(host:Controller, actorKey:ActorKey, commandId:string, input:WaveControl, message?:string) {
   if (!['pause','resume','status'].includes(input.action)) deny('不支持的目标操作');
   if (!actorKey.startsWith('user:') || actorKey==='user:auto') deny('仅操作人可以控制目标');
@@ -140,14 +140,18 @@ export function controlGoal(host:Controller, actorKey:ActorKey, commandId:string
     if (expected!==undefined && goal.revision!==expected) conflict('STALE_GOAL','目标暂停状态已变化，请刷新');
     if (!goal.canControl) return reply(describeGoal(goal));
     const paused=action==='pause';
-    if (paused===goal.paused) return reply(describeGoal(goal),false,[goal]);
+    if (paused===goal.paused) {
+      if (paused && input.mode==='interrupt') store.onAfterCommit(()=>host.signalPause(id,undefined,'interrupt'));
+      return reply(describeGoal(goal),false,[goal]);
+    }
     const revision=goal.revision+1;
     store.setSetting('goalControl:'+id,{paused,revision,notify:paused && !!goal.running.length});
     store.appendEvent('wave.control',{waveId:id,paused,revision,actorKey});
     host.waveTracker.evaluateWaveSummary(id);
     store.onAfterCommit(()=>{
       host.notifyWaveWakeups();
-      if (!paused) host.continueGoal(id,revision);
+      if (paused) host.signalPause(id,undefined,input.mode??'finish',message);
+      else host.continueGoal(id,revision);
     });
     const updated=goalStatus(host,id)[0]!;
     return reply((paused?'':'已解除目标暂停，按原有依赖和权限继续调度。\n')+describeGoal(updated),true,[updated]);

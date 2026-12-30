@@ -1,3 +1,6 @@
+import { coordinationSummary } from './runtime/observations.js';
+import { checkpoint } from './runtime/checkpoints.js';
+import { currentJob } from './runtime/jobs.js';
 import { safeToolHint } from './runtime/progress.js';
 import type { AgoraOrchestrator } from './orchestrator.js';
 import { required } from './support.js';
@@ -16,6 +19,14 @@ const states: Record<string,string>={
 const labelOf=(v:unknown)=>states[String(v)]??String(v);
 function line(type:string, data:Record<string,unknown>, local:boolean) {
   switch (type) {
+    case 'task.checkpoint': return '进度 · '+({saved:'进度已保存',saving:'正在保存',offered:'提议移交',accepted:'接受',declined:'拒绝接手',
+      transferred:'完成移交',resumed:'从进度继续',waiting:'等待指示'} as Record<string,string>)[String(data.state)]+' · '+String(data.decidedBy??data.author);
+    case 'task.job':return '后台作业 · '+String(data.status);
+    case 'task.pause_notice':return '收尾 · '+String(data.state);
+    case 'task.inactive':return '暂无新进展 · '+String(data.phase);
+    case 'task.message':return '插话 · '+String(data.state);
+    case 'task.failure_notice':return '异常已回报 · '+String(data.to);
+    case 'resource.assigned':return '已分配 · '+String(data.names);
     case 'task.updated': return '任务状态 · '+labelOf(data.status);
     case 'task.report_requested': return '未收到有效交付，自动补报一次';
     case 'task.engine_retry': return '引擎暂时不可用，自动重试一次';
@@ -56,7 +67,7 @@ export function inspectTask(ws:AgoraOrchestrator,taskId:string,local:boolean,bef
     }
     const open=store.listExecutionIntents({taskId,status:'needs_reconciliation'});
     const panel={
-      taskId,revision:task.revision,seq:store.getLatestWorkspaceSeq(),
+      taskId,revision:task.revision,seq:store.getLatestWorkspaceSeq(),coordination:coordinationSummary(store,task),
       timeline:timeline.sort((a,b)=>b.at-a.at||(b.seq??0)-(a.seq??0)),
       before:events.length>100?events[99]?.seq:undefined,
       // Turns whose end nobody saw. Only a person who has looked at this machine can say that they are over.
@@ -64,6 +75,7 @@ export function inspectTask(ws:AgoraOrchestrator,taskId:string,local:boolean,bef
     };
     if (!local) return panel;
     return {...panel,private:{
+      checkpoint:checkpoint(store,taskId),job:currentJob(store,taskId),
       capture:ws.knowledge.history(task.waveId,1)[0],
       sources:readSources(ws,taskId),
       locks:store.listDirectoryLocks().filter(l=>l.taskId===taskId).map(l=>({target:l.targetDir,generation:l.writeGeneration,status:l.status})),

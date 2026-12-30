@@ -157,6 +157,7 @@ function methods<N extends string, const A extends string[]>(namespace: N, ...ac
 }
 
 export const WaveControlSchema = z.object({
+  mode: z.enum(['finish','drain','interrupt']).optional(),
   action: z.enum(['pause', 'resume', 'status']),
   waveId: z.string().trim().min(1).max(160).optional(),
   expected: z.number().int().nonnegative().optional(),

@@ -1,3 +1,4 @@
+import { checkpoint, resumeCheckpoint } from '../runtime/checkpoints.js';
 import type { ReportReader } from '../store/dependencies.js';
 import { command } from '../store/command.js';
 import { required, invalid, deny, conflict, fields } from '../support.js';
@@ -166,7 +167,9 @@ export function interruptedAssignments(store:WorkspaceStateStore,owner:StoredTas
   return pending.filter(t=>!facts.get(t.taskId)?.replacedBy).map(t=>({
     taskId:t.taskId,agent:t.assignee,action:t.helper!.action,
     ...(t.helper!.missingReport && {missingReport:true,
-      unconfirmed:store.getSetting<string>('reportDraft:'+t.taskId)?.slice(-768) || undefined}),
+      unconfirmed:store.getSetting<string>('reportDraft:'+t.taskId)?.slice(-768) || undefined,
+      note:store.getSetting<string>('reportReason:'+t.taskId),
+      resource:store.getSetting('reportResource:'+t.taskId),repoWrite:t.repoWrite}),
     ...(t.helper!.refused && {refused:true}),
     ...(failures.some(p=>p.helper?.replacement===t.taskId) && {closed:true}),
     reason:store.getSetting<string>('turnError:'+t.taskId) ?? '成员中断，未交付，按受限处理',
@@ -385,7 +388,14 @@ export class WaitGroupEngine {
         return [];
       }
       if (task.status !== 'paused') return [];
+      const held=checkpoint(this.store,taskId);
+      const individual=this.store.getSetting('userPaused:'+taskId);
       this.store.setSetting('userPaused:'+taskId,undefined);
+      if (individual && held && ['waiting','offered','declined'].includes(held.state)) {
+        this.store.updateTask(taskId,{pausedAt:null});
+        return [];
+      }
+      resumeCheckpoint(this.store,task);
       const taskGroups = this.store.listWaitGroups({ taskId });
       let restoredStatus: TaskStatus = task.prePauseStatus ?? 'ready';
       if (restoredStatus === 'awaiting_human') {
