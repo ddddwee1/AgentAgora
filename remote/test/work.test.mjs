@@ -2,20 +2,10 @@ import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { executionTree, riskLabel, goalWork, modelLoad, taskGroups, taskResume, taskTone, sectionOf } from '../public/work.js';
 
-test('retries a missing delivery by task and never offers a blocked goal as a shortcut', () => {
-  const parent = { taskId: 'task-owner', waveId: 'wave-one', status: 'waiting_dependency' };
-  const child = { ...parent, taskId: 'task-worker', status: 'awaiting_review' };
-  const tasks = [parent, child];
-  const goal = { waveId: parent.waveId, missingDeliveries: [child.taskId] };
-  assert.deepEqual(goalWork(tasks, goal).requests, [child]);
-  assert.match(riskLabel(child), /未收到有效的交付确认/);
-  assert.deepEqual(taskResume(child, goal, tasks), { label: '重试补交', id: child.taskId });
-  assert.equal(taskResume(parent, goal, [parent]), undefined);
-  assert.equal(taskResume(parent, undefined, tasks), undefined);
-  assert.equal(taskResume({ ...child, attention: { execution: 1 } }, goal, tasks), undefined);
-  assert.equal(taskResume(child, { ...goal, open: false }, []), undefined);
-  assert.deepEqual(taskResume({ ...parent, status: 'paused' }, goal, tasks), { label: '恢复', id: parent.taskId });
-  assert.deepEqual(taskResume({ ...parent, waveId: 'wave-two' }, undefined, tasks), { label: '继续目标', id: 'wave-two' });
+test('a confirmed pause can resume, an unresolved execution cannot', () => {
+  const task={taskId:'task-a',waveId:'wave-a',status:'paused'};
+  assert.deepEqual(taskResume(task),{label:'恢复',id:task.taskId});
+  assert.equal(taskResume({...task,attention:{execution:1}}),undefined);
 });
 
 test('keeps delegation, blocking dependencies, and terminal execution risk independent', () => {
@@ -32,7 +22,7 @@ test('keeps delegation, blocking dependencies, and terminal execution risk indep
 
 test('the current goal separates requests, failures, queueing and multiple active branches', () => {
   const goal = {waveId:'current',rootId:'owner',highlights:['owner','1','2','3','4']};
-  const members = ['ready','running','failed','awaiting_human','running','needs_reconciliation','awaiting_review','timed_out']
+  const members = ['ready','running','failed','awaiting_human','running','needs_reconciliation','timed_out']
     .map((status,i)=>({taskId:String(i),waveId:goal.waveId,status}));
   const tasks = [
     {waveId:'previous',taskId:'previous',status:'awaiting_human'},
@@ -41,11 +31,11 @@ test('the current goal separates requests, failures, queueing and multiple activ
     ...members,
   ];
   const work = goalWork(tasks,goal);
-  assert.deepEqual(work.requests.map(t=>t.taskId),['3','5','6']);
+  assert.deepEqual(work.requests.map(t=>t.taskId),['3','5']);
   assert.deepEqual(work.running.map(t=>t.taskId),['1','4']);
-  assert.deepEqual(work.issues.map(t=>t.taskId),['2','7']);
-  assert.deepEqual(work.rows.map(t=>t.taskId),['1','4','2','7','0']);
-  assert.deepEqual(members.map(taskTone),['','good','danger','warn','good','warn','warn','danger']);
+  assert.deepEqual(work.issues.map(t=>t.taskId),['2','6']);
+  assert.deepEqual(work.rows.map(t=>t.taskId),['1','4','2','6','0']);
+  assert.deepEqual(members.map(taskTone),['','good','danger','warn','good','warn','danger']);
   assert.equal(taskTone(tasks[2]),'');
   assert.equal(taskTone({status:'succeeded',assessment:['unverified']}),'warn');
   assert.equal(taskTone({status:'succeeded',assessment:['failed']}),'danger');

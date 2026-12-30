@@ -6,8 +6,8 @@ export const clippedReply = '…（完整回答见会话）';
 
 export interface StoredTask extends Task {
   readonly helper?: {
-    parent: string; parentRevision?: number; action: 'review' | 'delegate'; background?: boolean; batchId?: string;
-    followUp?: string; contextRef?: string; priorArtifact?: string; thread?: string;
+    parent: string; parentRevision?: number; action: 'review' | 'delegate'; background?: boolean;
+    followUp?: string; contextRef?: string; thread?: string;
     focusDir?: string;
     reviewOf?: {taskId:string; evidenceRef:string; author:string};
     // An operator can return an interrupted assignment to its owner. The

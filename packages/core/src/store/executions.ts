@@ -1,6 +1,5 @@
 import type { ModelInput } from '../org/runtime.js';
 import { required, fields } from '../support.js';
-import { visibleReport } from '../report-protocol.js';
 import type { Artifact, Attempt, ExecutionIntent, TurnRecord } from '@agora/protocol';
 import { EntityNotFoundError } from '../errors.js';
 import { clippedReply, type DirectoryLockRecord } from './records.js';
@@ -46,24 +45,9 @@ export abstract class ExecutionsStore extends SqlStore {
     return this.one('turns', { turnId });
   }
 
-  // Bind history to the producing attempt. A retired name may already have
-  // been used by another model. Old releases only recorded the session open.
-  deliveryModel(attemptId:string): ModelInput | undefined {
-    const saved=this.getSetting<ModelInput>('attemptModel:'+attemptId);
-    if (saved) return saved;
-    const row=this.db.prepare(`SELECT e.payload_json AS data
-      FROM attempts a JOIN turns r ON r.workspace_id=a.workspace_id AND r.turn_id=a.turn_id
-      JOIN events e ON e.workspace_id=a.workspace_id AND e.event_type='session.opened'
-      WHERE a.workspace_id=? AND a.attempt_id=? AND r.connection_instance_id<>''
-        AND json_extract(e.payload_json,'$.connectionInstanceId')=r.connection_instance_id
-        AND json_extract(e.payload_json,'$.hostSessionId')=r.host_session_id
-        AND json_extract(e.payload_json,'$.nativeSessionId')=r.native_session_id
-        AND json_extract(e.payload_json,'$.agentId')=a.executor_agent_id
-      ORDER BY e.workspace_seq DESC LIMIT 1`).get(this.workspaceId,attemptId);
-    if (row) {
-      const {engineKind,model,effort}=JSON.parse(String(row.data));
-      return {engineKind,model,effort};
-    }
+  // A member may have switched models since the delivery.
+  deliveryModel(attemptId:string) {
+    return this.getSetting<ModelInput>('attemptModel:'+attemptId);
   }
 
   createArtifact(params: Input<Artifact,
@@ -92,7 +76,7 @@ export abstract class ExecutionsStore extends SqlStore {
       AND json_extract(payload_json,'$.taskId') = ? AND json_extract(payload_json,'$.attemptId') = ?
       AND length(reply) > 0 ORDER BY workspace_seq DESC LIMIT 1`).get(this.workspaceId,artifact.taskId,artifact.attemptId);
     const full = typeof row?.reply === 'string' ? row.reply.trim() : '';
-    return full.startsWith(prefix) && full.length > prefix.length ? visibleReport(full, artifact.taskId) + note : short;
+    return full.startsWith(prefix) && full.length > prefix.length ? full + note : short;
   }
 
   getArtifact(artifactId: string): Artifact | null {

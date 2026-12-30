@@ -66,8 +66,7 @@ export function detailLines(data?:TaskInspection,includeTimeline=true) {
   return [
     ...(data.private.checkpoint?['进度记录 '+data.private.checkpoint.text,
       ...(data.private.checkpoint.decision?['协调决定 '+data.private.checkpoint.decision]:[])]:[]),
-    ...(data.private.job?['作业 '+(data.private.job.external??data.private.job.id),
-      ...(data.private.job.log?['日志 '+data.private.job.log]:[])]:[]),
+    ...(data.private.jobs??[]).flatMap(j=>['作业 '+(j.external??j.id)+' · '+j.status,...(j.log?['日志 '+j.log]:[])]),
     ...data.interrupted.map(i=>'执行中断，结果未知 · '+i.attemptId+' · 写锁保留到确认停止'),
     ...data.private.locks.map(l=>'写锁 '+l.target+' · '+l.status),
     ...data.private.resources.map(r=>'占用资源 '+r),
@@ -122,8 +121,8 @@ export function OperatorMenu({menu,api,close,width,height,bind}:{
   if (data) {
     if (data.interrupted.length) {
       add('上一轮中途断开，结果未知。旧执行停止前，它的目录写锁一直保留。');
-      add('先核对文件、Git 和外部操作的实际状态。确认后任务继续，新一轮会先核对现场，不重做已完成的部分。');
-      ask('确认旧执行已停止，继续任务',()=>run(()=>api('task.unpause',{taskId,commandId:'cmd-'+randomUUID()})));
+      add('先核对文件、Git 和外部操作的实际状态。确认后只归还资源，需要继续时再恢复任务。');
+      ask('确认旧执行已停止，保持暂停',()=>run(()=>api('task.confirm_stopped',{taskId,commandId:'cmd-'+randomUUID()})));
     }
     for (const s of data.private.sources) add('重查原文 · '+s.source+' / '+s.id+' · '+s.offset,
       ()=>run(()=>api('task.reference',{taskId,key:s.key}),v=>{

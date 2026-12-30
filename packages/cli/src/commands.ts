@@ -22,7 +22,7 @@ export type { CliIo } from './user-commands.js';
 export function formatStatusLine(status: PoolStatusSnapshot): string {
   return (
     `交互 ${status.interaction.active}/${status.interaction.limit}` +
-    ` · 执行 ${status.execution.active}/${status.execution.limit}` +
+    ` · 执行 ${status.activeModels??status.execution.active}/${status.execution.limit} · 作业 ${status.waitingJobs??0} · 可调度 ${status.freeExecution??0}` +
     ` | 等待协作 ${status.waitingDependency} · 等待配额 ${status.quotaWaiting} · 待确认停止 ${status.needsReconciliation}`
   );
 }

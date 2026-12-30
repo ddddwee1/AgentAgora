@@ -1,9 +1,9 @@
 import {expect,it,vi} from 'vitest';
 import {readFileSync} from 'node:fs';
 import {makeGitWorkspace,addWorker} from './reliability-fixtures.js';
+import {coordinationSummary} from '../runtime/observations.js';
 import {currentJob} from '../runtime/jobs.js';
 import {collaborate} from '../runtime/collaborate.js';
-import {completionLine} from '../report-protocol.js';
 
 function lab(){
   const env=makeGitWorkspace();
@@ -26,7 +26,7 @@ it('starts an owned command once, waits without polling a model, and resumes wit
       replayed=run(args).jobId===job.jobId;
     } else receipt=t.prompt;
     t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',
-      finalText:calls===1?'job started':'done。'+completionLine('task-work')});
+      finalText:calls===1?'job started':'done。',report:calls===1?undefined:{}});
   });
   const running=org.runWave('wave-job',{maxTicks:5});
   await vi.waitFor(()=>expect(currentJob(store,'task-work')?.status).toBe('running'));
@@ -64,9 +64,13 @@ it('keeps the original lease when an external job has no stop receipt',async()=>
   const {env,store,org,run}=lab();
   env.setTurnHandler(async t=>{
     run({jobAction:'external',externalId:'compute-42'});
-    t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',finalText:'ok。'+completionLine('task-work')});
+    t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',finalText:'ok。',report:{}});
   });
-  expect(await org.runWave('wave-job')).toMatchObject({reason:'needs_reconciliation'});
+  const pending=org.runWave('wave-job');
+  await vi.waitFor(()=>expect(store.activity.get('task-work')?.phase).toBe('后台作业执行中'));
+  org.controlGoal('user:cli','stop',{action:'pause',waveId:'wave-job'});
+  await pending;
+  expect(store.getTask('task-work')?.status).toBe('needs_reconciliation');
   expect(store.listArtifacts()).toEqual([]);
   expect(store.listDirectoryLocks()[0]?.status).toBe('reconciliation_protected');
   expect(store.heldResources()[0]?.uncertain).toBe(true);
@@ -108,4 +112,35 @@ it('retains a saved checkpoint across a lost external stop receipt and daemon re
   expect(currentJob(restored.store,'task-work')).toMatchObject({status:'exited',external:'batch-75'});
   expect(restored.store.listAttempts('task-work')).toHaveLength(1);
   expect(restored.store.heldResources()).toHaveLength(0);
+});
+
+it('yields the member and model slot while several jobs retain the original lease and accept later receipts',async()=>{
+  const {env,store,org,run}=lab();
+  const open:string[]=[];
+  let returned='';
+  env.setTurnHandler(async t=>{
+    const id=org.getActiveExecutionContextForAgent('worker')!.taskId;
+    if(id==='task-answer'){
+      for(const jobId of open)run({jobAction:'receipt',taskId:'task-work',jobId,text:'scheduler confirmed exit'},jobId);
+    }else if(!open.length){
+      for(const externalId of ['alpha','beta'])open.push(run({jobAction:'external',externalId},externalId).jobId);
+    }else returned=t.prompt;
+    t.emit({type:'turn.completed',hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),
+      finalText:'ok',report:returned || id==='task-answer'?{}:undefined});
+  });
+  const pending=org.runWave('wave-job',{maxTicks:6});
+  try{
+    await vi.waitFor(()=>expect(store.activity.get('task-work')?.phase).toBe('后台作业执行中'));
+    expect(org.scheduler.getStatusSnapshot(store).execution.active).toBe(0);
+    expect(coordinationSummary(store,store.getTask('task-work')!)?.job).toContain('2 项未结束');
+    expect(org.isAgentBusy('worker')).toBe(false);
+    expect(store.listDirectoryLocks()).toHaveLength(1);
+    expect(store.heldResources()).toHaveLength(1);
+    store.createWave({waveId:'answer',goal:'check'});
+    store.createTask({waveId:'answer',taskId:'task-answer',title:'check',acceptanceCriteria:'status',assignee:'worker',projectId:'main',repoWrite:false});
+    expect((await org.runWave('answer')).status).toBe('succeeded');
+  }finally{org.jobs.shutdown()}
+  expect((await pending).status).toBe('succeeded');
+  for(const id of open)expect(returned).toContain(id);
+  expect(store.heldResources()).toHaveLength(0);
 });

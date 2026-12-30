@@ -222,10 +222,17 @@ export class DirectoryWriteLockManager {
     });
   }
 
+  pendingDirectory(dir:string) {
+    for(const peer of this.store.resourcePeers?.()??[this.store])
+      if(peer.pendingResources().some(r=>r.directory && overlaps(canonicalizeDir(dir),canonicalizeDir(r.directory))))return true;
+    return false;
+  }
+
   /** Acquire local and daemon-wide ownership atomically. */
   acquire(input: AcquireLockInput, shared = false): DirectoryLockRecord {
     const normalized = resolve(input.targetDir);
     return this.store.transaction(() => {
+      if(this.pendingDirectory(normalized))throw new DirectoryLockError('RECONCILIATION_PROTECTED',normalized,'归档前有未确认停止的写入');
       const requester=shared ? input.taskId : undefined;
       if (!this.globalCoordinator) assertAvailable(normalized, this.inspect(normalized,requester));
       const writeGeneration = this.store.nextDirectoryWriteGeneration(normalized);
@@ -266,6 +273,7 @@ export class DirectoryWriteLockManager {
     const requesterIsChief=isChief(task);
     return (lock:DirectoryLockRecord)=>{
       if (lock.status!=='held' || lock.workspaceId!==this.store.workspaceId || lock.taskId===requester) return false;
+      if(this.store.getSetting('jobWait:'+lock.attemptId))return false;
       const holder=this.store.getTask(lock.taskId);
       if (!holder || holder.waveId!==task.waveId || this.store.getAttempt(lock.attemptId)?.status!=='running') return false;
       return canonicalizeDir(lock.targetDir)===root || requesterIsChief || isChief(holder);

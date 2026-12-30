@@ -1,6 +1,5 @@
 import { coordinationSummary } from '../runtime/observations.js';
 import { allocation } from '../runtime/resources.js';
-import { visibleReport } from '../report-protocol.js';
 import type { Resource, PoolStatusSnapshot, Task, WorkspaceSnapshot, TurnFinalOutputSummary } from '@agora/protocol';
 import { SqlStore } from './sql-store.js';
 import { IdentityStore } from './identity.js';
@@ -73,6 +72,14 @@ export class WorkspaceStateStore extends SqlStore {
   now() { return this.clock.now(); }
   resourcePeers?: () => Iterable<WorkspaceStateStore>;
 
+  pendingResources() {return this.getSetting<import('../session.js').ResourceReview[]>('session.review')??[]}
+
+  activeJobCount() {
+    return Number(this.db.prepare(`SELECT count(*) count FROM workspace_settings s,json_each(s.value) job
+      WHERE s.workspace_id=? AND s.key GLOB 'job:*' AND json_extract(job.value,'$.status') IN ('starting','running','stopping')`)
+      .get(this.workspaceId)?.count);
+  }
+
   heldResources() {
     const rows = this.db.prepare(`SELECT s.value, t.task_id, t.assignee, e.status
       FROM workspace_settings s JOIN tasks t ON t.workspace_id=s.workspace_id AND t.task_id=substr(s.key,length('resource:')+1)
@@ -81,7 +88,6 @@ export class WorkspaceStateStore extends SqlStore {
         (e.status IN ('pending_dispatch','dispatched') OR
          (e.status='needs_reconciliation' AND e.stop_evidence IN ('unknown','running')))`).all(this.workspaceId);
     return rows.flatMap(r=>{
-      // Before 0.45 the request was also the single allocation.
       const claim=this.getSetting<Resource>('allocation:'+r.task_id) ?? JSON.parse(String(r.value)) as Resource;
       return (claim.names??[claim.name]).map(name=>({name,access:claim.access,taskId:String(r.task_id),
         assignee:String(r.assignee),uncertain:r.status==='needs_reconciliation'}));
@@ -126,13 +132,7 @@ export class WorkspaceStateStore extends SqlStore {
       const entry = facts.get(String(row.task_id));
       if (!entry) continue;
       entry.artifactId = String(row.artifact_id);
-      if (row.summary) {
-        const preview = String(row.summary);
-        // A preview can cut off inside the marker itself. Only fetch the full
-        // evidence for a possible legacy protocol line, then clip the clean text.
-        entry.summary = preview.includes('[[')
-          ? Array.from(this.getArtifact(entry.artifactId)?.evidence ?? '').slice(0,180).join('') : preview;
-      }
+      if(row.summary)entry.summary=String(row.summary);
       entry.assessment = row.assessment ? JSON.parse(String(row.assessment)) : undefined;
       entry.localPassed=row.local_passed ? true : undefined;
       entry.deliveryState = row.verdict as Task['deliveryState'];
@@ -155,7 +155,7 @@ export class WorkspaceStateStore extends SqlStore {
       WHERE workspace_id=? AND event_type='turn.terminal' AND json_extract(payload_json,'$.taskId')=?
         AND json_extract(payload_json,'$.attemptId')=? AND NOT json_extract(payload_json,'$.outcomeUnknown')
       ORDER BY workspace_seq DESC LIMIT 1`).get(this.workspaceId,taskId,attemptId);
-    return typeof row?.body==='string'?visibleReport(row.body,taskId):'';
+    return typeof row?.body==='string'?row.body:'';
   }
 
   armedCaptures() {
@@ -210,7 +210,6 @@ export class WorkspaceStateStore extends SqlStore {
   /** Captures a consistent point-in-time snapshot (`snapshotSeq = N`) for the catch-up of a client that attaches. */
   buildSnapshot(scheduler: PoolStatusSnapshot, residentAgentIds: readonly string[] = [],
     view?: 'tui' | 'refresh', queueReason?: (task:StoredTask)=>string|undefined,
-    resumeOwner?: (task:StoredTask)=>boolean,
     heldMembers?:(waveId:string)=>{running:string[];uncertain:string[]}): WorkspaceSnapshot {
     return this.readSnapshot(() => {
       const snapshotSeq = this.getLatestWorkspaceSeq();
@@ -226,7 +225,7 @@ export class WorkspaceStateStore extends SqlStore {
         const turnId = row.event_type==='wave.control_report' ? 'wave-control:'+row.workspace_seq : String(p.turnId ?? '');
         const key = turnId || 'seq:' + row.workspace_seq;
         const explicit = row.event_type === 'turn.message_final' || row.event_type==='wave.control_report';
-        const text = visibleReport(String((explicit ? p.text : p.turnError ?? p.finalText) ?? ''), p.taskId);
+        const text = String((explicit ? p.text : p.turnError ?? p.finalText) ?? '');
         if (!text || (!explicit && byTurn.has(key))) continue;
         byTurn.set(key, {
           workspaceSeq: Number(row.workspace_seq), turnId, text, createdAt: Number(row.created_at),
@@ -315,7 +314,6 @@ export class WorkspaceStateStore extends SqlStore {
           Object.assign(task, delivery);
           if (task.status==='needs_reconciliation') task.turnError=meta.get('turnError:'+task.taskId) as Task['turnError'];
           if (task.status === 'failed') {
-            if (!stored.helper && resumeOwner?.(stored)) task.resumeOwner = true;
             task.startupError = meta.get('startupError:' + task.taskId) as Task['startupError'];
             task.turnError = meta.get('turnError:' + task.taskId) as Task['turnError'];
           }

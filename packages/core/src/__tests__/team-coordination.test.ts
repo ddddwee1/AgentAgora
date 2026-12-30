@@ -3,12 +3,11 @@ import type {ScriptedTurnHandler} from '@agora/adapters/testing';
 import {addWorker,makeGitWorkspace} from './reliability-fixtures.js';
 import {collaborate} from '../runtime/collaborate.js';
 import {checkpoint} from '../runtime/checkpoints.js';
-import {completionLine} from '../report-protocol.js';
 import {UserWorkspace} from '../workspace.js';
 
 type Turn=Parameters<ScriptedTurnHandler>[0];
 const end=(t:Turn,finalText='')=>t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',finalText});
-const deliver=(t:Turn,id:string)=>end(t,'检查完毕。'+completionLine(id).replace(']]','|passed]]'));
+const deliver=(t:Turn,_id:string)=>t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',finalText:'检查完毕。',report:{assessment:['passed']}});
 function setup(){
   const env=makeGitWorkspace();
   for(const id of ['a','b','c']) addWorker(env.org,id);
@@ -27,29 +26,27 @@ function setup(){
   return {env,handler,add,call};
 }
 
-it.each([false,true])('retains valid delivery even when a task is paused during the turn, correction=%s',async correction=>{
+it('retains delivery while pausing the task',async()=>{
   const {env,add,handler}=setup(), {org}=env;add('x');
   handler(async t=>{
-    if(correction && !t.prompt.includes('仅补交')) return end(t,'评审结论未确认');
     org.waitGroupEngine.pauseTask('user:cli','stop','x');
     deliver(t,'x');
   });
   const result=await org.runWave('wave-work');
   expect(result.status).toBe('succeeded');
-  expect(result.assessment).toEqual(correction?['unverified']:['passed']);
+  expect(result.assessment).toEqual(['passed']);
   expect(org.store.listArtifacts('x')).toHaveLength(1);
   org.waitGroupEngine.unpauseTask('user:cli','resume','x');
   await org.runWave('wave-work');
-  expect(org.store.listAttempts('x')).toHaveLength(correction?2:1);
+  expect(org.store.listAttempts('x')).toHaveLength(1);
 });
 
-it.each(['','结论：未通过，设备占用'])('never promotes an empty or negative answer to a pass (%s)',async original=>{
+it.each(['','进度。[[agora:done:x|passed]]'])('does not adopt ordinary text or retry for formatting (%s)',async text=>{
   const {env,add,handler}=setup();add('x');
-  handler(async t=>t.prompt.includes('仅补交')?deliver(t,'x'):end(t,original));
-  const result=await env.org.runWave('wave-work');
-  if(!original)expect(result.status).toBe('failed');
-  else expect(result.assessment).toContain('failed');
-  expect(result.assessment??[]).not.toContain('passed');
+  handler(async t=>end(t,text));
+  expect((await env.org.runWave('wave-work')).status).toBe('failed');
+  expect(env.org.store.listArtifacts('x')).toHaveLength(0);
+  expect(env.org.store.listAttempts('x')).toHaveLength(1);
 });
 
 it('handles a late instruction in the source task without delivering it to the next goal',async()=>{
@@ -58,8 +55,10 @@ it('handles a late instruction in the source task without delivering it to the n
   handler(async t=>{
     const task=env.org.getActiveExecutionContextForAgent('a')!.taskId;
     if(t.prompt.includes('only-on-one'))seen.push(task);
-    if(task==='one'&&env.org.store.listAttempts(task).length===1)return end(t,'draft');
-    if(t.prompt.includes('本轮仅补交'))await env.org.intervene('user:cli','a','only-on-one');
+    if(task==='one'&&env.org.store.listAttempts(task).length===1){
+      vi.spyOn(env.mock,'steerTurn').mockResolvedValueOnce('rejected');
+      await env.org.intervene('user:cli','a','only-on-one');
+    }
     deliver(t,task);
   });
   await env.org.runWave('wave-work',{maxTicks:6});
@@ -291,7 +290,7 @@ it('reports direct and nested terminal errors to their owners without replay',as
   let child='';
   handler(async t=>{
     if (!child && t.hostSessionId.endsWith(':a')) {
-      const assigned=call('a',{action:'delegate',agent:'b',text:'检查',repoWrite:false});
+      const assigned=call('a',{action:'delegate',required:true,agent:'b',text:'检查',repoWrite:false});
       child=assigned.taskIds![0]!;
       return end(t);
     }
@@ -322,4 +321,108 @@ it('asks Chief to resolve mutual waits while retaining both checkpoints',async()
     expect(checkpoint(store,task)?.state).toBe('waiting');
     expect(store.listAttempts(task)).toHaveLength(1);
   }
+});
+
+it('addresses an existing task from a new Chief conversation and wakes a sleeping contact',async()=>{
+  const {env,handler,add,call}=setup(),{org}=env;
+  add('first');
+  const user=new UserWorkspace(org);
+  let working=false,replied=false;
+  handler(async t=>{
+    if(t.hostSessionId.includes(':coord-')){
+      replied=true;return end(t,JSON.stringify([{text:'已收到'}]));
+    }
+    if(t.prompt.startsWith('[CHAT]')){
+      call('chief',{action:'message',agent:'a',taskId:'first',waveId:'wave-work',text:'核对计时'});
+      return end(t,'已转达');
+    }
+    working=true;
+    await vi.waitFor(()=>expect(t.steeredInputs.some(x=>x.includes('核对计时'))).toBe(true));
+    deliver(t,'first');
+  });
+  const running=org.runWave('wave-work');
+  await vi.waitFor(()=>expect(working).toBe(true));
+  await user.submit('user:cli','tell',{text:'通知 A'});
+  expect((await running).status).toBe('succeeded');
+  await user.submit('user:cli','ask',{text:'@b 确认一下'});
+  await vi.waitFor(()=>expect(replied).toBe(true));
+  expect(org.store.listTasks()).toHaveLength(1);
+  expect(org.store.listInboxDeliveries({recipientAgentId:'b'})[0]?.status).toBe('confirmed');
+});
+
+it.each([false,true])('rechecks a busy recipient and passes child responsibilities, pending=%s',async pending=>{
+  const {env,add,handler,call}=setup(),{org}=env,{store}=org;
+  add('prior','b','other');add('transfer');
+  let release!:()=>void,child='',offers=0,contacts=0;
+  const gate=new Promise<void>(r=>{release=r});
+  handler(async t=>{
+    if(t.hostSessionId.includes(':coord-')){
+      if(t.prompt.includes('核实交接范围')){contacts++;return end(t,JSON.stringify([{text:'已收到'}]))}
+      offers++;return end(t,JSON.stringify([{action:'accept',text:'接受剩余部分'}]));
+    }
+    const a=t.hostSessionId.split(':')[1]!,id=org.getActiveExecutionContextForAgent(a)!.taskId;
+    if(id==='prior'){await gate;expect(t.steeredInputs).toEqual([])}
+    if(a==='c' && pending)await vi.waitFor(()=>expect(store.getTask('transfer')?.assignee).toBe('b'));
+    if(a==='b' && id==='transfer')expect(store.getTask(child)?.status).toBe('succeeded');
+    if(a==='a'){
+      if(!child){
+        call('a',{action:'message',agent:'b',text:'核实交接范围'});
+        child=call('a',{action:'delegate',required:true,agent:'c',repoWrite:false,text:'准备资料'}).taskIds![0]!;
+      }
+      if(pending || store.getTask(child)?.status==='succeeded')call('a',{action:'checkpoint',agent:'b',text:'转交后续工作'});
+      return end(t);
+    }
+    deliver(t,id);
+  });
+  const first=org.runWave('other');
+  await vi.waitFor(()=>expect(org.isAgentBusy('b')).toBe(true));
+  const second=org.runWave('wave-work');
+  try{await vi.waitFor(()=>expect(checkpoint(store,'transfer')?.state).toBe('offered'))}
+  finally{release()}
+  await Promise.all([first,second]);
+  await vi.waitFor(()=>expect(store.getTask('transfer')).toMatchObject({assignee:'b',status:'succeeded'}));
+  await vi.waitFor(()=>expect([contacts,offers]).toEqual([1,1]));
+  expect(store.listAttempts(child)).toHaveLength(1);
+});
+
+it.each([true,false])('a failed assignment never fails the owner or retries the child, required=%s',async required=>{
+  const {env,add,call,handler}=setup(),{org}=env,{store}=org;
+  add('owner');
+  let child='';
+  handler(async t=>{
+    if(t.hostSessionId.endsWith(':b'))return t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:env.clock.now(),
+      type:'turn.failed',code:'TEST',message:'stopped',retriable:false});
+    if(!child){
+      child=call('a',{action:'delegate',agent:'b',text:'check',...(required&&{required})}).taskIds![0]!;
+      if(required)return end(t);
+    }
+    call('a',{action:'report',text:'结果保留，独立检查有缺口',assessment:['passed','unverified']});
+    end(t);
+  });
+  const result=await org.runWave('wave-work',{maxTicks:5});
+  expect(store.getTask('owner')?.status).toBe('succeeded');
+  expect(store.listAttempts(child)).toHaveLength(1);
+  expect(store.listAttempts('owner')).toHaveLength(required?2:1);
+  expect(store.listWaitGroups({taskId:'owner'})).toHaveLength(Number(required));
+  expect(store.listArtifacts('owner')[0]?.evidence).toContain('有缺口');
+  expect(result.assessment).not.toContain('passed');
+});
+
+it('keeps invited members across goals and restarts and archives only idle identities',async()=>{
+  const {env,handler,add,call}=setup();add('creator');
+  handler(async t=>{
+    call('a',{action:'invite',agent:'colleague'});
+    expect(()=>env.org.archiveMember('a')).toThrow();
+    deliver(t,'creator');
+  });
+  await env.org.runWave('wave-work');
+  const org=await env.restart();
+  const member=org.store.getPrincipal('main/colleague')!;
+  expect(member.active).toBe(true);
+  add('next','main/colleague','new');
+  handler(async t=>deliver(t,'next'));
+  expect((await org.runWave('new')).status).toBe('succeeded');
+  org.archiveMember(member.agentId);
+  expect(()=>org.policyGate.assertPrincipalActive(member)).toThrow();
+  expect(org.store.listArtifacts('next')).toHaveLength(1);
 });

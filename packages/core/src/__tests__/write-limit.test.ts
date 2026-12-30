@@ -16,7 +16,7 @@ function project(root = 'repo', prepare: (dir: string) => void = (dir) => reposi
   mkdirSync(join(at, 'app'), { recursive: true });
   writeFileSync(join(at, 'agora.config.yaml'), 'chief: { adapter: codex-app-server }\n');
   const engine = new ScriptedMockAdapter({ onTurn: async ({ hostSessionId, turnId, emit, prompt }) =>
-    emit({ type: 'message.final', hostSessionId, turnId, text: 'ok\n'+prompt.match(/\[\[agora:done:[^\]]+\]\]/)![0], timestamp: 1 }) });
+    emit({ type:'turn.completed',hostSessionId,turnId,finalText:'ok',report:{}, timestamp: 1 }) });
   const open = vi.spyOn(engine, 'openSession');
   const org = openWorkspace({ workspaceId: 'limit', rootDir: at, dbPath: join(dir, 'state.sqlite'),
     configFile: join(at, 'agora.config.yaml'), providers: { 'codex-app-server': engine } });

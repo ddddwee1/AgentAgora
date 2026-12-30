@@ -1,6 +1,4 @@
 import { fields } from '../support.js';
-import { visibleReport } from '../report-protocol.js';
-import { clippedReply } from './records.js';
 import type {
   ActorKey, AgentPrincipal, Artifact, Attempt, ChannelMessage,
   ExecutionIntent, PersistentWorkspaceEvent, ProjectRecord, ResumeIntent,
@@ -17,7 +15,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { type Clock, SystemClock } from '../clock.js';
-import { migrate } from './migrate.js';
+import { sessionVersion } from '../session.js';
 import { ddl, indexes, schema, type Table } from './schema.js';
 import { logFailure } from '@agora/protocol';
 
@@ -73,21 +71,7 @@ export function decode<K extends keyof Rows>(table: K, row: Record<string, unkno
     if (fields.repoWrite !== false) delete fields.repoWrite;
     if (!fields.helper) delete fields.helper;
   }
-  if (table === 'events' && (fields.eventType === 'turn.message_final' || fields.eventType === 'turn.terminal')) {
-    const payload = fields.payload as Record<string, unknown>;
-    const key = fields.eventType === 'turn.message_final' ? 'text' : 'finalText';
-    if (typeof payload[key] === 'string') payload[key] = visibleReport(payload[key], payload.taskId);
-  }
-  if (table === 'artifacts') {
-    if (!fields.evidence) delete fields.evidence;
-    else if (typeof fields.evidence === 'string' && fields.evidence.includes('[[agora:')) {
-      // A legacy reply can end halfway through a lesson. Preserve the clipping
-      // sentinel and the notes appended after it for expansion.
-      const cut = fields.evidence.indexOf(clippedReply);
-      const end = cut < 0 ? fields.evidence.length : cut;
-      fields.evidence = visibleReport(fields.evidence.slice(0,end), fields.taskId) + fields.evidence.slice(end);
-    }
-  }
+  if (table==='artifacts' && !fields.evidence) delete fields.evidence;
   if (table === 'resume_intents') {
     delete fields.leaseOwner;
     delete fields.updatedAt;
@@ -148,7 +132,12 @@ export abstract class SqlStore {
     this.db = new DatabaseSync(options.dbPath);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
     this.db.exec(ddl);
-    migrate(this.db);
+    const version=this.getSetting<string>('session.version');
+    if (version && version!==sessionVersion) {
+      this.db.close();
+      throw Error('会话版本不匹配，请通过工作区入口打开');
+    }
+    if (!version) this.setSetting('session.version',sessionVersion);
     this.db.exec(indexes);
     this.daemonEpoch = this.bumpDaemonEpoch();
   }

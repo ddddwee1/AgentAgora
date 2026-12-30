@@ -17,8 +17,6 @@ export const AgentPrincipalSchema = z.object({
   role: AgentRoleSchema,
   projectId: z.string().min(1).nullable(),
   generation: z.number().int().nonnegative(),
-  tenure: z.enum(['persistent', 'ephemeral']).optional(),
-  ownerWaveId: z.string().nullable().optional(),
   allowedScopes: z.array(z.string().min(1)).min(1),
   fileScope: ProjectFileScopeSchema,
 });

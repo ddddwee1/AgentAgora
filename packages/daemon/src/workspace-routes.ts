@@ -1,7 +1,7 @@
 import type { ActorKey, DaemonRpcRequest, PersistentWorkspaceEvent, TransientStreamDelta } from '@agora/protocol';
 import { logFailure, ModelChoiceSchema, ProductionEngineKindSchema, WaveControlSchema } from '@agora/protocol';
 import {
-  coordinationSummary, type AgoraOrchestrator, UserWorkspace, goalDirective, submissionControl, inspectTask, reread, readLibrary, EntityNotFoundError,
+  observeDevices, coordinationSummary, type AgoraOrchestrator, UserWorkspace, goalDirective, submissionControl, inspectTask, reread, readLibrary, EntityNotFoundError,
 } from '@agora/core';
 import { RoleScopedMcpRouter } from '@agora/mcp-server';
 
@@ -160,12 +160,34 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
     case 'task.pause': {
       const mode=WaveControlSchema.shape.mode.parse(p.mode);
       const id=String(p.taskId);
-      const receipt=ws.waitGroupEngine.pauseTask(actorKey,commandId,id);
+      const receipt=ws.waitGroupEngine.pauseTask(actorKey,commandId,id,mode);
       if (receipt.paused && !receipt.replayed) ws.signalPause(store.getTask(id)!.waveId,id,mode);
       return receipt;
     }
 
-    // Whatever holds a task back: a pause by the user, a turn whose end nobody saw, a missing delivery, a failed branch.
+    case 'task.confirm_stopped':
+      localOnly();
+      if(String(p.taskId).startsWith('archive-'))return store.executeIdempotentCommand({
+        actorKey,commandId,commandType:method,payload:{taskId:p.taskId},handler:()=>{
+          const entries=store.pendingResources();
+          if(!entries.some(e=>e.id===p.taskId))throw new Error('无此核对项');
+          store.setSetting('session.review',entries.filter(e=>e.id!==p.taskId));
+          store.appendEvent('resource.changed',{action:'confirmed',id:p.taskId});
+          store.onAfterCommit(()=>ws.scheduler.emitCapacityReleased());
+          return {confirmed:p.taskId};
+        }}).result;
+      return ws.reconciliationManager.confirmStopped(actorKey,commandId,String(p.taskId),true);
+    case 'job.status': {
+      localOnly();
+      if(!p.jobId)return observeDevices().then(devices=>({jobs:ws.jobs.list(),pending:store.pendingResources(),
+        archive:store.getSetting('session.archive'),devices}));
+      return store.executeIdempotentCommand({actorKey,commandId,commandType:method,payload:{jobId:p.jobId,text:p.text},handler:()=>{
+        const job=ws.jobs.list().find(j=>j.id===p.jobId);
+        if(!job)throw new Error('找不到作业');
+        return ws.jobs.receipt(job,p.text);
+      }}).result;
+    }
+
     case 'task.unpause': {
       const id=String(p.taskId);
       const task=store.getTask(id);
@@ -175,29 +197,8 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         void userWorkspace.run(task.waveId).catch(logFailure('goal','目标没能继续执行'));
         return receipt;
       };
-      // A command sent again goes the way it went the first time, whatever the task has become since. It starts nothing
-      // again, unless the caller waits for the goal.
-      const earlier=store.getIdempotentCommandEntry(actorKey,commandId)?.commandType;
-      const again=<T,>(receipt:T)=>earlier && p.run!==true ? receipt : follow(receipt);
-      if (earlier==='task.confirm_stopped' ||
-          (!earlier && store.listExecutionIntents({taskId:id,status:'needs_reconciliation'}).length)) {
-        localOnly();
-        return ws.reconciliationManager.confirmStopped(actorKey,commandId,id).then(again);
-      }
-      const canRetryMissingDelivery = () => {
-        const current = store.getTask(id);
-        if (!current || current.status !== 'awaiting_review' || !store.getSetting('root')) return false;
-        const wave = store.getWave(current.waveId);
-        if (!wave || wave.cancelledByUser) return false;
-        if (store.listAttempts(id).some(a => a.status === 'running' || a.status === 'cancelling')) return false;
-        if (store.listExecutionIntents({ taskId: id }).some(i => ['pending_dispatch', 'dispatched', 'needs_reconciliation'].includes(i.status))) return false;
-        return true;
-      };
-      if (earlier==='task.retry' || (!earlier && canRetryMissingDelivery())) {
-        const {result}=store.executeIdempotentCommand({actorKey,commandId,commandType:'task.retry',payload:{taskId:id},
-          handler:()=>store.updateTask(id,{status:'ready',bumpRevision:true})});
-        return again(result);
-      }
+      if(store.listExecutionIntents({taskId:id,status:'needs_reconciliation'}).length)
+        throw new Error('请先在本机核对停止并运行 agora confirm-stopped '+id+'，再单独恢复任务');
       return follow(ws.waitGroupEngine.unpauseTask(actorKey,commandId,id));
     }
 

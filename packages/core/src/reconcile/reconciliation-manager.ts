@@ -3,7 +3,7 @@ import { logFailure } from '@agora/protocol';
 import { ReconcileConflictError } from '../errors.js';
 import type { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 import { checkpoint, parkCheckpoint } from '../runtime/checkpoints.js';
-import { confirmJobStopped } from '../runtime/jobs.js';
+import { reconcileJobs } from '../runtime/jobs.js';
 import { userPaused } from '../runtime/goal-control.js';
 import { returnStoppedHelper } from '../waitgroup/waitgroup-engine.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
@@ -17,7 +17,6 @@ export const RECONCILIATION_COMPLETED_EVENT = 'reconciliation.completed' as cons
 
 export interface ExecutionIntentMetadata {
   readonly externallyDispatched: boolean;
-  readonly reportOnly?: boolean;
   readonly resumeIntentIds: readonly string[];
   readonly leaseId: string | null;
   readonly previousTaskStatus: StoredTask['status'] | null;
@@ -58,6 +57,7 @@ export class ReconciliationManager {
         throw new ReconcileConflictError(intentId, `Intent "${intentId}" does not reference a live attempt of task "${intent.taskId}"`);
       if (userPaused(this.store, task)) this.store.setSetting('userPaused:' + task.taskId, true);
       const updated = this.store.updateExecutionIntent(intentId, { status: 'needs_reconciliation', stopEvidence });
+      reconcileJobs(this.store,intent.taskId,intent.attemptId,'unknown');
       if (intent.targetDir) this.lockManager.markReconciliationProtected(intent.targetDir, intent.writeGeneration);
       if (attempt.status !== 'needs_reconciliation') this.store.updateAttemptStatus(attempt.attemptId, 'needs_reconciliation');
       if (attempt.taskRevision === task.revision && !OVER.has(task.status) && task.status !== 'needs_reconciliation')
@@ -79,9 +79,9 @@ export class ReconciliationManager {
    * The user says that the turns of a task are over. What can still be ended is ended first: an engine that runs on
    * keeps its write lock, whatever anybody says.
    */
-  async confirmStopped(actorKey: ActorKey, commandId: string, taskId: string): Promise<{ readonly taskId: string; readonly status: string }> {
+  async confirmStopped(actorKey: ActorKey, commandId: string, taskId: string, hold=false): Promise<{ readonly taskId: string; readonly status: string }> {
     const { store } = this;
-    const receipt = { actorKey, commandId, commandType: 'task.confirm_stopped', payload: { taskId } };
+    const receipt = { actorKey, commandId, commandType: 'task.confirm_stopped', payload: { taskId, hold } };
     const earlier = store.lookupIdempotentCommand<{ taskId: string; status: string }>(receipt);
     if (earlier.found) return earlier.result;
     required(store.getTask(taskId), 'Task', taskId);
@@ -94,6 +94,7 @@ export class ReconciliationManager {
       store.updateExecutionIntent(intent.intentId, { stopEvidence: seen && stopped(seen) ? seen : 'stopped_partial' });
     }
     return store.executeIdempotentCommand({ ...receipt, handler: () => {
+      if (hold && !OVER.has(store.getTask(taskId)!.status)) store.setSetting('userPaused:'+taskId,true);
       for (const intent of open()) this.settle(intent, actorKey);
       return { taskId, status: store.getTask(taskId)!.status };
     } }).result;
@@ -123,12 +124,9 @@ export class ReconciliationManager {
     const sent = meta?.externallyDispatched !== false;
     const cancelled = task.status === 'cancelled' || !!store.getWave(task.waveId)?.cancelledByUser;
     const current = !cancelled && !OVER.has(task.status) && task.revision === attempt.taskRevision && OPEN_ATTEMPT.has(attempt.status);
-    // A lost correction consumed the one report attempt. A fresh revision
-    // here would accidentally start the original work with full tools again.
-    const lostReport = current && sent && meta?.reportOnly;
     const point = checkpoint(store,taskId);
-    const parked = current && sent && !lostReport && point?.attemptId===attemptId && point.revision===task.revision;
-    const again = current && !lostReport;
+    const parked = current && sent && point?.attemptId===attemptId && point.revision===task.revision;
+    const again = current;
     // An attempt of another task is never settled here: its deliveries and its lock are not this task's to release.
     if (attempt.taskId !== taskId || !stopped(stopEvidence) || !store.transitionReconcilingIntent(intentId, writeGeneration, 'reconciled'))
       throw new ReconcileConflictError(intentId, '执行状态已变化，请刷新后重试');
@@ -148,15 +146,11 @@ export class ReconciliationManager {
       if (!again) store.cancelResumeIntent(id, meta!.leaseId ?? undefined);
       else if (!meta!.leaseId || !store.requeueResumeIntent(id, meta!.leaseId)) restart = true;
     }
-    confirmJobStopped(store,taskId,attemptId);
+    reconcileJobs(store,taskId,attemptId,'exited');
     if (parked) {
       // Coordination and progress outlive loss of the original stop receipt.
       // Only the confirmed stop above permits a pending handoff to take effect.
       parkCheckpoint(store,task,point);
-    } else if (lostReport) {
-      store.setSetting('turnError:'+taskId,'补交报告时连接中断，已确认停止，原任务未重跑。');
-      returnStoppedHelper(store,task,'report_failed');
-      store.updateTask(taskId,{status:'failed'});
     } else if (again) {
       const before = meta?.previousTaskStatus;
       const status = !restart && before && before !== 'running' && before !== 'needs_reconciliation' && !OVER.has(before) ? before : 'ready';

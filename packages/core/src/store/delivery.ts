@@ -20,12 +20,6 @@ export function resolveDeliveries(store:WorkspaceStateStore, tasks:Map<string,St
     if (h.coverage?.sourceArtifactId && t.status==='succeeded' && h.action==='review' &&
         h.coverage.sourceArtifactId===facts.get(t.taskId)?.artifactId &&
         ['accepted','delivered'].includes(facts.get(t.taskId)?.deliveryState??'')) next.set(t.taskId,h.coverage.taskId);
-    // Only previously recorded delivery edges carry priorArtifact. New follow-ups
-    // store a contextRef and never establish or extend an acceptance chain.
-    if (!h.followUp || !h.priorArtifact || facts.get(h.followUp)?.artifactId!==h.priorArtifact ||
-        tasks.get(h.followUp)?.helper?.coverage) continue;
-    // Parallel follow-ups are independent. Never choose a winner by iteration order.
-    next.set(h.followUp,next.has(h.followUp) ? null : t.taskId);
   }
 
   const seen = new Set<string>();

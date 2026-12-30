@@ -79,6 +79,7 @@ export const PoolStatusSnapshotSchema = z.object({
   pendingUserInputs: z.number().int().nonnegative(),
   quotaWaiting: z.number().int().nonnegative(),
   needsReconciliation: z.number().int().nonnegative(),
+  activeModels:z.number().optional(), waitingJobs:z.number().optional(), freeExecution:z.number().optional(),
 });
 export type PoolStatusSnapshot = z.infer<typeof PoolStatusSnapshotSchema>;
 
@@ -127,7 +128,6 @@ export const WaveRunSummarySchema = z.object({
     'in_progress',
     'no_tasks',
     'model_selection',
-    'missing_delivery',
     'paused',
     'required_failed',
     'user_input',
@@ -139,7 +139,6 @@ export const WaveRunSummarySchema = z.object({
   pendingHumanInputs: z.array(z.string()).default([]),
   pendingReconciliations: z.array(z.string()).default([]),
   modelRequests: z.array(ModelHoldSchema).optional(),
-  missingDeliveries: z.array(z.string()).optional(),
   assessment: TaskSchema.shape.assessment,
   exceptions: z.array(z.string()).optional(),
   interruptions: z.object({
@@ -181,7 +180,8 @@ export const DaemonRpcRequestSchema = z
       ...methods('delivery', 'changes', 'commit'),
       ...methods('workspace', 'status', 'snapshot', 'events_page', 'attach'),
       ...methods('wave', 'run', 'summary', 'cancel', 'control'),
-      ...methods('task', 'inspect', 'panel', 'reference', 'report', 'pause', 'unpause', 'cancel'),
+      ...methods('job','status'),
+      ...methods('task','confirm_stopped', 'inspect', 'panel', 'reference', 'report', 'pause', 'unpause', 'cancel'),
       'user_input.answer',
       'runtime.hibernate_idle',
       'workspace.library',

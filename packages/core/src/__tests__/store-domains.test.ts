@@ -1,9 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { describe, expect, it, onTestFinished } from 'vitest';
-import { givesOpinion } from '../runtime/write-scope.js';
+import { describe, expect, it } from 'vitest';
 import { WorkspaceStateStore } from '../store/state-store.js';
 
 describe('state store domain composition', () => {
@@ -49,54 +44,6 @@ describe('state store domain composition', () => {
       expect(store.listEventsAfter(0).map(e => e.eventType)).toEqual(['outer']);
     } finally {
       store.close();
-    }
-  });
-
-  it('takes over the tasks that an earlier release kept read-only', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'agora-older-'));
-    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
-    const dbPath = join(dir, 'state.sqlite');
-    const before = new WorkspaceStateStore({ workspaceId: 'one', dbPath });
-    const add = (taskId: string, status: 'ready' | 'paused' | 'succeeded', extra = {}) => {
-      before.createTask({ taskId, waveId: 'w', projectId: 'main', title: taskId, assignee: 'a', acceptanceCriteria: 'c', ...extra });
-      before.updateTask(taskId, { status });
-    };
-    const helper = (action: string) => ({ helper: { parent: 'writer', parentRevision: 1, action } });
-    add('writer', 'ready', { targetDir: '/p' });
-    add('repair', 'ready', helper('review'));
-    add('review', 'ready', helper('review'));
-    add('advice', 'ready', helper('ask'));
-    add('consult', 'ready');
-    add('goal', 'paused');
-    add('done', 'succeeded');
-    before.setSetting('consult:consult', { action: 'review' });
-    before.setSetting('readOnly.wave:w', true);
-    before.close();
-    // Releases with read-only tasks also had several projects, each with a manager.
-    const db = new DatabaseSync(dbPath);
-    db.exec("ALTER TABLE tasks ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0;" +
-      "UPDATE tasks SET read_only=1 WHERE task_id NOT IN ('writer','repair');" +
-      "ALTER TABLE projects ADD COLUMN pm_agent_id TEXT NOT NULL DEFAULT '';" +
-      "ALTER TABLE projects ADD COLUMN status TEXT NOT NULL DEFAULT 'active'");
-    db.close();
-    // Once on the first start, and nothing more on the next.
-    for (let start = 0; start < 2; start++) {
-      const store = new WorkspaceStateStore({ workspaceId: 'one', dbPath });
-      try {
-        const own = (id: string) => store.getTask(id)!.repoWrite === false;
-        // Unfinished work that was not to change the project gets a directory of its own. What has ended stays as it was.
-        expect(['writer', 'repair', 'review', 'advice', 'consult', 'goal', 'done'].filter(own)).toEqual(['goal']);
-        // A review that repairs is told apart from one that only gives an opinion: it is a delegation now, and a question a review.
-        expect(['writer', 'repair', 'review', 'advice', 'consult'].filter((id) => givesOpinion(store, store.getTask(id)!)))
-          .toEqual(['review', 'advice', 'consult']);
-        expect(store.getTask('repair')!.helper).toEqual({ parent: 'writer', parentRevision: 1, action: 'delegate' });
-        expect(store.getTask('advice')!.helper).toEqual({ parent: 'writer', parentRevision: 1, action: 'review' });
-        // Nothing of it stops.
-        expect(store.listTasks().filter((t) => store.getSetting('turnError:' + t.taskId))).toEqual([]);
-        expect(store.getTask('writer')!.targetDir).toBe('/p');
-        expect(store.getSetting('readOnly.wave:w')).toBeUndefined();
-        expect(store.createTask({ waveId: 'w', projectId: 'main', title: 'next', assignee: 'a', acceptanceCriteria: 'c' }).repoWrite).not.toBe(false);
-      } finally { store.close(); }
     }
   });
 

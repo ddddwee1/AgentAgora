@@ -19,7 +19,7 @@ describe('an idle member', () => {
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it('hibernates, wakes from its saved state for the result it waited for, and leaves with its goal when it was temporary', async () => {
+  it('hibernates, wakes from its saved state for the result it waited for, and remains available to later goals', async () => {
     const clock = new ManualClock(1_700_000_000_000);
     const closedSessions: string[] = [];
     const resumedPrompts: string[] = [];
@@ -70,7 +70,7 @@ describe('an idle member', () => {
     const wave = orch.store.createWave({ waveId: 'wv-dyn', goal: 'Hibernate wakeup' });
     addMembers(orch, wave.waveId, [{ id: 'main/w1' }]);
     const worker1 = orch.store.getPrincipal('main/w1')!;
-    expect(worker1).toMatchObject({ tenure: 'ephemeral', ownerWaveId: wave.waveId, active: true });
+    expect(worker1).toMatchObject({ active: true });
 
     // 2. Dispatch initial task -> the member requests a result & goes idle; Chief also runs a warm turn
     orch.store.createTask({
@@ -107,11 +107,7 @@ describe('an idle member', () => {
     expect(resumedPrompts).toHaveLength(1);
     expect(resumedPrompts[0]).toContain('acceptedResults=');
 
-    // 5. The goal is over -> the temporary member leaves: its generation moves on and the old identity is revoked.
-    orch.retireTemporary(wave.waveId);
-    expect(orch.store.getPrincipal('main/w1')).toMatchObject({ active: false, generation: 2 });
-    expect(() => orch.policyGate.assertPrincipalActive(worker1)).toThrow();
-    // A member of the workspace itself stays.
+    expect(orch.policyGate.assertPrincipalActive(worker1).generation).toBe(1);
     expect(orch.store.getPrincipal('w2')).toMatchObject({ active: true });
 
     await orch.shutdown();

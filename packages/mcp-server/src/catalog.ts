@@ -70,30 +70,31 @@ function board(saveDocument?:boolean, share=false) {
       offset:'integer',limit:'integer',revision:'integer',text:'string',content:'object'},['action']);
 }
 
+const reportFields={assessment:strings,evidenceRefs:strings,localPassed:{type:'boolean'}};
 function collaboration(role:AgentRole, running:boolean, opinion=false, repoWrite=true, chat=false) {
   const canWrite=!opinion && repoWrite;
   const chief = role==='chief';
-  const actions = running ? [...(opinion?[]:['job']),'checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release',...(chief?['link']:[])] :
-    ['review','delegate','message',...(chat?['pause']:[])];
+  const actions = running ? ['invite','report',...(opinion?[]:['job']),'checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release',...(chief?['link']:[])] :
+    ['review','delegate','message',...(chat?['invite','archive','pause']:[])];
   return tool('agora_collaborate',
-    (running ? 'review 征求意见，delegate 派单，结果自动送达并接续，勿轮询。同一 members 一起回报，独立工作分次派单。wait 加 taskIds 只合并等待其中几项。reviewOf 仅引用本目标内另一成员的交付。'+(chief?'link 用 taskIds 列出已解决的评审或中止，evidenceRef 指定通过报告，text 说明依据。localOnly:true 仅关联本地已通过的复审，保留未验证项。':'')+'continue 续跑，blocked 求助，user:true 问用户。message 传 agent 留言，加 taskIds 回答成员的求助。claim 传 resource 别名，冲突可 continue 带资源和 text 排队，release 提前释放。' :
+    (running ? 'report 提交 text 正文、assessment 结论数组和可选 evidenceRefs，未完成时用 continue 或 blocked。review 复审，delegate 派单。默认不阻塞，required:true 将每个结果列为必需，wait 加 taskIds 明确等待一组结果。reviewOf 仅引用本目标内另一成员的交付。'+(chief?'link 用 taskIds 列出已解决的评审或中止，evidenceRef 指定通过报告，text 说明依据。localOnly:true 仅关联本地已通过的复审，保留未验证项。':'')+'continue 续跑，blocked 求助，user:true 问用户。message 传 agent 留言，加 taskIds 回答成员的求助。claim 传 resource 别名，冲突可 continue 带资源和 text 排队，release 提前释放。' :
       'review 征求意见，答复收齐后自动接回你，继续完成原请求。delegate 派单，或传 agent=chief 自己执行。') +
     (chat?'用户明确要求暂停时先查询 goals，pause 传 waveId，部分收尾可加 taskIds。':'')+
-    '用 text 和 agent 或 members 派单，成员名称不决定模型。材料写进 text 或写明文件路径。message 忙时实时送达。'+
+    'invite 可邀请同事，用户要求归档空闲成员时由 Chief 用 archive。用 text 和 agent 或 members 派单，成员名称不决定模型。材料写进 text 或写明文件路径。message 传 agent 或 members，可指定 waveId、taskId。回执只表示入队。'+
     (running&&!opinion?'job 加 jobAction=start 和 argv 启动可中断本地长命令，结束本轮后自动接续，暂停会通知进程组退出。status 查状态，stop 加 jobId 停止。远端作业用 external 加 externalId 登记，核实停止后 receipt 加 jobId 和 text。':'')+
     (running?'checkpoint 用 text 保存进度并等待，可用 wakeBy 指定同伴唤醒，或 agent 提议移交。accept、decline、resume 传 taskIds 单项、checkpointId 和 text 依据。':'' )+
     (running?'同目标 followUp 续接自己派出的同类任务。':'')+
     (chief && (running || chat)?'跨目标接续直接委派的交付，传 followUp=旧 taskId 和 text，沿用原成员、模型与写入限制，省略 agent。旧验收不自动生效。':'')+
     (canWrite?'delegate/claim 可传 resource 单资源、resources 指定多卡或 resourceType=npu/gpu 加 count 自动分配。members 可逐人指定。access 默认 exclusive。默认共用仓库，repoWrite:false 使用临时目录，须省略 scopeDir。':'派出的实验只用临时目录。'),
-    {action:choices(...actions),...(chat && {waveId:'string',taskIds:strings}),text:'string',agent:'string',members:recipients(canWrite),...devices,
+    {action:choices(...actions),taskId:'string',waveId:'string',...(chat && {taskIds:strings}),text:'string',agent:'string',members:recipients(canWrite),...devices,
       ...((running || chat) && {followUp:{type:'string',description:'接续一份有效交付的 taskId，与 reviewOf 互斥'}}),
-      ...(running ? {taskIds:strings,jobAction:choices('start','status','stop','external','receipt'),argv:strings,externalId:'string',jobId:'string',checkpointId:'string',wakeBy:'string',reviewOf:'string',user:'boolean',...(chief?{evidenceRef:'string',localOnly:'boolean'}:{})} : {}),
+      ...(running ? {...reportFields,required:'boolean',taskIds:strings,jobAction:choices('start','status','stop','external','receipt'),argv:strings,externalId:'string',jobId:'string',checkpointId:'string',wakeBy:'string',reviewOf:'string',user:'boolean',...(chief?{evidenceRef:'string',localOnly:'boolean'}:{})} : {}),
       scopeDir:{type:'string',description:canWrite?'delegate 的仓库写入范围，或 review 的关注目录。临时目录派单省略。':'仅用于 review 的关注目录，delegate 不可指定。'},
       ...(canWrite && {repoWrite:{type:'boolean',description:'false 使用临时目录，不得同时指定仓库写入范围'}})},['action']);
 }
 
 export function sessionCatalog(role:AgentRole, profile:Profile, opts:Options={}):McpToolDescriptor[] {
-  if(profile==='consult') return [tool('agora_context','查看指定任务。',{})];
+  if(profile==='consult') return [tool('agora_context','查看指定任务。',{}),tool('agora_collaborate','提交独立审阅意见。',{action:choices('report'),text:'string',assessment:strings},['action','text'])];
   if(profile==='idle') return [context()];
   const running=profile!=='normal';
   const chat=!running && role==='chief' && !!opts.goals;
@@ -105,20 +106,13 @@ export function sessionCatalog(role:AgentRole, profile:Profile, opts:Options={})
   return tools;
 }
 
-// No longer in any menu. Sessions opened earlier still pass them, and nothing they mean is lost by ignoring them:
-// every assignment is required and comes back on its own.
-const retired:Record<string,readonly string[]> = {
-  agora_library:['commitSha','version','root','remote','projectId'],
-  agora_collaborate:['waveId','required','wait','fresh'],
-};
-
 /** Parameters of each tool with their types, across all roles and phases. The menu of one session can be shorter. */
 export const toolParameters:ReadonlyMap<string,ReadonlyMap<string,string|undefined>> = (() => {
   const all:Options = {goals:true,repoWrite:true,configure:true,commit:true,saveDocument:true};
   const tools = new Map<string,Map<string,string|undefined>>();
   for (const role of ['chief','worker'] as const) for (const profile of ['normal','idle','task','consult'] as const)
     for (const exchange of [true,false]) for (const {name,inputSchema} of sessionCatalog(role,profile,{...all,exchange})) {
-      const known = tools.get(name) ?? new Map([['commandId','string'],...(retired[name] ?? []).map(key=>[key,undefined] as [string,undefined])]);
+      const known = tools.get(name) ?? new Map<string,string|undefined>([['commandId','string']]);
       for (const [key,field] of Object.entries(inputSchema.properties as Record<string,{type?:string}>)) known.set(key,field.type);
       tools.set(name,known);
     }

@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import YAML from 'yaml';
 
 export function readConfig(path: string): string | undefined {
   const stat = lstatSync(path, { throwIfNoEntry: false });
@@ -11,14 +10,6 @@ export function readConfig(path: string): string | undefined {
 
 export function fingerprint(value?: string) {
   return value === undefined ? null : createHash('sha256').update(value).digest('hex');
-}
-
-/** A backup of an earlier release may name an approval mode. No workspace has one any more, and nobody can edit a backup. */
-export function withoutApprovalMode(content: string): string {
-  const doc = YAML.parseDocument(content);
-  if (doc.errors.length || !doc.hasIn(['runtime', 'defaultPermissionMode'])) return content;
-  doc.deleteIn(['runtime', 'defaultPermissionMode']);
-  return String(doc);
 }
 
 export function replaceConfig(path: string, content: string): void {

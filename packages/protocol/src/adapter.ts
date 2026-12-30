@@ -1,6 +1,14 @@
 import { nonempty, properties } from './shape.js';
 import { z } from 'zod';
 
+export const AssessmentSchema = z.enum(['passed','failed','unverified','deferred']);
+export type Assessment = z.infer<typeof AssessmentSchema>;
+export const ReportSchema = z.object({
+  assessment: z.array(AssessmentSchema).nonempty().optional(),
+  localPassed:z.boolean().optional(), evidenceRefs:z.array(z.string().min(1)).optional(),
+});
+export type Report = z.infer<typeof ReportSchema>;
+
 export const ProductionEngineKindSchema = z.enum(['codex-app-server', 'agy-acp', 'claude-code']);
 export type ProductionEngineKind = z.infer<typeof ProductionEngineKindSchema>;
 
@@ -250,6 +258,7 @@ export const AgoraEventSchema = z.discriminatedUnion('type', [
     usage: UsageSnapshotSchema,
   }),
   turnEvent('turn.completed', {
+    report: ReportSchema.optional(),
     finalText: z.string(),
     stopReason: z.string().optional(),
     ...terminalFields(),

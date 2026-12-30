@@ -11,8 +11,7 @@ export abstract class IdentityStore extends SqlStore {
   upsertPrincipal(principal: AgentPrincipal, active = true): void {
     this.insert('principals', {
       ...fields(principal, 'agentId', 'role', 'projectId', 'generation', 'allowedScopes', 'fileScope'), active: active ? 1 : 0,
-      tenure: principal.tenure ?? 'persistent', ownerWaveId: principal.ownerWaveId ?? null,
-    }, ['role', 'projectId', 'generation', 'allowedScopes', 'fileScope', 'active', 'tenure', 'ownerWaveId'], principal);
+    }, ['role', 'projectId', 'generation', 'allowedScopes', 'fileScope', 'active'], principal);
   }
 
   getPrincipal(agentId: string): (AgentPrincipal & { active: boolean }) | null {

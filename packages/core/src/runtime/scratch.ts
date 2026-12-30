@@ -5,7 +5,6 @@ import { open } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { basename, isAbsolute, join, resolve, sep } from 'node:path';
 import { deny } from '../support.js';
-import { interruptedOwner } from '../waitgroup/waitgroup-engine.js';
 import { writeRoot } from './write-scope.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 
@@ -92,14 +91,12 @@ export async function shareBuild(store:WorkspaceStateStore,t:StoredTask,file:str
 }
 
 export function cleanScratch(store: WorkspaceStateStore, waveId: string) {
-  const done=['succeeded','partial_success','cancelled','failed'].includes(store.getWave(waveId)?.status??'') &&
-    !interruptedOwner(store,waveId);
+  const done=['succeeded','partial_success','cancelled','failed'].includes(store.getWave(waveId)?.status??'');
   const ids=new Set<string>();
   for (const t of store.listTasks({waveId})) {
     if (done) ids.add(buildKey(store,t));
     if (['succeeded','cancelled','failed','timed_out'].includes(t.status)) {
       if (t.repoWrite===false) ids.add(t.taskId);
-      if (store.getSetting('reportRetry:'+t.taskId)) ids.add('report:'+t.taskId);
     }
   }
   for (const taskId of ids) {

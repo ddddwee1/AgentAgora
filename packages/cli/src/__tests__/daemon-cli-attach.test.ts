@@ -60,8 +60,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
     // A task started again reports its delivery. The crash fixtures below never reach a task prompt.
     const mock = new ScriptedMockAdapter({ onTurn: async (ctx) => {
       if (!ctx.prompt.startsWith('[TASK]')) return;
-      const marker = /\[\[agora:done:[^\]]+\]\]/.exec(ctx.prompt)?.[0] ?? '';
-      ctx.emit({ type: 'turn.completed', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, finalText: 'done\n' + marker, timestamp: clock.now() });
+      ctx.emit({ type: 'turn.completed', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, finalText: 'done',report:{}, timestamp: clock.now() });
     } });
     const config = parseAgoraConfig({ runtime: { concurrency: { interaction: 3, execution: 4 } } });
     const orch = new AgoraOrchestrator({
@@ -189,8 +188,8 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       const r2 = await captureCli(['resume', wRec.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
       expect(r2.code).toBe(HEADLESS_EXIT_CODES.AWAITING_HUMAN);
 
-      // `agora resume <task>` confirms that the interrupted execution stopped, and follows the goal to its end.
-      const recCli = await captureCli(['resume', tRec.taskId, '--command-id', 'cmd-cli-rec-1', '--socket', socketPath, '--workspace', 'ws-cli']);
+      // Confirmation frees the lease without restarting work.
+      const recCli = await captureCli(['confirm-stopped', tRec.taskId, '--command-id', 'cmd-cli-rec-1', '--socket', socketPath, '--workspace', 'ws-cli']);
       expect(recCli.code, recCli.stderr).toBe(0);
       expect(orch.store.getExecutionIntent(intent.intentId)?.status).toBe('reconciled');
       expect(orch.lockManager.inspect(projADir)).toBeNull();
@@ -218,6 +217,12 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       const r2b = await captureCli(['resume', wUnk.waveId, '--socket', socketPath, '--workspace', 'ws-cli']);
       expect(r2b.code).toBe(HEADLESS_EXIT_CODES.AWAITING_HUMAN);
       const resume = ['resume', tUnk.taskId, '--command-id', 'cmd-pub-rec-final', '--socket', socketPath, '--workspace', 'ws-cli'];
+      expect((await captureCli(resume)).code).toBe(1);
+      const confirm=['confirm-stopped',tUnk.taskId,'--command-id','verified','--socket',socketPath,'--workspace','ws-cli'];
+      expect((await captureCli(confirm)).code).toBe(0);
+      expect((await captureCli(confirm)).code).toBe(0);
+      expect(orch.store.getTask(tUnk.taskId)?.status).toBe('paused');
+      expect(orch.store.listAttempts(tUnk.taskId)).toHaveLength(1);
       const okRec = await captureCli(resume);
       expect(okRec.code, okRec.stderr).toBe(0);
       expect(orch.store.getExecutionIntent(unkIntent.intentId)?.status).toBe('reconciled');

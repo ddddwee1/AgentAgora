@@ -18,7 +18,6 @@ describe('command line options', () => {
     [['auto', '--wave', 'wave-1', '继续'], /继续一个目标请用 agora resume <目标编号>/],
     [['status', '--wave', 'wave-1'], /status 不支持 --wave。查看目标请用 agora status <目标编号>/],
     [['resume', 'task-1', '--run'], /resume 不支持 --run/],
-    [['reconcile', 'intent', '--confirmed-stopped'], /reconcile 命令已移除，中断的任务核对已停止后，用 agora resume <任务编号> 继续/],
     [['stauts'], /没有 stauts 命令，是否想用 status/],
     [['constructor'], /没有 constructor 命令/],
     [['daemon'], /^agora daemon stop$/m],
@@ -198,7 +197,7 @@ it('runs browser commands by the same rules and returns the text of a refused on
   expect(await act({ line: 'staus' })).toMatchObject({ ok: false, refused: true, message: expect.stringContaining('是否想用 status') });
   for (const line of ['library list --workspace other', 'message core/a 好', 'auto --socket=x 好', 'daemon stop', 'setup --apply', 'approve a1'])
     expect(await act({ line })).toMatchObject({ ok: false, refused: true });
-  expect(await act({ line: 'consult main 评估' })).toMatchObject({ ok: false, refused: true, message: expect.stringContaining('consult 命令已移除') });
+  expect(await act({ line: 'consult main 评估' })).toMatchObject({ ok: false, refused: true, message: expect.stringContaining('没有 consult 命令') });
   expect(ran).toHaveLength(4);
 });
 
@@ -206,11 +205,8 @@ describe('the one set of commands', () => {
   const gone = ['task', 'wave', 'reconcile', 'inbox', 'changes', 'approve', 'deny', 'setup', 'project', 'worker', 'reorg',
     'consult', 'checks', 'prefs', 'worktree', 'library', 'message', 'tui', 'attach', 'init', 'board'];
 
-  it.each(gone)('says what replaces %s, and runs nothing', async name => {
-    expect(() => parseFlags([name, 'list', '--json'])).toThrow(new RegExp('^' + name + ' 命令已移除，[^。]+。$'));
-    let error = '';
-    expect(await runCli([name, '--socket', '/nonexistent/agora.sock'], { stdout() {}, stderr: text => { error += text; } })).toBe(1);
-    expect(error).toMatch(new RegExp('^' + name + ' 命令已移除，'));
+  it('rejects removed commands with the same unknown-command check',()=>{
+    for(const name of gone)expect(()=>parseFlags([name])).toThrow('没有 '+name+' 命令');
   });
 
   it.each([
@@ -246,7 +242,7 @@ describe('the one set of commands', () => {
       ['answer', 'input-1', '--', '好'], ['model'], ['model', 'catalog'], ['model', 'set', 'codex', 'gpt'], ['model', 'set', 'lead', 'codex-app-server', 'gpt', '--effort', 'high'],
       ['status'], ['status', 'task-1'], ['commit'], ['commit', 'a.ts', '--message', '说明'], ['kb', 'search'], ['kb', 'search', '规则'], ['kb', 'show', 'a'], ['help']])
       expect(remoteArgs(args)).toEqual(args);
-    for (const name of gone) expect(() => remoteArgs([name, 'list'])).toThrow(name + ' 命令已移除');
+    for (const name of gone) expect(() => remoteArgs([name, 'list'])).toThrow('没有 '+name+' 命令');
     for (const args of [['daemon', 'stop'], ['workspace'], ['workspace', 'reset'], ['remote'], ['remote', 'unpair'], ['doctor'], ['upgrade'], ['kb'],
       ['auto', '--worktree', '检查'], ['auto', '--project', 'web', '检查'], ['auto', '--wave', 'wave-1', '继续'], ['resume', 'task-1', '--run'],
       ['status', '--wave', 'wave-1'], ['commit', '--project', 'web'], ['kb', 'pull'], ['pause', 'wave-1', '--workspace', 'other'], ['auto', '--socket=x', '好']])

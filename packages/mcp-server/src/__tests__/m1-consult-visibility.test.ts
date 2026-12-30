@@ -42,7 +42,7 @@ describe('a reviewer', () => {
         if (hostSessionId.endsWith(':main/critic')) {
           const criticTok = auth.issue(orch.store.getPrincipal('main/critic')!);
           const catalog = router.listToolsForToken(criticTok);
-          expect(catalog.map(t => t.name)).toEqual(['agora_context']);
+          expect(catalog.map(t => t.name)).toEqual(['agora_context','agora_collaborate']);
           expect(catalog[0]?.inputSchema.properties).toEqual({});
           expect(() => router.callTool(criticTok, 'agora_context', { evidenceRef: 'other' })).toThrow(PolicyForbiddenError);
           capturedContext = router.callTool(criticTok, 'agora_context', {}) as typeof capturedContext;
@@ -93,7 +93,7 @@ describe('a reviewer', () => {
       // Between turns the reviewer sees no more than during one.
       const idleTok = auth.issue(orch.store.getPrincipal('main/critic')!);
       const idleCatalog = router.listToolsForToken(idleTok);
-      expect(idleCatalog.map(t => t.name)).toEqual(['agora_context']);
+      expect(idleCatalog.map(t => t.name)).toEqual(['agora_context','agora_collaborate']);
       expect(idleCatalog[0]?.inputSchema.properties).toEqual({});
       const idleCtx = router.callTool(idleTok, 'agora_context', {}) as {
         tasks: Array<{ taskId: string }>;

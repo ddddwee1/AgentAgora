@@ -3,30 +3,26 @@ import { carriedPrompt } from './carried.js';
 import { userPaused } from './goal-control.js';
 import { required, conflict, deny, fail, fields } from '../support.js';
 import { randomUUID } from 'node:crypto';
-import { AdapterCapabilityError, IsolationRequirementError, type AgentSessionProvider } from '@agora/adapters';
+import { AdapterCapabilityError, IsolationRequirementError } from '@agora/adapters';
 import type {
   AgentPrincipal, AgoraEvent, Attempt, EngineKind, ExecutionIntent, UserInputRecord,
 } from '@agora/protocol';
-import type { UserInputs } from './user-inputs.js';
-import type { Clock } from '../clock.js';
+import type { AgoraOrchestrator } from '../orchestrator.js';
 import { AgoraCoreError, DirectoryLockError, PolicyForbiddenError, StaleGenerationError } from '../errors.js';
-import { DirectoryWriteLockManager, directoriesOverlap } from '../locks/directory-write-lock.js';
-import { MemberModels, modelFailure } from '../org/models.js';
-import { ReconciliationManager, setExecutionIntentMetadata } from '../reconcile/reconciliation-manager.js';
-import { TurnScheduler } from '../scheduler/turn-scheduler.js';
-import { WaveTracker } from '../scheduler/wave-tracker.js';
-import { type InboxDeliveryRecord, type StoredTask, WorkspaceStateStore } from '../store/state-store.js';
+import { directoriesOverlap } from '../locks/directory-write-lock.js';
+import { modelFailure } from '../org/models.js';
+import { setExecutionIntentMetadata } from '../reconcile/reconciliation-manager.js';
+import type { InboxDeliveryRecord, StoredTask } from '../store/state-store.js';
 import {
-  WaitGroupEngine,
   assertResumeTargetsValid, returnStoppedHelper,
 } from '../waitgroup/waitgroup-engine.js';
-import { collectDelivery, isReportRetry, observeDelivery, reportPrompt, requestReport } from './delivery.js';
+import { collectDelivery, observeDelivery } from './delivery.js';
 import { observeCheckout } from '../git/git.js';
 import { canWriteTask } from './write-scope.js';
-import { engineLabel, type AgentRuntimeBinding } from '../org/runtime.js';
+import { engineLabel } from '../org/runtime.js';
 import { SessionRegistry, startExecution, type ActiveCoordinationExecution, type ActiveTaskExecution, type BoundSessionRecord } from './sessions.js';
 import {
-  completionLine, consumeTurn, turnFailure, turnRecord, cancelled, formatHumanAnswersSuffix, type OrchestratorSubscriber,
+  consumeTurn, turnFailure, turnRecord, cancelled, formatHumanAnswersSuffix, type OrchestratorSubscriber,
 } from './turn-stream.js';
 import { SimulatedCrashError, type SimulatedCrashPoint, type DispatchPromptContext } from './contracts.js';
 import { logFailure } from '@agora/protocol';
@@ -48,28 +44,14 @@ function park(task: StoredTask) {
   return task.status === 'paused' ? {prePauseStatus:'waiting_dependency' as const} : {status:'waiting_dependency' as const};
 }
 
-interface DispatchHost {
-  readonly jobs:import('./jobs.js').Jobs;
-  notifyOwner(task:StoredTask,owner:StoredTask,question:string):void;
-  readonly workspaceId: string;
-  readonly store: WorkspaceStateStore;
-  readonly clock: Clock;
-  readonly scheduler: TurnScheduler;
-  readonly userInputs: UserInputs;
-  readonly models: Pick<MemberModels, 'requireReady' | 'block' | 'replaceRefused'>;
-  readonly reconciliationManager: Pick<ReconciliationManager, 'markNeedsReconciliation'>;
-  readonly waitGroupEngine: Pick<WaitGroupEngine, 'markOriginTurnEnded' | 'onHumanBlockResolved' | 'onTargetTaskSucceeded'>;
-  readonly lockManager: Pick<DirectoryWriteLockManager, 'inspect' | 'acquire' | 'release'>;
-  readonly waveTracker: WaveTracker;
-  getProvider(kind: EngineKind): AgentSessionProvider;
-  closeStaleModelSession(agentId: string): void;
-}
+type DispatchHost = Pick<AgoraOrchestrator,
+  'workspaceId' | 'store' | 'clock' | 'scheduler' | 'userInputs' | 'models' | 'jobs' | 'notifyOwner' |
+  'reconciliationManager' | 'waitGroupEngine' | 'lockManager' | 'waveTracker' | 'getProvider' | 'memberBinding' | 'closeStaleModelSession'>;
 
 interface Hooks {
   sessions: SessionRegistry;
   cancellingTasks: ReadonlySet<string>;
   cancellingWaves: ReadonlySet<string>;
-  agentBindings: ReadonlyMap<string, AgentRuntimeBinding>;
   subscribers: Set<OrchestratorSubscriber>;
   ensureReady(): void;
   resolveEffectiveTargetDir(task: StoredTask, member: AgentPrincipal): string | null;
@@ -151,7 +133,7 @@ export class TurnDispatcher {
   }
 
   private binding(agentId: string) {
-    const binding = required(this.hooks.agentBindings.get(agentId), 'AgentRuntimeBinding', agentId);
+    const binding = required(this.host.memberBinding(agentId), 'AgentRuntimeBinding', agentId);
     return { binding, provider: this.host.getProvider(binding.engineKind) };
   }
 
@@ -200,6 +182,41 @@ export class TurnDispatcher {
     } catch (error) {
       release();
       throw error;
+    }
+  }
+
+  private active(principal:AgentPrincipal) {
+    const current=this.host.store.getPrincipal(principal.agentId);
+    if(!current?.active)deny('成员已停用 '+principal.agentId);
+    if(current.generation!==principal.generation)
+      throw new StaleGenerationError(principal.agentId,principal.generation,current.generation);
+    return current;
+  }
+
+  // Both kinds of turns obey the same boundary: after dispatch the recipient
+  // may already have acted, before dispatch the inputs can be handed back.
+  private unwind(bound:BoundSessionRecord|null,startedAt:number,attemptId:string,
+      context:{turnId:string;agentId:string},sent:boolean,error?:unknown) {
+    const {store,workspaceId,clock}=this.host;
+    const {turnId}=context, previous=store.getTurnRecord(turnId);
+    if(bound && (previous?.terminalStatus==='running'||(!previous && sent)))store.upsertTurnRecord({
+      ...turnRecord(bound,turnId,workspaceId,startedAt),nativeTurnOrRpcId:previous?.nativeTurnOrRpcId??null,
+      terminalStatus:sent?'unknown':'failed',endedAt:clock.now(),
+    });
+    if(!sent){
+      store.clearUserInputsDeliveredForAttempt(attemptId);
+      store.releaseInboxLeasesForTurn(turnId);
+      return;
+    }
+    const reason=error instanceof Error?error.message:String(error);
+    store.markInboxLeasesUnknown(turnId,reason);
+    store.appendEvent('turn.terminal',{...context,terminalType:'turn.failed',finalText:'',outcomeUnknown:true,error:reason});
+  }
+
+  private rollback(fn:()=>void){
+    for(let retry=0;;retry++){
+      try{return this.host.store.transaction(fn)}
+      catch(error){if(retry===2 || !isTransientSqliteBusyError(error))throw error}
     }
   }
 
@@ -260,25 +277,17 @@ export class TurnDispatcher {
     const hostSessionId = `${this.host.workspaceId}:${principal.agentId}`;
     const question = input.replyTo;
     const needsConfirmation = !question && !!store.getSetting('root');
-    const reportOnly = needsConfirmation && isReportRetry(store, taskBefore);
     const targetDir = this.hooks.resolveEffectiveTargetDir(taskBefore, principal);
     if (targetDir && store.getSetting('root') && !canWriteTask(store, taskBefore, principal, targetDir))
       deny('Task target is not an authorized write root');
 
-    // Capture pre-reserve dependency target snapshot (including empty `[]`) and same-revision queued ResumeIntents
-    // BEFORE waiting on `reserve(...)` so 0->1 dependency adoption or queued resume arrival during reserve yields cleanly!
-    const preReserveQueuedResumeIds = new Set(
-      store
-        .listResumeIntents('queued')
-        .filter((r) => r.taskId === taskBefore.taskId && r.taskRevision === taskBefore.revision)
-        .map((r) => r.intentId),
-    );
-    if (!input.resumeIntentId && input.forbidPendingResume && preReserveQueuedResumeIds.size > 0) {
-      conflict(
-        'RESUME_TARGET_CHANGED',
-        `Pending queued ResumeIntent exists for task "${taskBefore.taskId}" (rev=${taskBefore.revision}); yielding initial dispatch to resume`,
-      );
-    }
+    const queued=()=>store.listResumeIntents('queued').filter(r=>r.taskId===taskId && r.taskRevision===taskBefore.revision);
+    const before=new Set(queued().map(r=>r.intentId));
+    const validatePending=()=>{
+      if(!input.resumeIntentId && queued().some(r=>input.forbidPendingResume || !before.has(r.intentId)))
+        conflict('RESUME_TARGET_CHANGED','等待期间有新结果，重新构造任务上下文');
+    };
+    validatePending();
 
     const { leaseId, ownerToken, pool, abandon, unpin } = await this.reserve(hostSessionId, {
       targetDir, waveId: wave.waveId, taskId,
@@ -306,7 +315,7 @@ export class TurnDispatcher {
     let previousTaskStatus: StoredTask['status'] = taskBefore.status;
     let resumeWaitGroupId: string | null = null;
     let claimedResumeIntentIds: string[] = [];
-    const allowedTaskScopes = reportOnly ? [] : taskTurnScopes(principal, taskBefore);
+    const allowedTaskScopes = taskTurnScopes(principal, taskBefore);
 
     try {
       // Atomic pre-dispatch transaction: claim resume_intent + create Attempt + acquire DirectoryWriteLock
@@ -317,13 +326,7 @@ export class TurnDispatcher {
         // Given to another member while this dispatch waited for a slot: the next round starts it there.
         if (freshTask.assignee !== principal.agentId)
           conflict('TASK_REASSIGNED', `Task "${taskId}" was reassigned to "${freshTask.assignee}" before claim`);
-        const freshPrincipal = store.getPrincipal(freshTask.assignee);
-        if (!freshPrincipal || !freshPrincipal.active) {
-          deny(`Assignee "${freshTask.assignee}" is no longer active`);
-        }
-        if (freshPrincipal.generation !== principal.generation) {
-          throw new StaleGenerationError(principal.agentId, principal.generation, freshPrincipal.generation);
-        }
+        const freshPrincipal=this.active(principal);
         if (freshWave.cancelledByUser || cancellingWaves.has(freshWave.waveId) || this.blocked(freshTask)) {
           conflict('TASK_NOT_RUNNABLE', `Task "${taskId}" became "${freshTask.status}" before claim`);
         }
@@ -349,59 +352,21 @@ export class TurnDispatcher {
             waitGroupId: ri.waitGroupId,
             requesterTaskId: freshTask.taskId,
           });
-          const claimed = store.claimResumeIntent(input.resumeIntentId, leaseId, {
-            taskId: freshTask.taskId,
-            taskRevision: freshTask.revision,
-          });
-          if (!claimed)
-            conflict('RESUME_INTENT_ALREADY_CLAIMED', `ResumeIntent "${input.resumeIntentId}" already claimed or cancelled`);
-          claimedWaitGroupId = ri.waitGroupId;
-          claimedResumeIds.push(ri.intentId);
-
-          // Atomically co-claim all sibling same-revision queued ResumeIntents whose WaitGroup is satisfied & originTurnEnded,
-          // because `buildTaskPrompt('resume')` injects all accepted results for this task in a single turn.
-          for (const sibling of store.listResumeIntents('queued')) {
-            if (
-              sibling.intentId === ri.intentId ||
-              sibling.taskId !== freshTask.taskId ||
-              sibling.taskRevision !== freshTask.revision
-            ) {
-              continue;
-            }
-            const siblingWg = store.getWaitGroup(sibling.waitGroupId);
-            if (
-              !siblingWg ||
-              siblingWg.taskId !== freshTask.taskId ||
-              siblingWg.taskRevision !== freshTask.revision ||
-              siblingWg.status !== 'satisfied' ||
-              !siblingWg.originTurnEnded
-            ) {
-              continue;
-            }
-            const siblingClaimed = store.claimResumeIntent(sibling.intentId, leaseId, {
-              taskId: freshTask.taskId,
-              taskRevision: freshTask.revision,
-            });
-            if (!siblingClaimed) {
-              conflict(
-                'RESUME_INTENT_ALREADY_CLAIMED',
-                `Sibling ResumeIntent "${sibling.intentId}" already claimed or cancelled`,
-              );
-            }
-            claimedResumeIds.push(sibling.intentId);
+          claimedWaitGroupId=ri.waitGroupId;
+          const claims=[ri.intentId];
+          for(const r of queued()){
+            if(r.intentId===ri.intentId)continue;
+            const g=store.getWaitGroup(r.waitGroupId);
+            if(g?.taskId===taskId && g.taskRevision===freshTask.revision && g.status==='satisfied' && g.originTurnEnded)
+              claims.push(r.intentId);
+          }
+          for(const id of claims){
+            if(!store.claimResumeIntent(id,leaseId,{taskId,taskRevision:freshTask.revision}))
+              conflict('RESUME_INTENT_ALREADY_CLAIMED','结果已接收或取消 '+id);
+            claimedResumeIds.push(id);
           }
         } else {
-          const currentQueuedResumeIds = store
-            .listResumeIntents('queued')
-            .filter((r) => r.taskId === freshTask.taskId && r.taskRevision === freshTask.revision)
-            .map((r) => r.intentId);
-          const hasNewQueuedResume = currentQueuedResumeIds.some((id) => !preReserveQueuedResumeIds.has(id));
-          if ((input.forbidPendingResume && currentQueuedResumeIds.length > 0) || hasNewQueuedResume) {
-            conflict(
-              'RESUME_TARGET_CHANGED',
-              `Pending queued ResumeIntent arrived for task "${freshTask.taskId}" (rev=${freshTask.revision}) before claim; yielding initial dispatch to resume`,
-            );
-          }
+          validatePending();
           const claimTargetSnapshot = assertResumeTargetsValid(store, { requesterTaskId: freshTask.taskId });
           if (preReserveTargetSnapshot !== claimTargetSnapshot) {
             conflict(
@@ -431,8 +396,8 @@ export class TurnDispatcher {
           leaseId,
           previousTaskStatus: prevStatus,
         });
-        const undelivered = reportOnly ? [] : this.deliverAnswers(att.attemptId, { taskId });
-        const inbox = reportOnly ? [] : this.hooks.leasePendingInstructions({
+        const undelivered = this.deliverAnswers(att.attemptId, { taskId });
+        const inbox = this.hooks.leasePendingInstructions({
           principal: freshPrincipal,
           scopes: allowedTaskScopes,
           turnId,
@@ -461,15 +426,17 @@ export class TurnDispatcher {
     const finish = (terminalEvent: AgoraEvent) => ({
       attempt: store.getAttempt(attemptId)!, executionIntent: store.getExecutionIntent(executionIntent.intentId)!, terminalEvent,
     });
+    const releaseModel=()=>{
+      sessions.runningAttempts.delete(attemptId);
+      if (sessions.releaseHostSessionBusy(hostSessionId, ownerToken))
+        scheduler.touchResidentSession(hostSessionId,{hasActiveTurn:false});
+    };
     let executionCleared = false;
     const clearExecution = () => {
       if (executionCleared) return;
       executionCleared = true;
-      sessions.runningAttempts.delete(attemptId);
+      releaseModel();
       sessions.activeTaskExecutions.delete(attemptId);
-      if (sessions.releaseHostSessionBusy(hostSessionId, ownerToken)) {
-        scheduler.touchResidentSession(hostSessionId, { hasActiveTurn: false });
-      }
     };
     let workerBranchStarted = false;
     let leaseReleased = false;
@@ -518,7 +485,6 @@ export class TurnDispatcher {
       const execution = startExecution(principal.agentId, hostSessionId, turnId, ownerToken, provider, input.signal);
       activeExec = {
         ...execution,
-        reportOnly,
         principalGeneration: principal.generation,
         scopes: allowedTaskScopes,
         targetDir,
@@ -559,7 +525,7 @@ export class TurnDispatcher {
       this.hooks.ensureReady();
 
       const freshSession=prior!==bound && !bound.openResult.resumed;
-      const resolvedPrompt = reportOnly ? reportPrompt(store, taskBefore) : typeof input.prompt === 'function'
+      const resolvedPrompt = typeof input.prompt === 'function'
         ? input.prompt({
             taskId, taskRevision: attempt.taskRevision, attemptId, turnId, answeredUserInputs: deliveredUserInputs,
             freshSession,
@@ -609,27 +575,9 @@ export class TurnDispatcher {
         if (store.goalControl(current.waveId).paused) conflict('WAVE_PAUSED','目标已暂停，保留待派发任务');
         if (current.assignee!==taskBefore.assignee || current.revision!==taskBefore.revision || userPaused(store,current))
           conflict('TASK_CHANGED','任务已暂停或已变化，不能沿用旧派发');
-        if (!reportOnly) limits=carriedPrompt(store,current,attemptId,freshSession);
-        const latestPrincipal = store.getPrincipal(principal.agentId);
-        if (!latestPrincipal?.active) {
-          deny(`Assignee "${principal.agentId}" became inactive before dispatch`);
-        }
-        if (latestPrincipal.generation !== principal.generation) {
-          throw new StaleGenerationError(principal.agentId, principal.generation, latestPrincipal.generation);
-        }
-        if (!input.resumeIntentId) {
-          const currentQueuedResumeIds = store
-            .listResumeIntents('queued')
-            .filter((r) => r.taskId === taskId && r.taskRevision === attempt.taskRevision)
-            .map((r) => r.intentId);
-          const hasNewQueuedResume = currentQueuedResumeIds.some((id) => !preReserveQueuedResumeIds.has(id));
-          if ((input.forbidPendingResume && currentQueuedResumeIds.length > 0) || hasNewQueuedResume) {
-            conflict(
-              'RESUME_TARGET_CHANGED',
-              `Pending queued ResumeIntent arrived while opening session for task "${taskId}"; rolling back stale initial prompt`,
-            );
-          }
-        }
+        limits=carriedPrompt(store,current,attemptId,freshSession);
+        const latestPrincipal=this.active(principal);
+        validatePending();
         const currentSnapshot = assertResumeTargetsValid(store, adoptedTargetParams);
         if (resumeTargetSnapshot !== currentSnapshot) {
           conflict(
@@ -644,8 +592,7 @@ export class TurnDispatcher {
         });
         setExecutionIntentMetadata(store, executionIntent.intentId, {
           externallyDispatched: true,
-          reportOnly,
-          resumeIntentIds: claimedResumeIntentIds,
+            resumeIntentIds: claimedResumeIntentIds,
           leaseId,
           previousTaskStatus,
         });
@@ -654,7 +601,7 @@ export class TurnDispatcher {
         // Whoever receives the result must know which engine produced it, for example when it asked for a second opinion.
         const switched = binding.standIn && { from: engineLabel(binding.standIn.own), to: engineLabel(binding) };
         if (switched || store.getSetting('engineSwitch:' + taskId)) store.setSetting('engineSwitch:' + taskId, switched);
-        return reportOnly ? [] : this.hooks.leasePendingInstructions({
+        return this.hooks.leasePendingInstructions({
           principal: latestPrincipal,
           scopes: allowedTaskScopes,
           turnId,
@@ -672,9 +619,8 @@ export class TurnDispatcher {
 
       const prompt = appendInboxBodies(resolvedPrompt+limits, leasedInbox) + (question ?
         '\n本轮只答复协作者 ' + question.assignee + ' 的问题 ' + JSON.stringify(question.helper!.question) +
-        '。直接用正文答复，原任务继续等待。可用 review 征求同伴意见后再答。需用户决定时用 blocked 加 user:true 提问。不得代替用户授权。' : needsConfirmation && !reportOnly ?
-        '\n仅当本任务已全部完成，在最终答复末尾另起一行原样写 ' + completionLine(taskId) +
-        '。如附验收标记，插在最后的 ]] 之前，例如通过时以 |passed]] 结尾，未核实时以 |unverified]] 结尾。进度、等待、阻塞时不要写此行。' : '');
+        '。直接用正文答复，原任务继续等待。可用 review 征求同伴意见后再答。需用户决定时用 blocked 加 user:true 提问。不得代替用户授权。' : needsConfirmation ?
+        '\n完成任务 '+taskId+' 时调用 agora_collaborate(action="report",text=交付正文,assessment=结论数组)，然后结束本轮。' : '');
       const stream = provider.startTurn(hostSessionId, { turnId, prompt }, activeExec.abortController.signal);
 
       if (input.crashPoint === 'after_dispatch_before_result') {
@@ -683,21 +629,24 @@ export class TurnDispatcher {
         throw new SimulatedCrashError(input.crashPoint);
       }
 
-      const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment, localPassed, usedTools, lastTool, job } = await consumeTurn(this.host, stream, {
+      const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment, localPassed, usedTools, submitted, jobs } = await consumeTurn(this.host, stream, {
         principal, bound, turnId, attemptId, waveId: wave.waveId,
         startedAt: attempt.startedAt, task: { taskId, pool, review: taskBefore.helper?.action === 'review' }, cancelRequested,
-        waitForJob:()=>this.host.jobs.wait(activeExec!),
+        waitForJob:ended=>this.host.jobs.wait(activeExec!,()=>{
+          store.setSetting('jobWait:'+attemptId,true);
+          releaseModel();
+          safeReleaseLease();
+        },ended),
       }, this.hooks.subscribers, (ev, files, execution) => this.hooks.handleToolApproval(hostSessionId, execution, ev, files));
 
       activeExec.settling = true;
-      const answer = finalEv.type === 'turn.completed' ? finalEv.finalText?.trim() || lastMessage : undefined;
-      const jobComplete=job && !job.external && checkpoint(store,taskId)?.attemptId!==attemptId &&
+      const answer = finalEv.type === 'turn.completed' ? submitted?.text || finalEv.finalText?.trim() || lastMessage : undefined;
+      const jobComplete=jobs.length && (!confirmed || jobs.some(j=>!j.external)) && checkpoint(store,taskId)?.attemptId!==attemptId &&
         !userPaused(store,taskBefore) && !store.goalControl(wave.waveId).paused;
       const next = finalEv.type === 'turn.completed'
-        ? activeExec.next ?? (jobComplete ? {action:'continue' as const,text:'后台作业已退出，请查看日志并核对结果，勿重复启动。'+JSON.stringify(job)} : undefined) ?? (question && !answer ? {action:'blocked' as const,text:question.helper!.question!} : undefined)
+        ? activeExec.next ?? (jobComplete ? {action:'continue' as const,text:'后台作业已退出，请查看日志并核对结果，勿重复启动。'+JSON.stringify(jobs)} : undefined) ?? (question && !answer ? {action:'blocked' as const,text:question.helper!.question!} : undefined)
         : undefined;
-      const unsupported = reportOnly && !store.getSetting('reportDraft:'+taskId) && !store.getSetting('reportTool:'+taskId);
-      const unconfirmed = needsConfirmation && (!confirmed || (reportOnly && usedTools) || unsupported);
+      const unconfirmed = needsConfirmation && !confirmed;
       let observation = targetDir && answer && !question && !next && !unconfirmed && !outcomeUnknown &&
         !store.listArtifacts(taskId).some(a => a.attemptId === attemptId) &&
         !store.listWaitGroups({taskId, status:'collecting'}).length
@@ -712,12 +661,10 @@ export class TurnDispatcher {
               store.getTask(taskId)?.revision !== attempt.taskRevision)
             conflict('STALE_DELIVERY', 'Task or directory lease changed during delivery');
         }
-        // An owner that fails with its required branch never retries this turn, so it holds no model choice open.
-        const retries = store.getSetting<{attemptId: string}>('branchFailed:' + taskId)?.attemptId !== attemptId;
-        if (issue && !reportOnly && retries)
+        if (issue)
           this.host.models.block(principal.agentId, wave.waveId, issue, binding);
-        const refusal = !reportOnly && finalEv.type === 'turn.failed' && finalEv.code === 'CODEX_CYBER_POLICY' && !outcomeUnknown &&
-          retries && !cancelRequested() ? this.host.models.replaceRefused(principal.agentId, taskBefore, binding) : undefined;
+        const refusal = finalEv.type === 'turn.failed' && finalEv.code === 'CODEX_CYBER_POLICY' && !outcomeUnknown &&
+          !cancelRequested() ? this.host.models.replaceRefused(principal.agentId, taskBefore, binding) : undefined;
         persist(refusal);
         if (outcomeUnknown) {
           executionIntent = this.host.reconciliationManager.markNeedsReconciliation(executionIntent.intentId, 'unknown');
@@ -740,17 +687,12 @@ export class TurnDispatcher {
             if (curTask && curTask.status !== 'succeeded' && curTask.status !== 'needs_reconciliation') {
               store.updateTask(taskId, { status: 'cancelled' });
             }
-            // A stop by the user stays a stop, also when a required branch failed during the turn.
-            if (store.getSetting<{attemptId: string}>('branchFailed:' + taskId)?.attemptId === attemptId) store.setSetting('branchFailed:' + taskId, undefined);
           } else {
             this.host.waitGroupEngine.markOriginTurnEnded(turnId, finalEv.type === 'turn.completed' ? taskId : undefined,
               confirmed && !question && !next ? activeExec?.readReports : undefined);
-            // A required branch failed during this turn. The owner kept its tools until now; it neither asks, nor waits,
-            // nor continues: the task fails, and its answer is kept without counting as a delivery.
-            const branchFailed = store.getSetting<{attemptId: string}>('branchFailed:' + taskId)?.attemptId === attemptId;
             // Commit a deliberate yield with the turn. No progress reply can also become a delivery.
             const stepKey = 'nextStep:' + taskId;
-            if (!branchFailed && next?.action === 'continue') {
+            if (next?.action === 'continue') {
               store.setSetting(stepKey, next.text);
               if (next.resource) store.setSetting('resource:'+taskId,next.resource);
             }
@@ -758,9 +700,8 @@ export class TurnDispatcher {
               const earlier = store.getSetting<string>(stepKey);
               store.setSetting(stepKey, TAKEOVER + (earlier ? '原引擎的上轮记录 ' + earlier : ''));
               // The new engine has no work of its own to report on yet.
-              store.setSetting('reportRetry:' + taskId, undefined);
             }
-            if (!branchFailed && next?.action === 'blocked' && !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking)) {
+            if (next?.action === 'blocked' && !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking)) {
               const current = store.getTask(taskId)!;
               const helper = current.helper;
               const owner = helper && store.getTask(helper.parent);
@@ -812,14 +753,14 @@ export class TurnDispatcher {
               store.listResumeIntents('queued').some(r => r.taskId === taskId && r.taskRevision === attempt.taskRevision);
             // A partial result or a question can run the owner before a join is
             // closed. Never turn its progress into a delivery.
-            if (!branchFailed && finalEv.type === 'turn.completed' && !hasRemainingQueuedResume && !next &&
+            if (finalEv.type === 'turn.completed' && !hasRemainingQueuedResume && !next &&
                 store.getTask(taskId)?.status === 'running' &&
                 store.listWaitGroups({taskId,status:'collecting'}).some(g=>g.taskRevision===attempt.taskRevision))
               store.updateTask(taskId,{status:'waiting_dependency'});
             const task = store.getTask(taskId);
             // An adapter may report a transient failure indefinitely. Retry only once
             // per revision, and never replay a turn that could have acted on a tool.
-            const transient = !branchFailed && !issue && !refusal && !reportOnly && finalEv.type === 'turn.failed' &&
+            const transient = !issue && !refusal && finalEv.type === 'turn.failed' &&
               (finalEv.retriable || finalEv.code === 'CODEX_BUSY');
             const retryTurn = transient && !usedTools && store.getSetting('engineRetry:'+taskId) !== attempt.taskRevision;
             if (retryTurn && !activeExec?.pauseInterrupted && !userPaused(store,taskBefore) && !store.goalControl(wave.waveId).paused) {
@@ -829,7 +770,7 @@ export class TurnDispatcher {
             const point=checkpoint(store,taskId);
             const saved=point?.attemptId===attemptId && point.revision===attempt.taskRevision;
             const pausing=task && (activeExec?.pauseInterrupted || userPaused(store,task) || store.goalControl(wave.waveId).paused);
-            if(task && !branchFailed && task.revision===attempt.taskRevision &&
+            if(task && task.revision===attempt.taskRevision &&
                 !['succeeded','cancelled','failed','needs_reconciliation','awaiting_human'].includes(task.status) &&
                 !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking) &&
                 (saved || (pausing && !question && !next && (unconfirmed || finalEv.type==='turn.cancelled') &&
@@ -843,33 +784,26 @@ export class TurnDispatcher {
               }
               return;
             }
-            const status = branchFailed && finalEv.type !== 'turn.cancelled' ? 'failed'
-              : finalEv.type === 'turn.failed' ? (refusal?.switched || !reportOnly && issue || retryTurn ? 'ready' : 'failed')
-              : reportOnly && finalEv.type === 'turn.cancelled' ? 'failed'
+            const status = finalEv.type === 'turn.failed' ? (refusal?.switched || issue || retryTurn ? 'ready' : 'failed')
               : finalEv.type === 'turn.cancelled' ? 'cancelled'
               : hasRemainingQueuedResume || next?.action === 'continue' ? 'ready'
-              : 'awaiting_review';
-            // Empty answers and unconfirmed prose share one correction budget.
+              : undefined;
             // A deliberate yield, join, or blocking question is not a missing report.
             const live = task && task.revision === attempt.taskRevision && (task.status === 'running' ||
               (task.status === 'paused' && task.prePauseStatus === 'running'));
-            const missing = live && unconfirmed && !next && status === 'awaiting_review' &&
+            const missing = live && unconfirmed && !next && !status &&
               !store.listWaitGroups({taskId,status:'collecting'}).some(g=>g.taskRevision===attempt.taskRevision) &&
               !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking);
             if (!next && finalEv.type === 'turn.completed' && store.getSetting(stepKey)) {
               store.setSetting(stepKey,undefined);
             }
-            const lateInput=live && reportOnly && !next && finalEv.type==='turn.completed' && !branchFailed &&
-              store.pendingTaskInputs(taskId,task.revision,task.assignee).length>0;
-            if (lateInput) {
-              store.setSetting('nextStep:'+taskId,'补报期间收到用户新指示，先核对已有工作，禁止重做。上轮记录 '+
-                JSON.stringify((answer || store.getSetting<string>('reportDraft:'+taskId) || '').slice(-2000)));
-              store.setSetting('resource:'+taskId,store.getSetting('reportResource:'+taskId));
-              store.setSetting('reportRetry:'+taskId,undefined);
+            if (live && !next && !question && finalEv.type==='turn.completed' &&
+                store.pendingTaskInputs(taskId,task.revision,task.assignee).length>0) {
+              store.setSetting('nextStep:'+taskId,'新指示尚未处理，先核实原结果。'+(answer??'').slice(-2000));
               store.updateTask(taskId,task.status==='paused'?{prePauseStatus:'ready'}:{status:'ready'});
               return;
             }
-            const delivery = task && !question && !unconfirmed && !next && status === 'awaiting_review' && finalEv.type === 'turn.completed'
+            const delivery = task && !question && !unconfirmed && !next && !status && finalEv.type === 'turn.completed'
               ? collectDelivery(store, task, activeExec!, answer, observation)
               : undefined;
             if (delivery && assessment && delivery!=='failed')
@@ -879,16 +813,12 @@ export class TurnDispatcher {
               store.setSetting('localPass:'+attemptId,true);
             // This transaction has already closed the execution intent, released
             // the lease and ruled out cancellation and unknown execution.
-            if (!branchFailed && live && status==='failed' && reportOnly) {
-              const refused = finalEv.type === 'turn.failed' && (finalEv.nativeStatus === 'refusal' || finalEv.code === 'CODEX_CYBER_POLICY');
-              store.setSetting('turnError:'+taskId,'补交报告时引擎中断，未收到有效交付。');
-              returnStoppedHelper(store,task,refused ? undefined : 'report_failed');
-            } else if (!branchFailed && live && status==='failed' && finalEv.type==='turn.failed' && (refusal || binding.standIn)) {
+            if (live && status==='failed' && finalEv.type==='turn.failed' && (refusal || binding.standIn)) {
               // Work that two engines refuse stays undone. After any other end the owner may give it to a third one.
               const reassign = refusal ? refusal.reassign : binding.standIn && finalEv.nativeStatus !== 'refusal';
               returnStoppedHelper(store,task,reassign ? 'refused' : undefined);
-            } else if (live && !branchFailed && !task.helper && !transient && status==='failed' && finalEv.type==='turn.failed' &&
-                store.getSetting('delegatedBy:'+taskId)) {
+            } else if (live && !transient && status==='failed' && finalEv.type==='turn.failed' &&
+                (task.helper || store.getSetting('delegatedBy:'+taskId))) {
               if(!store.getSetting('turnError:'+taskId)) store.setSetting('turnError:'+taskId,'引擎中断，本轮未交付。');
               returnStoppedHelper(store,task,'engine_failed');
             } else if (live && transient && !retryTurn) {
@@ -898,37 +828,18 @@ export class TurnDispatcher {
                 : '自动重试一次后仍失败。'));
               returnStoppedHelper(store,task,'engine_failed');
             }
-            if (branchFailed) {
-              store.setSetting('branchFailed:' + taskId, undefined);
-              const current = store.getTask(taskId)!;
-              const live = current.status === 'running' || (current.status === 'paused' && current.prePauseStatus === 'running');
-              // A stop by the user was handled above. Every other end of the turn fails it like a finished turn: an
-              // interrupt by the engine, a suspension for the engine's own question, a failure.
-              if (!['cancelled', 'failed', 'succeeded', 'timed_out', 'needs_reconciliation'].includes(current.status)) {
-                const kept = live && finalEv.type === 'turn.completed' && answer && !question
-                  ? collectDelivery(store, current, activeExec!, answer, observation, true) : undefined;
-                if (finalEv.type !== 'turn.failed') store.setSetting('turnError:' + taskId, '必需的协作任务失败，本任务未完成' +
-                  (kept && store.getSetting('keptAnswer:' + taskId) ? '。负责人本轮的回答已保存，未计为交付' : ''));
-                // Asked, parked or put back in the queue during this turn: it fails all the same, and no question waits for it.
-                for (const ui of store.listUserInputs({ taskId, status: 'pending' })) store.expireOrCancelUserInput(ui.inputId, 'cancelled');
-                store.setSetting('failedWithBranch:' + taskId, attemptId);
-                store.updateTask(taskId, current.status === 'paused' ? { prePauseStatus: 'failed' } : { status: 'failed' });
-              }
-            }
-            else if (missing && !reportOnly) requestReport(store, task, answer, lastTool);
-            else if (missing) {
-              store.setSetting('turnError:' + taskId, '补交一次后仍未收到有效交付。请核对已有工作和阻塞原因。');
+            if (missing) {
+              store.setSetting('turnError:' + taskId, '未提交成果。请核对已有工作和阻塞原因。');
               if (answer?.trim()) store.setSetting('reportReason:'+taskId,answer.trim().slice(-768));
               returnStoppedHelper(store,task,'missing_report');
               store.updateTask(taskId,task.status === 'paused' ? {prePauseStatus:'failed'} : {status:'failed'});
             }
             else if (delivery === 'delivered') {
-              if (reportOnly) store.setSetting('reportDraft:'+taskId,undefined);
               this.host.waitGroupEngine.onTargetTaskSucceeded(taskId);
             }
-            else if (task?.status === 'running') store.updateTask(taskId, { status: delivery === 'failed' ? 'failed' : status });
+            else if (task?.status === 'running') store.updateTask(taskId, { status: status??'failed' });
             else if (task?.status === 'paused' && task.prePauseStatus === 'running') {
-              store.updateTask(taskId, { prePauseStatus: status });
+              store.updateTask(taskId, { prePauseStatus: status??'failed' });
             }
           }
 
@@ -939,7 +850,7 @@ export class TurnDispatcher {
       // Release execution lease; if outcomeUnknown, transfer Worker capacity into reconciling reservation (Rev 2.3 §5.1)!
       // Post-commit cleanup is strictly isolated so a cleanup error can NEVER regress an already-committed turn!
       tidy('清理执行记录失败', () => clearExecution());
-      if (outcomeUnknown && pool === 'execution') {
+      if (outcomeUnknown && pool === 'execution' && !store.getSetting('jobWait:'+attemptId)) {
         tidy('占用核对名额失败', () => scheduler.acquireReconcilingSlot(executionIntent.intentId));
       }
       safeReleaseLease();
@@ -964,39 +875,21 @@ export class TurnDispatcher {
         if (externallyDispatched) {
           this.host.jobs.stop(attemptId);
           // Rule C2: exception AFTER external dispatch without confirmed clean stop -> NEVER release write lock & hold reconciling capacity!
-          if (pool === 'execution') {
+          if (pool === 'execution' && !store.getSetting('jobWait:'+attemptId)) {
             scheduler.acquireReconcilingSlot(executionIntent.intentId);
           }
           store.transaction(() => {
-            if (boundRecord) {
-              const existingTurn = store.getTurnRecord(turnId);
-              if (!existingTurn || existingTurn.terminalStatus === 'running') {
-                store.upsertTurnRecord({
-                  ...turnRecord(boundRecord, turnId, this.host.workspaceId, attempt.startedAt),
-                  nativeTurnOrRpcId: existingTurn?.nativeTurnOrRpcId ?? null,
-                  terminalStatus: 'unknown',
-                  endedAt: clock.now(),
-                });
-              }
-            }
-            this.host.reconciliationManager.markNeedsReconciliation(executionIntent.intentId, 'unknown');
-            store.markInboxLeasesUnknown(turnId, error instanceof Error ? error.message : String(error));
-            store.appendEvent('turn.terminal', {
-              ...context,
-              terminalType: 'turn.failed',
-              finalText: '',
-              outcomeUnknown: true,
-              error: error instanceof Error ? error.message : String(error),
-            });
+            this.unwind(boundRecord,attempt.startedAt,attemptId,context,true,error);
+            this.host.reconciliationManager.markNeedsReconciliation(executionIntent.intentId,'unknown');
           });
         } else {
           // Failed BEFORE external dispatch (e.g. onWorkerBranchStarted, prompt builder, openSession, or IsolationRequirementError) ->
           // clean stop, release lock, unmark delivered answers, rollback leased inbox AND keep task & resumeIntent atomic/consistent!
           // A cancellation that arrived while the engine was starting settles here. No later turn will see it.
           const stoppedByUser = cancelRequested();
-          const issue = stoppedByUser || reportOnly ? undefined : modelFailure(error);
+          const issue = stoppedByUser ? undefined : modelFailure(error);
           // An owner that fails with its required branch never starts this turn again.
-          if (issue && store.getSetting<{attemptId: string}>('branchFailed:' + taskId)?.attemptId !== attemptId)
+          if (issue)
             this.host.models.block(principal.agentId, wave.waveId, issue, binding);
           // Core errors are scheduling conflicts and settle on their own. Anything else kept the engine from starting.
           const startFailed = !stoppedByUser && !issue && !(error instanceof AgoraCoreError) &&
@@ -1005,7 +898,7 @@ export class TurnDispatcher {
           const exhausted = failures > START_RETRY_MS.length;
           const isPermanentPreDispatchFailure =
             !stoppedByUser && !issue &&
-            (exhausted || (reportOnly && startFailed) ||
+            (exhausted ||
               error instanceof IsolationRequirementError ||
               error instanceof PolicyForbiddenError ||
               error instanceof AdapterCapabilityError);
@@ -1019,21 +912,9 @@ export class TurnDispatcher {
               : previousTaskStatus === 'running'
                 ? 'ready'
                 : previousTaskStatus;
-          const runPreDispatchRollback = () => {
-            store.transaction(() => {
-              if (boundRecord) {
-                const existingTurn = store.getTurnRecord(turnId);
-                if (existingTurn?.terminalStatus === 'running') {
-                  store.upsertTurnRecord({
-                    ...turnRecord(boundRecord, turnId, this.host.workspaceId, attempt.startedAt),
-                    nativeTurnOrRpcId: existingTurn.nativeTurnOrRpcId ?? null,
-                    terminalStatus: 'failed',
-                    endedAt: clock.now(),
-                  });
-                }
-              }
-              store.clearUserInputsDeliveredForAttempt(attemptId);
-              store.releaseInboxLeasesForTurn(turnId);
+          try {
+            this.rollback(()=>{
+              this.unwind(boundRecord,attempt.startedAt,attemptId,context,false);
               for (const riId of claimedResumeIntentIds) {
                 if (revertStatus === 'failed' || revertStatus === 'cancelled') {
                   store.cancelResumeIntent(riId, leaseId);
@@ -1056,10 +937,7 @@ export class TurnDispatcher {
                   agentId: principal.agentId, message: failure });
               }
               // The engine that should take over from Codex did not start. The owner decides, as after any other refusal.
-              if (curTask?.status === 'running' && revertStatus === 'failed' && reportOnly) {
-                store.setSetting('turnError:' + taskId, '补交报告时引擎未能启动，原任务未重跑。');
-                returnStoppedHelper(store, curTask, 'report_failed');
-              } else if (curTask?.status === 'running' && revertStatus === 'failed' && binding.standIn) {
+              if (curTask?.status === 'running' && revertStatus === 'failed' && binding.standIn) {
                 store.setSetting('turnError:' + taskId, 'Codex 因 cyber_policy 中止后，备用引擎 ' + engineLabel(binding) + ' 未能启动，任务未完成。');
                 returnStoppedHelper(store, curTask, 'refused');
               }
@@ -1076,21 +954,7 @@ export class TurnDispatcher {
                 this.host.lockManager.release(targetDir, lockWriteGen);
               }
             });
-          };
-          let rollbackErr: unknown = null;
-          for (let retry = 0; retry < 3; retry++) {
-            try {
-              runPreDispatchRollback();
-              rollbackErr = null;
-              break;
-            } catch (rbErr) {
-              rollbackErr = rbErr;
-              if (!isTransientSqliteBusyError(rbErr) || retry === 2) {
-                break;
-              }
-            }
-          }
-          if (rollbackErr) {
+          } catch(rollbackErr) {
             try {
               this.host.reconciliationManager.markNeedsReconciliation(executionIntent.intentId, 'stopped_clean');
             } catch (error) {
@@ -1162,11 +1026,7 @@ export class TurnDispatcher {
     let leasedCoordInbox: InboxDeliveryRecord[] = [];
     try {
       const committed = store.transaction(() => {
-        const freshPrincipal = store.getPrincipal(agentId);
-        if (!freshPrincipal?.active) deny(`Agent "${agentId}" is no longer active`);
-        if (freshPrincipal.generation !== principal.generation) {
-          throw new StaleGenerationError(agentId, principal.generation, freshPrincipal.generation);
-        }
+        const freshPrincipal=this.active(principal);
         if (input.waveId) {
           const freshWave = required(store.getWave(input.waveId), 'Wave', input.waveId);
           if (store.goalControl(input.waveId).paused) conflict('WAVE_PAUSED','目标已暂停');
@@ -1240,13 +1100,7 @@ export class TurnDispatcher {
 
       const extraCoordInbox = store.transaction(() => {
         if (input.waveId && store.goalControl(input.waveId).paused) conflict('WAVE_PAUSED','目标已暂停');
-        const latestPrincipal = store.getPrincipal(principal.agentId);
-        if (!latestPrincipal?.active) {
-          deny(`Agent "${principal.agentId}" became inactive before coordination dispatch`);
-        }
-        if (latestPrincipal.generation !== principal.generation) {
-          throw new StaleGenerationError(principal.agentId, principal.generation, latestPrincipal.generation);
-        }
+        const latestPrincipal=this.active(principal);
         store.upsertTurnRecord({
           ...turnRecord(bound, turnId, this.host.workspaceId, startedAt),
           nativeTurnOrRpcId: null,
@@ -1300,53 +1154,9 @@ export class TurnDispatcher {
         if (!externallyDispatched) {
           const issue = modelFailure(error);
           if (issue) this.host.models.block(agentId, input.waveId, issue, binding);
-          // Mirror Worker pre-dispatch rollback: session/turn never started -> release delivered human answers & inbox leases!
-          for (let retry = 0; retry < 3; retry++) {
-            try {
-              store.transaction(() => {
-                if (boundCoord) {
-                  const existingTurn = store.getTurnRecord(turnId);
-                  if (existingTurn?.terminalStatus === 'running') {
-                    store.upsertTurnRecord({
-                      ...turnRecord(boundCoord, turnId, this.host.workspaceId, startedAt),
-                      nativeTurnOrRpcId: existingTurn.nativeTurnOrRpcId ?? null,
-                      terminalStatus: 'failed',
-                      endedAt: clock.now(),
-                    });
-                  }
-                }
-                store.clearUserInputsDeliveredForAttempt(coordAttemptId);
-                store.releaseInboxLeasesForTurn(turnId);
-              });
-              break;
-            } catch (rbErr) {
-              if (!isTransientSqliteBusyError(rbErr) || retry === 2) throw rbErr;
-            }
-          }
+          this.rollback(()=>this.unwind(boundCoord,startedAt,coordAttemptId,{turnId,agentId},false));
         } else {
-          const reason = error instanceof Error ? error.message : String(error);
-          store.transaction(() => {
-            if (boundCoord) {
-              const existingTurn = store.getTurnRecord(turnId);
-              if (!existingTurn || existingTurn.terminalStatus === 'running') {
-                store.upsertTurnRecord({
-                  ...turnRecord(boundCoord, turnId, this.host.workspaceId, startedAt),
-                  nativeTurnOrRpcId: existingTurn?.nativeTurnOrRpcId ?? null,
-                  terminalStatus: 'unknown',
-                  endedAt: clock.now(),
-                });
-              }
-            }
-            store.markInboxLeasesUnknown(turnId, reason);
-            store.appendEvent('turn.terminal', {
-              turnId,
-              agentId,
-              terminalType: 'turn.failed',
-              finalText: '',
-              outcomeUnknown: true,
-              error: reason,
-            });
-          });
+          store.transaction(()=>this.unwind(boundCoord,startedAt,coordAttemptId,{turnId,agentId},true,error));
         }
       }
       throw error;

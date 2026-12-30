@@ -66,9 +66,9 @@ function concrete(config: ResolvedAgoraConfig, choice: ModelChoice) {
   return { adapter: choice.adapter, model, effort };
 }
 
-/** The engine that takes over from Codex after a `cyber_policy` refusal, if one shall. A configuration saved by an earlier release lacks the setting. */
+/** The engine that takes over from Codex after a `cyber_policy` refusal, if one shall. */
 function refusalChoice(config: ResolvedAgoraConfig) {
-  const choice = config.defaults.cyberPolicy ?? CyberPolicySchema.parse(undefined);
+  const choice = config.defaults.cyberPolicy;
   return choice && concrete(config, choice);
 }
 

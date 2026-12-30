@@ -49,9 +49,6 @@ export abstract class TasksStore extends SqlStore {
     'waveId' | 'projectId' | 'title' | 'assignee' | 'acceptanceCriteria',
     'repoWrite' | 'taskId' | 'required' | 'status' | 'targetDir' | 'helper'>): StoredTask {
     const now = this.clock.now();
-    const assignee = this.one('principals', { agentId: params.assignee });
-    if (assignee?.tenure === 'ephemeral' && assignee.ownerWaveId !== params.waveId)
-      throw new Error('临时成员仅可参与所属目标');
     const taskId = params.taskId ?? `task-${randomUUID().slice(0, 8)}`;
     const status = params.status ?? 'ready';
     const task = {
@@ -107,8 +104,6 @@ export abstract class TasksStore extends SqlStore {
       this.setSetting('turnError:' + taskId, undefined);
     }
     if (revision !== current.revision) {
-      this.setSetting('reportDraft:' + taskId, undefined);
-      this.setSetting('reportTool:' + taskId, undefined);
       this.setSetting('reportReason:' + taskId, undefined);
       this.setSetting('lastCommand:' + taskId, undefined);
       this.setSetting('files:' + taskId, undefined);
@@ -123,6 +118,20 @@ export abstract class TasksStore extends SqlStore {
       });
     }
     return this.getTask(taskId)!;
+  }
+
+  // The outgoing turn is stopped. Rebind only its current dependencies,
+  // preserving the original authors, evidence and old attempts.
+  transfer(t:StoredTask,assignee:string) {
+    const args=[this.workspaceId,t.taskId,t.revision];
+    this.change(`UPDATE tasks SET helper_json=json_set(helper_json,'$.parentRevision',?+1)
+      WHERE workspace_id=? AND json_extract(helper_json,'$.parent')=? AND json_extract(helper_json,'$.parentRevision')=?`,t.revision,...args);
+    this.change("UPDATE dependencies SET requester_agent_id=? WHERE workspace_id=? AND requester_task_id=? AND stage='requested'",assignee,...args.slice(0,2));
+    this.change("UPDATE dependencies SET handler_agent_id=? WHERE workspace_id=? AND target_task_id=? AND stage='requested'",assignee,...args.slice(0,2));
+    for(const [table,status] of [['wait_groups','collecting'],['resume_intents','queued']]){
+      this.change('UPDATE '+table+' SET task_revision=task_revision+1 WHERE workspace_id=? AND task_id=? AND task_revision=? AND status=?',...args,status!);
+    }
+    return this.updateTask(t.taskId,{assignee,bumpRevision:true});
   }
 
   updateTaskTargetDir(taskId: string, targetDir: string | null): StoredTask {

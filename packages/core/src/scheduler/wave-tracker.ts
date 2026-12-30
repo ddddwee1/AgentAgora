@@ -186,7 +186,7 @@ export class WaveTracker {
     const localOnly=typeof proof!=='string' && proof.localOnly===true;
     if(localOnly && (!ownerId || !report?.localPassed || !report.assessment?.includes('unverified') ||
         report.assessment.includes('failed') || report.replacedBy))
-      deny('局部关联需要复审人明确标注 local_passed 的有效报告，失败和中止不能作为本地通过');
+      deny('局部关联需要复审人明确标注 localPassed:true 的有效报告，失败和中止不能作为本地通过');
     if (!report?.artifactId || (report.replacedBy && typeof proof==='string') ||
         (typeof proof!=='string' && proof.evidenceRef!==report.artifactId) ||
         (!localOnly && (!report.assessment?.includes('passed') || report.assessment.some(a=>a!=='passed'))))
@@ -249,7 +249,7 @@ export class WaveTracker {
     const exit = HEADLESS_EXIT_CODES;
     const settlement:Pick<WaveRunSummary,'interruptions'|'assessment'|'exceptions'>={};
     const finish = (status: WaveStatus, reason: WaveRunSummary['reason'], exitCode: WaveRunSummary['exitCode'],
-      details: Partial<Pick<WaveRunSummary, 'modelRequests' | 'missingDeliveries' | 'pendingHumanInputs'>> = {}): WaveRunSummary => {
+      details: Partial<Pick<WaveRunSummary, 'modelRequests' | 'pendingHumanInputs'>> = {}): WaveRunSummary => {
       this.syncWaveStatus(waveId, wave.status, status);
       return {
         waveId, workspaceId: wave.workspaceId, status, reason, exitCode, pendingHumanInputs, pendingReconciliations,
@@ -266,8 +266,7 @@ export class WaveTracker {
     const modelRequests = (this.store.getSetting<ModelHold[]>('model.holds') ?? []).filter(h => h.waveId === waveId);
     // The driver can still schedule independent branches. Report the exact
     // blocker to a stopped driver without disabling healthy agents upstream.
-    if (driving && !wave.cancelledByUser && (uncertain || modelRequests.length || pendingHumanInputs.length || hasAwaitingHumanTask ||
-        tasks.some(t=>t.status==='awaiting_review')))
+    if (driving && !wave.cancelledByUser && (uncertain || modelRequests.length || pendingHumanInputs.length || hasAwaitingHumanTask))
       return finish('running','in_progress',exit.FAILED,{modelRequests});
     if (!wave.cancelledByUser && modelRequests.length) {
       return finish('awaiting_human', 'model_selection', exit.AWAITING_HUMAN, { modelRequests });
@@ -275,13 +274,6 @@ export class WaveTracker {
 
     if (pendingHumanInputs.length > 0 || hasAwaitingHumanTask) {
       return finish('awaiting_human', 'user_input', exit.AWAITING_HUMAN);
-    }
-
-    if (!hasLiveExec && !wave.cancelledByUser && this.store.getSetting('root')) {
-      const missingDeliveries = tasks.filter(t=>t.status==='awaiting_review').map(t=>t.taskId);
-      if (missingDeliveries.length) {
-        return finish('awaiting_human', 'missing_delivery', exit.AWAITING_HUMAN, { missingDeliveries });
-      }
     }
 
     // NEVER report terminal `succeeded` or `cancelled` while ANY attempt / executionIntent / coordination turn is still in flight!

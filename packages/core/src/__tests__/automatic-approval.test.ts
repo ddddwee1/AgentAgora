@@ -1,3 +1,4 @@
+import {reporting} from './stand-in-engine.js';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,7 +19,7 @@ function workspace(runtime = '{}', claude?: ClaudeCodeAdapter) {
   git(root, 'init', '-b', 'dev'); git(root, 'add', '.'); git(root, 'commit', '-m', 'initial');
   // The adapter keeps the settings of each session below the home directory.
   vi.stubEnv('HOME', dir);
-  const engine = installAcpEngine(dir), agy = new AgyAcpAdapter({ command: engine.command });
+  const engine = installAcpEngine(dir), agy = reporting(new AgyAcpAdapter({ command: engine.command }));
   const org = openWorkspace({ workspaceId: 'ask', rootDir: root, dbPath: join(dir, 'state.sqlite'), configFile: join(root, 'agora.config.yaml'),
     providers: { 'agy-acp': agy, ...(claude && { 'claude-code': claude }) } });
   onTestFinished(async () => { await org.shutdown(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); });
@@ -41,7 +42,7 @@ const command = (line: string) => ({ title: line, kind: 'execute', rawInput: { C
 describe('a request of an engine', () => {
   it('allows what Claude Code still asks about, once, and records what ran', async () => {
     const input = { command: 'cp check.sh .git/hooks/pre-commit' };
-    let decision: unknown, uuid: unknown, marker = '', prompt = '';
+    let decision: unknown, uuid: unknown, prompt = '';
     const { spawnFn } = createFakeSpawn((conn, msg) => {
       if (msg.type === 'control_request') {
         prompt = (msg.request as {appendSystemPrompt:string}).appendSystemPrompt;
@@ -49,7 +50,7 @@ describe('a request of an engine', () => {
           response:{ models:[{value:'claude-opus-5-6'}] } } });
       } else if (msg.type === 'user') {
         uuid = msg.uuid;
-        marker = (msg.message as {content:string}).content.match(/\[\[agora:done:[^\]]+\]\]/)?.[0] ?? '';
+
         conn.send({ type:'assistant', message:{ content:[{type:'tool_use',id:'hook',name:'Bash',input}] } });
         conn.send({ type:'control_request', request_id:'permission', request:{
           subtype:'can_use_tool',tool_name:'Bash',input,tool_use_id:'hook',decision_reason:'Git hooks run commands',
@@ -57,7 +58,7 @@ describe('a request of an engine', () => {
       } else if (msg.type === 'control_response') {
         decision = (msg.response as {response:unknown}).response;
         conn.send({ type:'user', message:{content:[{type:'tool_result',tool_use_id:'hook',is_error:false}]} });
-        conn.send({ type:'result', subtype:'success', result:'done\n'+marker, user_message_uuids:[uuid] });
+        conn.send({ type:'result', subtype:'success', result:'done', user_message_uuids:[uuid] });
       }
     });
     const {assign,answered}=workspace('{}', new ClaudeCodeAdapter({spawnFn,env:{}}));

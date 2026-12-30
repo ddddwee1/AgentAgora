@@ -3,7 +3,7 @@ export const sections = { attention: '待处理', running: '进行中', waiting:
 export function sectionOf(t) {
   if (t.attention) return 'attention';
   if (t.replacedBy || t.status === 'cancelled') return 'closed';
-  if (['failed','timed_out','awaiting_human','needs_reconciliation','awaiting_review'].includes(t.status) ||
+  if (['failed','timed_out','awaiting_human','needs_reconciliation'].includes(t.status) ||
       t.assessment?.some(v => v !== 'passed')) return 'attention';
   if (t.status === 'running') return 'running';
   return t.status === 'succeeded' ? 'closed' : 'waiting';
@@ -21,12 +21,9 @@ export function taskTone(t) {
 
 // A missing report belongs to the assignment. Resuming the whole goal leaves that assignment blocked.
 export function taskResume(task, goal, tasks = []) {
-  if (task.attention || task.resumeOwner || goal?.open === false || task.status === 'cancelled') return;
-  if (task.status === 'awaiting_review') return { label: '重试补交', id: task.taskId };
+  if (task.attention || goal?.open === false || task.status === 'cancelled') return;
   if (task.status === 'paused') return { label: '恢复', id: task.taskId };
   if (task.goalControl?.paused || goal?.paused || task.startupError || task.turnError) return;
-  // Older computers send task rows without a list of missing deliveries.
-  if (goal?.missingDeliveries?.length ?? tasks.some(t => t.waveId === task.waveId && t.status === 'awaiting_review')) return;
   return { label: '继续目标', id: task.waveId };
 }
 
@@ -36,7 +33,7 @@ export function goalWork(tasks, goal) {
     if (t.replacedBy || (goal && t.waveId !== goal.waveId)) continue;
     switch (sectionOf(t)) {
       case 'attention':
-        if (t.attention || ['awaiting_human','awaiting_review','needs_reconciliation'].includes(t.status)) requests.push(t);
+        if (t.attention || ['awaiting_human','needs_reconciliation'].includes(t.status)) requests.push(t);
         else issues.push(t);
         break;
       case 'running': running.push(t); break;
@@ -175,5 +172,5 @@ export function executionTree(tasks) {
 export function riskLabel(t) {
   const r = t.attention;
   if (r) return [r.execution && '执行中断，待确认停止 ×' + r.execution, r.other && '待确认停止'].filter(Boolean).join(' · ');
-  return t.status === 'awaiting_review' ? '未收到有效的交付确认。请先核对已有改动，再决定是否重试补交。' : '';
+  return '';
 }

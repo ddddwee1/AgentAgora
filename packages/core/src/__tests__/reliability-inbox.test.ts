@@ -46,7 +46,7 @@ describe('inbox', () => {
       expect(r1.orch.store.getInboxDelivery(sent.messageId, 'w1')).toMatchObject({ status: 'queued', turnLease: null });
 
       // 4) Post-dispatch crash (`after_dispatch_before_result`) -> boot() marks `unknown` (NEVER lost, NEVER burnt)!
-      r1.orch.store.updateTask(task.taskId, { status: 'ready', bumpRevision: true });
+      r1.orch.store.updateTask(task.taskId, { status: 'ready' });
       await expect(
         r1.orch.dispatchTaskAttempt(task.taskId, { prompt: 'attempt-crash-mid', crashPoint: 'after_dispatch_before_result' }),
       ).rejects.toBeInstanceOf(SimulatedCrashError);
@@ -92,7 +92,7 @@ describe('inbox', () => {
       });
       await r2.orch.dispatchTaskAttempt(task2.taskId, { prompt: 'gen2-prompt' });
       expect(seenPrompts.at(-1)).not.toContain('gen-1-only');
-      expect(r2.orch.store.getInboxDelivery(staleMsg.messageId, 'w1')?.status).toBe('queued');
+      expect(r2.orch.store.getInboxDelivery(staleMsg.messageId, 'w1')?.status).toBe('unknown');
 
       // 7) Scope isolation: Chief reads the council in a council turn, and never a member's project channel.
       r2.orch.store.enqueueInboxDelivery({

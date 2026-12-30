@@ -1,10 +1,10 @@
-import { deliveryOutcome, missingDeliveryActions } from '@agora/core';
+import { deliveryOutcome } from '@agora/core';
 import { kbReceipt } from './kb-results.js';
 import type { MemberModel, ModelCatalog, Task, TaskStatus, WaveRunSummary } from '@agora/protocol';
 
 export const taskLabels: Record<TaskStatus, string> = {
   pending: '排队中', ready: '已派单', running: '执行中', waiting_dependency: '等待协作',
-  awaiting_human: '等答复', awaiting_review: '待补交付', paused: '已暂停', needs_reconciliation: '待确认停止',
+  awaiting_human: '等答复', paused: '已暂停', needs_reconciliation: '待确认停止',
   succeeded: '已交付', failed: '失败', timed_out: '已超时',
   cancelled: '已取消',
 };
@@ -49,7 +49,7 @@ function interruptionLabel(info?: WaveRunSummary['interruptions']) {
 }
 
 const reasons:Record<string,string>={
-  model_selection:'待选模型',missing_delivery:'缺少交付物',user_input:'待答复',needs_reconciliation:'待确认停止',
+  model_selection:'待选模型',user_input:'待答复',needs_reconciliation:'待确认停止',
   no_tasks:'未派单',required_failed:'必需任务未交付',optional_failed:'可选任务未交付',
   planning_interrupted:'派单被重启打断，可能还有任务没有派出',
 };
@@ -130,10 +130,8 @@ export function commandReceipt(args: string[], output: string, focused?: string)
     }
     if (hidden) lines.push('已汇总 ' + hidden + ' 份协作结果 · 在任务页查看交付');
     if (lines.length === 1 && !stopped && deliveries.length && result.exitCode === 0) return '';
-    if (result.resumeOwner) lines.push('接续目标  /resume '+result.resumeOwner);
-    if (result.missingDeliveries?.length) lines.push(...missingDeliveryActions(result.waveId,result.missingDeliveries));
     if (result.goalPaused) lines.push('恢复目标  /resume ' + result.waveId);
-    else if (result.exitCode === 2 && !result.missingDeliveries?.length) lines.push('处理后继续  /resume ' + result.waveId);
+    else if (result.exitCode === 2) lines.push('处理后继续  /resume ' + result.waveId);
     return lines.join('\n');
   }
   if (result.status==='remembered' && typeof result.answer==='string') return result.answer;
@@ -185,9 +183,8 @@ export function goalOverview(tasks:readonly Task[] = []) {
   const current=group.filter(t=>!t.replacedBy);
   const pending=current.filter(t=>!finished(t));
   const active=pending.filter(t=>t.status==='running');
-  const missing=pending.filter(t=>t.status==='awaiting_review');
-  const waiting=pending.filter(t=>t.status!=='running'&&!t.attention&&!['awaiting_review','awaiting_human','needs_reconciliation'].includes(t.status));
-  const attention=group.some(t=>t.attention)||pending.some(t=>['awaiting_review','awaiting_human','needs_reconciliation'].includes(t.status));
+  const waiting=pending.filter(t=>t.status!=='running'&&!t.attention&&!['awaiting_human','needs_reconciliation'].includes(t.status));
+  const attention=group.some(t=>t.attention)||pending.some(t=>['awaiting_human','needs_reconciliation'].includes(t.status));
   const {exceptions}=outcome;
   const history=interruptionLabel(outcome.interruptions);
   const control=root.goalControl ?? {paused:false,revision:0};
@@ -201,10 +198,9 @@ export function goalOverview(tasks:readonly Task[] = []) {
     outcome.partial ? '部分交付' :
     exceptions.length ? '已交付 · 验收有例外' : '已交付';
   const recent=current.filter(t=>finished(t)).sort((a,b)=>b.updatedAt-a.updatedAt);
-  const highlights=[...new Set([...group.filter(t=>t.attention),...missing,...active,...pending,...recent.filter(t=>t.required && t.status==='failed'),...recent.filter(t=>exceptions.includes(t.taskId)),...recent])]
+  const highlights=[...new Set([...group.filter(t=>t.attention),...active,...pending,...recent.filter(t=>t.required && t.status==='failed'),...recent.filter(t=>exceptions.includes(t.taskId)),...recent])]
     .slice(0,5).map(t=>t.taskId);
   return {waveId,rootId:root.taskId,label,history,paused,controlRevision:control.revision,
-    missingDeliveries:missing.map(t=>t.taskId),
     capture:root.capture??group.find(t=>t.capture)?.capture,
     runningMembers,uncertainMembers,exceptions:exceptions.length,open:!!pending.length,title:(root.goalTitle || root.title).replace(/\s+/g,' ').slice(0,120),
     started:group.reduce((v,t)=>Math.min(v,t.createdAt),root.createdAt),

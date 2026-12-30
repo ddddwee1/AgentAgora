@@ -251,7 +251,7 @@ test('a paired CLI stays private until enabled, scopes receipts and operators, t
   assert.throws(() => remoteArgs(['remote', 'unpair']));
   for (const gone of [['prefs','list'],['task','inspect','t1'],['reconcile','i','--action','observe'],['approve','a1'],['worktree','list'],
     ['setup','--apply'],['wave','status'],['library','sources']])
-    assert.throws(() => remoteArgs(gone), /已移除|交互命令/, gone.join(' '));
+    assert.throws(() => remoteArgs(gone), /没有 .* 命令|已移除|交互命令/, gone.join(' '));
   for (const allowed of [['pause','wave-1'],['resume','task-1'],['cancel','wave-1'],['status'],['commit'],['kb','search','x'],['model']])
     assert.deepEqual(remoteArgs(allowed), allowed);
   await deviceStatus(url, true);

@@ -25,7 +25,6 @@ function failureReply(store: WorkspaceStateStore, dep: StoredDependency) {
   if (!dep.targetTaskId || !(open(dep) || dep.stage === 'rejected')) return false;
   const target = store.getTask(dep.targetTaskId);
   return !!target && target.helper?.parent === dep.requesterTaskId &&
-    (!target.required || (target.status==='failed' && !!target.helper.replacement)) &&
     TERMINAL_FAILED_TASK_STATUSES.has(target.status);
 }
 
@@ -141,8 +140,8 @@ function reportOwner(store: WorkspaceStateStore, child: StoredTask) {
 
 // Notify the original owner of a confirmed stop, even for a linked follow-up.
 // Never enqueue the child or adopt its unconfirmed answer as evidence.
-export function returnStoppedHelper(store: WorkspaceStateStore, child: StoredTask, reason?: 'missing_report'|'report_failed'|'engine_failed'|'refused') {
-  const missing = reason==='missing_report' || reason==='report_failed';
+export function returnStoppedHelper(store: WorkspaceStateStore, child: StoredTask, reason?: 'missing_report'|'engine_failed'|'refused') {
+  const missing = reason==='missing_report';
   if (!child.required || child.helper?.replacement || store.getWave(child.waveId)?.cancelledByUser ||
       (!reason && store.getSetting('consult:'+child.taskId)) || store.listUserInputs({taskId:child.taskId,status:'pending'}).length ||
       store.listTasks({waveId:child.waveId}).some(t=>t.helper?.parent===child.taskId &&
@@ -167,54 +166,14 @@ export function interruptedAssignments(store:WorkspaceStateStore,owner:StoredTas
   return pending.filter(t=>!facts.get(t.taskId)?.replacedBy).map(t=>({
     taskId:t.taskId,agent:t.assignee,action:t.helper!.action,
     ...(t.helper!.missingReport && {missingReport:true,
-      unconfirmed:store.getSetting<string>('reportDraft:'+t.taskId)?.slice(-768) || undefined,
       note:store.getSetting<string>('reportReason:'+t.taskId),
-      resource:store.getSetting('reportResource:'+t.taskId),repoWrite:t.repoWrite}),
+      resource:store.getSetting('resource:'+t.taskId),repoWrite:t.repoWrite}),
     ...(t.helper!.refused && {refused:true}),
     ...(failures.some(p=>p.helper?.replacement===t.taskId) && {closed:true}),
     reason:store.getSetting<string>('turnError:'+t.taskId) ?? '成员中断，未交付，按受限处理',
   }));
 }
 
-// Explicit operator recovery hands control back to the owner, never to the
-// interrupted engine. Only confirmed, stopped leaf failures are eligible.
-export function interruptedOwner(store: WorkspaceStateStore, waveId: string) {
-  const wave = store.getWave(waveId);
-  if (wave?.status!=='failed' || wave.cancelledByUser) return;
-  const tasks = store.listTasks({waveId});
-  const owner = tasks.find(t=>!t.helper && t.status==='failed');
-  // Its own last turn finished, or ended otherwise in the turn in which a required branch failed it. An owner that
-  // failed on its own is not resumed here.
-  const lastTurn = owner && store.listAttempts(owner.taskId).at(-1);
-  if (!owner || !store.getPrincipal(owner.assignee)?.active || !lastTurn || (lastTurn.status!=='succeeded' &&
-      !(['cancelled','failed'].includes(lastTurn.status) && store.getSetting('failedWithBranch:'+owner.taskId)===lastTurn.attemptId)) ||
-      tasks.some(t=>!['failed','succeeded'].includes(t.status))) return;
-  const ids = new Set(tasks.map(t=>t.taskId));
-  if (store.listDirectoryLocks().some(l=>ids.has(l.taskId)) ||
-      store.listExecutionIntents().some(i=>ids.has(i.taskId) && ['pending_dispatch','dispatched','needs_reconciliation'].includes(i.status)) ||
-      store.listUserInputs({status:'pending'}).some(u=>u.taskId && ids.has(u.taskId)) ||
-      findResumeTargetsInvalidation(store,{requesterTaskId:owner.taskId})) return;
-  const failed = tasks.filter(t=>t!==owner && t.required && t.status==='failed' && !t.helper?.replacement);
-  if (!failed.length || tasks.some(t=>t.helper?.replacement==='pending')) return;
-  for (const t of failed) {
-    const last = store.listAttempts(t.taskId).at(-1);
-    const member = store.getPrincipal(t.assignee);
-    if (!member || member.role!=='worker' || member.projectId!==t.projectId ||
-        (member.tenure==='ephemeral' ? member.ownerWaveId!==waveId : !member.active) ||
-        t.helper?.parent!==owner.taskId || t.helper.parentRevision!==owner.revision ||
-        tasks.some(other=>other.helper?.parent===t.taskId) ||
-        !last || last.status!=='failed' || last.taskRevision!==t.revision ||
-        store.getTurnRecord(last.turnId)?.terminalStatus!=='failed' ||
-        !store.listExecutionIntents({taskId:t.taskId}).some(i=>i.attemptId===last.attemptId &&
-          i.status==='completed' && i.stopEvidence==='stopped_clean') ||
-        !store.listDependencies({targetTaskId:t.taskId}).some(d=>d.requesterTaskId===owner.taskId &&
-          d.stage==='requested' && store.getWaitGroup(d.waitGroupId)?.unreachableReason==='branch_failed')) return;
-  }
-  return {owner,failed};
-}
-
-// Only a caller can wait on its own children. Child creation rejects ancestor
-// assignments, so waiting cannot introduce a reverse edge or a cycle.
 export class WaitGroupEngine {
   constructor(private readonly store:WorkspaceStateStore,private readonly clock:Clock) {}
 
@@ -264,19 +223,7 @@ export class WaitGroupEngine {
         // An explicit subset is the current barrier. Remaining required work
         // is still joined before final delivery, not added to that subset.
         const subset=this.store.getSetting('waitSubset:'+turnId);
-        if (pending.length && !subset) {
-          // Keep each background call together. Other calls can advance before
-          // this one finishes. Explicit waits still select their own barrier.
-          const explicit = this.store.listWaitGroups({taskId:parent.taskId, originTurnId:turnId, status:'collecting'}).length > 0;
-          const batches = new Map<string | undefined, StoredTask[]>();
-          for (const child of pending) {
-            const id = explicit ? undefined : child.helper?.batchId;
-            const batch = batches.get(id);
-            if (batch) batch.push(child);
-            else batches.set(id, [child]);
-          }
-          for (const children of batches.values()) this.join(parent, turnId, children, !explicit);
-        }
+        if (!subset) for (const child of pending) this.join(parent,turnId,[child],true);
         if (pending.length && subset) read=undefined; // unseen required work must still rejoin
         if (subset) this.store.setSetting('waitSubset:'+turnId,undefined);
       }
@@ -310,8 +257,9 @@ export class WaitGroupEngine {
     });
   }
 
-  pauseTask(actorKey: ActorKey, commandId: string, taskId: string): { readonly replayed: boolean; readonly paused: boolean } {
-    const { replayed, result } = command(this.store, actorKey, commandId, 'task.pause', { taskId }, () => {
+  pauseTask(actorKey: ActorKey, commandId: string, taskId: string, mode='finish'): { readonly replayed: boolean; readonly paused: boolean } {
+    const { replayed, result } = command(this.store, actorKey, commandId, 'task.pause', { taskId, mode }, () => {
+      this.store.setSetting('drainTask:'+taskId,mode==='drain'||undefined);
       const task = required(this.store.getTask(taskId), 'Task', taskId);
       if (task.status === 'paused') {
         this.store.setSetting('userPaused:'+taskId,true);
@@ -339,36 +287,6 @@ export class WaitGroupEngine {
   ): { readonly replayed: boolean; readonly evaluations: WaitGroupEvaluationResult[] } {
     const { replayed, result } = command(this.store, actorKey, commandId, 'task.unpause', { taskId }, () => {
       const task = required(this.store.getTask(taskId), 'Task', taskId);
-      if (task.status==='failed' && !task.helper && actorKey.startsWith('user:')) {
-        const {store} = this;
-        const recovery = interruptedOwner(store,task.waveId);
-        if (!recovery || recovery.owner.taskId!==taskId)
-          conflict('TASK_NOT_RESUMABLE','仅可接续因成员执行中断、已确认停止的负责人任务');
-        const failures = recovery.failed.map(child=>{
-          store.updateTask(child.taskId,{helper:{...child.helper!,replacement:'pending'}});
-          for (const d of store.listDependencies({targetTaskId:child.taskId}))
-            if (d.requesterTaskId===taskId && d.stage==='requested') store.updateDependency(d.requestId,{stage:'rejected'});
-          return {taskId:child.taskId,agent:child.assignee,action:child.helper!.action,
-            reason:store.getSetting<string>('turnError:'+child.taskId) ?? '引擎中断，原版本未保存具体原因，按受限处理'};
-        });
-        // Reactivate only this goal's retired members. Keep their original
-        // bindings and rotate identities. No child is scheduled by this action.
-        const assigned = new Set(store.listTasks({waveId:task.waveId}).map(t=>t.assignee));
-        for (const p of store.listPrincipals()) {
-          if (!assigned.has(p.agentId)) continue;
-          if (p.active || p.tenure!=='ephemeral' || p.ownerWaveId!==task.waveId) continue;
-          store.upsertPrincipal({...p,generation:p.generation+1});
-        }
-        store.setSetting('userPaused:'+taskId,undefined);
-        store.setSetting('nextStep:'+taskId,'接续原目标，核对已经完成的工作和仍缺少的交付。');
-        store.updateWave(task.waveId,{status:'running'});
-        store.appendEvent('wave.status_changed',{waveId:task.waveId,previousStatus:'failed',status:'running'});
-        // The user goes on: what failed the old turns, such as a reconciliation that was aborted, is settled.
-        store.setSetting('branchFailed:'+taskId,undefined);
-        store.updateTask(taskId,{status:'ready'});
-        store.appendEvent('task.owner_resumed',{taskId,waveId:task.waveId,failures});
-        return store.listWaitGroups({taskId,status:'collecting'}).map(g=>this.evaluateWaitGroup(g.waitGroupId));
-      }
       // Only an explicit resume may reopen a root whose required replies arrived
       // after its last turn. Adopt existing results without rerunning their authors.
       if (task.status === 'succeeded' && !task.helper && this.store.getWave(task.waveId)?.status === 'succeeded') {
@@ -388,6 +306,7 @@ export class WaitGroupEngine {
         return [];
       }
       if (task.status !== 'paused') return [];
+      this.store.setSetting('drainTask:'+taskId,undefined);
       const held=checkpoint(this.store,taskId);
       const individual=this.store.getSetting('userPaused:'+taskId);
       this.store.setSetting('userPaused:'+taskId,undefined);
@@ -437,7 +356,7 @@ export class WaitGroupEngine {
               restoredStatus = hasQueuedResume || wasUndispatchedRollback ? 'ready' : 'failed';
             }
             else if (latestAttempt.status === 'cancelled') restoredStatus = 'cancelled';
-            else if (latestAttempt.status === 'succeeded') restoredStatus = 'awaiting_review';
+            else if (latestAttempt.status === 'succeeded') restoredStatus = 'failed';
             else if (latestAttempt.status === 'needs_reconciliation') restoredStatus = 'needs_reconciliation';
           }
         }
@@ -540,23 +459,11 @@ export class WaitGroupEngine {
         const target = dep.targetTaskId && store.getTask(dep.targetTaskId);
         if (open(dep) && target && !TERMINAL_FAILED_TASK_STATUSES.has(target.status)) continue;
         const waitGroup = store.updateWaitGroup(waitGroupId,{status:'unreachable',unreachableReason:'branch_failed'});
-        // An owner in the middle of a turn keeps its tools until the turn ends. The dispatcher then keeps
-        // its answer and settles the task as failed. Failed at once, its answer was lost.
-        const attempt = store.listAttempts(task.taskId).at(-1);
-        // A turn whose end is not known yet settles through reconciliation; the wave driver fails it afterwards.
-        if (((task.status==='running' || (task.status==='paused' && task.prePauseStatus==='running')) && attempt?.status==='running') ||
-            (task.status==='needs_reconciliation' && attempt))
-          store.setSetting('branchFailed:'+task.taskId,{attemptId:attempt!.attemptId,revision:task.revision,waitGroupId});
-        else if (!TERMINAL_FAILED_TASK_STATUSES.has(task.status) && !['succeeded','needs_reconciliation'].includes(task.status)) {
-          // Nothing waits for its questions any more.
-          for (const ui of store.listUserInputs({taskId:task.taskId,status:'pending'})) store.expireOrCancelUserInput(ui.inputId,'cancelled');
-          store.updateTask(task.taskId,{status:'failed'});
-        }
         store.appendEvent('wait_group.unreachable',{waitGroupId,taskId:task.taskId,reason:'branch_failed',adoptedCount});
         return {waitGroup, adoptedCount};
       }
       if (!wg.originTurnEnded || answered!==deps.length ||
-          !['waiting_dependency','running','awaiting_review','ready'].includes(task.status) ||
+          !['waiting_dependency','running','ready'].includes(task.status) ||
           findResumeTargetsInvalidation(store,{requesterTaskId:task.taskId})) return current;
       const waitGroup = store.updateWaitGroup(waitGroupId,{status:'satisfied'});
       const {intent} = store.insertUniqueResumeIntent(fields(wg,'taskId','waitGroupId','taskRevision'));

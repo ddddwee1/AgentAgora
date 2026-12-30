@@ -150,7 +150,7 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
         ws, user, actor, 'web-' + method, router, () => {}, () => {});
       expect(() => call('task.inspect', { taskId })).toThrow(/本机/);
       expect(() => call('task.reference', { taskId, key: 'other' })).toThrow();
-      expect(() => call('task.unpause', { taskId })).toThrow(/本机/);
+      expect(() => call('task.confirm_stopped', { taskId })).toThrow(/本机/);
       const panel = call('task.panel', { taskId }) as { interrupted: { intentId: string }[] };
       expect(panel).not.toHaveProperty('private');
       expect(panel.interrupted.map((i) => i.intentId)).toEqual([ei.intentId]);
@@ -161,21 +161,21 @@ describe('M2 Daemon Multi-Workspace Concurrency Order-Independence', () => {
     expect(resumed).toBe(0);
 
     const cli = formatUserActorKey('cli');
-    const confirm = (commandId: string) => routeWorkspace({ id: 300, method: 'task.unpause', params: { taskId } } as never,
+    const confirm = (commandId: string) => routeWorkspace({ id: 300, method: 'task.confirm_stopped', params: { taskId } } as never,
       ws, user, cli, commandId, router, () => {}, () => {}) as Promise<{ taskId: string; status: string }>;
     // Nothing had reached the engine: the task keeps its revision, and the resume and the message are handed over again.
-    await expect(confirm('cmd-confirm')).resolves.toEqual({ taskId, status: 'ready' });
+    await expect(confirm('cmd-confirm')).resolves.toEqual({ taskId, status: 'paused' });
     expect(ws.store.getExecutionIntent(ei.intentId)?.status).toBe('reconciled');
     expect(ws.lockManager.inspect(rootDir)).toBeNull();
-    expect(ws.store.getTask(taskId)).toMatchObject({ status: 'ready', revision: 1 });
+    expect(ws.store.getTask(taskId)).toMatchObject({ status: 'paused', revision: 1 });
     expect(ws.store.getResumeIntent(ri.intentId)).toMatchObject({ status: 'queued', taskRevision: 1 });
     expect(ws.store.getInboxDelivery(msg.message.messageId, 'w1')).toMatchObject({ status: 'queued', turnLease: null });
     const settled = ws.store.listEventsAfter(previousSeq).filter((e) => e.eventType === 'reconciliation.completed');
     expect(settled.map((e) => e.payload)).toEqual([expect.objectContaining({ intentId: ei.intentId, taskId, again: true, actorKey: cli })]);
-    expect(resumed).toBe(1);
+    expect(resumed).toBe(0);
     // The same command answers as before and starts nothing again. Nothing is left to confirm.
-    await expect(confirm('cmd-confirm')).resolves.toEqual({ taskId, status: 'ready' });
-    expect(resumed).toBe(1);
+    await expect(confirm('cmd-confirm')).resolves.toEqual({ taskId, status: 'paused' });
+    expect(resumed).toBe(0);
     await expect(ws.reconciliationManager.confirmStopped(cli, 'cmd-direct', taskId)).rejects.toThrow(/NOTHING_TO_CONFIRM|没有待确认/);
     expect(ws.store.listEventsAfter(previousSeq).filter((e) => e.eventType === 'reconciliation.completed')).toHaveLength(1);
   });

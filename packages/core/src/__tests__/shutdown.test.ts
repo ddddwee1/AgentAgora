@@ -3,7 +3,6 @@
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { completionLine } from '../runtime/turn-stream.js';
 import { addWorker, makeGitWorkspace } from './reliability-fixtures.js';
 import { slowGit } from './slow-git.js';
 
@@ -23,7 +22,7 @@ function workspace(opens = 0) {
     if (agent === 'long') { while (!turn.isCancelled()) await sleep(20); return; }
     const taskId = env.org.getActiveExecutionContextForAgent(agent)?.taskId;
     turn.emit({ type: 'turn.completed', hostSessionId: turn.hostSessionId, turnId: turn.turnId,
-      finalText: 'report' + (taskId ? '\n' + completionLine(taskId) : ''), timestamp: Date.now() });
+      finalText: 'report', report:taskId?{}:undefined, timestamp: Date.now() });
   });
   addWorker(org, 'a');
   // The fixture stops the workspace once more at the end. The store closes once.

@@ -82,7 +82,7 @@ function goalSummaries(tasks:readonly Task[]) {
   }
   return [...groups.values()].map(group=>{
     const summary=goalOverview(group)!;
-    return {...summary,attention:group.filter(t=>t.attention || ['awaiting_review','awaiting_human'].includes(t.status)).map(t=>t.taskId),
+    return {...summary,attention:group.filter(t=>t.attention || ['awaiting_human'].includes(t.status)).map(t=>t.taskId),
       criteria:group.find(t=>t.taskId===summary.rootId)?.acceptanceCriteria?.slice(0,256)};
   }).sort((a,b)=>Number(b.open)-Number(a.open)||b.updated-a.updated);
 }

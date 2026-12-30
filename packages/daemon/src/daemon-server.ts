@@ -429,7 +429,7 @@ export class AgoraDaemonServer {
       const workspaceId = String(p.workspaceId ?? [...this.workspaces.keys()][0] ?? '');
       if (req.method === 'daemon.stop') {
         if (!this.options.onStop) throw new Error('Externally managed daemon');
-        if ([...this.workspaces.values()].some(w => w.store.listPrincipals().some(a => w.isAgentBusy(a.agentId)))) {
+        if ([...this.workspaces.values()].some(w => w.jobs.busy || w.store.listPrincipals().some(a => w.isAgentBusy(a.agentId)))) {
           throw new Error('Daemon has active turns. Cancel or wait for them to finish.');
         }
         if (this.staged || this.drainId || p.upgradeId) {

@@ -31,7 +31,7 @@ function fixture(onTurn:(id:string, call:Call, prompt:string, cancelled:()=>bool
       return;
     }
     turns.push(id);
-    const call: Call = (action, options) => router.callTool(token,action==='context'?'agora_context':['write','read'].includes(action)?'agora_board':'agora_collaborate',action==='context'?options:{action,...options});
+    const call: Call = (action, options) => router.callTool(token,action==='context'?'agora_context':['write','read'].includes(action)?'agora_board':'agora_collaborate',action==='context'?options:{action,...(['delegate','review'].includes(action)?{required:true}:{}),...options});
     try { await onTurn(id,call,c.prompt,c.isCancelled); }
     catch (e) { errors.push(e); throw e; }
     if (c.isCancelled()) return;
@@ -157,7 +157,7 @@ it('lets a reviewer hand out experiments but no work in the repository, with one
   expect(result).toMatchObject({status:'succeeded'});
   expect(a.turns).toEqual(['chief','main/a','main/b','main/a','chief']);
   expect(a.org.store.listTasks().find(t=>t.assignee==='main/b')).toMatchObject({repoWrite:false,targetDir:null});
-  expect(a.org.store.listPrincipals().filter(p=>p.active && p.tenure==='ephemeral')).toEqual([]);
+  expect(a.org.store.getPrincipal('main/b')?.active).toBe(true);
 });
 
 it('leaves model assignment to the structured choice even if a different model was mentioned', async () => {
@@ -187,63 +187,6 @@ it('keeps a failed suggestion that a conversation asked for in the receipt witho
   expect(commandReceipt(['auto'],JSON.stringify(result))).toContain('可选协作 · 失败');
 });
 
-it.each([true,false])('returns a stopped required helper to the owner without replaying it, follow-up=%s',async follow=>{
-  let count=0;
-  const a=fixture((id,call,prompt)=>{
-    if(id==='main/one' && prompt.includes('original task'))throw new Error('provider interrupted');
-    if(id!=='chief')return;
-    if(++count===1){
-      call('delegate',{agent:'one',text:'original task',wait:false});
-      call('delegate',{agent:'two',text:'other task',wait:false});
-    } else if(count===2){
-      expect(prompt).toContain('成员本轮中断');
-      expect(prompt).toContain('main/one');
-      expect(prompt).toContain('main/two');
-      expect(()=>call('delegate',{agent:'one',text:'original task'})).toThrow(/重放/);
-      const taskIds=[a.org.store.listTasks({status:'failed'})[0]!.taskId];
-      expect(()=>call('delegate',{agent:'two',text:'different member',taskIds})).toThrow(/原成员/);
-      if(follow)call('delegate',{agent:'one',text:'independent validation',taskIds});
-      else call('delegate',{agent:'one',text:'unrelated result'});
-    }
-  });
-  const result=await a.run('coordinate') as {waveId:string;resumeOwner:string};
-  const {org:{store,waitGroupEngine:wg}}=a;
-  const [chief,one,two]=store.listTasks();
-  expect(result).toMatchObject({status:'failed',resumeOwner:chief!.taskId});
-  expect(a.org.buildWorkspaceSnapshot('tui').tasks[0]!.resumeOwner).toBe(true);
-  expect(one!.status).toBe('failed');
-  expect(two!.status).toBe('succeeded');
-  const previous=store.getPrincipal('main/one')!;
-  expect(previous.active).toBe(false);
-  expect(await a.user.run(result.waveId)).toMatchObject({status:'failed'});
-  const n=a.turns.length;
-  const intent=store.listExecutionIntents({taskId:one!.taskId})[0]!;
-  store.updateExecutionIntent(intent.intentId,{stopEvidence:'unknown'});
-  expect(()=>wg.unpauseTask('user:local','unsafe',result.resumeOwner)).toThrow(/确认停止/);
-  store.updateExecutionIntent(intent.intentId,{stopEvidence:'stopped_clean'});
-  wg.unpauseTask('user:local','resume',result.resumeOwner);
-  expect(wg.unpauseTask('user:local','resume',result.resumeOwner).replayed).toBe(true);
-  expect(store.getPrincipal('main/one')!.generation).toBeGreaterThan(previous.generation);
-  expect(store.listTasks({status:'ready'}).map(t=>t.assignee)).toEqual(['chief']);
-  const end=await a.user.run(result.waveId);
-  expect(a.errors.map(e=>(e as Error).message)).toEqual(['provider interrupted']);
-  expect(end).toMatchObject({status:follow?'succeeded':'failed'});
-  expect(a.turns.slice(n)).toEqual(['chief','main/one','chief']);
-  expect(store.getTask(one!.taskId)?.status).toBe('failed');
-  expect(store.listArtifacts(one!.taskId)).toHaveLength(0);
-  expect(store.listAttempts(two!.taskId)).toHaveLength(1);
-  expect(store.listPrincipals().some(p=>p.active&&p.tenure==='ephemeral')).toBe(false);
-});
-
-it('fails the waiting parent if a mandatory advisor fails', async () => {
-  const a=fixture((id,call) => {
-    if (id !== 'chief') throw new Error('required opinion unavailable');
-    call('review',{agent:'advisor',text:'required opinion',required:true});
-  });
-  expect(await a.run('obtain approval')).toMatchObject({status:'failed'});
-  expect(a.turns).toEqual(['chief','main/advisor']);
-  expect(a.org.store.listTasks().map(t=>t.status)).toEqual(['failed','failed']);
-});
 
 it('resolves a model-only invite and returns the same member without an extra setup turn', async () => {
   const a = fixture((id,call,prompt) => {
@@ -266,7 +209,8 @@ it('lets a delegated coordinator reach a sibling and send a suggestion upstream'
       return;
     }
     if (id==='chief') {
-      call('delegate',{members:[{id:'lead',text:'coordinate'},{id:'peer',text:'research'}],text:'split'});
+      const {taskIds}=call('delegate',{members:[{id:'lead',text:'coordinate'},{id:'peer',text:'research'}],text:'split'}) as {taskIds:string[]};
+      call('wait',{taskIds});
     } else if(id==='main/lead') {
       call('message',{agent:'chief',text:'suggest scope'});
       call('review',{agent:'peer',text:'one more question'});
@@ -319,12 +263,12 @@ it('works in the project during a conversation, and names the directories that a
   expect(a.org.store.listDirectoryLocks()).toEqual([]);
 });
 
-it.each([true,false])('answers a question from a conversation while a member writes in the same directory, without a lock of its own (wait=%s)',async wait=>{
+it('handles a review while another member writes',async()=>{
   let release!:()=>void, question='';
   const gate=new Promise<void>(ok=>{release=ok;});
   const a=fixture((id,call,prompt)=>{
     if (id==='main/writer') return gate;
-    if (id==='chief') return prompt.includes('acceptedResults=') ? undefined : call('review',{agent:'main/critic',text:'is this right?',wait});
+    if (id==='chief') return prompt.includes('acceptedResults=') ? undefined : call('review',{agent:'main/critic',text:'is this right?'});
     question=prompt;
     expect(a.org.store.listDirectoryLocks().map(l=>l.holderAgentId)).toEqual(['main/writer']);
   },{members:['main/writer','main/critic']},3);
@@ -558,37 +502,6 @@ it('delivers a human correction only to the addressed member',async()=>{
   expect(a.org.store.listInboxDeliveries().map(d=>d.recipientAgentId)).toEqual(['main/a']);
 });
 
-it('resumes each required background batch as a unit while a separate batch is still working',async()=>{
-  let reviews=0;
-  const reports:string[][]=[];
-  const a=fixture(async(id,call,prompt)=>{
-    if(id==='chief') {
-      const received=['one','two','three','four','reviewer'].filter(agent=>prompt.includes('done by main/'+agent));
-      reports.push(received);
-      if (reports.length===1) {
-        for(const pair of [['one','two'],['three','four']])
-          expect(call('delegate',{members:pair.map(id=>({id})),text:'work'})).toMatchObject({waiting:false});
-      } else if (reports.length===2) {
-        expect(received).toEqual(['one','two']);
-        call('review',{agent:'reviewer',text:'check first pair',required:true});
-      } else if (reports.length===3) {
-        expect(received).toContain('reviewer');
-        reviews++;
-      }
-    } else if (id==='main/three' || id==='main/four') {
-      await vi.waitFor(()=>expect(reviews).toBe(1),{timeout:2000});
-      const owner=a.org.store.listTasks().find(t=>t.assignee==='chief')!;
-      expect(a.org.store.listArtifacts(owner.taskId)).toHaveLength(0);
-    }
-  },undefined,4);
-  const result=await a.run('review two teams independently');
-  expect(a.errors).toEqual([]);
-  expect(result).toMatchObject({status:'succeeded'});
-  expect(reports).toHaveLength(4);
-  expect(reports[3]).toEqual(expect.arrayContaining(['three','four']));
-  expect(a.org.store.listDependencies().every(d=>d.stage==='adopted')).toBe(true);
-});
-
 it.each([['also while a new review is pending',true],['with nothing else pending',false]])('delivers a background batch that finished during the owner turn, %s',async(_,review)=>{
   let sent=false, received=false;
   const a=fixture(async(id,call,prompt)=>{
@@ -596,7 +509,7 @@ it.each([['also while a new review is pending',true],['with nothing else pending
     if (id==='main/reviewer') await vi.waitFor(()=>expect(received).toBe(true));
     if (id!=='chief')return;
     if (!prompt.includes('acceptedResults=')) {
-      for (const agent of ['one','two']) call('delegate',{agent,text:'work',wait:false});
+      for (const agent of ['one','two']) call('delegate',{agent,text:'work'});
     } else if (prompt.includes('done by main/two')) {
       received=true;
     } else if (prompt.includes('done by main/one')) {
@@ -630,7 +543,7 @@ it('combines completed background batches into one owner turn',async()=>{
   const a=fixture(async(id,call,prompt)=>{
     if(id!=='chief')return;
     if(!prompt.includes('acceptedResults=')){
-      for(const agent of ['one','two'])call('delegate',{agent,text:'work',wait:false});
+      for(const agent of ['one','two'])call('delegate',{agent,text:'work'});
       await vi.waitFor(()=>expect(a.org.store.listTasks().filter(t=>t.status==='succeeded')).toHaveLength(2));
     }else{
       expect(prompt).toContain('done by main/one');
@@ -646,7 +559,7 @@ it('respects an explicit wait across required background batches',async()=>{
   const a=fixture((id,call,prompt)=>{
     if(id!=='chief')return;
     if(!prompt.includes('acceptedResults=')){
-      for(const agent of ['one','two'])call('delegate',{agent,text:'work',wait:false});
+      for(const agent of ['one','two'])call('delegate',{agent,text:'work'});
       call('wait',{});
     }else{
       expect(prompt).toContain('done by main/one');
@@ -664,7 +577,10 @@ it('continues the main branch once while a separate member waits for the user',a
   const a=fixture((id,call,prompt)=>{
     if (id==='chief') {
       owner++;
-      if (owner===1) call('delegate',{members:[{id:'lab'},{id:'one'},{id:'two'}],text:'probe',wait:false});
+      if (owner===1) {
+        const {taskIds}=call('delegate',{members:[{id:'lab'},{id:'one'},{id:'two'}],text:'probe'}) as {taskIds:string[]};
+        call('wait',{taskIds:taskIds.slice(1)});
+      }
       if (owner===2) {
         expect(prompt).toContain('done by main/one');
         expect(prompt).toContain('done by main/two');
@@ -692,7 +608,7 @@ it('routes an active peer note exactly once after commit and never labels it use
   let live=false;
   const a=fixture(async(id,call,prompt)=>{
     if(id==='chief'&&!prompt.includes('acceptedResults=')){
-      call('delegate',{members:[{id:'a'},{id:'b'}],text:'probe',wait:false,repoWrite:false});
+      call('delegate',{members:[{id:'a'},{id:'b'}],text:'probe',repoWrite:false});
     }else if(id==='main/a'){
       await vi.waitFor(()=>expect(live).toBe(true));
       const args={agent:'b',text:'adjust columns',commandId:'same-note'};
@@ -701,7 +617,7 @@ it('routes an active peer note exactly once after commit and never labels it use
     }else if(id==='main/b'){
       live=true;
       await vi.waitFor(()=>expect(steer).toHaveBeenCalledTimes(1));
-      expect(a.org.store.listDirectoryLocks()).toEqual([]);
+      expect(a.org.store.listDirectoryLocks().filter(l=>l.holderAgentId!=='chief')).toEqual([]);
     }
   },undefined,2);
   const steer=vi.spyOn(a.mock,'steerTurn');
@@ -718,7 +634,7 @@ it('routes an active peer note exactly once after commit and never labels it use
 it.each(['whole','paged','gap'])('only skips another summary after a complete %s read and confirmation',async mode=>{
   const a=fixture(async(id,call,prompt)=>{
     if(id!=='chief'||prompt.includes('acceptedResults='))return;
-    const {taskIds}=call('review',{agent:'one',required:true,wait:false,text:'review'}) as {taskIds:string[]};
+    const {taskIds}=call('review',{agent:'one',required:true,text:'review'}) as {taskIds:string[]};
     await vi.waitFor(()=>expect(a.org.store.getTask(taskIds[0]!)?.status).toBe('succeeded'));
     const {results}=call('context',{view:'results'}) as {results:{evidenceRef:string}[]};
     const evidenceRef=results[0]!.evidenceRef;
@@ -734,33 +650,6 @@ it.each(['whole','paged','gap'])('only skips another summary after a complete %s
   expect(a.turns).toEqual(['chief','main/one',...(mode==='gap'?['chief']:[])]);
   expect(a.org.store.listWaitGroups()).toMatchObject([{status:'satisfied'}]);
   expect(a.org.store.listResumeIntents()).toHaveLength(mode==='gap'?1:0);
-});
-
-it('keeps a successful sibling file available until the recovered goal settles',async()=>{
-  let path='', owner=0;
-  const a=fixture(async(id,call,prompt)=>{
-    if(id==='chief'){
-      owner++;
-      if(owner===1)call('delegate',{members:[{id:'build'},{id:'reviewer'}],text:'first',repoWrite:false});
-      if(owner===2){
-        expect(call('context',{view:'results'})).toMatchObject({builds:[{path}]});
-        expect(readFileSync(path,'utf8')).toBe('report');
-        const taskIds=[a.org.store.listTasks({status:'failed'})[0]!.taskId];
-        call('delegate',{agent:'reviewer',text:'verify published evidence',repoWrite:false,taskIds});
-      }
-    } else if(id==='main/build'){
-      const cwd=open.mock.calls.find(([o])=>o.principal.agentId===id)![0].cwd;
-      writeFileSync(join(cwd,'report.txt'),'report');
-      path=(await call('write',{file:'report.txt',versionRef:'one'}) as {path:string}).path;
-    } else if(prompt.includes('first'))throw new Error('stopped');
-  });
-  const open=vi.spyOn(a.mock,'openSession');
-  const r=await a.run('recover evidence') as {waveId:string;resumeOwner:string};
-  expect(existsSync(path)).toBe(true);
-  a.org.waitGroupEngine.unpauseTask('user:local','resume',r.resumeOwner);
-  expect(await a.user.run(r.waveId)).toMatchObject({status:'succeeded'});
-  expect(existsSync(path)).toBe(false);
-  expect(a.errors.map(e=>(e as Error).message)).toEqual(['stopped']);
 });
 
 it('versioned build copy is reusable across siblings but cleaned at goal completion',async()=>{
@@ -841,7 +730,7 @@ it('allows a live owner to answer a helper by a message without a second owner t
   const action='message';
   const a=fixture(async(id,call,prompt)=>{
     if(id==='chief' && a.turns.length===1) {
-      const {taskIds}=call('delegate',{agent:'a',wait:false,text:'adjust'}) as {taskIds:string[]};
+      const {taskIds}=call('delegate',{agent:'a',text:'adjust'}) as {taskIds:string[]};
       await vi.waitFor(()=>expect(steer).toHaveBeenCalledTimes(1));
       expect(steer.mock.calls[0]![2]).toContain('which setting?');
       expect(call(action,{taskIds,text:'use blue'})).toMatchObject({answered:taskIds[0]});
@@ -883,7 +772,7 @@ it('keeps a rejected peer steer queued and refuses to deliver it to an unrelated
     scopes:['project:main'],waveId:'other',turnLease:'next',leaseAttemptId:'next'})).toHaveLength(0);
 });
 
-it.each(['snapshot','legacy'] as const)('continues a Chief assignment across goals with only its own report and original model (%s)',async mode=>{
+it('continues a Chief assignment across goals with only its own report and original model',async()=>{
   let original='',other='',ref='',child='',round=0;
   const a=fixture((id,call,prompt)=>{
     if(id==='chief'){
@@ -927,8 +816,7 @@ it.each(['snapshot','legacy'] as const)('continues a Chief assignment across goa
   const report=store.listArtifacts(original)[0]!;
   ref=report.artifactId;
   expect(store.deliveryModel(report.attemptId)).toMatchObject({engineKind:'agy-acp',effort:'xhigh'});
-  if (mode==='legacy') store.setSetting('attemptModel:'+report.attemptId,undefined);
-  // Another incarnation of the same name is bound to the default engine.
+  // Unrelated work by this member must not replace the original report.
   round=1;
   expect(await a.assign('runner','unrelated','rename')).toMatchObject({status:'succeeded'});
   round=2;

@@ -17,8 +17,8 @@ export interface CliIo {
 export const help = `AgentAgora · agora [--workspace <id>] [--no-mouse] [--self-dev]   Open the TUI. There, /status is agora status
   auto "message" [--no-repo-write]        Tell Chief. --no-repo-write keeps the work out of the project
   answer <input> "reply"                  Answer a question from a member
-  status [<wave>|<task>]                  Workspace, goal or task
-  pause|resume|cancel <wave>|<task>       pause requests wrap-up. Use --drain to gate dispatch or --interrupt to stop the turn
+  status [<wave>|<task>]                  Workspace, goal or task | jobs [<job> <exit evidence>]
+  pause|resume|cancel <wave>|<task>       pause [--drain | --interrupt] | confirm-stopped <task>
   commit [<file>... --message "summary"]  Without files, show the changes
   model [catalog [--refresh]]             Members and engine presets, or what the engines offer
   model set <agent> <adapter> <model> [--effort <level>] | model set <agent> preset
@@ -32,18 +32,14 @@ export const help = `AgentAgora · agora [--workspace <id>] [--no-mouse] [--self
   An unknown option stops the command. Quote a message that contains --words, or put it after a lone --
 `;
 
-type Result = { resumeOwner?: string; status?: string; messageId?: string; startupError?: string; turnError?: string; deliveries?: { status: string; replacedBy?: string; assessment?:string[]; startupError?: string; turnError?: string }[]; missingDeliveries?: string[]; exitCode?: number; modelRequests?: ModelHold[]; waveId?: string; answer?: string; reason?: string };
+type Result = { status?: string; messageId?: string; startupError?: string; turnError?: string; deliveries?: { status: string; replacedBy?: string; assessment?:string[]; startupError?: string; turnError?: string }[]; exitCode?: number; modelRequests?: ModelHold[]; waveId?: string; answer?: string; reason?: string };
 export function showResult(io: CliIo, result: Result, json: boolean) {
   if (!result) { io.stdout('null\n'); return 0; }
   io.onResult?.(result);
-  for (const taskId of result.missingDeliveries ?? [])
-    io.stderr('缺少交付物。核对工作区改动后可执行 agora resume ' + taskId + '\n');
   for (const hold of result.modelRequests ?? []) {
     io.stderr(hold.message + '\n' + 'agora model set ' + hold.agentId + ' <adapter> <model>' +
       (hold.waveId ? '  →  agora resume ' + hold.waveId : '') + '\n');
   }
-  if (result.resumeOwner && !json)
-    io.stderr('只接续负责人，保留已交付结果。执行 agora resume '+result.resumeOwner+'\n');
   if (result.reason === 'no_tasks') io.stderr('Chief 未派发任何任务，本次执行未完成。\n');
   io.stdout(!json && result.answer ? result.answer + '\n' : JSON.stringify(result, null, 2) + '\n');
   return result.exitCode ?? 0;
@@ -76,6 +72,12 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
       });
       return output('workspace.submit', { text: args.slice(1).join(' '), ...(flags['no-repo-write'] && {repoWrite:false}) });
     }
+    case 'confirm-stopped':
+      if(!action?.startsWith('archive-') && kind()!=='task')throw new Error('请指定任务编号');
+      return output('task.confirm_stopped',{taskId:action});
+    case 'jobs':
+      if(action && !id)throw new Error('jobs [<作业编号> <外部作业已停止的依据>]');
+      return output('job.status', action?{jobId:action,text:args.slice(2).join(' ')}:{});
     case 'pause': {
       if (flags.drain && flags.interrupt) throw new Error('只可选择 --drain 或 --interrupt 其中一项');
       const mode=flags.interrupt?'interrupt':flags.drain?'drain':'finish';

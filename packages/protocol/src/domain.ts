@@ -33,7 +33,6 @@ export const TaskStatusSchema = z.enum([
   'running',
   'waiting_dependency',
   'awaiting_human',
-  'awaiting_review',
   'paused',
   'needs_reconciliation',
   'succeeded',
@@ -57,8 +56,7 @@ export const WorkProgressSchema = z.object({
 export type WorkProgress = z.infer<typeof WorkProgressSchema>;
 
 // What the author of a report says about the work.
-export const AssessmentSchema = z.enum(['passed','failed','unverified','deferred']);
-export type Assessment = z.infer<typeof AssessmentSchema>;
+import { AssessmentSchema } from './adapter.js';
 export const ResourceSchema = z.object({
   name: z.string().trim().min(1).max(64).regex(/^[\p{L}\p{N}][\p{L}\p{N}_.:-]*$/u),
   access: z.enum(['shared','exclusive']).default('exclusive'),
@@ -128,7 +126,6 @@ export const TaskSchema = z.object({
   turnError: z.string().optional(),
   // Codex refused the work and another engine did it.
   engineSwitch: z.object({ from: z.string(), to: z.string() }).optional(),
-  resumeOwner: z.boolean().optional(),
   replacedBy: z.string().optional(),
   interrupted: z.boolean().optional(),
   coverageReason: z.string().optional(),

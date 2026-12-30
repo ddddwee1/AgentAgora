@@ -211,12 +211,12 @@ for (const box of [$('modal'), $('confirm')]) {
 // ── Static Maps & Formatters ─────────────────────────────────────────────────
 const TASK_LABELS = {
   pending: '排队中', ready: '已派单', running: '执行中', waiting_dependency: '等待协作',
-  awaiting_human: '等答复', awaiting_review: '待补交付', paused: '已暂停', needs_reconciliation: '待确认停止',
+  awaiting_human: '等答复', paused: '已暂停', needs_reconciliation: '待确认停止',
   succeeded: '已交付', failed: '失败', timed_out: '已超时',
   cancelled: '已取消',
 };
 const taskLabel = (task) => task.status === 'ready' && task.queueReason ? '排队中' : task.statusLabel ?? TASK_LABELS[task.status];
-const ACTIVE_STATUSES = new Set(['running', 'awaiting_human', 'ready', 'pending', 'waiting_dependency', 'awaiting_review']);
+const ACTIVE_STATUSES = new Set(['running', 'awaiting_human', 'ready', 'pending', 'waiting_dependency']);
 const TURN_EVENTS = { failed: '本轮失败', cancelled: '已取消' };
 const STAGE_NAMES = {
   build: '构建', test: '测试', package: '打包', stage: '验证镜像', publish: '发布代码', drain: '等待轮次结束',
@@ -1325,7 +1325,6 @@ function taskPage(task, back) {
       fact('资源', task.resource && [task.resource.names?.join('、') ?? task.resource.name, task.resource.access === 'shared' ? '共享' : '独占', task.resource.held ? '占用中' : '未占用'].join(' · ')),
       fact('本地复审', task.localPassed ? '本地已通过，仍有未验证项' : task.coverageLocal ? '本地问题已关闭，整体验收见后续报告' : ''),
       fact(task.interrupted ? '补交依据' : '复审依据', task.coverageReason),
-      fact('接续', task.resumeOwner && '只唤醒负责人，保留已交付结果'),
       fact('编号', el('code', '', task.taskId + ' · ' + task.waveId)),
     ]))),
     usageView(task.progress),
@@ -1334,13 +1333,11 @@ function taskPage(task, back) {
     keyed('actions', div('actions', ...present([
       question && keyed('answer', button('回答问题', () => openReply(question, here), 'primary')),
       task.deliveryState && keyed('report', button('查看交付', () => showReport(task, here), question ? 'secondary' : 'primary')),
-      task.resumeOwner && keyed('continue', confirmBtn('接续原目标', '接续原目标', task.title, () => action(['resume', task.taskId], task.assignee), 'primary', undefined, '接续')),
       resumeButton(task, goal),
       member && keyed('add', button('补充要求', () => { if (selectAgent(task.assignee)) compose('auto'); }, 'secondary')),
       keyed('changes', button('目录改动', () => showChanges(task.assignee, here), 'secondary')),
       task.goalControl?.paused && goalButton(goal),
       ...(ACTIVE_STATUSES.has(task.status) ? [keyed('pause', command('暂停', 'pause', 'secondary')), keyed('cancel', command('取消任务', 'cancel', 'secondary danger'))] : []),
-      task.status === 'awaiting_review' && cancelGoalButton(goal),
     ]))),
     executionHistory(task),
   ]);
@@ -1454,11 +1451,10 @@ function executionBoard(goal,rows) {
       p('验收 · '+(target.acceptanceCriteria||'未指定'),'muted'),
       live&&p((isQuiet(live)?'无新进展，尚无结束回执 · 上次 ':'')+live.phase+' · '+ago(live.at)+'更新',isQuiet(live)?'warn':''),
       target.steerPending&&p('插话送达待确认，避免重复发送。','warn'),
-      target.status==='awaiting_review'&&p(riskLabel(target),'warn'),
       target.turnError&&p(target.turnError,'warn'),
       target.summary&&p(target.summary.slice(0,320),'execSummary'),
-      div('actions',target.status==='awaiting_review'&&resumeButton(target,goal),
-        button('任务详情',()=>openTask(target),target.status==='awaiting_review'?'secondary':'primary'),
+      div('actions',
+        button('任务详情',()=>openTask(target),'primary'),
         button('与 '+name(target.assignee)+' 对话',()=>selectAgent(target.assignee),'secondary'),
         target.deliveryState&&button('查看交付',()=>showReport(target),'secondary'),
         button('目录改动',()=>showChanges(target.assignee),'secondary')),
@@ -1571,7 +1567,8 @@ function resourceList() {
     Array.isArray(state.quotas) && keyed('quota note', p('显示各 CLI 当前账号的剩余额度，每 5 分钟刷新。重置时间按本地时区显示。', 'muted small')),
     title('并发与会话'),
     keyed('capacities', div('capacities',
-      capacity('执行轮次', s.execution.active, s.execution.limit, d?.execution),
+      capacity('执行轮次', s.activeModels ?? s.execution.active, s.execution.limit, d?.execution),
+      el('span','taskNote','后台作业 '+(s.waitingJobs??0)+' · 可调度 '+(s.freeExecution??0)+' · 待核对 '+s.needsReconciliation),
       capacity('交互轮次', s.interaction.active, s.interaction.limit, d?.interaction),
       capacity('本机常驻会话', d?.residents ?? s.residentProcesses, d?.limit ?? s.maxResidentProcesses))),
     queue.length > 0 && keyed('queue', pressable('queueNote', () => showTasks('waiting'), icon('clock'),

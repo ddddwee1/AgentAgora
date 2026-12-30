@@ -9,7 +9,6 @@ import type { ProductionEngineKind, ResolvedAgoraConfig } from '@agora/protocol'
 import { openWorkspace } from '../index.js';
 import { startAssignment } from '../org/staffing.js';
 import { collaborate } from '../runtime/collaborate.js';
-import { completionLine } from '../runtime/turn-stream.js';
 import { inspectTask } from '../panel.js';
 import { addWorker, git } from './reliability-fixtures.js';
 
@@ -19,7 +18,7 @@ const CODEX = 'codex-app-server', AGY = 'agy-acp', CLAUDE = 'claude-code';
 
 const done = (turn: Turn, text: string, taskId?: string, verdict = '') => turn.emit({ type: 'turn.completed', hostSessionId: turn.hostSessionId,
   turnId: turn.turnId, timestamp: Date.now(),
-  finalText: text + (taskId ? '\n' + completionLine(taskId).replace(']]', (verdict && '|' + verdict) + ']]') : '') });
+  finalText:text,report:taskId?{assessment:verdict?[verdict as 'passed'|'failed']:undefined}:undefined });
 const fail = (turn: Turn, code: string, extra: { nativeStatus?: string; message?: string } = {}) => turn.emit({ type: 'turn.failed',
   hostSessionId: turn.hostSessionId, turnId: turn.turnId, code, message: 'private provider text', retriable: false, timestamp: Date.now(), ...extra });
 const refuse = (turn: Turn) => fail(turn, 'CODEX_CYBER_POLICY');
@@ -76,7 +75,7 @@ function workspace(options: { engines?: ProductionEngineKind[]; defaults?: strin
     onTurn(handler: typeof act) { act = handler; },
     member: (id: string) => org.models.list().find((m) => m.agentId === id)!,
     call: (id: string, args: Record<string, unknown>) =>
-      collaborate(org, org.store.getPrincipal(id)!, 'c' + Math.random(), args) as { taskIds: string[] },
+      collaborate(org, org.store.getPrincipal(id)!, 'c' + Math.random(), {required:true,...args}) as { taskIds: string[] },
     async goal(assignee = 'lead', wave = 'w', extra: Record<string, unknown> = {}) {
       org.store.createWave({ waveId: wave, goal: 'ship it' });
       org.store.createTask({ taskId: 'owner-' + wave, waveId: wave, projectId: 'main', title: 'ship it', assignee, acceptanceCriteria: 'ok', ...extra });
@@ -217,18 +216,6 @@ describe('a member whose work Codex refuses', () => {
     expect(await w.goal()).toMatchObject({ status: 'succeeded' });
     expect(seen).toEqual([w.root, w.root]);
     expect(readFileSync(join(w.root, 'README.md'), 'utf8')).toBe('whole\n');
-  });
-
-  it('never restarts the original work when a report-only attempt is refused', async () => {
-    const w = workspace();
-    w.onTurn((turn, { engine, taskId, nth }) => {
-      if (nth === 1) return done(turn, '');
-      return engine === CODEX ? refuse(turn) : done(turn, 'finished', taskId);
-    });
-    expect(await w.goal('a')).toMatchObject({ status: 'failed' });
-    expect(w.turns.map((t) => t.engine)).toEqual([CODEX, CODEX]);
-    expect(w.turns[1]!.prompt).toContain('本轮仅补交一次报告');
-    expect(w.store.listArtifacts()).toEqual([]);
   });
 
   it('follows the model that the user chose while the refused turn ran', async () => {
@@ -412,12 +399,5 @@ describe('the engine that takes over', () => {
     expect(() => models.refresh({ scope: 'cyberPolicy', choice: { adapter: 'other' } })).toThrow();
   });
 
-  it('has its default in a workspace saved by an earlier release', async () => {
-    const w = workspace();
-    const { cyberPolicy: _new, ...defaults } = w.org.config.defaults;
-    w.store.setSetting('config', { ...w.org.config, defaults } as ResolvedAgoraConfig);
-    w.store.setSetting('configFile', undefined);
-    await w.restart();
-    expect(w.org.models.profiles().cyberPolicy).toEqual({ adapter: AGY, model: 'gemini-4-neon-xhigh', effort: 'xhigh' });
-  });
+
 });

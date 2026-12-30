@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { validName } from '@agora/core';
+import { regular, fileHash, validName } from '@agora/core';
 import { versionOf } from './upgrade/state.js';
 
 export type Change = { kind: 'reset' | 'restore'; keepConfig: boolean; backup?: string };
@@ -23,20 +23,7 @@ export function paths(home: string, id: string) {
     journal:join(dir,'switch.json'),old:join(dir,'previous.sqlite'),next:join(dir,'next.sqlite')};
 }
 
-export function regular(file:string) {
-  const s=lstatSync(file);
-  if (!s.isFile() || s.nlink!==1) throw new Error('需要独立的普通文件 '+file);
-  return s;
-}
-export function fileHash(path:string) {
-  regular(path);
-  const h=createHash('sha256'), buf=Buffer.allocUnsafe(128*1024);
-  const fd=openSync(path,'r');
-  try {
-    for(let n;(n=readSync(fd,buf))>0;) h.update(buf.subarray(0,n));
-    return h.digest('hex');
-  } finally { closeSync(fd); }
-}
+export { regular, fileHash };
 export const digest=(o:unknown)=>createHash('sha256').update(JSON.stringify(o)).digest('hex');
 export function setting<T>(db:DatabaseSync,key:string) {
   const row=db.prepare('SELECT value FROM workspace_settings WHERE key=?').get(key);
@@ -68,10 +55,8 @@ export function inspectBackup(home:string,id:string,key:string) {
   regular(path);
   const m:Manifest=JSON.parse(readFileSync(path,'utf8'));
   const state=join(dir,'snapshot.sqlite');
-  const [major,minor]=versionOf().split('.');
-  const [savedMajor,savedMinor]=String(m.version).split('.');
   if(m.format!==1 || m.id!==key || m.workspace!==id || !/^\d+\.\d+\.\d+$/.test(m.version) ||
-     savedMajor!==major || Number(savedMinor)>Number(minor) ||
+     m.version!==versionOf() ||
      fileHash(join(dir,'documents.json'))!==m.documents ||
      fileHash(state)!==m.state || (m.config!==null && fileHash(join(dir,'config.yaml'))!==m.config) ||
      Object.entries(m.files).some(([name,sha])=>!/^\d+\.md$/.test(name) || fileHash(join(dir,name))!==sha))
@@ -127,12 +112,13 @@ export function preview(home:string,id:string,action:Change) {
       const n=count(table,where);
       return n ? [msg+' ('+n+')'] : [];
     });
+    if(setting<unknown[]>(db,'session.review')?.length)blockers.push('请核对归档前仍可能在用的资源');
     const generation=setting<string>(db,'reset.generation')??'initial';
     const docs=projectFiles(db);
     const stats={members:count('principals','active=1'),sessions:count('session_checkpoints'),turns:count('turns'),
       waves:count('waves'),tasks:count('tasks'),messages:count('channel_messages'),documents:docs.length};
     const members=restore ? readState(restore.state,id,src=>Number(src.prepare('SELECT count(*) AS n FROM principals WHERE active=1').get()!.n)) :
-      action.keepConfig ? count('principals',"active=1 AND tenure='persistent'") : 1;
+      action.keepConfig ? count('principals',"active=1") : 1;
     const state={workspace:id,root,configFile,generation,action,stats,blockers,
       after:{members,config:restore?'备份配置':action.keepConfig?configFile:'独立本机配置，模型恢复默认'}};
     const sql=(statement:string)=>db.prepare(statement).all();

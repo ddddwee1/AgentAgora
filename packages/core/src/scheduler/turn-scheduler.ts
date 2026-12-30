@@ -379,6 +379,9 @@ export class TurnScheduler {
       waitingDependency: store.listTasks({status:'waiting_dependency'}).length,
       pendingUserInputs: store.listUserInputs({ status: 'pending' }).filter((u) => u.isBlocking).length,
       quotaWaiting: this.quotaWaiting.size,
+      activeModels:this.activeByPool.execution.size,
+      freeExecution:Math.max(0,Math.min(this.limits.execution-this.getUsage('execution'),residentHost.limits.execution-residentHost.getUsage('execution'))),
+      waitingJobs:store.activeJobCount(),
       needsReconciliation: store.listExecutionIntents({ status: 'needs_reconciliation' }).length,
     };
   }

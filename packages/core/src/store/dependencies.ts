@@ -28,7 +28,7 @@ export abstract class DependenciesStore extends SqlStore {
     const principal=this.one('principals',{agentId});
     const chief=!currentOnly && principal?.role==='chief' && principal.active ? agentId : null;
     const wave=task?.waveId ?? null;
-    const own=!currentOnly && !principal?.ownerWaveId && (task || chief) ? agentId : null;
+    const own=!currentOnly && (task || chief) ? agentId : null;
     const previous=task && !currentOnly ? this.getSetting<PreviousDelivery>('previousDelivery:'+task.taskId) : undefined;
     const rows=this.versions(`SELECT t.task_id AS id FROM tasks t WHERE t.workspace_id=? AND t.status='succeeded'
         AND (? IS NULL OR t.task_id=(SELECT task_id FROM artifacts WHERE workspace_id=t.workspace_id AND artifact_id=?))

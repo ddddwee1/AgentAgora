@@ -1,7 +1,7 @@
 import type {Task} from '@agora/protocol';
 import type {StoredTask,WorkspaceStateStore} from '../store/state-store.js';
 import {checkpoint,type Checkpoint} from './checkpoints.js';
-import {currentJob, type Job} from './jobs.js';
+import {taskJobs, latestJob, type Job} from './jobs.js';
 import type {PauseNotice} from './pause.js';
 
 const stages={saved:'进度已保存',saving:'保存进度中',offered:'等待接手',waiting:'已保存进度，等待指示',accepted:'已接受，等待旧执行停止',
@@ -15,7 +15,8 @@ const jobs={starting:'准备启动',running:'执行中',stopping:'正在停止',
 export function coordinationSummary(store:WorkspaceStateStore,t:StoredTask,meta?:ReadonlyMap<string,unknown>):Task['coordination'] {
   const {taskId}=t;
   const p=meta?meta.get('checkpoint:'+taskId) as Checkpoint|undefined:checkpoint(store,taskId);
-  const j=meta?meta.get('job:'+taskId) as Job|undefined:currentJob(store,taskId);
+  const entries=meta?(meta.get('job:'+taskId) as Job[]|undefined)??[]:taskJobs(store,taskId);
+  const j=latestJob(entries);
   const notice=meta?meta.get('pauseNotice:'+taskId) as PauseNotice|undefined:store.getSetting<PauseNotice>('pauseNotice:'+taskId);
   const live=store.activity.get(taskId);
   const out:NonNullable<Task['coordination']>={};
@@ -24,7 +25,9 @@ export function coordinationSummary(store:WorkspaceStateStore,t:StoredTask,meta?
     out.checkpointId=p.id;out.wakeBy=p.wakeBy;out.decisionBy=p.decidedBy;out.updated=p.decidedAt??p.at;
   }
   if(j && j.revision===t.revision) {
-    out.job=(j.external?'外部作业':'本地作业')+' · '+(t.status==='needs_reconciliation'&&j.status!=='exited'?'待核对':jobs[j.status])+
+    const active=entries.filter(job=>job.status!=='exited');
+    out.job=active.length>1 ? active.length+' 项未结束，'+active.filter(job=>job.status==='unknown').length+' 项待核对' :
+      (j.external?'外部作业':'本地作业')+' · '+(t.status==='needs_reconciliation'&&j.status!=='exited'?'待核对':jobs[j.status])+
       (typeof j.exitCode==='number'?' · 退出码 '+j.exitCode:'');
     out.updated=Math.max(out.updated??0,j.at);
   }

@@ -1,6 +1,6 @@
 import { coordinationSummary } from './runtime/observations.js';
 import { checkpoint } from './runtime/checkpoints.js';
-import { currentJob } from './runtime/jobs.js';
+import { taskJobs } from './runtime/jobs.js';
 import { safeToolHint } from './runtime/progress.js';
 import type { AgoraOrchestrator } from './orchestrator.js';
 import { required } from './support.js';
@@ -12,7 +12,7 @@ type Line={ at:number; label:string; attemptId?:string; seq?:number };
 // is not proof of execution, and a project diff is not per-attempt evidence.
 const states: Record<string,string>={
   pending:'排队',ready:'可执行',running:'执行中',waiting_dependency:'等待协作',awaiting_human:'等答复',
-  awaiting_review:'待补交付',paused:'已暂停',needs_reconciliation:'待确认停止',succeeded:'成功',cancelled:'取消',
+  paused:'已暂停',needs_reconciliation:'待确认停止',succeeded:'成功',cancelled:'取消',
   timed_out:'超时',failed:'失败',deny:'拒绝',allow_once:'允许一次',allow_session:'本会话允许',
   delivered:'已交付',accepted:'已接纳',rejected:'未接纳',
 };
@@ -28,7 +28,7 @@ function line(type:string, data:Record<string,unknown>, local:boolean) {
     case 'task.failure_notice':return '异常已回报 · '+String(data.to);
     case 'resource.assigned':return '已分配 · '+String(data.names);
     case 'task.updated': return '任务状态 · '+labelOf(data.status);
-    case 'task.report_requested': return '未收到有效交付，自动补报一次';
+    case 'task.submitted': return '已提交成果，等待结算';
     case 'task.engine_retry': return '引擎暂时不可用，自动重试一次';
     case 'task.helper_interrupted': return '成员中断，已通知委派人';
     case 'turn.tool_completed': {
@@ -75,7 +75,7 @@ export function inspectTask(ws:AgoraOrchestrator,taskId:string,local:boolean,bef
     };
     if (!local) return panel;
     return {...panel,private:{
-      checkpoint:checkpoint(store,taskId),job:currentJob(store,taskId),
+      checkpoint:checkpoint(store,taskId),jobs:taskJobs(store,taskId),
       capture:ws.knowledge.history(task.waveId,1)[0],
       sources:readSources(ws,taskId),
       locks:store.listDirectoryLocks().filter(l=>l.taskId===taskId).map(l=>({target:l.targetDir,generation:l.writeGeneration,status:l.status})),

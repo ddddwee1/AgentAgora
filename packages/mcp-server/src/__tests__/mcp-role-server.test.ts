@@ -179,8 +179,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     orch.store.upsertProject({ projectId: 'main', name: 'Main', rootDir: tempDir });
     const w1 = makePrincipal('ws-mcp', 'w1', 'worker', 'main', tempDir);
     const w2 = makePrincipal('ws-mcp', 'w2', 'worker', 'main', tempDir);
-    // A temporary member of another goal is not among the people this goal can work with.
-    const w3 = { ...makePrincipal('ws-mcp', 'w3', 'worker', 'main', tempDir), tenure: 'ephemeral' as const, ownerWaveId: 'other-goal' };
+    const w3 = makePrincipal('ws-mcp','w3','worker','main',tempDir);
     for (const p of [w1, w2, w3]) orch.registerAgent(p, { engineKind: 'scripted-mock' });
 
     const auth = new AgentTokenAuthority('test-secret-key-phase2');
@@ -212,7 +211,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
       'agora_reorg','agora_dependency','agora_send','agora_handoff'])
       expect(() => router.callTool(w1Tok,removed,{})).toThrow(PolicyForbiddenError);
     const roster = router.callTool(w1Tok,'agora_context',{view:'roster'}) as {agents:{agentId:string}[]};
-    expect(roster.agents.map(a=>a.agentId).sort()).toEqual(['chief','w1','w2']);
+    expect(roster.agents.map(a=>a.agentId).sort()).toEqual(['chief','w1','w2','w3']);
     expect(JSON.stringify(roster)).not.toContain('fileScope');
     expect(()=>router.callTool(w1Tok,'agora_context',{view:'roster',evidenceRef:'x'})).toThrow();
     expect(()=>router.callTool(w1Tok,'agora_context',{view:'everything'})).toThrow();
@@ -339,9 +338,8 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
       }
     });
     const server = speak(router, chiefTok, input, output);
-    // Sessions opened before the upgrade still name a project. That is ignored, not refused.
     input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call',
-      params: { name: 'agora_library', arguments: { action: 'search', query: 'anything', projectId: 'p1' } } })}\n`);
+      params: { name: 'agora_library', arguments: { action: 'search', query: 'anything' } } })}\n`);
     input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/call',
       params: { name: 'agora_library', arguments: { action: 'read', path: '../outside' } } })}\n`);
     for (let i = 0; i < 40 && responses.length < 2; i++) {
@@ -362,13 +360,13 @@ it('derives the execution menu of a member from the rights of its task', () => {
     const menu=sessionCatalog('worker',profile,{configure:true,opinion});
     expect(menu.map(t=>t.name)).not.toContain('agora_configure');
     if (profile==='consult') {
-      expect(menu.map(t=>t.name)).toEqual(['agora_context']);
+      expect(menu.map(t=>t.name)).toEqual(['agora_context','agora_collaborate']);
       continue;
     }
     const properties=menu.find(t=>t.name==='agora_collaborate')!.inputSchema.properties!;
     // Everybody can name a focus directory and an independently authored reference. A reviewer has no lock to share.
     expect(properties).toMatchObject({scopeDir:{type:'string'},reviewOf:{type:'string'}});
     expect(Object.hasOwn(properties,'repoWrite')).toBe(!opinion);
-    for (const field of ['worktree','fix','readOnly','waveId','required','wait']) expect(properties).not.toHaveProperty(field);
+    for (const field of ['worktree','fix','readOnly','wait']) expect(properties).not.toHaveProperty(field);
   }
 });

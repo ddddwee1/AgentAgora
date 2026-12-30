@@ -27,7 +27,6 @@ export const schema = {
   principals: table('agent_id', {
     workspace_id: text, agent_id: text, role: text, project_id: optionalText, generation: integer,
     allowed_scopes_json: text, file_scope_json: text, active: one,
-    tenure: text + " DEFAULT 'persistent'", owner_wave_id: optionalText,
   }),
   waves: table('wave_id', {
     wave_id: text, workspace_id: text, goal: text, status: text, active_duration_ms: zero,

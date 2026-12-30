@@ -356,7 +356,7 @@ describe('terminal pointer and keyboard', () => {
     await t.type('2');
     await vi.waitFor(()=>expect(t.frame().join('')).toContain('! 待确认停止  tester  升级接口'));
     await t.type('x');
-    await vi.waitFor(()=>expect(t.frame().join('\n')).toContain('确认旧执行已停止，继续任务'));
+    await vi.waitFor(()=>expect(t.frame().join('\n')).toContain('确认旧执行已停止，保持暂停'));
     expect(t.frame().join('\n')).toContain('本机核对与证据 · task-1');
     // Nothing else to decide: no retry, abandon, merge, approval or preference.
     for (const gone of ['重排','放弃','核查 Git','偏好','限制','允许'])
@@ -364,13 +364,13 @@ describe('terminal pointer and keyboard', () => {
     // Choosing it asks first; any key but y keeps the task as it is.
     for (let i=0;i<2;i++) await t.type('j');
     await t.type('\r');
-    expect(t.frame().join('\n')).toContain('按 y 确认 · 确认旧执行已停止，继续任务');
+    expect(t.frame().join('\n')).toContain('按 y 确认 · 确认旧执行已停止，保持暂停');
     await t.type('n');
-    expect(request.mock.calls.map(([method])=>method)).not.toContain('task.unpause');
+    expect(request.mock.calls.map(([method])=>method)).not.toContain('task.confirm_stopped');
     await t.type('\r');
     await t.type('y');
-    await vi.waitFor(()=>expect(request).toHaveBeenCalledWith('task.unpause',{taskId:'task-1',commandId:expect.stringMatching(/^cmd-/)}));
-    expect(request.mock.calls.filter(([method])=>method!=='task.inspect').map(([method])=>method)).toEqual(['task.unpause']);
+    await vi.waitFor(()=>expect(request).toHaveBeenCalledWith('task.confirm_stopped',{taskId:'task-1',commandId:expect.stringMatching(/^cmd-/)}));
+    expect(request.mock.calls.filter(([method])=>method!=='task.inspect').map(([method])=>method)).toEqual(['task.confirm_stopped']);
     expect(t.send).not.toHaveBeenCalled();
   });
 
@@ -397,35 +397,6 @@ describe('terminal pointer and keyboard', () => {
     expect(t.send).toHaveBeenLastCalledWith('/resume wave-abcd','chief');
   });
 
-  it('opens the missing delivery from the dock and confirms retry and cancellation against different IDs',async()=>{
-    const t=await terminal();
-    const waveId='wave-01234567-89ab-cdef-0123-456789abcdef';
-    const parent={waveId,taskId:'task-parent',projectId:'main',workspaceId:'demo',title:'汇总',required:true,
-      assignee:'main/lead',status:'waiting_dependency' as const,acceptanceCriteria:'完成',revision:1,createdAt:1,updatedAt:1};
-    const child={...parent,taskId:'task-12345678',parentTaskId:parent.taskId,title:'复核',assignee:'main/tester',status:'awaiting_review' as const};
-    t.store.mergeAuthoritativeSnapshot({...t.snapshot,tasks:[parent,child]});
-    await vi.waitFor(()=>expect(t.frame().join('\n')).toContain('/resume '+child.taskId+' · /cancel '+waveId));
-    expect(t.frame().join('')).toContain('未收到有效的交付确认');
-    await t.type('f');
-    expect(t.frame().join('')).toContain('待补交付 · tester');
-    await t.click('r 重试补交');
-    expect(t.send).not.toHaveBeenCalled();
-    await t.type('\r');
-    expect(t.send).toHaveBeenCalledWith('/resume '+child.taskId,'chief');
-    await t.click('f 查看任务');
-    await t.type('C');
-    expect(t.frame().join('')).toContain('确认取消目标');
-    await t.type('\x1b');
-    await t.type('\x1b');
-    expect(t.frame().join('')).toContain('待处理 1');
-    await t.click('C 取消目标');
-    expect(t.send).toHaveBeenCalledTimes(1);
-    await t.click('发送');
-    expect(t.send).toHaveBeenLastCalledWith('/cancel '+waveId,'chief');
-    t.store.mergeAuthoritativeSnapshot({...t.snapshot,tasks:[parent,child].map(task=>({...task,status:'cancelled'}))});
-    await t.type('2');
-    expect(t.frame().join('')).not.toMatch(/重试补交|取消目标|待补交付/);
-  });
 
   it('opens task details without adding chat noise and requires confirmation to pause', async () => {
     const t = await terminal();

@@ -101,7 +101,7 @@ defaults:
       finalText: text, timestamp: clock.now() });
   });
   const collaborate = (agent: string, args: Record<string,unknown>) => new RoleScopedMcpRouter(org, auth)
-    .callTool(auth.issue(org.store.getPrincipal(agent)!), ['read','write'].includes(String(args.action))?'agora_board':'agora_collaborate', args) as {
+    .callTool(auth.issue(org.store.getPrincipal(agent)!), ['read','write'].includes(String(args.action))?'agora_board':'agora_collaborate', ['delegate','review'].includes(String(args.action)) ? {required:true,...args} : args) as {
       taskIds: string[]; waiting?: boolean; results?: {evidence:string}[]; revision?:number; content?:Record<string,string>;
     };
   return { cli, collaborate, repo, socketPath, configFile, clock, propose, get org() { return org; }, mock, open, turns, handoff, hire,
@@ -204,18 +204,18 @@ it('defers model changes until the active execution finishes', async () => {
 
 it('returns an empty direct assignment to Chief once, without counting the reply as a delivery', async () => {
   const a = await setup();
-  a.turns.mockImplementationOnce(async () => {}).mockImplementationOnce(async () => {});
+  a.turns.mockImplementationOnce(async () => {});
   const result = await a.assign('lead', 'report');
   const [child,owner]=a.org.store.listTasks();
   expect(result.data).toMatchObject({exitCode:1,reason:'required_failed',interruptions:{total:1,covered:0,unresolved:[child!.taskId]}});
   expect(child).toMatchObject({status:'failed',helper:{parent:owner!.taskId,missingReport:true}});
   expect(owner).toMatchObject({status:'succeeded',assignee:'chief',targetDir:null});
-  expect(a.turns.mock.calls.map(([c])=>c.hostSessionId)).toEqual(['test:lead','test:lead','test:chief']);
-  expect(a.turns.mock.calls[2]![0].prompt).toContain('补交一次后仍未收到有效交付');
+  expect(a.turns.mock.calls.map(([c])=>c.hostSessionId)).toEqual(['test:lead','test:chief']);
+  expect(a.turns.mock.calls[1]![0].prompt).toContain('未提交成果');
   expect(a.org.store.listArtifacts(child!.taskId)).toEqual([]);
   expect(a.org.store.listDirectoryLocks()).toEqual([]);
   expect((await a.cli('resume',result.data.waveId)).code).toBe(1);
-  expect(a.turns).toHaveBeenCalledTimes(3);
+  expect(a.turns).toHaveBeenCalledTimes(2);
 });
 
 it('dispatches a TUI conversation only on actual handoff and gives each new member the model asked for', async () => {
@@ -235,7 +235,7 @@ it('dispatches a TUI conversation only on actual handoff and gives each new memb
   expect(sessions.find(s => s.principal.agentId === 'main/editor')).toMatchObject({ model: 'editor', effort: 'high' });
   expect(sessions.find(s => s.principal.agentId === 'main/tester')).toMatchObject({ model: 'tester' });
   // Hired for this goal: gone with it.
-  expect(a.org.store.getPrincipal('main/editor')).toMatchObject({ tenure: 'ephemeral', active: false });
+  expect(a.org.store.getPrincipal('main/editor')).toMatchObject({ active: true });
 });
 
 it('accepts text and slash commands in a terminal and leaves the workspace available after exit', async () => {
@@ -540,7 +540,7 @@ it('passes an explicitly named Astra reviewer the plan, returns directly to Chie
   expect(sessions.find(s => s.principal.agentId === 'main/critic')).toMatchObject({ model: 'gpt-6.3-astra', effort: 'xhigh' });
   expect(a.turns.mock.calls[1]![0].prompt).toContain('revision-one');
   expect(a.turns.mock.calls[1]![0].prompt).not.toContain('private-other-item');
-  expect(store.getPrincipal('main/critic')).toMatchObject({ active: false, generation: 2, tenure: 'ephemeral' });
+  expect(store.getPrincipal('main/critic')).toMatchObject({ active: true, generation: 1 });
   expect(readFileSync(a.configFile, 'utf8')).not.toContain('critic');
 });
 
@@ -653,7 +653,9 @@ it('registers two questions as one wait, resumes once, and never wakes a recipie
     try {
       if (id === 'lead' && calls.length === 1) {
         const request = { action:'review', commandId:'request', members:[{id:'named'},{id:'helper'}], text:'check' };
-        expect(ask(id,request)).toMatchObject({replayed:false});
+        const result=ask(id,request) as {taskIds:string[]};
+        expect(result).toMatchObject({replayed:false});
+        ask(id,{action:'wait',taskIds:result.taskIds});
         ask(id,{ action:'message', agent:'helper', text:'Only a note' });
         expect(ask(id,request)).toMatchObject({replayed:true});
       } else if (id === 'lead') {
@@ -701,9 +703,7 @@ it.each([
     corrections.push(...ctx.steeredInputs);
     ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:Date.now(),finalText:'绿色'});
   });
-  // An idle member takes no message: Chief hands it the work.
   const begin=()=>id==='chief' ? a.cli('auto',start,'--json') : a.assign(id,start.replace(/^@\S+ /,''),'--json');
-  if (id!=='chief') expect((await a.cli('auto',start,'--json')).code).toBe(1);
   const result=await begin();
   expect(result.code,result.err).toBe(0);
   expect(results[0]).not.toBe(0);
@@ -725,13 +725,12 @@ it('refuses the read-only request of a client that is older than the upgrade, in
   expect(await a.rpc('workspace.submit', {workspaceId:'test', text:'look around', readOnly:false})).toMatchObject({exitCode:0});
 });
 
-it('refuses @ for an idle member, reports counters per engine and keeps an explicit restriction', async () => {
+it('reports counters per engine and keeps an explicit restriction', async () => {
   const a = await setup();
   a.turns.mockImplementation(async c => {
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'review notes',
       usage:{turnUsage:{inputTokens:100,outputTokens:10,cachedInputTokens:72,reasoningOutputTokens:6},sessionCumulativeUsage:{inputTokens:5000},contextUsedTokens:130}});
   });
-  expect((await a.cli('auto', '@named give me an overview')).err).toContain('没有执行中的任务');
   const r = await a.assign('named', 'give me an overview');
   expect(r.code, r.err).toBe(0);
   expect(r.data.deliveries).toMatchObject([{assignee:'named', verdict:'delivered'}]);
@@ -755,6 +754,10 @@ it('starts background requests before the caller yields and returns completed wo
   const failures: unknown[] = [];
   a.turns.mockImplementation(async c => {
     const id = c.hostSessionId.split(':')[1]!;
+    if(c.hostSessionId.includes(':coord-')){
+      c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:1,finalText:'[{"text":"已读"}]'});
+      return;
+    }
     order.push(id);
     try {
       if (id === 'named') {
@@ -791,8 +794,8 @@ it('starts background requests before the caller yields and returns completed wo
   expect(result.code, result.err).toBe(0);
   expect(order).toEqual(['named','main/assistant','continued']);
   expect(a.org.store.listWaitGroups()).toHaveLength(0);
-  expect(a.org.store.getPrincipal('main/assistant')?.active).toBe(false);
-  expect(a.org.store.listInboxDeliveries({recipientAgentId:'chief',status:'queued'})).toMatchObject([{body:'progress note'}]);
+  expect(a.org.store.getPrincipal('main/assistant')?.active).toBe(true);
+  expect(a.org.store.listInboxDeliveries({recipientAgentId:'chief',status:'confirmed'})).toMatchObject([{body:'progress note'}]);
   await a.restart();
   const tasks = a.org.store.listTasks();
   // Every assignment is required. Picked up in the turn, it is no longer waited for in the background.
@@ -980,78 +983,13 @@ it('carries only the selected draft into two rounds of review, then returns the 
   expect(result.data).toMatchObject({status:'succeeded',totalTurnsUsed:7});
   expect(store.listTasks().every(t=>!t.targetDir)).toBe(true);
   expect(store.listDirectoryLocks()).toHaveLength(0);
-  expect(store.listPrincipals().filter(p=>p.active && p.tenure==='ephemeral')).toHaveLength(0);
+  expect(store.getPrincipal('main/codex')?.active).toBe(true);
   expect(store.listArtifacts().at(-1)?.evidence).toBe('chief round 3');
   const receipt=commandReceipt(['auto'],result.out,'chief');
   expect(receipt).toContain('已汇总 4 份协作结果');
   expect(receipt).not.toContain('main/codex round 1');
   const report=await a.cli('status',store.listTasks()[0]!.taskId);
   expect(report.data.report.evidence).toBe(longReport);
-});
-
-it.each(['reported','empty','unconfirmed','error','reassigned'] as const)('collects a missing Worker report once before handing the review back to Chief (%s)', async mode=>{
-  const a=await setup('nested',false);
-  const {store}=a.org;
-  const calls:string[]=[], summaries:string[]=[], errors:unknown[]=[];
-  let missing='', reviews=0;
-  a.turns.mockImplementation(async ctx=>{
-    const id=ctx.hostSessionId.split(':')[1]!;
-    const common={hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:100};
-    calls.push(id);
-    const marker=ctx.prompt.match(/\[\[agora:done:task-[\w-]+\]\]/)?.[0];
-    let text='report by '+id;
-    try {
-      if(id==='chief' && !marker){
-        missing=a.collaborate(id,{action:'review',text:'inspect boundaries',
-          members:[{id:'peer'},{id:'silent'}]}).taskIds[1]!;
-      } else if(id==='chief'){
-        summaries.push(ctx.prompt);
-        if(mode==='reassigned' && summaries.length===1)
-          a.collaborate(id,{action:'review',agent:'backup',text:'inspect boundaries',taskIds:[missing]});
-      } else if(id==='main/silent'){
-        if(++reviews===1){
-          ctx.emit({...common,type:'message.final',text:'progress only'});
-          ctx.emit({...common,type:'tool.completed',source:'native',toolCallId:'compare',toolName:'diff',status:'error'});
-          text='';
-        } else {
-          expect(reviews).toBe(2);
-          expect(ctx.prompt).toContain('只用已有材料');
-          expect(ctx.prompt).toContain('未核实');
-          if(mode==='error'){
-            ctx.emit({...common,type:'turn.failed',code:'PROVIDER_FAILED',message:'private details',retriable:true});
-            return;
-          }
-          text=mode==='reported'?'limited findings':mode==='unconfirmed'?'not confirmed':'';
-        }
-      }
-    }catch(e){errors.push(e);throw e;}
-    const verdict=id==='main/silent'?'unverified':'passed';
-    ctx.emit({...common,type:'turn.completed',finalText:text && marker && text!=='not confirmed'
-      ?text+'\n'+marker.replace(']]','|'+verdict+']]'):text});
-  });
-  const result=await a.cli('auto','panel','--json');
-  expect(errors).toEqual([]);
-  expect(reviews).toBe(2);
-  expect(calls.filter(id=>id==='main/peer')).toHaveLength(1);
-  expect(summaries).toHaveLength(mode==='reassigned'?2:1);
-  expect(summaries[0]).toContain('report by main/peer');
-  expect(summaries[0]).not.toContain('progress only');
-  expect(store.listWaitGroups({status:'collecting'})).toHaveLength(0);
-  expect(store.listAttempts(missing)).toHaveLength(2);
-  expect(store.listArtifacts(missing)).toHaveLength(mode==='reported'?1:0);
-  expect(store.listDependencies({targetTaskId:missing})[0]?.stage).toBe(mode==='reported'?'adopted':'rejected');
-  if(mode==='reported'){
-    expect(summaries[0]).toContain('limited findings');
-    expect(summaries[0]).toContain('unverified');
-  } else {
-    expect(summaries[0]).toContain(mode==='error'?'补交报告时引擎中断':'补交一次后仍未收到有效交付');
-    expect(summaries[0]).not.toContain('private details');
-    expect(summaries[0]).toContain(missing);
-    expect(store.getTask(missing)?.status).toBe('failed');
-    if(mode==='reassigned') expect(summaries[1]).toContain('report by main/backup');
-    // A review that Chief asks for in conversation is advice: the goal goes on without the missing one.
-    expect(result.data).toMatchObject({status:'succeeded'});
-  }
 });
 
 it('keeps commits and configuration changes out of the reviews that a conversation asks for', async () => {
@@ -1150,7 +1088,7 @@ it.each([false,true])('wakes only for an unseen fast required result (inline pic
     const id=c.hostSessionId.split(':')[1]!;
     try {
       if(id==='lead' && !c.prompt.includes('acceptedResults=')) {
-        const bg=a.collaborate(id,{action:'review',agent:'named',text:'check',required:true,wait:false});
+        const bg=a.collaborate(id,{action:'review',agent:'named',text:'check',required:true});
         await vi.waitFor(()=>expect(a.org.store.getTask(bg.taskIds[0]!)?.status).toBe('succeeded'));
         if(pickedUp) expect(a.collaborate(id,{action:'wait',taskIds:bg.taskIds}).results?.[0]?.evidence).toBe('reviewed');
       }
@@ -1235,9 +1173,7 @@ it('does not fall back to a progress message when a tool ran after it',async()=>
   a.propose('');
   const r=await a.chief('use a tool');
   expect(r.data).toMatchObject({reason:'required_failed',exitCode:1});
-  expect(a.turns).toHaveBeenCalledTimes(2);
-  expect(a.turns.mock.calls[1]![0].prompt).not.toContain('before operation');
-  expect(a.turns.mock.calls[1]![0].prompt).toContain('"lastTool":');
+  expect(a.turns).toHaveBeenCalledTimes(1);
   expect(a.org.store.listArtifacts()).toEqual([]);
 });
 
@@ -1254,169 +1190,6 @@ it('does not queue a continuation or a question after cancellation',async()=>{
   expect(a.org.store.listUserInputs()).toEqual([]);
   expect(a.org.store.listResumeIntents()).toEqual([]);
   expect(a.turns).toHaveBeenCalledTimes(1);
-});
-
-it('requires a scoped completion line and offers just one correction before stopping',async()=>{
-  const a=await setup(true,false);
-  a.propose('等待同伴，稍后继续。');
-  a.propose('已全部完成。\n[[agora:done:task-unrelated]]');
-  const r=await a.chief('unfinished project');
-  expect(r.data).toMatchObject({reason:'required_failed',exitCode:1});
-  expect(a.turns).toHaveBeenCalledTimes(2);
-  expect(a.turns.mock.calls[1]![0].prompt).toContain('不重复已做操作');
-  expect(a.org.store.listTasks()).toMatchObject([{status:'failed'}]);
-  expect(a.org.store.listArtifacts()).toHaveLength(0);
-  expect(a.org.store.listDirectoryLocks()).toEqual([]);
-});
-
-it('accepts the inline confirmation on the one correction and delivers just the report',async()=>{
-  const a=await setup(false,false);
-  const body='已完成本地状态复核，未重复执行写操作。]]';
-  a.propose('完成复核。');
-  a.turns.mockImplementationOnce(async c=>{
-    const marker=c.prompt.match(/\[\[agora:done:task-[\w-]+\]\]/g)!.at(-1)!;
-    const common={hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now()};
-    const text=body+' '+marker.slice(0,-2)+'|passed]]';
-    c.emit({...common,type:'message.final',text});
-    c.emit({...common,type:'turn.completed',finalText:text});
-  });
-  const result=await a.assign('lead','check the changes');
-  expect(a.turns).toHaveBeenCalledTimes(2);
-  expect(a.turns.mock.calls[1]![0].prompt).toContain('完成复核。');
-  const repair=a.open.mock.calls.at(-1)![0];
-  expect(repair).toMatchObject({knowledgeReview:true, mcpServers:[],autoApproveDelivery:false,
-    principal:{allowedScopes:[],fileScope:{writableRoots:[],sharedReadOnlyDeps:[]}}});
-  expect(repair.resumeNativeSessionId).toBeUndefined();
-  expect(repair.cwd).not.toBe(a.repo);
-  expect(a.org.store.listExecutionIntents().at(-1)?.targetDir).toBeNull();
-  expect(result.data).toMatchObject({status:'succeeded',deliveries:[{evidence:body,assessment:['unverified']}]});
-  expect(a.org.store.listArtifacts()).toHaveLength(1);
-  expect(JSON.stringify(a.org.store.listEventsAfter(0))).not.toContain('[[agora:done:');
-});
-
-it.each(['resume','cancel'])('keeps the manual %s path for a legacy awaiting_review child',async action=>{
-  const a=await setup(false,false);
-  a.turns.mockImplementationOnce(async ()=>{
-    const {taskIds}=a.collaborate('lead',{action:'review',agent:'named',required:true,text:'verify the fix'});
-    a.org.store.updateTask(taskIds[0]!,{status:'awaiting_review'});
-  });
-  const result=await a.assign('lead','finish after the review');
-  const {waveId,missingDeliveries}=result.data;
-  expect(result.data).toMatchObject({status:'awaiting_human',reason:'missing_delivery',exitCode:2});
-  const [child]=missingDeliveries;
-  expect(a.org.store.listTasks()).toMatchObject([{status:'waiting_dependency'},{taskId:child,status:'awaiting_review'}]);
-  expect(goalOverview(a.org.buildWorkspaceSnapshot().tasks)).toMatchObject({open:true,missingDeliveries:[child]});
-  if (action==='cancel') {
-    const cancelled=await a.cli('cancel',waveId);
-    expect(cancelled.data.summary).toMatchObject({waveId,status:'cancelled'});
-    expect(commandReceipt(['cancel',waveId],cancelled.out)).toBe('已取消 · '+waveId);
-    expect(goalOverview(a.org.buildWorkspaceSnapshot().tasks)).toMatchObject({open:false,missingDeliveries:[],label:'已取消'});
-    expect(a.turns).toHaveBeenCalledTimes(1);
-    return;
-  }
-  const receipt=commandReceipt(['auto'],result.out);
-  for (const text of ['恢复目标 '+waveId,'查看目标状态','继续当前目标']) {
-    const control=await a.cli('auto',text,'--json');
-    expect(control.data).toMatchObject({changed:false,goals:[{waveId,missingDeliveries:[child]}]});
-    for (const reply of [receipt,control.data.answer]) {
-      expect(reply).toContain('/resume '+child);
-      expect(reply).toContain('/cancel '+waveId);
-      expect(reply).not.toContain('/resume '+waveId);
-    }
-  }
-  expect(a.turns).toHaveBeenCalledTimes(1);
-  a.turns.mockImplementation(async c=>{
-    const marker=c.prompt.match(/\[\[agora:done:task-[\w-]+\]\]/g)!.at(-1)!;
-    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),
-      finalText:'checked by '+c.hostSessionId+'\n'+marker});
-  });
-  const resumed=await a.cli('resume',child);
-  expect(resumed.data,resumed.err).toMatchObject({status:'succeeded',exitCode:0});
-  expect(a.turns.mock.calls.map(([c])=>c.hostSessionId)).toEqual(['test:lead','test:named','test:lead']);
-  expect(a.turns.mock.calls.at(-1)![0].prompt).toContain('checked by test:named');
-  expect(goalOverview(a.org.buildWorkspaceSnapshot().tasks)?.open).toBe(false);
-});
-
-it.each(['legacy','automatic'])('retries a missing-delivery task while a sibling is running (%s)',async mode=>{
-  const a=await setup(false,false);
-  a.hire('slow','specialist');
-  let releaseSlow!:()=>void;
-  const slowGate=new Promise<void>(resolve=>{releaseSlow=resolve;});
-  let slowRunning=false;
-  let namedAttempts=0;
-  let retriedWhileSlowActive=false;
-  let missingChild='';
-  a.turns.mockImplementation(async c=>{
-    const id=c.hostSessionId.split(':')[1]!;
-    const marker=c.prompt.match(/\[\[agora:done:task-[\w-]+\]\]/g)?.at(-1);
-    const done=(text:string)=>c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:text});
-    if (id==='lead' && !c.prompt.includes('acceptedResults=')) {
-      const r1=a.collaborate('lead',{action:'review',agent:'named',required:true,text:'fast missing delivery'});
-      missingChild=r1.taskIds[0]!;
-      if (mode==='legacy') a.org.store.updateTask(missingChild,{status:'awaiting_review'});
-      a.collaborate('lead',{action:'review',agent:'slow',required:true,text:'slow sibling'});
-      return done('delegated');
-    }
-    if (id==='named') {
-      namedAttempts++;
-      if (mode==='automatic' && namedAttempts===1) return done('missing confirmation line');
-      retriedWhileSlowActive=slowRunning;
-      return done('confirmed retry\n'+marker);
-    }
-    if (id==='slow') {
-      slowRunning=true;
-      await slowGate;
-      slowRunning=false;
-      return done('slow done\n'+marker);
-    }
-    return done('all done\n'+(marker??''));
-  });
-  const pending=a.assign('lead','concurrent retry missing delivery');
-  try {
-    await vi.waitFor(()=>expect(slowRunning).toBe(true));
-    if (mode==='legacy') {
-      expect(a.org.store.getTask(missingChild)?.status).toBe('awaiting_review');
-      const retryReceipt=await a.rpc('task.unpause',{workspaceId:'test',taskId:missingChild,commandId:'retry-while-sibling-runs'});
-      expect(retryReceipt).toMatchObject({taskId:missingChild,status:'ready',revision:2});
-    }
-    await vi.waitFor(()=>expect(a.org.store.getTask(missingChild)?.status).toBe('succeeded'));
-    expect(retriedWhileSlowActive).toBe(true);
-    expect(namedAttempts).toBe(mode==='legacy'?1:2);
-  } finally { releaseSlow(); }
-  const result=await pending;
-  expect(result.data,result.err).toMatchObject({status:'succeeded',exitCode:0});
-});
-
-it('accepts a confirmation only with a body and removes the protocol line from streaming and history',async()=>{
-  const a=await setup(true,false);
-  const chunks:string[]=[];
-  const stop=a.org.subscribe({onTransientDelta:d=>chunks.push(d.delta)});
-  try{
-    a.turns.mockImplementationOnce(async c=>{
-      const line=c.prompt.match(/\[\[agora:done:task-[\w-]+\]\]/)![0];
-      const common={hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now()};
-      const text='checked\n'+line;
-      for (const delta of ['check','ed\n[','[agora:','done:',line.slice('[[agora:done:'.length)]) {
-        c.emit({...common,type:'message.delta',delta});
-      }
-      c.emit({...common,type:'message.final',text});
-      c.emit({...common,type:'turn.completed',finalText:text});
-    });
-    const r=await a.chief('one reply');
-    expect(r.data.deliveries[0].evidence).toBe('checked');
-    expect(chunks.join('').trim()).toBe('checked');
-    expect(JSON.stringify(a.org.store.listEventsPage(0,a.org.store.getLatestWorkspaceSeq(),200))).not.toContain('[[agora:done:');
-    a.turns.mockImplementationOnce(async c=>{
-      c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),
-        finalText:c.prompt.match(/\[\[agora:done:task-[\w-]+\]\]/)![0]});
-    });
-    a.propose('');
-    const empty=await a.chief('empty');
-    expect(empty.data.reason).toBe('required_failed');
-    expect(a.org.store.listArtifacts()).toHaveLength(1);
-    // Nor does the history show an empty message.
-    expect(conversationPage('chief',a.org.store.listEventsAfter(0)).filter(e=>e.turnId).map(e=>e.text)).toEqual(['checked']);
-  }finally{stop();}
 });
 
 it('rejects provisioning without an assignment and rolls back invalid batches before a single-turn dispatch', async()=>{
@@ -1519,7 +1292,7 @@ it('runs three separately dispatched hardware tasks together with distinct scrat
     const id=c.hostSessionId.split(':')[1]!;
     try {
       if(id==='chief' && !c.prompt.includes('acceptedResults=')) {
-        for (const agent of ['a','b','c']) a.collaborate(id,{action:'delegate',agent,text:'probe',wait:false,repoWrite:false});
+        for (const agent of ['a','b','c']) a.collaborate(id,{action:'delegate',agent,text:'probe',repoWrite:false});
       } else if(id!=='chief'){
         const opts=a.open.mock.calls.find(([o])=>o.principal.agentId===id)![0];
         expect(opts.principal.fileScope.writableRoots).toEqual([opts.cwd]);
@@ -1690,7 +1463,8 @@ it('lets a waiting owner answer two peers privately without releasing the join o
     if(agent==='chief') {
       if(!sent) {
         sent=true;
-        a.collaborate(agent,{action:'review',members:[{id:'aa'},{id:'bb'}],text:'check',required:true,wait:false});
+        const {taskIds}=a.collaborate(agent,{action:'review',members:[{id:'aa'},{id:'bb'}],text:'check',required:true});
+        a.collaborate(agent,{action:'wait',taskIds});
       } else if(c.prompt.includes('本轮只答复协作者')) {
         finalText=c.prompt.includes('question-aa') ? 'answer-aa' : 'answer-bb';
       }
@@ -1769,11 +1543,11 @@ it('delivers a mixed outcome exactly once and strips the split marker',async()=>
   const text:string[]=[];
   const stop=a.org.subscribe({onTransientDelta:d=>text.push(d.delta)});
   a.turns.mockImplementationOnce(async c=>{
-    const line=c.prompt.match(/\[\[agora:done:task-[\w-]+\]\]/)![0].slice(0,-2)+'|failed,unverified,deferred]]';
+    const line='';
     const common={hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now()};
     for (const delta of ['summary\n',line.slice(0,-15),line.slice(-15)+'\n'])
       c.emit({...common,type:'message.delta',delta});
-    c.emit({...common,type:'turn.completed',finalText:'summary\n'+line,
+    c.emit({...common,type:'turn.completed',finalText:'summary\n'+line,report:{assessment:['failed','unverified','deferred']},
       usage:{turnUsage:{inputTokens:120,cachedInputTokens:440,reasoningOutputTokens:8,outputTokens:16}}});
   });
   const r=await a.chief('report');
@@ -1931,14 +1705,18 @@ it('shows each tool result alongside pending work when calls overlap', async () 
   expect(JSON.stringify({results, phases})).not.toContain('private');
 });
 
-it.each(['local_passed','unverified','local_passed,failed'])('only covers local review findings with explicit local proof (%s)',async tag=>{
+it.each([
+  {localPassed:true,assessment:['unverified']},
+  {localPassed:false,assessment:['unverified']},
+  {localPassed:true,assessment:['unverified','failed']},
+])('only covers local review findings with proof %j',async proofReport=>{
+  const covered=proofReport.localPassed && !proofReport.assessment.includes('failed');
   const a=await setup(true,false);
   let prior='',proof='',owner=0;
   const errors:unknown[]=[];
   a.turns.mockImplementation(async c=>{
     const actor=c.hostSessionId.split(':')[1]!;
-    const id=/\[\[agora:done:(task-[\w-]+)/.exec(c.prompt)![1]!;
-    let result='passed';
+    const id=/完成任务 (task-[\w-]+)/.exec(c.prompt)![1]!;
     if(actor==='chief') {
       if (++owner===1) prior=a.collaborate(actor,{action:'review',agent:'expert',text:'check',required:true}).taskIds[0]!;
       else if(owner===2) proof=a.collaborate(actor,{action:'review',agent:'expert',text:'check fix',required:true,followUp:prior}).taskIds[0]!;
@@ -1946,22 +1724,25 @@ it.each(['local_passed','unverified','local_passed,failed'])('only covers local 
         const evidenceRef=a.org.store.listArtifacts(proof)[0]!.artifactId;
         const link=(localOnly:boolean)=>a.collaborate(actor,{action:'link',taskIds:[prior],evidenceRef,localOnly,text:'verified locally'});
         expect(()=>link(false)).toThrow();
-        if (tag==='local_passed') expect(link(true)).toMatchObject({remaining:['unverified'],localOnly:true});
+        if (covered) expect(link(true)).toMatchObject({remaining:['unverified'],localOnly:true});
         else expect(()=>link(true)).toThrow();
       } catch(e){errors.push(e);}
-    } else result=id===prior?'failed':tag;
+    } else {
+      a.collaborate(actor,{action:'report',text:'report '+id,...(id===prior?{assessment:['failed']}:proofReport)});
+      return c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:100,finalText:''});
+    }
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:100,
-      finalText:'report '+id+'\n[[agora:done:'+id+'|'+result+']]'});
+      finalText:'report '+id,report:{assessment:['passed']}});
   });
   const r=await a.chief('review');
   expect(errors).toEqual([]);
   expect(owner).toBe(3);
-  expect(r.data.assessment).toContain(tag==='local_passed'?'unverified':'failed');
+  expect(r.data.assessment).toContain(covered?'unverified':'failed');
   expect(r.data.assessment).not.toContain('passed');
   await a.restart();
   const tasks=a.org.buildWorkspaceSnapshot().tasks;
-  expect(tasks.find(t=>t.taskId===prior)?.replacedBy).toBe(tag==='local_passed'?proof:undefined);
-  if(tag==='local_passed'){
+  expect(tasks.find(t=>t.taskId===prior)?.replacedBy).toBe(covered?proof:undefined);
+  if(covered){
     expect(tasks.find(t=>t.taskId===prior)?.coverageLocal).toBe(true);
     expect(tasks.find(t=>t.taskId===proof)).toMatchObject({localPassed:true,assessment:['unverified']});
   }
@@ -1976,7 +1757,7 @@ it.each(['context','chief'] as const)('keeps review exceptions until explicitly 
   const longReview='复审结论：PASS\n\n'+ '证据 A 和 B\n'.repeat(2300)+'末尾复核依据';
   a.turns.mockImplementation(async c=>{
     const actor=c.hostSessionId.split(':')[1]!;
-    const id=/\[\[agora:done:(task-[\w-]+)/.exec(c.prompt)![1]!;
+    const id=/完成任务 (task-[\w-]+)/.exec(c.prompt)![1]!;
     let body='delivered';
     if(actor==='chief'){
       if(++calls<=3){
@@ -2001,7 +1782,7 @@ it.each(['context','chief'] as const)('keeps review exceptions until explicitly 
       }
     }else body=++reviews<=2?'### 评审结论：**FAIL**（修复输入校验）':longReview;
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:100,
-      finalText:body+'\n[[agora:done:'+id+'|passed]]'});
+      finalText:body,report:{assessment:[actor!=='chief'&&reviews<=2?'failed':'passed']}});
   });
   const r=await a.chief('review changes');
   expect(r.data.status).toBe('succeeded');
@@ -2020,42 +1801,10 @@ it.each(['context','chief'] as const)('keeps review exceptions until explicitly 
   expect(commandReceipt(['auto'],r.out,'chief').includes('FAIL')).toBe(mode!=='chief');
   expect(a.org.store.listArtifacts(prior)[0]!.evidence).toContain('FAIL');
   const tasks=a.org.store.listTasks({waveId:r.data.waveId});
-  if (mode==='context') {
-    // Prior versions persisted a binding to the delivery. Keep that history
-    // readable without turning a new conversation reference into an approval.
-    const recorded=tasks.map(t=>t.helper?.contextRef
-      ? {...t,helper:{...t.helper,priorArtifact:t.helper.contextRef,contextRef:undefined}} : t);
-    expect(a.org.store.deliveryFacts(recorded,r.data.waveId).get(prior)?.replacedBy).toBe(last);
-  } else {
+  if(mode==='chief'){
     const altered=tasks.map(t=>t.taskId===last?{...t,waveId:'unrelated'}:t);
     expect(a.org.store.deliveryFacts(altered,r.data.waveId).get(prior)?.replacedBy).toBeUndefined();
   }
-});
-
-it('resumes an interrupted owner with one operator command, keeps identity and does not replay failed work',async()=>{
-  const a=await setup(true);
-  let caller=0,child='';
-  a.turns.mockImplementation(async c=>{
-    const id=c.hostSessionId.split(':')[1]!;
-    if(id==='chief'){
-      if(++caller===1) child=a.collaborate(id,{action:'delegate',agent:'one',text:'initial'}).taskIds[0]!;
-      else if(caller===2)a.collaborate(id,{action:'delegate',agent:'one',text:'remaining independent work',taskIds:[child]});
-    }else if(caller===1){
-      c.emit({type:'turn.failed',code:'CODEX_TURN_FAILED',message:'raw text',hostSessionId:c.hostSessionId,turnId:c.turnId,retriable:false,timestamp:100});
-      return;
-    }
-    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:150,finalText:'completed'});
-  });
-  const first=await a.chief('do work');
-  expect(first.data.resumeOwner).toBeTruthy();
-  const r=await a.cli('resume',first.data.resumeOwner,'--json');
-  expect(r.data).toMatchObject({waveId:first.data.waveId,status:'succeeded'});
-  expect(a.org.store.listAttempts(child)).toHaveLength(1);
-  expect(caller).toBe(3);
-  // Asking again replays nothing.
-  expect((await a.cli('resume',first.data.resumeOwner,'--json')).data.status).toBe('succeeded');
-  expect(caller).toBe(3);
-  expect(a.org.store.listAttempts(child)).toHaveLength(1);
 });
 
 it('goes on with another engine after a refusal, and tells the user which one', async () => {
@@ -2074,7 +1823,7 @@ it('goes on with another engine after a refusal, and tells the user which one', 
     if(engine(id).engineKind==='codex-app-server')
       c.emit({type:'turn.failed',code:'CODEX_CYBER_POLICY',message:'private text',hostSessionId:c.hostSessionId,turnId:c.turnId,retriable:false,timestamp:100});
     else c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:150,
-      finalText:'no defect found\n'+/\[\[agora:done:task-[\w-]+/.exec(c.prompt)![0]+'|passed]]'});
+      finalText:'no defect found',report:{assessment:['passed']}});
   });
   const run=await a.chief('ship the kernel');
   expect(run.data.status).toBe('succeeded');
@@ -2123,8 +1872,10 @@ it.each(['batch','follow-up','repeated'] as const)('notifies only the owner of a
       if(id==='chief'){
         prompts.push(c.prompt);
         if(prompts.length===1){
-          first=a.collaborate(id,{action:'delegate',members:grouped?[{id:'one'},{id:'two'}]:[{id:'one'}],
-            text:'original assignment',repoWrite:false}).taskIds[0]!;
+          const {taskIds}=a.collaborate(id,{action:'delegate',members:grouped?[{id:'one'},{id:'two'}]:[{id:'one'}],
+            text:'original assignment',repoWrite:false});
+          first=taskIds[0]!;
+          if(grouped)a.collaborate(id,{action:'wait',taskIds});
           if(!grouped)a.collaborate(id,{action:'delegate',agent:'two',text:'independent assignment',repoWrite:false});
         } else if(c.prompt.includes('"closed":true')){
           const again=a.org.store.listTasks({status:'failed'}).at(-1)!;
@@ -2171,8 +1922,8 @@ it.each(['followUp','chief'] as const)('settles interruptions from the final ado
   a.turns.mockImplementation(async c=>{
     try {
       const actor=c.hostSessionId.split(':')[1]!;
-      const id=/\[\[agora:done:(task-[\w-]+)/.exec(c.prompt)![1]!;
-      let verdict='passed';
+      const id=/完成任务 (task-[\w-]+)/.exec(c.prompt)![1]!;
+      let verdict:'failed'|'passed'='passed';
       if (actor==='chief') {
         const assign=(agent:string,text:string,args:Record<string,unknown>={})=>
           a.collaborate(actor,{action:'review',agent,required:true,text,...args}).taskIds[0]!;
@@ -2195,7 +1946,7 @@ it.each(['followUp','chief'] as const)('settles interruptions from the final ado
         return;
       } else if (review===2) verdict='failed';
       c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:100,
-        finalText:'report '+review+'\n[[agora:done:'+id+'|'+verdict+']]'});
+        finalText:'report '+review,report:{assessment:[verdict]}});
     } catch(e){errors.push(e);throw e;}
   });
   const run=await a.chief('verify documents');

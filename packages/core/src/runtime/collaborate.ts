@@ -1,4 +1,4 @@
-import { formatAgentActorKey, type AgentPrincipal } from '@agora/protocol';
+import { ReportSchema, formatAgentActorKey, type AgentPrincipal } from '@agora/protocol';
 import { RevisionConflictError } from '../errors.js';
 import { deny, invalid, required, validName } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
@@ -12,7 +12,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { currentJob } from './jobs.js';
 import { requirement } from './resources.js';
 
-const actions = ['pause','job','checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release','link'];
+const actions = ['invite','archive','report','pause','job','checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release','link'];
 
 function names(input: unknown): string[] {
   if (!Array.isArray(input) || !input.length || input.some(x => typeof x !== 'string' || !x.trim()))
@@ -67,6 +67,17 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
     invalid('INVALID_ARGUMENT','localOnly 仅用于 link 局部复审');
   if (args.evidenceRef!==undefined && (!active || action!=='link'))
     invalid('INVALID_ARGUMENT','请用 link 关联明确通过的交付');
+  if(action==='invite' || action==='archive'){
+    const chat=actor.role==='chief' && !active && org.inChiefChat;
+    if(!chat && (action==='archive' || parent?.status!=='running' || store.getSetting('consult:'+parent.taskId) ||
+        store.goalControl(parent.waveId).paused))deny('请在当前任务邀请同事，归档由 Chief 在用户对话中办理');
+    return store.executeIdempotentCommand({actorKey,commandId,commandType:'team.'+action,payload:args,handler:()=>{
+      const members=selectMembers(org,args);
+      if(action==='invite')addMembers(org,parent?.waveId,members);
+      else for(const {id} of members)org.archiveMember(id);
+      return {members:members.map(m=>m.id)};
+    }}).result;
+  }
   if (action==='pause') {
     if(active || actor.role!=='chief' || !org.inChiefChat || typeof args.waveId!=='string')
       deny('仅 Chief 可在当前用户对话中记录指定目标的暂停');
@@ -76,10 +87,13 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   const send = () => {
     const body = messageText(args);
     const members = selectMembers(org,args).map(m=>required(store.getPrincipal(m.id),'Member',m.id));
+    if (args.taskId!==undefined && (members.length!==1 || typeof args.taskId!=='string' || !args.taskId) ||
+        args.waveId!==undefined && (typeof args.waveId!=='string'||!args.waveId))invalid('INVALID_TARGET','请明确指定目标与一名任务接收人');
     if (members.some(m=>m.agentId===actor.agentId)) invalid('INVALID_MEMBERS','请选择其他成员');
     const receipts=members.map(m=>{
       const {message}=org.sendChannelMessage({ fromActor:actorKey,toAgentId:m.agentId,
-        scopeId:m.role==='chief'?'root':'project:'+m.projectId,body,expectedRecipientGeneration:m.generation,caller:actor });
+        scopeId:m.role==='chief'?'root':'project:'+m.projectId,body,contact:true,
+        waveId:args.waveId as string|undefined,targetTaskId:args.taskId as string|undefined,expectedRecipientGeneration:m.generation,caller:actor });
       return {agent:m.agentId,messageId:message.messageId};
     });
     return { agents:members.map(m=>m.agentId), queued:true,receipts };
@@ -91,14 +105,14 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   }
   const jobCleanup=action==='job' && ['status','stop','receipt'].includes(String(args.jobAction));
   if (!parent || !(parent.status==='running'|| (parent.status==='paused' && parent.prePauseStatus==='running' &&
-      (jobCleanup || ['checkpoint','message','release'].includes(action)))) || parent.assignee !== actor.agentId ||
-      store.getSetting('consult:' + parent.taskId))
+      (store.getSetting('drainTask:'+parent.taskId) || jobCleanup || ['checkpoint','message','release'].includes(action)))) || parent.assignee !== actor.agentId ||
+      (action!=='report' && store.getSetting('consult:' + parent.taskId)))
     deny('Collaboration requires an active project task');
   const {projectId, waveId, taskId} = parent;
   const { rootDir } = store.project;
   if (required(store.getWave(waveId), 'Wave', waveId).cancelledByUser) deny('目标已取消');
   const finishing=checkpoint(store,taskId)?.attemptId===active.attemptId ||
-    (store.goalControl(waveId).paused && !['delegate','review'].includes(action));
+    (store.goalControl(waveId).paused && !store.getSetting('drain:'+waveId) && !['delegate','review'].includes(action));
   if (finishing && !jobCleanup && !['checkpoint','message','release'].includes(action)) deny('正在收尾，只可留言、保存进度或归还已停用的资源');
   const request = requestedResource(args);
   if (request && (action === 'claim' || action === 'release')) {
@@ -107,6 +121,19 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   }
   const { replayed, result } = store.executeIdempotentCommand({ actorKey, commandId, commandType: 'collaborate',
     payload: { ...args, attemptId: active.attemptId }, handler: () => {
+      if (action==='report') {
+        const key='submission:'+active.attemptId;
+        if(store.getSetting(key)) deny('本轮已提交成果');
+        const report=ReportSchema.parse(args);
+        if(report.localPassed && parent.helper?.action!=='review')deny('仅独立复审可以记录局部通过');
+        if(report.evidenceRefs?.length && store.getSetting('consult:'+taskId))deny('直接审阅仅可回复指定材料');
+        for (const ref of report.evidenceRefs??[]) {
+          if(!visibleResults(store,parent,ref).length)deny('只能引用已授权的有效交付');
+        }
+        store.setSetting(key,{...report,text:messageText(args)});
+        store.appendEvent('task.submitted',{waveId,taskId,attemptId:active.attemptId,evidenceRefs:report.evidenceRefs});
+        return {taskId,submitted:true};
+      }
       if (action==='job') return org.manageJob(active.attemptId,args);
       if (action==='checkpoint') {
         const name=(arg:unknown)=>{
@@ -115,11 +142,11 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
           return store.getPrincipal(arg)?arg:projectId+'/'+arg;
         };
         const point=saveCheckpoint(store,parent,active.attemptId,messageText(args),name(args.agent),name(args.wakeBy));
-        if(point.recipient) {
+        if(point.recipient && org.getActiveExecutionContextForAgent(point.recipient)?.waveId===waveId) {
           const invite=point.recipient;
           org.sendChannelMessage({fromActor:actorKey,toAgentId:invite,scopeId:'project:'+projectId,caller:actor,
             body:'请求移交。核对进度，用 accept 或 decline，传 taskIds、checkpointId 和 text。'+
-              JSON.stringify({taskIds:[taskId],checkpointId:point.id,progress:point.text,criteria:parent.acceptanceCriteria})});
+              JSON.stringify({taskIds:[taskId],checkpointId:point.id,progress:point.text,pending:point.pending,criteria:parent.acceptanceCriteria})});
         }
         return {checkpointId:point.id,taskId,waiting:true,next:'进度已保存，请立即结束本轮，无需交付确认。'};
       }
@@ -270,8 +297,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         }
         const task = store.createTask({ waveId, projectId, title: goal, acceptanceCriteria: goal, targetDir,
           helper: { parent: taskId, parentRevision: parent.revision, action,
-            background: true, batchId: commandId, ...(focus && {focusDir:focus}), ...(reviewOf && {reviewOf}), ...follow },
-          assignee: m.agentId, repoWrite });
+            background: true, ...(focus && {focusDir:focus}), ...(reviewOf && {reviewOf}), ...follow },
+          assignee: m.agentId, repoWrite, required:args.required===true || !!returned });
         if (previous) store.setSetting('previousDelivery:'+task.taskId,previous);
         if (returned) store.updateTask(returned.taskId,{helper:{...returned.helper!, replacement:task.taskId}});
         const original=returned || prior || (previous && store.getTask(previous.taskId));
@@ -285,13 +312,13 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
             reason:store.getSetting('turnError:'+returned.taskId),
             job:currentJob(store,returned.taskId),device,
             progress:store.getSetting('checkpoint:'+returned.taskId),
-            unconfirmed:store.getSetting<string>('reportDraft:'+returned.taskId)?.slice(-2000),
+            unconfirmed:store.getSetting<string>('reportReason:'+returned.taskId)?.slice(-2000),
           }));
         }
         if (targetDir && (limits.scopeDir || targetDir !== rootDir)) store.setSetting('narrowScope:' + task.taskId, targetDir);
         return task;
       });
-      return { waiting:false, next:'已派单。可继续其他工作或结束本轮，结果会自动送达。仅需合并等待时使用 wait。',
+      return { waiting:false, next:'已派单。需要结果时用 wait 等待，其他工作可继续。',
         phase:'assigned', taskIds:tasks.map(t=>t.taskId), members:members.map(m=>requireModel(org,m)) };
     } });
   return { replayed, ...result };

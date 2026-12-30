@@ -1,3 +1,4 @@
+import { prepareSession } from './session.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -13,7 +14,6 @@ import { sessionStartFailure } from './runtime/dispatch.js';
 import { goalDirective } from './runtime/goal-control.js';
 import { turnFailure } from './runtime/turn-stream.js';
 import { fields, invalid, trimMessage, validName } from './support.js';
-import { interruptedOwner } from './waitgroup/waitgroup-engine.js';
 
 /** Reopen only what was set up before. `rootDir` is absent, so a damaged record can never be set up again somewhere else. */
 export function reopenWorkspace(options: AgoraOrchestratorOptions): AgoraOrchestrator {
@@ -30,10 +30,11 @@ function listsProjects(raw: unknown) {
 export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: string | null; configFile?: string }): AgoraOrchestrator {
   const { dbPath, workspaceId, providers } = options;
   validName(workspaceId, 'workspace ID');
-  const firstOpen = !existsSync(dbPath);
-  const root = realpathSync(options.rootDir ?? dirname(dbPath));
+  const start=prepareSession(dbPath,workspaceId);
+  const firstOpen = !!start || !existsSync(dbPath);
+  const root = realpathSync(start?.root ?? options.rootDir ?? dirname(dbPath));
   if (!statSync(root).isDirectory()) throw new Error('Expected a workspace directory');
-  const file = options.configFile ?? join(root, 'agora.config.yaml');
+  const file = start?.file ?? options.configFile ?? join(root, 'agora.config.yaml');
   let config = options.config;
   if (firstOpen && !config) {
     const supplied = options.configFile || existsSync(file);
@@ -45,9 +46,15 @@ export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: str
   const { store } = org;
   try {
     if (!store.getSetting<string>('root')) {
-      if (options.rootDir === null) throw new Error('数据文件缺少项目目录记录，请还原备份，要重新初始化请先移走它');
+      if (!start && options.rootDir === null) throw new Error('数据文件缺少项目目录记录，请还原备份，要重新初始化请先移走它');
       store.transaction(() => {
         store.setSetting('root', root);
+        store.setSetting('session.id',randomUUID());
+        if(start){
+          store.setSetting('session.start',undefined);
+          store.setSetting('session.archive',start);
+          store.appendEvent('wave.control_report',{agentId:'chief',text:'已归档旧版 Agora 会话 '+start.archive+'，已开启新会话。'});
+        }
         store.setSetting('configFile', join(realpathSync(dirname(file)), basename(file)));
         store.setSetting('config', org.config);
         store.upsertProject({ projectId: 'main', name: 'Main', rootDir: root });
@@ -61,7 +68,7 @@ export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: str
     org.boot();
     return org;
   } catch (error) {
-    const incomplete = firstOpen && !store.getSetting('root');
+    const incomplete = firstOpen && !start && !store.getSetting('root');
     store.close();
     if (incomplete && dbPath !== ':memory:') rmSync(dbPath, { force: true });
     throw error;
@@ -160,16 +167,13 @@ export class UserWorkspace {
       recipient = matches[0]!;
       text = trimMessage(addressed[2]!);
     }
-    if (org.isAgentBusy(recipient.agentId)) {
+    if (recipient!==chief || org.isAgentBusy(recipient.agentId)) {
       if (input.repoWrite === false) invalid('MEMBER_BUSY', '成员正在执行任务，请稍后发起受限任务');
       store.executeIdempotentCommand({...request, handler: () => ({})});
       const reply = await org.intervene(actor, recipient.agentId, text);
       store.updateIdempotentCommandResponse(actor,commandId,{reply});
       return reply;
     }
-    // Members join a goal when Chief needs them. On their own they take no work.
-    if (recipient !== chief) invalid('MEMBER_IDLE', '该成员没有执行中的任务，请直接告诉 Chief');
-
     if (input.repoWrite === false) {
       const { result: waveId } = store.executeIdempotentCommand({...request, handler: () => {
         const { waveId } = store.createWave({ goal: text });
@@ -227,9 +231,7 @@ export class UserWorkspace {
       .map(t=>t.taskId));
     const deliveries = tasks.map(t => {
       const {artifactId, deliveryState: verdict, ...delivery} = facts.get(t.taskId)!;
-      // The answer of an owner whose required branch failed: shown, not delivered.
-      const kept = t.status === 'failed' && !artifactId ? store.getSetting<{artifactId: string; revision: number}>('keptAnswer:' + t.taskId) : undefined;
-      const a = artifactId ? store.getArtifact(artifactId) : kept?.revision === t.revision ? store.getArtifact(kept.artifactId) : undefined;
+      const a = artifactId ? store.getArtifact(artifactId) : undefined;
       const { helper } = t;
       // Hide the first round only when Chief also delivered its synthesis.
       const parentTaskId = helper && (!helper.background || joined.has(t.taskId)) ? helper.parent : undefined;
@@ -241,7 +243,6 @@ export class UserWorkspace {
         startupError: t.status === 'failed' ? store.getSetting<string>('startupError:' + t.taskId) : undefined,
         engineSwitch: store.getSetting('engineSwitch:' + t.taskId) };
     });
-    const recovery = interruptedOwner(store,waveId);
-    return { ...summary, ...(store.goalControl(waveId).paused && summary.exitCode===2 && {goalPaused:true}), ...(recovery && {resumeOwner:recovery.owner.taskId}), deliveries };
+    return { ...summary, ...(store.goalControl(waveId).paused && summary.exitCode===2 && {goalPaused:true}), deliveries };
   }
 }

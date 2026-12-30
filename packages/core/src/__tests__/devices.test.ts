@@ -1,6 +1,5 @@
 import {expect, it, onTestFinished, vi} from 'vitest';
 import {addWorker,makeGitWorkspace} from './reliability-fixtures.js';
-import {completionLine} from '../report-protocol.js';
 import {allocation,requestedResource} from '../runtime/resources.js';
 import {collaborate} from '../runtime/collaborate.js';
 function fixture(cards='0,1,2,3,4,5,6,7'){
@@ -26,7 +25,7 @@ it('leases three disjoint pairs, preserves a single free card and hands off only
   env.setTurnHandler(async turn=>{
     const id=turn.hostSessionId.split(':')[1]!;
     await new Promise<void>(r=>free.set(id,r));
-    turn.emit({type:'turn.completed',timestamp:1,hostSessionId:turn.hostSessionId,turnId:turn.turnId,finalText:'ok。'+completionLine(id)});
+    turn.emit({type:'turn.completed',timestamp:1,hostSessionId:turn.hostSessionId,turnId:turn.turnId,finalText:'ok。',report:{}});
   });
   const run=org.runWave('w');
   try {
@@ -74,15 +73,15 @@ it('retains the declared pair on report failure and reassignment',async()=>{
   env.setTurnHandler(async t=>{
     const member=t.hostSessionId.split(':')[1]!, task=org.getActiveExecutionContextForAgent(member)!.taskId;
     const delegate=(agent:string,taskIds?:string[])=>collaborate(org,store.getPrincipal('a')!,'d'+agent,
-      {action:'delegate',agent,text:'test',repoWrite:false,...(taskIds?{taskIds}:{resources:['npu:1','npu:3']})}) as {taskIds:string[]};
+      {action:'delegate',required:true,agent,text:'test',repoWrite:false,...(taskIds?{taskIds}:{resources:['npu:1','npu:3']})}) as {taskIds:string[]};
     if(member==='a'&&!id)id=delegate('b').taskIds[0]!;
     else if(member==='a'&&!backup)backup=delegate('c',[id]).taskIds[0]!;
     else if(member!=='a')seen.push(store.heldResources().map(d=>d.name));
     t.emit({type:'turn.completed',timestamp:1,hostSessionId:t.hostSessionId,turnId:t.turnId,
-      finalText:member==='b'?'占用中':'ok。'+completionLine(task).replace(']]','|passed]]')});
+      finalText:member==='b'?'占用中':'ok。',report:member==='b'?undefined:{assessment:['passed']}});
   });
   const result=await org.runWave('w',{maxTicks:12});
   expect(result.status).toBe('succeeded');
   const names=['npu-card-1','npu-card-3'];
-  expect(seen).toEqual([names,[],names]);
+  expect(seen).toEqual([names,names]);
 });

@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { ScriptedMockAdapter, type ScriptedTurnHandler } from '@agora/adapters/testing';
 import { openWorkspace, UserWorkspace } from '../index.js';
-import { completionLine } from '../runtime/turn-stream.js';
 import { addWorker, git } from './reliability-fixtures.js';
 
 type Turn = Parameters<ScriptedTurnHandler>[0];
@@ -31,7 +30,7 @@ function workspace(execution = 12, runtime = '') {
       ref: { connectionInstanceId, connectionGeneration, turnId, nativeRequestId: 'q' }, questions: [{ id: 'q', question: 'Which region?' }] });
     else if (end === 'unknown') turn.emit({ type: 'turn.failed', hostSessionId, turnId, code: 'CODEX_PROCESS_EXITED', message: 'gone',
       retriable: true, executionOutcomeUnknown: true, timestamp: Date.now() });
-    else turn.emit({ type: 'turn.completed', hostSessionId, turnId, finalText: 'ok\n' + completionLine(taskId), timestamp: Date.now() });
+    else turn.emit({ type: 'turn.completed', hostSessionId, turnId, finalText:'ok',report:{}, timestamp: Date.now() });
   } });
   const open = () => openWorkspace({ workspaceId: 'goal', rootDir: root, dbPath: join(dir, 'state.sqlite'), configFile: join(root, 'agora.config.yaml'),
     providers: { 'codex-app-server': engine } });

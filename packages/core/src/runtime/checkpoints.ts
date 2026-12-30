@@ -10,7 +10,7 @@ type State = 'saving'|'saved'|'waiting'|'offered'|'accepted'|'declined'|'resumed
 export type Checkpoint = {
   id:string; taskId:string; revision:number; attemptId:string; author:string; at:number; text:string;
   state:State; recipient?:string; generation?:number; wakeBy?:string;
-  decision?:string; decidedBy?:string; decidedAt?:number;
+  pending?:string[]; decision?:string; decidedBy?:string; decidedAt?:number;
 };
 export const checkpoint = (store:WorkspaceStateStore,id:string)=>store.getSetting<Checkpoint>('checkpoint:'+id);
 
@@ -21,13 +21,18 @@ function record(store:WorkspaceStateStore,t:StoredTask,point:Checkpoint) {
   return point;
 }
 
+function children(store:WorkspaceStateStore,t:StoredTask) {
+  return store.listTasks({waveId:t.waveId}).filter(child=>child.helper?.parent===t.taskId &&
+    child.helper.parentRevision===t.revision && !['succeeded','failed','cancelled','timed_out'].includes(child.status));
+}
+
 function validateRecipient(store:WorkspaceStateStore,t:StoredTask,who:string) {
   const recipient=required(store.getPrincipal(who),'Member',who);
-  if (recipient.role!=='worker'||!recipient.active||who===t.assignee||recipient.projectId!==t.projectId||
-      (recipient.ownerWaveId && recipient.ownerWaveId!==t.waveId)) deny('接手人须为本目标可用的另一名项目成员');
-  if (store.getPrincipal(t.assignee)?.role!=='worker' || store.getSetting('consult:'+t.taskId) ||
-      store.listTasks({waveId:t.waveId}).some(child=>child.helper?.parent===t.taskId))
-    deny('只有没有下游任务的普通成员可以移交执行权');
+  if (recipient.role!=='worker'||!recipient.active||who===t.assignee||recipient.projectId!==t.projectId) deny('接手人须为本目标可用的另一名项目成员');
+  if (store.getPrincipal(t.assignee)?.role!=='worker'||store.getSetting('consult:'+t.taskId))
+    deny('仅普通工作任务可移交执行权');
+  if (children(store,t).some(child=>child.assignee===who || child.helper?.reviewOf?.author===who))
+    deny('不能把任务交给正在等待的下游成员或被审作者');
   if (t.helper?.reviewOf?.author===who) deny('复审人必须独立');
   const visited=new Set<string>();
   for(let ancestor=t.helper?.parent;ancestor;) {
@@ -59,6 +64,7 @@ export function saveCheckpoint(store:WorkspaceStateStore,task:StoredTask,attempt
         !store.listTasks({waveId:task.waveId}).some(t=>t.assignee===wakeBy))) deny('只能由同目标同伴或 Chief 通知继续');
   }
   return record(store,task,{id:'cp-'+randomUUID(),taskId:task.taskId,revision:task.revision,attemptId,
+    pending:recipient?children(store,task).map(c=>c.taskId):undefined,
     author:task.assignee,text:text.trim(),at:store.now(),state:'saving',recipient,wakeBy,generation:target?.generation});
 }
 
@@ -83,7 +89,8 @@ function settle(store:WorkspaceStateStore,task:StoredTask,p:Checkpoint) {
     if (next.generation!==p.generation) conflict('STALE_MEMBER','接手人已变化');
     if (store.listUserInputs({taskId:task.taskId,status:'pending'}).length ||
         store.pendingTaskInputs(task.taskId,task.revision,task.assignee).length) deny('先处理原任务未收到的用户指示');
-    const t=store.updateTask(task.taskId,{assignee:p.recipient,bumpRevision:true});
+    if(children(store,task).some(c=>!p.pending?.includes(c.taskId)))deny('移交范围已变化，请重新确认');
+    const t=store.transfer(task,p.recipient);
     p=record(store,t,{...p,state:'transferred',revision:t.revision});
   } else if (p.state==='accepted') p=record(store,task,{...p,state:'resumed'});
   if (p.state==='transferred' || p.state==='resumed') {

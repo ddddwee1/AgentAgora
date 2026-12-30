@@ -91,7 +91,12 @@ export class RoleScopedMcpRouter {
       await Promise.allSettled([...engines].map(engine=>this.orchestrator.models.discover(engine)));
       signal?.throwIfAborted();
     }
-    return this.callTool(token,name,args,signal);
+    const result=this.callTool(token,name,args,signal);
+    if(name==='agora_context' && args.view==='resources'){
+      const {observeDevices}=await import('@agora/core');
+      return {...await result as object,devices:await observeDevices()};
+    }
+    return result;
   }
 
   callTool(token: string, toolName: string, args: Record<string, unknown> = {}, signal?: AbortSignal): unknown {
@@ -108,7 +113,7 @@ export class RoleScopedMcpRouter {
     const execution = org.getActiveExecutionContextForAgent(principal.agentId);
     const activeConsultTaskId = execution && store.getSetting('consult:' + execution.taskId) ? execution.taskId : null;
     const idleConsultTasks = !execution && this.idleConsultations(principal);
-    if ((activeConsultTaskId || idleConsultTasks) && toolName !== 'agora_context')
+    if ((activeConsultTaskId || idleConsultTasks) && toolName !== 'agora_context' && !(toolName==='agora_collaborate' && action==='report' && activeConsultTaskId))
       throw new PolicyForbiddenError('直接审阅只可读取指定材料并向 Chief 回复');
     if (toolName === 'agora_library') return readLibrary(org, args, principal, signal);
     switch (toolName) {
@@ -194,7 +199,7 @@ export class RoleScopedMcpRouter {
         }
         if (view === 'roster') {
           const wave = org.memberWave(principal.agentId);
-          return {agents:store.listPrincipals().filter(p => p.active && (!p.ownerWaveId || p.ownerWaveId === wave))
+          return {agents:store.listPrincipals().filter(p => p.active)
             .map(({agentId, role}) => ({agentId,role,busy:org.isAgentBusy(agentId)}))};
         }
         const chief = principal.role === 'chief';

@@ -5,6 +5,8 @@ import { randomUUID } from 'node:crypto';
 import { decode, SqlStore, type Input } from './sql-store.js';
 
 export abstract class CollaborationStore extends SqlStore {
+  message(id:string) { return this.one('channel_messages',{messageId:id}); }
+
   taskUserDeliveries(taskId:string) {
     return this.db.prepare(`SELECT d.* FROM attempts a
       JOIN inbox_deliveries d ON d.workspace_id=a.workspace_id AND d.lease_attempt_id=a.attempt_id
@@ -118,6 +120,7 @@ export abstract class CollaborationStore extends SqlStore {
         if (!scopes.includes(item.scope)) return false;
         const m = this.one('channel_messages',{messageId:item.messageId});
         const target=m?.metadata;
+        if(target?.standalone)return false;
         if (target?.targetTask && (target.targetTask!==params.taskId || target.targetRevision!==params.taskRevision ||
             target.targetWave!==params.waveId)) return false;
         if (!m?.fromActor?.startsWith('agent:')) return true;

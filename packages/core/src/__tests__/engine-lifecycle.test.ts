@@ -1,3 +1,4 @@
+import {reporting} from './stand-in-engine.js';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,7 +22,7 @@ function workspace(options: Partial<AgoraOrchestratorOptions> = {}) {
   const engine = installEngine(dir);
   const org = openWorkspace({
     workspaceId: 'engine', rootDir: root, dbPath: join(dir, 'state.sqlite'), configFile: join(root, 'agora.config.yaml'),
-    providers: { 'codex-app-server': new CodexAppServerAdapter({ command: engine.command }) }, ...options,
+    providers: { 'codex-app-server': reporting(new CodexAppServerAdapter({ command: engine.command })) }, ...options,
   });
   onTestFinished(async () => {
     await org.shutdown();
@@ -224,7 +225,7 @@ it('keeps what AGY had written when its quota ends in the middle of a reply, and
   engine.plan({ text: ['先看一下', '构建。\n\n⚠️ Individual quota reached. Please upgrade your ', 'subscription to increase your limits. Resets in 5h34m36s.'] });
   writeFileSync(join(dir, 'agora.config.yaml'), 'chief: { adapter: agy-acp }\n');
   const org = openWorkspace({ workspaceId: 'quota', rootDir: dir, dbPath: join(dir, 'state.sqlite'), configFile: join(dir, 'agora.config.yaml'),
-    providers: { 'agy-acp': new AgyAcpAdapter({ command: engine.command }) } });
+    providers: { 'agy-acp': reporting(new AgyAcpAdapter({ command: engine.command })) } });
   onTestFinished(async () => { await org.shutdown(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); });
   const reply = await new UserWorkspace(org).submit('user:cli', 'go', { text: 'why does it fail?' });
   expect(reply).toMatchObject({ status: 'turn.failed', exitCode: 2, modelRequests: [{ agentId: 'chief', reason: 'quota' }] });
@@ -246,7 +247,7 @@ it('hands work that Codex refuses to AGY, in the same task and with the same fil
   codex.plan({ end: { status: 'failed', error: { codexErrorInfo: 'cyberPolicy', message: 'sensitive details' } } });
   agy.plan({ text: 'finished by the other engine' });
   const org = openWorkspace({ workspaceId: 'refusal', rootDir: root, dbPath: join(dir, 'state.sqlite'), configFile: join(root, 'agora.config.yaml'),
-    providers: { 'codex-app-server': new CodexAppServerAdapter({ command: codex.command }), 'agy-acp': new AgyAcpAdapter({ command: agy.command }) } });
+    providers: { 'codex-app-server': reporting(new CodexAppServerAdapter({ command: codex.command })), 'agy-acp': reporting(new AgyAcpAdapter({ command: agy.command })) } });
   onTestFinished(async () => { await org.shutdown(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); });
   addWorker(org, 'a');
   const { waveId } = org.store.createWave({ goal: 'check the parser' });

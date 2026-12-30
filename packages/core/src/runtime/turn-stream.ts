@@ -1,5 +1,4 @@
 import { logFailure, type Assessment, type ToolActivity } from '@agora/protocol';
-import { parseReport, ReportDeltas } from '../report-protocol.js';
 import { modelFailure, type Refusal } from '../org/models.js';
 import { engineLabel } from '../org/runtime.js';
 import { recordProgress, operation, toolLabel, failureCategory, gitStage } from './progress.js';
@@ -34,7 +33,6 @@ interface TurnServices {
   readonly userInputs: UserInputs;
 }
 
-export { completionLine } from '../report-protocol.js';
 
 interface Turn {
   principal: AgentPrincipal;
@@ -44,7 +42,7 @@ interface Turn {
   waveId?: string;
   startedAt: number;
   task?: { taskId: string; pool: 'execution' | 'interaction'; review: boolean };
-  waitForJob?:()=>Promise<import('./jobs.js').Job|undefined>;
+  waitForJob?:(ended:boolean)=>Promise<import('./jobs.js').Job[]>;
   /** Whether the user asked for this turn to stop. */
   cancelRequested(): boolean;
 }
@@ -96,19 +94,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
   const execution = task ? { ...context, pool: task.pool } : context;
   let terminal: AgoraEvent | undefined;
   let lastMessage: string | undefined;
-  let deltas: ReportDeltas | undefined;
-  let confirmed = false;
   let usedTools = false;
-  let assessment: Assessment[] | undefined;
-  let localPassed = false;
-  function reply(raw: string) {
-    if (!task) return raw;
-    const report = parseReport(raw, task.taskId, task.review);
-    confirmed = report.confirmed;
-    assessment = report.assessment;
-    localPassed = !!report.localPassed;
-    return report.text;
-  }
   const tools = new Map<string,ToolActivity['running'][number] & {operation:string}>();
   let lastTool:ToolActivity['last'];
   let lastCommand:ToolActivity['last'];
@@ -142,10 +128,6 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     // preceding another tool call or a new message is only progress.
     if (ev.type === 'tool.started' || ev.type === 'tool.completed' || ev.type === 'message.delta') {
       lastMessage = undefined;
-      if (ev.type !== 'message.delta') deltas = undefined;
-      confirmed = false;
-      localPassed = false;
-      assessment=undefined;
     }
     if (ev.type==='tool.started' || ev.type==='tool.progress' || ev.type==='thinking.delta') {
       let changedActivity=ev.type==='tool.started';
@@ -174,7 +156,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     } else if (ev.type === 'message.delta') {
       const phase = withPendingTools('正在回复');
       progress(phase,ev.timestamp);
-      const chunk = task ? (deltas ??= new ReportDeltas(task.taskId, task.review)).push(ev.delta) : ev.delta;
+      const chunk = ev.delta;
       if (!chunk) continue;
       const delta = {
         daemonEpoch, workspaceId, hostSessionId, turnId, deltaType: ev.type, timestamp: ev.timestamp,
@@ -189,10 +171,6 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       // An engine that is gone cannot be answered. Its turn ends on its own.
       await approve(ev, approvalFiles(ev, changed), context).catch(logFailure('approval', '没能答复引擎的执行申请'));
     } else if (ev.type === 'user_input.requested') {
-      if (bound.sessionProfile === 'report') {
-        void provider.cancelTurn(hostSessionId, turnId).catch(logFailure('report', '终止补交时引擎没有回应'));
-        continue;
-      }
       userInputs.record({
         waveId: turn.waveId ?? null, taskId: task?.taskId ?? attemptId, attemptId, hostSessionId,
         nativeRef: ev.ref, isBlocking: ev.isBlocking, questions: ev.questions, timeoutMs: ev.autoResolutionMs ?? null,
@@ -200,8 +178,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       // The answer goes to the next attempt.
       if (ev.isBlocking) void provider.cancelTurn(hostSessionId, turnId);
     } else if (ev.type === 'message.final') {
-      deltas = undefined;
-      lastMessage = reply(ev.text);
+      lastMessage = ev.text;
       if (lastMessage) {
         summary = lastMessage.slice(0,180);
         lastMessageAt=ev.timestamp;
@@ -231,16 +208,13 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       store.appendEvent('turn.tool_completed',{...context,toolCallId,toolName,status,providerStatus,exitCode,durationMs,
         phase,reason,completedTools,tools:toolActivity()});
     } else if (ev.type === 'turn.completed' || ev.type === 'turn.cancelled' || ev.type === 'turn.failed') {
-      if ('finalText' in ev && ev.finalText?.trim()) {
-        terminal = {...ev, finalText:reply(ev.finalText)};
-      } else terminal = ev;
+      terminal=ev;
     }
   }
-  const job=await turn.waitForJob?.();
-  if(job) {
+  const jobs=await turn.waitForJob?.(terminal?.type==='turn.completed')??[];
+  if(jobs.length) {
     usedTools=true;
-    if (!job.external) confirmed=false;
-    if (job.status!=='exited') terminal={type:'turn.failed',code:'JOB_OUTCOME_UNKNOWN',hostSessionId,turnId,
+    if (jobs.some(job=>job.status!=='exited')) terminal={type:'turn.failed',code:'JOB_OUTCOME_UNKNOWN',hostSessionId,turnId,
       message:'作业停止情况待核对',executionOutcomeUnknown:true,retriable:false,timestamp:clock.now()};
   }
   const finalEv = terminal ?? {
@@ -253,23 +227,15 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
   const outcomeUnknown = !stopped &&
     (finalEv.type === 'turn.failed' || finalEv.type === 'turn.cancelled') && finalEv.executionOutcomeUnknown === true;
   const issue = finalEv.type === 'turn.failed' && !outcomeUnknown ? modelFailure(finalEv) : undefined;
-  // A delivery marker confirms receipt, not the verdict of an independent review.
-  // Only an explicit negative heading can veto a positive label. Never infer a pass.
-  if (confirmed && task && finalEv.type==='turn.completed') {
-    const owner=store.getTask(task.taskId);
-    const review=owner?.helper?.action==='review' || store.getSetting('consult:'+task.taskId);
-    const first=(finalEv.finalText || lastMessage || '').trim().split('\n',1)[0]!.replace(/[*#\x60_]/g,'').trim();
-    if (review && /^(?:(?:(?:评审|审查|复审|终审|验收|审核|签收)?结论|verdict)\s*[:：]\s*)?(?:FAIL(?:ED)?\b|不通过|未通过|不予通过|不予\s*PASS|拒绝通过)/i.test(first))
-      assessment=[...new Set<Assessment>(['failed',...(assessment??[])])];
-    // A text-only correction supplies no new proof. Never upgrade the original verdict.
-    if (bound.sessionProfile==='report') {
-      const original=store.getSetting<string>('reportDraft:'+task.taskId)??'';
-      const negative=/(?:^|\n)\s*(?:[\s#*]*(?:结论|验收|复审|verdict)\s*[:：]?\s*)?(?:未通过|失败|不通过|FAIL(?:ED)?\b)/i.test(original);
-      assessment=[...new Set<Assessment>([...(assessment??[]).filter(a=>a!=='passed'),negative?'failed':'unverified'])];
-      localPassed=false;
-    }
-    if (assessment?.some(v=>v!=='passed')) assessment=assessment.filter(v=>v!=='passed');
-  }
+  // A submitted report is bound to this attempt. Tool progress and ordinary chat are never delivery instructions.
+  const submitted=task && store.getSetting<import('@agora/protocol').Report & {text:string}>('submission:'+attemptId);
+  const report=finalEv.type==='turn.completed' && (submitted ?? finalEv.report);
+  const confirmed=!!report && !!(submitted?.text || (finalEv.type==='turn.completed' && finalEv.finalText.trim()));
+  const flags=new Set<Assessment>(report && report.assessment || []);
+  const localPassed=!!(task?.review && report && report.localPassed);
+  if (localPassed) flags.add('unverified');
+  if (flags.size>1) flags.delete('passed');
+  const assessment=flags.size ? [...flags] : undefined;
   function persist(refusal?: Refusal) {
     if (task) {
       store.activity.delete(task.taskId);
@@ -301,9 +267,9 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     if (task && turnError) store.setSetting('turnError:' + task.taskId, turnError);
     store.appendEvent('turn.terminal', { ...execution, terminalType: finalEv.type, ...(turnError && { turnError }),
       ...(lastMessage && 'finalText' in finalEv && lastMessage === finalEv.finalText ? { mirrorsMessage: true } : {}),
-      finalText: 'finalText' in finalEv ? finalEv.finalText ?? '' : '', outcomeUnknown });
+      finalText: submitted?.text ?? ('finalText' in finalEv ? finalEv.finalText ?? '' : ''), outcomeUnknown });
   }
-  return { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment, localPassed, usedTools, lastTool, job };
+  return { finalEv, outcomeUnknown, issue, persist, lastMessage, submitted, confirmed, assessment, localPassed, usedTools, jobs };
 }
 
 /** The files that an approval would change, as far as the engine names them. */

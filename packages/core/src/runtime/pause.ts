@@ -43,7 +43,7 @@ export function requestWrap(store:WorkspaceStateStore,exec:ActiveTaskExecution,m
   };
   if(mode==='interrupt') return interrupt();
   mark('sent');
-  const text='[Agora 用户暂停] 现在收尾，优先于原验收。不要启动下一批或新增派单。安全保存当前结果，用 agora_collaborate 的 checkpoint 简述进度、外部作业、未完成项和恢复位置，随后立即结束本轮等待指示。无需交付标记。'+
+  const text='[Agora 用户暂停] 现在收尾，优先于原验收。不要启动下一批或新增派单。安全保存当前结果，用 agora_collaborate 的 checkpoint 简述进度、外部作业、未完成项和恢复位置，随后立即结束本轮等待指示。'+
     (reason?'用户说明 '+JSON.stringify(reason.slice(0,1500)):'');
   later(15000,()=>{
     expired=true;

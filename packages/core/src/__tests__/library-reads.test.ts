@@ -53,9 +53,9 @@ it('delivers an addressed request to a busy member at once',async()=>{
   expect(env.org.store.listWaves()).toHaveLength(1);
 });
 
-it('refuses work for a member that is not at work, and points to Chief',async()=>{
+it('keeps a contact for the named member’s queued task',async()=>{
   const {env}=setup();
   const ws=new UserWorkspace(env.org);
-  await expect(ws.submit('user:cli','idle',{text:'@named 看看日志'})).rejects.toMatchObject({code:'MEMBER_IDLE'});
+  await expect(ws.submit('user:cli','idle',{text:'@named 看看日志'})).resolves.toMatchObject({agentId:'named',status:'next_turn'});
   expect(env.org.store.listWaves()).toHaveLength(1);
 });

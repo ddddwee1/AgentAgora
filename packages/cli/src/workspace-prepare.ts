@@ -3,7 +3,7 @@ import { constants, readFileSync, copyFileSync, existsSync, mkdirSync, rmSync, w
 import { join, dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parentPort, workerData } from 'node:worker_threads';
-import { openWorkspace, withoutApprovalMode, type AgoraOrchestratorOptions } from '@agora/core';
+import { openWorkspace, type AgoraOrchestratorOptions } from '@agora/core';
 import { fileHash, inspectBackup, paths, preview, projectFiles, readState, setting, type Change, type Manifest } from './workspace-files.js';
 import { flush, versionOf } from './upgrade/state.js';
 import { installedProviders } from './workspace-providers.js';
@@ -70,12 +70,12 @@ function archive(options:Options, backup:string) {
 function keepTeam(db:DatabaseSync,source:string) {
   db.prepare('ATTACH DATABASE ? AS prior').run(source);
   // Migrated schemas may have the same columns in a different physical order.
-  for(const [table,where] of [['principals',"tenure='persistent'"],
+  for(const [table,where] of [['principals','active=1'],
     ['agent_runtime_bindings','agent_id IN (SELECT agent_id FROM main.principals)'],['projects','1']] as const) {
     const columns=db.prepare('PRAGMA main.table_info('+table+')').all().map(c=>c.name).join(',');
     db.exec('DELETE FROM main.'+table+'; INSERT INTO main.'+table+' SELECT '+columns+' FROM prior.'+table+' WHERE '+where);
   }
-  db.exec(`DELETE FROM workspace_settings;
+  db.exec(`DELETE FROM workspace_settings WHERE key NOT IN ('session.version','session.id');
     INSERT INTO workspace_settings SELECT * FROM prior.workspace_settings WHERE key IN
       ('root','config','configFile','configBase','git.repositories');
     DELETE FROM events; DELETE FROM idempotency_keys;`);
@@ -108,7 +108,7 @@ export async function prepare(options:Options, providers:AgoraOrchestratorOption
       configFile=setting<string>(db,'configFile')!;
       if(!configFile || setting(db,'root')!==root) throw new Error('配置或根目录不匹配');
       if(restore && (existsSync(configFile)?fileHash(configFile):null)!==restore.m.config){
-        writeFileSync(config,restore.m.config ? withoutApprovalMode(readFileSync(join(restore.dir,'config.yaml'),'utf8')) : 'version: 1\n',
+        writeFileSync(config,restore.m.config ? readFileSync(join(restore.dir,'config.yaml'),'utf8') : 'version: 1\n',
           {mode:0o600,flag:'wx',flush:true});
         configFile=config;
       }

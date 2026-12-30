@@ -33,8 +33,8 @@ function fixture(settings='{}'){
       if(output==='request') {await c.waitForApproval('attempt','forbidden');return;}
       text=typeof output==='string'?output:JSON.stringify(output);
     } else if(c.prompt.startsWith('[CHAT]')) text='new reply';
-    else text=answer+'\n'+c.prompt.match(/\[\[agora:done:[^\]]+\]\]/g)?.at(-1);
-    c.emit({hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),type:'turn.completed',finalText:text});
+    else text=answer;
+    c.emit({hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),type:'turn.completed',finalText:text,report:text===answer?{}:undefined});
   }});
   const open=vi.spyOn(engine,'openSession');
   const options={workspaceId:'demo',dbPath:join(base,'state.sqlite'),providers:{'agy-acp':engine}};

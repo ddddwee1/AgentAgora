@@ -107,8 +107,7 @@ describe('pause, resume, cancel and status in the command line', () => {
     const mock = new ScriptedMockAdapter({
       onTurn: async (ctx) => {
         turns.push(ctx.hostSessionId.split(':')[1]!);
-        const marker = /\[\[agora:done:[^\]]+\]\]/.exec(ctx.prompt)?.[0] ?? '';
-        ctx.emit({ type: 'turn.completed', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, finalText: 'ok\n' + marker, timestamp: 1 });
+        ctx.emit({ type: 'turn.completed', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, finalText: 'ok',report:{}, timestamp: 1 });
       },
     });
     const ws = openWorkspace({

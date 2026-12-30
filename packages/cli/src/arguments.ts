@@ -42,35 +42,10 @@ const commands: Readonly<Record<string, Command>> = {
   status: { retired: { wave: '查看目标请用 agora status <目标编号>' } },
   pause: { values: ['seen'], switches:['drain','interrupt'] },
   resume: { values: ['seen'], retired: { run: 'resume 会一直跟到目标结束' } },
-  cancel: {},
+  cancel: {}, 'confirm-stopped': {}, jobs: {text:2},
   answer: { text: 2 },
   commit: { values: ['message'], retired: { project: '一个工作区只对应一个目录' } },
   kb: kbOptions,
-};
-
-// Commands of earlier releases, with what to do instead.
-const gone: Readonly<Record<string, string>> = {
-  tui: '直接运行 agora',
-  attach: '直接运行 agora 打开界面',
-  init: '在项目目录里直接运行 agora，就会登记为工作区',
-  board: '看板由成员维护，需要留存的内容请让 Chief 存成文档',
-  task: '用 agora pause|resume|cancel|status <任务编号>',
-  wave: '用 agora pause|resume|cancel|status <目标编号>',
-  reconcile: '中断的任务核对已停止后，用 agora resume <任务编号> 继续',
-  inbox: '送达不明的消息直接重发即可',
-  changes: '不带文件运行 agora commit 查看改动',
-  approve: '引擎的执行申请已自动答复，不再需要审批',
-  deny: '引擎的执行申请已自动答复，不再需要审批',
-  setup: '一个工作区只对应一个目录，成员由 Chief 按需创建',
-  project: '一个工作区只对应一个目录，其他目录各自打开为工作区',
-  worker: '成员由 Chief 按需创建',
-  reorg: '一个工作区只对应一个目录，成员由 Chief 按需创建',
-  consult: '直接请 Chief 安排评审',
-  checks: '成员自己运行测试，不再登记检查',
-  prefs: '开发约定请写进仓库的 AGENTS.md，Claude Code 成员读 CLAUDE.md',
-  worktree: '需要隔离时自己建 Git worktree，作为新工作区打开',
-  library: '知识库请用 agora kb',
-  message: '在对话里用 @成员 给执行中的成员留言',
 };
 
 const command = (name: string | undefined) => name !== undefined && Object.hasOwn(commands, name) ? commands[name] : undefined;
@@ -107,7 +82,6 @@ export function parseFlags(argv: readonly string[]) {
   const name = findCommand(argv) ?? '';
   const spec = name ? command(name) : open;
   if (!spec) {
-    if (Object.hasOwn(gone, name)) throw new Error(`${name} 命令已移除，${gone[name]}。`);
     const guess = closest(name, Object.keys(commands));
     throw new Error(`没有 ${name} 命令${guess ? `，是否想用 ${guess}` : ''}。用 agora help 查看全部命令。`);
   }

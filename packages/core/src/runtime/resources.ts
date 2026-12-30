@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { readdirSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { ResourceSchema, type Resource } from '@agora/protocol';
@@ -66,6 +68,8 @@ export function allocation(store:WorkspaceStateStore,request:Resource,taskId:str
   {value:Resource;busy?:undefined}|{value?:undefined;busy:Blocker} {
   const occupied=new Map<string,Blocker>();
   for (const peer of store.resourcePeers?.() ?? [store]) {
+    for(const r of peer.pendingResources())for(const name of r.resources)
+      occupied.set(canonicalResource(name),{owner:'归档前的作业待核对',uncertain:true});
     for (const h of peer.heldResources()) {
       if (peer===store && h.taskId===taskId || h.access==='shared' && request.access==='shared') continue;
       occupied.set(canonicalResource(h.name),{owner:peer===store?h.assignee:'其他工作区',uncertain:h.uncertain});
@@ -91,8 +95,7 @@ export function allocation(store:WorkspaceStateStore,request:Resource,taskId:str
       const physical=Number(local[2]);
       const type=local[1] as 'gpu'|'npu';
       const visible=devicePool(type).find(d=>d.physical===physical)?.visible??null;
-      if (visible===null && (process.env['AGORA_'+type.toUpperCase()+'_DEVICES']!==undefined ||
-          process.env[type==='npu'?'ASCEND_RT_VISIBLE_DEVICES':'CUDA_VISIBLE_DEVICES']!==undefined))
+      if (visible===null)
         return {busy:{owner:name+' 不在可用设备列表',uncertain:false,unavailable:true}};
       devices.push({physical,visible});
     }
@@ -102,5 +105,32 @@ export function allocation(store:WorkspaceStateStore,request:Resource,taskId:str
 }
 
 export function requirement(store:WorkspaceStateStore,id:string) {
-  return store.getSetting<Resource>('resource:'+id) ?? store.getSetting<Resource>('reportResource:'+id);
+  return store.getSetting<Resource>('resource:'+id);
+}
+
+// On-demand observation, outside the allocation transaction. Keep only
+// aggregate readings, never process IDs, command lines or owner names.
+export async function observeDevices(){
+  return (await Promise.all((['npu','gpu'] as const).map(async type=>{
+    const cards=devicePool(type), usage=new Map<number,number>();
+    if(!cards.length)return [];
+    try {
+      const run=promisify(execFile), options={timeout:6000,maxBuffer:1024*1024};
+      if(type==='gpu'){
+        const {stdout}=await run('nvidia-smi',['--query-gpu=index,memory.used','--format=csv,noheader,nounits'],options);
+        for(const [,id,mb] of stdout.matchAll(/^(\d+),\s*(\d+)\s*$/gm))usage.set(Number(id),Number(mb));
+      } else {
+        const {stdout}=await run('npu-smi',['info'],options);
+        const table=stdout.split(/Process id\s*\|\s*Process name/i)[1];
+        if(table)for(const row of table.split('\n')){
+          const fields=row.split('|').map(s=>s.trim());
+          if(/^\d+$/.test(fields[1]??'') && /^\d+$/.test(fields[2]??'') && /^\d+$/.test(fields[4]??'')){
+            const id=Number(fields[1]);
+            usage.set(id,(usage.get(id)??0)+Number(fields[4]));
+          }
+        }
+      }
+    } catch { /* Driver absent, timed out or returned no reading. */ }
+    return cards.map(c=>({...c,observedMemoryMB:usage.get(c.physical)??null}));
+  }))).flat();
 }

@@ -120,7 +120,7 @@ export class Coordination {
     const org=this.org,{store}=org;
     const agent=store.getPrincipal(exec.agentId);
     const active=()=>exec.waitingJob && !exec.settling && !exec.abortController.signal.aborted &&
-      org.getActiveExecutionContextForAgent(exec.agentId)?.attemptId===exec.attemptId;
+      store.getAttempt(exec.attemptId)?.status==='running';
     if(!agent || !active()) return 'stale' as const;
     let accepted=false;
     await this.enqueue(agent,async signal=>{
@@ -165,20 +165,59 @@ export class Coordination {
     },()=>{});
   }
 
+  // Re-check persisted invitations at boot, capacity changes and resume.
+  // Ordinary mail can wake a text-only reader, never a second writer.
+  recheck() {
+    const org=this.org,{store}=org;
+    for (const task of store.listTasks({status:'paused'})) {
+      const p=checkpoint(store,task.taskId);
+      if(p?.state==='offered' && p.recipient && !this.queues.has(p.recipient) &&
+        !store.getSetting('userPaused:'+task.taskId) && !store.getSetting('offerFailed:'+p.id))this.offer(p);
+    }
+    for(const d of store.listInboxDeliveries({status:'queued'})){
+      const message=store.message(d.messageId);
+      if(!message?.metadata?.standalone)continue;
+      const name=d.recipientAgentId,agent=store.getPrincipal(name);
+      if(!agent?.active || agent.generation!==d.generation || org.isAgentBusy(name))continue;
+      const lease='contact:'+d.messageId;
+      if(!store.leaseSpecificInboxDelivery({...d,turnLease:lease,leaseAttemptId:lease}))continue;
+      this.enqueue(agent,async signal=>{
+        const reply=await this.ask(agent,JSON.stringify({from:message.fromActor,text:d.body}),
+          '你是 '+name+'，收到了工作区留言。只针对本条消息给出简短答复，写入 text。需要执行操作时说明所需分工，不声称已经执行',signal);
+        if(typeof reply.text!=='string'||!reply.text.trim())throw Error('empty contact response');
+        const text=reply.text.trim().slice(0,4000);
+        store.transaction(()=>{
+          store.confirmInboxLeases(lease);
+          const sender=message.fromActor;
+          const target=sender.startsWith('agent:') && store.getPrincipal(sender.slice(6));
+          if(target && target.active)org.sendChannelMessage({caller:agent,fromActor:'agent:'+name,toAgentId:target.agentId,
+            scopeId:target.role==='chief'?'root':'project:'+target.projectId,body:text,
+            waveId:typeof message.metadata?.sourceWave==='string'?message.metadata.sourceWave:undefined});
+          else store.appendChannelMessage({scopeId:d.scope,fromActor:'agent:'+name,toActor:sender,body:text});
+          store.appendEvent('task.message',{agentId:name,messageId:d.messageId,state:'answered'});
+        });
+      },()=>{
+        store.markInboxLeasesUnknown(lease,'未确认留言答复');
+        store.appendEvent('wave.control_report',{agentId:'chief',text:name+' 尚未确认留言 '+d.messageId});
+      });
+    }
+  }
+
   // An idle recipient can examine a transfer without a second writer.
   offer(point:Checkpoint) {
     const org=this.org,{store}=org;
     const t=store.getTask(point.taskId);
     const agent=point.recipient && store.getPrincipal(point.recipient);
     if (!t || !agent || org.isAgentBusy(agent.agentId) || store.goalControl(t.waveId).paused) return;
-    const failed=()=>store.appendEvent('wave.control_report',{waveId:t.waveId,agentId:'chief',
-      text:'任务 '+t.taskId+' 的移交未确认，原负责人和进度保留，请协调。'});
+    const failed=()=>{store.setSetting('offerFailed:'+point.id,true);store.appendEvent('wave.control_report',{waveId:t.waveId,agentId:'chief',
+      text:'任务 '+t.taskId+' 的移交未确认，原负责人和进度保留，请协调。'})};
     this.enqueue(agent,async signal=>{
       const reply=await this.ask(agent,JSON.stringify({offer:point,criteria:t.acceptanceCriteria,repoWrite:t.repoWrite}),
-        '你是 '+agent.agentId+'，仅判断是否愿意接手同伴任务。返回 action 为 accept 或 decline，text 写依据，不执行原任务',signal);
+        '你是 '+agent.agentId+'，核对 pending 中仍需跟进的依赖，仅判断是否愿意一起接手。返回 action 为 accept 或 decline，text 写依据，不执行原任务',signal);
       if ((reply.action!=='accept' && reply.action!=='decline') || typeof reply.text!=='string') throw Error('invalid decision');
       const action=reply.action,note=reply.text;
-      if (checkpoint(store,t.taskId)?.state!=='offered')return;
+      if (checkpoint(store,t.taskId)?.id!==point.id || checkpoint(store,t.taskId)?.state!=='offered' ||
+          store.goalControl(t.waveId).paused || store.getSetting('userPaused:'+t.taskId))return;
       const result=store.transaction(()=>decideCheckpoint(store,agent,t.waveId,t.taskId,point.id,action,note));
       if(result.state==='transferred') org.continueGoal(t.waveId,store.goalControl(t.waveId).revision);
       else failed();

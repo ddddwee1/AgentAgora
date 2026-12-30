@@ -12,7 +12,7 @@ import { catalogChoice } from './model-directory.js';
 import { requestedResource, requirement } from '../runtime/resources.js';
 export { requestedResource };
 
-// Validate the entire recipient list before the assignment creates temporary members.
+// Validate the entire recipient list before the assignment creates members.
 export function selectMembers(org: AgoraOrchestrator, args: Record<string,unknown>) {
   if (args.agent !== undefined && args.members !== undefined)
     invalid('INVALID_MEMBERS','请选择单一 agent 或 members 列表');
@@ -94,25 +94,24 @@ export function assignmentPlan(org:AgoraOrchestrator, actor:AgentPrincipal, wave
 }
 
 /** Members join a goal when they are first asked, and leave with it. Checks the whole list before anybody joins. */
-export function addMembers(org: AgoraOrchestrator, waveId: string, members: readonly { readonly id: string; readonly model?: ModelInput }[]) {
+export function addMembers(org: AgoraOrchestrator, waveId: string | undefined, members: readonly { readonly id: string; readonly model?: ModelInput }[]) {
   const { store } = org;
   const { projectId, rootDir } = store.project;
   const missing = members.filter(({id, model}) => {
     const current = store.getPrincipal(id);
-    if (!current || (!current.active && current.tenure === 'ephemeral')) return true;
+    if (!current) return true;
     if (current.role !== 'worker' || !current.active) conflict('WORKER_ID_CONFLICT', '成员名 ' + id + ' 已被占用或停用，请换一个名称');
-    if (current.tenure === 'ephemeral' && current.ownerWaveId !== waveId) conflict('WORKER_BUSY', '临时成员已绑定其他目标 ' + id);
     if (model) requireModel(org, current, model);
     return false;
   });
   if (!missing.length) return;
-  const wave = required(store.getWave(waveId), 'Wave', waveId);
-  if (wave.status !== 'running' || wave.cancelledByUser) conflict('WAVE_INACTIVE', '目标已结束，不能再加入成员');
+  const wave = waveId && required(store.getWave(waveId), 'Wave', waveId);
+  if (wave && (wave.status !== 'running' || wave.cancelledByUser)) conflict('WAVE_INACTIVE', '目标已结束，不能再加入成员');
   store.transaction(() => {
     for (const { id: agentId, model } of missing) {
       const member: AgentPrincipal = {
         workspaceId: store.workspaceId, agentId, role: 'worker', projectId, generation: (store.getPrincipal(agentId)?.generation ?? 0) + 1,
-        tenure: 'ephemeral', ownerWaveId: waveId, allowedScopes: ['project:' + projectId],
+        allowedScopes: ['project:' + projectId],
         fileScope: { projectRoots: [rootDir], sharedReadOnlyDeps: [], runtimeReadOnlyDirs: [], writableRoots: [rootDir] },
       };
       const binding = org.resolveMemberModel(member, model);

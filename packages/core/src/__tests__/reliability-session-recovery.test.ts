@@ -5,7 +5,7 @@ import { addWorker, makeGitWorkspace, makeSimpleEnv } from './reliability-fixtur
 const metadata = (env: ReturnType<typeof makeSimpleEnv>, intentId: string) => env.orch.store.getSetting('executionIntentMeta:' + intentId);
 
 describe('session recovery', () => {
-    it('retires temporary members online on reconciliation.completed', async () => {
+    it('keeps the member identity across reconciliation', async () => {
       const env = makeSimpleEnv();
       const wave1 = env.orch.store.createWave({ waveId: 'wv-rec-1', goal: 'online retire' });
       addMembers(env.orch, wave1.waveId, [{ id: 'main/temp1', model: { engineKind: 'scripted-mock' } }]);
@@ -35,22 +35,13 @@ describe('session recovery', () => {
       const res = await env.orch.dispatchTaskAttempt(task1.taskId, { prompt: 'do work' });
       expect(res.executionIntent.status).toBe('needs_reconciliation');
 
-      // Cancel wave: the temporary member MUST stay active while reconciliation intent is unresolved!
       env.orch.store.updateWave(wave1.waveId, { status: 'cancelled', cancelledByUser: true });
-      env.orch.retireTemporary(wave1.waveId);
-      expect(env.orch.store.getPrincipal('main/temp1')?.active).toBe(true);
-
-      // The user confirms the stop -> `reconciliation.completed` -> online microtask retires main/temp1!
       await expect(env.orch.reconciliationManager.confirmStopped('user:op', 'confirm-1', task1.taskId))
         .resolves.toEqual({ taskId: task1.taskId, status: 'cancelled' });
 
-      // Flush microtask queue
-      await Promise.resolve();
-      await Promise.resolve();
-
       const completedEvents = env.orch.store.listEventsAfter(0).filter((e) => e.eventType === 'reconciliation.completed');
       expect(completedEvents.length).toBeGreaterThanOrEqual(1);
-      expect(env.orch.store.getPrincipal('main/temp1')).toMatchObject({ active: false, generation: 2 });
+      expect(env.orch.store.getPrincipal('main/temp1')).toMatchObject({ active: true, generation: 1 });
     });
 
     it('[P1-4] cleans up lock, busy session, concurrency slot, task status, and inbox leases when prompt builder throws after claim', async () => {
@@ -664,11 +655,15 @@ describe('restart after a crash', () => {
     org.store.createWave({ waveId: 'w', goal: 'g' });
     org.store.createTask({ taskId: 't', waveId: 'w', projectId: 'main', title: 't', assignee: 'named', acceptanceCriteria: 'ok' });
     await expect(org.dispatchTaskAttempt('t', { prompt: 'go', crashPoint: 'after_dispatch_before_result' })).rejects.toThrow();
-    // A required helper failed in the meantime and closed the owner. The daemon died before the owner's turn ended.
+    // The verdict was saved before the daemon died, but no stop receipt arrived.
+    const attemptId=org.store.listAttempts('t')[0]!.attemptId;
+    org.store.setSetting('job:t',[{id:'remote',external:'batch',taskId:'t',attemptId,status:'running'}]);
     org.store.updateTask('t', { status: 'failed' });
 
     const { store, reconciliationManager } = await env.restart();
     expect(store.getTask('t')!.status).toBe('failed');
+    expect(store.getSetting('job:t')).toMatchObject([{status:'unknown'}]);
+    expect(store.activeJobCount()).toBe(0);
     const [intent] = store.listExecutionIntents({ taskId: 't' });
     expect(intent).toMatchObject({ status: 'needs_reconciliation', stopEvidence: 'unknown' });
     // Nobody knows whether the old turn still writes, so the directory stays protected until that is settled.
@@ -676,6 +671,7 @@ describe('restart after a crash', () => {
     // Confirmed, it lets go of the directory and leaves the verdict as it was.
     await expect(reconciliationManager.confirmStopped('user:cli', 'done', 't')).resolves.toEqual({ taskId: 't', status: 'failed' });
     expect(store.listDirectoryLocks()).toEqual([]);
+    expect(store.getSetting('job:t')).toMatchObject([{status:'exited'}]);
     expect(store.getExecutionIntent(intent!.intentId)).toMatchObject({ status: 'reconciled', stopEvidence: 'stopped_partial' });
   });
 });

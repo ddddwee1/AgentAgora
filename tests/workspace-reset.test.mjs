@@ -56,7 +56,7 @@ test('both reset modes, notes bound to the project, stale callers and restore wi
   const box=openBox(t);
   const {id,home,cwd,db,file,call,plan,apply,ok,stop,run}=box;
   const yaml=join(cwd,'agora.config.yaml');
-  const original='version: 1\nruntime: {defaultPermissionMode: yolo, maxResidentProcesses: 9}\n';
+  const original='version: 1\nruntime: {maxResidentProcesses: 9}\n';
   writeFileSync(yaml,original);
   writeFileSync(join(cwd,'source.txt'),'uncommitted');
   const artifacts=join(cwd,'.agora','artifacts');
@@ -121,11 +121,10 @@ test('both reset modes, notes bound to the project, stale callers and restore wi
   const latest=apply(plan('restore',third.backup),'restore',third.backup);
   assert.equal(readFileSync(join(artifacts,latest.generation,'new.md'),'utf8'),'archived document');
   assert.equal(readFileSync(join(owned,'new.md'),'utf8'),'newer document');
-  // The project's file changed since the backup. The copy that is restored loses the approval mode, and nothing else.
+  // Restore the exact saved configuration without overwriting later edits to the project.
   const old=apply(plan('restore',second.backup),'restore',second.backup);
   assert.notEqual(old.configFile,yaml);
-  assert.match(readFileSync(old.configFile,'utf8'),/maxResidentProcesses: 9/);
-  assert.doesNotMatch(readFileSync(old.configFile,'utf8'),/defaultPermissionMode/);
+  assert.equal(readFileSync(old.configFile,'utf8'),original);
   assert.equal(readFileSync(yaml,'utf8'),original+'# edited\n');
 });
 

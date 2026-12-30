@@ -59,9 +59,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     if (hang) return void (run && spawn('/bin/sh', ['-c', run], { cwd: params.cwd, detached: true, stdio: 'ignore' }));
     if (end) return send({ method: 'turn/completed', params: { threadId, turn: { ...turn, ...end } } });
     if (run) execFileSync('/bin/sh', ['-c', run], { cwd: params.cwd, stdio: 'ignore' });
-    const done = params.input[0].text.match(/\\[\\[agora:done:[^\\]]+\\]\\]/)?.[0];
     setTimeout(() => {
-      const text = 'work done' + (done ? '\\n' + done : '');
+      const text = 'work done';
       send({ method: 'item/completed', params: { threadId, turnId: turn.id, item: { type: 'agentMessage', id: 'm' + turns, text } } });
       send({ method: 'turn/completed', params: { threadId, turn: { ...turn, status: 'completed' } } });
       if (exitAfterTurn) setTimeout(() => process.exit(0), 20);
@@ -118,10 +117,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         options: [...(allow ? [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }] : []), { optionId: 'deny', kind: 'reject_once', name: 'Deny' }] } });
       appendFileSync(join(dir, 'trace.log'), JSON.stringify([toolCall.title, (await answer).outcome.optionId]) + '\\n');
     }
-    const done = params.prompt[0].text.match(/\\[\\[agora:done:[^\\]]+\\]\\]/)?.[0];
     for (const part of [text].flat())
       send({ method: 'session/update', params: { sessionId: 'native', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: part } } } });
-    if (done) send({ method: 'session/update', params: { sessionId: 'native', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n' + done } } } });
     send({ id, result: { stopReason } });
   } else if (!method) waiting.get(id)?.(result);
   else if (id !== undefined) send({ id, result: {} });
@@ -146,4 +143,15 @@ export function installAcpEngine(dir: string) {
   writeFileSync(command, acpSource);
   chmodSync(command, 0o755);
   return { command, plan, answers: () => existsSync(trace) ? readFileSync(trace, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as [string, string]) : [] };
+}
+
+// These process fixtures exercise transport lifetimes without an MCP server.
+// The script's terminal work result supplies the structured submission.
+export function reporting<T extends import('@agora/adapters').AgentSessionProvider>(engine:T):T {
+  const start=engine.startTurn.bind(engine);
+  engine.startTurn=async function* (...args) {
+    for await(const event of start(...args))
+      yield event.type==='turn.completed' && event.finalText.trim() ? {...event,report:{}} : event;
+  };
+  return engine;
 }

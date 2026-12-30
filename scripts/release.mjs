@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
+  existsSync,
   cpSync,
   mkdirSync,
   mkdtempSync,
@@ -21,11 +22,14 @@ mkdirSync(output, { recursive: true });
 const temp = mkdtempSync(join(output, 'release-'));
 const target = join(temp, name);
 try {
-  // Avoid shipping old test helpers left in dist by a previous incremental build.
+  // Incremental tsc leaves output for deleted sources, including retired modules and tests.
   for (const name of readdirSync('packages')) {
     const dir = join('packages', name, 'dist');
-    for (const file of readdirSync(dir, {recursive: true, withFileTypes: true})) {
-      if (file.isDirectory() && file.name === '__tests__') rmSync(join(file.parentPath, file.name), {recursive: true});
+    for (const file of readdirSync(dir, {recursive: true})) {
+      const stem = file.replace(/\.(?:js|d\.ts)(?:\.map)?$/, '');
+      if (file === stem) continue;
+      const source = join('packages', name, 'src', stem);
+      if (file.includes('__tests__/') || !(existsSync(source+'.ts') || existsSync(source+'.tsx'))) rmSync(join(dir, file));
     }
   }
   // The workspace uses pnpm's shared lockfile and linked local packages.
@@ -41,7 +45,7 @@ try {
   }
   copyFileSync('README.md', join(target, 'README.md'));
   mkdirSync(join(target, 'docs'));
-  for (const guide of ['GUIDE.md', 'DEVELOPMENT.md', 'ARCHITECTURE.md', 'REMOTE-MULTIUSER.md', 'KNOWLEDGE.md', 'ROADMAP-0.45.md']) {
+  for (const guide of ['GUIDE.md', 'DEVELOPMENT.md', 'ARCHITECTURE.md', 'REMOTE-MULTIUSER.md', 'KNOWLEDGE.md', 'ROADMAP-0.45.md', 'ROADMAP-0.46.md']) {
     copyFileSync(join('docs', guide), join(target, 'docs', guide));
   }
   cpSync('docs/examples/general', join(target, 'docs/examples/general'), { recursive: true });
