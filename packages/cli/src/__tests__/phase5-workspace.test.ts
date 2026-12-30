@@ -1329,6 +1329,54 @@ it.each(['resume','cancel'])('directs a blocked goal to the missing child and se
   expect(goalOverview(a.org.buildWorkspaceSnapshot().tasks)?.open).toBe(false);
 });
 
+it('retries a missing-delivery task even while a sibling task in the same wave is still running',async()=>{
+  const a=await setup(false,false);
+  a.hire('slow','specialist');
+  let releaseSlow!:()=>void;
+  const slowGate=new Promise<void>(resolve=>{releaseSlow=resolve;});
+  let slowRunning=false;
+  let namedAttempts=0;
+  let retriedWhileSlowActive=false;
+  let missingChild='';
+  a.turns.mockImplementation(async c=>{
+    const id=c.hostSessionId.split(':')[1]!;
+    const marker=c.prompt.match(/\[\[agora:done:task-[\w-]+\]\]/g)?.at(-1);
+    const done=(text:string)=>c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:text});
+    if (id==='lead' && !c.prompt.includes('acceptedResults=')) {
+      const r1=a.collaborate('lead',{action:'review',agent:'named',required:true,text:'fast missing delivery'});
+      missingChild=r1.taskIds[0]!;
+      a.collaborate('lead',{action:'review',agent:'slow',required:true,text:'slow sibling'});
+      return done('delegated');
+    }
+    if (id==='named') {
+      namedAttempts++;
+      if (namedAttempts<=2) return done('missing confirmation line '+namedAttempts);
+      retriedWhileSlowActive=slowRunning;
+      return done('confirmed retry\n'+marker);
+    }
+    if (id==='slow') {
+      slowRunning=true;
+      await slowGate;
+      slowRunning=false;
+      return done('slow done\n'+marker);
+    }
+    return done('all done\n'+(marker??''));
+  });
+  const pending=a.assign('lead','concurrent retry missing delivery');
+  await vi.waitFor(()=>{
+    expect(slowRunning).toBe(true);
+    expect(missingChild).toBeTruthy();
+    expect(a.org.store.getTask(missingChild)?.status).toBe('awaiting_review');
+  });
+  const retryReceipt=await a.rpc('task.unpause',{workspaceId:'test',taskId:missingChild,commandId:'retry-while-sibling-runs'});
+  expect(retryReceipt).toMatchObject({taskId:missingChild,status:'ready',revision:2});
+  await vi.waitFor(()=>expect(a.org.store.getTask(missingChild)?.status).toBe('succeeded'));
+  expect(retriedWhileSlowActive).toBe(true);
+  releaseSlow();
+  const result=await pending;
+  expect(result.data,result.err).toMatchObject({status:'succeeded',exitCode:0});
+});
+
 it('accepts a confirmation only with a body and removes the protocol line from streaming and history',async()=>{
   const a=await setup(true,false);
   const chunks:string[]=[];

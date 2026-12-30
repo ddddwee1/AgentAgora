@@ -1150,3 +1150,34 @@ it('keeps the full assignment on demand when continuing a long request',async()=
   expect(goalOverview([...tasks,{...tasks[1]!,taskId:'superseded',assessment:['failed'],replacedBy:tasks[1]!.taskId}]))
     .toMatchObject({label:'已交付',delivered:2,total:2});
 });
+
+it('resumes a writable Chief while a same-wave subdirectory writer holds its lock',async()=>{
+  let releaseSlow!:()=>void;
+  let markSlowStarted!:()=>void;
+  const slowGate=new Promise<void>(resolve=>{releaseSlow=resolve;});
+  const slowStarted=new Promise<void>(resolve=>{markSlowStarted=resolve;});
+  let slowRunning=false;
+  let chiefWokeWhileSlowHeldLock=false;
+  const a=fixture(async(id,call,prompt)=>{
+    if(id==='chief'){
+      if(!prompt.includes('acceptedResults=')){
+        call('delegate',{agent:'slow',scopeDir:'front',text:'slow edit'});
+        call('delegate',{agent:'fast',scopeDir:'back',text:'fast edit'});
+      }else if(prompt.includes('done by main/fast') && !prompt.includes('done by main/slow')){
+        chiefWokeWhileSlowHeldLock=slowRunning && a.org.store.listDirectoryLocks().some(l=>l.holderAgentId==='main/slow');
+        releaseSlow();
+      }
+    }else if(id==='main/slow'){
+      slowRunning=true;
+      markSlowStarted();
+      await slowGate;
+      slowRunning=false;
+    }else if(id==='main/fast'){
+      await slowStarted;
+    }
+  },{},4);
+  const result=await a.run('parallel chief and subdir writers');
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(chiefWokeWhileSlowHeldLock).toBe(true);
+});

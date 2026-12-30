@@ -14,6 +14,10 @@ function overlaps(a: string, b: string) {
   return a === b || a.startsWith(b.endsWith(sep) ? b : b + sep) || b.startsWith(a.endsWith(sep) ? a : a + sep);
 }
 
+export function directoriesOverlap(a: string, b: string): boolean {
+  return overlaps(canonicalizeDir(a), canonicalizeDir(b));
+}
+
 function assertAvailable(dir: string, holder: DirectoryLockRecord | null) {
   if (!holder) return;
   const { workspaceId, intentId, writeGeneration, taskId } = holder;
@@ -247,17 +251,25 @@ export class DirectoryWriteLockManager {
     });
   }
 
-  // scopeDir limits where a member may write. Only ordinary attempts in the
-  // same goal and exact physical directory can share, including subdirectories.
+  // scopeDir limits where a member may write. Ordinary attempts in the same
+  // goal share the exact physical directory; the goal's Chief task never blocks
+  // or waits behind its own goal's active writers so orchestration and resumes
+  // stay responsive while workers hold subdirectory locks.
   private compatible(dir:string, requester?:string) {
     if (!requester || !this.store.getSetting('root')) return;
     const task=this.store.getTask(requester);
     if (!task) return;
     const root=canonicalizeDir(dir);
-    return (lock:DirectoryLockRecord)=>lock.status==='held' && lock.workspaceId===this.store.workspaceId &&
-      lock.taskId!==requester && canonicalizeDir(lock.targetDir)===root &&
-      this.store.getTask(lock.taskId)?.waveId===task.waveId &&
-      this.store.getAttempt(lock.attemptId)?.status==='running';
+    const isChief=(t:{readonly taskId:string;readonly assignee:string})=>
+      this.store.getSetting('chiefTask:'+t.taskId)===true ||
+      this.store.getPrincipal(t.assignee)?.role==='chief';
+    const requesterIsChief=isChief(task);
+    return (lock:DirectoryLockRecord)=>{
+      if (lock.status!=='held' || lock.workspaceId!==this.store.workspaceId || lock.taskId===requester) return false;
+      const holder=this.store.getTask(lock.taskId);
+      if (!holder || holder.waveId!==task.waveId || this.store.getAttempt(lock.attemptId)?.status!=='running') return false;
+      return canonicalizeDir(lock.targetDir)===root || requesterIsChief || isChief(holder);
+    };
   }
 
   inspect(targetDir: string, requester?:string): DirectoryLockRecord | null {

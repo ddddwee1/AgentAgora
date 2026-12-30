@@ -111,7 +111,7 @@ export class WaveDriver {
         if (ev.payload.waveId !== waveId) return;
         if (ev.eventType==='wave.control' || (ev.eventType === 'task.created' && ev.payload.background === true) ||
             (ev.eventType === 'task.updated' && ev.payload.status === 'ready' &&
-              (ev.payload.repoWrite === false || ['paused','awaiting_human','waiting_dependency','needs_reconciliation'].includes(String(ev.payload.previousStatus))))) wake?.();
+              (ev.payload.repoWrite === false || ['paused','awaiting_human','waiting_dependency','needs_reconciliation','awaiting_review'].includes(String(ev.payload.previousStatus))))) wake?.();
       }});
       // A sibling can run for hours. It must not hold back a task whose slot, member or directory another goal has freed,
       // nor the next start of a failed engine. The slow look covers what frees without a signal.

@@ -8,7 +8,7 @@ AgentAgora 是运行在 Mac 和 Linux 上的多智能体开发工具。它把 **
 
 ## 当前状态
 
-**0.44.1** 修复 `agora_library` 参数归属校验：`action="write"` 等动作误传其他动作的字段（如 `hardware`）时返回 `400 INVALID_LIBRARY_ARGS` 并明确指出非法字段与可用参数，不再误报 `POLICY_FORBIDDEN (403)`；工具描述中明确 `hardware` 仅用于 `feedback(vote=tested)`。同时延续 `0.44.0` 的无沙箱成员执行策略：取消所有成员（包括带 `scopeDir` 或 `--no-repo-write` / `repoWrite: false` 的 worker）的进程沙箱限制，所有成员的命令均以你的账号权限直接在本机宿主机命名空间运行，Codex、AGY 和 Claude Code 自带的沙箱全部关闭。成员可以新建和使用 conda 环境、安装依赖、直接使用 NPU/GPU、Docker 和 SSH，也能读写项目以外的文件，请只在信任的项目中使用。`--no-repo-write` 和 `scopeDir` 仍保留独立工作目录、写锁调度、提交边界与提示约束，见[成员权限](docs/GUIDE.md#工作区与工具权限)。取消任务时，Codex 正在运行的命令会一并结束。
+**0.44.2** 放开同波次内 Chief 根任务与子目录写者的目录写锁互斥：Chief 持有项目根目录写权限时不再被同一目标内正在运行的子目录写者阻塞自动接续，也不会反向挡住同目标子目录写者启动；并发重叠目录自动标记 `sharedCheckout` 避免误归属仓库级 diff，同时继续严格保持跨目标、跨工作区、`reconciliation_protected` 以及普通子任务间父子目录写锁与 `agora commit` 的互斥保护。同时修复 Issue #2（“重试补交” `/resume <taskId>` 在同波次存在其他运行中任务时因 `missingDeliveries` 仅在波次完全空闲时返回而静默空转，且运行中波次未监听 `awaiting_review -> ready` 唤醒的问题）。延续 `0.44.1`（`agora_library` 参数归属校验返回 `400 INVALID_LIBRARY_ARGS`）与 `0.44.0`（取消 worker 进程沙箱，命令以你的账号权限直接在本机运行，支持 conda、NPU/GPU、Docker 和 SSH；`--no-repo-write` 和 `scopeDir` 仍保留独立工作目录、写锁调度、提交边界与提示约束，见[成员权限](docs/GUIDE.md#工作区与工具权限)）。取消任务时，Codex 正在运行的命令会一并结束。
 
 按 `4` 打开终端的「额度」，或在网页「资源」页查看[当前账号的剩余额度和重置时间](docs/GUIDE.md#查看账号额度)。也可运行 `agora quota`。各 CLI 独立查询，缺少额度接口仍能正常启动。
 

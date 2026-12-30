@@ -214,3 +214,43 @@ it('shares a checkout only within one workspace and goal',async()=>{
   locks.release(dir,one!.writeGeneration);
   expect(b.org.lockManager.inspect(dir)).toBeNull();
 });
+
+it('lets the goal Chief coexist with active subdirectory writers in the same wave without weakening isolation',()=>{
+  const a=fixture('owner');
+  const global=new GlobalDirectoryLockCoordinator();
+  a.org.lockManager.attachGlobalCoordinator(global);
+  const {waveId}=a.wave();
+  const otherWave=a.wave().waveId;
+  const store=a.org.store,locks=a.org.lockManager;
+  const sub=join(a.root,'packages/cli');
+  const workerTask=a.task(waveId,'a');
+  store.updateTaskTargetDir(workerTask.taskId,sub);
+  store.setSetting('narrowScope:'+workerTask.taskId,sub);
+  const workerAtt=store.createAttempt({taskId:workerTask.taskId,executorAgentId:'a',taskRevision:1,turnId:'turn-w'});
+  const workerLock=locks.acquire({taskId:workerTask.taskId,targetDir:sub,attemptId:workerAtt.attemptId,intentId:'exec-w',holderAgentId:'a'},true);
+
+  const chiefTask=store.createTask({projectId:'main',waveId,assignee:'chief',title:'lead',acceptanceCriteria:'lead',targetDir:a.root,repoWrite:true});
+  store.setSetting('chiefTask:'+chiefTask.taskId,true);
+  const otherChief=store.createTask({projectId:'main',waveId:otherWave,assignee:'chief',title:'other',acceptanceCriteria:'other',targetDir:a.root,repoWrite:true});
+  store.setSetting('chiefTask:'+otherChief.taskId,true);
+
+  // Same-wave Chief can inspect and acquire rootDir while worker holds packages/cli.
+  expect(locks.inspect(a.root,chiefTask.taskId)).toBeNull();
+  // Cross-wave Chief is still blocked.
+  expect(locks.inspect(a.root,otherChief.taskId)?.intentId).toBe('exec-w');
+  // Ordinary worker requesting a nested subdirectory is still blocked.
+  const nestedWorker=a.task(waveId,'b');
+  expect(locks.inspect(join(sub,'nested'),nestedWorker.taskId)?.intentId).toBe('exec-w');
+
+  const chiefAtt=store.createAttempt({taskId:chiefTask.taskId,executorAgentId:'chief',taskRevision:1,turnId:'turn-c'});
+  const chiefLock=locks.acquire({taskId:chiefTask.taskId,targetDir:a.root,attemptId:chiefAtt.attemptId,intentId:'exec-c',holderAgentId:'chief'},true);
+  // Another same-wave subdirectory writer can start while Chief holds rootDir.
+  const sibling=a.task(waveId,'b');
+  expect(locks.inspect(join(a.root,'packages/core'),sibling.taskId)).toBeNull();
+
+  // Reconciliation-protected subdirectory lock MUST still block same-wave Chief.
+  locks.release(a.root,chiefLock.writeGeneration,{intentId:chiefLock.intentId});
+  locks.markReconciliationProtected(sub,workerLock.writeGeneration);
+  expect(locks.inspect(a.root,chiefTask.taskId)?.status).toBe('reconciliation_protected');
+  locks.release(sub,workerLock.writeGeneration,{intentId:workerLock.intentId});
+});

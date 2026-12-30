@@ -173,7 +173,16 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         localOnly();
         return ws.reconciliationManager.confirmStopped(actorKey,commandId,id).then(again);
       }
-      if (earlier==='task.retry' || (!earlier && ws.waveTracker.evaluateWaveSummary(task.waveId).missingDeliveries?.includes(id))) {
+      const canRetryMissingDelivery = () => {
+        const current = store.getTask(id);
+        if (!current || current.status !== 'awaiting_review' || !store.getSetting('root')) return false;
+        const wave = store.getWave(current.waveId);
+        if (!wave || wave.cancelledByUser) return false;
+        if (store.listAttempts(id).some(a => a.status === 'running' || a.status === 'cancelling')) return false;
+        if (store.listExecutionIntents({ taskId: id }).some(i => ['pending_dispatch', 'dispatched', 'needs_reconciliation'].includes(i.status))) return false;
+        return true;
+      };
+      if (earlier==='task.retry' || (!earlier && canRetryMissingDelivery())) {
         const {result}=store.executeIdempotentCommand({actorKey,commandId,commandType:'task.retry',payload:{taskId:id},
           handler:()=>store.updateTask(id,{status:'ready',bumpRevision:true})});
         return again(result);

@@ -9,7 +9,7 @@ import type {
 import type { UserInputs } from './user-inputs.js';
 import type { Clock } from '../clock.js';
 import { AgoraCoreError, DirectoryLockError, PolicyForbiddenError, StaleGenerationError } from '../errors.js';
-import { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
+import { DirectoryWriteLockManager, directoriesOverlap } from '../locks/directory-write-lock.js';
 import { MemberModels, modelFailure } from '../org/models.js';
 import { ReconciliationManager, setExecutionIntentMetadata } from '../reconcile/reconciliation-manager.js';
 import { TurnScheduler } from '../scheduler/turn-scheduler.js';
@@ -523,7 +523,7 @@ export class TurnDispatcher {
       // A checkout-wide Git diff cannot establish which of two live
       // contributors authored a file. Do not attribute it to either one.
       if (targetDir) for (const other of sessions.activeTaskExecutions.values()) {
-        if (targetDir===other.targetDir) activeExec.sharedCheckout=other.sharedCheckout=true;
+        if (other.targetDir && directoriesOverlap(targetDir, other.targetDir)) activeExec.sharedCheckout=other.sharedCheckout=true;
       }
       sessions.activeTaskExecutions.set(attemptId, activeExec);
       if (targetDir && store.getSetting('root')) {
