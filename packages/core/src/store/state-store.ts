@@ -188,7 +188,7 @@ export class WorkspaceStateStore extends SqlStore {
   timeline(taskId:string, before:number) {
     return this.db.prepare(`SELECT workspace_seq AS seq,created_at AS at,event_type AS type,payload_json AS data
       FROM events WHERE workspace_id=? AND json_extract(payload_json,'$.taskId')=? AND workspace_seq<?
-      AND event_type IN ('turn.tool_completed','reconciliation.required',
+      AND event_type IN ('turn.tool_completed','reconciliation.required','task.report_requested','task.engine_retry','task.helper_interrupted',
         'reconciliation.completed','task.evidence_linked','task.updated','task.source_read','model.changed','approval.answered')
       ORDER BY workspace_seq DESC LIMIT 101`).all(this.workspaceId,taskId,before)
       .map(row=>({seq:Number(row.seq),at:Number(row.at),type:String(row.type),data:JSON.parse(String(row.data)) as Record<string,unknown>}));

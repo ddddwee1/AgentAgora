@@ -99,6 +99,7 @@ export function cleanScratch(store: WorkspaceStateStore, waveId: string) {
     if (done) ids.add(buildKey(store,t));
     if (['succeeded','cancelled','failed','timed_out'].includes(t.status)) {
       if (t.repoWrite===false) ids.add(t.taskId);
+      if (store.getSetting('reportRetry:'+t.taskId)) ids.add('report:'+t.taskId);
     }
   }
   for (const taskId of ids) {

@@ -17,6 +17,9 @@ const labelOf=(v:unknown)=>states[String(v)]??String(v);
 function line(type:string, data:Record<string,unknown>, local:boolean) {
   switch (type) {
     case 'task.updated': return '任务状态 · '+labelOf(data.status);
+    case 'task.report_requested': return '未收到有效交付，自动补报一次';
+    case 'task.engine_retry': return '引擎暂时不可用，自动重试一次';
+    case 'task.helper_interrupted': return '成员中断，已通知委派人';
     case 'turn.tool_completed': {
       const hint=safeToolHint(data.reason);
       const name=local || data.toolName==='agora_context' || data.toolName==='agora_collaborate' ? data.toolName : '工具';

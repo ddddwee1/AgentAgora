@@ -96,6 +96,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
   let lastMessage: string | undefined;
   let deltas: ReportDeltas | undefined;
   let confirmed = false;
+  let usedTools = false;
   let assessment: Assessment[] | undefined;
   let localPassed = false;
   function reply(raw: string) {
@@ -133,6 +134,8 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       ...(tools.size || lastTool ? {tools:toolActivity()} : {})});
   }
   for await (const ev of stream) {
+    if (ev.type === 'tool.started' || ev.type === 'tool.completed' || ev.type === 'tool.progress' ||
+        ev.type === 'approval.requested' || ev.type === 'user_input.requested') usedTools = true;
     // A separate final message can supply a missing terminal body, but prose
     // preceding another tool call or a new message is only progress.
     if (ev.type === 'tool.started' || ev.type === 'tool.completed' || ev.type === 'message.delta') {
@@ -184,6 +187,10 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       // An engine that is gone cannot be answered. Its turn ends on its own.
       await approve(ev, approvalFiles(ev, changed), context).catch(logFailure('approval', '没能答复引擎的执行申请'));
     } else if (ev.type === 'user_input.requested') {
+      if (bound.sessionProfile === 'report') {
+        void provider.cancelTurn(hostSessionId, turnId).catch(logFailure('report', '终止补交时引擎没有回应'));
+        continue;
+      }
       userInputs.record({
         waveId: turn.waveId ?? null, taskId: task?.taskId ?? attemptId, attemptId, hostSessionId,
         nativeRef: ev.ref, isBlocking: ev.isBlocking, questions: ev.questions, timeoutMs: ev.autoResolutionMs ?? null,
@@ -280,7 +287,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       ...(lastMessage && 'finalText' in finalEv && lastMessage === finalEv.finalText ? { mirrorsMessage: true } : {}),
       finalText: 'finalText' in finalEv ? finalEv.finalText ?? '' : '', outcomeUnknown });
   }
-  return { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment, localPassed };
+  return { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment, localPassed, usedTools, lastTool };
 }
 
 /** The files that an approval would change, as far as the engine names them. */

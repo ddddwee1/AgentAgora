@@ -3,6 +3,7 @@ import { logFailure } from '@agora/protocol';
 import { ReconcileConflictError } from '../errors.js';
 import type { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 import { userPaused } from '../runtime/goal-control.js';
+import { returnStoppedHelper } from '../waitgroup/waitgroup-engine.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { conflict, fields, required } from '../support.js';
 
@@ -14,6 +15,7 @@ export const RECONCILIATION_COMPLETED_EVENT = 'reconciliation.completed' as cons
 
 export interface ExecutionIntentMetadata {
   readonly externallyDispatched: boolean;
+  readonly reportOnly?: boolean;
   readonly resumeIntentIds: readonly string[];
   readonly leaseId: string | null;
   readonly previousTaskStatus: StoredTask['status'] | null;
@@ -118,7 +120,11 @@ export class ReconciliationManager {
     const meta = store.getSetting<ExecutionIntentMetadata>(metaKey(intentId));
     const sent = meta?.externallyDispatched !== false;
     const cancelled = task.status === 'cancelled' || !!store.getWave(task.waveId)?.cancelledByUser;
-    const again = !cancelled && !OVER.has(task.status) && task.revision === attempt.taskRevision && OPEN_ATTEMPT.has(attempt.status);
+    const current = !cancelled && !OVER.has(task.status) && task.revision === attempt.taskRevision && OPEN_ATTEMPT.has(attempt.status);
+    // A lost correction consumed the one report attempt. A fresh revision
+    // here would accidentally start the original work with full tools again.
+    const lostReport = current && sent && meta?.reportOnly;
+    const again = current && !lostReport;
     // An attempt of another task is never settled here: its deliveries and its lock are not this task's to release.
     if (attempt.taskId !== taskId || !stopped(stopEvidence) || !store.transitionReconcilingIntent(intentId, writeGeneration, 'reconciled'))
       throw new ReconcileConflictError(intentId, '执行状态已变化，请刷新后重试');
@@ -138,7 +144,11 @@ export class ReconciliationManager {
       if (!again) store.cancelResumeIntent(id, meta!.leaseId ?? undefined);
       else if (!meta!.leaseId || !store.requeueResumeIntent(id, meta!.leaseId)) restart = true;
     }
-    if (again) {
+    if (lostReport) {
+      store.setSetting('turnError:'+taskId,'补交报告时连接中断，已确认停止，原任务未重跑。');
+      returnStoppedHelper(store,task,'report_failed');
+      store.updateTask(taskId,{status:'failed'});
+    } else if (again) {
       const before = meta?.previousTaskStatus;
       const status = !restart && before && before !== 'running' && before !== 'needs_reconciliation' && !OVER.has(before) ? before : 'ready';
       const held = userPaused(store, task);

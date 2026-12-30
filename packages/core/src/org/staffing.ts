@@ -197,6 +197,9 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         const goal = m.text ?? text;
         const {taskId} = store.createTask({waveId,projectId,title:goal,assignee:m.id,acceptanceCriteria:goal,
           repoWrite:usesRepository(limits,m.repoWrite),targetDir:focus ?? null});
+        // Chat delegations normally have no parent task. Keep the actual
+        // delegator so an unsuccessful report can be returned to it once.
+        if (org.inChiefChat) store.setSetting('delegatedBy:'+taskId,actor.agentId);
         if (previous) store.setSetting('previousDelivery:'+taskId,previous);
         if (resource) store.setSetting('resource:'+taskId,resource);
         if (focus) store.setSetting('narrowScope:'+taskId,focus);

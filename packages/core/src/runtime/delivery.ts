@@ -1,7 +1,40 @@
 import { createHash } from 'node:crypto';
+import type { ToolActivity } from '@agora/protocol';
 import { clippedReply, type StoredTask, type WorkspaceStateStore } from '../store/state-store.js';
 import { gitRead, observeCheckout } from '../git/git.js';
 import type { ActiveTaskExecution } from './sessions.js';
+import { completionLine } from '../report-protocol.js';
+
+export function isReportRetry(store: WorkspaceStateStore, task: StoredTask) {
+  return store.getSetting<number>('reportRetry:' + task.taskId) === task.revision;
+}
+
+// Keep the last *answer* only. Text preceding another tool call may be progress.
+// The original, unabridged text remains in the turn history.
+export function requestReport(store: WorkspaceStateStore, task: StoredTask, answer?: string, lastTool?: ToolActivity['last']) {
+  const draft = answer?.trim() ?? '';
+  store.setSetting('reportDraft:' + task.taskId, draft.length > 16000
+    ? draft.slice(0, 12000) + '\n…（节选）…\n' + draft.slice(-4000) : draft);
+  store.setSetting('reportRetry:' + task.taskId, task.revision);
+  if (lastTool) {
+    const {label,status,exitCode,reason} = lastTool;
+    store.setSetting('reportTool:'+task.taskId,{label,status,exitCode,reason});
+  }
+  // The original execution has stopped. Reporting does not need a device.
+  store.setSetting('resource:' + task.taskId, undefined);
+  store.appendEvent('task.report_requested', { taskId: task.taskId, waveId: task.waveId, revision: task.revision });
+  store.updateTask(task.taskId, task.status === 'paused' ? { prePauseStatus: 'ready' } : { status: 'ready' });
+}
+
+export function reportPrompt(store: WorkspaceStateStore, task: StoredTask) {
+  const draft = store.getSetting<string>('reportDraft:' + task.taskId);
+  return '[TASK] 本轮仅补交一次报告。只用已有材料，不调用工具、不重复已做操作、不改文件。' +
+    '以下为原任务、未经确认的答复和最后一次工具回执。工具返回成功只说明该操作结束，不能证明整个任务通过。\n' +
+    JSON.stringify({ assignment: task.acceptanceCriteria, draft: draft || null, lastTool:store.getSetting('reportTool:'+task.taskId) }) +
+    '\n如果材料只有进度、存在阻塞或没有足够依据交付，请直接说明原因和未完成项，不要写确认行。' +
+    '如果报告已完成，保留结果、证据、失败和未核实项，末尾另起一行原样写 ' + completionLine(task.taskId) +
+    '。在最后的 ]] 前按实际情况加 |failed、|unverified、|deferred 或 |passed。不得把未验证项改为通过。';
+}
 
 export async function observeDelivery(dir: string, exec: ActiveTaskExecution) {
   const state = await observeCheckout(dir, exec.abortController.signal);

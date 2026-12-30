@@ -219,16 +219,16 @@ describe('a member whose work Codex refuses', () => {
     expect(readFileSync(join(w.root, 'README.md'), 'utf8')).toBe('whole\n');
   });
 
-  it('starts the work itself when Codex refused only to report on it', async () => {
+  it('never restarts the original work when a report-only attempt is refused', async () => {
     const w = workspace();
     w.onTurn((turn, { engine, taskId, nth }) => {
       if (nth === 1) return done(turn, '');
       return engine === CODEX ? refuse(turn) : done(turn, 'finished', taskId);
     });
-    expect(await w.goal('a')).toMatchObject({ status: 'succeeded' });
-    expect(w.turns.map((t) => t.engine)).toEqual([CODEX, CODEX, AGY]);
+    expect(await w.goal('a')).toMatchObject({ status: 'failed' });
+    expect(w.turns.map((t) => t.engine)).toEqual([CODEX, CODEX]);
     expect(w.turns[1]!.prompt).toContain('本轮仅补交一次报告');
-    expect(w.turns[2]!.prompt).not.toContain('本轮仅补交一次报告');
+    expect(w.store.listArtifacts()).toEqual([]);
   });
 
   it('follows the model that the user chose while the refused turn ran', async () => {

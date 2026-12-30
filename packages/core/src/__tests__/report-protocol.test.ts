@@ -63,8 +63,22 @@ it('accepts a separate final token after prose, including a split assessment',()
   expect(new ReportDeltas(taskId).push('~~ '+marker).trimEnd()).toBe('~~');
 });
 
+it.each(['。','！','？','.','!','?'])('recognizes a marker immediately after %s even across chunks', end=>{
+  const body='已完成本地检查，仍缺设备验证'+end;
+  const raw=body+marker.replace(']]','|unverified]]')+'\r\n';
+  expect(parseReport(raw,taskId)).toEqual({text:body,confirmed:true,assessment:['unverified'],localPassed:false});
+  for (let i=0;i<=raw.length;i++) {
+    const stream=new ReportDeltas(taskId);
+    expect(stream.push(raw.slice(0,i))+stream.push(raw.slice(i))).toBe(body);
+  }
+  const stream=new ReportDeltas(taskId);
+  expect([...raw].map(c=>stream.push(c)).join('')).toBe(body);
+});
+
 it('keeps examples and invalid inline markers visible even across chunks',()=>{
   for (const raw of [
+    '示例。'+completionLine('other'), '示例。'+marker+'还在继续', '示例。'+marker+'|unknown',
+    '~~~\n示例。'+marker, '文本'+marker, '示例。['+marker,
     'text'+marker, 'text '+marker+' and more', 'text '+marker+'\r\n\nnext',
     'text '+completionLine('other'), 'text '+marker+'|unknown', 'text '+marker+'|local_passed',
     'text\n    '+marker, '   ```md\ntext '+marker, '~~~\ntext '+marker+'\n~~~',

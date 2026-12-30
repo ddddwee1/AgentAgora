@@ -15,6 +15,7 @@ import { DirectoryWriteLockManager } from './locks/directory-write-lock.js';
 import { cleanScratch } from './runtime/scratch.js';
 import { canWriteTask, givesOpinion, writeRoot } from './runtime/write-scope.js';
 import { queueChiefFollowUp } from './runtime/collaborate.js';
+import { isReportRetry } from './runtime/delivery.js';
 import { MemberModels, resolveModel, type ModelInput } from './org/models.js';
 import { PolicyGate } from './policy/policy-gate.js';
 import { ReconciliationManager, RECONCILIATION_COMPLETED_EVENT } from './reconcile/reconciliation-manager.js';
@@ -927,6 +928,10 @@ export class AgoraOrchestrator {
       this.store.appendEvent('approval.answered', { ...execution, summary, decision });
       return provider.respondApproval(hostSessionId, event.ref, decision);
     };
+    if (this.sessions.boundSessions.get(hostSessionId)?.sessionProfile === 'report') {
+      await answer('deny');
+      return;
+    }
     const [allow] = nativeAllowOptions(event.options) ?? ['allow_once'] as const;
     if (await answer(allow ?? 'deny') === 'unmatched_option' && allow) await answer('deny');
   }
@@ -1159,7 +1164,7 @@ export class AgoraOrchestrator {
   }
 
   private resolveEffectiveTargetDir(task: StoredTask, principal?: AgentPrincipal | null): string | null {
-    if (task.repoWrite === false || givesOpinion(this.store, task)) return null;
+    if (task.repoWrite === false || givesOpinion(this.store, task) || isReportRetry(this.store, task)) return null;
     if (task.targetDir) return task.targetDir;
     const resolvedPrincipal = principal ?? this.store.getPrincipal(task.assignee);
     return resolvedPrincipal ? writeRoot(resolvedPrincipal, task) : null;

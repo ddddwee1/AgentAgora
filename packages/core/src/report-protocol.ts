@@ -31,9 +31,12 @@ function completion(line: string, marker: string, review: boolean) {
   if (parsed.success) return { assessment: [...new Set(parsed.data)], localPassed: local && !tokens.includes('passed') };
 }
 
-// The last token can start at a chunk boundary, in the middle of the marker.
+// A sentence ending is also a boundary. Chinese prose often omits the space
+// before the marker. Keep identifiers, inline code and ordinary brackets intact.
+const boundary = /[\s。！？.!?]$/;
 function finalToken(text: string) {
-  return /(?:^|\s)(\[\S*)$/.exec(text)?.[1];
+  const token = /\[{1,2}[^\s[]*$/.exec(text);
+  if (token && (!token.index || boundary.test(text.slice(0,token.index)))) return token[0];
 }
 
 interface Report {
@@ -105,7 +108,7 @@ export class ReportDeltas {
         this.position = this.fences.inside ? 'code' : 'start';
       } else if (this.position !== 'code') {
         if (part.trim()) this.position = 'word';
-        if (/\s$/.test(part)) this.position = this.position === 'word' || this.position === 'gap' ? 'gap' : 'indent';
+        if (boundary.test(part)) this.position = this.position === 'word' || this.position === 'gap' ? 'gap' : 'indent';
       }
     }
   }
