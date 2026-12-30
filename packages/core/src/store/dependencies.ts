@@ -107,12 +107,6 @@ export abstract class DependenciesStore extends SqlStore {
     return this.getWaitGroup(waitGroupId)!;
   }
 
-  extendJoin(waitGroupId: string, count: number) {
-    this.change("UPDATE wait_groups SET quorum_threshold=quorum_threshold+?, updated_at=? WHERE workspace_id=? AND wait_group_id=? AND status='collecting' AND quorum_mode='all' AND origin_turn_ended=0",
-      count, this.clock.now(), this.workspaceId, waitGroupId);
-    return this.getWaitGroup(waitGroupId)!;
-  }
-
   createDependency(params: Input<StoredDependency,
     'waitGroupId' | 'requesterTaskId' | 'requesterAgentId' | 'handlerAgentId',
     'requestId' | 'targetTaskId' | 'summary'>): StoredDependency {

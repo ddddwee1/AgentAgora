@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { closeSync, openSync, statSync } from 'node:fs';
+import { closeSync, openSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { memberEnvironment } from '@agora/adapters';
@@ -40,8 +40,34 @@ export function reconcileJobs(store:WorkspaceStateStore,taskId:string,attemptId:
 // Signal zero only probes existence. Never send a stop signal to a persisted PID.
 export function groupAlive(pid:number) {
   if(!Number.isSafeInteger(pid) || pid<=1 || process.platform==='win32')return true;
-  try {process.kill(-pid,0);return true}
+  try {process.kill(-pid,0)}
   catch(e){return (e as NodeJS.ErrnoException).code!=='ESRCH'}
+  if(process.platform!=='linux')return true;
+  // Container PID 1 may never reap orphaned children. kill(-pgid,0) also
+  // finds zombies. Only a fully observed group of dead processes is safe.
+  const member=(id:string)=>{
+    try {
+      const stat=readFileSync('/proc/'+id+'/stat','utf8');
+      const [state,,group]=stat.slice(stat.lastIndexOf(')')+2).split(' ');
+      if (!state || !group) return 'unknown';
+      if (Number(group)!==pid) return;
+      return state==='Z'||state==='X' ? 'dead' : 'live';
+    } catch(error) {
+      if (!['ENOENT','ESRCH'].includes((error as NodeJS.ErrnoException).code??'')) return 'unknown';
+    }
+  };
+  const leader=member(String(pid));
+  if (leader==='live'||leader==='unknown') return true;
+  let found=false;
+  try {
+    for (const id of readdirSync('/proc')) {
+      if (!/^\d+$/.test(id)) continue;
+      const state=member(id);
+      if (state==='live'||state==='unknown') return true;
+      if (state==='dead') found=true;
+    }
+  } catch {return true}
+  return !found;
 }
 
 // Only this daemon's live handles can be signalled. The durable records belong

@@ -2,6 +2,7 @@ import type { ActorKey } from '@agora/protocol';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { StoredTask } from '../store/state-store.js';
 import { checkpoint, type Checkpoint } from './checkpoints.js';
+import { pendingReview, stopReview, type StopReview } from './stop-review.js';
 import { currentJob } from './jobs.js';
 import { logFailure } from '@agora/protocol';
 
@@ -48,6 +49,12 @@ export class Coordination {
   recheck() {
     const org=this.org,{store}=org;
     for (const task of store.listTasks({status:'paused'})) {
+      const review=stopReview(store,task.taskId);
+      if (review) {
+        if (org.reconciliationManager.active && this.free('chief') && pendingReview(store,review))
+          this.reviewStop(task,review);
+        continue;
+      }
       const p=checkpoint(store,task.taskId);
       if(p?.state==='offered' && p.recipient && this.free(p.recipient) && !store.goalControl(task.waveId).paused &&
         !store.getSetting('userPaused:'+task.taskId) && !store.getSetting('offerFailed:'+p.id))this.offer(p);
@@ -67,6 +74,36 @@ export class Coordination {
         this.unread(name,error);
       }));
     }
+  }
+
+  // Persist the request until a Chief turn has had a chance to decide. An
+  // unavailable Chief, a failed turn or a plain reply never restarts the task.
+  private reviewStop(task:StoredTask,review:StopReview) {
+    const {org}=this,{store}=org;
+    this.own('chief',async signal=>{
+      if (!org.reconciliationManager.active || !pendingReview(store,review)) return;
+      const {taskId,waveId,revision,attemptId,intentId}=review;
+      const prompt='[STOP_REVIEW] 旧执行已核实停止，交付结果未知。原任务已暂停，由你决定是否继续。'+
+        JSON.stringify({taskId,waveId,revision,attemptId,member:task.assignee,assignment:task.acceptanceCriteria.slice(0,1800)})+
+        '。核对已有成果、文件、Git 和外部操作，避免重复执行。用 agora_task 的 status 排障，传 taskId、revision 和 action=resume 恢复，或 action=pause 保持暂停。'+
+        '本轮只做调度，不代替原任务执行。简述决定和理由。';
+      let state:StopReview['state']='failed';
+      try {
+        const result=await org.ownTurn('chief',prompt,{signal,stopReview:review});
+        if (!result) return; // Another turn took the session first.
+        if (result.type==='turn.completed') state='notified';
+      } catch(error) {
+        if (signal.aborted) return;
+        logFailure('contact','未能通知 Chief 核验结果')(error);
+      }
+      if (signal.aborted || stopReview(store,taskId)?.intentId!==intentId) return;
+      store.transaction(()=>{
+        store.setSetting('stopReview:'+taskId,{...review,state});
+        store.appendEvent('task.stop_review',{waveId,taskId,attemptId,revision,state});
+        store.appendEvent('wave.control_report',{waveId,agentId:'chief',
+          text:taskId+(state==='failed'?' 未能通知 Chief，继续暂停。':' 已通知 Chief，尚未恢复。')});
+      });
+    });
   }
 
   // Words for a task without a turn under way, one that waits for its job or waits with its progress saved, reach its

@@ -324,7 +324,7 @@ describe('a goal with a task whose outcome is unknown', () => {
 });
 
 it.each(['none','pause','goal pause','cancel','cancel while running','goal cancel'])(
-  'rechecks a lost execution and resumes only eligible work (%s)',async action=>{
+  'holds verified interruptions for Chief and preserves previous pause and cancellation decisions (%s)',async action=>{
     const {org,store,task,runs,end,status,uncertain,started}=workspace();
     const {waveId}=store.createWave({waveId:'automatic',goal:'recover'});
     task('lost',waveId,'a',{repoWrite:false});
@@ -341,14 +341,8 @@ it.each(['none','pause','goal pause','cancel','cancel while running','goal cance
     const [intent]=store.listExecutionIntents({status:'needs_reconciliation'});
     expect(await org.reconciliationManager.check(intent!.intentId)).toBe('stopped');
     expect(store.listExecutionIntents({status:'needs_reconciliation'})).toEqual([]);
-    if(action==='none'){
-      await runs('lost');
-      await end('lost');
-      await vi.waitFor(()=>expect(status('lost')).toBe('succeeded'));
-      expect(started).toEqual(['lost','lost']);
-    }else {
-      expect(status('lost')).toBe(action==='pause'?'paused':action==='goal pause'?'ready':'cancelled');
-      expect(store.goalControl(waveId).paused).toBe(action==='goal pause');
-      expect(started).toEqual(['lost']);
-    }
+    expect(status('lost')).toBe(action.includes('cancel')?'cancelled':'paused');
+    expect(store.goalControl(waveId).paused).toBe(action==='goal pause');
+    expect(!!store.getSetting('stopReview:lost')).toBe(action==='none'||action==='goal pause');
+    expect(started).toEqual(['lost']);
   });

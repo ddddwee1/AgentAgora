@@ -136,7 +136,12 @@ export const TaskSchema = z.object({
 });
 export type Task = z.infer<typeof TaskSchema>;
 
-export const WaitGroupQuorumSchema = z.object({mode:z.literal('all'),threshold:z.number().int().positive()});
+// Explicit waits wake once. Existing workspaces and mandatory collection still
+// use all, which is not a mode the model needs to select.
+export const WaitGroupQuorumSchema = z.discriminatedUnion('mode', [
+  z.object({mode:z.literal('any'),threshold:z.literal(1)}),
+  z.object({mode:z.literal('all'),threshold:z.number().int().positive()}),
+]);
 
 export const WaitGroupStatusSchema = z.enum(['collecting', 'satisfied', 'cancelled', 'unreachable']);
 export type WaitGroupStatus = z.infer<typeof WaitGroupStatusSchema>;

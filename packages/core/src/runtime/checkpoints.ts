@@ -153,6 +153,7 @@ export function decideCheckpoint(store:WorkspaceStateStore,actor:AgentPrincipal,
       t.waveId!==waveId || store.getWave(waveId)?.cancelledByUser ||
       !['running','paused'].includes(t.status) || !['saving','waiting','offered','declined'].includes(p.state))
     conflict('STALE_CHECKPOINT','进度记录已失效或不属于当前目标');
+  if (store.getSetting('stopReview:'+id)) deny('旧执行已停止，等待 Chief 用 agora_task 决定是否恢复');
   if(action==='resume') {
     if (p.recipient && p.state!=='declined') deny('请先由接手人决定是否接受');
     if (actor.agentId!==p.author && actor.agentId!==p.wakeBy && actor.role!=='chief') deny('只有约定的唤醒人或 Chief 可以通知继续');
@@ -164,8 +165,8 @@ export function decideCheckpoint(store:WorkspaceStateStore,actor:AgentPrincipal,
   return settle(store,t,accepted);
 }
 
-export function resumeCheckpoint(store:WorkspaceStateStore,t:StoredTask) {
+export function resumeCheckpoint(store:WorkspaceStateStore,t:StoredTask,decidedBy:string) {
   const p=checkpoint(store,t.taskId);
   if(!p || p.revision!==t.revision || !['offered','waiting','declined'].includes(p.state)) return;
-  record(store,t,{...p,state:'resumed',decidedAt:store.now(),decidedBy:'用户'});
+  record(store,t,{...p,state:'resumed',decidedAt:store.now(),decidedBy});
 }

@@ -80,6 +80,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   const parent = active && store.getTask(active.taskId);
   const action = String(args.action);
   if (!actions.includes(action)) invalid('INVALID_ACTION','未知协作操作，可用 '+actions.join('、'));
+  if (args.mode!==undefined && (action!=='wait' || args.mode!=='any'))
+    invalid('INVALID_ARGUMENT','wait 只支持 any，省略 mode 即可');
   if (args.followUp!==undefined && !['delegate','review'].includes(action))
     invalid('INVALID_ARGUMENT','followUp 只能用于 delegate 或 review');
   if (args.reviewOf!==undefined && (!active || action!=='review' || args.followUp!==undefined))
@@ -191,13 +193,13 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         return {next:action === 'continue' ? '本轮结束后自动继续。' : parent.helper && args.user !== true ? '本轮结束后先请委派人解答，必要时再询问用户。' : '本轮结束后等待用户回答。'};
       }
       if (action === 'wait') {
-        const pending = { waiting:true, next:'本轮结束后等待并接续，无需查询进度。' };
+        const pending = {waiting:true,mode:'any',next:'本轮结束后，任一任务有结果就接续一次。其余任务继续运行，需要时再次 wait。'};
         const group = store.listWaitGroups({taskId,originTurnId:active.turnId,status:'collecting'})[0];
-        const joined = new Set(store.listDependencies({requesterTaskId:taskId}).map(d=>d.targetTaskId));
-        const ids = args.taskIds === undefined ? store.listTasks({waveId})
-          .filter(t=>t.helper?.parent===taskId && t.helper.parentRevision===parent.revision && t.helper.background &&
-            !joined.has(t.taskId)).map(t=>t.taskId) : names(args.taskIds);
-        if (!ids.length) return group ? pending : {waiting:false,results:[]};
+        const pickedKey='waitPicked:'+taskId+':'+parent.revision;
+        const picked=new Set(store.getSetting<string[]>(pickedKey));
+        const ids = args.taskIds === undefined ? org.waitGroupEngine.unjoined(parent,false)
+          .filter(t=>!picked.has(t.taskId)).map(t=>t.taskId) : names(args.taskIds);
+        if (!ids.length) return group ? pending : {waiting:false,mode:'any',results:[],remainingTaskIds:[]};
         // Any task of the goal can be waited for, only not one that waits for this one.
         const tasks = ids.map(id => {
           const t = required(store.getTask(id), 'Task', id);
@@ -205,9 +207,15 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
           if (waitsFor(store, t, taskId)) deny(t.taskId + ' 也在等待本任务，互相等待不会结束。请改用 message 协调');
           return t;
         });
-        if (tasks.every(t => ['failed','cancelled','timed_out'].includes(t.status) ||
-            (t.status === 'succeeded' && !findTargetTaskInvalidation(store, t.taskId)))) {
-          return {waiting:false, results:tasks.map(t => {
+        const ready = tasks.filter(t => ['failed','cancelled','timed_out'].includes(t.status) ||
+          (t.status === 'succeeded' && !findTargetTaskInvalidation(store,t.taskId)));
+        if (ready.length) {
+          const remainingTaskIds=tasks.filter(t=>!ready.includes(t)).map(t=>t.taskId);
+          // A later wait without IDs must not return the same synchronous
+          // results forever. An explicit ID can always be read again.
+          for (const t of ready) if (t.helper?.parent===taskId) picked.add(t.taskId);
+          store.setSetting(pickedKey,[...picked]);
+          return {waiting:false,mode:'any',remainingTaskIds,results:ready.map(t => {
             if (t.status !== 'succeeded') return {taskId:t.taskId, status:t.status, reason:stopReason(store,t.taskId)};
             const a = store.listArtifacts(t.taskId).at(-1)!;
             // Synchronous pickup needs no future wakeup. Keep optional advice detached.
@@ -332,6 +340,6 @@ export function queueChiefFollowUp(org: Pick<AgoraOrchestrator,'store'|'waitGrou
     store.setSetting('chatReview:' + taskId, undefined);
     return store.updateTask(taskId,{helper:{parent:parent.taskId,parentRevision:parent.revision,action:'review'}});
   });
-  waitGroupEngine.join(parent,turnId,children);
+  waitGroupEngine.join(parent,turnId,children,'required');
   waitGroupEngine.markOriginTurnEnded(turnId);
 }

@@ -381,6 +381,16 @@ export class WaveDriver {
     if (mode === 'resume' || (ctx.freshSession && (next || ctx.answeredUserInputs.length))) {
       const results = acceptedDependencyResults(store, task, ctx.resumedGroups, ctx.freshSession);
       if (results.length) prompt += ' | acceptedResults=' + JSON.stringify(results);
+      if (ctx.resumedGroups?.size) {
+        const remaining = store.listDependencies({requesterTaskId:task.taskId}).flatMap(d=>{
+          if (d.stage!=='cancelled' || !ctx.resumedGroups!.has(d.waitGroupId) || !d.targetTaskId) return [];
+          const t=store.getTask(d.targetTaskId);
+          if (!t || t.waveId!==task.waveId) return [];
+          return [{taskId:t.taskId,agent:t.assignee,status:t.status,required:t.required}];
+        });
+        if (remaining.length) prompt += ' | waitRemaining='+JSON.stringify(remaining)+
+          ' | 本次 wait 已触发一次。上述任务未在本次取回，仍可独立推进。自行判断是否收齐，需要时对剩余 taskIds 再次 wait，不重复派单。';
+      }
       if (ctx.resumedGroups?.size && this.context.host.store.listWaitGroups({ taskId:task.taskId, status:'collecting' })
           .some(g=>g.taskRevision===task.revision && !ctx.resumedGroups!.has(g.waitGroupId)))
         prompt += ' | 其他批次尚未收齐，结果会自动送达。可先推进已就绪的工作，不重复派单。';

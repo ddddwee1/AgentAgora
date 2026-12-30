@@ -200,7 +200,7 @@ export class WorkspaceStateStore extends SqlStore {
     return this.db.prepare(`SELECT workspace_seq AS seq,created_at AS at,event_type AS type,payload_json AS data
       FROM events WHERE workspace_id=? AND json_extract(payload_json,'$.taskId')=? AND workspace_seq<?
       AND event_type IN ('turn.tool_completed','reconciliation.required','task.submitted','task.engine_retry','task.helper_interrupted',
-        'task.checkpoint','task.job','task.chief_action','task.pause_notice','task.failure_notice','task.inactive','resource.assigned','task.message',
+        'task.checkpoint','task.job','task.stop_review','task.chief_action','task.pause_notice','task.failure_notice','task.inactive','resource.assigned','task.message',
         'reconciliation.completed','task.updated','task.source_read','model.changed','approval.answered')
       ORDER BY workspace_seq DESC LIMIT 101`).all(this.workspaceId,taskId,before)
       .map(row=>({seq:Number(row.seq),at:Number(row.at),type:String(row.type),data:JSON.parse(String(row.data)) as Record<string,unknown>}));
@@ -249,7 +249,7 @@ export class WorkspaceStateStore extends SqlStore {
       const titles = new Map(this.db.prepare('SELECT wave_id,cancelled_by_user,substr(goal,1,120) AS title FROM waves WHERE workspace_id=?')
         .all(this.workspaceId).map(r=>[String(r.wave_id), {title:String(r.title),cancelled:!!r.cancelled_by_user}]));
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
-        WHERE workspace_id = ? AND (key GLOB 'checkpoint:*' OR key GLOB 'job:*' OR key GLOB 'pauseNotice:*' OR key GLOB 'usage:*' OR key GLOB 'resource:*' OR key GLOB 'allocation:*'
+        WHERE workspace_id = ? AND (key GLOB 'checkpoint:*' OR key GLOB 'stopReview:*' OR key GLOB 'job:*' OR key GLOB 'pauseNotice:*' OR key GLOB 'usage:*' OR key GLOB 'resource:*' OR key GLOB 'allocation:*'
           OR key GLOB 'kb.capture:*' OR key GLOB 'goalControl:*' OR key GLOB 'previousDelivery:*' OR key GLOB 'planningCut:*' OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*')`).all(this.workspaceId)
         .map(row => [String(row.key), JSON.parse(String(row.value)) as unknown]));
       return {

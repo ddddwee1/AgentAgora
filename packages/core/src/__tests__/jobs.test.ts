@@ -1,9 +1,29 @@
 import {expect,it,vi} from 'vitest';
+import {spawn} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {makeGitWorkspace,addWorker} from './reliability-fixtures.js';
 import {coordinationSummary} from '../runtime/observations.js';
-import {currentJob} from '../runtime/jobs.js';
+import {currentJob,groupAlive} from '../runtime/jobs.js';
 import {collaborate} from '../runtime/collaborate.js';
+
+it.runIf(process.platform==='linux')('distinguishes an exited process awaiting reaping from a live process group',async()=>{
+  const child=spawn(process.execPath,['-e','process.exit(0)'],{detached:true,stdio:'ignore'});
+  const id=child.pid!;
+  const reaped=new Promise<void>(resolve=>child.once('exit',()=>resolve()));
+  try {
+    // Stay on this tick so libuv cannot reap the child before the observation.
+    const until=Date.now()+3000;
+    const pause=new Int32Array(new SharedArrayBuffer(4));
+    const state=()=>{
+      const info=readFileSync('/proc/'+id+'/stat','utf8');
+      return info.slice(info.lastIndexOf(')')+2).charAt(0);
+    };
+    while (state()!=='Z' && Date.now()<until) Atomics.wait(pause,0,0,5);
+    expect(state()).toBe('Z');
+    expect(process.kill(-id,0)).toBe(true);
+    expect(groupAlive(id)).toBe(false);
+  }finally{await reaped}
+});
 
 function lab(){
   const env=makeGitWorkspace();

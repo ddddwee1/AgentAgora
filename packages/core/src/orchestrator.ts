@@ -16,6 +16,7 @@ import { canWriteTask, givesOpinion, writeRoot } from './runtime/write-scope.js'
 import { queueChiefFollowUp } from './runtime/collaborate.js';
 import { Jobs, currentJob } from './runtime/jobs.js';
 import { Coordination } from './runtime/coordination.js';
+import type { StopReview } from './runtime/stop-review.js';
 import { checkpoint } from './runtime/checkpoints.js';
 import { requestWrap, type PauseMode } from './runtime/pause.js';
 import { allocation } from './runtime/resources.js';
@@ -85,7 +86,7 @@ export class AgoraOrchestrator {
    * What members do outside their tasks: talk with the user, or read the messages that arrived while they were idle
    * (`contact`). Each in its own session, with tools and without a write lock.
    */
-  private readonly conversations = new Map<string, { waveId?: string; goal: string; actor?: ActorKey; contact?: boolean }>();
+  private readonly conversations = new Map<string, { waveId?: string; goal: string; actor?: ActorKey; contact?: boolean; stopReview?:StopReview }>();
   private readonly dispatch: TurnDispatcher;
   private readonly sessions = new SessionRegistry(this, () => this.notifyWaveWakeups());
   private draining?: Set<string>;
@@ -171,6 +172,7 @@ export class AgoraOrchestrator {
     this.waitGroupEngine = new WaitGroupEngine(this.store,this.clock);
     this.userInputs = new UserInputs(this.store, this.clock);
     this.reconciliationManager = new ReconciliationManager(this.store, this.lockManager, {
+      onStarted: ()=>this.notifyWaveWakeups(),
       ownsExecution: intent=>this.sessions.ownsExecution(intent),
       busy: intent => this.shuttingDown || !!this.draining || this.sessions.activeTaskExecutions.has(intent.attemptId) ||
         !!intent.hostSessionId && this.sessions.closingHostSessions.has(intent.hostSessionId),
@@ -573,11 +575,11 @@ export class AgoraOrchestrator {
    * and to `replyTo`. Nothing runs while the member is in another turn of that session.
    */
   async ownTurn(agentId: string, prompt: string,
-      options: { signal?: AbortSignal; messages?: boolean; replyTo?: readonly { actor: ActorKey; wave?: string }[] } = {}) {
+      options: { signal?: AbortSignal; messages?: boolean; stopReview?:StopReview; replyTo?: readonly { actor: ActorKey; wave?: string }[] } = {}) {
     const member = this.store.getPrincipal(agentId);
     // A task that waits for its job leaves the session free.
     if (!member?.active || this.isAgentBusy(agentId) || this.conversations.has(agentId) || this.getActiveExecutionContextForAgent(agentId)) return;
-    this.conversations.set(agentId, { goal: '', contact: true });
+    this.conversations.set(agentId, { goal: '', contact: true, ...(options.stopReview && {stopReview:options.stopReview,waveId:options.stopReview.waveId}) });
     try {
       const { turnId, terminalEvent, inbox } = await this.dispatchCoordinationTurn(agentId,
         { scopes: member.allowedScopes, contact: true, signal: options.signal, prompt });
@@ -960,11 +962,11 @@ export class AgoraOrchestrator {
     return members;
   }
 
-  signalPause(waveId:string,taskId?:string,mode:PauseMode='finish',reason?:string) {
+  signalPause(waveId:string,taskId?:string,mode:PauseMode='finish',reason?:string,byChief=false) {
     for (const exec of this.sessions.activeTaskExecutions.values()) {
       if (exec.waveId===waveId && (!taskId || taskId===exec.taskId)) {
         if (mode!=='drain') this.jobs.stop(exec.attemptId);
-        if(!exec.waitingJob)requestWrap(this.store,exec,mode,reason);
+        if(!exec.waitingJob)requestWrap(this.store,exec,mode,reason,byChief);
       }
     }
   }

@@ -1,6 +1,6 @@
 {
   "name": "@agora/mcp-server",
-  "version": "0.48.0",
+  "version": "0.48.1",
   "private": true,
   "files": ["dist", "!dist/.tsbuildinfo"],
   "type": "module",

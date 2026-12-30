@@ -202,9 +202,10 @@ it('resolves a model-only invite and returns the same member without an extra se
 });
 
 it('lets a delegated coordinator reach a sibling and send a suggestion upstream', async () => {
+  const seen:string[]=[];
   const a=fixture((id,call,prompt)=>{
     if (prompt.includes('acceptedResults=')) {
-      if (id==='chief') expect(prompt).toContain('suggest scope');
+      if (id==='chief') seen.push(prompt);
       if (id==='main/lead') expect(prompt).toContain('done by main/peer');
       return;
     }
@@ -220,7 +221,8 @@ it('lets a delegated coordinator reach a sibling and send a suggestion upstream'
   expect(a.errors).toEqual([]);
   expect(result).toMatchObject({status:'succeeded'});
   expect(a.turns.filter(id=>id==='main/peer')).toHaveLength(2);
-  expect(a.turns).toHaveLength(6);
+  expect(seen.filter(p=>p.includes('suggest scope'))).toHaveLength(1);
+  expect(a.turns).toHaveLength(7);
 });
 
 it('takes no write lock and replays an ordinary Chief message once',async()=>{
@@ -314,25 +316,26 @@ it('closes a conversation that asked for a review with the answer, the whole req
   expect(a.turns).toEqual(['chief','main/probe','chief']);
 });
 
-it.each(['wait','auto'])('wakes Chief once for both reviews only after an explicit wait (%s)',async mode=>{
+it.each(['wait','auto'])('wakes once for an explicit wait or collects each required review automatically (%s)',async mode=>{
+  const received:string[]=[];
   const a=fixture((id,call,prompt)=>{
     if(id!=='chief')return;
     if(prompt.includes('acceptedResults=')){
-      if(mode==='wait') for(const who of ['alice','bob'])expect(prompt).toContain('done by main/'+who);
+      received.push(prompt);
       return;
     }
-    call('review',{agent:'alice',text:'check'});
-    call('review',{agent:'bob',text:'check'});
-    if (mode==='wait') expect(call('wait',{})).toMatchObject({waiting:true});
+    for(const agent of ['alice','bob'])call('review',{agent,text:'check',required:mode==='auto'});
+    if (mode==='wait') expect(call('wait',{})).toMatchObject({waiting:true,mode:'any'});
   });
   expect(await a.run('check')).toMatchObject({status:'succeeded'});
   expect(a.errors).toEqual([]);
   expect(a.turns.filter(id=>id!=='chief')).toEqual(['main/alice','main/bob']);
   if(mode==='wait') {
-    expect(a.turns).toEqual(['chief','main/alice','main/bob','chief']);
-    expect(a.org.store.listWaitGroups()).toMatchObject([{status:'satisfied',quorum:{threshold:2}}]);
+    expect(received).toHaveLength(1);
+    expect(received[0]).toContain('done by main/alice');
+    expect(received[0]).toContain('waitRemaining=');
+    expect(a.org.store.listWaitGroups()).toMatchObject([{status:'satisfied',quorum:{mode:'any',threshold:1}}]);
   } else {
-    // Every request runs in the background: without a wait, each report wakes its owner.
     expect(a.turns.filter(id=>id==='chief').length).toBeGreaterThan(2);
   }
 });
@@ -556,21 +559,74 @@ it('combines completed background batches into one owner turn',async()=>{
   expect(a.turns.filter(id=>id==='chief')).toHaveLength(2);
 });
 
-it('respects an explicit wait across required background batches',async()=>{
-  const a=fixture((id,call,prompt)=>{
-    if(id!=='chief')return;
-    if(!prompt.includes('acceptedResults=')){
-      for(const agent of ['one','two'])call('delegate',{agent,text:'work'});
-      call('wait',{});
-    }else{
-      expect(prompt).toContain('done by main/one');
-      expect(prompt).toContain('done by main/two');
+it.each(['finish','wait again','required'])('runs the follow-up before the slow sibling and wakes once per wait (%s)',async mode=>{
+  const prompts:string[]=[];
+  let slow='',fast='',release!:()=>void;
+  const gate=new Promise<void>(ok=>{release=ok;});
+  const a=fixture(async (id,call,prompt)=>{
+    if (id==='main/slow') return gate;
+    if (id!=='chief') return;
+    prompts.push(prompt);
+    if (prompts.length===1) {
+      const {taskIds}=call('delegate',{members:[{id:'slow'},{id:'fast'}],text:'work',required:mode==='required'}) as {taskIds:string[]};
+      slow=taskIds[0]!; fast=taskIds[1]!;
+      expect(()=>call('wait',{taskIds,mode:'all'})).toThrow(/any/);
+      expect(call('wait',{taskIds:[slow,fast,slow],mode:'any'})).toMatchObject({waiting:true,mode:'any'});
+    }else if (prompts.length===2) {
+      expect(prompt).toContain('done by main/fast');
+      expect(prompt).not.toContain('done by main/slow');
+      expect(prompt).toContain('waitRemaining=[{"taskId":"'+slow+'"');
+      call('delegate',{agent:'next',text:'use first result',required:false});
+      if (mode==='wait again') expect(call('wait',{taskIds:[slow]})).toMatchObject({waiting:true});
+    }else {
+      expect(prompt).toContain('done by main/slow');
+      expect(prompt).not.toContain('done by main/fast');
     }
-  });
-  expect(await a.run('join all')).toMatchObject({status:'succeeded'});
+  },{},4);
+  const run=a.run('first result');
+  try {
+    await vi.waitFor(()=>expect(a.turns).toContain('main/next'),{timeout:3000});
+    const {store}=a.org;
+    expect(store.getTask(slow)?.status).toBe('running');
+    expect(store.getTask(fast)?.status).toBe('succeeded');
+    const [first]=store.listWaitGroups();
+    expect(store.listDependencies({waitGroupId:first!.waitGroupId}).map(d=>[d.targetTaskId,d.stage]))
+      .toEqual([[slow,'cancelled'],[fast,'adopted']]);
+    const owner=()=>store.getTask(first!.taskId)!;
+    await vi.waitFor(()=>expect(owner().status).toBe(mode==='finish'?'succeeded':'waiting_dependency'));
+    if(mode!=='finish')expect(store.listArtifacts(first!.taskId)).toHaveLength(0);
+  }finally{release();}
+  expect(await run).toMatchObject({status:'succeeded'});
   expect(a.errors).toEqual([]);
-  expect(a.turns.filter(id=>id==='chief')).toHaveLength(2);
-  expect(a.org.store.listWaitGroups()).toHaveLength(1);
+  expect(prompts).toHaveLength(mode==='finish'?2:3);
+  expect(a.turns.filter(id=>id==='main/slow')).toHaveLength(1);
+  expect(a.org.store.listResumeIntents('claimed')).toHaveLength(prompts.length-1);
+});
+
+it('picks up an already completed result immediately and lets a second implicit wait collect only the remainder',async()=>{
+  let pass=0,release!:()=>void;
+  const gate=new Promise<void>(ok=>{release=ok;});
+  const a=fixture(async(id,call,prompt)=>{
+    if(id==='main/slow')return gate;
+    if(id!=='chief')return;
+    if(++pass===1) {
+      const {taskIds}=call('delegate',{members:[{id:'fast'},{id:'slow'}],text:'work',required:false}) as {taskIds:string[]};
+      await vi.waitFor(()=>expect(a.org.store.getTask(taskIds[0]!)?.status).toBe('succeeded'));
+      expect(call('wait',{})).toMatchObject({waiting:false,results:[{taskId:taskIds[0]}],remainingTaskIds:[taskIds[1]]});
+      expect(a.org.store.listWaitGroups()).toHaveLength(0);
+      expect(call('wait',{})).toMatchObject({waiting:true});
+    }else{
+      expect(prompt).toContain('done by main/slow');
+      expect(prompt).not.toContain('done by main/fast');
+      expect(call('wait',{})).toMatchObject({waiting:false,results:[]});
+    }
+  },{},3);
+  const run=a.run('already available');
+  try {await vi.waitFor(()=>expect(a.org.store.listWaitGroups()[0]?.originTurnEnded).toBe(true),{timeout:3000});}
+  finally{release();}
+  expect(await run).toMatchObject({status:'succeeded'});
+  expect(a.errors).toEqual([]);
+  expect(pass).toBe(2);
 });
 
 it('continues the main branch once while a separate member waits for the user',async()=>{
@@ -584,7 +640,6 @@ it('continues the main branch once while a separate member waits for the user',a
       }
       if (owner===2) {
         expect(prompt).toContain('done by main/one');
-        expect(prompt).toContain('done by main/two');
         expect(prompt).not.toContain('done by main/lab');
         call('review',{agent:'peer',text:'use main results',required:true});
       }

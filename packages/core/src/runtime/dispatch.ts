@@ -739,7 +739,11 @@ export class TurnDispatcher {
             if (question && answer && !next && finalEv.type === 'turn.completed') {
               const owner = store.getTask(taskId)!;
               // A requested consultation must finish before forwarding an answer.
-              const consultation=store.listWaitGroups({originTurnId:turnId})[0];
+              // A required sibling rejoined after an any-wait may itself be
+              // asking this question. Waiting on it for advice would deadlock.
+              const consultation=store.listWaitGroups({originTurnId:turnId}).find(g=>
+                !store.listDependencies({waitGroupId:g.waitGroupId}).some(d=>
+                  d.targetTaskId && store.getTask(d.targetTaskId)?.helper?.question));
               const child=store.getTask(question.taskId);
               if (consultation && child?.helper?.question && child.helper.parent===owner.taskId)
                 store.updateTask(child.taskId,{helper:{...child.helper,consulting:consultation.waitGroupId}});

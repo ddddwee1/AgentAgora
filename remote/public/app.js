@@ -1235,7 +1235,7 @@ function stopReview(task, data) {
   const attempts = data.interrupted.map(r => r.attemptId).join('、');
   if (data.automaticStop) return keyed('stop:'+taskId, div('execRisk',
     el('strong','','执行中断，正在自动核验原会话和作业'),
-    p('核实停止后自动接续，已暂停或取消的任务保持原状态。'),
+    p('核实停止后由 Chief 决定是否恢复。已暂停或取消的任务保持原状态。'),
     el('small','',attempts)));
   const busy = pendingStop === taskId;
   const confirm = () => {

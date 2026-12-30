@@ -181,7 +181,12 @@ it('checks a persisted engine group after restart and closes the lost turn witho
     expect(turns).toEqual([]);
   } finally {child.stdin.end();await ended;}
   expect(await orch.reconciliationManager.check(intentId)).toBe('stopped');
-  await vi.waitFor(()=>expect(store.getTask(taskId)?.status).toBe('succeeded'));
+  expect(store.getTask(taskId)?.status).toBe('paused');
+  expect(turns).toEqual([]);
+  expect(inspectTask(orch,taskId,false).coordination?.pause).toContain('等待 Chief 决定');
+  orch.waitGroupEngine.unpauseTask('user:cli','explicit-resume',taskId);
+  await orch.runWave(store.getTask(taskId)!.waveId);
+  expect(store.getTask(taskId)?.status).toBe('succeeded');
   expect(store.getTurnRecord('first')).toMatchObject({terminalStatus:'unknown',endedAt:expect.any(Number)});
   expect(turns).toHaveLength(1);
   expect(turns[0]).toContain('先核对文件');

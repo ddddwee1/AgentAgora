@@ -22,7 +22,7 @@ function checkParameters(tool: string, args: Record<string, unknown>) {
   for (const [key, value] of Object.entries(args)) {
     if (value == null) continue;
     if (!known.has(key)) {
-      const guess = closest(key, known.keys());
+      const guess = tool==='agora_collaborate' && key==='model' ? 'members' : closest(key, known.keys());
       throw new PolicyForbiddenError(`不支持参数 ${key.slice(0, 80)}，${guess ? `是否想用 ${guess}` : '可用参数 ' + [...known.keys()].join('、')}。本次调用未执行。`);
     }
     if (known.get(key) === 'boolean' && typeof value !== 'boolean')
@@ -48,7 +48,7 @@ export class RoleScopedMcpRouter {
       // Talking with the user or reading its messages, a member has one menu: both go on in the same session.
       const chat = !!org.chatOf(agentId);
       return sessionCatalog(role,role === 'worker' && !chat ? 'idle' : 'normal',{
-        exchange, chat, configure:org.inChat(agentId) && role === 'chief', saveDocument:chat,
+        exchange, chat, stopReview:!!org.chatOf(agentId)?.stopReview, configure:org.inChat(agentId) && role === 'chief', saveDocument:chat,
       });
     }
     const opinion = givesOpinion(store,task);
@@ -124,7 +124,7 @@ export class RoleScopedMcpRouter {
             throw new PolicyForbiddenError('只有 Chief 可查看跨目标控制状态');
           return {goals:goalStatus(org).map(g=>({...g,tasks:store.listTasks({waveId:g.waveId}).map(t=>({
             taskId:t.taskId,member:t.assignee,status:t.status,revision:t.revision,
-          }))})),control:'仅当前用户明确要求暂停时可调用 pause，指定 waveId。恢复需由用户本人确认。'};
+          }))})),control:'用 agora_task 的 pause 和 resume 传 taskIds 批量调度。整个目标的暂停仍受用户控制。'};
         }
         if (view === 'resources') {
           return {holders:store.heldResources()};

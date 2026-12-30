@@ -59,7 +59,7 @@ const configure = tool('agora_configure','list 查看引擎预设、可用型号
   {action:choices('list','update'),agent:'string',adapter:engines,model:'string',effort:'string'},['action']);
 
 type Profile = 'normal' | 'idle' | 'task';
-type Options = {chat?:boolean; exchange?:boolean; repoWrite?:boolean; opinion?:boolean; configure?:boolean; commit?:boolean; saveDocument?:boolean};
+type Options = {stopReview?:boolean;chat?:boolean; exchange?:boolean; repoWrite?:boolean; opinion?:boolean; configure?:boolean; commit?:boolean; saveDocument?:boolean};
 
 function board(saveDocument?:boolean, share=false) {
   return tool('agora_board','read 传 artifact 读共享文档（文件名.md，* 列目录），长文默认 6000 字，按 nextOffset 续读。' +
@@ -88,7 +88,7 @@ function collaboration(role:AgentRole, running:boolean, opinion=false, repoWrite
       ...(chat && {followUp:{type:'string',description:'接着做自己以前的一份有效交付'}}),
       ...devices,repoWrite:{type:'boolean',description:'false 使用临时目录'}},['action']);
   return tool('agora_collaborate',
-    (running ? 'report 提交 text 正文（上限 128 KiB）、assessment 结论数组和可选 evidenceRefs，同一轮再交以最后一次为准，未完成时用 continue 或 blocked。review 复审，delegate 派单。默认不阻塞，required:true 将每个结果列为必需，wait 加 taskIds 等待本目标内任意任务的结果。reviewOf 仅引用本目标内另一成员的交付。continue 续跑，blocked 求助，user:true 问用户。message 传 agent 留言，加 taskIds 回答成员的求助。claim 传 resource 别名，冲突可 continue 带资源和 text 排队，release 提前释放。' :
+    (running ? 'report 提交 text 正文（上限 128 KiB）、assessment 结论数组和可选 evidenceRefs，同一轮再交以最后一次为准，未完成时用 continue 或 blocked。review 复审，delegate 派单。默认不阻塞，required:true 将每个结果列为必需，wait 仅支持 any，传多个 taskIds 或省略以等自己派出的未收结果。任一有结果立即返回或唤醒一次。其余任务继续运行，需要时再次 wait。reviewOf 仅引用本目标内另一成员的交付。continue 续跑，blocked 求助，user:true 问用户。message 传 agent 留言，加 taskIds 回答成员的求助。claim 传 resource 别名，冲突可 continue 带资源和 text 排队，release 提前释放。' :
       'review 征求意见，答复收齐后自动接回你，继续完成原请求。delegate 派单，或传 agent=chief 自己执行。') +
     (chief && (running || chat)?'用户在本轮明确要求暂停时先查询 goals，pause 传 waveId，部分收尾可加 taskIds。':'')+
     'invite 可邀请同事，用户要求归档空闲成员时由 Chief 用 archive。用 text 和 agent 或 members 派单，成员名称不决定模型。材料写进 text 或写明文件路径。'+messageHelp+
@@ -99,7 +99,7 @@ function collaboration(role:AgentRole, running:boolean, opinion=false, repoWrite
     (canWrite?'delegate/claim 可传 resource 单资源、resources 指定多卡或 resourceType=npu/gpu 加 count 自动分配。members 可逐人指定。access 默认 exclusive。默认共用仓库，repoWrite:false 使用临时目录，须省略 scopeDir。':'派出的实验只用临时目录。'),
     {action:choices(...actions),taskId:'string',waveId:'string',...(chat && !running && betweenFields),text:'string',agent:'string',members:recipients(canWrite),...devices,
       ...((running || chat) && {followUp:{type:'string',description:'接续一份有效交付的 taskId，与 reviewOf 互斥'}}),
-      ...(running ? {...reportFields,required:'boolean',taskIds:strings,jobAction:choices('start','status','stop','external','receipt'),argv:strings,externalId:'string',jobId:'string',checkpointId:'string',wakeBy:'string',reviewOf:'string',user:'boolean'} : {}),
+      ...(running ? {...reportFields,required:'boolean',taskIds:strings,mode:choices('any'),jobAction:choices('start','status','stop','external','receipt'),argv:strings,externalId:'string',jobId:'string',checkpointId:'string',wakeBy:'string',reviewOf:'string',user:'boolean'} : {}),
       scopeDir:{type:'string',description:canWrite?'delegate 的仓库写入范围，或 review 的关注目录。临时目录派单省略。':'仅用于 review 的关注目录，delegate 不可指定。'},
       ...(canWrite && {repoWrite:{type:'boolean',description:'false 使用临时目录，不得同时指定仓库写入范围'}})},['action']);
 }
@@ -111,9 +111,11 @@ export function sessionCatalog(role:AgentRole, profile:Profile, opts:Options={})
   const canCheck=role==='chief' && (running || chat);
   const tools=[context(running,chat,role==='chief'),board(opts.saveDocument,profile==='task'),
     opts.exchange ? exchange(canCheck) : offline(canCheck),collaboration(role,running,opts.opinion,opts.repoWrite,chat)];
-  if(canCheck && !opts.opinion && (running || opts.configure)) tools.push(tool('agora_task',
-    'Chief 任务排障。用 agora_context(view=goals) 找 taskId，status 查阻塞、作业和 revision。recover 加 revision 立即核验旧执行并接续，或重新检查依赖和调度。stop_job 加 revision、jobId 请求停止受管本地作业。执行中只管本目标。不能解除用户暂停、取消或代替用户确认。检查返回的 task 状态，requested 仅表示已受理。',
-    {action:choices('status','recover','stop_job'),taskId:'string',revision:'integer',jobId:'string'},['action','taskId']));
+  if(canCheck && !opts.opinion && (running || opts.configure || opts.stopReview)) tools.push(tool('agora_task',
+    'Chief 任务控制。agora_context(view=goals) 查编号。status 传 taskId 查阻塞、作业、暂停来源和 revision。pause 或 resume 自主暂停或恢复任务，传 taskId 或 taskIds 数组，已结束和目标暂停的任务跳过。'+
+    (opts.stopReview?'本轮只能处理通知指定的任务。':'执行中限本目标其他任务。recover 加 revision 核验旧执行或重查调度。核实停止后由你决定是否 resume。stop_job 加 revision、jobId 请求停止受管本地作业。requested 仅表示受理。'),
+    {action:choices('status','pause','resume',...(opts.stopReview?[]:['recover','stop_job'])),taskId:'string',taskIds:strings,
+      revision:'integer',...(!opts.stopReview && {jobId:'string'})},['action']));
   if(!running && opts.configure) tools.push(configure);
   if(opts.commit) tools.push(commit);
   return tools;

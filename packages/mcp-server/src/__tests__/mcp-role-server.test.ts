@@ -97,11 +97,13 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
       await expect(call({action:'stop_job',revision,jobId:'missing'})).rejects.toMatchObject({statusCode:403});
       fail=false;
       const recover={action:'recover',revision,commandId:'check-stop'};
-      await expect(call(recover)).resolves.toMatchObject({checks:['stopped'],task:{revision:2}});
+      await expect(call(recover)).resolves.toMatchObject({checks:['stopped'],task:{revision:2,status:'paused'}});
+      expect(store.listAttempts(taskId)).toHaveLength(1);
+      await expect(call({action:'resume',revision:2})).resolves.toMatchObject({tasks:[{changed:true,status:'ready'}]});
       await vi.waitFor(()=>expect(store.getTask(taskId)?.status).toBe('succeeded'));
       await expect(call(recover)).resolves.toMatchObject({requested:true});
       expect(store.listAttempts(taskId)).toHaveLength(2);
-      expect(store.listEventsAfter(0).filter(e=>e.eventType==='task.chief_action')).toHaveLength(1);
+      expect(store.listEventsAfter(0).filter(e=>e.eventType==='task.chief_action')).toHaveLength(2);
       const next=store.createWave({goal:'new'}).waveId;
       const parent=make('chief',next), child=make('worker',next);
       store.updateTask(parent.taskId,{status:'running'});
@@ -117,6 +119,52 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
       org.cancelTask('user:cli','cancel',child.taskId);
       await expect(call({action:'recover',taskId:child.taskId,revision:store.getTask(child.taskId)!.revision})).rejects.toMatchObject({statusCode:403});
       expect(store.getTask(child.taskId)?.status).toBe('cancelled');
+    }finally{await org.shutdown();}
+  });
+
+  it('lets Chief pause and resume multiple tasks atomically, without crossing goals or reviving cancelled tasks',async()=>{
+    const workspaceId='batch';
+    const org=new AgoraOrchestrator({workspaceId,dbPath,clock:new ManualClock(),
+      providers:{'scripted-mock':new ScriptedMockAdapter({onTurn:async()=>{}})}});
+    try {
+      const {store}=org;
+      const chief=makePrincipal(workspaceId,'chief','chief',null,tempDir);
+      const member=makePrincipal(workspaceId,'one','worker','main',tempDir);
+      for (const m of [chief,member])org.registerAgent(m,{engineKind:'scripted-mock'});
+      org.boot();
+      store.upsertProject({projectId:'main',name:'Main',rootDir:tempDir});
+      const waveId=store.createWave({goal:'first'}).waveId;
+      const other=store.createWave({goal:'other'}).waveId;
+      for(const id of ['chief','a','b','c','other']) store.createTask({waveId:id==='other'?other:waveId,
+        taskId:id,assignee:id==='chief'?id:'one',projectId:'main',title:id,acceptanceCriteria:'test'});
+      store.updateTask('chief',{status:'running'});
+      vi.spyOn(org,'getActiveExecutionContextForAgent').mockImplementation(id=>id==='chief'?
+        {waveId,taskId:'chief',attemptId:'live',turnId:'turn'}:null);
+      const authority=new AgentTokenAuthority('chief-task-test-secret');
+      const router=new RoleScopedMcpRouter(org,authority);
+      const call=(args:Record<string,unknown>)=>router.callTool(authority.issue(chief),'agora_task',args);
+      const signal=vi.spyOn(org,'signalPause');
+      const resume=vi.spyOn(org,'continueGoal').mockImplementation(()=>{});
+      const pause={action:'pause',taskIds:['a','b','a'],commandId:'p'};
+      expect(()=>router.callTool(authority.issue(member),'agora_task',pause)).toThrow();
+      expect(()=>call({action:'pause',taskIds:['a','other']})).toThrow();
+      expect(()=>call({action:'pause',taskIds:['chief']})).toThrow();
+      expect(signal).not.toHaveBeenCalled();
+      expect(store.getTask('a')?.status).toBe('ready');
+      expect(call(pause)).toMatchObject({tasks:[{taskId:'a',changed:true},{taskId:'b',changed:true}]});
+      expect(call(pause)).toMatchObject({replayed:true});
+      expect(signal).toHaveBeenCalledTimes(2);
+      expect(call({action:'status',taskId:'a'})).toMatchObject({status:'paused',pausedBy:'chief',userPaused:false});
+      org.cancelTask('user:cli','cancel','c');
+      org.waitGroupEngine.pauseTask('user:cli','hold','b');
+      const go={action:'resume',taskIds:['a','b','c'],commandId:'resume'};
+      expect(call(go)).toMatchObject({tasks:[{status:'ready',changed:true},{status:'ready',changed:true},{status:'cancelled',changed:false}]});
+      expect(call(go)).toMatchObject({replayed:true});
+      expect(resume).toHaveBeenCalledTimes(1);
+      org.waitGroupEngine.pauseTask('user:cli','hold-again','b');
+      org.controlGoal('user:cli','pause-goal',{action:'pause',waveId});
+      expect(call({action:'resume',taskId:'b'})).toMatchObject({tasks:[{changed:false,status:'paused'}]});
+      expect(store.goalControl(waveId).paused).toBe(true);
     }finally{await org.shutdown();}
   });
 

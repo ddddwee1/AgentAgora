@@ -695,7 +695,8 @@ it('registers two questions as one wait, resumes once, and never wakes a recipie
         ask(id,{ action:'message', agent:'helper', text:'Only a note' });
         expect(ask(id,request)).toMatchObject({replayed:true});
       } else if (id === 'lead') {
-        expect(c.prompt).toContain('result-main/helper');
+        expect(c.prompt).toContain('waitRemaining=');
+        expect(c.prompt).not.toContain('result-main/helper');
         expect(c.prompt).toContain('result-named');
       } else {
         expect(c.prompt).toContain('只给意见和依据');
@@ -713,10 +714,10 @@ it('registers two questions as one wait, resumes once, and never wakes a recipie
   expect(calls.filter(id => id === 'lead')).toHaveLength(2);
   expect(a.org.store.listWaitGroups()).toHaveLength(1);
   const receipt = commandReceipt(['auto'], out.out, 'lead');
-  expect(receipt).toContain('已汇总 2 份协作结果');
-  expect(receipt).not.toContain('result-main/helper');
+  expect(receipt).toContain('已汇总 1 份协作结果');
+  expect(receipt).toContain('result-main/helper');
   const detail = out.data.deliveries.find((d: {assignee: string}) => d.assignee === 'main/helper');
-  expect(detail.parentTaskId).toBeTruthy();
+  expect(detail.parentTaskId).toBeUndefined();
   expect(commandReceipt(['auto','--json'], out.out)).toContain('result-main/helper');
   const report = await a.cli('status', detail.taskId);
   expect(report.code, report.err).toBe(0);
@@ -1585,7 +1586,7 @@ it('lets a waiting owner answer two peers privately without releasing the join o
   expect(a.org.store.listUserInputs()).toHaveLength(0);
   expect(a.org.store.listTasks()).toHaveLength(3);
   expect(a.org.store.listArtifacts().map(t=>t.evidence)).toEqual(['delivered','delivered','delivered']);
-  expect(a.org.store.listWaitGroups()).toHaveLength(1);
+  expect(a.org.store.listWaitGroups().map(g=>g.quorum.mode)).toEqual(['any','all']);
   expect(a.turns).toHaveBeenCalledTimes(8);
 });
 
@@ -1950,7 +1951,7 @@ it.each(['batch','follow-up','repeated'] as const)('tells only the owner of a re
   expect(stopped.turnError).toContain('cyber_policy');
   expect(commandReceipt(['status',first],JSON.stringify({report:stopped}))).toContain('cyber_policy');
   if(follow) expect(a.org.store.getTask(again)?.status).toBe(mode==='repeated'?'failed':'succeeded');
-  if(grouped)expect(prompts).toHaveLength(2);
+  if(grouped)expect(prompts).toHaveLength(3);
   expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
 },10000);
 

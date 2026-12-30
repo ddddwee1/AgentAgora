@@ -159,7 +159,7 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & Turn Scheduler Load Matrix', () => {
     await orch.shutdown();
   });
 
-  it('waits only for other tasks of its goal and resumes once, whatever the order of replies, a pause and the end of the turn', async () => {
+  it.each(['any','required'] as const)('resumes once at the first eligible point across all orders of replies, pause and turn end (%s)', async kind => {
     const orch = new AgoraOrchestrator({ workspaceId: 'join', dbPath: ':memory:', clock: new ManualClock(), providers: {} });
     onTestFinished(() => orch.shutdown());
     orch.boot();
@@ -188,16 +188,20 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & Turn Scheduler Load Matrix', () => {
       expect(() => store.transaction(() => {
         const parent = store.createTask({ ...input, status: 'running' });
         const children = [...'abc'].map((assignee) => store.createTask({ ...input, assignee, helper: { parent: parent.taskId, action: 'review' } }));
-        engine.join(parent, 'turn', children);
-        engine.join(parent, 'turn', children);
+        const group=engine.join(parent,'turn',children,kind);
+        if(kind==='any') engine.join(parent,'turn',children);
+        expect(store.listDependencies({waitGroupId:group.waitGroupId})).toHaveLength(3);
+        let triggered=false;
         for (let i = 0; i < order.length; i++) {
           const step = order[i]!;
           if (step === 'P') engine.pauseTask('user:test', 'pause', parent.taskId);
           else if (step === 'U') engine.unpauseTask('user:test', 'unpause', parent.taskId);
           else if (step === 'E') engine.markOriginTurnEnded('turn');
           else reply(children['abc'.indexOf(step)]!.taskId);
-          const early = [...'abcE'].some((needed) => !order.slice(0, i + 1).includes(needed));
-          if (early && store.listResumeIntents('queued').length) wrong.push(order + ' resumes after ' + step);
+          const seen=order.slice(0,i+1);
+          const enough = kind==='any' ? /[abc]/.test(seen) : [...'abc'].every(letter=>seen.includes(letter));
+          if (enough && seen.includes('E') && (!seen.includes('P') || seen.includes('U'))) triggered=true;
+          if (store.listResumeIntents('queued').length!==Number(triggered)) wrong.push(order+' after '+step);
         }
         if (store.listResumeIntents('queued').length !== 1 || store.getTask(parent.taskId)!.status !== 'ready') wrong.push(order);
         orch.cancelTask('user:test', 'cancel', parent.taskId);

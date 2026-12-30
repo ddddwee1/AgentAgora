@@ -120,7 +120,7 @@ export function OperatorMenu({menu,api,close,width,height,bind}:{
   const ask=(label:string,go:()=>void)=>add(label,()=>setConfirm({label,go}));
   if (data) {
     if (data.automaticStop) {
-      add('系统正在核验原会话和作业。停止后自动接续，保留已有的暂停和取消决定。');
+      add('系统正在核验原会话和作业。核实停止后由 Chief 决定是否恢复。');
     } else if (data.interrupted.length) {
       add('缺少原会话或外部作业的停止依据。请核实进程和作业是否已经退出。');
       add('先核对文件、Git 和外部操作的实际状态。确认后只归还资源，需要继续时再恢复任务。');

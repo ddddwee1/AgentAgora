@@ -173,7 +173,7 @@ describe('engine exit', () => {
     expect(existsSync(file('index.lock'))).toBe(false);
   }, 30_000);
 
-  it('verifies a crashed native engine and continues in a new process when automatic checks start', async () => {
+  it('verifies a crashed native engine and wakes Chief in a new process without repeating the original task', async () => {
     const { engine, org, store, task, status } = workspace();
     engine.plan({ crash: true });
     store.createWave({ waveId: 'w', goal: 'g' });
@@ -186,7 +186,10 @@ describe('engine exit', () => {
     expect(group).toBeGreaterThan(1);
     engine.plan({});
     org.reconciliationManager.start();
-    await vi.waitFor(()=>expect(status('t')).toBe('succeeded'),patience);
+    await vi.waitFor(()=>expect(store.getSetting('stopReview:t')).toMatchObject({state:'notified'}),patience);
+    expect(status('t')).toBe('paused');
+    expect(store.listAttempts('t')).toHaveLength(1);
+    expect(engine.turns().at(-1)).toContain('[STOP_REVIEW]');
     expect(engine.starts()).toBe(2);
     expect(store.getExecutionIntent(lost!.intentId)?.stopEvidence).toBe('stopped_partial');
     expect(store.listDirectoryLocks()).toEqual([]);

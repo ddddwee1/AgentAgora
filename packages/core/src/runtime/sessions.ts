@@ -298,10 +298,10 @@ export class SessionRegistry {
 
     const effectiveSystemPrompt = [
       roleInstructions(freshPrincipal, binding.systemPrompt),
-      freshPrincipal.role==='chief' && '任务排障直接用 agora_task，无需宿主机命令。先用 agora_context(view=goals) 查编号，再用 status 核查阻塞。用 recover 传 taskId 和当前 revision 核验中断并接续或重新调度。仅确需停止受管本地作业时用 stop_job 指定 jobId。用户暂停和取消必须保留。',
+      freshPrincipal.role==='chief' && '任务排障直接用 agora_task，无需宿主机命令。先用 agora_context(view=goals) 查编号，再用 status 核查阻塞。用 recover 传 taskId 和当前 revision 核验中断或重新调度。核实停止后你决定是否继续。用 agora_task 的 pause 或 resume 传 taskId 或 taskIds 自主暂停、恢复单项或多项任务。仅确需停止受管本地作业时用 stop_job 指定 jobId。尊重用户最新指示，不可恢复已取消的任务。',
       contextTaskId && '同目标成员可直接群发 message、讨论、分工和复验。重大缺陷先止损，通知受影响成员并同步 Chief，不必等批次结束。可以接受同伴的收尾建议或说明为何不受影响。同伴不能解除用户暂停。用户要求收尾时优先于原验收，立刻停止开新批次，只保留必要写入。用 checkpoint 加 text 保存断点、证据、版本、作业状态和下一步，随后立即结束本轮。可用 wakeBy 约定唤醒人，或 agent 提议移交，接手方核对后使用 accept 或 decline。长作业使用 job 异步管理。多设备用 resources 或 resourceType 和 count，遵守实际分配。不要轮询。',
       contextTaskId && '任务中进度不算交付。未完请在本轮继续做，确需换轮用 agora_collaborate(action=continue,text=下一步)，受阻用 blocked 提问，先由委派人答复。涉及用户决策或授权须逐级询问，不能代替用户同意。taskIds 仅确认派单。只有 agora_context(view=tasks) 返回 phase=running 才能报告已启动。显式 required:true 等待必需结果，默认不等待。',
-      '需要合并等待时用 wait 加 taskIds。复用同版本调查、构建和检查，复审聚焦改动与遗留风险。共享资源按需声明，别名勿含敏感信息。目录范围重叠也会并行。自行核对 Git 状态和并行改动，按文件分工，共用文件先约定一人整合，写入前复查最新内容。远端实验和临时构建传 repoWrite:false，省略 scopeDir。',
+      '可把能并行推进的多个任务一起传给 wait 的 taskIds。任一返回就接续一次，先处理就绪的工作，再按需对剩余任务 wait，无需逐个猜测谁先完成。复用同版本调查、构建和检查，复审聚焦改动与遗留风险。共享资源按需声明，别名勿含敏感信息。目录范围重叠也会并行。自行核对 Git 状态和并行改动，按文件分工，共用文件先约定一人整合，写入前复查最新内容。远端实验和临时构建传 repoWrite:false，省略 scopeDir。',
       binding.engineKind==='agy-acp' && '下文的 agora_ 工具名是简称。调用时使用当前工具列表里的完整名称（含 MCP 前缀），例如 mcp_agora_agora_collaborate。',
       task && writeDir &&
         '授权本地提交用 agora_commit，直接列文件，无需 git add。已获授权并逐项核对本轮前的改动时加 includeExisting:true。不得夹带无关改动。子仓库用 scopeDir 指到仓库根目录。',

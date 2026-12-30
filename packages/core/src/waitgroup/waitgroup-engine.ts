@@ -167,12 +167,14 @@ export function adoptStoppedDelegation(store: WorkspaceStateStore, child: Stored
 export class WaitGroupEngine {
   constructor(private readonly store:WorkspaceStateStore,private readonly clock:Clock) {}
 
-  join(parent:StoredTask, originTurnId:string, children:StoredTask[], separate = false) {
+  // Explicit waits in a turn share one wakeup. An automatic collection is
+  // separate: it enforces required work even if a previous wait returned early.
+  join(parent:StoredTask, originTurnId:string, children:StoredTask[], kind:'any'|'required'='any') {
     const {store} = this;
     return store.transaction(()=>{
       if (!children.length) invalid('EMPTY_JOIN','请指定要等待的成员');
-      const existing = separate ? undefined : store.listWaitGroups({taskId:parent.taskId,originTurnId,status:'collecting'})
-        .find(g=>g.taskRevision===parent.revision);
+      const existing = kind==='required' ? undefined : store.listWaitGroups({taskId:parent.taskId,originTurnId,status:'collecting'})
+        .find(g=>g.taskRevision===parent.revision && g.quorum.mode==='any');
       if (existing?.originTurnEnded) conflict('TURN_ENDED','本轮已结束');
       const seen = new Set(existing ? store.listDependencies({waitGroupId:existing.waitGroupId}).map(d=>d.targetTaskId) : []);
       const fresh = children.filter(child=>{
@@ -182,8 +184,9 @@ export class WaitGroupEngine {
         return true;
       });
       if (!fresh.length) return existing!;
-      const group = existing ? store.extendJoin(existing.waitGroupId,fresh.length) : store.createWaitGroup({
-        taskId:parent.taskId,taskRevision:parent.revision,originTurnId,quorum:{mode:'all',threshold:fresh.length},
+      const group = existing ?? store.createWaitGroup({
+        taskId:parent.taskId,taskRevision:parent.revision,originTurnId,
+        quorum:kind==='any' ? {mode:'any',threshold:1} : {mode:'all',threshold:fresh.length},
       });
       for (const child of fresh) store.createDependency({
         waitGroupId:group.waitGroupId, requesterTaskId:parent.taskId, requesterAgentId:parent.assignee,
@@ -194,11 +197,12 @@ export class WaitGroupEngine {
     });
   }
 
-  private unjoined(parent: StoredTask) {
-    const pending = this.store.listTasks({waveId:parent.waveId}).filter(t => t.required && t.helper?.background &&
+  unjoined(parent: StoredTask, requiredOnly=true) {
+    const pending = this.store.listTasks({waveId:parent.waveId}).filter(t => (!requiredOnly || t.required) && t.helper?.background &&
       t.helper.parent === parent.taskId && t.helper.parentRevision === parent.revision);
     if (!pending.length) return [];
-    const joined = new Set(this.store.listDependencies({requesterTaskId:parent.taskId}).map(d=>d.targetTaskId));
+    const joined = new Set(this.store.listDependencies({requesterTaskId:parent.taskId})
+      .filter(d=>d.stage!=='cancelled').map(d=>d.targetTaskId));
     return pending.filter(t => !joined.has(t.taskId));
   }
 
@@ -212,7 +216,7 @@ export class WaitGroupEngine {
         // An explicit subset is the current barrier. Remaining required work
         // is still joined before final delivery, not added to that subset.
         const subset=this.store.getSetting('waitSubset:'+turnId);
-        if (!subset) for (const child of pending) this.join(parent,turnId,[child],true);
+        if (!subset) for (const child of pending) this.join(parent,turnId,[child],'required');
         if (pending.length && subset) read=undefined; // unseen required work must still rejoin
         if (subset) this.store.setSetting('waitSubset:'+turnId,undefined);
       }
@@ -226,7 +230,7 @@ export class WaitGroupEngine {
           // turn. A list, preview or stale revision is not such a receipt.
           if (read?.size && parent && task.taskId===parent.taskId && task.status==='running') {
             const deps = this.store.listDependencies({waitGroupId:wg.waitGroupId});
-            if (deps.length === wg.quorum.threshold && deps.every(d => d.stage === 'adopted' && d.targetTaskId &&
+            if (deps.length && (wg.quorum.mode==='any' || deps.length===wg.quorum.threshold) && deps.every(d => d.stage === 'adopted' && d.targetTaskId &&
                 read?.has(this.store.listArtifacts(d.targetTaskId).at(-1)?.artifactId ?? '')) &&
                 !findResumeTargetsInvalidation(this.store,{requesterTaskId:task.taskId})) {
               results.push({waitGroup:this.store.updateWaitGroup(wg.waitGroupId,{status:'satisfied'}),adoptedCount:deps.length});
@@ -248,6 +252,8 @@ export class WaitGroupEngine {
 
   pauseTask(actorKey: ActorKey, commandId: string, taskId: string, mode='finish'): { readonly replayed: boolean; readonly paused: boolean } {
     const { replayed, result } = command(this.store, actorKey, commandId, 'task.pause', { taskId, mode }, () => {
+      this.store.setSetting('stopReview:'+taskId,undefined);
+      this.store.setSetting('pausedBy:'+taskId,actorKey);
       this.store.setSetting('drainTask:'+taskId,mode==='drain'||undefined);
       const task = required(this.store.getTask(taskId), 'Task', taskId);
       if (task.status === 'paused') {
@@ -284,7 +290,7 @@ export class WaitGroupEngine {
         if (!last?.endedAt || last.status !== 'succeeded' || last.taskRevision !== task.revision ||
             !replies.some(t=>t.updatedAt > last.endedAt!) || replies.some(t=>findTargetTaskInvalidation(this.store,t.taskId)) ||
             !this.store.getPrincipal(task.assignee)?.active) return [];
-        const group = this.join(task,last.turnId,replies);
+        const group = this.join(task,last.turnId,replies,'required');
         this.store.updateTask(taskId,{status:'waiting_dependency'});
         this.store.updateWaitGroup(group.waitGroupId,{originTurnEnded:true});
         return [this.evaluateWaitGroup(group.waitGroupId)];
@@ -295,15 +301,17 @@ export class WaitGroupEngine {
         return [];
       }
       if (task.status !== 'paused') return [];
+      this.store.setSetting('stopReview:'+taskId,undefined);
+      this.store.setSetting('pausedBy:'+taskId,undefined);
       this.store.setSetting('drainTask:'+taskId,undefined);
       const held=checkpoint(this.store,taskId);
       const individual=this.store.getSetting('userPaused:'+taskId);
       this.store.setSetting('userPaused:'+taskId,undefined);
-      if (individual && held && ['waiting','offered','declined'].includes(held.state)) {
+      if (actorKey!=='agent:chief' && individual && held && ['waiting','offered','declined'].includes(held.state)) {
         this.store.updateTask(taskId,{pausedAt:null});
         return [];
       }
-      resumeCheckpoint(this.store,task);
+      resumeCheckpoint(this.store,task,actorKey==='agent:chief'?'chief':'用户');
       const taskGroups = this.store.listWaitGroups({ taskId });
       let restoredStatus: TaskStatus = task.prePauseStatus ?? 'ready';
       if (restoredStatus === 'awaiting_human') {
@@ -435,8 +443,10 @@ export class WaitGroupEngine {
       if (!task || task.status==='cancelled' || task.revision!==wg.taskRevision)
         return {adoptedCount, waitGroup:store.updateWaitGroup(waitGroupId,{status:'cancelled',unreachableReason:'cancelled'})};
 
-      if (!deps.length || deps.length!==wg.quorum.threshold)
+      const any = wg.quorum.mode==='any';
+      if (!deps.length || (any ? wg.quorum.threshold!==1 : deps.length!==wg.quorum.threshold))
         return {adoptedCount,waitGroup:store.updateWaitGroup(waitGroupId,{status:'unreachable',unreachableReason:'branch_failed'})};
+      const pending:StoredDependency[]=[];
       let answered = adoptedCount;
       for (const dep of deps) {
         if (dep.stage==='adopted') continue;
@@ -446,14 +456,20 @@ export class WaitGroupEngine {
           continue;
         }
         const target = dep.targetTaskId && store.getTask(dep.targetTaskId);
-        if (open(dep) && target && !TERMINAL_FAILED_TASK_STATUSES.has(target.status)) continue;
+        if (open(dep) && target && !TERMINAL_FAILED_TASK_STATUSES.has(target.status)) {
+          pending.push(dep);
+          continue;
+        }
         const waitGroup = store.updateWaitGroup(waitGroupId,{status:'unreachable',unreachableReason:'branch_failed'});
         store.appendEvent('wait_group.unreachable',{waitGroupId,taskId:task.taskId,reason:'branch_failed',adoptedCount});
         return {waitGroup, adoptedCount};
       }
-      if (!wg.originTurnEnded || answered!==deps.length ||
+      if (!wg.originTurnEnded || answered<wg.quorum.threshold ||
           !['waiting_dependency','running','ready'].includes(task.status) ||
           findResumeTargetsInvalidation(store,{requesterTaskId:task.taskId})) return current;
+      // Retire only the outstanding edges, never the tasks. A later reply can
+      // be collected by a new wait but cannot mutate this wakeup's results.
+      if (any) for (const dep of pending) store.updateDependency(dep.requestId,{stage:'cancelled'});
       const waitGroup = store.updateWaitGroup(waitGroupId,{status:'satisfied'});
       const {intent} = store.insertUniqueResumeIntent(fields(wg,'taskId','waitGroupId','taskRevision'));
       if (task.status !== 'ready' && task.status !== 'running') store.updateTask(task.taskId,{status:'ready'});

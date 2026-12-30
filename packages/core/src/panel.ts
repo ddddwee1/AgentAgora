@@ -36,7 +36,10 @@ function line(type:string, data:Record<string,unknown>, local:boolean) {
       const name=local || data.toolName==='agora_context' || data.toolName==='agora_collaborate' ? data.toolName : '工具';
       return name+' · '+(hint ?? data.status)+(typeof data.exitCode==='number'?' · 退出码 '+data.exitCode:'');
     }
-    case 'task.chief_action': return data.action==='stop_job'?'Chief 已请求停止本地作业':'Chief 已请求核验和调度';
+    case 'task.stop_review': return data.state==='pending'?'已核实停止，等待 Chief 决定':
+      data.state==='failed'?'未能通知 Chief，任务保持暂停':'已通知 Chief，任务仍暂停';
+    case 'task.chief_action': return data.action==='pause'?'Chief 已暂停任务':data.action==='resume'?'Chief 已恢复任务':
+      data.action==='stop_job'?'Chief 已请求停止本地作业':'Chief 已请求核验和调度';
     case 'reconciliation.required': return '执行中断，正在核验停止状态';
     case 'reconciliation.completed': return data.automatic ?
       '已自动核实停止 · '+labelOf(data.resultingTaskStatus) :

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
 import { AgoraOrchestrator, ManualClock, SimulatedCrashError } from '@agora/core';
+import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
 import { AgoraDaemonClient, AgoraDaemonServer } from '@agora/daemon';
 import {
   formatUserActorKey,
@@ -527,41 +528,72 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
     }
   });
 
-  it.each(['headless','background'])('automatically verifies the original connection and continues once through a fresh one (%s)',async mode=>{
+  it.each(['resume','pause','no decision','failure','user paused'])('requests exactly one Chief decision before resuming a verified interruption (%s)',async mode=>{
     const clock=new ManualClock(1_700_000_000_000);
-    const connections:string[]=[];
+    const connections:string[]=[],reviews:string[]=[],errors:unknown[]=[];
+    const auth=new AgentTokenAuthority('mock-chief-stop-review');
+    const taskId='worker-task';
     const engine=new ScriptedMockAdapter({onTurn:async ctx=>{
-      connections.push(ctx.connectionInstanceId);
       const fields={hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:clock.now()};
+      if(ctx.hostSessionId==='auto:chief') {
+        reviews.push(ctx.prompt);
+        try{
+          expect(ctx.prompt).toContain('[STOP_REVIEW]');
+          expect(ctx.prompt).toContain(taskId);
+          expect(org.store.getTask(taskId)).toMatchObject({status:'paused',revision:2});
+          expect(connections).toHaveLength(1);
+          const token=auth.issue(org.store.getPrincipal('chief')!);
+          expect(router.listToolsForToken(token).map(t=>t.name)).toContain('agora_task');
+          expect(router.listToolsForToken(token).map(t=>t.name)).not.toContain('agora_configure');
+          const call=(args:Record<string,unknown>)=>router.callTool(token,'agora_task',{taskId,...args});
+          expect(call({action:'status'})).toMatchObject({pausedBy:'stop_review',status:'paused'});
+          expect(()=>call({action:'resume',revision:1})).toThrow();
+          expect(()=>call({action:'resume',taskId:'other'})).toThrow();
+          if(mode==='resume'||mode==='pause') {
+            const args={action:mode,revision:2,commandId:'decision'};
+            expect(call(args)).toMatchObject({replayed:false,tasks:[{taskId,changed:true}]});
+            expect(call(args)).toMatchObject({replayed:true});
+          }
+        }catch(error){errors.push(error)}
+        if(mode==='failure')ctx.emit({...fields,type:'turn.failed',code:'ERROR',message:'unavailable',retriable:false});
+        else ctx.emit({...fields,type:'turn.completed',finalText:'decision',report:{}});
+        return;
+      }
+      connections.push(ctx.connectionInstanceId);
       if (connections.length===1) ctx.emit({...fields,type:'turn.failed',code:'UNKNOWN',message:'lost',
         executionOutcomeUnknown:true,retriable:false});
       else ctx.emit({...fields,type:'turn.completed',finalText:'verified',report:{}});
     }});
     const org=new AgoraOrchestrator({workspaceId:'auto',dbPath,clock,providers:{'scripted-mock':engine}});
     org.registerAgent(makePrincipal('auto','w1','worker','main',tempDir),{engineKind:'scripted-mock'});
+    org.registerAgent(makePrincipal('auto','chief','chief',null,tempDir),{engineKind:'scripted-mock'});
+    const router=new RoleScopedMcpRouter(org,auth);
     const daemon=new AgoraDaemonServer({socketPath});
     daemon.registerWorkspace(org);
     await daemon.start();
     try {
       const {store}=org;
       store.upsertProject({projectId:'main',name:'Main',rootDir:tempDir});
-      const {waveId}=store.createWave({goal:'resume unpaused work'});
-      const {taskId}=store.createTask({waveId,assignee:'w1',projectId:'main',title:'execute',acceptanceCriteria:'ok',targetDir:tempDir});
-      if (mode==='background') {
+      const {waveId}=store.createWave({goal:'verify and decide'});
+      store.createTask({waveId,taskId,assignee:'w1',projectId:'main',title:'execute',acceptanceCriteria:'ok',targetDir:tempDir});
+      if(mode==='user paused' || mode==='pause') {
         await org.dispatchTaskAttempt(taskId,{prompt:'work'});
-        expect(org.reconciliationManager.canVerify(store.listExecutionIntents({status:'needs_reconciliation'})[0]!)).toBe(true);
         org.beginUpgrade();
-        expect(store.listExecutionIntents({status:'needs_reconciliation'})).toHaveLength(1);
+        if(mode==='user paused')org.waitGroupEngine.pauseTask('user:cli','pause',taskId);
         org.cancelUpgrade();
-      } else {
-        expect(await org.runWave(waveId)).toMatchObject({status:'succeeded',pendingReconciliations:[]});
-      }
-      await vi.waitFor(()=>expect(store.getTask(taskId)).toMatchObject({status:'succeeded',revision:2}),{timeout:4000});
-      expect(new Set(connections).size).toBe(2);
-      expect(store.listAttempts(taskId).map(a=>a.status)).toEqual(['cancelled','succeeded']);
+      } else await org.runWave(waveId);
+      await vi.waitFor(()=>{
+        expect(store.listExecutionIntents({status:'needs_reconciliation'})).toEqual([]);
+        expect(org.upgradeBusy).toBe(false);
+        expect(store.getTask(taskId)).toMatchObject({status:mode==='resume'?'succeeded':'paused',revision:2});
+      },{timeout:4000});
+      expect(errors).toEqual([]);
+      expect(reviews).toHaveLength(mode==='user paused'?0:1);
+      expect(new Set(connections).size).toBe(mode==='resume'?2:1);
+      expect(store.listAttempts(taskId).map(a=>a.status)).toEqual(mode==='resume'?['cancelled','succeeded']:['cancelled']);
       expect(store.listDirectoryLocks()).toEqual([]);
-      expect(store.listExecutionIntents({status:'needs_reconciliation'})).toEqual([]);
       expect(store.listEventsAfter(0).filter(e=>e.eventType==='reconciliation.completed')).toHaveLength(1);
+      if(mode==='no decision'||mode==='failure') expect(store.getSetting('stopReview:'+taskId)).toMatchObject({state:mode==='failure'?'failed':'notified'});
     }finally{await daemon.stop();await org.shutdown();}
   });
 

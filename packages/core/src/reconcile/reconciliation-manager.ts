@@ -4,6 +4,7 @@ import { ReconcileConflictError } from '../errors.js';
 import type { DirectoryWriteLockManager } from '../locks/directory-write-lock.js';
 import { checkpoint, parkCheckpoint } from '../runtime/checkpoints.js';
 import { groupAlive, reconcileJobs, taskJobs } from '../runtime/jobs.js';
+import { requestStopReview } from '../runtime/stop-review.js';
 import { userPaused } from '../runtime/goal-control.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { conflict, fields, required } from '../support.js';
@@ -35,6 +36,7 @@ export interface ReconciliationHooks {
   /** The execution is settled: the slot that it kept is free, and its task may go on. */
   readonly onSettled?: (intent: ExecutionIntent, automatic: boolean) => void;
   readonly busy?: (intent: ExecutionIntent) => boolean;
+  readonly onStarted?:()=>void;
   readonly ownsExecution?: (intent:ExecutionIntent) => boolean;
 }
 
@@ -53,6 +55,7 @@ export class ReconciliationManager {
   /** Start after the daemon is listening, including after an upgrade. */
   start() {
     this.enabled = true;
+    this.hooks.onStarted?.();
     for (const intent of this.store.listExecutionIntents({status:'needs_reconciliation'})) this.schedule(intent.intentId);
   }
 
@@ -63,6 +66,7 @@ export class ReconciliationManager {
   }
 
   get busy() { return this.checks.size > 0; }
+  get active() { return this.enabled; }
 
   canVerify(intent:ExecutionIntent) {
     if (!this.enabled) return false;
@@ -278,6 +282,12 @@ export class ReconciliationManager {
         store.updateTask(taskId, { status: 'paused', prePauseStatus: status, pausedAt: task.pausedAt });
       }
     } else if (cancelled && !OVER.has(task.status)) store.updateTask(taskId, { status: 'cancelled' });
+    // A stop receipt never authorizes a second execution. Persist the decision
+    // together with the stop so no scheduler or restart can run ahead of Chief.
+    const settledTask=store.getTask(taskId)!;
+    if (automatic && again && sent && !userPaused(store,task) &&
+        ['ready','waiting_dependency','paused'].includes(settledTask.status))
+      requestStopReview(store,settledTask,intent);
     setExecutionIntentMetadata(store, intentId, undefined);
     store.appendEvent(RECONCILIATION_COMPLETED_EVENT, { intentId, taskId, attemptId, actorKey, writeGeneration,
       again, ...(automatic && {automatic}), resultingTaskStatus: store.getTask(taskId)!.status });
