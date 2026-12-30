@@ -26,7 +26,7 @@ it('keeps automatic results scoped to adoption and makes valid peer reports avai
     page = router.callTool(token,'agora_context',{evidenceRef:'unrelated',offset:123,limit:300});
     own = read('own').evidence;
     shared = read('shared').evidence;
-    for (const ref of ['private','other-wave','stale','superseded','missing']) {
+    for (const ref of ['other-wave','stale','superseded','missing']) {
       try { read(ref); } catch (err) { if (err instanceof PolicyForbiddenError) denied.push(ref); }
     }
     ctx.emit({ type: 'message.final', hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, text: 'done', timestamp: clock.now() });
@@ -49,7 +49,7 @@ it('keeps automatic results scoped to adoption and makes valid peer reports avai
     const { taskId } = store.createTask({ waveId, projectId: 'main', assignee: reader!.agentId,
       title: 'resume', acceptanceCriteria: 'ok' });
     const previous = store.createWave({goal:'earlier'}).waveId;
-    for (const id of ['old','new','unrelated','private','other-wave','shared','own','stale','superseded','a4','a3','a2','a1']) {
+    for (const id of ['old','new','unrelated','other-wave','shared','own','stale','superseded','a4','a3','a2','a1']) {
       const assignee = id === 'own' ? reader!.agentId : id === 'shared' ? other!.agentId : worker!.agentId;
       const child = store.createTask({taskId:id, waveId:['own','other-wave'].includes(id) ? previous : waveId,
         projectId:'main',assignee,
@@ -60,7 +60,6 @@ it('keeps automatic results scoped to adoption and makes valid peer reports avai
       const art = store.createArtifact({ artifactId: id, taskId: id, attemptId: att.attemptId, kind: 'report',
         versionRef: 'version-' + id, evidence: ('result-' + id).repeat(600) });
       store.markArtifactDelivered(art.artifactId);
-      if (id === 'private') store.setSetting('consult:' + id,{summarize:true});
       if (id === 'stale') store.updateTask(id,{bumpRevision:true});
       if (id === 'superseded') store.createArtifact({taskId:id,attemptId:att.attemptId,kind:'report',versionRef:'replacement',evidence:'pending'});
       if (!['old','new','shared'].includes(id)) continue;
@@ -101,7 +100,7 @@ it('keeps automatic results scoped to adoption and makes valid peer reports avai
     expect(index).toEqual({results:order.map(evidenceRef =>
       expect.objectContaining({evidenceRef,adopted:['old','new','shared'].includes(evidenceRef)}))});
     expect(JSON.stringify(index)).not.toContain('result-');
-    expect(denied).toEqual(['private','other-wave','stale','superseded','missing']);
+    expect(denied).toEqual(['other-wave','stale','superseded','missing']);
     expect(() => router.callTool(token, 'agora_context', { evidenceRef: oldRef })).toThrow(PolicyForbiddenError);
   } finally {
     await orch.shutdown();

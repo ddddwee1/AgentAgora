@@ -38,8 +38,7 @@ export function collectEvidence(store:WorkspaceStateStore,waveId:string,config:K
   const entries:Evidence[]=[];
   for(const task of tasks) {
     const {taskId,revision}=task, result=facts.get(taskId);
-    if (task.status==='cancelled' || task.status==='timed_out' || result?.replacedBy ||
-        store.getSetting('consult:'+taskId) || task.helper?.refused || store.getSetting('engineSwitch:'+taskId)) continue;
+    if (task.status==='cancelled' || task.status==='timed_out') continue;
     // Evidence from restricted handbooks or private notes stays on the machine.
     const reads=store.getSetting<{source:string}[]>('readPages:'+taskId)??[];
     if (reads.some(page=>page.source!=='kb')) continue;

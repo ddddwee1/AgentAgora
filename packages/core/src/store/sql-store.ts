@@ -7,7 +7,7 @@ import type {
 import { IdempotencyConflictError } from '../errors.js';
 import type {
   StoredTask, StoredWave, StoredDependency,
-  DirectoryLockRecord, BoardItemRecord, PersistedSessionCheckpoint,
+  DirectoryLockRecord, PersistedSessionCheckpoint,
   InboxDeliveryRecord,
 } from './records.js';
 import { createHash } from 'node:crypto';
@@ -15,8 +15,8 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { type Clock, SystemClock } from '../clock.js';
-import { sessionVersion } from '../session.js';
-import { ddl, indexes, schema, type Table } from './schema.js';
+import { ARCHIVE_BEFORE, eraState, sessionEra, sessionVersion } from '../session.js';
+import { addMissingColumns, ddl, indexes, schema, type Table } from './schema.js';
 import { logFailure } from '@agora/protocol';
 
 const afterCommitFailed = logFailure('store', '提交之后的步骤失败', 'error');
@@ -43,7 +43,6 @@ interface Rows {
   principals: AgentPrincipal & { active: boolean };
   projects: ProjectRecord;
   session_checkpoints: PersistedSessionCheckpoint;
-  board_items: BoardItemRecord;
   channel_messages: ChannelMessage;
   events: PersistentWorkspaceEvent;
 }
@@ -132,12 +131,16 @@ export abstract class SqlStore {
     this.db = new DatabaseSync(options.dbPath);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
     this.db.exec(ddl);
-    const version=this.getSetting<string>('session.version');
-    if (version && version!==sessionVersion) {
+    const era=sessionEra(key=>this.getSetting(key));
+    if (era && eraState(era)!=='current') {
       this.db.close();
       throw Error('会话版本不匹配，请通过工作区入口打开');
     }
-    if (!version) this.setSetting('session.version',sessionVersion);
+    addMissingColumns(this.db);
+    if (!era) {
+      this.setSetting('session.version',sessionVersion);
+      this.setSetting('session.era',ARCHIVE_BEFORE);
+    }
     this.db.exec(indexes);
     this.daemonEpoch = this.bumpDaemonEpoch();
   }

@@ -11,7 +11,7 @@ import { claudeEnvironment, claudeSessionVariables, projectInstructions } from '
 import { AdapterCapabilityError } from '../contract.js';
 import { type JsonObject } from '../json-rpc-stdio.js';
 import { parseClaudeCatalog, readClaudeModels } from '../model-catalog.js';
-import { createFakeSpawn, type FakeServerConnection, guarded } from './fake-stdio-process.js';
+import { createFakeSpawn, type FakeServerConnection } from './fake-stdio-process.js';
 
 const CWD = '/srv/projects/demo/.agora/worktrees/task-1';
 
@@ -65,7 +65,7 @@ const reply = (conn: FakeServerConnection, text: string) => {
 };
 /** Every tool runs without asking. Only a question to the user has to reach Agora. */
 const FULL_ACCESS = { sandbox: { enabled: false }, permissions: {
-  allow: ['Bash', 'Read', 'Edit', 'Write', 'NotebookEdit', 'WebSearch', 'WebFetch', 'mcp__agora'] } };
+  allow: ['Bash', 'Glob', 'Grep', 'Read', 'Edit', 'Write', 'NotebookEdit', 'WebSearch', 'WebFetch', 'mcp__agora'] } };
 const isUser = (msg: JsonObject) => msg.type === 'user';
 const text = (msg: JsonObject) => String((msg.message as JsonObject)?.content ?? '');
 
@@ -120,7 +120,7 @@ describe('ClaudeCodeAdapter', () => {
       AGORA_MEMBER_OF: expect.any(String) });
     expect(conn.received[0]!.request).toMatchObject({
       subtype: 'initialize', appendSystemPrompt: 'You are core/a.',
-      mcpServers: { agora: { type: 'stdio', ...guarded('/usr/bin/node', 'bridge.js'),
+      mcpServers: { agora: { type: 'stdio', command: '/usr/bin/node', args: ['bridge.js'],
         env: { AGORA_AGENT_TOKEN: KEY }, alwaysLoad: true } },
       settings: FULL_ACCESS,
     });

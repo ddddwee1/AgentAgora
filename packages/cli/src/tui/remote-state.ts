@@ -3,7 +3,7 @@ import type { Task } from '@agora/protocol';
 import { randomUUID } from 'node:crypto';
 
 function displayRow(t:Task) {
-  return t.interrupted || t.deliveryState || t.status==='running' || (t.status === 'ready' && t.progress?.turns)
+  return t.deliveryState || t.status==='running' || (t.status === 'ready' && t.progress?.turns)
     ? {...t, statusLabel:taskLabel(t), deliveryLabel:deliveryLabel(t) || undefined} : t;
 }
 const finished = new Set(['succeeded', 'failed', 'cancelled', 'timed_out']);

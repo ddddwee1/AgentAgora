@@ -2,7 +2,7 @@ import { checkpoint, resumeCheckpoint } from '../runtime/checkpoints.js';
 import type { ReportReader } from '../store/dependencies.js';
 import { command } from '../store/command.js';
 import { required, invalid, deny, conflict, fields } from '../support.js';
-import type { ActorKey, ResumeIntent, Task, TaskStatus, WaitGroup } from '@agora/protocol';
+import type { ActorKey, ResumeIntent, TaskStatus, WaitGroup } from '@agora/protocol';
 import { type Clock } from '../clock.js';
 import { clippedReply, type StoredDependency, type StoredTask, type WorkspaceStateStore } from '../store/state-store.js';
 export interface WaitGroupEvaluationResult {
@@ -28,6 +28,10 @@ function failureReply(store: WorkspaceStateStore, dep: StoredDependency) {
     TERMINAL_FAILED_TASK_STATUSES.has(target.status);
 }
 
+/** Why a task ended without a delivery, as far as anyone recorded it. A failed start is always the last thing that happened. */
+export const stopReason = (store: WorkspaceStateStore, taskId: string) =>
+  store.getSetting<string>('startupError:'+taskId) ?? store.getSetting<string>('turnError:'+taskId) ?? '成员中断，未交付';
+
 // Only adopted replies are injected automatically. Reading a peer report never joins its task.
 export function acceptedDependencyResults(store: WorkspaceStateStore, task: StoredTask,
   resumedGroups?: ReadonlySet<string>, recover = false) {
@@ -44,18 +48,16 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
     const child = store.getTask(taskId);
     if (!child || child.waveId !== task.waveId) continue;
     if (child.status !== 'succeeded') {
-      if (current && !child.required && child.helper?.parent === task.taskId &&
-          TERMINAL_FAILED_TASK_STATUSES.has(child.status)) results.push({taskId,author:child.assignee,status:child.status,
-            advisory:true,reason:store.getSetting<string>('turnError:'+taskId)});
-      // Required stops are described separately, never among accepted results.
+      // The owner decides what becomes of work that stopped. The reason is all there is to hand on.
+      if (current && child.helper?.parent === task.taskId && TERMINAL_FAILED_TASK_STATUSES.has(child.status))
+        results.push({taskId,author:child.assignee,status:child.status,reason:stopReason(store,taskId)});
       continue;
     }
     const art = store.listArtifacts(taskId).at(-1);
     if (!art || findTargetTaskInvalidation(store, taskId)) continue;
-    const engineSwitch = store.getSetting<Task['engineSwitch']>('engineSwitch:'+taskId);
     const entry = {taskId,versionRef:art.versionRef,author:child.assignee,evidenceRef:art.artifactId,
-      assessment:store.getSetting('assessment:'+art.attemptId),...(engineSwitch && {engineSwitch}),
-      ...(store.getSetting<boolean>('localPass:'+art.attemptId) && {localPassed:true})};
+      assessment:store.getSetting('assessment:'+art.attemptId),
+      ...(store.getSetting<boolean>('implicit:'+art.attemptId) && {implicit:true})};
     const size = art.evidence?.length ?? 0;
     if ((!current && size > 384) || size > 1024 ||
         size > remaining || art.evidence?.includes(clippedReply)) {
@@ -100,7 +102,7 @@ export function visibleResults(store: WorkspaceStateStore, task: ReportReader, e
       ...((!('waveId' in task) || row.wave!==task.waveId) &&
         {waveId:row.wave,repoWrite:!!row.repo_write,
           ...(row.author!==('chiefId' in task?task.chiefId:task.assignee) && {action:row.action??'delegate'})}),
-      ...(row.local_passed && {localPassed:true}),
+      ...(row.implicit && {implicit:true}),
       assessment:row.assessment ? JSON.parse(String(row.assessment)) : undefined,
       adopted:adopted.has(taskId)};
     if (!evidenceRef) return [{...entry,evidence:undefined}];
@@ -123,55 +125,24 @@ export function assertResumeTargetsValid(store: WorkspaceStateStore, params: Tar
   return JSON.stringify(rows);
 }
 
-// A chat delegation has no waiting owner. Only create a coordination turn
-// when a direct assignment actually fails to report, never on the happy path.
-function reportOwner(store: WorkspaceStateStore, child: StoredTask) {
+/**
+ * A chat delegation has no waiting owner. When it stops without a delivery, Chief takes it over in a task of its
+ * own, with the stopped work as its child: from then on the goal turns on what Chief makes of it.
+ */
+export function adoptStoppedDelegation(store: WorkspaceStateStore, child: StoredTask) {
   const id = store.getSetting<string>('delegatedBy:'+child.taskId);
   const chief = id && store.getPrincipal(id);
   const wave = store.getWave(child.waveId);
-  if (!chief || !chief.active || chief.role !== 'chief' || !wave || child.assignee === chief.agentId) return;
+  if (child.helper || !child.required || !chief || !chief.active || chief.role !== 'chief' || !wave ||
+      wave.cancelledByUser || child.assignee === chief.agentId) return;
   const owner = store.createTask({waveId:child.waveId,projectId:child.projectId,assignee:chief.agentId,
     title:wave.goal,repoWrite:child.repoWrite, targetDir:null,
-    acceptanceCriteria:'处理直接委派任务的中断。原目标 '+JSON.stringify(wave.goal)+
-      '。原分工 '+JSON.stringify(child.acceptanceCriteria)+'。先核对已有工作，勿重复操作或扩大授权。'});
+    acceptanceCriteria:'直接委派的任务未交付。原目标 '+JSON.stringify(wave.goal)+'。原分工 '+JSON.stringify(child.acceptanceCriteria)+
+      '。中止原因 '+JSON.stringify(stopReason(store,child.taskId))+'。先核对已有工作，再决定重派、自己完成或如实答复，勿扩大授权。'});
   store.setSetting('chiefTask:'+owner.taskId,true);
-  return {parent:owner.taskId,parentRevision:owner.revision,action:'delegate' as const};
-}
-
-// Notify the original owner of a confirmed stop, even for a linked follow-up.
-// Never enqueue the child or adopt its unconfirmed answer as evidence.
-export function returnStoppedHelper(store: WorkspaceStateStore, child: StoredTask, reason?: 'missing_report'|'engine_failed'|'refused') {
-  const missing = reason==='missing_report';
-  if (!child.required || child.helper?.replacement || store.getWave(child.waveId)?.cancelledByUser ||
-      (!reason && store.getSetting('consult:'+child.taskId)) || store.listUserInputs({taskId:child.taskId,status:'pending'}).length ||
-      store.listTasks({waveId:child.waveId}).some(t=>t.helper?.parent===child.taskId &&
-        (!missing || !['succeeded','failed','timed_out','cancelled'].includes(t.status)))) return;
-  const helper=child.helper ?? ((missing || reason==='engine_failed') && reportOwner(store,child));
-  if (!helper) return;
-  const owner=store.getTask(helper.parent);
-  if (!owner || owner.waveId!==child.waveId || owner.revision!==helper.parentRevision ||
-      !['ready','waiting_dependency','running','paused','awaiting_human'].includes(owner.status)) return;
-  store.updateTask(child.taskId,{helper:{...helper,replacement:'pending',...(missing && {missingReport:true}),
-    ...(reason==='refused' && {refused:true})}});
+  store.updateTask(child.taskId,{helper:{parent:owner.taskId,parentRevision:owner.revision,action:'delegate'}});
   store.appendEvent('task.helper_interrupted',{waveId:child.waveId,taskId:child.taskId,ownerTaskId:owner.taskId,
-    agentId:child.assignee,owner:owner.assignee,reason});
-}
-
-export function interruptedAssignments(store:WorkspaceStateStore,owner:StoredTask) {
-  const failures=store.listTasks({waveId:owner.waveId,status:'failed'});
-  const pending=failures.filter(t=>t.helper?.parent===owner.taskId &&
-    t.helper.parentRevision===owner.revision && t.helper.replacement==='pending');
-  if (!pending.length) return [];
-  const facts=store.deliveryFacts(store.listTasks({waveId:owner.waveId}),owner.waveId);
-  return pending.filter(t=>!facts.get(t.taskId)?.replacedBy).map(t=>({
-    taskId:t.taskId,agent:t.assignee,action:t.helper!.action,
-    ...(t.helper!.missingReport && {missingReport:true,
-      note:store.getSetting<string>('reportReason:'+t.taskId),
-      resource:store.getSetting('resource:'+t.taskId),repoWrite:t.repoWrite}),
-    ...(t.helper!.refused && {refused:true}),
-    ...(failures.some(p=>p.helper?.replacement===t.taskId) && {closed:true}),
-    reason:store.getSetting<string>('turnError:'+t.taskId) ?? '成员中断，未交付，按受限处理',
-  }));
+    agentId:child.assignee,owner:owner.assignee});
 }
 
 export class WaitGroupEngine {

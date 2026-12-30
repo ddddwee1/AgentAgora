@@ -1,5 +1,5 @@
 import { expect,it,vi } from 'vitest';
-import { UserWorkspace, goalDirective, goalStatus } from '../index.js';
+import { UserWorkspace, goalStatus } from '../index.js';
 import { makeSimpleEnv } from './reliability-fixtures.js';
 
 function fixture() {
@@ -14,22 +14,18 @@ function fixture() {
   return {env,orch,store,user,make};
 }
 
-it('only accepts unambiguous explicit control requests from users',async()=>{
-  for (const text of ['能暂停吗？','怎么暂停当前任务','不要暂停','请解释暂停目标 wave-one','暂停后继续处理这个文件',
-    '我说“暂停”时是什么意思？','@w1 暂停当前任务','暂停目标 wave-one 和 wave-two','继续开发']) {
-    expect(goalDirective(text)).toBeUndefined();
-  }
-  const {store,user,orch,make}=fixture();
+it('pauses only the goal that a user names, and holds its dispatch',async()=>{
+  const {store,orch,make}=fixture();
   const a=make('one'),b=make('two');
-  const result=await user.submit('user:cli','unclear',{text:'请暂停当前目标'});
-  expect(result).toMatchObject({changed:false,answer:expect.stringMatching(/多个目标/)});
+  const unclear=orch.controlGoal('user:cli','unclear',{action:'pause'});
+  expect(unclear).toMatchObject({changed:false,answer:expect.stringMatching(/多个目标/)});
   expect(store.goalControl(a.waveId).paused).toBe(false);
   expect(store.goalControl(b.waveId).paused).toBe(false);
-  await expect(user.submit('agent:chief','forbidden',{text:'暂停目标 wave-one'})).rejects.toThrow(/操作人/);
-  const stop=await user.submit('user:cli','stop',{text:'暂停目标 wave-one'});
+  expect(()=>orch.controlGoal('agent:chief','forbidden',{action:'pause',waveId:a.waveId})).toThrow(/操作人/);
+  const stop=orch.controlGoal('user:cli','stop',{action:'pause',waveId:a.waveId});
   expect(stop).toMatchObject({changed:true,goals:[{waveId:a.waveId,paused:true,revision:1}]});
   expect(store.goalControl(b.waveId).paused).toBe(false);
-  await expect(user.submit('user:cli','stop',{text:'暂停目标 wave-two'})).rejects.toThrow();
+  expect(()=>orch.controlGoal('user:cli','stop',{action:'pause',waveId:b.waveId})).toThrow();
   expect(store.getTask(a.taskId)?.status).toBe('ready');
   expect((await orch.runWave(a.waveId)).status).toBe('paused');
   await expect(orch.dispatchTaskAttempt(a.taskId,{prompt:'blocked'})).rejects.toThrow(/non-runnable/);

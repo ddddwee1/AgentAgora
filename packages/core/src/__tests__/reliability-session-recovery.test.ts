@@ -53,7 +53,8 @@ describe('session recovery', () => {
         acceptanceCriteria: 'ok', targetDir,
       });
 
-      const sent = await env.orch.intervene('user:op', 'w1', 'deliver-after-prompt-throw');
+      const { message: sent } = env.orch.sendChannelMessage({ fromActor: 'user:op', toAgentId: 'w1', scopeId: 'project:main',
+        body: 'deliver-after-prompt-throw', targetTaskId: task.taskId });
       await expect(
         env.orch.dispatchTaskAttempt(task.taskId, {
           prompt: () => {

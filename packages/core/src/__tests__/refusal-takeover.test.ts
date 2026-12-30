@@ -1,4 +1,4 @@
-// Codex refuses work with `cyber_policy`. The member goes on with the task on another engine, and the goal goes on.
+// Codex refuses work with `cyber_policy`. The member goes on with the task on another engine and keeps it, and the goal goes on.
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -86,7 +86,7 @@ function workspace(options: { engines?: ProductionEngineKind[]; defaults?: strin
 }
 
 describe('a member whose work Codex refuses', () => {
-  it('finishes the same task on Gemini Neon xhigh, and the owner learns which engine did it', async () => {
+  it('finishes the same task on Gemini Neon xhigh, and keeps that engine', async () => {
     const w = workspace();
     w.onTurn((turn, { agent, engine, taskId, nth }) => {
       if (agent === 'lead') {
@@ -109,43 +109,35 @@ describe('a member whose work Codex refuses', () => {
     expect(second!.prompt).toContain('cyber_policy');
     expect(second!.prompt).toContain('不要改写要求来绕过限制');
     // The owner is not woken for the refusal, only for the result.
-    const owner = w.turns.filter((t) => t.agent === 'lead');
-    expect(owner).toHaveLength(2);
-    expect(owner[1]!.prompt).toContain('"engineSwitch":{"from":"codex-app-server/solver","to":"agy-acp/gemini-4-neon-xhigh"}');
-    expect(owner[1]!.prompt).toContain('engineSwitch 表示原引擎因 cyber_policy 中止');
+    expect(w.turns.filter((t) => t.agent === 'lead')).toHaveLength(2);
     expect(w.turns.map((t) => t.prompt).join('')).not.toContain('private provider text');
-    expect(w.org.buildWorkspaceSnapshot().tasks.find((t) => t.taskId === review.taskId)).toMatchObject({
-      status: 'succeeded', engineSwitch: { from: 'codex-app-server/solver', to: 'agy-acp/gemini-4-neon-xhigh' } });
+    expect(w.org.buildWorkspaceSnapshot().tasks.find((t) => t.taskId === review.taskId)).toMatchObject({ status: 'succeeded' });
     expect(inspectTask(w.org, review.taskId, false).timeline.map((l) => l.label)).toContain('换引擎 · codex-app-server/solver → agy-acp/gemini-4-neon-xhigh');
+    expect(w.member('a')).toMatchObject({ engineKind: AGY, model: 'gemini-4-neon-xhigh', effort: 'xhigh' });
   });
 
-  it('stays on the other engine until the goal ends, then returns to its own', async () => {
+  it('stays on the other engine for later work, also when the configuration changes', async () => {
     const w = workspace();
-    let during: ReturnType<typeof w.member> | undefined;
     w.onTurn((turn, { agent, engine, taskId, nth }) => {
       if (agent === 'lead') {
         if (nth < 3) { w.call(agent, { action: 'review', agent: 'a', text: 'review part ' + nth }); return done(turn, 'asked'); }
         return done(turn, 'all good', taskId);
       }
-      if (engine === CODEX && taskId !== 'owner-next') return refuse(turn);
+      if (engine === CODEX) return refuse(turn);
       // A changed configuration is applied to every member. It still names Codex for this one.
       if (taskId !== 'owner-next') w.org.models.refresh({ scope: 'claude', choice: { adapter: CLAUDE, model: 'claude-opus-5-6', effort: 'max' } });
-      during = w.member('a');
       return done(turn, 'the review', taskId, 'passed');
     });
     expect(await w.goal()).toMatchObject({ status: 'succeeded' });
     // The second part of the goal does not go through Codex again.
     expect(w.turns.filter((t) => t.agent === 'a').map((t) => t.engine)).toEqual([CODEX, AGY, AGY]);
-    expect(during).toMatchObject({ engineKind: AGY, model: 'gemini-4-neon-xhigh', effort: 'xhigh', standInFor: 'codex-app-server/solver' });
-    const tasks = w.org.buildWorkspaceSnapshot().tasks.filter((t) => t.assignee === 'a');
-    expect(tasks.map((t) => t.engineSwitch?.to)).toEqual(['agy-acp/gemini-4-neon-xhigh', 'agy-acp/gemini-4-neon-xhigh']);
-    expect(w.member('a')).toMatchObject({ engineKind: CODEX, model: 'solver', effort: 'max', standInFor: undefined });
+    expect(w.member('a')).toMatchObject({ engineKind: AGY, model: 'gemini-4-neon-xhigh', effort: 'xhigh' });
+    // Nor does a goal after it.
     expect(await w.goal('a', 'next')).toMatchObject({ status: 'succeeded' });
-    expect(w.sessions.filter((s) => s.agent === 'a').at(-1)).toMatchObject({ engine: CODEX, model: 'solver' });
-    expect(w.store.getSetting('engineSwitch:owner-next')).toBeUndefined();
+    expect(w.sessions.filter((s) => s.agent === 'a').at(-1)).toMatchObject({ engine: AGY, model: 'gemini-4-neon-xhigh' });
   });
 
-  it('keeps the choice that the user locked, also over a restart and a new effort during the refused turn', async () => {
+  it('keeps the other engine over a restart, until the user chooses a model again', async () => {
     const w = workspace();
     w.org.models.select('a', { adapter: CODEX, model: 'my-model', effort: 'low' });
     w.onTurn((turn) => {
@@ -160,11 +152,12 @@ describe('a member whose work Codex refuses', () => {
     expect(w.store.getTask('t')).toMatchObject({ status: 'ready' });
     await w.restart();
     w.org.models.refresh();
-    expect(w.member('a')).toMatchObject({ engineKind: AGY, standInFor: 'codex-app-server/my-model', requestedModel: 'my-model' });
+    expect(w.member('a')).toMatchObject({ engineKind: AGY, model: 'gemini-4-neon-xhigh' });
     w.onTurn((turn, { taskId }) => done(turn, 'finished', taskId));
     expect(await w.org.runWave('w')).toMatchObject({ status: 'succeeded' });
     expect(w.turns.map((t) => t.engine)).toEqual([CODEX, AGY]);
-    expect(w.member('a')).toMatchObject({ engineKind: CODEX, model: 'my-model', effort: 'high' });
+    expect(w.member('a')).toMatchObject({ engineKind: AGY });
+    w.org.models.select('a', { adapter: CODEX, model: 'my-model', effort: 'high' });
     w.org.models.refresh();
     expect(w.member('a')).toMatchObject({ engineKind: CODEX, model: 'my-model', effort: 'high' });
   });
@@ -227,7 +220,7 @@ describe('a member whose work Codex refuses', () => {
     });
     expect(await w.goal('a')).toMatchObject({ status: 'succeeded' });
     expect(w.turns.map((t) => t.engine)).toEqual([CODEX, CLAUDE]);
-    expect(w.member('a')).toMatchObject({ engineKind: CLAUDE, model: 'claude-opus-5-6', standInFor: undefined });
+    expect(w.member('a')).toMatchObject({ engineKind: CLAUDE, model: 'claude-opus-5-6' });
   });
 
   it('does not go on when the user stops the goal', async () => {
@@ -241,33 +234,30 @@ describe('a member whose work Codex refuses', () => {
 
 describe('refused work that the other engine cannot finish either', () => {
   /** The owner asks core/a for a review and then does `next` with each notice of a stop. */
-  function review(w: ReturnType<typeof workspace>, next: (task: string, prompt: string, nth: number) => void, helper: (turn: Turn, who: Who) => unknown) {
+  function review(w: ReturnType<typeof workspace>, next: (prompt: string, nth: number) => void, helper: (turn: Turn, who: Who) => unknown) {
     w.onTurn((turn, who) => {
       if (who.agent !== 'lead') return helper(turn, who);
       if (who.nth === 1) w.call('lead', { action: 'review', agent: 'a', text: 'review the kernel' });
-      else next(w.store.listTasks({ waveId: 'w' }).find((t) => t.assignee === 'a')!.taskId, turn.prompt, who.nth);
+      else next(turn.prompt, who.nth);
       return done(turn, 'noted', who.nth > 1 && !w.store.listTasks({ waveId: 'w' }).some((t) => t.status === 'ready') ? who.taskId : undefined);
     });
   }
-  const again = (taskId: string, members: Record<string, unknown>[]) => ({ action: 'review', members, text: 'review the kernel', taskIds: [taskId] });
+  const again = (members: Record<string, unknown>[]) => ({ action: 'review', members, text: 'review the kernel' });
 
-  it('goes back to its owner, who may give it to a new member on a third engine once', async () => {
+  it('goes back to its owner with the reason, and the owner may ask a member on a third engine', async () => {
     const w = workspace({ engines: [CODEX, AGY, CLAUDE] });
-    review(w, (task, prompt, nth) => {
+    review(w, (prompt, nth) => {
       if (nth > 2) return;
-      expect(prompt).toContain('"refused":true');
-      expect(prompt).toContain('agy-acp/gemini-4-neon-xhigh 接手');
-      expect(prompt).toContain('可用 agy-acp、claude-code');
-      expect(() => w.call('lead', again(task, [{ id: 'b' }]))).toThrow(/Codex 已拒绝/);
-      expect(() => w.call('lead', again(task, [{ id: 'fresh' }]))).toThrow(/Codex 已拒绝/);
-      expect(w.store.getPrincipal('main/fresh')).toBeNull();
-      w.call('lead', again(task, [{ id: 'fresh', adapter: CLAUDE, model: 'claude-opus-5-6', effort: 'high' }]));
-      expect(() => w.call('lead', again(task, [{ id: 'other', adapter: CLAUDE }]))).toThrow(/不再派发/);
+      expect(prompt).toContain('"status":"failed","reason":"AGY 未完成本轮回复（max_tokens）。"');
+      expect(prompt).toContain('带 reason 的任务没有交付');
+      w.call('lead', again([{ id: 'fresh', adapter: CLAUDE, model: 'claude-opus-5-6', effort: 'high' }]));
     }, (turn, { engine, taskId }) => engine === CODEX ? refuse(turn) :
       engine === AGY ? fail(turn, 'AGY_INCOMPLETE', { nativeStatus: 'max_tokens', message: 'AGY 未完成本轮回复（max_tokens）。' }) : done(turn, 'the review', taskId, 'passed'));
-    expect(await w.goal()).toMatchObject({ status: 'succeeded', interruptions: { total: 1, covered: 1 } });
+    // The goal ends with what its owner delivered. The stopped review stays on record.
+    expect(await w.goal()).toMatchObject({ status: 'succeeded' });
     expect(w.turns.filter((t) => t.agent !== 'lead').map((t) => [t.agent, t.engine]))
       .toEqual([['a', CODEX], ['a', AGY], ['main/fresh', CLAUDE]]);
+    expect(w.org.buildWorkspaceSnapshot().tasks.find((t) => t.assignee === 'a')).toMatchObject({ status: 'failed' });
   });
 
   it('tells Chief when it was asked in a conversation, and Chief may ask a member on a third engine', async () => {
@@ -276,9 +266,8 @@ describe('refused work that the other engine cannot finish either', () => {
       if (agent === 'chief') {
         if (nth === 1) startAssignment(w.org, w.store.getPrincipal('chief')!, 'ask', { action: 'review', text: 'any defects?', members: [{ id: 'a' }] });
         if (nth === 2) {
-          // An opinion in a conversation is optional: Chief hears why it did not come, and decides.
-          expect(turn.prompt).toContain('"advisory":true');
-          expect(turn.prompt).toContain('Codex 因 cyber_policy 中止后，由 agy-acp/gemini-4-neon-xhigh 接手，本轮仍未完成。');
+          // Chief hears why the opinion did not come, and decides.
+          expect(turn.prompt).toContain('"status":"failed","reason":');
           w.call('chief', { action: 'review', members: [{ id: 'fresh', adapter: CLAUDE }], text: 'any defects?' });
         }
         return done(turn, 'summary', nth === 3 ? taskId : undefined);
@@ -295,41 +284,40 @@ describe('refused work that the other engine cannot finish either', () => {
   it('ends there when the other engine refuses it too', async () => {
     const w = workspace({ engines: [CODEX, AGY, CLAUDE] });
     let told = '';
-    review(w, (task, prompt) => {
-      told = prompt;
-      expect(() => w.call('lead', again(task, [{ id: 'fresh', adapter: CLAUDE }]))).toThrow(/重放/);
-    }, (turn, { engine }) => engine === CODEX ? refuse(turn) : fail(turn, 'AGY_INCOMPLETE', { nativeStatus: 'refusal', message: 'AGY 未完成本轮回复（refusal）。' }));
-    expect(await w.goal()).toMatchObject({ status: 'failed', interruptions: { total: 1, covered: 0 } });
-    expect(told).toContain('禁止重放被拒请求');
-    expect(told).not.toContain('"refused":true');
+    review(w, (prompt) => { told = prompt; },
+      (turn, { engine }) => engine === CODEX ? refuse(turn) : fail(turn, 'AGY_INCOMPLETE', { nativeStatus: 'refusal', message: 'AGY 未完成本轮回复（refusal）。' }));
+    expect(await w.goal()).toMatchObject({ status: 'succeeded' });
+    expect(told).toContain('"reason":"AGY 未完成本轮回复（refusal）。"');
+    // Neither engine is asked a third time.
     expect(w.turns.filter((t) => t.agent !== 'lead').map((t) => t.engine)).toEqual([CODEX, AGY]);
-    expect(w.org.buildWorkspaceSnapshot().tasks.find((t) => t.assignee === 'a')!.turnError)
-      .toBe('Codex 因 cyber_policy 中止后，由 agy-acp/gemini-4-neon-xhigh 接手，本轮仍未完成。AGY 未完成本轮回复（refusal）。');
+    expect(w.org.buildWorkspaceSnapshot().tasks.find((t) => t.assignee === 'a')!.turnError).toBe('AGY 未完成本轮回复（refusal）。');
   });
 
   it('goes to its owner at once on a computer without the other engine', async () => {
     const w = workspace({ engines: [CODEX, CLAUDE], lead: CLAUDE });
-    review(w, (task, prompt, nth) => {
+    review(w, (prompt, nth) => {
       if (nth > 2) return;
       expect(prompt).toContain('本机没有备用引擎 agy-acp');
-      expect(prompt).toContain('可用 claude-code');
-      w.call('lead', again(task, [{ id: 'fresh', adapter: CLAUDE }]));
+      w.call('lead', again([{ id: 'fresh', adapter: CLAUDE }]));
     }, (turn, { engine, taskId }) => engine === CODEX ? refuse(turn) : done(turn, 'the review', taskId, 'passed'));
     expect(await w.goal()).toMatchObject({ status: 'succeeded' });
     expect(w.turns.filter((t) => t.agent !== 'lead').map((t) => t.engine)).toEqual([CODEX, CLAUDE]);
+    expect(w.member('a')).toMatchObject({ engineKind: CODEX, model: 'solver' });
   });
 
   it('goes to its owner when the other engine does not start', async () => {
     const w = workspace();
     let told = '';
-    review(w, (_task, prompt) => { told = prompt; }, (turn) => refuse(turn));
+    review(w, (prompt) => { told = prompt; }, (turn) => refuse(turn));
     const provider = w.org.getProvider(AGY), start = provider.openSession.bind(provider);
     provider.openSession = async (input) => {
       if (input.hostSessionId.endsWith('a')) throw new AdapterCapabilityError(AGY, 'no protocol');
       return start(input);
     };
-    expect(await w.goal()).toMatchObject({ status: 'failed' });
-    expect(told).toContain('备用引擎 agy-acp/gemini-4-neon-xhigh 未能启动');
+    expect(await w.goal()).toMatchObject({ status: 'succeeded' });
+    const reason = w.store.getSetting<string>('startupError:' + w.store.listTasks({ waveId: 'w' }).find((t) => t.assignee === 'a')!.taskId);
+    expect(reason).toBeTruthy();
+    expect(told).toContain(JSON.stringify(reason).slice(1, -1));
     expect(w.turns.filter((t) => t.agent === 'lead')).toHaveLength(2);
   });
 
@@ -342,19 +330,7 @@ describe('refused work that the other engine cannot finish either', () => {
     w.org.models.select('a', { adapter: CLAUDE, model: 'claude-opus-5-6' });
     expect(await w.org.runWave('w')).toMatchObject({ status: 'succeeded' });
     expect(w.turns.map((t) => t.engine)).toEqual([CODEX, AGY, CLAUDE]);
-    // The user chose this model for the member. It is not taken back when the goal ends.
-    expect(w.member('a')).toMatchObject({ engineKind: CLAUDE, standInFor: undefined });
-  });
-
-  it('frees a member that waited for the other engine once its goal is cancelled', async () => {
-    const w = workspace();
-    w.onTurn((turn, { engine }) => engine === CODEX ? refuse(turn) : fail(turn, 'AGY_RESOURCE_EXHAUSTED'));
-    await w.goal('a');
-    w.org.cancelWave('user:cli', 'stop', 'w');
-    expect(w.org.models.holds).toEqual([]);
-    expect(w.member('a')).toMatchObject({ engineKind: CODEX, model: 'solver', standInFor: undefined });
-    w.onTurn((turn, { taskId }) => done(turn, 'finished', taskId));
-    expect(await w.goal('a', 'next')).toMatchObject({ status: 'succeeded' });
+    expect(w.member('a')).toMatchObject({ engineKind: CLAUDE });
   });
 });
 
@@ -380,7 +356,7 @@ describe('the engine that takes over', () => {
     w.onTurn((turn) => refuse(turn));
     expect(await w.goal('a')).toMatchObject({ status: 'failed' });
     expect(w.sessions.map((s) => s.model)).toEqual(['solver', 'gpt-mini']);
-    expect(w.store.getSetting('turnError:owner-w')).toContain('备用引擎同样被拒');
+    expect(w.store.getSetting('turnError:owner-w')).toContain('同样被拒');
   });
 
   it('is written to the configuration file and read back, with its comments kept', () => {

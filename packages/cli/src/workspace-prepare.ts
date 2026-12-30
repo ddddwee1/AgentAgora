@@ -3,7 +3,7 @@ import { constants, readFileSync, copyFileSync, existsSync, mkdirSync, rmSync, w
 import { join, dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parentPort, workerData } from 'node:worker_threads';
-import { openWorkspace, type AgoraOrchestratorOptions } from '@agora/core';
+import { ARCHIVE_BEFORE, openWorkspace, type AgoraOrchestratorOptions } from '@agora/core';
 import { fileHash, inspectBackup, paths, preview, projectFiles, readState, setting, type Change, type Manifest } from './workspace-files.js';
 import { flush, versionOf } from './upgrade/state.js';
 import { installedProviders } from './workspace-providers.js';
@@ -53,7 +53,7 @@ function archive(options:Options, backup:string) {
       }
       writeFileSync(join(dir,'documents.json'),JSON.stringify(docs.map(({path,...info})=>info)),{mode:0o600,flush:true});
     });
-    const data:Manifest={format:1,id:backup,workspace:id,root,at:Date.now(),version:versionOf(),
+    const data:Manifest={format:1,id:backup,workspace:id,root,at:Date.now(),version:versionOf(),era:ARCHIVE_BEFORE,
       change:action,state:sha,config,files,generation,documents:fileHash(join(dir,'documents.json'))};
     for(const name of ['snapshot.sqlite',...Object.keys(files),...(config?['config.yaml']:[])]) flush(join(dir,name));
     writeFileSync(join(dir,'manifest.json'),JSON.stringify(data),{mode:0o600,flush:true});
@@ -75,9 +75,9 @@ function keepTeam(db:DatabaseSync,source:string) {
     const columns=db.prepare('PRAGMA main.table_info('+table+')').all().map(c=>c.name).join(',');
     db.exec('DELETE FROM main.'+table+'; INSERT INTO main.'+table+' SELECT '+columns+' FROM prior.'+table+' WHERE '+where);
   }
-  db.exec(`DELETE FROM workspace_settings WHERE key NOT IN ('session.version','session.id');
+  db.exec(`DELETE FROM workspace_settings WHERE key NOT IN ('session.version','session.era','session.id');
     INSERT INTO workspace_settings SELECT * FROM prior.workspace_settings WHERE key IN
-      ('root','config','configFile','configBase','git.repositories');
+      ('root','config','configFile','git.repositories');
     DELETE FROM events; DELETE FROM idempotency_keys;`);
 }
 
@@ -127,10 +127,7 @@ export async function prepare(options:Options, providers:AgoraOrchestratorOption
       if(db.prepare("SELECT 1 FROM waves WHERE status IN ('running','paused','awaiting_human')").get())
         throw new Error('备份中存在未结束目标');
     } else {
-      if(!action.keepConfig){
-        db.prepare('UPDATE projects SET epoch=?').run(epochs.project);
-        put('configBase',root);
-      }
+      if(!action.keepConfig) db.prepare('UPDATE projects SET epoch=?').run(epochs.project);
       put('reset.documents',generation);
     }
     for(const row of db.prepare('SELECT root_dir FROM projects').all())
@@ -156,7 +153,6 @@ export async function prepare(options:Options, providers:AgoraOrchestratorOption
       }
       put('reset.documents',generation);
     }
-    if(configFile===config && restore) put('configBase',setting(db,'configBase')??dirname(setting<string>(db,'configFile')!));
     put('configFile',configFile);
     put('reset.generation',generation);
     put('reset.receipt',receipt);

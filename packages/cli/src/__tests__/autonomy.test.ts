@@ -13,7 +13,7 @@ import { AgentTokenAuthority, RoleScopedMcpRouter } from '@agora/mcp-server';
 type Call = (action:string, options:Record<string,unknown>) => unknown;
 /** Permanent members, and the directory the workspace opens, if not the one the test starts in. */
 type Options = { members?: readonly string[]; dir?: string };
-function fixture(onTurn:(id:string, call:Call, prompt:string, cancelled:()=>boolean) => unknown, options:Options={}, execution=1, residents=10) {
+function fixture(onTurn:(id:string, call:Call, prompt:string, cancelled:()=>boolean, steered:()=>readonly string[]) => unknown, options:Options={}, execution=1, residents=10) {
   const base = mkdtempSync(join(tmpdir(),'agora-team-'));
   for(const dir of ['front','back']) mkdirSync(join(base,dir));
   const root = options.dir && options.dir !== '.' ? join(base,options.dir) : base;
@@ -32,7 +32,7 @@ function fixture(onTurn:(id:string, call:Call, prompt:string, cancelled:()=>bool
     }
     turns.push(id);
     const call: Call = (action, options) => router.callTool(token,action==='context'?'agora_context':['write','read'].includes(action)?'agora_board':'agora_collaborate',action==='context'?options:{action,...(['delegate','review'].includes(action)?{required:true}:{}),...options});
-    try { await onTurn(id,call,c.prompt,c.isCancelled); }
+    try { await onTurn(id,call,c.prompt,c.isCancelled,()=>c.steeredInputs); }
     catch (e) { errors.push(e); throw e; }
     if (c.isCancelled()) return;
     c.emit({type:'turn.completed', hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'done by ' + id});
@@ -57,29 +57,29 @@ function fixture(onTurn:(id:string, call:Call, prompt:string, cancelled:()=>bool
     assign:(agent:string,text:string,commandId='assign') => send({agent,text},text,commandId)};
 }
 
-it('intercepts an explicit pause while Chief is busy and never converts a question into a command', async()=>{
-  let release!:()=>void;
-  const gate=new Promise<void>(resolve=>{release=resolve;});
-  const a=fixture(async(id,call,prompt)=>{
+it('lets a busy Chief pause the goal on the user’s words in its turn, and leaves resuming to the user', async()=>{
+  const a=fixture(async(id,call,prompt,_cancelled,steered)=>{
     if (prompt.startsWith('[CHAT]')) return;
     if (id==='chief' && a.turns.length===1) {
-      await gate;
+      await vi.waitFor(()=>expect(steered().join('\n')).toContain('等我通知后再继续'),{timeout:3000});
       call('delegate',{agent:'later',text:'do this later',required:true});
+      expect(call('pause',{waveId:a.org.store.listWaves()[0]!.waveId})).toMatchObject({changed:true});
     }
   });
   const running=a.run('work');
   await vi.waitFor(()=>expect(a.turns).toEqual(['chief']));
   const waveId=a.org.store.listWaves()[0]!.waveId;
-  try {
-    expect(await a.user.submit('user:local','pause',{text:'@chief 请先暂停当前任务，等我通知后再继续'}))
-      .toMatchObject({changed:true,goals:[{waveId,running:['chief']}]});
-    expect(a.org.store.listInboxDeliveries()).toHaveLength(0);
-  } finally {release();}
+  // Words for a busy Chief reach its turn as they are. No keyword is taken for a command.
+  expect(await a.user.submit('user:local','pause',{text:'@chief 请先暂停当前任务，等我通知后再继续'})).toMatchObject({agentId:'chief'});
   expect(await running).toMatchObject({status:'paused'});
   expect(a.turns).toEqual(['chief']);
+  // A question is a question. Chief answers it in the conversation, and the goal stays paused.
   expect(await a.user.submit('user:local','question',{text:'我需要如何恢复目标？'})).toMatchObject({status:'turn.completed'});
   expect(a.org.store.goalControl(waveId).paused).toBe(true);
-  expect(await a.user.submit('user:local','resume',{text:'恢复刚才暂停的目标'})).toMatchObject({changed:true});
+  // Nor do words resume it: only the user's own command does.
+  expect(await a.user.submit('user:local','resume-words',{text:'恢复刚才暂停的目标'})).toMatchObject({status:'turn.completed'});
+  expect(a.org.store.goalControl(waveId).paused).toBe(true);
+  expect(a.org.controlGoal('user:local','resume',{action:'resume',waveId})).toMatchObject({changed:true});
   await vi.waitFor(()=>expect(a.org.store.getWave(waveId)?.status).toBe('succeeded'));
   expect(a.turns.filter(t=>t==='main/later')).toHaveLength(1);
   expect(a.errors).toEqual([]);
@@ -407,7 +407,9 @@ it('shares a plan across discussion, independent review and summary without gran
   const a = fixture(async (id,call,prompt)=>{
     if (id !== 'chief') {
       expect(prompt).toContain(path);
-      expect(() => call('read',{artifact:'*'})).toThrow(/直接审阅/);
+      // An ordinary reviewer reads the shared plan itself, and holds no lock on the source.
+      expect(await call('read',{artifact:path})).toMatchObject({text});
+      expect(a.org.store.listDirectoryLocks().some(l=>l.holderAgentId===id)).toBe(false);
       return;
     }
     if (prompt.includes('acceptedResults=')) {
@@ -416,10 +418,7 @@ it('shares a plan across discussion, independent review and summary without gran
       return;
     }
     expect(await call('read',{artifact:'*'})).toEqual({files:[]});
-    const source = {itemId:'draft',revision:1};
-    call('write',{...source,revision:0,text});
-    await expect(call('write',{...source,artifact,revision:0})).rejects.toMatchObject({code:'REVISION_CONFLICT'});
-    expect(await call('write',{...source,artifact})).toMatchObject({path});
+    expect(await call('write',{artifact,text})).toMatchObject({path});
     expect(await call('write',{artifact,text})).toMatchObject({path});
     await expect(call('write',{artifact,text:'覆盖'})).rejects.toMatchObject({code:'DOCUMENT_EXISTS'});
     call('review',{agent:'main/critic',text:'请审阅 '+path});
@@ -947,8 +946,10 @@ it('advertises only usable report, follow-up and repository controls for each ph
       call('delegate',{agent:'chief',text:'arrange a check'});
     } else {
       expect(ctx.view!.enum).toContain('assignment');
-      expect(ctx.view!.enum).not.toContain('goals');
       expect(work).toHaveProperty('reviewOf');
+      // Chief checks the goals in its task too, to pause one when the user asks for it in the turn.
+      expect(ctx.view!.enum!.includes('goals')).toBe(id==='chief');
+      expect(work.action!.enum!.includes('pause')).toBe(id==='chief');
       if(id==='chief'){
         if(seen.has('owner'))return;
         seen.add('owner');
@@ -1035,8 +1036,10 @@ it('keeps the full assignment on demand when continuing a long request',async()=
   expect(a.errors).toEqual([]);
   const tasks=a.org.buildWorkspaceSnapshot().tasks;
   expect(goalOverview(tasks)).toMatchObject({label:'已交付',delivered:2,total:2,active:0,members:2});
-  expect(goalOverview([...tasks,{...tasks[1]!,taskId:'superseded',assessment:['failed'],replacedBy:tasks[1]!.taskId}]))
-    .toMatchObject({label:'已交付',delivered:2,total:2});
+  // Findings in the work handed out stay on that work. The goal shows what its owner delivered.
+  expect(tasks[1]!.parentTaskId).toBe(tasks[0]!.taskId);
+  expect(goalOverview([...tasks,{...tasks[1]!,taskId:'reviewed',assessment:['failed']}]))
+    .toMatchObject({label:'已交付',delivered:3,total:3,exceptions:false});
 });
 
 it('resumes a writable Chief while a same-wave subdirectory writer holds its lock',async()=>{

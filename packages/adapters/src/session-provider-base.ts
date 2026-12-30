@@ -15,7 +15,6 @@ import {
   type AgentSessionProvider,
   type ApprovalDeliveryResult,
   type CancelTurnResult,
-  IsolationRequirementError,
   type OpenSessionInput,
   type OpenSessionResult,
   SessionCloseTimeoutError,
@@ -24,7 +23,7 @@ import {
   type SteerTurnResult,
 } from './contract.js';
 import { type JsonObject, JsonRpcStdioTransport, type SessionEngine, type SpawnFunction, type WireFormat } from './json-rpc-stdio.js';
-import { memberEnvironment, providerInvocation, sandboxIssue } from './process-guard.js';
+import { memberEnvironment } from './member-environment.js';
 import { descendants, killSurvivors } from './process-tree.js';
 import { makeApprovalRef, requestKey } from './protocol-utils.js';
 
@@ -345,12 +344,8 @@ export abstract class StdioSessionProviderBase<
     await this.ensurePendingShutdownCleared(input.hostSessionId, false);
     if (this.sessions.has(input.hostSessionId)) await this.closeSessionUnlocked(input.hostSessionId);
 
-    const issue = this.options.spawnFn ? undefined : sandboxIssue();
-    if (issue) throw new IsolationRequirementError(this.kind, issue);
     const { connectionGeneration, connectionInstanceId } = this.allocateConnection(input);
     const cwd = resolve(input.cwd);
-    input = { ...input, mcpServers: input.mcpServers.map(server => server.transport === 'stdio'
-      ? { ...server, ...providerInvocation(server.command, server.args) } : server) };
     const spawnConfig = this.buildSpawnConfig(input, cwd);
 
     let sessionRef: TSession | null = null;

@@ -2,7 +2,6 @@ import { EventEmitter } from 'node:events';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import type { SpawnOptions } from 'node:child_process';
-import { expect } from 'vitest';
 import type { JsonObject, SpawnFunction, SpawnedProcessLike } from '../json-rpc-stdio.js';
 
 export interface FakeServerConnection {
@@ -52,10 +51,6 @@ class FakeChildProcess extends EventEmitter implements SpawnedProcessLike {
 }
 
 /** What an engine is told to start for a stdio MCP server: the command behind the process guard of this system. */
-export const guarded = (...command: string[]) => process.platform === 'darwin'
-  ? { command: '/usr/bin/sandbox-exec', args: ['-p', expect.stringContaining('/operator'), ...command] }
-  : { command: expect.stringMatching(/\/bwrap$/), args: expect.arrayContaining(['--unshare-user', ...command]) };
-
 /** What Codex answers when it grants what the request asks for: full access, or the profile of a knowledge review. */
 export function threadReply(request: JsonObject, id: unknown) {
   const { permissions, approvalPolicy, runtimeWorkspaceRoots } = request.params as JsonObject;

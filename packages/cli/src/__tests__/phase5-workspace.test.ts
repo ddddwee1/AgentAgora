@@ -202,19 +202,20 @@ it('defers model changes until the active execution finishes', async () => {
   expect(a.open.mock.calls.map(([s]) => s).filter(s => s.principal.agentId === 'lead').map(s => s.model)).toEqual(['lead', 'later']);
 });
 
-it('returns an empty direct assignment to Chief once, without counting the reply as a delivery', async () => {
+it('hands an empty direct assignment to Chief once, without counting the reply as a delivery', async () => {
   const a = await setup();
   a.turns.mockImplementationOnce(async () => {});
   const result = await a.assign('lead', 'report');
   const [child,owner]=a.org.store.listTasks();
-  expect(result.data).toMatchObject({exitCode:1,reason:'required_failed',interruptions:{total:1,covered:0,unresolved:[child!.taskId]}});
-  expect(child).toMatchObject({status:'failed',helper:{parent:owner!.taskId,missingReport:true}});
+  // Chief takes the stopped work over, and the goal ends with what Chief makes of it.
+  expect(result.data).toMatchObject({exitCode:0,status:'succeeded'});
+  expect(child).toMatchObject({status:'failed',helper:{parent:owner!.taskId,action:'delegate'}});
   expect(owner).toMatchObject({status:'succeeded',assignee:'chief',targetDir:null});
   expect(a.turns.mock.calls.map(([c])=>c.hostSessionId)).toEqual(['test:lead','test:chief']);
-  expect(a.turns.mock.calls[1]![0].prompt).toContain('未提交成果');
+  expect(a.turns.mock.calls[1]![0].prompt).toContain('既没有提交成果，也没有答复');
   expect(a.org.store.listArtifacts(child!.taskId)).toEqual([]);
   expect(a.org.store.listDirectoryLocks()).toEqual([]);
-  expect((await a.cli('resume',result.data.waveId)).code).toBe(1);
+  await a.cli('resume',result.data.waveId);
   expect(a.turns).toHaveBeenCalledTimes(2);
 });
 
@@ -439,12 +440,12 @@ it('pauses one goal during drain, preserves child work on restart and resumes it
   try {
     expect(await a.rpc('daemon.upgrade',{action:'drain',id:upgrade})).toMatchObject({ready:false});
     expect((await a.cli('auto','do not dispatch')).code).toBe(1);
-    await expect(a.rpc('workspace.submit',{text:'暂停当前目标',actorKey:'user:other'})).rejects.toThrow(/操作人/);
+    await expect(a.rpc('wave.control',{workspaceId:'test',action:'pause',waveId,actorKey:'user:other'})).rejects.toThrow(/操作人/);
     expect(a.org.store.goalControl(waveId).paused).toBe(false);
-    const stop=await a.cli('auto','暂停当前目标','--json','--command-id','hold');
+    const stop=await a.cli('pause',waveId,'--json','--command-id','hold');
     expect(stop.data).toMatchObject({changed:true,goals:[{waveId,paused:true,running:['lead']}]});
     expect(stop.data.answer).toContain('等待当前轮次结束');
-    const replay=await a.cli('auto','暂停当前目标','--json','--command-id','hold');
+    const replay=await a.cli('pause',waveId,'--json','--command-id','hold');
     expect(replay.data.replayed).toBe(true);
     expect(await a.rpc('wave.control',{workspaceId:'test',action:'status',waveId})).toMatchObject({goals:[{running:['lead']}]});
     expect(a.org.store.listWaves()).toHaveLength(1);
@@ -453,9 +454,10 @@ it('pauses one goal during drain, preserves child work on restart and resumes it
   expect((await running).data.status).toBe('paused');
   expect(a.turns).toHaveBeenCalledOnce();
   expect(a.org.store.listTasks({waveId}).map(t=>t.status)).toEqual(['waiting_dependency','ready']);
+  // The command answered for itself. Only the end of the last turn is reported afterwards.
   const reports=a.org.store.listEventsAfter(0,200).filter(e=>e.eventType==='wave.control_report');
-  expect(reports).toHaveLength(2);
-  expect(String(reports[1]?.payload.text)).toContain('目标已暂停');
+  expect(reports).toHaveLength(1);
+  expect(String(reports[0]?.payload.text)).toContain('目标已暂停');
   expect(await a.rpc('daemon.upgrade',{action:'drain',id:upgrade})).toMatchObject({ready:true});
   await a.rpc('daemon.stop',{upgradeId:upgrade});
   await a.restart(upgrade);
@@ -523,7 +525,6 @@ it('passes an explicitly named Astra reviewer the plan, returns directly to Chie
   const a = await setup();
   const { store } = a.org;
   const goal = '请拉起一个gpt 6.3 astra xhigh跟你互相审核计划';
-  store.upsertBoardItem({ scopeId: 'council', itemId: 'other', content: { plan: 'private-other-item' }, updatedBy: 'agent:chief' });
   a.turns.mockImplementationOnce(async () => {
     const args = { action: 'review', text: '独立审核 revision-one', members: [{id:'critic',adapter:'codex-app-server', model:'gpt-6.3-astra', effort:'xhigh'}] };
     expect(() => a.handoff('chief', { ...args, members: [{id:'bad id', adapter:'codex-app-server'}] })).toThrow();
@@ -539,19 +540,18 @@ it('passes an explicitly named Astra reviewer the plan, returns directly to Chie
   expect(sessions.map(s => s.principal.agentId)).not.toContain('lead');
   expect(sessions.find(s => s.principal.agentId === 'main/critic')).toMatchObject({ model: 'gpt-6.3-astra', effort: 'xhigh' });
   expect(a.turns.mock.calls[1]![0].prompt).toContain('revision-one');
-  expect(a.turns.mock.calls[1]![0].prompt).not.toContain('private-other-item');
   expect(store.getPrincipal('main/critic')).toMatchObject({ active: true, generation: 1 });
   expect(readFileSync(a.configFile, 'utf8')).not.toContain('critic');
 });
 
-it('explains a missing process guard to a trusted Chief and persists the reason without starting a turn', async () => {
+it('explains an engine whose session settings fail the check, and persists the reason without starting a turn', async () => {
   const a = await setup(true);
-  a.open.mockRejectedValueOnce(new IsolationRequirementError('agy-acp', '缺少 bubblewrap。'));
+  a.open.mockRejectedValueOnce(new IsolationRequirementError('agy-acp', 'AGY did not offer the default permission mode.'));
   const result = await a.cli('auto', 'test startup', '--no-repo-write', '--json');
   expect(result.code, result.err).toBe(1);
   const {startupError} = result.data.deliveries[0];
   expect(startupError).toContain('AGY');
-  expect(startupError).toContain('隔离');
+  expect(startupError).toContain('会话设置');
   expect(startupError).toContain('未发送给模型');
   expect(startupError).toContain('agora doctor');
   expect(commandReceipt(['auto'], result.out)).toContain(startupError);
@@ -583,32 +583,31 @@ it('reports session startup errors on the conversation path without echoing priv
   expect(a.turns).not.toHaveBeenCalled();
 });
 
-it('keeps decisions in chat and restores only the last exchange on a fresh Chief session', async () => {
+it('goes on with the conversation in its own session, also after a task and a restart', async () => {
   const a = await setup(true);
-  const { store } = a.org;
-  const question = '请选择构建基线';
-  const options = '方案 A 复用内置版本，方案 B 从源码编译';
-  store.appendChannelMessage({scopeId:'root',fromActor:'user:cli',toActor:'agent:chief',body:question});
-  store.appendChannelMessage({scopeId:'root',fromActor:'agent:chief',toActor:'user:cli',
-    body:'依赖已核实\n' + '背景'.repeat(3000) + '\n' + options});
+  a.org.store.appendChannelMessage({scopeId:'root',fromActor:'user:cli',toActor:'agent:chief',body:'请选择构建基线'});
   a.propose('已选 B，尚未执行');
   expect((await a.cli('auto','--json','选 B')).code).toBe(0);
   const rules = a.open.mock.calls[0]![0].systemPrompt;
   expect(rules).toContain('用户只看对话');
   expect(rules).toContain('路径仅供成员交接');
+  // The session holds the conversation. Nothing of the channel is copied into a turn.
   const first = a.turns.mock.calls[0]![0].prompt;
-  expect(first).toContain(question);
-  expect(first).toContain(options);
-  expect(first).not.toContain('背景'.repeat(1000));
+  expect(first).not.toContain('请选择构建基线');
   expect(first.endsWith('选 B')).toBe(true);
+  // A task of Chief takes the session for a while. The conversation then goes on where it stopped.
+  expect((await a.chief('build B')).code).toBe(0);
   a.propose('将使用独立目录');
   await a.cli('auto','--json','怎么隔离？');
-  expect(a.turns.mock.calls[1]![0].prompt).not.toContain('已选 B，尚未执行');
+  const chats = a.open.mock.calls.map(([s]) => s).filter(s => s.systemPrompt === rules);
+  expect(chats.length).toBeGreaterThan(1);
+  expect(chats.at(-1)!.resumeNativeSessionId).toBe((await a.open.mock.results[0]!.value).nativeSessionId);
+  expect(a.turns.mock.calls.at(-1)![0].prompt).not.toContain('已选 B，尚未执行');
   await a.restart();
   a.propose('已说明');
   await a.cli('auto','--json','继续讲解');
   expect(a.open.mock.calls.at(-1)![0].resumeNativeSessionId).toBeTruthy();
-  expect(a.turns.mock.calls[2]![0].prompt).not.toContain('将使用独立目录');
+  expect(a.turns.mock.calls.at(-1)![0].prompt).not.toContain('将使用独立目录');
 });
 
 it('never supplies another user’s exchange as fresh chat context', async () => {
@@ -630,7 +629,7 @@ it('uses an ordinary reply for single-turn delivery', async () => {
   expect(out.code, out.err).toBe(0);
   // The chat turn that handed the goal over, and the turn of the task.
   expect(out.data.totalTurnsUsed).toBe(2);
-  expect(a.org.store.listArtifacts()[0]).toMatchObject({verdict:'delivered',verdictBy:null,evidence:'finished locally'});
+  expect(a.org.store.listArtifacts()[0]).toMatchObject({verdict:'delivered',evidence:'finished locally'});
   expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
   const root = a.org.store.getSetting('root');
   expect(a.open.mock.calls[0]![0].principal.fileScope.writableRoots).toEqual([root]);
@@ -754,8 +753,11 @@ it('starts background requests before the caller yields and returns completed wo
   const failures: unknown[] = [];
   a.turns.mockImplementation(async c => {
     const id = c.hostSessionId.split(':')[1]!;
-    if(c.hostSessionId.includes(':coord-')){
-      c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:1,finalText:'[{"text":"已读"}]'});
+    // Idle, Chief reads the progress note in a turn of its own, and its answer goes back to the author.
+    if(c.prompt.startsWith('[MESSAGES]')){
+      expect(id).toBe('chief');
+      expect(c.prompt).toContain('progress note');
+      c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:1,finalText:'已读'});
       return;
     }
     order.push(id);
@@ -763,7 +765,7 @@ it('starts background requests before the caller yields and returns completed wo
       if (id === 'named') {
         const call = (args:Record<string,unknown>) => a.collaborate(id,args);
         call({action:'message', agent:'chief', text:'progress note'});
-        call({action:'write', itemId:'plan', revision:0, content:{choice:'A', keep:'kept'}});
+        await call({action:'write', artifact:'plan.md', text:'choice: A, keep: kept'});
         const bg = call({action:'review', agent:'assistant', text:'check plan'});
         expect(bg.waiting).toBe(false);
         expect(a.org.store.listWaitGroups()).toHaveLength(0);
@@ -771,18 +773,18 @@ it('starts background requests before the caller yields and returns completed wo
         const answer = call({action:'wait', taskIds:bg.taskIds}).results?.[0];
         expect(answer?.evidence).toContain('verified');
         expect(answer).toMatchObject({author:'main/assistant',taskId:bg.taskIds[0],evidenceRef:a.org.store.listArtifacts(bg.taskIds[0])[0]!.artifactId});
-        expect(() => call({action:'write',itemId:'plan',revision:1,content:{choice:'stale'}})).toThrow();
-        expect(call({action:'read',itemId:'plan'})).toMatchObject({revision:2,content:{choice:'B',keep:'kept'}});
+        await expect((async()=>call({action:'write',artifact:'plan.md',text:'choice: stale'}))()).rejects.toMatchObject({code:'DOCUMENT_EXISTS'});
+        expect(await call({action:'read',artifact:'plan-b.md'})).toMatchObject({text:'choice: B, keep: kept'});
         order.push('continued');
       } else {
         expect(c.prompt).toContain('plan');
         expect(c.prompt).not.toContain('kept');
-        const item = a.collaborate(id, {action:'read',itemId:'plan'});
-        expect(item.content?.choice).toBe('A');
+        const plan = await a.collaborate(id, {action:'read',artifact:'plan.md'}) as unknown as {text:string};
+        expect(plan.text).toContain('choice: A');
         // It works in the same project while the author still holds the lock.
         expect(a.org.store.listDirectoryLocks().map(l=>l.holderAgentId)).toEqual(['named']);
         expect(a.open.mock.calls.at(-1)![0].principal.fileScope.writableRoots).toEqual([realpathSync(a.repo)]);
-        a.collaborate(id,{action:'write',itemId:'plan',revision:item.revision,content:{...item.content,choice:'B'}});
+        await a.collaborate(id,{action:'write',artifact:'plan-b.md',text:plan.text.replace('A','B')});
         expect(() => a.collaborate(id,{action:'delegate',agent:'pm',text:'edit',repoWrite:true})).toThrow(/仓库写权限/);
         expect(() => a.collaborate(id,{action:'review',agent:'named',text:'cycle'})).toThrow();
       }
@@ -796,6 +798,7 @@ it('starts background requests before the caller yields and returns completed wo
   expect(a.org.store.listWaitGroups()).toHaveLength(0);
   expect(a.org.store.getPrincipal('main/assistant')?.active).toBe(true);
   expect(a.org.store.listInboxDeliveries({recipientAgentId:'chief',status:'confirmed'})).toMatchObject([{body:'progress note'}]);
+  expect(a.org.store.listInboxDeliveries({recipientAgentId:'named'}).map(d=>d.body)).toContain('已读');
   await a.restart();
   const tasks = a.org.store.listTasks();
   // Every assignment is required. Picked up in the turn, it is no longer waited for in the background.
@@ -937,7 +940,6 @@ it('carries only the selected draft into two rounds of review, then returns the 
   const {store}=a.org;
   const auth=new AgentTokenAuthority('review-flow-test');
   const router=new RoleScopedMcpRouter(a.org,auth);
-  const board=(args:Record<string,unknown>)=>router.callTool(auth.issue(store.getPrincipal('chief')!), 'agora_board',args);
   const reviewers=['main/codex','main/gemini'];
   const longReport='main/codex round 1 ' + 'x'.repeat(19000) + ' critical last finding';
   const seen: string[] = [];
@@ -948,7 +950,6 @@ it('carries only the selected draft into two rounds of review, then returns the 
     seen.push(id);
     try {
       if (id==='chief' && round===1) {
-        board({action:'write',itemId:'private',revision:0,text:'unrelated material'});
         const request={action:'review',text:'Review pinned draft',
           members:[{id:'codex',adapter:'codex-app-server'},{id:'gemini',adapter:'agy-acp'}]};
         expect(()=>a.handoff('chief',{...request,members:[request.members[0],request.members[0]]})).toThrow();
@@ -969,10 +970,8 @@ it('carries only the selected draft into two rounds of review, then returns the 
         expect(ctx.prompt).not.toContain('main/codex round 1');
       } else if (round===1) {
         expect(ctx.prompt).toContain('pinned draft');
-        expect(ctx.prompt).not.toContain('unrelated material');
       } else {
         expect(ctx.prompt).toContain('updated after review');
-        expect(ctx.prompt).not.toContain('unrelated material');
       }
     } catch(e) { errors.push(e); throw e; }
     ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,
@@ -1159,7 +1158,8 @@ it('shows queued work separately from continued work and verification',()=>{
   expect(taskLabel({status:'running'})).toBe('启动中');
   expect(taskLabel({status:'running',activity:{phase:'执行中',since:1,at:1}})).toBe('执行中');
   expect(taskLabel({status:'ready',progress:{turns:1,elapsedMs:50,engines:{}}})).toBe('待继续');
-  expect(taskLabel({status:'succeeded',deliveryState:'delivered'})).toBe('已交付');
+  expect(taskLabel({status:'succeeded'})).toBe('已交付');
+  expect(taskLabel({status:'succeeded',implicit:true})).toBe('未提交报告 · 待复核');
 });
 
 it('does not fall back to a progress message when a tool ran after it',async()=>{
@@ -1705,59 +1705,14 @@ it('shows each tool result alongside pending work when calls overlap', async () 
   expect(JSON.stringify({results, phases})).not.toContain('private');
 });
 
-it.each([
-  {localPassed:true,assessment:['unverified']},
-  {localPassed:false,assessment:['unverified']},
-  {localPassed:true,assessment:['unverified','failed']},
-])('only covers local review findings with proof %j',async proofReport=>{
-  const covered=proofReport.localPassed && !proofReport.assessment.includes('failed');
+it('keeps review findings on their tasks, while the goal follows what its owner delivered',async()=>{
   const a=await setup(true,false);
-  let prior='',proof='',owner=0;
-  const errors:unknown[]=[];
-  a.turns.mockImplementation(async c=>{
-    const actor=c.hostSessionId.split(':')[1]!;
-    const id=/完成任务 (task-[\w-]+)/.exec(c.prompt)![1]!;
-    if(actor==='chief') {
-      if (++owner===1) prior=a.collaborate(actor,{action:'review',agent:'expert',text:'check',required:true}).taskIds[0]!;
-      else if(owner===2) proof=a.collaborate(actor,{action:'review',agent:'expert',text:'check fix',required:true,followUp:prior}).taskIds[0]!;
-      else try {
-        const evidenceRef=a.org.store.listArtifacts(proof)[0]!.artifactId;
-        const link=(localOnly:boolean)=>a.collaborate(actor,{action:'link',taskIds:[prior],evidenceRef,localOnly,text:'verified locally'});
-        expect(()=>link(false)).toThrow();
-        if (covered) expect(link(true)).toMatchObject({remaining:['unverified'],localOnly:true});
-        else expect(()=>link(true)).toThrow();
-      } catch(e){errors.push(e);}
-    } else {
-      a.collaborate(actor,{action:'report',text:'report '+id,...(id===prior?{assessment:['failed']}:proofReport)});
-      return c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:100,finalText:''});
-    }
-    c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:100,
-      finalText:'report '+id,report:{assessment:['passed']}});
-  });
-  const r=await a.chief('review');
-  expect(errors).toEqual([]);
-  expect(owner).toBe(3);
-  expect(r.data.assessment).toContain(covered?'unverified':'failed');
-  expect(r.data.assessment).not.toContain('passed');
-  await a.restart();
-  const tasks=a.org.buildWorkspaceSnapshot().tasks;
-  expect(tasks.find(t=>t.taskId===prior)?.replacedBy).toBe(covered?proof:undefined);
-  if(covered){
-    expect(tasks.find(t=>t.taskId===prior)?.coverageLocal).toBe(true);
-    expect(tasks.find(t=>t.taskId===proof)).toMatchObject({localPassed:true,assessment:['unverified']});
-  }
-});
-
-it.each(['context','chief'] as const)('keeps review exceptions until explicitly covered, even with followUp (%s)',async mode=>{
-  const a=await setup(true,false);
-  let prior='',last='',calls=0, reviews=0;
+  let last='',calls=0, reviews=0;
   const sources:string[]=[];
   const errors:unknown[]=[];
-  let evidenceRef='';
   const longReview='复审结论：PASS\n\n'+ '证据 A 和 B\n'.repeat(2300)+'末尾复核依据';
   a.turns.mockImplementation(async c=>{
     const actor=c.hostSessionId.split(':')[1]!;
-    const id=/完成任务 (task-[\w-]+)/.exec(c.prompt)![1]!;
     let body='delivered';
     if(actor==='chief'){
       if(++calls<=3){
@@ -1765,49 +1720,32 @@ it.each(['context','chief'] as const)('keeps review exceptions until explicitly 
           ...(calls>1 && {followUp:last})});
         last=req.taskIds[0]!;
         if(calls<=2) sources.push(last);
-        if(calls===1)prior=last;
-      } else {
-        evidenceRef=a.org.store.listArtifacts(last)[0]!.artifactId;
-        const link=(taskIds:string[],ref=evidenceRef)=>a.collaborate(actor,{action:'link',taskIds,evidenceRef:ref,text:'both fixes verified'});
-        try {
-          const archived=await a.collaborate(actor,{action:'write',artifact:'verified-review.md',evidenceRef});
-          expect(archived).toMatchObject({bytes:Buffer.byteLength(longReview)});
-          const dir=a.org.store.getProject('main')!.rootDir;
-          expect(readFileSync(join(dir,'.agora/artifacts/verified-review.md'),'utf8')).toBe(longReview);
-          expect(()=>link([...sources,'missing'])).toThrow();
-          expect(()=>link(sources,a.org.store.listArtifacts(prior)[0]!.artifactId)).toThrow();
-          expect(a.org.store.getTask(prior)?.helper?.coverage).toBeUndefined();
-          if(mode==='chief') expect(link(sources)).toMatchObject({taskIds:sources,replacedBy:last});
-        } catch(e){errors.push(e);}
-      }
+      } else try {
+        // A long report is archived as it stands.
+        const evidenceRef=a.org.store.listArtifacts(last)[0]!.artifactId;
+        const archived=await a.collaborate(actor,{action:'write',artifact:'verified-review.md',evidenceRef});
+        expect(archived).toMatchObject({bytes:Buffer.byteLength(longReview)});
+        const dir=a.org.store.getProject('main')!.rootDir;
+        expect(readFileSync(join(dir,'.agora/artifacts/verified-review.md'),'utf8')).toBe(longReview);
+      } catch(e){errors.push(e);}
     }else body=++reviews<=2?'### 评审结论：**FAIL**（修复输入校验）':longReview;
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:100,
       finalText:body,report:{assessment:[actor!=='chief'&&reviews<=2?'failed':'passed']}});
   });
   const r=await a.chief('review changes');
-  expect(r.data.status).toBe('succeeded');
   expect(errors).toEqual([]);
-  expect(r.data.assessment).toEqual(mode==='chief'?['passed']:['failed']);
-  const linked=mode!=='context';
-  const summary=(await a.cli('status',r.data.waveId,'--json')).data;
-  expect(summary.exceptions??[]).toHaveLength(linked?0:2);
-  expect(goalOverview(a.org.buildWorkspaceSnapshot().tasks)?.label).toBe(linked?'已交付':'已交付 · 验收有例外');
+  expect(r.data).toMatchObject({status:'succeeded',assessment:['passed']});
+  expect(r.data).not.toHaveProperty('exceptions');
+  expect(goalOverview(a.org.buildWorkspaceSnapshot().tasks)?.label).toBe('已交付');
   expect(r.data.deliveries[1].assessment).toEqual(['failed']);
-  for (const id of sources) {
-    const t=a.org.buildWorkspaceSnapshot().tasks.find(t=>t.taskId===id);
-    expect(t?.replacedBy).toBe(linked?last:undefined);
-    expect(t?.coverageReason).toBe(linked?'both fixes verified':undefined);
-  }
-  expect(commandReceipt(['auto'],r.out,'chief').includes('FAIL')).toBe(mode!=='chief');
-  expect(a.org.store.listArtifacts(prior)[0]!.evidence).toContain('FAIL');
-  const tasks=a.org.store.listTasks({waveId:r.data.waveId});
-  if(mode==='chief'){
-    const altered=tasks.map(t=>t.taskId===last?{...t,waveId:'unrelated'}:t);
-    expect(a.org.store.deliveryFacts(altered,r.data.waveId).get(prior)?.replacedBy).toBeUndefined();
-  }
+  const tasks=a.org.buildWorkspaceSnapshot().tasks;
+  for (const id of sources) expect(tasks.find(t=>t.taskId===id)).toMatchObject({status:'succeeded',assessment:['failed']});
+  // The findings stay in sight where they were made.
+  expect(commandReceipt(['auto'],r.out,'chief')).toContain('FAIL');
+  expect(a.org.store.listArtifacts(sources[0]!)[0]!.evidence).toContain('FAIL');
 });
 
-it('goes on with another engine after a refusal, and tells the user which one', async () => {
+it('goes on with another engine after a refusal, and keeps it', async () => {
   const a=await setup(true);
   const engine=(id:string)=>a.org.models.list().find(m=>m.agentId===id)!;
   const ran:string[]=[];
@@ -1828,13 +1766,10 @@ it('goes on with another engine after a refusal, and tells the user which one', 
   const run=await a.chief('ship the kernel');
   expect(run.data.status).toBe('succeeded');
   expect(ran).toEqual(['codex-app-server','agy-acp']);
-  const review=run.data.deliveries.find((d:{assignee:string})=>d.assignee==='main/reader');
-  expect(review.engineSwitch).toEqual({from:'codex-app-server/gpt-6.2-sol',to:'agy-acp/gemini-4-neon-xhigh'});
-  const {parentTaskId:_,...alone}=review;
-  expect(commandReceipt(['auto'],JSON.stringify({...run.data,deliveries:[alone]})))
-    .toContain('换引擎  codex-app-server/gpt-6.2-sol → agy-acp/gemini-4-neon-xhigh · 原引擎因 cyber_policy 中止');
-  // Both changes are on record, and a chat with nobody to go on in it still says what to do.
-  expect(a.org.store.listEventsAfter(0).filter(e=>e.eventType==='model.changed').map(e=>e.payload.to)).toEqual(['agy-acp/gemini-4-neon-xhigh','codex-app-server/gpt-6.2-sol']);
+  expect(run.data.deliveries.find((d:{assignee:string})=>d.assignee==='main/reader')).toMatchObject({status:'succeeded'});
+  // The change is on record and stays, and a chat with nobody to go on in it still says what to do.
+  expect(a.org.store.listEventsAfter(0).filter(e=>e.eventType==='model.changed').map(e=>e.payload.to)).toEqual(['agy-acp/gemini-4-neon-xhigh']);
+  expect(engine('main/reader')).toMatchObject({engineKind:'agy-acp',model:'gemini-4-neon-xhigh'});
   a.turns.mockImplementation(async c=>c.emit({type:'turn.failed',code:'CODEX_CYBER_POLICY',message:'private text',
     hostSessionId:c.hostSessionId,turnId:c.turnId,retriable:false,timestamp:200}));
   expect((await a.cli('auto','hello')).data.turnError).toBe('Codex 因内容安全策略中止本轮（cyber_policy）。可为该成员换引擎后重试。');
@@ -1859,12 +1794,12 @@ it('shows and changes the engine after a refusal from the command line', async (
 const keepEngine=async(a:Awaited<ReturnType<typeof setup>>)=>
   expect((await a.cli('model','set','cyber_policy','off')).data).toMatchObject({cyberPolicy:false});
 
-it.each(['batch','follow-up','repeated'] as const)('notifies only the owner of an explicit refusal without replaying work (%s)', async mode=>{
+it.each(['batch','follow-up','repeated'] as const)('tells only the owner of a refusal, without replaying the refused turn (%s)', async mode=>{
   const a=await setup(true);
   await keepEngine(a);
-  const grouped=mode==='batch', follow=mode==='follow-up'||mode==='repeated';
+  const grouped=mode==='batch', follow=!grouped;
   const prompts:string[]=[];
-  let first='',calls=0,peers=0;
+  let first='',again='',calls=0,peers=0;
   const errors:unknown[]=[];
   a.turns.mockImplementation(async c=>{
     const id=c.hostSessionId.split(':')[1]!;
@@ -1877,12 +1812,9 @@ it.each(['batch','follow-up','repeated'] as const)('notifies only the owner of a
           first=taskIds[0]!;
           if(grouped)a.collaborate(id,{action:'wait',taskIds});
           if(!grouped)a.collaborate(id,{action:'delegate',agent:'two',text:'independent assignment',repoWrite:false});
-        } else if(c.prompt.includes('"closed":true')){
-          const again=a.org.store.listTasks({status:'failed'}).at(-1)!;
-          expect(()=>a.collaborate(id,{action:'delegate',agent:'one',text:'more',taskIds:[again.taskId]})).toThrow(/再次中止/);
-        } else if(c.prompt.includes('cyber_policy') && follow && a.org.store.getTask(first)?.helper?.replacement==='pending'){
-          expect(()=>a.collaborate(id,{action:'delegate',agent:'one',text:'original assignment'})).toThrow(/重放/);
-          a.collaborate(id,{action:'delegate',agent:'one',text:'check the existing bibliography',repoWrite:false,taskIds:[first]});
+        } else if(follow && !again && c.prompt.includes('cyber_policy')){
+          // The owner decides what becomes of the work: here, a narrower request to the same member.
+          again=a.collaborate(id,{action:'delegate',agent:'one',text:'check the existing bibliography',repoWrite:false}).taskIds[0]!;
         }
       }else if(id==='main/one'){
         if(++calls===1 || mode==='repeated'){
@@ -1907,88 +1839,15 @@ it.each(['batch','follow-up','repeated'] as const)('notifies only the owner of a
   expect(a.org.store.listDependencies({targetTaskId:first})[0]?.stage).toBe('rejected');
   expect(peers).toBe(1);
   expect(calls).toBe(follow?2:1);
-  expect(report.data.status).toBe(mode==='follow-up'?'succeeded':'failed');
-  if(!follow)expect(a.org.store.listTasks()[0]?.status).toBe('succeeded');
+  // The goal ends with what Chief delivered. The refused work stays on record as it ended, with its reason.
+  expect(report.data.status).toBe('succeeded');
+  const stopped=(await a.cli('status',first)).data.report;
+  expect(stopped).toMatchObject({status:'failed'});
+  expect(stopped.turnError).toContain('cyber_policy');
+  expect(commandReceipt(['status',first],JSON.stringify({report:stopped}))).toContain('cyber_policy');
+  if(follow) expect(a.org.store.getTask(again)?.status).toBe(mode==='repeated'?'failed':'succeeded');
   if(grouped)expect(prompts).toHaveLength(2);
-  if(mode==='repeated')expect(prompts.join('')).toContain('"closed":true');
   expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
-},10000);
-
-it.each(['followUp','chief'] as const)('settles interruptions from the final adopted evidence via %s without replay',async mode=>{
-  const a=await setup(true,false);
-  await keepEngine(a);
-  let stopped='',first='',passed='',review=0,calls=0;
-  const errors:unknown[]=[];
-  a.turns.mockImplementation(async c=>{
-    try {
-      const actor=c.hostSessionId.split(':')[1]!;
-      const id=/完成任务 (task-[\w-]+)/.exec(c.prompt)![1]!;
-      let verdict:'failed'|'passed'='passed';
-      if (actor==='chief') {
-        const assign=(agent:string,text:string,args:Record<string,unknown>={})=>
-          a.collaborate(actor,{action:'review',agent,required:true,text,...args}).taskIds[0]!;
-        if (++calls===1) stopped=assign('reader','review the draft');
-        else if (calls===2) {
-          expect(c.prompt).toContain(stopped);
-          first=mode==='followUp' ? assign('reader','check the revised document',{taskIds:[stopped]})
-            : assign('peer','verify the independent delivery');
-        } else if (calls===3) {
-          if(mode==='chief') expect(()=>a.collaborate(actor,{action:'link',taskIds:[stopped,first],text:'no'})).toThrow(/通过/);
-          passed=assign(mode==='followUp'?'reader':'peer','confirm the fixes',{followUp:first});
-        } else {
-          const evidenceRef=a.org.store.listArtifacts(passed)[0]!.artifactId;
-          expect(a.collaborate(actor,{action:'link',taskIds:[stopped,first],evidenceRef,text:'same document and checklist'}))
-            .toMatchObject({taskId:stopped,replacedBy:passed});
-        }
-      } else if (++review===1) {
-        c.emit({type:'turn.failed',code:'CODEX_CYBER_POLICY',message:'private details',hostSessionId:c.hostSessionId,
-          turnId:c.turnId,retriable:false,timestamp:100});
-        return;
-      } else if (review===2) verdict='failed';
-      c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:100,
-        finalText:'report '+review,report:{assessment:[verdict]}});
-    } catch(e){errors.push(e);throw e;}
-  });
-  const run=await a.chief('verify documents');
-  expect(errors).toEqual([]);
-  const waveId=run.data.waveId;
-  expect(run.data.status).toBe('succeeded');
-  const before=a.turns.mock.calls.length;
-  const attempt=a.org.store.listAttempts(stopped);
-  const stoppedAt=a.org.store.getTask(stopped)!.updatedAt;
-  {
-    expect(run.data.assessment).toEqual(['passed']);
-    expect(commandReceipt(['auto'],run.out)).toContain('1 项中止已补齐');
-  }
-  const result=await a.cli('status',waveId,'--json');
-  expect(result.data).toMatchObject({status:'succeeded',exitCode:0,interruptions:{total:1,covered:1,unresolved:[]}});
-  expect(goalOverview(a.org.buildWorkspaceSnapshot().tasks)).toMatchObject({label:'已交付',history:'1 项中止已补齐'});
-  const report=(await a.cli('status',stopped)).data.report;
-  expect(report).toMatchObject({interrupted:true,status:'failed',replacedBy:passed});
-  expect(report.turnError).toContain('cyber_policy');
-  if(mode!=='followUp') expect(report.coverageReason).toBe('same document and checklist');
-  const {store}=a.org;
-  expect(store.getTask(stopped)?.updatedAt).toBe(stoppedAt);
-  expect(store.listDependencies({targetTaskId:stopped})[0]!.stage).toBe('rejected');
-  expect(store.listAttempts(stopped)).toEqual(attempt);
-  expect(a.turns.mock.calls.length).toBe(before);
-  const tasks=store.listTasks({waveId});
-  expect(store.deliveryFacts([...tasks].reverse(),waveId).get(stopped)?.replacedBy).toBe(passed);
-  for (const patch of [{required:false},{projectId:'other'},{waveId:'unrelated'},
-    {helper:{...store.getTask(passed)!.helper!,parentRevision:2}},
-    {helper:{...store.getTask(passed)!.helper!,action:'delegate' as const}}]) {
-    const changed=tasks.map(t=>t.taskId===passed ? {...t,...patch} : t);
-    expect(store.deliveryFacts(changed,waveId).get(stopped)?.replacedBy).toBeUndefined();
-  }
-  // Nor does an opinion settle a repair that stopped.
-  const repair=tasks.map(t=>t.taskId===stopped ? {...t,helper:{...t.helper!,action:'delegate' as const}} : t);
-  expect(store.deliveryFacts(repair,waveId).get(stopped)?.replacedBy).toBeUndefined();
-  const art=store.listArtifacts(passed)[0]!;
-  store.setSetting('assessment:'+art.attemptId,['unverified']);
-  expect(a.org.waveTracker.evaluateWaveSummary(waveId).status).toBe('failed');
-  store.setSetting('assessment:'+art.attemptId,['passed']);
-  store.updateDependency(store.listDependencies({targetTaskId:passed})[0]!.requestId,{stage:'rejected'});
-  expect(a.org.waveTracker.evaluateWaveSummary(waveId).status).toBe('failed');
 },10000);
 
 it('reports an optional refusal without turning it into required work or repeating it',async()=>{
@@ -2008,8 +1867,10 @@ it('reports an optional refusal without turning it into required work or repeati
   });
   expect((await a.cli('auto','inspect','--json')).data.status).toBe('succeeded');
   expect(prompts).toHaveLength(2);
-  expect(prompts[1]).toContain('"advisory":true');
+  expect(prompts[1]).toContain('"status":"failed"');
   expect(prompts[1]).toContain('cyber_policy');
   expect(prompts[1]).not.toContain('private text');
-  expect(a.org.store.listTasks().find(t=>t.assignee==='main/reviewer')?.helper?.replacement).toBeUndefined();
+  const review=a.org.store.listTasks().find(t=>t.assignee==='main/reviewer')!;
+  expect(review).toMatchObject({status:'failed',required:false});
+  expect(a.org.store.listAttempts(review.taskId)).toHaveLength(1);
 });

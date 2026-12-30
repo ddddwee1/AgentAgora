@@ -9,7 +9,7 @@ import { ExecutionsStore } from './executions.js';
 import { InteractionsStore } from './interactions.js';
 import { CollaborationStore } from './collaboration.js';
 import { WorkspaceStore } from './workspace.js';
-import { resolveDeliveries, type DeliveryFacts } from './delivery.js';
+import type { DeliveryFacts } from './delivery.js';
 import type { StoredTask } from './records.js';
 
 export * from './records.js';
@@ -123,7 +123,7 @@ export class WorkspaceStateStore extends SqlStore {
     for (const t of tasks) facts.set(t.taskId, t.helper ? {requestedBy:byId.get(t.helper.parent)?.assignee} : {});
     const rows = this.db.prepare(`SELECT a.task_id, a.artifact_id, a.verdict, substr(a.evidence,1,180) AS summary,
         (SELECT value FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='assessment:' || a.attempt_id) AS assessment,
-        EXISTS(SELECT 1 FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='localPass:' || a.attempt_id AND value='true') AS local_passed
+        EXISTS(SELECT 1 FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='implicit:' || a.attempt_id) AS implicit
       FROM artifacts a JOIN tasks t ON a.task_id=t.task_id AND a.workspace_id=t.workspace_id
       JOIN attempts e ON e.attempt_id=a.attempt_id AND e.workspace_id=t.workspace_id AND e.task_id=t.task_id
       WHERE t.workspace_id=? AND e.task_revision=t.revision AND e.status='succeeded' AND t.status='succeeded'
@@ -134,7 +134,7 @@ export class WorkspaceStateStore extends SqlStore {
       entry.artifactId = String(row.artifact_id);
       if(row.summary)entry.summary=String(row.summary);
       entry.assessment = row.assessment ? JSON.parse(String(row.assessment)) : undefined;
-      entry.localPassed=row.local_passed ? true : undefined;
+      entry.implicit=row.implicit ? true : undefined;
       entry.deliveryState = row.verdict as Task['deliveryState'];
     }
     for (const {taskId,helper,assignee} of tasks) {
@@ -146,7 +146,6 @@ export class WorkspaceStateStore extends SqlStore {
       const reviewers = facts.get(parent.taskId)!.reviewers ??= [];
       if (!reviewers.includes(assignee)) reviewers.push(assignee);
     }
-    resolveDeliveries(this,byId,facts);
     return facts;
   }
 
@@ -200,9 +199,9 @@ export class WorkspaceStateStore extends SqlStore {
   timeline(taskId:string, before:number) {
     return this.db.prepare(`SELECT workspace_seq AS seq,created_at AS at,event_type AS type,payload_json AS data
       FROM events WHERE workspace_id=? AND json_extract(payload_json,'$.taskId')=? AND workspace_seq<?
-      AND event_type IN ('turn.tool_completed','reconciliation.required','task.report_requested','task.engine_retry','task.helper_interrupted',
+      AND event_type IN ('turn.tool_completed','reconciliation.required','task.submitted','task.engine_retry','task.helper_interrupted',
         'task.checkpoint','task.job','task.pause_notice','task.failure_notice','task.inactive','resource.assigned','task.message',
-        'reconciliation.completed','task.evidence_linked','task.updated','task.source_read','model.changed','approval.answered')
+        'reconciliation.completed','task.updated','task.source_read','model.changed','approval.answered')
       ORDER BY workspace_seq DESC LIMIT 101`).all(this.workspaceId,taskId,before)
       .map(row=>({seq:Number(row.seq),at:Number(row.at),type:String(row.type),data:JSON.parse(String(row.data)) as Record<string,unknown>}));
   }
@@ -251,7 +250,7 @@ export class WorkspaceStateStore extends SqlStore {
         .all(this.workspaceId).map(r=>[String(r.wave_id), {title:String(r.title),cancelled:!!r.cancelled_by_user}]));
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
         WHERE workspace_id = ? AND (key GLOB 'checkpoint:*' OR key GLOB 'job:*' OR key GLOB 'pauseNotice:*' OR key GLOB 'usage:*' OR key GLOB 'resource:*' OR key GLOB 'allocation:*'
-          OR key GLOB 'kb.capture:*' OR key GLOB 'goalControl:*' OR key GLOB 'previousDelivery:*' OR key GLOB 'planningCut:*' OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'engineSwitch:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*')`).all(this.workspaceId)
+          OR key GLOB 'kb.capture:*' OR key GLOB 'goalControl:*' OR key GLOB 'previousDelivery:*' OR key GLOB 'planningCut:*' OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*')`).all(this.workspaceId)
         .map(row => [String(row.key), JSON.parse(String(row.value)) as unknown]));
       return {
         workspaceId: this.workspaceId,
@@ -317,7 +316,6 @@ export class WorkspaceStateStore extends SqlStore {
             task.startupError = meta.get('startupError:' + task.taskId) as Task['startupError'];
             task.turnError = meta.get('turnError:' + task.taskId) as Task['turnError'];
           }
-          task.engineSwitch = meta.get('engineSwitch:' + task.taskId) as Task['engineSwitch'];
           task.fileCount = meta.get('files:' + task.taskId) as Task['fileCount'];
           task.lastCommand=meta.get('lastCommand:'+task.taskId) as Task['lastCommand'];
           return task;

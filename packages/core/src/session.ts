@@ -6,8 +6,28 @@ import { DatabaseSync } from 'node:sqlite';
 import { ddl } from './store/schema.js';
 
 export const sessionVersion = JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version as string;
+/**
+ * Sessions recorded under an earlier boundary are archived when a workspace opens. Every release up to the next
+ * boundary opens them as they are. Move it only in a release whose notes say that it starts a new session.
+ */
+export const ARCHIVE_BEFORE = '0.46.0';
 const read = (db:DatabaseSync,id:string,key:string) => JSON.parse(String(db.prepare(
   'SELECT value FROM workspace_settings WHERE workspace_id=? AND key=?').get(id,key)?.value ?? 'null'));
+const semver = /^\d+\.\d+\.\d+$/;
+
+/** The boundary of a session. A session of 0.46.0 recorded only its version, which was its boundary. */
+export function sessionEra(setting:(key:string)=>unknown):string|undefined {
+  const era=setting('session.era') ?? setting('session.version');
+  return typeof era==='string' ? era : undefined;
+}
+
+/** Whether a session or backup of this boundary opens without an archive. A later boundary belongs to a newer release. */
+export function eraState(era:string|undefined):'current'|'earlier'|'later' {
+  if (era===ARCHIVE_BEFORE) return 'current';
+  if (era===undefined) return 'earlier';
+  if (!semver.test(era)) return 'later';
+  return era.localeCompare(ARCHIVE_BEFORE,'en',{numeric:true})<0 ? 'earlier' : 'later';
+}
 
 export type ResourceReview = {id:string; directory?:string; resources:string[]};
 
@@ -56,10 +76,10 @@ export function prepareSession(path:string,id:string):SessionStart|undefined {
   try {
     db.exec('PRAGMA busy_timeout=5000');
     if(db.prepare('SELECT workspace_id FROM meta').get()?.workspace_id!==id)throw Error('工作区身份与数据库不一致');
+    const era=sessionEra(key=>read(db,id,key)), state=eraState(era);
+    if(state==='current')return read(db,id,'session.start') ?? undefined;
+    if(state==='later')throw Error('工作区来自更新的版本，请用更新的 Agora 打开');
     const version=read(db,id,'session.version');
-    if(version===sessionVersion)return read(db,id,'session.start') ?? undefined;
-    if(version!=null && (!/^\d+\.\d+\.\d+$/.test(version) ||
-       version.localeCompare(sessionVersion,'en',{numeric:true})>=0))throw Error('无法打开更新或未知版本的工作区');
     const root=read(db,id,'root'),file=read(db,id,'configFile')??join(root||'.','agora.config.yaml');
     if(!root || realpathSync(root)!==resolve(root) || !db.prepare('SELECT 1 FROM projects WHERE workspace_id=?').get(id))
       throw Error('数据文件缺少项目目录记录，保留原文件');
@@ -104,7 +124,7 @@ export function prepareSession(path:string,id:string):SessionStart|undefined {
       fresh.exec(ddl);
       fresh.prepare('INSERT INTO meta(workspace_id) VALUES(?)').run(id);
       const generation=randomUUID();
-      for(const [key,value] of Object.entries({'session.version':sessionVersion,'session.start':info,
+      for(const [key,value] of Object.entries({'session.version':sessionVersion,'session.era':ARCHIVE_BEFORE,'session.start':info,
         'session.review':unresolved(db,id),'reset.documents':generation,'reset.generation':generation}))
         fresh.prepare('INSERT INTO workspace_settings VALUES(?,?,?)').run(id,key,JSON.stringify(value));
     } finally {fresh.close()}

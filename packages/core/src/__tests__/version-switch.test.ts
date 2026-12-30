@@ -1,13 +1,14 @@
 import { expect, it, onTestFinished } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { ScriptedMockAdapter } from '@agora/adapters/testing';
 import { openWorkspace, reopenWorkspace } from '../workspace.js';
-import { prepareSession, sessionVersion } from '../session.js';
+import { ARCHIVE_BEFORE, prepareSession, sessionVersion } from '../session.js';
 import { addWorker } from './reliability-fixtures.js';
 
+// A file of 0.46.0 recorded only its version. Earlier files recorded nothing.
 async function fixture(version?:string){
   const dir=mkdtempSync(join(tmpdir(),'agora-version-')), rootDir=join(dir,'project');
   mkdirSync(rootDir);
@@ -24,6 +25,7 @@ async function fixture(version?:string){
   const e=store.createExecutionIntent({taskId:'t',attemptId:a.attemptId,intentId:'old',targetDir:rootDir,writeGeneration:1,hostSessionId:'old'});
   store.updateExecutionIntent(e.intentId,{status:'dispatched'});
   store.setSetting('upgrade.resume',{id:'pending',waves:['w']});
+  store.setSetting('session.era',undefined);
   store.setSetting('session.version',version);
   await old.shutdown();
   return {dir,options,archives:join(dir,'archives')};
@@ -70,4 +72,29 @@ it('leaves the old database intact if archival cannot complete',async()=>{
   expect(db.prepare('SELECT task_id FROM tasks').get()?.task_id).toBe('t');
   db.close();
   expect(readFileSync(archives,'utf8')).toBe('occupied');
+});
+
+it('opens a session of the current boundary from another release as it is',async()=>{
+  const {options,archives}=await fixture(ARCHIVE_BEFORE);
+  const db=new DatabaseSync(options.dbPath);
+  db.exec('ALTER TABLE tasks DROP COLUMN helper_json');
+  db.close();
+  const org=openWorkspace(options);
+  expect(org.store.listTasks().map(t=>t.taskId)).toEqual(['t']);
+  expect(org.store.listPrincipals().map(p=>p.agentId).sort()).toEqual(['chief','worker']);
+  expect(org.store.getSetting('upgrade.resume')).toEqual({id:'pending',waves:['w']});
+  expect(existsSync(archives)).toBe(false);
+  // A column that a later release of the boundary declares is added, not a reason to archive.
+  org.store.updateTask('t',{helper:{parent:'t',action:'review'}});
+  expect(org.store.getTask('t')?.helper?.action).toBe('review');
+  await org.shutdown();
+});
+
+it('leaves a session of a later boundary to the release that wrote it',async()=>{
+  const {options,archives}=await fixture('99.0.0');
+  expect(()=>openWorkspace(options)).toThrow(/更新的版本/);
+  const db=new DatabaseSync(options.dbPath,{readOnly:true});
+  expect(db.prepare('SELECT task_id FROM tasks').get()?.task_id).toBe('t');
+  db.close();
+  expect(existsSync(archives)).toBe(false);
 });

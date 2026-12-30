@@ -3,8 +3,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from '
 import { pathToFileURL } from 'node:url';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { regular, fileHash, validName } from '@agora/core';
-import { versionOf } from './upgrade/state.js';
+import { regular, fileHash, validName, eraState } from '@agora/core';
 
 export type Change = { kind: 'reset' | 'restore'; keepConfig: boolean; backup?: string };
 export function change(input: Record<string,unknown>): Change {
@@ -44,7 +43,7 @@ export function readState<T>(file:string, id:string, fn:(db:DatabaseSync)=>T) {
 }
 
 export type Manifest = {
-  format:1; id:string; workspace:string; root:string; at:number; version:string; change:Change;
+  format:1; id:string; workspace:string; root:string; at:number; version:string; era?:string; change:Change;
   state:string; config:string|null; files:Record<string,string>; documents:string; generation:string;
 };
 export function inspectBackup(home:string,id:string,key:string) {
@@ -56,7 +55,7 @@ export function inspectBackup(home:string,id:string,key:string) {
   const m:Manifest=JSON.parse(readFileSync(path,'utf8'));
   const state=join(dir,'snapshot.sqlite');
   if(m.format!==1 || m.id!==key || m.workspace!==id || !/^\d+\.\d+\.\d+$/.test(m.version) ||
-     m.version!==versionOf() ||
+     eraState(m.era ?? m.version)!=='current' ||
      fileHash(join(dir,'documents.json'))!==m.documents ||
      fileHash(state)!==m.state || (m.config!==null && fileHash(join(dir,'config.yaml'))!==m.config) ||
      Object.entries(m.files).some(([name,sha])=>!/^\d+\.md$/.test(name) || fileHash(join(dir,name))!==sha))
@@ -129,8 +128,7 @@ export function preview(home:string,id:string,action:Change) {
       sql('SELECT agent_id,binding_json FROM agent_runtime_bindings ORDER BY agent_id'),
       sql('SELECT * FROM principals ORDER BY agent_id'),
       sql('SELECT wave_id,status,updated_at FROM waves ORDER BY wave_id'),
-      sql('SELECT task_id,status,revision,updated_at FROM tasks ORDER BY task_id'),
-      sql('SELECT scope_id,item_id,revision FROM board_items ORDER BY scope_id,item_id')]);
+      sql('SELECT task_id,status,revision,updated_at FROM tasks ORDER BY task_id')]);
     const estimatedBytes=regular(p.live).size+(existsSync(p.live+'-wal')?regular(p.live+'-wal').size:0)+
       docs.reduce((s,f)=>s+(f.owned?f.size:0),0);
     return {...state,estimatedBytes,confirm};

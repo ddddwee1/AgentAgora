@@ -253,8 +253,9 @@ it('hands work that Codex refuses to AGY, in the same task and with the same fil
   const { waveId } = org.store.createWave({ goal: 'check the parser' });
   org.store.createTask({ waveId, projectId: 'main', title: 'check the parser', assignee: 'a', acceptanceCriteria: 'check the parser' });
   const reply = await new UserWorkspace(org).run(waveId);
-  expect(reply).toMatchObject({ status: 'succeeded', deliveries: [{ status: 'succeeded',
-    engineSwitch: { from: expect.stringContaining('codex-app-server/'), to: 'agy-acp/gemini-4-neon-xhigh' } }] });
+  expect(reply).toMatchObject({ status: 'succeeded', deliveries: [{ status: 'succeeded' }] });
+  // The member keeps the engine that finished the work.
+  expect(org.models.list().find((m) => m.agentId === 'a')).toMatchObject({ engineKind: 'agy-acp', model: 'gemini-4-neon-xhigh' });
   const [task] = org.store.listTasks({ waveId });
   expect(org.store.listAttempts(task!.taskId).map((attempt) => attempt.status)).toEqual(['failed', 'succeeded']);
   expect(codex.turns()).toHaveLength(1);

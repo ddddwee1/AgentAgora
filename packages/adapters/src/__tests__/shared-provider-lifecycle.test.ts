@@ -735,7 +735,7 @@ const sessionInput = (cwd = '/opt/agora-ws/proj-a') => ({
 });
 
 for (const engine of engines) {
-  it(engine.name + ' starts directly with full access while keeping stdio MCP servers behind the guard', async () => {
+  it(engine.name + ' starts the engine and its stdio MCP servers directly with full access', async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agora-full-')));
     onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
     const { spawnFn, connections } = createFakeSpawn(engine.reply);
@@ -745,10 +745,7 @@ for (const engine of engines) {
     const { command, received } = connections.at(-1)!;
     expect(capabilities.access).toBe('full');
     expect(/(?:bwrap|sandbox-exec)$/.test(command)).toBe(false);
-    expect(JSON.stringify(received)).not.toContain('"command":"node"');
-    if (process.platform === 'linux' || process.platform === 'darwin') {
-      expect(JSON.stringify(received)).toMatch(/bwrap|sandbox-exec/);
-    }
+    expect(JSON.stringify(received)).not.toMatch(/bwrap|sandbox-exec/);
     await adapter.closeSession('host');
   });
 

@@ -41,11 +41,20 @@ it('retains delivery while pausing the task',async()=>{
   expect(org.store.listAttempts('x')).toHaveLength(1);
 });
 
-it.each(['','进度。[[agora:done:x|passed]]'])('does not adopt ordinary text or retry for formatting (%s)',async text=>{
+it('fails a turn that ends with nothing to say, without retrying it',async()=>{
   const {env,add,handler}=setup();add('x');
-  handler(async t=>end(t,text));
+  handler(async t=>end(t));
   expect((await env.org.runWave('wave-work')).status).toBe('failed');
   expect(env.org.store.listArtifacts('x')).toHaveLength(0);
+  expect(env.org.store.listAttempts('x')).toHaveLength(1);
+  expect(env.org.store.getSetting('turnError:x')).toBe('本轮结束时既没有提交成果，也没有答复。');
+});
+
+it('keeps a reply without a report for review, never reading its words as a verdict or asking again',async()=>{
+  const {env,add,handler}=setup();add('x');
+  handler(async t=>end(t,'进度。[[agora:done:x|passed]]'));
+  expect(await env.org.runWave('wave-work')).toMatchObject({status:'succeeded',assessment:['unverified']});
+  expect(env.org.store.listArtifacts('x')).toMatchObject([{evidence:'进度。[[agora:done:x|passed]]'}]);
   expect(env.org.store.listAttempts('x')).toHaveLength(1);
 });
 
@@ -134,30 +143,57 @@ it('requires the named member to accept and the outgoing turn to end before tran
   expect(checkpoint(store,'move')?.state).toBe('transferred');
 });
 
-it('acknowledges ordinary chat and lets a busy Chief pause the wave through a separate text-only turn',async()=>{
-  const {env,handler,add}=setup();add('lead','chief');add('test','a');
+it('steers the words of the user into the turn of a busy Chief, which pauses the goal itself',async()=>{
+  const {env,handler,add,call}=setup();add('lead','chief');add('test','a');
   const {org}=env;const user=new UserWorkspace(org);
-  let release!:()=>void;const gate=new Promise<void>(r=>{release=r});
   const steered:string[]=[];
-  const open=vi.spyOn(env.mock,'openSession');
   handler(async t=>{
-    if(t.hostSessionId.includes(':coord-'))return end(t,JSON.stringify([{action:'pause',waveId:'wave-work'}]));
-    await gate;
+    const agent=t.hostSessionId.split(':')[1]!;
+    if(agent==='chief'){
+      // Without words of the user in this turn, Chief has nothing to pause on.
+      expect(()=>call('chief',{action:'pause',waveId:'wave-work'})).toThrow(/用户明确要求/);
+      await vi.waitFor(()=>expect(t.steeredInputs.join('\n')).toContain('先别跑了'),{timeout:3000});
+      // Only the user's own words, received in this turn, allow Chief to pause the goal.
+      expect(call('chief',{action:'pause',waveId:'wave-work'})).toMatchObject({changed:true,goals:[{waveId:'wave-work',paused:true}]});
+    } else await vi.waitFor(()=>expect(t.steeredInputs.join('\n')).toContain('现在收尾'),{timeout:3000});
     steered.push(...t.steeredInputs);
     end(t,'保存了进度');
   });
   const run=user.run('wave-work');
-  try {
-    await vi.waitFor(()=>expect(org.store.activity.size).toBe(2));
-    const status=await user.submit('user:cli','request',{text:'大家收一下，先别跑了'});
-    expect(status).toMatchObject({status:'coordinating'});
-    await vi.waitFor(()=>expect(org.store.goalControl('wave-work').paused).toBe(true));
-    expect(open.mock.calls.find(([s])=>s.hostSessionId.includes(':coord-'))?.[0]).toMatchObject({knowledgeReview:true,mcpServers:[]});
-  } finally {release()}
+  await vi.waitFor(()=>expect(org.store.activity.size).toBe(2));
+  // A peer cannot pause a goal on anybody's behalf.
+  expect(()=>call('a',{action:'pause',waveId:'wave-work'})).toThrow(/用户明确要求/);
+  expect(await user.submit('user:cli','request',{text:'大家收一下，先别跑了'})).toMatchObject({agentId:'chief'});
   expect(await run).toMatchObject({status:'paused'});
-  expect(steered.filter(s=>s.includes('现在收尾'))).toHaveLength(2);
+  expect(steered.filter(s=>s.includes('先别跑了'))).toHaveLength(1);
   expect(org.store.listTasks().every(t=>t.status==='ready')).toBe(true);
   expect(org.store.listArtifacts()).toHaveLength(0);
+  expect(org.store.listEventsAfter(0).filter(e=>e.eventType==='wave.control').map(e=>e.payload.actorKey)).toEqual(['user:cli']);
+});
+
+it('accepts finished work while a goal winds down for a pause, and keeps saved progress as the end of a turn',async()=>{
+  const {env,add,handler,call}=setup(),{org}=env,{store}=org;
+  add('done');add('half','b','wave-half');
+  handler(async t=>{
+    const agent=t.hostSessionId.split(':')[1]!;
+    org.controlGoal('user:cli','hold-'+agent,{action:'pause',waveId:agent==='a'?'wave-work':'wave-half'});
+    if(agent==='a'){
+      // Finished work counts, also while the goal winds down.
+      expect(call('a',{action:'report',text:'全部完成',assessment:['passed']})).toMatchObject({submitted:true});
+      return end(t,'全部完成');
+    }
+    call('b',{action:'checkpoint',text:'做到一半'});
+    // Saved progress is how this turn ends. A report after it would contradict it.
+    expect(()=>call('b',{action:'report',text:'其实做完了'})).toThrow(/已保存进度/);
+    end(t);
+  });
+  expect(await org.runWave('wave-work')).toMatchObject({status:'succeeded',assessment:['passed']});
+  expect(store.listArtifacts('done')[0]?.evidence).toContain('全部完成');
+  // Held by the pause of its goal, the task waits with its progress.
+  expect((await org.runWave('wave-half')).status).toBe('paused');
+  expect(store.getTask('half')?.status).toBe('ready');
+  expect(store.getSetting('checkpoint:half')).toMatchObject({text:'做到一半'});
+  expect(store.listArtifacts('half')).toEqual([]);
 });
 
 it('lets an idle peer accept a checkpoint without a writable second session',async()=>{
@@ -323,17 +359,25 @@ it('asks Chief to resolve mutual waits while retaining both checkpoints',async()
   }
 });
 
-it('addresses an existing task from a new Chief conversation and wakes a sleeping contact',async()=>{
+it('addresses an existing task from a new Chief conversation, and idle members answer in their own sessions',async()=>{
   const {env,handler,add,call}=setup(),{org}=env;
   add('first');
   const user=new UserWorkspace(org);
-  let working=false,replied=false;
+  let working=false;
+  const idle:string[]=[];
   handler(async t=>{
-    if(t.hostSessionId.includes(':coord-')){
-      replied=true;return end(t,JSON.stringify([{text:'已收到'}]));
+    const agent=t.hostSessionId.split(':')[1]!;
+    if(agent==='b'){
+      idle.push(t.prompt.slice(0,10));
+      // A message from outside any goal gives no goal to work in.
+      if(t.prompt.startsWith('[MESSAGES]'))
+        expect(()=>call('b',{action:'delegate',agent:'b',text:'更新计划'})).toThrow(/不属于进行中的目标/);
+      return end(t,t.prompt.startsWith('[MESSAGES]') ? '计划照旧' : '已确认');
     }
     if(t.prompt.startsWith('[CHAT]')){
       call('chief',{action:'message',agent:'a',taskId:'first',waveId:'wave-work',text:'核对计时'});
+      // b has no turn under way: the message wakes it.
+      call('chief',{action:'message',agent:'b',text:'明天的计划还照旧吗'});
       return end(t,'已转达');
     }
     working=true;
@@ -344,10 +388,112 @@ it('addresses an existing task from a new Chief conversation and wakes a sleepin
   await vi.waitFor(()=>expect(working).toBe(true));
   await user.submit('user:cli','tell',{text:'通知 A'});
   expect((await running).status).toBe('succeeded');
-  await user.submit('user:cli','ask',{text:'@b 确认一下'});
-  await vi.waitFor(()=>expect(replied).toBe(true));
-  expect(org.store.listTasks()).toHaveLength(1);
+  // The answer of b goes back to whoever wrote, and the message counts as read.
+  await vi.waitFor(()=>expect(org.store.listInboxDeliveries({recipientAgentId:'chief'}).map(d=>d.body)).toContain('计划照旧'));
   expect(org.store.listInboxDeliveries({recipientAgentId:'b'})[0]?.status).toBe('confirmed');
+  // The user talks with b in its own session.
+  expect(await user.submit('user:cli','ask',{text:'@b 确认一下'})).toMatchObject({answer:'已确认',status:'turn.completed'});
+  expect(idle.map(p=>p.split(' ')[0])).toEqual(['[MESSAGES]','[CHAT]']);
+  expect(org.store.listTasks()).toHaveLength(1);
+  expect(org.store.listChannelMessages('project:main').map(m=>m.body)).toEqual(expect.arrayContaining(['确认一下','已确认']));
+});
+
+it('answers the user too when its words reach Chief while Chief reads a message, and lets Chief pause on them',async()=>{
+  const {env,add,handler,call}=setup(),{org}=env,{store}=org;
+  add('x');
+  const user=new UserWorkspace(org);
+  let reading=false;
+  handler(async t=>{
+    const agent=t.hostSessionId.split(':')[1]!;
+    if(agent==='a'){
+      // Chief has no task in this goal: the message wakes it.
+      call('a',{action:'message',agent:'chief',text:'批次三要不要先停'});
+      await vi.waitFor(()=>expect(store.goalControl('wave-work').paused).toBe(true),{timeout:3000});
+      return deliver(t,'x');
+    }
+    expect(t.prompt).toMatch(/^\[MESSAGES\]/);
+    expect(t.prompt).toContain('批次三要不要先停');
+    // A peer's words alone are no reason to pause.
+    expect(()=>call('chief',{action:'pause',waveId:'wave-work'})).toThrow(/用户明确要求/);
+    reading=true;
+    await vi.waitFor(()=>expect(t.steeredInputs.join('\n')).toContain('先暂停这个目标'),{timeout:3000});
+    expect(call('chief',{action:'pause',waveId:'wave-work'})).toMatchObject({changed:true});
+    end(t,'已暂停，进度保留');
+  });
+  const running=org.runWave('wave-work');
+  await vi.waitFor(()=>expect(reading).toBe(true),{timeout:3000});
+  expect(await user.submit('user:cli','stop',{text:'先暂停这个目标'})).toMatchObject({agentId:'chief'});
+  await running;
+  await vi.waitFor(()=>expect(store.listChannelMessages('root').some(m=>
+    m.fromActor==='agent:chief' && m.toActor==='user:cli' && m.body==='已暂停，进度保留')).toBe(true));
+  expect(store.listInboxDeliveries({recipientAgentId:'a'}).map(d=>d.body)).toContain('已暂停，进度保留');
+  expect(store.listEventsAfter(0).filter(e=>e.eventType==='wave.control').map(e=>e.payload.actorKey)).toEqual(['user:cli']);
+});
+
+it('lets an idle member take on work a peer asks for, in the peer’s goal, without deciding that goal',async()=>{
+  const {env,add,handler,call}=setup(),{org}=env,{store}=org;
+  add('x');
+  const turns:string[]=[];
+  let taken='';
+  handler(async t=>{
+    const agent=t.hostSessionId.split(':')[1]!;
+    if(agent==='a'){
+      turns.push('a');
+      call('a',{action:'message',agent:'b',text:'请修一下 parser 的空行处理'});
+      await vi.waitFor(()=>expect(taken).not.toBe(''),{timeout:3000});
+      return deliver(t,'x');
+    }
+    if(t.prompt.startsWith('[MESSAGES]')){
+      turns.push('b reads');
+      expect(t.prompt).toContain('请修一下 parser 的空行处理');
+      expect(()=>call('b',{action:'delegate',agent:'c',text:'修空行'})).toThrow(/只能自己接手/);
+      expect(()=>call('b',{action:'review',agent:'c',text:'看看'})).toThrow(/读留言时不发起评审/);
+      expect(()=>call('b',{action:'delegate',agent:'b',text:'修空行',waveId:'other'})).toThrow(/所读留言的目标/);
+      taken=call('b',{action:'delegate',agent:'b',text:'修 parser 的空行处理，完成后告诉 a'}).taskIds![0]!;
+      return end(t,'我接手了，任务 '+taken);
+    }
+    turns.push('b works');
+    expect(t.prompt).toContain('修 parser 的空行处理');
+    t.emit({type:'turn.failed',code:'BROKEN',message:'failed',retriable:false,hostSessionId:t.hostSessionId,
+      turnId:t.turnId,timestamp:env.clock.now()});
+  });
+  const result=await org.runWave('wave-work');
+  expect(turns).toEqual(['a','b reads','b works']);
+  // The task belongs to the goal the message came from. It helps there, and its failure does not fail the goal.
+  expect(store.getTask(taken)).toMatchObject({assignee:'b',waveId:'wave-work',required:false,status:'failed',
+    title:'修 parser 的空行处理，完成后告诉 a'});
+  expect(store.getSetting('delegatedBy:'+taken)).toBe('a');
+  expect(store.getSetting('notified:'+taken)).toBe('a');
+  expect(result.status).toBe('partial_success');
+  expect(store.listInboxDeliveries({recipientAgentId:'a'}).map(d=>d.body)).toContain('我接手了，任务 '+taken);
+});
+
+it('lets the user hand work to an idle member in its conversation, which takes it on itself',async()=>{
+  const {env,handler,call}=setup(),{org}=env,{store}=org;
+  const user=new UserWorkspace(org);
+  const turns:string[]=[];
+  handler(async t=>{
+    const agent=t.hostSessionId.split(':')[1]!;
+    turns.push(agent+(t.prompt.startsWith('[CHAT]')?' chat':' task'));
+    if(t.prompt.startsWith('[CHAT]')){
+      expect(t.prompt).toContain('agent="b"');
+      // A member hands out no work from a conversation: it takes it on itself, or asks Chief.
+      expect(()=>call('b',{action:'delegate',agent:'c',text:'整理日志'})).toThrow(/只能自己接手/);
+      expect(()=>call('b',{action:'pause',waveId:'any'})).toThrow();
+      call('b',{action:'delegate',agent:'b',text:'整理日志，保留原格式'});
+      return end(t,'我来处理');
+    }
+    expect(t.prompt).toContain('整理日志，保留原格式');
+    deliver(t,'');
+  });
+  const result=await user.submit('user:cli','ask',{text:'@b 帮我整理一下日志'}) as {status:string;waveId:string};
+  expect(result.status).toBe('succeeded');
+  expect(turns).toEqual(['b chat','b task']);
+  const [task]=store.listTasks({waveId:result.waveId});
+  expect(task).toMatchObject({assignee:'b',status:'succeeded',required:true});
+  expect(store.getSetting('chiefTask:'+task!.taskId)).toBeUndefined();
+  expect(store.getWave(result.waveId)?.goal).toBe('帮我整理一下日志');
+  expect(store.listChannelMessages('project:main').map(m=>m.body)).toEqual(expect.arrayContaining(['帮我整理一下日志','我来处理']));
 });
 
 it.each([false,true])('rechecks a busy recipient and passes child responsibilities, pending=%s',async pending=>{
@@ -356,8 +502,12 @@ it.each([false,true])('rechecks a busy recipient and passes child responsibiliti
   let release!:()=>void,child='',offers=0,contacts=0;
   const gate=new Promise<void>(r=>{release=r});
   handler(async t=>{
+    // The message waits until b is idle, and b reads it in its own session.
+    if(t.prompt.startsWith('[MESSAGES]')){
+      expect(t.prompt).toContain('核实交接范围');
+      contacts++;return end(t,'已收到');
+    }
     if(t.hostSessionId.includes(':coord-')){
-      if(t.prompt.includes('核实交接范围')){contacts++;return end(t,JSON.stringify([{text:'已收到'}]))}
       offers++;return end(t,JSON.stringify([{action:'accept',text:'接受剩余部分'}]));
     }
     const a=t.hostSessionId.split(':')[1]!,id=org.getActiveExecutionContextForAgent(a)!.taskId;

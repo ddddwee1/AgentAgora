@@ -44,10 +44,10 @@ export function assignmentPlan(org:AgoraOrchestrator, actor:AgentPrincipal, wave
   const old=typeof args.followUp==='string' ? store.getTask(args.followUp) : null;
   if (args.followUp===undefined || (parent && old?.waveId===waveId))
     return {selected:selectMembers(org,args),limits:args,previous:undefined};
-  if (actor.role!=='chief' || (!parent && !org.inChiefChat))
+  if (actor.role!=='chief' || (!parent && !org.inChat(actor.agentId)))
     deny('只有 Chief 能接续自己在其他目标的委派');
   if (!old || old.waveId===waveId || old.assignee===actor.agentId || old.projectId!==store.project.projectId ||
-      args.taskIds!==undefined || store.getSetting('consult:'+old.taskId))
+      args.taskIds!==undefined)
     deny('跨目标接续需要 Chief 直接委派的有效历史交付');
   const result=visibleResults(store,{chiefId:actor.agentId}).find(r=>r.taskId===old.taskId);
   if (!result) deny('跨目标接续需要 Chief 直接委派的有效历史交付');
@@ -151,24 +151,35 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
   const {store} = org;
   const {action} = args;
   const resource = requestedResource(args);
-  if (actor.role!=='chief' || (action!=='review' && action!=='delegate')) deny('当前成员需要在执行任务中协作');
+  const chat = org.chatOf(actor.agentId);
+  if ((action!=='review' && action!=='delegate') || !chat) deny('当前成员需要在执行任务中协作');
+  // Reading its messages, a member answers and may take work on. Opinions it asks for would have nobody to come back to.
+  if (chat.contact && action!=='delegate') deny('读留言时不发起评审：可以派单，或在答复里请发信人发起');
+  // Asked by the user, a member takes the work on itself. Handing work out to the team is for Chief.
+  const self = args.agent===actor.agentId || (actor.role!=='chief' && args.agent===actor.agentId.split('/').at(-1));
+  if (actor.role!=='chief' && (action!=='delegate' || !self)) deny('在对话中只能自己接手：delegate 传 agent='+actor.agentId);
   const text = typeof args.text==='string' ? args.text.trim() : '';
   if (!text) invalid('MISSING_MESSAGE','请提供 text');
   const {replayed,result} = store.executeIdempotentCommand({
     actorKey:formatAgentActorKey(actor.agentId),commandId,commandType:'collaborate.start',payload:args,
     handler:()=>{
-      const waveId = org.delegationWave(actor);
+      const waveId = org.delegationWave(actor, chat.contact && typeof args.waveId==='string' ? args.waveId : undefined);
       const wave = required(store.getWave(waveId),'Wave',waveId);
       if (wave.cancelledByUser || wave.status!=='running') deny('当前目标不可派单');
       const {projectId, rootDir} = store.project;
-      if (action==='delegate' && args.agent===actor.agentId) {
+      if (action==='delegate' && self) {
         // Omitted means coordination with authority to delegate. Explicit
         // false is a user-imposed restriction inherited by all descendants.
         const repoWrite = usesRepository(args);
-        if (!org.inChiefChat || args.members || args.scopeDir || args.followUp!==undefined) deny('自己接手时只传 text、resource 和 repoWrite');
-        const task=store.createTask({waveId,projectId,assignee:actor.agentId,
-          title:wave.goal,acceptanceCriteria:text,repoWrite,targetDir:args.repoWrite===true ? rootDir : null});
-        store.setSetting('chiefTask:'+task.taskId,true);
+        if (args.members || args.scopeDir || args.followUp!==undefined) deny('自己接手时只传 text、resource 和 repoWrite');
+        // Chief only coordinates unless it asks to write. Any other member writes in the project, under a lock.
+        const chief = actor.role==='chief';
+        // Work a member takes on for a peer helps the peer's goal. It does not decide the outcome of that goal.
+        const lateral = chat.contact && !chief;
+        const task=store.createTask({waveId,projectId,assignee:actor.agentId,title:chat.contact ? text : wave.goal,
+          acceptanceCriteria:text,repoWrite,targetDir:chief && args.repoWrite===true ? rootDir : null,...(lateral && {required:false})});
+        if (chief) store.setSetting('chiefTask:'+task.taskId,true);
+        if (chat.contact) store.setSetting('delegatedBy:'+task.taskId,org.messageAuthor(actor.agentId,waveId) ?? actor.agentId);
         if (resource) store.setSetting('resource:'+task.taskId,resource);
         return {taskIds:[task.taskId],members:[requireModel(org,actor)]};
       }
@@ -183,7 +194,7 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
           const {taskId} = store.createTask({waveId,projectId,assignee:m.id,title:goal,acceptanceCriteria:goal,
             repoWrite:usesRepository({...limits,scopeDir:undefined},m.repoWrite),required:false});
           if (previous) store.setSetting('previousDelivery:'+taskId,previous);
-          store.setSetting('consult:'+taskId,{reviewer:members[i]});
+          store.setSetting('chatReview:'+taskId,true);
           store.appendEvent('org.review_requested',{waveId,taskId,...members[i]});
           return taskId;
         });
@@ -193,9 +204,8 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         const goal = m.text ?? text;
         const {taskId} = store.createTask({waveId,projectId,title:goal,assignee:m.id,acceptanceCriteria:goal,
           repoWrite:usesRepository(limits,m.repoWrite),targetDir:focus ?? null});
-        // Chat delegations normally have no parent task. Keep the actual
-        // delegator so an unsuccessful report can be returned to it once.
-        if (org.inChiefChat) store.setSetting('delegatedBy:'+taskId,actor.agentId);
+        // Chat delegations have no parent task. Keep the actual delegator, who takes over what stops without a delivery.
+        store.setSetting('delegatedBy:'+taskId,actor.agentId);
         if (previous) store.setSetting('previousDelivery:'+taskId,previous);
         const device=m.resource??resource??(previous && requirement(store,previous.taskId));
         if (device) store.setSetting('resource:'+taskId,device);
@@ -204,5 +214,11 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
       });
       return {taskIds:tasks,members};
     }});
+  // Work taken on while reading messages joins a goal that may have no run of its own any more.
+  const waveId=chat.contact && !replayed && result.taskIds[0] ? store.getTask(result.taskIds[0])?.waveId : undefined;
+  if (waveId) store.onAfterCommit(()=>{
+    org.continueGoal(waveId,store.goalControl(waveId).revision);
+    org.notifyWaveWakeups();
+  });
   return {replayed,phase:'assigned',...result};
 }

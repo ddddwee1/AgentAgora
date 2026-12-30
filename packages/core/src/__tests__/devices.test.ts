@@ -65,17 +65,18 @@ it('keeps an unknown multi-card job protected across workspaces, aliases and res
   expect(other.resourceConflict(conflict,'x')).toBeUndefined();
 });
 
-it('retains the declared pair on report failure and reassignment',async()=>{
+it('retains the declared pair for a reply without a report and for its follow-up',async()=>{
   const {env,org,store,add}=fixture();
   add('a',{});
-  const seen:string[][]=[];
-  let id='',backup='';
+  const seen:string[][]=[], told:string[]=[];
+  let id='',next='';
   env.setTurnHandler(async t=>{
-    const member=t.hostSessionId.split(':')[1]!, task=org.getActiveExecutionContextForAgent(member)!.taskId;
-    const delegate=(agent:string,taskIds?:string[])=>collaborate(org,store.getPrincipal('a')!,'d'+agent,
-      {action:'delegate',required:true,agent,text:'test',repoWrite:false,...(taskIds?{taskIds}:{resources:['npu:1','npu:3']})}) as {taskIds:string[]};
-    if(member==='a'&&!id)id=delegate('b').taskIds[0]!;
-    else if(member==='a'&&!backup)backup=delegate('c',[id]).taskIds[0]!;
+    const member=t.hostSessionId.split(':')[1]!;
+    const delegate=(followUp?:string)=>collaborate(org,store.getPrincipal('a')!,'d'+(followUp??''),
+      {action:'delegate',required:true,agent:'b',text:'test',repoWrite:false,...(followUp?{followUp}:{resources:['npu:1','npu:3']})}) as {taskIds:string[]};
+    if(member==='a')told.push(t.prompt);
+    if(member==='a'&&!id)id=delegate().taskIds[0]!;
+    else if(member==='a'&&!next)next=delegate(id).taskIds[0]!;
     else if(member!=='a')seen.push(store.heldResources().map(d=>d.name));
     t.emit({type:'turn.completed',timestamp:1,hostSessionId:t.hostSessionId,turnId:t.turnId,
       finalText:member==='b'?'占用中':'ok。',report:member==='b'?undefined:{assessment:['passed']}});
@@ -84,4 +85,7 @@ it('retains the declared pair on report failure and reassignment',async()=>{
   expect(result.status).toBe('succeeded');
   const names=['npu-card-1','npu-card-3'];
   expect(seen).toEqual([names,names]);
+  // Without a report the reply still counts, for review: the owner hears so.
+  expect(told[1]).toContain('"implicit":true');
+  expect(org.buildWorkspaceSnapshot().tasks.find(t=>t.taskId===id)).toMatchObject({status:'succeeded',implicit:true,assessment:['unverified']});
 });

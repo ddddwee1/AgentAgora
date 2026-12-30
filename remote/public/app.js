@@ -1119,12 +1119,10 @@ function goalCard(g, tasks, work) {
   const tone = g.label === '失败' ? 'danger' : g.exceptions || ['待处理', '有例外'].includes(g.label) ? 'warn' : g.open && g.active ? 'good' : '';
   let at = g.updated;
   for (const t of tasks) if (t.waveId === g.waveId) at = Math.max(at, liveOf(t)?.at ?? 0);
-  const notes = [g.history, g.exceptions && g.exceptions + ' 份验收有例外'].filter(Boolean).join(' · ');
   return keyed('goal', div('goalCard',
     div('goalHead', tag(g.label, tone), gap(), el('small', '', '用时 ' + span((g.open ? Date.now() : g.updated) - g.started))),
     root ? button(g.title, () => openTask(root), 'goalTitle') : el('h3', 'goalTitle', g.title),
     ...goalBar(goalParts(g, work)),
-    notes && el('small', 'goalNotes', notes),
     div('goalFoot', g.open && el('small', '', ago(at) + '更新'), gap(), cancelGoalButton(g, 'link danger'), button('全部任务 ›', () => showTasks(), 'link'))));
 }
 function workLink(t) {
@@ -1259,8 +1257,7 @@ function showReport(task, back) {
 }
 function reportPage(r, back) {
   openPage({ title: '任务交付', cls: 'sheet', back, body: [
-    p([r.assignee && name(r.assignee), r.version].filter(Boolean).join(' · '), 'muted'), r.deliveryLabel && p(r.deliveryLabel), markdown(r.evidence || '暂无正文', true),
-    r.review && el('h3', '', '验收意见'), r.review && markdown(r.review)] });
+    p([r.assignee && name(r.assignee), r.version].filter(Boolean).join(' · '), 'muted'), r.deliveryLabel && p(r.deliveryLabel), markdown(r.evidence || '暂无正文', true)] });
 }
 
 /** An open task follows the state. `back` leads to the page that it was opened from. */
@@ -1293,7 +1290,7 @@ function taskPage(task, back) {
   const command = (label, verb, cls) => confirmBtn(label, label, task.title, () => action([verb, task.taskId]), cls, undefined, label);
   const fact = (label, value) => value && keyed(label, div('fact', el('dt', '', label), el('dd', '', value)));
   const alert = (text, tone) => text && keyed(tone + text, div('alert ' + tone, icon('alert'), el('span', '', text)));
-  const linked = [['上级任务', task.parentTaskId], ['上次交付', task.followUp], ['后续任务', task.replacedBy],
+  const linked = [['上级任务', task.parentTaskId], ['上次交付', task.followUp],
     ...(state.tasks ?? []).filter((t) => t.parentTaskId === task.taskId).map((t) => ['子任务', t.taskId])]
     .map(([label, id]) => [label, taskById(id)]).filter(([, t]) => t);
   return present([
@@ -1315,7 +1312,6 @@ function taskPage(task, back) {
       fact('委派人', task.requestedBy && name(task.requestedBy)),
       fact('本轮用时', live && span(Date.now() - live.since)),
       fact('交付', task.deliveryLabel),
-      fact('换引擎', task.engineSwitch && task.engineSwitch.from + ' → ' + task.engineSwitch.to + ' · 原引擎因 cyber_policy 中止'),
       fact('改动', task.fileCount != null && '可识别 ' + task.fileCount + ' 个文件'),
       fact('写入范围', task.repoWrite === false && '不改本地仓库 · 独立临时目录'),
       fact('进度交接', [task.coordination?.progress,task.coordination?.recipient,task.coordination?.decisionBy].filter(Boolean).join(' · ')),
@@ -1323,8 +1319,6 @@ function taskPage(task, back) {
       fact('等待指示',task.coordination?.wakeBy),fact('活动核对',task.coordination?.activity),
       fact('异常已通知',task.coordination?.notified),
       fact('资源', task.resource && [task.resource.names?.join('、') ?? task.resource.name, task.resource.access === 'shared' ? '共享' : '独占', task.resource.held ? '占用中' : '未占用'].join(' · ')),
-      fact('本地复审', task.localPassed ? '本地已通过，仍有未验证项' : task.coverageLocal ? '本地问题已关闭，整体验收见后续报告' : ''),
-      fact(task.interrupted ? '补交依据' : '复审依据', task.coverageReason),
       fact('编号', el('code', '', task.taskId + ' · ' + task.waveId)),
     ]))),
     usageView(task.progress),
@@ -1423,7 +1417,7 @@ function executionBoard(goal,rows) {
     div('execMetrics',metric(goal.delivered+' / '+goal.total,'已交付'),metric(goal.active,'活跃成员'),
       metric(goal.waiting,'等待任务'),metric(span((goal.open?Date.now():goal.updated)-goal.started),'用时')),
     captureSummary(goal.capture),
-    goal.exceptions>0&&p('验收仍有 '+goal.exceptions+' 项例外','warn'),
+    goal.exceptions&&p('交付的验收结论有例外','warn'),
     goal.attention.length>0&&div('execAttention',el('b','','待处理'),
       ...goal.attention.map(id=>button(briefTitle(taskById(id)?.title||id),()=>focusExecution(id),'link'))));
   const nodes=items.map(({task:t,depth,waits})=>{
@@ -1601,7 +1595,6 @@ function memberCard(m) {
     pressable('memberModel', change, el('span', 'engine ' + profileOf(m.engineKind), ENGINE_NAME[m.engineKind] ?? m.engineKind),
       el('b', '', m.model ? modelName(m) : '尚未载入'), m.effort && effort(m.effort), m.pending && tag('下轮生效', 'warn'), icon('updown')),
     m.hold && p(m.hold.message, 'warn'),
-    m.standInFor && p('暂代 ' + m.standInFor + '，原引擎因 cyber_policy 中止，目标结束后恢复。', 'muted small'),
     el('details', 'moreInfo', el('summary', '', '配置详情'), el('dl', 'facts', ...[
       ['请求', m.requestedModel || '沿用工作区配置'], ['绑定', m.model || '尚未载入'], ['引擎确认', m.confirmedModel || '暂无确认']]
       .map(([label, value]) => div('fact', el('dt', '', label), el('dd', '', el('code', '', value))))))));
@@ -1756,7 +1749,7 @@ function modelForm(id, profile = false, back) {
   }
   openPage({
     title: profile ? '编辑预设 · ' + ROLE_NAME[id] : '更换型号 · ' + name(id), back, body: [
-      p(refusal ? (off ? '目前已关闭。' : '') + 'Codex 因 cyber_policy 中止任务时，由这里的引擎接手，目标结束后恢复原引擎。' : profile ? '预设会写入工作区配置。成员独立设置优先。' : '保存后对下一轮生效，当前执行不会中断。', 'muted'),
+      p(refusal ? (off ? '目前已关闭。' : '') + 'Codex 因 cyber_policy 中止任务时，成员改用这里的引擎继续，此后一直使用，直到为它另选型号。' : profile ? '预设会写入工作区配置。成员独立设置优先。' : '保存后对下一轮生效，当前执行不会中断。', 'muted'),
       div('field', '引擎', adapter),
       div('modelChoices', div('row', '模型', gap(), filter, manual, refresh), find, div('pick', model, icon('updown')), custom, status),
       div('field', '思考强度', levels, unsupported), preview,

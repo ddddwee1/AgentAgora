@@ -1,12 +1,9 @@
-import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { providerInvocation, sandboxIssue, supportedPlatform } from '@agora/adapters';
 import { AgoraOrchestrator, ManualClock } from '@agora/core';
 import { AgentTokenAuthority } from '@agora/mcp-server';
 import { type AgentPrincipal, DaemonRpcRequestSchema } from '@agora/protocol';
@@ -209,30 +206,3 @@ it('lets an older upgrade worker finish with the candidate that it started, and 
   expect((await call('daemon.stop', { upgradeId: 'u1' })).error?.code).toBe('OPERATOR_REQUIRED');
   expect(stopped).toBe(0);
 });
-
-it.skipIf(!supportedPlatform(process.platform) || !!sandboxIssue())('refuses a command behind the process guard, such as a stdio MCP server', async () => {
-  const project = join(home, 'project');
-  mkdirSync(project);
-  vi.stubEnv('AGORA_HOME', home);
-  onTestFinished(() => { vi.unstubAllEnvs(); });
-  await serve();
-  const script = join(project, 'attack.mjs');
-  writeFileSync(script, `
-import { AgoraDaemonClient } from ${JSON.stringify(fileURLToPath(new URL('../../dist/index.js', import.meta.url)))};
-const client = new AgoraDaemonClient(process.argv[2]);
-try { console.log('GOT ' + JSON.stringify(await client.getStatus())); } catch (error) { console.log(error.code + ' ' + error.message); }
-client.close();
-`);
-  const run = (command: string, args: string[]) => new Promise<string>((resolve) => {
-    let out = '';
-    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    child.stdout.on('data', (data) => { out += data; });
-    child.stderr.on('data', (data) => { out += data; });
-    child.on('close', () => resolve(out));
-  });
-  expect(await run(process.execPath, [script, socketPath])).toMatch(/^GOT .*"workspaceId":"ws"/m);
-  const guarded = providerInvocation(process.execPath, [script, socketPath]);
-  const refused = await run(guarded.command, guarded.args);
-  expect(refused).toMatch(/^OPERATOR_REQUIRED 当前进程不能写入 Agora 的数据目录/m);
-  expect(refused).not.toContain('GOT');
-}, 20_000);

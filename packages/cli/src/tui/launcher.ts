@@ -56,7 +56,6 @@ export function classifyTuiEventRefresh(eventType: string): 'snapshot' | 'none' 
     ['task.job','task.checkpoint','task.pause_notice','task.failure_notice','task.inactive','task.message'].includes(eventType) ||
     eventType === 'turn.message_final' ||
     eventType === 'task.checked' ||
-    eventType === 'task.evidence_linked' ||
     eventType === 'wave.status_changed' ||
     eventType === 'wave.control' ||
     eventType === 'wave.control_report' ||

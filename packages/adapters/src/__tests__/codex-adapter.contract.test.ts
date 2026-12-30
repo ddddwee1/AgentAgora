@@ -3,7 +3,7 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { CodexAppServerAdapter } from '../codex/codex-adapter.js';
 import { AdapterCapabilityError, IsolationRequirementError, type SteerTurnOptions } from '../contract.js';
 import type { JsonObject } from '../json-rpc-stdio.js';
-import { createFakeSpawn, type FakeServerConnection, guarded, threadReply } from './fake-stdio-process.js';
+import { createFakeSpawn, type FakeServerConnection, threadReply } from './fake-stdio-process.js';
 
 function makePrincipal(cwd = '/tmp/proj-a'): AgentPrincipal {
   return {
@@ -252,7 +252,7 @@ describe('CodexAppServerAdapter contract tests', () => {
     expect((threadStart?.params as Record<string, unknown>)?.config).toEqual({
       mcp_servers: {
         agora: {
-          ...guarded('node', 'mcp.js'),
+          command: 'node', args: ['mcp.js'],
           env: { AGORA_AGENT_TOKEN: 'tok-123' },
         },
       },

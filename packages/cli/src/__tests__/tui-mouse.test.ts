@@ -605,18 +605,16 @@ describe('interactive model selection', () => {
     await t.click('保存设置');
     expect(t.send).toHaveBeenLastCalledWith('/model set cyberPolicy agy-acp gemini-4-neon-xhigh --effort xhigh', 'chief');
   });
-  it('names the engine that a member and a task ended up with', async () => {
-    const t = await terminal();
-    t.store.mergeAuthoritativeSnapshot({ ...t.snapshot, models: [{ agentId: 'chief', engineKind: 'agy-acp', model: 'gemini-4-neon-xhigh', effort: 'xhigh',
-      standInFor: 'codex-app-server/gpt-6.2-sol', pending: false }], tasks: [{ taskId: 't1', waveId: 'w', workspaceId: 'demo', projectId: 'main',
-      title: 'check the kernel', assignee: 'chief', required: true, acceptanceCriteria: 'ok', status: 'succeeded', revision: 1, createdAt: 1, updatedAt: 1,
-      engineSwitch: { from: 'codex-app-server/gpt-6.2-sol', to: 'agy-acp/gemini-4-neon-xhigh' } }] });
-    await t.type('3');
-    expect(t.frame().join('\n')).toContain('暂代      codex-app-server/gpt-6.2-sol · 目标结束后恢复');
-    await t.type('2');
-    await t.type('\r');
-    expect(t.frame().join('\n')).toContain('换引擎  codex-app-server/gpt-6.2-sol → agy-acp/gemini-4-neon-xhigh');
-  });
+});
+
+it('marks a delivery without a report for review in the task panel', async () => {
+  const t = await terminal();
+  t.store.mergeAuthoritativeSnapshot({ ...t.snapshot, tasks: [{ taskId: 't1', waveId: 'w', workspaceId: 'demo', projectId: 'main',
+    title: 'check the kernel', assignee: 'chief', required: true, acceptanceCriteria: 'ok', status: 'succeeded', revision: 1, createdAt: 1, updatedAt: 1,
+    deliveryState: 'delivered', implicit: true, assessment: ['unverified'] }] });
+  await t.type('2');
+  await t.type('\r');
+  expect(t.frame().join('\n')).toContain('未提交报告 · 待复核');
 });
 
 it('keeps the user decision visible and opens the original report by mouse or key', async () => {
@@ -635,13 +633,13 @@ it('keeps the user decision visible and opens the original report by mouse or ke
 
 it('folds each wave receipt without folding other notices or losing long bodies in the web feed', async () => {
   const t=await terminal();
-  const text='失败 · 2 项中止待补交 · wave-example\n首份报告\n'+'内容\n'.repeat(240)+'最后一份报告';
+  const text='失败 · 必需任务未交付 · wave-example\n首份报告\n'+'内容\n'.repeat(240)+'最后一份报告';
   t.store.note('chief','普通错误提示');
   t.store.note('chief',text,true);
   await delay(100);
   await t.settle();
   expect(t.frame().join('')).toContain('普通错误提示');
-  expect(t.frame().join('')).toContain('失败 · 2 项中止待补交');
+  expect(t.frame().join('')).toContain('失败 · 必需任务未交付');
   expect(t.frame().join('')).not.toContain('首份报告');
   await t.click('o 全文');
   expect(t.frame().join('')).toContain('首份报告');
@@ -654,7 +652,7 @@ it('folds each wave receipt without folding other notices or losing long bodies 
   expect(t.store.getViewState().focusedLines.join('')).not.toContain('首份报告');
   await delay(60);
   await t.settle();
-  await t.click('2 项中止待补交');
+  await t.click('必需任务未交付');
   expect(t.frame().join('')).toContain('首份报告');
   expect(t.frame().join('')).not.toContain('另一份报告');
   expect(planPreview('[NOTE] 失败 · wave-123\n历史回执')).toContain('执行详情');

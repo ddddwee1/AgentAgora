@@ -5,7 +5,6 @@ import type { DirectoryWriteLockManager } from '../locks/directory-write-lock.js
 import { checkpoint, parkCheckpoint } from '../runtime/checkpoints.js';
 import { reconcileJobs } from '../runtime/jobs.js';
 import { userPaused } from '../runtime/goal-control.js';
-import { returnStoppedHelper } from '../waitgroup/waitgroup-engine.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { conflict, fields, required } from '../support.js';
 

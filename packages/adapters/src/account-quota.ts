@@ -5,15 +5,13 @@ import { AccountQuotaSchema, type AccountQuota, type ProductionEngineKind } from
 import { claudeEnvironment } from './claude/claude-event-mapper.js';
 import { AdapterRpcError } from './contract.js';
 import { JsonRpcStdioTransport, type JsonObject, type SpawnFunction } from './json-rpc-stdio.js';
-import { providerInvocation } from './process-guard.js';
 import { quotaSnapshot } from './quota-windows.js';
 
 const run = promisify(execFile);
 const unsupported = Symbol('unsupported');
 
 async function agy(args: string[], signal: AbortSignal) {
-  const cmd = providerInvocation('agy', args, { endWithGuard: true });
-  const { stdout, stderr } = await run(cmd.command, cmd.args, {
+  const { stdout, stderr } = await run('agy', args, {
     cwd: homedir(), encoding: 'utf8', env: { ...process.env, NO_COLOR: '1' },
     signal, killSignal: 'SIGKILL', maxBuffer: 512 * 1024,
   });

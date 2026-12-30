@@ -11,7 +11,6 @@ import { workspaceModels } from './org/models.js';
 import { MAX_YAML_ALIAS_COUNT, isPlainRecord, readOwnValue } from './org/yaml-config.js';
 import { AgoraOrchestrator, type AgoraOrchestratorOptions } from './orchestrator.js';
 import { sessionStartFailure } from './runtime/dispatch.js';
-import { goalDirective } from './runtime/goal-control.js';
 import { turnFailure } from './runtime/turn-stream.js';
 import { fields, invalid, trimMessage, validName } from './support.js';
 
@@ -115,14 +114,11 @@ export interface Submission {
   repoWrite?: boolean;
 }
 
-export function submissionControl(input: Submission) {
-  return input.repoWrite === false || typeof input.text !== 'string' ? undefined : goalDirective(input.text);
-}
 
 export class UserWorkspace {
   private readonly launches = new Map<string, Promise<unknown>>();
   constructor(private readonly org: Pick<AgoraOrchestrator,
-    'store' | 'workspaceId' | 'models' | 'converse' | 'isAgentBusy' | 'intervene' | 'runWave' | 'controlGoal'>) {}
+    'store' | 'workspaceId' | 'models' | 'converse' | 'hasTurn' | 'intervene' | 'runWave' | 'controlGoal'>) {}
 
   async submit(actor: ActorKey, commandId: string, input: Submission): Promise<unknown> {
     try {
@@ -139,10 +135,6 @@ export class UserWorkspace {
     const { store } = org;
     let text = trimMessage(input.text);
     if (!text) invalid('EMPTY_GOAL', 'Enter a goal or message');
-    // Handle explicit instructions to Chief before the busy-member path.
-    // A user can pause an older goal while Chief has a turn of its own.
-    const directive = submissionControl(input);
-    if (directive) return org.controlGoal(actor,commandId,directive,text);
     const request = {actorKey:actor,commandId,commandType:'workspace.submit',payload:input};
     // Replays must keep the original decision even if the recipient is now idle.
     const prior = store.lookupIdempotentCommand<string | {waveId?:string; reply?:unknown}>(request);
@@ -167,38 +159,41 @@ export class UserWorkspace {
       recipient = matches[0]!;
       text = trimMessage(addressed[2]!);
     }
-    if (recipient!==chief || org.isAgentBusy(recipient.agentId)) {
+    // A member with a turn under way hears the words in that turn, or in its next one. Any other talks in its own session.
+    if (org.hasTurn(recipient.agentId)) {
       if (input.repoWrite === false) invalid('MEMBER_BUSY', '成员正在执行任务，请稍后发起受限任务');
       store.executeIdempotentCommand({...request, handler: () => ({})});
       const reply = await org.intervene(actor, recipient.agentId, text);
       store.updateIdempotentCommandResponse(actor,commandId,{reply});
       return reply;
     }
+    const scopeId = recipient.role === 'chief' ? 'root' : 'project:' + recipient.projectId;
+    const to = formatAgentActorKey(recipient.agentId);
     if (input.repoWrite === false) {
       const { result: waveId } = store.executeIdempotentCommand({...request, handler: () => {
         const { waveId } = store.createWave({ goal: text });
-        store.appendChannelMessage({ scopeId:'root', fromActor:actor, toActor:formatAgentActorKey(chief.agentId), body:text, metadata:{ waveId } });
+        store.appendChannelMessage({ scopeId, fromActor:actor, toActor:to, body:text, metadata:{ waveId } });
         const task = store.createTask({ waveId, projectId:store.project.projectId, title:text, acceptanceCriteria:text,
-          assignee:chief.agentId, targetDir:null, repoWrite:false });
-        store.setSetting('chiefTask:' + task.taskId, true);
+          assignee:recipient.agentId, targetDir:null, repoWrite:false });
+        if (recipient === chief) store.setSetting('chiefTask:' + task.taskId, true);
         return waveId;
       }});
       return this.run(waveId);
     }
-    const blocked = org.models.holds.find(h => h.agentId === chief.agentId);
+    const blocked = org.models.holds.find(h => h.agentId === recipient.agentId);
     if (blocked) return { modelRequests: [blocked], exitCode: 2 };
     // Reserve the same durable command receipt before contacting the provider.
     const {result} = store.executeIdempotentCommand({...request,handler:()=>{
-      store.appendChannelMessage({scopeId:'root',fromActor:actor,toActor:formatAgentActorKey(chief.agentId),body:text});
+      store.appendChannelMessage({scopeId,fromActor:actor,toActor:to,body:text});
       return {waveId:'wave-'+randomUUID()};
     }});
     try {
-      const { terminalEvent: ev, waveId } = await org.converse(chief.agentId,text,result.waveId,actor);
+      const { terminalEvent: ev, waveId } = await org.converse(recipient.agentId,text,result.waveId,actor);
       const answer = 'finalText' in ev ? ev.finalText ?? '' : '';
-      const hold = org.models.holds.find(h => h.agentId === chief.agentId);
-      if (answer) store.appendChannelMessage({ scopeId:'root',fromActor:formatAgentActorKey(chief.agentId),toActor:actor,body:answer });
+      const hold = org.models.holds.find(h => h.agentId === recipient.agentId);
+      if (answer) store.appendChannelMessage({ scopeId,fromActor:to,toActor:actor,body:answer });
       if (waveId) {
-        if (hold) org.models.block(chief.agentId,waveId,hold.reason);
+        if (hold) org.models.block(recipient.agentId,waveId,hold.reason);
         return this.run(waveId);
       }
       const reply = {answer,status:ev.type,turnError:turnFailure(ev),...(hold ? {modelRequests:[hold]} : {}),
@@ -238,10 +233,9 @@ export class UserWorkspace {
       return { ...fields(t, 'taskId', 'title', 'assignee', 'status'),
         ...(parentTaskId ? { parentTaskId } : {}),
         ...(!t.required ? { optional: true } : {}),
-        version: a?.versionRef, evidence: a?.evidence, verdict, ...delivery, review: a?.verdictNote,
+        version: a?.versionRef, evidence: a?.evidence, verdict, ...delivery,
         turnError: t.status === 'failed' ? store.getSetting<string>('turnError:' + t.taskId) : undefined,
-        startupError: t.status === 'failed' ? store.getSetting<string>('startupError:' + t.taskId) : undefined,
-        engineSwitch: store.getSetting('engineSwitch:' + t.taskId) };
+        startupError: t.status === 'failed' ? store.getSetting<string>('startupError:' + t.taskId) : undefined };
     });
     return { ...summary, ...(store.goalControl(waveId).paused && summary.exitCode===2 && {goalPaused:true}), deliveries };
   }

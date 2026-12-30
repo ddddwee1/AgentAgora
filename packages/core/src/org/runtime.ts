@@ -7,8 +7,6 @@ export interface AgentRuntimeBinding {
   readonly userSelected?: boolean;
   /** The model comes from an explicit choice for this member. It stays in the database and never enters the configuration file. */
   readonly runtimeOverride?: boolean;
-  /** Codex refused this member's work (`cyber_policy`): another engine stands in until the goal ends. `own` is what the member returns to. */
-  readonly standIn?: { readonly waveId: string; readonly own: Pick<AgentRuntimeBinding, 'engineKind' | 'model' | 'effort'> };
   readonly modelInput?: ModelInput;
   readonly engineKind: EngineKind;
   readonly model?: string;

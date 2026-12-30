@@ -23,7 +23,8 @@ export function narrowScope(roots: readonly string[], path: string) {
  * everybody else, runs tests there and leaves the changes to the member that holds the lock.
  */
 export function givesOpinion(store: Pick<WorkspaceStateStore, 'getSetting'>, {taskId, helper}: Pick<StoredTask, 'taskId' | 'helper'>) {
-  return helper?.action === 'review' || !!store.getSetting('consult:' + taskId);
+  // Asked for in a conversation, a review is one from the start, although it has no owner before the turn ends.
+  return helper?.action === 'review' || !!store.getSetting('chatReview:' + taskId);
 }
 
 export function writeRoot(principal: AgentPrincipal, task: StoredTask) {

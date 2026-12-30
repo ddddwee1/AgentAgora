@@ -30,8 +30,6 @@ export const MemberModelSchema = z.object({
   model: z.string().optional(),
   effort: z.string().optional(),
   pending: z.boolean(),
-  /** The member's own engine and model, while another engine stands in for it after a `cyber_policy` refusal. */
-  standInFor: z.string().optional(),
   hold: ModelHoldSchema.optional(),
 });
 export type MemberModel = z.infer<typeof MemberModelSchema>;
@@ -140,12 +138,6 @@ export const WaveRunSummarySchema = z.object({
   pendingReconciliations: z.array(z.string()).default([]),
   modelRequests: z.array(ModelHoldSchema).optional(),
   assessment: TaskSchema.shape.assessment,
-  exceptions: z.array(z.string()).optional(),
-  interruptions: z.object({
-    total: z.number().int().nonnegative(),
-    covered: z.number().int().nonnegative(),
-    unresolved: z.array(z.string()),
-  }).optional(),
   totalTurnsUsed: z.number().int().nonnegative(),
   activeDurationMs: z.number().int().nonnegative(),
 });

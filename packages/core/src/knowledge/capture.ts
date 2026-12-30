@@ -127,7 +127,7 @@ export class KnowledgeCapture {
       this.schedule();
       return;
     }
-    if(org.inChiefChat || org.isAgentBusy('chief') || org.models.holds.some(m=>m.agentId==='chief') ||
+    if(org.inChat('chief') || org.isAgentBusy('chief') || org.models.holds.some(m=>m.agentId==='chief') ||
         scheduler.hasActiveExecution('interaction')) {this.schedule(4000);return;}
     const leaseId=org.workspaceId+':knowledge-'+randomUUID();
     if(!scheduler.canReserveResidentSlot(leaseId) || !scheduler.tryAcquireSlot({pool:'execution',leaseId})) {

@@ -86,6 +86,9 @@ test('both reset modes, notes bound to the project, stale callers and restore wi
   const first=apply(initial,'reset','--keep-config');
   assert.deepEqual(apply(initial,'reset','--keep-config'),first);
   assert.deepEqual(goals(db),[]);
+  // The new session keeps its boundary, whatever the version of the package: no later release may read it as foreign.
+  const era=withDb(db,d=>d.prepare("SELECT value FROM workspace_settings WHERE key='session.era'").get()?.value);
+  assert.equal(era,JSON.stringify((await import('../packages/core/dist/session.js')).ARCHIVE_BEFORE));
   assert.equal(call('kb','show','manual').content,seed.content);
   assert.equal(call('kb').cache.privateEntries,1);
   const second=apply(plan('reset'),'reset');

@@ -16,8 +16,9 @@ describe('inbox', () => {
       });
 
       // 1) Atomic same-transaction write of channel message + queued inbox delivery for the addressed member only
-      const sent = await env.orch.intervene('user:op', 'w1', 'keep-tests');
-      expect(sent.status).toBe('next_turn');
+      const { message: sent } = env.orch.sendChannelMessage({ fromActor: 'user:op', toAgentId: 'w1', scopeId: 'project:main',
+        body: '[human_override] keep-tests', targetTaskId: task.taskId });
+      expect(sent.metadata).toMatchObject({ targetTask: task.taskId });
       expect(env.orch.store.getInboxDelivery(sent.messageId, 'w1')).toMatchObject({
         messageId: sent.messageId, recipientAgentId: 'w1', generation: 1, scope: 'project:main', status: 'queued', turnLease: null,
       });
@@ -82,7 +83,7 @@ describe('inbox', () => {
       expect(r2.orch.store.getInboxDelivery(sent.messageId, 'w1')?.status).toBe('unknown');
 
       // 6) Generation isolation: bump w1 generation from 1 -> 2; gen=1 message MUST NOT be delivered to gen=2!
-      const staleMsg = await r2.orch.intervene('user:op', 'w1', 'gen-1-only');
+      const { message: staleMsg } = r2.orch.sendChannelMessage({ fromActor: 'user:op', toAgentId: 'w1', scopeId: 'project:main', body: 'gen-1-only' });
       expect(r2.orch.store.getInboxDelivery(staleMsg.messageId, 'w1')?.generation).toBe(1);
       r2.orch.store.bumpPrincipalGeneration('w1');
       expect(r2.orch.store.getPrincipal('w1')?.generation).toBe(2);
@@ -92,7 +93,7 @@ describe('inbox', () => {
       });
       await r2.orch.dispatchTaskAttempt(task2.taskId, { prompt: 'gen2-prompt' });
       expect(seenPrompts.at(-1)).not.toContain('gen-1-only');
-      expect(r2.orch.store.getInboxDelivery(staleMsg.messageId, 'w1')?.status).toBe('unknown');
+      expect(r2.orch.store.getInboxDelivery(staleMsg.messageId, 'w1')?.status).toBe('queued');
 
       // 7) Scope isolation: Chief reads the council in a council turn, and never a member's project channel.
       r2.orch.store.enqueueInboxDelivery({

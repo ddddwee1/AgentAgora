@@ -53,9 +53,19 @@ it('delivers an addressed request to a busy member at once',async()=>{
   expect(env.org.store.listWaves()).toHaveLength(1);
 });
 
-it('keeps a contact for the named member’s queued task',async()=>{
+it('talks with an idle member in its own session, also while it has a task queued',async()=>{
   const {env}=setup();
   const ws=new UserWorkspace(env.org);
-  await expect(ws.submit('user:cli','idle',{text:'@named 看看日志'})).resolves.toMatchObject({agentId:'named',status:'next_turn'});
+  const prompts:string[]=[];
+  env.setTurnHandler(async t=>{
+    prompts.push(t.hostSessionId+' '+t.prompt);
+    t.emit({type:'turn.completed',hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:1,finalText:'日志里没有错误'});
+  });
+  await expect(ws.submit('user:cli','idle',{text:'@named 看看日志'})).resolves.toMatchObject({answer:'日志里没有错误',status:'turn.completed'});
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]).toMatch(/^\S+:named \[CHAT\] /);
+  expect(prompts[0]).toContain('看看日志');
+  // Talking creates no goal. The queued task waits for its own turn.
   expect(env.org.store.listWaves()).toHaveLength(1);
+  expect(env.org.store.listChannelMessages('project:main').map(m=>m.body)).toEqual(['看看日志','日志里没有错误']);
 });

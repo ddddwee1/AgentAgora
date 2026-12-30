@@ -7,12 +7,12 @@ import type { ActorKey, ConcurrencyConfig, DaemonRpcRequest } from '@agora/proto
 import { AccountQuotaSchema, DaemonRpcRequestSchema, formatUserActorKey, ProductionEngineKindSchema,
   type AccountQuota, type ProductionEngineKind } from '@agora/protocol';
 import {
-  type AgoraOrchestrator, UserWorkspace, EntityNotFoundError, goalDirective, submissionControl,
+  type AgoraOrchestrator, UserWorkspace, EntityNotFoundError,
   GlobalDirectoryLockCoordinator, TurnScheduler,
 } from '@agora/core';
 import { AgentTokenAuthority, createStdioMcpServerSpec, RoleScopedMcpRouter } from '@agora/mcp-server';
 import { hasProof, newChallenge, prepareProofs, withdrawProof } from './operator-proof.js';
-import { routeWorkspace, workspaceSubmission } from './workspace-routes.js';
+import { routeWorkspace } from './workspace-routes.js';
 
 /** A connection may operate the daemon only after it has proved that it does not run behind the process guard. */
 type Peer = { operator: boolean; challenge?: string; socket:Socket; attached?:string; scopes:Map<string,string> };
@@ -450,12 +450,9 @@ export class AgoraDaemonServer {
       const busy = (message: string) => { throw Object.assign(new Error(message), { code: 'NOT_ACCEPTED', statusCode: 503 }); };
       if (this.staged && req.method !== 'workspace.snapshot') busy('新版本正在自检，请稍后重试');
       if (this.drainId) {
-        // Never start a model during drain. Only accept a complete user control
-        // request, plus the connection/receipt operations needed to deliver it.
-        const directive=req.method==='workspace.submit' && typeof p.text==='string' ?
-          submissionControl(workspaceSubmission(p)) :
-          req.method==='workspace.message' && p.agentId==='chief' && typeof p.text==='string' ? goalDirective(p.text) : undefined;
-        const op=req.method==='wave.control'?p.action:directive?.action;
+        // Never start a model during drain. Only accept a user's goal control,
+        // plus the connection/receipt operations needed to deliver it.
+        const op=req.method==='wave.control'?p.action:undefined;
         const opening=req.method==='workspace.open' && this.workspaces.has(workspaceId);
         if (!opening && op!=='pause' && op!=='status' && !['workspace.snapshot','workspace.attach','workspace.status','workspace.events_page',
           'remote.receipt','wave.summary','wave.cancel','task.pause','task.cancel','user_input.answer','mcp.tools_call','mcp.tools_list'].includes(req.method))

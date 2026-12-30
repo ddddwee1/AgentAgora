@@ -76,7 +76,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
       await expect(captures(chief)).rejects.toMatchObject({statusCode:403});
       expect(actions(chief)).not.toContain('status');
       await expect(call({action:'status'})).rejects.toMatchObject({statusCode:403});
-      const chat=vi.spyOn(org,'inChiefChat','get').mockReturnValue(true);
+      const chat=vi.spyOn(org,'chatOf').mockImplementation(id=>id==='chief'?{goal:'',actor:'user:cli'}:undefined);
       expect(actions(chief)).toContain('status');
       await expect(captures(chief)).resolves.toEqual({captures:[]});
       await expect(captures(chief,21)).rejects.toMatchObject({statusCode:403});
@@ -104,7 +104,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
         requests:[{action:'push',phase:'preview',count:1}]});
       for(const value of ['private example body','confirm',pending.op,token,'127.0.0.1']) expect(JSON.stringify(info)).not.toContain(value);
       expect(network).not.toHaveBeenCalled();
-      chat.mockReturnValue(false);
+      chat.mockReturnValue(undefined);
       await expect(call({action:'status'})).rejects.toMatchObject({statusCode:403});
     } finally {await org.shutdown();}
   });
@@ -195,8 +195,7 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     expect(() => router.callTool(chiefTok,'agora_board',{action:'publish_contract'})).toThrow();
     // Outside a task only Chief hands out work.
     expect(() => router.callTool(w1Tok,'agora_collaborate',{action:'review',agent:'w2',text:'look'})).toThrow(PolicyForbiddenError);
-    expect(() => router.callTool(chiefTok,'agora_board',{action:'typo',itemId:'accidental'})).toThrow();
-    expect(orch.store.getBoardItem('council','accidental')).toBeNull();
+    expect(() => router.callTool(chiefTok,'agora_board',{action:'typo',artifact:'accidental.md'})).toThrow();
     expect(() => router.authenticate(`${w1Tok}tampered`)).toThrow();
 
     const chiefTools = router.listToolsForToken(chiefTok).map((t) => t.name);
@@ -216,32 +215,10 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     expect(()=>router.callTool(w1Tok,'agora_context',{view:'roster',evidenceRef:'x'})).toThrow();
     expect(()=>router.callTool(w1Tok,'agora_context',{view:'everything'})).toThrow();
 
-    // Board writes return only a receipt and reject stale revisions. A member reads and writes the board of the directory.
-    expect(router.callTool(w1Tok,'agora_board',{action:'read'})).toMatchObject({indexOnly:true});
-    const write1 = router.callTool(w1Tok, 'agora_board', { action: 'write', itemId: 'item-1', content: { note: 'v1' }, revision:0, commandId: 'cmd-b1' });
-    expect(write1).toEqual({replayed:false,itemId:'item-1',revision:1,changed:['note']});
-    expect(orch.store.getBoardItem('project:main','item-1')).toMatchObject({revision:1});
-    const read = (itemId?: string) => router.callTool(w1Tok, 'agora_board', { action: 'read', itemId }) as { items: unknown[] };
-    router.callTool(w1Tok, 'agora_board', { action: 'write', itemId: 'other', revision:0, content: { old: 'x'.repeat(20000) } });
-    expect(read().items).toHaveLength(2);
-    expect(JSON.stringify(read()).length).toBeLessThan(500);
-    expect(read('item-1')).toMatchObject({content:{note:'v1'}});
-    expect(read('unknown').items).toEqual([]);
-    for (const action of ['read', 'write'])
-      expect(() => router.callTool(w1Tok, 'agora_board', { action, itemId: 'item-1', revision: 0, ...(action === 'write' && { content: { note: 'stale' } }) }))
-        .toThrow(/Revision conflict/i);
-    // A board is chosen by who asks, never named by the caller.
+    // Shared material is a document or a build file. There are no board items to read or write.
+    expect(() => router.callTool(w1Tok, 'agora_board', { action: 'read' })).toThrow(/artifact/);
+    expect(() => router.callTool(w1Tok, 'agora_board', { action: 'write', itemId: 'item-1', revision: 0, text: 'v1' })).toThrow(/不支持参数 itemId/);
     expect(() => router.callTool(w1Tok, 'agora_board', { action: 'read', scopeId: 'council' })).toThrow(/不支持参数 scopeId/);
-
-    const update = (args:Record<string,unknown>)=>router.callTool(w1Tok,'agora_board',{action:'write',itemId:'item-1',...args});
-    expect(()=>update({text:'missing revision'})).toThrow();
-    expect(()=>update({revision:1,text:'mixed',content:{note:'x'}})).toThrow();
-    expect(()=>update({revision:1,patch:{note:'x'}})).toThrow(/不支持参数 patch/);
-    expect(update({revision:1,text:'draft'})).toMatchObject({revision:2,changed:['text']});
-    expect(read('item-1')).toMatchObject({content:{note:'v1',text:'draft'}});
-    expect(update({revision:2,content:{body:'structured'}})).toMatchObject({revision:3});
-    expect(read('item-1')).not.toHaveProperty('content.text');
-    expect(read('item-1')).not.toHaveProperty('content.note');
 
     const before = orch.store.listChannelMessages().length;
     for (const args of [{agent:''},{agent:null},{agent:'nonexistent'},{agents:['w1']},{agentId:'w1'},{agent:'chief'}])
@@ -254,9 +231,8 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
     expect(delegate({repowrite:false})).toThrow(/是否想用 repoWrite/);
     expect(delegate({sandbox:'read-only'})).toThrow(/不支持参数 sandbox，可用参数 .*repoWrite/);
     expect(delegate({repoWrite:'false'})).toThrow(/repoWrite 应为 true 或 false/);
-    // A conversation from before an upgrade may still pass these. What they meant must not get lost.
-    expect(delegate({readOnly:true})).toThrow(/readOnly 已移除/);
-    expect(delegate({itemId:'plan'})).toThrow(/itemId 已移除。待审材料直接写进 text，或写明文件路径。本次调用未执行/);
+    expect(delegate({readOnly:true})).toThrow(/不支持参数 readOnly/);
+    expect(delegate({itemId:'plan'})).toThrow(/不支持参数 itemId.*本次调用未执行/);
     expect(orch.store.listTasks()).toEqual([]);
     expect(router.callTool(w1Tok,'agora_context',{view:'roster',evidenceRef:undefined})).toMatchObject(roster);
 
@@ -356,13 +332,9 @@ describe('Phase 2 @agora/mcp-server Role-Trimmed Catalog, Token Auth & Stdio JSO
 });
 
 it('derives the execution menu of a member from the rights of its task', () => {
-  for (const [profile,opinion] of [['task',false],['task',true],['consult',true]] as const) {
-    const menu=sessionCatalog('worker',profile,{configure:true,opinion});
+  for (const opinion of [false,true]) {
+    const menu=sessionCatalog('worker','task',{configure:true,opinion});
     expect(menu.map(t=>t.name)).not.toContain('agora_configure');
-    if (profile==='consult') {
-      expect(menu.map(t=>t.name)).toEqual(['agora_context','agora_collaborate']);
-      continue;
-    }
     const properties=menu.find(t=>t.name==='agora_collaborate')!.inputSchema.properties!;
     // Everybody can name a focus directory and an independently authored reference. A reviewer has no lock to share.
     expect(properties).toMatchObject({scopeDir:{type:'string'},reviewOf:{type:'string'}});

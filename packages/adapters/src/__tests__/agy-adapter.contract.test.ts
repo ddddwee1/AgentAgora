@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { AgyAcpAdapter } from '../agy/agy-adapter.js';
 import { createAgyUpdateTracker, mapAcpSessionUpdateToEvents } from '../agy/agy-event-mapper.js';
 import { AdapterCapabilityError } from '../contract.js';
-import { createFakeSpawn, guarded } from './fake-stdio-process.js';
+import { createFakeSpawn } from './fake-stdio-process.js';
 
 function makePrincipal(cwd = '/tmp/proj-b'): AgentPrincipal {
   return {
@@ -236,7 +236,7 @@ describe('AgyAcpAdapter contract tests', () => {
     const sessionNew = conn.received.find((m) => m.method === 'session/new');
     expect(sessionNew?.params).toEqual({
       cwd: '/tmp/proj-b',
-      mcpServers: [{ name: 'agora', ...guarded('node', 'mcp.js'), env: [{ name: 'AGORA_AGENT_TOKEN', value: 'tok-p2' }] }],
+      mcpServers: [{ name: 'agora', command: 'node', args: ['mcp.js'], env: [{ name: 'AGORA_AGENT_TOKEN', value: 'tok-p2' }] }],
       _meta: { antigravity: { systemPrompt: { append: 'Role: p2/w1-gemini' }, eagerMcpServers: ['agora'] } },
     });
 

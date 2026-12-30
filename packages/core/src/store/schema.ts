@@ -64,8 +64,7 @@ export const schema = {
   }),
   artifacts: table('artifact_id', {
     artifact_id: text, workspace_id: text, task_id: text, attempt_id: text, kind: text, version_ref: text,
-    evidence: optionalText, verdict: text, verdict_by: optionalText,
-    verdict_note: optionalText, created_at: integer,
+    evidence: optionalText, verdict: text, created_at: integer,
   }),
   execution_intents: table('intent_id', {
     intent_id: text, workspace_id: text, task_id: text, attempt_id: text, target_dir: optionalText,
@@ -90,10 +89,6 @@ export const schema = {
   channel_messages: table('message_id', {
     message_id: text, workspace_id: text, scope_id: text, from_actor: text, to_actor: optionalText, body: text,
     metadata_json: text, workspace_seq: integer, created_at: integer,
-  }),
-  board_items: table('scope_id, item_id', {
-    workspace_id: text, scope_id: text, item_id: text, content_json: text, revision: integer, updated_by: text,
-    updated_at: integer,
   }),
   idempotency_keys: table('actor_key, command_id', {
     workspace_id: text, actor_key: text, command_id: text, command_type: text, payload_hash: text,
@@ -127,6 +122,22 @@ export type Table = keyof typeof schema;
 
 export const ddl = Object.entries(schema).map(([name, { ddl }]) =>
   `CREATE TABLE IF NOT EXISTS ${name} (${ddl});`).join('\n');
+
+/**
+ * Releases of one session boundary share a file. A later one may add tables, which `ddl` creates, and columns, added
+ * here. A column that cannot be empty and has no default needs a new boundary instead.
+ */
+export function addMissingColumns(db: { exec(sql: string): void; prepare(sql: string): { all(): unknown[] } }) {
+  for (const [name, { columns }] of Object.entries(schema)) {
+    const present = new Set(db.prepare(`PRAGMA table_info(${name})`).all().map(row => (row as { name: string }).name));
+    for (const { name: column, type } of columns) {
+      if (present.has(column)) continue;
+      if (/NOT NULL/.test(type) && !/DEFAULT/.test(type))
+        throw new Error(`表 ${name} 缺少不能为空的列 ${column}，这一版需要声明新的会话归档界限`);
+      db.exec(`ALTER TABLE ${name} ADD COLUMN ${column} ${type}`);
+    }
+  }
+}
 
 export const indexes = `
   CREATE INDEX IF NOT EXISTS idx_events_task_page ON events(workspace_id,json_extract(payload_json,'$.taskId'),workspace_seq);

@@ -109,14 +109,10 @@ export function modelFailure(error: unknown): ModelHold['reason'] | undefined {
   if (/model.{0,90}(unavailable|not.?found|not.?supported|does not|invalid|unknown|not available|不可用)|(?:unknown|unsupported|invalid|no such) model|does not offer/i.test(text)) return 'unavailable';
 }
 
-const ended = new Set(['succeeded', 'partial_success', 'failed', 'cancelled']);
-
 /** What becomes of a task that Codex refused. */
 export interface Refusal {
   /** The task runs again, on the engine that the member has now. */
   readonly switched: boolean;
-  /** The owner of the task may give it to a member on another engine. */
-  readonly reassign: boolean;
   readonly message: string;
 }
 
@@ -148,8 +144,6 @@ export class MemberModels {
   refresh(update?: { scope: unknown; choice: unknown }) {
     const { org } = this;
     const { store, config } = org;
-    // A member that was paused when its goal ended still has the engine that stood in.
-    this.restore();
     const file = store.getSetting<string>('configFile');
     if (!file) {
       if (update) throw new Error('No workspace configuration');
@@ -206,7 +200,7 @@ export class MemberModels {
       org.applyConfig(next);
       for (const [id, old] of this.bindings) {
         const principal = store.getPrincipal(id);
-        if (!principal?.active || old.engineKind === 'scripted-mock' || old.standIn || this.holds.some(h => h.agentId === id)) continue;
+        if (!principal?.active || old.engineKind === 'scripted-mock' || this.holds.some(h => h.agentId === id)) continue;
         const isRuntimeOverride = Boolean(old.userSelected || old.runtimeOverride);
         const proposed = isRuntimeOverride
           ? org.resolveMemberModel(principal, { engineKind: old.engineKind, model: old.model, effort: old.effort })
@@ -234,10 +228,9 @@ export class MemberModels {
     const holds = this.holds;
     return Array.from(this.bindings, ([agentId, b]) => ({
       agentId, ...fields(b, 'engineKind', 'model', 'effort'),
-      requestedModel: b.runtimeOverride ? (b.standIn?.own ?? b).model : b.modelInput?.model,
+      requestedModel: b.runtimeOverride ? b.model : b.modelInput?.model,
       confirmedModel: this.org.confirmedModel?.(agentId),
       pending: this.org.isModelPending(agentId),
-      standInFor: b.standIn && engineLabel(b.standIn.own),
       hold: holds.find(h => h.agentId === agentId),
     })).sort((a, b) => a.agentId.localeCompare(b.agentId));
   }
@@ -266,48 +259,25 @@ export class MemberModels {
   }
 
   /**
-   * Codex refused this member's work (`cyber_policy`). The member goes on with the goal on the configured engine, in a
-   * new session, and the task runs again instead of failing. One change per goal: what the other engine cannot finish
-   * either goes back to the owner of the task.
+   * Codex refused this member's work (`cyber_policy`). From now on the member works on the configured engine, in a new
+   * session, and the task runs again instead of failing. It stays there until someone chooses another model for it.
    */
-  replaceRefused(agentId: string, { waveId, taskId }: Pick<Task, 'waveId' | 'taskId'>, refused: AgentRuntimeBinding): Refusal {
+  replaceRefused(agentId: string, { taskId }: Pick<Task, 'taskId'>, refused: AgentRuntimeBinding): Refusal {
     const { store } = this.org;
-    const result = (text: string, switched = false, reassign = !switched) =>
-      ({ switched, reassign, message: 'Codex 因内容安全策略中止本轮（cyber_policy）。' + text });
+    const result = (text: string, switched = false) =>
+      ({ switched, message: 'Codex 因内容安全策略中止本轮（cyber_policy）。' + text });
     const next = refusalChoice(this.org.config);
-    if (!next) return result('已关闭自动换引擎，任务未完成。', false, false);
+    if (!next) return result('已关闭自动换引擎，任务未完成。');
     const binding = this.bindings.get(agentId);
     const member = store.getPrincipal(agentId);
     if (!binding || !member?.active) return result('成员已停用，任务未完成。');
     // Another model was chosen for the member while this turn ran. The next turn uses that one.
     if (engineLabel(binding) !== engineLabel(refused)) return result('改用已选定的 ' + engineLabel(binding) + ' 继续。', true);
-    if (binding.standIn) return result('备用引擎同样被拒，任务未完成。', false, false);
     const to = { engineKind: next.adapter, model: next.model, effort: next.effort };
     if (!this.org.hasProvider(to.engineKind)) return result('本机没有备用引擎 ' + to.engineKind + '，任务未完成。');
-    if (engineLabel(to) === engineLabel(binding)) return result('备用引擎与当前相同，未切换，任务未完成。');
-    this.rebind(member, { ...binding, ...to, standIn: { waveId, own: fields(binding, 'engineKind', 'model', 'effort') } },
-      'Codex 因 cyber_policy 中止，本目标内由备用引擎接手', taskId);
-    return result('改用 ' + engineLabel(to) + ' 继续。', true);
-  }
-
-  /** A member returns to its own engine once the goal in which Codex refused its work has ended. */
-  restore(): void {
-    const { store, scheduler } = this.org;
-    for (const [agentId, binding] of [...this.bindings]) {
-      if (!binding.standIn) continue;
-      const { standIn, ...rest } = binding;
-      const goal = store.getWave(standIn.waveId);
-      const member = store.getPrincipal(agentId);
-      if (!member?.active || (goal && !ended.has(goal.status))) continue;
-      store.transaction(() => {
-        // What held it concerned the other engine.
-        if (this.holds.some(h => h.agentId === agentId)) {
-          store.setSetting('model.holds', this.holds.filter(h => h.agentId !== agentId));
-          store.onAfterCommit(() => scheduler.setQuotaWaiting(agentId, false));
-        }
-        this.rebind(member, { ...rest, ...standIn.own }, '目标已结束，恢复成员原来的引擎');
-      });
-    }
+    if (engineLabel(to) === engineLabel(binding)) return result('备用引擎就是当前引擎，同样被拒，任务未完成。');
+    this.rebind(member, { ...binding, ...to, runtimeOverride: true }, 'Codex 因 cyber_policy 中止，此后改用备用引擎', taskId);
+    return result('此后改用 ' + engineLabel(to) + ' 继续。', true);
   }
 
   private rebind(member: AgentPrincipal, binding: AgentRuntimeBinding, reason: string, taskId?: string) {
@@ -356,7 +326,6 @@ export class MemberModels {
       modelInput: inherited ? undefined : old.modelInput,
       userSelected: !actor && !inherited,
       runtimeOverride: !inherited,
-      standIn: undefined,
     };
     const result = {
       agentId, from: engineLabel(old), to: engineLabel(binding), effort: resolved.effort,

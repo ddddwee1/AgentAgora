@@ -70,6 +70,7 @@ describe.runIf(anyCase)('a file system that ignores upper and lower case', () =>
     const { waveId } = org.store.createWave({ goal: 'g' });
     org.store.updateWave(waveId, { status: 'running' });
     vi.spyOn(org, 'delegationWave').mockReturnValue(waveId);
+    vi.spyOn(org, 'chatOf').mockReturnValue({ goal: 'g', actor: 'user:cli' });
     expect(() => startAssignment(org, org.store.getPrincipal('chief')!, 'd', { action: 'delegate', agent: 'named', text: 'tidy', scopeDir: '.GIT/hooks' }))
       .toThrow(/授权目录内/);
     expect(org.store.listTasks({ waveId })).toEqual([]);

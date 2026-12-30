@@ -3,7 +3,6 @@ import { createInterface, type Interface as ReadlineInterface } from 'node:readl
 import type { Readable, Writable } from 'node:stream';
 import type { EngineKind, NativeRequestId } from '@agora/protocol';
 import { AdapterRpcError } from './contract.js';
-import { providerInvocation } from './process-guard.js';
 import { asRecord, isNativeRequestId, requestKey, toErrorMessage } from './protocol-utils.js';
 
 export type JsonObject = Record<string, unknown>;
@@ -33,8 +32,8 @@ export type SpawnFunction = (command: string, args: readonly string[], options: 
 export type WireFormat = 'json-rpc' | 'claude-stream';
 
 /**
- * The engine of a session. It runs directly with everything the user may do; other processes that Agora starts (such as
- * quota or model probes) start behind the process guard.
+ * The engine of a session. It runs directly with everything the user may do, as do the other processes that Agora
+ * starts, such as quota or model probes.
  */
 export interface SessionEngine {
   readonly kind: EngineKind;
@@ -104,9 +103,7 @@ export class JsonRpcStdioTransport {
     }
     const args = !profile ? options.args : [...options.args, '-c', 'permissions.' + profile.name + '=' + profile.definition,
       '-c', 'default_permissions=' + JSON.stringify(profile.name)];
-    const invocation = !(kind || options.spawnFn)
-      ? providerInvocation(options.command, args, { endWithGuard: true }) : { command: options.command, args };
-    this.child = spawnFn(invocation.command, invocation.args, {
+    this.child = spawnFn(options.command, args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
       stdio: ['pipe', 'pipe', 'pipe'],

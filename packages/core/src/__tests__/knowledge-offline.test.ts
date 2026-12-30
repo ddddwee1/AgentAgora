@@ -38,7 +38,7 @@ it('reports personal counts only in Chief chat or a live Chief task, without cre
   const status=(args={})=>readLibrary(org,{action:'status',...args},chief);
   try {
     await expect(status()).rejects.toMatchObject({statusCode:403});
-    const chat=vi.spyOn(org,'inChiefChat','get').mockReturnValue(true);
+    const chat=vi.spyOn(org,'chatOf').mockReturnValue({goal:'',actor:'user:cli'});
     await expect(readLibrary(org,{action:'search',query:''},chief)).rejects.toThrow('action="status"');
     expect(await status()).toMatchObject({configured:false,policy:'off',personalCount:0,cache:{available:false},
       requestCount:0,drafts:[],requests:[]});
@@ -51,7 +51,7 @@ it('reports personal counts only in Chief chat or a live Chief task, without cre
     for (const args of [{limit:201},{offset:-1},{limit:0},{offset:0.5},{scope:'local'},{op:'x'},{confirm:'x'},{id:'x'}])
       await expect(status(args)).rejects.toThrow();
     await expect(readLibrary(org,{action:'status',operator:true,agent:true})).rejects.toMatchObject({statusCode:403});
-    chat.mockReturnValue(false);
+    chat.mockReturnValue(undefined);
     vi.spyOn(org,'getActiveExecutionContextForAgent').mockReturnValue({taskId:'t',waveId:'w',turnId:'u',attemptId:'a'});
     expect(await status()).toMatchObject({personalCount:1});
   } finally {vi.restoreAllMocks();await close();}

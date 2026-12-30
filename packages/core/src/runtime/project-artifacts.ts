@@ -3,13 +3,11 @@ import { closeSync, constants, linkSync, lstatSync, mkdirSync, openSync, readdir
 import { lstat, open, realpath } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { AgentPrincipal } from '@agora/protocol';
-import { RevisionConflictError } from '../errors.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { conflict, deny, invalid, required } from '../support.js';
 import { clippedReply } from '../store/records.js';
 import { visibleResults } from '../waitgroup/waitgroup-engine.js';
 import { taskFile } from './scratch.js';
-import { sharedBoard } from './collaborate.js';
 
 const fileLimit = 128 * 1024;
 const documentName = /^[\p{L}\p{N}_-][\p{L}\p{N}._-]*\.md$/u;
@@ -61,7 +59,7 @@ async function localBytes(root: string, path: string, signal: AbortSignal) {
 export async function projectDocument(store: WorkspaceStateStore, actor: AgentPrincipal, task: StoredTask | null,
   args: Record<string, unknown>, signal?: AbortSignal) {
   const write = args.action === 'write';
-  const fields = ['action', 'artifact', 'commandId', ...(write ? ['text', 'itemId', 'revision', 'evidenceRef', 'file', 'versioned'] : ['offset','limit'])];
+  const fields = ['action', 'artifact', 'commandId', ...(write ? ['text', 'evidenceRef', 'file', 'versioned'] : ['offset','limit'])];
   if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.artifact !== 'string')
     invalid('INVALID_DOCUMENT', '请单独指定共享文档和一种正文来源');
   const scope=store.getSetting<string>('reset.documents');
@@ -74,16 +72,9 @@ export async function projectDocument(store: WorkspaceStateStore, actor: AgentPr
 
   const { project } = store;
   let text = args.text;
-  const board = args.itemId !== undefined || args.revision !== undefined;
-  if (write && [board, text !== undefined, args.file !== undefined, args.evidenceRef !== undefined].filter(Boolean).length !== 1)
-    invalid('INVALID_DOCUMENT', '正文来源只选一种：text、itemId 与 revision、evidenceRef 或 file');
-  if (write && board) {
-    if (typeof args.itemId !== 'string' || !Number.isSafeInteger(args.revision))
-      invalid('INVALID_DOCUMENT', '导出当前看板正文时只传 itemId 和 revision');
-    const item = required(store.getBoardItem(task ? sharedBoard(store, task) : 'council', args.itemId), 'Board item', args.itemId);
-    if (args.revision !== item.revision) throw new RevisionConflictError('board:' + args.itemId, Number(args.revision), item.revision);
-    text = item.content.text;
-  } else if (write && args.evidenceRef !== undefined) {
+  if (write && [text !== undefined, args.file !== undefined, args.evidenceRef !== undefined].filter(Boolean).length !== 1)
+    invalid('INVALID_DOCUMENT', '正文来源只选一种：text、evidenceRef 或 file');
+  if (write && args.evidenceRef !== undefined) {
     if (!task || typeof args.evidenceRef !== 'string' || !args.evidenceRef) deny('需要当前任务可读的交付引用');
     const report = visibleResults(store,task,args.evidenceRef)[0];
     if (!report?.evidence || report.evidence.includes(clippedReply))

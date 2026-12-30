@@ -318,10 +318,6 @@ export class TuiStreamStore {
       this.appendLines('chief', '[NOTE] '+String(p.text), stamp);
       return this.emitPriority();
     }
-    if (ev.eventType === 'worktree.blocked') {
-      this.note('chief', '工作副本已暂停 · ' + p.taskId + ' · ' + p.worktreeId + ' · ' + p.issue, false, false, ev.createdAt);
-      return;
-    }
     if (ev.eventType.startsWith('upgrade.')) {
       const info = ev.eventType === 'upgrade.resuming' ? '升级后继续执行' :
         ev.eventType === 'upgrade.settled' ? '续跑结果 · ' + String(p.status) : '续跑失败 · ' + String(p.message);
@@ -347,16 +343,6 @@ export class TuiStreamStore {
       return;
     }
 
-    if (ev.eventType === 'org.worker_auto_retired') {
-      const agentId = String(p.agentId ?? '');
-      if (agentId) {
-        this.principals = this.principals.map((pr) => pr.agentId === agentId ? { ...pr, active: false } : pr);
-        this.rebuildOrgTree();
-        this.emitPriority();
-      }
-      return;
-    }
-
     const { eventType, workspaceSeq } = ev;
     const agentId = String(p.agentId ?? '');
     if (eventType === 'user_input.requested' || eventType === 'user_input.answered' || eventType === 'user_input.expired') {
@@ -372,10 +358,9 @@ export class TuiStreamStore {
       return this.emitPriority();
     }
 
-    if ((ev.eventType === 'turn.tool_completed' || ev.eventType === 'task.check_waiting') && agentId) {
+    if (ev.eventType === 'turn.tool_completed' && agentId) {
       const count=typeof p.completedTools==='number' ? p.completedTools : (this.activity.get(agentId)?.completedTools??0)+1;
-      this.noteProgress(agentId, String(p.phase || '工具调用'), ev.createdAt,
-        ev.eventType==='turn.tool_completed' ? {completedTools:count,tools:p.tools as Activity['tools']} : undefined);
+      this.noteProgress(agentId, String(p.phase || '工具调用'), ev.createdAt, {completedTools:count,tools:p.tools as Activity['tools']});
       this.notifyListeners();
       return;
     }

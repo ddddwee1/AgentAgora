@@ -14,12 +14,11 @@ import { modelFailure } from '../org/models.js';
 import { setExecutionIntentMetadata } from '../reconcile/reconciliation-manager.js';
 import type { InboxDeliveryRecord, StoredTask } from '../store/state-store.js';
 import {
-  assertResumeTargetsValid, returnStoppedHelper,
+  assertResumeTargetsValid, adoptStoppedDelegation,
 } from '../waitgroup/waitgroup-engine.js';
 import { collectDelivery, observeDelivery } from './delivery.js';
 import { observeCheckout } from '../git/git.js';
 import { canWriteTask } from './write-scope.js';
-import { engineLabel } from '../org/runtime.js';
 import { SessionRegistry, startExecution, type ActiveCoordinationExecution, type ActiveTaskExecution, type BoundSessionRecord } from './sessions.js';
 import {
   consumeTurn, turnFailure, turnRecord, cancelled, formatHumanAnswersSuffix, type OrchestratorSubscriber,
@@ -46,7 +45,7 @@ function park(task: StoredTask) {
 
 type DispatchHost = Pick<AgoraOrchestrator,
   'workspaceId' | 'store' | 'clock' | 'scheduler' | 'userInputs' | 'models' | 'jobs' | 'notifyOwner' |
-  'reconciliationManager' | 'waitGroupEngine' | 'lockManager' | 'waveTracker' | 'getProvider' | 'memberBinding' | 'closeStaleModelSession'>;
+  'reconciliationManager' | 'waitGroupEngine' | 'lockManager' | 'waveTracker' | 'getProvider' | 'memberBinding' | 'closeStaleModelSession' | 'chatOf'>;
 
 interface Hooks {
   sessions: SessionRegistry;
@@ -61,6 +60,7 @@ interface Hooks {
     readonly turnId: string;
     readonly attemptId: string;
     readonly waveId?: string;
+    readonly standalone?: boolean;
   }): InboxDeliveryRecord[];
   handleToolApproval(host: string, execution: Record<string, unknown>,
     event: Extract<AgoraEvent, { type: 'approval.requested' }>, files?: string[]): Promise<void>;
@@ -95,7 +95,7 @@ export function sessionStartFailure(error: unknown): string | undefined {
   if (!(error instanceof IsolationRequirementError || error instanceof AdapterCapabilityError)) return;
   const engine = engineName(error.engineKind);
   if (error instanceof IsolationRequirementError) {
-    return NOT_SENT + engine + ' 未满足工作区文件隔离要求，会话未启动。请运行 agora doctor 核对。';
+    return NOT_SENT + engine + ' 的会话设置未通过检查，会话未启动。请运行 agora doctor 核对。';
   }
   return NOT_SENT + engine + ' 未能确认所需的协议或权限模式，会话未启动。请检查引擎配置。';
 }
@@ -598,9 +598,6 @@ export class TurnDispatcher {
         });
         store.upsertTurnRecord({ ...turnRecord(bound, turnId, this.host.workspaceId, clock.now()),
           nativeTurnOrRpcId: null, terminalStatus: 'running', endedAt: null });
-        // Whoever receives the result must know which engine produced it, for example when it asked for a second opinion.
-        const switched = binding.standIn && { from: engineLabel(binding.standIn.own), to: engineLabel(binding) };
-        if (switched || store.getSetting('engineSwitch:' + taskId)) store.setSetting('engineSwitch:' + taskId, switched);
         return this.hooks.leasePendingInstructions({
           principal: latestPrincipal,
           scopes: allowedTaskScopes,
@@ -629,9 +626,9 @@ export class TurnDispatcher {
         throw new SimulatedCrashError(input.crashPoint);
       }
 
-      const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment, localPassed, usedTools, submitted, jobs } = await consumeTurn(this.host, stream, {
+      const { finalEv, outcomeUnknown, issue, persist, lastMessage, confirmed, assessment, usedTools, submitted, jobs } = await consumeTurn(this.host, stream, {
         principal, bound, turnId, attemptId, waveId: wave.waveId,
-        startedAt: attempt.startedAt, task: { taskId, pool, review: taskBefore.helper?.action === 'review' }, cancelRequested,
+        startedAt: attempt.startedAt, task: { taskId, pool }, cancelRequested,
         waitForJob:ended=>this.host.jobs.wait(activeExec!,()=>{
           store.setSetting('jobWait:'+attemptId,true);
           releaseModel();
@@ -647,6 +644,7 @@ export class TurnDispatcher {
         ? activeExec.next ?? (jobComplete ? {action:'continue' as const,text:'后台作业已退出，请查看日志并核对结果，勿重复启动。'+JSON.stringify(jobs)} : undefined) ?? (question && !answer ? {action:'blocked' as const,text:question.helper!.question!} : undefined)
         : undefined;
       const unconfirmed = needsConfirmation && !confirmed;
+      // A reply without a report is mostly a yield. It is delivered as it stands, without a look at the files.
       let observation = targetDir && answer && !question && !next && !unconfirmed && !outcomeUnknown &&
         !store.listArtifacts(taskId).some(a => a.attemptId === attemptId) &&
         !store.listWaitGroups({taskId, status:'collecting'}).length
@@ -753,9 +751,9 @@ export class TurnDispatcher {
               store.listResumeIntents('queued').some(r => r.taskId === taskId && r.taskRevision === attempt.taskRevision);
             // A partial result or a question can run the owner before a join is
             // closed. Never turn its progress into a delivery.
+            const joining = store.listWaitGroups({taskId,status:'collecting'}).some(g=>g.taskRevision===attempt.taskRevision);
             if (finalEv.type === 'turn.completed' && !hasRemainingQueuedResume && !next &&
-                store.getTask(taskId)?.status === 'running' &&
-                store.listWaitGroups({taskId,status:'collecting'}).some(g=>g.taskRevision===attempt.taskRevision))
+                store.getTask(taskId)?.status === 'running' && joining)
               store.updateTask(taskId,{status:'waiting_dependency'});
             const task = store.getTask(taskId);
             // An adapter may report a transient failure indefinitely. Retry only once
@@ -788,11 +786,11 @@ export class TurnDispatcher {
               : finalEv.type === 'turn.cancelled' ? 'cancelled'
               : hasRemainingQueuedResume || next?.action === 'continue' ? 'ready'
               : undefined;
-            // A deliberate yield, join, or blocking question is not a missing report.
+            // A deliberate yield, join, or blocking question is not a missing report. A reply without one is still a
+            // delivery, kept for review; only a turn that ends with nothing to say has delivered nothing.
             const live = task && task.revision === attempt.taskRevision && (task.status === 'running' ||
               (task.status === 'paused' && task.prePauseStatus === 'running'));
-            const missing = live && unconfirmed && !next && !status &&
-              !store.listWaitGroups({taskId,status:'collecting'}).some(g=>g.taskRevision===attempt.taskRevision) &&
+            const missing = live && unconfirmed && !answer?.trim() && !next && !status && !joining &&
               !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking);
             if (!next && finalEv.type === 'turn.completed' && store.getSetting(stepKey)) {
               store.setSetting(stepKey,undefined);
@@ -803,35 +801,27 @@ export class TurnDispatcher {
               store.updateTask(taskId,task.status==='paused'?{prePauseStatus:'ready'}:{status:'ready'});
               return;
             }
-            const delivery = task && !question && !unconfirmed && !next && !status && finalEv.type === 'turn.completed'
+            const delivery = task && !question && !missing && !next && !status && finalEv.type === 'turn.completed'
               ? collectDelivery(store, task, activeExec!, answer, observation)
               : undefined;
-            if (delivery && assessment && delivery!=='failed')
+            if (delivery==='delivered' && unconfirmed) {
+              store.setSetting('implicit:'+attemptId,true);
+              store.setSetting('assessment:'+attemptId,['unverified']);
+            } else if (delivery && assessment && delivery!=='failed')
               store.setSetting('assessment:'+attemptId,assessment);
-            if (delivery==='delivered' && localPassed && task?.helper?.action==='review' &&
-                assessment?.includes('unverified') && !assessment.includes('failed'))
-              store.setSetting('localPass:'+attemptId,true);
             // This transaction has already closed the execution intent, released
             // the lease and ruled out cancellation and unknown execution.
-            if (live && status==='failed' && finalEv.type==='turn.failed' && (refusal || binding.standIn)) {
-              // Work that two engines refuse stays undone. After any other end the owner may give it to a third one.
-              const reassign = refusal ? refusal.reassign : binding.standIn && finalEv.nativeStatus !== 'refusal';
-              returnStoppedHelper(store,task,reassign ? 'refused' : undefined);
-            } else if (live && !transient && status==='failed' && finalEv.type==='turn.failed' &&
-                (task.helper || store.getSetting('delegatedBy:'+taskId))) {
-              if(!store.getSetting('turnError:'+taskId)) store.setSetting('turnError:'+taskId,'引擎中断，本轮未交付。');
-              returnStoppedHelper(store,task,'engine_failed');
-            } else if (live && transient && !retryTurn) {
-              const reason = turnFailure(finalEv) ?? '引擎暂时不可用。';
-              store.setSetting('turnError:'+taskId, reason + (usedTools
+            if (live && status==='failed' && finalEv.type==='turn.failed') {
+              if (transient) store.setSetting('turnError:'+taskId, (turnFailure(finalEv) ?? '引擎暂时不可用。') + (usedTools
                 ? '本轮已涉及工具操作，为避免重复执行已停止。'
                 : '自动重试一次后仍失败。'));
-              returnStoppedHelper(store,task,'engine_failed');
+              // What the engine said, or the refusal, is already recorded. An earlier turn's words would mislead.
+              else if (!refusal && !turnFailure(finalEv)) store.setSetting('turnError:'+taskId,'引擎中断，本轮未交付。');
+              adoptStoppedDelegation(store,task);
             }
             if (missing) {
-              store.setSetting('turnError:' + taskId, '未提交成果。请核对已有工作和阻塞原因。');
-              if (answer?.trim()) store.setSetting('reportReason:'+taskId,answer.trim().slice(-768));
-              returnStoppedHelper(store,task,'missing_report');
+              store.setSetting('turnError:' + taskId, '本轮结束时既没有提交成果，也没有答复。');
+              adoptStoppedDelegation(store,task);
               store.updateTask(taskId,task.status === 'paused' ? {prePauseStatus:'failed'} : {status:'failed'});
             }
             else if (delivery === 'delivered') {
@@ -936,14 +926,9 @@ export class TurnDispatcher {
                 store.appendEvent('task.start_failed', { taskId, attemptId, waveId: wave.waveId,
                   agentId: principal.agentId, message: failure });
               }
-              // The engine that should take over from Codex did not start. The owner decides, as after any other refusal.
-              if (curTask?.status === 'running' && revertStatus === 'failed' && binding.standIn) {
-                store.setSetting('turnError:' + taskId, 'Codex 因 cyber_policy 中止后，备用引擎 ' + engineLabel(binding) + ' 未能启动，任务未完成。');
-                returnStoppedHelper(store, curTask, 'refused');
-              }
-              else if (curTask?.status==='running' && revertStatus==='failed' && !curTask.helper && store.getSetting('delegatedBy:'+taskId)) {
+              if (curTask?.status==='running' && revertStatus==='failed' && !curTask.helper && store.getSetting('delegatedBy:'+taskId)) {
                 store.setSetting('turnError:'+taskId,failure||'成员引擎未启动。');
-                returnStoppedHelper(store,curTask,'engine_failed');
+                adoptStoppedDelegation(store,curTask);
               }
               if (curTask?.status === 'running' || (stoppedByUser && curTask?.status === 'paused')) {
                 store.updateTask(taskId, { status: revertStatus });
@@ -988,14 +973,16 @@ export class TurnDispatcher {
       readonly scopes?: readonly string[];
       readonly crashPoint?: SimulatedCrashPoint;
       readonly signal?: AbortSignal;
+      /** An idle member reads the messages that were left for it. */
+      readonly contact?: boolean;
     },
-  ): Promise<{ readonly turnId: string; readonly terminalEvent: AgoraEvent }> {
+  ): Promise<{ readonly turnId: string; readonly terminalEvent: AgoraEvent; readonly inbox?: readonly InboxDeliveryRecord[] }> {
     const { sessions, cancellingWaves } = this.hooks;
     const { store, scheduler, waveTracker, clock } = this.host;
     this.hooks.ensureReady();
     const principal = store.getPrincipal(agentId);
     if (!principal?.active) deny(`Agent "${agentId}" is not active`);
-    if (principal.role === 'worker') deny('Worker collaboration belongs to an active task');
+    if (principal.role === 'worker' && !this.host.chatOf(agentId)) deny('Worker collaboration belongs to an active task');
     this.host.models.requireReady(agentId, input.waveId);
     const { binding, provider } = this.binding(agentId);
 
@@ -1041,6 +1028,7 @@ export class TurnDispatcher {
           turnId,
           attemptId: coordAttemptId,
           waveId: input.waveId,
+          standalone: input.contact,
         });
         return { answers, inbox };
       });
@@ -1113,6 +1101,7 @@ export class TurnDispatcher {
           turnId,
           attemptId: coordAttemptId,
           waveId: input.waveId,
+          standalone: input.contact,
         });
       });
       if (extraCoordInbox.length) leasedCoordInbox = [...leasedCoordInbox, ...extraCoordInbox];
@@ -1148,7 +1137,7 @@ export class TurnDispatcher {
       });
 
       if (issue) this.host.models.block(agentId, input.waveId, issue, binding);
-      return { turnId, terminalEvent: finalEv };
+      return { turnId, terminalEvent: finalEv, inbox: leasedCoordInbox };
     } catch (error) {
       if (!(error instanceof SimulatedCrashError)) {
         if (!externallyDispatched) {

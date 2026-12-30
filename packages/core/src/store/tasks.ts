@@ -81,11 +81,6 @@ export abstract class TasksStore extends SqlStore {
     return true;
   }
 
-  // Adding evidence is not new work. Preserve the original task's timestamp and position in history.
-  recordCoverage(task: StoredTask, coverage: NonNullable<StoredTask['helper']>['coverage']) {
-    this.patch('tasks','task_id',task.taskId,{helper:{...task.helper!,coverage}},['helper'],task.updatedAt);
-  }
-
   listTasks(filter?: { waveId?: string; projectId?: string; status?: TaskStatus }): StoredTask[] {
     return this.filtered('tasks', filter, ['waveId', 'projectId', 'status']);
   }
@@ -104,7 +99,6 @@ export abstract class TasksStore extends SqlStore {
       this.setSetting('turnError:' + taskId, undefined);
     }
     if (revision !== current.revision) {
-      this.setSetting('reportReason:' + taskId, undefined);
       this.setSetting('lastCommand:' + taskId, undefined);
       this.setSetting('files:' + taskId, undefined);
       this.setSetting('nextStep:' + taskId, undefined);

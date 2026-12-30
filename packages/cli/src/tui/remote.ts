@@ -1,4 +1,4 @@
-import { goalDirective, remoteBinding } from '@agora/core';
+import { remoteBinding } from '@agora/core';
 import type { RemoteReset, ResetRequest } from './remote-reset.js';
 import { changesText, deliveryLabel, goalOverview } from './results.js';
 import { parseFlags, parseLine, splitText } from '../arguments.js';
@@ -403,8 +403,7 @@ export class RemoteSession {
     let words: unknown[] = [];
     try { words = typeof body.line === 'string' && body.line.length <= 26000 ? parseLine(body.line) : Array.isArray(body.args) ? body.args : []; } catch { /* runs as work */ }
     const control = type === 'history' || body.catalog !== undefined ||
-      ['pause', 'cancel', 'answer', 'status', 'commit', 'help'].includes(String(words[0])) ||
-      (words[0]==='auto' && !!goalDirective(String(words.at(-1))));
+      ['pause', 'cancel', 'answer', 'status', 'commit', 'help'].includes(String(words[0]));
     this.pending++;
     if (!control) this.working++;
     // Until something runs, the browser may put the text back for another try.

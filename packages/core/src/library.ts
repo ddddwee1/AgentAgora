@@ -80,7 +80,7 @@ async function query(org: AgoraOrchestrator, action: string, args: Record<string
   const task = caller && org.getActiveExecutionContextForAgent(caller.agentId);
   if (caller) {
     if (!task && caller.role !== 'chief') deny('请在当前任务中使用知识库');
-    if (action==='status' && (caller.role!=='chief' || (!task && !org.inChiefChat)))
+    if (action==='status' && (caller.role!=='chief' || (!task && !org.chatOf(caller.agentId))))
       deny('知识库状态仅供与用户对话或执行任务中的 Chief 查询');
     const fields = agentFields.get(action);
     if (!fields) deny('请使用当前知识工具菜单中列出的动作和对应参数');

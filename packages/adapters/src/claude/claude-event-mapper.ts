@@ -13,7 +13,7 @@ import type { JsonObject } from '../json-rpc-stdio.js';
 import { asNonEmptyString, asNumber, asRecord, asRecords, asString } from '../protocol-utils.js';
 
 /** Tools a member gets. MCP tools come from the session's MCP servers and need no entry here. */
-export const CLAUDE_MEMBER_TOOLS = ['Bash', 'Read', 'Edit', 'Write', 'NotebookEdit', 'WebSearch', 'WebFetch', 'AskUserQuestion'] as const;
+export const CLAUDE_MEMBER_TOOLS = ['Bash', 'Glob', 'Grep', 'Read', 'Edit', 'Write', 'NotebookEdit', 'WebSearch', 'WebFetch', 'AskUserQuestion'] as const;
 const CLAUDE_FILE_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit', 'MultiEdit']);
 
 /**

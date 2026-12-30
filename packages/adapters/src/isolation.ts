@@ -2,7 +2,7 @@ import { isAbsolute } from 'node:path';
 import type { EffectiveSessionCapabilities } from '@agora/protocol';
 import { IsolationRequirementError, type AgentSessionProvider, type OpenSessionInput } from './contract.js';
 
-/** Where the process guard exists, and with it the MCP servers. */
+/** The systems whose process groups, signals and engines Agora supports. */
 export function supportedPlatform(platform: NodeJS.Platform) {
   return platform === 'darwin' || platform === 'linux';
 }

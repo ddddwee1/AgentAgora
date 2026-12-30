@@ -38,8 +38,7 @@ export abstract class DependenciesStore extends SqlStore {
                   AND owner.wave_id=t.wave_id AND owner.task_id=json_extract(t.helper_json,'$.parent')
                   AND owner.assignee=?)
                 OR t.task_id IN (SELECT ids.value FROM idempotency_keys k, json_each(k.response_json,'$.taskIds') ids
-                  WHERE k.workspace_id=? AND k.actor_key=? AND k.command_type='collaborate.start'))))
-              AND NOT EXISTS (SELECT 1 FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='consult:' || t.task_id))
+                  WHERE k.workspace_id=? AND k.actor_key=? AND k.command_type='collaborate.start')))))
           OR (t.wave_id=? AND json_extract(t.helper_json,'$.parent')=?
               AND EXISTS (SELECT 1 FROM dependencies WHERE workspace_id=t.workspace_id
                 AND requester_task_id=? AND target_task_id=t.task_id AND stage='adopted')))`,
@@ -56,7 +55,7 @@ export abstract class DependenciesStore extends SqlStore {
         json_extract(t.helper_json,'$.action') AS action, t.repo_write AS repo_write, a.artifact_id AS artifact, a.version_ref AS version,
         a.verdict,
         (SELECT value FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='assessment:' || a.attempt_id) AS assessment,
-        EXISTS(SELECT 1 FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='localPass:' || a.attempt_id AND value='true') AS local_passed,
+        EXISTS(SELECT 1 FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='implicit:' || a.attempt_id) AS implicit,
         p.task_revision AS produced, p.status AS attempt,
         EXISTS(SELECT 1 FROM execution_intents WHERE workspace_id=t.workspace_id AND task_id=x.id
           AND status='needs_reconciliation') AS reconciling

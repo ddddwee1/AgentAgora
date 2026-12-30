@@ -56,9 +56,9 @@ export abstract class WorkspaceStore extends SqlStore {
     'cwd'>): void {
     const now = this.clock.now();
     const key = 'taskSessions:' + input.hostSessionId;
-    // Save the displaced task, never a conversation.
+    // Save the displaced session, a task's or a conversation's: each goes on where it stopped.
     const previous = this.getSessionCheckpoint(input.hostSessionId);
-    if (previous?.lastTaskId?.startsWith('iso:v1:task_') && previous.lastTaskId !== input.lastTaskId) {
+    if (previous?.lastTaskId && previous.lastTaskId !== input.lastTaskId) {
       const saved = this.getSetting<PersistedSessionCheckpoint[]>(key) ?? [];
       this.setSetting(key, [previous, ...saved.filter(s => s.lastTaskId !== previous.lastTaskId &&
         s.nativeSessionId !== previous.nativeSessionId)].slice(0, 8));
@@ -71,7 +71,6 @@ export abstract class WorkspaceStore extends SqlStore {
   getSessionCheckpoint(hostSessionId: string, scope?: string): PersistedSessionCheckpoint | null {
     const current = this.one('session_checkpoints', { hostSessionId });
     if (!scope || current?.lastTaskId === scope) return current;
-    if (!scope.startsWith('iso:v1:task_')) return null;
     return this.getSetting<PersistedSessionCheckpoint[]>('taskSessions:' + hostSessionId)
       ?.find(s => s.hostSessionId === hostSessionId && s.lastTaskId === scope && s.nativeSessionId !== current?.nativeSessionId) ?? null;
   }

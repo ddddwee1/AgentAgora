@@ -1,6 +1,6 @@
 import { fields } from '../support.js';
 import type { ActorKey, ChannelMessage } from '@agora/protocol';
-import type { BoardItemRecord, InboxDeliveryRecord, InboxDeliveryStatus } from './records.js';
+import type { InboxDeliveryRecord, InboxDeliveryStatus } from './records.js';
 import { randomUUID } from 'node:crypto';
 import { decode, SqlStore, type Input } from './sql-store.js';
 
@@ -104,7 +104,8 @@ export abstract class CollaborationStore extends SqlStore {
     readonly waveId?: string;
     readonly taskId?: string;
     readonly taskRevision?: number;
-    readonly consult?: boolean;
+    /** A turn in which an idle member reads what was left for it, without a task. */
+    readonly standalone?: boolean;
     readonly turnLease: string;
     readonly leaseAttemptId: string;
   }): InboxDeliveryRecord[] {
@@ -120,11 +121,11 @@ export abstract class CollaborationStore extends SqlStore {
         if (!scopes.includes(item.scope)) return false;
         const m = this.one('channel_messages',{messageId:item.messageId});
         const target=m?.metadata;
-        if(target?.standalone)return false;
+        if(target?.standalone)return !!params.standalone;
         if (target?.targetTask && (target.targetTask!==params.taskId || target.targetRevision!==params.taskRevision ||
             target.targetWave!==params.waveId)) return false;
         if (!m?.fromActor?.startsWith('agent:')) return true;
-        return !params.consult && (!m.metadata?.sourceWave || m.metadata.sourceWave === params.waveId);
+        return !m.metadata?.sourceWave || m.metadata.sourceWave === params.waveId;
       });
       const leased: InboxDeliveryRecord[] = [];
       for (const item of candidates) {
@@ -344,50 +345,6 @@ export abstract class CollaborationStore extends SqlStore {
         )
         .run(outcomeNote, this.clock.now(), this.workspaceId, attemptId).changes,
     );
-  }
-
-  upsertBoardItem(params: {
-    readonly scopeId: string;
-    readonly itemId: string;
-    readonly content: Record<string, unknown>;
-    readonly expectedRevision?: number;
-    readonly updatedBy: ActorKey;
-  }): { readonly ok: true; readonly record: BoardItemRecord } | { readonly ok: false; readonly actualRevision: number } {
-    return this.transaction(() => {
-      const existing = this.getBoardItem(params.scopeId, params.itemId);
-      const actualRev = existing?.revision ?? 0;
-      if (params.expectedRevision !== undefined && params.expectedRevision !== actualRev) {
-        return { ok: false as const, actualRevision: actualRev };
-      }
-      const nextRev = actualRev + 1;
-      const now = this.clock.now();
-      this.insert('board_items', {
-        ...fields(params, 'scopeId', 'itemId', 'content'), revision: nextRev,
-        updatedBy: params.updatedBy, updatedAt: now,
-      }, ['content', 'revision', 'updatedBy', 'updatedAt']);
-      this.appendEvent('board.updated', {
-        scopeId: params.scopeId,
-        itemId: params.itemId,
-        revision: nextRev,
-        updatedBy: params.updatedBy,
-      });
-      return { ok: true as const, record: this.getBoardItem(params.scopeId, params.itemId)! };
-    });
-  }
-
-  getBoardItem(scopeId: string, itemId: string): BoardItemRecord | null {
-    return this.one('board_items', { scopeId, itemId });
-  }
-
-  listBoardItems(scopeId: string): BoardItemRecord[] {
-    return this.select('board_items', { scopeId }, 'updated_at');
-  }
-
-  listBoardIndex(scopeId: string) {
-    return this.db.prepare(`SELECT item_id AS itemId, revision, updated_at AS updatedAt,
-        updated_by AS updatedBy, length(content_json) AS characters
-      FROM board_items WHERE workspace_id = ? AND scope_id = ? ORDER BY updated_at DESC, item_id`)
-      .all(this.workspaceId, scopeId);
   }
 
   /** Returns the earliest pending deadline timestamp of the questions to the user. */

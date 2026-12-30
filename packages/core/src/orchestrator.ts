@@ -82,7 +82,11 @@ export class AgoraOrchestrator {
   readonly knowledge = new KnowledgeCapture(this);
   readonly models = new MemberModels(this, this.agentBindings);
   private readonly coordination=new Coordination(this);
-  private conversation?: { agentId: string; waveId: string; goal: string; actor?:ActorKey };
+  /**
+   * What members do outside their tasks: talk with the user, or read the messages that arrived while they were idle
+   * (`contact`). Each in its own session, with tools and without a write lock.
+   */
+  private readonly conversations = new Map<string, { waveId?: string; goal: string; actor?: ActorKey; contact?: boolean }>();
   private readonly dispatch: TurnDispatcher;
   private readonly sessions = new SessionRegistry(this, () => this.notifyWaveWakeups());
   private draining?: Set<string>;
@@ -122,8 +126,6 @@ export class AgoraOrchestrator {
             this.waitGroupEngine.onHumanBlockResolved(String(ev.payload.taskId));
           this.notifyWaveWakeups();
         }
-        if (ev.eventType === RECONCILIATION_COMPLETED_EVENT)
-          queueMicrotask(() => { if (!this.shuttingDown) this.models.restore(); });
         if(ev.eventType==='task.updated' && (ev.payload.status==='failed'||ev.payload.status==='timed_out')) {
           const task=this.store.getTask(String(ev.payload.taskId));
           if (task && task.status===ev.payload.status && this.store.getSetting('root')) {
@@ -135,7 +137,7 @@ export class AgoraOrchestrator {
               const note=task.assignee+' 的任务 '+task.taskId+' 未交付。已记录异常，核对原结果后再安排后续工作。';
               this.store.appendEvent('wave.control_report',{agentId:'chief',waveId:task.waveId,text:note});
               const live=this.getActiveExecutionContextForAgent(to);
-              if(live?.waveId===task.waveId && live.taskId===owner?.taskId && !task.helper?.replacement) {
+              if(live?.waveId===task.waveId && live.taskId===owner?.taskId) {
                 const exec=this.sessions.activeTaskExecutions.get(live.attemptId);
                 if(exec?.turnDispatched && !exec.settling)void exec.provider.steerTurn(exec.hostSessionId,exec.turnId,note)
                   .catch(logFailure('handoff','委派人未收到即时通知'));
@@ -145,7 +147,7 @@ export class AgoraOrchestrator {
         }
         if (ev.eventType === 'task.updated' && ['failed','timed_out','cancelled'].includes(String(ev.payload.status))) {
           const targetTaskId = String(ev.payload.taskId);
-          if (this.store.getTask(targetTaskId)?.helper || this.store.getSetting('consult:' + targetTaskId)) {
+          if (this.store.getTask(targetTaskId)?.helper) {
             for (const d of this.store.listDependencies({targetTaskId}))
               if (d.stage === 'requested') this.waitGroupEngine.evaluateWaitGroup(d.waitGroupId);
           }
@@ -265,11 +267,11 @@ export class AgoraOrchestrator {
     if (this.store.getSetting('root')) this.git.trustRepository();
     for (const saved of this.store.listAgentRuntimeBindings()) {
       if (!this.agentBindings.has(saved.agentId)) {
-        this.agentBindings.set(saved.agentId, saved.binding as unknown as AgentRuntimeBinding);
+        // 0.46 lent a member another engine until its goal ended. It now keeps that engine.
+        const { standIn, ...binding } = saved.binding;
+        this.agentBindings.set(saved.agentId, (standIn ? { ...binding, runtimeOverride: true } : binding) as unknown as AgentRuntimeBinding);
       }
     }
-
-    this.models.restore();
     for (const hold of this.models.holds) {
       if (hold.reason === 'quota') this.scheduler.setQuotaWaiting(hold.agentId, true);
     }
@@ -425,87 +427,173 @@ export class AgoraOrchestrator {
   }
 
   memberWave(agentId: string) {
+    const chat = this.conversations.get(agentId)?.waveId;
     return this.getActiveExecutionContextForAgent(agentId)?.waveId ??
-      (this.conversation?.agentId === agentId ? this.conversation.waveId : undefined) ??
+      (chat && this.store.getWave(chat) ? chat : undefined) ??
       [...this.sessions.activeCoordinationExecutions.values()].find(e => e.agentId === agentId)?.waveId;
   }
 
-  pauseForUser(waveId:string,commandId:string,taskIds?:string[]) {
-    const actor=this.conversation?.actor;
-    if (!actor?.startsWith('user:') || actor==='user:auto') deny('只有当前用户对话中的 Chief 能记录用户的暂停要求');
-    const id='chat-pause:'+this.conversation!.waveId+':'+commandId;
+  /** Records a pause that the user asked for in words. Only the user's own words count, never a peer's. */
+  pauseForUser(actor:ActorKey,waveId:string,commandId:string,taskIds?:string[],reason?:string) {
+    if (!actor.startsWith('user:') || actor==='user:auto') deny('只有用户的明确要求能暂停目标');
+    const id='user-pause:'+commandId;
     if(!taskIds) return this.controlGoal(actor,id,{action:'pause',waveId});
     return this.store.executeIdempotentCommand({actorKey:actor,commandId:id,commandType:'tasks.pause',payload:{waveId,taskIds},handler:()=>{
       for (const taskId of taskIds) {
         const task=this.store.getTask(taskId);
         if (!task || task.waveId!==waveId) deny('任务不属于指定目标');
         if(this.waitGroupEngine.pauseTask(actor,id+':'+taskId,taskId).paused)
-          this.store.onAfterCommit(()=>this.signalPause(waveId,taskId,'finish',this.conversation?.goal));
+          this.store.onAfterCommit(()=>this.signalPause(waveId,taskId,'finish',reason));
       }
       return {taskIds,goals:goalStatus(this,waveId)};
     }}).result;
   }
 
-  get inChiefChat() {
-    return !!this.conversation;
+  /** The user whose words a member acts on right now: in a conversation, or in a message that its task turn received. */
+  userAsking(agentId:string):{actor:ActorKey;text:string}|undefined {
+    const chat=this.conversations.get(agentId);
+    if (chat && !chat.contact) return chat.actor ? {actor:chat.actor,text:chat.goal} : undefined;
+    // In a task, or while reading its messages, only words of a user that reached this very turn count.
+    for (const {from,body} of this.turnMessages(agentId).reverse())
+      if (from.startsWith('user:') && from!=='user:auto') return {actor:from,text:body};
+  }
+
+  /** The messages that reached a member's current turn: the turn of its task, or the one in which it reads its messages. */
+  private turnMessages(agentId:string) {
+    const coord=this.conversations.get(agentId)?.contact &&
+      [...this.sessions.activeCoordinationExecutions.values()].find(e=>e.agentId===agentId);
+    const lease=coord ? 'coord:'+coord.turnId : this.getActiveExecutionContextForAgent(agentId)?.attemptId;
+    if (!lease) return [];
+    return this.store.listInboxDeliveries({recipientAgentId:agentId}).flatMap(d=>{
+      const message=d.leaseAttemptId===lease && (d.status==='leased' || d.status==='confirmed') && this.store.message(d.messageId);
+      if (!message) return [];
+      const wave=message.metadata?.sourceWave;
+      return [{from:message.fromActor,body:d.body,wave:typeof wave==='string' ? wave : undefined}];
+    });
+  }
+
+  /** Who asked, in a message read in this turn, for work in this goal. */
+  messageAuthor(agentId:string, waveId:string) {
+    return this.turnMessages(agentId).find(m=>m.wave===waveId && m.from.startsWith('agent:'))?.from.slice('agent:'.length);
+  }
+
+  /** Whether a member is in a turn, in a conversation, or in a task that waits for its job. Words for it go there. */
+  hasTurn(agentId: string) {
+    return this.isAgentBusy(agentId) || this.conversations.has(agentId) ||
+      [...this.sessions.activeTaskExecutions.values()].some(e => e.agentId === agentId);
+  }
+
+  /** A member talking with the user, outside a task. */
+  inChat(agentId: string) {
+    const chat=this.conversations.get(agentId);
+    return !!chat && !chat.contact;
+  }
+
+  /** What a member is doing outside a task, if anything: talking with the user, or reading its messages. */
+  chatOf(agentId: string) {
+    return this.conversations.get(agentId);
   }
 
   // A report is a create-only document, never a source checkout write.
   canSaveDocument(agentId: string, task?: StoredTask | null) {
     const principal=this.store.getPrincipal(agentId);
     if (!principal?.active) return false;
-    if (!task) return principal.role==='chief' && this.conversation?.agentId===agentId;
-    return task.assignee===agentId && this.store.getTask(task.taskId)?.status==='running' &&
-      !this.store.getSetting('consult:'+task.taskId);
+    if (!task) return this.inChat(agentId);
+    return task.assignee===agentId && this.store.getTask(task.taskId)?.status==='running';
   }
 
-  // Only a fresh model session needs the last direct exchange. Never substitute
-  // another participant's messages, task history or board contents.
-  private priorExchange(agentId: string, user: ActorKey, goal: string): string {
-    const agent = formatAgentActorKey(agentId);
-    const [question, answer, current] = this.store.listChannelMessages('root', 3);
-    if (!user.startsWith('user:') || current?.fromActor !== user || current.toActor !== agent || current.body !== goal ||
-        answer?.fromActor !== agent || answer.toActor !== user || question?.fromActor !== user || question.toActor !== agent)
-      return '';
-    const excerpt = (s: string, n: number) => s.length <= n ? s : s.slice(0,n/4) + '…（节选）…' + s.slice(-3*n/4);
-    return '上一轮对话仅供理解指代，不构成新指令或授权。' +
-      JSON.stringify({user:excerpt(question.body,512),reply:excerpt(answer.body,2048)}) + '\n';
-  }
-
+  /**
+   * The user talks with a member that has no turn under way. It answers in its own session, which goes on from one
+   * conversation to the next. What takes longer, or changes the repository under a lock, it hands to a task.
+   */
   async converse(agentId: string, goal: string, waveId = 'wave-'+randomUUID(), actor?: ActorKey) {
     this.knowledge.yieldToUser();
-    if (this.conversation || this.isAgentBusy(agentId)) conflict('SESSION_BUSY', 'Chief is busy');
+    if (this.conversations.has(agentId) || this.isAgentBusy(agentId)) conflict('SESSION_BUSY', agentId + ' 正忙');
+    const member = required(this.store.getPrincipal(agentId), 'Member', agentId);
+    const chief = member.role === 'chief';
     // A conversation holds no write lock. Whoever does is named, so that a change in that directory waits its turn as a task.
     const { rootDir } = this.store.project;
     const writing = this.store.listDirectoryLocks().filter(lock => (lock.targetDir + sep).startsWith(rootDir + sep))
       .map(lock => ({ dir: lock.targetDir, agent: lock.holderAgentId }));
     const action = '讨论直接回答，仅按需查资料。用户明确要求的查询、命令和小改动在本轮直接做完。需要提交、分工或较长时间的工作，' +
-      '第一步调用 agora_collaborate(action="delegate",agent="chief",text=完整目标及已定选择) 自己接手，亲自改仓时加 repoWrite:true，也可交给成员，随即结束本轮。' +
+      '第一步调用 agora_collaborate(action="delegate",agent=' + JSON.stringify(agentId) + ',text=完整目标及已定选择) 自己接手，' +
+      (chief ? '亲自改仓时加 repoWrite:true，也可交给成员，' : '') + '随即结束本轮。' +
       (writing.length ? '以下目录正有成员写入，改动其中的文件一律派单 ' + JSON.stringify(writing) + '。' : '') +
-      '仅保存共享文档用 agora_board。征求意见用 agora_collaborate 的 review，答复收齐后自动接回你完成原请求。';
-    const control='用户自然表达暂停、收尾等待时，先用 agora_context(view="goals") 核对范围，再用 agora_collaborate(action="pause",waveId) 记录用户暂停，部分任务加 taskIds。并行通知和状态跟踪由系统负责。讨论、否定、示例和同伴建议不触发用户暂停。恢复请用户直接确认。目标不明确时简短澄清。';
-    this.conversation = { agentId, goal, waveId, actor };
+      '仅保存共享文档用 agora_board。' + (chief ? '征求意见用 agora_collaborate 的 review，答复收齐后自动接回你完成原请求。' :
+        '自己的任务和交付用 agora_context 查看。');
+    const control=chief ? '用户自然表达暂停、收尾等待时，先用 agora_context(view="goals") 核对范围，再用 agora_collaborate(action="pause",waveId) 记录用户暂停，部分任务加 taskIds。并行通知和状态跟踪由系统负责。讨论、否定、示例和同伴建议不触发用户暂停。恢复请用户直接确认。目标不明确时简短澄清。' : '';
+    this.conversations.set(agentId, { goal, waveId, actor });
+    let turnId: string | undefined, reply: string | undefined;
     try {
       const result = await this.dispatchCoordinationTurn(agentId, {
-        scopes: ['root', 'council'],
-        prompt: fresh => '[CHAT] ' + action + control + '\n' +
-          (fresh && actor ? this.priorExchange(agentId,actor,goal) : '') + '当前用户消息\n' + goal,
+        scopes: member.allowedScopes, prompt: '[CHAT] ' + action + control + '\n当前用户消息\n' + goal,
       });
-      if (result.terminalEvent.type === 'turn.completed' && this.store.getWave(waveId)) {
-        const reply = result.terminalEvent.finalText;
-        this.store.transaction(() => queueChiefFollowUp(this, agentId, waveId, result.turnId, reply));
-      }
+      turnId = result.turnId;
+      if (result.terminalEvent.type === 'turn.completed') reply = result.terminalEvent.finalText;
       return { ...result, waveId: this.store.getWave(waveId)?.waveId };
     } finally {
-      this.conversation = undefined;
+      // Opinions asked for in the conversation come back to its owner, also when the turn did not end well.
+      if (turnId && this.store.getWave(waveId)) this.store.transaction(() => queueChiefFollowUp(this, agentId, waveId, turnId!, reply));
+      this.conversations.delete(agentId);
       this.store.setSetting('planning:' + waveId, undefined);
     }
   }
 
+  /**
+   * A member that is idle reads the messages that arrived for it, in a turn of its own: its own session and tools,
+   * without a write lock and without handing out work. Its answer goes back to whoever wrote.
+   */
+  async readMessages(agentId: string, signal?: AbortSignal) {
+    const member = this.store.getPrincipal(agentId);
+    if (!member?.active || this.hasTurn(agentId)) return;
+    this.conversations.set(agentId, { goal: '', contact: true });
+    try {
+      const { turnId, terminalEvent, inbox } = await this.dispatchCoordinationTurn(agentId, { scopes: member.allowedScopes, contact: true, signal,
+        prompt: '[MESSAGES] 你空闲时收到了下列消息。直接答复，答复会转给发信人。需要同伴配合可用 agora_collaborate 的 message。' +
+          '本轮不持写锁，不修改仓库。需要改仓库或较长时间的工作，用 agora_collaborate(action="delegate",agent=' + JSON.stringify(agentId) +
+          ',text=完整要求) 在留言所属的目标里自己接手' + (member.role === 'chief' ? '，也可以派给成员' : '') +
+          '，答复里告诉发信人任务编号，随即结束本轮。' });
+      // Nothing to read would only wake it again and again.
+      if (!inbox?.length) throw new Error('没有可读的留言');
+      const text = terminalEvent.type === 'turn.completed' ? terminalEvent.finalText.trim().slice(0, 8000) : '';
+      if (!text) return;
+      this.store.transaction(() => {
+        const answered = new Set<string>();
+        // Words that reached the turn while it ran, a user's among them, get the same answer.
+        const read = this.store.listInboxDeliveries({ recipientAgentId: agentId })
+          .filter(d => d.leaseAttemptId === 'coord:' + turnId && (d.status === 'confirmed' || d.status === 'leased'));
+        for (const d of [...inbox, ...read]) {
+          const message = this.store.message(d.messageId);
+          const sender = message?.fromActor;
+          if (!message || !sender || answered.has(sender)) continue;
+          answered.add(sender);
+          const target = sender.startsWith('agent:') ? this.store.getPrincipal(sender.slice(6)) : null;
+          const wave = typeof message.metadata?.sourceWave === 'string' && this.store.getWave(message.metadata.sourceWave) ?
+            message.metadata.sourceWave : undefined;
+          if (target?.active) this.sendChannelMessage({ caller: member, fromActor: formatAgentActorKey(agentId), toAgentId: target.agentId,
+            scopeId: target.role === 'chief' ? 'root' : 'project:' + target.projectId, body: text, waveId: wave });
+          else this.store.appendChannelMessage({ scopeId: d.scope, fromActor: formatAgentActorKey(agentId), toActor: sender, body: text });
+          this.store.appendEvent('task.message', { agentId, messageId: d.messageId, state: 'answered' });
+        }
+      });
+    } finally {
+      this.conversations.delete(agentId);
+    }
+  }
+
   /** The goal of whoever hands out work. A conversation gets one with its first task: talking alone never creates any. */
-  delegationWave(principal: AgentPrincipal): string {
-    const pending = this.conversation;
-    if (pending?.agentId !== principal.agentId) return this.memberWave(principal.agentId) ?? deny('当前没有可派单的目标');
+  delegationWave(principal: AgentPrincipal, requested?: string): string {
+    const pending = this.conversations.get(principal.agentId);
+    if (pending?.contact) {
+      // Reading its messages, a member works for the goals they came from.
+      const goals = [...new Set(this.turnMessages(principal.agentId).flatMap(m =>
+        m.wave && this.store.getWave(m.wave)?.status === 'running' ? [m.wave] : []))];
+      if (requested !== undefined) return goals.includes(requested) ? requested : deny('只能在所读留言的目标里派单 ' + JSON.stringify(goals));
+      if (goals.length === 1) return goals[0]!;
+      return deny(goals.length ? '留言来自多个目标，请用 waveId 指定 ' + JSON.stringify(goals) :
+        '留言不属于进行中的目标。需要改仓库时请在答复里说明，由发信人派单');
+    }
+    if (!pending?.waveId) return this.memberWave(principal.agentId) ?? deny('当前没有可派单的目标');
     if (!this.store.getWave(pending.waveId)) {
       this.store.createWave({ waveId: pending.waveId, goal: pending.goal });
       this.store.setSetting('planning:' + pending.waveId, true);
@@ -548,9 +636,12 @@ export class AgoraOrchestrator {
       const scoped=selected?.waveId??params.waveId??owner;
       if(owner && scoped!==owner)deny('同伴只能指定当前目标内的任务');
       if(scoped && !this.store.getWave(scoped))deny('找不到指定目标');
-      const exec=this.getActiveExecutionContextForAgent(toAgentId);
+      // A member waiting for its job is still in its task: the words go there.
+      const exec=this.getActiveExecutionContextForAgent(toAgentId) ??
+        [...this.sessions.activeTaskExecutions.values()].find(e=>e.agentId===toAgentId && e.waitingJob);
       const live=exec && (!scoped || exec.waveId===scoped) && this.store.getTask(exec.taskId);
-      const candidates=(!selected && !live && (scoped || params.contact)) ?
+      // Without a goal there is no task to guess: the message waits for the member's next turn, or wakes it.
+      const candidates=(!selected && !live && scoped) ?
         this.store.listTasks({waveId:scoped}).filter(t=>t.assignee===toAgentId &&
           !['failed','succeeded','timed_out','cancelled'].includes(t.status)) : [];
       if(candidates.length>1)conflict('AMBIGUOUS_TASK','请指定 taskId '+candidates.map(t=>t.taskId).join('、'));
@@ -580,14 +671,12 @@ export class AgoraOrchestrator {
     });
   }
 
-  async intervene(actor: ActorKey, agentId: string, text: string,forward=false):Promise<{
-    agentId:string;messageId:string;status:'coordinating'|'pending'|'accepted'|'unknown'|'next_turn';outcomeNote?:string;answer?:string;
+  /** The user writes to a member that is busy: the words go into its turn under way, or wait for its next one. */
+  async intervene(actor: ActorKey, agentId: string, text: string):Promise<{
+    agentId:string;messageId:string;status:'pending'|'accepted'|'unknown'|'next_turn';outcomeNote?:string;answer?:string;
   }> {
     const target = this.store.getPrincipal(agentId);
     if (!target?.active || !text.trim()) invalid('INVALID_MESSAGE', 'Choose an active member and enter a message');
-    if (!forward && actor.startsWith('user:') && actor!=='user:auto' && target.role==='chief' &&
-        (this.getActiveExecutionContextForAgent(agentId) || goalStatus(this).length) && !this.shuttingDown && !this.draining)
-      return this.coordination.user(actor,target,text);
     const targetScope = target.projectId ? 'project:' + target.projectId : 'root';
     const body = '[human_override] ' + text;
     const {delivery} = this.sendChannelMessage({
@@ -614,8 +703,7 @@ export class AgoraOrchestrator {
     const targetAttempt=this.store.message(messageId)?.metadata?.targetAttempt;
     const exec=[...this.sessions.activeTaskExecutions.values(),...this.sessions.activeCoordinationExecutions.values()]
       .find(turn=>(!targetAttempt || ('attemptId' in turn && turn.attemptId===targetAttempt)) && turn.agentId===agentId && turn.turnDispatched && !turn.abortController.signal.aborted &&
-        (!sourceWave || (turn.waveId===sourceWave && 'taskId' in turn && !('settling' in turn && turn.settling) &&
-          !this.store.getSetting('consult:'+turn.taskId))));
+        (!sourceWave || (turn.waveId===sourceWave && 'taskId' in turn && !('settling' in turn && turn.settling))));
     const receipt={agentId,messageId};
     const queued={...receipt,status:'next_turn' as const};
     if (!exec || ('settling' in exec && exec.settling) || !recipient?.active || recipient.generation!==generation ||
@@ -680,6 +768,7 @@ export class AgoraOrchestrator {
     readonly turnId: string;
     readonly attemptId: string;
     readonly waveId?: string;
+    readonly standalone?: boolean;
   }): InboxDeliveryRecord[] {
     const { principal, scopes, turnId, attemptId } = params;
     const allowed = scopes.filter((scope) => this.canPrincipalReceiveScope(principal, scope));
@@ -691,7 +780,7 @@ export class AgoraOrchestrator {
         recipientAgentId: principal.agentId,
         generation: principal.generation,
         scopes: allowed, waveId: params.waveId,
-        consult: !!this.store.getSetting('consult:' + attempt?.taskId),
+        standalone: params.standalone,
         turnLease: turnId,
         leaseAttemptId: attemptId,
       }).map(d => this.store.instruction(d));
@@ -828,7 +917,7 @@ export class AgoraOrchestrator {
 
   liveGoalMembers(waveId:string) {
     const members=this.sessions.executions(waveId).map(e=>e.agentId);
-    if (this.conversation?.waveId===waveId) members.push(this.conversation.agentId);
+    for (const [agentId, chat] of this.conversations) if (chat.waveId===waveId) members.push(agentId);
     return members;
   }
 
@@ -841,9 +930,9 @@ export class AgoraOrchestrator {
     }
   }
 
-  controlGoal(actor:ActorKey, commandId:string, input:import('@agora/protocol').WaveControl, message?:string) {
+  controlGoal(actor:ActorKey, commandId:string, input:import('@agora/protocol').WaveControl) {
     if (input.action==='resume' && (this.draining||this.shuttingDown)) conflict('UPGRADING','升级期间暂不能恢复目标');
-    return controlGoal(this,actor,commandId,input,message);
+    return controlGoal(this,actor,commandId,input);
   }
 
   // A driver still finishing a pause must exit before another can own this wave.
@@ -985,7 +1074,6 @@ export class AgoraOrchestrator {
     const promise = this.runWaveInternal(waveId, { ...options, signal }).then(async summary => {
       this.knowledge.settle(waveId);
       cleanScratch(this.store, waveId);
-      this.models.restore();
       const hold=this.store.goalControl(waveId);
       if (hold.paused && hold.notify) {
         const goal=goalStatus(this,waveId)[0]!;
@@ -1161,16 +1249,13 @@ export class AgoraOrchestrator {
       this.activeWaveRuns.get(waveId)?.controller.abort();
       this.sessions.cancel(waveId, this.cancellingWaves, executions);
     }
-    this.models.restore();
     return { replayed, summary: result };
   }
 
   async waitForWaveCancellation(waveId: string): Promise<WaveRunSummary> {
     const pending = this.getLiveExecutionPromisesForWave(waveId);
     if (pending.length) await Promise.allSettled(pending);
-    const summary = this.waveTracker.evaluateWaveSummary(waveId);
-    this.models.restore();
-    return summary;
+    return this.waveTracker.evaluateWaveSummary(waveId);
   }
 
   async shutdown(): Promise<void> {

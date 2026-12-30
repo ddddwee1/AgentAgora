@@ -34,17 +34,6 @@ export class IdempotencyConflictError extends AgoraCoreError {
   }
 }
 
-export class RevisionConflictError extends AgoraCoreError {
-  constructor(entity: string, expected: number, actual: number) {
-    super(
-      'REVISION_CONFLICT',
-      409,
-      `Revision conflict on ${entity}: expected revision ${expected}, actual ${actual}`,
-      { entity, expected, actual },
-    );
-  }
-}
-
 export class AlreadyDecidedError extends AgoraCoreError {
   constructor(entity: string, id: string, currentState: string) {
     super(

@@ -29,7 +29,7 @@ function children(store:WorkspaceStateStore,t:StoredTask) {
 function validateRecipient(store:WorkspaceStateStore,t:StoredTask,who:string) {
   const recipient=required(store.getPrincipal(who),'Member',who);
   if (recipient.role!=='worker'||!recipient.active||who===t.assignee||recipient.projectId!==t.projectId) deny('接手人须为本目标可用的另一名项目成员');
-  if (store.getPrincipal(t.assignee)?.role!=='worker'||store.getSetting('consult:'+t.taskId))
+  if (store.getPrincipal(t.assignee)?.role!=='worker')
     deny('仅普通工作任务可移交执行权');
   if (children(store,t).some(child=>child.assignee===who || child.helper?.reviewOf?.author===who))
     deny('不能把任务交给正在等待的下游成员或被审作者');

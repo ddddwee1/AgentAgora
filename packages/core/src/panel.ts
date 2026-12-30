@@ -30,7 +30,7 @@ function line(type:string, data:Record<string,unknown>, local:boolean) {
     case 'task.updated': return '任务状态 · '+labelOf(data.status);
     case 'task.submitted': return '已提交成果，等待结算';
     case 'task.engine_retry': return '引擎暂时不可用，自动重试一次';
-    case 'task.helper_interrupted': return '成员中断，已通知委派人';
+    case 'task.helper_interrupted': return '直接委派未交付，已交给 Chief';
     case 'turn.tool_completed': {
       const hint=safeToolHint(data.reason);
       const name=local || data.toolName==='agora_context' || data.toolName==='agora_collaborate' ? data.toolName : '工具';
@@ -39,7 +39,6 @@ function line(type:string, data:Record<string,unknown>, local:boolean) {
     case 'reconciliation.required': return '执行中断，待确认停止';
     case 'reconciliation.completed': return data.again===false?'已确认停止':'已确认停止，任务继续';
     case 'approval.answered': return '引擎申请执行 · '+labelOf(data.decision)+(local?' · '+String(data.summary).split('\n',1)[0]:'');
-    case 'task.evidence_linked': return '已关联复审或补交';
     case 'task.source_read': return local?'已查阅项目资料':undefined;
     case 'model.changed': return '换引擎 · '+data.from+' → '+data.to;
   }

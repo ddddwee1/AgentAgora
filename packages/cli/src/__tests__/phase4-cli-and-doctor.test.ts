@@ -21,8 +21,6 @@ describe('Phase 4 CLI (`doctor`)', () => {
     for (const name of ['agy', 'codex', 'claude']) {
       writeFileSync(join(tempDir, name), '#!/bin/sh\n[ "$1" = auth ] && echo \'{"loggedIn":true,"authMethod":"claude.ai"}\' && exit 0\necho "test 47.0.999"\n', {mode: 0o700});
     }
-    // And for the program that the process guard needs on Linux.
-    writeFileSync(join(tempDir, 'bwrap'), '#!/bin/sh\nexit 0\n', {mode: 0o700});
     vi.stubEnv('PATH', tempDir + ':' + process.env.PATH);
     try {
       const { checks } = await runDoctor({});

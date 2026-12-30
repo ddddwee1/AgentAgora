@@ -27,7 +27,6 @@ test('the current goal separates requests, failures, queueing and multiple activ
   const tasks = [
     {waveId:'previous',taskId:'previous',status:'awaiting_human'},
     {waveId:goal.waveId,taskId:'owner',status:'waiting_dependency'},
-    {waveId:goal.waveId,taskId:'backfilled',status:'failed',replacedBy:'2'},
     ...members,
   ];
   const work = goalWork(tasks,goal);
@@ -36,7 +35,9 @@ test('the current goal separates requests, failures, queueing and multiple activ
   assert.deepEqual(work.issues.map(t=>t.taskId),['2','6']);
   assert.deepEqual(work.rows.map(t=>t.taskId),['1','4','2','6','0']);
   assert.deepEqual(members.map(taskTone),['','good','danger','warn','good','warn','danger']);
-  assert.equal(taskTone(tasks[2]),'');
+  // Work handed out that stopped is for its owner to settle: on record with its tone, not a request.
+  assert.equal(sectionOf({status:'failed',parentTaskId:'owner'}),'closed');
+  assert.equal(taskTone({status:'failed',parentTaskId:'owner'}),'danger');
   assert.equal(taskTone({status:'succeeded',assessment:['unverified']}),'warn');
   assert.equal(taskTone({status:'succeeded',assessment:['failed']}),'danger');
   assert.equal(goalWork([],undefined).rows.length,0);
@@ -45,12 +46,14 @@ test('the current goal separates requests, failures, queueing and multiple activ
 test('finished goals preserve their own reported exceptions without a pending reply badge', () => {
   const goal = {waveId:'w',rootId:'owner',highlights:['owner','done','old','missing']};
   const tasks = [{status:'succeeded',taskId:'owner',waveId:'w'},
-    {status:'failed',taskId:'old',waveId:'w',replacedBy:'done'},
-    {status:'succeeded',taskId:'done',waveId:'w'}];
-  assert.deepEqual(goalWork(tasks,goal).rows,[tasks[2]]);
-  tasks[2].assessment=['failed'];
+    {status:'failed',taskId:'old',waveId:'w',parentTaskId:'owner'},
+    {status:'succeeded',taskId:'done',waveId:'w',parentTaskId:'owner',assessment:['failed']}];
+  // What the work handed out ran into is its owner's to settle: shown, not raised again.
+  assert.deepEqual(goalWork(tasks,goal).rows,[tasks[2],tasks[1]]);
+  assert.deepEqual(goalWork(tasks,goal).issues,[]);
+  tasks[0].assessment=['failed'];
   const work=goalWork(tasks,goal);
-  assert.deepEqual(work.issues,[tasks[2]]);
+  assert.deepEqual(work.issues,[tasks[0]]);
   assert.equal(work.requests.length,0);
 });
 
@@ -70,7 +73,7 @@ test('groups work by goal across projects, preserves queued and exceptional resu
   assert.equal(waiting.list[1].rows.length,0);
   assert.equal(sectionOf({status:'succeeded',assessment:['unverified']}),'attention');
   assert.equal(sectionOf({status:'succeeded',assessment:['failed']}),'attention');
-  assert.equal(sectionOf({status:'failed',replacedBy:'next'}),'closed');
+  assert.equal(sectionOf({status:'failed',parentTaskId:'root'}),'closed');
   assert.equal(sectionOf({status:'needs_reconciliation'}),'attention');
 });
 test('combines current load and per-model history without inventing missing token counts', () => {
@@ -116,7 +119,7 @@ test('the parts of a goal count each task once, and an exception does not take a
   const task = (taskId, status, more) => ({ taskId, status, waveId: 'w', updatedAt: 1, ...more });
   const goal = { waveId: 'w', rootId: 'root', total: 7, delivered: 2 };
   const tasks = [task('root', 'waiting_dependency'), task('a', 'running'), task('b', 'failed'), task('c', 'awaiting_human'),
-    task('d', 'succeeded', { assessment: ['partial'] }), task('e', 'succeeded'), task('f', 'ready'), task('g', 'running', { waveId: 'other' }), task('h', 'failed', { replacedBy: 'a' })];
+    task('d', 'succeeded', { assessment: ['partial'] }), task('e', 'succeeded'), task('f', 'ready'), task('g', 'running', { waveId: 'other' })];
   const parts = goalParts(goal, goalWork(tasks, goal));
   assert.deepEqual(parts, { total: 7, delivered: 2, running: 1, waiting: 2, attention: 2 });
   assert.equal(parts.delivered + parts.running + parts.waiting + parts.attention, parts.total);
@@ -124,11 +127,10 @@ test('the parts of a goal count each task once, and an exception does not take a
 
 test('a goal in the list knows how many of its tasks ended, whatever the filter shows', () => {
   const task = (taskId, status, waveId) => ({ taskId, status, waveId, updatedAt: 1, title: taskId });
-  const tasks = [task('a', 'succeeded', 'w1'), task('b', 'cancelled', 'w1'), task('c', 'running', 'w2'), task('d', 'succeeded', 'w2'),
-    { ...task('e', 'succeeded', 'w2'), replacedBy: 'd' }];
+  const tasks = [task('a', 'succeeded', 'w1'), task('b', 'cancelled', 'w1'), task('c', 'running', 'w2'), task('d', 'succeeded', 'w2')];
   const { list } = taskGroups(tasks, undefined, 'running', '');
   assert.deepEqual(list.map(({ id, size, closed, total, delivered, rows }) => [id, size, closed, total, delivered, rows.length]),
-    [['w1', 2, 2, 2, 1, 0], ['w2', 3, 2, 2, 1, 1]]);
+    [['w1', 2, 2, 2, 1, 0], ['w2', 2, 1, 2, 1, 1]]);
 });
 
 test('a message just sent shows until the transcript holds the same words once more', async () => {

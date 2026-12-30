@@ -5,7 +5,7 @@ export const AssessmentSchema = z.enum(['passed','failed','unverified','deferred
 export type Assessment = z.infer<typeof AssessmentSchema>;
 export const ReportSchema = z.object({
   assessment: z.array(AssessmentSchema).nonempty().optional(),
-  localPassed:z.boolean().optional(), evidenceRefs:z.array(z.string().min(1)).optional(),
+  evidenceRefs:z.array(z.string().min(1)).optional(),
 });
 export type Report = z.infer<typeof ReportSchema>;
 
@@ -65,8 +65,8 @@ export type McpServerSpec = z.infer<typeof McpServerSpecSchema>;
 export const EffectiveSessionCapabilitiesSchema = z.object({
   engineKind: EngineKindSchema,
   ...nonempty('engineVersion', 'platform'),
-  /** `full`: whatever the user may do. `limited`: legacy value from older sessions. `none`: only thinks. */
-  access: z.enum(['full', 'limited', 'none']),
+  /** `full`: whatever the user may do. `none`: only thinks. */
+  access: z.enum(['full', 'none']),
   steer: z.boolean(),
   interactiveApproval: z.boolean(),
 });

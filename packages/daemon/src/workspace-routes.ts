@@ -1,7 +1,7 @@
 import type { ActorKey, DaemonRpcRequest, PersistentWorkspaceEvent, TransientStreamDelta } from '@agora/protocol';
 import { logFailure, ModelChoiceSchema, ProductionEngineKindSchema, WaveControlSchema } from '@agora/protocol';
 import {
-  observeDevices, coordinationSummary, type AgoraOrchestrator, UserWorkspace, goalDirective, submissionControl, inspectTask, reread, readLibrary, EntityNotFoundError,
+  observeDevices, coordinationSummary, type AgoraOrchestrator, UserWorkspace, inspectTask, reread, readLibrary, EntityNotFoundError,
 } from '@agora/core';
 import { RoleScopedMcpRouter } from '@agora/mcp-server';
 
@@ -46,20 +46,9 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
     case 'workspace.submit': {
       if (!local && actorKey==='user:cli') throw new Error('提交用户与来源不符');
       const input=workspaceSubmission(p);
-      if (p.actorKey!==undefined && submissionControl(input))
-        throw new Error('目标控制必须由操作人直接发起');
       if (p.mode !== undefined || p.review !== undefined) throw new Error('消息自动处理，无需指定模式或验收策略');
       ws.models.refresh();
       return userWorkspace.submit(actorKey, commandId, input);
-    }
-    case 'workspace.message': {
-      const message=String(p.text??'');
-      const control=p.agentId==='chief' && goalDirective(message);
-      if (control) {
-        if (p.actorKey!==undefined) throw new Error('目标控制必须由操作人直接发起');
-        return ws.controlGoal(actorKey,commandId,control,message);
-      }
-      return ws.intervene(actorKey,String(p.agentId),message);
     }
     case 'model.default': {
       if (p.scope === undefined) {
@@ -151,11 +140,11 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       const coordination=coordinationSummary(store,task);
       if(!latest && coordination)return {report:{taskId:id,assignee:task.assignee,status:task.status,coordination,
         turnError:store.getSetting('turnError:'+id),...facts}};
-      if (!latest && facts.interrupted) return {report:{taskId:id,assignee:task.assignee,status:task.status,
+      if (!latest && task.status==='failed') return {report:{taskId:id,assignee:task.assignee,status:task.status,
         turnError:store.getSetting('turnError:'+id),...facts}};
       if (!latest) throw new Error('此任务尚无交付');
       return {report: {taskId: id, assignee: task.assignee, coordination, evidenceRef:artifactId, version: latest.versionRef, verdict, ...facts,
-        evidence: store.readEvidence(latest), review: latest.verdictNote}};
+        evidence: store.readEvidence(latest)}};
     }
     case 'task.pause': {
       const mode=WaveControlSchema.shape.mode.parse(p.mode);

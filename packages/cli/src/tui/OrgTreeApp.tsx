@@ -7,7 +7,7 @@ import { Box, Text, useApp, useInput, usePaste, useWindowSize } from 'ink';
 import { inProgress, type Handoff } from '../upgrade/state.js';
 import { pairComputer, type PairStep } from '../remote-pair.js';
 import { remoteLabels, type RemoteSession } from './remote.js';
-import { deliveryLabel, engineSwitchLabel, presetLabel, taskLabel, goalTime } from './results.js';
+import { deliveryLabel, presetLabel, taskLabel, goalTime } from './results.js';
 import { chatProgress, type OrgTreeNode, type TuiStreamStore, type TuiViewState } from './stream-store.js';
 import { displayWidth, truncateToDisplayWidth as fit, wrapRows } from './text-width.js';
 import { draftLine, useComposer, type Intent } from './composer.js';
@@ -235,7 +235,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const cancelGoal=()=>{if (cancelId) begin('command','/cancel '+cancelId);};
   const riskCount=scoped.filter(t=>t.attention || ['awaiting_human'].includes(t.status)).length;
   const overview=panel==='tasks' && goal && height>=4 ? [
-    [goal.label,riskCount?'待处理 '+riskCount+' 项 (!)':'',goal.history,goal.title,goal.exceptions?'验收例外 '+goal.exceptions:''].filter(Boolean).join(' · '),
+    [goal.label,riskCount?'待处理 '+riskCount+' 项 (!)':'',goal.title].filter(Boolean).join(' · '),
     (goal.paused&&goal.active?'仍在执行 '+goal.runningMembers.map(who).join('、')+' · ':'')+
     '已交付 '+goal.delivered+'/'+goal.total+' · 活跃 '+goal.active+'/'+goal.members+
       ' · 等待 '+goal.waiting+' · '+goalTime(goal,tasks,state.activity,now),
@@ -301,15 +301,12 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       ...usageRows(task.progress)] : []),
     ...(task.requestedBy ? ['委派人  ' + task.requestedBy] : []),
     ...(deliveryLabel(task) ? ['交付  ' + deliveryLabel(task)] : []),
-    ...(task.engineSwitch ? ['换引擎  ' + engineSwitchLabel(task.engineSwitch)] : []),
     ...(task.lastCommand ? [['上次命令  '+task.lastCommand.label,task.lastCommand.reason,
       '退出码 '+task.lastCommand.exitCode, task.lastCommand.durationMs!=null && Math.floor(task.lastCommand.durationMs/1000)+' 秒',
       task.lastCommand.gitTransfer && '有 Git 对象传输'].filter(Boolean).join(' · ')] : []),
     ...(task.fileCount !== undefined ? ['可识别变更文件  ' + task.fileCount] : []),
     ...(task.startupError ? [task.startupError] : []),
     ...(task.turnError ? [task.turnError] : []),
-    ...(task.replacedBy ? ['关联后续任务  '+task.replacedBy] : []),
-    ...(task.coverageReason ? [(task.interrupted?'补交依据  ':'复审依据  ')+task.coverageReason] : []),
     ...(task.acceptanceCriteria !== task.title ? ['验收要求  ' + (task.acceptanceCriteria || '未指定')] : []),
     '任务  ' + task.taskId + ' · 目标 ' + task.waveId,
     ...(task.waitsFor?.length?['正在等待  '+task.waitsFor.join('、')]:[]),
@@ -325,7 +322,6 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ...(!small ? ['引擎      ' + member.engineKind] : []),
     '请求      ' + (member.requestedModel ?? '沿用配置'),
     '绑定      ' + (member.model ?? '未载入'),
-    ...(member.standInFor ? ['暂代      ' + member.standInFor + ' · 目标结束后恢复'] : []),
     '引擎确认  ' + (member.confirmedModel ?? '暂无确认'),
     '推理      ' + (member.effort ?? '未载入') + (member.pending ? ' · 下轮生效' : ''),
     ...(state.usage ? ['', '工作区累计 · ' + state.usage.turns + ' 轮', ...usageRows(state.usage)] : []),

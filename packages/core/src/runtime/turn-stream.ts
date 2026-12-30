@@ -1,6 +1,5 @@
 import { logFailure, type Assessment, type ToolActivity } from '@agora/protocol';
 import { modelFailure, type Refusal } from '../org/models.js';
-import { engineLabel } from '../org/runtime.js';
 import { recordProgress, operation, toolLabel, failureCategory, gitStage } from './progress.js';
 import type {
   AgentPrincipal, AgoraEvent, PersistentWorkspaceEvent, TransientStreamDelta, UserInputRecord,
@@ -41,7 +40,7 @@ interface Turn {
   attemptId: string;
   waveId?: string;
   startedAt: number;
-  task?: { taskId: string; pool: 'execution' | 'interaction'; review: boolean };
+  task?: { taskId: string; pool: 'execution' | 'interaction' };
   waitForJob?:(ended:boolean)=>Promise<import('./jobs.js').Job[]>;
   /** Whether the user asked for this turn to stop. */
   cancelRequested(): boolean;
@@ -232,8 +231,6 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
   const report=finalEv.type==='turn.completed' && (submitted ?? finalEv.report);
   const confirmed=!!report && !!(submitted?.text || (finalEv.type==='turn.completed' && finalEv.finalText.trim()));
   const flags=new Set<Assessment>(report && report.assessment || []);
-  const localPassed=!!(task?.review && report && report.localPassed);
-  if (localPassed) flags.add('unverified');
   if (flags.size>1) flags.delete('passed');
   const assessment=flags.size ? [...flags] : undefined;
   function persist(refusal?: Refusal) {
@@ -256,10 +253,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       : finalEv.type === 'turn.cancelled' ? 'cancelled' : 'failed';
     store.upsertTurnRecord({ ...record, terminalStatus, endedAt: clock.now(),
       ...('usage' in finalEv && finalEv.usage ? { usage: finalEv.usage } : {}) });
-    // The owner of the task and the user learn from this alone that a different engine was at work.
-    const failure = refusal?.message ?? turnFailure(finalEv);
-    const turnError = task && bound.binding.standIn && finalEv.type === 'turn.failed' && !outcomeUnknown
-      ? 'Codex 因 cyber_policy 中止后，由 ' + engineLabel(bound.binding) + ' 接手，本轮仍未完成。' + (failure ?? '') : failure;
+    const turnError = refusal?.message ?? turnFailure(finalEv);
     if (finalEv.type === 'turn.failed' && finalEv.code === 'AGY_INVALID_ARGUMENT' && !outcomeUnknown) {
       // Never resume a rejected provider context, even after a daemon restart.
       store.clearSessionCheckpoint(hostSessionId, record.nativeSessionId);
@@ -269,7 +263,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       ...(lastMessage && 'finalText' in finalEv && lastMessage === finalEv.finalText ? { mirrorsMessage: true } : {}),
       finalText: submitted?.text ?? ('finalText' in finalEv ? finalEv.finalText ?? '' : ''), outcomeUnknown });
   }
-  return { finalEv, outcomeUnknown, issue, persist, lastMessage, submitted, confirmed, assessment, localPassed, usedTools, jobs };
+  return { finalEv, outcomeUnknown, issue, persist, lastMessage, submitted, confirmed, assessment, usedTools, jobs };
 }
 
 /** The files that an approval would change, as far as the engine names them. */

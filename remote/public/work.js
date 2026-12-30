@@ -1,22 +1,19 @@
 // These are display filters over existing tasks, not additional workflow states.
 export const sections = { attention: '待处理', running: '进行中', waiting: '等待中', closed: '已结束' };
 export function sectionOf(t) {
-  if (t.attention) return 'attention';
-  if (t.replacedBy || t.status === 'cancelled') return 'closed';
-  if (['failed','timed_out','awaiting_human','needs_reconciliation'].includes(t.status) ||
-      t.assessment?.some(v => v !== 'passed')) return 'attention';
+  if (t.attention || ['awaiting_human','needs_reconciliation'].includes(t.status)) return 'attention';
+  if (t.status === 'cancelled') return 'closed';
+  // Work handed out that stopped or came back with findings is for its owner to settle. Only a goal's own tasks ask the user.
+  if (['failed','timed_out'].includes(t.status) || t.assessment?.some(v => v !== 'passed')) return t.parentTaskId ? 'closed' : 'attention';
   if (t.status === 'running') return 'running';
   return t.status === 'succeeded' ? 'closed' : 'waiting';
 }
 
-// Outcomes stay visible in history, but only open requests should summon the user.
+// Outcomes stay visible in history with their tone, but only open requests should summon the user.
 export function taskTone(t) {
-  switch (sectionOf(t)) {
-    case 'attention':
-      return t.status === 'failed' || t.status === 'timed_out' || t.assessment?.includes('failed') ? 'danger' : 'warn';
-    case 'running': return 'good';
-    default: return '';
-  }
+  if (t.status === 'failed' || t.status === 'timed_out' || t.assessment?.includes('failed')) return 'danger';
+  if (sectionOf(t) === 'running') return 'good';
+  return sectionOf(t) === 'attention' || t.assessment?.some(v => v !== 'passed') ? 'warn' : '';
 }
 
 // A missing report belongs to the assignment. Resuming the whole goal leaves that assignment blocked.
@@ -30,7 +27,7 @@ export function taskResume(task, goal, tasks = []) {
 export function goalWork(tasks, goal) {
   const requests = [], running = [], waiting = [], issues = [];
   for (const t of tasks) {
-    if (t.replacedBy || (goal && t.waveId !== goal.waveId)) continue;
+    if (goal && t.waveId !== goal.waveId) continue;
     switch (sectionOf(t)) {
       case 'attention':
         if (t.attention || ['awaiting_human','needs_reconciliation'].includes(t.status)) requests.push(t);
@@ -44,7 +41,7 @@ export function goalWork(tasks, goal) {
   const rows = [...running, ...issues, ...waiting.filter(t => t.taskId !== goal?.rootId)];
   if (!rows.length && !requests.length) {
     for (const id of goal?.highlights ?? []) {
-      const task = tasks.find(t => t.taskId === id && id !== goal.rootId && !t.replacedBy);
+      const task = tasks.find(t => t.taskId === id && id !== goal.rootId);
       if (task) rows.push(task);
     }
   }
@@ -65,11 +62,8 @@ export function taskGroups(tasks, goal, filter, scope) {
     group.updated = Math.max(group.updated, t.updatedAt);
     group.size++;
     if (sectionOf(t) === 'closed') group.closed++;
-    // Like the overview of the goal: what a later task replaced does not count.
-    if (!t.replacedBy) {
-      group.total++;
-      if (t.status === 'succeeded') group.delivered++;
-    }
+    group.total++;
+    if (t.status === 'succeeded') group.delivered++;
     if (t.taskId === goal?.rootId || (!t.parentTaskId && !group.title)) group.title = t.goalTitle || t.title;
     if (scope && t.waveId !== scope) continue;
     const section = sectionOf(t);

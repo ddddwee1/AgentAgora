@@ -124,13 +124,8 @@ export const TaskSchema = z.object({
   queueReason: z.string().optional(),
   startupError: z.string().optional(),
   turnError: z.string().optional(),
-  // Codex refused the work and another engine did it.
-  engineSwitch: z.object({ from: z.string(), to: z.string() }).optional(),
-  replacedBy: z.string().optional(),
-  interrupted: z.boolean().optional(),
-  coverageReason: z.string().optional(),
-  localPassed: z.boolean().optional(),
-  coverageLocal: z.boolean().optional(),
+  // The member ended its turn without a report. Its last reply is the delivery, still to be reviewed.
+  implicit: z.boolean().optional(),
   ...nonempty('taskId', 'waveId', 'workspaceId', 'projectId', 'title'),
   required: z.boolean().default(true),
   ...nonempty('assignee'),
@@ -206,8 +201,6 @@ export const ArtifactSchema = z.object({
   versionRef: z.string().min(1),
   evidence: z.string().max(8000).optional(),
   verdict: z.enum(['pending', 'accepted', 'rejected', 'delivered']),
-  verdictBy: ActorKeySchema.nullable().optional(),
-  verdictNote: z.string().nullable().optional(),
   createdAt: z.number().int().nonnegative(),
 });
 export type Artifact = z.infer<typeof ArtifactSchema>;

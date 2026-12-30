@@ -1,6 +1,6 @@
 import { deliveryOutcome } from '@agora/core';
 import { kbReceipt } from './kb-results.js';
-import type { MemberModel, ModelCatalog, Task, TaskStatus, WaveRunSummary } from '@agora/protocol';
+import type { MemberModel, ModelCatalog, Task, TaskStatus } from '@agora/protocol';
 
 export const taskLabels: Record<TaskStatus, string> = {
   pending: '排队中', ready: '已派单', running: '执行中', waiting_dependency: '等待协作',
@@ -9,12 +9,9 @@ export const taskLabels: Record<TaskStatus, string> = {
   cancelled: '已取消',
 };
 
-export function taskLabel(t: Pick<Task,'status' | 'progress' | 'deliveryState' | 'assessment' | 'activity' | 'interrupted' | 'replacedBy' | 'localPassed' | 'coverageLocal'>) {
-  if (t.interrupted) return t.replacedBy ? '中止已补齐' : '中止待补交';
-  if (t.coverageLocal) return '本地问题已关闭';
-  if (t.replacedBy) return '已有后续交付';
-  if (t.localPassed) return '本地通过 · 待验证';
+export function taskLabel(t: Pick<Task,'status' | 'progress' | 'assessment' | 'activity' | 'implicit'>) {
   if (t.status==='running' && !t.activity) return '启动中';
+  if (t.status==='succeeded' && t.implicit) return '未提交报告 · 待复核';
   if (t.status==='succeeded' && t.assessment?.some(s=>s!=='passed')) return '交付有例外';
   if (t.status === 'ready' && t.progress?.turns) return '待继续';
   return taskLabels[t.status];
@@ -23,30 +20,23 @@ export function taskLabel(t: Pick<Task,'status' | 'progress' | 'deliveryState' |
 /** Presets go by their key, except the engine that takes over what Codex refuses. */
 export const presetLabel = (key: string) => key === 'cyberPolicy' ? 'cyber_policy 备用' : key;
 
-/** The engines of a task that did not end where it began. */
-export const engineSwitchLabel = (s: NonNullable<Task['engineSwitch']>) => s.from + ' → ' + s.to + ' · 原引擎因 cyber_policy 中止';
-
 const outcome = {passed:'通过',failed:'未通过',unverified:'未验证',deferred:'搁置'};
-type Facts = Pick<Task, 'assessment' | 'reviewers' | 'requestedBy' | 'deliveryState'> & {verdict?: string};
+type Facts = Pick<Task, 'assessment' | 'reviewers' | 'requestedBy' | 'deliveryState' | 'implicit'> & {verdict?: string};
 export function deliveryLabel(d: Facts) {
   const verdict = d.deliveryState ?? d.verdict;
   if (verdict !== 'delivered' && verdict !== 'accepted') return '';
   const review = verdict === 'accepted' ? '已独立审核' : d.reviewers?.length ?
     '收到 ' + d.reviewers.join('、') + ' 的评审意见' : '未独立审核';
-  const reported=d.assessment?.length ? '模型报告 '+d.assessment.map(s=>outcome[s]).join('、') : '';
+  // Without a report, the member's last reply stands as the delivery until someone has checked it.
+  const reported=d.implicit ? '未提交报告 · 待复核' : d.assessment?.length ? '模型报告 '+d.assessment.map(s=>outcome[s]).join('、') : '';
   return ['已交付',reported || '未验证',review].filter(Boolean).join(' · ');
 }
 
-type Delivery = Facts & Pick<Task, 'engineSwitch'> & { taskId?: string; replacedBy?: string; parentTaskId?: string; optional?: boolean; startupError?: string; turnError?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string; review?: string };
+type Delivery = Facts & { taskId?: string; parentTaskId?: string; optional?: boolean; startupError?: string; turnError?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string };
 
 const waveLabels: Record<string, string> = {
   ...taskLabels, partial_success: '部分完成', awaiting_human: '等待处理',
 };
-
-function interruptionLabel(info?: WaveRunSummary['interruptions']) {
-  if (!info?.total) return '';
-  return info.unresolved.length ? info.unresolved.length+' 项中止待补交' : info.covered+' 项中止已补齐';
-}
 
 const reasons:Record<string,string>={
   model_selection:'待选模型',user_input:'待答复',needs_reconciliation:'待确认停止',
@@ -69,7 +59,7 @@ function modelReceipt(result: { members: MemberModel[]; presets: Presets } | Pre
     ...c.models.map(m => '  ' + [m.id, m.efforts.join(' ')].filter(Boolean).join(' · '))]).join('\n');
   if (!Array.isArray(result.members)) return presetLines(result as Presets).join('\n');
   return ['成员', ...result.members.map(m => '  ' + [m.agentId, m.engineKind, m.model ?? '未载入', m.effort ?? '未载入',
-    m.standInFor && '暂代 ' + m.standInFor, m.pending && '下轮切换', m.hold?.message].filter(Boolean).join(' · ')),
+    m.pending && '下轮切换', m.hold?.message].filter(Boolean).join(' · ')),
   '预设', ...presetLines(result.presets as Presets).map(line => '  ' + line)].join('\n');
 }
 
@@ -91,8 +81,8 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   if (args[0] === 'kb') return kbReceipt(args, result, text);
   if (args[0] === 'status' && result.report) {
     const r = result.report;
-    if (r.interrupted) return [r.assignee,taskLabel(r),r.turnError,r.replacedBy,r.coverageReason].filter(Boolean).join('\n');
-    return [r.assignee, deliveryLabel(r), r.replacedBy && '复审依据 '+r.replacedBy, r.coverageReason, r.evidence, r.review].filter(Boolean).join('\n');
+    if (!r.evidenceRef) return [r.assignee,taskLabel(r),r.turnError].filter(Boolean).join('\n');
+    return [r.assignee, deliveryLabel(r), r.evidence].filter(Boolean).join('\n');
   }
   if (args[0] === 'model' && !result.agentId) return modelReceipt(result);
   if (args[0] === 'workspace' && result.workspaces) return workspaceReceipt(result);
@@ -103,33 +93,26 @@ export function commandReceipt(args: string[], output: string, focused?: string)
     const completed = new Set(deliveries.filter(d => d.status === 'succeeded' && d.evidence).map(d => d.taskId));
     // A successful parent has already summarized its helpers. Never copy their prompts and
     // reports into the conversation. Keep failures visible and JSON receipts lossless.
-    const visible = deliveries.filter(d => !d.replacedBy && (!d.parentTaskId || !completed.has(d.parentTaskId) ||
-      d.status !== 'succeeded' || d.assessment?.some(s=>s!=='passed') || d.startupError));
+    const visible = deliveries.filter(d => !d.parentTaskId || !completed.has(d.parentTaskId) ||
+      d.status !== 'succeeded' || d.assessment?.some(s=>s!=='passed') || d.startupError);
     const hidden = deliveries.length - visible.length;
-    const stopped=interruptionLabel(result.interruptions);
-    const lines = [[waveLabels[result.status] ?? result.status,
-      !result.interruptions?.unresolved?.length && reasons[result.reason], stopped,
-      result.exceptions?.length && result.exceptions.length+' 份验收有例外', result.waveId].filter(Boolean).join(' · ')];
-    if (result.interruptions?.unresolved?.length) lines.push('待补交  '+result.interruptions.unresolved.join('、'));
-    if (result.exceptions?.length) lines.push('验收例外  '+result.exceptions.join('、'));
-    for (const d of deliveries) if (d.replacedBy && d.status==='failed')
-      lines.push('中止记录  '+d.taskId+' → '+d.replacedBy+(d.turnError?' · '+d.turnError:''));
+    const flags = (result.assessment as Task['assessment'])?.filter(s => s !== 'passed') ?? [];
+    const lines = [[waveLabels[result.status] ?? result.status, reasons[result.reason],
+      flags.length && '验收 ' + flags.map(s => outcome[s]).join('、'), result.waveId].filter(Boolean).join(' · ')];
     for (const d of visible) {
       if (d.assignee === focused && d.evidence && d.verdict === 'delivered' && d.status === 'succeeded' &&
-          !d.assessment?.some(s=>s!=='passed') && !d.startupError && !d.review && args[0] !== 'status') continue;
+          !d.assessment?.some(s=>s!=='passed') && !d.startupError && args[0] !== 'status') continue;
       const label = d.title?.replace(/\s+/g, ' ').trim();
       const brief = label?.length > 96 ? label.slice(0, 95) + '…' : label;
       lines.push([d.optional && '可选协作', !d.verdict && taskLabels[d.status], d.assignee, brief, d.version].filter(Boolean).join(' · '));
       const labelText = deliveryLabel(d);
       if (labelText) lines.push('  ' + labelText);
-      if (d.engineSwitch) lines.push('  换引擎  ' + engineSwitchLabel(d.engineSwitch));
       if (d.evidence && focused !== d.assignee) lines.push(d.evidence.length>650 ? d.evidence.slice(0,600)+'…（任务页可看全文）' : d.evidence);
       if (d.startupError) lines.push('  ' + d.startupError);
       if (d.turnError && (d.assignee !== focused || args[0] === 'status')) lines.push('  ' + d.turnError);
-      if (d.review) lines.push('  验收意见  ' + d.review);
     }
     if (hidden) lines.push('已汇总 ' + hidden + ' 份协作结果 · 在任务页查看交付');
-    if (lines.length === 1 && !stopped && deliveries.length && result.exitCode === 0) return '';
+    if (lines.length === 1 && deliveries.length && result.exitCode === 0) return '';
     if (result.goalPaused) lines.push('恢复目标  /resume ' + result.waveId);
     else if (result.exitCode === 2) lines.push('处理后继续  /resume ' + result.waveId);
     return lines.join('\n');
@@ -180,13 +163,13 @@ export function goalOverview(tasks:readonly Task[] = []) {
   const group=tasks.filter(t=>t.waveId===waveId);
   const root=group.find(t=>!t.requestedBy) ?? group[0]!;
   const outcome=deliveryOutcome(group);
-  const current=group.filter(t=>!t.replacedBy);
+  const current=group;
   const pending=current.filter(t=>!finished(t));
   const active=pending.filter(t=>t.status==='running');
   const waiting=pending.filter(t=>t.status!=='running'&&!t.attention&&!['awaiting_human','needs_reconciliation'].includes(t.status));
   const attention=group.some(t=>t.attention)||pending.some(t=>['awaiting_human','needs_reconciliation'].includes(t.status));
-  const {exceptions}=outcome;
-  const history=interruptionLabel(outcome.interruptions);
+  // Findings in the work handed out are for its owner to settle. The goal shows those of its own delivery.
+  const exceptions=outcome.assessment.some(v=>v!=='passed');
   const control=root.goalControl ?? {paused:false,revision:0};
   const paused=!!pending.length && control.paused;
   const runningMembers=control.running??[...new Set(active.map(t=>t.assignee))];
@@ -196,13 +179,13 @@ export function goalOverview(tasks:readonly Task[] = []) {
     root.goalIssue==='cancelled'||current.every(t=>t.status==='cancelled') ? '已取消' :
     outcome.failed ? '失败' : root.goalIssue==='planning_interrupted' ? '派单中断' :
     outcome.partial ? '部分交付' :
-    exceptions.length ? '已交付 · 验收有例外' : '已交付';
+    exceptions ? '已交付 · 验收有例外' : '已交付';
   const recent=current.filter(t=>finished(t)).sort((a,b)=>b.updatedAt-a.updatedAt);
-  const highlights=[...new Set([...group.filter(t=>t.attention),...active,...pending,...recent.filter(t=>t.required && t.status==='failed'),...recent.filter(t=>exceptions.includes(t.taskId)),...recent])]
-    .slice(0,5).map(t=>t.taskId);
-  return {waveId,rootId:root.taskId,label,history,paused,controlRevision:control.revision,
+  const highlights=[...new Set([...group.filter(t=>t.attention),...active,...pending,...recent.filter(t=>t.required && t.status==='failed'),
+    ...recent.filter(t=>t.assessment?.some(v=>v!=='passed')),...recent])].slice(0,5).map(t=>t.taskId);
+  return {waveId,rootId:root.taskId,label,paused,controlRevision:control.revision,
     capture:root.capture??group.find(t=>t.capture)?.capture,
-    runningMembers,uncertainMembers,exceptions:exceptions.length,open:!!pending.length,title:(root.goalTitle || root.title).replace(/\s+/g,' ').slice(0,120),
+    runningMembers,uncertainMembers,exceptions,open:!!pending.length,title:(root.goalTitle || root.title).replace(/\s+/g,' ').slice(0,120),
     started:group.reduce((v,t)=>Math.min(v,t.createdAt),root.createdAt),
     updated:group.reduce((v,t)=>Math.max(v,t.updatedAt),root.updatedAt),
     delivered:current.filter(t=>t.status==='succeeded').length,total:current.length,

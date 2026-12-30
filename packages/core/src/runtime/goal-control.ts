@@ -9,28 +9,6 @@ export function userPaused(store: WorkspaceStateStore, task: StoredTask) {
     ((task.status==='paused'||task.status==='needs_reconciliation') && task.pausedAt != null);
 }
 
-// Parse only entire operator requests. An example, a question, material from
-// a task, or words in a model response must not grant cross-goal control.
-export function goalDirective(text: string): WaveControl | undefined {
-  const words = text.trim().replace(/^@chief\s+/i, '').replace(/[。！!]+$/, '').trim();
-  const direct = /^(?:请|麻烦)?(?:先|帮我)?(暂停|恢复|继续|查看|查询)\s*(?:目标\s*)?(wave-[a-z0-9_-]+)(?:\s*的?状态)?$/i.exec(words);
-  if (direct) {
-    const verb = direct[1];
-    if (words.endsWith('状态') && verb !== '查看' && verb !== '查询') return;
-    return {action:verb==='暂停'?'pause':verb==='恢复'||verb==='继续'?'resume':'status', waveId:direct[2]};
-  }
-  const command=words.replace(/^(?:请|麻烦)?(?:先|帮我)?/,'');
-  const pause=command.replace(/[，,。]\s*等我(?:通知|确认|回来)(?:后)?再继续$/,'')
-    .replace(/[，,。]\s*我(?:要|打算|需要|先)?(?:换个?网|切换网络)$/,'');
-  if (/^暂停(?:一下)?(?:(?:当前的?|这个|现在的|正在执行的|正在运行的)?(?:目标|任务|工作|执行))?$/.test(pause) ||
-      /^(?:把|将)(?:当前的?|这个)(?:目标|任务)(?:先)?暂停(?:一下)?$/.test(pause))
-    return {action:'pause'};
-  if (/^(?:恢复|继续)(?:执行)?(?:当前的?|这个|刚才的?|之前的?|刚才暂停的|之前暂停的|暂停的|已暂停的)?(?:目标|任务|工作)$/.test(command))
-    return {action:'resume'};
-  if (/^(?:请)?(?:查看|查询|检查)?(?:当前)?(?:目标状态|暂停状态|目标列表|还有谁在执行)$/.test(words))
-    return {action:'status'};
-}
-
 type Host = Pick<AgoraOrchestrator, 'store' | 'liveGoalMembers' | 'clock'>;
 const finished = (t:StoredTask) => ['succeeded','failed','timed_out','cancelled'].includes(t.status);
 const open = (wave:StoredWave,tasks:StoredTask[]) =>
@@ -99,7 +77,7 @@ export function describeGoal(g:Goal) {
 }
 
 type Controller = Host & Pick<AgoraOrchestrator,'notifyWaveWakeups'|'continueGoal'|'waveTracker'|'signalPause'>;
-export function controlGoal(host:Controller, actorKey:ActorKey, commandId:string, input:WaveControl, message?:string) {
+export function controlGoal(host:Controller, actorKey:ActorKey, commandId:string, input:WaveControl) {
   if (!['pause','resume','status'].includes(input.action)) deny('不支持的目标操作');
   if (!actorKey.startsWith('user:') || actorKey==='user:auto') deny('仅操作人可以控制目标');
   const {store}=host;
@@ -107,13 +85,8 @@ export function controlGoal(host:Controller, actorKey:ActorKey, commandId:string
   const handle = () => {
     const goals=goalStatus(host,waveId);
     const options=goals.filter(g=>action!=='resume'||g.paused);
-    const reply=(answer:string, changed=false, selected=goals) => {
-      if (message) {
-        store.appendChannelMessage({scopeId:'root',fromActor:actorKey,toActor:'agent:chief',body:message});
-        store.appendEvent('wave.control_report',{waveId:selected.length===1?selected[0]!.waveId:waveId,agentId:'chief',text:answer});
-      }
-      return {status:'goal_control',answer,goals:selected,changed,recorded:!!message,exitCode:0};
-    };
+    const reply=(answer:string, changed=false, selected=goals) =>
+      ({status:'goal_control',answer,goals:selected,changed,exitCode:0});
     if (action==='status') return reply(goals.map(describeGoal).join('\n\n')||'当前没有未结束的目标');
     if (!waveId && options.length!==1) {
       if (!options.length) return reply(action==='pause'?'没有可暂停的目标':'没有由你暂停的目标');
@@ -129,7 +102,7 @@ export function controlGoal(host:Controller, actorKey:ActorKey, commandId:string
     if (paused===goal.paused) {
       if(paused && mode!=='drain') {
         store.setSetting('drain:'+id,undefined);
-        store.onAfterCommit(()=>host.signalPause(id,undefined,mode,message));
+        store.onAfterCommit(()=>host.signalPause(id,undefined,mode));
       }
       return reply(describeGoal(goal),false,[goal]);
     }
@@ -140,14 +113,13 @@ export function controlGoal(host:Controller, actorKey:ActorKey, commandId:string
     host.waveTracker.evaluateWaveSummary(id);
     store.onAfterCommit(()=>{
       host.notifyWaveWakeups();
-      if (paused) host.signalPause(id,undefined,input.mode??'finish',message);
+      if (paused) host.signalPause(id,undefined,input.mode??'finish');
       else host.continueGoal(id,revision);
     });
     const updated=goalStatus(host,id)[0]!;
     return reply((paused?'':'已解除目标暂停，按原有依赖和权限继续调度。\n')+describeGoal(updated),true,[updated]);
   };
-  if (action==='status'&&!message) return handle();
-  const {result,replayed}=store.executeIdempotentCommand({actorKey,commandId,commandType:message?'workspace.submit':'wave.control',
-    payload:{...input,message},handler:handle});
+  if (action==='status') return handle();
+  const {result,replayed}=store.executeIdempotentCommand({actorKey,commandId,commandType:'wave.control',payload:input,handler:handle});
   return {...result,replayed};
 }

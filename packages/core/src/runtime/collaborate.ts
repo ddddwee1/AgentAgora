@@ -1,49 +1,20 @@
 import { ReportSchema, formatAgentActorKey, type AgentPrincipal } from '@agora/protocol';
-import { RevisionConflictError } from '../errors.js';
-import { deny, invalid, required, validName } from '../support.js';
+import { deny, invalid, required } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { addMembers, assignmentPlan, selectMembers, requestedResource, requireModel, startAssignment, usesRepository } from '../org/staffing.js';
 import { delegatedScope, givesOpinion, narrowScope } from './write-scope.js';
-import { findTargetTaskInvalidation, visibleResults } from '../waitgroup/waitgroup-engine.js';
+import { findTargetTaskInvalidation, stopReason, visibleResults } from '../waitgroup/waitgroup-engine.js';
 
 import { checkpoint, decideCheckpoint, saveCheckpoint } from './checkpoints.js';
-import { isDeepStrictEqual } from 'node:util';
-import { currentJob } from './jobs.js';
 import { requirement } from './resources.js';
 
-const actions = ['invite','archive','report','pause','job','checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release','link'];
+const actions = ['invite','archive','report','pause','job','checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release'];
 
 function names(input: unknown): string[] {
   if (!Array.isArray(input) || !input.length || input.some(x => typeof x !== 'string' || !x.trim()))
     invalid('INVALID_ARGUMENT', '请选择成员或任务');
   return [...new Set<string>(input)];
-}
-
-/** The board that the tasks of one goal share. */
-export const sharedBoard = (store: WorkspaceStateStore, task: StoredTask) =>
-  'wave:' + task.waveId + ':' + (store.getProject(task.projectId)?.rootDir ?? task.projectId);
-
-// The caller chooses and authorizes the board. Both paths use the same atomic write and small receipt.
-export function writeBoardItem(store: WorkspaceStateStore, scopeId: string, actor: AgentPrincipal, args: Record<string, unknown>) {
-  if (typeof args.itemId !== 'string') invalid('INVALID_ITEM','请提供 itemId');
-  const itemId = validName(args.itemId, 'item');
-  const {revision, text, content} = args;
-  if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0)
-    invalid('INVALID_REVISION','请提供已读 revision，新建时传 0');
-  if ((text === undefined) === (content === undefined) || (text !== undefined && typeof text !== 'string'))
-    invalid('INVALID_CONTENT','请只传 text 或 content 中的一项');
-  const delta = text === undefined ? content : {text};
-  if (!delta || typeof delta !== 'object' || Array.isArray(delta)) invalid('INVALID_CONTENT','需要对象');
-  const old = store.getBoardItem(scopeId,itemId)?.content;
-  // `text` replaces the text of an item and keeps its other fields.
-  const next = Object.assign(Object.create(null),content === undefined ? old : undefined,delta);
-  const result = store.upsertBoardItem({scopeId, itemId, content:next, expectedRevision:revision,
-    updatedBy:formatAgentActorKey(actor.agentId)});
-  if (!result.ok) throw new RevisionConflictError('board:' + itemId,revision,result.actualRevision);
-  const changed = (content === undefined ? Object.keys(delta) : Object.keys({...old,...next}))
-    .filter(key => JSON.stringify(old?.[key]) !== JSON.stringify(next[key]));
-  return {itemId, revision:result.record.revision, changed};
 }
 
 export function messageText(args: Record<string,unknown>) {
@@ -63,14 +34,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
     invalid('INVALID_ARGUMENT','followUp 只能用于 delegate 或 review');
   if (args.reviewOf!==undefined && (!active || action!=='review' || args.followUp!==undefined))
     invalid('INVALID_ARGUMENT','reviewOf 仅用于执行中的独立评审，请勿同时使用 followUp');
-  if (args.localOnly!==undefined && (!active || action!=='link' || typeof args.localOnly!=='boolean'))
-    invalid('INVALID_ARGUMENT','localOnly 仅用于 link 局部复审');
-  if (args.evidenceRef!==undefined && (!active || action!=='link'))
-    invalid('INVALID_ARGUMENT','请用 link 关联明确通过的交付');
   if(action==='invite' || action==='archive'){
-    const chat=actor.role==='chief' && !active && org.inChiefChat;
-    if(!chat && (action==='archive' || parent?.status!=='running' || store.getSetting('consult:'+parent.taskId) ||
-        store.goalControl(parent.waveId).paused))deny('请在当前任务邀请同事，归档由 Chief 在用户对话中办理');
+    const chat=actor.role==='chief' && !active && org.inChat(actor.agentId);
+    if(!chat && (action==='archive' || parent?.status!=='running' || store.goalControl(parent.waveId).paused))
+      deny('请在当前任务邀请同事，归档由 Chief 在用户对话中办理');
     return store.executeIdempotentCommand({actorKey,commandId,commandType:'team.'+action,payload:args,handler:()=>{
       const members=selectMembers(org,args);
       if(action==='invite')addMembers(org,parent?.waveId,members);
@@ -79,9 +46,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
     }}).result;
   }
   if (action==='pause') {
-    if(active || actor.role!=='chief' || !org.inChiefChat || typeof args.waveId!=='string')
-      deny('仅 Chief 可在当前用户对话中记录指定目标的暂停');
-    return org.pauseForUser(args.waveId,commandId,args.taskIds===undefined?undefined:names(args.taskIds));
+    // The words of the user that this turn received, in the conversation or in a message, are all that can pause a goal.
+    const user=actor.role==='chief' ? org.userAsking(actor.agentId) : undefined;
+    if(!user || typeof args.waveId!=='string') deny('仅 Chief 可按本轮收到的用户明确要求暂停指定目标');
+    return org.pauseForUser(user.actor,args.waveId,commandId,args.taskIds===undefined?undefined:names(args.taskIds),user.text);
   }
   // A message says something and hands out nothing. Each recipient gets it as its own.
   const send = () => {
@@ -91,8 +59,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         args.waveId!==undefined && (typeof args.waveId!=='string'||!args.waveId))invalid('INVALID_TARGET','请明确指定目标与一名任务接收人');
     if (members.some(m=>m.agentId===actor.agentId)) invalid('INVALID_MEMBERS','请选择其他成员');
     const receipts=members.map(m=>{
+      // Read while idle, a message reaches the others at their next turn. It wakes nobody, so that no two idle members
+      // keep each other busy.
       const {message}=org.sendChannelMessage({ fromActor:actorKey,toAgentId:m.agentId,
-        scopeId:m.role==='chief'?'root':'project:'+m.projectId,body,contact:true,
+        scopeId:m.role==='chief'?'root':'project:'+m.projectId,body,contact:!org.chatOf(actor.agentId)?.contact,
         waveId:args.waveId as string|undefined,targetTaskId:args.taskId as string|undefined,expectedRecipientGeneration:m.generation,caller:actor });
       return {agent:m.agentId,messageId:message.messageId};
     });
@@ -104,16 +74,19 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
     return { replayed, ...result };
   }
   const jobCleanup=action==='job' && ['status','stop','receipt'].includes(String(args.jobAction));
+  // Winding down for a pause, a member still leaves word, saves its progress, or hands in work that it has finished.
+  const windDown=['checkpoint','message','release','report'];
   if (!parent || !(parent.status==='running'|| (parent.status==='paused' && parent.prePauseStatus==='running' &&
-      (store.getSetting('drainTask:'+parent.taskId) || jobCleanup || ['checkpoint','message','release'].includes(action)))) || parent.assignee !== actor.agentId ||
-      (action!=='report' && store.getSetting('consult:' + parent.taskId)))
+      (store.getSetting('drainTask:'+parent.taskId) || jobCleanup || windDown.includes(action)))) || parent.assignee !== actor.agentId)
     deny('Collaboration requires an active project task');
   const {projectId, waveId, taskId} = parent;
   const { rootDir } = store.project;
   if (required(store.getWave(waveId), 'Wave', waveId).cancelledByUser) deny('目标已取消');
-  const finishing=checkpoint(store,taskId)?.attemptId===active.attemptId ||
-    (store.goalControl(waveId).paused && !store.getSetting('drain:'+waveId) && !['delegate','review'].includes(action));
-  if (finishing && !jobCleanup && !['checkpoint','message','release'].includes(action)) deny('正在收尾，只可留言、保存进度或归还已停用的资源');
+  // Progress saved in this turn is how it ends. A report would contradict it.
+  const saved=checkpoint(store,taskId)?.attemptId===active.attemptId;
+  const finishing=saved || (store.goalControl(waveId).paused && !store.getSetting('drain:'+waveId) && !['delegate','review'].includes(action));
+  if (finishing && !jobCleanup && !windDown.includes(action) || saved && action==='report')
+    deny(saved ? '本轮已保存进度，结束本轮即可' : '正在收尾，只可留言、保存进度、提交已完成的成果或归还已停用的资源');
   const request = requestedResource(args);
   if (request && (action === 'claim' || action === 'release')) {
     // Recheck on replay. An old receipt cannot grant a stale hold.
@@ -125,8 +98,6 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         const key='submission:'+active.attemptId;
         if(store.getSetting(key)) deny('本轮已提交成果');
         const report=ReportSchema.parse(args);
-        if(report.localPassed && parent.helper?.action!=='review')deny('仅独立复审可以记录局部通过');
-        if(report.evidenceRefs?.length && store.getSetting('consult:'+taskId))deny('直接审阅仅可回复指定材料');
         for (const ref of report.evidenceRefs??[]) {
           if(!visibleResults(store,parent,ref).length)deny('只能引用已授权的有效交付');
         }
@@ -156,14 +127,6 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         const point=decideCheckpoint(store,actor,waveId,ids[0]!,args.checkpointId,action,messageText(args));
         return {taskId:point.taskId,state:point.state};
       }
-      if (action === 'link') {
-        if (actor.role!=='chief') deny('仅 Chief 可关联本目标已有交付');
-        const ids=names(args.taskIds);
-        if (typeof args.evidenceRef==='string' && args.evidenceRef)
-          return org.waveTracker.linkEvidence(actorKey,ids,{evidenceRef:args.evidenceRef,localOnly:args.localOnly===true},messageText(args),taskId);
-        if (args.localOnly || args.evidenceRef!==undefined || ids.length!==2) invalid('INVALID_EVIDENCE','请提供 taskIds、evidenceRef 和覆盖依据');
-        return org.waveTracker.linkEvidence(actorKey,[ids[0]!],ids[1]!,messageText(args),taskId);
-      }
       if (action === 'continue' || action === 'blocked') {
         if (action==='continue' && args.repoWrite!==undefined) {
           if (typeof args.repoWrite!=='boolean'||actor.role!=='chief'||parent.repoWrite===false||!store.getSetting('chiefTask:'+taskId))
@@ -190,10 +153,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
             deny('只能等待本任务发出的请求');
           return t;
         });
-        if (tasks.every(t => (!t.required && ['failed','cancelled','timed_out'].includes(t.status)) ||
+        if (tasks.every(t => ['failed','cancelled','timed_out'].includes(t.status) ||
             (t.status === 'succeeded' && !findTargetTaskInvalidation(store, t.taskId)))) {
           return {waiting:false, results:tasks.map(t => {
-            if (t.status !== 'succeeded') return {taskId:t.taskId, status:t.status};
+            if (t.status !== 'succeeded') return {taskId:t.taskId, status:t.status, reason:stopReason(store,t.taskId)};
             const a = store.listArtifacts(t.taskId).at(-1)!;
             // Synchronous pickup needs no future wakeup. Keep optional advice detached.
             const long=(a.evidence?.length??0)>1024;
@@ -201,9 +164,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
               store.onAfterCommit(()=>org.noteReportRead(active.attemptId,a.artifactId));
               if (!group && t.helper?.background) store.updateTask(t.taskId,{helper:{...t.helper,background:false}});
             }
-            const engineSwitch=store.getSetting('engineSwitch:'+t.taskId);
             return {taskId:t.taskId,author:t.assignee,versionRef:a.versionRef,evidenceRef:a.artifactId,
-              ...(store.getSetting<boolean>('localPass:'+a.attemptId) && {localPassed:true}),...(engineSwitch!==undefined && {engineSwitch}),
+              ...(store.getSetting<boolean>('implicit:'+a.attemptId) && {implicit:true}),
               assessment:store.getSetting('assessment:'+a.attemptId),...(long ?
                 {preview:a.evidence?.slice(0,384)} : {evidence:store.readEvidence(a)})};
           })};
@@ -248,7 +210,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         visibleResults(store,parent,undefined,true).find(r=>r.taskId===args.reviewOf);
       if (args.reviewOf!==undefined) {
         const source=reviewed && store.getTask(reviewed.taskId);
-        if (!source || source.waveId!==waveId || store.getSetting('consult:'+source.taskId) || members.some(m=>m.agentId===source.assignee))
+        if (!source || source.waveId!==waveId || members.some(m=>m.agentId===source.assignee))
           deny('reviewOf 需要本目标内可读的有效交付，评审人必须独立。用 view=results 查看 taskId。');
       }
       const reviewOf = reviewed && {taskId:reviewed.taskId,evidenceRef:reviewed.evidenceRef,author:String(reviewed.author)};
@@ -265,25 +227,6 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
           parent.repoWrite!==false && !(write && opinion));
         const targetDir = write && repoWrite ? delegatedScope(store, actor, parent, m, limits.scopeDir) : null;
         const goal = selected[index]!.text ?? text;
-        const interrupted = store.listTasks({waveId,status:'failed'}).filter(t=>
-          t.helper?.parent===taskId && !!t.helper.replacement);
-        const returned = args.taskIds===undefined ? undefined : interrupted.find(t=>names(args.taskIds).includes(t.taskId));
-        if (returned && (returned.helper?.replacement!=='pending' || returned.helper.coverage || interrupted.some(t=>t.helper?.replacement===returned.taskId)))
-          deny('已有后续任务或再次中止，不再派发。保留未完成项并向用户说明。');
-        // A missing report may be reassigned, and so may work that Codex refused, to a member on another engine.
-        const refused = returned?.helper?.refused;
-        const reassign = returned?.helper?.missingReport || refused;
-        if (refused && requireModel(org,m).engineKind==='codex-app-server')
-          deny('Codex 已拒绝这项任务。请选用其他引擎的成员，或在 members 里为新成员写明 adapter');
-        if (interrupted.some(t=>t.acceptanceCriteria.trim()===goal.trim() && !(reassign && t===returned)))
-          deny('不会重放已中断的请求。仅继续允许的独立工作，保留未完成事项。');
-        if (returned && (members.length!==1 || names(args.taskIds).length!==1 || (!reassign && returned.assignee!==m.agentId) ||
-            returned.helper!.action!==action))
-          deny(reassign ? '改派须由一名成员承担同类交付' : '关联中断任务时，须由原成员单独承担同类交付');
-        if (returned && reassign && (
-            returned.helper!.focusDir!==focus || returned.helper!.reviewOf?.evidenceRef!==reviewOf?.evidenceRef ||
-            (returned.repoWrite===false && repoWrite) || store.getSetting('narrowScope:'+returned.taskId) && returned.targetDir!==targetDir))
-          deny('改派须保留原任务的评审材料和写入范围');
         let follow;
         if (prior && prior.helper) {
           const report=store.listArtifacts(prior.taskId).at(-1)!;
@@ -298,23 +241,11 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         const task = store.createTask({ waveId, projectId, title: goal, acceptanceCriteria: goal, targetDir,
           helper: { parent: taskId, parentRevision: parent.revision, action,
             background: true, ...(focus && {focusDir:focus}), ...(reviewOf && {reviewOf}), ...follow },
-          assignee: m.agentId, repoWrite, required:args.required===true || !!returned });
+          assignee: m.agentId, repoWrite, required:args.required===true });
         if (previous) store.setSetting('previousDelivery:'+task.taskId,previous);
-        if (returned) store.updateTask(returned.taskId,{helper:{...returned.helper!, replacement:task.taskId}});
-        const original=returned || prior || (previous && store.getTask(previous.taskId));
-        const inherited=original ? requirement(store,original.taskId) : undefined;
-        const device=selected[index]!.resource ?? request ?? inherited;
-        if (returned && inherited && !isDeepStrictEqual(inherited,device)) deny('改派须保留原设备需求');
+        const original=prior || (previous && store.getTask(previous.taskId));
+        const device=selected[index]!.resource ?? request ?? (original ? requirement(store,original.taskId) : undefined);
         if (device) store.setSetting('resource:'+task.taskId,device);
-        if (returned?.helper?.missingReport) {
-          store.setSetting('nextStep:'+task.taskId, '接手任务，核实原结果，只补缺失工作。'+JSON.stringify({
-            taskId:returned.taskId,criteria:returned.acceptanceCriteria,
-            reason:store.getSetting('turnError:'+returned.taskId),
-            job:currentJob(store,returned.taskId),device,
-            progress:store.getSetting('checkpoint:'+returned.taskId),
-            unconfirmed:store.getSetting<string>('reportReason:'+returned.taskId)?.slice(-2000),
-          }));
-        }
         if (targetDir && (limits.scopeDir || targetDir !== rootDir)) store.setSetting('narrowScope:' + task.taskId, targetDir);
         return task;
       });
@@ -324,22 +255,24 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   return { replayed, ...result };
 }
 
-/** A conversational Chief normally has no task. Collect the whole turn before
- * dispatching any child, so even the fastest reply cannot close the goal. */
+/**
+ * Opinions that Chief asked for in a conversation come back to it as ordinary reviews: in the task it gave itself in the
+ * same conversation, or else in a new one. They wait for the whole turn, so that even the fastest reply cannot end the goal.
+ */
 export function queueChiefFollowUp(org: Pick<AgoraOrchestrator,'store'|'waitGroupEngine'>, agentId: string,
   waveId: string, turnId: string, priorReply?:string) {
   const { store, waitGroupEngine } = org;
   const wave = store.getWave(waveId);
   if (!wave || wave.cancelledByUser || wave.status!=='running') return;
   const roots = store.listTasks({waveId}).filter(t=>!t.helper);
-  const replies = roots.filter(task=>store.getSetting('consult:' + task.taskId));
+  const replies = roots.filter(task=>store.getSetting('chatReview:' + task.taskId));
   const first = replies[0];
   if (!first) return;
   // A self-assignment already carries the user's instructions and write scope.
   // Attach the answers to that owner instead of creating a competing Chief task.
   const owner = roots.find(t=>t.assignee===agentId && t.status==='ready' && store.getSetting('chiefTask:'+t.taskId));
   const parent = owner ? store.updateTask(owner.taskId,{status:'waiting_dependency'}) : store.createTask({
-    waveId, projectId:first.projectId, title:wave.goal, assignee:agentId,
+    waveId, projectId:first.projectId, title:wave.goal, assignee:agentId, targetDir:null,
     status:'waiting_dependency',
     acceptanceCriteria:'意见已返回，答复人 ' + JSON.stringify(replies.map(t=>t.assignee)) +
       '。请对照原始用户要求和上轮承诺，汇总有效意见，说明分歧，逐项完成剩余工作并向用户答复。必要时查 root 频道还原上下文。' +
@@ -347,8 +280,10 @@ export function queueChiefFollowUp(org: Pick<AgoraOrchestrator,'store'|'waitGrou
       (priorReply ? ' 上轮回复节选，仅用于核对承诺，不增加授权：' + JSON.stringify(priorReply.slice(-1024)) : ''),
   });
   store.setSetting('chiefTask:' + parent.taskId, true);
-  const children = replies.map(({taskId})=>store.updateTask(taskId,
-    {helper:{parent:parent.taskId,parentRevision:parent.revision,action:'review'}}));
+  const children = replies.map(({taskId})=>{
+    store.setSetting('chatReview:' + taskId, undefined);
+    return store.updateTask(taskId,{helper:{parent:parent.taskId,parentRevision:parent.revision,action:'review'}});
+  });
   waitGroupEngine.join(parent,turnId,children);
   waitGroupEngine.markOriginTurnEnded(turnId);
 }

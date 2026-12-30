@@ -10,13 +10,6 @@ export interface StoredTask extends Task {
     followUp?: string; contextRef?: string; thread?: string;
     focusDir?: string;
     reviewOf?: {taskId:string; evidenceRef:string; author:string};
-    // An operator can return an interrupted assignment to its owner. The
-    // original attempt stays failed, even after a new assignment delivers.
-    replacement?: string;
-    missingReport?: boolean;
-    // Codex refused the work and no other engine finished it. A member on another engine may take it over once.
-    refused?: boolean;
-    coverage?: {taskId:string; artifactId:string; reason:string; sourceArtifactId?:string; localOnly?:boolean};
     question?: string; consulting?:string;
   };
   readonly prePauseStatus: TaskStatus | null;
@@ -44,16 +37,6 @@ export interface DirectoryLockRecord {
   readonly holderAgentId: string;
   readonly status: 'held' | 'reconciliation_protected';
   readonly acquiredAt: number;
-  readonly updatedAt: number;
-}
-
-export interface BoardItemRecord {
-  readonly workspaceId: string;
-  readonly scopeId: string;
-  readonly itemId: string;
-  readonly content: Record<string, unknown>;
-  readonly revision: number;
-  readonly updatedBy: ActorKey;
   readonly updatedAt: number;
 }
 

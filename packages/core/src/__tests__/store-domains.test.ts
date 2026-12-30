@@ -5,7 +5,10 @@ describe('state store domain composition', () => {
   it('distinguishes missing required lookup keys from optional list filters', () => {
     const store = new WorkspaceStateStore({ workspaceId: 'one', dbPath: ':memory:' });
     try {
-      expect(() => Reflect.apply(store.listBoardItems, store, [undefined])).toThrow();
+      // A lookup without its key is refused, a null key matches nothing, and an absent filter lists everything.
+      expect(() => Reflect.apply(store.getArtifact, store, [undefined])).toThrow(/bound/);
+      expect(Reflect.apply(store.getTask, store, [null])).toBeNull();
+      expect(store.listInboxDeliveries({ recipientAgentId: undefined })).toEqual([]);
       const artifact = store.createArtifact({ taskId: 't', attemptId: 'a', kind: 'report', versionRef: 'ref' });
       expect(store.getArtifact(artifact.artifactId)).toMatchObject({ taskId: 't', attemptId: 'a', kind: 'report', versionRef: 'ref' });
       expect(store.listArtifacts('other')).toEqual([]);

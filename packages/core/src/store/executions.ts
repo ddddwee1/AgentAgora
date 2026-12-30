@@ -57,7 +57,7 @@ export abstract class ExecutionsStore extends SqlStore {
     const artifactId = params.artifactId ?? `art-${randomUUID().slice(0, 8)}`;
     const event = { artifactId, ...fields(params, 'taskId', 'attemptId', 'kind', 'versionRef') };
     this.insert('artifacts', {
-      ...event, evidence: params.evidence, verdict: 'pending', verdictBy: null, verdictNote: null, createdAt: now,
+      ...event, evidence: params.evidence, verdict: 'pending', createdAt: now,
     });
     this.appendEvent('artifact.created', event);
     return this.getArtifact(artifactId)!;

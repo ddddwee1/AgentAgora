@@ -1,6 +1,6 @@
-import { required, invalid, deny } from '../support.js';
+import { required } from '../support.js';
 import {
-  HEADLESS_EXIT_CODES, type Task, type ActorKey, type TaskStatus, type ModelHold, type WaveRunSummary, type WaveStatus,
+  HEADLESS_EXIT_CODES, type Task, type TaskStatus, type ModelHold, type WaveRunSummary, type WaveStatus,
 } from '@agora/protocol';
 import { type Clock, SystemClock } from '../clock.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
@@ -14,20 +14,19 @@ const TERMINAL_TASK_STATUSES = new Set<TaskStatus>([
 
 const FAILURE_TASK_STATUSES = new Set<TaskStatus>(['failed', 'timed_out', 'cancelled']);
 
-// Share the terminal delivery rules with the read-only execution panel. The
-// panel also shows the verdict when an unresolved writer blocks settlement.
-type Delivery=Pick<Task,'taskId'|'required'|'status'|'assessment'|'interrupted'|'replacedBy'|'parentTaskId'>;
+/**
+ * A goal ends with what its root tasks delivered. Work they handed out answers to them: what stopped there or came
+ * back with findings is theirs to settle, and the panels show it without counting it again. Shared with the panels.
+ */
+type Delivery=Pick<Task,'required'|'status'|'assessment'|'parentTaskId'>;
 export function deliveryOutcome(tasks:readonly Delivery[]) {
-  const current=tasks.filter(t=>!t.replacedBy);
-  const failures=tasks.filter(t=>t.required && FAILURE_TASK_STATUSES.has(t.status));
-  const stopped=failures.filter(t=>t.interrupted);
-  const unresolved=stopped.filter(t=>!t.replacedBy).map(t=>t.taskId);
+  const roots=tasks.filter(t=>!t.parentTaskId);
+  const flags=new Set(roots.flatMap(t=>t.status==='succeeded' ? t.assessment ?? [] : []));
+  if ([...flags].some(v=>v!=='passed')) flags.delete('passed');
   return {
-    current,
-    exceptions:current.filter(t=>t.assessment?.some(v=>v!=='passed')).map(t=>t.taskId),
-    interruptions:stopped.length?{total:stopped.length,covered:stopped.length-unresolved.length,unresolved}:undefined,
-    failed:failures.some(t=>!t.interrupted || !t.replacedBy),
-    partial:tasks.some(t=>!t.required && !t.parentTaskId && FAILURE_TASK_STATUSES.has(t.status)),
+    assessment:[...flags],
+    failed:roots.some(t=>t.required && FAILURE_TASK_STATUSES.has(t.status)),
+    partial:roots.some(t=>!t.required && FAILURE_TASK_STATUSES.has(t.status)),
   };
 }
 
@@ -170,52 +169,6 @@ export class WaveTracker {
     return next;
   }
 
-  // All sources are checked against one snapshot before recording any link.
-  linkEvidence(actor:ActorKey, ids:string[], proof:string | {evidenceRef:string;localOnly?:boolean}, reason:string, ownerId?:string) {
-    if (!ids.length || new Set(ids).size!==ids.length || !reason.trim() || reason.length>600)
-      invalid('INVALID_EVIDENCE','请提供不同的原任务和覆盖依据，最多 600 字');
-    const proofId=typeof proof==='string' ? proof :
-      required(this.store.getArtifact(proof.evidenceRef),'Artifact',proof.evidenceRef).taskId;
-    const {waveId}=required(this.store.getTask(proofId),'Task',proofId);
-    const wave=required(this.store.getWave(waveId),'Wave',waveId);
-    if (wave.cancelledByUser || (!ownerId && !['failed','succeeded','partial_success'].includes(wave.status)))
-      deny('手工关联需等目标结束');
-    const tasks=this.store.listTasks({waveId});
-    const facts=this.store.deliveryFacts(tasks,waveId);
-    const report=facts.get(proofId);
-    const localOnly=typeof proof!=='string' && proof.localOnly===true;
-    if(localOnly && (!ownerId || !report?.localPassed || !report.assessment?.includes('unverified') ||
-        report.assessment.includes('failed') || report.replacedBy))
-      deny('局部关联需要复审人明确标注 localPassed:true 的有效报告，失败和中止不能作为本地通过');
-    if (!report?.artifactId || (report.replacedBy && typeof proof==='string') ||
-        (typeof proof!=='string' && proof.evidenceRef!==report.artifactId) ||
-        (!localOnly && (!report.assessment?.includes('passed') || report.assessment.some(a=>a!=='passed'))))
-      deny('需要本目标明确通过的有效交付，不能重复关联。仅本地通过的复审可用 localOnly:true 保留未验证项。');
-    const artifactId=report.artifactId;
-    const sources=ids.map(id=>{
-      const task=tasks.find(t=>t.taskId===id);
-      const old=facts.get(id);
-      if (!task?.helper || !old || (localOnly && (old.interrupted || !old.assessment?.includes('failed'))) ||
-          (old.replacedBy && (old.interrupted || task.helper.coverage || typeof proof==='string')) || id===proofId ||
-          (ownerId && ownerId!==task.helper.parent) ||
-          (!old.interrupted && !(task.helper.action==='review' && old.artifactId &&
-            old.assessment?.some(v=>v!=='passed'))))
-        deny('只能关联本目标尚未解决的评审例外或中止任务');
-      const coverage={taskId:proofId,artifactId,reason:reason.trim(),...(localOnly && {localOnly:true}),
-        ...(!old.interrupted && {sourceArtifactId:old.artifactId})};
-      return {...task,helper:{...task.helper,coverage}};
-    });
-    const byId=new Map(sources.map(t=>[t.taskId,t]));
-    const updated=this.store.deliveryFacts(tasks.map(t=>byId.get(t.taskId)??t),waveId);
-    if (ids.some(id=>updated.get(id)?.replacedBy!==proofId))
-      deny('需要同项目、同一委派人的有效后续交付，且复审或补交满足原要求');
-    for (const source of sources) {
-      this.store.recordCoverage(source,source.helper.coverage);
-      this.store.appendEvent('task.evidence_linked',{actor,waveId,taskId:source.taskId,proofId,artifactId,reason:reason.trim(),localOnly});
-    }
-    return {waveId,taskId:ids[0]!,taskIds:ids,replacedBy:proofId,artifactId,...(localOnly&&{localOnly:true,remaining:report.assessment})};
-  }
-
   /** Compute and persist the authoritative status and headless exit code. */
   evaluateWaveSummary(waveId: string, driving = false): WaveRunSummary {
     required(this.store.getWave(waveId), 'Wave', waveId);
@@ -247,7 +200,7 @@ export class WaveTracker {
     }
 
     const exit = HEADLESS_EXIT_CODES;
-    const settlement:Pick<WaveRunSummary,'interruptions'|'assessment'|'exceptions'>={};
+    const settlement:Pick<WaveRunSummary,'assessment'>={};
     const finish = (status: WaveStatus, reason: WaveRunSummary['reason'], exitCode: WaveRunSummary['exitCode'],
       details: Partial<Pick<WaveRunSummary, 'modelRequests' | 'pendingHumanInputs'>> = {}): WaveRunSummary => {
       this.syncWaveStatus(waveId, wave.status, status);
@@ -301,11 +254,7 @@ export class WaveTracker {
     // All tasks are settled! Compute terminal verdict.
     const facts=this.store.deliveryFacts(tasks,waveId);
     const outcome=deliveryOutcome(tasks.map(t=>({...t,...facts.get(t.taskId),parentTaskId:t.helper?.parent})));
-    const flags=new Set(outcome.current.flatMap(t=>t.assessment??[]));
-    if ([...flags].some(v=>v!=='passed')) flags.delete('passed');
-    if (flags.size) settlement.assessment=[...flags];
-    if (outcome.exceptions.length) settlement.exceptions=outcome.exceptions;
-    if (outcome.interruptions) settlement.interruptions=outcome.interruptions;
+    if (outcome.assessment.length) settlement.assessment=outcome.assessment;
     if (outcome.failed) return finish('failed','required_failed',exit.FAILED);
 
     if (this.store.getSetting<boolean>('planningCut:' + waveId)) {
