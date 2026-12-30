@@ -85,8 +85,9 @@ function appendInboxBodies(prompt: string, deliveries: readonly InboxDeliveryRec
 const START_RETRY_MS = [0, 1000, 2000, 4000, 8000, 15000, 30000];
 const NOT_SENT = '本机已收到请求，本轮未发送给模型。';
 // The first thing that the engine which takes over reads. It judges the work by its own rules, so it hears why Codex stopped.
-const TAKEOVER = '原引擎 Codex 因内容安全策略（cyber_policy）中止，任务改由你接手，你看不到它的会话。先核对工作目录、已有交付和已派出的任务（agora_context 的 view=tasks），' +
-  '已完成的不重做，再继续剩余部分。任务中有你不能做的内容就如实说明，不要改写要求来绕过限制。';
+const takeover = (why: string) => '原引擎' + why + '，任务改由你接手，你看不到它的会话。先核对工作目录、已有交付和已派出的任务（agora_context 的 view=tasks），' +
+  '已完成的不重做，再继续剩余部分。';
+const TAKEOVER = takeover(' Codex 因内容安全策略（cyber_policy）中止') + '任务中有你不能做的内容就如实说明，不要改写要求来绕过限制。';
 const engineName = (kind: EngineKind) =>
   kind === 'agy-acp' ? 'AGY' : kind === 'codex-app-server' ? 'Codex' : kind === 'claude-code' ? 'Claude Code' : '引擎';
 
@@ -649,7 +650,14 @@ export class TurnDispatcher {
         !store.listArtifacts(taskId).some(a => a.attemptId === attemptId) &&
         !store.listWaitGroups({taskId, status:'collecting'}).length
         ? await observeDelivery(targetDir, activeExec) : null;
+      // A turn that worked with its tools and said nothing may still have changed files. What changed is kept for review.
+      if (targetDir && !answer && usedTools && finalEv.type === 'turn.completed' && !question && !next && unconfirmed && !outcomeUnknown &&
+          !store.listArtifacts(taskId).some(a => a.attemptId === attemptId) && !store.listWaitGroups({taskId, status:'collecting'}).length) {
+        const seen = await observeDelivery(targetDir, activeExec);
+        if (seen?.details.length) observation = seen;
+      }
       if (activeExec.sharedCheckout) observation=null;
+      const reply = answer || (observation && !answer ? '本轮没有文字答复，只有工具操作。' : undefined);
       // Keep the write lease through observation. Recheck ownership before committing.
 
       store.transaction(() => {
@@ -659,8 +667,8 @@ export class TurnDispatcher {
               store.getTask(taskId)?.revision !== attempt.taskRevision)
             conflict('STALE_DELIVERY', 'Task or directory lease changed during delivery');
         }
-        if (issue)
-          this.host.models.block(principal.agentId, wave.waveId, issue, binding);
+        // Out of quota or out of reach, the member moves to the fallback engine and the task goes on there.
+        const moved = !!issue && this.host.models.block(principal.agentId, wave.waveId, issue, binding, taskId);
         const refusal = finalEv.type === 'turn.failed' && finalEv.code === 'CODEX_CYBER_POLICY' && !outcomeUnknown &&
           !cancelRequested() ? this.host.models.replaceRefused(principal.agentId, taskBefore, binding) : undefined;
         persist(refusal);
@@ -694,9 +702,10 @@ export class TurnDispatcher {
               store.setSetting(stepKey, next.text);
               if (next.resource) store.setSetting('resource:'+taskId,next.resource);
             }
-            if (refusal?.switched) {
+            if (refusal?.switched || moved) {
               const earlier = store.getSetting<string>(stepKey);
-              store.setSetting(stepKey, TAKEOVER + (earlier ? '原引擎的上轮记录 ' + earlier : ''));
+              const note = moved ? takeover(' ' + engineName(binding.engineKind) + (issue === 'quota' ? ' 配额耗尽' : ' 不可用')) : TAKEOVER;
+              store.setSetting(stepKey, note + (earlier ? '原引擎的上轮记录 ' + earlier : ''));
               // The new engine has no work of its own to report on yet.
             }
             if (next?.action === 'blocked' && !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking)) {
@@ -790,7 +799,7 @@ export class TurnDispatcher {
             // delivery, kept for review; only a turn that ends with nothing to say has delivered nothing.
             const live = task && task.revision === attempt.taskRevision && (task.status === 'running' ||
               (task.status === 'paused' && task.prePauseStatus === 'running'));
-            const missing = live && unconfirmed && !answer?.trim() && !next && !status && !joining &&
+            const missing = live && unconfirmed && !reply?.trim() && !next && !status && !joining &&
               !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking);
             if (!next && finalEv.type === 'turn.completed' && store.getSetting(stepKey)) {
               store.setSetting(stepKey,undefined);
@@ -802,7 +811,7 @@ export class TurnDispatcher {
               return;
             }
             const delivery = task && !question && !missing && !next && !status && finalEv.type === 'turn.completed'
-              ? collectDelivery(store, task, activeExec!, answer, observation)
+              ? collectDelivery(store, task, activeExec!, reply, observation)
               : undefined;
             if (delivery==='delivered' && unconfirmed) {
               store.setSetting('implicit:'+attemptId,true);
@@ -880,7 +889,7 @@ export class TurnDispatcher {
           const issue = stoppedByUser ? undefined : modelFailure(error);
           // An owner that fails with its required branch never starts this turn again.
           if (issue)
-            this.host.models.block(principal.agentId, wave.waveId, issue, binding);
+            this.host.models.block(principal.agentId, wave.waveId, issue, binding, taskId);
           // Core errors are scheduling conflicts and settle on their own. Anything else kept the engine from starting.
           const startFailed = !stoppedByUser && !issue && !(error instanceof AgoraCoreError) &&
             !activeExec?.abortController.signal.aborted;

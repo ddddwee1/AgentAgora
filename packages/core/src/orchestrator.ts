@@ -145,12 +145,10 @@ export class AgoraOrchestrator {
             }
           }
         }
+        // Whoever waits for a task that stopped learns why, whether it was handed out or not.
         if (ev.eventType === 'task.updated' && ['failed','timed_out','cancelled'].includes(String(ev.payload.status))) {
-          const targetTaskId = String(ev.payload.taskId);
-          if (this.store.getTask(targetTaskId)?.helper) {
-            for (const d of this.store.listDependencies({targetTaskId}))
-              if (d.stage === 'requested') this.waitGroupEngine.evaluateWaitGroup(d.waitGroupId);
-          }
+          for (const d of this.store.listDependencies({targetTaskId:String(ev.payload.taskId)}))
+            if (d.stage === 'requested') this.waitGroupEngine.evaluateWaitGroup(d.waitGroupId);
         }
         if (
           ev.eventType === 'user_input.requested' ||
@@ -483,6 +481,12 @@ export class AgoraOrchestrator {
       [...this.sessions.activeTaskExecutions.values()].some(e => e.agentId === agentId);
   }
 
+  /** The execution of a task of this member that waits for its job. */
+  waitingTask(agentId: string, taskId: unknown) {
+    return typeof taskId !== 'string' ? undefined : [...this.sessions.activeTaskExecutions.values()].find(e =>
+      e.taskId === taskId && e.agentId === agentId && e.waitingJob && !e.settling && !e.abortController.signal.aborted);
+  }
+
   /** A member talking with the user, outside a task. */
   inChat(agentId: string) {
     const chat=this.conversations.get(agentId);
@@ -541,41 +545,58 @@ export class AgoraOrchestrator {
 
   /**
    * A member that is idle reads the messages that arrived for it, in a turn of its own: its own session and tools,
-   * without a write lock and without handing out work. Its answer goes back to whoever wrote.
+   * without a write lock. Its answer goes back to whoever wrote.
    */
-  async readMessages(agentId: string, signal?: AbortSignal) {
+  readMessages(agentId: string, signal?: AbortSignal) {
     const member = this.store.getPrincipal(agentId);
-    if (!member?.active || this.hasTurn(agentId)) return;
+    if (!member) return Promise.resolve(undefined);
+    return this.ownTurn(agentId, '[MESSAGES] 你空闲时收到了下列消息。直接答复，答复会转给发信人。需要同伴配合可用 agora_collaborate 的 message。' +
+      '本轮不持写锁，不修改仓库。需要改仓库或较长时间的工作，用 agora_collaborate(action="delegate",agent=' + JSON.stringify(agentId) +
+      ',text=完整要求) 在留言所属的目标里自己接手' + (member.role === 'chief' ? '，也可以派给成员' : '') +
+      '，答复里告诉发信人任务编号，随即结束本轮。', { signal, messages: true });
+  }
+
+  /**
+   * A turn of a member outside a task, in its own session: the one it talks to the user in, with its tools and without a
+   * write lock. It reads what arrived for it and decides what is its to decide. Its answer goes to whoever wrote to it,
+   * and to `replyTo`. Nothing runs while the member is in another turn of that session.
+   */
+  async ownTurn(agentId: string, prompt: string,
+      options: { signal?: AbortSignal; messages?: boolean; replyTo?: readonly { actor: ActorKey; wave?: string }[] } = {}) {
+    const member = this.store.getPrincipal(agentId);
+    // A task that waits for its job leaves the session free.
+    if (!member?.active || this.isAgentBusy(agentId) || this.conversations.has(agentId) || this.getActiveExecutionContextForAgent(agentId)) return;
     this.conversations.set(agentId, { goal: '', contact: true });
     try {
-      const { turnId, terminalEvent, inbox } = await this.dispatchCoordinationTurn(agentId, { scopes: member.allowedScopes, contact: true, signal,
-        prompt: '[MESSAGES] 你空闲时收到了下列消息。直接答复，答复会转给发信人。需要同伴配合可用 agora_collaborate 的 message。' +
-          '本轮不持写锁，不修改仓库。需要改仓库或较长时间的工作，用 agora_collaborate(action="delegate",agent=' + JSON.stringify(agentId) +
-          ',text=完整要求) 在留言所属的目标里自己接手' + (member.role === 'chief' ? '，也可以派给成员' : '') +
-          '，答复里告诉发信人任务编号，随即结束本轮。' });
+      const { turnId, terminalEvent, inbox } = await this.dispatchCoordinationTurn(agentId,
+        { scopes: member.allowedScopes, contact: true, signal: options.signal, prompt });
       // Nothing to read would only wake it again and again.
-      if (!inbox?.length) throw new Error('没有可读的留言');
+      if (options.messages && !inbox?.length) throw new Error('没有可读的留言');
       const text = terminalEvent.type === 'turn.completed' ? terminalEvent.finalText.trim().slice(0, 8000) : '';
-      if (!text) return;
-      this.store.transaction(() => {
+      if (text) this.store.transaction(() => {
         const answered = new Set<string>();
+        const answer = (sender: ActorKey, scope: string, sourceWave?: string) => {
+          if (answered.has(sender)) return;
+          answered.add(sender);
+          const target = sender.startsWith('agent:') ? this.store.getPrincipal(sender.slice(6)) : null;
+          const wave = sourceWave && this.store.getWave(sourceWave) ? sourceWave : undefined;
+          if (target?.active) this.sendChannelMessage({ caller: member, fromActor: formatAgentActorKey(agentId), toAgentId: target.agentId,
+            scopeId: target.role === 'chief' ? 'root' : 'project:' + target.projectId, body: text, waveId: wave });
+          else if (!target) this.store.appendChannelMessage({ scopeId: scope, fromActor: formatAgentActorKey(agentId), toActor: sender, body: text });
+        };
         // Words that reached the turn while it ran, a user's among them, get the same answer.
         const read = this.store.listInboxDeliveries({ recipientAgentId: agentId })
           .filter(d => d.leaseAttemptId === 'coord:' + turnId && (d.status === 'confirmed' || d.status === 'leased'));
-        for (const d of [...inbox, ...read]) {
+        for (const d of [...(inbox ?? []), ...read]) {
           const message = this.store.message(d.messageId);
-          const sender = message?.fromActor;
-          if (!message || !sender || answered.has(sender)) continue;
-          answered.add(sender);
-          const target = sender.startsWith('agent:') ? this.store.getPrincipal(sender.slice(6)) : null;
-          const wave = typeof message.metadata?.sourceWave === 'string' && this.store.getWave(message.metadata.sourceWave) ?
-            message.metadata.sourceWave : undefined;
-          if (target?.active) this.sendChannelMessage({ caller: member, fromActor: formatAgentActorKey(agentId), toAgentId: target.agentId,
-            scopeId: target.role === 'chief' ? 'root' : 'project:' + target.projectId, body: text, waveId: wave });
-          else this.store.appendChannelMessage({ scopeId: d.scope, fromActor: formatAgentActorKey(agentId), toActor: sender, body: text });
+          if (!message?.fromActor || answered.has(message.fromActor)) continue;
+          const wave = message.metadata?.sourceWave;
+          answer(message.fromActor, d.scope, typeof wave === 'string' ? wave : undefined);
           this.store.appendEvent('task.message', { agentId, messageId: d.messageId, state: 'answered' });
         }
+        for (const to of options.replyTo ?? []) answer(to.actor, member.role === 'chief' ? 'root' : 'project:' + member.projectId, to.wave);
       });
+      return terminalEvent;
     } finally {
       this.conversations.delete(agentId);
     }
@@ -660,11 +681,8 @@ export class AgoraOrchestrator {
       if(standalone)this.store.onAfterCommit(()=>this.notifyWaveWakeups());
       else if(caller && sourceWave) this.store.onAfterCommit(() => {
         // The message stays in the inbox. The member reads it at its next turn.
-        if (target && !receiver) {
-          const p=checkpoint(this.store,target.taskId);
-          if(p && sender && !this.draining && !this.shuttingDown)this.coordination.wake(p,sender,body);
-          return;
-        }
+        // A task without a turn under way: its member hears the words in its own session once it is free.
+        if (target && !receiver) return this.notifyWaveWakeups();
         void this.steerDelivery(this.store.instruction(delivery),sourceWave).catch(logFailure('delivery','消息没能转入进行中的轮次'));
       });
       return { message, delivery };
@@ -709,6 +727,11 @@ export class AgoraOrchestrator {
     if (!exec || ('settling' in exec && exec.settling) || !recipient?.active || recipient.generation!==generation ||
         (exec.principalGeneration??recipient.generation)!==generation ||
         !this.canPrincipalReceiveScope(recipient,scope) || !(exec.scopes??recipient.allowedScopes).includes(scope)) return queued;
+    // A task that waits for its job has no turn to steer into. Its member hears the words in its own session once it is free.
+    if ('waitingJob' in exec && exec.waitingJob) {
+      this.notifyWaveWakeups();
+      return queued;
+    }
 
     const pending='steer-pending:'+exec.turnId;
     const target={messageId,recipientAgentId:agentId};
@@ -723,10 +746,7 @@ export class AgoraOrchestrator {
     if (!leased) return queued;
     let result:SteerTurnResult;
     try {
-      const liveTask=attemptId && this.sessions.activeTaskExecutions.get(attemptId);
-      result=liveTask && liveTask.waitingJob
-        ? await this.coordination.duringJob(liveTask,d.body)
-        : await exec.provider.steerTurn(exec.hostSessionId,exec.turnId,d.body,{awaitDelivery:true});
+      result=await exec.provider.steerTurn(exec.hostSessionId,exec.turnId,d.body,{awaitDelivery:true});
     } catch (err) {
       result=err && typeof err==='object' && 'code' in err && err.code==='SESSION_NOT_FOUND' ? 'stale' : 'unknown';
     }
@@ -739,8 +759,7 @@ export class AgoraOrchestrator {
         const row=this.store.getTurnRecord(exec.turnId);
         const current=attemptId ? this.sessions.activeTaskExecutions.get(attemptId) :
           this.sessions.activeCoordinationExecutions.get(exec.turnId);
-        const live=row?.terminalStatus==='running' && current===exec &&
-          (('waitingJob' in exec && exec.waitingJob) || this.sessions.isHostSessionOwnedBy(exec.hostSessionId,exec.ownerToken));
+        const live=row?.terminalStatus==='running' && current===exec && this.sessions.isHostSessionOwnedBy(exec.hostSessionId,exec.ownerToken);
         const accepted=result==='accepted';
         const nextStatus=accepted && live?'leased':accepted && row?.terminalStatus==='completed'?'confirmed':'unknown';
         const note=result==='queued'?'Live steer queued by provider without native delivery confirmation':

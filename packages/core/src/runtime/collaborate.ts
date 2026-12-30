@@ -4,10 +4,14 @@ import type { AgoraOrchestrator } from '../orchestrator.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { addMembers, assignmentPlan, selectMembers, requestedResource, requireModel, startAssignment, usesRepository } from '../org/staffing.js';
 import { delegatedScope, givesOpinion, narrowScope } from './write-scope.js';
-import { findTargetTaskInvalidation, stopReason, visibleResults } from '../waitgroup/waitgroup-engine.js';
+import { findTargetTaskInvalidation, stopReason, visibleResults, waitsFor } from '../waitgroup/waitgroup-engine.js';
 
-import { checkpoint, decideCheckpoint, saveCheckpoint } from './checkpoints.js';
+import { checkpoint, decideCheckpoint, dropCheckpoint, saveCheckpoint } from './checkpoints.js';
 import { requirement } from './resources.js';
+import { REPORT_LIMIT } from './delivery.js';
+
+/** The longest chain of work handed on. */
+const MAX_DEPTH = 8;
 
 const actions = ['invite','archive','report','pause','job','checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release'];
 
@@ -15,6 +19,52 @@ function names(input: unknown): string[] {
   if (!Array.isArray(input) || !input.length || input.some(x => typeof x !== 'string' || !x.trim()))
     invalid('INVALID_ARGUMENT', '请选择成员或任务');
   return [...new Set<string>(input)];
+}
+
+function memberName(store: WorkspaceStateStore, projectId: string, arg: unknown) {
+  if (arg===undefined) return;
+  if (typeof arg!=='string'||!arg.trim()) invalid('INVALID_MEMBER','需要成员编号');
+  return store.getPrincipal(arg)?arg:projectId+'/'+arg;
+}
+
+// Between its turns, in its own session, a member answers an offer or goes on with work that it saved.
+function decideOutside(org: AgoraOrchestrator, actor: AgentPrincipal, commandId: string, args: Record<string,unknown>,
+    action: 'accept'|'decline'|'resume') {
+  const {store}=org;
+  if (!org.chatOf(actor.agentId)) deny('当前成员需要在执行任务中协作');
+  const ids=names(args.taskIds);
+  if (ids.length!==1 || typeof args.checkpointId!=='string') invalid('INVALID_PROGRESS','请提供一个任务编号和 checkpointId');
+  const task=required(store.getTask(ids[0]!),'Task',ids[0]!);
+  const {result}=store.executeIdempotentCommand({actorKey:formatAgentActorKey(actor.agentId),commandId,commandType:'collaborate',payload:args,
+    handler:()=>{
+      const point=decideCheckpoint(store,actor,task.waveId,task.taskId,args.checkpointId as string,action,messageText(args));
+      return {taskId:point.taskId,state:point.state};
+    }});
+  // The run of the goal picks the task up, or one starts for it.
+  org.continueGoal(task.waveId,store.goalControl(task.waveId).revision);
+  org.notifyWaveWakeups();
+  return result;
+}
+
+// While its job runs, a member looks after it from its own session: it looks at the job, stops it, or saves its progress.
+function whileJobRuns(org: AgoraOrchestrator, actor: AgentPrincipal, commandId: string, args: Record<string,unknown>, action: 'job'|'checkpoint') {
+  const {store}=org;
+  const exec=org.chatOf(actor.agentId) ? org.waitingTask(actor.agentId,args.taskId) : undefined;
+  if (!exec) deny('任务之外只能处理自己正在等作业的任务，请传 taskId');
+  if (action==='job' && !['status','stop','receipt'].includes(String(args.jobAction))) deny('任务之外只能查看、停止作业或登记停止依据');
+  const task=required(store.getTask(exec.taskId),'Task',exec.taskId);
+  if (task.status!=='running' || task.assignee!==actor.agentId || required(store.getWave(task.waveId),'Wave',task.waveId).cancelledByUser)
+    deny('任务已不在执行中');
+  const {result}=store.executeIdempotentCommand({actorKey:formatAgentActorKey(actor.agentId),commandId,commandType:'collaborate',
+    payload:{...args,attemptId:exec.attemptId},handler:()=>{
+      if (action==='job') return org.jobs.operate(task,exec,store.project.rootDir,args);
+      const point=saveCheckpoint(store,task,exec.attemptId,messageText(args),memberName(store,task.projectId,args.agent),
+        memberName(store,task.projectId,args.wakeBy));
+      store.appendEvent('wave.control_report',{agentId:'chief',waveId:task.waveId,text:task.assignee+' · 已保存进度，作业停止 · '+point.text.slice(0,300)});
+      store.onAfterCommit(()=>org.jobs.stop(exec.attemptId));
+      return {checkpointId:point.id,taskId:task.taskId,waiting:true};
+    }});
+  return result;
 }
 
 export function messageText(args: Record<string,unknown>) {
@@ -69,6 +119,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
     return { agents:members.map(m=>m.agentId), queued:true,receipts };
   };
   if (!active) {
+    if (action==='accept' || action==='decline' || action==='resume') return decideOutside(org,actor,commandId,args,action);
+    if (action==='checkpoint' || action==='job') return whileJobRuns(org,actor,commandId,args,action);
     if (action!=='message') return startAssignment(org,actor,commandId,args);
     const { replayed, result } = store.executeIdempotentCommand({ actorKey, commandId, commandType: 'message', payload: args, handler: send });
     return { replayed, ...result };
@@ -82,10 +134,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   const {projectId, waveId, taskId} = parent;
   const { rootDir } = store.project;
   if (required(store.getWave(waveId), 'Wave', waveId).cancelledByUser) deny('目标已取消');
-  // Progress saved in this turn is how it ends. A report would contradict it.
+  // Progress saved in this turn is how it ends, unless a report or other progress replaces it.
   const saved=checkpoint(store,taskId)?.attemptId===active.attemptId;
   const finishing=saved || (store.goalControl(waveId).paused && !store.getSetting('drain:'+waveId) && !['delegate','review'].includes(action));
-  if (finishing && !jobCleanup && !windDown.includes(action) || saved && action==='report')
+  if (finishing && !jobCleanup && !windDown.includes(action))
     deny(saved ? '本轮已保存进度，结束本轮即可' : '正在收尾，只可留言、保存进度、提交已完成的成果或归还已停用的资源');
   const request = requestedResource(args);
   if (request && (action === 'claim' || action === 'release')) {
@@ -95,24 +147,23 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   const { replayed, result } = store.executeIdempotentCommand({ actorKey, commandId, commandType: 'collaborate',
     payload: { ...args, attemptId: active.attemptId }, handler: () => {
       if (action==='report') {
+        // The last word of a turn counts: a report replaces an earlier one, and progress saved in the turn.
         const key='submission:'+active.attemptId;
-        if(store.getSetting(key)) deny('本轮已提交成果');
         const report=ReportSchema.parse(args);
         for (const ref of report.evidenceRefs??[]) {
           if(!visibleResults(store,parent,ref).length)deny('只能引用已授权的有效交付');
         }
-        store.setSetting(key,{...report,text:messageText(args)});
+        const body=messageText(args);
+        if (body.length>REPORT_LIMIT) invalid('REPORT_TOO_LONG','报告正文超过 '+REPORT_LIMIT+' 字。请把详细内容存为文档（agora_board write），报告里写结论并引用');
+        dropCheckpoint(store,parent,active.attemptId);
+        store.setSetting(key,{...report,text:body});
         store.appendEvent('task.submitted',{waveId,taskId,attemptId:active.attemptId,evidenceRefs:report.evidenceRefs});
         return {taskId,submitted:true};
       }
       if (action==='job') return org.manageJob(active.attemptId,args);
       if (action==='checkpoint') {
-        const name=(arg:unknown)=>{
-          if (arg===undefined) return;
-          if(typeof arg!=='string'||!arg.trim())invalid('INVALID_MEMBER','需要成员编号');
-          return store.getPrincipal(arg)?arg:projectId+'/'+arg;
-        };
-        const point=saveCheckpoint(store,parent,active.attemptId,messageText(args),name(args.agent),name(args.wakeBy));
+        const point=saveCheckpoint(store,parent,active.attemptId,messageText(args),
+          memberName(store,projectId,args.agent),memberName(store,projectId,args.wakeBy));
         if(point.recipient && org.getActiveExecutionContextForAgent(point.recipient)?.waveId===waveId) {
           const invite=point.recipient;
           org.sendChannelMessage({fromActor:actorKey,toAgentId:invite,scopeId:'project:'+projectId,caller:actor,
@@ -147,10 +198,11 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
           .filter(t=>t.helper?.parent===taskId && t.helper.parentRevision===parent.revision && t.helper.background &&
             !joined.has(t.taskId)).map(t=>t.taskId) : names(args.taskIds);
         if (!ids.length) return group ? pending : {waiting:false,results:[]};
+        // Any task of the goal can be waited for, only not one that waits for this one.
         const tasks = ids.map(id => {
           const t = required(store.getTask(id), 'Task', id);
-          if (t.helper?.parent !== taskId || t.waveId !== waveId)
-            deny('只能等待本任务发出的请求');
+          if (t.taskId === taskId || t.waveId !== waveId) deny('只能等待本目标内的其他任务');
+          if (waitsFor(store, t, taskId)) deny(t.taskId + ' 也在等待本任务，互相等待不会结束。请改用 message 协调');
           return t;
         });
         if (tasks.every(t => ['failed','cancelled','timed_out'].includes(t.status) ||
@@ -160,7 +212,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
             const a = store.listArtifacts(t.taskId).at(-1)!;
             // Synchronous pickup needs no future wakeup. Keep optional advice detached.
             const long=(a.evidence?.length??0)>1024;
-            if (t.required && !long) {
+            if (t.required && !long && t.helper?.parent === taskId) {
               store.onAfterCommit(()=>org.noteReportRead(active.attemptId,a.artifactId));
               if (!group && t.helper?.background) store.updateTask(t.taskId,{helper:{...t.helper,background:false}});
             }
@@ -192,13 +244,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       const write = action === 'delegate';
       const text = messageText(args);
       const {selected,limits,previous}=assignmentPlan(org,actor,waveId,args,parent);
-      const ancestry = new Set<string>();
-      for (let t: StoredTask | null = parent; t;) {
-        if (ancestry.has(t.assignee)) deny('检测到协作循环');
-        ancestry.add(t.assignee);
-        t = t.helper ? store.getTask(t.helper.parent) : null;
-      }
-      if (selected.some(m=>ancestry.has(m.id))) deny('请直接给上游成员留言，避免循环委派');
+      // Work may go back up the chain, even to whoever handed it out. Only a chain without end is refused.
+      let depth = 0;
+      for (let t: StoredTask | null = parent; t?.helper; t = store.getTask(t.helper.parent)) depth++;
+      if (depth >= MAX_DEPTH) deny('委派链已有 '+MAX_DEPTH+' 层。请用 message 联系相关成员，或在报告里把剩余工作交回委派人');
       // Provision only as part of an actual assignment. The enclosing command
       // rolls back the entire team if any task or binding is invalid.
       addMembers(org,waveId,selected);
@@ -214,27 +263,26 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
           deny('reviewOf 需要本目标内可读的有效交付，评审人必须独立。用 view=results 查看 taskId。');
       }
       const reviewOf = reviewed && {taskId:reviewed.taskId,evidenceRef:reviewed.evidenceRef,author:String(reviewed.author)};
+      // Any valid delivery of the goal can be followed up, by any member, as any kind of work. A review stays independent.
       const prior = !previous && typeof args.followUp==='string' && store.getTask(args.followUp);
-      if (!previous && args.followUp!==undefined && (!prior || members.length!==1 || !prior.helper ||
-          prior.waveId!==waveId || prior.helper.action!==action ||
-          prior.assignee!==members[0]!.agentId || prior.status!=='succeeded' ||
-          !(prior.helper.parent===taskId && prior.helper.parentRevision===parent.revision ||
-            prior.helper.parent===parent.helper?.followUp && store.getTask(prior.helper.parent)?.assignee===actor.agentId) ||
-          findTargetTaskInvalidation(store,prior.taskId)))
-        deny('followUp 只能关联自己在本目标派给同一成员的同类有效交付。独立评审请去掉 followUp，传 reviewOf=被审任务编号。');
+      if (!previous && args.followUp!==undefined && (!prior || prior.waveId!==waveId ||
+          !visibleResults(store,parent,undefined,true).some(r=>r.taskId===prior.taskId)))
+        deny('followUp 需要本目标内可读的有效交付，用 agora_context(view="results") 查看 taskId。');
+      if (prior && action==='review' && prior.helper?.action!=='review' && members.some(m=>m.agentId===prior.assignee))
+        deny('评审人必须独立于被审作者，接续自己的交付请用 delegate');
       const tasks = members.map((m,index) => {
         const repoWrite = usesRepository(focus ? {...limits,scopeDir:undefined}:limits,selected[index]!.repoWrite,
           parent.repoWrite!==false && !(write && opinion));
         const targetDir = write && repoWrite ? delegatedScope(store, actor, parent, m, limits.scopeDir) : null;
         const goal = selected[index]!.text ?? text;
         let follow;
-        if (prior && prior.helper) {
+        if (prior) {
           const report=store.listArtifacts(prior.taskId).at(-1)!;
           const usage=store.getSetting<import('@agora/protocol').WorkProgress>('usage:task:'+prior.taskId)?.engines;
           const full=Object.values(usage ?? {}).some(u=>u.contextWindowSize && (u.contextUsedTokens??0)>=u.contextWindowSize*0.8);
-          const thread=prior.helper.thread ?? prior.taskId;
+          const thread=prior.helper?.thread ?? prior.taskId;
           // The member goes on in the engine session of its earlier task, as long as nothing sets the two apart.
-          const reusable=write && !full && prior.repoWrite!==false && repoWrite && !targetDir && !prior.targetDir &&
+          const reusable=write && !full && m.agentId===prior.assignee && prior.repoWrite!==false && repoWrite && !targetDir && !prior.targetDir &&
             !store.listTasks({waveId}).some(t=>t.helper?.followUp===prior.taskId && t.helper.thread===thread);
           follow={followUp:prior.taskId,contextRef:report.artifactId,...(reusable && {thread})};
         }

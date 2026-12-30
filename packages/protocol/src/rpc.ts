@@ -138,6 +138,8 @@ export const WaveRunSummarySchema = z.object({
   pendingReconciliations: z.array(z.string()).default([]),
   modelRequests: z.array(ModelHoldSchema).optional(),
   assessment: TaskSchema.shape.assessment,
+  /** Required work handed out in the goal that ended without a delivery. Its owners settled it; the goal shows it. */
+  undelivered: z.number().int().positive().optional(),
   totalTurnsUsed: z.number().int().nonnegative(),
   activeDurationMs: z.number().int().nonnegative(),
 });

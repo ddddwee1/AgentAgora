@@ -80,11 +80,17 @@ it('keeps the original lease when an external job has no stop receipt',async()=>
 
 it('processes a new user instruction during a local job and saves a recoverable checkpoint',async()=>{
   const {env,store,org,run}=lab();
+  const said:string[]=[];
   env.setTurnHandler(async t=>{
-    const control=t.hostSessionId.includes(':coord-');
-    if(!control) run({jobAction:'start',argv:[process.execPath,'-e','setTimeout(()=>{},36000000)']});
-    t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',
-      finalText:control?JSON.stringify([{action:'checkpoint',text:'批次 4 已保存'}]):''});
+    // The member hears the user in its own session, looks at its job and saves its progress there.
+    if(t.prompt.startsWith('[JOB]')){
+      expect(t.prompt).toContain('保存当前进度');
+      const who=store.getPrincipal('worker')!;
+      const {jobs}=collaborate(org,who,'look',{action:'job',jobAction:'status',taskId:'task-work'}) as {jobs:{status:string}[]};
+      said.push(jobs.map(j=>j.status).join());
+      collaborate(org,who,'save',{action:'checkpoint',taskId:'task-work',text:'批次 4 已保存'});
+    } else run({jobAction:'start',argv:[process.execPath,'-e','setTimeout(()=>{},36000000)']});
+    t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',finalText:'已保存'});
   });
   const pending=org.runWave('wave-job',{maxTicks:4});
   try{
@@ -95,6 +101,48 @@ it('processes a new user instruction during a local job and saves a recoverable 
   expect((await pending).status).toBe('paused');
   expect(store.getSetting('checkpoint:task-work')).toMatchObject({state:'waiting',text:'批次 4 已保存'});
   expect(store.listDirectoryLocks()).toEqual([]);
+  expect(said).toEqual(['running']);
+  // The answer reaches the user, and the words still wait for the task's next turn.
+  expect(store.listChannelMessages().filter(m=>m.toActor==='user:cli').map(m=>[m.fromActor,m.body])).toEqual([['agent:worker','已保存']]);
+  expect(store.listInboxDeliveries({recipientAgentId:'worker',status:'queued'}).map(d=>d.body)).toEqual(['[human_override] 保存当前进度']);
+});
+
+it('lets the member keep waiting for its job, and the task still reads the words at its next turn',async()=>{
+  const {env,store,org,run}=lab();
+  let started=false,next='';
+  env.setTurnHandler(async t=>{
+    const done=(finalText:string,report?:object)=>t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),
+      type:'turn.completed',finalText,report});
+    if(t.prompt.startsWith('[JOB]'))return done('作业快结束了，结束后记录');
+    if(!started){started=true;run({jobAction:'start',argv:[process.execPath,'-e','setTimeout(()=>{},1500)']});return done('')}
+    next=t.prompt;
+    done('已记录耗时',{});
+  });
+  const pending=org.runWave('wave-job',{maxTicks:6});
+  await vi.waitFor(()=>expect(store.activity.get('task-work')?.phase).toBe('后台作业执行中'));
+  await org.intervene('user:cli','worker','顺便记录耗时');
+  expect((await pending).status).toBe('succeeded');
+  expect(next).toContain('顺便记录耗时');
+  expect(store.listChannelMessages().filter(m=>m.toActor==='user:cli').map(m=>m.body)).toEqual(['作业快结束了，结束后记录']);
+});
+
+it('lets a member waiting for its job read a message left for it, once, in its own session',async()=>{
+  const {env,store,org,run}=lab();
+  store.createWave({waveId:'other',goal:'later'});
+  let started=false,read=0;
+  env.setTurnHandler(async t=>{
+    const done=(finalText:string,report?:object)=>t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),
+      type:'turn.completed',finalText,report});
+    if(t.prompt.startsWith('[MESSAGES]')){read++;return done('作业跑完再看')}
+    if(!started){started=true;run({jobAction:'start',argv:[process.execPath,'-e','setTimeout(()=>{},800)']});return done('')}
+    done('完成',{});
+  });
+  const pending=org.runWave('wave-job',{maxTicks:6});
+  await vi.waitFor(()=>expect(store.activity.get('task-work')?.phase).toBe('后台作业执行中'));
+  org.sendChannelMessage({fromActor:'user:cli',toAgentId:'worker',scopeId:'project:main',body:'有空看看另一个目标',contact:true,waveId:'other'});
+  expect((await pending).status).toBe('succeeded');
+  expect(read).toBe(1);
+  expect(store.listChannelMessages().filter(m=>m.toActor==='user:cli').map(m=>m.body)).toEqual(['作业跑完再看']);
 });
 
 it('retains a saved checkpoint across a lost external stop receipt and daemon restart',async()=>{

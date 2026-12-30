@@ -22,7 +22,7 @@ export const help = `AgentAgora · agora [--workspace <id>] [--no-mouse] [--self
   commit [<file>... --message "summary"]  Without files, show the changes
   model [catalog [--refresh]]             Members and engine presets, or what the engines offer
   model set <agent> <adapter> <model> [--effort <level>] | model set <agent> preset
-  model set codex|gemini|claude <model> [--effort <level>] | model set cyberPolicy <adapter> [<model>] | model set cyberPolicy off
+  model set codex|gemini|claude <model> [--effort <level>] | model set cyberPolicy|fallback <adapter> [<model>] | model set cyberPolicy|fallback off
   quota [--refresh] [--json]              Current account limits across local CLIs
   kb                                      Knowledge, see agora kb --help
   workspace [reset [--keep-config] | restore <backup>]    List workspaces and backups, or use --dry-run then --confirm <digest>
@@ -106,12 +106,13 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
         const adapter = engines.get(id);
         if (adapter && !model) return output('model.default', { scope: id, adapter, model: value, effort });
         // The configuration spells it like its other keys, the error message like the engine does.
-        if (/^cyber[-_]?policy$/i.test(id))
-          return output('model.default', { scope: 'cyberPolicy', ...(value === 'off' && !model ? { off: true } : { adapter: value, model, effort }) });
+        if (/^cyber[-_]?policy$/i.test(id) || /^fallback$/i.test(id))
+          return output('model.default', { scope: /^fallback$/i.test(id) ? 'fallback' : 'cyberPolicy',
+            ...(value === 'off' && !model ? { off: true } : { adapter: value, model, effort }) });
         if (value === 'preset' && !model) return output('model.set', { agentId: id, inherit: true });
         if (!adapter && model) return output('model.set', { agentId: id, adapter: value, model, effort });
       }
-      throw new Error('model set <成员> <引擎> <型号> [--effort <强度>] | <成员> preset | codex|gemini|claude <型号> | cyberPolicy <引擎> [型号] | cyberPolicy off');
+      throw new Error('model set <成员> <引擎> <型号> [--effort <强度>] | <成员> preset | codex|gemini|claude <型号> | cyberPolicy|fallback <引擎> [型号] | cyberPolicy|fallback off');
     }
     case 'answer': {
       const record = (await client.getSnapshot(workspaceId)).userInputs.find(input => input.inputId === action);

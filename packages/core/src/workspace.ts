@@ -187,16 +187,22 @@ export class UserWorkspace {
       store.appendChannelMessage({scopeId,fromActor:actor,toActor:to,body:text});
       return {waveId:'wave-'+randomUUID()};
     }});
+    const engine = () => { const m = org.models.list().find(x => x.agentId === recipient.agentId); return m && m.engineKind + '/' + m.model; };
+    const before = engine();
     try {
       const { terminalEvent: ev, waveId } = await org.converse(recipient.agentId,text,result.waveId,actor);
       const answer = 'finalText' in ev ? ev.finalText ?? '' : '';
+      // Out of quota or out of reach, the member moved to the fallback engine. Nothing is sent again by itself.
+      const moved = ev.type !== 'turn.completed' && engine() !== before ? engine() : undefined;
       const hold = org.models.holds.find(h => h.agentId === recipient.agentId);
       if (answer) store.appendChannelMessage({ scopeId,fromActor:to,toActor:actor,body:answer });
       if (waveId) {
         if (hold) org.models.block(recipient.agentId,waveId,hold.reason);
         return this.run(waveId);
       }
-      const reply = {answer,status:ev.type,turnError:turnFailure(ev),...(hold ? {modelRequests:[hold]} : {}),
+      const reply = {answer,status:ev.type,
+        turnError:[turnFailure(ev), moved && '已改用备用引擎 ' + moved + '，重新发送即可。'].filter(Boolean).join(' ') || undefined,
+        ...(hold ? {modelRequests:[hold]} : {}),
         exitCode:hold ? 2 : ev.type==='turn.completed' ? 0 : 1};
       store.updateIdempotentCommandResponse(actor,commandId,{reply});
       return reply;

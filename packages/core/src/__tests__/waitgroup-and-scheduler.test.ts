@@ -159,13 +159,15 @@ describe('Phase 2 WaitGroup (Rules A1/A2) & Turn Scheduler Load Matrix', () => {
     await orch.shutdown();
   });
 
-  it('waits only for the children of the caller and resumes once, whatever the order of replies, a pause and the end of the turn', async () => {
+  it('waits only for other tasks of its goal and resumes once, whatever the order of replies, a pause and the end of the turn', async () => {
     const orch = new AgoraOrchestrator({ workspaceId: 'join', dbPath: ':memory:', clock: new ManualClock(), providers: {} });
     onTestFinished(() => orch.shutdown());
     orch.boot();
     const { store, waitGroupEngine: engine } = orch;
     const input = { waveId: store.createWave({ goal: 'join' }).waveId, projectId: 'p', assignee: 'w', title: 'work', acceptanceCriteria: 'ok' };
-    expect(() => engine.join(store.createTask({ ...input, status: 'running' }), 'turn', [store.createTask(input)])).toThrow();
+    const self = store.createTask({ ...input, status: 'running' });
+    expect(() => engine.join(self, 'turn', [self])).toThrow();
+    expect(() => engine.join(self, 'turn', [store.createTask({ ...input, waveId: store.createWave({ goal: 'other' }).waveId })])).toThrow();
     const reply = (taskId: string) => {
       const { attemptId } = store.createAttempt({ taskId, taskRevision: 1, turnId: taskId, executorAgentId: store.getTask(taskId)!.assignee });
       store.updateAttemptStatus(attemptId, 'succeeded');

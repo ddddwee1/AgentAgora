@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { SqlStore, type Input, type Patch } from './sql-store.js';
 
 export type ReportReader = StoredTask | { chiefId: string };
-export type PreviousDelivery = { taskId:string; evidenceRef:string };
+export type PreviousDelivery = { taskId:string; evidenceRef:string; note?:string };
 
 export abstract class DependenciesStore extends SqlStore {
   // One coherent read per dispatch gate, including dependencies adopted in prior turns.
@@ -28,7 +28,8 @@ export abstract class DependenciesStore extends SqlStore {
     const principal=this.one('principals',{agentId});
     const chief=!currentOnly && principal?.role==='chief' && principal.active ? agentId : null;
     const wave=task?.waveId ?? null;
-    const own=!currentOnly && (task || chief) ? agentId : null;
+    // Every member reads its own work, also outside a task.
+    const own=!currentOnly ? agentId : null;
     const previous=task && !currentOnly ? this.getSetting<PreviousDelivery>('previousDelivery:'+task.taskId) : undefined;
     const rows=this.versions(`SELECT t.task_id AS id FROM tasks t WHERE t.workspace_id=? AND t.status='succeeded'
         AND (? IS NULL OR t.task_id=(SELECT task_id FROM artifacts WHERE workspace_id=t.workspace_id AND artifact_id=?))

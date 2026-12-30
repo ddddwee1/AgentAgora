@@ -111,6 +111,10 @@ export const schema = {
     workspace_id: text, host_session_id: text, agent_id: text, engine_kind: text, native_session_id: text,
     principal_generation: integer, last_task_id: optionalText, cwd: optionalText, updated_at: integer,
   }),
+  // The whole text of a report longer than the preview its artifact keeps.
+  reports: table('artifact_id', {
+    workspace_id: text, artifact_id: text, text: text, created_at: integer,
+  }),
   inbox_deliveries: table('message_id, recipient_agent_id', {
     message_id: text, workspace_id: text, recipient_agent_id: text, generation: integer,
     scope: text, body: text, status: text, turn_lease: optionalText, lease_attempt_id: optionalText,

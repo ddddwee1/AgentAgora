@@ -19,13 +19,32 @@ const TERMINAL_FAILED_TASK_STATUSES = new Set<TaskStatus>([
   'cancelled',
 ]);
 
-// A stopped member can return a notice, never an adopted artifact. Required
+// A stopped member can return a notice, never an adopted artifact. Whoever waited for it learns why it stopped. Required
 // work is still checked at wave settlement, independently of waking the owner.
 function failureReply(store: WorkspaceStateStore, dep: StoredDependency) {
   if (!dep.targetTaskId || !(open(dep) || dep.stage === 'rejected')) return false;
   const target = store.getTask(dep.targetTaskId);
-  return !!target && target.helper?.parent === dep.requesterTaskId &&
-    TERMINAL_FAILED_TASK_STATUSES.has(target.status);
+  return !!target && TERMINAL_FAILED_TASK_STATUSES.has(target.status);
+}
+
+/**
+ * Whether `from` waits, directly or through others, for `goal`. A task waits for what it joined, and for the required
+ * work it handed out, which it collects before it delivers. A wait that closes such a ring would never end.
+ */
+export function waitsFor(store: WorkspaceStateStore, from: StoredTask, goal: string) {
+  const queue = [from.taskId], seen = new Set<string>();
+  for (const id of queue) {
+    if (id === goal) return true;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const t = store.getTask(id);
+    if (!t || t.status === 'succeeded' || TERMINAL_FAILED_TASK_STATUSES.has(t.status)) continue;
+    for (const g of store.listWaitGroups({ taskId: id, status: 'collecting' }))
+      for (const d of store.listDependencies({ waitGroupId: g.waitGroupId })) if (open(d) && d.targetTaskId) queue.push(d.targetTaskId);
+    for (const c of store.listTasks({ waveId: t.waveId }))
+      if (c.required && c.helper?.parent === id && c.helper.parentRevision === t.revision) queue.push(c.taskId);
+  }
+  return false;
 }
 
 /** Why a task ended without a delivery, as far as anyone recorded it. A failed start is always the last thing that happened. */
@@ -49,7 +68,7 @@ export function acceptedDependencyResults(store: WorkspaceStateStore, task: Stor
     if (!child || child.waveId !== task.waveId) continue;
     if (child.status !== 'succeeded') {
       // The owner decides what becomes of work that stopped. The reason is all there is to hand on.
-      if (current && child.helper?.parent === task.taskId && TERMINAL_FAILED_TASK_STATUSES.has(child.status))
+      if (current && TERMINAL_FAILED_TASK_STATUSES.has(child.status))
         results.push({taskId,author:child.assignee,status:child.status,reason:stopReason(store,taskId)});
       continue;
     }
@@ -157,8 +176,7 @@ export class WaitGroupEngine {
       if (existing?.originTurnEnded) conflict('TURN_ENDED','本轮已结束');
       const seen = new Set(existing ? store.listDependencies({waitGroupId:existing.waitGroupId}).map(d=>d.targetTaskId) : []);
       const fresh = children.filter(child=>{
-        if (child.helper?.parent!==parent.taskId || child.taskId===parent.taskId || child.waveId!==parent.waveId)
-          deny('只能等待本任务发出的请求');
+        if (child.taskId===parent.taskId || child.waveId!==parent.waveId) deny('只能等待本目标内的其他任务');
         if (seen.has(child.taskId)) return false;
         seen.add(child.taskId);
         return true;

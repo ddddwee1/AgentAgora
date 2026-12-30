@@ -150,8 +150,43 @@ it('resolves each model independently and preserves user choices when the daemon
   expect(pm?.resumeNativeSessionId).toBeUndefined();
 });
 
-it('blocks on quota, does not retry or switch automatically, and goes on with the model the user picks', async () => {
+it('moves a member out of quota to the fallback engine for good, and its task goes on there', async () => {
   const a = await setup();
+  const prompts: string[] = [];
+  a.turns.mockImplementationOnce(async ctx => ctx.emit({
+    type: 'turn.failed', code: 'RESOURCE_EXHAUSTED', message: 'quota exhausted', retriable: true,
+    hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, timestamp: Date.now(),
+  })).mockImplementationOnce(async ctx => {
+    prompts.push(ctx.prompt);
+    ctx.emit({type:'turn.completed',hostSessionId:ctx.hostSessionId,turnId:ctx.turnId,timestamp:Date.now(),finalText:'done'});
+  });
+  const result = await a.assign('lead', 'demo');
+  expect(result.code, result.err).toBe(0);
+  expect(prompts[0]).toContain('原引擎 Codex 配额耗尽，任务改由你接手');
+  const moved = (await a.cli('model')).data.members.find((m: {agentId:string}) => m.agentId === 'lead');
+  expect(moved).toMatchObject({engineKind:'agy-acp',model:'gemini-4-neon-xhigh'});
+  expect(a.org.models.holds).toEqual([]);
+  // It stays there, also after a restart, until someone chooses another model for it.
+  await a.restart();
+  expect(a.org.models.list().find(m => m.agentId === 'lead')).toMatchObject({engineKind:'agy-acp'});
+});
+
+it('moves Chief out of quota in a conversation without sending the words again', async () => {
+  const a = await setup();
+  expect((await a.cli('model', 'set', 'chief', 'codex-app-server', 'busy')).code).toBe(0);
+  a.turns.mockImplementationOnce(async ctx => ctx.emit({
+    type: 'turn.failed', code: 'RESOURCE_EXHAUSTED', message: 'quota exhausted', retriable: true,
+    hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, timestamp: Date.now(),
+  }));
+  const reply = await a.cli('auto', 'hello');
+  expect(reply.data.turnError).toContain('已改用备用引擎 agy-acp/gemini-4-neon-xhigh，重新发送即可');
+  expect(a.turns).toHaveBeenCalledTimes(1);
+  expect(a.org.models.list().find(m => m.agentId === 'chief')).toMatchObject({engineKind:'agy-acp'});
+});
+
+it('blocks on quota without a fallback, does not retry, and goes on with the model the user picks', async () => {
+  const a = await setup();
+  expect((await a.cli('model', 'set', 'fallback', 'off')).code).toBe(0);
   a.turns.mockImplementationOnce(async ctx => ctx.emit({
     type: 'turn.failed', code: 'RESOURCE_EXHAUSTED', message: 'quota exhausted', retriable: true,
     hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, timestamp: Date.now(),
@@ -175,6 +210,7 @@ it('blocks on quota, does not retry or switch automatically, and goes on with th
 
 it('handles model errors in Chief planning without a false success or duplicate tasks', async () => {
   const a = await setup();
+  expect((await a.cli('model', 'set', 'fallback', 'off')).code).toBe(0);
   a.turns.mockImplementationOnce(async ctx => ctx.emit({
     type: 'turn.failed', code: 'MODEL_NOT_FOUND', message: 'unknown model', retriable: false,
     hostSessionId: ctx.hostSessionId, turnId: ctx.turnId, timestamp: Date.now(),
@@ -662,7 +698,9 @@ it('registers two questions as one wait, resumes once, and never wakes a recipie
         expect(c.prompt).toContain('result-named');
       } else {
         expect(c.prompt).toContain('只给意见和依据');
-        expect(() => ask(id,{action:'review',agent:'lead',text:'recursive'})).toThrow(/循环/);
+        // Asking the owner back is allowed. Waiting for it, while it waits for this task, would never end.
+        const own=a.org.store.getTask(a.org.getActiveExecutionContextForAgent(id)!.taskId)!;
+        expect(() => ask(id,{action:'wait',taskIds:[own.helper!.parent]})).toThrow(/互相等待/);
       }
       c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'result-' + id});
     } catch(err) { errors.push(err);throw err; }
@@ -786,7 +824,8 @@ it('starts background requests before the caller yields and returns completed wo
         expect(a.open.mock.calls.at(-1)![0].principal.fileScope.writableRoots).toEqual([realpathSync(a.repo)]);
         await a.collaborate(id,{action:'write',artifact:'plan-b.md',text:plan.text.replace('A','B')});
         expect(() => a.collaborate(id,{action:'delegate',agent:'pm',text:'edit',repoWrite:true})).toThrow(/仓库写权限/);
-        expect(() => a.collaborate(id,{action:'review',agent:'named',text:'cycle'})).toThrow();
+        const own=a.org.store.getTask(a.org.getActiveExecutionContextForAgent(id)!.taskId)!;
+        expect(() => a.collaborate(id,{action:'wait',taskIds:[own.helper!.parent]})).toThrow(/互相等待/);
       }
     } catch (err) { failures.push(err); throw err; }
     c.emit({type:'turn.completed',hostSessionId:c.hostSessionId,turnId:c.turnId,timestamp:Date.now(),finalText:'verified'});
@@ -816,11 +855,12 @@ it('lets a Worker engage another Worker directly, wait later and request fixes i
       if (calls.length === 1) a.collaborate(id,{action:'delegate',agent:'named',text:'implement',repoWrite:true});
       else if (id === 'named' && calls.length === 2) {
         const bg = a.collaborate(id,{action:'delegate',agent:'helper',scopeDir:'ui',text:'fix'});
-        expect(() => a.collaborate(id,{action:'wait',taskIds:[a.org.store.listTasks()[0]!.taskId]})).toThrow();
+        expect(() => a.collaborate(id,{action:'wait',taskIds:[a.org.store.listTasks()[0]!.taskId]})).toThrow(/互相等待/);
         a.collaborate(id,{action:'wait',taskIds:bg.taskIds});
       } else if (id === 'main/helper') {
         expect(a.open.mock.calls.at(-1)![0].principal.fileScope.writableRoots).toEqual([realpathSync(join(a.repo,'ui'))]);
-        expect(() => a.collaborate(id,{action:'delegate',agent:'lead',text:'circular'})).toThrow(/循环/);
+        const root=a.org.store.listTasks()[0]!.taskId;
+        expect(() => a.collaborate(id,{action:'wait',taskIds:[root]})).toThrow(/互相等待/);
         expect(() => a.collaborate(id,{action:'delegate',agent:'second',scopeDir:'.',text:'outside'})).toThrow();
         expect(() => a.collaborate(id,{action:'delegate',agent:'p/../other',text:'invalid'})).toThrow();
       } else expect(c.prompt).toContain('completed-');
@@ -962,7 +1002,11 @@ it('carries only the selected draft into two rounds of review, then returns the 
         expect(ctx.prompt).toContain(report.artifactId);
         expect(ctx.prompt).not.toContain('critical last finding');
         const token=auth.issue(store.getPrincipal(id)!);
-        expect(router.callTool(token,'agora_context',{evidenceRef:report.artifactId})).toMatchObject({evidence:longReport});
+        // The whole report comes back a page at a time.
+        const first=router.callTool(token,'agora_context',{evidenceRef:report.artifactId}) as {evidence:string;nextOffset:number};
+        expect(first).toMatchObject({offset:0,total:longReport.length,nextOffset:16000});
+        const rest=router.callTool(token,'agora_context',{evidenceRef:report.artifactId,offset:first.nextOffset}) as {evidence:string;nextOffset?:number};
+        expect([first.evidence+rest.evidence,rest.nextOffset]).toEqual([longReport,undefined]);
         expect(()=>router.callTool(token,'agora_context',{evidenceRef:'not-in-this-task'})).toThrow();
         a.collaborate(id,{action:'review',members:reviewers.map(id=>({id})),text:'cross-check updated after review',required:true});
       } else if (id==='chief') {
@@ -1781,13 +1825,17 @@ it('shows and changes the engine after a refusal from the command line', async (
     const command=['model',...(args.length?['set',...args]:[])];
     return commandReceipt(command,(await a.cli(...command)).out);
   };
-  expect(await preset()).toMatch(/^成员\n  chief · .*\n预设\n  codex · [^]*\n  cyber_policy 备用 · gemini-4-neon-xhigh · xhigh$/);
+  expect(await preset()).toMatch(/^成员\n  chief · .*\n预设\n  codex · [^]*\n  cyber_policy 备用 · gemini-4-neon-xhigh · xhigh\n  额度备用 · gemini-4-neon-xhigh · xhigh$/);
   expect(await preset('cyberPolicy','claude-code','claude-opus-5-6','--effort','max')).toContain('cyber_policy 备用 · claude-opus-5-6 · max');
   expect(readFileSync(a.configFile,'utf8')).toContain('cyberPolicy');
   expect(await preset('cyber_policy','off')).toContain('cyber_policy 备用 · 已关闭');
   expect(await preset()).toContain('cyber_policy 备用 · 已关闭');
   expect(await preset('cyber-policy','agy-acp')).toContain('cyber_policy 备用 · gemini-4-neon-xhigh · xhigh');
   expect((await a.cli('model','set','cyberPolicy','gemini')).code).not.toBe(0);
+  // The fallback for quota and unavailable models is a preset of its own.
+  expect(await preset('fallback','claude-code')).toContain('额度备用 · claude-opus-5-6');
+  expect(await preset('fallback','off')).toContain('额度备用 · 已关闭');
+  expect(await preset()).toContain('cyber_policy 备用 · gemini-4-neon-xhigh · xhigh');
 });
 
 // These three keep the engine after a refusal. refusal-takeover.test.ts covers the default, where another engine goes on.

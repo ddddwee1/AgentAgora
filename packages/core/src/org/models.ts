@@ -12,7 +12,7 @@ import {
   yamlText,
 } from './yaml-config.js';
 import {
-  KnowledgeConfigSchema, CyberPolicySchema, EngineKindSchema, EnginesSchema, ModelChoiceSchema, ModelScopeSchema, ProductionEngineKindSchema, parseAgoraConfig,
+  KnowledgeConfigSchema, CyberPolicySchema, FallbackSchema, EngineKindSchema, EnginesSchema, ModelChoiceSchema, ModelScopeSchema, ProductionEngineKindSchema, parseAgoraConfig,
   type AgoraConfigInput, type Profiles, type AgentPrincipal, type EngineKind, type ProductionEngineKind,
   type ModelCatalog, type MemberModel, type ModelChoice, type ModelHold, type ResolvedAgoraConfig, type Task,
 } from '@agora/protocol';
@@ -69,6 +69,12 @@ function concrete(config: ResolvedAgoraConfig, choice: ModelChoice) {
 /** The engine that takes over from Codex after a `cyber_policy` refusal, if one shall. */
 function refusalChoice(config: ResolvedAgoraConfig) {
   const choice = config.defaults.cyberPolicy;
+  return choice && concrete(config, choice);
+}
+
+/** The engine that a member moves to when its own runs out of quota or out of reach, if one shall. */
+function fallbackChoice(config: ResolvedAgoraConfig) {
+  const choice = config.defaults.fallback;
   return choice && concrete(config, choice);
 }
 
@@ -137,6 +143,7 @@ export class MemberModels {
       gemini: concrete(c, { adapter: 'agy-acp' }),
       claude: concrete(c, { adapter: 'claude-code' }),
       cyberPolicy: refusalChoice(c),
+      fallback: fallbackChoice(c),
     };
   }
 
@@ -170,8 +177,9 @@ export class MemberModels {
     let effectiveRaw: unknown = beforeRaw;
     if (update) {
       const scope = ModelScopeSchema.parse(update.scope);
-      const path = scope === 'cyberPolicy' ? ['defaults', scope] : ['engines', scope];
-      if (scope === 'cyberPolicy') setYamlPathIsolated(doc, path, CyberPolicySchema.parse(update.choice));
+      const backup = scope === 'cyberPolicy' || scope === 'fallback';
+      const path = backup ? ['defaults', scope] : ['engines', scope];
+      if (backup) setYamlPathIsolated(doc, path, (scope === 'fallback' ? FallbackSchema : CyberPolicySchema).parse(update.choice));
       else {
         const choice = ModelChoiceSchema.parse(update.choice);
         if (profileOf(choice.adapter) !== scope) throw new Error('引擎和预设不匹配');
@@ -235,9 +243,14 @@ export class MemberModels {
     })).sort((a, b) => a.agentId.localeCompare(b.agentId));
   }
 
-  block(agentId: string, waveId: string | undefined, reason: ModelHold['reason'], failed?: AgentRuntimeBinding): void {
+  /**
+   * The member's engine ran out of quota or out of reach. It moves to the fallback engine for good, as after a refusal,
+   * and its task goes on there. Without a fallback to move to, it waits for the user to choose. Returns whether it moved.
+   */
+  block(agentId: string, waveId: string | undefined, reason: ModelHold['reason'], failed?: AgentRuntimeBinding, taskId?: string): boolean {
     const binding = this.bindings.get(agentId);
-    if (!binding || (failed && binding !== failed)) return;
+    if (!binding || (failed && binding !== failed)) return false;
+    if (!this.holds.some(h => h.agentId === agentId) && this.fallBack(agentId, binding, reason, taskId)) return true;
     const current = engineLabel(binding);
     const why = reason === 'quota' ? '配额耗尽' : '模型不可用';
     const message = agentId + ' · ' + current + ' ' + why + '，请重新选择模型。';
@@ -256,6 +269,19 @@ export class MemberModels {
       store.appendEvent('model.selection_required', hold);
       if (reason === 'quota') store.onAfterCommit(() => this.org.scheduler.setQuotaWaiting(agentId, true));
     });
+    return false;
+  }
+
+  // It does not go back by itself: quota comes back at its own time, and the user may choose another model or the preset.
+  private fallBack(agentId: string, binding: AgentRuntimeBinding, reason: ModelHold['reason'], taskId?: string) {
+    const next = fallbackChoice(this.org.config);
+    const member = this.org.store.getPrincipal(agentId);
+    if (!next || !member?.active) return false;
+    const to = { engineKind: next.adapter, model: next.model, effort: next.effort };
+    if (!this.org.hasProvider(to.engineKind) || engineLabel(to) === engineLabel(binding)) return false;
+    this.rebind(member, { ...binding, ...to, runtimeOverride: true },
+      engineLabel(binding) + (reason === 'quota' ? ' 配额耗尽' : ' 不可用') + '，此后改用备用引擎', taskId);
+    return true;
   }
 
   /**

@@ -63,11 +63,19 @@ export abstract class ExecutionsStore extends SqlStore {
     return this.getArtifact(artifactId)!;
   }
 
-  /** Only after the caller has checked delivery access. Expand automatic replies
-   * on demand from their exact attempt; keep snapshots and task lists compact. */
+  /** Keeps the whole text of a report whose artifact holds only a preview. */
+  saveReport(artifactId: string, text: string) {
+    this.insert('reports', { artifactId, text, createdAt: this.clock.now() });
+  }
+
+  /** Only after the caller has checked delivery access. Expand a clipped report on demand from its whole text, or an
+   * earlier automatic reply from its exact attempt; keep snapshots and task lists compact. */
   readEvidence(artifact: Artifact) {
     const short = artifact.evidence;
-    if (!short?.includes(clippedReply) || !(artifact.versionRef.startsWith('reply-') || artifact.kind==='git_commit')) return short;
+    if (!short?.includes(clippedReply)) return short;
+    const whole = this.one('reports', { artifactId: artifact.artifactId })?.text;
+    if (typeof whole === 'string') return whole;
+    if (!(artifact.versionRef.startsWith('reply-') || artifact.kind==='git_commit')) return short;
     const [prefix, note] = short.split(clippedReply);
     if (!prefix || note === undefined || !['report','git_commit'].includes(artifact.kind)) return short;
     const row = this.db.prepare(`

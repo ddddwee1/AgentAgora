@@ -771,7 +771,7 @@ it('keeps a rejected peer steer queued and refuses to deliver it to an unrelated
     scopes:['project:main'],waveId:'other',turnLease:'next',leaseAttemptId:'next'})).toHaveLength(0);
 });
 
-it('continues a Chief assignment across goals with only its own report and original model',async()=>{
+it('continues a Chief assignment across goals with only its own report, within the original write scope',async()=>{
   let original='',other='',ref='',child='',round=0;
   const a=fixture((id,call,prompt)=>{
     if(id==='chief'){
@@ -790,7 +790,8 @@ it('continues a Chief assignment across goals with only its own report and origi
         } else {
           expect(call('context',{taskId:original})).toMatchObject({author:'main/runner',evidence:'done by main/runner'});
           const request={followUp:original,text:'test again',commandId:'repeat'};
-          expect(()=>call('delegate',{...request,agent:'impostor'})).toThrow(/原成员/);
+          // Its author cannot review its own work. Anybody may go on with it.
+          expect(()=>call('review',{...request,agent:'runner'})).toThrow(/独立/);
           expect(()=>call('delegate',{...request,scopeDir:'back'})).toThrow(/授权/);
           expect(()=>call('delegate',{...request,scopeDir:'.'})).toThrow();
           expect(()=>call('review',{agent:'critic',text:'old',reviewOf:original})).toThrow(/本目标/);
@@ -801,12 +802,12 @@ it('continues a Chief assignment across goals with only its own report and origi
         }
       }
     } else if(id==='main/runner' && round===2) {
-      expect(prompt).toContain('跨目标接续');
+      expect(prompt).toContain('接续历史交付');
       expect(prompt).toContain('original work');
       expect(prompt).toContain(ref);
       expect(call('context',{evidenceRef:ref})).toMatchObject({taskId:original,evidence:'done by main/runner'});
       expect(()=>call('context',{taskId:other})).toThrow(/不可读/);
-      expect(()=>call('delegate',{agent:'second',followUp:other,text:'not my task'})).toThrow(/Chief/);
+      expect(()=>call('delegate',{agent:'second',followUp:other,text:'not my task'})).toThrow(/能读到/);
       expect(a.org.store.listDirectoryLocks().map(l=>l.targetDir)).toContain(realpathSync(join(a.root,'front')));
     }
   });
@@ -844,7 +845,7 @@ it('continues a direct chat assignment with a fresh scratch directory and no add
         child=(call('delegate',next) as {taskIds:string[]}).taskIds[0]!;
       }
     } else if(phase) {
-      expect(prompt).toContain('跨目标接续');
+      expect(prompt).toContain('接续历史交付');
       expect(call('context',{taskId:source})).toMatchObject({evidence:'done by main/runner'});
       expect(a.org.store.listDirectoryLocks()).toHaveLength(0);
     }
@@ -901,7 +902,7 @@ it('limits a Chief to direct historical deliveries and pins the exact report for
     }
     if(id==='chief') {
       expect(()=>call('context',{taskId:grandchild})).toThrow(/不可读/);
-      expect(()=>call('delegate',{followUp:grandchild,text:'inspect'})).toThrow(/直接委派/);
+      expect(()=>call('delegate',{followUp:grandchild,text:'inspect'})).toThrow(/能读到/);
       expect(call('context',{taskId:source})).toMatchObject({author:'main/lead'});
       call('delegate',{followUp:source,text:'finish verification'});
     } else {
@@ -981,8 +982,9 @@ it.each(['continue','crowded','review'] as const)('links scoped follow-ups and i
       }else if(count===1){
         const request={agent:'expert',text:'changed lines',required:true,followUp:previous};
         if(mode==='crowded')a.org.store.setSetting('usage:task:'+previous,{engines:{test:{contextWindowSize:128,contextUsedTokens:124}}});
-        expect(()=>call(action,{...request,agent:'unrelated'})).toThrow();
         expect(()=>call(action,{...request,followUp:'other'})).toThrow();
+        // Its author never reviews its own work.
+        if(mode!=='review') expect(()=>call('review',request)).toThrow(/独立/);
         if(mode==='review') expect(()=>call(action,{...request,fix:true})).toThrow(/fix/);
         call(action,request);
       }
@@ -1002,7 +1004,25 @@ it.each(['continue','crowded','review'] as const)('links scoped follow-ups and i
   const sessions=open.mock.calls.filter(([c])=>c.principal.agentId==='main/expert');
   expect(sessions).toHaveLength(mode==='continue'?1:2);
   expect(count).toBe(2);
-  expect(a.org.store.getPrincipal('main/unrelated')).toBeNull();
+});
+
+it('lets another member follow up a delivery of the goal, in a session of its own, with the earlier report',async()=>{
+  let previous='',second='';
+  const a=fixture((id,call,prompt)=>{
+    if(id==='chief'){
+      if(!previous) previous=(call('delegate',{agent:'expert',text:'first task',required:true}) as {taskIds:string[]}).taskIds[0]!;
+      else if(!second) second=(call('delegate',{agent:'second',text:'carry on',required:true,followUp:previous}) as {taskIds:string[]}).taskIds[0]!;
+    } else if(id==='main/second') {
+      expect(prompt).toContain('上次交付');
+      expect(prompt).toContain('"author":"main/expert"');
+    }
+  });
+  const open=vi.spyOn(a.mock,'openSession');
+  expect(await a.run('hand over')).toMatchObject({status:'succeeded'});
+  expect(a.errors).toEqual([]);
+  expect(a.org.store.getTask(second)?.helper).toMatchObject({followUp:previous});
+  expect(a.org.store.getTask(second)?.helper?.thread).toBeUndefined();
+  expect(open.mock.calls.filter(([c])=>c.principal.agentId==='main/second')).toHaveLength(1);
 });
 
 it('reads long shared documents in bounded pages without truncating the file', async()=>{

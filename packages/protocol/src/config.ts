@@ -36,7 +36,7 @@ export const EnginesSchema = z.object({
     effort: EffortSchema.default('high'),
   }).default({}),
 });
-export const ModelScopeSchema = z.enum(['codex', 'gemini', 'claude', 'cyberPolicy']);
+export const ModelScopeSchema = z.enum(['codex', 'gemini', 'claude', 'cyberPolicy', 'fallback']);
 export type ModelScope = z.infer<typeof ModelScopeSchema>;
 
 export const ModelChoiceSchema = z.object({
@@ -48,9 +48,12 @@ export type ModelChoice = z.infer<typeof ModelChoiceSchema>;
 /** Which engine takes over a task that Codex refused with `cyber_policy`. `false` leaves the task failed. */
 const CyberPolicyChoiceSchema = z.union([z.literal(false), ModelChoiceSchema]);
 export const CyberPolicySchema = CyberPolicyChoiceSchema.default({ adapter: 'agy-acp', model: 'gemini-4-neon-xhigh', effort: 'xhigh' });
+/** Which engine a member moves to when its own runs out of quota or out of reach. `false` waits for the user. */
+export const FallbackSchema = CyberPolicyChoiceSchema.default({ adapter: 'agy-acp', model: 'gemini-4-neon-xhigh', effort: 'xhigh' });
 /** The models in effect for each engine, as the interfaces show them. */
 export const ProfilesSchema = z.object({
   codex: ModelChoiceSchema, gemini: ModelChoiceSchema, claude: ModelChoiceSchema, cyberPolicy: CyberPolicyChoiceSchema,
+  fallback: CyberPolicyChoiceSchema,
 } satisfies Record<ModelScope, z.ZodTypeAny>);
 export type Profiles = z.infer<typeof ProfilesSchema>;
 export const MembersSchema = ModelChoiceSchema.partial().extend({
@@ -93,6 +96,7 @@ export const AgoraConfigInputSchema = z.object({
           default: { adapter: 'codex-app-server' },
         }),
       cyberPolicy: CyberPolicySchema,
+      fallback: FallbackSchema,
     })
     .default({}),
 });

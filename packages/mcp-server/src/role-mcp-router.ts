@@ -8,6 +8,9 @@ import {
 } from '@agora/core';
 import type { AgentTokenAuthority } from './token-auth.js';
 import { sessionCatalog, toolParameters, type McpToolDescriptor } from './catalog.js';
+
+/** The longest report returned in one piece. A longer one comes in pages. */
+const REPORT_PAGE = 16000;
 export type { McpToolDescriptor } from './catalog.js';
 
 // Ignoring a misspelled restriction would run the call without it, so refuse the call and name the parameter.
@@ -168,13 +171,16 @@ export class RoleScopedMcpRouter {
             const refs=visibleResults(store,reader).slice(-8).map(({taskId,evidenceRef})=>({taskId,evidenceRef}));
             throw new PolicyForbiddenError('该引用不可读或已失效。请用 view=results 查询。可用引用 '+JSON.stringify(refs));
           }
-          if (args.offset === undefined && args.limit === undefined) {
+          const body = result.evidence ?? '';
+          // A long report comes a page at a time, unless the reader asks for more.
+          if (!paged && body.length <= REPORT_PAGE) {
             if (execution) org.noteReportRead(execution.attemptId,ref!);
             return result;
           }
-          const body = result.evidence ?? '';
-          if (execution) org.noteReportRead(execution.attemptId,ref!,{offset,limit,total:body.length});
-          return {...result,...page(body.length),evidence:body.slice(offset,offset+limit)};
+          const size = paged ? limit : REPORT_PAGE;
+          if (execution) org.noteReportRead(execution.attemptId,ref!,{offset,limit:size,total:body.length});
+          return {...result,offset,total:body.length,...(offset+size<body.length && {nextOffset:offset+size}),
+            evidence:body.slice(offset,offset+size)};
         }
         if (view === 'roster') {
           return {agents:store.listPrincipals().filter(p => p.active)

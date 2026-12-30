@@ -18,7 +18,7 @@ export function taskLabel(t: Pick<Task,'status' | 'progress' | 'assessment' | 'a
 }
 
 /** Presets go by their key, except the engine that takes over what Codex refuses. */
-export const presetLabel = (key: string) => key === 'cyberPolicy' ? 'cyber_policy 备用' : key;
+export const presetLabel = (key: string) => key === 'cyberPolicy' ? 'cyber_policy 备用' : key === 'fallback' ? '额度备用' : key;
 
 const outcome = {passed:'通过',failed:'未通过',unverified:'未验证',deferred:'搁置'};
 type Facts = Pick<Task, 'assessment' | 'reviewers' | 'requestedBy' | 'deliveryState' | 'implicit'> & {verdict?: string};
@@ -98,7 +98,8 @@ export function commandReceipt(args: string[], output: string, focused?: string)
     const hidden = deliveries.length - visible.length;
     const flags = (result.assessment as Task['assessment'])?.filter(s => s !== 'passed') ?? [];
     const lines = [[waveLabels[result.status] ?? result.status, reasons[result.reason],
-      flags.length && '验收 ' + flags.map(s => outcome[s]).join('、'), result.waveId].filter(Boolean).join(' · ')];
+      flags.length && '验收 ' + flags.map(s => outcome[s]).join('、'),
+      result.undelivered && '必需子任务 ' + result.undelivered + ' 项未交付', result.waveId].filter(Boolean).join(' · ')];
     for (const d of visible) {
       if (d.assignee === focused && d.evidence && d.verdict === 'delivered' && d.status === 'succeeded' &&
           !d.assessment?.some(s=>s!=='passed') && !d.startupError && args[0] !== 'status') continue;
@@ -179,7 +180,7 @@ export function goalOverview(tasks:readonly Task[] = []) {
     root.goalIssue==='cancelled'||current.every(t=>t.status==='cancelled') ? '已取消' :
     outcome.failed ? '失败' : root.goalIssue==='planning_interrupted' ? '派单中断' :
     outcome.partial ? '部分交付' :
-    exceptions ? '已交付 · 验收有例外' : '已交付';
+    exceptions ? '已交付 · 验收有例外' : outcome.undelivered ? '已交付 · 必需子任务 '+outcome.undelivered+' 项未交付' : '已交付';
   const recent=current.filter(t=>finished(t)).sort((a,b)=>b.updatedAt-a.updatedAt);
   const highlights=[...new Set([...group.filter(t=>t.attention),...active,...pending,...recent.filter(t=>t.required && t.status==='failed'),
     ...recent.filter(t=>t.assessment?.some(v=>v!=='passed')),...recent])].slice(0,5).map(t=>t.taskId);

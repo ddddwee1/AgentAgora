@@ -31,7 +31,7 @@ function context(running=false, chat=false, chief=false) {
   return tool('agora_context',[
     'tasks 查当前目标，history 仅列历史任务，channel 查本频道，resources 查资源。',
     running && 'assignment 查本人任务。',
-    reports && 'results 列可读交付。history 的编号不保证可读。单传 taskId 或 evidenceRef 读正文。offset 和 limit 分页。',
+    reports && 'results 列可读交付。history 的编号不保证可读。单传 taskId 或 evidenceRef 读正文，超过 16000 字时分页返回，按 nextOffset 继续读。offset 和 limit 分页。',
     reports && chief && '可读自己和自己直接委派的有效历史报告。跨目标接续用 followUp。knowledge 查近期知识沉淀与来源，传 waveId 查某目标，limit 默认 3。',
     goals && 'goals 查未结束目标和暂停状态。',
   ].filter(Boolean).join(' '),{
@@ -55,7 +55,7 @@ const offline = (chief:boolean) => tool('agora_library',(chief?inventory:'')+'�
     title:'string',content:'string',expected:'integer',tags:{type:'array',items:{type:'string'}},scope:'string'},['action']);
 const commit = tool('agora_commit','已获授权的本地提交直接用此工具，无需 git add。files 逐个列出当前目录相对文件名。默认保护本轮前的改动，已核对且授权纳入时加 includeExisting:true。不含已暂存文件，不推送。',
   {files:strings,message:'string',includeExisting:'boolean'},['files','message']);
-const configure = tool('agora_configure','list 查看引擎预设、可用型号和成员。update 改引擎预设（agent 为 codex、gemini、claude，cyberPolicy 为 Codex 拒绝后接手的引擎）或成员型号（agent 为成员名），传 adapter、model、effort。用户亲自选的型号不能改。',
+const configure = tool('agora_configure','list 查看引擎预设、可用型号和成员。update 改引擎预设（agent 为 codex、gemini、claude，cyberPolicy 为 Codex 拒绝后接手的引擎，fallback 为额度耗尽或型号不可用时改用的引擎）或成员型号（agent 为成员名），传 adapter、model、effort。用户亲自选的型号不能改。',
   {action:choices('list','update'),agent:'string',adapter:engines,model:'string',effort:'string'},['action']);
 
 type Profile = 'normal' | 'idle' | 'task';
@@ -70,26 +70,33 @@ function board(saveDocument?:boolean, share=false) {
 }
 
 const reportFields={assessment:strings,evidenceRefs:strings};
+// Outside a task a member still answers a handoff, goes on with work it saved, and looks after its running job.
+const between=['accept','decline','resume','checkpoint','job'];
+const betweenText='accept、decline 传 taskIds 单项、checkpointId 和 text，决定是否接手移交。resume 同样传参，继续自己保存了进度的任务。'+
+  '等作业时 job 加 jobAction=status 或 stop、taskId 和 jobId 查看或停止作业，checkpoint 加 taskId 和 text 保存进度并停止作业。';
+const betweenFields={taskIds:strings,checkpointId:'string',jobAction:choices('status','stop','receipt'),jobId:'string',wakeBy:'string'};
 function collaboration(role:AgentRole, running:boolean, opinion=false, repoWrite=true, chat=false) {
   const canWrite=!opinion && repoWrite;
   const chief = role==='chief';
   const actions = running ? ['invite','report',...(opinion?[]:['job']),'checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release',...(chief?['pause']:[])] :
-    !chief && chat ? ['delegate','message'] : ['review','delegate','message',...(chat?['invite','archive','pause']:[])];
+    !chief && chat ? ['delegate','message',...between] : ['review','delegate','message',...(chat?['invite','archive','pause',...between]:[])];
   if (!chief && !running) return tool('agora_collaborate',
-    'delegate 传 agent=你自己的名字和 text，把需要较长时间或改仓库的工作交给自己，随即结束本轮。message 传 agent 或 members 和 text 留言，回执只表示入队。',
-    {action:choices(...actions),text:'string',agent:'string',members:recipients(false),waveId:'string',taskId:'string',
+    'delegate 传 agent=你自己的名字和 text，把需要较长时间或改仓库的工作交给自己，随即结束本轮。接着做自己以前的交付时加 followUp=旧 taskId。message 传 agent 或 members 和 text 留言，回执只表示入队。'+
+      (chat?betweenText:''),
+    {action:choices(...actions),text:'string',agent:'string',members:recipients(false),waveId:'string',taskId:'string',...(chat && betweenFields),
+      ...(chat && {followUp:{type:'string',description:'接着做自己以前的一份有效交付'}}),
       ...devices,repoWrite:{type:'boolean',description:'false 使用临时目录'}},['action']);
   return tool('agora_collaborate',
-    (running ? 'report 提交 text 正文、assessment 结论数组和可选 evidenceRefs，未完成时用 continue 或 blocked。review 复审，delegate 派单。默认不阻塞，required:true 将每个结果列为必需，wait 加 taskIds 明确等待一组结果。reviewOf 仅引用本目标内另一成员的交付。continue 续跑，blocked 求助，user:true 问用户。message 传 agent 留言，加 taskIds 回答成员的求助。claim 传 resource 别名，冲突可 continue 带资源和 text 排队，release 提前释放。' :
+    (running ? 'report 提交 text 正文（上限 128 KiB）、assessment 结论数组和可选 evidenceRefs，同一轮再交以最后一次为准，未完成时用 continue 或 blocked。review 复审，delegate 派单。默认不阻塞，required:true 将每个结果列为必需，wait 加 taskIds 等待本目标内任意任务的结果。reviewOf 仅引用本目标内另一成员的交付。continue 续跑，blocked 求助，user:true 问用户。message 传 agent 留言，加 taskIds 回答成员的求助。claim 传 resource 别名，冲突可 continue 带资源和 text 排队，release 提前释放。' :
       'review 征求意见，答复收齐后自动接回你，继续完成原请求。delegate 派单，或传 agent=chief 自己执行。') +
     (chief && (running || chat)?'用户在本轮明确要求暂停时先查询 goals，pause 传 waveId，部分收尾可加 taskIds。':'')+
     'invite 可邀请同事，用户要求归档空闲成员时由 Chief 用 archive。用 text 和 agent 或 members 派单，成员名称不决定模型。材料写进 text 或写明文件路径。message 传 agent 或 members，可指定 waveId、taskId。回执只表示入队。'+
     (running&&!opinion?'job 加 jobAction=start 和 argv 启动可中断本地长命令，结束本轮后自动接续，暂停会通知进程组退出。status 查状态，stop 加 jobId 停止。远端作业用 external 加 externalId 登记，核实停止后 receipt 加 jobId 和 text。':'')+
-    (running?'checkpoint 用 text 保存进度并等待，可用 wakeBy 指定同伴唤醒，或 agent 提议移交。accept、decline、resume 传 taskIds 单项、checkpointId 和 text 依据。':'' )+
-    (running?'同目标 followUp 续接自己派出的同类任务。':'')+
-    (chief && (running || chat)?'跨目标接续直接委派的交付，传 followUp=旧 taskId 和 text，沿用原成员、模型与写入限制，省略 agent。旧验收不自动生效。':'')+
+    (running?'checkpoint 用 text 保存进度并等待，可用 wakeBy 指定同伴唤醒，或 agent 提议移交。accept、decline、resume 传 taskIds 单项、checkpointId 和 text 依据。':chat?betweenText:'')+
+    (running?'followUp 接续本目标内任一有效交付，原成员接着做时沿用原会话。':'')+
+    (running || chat?'跨目标可接续自己的历史交付'+(chief?'或自己委派的交付':'')+'，传 followUp=旧 taskId 和 text，省略 agent 时交给原成员，写入范围沿用原任务并可收窄。旧验收不自动生效。':'')+
     (canWrite?'delegate/claim 可传 resource 单资源、resources 指定多卡或 resourceType=npu/gpu 加 count 自动分配。members 可逐人指定。access 默认 exclusive。默认共用仓库，repoWrite:false 使用临时目录，须省略 scopeDir。':'派出的实验只用临时目录。'),
-    {action:choices(...actions),taskId:'string',waveId:'string',...(chat && {taskIds:strings}),text:'string',agent:'string',members:recipients(canWrite),...devices,
+    {action:choices(...actions),taskId:'string',waveId:'string',...(chat && !running && betweenFields),text:'string',agent:'string',members:recipients(canWrite),...devices,
       ...((running || chat) && {followUp:{type:'string',description:'接续一份有效交付的 taskId，与 reviewOf 互斥'}}),
       ...(running ? {...reportFields,required:'boolean',taskIds:strings,jobAction:choices('start','status','stop','external','receipt'),argv:strings,externalId:'string',jobId:'string',checkpointId:'string',wakeBy:'string',reviewOf:'string',user:'boolean'} : {}),
       scopeDir:{type:'string',description:canWrite?'delegate 的仓库写入范围，或 review 的关注目录。临时目录派单省略。':'仅用于 review 的关注目录，delegate 不可指定。'},

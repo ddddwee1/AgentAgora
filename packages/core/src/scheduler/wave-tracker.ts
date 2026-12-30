@@ -27,6 +27,8 @@ export function deliveryOutcome(tasks:readonly Delivery[]) {
     assessment:[...flags],
     failed:roots.some(t=>t.required && FAILURE_TASK_STATUSES.has(t.status)),
     partial:roots.some(t=>!t.required && FAILURE_TASK_STATUSES.has(t.status)),
+    // Shown beside the verdict, so that a success never hides required work that stopped on the way.
+    undelivered:tasks.filter(t=>t.parentTaskId && t.required && FAILURE_TASK_STATUSES.has(t.status)).length,
   };
 }
 
@@ -200,7 +202,7 @@ export class WaveTracker {
     }
 
     const exit = HEADLESS_EXIT_CODES;
-    const settlement:Pick<WaveRunSummary,'assessment'>={};
+    const settlement:Pick<WaveRunSummary,'assessment'|'undelivered'>={};
     const finish = (status: WaveStatus, reason: WaveRunSummary['reason'], exitCode: WaveRunSummary['exitCode'],
       details: Partial<Pick<WaveRunSummary, 'modelRequests' | 'pendingHumanInputs'>> = {}): WaveRunSummary => {
       this.syncWaveStatus(waveId, wave.status, status);
@@ -255,6 +257,7 @@ export class WaveTracker {
     const facts=this.store.deliveryFacts(tasks,waveId);
     const outcome=deliveryOutcome(tasks.map(t=>({...t,...facts.get(t.taskId),parentTaskId:t.helper?.parent})));
     if (outcome.assessment.length) settlement.assessment=outcome.assessment;
+    if (outcome.undelivered) settlement.undelivered=outcome.undelivered;
     if (outcome.failed) return finish('failed','required_failed',exit.FAILED);
 
     if (this.store.getSetting<boolean>('planningCut:' + waveId)) {

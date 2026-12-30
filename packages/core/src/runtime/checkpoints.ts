@@ -26,22 +26,14 @@ function children(store:WorkspaceStateStore,t:StoredTask) {
     child.helper.parentRevision===t.revision && !['succeeded','failed','cancelled','timed_out'].includes(child.status));
 }
 
+// Three things decide a handoff: the recipient takes the task on in its own session, a review stays independent of its
+// author, and the write scope stays as it was. Members that wait for each other are reported to Chief, never refused.
 function validateRecipient(store:WorkspaceStateStore,t:StoredTask,who:string) {
   const recipient=required(store.getPrincipal(who),'Member',who);
-  if (recipient.role!=='worker'||!recipient.active||who===t.assignee||recipient.projectId!==t.projectId) deny('接手人须为本目标可用的另一名项目成员');
-  if (store.getPrincipal(t.assignee)?.role!=='worker')
-    deny('仅普通工作任务可移交执行权');
-  if (children(store,t).some(child=>child.assignee===who || child.helper?.reviewOf?.author===who))
-    deny('不能把任务交给正在等待的下游成员或被审作者');
-  if (t.helper?.reviewOf?.author===who) deny('复审人必须独立');
-  const visited=new Set<string>();
-  for(let ancestor=t.helper?.parent;ancestor;) {
-    if(visited.has(ancestor))deny('已有循环等待，请负责人协调');
-    visited.add(ancestor);
-    const parent=store.getTask(ancestor);
-    if (parent?.assignee===who) deny('接手会造成循环等待，请负责人协调');
-    ancestor=parent?.helper?.parent;
-  }
+  if (!recipient.active || who===t.assignee || (recipient.role==='worker' && recipient.projectId!==t.projectId))
+    deny('接手人须为另一名在职成员');
+  if (store.getPrincipal(t.assignee)?.role!=='worker') deny('Chief 的协调任务不移交');
+  if (t.helper?.reviewOf?.author===who) deny('评审人必须独立于被审作者');
   if (t.repoWrite!==false && !givesOpinion(store,t)) {
     const source=required(store.getPrincipal(t.assignee),'Member',t.assignee);
     const dir=writeRoot(source,t);
@@ -55,7 +47,8 @@ function validateRecipient(store:WorkspaceStateStore,t:StoredTask,who:string) {
 export function saveCheckpoint(store:WorkspaceStateStore,task:StoredTask,attemptId:string,text:string,
     recipient?:string,wakeBy?:string) {
   if (!text.trim()||text.length>8000) invalid('INVALID_PROGRESS','请用 1 至 8000 字记录进度、证据、外部作业和下一步');
-  if (checkpoint(store,task.taskId)?.attemptId===attemptId) conflict('ALREADY_SAVED','本轮已保存进度，请结束本轮');
+  // The last word of a turn counts: saved progress replaces a report or progress saved earlier in it.
+  store.setSetting('submission:'+attemptId,undefined);
   if (recipient && wakeBy) invalid('INVALID_PROGRESS','移交和约定唤醒人只能选择一项');
   const target=recipient ? validateRecipient(store,task,recipient) : undefined;
   if (wakeBy) {
@@ -99,6 +92,14 @@ function settle(store:WorkspaceStateStore,task:StoredTask,p:Checkpoint) {
     store.updateTask(task.taskId,held?{prePauseStatus:status}:{status,prePauseStatus:null,pausedAt:null});
   }
   return p;
+}
+
+/** A report later in the same turn replaces the progress saved in it. */
+export function dropCheckpoint(store:WorkspaceStateStore,t:StoredTask,attemptId:string) {
+  const p=checkpoint(store,t.taskId);
+  if (p?.attemptId!==attemptId) return;
+  store.setSetting('checkpoint:'+t.taskId,undefined);
+  store.appendEvent('task.checkpoint',{waveId:t.waveId,taskId:t.taskId,attemptId,checkpointId:p.id,state:'completed',author:p.author});
 }
 
 export function markSaved(store:WorkspaceStateStore,t:StoredTask,p:Checkpoint) {

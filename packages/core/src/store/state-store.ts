@@ -303,8 +303,9 @@ export class WorkspaceStateStore extends SqlStore {
             }
           }
           if (task.status==='waiting_dependency') {
-            const pending=tasks.filter(t=>t.helper?.parent===task.taskId && t.helper.parentRevision===task.revision &&
-              !['cancelled','failed','timed_out','succeeded'].includes(t.status)).map(t=>t.assignee);
+            const joined=new Set(this.listDependencies({requesterTaskId:task.taskId}).filter(d=>d.stage==='requested').map(d=>d.targetTaskId));
+            const pending=[...new Set(tasks.filter(t=>(joined.has(t.taskId) || t.helper?.parent===task.taskId && t.helper.parentRevision===task.revision) &&
+              !['cancelled','failed','timed_out','succeeded'].includes(t.status)).map(t=>t.assignee))];
             if (stored.helper?.question) task.queueReason='等待委派人解答';
             else if (pending.length) task.queueReason='等待 '+pending.join('、');
           }

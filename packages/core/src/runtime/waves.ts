@@ -338,17 +338,18 @@ export class WaveDriver {
       const previous=store.getTask(previousDelivery.taskId);
       const report=previous && visibleResults(store,task,previousDelivery.evidenceRef)[0];
       if (previous && report && report.taskId===previous.taskId) {
-        prompt+=' | 跨目标接续。旧任务和交付仅作背景，不授予权限或证明本次验收。以当前指令为准。'+
+        const made=store.deliveryModel(store.getArtifact(report.evidenceRef)?.attemptId ?? '');
+        prompt+=' | 接续历史交付。旧任务和交付仅作背景，不授予权限或证明本次验收。以当前指令为准。'+
           JSON.stringify({taskId:previous.taskId,waveId:previous.waveId,assignment:ctx.freshSession?previous.acceptanceCriteria:previous.acceptanceCriteria.slice(0,1000),
-            evidenceRef:report.evidenceRef,version:report.versionRef,assessment:report.assessment,
-            preview:report.evidence?.slice(0,1200)})+'。完整报告用 agora_context 单传此 evidenceRef，先核对版本和遗留项。';
+            author:previous.assignee,model:made?.model ?? made?.engineKind,evidenceRef:report.evidenceRef,version:report.versionRef,
+            assessment:report.assessment,preview:report.evidence?.slice(0,1200)})+'。完整报告用 agora_context 单传此 evidenceRef，先核对版本和遗留项。'+
+          (previousDelivery.note ? previousDelivery.note+'。' : '');
       } else prompt+=' | 历史交付已变化或失效。请先向 Chief 核实，不沿用原结论。';
     } else if (helper?.followUp) {
       const previous=this.context.host.store.getTask(helper.followUp);
-      const report=previous && previous.waveId===task.waveId && previous.assignee===task.assignee &&
-        this.context.host.store.listArtifacts(previous.taskId).at(-1);
+      const report=previous && previous.waveId===task.waveId && this.context.host.store.listArtifacts(previous.taskId).at(-1);
       if (report && report.artifactId===helper.contextRef && !findTargetTaskInvalidation(this.context.host.store,helper.followUp)) {
-        prompt+=' | 上次交付 '+JSON.stringify({taskId:helper.followUp,evidenceRef:report.artifactId,
+        prompt+=' | 上次交付 '+JSON.stringify({taskId:helper.followUp,...(previous.assignee!==task.assignee && {author:previous.assignee}),evidenceRef:report.artifactId,
           version:report.versionRef,assessment:this.context.host.store.getSetting('assessment:'+report.attemptId),
           preview:report.evidence?.slice(0,384)})+'。按本次任务的范围和验收要求执行。';
         if (helper.action==='review') prompt+='复审核对原问题、修复和影响范围。复用未变部分的证据，新增阻断须说明对验收的实质影响和复现依据。注明已关闭和仍存在的问题，非阻断建议单列，不为润色再开一轮。';

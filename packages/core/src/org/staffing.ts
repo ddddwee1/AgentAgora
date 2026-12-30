@@ -36,60 +36,41 @@ export function selectMembers(org: AgoraOrchestrator, args: Record<string,unknow
   });
 }
 
-/** Explicit cross-goal continuation. Never infer identity or permission from a
- * reused display name. Same-goal followUp is checked by the active caller. */
+/** Explicit cross-goal continuation of a delivery that the caller can read: its own, and for Chief what it handed out.
+ * Never infer identity or permission from a reused display name. Same-goal followUp is checked by the active caller. */
 export function assignmentPlan(org:AgoraOrchestrator, actor:AgentPrincipal, waveId:string,
   args:Record<string,unknown>, parent?:StoredTask) {
   const {store}=org;
   const old=typeof args.followUp==='string' ? store.getTask(args.followUp) : null;
   if (args.followUp===undefined || (parent && old?.waveId===waveId))
     return {selected:selectMembers(org,args),limits:args,previous:undefined};
-  if (actor.role!=='chief' || (!parent && !org.inChat(actor.agentId)))
-    deny('只有 Chief 能接续自己在其他目标的委派');
-  if (!old || old.waveId===waveId || old.assignee===actor.agentId || old.projectId!==store.project.projectId ||
-      args.taskIds!==undefined)
-    deny('跨目标接续需要 Chief 直接委派的有效历史交付');
-  const result=visibleResults(store,{chiefId:actor.agentId}).find(r=>r.taskId===old.taskId);
-  if (!result) deny('跨目标接续需要 Chief 直接委派的有效历史交付');
-  const report=required(store.getArtifact(result.evidenceRef),'Artifact',result.evidenceRef);
+  const result=old && old.projectId===store.project.projectId && args.taskIds===undefined ?
+    visibleResults(store,parent ?? {chiefId:actor.agentId}).find(r=>r.taskId===old.taskId) : undefined;
+  if (!old || !result)
+    deny('跨目标接续需要你能读到的有效历史交付：自己的交付，Chief 还可以接续自己委派的交付。用 agora_context(view="results") 查看 taskId');
   const selected=selectMembers(org,args.agent===undefined && args.members===undefined ? {...args,agent:old.assignee} : args);
-  const member=selected[0]!;
-  if (selected.length!==1 || member.id!==old.assignee)
-    deny('跨目标接续只能交给原成员，省略 agent 可沿用原成员');
-  const binding=store.deliveryModel(report.attemptId);
-  if (!binding?.engineKind || !org.hasProvider(binding.engineKind) ||
-      (binding.engineKind!=='scripted-mock' && !binding.model))
-    conflict('MODEL_UNAVAILABLE','旧交付的模型记录缺失或引擎不可用，请明确选择模型重新派单');
-  if (member.model) {
-    // Normalize aliases (including Gemini's effort suffix) before comparing.
-    const principal=required(store.getPrincipal(old.assignee),'Member',old.assignee);
-    const requested=org.resolveMemberModel(principal,{...binding,...member.model,effort:member.model.effort??binding.effort});
-    if (requested.engineKind!==binding.engineKind || (member.model.model && requested.model!==binding.model) ||
-        (member.model.effort && requested.effort!==binding.effort))
-      conflict('MODEL_MISMATCH','跨目标接续沿用原模型，换模型请另行派单');
-  }
-  member.model=binding;
+  if (args.action==='review' && old.helper?.action!=='review' && selected.some(m=>m.id===old.assignee))
+    deny('评审人必须独立于被审作者，接续自己的交付请用 delegate');
   const limits={...args};
-  const wasReview=old.helper?.action==='review';
-  if (args.action!==(wasReview?'review':'delegate') && !(wasReview && old.repoWrite===false && args.action==='delegate'))
-    deny('跨目标接续需要相同的协作类型，独立评审请另行派单');
+  // The write limit of the earlier task carries over. It can narrow, never widen.
   if (old.repoWrite===false) {
-    if (args.repoWrite===true || member.repoWrite===true) deny('接续任务不能扩大原任务的仓库写权限');
+    if (args.repoWrite===true || selected.some(m=>m.repoWrite===true)) deny('接续任务不能扩大原任务的仓库写权限');
     limits.repoWrite=false;
   }
-  // Resolve both old and new paths against today's checkout. The normal
-  // delegation path also intersects this with the current parent's lease.
+  let note:string|undefined;
   if (args.action==='delegate' && old.targetDir && limits.repoWrite!==false &&
-      member.repoWrite!==false && parent?.repoWrite!==false) {
+      selected.every(m=>m.repoWrite!==false) && parent?.repoWrite!==false) {
+    // Resolve the old path against today's checkout. The normal delegation path also intersects it with the caller's lease.
     const roots=[store.project.rootDir];
-    const original=narrowScope(roots,old.targetDir);
-    if (original!==old.targetDir) deny('原写入目录已改变，请重新确认任务范围');
-    if (args.scopeDir!==undefined) {
+    let original:string|undefined;
+    try { original=narrowScope(roots,old.targetDir) } catch { /* gone */ }
+    if (original!==old.targetDir) note='原写入目录 '+old.targetDir+' 已不存在或已改变，本次按默认范围，开始前先核对';
+    else if (args.scopeDir!==undefined) {
       if (typeof args.scopeDir!=='string') invalid('INVALID_SCOPE','需要项目内目录');
       limits.scopeDir=narrowScope([original],narrowScope(roots,args.scopeDir));
     } else limits.scopeDir=original;
   }
-  const previous:PreviousDelivery={taskId:old.taskId,evidenceRef:report.artifactId};
+  const previous:PreviousDelivery={taskId:old.taskId,evidenceRef:result.evidenceRef,...(note && {note})};
   return {selected,limits,previous};
 }
 
@@ -171,7 +152,9 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         // Omitted means coordination with authority to delegate. Explicit
         // false is a user-imposed restriction inherited by all descendants.
         const repoWrite = usesRepository(args);
-        if (args.members || args.scopeDir || args.followUp!==undefined) deny('自己接手时只传 text、resource 和 repoWrite');
+        if (args.members || args.scopeDir) deny('自己接手时只传 text、followUp、resource 和 repoWrite');
+        // A member goes on with earlier work of its own, as background for the new task.
+        const previous = args.followUp===undefined ? undefined : assignmentPlan(org,actor,waveId,{...args,agent:actor.agentId}).previous;
         // Chief only coordinates unless it asks to write. Any other member writes in the project, under a lock.
         const chief = actor.role==='chief';
         // Work a member takes on for a peer helps the peer's goal. It does not decide the outcome of that goal.
@@ -180,6 +163,7 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
           acceptanceCriteria:text,repoWrite,targetDir:chief && args.repoWrite===true ? rootDir : null,...(lateral && {required:false})});
         if (chief) store.setSetting('chiefTask:'+task.taskId,true);
         if (chat.contact) store.setSetting('delegatedBy:'+task.taskId,org.messageAuthor(actor.agentId,waveId) ?? actor.agentId);
+        if (previous) store.setSetting('previousDelivery:'+task.taskId,previous);
         if (resource) store.setSetting('resource:'+task.taskId,resource);
         return {taskIds:[task.taskId],members:[requireModel(org,actor)]};
       }

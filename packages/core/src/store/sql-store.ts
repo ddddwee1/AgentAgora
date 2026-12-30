@@ -45,6 +45,7 @@ interface Rows {
   session_checkpoints: PersistedSessionCheckpoint;
   channel_messages: ChannelMessage;
   events: PersistentWorkspaceEvent;
+  reports: { artifactId: string; text: string; createdAt: number };
 }
 
 type Filter = Record<string, string | number | null>;

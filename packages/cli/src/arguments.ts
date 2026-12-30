@@ -38,7 +38,7 @@ const commands: Readonly<Record<string, Command>> = {
     wave: '继续一个目标请用 agora resume <目标编号>' }, retiredValues: ['project', 'worker', 'create-workers', 'wave'] },
   model: { values: ['effort'], switches: ['refresh'], moved: {
     list: '直接运行 agora model', inherit: '用 agora model set <成员> preset',
-    default: '用 agora model set codex|gemini|claude|cyberPolicy' } },
+    default: '用 agora model set codex|gemini|claude|cyberPolicy|fallback' } },
   status: { retired: { wave: '查看目标请用 agora status <目标编号>' } },
   pause: { values: ['seen'], switches:['drain','interrupt'] },
   resume: { values: ['seen'], retired: { run: 'resume 会一直跟到目标结束' } },

@@ -223,7 +223,7 @@ const STAGE_NAMES = {
   switch: '重启', check: '验证本机', deploy: '切换远端', verify: '核验公网版本',
   rollback: '回滚', done: '完成', failed: '升级未完成',
 };
-const ROLE_NAME = { chief: 'Chief', worker: 'Worker', codex: 'Codex', gemini: 'Gemini', claude: 'Claude', cyberPolicy: 'cyber_policy 备用' };
+const ROLE_NAME = { chief: 'Chief', worker: 'Worker', codex: 'Codex', gemini: 'Gemini', claude: 'Claude', cyberPolicy: 'cyber_policy 备用', fallback: '额度备用' };
 const ENGINE_NAME = { 'agy-acp': 'Gemini', 'codex-app-server': 'Codex', 'claude-code': 'Claude' };
 const LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 /** The engine default in the workspace's profiles. */
@@ -1608,7 +1608,7 @@ function teamView() {
 let catalogRequest;
 onModalClosed(() => { catalogRequest = undefined; });
 function modelForm(id, profile = false, back) {
-  const refusal = profile && id === 'cyberPolicy', off = refusal && !state.profiles[id];
+  const refusal = profile && (id === 'cyberPolicy' || id === 'fallback'), off = refusal && !state.profiles[id];
   const current = off ? state.profiles.gemini : profile ? state.profiles[id] : modelFor(id);
   if (!current) return notify('该成员已离开工作区', true);
   const engine = profile && (id === 'codex' || id === 'gemini' || id === 'claude');
@@ -1749,7 +1749,8 @@ function modelForm(id, profile = false, back) {
   }
   openPage({
     title: profile ? '编辑预设 · ' + ROLE_NAME[id] : '更换型号 · ' + name(id), back, body: [
-      p(refusal ? (off ? '目前已关闭。' : '') + 'Codex 因 cyber_policy 中止任务时，成员改用这里的引擎继续，此后一直使用，直到为它另选型号。' : profile ? '预设会写入工作区配置。成员独立设置优先。' : '保存后对下一轮生效，当前执行不会中断。', 'muted'),
+      p(refusal ? (off ? '目前已关闭。' : '') + (id === 'fallback' ? '成员的引擎配额耗尽或型号不可用时' : 'Codex 因 cyber_policy 中止任务时') +
+        '，成员改用这里的引擎继续，此后一直使用，直到为它另选型号。' : profile ? '预设会写入工作区配置。成员独立设置优先。' : '保存后对下一轮生效，当前执行不会中断。', 'muted'),
       div('field', '引擎', adapter),
       div('modelChoices', div('row', '模型', gap(), filter, manual, refresh), find, div('pick', model, icon('updown')), custom, status),
       div('field', '思考强度', levels, unsupported), preview,
@@ -1765,7 +1766,7 @@ function modelForm(id, profile = false, back) {
 function profiles() {
   if (!state.profiles) return notify('请在本机更新 Agora 后台服务', true);
   const row = ([key, m]) => pressable('listBtn', () => modelForm(key, true, profiles),
-    div('avatar ' + (key === 'codex' ? 'worker' : key), icon(key === 'gemini' ? 'spark' : key === 'codex' ? 'worker' : key === 'cyberPolicy' ? 'shield' : key)),
+    div('avatar ' + (key === 'codex' ? 'worker' : key), icon(key === 'gemini' ? 'spark' : key === 'codex' ? 'worker' : key === 'cyberPolicy' || key === 'fallback' ? 'shield' : key)),
     stack(ROLE_NAME[key], m ? modelLabel(m) : '已关闭'), icon('next'));
   // An older computer sends no engine for refused work.
   const section = (title, ...keys) => {
@@ -1773,7 +1774,8 @@ function profiles() {
     return rows.length ? [el('h3', '', title), ...rows] : [];
   };
   modal('引擎预设', p('成员按所用引擎取这里的预设。成员自己的设置优先于这里。', 'muted'),
-    ...section('引擎', 'codex', 'gemini', 'claude'), ...section('Codex 拒绝任务时', 'cyberPolicy'));
+    ...section('引擎', 'codex', 'gemini', 'claude'), ...section('Codex 拒绝任务时', 'cyberPolicy'),
+    ...section('配额耗尽或型号不可用时', 'fallback'));
 }
 
 // ── Requests ─────────────────────────────────────────────────────────────────

@@ -148,7 +148,7 @@ export function ModelPicker({ target, profiles, cols, rows, bind, read, close, a
     <Box height={1} columnGap={2}>
       {exact && !needsLevel && button('Enter 保存设置', save, prefix + ':' + exact + ':' + level, 'green')}
       {!fixed && button(profile ? '跟随引擎' : '跟随预设', inherit, 'inherit:' + prefix)}
-      {profile && id === 'cyberPolicy' && !off && button('不换引擎', () => apply('/model set ' + id + ' off', false), 'off:' + id)}
+      {profile && (id === 'cyberPolicy' || id === 'fallback') && !off && button('不换引擎', () => apply('/model set ' + id + ' off', false), 'off:' + id)}
       {button('Esc 取消', close, undefined, 'gray')}
     </Box>
     <Hints width={width} items={[['↑↓', '型号'], ['←→', '强度'], ['Tab', '引擎'], ['Ctrl+E', '手动输入'], ['Ctrl+R', '刷新']]} />
