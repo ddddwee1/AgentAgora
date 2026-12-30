@@ -128,7 +128,7 @@ Chief 负责协调和汇报。用户、Chief 和工作中的 Worker 都可以邀
 | 等待用户答复 | 在终端或网页回答，或运行 `agora answer <问题ID> "答复"`。 |
 | 模型配额用尽或型号不可用 | 用 `agora model set` 选择可用型号，再按回执提示运行 `agora resume <目标编号>`。 |
 | 有后台作业 | 本机运行 `agora jobs` 查看作业编号、退出依据、设备观测与归档前的待核对项。 |
-| 待确认停止 | 先核对进程、Git 和外部作业。在本机按 `x` 或运行 `agora confirm-stopped <任务编号>` 确认停止。需要接续时另行运行 `agora resume <任务编号>`。 |
+| 待确认停止 | 先核对进程、Git 和外部作业。在网页任务详情点击「确认旧执行已停止」，或在本机按 `x`、运行 `agora confirm-stopped <任务编号>`。需要接续时另行运行 `agora resume <任务编号>`。 |
 
 取消任务会终止它。需要稍后继续时优先使用暂停。Codex 因 `cyber_policy` 中止时，成员默认改用 Gemini 继续原任务，此后一直使用，直到你为它另选型号。备用引擎可以[更换或关闭](docs/GUIDE.md#切换正在使用的引擎)。[中断处理与恢复条件](docs/GUIDE.md#成员中断后的接续)
 

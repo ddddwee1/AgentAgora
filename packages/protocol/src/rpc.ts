@@ -174,6 +174,14 @@ export const RemoteReceiptSchema = z.object({
   outcome: z.object({ ok: z.boolean(), message: z.string().max(2000), refused: z.boolean().optional() }).optional(),
 });
 
+export const WebStopConfirmationSchema = z.object({
+  ...nonempty('workspaceId', 'expectedGeneration', 'commandId'),
+  operatorId: z.string().regex(/^remote(?::\S+)?$/),
+  taskId: z.string().min(1).refine(id => !id.startsWith('archive-')),
+  revision: z.number().int().positive(),
+  intentIds: z.array(z.string().min(1)).nonempty(),
+}).strict();
+
 export const DaemonRpcRequestSchema = z
   .object({
     id: z.union([z.string().min(1), z.number().int()]),
@@ -186,7 +194,7 @@ export const DaemonRpcRequestSchema = z
       'message.status',
       ...methods('wave', 'run', 'summary', 'cancel', 'control'),
       ...methods('job','status'),
-      ...methods('task','confirm_stopped', 'inspect', 'panel', 'reference', 'report', 'pause', 'unpause', 'cancel'),
+      ...methods('task','confirm_stopped', 'web_confirm_stopped', 'inspect', 'panel', 'reference', 'report', 'pause', 'unpause', 'cancel'),
       'user_input.answer',
       'runtime.hibernate_idle',
       'workspace.library',

@@ -37,7 +37,8 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
     case 'task.panel': {
       if (method==='task.inspect') localOnly();
       const before=typeof p.before==='number' && Number.isSafeInteger(p.before) ? p.before:undefined;
-      return inspectTask(ws,String(p.taskId),method==='task.inspect',before);
+      const panel=inspectTask(ws,String(p.taskId),method==='task.inspect',before);
+      return method==='task.panel' && panel.interrupted.length ? {...panel,canConfirmStopped:true} : panel;
     }
     case 'task.reference':
       localOnly();
@@ -192,7 +193,7 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
         return receipt;
       };
       if(store.listExecutionIntents({taskId:id,status:'needs_reconciliation'}).length)
-        throw new Error('请先在本机核对停止并运行 agora confirm-stopped '+id+'，再单独恢复任务');
+        throw new Error('请先在任务详情确认旧执行已停止，或运行 agora confirm-stopped '+id+'，再单独恢复任务');
       return follow(ws.waitGroupEngine.unpauseTask(actorKey,commandId,id));
     }
 

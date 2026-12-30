@@ -105,6 +105,20 @@ it('keeps a task paused that the user paused, and starts no turn until the user 
   expect(turns).toHaveLength(1);
 });
 
+it('keeps the lock if the reviewed revision changes during the web stop probe', async () => {
+  const {orch, store, taskId, intentId, targetDir, completed} = await interrupted();
+  const revision = store.getTask(taskId)!.revision;
+  const manager = new ReconciliationManager(store, orch.lockManager, {stop: async () => {
+    store.updateTask(taskId, {bumpRevision:true});
+    return 'stopped_partial';
+  }});
+  await expect(manager.confirmStopped('user:remote:phone','web-stop',taskId,true,{revision,intentIds:[intentId]}))
+    .rejects.toMatchObject({code:'STALE_CONFIRMATION'});
+  expect(store.getExecutionIntent(intentId)).toMatchObject({status:'needs_reconciliation',stopEvidence:'unknown'});
+  expect(orch.lockManager.inspect(targetDir)?.status).toBe('reconciliation_protected');
+  expect(completed()).toEqual([]);
+});
+
 it.each(['task', 'goal'])('leaves the work of a cancelled %s cancelled, frees its directory and resource, and starts no new turn for it', async (what) => {
   const { orch, store, waveId, taskId, targetDir, turns, completed } = await interrupted();
   if (what === 'task') orch.cancelTask('user:cli', 'cancel', taskId);

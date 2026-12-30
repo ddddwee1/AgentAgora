@@ -78,23 +78,34 @@ export class ReconciliationManager {
    * The user says that the turns of a task are over. What can still be ended is ended first: an engine that runs on
    * keeps its write lock, whatever anybody says.
    */
-  async confirmStopped(actorKey: ActorKey, commandId: string, taskId: string, hold=false): Promise<{ readonly taskId: string; readonly status: string }> {
+  async confirmStopped(actorKey: ActorKey, commandId: string, taskId: string, hold=false,
+      seen?: {revision:number; intentIds:readonly string[]}): Promise<{ readonly taskId: string; readonly status: string }> {
     const { store } = this;
-    const receipt = { actorKey, commandId, commandType: 'task.confirm_stopped', payload: { taskId, hold } };
+    const receipt = { actorKey, commandId, commandType: 'task.confirm_stopped', payload: { taskId, hold, ...(seen && {seen}) } };
     const earlier = store.lookupIdempotentCommand<{ taskId: string; status: string }>(receipt);
     if (earlier.found) return earlier.result;
     required(store.getTask(taskId), 'Task', taskId);
-    const open = () => store.listExecutionIntents({ taskId, status: 'needs_reconciliation' });
-    if (!open().length) conflict('NOTHING_TO_CONFIRM', '这项任务没有待确认停止的执行');
-    for (const intent of open()) {
+    const open = () => {
+      const intents = store.listExecutionIntents({ taskId, status: 'needs_reconciliation' });
+      if (seen && (store.getTask(taskId)?.revision !== seen.revision || intents.length !== seen.intentIds.length ||
+          intents.some(i => !seen.intentIds.includes(i.intentId))))
+        conflict('STALE_CONFIRMATION', '待确认的执行已变化，请刷新任务后重新核对');
+      return intents;
+    };
+    const pending = open();
+    if (!pending.length) conflict('NOTHING_TO_CONFIRM', '这项任务没有待确认停止的执行');
+    for (const intent of pending) {
       if (stopped(intent.stopEvidence)) continue;
-      const seen = await this.stop(intent);
-      if (seen === 'running') conflict('STILL_RUNNING', '旧执行仍在运行，已请求停止，写锁保留。请等它结束后再确认');
-      store.updateExecutionIntent(intent.intentId, { stopEvidence: seen && stopped(seen) ? seen : 'stopped_partial' });
+      const evidence = await this.stop(intent);
+      if (evidence === 'running') conflict('STILL_RUNNING', '旧执行仍在运行，已请求停止，写锁保留。请等它结束后再确认');
+      if (seen) open();
+      store.updateExecutionIntent(intent.intentId, { stopEvidence: evidence && stopped(evidence) ? evidence : 'stopped_partial' });
     }
     return store.executeIdempotentCommand({ ...receipt, handler: () => {
+      // The stop probe is asynchronous. A newer interruption needs a fresh confirmation.
+      const intents = open();
       if (hold && !OVER.has(store.getTask(taskId)!.status)) store.setSetting('userPaused:'+taskId,true);
-      for (const intent of open()) this.settle(intent, actorKey);
+      for (const intent of intents) this.settle(intent, actorKey);
       return { taskId, status: store.getTask(taskId)!.status };
     } }).result;
   }
@@ -145,7 +156,7 @@ export class ReconciliationManager {
       if (!again) store.cancelResumeIntent(id, meta!.leaseId ?? undefined);
       else if (!meta!.leaseId || !store.requeueResumeIntent(id, meta!.leaseId)) restart = true;
     }
-    reconcileJobs(store,taskId,attemptId,'exited');
+    reconcileJobs(store,taskId,attemptId,'exited',actorKey);
     if (parked) {
       // Coordination and progress outlive loss of the original stop receipt.
       // Only the confirmed stop above permits a pending handoff to take effect.

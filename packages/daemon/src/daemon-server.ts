@@ -4,7 +4,7 @@ import { createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { ActorKey, ConcurrencyConfig, DaemonRpcRequest } from '@agora/protocol';
-import { AccountQuotaSchema, DaemonRpcRequestSchema, formatUserActorKey, ProductionEngineKindSchema,
+import { AccountQuotaSchema, DaemonRpcRequestSchema, formatUserActorKey, ProductionEngineKindSchema, WebStopConfirmationSchema,
   type AccountQuota, type ProductionEngineKind } from '@agora/protocol';
 import {
   type AgoraOrchestrator, UserWorkspace, EntityNotFoundError,
@@ -501,6 +501,20 @@ export class AgoraDaemonServer {
       const bound=peer.scopes.get(workspaceId);
       if((bound && bound!==current) || (p.expectedGeneration!==undefined && p.expectedGeneration!==current))
         busy('工作区已重置，请重新连接');
+      // Only the attached sharing terminal may submit the reviewed set. Normal
+      // commands, archive reviews and device-local inspection keep their own routes.
+      if (req.method === 'task.web_confirm_stopped') {
+        const checked = WebStopConfirmationSchema.safeParse(p);
+        if (!checked.success || !peer.operator || peer.attached !== workspaceId || bound !== current ||
+            checked.data.expectedGeneration !== current) throw new Error('请在当前分享的工作区重新核对');
+        activeId=workspaceId;
+        this.active.set(workspaceId,(this.active.get(workspaceId)??0)+1);
+        const {operatorId, commandId, taskId, revision, intentIds} = checked.data;
+        const result = await this.getWorkspace(workspaceId).reconciliationManager.confirmStopped(
+          formatUserActorKey(operatorId), commandId, taskId, true, {revision, intentIds});
+        sendFrame({id:reqId, result});
+        return;
+      }
       delete p.expectedGeneration;
       peer.scopes.set(workspaceId,current);
       if(req.method==='workspace.attach' && p.subscribe!==false) peer.attached=workspaceId;

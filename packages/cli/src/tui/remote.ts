@@ -39,6 +39,7 @@ type Action = {
   taskPage?: boolean;
   focusTask?:string;
   panel?: {taskId:string;before?:number};
+  confirmStopped?: {taskId:string;ticket:string};
   reportTaskId?: string;
   /** Asks for the uncommitted changes in the directory. Older pages name the project. */
   changes?: boolean | string;
@@ -49,6 +50,7 @@ type Action = {
   refresh?: boolean;
 };
 type Execute = (args: string[], agent: string, operator?: string) => Promise<{ ok: boolean; message?: string }>;
+type StopReview = {taskId:string;revision:number;intentIds:string[];workspaceId:string;operatorId:string;ticket:string};
 export type RemoteLogin = { at: number; ok: boolean; address: string; browser: string };
 // Who acted from the web, as the workspace records it: `user:remote:Safari·iPhone`.
 const operatorOf = (device?: string) => 'remote' + (device ? ':' + device.replace(/\s+/g, '-').replace(/[^\p{L}\p{N}·._-]/gu, '').slice(0, 40) : '');
@@ -151,6 +153,8 @@ export class RemoteSession {
   private timer?: ReturnType<typeof setTimeout>;
   private stream?: ReturnType<typeof setInterval>;
   private readonly viewers = new Map<string, RemoteView>();
+  // Reconnecting or watching another share replaces the view and invalidates its review.
+  private readonly stopReviews = new WeakMap<RemoteView, StopReview>();
   private readonly devices = new Map<string, string>();
   private lastLogin?: RemoteLogin;
   /** The latest sign-in to Remote that the relay reported while this terminal shared. */
@@ -402,7 +406,7 @@ export class RemoteSession {
     // Stopping, answering and reading never wait behind running goals. Each goal started here holds a place.
     let words: unknown[] = [];
     try { words = typeof body.line === 'string' && body.line.length <= 26000 ? parseLine(body.line) : Array.isArray(body.args) ? body.args : []; } catch { /* runs as work */ }
-    const control = type === 'history' || body.catalog !== undefined ||
+    const control = type === 'history' || body.catalog !== undefined || body.confirmStopped !== undefined ||
       ['pause', 'cancel', 'answer', 'status', 'commit', 'help'].includes(String(words[0]));
     this.pending++;
     if (!control) this.working++;
@@ -411,6 +415,34 @@ export class RemoteSession {
     try {
       if (switching(this.progress)) throw new Error('正在切换版本，请稍后重试');
       if (this.working > 16 || this.pending > 64) throw new Error('请等待其他操作完成');
+      if (body.confirmStopped !== undefined) {
+        const request = body.confirmStopped;
+        const review = this.stopReviews.get(view);
+        if (type !== 'action' || !share || state.offline || !this.client.connected || inProgress(this.progress) ||
+            !request || Object.keys(body).length !== 2 || Object.keys(request).length !== 2 ||
+            !review || review.ticket !== request.ticket || review.taskId !== request.taskId ||
+            review.workspaceId !== workspaceId || review.operatorId !== operator())
+          throw new Error('确认已失效，请重新打开任务核对');
+        this.stopReviews.delete(view);
+        const {ticket, ...seen} = review;
+        // Never queue this operation in the ordinary outbox, re-open a daemon
+        // or forward a provider error (which can contain local details).
+        const reply = (ok:boolean, message:string) => {
+          if (share === this.share && this.viewers.get(viewer) === view)
+            this.reply(viewer, 'result', {id,ok,message});
+        };
+        try {
+          const result = await this.client.request<{status:string}>('task.web_confirm_stopped',
+            {...seen,commandId:'cmd-'+ticket});
+          reply(true, result.status === 'paused' ? '已确认停止，任务保持暂停' : '已确认停止，未启动新执行');
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          reply(false, code === 'STILL_RUNNING' ? '旧执行仍在运行，写锁保留。请等它结束后再确认' :
+            code === 'STALE_CONFIRMATION' || code === 'NOTHING_TO_CONFIRM' ? '待确认的执行已变化，请重新核对' :
+              '未能确认停止，请刷新任务核对状态');
+        }
+        return;
+      }
       if (type === 'history' && body.quota === true) {
         if (share && !state.offline && this.viewers.get(viewer) === view) this.refreshQuota?.();
         return;
@@ -425,8 +457,22 @@ export class RemoteSession {
         if (!share || state.offline || this.viewers.get(viewer)!==view) throw new Error('请重新连接本机');
         const {taskId,before}=body.panel;
         if (!state.tasks?.some(t=>t.taskId===taskId)) throw new Error('任务已变化，请刷新');
-        const panel=await this.client.request('task.panel',{workspaceId,operatorId:principal,taskId,before});
-        if (this.share===share && this.viewers.get(viewer)===view) this.reply(viewer,'result',{id,ok:true,panel});
+        const operatorId = operator();
+        const panel=await this.client.request<{taskId:string;revision:number;interrupted:{intentId:string}[];canConfirmStopped?:boolean}>(
+          'task.panel',{workspaceId,operatorId,taskId,before});
+        if (this.share!==share || this.viewers.get(viewer)!==view) return;
+        const previous = this.stopReviews.get(view);
+        this.stopReviews.delete(view);
+        if (panel.canConfirmStopped && panel.taskId===taskId && panel.interrupted.length && this.client.expectedGeneration) {
+          const intentIds = panel.interrupted.map(r=>r.intentId).sort();
+          // Background updates to other tasks should not invalidate an open dialog.
+          const same = previous && previous.workspaceId===workspaceId && previous.operatorId===operatorId &&
+            previous.taskId===taskId && previous.revision===panel.revision && previous.intentIds.length===intentIds.length &&
+            previous.intentIds.every((value,index)=>value===intentIds[index]);
+          const ticket = same ? previous.ticket : randomUUID();
+          this.stopReviews.set(view, {workspaceId,operatorId,taskId,revision:panel.revision,intentIds,ticket});
+          this.reply(viewer,'result',{id,ok:true,panel:{...panel,stopTicket:ticket}});
+        } else this.reply(viewer,'result',{id,ok:true,panel});
         return;
       }
       if(body.reset!==undefined) {

@@ -31,9 +31,10 @@ function save(store:WorkspaceStateStore,job:Job,state:Job['status']) {
     store.appendEvent('task.job',{taskId:job.taskId,jobId:job.id,attemptId:job.attemptId,status:state,exitCode:job.exitCode});
   });
 }
-export function reconcileJobs(store:WorkspaceStateStore,taskId:string,attemptId:string,state:'unknown'|'exited') {
+export function reconcileJobs(store:WorkspaceStateStore,taskId:string,attemptId:string,state:'unknown'|'exited',actor?:string|null) {
+  const receipt=actor?.startsWith('user:remote')?'网页已核对停止':'本机已核对停止';
   for(const job of taskJobs(store,taskId))if(job.attemptId===attemptId && job.status!=='exited' && job.status!==state)
-    save(store,state==='exited'?{...job,receipt:'本机已核对停止'}:job,state);
+    save(store,state==='exited'?{...job,receipt}:job,state);
 }
 
 function groupAlive(pid:number) {

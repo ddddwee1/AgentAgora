@@ -37,7 +37,8 @@ function line(type:string, data:Record<string,unknown>, local:boolean) {
       return name+' · '+(hint ?? data.status)+(typeof data.exitCode==='number'?' · 退出码 '+data.exitCode:'');
     }
     case 'reconciliation.required': return '执行中断，待确认停止';
-    case 'reconciliation.completed': return data.again===false?'已确认停止':'已确认停止，任务继续';
+    case 'reconciliation.completed': return data.resultingTaskStatus==='paused'?'已确认停止，任务保持暂停':
+      data.again===false?'已确认停止':'已确认停止，任务继续';
     case 'approval.answered': return '引擎申请执行 · '+labelOf(data.decision)+(local?' · '+String(data.summary).split('\n',1)[0]:'');
     case 'task.source_read': return local?'已查阅项目资料':undefined;
     case 'model.changed': return '换引擎 · '+data.from+' → '+data.to;
@@ -69,7 +70,7 @@ export function inspectTask(ws:AgoraOrchestrator,taskId:string,local:boolean,bef
       taskId,revision:task.revision,seq:store.getLatestWorkspaceSeq(),coordination:coordinationSummary(store,task),
       timeline:timeline.sort((a,b)=>b.at-a.at||(b.seq??0)-(a.seq??0)),
       before:events.length>100?events[99]?.seq:undefined,
-      // Turns whose end nobody saw. Only a person who has looked at this machine can say that they are over.
+      // Expose only the identifiers and time needed to review these executions.
       interrupted:open.map(i=>({intentId:i.intentId,attemptId:i.attemptId,at:i.updatedAt})),
     };
     if (!local) return panel;

@@ -1167,9 +1167,10 @@ function meter(used, limit, label) {
 // ── Tasks ────────────────────────────────────────────────────────────────────
 // Detail reads are scoped to the selected share. Neither the inspector nor a
 // confirmation belongs to the chat transcript or the offline message outbox.
-let selectedTask, executionPage, pendingPanel, pendingFocus, taskScroll=0;
+let selectedTask, executionPage, pendingPanel, pendingFocus, pendingStop, taskScroll=0;
 const requests=new Map();
 function clearPanelRequests() {
+  pendingStop=undefined;
   for (const callback of requests.values()) clearTimeout(callback.timer);
   requests.clear();
 }
@@ -1226,6 +1227,42 @@ function selectGoal(id) {
   if (goal) focusExecution(goal.attention[0]||goal.rootId,false);
   else render();
 }
+
+// This decision belongs to the open panel. Never put it in the reconnect outbox.
+function stopReview(task, data) {
+  if (!data.interrupted?.length) return;
+  const {taskId, revision, stopTicket:ticket} = data;
+  const attempts = data.interrupted.map(r => r.attemptId).join('、');
+  const busy = pendingStop === taskId;
+  const confirm = () => {
+    if (pendingStop || detached || handoff || state.offline || selectedTask !== taskId ||
+        taskById(taskId)?.revision !== revision || executionPage?.stopTicket !== ticket)
+      return notify('连接或任务已变化，请刷新后重新核对', true);
+    pendingStop = taskId;
+    cache.delete('content');
+    render();
+    panelRequest('action', {confirmStopped:{taskId,ticket}}, result => {
+      pendingStop = undefined;
+      notify(result.message || '未收到确认，请刷新任务核对状态', !result.ok);
+      if (executionPage?.taskId === taskId) executionPage = undefined;
+      cache.delete('content');
+      render();
+    });
+  };
+  const control = ticket && button(busy ? '核验中…' : '确认旧执行已停止', () =>
+    confirmAction('确认旧执行已停止？', [
+      briefTitle(task.title), name(task.assignee) + ' · ' + taskId, '本次核对 ' + attempts,
+      '请先核实有关进程、文件改动和外部作业。确认后将释放对应写锁和资源，任务不会自动恢复。',
+    ], confirm, '我已核对，确认停止', true), 'secondary', 'check');
+  if (control) control.disabled = !!pendingStop || detached || handoff || !!state.offline || task.revision !== revision;
+  return keyed('stop:'+taskId, div('execRisk',
+    el('strong','','执行中断，结果未知 · 保留写锁和资源'),
+    ...data.interrupted.map(r => keyed(r.intentId, el('small','',r.attemptId+' · '+new Date(r.at).toLocaleTimeString('zh-CN',{hour12:false})))),
+    control ? p('核对旧执行和外部作业已停止后再确认。需要继续时，请单独恢复任务。') :
+      p('请在本机任务页按 x 确认，或运行 agora confirm-stopped '+taskId+'。'),
+    control));
+}
+
 function executionHistory(task) {
   const id=task.taskId;
   if (!state.goals) return;
@@ -1234,12 +1271,8 @@ function executionHistory(task) {
     loadPanel(id);
   if (!data || data.error) return div('execHistory',p(data?.error||'正在读取执行记录…','muted'),
     data?.error&&button('重新读取',()=>loadPanel(id),'link'));
-  // Only the person at the computer can say that an interrupted turn has stopped. Until then its directory stays locked.
   return keyed('timeline:'+id,div('execHistory',
-    ...(data.interrupted??[]).map(r=>keyed(r.intentId,div('execRisk',
-      el('strong','','执行中断，结果未知 · 写锁保留'),
-      el('small','',r.attemptId+' · '+new Date(r.at).toLocaleTimeString('zh-CN',{hour12:false})),
-      p('请在本机核对文件和外部操作，确认旧执行已停止后任务继续：终端里在任务页按 x，或运行 agora resume '+id+'。')))),
+    stopReview(task,data),
     div('sectionLabel','执行时间线',gap(),button('刷新',()=>loadPanel(id),'link')),
     ...data.timeline.map((e,i)=>keyed(e.seq?'seq:'+e.seq:'t:'+i,div('execEvent',
       el('time','',new Date(e.at).toLocaleTimeString('zh-CN',{hour12:false})),
