@@ -3,7 +3,7 @@ import {
   HEADLESS_EXIT_CODES, type Task, type TaskStatus, type ModelHold, type WaveRunSummary, type WaveStatus,
 } from '@agora/protocol';
 import { type Clock, SystemClock } from '../clock.js';
-import type { WorkspaceStateStore } from '../store/state-store.js';
+import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 
 const TERMINAL_TASK_STATUSES = new Set<TaskStatus>([
   'succeeded',
@@ -171,6 +171,36 @@ export class WaveTracker {
     return next;
   }
 
+  // A pause isn't a dependency result. Keep the original join intact and
+  // report the blocking tasks once, without starting an empty model turn.
+  private pausedWaits(waveId:string, tasks:StoredTask[]) {
+    if (tasks.some(t=>t.status!=='paused' && t.status!=='waiting_dependency')) return false;
+    const paused=new Set(tasks.filter(t=>t.status==='paused').map(t=>t.taskId));
+    if (!paused.size) return false;
+    let allBlocked=true;
+    for (const task of tasks) {
+      if (task.status!=='waiting_dependency') continue;
+      const groups=this.store.listWaitGroups({taskId:task.taskId,status:'collecting'})
+        .filter(g=>g.taskRevision===task.revision && g.originTurnEnded && g.quorum.mode==='any');
+      let blocked=false;
+      for (const group of groups) {
+        const deps=this.store.listDependencies({waitGroupId:group.waitGroupId});
+        const pending=deps.filter(d=>d.stage==='requested').map(d=>d.targetTaskId);
+        if (!pending.length || deps.some(d=>d.stage==='adopted') || !pending.every(id=>id && paused.has(id))) continue;
+        blocked=true;
+        const key='pausedWait:'+group.waitGroupId;
+        if (this.store.getSetting(key)) continue;
+        this.store.transaction(()=>{
+          this.store.setSetting(key,true);
+          this.store.appendEvent('wave.control_report',{waveId,agentId:'chief',taskId:task.taskId,
+            text:task.assignee+' 的任务 '+task.taskId+' 等待的分支均已暂停，尚无交付。请核对暂停原因后决定是否恢复任务 '+pending.join('、')+'。'});
+        });
+      }
+      if (!blocked) allBlocked=false;
+    }
+    return allBlocked;
+  }
+
   /** Compute and persist the authoritative status and headless exit code. */
   evaluateWaveSummary(waveId: string, driving = false): WaveRunSummary {
     required(this.store.getWave(waveId), 'Wave', waveId);
@@ -244,7 +274,8 @@ export class WaveTracker {
 
     // Rule D: MUST NOT report succeeded/completed while ANY task (required OR optional) is still non-terminal!
     if (nonTerminalTasks.length > 0) {
-      const allPaused = this.store.goalControl(waveId).paused || nonTerminalTasks.every(t => t.status === 'paused');
+      const allPaused = this.store.goalControl(waveId).paused || nonTerminalTasks.every(t => t.status === 'paused') ||
+        (!driving && this.pausedWaits(waveId,nonTerminalTasks));
       const liveStatus: WaveStatus = allPaused ? 'paused' : 'running';
       return finish(liveStatus, allPaused ? 'paused' : 'in_progress', allPaused ? exit.AWAITING_HUMAN : exit.FAILED);
     }

@@ -5,8 +5,16 @@ import { conflict, deny, required } from '../support.js';
 
 /** The user paused this task. The pause outlives an execution whose end is unknown, and the restart after it. */
 export function userPaused(store: WorkspaceStateStore, task: StoredTask) {
-  return store.getSetting<boolean>('userPaused:' + task.taskId) ??
+  // Earlier versions also set userPaused for Chief. pausedAt alone cannot
+  // distinguish that case from an operator's explicit pause.
+  const held=store.getSetting<boolean>('userPaused:' + task.taskId) ??
     ((task.status==='paused'||task.status==='needs_reconciliation') && task.pausedAt != null);
+  return held && store.getSetting('pausedBy:'+task.taskId)!=='agent:chief';
+}
+
+/** Both kinds of pause wind down an in-flight turn, including tool approvals. */
+export function pauseRequested(store:WorkspaceStateStore,taskId:string) {
+  return !!store.getSetting('userPaused:'+taskId) || store.getSetting('pausedBy:'+taskId)==='agent:chief';
 }
 
 type Host = Pick<AgoraOrchestrator, 'store' | 'liveGoalMembers' | 'clock'>;

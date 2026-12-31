@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { userPaused } from './goal-control.js';
 import type { AgentPrincipal } from '@agora/protocol';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
 import { conflict, deny, invalid, required } from '../support.js';
@@ -87,7 +88,11 @@ function settle(store:WorkspaceStateStore,task:StoredTask,p:Checkpoint) {
     p=record(store,t,{...p,state:'transferred',revision:t.revision});
   } else if (p.state==='accepted') p=record(store,task,{...p,state:'resumed'});
   if (p.state==='transferred' || p.state==='resumed') {
-    const held=store.getSetting('userPaused:'+task.taskId);
+    const held=userPaused(store,task);
+    if (!held && store.getSetting('pausedBy:'+task.taskId)==='agent:chief') {
+      store.setSetting('pausedBy:'+task.taskId,undefined);
+      store.setSetting('userPaused:'+task.taskId,undefined);
+    }
     const status=task.prePauseStatus==='waiting_dependency'?'waiting_dependency':'ready';
     store.updateTask(task.taskId,held?{prePauseStatus:status}:{status,prePauseStatus:null,pausedAt:null});
   }

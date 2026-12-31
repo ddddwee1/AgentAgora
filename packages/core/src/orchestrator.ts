@@ -1,6 +1,6 @@
 import { KnowledgeCapture } from './knowledge/capture.js';
 import { command } from './store/command.js';
-import { controlGoal, describeGoal, goalStatus, userPaused } from './runtime/goal-control.js';
+import { controlGoal, describeGoal, goalStatus, pauseRequested, userPaused } from './runtime/goal-control.js';
 import { required, invalid, conflict, deny, fields } from './support.js';
 import { randomUUID } from 'node:crypto';
 import type { AgentSessionProvider, SteerTurnResult } from '@agora/adapters';
@@ -909,11 +909,12 @@ export class AgoraOrchestrator {
     if (!exec?.turnDispatched || exec.settling || exec.abortController.signal.aborted)
       throw new PolicyForbiddenError('只能协调当前执行轮次的资源');
     const {store} = this;
+    // Save verified exits even if another job still blocks this change.
+    const jobs=this.jobs.refresh(exec.taskId,attemptId);
+    if (jobs.some(j=>j.attemptId===attemptId && j.status!=='exited')) deny('作业尚未结束，不能更换资源');
     return store.transaction(() => {
       const task = store.getTask(exec.taskId)!;
       const key = 'resource:' + task.taskId;
-      const job=currentJob(store,task.taskId);
-      if (job?.attemptId===attemptId && job.status!=='exited') deny('作业尚未结束，不能更换资源');
       const current = store.getSetting<typeof request>(key);
       if (action === 'release') {
         if (!current || JSON.stringify([current.name,current.names,current.count]) !== JSON.stringify([request.name,request.names,request.count])) return {released:false};
@@ -1181,7 +1182,7 @@ export class AgoraOrchestrator {
     };
     const active=typeof execution.attemptId==='string' && this.sessions.activeTaskExecutions.get(execution.attemptId);
     if (active && active.pauseGeneration && (this.store.goalControl(active.waveId).paused ||
-        this.store.getSetting('userPaused:'+active.taskId))) {
+        pauseRequested(this.store,active.taskId))) {
       await answer('deny');
       return;
     }

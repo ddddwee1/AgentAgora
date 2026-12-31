@@ -346,3 +346,33 @@ it.each(['none','pause','goal pause','cancel','cancel while running','goal cance
     expect(!!store.getSetting('stopReview:lost')).toBe(action==='none'||action==='goal pause');
     expect(started).toEqual(['lost']);
   });
+
+it('reports an any-wait blocked by pauses once and keeps the join for the first real answer',async()=>{
+  const {org,store,task,started,end}=workspace();
+  const {waveId}=store.createWave({goal:'waiting for one'});
+  task('owner',waveId,'chief');
+  const a=task('left',waveId,'a'), b=task('right',waveId,'b');
+  const owner=store.updateTask('owner',{status:'running'});
+  const group=org.waitGroupEngine.join(owner,'turn-owner',[a,b]);
+  org.waitGroupEngine.markOriginTurnEnded('turn-owner');
+  const reports=()=>store.listEventsAfter(0).filter(e=>e.eventType==='wave.control_report' && e.payload.taskId==='owner');
+  org.waitGroupEngine.pauseTask('agent:chief','hold-left','left');
+  expect(org.waveTracker.evaluateWaveSummary(waveId).status).toBe('running');
+  expect(reports()).toHaveLength(0);
+  org.waitGroupEngine.pauseTask('user:cli','hold-right','right');
+  expect((await org.runWave(waveId)).status).toBe('paused');
+  expect((await org.runWave(waveId)).status).toBe('paused');
+  expect(reports()).toHaveLength(1);
+  expect(reports()[0]?.payload.text).toContain('left、right');
+  expect(store.getWaitGroup(group.waitGroupId)?.status).toBe('collecting');
+  expect(store.listResumeIntents('queued')).toHaveLength(0);
+  expect(started).toHaveLength(0);
+  org.waitGroupEngine.unpauseTask('agent:chief','go','left');
+  const run=org.runWave(waveId);
+  await end('left');
+  await end('owner');
+  await run;
+  expect(started).toEqual(['left','owner']);
+  expect(store.getTask('right')?.status).toBe('paused');
+  expect(store.getWaitGroup(group.waitGroupId)?.status).toBe('satisfied');
+});

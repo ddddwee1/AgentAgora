@@ -240,3 +240,103 @@ it('lets Chief stop only the selected local job with a live handle and a matchin
     await pending;
   }
 });
+
+it.skipIf(process.platform==='win32')('waits for the last child after a failed leader, then releases the resource in the same turn',async()=>{
+  const {env,store,org,run}=lab();
+  const worker=store.getPrincipal('worker')!;
+  const release=()=>collaborate(org,worker,'release',{action:'release',resource:'board'});
+  let finish!:()=>void;
+  const gate=new Promise<void>(resolve=>{finish=resolve});
+  env.setTurnHandler(async t=>{
+    run({jobAction:'start',argv:['/bin/sh','-c','sleep 0.5 & exit 1']});
+    await gate;
+    t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',finalText:'done',report:{}});
+  });
+  const wave=org.runWave('wave-job',{maxTicks:2});
+  try {
+    await vi.waitFor(()=>expect(currentJob(store,'task-work')?.exitCode).toBe(1));
+    expect(()=>release()).toThrow(/作业尚未结束/);
+    expect(store.heldResources()).toHaveLength(1);
+    run({jobAction:'start',argv:[process.execPath,'-e','process.exit(0)']},'later');
+    await vi.waitFor(()=>expect(org.jobs.list().at(-1)?.exitCode).toBe(0));
+    await vi.waitFor(()=>expect(store.getSetting<{status:string}[]>('job:task-work')?.[0]?.status).toBe('exited'),{timeout:3000});
+    expect(run({jobAction:'status'},'check')).toMatchObject({jobs:[{status:'exited',exitCode:1},{status:'exited',exitCode:0}]});
+    expect(release()).toMatchObject({released:true});
+    expect(store.heldResources()).toHaveLength(0);
+  } finally {
+    finish();
+    await wave;
+  }
+  expect(store.listExecutionIntents({status:'needs_reconciliation'})).toEqual([]);
+});
+
+it.skipIf(process.platform==='win32')('refreshes old unknown local jobs without lifting any other job or restarting the task',async()=>{
+  const {env,store,org,run}=lab();
+  const {chiefTask}=await import('../runtime/chief-task.js');
+  const child=spawn(process.execPath,['-e','process.exit(1)'],{detached:true,stdio:'ignore'});
+  await new Promise<void>(resolve=>child.once('exit',()=>resolve()));
+  const taskId='task-work', key='job:'+taskId;
+  let finish!:()=>void;
+  const gate=new Promise<void>(resolve=>{finish=resolve});
+  env.setTurnHandler(async t=>{
+    await gate;
+    t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',finalText:'done',report:{}});
+  });
+  const pending=org.runWave('wave-job');
+  const chat=vi.spyOn(org,'inChat').mockImplementation(agent=>agent==='chief');
+  try {
+    await vi.waitFor(()=>expect(org.getActiveExecutionContextForAgent('worker')).toBeTruthy());
+    const {attemptId}=org.getActiveExecutionContextForAgent('worker')!;
+    const job={taskId,attemptId,revision:1,pid:child.pid,exitCode:1,status:'unknown'};
+    const chief=(action:string)=>chiefTask(org,store.getPrincipal('chief')!,action,{action,taskId,revision:1});
+    const worker=(action:string)=>collaborate(org,store.getPrincipal('worker')!,action,{action,resource:'board'});
+    for (const action of ['status','recover','worker','probe','list','stop','stop_job','release']) {
+      store.setSetting(key,[{...job,id:action},{...job,id:'later',status:'exited',exitCode:0}]);
+      if (action==='worker') expect(run({jobAction:'status'},'status')).toMatchObject({jobs:[{status:'exited'},{status:'exited'}]});
+      else if (action==='stop') expect(run({jobAction:'stop',jobId:action},'stop-old')).toMatchObject({requested:false,status:'exited'});
+      else if (action==='stop_job') expect(chiefTask(org,store.getPrincipal('chief')!,action,{action,taskId,jobId:action,revision:1}))
+        .toMatchObject({requested:false,task:{jobs:[{status:'exited'},{status:'exited'}]}});
+      else if (action==='probe') expect(org.jobs.stillRunning(taskId,attemptId)).toBe(false);
+      else if (action==='list') expect(org.jobs.list().every(j=>j.status==='exited')).toBe(true);
+      else if (action==='release') expect(worker('release')).toMatchObject({released:true});
+      else chief(action);
+      expect(store.getSetting(key)).toMatchObject([{id:action,status:'exited',exitCode:1,receipt:expect.stringContaining('进程组退出')},{exitCode:0}]);
+    }
+    expect(store.listAttempts(taskId)).toHaveLength(1);
+    // A foreign attempt must not hide an unresolved job in the current attempt.
+    store.setSetting(key,[{...job,id:'older',attemptId:'old',pid:undefined},
+      {...job,id:'ext',external:'other-host'}, {...job,id:'missing',pid:undefined}]);
+    expect(()=>worker('claim')).toThrow(/作业尚未结束/);
+    expect(org.jobs.list().map(j=>j.status)).toEqual(['unknown','unknown','unknown']);
+    expect(()=>run({jobAction:'stop',jobId:'missing'},'stop')).toThrow(/历史 PID/);
+  } finally {
+    store.setSetting(key,[]);
+    chat.mockRestore();
+    finish();
+    await pending;
+  }
+});
+
+it.skipIf(process.platform==='win32')('keeps a surviving child under daemon control while the member waits',async()=>{
+  const {env,org,store,run}=lab();
+  const {chiefTask}=await import('../runtime/chief-task.js');
+  const chat=vi.spyOn(org,'inChat').mockReturnValue(true);
+  let id='';
+  env.setTurnHandler(async t=>{
+    if (!id) id=run({jobAction:'start',argv:['/bin/sh','-c','sleep 10 & exit 1']}).jobId;
+    t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',finalText:'done',report:{}});
+  });
+  const pending=org.runWave('wave-job');
+  try {
+    await vi.waitFor(()=>expect(currentJob(store,'task-work')).toMatchObject({status:'running',exitCode:1}));
+    expect(store.heldResources()).toHaveLength(1);
+    expect(chiefTask(org,store.getPrincipal('chief')!,'stop-tail',{action:'stop_job',revision:1,taskId:'task-work',jobId:id}))
+      .toMatchObject({requested:true});
+    await vi.waitFor(()=>expect(currentJob(store,'task-work')).toMatchObject({status:'exited',exitCode:1}),{timeout:3000});
+  } finally {
+    chat.mockRestore();
+    org.jobs.shutdown();
+    await pending;
+  }
+  expect(store.listExecutionIntents({status:'needs_reconciliation'})).toEqual([]);
+});

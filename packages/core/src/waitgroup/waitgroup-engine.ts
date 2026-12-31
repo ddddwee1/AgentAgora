@@ -1,4 +1,5 @@
 import { checkpoint, resumeCheckpoint } from '../runtime/checkpoints.js';
+import { userPaused } from '../runtime/goal-control.js';
 import type { ReportReader } from '../store/dependencies.js';
 import { command } from '../store/command.js';
 import { required, invalid, deny, conflict, fields } from '../support.js';
@@ -252,19 +253,15 @@ export class WaitGroupEngine {
 
   pauseTask(actorKey: ActorKey, commandId: string, taskId: string, mode='finish'): { readonly replayed: boolean; readonly paused: boolean } {
     const { replayed, result } = command(this.store, actorKey, commandId, 'task.pause', { taskId, mode }, () => {
+      const task = required(this.store.getTask(taskId), 'Task', taskId);
+      if (TERMINAL_FAILED_TASK_STATUSES.has(task.status) || task.status === 'succeeded') return false;
+      if (actorKey==='agent:chief' && userPaused(this.store,task)) return true;
       this.store.setSetting('stopReview:'+taskId,undefined);
       this.store.setSetting('pausedBy:'+taskId,actorKey);
       this.store.setSetting('drainTask:'+taskId,mode==='drain'||undefined);
-      const task = required(this.store.getTask(taskId), 'Task', taskId);
-      if (task.status === 'paused') {
-        this.store.setSetting('userPaused:'+taskId,true);
-        return true;
-      }
-      if (TERMINAL_FAILED_TASK_STATUSES.has(task.status) || task.status === 'succeeded') {
-        return false;
-      }
+      this.store.setSetting('userPaused:'+taskId,actorKey.startsWith('user:') || undefined);
+      if (task.status === 'paused') return true;
       const now = this.clock.now();
-      this.store.setSetting('userPaused:'+taskId,true);
       this.store.updateTask(taskId, {
         status: 'paused',
         prePauseStatus: task.status,
@@ -297,15 +294,17 @@ export class WaitGroupEngine {
       }
       if (task.status==='needs_reconciliation') {
         this.store.setSetting('userPaused:'+taskId,false);
+        this.store.setSetting('pausedBy:'+taskId,undefined);
+        this.store.setSetting('drainTask:'+taskId,undefined);
         this.store.updateTask(taskId,{pausedAt:null});
         return [];
       }
       if (task.status !== 'paused') return [];
+      const individual=userPaused(this.store,task);
       this.store.setSetting('stopReview:'+taskId,undefined);
       this.store.setSetting('pausedBy:'+taskId,undefined);
       this.store.setSetting('drainTask:'+taskId,undefined);
       const held=checkpoint(this.store,taskId);
-      const individual=this.store.getSetting('userPaused:'+taskId);
       this.store.setSetting('userPaused:'+taskId,undefined);
       if (actorKey!=='agent:chief' && individual && held && ['waiting','offered','declined'].includes(held.state)) {
         this.store.updateTask(taskId,{pausedAt:null});

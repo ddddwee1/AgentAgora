@@ -32,7 +32,7 @@ function controlTasks(org:AgoraOrchestrator,actor:AgentPrincipal,commandId:strin
       if (gate.paused) return unchanged('目标已暂停');
       const childId='chief-'+action+':'+commandId+':'+id;
       if (action==='pause') {
-        if (task.status==='paused' && !stopReview(store,id)) return unchanged('已经暂停');
+        if (userPaused(store,task) || (task.status==='paused' && !stopReview(store,id))) return unchanged('已经暂停');
         org.waitGroupEngine.pauseTask(actorKey,childId,id);
         store.onAfterCommit(()=>org.signalPause(waveId,id,'finish',undefined,true));
       } else {
@@ -78,12 +78,13 @@ export function chiefTask(org:AgoraOrchestrator, actor:AgentPrincipal, commandId
   const describe=()=>{
     const t=current(), control=store.goalControl(waveId);
     const attempt=store.listAttempts(t.taskId).at(-1);
+    const jobs=org.jobs.refresh(t.taskId);
     const activity=store.activity.get(t.taskId);
     const wave=store.getWave(waveId)!;
     const pending=store.listDependencies({requesterTaskId:t.taskId}).filter(d=>d.stage==='requested');
     return {
       taskId,waveId,member:t.assignee,revision:t.revision,status:t.status,...org.taskPhase(t),
-      goalPaused:control.paused,userPaused:userPaused(store,t) && store.getSetting('pausedBy:'+t.taskId)!=='agent:chief',
+      goalPaused:control.paused,userPaused:userPaused(store,t),
       ...(t.status==='paused' && {pausedBy:stopReview(store,t.taskId)?'stop_review':
         store.getSetting('pausedBy:'+t.taskId)==='agent:chief'?'chief':userPaused(store,t)?'user':'checkpoint'}),cancelled:wave.cancelledByUser || t.status==='cancelled',
       modelHold:org.models.holds.find(h=>h.agentId===t.assignee && h.waveId===waveId)?.reason,
@@ -92,7 +93,7 @@ export function chiefTask(org:AgoraOrchestrator, actor:AgentPrincipal, commandId
       waitingFor:[...new Set(pending.map(d=>d.targetTaskId).filter(Boolean))],
       pendingAnswers:store.listUserInputs({taskId:t.taskId,status:'pending'}).length,
       interrupted:interrupted().map(i=>({attemptId:i.attemptId,evidence:i.stopEvidence})),
-      jobs:taskJobs(store,t.taskId).filter(j=>j.status!=='exited' || j.attemptId===attempt?.attemptId)
+      jobs:jobs.filter(j=>j.status!=='exited' || j.attemptId===attempt?.attemptId)
         .map(j=>({jobId:j.id,attemptId:j.attemptId,external:!!j.external,status:j.status,exitCode:j.exitCode})),
     };
   };
@@ -100,7 +101,7 @@ export function chiefTask(org:AgoraOrchestrator, actor:AgentPrincipal, commandId
   if (action!=='recover' && action!=='stop_job') deny('支持 status、pause、resume、recover 或 stop_job');
   if (action==='recover' && jobId!==undefined) deny('recover 不接受 jobId');
   const request={actorKey:formatAgentActorKey(actor.agentId),commandId,commandType:'chief.task',payload:args};
-  const previous=store.lookupIdempotentCommand<{taskId:string;action:string;requested:true;revision:number}>(request);
+  const previous=store.lookupIdempotentCommand<{taskId:string;action:string;requested:boolean;revision:number}>(request);
   if (previous.found) return {...previous.result,task:describe()};
   if (revision!==task.revision) conflict('STALE_TASK','请先用 status 核对任务，再传当前 revision');
   const wave=store.getWave(waveId)!;
@@ -110,14 +111,21 @@ export function chiefTask(org:AgoraOrchestrator, actor:AgentPrincipal, commandId
       ['paused','cancelled','succeeded','failed','timed_out','awaiting_human'].includes(task.status))
     deny('不能操作自身、暂停、已结束或等待用户答复的任务');
   const pending=interrupted();
-  if (action==='recover' && !pending.length && !['ready','waiting_dependency'].includes(task.status))
+  const attemptId=task.status==='running' ? store.listAttempts(task.taskId).at(-1)?.attemptId : undefined;
+  const recheckJobs=action==='recover' && attemptId && !pending.length &&
+    taskJobs(store,task.taskId).some(j=>!j.external && j.pid && j.status==='unknown' &&
+      j.attemptId===attemptId);
+  if (action==='recover' && !recheckJobs && !pending.length && !['ready','waiting_dependency'].includes(task.status))
     deny('只能核验中断执行或重新调度可执行和等待依赖的任务，运行中的任务可发 message');
   const receipt=store.executeIdempotentCommand({...request,handler:()=>{
     if (action==='stop_job') {
-      const job=taskJobs(store,task.taskId).find(j=>j.id===jobId && j.revision===revision);
-      if (task.status!=='running' || !job || job.attemptId!==store.listAttempts(task.taskId).at(-1)?.attemptId)
+      const job=org.jobs.refresh(task.taskId).find(j=>j.id===jobId && j.revision===revision);
+      if (!attemptId || !job || job.attemptId!==attemptId)
         deny('请指定本次执行正在运行的本地 jobId');
-      org.jobs.stopLocal(job);
+      if (!org.jobs.stopLocal(job).requested) return {taskId,action,requested:false,revision};
+    } else if (recheckJobs) {
+      // A live task may only refresh its job records. Never dispatch a second attempt.
+      org.jobs.refresh(task.taskId,attemptId);
     } else if (!pending.length) {
       for (const group of store.listWaitGroups({taskId:task.taskId,status:'collecting'}))
         if (group.taskRevision===revision && group.originTurnEnded) org.waitGroupEngine.evaluateWaitGroup(group.waitGroupId);

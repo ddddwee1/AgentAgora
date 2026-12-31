@@ -1,6 +1,6 @@
 import { checkpoint, parkCheckpoint, saveCheckpoint, markSaved } from './checkpoints.js';
 import { carriedPrompt } from './carried.js';
-import { userPaused } from './goal-control.js';
+import { pauseRequested, userPaused } from './goal-control.js';
 import { required, conflict, deny, fail, fields } from '../support.js';
 import { randomUUID } from 'node:crypto';
 import { AdapterCapabilityError, IsolationRequirementError } from '@agora/adapters';
@@ -565,7 +565,7 @@ export class TurnDispatcher {
       const extraInbox = store.transaction(() => {
         const current=required(store.getTask(taskId),'Task',taskId);
         if (store.goalControl(current.waveId).paused) conflict('WAVE_PAUSED','目标已暂停，保留待派发任务');
-        if (current.assignee!==taskBefore.assignee || current.revision!==taskBefore.revision || userPaused(store,current))
+        if (current.assignee!==taskBefore.assignee || current.revision!==taskBefore.revision || current.status==='paused' || userPaused(store,current))
           conflict('TASK_CHANGED','任务已暂停或已变化，不能沿用旧派发');
         limits=carriedPrompt(store,current,attemptId,freshSession);
         const latestPrincipal=this.active(principal);
@@ -634,7 +634,7 @@ export class TurnDispatcher {
       activeExec.settling = true;
       const answer = finalEv.type === 'turn.completed' ? submitted?.text || finalEv.finalText?.trim() || lastMessage : undefined;
       const jobComplete=jobs.length && (!confirmed || jobs.some(j=>!j.external)) && checkpoint(store,taskId)?.attemptId!==attemptId &&
-        !userPaused(store,taskBefore) && !store.goalControl(wave.waveId).paused;
+        !pauseRequested(store,taskId) && !store.goalControl(wave.waveId).paused;
       const next = finalEv.type === 'turn.completed'
         ? activeExec.next ?? (jobComplete ? {action:'continue' as const,text:'后台作业已退出，请查看日志并核对结果，勿重复启动。'+JSON.stringify(jobs)} : undefined) ?? (question && !answer ? {action:'blocked' as const,text:question.helper!.question!} : undefined)
         : undefined;
@@ -768,13 +768,13 @@ export class TurnDispatcher {
             const transient = !issue && !refusal && finalEv.type === 'turn.failed' &&
               (finalEv.retriable || finalEv.code === 'CODEX_BUSY');
             const retryTurn = transient && !usedTools && store.getSetting('engineRetry:'+taskId) !== attempt.taskRevision;
-            if (retryTurn && !activeExec?.pauseInterrupted && !userPaused(store,taskBefore) && !store.goalControl(wave.waveId).paused) {
+            if (retryTurn && !activeExec?.pauseInterrupted && !pauseRequested(store,taskId) && !store.goalControl(wave.waveId).paused) {
               store.setSetting('engineRetry:'+taskId, attempt.taskRevision);
               store.appendEvent('task.engine_retry', {taskId, attemptId, waveId:wave.waveId});
             }
             const point=checkpoint(store,taskId);
             const saved=point?.attemptId===attemptId && point.revision===attempt.taskRevision;
-            const pausing=task && (activeExec?.pauseInterrupted || userPaused(store,task) || store.goalControl(wave.waveId).paused);
+            const pausing=task && (activeExec?.pauseInterrupted || pauseRequested(store,taskId) || store.goalControl(wave.waveId).paused);
             if(task && task.revision===attempt.taskRevision &&
                 !['succeeded','cancelled','failed','needs_reconciliation','awaiting_human'].includes(task.status) &&
                 !store.listUserInputs({taskId,status:'pending'}).some(u=>u.isBlocking) &&

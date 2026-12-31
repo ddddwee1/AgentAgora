@@ -200,7 +200,10 @@ export class ReconciliationManager {
       const intents = open();
       if (!intents.length || pending.length!==intents.length || pending.some(i=>!intents.some(j=>i.intentId===j.intentId)))
         conflict('STALE_CONFIRMATION','待确认的执行已变化，请刷新任务');
-      if (hold && !OVER.has(store.getTask(taskId)!.status)) store.setSetting('userPaused:'+taskId,true);
+      if (hold && !OVER.has(store.getTask(taskId)!.status)) {
+        store.setSetting('userPaused:'+taskId,true);
+        store.setSetting('pausedBy:'+taskId,actorKey);
+      }
       for (const intent of intents) this.settle(intent, actorKey);
       return { taskId, status: store.getTask(taskId)!.status };
     } }).result;

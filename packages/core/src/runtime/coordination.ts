@@ -4,6 +4,7 @@ import type { StoredTask } from '../store/state-store.js';
 import { checkpoint, type Checkpoint } from './checkpoints.js';
 import { pendingReview, stopReview, type StopReview } from './stop-review.js';
 import { currentJob } from './jobs.js';
+import { userPaused } from './goal-control.js';
 import { logFailure } from '@agora/protocol';
 
 type Words={from:ActorKey;text:string;id:string};
@@ -15,9 +16,11 @@ export class Coordination {
   private readonly pending=new Set<Promise<unknown>>();
   private readonly controllers=new Set<AbortController>();
   private readonly turns=new Map<string,Promise<unknown>>();
+  private reviewTimer?:NodeJS.Timeout;
   constructor(private readonly org:AgoraOrchestrator) {}
   get busy(){return !!this.pending.size}
   async stop(){
+    clearTimeout(this.reviewTimer);
     for(const c of this.controllers)c.abort();
     await Promise.allSettled(this.pending);
   }
@@ -48,17 +51,22 @@ export class Coordination {
   // Re-check persisted invitations and messages for free members at boot, capacity changes, new words and resume.
   recheck() {
     const org=this.org,{store}=org;
+    clearTimeout(this.reviewTimer);
+    let nextReview=Infinity;
     for (const task of store.listTasks({status:'paused'})) {
       const review=stopReview(store,task.taskId);
       if (review) {
-        if (org.reconciliationManager.active && this.free('chief') && pendingReview(store,review))
+        if (review.retryAt!=null && review.retryAt>store.now()) nextReview=Math.min(nextReview,review.retryAt);
+        else if (org.reconciliationManager.active && this.free('chief') && pendingReview(store,review))
           this.reviewStop(task,review);
         continue;
       }
       const p=checkpoint(store,task.taskId);
       if(p?.state==='offered' && p.recipient && this.free(p.recipient) && !store.goalControl(task.waveId).paused &&
-        !store.getSetting('userPaused:'+task.taskId) && !store.getSetting('offerFailed:'+p.id))this.offer(p);
+        !userPaused(store,task) && !store.getSetting('offerFailed:'+p.id))this.offer(p);
     }
+    if (Number.isFinite(nextReview) && org.reconciliationManager.active)
+      this.reviewTimer=setTimeout(()=>org.notifyWaveWakeups(),Math.max(1,nextReview-store.now())).unref();
     this.hear();
     // A message left for an idle member wakes it, in its own session. One it cannot read wakes nobody.
     const waiting=new Set(store.listInboxDeliveries({status:'queued'}).filter(d=>{
@@ -96,12 +104,16 @@ export class Coordination {
         if (signal.aborted) return;
         logFailure('contact','未能通知 Chief 核验结果')(error);
       }
-      if (signal.aborted || stopReview(store,taskId)?.intentId!==intentId) return;
+      if (signal.aborted || !pendingReview(store,review)) return;
+      // Retry a failed notification once, never an explicit decision or a
+      // successful Chief turn that chose not to act. Persist across restarts.
+      const retryAt=state==='failed' && review.state==='pending' ? store.now()+5000 : null;
       store.transaction(()=>{
-        store.setSetting('stopReview:'+taskId,{...review,state});
+        store.setSetting('stopReview:'+taskId,{...review,state,retryAt});
         store.appendEvent('task.stop_review',{waveId,taskId,attemptId,revision,state});
         store.appendEvent('wave.control_report',{waveId,agentId:'chief',
-          text:taskId+(state==='failed'?' 未能通知 Chief，继续暂停。':' 已通知 Chief，尚未恢复。')});
+          text:taskId+(retryAt ? ' 未能通知 Chief，稍后再试一次。' :
+            (state==='failed'?' 未能通知 Chief，继续暂停。':' 已通知 Chief，尚未恢复。')+'请核对已有成果后决定是否恢复。')});
       });
     });
   }
@@ -122,7 +134,7 @@ export class Coordination {
     }
     for (const {task,words} of byTask.values()) {
       const agentId=task.assignee;
-      if(!agentId || !this.free(agentId) || store.goalControl(task.waveId).paused || store.getSetting('userPaused:'+task.taskId)) continue;
+      if(!agentId || !this.free(agentId) || store.goalControl(task.waveId).paused || userPaused(store,task)) continue;
       const p=checkpoint(store,task.taskId);
       const exec=org.waitingTask(agentId,task.taskId);
       // Saved progress waits for whoever it names, or for anyone in the goal. The user and Chief may always say go on.

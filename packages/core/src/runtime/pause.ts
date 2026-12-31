@@ -2,6 +2,7 @@ import {logFailure} from '@agora/protocol';
 import type {WorkspaceStateStore} from '../store/state-store.js';
 import type {ActiveTaskExecution} from './sessions.js';
 import {checkpoint} from './checkpoints.js';
+import {pauseRequested} from './goal-control.js';
 
 export type PauseMode='finish'|'drain'|'interrupt';
 export interface PauseNotice {
@@ -16,7 +17,7 @@ export function requestWrap(store:WorkspaceStateStore,exec:ActiveTaskExecution,m
   const {taskId,attemptId,waveId,provider,hostSessionId,turnId}=exec;
   const key='pauseNotice:'+taskId;
   const live=()=>!finished && !exec.settling && !exec.abortController.signal.aborted &&
-    (store.goalControl(waveId).paused || !!store.getSetting('userPaused:'+taskId));
+    (store.goalControl(waveId).paused || pauseRequested(store,taskId));
   let finished=false,expired=false;
   const at=store.now();
   const generation=(exec.pauseGeneration??0)+1;

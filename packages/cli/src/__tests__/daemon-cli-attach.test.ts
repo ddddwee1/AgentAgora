@@ -528,7 +528,7 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
     }
   });
 
-  it.each(['resume','pause','no decision','failure','user paused'])('requests exactly one Chief decision before resuming a verified interruption (%s)',async mode=>{
+  it.each(['resume','pause','no decision','failure','user paused','chief paused','legacy chief pause'])('holds a verified interruption for Chief without replaying the work (%s)',async mode=>{
     const clock=new ManualClock(1_700_000_000_000);
     const connections:string[]=[],reviews:string[]=[],errors:unknown[]=[];
     const auth=new AgentTokenAuthority('mock-chief-stop-review');
@@ -576,10 +576,15 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       store.upsertProject({projectId:'main',name:'Main',rootDir:tempDir});
       const {waveId}=store.createWave({goal:'verify and decide'});
       store.createTask({waveId,taskId,assignee:'w1',projectId:'main',title:'execute',acceptanceCriteria:'ok',targetDir:tempDir});
-      if(mode==='user paused' || mode==='pause') {
+      if(mode==='user paused' || mode==='pause' || mode==='chief paused' || mode==='legacy chief pause') {
         await org.dispatchTaskAttempt(taskId,{prompt:'work'});
         org.beginUpgrade();
         if(mode==='user paused')org.waitGroupEngine.pauseTask('user:cli','pause',taskId);
+        if(mode==='chief paused' || mode==='legacy chief pause') {
+          org.waitGroupEngine.pauseTask('agent:chief','pause',taskId);
+          expect(store.getSetting('userPaused:'+taskId)).toBeUndefined();
+          if (mode==='legacy chief pause') store.setSetting('userPaused:'+taskId,true);
+        }
         org.cancelUpgrade();
       } else await org.runWave(waveId);
       await vi.waitFor(()=>{
@@ -594,6 +599,18 @@ describe('Phase 2 Daemon Unix Socket, 100% Delta-Loss Attach Recovery & Headless
       expect(store.listDirectoryLocks()).toEqual([]);
       expect(store.listEventsAfter(0).filter(e=>e.eventType==='reconciliation.completed')).toHaveLength(1);
       if(mode==='no decision'||mode==='failure') expect(store.getSetting('stopReview:'+taskId)).toMatchObject({state:mode==='failure'?'failed':'notified'});
+      if (mode==='failure') {
+        clock.advance(5001);
+        org.notifyWaveWakeups();
+        await vi.waitFor(()=>{expect(reviews).toHaveLength(2);expect(org.upgradeBusy).toBe(false)});
+        clock.advance(60000);
+        org.notifyWaveWakeups();
+        await new Promise(resolve=>setImmediate(resolve));
+        expect(reviews).toHaveLength(2);
+        expect(connections).toHaveLength(1);
+        expect(store.getTask(taskId)?.status).toBe('paused');
+        expect(errors).toEqual([]);
+      }
     }finally{await daemon.stop();await org.shutdown();}
   });
 

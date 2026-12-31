@@ -27,7 +27,8 @@ export function coordinationSummary(store:WorkspaceStateStore,t:StoredTask,meta?
   if(j && j.revision===t.revision) {
     const active=entries.filter(job=>job.status!=='exited');
     out.job=active.length>1 ? active.length+' 项未结束，'+active.filter(job=>job.status==='unknown').length+' 项待核对' :
-      (j.external?'外部作业':'本地作业')+' · '+(t.status==='needs_reconciliation'&&j.status!=='exited'?'待核对':jobs[j.status])+
+      (j.external?'外部作业':'本地作业')+' · '+(t.status==='needs_reconciliation'&&j.status!=='exited'?'待核对':
+        j.status==='running' && j.exitCode!==undefined?'主进程已退出，等待进程组结束':jobs[j.status])+
       (typeof j.exitCode==='number'?' · 退出码 '+j.exitCode:'');
     out.updated=Math.max(out.updated??0,j.at);
   }
