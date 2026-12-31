@@ -39,6 +39,10 @@ docker compose -p agent-agora exec -T remote node admin.mjs invite
 
 首个账号也通过邀请创建。管理命令只在服务器运行，没有可浏览其他人工作区的管理账号。代理指向 `127.0.0.1:12212`，支持 WebSocket 升级，保留 `Origin` 和 Cookie。禁用响应缓存和请求正文日志。使用非 Cloudflare 代理时清除外来 `CF-Connecting-IP` 头并在受信任入口填写真实来源地址。核对 `GET /health` 返回 204，`GET /api/features` 的 `multi` 为 `true`。
 
+## 外部 Agent
+
+同时更新多用户中继和发起分享的终端。反向代理需转发 `/mcp` 与 `/api/*`，保留 `Authorization`、`Origin` 和 `MCP-Protocol-Version` 请求头。关闭这些接口的缓存，避免记录授权头和请求正文。令牌随连接和签发它的登录失效，中继重启会清除全部令牌，无需迁移账号库。参见 [MCP 与 REST API 接入](REMOTE-AGENTS.md)。
+
 ## 从单用户站点切换
 
 1. 提醒用户先处理未确认的操作和未发送草稿。备份旧部署目录、部署配置、独立凭据文件和登录卷，保留旧镜像。先在与生产隔离的环境演练。

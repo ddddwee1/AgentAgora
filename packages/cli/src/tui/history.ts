@@ -17,13 +17,13 @@ export function dividerIndices(messages: readonly TranscriptMessage[]) {
 }
 
 // Keep user messages, replies and startup failures. Omit routine scheduling and tool events.
-export function conversationPage(agentId: string, events: readonly PersistentWorkspaceEvent[]) {
+export function conversationRecords(agentId: string, events: readonly PersistentWorkspaceEvent[]) {
   const messages = new Map<string, string>();
-  const result: (TranscriptMessage & { seq: number })[] = [];
+  const result: (TranscriptMessage & { seq: number; role: 'user' | 'assistant' | 'system' })[] = [];
   for (const { eventType, payload: p, workspaceSeq: seq, createdAt } of events) {
     if (eventType === 'channel.message' && p.toActor === 'agent:' + agentId &&
         String(p.fromActor).startsWith('user:') && typeof p.body === 'string') {
-      result.push({ seq, createdAt, text: '› ' + p.body });
+      result.push({ seq, createdAt, role: 'user', text: p.body });
       continue;
     }
     if (p.agentId !== agentId) continue;
@@ -35,9 +35,15 @@ export function conversationPage(agentId: string, events: readonly PersistentWor
     const turn = String(p.turnId ?? '');
     if (turn && messages.get(turn) === text) continue;
     if (turn) messages.set(turn, text);
-    result.push({ seq, createdAt, text, turnId: turn });
+    const reply = eventType === 'turn.message_final' || (eventType === 'turn.terminal' && !p.turnError);
+    result.push({ seq, createdAt, text, turnId: turn, role: reply ? 'assistant' : 'system' });
   }
   return result;
+}
+
+export function conversationPage(agentId: string, events: readonly PersistentWorkspaceEvent[]) {
+  return conversationRecords(agentId, events).map(({ role, ...message }) =>
+    role === 'user' ? { ...message, text: '› ' + message.text } : message);
 }
 
 /** As much of a text as one frame to the page can hold, whole lines where there are any, and then the note. */

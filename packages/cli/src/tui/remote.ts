@@ -7,6 +7,7 @@ import { lowQuota } from '../quota.js';
 import { RemoteBatch, RemoteView } from './remote-state.js';
 import type { ModelCatalog, ProductionEngineKind, Task } from '@agora/protocol';
 import { frameText, remoteHistory } from './history.js';
+import { externalRequest, type ExternalRequest } from './external.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { preferences, upgradeMode, type UpgradeMode } from '../upgrade/targets.js';
 import { launchUpgrade } from '../upgrade/control.js';
@@ -271,6 +272,7 @@ export class RemoteSession {
             type: 'pair',
             workspace: this.store.getViewState().workspaceId,
             share: this.share,
+            ...(binding && { external: true }),
             key,
           }),
         );
@@ -301,7 +303,12 @@ export class RemoteSession {
         for (const fn of this.listeners) fn();
         return;
       }
-      if (this.status !== 'online' || typeof msg?.viewer !== 'string') return;
+      if (this.status !== 'online') return;
+      if (binding && msg?.type === 'external') {
+        void this.external(ws, msg);
+        return;
+      }
+      if (typeof msg?.viewer !== 'string') return;
       const { viewer, type, body } = msg;
       if (type === 'leave') {
         this.viewers.delete(viewer);
@@ -321,6 +328,33 @@ export class RemoteSession {
     };
     ws.onerror = () => disconnected();
     ws.onclose = (event) => disconnected(event.code);
+  }
+  private async external(ws: WebSocket, request: ExternalRequest) {
+    const { id, method } = request;
+    if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) return;
+    const principal = this.principal;
+    const current = () => ws === this.socket && ws.readyState === WebSocket.OPEN && this.status === 'online' &&
+      !this.store.getViewState().offline && this.client.connected && !switching(this.progress) &&
+      !!principal && remoteBinding.matchesPairing(principal, remoteOrigin(this.url));
+    let answered = false;
+    const reply = (status: number, result?: object) => {
+      if (answered || this.socket !== ws || ws.readyState !== WebSocket.OPEN) return;
+      answered = true;
+      const frame = JSON.stringify({ type: 'externalResult', id, status, result });
+      ws.send(Buffer.byteLength(frame) < 990000 ? frame : JSON.stringify({ type: 'externalResult', id, status: 503 }));
+    };
+    if (!principal || !current() || ws.bufferedAmount > 512000) return reply(503);
+    if (this.pending >= 64 || (method === 'send' && this.working >= 16)) return reply(429);
+    this.pending++;
+    if (method === 'send') this.working++;
+    try {
+      await externalRequest(request, this.store.getViewState(), this.client, principal, current, reply, this.execute);
+    } catch (error) {
+      reply((error as NodeJS.ErrnoException).code === 'IDEMPOTENCY_CONFLICT' ? 409 : 503);
+    } finally {
+      this.pending--;
+      if (method === 'send') this.working--;
+    }
   }
   private lastPublished?: ReturnType<TuiStreamStore['getViewState']>;
   private nextStatusAt = 0;

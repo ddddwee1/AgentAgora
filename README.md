@@ -149,6 +149,8 @@ Chief 负责协调和汇报。用户、Chief 和工作中的 Worker 都可以邀
 
 Remote 中继会处理已分享会话的消息。只使用可信站点。关闭分享或退出该终端界面后，网页连接随之断开，本机 Daemon 仍可继续运行任务。
 
+外部 Agent 可以通过 [MCP 或 REST API](docs/REMOTE-AGENTS.md) 访问指定分享。在多用户网页选中会话，打开「设置 → 外部 Agent」创建短期令牌。默认只读，允许发送消息需要单独确认。
+
 [网页操作与配对](docs/GUIDE.md#remote-网页控制) · [站点部署和多用户管理](docs/REMOTE-MULTIUSER.md)
 
 ## 知识库

@@ -4,6 +4,8 @@
 !server.mjs
 !auth.mjs
 !accounts.mjs
+!grants.mjs
+!agent-api.mjs
 !admin.mjs
 !public/
 !public/**

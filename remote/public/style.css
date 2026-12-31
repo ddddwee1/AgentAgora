@@ -2145,6 +2145,19 @@ dialog::backdrop { background: var(--overlay); animation: fade 0.18s; }
 }
 .setting .stack { flex: 1; gap: 2px; }
 .setting.resetEntry .stack b { color: var(--bad); }
+.agentAccess .grantOptions { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 12px; }
+.agentAccess .field, .agentAccess .field > * { width: 100%; min-width: 0; }
+.agentAccess p { margin: 9px 0; font-size: 13px; line-height: 1.65; }
+.agentAccess .stack > * { overflow-wrap: anywhere; white-space: normal; }
+.agentAccess .grantValue {
+  display: block;
+  padding: 12px;
+  border: 1px solid var(--faint);
+  background: var(--accent-soft);
+  color: var(--text);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
 .resetPage .resetIdentity { display: block; margin: 0 0 15px; color: var(--text); overflow-wrap: anywhere; user-select: all; }
 .resetPage .segmented { display: flex; width: 100%; }
 .resetPage .segmented button { flex: 1; }

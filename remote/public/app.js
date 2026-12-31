@@ -358,6 +358,7 @@ const tabStorage = {
 };
 let outbox = createOutbox();
 let workspaces = new Map();
+let externalShares = new Set();
 let receiveState = stateReceiver();
 let socket, reconnect, host, state, agent, receiver, dismissedUpgrade;
 let active = false, tab = 'chat', handoff = false;
@@ -397,6 +398,7 @@ function clearLogin() {
   awaiting.clear();
   sentOver.clear();
   workspaces.clear();
+  externalShares.clear();
   $('sessions').replaceChildren();
   $('myDevices').hidden = $('pairHint').hidden = $('pairHelp').hidden = true;
   $('myDevices').textContent = '配对电脑与管理设备';
@@ -565,6 +567,7 @@ function onSessions(list, next) {
   const fmt = (t) => new Date(t).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
   $('sessions').replaceChildren(...list.map((s) => new Option((s.device ? s.device + ' · ' : '') + s.workspace + '  ·  ' + fmt(s.since), s.id)));
   workspaces = new Map(list.map((s) => [s.id, s.workspace]));
+  externalShares = new Set(list.filter(s => s.external && !s.restarting).map(s => s.id));
   if (!state?.offline) net('已连接', false);
   $('waitingTitle').textContent = '等待本机连接';
   if (!list.length) {
@@ -2778,6 +2781,94 @@ async function showDevices(back) {
   ] });
 }
 
+// A newly issued token stays in this dialog only. It is not a chat draft,
+// a workspace command or part of the state restored after a reload.
+onModalClosed(() => {
+  if ($('modal').classList.contains('agentSecret')) $('modalBody').replaceChildren();
+});
+async function showAgentAccess() {
+  const scope = loginScope, share = host;
+  if (!account || !share) return;
+  let page = openedPages;
+  const current = () => active && scope === loginScope && share === host && page === openedPages && $('modal').open;
+  const target = $('sessions').selectedOptions[0]?.textContent ?? workspaces.get(share);
+  const date = at => new Date(at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const failed = () => { if (current()) notify('操作未完成，请检查连接并重新打开「外部 Agent」。', true); };
+  let grants;
+  try {
+    const res = await fetch('/api/grants', { cache: 'no-store', headers: { 'X-Agora-Scope': scope } });
+    if (!res.ok) throw Error();
+    ({ grants } = await res.json());
+  } catch { return failed(); }
+  if (!current()) return;
+  const name = Object.assign(el('input'), { maxLength: 48, placeholder: '例如，项目助手', autocomplete: 'off' });
+  const rights = select([['只读', 'read'], ['读取并发送消息', 'write']], 'read');
+  const hours = select([['1 小时', '1'], ['8 小时', '8']], '1');
+  const copy = (label, value) => button(label, async () => {
+    try { await navigator.clipboard.writeText(value); notify('已复制'); }
+    catch { notify('请手动选择并复制', true); }
+  }, 'secondary', 'copy');
+  const revoke = g => confirmAction('撤销访问', '立即停用「' + g.name + '」的令牌。已经提交的任务会继续运行。', async () => {
+    try {
+      const res = await post('grants/revoke', { scope, id: g.id });
+      if (!res.ok && res.status !== 404) throw Error();
+      if (current()) await showAgentAccess();
+    } catch { failed(); }
+  }, '撤销', true);
+  const create = button('创建令牌', () => {
+    const write = rights.value === 'write';
+    if (!name.value.trim()) return name.focus();
+    const body = { scope, share, name: name.value.trim(), write, hours: Number(hours.value) };
+    const issue = async () => {
+      if (!current() || create.disabled) return;
+      create.disabled = true;
+      try {
+        const res = await post('grants/create', body);
+        if (!res.ok) {
+          if (current()) notify(res.status === 429 ? '请撤销不用的令牌或稍后再试' : '创建失败，请检查名称和本机分享状态', true);
+          return;
+        }
+        const g = await res.json();
+        if (!current()) {
+          await post('grants/revoke', { scope, id: g.id });
+          return;
+        }
+        const url = location.origin + '/mcp';
+        openPage({ title: '令牌已创建', cls: 'agentAccess agentSecret', back: showAgentAccess, body: [
+          stack(g.name, target + ' · ' + (write ? '可发送消息' : '只读') + ' · ' + date(g.expires) + ' 到期'),
+          p('令牌只显示这一次。请存入客户端的密钥设置，不要发到对话里。'),
+          el('code', 'grantValue', g.token), div('actions', copy('复制令牌', g.token)),
+          el('h3', '', 'MCP · Streamable HTTP'), el('code', 'grantValue', url),
+          p('选择 Bearer 认证。使用 REST 时，先用同一令牌访问 GET /api/sessions。', 'muted'),
+          div('actions', copy('复制 MCP 地址', url), button('完成', showAgentAccess, 'primary')),
+        ] });
+      } catch { failed(); }
+      finally { create.disabled = false; }
+    };
+    if (write) confirmAction('允许发送消息', [
+      '「' + body.name + '」将能向 ' + target + ' 的成员发消息。',
+      '消息可能触发本机任务、修改文件或消耗模型额度。仅授权你信任的客户端。',
+    ], issue, '允许并创建', true);
+    else void issue();
+  }, 'primary');
+  create.disabled = true;
+  name.oninput = () => { create.disabled = !name.value.trim(); };
+  const supported = externalShares.has(share);
+  openPage({ title: '外部 Agent', cls: 'agentAccess', back: settingsPage, body: [
+    el('b', '', target),
+    supported ? p('令牌仅适用于这次分享，可读取成员、任务和对话。退出本次登录、分享断开或中继重启后失效。', 'muted')
+      : p('请更新本机 Agora 并重新开启分享，再创建 MCP 或 API 令牌。'),
+    ...(supported ? [field('客户端名称', name), div('grantOptions', field('权限', rights), field('最长有效期', hours)),
+      div('actions', create)] : []),
+    el('h3', '', '此账号的有效令牌'),
+    !grants.length && p('暂无有效令牌', 'muted'),
+    ...grants.map(g => div('setting', stack(g.name + ' · ' + (g.write ? '可发送消息' : '只读'),
+      g.device + ' · ' + g.workspace + ' · ' + g.id.slice(0, 8) + ' · ' + date(g.expires) + ' 到期 · ' +
+      (g.used ? '最近使用 ' + date(g.used) : '尚未使用')), button('撤销', () => revoke(g), 'secondary danger'))),
+  ] });
+  page = openedPages;
+}
+
 // Reset is deliberately excluded from transmit(), outbox replay and the slash-command parser.
 // This browser only gets a short-lived confirmation for the current share.
 let resetRequest, resetReceipt;
@@ -2879,6 +2970,7 @@ function settingsPage() {
     { role: 'switch', 'aria-checked': String(alertsOn()), 'aria-label': '答复提醒' });
   modal('设置',
     account && pressable('setting', () => showDevices(settingsPage), stack('我的设备', account.username + ' · 配对电脑或撤销访问'), icon('next')),
+    account && host && pressable('setting', showAgentAccess, stack('外部 Agent', '为当前分享创建或撤销 MCP 和 API 令牌'), icon('next')),
     div('setting tall', stack('外观', '只保存在当前浏览器'), theme),
     div('setting', stack('答复提醒', '页面在后台时，成员的新问题会弹出系统提醒，不显示问题内容。关闭页面后不再提醒。'), alerts),
     pressable('setting', () => showLogins(settingsPage), stack('登录记录', '谁在什么时候、从哪里登录过'), icon('next')),

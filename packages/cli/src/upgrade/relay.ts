@@ -19,7 +19,8 @@ const hash = (data: Buffer) => createHash('sha256').update(data).digest('hex');
 export function bundleRemote(root: string, target: Deployment): RelayBundle {
   const dir = join(root, 'remote');
   const version: string = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version;
-  const files = ['Dockerfile', '.dockerignore', 'compose.yaml', 'package.json', 'package-lock.json', 'auth.mjs', 'server.mjs', 'accounts.mjs', 'admin.mjs'];
+  const files = ['Dockerfile', '.dockerignore', 'compose.yaml', 'package.json', 'package-lock.json',
+    'auth.mjs', 'server.mjs', 'accounts.mjs', 'admin.mjs', 'grants.mjs', 'agent-api.mjs'];
   const assets: Record<string, string> = {};
   const digest = createHash('sha256');
   for (const item of readdirSync(join(dir, 'public'), { recursive: true, withFileTypes: true })) {

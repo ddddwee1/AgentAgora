@@ -26,6 +26,7 @@ const shapes: Rule[] = [
   // 32 random bytes, the form of the Remote pairing key, and the same from `openssl rand -base64 32`.
   ['32 字节密钥', /(?<![\w+/-])(?:[\w-]{43}|[A-Za-z0-9+/]{43}=)(?![\w+/=-])/g, random],
   ['Remote 登录配置', /["']?(?:verifier|deviceHash)["']?\s*[:=]\s*["'][a-f0-9]{64,}/g],
+  ['Remote 外部访问令牌', /\bagora_[\w-]{43}(?![\w-])/g],
   ['本机路径', /\/Users\/[^/\s]+\/|(?<![\w.])\/home\/(?!(?:user|unknown|node|runner|app|ubuntu|vscode)\b)[a-z_][\w-]*\/[\w.]/gi],
 ];
 

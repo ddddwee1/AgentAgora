@@ -174,7 +174,7 @@ export class Accounts {
     return key(raw) ? hash(raw) : '';
   }
   identity(session) {
-    return this.get(`SELECT s.uid,u.username,s.scope,s.browser,s.at FROM sessions s JOIN users u ON u.id=s.uid
+    return this.get(`SELECT s.uid,u.username,s.scope,s.browser,s.at,s.expires FROM sessions s JOIN users u ON u.id=s.uid
       WHERE s.digest=? AND s.expires>? AND u.active=1`, session, Date.now());
   }
   valid(session) { return !!this.identity(session); }
