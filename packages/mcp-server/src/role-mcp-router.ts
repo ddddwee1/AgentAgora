@@ -48,7 +48,8 @@ export class RoleScopedMcpRouter {
       // Talking with the user or reading its messages, a member has one menu: both go on in the same session.
       const chat = !!org.chatOf(agentId);
       return sessionCatalog(role,role === 'worker' && !chat ? 'idle' : 'normal',{
-        exchange, chat, stopReview:!!org.chatOf(agentId)?.stopReview, configure:org.inChat(agentId) && role === 'chief', saveDocument:chat,
+        exchange, chat, stopReview:!!org.chatOf(agentId)?.stopReview, stall:!!org.chatOf(agentId)?.stall,
+        configure:org.inChat(agentId) && role === 'chief', saveDocument:chat,
       });
     }
     const opinion = givesOpinion(store,task);

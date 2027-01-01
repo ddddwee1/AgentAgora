@@ -376,3 +376,43 @@ it('reports an any-wait blocked by pauses once and keeps the join for the first 
   expect(store.getTask('right')?.status).toBe('paused');
   expect(store.getWaitGroup(group.waitGroupId)?.status).toBe('satisfied');
 });
+
+it.each(['any','required'] as const)('wakes Chief once for a stalled %s join without offering user pauses',async kind=>{
+  const {makeGitWorkspace}=await import('./reliability-fixtures.js');
+  const {goalStatus}=await import('../runtime/goal-control.js');
+  const {chiefTask}=await import('../runtime/chief-task.js');
+  const env=makeGitWorkspace(), {org}=env, {store}=org;
+  const chief=store.getPrincipal('chief')!;
+  const {waveId}=store.createWave({goal:'review blockers'});
+  const create=(taskId:string,assignee:string)=>store.createTask({waveId,taskId,assignee,projectId:'main',title:taskId,acceptanceCriteria:'ok'});
+  create('parent','chief');
+  const left=create('held',addWorker(org,'left').agentId);
+  const right=create('manual',addWorker(org,'right').agentId);
+  const owner=store.updateTask('parent',{status:'running'});
+  org.waitGroupEngine.join(owner,'turn-owner',[left,right],kind);
+  org.waitGroupEngine.markOriginTurnEnded('turn-owner');
+  org.waitGroupEngine.pauseTask('agent:chief','hold','held');
+  org.waitGroupEngine.pauseTask('user:cli','user','manual');
+  expect(goalStatus(org,waveId)[0]).toMatchObject({stalled:true,paused:false,
+    pausedTasks:[{taskId:'held',pausedBy:'chief'},{taskId:'manual',pausedBy:'user'}]});
+  expect(org.buildWorkspaceSnapshot('tui').tasks.find(t=>t.taskId==='parent')?.goalControl?.stalled).toBe(true);
+  const prompts:string[]=[];
+  let denied=false;
+  env.setTurnHandler(async turn=>{
+    prompts.push(turn.prompt);
+    try {chiefTask(org,chief,'try-manual',{action:'resume',taskId:'manual'});} catch {denied=true}
+    turn.emit({type:'turn.completed',hostSessionId:turn.hostSessionId,turnId:turn.turnId,timestamp:store.now(),finalText:'keep paused'});
+  });
+  org.reconciliationManager.start();
+  await vi.waitFor(()=>expect(prompts).toHaveLength(1));
+  org.notifyWaveWakeups();
+  await new Promise(resolve=>setImmediate(resolve));
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]).toContain('[STALLED]');
+  expect(prompts[0]).toContain('"taskId":"held"');
+  expect(prompts[0]).not.toContain('"taskId":"manual"');
+  expect(denied).toBe(true);
+  expect(store.listResumeIntents('queued')).toHaveLength(0);
+  org.waitGroupEngine.pauseTask('user:cli','take-over','held');
+  expect(goalStatus(org,waveId)[0]?.stalled).toBe(false);
+});

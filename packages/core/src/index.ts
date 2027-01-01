@@ -9,7 +9,7 @@ export * from './reconcile/reconciliation-manager.js';
 export * from './scheduler/wave-tracker.js';
 export * from './scheduler/turn-scheduler.js';
 export * from './org/models.js';
-export { goalStatus } from './runtime/goal-control.js';
+export { goalStatus, pauseInfo } from './runtime/goal-control.js';
 export { inspectTask, type TaskInspection } from './panel.js';
 export { readLibrary, hasExchange, reread } from './library.js';
 export * from './orchestrator.js';

@@ -1,7 +1,7 @@
 import { formatAgentActorKey, type AgentPrincipal } from '@agora/protocol';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import { conflict, deny } from '../support.js';
-import { userPaused } from './goal-control.js';
+import { pauseInfo, userPaused } from './goal-control.js';
 import { taskJobs } from './jobs.js';
 import { checkpoint } from './checkpoints.js';
 import { pendingReview, stopReview, type StopReview } from './stop-review.js';
@@ -64,9 +64,20 @@ export function chiefTask(org:AgoraOrchestrator, actor:AgentPrincipal, commandId
   const live=org.getActiveExecutionContextForAgent(actor.agentId);
   const origin=live && store.getTask(live.taskId);
   const review=org.chatOf(actor.agentId)?.stopReview;
+  const stall=org.chatOf(actor.agentId)?.stall;
   if (actor.role!=='chief' || (live ? !origin || origin.status!=='running' || origin.assignee!==actor.agentId ||
-      givesOpinion(store,origin) : !review && !org.inChat(actor.agentId))) deny('仅执行任务、处理停止核验或与用户直接对话的 Chief 可以排障');
-  const scope=live?.waveId??review?.waveId;
+      givesOpinion(store,origin) : !review && !stall && !org.inChat(actor.agentId))) deny('仅执行任务、处理调度通知或与用户直接对话的 Chief 可以排障');
+  const scope=live?.waveId??review?.waveId??stall?.waveId;
+  if (stall) {
+    const ids=args.taskIds??[taskId];
+    if (!['status','resume'].includes(String(action)) || !Array.isArray(ids) || !ids.length ||
+        ids.some(id=>{
+          const old=stall.targets.find(t=>t.taskId===id);
+          const t=old && store.getTask(old.taskId), now=t && pauseInfo(store,t);
+          return !old || !now || now.pausedBy==='user' || old.revision!==now.revision ||
+            old.pausedBy!==now.pausedBy || old.pausedAt!==now.pausedAt;
+        })) deny('仅可检查或恢复本次通知中仍处于原暂停状态的任务');
+  }
   if (action==='pause' || action==='resume') return controlTasks(org,actor,commandId,args,action,scope,live?.taskId,review);
   if (args.taskIds!==undefined || (review && (taskId!==review.taskId || action!=='status')))
     deny('批量操作仅支持暂停或恢复，停止核验时只能处理通知中的任务');
@@ -85,8 +96,7 @@ export function chiefTask(org:AgoraOrchestrator, actor:AgentPrincipal, commandId
     return {
       taskId,waveId,member:t.assignee,revision:t.revision,status:t.status,...org.taskPhase(t),
       goalPaused:control.paused,userPaused:userPaused(store,t),
-      ...(t.status==='paused' && {pausedBy:stopReview(store,t.taskId)?'stop_review':
-        store.getSetting('pausedBy:'+t.taskId)==='agent:chief'?'chief':userPaused(store,t)?'user':'checkpoint'}),cancelled:wave.cancelledByUser || t.status==='cancelled',
+      ...pauseInfo(store,t),cancelled:wave.cancelledByUser || t.status==='cancelled',
       modelHold:org.models.holds.find(h=>h.agentId===t.assignee && h.waveId===waveId)?.reason,
       coordination:coordinationSummary(store,t),lastActivityAt:activity?.at??attempt?.endedAt??attempt?.startedAt,
       attempt:attempt && {attemptId:attempt.attemptId,status:attempt.status},

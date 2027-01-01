@@ -188,7 +188,7 @@ export function goalOverview(tasks:readonly Task[] = []) {
   const paused=!!pending.length && control.paused;
   const runningMembers=control.running??[...new Set(active.map(t=>t.assignee))];
   const uncertainMembers=control.uncertain??[];
-  const label=paused ? (runningMembers.length?'暂停中':uncertainMembers.length?'已暂停 · 核验停止中':'已暂停') : attention && pending.length ? '待处理' : active.length ? '进行中' : pending.length ?
+  const label=paused ? (runningMembers.length?'暂停中':uncertainMembers.length?'已暂停 · 核验停止中':'已暂停') : control.stalled ? '停滞 · 等待分支已暂停' : attention && pending.length ? '待处理' : active.length ? '进行中' : pending.length ?
     (pending.every(t=>t.status==='paused')?'已暂停':'等待中') :
     root.goalIssue==='cancelled'||current.every(t=>t.status==='cancelled') ? '已取消' :
     outcome.failed ? '失败' : root.goalIssue==='planning_interrupted' ? '派单中断' :

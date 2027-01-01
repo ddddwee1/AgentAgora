@@ -1,6 +1,6 @@
 import { KnowledgeCapture } from './knowledge/capture.js';
 import { command } from './store/command.js';
-import { controlGoal, describeGoal, goalStatus, pauseRequested, userPaused } from './runtime/goal-control.js';
+import { controlGoal, describeGoal, goalStatus, pauseRequested, userPaused, type BlockedWait } from './runtime/goal-control.js';
 import { required, invalid, conflict, deny, fields } from './support.js';
 import { randomUUID } from 'node:crypto';
 import type { AgentSessionProvider, SteerTurnResult } from '@agora/adapters';
@@ -87,7 +87,7 @@ export class AgoraOrchestrator {
    * What members do outside their tasks: talk with the user, or read the messages that arrived while they were idle
    * (`contact`). Each in its own session, with tools and without a write lock.
    */
-  private readonly conversations = new Map<string, { waveId?: string; goal: string; actor?: ActorKey; contact?: boolean; stopReview?:StopReview }>();
+  private readonly conversations = new Map<string, { waveId?: string; goal: string; actor?: ActorKey; contact?: boolean; stopReview?:StopReview; stall?:BlockedWait }>();
   private readonly dispatch: TurnDispatcher;
   private readonly sessions = new SessionRegistry(this, () => this.notifyWaveWakeups());
   private draining?: Set<string>;
@@ -576,11 +576,11 @@ export class AgoraOrchestrator {
    * and to `replyTo`. Nothing runs while the member is in another turn of that session.
    */
   async ownTurn(agentId: string, prompt: string,
-      options: { signal?: AbortSignal; messages?: boolean; stopReview?:StopReview; replyTo?: readonly { actor: ActorKey; wave?: string }[] } = {}) {
+      options: { signal?: AbortSignal; messages?: boolean; stopReview?:StopReview; stall?:BlockedWait; replyTo?: readonly { actor: ActorKey; wave?: string }[] } = {}) {
     const member = this.store.getPrincipal(agentId);
     // A task that waits for its job leaves the session free.
     if (!member?.active || this.isAgentBusy(agentId) || this.conversations.has(agentId) || this.getActiveExecutionContextForAgent(agentId)) return;
-    this.conversations.set(agentId, { goal: '', contact: true, ...(options.stopReview && {stopReview:options.stopReview,waveId:options.stopReview.waveId}) });
+    this.conversations.set(agentId, { goal: '', contact: true, ...(options.stall && {stall:options.stall,waveId:options.stall.waveId}), ...(options.stopReview && {stopReview:options.stopReview,waveId:options.stopReview.waveId}) });
     try {
       const { turnId, terminalEvent, inbox } = await this.dispatchCoordinationTurn(agentId,
         { scopes: member.allowedScopes, contact: true, signal: options.signal, prompt });

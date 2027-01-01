@@ -4,6 +4,7 @@ import {
 } from '@agora/protocol';
 import { type Clock, SystemClock } from '../clock.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
+import { blockedWait } from '../runtime/goal-control.js';
 
 const TERMINAL_TASK_STATUSES = new Set<TaskStatus>([
   'succeeded',
@@ -171,34 +172,16 @@ export class WaveTracker {
     return next;
   }
 
-  // A pause isn't a dependency result. Keep the original join intact and
-  // report the blocking tasks once, without starting an empty model turn.
   private pausedWaits(waveId:string, tasks:StoredTask[]) {
-    if (tasks.some(t=>t.status!=='paused' && t.status!=='waiting_dependency')) return false;
-    const paused=new Set(tasks.filter(t=>t.status==='paused').map(t=>t.taskId));
-    if (!paused.size) return false;
-    let allBlocked=true;
-    for (const task of tasks) {
-      if (task.status!=='waiting_dependency') continue;
-      const groups=this.store.listWaitGroups({taskId:task.taskId,status:'collecting'})
-        .filter(g=>g.taskRevision===task.revision && g.originTurnEnded && g.quorum.mode==='any');
-      let blocked=false;
-      for (const group of groups) {
-        const deps=this.store.listDependencies({waitGroupId:group.waitGroupId});
-        const pending=deps.filter(d=>d.stage==='requested').map(d=>d.targetTaskId);
-        if (!pending.length || deps.some(d=>d.stage==='adopted') || !pending.every(id=>id && paused.has(id))) continue;
-        blocked=true;
-        const key='pausedWait:'+group.waitGroupId;
-        if (this.store.getSetting(key)) continue;
-        this.store.transaction(()=>{
-          this.store.setSetting(key,true);
-          this.store.appendEvent('wave.control_report',{waveId,agentId:'chief',taskId:task.taskId,
-            text:task.assignee+' 的任务 '+task.taskId+' 等待的分支均已暂停，尚无交付。请核对暂停原因后决定是否恢复任务 '+pending.join('、')+'。'});
-        });
-      }
-      if (!blocked) allBlocked=false;
-    }
-    return allBlocked;
+    const wait=blockedWait(this.store,tasks);
+    if (!wait) return false;
+    const key='pausedWait:'+waveId;
+    if (this.store.getSetting(key)!==wait.key) this.store.transaction(()=>{
+      this.store.setSetting(key,wait.key);
+      this.store.appendEvent('wave.control_report',{waveId,agentId:'chief',taskId:wait.owners[0],
+        text:wait.owners.join('、')+' 等待的分支均已暂停。请核对暂停原因后决定是否恢复任务 '+wait.targets.map(t=>t.taskId).join('、')+'。'});
+    });
+    return true;
   }
 
   /** Compute and persist the authoritative status and headless exit code. */

@@ -59,7 +59,7 @@ const configure = tool('agora_configure','list 查看引擎预设、可用型号
   {action:choices('list','update'),agent:'string',adapter:engines,model:'string',effort:'string'},['action']);
 
 type Profile = 'normal' | 'idle' | 'task';
-type Options = {stopReview?:boolean;chat?:boolean; exchange?:boolean; repoWrite?:boolean; opinion?:boolean; configure?:boolean; commit?:boolean; saveDocument?:boolean};
+type Options = {stopReview?:boolean;stall?:boolean;chat?:boolean; exchange?:boolean; repoWrite?:boolean; opinion?:boolean; configure?:boolean; commit?:boolean; saveDocument?:boolean};
 
 function board(saveDocument?:boolean, share=false) {
   return tool('agora_board','read 传 artifact 读共享文档（文件名.md，* 列目录），长文默认 6000 字，按 nextOffset 续读。' +
@@ -113,7 +113,9 @@ export function sessionCatalog(role:AgentRole, profile:Profile, opts:Options={})
   const canCheck=role==='chief' && (running || chat);
   const tools=[context(running,chat,role==='chief'),board(opts.saveDocument,profile==='task'),
     opts.exchange ? exchange(canCheck) : offline(canCheck),collaboration(role,running,opts.opinion,opts.repoWrite,chat)];
-  if(canCheck && !opts.opinion && (running || opts.configure || opts.stopReview)) tools.push(tool('agora_task',
+  if(canCheck && opts.stall) tools.push(tool('agora_task','仅检查或恢复本次停滞通知中仍处于原暂停状态的任务。',
+    {action:choices('status','resume'),taskId:'string',taskIds:strings,revision:'integer'},['action']));
+  else if(canCheck && !opts.opinion && (running || opts.configure || opts.stopReview)) tools.push(tool('agora_task',
     'Chief 任务控制。agora_context(view=goals) 查编号。status 传 taskId 查阻塞、作业、暂停来源和 revision。pause 或 resume 自主暂停或恢复任务，传 taskId 或 taskIds 数组，已结束和目标暂停的任务跳过。'+
     (opts.stopReview?'本轮只能处理通知指定的任务。':'执行中限本目标其他任务。recover 加 revision 核验旧执行或重查调度。核实停止后由你决定是否 resume。stop_job 加 revision、jobId 请求停止受管本地作业。requested 仅表示受理。'),
     {action:choices('status','pause','resume',...(opts.stopReview?[]:['recover','stop_job'])),taskId:'string',taskIds:strings,

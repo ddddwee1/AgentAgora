@@ -4,7 +4,7 @@ import type { StoredTask } from '../store/state-store.js';
 import { checkpoint, type Checkpoint } from './checkpoints.js';
 import { pendingReview, stopReview, type StopReview } from './stop-review.js';
 import { currentJob } from './jobs.js';
-import { userPaused } from './goal-control.js';
+import { blockedWait, userPaused } from './goal-control.js';
 import { logFailure } from '@agora/protocol';
 
 type Words={from:ActorKey;text:string;id:string};
@@ -53,7 +53,9 @@ export class Coordination {
     const org=this.org,{store}=org;
     clearTimeout(this.reviewTimer);
     let nextReview=Infinity;
+    const pausedWaves=new Set<string>();
     for (const task of store.listTasks({status:'paused'})) {
+      if (!userPaused(store,task)) pausedWaves.add(task.waveId);
       const review=stopReview(store,task.taskId);
       if (review) {
         if (review.retryAt!=null && review.retryAt>store.now()) nextReview=Math.min(nextReview,review.retryAt);
@@ -67,6 +69,9 @@ export class Coordination {
     }
     if (Number.isFinite(nextReview) && org.reconciliationManager.active)
       this.reviewTimer=setTimeout(()=>org.notifyWaveWakeups(),Math.max(1,nextReview-store.now())).unref();
+    if (org.reconciliationManager.active && this.free('chief')) {
+      for (const waveId of pausedWaves) if (this.checkStall(waveId)) break;
+    }
     this.hear();
     // A message left for an idle member wakes it, in its own session. One it cannot read wakes nobody.
     const waiting=new Set(store.listInboxDeliveries({status:'queued'}).filter(d=>{
@@ -82,6 +87,42 @@ export class Coordination {
         this.unread(name,error);
       }));
     }
+  }
+
+  // A separate coordination turn leaves the waiting owner and its joins
+  // intact. Do not race the stop review or repeatedly spend model turns.
+  private checkStall(waveId:string) {
+    const {org}=this,{store}=org;
+    const key='stallNotified:'+waveId;
+    const pending=()=>{
+      if (store.goalControl(waveId).paused || store.getWave(waveId)?.cancelledByUser ||
+          store.hasLiveWaveExecution(waveId) || org.hasLiveExecutionsForWave(waveId)) return;
+      const wait=blockedWait(store,store.listTasks({waveId}));
+      if (!wait || wait.key===store.getSetting(key)) return;
+      const targets=wait.targets.filter(t=>t.pausedBy!=='user');
+      if (!targets.length || targets.some(t=>{
+        const review=stopReview(store,t.taskId);
+        return review && (review.state==='pending'||(review.state==='failed' && review.retryAt!==null));
+      })) return;
+      return {...wait,targets};
+    };
+    const wait=pending();
+    if (!wait) return false;
+    this.own('chief',async signal=>{
+      const stall=pending();
+      if (!stall || stall.key!==wait.key || !org.reconciliationManager.active) return;
+      const prompt='[STALLED] 等待的分支均已暂停。核对进度和停止原因后，用 agora_task 的 status 或 resume 处理下列任务。'+
+        '不要重复执行已有操作，不得代替用户授权。没有可安全恢复的任务时说明原因。'+
+        JSON.stringify({waveId,owners:stall.owners,tasks:stall.targets});
+      store.setSetting(key,stall.key);
+      try {
+        if (!await org.ownTurn('chief',prompt,{signal,stall})) store.setSetting(key,undefined);
+      } catch {
+        if (!signal.aborted) store.appendEvent('wave.control_report',{waveId,agentId:'chief',
+          text:'未能通知 Chief，请核对已暂停的分支 '+stall.targets.map(t=>t.taskId).join('、')+'。'});
+      }
+    });
+    return true;
   }
 
   // Persist the request until a Chief turn has had a chance to decide. An

@@ -22,6 +22,43 @@ const finished = (t:StoredTask) => ['succeeded','failed','timed_out','cancelled'
 const open = (wave:StoredWave,tasks:StoredTask[]) =>
   !wave.cancelledByUser && tasks.some(t=>!finished(t));
 
+export function pauseInfo(store:WorkspaceStateStore,t:StoredTask) {
+  if (t.status!=='paused') return;
+  const owner=store.getSetting<string>('pausedBy:'+t.taskId);
+  const pausedBy=store.getSetting('stopReview:'+t.taskId)?'stop_review':
+    owner==='agent:chief'?'chief':userPaused(store,t)?'user':owner==='engine'?'engine':'checkpoint';
+  return {taskId:t.taskId,revision:t.revision,pausedBy,pausedAt:t.pausedAt??t.updatedAt};
+}
+
+// Only an idle, fully blocked join needs attention. Required joins may be
+// separate groups from the same turn. No pause counts as a delivery.
+export function blockedWait(store:WorkspaceStateStore,tasks:StoredTask[]) {
+  const openTasks=tasks.filter(t=>!finished(t));
+  if (openTasks.some(t=>t.status!=='paused' && t.status!=='waiting_dependency')) return;
+  const paused=new Map(openTasks.flatMap(t=>t.status==='paused'?[[t.taskId,t] as const]:[]));
+  if (!paused.size) return;
+  const owners=openTasks.filter(t=>t.status==='waiting_dependency');
+  if (!owners.length) return;
+  const ids=new Set<string>(), groups:string[]=[];
+  for (const owner of owners) {
+    const waits=store.listWaitGroups({taskId:owner.taskId,status:'collecting'})
+      .filter(g=>g.taskRevision===owner.revision && g.originTurnEnded);
+    if (!waits.length) return;
+    for (const g of waits) {
+      const pending=store.listDependencies({waitGroupId:g.waitGroupId}).filter(d=>d.stage==='requested');
+      if (!pending.length) return;
+      for (const dep of pending) {
+        if (!dep.targetTaskId || !paused.has(dep.targetTaskId)) return;
+        ids.add(dep.targetTaskId);
+      }
+      groups.push(g.waitGroupId);
+    }
+  }
+  const targets=[...ids].map(id=>pauseInfo(store,paused.get(id)!)!);
+  return {waveId:owners[0]!.waveId,owners:owners.map(t=>t.taskId),targets,key:groups.sort().join(',')};
+}
+export type BlockedWait=NonNullable<ReturnType<typeof blockedWait>>;
+
 function describe(host:Host, wave:StoredWave, tasks:StoredTask[]) {
   const {store} = host;
   const {waveId} = wave;
@@ -43,8 +80,11 @@ function describe(host:Host, wave:StoredWave, tasks:StoredTask[]) {
   }
   const inactive = (id:string) => !running.has(id) && !uncertain.has(id);
   const canControl = open(wave,tasks);
+  const stalled=canControl && !paused && !running.size && !uncertain.size &&
+    !!blockedWait(store,tasks)?.targets.some(t=>t.pausedBy!=='user');
   return {
-    waveId, title:wave.goal.replace(/\s+/g,' ').slice(0,96), status:wave.status, canControl,
+    waveId, title:wave.goal.replace(/\s+/g,' ').slice(0,96), status:wave.status, canControl, stalled,
+    pausedTasks:tasks.flatMap(t=>pauseInfo(store,t)??[]),
     paused:paused && canControl, revision, running:[...running], quiet:[...quiet], uncertain:[...uncertain],
     waiting:[...deferred].filter(inactive), ended:[...completed].filter(id=>inactive(id)&&!deferred.has(id)),
     individuallyPaused:[...individual],
@@ -70,7 +110,7 @@ export function goalStatus(host:Host, waveId?:string) {
 
 type Goal = ReturnType<typeof describe>;
 export function describeGoal(g:Goal) {
-  const state = !g.canControl ? '目标已结束' : !g.paused ? '未设置目标级暂停' :
+  const state = !g.canControl ? '目标已结束' : g.stalled ? '等待分支全部暂停，需核对' : !g.paused ? '未设置目标级暂停' :
     g.running.length ? '已暂停新派发，等待当前轮次结束' : g.uncertain.length ? '已暂停新派发，正在核验执行是否停止' : '目标已暂停';
   return [
     state+' · '+g.title+' · '+g.waveId,

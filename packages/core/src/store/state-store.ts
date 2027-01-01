@@ -209,7 +209,7 @@ export class WorkspaceStateStore extends SqlStore {
   /** Captures a consistent point-in-time snapshot (`snapshotSeq = N`) for the catch-up of a client that attaches. */
   buildSnapshot(scheduler: PoolStatusSnapshot, residentAgentIds: readonly string[] = [],
     view?: 'tui' | 'refresh', queueReason?: (task:StoredTask)=>string|undefined,
-    heldMembers?:(waveId:string)=>{running:string[];uncertain:string[]}): WorkspaceSnapshot {
+    heldMembers?:(waveId:string)=>{running:string[];uncertain:string[];stalled?:boolean}): WorkspaceSnapshot {
     return this.readSnapshot(() => {
       const snapshotSeq = this.getLatestWorkspaceSeq();
       const outputRows = view === 'refresh' ? [] : this.db.prepare(
@@ -246,6 +246,11 @@ export class WorkspaceStateStore extends SqlStore {
         WHERE d.workspace_id=? AND d.status='leased' AND d.turn_lease LIKE 'steer-pending:%'
         AND a.status='running'`).all(this.workspaceId).map(r=>String(r.id)));
       const heldGoals=new Map<string, {running:string[];uncertain:string[]}>();
+      const waitingWaves=new Set(tasks.filter(t=>t.status==='waiting_dependency').map(t=>t.waveId));
+      const stalls=new Map<string,boolean>();
+      if (heldMembers) for (const t of tasks)
+        if (t.status==='paused' && waitingWaves.has(t.waveId) && !stalls.has(t.waveId))
+          stalls.set(t.waveId,!!heldMembers(t.waveId).stalled);
       const titles = new Map(this.db.prepare('SELECT wave_id,cancelled_by_user,substr(goal,1,120) AS title FROM waves WHERE workspace_id=?')
         .all(this.workspaceId).map(r=>[String(r.wave_id), {title:String(r.title),cancelled:!!r.cancelled_by_user}]));
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
@@ -274,6 +279,8 @@ export class WorkspaceStateStore extends SqlStore {
               Object.assign(task.goalControl,{running,uncertain});
             }
           }
+          if (!_h && stalls.get(task.waveId))
+            task.goalControl={paused:false,revision:control?.revision??0,stalled:true};
           if (panel.waiting.has(task.taskId)) task.waitsFor=panel.waiting.get(task.taskId);
           if (panel.pending.has(task.taskId)) task.attention=panel.pending.get(task.taskId);
           const previous=meta.get('previousDelivery:'+task.taskId) as {taskId:string}|undefined;

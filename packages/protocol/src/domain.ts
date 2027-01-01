@@ -98,7 +98,7 @@ export const TaskSchema = z.object({
   attention:z.object({execution:z.number(),other:z.boolean()}).optional(),
   goalTitle: z.string().optional(),
   capture:CaptureSummarySchema.optional(),
-  goalControl: z.object({paused:z.boolean(), revision:z.number().int().nonnegative(),
+  goalControl: z.object({paused:z.boolean(), revision:z.number().int().nonnegative(),stalled:z.boolean().optional(),
     running:z.array(z.string()).optional(),uncertain:z.array(z.string()).optional()}).optional(),
   steerPending:z.boolean().optional(),
   coordination:z.object({

@@ -834,6 +834,7 @@ export class TurnDispatcher {
                 // such a turn automatically or discard a completed verification.
                 const reason=finalEv.message+(usedTools || submitted ? '本轮已有操作，已暂停。' : '自动重试仍未完成，已暂停。');
                 store.setSetting('turnError:'+taskId,reason);
+                if (task.status!=='paused') store.setSetting('pausedBy:'+taskId,'engine');
                 store.updateTask(taskId,{status:'paused',prePauseStatus:'ready'});
                 store.appendEvent('wave.control_report',{waveId:wave.waveId,agentId:'chief',taskId,
                   text:taskId+' · '+reason+'请核对已有成果后恢复。'});
