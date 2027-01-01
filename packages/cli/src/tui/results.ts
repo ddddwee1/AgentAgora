@@ -1,4 +1,5 @@
-import { deliveryOutcome } from '@agora/core';
+import { acceptanceLines, deliveryOutcome, goalAcceptance } from '@agora/core';
+import type { AcceptanceEvent, GoalAcceptance } from '@agora/protocol';
 import { kbReceipt } from './kb-results.js';
 import type { MemberModel, MessageReceipt, ModelCatalog, Task, TaskStatus } from '@agora/protocol';
 
@@ -20,10 +21,34 @@ export const taskLabels: Record<TaskStatus, string> = {
   cancelled: '已取消',
 };
 
-export function taskLabel(t: Pick<Task,'status' | 'progress' | 'assessment' | 'activity' | 'implicit'>) {
+const acceptanceNames = { unverified:'待验证', failed:'验收未通过', retest:'待复验', deferred:'用户同意延期',
+  decision:'等待用户决定',ready:'待汇总',passed:'验收通过' };
+export const acceptanceLabel=(a:Omit<GoalAcceptance,'roots'>)=>
+  acceptanceNames[a.state]+' · 必验通过 '+a.passed+'/'+a.total+(a.open?' · 未解决 '+a.open:'');
+type Facts = Pick<Task, 'assessment'|'reviewers'|'requestedBy'|'deliveryState'|'implicit'|'workKind'|'checkReceipt'|'acceptance'> & {verdict?: string};
+
+// A review can succeed by identifying a defect. Its original evidence stays
+// intact even when later verification retires the last outstanding finding.
+export function assessmentView(t: Facts) {
+  const review=t.workKind==='review';
+  const receipt=t.checkReceipt;
+  const state=t.implicit?'implicit':t.acceptance?.state ??
+    (receipt?.ignored?'ignored':receipt?.findings.length && !receipt.open.length?'resolved':
+      receipt?.open.length?(review?'finding':'retest'):
+      t.assessment?.includes('failed')?(review?'reviewFailed':'failed'):
+      t.assessment?.includes('unverified')?'unverified':
+      t.assessment?.includes('deferred')?'proposed':t.assessment?.includes('passed')?'passed':'unverified');
+  const label=t.implicit?'未提交报告 · 待复核':t.acceptance?acceptanceLabel(t.acceptance):
+    ({...acceptanceNames,passed:'报告通过',proposed:'报告含延期项',ignored:'有未采纳的结论',
+      resolved:'已解决',finding:'发现问题',reviewFailed:'报告含未通过项',implicit:'待复核'})[state];
+  const tone=state==='failed'?'danger':state==='resolved'||state==='passed'?'good':'warn';
+  return {state,label,tone,attention:!review && tone!=='good' && state!=='deferred'};
+}
+export function taskLabel(t: Facts & Pick<Task,'status' | 'progress' | 'activity'>) {
   if (t.status==='running' && !t.activity) return '启动中';
   if (t.status==='succeeded' && t.implicit) return '未提交报告 · 待复核';
-  if (t.status==='succeeded' && t.assessment?.some(s=>s!=='passed')) return '交付有例外';
+  if (t.status==='succeeded' && (t.deliveryState||t.verdict||t.assessment||t.acceptance||t.checkReceipt))
+    return (t.workKind==='review'?'评审完成':'已交付')+' · '+assessmentView(t).label;
   if (t.status === 'ready' && t.progress?.turns) return '待继续';
   return taskLabels[t.status];
 }
@@ -32,7 +57,6 @@ export function taskLabel(t: Pick<Task,'status' | 'progress' | 'assessment' | 'a
 export const presetLabel = (key: string) => key === 'cyberPolicy' ? 'cyber_policy 备用' : key === 'fallback' ? '额度备用' : key;
 
 const outcome = {passed:'通过',failed:'未通过',unverified:'未验证',deferred:'搁置'};
-type Facts = Pick<Task, 'assessment' | 'reviewers' | 'requestedBy' | 'deliveryState' | 'implicit'> & {verdict?: string};
 export function deliveryLabel(d: Facts) {
   const verdict = d.deliveryState ?? d.verdict;
   if (verdict !== 'delivered' && verdict !== 'accepted') return '';
@@ -40,7 +64,18 @@ export function deliveryLabel(d: Facts) {
     '收到 ' + d.reviewers.join('、') + ' 的评审意见' : '未独立审核';
   // Without a report, the member's last reply stands as the delivery until someone has checked it.
   const reported=d.implicit ? '未提交报告 · 待复核' : d.assessment?.length ? '模型报告 '+d.assessment.map(s=>outcome[s]).join('、') : '';
-  return ['已交付',reported || '未验证',review].filter(Boolean).join(' · ');
+  const primary=taskLabel({...d,status:'succeeded'});
+  const detail=d.assessment && (d.assessment.length>1 || d.acceptance || d.checkReceipt);
+  return [primary,!d.implicit && detail && reported,d.workKind!=='review' && review].filter(Boolean).join(' · ');
+}
+
+export function acceptanceDetails(t:Facts & {history?:{events:AcceptanceEvent[];before?:number}}) {
+  const a=t.acceptance;
+  const lines=a?[acceptanceLabel(a),...acceptanceLines(a),
+    ...(a.missing.length?['待落实的必需交付 '+a.missing.join('、')]:[]),
+    ...(a.covered.length?['已由其他证据覆盖 '+a.covered.join('、')]:[]),
+    ...(a.conflict?['自报结论与逐项验收不一致，请核对原文']:[])]:t.checkReceipt?.notes??[];
+  return [...lines,...(t.history?.events??[]).map(e=>'#'+e.seq+' '+e.actor+' · '+e.notes.join(' / '))];
 }
 
 type Delivery = Facts & { taskId?: string; parentTaskId?: string; optional?: boolean; startupError?: string; turnError?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string };
@@ -94,14 +129,14 @@ export function commandReceipt(args: string[], output: string, focused?: string)
     return [result.agentId, messageReceiptLabel(result), result.messageId].join(' · ');
   if (args[0] === 'status' && result.report) {
     const r = result.report;
-    if (!r.evidenceRef) return [r.assignee,taskLabel(r),r.turnError].filter(Boolean).join('\n');
-    return [r.assignee, deliveryLabel(r), r.evidence].filter(Boolean).join('\n');
+    return [r.assignee,r.evidenceRef?deliveryLabel(r):taskLabel(r),...acceptanceDetails(r),r.evidence,r.turnError].filter(Boolean).join('\n');
   }
   if (args[0] === 'model' && !result.agentId) return modelReceipt(result);
   if (args[0] === 'workspace' && result.workspaces) return workspaceReceipt(result);
   if (args[0] === 'cancel' && result.summary?.waveId) result = result.summary;
   if (result.waveId && result.exitCode !== undefined) {
-    if (result.status === 'running' && result.reason === 'in_progress') return '待继续执行 · ' + result.waveId;
+    if (result.status === 'running' && result.reason === 'in_progress') return [ '待继续执行', result.waveId,
+      result.acceptance && acceptanceLabel(result.acceptance)].filter(Boolean).join(' · ');
     const deliveries: Delivery[] = result.deliveries ?? [];
     const completed = new Set(deliveries.filter(d => d.status === 'succeeded' && d.evidence).map(d => d.taskId));
     // A successful parent has already summarized its helpers. Never copy their prompts and
@@ -111,16 +146,18 @@ export function commandReceipt(args: string[], output: string, focused?: string)
     const hidden = deliveries.length - visible.length;
     const flags = (result.assessment as Task['assessment'])?.filter(s => s !== 'passed') ?? [];
     const lines = [[waveLabels[result.status] ?? result.status, reasons[result.reason],
+      result.acceptance && acceptanceLabel(result.acceptance),
       flags.length && '验收 ' + flags.map(s => outcome[s]).join('、'),
       result.undelivered && '必需子任务 ' + result.undelivered + ' 项未交付', result.waveId].filter(Boolean).join(' · ')];
     for (const d of visible) {
       if (d.assignee === focused && d.evidence && d.verdict === 'delivered' && d.status === 'succeeded' &&
-          !d.assessment?.some(s=>s!=='passed') && !d.startupError && args[0] !== 'status') continue;
+          !d.acceptance && !d.assessment?.some(s=>s!=='passed') && !d.startupError && args[0] !== 'status') continue;
       const label = d.title?.replace(/\s+/g, ' ').trim();
       const brief = label?.length > 96 ? label.slice(0, 95) + '…' : label;
       lines.push([d.optional && '可选协作', !d.verdict && taskLabels[d.status], d.assignee, brief, d.version].filter(Boolean).join(' · '));
       const labelText = deliveryLabel(d);
       if (labelText) lines.push('  ' + labelText);
+      if(d.acceptance) lines.push(...acceptanceDetails(d));
       if (d.evidence && focused !== d.assignee) lines.push(d.evidence.length>650 ? d.evidence.slice(0,600)+'…（任务页可看全文）' : d.evidence);
       if (d.startupError) lines.push('  ' + d.startupError);
       if (d.turnError && (d.assignee !== focused || args[0] === 'status')) lines.push('  ' + d.turnError);
@@ -183,7 +220,10 @@ export function goalOverview(tasks:readonly Task[] = []) {
   const waiting=pending.filter(t=>t.status!=='running'&&!t.attention&&!['awaiting_human','needs_reconciliation'].includes(t.status));
   const attention=group.some(t=>t.attention)||pending.some(t=>['awaiting_human','needs_reconciliation'].includes(t.status));
   // Findings in the work handed out are for its owner to settle. The goal shows those of its own delivery.
-  const exceptions=outcome.assessment.some(v=>v!=='passed');
+  const acceptance=goalAcceptance(group);
+  const legacy=group.filter(t=>!t.parentTaskId&&t.status==='succeeded' && (t.assessment||t.deliveryState||t.implicit))
+    .map(assessmentView).filter(v=>v.attention).sort((a,b)=>Number(b.tone==='danger')-Number(a.tone==='danger'))[0];
+  const exceptions=acceptance?!['passed','ready'].includes(acceptance.state):!!legacy;
   const control=root.goalControl ?? {paused:false,revision:0};
   const paused=!!pending.length && control.paused;
   const runningMembers=control.running??[...new Set(active.map(t=>t.assignee))];
@@ -193,11 +233,13 @@ export function goalOverview(tasks:readonly Task[] = []) {
     root.goalIssue==='cancelled'||current.every(t=>t.status==='cancelled') ? '已取消' :
     outcome.failed ? '失败' : root.goalIssue==='planning_interrupted' ? '派单中断' :
     outcome.partial ? '部分交付' :
-    exceptions ? '已交付 · 验收有例外' : outcome.undelivered ? '已交付 · 必需子任务 '+outcome.undelivered+' 项未交付' : '已交付';
+    acceptance ? '已交付 · '+acceptanceLabel(acceptance) : legacy?'已交付 · '+legacy.label :
+    outcome.undelivered ? '已交付 · 必需子任务 '+outcome.undelivered+' 项未交付' : '已交付';
   const recent=current.filter(t=>finished(t)).sort((a,b)=>b.updatedAt-a.updatedAt);
   const highlights=[...new Set([...group.filter(t=>t.attention),...active,...pending,...recent.filter(t=>t.required && t.status==='failed'),
-    ...recent.filter(t=>t.assessment?.some(v=>v!=='passed')),...recent])].slice(0,5).map(t=>t.taskId);
-  return {waveId,rootId:root.taskId,label,paused,controlRevision:control.revision,
+    ...recent.filter(t=>(t.assessment||t.acceptance)&&assessmentView(t).attention),...recent])].slice(0,5).map(t=>t.taskId);
+  return {waveId,rootId:root.taskId,label,paused,controlRevision:control.revision,acceptance,
+    acceptanceLabel:acceptance?acceptanceLabel(acceptance):legacy?.label,undelivered:outcome.undelivered,
     capture:root.capture??group.find(t=>t.capture)?.capture,
     runningMembers,uncertainMembers,exceptions,open:!!pending.length,title:(root.goalTitle || root.title).replace(/\s+/g,' ').slice(0,120),
     started:group.reduce((v,t)=>Math.min(v,t.createdAt),root.createdAt),

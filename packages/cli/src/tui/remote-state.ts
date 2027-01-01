@@ -1,10 +1,11 @@
-import { deliveryLabel, taskLabel, type goalOverview } from './results.js';
+import { assessmentView, deliveryLabel, taskLabel, type goalOverview } from './results.js';
 import type { Task } from '@agora/protocol';
 import { randomUUID } from 'node:crypto';
 
 function displayRow(t:Task) {
   return t.deliveryState || t.status==='running' || (t.status === 'ready' && t.progress?.turns)
-    ? {...t, statusLabel:taskLabel(t), deliveryLabel:deliveryLabel(t) || undefined} : t;
+    ? {...t, statusLabel:taskLabel(t), deliveryLabel:deliveryLabel(t) || undefined,
+      ...(t.deliveryState && {assessmentView:assessmentView(t)})} : t;
 }
 const finished = new Set(['succeeded', 'failed', 'cancelled', 'timed_out']);
 const size = 200;

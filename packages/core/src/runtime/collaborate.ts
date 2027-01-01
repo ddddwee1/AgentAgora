@@ -9,11 +9,12 @@ import { findTargetTaskInvalidation, stopReason, visibleResults, waitsFor } from
 import { checkpoint, decideCheckpoint, dropCheckpoint, saveCheckpoint } from './checkpoints.js';
 import { requirement } from './resources.js';
 import { REPORT_LIMIT } from './delivery.js';
+import { bindChecks, planAcceptance, prepareDeferral, validateChecks } from './acceptance.js';
 
 /** The longest chain of work handed on. */
 const MAX_DEPTH = 8;
 
-const actions = ['invite','archive','report','pause','job','checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release'];
+const actions = ['invite','archive','plan','report','pause','job','checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release'];
 
 function names(input: unknown): string[] {
   if (!Array.isArray(input) || !input.length || input.some(x => typeof x !== 'string' || !x.trim()))
@@ -88,6 +89,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   const active = org.getActiveExecutionContextForAgent(actor.agentId);
   const parent = active && store.getTask(active.taskId);
   const action = String(args.action);
+  if ((action==='plan' && !active) || (args.criteria!==undefined && action!=='plan') ||
+    (args.checkIds!==undefined && (!active || !['delegate','review'].includes(action))) ||
+    (args.checks!==undefined && action!=='report') || (args.defer!==undefined && (action!=='blocked'||args.user!==true)))
+    invalid('INVALID_ARGUMENT','在执行中的根任务用 plan 约定清单，派单用 checkIds，报告用 checks，申请延期用 blocked 加 user:true');
   if (args.stopJobs!==undefined && (action!=='checkpoint' || typeof args.stopJobs!=='boolean'))
     invalid('INVALID_ARGUMENT','stopJobs 仅用于 checkpoint，值须为 true 或 false');
   if (!actions.includes(action)) invalid('INVALID_ACTION','未知协作操作，可用 '+actions.join('、'));
@@ -159,10 +164,12 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   }
   const { replayed, result } = store.executeIdempotentCommand({ actorKey, commandId, commandType: 'collaborate',
     payload: { ...args, attemptId: active.attemptId }, handler: () => {
+      if (action==='plan') return planAcceptance(store,parent,args,messageText(args));
       if (action==='report') {
         // The last word of a turn counts: a report replaces an earlier one, and progress saved in the turn.
         const key='submission:'+active.attemptId;
         const report=ReportSchema.parse(args);
+        if(report.checks) validateChecks(store,parent,report.checks);
         for (const ref of report.evidenceRefs??[]) {
           if(!visibleResults(store,parent,ref).length)deny('只能引用已授权的有效交付');
         }
@@ -201,6 +208,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         }
         const note = messageText(args);
         if (note.length > 2000) invalid('INVALID_ARGUMENT','请简述下一步或需要回答的问题');
+        if(args.defer!==undefined) prepareDeferral(store,parent,active.attemptId,args.defer);
+        else store.setSetting('deferDraft:'+active.attemptId,undefined);
         org.setNextTaskStep(active.attemptId, action, note, args.user === true, request);
         return {next:action === 'continue' ? '本轮结束后自动继续。' : parent.helper && args.user !== true ? '本轮结束后先请委派人解答，必要时再询问用户。' : '本轮结束后等待用户回答。'};
       }
@@ -313,6 +322,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
             background: true, ...(focus && {focusDir:focus}), ...(reviewOf && {reviewOf}), ...follow },
           assignee: m.agentId, repoWrite, required:args.required===true });
         if (previous) store.setSetting('previousDelivery:'+task.taskId,previous);
+        bindChecks(store,parent,task,args.checkIds);
         if (device) store.setSetting('resource:'+task.taskId,device);
         if (targetDir && (limits.scopeDir || targetDir !== rootDir)) store.setSetting('narrowScope:' + task.taskId, targetDir);
         return task;

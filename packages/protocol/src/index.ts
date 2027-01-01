@@ -1,4 +1,5 @@
 export * from './identity.js';
+export * from './acceptance.js';
 export * from './adapter.js';
 export * from './domain.js';
 export * from './config.js';

@@ -1,9 +1,10 @@
 import { nonempty, properties } from './shape.js';
 import { z } from 'zod';
 
-export const AssessmentSchema = z.enum(['passed','failed','unverified','deferred']);
-export type Assessment = z.infer<typeof AssessmentSchema>;
+import { AssessmentSchema, ChecksSchema } from './acceptance.js';
+export { AssessmentSchema, type Assessment } from './acceptance.js';
 export const ReportSchema = z.object({
+  checks: ChecksSchema.optional(),
   assessment: z.array(AssessmentSchema).nonempty().optional(),
   evidenceRefs:z.array(z.string().min(1)).optional(),
   files:z.array(z.string().min(1).max(1024).refine(path=>

@@ -43,6 +43,7 @@ type Action = {
   panel?: {taskId:string;before?:number};
   confirmStopped?: {taskId:string;ticket:string};
   reportTaskId?: string;
+  reportBefore?: number;
   /** Asks for the uncommitted changes in the directory. Older pages name the project. */
   changes?: boolean | string;
   library?: {id?: string; offset?: number; limit?: number; action?: string; scope?: string; tag?: string; query?: string; ref?: string};
@@ -565,7 +566,8 @@ export class RemoteSession {
       if (type === 'history' && typeof body.reportTaskId === 'string') {
         const taskId = body.reportTaskId;
         if (!state.tasks?.some(t => t.taskId === taskId)) throw new Error('任务不存在，请刷新');
-        const {report} = await this.client.request<{report: Parameters<typeof deliveryLabel>[0]}>('task.report', {workspaceId, taskId});
+        const {report} = await this.client.request<{report: Parameters<typeof deliveryLabel>[0]}>('task.report',
+          {workspaceId, taskId, ...(Number.isSafeInteger(body.reportBefore) && {before:body.reportBefore})});
         if (this.viewers.get(viewer) === view) this.reply(viewer, 'result', {id, ok: true, report: {...report, deliveryLabel:deliveryLabel(report)}});
         return;
       }

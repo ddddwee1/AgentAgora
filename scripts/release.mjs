@@ -46,10 +46,11 @@ try {
   copyFileSync('README.md', join(target, 'README.md'));
   mkdirSync(join(target, 'docs'));
   for (const guide of ['GUIDE.md', 'DEVELOPMENT.md', 'ARCHITECTURE.md', 'REMOTE-MULTIUSER.md', 'REMOTE-AGENTS.md',
-    'KNOWLEDGE.md', 'ROADMAP-0.45.md', 'ROADMAP-0.46.md']) {
+    'KNOWLEDGE.md', 'ROADMAP-0.45.md', 'ROADMAP-0.46.md', 'ROADMAP-0.51.md']) {
     copyFileSync(join('docs', guide), join(target, 'docs', guide));
   }
   cpSync('docs/examples/general', join(target, 'docs/examples/general'), { recursive: true });
+  copyFileSync('docs/examples/acceptance-0.51.mjs', join(target, 'docs/examples/acceptance-0.51.mjs'));
   copyFileSync('agora.config.yaml', join(target, 'agora.example.yaml'));
   for (const file of readdirSync('packages/cli/knowledge-ui')) {
     const path = join('knowledge-ui', file);

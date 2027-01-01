@@ -13,6 +13,7 @@ import {
 import { AgentPrincipalSchema } from './identity.js';
 import { EngineKindSchema } from './adapter.js';
 import { ProfilesSchema } from './config.js';
+import { GoalAcceptanceSchema } from './acceptance.js';
 
 export const ModelHoldSchema = z.object({
   agentId: z.string(),
@@ -149,6 +150,7 @@ export const WaveRunSummarySchema = z.object({
   pendingReconciliations: z.array(z.string()).default([]),
   modelRequests: z.array(ModelHoldSchema).optional(),
   assessment: TaskSchema.shape.assessment,
+  acceptance: GoalAcceptanceSchema.optional(),
   /** Required work handed out in the goal that ended without a delivery. Its owners settled it; the goal shows it. */
   undelivered: z.number().int().positive().optional(),
   totalTurnsUsed: z.number().int().nonnegative(),

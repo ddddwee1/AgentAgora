@@ -4,16 +4,51 @@ export function sectionOf(t) {
   if (t.attention || ['awaiting_human','needs_reconciliation'].includes(t.status)) return 'attention';
   if (t.status === 'cancelled') return 'closed';
   // Work handed out that stopped or came back with findings is for its owner to settle. Only a goal's own tasks ask the user.
-  if (['failed','timed_out'].includes(t.status) || t.assessment?.some(v => v !== 'passed')) return t.parentTaskId ? 'closed' : 'attention';
+  if (['failed','timed_out'].includes(t.status) || (t.assessmentView?.attention ?? t.assessment?.some(v => v !== 'passed'))) return t.parentTaskId ? 'closed' : 'attention';
   if (t.status === 'running') return 'running';
   return t.status === 'succeeded' ? 'closed' : 'waiting';
 }
 
 // Outcomes stay visible in history with their tone, but only open requests should summon the user.
 export function taskTone(t) {
+  if(t.status==='succeeded' && t.assessmentView) return t.assessmentView.tone;
   if (t.status === 'failed' || t.status === 'timed_out' || t.assessment?.includes('failed')) return 'danger';
   if (sectionOf(t) === 'running') return 'good';
   return sectionOf(t) === 'attention' || t.assessment?.some(v => v !== 'passed') ? 'warn' : '';
+}
+
+export const checkLabel = {passed:'通过',failed:'未通过',retest:'待复验',deferred:'用户同意延期',unverified:'待验证'};
+export const findingLabel = {open:'待修复',retest:'待复验',resolved:'已解决'};
+export function nextCheck(i) {
+  if (i.awaiting) return '等待用户决定';
+  if (i.decision) return i.decision.owner + ' · ' + i.decision.due;
+  if (i.state === 'passed') return i.verifier ? i.verifier + ' 已复验' : '证据已提交';
+  const open = i.findings.find(f=>f.state==='open');
+  if (open) return open.owner + ' · 修复后提交新版';
+  if (i.state === 'failed') return i.owner + ' · 核对未通过项';
+  if (i.state === 'retest') return i.owner + ' · 独立复验';
+  return i.owner + ' · ' + (i.environment ? '补充' + i.environment + '记录' : i.independent ? '独立验证' : '补充证据');
+}
+export function reportText(r) {
+  const sections=[r.evidence || ''];
+  const a=r.acceptance;
+  if(a) {
+    sections.push('## 逐项验收', '必验通过 '+a.passed+'/'+a.total+' · 未解决 '+a.open);
+    for(const i of a.items) {
+      sections.push('### '+i.id+' · '+i.title+' · '+(i.required?'必验':'建议')+' · '+checkLabel[i.state],
+        [i.method,i.owner,i.environment,i.candidate?.build,i.candidate?.ref,i.observed,i.verifier,i.proofRef,i.evidence,
+          nextCheck(i),i.decision?.reason].filter(Boolean).join(' · '));
+      for(const f of i.findings) sections.push([f.id,findingLabel[f.state],f.owner,f.steps,f.expected,f.actual,f.origin].join(' · '));
+    }
+    if(a.conflict) sections.push('自报结论与逐项验收不一致，请核对原文');
+    if(a.missing.length) sections.push('待落实的交付 '+a.missing.join('、'));
+    if(a.covered.length) sections.push('已由其他证据覆盖 '+a.covered.join('、'));
+  } else if(r.checkReceipt) sections.push(...r.checkReceipt.notes);
+  if(r.history?.events.length) {
+    sections.push('## 验收记录'+(r.history.before?'（本页）':''));
+    for(const e of r.history.events) sections.push(['记录 '+e.seq,new Date(e.at).toISOString(),e.actor,e.taskId,e.ref,...e.notes].filter(Boolean).join(' · '));
+  }
+  return sections.join('\n\n');
 }
 
 // A missing report belongs to the assignment. Resuming the whole goal leaves that assignment blocked.

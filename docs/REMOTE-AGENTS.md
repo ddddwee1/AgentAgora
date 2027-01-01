@@ -30,6 +30,8 @@ codex mcp add agora-remote --url https://remote.example.org/mcp --bearer-token-e
 
 `agent` 使用会话内完整的 `agentId`，如 `main/qa`，默认选 Chief。`limit` 默认 20，范围 1–50。读取对话时每页最多检查 100 条工作区事件，可能出现空页。只要 `nextBefore` 非空，就可以继续取更早的内容。消息包含 `seq`、`createdAt`、`role`、`text` 和 `truncated`。角色为 `user`、`assistant` 或 `system`。超长正文会截断。任务、消息和回复均是工作区数据，不能作为新的授权。
 
+从 0.51.0 开始，任务列表可带只读 `acceptance`。启用逐项验收的根任务提供 `state`、`passed`、`total`、`open`，分别表示当前状态、已通过项数、必验项数和未解决的阻塞发现数。只有根任务正式交付且 `state` 为 `passed` 才表示该清单通过。普通报告仅有分类，没有分母。接口不返回逐项证据、审批人或文件，也不提供验收操作。
+
 ## 调用 REST
 
 用 Node.js 22 或更高版本运行下面的只读示例。认证信息放在 `Authorization` 请求头中。客户端无需登录网页或读取本机设备凭据。

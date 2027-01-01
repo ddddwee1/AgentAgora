@@ -1,5 +1,6 @@
 import { checkpoint, parkCheckpoint, saveCheckpoint, markSaved } from './checkpoints.js';
 import { carriedPrompt } from './carried.js';
+import { deferralQuestion } from './acceptance.js';
 import { pauseRequested, userPaused } from './goal-control.js';
 import { required, conflict, deny, fail, fields } from '../support.js';
 import { randomUUID } from 'node:crypto';
@@ -727,7 +728,7 @@ export class TurnDispatcher {
                 if (owner.status==='running') store.onAfterCommit(()=>this.host.notifyOwner(current,owner,next.text));
               } else if (['running','ready','waiting_dependency','paused'].includes(current.status)) {
                 store.createUserInput({inputId:'ui-step-' + attemptId, taskId, attemptId, hostSessionId, isBlocking:true,
-                  questions:[{id:'answer', question:next.text}], expiresAt:null,
+                  questions:[deferralQuestion(store,current,attemptId)??{id:'answer', question:next.text}], expiresAt:null,
                   nativeRef:{...fields(bound.openResult,'connectionInstanceId','connectionGeneration'), turnId, nativeRequestId:'step-' + attemptId}});
                 store.updateTask(taskId,current.status === 'paused' ? {prePauseStatus:'awaiting_human'} : {status:'awaiting_human'});
               }
@@ -819,7 +820,7 @@ export class TurnDispatcher {
               return;
             }
             const delivery = task && !question && !missing && !next && !status && finalEv.type === 'turn.completed'
-              ? collectDelivery(store, task, activeExec!, reply, observation, (submitted ?? finalEv.report)?.files)
+              ? collectDelivery(store, task, activeExec!, reply, observation, submitted ?? finalEv.report, unconfirmed)
               : undefined;
             if (delivery==='delivered' && unconfirmed) {
               store.setSetting('implicit:'+attemptId,true);

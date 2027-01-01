@@ -231,8 +231,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
   const submitted=task && store.getSetting<import('@agora/protocol').Report & {text:string}>('submission:'+attemptId);
   const report=finalEv.type==='turn.completed' && (submitted ?? finalEv.report);
   const confirmed=!!report && !!(submitted?.text || (finalEv.type==='turn.completed' && finalEv.finalText.trim()));
-  const flags=new Set<Assessment>(report && report.assessment || []);
-  if (flags.size>1) flags.delete('passed');
+  const flags=new Set<Assessment>(report && (report.assessment ?? report.checks?.map(c=>c.outcome)) || []);
   const assessment=flags.size ? [...flags] : undefined;
   function persist(refusal?: Refusal) {
     if (task) {

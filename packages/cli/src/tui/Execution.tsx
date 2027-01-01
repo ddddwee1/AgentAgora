@@ -4,7 +4,7 @@ import {Box,Text,useInput} from 'ink';
 import type {Task} from '@agora/protocol';
 import type {TaskInspection} from '@agora/core';
 import {truncateToDisplayWidth as fit,wrapRows} from './text-width.js';
-import {taskLabel} from './results.js';
+import {acceptanceDetails, taskLabel} from './results.js';
 import type {BindMouse} from './mouse.js';
 
 export type ReadPanel=<T>(method:string,params:Record<string,unknown>)=>Promise<T>;
@@ -80,7 +80,7 @@ export function ExecutionPreview({task,width,rows,data,stale}:{task:Task;width:n
     (stale?'无新进展，尚无结束回执':taskLabel(task))+' · '+task.assignee+' · '+(task.activity?.phase??task.queueReason??''),
     task.steerPending?'插话送达待确认，避免重复发送。':'', task.turnError??'',
     task.waitsFor?.length?'等待  '+task.waitsFor.join('、'):'',
-    ...detailLines(data,false),task.summary??''].filter(Boolean);
+    ...acceptanceDetails(task),...detailLines(data,false),task.summary??''].filter(Boolean);
   return <Box width={width} height={rows} flexDirection="column" paddingLeft={2}>
     {lines.slice(0,rows).map((s,i)=><Text key={i} color={i===0?'cyan':undefined} bold={i===0} wrap="truncate-end">{fit(s!,width-3)}</Text>)}
   </Box>;

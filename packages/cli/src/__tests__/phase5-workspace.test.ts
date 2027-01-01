@@ -1171,16 +1171,16 @@ it('separates reviewer replies and delivery across task revisions', async () => 
   const report=async()=>await a.cli('status',parent.taskId);
   deliver(parent);
   const unverified=await report();
-  expect(commandReceipt(['status'],unverified.out)).toContain('已交付 · 未验证 · 未独立审核');
+  expect(commandReceipt(['status'],unverified.out)).toContain('已交付 · 待验证 · 未独立审核');
   deliver(child);
   const r=await report();
-  expect(commandReceipt(['status'],r.out)).toContain('未验证 · 收到 named 的评审意见');
+  expect(commandReceipt(['status'],r.out)).toContain('待验证 · 收到 named 的评审意见');
   const updated=store.updateTask(parent.taskId,{status:'ready',bumpRevision:true});
   expect((await report()).code).not.toBe(0);
   deliver(updated);
   const last=await report();
   // The reply was about the earlier revision.
-  expect(commandReceipt(['status'],last.out)).toContain('已交付 · 未验证 · 未独立审核');
+  expect(commandReceipt(['status'],last.out)).toContain('已交付 · 待验证 · 未独立审核');
 });
 
 it.each([false,true])('wakes only for an unseen fast required result (inline pickup %s)', async pickedUp=>{
@@ -1666,7 +1666,7 @@ it('delivers a mixed outcome exactly once and strips the split marker',async()=>
   })]);
   await a.restart();
   const [task]=a.org.buildWorkspaceSnapshot().tasks;
-  expect(taskLabel(task!)).toBe('交付有例外');
+  expect(taskLabel(task!)).toBe('已交付 · 验收未通过');
   expect(task!.assessment).toEqual(['failed','unverified','deferred']);
 });
 

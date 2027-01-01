@@ -33,6 +33,7 @@ export interface DockUserInputItem {
   readonly inputId: string;
   readonly taskId: string;
   readonly summary: string;
+  readonly choices?: string[];
   readonly receivedAtMs: number;
 }
 
@@ -116,6 +117,11 @@ export interface TuiStreamStoreOptions {
 function firstQuestion(questions: unknown): unknown {
   const first: unknown = Array.isArray(questions) ? questions[0] : null;
   return first && typeof first === 'object' && 'question' in first ? first.question : undefined;
+}
+function answerChoices(questions:unknown) {
+  if(!Array.isArray(questions)||questions.length!==1||!Array.isArray(questions[0]?.options))return;
+  const labels=questions[0].options.map((o:{label?:unknown})=>o?.label);
+  if(labels.length===2 && /^同意延期 [\w-]+$/.test(labels[0]) && labels[1]==='继续验证')return labels;
 }
 
 function agentIdFromHostSession(hostSessionId: string): string {
@@ -248,7 +254,7 @@ export class TuiStreamStore {
     for (const { inputId, taskId, status, isBlocking, questions } of snapshot.userInputs) {
       if (status !== 'pending' || !isBlocking) continue;
       const summary = String(firstQuestion(questions) ?? inputId);
-      this.pendingUserInputs.set(inputId, { inputId, taskId, summary, receivedAtMs: performance.now() });
+      this.pendingUserInputs.set(inputId, { inputId, taskId, summary, choices:answerChoices(questions),receivedAtMs: performance.now() });
     }
   }
 
@@ -355,7 +361,7 @@ export class TuiStreamStore {
         const question = firstQuestion(p.questions);
         const summary = typeof p.summary === 'string' && p.summary.trim() ? p.summary
           : typeof question === 'string' ? question : 'Human input required';
-        this.pendingUserInputs.set(inputId, { inputId, taskId: String(p.taskId ?? ''), summary, receivedAtMs: performance.now() });
+        this.pendingUserInputs.set(inputId, { inputId, taskId: String(p.taskId ?? ''), summary, choices:answerChoices(p.questions), receivedAtMs: performance.now() });
       } else if (String(p.inputId ?? '')) this.pendingUserInputs.delete(String(p.inputId));
       this.scheduler = { ...this.scheduler, pendingUserInputs: this.pendingUserInputs.size };
       return this.emitPriority();

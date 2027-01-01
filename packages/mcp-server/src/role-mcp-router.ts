@@ -1,4 +1,4 @@
-import { goalStatus, hasExchange } from '@agora/core';
+import { acceptanceContext, goalStatus, hasExchange } from '@agora/core';
 import { createHash, randomUUID } from 'node:crypto';
 import type { AgentPrincipal } from '@agora/protocol';
 import { formatAgentActorKey, ModelChoiceSchema, ModelScopeSchema } from '@agora/protocol';
@@ -51,11 +51,15 @@ function goalPage(org:AgoraOrchestrator,args:Record<string,unknown>) {
     if (includeEnded) selected.push(...finished.reverse());
     const paused=new Map(pausedTasks.map(t=>[t.taskId,t]));
     const from=waveId?offset:0;
-    const rows=selected.slice(from,from+(waveId?limit:40)).map(t=>({
-      taskId:t.taskId,member:t.assignee,status:t.status,revision:t.revision,
-      ...(!ids.has(t.taskId) && {...paused.get(t.taskId),resources:resources.get(t.taskId)??[],
-        lastActivityAt:store.activity.get(t.taskId)?.at??t.updatedAt}),
-    }));
+    const rows=selected.slice(from,from+(waveId?limit:40)).map(t=>{
+      const a=!t.helper && acceptanceContext(store,t);
+      return {
+        taskId:t.taskId,member:t.assignee,status:t.status,revision:t.revision,
+        ...(a && {acceptance:{state:a.state,passed:a.passed,total:a.total,open:a.open}}),
+        ...(!ids.has(t.taskId) && {...paused.get(t.taskId),resources:resources.get(t.taskId)??[],
+          lastActivityAt:store.activity.get(t.taskId)?.at??t.updatedAt}),
+      };
+    });
     const goal={...g,...(includeEnded && {ended}),taskCount:tasks.length,endedTaskCount:finished.length,
       succeededCount:finished.filter(t=>t.status==='succeeded').length,
       failedCount:finished.filter(t=>t.status==='failed'||t.status==='timed_out').length,
@@ -191,7 +195,7 @@ export class RoleScopedMcpRouter {
           const page=(total:number)=>paged?{offset,total,...(offset+limit<total&&{nextOffset:offset+limit})}:{};
           if (view==='assignment' && task) {
             const body=task.acceptanceCriteria;
-            return {taskId:task.taskId,title:task.title,revision:task.revision,
+            return {taskId:task.taskId,title:task.title,revision:task.revision,acceptance:acceptanceContext(store,task),
               acceptanceCriteria:paged?body.slice(offset,offset+limit):body,...page(body.length)};
           }
           if (view === 'results') {
@@ -210,14 +214,21 @@ export class RoleScopedMcpRouter {
             throw new PolicyForbiddenError('该引用不可读或已失效。请用 view=results 查询。可用引用 '+JSON.stringify(refs));
           }
           const body = result.evidence ?? '';
+          // Only after verifying this exact report, include its own root receipt.
+          // Following up grants no access to unrelated task histories.
+          const delivered=store.getTask(result.taskId);
+          const receipt=delivered && !delivered.helper && acceptanceContext(store,delivered);
+          const acceptance=receipt && receipt.final?{state:receipt.state,total:receipt.total,passed:receipt.passed,
+            open:receipt.open,items:receipt.items.map(i=>({id:i.id,title:i.title,state:i.state,build:i.candidate?.build,
+              ...(i.decision && {due:i.decision.due,owner:i.decision.owner})}))}:undefined;
           // A long report comes a page at a time, unless the reader asks for more.
           if (!paged && body.length <= REPORT_PAGE) {
             if (execution) org.noteReportRead(execution.attemptId,ref!);
-            return result;
+            return acceptance?{...result,acceptance}:result;
           }
           const size = paged ? limit : REPORT_PAGE;
           if (execution) org.noteReportRead(execution.attemptId,ref!,{offset,limit:size,total:body.length});
-          return {...result,offset,total:body.length,...(offset+size<body.length && {nextOffset:offset+size}),
+          return {...result,...(acceptance && {acceptance}),offset,total:body.length,...(offset+size<body.length && {nextOffset:offset+size}),
             evidence:body.slice(offset,offset+size)};
         }
         if (view === 'roster') {

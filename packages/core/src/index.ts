@@ -1,6 +1,7 @@
 export * as remoteBinding from './remote-binding.js';
 export * from './errors.js';
 export * from './clock.js';
+export { acceptanceHistory, acceptanceContext, acceptanceLines, checkNames } from './runtime/acceptance.js';
 export * from './store/state-store.js';
 export * from './policy/policy-gate.js';
 export * from './locks/directory-write-lock.js';

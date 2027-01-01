@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { join, relative } from 'node:path';
-import type { ToolActivity } from '@agora/protocol';
+import type { Report, ToolActivity } from '@agora/protocol';
+import { settleAcceptance } from './acceptance.js';
 import { clippedReply, type StoredTask, type WorkspaceStateStore } from '../store/state-store.js';
 import { gitRead, observeCheckout } from '../git/git.js';
 import type { ActiveTaskExecution } from './sessions.js';
@@ -23,7 +24,7 @@ export async function observeDelivery(dir: string, exec: ActiveTaskExecution) {
 export const REPORT_LIMIT = 128 * 1024;
 
 export function collectDelivery(store: WorkspaceStateStore, task: StoredTask, exec: ActiveTaskExecution,
-  answer: string | undefined, observation: Awaited<ReturnType<typeof observeDelivery>>, declared: string[] = []) {
+  answer: string | undefined, observation: Awaited<ReturnType<typeof observeDelivery>>, report: Report | undefined, implicit: boolean) {
   const live = task.status === 'running' || (task.status === 'paused' && task.prePauseStatus === 'running');
   if (!live || store.listWaitGroups({taskId: task.taskId}).some(g => g.taskRevision === task.revision && g.status === 'collecting') ||
       store.listUserInputs({taskId: task.taskId, status: 'pending'}).some(u => u.isBlocking)) return;
@@ -50,9 +51,10 @@ export function collectDelivery(store: WorkspaceStateStore, task: StoredTask, ex
   // cannot inherit the previous attempt's output list.
   const dir = exec.targetDir;
   const observed = dir ? (observation?.details ?? []).map(name => relative(store.project.rootDir, join(dir, name))) : [];
-  const files = [...new Set([...declared, ...observed])].filter(name => name.length <= 1024 && !name.startsWith('../')).slice(0, 250);
+  const files = [...new Set([...(report?.files ?? []), ...observed])].filter(name => name.length <= 1024 && !name.startsWith('../')).slice(0, 250);
   if (files.length) store.setSetting('outputFiles:' + candidate.artifactId, files);
   store.markArtifactDelivered(candidate.artifactId);
+  settleAcceptance(store,task,candidate,report,implicit);
   store.updateTask(task.taskId, { status: 'succeeded', prePauseStatus:null, pausedAt:null });
   store.setSetting('userPaused:'+task.taskId,undefined);
   return 'delivered';

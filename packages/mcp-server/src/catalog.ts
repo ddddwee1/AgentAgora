@@ -69,7 +69,18 @@ function board(saveDocument?:boolean, share=false) {
       offset:'integer',limit:'integer'},['action']);
 }
 
-const reportFields={assessment:strings,evidenceRefs:strings,files:strings};
+const str={type:'string'};
+const record=(properties:Record<string,unknown>,required:string[])=>({type:'object',additionalProperties:false,properties,required});
+const rows=(properties:Record<string,unknown>,required:string[])=>({type:'array',minItems:1,items:record(properties,required)});
+const reportFields={
+  assessment:strings,evidenceRefs:strings,files:strings,checkIds:strings,expectedSeq:'integer',
+  criteria:rows({id:str,title:str,owner:str,method:str,environment:str,independent:{type:'boolean'},required:{type:'boolean'}},
+    ['id','title','owner','method']),
+  checks:rows({id:str,outcome:choices('passed','failed','unverified','deferred'),evidence:str,build:str,environment:str,
+    findings:rows({steps:str,expected:str,actual:str},['steps','expected','actual']),addresses:strings,resolves:strings},
+    ['id','outcome','evidence']),
+  defer:record({id:str,reason:str,owner:str,due:str},['id','reason','owner','due']),
+};
 // Outside a task a member still answers a handoff, goes on with work it saved, and looks after its running job.
 const between=['accept','decline','resume','checkpoint','job'];
 const betweenText='accept、decline 传 taskIds 单项、checkpointId 和 text，决定是否接手移交。resume 同样传参，继续自己保存了进度的任务。'+
@@ -80,7 +91,7 @@ function collaboration(role:AgentRole, running:boolean, opinion=false, repoWrite
   const canWrite=!opinion && repoWrite;
   const localJob=!opinion || !repoWrite;
   const chief = role==='chief';
-  const actions = running ? ['invite','report',...(localJob?['job']:[]),'checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release',...(chief?['pause']:[])] :
+  const actions = running ? ['invite','plan','report',...(localJob?['job']:[]),'checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release',...(chief?['pause']:[])] :
     !chief && chat ? ['delegate','message',...between] : ['review','delegate','message',...(chat?['invite','archive','pause',...between]:[])];
   if (!chief && !running) return tool('agora_collaborate',
     'delegate 传 agent=你自己的名字和 text，把需要较长时间或改仓库的工作交给自己，随即结束本轮。接着做自己以前的交付时加 followUp=旧 taskId。'+messageHelp+
@@ -89,6 +100,7 @@ function collaboration(role:AgentRole, running:boolean, opinion=false, repoWrite
       ...(chat && {followUp:{type:'string',description:'接着做自己以前的一份有效交付'}}),
       ...devices,repoWrite:{type:'boolean',description:'false 使用临时目录'}},['action']);
   return tool('agora_collaborate',
+    (running?'复杂验收可由根任务 plan 传 text 和 criteria，默认必验，independent 要求独立评审。追加传完整清单和 expectedSeq。派单用 checkIds，复验用 reviewOf 和 checkIds。report.checks 传实测 build、environment、evidence。评审失败用 findings，修复或再次失败用 addresses，复验通过用 resolves。申请延期用 blocked、user:true 和 defer。':'')+
     (running ? 'report 提交 text 正文（上限 128 KiB）、assessment 结论数组、可选 evidenceRefs 和工作区相对产物路径 files，同一轮再交以最后一次为准，未完成时用 continue 或 blocked。review 复审，delegate 派单。默认不阻塞，required:true 将每个结果列为必需，wait 仅支持 any，传多个 taskIds 或省略以等自己派出的未收结果。任一有结果立即返回或唤醒一次。其余任务继续运行，需要时再次 wait。reviewOf 仅引用本目标内另一成员的交付。continue 续跑，blocked 求助，user:true 问用户。message 传 agent 留言，加 taskIds 回答成员的求助。claim 传 resource 别名，冲突可 continue 带资源和 text 排队，release 提前释放。' :
       'review 征求意见，答复收齐后自动接回你，继续完成原请求。delegate 派单，或传 agent=chief 自己执行。') +
     (chief && (running || chat)?'用户在本轮明确要求暂停时先查询 goals，pause 传 waveId，部分收尾可加 taskIds。':'')+

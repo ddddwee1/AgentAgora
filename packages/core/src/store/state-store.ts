@@ -129,8 +129,16 @@ export class WorkspaceStateStore extends SqlStore {
   deliveryFacts(tasks: StoredTask[], waveId?: string) {
     const byId = new Map(tasks.map(t => [t.taskId, t]));
     const facts = new Map<string,DeliveryFacts>();
-    for (const t of tasks) facts.set(t.taskId, t.helper ? {requestedBy:byId.get(t.helper.parent)?.assignee} : {});
+    for (const t of tasks) facts.set(t.taskId, t.helper ? {requestedBy:byId.get(t.helper.parent)?.assignee,workKind:t.helper.action} : {});
+    // Bulk-read the small current projections, never the event history or report bodies.
+    for (const row of this.db.prepare(`SELECT t.task_id,s.value FROM tasks t JOIN workspace_settings s
+      ON s.workspace_id=t.workspace_id AND s.key='acceptance:'||t.task_id||':'||t.revision
+      WHERE t.workspace_id=? ${waveId?'AND t.wave_id=?':''}`).iterate(this.workspaceId,...(waveId?[waveId]:[]))) {
+      const entry=facts.get(String(row.task_id));
+      if(entry) entry.acceptance=JSON.parse(String(row.value));
+    }
     const rows = this.db.prepare(`SELECT a.task_id, a.artifact_id, a.verdict, substr(a.evidence,1,180) AS summary,
+        (SELECT value FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='checkReceipt:' || a.artifact_id) AS receipt,
         (SELECT value FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='assessment:' || a.attempt_id) AS assessment,
         EXISTS(SELECT 1 FROM workspace_settings WHERE workspace_id=t.workspace_id AND key='implicit:' || a.attempt_id) AS implicit
       FROM artifacts a JOIN tasks t ON a.task_id=t.task_id AND a.workspace_id=t.workspace_id
@@ -141,6 +149,13 @@ export class WorkspaceStateStore extends SqlStore {
       const entry = facts.get(String(row.task_id));
       if (!entry) continue;
       entry.artifactId = String(row.artifact_id);
+      if(row.receipt){
+        const receipt=JSON.parse(String(row.receipt)) as NonNullable<Task['checkReceipt']>;
+        const root=facts.get(receipt.rootId)?.acceptance;
+        if(root && root.revision===receipt.revision)
+          receipt.open=receipt.open.filter(id=>root.items.some(i=>i.findings.some(f=>f.id===id&&f.state!=='resolved')));
+        entry.checkReceipt=receipt;
+      }
       if(row.summary)entry.summary=String(row.summary);
       entry.assessment = row.assessment ? JSON.parse(String(row.assessment)) : undefined;
       entry.implicit=row.implicit ? true : undefined;

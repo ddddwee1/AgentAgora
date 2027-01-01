@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { AgoraDaemonClient } from '@agora/daemon';
 import type { TuiViewState } from './stream-store.js';
 import { conversationRecords, frameText } from './history.js';
+import { assessmentView } from './results.js';
 
 export interface ExternalRequest {
   id: string;
@@ -31,8 +32,12 @@ export async function externalRequest(
   if (method === 'tasks') {
     const end = Math.max(0, tasks.length - offset);
     const rows = tasks.slice(Math.max(0, end - limit), end).reverse().map(
-      ({ taskId, waveId, title, assignee, status, deliveryState, createdAt, updatedAt }) =>
-        ({ taskId, waveId, title: title.slice(0, 1024), assignee, status, deliveryState, createdAt, updatedAt }));
+      t => {
+        const { taskId, waveId, title, assignee, status, deliveryState, createdAt, updatedAt, acceptance:a }=t;
+        return { taskId, waveId, title: title.slice(0, 1024), assignee, status, deliveryState, createdAt, updatedAt,
+          ...(a ? {acceptance:{state:a.state,passed:a.passed,total:a.total,open:a.open}} :
+            deliveryState ? {acceptance:{state:assessmentView(t).state}} : {}) };
+      });
     return reply(200, { tasks: rows, total: tasks.length, nextOffset: end > limit ? offset + limit : null });
   }
   const agent = params.agent ?? orgNodes.find(n => n.role === 'chief')?.agentId ?? 'chief';

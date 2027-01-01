@@ -311,6 +311,7 @@ export class SessionRegistry {
         '本轮仅协调，不写仓库。可以委派写入，亲自改仓时用 continue 加 repoWrite:true 切换下一轮，汇总用 false。',
       scratch && '当前目录是本任务专属临时目录，脚本与构建放在这里，任务结束自动清理。源码根目录 ' + JSON.stringify(source) + ' 只供查阅，项目约定见其中的 AGENTS.md 或 CLAUDE.md。可按用户授权执行远端操作。不得修改本地项目、提交、推送或向下授予仓库写权限。',
       contextTaskId && '分工只写目标、范围、验收和材料引用。实现者可直接邀同伴 review，发现问题用 message 尽早反馈，修复后用 followUp 指向上次任务复核增量，分歧才请负责人裁决。复用可核实的构建和测量，先小样对照，再完整验收。部分克隆先用 git --no-lazy-fetch show --no-patch 核对提交摘要，按需获取差异。长命令合批，避免轮询。交付先简述结论、变更、证据与遗留问题，长报告按需引用。',
+      contextTaskId && '有多项明确要求时根任务可用 plan 传 text 和 criteria 约定清单，派单指定 checkIds。需要复验的项目用 reviewOf 绑定交付。验证对象用实际提交号或构建摘要，记录环境和结果。验收缺口由负责人决定补做、复验或如实报告，申请延期用 blocked 加 user:true 和 defer。不得自行降低必验要求。',
       contextTaskId && '完成工作后用 agora_collaborate 的 report 提交 text 正文，assessment 数组填写 passed、failed、unverified 或 deferred，evidenceRefs 可引用可读的报告。交付文件时用 files 数组列出工作区根目录下的相对文件路径，便于用户下载。进度、暂停和问题无需交付。',
       task &&
         '需要报告可用 agora_board(write,artifact=文件名.md,text=正文)，由框架单独保存。非 Git 文件用 file 和 versionRef 共享，接收方查 results。',

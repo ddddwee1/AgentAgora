@@ -29,6 +29,7 @@ function line(type:string, data:Record<string,unknown>, local:boolean) {
     case 'resource.assigned':return '已分配 · '+String(data.names);
     case 'task.updated': return '任务状态 · '+labelOf(data.status);
     case 'task.submitted': return '已提交成果，等待结算';
+    case 'task.acceptance': return '验收记录 #'+data.seq+' · 修订 '+data.revision;
     case 'task.engine_retry': return '引擎暂时不可用，自动重试一次';
     case 'task.helper_interrupted': return '直接委派未交付，已交给 Chief';
     case 'turn.tool_completed': {

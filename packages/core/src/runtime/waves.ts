@@ -1,5 +1,6 @@
 import type { PreviousDelivery } from '../store/dependencies.js';
 import { userPaused } from './goal-control.js';
+import { acceptanceContext } from './acceptance.js';
 import { libraryHint } from '../library.js';
 import { givesOpinion } from './write-scope.js';
 import { required } from '../support.js';
@@ -334,6 +335,16 @@ export class WaveDriver {
     const helper = task.helper;
     const {store}=this.context.host;
     const previousDelivery=store.getSetting<PreviousDelivery>('previousDelivery:'+task.taskId);
+    const acceptance=acceptanceContext(store,task);
+    if (acceptance) {
+      const {seq,items}=acceptance;
+      prompt+=' | 验收清单 '+JSON.stringify({seq,items:items.map(i=>({id:i.id,title:i.title,owner:i.owner,required:i.required,
+        method:i.method,environment:i.environment,independent:i.independent,state:i.state,build:i.candidate?.build,
+        problems:i.findings.filter(f=>f.state!=='resolved').map(f=>[f.id,f.state,f.actual])}))}).slice(0,4500)+
+        '。用 agora_context(view="assignment") 核对全清单。'+(helper?
+          'report 用 checks 逐项写实测版本、环境和证据。修复用 addresses，独立复验通过用 resolves，未实测填 unverified。':
+          '核对缺口，决定修复、独立复验、申请延期或如实交付。已解决项不重复派单。汇总已有证据时直接 report，不重写 checks。');
+    }
     if (previousDelivery) {
       const previous=store.getTask(previousDelivery.taskId);
       const report=previous && visibleResults(store,task,previousDelivery.evidenceRef)[0];

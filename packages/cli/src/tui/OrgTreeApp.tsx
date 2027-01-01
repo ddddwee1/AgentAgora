@@ -7,7 +7,7 @@ import { Box, Text, useApp, useInput, usePaste, useWindowSize } from 'ink';
 import { inProgress, type Handoff } from '../upgrade/state.js';
 import { pairComputer, type PairStep } from '../remote-pair.js';
 import { remoteLabels, type RemoteSession } from './remote.js';
-import { deliveryLabel, presetLabel, taskLabel, goalTime } from './results.js';
+import { acceptanceDetails, assessmentView, deliveryLabel, presetLabel, taskLabel, goalTime } from './results.js';
 import { chatProgress, type OrgTreeNode, type TuiStreamStore, type TuiViewState } from './stream-store.js';
 import { displayWidth, truncateToDisplayWidth as fit, wrapRows } from './text-width.js';
 import { draftLine, useComposer, type Intent } from './composer.js';
@@ -239,6 +239,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     (goal.paused&&goal.active?'仍在执行 '+goal.runningMembers.map(who).join('、')+' · ':'')+
     '已交付 '+goal.delivered+'/'+goal.total+' · 活跃 '+goal.active+'/'+goal.members+
       ' · 等待 '+goal.waiting+' · '+goalTime(goal,tasks,state.activity,now),
+    ...(goal.open && goal.acceptanceLabel?[goal.acceptanceLabel]:[]),
     ...(goal.capture&&height>=7?[captureLabel(goal.capture)]:[]),
   ] : [];
   const historyRows=panel==='tasks'&&split&&panelRequest ? Math.min(6,Math.floor(height/3)) : 0;
@@ -282,6 +283,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   ] : task ? [
     task.title,
     '状态  ' + taskLabel(task) + ' · ' + who(task.assignee),
+    ...acceptanceDetails(task),
     ...(capture?[captureLabel(capture),...lessons.map((l,i)=>
       (l===chosenLesson?'› ':'  ')+(i+1)+'. '+(l.title??'原修订已变化')+' · '+l.taskId+' · '+(l.publication==='published'?'已分享':l.publication?'本机核对':'本机稿')),
       ...(chosenLesson?['K 切换条目 · E 查看依据'+(chosenLesson.title?' · V 查看正文':'')+(chosenLesson.canShare?' · S 分享':'')]:[])]:[]),
@@ -447,7 +449,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       if (input==='V' && chosenLesson.title) {submit('/kb show '+chosenLesson.id,focus);return;}
       if (input==='S' && chosenLesson.canShare) {begin('command','/kb push '+chosenLesson.id+' --expected '+chosenLesson.rev);return;}
     }
-    if (task?.deliveryState && key.return) { submit('/status ' + task.taskId, focus); return; }
+    if ((task?.deliveryState || task?.acceptance) && key.return) { submit('/status ' + task.taskId, focus); return; }
     if (panel === 'model' && member && key.return) { pickMember(); return; }
     if (panel === 'tasks' && (key.upArrow || key.downArrow || input === 'k' || input === 'j')) {
       choose(key.upArrow || input === 'k' ? -1 : 1);
@@ -543,7 +545,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
           </>}
         </Box>}
         {task && <Box height={1} columnGap={2}>
-          {task.deliveryState && button('Enter 查看交付', () => submit('/status ' + task.taskId, focus))}
+          {(task.deliveryState || task.acceptance) && button('Enter 查看交付', () => submit('/status ' + task.taskId, focus))}
           {chosenLesson && button('K 切换条目',()=>setLessonIndex(i=>(i+1)%lessons.length))}
           {chosenLesson?.title && button('V 查看正文',()=>submit('/kb show '+chosenLesson.id,focus))}
           {chosenLesson && button('E 依据',()=>submit('/status '+chosenLesson.taskId,focus))}
@@ -566,7 +568,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       <Box height={listHeight}>
         <Box width={split?Math.floor(width*0.49):width} flexDirection="column">
           {visibleTasks.slice(offset,offset+listHeight).map(t => {
-            const tone=t.attention||quiet(t)?'yellow':t.status==='succeeded'?'green':t.status==='running'?'cyan':t.status==='failed'?'red':'yellow';
+            const tone=t.attention||quiet(t)?'yellow':t.status==='succeeded'?
+              ({good:'green',warn:'yellow',danger:'red'}[assessmentView(t).tone]):t.status==='running'?'cyan':t.status==='failed'?'red':'yellow';
             const on=visibleTasks[chosen]===t;
             const indent=Math.min(6,depth.get(t.taskId)??0);
             return item(t.taskId,()=>{setPicked(t.taskId);openTask(t.taskId);},

@@ -146,3 +146,21 @@ test('a message just sent shows until the transcript holds the same words once m
   // The transcript keeps only its newest lines. The earlier one has gone, and the new one alone is not proof of more.
   assert.deepEqual(unseen(['› 继续'], [sent(0)]), []);
 });
+
+test('shows the current outcome separately from a review and exports the decision in Markdown',async()=>{
+  const {reportText,nextCheck}=await import('../public/work.js');
+  const review={status:'succeeded',parentTaskId:'a',assessment:['failed'],assessmentView:{tone:'good',attention:false}};
+  assert.equal(sectionOf(review),'closed');
+  assert.equal(taskTone(review),'good');
+  const t={status:'succeeded',assessment:['passed'],assessmentView:{tone:'danger',attention:true}};
+  assert.equal(sectionOf(t),'attention');
+  assert.equal(taskTone(t),'danger');
+  const decision={owner:'qa',due:'下次发布前',reason:'暂无真机'};
+  const item={id:'C3',title:'下载',state:'deferred',owner:'qa',required:true,decision,findings:[]};
+  assert.equal(nextCheck(item),'qa · 下次发布前');
+  const evidence='原始报告';
+  assert.equal(reportText({evidence}),evidence);
+  const md=reportText({evidence,acceptance:{total:3,passed:2,open:0,missing:[],covered:[],items:[item]},
+    history:{events:[{seq:1,at:0,actor:'qa',notes:['F1 已解决']}]}});
+  for (const label of [evidence,'必验通过 2/3','用户同意延期','暂无真机','下次发布前','F1 已解决'])assert.ok(md.includes(label));
+});

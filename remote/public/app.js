@@ -2,6 +2,7 @@ import { executionTree, riskLabel, chatLayout, goalParts, goalWork, modelLoad, o
 import { activityInfo, ago, compact, messageTime, span, toolInfo, toolSummary } from './format.js';
 import { show } from './show.js';
 import { createFileBrowser, saveReport } from './files.js';
+import { checkLabel, findingLabel, nextCheck, reportText } from './work.js';
 import { chooseSession, stateReceiver } from './sync.js';
 import { bindEditor, chatDestination, completing, onlyReads, search, tidy } from './composer.js';
 import { createOutbox, setLoginScope } from './outbox.js';
@@ -1079,7 +1080,7 @@ function showLiveWork(work) {
     parts.push(keyed('requests', button(requests.length + label, () => requests.length === 1 ? openRequest(requests[0]) : showTasks('attention'), 'warn')));
   } else if (issues.length) {
     const failed = issues.some((t) => taskTone(t) === 'danger');
-    parts.push(keyed('issues', button(issues.length + ' 项有例外', () => showTasks('attention'), failed ? 'danger' : 'warn')));
+    parts.push(keyed('issues', button(issues.length + ' 项待核对', () => showTasks('attention'), failed ? 'danger' : 'warn')));
   }
   const live = !parts.length && Object.keys(state.activity ?? {}).find((id) => nodeFor(id));
   if (live) parts.push(keyed('member', pressable('shortLive', () => selectAgent(live), spinner(), name(live) + ' · ' + state.activity[live].phase)));
@@ -1136,6 +1137,7 @@ function goalCard(g, tasks, work) {
     div('goalHead', tag(g.label, tone), gap(), el('small', '', '用时 ' + span((g.open ? Date.now() : g.updated) - g.started))),
     root ? button(g.title, () => openTask(root), 'goalTitle') : el('h3', 'goalTitle', g.title),
     ...goalBar(goalParts(g, work)),
+    g.open && g.acceptanceLabel && el('small','',g.acceptanceLabel),
     div('goalFoot', g.open && el('small', '', ago(at) + '更新'), gap(), cancelGoalButton(g, 'link danger'), button('全部任务 ›', () => showTasks(), 'link'))));
 }
 function workLink(t) {
@@ -1314,14 +1316,41 @@ let taskScope, taskFilter = 'all';
 // Goals that the user folded or unfolded against the rule, by goal and filter.
 const folds = new Map();
 let requestedReport;
-function showReport(task, back) {
+function showReport(task, back, reportBefore) {
   const id = crypto.randomUUID();
-  if (send('history', { id, reportTaskId: task.taskId })) requestedReport = { id, back };
+  if (send('history', { id, reportTaskId: task.taskId, reportBefore })) requestedReport = { id, back };
+}
+function acceptancePanel(t) {
+  const a=t.acceptance;
+  if (!a) return t.checkReceipt?.notes?.length ? keyed('checks',div('checkNotes',...t.checkReceipt.notes.map(n=>p(n)))) : undefined;
+  const line=(label,text)=>text && div('checkData',el('small','muted',label),el('span','',text));
+  const tone=state=>state==='passed'||state==='resolved'?'good':state==='failed'||state==='open'?'danger':'warn';
+  return keyed('checks',el('section','checkPanel',
+    div('checkHead',el('h3','','逐项验收'),el('b','','必验通过 '+a.passed+'/'+a.total),
+      a.open>0 && tag('未解决 '+a.open,'warn')),
+    a.conflict && p('自报结论与逐项记录不一致，请核对原文。','warn'),
+    line('待落实',a.missing.join('、')),line('已覆盖',a.covered.join('、')),
+    ...a.items.map(i=>keyed(i.id,el('details','checkItemDetail',
+      el('summary','',icon('next'),div('checkTitle',el('b','',i.id+' · '+i.title+(i.required?'':'（建议）')),
+        el('small','muted',nextCheck(i))),tag(i.awaiting?'待决定':checkLabel[i.state],tone(i.state))),
+      div('checkDataList',
+        line('负责人',i.owner),line('方法',[i.method,i.environment,i.independent&&'独立评审'].filter(Boolean).join(' · ')),
+        line('被测版本',i.candidate && [i.candidate.build,i.candidate.ref,i.candidate.author].join(' · ')),
+        line('实测环境',i.observed),line('证据',i.evidence),line('复验者',i.verifier),line('报告',i.proofRef),
+        line('延期',i.decision && [i.decision.reason,i.decision.owner,i.decision.due].join(' · ')),
+        ...i.findings.map(f=>keyed(f.id,div('checkFinding',
+          div('row',el('b','',f.id),tag(findingLabel[f.state],tone(f.state)),el('small','',f.owner)),
+          line('复现',f.steps),line('期望',f.expected),line('实测',f.actual),line('初审',f.origin))))))))));
 }
 function reportPage(r, back) {
   openPage({ title: '任务交付', cls: 'sheet', back, body: [
-    div('actions', taskOutputs(taskById(r.taskId)), r.evidence && button('下载报告', () => saveReport(r), 'secondary', 'download')),
-    p([r.assignee && name(r.assignee), r.version].filter(Boolean).join(' · '), 'muted'), r.deliveryLabel && p(r.deliveryLabel), markdown(r.evidence || '暂无正文', true)] });
+    div('actions', taskOutputs(taskById(r.taskId)), r.evidence && button('下载报告', () => saveReport({...r,evidence:reportText(r)}), 'secondary', 'download')),
+    p([r.assignee && name(r.assignee), r.version].filter(Boolean).join(' · '), 'muted'), r.deliveryLabel && p(r.deliveryLabel),
+    acceptancePanel(r),
+    r.history && el('section','checkHistory',el('h3','','验收记录'),
+      ...r.history.events.map(e=>div('checkEvent',el('small','muted',['#'+e.seq,new Date(e.at).toLocaleString(),e.actor,e.ref].filter(Boolean).join(' · ')),...e.notes.map(n=>p(n)))),
+      r.history.before && button('更早的记录',()=>showReport(r,()=>reportPage(r,back),r.history.before),'link')),
+    r.evidence && markdown(r.evidence,true)] });
 }
 
 /** An open task follows the state. `back` leads to the page that it was opened from. */
@@ -1368,6 +1397,7 @@ function taskPage(task, back) {
     isQuiet(live)&&alert('超过当前阶段的静默时限，尚未收到结束回执。','warn'),
     task.steerPending&&alert('插话送达待确认，避免重复发送。','warn'),
     alert(task.queueReason, 'warn'), alert(task.startupError, 'danger'), alert(task.turnError, 'danger'),
+    acceptancePanel(task),
     task.summary && keyed('summary', el('section', 'taskSummary', el('h3', '', task.deliveryState ? '交付摘要' : live?.lastMessageAt ? '上次发言 · ' + ago(live.lastMessageAt) : '最近进展'), markdown(task.summary))),
     body !== title && keyed('whole', el('section', '', el('h3', '', '完整任务'), p(body))),
     body !== task.acceptanceCriteria && keyed('accept', el('section', '', el('h3', '', '验收要求'), p(task.acceptanceCriteria || '未指定'))),
@@ -1390,7 +1420,7 @@ function taskPage(task, back) {
       keyed(t.taskId, pressable('listBtn', () => openTask(t, here), stateIcon(t), stack(briefTitle(t.title), [label, name(t.assignee), taskLabel(t)].join(' · ')), icon('next')))))),
     keyed('actions', div('actions', ...present([
       question && keyed('answer', button('回答问题', () => openReply(question, here), 'primary')),
-      task.deliveryState && keyed('report', button('查看交付', () => showReport(task, here), question ? 'secondary' : 'primary')),
+      (task.deliveryState||task.acceptance) && keyed('report', button(task.deliveryState?'查看交付':'验收记录', () => showReport(task, here), question ? 'secondary' : 'primary')),
       taskOutputs(task),
       resumeButton(task, goal),
       member && keyed('add', button('补充要求', () => { if (selectAgent(task.assignee)) compose('auto'); }, 'secondary')),
@@ -1482,12 +1512,14 @@ function executionBoard(goal,rows) {
     div('execMetrics',metric(goal.delivered+' / '+goal.total,'已交付'),metric(goal.active,'活跃成员'),
       metric(goal.waiting,'等待任务'),metric(span((goal.open?Date.now():goal.updated)-goal.started),'用时')),
     captureSummary(goal.capture),
-    goal.exceptions&&p('交付的验收结论有例外','warn'),
+    goal.open&&goal.acceptanceLabel&&p(goal.acceptanceLabel,goal.exceptions?'warn':'muted'),
+    goal.undelivered>0&&p('必需子任务 '+goal.undelivered+' 项未交付','warn'),
     goal.attention.length>0&&div('execAttention',el('b','','待处理'),
       ...goal.attention.map(id=>button(briefTitle(taskById(id)?.title||id),()=>focusExecution(id),'link'))));
   const nodes=items.map(({task:t,depth,waits})=>{
     const live=liveOf(t);
-    const info=riskLabel(t)||t.queueReason||(isQuiet(live)?'无新进展 · 等待结束回执':live?.phase)||t.deliveryLabel;
+    const extra=t.deliveryLabel?.startsWith(taskLabel(t)+' · ')?t.deliveryLabel.slice(taskLabel(t).length+3):t.deliveryLabel;
+    const info=riskLabel(t)||t.queueReason||(isQuiet(live)?'无新进展 · 等待结束回执':live?.phase)||extra;
     const b=pressable('execNode'+(t.taskId===target?.taskId?' chosen':''),()=>focusExecution(t.taskId),
       div('row',stateIcon(t),el('b','',briefTitle(t.title))),
       div('row',el('span','',name(t.assignee)),gap(),tag(taskLabel(t),taskTone(t)||sectionOf(t))),
@@ -1511,11 +1543,12 @@ function executionBoard(goal,rows) {
       live&&p((isQuiet(live)?'无新进展，尚无结束回执 · 上次 ':'')+live.phase+' · '+ago(live.at)+'更新',isQuiet(live)?'warn':''),
       target.steerPending&&p('插话送达待确认，避免重复发送。','warn'),
       target.turnError&&p(target.turnError,'warn'),
+      acceptancePanel(target),
       target.summary&&p(target.summary.slice(0,320),'execSummary'),
       div('actions',
         button('任务详情',()=>openTask(target),'primary'),
         button('与 '+name(target.assignee)+' 对话',()=>selectAgent(target.assignee),'secondary'),
-        target.deliveryState&&button('查看交付',()=>showReport(target),'secondary'),
+        (target.deliveryState||target.acceptance)&&button(target.deliveryState?'查看交付':'验收记录',()=>showReport(target),'secondary'),
         taskOutputs(target),
         button('目录改动',()=>showChanges(target.assignee),'secondary')),
       executionHistory(target)));
@@ -1852,7 +1885,8 @@ function openReply(q, back) {
     if (input.value.trim() && actionText(['answer', q.inputId, input.value.trim()])) closeModal();
   };
   input.onkeydown = (event) => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing) reply(); };
-  openPage({ title: '回答问题', back, body: [p(q.summary, 'question'), field('你的答复', input),
+  openPage({ title: '回答问题', back, body: [p(q.summary, 'question'),
+    q.choices?.length && div('actions',...q.choices.map(label=>button(label,()=>{input.value=label;input.focus();},'secondary'))), field('你的答复', input),
     div('actions', button('取消', closeModal, 'secondary'), button('发送答复', reply, 'primary'))] });
   input.focus();
 }

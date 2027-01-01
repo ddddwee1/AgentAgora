@@ -2899,3 +2899,27 @@ div.changedFile { padding-left: 25px; }
   .sourceLine { padding: 0 10px 0 4em; }
   .sourceLine::before { width: 3.2em; padding-right: .8em; margin-left: -4em; }
 }
+
+/* Acceptance criteria, evidence, and independent verification */
+.checkPanel, .checkHistory, .checkNotes { min-width:0; overflow-wrap:anywhere; margin-block:12px; }
+.checkPanel { border-block:1px solid var(--line); }
+.checkHead { display:flex; align-items:center; gap:6px 12px; flex-wrap:wrap; padding:12px 0; color:var(--text-2); font-size:13px; }
+.checkHead h3 { margin:0 auto 0 0; }
+.checkItemDetail { border-top:1px solid var(--faint); }
+.checkItemDetail > summary { display:flex; gap:10px; padding:11px 2px; align-items:center; min-height:46px; --icon:14px; }
+.checkItemDetail > summary svg { color:var(--dim); transition:transform .14s; }
+.checkItemDetail[open] > summary svg { transform:rotate(90deg); }
+.checkTitle { min-width:0; display:grid; flex:1; gap:4px; font-size:13.5px; line-height:1.45; }
+.checkDataList { padding:0 4px 12px 25px; display:grid; gap:6px; }
+.checkData { display:grid; grid-template-columns:56px minmax(0,1fr); gap:6px; align-items:baseline; color:var(--text-2); font-size:13px; line-height:1.6; white-space:pre-wrap; }
+.checkFinding { background:var(--side); border-radius:var(--r-ctl); padding:10px 12px; margin-top:4px; }
+.checkFinding .row { margin-bottom:6px; flex-wrap:wrap; }
+.checkEvent { padding:10px 0; border-bottom:1px solid var(--faint); }
+.checkEvent p, .checkNotes p { margin:3px 0; white-space:pre-wrap; font-size:13px; }
+.execDetail .checkDataList { padding-left:4px; }
+.goalHead > .tag { white-space:normal; overflow-wrap:anywhere; }
+@media (max-width:760px) {
+  .checkItemDetail > summary { min-height:52px; }
+  .checkDataList { padding-left:4px; }
+  .checkHistory .link { min-height:44px; }
+}

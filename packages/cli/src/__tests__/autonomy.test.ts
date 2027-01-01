@@ -1112,10 +1112,11 @@ it('keeps the full assignment on demand when continuing a long request',async()=
   expect(await a.run(goal)).toMatchObject({status:'succeeded'});
   expect(a.errors).toEqual([]);
   const tasks=a.org.buildWorkspaceSnapshot().tasks;
-  expect(goalOverview(tasks)).toMatchObject({label:'已交付',delivered:2,total:2,active:0,members:2});
+  // A formal reply with no explicit verdict is unverified.
+  expect(goalOverview(tasks)).toMatchObject({label:'已交付 · 待验证',delivered:2,total:2,active:0,members:2});
   // Findings in the work handed out stay on that work. The goal shows what its owner delivered.
   expect(tasks[1]!.parentTaskId).toBe(tasks[0]!.taskId);
-  expect(goalOverview([...tasks,{...tasks[1]!,taskId:'reviewed',assessment:['failed']}]))
+  expect(goalOverview([{...tasks[0]!,assessment:['passed']},tasks[1]!,{...tasks[1]!,taskId:'reviewed',assessment:['failed']}]))
     .toMatchObject({label:'已交付',delivered:3,total:3,exceptions:false});
 });
 
@@ -1256,4 +1257,35 @@ it('lets Chief retire only its own stopped, superseded helper with an exact revi
   expect(store.getWave(waveId)?.status).toBe('succeeded');
   expect(store.listEventsAfter(0).filter(e=>e.eventType==='task.chief_action' && e.payload.action==='cancel')).toHaveLength(1);
   chat.mockRestore();
+});
+
+it('exposes assigned criteria through MCP and records a negative review as a delivered opinion',async()=>{
+  let step=0,candidate='';
+  const a=fixture(async(id,call,prompt)=>{
+    if(id==='chief'){
+      if(++step===1){
+        await call('plan',{text:'核对文件',criteria:[{id:'ZIP',title:'空目录',owner:'reader',method:'解压',independent:true}]});
+        const task=await call('delegate',{agent:'dev',text:'制作',checkIds:['ZIP']}) as {taskIds:string[]};
+        candidate=task.taskIds[0]!;
+      }else if(step===2){
+        expect(prompt).toContain('V1');
+        await call('review',{agent:'reader',text:'独立检查',reviewOf:candidate,checkIds:['ZIP']});
+      }else{
+        const ctx=await call('context',{view:'assignment'});
+        expect(ctx).toMatchObject({acceptance:{open:1,state:'failed'}});
+        await call('report',{text:'尚未通过',assessment:['failed']});
+      }
+      return;
+    }
+    expect(await call('context',{view:'assignment'})).toMatchObject({acceptance:{items:[{id:'ZIP'}]}});
+    await call('report',{text:'清单',checks:[{id:'ZIP',build:'V1',environment:'Linux',evidence:'解压后核对',
+      ...(id==='dev'?{outcome:'passed'}:{outcome:'failed',findings:[{steps:'解压',expected:'空目录',actual:'缺目录'}]})}]});
+  },{members:['reader','dev']});
+  const result=await a.run('制作 ZIP');
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded',acceptance:{state:'failed',open:1,passed:0,total:1}});
+  const tasks=a.org.buildWorkspaceSnapshot().tasks;
+  expect(goalOverview(tasks)?.label).toContain('验收未通过');
+  expect(tasks.find(t=>t.assignee==='reader')).toMatchObject({workKind:'review',status:'succeeded',checkReceipt:{open:['F1']}});
+  expect(commandReceipt(['status'],JSON.stringify(result))).toContain('缺目录');
 });

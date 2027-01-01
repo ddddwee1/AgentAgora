@@ -1,6 +1,6 @@
 import { required } from '../support.js';
 import {
-  HEADLESS_EXIT_CODES, type Task, type TaskStatus, type ModelHold, type WaveRunSummary, type WaveStatus,
+  HEADLESS_EXIT_CODES, type Task, type TaskStatus, type ModelHold, type WaveRunSummary, type WaveStatus, type GoalAcceptance,
 } from '@agora/protocol';
 import { type Clock, SystemClock } from '../clock.js';
 import type { StoredTask, WorkspaceStateStore } from '../store/state-store.js';
@@ -20,6 +20,22 @@ const FAILURE_TASK_STATUSES = new Set<TaskStatus>(['failed', 'timed_out', 'cance
  * back with findings is theirs to settle, and the panels show it without counting it again. Shared with the panels.
  */
 type Delivery=Pick<Task,'required'|'status'|'assessment'|'parentTaskId'>;
+export function goalAcceptance(tasks:readonly Pick<Task,'taskId'|'status'|'parentTaskId'|'acceptance'|'assessment'|'implicit'>[]):GoalAcceptance|undefined {
+  const owners=tasks.filter(t=>!t.parentTaskId);
+  if (!owners.some(t=>t.acceptance)) return;
+  const roots:GoalAcceptance['roots']=owners.map(t=>{
+    const a=t.acceptance;
+    // An untracked root has no denominator. It cannot certify a mixed goal.
+    const state=t.status==='failed' || t.status==='cancelled'||t.status==='timed_out'?'failed':
+      a?.state==='passed' && (t.status!=='succeeded' || t.implicit)?'unverified':
+      a?.state??(t.assessment?.includes('failed')?'failed':'unverified');
+    return {rootId:t.taskId,state,passed:a?.passed??0,total:a?.total??0,open:a?.open??0};
+  });
+  const priority=['decision','failed','retest','unverified','deferred','ready','passed'] as const;
+  const state=priority.find(s=>roots.some(r=>r.state===s))!;
+  const sum=(field:'passed'|'total'|'open')=>roots.reduce((n,r)=>n+r[field],0);
+  return {state,roots,passed:sum('passed'),total:sum('total'),open:sum('open')};
+}
 export function deliveryOutcome(tasks:readonly Delivery[]) {
   const roots=tasks.filter(t=>!t.parentTaskId);
   const flags=new Set(roots.flatMap(t=>t.status==='succeeded' ? t.assessment ?? [] : []));
@@ -215,7 +231,10 @@ export class WaveTracker {
     }
 
     const exit = HEADLESS_EXIT_CODES;
-    const settlement:Pick<WaveRunSummary,'assessment'|'undelivered'>={};
+    const settlement:Pick<WaveRunSummary,'assessment'|'undelivered'|'acceptance'>={};
+    const acceptance=goalAcceptance(tasks.map(t=>({...t,parentTaskId:t.helper?.parent,
+      acceptance:!t.helper?this.store.getSetting<Task['acceptance']>('acceptance:'+t.taskId+':'+t.revision):undefined})));
+    if(acceptance) settlement.acceptance=acceptance;
     const finish = (status: WaveStatus, reason: WaveRunSummary['reason'], exitCode: WaveRunSummary['exitCode'],
       details: Partial<Pick<WaveRunSummary, 'modelRequests' | 'pendingHumanInputs'>> = {}): WaveRunSummary => {
       this.syncWaveStatus(waveId, wave.status, status);
