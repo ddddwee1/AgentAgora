@@ -1188,3 +1188,31 @@ it('runs an independently linked hardware review in scratch and keeps its device
   expect(a.turns.filter(id=>id==='main/tester')).toHaveLength(2);
   expect(a.org.store.heldResources()).toHaveLength(0);
 });
+
+it('keeps goal triage compact across waves and pages completed work on request',async()=>{
+  const a=fixture((_id,call,prompt)=>{
+    if (!prompt.startsWith('[CHAT]')) return;
+    const goals=(args={})=>call('context',{view:'goals',...args});
+    const all=goals();
+    expect(JSON.stringify(all).length).toBeLessThan(6000);
+    expect((all as {goals:{waveId:string}[]}).goals.find(g=>g.waveId==='wave-long')).toMatchObject({endedTaskCount:140,succeededCount:140,
+      tasks:[{taskId:'parked',pausedBy:'chief',pausedAt:expect.any(Number),lastActivityAt:expect.any(Number),resources:[]}]});
+    expect(goals({waveId:'wave-long',includeEnded:true,limit:2})).toMatchObject({nextOffset:2,
+      goals:[{taskCount:141,tasks:[{taskId:'parked'},{taskId:'done-139'}]}]});
+    expect(goals({waveId:'wave-long',offset:140,includeEnded:true})).toMatchObject({nextOffset:null,goals:[{tasks:[{taskId:'done-0'}]}]});
+    expect(goals({waveId:'other'})).toMatchObject({goals:[{waveId:'other',tasks:[{taskId:'fresh'}]}]});
+    expect(()=>goals({waveId:''})).toThrow();
+    expect(()=>goals({limit:0})).toThrow();
+    expect(()=>goals({includeEnded:'yes'})).toThrow();
+  });
+  const {store}=a.org;
+  const add=(waveId:string,taskId:string)=>store.createTask({waveId,taskId,title:'work',assignee:'chief',projectId:'main',acceptanceCriteria:'ok'});
+  store.createWave({waveId:'wave-long',goal:'long campaign'});
+  for(let i=0;i<140;i++)store.updateTask(add('wave-long','done-'+i).taskId,{status:'succeeded'});
+  add('wave-long','parked');
+  a.org.waitGroupEngine.pauseTask('agent:chief','hold','parked');
+  store.createWave({waveId:'other',goal:'another campaign'});
+  add('other','fresh');
+  await a.user.submit('user:local','ask',{text:'check progress'});
+  if (a.errors.length) throw a.errors[0];
+});

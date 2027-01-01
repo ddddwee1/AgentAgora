@@ -30,6 +30,46 @@ function checkParameters(tool: string, args: Record<string, unknown>) {
   }
 }
 
+function goalPage(org:AgoraOrchestrator,args:Record<string,unknown>) {
+  const {store}=org;
+  const {waveId,includeEnded=false,offset=0,limit=waveId?40:10}=args;
+  if (Object.keys(args).some(k=>!['view','waveId','includeEnded','offset','limit','commandId'].includes(k)) ||
+      (waveId!==undefined && (typeof waveId!=='string'||!waveId.trim())) || typeof includeEnded!=='boolean' ||
+      typeof offset!=='number' || !Number.isSafeInteger(offset) || offset<0 ||
+      typeof limit!=='number' || !Number.isSafeInteger(limit) || limit<1 || limit>100)
+    throw new PolicyForbiddenError('goals 可传 waveId、includeEnded、offset 和 limit（1 至 100）');
+  const all=goalStatus(org,waveId);
+  const resources=new Map<string,string[]>();
+  for (const h of store.heldResources()) resources.set(h.taskId,[...resources.get(h.taskId)??[],h.name]);
+  const goals=[];
+  let bytes=0;
+  for (const {pausedTasks,ended,...g} of waveId?all:all.slice(offset,offset+limit)) {
+    const tasks=store.listTasks({waveId:g.waveId});
+    const finished=tasks.filter(t=>['succeeded','failed','cancelled','timed_out'].includes(t.status));
+    const ids=new Set(finished.map(t=>t.taskId));
+    const selected=tasks.filter(t=>!ids.has(t.taskId));
+    if (includeEnded) selected.push(...finished.reverse());
+    const paused=new Map(pausedTasks.map(t=>[t.taskId,t]));
+    const from=waveId?offset:0;
+    const rows=selected.slice(from,from+(waveId?limit:40)).map(t=>({
+      taskId:t.taskId,member:t.assignee,status:t.status,revision:t.revision,
+      ...(!ids.has(t.taskId) && {...paused.get(t.taskId),resources:resources.get(t.taskId)??[],
+        lastActivityAt:store.activity.get(t.taskId)?.at??t.updatedAt}),
+    }));
+    const goal={...g,...(includeEnded && {ended}),taskCount:tasks.length,endedTaskCount:finished.length,
+      succeededCount:finished.filter(t=>t.status==='succeeded').length,
+      failedCount:finished.filter(t=>t.status==='failed'||t.status==='timed_out').length,
+      tasks:rows,nextTaskOffset:from+rows.length<selected.length?from+rows.length:null};
+    // Return whole goals only. A busy overview can continue at the next
+    // wave, while a single wave can be paged independently.
+    bytes+=Buffer.byteLength(JSON.stringify(goal));
+    if (!waveId && goals.length && bytes>18000) break;
+    goals.push(goal);
+  }
+  return {goals,offset,nextOffset:waveId?goals[0]?.nextTaskOffset??null:offset+goals.length<all.length?offset+goals.length:null,
+    control:'按 nextOffset 续查。单个目标有 nextTaskOffset 时，传 waveId 和该 offset 读取后续任务。整个目标的暂停仍受用户控制。'};
+}
+
 export class RoleScopedMcpRouter {
   constructor(private readonly orchestrator: AgoraOrchestrator, private readonly tokenAuthority: AgentTokenAuthority) {}
 
@@ -118,15 +158,12 @@ export class RoleScopedMcpRouter {
             throw new PolicyForbiddenError('仅 Chief 可查询知识沉淀，选传 waveId 和 limit（1 至 20）');
           return {captures:org.knowledge.history(waveId,limit)};
         }
-        if (args.waveId!==undefined) throw new PolicyForbiddenError('waveId 仅用于 knowledge 视图');
         if (view === 'goals') {
-          if (principal.role!=='chief' || (!execution && !chat) ||
-              Object.keys(args).some(k=>!['view','commandId'].includes(k)))
+          if (principal.role!=='chief' || (!execution && !chat))
             throw new PolicyForbiddenError('只有 Chief 可查看跨目标控制状态');
-          return {goals:goalStatus(org).map(g=>({...g,tasks:store.listTasks({waveId:g.waveId}).map(t=>({
-            taskId:t.taskId,member:t.assignee,status:t.status,revision:t.revision,
-          }))})),control:'用 agora_task 的 pause 和 resume 传 taskIds 批量调度。整个目标的暂停仍受用户控制。'};
+          return goalPage(org,args);
         }
+        if (args.waveId!==undefined || args.includeEnded!==undefined) throw new PolicyForbiddenError('waveId 仅用于 knowledge 或 goals，includeEnded 仅用于 goals');
         if (view === 'resources') {
           return {holders:store.heldResources()};
         }

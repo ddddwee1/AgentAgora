@@ -33,9 +33,9 @@ function context(running=false, chat=false, chief=false) {
     running && 'assignment 查本人任务。',
     reports && 'results 列可读交付。history 的编号不保证可读。单传 taskId 或 evidenceRef 读正文，超过 16000 字时分页返回，按 nextOffset 继续读。offset 和 limit 分页。',
     reports && chief && '可读自己和自己直接委派的有效历史报告。跨目标接续用 followUp。knowledge 查近期知识沉淀与来源，传 waveId 查某目标，limit 默认 3。',
-    goals && 'goals 查未结束目标和暂停状态。',
+    goals && 'goals 默认只列未结束任务，含暂停来源、设备与最近活动。传 waveId 查单个目标，includeEnded:true 包含历史。offset/limit 默认按目标分页，传 waveId 时按任务分页。',
   ].filter(Boolean).join(' '),{
-    view:choices(...views),limit:'integer',offset:'integer',...(reports && {evidenceRef:'string',taskId:'string'}),...(reports&&chief&&{waveId:'string'}),
+    view:choices(...views),limit:'integer',offset:'integer',...(reports && {evidenceRef:'string',taskId:'string'}),...(reports&&chief&&{waveId:'string',includeEnded:'boolean'}),
   });
 }
 const lesson = 'write 直接存下值得复用的结论，不必等人批准。传 title、content（结论、依据、适用边界，勿含凭据、绝对路径和原始日志）和 expected（新建 0，修订填 rev）。';

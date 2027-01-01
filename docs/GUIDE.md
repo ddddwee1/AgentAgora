@@ -344,6 +344,8 @@ AGY、Codex 和 Claude Code 可自动调用内置 Agora 桥接服务。工具仍
 
 可以直接对 Chief 说「查一下这个任务为什么没继续，如果旧执行已经停止就接着做」。Chief 用 `agora_context(view=goals)` 找到任务编号，再调用 `agora_task`。在任务中只能处理本目标，在与你的直接对话中可以指定当前工作区的任务。
 
+`agora_context(view="goals")` 默认列未结束目标和未结束任务，附历史任务计数、停滞标记、暂停来源、已占资源名和最近活动时间。用 `waveId` 指定目标，`includeEnded:true` 展开历史。按 `nextOffset` 继续分页，未指定目标时按目标分页，指定后按任务分页。某目标有 `nextTaskOffset` 时，用该值作 `offset` 并传入对应的 `waveId`。
+
 | 操作 | 用途 |
 | --- | --- |
 | `status` | 用 `taskId` 查看修订号、暂停状态、排队原因、依赖、作业和中断记录。 |
