@@ -340,3 +340,33 @@ it.skipIf(process.platform==='win32')('keeps a surviving child under daemon cont
   }
   expect(store.listExecutionIntents({status:'needs_reconciliation'})).toEqual([]);
 });
+
+it.skipIf(process.platform==='win32')('escalates an explicit stop of a TERM-resistant local job and waits for actual exit',async()=>{
+  const {env,store,org,run}=lab();
+  env.setTurnHandler(async t=>{
+    run({jobAction:'start',argv:[process.execPath,'-e',
+      'process.on("SIGTERM",()=>{}); console.log("ready"); setTimeout(()=>{},30000)']});
+    t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',finalText:''});
+  });
+  const wave=org.runWave('wave-job');
+  try {
+    const job=()=>currentJob(store,'task-work')!;
+    await vi.waitFor(()=>expect(readFileSync(job().log!,'utf8')).toContain('ready'),{timeout:3000});
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+    org.controlGoal('user:cli','stop',{action:'pause',waveId:'wave-job'});
+    vi.advanceTimersByTime(7999);
+    expect(job().status).toBe('stopping');
+    expect(groupAlive(job().pid!)).toBe(true);
+    expect(store.heldResources()).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(job().status).toBe('stopping');
+    vi.useRealTimers();
+    await vi.waitFor(()=>expect(job().status).toBe('exited'),{timeout:3000});
+  } finally {
+    vi.useRealTimers();
+    const pid=currentJob(store,'task-work')?.pid;
+    if (pid && org.jobs.busy) try { process.kill(-pid,'SIGKILL'); } catch { /* already exited */ }
+    await wave;
+  }
+  expect(store.heldResources()).toHaveLength(0);
+});

@@ -170,9 +170,19 @@ export class Jobs {
     };
     if(job.external)return timeout();
     save(this.store,job,'stopping');
-    if(job.pid && (job.exitCode===undefined || this.ownsRemainder(job.pid)))
-      try{process.kill(-job.pid,'SIGTERM')}catch{ /* await exit */ }
-    item.timer=setTimeout(timeout,10000).unref();
+    const send=(signal:NodeJS.Signals)=>{
+      if (!job.pid || job.pid<=1 || process.platform==='win32' || this.live.get(job.id)!==item) return;
+      if (job.exitCode!==undefined && !this.ownsRemainder(job.pid)) return;
+      try { process.kill(-job.pid,signal); } catch { /* Only an exit observation releases the lease. */ }
+    };
+    send('SIGTERM');
+    // Stay within the existing ten-second stop budget. A signal by itself
+    // is never evidence of exit, even when the OS accepted SIGKILL.
+    item.timer=setTimeout(()=>{
+      if (this.live.get(job.id)!==item) return;
+      if (job.pid && groupState(job.pid)==='live') send('SIGKILL');
+      item.timer=setTimeout(timeout,2000).unref();
+    },8000).unref();
   }
   private ownsRemainder(pid:number) {
     // Only the continuously tracked group is eligible. A new leader at the
