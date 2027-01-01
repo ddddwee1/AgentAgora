@@ -117,7 +117,17 @@ export async function projectDocument(store: WorkspaceStateStore, actor: AgentPr
   const receipt = { path: prefix + name,
     ...(write && typeof text==='string' && {bytes:Buffer.byteLength(text),sha256:createHash('sha256').update(text).digest('hex')}) };
   const path = join(dir, name);
-  if (write && typeof text === 'string' && createFile(path, text)) return receipt;
+  const record=(output:typeof receipt)=>{
+    if (task && store.getTask(task.taskId)?.revision===task.revision) {
+      const key='taskDocuments:'+task.taskId+':'+task.revision;
+      const names=store.getSetting<string[]>(key)??[];
+      store.setSetting(key,[...new Set([...names,output.path])].slice(-100));
+    }
+  };
+  if (write && typeof text === 'string' && createFile(path, text)) {
+    record(receipt);
+    return receipt;
+  }
   const file = required(lstatSync(path, { throwIfNoEntry: false }), 'Document', name);
   if (!file.isFile() || file.nlink !== 1) deny('只允许读取独立的普通文件');
   const content = (await localBytes(dir, name, signal ?? new AbortController().signal)).toString('utf8');
@@ -147,7 +157,9 @@ export async function projectDocument(store: WorkspaceStateStore, actor: AgentPr
           (await localBytes(dir,next,signal??new AbortController().signal)).toString('utf8')!==text)
         conflict('DOCUMENT_EXISTS','版本文件已存在且内容不一致，请换名');
     }
+    record({...receipt,path:prefix+next});
     return {...receipt,path:prefix+next,previousPath:receipt.path,previousSha256:sha256};
   }
+  record(receipt);
   return receipt;
 }

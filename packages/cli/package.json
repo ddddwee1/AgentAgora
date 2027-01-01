@@ -1,6 +1,6 @@
 {
   "name": "@agora/cli",
-  "version": "0.49.0",
+  "version": "0.50.0",
   "private": true,
   "files": ["dist", "knowledge-ui", "!dist/.tsbuildinfo"],
   "type": "module",
@@ -22,6 +22,7 @@
     "@agora/core": "workspace:*",
     "@agora/daemon": "workspace:*",
     "@agora/protocol": "workspace:*",
+    "fflate": "0.8.2",
     "ink": "^8.0.0",
     "marked": "18.4.1",
     "react": "^19.3.1"

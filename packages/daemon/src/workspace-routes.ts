@@ -33,6 +33,21 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
     return readLibrary(ws, p, undefined, signal, operator);
   }
   switch (method) {
+    case 'workspace.file_context': {
+      localOnly();
+      const rootDir=store.project.rootDir;
+      if (p.taskId===undefined) return {rootDir};
+      if (typeof p.taskId!=='string') throw Error('请指定任务');
+      const task=store.getTask(p.taskId);
+      if (!task) throw new EntityNotFoundError('Task',p.taskId);
+      const delivery=store.deliveryFacts(store.listTasks({waveId:task.waveId}),task.waveId).get(p.taskId)?.artifactId;
+      const paths=delivery && store.getSetting<string[]>('outputFiles:'+delivery);
+      const scope=store.getSetting<string>('reset.documents');
+      const prefix='.agora/artifacts/'+(scope?scope+'/':'');
+      const docs=store.getSetting<string[]>('taskDocuments:'+p.taskId+':'+task.revision)??[];
+      return {rootDir,paths:paths||[],documents:docs.filter(path=>path.startsWith(prefix) &&
+        /^[^/\\]+\.md$/i.test(path.slice(prefix.length)))};
+    }
     case 'task.inspect':
     case 'task.panel': {
       if (method==='task.inspect') localOnly();

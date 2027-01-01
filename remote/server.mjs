@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { auth } from './auth.mjs';
 import { Accounts, Refused } from './accounts.mjs';
-import { Grants } from './grants.mjs';
+import { Grants, Downloads } from './grants.mjs';
 import { agentApi, agentRoute } from './agent-api.mjs';
 
 const ASSETS = [
@@ -16,6 +16,7 @@ const ASSETS = [
   ['/outbox.js', 'outbox.js', 'text/javascript'],
   ['/show.js', 'show.js', 'text/javascript'],
   ['/format.js', 'format.js', 'text/javascript'],
+  ['/files.js', 'files.js', 'text/javascript'],
   ['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'],
   ['/markdown.js', 'markdown.js', 'text/javascript'], ['/marked.js', pathToFileURL(createRequire(import.meta.url).resolve('marked')).href, 'text/javascript'],
   ['/style.css', 'style.css', 'text/css'], ['/mark.svg', 'mark.svg', 'image/svg+xml'],
@@ -47,6 +48,7 @@ export function createRelay({ origin, config, database, sessionFile, releaseId, 
   // No transcripts, pending command queues, shell, or daemon ports on the relay.
   const hosts = new Map(), viewers = new Map(), pairing = new Set();
   const grants = multi ? new Grants(users, hosts, send) : undefined;
+  const downloads = new Downloads(users, hosts, connected, send);
   const full = uid => hosts.size + viewers.size >= PLACES ||
     (multi && [...hosts.values(), ...viewers.values()].filter(client => client.uid === uid).length >= 24);
   const base = new URL('./public/', import.meta.url);
@@ -78,6 +80,7 @@ export function createRelay({ origin, config, database, sessionFile, releaseId, 
   const remove = (id, host) => {
     if (hosts.get(id) !== host) return;
     grants?.disconnect(host);
+    downloads.disconnect(host);
     clearTimeout(host.timer);
     hosts.delete(id);
     for (const v of viewers.values()) if (v.host === id) v.host = null;
@@ -85,6 +88,7 @@ export function createRelay({ origin, config, database, sessionFile, releaseId, 
   };
   const revoke = () => {
     grants?.review();
+    downloads.review();
     for (const viewer of viewers.values()) if (!users.valid(viewer.session)) viewer.ws.close(4001, 'Sign in again');
     for (const [id, host] of hosts) if (!connected(host)) {
       remove(id, host);
@@ -92,6 +96,7 @@ export function createRelay({ origin, config, database, sessionFile, releaseId, 
     }
   };
   const disconnectView = (view) => {
+    downloads.disconnect(view);
     const host = hosts.get(view.host);
     if (!stopped && host?.uid === view.uid && connected(host)) send(host.ws, { type: 'leave', viewer: view.id });
     view.host = null;
@@ -152,7 +157,12 @@ export function createRelay({ origin, config, database, sessionFile, releaseId, 
           if (msg.type === 'restarting') {
             host.restarting = true;
             grants?.disconnect(host);
+            downloads.disconnect(host);
             announce(host.uid);
+          } else if (msg.type==='fileOffer') {
+            downloads.offer(id,host,viewers.get(msg.viewer),msg.body);
+          } else if (msg.type==='fileData') {
+            downloads.receive(host,msg.viewer,msg.body);
           } else if (msg.type === 'externalResult') {
             grants?.receive(host, msg);
           } else if (HOST_EVENTS.has(msg.type)) {
@@ -179,7 +189,10 @@ export function createRelay({ origin, config, database, sessionFile, releaseId, 
         clearTimeout(prior?.timer);
         pairing.delete(ws);
         id = next;
-        if (prior) grants?.disconnect(prior);
+        if (prior) {
+          grants?.disconnect(prior);
+          downloads.disconnect(prior);
+        }
         hosts.set(id, { ...principal, ws, workspace: msg.workspace, external: multi && msg.external === true, since: prior?.since ?? Date.now() });
         // The terminal changed its network. Its old connection may look alive here for a long time.
         prior?.ws.close(4009, 'Replaced');
@@ -238,6 +251,8 @@ export function createRelay({ origin, config, database, sessionFile, releaseId, 
     const reply = (status) => res.writeHead(status).end();
     for (const [k, v] of securityHeaders) res.setHeader(k, v);
     if (req.url === '/health') return reply(204);
+    if (req.method==='GET' && req.url.startsWith('/api/download/'))
+      return downloads.open(req.url.slice('/api/download/'.length),req,res);
     if (grants && agentRoute(req.url.split('?')[0])) return agentApi(req, res, json, grants, origin, version);
     if (req.method === 'GET' || req.method === 'HEAD') {
       if (grants && req.url === '/api/grants') return json(grants.manage(req, 'list'));
@@ -368,6 +383,7 @@ export function createRelay({ origin, config, database, sessionFile, releaseId, 
   }, beatMs).unref();
   server.on('close', () => {
     stopped = true;
+    downloads.disconnect();
     grants?.close();
     clearInterval(ping); clearInterval(beat); clearInterval(review);
     if (multi) users.close();
@@ -376,6 +392,7 @@ export function createRelay({ origin, config, database, sessionFile, releaseId, 
     server,
     stop() {
       stopped = true;
+      downloads.disconnect();
       grants?.close();
       clearInterval(review);
       clearInterval(ping);

@@ -86,4 +86,5 @@ docker cp "agent-agora-remote-1:/var/lib/agora-accounts/$snapshot" "$BACKUP_DIR/
 - 中继按账号、设备和分享编号定位当前连接。用户名和工作区名不参与授权。每次转发核对双方身份与当前订阅。授权和撤销的设计参考 [OWASP WebSocket 指南](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html#message-level-authorization)。
 - 登录会话有效期 8 小时。草稿、通知记录和待发操作只在同一次登录中恢复。断网后原分享恢复可补发，换账号或退出时清除旧状态。两个不同的人不应共用操作系统账号或同一个本机工作区。
 - 每账号最多 16 台有效设备、24 个在线连接。单实例共 96 个已认证连接，另有 32 个待配对位置。会话列表和登录通知只发到本人设备。中继能看到转发内容，不持久化任务和对话。使用者应信任站点运营者。
+- 文件预览和下载需要将 `GET /api/download/` 下的请求与 WebSocket 发往同一中继实例。保留 Cookie，对这条路径关闭代理缓存、响应缓冲和含完整 URL 的访问日志。下载凭证只限当前登录使用一次，45 秒内未开始或传输停顿 45 秒会失效。浏览器切换会话、退出登录或终端关闭分享时中止传输。外部 Agent 令牌不能用于下载。
 - 执行 `pnpm test remote/test` 验证双账号同名工作区、消息和答复转发、设备撤销、重连、配对、旧版迁移与恢复。发布前执行 `pnpm verify`。在测试站点用两套独立浏览器登录，实测相互不可见、换号不恢复旧草稿、网页发一条消息只执行一次、撤销一台设备不影响其他设备。

@@ -1,6 +1,7 @@
 import { executionTree, riskLabel, chatLayout, goalParts, goalWork, modelLoad, ownWords, sameTitle, sections, sectionOf, taskGroups, taskResume, taskTone, unseen } from './work.js';
 import { activityInfo, ago, compact, messageTime, span, toolInfo, toolSummary } from './format.js';
 import { show } from './show.js';
+import { createFileBrowser, saveReport } from './files.js';
 import { chooseSession, stateReceiver } from './sync.js';
 import { bindEditor, chatDestination, completing, onlyReads, search, tidy } from './composer.js';
 import { createOutbox, setLoginScope } from './outbox.js';
@@ -45,6 +46,11 @@ const icons = {
   chief: 'm3 6 4 5 5-8 5 8 4-5-3 11H6zm3 15h12',
   worker: 'm7 6-6 6 6 6m10-12 6 6-6 6M14 3l-4 18',
   folder: 'M2 5h7l3 3h10v12H2Z',
+  download: 'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
+  archive: 'M3 4h18v4H3zM5 8v12h14V8m-9 4h4',
+  image: 'M3 4h18v16H3zM3 16l5-5 4 4 3-3 6 6M17 8a1 1 0 1 0-2 0 1 1 0 0 0 2 0',
+  refresh: 'M20 10a8 8 0 1 0-1 7M20 4v6h-6',
+  wrap: 'M3 5h18M3 11h14a4 4 0 0 1 0 8h-5m3-3-3 3 3 3M3 17h4',
   chat: 'M3 4h18v13H9l-6 4zM8 9h8M8 13h4',
   spark: 'm11 3 2.5 7 7 2.5-7 2.5L11 22l-2.5-7-7-2.5 7-2.5zM19 2v5m-2.5-2.5h5',
   claude: 'M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4',
@@ -468,6 +474,7 @@ function updateRelease(next) {
 }
 
 function reset() {
+  files.reset();
   resetRequest = undefined;
   if (resetReceipt && resetReceipt.host === host) {
     const receipt = resetReceipt;
@@ -591,6 +598,7 @@ function onSessions(list, next) {
 }
 
 const WS_HANDLERS = {
+  fileError({message}) { notify(message, true); },
   state(frame) {
     let b;
     try { b = receiveState(frame); }
@@ -603,6 +611,8 @@ const WS_HANDLERS = {
     if (agent && b.agent !== agent && b.orgNodes.some((n) => n.agentId === agent)) return;
     state = b;
     if (b.revision===1) {
+      files.reset();
+      cache.delete('content');
       pendingPanel=executionPage=pendingFocus=undefined;
       clearPanelRequests();
     }
@@ -630,7 +640,7 @@ const WS_HANDLERS = {
   },
   result(b) {
     if (requests.has(b.id)) return requests.get(b.id)(b);
-    if (b.panel) return;
+    if (b.panel || b.files) return;
     if (resetRequest && b.id === resetRequest.id) return resetRequest.done(b);
     if (b.reset) return;
     if (libraryRequest && b.id === libraryRequest.id) return libraryRequest.done(b);
@@ -1191,6 +1201,19 @@ function panelRequest(type, body, done) {
   callback.timer=timer;
   requests.set(id,callback);
 }
+const files = createFileBrowser({
+  el, div, icon, button, iconButton, pressable, empty, spinner, notify, attrs,
+  ask: (query, done) => panelRequest('history', { files: query }, done),
+  backToTasks: () => setTab('tasks'),
+});
+function taskOutputs(task) {
+  return state.files && task && keyed('outputs', button('任务产物', () => {
+    closeModal();
+    closePanels();
+    files.outputs(task.taskId, briefTitle(task.title));
+    setTab('files');
+  }, 'secondary', 'folder'));
+}
 function loadPanel(id, before) {
   const seq=state.taskSnapshotSeq;
   if (!state.goals || detached || state.offline || pendingPanel?.id===id) return;
@@ -1297,6 +1320,7 @@ function showReport(task, back) {
 }
 function reportPage(r, back) {
   openPage({ title: '任务交付', cls: 'sheet', back, body: [
+    div('actions', taskOutputs(taskById(r.taskId)), r.evidence && button('下载报告', () => saveReport(r), 'secondary', 'download')),
     p([r.assignee && name(r.assignee), r.version].filter(Boolean).join(' · '), 'muted'), r.deliveryLabel && p(r.deliveryLabel), markdown(r.evidence || '暂无正文', true)] });
 }
 
@@ -1367,6 +1391,7 @@ function taskPage(task, back) {
     keyed('actions', div('actions', ...present([
       question && keyed('answer', button('回答问题', () => openReply(question, here), 'primary')),
       task.deliveryState && keyed('report', button('查看交付', () => showReport(task, here), question ? 'secondary' : 'primary')),
+      taskOutputs(task),
       resumeButton(task, goal),
       member && keyed('add', button('补充要求', () => { if (selectAgent(task.assignee)) compose('auto'); }, 'secondary')),
       keyed('changes', button('目录改动', () => showChanges(task.assignee, here), 'secondary')),
@@ -1491,6 +1516,7 @@ function executionBoard(goal,rows) {
         button('任务详情',()=>openTask(target),'primary'),
         button('与 '+name(target.assignee)+' 对话',()=>selectAgent(target.assignee),'secondary'),
         target.deliveryState&&button('查看交付',()=>showReport(target),'secondary'),
+        taskOutputs(target),
         button('目录改动',()=>showChanges(target.assignee),'secondary')),
       executionHistory(target)));
   }
@@ -1986,6 +2012,10 @@ function renderUpgrade() {
 // ── Views ────────────────────────────────────────────────────────────────────
 const newTask = () => button('新建任务', () => compose('auto'), 'secondary', 'plus');
 const TAB_VIEWS = {
+  files: { title: '工作区文件', count: () => '只读',
+    actions: () => state.files ? [iconButton('refresh', '刷新文件', files.refresh)] : [],
+    rows: () => [files.mount(workspaces.get(host), state.files, detached || state.offline || handoff)],
+    data: () => [state.files, state.offline, handoff] },
   chat: { rows: renderChat, data: (n) => [n, state.agent, state.lines, state.timestamps, state.dividers, state.activity?.[agent], state.chatProgress, state.goal, modelFor(agent)] },
   tasks: { title: '执行面板', count: () => state.taskCount ?? state.tasks?.length ?? 0,
     actions: () => [newTask()], rows: taskList,
@@ -2061,6 +2091,8 @@ function render() {
   renderSummary();
   $('workspace').classList.toggle('globalView', tab !== 'chat');
   $('workspace').classList.toggle('execution',tab==='tasks');
+  $('workspace').classList.toggle('filesView',tab==='files');
+  $('content').setAttribute('aria-label', TAB_VIEWS[tab].title || '会话内容');
   renderRequests();
   renderIdentity(n);
   for (const t of document.querySelectorAll('[data-tab]')) {
@@ -2460,6 +2492,7 @@ function paletteEntries() {
     entry('操作', '搜索知识库', '查找共享知识的发布版本', 'search', searchLibrary, { keys: 'library kb' }),
     entry('操作', '读取历史', '当前成员更早的对话', 'clock', openHistory, { keys: 'history' }),
     entry('前往', '对话', '', 'chat', () => setTab('chat'), { keys: 'chat' }), entry('前往', '任务', '', 'tasks', () => setTab('tasks'), { keys: 'tasks' }),
+    entry('前往', '工作区文件', '预览和下载', 'folder', () => setTab('files'), { keys: 'files download 文件夹 产物' }),
     entry('前往', '团队', '', 'team', () => setTab('models'), { keys: 'team models 模型' }), entry('前往', '资源', '', 'gauge', () => setTab('resources'), { keys: 'resources usage quota 用量 账号额度' }),
     // The changes in the directory are among the actions already.
     ...commandEntries().filter((c) => c.cmd !== '/commit').map((c) => ({ ...c, group: '命令', run: () => runCommand(c.cmd) })),
@@ -3007,6 +3040,7 @@ function guide(back) {
     topic('screen', '连接', '在本地 TUI 中点击 Remote，再选择「开启分享」。每个 TUI 只分享它所在的工作区。关闭分享或退出 TUI 后，浏览器会断开连接，后台任务继续。'),
     topic('chat', '对话', '直接输入发给当前成员，@ 可以指定其他人，/ 查看命令。执行中发送会补充到当前轮，成员的问题用「回答问题」答复。'),
     topic('tasks', '任务', '按目标与状态筛选，点开可查看进展、交付和相关任务。团队页设置成员的型号，资源页查看并发、共享资源与用量。'),
+    topic('folder', '文件', '只读浏览当前工作区，点文件名预览，点下载图标保存原件或文件夹 ZIP。任务详情中的「任务产物」可直达相关文件。下载时请保持连接。'),
     topic('layers', '切换会话', '桌面端在左上角切换，手机上点右上角打开概览后切换。断线时画面会保留，恢复后自动同步。'),
     // A phone has none of these keys.
     !mobile.matches && el('h3', '', '键盘'),

@@ -144,8 +144,11 @@ describe('client', () => {
     const write={exchange:true,action:'write',title:'offline',content:'only me',expected:0};
     const {id}=await host.request<{id:string}>('workspace.library',write);
     const read={exchange:true,action:'read',id};
+    expect(await host.request('workspace.file_context', {})).toEqual({ rootDir: home });
+    await expect(host.request('workspace.file_context', { remoteRead:true })).rejects.toThrow(/本机/);
     expect(await host.request('workspace.library',read)).toMatchObject({content:'only me'});
     for (const forged of [{actorKey:'user:cli'},{operatorId:'cli',remoteRead:false}]) {
+      await expect(remote.request('workspace.file_context', forged)).rejects.toThrow(/本机/);
       await expect(remote.request('workspace.library',{...read,...forged})).rejects.toThrow(/未找到/);
       await expect(remote.request('workspace.library',{...write,...forged})).rejects.toThrow(/本机|只可读取/);
     }

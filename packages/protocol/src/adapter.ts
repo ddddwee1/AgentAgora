@@ -6,6 +6,9 @@ export type Assessment = z.infer<typeof AssessmentSchema>;
 export const ReportSchema = z.object({
   assessment: z.array(AssessmentSchema).nonempty().optional(),
   evidenceRefs:z.array(z.string().min(1)).optional(),
+  files:z.array(z.string().min(1).max(1024).refine(path=>
+    !/[\\:\x00-\x1f]/.test(path) && path.split('/').every(p=>!!p && !p.startsWith('.')),
+    '请使用工作区内的相对文件路径')).max(100).optional(),
 });
 export type Report = z.infer<typeof ReportSchema>;
 

@@ -191,7 +191,7 @@ export const DaemonRpcRequestSchema = z
       ...methods('workspace', 'open', 'submit', 'message'),
       ...methods('model', 'list', 'catalog', 'default', 'set'),
       ...methods('delivery', 'changes', 'commit'),
-      ...methods('workspace', 'status', 'snapshot', 'events_page', 'attach'),
+      ...methods('workspace', 'status', 'snapshot', 'events_page', 'attach', 'file_context'),
       'message.status',
       ...methods('wave', 'run', 'summary', 'cancel', 'control'),
       ...methods('job','status'),

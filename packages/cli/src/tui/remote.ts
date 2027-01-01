@@ -8,6 +8,7 @@ import { RemoteBatch, RemoteView } from './remote-state.js';
 import type { ModelCatalog, ProductionEngineKind, Task } from '@agora/protocol';
 import { frameText, remoteHistory } from './history.js';
 import { externalRequest, type ExternalRequest } from './external.js';
+import { FileSender } from './file-sender.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { preferences, upgradeMode, type UpgradeMode } from '../upgrade/targets.js';
 import { launchUpgrade } from '../upgrade/control.js';
@@ -154,6 +155,7 @@ export class RemoteSession {
   private timer?: ReturnType<typeof setTimeout>;
   private stream?: ReturnType<typeof setInterval>;
   private readonly viewers = new Map<string, RemoteView>();
+  private readonly files = new FileSender();
   // Reconnecting or watching another share replaces the view and invalidates its review.
   private readonly stopReviews = new WeakMap<RemoteView, StopReview>();
   private readonly devices = new Map<string, string>();
@@ -204,6 +206,7 @@ export class RemoteSession {
     clearInterval(this.stream);
     clearTimeout(this.timer);
     this.viewers.clear();
+    this.files.clear();
     this.devices.clear();
     const socket = this.socket;
     this.socket = undefined;
@@ -311,18 +314,34 @@ export class RemoteSession {
       if (typeof msg?.viewer !== 'string') return;
       const { viewer, type, body } = msg;
       if (type === 'leave') {
+        this.files.clear(viewer);
         this.viewers.delete(viewer);
         this.devices.delete(viewer);
         return;
       }
       if (typeof msg.device === 'string' && msg.device) this.devices.set(viewer, msg.device.slice(0, 40));
       if (type === 'watch' && this.viewers.size < 32) {
+        this.files.clear(viewer);
         const nodes = this.store.getViewState().orgNodes;
         const agent = nodes.find((n) => n.agentId === body?.agent)?.agentId ?? nodes[0]?.agentId ?? 'chief';
         this.viewers.set(viewer, new RemoteView(agent, body?.updates === true, body?.rows === true));
         this.publish();
       }
-      if ((type === 'action' || type === 'history') && body && this.viewers.has(viewer)) {
+      if (type==='filePull'||type==='fileStop') {
+        void this.files.pull(viewer,body?.key,type==='fileStop');
+        return;
+      }
+      const view=this.viewers.get(viewer);
+      if (type==='history' && body?.files && view) {
+        const generation=this.client.expectedGeneration;
+        const current=()=>this.socket===ws && ws.readyState===WebSocket.OPEN && this.viewers.get(viewer)===view &&
+          this.client.connected && generation===this.client.expectedGeneration && !this.store.getViewState().offline &&
+          !switching(this.progress) && (!binding || remoteBinding.matchesPairing(this.principal!,remoteOrigin(this.url)));
+        void this.files.request(this.client,this.workspace,viewer,body.id,body.files,current,
+          (type,body)=>this.reply(viewer,type,body),()=>ws.bufferedAmount);
+        return;
+      }
+      if ((type === 'action' || type === 'history') && body && view) {
         void this.handle(viewer, type, body);
       }
     };
@@ -385,6 +404,7 @@ export class RemoteSession {
         typed: true, // reads a typed command itself, see Action.line
         acks: true, // see Action.ack
         diffs: true, // see Action.changes. A field named `changes` would make this frame an update.
+        files: true,
         offline: current.offline,
         canUpgrade: this.canUpgrade,
         canReset: !!this.reset,

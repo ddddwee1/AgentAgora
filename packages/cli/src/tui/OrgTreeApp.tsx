@@ -274,7 +274,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     '分享范围  ' + state.workspaceId,
     ...(!sharing && pairStep ? [pairStep.message] : []),
     ...(!sharing && !pairStep ? ['首次使用按 P 配对这台电脑，配对后按 R 开启分享。'] : []),
-    '网页可查看对话和操作任务。中继可读取转发内容，仅向可信站点分享。',
+    '网页登录者可操作任务、查看和下载工作区文件。中继可读取转发内容，仅向可信站点分享。',
     ...(remote.canUpgrade && deployment?.enabled ? ['完整升级  推送至 ' + deployment.destination] : []),
     ...(state.retired?.length ? ['已归档或暂停  ' + state.retired.length + ' · ' + state.retired.slice(-4).join('、')] : []),
     ...(loginText ? ['最近登录  ' + loginText, '网页可查看全部登录记录。看到不认识的登录，请关闭分享并更换密码。'] : []),

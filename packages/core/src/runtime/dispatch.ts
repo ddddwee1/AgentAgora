@@ -819,7 +819,7 @@ export class TurnDispatcher {
               return;
             }
             const delivery = task && !question && !missing && !next && !status && finalEv.type === 'turn.completed'
-              ? collectDelivery(store, task, activeExec!, reply, observation)
+              ? collectDelivery(store, task, activeExec!, reply, observation, (submitted ?? finalEv.report)?.files)
               : undefined;
             if (delivery==='delivered' && unconfirmed) {
               store.setSetting('implicit:'+attemptId,true);

@@ -69,7 +69,7 @@ function board(saveDocument?:boolean, share=false) {
       offset:'integer',limit:'integer'},['action']);
 }
 
-const reportFields={assessment:strings,evidenceRefs:strings};
+const reportFields={assessment:strings,evidenceRefs:strings,files:strings};
 // Outside a task a member still answers a handoff, goes on with work it saved, and looks after its running job.
 const between=['accept','decline','resume','checkpoint','job'];
 const betweenText='accept、decline 传 taskIds 单项、checkpointId 和 text，决定是否接手移交。resume 同样传参，继续自己保存了进度的任务。'+
@@ -89,7 +89,7 @@ function collaboration(role:AgentRole, running:boolean, opinion=false, repoWrite
       ...(chat && {followUp:{type:'string',description:'接着做自己以前的一份有效交付'}}),
       ...devices,repoWrite:{type:'boolean',description:'false 使用临时目录'}},['action']);
   return tool('agora_collaborate',
-    (running ? 'report 提交 text 正文（上限 128 KiB）、assessment 结论数组和可选 evidenceRefs，同一轮再交以最后一次为准，未完成时用 continue 或 blocked。review 复审，delegate 派单。默认不阻塞，required:true 将每个结果列为必需，wait 仅支持 any，传多个 taskIds 或省略以等自己派出的未收结果。任一有结果立即返回或唤醒一次。其余任务继续运行，需要时再次 wait。reviewOf 仅引用本目标内另一成员的交付。continue 续跑，blocked 求助，user:true 问用户。message 传 agent 留言，加 taskIds 回答成员的求助。claim 传 resource 别名，冲突可 continue 带资源和 text 排队，release 提前释放。' :
+    (running ? 'report 提交 text 正文（上限 128 KiB）、assessment 结论数组、可选 evidenceRefs 和工作区相对产物路径 files，同一轮再交以最后一次为准，未完成时用 continue 或 blocked。review 复审，delegate 派单。默认不阻塞，required:true 将每个结果列为必需，wait 仅支持 any，传多个 taskIds 或省略以等自己派出的未收结果。任一有结果立即返回或唤醒一次。其余任务继续运行，需要时再次 wait。reviewOf 仅引用本目标内另一成员的交付。continue 续跑，blocked 求助，user:true 问用户。message 传 agent 留言，加 taskIds 回答成员的求助。claim 传 resource 别名，冲突可 continue 带资源和 text 排队，release 提前释放。' :
       'review 征求意见，答复收齐后自动接回你，继续完成原请求。delegate 派单，或传 agent=chief 自己执行。') +
     (chief && (running || chat)?'用户在本轮明确要求暂停时先查询 goals，pause 传 waveId，部分收尾可加 taskIds。':'')+
     'invite 可邀请同事，用户要求归档空闲成员时由 Chief 用 archive。用 text 和 agent 或 members 派单，成员名称不决定模型。材料写进 text 或写明文件路径。'+messageHelp+

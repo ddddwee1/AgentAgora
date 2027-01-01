@@ -123,3 +123,135 @@ export class Grants {
     call.finish([400, 404, 409, 429, 503].includes(status) ? status : 502);
   }
 }
+
+const raster = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const component = name => encodeURIComponent(name.toWellFormed()).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16));
+
+// Browser downloads are independent of external Agent grants. A single-use
+// ticket is tied to a login and a live viewer. No file is persisted here.
+export class Downloads {
+  constructor(users, hosts, connected, send) {
+    this.users = users;
+    this.hosts = hosts;
+    this.connected = connected;
+    this.send = send;
+    this.items = new Map();
+  }
+
+  valid({ view, host, id }) {
+    return (
+      view.ws.readyState === 1 &&
+      host.ws.readyState === 1 &&
+      view.host === id &&
+      this.hosts.get(id) === host &&
+      !host.restarting &&
+      this.connected(host) &&
+      this.users.valid(view.session) &&
+      view.uid === host.uid
+    );
+  }
+  touch(item) {
+    clearTimeout(item.timer);
+    item.timer = setTimeout(() => this.close(item, item.res && '文件传输超时，请重试'), 45000).unref();
+  }
+  close(item, message) {
+    if (!this.items.delete(item.ticket)) return;
+    clearTimeout(item.timer);
+    const { res, view, host, key } = item;
+    if (res && !res.writableEnded) res.destroy();
+    this.send(host.ws, { type: 'fileStop', viewer: view.id, body: { key } });
+    if (message && view.host === item.id) this.send(view.ws, { type: 'fileError', host: item.id, body: { message } });
+  }
+  disconnect(client) {
+    for (const item of this.items.values()) if (!client || item.host === client || item.view === client) this.close(item);
+  }
+  review() {
+    for (const item of this.items.values()) if (!this.valid(item)) this.close(item);
+  }
+
+  offer(id, host, view, body) {
+    const item = { id, host, view, key: body?.key, ticket: randomUUID(), size: body?.size, received: 0 };
+    if (!view || !this.valid(item) || typeof item.key !== 'string' || !/^[0-9a-f-]{36}$/.test(item.key)) return;
+    const { name, size, mime, zip } = body;
+    const ok =
+      typeof name === 'string' &&
+      name.length <= 300 &&
+      !/[/\\\p{Cc}\p{Cf}]/u.test(name) &&
+      (zip === true ? size === null && !mime : Number.isSafeInteger(size) && size >= 0 && (!mime || raster.has(mime)));
+    if (!ok || this.items.size >= 96 || [...this.items.values()].some(x => x.key === item.key && x.host === host)) {
+      this.send(host.ws, { type: 'fileStop', viewer: view.id, body: { key: item.key } });
+      return this.send(view.ws, {
+        type: 'result',
+        host: id,
+        body: { id: body.id, ok: false, message: '暂时不能下载，请稍后再试' },
+      });
+    }
+    item.name = name;
+    item.mime = mime;
+    item.zip = zip === true;
+    this.items.set(item.ticket, item);
+    this.touch(item);
+    this.send(view.ws, {
+      type: 'result',
+      host: id,
+      body: {
+        id: body.id,
+        ok: true,
+        files: {
+          ...body.files,
+          ticket: item.ticket,
+          mime,
+          name,
+          zip: item.zip,
+        },
+      },
+    });
+  }
+
+  open(ticket, req, res) {
+    const item = this.items.get(ticket);
+    if (!item || item.res || this.users.session(req) !== item.view.session || !this.valid(item))
+      return res.writeHead(404).end();
+    item.res = res;
+    res.once('close', () => this.close(item));
+    res.once('error', () => this.close(item));
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox; frame-ancestors 'none'");
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('Content-Type', item.mime || (item.zip ? 'application/zip' : 'application/octet-stream'));
+    res.setHeader('Content-Disposition', (item.mime ? 'inline' : 'attachment') + "; filename*=UTF-8''" + component(item.name));
+    if (item.size !== null) res.setHeader('Content-Length', item.size);
+    if (item.size === 0) return res.end();
+    this.pull(item);
+  }
+
+  pull(item) {
+    if (!this.items.has(item.ticket)) return;
+    if (!this.valid(item) || item.res.destroyed) return this.close(item);
+    item.waiting = true;
+    this.touch(item);
+    this.send(item.host.ws, { type: 'filePull', viewer: item.view.id, body: { key: item.key } });
+  }
+  receive(host, viewer, body) {
+    const item = [...this.items.values()].find(t => t.host === host && t.view.id === viewer && t.key === body?.key);
+    if (!item?.waiting || !item.res) return;
+    if (!this.valid(item)) return this.close(item);
+    item.waiting = false;
+    const { res, size } = item;
+    if (body.done && (size === null || size === item.received)) {
+      res.end();
+      return this.close(item);
+    }
+    if (!body.data || typeof body.data !== 'string' || body.data.length > 262144)
+      return this.close(item, '下载中断，文件可能已变化或目录过大');
+    const bytes = Buffer.from(body.data, 'base64');
+    item.received += bytes.length;
+    if (!bytes.length || (size !== null && item.received > size)) return this.close(item, '文件大小已变化，请刷新');
+    if (item.received === size) {
+      res.end(bytes);
+      return this.close(item);
+    }
+    if (res.write(bytes)) this.pull(item);
+    else res.once('drain', () => this.pull(item));
+  }
+}
