@@ -65,7 +65,7 @@ export function turnFailure(event: AgoraEvent) {
   if (event.code === 'CODEX_LOGIN') return 'Codex 登录已失效，本轮未完成。请在本机运行 codex login 后继续。';
   if (event.code === 'CODEX_TURN_FAILED') return 'Codex 执行失败，未获得最终交付。';
   if (event.code === 'CODEX_TURN_START_REJECTED') return 'Codex 拒绝启动本轮，未执行任务。';
-  if (event.code === 'AGY_INVALID_ARGUMENT' || event.code === 'AGY_INCOMPLETE') return event.message;
+  if (event.code === 'AGY_INVALID_ARGUMENT' || event.code === 'AGY_INCOMPLETE' || event.code === 'AGY_TRANSPORT') return event.message;
   // The Claude adapter words these itself, without text from the API or the engine's error output.
   if (['CLAUDE_LOGIN', 'CLAUDE_QUOTA', 'CLAUDE_MODEL_UNAVAILABLE', 'CLAUDE_BUSY', 'CLAUDE_INCOMPLETE', 'CLAUDE_TURN_FAILED',
     'CLAUDE_TURN_START_REJECTED'].includes(event.code)) return event.message;

@@ -100,7 +100,7 @@ export function resolveModel(config: ResolvedAgoraConfig, available: readonly En
 const modelIssues = new Map<string | undefined, ModelHold['reason'] | undefined>([
   ['CODEX_QUOTA', 'quota'], ['AGY_RESOURCE_EXHAUSTED', 'quota'], ['CODEX_MODEL_UNAVAILABLE', 'unavailable'],
   ['CODEX_CYBER_POLICY', undefined], ['CODEX_CONTEXT_FULL', undefined], ['CODEX_BUSY', undefined], ['CODEX_LOGIN', undefined],
-  ['AGY_INVALID_ARGUMENT', undefined], ['AGY_INCOMPLETE', undefined], ['ENGINE_EXITED', undefined],
+  ['AGY_INVALID_ARGUMENT', undefined], ['AGY_INCOMPLETE', undefined], ['AGY_TRANSPORT', undefined], ['ENGINE_EXITED', undefined],
   ['CLAUDE_QUOTA', 'quota'], ['CLAUDE_MODEL_UNAVAILABLE', 'unavailable'], ['CLAUDE_LOGIN', undefined], ['CLAUDE_BUSY', undefined],
   ['CLAUDE_INCOMPLETE', undefined], ['CLAUDE_TURN_FAILED', undefined], ['CLAUDE_TURN_START_REJECTED', undefined],
 ]);

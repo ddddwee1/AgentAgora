@@ -659,6 +659,9 @@ const agyWarning = '⚠ INVALID_ARGUMENT (code 400): Request contains an invalid
 
 it.each([
   [agyWarning, 'end_turn', 'AGY_INVALID_ARGUMENT'],
+  ['⚠️ NOT_FOUND (code 404): private engine detail', 'end_turn', 'AGY_TRANSPORT'],
+  ['⚠ UNAVAILABLE (code 503): private engine detail', 'end_turn', 'AGY_TRANSPORT'],
+  ['⚠ PERMISSION_DENIED (code 403): private engine detail', 'end_turn', 'AGY_INCOMPLETE'],
   ['\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5h34m36s.\n', 'end_turn', 'AGY_RESOURCE_EXHAUSTED'],
   ['⚠️ Individual quota reached.', 'end_turn', 'AGY_RESOURCE_EXHAUSTED'],
   ['说明\n⚠ Individual quota reached.\n这是示例。', 'end_turn', ''],
@@ -700,7 +703,7 @@ it.each([
   // What the member had written stays visible even when the turn failed.
   expect(events.flatMap(e=>e.type==='message.final' ? [e.text] : [])).toEqual(code ? [written].filter(Boolean) : [text]);
   const last = events.at(-1);
-  expect(last).toMatchObject(code ? {type:'turn.failed', code, retriable:false} : {type:'turn.completed', finalText:text});
+  expect(last).toMatchObject(code ? {type:'turn.failed', code, retriable:code==='AGY_TRANSPORT'} : {type:'turn.completed', finalText:text});
   expect(last).toMatchObject({usage:{turnUsage:{inputTokens:125,outputTokens:5}}});
   expect(JSON.stringify(last)).not.toContain('private engine detail');
 });

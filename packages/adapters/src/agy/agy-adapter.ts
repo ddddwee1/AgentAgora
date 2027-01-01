@@ -103,6 +103,11 @@ const quotaAfterText = /^⚠\uFE0F?\s+(?:Individual|Third-party|Model) quota rea
 // ordinary text chunks. Match the complete provider envelope, never a substring
 // of a model's report. Do not forward the upstream detail to shared clients.
 // `text` is what the member had written before, so that it is not lost.
+function transportFailure(http:number) {
+  if (http===404 || (Number.isInteger(http) && http>=500 && http<=599))
+    return {code:'AGY_TRANSPORT',nativeStatus:'HTTP '+http,message:'AGY 请求暂时失败（HTTP '+http+'）。'};
+}
+
 function promptFailure(reply: string, stop: string, error: JsonObject | null) {
   const whole = reply.trim(), start = whole.lastIndexOf('\n') + 1, last = whole.slice(start).trim();
   if (start ? quotaAfterText.test(last) : quotaNotice.test(last)) {
@@ -114,6 +119,8 @@ function promptFailure(reply: string, stop: string, error: JsonObject | null) {
   const text = warning ? '' : whole;
   const status = warning?.[1] ?? asNonEmptyString(error?.status);
   const http = Number(warning?.[2] ?? error?.code);
+  const transient=transportFailure(http);
+  if (transient) return {...transient,text};
   if (http === 400 && (!status || status === 'INVALID_ARGUMENT')) return { ...rejectedPrompt, text };
   if (http === 429) {
     return { code: 'AGY_RESOURCE_EXHAUSTED', nativeStatus: 'http_429', text,
@@ -353,7 +360,7 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
       if (text) activeTurn.queue.push({ type: 'message.final', hostSessionId, turnId: activeTurn.turnId, text, timestamp: Date.now() });
       this.finishWith(hostSessionId, activeTurn, 'turn.failed', {
         ...reason,
-        retriable: false, ...usageField,
+        retriable: reason.code==='AGY_TRANSPORT', ...usageField,
       });
       return;
     }
@@ -382,7 +389,12 @@ export class AgyAcpAdapter extends StdioSessionProviderBase<
     const isRpc = error instanceof AdapterRpcError;
     if (!isRpc) session.reconciliationRequired=true;
 
-    if (isRpc && !wasCancelling && (error.rpcCode === 400 || /\bINVALID_ARGUMENT \(code 400\)/.test(error.message))) {
+    const transient=isRpc && !wasCancelling && transportFailure(Number(error.rpcCode));
+    if (transient) {
+      this.finishWith(hostSessionId,activeTurn,'turn.failed',{
+        ...transient,retriable:true,...(finalUsage ? {usage:finalUsage} : {}),
+      });
+    } else if (isRpc && !wasCancelling && (error.rpcCode === 400 || /\bINVALID_ARGUMENT \(code 400\)/.test(error.message))) {
       this.finishWith(hostSessionId, activeTurn, 'turn.failed', {
         ...rejectedPrompt, retriable: false, ...(finalUsage ? { usage: finalUsage } : {}),
       });

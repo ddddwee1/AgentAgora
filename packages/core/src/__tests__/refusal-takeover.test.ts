@@ -377,3 +377,27 @@ describe('the engine that takes over', () => {
 
 
 });
+
+it.each(['recover','repeat','after tools'])('bounds AGY HTTP retries and preserves a resumable task (%s)',async mode=>{
+  const a=workspace();
+  a.onTurn((turn,{nth,taskId})=>{
+    const fields={hostSessionId:turn.hostSessionId,turnId:turn.turnId,timestamp:Date.now()};
+    if (nth===1 && mode==='after tools')
+      turn.emit({...fields,type:'tool.started',toolCallId:'compile',toolName:'shell',source:'native',input:{}});
+    if (nth===1 || (nth===2 && mode==='repeat')) {
+      turn.emit({...fields,type:'turn.failed',code:'AGY_TRANSPORT',message:'AGY 请求暂时失败（HTTP 404）。',nativeStatus:'HTTP 404',retriable:true});
+    } else {
+      expect(turn.prompt).toContain('先检查已有文件');
+      done(turn,'verified',taskId);
+    }
+  });
+  const result=await a.goal();
+  expect(a.turns).toHaveLength(mode==='after tools'?1:2);
+  expect(a.store.listDirectoryLocks()).toHaveLength(0);
+  if (mode!=='recover') {
+    expect(result.status).toBe('paused');
+    expect(a.store.listArtifacts()).toHaveLength(0);
+    a.org.waitGroupEngine.unpauseTask('user:cli','continue','owner-w');
+    expect((await a.org.runWave('w')).status).toBe('succeeded');
+  } else expect(result.status).toBe('succeeded');
+});

@@ -108,7 +108,7 @@ function isTransientSqliteBusyError(error: unknown): boolean {
 }
 
 export class TurnDispatcher {
-  private readonly startRetries = new Map<string, { failures: number; until: number; engine: string }>();
+  private readonly startRetries = new Map<string, { failures: number; until: number; engine: string; transport?:boolean }>();
 
   constructor(private readonly host: DispatchHost, private readonly hooks: Hooks) {}
 
@@ -117,6 +117,7 @@ export class TurnDispatcher {
     const retry = this.startRetries.get(taskId);
     const waitMs = retry ? retry.until - this.host.clock.now() : 0;
     if (!retry || waitMs <= 0) return;
+    if (retry.transport) return {waitMs,reason:'AGY 请求暂时失败，稍后自动接续一次'};
     return { waitMs, reason: `${retry.engine} 未能启动，稍后自动重试（第 ${retry.failures}/${START_RETRY_MS.length} 次）` };
   }
 
@@ -767,10 +768,19 @@ export class TurnDispatcher {
             // per revision, and never replay a turn that could have acted on a tool.
             const transient = !issue && !refusal && finalEv.type === 'turn.failed' &&
               (finalEv.retriable || finalEv.code === 'CODEX_BUSY');
-            const retryTurn = transient && !usedTools && store.getSetting('engineRetry:'+taskId) !== attempt.taskRevision;
+            const transport=finalEv.type==='turn.failed' && finalEv.code==='AGY_TRANSPORT';
+            const retryTurn = transient && !usedTools && !submitted && store.getSetting('engineRetry:'+taskId) !== attempt.taskRevision;
+            if (transport && task && task.revision===attempt.taskRevision && !joining) {
+              const hint='先检查已有文件、作业日志和外部操作，沿用已完成结果，只补齐缺失的工作和报告。';
+              const prior=store.getSetting<string>(stepKey)??'';
+              if (!prior.startsWith(hint)) store.setSetting(stepKey,hint+prior);
+            }
             if (retryTurn && !activeExec?.pauseInterrupted && !pauseRequested(store,taskId) && !store.goalControl(wave.waveId).paused) {
               store.setSetting('engineRetry:'+taskId, attempt.taskRevision);
               store.appendEvent('task.engine_retry', {taskId, attemptId, waveId:wave.waveId});
+              if (transport) store.onAfterCommit(()=>this.startRetries.set(taskId,{
+                failures:0,engine:'AGY',transport:true,until:clock.now()+1000,
+              }));
             }
             const point=checkpoint(store,taskId);
             const saved=point?.attemptId===attemptId && point.revision===attempt.taskRevision;
@@ -819,6 +829,16 @@ export class TurnDispatcher {
             // This transaction has already closed the execution intent, released
             // the lease and ruled out cancellation and unknown execution.
             if (live && status==='failed' && finalEv.type==='turn.failed') {
+              if (transport) {
+                // A failed response does not undo tool effects. Never replay
+                // such a turn automatically or discard a completed verification.
+                const reason=finalEv.message+(usedTools || submitted ? '本轮已有操作，已暂停。' : '自动重试仍未完成，已暂停。');
+                store.setSetting('turnError:'+taskId,reason);
+                store.updateTask(taskId,{status:'paused',prePauseStatus:'ready'});
+                store.appendEvent('wave.control_report',{waveId:wave.waveId,agentId:'chief',taskId,
+                  text:taskId+' · '+reason+'请核对已有成果后恢复。'});
+                return;
+              }
               if (transient) store.setSetting('turnError:'+taskId, (turnFailure(finalEv) ?? '引擎暂时不可用。') + (usedTools
                 ? '本轮已涉及工具操作，为避免重复执行已停止。'
                 : '自动重试一次后仍失败。'));
