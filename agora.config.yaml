@@ -13,6 +13,9 @@ runtime:
     execution: 12
   maxResidentProcesses: 16
   idleHibernateSec: 300
+  engineQuietSec: 120
+  toolQuietSec: 900
+  jobQuietSec: 900
 
 engines:
   codex: { model: gpt-6.2-sol, effort: max }
