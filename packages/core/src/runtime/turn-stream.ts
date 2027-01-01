@@ -149,6 +149,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       if (!changedActivity && prior?.phase===phase && ev.timestamp-prior.at<1000) continue;
       progress(phase,ev.timestamp);
       const delta={daemonEpoch,workspaceId,hostSessionId,turnId,phase,timestamp:ev.timestamp,
+        ...(task && changedActivity && {quietAfterMs:store.quietAfterMs(task.taskId)}),
         deltaType:ev.type==='thinking.delta'?'thinking.delta' as const:'tool.progress' as const,delta:'',
         ...(ev.type!=='thinking.delta' && {toolCallId:ev.toolCallId,tools:toolActivity()})};
       for (const sub of subscribers) sub.onTransientDelta?.(delta);
@@ -165,7 +166,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
     } else if (ev.type === 'turn.started') {
       progress('执行中',ev.timestamp);
       store.upsertTurnRecord({ ...record, nativeTurnOrRpcId: ev.nativeTurnOrRpcId ?? null, terminalStatus: 'running', endedAt: null });
-      store.appendEvent('turn.started', { ...execution, role, scheduler: scheduler.getStatusSnapshot(store) });
+      store.appendEvent('turn.started', { ...execution, role, ...(task && {quietAfterMs:store.quietAfterMs(task.taskId)}), scheduler: scheduler.getStatusSnapshot(store) });
     } else if (ev.type === 'approval.requested') {
       // An engine that is gone cannot be answered. Its turn ends on its own.
       await approve(ev, approvalFiles(ev, changed), context).catch(logFailure('approval', '没能答复引擎的执行申请'));
@@ -205,7 +206,7 @@ export async function consumeTurn(services: TurnServices, stream: AsyncIterable<
       completedTools++;
       progress(phase,ev.timestamp);
       store.appendEvent('turn.tool_completed',{...context,toolCallId,toolName,status,providerStatus,exitCode,durationMs,
-        phase,reason,completedTools,tools:toolActivity()});
+        phase,reason,completedTools,tools:toolActivity(),...(task && {quietAfterMs:store.quietAfterMs(task.taskId)})});
     } else if (ev.type === 'turn.completed' || ev.type === 'turn.cancelled' || ev.type === 'turn.failed') {
       terminal=ev;
     }

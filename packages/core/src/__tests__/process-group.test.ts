@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { groupAlive } from '../runtime/process-group.js';
+import { groupAlive, liveProcessCounts } from '../runtime/process-group.js';
 
 const files=vi.hoisted(()=>new Map<string,string>());
 vi.mock('node:fs',()=>({
@@ -34,8 +34,10 @@ it('ignores unrelated inaccessible stat entries only with independent group evid
   files.set('/proc/99/stat','denied');
   files.set('/proc/99/status','State:\tS (sleeping)\nNSpgid:\t90\t234\n');
   expect(groupAlive(234)).toBe(false);
+  expect(liveProcessCounts([234,90])).toEqual(new Map([[234,0],[90,1]]));
   files.set('/proc/99/status','denied');
   expect(groupAlive(234)).toBe(true);
+  expect(liveProcessCounts([234]).has(234)).toBe(false);
   files.set('/proc/99/stat','');
   files.set('/proc/99/status','State:\tS (sleeping)\nNSpgid:\t234\n');
   expect(groupAlive(234)).toBe(true);

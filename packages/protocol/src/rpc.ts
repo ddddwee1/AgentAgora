@@ -59,6 +59,7 @@ export const TransientStreamDeltaSchema = z.object({
   delta: z.string(),
   toolCallId: z.string().optional(), phase:z.string().optional(),
   tools:ToolActivitySchema.optional(),
+  quietAfterMs:z.number().positive().optional(),
   timestamp: z.number().int().nonnegative(),
 });
 export type TransientStreamDelta = z.infer<typeof TransientStreamDeltaSchema>;

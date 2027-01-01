@@ -41,9 +41,9 @@ export function coordinationSummary(store:WorkspaceStateStore,t:StoredTask,meta?
     if(review)out.pause=review.state==='pending'?'已核实停止，等待 Chief 决定':
       review.state==='failed'?'未能通知 Chief，保持暂停':'已通知 Chief，尚未恢复';
   }
-  if(live && store.now()-live.at>=120000) {
+  if(live && store.now()-live.at>=store.quietAfterMs(taskId,entries)) {
     out.activity=j?.status==='running'?'作业仍在运行，日志暂无更新':
-      live.tools?.count?'工具执行中，暂无输出':'引擎超过两分钟无进展，尚未确认停止';
+      live.tools?.count?'工具执行中，暂无输出':'引擎暂无新进展，尚未确认停止';
   }
   if(t.status==='failed')out.notified=store.getSetting<string>('notified:'+taskId);
   return Object.keys(out).length?out:undefined;

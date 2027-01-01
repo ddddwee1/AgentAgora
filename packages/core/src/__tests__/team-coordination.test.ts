@@ -812,3 +812,40 @@ it('keeps invited members across goals and restarts and archives only idle ident
   expect(()=>org.policyGate.assertPrincipalActive(member)).toThrow();
   expect(org.store.listArtifacts('next')).toHaveLength(1);
 });
+
+it('uses the configured tool quiet interval consistently and exposes only bounded labels to Chief',async()=>{
+  const {env,handler,add}=setup(),{org,clock}=env,{store}=org;
+  const {goalStatus}=await import('../runtime/goal-control.js');
+  const {chiefTask}=await import('../runtime/chief-task.js');
+  org.applyConfig({...org.config,runtime:{...org.config.runtime,toolQuietSec:600}});
+  add('slow');
+  let finish!:()=>void;
+  const gate=new Promise<void>(resolve=>{finish=resolve});
+  handler(async t=>{
+    t.emit({type:'tool.started',hostSessionId:t.hostSessionId,turnId:t.turnId,toolCallId:'a',toolName:'shell',
+      timestamp:clock.now(),source:'native',input:{command:'cmake --build private-location'}});
+    await gate;
+    deliver(t,'slow');
+  });
+  const running=org.runWave('wave-work');
+  const chat=vi.spyOn(org,'inChat').mockReturnValue(true);
+  try {
+    await vi.waitFor(()=>expect(store.activity.get('slow')?.tools?.count).toBe(1));
+    clock.advance(180000);
+    await org.sweepTimeouts();
+    const view=()=>chiefTask(org,store.getPrincipal('chief')!,'look',{action:'status',taskId:'slow'});
+    const status=view();
+    expect(status).toMatchObject({activeToolsCount:1,oldestToolElapsedMs:180000,quietAfterMs:600000,
+      activeTools:[{label:'编译构建',elapsedMs:180000}]});
+    expect(JSON.stringify(status)).not.toContain('private-location');
+    expect(goalStatus(org)[0]?.quiet).toEqual([]);
+    expect(org.buildWorkspaceSnapshot('tui').tasks[0]?.activity?.quietAfterMs).toBe(600000);
+    const alerts=()=>store.listEventsAfter(0).filter(e=>e.eventType==='task.inactive');
+    expect(alerts()).toHaveLength(0);
+    clock.advance(420000);
+    await org.sweepTimeouts();
+    expect(alerts()).toHaveLength(1);
+    expect(goalStatus(org)[0]?.quiet).toEqual(['a']);
+    expect(view()).toMatchObject({coordination:{activity:'工具执行中，暂无输出'}});
+  } finally {chat.mockRestore();finish();await running}
+});

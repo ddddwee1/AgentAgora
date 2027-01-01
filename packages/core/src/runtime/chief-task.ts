@@ -2,7 +2,7 @@ import { formatAgentActorKey, type AgentPrincipal } from '@agora/protocol';
 import type { AgoraOrchestrator } from '../orchestrator.js';
 import { conflict, deny } from '../support.js';
 import { pauseInfo, userPaused } from './goal-control.js';
-import { taskJobs } from './jobs.js';
+import { jobDiagnostics, taskJobs } from './jobs.js';
 import { checkpoint } from './checkpoints.js';
 import { pendingReview, stopReview, type StopReview } from './stop-review.js';
 import { coordinationSummary } from './observations.js';
@@ -91,6 +91,7 @@ export function chiefTask(org:AgoraOrchestrator, actor:AgentPrincipal, commandId
     const attempt=store.listAttempts(t.taskId).at(-1);
     const jobs=org.jobs.refresh(t.taskId);
     const activity=store.activity.get(t.taskId);
+    const now=store.now(), tools=activity?.tools?.running??[];
     const wave=store.getWave(waveId)!;
     const pending=store.listDependencies({requesterTaskId:t.taskId}).filter(d=>d.stage==='requested');
     return {
@@ -99,12 +100,14 @@ export function chiefTask(org:AgoraOrchestrator, actor:AgentPrincipal, commandId
       ...pauseInfo(store,t),cancelled:wave.cancelledByUser || t.status==='cancelled',
       modelHold:org.models.holds.find(h=>h.agentId===t.assignee && h.waveId===waveId)?.reason,
       coordination:coordinationSummary(store,t),lastActivityAt:activity?.at??attempt?.endedAt??attempt?.startedAt,
+      quietAfterMs:store.quietAfterMs(t.taskId,jobs),activeToolsCount:activity?.tools?.count??0,
+      oldestToolElapsedMs:tools.length?Math.max(0,now-Math.min(...tools.map(tool=>tool.startedAt))):null,
+      activeTools:tools.map(({label,startedAt})=>({label,elapsedMs:Math.max(0,now-startedAt)})),
       attempt:attempt && {attemptId:attempt.attemptId,status:attempt.status},
       waitingFor:[...new Set(pending.map(d=>d.targetTaskId).filter(Boolean))],
       pendingAnswers:store.listUserInputs({taskId:t.taskId,status:'pending'}).length,
       interrupted:interrupted().map(i=>({attemptId:i.attemptId,evidence:i.stopEvidence})),
-      jobs:jobs.filter(j=>j.status!=='exited' || j.attemptId===attempt?.attemptId)
-        .map(j=>({jobId:j.id,attemptId:j.attemptId,external:!!j.external,status:j.status,exitCode:j.exitCode})),
+      jobs:jobDiagnostics(jobs.filter(j=>j.status!=='exited' || j.attemptId===attempt?.attemptId),now),
     };
   };
   if (action==='status') return describe();

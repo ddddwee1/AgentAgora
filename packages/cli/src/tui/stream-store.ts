@@ -363,7 +363,7 @@ export class TuiStreamStore {
 
     if (ev.eventType === 'turn.tool_completed' && agentId) {
       const count=typeof p.completedTools==='number' ? p.completedTools : (this.activity.get(agentId)?.completedTools??0)+1;
-      this.noteProgress(agentId, String(p.phase || '工具调用'), ev.createdAt, {completedTools:count,tools:p.tools as Activity['tools']});
+      this.noteProgress(agentId, String(p.phase || '工具调用'), ev.createdAt, {completedTools:count,tools:p.tools as Activity['tools'],quietAfterMs:p.quietAfterMs as number|undefined});
       this.notifyListeners();
       return;
     }
@@ -374,7 +374,7 @@ export class TuiStreamStore {
         if (eventType === 'turn.started') {
           this.runningAgents.add(agentId);
           this.activity.delete(agentId);
-          this.noteProgress(agentId, '执行中', ev.createdAt);
+          this.noteProgress(agentId, '执行中', ev.createdAt,{quietAfterMs:p.quietAfterMs as number|undefined});
           this.lastFinal.delete(agentId);
           this.appendLines(agentId, `── turn.started (${String(p.turnId ?? '')}) ──`);
         }
@@ -447,7 +447,7 @@ export class TuiStreamStore {
     if (this.closedTurns.get(id)===delta.turnId) return;
     if (delta.deltaType!=='message.delta') {
       if (delta.phase && this.runningAgents.has(id)) {
-        this.noteProgress(id,delta.phase,delta.timestamp,delta.tools ? {tools:delta.tools} : undefined);
+        this.noteProgress(id,delta.phase,delta.timestamp,delta.tools ? {tools:delta.tools,...(delta.quietAfterMs && {quietAfterMs:delta.quietAfterMs})} : undefined);
         this.notifyListeners();
       }
       return;

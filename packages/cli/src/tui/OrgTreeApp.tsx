@@ -243,7 +243,9 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   ] : [];
   const historyRows=panel==='tasks'&&split&&panelRequest ? Math.min(6,Math.floor(height/3)) : 0;
   const listHeight=height-overview.length-historyRows;
-  const quiet=(t:typeof current)=>t?.status==='running' && now-(state.activity?.[t.assignee]?.at??t.activity?.at??t.updatedAt)>=120_000;
+  const idle=(item?:NonNullable<NonNullable<typeof current>['activity']>,at=now)=>
+    now-(item?.at??at)>=(item?.quietAfterMs??(item?.tools?.count?900_000:120_000));
+  const quiet=(t:typeof current)=>t?.status==='running' && idle(state.activity?.[t.assignee]??t.activity,t.updatedAt);
   const age = (at:number) => {
     const s=Math.max(0,Math.floor((now-at)/1000));
     return s<60 ? s+'s' : Math.floor(s/60)+'min';
@@ -251,7 +253,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const tools = live?.tools;
   const firstTool = tools?.running[0];
   const liveText = live && [live.agentId!==focus && live.agentId,
-    now-live.at>=120_000?'无新进展 · 上次 '+live.phase:live.phase,
+    idle(live)?'无新进展 · 上次 '+live.phase:live.phase,
     firstTool && firstTool.label+' '+age(firstTool.startedAt)+(tools!.count>1?' · 并行 '+tools!.count+' 项':''),
     firstTool?.outputAt!=null && '上次输出 '+age(firstTool.outputAt)+' 前',
     age(live.at)+' 前有活动',
@@ -283,7 +285,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ...(capture?[captureLabel(capture),...lessons.map((l,i)=>
       (l===chosenLesson?'› ':'  ')+(i+1)+'. '+(l.title??'原修订已变化')+' · '+l.taskId+' · '+(l.publication==='published'?'已分享':l.publication?'本机核对':'本机稿')),
       ...(chosenLesson?['K 切换条目 · E 查看依据'+(chosenLesson.title?' · V 查看正文':'')+(chosenLesson.canShare?' · S 分享':'')]:[])]:[]),
-    ...(quiet(task)?['已超过 2 分钟无新进展，尚未收到结束回执。']:[]),
+    ...(quiet(task)?['超过当前阶段的静默时限，尚未收到结束回执。']:[]),
     ...(task.steerPending?['插话送达待确认，避免重复发送。']:[]),
     ...(task.queueReason ? [task.queueReason] : []),
     ...(task.coordination ? [task.coordination.progress,task.coordination.pause,task.coordination.job,task.coordination.activity,
@@ -739,7 +741,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
             </Text>}
           </Box>
           <Box flexDirection="column" height={height} overflow="hidden">{content()}</Box>
-          {liveText && <Text wrap="truncate-end" color={live && now-live.at>=120000?'yellow':'green'}>{'● '+oneLine(liveText)}</Text>}
+          {liveText && <Text wrap="truncate-end" color={live && idle(live)?'yellow':'green'}>{'● '+oneLine(liveText)}</Text>}
         </Box>
       </Box>
       {alert && (

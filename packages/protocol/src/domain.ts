@@ -112,7 +112,7 @@ export const TaskSchema = z.object({
   summary: z.string().optional(),
   resource: ResourceSchema.extend({held:z.boolean()}).optional(),
   assessment:z.array(AssessmentSchema).optional(),
-  activity:z.object({phase:z.string(),at:z.number(),since:z.number(),tools:ToolActivitySchema.optional(),
+  activity:z.object({phase:z.string(),at:z.number(),since:z.number(),quietAfterMs:z.number().positive().optional(),tools:ToolActivitySchema.optional(),
     lastMessageAt:z.number().optional(), completedTools:z.number().optional()}).optional(),
   progress: WorkProgressSchema.optional(),
   deliveryState: z.enum(['delivered', 'accepted', 'pending', 'rejected']).optional(),

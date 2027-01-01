@@ -230,7 +230,7 @@ it('lets Chief stop only the selected local job with a live handle and a matchin
   const call=(args:Record<string,unknown>)=>chiefTask(org,chief,'stop-test',{action:'stop_job',taskId:'task-work',revision:1,...args});
   let id='';
   env.setTurnHandler(async t=>{
-    if(!id)id=run({jobAction:'start',argv:[process.execPath,'-e','setTimeout(()=>{},60000)']}).jobId;
+    if(!id)id=run({jobAction:'start',argv:[process.execPath,'-e','console.log("private log");setTimeout(()=>{},60000)']}).jobId;
     t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',finalText:'ok。',report:{}});
   });
   const pending=org.runWave('wave-job');
@@ -238,7 +238,12 @@ it('lets Chief stop only the selected local job with a live handle and a matchin
     await vi.waitFor(()=>expect(currentJob(store,'task-work')?.status).toBe('running'));
     expect(()=>call({jobId:id,revision:99})).toThrow(/revision/);
     expect(()=>call({jobId:'other'})).toThrow(/jobId/);
-    expect(call({action:'status'})).toMatchObject({jobs:[{jobId:id,status:'running',external:false}]});
+    await vi.waitFor(()=>expect(readFileSync(currentJob(store,'task-work')!.log!,'utf8')).toContain('private log'));
+    const status=call({action:'status'});
+    expect(status).toMatchObject({quietAfterMs:900000,jobs:[{jobId:id,status:'running',external:false,startedAt:expect.any(Number),
+      elapsedMs:expect.any(Number),logBytes:12,lastOutputAt:expect.any(Number),aliveProcs:1}]});
+    expect(JSON.stringify(status)).not.toContain('private log');
+    expect(JSON.stringify(status)).not.toContain(currentJob(store,'task-work')!.log);
     expect(call({jobId:id})).toMatchObject({requested:true});
     expect(call({jobId:id})).toMatchObject({requested:true});
     await vi.waitFor(()=>expect(currentJob(store,'task-work')?.status).toBe('exited'));

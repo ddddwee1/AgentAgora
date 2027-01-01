@@ -70,7 +70,7 @@ function describe(host:Host, wave:StoredWave, tasks:StoredTask[]) {
   for (const task of tasks) {
     if (task.status==='running') running.add(task.assignee);
     const activity=store.activity.get(task.taskId);
-    if (activity && running.has(task.assignee) && host.clock.now()-activity.at>=120_000) quiet.add(task.assignee);
+    if (activity && running.has(task.assignee) && host.clock.now()-activity.at>=store.quietAfterMs(task.taskId)) quiet.add(task.assignee);
     (finished(task) ? completed : deferred).add(task.assignee);
     if (task.status==='paused') individual.add(task.taskId);
   }
@@ -115,7 +115,7 @@ export function describeGoal(g:Goal) {
   return [
     state+' · '+g.title+' · '+g.waveId,
     '本目标仍在执行  '+(g.running.join('、')||'无'),
-    g.quiet.length && '超过两分钟无新进展，尚无停止回执  '+g.quiet.join('、'),
+    g.quiet.length && '超过当前阶段的静默时限，尚无停止回执  '+g.quiet.join('、'),
     g.uncertain.length && '核验停止中  '+g.uncertain.join('、'),
     g.waiting.length && '当前未执行  '+g.waiting.join('、'),
     g.ended.length && '已结束  '+g.ended.join('、'),

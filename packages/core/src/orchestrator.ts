@@ -166,6 +166,7 @@ export class AgoraOrchestrator {
       },
     });
     const config=options.config??this.store.getSetting<ResolvedAgoraConfig>('config')??parseAgoraConfig({});
+    this.store.quietPolicy=()=>this.config.runtime;
     this.effectiveConfig = {...config, knowledge:KnowledgeConfigSchema.parse(config.knowledge??{}), runtime: {...config.runtime, concurrency:ConcurrencyConfigSchema.parse(config.runtime.concurrency)}};
     this.policyGate = new PolicyGate(this.store);
     this.lockManager = new DirectoryWriteLockManager(this.store, this.clock);
@@ -1230,15 +1231,16 @@ export class AgoraOrchestrator {
       const {attemptId,taskId,waveId}=exec;
       const a=this.store.activity.get(taskId);
       const at=a?.at??this.store.getAttempt(attemptId)?.startedAt??now;
-      if(now-at<120000) {this.quietAttempts.delete(attemptId);continue}
+      const quietAfterMs=this.store.quietAfterMs(taskId);
+      if(now-at<quietAfterMs) {this.quietAttempts.delete(attemptId);continue}
       if(this.quietAttempts.has(attemptId)||exec.settling) continue;
       this.quietAttempts.add(attemptId);
       const job=currentJob(this.store,taskId);
       const phase=job?.attemptId===attemptId && job.status==='running'?
         (job.external?'等待外部作业回执':'本地作业运行中，暂无新日志'):a?.tools?.count?'工具暂无新输出':a?'引擎未返回新进展':'正在启动引擎';
-      this.store.appendEvent('task.inactive',{taskId,waveId,attemptId,phase});
+      this.store.appendEvent('task.inactive',{taskId,waveId,attemptId,phase,quietAfterMs});
       this.store.appendEvent('wave.control_report',{agentId:'chief',waveId,
-        text:exec.agentId+' · '+taskId+' 已超过两分钟无进展，'+phase+'。现场仍保留。'});
+        text:exec.agentId+' · '+taskId+' 已超过 '+quietAfterMs/1000+' 秒无进展，'+phase+'。现场仍保留。'});
     }
   }
 

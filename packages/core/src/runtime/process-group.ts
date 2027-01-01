@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 
 type State = 'live' | 'gone' | 'unknown';
@@ -8,10 +9,9 @@ function probe(pid:number):State {
   catch (error) { return (error as NodeJS.ErrnoException).code==='ESRCH' ? 'gone' : 'unknown'; }
 }
 
-function member(id:string,pgid:number):State|undefined {
+function member(id:string) {
   const path='/proc/'+id+'/';
-  const classify=(group:string,state:string) => Number(group)!==pgid ? undefined :
-    state==='Z' || state==='X' || state==='x' ? 'gone' : 'live';
+  const classify=(group:string,state:string) => ({group:Number(group),dead:/^[ZXx]$/.test(state)});
   try {
     const stat=readFileSync(path+'stat','utf8');
     // A process name may contain spaces and closing parentheses.
@@ -26,7 +26,6 @@ function member(id:string,pgid:number):State|undefined {
     const status=readFileSync(path+'status','utf8');
     const group=/^NSpgid:\s*(\d+)/m.exec(status)?.[1];
     const state=/^State:\s*(\S)/m.exec(status)?.[1];
-    if (group && Number(group)!==pgid) return;
     if (group && state) return classify(group,state);
   } catch (error) {
     if (vanished(error)) return;
@@ -43,15 +42,18 @@ export function groupState(pid:number):State {
   if (!Number.isSafeInteger(pid) || pid<=1 || process.platform==='win32') return 'unknown';
   const initial=probe(pid);
   if (initial!=='live' || process.platform!=='linux') return initial;
-  if (member(String(pid),pid)==='live') return 'live';
+  const leader=member(String(pid));
+  if (leader && leader!=='unknown' && leader.group===pid && !leader.dead) return 'live';
   let dead=false, uncertain=false;
   try {
     for (const id of readdirSync('/proc')) {
       if (!/^\d+$/.test(id)) continue;
-      const state=member(id,pid);
-      if (state==='live') return 'live';
-      if (state==='gone') dead=true;
-      if (state==='unknown') uncertain=true;
+      const entry=member(id);
+      if (entry==='unknown') uncertain=true;
+      else if (entry?.group===pid) {
+        if (!entry.dead) return 'live';
+        dead=true;
+      }
     }
   } catch { uncertain=true; }
   // Linux kill(0) sees zombies. With an incomplete/empty snapshot the last
@@ -61,3 +63,29 @@ export function groupState(pid:number):State {
 }
 
 export const groupAlive=(pid:number)=>groupState(pid)!=='gone';
+
+// Diagnostic sample only. Do not use a count as evidence to release a lease.
+// Read only group and state; never fetch a process command line.
+export function liveProcessCounts(pids:number[]) {
+  const counts=new Map<number,number>(pids.map(pid=>[pid,0]));
+  if (!counts.size) return counts;
+  const add=(group:number)=>{if (counts.has(group)) counts.set(group,counts.get(group)!+1)};
+  try {
+    if (process.platform==='linux') {
+      for (const id of readdirSync('/proc')) {
+        if (!/^\d+$/.test(id)) continue;
+        const entry=member(id);
+        if (entry==='unknown') return new Map<number,number>();
+        if (entry && !entry.dead) add(entry.group);
+      }
+    } else if (process.platform==='darwin') {
+      const rows=execFileSync('/bin/ps',['-axo','pgid=,state='],{encoding:'utf8',timeout:1000,stdio:['ignore','pipe','ignore']});
+      for (const row of rows.trim().split('\n')) {
+        const [group,state]=row.trim().split(/\s+/);
+        if (group && state && !/^[ZXx]/.test(state)) add(Number(group));
+      }
+    } else counts.clear();
+  } catch { counts.clear(); }
+  for (const [pid,count] of counts) if (!count && groupState(pid)!=='gone') counts.delete(pid);
+  return counts;
+}

@@ -1,4 +1,5 @@
 import { coordinationSummary } from '../runtime/observations.js';
+import { taskJobs, type Job } from '../runtime/jobs.js';
 import { allocation } from '../runtime/resources.js';
 import type { Resource, PoolStatusSnapshot, Task, WorkspaceSnapshot, TurnFinalOutputSummary } from '@agora/protocol';
 import { SqlStore } from './sql-store.js';
@@ -115,6 +116,14 @@ export class WorkspaceStateStore extends SqlStore {
   }
 
   readonly activity = new Map<string,NonNullable<Task['activity']> & {summary?:string}>();
+  quietPolicy:()=>{engineQuietSec?:number;toolQuietSec?:number;jobQuietSec?:number}=()=>({});
+  quietAfterMs(taskId:string,jobs:Job[]=taskJobs(this,taskId)) {
+    const policy=this.quietPolicy();
+    if (jobs.some(j=>j.status==='running'||j.status==='starting'||j.status==='stopping'))
+      return 1000*(policy.jobQuietSec??900);
+    if (this.activity.get(taskId)?.tools?.count) return 1000*(policy.toolQuietSec??900);
+    return 1000*(policy.engineQuietSec??120);
+  }
   // Only the current revision can supply delivery evidence. A review reply
   // records participation, never approval of the parent's final version.
   deliveryFacts(tasks: StoredTask[], waveId?: string) {
@@ -305,7 +314,7 @@ export class WorkspaceStateStore extends SqlStore {
             const current = this.activity.get(task.taskId);
             if (current) {
               const {summary,...activity} = current;
-              task.activity = activity;
+              task.activity = {...activity,quietAfterMs:this.quietAfterMs(task.taskId,(meta.get('job:'+task.taskId) as Job[])??[])};
               task.summary = summary;
             }
           }

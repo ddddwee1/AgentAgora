@@ -67,6 +67,9 @@ export const RuntimeConfigSchema = z.object({
   concurrency: ConcurrencyConfigSchema.default({}),
   maxResidentProcesses: z.number().int().positive().default(16),
   idleHibernateSec: z.number().int().positive().default(300),
+  engineQuietSec: z.number().int().positive().max(86400).optional(),
+  toolQuietSec: z.number().int().positive().max(86400).optional(),
+  jobQuietSec: z.number().int().positive().max(86400).optional(),
   // Written by earlier releases. Every workspace works like `yolo` now, so a file that asks for approvals must not
   // open as if it had not.
   defaultPermissionMode: z.literal('yolo', { errorMap: () => ({

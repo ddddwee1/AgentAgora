@@ -1,12 +1,12 @@
 import { spawn } from 'node:child_process';
-import { closeSync, openSync, statSync } from 'node:fs';
+import { closeSync, openSync, lstatSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { memberEnvironment } from '@agora/adapters';
 import type { WorkspaceStateStore,StoredTask } from '../store/state-store.js';
 import { deny, invalid } from '../support.js';
 import type { ActiveTaskExecution } from './sessions.js';
-import { groupAlive, groupState } from './process-group.js';
+import { groupAlive, groupState, liveProcessCounts } from './process-group.js';
 import { openScratch } from './scratch.js';
 export { groupAlive } from './process-group.js';
 
@@ -21,6 +21,23 @@ const key=(taskId:string)=>'job:'+taskId;
 export const taskJobs=(store:WorkspaceStateStore,id:string)=>store.getSetting<Job[]>(key(id))??[];
 export const latestJob=(jobs:Job[])=>jobs.find(j=>j.status!=='exited')??jobs.at(-1);
 export const currentJob=(store:WorkspaceStateStore,id:string)=>latestJob(taskJobs(store,id));
+
+function logInfo(job:Job) {
+  try {
+    const stat=job.log && lstatSync(job.log,{throwIfNoEntry:false});
+    if (stat && stat.isFile()) return {logBytes:stat.size,lastOutputAt:stat.size?Math.floor(stat.mtimeMs):null};
+  } catch { /* A log can disappear during cleanup. */ }
+  return {logBytes:null,lastOutputAt:null};
+}
+
+export function jobDiagnostics(jobs:Job[],now:number) {
+  const counts=liveProcessCounts(jobs.flatMap(j=>j.pid && !j.external && j.status!=='exited'?[j.pid]:[]));
+  return jobs.map(j=>({
+    jobId:j.id,attemptId:j.attemptId,external:!!j.external,status:j.status,exitCode:j.exitCode,
+    startedAt:j.startedAt,elapsedMs:Math.max(0,(j.status==='exited'?j.at:now)-j.startedAt),
+    ...(!j.external && j.status!=='exited' && {...logInfo(j),aliveProcs:j.pid?counts.get(j.pid)??null:null}),
+  }));
+}
 
 function save(store:WorkspaceStateStore,job:Job,state:Job['status']) {
   job.status=state;
@@ -205,7 +222,7 @@ export class Jobs {
       if(!ended) this.stop(exec.attemptId);
       else release();
       const update=()=>{
-        const at=items.reduce((last,{job})=>Math.max(last,(job.log && statSync(job.log,{throwIfNoEntry:false})?.mtimeMs)||job.at),0);
+        const at=items.reduce((last,{job})=>Math.max(last,job.at,logInfo(job).lastOutputAt??0),0);
         store.activity.set(exec.taskId,{phase:'后台作业执行中',at,since:items[0]!.job.startedAt});
       };
       update();

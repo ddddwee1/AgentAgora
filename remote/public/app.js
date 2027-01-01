@@ -233,7 +233,7 @@ const HINTS = { auto: '描述目标，@ 指定成员，/ 查看命令…', comma
 const knownMode = (mode) => Object.hasOwn(HINTS, mode) ? mode : 'auto';
 const MODE_NAMES = { command: '命令' };
 // Longer than this without a sign of life is worth a look.
-const QUIET_AFTER = 120_000;
+const quietAfter = live => live.quietAfterMs ?? (live.tools?.count ? 900_000 : 120_000);
 // Members carry the name of the directory before their own, as `main/w1`. A workspace has one directory, so it is left out.
 const name = (id) => (id === 'chief' ? 'Chief' : String(id).replace(/^[^/]+\//, ''));
 const modelFor = (id) => state.models?.find((m) => m.agentId === id);
@@ -1053,7 +1053,7 @@ function openRequest(t) {
   openTask(t);
 }
 const liveOf = (t) => t.status === 'running' ? state.activity?.[t.assignee] ?? t.activity : undefined;
-const isQuiet = (live) => !!live && Date.now() - live.at >= QUIET_AFTER;
+const isQuiet = (live) => !!live && Date.now() - live.at >= quietAfter(live);
 
 // The narrow layout and a collapsed sidebar share this one-line summary.
 function showLiveWork(work) {
@@ -1341,7 +1341,7 @@ function taskPage(task, back) {
     tools && keyed('tool-activity', div('activityBody',
       ...toolInfo(tools).map(label => el('span', '', label)))),
     question && keyed('question', div('alert warn', icon('chat'), el('span', '', question.summary))),
-    isQuiet(live)&&alert('超过两分钟无新进展，尚未收到结束回执。','warn'),
+    isQuiet(live)&&alert('超过当前阶段的静默时限，尚未收到结束回执。','warn'),
     task.steerPending&&alert('插话送达待确认，避免重复发送。','warn'),
     alert(task.queueReason, 'warn'), alert(task.startupError, 'danger'), alert(task.turnError, 'danger'),
     task.summary && keyed('summary', el('section', 'taskSummary', el('h3', '', task.deliveryState ? '交付摘要' : live?.lastMessageAt ? '上次发言 · ' + ago(live.lastMessageAt) : '最近进展'), markdown(task.summary))),
