@@ -1216,3 +1216,44 @@ it('keeps goal triage compact across waves and pages completed work on request',
   await a.user.submit('user:local','ask',{text:'check progress'});
   if (a.errors.length) throw a.errors[0];
 });
+
+it('lets Chief retire only its own stopped, superseded helper with an exact revision',async()=>{
+  const a=fixture(()=>{});
+  const {store}=a.org;
+  const {waveId}=store.createWave({goal:'replacement'});
+  const add=(taskId:string,parent?:string)=>store.createTask({waveId,taskId,projectId:'main',title:taskId,
+    acceptanceCriteria:'done',assignee:parent?'main/worker':'chief',required:false,
+    ...(parent && {helper:{action:'delegate' as const,parent,parentRevision:1,background:true}})});
+  add('owner');
+  add('replacement','owner');
+  add('old','owner');
+  const chat=vi.spyOn(a.org,'inChat').mockReturnValue(true);
+  const token=a.auth.issue(store.getPrincipal('chief')!);
+  const call=(taskId:string,revision?:number)=>a.router.callTool(token,'agora_task',{action:'cancel',taskId,revision,commandId:'discard'});
+  expect(()=>call('old',1)).toThrow();
+  a.org.waitGroupEngine.pauseTask('agent:chief','hold-root','owner');
+  expect(()=>call('owner',1)).toThrow();
+  store.updateTask('owner',{status:'succeeded'});
+  store.updateTask('replacement',{status:'succeeded'});
+  a.org.waitGroupEngine.pauseTask('user:cli','hold-user','old');
+  expect(()=>call('old',1)).toThrow();
+  a.org.waitGroupEngine.unpauseTask('user:cli','unhold','old');
+  a.org.waitGroupEngine.pauseTask('agent:chief','hold','old');
+  expect(()=>call('old')).toThrow(/revision/);
+  expect(()=>call('old',9)).toThrow(/revision/);
+  const live=vi.spyOn(a.org,'hasLiveTask').mockReturnValue(true);
+  expect(()=>call('old',1)).toThrow();
+  live.mockRestore();
+  store.setSetting('job:old',[{id:'outside',external:'batch',status:'unknown'}]);
+  expect(()=>call('old',1)).toThrow();
+  store.setSetting('job:old',[]);
+  a.org.controlGoal('user:cli','pause',{waveId,action:'pause'});
+  expect(()=>call('old',1)).toThrow();
+  a.org.controlGoal('user:cli','resume',{waveId,action:'resume'});
+  expect(call('old',1)).toMatchObject({requested:true,task:{status:'cancelled',revision:2}});
+  expect(call('old',1)).toMatchObject({requested:true});
+  expect(store.getTask('replacement')?.status).toBe('succeeded');
+  expect(store.getWave(waveId)?.status).toBe('succeeded');
+  expect(store.listEventsAfter(0).filter(e=>e.eventType==='task.chief_action' && e.payload.action==='cancel')).toHaveLength(1);
+  chat.mockRestore();
+});

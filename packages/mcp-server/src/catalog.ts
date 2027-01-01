@@ -117,8 +117,8 @@ export function sessionCatalog(role:AgentRole, profile:Profile, opts:Options={})
     {action:choices('status','resume'),taskId:'string',taskIds:strings,revision:'integer'},['action']));
   else if(canCheck && !opts.opinion && (running || opts.configure || opts.stopReview)) tools.push(tool('agora_task',
     'Chief 任务控制。agora_context(view=goals) 查编号。status 传 taskId 查阻塞、作业、暂停来源和 revision。pause 或 resume 自主暂停或恢复任务，传 taskId 或 taskIds 数组，已结束和目标暂停的任务跳过。'+
-    (opts.stopReview?'本轮只能处理通知指定的任务。':'执行中限本目标其他任务。recover 加 revision 核验旧执行或重查调度。核实停止后由你决定是否 resume。stop_job 加 revision、jobId 请求停止受管本地作业。requested 仅表示受理。'),
-    {action:choices('status','pause','resume',...(opts.stopReview?[]:['recover','stop_job'])),taskId:'string',taskIds:strings,
+    (opts.stopReview?'本轮只能处理通知指定的任务。':'执行中限本目标其他任务。recover 加 revision 核验旧执行或重查调度。核实停止后由你决定是否 resume。stop_job 加 revision、jobId 请求停止受管本地作业。cancel 传 taskId 和 revision，仅取消 Chief 自己暂停且已停止的过期子任务。requested 仅表示受理。'),
+    {action:choices('status','pause','resume',...(opts.stopReview?[]:['recover','stop_job','cancel'])),taskId:'string',taskIds:strings,
       revision:'integer',...(!opts.stopReview && {jobId:'string'})},['action']));
   if(!running && opts.configure) tools.push(configure);
   if(opts.commit) tools.push(commit);

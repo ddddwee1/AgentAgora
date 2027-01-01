@@ -1007,6 +1007,10 @@ export class AgoraOrchestrator {
     return this.sessions.executions(waveId).length > 0;
   }
 
+  hasLiveTask(taskId:string) {
+    return [...this.sessions.activeTaskExecutions.values()].some(e=>e.taskId===taskId);
+  }
+
   subscribe(sub: OrchestratorSubscriber): () => void {
     this.subscribers.add(sub);
     return () => {

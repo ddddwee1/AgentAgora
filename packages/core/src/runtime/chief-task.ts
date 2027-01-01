@@ -108,8 +108,8 @@ export function chiefTask(org:AgoraOrchestrator, actor:AgentPrincipal, commandId
     };
   };
   if (action==='status') return describe();
-  if (action!=='recover' && action!=='stop_job') deny('支持 status、pause、resume、recover 或 stop_job');
-  if (action==='recover' && jobId!==undefined) deny('recover 不接受 jobId');
+  if (action!=='recover' && action!=='stop_job' && action!=='cancel') deny('支持 status、pause、resume、recover、stop_job 或 cancel');
+  if (action!=='stop_job' && jobId!==undefined) deny('只有 stop_job 接受 jobId');
   const request={actorKey:formatAgentActorKey(actor.agentId),commandId,commandType:'chief.task',payload:args};
   const previous=store.lookupIdempotentCommand<{taskId:string;action:string;requested:boolean;revision:number}>(request);
   if (previous.found) return {...previous.result,task:describe()};
@@ -118,7 +118,8 @@ export function chiefTask(org:AgoraOrchestrator, actor:AgentPrincipal, commandId
   const control=store.goalControl(waveId);
   if (live?.taskId===taskId || control.paused || userPaused(store,task) || wave.cancelledByUser ||
       ['cancelled','succeeded','partial_success','failed'].includes(wave.status) ||
-      ['paused','cancelled','succeeded','failed','timed_out','awaiting_human'].includes(task.status))
+      (action!=='cancel' && task.status==='paused') ||
+      ['cancelled','succeeded','failed','timed_out','awaiting_human'].includes(task.status))
     deny('不能操作自身、暂停、已结束或等待用户答复的任务');
   const pending=interrupted();
   const attemptId=task.status==='running' ? store.listAttempts(task.taskId).at(-1)?.attemptId : undefined;
@@ -128,7 +129,24 @@ export function chiefTask(org:AgoraOrchestrator, actor:AgentPrincipal, commandId
   if (action==='recover' && !recheckJobs && !pending.length && !['ready','waiting_dependency'].includes(task.status))
     deny('只能核验中断执行或重新调度可执行和等待依赖的任务，运行中的任务可发 message');
   const receipt=store.executeIdempotentCommand({...request,handler:()=>{
-    if (action==='stop_job') {
+    if (action==='cancel') {
+      // Retire one superseded assignment. This route must never signal a
+      // process, release unverified work or consume a pending human answer.
+      if (!task.helper || task.status!=='paused' || pauseInfo(store,task)?.pausedBy!=='chief' ||
+          org.hasLiveTask(task.taskId) ||
+          store.listAttempts(task.taskId).some(a=>['running','cancelling','needs_reconciliation'].includes(a.status)) ||
+          store.listExecutionIntents({taskId:task.taskId}).some(i=>['pending_dispatch','dispatched','needs_reconciliation'].includes(i.status)) ||
+          store.listDirectoryLocks().some(l=>l.taskId===taskId) ||
+          store.listUserInputs({taskId:task.taskId,status:'pending'}).length ||
+          org.jobs.refresh(task.taskId).some(j=>j.status!=='exited'))
+        deny('只能取消 Chief 单独暂停且已核实停止、没有待答问题的子任务');
+      org.cancelTask(request.actorKey,'chief-cancel:'+commandId,task.taskId);
+      store.onAfterCommit(()=>{
+        // Committed cancellation has now reevaluated the parent's waits.
+        const summary=org.waveTracker.evaluateWaveSummary(waveId);
+        if (summary.status==='running') org.continueGoal(waveId,control.revision);
+      });
+    } else if (action==='stop_job') {
       const job=org.jobs.refresh(task.taskId).find(j=>j.id===jobId && j.revision===revision);
       if (!attemptId || !job || job.attemptId!==attemptId)
         deny('请指定本次执行正在运行的本地 jobId');
