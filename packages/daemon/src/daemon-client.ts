@@ -116,7 +116,7 @@ export class AgoraDaemonClient {
     if (this.connecting || !this.socket || this.socket.destroyed) await this.connect();
     if(this.expectedGeneration && method!=='workspace.attach')
       params={...params,expectedGeneration:this.expectedGeneration};
-    if ((method === 'workspace.library' || method === 'workspace.file_context') && this.operatorId && this.operatorId !== 'cli')
+    if ((method === 'workspace.library' || method === 'workspace.file_context' || method==='workspace.unresolved') && this.operatorId && this.operatorId !== 'cli')
       return this.call<T>(method,{...params,operatorId:this.operatorId,remoteRead:true});
     return this.call<T>(method, this.operatorId && params.operatorId === undefined && params.actorKey === undefined
       ? { ...params, operatorId: this.operatorId } : params);

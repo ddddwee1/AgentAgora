@@ -340,6 +340,7 @@ export class WaveDriver {
       const {seq,items}=acceptance;
       prompt+=' | 验收清单 '+JSON.stringify({seq,items:items.map(i=>({id:i.id,title:i.title,owner:i.owner,required:i.required,
         method:i.method,environment:i.environment,independent:i.independent,state:i.state,build:i.candidate?.build,
+        coverage:i.coverage,sourceRefs:i.sourceRefs,
         problems:i.findings.filter(f=>f.state!=='resolved').map(f=>[f.id,f.state,f.actual])}))}).slice(0,4500)+
         '。用 agora_context(view="assignment") 核对全清单。'+(helper?
           'report 用 checks 逐项写实测版本、环境和证据。修复用 addresses，独立复验通过用 resolves，未实测填 unverified。':

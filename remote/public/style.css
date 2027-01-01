@@ -2923,3 +2923,31 @@ div.changedFile { padding-left: 25px; }
   .checkDataList { padding-left:4px; }
   .checkHistory .link { min-height:44px; }
 }
+
+/* Cross-goal follow-up */
+.resolutionTools,.resolutionTop,.resolutionLink { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.resolutionTools { margin:8px 0; }
+.resolutionTop { flex-wrap:wrap; }
+.resolutionStats { display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:6px; margin:16px 0 8px; }
+.resolutionStats > div { display:grid; gap:4px; padding:12px; background:var(--side); border-radius:var(--r-ctl); }
+.resolutionStats b { font-size:20px; font-variant-numeric:tabular-nums; }
+.resolutionList,.resolutionPanel { min-width:0; overflow-wrap:anywhere; }
+.resolutionRow { width:100%; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:5px 10px; padding:15px 4px; border-bottom:1px solid var(--line); text-align:left; border-radius:0; }
+.resolutionRow > :not(svg) { grid-column:1; min-width:0; }
+.resolutionRow > svg { grid-row:1/4; grid-column:2; }
+.resolutionRow > b,.resolutionLink b { color:var(--text); font-size:14px; }
+.resolutionRow .resolutionTop { justify-content:flex-start; }
+.resolutionPanel { padding:14px; margin:12px 0; border:1px solid var(--line); border-radius:var(--r-ctl); }
+.resolutionPanel .resolutionTop h3 { margin:0; }
+.resolutionLink { width:100%; text-align:left; padding:10px 4px; min-height:44px; }
+.resolutionItem { display:grid; font-size:13px; line-height:1.5; gap:4px; margin:10px 0; }
+@media(max-width:480px) {
+  .resolutionTools button { min-height:42px; }
+  .resolutionStats > div { padding:9px 7px; }
+  #viewActions:has(button + button) button { padding-inline:6px; gap:3px; white-space:nowrap; }
+}
+@media(max-width:370px) {
+  .execution #viewActions button svg, .execution #viewTitle small { display:none; }
+  .execution #viewTitle h2 { white-space:nowrap; font-size:15px; }
+  .execution #viewActions { gap:4px; }
+}

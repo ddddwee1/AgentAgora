@@ -122,6 +122,7 @@ function answerChoices(questions:unknown) {
   if(!Array.isArray(questions)||questions.length!==1||!Array.isArray(questions[0]?.options))return;
   const labels=questions[0].options.map((o:{label?:unknown})=>o?.label);
   if(labels.length===2 && /^同意延期 [\w-]+$/.test(labels[0]) && labels[1]==='继续验证')return labels;
+  if(labels.length===2 && /^(确认不再跟进|同意延期|确认撤销关联) \d+ 项$/.test(labels[0]) && labels[1]==='保留原状')return labels;
 }
 
 function agentIdFromHostSession(hostSessionId: string): string {

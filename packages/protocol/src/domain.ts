@@ -7,6 +7,7 @@ import {
 } from './adapter.js';
 import { ActorKeySchema } from './identity.js';
 import { AcceptanceSchema, CheckReceiptSchema } from './acceptance.js';
+import { ResolutionSchema } from './resolution.js';
 
 export const WaveStatusSchema = z.enum([
   'running',
@@ -94,6 +95,7 @@ export const CaptureSummarySchema=z.object({
 export type CaptureSummary=z.infer<typeof CaptureSummarySchema>;
 
 export const TaskSchema = z.object({
+  resolution:ResolutionSchema.optional(),
   acceptance:AcceptanceSchema.optional(),
   checkReceipt:CheckReceiptSchema.optional(),
   waitsFor:z.array(z.string()).optional(),

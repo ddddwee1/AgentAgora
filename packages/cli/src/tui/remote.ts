@@ -44,6 +44,8 @@ type Action = {
   confirmStopped?: {taskId:string;ticket:string};
   reportTaskId?: string;
   reportBefore?: number;
+  resolutionBefore?: number;
+  unresolved?:{cursor?:string;includeClosed?:boolean;waveId?:string;taskId?:string};
   /** Asks for the uncommitted changes in the directory. Older pages name the project. */
   changes?: boolean | string;
   library?: {id?: string; offset?: number; limit?: number; action?: string; scope?: string; tag?: string; query?: string; ref?: string};
@@ -406,6 +408,7 @@ export class RemoteSession {
         acks: true, // see Action.ack
         diffs: true, // see Action.changes. A field named `changes` would make this frame an update.
         files: true,
+        resolutions:true,
         offline: current.offline,
         canUpgrade: this.canUpgrade,
         canReset: !!this.reset,
@@ -502,6 +505,13 @@ export class RemoteSession {
         if (share && !state.offline && this.viewers.get(viewer) === view) this.refreshQuota?.();
         return;
       }
+      if (type==='history' && body.unresolved) {
+        if(!share || state.offline || this.viewers.get(viewer)!==view)throw Error('请重新连接本机');
+        const {cursor,includeClosed,waveId,taskId}=body.unresolved;
+        const page=await this.client.request('workspace.unresolved',{workspaceId,cursor,includeClosed,waveId,taskId,limit:24});
+        if(this.share===share && this.viewers.get(viewer)===view)this.reply(viewer,'result',{id,ok:true,unresolved:page});
+        return;
+      }
       if (type==='history'&&body.focusTask) {
         if (!state.tasks?.some(t=>t.taskId===body.focusTask)) throw new Error('任务已变化，请刷新');
         view.focusTask(body.focusTask);
@@ -567,7 +577,8 @@ export class RemoteSession {
         const taskId = body.reportTaskId;
         if (!state.tasks?.some(t => t.taskId === taskId)) throw new Error('任务不存在，请刷新');
         const {report} = await this.client.request<{report: Parameters<typeof deliveryLabel>[0]}>('task.report',
-          {workspaceId, taskId, ...(Number.isSafeInteger(body.reportBefore) && {before:body.reportBefore})});
+          {workspaceId, taskId, ...(Number.isSafeInteger(body.reportBefore) && {before:body.reportBefore}),
+            ...(Number.isSafeInteger(body.resolutionBefore)&&{resolutionBefore:body.resolutionBefore})});
         if (this.viewers.get(viewer) === view) this.reply(viewer, 'result', {id, ok: true, report: {...report, deliveryLabel:deliveryLabel(report)}});
         return;
       }

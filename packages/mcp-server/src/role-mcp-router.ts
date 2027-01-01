@@ -1,4 +1,4 @@
-import { acceptanceContext, goalStatus, hasExchange } from '@agora/core';
+import { acceptanceContext, goalStatus, hasExchange, unresolved } from '@agora/core';
 import { createHash, randomUUID } from 'node:crypto';
 import type { AgentPrincipal } from '@agora/protocol';
 import { formatAgentActorKey, ModelChoiceSchema, ModelScopeSchema } from '@agora/protocol';
@@ -149,6 +149,12 @@ export class RoleScopedMcpRouter {
     switch (toolName) {
       case 'agora_context': {
         const activeExecution = execution;
+        if(args.view==='unresolved'){
+          if(principal.role!=='chief'||(!execution&&!chat) ||
+            Object.keys(args).some(k=>!['view','cursor','limit','taskId','waveId','includeClosed','from','to','commandId'].includes(k)))
+            throw new PolicyForbiddenError('仅 Chief 可以分页盘点历史来源');
+          return unresolved(store,args,principal.agentId,execution?.waveId);
+        }
         if (args.taskId!==undefined && (args.evidenceRef!==undefined || (args.view!==undefined && args.view!=='results') || !text('taskId')?.trim()))
           throw new PolicyForbiddenError('读取报告时请单传 taskId 或 evidenceRef，可附 offset 和 limit');
         const lookup=args.evidenceRef!==undefined || args.taskId!==undefined;

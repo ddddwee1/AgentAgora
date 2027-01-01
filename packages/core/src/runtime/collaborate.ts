@@ -10,11 +10,12 @@ import { checkpoint, decideCheckpoint, dropCheckpoint, saveCheckpoint } from './
 import { requirement } from './resources.js';
 import { REPORT_LIMIT } from './delivery.js';
 import { bindChecks, planAcceptance, prepareDeferral, validateChecks } from './acceptance.js';
+import { prepareResolution, resolutionAction } from './resolution.js';
 
 /** The longest chain of work handed on. */
 const MAX_DEPTH = 8;
 
-const actions = ['invite','archive','plan','report','pause','job','checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release'];
+const actions = ['invite','archive','plan','split','associate','reopen','report','pause','job','checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release'];
 
 function names(input: unknown): string[] {
   if (!Array.isArray(input) || !input.length || input.some(x => typeof x !== 'string' || !x.trim()))
@@ -89,6 +90,9 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   const active = org.getActiveExecutionContextForAgent(actor.agentId);
   const parent = active && store.getTask(active.taskId);
   const action = String(args.action);
+  if(args.resolution!==undefined && (action!=='blocked'||args.user!==true||args.defer!==undefined || !active))deny('历史决定只能用 blocked 加 user:true 单独申请');
+  const historical=['split','associate','reopen'].includes(action);
+  if(historical && (!active||actor.role!=='chief'))deny('请由 Chief 在收尾任务内核对历史来源');
   if ((action==='plan' && !active) || (args.criteria!==undefined && action!=='plan') ||
     (args.checkIds!==undefined && (!active || !['delegate','review'].includes(action))) ||
     (args.checks!==undefined && action!=='report') || (args.defer!==undefined && (action!=='blocked'||args.user!==true)))
@@ -165,6 +169,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   const { replayed, result } = store.executeIdempotentCommand({ actorKey, commandId, commandType: 'collaborate',
     payload: { ...args, attemptId: active.attemptId }, handler: () => {
       if (action==='plan') return planAcceptance(store,parent,args,messageText(args));
+      if(historical) return resolutionAction(store,parent,action,args,messageText(args));
       if (action==='report') {
         // The last word of a turn counts: a report replaces an earlier one, and progress saved in the turn.
         const key='submission:'+active.attemptId;
@@ -210,6 +215,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         if (note.length > 2000) invalid('INVALID_ARGUMENT','请简述下一步或需要回答的问题');
         if(args.defer!==undefined) prepareDeferral(store,parent,active.attemptId,args.defer);
         else store.setSetting('deferDraft:'+active.attemptId,undefined);
+        if(args.resolution!==undefined)prepareResolution(store,parent,active.attemptId,args.resolution);
+        else store.setSetting('resolutionRequest:ui-step-'+active.attemptId,undefined);
         org.setNextTaskStep(active.attemptId, action, note, args.user === true, request);
         return {next:action === 'continue' ? '本轮结束后自动继续。' : parent.helper && args.user !== true ? '本轮结束后先请委派人解答，必要时再询问用户。' : '本轮结束后等待用户回答。'};
       }

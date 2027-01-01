@@ -32,6 +32,8 @@ codex mcp add agora-remote --url https://remote.example.org/mcp --bearer-token-e
 
 从 0.51.0 开始，任务列表可带只读 `acceptance`。启用逐项验收的根任务提供 `state`、`passed`、`total`、`open`，分别表示当前状态、已通过项数、必验项数和未解决的阻塞发现数。只有根任务正式交付且 `state` 为 `passed` 才表示该清单通过。普通报告仅有分类，没有分母。接口不返回逐项证据、审批人或文件，也不提供验收操作。
 
+从 0.52.0 开始，任务列表可附带 `resolution`，仅含 `state`、`total`、`resolved`、`remaining`、`deferred` 和 `dismissed`。它描述这份交付的后续处理进度，延期仍算未完成，用户决定结束单列。原验收以 `acceptance` 为准。外部工具不能读取工作区收尾清单、关联详情或代替用户做决定。
+
 ## 调用 REST
 
 用 Node.js 22 或更高版本运行下面的只读示例。认证信息放在 `Authorization` 请求头中。客户端无需登录网页或读取本机设备凭据。

@@ -182,6 +182,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const [lessonIndex,setLessonIndex]=useState(0);
   const [cursor, setCursor] = useState(0);
   const [wave,setWave]=useState<string>();
+  const [historyMode,setHistoryMode]=useState(false);
+  const [linkedIndex,setLinkedIndex]=useState(0);
   const [picked,setPicked]=useState('');
   const [menu,setMenu]=useState<Menu>();
   const [inspectionTick,refreshInspection]=useState(0);
@@ -197,8 +199,10 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const task = panel === 'task' ? tasks.find(t => t.taskId === taskId) : undefined;
   const waves=[...new Set(tasks.map(t=>t.waveId))];
   const waveId=wave!==undefined && (!wave||waves.includes(wave))?wave:state.goal?.waveId;
-  const scoped=waveId?tasks.filter(t=>t.waveId===waveId):tasks;
-  const goal=panel==='tasks'?(waveId?goalOverview(scoped):undefined):state.goal;
+  const scoped=historyMode?tasks.filter(t=>t.resolution?.total):waveId?tasks.filter(t=>t.waveId===waveId):tasks;
+  const links=task?.resolution?[...task.resolution.links,...task.resolution.origins]:[];
+  const linked=links[linkedIndex%links.length];
+  const goal=panel==='tasks'?(!historyMode&&waveId?goalOverview(scoped):undefined):state.goal;
   const question = state.pendingUserInputs[0];
   const alert = question ? question.summary || '请答复问题' : hold?.message;
   // One line. Nothing may hide behind a line break or a row of spaces.
@@ -234,7 +238,8 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const cancelId=panel==='tasks' && goal?.open ? goal.waveId : undefined;
   const cancelGoal=()=>{if (cancelId) begin('command','/cancel '+cancelId);};
   const riskCount=scoped.filter(t=>t.attention || ['awaiting_human'].includes(t.status)).length;
-  const overview=panel==='tasks' && goal && height>=4 ? [
+  const overview=panel==='tasks' && historyMode?['历史收尾 · 待核对 '+scoped.filter(t=>t.resolution?.attention).length+
+    ' · 已解决 '+scoped.filter(t=>t.resolution?.state==='resolved').length+' · 延期 '+scoped.reduce((n,t)=>n+(t.resolution?.deferred??0),0)]:panel==='tasks' && goal && height>=4 ? [
     [goal.label,riskCount?'待处理 '+riskCount+' 项 (!)':'',goal.title].filter(Boolean).join(' · '),
     (goal.paused&&goal.active?'仍在执行 '+goal.runningMembers.map(who).join('、')+' · ':'')+
     '已交付 '+goal.delivered+'/'+goal.total+' · 活跃 '+goal.active+'/'+goal.members+
@@ -283,7 +288,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   ] : task ? [
     task.title,
     '状态  ' + taskLabel(task) + ' · ' + who(task.assignee),
-    ...acceptanceDetails(task),
+    ...(linked?['L 切换关联 · J 打开 '+linked.taskId]:[]),...acceptanceDetails(task),
     ...(capture?[captureLabel(capture),...lessons.map((l,i)=>
       (l===chosenLesson?'› ':'  ')+(i+1)+'. '+(l.title??'原修订已变化')+' · '+l.taskId+' · '+(l.publication==='published'?'已分享':l.publication?'本机核对':'本机稿')),
       ...(chosenLesson?['K 切换条目 · E 查看依据'+(chosenLesson.title?' · V 查看正文':'')+(chosenLesson.canShare?' · S 分享':'')]:[])]:[]),
@@ -345,7 +350,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   };
   const select = (id: string) => { store.selectAgent(id); open(panel === 'model' ? 'model' : 'chat'); };
   const move = (delta: number) => { store.moveFocus(delta); setPage(0); };
-  const openTask = (id: string) => { setLessonIndex(0); setTaskId(id); open('task'); };
+  const openTask = (id: string) => { setLinkedIndex(0);setLessonIndex(0); setTaskId(id); open('task'); };
   const openAlert = () => open('request');
   // The chosen task stays on screen as the choice moves.
   const choose = (delta: number) => {
@@ -428,7 +433,11 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       if (key.downArrow || input === 'j') { scroll(-1); return; }
     }
     if (panelRequest && input==='x' && current) {showMenu();return;}
+    if(panel==='tasks' && input==='H'){setHistoryMode(on=>!on);setCursor(0);setPicked('');setPage(0);return;}
+    if(linked && input==='L'){setLinkedIndex(i=>(i+1)%links.length);setPage(0);return;}
+    if(linked && input==='J'){openTask(linked.taskId);return;}
     if (panel==='tasks' && (input==='['||input===']'||input==='0')) {
+      setHistoryMode(false);
       const i=waves.indexOf(waveId??'');
       setWave(input==='0'?'':waves[(i+(input===']'?1:-1)+waves.length)%waves.length]);
       setCursor(0);setPicked('');setPage(0);return;
@@ -449,7 +458,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       if (input==='V' && chosenLesson.title) {submit('/kb show '+chosenLesson.id,focus);return;}
       if (input==='S' && chosenLesson.canShare) {begin('command','/kb push '+chosenLesson.id+' --expected '+chosenLesson.rev);return;}
     }
-    if ((task?.deliveryState || task?.acceptance) && key.return) { submit('/status ' + task.taskId, focus); return; }
+    if ((task?.deliveryState || task?.acceptance || task?.resolution) && key.return) { submit('/status ' + task.taskId, focus); return; }
     if (panel === 'model' && member && key.return) { pickMember(); return; }
     if (panel === 'tasks' && (key.upArrow || key.downArrow || input === 'k' || input === 'j')) {
       choose(key.upArrow || input === 'k' ? -1 : 1);
@@ -560,7 +569,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       </>;
     }
     if (panel === 'tasks') {
-      if (!visibleTasks.length) return <Text dimColor>暂无任务。按 i 下达第一个目标。</Text>;
+      if (!visibleTasks.length) return <Text dimColor>{historyMode?'暂无历史遗留项。按 H 返回。':'暂无任务。按 i 下达第一个目标。'}</Text>;
       return <>{overview.map((line,i)=><Box key={i} height={1}
         ref={bind({click:()=>{if (goal) openTask(goal.rootId);}})}>
         <Text bold={i===0} color={i===0?'cyan':undefined} dimColor={i>0} wrap="truncate-end">{fit(line,width)}</Text>
@@ -642,7 +651,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const breaks = draft?.text.split('\n').length ?? 1;
   const hints: Array<readonly [string, string]> = draft ? [['Enter', draft.text.startsWith('/cancel wave-') ? '确认取消目标' : '发送' + (breaks > 1 ? '（' + breaks + ' 行）' : '')],
     ['Alt+Enter', '换行'], ['Esc', '取消'], ['Ctrl+U', '清空']] :
-    panel === 'tasks' ? [['↑↓','选择'],['Enter','详情'],...(goal?.open?[['z',goalVerb] as const,['C','取消目标'] as const]:[]),['[ ]','目标'],['0','全部'],['!','待办'],['x','核对'],['g','对话'],['Esc','返回']] :
+    panel === 'tasks' ? [['↑↓','选择'],['Enter','详情'],['H',historyMode?'退出收尾':'历史收尾'],...(goal?.open?[['z',goalVerb] as const,['C','取消目标'] as const]:[]),['[ ]','目标'],['0','全部'],['!','待办'],['x','核对'],['g','对话'],['Esc','返回']] :
     panel === 'task' ? [['x','核对与来源'],['g','对话'],...(task?.deliveryState ? [['Enter', '查看交付'] as const] : []), ['PgUp/PgDn', '浏览'], ['Esc', '返回']] :
     panel === 'help' || panel === 'request' ? [['PgUp/PgDn', '浏览'], ['Esc', '返回']] :
     panel === 'profiles' ? [['1-' + Math.min(9, presets.length || 1), '选择预设'], ['Esc', '返回']] :
@@ -652,7 +661,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     panel === 'members' ? [['↑↓', '选择成员'], ['Esc', '返回']] :
     [['Enter', '输入'], ['↑↓', '切换成员'], ['Tab', '切换视图'], ...(enabled ? [['滚轮', '浏览'], ['v', '关闭鼠标以复制文字']] as const
       : [['PgUp/PgDn', '滚动']] as const), ['?', '帮助']];
-  const subtitle = panel === 'tasks' ? '执行面板 · '+(goal?'目标 '+(waves.indexOf(goal.waveId)+1)+'/'+waves.length:'全部任务')+
+  const subtitle = panel === 'tasks' ? '执行面板 · '+(historyMode?'历史收尾':goal?'目标 '+(waves.indexOf(goal.waveId)+1)+'/'+waves.length:'全部任务')+
     ' · '+scoped.length+' 项 · 待处理 '+riskCount :
     panel === 'members' ? '点击选择成员' : panel === 'request' ? requestTitle : panel === 'task' ? '任务详情' :
     panel === 'quota' ? '账号额度 · 本地时间 · 每 5 分钟刷新' :

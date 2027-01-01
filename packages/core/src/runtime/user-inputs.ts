@@ -5,6 +5,7 @@ import { command } from '../store/command.js';
 import type { WorkspaceStateStore } from '../store/state-store.js';
 import { required } from '../support.js';
 import { answerDeferral } from './acceptance.js';
+import { answerResolution } from './resolution.js';
 
 /** The questions of members to the user. A turn that is suspended for an answer must end before another one can run. */
 export class UserInputs {
@@ -74,6 +75,7 @@ export class UserInputs {
         throw new AlreadyDecidedError('UserInput', rec.inputId, latest.status);
       }
       answerDeferral(this.store,rec.inputId,actorKey,input.answers);
+      answerResolution(this.store,rec.inputId,actorKey,input.answers);
       return this.store.getUserInput(rec.inputId)!;
     });
 

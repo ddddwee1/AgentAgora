@@ -470,6 +470,34 @@ agora pause <任务编号> --interrupt
 
 清单支持 1 至 32 项，至少一项必验，建议项用 `required:false`。用当前 `seq` 作为 `expectedSeq` 重新提交完整清单可追加项目。已约定的条件不可直接删除或降级。每份清单最多登记 64 条发现。详见 [0.51 规划与演练](ROADMAP-0.51.md)。
 
+### 历史任务收尾
+
+可以先对 Chief 说「只盘点这个工作区的历史遗留项，列出已有证据、缺口和负责人」。准备处理时再说「按当前版本收尾，已有复验先核对，缺测试的补测，需要修复的修复后独立复验，需要我决定的集中列出来」。盘点只读，普通会话升级不会自动派单。
+
+- 终端进入任务页按 `H` 查看历史收尾，再按一次退出。选中任务按 Enter 打开详情，有关联时按 `L` 切换、`J` 打开。
+- 网页和手机打开「任务 → 历史收尾」，默认列出需跟进事项，切换「全部记录」查看已解决和用户决定不再跟进的来源。点开查看后续处理、交付时的验收和处理记录。新下载的 Markdown 会附本次查询时间及本页处理记录。
+- 在本机运行 `agora status unresolved --json`。返回 `nextCursor` 时，用 `agora status unresolved <nextCursor> --json` 继续。用 `agora status <原任务编号> --json` 查看 `resolution`、`sources` 和 `resolutionHistory`。旧报告、验收比例和退出码保持原样。
+
+同一个条件下可能有多条发现。统计中的来源任务、待处理项和未解决发现要分别看。已解决的历史项可以从待办移走。用户同意延期的项目仍要补验。期限写成带时区的时间，例如 `2027-03-01T09:00:00+08:00`，后台会提醒一次。写「下次发布前」时原文保留，系统不猜测日期。
+
+#### Chief 的收尾工具
+
+1. `agora_context(view="unresolved")` 查询当前工作区，按需传 `waveId`、`taskId`、`from` 和 `to`（任务创建时间的毫秒值）、`includeClosed` 和 `limit`（1 到 100）。传 `cursor=nextCursor` 并沿用原范围。任务中自动跳过当前目标。遇到 `live` 回到原目标核对，已有认领先看 `link`。资料不足时不能凭编号补登记。
+2. 跨目标处理由 Chief 在新的根任务中进行。遇到 `kind=legacy` 时先读取可见交付，用 `agora_collaborate` 的 `split` 提交原文片段和完整拆分清单，再查询新编号。没有清单的旧报告不会从结论数组自动还原验收项。复验者须独立核对覆盖范围，确认完整时在 `checks` 写 `coversAll:true`。
+3. 新验收计划使用 `criteria[].sourceRefs` 和对应的 `sourceSeqs`，填入当前的 `sourceRef` 和 `seq`。用 `coverage` 说明覆盖关系，沿用原验证方法、设备和独立要求。一次复验最多关联 16 个来源，每批至多 32 个条件。派单与复验仍使用本目标的 `checkIds` 和 `reviewOf`。旧发现编号不能直接作为新目标的 `resolves`。
+4. 已有合格后续交付可用 `associate` 补登记。若较新的正式独立验证发现回归，用 `reopen`。两者均传原 `sourceRef`、`expectedSeq` 和目标的 `taskId`、`revision`、`evidenceRef`、`checkId` 及 `text` 依据。没有可核验的版本、环境和证据时应补验。
+5. 如需用户决定，用 `blocked` 加 `user:true` 和 `resolution`。逐条带上来源编号和当前序号，最多 16 项。操作包括 `defer`（延期，另填 `owner` 和 `due`）、`dismiss`（不再跟进）和 `revoke`（撤销关联，另填具体的 `linkId`）。用户按当前问题中的完整提示答复，其他答复保留原状。状态已经变化的来源须重新核对。
+
+下列是不同阶段的调用示意。用实际盘点和交付回执返回的编号替换示例值。
+
+```json
+{"action":"split","sourceRef":"原报告来源","expectedSeq":0,"text":"核对遗漏条件","parts":[{"title":"目录完整性","quote":"解压后少了一个空目录","method":"比对解压清单"}]}
+{"action":"plan","text":"补验旧版 ZIP","criteria":[{"id":"C1","title":"保留空目录","owner":"qa","method":"比对解压清单","independent":true,"sourceRefs":["拆分后来源"],"sourceSeqs":[0],"coverage":"对原始清单逐项比对中文目录和空目录"}]}
+{"action":"blocked","user":true,"text":"请求延期","resolution":{"action":"defer","sources":[{"sourceRef":"另一待补验来源","expectedSeq":0}],"reason":"暂无设备","owner":"qa","due":"发布前"}}
+```
+
+原任务 1/3 的验收结论和后来两项问题都已解决可以同时成立。若需对当前版本做整体发布判断，应为同一版本重新验证所有必验条件。参见 [W1 到 W4 演练](ROADMAP-0.52.md#六演练一次跨目标收尾)。
+
 ### 跨目标接续
 
 可以对 Chief 说“查上次卷积验收的交付报告，让原成员继续补测尚未验证的用例，保留写入范围”。有多个候选时，可从任务详情复制原任务编号，明确指定要接续哪份交付。也可以直接对成员说“接着做你上次的测试”，它会接续自己的历史交付。

@@ -164,3 +164,17 @@ test('shows the current outcome separately from a review and exports the decisio
     history:{events:[{seq:1,at:0,actor:'qa',notes:['F1 已解决']}]}});
   for (const label of [evidence,'必验通过 2/3','用户同意延期','暂无真机','下次发布前','F1 已解决'])assert.ok(md.includes(label));
 });
+
+test('keeps historical verdicts intact while retiring the current work and giving live user requests priority',async()=>{
+  const {reportText}=await import('../public/work.js');
+  const resolution={label:'已由后续任务解决',updatedAt:20,state:'resolved',attention:false,remaining:0,
+    total:1,resolved:1,dismissed:0,deferred:0,origins:[],links:[{taskId:'task-new',state:'resolved',build:'V2',reason:'独立验证'}]};
+  const r={evidence:'原报告未通过',status:'succeeded',assessment:['failed'],resolution};
+  assert.equal(sectionOf(r),'closed');
+  assert.equal(taskTone(r),'good');
+  assert.equal(sectionOf({...r,attention:{execution:1}}),'attention');
+  assert.equal(sectionOf({...r,resolution:{...resolution,state:'reopened',attention:true}}),'attention');
+  assert.equal(sectionOf({...r,resolution:{...resolution,state:'deferred'}}),'closed');
+  const text=reportText(r);
+  for(const key of ['原报告未通过','后续处理','task-new','V2','独立验证'])assert.ok(text.includes(key));
+});

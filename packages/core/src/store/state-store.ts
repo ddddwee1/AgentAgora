@@ -12,6 +12,7 @@ import { CollaborationStore } from './collaboration.js';
 import { WorkspaceStore } from './workspace.js';
 import type { DeliveryFacts } from './delivery.js';
 import type { StoredTask } from './records.js';
+import { decorateResolutions } from '../runtime/resolution.js';
 
 export * from './records.js';
 
@@ -31,6 +32,61 @@ export interface WorkspaceStateStore extends
   InteractionsStore, CollaborationStore, WorkspaceStore {}
 
 export class WorkspaceStateStore extends SqlStore {
+  // Only immutable task identities and current link slots are needed by the
+  // inventory. Resolving one page never opens the full text of a report.
+  resolutionClock() { return this.clock.now(); }
+  scheduleResolution(taskId:string,due:number){
+    this.db.prepare('INSERT OR IGNORE INTO resolution_due(workspace_id,task_id,due_at) VALUES(?,?,?)').run(this.workspaceId,taskId,due);
+  }
+  dueResolutions(now:number){
+    return this.db.prepare('SELECT task_id,due_at FROM resolution_due WHERE workspace_id=? AND due_at<=? LIMIT 100')
+      .all(this.workspaceId,now).map(r=>({taskId:String(r.task_id),due:Number(r.due_at)}));
+  }
+  takeResolution(taskId:string,due:number){
+    return this.change('DELETE FROM resolution_due WHERE workspace_id=? AND task_id=? AND due_at=?',this.workspaceId,taskId,due);
+  }
+  resolutionOrder() {
+    return new Map(this.db.prepare(`SELECT task_id,rowid AS n FROM tasks WHERE workspace_id=? ORDER BY rowid`)
+      .all(this.workspaceId).map(r=>[String(r.task_id),Number(r.n)]));
+  }
+  deliveryOrder(ref:string){
+    return Number(this.db.prepare('SELECT rowid AS n FROM artifacts WHERE workspace_id=? AND artifact_id=?')
+      .get(this.workspaceId,ref)?.n??0);
+  }
+  resolutionExclusions(){
+    return new Set(this.db.prepare(`SELECT t.task_id FROM tasks t JOIN workspace_settings s ON t.workspace_id=s.workspace_id
+      AND (s.key='checkBinding:'||t.task_id||':'||t.revision OR s.key='followUpOnly:'||t.task_id)
+      WHERE t.workspace_id=?`).all(this.workspaceId).map(r=>String(r.task_id)));
+  }
+  resolutionRows() {
+    return this.db.prepare(`SELECT r.seq,r.source_ref,r.slot,r.payload_json,r.created_at FROM resolution_events r
+      JOIN (SELECT max(seq) AS seq FROM resolution_events WHERE workspace_id=? GROUP BY source_ref,slot) last
+      ON last.seq=r.seq WHERE r.workspace_id=? ORDER BY r.seq`).all(this.workspaceId,this.workspaceId);
+  }
+  resolutionHistory(taskId:string,before=Number.MAX_SAFE_INTEGER) {
+    return this.db.prepare(`SELECT seq,source_ref,source_task,target_task,created_at,payload_json FROM resolution_events
+      WHERE workspace_id=? AND (source_task=? OR target_task=?) AND seq<? ORDER BY seq DESC LIMIT 31`)
+      .all(this.workspaceId,taskId,taskId,before);
+  }
+  releaseClaims(taskId:string,revision:number,status:string){
+    if(!this.getSetting('followUpOnly:'+taskId))return;
+    const rows=this.db.prepare(`SELECT source_task,source_ref,slot,payload_json FROM resolution_events
+      WHERE workspace_id=? AND seq IN (SELECT max(seq) FROM resolution_events
+        WHERE workspace_id=? AND target_task=? GROUP BY source_ref,slot)`)
+      .all(this.workspaceId,this.workspaceId,taskId);
+    for(const row of rows){
+      const change=JSON.parse(String(row.payload_json));
+      if(change.kind!=='claim' || (change.target.revision===revision && !['failed','cancelled','timed_out'].includes(status)))continue;
+      this.recordResolution(String(row.source_task),String(row.source_ref),String(row.slot),
+        {...change,kind:'release',reason:'跟进任务停止或修订变化，已释放认领'},taskId);
+    }
+  }
+  recordResolution(taskId:string,sourceRef:string,slot:string,payload:object,target?:string) {
+    const event=this.appendEvent('task.resolution',{taskId,sourceRef,target});
+    this.insert('resolution_events',{seq:event.workspaceSeq,sourceRef,sourceTask:taskId,targetTask:target??null,
+      slot,payload,createdAt:event.createdAt});
+    return event.workspaceSeq;
+  }
   /** The last event written before `time`, or 0. */
   lastSeqBefore(time: number): number {
     const row = this.db.prepare('SELECT COALESCE(MAX(workspace_seq), 0) AS seq FROM events WHERE workspace_id = ? AND created_at < ?')
@@ -263,6 +319,7 @@ export class WorkspaceStateStore extends SqlStore {
       const artifacts = view ? [] : this.listArtifacts();
       const tasks = this.listTasks();
       const facts = this.deliveryFacts(tasks);
+      decorateResolutions(this,tasks,facts);
       const panel=this.panelFacts(tasks);
       const held = new Set(this.heldResources().map(r => r.taskId));
       const steering = new Set(this.db.prepare(`SELECT DISTINCT a.task_id AS id FROM inbox_deliveries d

@@ -35,6 +35,8 @@ export async function externalRequest(
       t => {
         const { taskId, waveId, title, assignee, status, deliveryState, createdAt, updatedAt, acceptance:a }=t;
         return { taskId, waveId, title: title.slice(0, 1024), assignee, status, deliveryState, createdAt, updatedAt,
+          ...(t.resolution?.total && {resolution:{state:t.resolution.state,total:t.resolution.total,resolved:t.resolution.resolved,
+            remaining:t.resolution.remaining,deferred:t.resolution.deferred,dismissed:t.resolution.dismissed}}),
           ...(a ? {acceptance:{state:a.state,passed:a.passed,total:a.total,open:a.open}} :
             deliveryState ? {acceptance:{state:assessmentView(t).state}} : {}) };
       });

@@ -2,7 +2,7 @@ import { executionTree, riskLabel, chatLayout, goalParts, goalWork, modelLoad, o
 import { activityInfo, ago, compact, messageTime, span, toolInfo, toolSummary } from './format.js';
 import { show } from './show.js';
 import { createFileBrowser, saveReport } from './files.js';
-import { checkLabel, findingLabel, nextCheck, reportText } from './work.js';
+import { checkLabel, findingLabel, nextCheck, reportText, resolutionLabels, resolutionEvents } from './work.js';
 import { chooseSession, stateReceiver } from './sync.js';
 import { bindEditor, chatDestination, completing, onlyReads, search, tidy } from './composer.js';
 import { createOutbox, setLoginScope } from './outbox.js';
@@ -1316,23 +1316,79 @@ let taskScope, taskFilter = 'all';
 // Goals that the user folded or unfolded against the rule, by goal and filter.
 const folds = new Map();
 let requestedReport;
-function showReport(task, back, reportBefore) {
+function showReport(task, back, reportBefore, resolutionBefore) {
   const id = crypto.randomUUID();
-  if (send('history', { id, reportTaskId: task.taskId, reportBefore })) requestedReport = { id, back };
+  if (send('history', { id, reportTaskId: task.taskId, reportBefore, resolutionBefore })) requestedReport = { id, back };
+}
+
+const resolutionTone=s=>s==='resolved'?'good':s==='reopened'||s==='overdue'?'danger':s==='dismissed'||s==='live'?'':'warn';
+function historyPage(includeClosed=false,cursors=[]) {
+  const here=()=>historyPage(includeClosed,cursors);
+  const controls=div('resolutionTools',
+    div('segmented',...['需跟进','全部记录'].map((text,n)=>attrs(button(text,()=>historyPage(!!n)),{'aria-pressed':String(!!n===includeClosed)}))),
+    iconButton('refresh','重新盘点',()=>historyPage(includeClosed)));
+  const results=div('resolutionList',spinner());
+  openPage({title:'历史收尾',cls:'sheet',body:[controls,results]});
+  const ticket=openedPages;
+  panelRequest('history',{unresolved:{cursor:cursors.at(-1),includeClosed}},r=>{
+    if(ticket!==openedPages || !$('modal').open)return;
+    if(!r.ok || !r.unresolved)return results.replaceChildren(empty('alert','无法读取历史',r.message,button('重试',here,'secondary')));
+    const {entries,counts:c,nextCursor,at}=r.unresolved;
+    const headline=div('resolutionStats',...[[c.tasks,'来源任务'],[c.items,'待处理项'],[c.findings,'未解决发现']].map(([n,title])=>
+      div('',el('b','',n),el('small','muted',title))));
+    const meta=el('small','muted',[new Date(at).toLocaleTimeString(),'延期 '+c.deferred,'资料不足 '+c.unavailable,'原任务未结束 '+c.active].join(' · '));
+    const rows=entries.map(s=>{
+      const t=taskById(s.taskId);
+      const row=pressable('resolutionRow',()=>{
+        if(s.state==='live'){closeModal();focusExecution(s.taskId);return;}
+        showReport(s,here);
+      },div('resolutionTop',tag(s.label||resolutionLabels[s.state],resolutionTone(s.state)),
+        el('small','muted',[s.checkId,s.findingId,s.owner,s.due].filter(Boolean).join(' · '))),
+        el('b','',s.title||t?.title||s.taskId),el('small','',[s.taskId,s.next].filter(Boolean).join(' · ')),icon('next'));
+      row.disabled=s.state==='unavailable';
+      return row;
+    });
+    const nav=div('resolutionTools',button('上一页',()=>historyPage(includeClosed,cursors.slice(0,-1)),'secondary'),
+      el('small','muted','第 '+(cursors.length+1)+' 页'),button('下一页',()=>historyPage(includeClosed,[...cursors,nextCursor]),'secondary'));
+    nav.firstElementChild.disabled=!cursors.length;
+    nav.lastElementChild.disabled=!nextCursor;
+    results.replaceChildren(headline,meta,...(rows.length?rows:[empty('done','没有匹配的记录','')]),...(nextCursor||cursors.length?[nav]:[]));
+  });
+}
+
+function resolutionPanel(t,back){
+  const r=t.resolution;
+  if(!r)return;
+  const history=t.resolutionHistory;
+  const link=(title,l)=>keyed(title+l.linkId,pressable('resolutionLink',()=>showReport(l,back),
+    div('checkTitle',el('b','',[title,l.taskId,l.checkId].filter(Boolean).join(' · ')),
+      el('small','muted',[resolutionLabels[l.state],l.build,l.verifier,l.reason].filter(Boolean).join(' · '))),icon('next')));
+  return keyed('resolution',el('section','resolutionPanel',
+    div('resolutionTop',el('h3','','后续处理'),tag(r.label,resolutionTone(r.state))),
+    r.total>0 && p('已解决 '+r.resolved+'/'+r.total+' · 延期 '+r.deferred+' · 不再跟进 '+r.dismissed,'small'),
+    ...(t.sources??[]).map(s=>div('resolutionItem',el('b','',[s.checkId,s.findingId,s.title].filter(Boolean).join(' · ')),
+      el('small','muted',[s.label,s.owner,s.due,s.next].filter(Boolean).join(' · ')))),
+    ...r.links.map(l=>link('后续任务',l)),...r.origins.map(l=>link('原任务',l)),
+    history && el('small','muted','查询于 '+new Date(history.at).toLocaleString()),
+    history?.events.length>0 && el('details','moreInfo',el('summary','','处理记录'),
+      ...history.events.map(e=>div('checkEvent',el('small','muted',['#'+e.seq,new Date(e.at).toLocaleString(),e.actor].join(' · ')),
+        p([resolutionEvents[e.kind],e.reason,e.owner,e.due].filter(Boolean).join(' · ')))),
+      history.before && button('更早的处理记录',()=>showReport(t,back,undefined,history.before),'link'))));
 }
 function acceptancePanel(t) {
   const a=t.acceptance;
+  const historical=t.resolution?.total && t.resolution.updatedAt;
   if (!a) return t.checkReceipt?.notes?.length ? keyed('checks',div('checkNotes',...t.checkReceipt.notes.map(n=>p(n)))) : undefined;
   const line=(label,text)=>text && div('checkData',el('small','muted',label),el('span','',text));
   const tone=state=>state==='passed'||state==='resolved'?'good':state==='failed'||state==='open'?'danger':'warn';
   return keyed('checks',el('section','checkPanel',
-    div('checkHead',el('h3','','逐项验收'),el('b','','必验通过 '+a.passed+'/'+a.total),
+    div('checkHead',el('h3','',historical?'交付时的验收':'逐项验收'),el('b','','必验通过 '+a.passed+'/'+a.total),
       a.open>0 && tag('未解决 '+a.open,'warn')),
     a.conflict && p('自报结论与逐项记录不一致，请核对原文。','warn'),
     line('待落实',a.missing.join('、')),line('已覆盖',a.covered.join('、')),
     ...a.items.map(i=>keyed(i.id,el('details','checkItemDetail',
       el('summary','',icon('next'),div('checkTitle',el('b','',i.id+' · '+i.title+(i.required?'':'（建议）')),
-        el('small','muted',nextCheck(i))),tag(i.awaiting?'待决定':checkLabel[i.state],tone(i.state))),
+        el('small','muted',historical?[i.owner,i.method].join(' · '):nextCheck(i))),tag(i.awaiting?'待决定':checkLabel[i.state],tone(i.state))),
       div('checkDataList',
         line('负责人',i.owner),line('方法',[i.method,i.environment,i.independent&&'独立评审'].filter(Boolean).join(' · ')),
         line('被测版本',i.candidate && [i.candidate.build,i.candidate.ref,i.candidate.author].join(' · ')),
@@ -1344,9 +1400,9 @@ function acceptancePanel(t) {
 }
 function reportPage(r, back) {
   openPage({ title: '任务交付', cls: 'sheet', back, body: [
-    div('actions', taskOutputs(taskById(r.taskId)), r.evidence && button('下载报告', () => saveReport({...r,evidence:reportText(r)}), 'secondary', 'download')),
+    div('actions', taskOutputs(taskById(r.taskId)), (r.evidence||r.resolution) && button('下载报告', () => saveReport({...r,evidence:reportText(r)}), 'secondary', 'download')),
     p([r.assignee && name(r.assignee), r.version].filter(Boolean).join(' · '), 'muted'), r.deliveryLabel && p(r.deliveryLabel),
-    acceptancePanel(r),
+    resolutionPanel(r,()=>reportPage(r,back)),acceptancePanel(r),
     r.history && el('section','checkHistory',el('h3','','验收记录'),
       ...r.history.events.map(e=>div('checkEvent',el('small','muted',['#'+e.seq,new Date(e.at).toLocaleString(),e.actor,e.ref].filter(Boolean).join(' · ')),...e.notes.map(n=>p(n)))),
       r.history.before && button('更早的记录',()=>showReport(r,()=>reportPage(r,back),r.history.before),'link')),
@@ -1397,7 +1453,7 @@ function taskPage(task, back) {
     isQuiet(live)&&alert('超过当前阶段的静默时限，尚未收到结束回执。','warn'),
     task.steerPending&&alert('插话送达待确认，避免重复发送。','warn'),
     alert(task.queueReason, 'warn'), alert(task.startupError, 'danger'), alert(task.turnError, 'danger'),
-    acceptancePanel(task),
+    resolutionPanel(task,here),acceptancePanel(task),
     task.summary && keyed('summary', el('section', 'taskSummary', el('h3', '', task.deliveryState ? '交付摘要' : live?.lastMessageAt ? '上次发言 · ' + ago(live.lastMessageAt) : '最近进展'), markdown(task.summary))),
     body !== title && keyed('whole', el('section', '', el('h3', '', '完整任务'), p(body))),
     body !== task.acceptanceCriteria && keyed('accept', el('section', '', el('h3', '', '验收要求'), p(task.acceptanceCriteria || '未指定'))),
@@ -1420,7 +1476,7 @@ function taskPage(task, back) {
       keyed(t.taskId, pressable('listBtn', () => openTask(t, here), stateIcon(t), stack(briefTitle(t.title), [label, name(t.assignee), taskLabel(t)].join(' · ')), icon('next')))))),
     keyed('actions', div('actions', ...present([
       question && keyed('answer', button('回答问题', () => openReply(question, here), 'primary')),
-      (task.deliveryState||task.acceptance) && keyed('report', button(task.deliveryState?'查看交付':'验收记录', () => showReport(task, here), question ? 'secondary' : 'primary')),
+      (task.deliveryState||task.acceptance||task.resolution) && keyed('report', button(task.deliveryState?'查看交付':'处理记录', () => showReport(task, here), question ? 'secondary' : 'primary')),
       taskOutputs(task),
       resumeButton(task, goal),
       member && keyed('add', button('补充要求', () => { if (selectAgent(task.assignee)) compose('auto'); }, 'secondary')),
@@ -1543,12 +1599,12 @@ function executionBoard(goal,rows) {
       live&&p((isQuiet(live)?'无新进展，尚无结束回执 · 上次 ':'')+live.phase+' · '+ago(live.at)+'更新',isQuiet(live)?'warn':''),
       target.steerPending&&p('插话送达待确认，避免重复发送。','warn'),
       target.turnError&&p(target.turnError,'warn'),
-      acceptancePanel(target),
+      resolutionPanel(target,()=>openTask(target)),acceptancePanel(target),
       target.summary&&p(target.summary.slice(0,320),'execSummary'),
       div('actions',
         button('任务详情',()=>openTask(target),'primary'),
         button('与 '+name(target.assignee)+' 对话',()=>selectAgent(target.assignee),'secondary'),
-        (target.deliveryState||target.acceptance)&&button(target.deliveryState?'查看交付':'验收记录',()=>showReport(target),'secondary'),
+        (target.deliveryState||target.acceptance||target.resolution)&&button(target.deliveryState?'查看交付':'处理记录',()=>showReport(target),'secondary'),
         taskOutputs(target),
         button('目录改动',()=>showChanges(target.assignee),'secondary')),
       executionHistory(target)));
@@ -2052,7 +2108,7 @@ const TAB_VIEWS = {
     data: () => [state.files, state.offline, handoff] },
   chat: { rows: renderChat, data: (n) => [n, state.agent, state.lines, state.timestamps, state.dividers, state.activity?.[agent], state.chatProgress, state.goal, modelFor(agent)] },
   tasks: { title: '执行面板', count: () => state.taskCount ?? state.tasks?.length ?? 0,
-    actions: () => [newTask()], rows: taskList,
+    actions: () => present([state.resolutions&&button('历史收尾',()=>historyPage(),'secondary','clock'),newTask()]), rows: taskList,
     data: () => [state.tasks,state.goals,state.taskCount,state.taskSnapshotSeq,state.goal,state.models,state.activity,taskScope,taskFilter,selectedTask,executionPage] },
   models: { title: '团队', count: () => (state.models?.length ?? 0) + ' 位成员', rows: teamView,
     actions: () => [button('引擎预设', profiles, 'secondary', 'sliders')], data: () => [state.models, state.orgNodes] },

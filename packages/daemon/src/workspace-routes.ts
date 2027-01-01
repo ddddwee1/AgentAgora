@@ -1,7 +1,7 @@
 import type { ActorKey, DaemonRpcRequest, PersistentWorkspaceEvent, TransientStreamDelta } from '@agora/protocol';
 import { logFailure, ModelChoiceSchema, ProductionEngineKindSchema, WaveControlSchema } from '@agora/protocol';
 import {
-  acceptanceHistory, observeDevices, coordinationSummary, type AgoraOrchestrator, UserWorkspace, inspectTask, reread, readLibrary, EntityNotFoundError,
+  unresolved, resolutionDetail, acceptanceHistory, observeDevices, coordinationSummary, type AgoraOrchestrator, UserWorkspace, inspectTask, reread, readLibrary, EntityNotFoundError,
 } from '@agora/core';
 import { RoleScopedMcpRouter } from '@agora/mcp-server';
 
@@ -33,6 +33,10 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
     return readLibrary(ws, p, undefined, signal, operator);
   }
   switch (method) {
+    case 'workspace.unresolved': {
+      localOnly();
+      return unresolved(store,p);
+    }
     case 'workspace.file_context': {
       localOnly();
       const rootDir=store.project.rootDir;
@@ -138,8 +142,8 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       const waveId = String(p.waveId);
       const summary=ws.waveTracker.evaluateWaveSummary(waveId);
       const tasks=ws.buildWorkspaceSnapshot('refresh').tasks.filter(t=>t.waveId===waveId);
-      return {...summary,team:tasks.map(({taskId,assignee,status,resource,queueReason,coordination,deliveryState,assessment,workKind,implicit,acceptance,checkReceipt})=>
-        ({taskId,assignee,status,resource,queueReason,coordination,deliveryState,assessment,workKind,implicit,acceptance,checkReceipt}))};
+      return {...summary,team:tasks.map(({taskId,assignee,status,resource,queueReason,coordination,deliveryState,assessment,workKind,implicit,acceptance,checkReceipt,resolution})=>
+        ({taskId,assignee,status,resource,queueReason,coordination,deliveryState,assessment,workKind,implicit,acceptance,checkReceipt,resolution}))};
     }
 
     case 'wave.run':
@@ -158,8 +162,10 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       if (!task) throw new EntityNotFoundError('Task', id);
       const {artifactId, deliveryState: verdict, ...facts} = store.deliveryFacts(store.listTasks({waveId:task.waveId}), task.waveId).get(id)!;
       const latest = artifactId && store.getArtifact(artifactId);
+      Object.assign(facts,resolutionDetail(store,task,Number.isSafeInteger(p.resolutionBefore)?Number(p.resolutionBefore):undefined));
       const history=acceptanceHistory(store,task,typeof p.before==='number'?p.before:undefined);
-      if(!latest && history) return {report:{taskId:id,assignee:task.assignee,status:task.status,history,...facts}};
+      if(!latest && (history||facts.resolution)) return {report:{taskId:id,assignee:task.assignee,status:task.status,history,...facts,
+        turnError:store.getSetting('turnError:'+id)}};
       const coordination=coordinationSummary(store,task);
       if(!latest && coordination)return {report:{taskId:id,assignee:task.assignee,status:task.status,coordination,
         turnError:store.getSetting('turnError:'+id),...facts}};

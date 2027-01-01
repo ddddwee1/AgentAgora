@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { SourceRefSchema } from './resolution.js';
 
 const text = (max: number) => z.string().trim().min(1).max(max);
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/);
@@ -9,6 +10,9 @@ export const AssessmentSchema = z.enum(['passed', 'failed', 'unverified', 'defer
 export type Assessment = z.infer<typeof AssessmentSchema>;
 export const CriterionSchema = z
   .object({
+    sourceRefs:z.array(SourceRefSchema).min(1).max(16).optional(),
+    sourceSeqs:z.array(z.number().int().nonnegative().safe()).max(16).optional(),
+    coverage:text(500).optional(),
     id,
     title: text(160),
     owner: text(96),
@@ -31,6 +35,7 @@ export const ChecksSchema = z
         build: text(160).optional(),
         environment: text(96).optional(),
         findings: z.array(finding).min(1).max(8).optional(),
+        coversAll:z.boolean().optional(),
         addresses: refs.optional(),
         resolves: refs.optional(),
       })
@@ -58,6 +63,7 @@ const issue = finding.extend({
   origin: z.string(),
 });
 export const AcceptanceItemSchema = CriterionSchema.extend({
+  coversAll:z.boolean().optional(),
   state,
   seq: z.number(),
   candidate: candidate.optional(),

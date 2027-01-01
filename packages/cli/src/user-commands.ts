@@ -17,7 +17,7 @@ export interface CliIo {
 export const help = `AgentAgora · agora [--workspace <id>] [--no-mouse] [--self-dev]   Open the TUI. There, /status is agora status
   auto "message" [--no-repo-write]        Tell Chief. --no-repo-write keeps the work out of the project
   answer <input> "reply"                  Answer a question from a member
-  status [<wave>|<task>|<msg>]            Workspace, goal, task or message delivery | jobs [<job> <exit evidence>]
+  status [<wave>|<task>|<msg>]            Workspace or delivery | status unresolved [cursor] | jobs [<job> <exit evidence>]
   pause|resume|cancel <wave>|<task>       pause [--drain | --interrupt] | confirm-stopped <task>
   commit [<file>... --message "summary"]  Without files, show the changes
   model [catalog [--refresh]]             Members and engine presets, or what the engines offer
@@ -91,6 +91,7 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
       return showResult(io, await request('wave.run', { waveId: action }, undefined), flags.json === true);
     case 'status':
       if (!action) return;
+      if(action==='unresolved')return output('workspace.unresolved',{...(id && {cursor:id})});
       if (args.length === 2 && /^msg-.+/.test(action)) return output('message.status', { messageId: action });
       if (kind() === 'task') return output('task.report', { taskId: action });
       // A query succeeds whatever state the goal is in.

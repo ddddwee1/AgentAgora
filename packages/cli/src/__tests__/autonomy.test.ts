@@ -1289,3 +1289,35 @@ it('exposes assigned criteria through MCP and records a negative review as a del
   expect(tasks.find(t=>t.assignee==='reader')).toMatchObject({workKind:'review',status:'succeeded',checkReceipt:{open:['F1']}});
   expect(commandReceipt(['status'],JSON.stringify(result))).toContain('缺目录');
 });
+
+it('lets only Chief inventory previous goals through MCP without creating extra tasks',async()=>{
+  let count=0;
+  const a=fixture(async(actor,call)=>{
+    if(actor!=='chief'){
+      expect(()=>call('context',{view:'unresolved'})).toThrow();
+      call('report',{text:'已读',assessment:['passed']});
+    }else if(!count++){
+      const before=a.org.store.getLatestWorkspaceSeq();
+      const page=await call('context',{view:'unresolved',limit:1}) as {entries:{sourceRef:string;seq:number}[]};
+      expect(a.org.store.getLatestWorkspaceSeq()).toBe(before);
+      expect(page.entries).toHaveLength(1);
+      const {sourceRef,seq}=page.entries[0]!;
+      call('split',{sourceRef,expectedSeq:seq,text:'核对旧版',parts:[{title:'复查',quote:'未验证',method:'实测'}]});
+      const parts=await call('context',{view:'unresolved'}) as {entries:{kind:string}[]};
+      expect(parts.entries[0]?.kind).toBe('part');
+      call('delegate',{agent:'reader',text:'协助核对'});
+    }else call('report',{text:'已拆分',assessment:['passed']});
+  },{members:['reader']});
+  const {store}=a.org;
+  const {waveId}=store.createWave({goal:'历史报告'});
+  const {taskId,revision}=store.createTask({waveId,assignee:'chief',projectId:'main',title:'检查',acceptanceCriteria:'检查'});
+  const {attemptId}=store.createAttempt({taskId,taskRevision:revision,turnId:'old',executorAgentId:'chief'});
+  store.updateAttemptStatus(attemptId,'succeeded');
+  const artifact=store.createArtifact({taskId,attemptId,versionRef:'old',kind:'report',evidence:'尚未验证'});
+  store.markArtifactDelivered(artifact.artifactId);
+  store.updateTask(taskId,{status:'succeeded'});
+  store.updateWave(waveId,{status:'succeeded'});
+  const result=await a.run('检查旧交付');
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+});

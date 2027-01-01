@@ -14,6 +14,7 @@ import {
 } from '@agora/protocol';
 import type { StoredTask, WorkspaceStateStore as Store } from '../store/state-store.js';
 import { deny, invalid } from '../support.js';
+import {claimSources, settleSources} from './resolution.js';
 
 type Scope = Pick<Acceptance, 'rootId' | 'revision'>;
 type Binding = Scope & { waveId: string; seq: number; items: { id: string; seq: number }[] };
@@ -90,6 +91,8 @@ export function planAcceptance(store: Store, t: StoredTask, args: Record<string,
       (old.title !== c.title ||
         old.owner !== c.owner ||
         old.method !== c.method ||
+        JSON.stringify(old.sourceRefs)!==JSON.stringify(c.sourceRefs) ||
+        JSON.stringify(old.sourceSeqs)!==JSON.stringify(c.sourceSeqs) || old.coverage!==c.coverage ||
         old.environment !== c.environment ||
         old.independent !== c.independent ||
         old.required !== c.required)
@@ -110,7 +113,9 @@ export function planAcceptance(store: Store, t: StoredTask, args: Record<string,
     final: false,
     state: 'unverified',
   };
-  record(store, a, t, ['约定验收 · ' + reason, ...items.filter(i => i.seq > a.seq).map(i => i.id + ' ' + i.title)]);
+  const added=items.filter(i=>i.seq>a.seq);
+  claimSources(store,t,a,added);
+  record(store, a, t, ['约定验收 · ' + reason, ...added.map(i => i.id + ' ' + i.title)]);
   return { acceptance: a };
 }
 
@@ -132,7 +137,7 @@ export function bindChecks(store: Store, root: StoredTask, child: StoredTask, ra
   store.setSetting(bindingKey(child), binding);
 }
 
-export function acceptanceContext(store: Store, t: StoredTask) {
+export function acceptanceContext(store: Store, t: StoredTask): Acceptance | undefined {
   const b = t.helper ? bound(store, t) : undefined;
   if (
     t.helper &&
@@ -142,7 +147,7 @@ export function acceptanceContext(store: Store, t: StoredTask) {
   const a = read(store, b ?? own(t));
   if (!a) return;
   if (!b) return a;
-  const items = a.items.filter(i => b.items.some(x => x.id === i.id));
+  const items = a.items.filter(i => b.items.some(x => x.id === i.id)).map(({sourceRefs,sourceSeqs,...item})=>item);
   return { ...a, items, missing: [], covered: [] };
 }
 
@@ -157,6 +162,7 @@ export function validateChecks(store: Store, t: StoredTask, checks: Check[]) {
   if (new Set(checks.map(c => c.build).filter(Boolean)).size > 1) problem('同一份交付需对应一个被测版本');
   for (const c of checks) {
     const i = itemFor(a, c.id);
+    if(c.coversAll && (!review || c.outcome!=='passed'))deny('仅独立复验通过时可以确认原文覆盖完整');
     if ((c.outcome === 'passed' || c.outcome === 'failed' || c.addresses) && (!c.build || !c.environment))
       problem('请列出被测版本 build 和实际环境 environment');
     if (c.findings && (!review || c.outcome !== 'failed')) deny('仅独立评审的未通过项可以登记发现');
@@ -230,6 +236,7 @@ function applyReview(a: Acceptance, i: AcceptanceItem, t: StoredTask, c: Check, 
           ? 'passed'
           : 'unverified';
   i.verifier = t.assignee;
+  i.coversAll=c.coversAll;
 }
 
 function applyCandidate(a: Acceptance, i: AcceptanceItem, t: StoredTask, c: Check, artifact: Artifact) {
@@ -242,6 +249,7 @@ function applyCandidate(a: Acceptance, i: AcceptanceItem, t: StoredTask, c: Chec
     build: c.build ?? '',
   };
   i.verifier = undefined;
+  i.coversAll=undefined;
   for (const f of pending(i)) {
     f.owner = t.assignee;
     f.state = c.addresses?.includes(f.id) ? 'retest' : 'open';
@@ -444,6 +452,7 @@ export function settleAcceptance(store: Store, t: StoredTask, artifact: Artifact
   }
   store.setSetting('checkReceipt:' + artifact.artifactId, receipt);
   record(store, a, t, notes, artifact.artifactId);
+  settleSources(store,t,a,artifact.artifactId);
 }
 
 // Only the ordinary operator answer to this exact, currently pending input

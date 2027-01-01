@@ -164,6 +164,13 @@ test('REST and MCP share a filtered, bounded view and a durable message receipt'
   assert.deepEqual(forApi.tasks[0].acceptance,acceptance);
   assert.deepEqual(forTool,forApi);
   delete state.tasks[1].acceptance;
+  const resolution={state:'partial',total:2,resolved:1,remaining:1,deferred:0,dismissed:0};
+  state.tasks[1].resolution={...resolution,links:[{taskId:'private-target',reason:'internal'}],sources:['private-source']};
+  const redacted=await get('/api/tasks?limit=1');
+  assert.deepEqual(redacted.tasks[0].resolution,resolution);
+  assert.equal(JSON.stringify(redacted).includes('private-'),false);
+  assert.deepEqual((await rpc(token,'tools/call',{name:'agora_list_tasks',arguments:{limit:1}})).result.structuredContent,redacted);
+  delete state.tasks[1].resolution;
   assert.equal((await rpc(token, 'tools/call', { name: 'agora_list_tasks', arguments: { limit: '2' } })).result.isError, true);
   const message = { agent: 'main/qa', requestId: randomUUID(), text: '/cancel --workspace other' };
   const send = { name: 'agora_send_message', arguments: message };

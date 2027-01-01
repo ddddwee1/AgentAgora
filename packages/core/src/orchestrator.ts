@@ -1,4 +1,5 @@
 import { KnowledgeCapture } from './knowledge/capture.js';
+import { remindResolutions } from './runtime/resolution.js';
 import { command } from './store/command.js';
 import { controlGoal, describeGoal, goalStatus, pauseRequested, userPaused, type BlockedWait } from './runtime/goal-control.js';
 import { required, invalid, conflict, deny, fields } from './support.js';
@@ -121,6 +122,10 @@ export class AgoraOrchestrator {
             // Isolate individual subscriber exceptions so committed events still reach all listeners & hooks.
             logFailure('events', '事件的订阅方处理失败', 'error')(error);
           }
+        }
+        if(ev.eventType==='task.updated' && (Number(ev.payload.revision)>1 ||
+            ['failed','cancelled','timed_out'].includes(String(ev.payload.status)))) {
+          this.store.releaseClaims(String(ev.payload.taskId),Number(ev.payload.revision),String(ev.payload.status));
         }
         if(ev.eventType==='task.checkpoint'){
           if(ev.payload.state==='transferred'||ev.payload.state==='resumed')
@@ -1218,6 +1223,7 @@ export class AgoraOrchestrator {
 
   /** Ends the questions whose time is up. */
   private checkProgress(now:number) {
+    remindResolutions(this.store,now);
     for(const input of this.store.listUserInputs({status:'pending'})){
       if(!input.isBlocking || now-input.createdAt<15*60_000 || this.store.getSetting('reminded:'+input.inputId))continue;
       this.store.transaction(()=>{

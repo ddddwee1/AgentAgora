@@ -25,7 +25,7 @@ const acceptanceNames = { unverified:'待验证', failed:'验收未通过', rete
   decision:'等待用户决定',ready:'待汇总',passed:'验收通过' };
 export const acceptanceLabel=(a:Omit<GoalAcceptance,'roots'>)=>
   acceptanceNames[a.state]+' · 必验通过 '+a.passed+'/'+a.total+(a.open?' · 未解决 '+a.open:'');
-type Facts = Pick<Task, 'assessment'|'reviewers'|'requestedBy'|'deliveryState'|'implicit'|'workKind'|'checkReceipt'|'acceptance'> & {verdict?: string};
+type Facts = Pick<Task, 'assessment'|'reviewers'|'requestedBy'|'deliveryState'|'implicit'|'workKind'|'checkReceipt'|'acceptance'|'resolution'> & {verdict?: string};
 
 // A review can succeed by identifying a defect. Its original evidence stays
 // intact even when later verification retires the last outstanding finding.
@@ -41,11 +41,18 @@ export function assessmentView(t: Facts) {
   const label=t.implicit?'未提交报告 · 待复核':t.acceptance?acceptanceLabel(t.acceptance):
     ({...acceptanceNames,passed:'报告通过',proposed:'报告含延期项',ignored:'有未采纳的结论',
       resolved:'已解决',finding:'发现问题',reviewFailed:'报告含未通过项',implicit:'待复核'})[state];
+  const r=t.resolution;
+  if(r?.total && (r.updatedAt || r.state==='overdue')){
+    const tone=r.state==='resolved'?'good':'warn';
+    return {state:r.state,label:r.label,tone,attention:r.attention};
+  }
   const tone=state==='failed'?'danger':state==='resolved'||state==='passed'?'good':'warn';
   return {state,label,tone,attention:!review && tone!=='good' && state!=='deferred'};
 }
 export function taskLabel(t: Facts & Pick<Task,'status' | 'progress' | 'activity'>) {
   if (t.status==='running' && !t.activity) return '启动中';
+  if(t.resolution?.total && (t.resolution.updatedAt || t.resolution.state==='overdue') && ['failed','timed_out','cancelled','succeeded'].includes(t.status))
+    return taskLabels[t.status]+' · '+t.resolution.label;
   if (t.status==='succeeded' && t.implicit) return '未提交报告 · 待复核';
   if (t.status==='succeeded' && (t.deliveryState||t.verdict||t.assessment||t.acceptance||t.checkReceipt))
     return (t.workKind==='review'?'评审完成':'已交付')+' · '+assessmentView(t).label;
@@ -71,11 +78,15 @@ export function deliveryLabel(d: Facts) {
 
 export function acceptanceDetails(t:Facts & {history?:{events:AcceptanceEvent[];before?:number}}) {
   const a=t.acceptance;
-  const lines=a?[acceptanceLabel(a),...acceptanceLines(a),
+  const lines=a?[(t.resolution?.total && t.resolution.updatedAt?'交付时 · ':'')+acceptanceLabel(a),...acceptanceLines(a),
     ...(a.missing.length?['待落实的必需交付 '+a.missing.join('、')]:[]),
     ...(a.covered.length?['已由其他证据覆盖 '+a.covered.join('、')]:[]),
     ...(a.conflict?['自报结论与逐项验收不一致，请核对原文']:[])]:t.checkReceipt?.notes??[];
-  return [...lines,...(t.history?.events??[]).map(e=>'#'+e.seq+' '+e.actor+' · '+e.notes.join(' / '))];
+  const r=t.resolution;
+  const follow=r?[r.label+(r.total?' · 已解决 '+r.resolved+'/'+r.total+' · 延期 '+r.deferred+' · 不再跟进 '+r.dismissed:''),
+    ...r.links.map((l,n)=>['后续 '+(n+1),l.taskId,l.checkId,l.build,l.verifier,l.reason].filter(Boolean).join(' · ')),
+    ...r.origins.map((l,n)=>['来源 '+(n+1),l.taskId,l.checkId,l.reason].filter(Boolean).join(' · '))]:[];
+  return [...follow,...lines,...(t.history?.events??[]).map(e=>'#'+e.seq+' '+e.actor+' · '+e.notes.join(' / '))];
 }
 
 type Delivery = Facts & { taskId?: string; parentTaskId?: string; optional?: boolean; startupError?: string; turnError?: string; evidence?: string; title: string; assignee: string; status: TaskStatus; version?: string };
@@ -125,6 +136,13 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   if (result.startupError) return result.startupError;
   if (result.turnError) return focused === 'chief' && args[0] !== 'status' ? '' : result.turnError;
   if (args[0] === 'kb') return kbReceipt(args, result, text);
+  if(args[0]==='status'&&result.entries&&result.counts){
+    const c=result.counts;
+    return ['历史收尾 · 来源任务 '+c.tasks+' · 待处理项 '+c.items+' · 未解决发现 '+c.findings+' · 资料不足 '+c.unavailable,
+      ...result.entries.map((e:{taskId:string;label?:string;title?:string;next:string;owner?:string;state:string})=>
+        [e.taskId,e.label??e.state,e.title,e.owner,e.next].filter(Boolean).join(' · ')),
+      result.nextCursor&&'/status unresolved '+result.nextCursor].filter(Boolean).join('\n');
+  }
   if (args[0] === 'status' && result.messageId && result.agentId)
     return [result.agentId, messageReceiptLabel(result), result.messageId].join(' · ');
   if (args[0] === 'status' && result.report) {
@@ -223,7 +241,10 @@ export function goalOverview(tasks:readonly Task[] = []) {
   const acceptance=goalAcceptance(group);
   const legacy=group.filter(t=>!t.parentTaskId&&t.status==='succeeded' && (t.assessment||t.deliveryState||t.implicit))
     .map(assessmentView).filter(v=>v.attention).sort((a,b)=>Number(b.tone==='danger')-Number(a.tone==='danger'))[0];
-  const exceptions=acceptance?!['passed','ready'].includes(acceptance.state):!!legacy;
+  const tracked=group.filter(t=>!t.parentTaskId && t.resolution?.total && t.resolution.updatedAt);
+  const resolved=tracked.length && tracked.every(t=>!t.resolution!.remaining) &&
+    !group.some(t=>!t.parentTaskId && !tracked.includes(t) && (t.status!=='succeeded'||assessmentView(t).attention));
+  const exceptions=resolved?false:acceptance?!['passed','ready'].includes(acceptance.state):!!legacy;
   const control=root.goalControl ?? {paused:false,revision:0};
   const paused=!!pending.length && control.paused;
   const runningMembers=control.running??[...new Set(active.map(t=>t.assignee))];
@@ -231,6 +252,7 @@ export function goalOverview(tasks:readonly Task[] = []) {
   const label=paused ? (runningMembers.length?'暂停中':uncertainMembers.length?'已暂停 · 核验停止中':'已暂停') : control.stalled ? '停滞 · 等待分支已暂停' : attention && pending.length ? '待处理' : active.length ? '进行中' : pending.length ?
     (pending.every(t=>t.status==='paused')?'已暂停':'等待中') :
     root.goalIssue==='cancelled'||current.every(t=>t.status==='cancelled') ? '已取消' :
+    resolved ? (tracked.some(t=>t.resolution!.dismissed)?'历史收尾 · 用户决定结束':'已由后续任务解决') :
     outcome.failed ? '失败' : root.goalIssue==='planning_interrupted' ? '派单中断' :
     outcome.partial ? '部分交付' :
     acceptance ? '已交付 · '+acceptanceLabel(acceptance) : legacy?'已交付 · '+legacy.label :

@@ -2,6 +2,8 @@
 export const sections = { attention: '待处理', running: '进行中', waiting: '等待中', closed: '已结束' };
 export function sectionOf(t) {
   if (t.attention || ['awaiting_human','needs_reconciliation'].includes(t.status)) return 'attention';
+  if(t.resolution?.total && ['succeeded','failed','cancelled','timed_out'].includes(t.status) && (t.resolution.updatedAt || t.resolution.state==='overdue'))
+    return t.resolution.attention && !t.parentTaskId?'attention':'closed';
   if (t.status === 'cancelled') return 'closed';
   // Work handed out that stopped or came back with findings is for its owner to settle. Only a goal's own tasks ask the user.
   if (['failed','timed_out'].includes(t.status) || (t.assessmentView?.attention ?? t.assessment?.some(v => v !== 'passed'))) return t.parentTaskId ? 'closed' : 'attention';
@@ -11,6 +13,8 @@ export function sectionOf(t) {
 
 // Outcomes stay visible in history with their tone, but only open requests should summon the user.
 export function taskTone(t) {
+  if(t.resolution?.total && t.resolution.updatedAt && !t.attention)
+    return t.resolution.state==='resolved'?'good':'warn';
   if(t.status==='succeeded' && t.assessmentView) return t.assessmentView.tone;
   if (t.status === 'failed' || t.status === 'timed_out' || t.assessment?.includes('failed')) return 'danger';
   if (sectionOf(t) === 'running') return 'good';
@@ -29,15 +33,20 @@ export function nextCheck(i) {
   if (i.state === 'retest') return i.owner + ' · 独立复验';
   return i.owner + ' · ' + (i.environment ? '补充' + i.environment + '记录' : i.independent ? '独立验证' : '补充证据');
 }
+export const resolutionLabels={pending:'待核对',active:'跟进中',retest:'待复验',partial:'部分解决',resolved:'已解决',
+  deferred:'已延期',dismissed:'不再跟进',reopened:'重新打开',decision:'等待用户决定',unavailable:'资料不足',overdue:'已到期',live:'原任务未结束'};
+export const resolutionEvents={claim:'已认领',settle:'后续交付',associate:'补登记',split:'拆分原报告',reopen:'重开',
+  dismiss:'用户决定结束',defer:'用户同意延期',revoke:'撤销关联',ask:'申请用户决定',decline:'保留原状',release:'释放认领'};
 export function reportText(r) {
   const sections=[r.evidence || ''];
   const a=r.acceptance;
   if(a) {
-    sections.push('## 逐项验收', '必验通过 '+a.passed+'/'+a.total+' · 未解决 '+a.open);
+    const historical=r.resolution?.total&&r.resolution.updatedAt;
+    sections.push(historical?'## 交付时的验收':'## 逐项验收', '必验通过 '+a.passed+'/'+a.total+' · 未解决 '+a.open);
     for(const i of a.items) {
       sections.push('### '+i.id+' · '+i.title+' · '+(i.required?'必验':'建议')+' · '+checkLabel[i.state],
         [i.method,i.owner,i.environment,i.candidate?.build,i.candidate?.ref,i.observed,i.verifier,i.proofRef,i.evidence,
-          nextCheck(i),i.decision?.reason].filter(Boolean).join(' · '));
+          !historical&&nextCheck(i),i.decision?.reason].filter(Boolean).join(' · '));
       for(const f of i.findings) sections.push([f.id,findingLabel[f.state],f.owner,f.steps,f.expected,f.actual,f.origin].join(' · '));
     }
     if(a.conflict) sections.push('自报结论与逐项验收不一致，请核对原文');
@@ -47,6 +56,15 @@ export function reportText(r) {
   if(r.history?.events.length) {
     sections.push('## 验收记录'+(r.history.before?'（本页）':''));
     for(const e of r.history.events) sections.push(['记录 '+e.seq,new Date(e.at).toISOString(),e.actor,e.taskId,e.ref,...e.notes].filter(Boolean).join(' · '));
+  }
+  if(r.resolution){
+    const v=r.resolution;
+    sections.push('## 后续处理', [r.resolutionHistory?.at && new Date(r.resolutionHistory.at).toISOString(),v.label,
+      v.total>0 && '已解决 '+v.resolved+'/'+v.total,'延期 '+v.deferred,'不再跟进 '+v.dismissed].filter(Boolean).join(' · '));
+    for(const source of r.sources??[])sections.push([source.title,source.checkId,source.findingId,source.label,source.owner,source.due].filter(Boolean).join(' · '));
+    for(const [title,links] of [['后续任务',v.links],['原任务',v.origins]])for(const l of links)
+      sections.push([title,l.taskId,l.checkId,resolutionLabels[l.state],l.build,l.verifier,l.reason].filter(Boolean).join(' · '));
+    for(const e of r.resolutionHistory?.events??[])sections.push(['记录 '+e.seq,resolutionEvents[e.kind],e.actor,e.reason,e.owner,e.due].filter(Boolean).join(' · '));
   }
   return sections.join('\n\n');
 }

@@ -18,6 +18,11 @@ function table(key: string, fields: Record<string, string>, constraint = '') {
 }
 
 export const schema = {
+  resolution_due: table('task_id, due_at', {workspace_id:text,task_id:text,due_at:integer}),
+  resolution_events: table('seq', {
+    workspace_id:text,seq:integer,source_ref:text,source_task:text,target_task:optionalText,
+    slot:text,payload_json:text,created_at:integer,
+  }),
   meta: table('', {
     workspace_id: 'TEXT PRIMARY KEY', daemon_epoch: zero,
   }),
@@ -144,6 +149,10 @@ export function addMissingColumns(db: { exec(sql: string): void; prepare(sql: st
 }
 
 export const indexes = `
+  CREATE INDEX IF NOT EXISTS idx_resolution_due ON resolution_due(workspace_id,due_at);
+  CREATE INDEX IF NOT EXISTS idx_resolution_source ON resolution_events(workspace_id,source_ref,slot,seq);
+  CREATE INDEX IF NOT EXISTS idx_resolution_target ON resolution_events(workspace_id,target_task,seq);
+  CREATE INDEX IF NOT EXISTS idx_resolution_task ON resolution_events(workspace_id,source_task,seq);
   CREATE INDEX IF NOT EXISTS idx_events_task_page ON events(workspace_id,json_extract(payload_json,'$.taskId'),workspace_seq);
   CREATE INDEX IF NOT EXISTS idx_events_ws_seq ON events(workspace_id, workspace_seq);
   CREATE INDEX IF NOT EXISTS idx_tasks_wave ON tasks(workspace_id, wave_id);
