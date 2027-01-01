@@ -62,7 +62,7 @@ it('summarizes drafts and outstanding actions without exposing previews or priva
   expect(chiefStatus(ctx.home,{...ctx,workspace:'elsewhere'},0,30).restrictedCount).toBe(0);
   expect(chiefStatus(ctx.home,{...ctx,projectEpoch:2},0,30).restrictedCount).toBe(0);
   expect(chiefStatus(ctx.home,{...ctx,account:'other'},0,30)).toMatchObject({
-    cache:{available:false,total:0},drafts:[],requests:[]});
+    cache:{available:false,total:0,articles:0,notes:0,corrections:0},drafts:[],requests:[]});
   expect(await run('pending')).toEqual(before);
   expect(request).not.toHaveBeenCalled();
 });
@@ -341,6 +341,19 @@ it('does not send search terms, block local reads or apply paged changes partial
     expect(JSON.stringify(request.mock.calls)).not.toContain('VF_REDUCE_SUM');
     expect(request.mock.calls).toHaveLength(1);
   } finally { release(); }
+});
+
+it('counts shared articles, notes and corrections separately without including drafts',async()=>{
+  const {run,ctx}=fixture();
+  await run('pull');
+  for (const kind of ['note','correction']) {
+    const local=await run('write',{...inputs,kind,target:'parent',content:'example '+kind},agent);
+    await run('push',{id:local.id,expected:1},agent);
+  }
+  await run('write',inputs);
+  const counts={articles:1,notes:1,corrections:1,total:3};
+  expect((await run('sources')).cache).toMatchObject(counts);
+  expect(chiefStatus(ctx.home,ctx,0,20).cache).toMatchObject(counts);
 });
 
 it('links notes to a single result, and hides one that was accepted',async()=>{

@@ -5,7 +5,8 @@ interface Row {
   scope?:string; excerpt?:string; localOnly?:boolean; isolated?:boolean; kind?:string; content?:string;
 }
 interface Result extends Partial<Row> {
-  label?:string; conflict?:boolean; currentVersion?:number; cache?:{updated:number;revoked:boolean;total:number};
+  label?:string; conflict?:boolean; currentVersion?:number;
+  cache?:{updated:number;revoked:boolean;total:number;articles?:number;notes?:number;corrections?:number};
   base?:number; hits?:Row[]; entries?:Row[]; drafts?:Row[]; notes?:Row[];
   requests?:{op:string; id?:string; phase:string; action:string; path:string; expected?:number; confirm?:string; body?:unknown}[];
   nextOffset?:number; preview?:{method:string;path:string;op:string;confirm:string;body:unknown};
@@ -32,7 +33,9 @@ export function kbReceipt(args:string[], result:Result, raw:string) {
   }
   if (result.drafts) {
     const {drafts,requests=[],cache} = result;
-    return [cache ? '共享知识 '+cache.total+' 条 · '+freshness : '尚未接入共享服务，仅使用本机个人库',
+    const counts=cache?.articles===undefined ? cache?.total+' 条' :
+      cache.articles+' 条主条目 · 附注 '+cache.notes+' 条 · 更正 '+cache.corrections+' 条 · 共 '+cache.total+' 条';
+    return [cache ? '共享知识 '+counts+' · '+freshness : '尚未接入共享服务，仅使用本机个人库',
       '本机稿件 '+drafts.length+' 条 · 未结清请求 '+requests.length+' 条',
       ...drafts.map(d=>[line(d),d.isolated ? d.id : read(d)].join('\n')),
       ...requests.map(p=>[

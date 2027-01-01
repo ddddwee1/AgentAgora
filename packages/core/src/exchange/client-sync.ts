@@ -52,8 +52,11 @@ async function download(db:DatabaseSync, ctx:ClientContext, seq:number, epoch:st
 }
 
 export function status(db:DatabaseSync, c:Cursor=cursor(db)) {
-  const total=Number(db.prepare("SELECT count(*) n FROM docs WHERE domain='shared'").get()!.n);
-  return {epoch:c.epoch,seq:c.seq,updated:c.updated,revoked:!!c.revoked,available:!!c.epoch&&!c.revoked,total};
+  const rows=db.prepare(`SELECT json_extract(data,'$.kind') AS kind,count(*) AS n
+    FROM docs WHERE domain='shared' GROUP BY 1`).all();
+  const count=(kind:string)=>Number(rows.find(row=>row.kind===kind)?.n??0);
+  return {epoch:c.epoch,seq:c.seq,updated:c.updated,revoked:!!c.revoked,available:!!c.epoch&&!c.revoked,
+    total:rows.reduce((n,row)=>n+Number(row.n),0),articles:count('article'),notes:count('note'),corrections:count('correction')};
 }
 
 // Stage the latest version of each changed entry. Rebuilds, including all their

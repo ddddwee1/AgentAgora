@@ -47,7 +47,7 @@ knowledge:
 
 Chief 在用户对话和执行任务时可调用 `agora_library(action="status")`。该动作只读本机快照，既不联网也不创建知识库。需要确认服务端最新状态时，先在本机执行 `agora kb pull`。
 
-- `cache` 提供共享数量、可用状态、撤权标志和上次同步时间。未接入时 `configured=false`，共享缓存不可用。
+- `cache.articles` 是与网页列表对应的主条目数。`cache.notes` 和 `cache.corrections` 分别统计附注和更正，`cache.total` 保留全部共享记录的总数。比较前请核对上次同步时间、可用状态和撤权标志。未接入时 `configured=false`，各项计数均为零。
 - `personalCount`、`restrictedCount` 和 `localOnlyDraftCount` 分别统计本机个人笔记、当前项目受限条目和仅限本机的工作稿，三者之和是 `localOnlyCount`。已隔离的工作稿单列 `isolatedDraftCount`。这些类别只返回数量。
 - `draftCount` 是可列出元数据的稿件总数。`drafts` 每页默认 50 条，`limit` 为 1 至 200，后续页传 `offset=nextOffset`。每条列出编号、标题、本机修订、共享基准版本及状态。`new` 为新稿，`edited` 为已有共享正文的本机修改，`conflict` 需比对共享版本。
 - `requestCount` 统计未决请求，`requests` 按动作和阶段汇总。同一修订有未决推送时稿件也会显示该阶段。`preview` 等本人确认，`sending` 发送中或结果未知，`received` 已收到回执、等待同步。若未决的是旧修订，`earlierPush` 单列其修订和阶段。不要把稿件数和请求数相加。

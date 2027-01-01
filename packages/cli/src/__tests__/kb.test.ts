@@ -90,6 +90,8 @@ describe('kb in the CLI and in the TUI',()=>{
     ]}));
     expect(waiting).toMatch(/^共享知识 40 条 · 上次同步 .*\n本机稿件 1 条 · 未结清请求 2 条\n稿 · 本机修订 2\n\/kb show "draft-a"\n/);
     expect(waiting).toContain('本机修订 4');
+    expect(commandReceipt(['kb'],JSON.stringify({drafts:[],cache:{articles:228,notes:33,corrections:3,total:264}})))
+      .toContain('共享知识 228 条主条目 · 附注 33 条 · 更正 3 条 · 共 264 条');
     expect(waiting).toContain('--op op1 --confirm hash');
     expect(waiting).toMatch(/op2\n已收到回执，用 \/kb pull 同步后结清$/);
     expect(commandReceipt(['kb'],JSON.stringify({drafts:[],requests:[]}))).toBe('尚未接入共享服务，仅使用本机个人库\n本机稿件 0 条 · 未结清请求 0 条');

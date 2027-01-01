@@ -23,7 +23,7 @@ export function profileSnapshot<T>(home:string, profile:string, read:(db:Databas
 }
 
 function accountSummary(db:DatabaseSync, ctx:ClientContext, offset:number, limit:number) {
-  const {total,updated,available,revoked}=status(db);
+  const {total,articles,notes,corrections,updated,available,revoked}=status(db);
   const restrictedCount=Number(db.prepare('SELECT count(*) n FROM docs WHERE domain=? AND isolated=0')
     .get(restricted(ctx))!.n);
   const groups=db.prepare(`SELECT count(*) n,
@@ -55,7 +55,7 @@ function accountSummary(db:DatabaseSync, ctx:ClientContext, offset:number, limit
       CASE WHEN phase IN ('preview','sending','received') THEN phase ELSE 'unknown' END AS stage,
       count(*) AS n FROM pending GROUP BY 1,2 ORDER BY 1,2`).all()
     .map(r=>({action:r.action,phase:r.stage,count:Number(r.n)}));
-  return {cache:{total,updated,available,revoked},restrictedCount,localOnlyDraftCount:count('localOnly'),
+  return {cache:{total,articles,notes,corrections,updated,available,revoked},restrictedCount,localOnlyDraftCount:count('localOnly'),
     isolatedDraftCount:count('isolated'),draftCount:count('visible'),drafts,requests};
 }
 
@@ -65,7 +65,7 @@ export function chiefStatus(home:string, ctx:ClientContext|undefined, offset:num
     Number(db.prepare("SELECT count(*) n FROM docs WHERE domain='draft' AND isolated=0").get()!.n))??0;
   const summary=ctx && profileSnapshot(home,JSON.stringify([ctx.origin,ctx.account]),db=>accountSummary(db,ctx,offset,limit));
   ctx?.guard();
-  const data=summary??{cache:{total:0,updated:0,available:false,revoked:false},
+  const data=summary??{cache:{total:0,articles:0,notes:0,corrections:0,updated:0,available:false,revoked:false},
     restrictedCount:0,localOnlyDraftCount:0,isolatedDraftCount:0,draftCount:0,drafts:[],requests:[]};
   return {action:'status',configured:!!ctx,policy:ctx?.policy??'off',personalCount,...data,
     localOnlyCount:personalCount+data.restrictedCount+data.localOnlyDraftCount,

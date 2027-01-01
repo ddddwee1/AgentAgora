@@ -10,7 +10,7 @@ import { check, ExchangeError, type ClientContext, type ExchangeContext, type Re
 export const localProfile='personal-local-v1';
 export function cacheStatus(ctx:ClientContext) {
   const profile=JSON.stringify([ctx.origin,ctx.account]);
-  if (!existsSync(profileFile(ctx.home,profile))) return {available:false,total:0};
+  if (!existsSync(profileFile(ctx.home,profile))) return {available:false,total:0,articles:0,notes:0,corrections:0};
   const db=database(ctx.home,profile);
   try {
     const privateEntries=Number(db.prepare('SELECT count(*) AS n FROM docs WHERE domain=? AND isolated=0').get(restricted(ctx))!.n);
