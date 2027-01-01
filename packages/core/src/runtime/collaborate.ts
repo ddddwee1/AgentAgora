@@ -279,8 +279,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       if (prior && action==='review' && prior.helper?.action!=='review' && members.some(m=>m.agentId===prior.assignee))
         deny('评审人必须独立于被审作者，接续自己的交付请用 delegate');
       const tasks = members.map((m,index) => {
+        const original=prior || (previous && store.getTask(previous.taskId));
+        const device=selected[index]!.resource ?? request ?? (original ? requirement(store,original.taskId) : undefined);
         const repoWrite = usesRepository(focus ? {...limits,scopeDir:undefined}:limits,selected[index]!.repoWrite,
-          parent.repoWrite!==false && !(write && opinion));
+          parent.repoWrite!==false && (write ? !opinion : !device));
         const targetDir = write && repoWrite ? delegatedScope(store, actor, parent, m, limits.scopeDir) : null;
         const goal = selected[index]!.text ?? text;
         let follow;
@@ -299,8 +301,6 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
             background: true, ...(focus && {focusDir:focus}), ...(reviewOf && {reviewOf}), ...follow },
           assignee: m.agentId, repoWrite, required:args.required===true });
         if (previous) store.setSetting('previousDelivery:'+task.taskId,previous);
-        const original=prior || (previous && store.getTask(previous.taskId));
-        const device=selected[index]!.resource ?? request ?? (original ? requirement(store,original.taskId) : undefined);
         if (device) store.setSetting('resource:'+task.taskId,device);
         if (targetDir && (limits.scopeDir || targetDir !== rootDir)) store.setSetting('narrowScope:' + task.taskId, targetDir);
         return task;

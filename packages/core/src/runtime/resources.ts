@@ -21,8 +21,8 @@ export function requestedResource(args:Record<string,unknown>):Resource|undefine
   const {resource,resources,resourceType,count,access}=args;
   if ([resource,resources,resourceType,count,access].every(v=>v===undefined) &&
       !['claim','release'].includes(String(args.action))) return;
-  const bad=():never=>invalid('INVALID_RESOURCE','请指定 resource、resources 列表或 resourceType(npu/gpu) 和 count。只可用于 delegate、continue、claim 或 release');
-  if (!['delegate','continue','claim','release'].includes(String(args.action)) ||
+  const bad=():never=>invalid('INVALID_RESOURCE','请指定 resource、resources 列表或 resourceType(npu/gpu) 和 count。只可用于 delegate、review、continue、claim 或 release');
+  if (!['delegate','review','continue','claim','release'].includes(String(args.action)) ||
       [resource,resources,resourceType].filter(v=>v!==undefined).length!==1 ||
       (access!==undefined && access!=='exclusive' && access!=='shared')) return bad();
   const mode=access==='shared'?'shared':'exclusive';

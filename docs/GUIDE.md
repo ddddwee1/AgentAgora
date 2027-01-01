@@ -94,6 +94,8 @@ agora auto "修改后请另一人复核，最后汇总结果"
 
 评审者在项目目录里运行测试和构建，生成的文件留在项目中，与正在写入的成员共用同一份代码。需要互不影响时，让评审者带 `repoWrite: false` 在独立临时目录工作，或[自己建 Git worktree](#并行写入与临时目录)。评审传入的 `scopeDir` 只指定关注目录。
 
+评审需要独占设备时，可用 `{"action":"review","agent":"tester","reviewOf":"task-…","resourceType":"npu","count":1,"text":"复验交付并提交实测结果"}`，也可传 `resource` 或 `resources`。带资源的评审自动使用 `repoWrite:false`，保留原交付关联。评审人可以在独立临时目录中用 `jobAction:"start"` 启动本地验证作业。作业未退出前保留设备。评审不获得仓库提交权限，临时目录沿用上述宿主机权限约定。
+
 `agora` 命令留给你自己使用。成员通过 Agora 提供的工具协作，它们运行 `agora` 时会被拒绝并看到原因，`agora doctor` 和[你要求的升级](DEVELOPMENT.md#升级后继续工作)除外。这项检查靠环境变量识别成员，用来防止误操作，不能阻止有意绕过。
 
 ### 引擎与兼容性

@@ -174,9 +174,11 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
       if (action==='review') {
         const tasks = selected.map((m,i)=>{
           const goal = (m.text ?? text) + (focus ? '\n关注目录 '+JSON.stringify(focus)+'。' : '');
+          const device=m.resource??resource??(previous && requirement(store,previous.taskId));
           // Chief goes on with what there is, also when an answer fails.
           const {taskId} = store.createTask({waveId,projectId,assignee:m.id,title:goal,acceptanceCriteria:goal,
-            repoWrite:usesRepository({...limits,scopeDir:undefined},m.repoWrite),required:false});
+            repoWrite:usesRepository({...limits,scopeDir:undefined},m.repoWrite,!device),required:false});
+          if (device) store.setSetting('resource:'+taskId,device);
           if (previous) store.setSetting('previousDelivery:'+taskId,previous);
           store.setSetting('chatReview:'+taskId,true);
           store.appendEvent('org.review_requested',{waveId,taskId,...members[i]});

@@ -19,6 +19,7 @@ import { Coordination } from './runtime/coordination.js';
 import type { StopReview } from './runtime/stop-review.js';
 import { checkpoint } from './runtime/checkpoints.js';
 import { requestWrap, type PauseMode } from './runtime/pause.js';
+import { openScratch } from './runtime/scratch.js';
 import { allocation } from './runtime/resources.js';
 import { MemberModels, resolveModel, type ModelInput } from './org/models.js';
 import { PolicyGate } from './policy/policy-gate.js';
@@ -900,7 +901,11 @@ export class AgoraOrchestrator {
     const t=required(this.store.getTask(exec.taskId),'Task',exec.taskId);
     const bound=required(this.sessions.boundSessions.get(exec.hostSessionId),'Session',exec.hostSessionId);
     if (bound.sessionProfile!=='task_exec' || t.assignee!==exec.agentId || bound.principalGeneration!==exec.principalGeneration ||
-        givesOpinion(this.store,t) || (!exec.targetDir && t.repoWrite!==false)) deny('仅执行成员能启动作业');
+        (!exec.targetDir && t.repoWrite!==false)) deny('仅执行成员能启动作业');
+    if (givesOpinion(this.store,t) && (t.repoWrite!==false || exec.targetDir ||
+        !['start','stop','status'].includes(String(args.jobAction)) ||
+        bound.cwd!==openScratch(this.store,t.taskId,this.store.project.rootDir)))
+      deny('评审只能在任务临时目录运行本地验证作业');
     return this.jobs.operate(t,exec,bound.cwd,args);
   }
 

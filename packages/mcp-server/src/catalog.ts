@@ -78,8 +78,9 @@ const betweenFields={taskIds:strings,checkpointId:'string',jobAction:choices('st
 const messageHelp='message 传 agent 或 members 和 text，可指定 waveId、taskId。逐人查看回执 mode，steer 尝试插入当前轮，queue 等待可用轮次。回执仅表示投递方式，勿重复发送。';
 function collaboration(role:AgentRole, running:boolean, opinion=false, repoWrite=true, chat=false) {
   const canWrite=!opinion && repoWrite;
+  const localJob=!opinion || !repoWrite;
   const chief = role==='chief';
-  const actions = running ? ['invite','report',...(opinion?[]:['job']),'checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release',...(chief?['pause']:[])] :
+  const actions = running ? ['invite','report',...(localJob?['job']:[]),'checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release',...(chief?['pause']:[])] :
     !chief && chat ? ['delegate','message',...between] : ['review','delegate','message',...(chat?['invite','archive','pause',...between]:[])];
   if (!chief && !running) return tool('agora_collaborate',
     'delegate 传 agent=你自己的名字和 text，把需要较长时间或改仓库的工作交给自己，随即结束本轮。接着做自己以前的交付时加 followUp=旧 taskId。'+messageHelp+
@@ -92,14 +93,15 @@ function collaboration(role:AgentRole, running:boolean, opinion=false, repoWrite
       'review 征求意见，答复收齐后自动接回你，继续完成原请求。delegate 派单，或传 agent=chief 自己执行。') +
     (chief && (running || chat)?'用户在本轮明确要求暂停时先查询 goals，pause 传 waveId，部分收尾可加 taskIds。':'')+
     'invite 可邀请同事，用户要求归档空闲成员时由 Chief 用 archive。用 text 和 agent 或 members 派单，成员名称不决定模型。材料写进 text 或写明文件路径。'+messageHelp+
+    (running&&opinion&&localJob?'临时目录内可用 job 的 start 加 argv 运行本地验证，status 查询，stop 加 jobId 停止。结束本轮后自动接续。不得修改项目。':'')+
     (running&&!opinion?'job 加 jobAction=start 和 argv 启动可中断本地长命令，结束本轮后自动接续，暂停会通知进程组退出。status 查状态，stop 加 jobId 停止。远端作业用 external 加 externalId 登记，核实停止后 receipt 加 jobId 和 text。':'')+
     (running?'checkpoint 用 text 保存进度并等待，可用 wakeBy 指定同伴唤醒，或 agent 提议移交。accept、decline、resume 传 taskIds 单项、checkpointId 和 text 依据。':chat?betweenText:'')+
     (running?'followUp 接续本目标内任一有效交付，原成员接着做时沿用原会话。':'')+
     (running || chat?'跨目标可接续自己的历史交付'+(chief?'或自己委派的交付':'')+'，传 followUp=旧 taskId 和 text，省略 agent 时交给原成员，写入范围沿用原任务并可收窄。旧验收不自动生效。':'')+
-    (canWrite?'delegate/claim 可传 resource 单资源、resources 指定多卡或 resourceType=npu/gpu 加 count 自动分配。members 可逐人指定。access 默认 exclusive。默认共用仓库，repoWrite:false 使用临时目录，须省略 scopeDir。':'派出的实验只用临时目录。'),
+    (canWrite?'delegate/review/claim 可传 resource 单资源、resources 指定多卡或 resourceType=npu/gpu 加 count 自动分配。members 可逐人指定。access 默认 exclusive。带资源的 review 自动使用独立临时目录。其他任务默认共用仓库，repoWrite:false 使用临时目录，须省略 scopeDir。':'派出的实验只用临时目录。'),
     {action:choices(...actions),taskId:'string',waveId:'string',...(chat && !running && betweenFields),text:'string',agent:'string',members:recipients(canWrite),...devices,
       ...((running || chat) && {followUp:{type:'string',description:'接续一份有效交付的 taskId，与 reviewOf 互斥'}}),
-      ...(running ? {...reportFields,required:'boolean',taskIds:strings,mode:choices('any'),jobAction:choices('start','status','stop','external','receipt'),argv:strings,externalId:'string',jobId:'string',checkpointId:'string',wakeBy:'string',reviewOf:'string',user:'boolean'} : {}),
+      ...(running ? {...reportFields,required:'boolean',taskIds:strings,mode:choices('any'),...(localJob && {jobAction:choices('start','status','stop',...(opinion?[]:['external','receipt'])),argv:strings,jobId:'string',...(!opinion && {externalId:'string'})}),checkpointId:'string',wakeBy:'string',reviewOf:'string',user:'boolean'} : {}),
       scopeDir:{type:'string',description:canWrite?'delegate 的仓库写入范围，或 review 的关注目录。临时目录派单省略。':'仅用于 review 的关注目录，delegate 不可指定。'},
       ...(canWrite && {repoWrite:{type:'boolean',description:'false 使用临时目录，不得同时指定仓库写入范围'}})},['action']);
 }

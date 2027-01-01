@@ -1149,3 +1149,42 @@ it('resumes a writable Chief while a same-wave subdirectory writer holds its loc
   expect(result).toMatchObject({status:'succeeded'});
   expect(chiefWokeWhileSlowHeldLock).toBe(true);
 });
+
+it('runs an independently linked hardware review in scratch and keeps its device until verification exits',async()=>{
+  vi.stubEnv('AGORA_NPU_DEVICES','2');
+  vi.stubEnv('ASCEND_RT_VISIBLE_DEVICES','2');
+  onTestFinished(()=>{vi.unstubAllEnvs()});
+  let source='',review='',log='',round=0;
+  const a=fixture((id,call,prompt)=>{
+    if(id==='chief') {
+      if (++round===1) source=(call('delegate',{agent:'author',text:'implement'}) as {taskIds:string[]}).taskIds[0]!;
+      else if(round===2) {
+        const spec={agent:'tester',text:'verify',reviewOf:source,resource:'npu-card-2'};
+        expect(()=>call('review',{...spec,agent:'author'})).toThrow(/独立/);
+        expect(()=>call('review',{...spec,repoWrite:true})).toThrow(/写权限/);
+        review=(call('review',spec) as {taskIds:string[]}).taskIds[0]!;
+      }
+    }
+    if(id!=='main/tester')return;
+    const {store}=a.org;
+    expect(store.getTask(review)).toMatchObject({repoWrite:false,targetDir:null,helper:{action:'review',reviewOf:{taskId:source}}});
+    expect(store.listDirectoryLocks()).toHaveLength(0);
+    expect(store.heldResources()).toMatchObject([{name:'npu-card-2',access:'exclusive'}]);
+    const menu=a.router.listToolsForToken(a.auth.issue(store.getPrincipal(id)!));
+    expect(menu.map(t=>t.name)).not.toContain('agora_commit');
+    expect(menu.find(t=>t.name==='agora_collaborate')?.inputSchema.properties).toMatchObject({action:{enum:expect.arrayContaining(['job'])}});
+    if(log) {
+      expect(prompt).toContain(log);
+      expect(readFileSync(log,'utf8').trim()).not.toBe(a.root);
+      return;
+    }
+    expect(()=>call('job',{jobAction:'external',externalId:'batch'})).toThrow();
+    log=(call('job',{jobAction:'start',argv:[process.execPath,'-e','console.log(process.cwd()); setTimeout(()=>{},100)']}) as {log:string}).log;
+    expect(()=>call('release',{resource:'npu-card-2'})).toThrow(/作业尚未结束/);
+  });
+  const result=await a.run('test with a device');
+  expect(a.errors).toEqual([]);
+  expect(result).toMatchObject({status:'succeeded'});
+  expect(a.turns.filter(id=>id==='main/tester')).toHaveLength(2);
+  expect(a.org.store.heldResources()).toHaveLength(0);
+});
