@@ -21,6 +21,8 @@ function line(type:string, data:Record<string,unknown>, local:boolean) {
   switch (type) {
     case 'task.checkpoint': return '进度 · '+({saved:'进度已保存',saving:'正在保存',offered:'提议移交',accepted:'接受',declined:'拒绝接手',
       transferred:'完成移交',resumed:'从进度继续',waiting:'等待指示'} as Record<string,string>)[String(data.state)]+' · '+String(data.decidedBy??data.author);
+    case 'task.decision':return String(data.agentId)+' · '+String(data.text);
+    case 'task.delivery':return '交付 · '+String(data.text);
     case 'task.job':return '后台作业 · '+String(data.status);
     case 'task.pause_notice':return '收尾 · '+String(data.state);
     case 'task.inactive':return '暂无新进展 · '+String(data.phase);

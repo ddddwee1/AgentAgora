@@ -30,6 +30,7 @@ interface Fragment extends Message {
 }
 
 export interface DockUserInputItem {
+  readonly deferNotice?: boolean;
   readonly inputId: string;
   readonly taskId: string;
   readonly summary: string;
@@ -77,6 +78,7 @@ export function chatProgress(state:Pick<TuiViewState,'tasks'|'activity'>, focus:
 export interface TuiViewState {
   readonly retired?: readonly string[];
   readonly profiles?: WorkspaceSnapshot['profiles'];
+  readonly preferences?: WorkspaceSnapshot['preferences'];
   readonly models?: WorkspaceSnapshot['models'];
   readonly tasks?: WorkspaceSnapshot['tasks'];
   readonly goal?: ReturnType<typeof goalOverview>;
@@ -137,7 +139,7 @@ export class TuiStreamStore {
   private readonly maxCharsPerLine: number;
   private readonly flushIntervalMs: number;
 
-  private snapshot: Pick<WorkspaceSnapshot, 'workspaceId' | 'daemonEpoch' | 'profiles' | 'models' | 'tasks' | 'usage'>;
+  private snapshot: Pick<WorkspaceSnapshot, 'workspaceId' | 'daemonEpoch' | 'preferences' | 'profiles' | 'models' | 'tasks' | 'usage'>;
   private lastSeq: number;
   private scheduler: PoolStatusSnapshot;
   private quotas: readonly AccountQuota[] = [];
@@ -237,8 +239,8 @@ export class TuiStreamStore {
   }
 
   private syncSnapshot(snapshot: WorkspaceSnapshot, merge: boolean) {
-    const { workspaceId, daemonEpoch, profiles, models, tasks } = snapshot;
-    this.snapshot = { workspaceId, daemonEpoch, profiles, models, tasks, usage: snapshot.usage };
+    const { workspaceId, daemonEpoch, preferences, profiles, models, tasks } = snapshot;
+    this.snapshot = { workspaceId, daemonEpoch, preferences, profiles, models, tasks, usage: snapshot.usage };
     this.receipts = new Map(snapshot.messageReceipts?.map(r => [r.workspaceSeq, r]));
     this.goal=goalOverview(tasks);
     this.lastSeq = Math.max(this.lastSeq, snapshot.snapshotSeq);
@@ -252,10 +254,10 @@ export class TuiStreamStore {
     }
 
     this.pendingUserInputs.clear();
-    for (const { inputId, taskId, status, isBlocking, questions } of snapshot.userInputs) {
+    for (const { inputId, taskId, status, isBlocking, questions, deferNotice } of snapshot.userInputs) {
       if (status !== 'pending' || !isBlocking) continue;
       const summary = String(firstQuestion(questions) ?? inputId);
-      this.pendingUserInputs.set(inputId, { inputId, taskId, summary, choices:answerChoices(questions),receivedAtMs: performance.now() });
+      this.pendingUserInputs.set(inputId, { inputId, taskId, summary, deferNotice, choices:answerChoices(questions),receivedAtMs: performance.now() });
     }
   }
 
@@ -362,7 +364,7 @@ export class TuiStreamStore {
         const question = firstQuestion(p.questions);
         const summary = typeof p.summary === 'string' && p.summary.trim() ? p.summary
           : typeof question === 'string' ? question : 'Human input required';
-        this.pendingUserInputs.set(inputId, { inputId, taskId: String(p.taskId ?? ''), summary, choices:answerChoices(p.questions), receivedAtMs: performance.now() });
+        this.pendingUserInputs.set(inputId, { inputId, taskId: String(p.taskId ?? ''), summary, deferNotice:p.deferNotice===true, choices:answerChoices(p.questions), receivedAtMs: performance.now() });
       } else if (String(p.inputId ?? '')) this.pendingUserInputs.delete(String(p.inputId));
       this.scheduler = { ...this.scheduler, pendingUserInputs: this.pendingUserInputs.size };
       return this.emitPriority();
@@ -649,11 +651,11 @@ export class TuiStreamStore {
     const startIdx = Math.max(0, endIdx - this.maxLinesPerSession);
     const focusedRows = combined.slice(startIdx, endIdx);
 
-    const { workspaceId, daemonEpoch, profiles, models, tasks } = this.snapshot;
+    const { workspaceId, daemonEpoch, preferences, profiles, models, tasks } = this.snapshot;
     this.cachedViewState = {
       quotas: this.quotas, quotaLoading: this.quotaLoading,
       goal:this.goal, usage: this.snapshot.usage, activity: Object.fromEntries(this.activity),
-      workspaceId, daemonEpoch, profiles, models, tasks, lastSeq: this.lastSeq, scheduler: this.scheduler,
+      workspaceId, daemonEpoch, preferences, profiles, models, tasks, lastSeq: this.lastSeq, scheduler: this.scheduler,
       orgNodes: this.orgNodes,
       retired: this.principals.filter(p => !p.active && p.role === 'worker').map(p => p.agentId),
       focusedAgentId,

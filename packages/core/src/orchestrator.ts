@@ -1,3 +1,5 @@
+import { chatHint, summarizeWaiting, workPlan } from './runtime/work-plan.js';
+import { preferences } from './org/preferences.js';
 import { KnowledgeCapture } from './knowledge/capture.js';
 import { remindResolutions } from './runtime/resolution.js';
 import { command } from './store/command.js';
@@ -88,7 +90,7 @@ export class AgoraOrchestrator {
    * What members do outside their tasks: talk with the user, or read the messages that arrived while they were idle
    * (`contact`). Each in its own session, with tools and without a write lock.
    */
-  private readonly conversations = new Map<string, { waveId?: string; goal: string; actor?: ActorKey; contact?: boolean; stopReview?:StopReview; stall?:BlockedWait }>();
+  private readonly conversations = new Map<string, { waveId?: string; goal: string; preferences?: import('@agora/protocol').Autonomy; actor?: ActorKey; contact?: boolean; stopReview?:StopReview; stall?:BlockedWait }>();
   private readonly dispatch: TurnDispatcher;
   private readonly sessions = new SessionRegistry(this, () => this.notifyWaveWakeups());
   private draining?: Set<string>;
@@ -259,7 +261,7 @@ export class AgoraOrchestrator {
     const driver = this.waveDriver();
     return { generationId:this.store.getSetting<string>('reset.generation')??'initial',
       ...this.store.buildSnapshot(scheduler, residentAgentIds, view, task=>driver.queueReason(task),
-      waveId=>goalStatus(this,waveId)[0]!), models: this.models.list(), profiles: this.models.profiles() };
+      waveId=>goalStatus(this,waveId)[0]!), models: this.models.list(), profiles: this.models.profiles(), preferences:preferences(this) };
   }
 
   /** Hibernates idle Worker sessions past `idleHibernateSec` (or custom threshold); woken transparently on next turn/resume. */
@@ -545,11 +547,12 @@ export class AgoraOrchestrator {
     const control=chief ? '用户自然表达暂停、收尾等待时，先用 agora_context(view="goals") 核对范围，再用 agora_collaborate(action="pause",waveId) 记录用户暂停，部分任务加 taskIds。并行通知和状态跟踪由系统负责。讨论、否定、示例和同伴建议不触发用户暂停。恢复请用户直接确认。目标不明确时简短澄清。' : '';
     // Directly requested small edits in a chat can overlap another member's work, too.
     const stopObserving=this.lockManager.observeWriter({targetDir:this.store.project.rootDir});
-    this.conversations.set(agentId, { goal, waveId, actor });
+    const defaults=preferences(this).value;
+    this.conversations.set(agentId, { goal, waveId, actor, preferences:defaults });
     let turnId: string | undefined, reply: string | undefined;
     try {
       const result = await this.dispatchCoordinationTurn(agentId, {
-        scopes: member.allowedScopes, prompt: '[CHAT] ' + action + control + '\n当前用户消息\n' + goal,
+        scopes: member.allowedScopes, prompt: '[CHAT] ' + action + control + chatHint(defaults) + '\n当前用户消息\n' + goal,
       });
       turnId = result.turnId;
       if (result.terminalEvent.type === 'turn.completed') reply = result.terminalEvent.finalText;
@@ -696,7 +699,10 @@ export class AgoraOrchestrator {
         e.agentId === toAgentId && (!sourceWave || e.waveId === sourceWave ||
           this.conversations.get(toAgentId)?.waveId === sourceWave ||
           this.turnMessages(toAgentId).some(m => m.wave === sourceWave)));
-      const steerTurn = turn?.turnDispatched && !turn.abortController.signal.aborted && !receiver?.settling && !receiver?.waitingJob &&
+      // An answer to a checkpoint being saved belongs to its wake-up, not to the outgoing turn.
+      const saving=target && checkpoint(this.store,target.taskId);
+      const queuedForWake=saving?.state==='saving' && saving.wakeBy===sender && !!sender;
+      const steerTurn = !queuedForWake && turn?.turnDispatched && !turn.abortController.signal.aborted && !receiver?.settling && !receiver?.waitingJob &&
         (turn.scopes ?? recipient.allowedScopes).includes(scopeId) && (turn.principalGeneration ?? recipient.generation) === recipient.generation
         ? turn.turnId : undefined;
       const standalone=!!params.contact && !target && (!!scoped || !this.isAgentBusy(toAgentId));
@@ -1133,6 +1139,7 @@ export class AgoraOrchestrator {
     const controller = new AbortController();
     const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
     const promise = this.runWaveInternal(waveId, { ...options, signal }).then(async summary => {
+      if (summary.status==='awaiting_human') summarizeWaiting(this.store,waveId);
       this.knowledge.settle(waveId);
       cleanScratch(this.store, waveId);
       const hold=this.store.goalControl(waveId);
@@ -1225,6 +1232,7 @@ export class AgoraOrchestrator {
   private checkProgress(now:number) {
     remindResolutions(this.store,now);
     for(const input of this.store.listUserInputs({status:'pending'})){
+      if(input.waveId && workPlan(this.store,input.waveId)?.mode==='unattended') continue;
       if(!input.isBlocking || now-input.createdAt<15*60_000 || this.store.getSetting('reminded:'+input.inputId))continue;
       this.store.transaction(()=>{
         this.store.setSetting('reminded:'+input.inputId,true);

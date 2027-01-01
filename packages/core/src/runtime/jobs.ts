@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { closeSync, openSync, lstatSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { workPlan } from './work-plan.js';
+import { randomUUID, createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { memberEnvironment } from '@agora/adapters';
 import type { WorkspaceStateStore,StoredTask } from '../store/state-store.js';
@@ -15,6 +16,7 @@ export interface Job {
   status:'starting'|'running'|'stopping'|'exited'|'unknown';
   startedAt:number; at:number; log?:string; pid?:number; exitCode?:number|null;
   external?:string; receipt?:string;
+  commandKey?:string; retry?:number;
 }
 type Live={job:Job; done:Promise<void>; finish:()=>void; timer?:NodeJS.Timeout; poll?:NodeJS.Timeout};
 const key=(taskId:string)=>'job:'+taskId;
@@ -84,6 +86,24 @@ export class Jobs {
       if(jobAction!=='start'||!Array.isArray(argv)||!argv.length||argv.length>256||
           argv.some(v=>typeof v!=='string'||v.includes('\0'))||!argv[0]?.trim()||argv.join(' ').length>64000)
         invalid('INVALID_JOB','请传 argv 字符串数组，首项是本地可执行程序');
+      const prefs=workPlan(store,t.waveId);
+      if(prefs) {
+        // Keep only the command fingerprint. A failed test followed by a fix is a new run,
+        // whereas a retry of the same transient fault shares its budget across handoffs.
+        const key=createHash('sha256').update(JSON.stringify(argv)).digest('hex');
+        job.commandKey=key;
+        if(args.retest!==undefined && (typeof args.retest!=='string' || !args.retest.trim() || args.retest.length>240 || args.retryOf!==undefined))
+          invalid('INVALID_JOB','retest 需填写修复后版本或变更依据，不能与 retryOf 同用');
+        const prior=taskJobs(store,t.taskId).filter(j=>j.commandKey===key).at(-1);
+        if(args.retryOf!==undefined || (prior?.exitCode && !args.retest)){
+          if(!prior || (args.retryOf!==undefined && prior.id!==args.retryOf) || prior.status!=='exited' || !prior.exitCode)
+            deny('只可重试本任务最近明确失败且已退出的同一作业，未知结果先核对');
+          job.retry=(prior.retry??0)+1;
+          if(job.retry>prefs.maxRetries) deny('已用尽工作区重试次数。换用可行方案或如实报告未完成项。');
+          store.appendEvent('task.decision',{waveId:t.waveId,taskId:t.taskId,agentId:t.assignee,
+            text:'重试作业 '+prior.id+'，第 '+job.retry+' / '+prefs.maxRetries+' 次'});
+        }
+      } else if(args.retryOf!==undefined) deny('本目标没有启用工作偏好');
       job.log=join(openScratch(store,'jobs:'+t.taskId,store.project.rootDir),job.id+'.log');
     }
     save(store,job,job.external?'running':'starting');

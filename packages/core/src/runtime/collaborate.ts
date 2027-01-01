@@ -1,3 +1,4 @@
+import { workPlan, recordDelivery } from './work-plan.js';
 import { ReportSchema, formatAgentActorKey, type AgentPrincipal } from '@agora/protocol';
 import { deny, invalid, required } from '../support.js';
 import type { AgoraOrchestrator } from '../orchestrator.js';
@@ -15,7 +16,7 @@ import { prepareResolution, resolutionAction } from './resolution.js';
 /** The longest chain of work handed on. */
 const MAX_DEPTH = 8;
 
-const actions = ['invite','archive','plan','split','associate','reopen','report','pause','job','checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release'];
+const actions = ['delivery','invite','archive','plan','split','associate','reopen','report','pause','job','checkpoint','accept','decline','resume','review','delegate','message','wait','continue','blocked','claim','release'];
 
 function names(input: unknown): string[] {
   if (!Array.isArray(input) || !input.length || input.some(x => typeof x !== 'string' || !x.trim()))
@@ -106,6 +107,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
     invalid('INVALID_ARGUMENT','followUp 只能用于 delegate 或 review');
   if (args.reviewOf!==undefined && (!active || action!=='review' || args.followUp!==undefined))
     invalid('INVALID_ARGUMENT','reviewOf 仅用于执行中的独立评审，请勿同时使用 followUp');
+  if(action==='delivery') return recordDelivery(org,actor,commandId,parent,args);
+  if (args.stopAfter!==undefined && (action!=='delegate' || active)) invalid('INVALID_ARGUMENT','交付终点仅在创建目标或 delivery 时指定');
   if(action==='invite' || action==='archive'){
     const chat=actor.role==='chief' && !active && org.inChat(actor.agentId);
     if(!chat && (action==='archive' || parent?.status!=='running' || store.goalControl(parent.waveId).paused))
@@ -136,6 +139,10 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       const {message,mode}=org.sendChannelMessage({ fromActor:actorKey,toAgentId:m.agentId,
         scopeId:m.role==='chief'?'root':'project:'+m.projectId,body,contact:!org.chatOf(actor.agentId)?.contact,
         waveId:args.waveId as string|undefined,targetTaskId:args.taskId as string|undefined,expectedRecipientGeneration:m.generation,caller:actor });
+      if (actor.role==='chief' && typeof args.taskId==='string') {
+        const t=store.getTask(args.taskId);
+        if(t && workPlan(store,t.waveId)) store.appendEvent('task.decision',{waveId:t.waveId,taskId:t.taskId,agentId:actor.agentId,text:body.slice(0,400)});
+      }
       return {agent:m.agentId,messageId:message.messageId,mode};
     });
     return { agents:members.map(m=>m.agentId), queued:receipts.some(r=>r.mode==='queue'),receipts };
@@ -213,6 +220,17 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
         }
         const note = messageText(args);
         if (note.length > 2000) invalid('INVALID_ARGUMENT','请简述下一步或需要回答的问题');
+        if (action==='blocked' && !args.user && !parent.helper && actor.role!=='chief' && workPlan(store,waveId)) {
+          prepareCheckpoint(org,taskId,active.attemptId,false);
+          const key='consulted:'+taskId+':'+parent.revision;
+          const asked=store.getSetting<string[]>(key)??[];
+          if(asked.includes(note)) deny('Chief 已收到这个问题。请沿用答复、换方案或报告缺口，业务输入才用 user:true。');
+          const point=saveCheckpoint(store,parent,active.attemptId,note,undefined,'chief');
+          store.setSetting(key,[...asked,note]);
+          org.sendChannelMessage({fromActor:actorKey,toAgentId:'chief',caller:actor,waveId,scopeId:'root',contact:true,
+            body:'请决定技术问题，用 message 指定 agent='+actor.agentId+'、taskId='+taskId+' 回复原任务。'+note});
+          return {taskId,checkpointId:point.id,waiting:true,next:'已保存进度并请 Chief 决定，结束本轮。'};
+        }
         if(args.defer!==undefined) prepareDeferral(store,parent,active.attemptId,args.defer);
         else store.setSetting('deferDraft:'+active.attemptId,undefined);
         if(args.resolution!==undefined)prepareResolution(store,parent,active.attemptId,args.resolution);
@@ -274,6 +292,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
             .slice(0,8).map(t=>({taskId:t.taskId,agent:t.assignee}));
           deny('请仅回复自己尚未解决的求助。可回复 '+JSON.stringify(open)+'。普通留言请使用 message 和 agent，去掉 taskIds。');
         }
+        if (workPlan(store,waveId)) store.appendEvent('task.decision',{taskId:child.taskId,waveId,agentId:actor.agentId,text:messageText(args).slice(0,400)});
         return {agents:[child.assignee],answered:child.taskId};
       }
       if (action !== 'review' && action !== 'delegate') invalid('INVALID_ACTION','未知协作操作');

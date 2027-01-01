@@ -1979,3 +1979,27 @@ it('reports an optional refusal without turning it into required work or repeati
   expect(review).toMatchObject({status:'failed',required:false});
   expect(a.org.store.listAttempts(review.taskId)).toHaveLength(1);
 });
+
+it('writes preferences through the daemon into the selected config and scopes the next delivery',async()=>{
+  const a=await setup();
+  const result=await a.cli('autonomy','unattended','push','1','origin','main');
+  expect(result).toMatchObject({code:0,data:{value:{mode:'unattended',delivery:{stopAfter:'push',branch:'main'}}}});
+  expect(readFileSync(a.configFile,'utf8')).toContain('branch: main');
+  expect(readFileSync(a.configFile,'utf8')).toContain('model: boss');
+  expect((await a.cli('autonomy')).data.value.maxRetries).toBe(1);
+  expect((await a.cli('autonomy','autonomous','push','1','onemissing')).code).toBe(1);
+  const auth=new AgentTokenAuthority('work-preferences');
+  const router=new RoleScopedMcpRouter(a.org,auth);
+  let brief:unknown;
+  a.turns.mockImplementationOnce(async t=>{
+    brief=router.callTool(auth.issue(a.org.store.getPrincipal('chief')!),'agora_context',{view:'assignment',brief:true});
+    t.emit({type:'turn.completed',hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:a.clock.now(),finalText:'ok'});
+  });
+  const task=await a.chief('修改并验证');
+  expect(task.data.workPlan).toContain('origin/main');
+  expect(brief).toMatchObject({delivery:{responsible:true,delivery:{stopAfter:'push'}}});
+  expect(brief).not.toHaveProperty('acceptanceCriteria');
+  expect((await a.cli('autonomy','off')).code).toBe(0);
+  expect((await a.cli('autonomy')).data.value).toBeUndefined();
+  expect(readFileSync(a.configFile,'utf8')).not.toContain('autonomy');
+});

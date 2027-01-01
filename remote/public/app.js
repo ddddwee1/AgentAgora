@@ -1461,6 +1461,7 @@ function taskPage(task, back) {
       fact('执行人', member ? pressable('personLink', () => selectAgent(task.assignee), avatar(member), name(task.assignee), icon('next')) : name(task.assignee)),
       fact('委派人', task.requestedBy && name(task.requestedBy)),
       fact('本轮用时', live && span(Date.now() - live.since)),
+      fact('交付约定',task.workPlan),
       fact('交付', task.deliveryLabel),
       fact('改动', task.fileCount != null && '可识别 ' + task.fileCount + ' 个文件'),
       fact('写入范围', task.repoWrite === false && '不改本地仓库 · 独立临时目录'),
@@ -1918,6 +1919,43 @@ function modelForm(id, profile = false, back) {
   });
   resetModel(current);
 }
+function preferenceForm() {
+  const pref=state.preferences;
+  if(!pref) return notify('请更新本机 Agora',true);
+  const value=pref.value, d=value?.delivery;
+  const mode=select([['沿用原工作方式','off'],['自主 · 及时提问','autonomous'],['无人值守 · 集中提醒','unattended']],value?.mode??'off');
+  const stage=select([['完成验证','verify'],['本地提交','commit'],['推送','push'],['部署','deploy']],d?.stopAfter??'verify');
+  const retries=Object.assign(el('input'),{type:'number',min:'0',step:'1',value:String(value?.maxRetries??2)});
+  const remote=Object.assign(el('input'),{placeholder:'当前上游',value:d?.remote??'',spellcheck:false});
+  const branch=Object.assign(el('input'),{placeholder:'当前上游分支',value:d?.branch??'',spellcheck:false});
+  const note=el('small','muted');
+  function render() {
+    const off=mode.value==='off', local=!['push','deploy'].includes(stage.value);
+    stage.disabled=retries.disabled=off;
+    branch.disabled=remote.disabled=off||local;
+    note.textContent=off?'不主动增加交付步骤。':local?'不会自动推送或部署。':
+      stage.value==='deploy'?'仅在项目有明确部署流程和环境时部署。':'推送后结束。请留意远端流水线是否会触发部署。';
+  }
+  mode.onchange=stage.onchange=render;
+  render();
+  function save() {
+    const args=['autonomy',mode.value];
+    if(mode.value!=='off') {
+      if(!/^\d+$/.test(retries.value)) return notify('重试次数须为非负整数',true);
+      args.push(stage.value,retries.value);
+      if(!remote.disabled && (remote.value.trim() || branch.value.trim())){
+        if(!remote.value.trim() || !branch.value.trim()) return notify('远端和分支请同时填写或同时留空',true);
+        args.push(remote.value.trim(),branch.value.trim());
+      }
+    }
+    if(action(args,'chief')) closeModal();
+  }
+  openPage({title:'工作偏好',body:[
+    p(pref.source+' · 保存后只影响新目标。当前任务的例外请直接告诉 Chief。','muted'),
+    pref.error&&p(pref.error,'warn'), field('运行方式',mode),field('改动类任务做到哪一步',stage),
+    field('最多重试次数',retries),field('Git 远端',remote),field('目标分支',branch),note,
+    div('actions',button('保存工作偏好',save,'primary'))]});
+}
 function profiles() {
   if (!state.profiles) return notify('请在本机更新 Agora 后台服务', true);
   const row = ([key, m]) => pressable('listBtn', () => modelForm(key, true, profiles),
@@ -2111,7 +2149,7 @@ const TAB_VIEWS = {
     actions: () => present([state.resolutions&&button('历史收尾',()=>historyPage(),'secondary','clock'),newTask()]), rows: taskList,
     data: () => [state.tasks,state.goals,state.taskCount,state.taskSnapshotSeq,state.goal,state.models,state.activity,taskScope,taskFilter,selectedTask,executionPage] },
   models: { title: '团队', count: () => (state.models?.length ?? 0) + ' 位成员', rows: teamView,
-    actions: () => [button('引擎预设', profiles, 'secondary', 'sliders')], data: () => [state.models, state.orgNodes] },
+    actions: () => [...(state.preferences?[button('工作偏好',preferenceForm,'secondary')]:[]),button('引擎预设', profiles, 'secondary', 'sliders')], data: () => [state.models, state.orgNodes, state.preferences] },
   resources: { title: '资源', rows: resourceList, data: () => [state.scheduler, state.tasks, state.models, state.orgNodes, state.usage, state.quotas, state.quotaLoading] },
 };
 
@@ -2120,7 +2158,7 @@ const alertsOn = () => localStorage.getItem('agora.alerts') === 'on' && globalTh
 function announceRequests() {
   const waiting = state.pendingUserInputs ?? [];
   document.title = (waiting.length ? '(' + waiting.length + ') ' : '') + title;
-  const fresh = waiting.filter((r) => !alerted.has(r.inputId));
+  const fresh = waiting.filter((r) => !r.deferNotice && !alerted.has(r.inputId));
   // Only what still waits: a request that was answered never comes back. So the list that a reload for a new version
   // keeps holds every request still waiting, however long ago it came.
   const ids = new Set(waiting.map((r) => r.inputId));
@@ -2590,6 +2628,7 @@ function paletteEntries() {
     ...[...workspaces].filter(([id]) => id !== host).map(([id, label]) => entry('会话', label, '切换到这个会话', 'layers', () => { selectSession(id); flush(); })),
     ...[...state.tasks ?? []].reverse().map((t) => ({ group: '任务', title: briefTitle(t.title), sub: [name(t.assignee), taskLabel(t)].join(' · '), keys: t.taskId,
       image: () => stateIcon(t), run: () => openTask(t), asked: true })),
+    ...(state.preferences?[entry('设置','工作偏好','自主决策、重试和交付终点','sliders',preferenceForm,{asked:true,keys:'autonomy delivery'})]:[]),
     entry('设置', '引擎预设', '各引擎默认的型号', 'sliders', profiles, { asked: true, keys: 'profiles models' }),
     entry('设置', '设置', '外观、答复提醒和登录记录', 'nut', settingsPage, { asked: true, keys: 'settings' }), entry('设置', '使用帮助', '', 'help', guide, { asked: true, keys: 'help' }),
     theme('跟随系统', 'system', 'screen'), theme('浅色', 'light', 'sun'), theme('深色', 'dark', 'moon'),

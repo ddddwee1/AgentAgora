@@ -12,7 +12,7 @@ import {
 } from './domain.js';
 import { AgentPrincipalSchema } from './identity.js';
 import { EngineKindSchema } from './adapter.js';
-import { ProfilesSchema } from './config.js';
+import { ProfilesSchema, PreferencesSchema } from './config.js';
 import { GoalAcceptanceSchema } from './acceptance.js';
 
 export const ModelHoldSchema = z.object({
@@ -125,6 +125,7 @@ export const WorkspaceSnapshotSchema = z.object({
     .default([]),
   residentAgentIds: z.array(z.string()).default([]),
   profiles: ProfilesSchema.partial().optional(),
+  preferences: PreferencesSchema.optional(),
   models: z.array(MemberModelSchema).optional(),
 });
 export type WorkspaceSnapshot = z.infer<typeof WorkspaceSnapshotSchema>;
@@ -191,6 +192,7 @@ export const DaemonRpcRequestSchema = z
     method: z.enum([
       ...methods('daemon', 'hello', 'prove', 'ping', 'stop', 'upgrade', 'quota'),
       ...methods('workspace', 'open', 'submit', 'message'),
+      'preferences.set',
       ...methods('model', 'list', 'catalog', 'default', 'set'),
       ...methods('delivery', 'changes', 'commit'),
       ...methods('workspace', 'status', 'snapshot', 'events_page', 'attach', 'file_context', 'unresolved'),

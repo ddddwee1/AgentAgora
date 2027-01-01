@@ -1,3 +1,4 @@
+import { workPlan } from '../runtime/work-plan.js';
 import { checkpoint, resumeCheckpoint } from '../runtime/checkpoints.js';
 import { userPaused } from '../runtime/goal-control.js';
 import type { ReportReader } from '../store/dependencies.js';
@@ -160,6 +161,8 @@ export function adoptStoppedDelegation(store: WorkspaceStateStore, child: Stored
     acceptanceCriteria:'直接委派的任务未交付。原目标 '+JSON.stringify(wave.goal)+'。原分工 '+JSON.stringify(child.acceptanceCriteria)+
       '。中止原因 '+JSON.stringify(stopReason(store,child.taskId))+'。先核对已有工作，再决定重派、自己完成或如实答复，勿扩大授权。'});
   store.setSetting('chiefTask:'+owner.taskId,true);
+  const plan=workPlan(store,child.waveId);
+  if(plan?.owner===child.taskId) store.setSetting('workPlan:'+child.waveId,{...plan,owner:owner.taskId,revision:plan.revision+1});
   store.updateTask(child.taskId,{helper:{parent:owner.taskId,parentRevision:owner.revision,action:'delegate'}});
   store.appendEvent('task.helper_interrupted',{waveId:child.waveId,taskId:child.taskId,ownerTaskId:owner.taskId,
     agentId:child.assignee,owner:owner.assignee});

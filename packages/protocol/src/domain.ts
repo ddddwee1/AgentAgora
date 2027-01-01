@@ -95,6 +95,7 @@ export const CaptureSummarySchema=z.object({
 export type CaptureSummary=z.infer<typeof CaptureSummarySchema>;
 
 export const TaskSchema = z.object({
+  workPlan:z.string().optional(),
   resolution:ResolutionSchema.optional(),
   acceptance:AcceptanceSchema.optional(),
   checkReceipt:CheckReceiptSchema.optional(),
@@ -239,6 +240,7 @@ export const ExecutionIntentSchema = z.object({
 export type ExecutionIntent = z.infer<typeof ExecutionIntentSchema>;
 
 export const UserInputRecordSchema = z.object({
+  deferNotice:z.boolean().optional(),
   ...nonempty('inputId', 'workspaceId'),
   waveId: z.string().min(1).nullable().optional(),
   ...nonempty('taskId', 'attemptId', 'hostSessionId'),

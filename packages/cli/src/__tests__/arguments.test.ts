@@ -228,7 +228,7 @@ describe('the one set of commands', () => {
     expect(lines.length).toBeLessThanOrEqual(16);
     const verbs = lines.slice(1).map(line => line.trim().split(/[\s|]/)[0]!).filter(word => /^[a-z]+$/.test(word));
     for (const name of gone) expect(verbs).not.toContain(name);
-    expect(new Set(verbs)).toEqual(new Set(['auto', 'answer', 'status', 'pause', 'commit', 'model', 'quota', 'kb', 'workspace', 'remote', 'upgrade', 'doctor']));
+    expect(new Set(verbs)).toEqual(new Set(['auto', 'answer', 'status', 'pause', 'commit', 'autonomy', 'model', 'quota', 'kb', 'workspace', 'remote', 'upgrade', 'doctor']));
     expect(help).toContain('pause|resume|cancel <wave>|<task>');
     expect(help).toContain('doctor | daemon stop | help');
     for (const name of [...verbs, 'resume', 'cancel', 'daemon', 'help']) expect(() => parseFlags([name])).not.toThrow();

@@ -20,8 +20,8 @@ export const help = `AgentAgora · agora [--workspace <id>] [--no-mouse] [--self
   status [<wave>|<task>|<msg>]            Workspace or delivery | status unresolved [cursor] | jobs [<job> <exit evidence>]
   pause|resume|cancel <wave>|<task>       pause [--drain | --interrupt] | confirm-stopped <task>
   commit [<file>... --message "summary"]  Without files, show the changes
-  model [catalog [--refresh]]             Members and engine presets, or what the engines offer
-  model set <agent> <adapter> <model> [--effort <level>] | model set <agent> preset
+  autonomy [off | autonomous|unattended verify|commit|push|deploy <retries> [<remote> <branch>]]
+  model [catalog [--refresh]] | model set <agent> <adapter> <model> [--effort <level>] | model set <agent> preset
   model set codex|gemini|claude <model> [--effort <level>] | model set cyberPolicy|fallback <adapter> [<model>] | model set cyberPolicy|fallback off
   quota [--refresh] [--json]              Current account limits across local CLIs
   kb                                      Knowledge, see agora kb --help
@@ -97,6 +97,18 @@ export async function userCommand(client: AgoraDaemonClient, workspaceId: string
       // A query succeeds whatever state the goal is in.
       showResult(io, await request('wave.summary', { waveId: action }), flags.json === true);
       return 0;
+    case 'autonomy': {
+      if (!action) {
+        io.stdout(JSON.stringify((await client.getSnapshot(workspaceId)).preferences ?? {},null,2)+'\n');
+        return 0;
+      }
+      if(action==='off' && args.length===2) return output('preferences.set',{value:null});
+      if(!['autonomous','unattended'].includes(action) || !id || !value || !/^\d+$/.test(value) ||
+          ![4,6].includes(args.length) || !['verify','commit','push','deploy'].includes(id))
+        throw new Error('autonomy off | autonomous|unattended verify|commit|push|deploy 重试次数 [远端 分支]');
+      return output('preferences.set',{value:{mode:action,maxRetries:Number(value),
+        delivery:{stopAfter:id,...(args.length===6 && {remote:args[4],branch:args[5]})}}});
+    }
     case 'model': {
       if (!action) {
         io.stdout(JSON.stringify({ members: await request('model.list'), presets: await request('model.default') }, null, 2) + '\n');

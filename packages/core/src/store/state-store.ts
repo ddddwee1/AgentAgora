@@ -1,3 +1,4 @@
+import { planSummary, type WorkPlan } from '../runtime/work-plan.js';
 import { coordinationSummary } from '../runtime/observations.js';
 import { taskJobs, type Job } from '../runtime/jobs.js';
 import { allocation } from '../runtime/resources.js';
@@ -280,7 +281,7 @@ export class WorkspaceStateStore extends SqlStore {
     return this.db.prepare(`SELECT workspace_seq AS seq,created_at AS at,event_type AS type,payload_json AS data
       FROM events WHERE workspace_id=? AND json_extract(payload_json,'$.taskId')=? AND workspace_seq<?
       AND event_type IN ('turn.tool_completed','reconciliation.required','task.submitted','task.engine_retry','task.helper_interrupted',
-        'task.checkpoint','task.job','task.stop_review','task.chief_action','task.pause_notice','task.failure_notice','task.inactive','resource.assigned','task.message',
+        'task.delivery','task.decision','task.checkpoint','task.job','task.stop_review','task.chief_action','task.pause_notice','task.failure_notice','task.inactive','resource.assigned','task.message',
         'reconciliation.completed','task.updated','task.source_read','model.changed','approval.answered')
       ORDER BY workspace_seq DESC LIMIT 101`).all(this.workspaceId,taskId,before)
       .map(row=>({seq:Number(row.seq),at:Number(row.at),type:String(row.type),data:JSON.parse(String(row.data)) as Record<string,unknown>}));
@@ -336,7 +337,7 @@ export class WorkspaceStateStore extends SqlStore {
         .all(this.workspaceId).map(r=>[String(r.wave_id), {title:String(r.title),cancelled:!!r.cancelled_by_user}]));
       const meta = new Map(this.db.prepare(`SELECT key, value FROM workspace_settings
         WHERE workspace_id = ? AND (key GLOB 'checkpoint:*' OR key GLOB 'stopReview:*' OR key GLOB 'job:*' OR key GLOB 'pauseNotice:*' OR key GLOB 'usage:*' OR key GLOB 'resource:*' OR key GLOB 'allocation:*'
-          OR key GLOB 'kb.capture:*' OR key GLOB 'goalControl:*' OR key GLOB 'previousDelivery:*' OR key GLOB 'planningCut:*' OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*')`).all(this.workspaceId)
+          OR key GLOB 'workPlan:*' OR key GLOB 'kb.capture:*' OR key GLOB 'goalControl:*' OR key GLOB 'previousDelivery:*' OR key GLOB 'planningCut:*' OR key GLOB 'files:*' OR key GLOB 'turnError:*' OR key GLOB 'startupError:*' OR key GLOB 'lastCommand:*')`).all(this.workspaceId)
         .map(row => [String(row.key), JSON.parse(String(row.value)) as unknown]));
       return {
         workspaceId: this.workspaceId,
@@ -350,6 +351,8 @@ export class WorkspaceStateStore extends SqlStore {
           const { prePauseStatus: _p, pausedAt: _pa, targetDir: _td, helper: _h, ...task } = stored;
           const coordination=coordinationSummary(this,stored,meta);
           if (coordination) task.coordination=coordination;
+          const plan=meta.get('workPlan:'+task.waveId) as WorkPlan|undefined;
+          if (plan) task.workPlan=planSummary(plan,plan.owner===task.taskId && ['failed','succeeded','cancelled','timed_out'].includes(task.status));
           const control=meta.get('goalControl:'+task.waveId) as Task['goalControl'];
           if (steering.has(task.taskId)) task.steerPending=true;
           if (control) {
@@ -412,7 +415,9 @@ export class WorkspaceStateStore extends SqlStore {
         waitGroups: view ? [] : this.listWaitGroups(),
         dependencies: view ? [] : this.listDependencies().map(({ targetTaskId: _tt, summary: _s, ...d }) => d),
         artifacts,
-        userInputs: this.listUserInputs(view ? { status: 'pending' } : undefined),
+        userInputs: this.listUserInputs(view ? { status: 'pending' } : undefined).map(i=>
+          i.status==='pending' && (meta.get('workPlan:'+i.waveId) as WorkPlan|undefined)?.mode==='unattended' &&
+            !this.getSetting('reminded:'+i.inputId)?{...i,deferNotice:true}:i),
         executionIntents: view ? [] : this.listExecutionIntents(),
         messages: view ? [] : this.listChannelMessages(undefined, 500),
         messageReceipts: this.messageReceipts(),

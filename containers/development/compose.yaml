@@ -1,0 +1,19 @@
+services:
+  agora:
+    build:
+      context: ../..
+      dockerfile: containers/development/Dockerfile
+    # Leave the daemon and its engine sessions running when a TUI disconnects.
+    command: ["sleep", "infinity"]
+    init: true
+    stdin_open: true
+    tty: true
+    volumes:
+      - type: bind
+        source: ${AGORA_PROJECT:?Set AGORA_PROJECT to an absolute project path}
+        target: /workspace
+        bind:
+          create_host_path: false
+      - state:/home/node/.agora
+volumes:
+  state:

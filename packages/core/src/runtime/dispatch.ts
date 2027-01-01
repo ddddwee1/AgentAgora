@@ -520,10 +520,12 @@ export class TurnDispatcher {
       this.hooks.ensureReady();
 
       const freshSession=prior!==bound && !bound.openResult.resumed;
+      const sending={taskId,turnId,revision:attempt.taskRevision,parts:new Map<string,string>()};
+      const previous=bound.promptReceipt;
       const resolvedPrompt = typeof input.prompt === 'function'
         ? input.prompt({
             taskId, taskRevision: attempt.taskRevision, attemptId, turnId, answeredUserInputs: deliveredUserInputs,
-            freshSession,
+            freshSession,sending,previous,
             resumedGroups: new Set(claimedResumeIntentIds.map(id => store.getResumeIntent(id)!.waitGroupId)),
           })
         : input.prompt + formatHumanAnswersSuffix(deliveredUserInputs);
@@ -616,6 +618,8 @@ export class TurnDispatcher {
         '\n本轮只答复协作者 ' + question.assignee + ' 的问题 ' + JSON.stringify(question.helper!.question) +
         '。直接用正文答复，原任务继续等待。可用 review 征求同伴意见后再答。需用户决定时用 blocked 加 user:true 提问。不得代替用户授权。' : needsConfirmation ?
         '\n完成任务 '+taskId+' 时调用 agora_collaborate(action="report",text=交付正文,assessment=结论数组)，然后结束本轮。' : '');
+      // Suppress repeats only after a confirmed send.
+      bound.promptReceipt=undefined;
       const stream = provider.startTurn(hostSessionId, { turnId, prompt }, activeExec.abortController.signal);
 
       if (input.crashPoint === 'after_dispatch_before_result') {
@@ -750,7 +754,8 @@ export class TurnDispatcher {
               const child=store.getTask(question.taskId);
               if (consultation && child?.helper?.question && child.helper.parent===owner.taskId)
                 store.updateTask(child.taskId,{helper:{...child.helper,consulting:consultation.waitGroupId}});
-              else if (!consultation) store.replyToHelper(owner,question,answer);
+              else if (!consultation && store.replyToHelper(owner,question,answer) && store.getSetting('workPlan:'+wave.waveId))
+                store.appendEvent('task.decision',{taskId:question.taskId,waveId:wave.waveId,agentId:owner.assignee,text:answer.slice(0,400)});
               if (owner.status === 'running' || owner.status === 'paused' && owner.prePauseStatus === 'running')
                 store.updateTask(taskId,park(owner));
             }
@@ -867,6 +872,7 @@ export class TurnDispatcher {
       });
       finalizationCommitted = true;
 
+      if (!outcomeUnknown && finalEv.type==='turn.completed' && sending.parts.size) bound.promptReceipt=sending;
       // Release execution lease; if outcomeUnknown, transfer Worker capacity into reconciling reservation (Rev 2.3 §5.1)!
       // Post-commit cleanup is strictly isolated so a cleanup error can NEVER regress an already-committed turn!
       tidy('清理执行记录失败', () => clearExecution());

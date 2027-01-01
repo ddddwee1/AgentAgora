@@ -1,3 +1,4 @@
+import { preferenceSummary } from '@agora/protocol';
 import { OperatorMenu,ExecutionPreview,timelineLines,detailLines,type Menu,alertFor,taskTree,useInspection,type ReadPanel } from './Execution.js';
 import { goalOverview, captureLabel } from './results.js';
 import { lowQuota, quotaRows } from '../quota.js';
@@ -50,7 +51,7 @@ const helpSections: ReadonlyArray<readonly [string, ReadonlyArray<readonly [stri
     ['编辑时', 'Enter 发送，Alt+Enter 换行，Ctrl+U 清空，Esc 取消'],
   ]],
   ['设置', [
-    ['p', '编辑引擎预设'],
+    ['p', '引擎预设与工作偏好'],
     ['R', '远程分享与升级'],
   ]],
   ['退出', [['q', '退出界面并断开分享，后台任务继续运行']]],
@@ -267,6 +268,10 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     live.lastMessageAt!=null && '上次发言 '+age(live.lastMessageAt)+' 前', '用时 '+age(live.since),
     goal && goal.waveId===live.waveId && '已交付 '+goal.delivered+'/'+goal.total+'  执行中 '+goal.active+'  等待 '+goal.waiting,
   ].filter(Boolean).join(' · ');
+  const editPreferences = () => {
+    const p=state.preferences?.value, d=p?.delivery;
+    begin('command',['/autonomy',p?.mode??'autonomous',d?.stopAfter??'verify',String(p?.maxRetries??2),d?.remote,d?.branch].filter(Boolean).join(' '));
+  };
   const presets = panel === 'profiles' ? Object.entries(state.profiles ?? {}) : [];
   const pickPreset = ([id, preset]: typeof presets[number]) => setPicker({ id, profile: true, off: !preset,
     current: preset || state.profiles?.gemini || { adapter: 'agy-acp' } });
@@ -287,6 +292,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     '退出 TUI 即断开。按 R 确认，Esc 返回。',
   ] : task ? [
     task.title,
+    ...(task.workPlan?['交付约定  '+task.workPlan]:[]),
     '状态  ' + taskLabel(task) + ' · ' + who(task.assignee),
     ...(linked?['L 切换关联 · J 打开 '+linked.taskId]:[]),...acceptanceDetails(task),
     ...(capture?[captureLabel(capture),...lessons.map((l,i)=>
@@ -338,7 +344,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
   const quotaLines = panel === 'quota' ? quotaRows(state.quotas ?? [], state.quotaLoading)
     .flatMap(row => wrapRows(row.text, width).map(text => ({ ...row, text }))) : [];
   const hasActions = task || panel === 'remote';
-  const totalRows = panel === 'quota' ? quotaLines.length : panel === 'profiles' ? presets.length : panel === 'tasks' ? visibleTasks.length + overview.length + historyRows : panel === 'model' && member
+  const totalRows = panel === 'quota' ? quotaLines.length : panel === 'profiles' ? presets.length+(state.preferences?3:0) : panel === 'tasks' ? visibleTasks.length + overview.length + historyRows : panel === 'model' && member
     ? modelRows.length + 1 : panel === 'help' ? help.length : detailRows.length + (hasActions ? 1 : 0);
   const maxPage = Math.max(0, totalRows - height);
   const offset = Math.min(maxPage, page);
@@ -465,6 +471,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
       return;
     }
     if (panel === 'tasks' && key.return && visibleTasks[chosen]) { openTask(visibleTasks[chosen]!.taskId); return; }
+    if (panel==='profiles' && state.preferences && input==='a') { editPreferences();return; }
     // Every preset has its number.
     if (panel === 'profiles' && /^[1-9]$/.test(input)) {
       const preset = presets[Number(input) - 1];
@@ -522,9 +529,14 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     if (panel === 'members') return <Roster {...{ bind, state, width, height, select }} />;
     if (panel === 'profiles') {
       if (!presets.length) return <Text>请重启旧的后台服务以载入预设。</Text>;
-      return presets.slice(offset, offset + height).map((preset, i) => item(preset[0], () => pickPreset(preset),
-        <Text wrap="truncate-end"><Text bold color="cyan">{String(offset + i + 1)}</Text>
+      const lines=presets.map((preset, i) => item(preset[0], () => pickPreset(preset),
+        <Text wrap="truncate-end"><Text bold color="cyan">{String(i + 1)}</Text>
           {fit(' ' + presetLabel(preset[0]) + ' · ' + (preset[1] ? preset[1].model + ' · ' + preset[1].effort : '已关闭'), width - 2)}</Text>));
+      const pref=state.preferences;
+      if(pref) lines.push(item('autonomy',editPreferences,<Text color="cyan" wrap="truncate-end">{fit('a 工作偏好 · '+(pref.error??preferenceSummary(pref.value)),width)}</Text>),
+        <Text key="source" dimColor wrap="truncate-end">{fit(pref.source+' · 仅影响新目标 · /autonomy off 关闭',width)}</Text>,
+        <Text key="modes" dimColor wrap="truncate-end">autonomous 或 unattended · verify / commit / push / deploy · 重试次数 [远端 分支]</Text>);
+      return lines.slice(offset,offset+height);
     }
     if (panel === 'quota') {
       return quotaLines.slice(offset, offset + height).map(({ text, tone }, i) =>
@@ -665,7 +677,7 @@ export const OrgTreeApp: React.FC<OrgTreeAppProps> = ({
     ' · '+scoped.length+' 项 · 待处理 '+riskCount :
     panel === 'members' ? '点击选择成员' : panel === 'request' ? requestTitle : panel === 'task' ? '任务详情' :
     panel === 'quota' ? '账号额度 · 本地时间 · 每 5 分钟刷新' :
-    panel === 'remote' ? '远程分享' : panel === 'profiles' ? '引擎预设 · 点击编辑' :
+    panel === 'remote' ? '远程分享' : panel === 'profiles' ? '引擎预设 · 工作偏好' :
     panel === 'help' ? 'AgentAgora · 使用帮助' : undefined;
   // The header keeps to one row. What does not fit gives way in turn: the pools, the mouse switch, the word Remote,
   // the words beside ? and q, then the counters from the least urgent. The name of the workspace shrinks first of all.

@@ -1,7 +1,7 @@
 import type { ActorKey, DaemonRpcRequest, PersistentWorkspaceEvent, TransientStreamDelta } from '@agora/protocol';
 import { logFailure, ModelChoiceSchema, ProductionEngineKindSchema, WaveControlSchema } from '@agora/protocol';
 import {
-  unresolved, resolutionDetail, acceptanceHistory, observeDevices, coordinationSummary, type AgoraOrchestrator, UserWorkspace, inspectTask, reread, readLibrary, EntityNotFoundError,
+  savePreferences, unresolved, resolutionDetail, acceptanceHistory, observeDevices, coordinationSummary, type AgoraOrchestrator, UserWorkspace, inspectTask, reread, readLibrary, EntityNotFoundError,
 } from '@agora/core';
 import { RoleScopedMcpRouter } from '@agora/mcp-server';
 
@@ -70,6 +70,9 @@ export function routeWorkspace(req: DaemonRpcRequest, ws: AgoraOrchestrator, use
       ws.models.refresh();
       return userWorkspace.submit(actorKey, commandId, input);
     }
+    case 'preferences.set':
+      return store.executeIdempotentCommand({actorKey,commandId,commandType:method,payload:{value:p.value},
+        handler:()=>savePreferences(ws,p.value)}).result;
     case 'model.default': {
       if (p.scope === undefined) {
         ws.models.refresh();

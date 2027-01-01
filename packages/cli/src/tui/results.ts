@@ -1,3 +1,4 @@
+import { preferenceSummary } from '@agora/protocol';
 import { acceptanceLines, deliveryOutcome, goalAcceptance } from '@agora/core';
 import type { AcceptanceEvent, GoalAcceptance } from '@agora/protocol';
 import { kbReceipt } from './kb-results.js';
@@ -135,6 +136,7 @@ export function commandReceipt(args: string[], output: string, focused?: string)
   if (!result || typeof result !== 'object') return text;
   if (result.startupError) return result.startupError;
   if (result.turnError) return focused === 'chief' && args[0] !== 'status' ? '' : result.turnError;
+  if (args[0] === 'autonomy') return '工作偏好 · '+(result.error??preferenceSummary(result.value))+' · '+(result.source??'工作区')+' · 仅影响新目标';
   if (args[0] === 'kb') return kbReceipt(args, result, text);
   if(args[0]==='status'&&result.entries&&result.counts){
     const c=result.counts;
@@ -167,6 +169,7 @@ export function commandReceipt(args: string[], output: string, focused?: string)
       result.acceptance && acceptanceLabel(result.acceptance),
       flags.length && '验收 ' + flags.map(s => outcome[s]).join('、'),
       result.undelivered && '必需子任务 ' + result.undelivered + ' 项未交付', result.waveId].filter(Boolean).join(' · ')];
+    if (result.workPlan) lines.push('交付约定 · '+result.workPlan);
     for (const d of visible) {
       if (d.assignee === focused && d.evidence && d.verdict === 'delivered' && d.status === 'succeeded' &&
           !d.acceptance && !d.assessment?.some(s=>s!=='passed') && !d.startupError && args[0] !== 'status') continue;

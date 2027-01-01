@@ -59,7 +59,7 @@ type StopReview = {taskId:string;revision:number;intentIds:string[];workspaceId:
 export type RemoteLogin = { at: number; ok: boolean; address: string; browser: string };
 // Who acted from the web, as the workspace records it: `user:remote:Safari·iPhone`.
 const operatorOf = (device?: string) => 'remote' + (device ? ':' + device.replace(/\s+/g, '-').replace(/[^\p{L}\p{N}·._-]/gu, '').slice(0, 40) : '');
-const verbs = new Set(['auto', 'pause', 'resume', 'cancel', 'answer', 'model', 'status', 'commit', 'kb', 'help']);
+const verbs = new Set(['auto', 'pause', 'resume', 'cancel', 'answer', 'model', 'autonomy', 'status', 'commit', 'kb', 'help']);
 const flags = new Set([
   '--drain','--interrupt','--no-repo-write', '--effort', '--message', '--json', '--task', '--scope', '--tag', '--id', '--query', '--offset', '--limit', '--ref', '--seen',
 ]);
@@ -421,6 +421,7 @@ export class RemoteSession {
         quotas: current.quotas, quotaLoading: current.quotaLoading, quotaAlert: current.quotas?.some(lowQuota),
         models,
         profiles,
+        preferences: current.preferences??null,
         orgNodes, retired,
         pendingUserInputs,
         agent: view.agent, chatProgress:chatProgress(current,view.agent) ?? null,

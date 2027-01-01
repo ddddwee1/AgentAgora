@@ -7,6 +7,8 @@ import YAML from 'yaml';
 import { formatAgentActorKey, log, KnowledgeConfigSchema, RuntimeConfigSchema, type ActorKey } from '@agora/protocol';
 import { EntityNotFoundError } from './errors.js';
 import { readConfig } from './org/config-file.js';
+import { workPlan, planSummary } from './runtime/work-plan.js';
+import { AutonomySchema } from '@agora/protocol';
 import { workspaceModels } from './org/models.js';
 import { MAX_YAML_ALIAS_COUNT, isPlainRecord, readOwnValue } from './org/yaml-config.js';
 import { AgoraOrchestrator, type AgoraOrchestratorOptions } from './orchestrator.js';
@@ -39,6 +41,8 @@ export function openWorkspace(options: AgoraOrchestratorOptions & { rootDir: str
     const supplied = options.configFile || existsSync(file);
     const raw = supplied ? YAML.parse(readFileSync(file, 'utf8'), { maxAliasCount: MAX_YAML_ALIAS_COUNT }) : {};
     if (listsProjects(raw)) throw new Error('一个工作区只对应一个目录。请删去配置里的 projects，其他目录各自打开为工作区，文件 ' + file);
+    // Invalid optional defaults are shown in the settings panel, without blocking unrelated tasks.
+    if (isPlainRecord(raw) && !AutonomySchema.optional().safeParse(raw.autonomy).success) delete raw.autonomy;
     config = workspaceModels(raw, (['agy-acp', 'codex-app-server', 'claude-code'] as const).filter(e => providers[e]));
   }
   const org = new AgoraOrchestrator({ ...options, config });
@@ -243,6 +247,7 @@ export class UserWorkspace {
         turnError: t.status === 'failed' ? store.getSetting<string>('turnError:' + t.taskId) : undefined,
         startupError: t.status === 'failed' ? store.getSetting<string>('startupError:' + t.taskId) : undefined };
     });
-    return { ...summary, ...(store.goalControl(waveId).paused && summary.exitCode===2 && {goalPaused:true}), deliveries };
+    const plan=workPlan(store,waveId);
+    return { ...summary, ...(plan && {workPlan:planSummary(plan,['failed','succeeded','partial_success','cancelled'].includes(summary.status)),deliverySteps:plan.steps}), ...(store.goalControl(waveId).paused && summary.exitCode===2 && {goalPaused:true}), deliveries };
   }
 }

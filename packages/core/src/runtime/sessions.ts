@@ -17,14 +17,14 @@ import { logFailure } from '@agora/protocol';
 const chatDelivery = '用户只看对话。先用用户的语言简述结论、改动、风险和未通过项，不复述派单或整份上游报告。勿要求打开文件或运行 /artifact。按需在对话展开原文，长细节置于文末「## 技术细节」。';
 
 const responsibilities = {
-  chief: '对整体交付负责。区分方案获认可、已实施、已验证。沿用已定选择，只问未决项和缺少的授权。缺上下文先查 root 频道。',
+  chief: '对整体交付负责。区分方案获认可、已实施、已验证。沿用已定选择，主动决定技术路线和任务调度，只问用户才能决定的事项。缺上下文先查 root 频道。',
   worker: '负责当前任务的实现和验证。保持既定目标、验收标准和共享环境基线。有分歧先反馈给委派人。',
 };
 
 function roleInstructions(principal: AgentPrincipal, custom?: string): string {
   return [
     custom ?? `Role: ${principal.role} (${principal.agentId})`, responsibilities[principal.role],
-    '保留已有改动。仅清理本任务资源。推送、创建 PR、覆盖或丢弃改动须明确授权。',
+    '保留已有改动。仅清理本任务资源。本次交付约定或用户明确要求的提交和推送无需再问，其他外发或丢弃改动须明确同意。',
     '在授权和验收范围内主动求助、分工、移交和独立复验。可以直接联系同伴，无需逐次请示。消息不建立等待关系。重复告警、循环等待、授权或范围争议请 Chief 协调。',
     '优先自办，协作有益时复用已有成员。遵守指定人数、型号、分工和复审要求。任务中派单默认并行推进，需要等结果时调用 wait。',
     '完成全部要求再给最终交付，区分已测、未测、失败和待完成项。独立评审须有他人意见。',
@@ -40,6 +40,7 @@ export type SessionProfile =
   | 'coord';
 
 export interface BoundSessionRecord {
+  promptReceipt?: import('./contracts.js').PromptReceipt;
   readonly principalGeneration: number;
   readonly binding: AgentRuntimeBinding;
   readonly isolationKey: string;
@@ -301,11 +302,11 @@ export class SessionRegistry {
       freshPrincipal.role==='chief' && '任务排障直接用 agora_task，无需宿主机命令。先用 agora_context(view=goals) 查编号，再用 status 核查阻塞。用 recover 传 taskId 和当前 revision 核验中断或重新调度。核实停止后你决定是否继续。用 agora_task 的 pause 或 resume 传 taskId 或 taskIds 自主暂停、恢复单项或多项任务。仅确需停止受管本地作业时用 stop_job 指定 jobId。尊重用户最新指示，不可恢复已取消的任务。',
       contextTaskId && '同目标成员可直接群发 message、讨论、分工和复验。重大缺陷先止损，通知受影响成员并同步 Chief，不必等批次结束。可以接受同伴的收尾建议或说明为何不受影响。同伴不能解除用户暂停。用户要求收尾时优先于原验收，立刻停止开新批次，只保留必要写入。用 checkpoint 加 text 保存断点、证据、版本、作业状态和下一步，随后立即结束本轮。可用 wakeBy 约定唤醒人，或 agent 提议移交，接手方核对后使用 accept 或 decline。长作业使用 job 异步管理，等待时直接结束本轮。仅在确定要停止作业并暂停时用 checkpoint 加 stopJobs:true。多设备用 resources 或 resourceType 和 count，遵守实际分配。不要轮询。',
       freshPrincipal.role==='chief' && '用户要盘点旧任务时用 agora_context(view="unresolved") 按游标读完。只盘点不派单。明确要求收尾才新建 Chief 根任务，先复用有效独立证据，再用 plan 关联来源，每批最多 32 项。先核对是否有人跟进。旧报告按原文拆分，按版本、复现方法、范围和预期结果去重，不凭标题销项。保留暂停，缺口和资料不足单列。决定延期、放弃或纠正关联要由用户答复。',
-      contextTaskId && '任务中进度不算交付。未完请在本轮继续做，确需换轮用 agora_collaborate(action=continue,text=下一步)，受阻用 blocked 提问，先由委派人答复。涉及用户决策或授权须逐级询问，不能代替用户同意。taskIds 仅确认派单。只有 agora_context(view=tasks) 返回 phase=running 才能报告已启动。显式 required:true 等待必需结果，默认不等待。',
+      contextTaskId && '任务中进度不算交付。未完请在本轮继续做，确需换轮用 agora_collaborate(action=continue,text=下一步)，受阻用 blocked 提问，先由委派人答复。技术问题由委派人和 Chief 解决。只有用户才能决定的事项才用 user:true，不代替用户同意。taskIds 仅确认派单。只有 agora_context(view=tasks) 返回 phase=running 才能报告已启动。显式 required:true 等待必需结果，默认不等待。',
       '可把能并行推进的多个任务一起传给 wait 的 taskIds。任一返回就接续一次，先处理就绪的工作，再按需对剩余任务 wait，无需逐个猜测谁先完成。复用同版本调查、构建和检查，复审聚焦改动与遗留风险。共享资源按需声明，别名勿含敏感信息。目录范围重叠也会并行。自行核对 Git 状态和并行改动，按文件分工，共用文件先约定一人整合，写入前复查最新内容。远端实验和临时构建传 repoWrite:false，省略 scopeDir。',
       binding.engineKind==='agy-acp' && '下文的 agora_ 工具名是简称。调用时使用当前工具列表里的完整名称（含 MCP 前缀），例如 mcp_agora_agora_collaborate。',
       task && writeDir &&
-        '授权本地提交用 agora_commit，直接列文件，无需 git add。已获授权并逐项核对本轮前的改动时加 includeExisting:true。不得夹带无关改动。子仓库用 scopeDir 指到仓库根目录。',
+        '负责交付时用 agora_context(view=assignment,brief=true) 核对最新终点、分支和回执。用户例外优先。验收通过才交付，分开报告测试、提交、推送和部署。先核对完整待推送范围和自动部署风险，只在约定内执行，未决结果先查远端，不盲重试。授权本地提交用 agora_commit，直接列文件，无需 git add。已获授权并逐项核对本轮前的改动时加 includeExisting:true。不得夹带无关改动。子仓库用 scopeDir 指到仓库根目录。',
       task?.helper?.focusDir && '关注目录 '+JSON.stringify(task.helper.focusDir)+'。',
       task?.helper?.reviewOf && '独立评审材料 '+JSON.stringify(task.helper.reviewOf)+'。请用 agora_context 读取此 evidenceRef 并复核实际版本。',
       coordinatingChief &&

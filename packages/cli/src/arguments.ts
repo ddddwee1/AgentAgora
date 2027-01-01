@@ -36,6 +36,7 @@ const commands: Readonly<Record<string, Command>> = {
     worker: '直接在正文里告诉 Chief 要谁来做', 'create-workers': '成员由 Chief 按需创建',
     worktree: '独立副本已移除，需要隔离时自己建 Git worktree，作为新工作区打开', chief: '消息默认交给 Chief',
     wave: '继续一个目标请用 agora resume <目标编号>' }, retiredValues: ['project', 'worker', 'create-workers', 'wave'] },
+  autonomy: {},
   model: { values: ['effort'], switches: ['refresh'], moved: {
     list: '直接运行 agora model', inherit: '用 agora model set <成员> preset',
     default: '用 agora model set codex|gemini|claude|cyberPolicy|fallback' } },

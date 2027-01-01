@@ -1,4 +1,4 @@
-import { acceptanceContext, goalStatus, hasExchange, unresolved } from '@agora/core';
+import { acceptanceContext, deliveryContext, goalStatus, hasExchange, unresolved } from '@agora/core';
 import { createHash, randomUUID } from 'node:crypto';
 import type { AgentPrincipal } from '@agora/protocol';
 import { formatAgentActorKey, ModelChoiceSchema, ModelScopeSchema } from '@agora/protocol';
@@ -185,6 +185,7 @@ export class RoleScopedMcpRouter {
           return {scopeId,messages:store.listChannelMessages(scopeId,limit,0,actorKey)};
         }
         if (Object.keys(args).some(k => k !== 'view' && k !== 'commandId' && k !== 'evidenceRef' && k!=='taskId' &&
+            !(view==='assignment' && k==='brief' && typeof args.brief==='boolean') &&
             !((lookup || view === 'history' || view === 'tasks' || view === 'results' || view === 'assignment') && (k === 'offset' || k === 'limit'))) ||
             (view !== undefined && (args.evidenceRef !== undefined || typeof view !== 'string' || !['assignment','tasks','history','roster','results'].includes(view))))
           throw new PolicyForbiddenError('请选择 assignment、tasks、history、roster、results 或单传 evidenceRef');
@@ -200,8 +201,10 @@ export class RoleScopedMcpRouter {
           const paged=args.offset!==undefined || args.limit!==undefined;
           const page=(total:number)=>paged?{offset,total,...(offset+limit<total&&{nextOffset:offset+limit})}:{};
           if (view==='assignment' && task) {
+            const delivery=deliveryContext(store,task);
+            if(args.brief) return {taskId:task.taskId,revision:task.revision,delivery};
             const body=task.acceptanceCriteria;
-            return {taskId:task.taskId,title:task.title,revision:task.revision,acceptance:acceptanceContext(store,task),
+            return {taskId:task.taskId,title:task.title,revision:task.revision,delivery,acceptance:acceptanceContext(store,task),
               acceptanceCriteria:paged?body.slice(offset,offset+limit):body,...page(body.length)};
           }
           if (view === 'results') {

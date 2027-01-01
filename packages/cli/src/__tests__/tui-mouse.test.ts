@@ -794,3 +794,14 @@ describe('the redesigned screen', () => {
     expect(chosen()).toBeDefined();
   });
 });
+
+it('shows effective work preferences and offers to edit the existing values without changing them on open',async()=>{
+  const t=await terminal(false);
+  t.store.mergeAuthoritativeSnapshot({...t.snapshot,preferences:{source:'team.yaml',value:{mode:'unattended',
+    maxRetries:2,delivery:{stopAfter:'push',remote:'origin',branch:'dev'}}}});
+  await t.type('p');
+  expect(t.frame().join('\n')).toContain('工作偏好');
+  await t.type('a');
+  expect(t.frame().join('\n')).toContain('/autonomy unattended push 2 origin dev');
+  expect(t.send).not.toHaveBeenCalled();
+});

@@ -1,3 +1,4 @@
+import { beginPlan } from '../runtime/work-plan.js';
 import { randomUUID } from 'node:crypto';
 import { formatAgentActorKey, MembersSchema, type AgentPrincipal } from '@agora/protocol';
 import { conflict, deny, invalid, required, validName } from '../support.js';
@@ -161,6 +162,7 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
         const lateral = chat.contact && !chief;
         const task=store.createTask({waveId,projectId,assignee:actor.agentId,title:chat.contact ? text : wave.goal,
           acceptanceCriteria:text,repoWrite,targetDir:chief && args.repoWrite===true ? rootDir : null,...(lateral && {required:false})});
+        if (!chat.contact) beginPlan(store,task,chat.preferences,args);
         if (chief) store.setSetting('chiefTask:'+task.taskId,true);
         if (chat.contact) store.setSetting('delegatedBy:'+task.taskId,org.messageAuthor(actor.agentId,waveId) ?? actor.agentId);
         if (previous) store.setSetting('previousDelivery:'+task.taskId,previous);
@@ -188,8 +190,10 @@ export function startAssignment(org: AgoraOrchestrator, actor: AgentPrincipal, c
       }
       const tasks = selected.map(m=>{
         const goal = m.text ?? text;
-        const {taskId} = store.createTask({waveId,projectId,title:goal,assignee:m.id,acceptanceCriteria:goal,
+        const task = store.createTask({waveId,projectId,title:goal,assignee:m.id,acceptanceCriteria:goal,
           repoWrite:usesRepository(limits,m.repoWrite),targetDir:focus ?? null});
+        const {taskId}=task;
+        if(!chat.contact) beginPlan(store,task,chat.preferences,args);
         // Chat delegations have no parent task. Keep the actual delegator, who takes over what stops without a delivery.
         store.setSetting('delegatedBy:'+taskId,actor.agentId);
         if (previous) store.setSetting('previousDelivery:'+taskId,previous);

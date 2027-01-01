@@ -26,6 +26,7 @@ export abstract class InteractionsStore extends SqlStore {
     this.appendEvent('user_input.requested', {
       inputId,
       waveId: resolvedWaveId,
+      ...(resolvedWaveId && this.getSetting<{mode:string}>('workPlan:'+resolvedWaveId)?.mode==='unattended' && {deferNotice:true}),
       ...fields(params, 'taskId', 'attemptId', 'isBlocking', 'questions'),
       ...(firstQuestion ? { summary: firstQuestion } : {}),
       expiresAt: params.expiresAt,

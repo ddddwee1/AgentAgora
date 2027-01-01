@@ -85,7 +85,38 @@ export const KnowledgeConfigSchema=z.object({
 }).strict();
 export type KnowledgeConfig=z.output<typeof KnowledgeConfigSchema>;
 
+export const DeliveryStopSchema = z.enum(['verify','commit','push','deploy']);
+export type DeliveryStop = z.infer<typeof DeliveryStopSchema>;
+
+// Names only. A workspace preference never contains a command, a URL or credentials.
+const gitName = z.string().trim().min(1).max(200)
+  .refine(s => !s.startsWith('-') && !/[\s~^:?*\[\\\x00-\x1f\x7f]/u.test(s) &&
+    !s.includes('..') && !s.includes('@{') && s !== '@' && !s.endsWith('.') &&
+    s.split('/').every(part => part && !part.startsWith('.') && !part.endsWith('.lock')), '无效的 Git 名称');
+export const DeliverySchema = z.object({
+  stopAfter: DeliveryStopSchema.default('verify'),
+  remote: gitName.optional(), branch: gitName.optional(),
+}).strict().refine(v => !!v.remote===!!v.branch,'remote 与 branch 需要同时填写或省略');
+export const AutonomySchema = z.object({
+  mode: z.enum(['autonomous','unattended']).default('autonomous'),
+  maxRetries: z.number().int().min(0).safe().default(2),
+  delivery: DeliverySchema.default({}),
+}).strict();
+export type Autonomy = z.infer<typeof AutonomySchema>;
+export const PreferencesSchema = z.object({
+  source: z.string(), value: AutonomySchema.optional(), error: z.string().optional(),
+});
+export type Preferences = z.infer<typeof PreferencesSchema>;
+
+export function preferenceSummary(value?: Autonomy) {
+  if (!value) return '沿用原工作方式';
+  const {stopAfter,remote,branch} = value.delivery;
+  const target = ['push','deploy'].includes(stopAfter) ? (remote ? ' '+remote+'/'+branch : ' 当前上游') : '';
+  return (value.mode==='autonomous'?'自主':'无人值守')+' · '+({verify:'验证',commit:'本地提交',push:'推送',deploy:'部署'})[stopAfter]+target+' · 重试 '+value.maxRetries+' 次';
+}
+
 export const AgoraConfigInputSchema = z.object({
+  autonomy: AutonomySchema.optional(),
   version: z.literal(1).default(1),
   runtime: RuntimeConfigSchema.default({}),
   knowledge: KnowledgeConfigSchema.default({}),

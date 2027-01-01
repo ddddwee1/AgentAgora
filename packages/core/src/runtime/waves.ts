@@ -1,4 +1,5 @@
 import type { PreviousDelivery } from '../store/dependencies.js';
+import { workPlan, workPrompt } from './work-plan.js';
 import { userPaused } from './goal-control.js';
 import { acceptanceContext } from './acceptance.js';
 import { libraryHint } from '../library.js';
@@ -326,10 +327,26 @@ export class WaveDriver {
     const promptBody=full && full.startsWith(task.title.replace(/…$/,'')) ? full :
       task.title + (full ? ' | criteria: '+full : '');
     const next = this.context.host.store.getSetting<string>('nextStep:' + task.taskId);
-    const continued=!ctx.freshSession && (mode==='resume' || !!next);
+    const previous=!ctx.freshSession && ctx.previous?.taskId===task.taskId && ctx.previous.revision===task.revision
+      ?ctx.previous.parts:undefined;
+    const changed=(key:string,value:string)=>{
+      ctx.sending?.parts.set(key,value);
+      return previous?.get(key)!==value;
+    };
+    const continued=!!previous && (mode==='resume' || !!next);
+    const repeat=!changed('task',promptBody);
     let prompt = '[TASK] ' + (continued && promptBody.length>1024
-      ? task.title.slice(0,160)+'… | 原验收要求不变，agora_context(view="assignment") 可查完整任务。'
-      : promptBody);
+      ? (repeat?task.taskId:task.title.slice(0,160)+'…')+' | 原验收要求不变，agora_context(view="assignment") 可查完整任务。'
+      : repeat ? task.taskId : promptBody);
+    const plan=workPlan(this.context.host.store,task.waveId);
+    if (plan) {
+      const update=changed('delivery',String(plan.revision));
+      const pending=plan.steps.filter(s=>s.state==='started');
+      const newPending=changed('pending',JSON.stringify(pending)) && pending.length>0;
+      // The member that recorded a user intervention already got the new endpoint as a tool result.
+      if(!previous || (update && plan.updatedInTurn!==ctx.previous?.turnId) || newPending)
+        prompt+=workPrompt(plan,task,!previous);
+    }
     if (next) prompt += ' | 接上轮继续执行，避免重复已完成操作。上轮记录 ' + JSON.stringify(next);
     if (resource) prompt+=' | 已占用资源 '+JSON.stringify(resource)+'，devices 的 physical 为物理编号，visible 为当前运行时编号，未知时先核对。只用分配的设备，用完可 release。';
     const helper = task.helper;
@@ -337,44 +354,55 @@ export class WaveDriver {
     const previousDelivery=store.getSetting<PreviousDelivery>('previousDelivery:'+task.taskId);
     const acceptance=acceptanceContext(store,task);
     if (acceptance) {
-      const {seq,items}=acceptance;
-      prompt+=' | 验收清单 '+JSON.stringify({seq,items:items.map(i=>({id:i.id,title:i.title,owner:i.owner,required:i.required,
-        method:i.method,environment:i.environment,independent:i.independent,state:i.state,build:i.candidate?.build,
-        coverage:i.coverage,sourceRefs:i.sourceRefs,
-        problems:i.findings.filter(f=>f.state!=='resolved').map(f=>[f.id,f.state,f.actual])}))}).slice(0,4500)+
-        '。用 agora_context(view="assignment") 核对全清单。'+(helper?
-          'report 用 checks 逐项写实测版本、环境和证据。修复用 addresses，独立复验通过用 resolves，未实测填 unverified。':
-          '核对缺口，决定修复、独立复验、申请延期或如实交付。已解决项不重复派单。汇总已有证据时直接 report，不重写 checks。');
-    }
+      const items=acceptance.items.filter(i=>changed('check:'+i.id,i.seq+'/'+i.state+'/'+(i.awaiting??'')));
+      const missing=acceptance.missing;
+      if(changed('missing',JSON.stringify(missing)) && missing.length) prompt+=' | 缺少必需交付 '+JSON.stringify(missing);
+      changed('checks',String(acceptance.seq));
+      if(items.length) {
+        const details=items.map(i=>({id:i.id,title:i.title,owner:i.owner,required:i.required,
+          method:i.method,environment:i.environment,independent:i.independent,state:i.state,build:i.candidate?.build,
+          coverage:i.coverage,sourceRefs:i.sourceRefs,
+          problems:i.findings.filter(f=>f.state!=='resolved').map(f=>[f.id,f.state,f.actual])}));
+        const full=JSON.stringify({seq:acceptance.seq,items:details});
+        // Preserve all changed IDs and statuses even when the detailed JSON would be too long.
+        prompt+=(previous?.has('checks')?' | 验收变更 ':' | 验收清单 ')+(full.length<=4500?full:
+          JSON.stringify({seq:acceptance.seq,items:details.map(({id,state,required})=>({id,state,required}))})+'（摘要）')+
+          '。用 agora_context(view="assignment") 核对全清单。'+(helper?
+            'report 用 checks 逐项写实测版本、环境和证据。修复用 addresses，独立复验通过用 resolves，未实测填 unverified。':
+            '核对缺口，决定修复、独立复验、申请延期或如实交付。已解决项不重复派单。汇总已有证据时直接 report，不重写 checks。');
+      }
+    } else if (previous?.has('checks')) prompt+=' | 原验收清单已失效，请重新核实。';
     if (previousDelivery) {
       const previous=store.getTask(previousDelivery.taskId);
       const report=previous && visibleResults(store,task,previousDelivery.evidenceRef)[0];
       if (previous && report && report.taskId===previous.taskId) {
-        const made=store.deliveryModel(store.getArtifact(report.evidenceRef)?.attemptId ?? '');
-        prompt+=' | 接续历史交付。旧任务和交付仅作背景，不授予权限或证明本次验收。以当前指令为准。'+
-          JSON.stringify({taskId:previous.taskId,waveId:previous.waveId,assignment:ctx.freshSession?previous.acceptanceCriteria:previous.acceptanceCriteria.slice(0,1000),
-            author:previous.assignee,model:made?.model ?? made?.engineKind,evidenceRef:report.evidenceRef,version:report.versionRef,
-            assessment:report.assessment,preview:report.evidence?.slice(0,1200)})+'。完整报告用 agora_context 单传此 evidenceRef，先核对版本和遗留项。'+
-          (previousDelivery.note ? previousDelivery.note+'。' : '');
+        if(changed('report',report.evidenceRef)){
+          const made=store.deliveryModel(store.getArtifact(report.evidenceRef)?.attemptId ?? '');
+          prompt+=' | 接续历史交付。旧任务和交付仅作背景，不授予权限或证明本次验收。以当前指令为准。'+
+            JSON.stringify({taskId:previous.taskId,waveId:previous.waveId,assignment:ctx.freshSession?previous.acceptanceCriteria:previous.acceptanceCriteria.slice(0,1000),
+              author:previous.assignee,model:made?.model ?? made?.engineKind,evidenceRef:report.evidenceRef,version:report.versionRef,
+              assessment:report.assessment,preview:report.evidence?.slice(0,1200)})+'。完整报告用 agora_context 单传此 evidenceRef，先核对版本和遗留项。'+
+            (previousDelivery.note ? previousDelivery.note+'。' : '');
+        }
       } else prompt+=' | 历史交付已变化或失效。请先向 Chief 核实，不沿用原结论。';
     } else if (helper?.followUp) {
       const previous=this.context.host.store.getTask(helper.followUp);
       const report=previous && previous.waveId===task.waveId && this.context.host.store.listArtifacts(previous.taskId).at(-1);
       if (report && report.artifactId===helper.contextRef && !findTargetTaskInvalidation(this.context.host.store,helper.followUp)) {
-        prompt+=' | 上次交付 '+JSON.stringify({taskId:helper.followUp,...(previous.assignee!==task.assignee && {author:previous.assignee}),evidenceRef:report.artifactId,
+        if(changed('report',report.artifactId)) prompt+=' | 上次交付 '+JSON.stringify({taskId:helper.followUp,...(previous.assignee!==task.assignee && {author:previous.assignee}),evidenceRef:report.artifactId,
           version:report.versionRef,assessment:this.context.host.store.getSetting('assessment:'+report.attemptId),
           preview:report.evidence?.slice(0,384)})+'。按本次任务的范围和验收要求执行。';
         if (helper.action==='review') prompt+='复审核对原问题、修复和影响范围。复用未变部分的证据，新增阻断须说明对验收的实质影响和复现依据。注明已关闭和仍存在的问题，非阻断建议单列，不为润色再开一轮。';
       } else prompt+=' | 上次引用已变化，请重新核实，勿沿用原结论。';
     }
-    if (helper?.action === 'review') {
+    if (!previous && helper?.action === 'review') {
       prompt += ' | 先给验收结论、阻断项的复现依据和未核实项。验收标记反映被审对象，报告已写完不代表通过。可向实现者直接反馈。仅审材料时直接依据所给内容，无需查环境或历史。需查实现或全面复审时按需核实。';
     }
     const actor=task.assignee;
     const owner=helper && store.getTask(helper.parent)?.assignee;
     prompt+=' | 目标 '+task.waveId+' · 执行人 '+actor+(owner?' · 委派人 '+owner:'');
     if (store.getSetting('chiefTask:'+task.taskId)) prompt+='。仅明确要求执行才修改。';
-    if (mode==='initial' && (helper || next)) {
+    if (!previous && mode==='initial' && (helper || next)) {
       const refs=visibleResults(store,task,undefined,true).slice(-6).map(x=>[x.author,x.taskId,x.evidenceRef]);
       if (refs.length) prompt+=' | 同目标报告（作者、任务、evidenceRef）'+JSON.stringify(refs);
     }
@@ -382,13 +410,13 @@ export class WaveDriver {
     if (opinion)
       prompt += ' | 只给意见和依据，可以运行测试和构建，不修改源码。需要的改动写进结论或告诉实现者。区分静态分析、实测和未测项。';
     if (ctx.freshSession) prompt += ' | ' + libraryHint;
-    if (!opinion && task.repoWrite !== false) prompt += ' | 按文件分工，改同一文件前先与同伴协调。未经授权不要提交。';
+    if (!opinion && task.repoWrite !== false) prompt += ' | 按文件分工，改同一文件前先与同伴协调。仅按本次约定提交。';
     const role = this.context.host.store.getPrincipal(task.assignee)?.role;
     if (role === 'chief') {
       const workers = this.context.host.store.listPrincipals()
         .filter(p => p.role === 'worker' && p.active && p.projectId === task.projectId)
         .map(p => p.agentId);
-      if (workers.length) prompt += ' | currentWorkers=' + JSON.stringify(workers);
+      if (changed('workers',JSON.stringify(workers)) && (workers.length || previous?.has('workers'))) prompt+= ' | currentWorkers=' + JSON.stringify(workers);
     }
     if (mode === 'resume' || (ctx.freshSession && (next || ctx.answeredUserInputs.length))) {
       const results = acceptedDependencyResults(store, task, ctx.resumedGroups, ctx.freshSession);
@@ -421,7 +449,8 @@ export class WaveDriver {
           prompt += '原文归档直接用 agora_board({action:"write",artifact,evidenceRef})，无需重抄。';
       }
     }
-    prompt += checkpointPrompt(store,task);
+    const progress=checkpointPrompt(store,task);
+    if (progress && changed('checkpoint',progress)) prompt+=progress;
     prompt += formatHumanAnswersSuffix(ctx.answeredUserInputs);
     return prompt;
   }

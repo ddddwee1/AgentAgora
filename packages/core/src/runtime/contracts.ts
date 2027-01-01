@@ -18,7 +18,17 @@ export interface RunWaveOptions {
   readonly signal?: AbortSignal;
 }
 
+// A short-lived receipt for one confirmed turn, kept only on the live engine session.
+export interface PromptReceipt {
+  taskId:string;
+  revision:number;
+  turnId:string;
+  parts:Map<string,string>;
+}
+
 export interface DispatchPromptContext {
+  readonly previous?:PromptReceipt;
+  readonly sending?:PromptReceipt;
   readonly taskId: string;
   readonly taskRevision: number;
   readonly attemptId: string;
