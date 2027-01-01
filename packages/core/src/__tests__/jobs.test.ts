@@ -44,6 +44,9 @@ it('starts an owned command once, waits without polling a model, and resumes wit
       const args={jobAction:'start',argv:[process.execPath,'-e','console.log("measured");setTimeout(()=>{},300)']};
       const job=run(args);
       replayed=run(args).jobId===job.jobId;
+      expect(()=>collaborate(org,store.getPrincipal('worker')!,'premature',{action:'checkpoint',text:'in progress'}))
+        .toThrow(/自动接续/);
+      expect(store.getSetting('checkpoint:task-work')).toBeUndefined();
     } else receipt=t.prompt;
     t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',
       finalText:calls===1?'job started':'done。',report:calls===1?undefined:{}});
@@ -108,7 +111,9 @@ it('processes a new user instruction during a local job and saves a recoverable 
       const who=store.getPrincipal('worker')!;
       const {jobs}=collaborate(org,who,'look',{action:'job',jobAction:'status',taskId:'task-work'}) as {jobs:{status:string}[]};
       said.push(jobs.map(j=>j.status).join());
-      collaborate(org,who,'save',{action:'checkpoint',taskId:'task-work',text:'批次 4 已保存'});
+      expect(()=>collaborate(org,who,'accidental',{action:'checkpoint',taskId:'task-work',text:'还在运行'})).toThrow(/stopJobs/);
+      expect(currentJob(store,'task-work')?.status).toBe('running');
+      collaborate(org,who,'save',{action:'checkpoint',taskId:'task-work',text:'批次 4 已保存',stopJobs:true});
     } else run({jobAction:'start',argv:[process.execPath,'-e','setTimeout(()=>{},36000000)']});
     t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',finalText:'已保存'});
   });
@@ -169,7 +174,11 @@ it('retains a saved checkpoint across a lost external stop receipt and daemon re
   const {env,org,run,store}=lab();
   env.setTurnHandler(async t=>{
     run({jobAction:'external',externalId:'batch-75'});
-    collaborate(org,store.getPrincipal('worker')!,'progress',{action:'checkpoint',text:'第 4 批已保存，待确认外部结果'});
+    const save=(stopJobs?:boolean)=>collaborate(org,store.getPrincipal('worker')!,'progress',
+      {action:'checkpoint',text:'第 4 批已保存，待确认外部结果',stopJobs});
+    expect(()=>save()).toThrow(/stopJobs/);
+    expect(currentJob(store,'task-work')?.status).toBe('running');
+    save(true);
     t.emit({hostSessionId:t.hostSessionId,turnId:t.turnId,timestamp:Date.now(),type:'turn.completed',finalText:''});
   });
   expect(await org.runWave('wave-job')).toMatchObject({reason:'needs_reconciliation'});

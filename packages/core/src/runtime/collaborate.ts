@@ -46,6 +46,15 @@ function decideOutside(org: AgoraOrchestrator, actor: AgentPrincipal, commandId:
   return result;
 }
 
+function prepareCheckpoint(org:AgoraOrchestrator,taskId:string,attemptId:string,stopJobs:unknown) {
+  const active=org.jobs.refresh(taskId,attemptId).some(j=>j.attemptId===attemptId &&
+    (j.status==='starting' || j.status==='running'));
+  if (!active) return;
+  if (stopJobs!==true)
+    deny('已有后台作业运行，直接结束本轮即可在作业退出后自动接续。只有确定要停止作业并暂停任务时，才用 checkpoint 加 stopJobs:true。');
+  org.store.onAfterCommit(()=>org.jobs.stop(attemptId));
+}
+
 // While its job runs, a member looks after it from its own session: it looks at the job, stops it, or saves its progress.
 function whileJobRuns(org: AgoraOrchestrator, actor: AgentPrincipal, commandId: string, args: Record<string,unknown>, action: 'job'|'checkpoint') {
   const {store}=org;
@@ -58,10 +67,10 @@ function whileJobRuns(org: AgoraOrchestrator, actor: AgentPrincipal, commandId: 
   const {result}=store.executeIdempotentCommand({actorKey:formatAgentActorKey(actor.agentId),commandId,commandType:'collaborate',
     payload:{...args,attemptId:exec.attemptId},handler:()=>{
       if (action==='job') return org.jobs.operate(task,exec,store.project.rootDir,args);
+      prepareCheckpoint(org,task.taskId,exec.attemptId,args.stopJobs);
       const point=saveCheckpoint(store,task,exec.attemptId,messageText(args),memberName(store,task.projectId,args.agent),
         memberName(store,task.projectId,args.wakeBy));
       store.appendEvent('wave.control_report',{agentId:'chief',waveId:task.waveId,text:task.assignee+' · 已保存进度，作业停止 · '+point.text.slice(0,300)});
-      store.onAfterCommit(()=>org.jobs.stop(exec.attemptId));
       return {checkpointId:point.id,taskId:task.taskId,waiting:true};
     }});
   return result;
@@ -79,6 +88,8 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
   const active = org.getActiveExecutionContextForAgent(actor.agentId);
   const parent = active && store.getTask(active.taskId);
   const action = String(args.action);
+  if (args.stopJobs!==undefined && (action!=='checkpoint' || typeof args.stopJobs!=='boolean'))
+    invalid('INVALID_ARGUMENT','stopJobs 仅用于 checkpoint，值须为 true 或 false');
   if (!actions.includes(action)) invalid('INVALID_ACTION','未知协作操作，可用 '+actions.join('、'));
   if (args.mode!==undefined && (action!=='wait' || args.mode!=='any'))
     invalid('INVALID_ARGUMENT','wait 只支持 any，省略 mode 即可');
@@ -164,6 +175,7 @@ export function collaborate(org: AgoraOrchestrator, caller: AgentPrincipal, comm
       }
       if (action==='job') return org.manageJob(active.attemptId,args);
       if (action==='checkpoint') {
+        prepareCheckpoint(org,taskId,active.attemptId,args.stopJobs);
         const point=saveCheckpoint(store,parent,active.attemptId,messageText(args),
           memberName(store,projectId,args.agent),memberName(store,projectId,args.wakeBy));
         if(point.recipient && org.getActiveExecutionContextForAgent(point.recipient)?.waveId===waveId) {

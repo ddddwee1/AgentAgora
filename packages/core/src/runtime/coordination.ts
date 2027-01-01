@@ -152,7 +152,7 @@ export class Coordination {
         const job=currentJob(store,task.taskId);
         this.own(agentId,signal=>org.ownTurn(agentId,'[JOB] 你在等任务 '+task.taskId+' 的后台作业时收到消息 '+said+
           '。可用 agora_collaborate(action="job",jobAction="status",taskId) 查看作业，jobAction="stop" 加 jobId 停止。需要收尾时用 checkpoint '+
-          '加 taskId 和 text 保存进度，作业随之停止。继续等作业就直接答复理由，答复会转给发信人。消息也会在任务的下一轮送达。'+
+          '加 taskId、text 和 stopJobs:true 保存进度并停止作业。继续等作业就直接答复理由，答复会转给发信人。消息也会在任务的下一轮送达。'+
           '不能替用户授权或改变其他任务。'+JSON.stringify({job:{id:job?.id,status:job?.status,startedAt:job?.startedAt},criteria:task.acceptanceCriteria}),
           {signal,replyTo:reply}).catch(logFailure('contact',agentId+' 没能处理作业期间的消息')));
       } else this.wake(p!,task,said,reply);

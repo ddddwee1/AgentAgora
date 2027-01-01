@@ -202,7 +202,7 @@ export class Jobs {
     const items=[...this.live.values()].filter(i=>i.job.attemptId===exec.attemptId);
     if(items.length){
       exec.waitingJob=true;
-      if(!ended || (items.some(i=>i.job.external) && store.getSetting<{attemptId:string}>('checkpoint:'+exec.taskId)?.attemptId===exec.attemptId)) this.stop(exec.attemptId);
+      if(!ended) this.stop(exec.attemptId);
       else release();
       const update=()=>{
         const at=items.reduce((last,{job})=>Math.max(last,(job.log && statSync(job.log,{throwIfNoEntry:false})?.mtimeMs)||job.at),0);
